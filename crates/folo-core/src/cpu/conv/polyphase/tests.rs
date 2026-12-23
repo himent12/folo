@@ -290,7 +290,11 @@ fn unshared_coherent_accumulation_matches_ordinary_conv() -> Result<()> {
     let bias = Tensor::zeros([128]);
     bias.update_f32(|b| b[0] = -102.4)?;
     let expected = x.conv2d_with(&w, Some(&bias), &p)?.silu()?.to_vec::<f32>()?;
+    let fast = try_downsample_silu(&x, &w, &bias)?
+        .expect("sparse unshared case must take polyphase + Direct::tile repair")
+        .to_vec::<f32>()?;
     let actual = x.conv2d_act(&w, Some(&bias), &p, Some(UnaryOp::Silu))?.to_vec::<f32>()?;
+    assert!(actual.iter().zip(&fast).all(|(a, f)| a.to_bits() == f.to_bits()));
     assert!(
         actual.iter().zip(&expected).all(|(a, e)| (a - e).abs() <= 3e-5 + 1e-5 * e.abs()),
         "max diff {}",
@@ -326,8 +330,12 @@ fn batched_and_cat_automatic_dispatch_match_direct_conv() -> Result<()> {
     let w2 = Tensor::randn([64, 64, 3, 3], 0., 0.03, &mut rng);
     let b2 = Tensor::randn([64], 0., 0.2, &mut rng);
     let direct2 = x2.conv2d_with(&w2, Some(&b2), &p)?.silu()?.to_vec::<f32>()?;
+    let fast2 = try_conv2d_act_cat_polyphase(&[&x2], &w2, &b2, &p)?
+        .expect("batched N=2 conv2d_act must hit polyphase fast path")
+        .to_vec::<f32>()?;
     let auto2 = x2.conv2d_act(&w2, Some(&b2), &p, Some(UnaryOp::Silu))?.to_vec::<f32>()?;
     assert_eq!(auto2.len(), direct2.len());
+    assert!(auto2.iter().zip(&fast2).all(|(a, f)| a.to_bits() == f.to_bits()));
     assert!(auto2.iter().zip(&direct2).all(|(a, e)| (a - e).abs() < 3e-5 + 1e-5 * e.abs()));
 
     // Multi-input `conv2d_act_cat` automatic dispatch (both contiguous zero-copy and strided snapshot paths).
@@ -341,9 +349,13 @@ fn batched_and_cat_automatic_dispatch_match_direct_conv() -> Result<()> {
         let w = Tensor::randn([128, 128, 3, 3], 0., 0.025, &mut rng);
         let bias = Tensor::randn([128], 0., 0.2, &mut rng);
         let direct = Tensor::cat(&[&a, &b], 1)?.conv2d_with(&w, Some(&bias), &p)?.silu()?.to_vec::<f32>()?;
+        let fast = try_conv2d_act_cat_polyphase(&[&a, &b], &w, &bias, &p)?
+            .expect("conv2d_act_cat must hit polyphase fast path")
+            .to_vec::<f32>()?;
         let auto =
             Tensor::conv2d_act_cat(&[&a, &b], &w, Some(&bias), &p, Some(UnaryOp::Silu))?.to_vec::<f32>()?;
         assert_eq!(auto.len(), direct.len());
+        assert!(auto.iter().zip(&fast).all(|(x, f)| x.to_bits() == f.to_bits()));
         assert!(auto.iter().zip(&direct).all(|(x, y)| (x - y).abs() < 3e-5 + 1e-5 * y.abs()));
     }
     Ok(())

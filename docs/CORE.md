@@ -138,7 +138,7 @@ GEMM driver takes its operands as `&dyn Operand` for the same reason. Keep new k
   in L1-resident `512`-column strips (deinterleaved into block-major `[4, 3]` order) into a 4-output-channel × 16-pixel
   AVX2+FMA `Conv1×1(12 → O) + bias + SiLU` kernel (with a portable scalar/Wasm fallback), avoiding the intermediate
   12-channel `space_to_depth_2x2` tensor while keeping storage read guards strictly inside non-blocking leaf worker
-  bands with version checks.
+  bands with write-generation checks.
 - A batch of several images splits the pool between them: only as many images run at once (`lanes`) as their
   shifted-rows copies or unfolded gradients fit in 16 MiB, each lane taking its images one after another, and each
   image's GEMMs get `threads / lanes` threads (work stealing spreads the tiles).
@@ -355,7 +355,7 @@ between local error sources and accumulated error is also useful in
 [Carson et al.](https://arxiv.org/abs/2610.35420). The thresholds and
 fallback behavior here are specific to this kernel.
 
-CPU inference `conv2d_act` (and `cpu::try_downsample_silu`) automatically selects
+CPU inference `conv2d_act` and `conv2d_act_cat` (plus `cpu::try_downsample_silu`) automatically select
 this path when gradient recording is off, spatial dimensions are divisible by
 four with `w >= 40`, channels satisfy `c, o <= 512`, and the shape clears the
 measured speed gate (covering FOLO-n and FOLO-s v1/v2 `down2..5` and

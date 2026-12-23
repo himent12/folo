@@ -16,7 +16,7 @@ use crate::cpu::elementwise::{SendPtr, silu_epilogue_scalar};
 #[cfg(target_arch = "x86_64")]
 use crate::cpu::has_avx2_fma;
 use crate::cpu::{alloc_uninit, f32s, recycle, run_par, snapshot_into};
-use crate::ops::with_views_of;
+use crate::ops::try_with_views_dyn;
 use crate::{DType, Result, Tensor};
 
 /// Output columns processed per L1-resident strip (`12 × 512 × 4 B = 24 KiB`).
@@ -75,8 +75,9 @@ pub fn try_stem_spd12_silu(x: &Tensor, weight: &Tensor, bias: Option<&Tensor>) -
         let mut x_tmp = x_contig.is_none().then(|| alloc_uninit(x.numel()));
         let mut w_tmp = w_contig.is_none().then(|| alloc_uninit(weight.numel()));
         let mut b_tmp = (bias.is_some() && b_contig.is_none()).then(|| alloc_uninit(o));
-        let res = with_views_of(inputs, |[xv, wv, bv]| -> Result<()> {
+        let res = try_with_views_dyn(&inputs, |vs| -> Result<()> {
             const OP: &str = "stem_spd12_silu";
+            let (xv, wv, bv) = (vs[0], vs[1], vs[2]);
             let xd = match (&x_contig, &mut x_tmp) {
                 (Some(r), _) => &f32s(&xv, OP)?[r.clone()],
                 (None, Some(buf)) => {
@@ -117,11 +118,17 @@ pub fn try_stem_spd12_silu(x: &Tensor, weight: &Tensor, bias: Option<&Tensor>) -
         if let Some(buf) = b_tmp {
             recycle(buf);
         }
-        if let Err(err) = res {
-            recycle(out);
-            return Err(err);
+        match res {
+            None => {
+                recycle(out);
+                return Ok(None);
+            }
+            Some(Err(err)) => {
+                recycle(out);
+                return Err(err);
+            }
+            Some(Ok(())) => return Tensor::from_vec(out, [b, o, oh, ow]).map(Some),
         }
-        return Tensor::from_vec(out, [b, o, oh, ow]).map(Some);
     }
 
     // Snapshot the tiny weight (`O * 12`) and optional bias (`O`) serially before entering Rayon.
@@ -129,11 +136,12 @@ pub fn try_stem_spd12_silu(x: &Tensor, weight: &Tensor, bias: Option<&Tensor>) -
     let mut b_snap = bias.map(|_| alloc_uninit(o));
     if let Some(x_range) = x_contig {
         // Zero-copy parallel path for contiguous `x`: NO `RwLockReadGuard` is held across Rayon.
-        // Lock `x` together with `weight`/`bias` once to validate `x` and capture its write-invalidated
-        // generation marker; each non-blocking leaf worker band uses `try_read()` and re-validates that
-        // generation marker against concurrent `write()` and `write_unversioned()` mutations.
-        let x_gen_res = with_views_of(inputs, |[xv, wv, bv]| -> Result<Option<u64>> {
+        // Non-blocking deduplicated `try_with_views_dyn` validates `x`, snapshots `weight`/`bias`, and
+        // captures `x`'s write-invalidated generation marker without risking lock-order deadlocks;
+        // each leaf band uses `try_read()` and re-validates that marker against `write()` / `write_unversioned()`.
+        let x_gen_res = try_with_views_dyn(&inputs, |vs| -> Result<Option<u64>> {
             const OP: &str = "stem_spd12_silu";
+            let (xv, wv, bv) = (vs[0], vs[1], vs[2]);
             if f32s(&xv, OP)?.get(x_range.clone()).is_none() {
                 return Ok(None);
             }
@@ -144,8 +152,9 @@ pub fn try_stem_spd12_silu(x: &Tensor, weight: &Tensor, bias: Option<&Tensor>) -
             Ok(Some(x.cell().write_generation()))
         });
         let Some(x_gen) = (match x_gen_res {
-            Ok(g) => g,
-            Err(err) => {
+            Some(Ok(g)) => g,
+            None => None,
+            Some(Err(err)) => {
                 recycle(w_snap);
                 if let Some(bd) = b_snap {
                     recycle(bd);
@@ -187,15 +196,37 @@ pub fn try_stem_spd12_silu(x: &Tensor, weight: &Tensor, bias: Option<&Tensor>) -
 
     // Non-contiguous `x` view: snapshot serially before dropping all read guards and entering Rayon.
     let mut x_snap = alloc_uninit(x.numel());
-    with_views_of(inputs, |[xv, wv, bv]| -> Result<()> {
+    let snap_res = try_with_views_dyn(&inputs, |vs| -> Result<()> {
         const OP: &str = "stem_spd12_silu";
+        let (xv, wv, bv) = (vs[0], vs[1], vs[2]);
         snapshot_into(f32s(&xv, OP)?, xv.layout, &mut x_snap);
         snapshot_into(f32s(&wv, OP)?, wv.layout, &mut w_snap);
         if let Some(bd) = &mut b_snap {
             snapshot_into(f32s(&bv, OP)?, bv.layout, bd);
         }
         Ok(())
-    })?;
+    });
+    match snap_res {
+        None => {
+            recycle(x_snap);
+            recycle(w_snap);
+            if let Some(bd) = b_snap {
+                recycle(bd);
+            }
+            recycle(out);
+            return Ok(None);
+        }
+        Some(Err(err)) => {
+            recycle(x_snap);
+            recycle(w_snap);
+            if let Some(bd) = b_snap {
+                recycle(bd);
+            }
+            recycle(out);
+            return Err(err);
+        }
+        Some(Ok(())) => {}
+    }
     run_stem_spd12_slice(&x_snap, &w_snap, b_snap.as_deref(), &mut out, b, o, oh, ow, true, threads);
     recycle(x_snap);
     recycle(w_snap);
