@@ -550,4 +550,42 @@ describe('DatasetDialog leakage-safe options and live preview', () => {
     expect(q('dialog[open] [aria-label="Split strategy"] [aria-checked="true"]').textContent).toBe('Random');
     expect(document.querySelector('[data-temporal-options]')).toBeNull();
   });
+
+  it('gates Create when reviewed_only + temporal_blocks warns of unreviewed reserved test frames and unblocks on Random', async () => {
+    const fixture = makeVideoJobFixture(true);
+    // Mark only the reserved test frame unreviewed while train/val stay reviewed.
+    const mixedImages = fixture.images.map((im) =>
+      im.provenance?.split_hint === 'test' ? { ...im, reviewed: false } : im,
+    );
+    const previewSpy = vi.spyOn(hub.api, 'previewLabelDataset').mockImplementation((_id, req) => Promise.resolve({
+      strategy: req.split_strategy ?? 'temporal_blocks',
+      reviewed_only: !!req.reviewed_only,
+      total_images: 4,
+      eligible_images: 3,
+      train_images: 2,
+      val_images: 1,
+      test_images: 0,
+      excluded_unreviewed: req.reviewed_only ? 1 : 0,
+      excluded_unlabeled: 0,
+      excluded_guard_gap: 0,
+      excluded_near_duplicates: 0,
+      ...(req.reviewed_only && req.split_strategy === 'temporal_blocks'
+        ? { warnings: ['1 reserved untouched test frame is still unreviewed (holdout.jpg). Review or remove reserved test frames before exporting with reviewed_only.'] }
+        : {}),
+    }));
+    const createSpy = vi.spyOn(hub.api, 'createLabelDataset');
+
+    env.open(DatasetDialog, { open: true, job: fixture.job, images: mixedImages, oncreated: noop });
+    await until(() => q('[data-preview-warnings]').textContent?.includes('reserved untouched test frame'), 'reserved test warning');
+    const createBtn = () => q<HTMLButtonElement>('dialog[open] footer button[type="submit"]');
+    expect(createBtn().disabled).toBe(true);
+    expect(q('dialog[open] footer .why').textContent).toMatch(/reserved untouched test frame/i);
+
+    // Switching to Random split clears the temporal holdout gate and re-enables Create.
+    const randRadio = [...document.querySelectorAll<HTMLButtonElement>('dialog[open] [aria-label="Split strategy"] [role="radio"]')]
+      .find((b) => b.textContent?.trim() === 'Random')!;
+    click(randRadio);
+    await until(() => previewSpy.mock.calls.some(([, r]) => r.split_strategy === 'random') && !createBtn().disabled, 'random unblocks create');
+    expect(createSpy).not.toHaveBeenCalled();
+  });
 });

@@ -403,32 +403,39 @@ export function DatasetDialog(props: DatasetDialogProps) {
   const labeled = computed(() => props.job.counts.labeled), left = computed(() => props.job.counts.pending + props.job.counts.failed);
   const valImages = computed(() => Math.min(Math.max(0, labeled.get() - 1), Math.round(labeled.get() * Number(val.get()))));
   const classicMode = computed(() => !isVideoOrModel.get() && !reviewedOnly.get() && !temporal.get());
-  const noTrainReason = computed(() => {
+  const splitBlockReason = computed(() => {
     const s = preview.get();
-    if (!s || s.train_images > 0) return null;
-    if (s.reviewed_only && s.excluded_unreviewed > 0) {
-      return `No reviewed training images (${num(s.excluded_unreviewed)} unreviewed). Review frames first or turn off Reviewed truth only.`;
+    if (!s) return null;
+    if (s.train_images <= 0) {
+      if (s.reviewed_only && s.excluded_unreviewed > 0) {
+        return `No reviewed training images (${num(s.excluded_unreviewed)} unreviewed). Review frames first or turn off Reviewed truth only.`;
+      }
+      return 'No training images remain under these split settings.';
     }
-    return 'No training images remain under these split settings.';
+    if (s.reviewed_only && temporal.get()) {
+      const holdoutWarn = s.warnings?.find((w) => /reserved untouched test frame/i.test(w));
+      if (holdoutWarn) return holdoutWarn;
+    }
+    return null;
   });
   const reason = computed(() => (
     !name.get().trim() ? 'Enter a name'
       : touched.get() && nameError.get() ? 'Fix the name first'
       : paramError.get() ? 'Fix the split settings first'
-      : noTrainReason.get()
+      : splitBlockReason.get()
   ));
-  const footerWhy = computed(() => (!name.get().trim() ? 'Enter a name' : paramError.get() ? 'Fix the split settings first' : noTrainReason.get()));
+  const footerWhy = computed(() => (!name.get().trim() ? 'Enter a name' : paramError.get() ? 'Fix the split settings first' : splitBlockReason.get()));
 
   async function submit(e: SubmitEvent) {
     e.preventDefault();
-    if (busy.peek() || paramError.peek() || preview.peek()?.train_images === 0) return;
+    if (busy.peek() || paramError.peek() || splitBlockReason.peek()) return;
     busy.set(true); status.clear();
     const seq = opening;
     await lookup;
     if (seq !== opening) return;
     if (!open.peek()) return void busy.set(false);
     touched.set(true);
-    if (nameError.peek() || paramError.peek() || preview.peek()?.train_images === 0) return void busy.set(false);
+    if (nameError.peek() || paramError.peek() || splitBlockReason.peek()) return void busy.set(false);
     try {
       const ds = await hub.api.createLabelDataset(props.job.id, buildRequest(true));
       open.set(false); props.oncreated(ds);
