@@ -26,6 +26,8 @@
 //!   checkpoints, early stopping, resume) and its docs/API.md event stream.
 //! - [`val`]: validation of a model on a dataset split.
 //! - [`predict`]: the [`Predictor`] (letterbox, forward, decode, NMS, rescale, with a timing breakdown).
+//! - [`preset`]: centralized `fast` / `balanced` / `accurate` inference preset resolution ([`resolve_inference`])
+//!   and automatic device/model latency-budget profiling ([`profile_predictor`]).
 //! - [`tile`]: SAHI tiled inference ([`TileConfig`], [`Predictor::predict_tiled`]) for small objects in large images.
 //! - [`tta`]: Test-Time Augmentation ([`TtaConfig`], [`PredictOptions`], [`Predictor::predict_tta`]) with
 //!   multi-scale + horizontal-flip ensembling and cross-view box fusion.
@@ -41,7 +43,7 @@ pub mod assign;
 pub mod boxes;
 pub mod cocoeval;
 pub mod decode;
-mod edges;
+pub mod edges;
 mod error;
 pub mod eval;
 pub mod export;
@@ -52,6 +54,7 @@ pub mod model;
 pub mod nms;
 pub mod precompile;
 pub mod predict;
+pub mod preset;
 pub mod tile;
 pub mod track;
 pub mod train;
@@ -73,6 +76,12 @@ pub use model::v2::{FoloV2Config, FoloV2Model};
 pub use model::{Detector, DetectorOutput, FoloModel, HeadOutput, ModelConfig};
 pub use nms::{Detection, NmsConfig, NmsKind};
 pub use predict::{Precision, PredictConfig, Prediction, Predictor, PreparedBatch, Timing};
+pub use preset::{
+    CheckpointProfile, CheckpointTier, EffectiveInference, InferencePreset, InferenceProfileReport,
+    InferenceProfileRequest, InferenceTask, MultiViewMode, PresetOverrides, PresetProfileEntry,
+    ProfileConfig, ResolvedInference, profile_detector, profile_predictor, recommend_profile,
+    resolve_inference,
+};
 pub use tile::{TileConfig, TileMergeMetric, TileRect};
 pub use track::{ByteTracker, CoastingTrack, SequenceFrame, TrackConfig, TrackPriorBox, TrackedDetection};
 pub use train::{

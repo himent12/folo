@@ -190,6 +190,37 @@ impl Detector {
         matches!(self, Detector::V2(_))
     }
 
+    /// Model family identifier (`"folo"` for v1 or `"folo2"` for v2-Iso).
+    pub fn family(&self) -> &'static str {
+        if self.is_v2() { "folo2" } else { "folo" }
+    }
+
+    /// Model scale identifier (`"n"`, `"s"`, `"m"`, `"l"`, `"x"`).
+    pub fn scale(&self) -> &str {
+        match self {
+            Detector::V1(m) => m.config().scale.as_str(),
+            Detector::V2(m) => m.config().scale.as_str(),
+        }
+    }
+
+    /// Expected input image channel count (`3` for RGB).
+    pub fn in_channels(&self) -> usize {
+        match self {
+            Detector::V1(m) => m.config().in_channels,
+            Detector::V2(m) => m.config().in_channels,
+        }
+    }
+
+    /// True when this is a FOLO v2 model with an `iou_out` localization-quality head branch.
+    pub fn has_iou_head(&self) -> bool {
+        matches!(self, Detector::V2(m) if m.config().iou_head)
+    }
+
+    /// Static checkpoint capabilities used for checkpoint-aware inference preset resolution.
+    pub fn checkpoint_profile(&self) -> crate::preset::CheckpointProfile {
+        crate::preset::CheckpointProfile::from_detector(self)
+    }
+
     delegate! {
         /// Architecture identifier (`"folo-n"`, `"folo2-n"`, ...).
         pub fn arch(&self) -> String;
@@ -199,6 +230,8 @@ impl Detector {
         pub fn classes(&self) -> &[String];
         /// Default image size (`folo.imgsz`).
         pub fn imgsz(&self) -> u32;
+        /// Whether this checkpoint is recognized as COCO-fitted (`folo.coco_fit = "true"` or published COCO release).
+        pub fn coco_fit(&self) -> bool;
         /// Detection head strides (`[8, 16, 32]`).
         pub fn strides(&self) -> [u32; 3];
         /// Whether the model has the one-to-one head branch.
@@ -235,6 +268,8 @@ impl Detector {
         pub fn set_classes(&mut self, classes: Vec<String>) -> Result<()>;
         /// Set default image size (`folo.imgsz`).
         pub fn set_imgsz(&mut self, imgsz: u32);
+        /// Set whether COCO-fitted post-processing (`dfl-rank`, `refine_edges`) applies to this detector.
+        pub fn set_coco_fit(&mut self, coco_fit: bool);
         /// Set active evaluation head mode.
         pub fn set_head_mode(&mut self, mode: HeadMode) -> Result<()>;
         /// Move weights and buffers to `device` in place.

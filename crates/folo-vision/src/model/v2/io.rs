@@ -25,6 +25,7 @@ impl FoloV2Model {
             self.classes.clone(),
             self.imgsz,
             self.fused,
+            self.coco_fit(),
             self.int8(),
         )
     }

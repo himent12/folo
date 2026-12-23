@@ -20,6 +20,7 @@ pub mod mhc;
 mod stage2;
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad};
@@ -322,6 +323,7 @@ pub struct FoloV2Model {
     config: FoloV2Config,
     classes: Vec<String>,
     imgsz: u32,
+    coco_fit: AtomicBool,
     mode: Mode,
     fused: bool,
     head_mode: HeadMode,
@@ -421,6 +423,7 @@ impl FoloV2Model {
             config,
             classes,
             imgsz: 640,
+            coco_fit: AtomicBool::new(false),
             mode: Mode::new(),
             fused: false,
             head_mode,
@@ -455,6 +458,7 @@ impl FoloV2Model {
         let mut clone = FoloV2Model::new(self.config.clone())?;
         clone.classes = self.classes.clone();
         clone.imgsz = self.imgsz;
+        clone.set_coco_fit(self.coco_fit());
         clone.head_mode = self.head_mode;
         clone.head.o2o_detach = self.head.o2o_detach;
         if self.fused {

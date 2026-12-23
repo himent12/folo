@@ -8,6 +8,7 @@ mod int8;
 mod int8_v2;
 mod metrics_coco;
 mod nms_fusion;
+mod presets;
 mod tile_tta;
 mod track_thresholds;
 

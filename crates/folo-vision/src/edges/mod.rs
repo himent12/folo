@@ -35,6 +35,25 @@ impl Predictor {
     }
 }
 
+/// Refine up to 32 network-canvas detections in place using RGB edge contrast from `img` and `lb`.
+/// Keeps classes, scores, ordering, and detection count unchanged.
+pub fn refine_image_boxes(img: &Image, lb: &Letterbox, dets: &mut [Detection]) {
+    refine_image_inner(img, lb, dets, true);
+}
+
+/// Refine up to 32 network-canvas detections in place from a host `[3, H, W]` planar `f32` (`0..1`)
+/// letterboxed canvas without reallocating or resizing the source image.
+pub fn refine_planar_f32_boxes(
+    pixels: &[f32],
+    height: usize,
+    width: usize,
+    lb: &Letterbox,
+    dets: &mut [Detection],
+) {
+    assert_eq!(pixels.len(), 3 * height * width, "refine_planar_f32_boxes: pixel buffer length mismatch");
+    refine(&Canvas::planar_f32(pixels, height, width, lb), dets, true);
+}
+
 pub(super) fn refine_batch(imgs: &[&Image], boxes: &[Letterbox], dets: &mut [Vec<Detection>]) {
     if let [img] = imgs {
         refine_image_inner(img, &boxes[0], &mut dets[0], true);

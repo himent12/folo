@@ -18,6 +18,7 @@ Every module but `codes`, `json`, `omni`, `omni_readiness`, `rl`, `weights` and 
 | `src/runs.rs` | `TrainConfig`, `Run`, what the trainer resolved, the training queue | Training runs |
 | `src/run_events.rs` | Steps, epochs, samples, logs and `RunEvent` (the SSE events of `/events`) | Training runs |
 | `src/inference.rs` | `POST /api/predict` | Inference |
+| `src/presets.rs` | `InferencePreset`, `InferenceTask`, `EffectiveInference`, `InferenceProfileRequest` / `InferenceProfileReport`, `FEATURE_INFERENCE_PRESETS`, `FEATURE_INFERENCE_PROFILE` | Inference |
 | `src/validation.rs` | `POST /api/val` | Validation |
 | `src/throughput.rs` | The throughput table, benchmark probes and run estimates | Throughput and estimates |
 | `src/label.rs` | Labeling jobs, their images, video provenance, model proposals, leakage-safe split requests/summaries, agents and events | Agent labeling |

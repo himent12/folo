@@ -24,6 +24,7 @@ train/             Trainer: config/, setup (new / resume), auto_batch (GPU VRAM-
                    checkpoint, events, writer/
 val/               mod.rs (`validate`, `validate_v2`, `validate_detector`, `ValConfig::eval`), rect.rs (trim whole strides before staging), paired.rs (paired validation), tests.rs
 predict/           mod.rs (`Predictor` for `folo-*` and `folo2-*`), letterbox.rs (host/device letterbox batching), paired.rs (paired prediction)
+preset/            coco.rs (canonical 80-class COCO check), resolve.rs (centralized fast/balanced/accurate preset resolution), profile.rs (automatic device & model latency-budget profiler)
 tile.rs            SAHI tiled inference (TileConfig, compute_tiles, crop_tile, merge_tiled_detections)
 tta.rs             Test-Time Augmentation (TtaConfig, PredictOptions, unflip_xyxy_h, merge_tta_detections)
 tta/paired.rs      Reciprocal matching of a square view and a mirrored square view in original pixels
@@ -548,6 +549,48 @@ for end-to-end and preprocessing times.
   `conf.min(track_cfg.low_thresh)` without mutating `Predictor::config()`, so stage-2 occlusion recovery works out of
   the box across CPU, int8 (`u8_stem`), GPU, `f16`, and `o2o` models.
 
+### Inference presets and device profiling (`preset/`)
+`folo_vision::preset` centralizes `fast`, `balanced`, and `accurate` inference presets (`InferencePreset`) and automatic
+latency-budget profiling (`profile_predictor`, `profile_detector`, `recommend_profile`) so every surface shares one
+checkpoint-aware resolver (`resolve_inference`):
+- **Task defaults stay separate:** `InferenceTask::Predict` defaults to `conf = 0.25`, `rect = true`, single-label;
+  `InferenceTask::Val` defaults to `conf = 0.001`, square `rect = false`, multi-label. Presets never conflate prediction
+  and validation confidence or square vs rectangular canvas policies.
+- **Checkpoint-aware resolution (`CheckpointProfile`, `CheckpointTier`):**
+  - `CocoO2m` eligibility requires BOTH a known published COCO checkpoint digest (`PUBLISHED_COCO_SHA256` via
+    `CheckpointProfile::from_file` / `Detector::open`) or explicit `folo.coco_fit = "true"` compatibility metadata AND
+    canonical COCO compatibility checks (ordered 80 COCO labels, `reg_max = 16`, strides `[8, 16, 32]`, 3 channels, no
+    `iou_head`). Custom checkpoints fine-tuned on new data while retaining the 80 COCO class names therefore safely stay
+    in `CustomO2m` instead of silently inheriting COCO-fitted post-processing.
+  - `fast`: lowest latency (`fusion = none`, `score = none`, `iou = 0.70`, `refine_edges = false`, or NMS-free `o2o`
+    top-k). Reproduces legacy plain post-processing (`docs/BENCHMARKS.md`: Nano 38.93 / Small 44.67 COCO AP).
+  - `balanced`: checkpoint-aware default recommendation. Enables `sebf` + `dfl-rank` at `iou = 0.78` on verified
+    `CocoO2m` checkpoints (matching `docs/BENCHMARKS.md`'s Nano 40.14 / Small 45.58 AP); uses model-free `sebf` at
+    `iou = 0.70` (preserving raw score calibration) on `CustomO2m` and `IouHeadO2m` checkpoints; keeps NMS-free top-k on
+    `O2o` checkpoints.
+  - `accurate`: adds single-pass RGB edge refinement (`refine_edges = true`) on verified `CocoO2m` checkpoints
+    (matching `docs/BENCHMARKS.md`'s Nano 40.36 / Small 45.73 AP) and analytical `sebf` + `dfl-loop` (`iou = 0.78`) on
+    `CustomO2m` checkpoints without blindly applying COCO-fitted `dfl-rank` or `refine_edges` to incompatible heads or
+    custom models.
+  - Public callers apply resolved settings (including `multi_label`, `refine_edges`, and `nms_sigma` reporting on
+    `EffectiveInference`) via `Predictor::from_resolved`, `Predictor::from_resolved_with_precision`, or
+    `Predictor::apply_resolved`, so `Predictor::predict`, `predict_file`, and `predict_batch` execute the exact pipeline
+    reported and profiled.
+- **Overrides & unsupported combinations:** Explicit `PresetOverrides` always win and are recorded in
+  `EffectiveInference::overrides`. Multi-view modes (`tile`, `tta`, `paired`, `pyramid`) gracefully skip auto-enabled
+  `refine_edges` with a note on `accurate`, while rejecting explicit `refine_edges = true` combined with multi-view or
+  non-RGB models. Soft/Matrix NMS overrides clear preset-supplied cluster fusion/rescoring cleanly while rejecting
+  explicit conflicts.
+- **Automatic device profiling (`profile_predictor` / `recommend_profile`):** Validates inputs upfront, standardizes
+  `detailed_timing = false` (restoring every predictor setting via an RAII guard on exit or panic) so wall-time budget
+  measurements reflect real throughput without mid-pass GPU sync barriers (on unsynchronized GPU paths, queued forward
+  work may surface in `postprocess_ms` readback), warms up each distinct preset config on the live model and device
+  (including GPU shaders and `ForwardPlans`), runs interleaved rotating rounds across `fast`, `balanced`, and `accurate`
+  using user-supplied probe images or a deterministic high-contrast synthetic probe (`synthetic_probe_image`), computes
+  unrounded median/p90/p95/min/max and stage timings, recommends the highest-quality distinct preset whose median meets
+  `budget_ms` (or the fastest measured distinct tier with `meets_budget = false` when no tier meets budget), and honors
+  explicit `override_preset` while preserving the underlying `recommended` preset.
+
 ## ONNX export
 - `folo_vision::export::onnx`: `FoloModel::to_onnx` and `FoloV2Model::to_onnx` (`export_v2`, `v2.rs`) turn a fused v1
   or FOLO v2-Iso model into an opset-17 graph that mirrors `forward` op for op (raw head outputs — including `iou_raw`
@@ -634,5 +677,5 @@ default.
 The integration tests in `crates/folo-vision/tests/` are grouped into four binaries by topic: `model/` (`main.rs`,
 `v1.rs`, `v2.rs`, `v2_e2e.rs`, `o2o.rs`, `onnx.rs`), `train/` (`main.rs`, `assign_loss.rs`, `distill.rs`, `wave7.rs`,
 `auto_batch.rs`, `harden.rs`), `detect/` (`main.rs`, `int8.rs`, `int8_v2.rs`, `nms_fusion.rs`, `elc.rs`,
-`metrics_coco.rs`, `tile_tta.rs`, `track_thresholds.rs`), and `gpu/` (`main.rs`, `plan.rs`, `lazy_head.rs`, `loss.rs`,
+`metrics_coco.rs`, `presets/` (`mod.rs`, `profile.rs`), `tile_tta.rs`, `track_thresholds.rs`), and `gpu/` (`main.rs`, `plan.rs`, `lazy_head.rs`, `loss.rs`,
 `loss_math.rs`, `distill.rs`, `train_amp.rs`).

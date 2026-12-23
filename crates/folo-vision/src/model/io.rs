@@ -27,10 +27,14 @@ pub(crate) fn build_metadata(
     classes: Vec<String>,
     imgsz: u32,
     fused: bool,
+    coco_fit: bool,
     cal: Option<&quant::Calibration>,
 ) -> Result<Metadata> {
     let mut m = Metadata::new(FileKind::Weights, config, classes, imgsz)?;
     m.fused = fused;
+    if coco_fit {
+        m.extra.insert(crate::preset::COCO_FIT_META_KEY.into(), "true".into());
+    }
     if let Some(cal) = cal {
         let matches = match cal.weights.as_deref() {
             Some(want) => quant::fingerprint_module(module)? == want,
@@ -235,7 +239,8 @@ macro_rules! impl_model_io {
                         "dfl_margin mismatch (file {source_margin}, model {target_margin}). Use partial loading for transfer."
                     )));
                 }
-                crate::model::io::load_checked(
+                let strict_infer = opts.strict && opts.purpose == folo_nn::io::Purpose::Inference;
+                let report = crate::model::io::load_checked(
                     self,
                     self.fused,
                     $fused_msg,
@@ -245,7 +250,10 @@ macro_rules! impl_model_io {
                     || {
                         let _ = self.active_int8();
                     },
-                )
+                )?;
+                let coco_fit = strict_infer && crate::preset::file_has_coco_fit(file);
+                self.coco_fit.store(coco_fit, std::sync::atomic::Ordering::Relaxed);
+                Ok(report)
             }
 
             /// Every tensor (parameters and buffers) with its name, in canonical order.
@@ -298,7 +306,15 @@ impl FoloModel {
     /// The metadata of a weights file of this model (`folo.arch`, `folo.config`, `folo.classes`, `folo.imgsz`,
     /// `folo.fused`, and `folo.quant` when an int8 plan is active).
     pub fn metadata(&self) -> Result<Metadata> {
-        build_metadata(self, self.config.clone(), self.classes.clone(), self.imgsz, self.fused, self.int8())
+        build_metadata(
+            self,
+            self.config.clone(),
+            self.classes.clone(),
+            self.imgsz,
+            self.fused,
+            self.coco_fit(),
+            self.int8(),
+        )
     }
 
     /// `folo export` from memory: fuse Conv+BN in `F32` (unless already fused), cast to `dtype` and write a
