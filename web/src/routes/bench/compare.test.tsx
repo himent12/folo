@@ -138,14 +138,27 @@ describe('BenchCompare page, coordination & keyboard shortcuts', () => {
 
     let entryCb: ((e: { from: number; to: number; traverse: boolean }) => void) | undefined;
     const realOnEntry = router.onEntry.bind(router);
-    vi.spyOn(router, 'onEntry').mockImplementation((fn) => ((entryCb = fn), realOnEntry(fn)));
+    const onEntrySpy = vi.spyOn(router, 'onEntry').mockImplementation((fn) => ((entryCb = fn), realOnEntry(fn)));
     env.route(BenchCompare, cmpPath([done[0]!.id, done[1]!.id, 'be_gone']));
     await until(() => q('[data-missing-entries]', env.target)?.textContent?.includes('be_gone'), 'omission');
     entryCb?.({ from: 1, to: 0, traverse: true }); flushSync(); expect(q('[data-missing-entries]', env.target)).toBeNull();
+    onEntrySpy.mockRestore();
 
+    // Use a deterministic test-only benchEvents subscription so MockApi's pollStream resyncs/ticks and
+    // MockBench.advance() cannot re-emit the still-running fixture over the injected `done` entry.
     let emitEntry: ((e: BenchEntry) => void) | undefined;
-    const realEvents = hub.api.benchEvents.bind(hub.api);
-    vi.spyOn(hub.api, 'benchEvents').mockImplementation((id, h) => ((emitEntry = h.entry), realEvents(id, h)));
+    const eventsSpy = vi.spyOn(hub.api, 'benchEvents').mockImplementation((_id, h) => {
+      let open = true;
+      const emit = (e: BenchEntry) => { if (open) h.entry?.(e); };
+      emitEntry = emit;
+      return () => { open = false; if (emitEntry === emit) emitEntry = undefined; };
+    });
+    const realResult = hub.api.benchResult.bind(hub.api);
+    let completedRunning: BenchEntry | null = null;
+    const resultSpy = vi.spyOn(hub.api, 'benchResult').mockImplementation(async (b, e, s) => {
+      const doneEntry = completedRunning;
+      return doneEntry && e === doneEntry.id ? { ...(await realResult(b, done[0]!.id, s)), entry: doneEntry } : realResult(b, e, s);
+    });
     go.mockClear();
     env.route(BenchCompare, cmpPath([done[0]!.id, done[1]!.id, running.id]));
     const pendingNote = await until(() => (chips().length === 2 ? q('[data-pending-entries]', env.target) : null), 'pending');
@@ -155,11 +168,16 @@ describe('BenchCompare page, coordination & keyboard shortcuts', () => {
     expect([go.mock.calls.at(-1)?.[0], q('.add select', env.target)]).toEqual([cmpPath([done[1]!.id, done[0]!.id, done[2]!.id, running.id]), null]);
     click(q<HTMLButtonElement>('.chips .chip button.rm', env.target)!);
     expect(go).toHaveBeenLastCalledWith(cmpPath([done[0]!.id, done[2]!.id, running.id]), { replace: true });
-    emitEntry?.({ ...done[0]!, id: running.id, name: running.name });
+    completedRunning = { ...done[0]!, id: running.id, name: running.name };
+    expect(emitEntry).toBeTypeOf('function');
+    emitEntry!(completedRunning);
     await until(() => chips().length === 3 && !q('[data-pending-entries]', env.target), 'pending joined');
 
+    completedRunning = null;
+    resultSpy.mockRestore();
     env.route(BenchCompare, cmpPath([done[0]!.id, running.id, 'be_gone']));
     await until(() => env.target.textContent?.includes('2 entries in this link are') && q('[data-pending-entries]', env.target)?.textContent?.includes(running.name), 'combined missing');
+    eventsSpy.mockRestore();
   });
 
   it('pins with 1–4, rotates with B without hijacking G B, unpins on Escape, and resets the Add select', async () => {
