@@ -7,16 +7,16 @@ import type {
   BenchImagePage, BenchImagesQuery, BenchLoop, BenchPrediction, BenchResult, Box, CliCommand, CloudConnection,
   CloudOffer, CreateBench, CreateLabelJob, CreateRlEnvRequest, CreateRunOptions, CreateWorldRun, CreateWorldSession,
   Dataset, DesignBench, GenerateRlEnvsRequest, GenerateRlEnvsResponse, LabelAgent, LabelDatasetRequest, LabelImage,
-  LabelImagePage, LabelImagesAdded, LabelImagesQuery, LabelJob, LogLine, PredictBox, PredictInput, PredictOptions,
+  LabelImagePage, LabelImagesAdded, LabelImagesQuery, LabelJob, LabelSplitSummary, LogLine, PredictBox, PredictInput, PredictOptions,
   Prediction, QueueRequest, RegisterRlBaseModel, RegisterWorldDataset, RlBaseModel, RlEnv, RlEnvsQuery, RlPolicy,
   RlRun, RlRunConfig, RlRunMetrics, Run, RunCloud, RunEstimate, RunLogs, RunMetrics, RunSamples, Sample,
-  StartBenchEntry, StartBenchLoop, StartLabeling, SyntheticWorldDataset, TrainConfig, UpdateBench, UpdateLabelJob,
+  StartBenchEntry, StartBenchLoop, StartLabeling, SyntheticWorldDataset, TrainConfig, UpdateBench, UpdateLabelJob, UploadImageMeta,
   WorldDataset, WorldEnvInfo, WorldEpisodeDetail, WorldEpisodePage, WorldEpisodesQuery, WorldEvalReport,
   WorldEvalRequest, WorldExportResult, WorldExportSpec, WorldModel, WorldResetRequest, WorldRolloutRequest,
   WorldRolloutResponse, WorldRun, WorldRunMetrics, WorldRunSamples, WorldSession, WorldStepRequest, WorldStepResponse,
 } from '../types';
 import { applyQueueMove } from '../queue';
-import { uploadInChunks, type UploadProgress } from '../upload';
+import { selectChunkMeta, uploadInChunks, type UploadProgress } from '../upload';
 import { archScaleRank, isFolo2Arch } from '../../arch';
 import { DEFAULT_MAX_PREEMPT_RETRIES, MAX_PREEMPT_RETRIES, validSwarmSize } from '../../cloud';
 import { trainCommand } from '../../trainCli';
@@ -390,11 +390,20 @@ export class MockApi extends MockServer implements Api {
   labelLogs(jobId: string, limit = 500): Promise<{ lines: LogLine[] }> { return this.#lbl(`GET /api/label/jobs/${jobId}/logs`, (l, t) => l.logs(jobId, limit, t), 120); }
   async labelImageUrl(jobId: string, imageId: string, thumb?: number): Promise<string> { return this.state.label.imageUrl(jobId, imageId, thumb); }
 
-  addLabelImages(jobId: string, files: File[], onprogress?: (p: UploadProgress) => void): Promise<LabelImagesAdded> {
+  addLabelImages(jobId: string, files: File[], onprogress?: (p: UploadProgress) => void, meta?: readonly UploadImageMeta[]): Promise<LabelImagesAdded> {
     return this.#lbl(`POST /api/label/jobs/${jobId}/images`, async (l) => {
-      const send = async (chunk: File[]) => { const part = await l.upload(jobId, chunk, Date.now()); if (this.latency > 0) await sleep(this.latency * 2); return part; };
+      const send = async (chunk: File[], offset: number) => {
+        const chunkMeta = selectChunkMeta(chunk, offset, meta);
+        const part = await l.upload(jobId, chunk, Date.now(), chunkMeta);
+        if (this.latency > 0) await sleep(this.latency * 2);
+        return part;
+      };
       return (await uploadInChunks(files, send, onprogress)) ?? { added: [], skipped: [], job: l.job(jobId, Date.now()) };
     });
+  }
+
+  previewLabelDataset(jobId: string, body: LabelDatasetRequest): Promise<LabelSplitSummary> {
+    return this.#lbl(`POST /api/label/jobs/${jobId}/dataset/preview`, (l, t) => l.previewDataset(jobId, body, t), 120);
   }
 
   createLabelDataset(jobId: string, body: LabelDatasetRequest): Promise<Dataset> {

@@ -8,8 +8,8 @@ import { MockApi } from './mock';
 import { etaSettled, progressText, runProgress, stepsPerEpoch, trainingSeconds } from './progress';
 import { applyQueueMove, hasFeature, ordinal, withQueueMove } from './queue';
 import { jsonRes, onTeardown, stubFetchCalls, teardownApi, tick } from './testHelpers.testing';
-import type { LabelEventMap, LabelImagesAdded, LabelJob, Run, RunEventMap, Step } from './types';
-import { chunkFiles, mergeAdded, UploadIncomplete } from './upload';
+import type { LabelEventMap, LabelImagesAdded, LabelJob, Run, RunEventMap, Step, UploadImageMeta } from './types';
+import { chunkFiles, matchChunkMeta, mergeAdded, selectChunkMeta, UploadIncomplete } from './upload';
 
 afterEach(teardownApi);
 
@@ -67,6 +67,58 @@ describe('HttpApi endpoints, validation, ArchHydrator & upload chunking', () => 
     vi.stubGlobal('fetch', async () => jsonRes({ error: { code: 'payload_too_large', message: 'first' } }, 413));
     const firstErr = await new HttpApi('').addLabelImages('lb_1', files.slice(0, 2)).catch((x: unknown) => x);
     expect([firstErr instanceof ApiError, firstErr instanceof UploadIncomplete]).toEqual([true, false]);
+  });
+
+  it('forwards reviewed filter, matches per-chunk upload meta without unmatched entries, and calls previewLabelDataset', async () => {
+    const api = new HttpApi('');
+
+    // labelImages forwards `reviewed` query param and previewLabelDataset posts to /dataset/preview.
+    const calls = stubFetchCalls((url) =>
+      url.includes('/dataset/preview')
+        ? jsonRes({
+          strategy: 'temporal_blocks', reviewed_only: true, total_images: 10, eligible_images: 8,
+          train_images: 5, val_images: 2, test_images: 1, excluded_unreviewed: 2, excluded_unlabeled: 0,
+          excluded_guard_gap: 0, excluded_near_duplicates: 0, train_clips: ['a.mp4'], val_clips: ['b.mp4'], test_clips: ['c.mp4'], warnings: [],
+        })
+        : jsonRes({ total: 0, images: [] }),
+    );
+    await api.labelImages('lb_1', { status: 'labeled', reviewed: false, limit: 25 });
+    const preview = await api.previewLabelDataset('lb_1', { reviewed_only: true, split_strategy: 'temporal_blocks', guard_gap_s: 15, dedup_dhash_distance: 6, dedup_local_luma: true });
+    expect(calls[0]!.url).toBe('/api/label/jobs/lb_1/images?status=labeled&reviewed=false&limit=25');
+    expect(calls[1]!.url).toBe('/api/label/jobs/lb_1/dataset/preview');
+    expect(JSON.parse(String(calls[1]!.init.body))).toEqual({ reviewed_only: true, split_strategy: 'temporal_blocks', guard_gap_s: 15, dedup_dhash_distance: 6, dedup_local_luma: true });
+    expect(preview.test_images).toBe(1);
+
+    // Multi-chunk addLabelImages(..., meta): named verbatim matching sends only each chunk's matched entries.
+    const files = Array.from({ length: 55 }, (_, i) => new File(['x'], `frame_${i}.jpg`, { type: 'image/jpeg' }));
+    const namedMeta: UploadImageMeta[] = files.map((f, i) => ({ file: f.name, provenance: { clip: 'g.mp4', frame_index: i }, boxes: [] }));
+    const metaPayloads: UploadImageMeta[][] = [];
+    vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+      const fd = init.body as FormData;
+      const raw = fd.get('meta');
+      if (typeof raw === 'string') metaPayloads.push(JSON.parse(raw) as UploadImageMeta[]);
+      return jsonRes({ added: fd.getAll('image').map((f, i) => ({ id: `${i}`, file: (f as File).name })), skipped: [], job: { id: 'lb_1', counts: { images: 55 } } }, 201);
+    });
+    await api.addLabelImages('lb_1', files, undefined, namedMeta);
+    expect(metaPayloads.map((m) => m.length)).toEqual([50, 5]);
+    expect(metaPayloads[0]![0]!.file).toBe('frame_0.jpg');
+    expect(metaPayloads[0]![49]!.file).toBe('frame_49.jpg');
+    expect(metaPayloads[1]![0]!.file).toBe('frame_50.jpg');
+    expect(metaPayloads[1]![4]!.file).toBe('frame_54.jpg');
+
+    // Positional slicing (entries omit `file`), unambiguous basename fallback, and ambiguous basename refusal.
+    const posMeta: UploadImageMeta[] = Array.from({ length: 55 }, (_, i) => ({ provenance: { clip: 'p.mp4', frame_index: i } }));
+    expect(selectChunkMeta(files.slice(50), 50, posMeta)?.map((m) => m.provenance?.frame_index)).toEqual([50, 51, 52, 53, 54]);
+    const pathMeta: UploadImageMeta[] = [
+      { file: 'clips/unique_a.jpg', provenance: { clip: 'a.mp4' } },
+      { file: 'dir1/dup.jpg', provenance: { clip: 'd1.mp4' } },
+      { file: 'dir2/dup.jpg', provenance: { clip: 'd2.mp4' } },
+    ];
+    expect(selectChunkMeta([{ name: 'unique_a.jpg' }, { name: 'dup.jpg' }, { name: 'dir2/dup.jpg' }], 0, pathMeta)?.map((m) => m.provenance?.clip))
+      .toEqual(['a.mp4', 'd2.mp4']);
+    // Exact verbatim match MUST win over an earlier nested file sharing the same basename.
+    expect(matchChunkMeta([{ name: 'nested/exact.jpg' }, { name: 'exact.jpg' }], [{ file: 'exact.jpg', provenance: { clip: 'top.mp4' } }])
+      .map((m) => m?.provenance?.clip ?? null)).toEqual([null, 'top.mp4']);
   });
 });
 
