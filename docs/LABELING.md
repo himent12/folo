@@ -47,8 +47,12 @@ images you may not share with them.
    boxes as you work. Use **Next unlabeled** to jump to an image that still needs boxes.
 
    To check one class at a time, choose a class and a status above the grid. The status counts and
-   the editor’s previous and next buttons follow that selection. **Show all** clears both filters
-   when they have no matches.
+   the editor’s previous and next buttons follow that selection. **Show all** clears active filters
+   when they have no matches. When a job contains frames mined from video (`provenance`), the toolbar also
+   offers **selection reason** (`Uncertain`, `Disappeared`, `Disagreement`, `Empty frame`, `Untouched test`)
+   and **split role** (`Train`, `Val`, `Untouched test`) filters alongside status and class, each tile
+   shows a compact provenance badge (clip, timestamp, split role, and top reasons), and unreviewed empty
+   model proposals show a `0 boxes · confirm empty` mark. Classic non-video jobs stay unchanged.
 
    With a keyboard, press `1`–`9` (or click the quick class
    bar) to switch the active drawing class or reclassify the selected box, `D` to duplicate the selected box, `P` (or
@@ -58,8 +62,13 @@ images you may not share with them.
    `Ctrl+Shift+Z`/`Ctrl+Y` (`⌘Shift+Z`/`⌘Y`) to redo across up to 200 states per image (held-arrow nudges or resizes
    group into one step until released; desktop viewports also show a compact keyboard hint strip). Saving marks it as labeled by hand
    and reviewed. With focus on the canvas, `Enter` saves and advances. `Ctrl+S` or `⌘S` saves and stays on
-   the image. Its tile then says Edited and Reviewed. When the agent's boxes are right, **Looks right** (Enter) marks them reviewed and opens the next
-   image to review; the To review and Reviewed filters and the count in the header show how far you are. A save or
+   the image. Its tile then says Edited and Reviewed. When the agent's boxes are right, **Looks right** (`Enter`) marks them reviewed and opens the next
+   image to review; for any frame carrying video provenance, the editor displays a **Video provenance**
+   inspector card (clip, timestamp and frame index, primary and optional comparison model, all selection reasons,
+   detail note, priority score, split role, and original proposed box count vs current boxes). For unreviewed
+   model-proposed frames (`source: "model"`), the primary approval action is labeled **Approve proposals** when boxes
+   were proposed or **Confirm empty frame** when 0 boxes were proposed (marking `reviewed: true` with `boxes: []`),
+   while drawing missed boxes saves them as hand-edited and reviewed (`source: "manual"`). The To review (`?show=review` or `?show=unreviewed`) and Reviewed filters, clip (`?clip=`), selection reason (`?reason=`), and split (`?split=`) pickers, and the count in the header show how far you are. A save or
    a Looks right is made on the boxes you see: if another tab, the CLI or an agent changed them first, nothing is
    saved or marked, your edits stay, and the editor shows the new boxes to look at again. To ask the agent for
    a correction, describe the change in the editor, for example “Tighten the box around the handle.” If the
@@ -70,13 +79,24 @@ images you may not share with them.
 
    For frames mined from video (`label_provenance` and `label_video_splits`), uploads can carry clip, timestamp,
    detector model, selection reasons, and initial model-proposed boxes (`source: "model"`, starting unreviewed so a
-   person checks or edits every frame, including empty frames). Dataset export supports `reviewed_only: true`,
-   `split_strategy: "temporal_blocks"` (separating `train`, checkpoint-selection `val` via `val_clips` / whole clips /
-   tail blocks, and an untouched `test` split via `test_clips` or `split_hint: "test"`), same-clip `guard_gap_s`, and
-   authoritative 64-bit `dHash` deduplication (`dedup_dhash_distance`, paired with a `64×36` local mean-luminance
-   check `dedup_local_luma` in video mode so fixed-camera moving subjects remain distinct while exact and re-encoded
-   repeats stay blocked across all splits); `POST /api/label/jobs/{id}/dataset/preview` previews the split and audit
-   warnings before exporting.
+   person checks or edits every frame, including empty frames). In Studio's **Create dataset** dialog, classic
+   non-video jobs keep their original defaults (**Reviewed truth only** off and **Random** split), while jobs with
+   video provenance or model proposals default to **Reviewed truth only** (`reviewed_only: true`) and video jobs
+   default to **Temporal blocks** (`split_strategy: "temporal_blocks"`, separating `train`, checkpoint-selection `val`
+   via `val_clips` / whole clips / tail blocks, and an untouched `test` split via `test_clips` or `split_hint: "test"`).
+   Under **Temporal blocks**, Studio exposes `Guard gap (s)` (`guard_gap_s`, default `15`, empty disables),
+   `Perceptual dedup distance` (`dedup_dhash_distance`, default `6`, empty uses exact SHA-256 only),
+   `Local motion check (64×36)` (`dedup_local_luma`, default on so fixed-camera moving subjects remain distinct while
+   exact and re-encoded repeats stay blocked across all splits), and mutually exclusive **Validation clips** and
+   **Untouched test clips** overrides populated from the job's clip metadata. A live **Split preview** panel calls
+   `POST /api/label/jobs/{id}/dataset/preview` as settings change, showing `Train`, `Val`, and `Untouched test` counts,
+   exclusions (`unreviewed`, `unlabeled`, `guard gap`, `near-duplicates`), minimum cross-split temporal gap and `dHash`
+   distance, and server warnings. Export waits for a fresh successful preview matching the current settings and is
+   disabled whenever `0` training images remain or when `reviewed_only` + `temporal_blocks` still has unreviewed
+   reserved untouched test frames. Switching a video job to **Random** requires explicit opt-in to retire clip
+   boundaries and any reserved untouched test holdout. Against older servers without `label_video_splits`, Studio hides the unsupported
+   safeguard controls, exports classic random train/val splits on plain jobs, and blocks silent export of unreviewed
+   model proposals or video jobs (including reserved untouched test frames).
 
 When two people edit a job, Studio and Desktop send the previous values of the fields they change.
 On servers with `label_job_expect`, a rename can save alongside an instruction edit. If both people
