@@ -232,20 +232,35 @@ function sampleScanRange(
   let lastTs = -1;
 
   if (burstCount === 1) {
-    const burstId = nextBurstId();
+    const spanMs = endMs - startMs;
     const minGapMs = Math.max(0, Math.round(minGapSec * 1000));
-    const effectiveK = minGapMs > 0 ? Math.min(k, Math.floor((endMs - startMs) / minGapMs) + 1) : k;
-    const stepMs = effectiveK > 1 ? Math.min(effStep * 1000, (endMs - startMs) / (effectiveK - 1)) : 0;
-    for (let f = 0; f < effectiveK; f++) {
-      const ts = clamp(Math.round(startMs + f * stepMs), startMs, endMs);
+    const effectiveCount = minGapMs > 0 ? Math.min(budget, Math.floor(spanMs / minGapMs) + 1) : budget;
+    if (effectiveCount <= 1 || spanMs === 0) {
+      const ts = Math.round((startMs + endMs) / 2);
+      return [{
+        clip: range.clip.clip,
+        timestampMs: ts,
+        frameIndex: frameIndexFor(ts, range.clip, 0),
+        burstId: nextBurstId(),
+        isBurstStart: true,
+        splitRole: range.splitRole,
+        representative: false,
+      }];
+    }
+    const stepMs = spanMs / (effectiveCount - 1);
+    const contiguous = stepMs <= effStep * 1000 * 1.5;
+    let burstId = nextBurstId();
+    for (let f = 0; f < effectiveCount; f++) {
+      const ts = f === effectiveCount - 1 ? endMs : clamp(Math.round(startMs + f * stepMs), startMs, endMs);
       if (ts <= lastTs) continue;
+      if (f > 0 && !contiguous) burstId = nextBurstId();
       lastTs = ts;
       out.push({
         clip: range.clip.clip,
         timestampMs: ts,
         frameIndex: frameIndexFor(ts, range.clip, out.length),
         burstId,
-        isBurstStart: f === 0,
+        isBurstStart: f === 0 || !contiguous,
         splitRole: range.splitRole,
         representative: false,
       });

@@ -2,11 +2,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MockApi } from '$lib/api/mock';
 import type { ScoredBox } from '$lib/api/types';
-import type { Detector, FoloTrackInputBox, Tracker } from '$lib/inference/browser';
-import { DEFAULT_DHASH_THRESHOLD, dhashRgba, hammingDistance } from './dhash';
+import type { BrowserEngine, Detector, FoloTrackInputBox, Tracker } from '$lib/inference/browser';
+import { DEFAULT_DHASH_THRESHOLD, dhashRgba, formatDhash, hammingDistance } from './dhash';
 import { createLoopedStressSource, createSyntheticVideoSource, type SyntheticVideoSource } from './fixtures';
 import {
   ReservedTestUploadConflictError,
+  UnreviewedTestHoldoutError,
   buildFineTuneTrainConfig,
   buildVideoDatasetRequest,
   evaluateBeforeAfterModels,
@@ -18,10 +19,12 @@ import {
 } from './handoff';
 import { framesAreNearDuplicates } from './ranking';
 import {
+  createHtmlVideoFrameSource,
   createServerFrameDetector,
   createWasmFrameDetector,
   encodeRgbaToBmp24,
   scanVideoClips,
+  uniqueClipName,
   type DecodedVideoFrame,
   type FrameDetector,
   type ScanProgress,
@@ -293,6 +296,147 @@ describe('video scanner orchestration', () => {
     const wasmBoxes = await wasmDet.detect(frame);
     expect(wasmBoxes).toHaveLength(1);
     expect(wasmBoxes[0]!.name).toBe('player');
+
+    // BrowserEngine adapter supplies a stable cache tag when file and tag are omitted so weights are cached across frames.
+    const seenTags: (string | null | undefined)[] = [];
+    const fakeEngine = {
+      async predict(req: { tag?: string | null }) {
+        seenTags.push(req.tag);
+        return {
+          model_id: 'm_srv',
+          image: { width: frame.width, height: frame.height },
+          boxes: [],
+          timing: { preprocess_ms: 1, inference_ms: 1, postprocess_ms: 1, total_ms: 3 },
+          device: 'wasm',
+        };
+      },
+    } as unknown as BrowserEngine;
+    const engineDet = createWasmFrameDetector({
+      engine: fakeEngine, modelId: 'm_srv', backend: 'cpu', download: async () => new ArrayBuffer(0),
+    });
+    await engineDet.detect(frame);
+    await engineDet.detect(await src.seekFrame(1000));
+    expect(seenTags).toHaveLength(2);
+    expect(typeof seenTags[0]).toBe('string');
+    expect(seenTags[0]!.length).toBeGreaterThan(0);
+    expect(seenTags[1]).toBe(seenTags[0]);
+  });
+
+  it('rejects duplicate clip names, cancels cleanly during encoding, and handles HTML video frame-0/abort/dispose', async () => {
+    const used = new Set<string>();
+    expect([uniqueClipName('game.mp4', used), uniqueClipName('game.mp4', used), uniqueClipName('game.mp4', used)])
+      .toEqual(['game.mp4', 'game-2.mp4', 'game-3.mp4']);
+
+    const dupA = createSyntheticVideoSource({ clip: 'game.mp4', durationMs: 4_000 });
+    const dupB = createSyntheticVideoSource({ clip: 'game.mp4', durationMs: 4_000 });
+    await expect(scanVideoClips({ sources: [dupA, dupB], detector: makeDetectorFromSources([dupA]) }))
+      .rejects.toThrow(/duplicate video clip name/i);
+
+    // Abort mid-materialize (after scan finishes and while re-encoding uncached winners): BOTH frame arrays must be empty.
+    const sTrain = createSyntheticVideoSource({ clip: 'enc-tr.mp4', durationMs: 6_000, role: 'train' });
+    const sTest = createSyntheticVideoSource({ clip: 'enc-te.mp4', durationMs: 6_000, role: 'test' });
+    const ctrl = new AbortController();
+    let encodes = 0;
+    const phases: string[] = [];
+    const encCancelled = await scanVideoClips({
+      sources: [sTrain, sTest],
+      detector: makeDetectorFromSources([sTrain, sTest]),
+      samplingConfig: { maxSamples: 12, strideSec: 1.0, representativeTestBudget: 4 },
+      selectionOptions: { budget: 6 },
+      maxCachedJpegs: 0, // force materialize to seek & encode every winner
+      signal: ctrl.signal,
+      encodeFrame: async (f) => {
+        encodes++;
+        if (encodes === 2) ctrl.abort();
+        return new Blob([`${f.clip}:${f.timestampMs}`], { type: 'image/jpeg' });
+      },
+      onProgress: (p) => phases.push(p.phase),
+    });
+    expect(encCancelled.cancelled).toBe(true);
+    expect(encCancelled.selectedFrames).toEqual([]);
+    expect(encCancelled.representativeFrames).toEqual([]);
+    expect(phases.at(-1)).toBe('cancelled');
+
+    // createHtmlVideoFrameSource: frame 0 at HAVE_METADATA resolves via loadeddata (no seek hang), abort & dispose clean up.
+    const origDoc = globalThis.document;
+    const origCreateUrl = URL.createObjectURL;
+    const origRevokeUrl = URL.revokeObjectURL;
+    let revoked = 0;
+    let createdVideo!: {
+      muted: boolean; playsInline: boolean; preload: string; readyState: number; videoWidth: number; videoHeight: number;
+      duration: number; _currentTime: number; _src: string; listeners: Map<string, Set<() => void>>;
+      src: string; currentTime: number;
+      addEventListener: (ev: string, fn: () => void) => void;
+      removeEventListener: (ev: string, fn: () => void) => void;
+      dispatch: (ev: string) => void;
+      pause: () => void; removeAttribute: (a: string) => void; load: () => void;
+    };
+    const fakeCanvas = {
+      width: 0, height: 0,
+      getContext: () => ({
+        drawImage: () => {},
+        getImageData: (_x: number, _y: number, w: number, h: number) => ({ data: new Uint8ClampedArray(w * h * 4).fill(128) }),
+      }),
+    };
+    vi.stubGlobal('document', {
+      createElement: (tag: string) => {
+        if (tag === 'canvas') return fakeCanvas;
+        const listeners = new Map<string, Set<() => void>>();
+        const vid = {
+          muted: false, playsInline: false, preload: '', readyState: 0, videoWidth: 16, videoHeight: 12, duration: 10,
+          _currentTime: 0, _src: '', listeners,
+          get src() { return this._src; },
+          set src(v: string) {
+            this._src = v;
+            // Fire loadedmetadata synchronously after listeners are attached -> readyState = 1 (HAVE_METADATA).
+            this.readyState = 1;
+            queueMicrotask(() => this.dispatch('loadedmetadata'));
+          },
+          get currentTime() { return this._currentTime; },
+          set currentTime(t: number) { this._currentTime = t; },
+          addEventListener(ev: string, fn: () => void) {
+            (listeners.get(ev) ?? listeners.set(ev, new Set()).get(ev)!).add(fn);
+          },
+          removeEventListener(ev: string, fn: () => void) { listeners.get(ev)?.delete(fn); },
+          dispatch(ev: string) { for (const fn of [...(listeners.get(ev) ?? [])]) fn(); },
+          pause() {}, removeAttribute() { this._src = ''; }, load() {},
+        };
+        createdVideo = vid;
+        return vid;
+      },
+    });
+    URL.createObjectURL = () => 'blob:fake-video';
+    URL.revokeObjectURL = () => { revoked++; };
+    try {
+      const htmlSrc = await createHtmlVideoFrameSource(new Blob(['vid'], { type: 'video/mp4' }), 'cam.mp4', { seekTimeoutMs: 600 });
+      // Frame 0 at readyState=1 (currentTime=0): resolves immediately when loadeddata fires without any seeked event!
+      const f0Promise = htmlSrc.seekFrame(0);
+      await Promise.resolve();
+      createdVideo.readyState = 2;
+      createdVideo.dispatch('loadeddata');
+      const f0 = await f0Promise;
+      expect(f0.width).toBe(16);
+      expect(f0.timestampMs).toBe(0);
+
+      // Aborting an in-flight seek rejects with AbortError and removes listeners.
+      const seekCtrl = new AbortController();
+      const abortSeek = htmlSrc.seekFrame(5_000, seekCtrl.signal);
+      await Promise.resolve();
+      seekCtrl.abort();
+      await expect(abortSeek).rejects.toMatchObject({ name: 'AbortError' });
+
+      // Disposing during an in-flight seek rejects cleanly, zeroes canvas, and revokes the object URL.
+      const disposeSeek = htmlSrc.seekFrame(7_000);
+      await Promise.resolve();
+      htmlSrc.dispose();
+      await expect(disposeSeek).rejects.toThrow(/disposed/i);
+      expect(fakeCanvas.width).toBe(0);
+      expect(revoked).toBe(1);
+    } finally {
+      URL.createObjectURL = origCreateUrl;
+      URL.revokeObjectURL = origRevokeUrl;
+      vi.stubGlobal('document', origDoc);
+    }
   });
 });
 
@@ -348,6 +492,20 @@ describe('video handoff end-to-end against MockApi', () => {
     expect(sampleMeta.meta.provenance?.proposed_boxes).toBe(0);
     expect(sampleMeta.meta.provenance?.dhash).toMatch(/^[0-9a-f]{16}$/);
 
+    // Degenerate < 1px predicted boxes are filtered out by toUploadMeta so server check_boxes never fails a batch.
+    const clampedMeta = toUploadMeta({
+      ...emptyFrame!,
+      candidate: {
+        ...emptyFrame!.candidate,
+        boxes: [
+          { class: 0, name: 'player', score: 0.8, x1: 10, y1: 10, x2: 10.4, y2: 30 },
+          { class: 0, name: 'player', score: 0.8, x1: -5, y1: 10, x2: 25, y2: 40 },
+        ],
+      },
+    });
+    expect(clampedMeta.meta.boxes).toEqual([{ class: 0, x1: 0, y1: 10, x2: 25, y2: 40 }]);
+    expect(clampedMeta.meta.provenance?.proposed_boxes).toBe(1);
+
     // 2. Upload review + untouched test frames to a new labeling job.
     const uploaded = await uploadVideoSelectionToJob(api, {
       jobName: 'court-active-loop',
@@ -367,9 +525,9 @@ describe('video handoff end-to-end against MockApi', () => {
     expect(unreviewedPage.total).toBe(uploaded.added.added.length);
     expect(reviewedPage0.total).toBe(0);
 
-    // 3. Confirm `reviewed_only: true` refuses export while frames are unreviewed.
+    // 3. Confirm `reviewed_only: true` refuses export while reserved test frames are unreviewed (`UnreviewedTestHoldoutError`).
     const exportReq = buildVideoDatasetRequest({ name: 'court-v1', guardGapSec: 15, dedupDhashDistance: DEFAULT_DHASH_THRESHOLD, dedupLocalLuma: true });
-    await expect(exportReviewedVideoDataset(api, uploaded.job.id, exportReq)).rejects.toThrow(/0 training images eligible.*unreviewed/i);
+    await expect(exportReviewedVideoDataset(api, uploaded.job.id, exportReq)).rejects.toBeInstanceOf(UnreviewedTestHoldoutError);
 
     // 4. Review all frames (editing one box + reviewing the rest) and confirm provenance survives edits & reviews.
     for (let i = 0; i < unreviewedPage.images.length; i++) {
@@ -459,6 +617,33 @@ describe('video handoff end-to-end against MockApi', () => {
     expect(evalUnmatched.comparison.verdict).toBe('unmatched');
     expect(evalUnmatched.comparison.settingDifferences.some((d) => /imgsz=640.*imgsz=512/.test(d))).toBe(true);
 
+    // Honest unmatched verdict when ground-truth box counts differ between sequential eval reports (e.g., labels edited).
+    let truthCallIdx = 0;
+    valSpy.mockImplementation(async (body) => {
+      const report = await origVal(body);
+      if (++truthCallIdx === 2 && report.thresholds) {
+        return {
+          ...report,
+          thresholds: {
+            ...report.thresholds,
+            per_class: report.thresholds.per_class.map((c, idx) => (idx === 0 ? { ...c, truths: c.truths + 5 } : c)),
+          },
+        };
+      }
+      return report;
+    });
+    const evalTruthDrift = await evaluateBeforeAfterModels(api, {
+      datasetId: dataset.id,
+      beforeModelId: 'm_shapes_e5',
+      afterModelId: finished.model_id!,
+      imgsz: 640,
+      conf: 0.25,
+      iou: 0.7,
+    });
+    expect(evalTruthDrift.comparison.settingsMatched).toBe(false);
+    expect(evalTruthDrift.comparison.verdict).toBe('unmatched');
+    expect(evalTruthDrift.comparison.settingDifferences.some((d) => /ground-truth box count differs/i.test(d))).toBe(true);
+
     // Fallback to `checkpoint_val` disclosure when dataset has no `test` split, and defaults conf to 0.001 (COCO mAP).
     valSpy.mockRestore();
     const valDefaultSpy = vi.spyOn(api, 'valModel');
@@ -504,10 +689,17 @@ describe('video handoff end-to-end against MockApi', () => {
       },
     });
 
-    // 1. Fresh job: reserved test frame MUST be uploaded FIRST so colliding train bytes cannot evict test on ingest.
+    // 1. Fresh job: reserved test frames are uploaded FIRST; distinct split provenance keeps both on ingest (matching Rust),
+    //    authoritative server dHash overwrites client-supplied values, and split-time dedup protects `test` and drops colliding `train`.
     const trainCollide = mkSelected('tr_dup', 'train-dup.bmp', 'train', sharedBlob, false);
     const trainUnique = mkSelected('tr_ok', 'train-ok.bmp', 'train', otherBlob, false);
-    const repTest = mkSelected('te_res', 'test-reserved.bmp', 'test', sharedBlob, true);
+    const repTest: SelectedVideoFrame = {
+      ...mkSelected('te_res', 'test-reserved.bmp', 'test', sharedBlob, true),
+      candidate: { ...mkSelected('te_res', 'test-reserved.bmp', 'test', sharedBlob, true).candidate, dhash: 0x1234_5678_9abc_def0n },
+    };
+
+    const sys = await api.system();
+    expect(sys.features).toEqual(expect.arrayContaining(['label_provenance', 'label_video_splits']));
 
     const freshRes = await uploadVideoSelectionToJob(api, {
       jobName: 'test-first-order',
@@ -518,41 +710,50 @@ describe('video handoff end-to-end against MockApi', () => {
     expect(freshRes.uploadedFiles).toEqual(['test-reserved.bmp', 'train-dup.bmp', 'train-ok.bmp']);
     expect(freshRes.skippedTestFrames).toEqual([]);
     expect(freshRes.testUploadConflict).toBeNull();
-    // Reserved test frame survived ingest; colliding train frame was the one skipped by SHA-256 dedup!
+    // Both distinct provenance copies enter the job (matching Rust), and client-spoofed dhash was overwritten by decoded dhash!
     expect(freshRes.added.added.map((im) => [im.file, im.provenance?.split_hint])).toEqual([
       ['test-reserved.bmp', 'test'],
+      ['train-dup.bmp', 'train'],
       ['train-ok.bmp', 'train'],
     ]);
-    expect(freshRes.added.skipped.map((s) => s.file)).toEqual(['train-dup.bmp']);
+    expect(freshRes.added.added[0]!.provenance?.dhash).toBe(formatDhash(dhashRgba(fShared.rgba, fShared.width, fShared.height)));
 
-    // 2. Existing job with an already-reviewed non-test image sharing exact bytes with a reserved test frame:
-    //    must refuse by default (or report explicit conflict when allowSkippedTest: true) and NEVER overwrite reviewed labels!
-    const existing = await api.createLabelJob({ name: 'existing-reviewed', classes: ['player'] });
-    const seedUpload = await uploadVideoSelectionToJob(api, {
-      existingJobId: existing.id,
-      selectedFrames: [trainCollide],
-    });
+    // 2. Leakage guard: if only the `train` copy is reviewed while the reserved `test` copy is still unreviewed,
+    //    `exportReviewedVideoDataset` MUST refuse with `UnreviewedTestHoldoutError` so `train-dup.bmp` cannot leak!
+    const trainImgs = freshRes.added.added.filter((im) => im.provenance?.split_hint === 'train');
+    for (const im of trainImgs) await api.reviewLabelImage(freshRes.job.id, im.id, true);
+    const splitReq = buildVideoDatasetRequest({ valFraction: 0, guardGapSec: 15, dedupDhashDistance: null });
+    await expect(exportReviewedVideoDataset(api, freshRes.job.id, splitReq)).rejects.toBeInstanceOf(UnreviewedTestHoldoutError);
+
+    // Once the reserved test copy is reviewed, exact dedup protects `test` and drops `train-dup.bmp` even without a dHash threshold!
+    const testImg = freshRes.added.added.find((im) => im.provenance?.split_hint === 'test')!;
+    await api.reviewLabelImage(freshRes.job.id, testImg.id, true);
+    const { preview: dedupPrev } = await exportReviewedVideoDataset(api, freshRes.job.id, splitReq);
+    expect(dedupPrev.test_images).toBe(1);
+    expect(dedupPrev.train_images).toBe(1);
+    expect(dedupPrev.excluded_near_duplicates).toBe(1);
+
+    // 3. Re-uploading an exact duplicate reserved test frame (same bytes + provenance) skips on ingest -> ReservedTestUploadConflictError,
+    //    never modifying existing reviewed labels!
     const reviewedBox = { class: 0, x1: 12, y1: 12, x2: 30, y2: 30 };
-    const origImg = seedUpload.added.added[0]!;
-    await api.updateLabelImage(existing.id, origImg.id, [reviewedBox]);
+    await api.updateLabelImage(freshRes.job.id, testImg.id, [reviewedBox]);
 
     const conflictErr = await uploadVideoSelectionToJob(api, {
-      existingJobId: existing.id,
-      selectedFrames: [trainUnique],
+      existingJobId: freshRes.job.id,
+      selectedFrames: [],
       representativeFrames: [repTest],
     }).catch((e: unknown) => e);
     expect(conflictErr).toBeInstanceOf(ReservedTestUploadConflictError);
     expect((conflictErr as ReservedTestUploadConflictError).skippedTestFrames.map((s) => s.file)).toEqual(['test-reserved.bmp']);
 
-    // Verify existing reviewed image labels and split_hint were NEVER rewritten!
-    const afterConflict = (await api.labelImages(existing.id, { ids: [origImg.id] })).images[0]!;
+    const afterConflict = (await api.labelImages(freshRes.job.id, { ids: [testImg.id] })).images[0]!;
     expect(afterConflict.reviewed).toBe(true);
     expect(afterConflict.boxes).toEqual([reviewedBox]);
-    expect(afterConflict.provenance?.split_hint).toBe('train');
+    expect(afterConflict.provenance?.split_hint).toBe('test');
 
     // With allowSkippedTest: true, returns explicit skippedTestFrames & actionable testUploadConflict instead of throwing.
     const allowedRes = await uploadVideoSelectionToJob(api, {
-      existingJobId: existing.id,
+      existingJobId: freshRes.job.id,
       selectedFrames: [],
       representativeFrames: [repTest],
       allowSkippedTest: true,
@@ -560,5 +761,68 @@ describe('video handoff end-to-end against MockApi', () => {
     expect(allowedRes.skippedTestFrames.map((s) => s.file)).toEqual(['test-reserved.bmp']);
     expect(allowedRes.testUploadConflict).toMatch(/reserved test holdout conflict/i);
     expect(allowedRes.warnings).toEqual([allowedRes.testUploadConflict]);
+  });
+
+  it('matches Rust server split guard-gap ordering, untimed test protection, and strict clip validation in MockApi', async () => {
+    const api = new MockApi('normal', 0);
+    const job = await api.createLabelJob({ name: 'mock-parity', classes: ['player'] });
+    const makeBmp = (seed: number) => {
+      const rgba = new Uint8ClampedArray(32 * 24 * 4);
+      for (let i = 0; i < 32 * 24; i++) {
+        rgba[i * 4] = (i * 7 + seed * 41) & 0xff;
+        rgba[i * 4 + 1] = (i * 13 + seed * 19) & 0xff;
+        rgba[i * 4 + 2] = (i * 29 + seed * 53) & 0xff;
+        rgba[i * 4 + 3] = 255;
+      }
+      return encodeRgbaToBmp24(rgba, 32, 24);
+    };
+
+    // Same-clip train=0s, train=100s, val=105s with guard_gap_s=15: must trim train=100s to preserve val (1 train / 1 val).
+    const f0 = new File([makeBmp(1)], 't0.bmp', { type: 'image/bmp' });
+    const f1 = new File([makeBmp(2)], 't100.bmp', { type: 'image/bmp' });
+    const f2 = new File([makeBmp(3)], 'v105.bmp', { type: 'image/bmp' });
+    const fUntimedTest = new File([makeBmp(4)], 'utest.bmp', { type: 'image/bmp' });
+    const fTrainOnUntimedClip = new File([makeBmp(5)], 'utrain.bmp', { type: 'image/bmp' });
+    const added = await api.addLabelImages(job.id, [f0, f1, f2, fUntimedTest, fTrainOnUntimedClip], undefined, [
+      { file: 't0.bmp', boxes: [], provenance: { clip: 'clip_a.mp4', timestamp_ms: 0, split_hint: 'train' } },
+      { file: 't100.bmp', boxes: [], provenance: { clip: 'clip_a.mp4', timestamp_ms: 100_000, split_hint: 'train' } },
+      { file: 'v105.bmp', boxes: [], provenance: { clip: 'clip_a.mp4', timestamp_ms: 105_000, split_hint: 'val' } },
+      { file: 'utest.bmp', boxes: [], provenance: { clip: 'clip_u.mp4', split_hint: 'test' } },
+      { file: 'utrain.bmp', boxes: [], provenance: { clip: 'clip_u.mp4', timestamp_ms: 50_000, split_hint: 'train' } },
+    ]);
+    for (const im of added.added) await api.reviewLabelImage(job.id, im.id, true);
+
+    const prev = await api.previewLabelDataset(job.id, {
+      reviewed_only: true, split_strategy: 'temporal_blocks', guard_gap_s: 15, val_fraction: 0.2,
+    });
+    // train=100s trimmed to protect val=105s; utrain.bmp excluded to protect untimed reserved test utest.bmp!
+    expect([prev.train_images, prev.val_images, prev.test_images]).toEqual([1, 1, 1]);
+    expect(prev.excluded_guard_gap).toBe(2);
+    expect(prev.test_clips).toEqual(['clip_u.mp4']);
+
+    // val_fraction=0 must override split_hint:'val' (leaving val_images = 0).
+    const noVal = await api.previewLabelDataset(job.id, {
+      reviewed_only: true, split_strategy: 'temporal_blocks', guard_gap_s: 15, val_fraction: 0,
+    });
+    expect(noVal.val_images).toBe(0);
+    expect(noVal.train_images).toBe(3);
+
+    // Unmatched val_clips/test_clips warn in preview and refuse export with 400 invalid_dataset.
+    const badPrev = await api.previewLabelDataset(job.id, {
+      reviewed_only: true, split_strategy: 'temporal_blocks', test_clips: ['clip_u.mp4', 'typo.mp4'],
+    });
+    expect((badPrev.warnings ?? []).some((w) => /typo\.mp4/.test(w))).toBe(true);
+    await expect(api.createLabelDataset(job.id, {
+      reviewed_only: true, split_strategy: 'temporal_blocks', test_clips: ['clip_u.mp4', 'typo.mp4'],
+    })).rejects.toMatchObject({ status: 400, code: 'invalid_dataset' });
+
+    // Non-video job omits empty clip arrays on the wire.
+    const plainJob = await api.createLabelJob({ name: 'plain-imgs', classes: ['player'] });
+    const pAdded = await api.addLabelImages(plainJob.id, [new File([makeBmp(10)], 'a.bmp', { type: 'image/bmp' }), new File([makeBmp(11)], 'b.bmp', { type: 'image/bmp' })]);
+    for (const im of pAdded.added) await api.updateLabelImage(plainJob.id, im.id, []);
+    const plainPrev = await api.previewLabelDataset(plainJob.id, { val_fraction: 0.5 });
+    expect(plainPrev.train_clips).toBeUndefined();
+    expect(plainPrev.val_clips).toBeUndefined();
+    expect(plainPrev.test_clips).toBeUndefined();
   });
 });

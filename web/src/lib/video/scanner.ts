@@ -68,10 +68,29 @@ export interface ScanVideoResult {
 const DEFAULT_SEEK_TIMEOUT_MS = 8_000;
 const DEFAULT_METADATA_TIMEOUT_MS = 10_000;
 const DEFAULT_MAX_CACHED_JPEGS = 64;
+let nextWasmTagSeq = 0;
 
 const abortError = () => new DOMException('Video scan aborted.', 'AbortError');
 const isAbortError = (err: unknown) =>
   (err instanceof DOMException && err.name === 'AbortError') || (err instanceof Error && err.name === 'AbortError');
+
+/** Disambiguates duplicate video clip names (e.g. two `game.mp4` files from different folders) while preserving extensions. */
+export function uniqueClipName(raw: string, used: Set<string>): string {
+  const base = raw.trim() || 'video.mp4';
+  if (!used.has(base)) {
+    used.add(base);
+    return base;
+  }
+  const dot = base.lastIndexOf('.');
+  const [stem, ext] = dot > 0 ? [base.slice(0, dot), base.slice(dot)] : [base, ''];
+  for (let k = 2; ; k++) {
+    const candidate = `${stem}-${k}${ext}`;
+    if (!used.has(candidate)) {
+      used.add(candidate);
+      return candidate;
+    }
+  }
+}
 
 function sanitizeStem(name: string): string {
   const stem = name.replace(/\.[^.]+$/, '').replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^_+|_+$/g, '');
@@ -156,15 +175,19 @@ export async function createHtmlVideoFrameSource(file: File | Blob, clipName?: s
   }
   const clip = clipName?.trim() || ('name' in file && typeof file.name === 'string' && file.name ? file.name : 'video.mp4');
   const url = URL.createObjectURL(file);
-  const video = Object.assign(document.createElement('video'), { muted: true, playsInline: true, preload: 'auto', src: url });
+  const video = Object.assign(document.createElement('video'), { muted: true, playsInline: true, preload: 'auto' });
   const seekTimeoutMs = Math.max(500, opts?.seekTimeoutMs ?? DEFAULT_SEEK_TIMEOUT_MS);
   const metadataTimeoutMs = Math.max(500, opts?.metadataTimeoutMs ?? DEFAULT_METADATA_TIMEOUT_MS);
   let disposed = false;
+  let cancelPendingSeek: ((err: Error) => void) | null = null;
 
   const cleanupUrl = () => {
     if (disposed) return;
     disposed = true;
+    const pending = cancelPendingSeek;
+    cancelPendingSeek = null;
     video.pause(); video.removeAttribute('src'); video.load(); URL.revokeObjectURL(url);
+    pending?.(new Error(`VideoFrameSource for "${clip}" has been disposed.`));
   };
 
   try {
@@ -179,7 +202,10 @@ export async function createHtmlVideoFrameSource(file: File | Blob, clipName?: s
       const onLoaded = () => finish();
       const onError = () => finish(new Error(`Could not decode metadata for video "${clip}".`));
       const timer = setTimeout(() => finish(new Error(`Timed out loading video metadata for "${clip}".`)), metadataTimeoutMs);
+      // Attach listeners BEFORE assigning `video.src` so synchronous/fast metadata loads are never missed.
       video.addEventListener('loadedmetadata', onLoaded); video.addEventListener('error', onError);
+      video.src = url;
+      if (video.readyState >= 1) finish();
     });
   } catch (err) {
     cleanupUrl();
@@ -198,26 +224,46 @@ export async function createHtmlVideoFrameSource(file: File | Blob, clipName?: s
     async seekFrame(timestampMs: number, signal?: AbortSignal): Promise<DecodedVideoFrame> {
       if (disposed) throw new Error(`VideoFrameSource for "${clip}" has been disposed.`);
       if (signal?.aborted) throw abortError();
-      const targetSec = Math.min(Math.max(0, durationSec - 0.05), Math.max(0, timestampMs / 1000));
-      if (Math.abs(video.currentTime - targetSec) > 0.002 || video.readyState < 2) {
+      const targetSec = durationSec > 0 ? Math.min(Math.max(0, durationSec - 0.05), Math.max(0, timestampMs / 1000)) : 0;
+      const needsSeek = Math.abs(video.currentTime - targetSec) > 0.002;
+      const needsData = video.readyState < 2;
+      if (needsSeek || needsData) {
         await new Promise<void>((resolve, reject) => {
           let settled = false;
+          let seeked = !needsSeek;
           const settle = (err?: unknown) => {
             if (settled) return;
             settled = true; clearTimeout(timer);
-            video.removeEventListener('seeked', onSeeked); video.removeEventListener('error', onError);
+            if (cancelPendingSeek === onDispose) cancelPendingSeek = null;
+            video.removeEventListener('seeked', onSeeked);
+            video.removeEventListener('loadeddata', onData);
+            video.removeEventListener('canplay', onData);
+            video.removeEventListener('error', onError);
             signal?.removeEventListener('abort', onAbort);
             if (err) reject(err); else resolve();
           };
-          const onSeeked = () => settle();
+          const maybeReady = () => { if (seeked && video.readyState >= 2) settle(); };
+          const onSeeked = () => { seeked = true; maybeReady(); };
+          const onData = () => { maybeReady(); };
           const onError = () => settle(new Error(`Seek failed on "${clip}" at ${timestampMs} ms.`));
           const onAbort = () => settle(abortError());
+          const onDispose = (err: Error) => settle(err);
           const timer = setTimeout(() => settle(new Error(`Seek timed out on "${clip}" at ${timestampMs} ms.`)), seekTimeoutMs);
-          video.addEventListener('seeked', onSeeked); video.addEventListener('error', onError);
+          cancelPendingSeek = onDispose;
+          // Listen for `loadeddata`/`canplay` alongside `seeked` so frame 0 at HAVE_METADATA never hangs waiting for a no-op seek.
+          video.addEventListener('seeked', onSeeked);
+          video.addEventListener('loadeddata', onData);
+          video.addEventListener('canplay', onData);
+          video.addEventListener('error', onError);
           signal?.addEventListener('abort', onAbort, { once: true });
-          video.currentTime = targetSec;
+          if (needsSeek) {
+            video.currentTime = targetSec;
+          } else if (video.readyState >= 2) {
+            settle();
+          }
         });
       }
+      if (disposed) throw new Error(`VideoFrameSource for "${clip}" has been disposed.`);
       if (signal?.aborted) throw abortError();
       ctx.drawImage(video, 0, 0, width, height);
       return { clip, timestampMs: Math.round(targetSec * 1000), width, height, rgba: ctx.getImageData(0, 0, width, height).data };
@@ -255,6 +301,9 @@ export function createWasmFrameDetector(opts: WasmFrameDetectorOptions): FrameDe
     };
   }
   const encode = opts.encodeFrame ?? ((f: DecodedVideoFrame) => encodeFrameToJpeg(f, opts.jpegQuality ?? 0.9));
+  // BrowserEngine only caches a server detector when `file` or `tag` is present; assign an adapter-scoped
+  // fallback tag when neither is supplied so a 360-frame scan downloads and compiles the model once.
+  const cacheTag = opts.tag?.trim() || (opts.file ? undefined : `video-scan:${opts.modelId}:${++nextWasmTagSeq}`);
   return {
     modelId: opts.modelId, modelName: opts.modelName,
     async detect(frame: DecodedVideoFrame, signal?: AbortSignal): Promise<ScoredBox[]> {
@@ -262,7 +311,7 @@ export function createWasmFrameDetector(opts: WasmFrameDetectorOptions): FrameDe
       const blob = frame.blob ?? await encode(frame);
       if (signal?.aborted) throw abortError();
       const pred = await opts.engine.predict({
-        modelId: opts.modelId, file: opts.file ?? null, download: opts.download, tag: opts.tag,
+        modelId: opts.modelId, file: opts.file ?? null, download: opts.download, tag: cacheTag,
         weightsFormat: opts.weightsFormat, backend: opts.backend, precision: opts.precision, signal,
         image: () => Promise.resolve(blob), imageKey: `${frame.clip}:${frame.timestampMs}`,
         options: { conf: opts.conf ?? 0.25, iou: opts.iou ?? 0.7, maxDet: opts.maxDet ?? 300 },
@@ -284,7 +333,18 @@ export async function scanVideoClips(opts: ScanVideoOptions): Promise<ScanVideoR
   const encode = opts.encodeFrame ?? ((f: DecodedVideoFrame) => encodeFrameToJpeg(f, opts.jpegQuality ?? 0.9));
   const maxCachedJpegs = Math.max(0, Math.floor(opts.maxCachedJpegs ?? DEFAULT_MAX_CACHED_JPEGS));
   const burstStepSec = opts.samplingConfig?.burstStepSec ?? DEFAULT_SAMPLING_CONFIG.burstStepSec;
-  const burstResetGapMs = Math.max(100, opts.burstResetGapMs ?? Math.max(2500, Math.round(burstStepSec * 2500)));
+  const strideSec = opts.samplingConfig?.strideSec ?? DEFAULT_SAMPLING_CONFIG.strideSec;
+  const burstResetGapMs = Math.max(100, opts.burstResetGapMs ?? Math.max(2500, Math.round(Math.max(burstStepSec, strideSec) * 2500)));
+
+  const seenClips = new Set<string>();
+  for (const s of opts.sources) {
+    const key = s.clip.trim();
+    if (!key) throw new Error('VideoFrameSource `clip` must be a non-empty unique clip name.');
+    if (seenClips.has(key)) {
+      throw new Error(`Duplicate video clip name "${s.clip}" in scanVideoClips; assign a unique clip name to each source (e.g. via uniqueClipName).`);
+    }
+    seenClips.add(key);
+  }
 
   const clipSpecs: ClipSpec[] = opts.sources.map((s) => ({ clip: s.clip, durationSec: s.durationMs / 1000, fps: s.fps, role: s.role }));
   opts.onProgress?.({ clipIndex: 0, clipName: opts.sources[0]?.clip ?? '', processedSamples: 0, totalSamples: 0, candidatesFound: 0, phase: 'planning' });
@@ -328,6 +388,7 @@ export async function scanVideoClips(opts: ScanVideoOptions): Promise<ScanVideoR
       blobCache.delete(evictKey);
     }
     const blob = frame.blob ?? await encode(frame);
+    if (signal?.aborted) return;
     if (blobCache.size >= maxCachedJpegs) {
       let evictKey: string | null = null;
       let evictScore = Infinity;
@@ -381,6 +442,7 @@ export async function scanVideoClips(opts: ScanVideoOptions): Promise<ScanVideoR
             splitHint: 'test', representative: true,
           });
           await maybeCacheBlob(id, frame, 0, true);
+          if (signal?.aborted) { cancelled = true; break outer; }
         } else {
           if (pt.isBurstStart || prevWasRep || (prevScanTs !== null && (frame.timestampMs - prevScanTs) > burstResetGapMs)) {
             tracker?.reset();
@@ -424,6 +486,7 @@ export async function scanVideoClips(opts: ScanVideoOptions): Promise<ScanVideoR
             priorityScore, splitHint: pt.splitRole, representative: false,
           });
           await maybeCacheBlob(id, frame, priorityScore, false);
+          if (signal?.aborted) { cancelled = true; break outer; }
         }
 
         processedSamples++;
@@ -454,12 +517,15 @@ export async function scanVideoClips(opts: ScanVideoOptions): Promise<ScanVideoR
           if (!src) throw new Error(`Missing VideoFrameSource for clip "${candidate.clip}" during frame encoding.`);
           try {
             const frame = await src.seekFrame(candidate.timestampMs, signal);
+            if (signal?.aborted) { cancelled = true; break; }
             blob = frame.blob ?? await encode(frame);
+            if (signal?.aborted) { cancelled = true; break; }
           } catch (err) {
             if (signal?.aborted || isAbortError(err)) { cancelled = true; break; }
             throw err;
           }
         }
+        if (signal?.aborted) { cancelled = true; break; }
         const ext = blob.type === 'image/bmp' ? 'bmp' : blob.type === 'image/png' ? 'png' : 'jpg';
         out.push({ candidate, blob, fileName: frameFileName(candidate.clip, candidate.timestampMs, candidate.frameIndex, ext) });
       }
@@ -467,15 +533,27 @@ export async function scanVideoClips(opts: ScanVideoOptions): Promise<ScanVideoR
     };
 
     const selectedFrames = await materialize(selection.selected);
-    const representativeFrames = cancelled ? [] : await materialize(selection.representativeTest);
+    const representativeFrames = cancelled || signal?.aborted ? [] : await materialize(selection.representativeTest);
+    if (signal?.aborted) cancelled = true;
+
+    if (cancelled) {
+      opts.onProgress?.({
+        clipIndex: lastClipIndex, clipName: lastClipName, processedSamples, totalSamples,
+        candidatesFound: 0, phase: 'cancelled',
+      });
+      return {
+        plan, selectedFrames: [], representativeFrames: [], selection: selectReviewFrames([], opts.selectionOptions),
+        warnings, cancelled: true, decodedFrames, elapsedMs: Date.now() - startedAt, usedTracker, maxRetainedBlobs,
+      };
+    }
 
     opts.onProgress?.({
       clipIndex: lastClipIndex, clipName: lastClipName, processedSamples, totalSamples,
-      candidatesFound: selectedFrames.length + representativeFrames.length, phase: cancelled ? 'cancelled' : 'done',
+      candidatesFound: selectedFrames.length + representativeFrames.length, phase: 'done',
     });
     return {
-      plan, selectedFrames: cancelled ? [] : selectedFrames, representativeFrames, selection, warnings,
-      cancelled, decodedFrames, elapsedMs: Date.now() - startedAt, usedTracker, maxRetainedBlobs,
+      plan, selectedFrames, representativeFrames, selection, warnings,
+      cancelled: false, decodedFrames, elapsedMs: Date.now() - startedAt, usedTracker, maxRetainedBlobs,
     };
   } finally {
     blobCache.clear();

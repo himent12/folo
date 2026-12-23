@@ -250,6 +250,31 @@ describe('dhash', () => {
     expect(lumaGridsNearDuplicate(base, spied)).toBe(false);
     expect(reads).toBe(7);
   });
+
+  it('matches Rust-generated golden dHash and 64x36 luma vectors on nonuniform RGB and uneven dimensions', () => {
+    const fnv1a32 = (bytes: Uint8Array): string => {
+      let h = 0x811c9dc5;
+      for (let i = 0; i < bytes.length; i++) h = Math.imul(h ^ bytes[i]!, 0x01000193);
+      return (h >>> 0).toString(16).padStart(8, '0');
+    };
+    const cases: { w: number; h: number; dhash: string; fnv: string; sample: number[] }[] = [
+      { w: 17, h: 13, dhash: 'f555a57a538cfc88', fnv: '1f9ac51c', sample: [46, 100, 127, 98, 98] },
+      { w: 80, h: 50, dhash: 'aa5595aa5295aaca', fnv: '86015f77', sample: [46, 77, 142, 157, 73] },
+      { w: 7, h: 5, dhash: '36f6e0c0c0c08000', fnv: 'fb2dbbed', sample: [46, 94, 170, 79, 79] },
+      { w: 23, h: 5, dhash: '81832e0a3a3270c4', fnv: '507f9e43', sample: [46, 148, 41, 76, 76] },
+    ];
+    for (const c of cases) {
+      const rgb = makeRgb(c.w, c.h, (x, y) => [
+        (x * 37 + y * 17 + x * y * 3) % 251,
+        (x * 13 + y * 53 + 29) % 256,
+        255 - ((x * 23 + y * 11) % 256),
+      ]);
+      expect(formatDhash(dhashRgb(rgb, c.w, c.h))).toBe(c.dhash);
+      const grid = lumaGrid64x36Rgb(rgb, c.w, c.h);
+      expect(fnv1a32(grid)).toBe(c.fnv);
+      expect([grid[0], grid[31], grid[64 * 17 + 33], grid[64 * 35 + 62], grid[64 * 35 + 63]]).toEqual(c.sample);
+    }
+  });
 });
 
 describe('sampling', () => {
@@ -342,6 +367,12 @@ describe('sampling', () => {
     expect(shortPlan.samples.every((p) => p.burstId === 0)).toBe(true);
     expect(shortPlan.samples.filter((p) => p.isBurstStart).length).toBe(1);
     expect(shortPlan.samples[0]!.isBurstStart).toBe(true);
+
+    // Single-burst fallback on a long clip spreads all budgeted frames to EOF instead of packing at t=0.
+    const sparse = planVideoSampling([{ clip: 'long.mp4', durationSec: 120, role: 'train' }], { maxSamples: 8, burstFrames: 6 });
+    expect(sparse.samples.length).toBe(8);
+    expect(sparse.samples[0]!.timestampMs).toBe(0);
+    expect(sparse.samples.at(-1)!.timestampMs / 1000).toBeGreaterThanOrEqual(119.5);
   });
 });
 
@@ -370,6 +401,15 @@ describe('signals', () => {
     expect(conflict.ambiguousPairs).toBe(1);
     expect(conflict.score).toBeGreaterThan(0.7);
     expect(conflict.detail).toContain('class conflict');
+
+    // Boxes below confThreshold are ignored for minScore and ambiguousPairs.
+    const subThresh = scoreUncertainty([
+      box(0, 100, 100, 200, 200, 0.9, 'car'),
+      box(1, 102, 102, 198, 198, 0.05, 'truck'),
+    ], { confThreshold: 0.25 });
+    expect(subThresh.score).toBe(0);
+    expect(subThresh.ambiguousPairs).toBe(0);
+    expect(subThresh.minScore).toBe(0.9);
   });
 
   it('detects interior disappearances, bridged flickers, empty drops, border exits, burst resets, and IoU fallback', () => {
@@ -888,5 +928,14 @@ describe('ranking', () => {
       { budget: 20 },
     );
     expect(trainOnlyRes.warnings.some((w) => /no validation or untouched representative test/i.test(w))).toBe(true);
+
+    // Non-representative `test` candidates are ignored with an explicit warning and never routed into `val`.
+    const badTestRes = selectReviewFrames([
+      makeCandidate({ id: 'tr_1', clip: 'a.mp4', timestampMs: 1000, dhash: sceneDhash(9001), priorityScore: 0.9, splitHint: 'train' }),
+      makeCandidate({ id: 'bad_test', clip: 'c.mp4', timestampMs: 2000, dhash: sceneDhash(9002), priorityScore: 0.95, splitHint: 'test', representative: false }),
+    ], { budget: 10 });
+    expect(badTestRes.selected.map((f) => f.id)).toEqual(['tr_1']);
+    expect(badTestRes.representativeTest).toEqual([]);
+    expect(badTestRes.warnings.some((w) => /non-representative 'test'/i.test(w))).toBe(true);
   });
 });

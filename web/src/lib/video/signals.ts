@@ -91,7 +91,8 @@ export function scoreUncertainty(boxes: readonly ScoredBox[], opts?: Uncertainty
   const uncertainMaxConf = Math.max(confThreshold, opts?.uncertainMaxConf ?? 0.6);
   const duplicateIoU = opts?.duplicateIoU ?? 0.55;
 
-  if (boxes.length === 0) {
+  const active = boxes.filter((b) => b.score >= confThreshold);
+  if (active.length === 0) {
     return { score: 0, uncertainCount: 0, ambiguousPairs: 0, minScore: null, detail: null };
   }
 
@@ -100,9 +101,9 @@ export function scoreUncertainty(boxes: readonly ScoredBox[], opts?: Uncertainty
   let maxBoxUncertainty = 0;
   const bandSpan = Math.max(1e-6, uncertainMaxConf - confThreshold);
 
-  for (const b of boxes) {
+  for (const b of active) {
     if (b.score < minScore) minScore = b.score;
-    if (b.score >= confThreshold && b.score <= uncertainMaxConf) {
+    if (b.score <= uncertainMaxConf) {
       uncertainCount++;
       // Highest priority near the confidence threshold or mid-band uncertainty.
       const frac = (b.score - confThreshold) / bandSpan;
@@ -112,10 +113,10 @@ export function scoreUncertainty(boxes: readonly ScoredBox[], opts?: Uncertainty
   }
 
   let ambiguousPairs = 0;
-  for (let i = 0; i < boxes.length; i++) {
-    const a = boxes[i]!;
-    for (let j = i + 1; j < boxes.length; j++) {
-      const b = boxes[j]!;
+  for (let i = 0; i < active.length; i++) {
+    const a = active[i]!;
+    for (let j = i + 1; j < active.length; j++) {
+      const b = active[j]!;
       if (a.class !== b.class && boxIoU(a, b) >= duplicateIoU) {
         ambiguousPairs++;
       }

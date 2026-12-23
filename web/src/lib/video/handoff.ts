@@ -1,7 +1,7 @@
 // Video active-learning handoff orchestration: labeling upload, reviewed dataset export, confirmed fine-tuning, and matched before/after eval.
 import type { Api } from '$lib/api/client';
 import type {
-  Augment, Compute, CreateRunOptions, Dataset, Device, LabelDatasetRequest, LabelImagesAdded, LabelJob,
+  Augment, Compute, CreateRunOptions, Dataset, Device, LabelDatasetRequest, LabelImage, LabelImagesAdded, LabelJob,
   LabelSplitStrategy, LabelSplitSummary, Model, Optimizer, Run, SkippedImage, Split, TrainConfig, UploadImageMeta, ValReport,
 } from '$lib/api/types';
 import type { UploadProgress } from '$lib/api/upload';
@@ -64,6 +64,18 @@ export class ReservedTestUploadConflictError extends Error {
   ) {
     super(message);
     this.name = 'ReservedTestUploadConflictError';
+  }
+}
+
+/** Thrown when `reviewed_only` export is attempted while reserved `test` holdout frames remain unreviewed in the job. */
+export class UnreviewedTestHoldoutError extends Error {
+  constructor(
+    message: string,
+    readonly unreviewedTestImages: readonly LabelImage[],
+    readonly jobId: string,
+  ) {
+    super(message);
+    this.name = 'UnreviewedTestHoldoutError';
   }
 }
 
@@ -155,7 +167,15 @@ export function toUploadMeta(frame: SelectedVideoFrame | CandidateFrame, opts?: 
   const ext = blob.type === 'image/bmp' ? 'bmp' : blob.type === 'image/png' ? 'png' : 'jpg';
   const fileName = opts?.fileName ?? (isSelectedFrame(frame) ? frame.fileName : frameFileName(candidate.clip, candidate.timestampMs, candidate.frameIndex, ext));
   const file = new File([blob], fileName, { type: blob.type || 'image/jpeg' });
-  const boxes = candidate.boxes.map(({ class: cls, x1, y1, x2, y2 }) => ({ class: cls, x1, y1, x2, y2 }));
+  const boxes = candidate.boxes.flatMap(({ class: cls, x1, y1, x2, y2 }) => {
+    if (![x1, y1, x2, y2].every(Number.isFinite)) return [];
+    const cx1 = Math.min(candidate.width, Math.max(0, Math.min(x1, x2)));
+    const cy1 = Math.min(candidate.height, Math.max(0, Math.min(y1, y2)));
+    const cx2 = Math.min(candidate.width, Math.max(0, Math.max(x1, x2)));
+    const cy2 = Math.min(candidate.height, Math.max(0, Math.max(y1, y2)));
+    if (cx2 - cx1 < 1 || cy2 - cy1 < 1) return [];
+    return [{ class: cls, x1: cx1, y1: cy1, x2: cx2, y2: cy2 }];
+  });
   const meta: UploadImageMeta = {
     file: fileName,
     boxes,
@@ -274,13 +294,44 @@ export function buildVideoDatasetRequest(opts?: VideoDatasetRequestOptions): Lab
   };
 }
 
-/** Previews a labeling job split, refuses export when `train_images <= 0`, and exports the reviewed dataset. */
+/**
+ * Previews a labeling job split, refuses export when reserved untouched `test` frames are still unreviewed
+ * under `reviewed_only` (preventing reviewed train duplicates from bypassing leakage dedup) or when
+ * `train_images <= 0`, and exports the reviewed dataset.
+ */
 export async function exportReviewedVideoDataset(
-  api: Pick<Api, 'previewLabelDataset' | 'createLabelDataset'>,
+  api: Pick<Api, 'previewLabelDataset' | 'createLabelDataset' | 'labelImages'>,
   jobId: string,
   req: LabelDatasetRequest = buildVideoDatasetRequest(),
   signal?: AbortSignal,
 ): Promise<ExportReviewedDatasetResult> {
+  if (req.reviewed_only) {
+    const testClipSet = new Set((req.test_clips ?? []).map((s) => s.trim()).filter(Boolean));
+    const valClipSet = new Set((req.val_clips ?? []).map((s) => s.trim()).filter(Boolean));
+    const unreviewedTest: LabelImage[] = [];
+    let offset = 0;
+    const limit = 1000;
+    for (;;) {
+      const page = await api.labelImages(jobId, { reviewed: false, offset, limit }, signal);
+      for (const im of page.images) {
+        const clip = im.provenance?.clip?.trim() ?? '';
+        const inTestClips = clip !== '' && testClipSet.has(clip);
+        const hintedTest = im.provenance?.split_hint === 'test' && !(clip !== '' && valClipSet.has(clip));
+        if (inTestClips || hintedTest) unreviewedTest.push(im);
+      }
+      offset += page.images.length;
+      if (offset >= page.total || page.images.length === 0) break;
+    }
+    if (unreviewedTest.length > 0) {
+      const sample = unreviewedTest.slice(0, 3).map((im) => im.file).join(', ');
+      const extra = unreviewedTest.length > 3 ? ` (+${unreviewedTest.length - 3} more)` : '';
+      throw new UnreviewedTestHoldoutError(
+        `Cannot export dataset from job "${jobId}": ${unreviewedTest.length} reserved untouched test ${unreviewedTest.length === 1 ? 'frame is' : 'frames are'} still unreviewed (${sample}${extra}). Review or remove reserved test frames before exporting so cross-split deduplication and guard gaps protect the test holdout.`,
+        unreviewedTest,
+        jobId,
+      );
+    }
+  }
   const preview = await api.previewLabelDataset(jobId, req, signal);
   if (preview.train_images <= 0) {
     const reasons: string[] = [];
@@ -341,17 +392,20 @@ export async function waitForTrainingRun(
   if (signal?.aborted) throw new DOMException('Waiting for training run was aborted.', 'AbortError');
 
   const initial = await api.run(runId, signal);
+  if (signal?.aborted) throw new DOMException('Waiting for training run was aborted.', 'AbortError');
   opts?.onUpdate?.(initial);
   if (TERMINAL_RUN_STATUSES.has(initial.status)) return initial;
 
   return new Promise<Run>((resolve, reject) => {
     let settled = false;
     let checking = false;
+    let closeStream: (() => void) | null = null;
+    let timer: ReturnType<typeof setInterval> | null = null;
     const pollMs = Math.max(50, opts?.pollIntervalMs ?? 500);
 
     const cleanup = () => {
-      clearInterval(timer);
-      closeStream();
+      if (timer !== null) { clearInterval(timer); timer = null; }
+      if (closeStream) { closeStream(); closeStream = null; }
       signal?.removeEventListener('abort', onAbort);
     };
 
@@ -381,14 +435,18 @@ export async function waitForTrainingRun(
     const onAbort = () => finish(undefined, new DOMException('Waiting for training run was aborted.', 'AbortError'));
     signal?.addEventListener('abort', onAbort, { once: true });
 
-    const closeStream = api.runEvents(runId, {
+    closeStream = api.runEvents(runId, {
       status: (ev) => {
         if (TERMINAL_RUN_STATUSES.has(ev.status)) void pollNow();
       },
       epoch: () => { void pollNow(); },
       reconnect: () => { void pollNow(); },
     });
-    const timer = setInterval(() => { void pollNow(); }, pollMs);
+    if (settled) {
+      cleanup();
+      return;
+    }
+    timer = setInterval(() => { void pollNow(); }, pollMs);
   });
 }
 
@@ -404,13 +462,14 @@ function splitTruthsFromReport(dataset: Dataset, report: ValReport): number | nu
     .reduce((acc, c) => acc + c.truths, 0);
 }
 
-function estimateSplitBoxes(dataset: Dataset, report: ValReport, overrideBoxes?: number | null): number {
-  if (typeof overrideBoxes === 'number' && Number.isFinite(overrideBoxes)) return overrideBoxes;
+function splitBoxesForReport(dataset: Dataset, report: ValReport): number {
+  const exact = splitTruthsFromReport(dataset, report);
+  if (exact !== null) return exact;
   const totalImages = dataset.splits.train + dataset.splits.val + dataset.splits.test;
   if (dataset.stats && totalImages > 0) {
     return Math.round(dataset.stats.boxes * (report.images / totalImages));
   }
-  return splitTruthsFromReport(dataset, report) ?? 0;
+  return 0;
 }
 
 function toEvalSnapshot(
@@ -421,7 +480,6 @@ function toEvalSnapshot(
   conf: number,
   iou: number,
   presetOrResolutionNote: string | null,
-  boxesOverride?: number | null,
 ): EvalRunSnapshot {
   return {
     modelId: model.id,
@@ -432,7 +490,7 @@ function toEvalSnapshot(
     conf,
     iou,
     images: report.images,
-    boxes: estimateSplitBoxes(dataset, report, boxesOverride),
+    boxes: splitBoxesForReport(dataset, report),
     map50: report.val.map50,
     map50_95: report.val.map50_95,
     precision: report.val.precision,
@@ -478,12 +536,8 @@ export async function evaluateBeforeAfterModels(
   const beforeReport = await api.valModel({ model_id: beforeModel.id, dataset_id: dataset.id, split, imgsz, conf, iou }, opts.signal);
   const afterReport = await api.valModel({ model_id: afterModel.id, dataset_id: dataset.id, split, imgsz, conf, iou }, opts.signal);
 
-  const beforeTruths = splitTruthsFromReport(dataset, beforeReport);
-  const afterTruths = splitTruthsFromReport(dataset, afterReport);
-  const exactSplitBoxes = beforeTruths !== null && beforeTruths === afterTruths ? beforeTruths : null;
-
-  const beforeSnapshot = toEvalSnapshot(beforeModel, dataset, beforeReport, splitRole, conf, iou, note, exactSplitBoxes);
-  const afterSnapshot = toEvalSnapshot(afterModel, dataset, afterReport, splitRole, conf, iou, note, exactSplitBoxes);
+  const beforeSnapshot = toEvalSnapshot(beforeModel, dataset, beforeReport, splitRole, conf, iou, note);
+  const afterSnapshot = toEvalSnapshot(afterModel, dataset, afterReport, splitRole, conf, iou, note);
   const comparison = compareBeforeAfter(beforeSnapshot, afterSnapshot);
 
   return {

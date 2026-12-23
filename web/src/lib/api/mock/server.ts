@@ -344,7 +344,7 @@ export class MockServer {
             ? ['export_onnx_switches', 'queue_control', 'weights_onnx']
             : ['export_onnx_switches', 'export_dynamic_axes', 'queue_control', 'weights_onnx', 'throughput', 'run_estimate', 'benchmark', 'run_cli', 'threshold_calibration', FOLO2_FEATURE]),
           ...(this.scenario === 'no-wasm' ? [] : ['web_wasm']),
-          ...(this.labeling() ? [LABEL_FEATURE, 'label_job_expect'] : []),
+          ...(this.labeling() ? [LABEL_FEATURE, 'label_job_expect', 'label_provenance', 'label_video_splits'] : []),
           ...(this.benching() ? [BENCH_FEATURE, BENCH_GENERATED_FEATURE] : []),
           ...(this.worldOn() ? [FEATURE_WORLD_MODELS] : []),
           ...(this.rlOn() ? [RL_FEATURE] : []),
@@ -536,8 +536,15 @@ export class MockServer {
       if (images === 0) throw new ApiError(400, 'invalid_dataset', `dataset '${ds.name}' has no ${split} images`);
       const { evaluation } = this.#evalFor(m, ds, split);
       const globalConf = r3(m.metrics?.best_f1_conf ?? 0.35);
+      // Ground-truth box counts are a property of the dataset split, not model-specific confusion rounding.
+      const dsCounts = stats(ds).class_counts;
+      const splitScale = images / Math.max(1, total(ds));
       const evaluated = evaluation.per_class
-        .map((c) => ({ ...c, truths: Math.round((evaluation.confusion[c.class] ?? []).reduce((a, b) => a + b, 0)) }))
+        .map((c) => {
+          const count = dsCounts[c.class];
+          const truths = count !== undefined ? Math.max(0, Math.round(count * splitScale)) : 0;
+          return { ...c, truths };
+        })
         .filter((c) => c.truths > 0)
         .sort((a, b) => a.class - b.class);
       const perClassCal = evaluated.map((c) => {

@@ -1,5 +1,5 @@
 // Mock agent labeling (docs/API.md): agent catalog/validation, deterministic job simulation, and dataset export.
-import { dhashRgb, dhashRgba, lumaGrid64x36Rgb, lumaGrid64x36Rgba, parseDhash } from '../../video/dhash';
+import { dhashRgb, dhashRgba, formatDhash, lumaGrid64x36Rgb, lumaGrid64x36Rgba, parseDhash } from '../../video/dhash';
 import { AGENT_NAME, boxRevision, classChangeError, classesError, folderPath, folderPathError, INSTRUCTIONS_MAX, JOB_NAME_MAX, NOTE_MAX } from '../../label';
 import { ApiError, type LabelEventHandlers } from '../client';
 import type {
@@ -327,7 +327,9 @@ export class MockLabeling {
 
   async upload(id: string, files: File[], now: number, meta?: readonly UploadImageMeta[]): Promise<LabelImagesAdded> {
     const j = this.#job(id);
-    const matchedMeta = matchChunkMeta(files, meta);
+    const matchedMeta = matchChunkMeta(files, meta, badBody);
+    const provUploadKey = (contentKey: string, p: LabelImageProvenance) =>
+      JSON.stringify([contentKey, p.clip?.trim() ?? '', p.split_hint ?? null, p.timestamp_ms ?? null]);
     const [added, skipped]: [Img[], SkippedImage[]] = [[], []];
     for (let i = 0; i < files.length; i++) {
       const f = files[i]!;
@@ -336,7 +338,13 @@ export class MockLabeling {
       try { size = await imageSize(f); } catch { skipped.push({ file: f.name, reason: 'not a readable image' }); continue; }
       const raw = new Uint8Array(await f.arrayBuffer());
       const key = `upload:${hashBytes(raw)}`;
-      const same = j.images.find((im) => 'blob' in im.from && im.from.key === key);
+      // Match Rust `images.rs`: provenance-bearing uploads deduplicate on `(sha256, clip, split_hint, timestamp_ms)`
+      // so distinct split copies survive ingest and split-time dedup can protect reserved `test` first; plain uploads dedup by bytes.
+      const incomingProv = itemMeta?.provenance ?? null;
+      const incomingProvKey = incomingProv ? provUploadKey(key, incomingProv) : null;
+      const same = incomingProvKey
+        ? j.images.find((im) => 'blob' in im.from && im.provenance != null && provUploadKey(im.from.key, im.provenance) === incomingProvKey)
+        : j.images.find((im) => 'blob' in im.from && im.from.key === key);
       if (same) {
         skipped.push({ file: f.name, reason: `the job already has this image (${same.file})` });
         continue;
@@ -354,10 +362,12 @@ export class MockLabeling {
           im.lumaGrid = lumaGrid64x36Rgba(decoded.rgba, decoded.width, decoded.height);
         }
       }
-      if (itemMeta?.provenance) {
-        const prov: LabelImageProvenance = structuredClone(itemMeta.provenance);
+      if (incomingProv) {
+        const prov: LabelImageProvenance = structuredClone(incomingProv);
+        // Server-computed dHash is authoritative whenever pixels decoded; never trust a spoofed client hash.
+        if (im.dhash !== null) prov.dhash = formatDhash(im.dhash);
+        else if (prov.dhash) im.dhash = parseDhash(prov.dhash);
         im.provenance = prov;
-        if (im.dhash === null && prov.dhash) im.dhash = parseDhash(prov.dhash);
       }
       if (itemMeta?.boxes !== undefined && itemMeta?.boxes !== null) {
         const clipped = this.#clipBoxes(j, size.width, size.height, itemMeta.boxes);
@@ -543,6 +553,12 @@ export class MockLabeling {
     if (this.#active(j)) throw this.#busy(j);
     const planned = planMockLabelSplit(j.images, body);
     const { summary } = planned;
+    if (planned.unmatchedTestClips.length > 0) {
+      throw new ApiError(400, 'invalid_dataset', `Requested untouched test clip(s) matched no eligible images: ${planned.unmatchedTestClips.join(', ')}.`, 'Fix test_clips or review images from those clips before exporting.');
+    }
+    if (planned.unmatchedValClips.length > 0) {
+      throw new ApiError(400, 'invalid_dataset', `Requested validation clip(s) matched no eligible images: ${planned.unmatchedValClips.join(', ')}.`, 'Fix val_clips or review images from those clips before exporting.');
+    }
     const kept = [...planned.train, ...planned.val, ...planned.test];
     if (summary.train_images === 0) {
       if (summary.reviewed_only && summary.excluded_unreviewed > 0) {

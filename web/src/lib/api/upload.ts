@@ -30,100 +30,132 @@ export class UploadIncomplete extends Error {
   }
 }
 
+export interface ResolvedUploadMeta {
+  readonly positional: boolean;
+  readonly entries: readonly (UploadImageMeta | undefined)[];
+}
+
 function fileBasename(name: string): string {
   const norm = name.replace(/\\/g, '/');
   const slash = norm.lastIndexOf('/');
   return slash >= 0 ? norm.slice(slash + 1) : norm;
 }
 
-function matchNamedMeta<F extends { name: string }>(
-  chunk: readonly F[],
-  meta: readonly UploadImageMeta[],
-  chunkOffset: number,
-): (UploadImageMeta | undefined)[] {
-  const out: (UploadImageMeta | undefined)[] = chunk.map(() => undefined);
-  const used = new Set<number>();
+/**
+ * Resolves upload metadata across the FULL file list once before chunking, enforcing the exact
+ * Rust `attach_upload_meta` contract:
+ * - entries must either all specify `file` or all omit `file` (positional counts must match);
+ * - Pass 1 matches verbatim `m.file === f.name` across all files (rejecting duplicate filenames);
+ * - Pass 2 matches unambiguous upload basenames (`basename(f.name) === m.file`) among remaining
+ *   unmatched files and entries, rejecting ambiguous basenames and unmatched metadata references.
+ */
+export function resolveUploadMeta<F extends { name: string }>(
+  files: readonly F[],
+  meta?: readonly UploadImageMeta[],
+  makeError: (message: string) => Error = (message) => new Error(message),
+): ResolvedUploadMeta {
+  if (!meta || meta.length === 0) {
+    return { positional: false, entries: files.map(() => undefined) };
+  }
+  const namedCount = meta.filter((m) => m.file !== undefined && m.file !== null).length;
+  if (namedCount > 0 && namedCount < meta.length) {
+    throw makeError('meta entries must either all specify `file` or all omit `file`');
+  }
+  if (namedCount === 0) {
+    if (meta.length !== files.length) {
+      throw makeError(`meta has ${meta.length} entries for ${files.length} uploaded images (omit \`file\` only when counts match)`);
+    }
+    return { positional: true, entries: [...meta] };
+  }
 
-  // Pass 1: resolve all exact verbatim filename matches across the chunk first so a nested file
-  // sharing a basename never steals an exact match from an earlier/later top-level file.
-  for (let i = 0; i < chunk.length; i++) {
-    const fileName = chunk[i]!.name;
-    for (let j = 0; j < meta.length; j++) {
-      if (!used.has(j) && meta[j]!.file === fileName) {
-        used.add(j);
-        out[i] = meta[j];
-        break;
+  const byName = new Map<string, UploadImageMeta>();
+  for (const m of meta) {
+    const key = m.file ?? '';
+    if (!key.trim()) throw makeError('meta entry `file` must not be empty');
+    if (byName.has(key)) throw makeError(`duplicate meta entry for file '${key}'`);
+    byName.set(key, m);
+  }
+
+  const exactCounts = new Map<string, number>();
+  for (const f of files) exactCounts.set(f.name, (exactCounts.get(f.name) ?? 0) + 1);
+
+  const entries: (UploadImageMeta | undefined)[] = files.map(() => undefined);
+  const matchedKeys = new Set<string>();
+
+  // Pass 1: resolve verbatim exact filename matches across the entire upload first.
+  for (let i = 0; i < files.length; i++) {
+    const name = files[i]!.name;
+    if (byName.has(name)) {
+      if ((exactCounts.get(name) ?? 0) > 1) {
+        throw makeError(`multiple uploaded images share file name '${name}'; disambiguate or match positionally`);
       }
+      matchedKeys.add(name);
+      entries[i] = byName.get(name);
     }
   }
 
-  // Pass 2: resolve unambiguous basename matches only among remaining unmatched files & meta entries.
-  // Count basenames across ALL metadata entries so an ambiguous basename (e.g. dir1/dup.jpg +
-  // dir2/dup.jpg) never guesses the remaining entry after one exact path matched in Pass 1.
-  const metaBaseCounts = new Map<string, number>();
-  for (let j = 0; j < meta.length; j++) {
-    if (!meta[j]!.file) continue;
-    const base = fileBasename(meta[j]!.file!);
-    metaBaseCounts.set(base, (metaBaseCounts.get(base) ?? 0) + 1);
-  }
-  const fileBaseCounts = new Map<string, number>();
-  for (let i = 0; i < chunk.length; i++) {
-    if (out[i] !== undefined) continue;
-    const base = fileBasename(chunk[i]!.name);
-    fileBaseCounts.set(base, (fileBaseCounts.get(base) ?? 0) + 1);
-  }
-  for (let i = 0; i < chunk.length; i++) {
-    if (out[i] !== undefined) continue;
-    const base = fileBasename(chunk[i]!.name);
-    if (metaBaseCounts.get(base) === 1 && fileBaseCounts.get(base) === 1) {
-      for (let j = 0; j < meta.length; j++) {
-        const mf = meta[j]!.file;
-        if (!used.has(j) && mf && fileBasename(mf) === base) {
-          used.add(j);
-          out[i] = meta[j];
-          break;
+  // Pass 2: resolve unambiguous upload-basename matches only among remaining unmatched files & keys.
+  if (matchedKeys.size < byName.size) {
+    const baseCounts = new Map<string, number>();
+    for (let i = 0; i < files.length; i++) {
+      if (entries[i] !== undefined) continue;
+      const base = fileBasename(files[i]!.name);
+      baseCounts.set(base, (baseCounts.get(base) ?? 0) + 1);
+    }
+    for (let i = 0; i < files.length; i++) {
+      if (entries[i] !== undefined) continue;
+      const base = fileBasename(files[i]!.name);
+      if (byName.has(base) && !matchedKeys.has(base)) {
+        if ((baseCounts.get(base) ?? 0) > 1) {
+          throw makeError(`meta basename '${base}' matches multiple uploaded images; specify full filenames or match positionally`);
         }
-      }
-    }
-    if (out[i] === undefined) {
-      const posIdx = chunkOffset + i;
-      if (posIdx < meta.length && !used.has(posIdx) && !meta[posIdx]!.file) {
-        used.add(posIdx);
-        out[i] = meta[posIdx];
+        matchedKeys.add(base);
+        entries[i] = byName.get(base);
       }
     }
   }
-  return out;
+
+  if (matchedKeys.size !== byName.size) {
+    for (const key of byName.keys()) {
+      if (!matchedKeys.has(key)) {
+        throw makeError(`meta references '${key}', which was not in the uploaded images`);
+      }
+    }
+  }
+
+  return { positional: false, entries };
 }
 
 /**
- * Selects the upload metadata entries matching a single multipart `chunk` starting at `chunkOffset`.
- * Slices positionally when entries omit `file`; otherwise resolves verbatim exact matches across
- * the chunk before falling back to unambiguous basenames so multi-chunk uploads never send
- * unmatched metadata entries.
+ * Builds the outgoing `meta` JSON array for one multipart chunk from a pre-resolved `ResolvedUploadMeta`.
+ * Rewrites named entries' `file` field to the actual uploaded filename so the server matches verbatim.
  */
-export function selectChunkMeta<F extends { name: string }>(
+export function sliceChunkMeta<F extends { name: string }>(
   chunk: readonly F[],
   chunkOffset: number,
-  meta?: readonly UploadImageMeta[],
+  resolved: ResolvedUploadMeta,
 ): UploadImageMeta[] | undefined {
-  if (!meta || meta.length === 0 || chunk.length === 0) return undefined;
-  if (meta.every((m) => !m.file)) {
-    const slice = meta.slice(chunkOffset, chunkOffset + chunk.length);
+  if (chunk.length === 0) return undefined;
+  if (resolved.positional) {
+    const slice = resolved.entries.slice(chunkOffset, chunkOffset + chunk.length).filter((m): m is UploadImageMeta => m !== undefined);
     return slice.length > 0 ? slice : undefined;
   }
-  const out = matchNamedMeta(chunk, meta, chunkOffset).filter((m): m is UploadImageMeta => m !== undefined);
+  const out: UploadImageMeta[] = [];
+  for (let i = 0; i < chunk.length; i++) {
+    const m = resolved.entries[chunkOffset + i];
+    if (!m) continue;
+    out.push({ ...m, file: chunk[i]!.name });
+  }
   return out.length > 0 ? out : undefined;
 }
 
-/** Matches each file in a chunk to its corresponding `UploadImageMeta` entry (or `undefined`). */
+/** Matches each file in a single request chunk to its corresponding `UploadImageMeta` entry (or `undefined`). */
 export function matchChunkMeta<F extends { name: string }>(
   chunk: readonly F[],
   meta?: readonly UploadImageMeta[],
+  makeError?: (message: string) => Error,
 ): (UploadImageMeta | undefined)[] {
-  if (!meta || meta.length === 0) return chunk.map(() => undefined);
-  if (meta.every((m) => !m.file)) return chunk.map((_, i) => meta[i]);
-  return matchNamedMeta(chunk, meta, 0);
+  return [...resolveUploadMeta(chunk, meta, makeError).entries];
 }
 
 export async function uploadInChunks<F extends { size: number }>(

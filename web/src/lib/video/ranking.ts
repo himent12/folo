@@ -253,10 +253,16 @@ export function selectReviewFrames(
   const repPool: CandidateFrame[] = [];
   const valPool: CandidateFrame[] = [];
   const trainPool: CandidateFrame[] = [];
+  let ignoredNonRepTest = 0;
   for (const c of candidates) {
-    if (c.splitHint === 'test' && c.representative === true) repPool.push(c);
-    else if (c.splitHint === 'train') trainPool.push(c);
-    else valPool.push(c);
+    if (c.splitHint === 'test') {
+      if (c.representative === true) repPool.push(c);
+      else ignoredNonRepTest++;
+    } else if (c.splitHint === 'train') {
+      trainPool.push(c);
+    } else {
+      valPool.push(c);
+    }
   }
 
   let droppedDuplicates = 0;
@@ -412,6 +418,11 @@ export function selectReviewFrames(
 
   const hardPoolCount = valPool.length + trainPool.length;
   const warnings: string[] = [];
+  if (ignoredNonRepTest > 0) {
+    warnings.push(
+      `Ignored ${ignoredNonRepTest} non-representative 'test' ${ignoredNonRepTest === 1 ? 'candidate' : 'candidates'}; untouched test holdout frames must be sampled independently before hard-frame ranking.`,
+    );
+  }
   if (crossSplitDuplicates > 0) {
     warnings.push(
       `Prevented ${crossSplitDuplicates} exact or perceptual near-duplicate ${crossSplitDuplicates === 1 ? 'frame' : 'frames'} `

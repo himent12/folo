@@ -9,7 +9,7 @@ import { etaSettled, progressText, runProgress, stepsPerEpoch, trainingSeconds }
 import { applyQueueMove, hasFeature, ordinal, withQueueMove } from './queue';
 import { jsonRes, onTeardown, stubFetchCalls, teardownApi, tick } from './testHelpers.testing';
 import type { LabelEventMap, LabelImagesAdded, LabelJob, Run, RunEventMap, Step, UploadImageMeta } from './types';
-import { chunkFiles, matchChunkMeta, mergeAdded, selectChunkMeta, UploadIncomplete } from './upload';
+import { chunkFiles, matchChunkMeta, mergeAdded, resolveUploadMeta, sliceChunkMeta, UploadIncomplete } from './upload';
 
 afterEach(teardownApi);
 
@@ -106,16 +106,42 @@ describe('HttpApi endpoints, validation, ArchHydrator & upload chunking', () => 
     expect(metaPayloads[1]![0]!.file).toBe('frame_50.jpg');
     expect(metaPayloads[1]![4]!.file).toBe('frame_54.jpg');
 
-    // Positional slicing (entries omit `file`), unambiguous basename fallback, and ambiguous basename refusal.
+    // Positional slicing (entries omit `file`) resolves across the full list and slices per chunk.
     const posMeta: UploadImageMeta[] = Array.from({ length: 55 }, (_, i) => ({ provenance: { clip: 'p.mp4', frame_index: i } }));
-    expect(selectChunkMeta(files.slice(50), 50, posMeta)?.map((m) => m.provenance?.frame_index)).toEqual([50, 51, 52, 53, 54]);
-    const pathMeta: UploadImageMeta[] = [
-      { file: 'clips/unique_a.jpg', provenance: { clip: 'a.mp4' } },
-      { file: 'dir1/dup.jpg', provenance: { clip: 'd1.mp4' } },
-      { file: 'dir2/dup.jpg', provenance: { clip: 'd2.mp4' } },
+    const posResolved = resolveUploadMeta(files, posMeta);
+    expect(sliceChunkMeta(files.slice(50), 50, posResolved)?.map((m) => m.provenance?.frame_index)).toEqual([50, 51, 52, 53, 54]);
+    expect(() => resolveUploadMeta(files.slice(0, 3), posMeta.slice(0, 2))).toThrow(/meta has 2 entries for 3 uploaded images/);
+    expect(() => resolveUploadMeta(files.slice(0, 2), [{ file: 'frame_0.jpg' }, { provenance: { clip: 'p.mp4' } }])).toThrow(/either all specify `file` or all omit `file`/);
+
+    // Cross-chunk exact priority: `nested/exact.jpg` in chunk 0 must NOT steal `{ file: 'exact.jpg' }` from chunk 1!
+    const crossChunkFiles = [
+      new File(['x'], 'nested/exact.jpg', { type: 'image/jpeg' }),
+      ...Array.from({ length: 49 }, (_, i) => new File(['x'], `pad_${i}.jpg`, { type: 'image/jpeg' })),
+      new File(['x'], 'exact.jpg', { type: 'image/jpeg' }),
+      new File(['x'], 'clips/unique_a.jpg', { type: 'image/jpeg' }),
     ];
-    expect(selectChunkMeta([{ name: 'unique_a.jpg' }, { name: 'dup.jpg' }, { name: 'dir2/dup.jpg' }], 0, pathMeta)?.map((m) => m.provenance?.clip))
-      .toEqual(['a.mp4', 'd2.mp4']);
+    const crossPayloads: (UploadImageMeta[] | null)[] = [];
+    vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+      const fd = init.body as FormData;
+      const raw = fd.get('meta');
+      crossPayloads.push(typeof raw === 'string' ? JSON.parse(raw) as UploadImageMeta[] : null);
+      return jsonRes({ added: fd.getAll('image').map((f, i) => ({ id: `${i}`, file: (f as File).name })), skipped: [], job: { id: 'lb_1', counts: { images: 52 } } }, 201);
+    });
+    await api.addLabelImages('lb_1', crossChunkFiles, undefined, [
+      { file: 'exact.jpg', provenance: { clip: 'top.mp4' } },
+      { file: 'unique_a.jpg', provenance: { clip: 'a.mp4' } },
+    ]);
+    // Chunk 0 has zero matched entries -> omits `meta`; chunk 1 rewrites basename match `file` to actual upload name!
+    expect(crossPayloads[0]).toBeNull();
+    expect(crossPayloads[1]?.map((m) => [m.file, m.provenance?.clip])).toEqual([
+      ['exact.jpg', 'top.mp4'],
+      ['clips/unique_a.jpg', 'a.mp4'],
+    ]);
+
+    // Rust basename direction: upload path `clips/unique_a.jpg` matches meta `unique_a.jpg`, NOT the reverse.
+    expect(() => resolveUploadMeta([{ name: 'unique_a.jpg' }], [{ file: 'clips/unique_a.jpg' }])).toThrow(/was not in the uploaded images/);
+    expect(() => resolveUploadMeta([{ name: 'd1/dup.jpg' }, { name: 'd2/dup.jpg' }], [{ file: 'dup.jpg' }])).toThrow(/matches multiple uploaded images/);
+    expect(() => resolveUploadMeta([{ name: 'dup.jpg' }, { name: 'dup.jpg' }], [{ file: 'dup.jpg' }])).toThrow(/share file name/);
     // Exact verbatim match MUST win over an earlier nested file sharing the same basename.
     expect(matchChunkMeta([{ name: 'nested/exact.jpg' }, { name: 'exact.jpg' }], [{ file: 'exact.jpg', provenance: { clip: 'top.mp4' } }])
       .map((m) => m?.provenance?.clip ?? null)).toEqual([null, 'top.mp4']);

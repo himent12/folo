@@ -18,7 +18,7 @@ import type {
 import { isArch } from '$lib/arch';
 import { ArchHydrator } from './archHydrate';
 import type { AccessWatch, Reachability } from './reach';
-import { selectChunkMeta, uploadInChunks, type UploadProgress } from './upload';
+import { resolveUploadMeta, sliceChunkMeta, uploadInChunks, type UploadProgress } from './upload';
 
 // ---------- SSE stream client ----------
 
@@ -531,10 +531,11 @@ export class HttpApi implements Api {
   deleteLabelJob = (id: string) => this.#del(this.#lbl(id));
   labelImages = (jobId: string, q: LabelImagesQuery = {}, signal?: AbortSignal) => this.#envelope<LabelImagePage>(`${this.#lbl(jobId, '/images')}${qs({ status: q.status, reviewed: q.reviewed, ids: q.ids?.join(','), offset: q.offset, limit: q.limit })}`, 'images', true, signal);
   async addLabelImages(jobId: string, files: File[], onprogress?: (p: UploadProgress) => void, meta?: readonly UploadImageMeta[]) {
+    const resolved = resolveUploadMeta(files, meta);
     const send = (chunk: File[], offset: number) => {
       const fd = new FormData();
       for (const f of chunk) fd.append('image', f, f.name);
-      const chunkMeta = selectChunkMeta(chunk, offset, meta);
+      const chunkMeta = sliceChunkMeta(chunk, offset, resolved);
       if (chunkMeta) fd.append('meta', JSON.stringify(chunkMeta));
       return this.#post<LabelImagesAdded>(this.#lbl(jobId, '/images'), fd);
     };

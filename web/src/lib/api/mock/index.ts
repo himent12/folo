@@ -16,7 +16,7 @@ import type {
   WorldRolloutResponse, WorldRun, WorldRunMetrics, WorldRunSamples, WorldSession, WorldStepRequest, WorldStepResponse,
 } from '../types';
 import { applyQueueMove } from '../queue';
-import { selectChunkMeta, uploadInChunks, type UploadProgress } from '../upload';
+import { resolveUploadMeta, sliceChunkMeta, uploadInChunks, type UploadProgress } from '../upload';
 import { archScaleRank, isFolo2Arch } from '../../arch';
 import { DEFAULT_MAX_PREEMPT_RETRIES, MAX_PREEMPT_RETRIES, validSwarmSize } from '../../cloud';
 import { trainCommand } from '../../trainCli';
@@ -392,8 +392,9 @@ export class MockApi extends MockServer implements Api {
 
   addLabelImages(jobId: string, files: File[], onprogress?: (p: UploadProgress) => void, meta?: readonly UploadImageMeta[]): Promise<LabelImagesAdded> {
     return this.#lbl(`POST /api/label/jobs/${jobId}/images`, async (l) => {
+      const resolved = resolveUploadMeta(files, meta, badBody);
       const send = async (chunk: File[], offset: number) => {
-        const chunkMeta = selectChunkMeta(chunk, offset, meta);
+        const chunkMeta = sliceChunkMeta(chunk, offset, resolved);
         const part = await l.upload(jobId, chunk, Date.now(), chunkMeta);
         if (this.latency > 0) await sleep(this.latency * 2);
         return part;
