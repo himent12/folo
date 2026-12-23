@@ -314,12 +314,16 @@ impl StorageCell {
     }
 
     fn write_inner(&self, bump_version: bool) -> RwLockWriteGuard<'_, Storage> {
-        let g = self.data.write().unwrap_or_else(|e| e.into_inner());
+        // Bump `version` and `STORAGE_WRITE_EPOCH` before waiting on `data.write()` so readers
+        // building derived caches can observe a queued writer (`tests/derived.rs`), then bump
+        // `write_gen` under the exclusive write lock so zero-copy leaf readers detect every
+        // completed write (`write()` and `write_unversioned()`) without a pre-lock race.
         if bump_version {
             self.version.fetch_add(1, Ordering::Release);
         }
-        self.write_gen.fetch_add(1, Ordering::Release);
         STORAGE_WRITE_EPOCH.fetch_add(1, Ordering::Release);
+        let g = self.data.write().unwrap_or_else(|e| e.into_inner());
+        self.write_gen.fetch_add(1, Ordering::Release);
         clear_cached(&self.derived.non_empty, &self.derived.entries);
         clear_cached(&self.has_f16, &self.f16_cache);
         g
