@@ -1,25 +1,20 @@
 // Reactive fw state controller for the 4-step Video Active Learning workflow (#/datasets/label/video).
 import { computed, effect, onCleanup, signal, untrack } from 'fw';
 import { ApiError, hub } from '$lib/api/index';
-import { modelsChanged, modelsResource } from '$lib/api/models';
+import { modelsResource } from '$lib/api/models';
 import { Resource } from '$lib/api/resource';
-import { runsChanged } from '$lib/api/runs';
-import type {
-  Dataset, Device, LabelImage, LabelJob, LabelSplitStrategy, LabelSplitSummary, Model, Run, Split, TrainConfig,
-} from '$lib/api/types';
+import type { LabelJob, Model } from '$lib/api/types';
 import type { UploadProgress } from '$lib/api/upload';
 import {
   BrowserEngine, hasWebGpu, NO_WASM, probeWasm, servedBy, wasmFromFeatures, wasmFromSystem,
 } from '$lib/inference/browser';
-import { router } from '$lib/router';
 import { CLASSES_MAX } from '$lib/label';
+import { router } from '$lib/router';
 import { addClasses } from '$lib/ui/ClassChips';
 import { toast } from '$lib/ui/toast';
 import { DEFAULT_DHASH_THRESHOLD } from '$lib/video/dhash';
 import {
-  buildFineTuneTrainConfig, buildVideoDatasetRequest, evaluateBeforeAfterModels, exportReviewedVideoDataset,
-  ReservedTestUploadConflictError, startConfirmedFineTune, UnreviewedTestHoldoutError, uploadVideoSelectionToJob,
-  waitForTrainingRun, type EvaluateBeforeAfterResult, type UploadVideoSelectionResult,
+  ReservedTestUploadConflictError, uploadVideoSelectionToJob, type UploadVideoSelectionResult,
 } from '$lib/video/handoff';
 import { DEFAULT_REVIEW_BUDGET } from '$lib/video/ranking';
 import { DEFAULT_SAMPLING_CONFIG, type ClipRole } from '$lib/video/sampling';
@@ -27,34 +22,40 @@ import {
   createHtmlVideoFrameSource, createServerFrameDetector, createWasmFrameDetector, scanVideoClips, uniqueClipName,
   type FrameDetector, type ScanProgress, type ScanVideoResult, type SelectedVideoFrame, type VideoFrameSource,
 } from '$lib/video/scanner';
-import { datasetsChanged } from '../datasets/changes';
 import { labelUnavailable } from '../label/Dialogs';
 import { probeVideoFrameStep } from '../playground/media';
+import { resolveUploadClassMapping, type UploadClassMappingResult } from './classMap';
 import { consumePendingVideoHandoff } from './handoffStore';
 import {
   clampFloat, clampInt, createDemoLoopedStressClip, createDemoThreeClips, isAbort, NONE_OPTION,
-  suggestVideoJobName, type ClipEntry, type ReasonFilter, type RuntimeChoice, type SplitFilter, type VideoStep,
+  suggestVideoJobName, videoFeatureState, type ClipEntry, type ReasonFilter, type RuntimeChoice,
+  type SplitFilter, type VideoStep,
 } from './helpers';
+import { createReviewAndEvalState, type WorkflowToken } from './reviewGateState';
 
 export type { ClipEntry };
 
-/** Creates the reactive controller owning all 4 steps of `#/datasets/label/video` with strict resource cleanup. */
+/** Creates the reactive controller owning all 4 steps of `#/datasets/label/video` with strict resource and epoch isolation. */
 export function createVideoActiveLearningState() {
   let alive = true;
+  let workflowGen = 0;
   let clipSeq = 0;
   let clipResetSeq = 0;
+  let uploadSeq = 0;
   let scanAbort: AbortController | null = null;
   let scanTimer: ReturnType<typeof setInterval> | null = null;
-  let jobAbort: AbortController | null = null;
-  let runWatchAbort: AbortController | null = null;
-  let evalAbort: AbortController | null = null;
+  let uploadAbort: AbortController | null = null;
+  const clipLoadAborts = new Map<string, AbortController>();
+
+  const captureToken = (): WorkflowToken => ({ gen: workflowGen, epoch: hub.epoch, api: hub.api });
+  const isCurrent = (tok: WorkflowToken): boolean => alive && tok.gen === workflowGen && tok.epoch === hub.epoch;
 
   const engine = new BrowserEngine();
   const webgpu = hasWebGpu();
   const step = signal<VideoStep>('footage');
   const handoffNote = signal<string | null>(null);
 
-  // ---------- Server resources & capabilities ----------
+  // ---------- Server resources & positive capability confirmation ----------
   const system = new Resource((s) => hub.api.system(s));
   const saw501 = signal(false);
   effect(() => { void hub.epoch; void hub.back; saw501.set(false); });
@@ -68,9 +69,12 @@ export function createVideoActiveLearningState() {
     })),
   );
   const unsupported = computed(() => noLabel.get() || labelUnavailable(system.data, labelJobs.error));
-  const videoSplitsUnsupported = computed(() =>
-    !unsupported.get() && (hub.lacks('label_provenance') || hub.lacks('label_video_splits')),
+  const videoFeatureStatus = computed(() =>
+    (unsupported.get() ? 'unsupported' : videoFeatureState(system.data, hub.features)),
   );
+  const videoSplitsUnsupported = computed(() => !unsupported.get() && videoFeatureStatus.get() === 'unsupported');
+  const videoSplitsConfirmed = computed(() => !unsupported.get() && videoFeatureStatus.get() === 'confirmed');
+  const videoSplitsPending = computed(() => !unsupported.get() && videoFeatureStatus.get() === 'pending');
 
   const probedWasm = signal<boolean | null>(null);
   const servedHere = computed(() => hub.api.mock || servedBy(hub.serverUrl));
@@ -106,8 +110,12 @@ export function createVideoActiveLearningState() {
   const scanCancelled = signal(false);
   const scanResult = signal<ScanVideoResult | null>(null);
   const scanModelMeta = signal<{
-    modelId: string | null; modelName: string | null; compareModelId: string | null; compareModelName: string | null;
-  }>({ modelId: null, modelName: null, compareModelId: null, compareModelName: null });
+    modelId: string | null;
+    modelName: string | null;
+    modelClasses: readonly string[];
+    compareModelId: string | null;
+    compareModelName: string | null;
+  }>({ modelId: null, modelName: null, modelClasses: [], compareModelId: null, compareModelName: null });
   const previewUrls = signal<Map<string, string>>(new Map());
 
   const readyClips = computed(() => clips.get().filter((c) => c.source !== null && !c.loading && !c.error));
@@ -161,57 +169,29 @@ export function createVideoActiveLearningState() {
     return res.representativeFrames;
   });
 
-  // ---------- Step 3: Review gate, split preview & confirmed fine-tuning ----------
-  const activeJobId = signal<string>('');
-  const jobRefreshTick = signal(0);
-  const activeJob = signal<LabelJob | null>(null);
-  const jobLoading = signal(false);
-  const jobError = signal<unknown>(null);
-  const unreviewedTotal = signal(0);
-  const unreviewedTestImages = signal<LabelImage[]>([]);
-  const splitPreview = signal<LabelSplitSummary | null>(null);
-  const previewLoading = signal(false);
-  const previewError = signal<unknown>(null);
+  const uploadTargetClasses = computed<readonly string[] | null>(() => {
+    if (uploadMode.get() === 'new') {
+      return addClasses(uploadClasses.get(), uploadClassDraft.get(), CLASSES_MAX);
+    }
+    const existing = (labelJobs.data ?? []).find((j) => j.id === uploadExistingJobId.get().trim());
+    return existing ? existing.classes : null;
+  });
 
-  const exportDatasetName = signal('');
-  const exportSplitStrategy = signal<LabelSplitStrategy>('temporal_blocks');
-  const exportValFraction = signal<'0.1' | '0.2' | '0.3'>('0.2');
-  const exportGuardGapSec = signal<number>(15);
-  const exportDedupDhash = signal<number>(DEFAULT_DHASH_THRESHOLD);
-  const exportDedupLocalLuma = signal<boolean>(true);
-  const exportReviewedOnly = signal<boolean>(true);
-  const exporting = signal(false);
-  const exportError = signal<unknown>(null);
-  const exportedDataset = signal<Dataset | null>(null);
+  const uploadClassCheck = computed<UploadClassMappingResult | null>(() => {
+    const res = scanResult.get();
+    const target = uploadTargetClasses.get();
+    if (!res || !target || target.length === 0) return null;
+    const sel = includedHardFrames.get();
+    const rep = res.representativeFrames;
+    if (sel.length === 0 && rep.length === 0) return null;
+    return resolveUploadClassMapping(sel, rep, scanModelMeta.get().modelClasses, target);
+  });
 
-  const fineTuneRunName = signal('');
-  const fineTuneBaseModelId = signal('');
-  const fineTuneEpochs = signal<number>(20);
-  const fineTuneBatch = signal<number>(16);
-  const fineTuneImgsz = signal<number>(640);
-  const fineTuneLr0 = signal<number>(0.001);
-  const fineTuneDevice = signal<Device>('auto');
-  const confirmFineTuneOpen = signal(false);
-  const pendingTrainConfig = signal<TrainConfig | null>(null);
-  const startingRun = signal(false);
-  const startRunError = signal<unknown>(null);
-  const activeRun = signal<Run | null>(null);
-  const runWatchError = signal<unknown>(null);
-  const stoppingRun = signal(false);
-
-  const fineTuneBaseModel = computed<Model | null>(() => (models.data ?? []).find((m) => m.id === fineTuneBaseModelId.get()) ?? null);
-
-  // ---------- Step 4: Honest matched-settings before/after evaluation ----------
-  const evalDatasetId = signal('');
-  const evalBeforeModelId = signal('');
-  const evalAfterModelId = signal('');
-  const evalSplit = signal<'auto' | Split>('auto');
-  const evalImgsz = signal<number>(640);
-  const evalConf = signal<number>(0.001);
-  const evalIou = signal<number>(0.7);
-  const evaluating = signal(false);
-  const evalError = signal<unknown>(null);
-  const evalResult = signal<EvaluateBeforeAfterResult | null>(null);
+  // ---------- Step 3 & Step 4 controller ----------
+  const step34 = createReviewAndEvalState({
+    step, models, datasets, labelJobs, videoSplitsConfirmed,
+    isAlive: () => alive, captureToken, isCurrent,
+  });
 
   // ---------- Reactive synchronization effects ----------
   effect(() => {
@@ -228,20 +208,20 @@ export function createVideoActiveLearningState() {
         primaryModelId.set(chosen.id);
         if (!classesEditedByUser) uploadClasses.set([...chosen.classes]);
       }
-      const baseCur = fineTuneBaseModelId.peek();
+      const baseCur = step34.fineTuneBaseModelId.peek();
       if (!baseCur || !list.some((m) => m.id === baseCur)) {
         const preferred = list.find((m) => m.id === primaryModelId.peek()) ?? list[0]!;
-        fineTuneBaseModelId.set(preferred.id);
-        fineTuneImgsz.set(preferred.imgsz);
+        step34.fineTuneBaseModelId.set(preferred.id);
+        step34.fineTuneImgsz.set(preferred.imgsz);
       }
-      if (!evalBeforeModelId.peek() || !list.some((m) => m.id === evalBeforeModelId.peek())) {
+      if (!step34.evalBeforeModelId.peek() || !list.some((m) => m.id === step34.evalBeforeModelId.peek())) {
         const before = list.find((m) => m.id === primaryModelId.peek()) ?? list[0]!;
-        evalBeforeModelId.set(before.id);
-        evalImgsz.set(before.imgsz);
+        step34.evalBeforeModelId.set(before.id);
+        step34.evalImgsz.set(before.imgsz);
       }
-      if (!evalAfterModelId.peek() || !list.some((m) => m.id === evalAfterModelId.peek())) {
-        const after = list.find((m) => m.id !== evalBeforeModelId.peek()) ?? list[0]!;
-        evalAfterModelId.set(after.id);
+      if (!step34.evalAfterModelId.peek() || !list.some((m) => m.id === step34.evalAfterModelId.peek())) {
+        const after = list.find((m) => m.id !== step34.evalBeforeModelId.peek()) ?? list[0]!;
+        step34.evalAfterModelId.set(after.id);
       }
     });
   });
@@ -252,9 +232,9 @@ export function createVideoActiveLearningState() {
     untrack(() => {
       if (!classesEditedByUser) uploadClasses.set([...m.classes]);
       if (compareModelId.peek() === m.id) compareModelId.set(NONE_OPTION);
-      if (!fineTuneBaseModelId.peek()) {
-        fineTuneBaseModelId.set(m.id);
-        fineTuneImgsz.set(m.imgsz);
+      if (!step34.fineTuneBaseModelId.peek()) {
+        step34.fineTuneBaseModelId.set(m.id);
+        step34.fineTuneImgsz.set(m.imgsz);
       }
     });
   });
@@ -273,8 +253,8 @@ export function createVideoActiveLearningState() {
     const list = datasets.data;
     if (!list || list.length === 0) return;
     untrack(() => {
-      if (!evalDatasetId.peek() || !list.some((d) => d.id === evalDatasetId.peek())) {
-        evalDatasetId.set(exportedDataset.peek()?.id ?? list[0]!.id);
+      if (!step34.evalDatasetId.peek() || !list.some((d) => d.id === step34.evalDatasetId.peek())) {
+        step34.evalDatasetId.set(step34.exportedDataset.peek()?.id ?? list[0]!.id);
       }
     });
   });
@@ -287,111 +267,19 @@ export function createVideoActiveLearningState() {
     if (qJob && qJob !== lastQueryJob) {
       lastQueryJob = qJob;
       untrack(() => {
-        activeJobId.set(qJob);
+        step34.activeJobId.set(qJob);
         step.set('finetune');
       });
     }
   });
 
-  // Live Step 3 job + unreviewed reserved test check + split preview loader.
+  // Abort in-flight work and reset server-bound state whenever the hub reconnects to another server/mode.
+  let lastEpoch = hub.epoch;
   effect(() => {
-    const jobId = activeJobId.get().trim();
-    const strategy = exportSplitStrategy.get();
-    const valFrac = Number(exportValFraction.get());
-    const gapSec = clampFloat(exportGuardGapSec.get(), 0, 300, 15);
-    const dhashDist = clampInt(exportDedupDhash.get(), 0, 64, DEFAULT_DHASH_THRESHOLD);
-    const localLuma = exportDedupLocalLuma.get();
-    const reviewedOnly = exportReviewedOnly.get();
-    void jobRefreshTick.get();
-    void hub.epoch;
-    if (!jobId || unsupported.get() || videoSplitsUnsupported.get()) {
-      untrack(() => {
-        activeJob.set(null); splitPreview.set(null); unreviewedTotal.set(0);
-        unreviewedTestImages.set([]); jobError.set(null); previewError.set(null);
-      });
-      return;
-    }
-
-    jobAbort?.abort();
-    const ctrl = new AbortController();
-    jobAbort = ctrl;
-    untrack(() => {
-      jobLoading.set(true); previewLoading.set(true);
-      jobError.set(null); previewError.set(null);
-    });
-
-    const req = buildVideoDatasetRequest({
-      valFraction: valFrac,
-      reviewedOnly,
-      splitStrategy: strategy,
-      ...(strategy === 'temporal_blocks' ? { guardGapSec: gapSec } : {}),
-      dedupDhashDistance: dhashDist,
-      dedupLocalLuma: localLuma,
-    });
-
-    void (async () => {
-      try {
-        const job = await hub.api.labelJob(jobId, ctrl.signal);
-        if (!alive || ctrl.signal.aborted) return;
-        activeJob.set(job);
-        if (!exportDatasetName.peek().trim()) exportDatasetName.set(job.name);
-
-        // Page unreviewed images to detect any unreviewed reserved test holdout frames upfront.
-        const unrevTest: LabelImage[] = [];
-        let offset = 0;
-        let totalUnreviewed = 0;
-        for (;;) {
-          const page = await hub.api.labelImages(jobId, { reviewed: false, offset, limit: 1000 }, ctrl.signal);
-          if (!alive || ctrl.signal.aborted) return;
-          totalUnreviewed = page.total;
-          for (const im of page.images) {
-            if (im.provenance?.split_hint === 'test') unrevTest.push(im);
-          }
-          offset += page.images.length;
-          if (offset >= page.total || page.images.length === 0) break;
-        }
-        unreviewedTotal.set(totalUnreviewed);
-        unreviewedTestImages.set(unrevTest);
-        jobLoading.set(false);
-
-        if (job.dataset_id && !exportedDataset.peek()) {
-          const known = datasets.data?.find((d) => d.id === job.dataset_id);
-          if (known) {
-            exportedDataset.set(known);
-            if (!fineTuneRunName.peek().trim()) fineTuneRunName.set(`${known.name}-ft`);
-            if (!evalDatasetId.peek()) evalDatasetId.set(known.id);
-          } else {
-            void hub.api.dataset(job.dataset_id, ctrl.signal).then((ds) => {
-              if (!alive || ctrl.signal.aborted) return;
-              if (!exportedDataset.peek()) exportedDataset.set(ds);
-              if (!fineTuneRunName.peek().trim()) fineTuneRunName.set(`${ds.name}-ft`);
-              if (!evalDatasetId.peek()) evalDatasetId.set(ds.id);
-            }, () => {});
-          }
-        }
-
-        try {
-          const preview = await hub.api.previewLabelDataset(jobId, req, ctrl.signal);
-          if (!alive || ctrl.signal.aborted) return;
-          splitPreview.set(preview);
-        } catch (err) {
-          if (!alive || ctrl.signal.aborted || isAbort(err)) return;
-          previewError.set(err);
-          splitPreview.set(null);
-        } finally {
-          if (alive && !ctrl.signal.aborted) previewLoading.set(false);
-        }
-      } catch (err) {
-        if (!alive || ctrl.signal.aborted || isAbort(err)) return;
-        jobError.set(err);
-        activeJob.set(null);
-        splitPreview.set(null);
-        jobLoading.set(false);
-        previewLoading.set(false);
-      }
-    })();
-
-    return () => { ctrl.abort(); };
+    const ep = hub.epoch;
+    if (ep === lastEpoch) return;
+    lastEpoch = ep;
+    untrack(() => resetServerBoundState());
   });
 
   // ---------- Resource cleanup helpers ----------
@@ -409,8 +297,41 @@ export function createVideoActiveLearningState() {
     }
   }
 
+  function abortAllClipLoads(): void {
+    for (const ctrl of clipLoadAborts.values()) ctrl.abort();
+    clipLoadAborts.clear();
+  }
+
   function clearScanTimer(): void {
     if (scanTimer !== null) { clearInterval(scanTimer); scanTimer = null; }
+  }
+
+  function resetServerBoundState(): void {
+    workflowGen++;
+    uploadSeq++;
+    scanAbort?.abort(); scanAbort = null;
+    uploadAbort?.abort(); uploadAbort = null;
+    clearScanTimer();
+    revokePreviewUrls();
+    scanning.set(false);
+    scanProgress.set(null);
+    scanElapsedMs.set(0);
+    scanError.set(null);
+    scanCancelled.set(false);
+    scanResult.set(null);
+    scanModelMeta.set({ modelId: null, modelName: null, modelClasses: [], compareModelId: null, compareModelName: null });
+    primaryModelId.set('');
+    compareModelId.set(NONE_OPTION);
+    excludedIds.set(new Set());
+    reasonFilter.set('all');
+    splitFilter.set('all');
+    uploadExistingJobId.set('');
+    uploading.set(false);
+    uploadProgress.set(null);
+    uploadError.set(null);
+    uploadConflict.set(null);
+    uploadResult.set(null);
+    step34.resetAllStep34();
   }
 
   // ---------- Step 1 actions ----------
@@ -429,12 +350,15 @@ export function createVideoActiveLearningState() {
     clips.set([...clips.peek(), ...placeholders]);
 
     await Promise.all(placeholders.map(async (item) => {
+      const ctrl = new AbortController();
+      clipLoadAborts.set(item.id, ctrl);
+      const stillOwned = () => alive && seq === clipResetSeq && !ctrl.signal.aborted && clips.peek().some((c) => c.id === item.id);
       try {
         const stepSec = await probeVideoFrameStep(item.file!);
+        if (!stillOwned()) return;
         const fps = stepSec && stepSec > 0 ? Math.round((1 / stepSec) * 10) / 10 : undefined;
-        const source = await createHtmlVideoFrameSource(item.file!, item.clip, { fps, role: item.role });
-        const stillThere = alive && seq === clipResetSeq && clips.peek().some((c) => c.id === item.id);
-        if (!stillThere) {
+        const source = await createHtmlVideoFrameSource(item.file!, item.clip, { fps, role: item.role, signal: ctrl.signal });
+        if (!stillOwned()) {
           source.dispose();
           return;
         }
@@ -449,20 +373,25 @@ export function createVideoActiveLearningState() {
           error: null,
         } : c)));
       } catch (err) {
-        if (!alive || seq !== clipResetSeq) return;
+        if (!stillOwned() || isAbort(err)) return;
         const msg = err instanceof Error ? err.message : `Could not decode "${item.clip}".`;
         clips.set(clips.peek().map((c) => (c.id === item.id ? { ...c, loading: false, error: msg } : c)));
+      } finally {
+        if (clipLoadAborts.get(item.id) === ctrl) clipLoadAborts.delete(item.id);
       }
     }));
   }
 
   function clearClips(): void {
     clipResetSeq++;
+    abortAllClipLoads();
     disposeClipSources(clips.peek());
     clips.set([]);
   }
 
   function removeClip(id: string): void {
+    clipLoadAborts.get(id)?.abort();
+    clipLoadAborts.delete(id);
     const cur = clips.peek();
     const target = cur.find((c) => c.id === id);
     if (target) {
@@ -499,17 +428,17 @@ export function createVideoActiveLearningState() {
     }
   }
 
-  function buildDetector(model: Model, sig: AbortSignal): FrameDetector {
+  function buildDetector(tok: WorkflowToken, model: Model, sig: AbortSignal): FrameDetector {
     const rt = runtime.peek();
     if (rt === 'server') {
-      return createServerFrameDetector(hub.api, model.id, { modelName: model.name, conf: 0.25, iou: 0.7 });
+      return createServerFrameDetector(tok.api, model.id, { modelName: model.name, conf: 0.25, iou: 0.7 });
     }
     return createWasmFrameDetector({
       engine,
       modelId: model.id,
       modelName: model.name,
       backend: rt,
-      download: () => hub.api.modelWeights(model.id, sig, 'f16'),
+      download: () => tok.api.modelWeights(model.id, sig, 'f16'),
       conf: 0.25,
       iou: 0.7,
     });
@@ -521,6 +450,7 @@ export function createVideoActiveLearningState() {
     const primary = primaryModel.peek();
     if (!ready.length || !primary) return;
 
+    const tok = captureToken();
     scanAbort?.abort();
     const ctrl = new AbortController();
     scanAbort = ctrl;
@@ -533,12 +463,12 @@ export function createVideoActiveLearningState() {
     const t0 = Date.now();
     scanElapsedMs.set(0);
     clearScanTimer();
-    scanTimer = setInterval(() => { if (alive) scanElapsedMs.set(Date.now() - t0); }, 200);
+    scanTimer = setInterval(() => { if (isCurrent(tok) && scanAbort === ctrl) scanElapsedMs.set(Date.now() - t0); }, 200);
 
     try {
       const compare = compareModel.peek();
-      const detector = buildDetector(primary, ctrl.signal);
-      const compareDetector = compare && compare.id !== primary.id ? buildDetector(compare, ctrl.signal) : null;
+      const detector = buildDetector(tok, primary, ctrl.signal);
+      const compareDetector = compare && compare.id !== primary.id ? buildDetector(tok, compare, ctrl.signal) : null;
       const wrappedSources: VideoFrameSource[] = ready.map((entry) => ({
         clip: entry.clip,
         durationMs: entry.durationMs,
@@ -569,10 +499,10 @@ export function createVideoActiveLearningState() {
           useLocalLumaCheck: localLumaVal,
         },
         signal: ctrl.signal,
-        onProgress: (p) => { if (alive && scanAbort === ctrl) scanProgress.set(p); },
+        onProgress: (p) => { if (isCurrent(tok) && scanAbort === ctrl) scanProgress.set(p); },
       });
 
-      if (!alive || scanAbort !== ctrl) return;
+      if (!isCurrent(tok) || scanAbort !== ctrl) return;
       scanElapsedMs.set(res.elapsedMs);
       if (res.cancelled) {
         scanCancelled.set(true);
@@ -591,6 +521,7 @@ export function createVideoActiveLearningState() {
       scanModelMeta.set({
         modelId: primary.id,
         modelName: primary.name,
+        modelClasses: [...primary.classes],
         compareModelId: compareDetector ? compare!.id : null,
         compareModelName: compareDetector ? compare!.name : null,
       });
@@ -602,12 +533,12 @@ export function createVideoActiveLearningState() {
       uploadResult.set(null);
       if (!uploadJobName.peek().trim()) uploadJobName.set(suggestVideoJobName(ready[0]?.clip));
       if (!classesEditedByUser) uploadClasses.set([...primary.classes]);
-      exportGuardGapSec.set(gapVal);
-      exportDedupDhash.set(dhashVal);
-      exportDedupLocalLuma.set(localLumaVal);
+      step34.exportGuardGapSec.set(gapVal);
+      step34.exportDedupDhash.set(dhashVal);
+      step34.exportDedupLocalLuma.set(localLumaVal);
       step.set('queue');
     } catch (err) {
-      if (!alive || scanAbort !== ctrl) return;
+      if (!isCurrent(tok) || scanAbort !== ctrl) return;
       if (isAbort(err)) scanCancelled.set(true);
       else scanError.set(err);
     } finally {
@@ -645,7 +576,7 @@ export function createVideoActiveLearningState() {
   }
 
   async function uploadToLabeling(): Promise<void> {
-    if (uploading.peek()) return;
+    if (uploading.peek() || !videoSplitsConfirmed.get()) return;
     const res = scanResult.peek();
     if (!res) return;
     const selectedFrames = includedHardFrames.peek();
@@ -654,8 +585,15 @@ export function createVideoActiveLearningState() {
 
     const mode = uploadMode.peek();
     const classes = addClasses(uploadClasses.peek(), uploadClassDraft.peek(), CLASSES_MAX);
+    const existingId = uploadExistingJobId.peek().trim();
     if (mode === 'new' && (!uploadJobName.peek().trim() || classes.length === 0)) return;
-    if (mode === 'existing' && !uploadExistingJobId.peek().trim()) return;
+    if (mode === 'existing' && !existingId) return;
+
+    const tok = captureToken();
+    const myUpload = ++uploadSeq;
+    uploadAbort?.abort();
+    const ctrl = new AbortController();
+    uploadAbort = ctrl;
 
     uploading.set(true);
     uploadProgress.set(null);
@@ -665,27 +603,38 @@ export function createVideoActiveLearningState() {
 
     try {
       const meta = scanModelMeta.peek();
-      const uploaded = await uploadVideoSelectionToJob(hub.api, {
+      const targetClasses = mode === 'existing'
+        ? (await tok.api.labelJob(existingId, ctrl.signal)).classes
+        : classes;
+      if (!isCurrent(tok) || myUpload !== uploadSeq || uploadAbort !== ctrl) return;
+
+      const mapped = resolveUploadClassMapping(selectedFrames, representativeFrames, meta.modelClasses, targetClasses);
+      if (!mapped.ok) {
+        uploadError.set(new Error(mapped.error));
+        return;
+      }
+
+      const uploaded = await uploadVideoSelectionToJob(tok.api, {
         ...(mode === 'existing'
-          ? { existingJobId: uploadExistingJobId.peek().trim() }
+          ? { existingJobId: existingId }
           : { jobName: uploadJobName.peek().trim(), classes, instructions: uploadInstructions.peek().trim() }),
-        selectedFrames,
-        representativeFrames,
+        selectedFrames: mapped.selectedFrames,
+        representativeFrames: mapped.representativeFrames,
         modelId: meta.modelId,
         modelName: meta.modelName,
         compareModelId: meta.compareModelId,
         compareModelName: meta.compareModelName,
         allowSkippedTest: false,
-        onProgress: (p) => { if (alive) uploadProgress.set(p); },
+        onProgress: (p) => { if (isCurrent(tok) && myUpload === uploadSeq) uploadProgress.set(p); },
       });
-      if (!alive) return;
+      if (!isCurrent(tok) || myUpload !== uploadSeq) return;
       uploadResult.set(uploaded);
-      activeJobId.set(uploaded.job.id);
-      exportDatasetName.set(uploaded.job.name);
+      step34.activeJobId.set(uploaded.job.id);
+      step34.exportDatasetName.set(uploaded.job.name);
       void labelJobs.refresh();
       toast.success('Frames uploaded to Labeling', `${uploaded.added.added.length} added to ${uploaded.job.name}`);
     } catch (err) {
-      if (!alive) return;
+      if (!isCurrent(tok) || myUpload !== uploadSeq || isAbort(err)) return;
       if (err instanceof ReservedTestUploadConflictError) {
         uploadConflict.set(err);
         void labelJobs.refresh();
@@ -693,206 +642,19 @@ export function createVideoActiveLearningState() {
         uploadError.set(err);
       }
     } finally {
-      if (alive) uploading.set(false);
-    }
-  }
-
-  // ---------- Step 3 actions ----------
-  function refreshJobPreview(): void {
-    jobRefreshTick.set(jobRefreshTick.peek() + 1);
-    void labelJobs.refresh();
-  }
-
-  async function exportReviewedDataset(): Promise<void> {
-    if (exporting.peek()) return;
-    const jobId = activeJobId.peek().trim();
-    if (!jobId) return;
-    exporting.set(true);
-    exportError.set(null);
-    try {
-      const strategy = exportSplitStrategy.peek();
-      const req = buildVideoDatasetRequest({
-        name: exportDatasetName.peek().trim() || undefined,
-        valFraction: Number(exportValFraction.peek()),
-        reviewedOnly: exportReviewedOnly.peek(),
-        splitStrategy: strategy,
-        ...(strategy === 'temporal_blocks' ? { guardGapSec: clampFloat(exportGuardGapSec.peek(), 0, 300, 15) } : {}),
-        dedupDhashDistance: clampInt(exportDedupDhash.peek(), 0, 64, DEFAULT_DHASH_THRESHOLD),
-        dedupLocalLuma: exportDedupLocalLuma.peek(),
-      });
-      const out = await exportReviewedVideoDataset(hub.api, jobId, req);
-      if (!alive) return;
-      exportedDataset.set(out.dataset);
-      splitPreview.set(out.preview);
-      fineTuneRunName.set(`${out.dataset.name}-ft`);
-      evalDatasetId.set(out.dataset.id);
-      datasetsChanged();
-      void datasets.refresh();
-      toast.success('Reviewed dataset exported', `${out.dataset.name} (${out.preview.train_images} train · ${out.preview.val_images} val · ${out.preview.test_images} test)`);
-    } catch (err) {
-      if (!alive) return;
-      if (err instanceof UnreviewedTestHoldoutError) {
-        unreviewedTestImages.set([...err.unreviewedTestImages]);
-      }
-      exportError.set(err);
-    } finally {
-      if (alive) exporting.set(false);
-    }
-  }
-
-  function requestFineTuneConfirmation(): void {
-    const ds = exportedDataset.peek();
-    const base = fineTuneBaseModel.peek();
-    if (!ds || !base) return;
-    const name = fineTuneRunName.peek().trim() || `${ds.name}-ft`;
-    fineTuneRunName.set(name);
-    startRunError.set(null);
-    const cfg = buildFineTuneTrainConfig({
-      name,
-      datasetId: ds.id,
-      baseModel: base,
-      epochs: clampInt(fineTuneEpochs.peek(), 1, 500, 20),
-      batch: clampInt(fineTuneBatch.peek(), 1, 256, 16),
-      imgsz: clampInt(fineTuneImgsz.peek(), 32, 2048, base.imgsz),
-      lr0: clampFloat(fineTuneLr0.peek(), 1e-6, 1, 0.001),
-      device: fineTuneDevice.peek(),
-    });
-    pendingTrainConfig.set(cfg);
-    confirmFineTuneOpen.set(true);
-  }
-
-  function cancelFineTuneConfirmation(): void {
-    confirmFineTuneOpen.set(false);
-    pendingTrainConfig.set(null);
-  }
-
-  function watchTrainingRun(runId: string): void {
-    runWatchAbort?.abort();
-    const ctrl = new AbortController();
-    runWatchAbort = ctrl;
-    runWatchError.set(null);
-    void waitForTrainingRun(hub.api, runId, {
-      signal: ctrl.signal,
-      pollIntervalMs: 400,
-      onUpdate: (r) => { if (alive && runWatchAbort === ctrl) activeRun.set(r); },
-    }).then((finalRun) => {
-      if (!alive || runWatchAbort !== ctrl) return;
-      activeRun.set(finalRun);
-      runsChanged();
-      if (finalRun.status === 'completed') {
-        modelsChanged();
-        void models.refresh();
-        if (finalRun.model_id) evalAfterModelId.set(finalRun.model_id);
-        if (fineTuneBaseModelId.peek()) evalBeforeModelId.set(fineTuneBaseModelId.peek());
-        if (exportedDataset.peek()) evalDatasetId.set(exportedDataset.peek()!.id);
-      }
-    }, (err) => {
-      if (!alive || runWatchAbort !== ctrl || isAbort(err)) return;
-      runWatchError.set(err);
-    });
-  }
-
-  async function confirmAndStartFineTune(): Promise<void> {
-    const cfg = pendingTrainConfig.peek();
-    if (!cfg || startingRun.peek()) return;
-    confirmFineTuneOpen.set(false);
-    pendingTrainConfig.set(null);
-    startingRun.set(true);
-    startRunError.set(null);
-    try {
-      const run = await startConfirmedFineTune(hub.api, cfg, true);
-      if (!alive) return;
-      activeRun.set(run);
-      runsChanged();
-      toast.success('Fine-tuning run started', run.name);
-      watchTrainingRun(run.id);
-    } catch (err) {
-      if (!alive) return;
-      startRunError.set(err);
-    } finally {
-      if (alive) startingRun.set(false);
-    }
-  }
-
-  async function stopActiveRun(): Promise<void> {
-    const cur = activeRun.peek();
-    if (!cur || stoppingRun.peek()) return;
-    stoppingRun.set(true);
-    try {
-      const updated = await hub.api.stopRun(cur.id);
-      if (alive) activeRun.set(updated);
-    } catch (err) {
-      if (alive) runWatchError.set(err);
-    } finally {
-      if (alive) stoppingRun.set(false);
-    }
-  }
-
-  // ---------- Step 4 actions ----------
-  async function runEvaluation(): Promise<void> {
-    const dsId = evalDatasetId.peek().trim();
-    const beforeId = evalBeforeModelId.peek().trim();
-    const afterId = evalAfterModelId.peek().trim();
-    if (!dsId || !beforeId || !afterId || evaluating.peek()) return;
-
-    evalAbort?.abort();
-    const ctrl = new AbortController();
-    evalAbort = ctrl;
-    evaluating.set(true);
-    evalError.set(null);
-    try {
-      const splitChoice = evalSplit.peek();
-      const res = await evaluateBeforeAfterModels(hub.api, {
-        datasetId: dsId,
-        beforeModelId: beforeId,
-        afterModelId: afterId,
-        split: splitChoice === 'auto' ? undefined : splitChoice,
-        imgsz: clampInt(evalImgsz.peek(), 32, 2048, 640),
-        conf: clampFloat(evalConf.peek(), 0.0001, 0.99, 0.001),
-        iou: clampFloat(evalIou.peek(), 0.05, 0.99, 0.7),
-        signal: ctrl.signal,
-      });
-      if (!alive || evalAbort !== ctrl) return;
-      evalResult.set(res);
-    } catch (err) {
-      if (!alive || evalAbort !== ctrl || isAbort(err)) return;
-      evalError.set(err);
-    } finally {
-      if (evalAbort === ctrl) {
-        evalAbort = null;
-        if (alive) evaluating.set(false);
-      }
+      if (uploadAbort === ctrl) uploadAbort = null;
+      if (myUpload === uploadSeq && alive) uploading.set(false);
     }
   }
 
   function resetAll(): void {
-    scanAbort?.abort();
-    jobAbort?.abort();
-    runWatchAbort?.abort();
-    evalAbort?.abort();
-    clearScanTimer();
     clearClips();
-    revokePreviewUrls();
     handoffNote.set(null);
-    scanning.set(false);
-    scanProgress.set(null);
-    scanElapsedMs.set(0);
-    scanError.set(null);
-    scanCancelled.set(false);
-    scanResult.set(null);
-    excludedIds.set(new Set());
-    reasonFilter.set('all');
-    splitFilter.set('all');
-    uploadConflict.set(null);
-    uploadError.set(null);
-    uploadResult.set(null);
-    exportError.set(null);
-    exportedDataset.set(null);
-    activeRun.set(null);
-    runWatchError.set(null);
-    startRunError.set(null);
-    evalError.set(null);
-    evalResult.set(null);
+    classesEditedByUser = false;
+    uploadJobName.set('');
+    uploadClassDraft.set('');
+    uploadInstructions.set('');
+    resetServerBoundState();
     step.set('footage');
   }
 
@@ -901,8 +663,8 @@ export function createVideoActiveLearningState() {
   if (handoff) {
     if (handoff.modelId) {
       primaryModelId.set(handoff.modelId);
-      fineTuneBaseModelId.set(handoff.modelId);
-      evalBeforeModelId.set(handoff.modelId);
+      step34.fineTuneBaseModelId.set(handoff.modelId);
+      step34.evalBeforeModelId.set(handoff.modelId);
     }
     handoffNote.set(`Loaded "${handoff.file.name}" from Playground.`);
     void addFiles([handoff.file]);
@@ -910,18 +672,21 @@ export function createVideoActiveLearningState() {
 
   onCleanup(() => {
     alive = false;
+    workflowGen++;
+    uploadSeq++;
+    abortAllClipLoads();
     scanAbort?.abort();
-    jobAbort?.abort();
-    runWatchAbort?.abort();
-    evalAbort?.abort();
+    uploadAbort?.abort();
     clearScanTimer();
+    step34.disposeStep34();
     disposeClipSources(clips.peek());
     revokePreviewUrls();
     engine.dispose();
   });
 
   return {
-    step, handoffNote, system, models, datasets, labelJobs, unsupported, videoSplitsUnsupported,
+    step, handoffNote, system, models, datasets, labelJobs,
+    unsupported, videoSplitsUnsupported, videoSplitsConfirmed, videoSplitsPending,
     webgpu, wasmSupported, wasmDisabledReason,
     // Step 1
     clips, readyClips, hasSyntheticClips, hasLoopedStressClip, dragging,
@@ -932,21 +697,10 @@ export function createVideoActiveLearningState() {
     // Step 2
     reasonFilter, splitFilter, excludedIds, includedHardFrames, filteredHardFrames, filteredRepresentativeFrames,
     uploadMode, uploadJobName, uploadClasses, uploadClassDraft, uploadInstructions, uploadExistingJobId,
-    uploading, uploadProgress, uploadError, uploadConflict, uploadResult,
+    uploadClassCheck, uploading, uploadProgress, uploadError, uploadConflict, uploadResult,
     toggleFrameIncluded, includeAllHardFrames, excludeAllHardFrames, setUploadClasses, uploadToLabeling,
-    // Step 3
-    activeJobId, activeJob, jobLoading, jobError, unreviewedTotal, unreviewedTestImages,
-    splitPreview, previewLoading, previewError,
-    exportDatasetName, exportSplitStrategy, exportValFraction, exportGuardGapSec, exportDedupDhash,
-    exportDedupLocalLuma, exportReviewedOnly, exporting, exportError, exportedDataset,
-    fineTuneRunName, fineTuneBaseModelId, fineTuneBaseModel, fineTuneEpochs, fineTuneBatch,
-    fineTuneImgsz, fineTuneLr0, fineTuneDevice, confirmFineTuneOpen, pendingTrainConfig,
-    startingRun, startRunError, activeRun, runWatchError, stoppingRun,
-    refreshJobPreview, exportReviewedDataset, requestFineTuneConfirmation, cancelFineTuneConfirmation,
-    confirmAndStartFineTune, stopActiveRun,
-    // Step 4
-    evalDatasetId, evalBeforeModelId, evalAfterModelId, evalSplit, evalImgsz, evalConf, evalIou,
-    evaluating, evalError, evalResult, runEvaluation,
+    // Step 3 & Step 4
+    ...step34,
     // Global
     resetAll,
   };

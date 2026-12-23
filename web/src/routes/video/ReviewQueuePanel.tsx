@@ -4,6 +4,7 @@ import Check from '$icons/check';
 import CircleCheck from '$icons/circle-check';
 import ExternalLink from '$icons/external-link';
 import Film from '$icons/film';
+import Info from '$icons/info';
 import Lock from '$icons/lock';
 import RefreshCw from '$icons/refresh-cw';
 import TriangleAlert from '$icons/triangle-alert';
@@ -143,6 +144,7 @@ export default function ReviewQueuePanel(props: { s: VideoWorkflowState }) {
 
   const uploadGateReason = computed(() => {
     if (s.uploading.get()) return 'Upload in progress';
+    if (!s.videoSplitsConfirmed.get()) return 'Confirming server video-labeling capabilities…';
     if (totalToUpload.get() === 0) return 'Include at least one frame to upload';
     if (s.uploadMode.get() === 'new') {
       if (!s.uploadJobName.get().trim()) return 'Enter a labeling job name';
@@ -150,6 +152,8 @@ export default function ReviewQueuePanel(props: { s: VideoWorkflowState }) {
     } else if (!s.uploadExistingJobId.get().trim()) {
       return 'Select an existing labeling job';
     }
+    const clsCheck = s.uploadClassCheck.get();
+    if (clsCheck && !clsCheck.ok) return clsCheck.error;
     return null;
   });
 
@@ -300,6 +304,24 @@ export default function ReviewQueuePanel(props: { s: VideoWorkflowState }) {
                 </div>
               )}
 
+              {s.uploadClassCheck.get() && !s.uploadClassCheck.get()!.ok ? (
+                <div class="conflict-banner" role="alert" data-class-map-error>
+                  <TriangleAlert size={16} aria-hidden="true" />
+                  <div class="conflict-body">
+                    <p class="conflict-title">Proposal class mismatch</p>
+                    <p>{(s.uploadClassCheck.get() as { ok: false; error: string }).error}</p>
+                  </div>
+                </div>
+              ) : s.uploadClassCheck.get()?.ok && (s.uploadClassCheck.get() as { ok: true; remappedBoxCount: number; remappedPairs: string[] }).remappedBoxCount > 0 ? (
+                <div class="remap-banner" role="status" data-class-map-remap>
+                  <Info size={16} aria-hidden="true" />
+                  <span>
+                    Proposals will be remapped by class name to match the target job:{' '}
+                    {(s.uploadClassCheck.get() as { ok: true; remappedPairs: string[] }).remappedPairs.join(', ')}.
+                  </span>
+                </div>
+              ) : null}
+
               {s.uploading.get() && s.uploadProgress.get() ? (
                 <div class="upload-progress" role="status">
                   <Progress
@@ -426,6 +448,8 @@ css`
   .conflict-actions, .success-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); padding-top: var(--space-1); }
   .success-banner { display: flex; align-items: flex-start; gap: var(--space-3); padding: var(--space-4); border-radius: var(--radius-md); background: var(--success-muted); border: 1px solid color-mix(in srgb, var(--success-solid) 40%, var(--line-panel)); font-size: var(--type-sm-size); line-height: var(--type-sm-line); }
   .success-banner > :global(svg) { flex-shrink: 0; margin-top: 2px; color: var(--success-text); }
+  .remap-banner { display: flex; align-items: flex-start; gap: var(--space-3); padding: var(--space-3) var(--space-4); border-radius: var(--radius-md); background: var(--bg-raised); border: 1px solid var(--line-panel); font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-primary); }
+  .remap-banner > :global(svg) { flex-shrink: 0; margin-top: 2px; color: var(--info-text); }
   .upload-foot { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--space-3); padding-top: var(--space-3); border-top: 1px solid var(--line-subtle); }
   .upload-summary { display: grid; gap: var(--space-1); font-size: var(--type-sm-size); color: var(--text-secondary); }
   .why-text { color: var(--text-tertiary); }

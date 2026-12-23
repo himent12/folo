@@ -1,0 +1,370 @@
+// @vitest-environment happy-dom
+// Regression tests for PR 4 Round 2 review findings: class remapping, job isolation, launch snapshot, Reset/epoch guards, legacy server checks, and cancellable clip setup.
+import { flush } from 'fw';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { hub, type Api } from '$lib/api/index';
+import { MockApi } from '$lib/api/mock';
+import type { Dataset, LabelJob, LabelSplitSummary, Run, SystemInfo } from '$lib/api/types';
+import { LABEL_FEATURE } from '$lib/label';
+import { createHtmlVideoFrameSource, encodeRgbaToBmp24, type SelectedVideoFrame } from '$lib/video/scanner';
+import Playground from '../Playground';
+import { mockVideoMedia, selectFiles, setupVideoElement } from '../playground/testHelpers';
+import {
+  btn, chooseOpt, click, deferred, openRoute, q, qa, stubDialogEnv, teardownRoute, textOf, typeIn, until,
+} from '../routeTestHarness.testing';
+import VideoActiveLearning from '../VideoActiveLearning';
+import { resolveUploadClassMapping } from './classMap';
+import { clearPendingVideoHandoff } from './handoffStore';
+
+afterEach(() => {
+  clearPendingVideoHandoff();
+  teardownRoute();
+});
+
+function makeBmpFile(name: string, shade: number): File {
+  const rgba = new Uint8ClampedArray(64 * 36 * 4);
+  for (let i = 0; i < rgba.length; i += 4) {
+    rgba[i] = shade; rgba[i + 1] = (shade + 35) & 255; rgba[i + 2] = (shade + 70) & 255; rgba[i + 3] = 255;
+  }
+  return new File([encodeRgbaToBmp24(rgba, 64, 36)], name, { type: 'image/bmp' });
+}
+
+function makeSelectedFrame(id: string, boxes: { class: number; name?: string; score: number }[]): SelectedVideoFrame {
+  return {
+    fileName: `${id}.jpg`,
+    blob: new Blob(['img'], { type: 'image/jpeg' }),
+    candidate: {
+      id,
+      clip: 'clip.mp4',
+      timestampMs: 1000,
+      frameIndex: 6,
+      width: 640,
+      height: 360,
+      dhash: 0n,
+      contentKey: `key:${id}`,
+      splitHint: 'train',
+      reasons: ['uncertain'],
+      priorityScore: 0.7,
+      uncertaintyScore: 0.7,
+      disappearanceScore: 0,
+      disagreementScore: 0,
+      detail: 'borderline',
+      boxes: boxes.map((b, i) => ({ class: b.class, name: b.name ?? '', score: b.score, x1: 10 + i * 20, y1: 10, x2: 28 + i * 20, y2: 30 })),
+    },
+  };
+}
+
+describe('Video active learning: class-name mapping & validation on upload', () => {
+  it('remaps reordered classes unambiguously by name and refuses missing or unmappable classes', () => {
+    const sel = [makeSelectedFrame('f1', [{ class: 0, name: 'person', score: 0.6 }, { class: 1, name: 'car', score: 0.55 }])];
+    const remapped = resolveUploadClassMapping(sel, [], ['person', 'car'], ['car', 'person']);
+    expect(remapped.ok).toBe(true);
+    if (remapped.ok) {
+      expect(remapped.remappedBoxCount).toBe(2);
+      expect(remapped.selectedFrames[0]!.candidate.boxes.map((b) => [b.class, b.name])).toEqual([[1, 'person'], [0, 'car']]);
+      // Original frame is not mutated.
+      expect(sel[0]!.candidate.boxes[0]!.class).toBe(0);
+    }
+
+    const missing = resolveUploadClassMapping(sel, [], ['person', 'car'], ['car']);
+    expect(missing.ok).toBe(false);
+    if (!missing.ok) {
+      expect(missing.missingClasses).toEqual(['person']);
+      expect(missing.error).toContain('person');
+    }
+
+    const dupes = resolveUploadClassMapping(sel, [], ['person', 'car'], ['car', 'CAR']);
+    expect(dupes.ok).toBe(false);
+  });
+
+  it('remaps proposed boxes onto an existing job with swapped class order and blocks upload when a class is missing', async () => {
+    const api = new MockApi('normal', 0);
+    vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:cls-test');
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+
+    // Primary model (m_fast_n) has classes ['bolt', 'nut', 'washer', ...]. Create two existing jobs:
+    // one with swapped order ['nut', 'bolt'] and one incompatible ['bicycle'].
+    const swappedJob = await api.createLabelJob({ name: 'swapped-job', classes: ['nut', 'bolt'] });
+    const badJob = await api.createLabelJob({ name: 'incompatible-job', classes: ['bicycle'] });
+
+    vi.spyOn(api as Api, 'predict').mockImplementation(async (_in, opts) => ({
+      model_id: opts.model_id,
+      image: { width: 800, height: 450 },
+      boxes: [{ class: 0, name: 'bolt', score: 0.42, x1: 120, y1: 110, x2: 180, y2: 170 }],
+      timing: { preprocess_ms: 1, inference_ms: 2, postprocess_ms: 1, total_ms: 4 },
+      device: 'cpu',
+    }));
+
+    const addSpy = vi.spyOn(api, 'addLabelImages');
+    const createSpy = vi.spyOn(api, 'createLabelJob');
+
+    const { target } = openRoute('/datasets/label/video', () => <VideoActiveLearning />, { api });
+    await until(() => q<HTMLSelectElement>('select[id$="-primary"]', target)?.options.length, 'models loaded');
+
+    click(q<HTMLButtonElement>('button[data-load-demo="three-clip"]', target)!);
+    typeIn(q<HTMLInputElement>('input[id$="-budget"]', target)!, 4);
+    typeIn(q<HTMLInputElement>('input[id$="-max-samples"]', target)!, 12);
+    click(q<HTMLButtonElement>('button[data-start-scan]', target)!);
+    await until(() => q('[data-step-panel="queue"]', target), 'Step 2 queue');
+
+    // Switch upload mode to existing job -> pick incompatible job -> Upload button disabled with class mismatch alert.
+    click(btn(target, /Append to existing job/, '[role="radio"]'));
+    const existingSel = await until(() => q<HTMLSelectElement>('select[id$="-existing-job"]', target), 'existing job select');
+    chooseOpt(existingSel, badJob.id);
+    const mismatchBanner = await until(() => q('[data-class-map-error]', target), 'class mismatch alert');
+    expect(textOf(mismatchBanner)).toContain('bolt');
+    expect(q<HTMLButtonElement>('button[data-upload-labeling]', target)!.disabled).toBe(true);
+    expect(addSpy).not.toHaveBeenCalled();
+
+    // Switch to swapped-order job ['nut', 'bolt'] -> remap notice appears and uploaded boxes map bolt (0) -> 1.
+    chooseOpt(existingSel, swappedJob.id);
+    const remapBanner = await until(() => q('[data-class-map-remap]', target), 'remap notice');
+    expect(textOf(remapBanner)).toContain('bolt (#0 → #1)');
+    const uploadBtn = q<HTMLButtonElement>('button[data-upload-labeling]', target)!;
+    expect(uploadBtn.disabled).toBe(false);
+    click(uploadBtn);
+    await until(() => q('[data-upload-success]', target), 'upload success');
+    const sentMeta = addSpy.mock.calls[0]?.[3] ?? [];
+    const sentBoxes = sentMeta.flatMap((m) => m.boxes ?? []);
+    expect(sentBoxes.length).toBeGreaterThan(0);
+    expect(sentBoxes.every((b) => b.class === 1)).toBe(true);
+    expect(createSpy).not.toHaveBeenCalled(); // appending to existing job creates zero orphan jobs
+  });
+});
+
+describe('Video active learning: Step 3 job switching, immutable launch context, and debounced preview', () => {
+  it('clears exportedDataset when switching jobs, ignores stale job A export, and prefills Step 4 from launched run context', async () => {
+    stubDialogEnv();
+    const api = new MockApi('normal', 0);
+
+    const jobA = await api.createLabelJob({ name: 'job-alpha', classes: ['player'] });
+    const jobB = await api.createLabelJob({ name: 'job-beta', classes: ['player'] });
+    const addReviewedPair = async (jobId: string, prefix: string, shadeBase: number, reviewTest: boolean) => {
+      const added = await api.addLabelImages(
+        jobId,
+        [makeBmpFile(`${prefix}-test.bmp`, shadeBase), makeBmpFile(`${prefix}-train.bmp`, shadeBase + 80)],
+        undefined,
+        [
+          { file: `${prefix}-test.bmp`, boxes: [{ class: 0, x1: 5, y1: 5, x2: 20, y2: 20 }], provenance: { clip: `${prefix}-test.mp4`, timestamp_ms: 1000, split_hint: 'test' } },
+          { file: `${prefix}-train.bmp`, boxes: [{ class: 0, x1: 8, y1: 8, x2: 24, y2: 24 }], provenance: { clip: `${prefix}-train.mp4`, timestamp_ms: 1000, split_hint: 'train' } },
+        ],
+      );
+      for (const im of added.added) {
+        if (reviewTest || im.provenance?.split_hint !== 'test') await api.reviewLabelImage(jobId, im.id, true);
+      }
+    };
+    await addReviewedPair(jobA.id, 'alpha', 20, true);
+    await addReviewedPair(jobB.id, 'beta', 50, false); // test frame unreviewed!
+
+    const labelJobSpy = vi.spyOn(api, 'labelJob');
+    const previewSpy = vi.spyOn(api, 'previewLabelDataset');
+
+    const { target } = openRoute(`/datasets/label/video?job=${jobA.id}`, () => <VideoActiveLearning />, { api });
+    await until(() => q('[data-split-preview]', target), 'job A split preview');
+
+    // Editing Guard gap should NOT re-fetch labelJob (decoupled from debounced preview).
+    const jobCallsBefore = labelJobSpy.mock.calls.length;
+    const prevCallsBefore = previewSpy.mock.calls.length;
+    typeIn(q<HTMLInputElement>('input[id$="-ex-gap"]', target)!, 25);
+    await until(() => previewSpy.mock.calls.length > prevCallsBefore, 'debounced preview fired');
+    expect(labelJobSpy.mock.calls.length).toBe(jobCallsBefore);
+
+    // Export Job A -> exportedDataset appears and Review & start fine-tune becomes enabled.
+    click(q<HTMLButtonElement>('button[data-export-dataset]', target)!);
+    await until(() => q('[data-exported-dataset]', target), 'job A exported');
+    const openConfirmBtn = await until(() => {
+      const b = q<HTMLButtonElement>('button[data-open-finetune-confirm]', target);
+      return b && !b.disabled ? b : null;
+    }, 'fine-tune enabled for job A');
+
+    // Switch to Job B (unexported + blocked) -> exportedDataset MUST clear and fine-tune MUST disable.
+    const jobSel = q<HTMLSelectElement>('select[id$="-job"]', target)!;
+    chooseOpt(jobSel, jobB.id);
+    await until(() => q('[data-unreviewed-test-gate]', target), 'job B unreviewed test gate');
+    expect(q('[data-exported-dataset]', target)).toBeNull();
+    expect(q<HTMLButtonElement>('button[data-open-finetune-confirm]', target)!.disabled).toBe(true);
+
+    // Switch back to Job A (hydrates its own exported dataset via job.dataset_id) and start a running fine-tune from model A.
+    chooseOpt(jobSel, jobA.id);
+    const exportedBannerA = await until(() => q('[data-exported-dataset]', target), 'job A dataset re-hydrated');
+    expect(textOf(exportedBannerA)).toContain('job-alpha');
+
+    const baseSel = q<HTMLSelectElement>('select[id$="-base-model"]', target)!;
+    const modelA = baseSel.options[0]!.value;
+    const modelB = baseSel.options[1]!.value;
+    chooseOpt(baseSel, modelA);
+
+    const runTemplate = (await api.runs())[0]!;
+    let currentRun: Run = { ...runTemplate, id: 'run_ft_ctx', name: 'job-alpha-ft', status: 'running', epoch: 1, epochs: 10, model_id: null };
+    let emitStatus: ((ev: { status: Run['status']; error: string | null }) => void) | undefined;
+    vi.spyOn(api, 'createRun').mockResolvedValueOnce(currentRun);
+    vi.spyOn(api, 'run').mockImplementation(async () => currentRun);
+    vi.spyOn(api, 'runEvents').mockImplementation((_id, h) => { emitStatus = h.status; return () => {}; });
+
+    click(openConfirmBtn);
+    await until(() => q('dialog[open] [data-finetune-confirm-summary]', target), 'confirm dialog');
+    click(q<HTMLButtonElement>('button[data-confirm-finetune]', target)!);
+    await until(() => q('[data-active-run]', target) && emitStatus, 'run active');
+
+    // While run is active, user changes Base checkpoint dropdown to modelB and switches active job to jobB!
+    chooseOpt(baseSel, modelB);
+    chooseOpt(jobSel, jobB.id);
+    await until(() => q('[data-unreviewed-test-gate]', target), 'switched to job B mid-run');
+
+    // Run finishes with a new model_id -> Step 4 MUST prefill modelA (the launched baseline) & Job A's dataset, NOT modelB!
+    currentRun = { ...currentRun, status: 'completed', epoch: 10, model_id: 'm_fast_n_f16' };
+    emitStatus!({ status: 'completed', error: null });
+    await until(() => q('[data-active-run]', target) && textOf(q('[data-active-run]', target)).includes('Evaluate before vs after'), 'run completed');
+    click(btn(target, 'Evaluate before vs after'));
+    await until(() => q('[data-step-panel="eval"]', target), 'Step 4 opened');
+    expect(q<HTMLSelectElement>('select[id$="-before"]', target)!.value).toBe(modelA);
+    expect(q<HTMLSelectElement>('select[id$="-after"]', target)!.value).toBe('m_fast_n_f16');
+  });
+
+  it('renders clean banner copy when splitPreview reports unreviewed reserved test frames without image list', async () => {
+    const api = new MockApi('normal', 0);
+    const job = await api.createLabelJob({ name: 'race-job', classes: ['player'] });
+    const warnPreview: LabelSplitSummary = {
+      strategy: 'temporal_blocks', reviewed_only: true, guard_gap_s: 15, dedup_dhash_distance: 6,
+      total_images: 4, eligible_images: 2, train_images: 2, val_images: 0, test_images: 0,
+      excluded_unreviewed: 2, excluded_unlabeled: 0, excluded_near_duplicates: 0, excluded_guard_gap: 0,
+      warnings: ['2 reserved untouched test frame(s) are still unreviewed (excluded while reviewed_only=true).'],
+    };
+    vi.spyOn(api, 'previewLabelDataset').mockResolvedValue(warnPreview);
+
+    const { target } = openRoute(`/datasets/label/video?job=${job.id}`, () => <VideoActiveLearning />, { api });
+    const banner = await until(() => q('[data-unreviewed-test-gate]', target), 'preview warning gate');
+    const txt = textOf(banner);
+    expect(txt).toContain('reserved untouched test frames are still unreviewed');
+    expect(txt).not.toContain('0 reserved untouched test');
+    expect(txt).not.toContain('()');
+  });
+});
+
+describe('Video active learning: Reset, hub.epoch isolation, legacy servers, and cancellable clip setup', () => {
+  it('clears loading flags on Reset and discards stale createRun / export completions after Reset or hub.epoch change', async () => {
+    stubDialogEnv();
+    const api = new MockApi('normal', 0);
+    const job = await api.createLabelJob({ name: 'reset-job', classes: ['player'] });
+    const added = await api.addLabelImages(
+      job.id,
+      [makeBmpFile('r-train.bmp', 120)],
+      undefined,
+      [{ file: 'r-train.bmp', boxes: [{ class: 0, x1: 4, y1: 4, x2: 20, y2: 20 }], provenance: { clip: 'r.mp4', timestamp_ms: 1000, split_hint: 'train' } }],
+    );
+    await api.reviewLabelImage(job.id, added.added[0]!.id, true);
+
+    // Hold createLabelDataset in flight while clicking Reset.
+    const exportGate = deferred<Dataset>();
+    vi.spyOn(api, 'createLabelDataset').mockReturnValueOnce(exportGate.promise);
+
+    const { target } = openRoute(`/datasets/label/video?job=${job.id}`, () => <VideoActiveLearning />, { api });
+    await until(() => q('[data-split-preview]', target), 'preview loaded');
+    click(q<HTMLButtonElement>('button[data-export-dataset]', target)!);
+    await until(() => q<HTMLButtonElement>('button[data-reset-workflow]', target), 'Reset button visible');
+    click(q<HTMLButtonElement>('button[data-reset-workflow]', target)!);
+    await until(() => q('[data-step-panel="footage"]', target), 'returned to Step 1 on Reset');
+
+    // Late resolution of old export must NOT repopulate Step 3.
+    const fakeDs = (await api.datasets())[0]!;
+    exportGate.resolve(fakeDs);
+    await new Promise((r) => setTimeout(r, 20));
+    flush();
+    click(btn(target, /3\. Review gate/, '[role="tab"]'));
+    await until(() => q('[data-step-panel="finetune"]', target), 'Step 3 empty after reset');
+    expect(q('[data-exported-dataset]', target)).toBeNull();
+
+    // Now test hub.epoch change while createRun is in flight: late run MUST NOT attach or start watch.
+    const realDatasets = await api.datasets();
+    const origJob = await api.labelJob(job.id);
+    vi.spyOn(api, 'labelJob').mockResolvedValue({ ...origJob, dataset_id: realDatasets[0]!.id } as LabelJob);
+    const runGate = deferred<Run>();
+    vi.spyOn(api, 'createRun').mockReturnValueOnce(runGate.promise);
+    const runEventsSpy = vi.spyOn(api, 'runEvents');
+
+    chooseOpt(q<HTMLSelectElement>('select[id$="-job"]', target)!, job.id);
+    const openConfirm = await until(() => {
+      const b = q<HTMLButtonElement>('button[data-open-finetune-confirm]', target);
+      return b && !b.disabled ? b : null;
+    }, 'fine-tune button ready');
+    click(openConfirm);
+    await until(() => q('dialog[open]', target), 'confirm dialog open');
+    click(q<HTMLButtonElement>('button[data-confirm-finetune]', target)!);
+
+    // Simulate switching server (hub.epoch++).
+    hub.epoch++;
+    flush();
+
+    const staleRun: Run = { ...(await api.runs())[0]!, id: 'run_stale_epoch', status: 'running' };
+    runGate.resolve(staleRun);
+    await new Promise((r) => setTimeout(r, 20));
+    flush();
+    expect(q('[data-active-run]', target)).toBeNull();
+    expect(runEventsSpy).not.toHaveBeenCalled();
+  });
+
+  it('requires positive label_provenance & label_video_splits confirmation on legacy servers (omitted or classic-only features) and hides Playground handoff', async () => {
+    const legacyApi = new MockApi('normal', 0);
+    const baseSys = await legacyApi.system();
+    // Legacy server whose /api/health omits `features` (hub.features === null) AND /api/system only advertises `agent_labeling`.
+    vi.spyOn(legacyApi, 'system').mockResolvedValue({ ...baseSys, features: [LABEL_FEATURE] } as SystemInfo);
+
+    hub.features = null;
+    const { target: vidTarget } = openRoute('/datasets/label/video', () => <VideoActiveLearning />, { api: legacyApi });
+    await until(() => textOf(vidTarget).includes('Video active learning requires a newer FOLO server'), 'upgrade screen on legacy server');
+    expect(q('[data-step-panel="footage"]', vidTarget)).toBeNull();
+
+    // Pending /api/system with hub.features === null must also prevent upload until confirmed; error shows capability error state.
+    teardownRoute();
+    const failSysApi = new MockApi('normal', 0);
+    vi.spyOn(failSysApi, 'system').mockRejectedValue(new Error('system offline'));
+    hub.features = null;
+    const { target: errTarget } = openRoute('/datasets/label/video', () => <VideoActiveLearning />, { api: failSysApi });
+    await until(() => textOf(errTarget).includes('Could not confirm server video-labeling capabilities'), 'capability error state');
+    expect(q('[data-step-panel="footage"]', errTarget)).toBeNull();
+
+    // Also verify Playground hides "Find review frames" on a legacy server with classic labeling only.
+    teardownRoute();
+    vi.spyOn(legacyApi, 'system').mockResolvedValue({ ...baseSys, features: [LABEL_FEATURE] } as SystemInfo);
+    mockVideoMedia();
+    legacyApi.imageUrl = async () => 'data:,';
+    legacyApi.predict = async (_in, opts) => ({
+      model_id: opts.model_id, image: { width: 320, height: 180 }, boxes: [],
+      timing: { preprocess_ms: 1, inference_ms: 2, postprocess_ms: 1, total_ms: 4 }, device: 'cpu',
+    });
+    hub.features = null;
+    const { target: pgTarget } = openRoute('/playground', () => <Playground />, { api: legacyApi });
+    const videoInput = await until(() => qa<HTMLInputElement>('input[type="file"]', pgTarget).find((i) => i.accept.startsWith('video/mp4')), 'Playground video input');
+    selectFiles(videoInput, [new File(['ftyp'], 'legacy.mp4', { type: 'video/mp4' })]);
+    const bar = await until(() => q('[data-media-bar="video"]', pgTarget), 'MediaBar video');
+    const decoder = q<HTMLVideoElement>('video.media-decoder', pgTarget)!;
+    const vid = setupVideoElement(decoder, { width: 320, height: 180, duration: 8 });
+    vid.fire('loadedmetadata'); vid.fire('loadeddata'); flush();
+    await new Promise((r) => setTimeout(r, 20));
+    flush();
+    expect(q('button[data-video-action="review-frames"]', bar)).toBeNull();
+  });
+
+  it('aborts createHtmlVideoFrameSource during metadata wait and revokes its object URL', async () => {
+    const revoked: string[] = [];
+    vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:abort-meta');
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation((u) => { revoked.push(u); });
+    const origCreate = document.createElement.bind(document);
+    vi.spyOn(document, 'createElement').mockImplementation(((tag: string, options?: ElementCreationOptions) => {
+      const el = origCreate(tag, options);
+      if (tag.toLowerCase() === 'video') {
+        Object.defineProperty(el, 'readyState', { configurable: true, value: 0 });
+        Object.defineProperty(el, 'src', { configurable: true, set() {}, get() { return 'blob:abort-meta'; } });
+        vi.spyOn(el as HTMLVideoElement, 'pause').mockImplementation(() => {});
+        vi.spyOn(el as HTMLVideoElement, 'load').mockImplementation(() => {});
+      }
+      return el;
+    }) as typeof document.createElement);
+
+    const ctrl = new AbortController();
+    const pending = createHtmlVideoFrameSource(new File(['x'], 'slow.mp4', { type: 'video/mp4' }), 'slow.mp4', { signal: ctrl.signal });
+    ctrl.abort();
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    expect(revoked).toContain('blob:abort-meta');
+  });
+});

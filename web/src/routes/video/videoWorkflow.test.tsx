@@ -368,10 +368,15 @@ describe('Video active learning: Step 3 review gate, split preview, and explicit
     expect(exportBtn.disabled).toBe(true);
     expect(createDatasetSpy).not.toHaveBeenCalled();
 
-    // Switching Step 3 Split strategy to Random must omit `guard_gap_s` and unblock preview/export cleanly.
+    // Switching Step 3 Split strategy to Random warns that it discards the reserved test holdout and keeps Export gated until explicitly confirmed.
     const randomRadio = btn(target, /^Random$/, '[role="radio"]');
     click(randomRadio);
-    await until(() => !exportBtn.disabled && !q('[data-unreviewed-test-gate]', target), 'random strategy unblocks export');
+    const randomWarn = await until(() => q('[data-random-holdout-warning]', target), 'random holdout warning');
+    expect(textOf(randomWarn)).toContain('Random split discards the untouched test holdout');
+    expect(exportBtn.disabled).toBe(true);
+    const discardSwitch = q<HTMLInputElement>('input[id$="-discard-holdout"]', target)!;
+    click(discardSwitch);
+    await until(() => !exportBtn.disabled, 'explicit holdout retirement enables random export');
     const temporalRadio = btn(target, /Temporal blocks/, '[role="radio"]');
     click(temporalRadio);
     await until(() => !!q('[data-unreviewed-test-gate]', target) && exportBtn.disabled, 'temporal strategy restores holdout gate');
@@ -495,6 +500,9 @@ describe('Video active learning: Step 4 honest matched-settings before/after eva
     click(runEvalBtn);
     const report1 = await until(() => q('[data-eval-report][data-verdict="improved"]', target), 'improved report');
     expect([report1.getAttribute('data-split-role'), !!q('[data-eval-untouched]', target), q('[data-eval-disclosure]', target)]).toEqual(['untouched_test', true, null]);
+    expect(textOf(q('[data-eval-identities]', target))).toContain('Dataset: court-eval');
+    expect(textOf(q('[data-eval-identities]', target))).toContain('Before:');
+    expect(textOf(q('[data-eval-identities]', target))).toContain('After:');
     expect(textOf(q('[data-eval-settings]', target))).toContain('conf 0.001');
     expect(textOf(q('[data-per-class-table]', target))).toContain('player');
     expect(valSpy.mock.calls[0]?.[0]).toMatchObject({ split: 'test', conf: 0.001, iou: 0.7 });
@@ -515,13 +523,22 @@ describe('Video active learning: Step 4 honest matched-settings before/after eva
     expect(textOf(disc)).toContain('checkpoint_val');
     expect(textOf(disc)).toContain('optimistic');
 
-    // Case 4: Unmatched verdict when settings/truth counts differ.
+    // Case 4: Unmatched verdict when settings/truth counts differ — suppresses directional deltas & class verdicts.
     mode = 'unmatched';
     chooseOpt(q<HTMLSelectElement>('select[id$="-ds"]', target)!, dsWithTest.id);
     click(runEvalBtn);
     const unmatched = await until(() => q('[data-eval-unmatched]', target), 'unmatched banner');
-    expect(q('[data-eval-report]', target)?.getAttribute('data-verdict')).toBe('unmatched');
+    const unmatchedReport = q('[data-eval-report]', target)!;
+    expect(unmatchedReport.getAttribute('data-verdict')).toBe('unmatched');
     expect(textOf(unmatched)).toContain('Image size differs');
     expect(textOf(unmatched)).toContain('Ground-truth box count differs');
+    expect(textOf(unmatchedReport)).toContain('Unmatched before / after evaluation');
+    expect(textOf(unmatchedReport)).not.toContain('Matched before / after result');
+    expect(q('[data-regressed-classes]', unmatchedReport)).toBeNull();
+    const unmatchedTable = textOf(q('[data-per-class-table]', unmatchedReport));
+    expect(unmatchedTable).not.toContain('Δ mAP');
+    expect(unmatchedTable).not.toContain('Improved');
+    expect(unmatchedTable).not.toContain('Regressed');
+    expect(qa('tr.regressed-row', unmatchedReport)).toHaveLength(0);
   });
 });

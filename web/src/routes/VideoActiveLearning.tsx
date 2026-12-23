@@ -8,15 +8,16 @@ import { setCrumbs } from '$lib/shell/crumbs';
 import Page from '$lib/shell/Page';
 import Button from '$lib/ui/Button';
 import EmptyState from '$lib/ui/EmptyState';
+import ErrorState from '$lib/ui/ErrorState';
 import Panel from '$lib/ui/Panel';
 import Tabs, { type Tab } from '$lib/ui/Tabs';
 import { Unsupported } from './label/Dialogs';
 import BeforeAfterPanel from './video/BeforeAfterPanel';
+import FineTunePanel from './video/FineTunePanel';
 import FootagePanel from './video/FootagePanel';
 import { VERDICT_META, type VideoStep } from './video/helpers';
 import ReviewQueuePanel from './video/ReviewQueuePanel';
 import { createVideoActiveLearningState } from './video/state';
-import FineTunePanel from './video/FineTunePanel';
 
 export default function VideoActiveLearning() {
   setCrumbs({ label: 'Labeling', path: '/datasets/label' }, { label: 'From video' });
@@ -35,7 +36,7 @@ export default function VideoActiveLearning() {
   });
 
   const canReset = computed(() =>
-    s.clips.get().length > 0 || !!s.scanResult.get() || !!s.exportedDataset.get() || !!s.evalResult.get(),
+    s.clips.get().length > 0 || !!s.scanResult.get() || !!s.activeJobId.get() || !!s.exportedDataset.get() || !!s.activeRun.get() || !!s.evalResult.get(),
   );
 
   return (
@@ -45,7 +46,7 @@ export default function VideoActiveLearning() {
       subPhone={() => <span>Mine hard frames from video</span>}
       actions={() => (
         <>
-          {canReset.get() ? <Button variant="ghost" icon={RotateCcw} disabled={s.scanning.get()} onclick={() => s.resetAll()}>Reset</Button> : null}
+          {canReset.get() ? <Button variant="ghost" icon={RotateCcw} data-reset-workflow onclick={() => s.resetAll()}>Reset</Button> : null}
           <Button variant="secondary" icon={ArrowLeft} href={href('/datasets/label')}>Labeling jobs</Button>
         </>
       )}
@@ -59,6 +60,14 @@ export default function VideoActiveLearning() {
             title="Video active learning requires a newer FOLO server"
             description="This server supports classic image labeling, but lacks video provenance and leakage-safe split preview (label_provenance / label_video_splits). Upgrade folo serve to mine video clips safely."
             actions={() => <Button variant="secondary" icon={ArrowLeft} href={href('/datasets/label')}>Back to Labeling jobs</Button>}
+          />
+        </Panel>
+      ) : s.videoSplitsPending.get() && s.system.error ? (
+        <Panel>
+          <ErrorState
+            error={s.system.error}
+            title="Could not confirm server video-labeling capabilities"
+            retry={() => s.system.refresh()}
           />
         </Panel>
       ) : (

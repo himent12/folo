@@ -12,6 +12,7 @@ import { computed, createUniqueId, css, For } from 'fw';
 import type { Device, LabelSplitStrategy } from '$lib/api/types';
 import { count, eta, metric, num } from '$lib/format';
 import { href } from '$lib/router';
+import Badge from '$lib/ui/Badge';
 import Button from '$lib/ui/Button';
 import Dialog from '$lib/ui/Dialog';
 import EmptyState from '$lib/ui/EmptyState';
@@ -83,10 +84,14 @@ export default function FineTunePanel(props: { s: VideoWorkflowState }) {
 
   const exportGateReason = computed(() => {
     if (s.exporting.get()) return 'Exporting dataset…';
+    if (!s.videoSplitsConfirmed.get()) return 'Confirming server video-labeling capabilities…';
     if (!s.activeJobId.get().trim()) return 'Select a labeling job first';
     if (s.jobLoading.get()) return 'Loading labeling job…';
     if (s.previewLoading.get()) return 'Checking split preview…';
     if (s.previewError.get()) return 'Split preview failed — refresh before exporting';
+    if (s.blockedByRandomHoldout.get()) {
+      return 'Confirm retiring the untouched test holdout or switch back to Temporal blocks';
+    }
     if (blockedByUnreviewedTest.get()) {
       const n = s.unreviewedTestImages.get().length;
       return n > 0
@@ -115,7 +120,7 @@ export default function FineTunePanel(props: { s: VideoWorkflowState }) {
   return (
     <div class="ft-wrap" data-step-panel="finetune">
       <Panel
-        title="1. Labeling review gate & leakage-safe split preview"
+        title="1. Labeling review gate & split preview"
         actions={() => (
           <>
             {s.activeJobId.get() ? (
@@ -162,14 +167,46 @@ export default function FineTunePanel(props: { s: VideoWorkflowState }) {
                 <div class="banner danger" role="alert" data-unreviewed-test-gate>
                   <TriangleAlert size={16} aria-hidden="true" />
                   <div class="banner-body">
-                    <p class="banner-title">Export blocked: {count(s.unreviewedTestImages.get().length, 'reserved untouched test frame')} still unreviewed</p>
+                    <p class="banner-title">
+                      {s.unreviewedTestImages.get().length > 0
+                        ? `Export blocked: ${count(s.unreviewedTestImages.get().length, 'reserved untouched test frame')} still unreviewed`
+                        : 'Export blocked: reserved untouched test frames are still unreviewed'}
+                    </p>
                     <p class="banner-text">
-                      Review or remove reserved test holdout frames before exporting so cross-split deduplication and
-                      guard gaps protect the test split ({s.unreviewedTestImages.get().slice(0, 3).map((im) => im.file).join(', ')}
-                      {s.unreviewedTestImages.get().length > 3 ? ` +${s.unreviewedTestImages.get().length - 3} more` : ''}).
+                      {s.unreviewedTestImages.get().length > 0 ? (
+                        <>
+                          Review or remove reserved test holdout frames before exporting so cross-split deduplication and
+                          guard gaps protect the test split ({s.unreviewedTestImages.get().slice(0, 3).map((im) => im.file).join(', ')}
+                          {s.unreviewedTestImages.get().length > 3 ? ` +${s.unreviewedTestImages.get().length - 3} more` : ''}).
+                        </>
+                      ) : (
+                        <>Review or remove reserved test holdout frames in Labeling before exporting so cross-split deduplication and guard gaps protect the test split.</>
+                      )}
                     </p>
                     <div class="banner-actions">
                       <Button size="sm" variant="secondary" iconRight={ExternalLink} href={href(`/datasets/label/${s.activeJobId.get()}?from=video`)}>Review frames in Labeling</Button>
+                    </div>
+                  </div>
+                </div>
+              ) : s.randomDiscardsHoldout.get() ? (
+                <div class="banner danger" role="alert" data-random-holdout-warning>
+                  <TriangleAlert size={16} aria-hidden="true" />
+                  <div class="banner-body">
+                    <p class="banner-title">Random split discards the untouched test holdout</p>
+                    <p class="banner-text">
+                      This job has {count(s.reservedTestTotal.get(), 'reserved untouched test frame')}. Random export ignores
+                      clip boundaries and test reservations, allowing reserved test frames to enter training with 0 test frames held out.
+                    </p>
+                    <div class="holdout-optin">
+                      <Switch
+                        id={`${uid}-discard-holdout`}
+                        label="Retire the untouched test holdout and mix frames randomly into train/val"
+                        bind:checked={s.allowRandomDiscardHoldout}
+                        disabled={s.exporting.get()}
+                      />
+                    </div>
+                    <div class="banner-actions">
+                      <Button size="sm" variant="secondary" onclick={() => s.exportSplitStrategy.set('temporal_blocks')}>Switch back to Temporal blocks</Button>
                     </div>
                   </div>
                 </div>
@@ -218,7 +255,10 @@ export default function FineTunePanel(props: { s: VideoWorkflowState }) {
               ) : s.splitPreview.get() ? (
                 <div class="preview-card" data-split-preview>
                   <div class="preview-head">
-                    <h3 class="group-label">Live split preview</h3>
+                    <div class="preview-title">
+                      <h3 class="group-label">{isTemporal.get() ? 'Live leakage-safe split preview' : 'Live random split preview'}</h3>
+                      {s.previewLoading.get() ? <Badge tone="neutral">Updating…</Badge> : null}
+                    </div>
                     <Meta>
                       <span>{num(s.splitPreview.get()!.eligible_images)} eligible of {num(s.splitPreview.get()!.total_images)}</span>
                       {s.splitPreview.get()!.min_cross_split_gap_s != null ? <span>Min cross-split gap {s.splitPreview.get()!.min_cross_split_gap_s!.toFixed(1)} s</span> : null}
@@ -399,18 +439,18 @@ export default function FineTunePanel(props: { s: VideoWorkflowState }) {
           </>
         )}
       >
-        {s.pendingTrainConfig.get() && s.exportedDataset.get() ? (
+        {s.pendingTrainConfig.get() && s.pendingLaunchContext.get() ? (
           <dl class="confirm-summary" data-finetune-confirm-summary>
             <div><dt>Run name</dt><dd>{s.pendingTrainConfig.get()!.name}</dd></div>
             <div>
               <dt>Dataset splits</dt>
               <dd class="num">
-                {s.exportedDataset.get()!.name} ({num(s.exportedDataset.get()!.splits.train)} train · {num(s.exportedDataset.get()!.splits.val)} val · {num(s.exportedDataset.get()!.splits.test)} untouched test)
+                {s.pendingLaunchContext.get()!.datasetName} ({num(s.pendingLaunchContext.get()!.datasetSplits.train)} train · {num(s.pendingLaunchContext.get()!.datasetSplits.val)} val · {num(s.pendingLaunchContext.get()!.datasetSplits.test)} untouched test)
               </dd>
             </div>
             <div>
               <dt>Base checkpoint</dt>
-              <dd>{s.fineTuneBaseModel.get()?.name ?? s.pendingTrainConfig.get()!.weights} (<Ident value={s.pendingTrainConfig.get()!.arch} />)</dd>
+              <dd>{s.pendingLaunchContext.get()!.baseModelName} (<Ident value={s.pendingLaunchContext.get()!.baseModelArch} />)</dd>
             </div>
             <div>
               <dt>Schedule</dt>
@@ -444,8 +484,10 @@ css`
   .banner-title { font-weight: var(--weight-semibold); }
   .banner-text { color: var(--text-secondary); }
   .banner-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); padding-top: var(--space-2); }
+  .holdout-optin { padding-top: var(--space-2); }
   .preview-card { display: grid; gap: var(--space-3); border-radius: var(--radius-md); border: 1px solid var(--line-panel); overflow: hidden; background: var(--bg-panel); }
   .preview-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--space-2); padding: var(--space-3) var(--space-4) 0; font-size: var(--type-sm-size); color: var(--text-secondary); }
+  .preview-title { display: inline-flex; align-items: center; gap: var(--space-2); }
   .preview-warnings { padding: 0 var(--space-4) var(--space-3); display: grid; gap: var(--space-1); font-size: var(--type-sm-size); color: var(--text-secondary); }
   .action-row { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: var(--space-3); padding-top: var(--space-3); border-top: 1px solid var(--line-subtle); }
   .why-text { margin-right: auto; font-size: var(--type-sm-size); color: var(--text-secondary); }

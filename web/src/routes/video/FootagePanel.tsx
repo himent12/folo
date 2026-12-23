@@ -77,6 +77,7 @@ export default function FootagePanel(props: { s: VideoWorkflowState }) {
   function onDrop(e: DragEvent) {
     e.preventDefault();
     s.dragging.set(false);
+    if (s.scanning.get()) return;
     const files = [...(e.dataTransfer?.files ?? [])];
     if (files.length) void s.addFiles(files);
   }
@@ -123,7 +124,7 @@ export default function FootagePanel(props: { s: VideoWorkflowState }) {
         <div
           class="drop-zone"
           class:dragging={s.dragging.get()}
-          ondragover={(e) => { if (e.dataTransfer?.types.includes('Files')) { e.preventDefault(); s.dragging.set(true); } }}
+          ondragover={(e) => { if (!s.scanning.get() && e.dataTransfer?.types.includes('Files')) { e.preventDefault(); s.dragging.set(true); } }}
           ondragleave={(e) => { const next = e.relatedTarget as Node | null; if (!next || !(e.currentTarget as HTMLElement).contains(next)) s.dragging.set(false); }}
           ondrop={onDrop}
         >

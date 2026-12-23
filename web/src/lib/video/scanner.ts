@@ -14,7 +14,7 @@ export interface VideoFrameSource {
   seekFrame(timestampMs: number, signal?: AbortSignal): Promise<DecodedVideoFrame>;
   dispose(): void;
 }
-export interface HtmlVideoSourceOptions { fps?: number; role?: ClipRole; seekTimeoutMs?: number; metadataTimeoutMs?: number; }
+export interface HtmlVideoSourceOptions { fps?: number; role?: ClipRole; seekTimeoutMs?: number; metadataTimeoutMs?: number; signal?: AbortSignal; }
 export interface FrameDetector { readonly modelId?: string; readonly modelName?: string; detect(frame: DecodedVideoFrame, signal?: AbortSignal): Promise<ScoredBox[]>; dispose?(): void; }
 export interface ServerFrameDetectorOptions { modelName?: string; conf?: number; iou?: number; maxDet?: number; jpegQuality?: number; encodeFrame?: (frame: DecodedVideoFrame) => Promise<Blob>; }
 export type WasmFrameDetectorOptions =
@@ -170,6 +170,7 @@ export async function encodeFrameToJpeg(frame: DecodedVideoFrame, quality = 0.9)
 
 /** Creates a browser `HTMLVideoElement` + reusable 2D canvas `VideoFrameSource` with seek abort/timeout and URL cleanup. */
 export async function createHtmlVideoFrameSource(file: File | Blob, clipName?: string, opts?: HtmlVideoSourceOptions): Promise<VideoFrameSource> {
+  if (opts?.signal?.aborted) throw abortError();
   if (typeof document === 'undefined' || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
     throw new Error('createHtmlVideoFrameSource requires a browser DOM environment.');
   }
@@ -178,6 +179,7 @@ export async function createHtmlVideoFrameSource(file: File | Blob, clipName?: s
   const video = Object.assign(document.createElement('video'), { muted: true, playsInline: true, preload: 'auto' });
   const seekTimeoutMs = Math.max(500, opts?.seekTimeoutMs ?? DEFAULT_SEEK_TIMEOUT_MS);
   const metadataTimeoutMs = Math.max(500, opts?.metadataTimeoutMs ?? DEFAULT_METADATA_TIMEOUT_MS);
+  const loadSignal = opts?.signal;
   let disposed = false;
   let cancelPendingSeek: ((err: Error) => void) | null = null;
 
@@ -193,21 +195,26 @@ export async function createHtmlVideoFrameSource(file: File | Blob, clipName?: s
 
   try {
     await new Promise<void>((resolve, reject) => {
+      if (loadSignal?.aborted) { reject(abortError()); return; }
       let done = false;
-      const finish = (err?: Error) => {
+      const finish = (err?: unknown) => {
         if (done) return;
         done = true; clearTimeout(timer);
         video.removeEventListener('loadedmetadata', onLoaded); video.removeEventListener('error', onError);
+        loadSignal?.removeEventListener('abort', onAbort);
         if (err) reject(err); else resolve();
       };
       const onLoaded = () => finish();
       const onError = () => finish(new Error(`Could not decode metadata for video "${clip}".`));
+      const onAbort = () => finish(abortError());
       const timer = setTimeout(() => finish(new Error(`Timed out loading video metadata for "${clip}".`)), metadataTimeoutMs);
       // Attach listeners BEFORE assigning `video.src` so synchronous/fast metadata loads are never missed.
       video.addEventListener('loadedmetadata', onLoaded); video.addEventListener('error', onError);
+      loadSignal?.addEventListener('abort', onAbort, { once: true });
       video.src = url;
       if (video.readyState >= 1) finish();
     });
+    if (loadSignal?.aborted) throw abortError();
   } catch (err) {
     cleanupUrl();
     throw err;

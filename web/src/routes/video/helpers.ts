@@ -1,10 +1,46 @@
-// Pure formatting, badge mapping, and synthetic demo fixture helpers for Video Active Learning.
-import type { Split } from '$lib/api/types';
+// Pure formatting, capability, badge mapping, and synthetic demo fixture helpers for Video Active Learning.
+import type { Split, SystemInfo } from '$lib/api/types';
 import { createLoopedStressSource, createSyntheticVideoSource, type SyntheticVideoSource } from '$lib/video/fixtures';
 import type { BeforeAfterVerdict, EvalSplitRole } from '$lib/video/ranking';
 import type { ClipRole } from '$lib/video/sampling';
 import type { ScanPhase, VideoFrameSource } from '$lib/video/scanner';
 import type { SelectionReason } from '$lib/video/signals';
+
+export const VIDEO_PROVENANCE_FEATURE = 'label_provenance';
+export const VIDEO_SPLITS_FEATURE = 'label_video_splits';
+
+export type VideoFeatureState = 'confirmed' | 'unsupported' | 'pending';
+
+/**
+ * Positively confirms that the connected server advertises both `label_provenance` and
+ * `label_video_splits`. Returns `'pending'` while capabilities are still unknown (`hub.features === null`
+ * and `/api/system` has not resolved) and `'unsupported'` once known to be missing.
+ */
+export function videoFeatureState(system: SystemInfo | undefined, hubFeatures: readonly string[] | null): VideoFeatureState {
+  const list = system ? (system.features ?? []) : hubFeatures;
+  if (list === null) return 'pending';
+  return list.includes(VIDEO_PROVENANCE_FEATURE) && list.includes(VIDEO_SPLITS_FEATURE) ? 'confirmed' : 'unsupported';
+}
+
+export interface LaunchedRunContext {
+  jobId: string;
+  datasetId: string;
+  datasetName: string;
+  datasetSplits: { train: number; val: number; test: number };
+  baseModelId: string;
+  baseModelName: string;
+  baseModelArch: string;
+  imgsz: number;
+}
+
+export interface EvalResultContext {
+  datasetId: string;
+  datasetName: string;
+  beforeModelId: string;
+  beforeModelName: string;
+  afterModelId: string;
+  afterModelName: string;
+}
 
 export interface ClipEntry {
   id: string;

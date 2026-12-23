@@ -8,7 +8,6 @@ import ImagePlus from '$icons/image-plus';
 import RotateCcw from '$icons/rotate-ccw';
 import { computed, css, effect, MediaQuery, onCleanup, signal, untrack, type Signal } from 'fw';
 import { hub } from '$lib/api/index';
-import { Resource } from '$lib/api/resource';
 import type { Prediction } from '$lib/api/types';
 import { media } from '$lib/design/tokens';
 import { filterDetections } from '$lib/detect/nms';
@@ -51,6 +50,7 @@ import { createCompareController, formatCompareTimingMeta, formatSignedDelta } f
 import { useTracking, type TrackingController } from './playground/tracking';
 import { labelUnavailable } from './label/Dialogs';
 import { setPendingVideoHandoff } from './video/handoffStore';
+import { videoFeatureState } from './video/helpers';
 
 export default function Playground() {
   setCrumbs({ label: 'Playground' });
@@ -61,9 +61,10 @@ export default function Playground() {
 
   const engine = new BrowserEngine();
   onCleanup(() => engine.dispose());
-  const { webgpu, browserOff, trackerBrowserOff, runOnNote, serverPredictOptions, hasWorldModels } = useWasmAvailability(runOn, () => mediaActive.get());
-  const labelingSystem = new Resource((s) => hub.api.system(s));
-  const canSendVideoToReview = computed(() => !labelUnavailable(labelingSystem.data));
+  const { system, webgpu, browserOff, trackerBrowserOff, runOnNote, serverPredictOptions, hasWorldModels } = useWasmAvailability(runOn, () => mediaActive.get());
+  const canSendVideoToReview = computed(() =>
+    !labelUnavailable(system.data) && videoFeatureState(system.data, hub.features) === 'confirmed',
+  );
 
   // Late-bound controller hooks to break circular init order between source, compare, media, tracking, batch, and export.
   const late = {
