@@ -586,3 +586,36 @@ fn review_regressions_birkhoff_fdr_stal_golsd_w2_serde_and_same_seed_identity() 
         PredictConfig { nms_kind: NmsKind::SoftLinear, fusion: BoxFusion::W2, ..PredictConfig::default() };
     assert!(Predictor::new_v2(base, bad_pred).is_err(), "Soft-NMS + BoxFusion::W2 must be rejected");
 }
+
+#[test]
+fn mhc_fullpad_int8_folded_dequant_matches_fake_quant() {
+    use folo_vision::model::quant::{FakeQuant, Method, calibrate_v2};
+
+    let cfg = v2_cfg("n", 4).with_fdr_loops(1).with_mhc_neck(true).with_iou_head(true);
+    let mut m = v2_model(cfg, Some(77));
+    randomize_bn_params(&m, 79, (0.8, 1.25), (-0.1, 0.1));
+    activate_zero_inits(&m, 83);
+    m.eval();
+    m.fuse().unwrap();
+
+    let imgs: Vec<Tensor> = (0..3).map(|i| rand_img_tensor(1, 64, 64, 100 + i)).collect();
+    let cal = calibrate_v2(&m, || imgs.iter().cloned().map(Ok), Method::MinMax).unwrap();
+    let x = rand_img_tensor(2, 64, 64, 123);
+
+    let fake_feats = {
+        let _g = no_grad();
+        FakeQuant::new(&cal).features_v2(&m, &x).unwrap()
+    };
+    m.set_int8(Some(cal)).unwrap();
+    let int8_feats = {
+        let _g = no_grad();
+        m.forward_features(&x).unwrap()
+    };
+    for l in 0..3 {
+        let a = f32s(&int8_feats[l]);
+        let b = f32s(&fake_feats[l]);
+        assert_eq!(a.len(), b.len());
+        let max_diff = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+        assert!(max_diff < 5e-2, "int8 FullPad x mHC level {l} max_diff={max_diff}");
+    }
+}

@@ -4,19 +4,75 @@
 //! surviving candidate sites via [`Tensor::conv2d_act_at_tiles`] / [`Tensor::conv2d_act_at`].
 
 use folo_core::{DType, Device, Tensor, no_grad, with_no_grad};
-use folo_nn::{Error, Module, Result};
+use folo_nn::{Error, Forward, Module, Result};
 use rayon::prelude::*;
 
 use super::blocks::WsQARepConv3x3;
+use super::fdr::LoopedFdrHead;
 use super::iou::{DEFAULT_IOU_FUSION_ALPHA, fuse_one_cls_iou, iou_pre_conf};
 use super::{FoloV2Model, HeadMode};
 use crate::model::ImageCandidates;
-use crate::model::attn_simd::with_stack_or_heap;
+use crate::model::attn_simd::{BorrowedF32, with_stack_or_heap};
 use crate::model::lazy::{
     build_sparse_sites_and_field, extract_cls_candidates, predict_candidates_cpu_levels, run_box_branch_at,
 };
 use crate::model::predict::{DflWants, Found, dfl_box};
 use crate::nms::{Candidate, Detection, NmsConfig, class_allowed};
+
+#[derive(Clone, Copy)]
+struct SiteEvalCfg<'a> {
+    mode: HeadMode,
+    nms: &'a NmsConfig,
+    min_conf: f32,
+    alpha: f32,
+    wants: DflWants,
+    want_strides: bool,
+}
+
+impl<'a> SiteEvalCfg<'a> {
+    fn new(mode: HeadMode, nms: &'a NmsConfig, alpha: f32) -> Self {
+        Self {
+            mode,
+            nms,
+            min_conf: nms.min_conf(),
+            alpha,
+            wants: DflWants::for_mode(mode, nms),
+            want_strides: DflWants::wants_strides(mode, nms),
+        }
+    }
+
+    /// Fuse `(p_cls, iou_val)` and resolve any rounding/underflow tie against the fused class row
+    /// (lowest class index achieving `sc`), matching dense `extract_candidates` bit-for-bit.
+    #[inline]
+    fn fuse_and_filter(
+        self,
+        cls_img: &[f32],
+        hw: usize,
+        j: usize,
+        raw_class: u32,
+        p_cls: f32,
+        iou_val: f32,
+    ) -> Option<(f32, u32)> {
+        let (sc, _) = fuse_one_cls_iou(p_cls, iou_val, self.alpha);
+        let mut cls = raw_class;
+        for c in 0..raw_class as usize {
+            let (sc_c, _) =
+                fuse_one_cls_iou(crate::decode::sigmoid(cls_img[c * hw + j]), iou_val, self.alpha);
+            if sc_c >= sc {
+                cls = c as u32;
+                break;
+            }
+        }
+        let passes = match self.mode {
+            HeadMode::O2m => {
+                class_allowed(self.nms, cls)
+                    && self.nms.score_passes(sc, self.nms.candidate_conf_for_class(cls))
+            }
+            HeadMode::O2o => self.nms.score_passes(sc, self.min_conf),
+        };
+        passes.then_some((sc, cls))
+    }
+}
 
 /// Run a fused [`WsQARepConv3x3`] at output sites `at` via [`Tensor::conv2d_act_at_tiles`].
 fn rep_conv_at(rep: &WsQARepConv3x3, x: &Tensor, at: &Tensor) -> Result<Tensor> {
@@ -30,12 +86,12 @@ fn rep_conv_at(rep: &WsQARepConv3x3, x: &Tensor, at: &Tensor) -> Result<Tensor> 
 
 impl FoloV2Model {
     /// Whether [`FoloV2Model::predict_candidates`] serves an input on `device` with `nms`: a fused eval-mode
-    /// model, single-label (including models with `iou_head`), on CPU (`F32`) or a GPU (`F32` / `F16`,
-    /// excluding DX12 software adapters where WARP crashes in site kernels).
+    /// model with `fdr_loops <= 1`, single-label (including models with `iou_head`), on CPU (`F32`) or a GPU
+    /// (`F32` / `F16`, excluding DX12 software adapters where WARP crashes in site kernels).
     pub fn candidates_first_applies(&self, device: Device, nms: &NmsConfig) -> bool {
         self.fused
             && !self.is_training()
-            && self.head.fdr.is_none()
+            && self.head.fdr.as_ref().is_none_or(|f| f.loops == 1)
             && !nms.multi_label
             && !crate::model::lazy_gpu::is_dx12_software_adapter(device)
             && (!device.is_cpu() || self.dtype() == DType::F32)
@@ -92,6 +148,9 @@ impl FoloV2Model {
         b: usize,
         nms: &NmsConfig,
     ) -> Result<Vec<ImageCandidates>> {
+        if let Some(fdr) = &self.head.fdr {
+            return self.predict_candidates_from_features_fdr1(fdr, feats, b, nms);
+        }
         if self.head.has_iou_head {
             return self.predict_candidates_from_features_iou(feats, b, nms);
         }
@@ -142,42 +201,29 @@ impl FoloV2Model {
         b: usize,
         nms: &NmsConfig,
     ) -> Result<Vec<ImageCandidates>> {
-        let (mode, alpha) = (self.head_mode, DEFAULT_IOU_FUSION_ALPHA);
-        let (wants, want_strides) = (DflWants::for_mode(mode, nms), DflWants::wants_strides(mode, nms));
-        let cand_conf = nms.candidate_conf_for(mode);
-        let pre_conf = iou_pre_conf(cand_conf, alpha);
-        let o2o = mode == HeadMode::O2o;
+        let cfg = SiteEvalCfg::new(self.head_mode, nms, DEFAULT_IOU_FUSION_ALPHA);
+        let pre_conf = iou_pre_conf(nms.candidate_conf_for(cfg.mode), cfg.alpha);
+        let o2o = cfg.mode == HeadMode::O2o;
         let hw = [0, 1, 2].map(|l| feats[l].dims()[2] * feats[l].dims()[3]);
         let offsets = [0, hw[0], hw[0] + hw[1]];
 
-        let found: Vec<Vec<Vec<Found>>> = (0..3)
+        let found: Vec<(Tensor, Vec<Vec<Found>>)> = (0..3)
             .into_par_iter()
             .map(|l| {
                 with_no_grad(|| {
                     let x = &feats[l];
                     let (b, _, h, w) = x.dims4()?;
                     let cls = self.head.forward_cls_level(l, x, o2o)?;
-                    let mut per_img =
-                        extract_cls_candidates(&cls, b, h * w, self.head.num_classes, pre_conf)?;
-                    if mode == HeadMode::O2m && cand_conf >= 0.0 {
-                        for v in &mut per_img {
-                            v.retain(|&(_, c, p_cls)| {
-                                class_allowed(nms, c)
-                                    && p_cls
-                                        > iou_pre_conf(
-                                            nms.strict_floor(nms.candidate_conf_for_class(c)),
-                                            alpha,
-                                        )
-                            });
-                        }
-                    }
-                    Ok::<_, Error>(per_img)
+                    // Pre-filter only by the class-agnostic minimum bound; class allowlists and
+                    // per-class thresholds run post-fusion in `SiteEvalCfg::fuse_and_filter`.
+                    let per_img = extract_cls_candidates(&cls, b, h * w, self.head.num_classes, pre_conf)?;
+                    Ok::<_, Error>((cls, per_img))
                 })
             })
             .collect::<Result<_>>()?;
 
-        if found.iter().all(|lv| lv.iter().all(Vec::is_empty)) {
-            return Ok(vec![ImageCandidates::empty(wants, want_strides); b]);
+        if found.iter().all(|(_, lv)| lv.iter().all(Vec::is_empty)) {
+            return Ok(vec![ImageCandidates::empty(cfg.wants, cfg.want_strides); b]);
         }
 
         let rm = self.head.reg_max;
@@ -185,22 +231,365 @@ impl FoloV2Model {
             .into_par_iter()
             .map(|l| {
                 with_no_grad(|| {
-                    self.run_box_iou_level_cpu(
-                        l,
-                        &feats[l],
-                        &found[l],
-                        offsets[l],
-                        rm,
-                        mode,
-                        nms,
-                        alpha,
-                        wants,
-                        want_strides,
-                    )
+                    self.run_box_iou_level_cpu(l, &feats[l], &found[l].0, &found[l].1, offsets[l], rm, cfg)
                 })
             })
             .collect::<Result<_>>()?;
-        Ok(ImageCandidates::merge_levels(&boxed, b, wants, want_strides, self.config.dfl_margin))
+        Ok(ImageCandidates::merge_levels(&boxed, b, cfg.wants, cfg.want_strides, self.config.dfl_margin))
+    }
+
+    /// CPU candidate-first prediction when `fdr_loops == 1`: skips dense `box_delta`, `iou_out`, and
+    /// `iou_delta` over the full grid and evaluates them strictly at surviving candidate sites.
+    ///
+    /// - For `O2m`, runs all 6 head branches (`box` without `iou_out`, plus `cls`) in parallel, computes
+    ///   `h = fdr.step_hidden(0)` and `cls_1 = cls_0 + cls_delta(h)`, extracts surviving candidates, and
+    ///   evaluates `box_delta` (+ `iou_out` + `iou_delta` when `has_iou_head`) only at surviving pixels.
+    /// - For `O2o`, runs `o2o_cls` first across all 3 levels in parallel, and only runs `box_branch` +
+    ///   `fdr.step_hidden(0)` on levels that have at least one surviving candidate!
+    fn predict_candidates_from_features_fdr1(
+        &self,
+        fdr: &LoopedFdrHead,
+        feats: [Tensor; 3],
+        b: usize,
+        nms: &NmsConfig,
+    ) -> Result<Vec<ImageCandidates>> {
+        let cfg = SiteEvalCfg::new(self.head_mode, nms, DEFAULT_IOU_FUSION_ALPHA);
+        let has_iou = self.head.has_iou_head;
+        let cand_conf = nms.candidate_conf_for(cfg.mode);
+        let pre_conf = if has_iou { iou_pre_conf(cand_conf, cfg.alpha) } else { cand_conf };
+        let o2o = cfg.mode == HeadMode::O2o && self.head.o2o_cls.is_some();
+        let hw = [0, 1, 2].map(|l| feats[l].dims()[2] * feats[l].dims()[3]);
+        let offsets = [0, hw[0], hw[0] + hw[1]];
+
+        // When `has_iou`, `extract_cls_candidates` already applied the class-agnostic minimum bound;
+        // defer class allowlists and per-class thresholds until `SiteEvalCfg::fuse_and_filter` resolves
+        // any fused-score ties.
+        let filter_level = |mut per_img: Vec<Vec<Found>>| -> Vec<Vec<Found>> {
+            if !has_iou {
+                if cfg.mode == HeadMode::O2m {
+                    for v in &mut per_img {
+                        v.retain(|&(_, c, p_cls)| {
+                            class_allowed(nms, c) && nms.score_passes(p_cls, nms.candidate_conf_for_class(c))
+                        });
+                    }
+                } else if cfg.mode == HeadMode::O2o {
+                    for v in &mut per_img {
+                        v.retain(|&(_, _, p_cls)| nms.score_passes(p_cls, cfg.min_conf));
+                    }
+                }
+            }
+            per_img
+        };
+
+        let boxed: Vec<Vec<ImageCandidates>> = if o2o {
+            let found: Vec<(Tensor, Vec<Vec<Found>>)> = (0..3)
+                .into_par_iter()
+                .map(|l| {
+                    with_no_grad(|| {
+                        let cls = self.head.forward_cls_level(l, &feats[l], true)?;
+                        let per_img = filter_level(extract_cls_candidates(
+                            &cls,
+                            b,
+                            hw[l],
+                            self.head.num_classes,
+                            pre_conf,
+                        )?);
+                        Ok::<_, Error>((cls, per_img))
+                    })
+                })
+                .collect::<Result<_>>()?;
+            if found.iter().all(|(_, lv)| lv.iter().all(Vec::is_empty)) {
+                return Ok(vec![ImageCandidates::empty(cfg.wants, cfg.want_strides); b]);
+            }
+            (0..3)
+                .into_par_iter()
+                .map(|l| {
+                    with_no_grad(|| {
+                        if found[l].1.iter().all(Vec::is_empty) {
+                            return Ok(vec![ImageCandidates::empty(cfg.wants, cfg.want_strides); b]);
+                        }
+                        let (bx0, feat_box) =
+                            self.head.levels[l].box_branch.forward_box_only_with_feat(&feats[l])?;
+                        let h = fdr.step_hidden(0, &feat_box, &bx0)?;
+                        self.eval_fdr1_sites_level_cpu(
+                            fdr,
+                            l,
+                            &feat_box,
+                            &bx0,
+                            &h,
+                            &found[l].0,
+                            &found[l].1,
+                            offsets[l],
+                            cfg,
+                        )
+                    })
+                })
+                .collect::<Result<_>>()?
+        } else {
+            let (box_res, cls_res) = rayon::join(
+                || {
+                    (0..3)
+                        .into_par_iter()
+                        .map(|l| {
+                            with_no_grad(|| {
+                                self.head.levels[l].box_branch.forward_box_only_with_feat(&feats[l])
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()
+                },
+                || {
+                    (0..3)
+                        .into_par_iter()
+                        .map(|l| with_no_grad(|| self.head.levels[l].cls_branch.forward(&feats[l])))
+                        .collect::<Result<Vec<_>>>()
+                },
+            );
+            let (box_res, cls_res) = (box_res?, cls_res?);
+            (0..3)
+                .into_par_iter()
+                .map(|l| {
+                    with_no_grad(|| {
+                        let (bx0, feat_box) = &box_res[l];
+                        let cx0 = &cls_res[l];
+                        let h = fdr.step_hidden(0, feat_box, bx0)?;
+                        let cx1 = LoopedFdrHead::apply_delta(&fdr.cls_delta, &h, cx0)?;
+                        let need = filter_level(extract_cls_candidates(
+                            &cx1,
+                            b,
+                            hw[l],
+                            self.head.num_classes,
+                            pre_conf,
+                        )?);
+                        if need.iter().all(Vec::is_empty) {
+                            return Ok(vec![ImageCandidates::empty(cfg.wants, cfg.want_strides); b]);
+                        }
+                        self.eval_fdr1_sites_level_cpu(
+                            fdr, l, feat_box, bx0, &h, &cx1, &need, offsets[l], cfg,
+                        )
+                    })
+                })
+                .collect::<Result<_>>()?
+        };
+        Ok(ImageCandidates::merge_levels(&boxed, b, cfg.wants, cfg.want_strides, self.config.dfl_margin))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_fdr1_sites_level_cpu(
+        &self,
+        fdr: &LoopedFdrHead,
+        l: usize,
+        feat_box: &Tensor,
+        bx0: &Tensor,
+        h: &Tensor,
+        cls: &Tensor,
+        need: &[Vec<Found>],
+        offset: usize,
+        cfg: SiteEvalCfg<'_>,
+    ) -> Result<Vec<ImageCandidates>> {
+        let (b, c_box, h_dim, w_dim) = feat_box.dims4()?;
+        let hw = h_dim * w_dim;
+        let nc = self.head.num_classes;
+        let rm = self.head.reg_max;
+        let ch_box = 4 * rm;
+        let lv = &self.head.levels[l];
+        let st = lv.stride as f32;
+        let has_iou = self.head.has_iou_head;
+        let iou_conv = if has_iou {
+            Some(lv.box_branch.iou_out.as_ref().ok_or_else(|| {
+                Error::Invalid(format!("FoloV2Model: level {l} missing iou_out with has_iou_head=true"))
+            })?)
+        } else {
+            None
+        };
+        let is_plain_1x1 = |c: &folo_nn::Conv2d, want_in: usize, want_out: usize| {
+            let g = c.config();
+            g.in_channels == want_in
+                && g.out_channels == want_out
+                && g.kernel == 1
+                && g.stride == 1
+                && g.padding == 0
+                && g.dilation == 1
+                && g.groups == 1
+        };
+        let can_sparse = is_plain_1x1(&fdr.box_delta, c_box, ch_box)
+            && iou_conv.is_none_or(|c| is_plain_1x1(c, c_box, 1))
+            && (!has_iou || fdr.iou_delta.as_ref().is_none_or(|c| is_plain_1x1(c, c_box, 1)));
+        if !can_sparse {
+            let check_4d = |t: &Tensor, want: [usize; 4], name: &str| -> Result<()> {
+                if t.dims() != want {
+                    return Err(Error::Invalid(format!(
+                        "FoloV2Model: level {l} {name} expected shape {want:?}, got {:?}",
+                        t.dims()
+                    )));
+                }
+                Ok(())
+            };
+            let bx1 = LoopedFdrHead::apply_delta(&fdr.box_delta, h, bx0)?;
+            check_4d(&bx1, [b, ch_box, h_dim, w_dim], "box_delta")?;
+            let iou1 = if let Some(ic) = iou_conv {
+                let mut t = ic.forward(feat_box)?;
+                if let Some(d) = &fdr.iou_delta {
+                    t = LoopedFdrHead::apply_delta(d, h, &t)?;
+                }
+                check_4d(&t, [b, 1, h_dim, w_dim], "iou_logits")?;
+                Some(t)
+            } else {
+                None
+            };
+            let (per_box, per_cls) = (ch_box * hw, nc * hw);
+            return Ok(bx1.with_f32_slice(|rg| {
+                cls.with_f32_slice(|cs| {
+                    let decode_with_iou = |ig_opt: Option<&[f32]>| -> Vec<ImageCandidates> {
+                        need.iter()
+                            .enumerate()
+                            .map(|(i, v)| {
+                                let rg = &rg[i * per_box..(i + 1) * per_box];
+                                let cls_img = &cs[i * per_cls..(i + 1) * per_cls];
+                                let ig = ig_opt.map(|s| &s[i * hw..(i + 1) * hw]);
+                                with_stack_or_heap::<f32, 16, _>(rm, 0.0, |bins| {
+                                    let mut ic =
+                                        ImageCandidates::with_capacity(v.len(), cfg.wants, cfg.want_strides);
+                                    for &(j, raw_class, p_cls) in v {
+                                        let j = j as usize;
+                                        let (score, class) = if let Some(ig) = ig {
+                                            let Some(pair) =
+                                                cfg.fuse_and_filter(cls_img, hw, j, raw_class, p_cls, ig[j])
+                                            else {
+                                                continue;
+                                            };
+                                            pair
+                                        } else {
+                                            (p_cls, raw_class)
+                                        };
+                                        let k = offset + j;
+                                        let point = [(j % w_dim) as f32 + 0.5, (j / w_dim) as f32 + 0.5];
+                                        let (bbox, p, bp, ent) =
+                                            dfl_box(bins, |r| rg[r * hw + j], point, st, cfg.wants);
+                                        ic.push_cand(
+                                            Candidate { anchor: k as u32, class, score, bbox },
+                                            p,
+                                            bp,
+                                            ent,
+                                            st,
+                                        );
+                                    }
+                                    ic
+                                })
+                            })
+                            .collect()
+                    };
+                    match &iou1 {
+                        Some(t) => t.with_f32_slice(|ig| decode_with_iou(Some(ig))),
+                        None => Ok(decode_with_iou(None)),
+                    }
+                })
+            })???);
+        }
+
+        let bw_box = BorrowedF32::prepare(&fdr.box_delta.weight, &[feat_box, bx0, h, cls])?;
+        let bb_box = BorrowedF32::prepare_opt(
+            fdr.box_delta.bias.as_ref(),
+            &[feat_box, bx0, h, cls, &fdr.box_delta.weight],
+        )?;
+        let iou_w = iou_conv.map(|c| c.weight.to_vec::<f32>()).transpose()?;
+        let iou_b = iou_conv.and_then(|c| c.bias.as_ref()).map(|t| t.to_vec::<f32>()).transpose()?;
+        let iou_dw = if has_iou {
+            fdr.iou_delta.as_ref().map(|c| c.weight.to_vec::<f32>()).transpose()?
+        } else {
+            None
+        };
+        let iou_db = if has_iou {
+            fdr.iou_delta.as_ref().and_then(|c| c.bias.as_ref()).map(|t| t.to_vec::<f32>()).transpose()?
+        } else {
+            None
+        };
+
+        let dot = |w: &[f32], x: &[f32]| -> f32 {
+            let mut acc = 0.0f32;
+            for (&wv, &xv) in w.iter().zip(x) {
+                acc = wv.mul_add(xv, acc);
+            }
+            acc
+        };
+
+        let per_cls = nc * hw;
+        let res = feat_box.with_f32_slice(|fs| {
+            bx0.with_f32_slice(|bs0| {
+                h.with_f32_slice(|hs| {
+                    cls.with_f32_slice(|cs| {
+                        bw_box.with_slice(|wb| {
+                            BorrowedF32::with_opt_slice(bb_box.as_ref(), |bb| {
+                                let mut h_px = vec![0.0f32; c_box];
+                                let mut f_px = if has_iou { vec![0.0f32; c_box] } else { Vec::new() };
+                                let mut bx1_px = vec![0.0f32; ch_box];
+                                let out: Vec<ImageCandidates> = need
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, v)| {
+                                        let f_img = &fs[i * c_box * hw..(i + 1) * c_box * hw];
+                                        let b_img = &bs0[i * ch_box * hw..(i + 1) * ch_box * hw];
+                                        let h_img = &hs[i * c_box * hw..(i + 1) * c_box * hw];
+                                        let cls_img = &cs[i * per_cls..(i + 1) * per_cls];
+                                        with_stack_or_heap::<f32, 16, _>(rm, 0.0, |bins| {
+                                            let mut ic = ImageCandidates::with_capacity(
+                                                v.len(),
+                                                cfg.wants,
+                                                cfg.want_strides,
+                                            );
+                                            for &(j, raw_class, p_cls) in v {
+                                                let j = j as usize;
+                                                for c in 0..c_box {
+                                                    h_px[c] = h_img[c * hw + j];
+                                                }
+                                                let (score, class) = if has_iou {
+                                                    for c in 0..c_box {
+                                                        f_px[c] = f_img[c * hw + j];
+                                                    }
+                                                    let mut iou_val = dot(iou_w.as_deref().unwrap(), &f_px)
+                                                        + iou_b.as_deref().map_or(0.0, |b| b[0]);
+                                                    if let Some(dw) = iou_dw.as_deref() {
+                                                        iou_val += dot(dw, &h_px)
+                                                            + iou_db.as_deref().map_or(0.0, |b| b[0]);
+                                                    }
+                                                    let Some(pair) = cfg.fuse_and_filter(
+                                                        cls_img, hw, j, raw_class, p_cls, iou_val,
+                                                    ) else {
+                                                        continue;
+                                                    };
+                                                    pair
+                                                } else {
+                                                    (p_cls, raw_class)
+                                                };
+                                                for oc in 0..ch_box {
+                                                    let w_row = &wb[oc * c_box..(oc + 1) * c_box];
+                                                    let bv = bb.map_or(0.0, |b| b[oc]);
+                                                    bx1_px[oc] = b_img[oc * hw + j] + bv + dot(w_row, &h_px);
+                                                }
+                                                let k = offset + j;
+                                                let point =
+                                                    [(j % w_dim) as f32 + 0.5, (j / w_dim) as f32 + 0.5];
+                                                let (bbox, p, bp, ent) =
+                                                    dfl_box(bins, |r| bx1_px[r], point, st, cfg.wants);
+                                                ic.push_cand(
+                                                    Candidate { anchor: k as u32, class, score, bbox },
+                                                    p,
+                                                    bp,
+                                                    ent,
+                                                    st,
+                                                );
+                                            }
+                                            ic
+                                        })
+                                    })
+                                    .collect();
+                                Ok(out)
+                            })
+                        })
+                    })
+                })
+            })
+        })?????;
+        Ok(res)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -208,14 +597,11 @@ impl FoloV2Model {
         &self,
         l: usize,
         x: &Tensor,
+        cls: &Tensor,
         need: &[Vec<Found>],
         offset: usize,
         rm: usize,
-        mode: HeadMode,
-        nms: &NmsConfig,
-        alpha: f32,
-        wants: DflWants,
-        want_strides: bool,
+        cfg: SiteEvalCfg<'_>,
     ) -> Result<Vec<ImageCandidates>> {
         let (b, _, h, w) = x.dims4()?;
         let lv = &self.head.levels[l];
@@ -225,7 +611,7 @@ impl FoloV2Model {
         })?;
         let (hw, st) = (h * w, lv.stride as f32);
         if need.iter().all(Vec::is_empty) {
-            return Ok(vec![ImageCandidates::empty(wants, want_strides); b]);
+            return Ok(vec![ImageCandidates::empty(cfg.wants, cfg.want_strides); b]);
         }
         let tile = if folo_core::cpu::uses_winograd4_3x3(bx.conv1.in_channels, bx.conv1.out_channels, h, w) {
             4
@@ -248,48 +634,45 @@ impl FoloV2Model {
                 (b_t, i_t.expect("iou_out"))
             }
         };
-        let per_box = 4 * rm * hw;
-        let min_conf = nms.min_conf();
+        let (per_box, per_cls) = (4 * rm * hw, self.head.num_classes * hw);
         Ok(box_raw.with_f32_slice(|rg| {
             iou_raw.with_f32_slice(|ig| {
-                need.iter()
-                    .enumerate()
-                    .map(|(i, v)| {
-                        let rg = &rg[i * per_box..(i + 1) * per_box];
-                        let ig = &ig[i * hw..(i + 1) * hw];
-                        with_stack_or_heap::<f32, 16, _>(rm, 0.0, |bins| {
-                            let mut out = ImageCandidates::with_capacity(v.len(), wants, want_strides);
-                            for &(j, raw_class, p_cls) in v {
-                                let j = j as usize;
-                                let (score, p_iou) = fuse_one_cls_iou(p_cls, ig[j], alpha);
-                                let class = if p_iou == 0.0 { 0 } else { raw_class };
-                                let passes = match mode {
-                                    HeadMode::O2m => {
-                                        class_allowed(nms, class)
-                                            && nms.score_passes(score, nms.candidate_conf_for_class(class))
-                                    }
-                                    HeadMode::O2o => nms.score_passes(score, min_conf),
-                                };
-                                if !passes {
-                                    continue;
+                cls.with_f32_slice(|cs| {
+                    need.iter()
+                        .enumerate()
+                        .map(|(i, v)| {
+                            let rg = &rg[i * per_box..(i + 1) * per_box];
+                            let ig = &ig[i * hw..(i + 1) * hw];
+                            let cls_img = &cs[i * per_cls..(i + 1) * per_cls];
+                            with_stack_or_heap::<f32, 16, _>(rm, 0.0, |bins| {
+                                let mut out =
+                                    ImageCandidates::with_capacity(v.len(), cfg.wants, cfg.want_strides);
+                                for &(j, raw_class, p_cls) in v {
+                                    let j = j as usize;
+                                    let Some((score, class)) =
+                                        cfg.fuse_and_filter(cls_img, hw, j, raw_class, p_cls, ig[j])
+                                    else {
+                                        continue;
+                                    };
+                                    let k = offset + j;
+                                    let point = [(j % w) as f32 + 0.5, (j / w) as f32 + 0.5];
+                                    let (bbox, p, bp, ent) =
+                                        dfl_box(bins, |r| rg[r * hw + j], point, st, cfg.wants);
+                                    out.push_cand(
+                                        Candidate { anchor: k as u32, class, score, bbox },
+                                        p,
+                                        bp,
+                                        ent,
+                                        st,
+                                    );
                                 }
-                                let k = offset + j;
-                                let point = [(j % w) as f32 + 0.5, (j / w) as f32 + 0.5];
-                                let (bbox, p, bp, ent) = dfl_box(bins, |r| rg[r * hw + j], point, st, wants);
-                                out.push_cand(
-                                    Candidate { anchor: k as u32, class, score, bbox },
-                                    p,
-                                    bp,
-                                    ent,
-                                    st,
-                                );
-                            }
-                            out
+                                out
+                            })
                         })
-                    })
-                    .collect()
+                        .collect()
+                })
             })
-        })??)
+        })???)
     }
 
     /// Post-process one image's candidates from [`FoloV2Model::predict_candidates`] with [`FoloV2Model::head_mode`].
@@ -312,7 +695,7 @@ mod tests {
 
     use folo_core::rng::Rng;
     use folo_core::{DType, Device, Tensor, no_grad};
-    use folo_nn::Module;
+    use folo_nn::{Forward, Module};
 
     use super::super::config::FoloV2Config;
     use super::super::iou::DEFAULT_IOU_FUSION_ALPHA;
@@ -519,20 +902,9 @@ mod tests {
         );
         let nms = NmsConfig { conf: 0.01, iou: 0.7, max_det: 100, ..NmsConfig::default() };
         let _g = no_grad();
-        let got = m
-            .run_box_iou_level_cpu(
-                2,
-                &feat,
-                &need,
-                0,
-                m.head.reg_max,
-                HeadMode::O2m,
-                &nms,
-                DEFAULT_IOU_FUSION_ALPHA,
-                m.dfl_wants(&nms),
-                m.wants_strides(&nms),
-            )
-            .unwrap();
+        let cls_feat = lv.cls_branch.forward(&feat).unwrap();
+        let cfg = super::SiteEvalCfg::new(HeadMode::O2m, &nms, DEFAULT_IOU_FUSION_ALPHA);
+        let got = m.run_box_iou_level_cpu(2, &feat, &cls_feat, &need, 0, m.head.reg_max, cfg).unwrap();
         let (dense_box, dense_iou) = lv.box_branch.forward_box_iou(&feat).unwrap();
         let dense_iou = dense_iou.unwrap();
         let mut want_cands = Vec::new();

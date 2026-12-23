@@ -157,6 +157,13 @@ impl BoxBranchV2 {
         conv2d_frozen(&self.out, &feat, Activation::Identity)
     }
 
+    /// Forward returning `(box_logits [B, 4·reg_max, H, W], feat [B, c_box, H, W])` without computing `iou_out`.
+    pub(crate) fn forward_box_only_with_feat(&self, x: &Tensor) -> Result<(Tensor, Tensor)> {
+        let feat = self.conv1.forward(&self.conv0.forward(x)?)?;
+        let box_raw = self.out.forward(&feat)?;
+        Ok((box_raw, feat))
+    }
+
     /// Forward returning only `box_logits [B, 4·reg_max, H, W]` without computing `iou_out`.
     pub fn forward_box_only(&self, x: &Tensor) -> Result<Tensor> {
         let feat = self.conv1.forward(&self.conv0.forward(x)?)?;
@@ -444,6 +451,16 @@ impl LazyAlignHead {
         Ok(())
     }
 
+    fn flatten_4d(t: &Tensor, want: [usize; 4], name: &str) -> Result<Tensor> {
+        if t.dims() != want {
+            return Err(Error::Invalid(format!(
+                "LazyAlignHead: {name} expected shape {want:?}, got {:?}",
+                t.dims()
+            )));
+        }
+        Ok(t.reshape([want[0], want[1], want[2] * want[3]])?)
+    }
+
     fn run_box_level(&self, i: usize, x: &Tensor, with_iou: bool) -> Result<(Tensor, Option<Tensor>)> {
         let (b, _, h, w) = x.dims4()?;
         let (bx, iou) = if let Some(fdr) = &self.fdr {
@@ -455,7 +472,10 @@ impl LazyAlignHead {
         } else {
             (self.levels[i].box_branch.forward_box_only(x)?, None)
         };
-        Ok((bx.reshape([b, 4 * self.reg_max, h * w])?, iou.map(|t| t.reshape([b, 1, h * w])).transpose()?))
+        Ok((
+            Self::flatten_4d(&bx, [b, 4 * self.reg_max, h, w], "box_logits")?,
+            iou.map(|t| Self::flatten_4d(&t, [b, 1, h, w], "iou_logits")).transpose()?,
+        ))
     }
 
     fn cat_box_iou(
@@ -534,18 +554,23 @@ impl LazyAlignHead {
             return Ok((bx, cx, ix, Vec::new()));
         };
         let cpu_eval = feats.iter().all(|x| x.device().is_cpu()) && !is_grad_enabled();
+        let (box_res, cls_res) = Self::run_box_cls_levels(
+            cpu_eval,
+            |i| self.levels[i].box_branch.forward_box_iou_with_feat(feats[i]),
+            |i| self.levels[i].cls_branch.forward(feats[i]),
+        )?;
         let per_level = Self::run_levels(cpu_eval, |i| {
             let (b, _, h, w) = feats[i].dims4()?;
-            let hw = h * w;
-            let (bx0, iou0, feat_box) = self.levels[i].box_branch.forward_box_iou_with_feat(feats[i])?;
-            let cx0 = self.levels[i].cls_branch.forward(feats[i])?;
-            let (bx, cx, ix, aux_lv) = fdr.refine_level(&feat_box, bx0, cx0, iou0, record_aux)?;
-            let bx = bx.reshape([b, 4 * self.reg_max, hw])?;
-            let cx = cx.reshape([b, self.num_classes, hw])?;
-            let ix = ix.map(|t| t.reshape([b, 1, hw])).transpose()?;
+            let (bx0, iou0, feat_box) = &box_res[i];
+            let cx0 = &cls_res[i];
+            let (bx, cx, ix, aux_lv) =
+                fdr.refine_level(feat_box, bx0.clone(), cx0.clone(), iou0.clone(), record_aux)?;
+            let bx = Self::flatten_4d(&bx, [b, 4 * self.reg_max, h, w], "box_logits")?;
+            let cx = Self::flatten_4d(&cx, [b, self.num_classes, h, w], "cls_logits")?;
+            let ix = ix.map(|t| Self::flatten_4d(&t, [b, 1, h, w], "iou_logits")).transpose()?;
             let aux_flat = aux_lv
                 .into_iter()
-                .map(|t| Ok(t.reshape([b, 4 * self.reg_max, hw])?))
+                .map(|t| Self::flatten_4d(&t, [b, 4 * self.reg_max, h, w], "aux_box_logits"))
                 .collect::<Result<Vec<_>>>()?;
             Ok(((bx, ix), cx, aux_flat))
         })?;
@@ -599,20 +624,19 @@ impl LazyAlignHead {
         for (i, ((bx0, iou0, mid, feat_box), (cx0, aligned))) in box_res.into_iter().zip(cls_res).enumerate()
         {
             let (b, _, h, w) = feats[i].dims4()?;
-            let hw = h * w;
             let (bx, cx, ix, aux_lv) = match &self.fdr {
                 Some(fdr) => fdr.refine_level(&feat_box, bx0, cx0, iou0, record_aux)?,
                 None => (bx0, cx0, iou0, Vec::new()),
             };
             box_outs.push((
-                bx.reshape([b, 4 * self.reg_max, hw])?,
-                ix.map(|t| t.reshape([b, 1, hw])).transpose()?,
+                Self::flatten_4d(&bx, [b, 4 * self.reg_max, h, w], "box_logits")?,
+                ix.map(|t| Self::flatten_4d(&t, [b, 1, h, w], "iou_logits")).transpose()?,
             ));
-            cls_outs.push(cx.reshape([b, self.num_classes, hw])?);
+            cls_outs.push(Self::flatten_4d(&cx, [b, self.num_classes, h, w], "cls_logits")?);
             box_mids.push(mid);
             cls_aligned.push(aligned);
             for (k, t) in aux_lv.into_iter().enumerate() {
-                aux_per_step[k].push(t.reshape([b, 4 * self.reg_max, hw])?);
+                aux_per_step[k].push(Self::flatten_4d(&t, [b, 4 * self.reg_max, h, w], "aux_box_logits")?);
             }
         }
         let (box_raw, iou_raw) = self.cat_box_iou(box_outs, true)?;
@@ -737,13 +761,26 @@ impl LazyAlignHead {
 
 impl Module for LazyAlignHead {
     fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        for (l, name) in self.levels.iter().zip(LEVELS) {
-            f(&format!("box.{name}"), &l.box_branch);
-            f(&format!("cls.{name}"), &l.cls_branch);
+        const BOX_NAMES: [&str; 3] = ["box.p3", "box.p4", "box.p5"];
+        const CLS_NAMES: [&str; 3] = ["cls.p3", "cls.p4", "cls.p5"];
+        const O2O_NAMES: [&str; 3] = ["o2o.p3", "o2o.p4", "o2o.p5"];
+        for (i, l) in self.levels.iter().enumerate() {
+            if i < BOX_NAMES.len() {
+                f(BOX_NAMES[i], &l.box_branch);
+                f(CLS_NAMES[i], &l.cls_branch);
+            } else {
+                let name = LEVELS[i];
+                f(&format!("box.{name}"), &l.box_branch);
+                f(&format!("cls.{name}"), &l.cls_branch);
+            }
         }
         if let Some(o2o) = &self.o2o_cls {
-            for (ol, name) in o2o.iter().zip(LEVELS) {
-                f(&format!("o2o.{name}"), ol);
+            for (i, ol) in o2o.iter().enumerate() {
+                if i < O2O_NAMES.len() {
+                    f(O2O_NAMES[i], ol);
+                } else {
+                    f(&format!("o2o.{}", LEVELS[i]), ol);
+                }
             }
         }
         if let Some(fdr) = &self.fdr {

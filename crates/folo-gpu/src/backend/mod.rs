@@ -5,6 +5,7 @@ mod conv_fused;
 mod convert;
 mod encode;
 mod extra;
+mod fdr_mhc;
 mod norm;
 mod ops;
 mod plan;
@@ -26,6 +27,7 @@ use folo_core::{
 use self::convert::{Core, elem, strided_of};
 #[cfg(test)]
 pub(crate) use self::encode::conv_input;
+pub use self::fdr_mhc::{try_channel_scale_f32_gate, try_conv1x1_sites_add, try_fdr_summary};
 pub use self::plan::{ForwardPlans, Tensors};
 pub use self::sites::{
     detect_decode_sites_with_iou, detect_decode_sites_with_iou_stats, detect_decode_sites_with_stats,

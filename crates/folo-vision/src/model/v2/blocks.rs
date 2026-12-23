@@ -17,10 +17,10 @@ use folo_nn::{
     Activation, BatchNorm2d, Conv2d, Conv2dConfig, ConvBnAct, Error, Forward, Linear, Module, ModuleList,
     Result, TensorKind, fuse_conv_bn, init,
 };
-use rayon::prelude::*;
 
 use crate::model::attn_simd::{self, BorrowedF32, is_cpu_f32, with_stack_or_heap};
 use crate::model::blocks::{Fuse, Init, impl_fuse, impl_module_children};
+use crate::model::v2::mhc::{scale_f32_plane, scale_feature_with_f32_gate};
 
 thread_local! {
     /// Reusable per-thread flat scratch slab for [`HyperContext`] (`a_gather`, `a_bcast`, `e_t`, `h1`,
@@ -687,9 +687,28 @@ impl HyperContext {
         let (b, _, h, w) = x.dims4()?;
         let av = self.av_proj.forward(x)?;
         let (y_ctx, g_scene) = self.attend_and_scene(&av, b, h, w)?;
-        let proj = self.out_proj.forward(&cast_if_no_autocast(&y_ctx, self.out_proj.conv.weight.dtype())?)?;
-        let proj = if proj.dtype() != x.dtype() { proj.to_dtype(x.dtype())? } else { proj };
-        Ok((x.add(&proj)?, g_scene))
+        let inp = cast_if_no_autocast(&y_ctx, self.out_proj.conv.weight.dtype())?;
+        let out = if !is_grad_enabled()
+            && folo_core::autocast_dtype().is_none()
+            && self.out_proj.is_fused()
+            && self.out_proj.act == Activation::Identity
+            && inp.dtype() == x.dtype()
+            && inp.dtype() == self.out_proj.conv.weight.dtype()
+            && x.is_contiguous()
+            && x.layout().offset() == 0
+        {
+            inp.conv2d_add(
+                &self.out_proj.conv.weight,
+                self.out_proj.conv.bias.as_ref(),
+                x,
+                &self.out_proj.conv.config().params(),
+            )?
+        } else {
+            let proj = self.out_proj.forward(&inp)?;
+            let proj = if proj.dtype() != x.dtype() { proj.to_dtype(x.dtype())? } else { proj };
+            x.add(&proj)?
+        };
+        Ok((out, g_scene))
     }
 }
 
@@ -771,6 +790,13 @@ impl FullPadGate {
         Ok(true)
     }
 
+    /// Compute the `[B, C_tgt]` `F32` gate tensor `1 + tanh(proj(g_scene))`.
+    pub(crate) fn gate_tensor_f32(&self, g_scene: &Tensor) -> Result<Tensor> {
+        let raw_f32 =
+            to_f32_if_needed(self.proj.forward(&cast_if_no_autocast(g_scene, self.proj.weight.dtype())?)?)?;
+        Ok(raw_f32.tanh()?.add_scalar(1.0)?)
+    }
+
     /// Modulate `feat [B, C_tgt, H, W]` with `g_scene [B, C_g]`.
     ///
     /// Computes `feat * (1 + tanh(proj(g_scene)))` in `F32` before casting the modulated result back to
@@ -778,7 +804,7 @@ impl FullPadGate {
     /// under `F16` AMP or half-precision inference.
     pub fn forward(&self, feat: &Tensor, g_scene: &Tensor) -> Result<Tensor> {
         let (b, c, h, w) = feat.dims4()?;
-        // Fused single-pass CPU F32 path under `no_grad` (zero `proj` tensor allocs or matmul dispatch).
+        // Fused single-pass CPU F32 path under `no_grad` (zero `proj` tensor allocs, no storage guard across Rayon).
         if !is_grad_enabled() && h > 0 && w > 0 && feat.device().is_cpu() && feat.dtype() == DType::F32 {
             let fast = with_stack_or_heap::<f32, 512, Result<Option<Tensor>>>(b * c, 0.0, |gates| {
                 if !self.gate_values_cpu(g_scene, b, c, gates)? {
@@ -786,18 +812,9 @@ impl FullPadGate {
                 }
                 let hw = h * w;
                 let mut out = folo_core::cpu::take_buffer(b * c * hw);
-                let gate_slice: &[f32] = gates;
                 feat.with_f32_slice(|fs| {
-                    let scale_plane = |(idx, dst): (usize, &mut [f32])| {
-                        let g = gate_slice[idx];
-                        for (d, &s) in dst.iter_mut().zip(&fs[idx * hw..(idx + 1) * hw]) {
-                            *d = s * g;
-                        }
-                    };
-                    if out.len() >= 32_768 {
-                        out.par_chunks_exact_mut(hw).enumerate().for_each(scale_plane);
-                    } else {
-                        out.chunks_exact_mut(hw).enumerate().for_each(scale_plane);
+                    for (idx, dst) in out.chunks_exact_mut(hw).enumerate() {
+                        scale_f32_plane(&fs[idx * hw..(idx + 1) * hw], gates[idx], dst);
                     }
                 })?;
                 Ok(Some(Tensor::from_vec(out, [b, c, h, w])?))
@@ -806,15 +823,136 @@ impl FullPadGate {
                 return Ok(out);
             }
         }
-        let raw_f32 =
-            to_f32_if_needed(self.proj.forward(&cast_if_no_autocast(g_scene, self.proj.weight.dtype())?)?)?;
-        let gate = raw_f32.tanh()?.add_scalar(1.0)?.reshape([b, c, 1, 1])?;
-        if feat.dtype() == DType::F32 {
-            Ok(feat.mul(&gate)?)
-        } else {
-            Ok(feat.to_dtype(DType::F32)?.mul(&gate)?.to_dtype(feat.dtype())?)
-        }
+        let gate_bc = self.gate_tensor_f32(g_scene)?;
+        scale_feature_with_f32_gate(feat, &gate_bc)
     }
 }
 
 impl_module_children!(FullPadGate => proj);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::blocks::{PsaBlock, Sppf};
+    use folo_core::rng::Rng;
+
+    #[test]
+    fn sppf_fused_max_pool_bit_exact_and_psa_hyper_conv_add_parity() {
+        let mut rng = Rng::seed(4041);
+        // 1. Sppf L1-hot single-pass CPU max pool bit-exact parity (small + parallel >= 16_384, -0.0, +0.0, NaN)
+        for &(b, c, h, w) in &[(1usize, 8usize, 5usize, 7usize), (2, 32, 17, 19)] {
+            let mut sppf = Sppf::new(c, c, 5, &mut Init::new(&mut rng));
+            sppf.eval();
+            sppf.fuse_().unwrap();
+            let mut data: Vec<f32> = (0..b * c * h * w).map(|_| rng.uniform(-2.0, 2.0)).collect();
+            if b == 1 {
+                data[0] = -0.0;
+                data[1] = 0.0;
+                data[h * w + 3] = f32::NAN;
+            }
+            let x = Tensor::from_vec(data, [b, c, h, w]).unwrap();
+            // Compare training-path (3x max_pool2d) vs eval no_grad path (sppf_max_pool_f32)
+            let y_ref = sppf.forward(&x).unwrap();
+            let y_fast = {
+                let _g = no_grad();
+                sppf.forward(&x).unwrap()
+            };
+            let rb: Vec<u32> = y_ref.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect();
+            let fb: Vec<u32> = y_fast.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect();
+            for (i, (&r, &f)) in rb.iter().zip(&fb).enumerate() {
+                let (rf, ff) = (f32::from_bits(r), f32::from_bits(f));
+                assert!(
+                    (rf.is_nan() && ff.is_nan()) || r == f,
+                    "sppf bit mismatch {b}x{c}x{h}x{w} idx={i}: ref={rf:?} ({r:#x}) fast={ff:?} ({f:#x})"
+                );
+            }
+        }
+
+        // 2. PsaBlock and HyperContext conv2d_add parity on CPU + GPU (F32 & F16)
+        let mut psa = PsaBlock::new(32, &mut Init::new(&mut rng)).unwrap();
+        let mut hyper = HyperContext::new(32, 4, &mut Init::new(&mut rng));
+        psa.eval();
+        psa.fuse_().unwrap();
+        hyper.eval();
+        hyper.fuse_().unwrap();
+        let x = Tensor::rand_uniform([2, 32, 8, 8], -1.0, 1.0, &mut rng);
+        let psa_ref = psa.forward(&x).unwrap().to_vec::<f32>().unwrap();
+        let psa_inf = {
+            let _g = no_grad();
+            psa.forward(&x).unwrap().to_vec::<f32>().unwrap()
+        };
+        let (hyp_ref, _) = hyper.forward_with_scene(&x).unwrap();
+        let hyp_ref_v = hyp_ref.to_vec::<f32>().unwrap();
+        let (hyp_inf, _) = {
+            let _g = no_grad();
+            hyper.forward_with_scene(&x).unwrap()
+        };
+        for (a, b) in psa_inf.iter().zip(&psa_ref) {
+            assert!((a - b).abs() < 1e-5, "cpu psa mismatch: {a} vs {b}");
+        }
+        for (a, b) in hyp_inf.to_vec::<f32>().unwrap().iter().zip(&hyp_ref_v) {
+            assert!((a - b).abs() < 1e-5, "cpu hyper mismatch: {a} vs {b}");
+        }
+        let Ok(ctx) = folo_gpu::GpuContext::shared() else { return };
+        if ctx.summary().device_type == "Cpu" {
+            return;
+        }
+        let Ok(dev) = folo_gpu::init() else { return };
+        psa.to_device(dev).unwrap();
+        hyper.to_device(dev).unwrap();
+        let xg = x.to_device(dev).unwrap();
+        let psa_g = {
+            let _g = no_grad();
+            psa.forward(&xg).unwrap().to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap()
+        };
+        let (hyp_g, _) = {
+            let _g = no_grad();
+            hyper.forward_with_scene(&xg).unwrap()
+        };
+        for (a, b) in psa_g.iter().zip(&psa_ref) {
+            assert!((a - b).abs() < 2e-4, "gpu f32 psa mismatch: {a} vs {b}");
+        }
+        for (a, b) in hyp_g.to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap().iter().zip(&hyp_ref_v) {
+            assert!((a - b).abs() < 2e-4, "gpu f32 hyper mismatch: {a} vs {b}");
+        }
+        if ctx.caps().shader_f16 {
+            psa.to_dtype(DType::F16).unwrap();
+            hyper.to_dtype(DType::F16).unwrap();
+            let x16 = xg.to_dtype(DType::F16).unwrap();
+            let psa_16 = {
+                let _g = no_grad();
+                psa.forward(&x16).unwrap()
+            };
+            let (hyp_16, _) = {
+                let _g = no_grad();
+                hyper.forward_with_scene(&x16).unwrap()
+            };
+            assert_eq!(psa_16.dtype(), DType::F16);
+            assert_eq!(hyp_16.dtype(), DType::F16);
+            for (a, b) in psa_16
+                .to_dtype(DType::F32)
+                .unwrap()
+                .to_device(Device::Cpu)
+                .unwrap()
+                .to_vec::<f32>()
+                .unwrap()
+                .iter()
+                .zip(&psa_ref)
+            {
+                assert!((a - b).abs() < 1e-2, "gpu f16 psa mismatch: {a} vs {b}");
+            }
+            for (a, b) in hyp_16
+                .to_dtype(DType::F32)
+                .unwrap()
+                .to_device(Device::Cpu)
+                .unwrap()
+                .to_vec::<f32>()
+                .unwrap()
+                .iter()
+                .zip(&hyp_ref_v)
+            {
+                assert!((a - b).abs() < 1e-2, "gpu f16 hyper mismatch: {a} vs {b}");
+            }
+        }
+    }
+}

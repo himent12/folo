@@ -84,11 +84,25 @@ CPU int8 inference is also supported in `model::quant`):
   - `LoopedFdrHead` (`fdr_loops >= 1`, `<= 8`): runs weight-shared residual refinement across loop steps and pyramid
     levels (`+6,448` fused params on `folo2-n` `nc = 80`), extracting an 8-channel scale-invariant localization summary
     `[4 expected edge distances, 4 Shannon entropies]` from `softmax(L^{(k)})`, modulating with per-step learned FiLM,
-    and emitting training-mode `aux_box_raw` for GO-LSD self-distillation.
+    and emitting training-mode `aux_box_raw` for GO-LSD self-distillation. During inference (`!is_grad_enabled()`),
+    `fdr_summary` executes in a single pass on CPU (AVX2+FMA/scalar) or GPU (`folo_gpu::try_fdr_summary`), `in_proj`
+    uses `conv2d_act_cat` to skip materialising `cat(feat_box, summary)`, `FdrStepFilm` folds into `dw_conv` (cached
+    per step keyed by tensor IDs and storage versions so `.folo`/ONNX weights stay untouched) for a single fused
+    `conv2d_act(..., SiLU)`, delta projections fuse their residual additions via `conv2d_add`, and when
+    `fdr_loops == 1` candidate-first prediction skips dense `box_delta`, `iou_out`, and `iou_delta` over the full grid
+    (evaluating them strictly at surviving class sites on CPU and via `folo_gpu::try_conv1x1_sites_add` on GPU across
+    both `o2m` and `o2o`, with `ForwardPlans` replay).
   - `BirkhoffNeckMix` (`mhc_neck = true`): applies a differentiable 4-step Sinkhorn-Knopp `3×3` doubly-stochastic
     mixing matrix (`H >= 0`, `H 1 = 1`, `H^T 1 = 1`, `‖H‖₂ ≤ 1`) over globally pooled `{P3, P4, P5}` scene descriptors
     (`+12,729` params on `folo2-n`, bringing combined fused `folo2-n` to `2,000,169` params — `408,763` below
-    YOLO26n's `2,408,932`). Both export cleanly to ONNX opset-17 (`export/onnx/v2.rs`).
+    YOLO26n's `2,408,932`). During inference (`!is_grad_enabled()`), the constant `[3, 3]` `F32` Sinkhorn matrix `H` is
+    cached keyed by `mix_logits` `(device, dtype, id, storage_version)`, and `FullPadGate × BirkhoffNeckMix` fuses via
+    linearity of spatial mean (`mean(g_pad · x) = g_pad · mean(x)`) into one channel-scale pass per level (GPU
+    `folo_gpu::try_channel_scale_f32_gate`, CPU AVX2, and CPU INT8 C4 dequantisation folding). Both export cleanly to
+    ONNX opset-17 (`export/onnx/v2.rs`).
+- **Small inference fusions (`blocks.rs`, `v2/blocks.rs`):** `HyperContext::out_proj` and v1 `PsaBlock` fuse residual
+  projections via `conv2d_add`, and CPU `Sppf` runs an L1-hot single-pass separable 3-stage `sppf_max_pool_f32`
+  bit-exact with three chained `max_pool2d(k, 1, k/2)` passes.
 - **End-to-end runtime parity (`detector.rs`, `v2/io.rs`, `train/`, `val/`, `predict/`):** `FoloV2Model` implements
   the full `.folo` IO lifecycle (`save`, `export` folding `WS-QARepConv3x3` + BatchNorms in `F32` before writing,
   `from_file`, `open`, `open_on`, `from_file_for_inference`, `transfer_from` with cross-class `o2o` class-output

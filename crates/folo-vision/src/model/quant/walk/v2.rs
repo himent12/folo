@@ -168,32 +168,51 @@ pub fn features_v2<E: Exec>(model: &FoloV2Model, e: &mut E, x: &Tensor) -> Resul
     let p2_spd = run_conv(e, "neck.p2_proj", &nk.p2_proj, &[&p2_tl, &p2_tr, &p2_bl, &p2_br], None, out3_f32)?;
     drop((p2_tl, p2_tr, p2_bl, p2_br));
 
-    let out3_raw = stage(
+    let mut out3_raw = Some(stage(
         e,
         &mut nb,
         "neck.out3",
         &nk.out3,
         &[&up14, &p3, &p2_spd],
         e.wants_f32("neck.down3", &nk.down3),
-    )?;
+    )?);
     drop((up14, p3, p2_spd));
-    let nd3 = down(e, "neck.down3", &nk.down3, &out3_raw, out4_f32)?;
-    let p3_head = head_out(e, &out3_raw, &nk.pad_p3, &g_scene)?;
-    drop(out3_raw);
+    let nd3 = down(e, "neck.down3", &nk.down3, out3_raw.as_ref().expect("out3_raw"), out4_f32)?;
+    let p3_early = if nk.mhc_mix.is_none() {
+        let raw = out3_raw.take().expect("out3_raw");
+        let p3 = head_out(e, &raw, &nk.pad_p3, &g_scene)?;
+        drop(raw);
+        Some(p3)
+    } else {
+        None
+    };
 
-    let out4_raw =
-        stage(e, &mut nb, "neck.out4", &nk.out4, &[&nd3, &td4], e.wants_f32("neck.down4", &nk.down4))?;
+    let mut out4_raw =
+        Some(stage(e, &mut nb, "neck.out4", &nk.out4, &[&nd3, &td4], e.wants_f32("neck.down4", &nk.down4))?);
     drop((nd3, td4));
-    let nd4 = down(e, "neck.down4", &nk.down4, &out4_raw, out5_f32)?;
-    let p4_head = head_out(e, &out4_raw, &nk.pad_p4, &g_scene)?;
-    drop(out4_raw);
+    let nd4 = down(e, "neck.down4", &nk.down4, out4_raw.as_ref().expect("out4_raw"), out5_f32)?;
+    let p4_early = if nk.mhc_mix.is_none() {
+        let raw = out4_raw.take().expect("out4_raw");
+        let p4 = head_out(e, &raw, &nk.pad_p4, &g_scene)?;
+        drop(raw);
+        Some(p4)
+    } else {
+        None
+    };
 
     nb.set("neck.out5");
     let out5 = folo_block_f32(e, &mut nb, &nk.out5, &[&nd4, &p5])?;
-    drop((nd4, p5, g_scene));
-    let feats = [p3_head, p4_head, out5];
+    drop((nd4, p5));
     match &nk.mhc_mix {
-        Some(mix) => mix.forward(feats),
-        None => Ok(feats),
+        Some(mix) => e.finalize_v2_head_inputs(
+            out3_raw.as_ref().expect("out3_raw"),
+            out4_raw.as_ref().expect("out4_raw"),
+            out5,
+            nk.pad_p3.as_ref(),
+            nk.pad_p4.as_ref(),
+            mix,
+            &g_scene,
+        ),
+        None => Ok([p3_early.expect("p3"), p4_early.expect("p4"), out5]),
     }
 }

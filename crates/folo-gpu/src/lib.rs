@@ -35,7 +35,8 @@ pub use backend::{
     download_many, download_many_async, download_many_deferred, effective_storage_limit, group_norm_film_act,
     init, init_async, is_device_lost, is_out_of_memory, motion_feedback, poison_uninit, qk_rmsnorm_rope2d,
     register, rgb8_hwc_to_chw_norm_batch, set_storage_preflight_cap, storage_fits_limit, tensor_from_buffer,
-    try_forecast_midpoint, try_project_upcat2x, try_sppf_maxpool3,
+    try_channel_scale_f32_gate, try_conv1x1_sites_add, try_fdr_summary, try_forecast_midpoint,
+    try_project_upcat2x, try_sppf_maxpool3,
 };
 pub use context::{
     AdapterSummary, Capabilities, Frozen, GpuContext, GpuOptions, MAX_PLAN_BYTES, MAX_PLAN_BYTES_EACH,

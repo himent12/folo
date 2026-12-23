@@ -32,7 +32,7 @@ use super::pool::{ScratchPool, SlotHandle};
 use super::walk::{self, Exec};
 use super::{ConvView, VERSION_V2, int8_able, static_int8_able, static_int8_able_rep, stem_int8_able};
 use crate::model::blocks::Attention;
-use crate::model::v2::{FullPadGate, HyperContext, StemV2, WsQARepConv3x3};
+use crate::model::v2::{BirkhoffNeckMix, FullPadGate, HyperContext, StemV2, WsQARepConv3x3};
 use crate::model::{FoloModel, attn_simd};
 
 /// The int8 executor of one forward pass.
@@ -599,6 +599,19 @@ impl<'a> Exec for Int8<'a> {
         g_scene: &Tensor,
     ) -> Result<Tensor> {
         self.dequantize_fullpad_gate_impl(x, gate, g_scene)
+    }
+
+    fn finalize_v2_head_inputs(
+        &mut self,
+        out3_raw: &QAct<'a>,
+        out4_raw: &QAct<'a>,
+        out5: Tensor,
+        pad_p3: Option<&FullPadGate>,
+        pad_p4: Option<&FullPadGate>,
+        mhc_mix: &BirkhoffNeckMix,
+        g_scene: &Tensor,
+    ) -> Result<[Tensor; 3]> {
+        self.finalize_v2_head_inputs_impl(out3_raw, out4_raw, out5, pad_p3, pad_p4, mhc_mix, g_scene)
     }
 
     fn materialize_f32(&mut self, x: &QAct<'a>) -> Result<Option<QAct<'a>>> {
