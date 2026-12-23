@@ -182,6 +182,23 @@ export type LabelJobStatus = 'idle' | 'running' | 'stopping';
 export type LabelImageStatus = 'pending' | 'labeling' | 'labeled' | 'failed';
 export type LabelSource = 'agent' | 'manual' | 'model';
 export type LabelScope = 'unlabeled' | 'all';
+export type LabelSelectionReason = 'uncertain' | 'disappeared' | 'disagreement' | 'empty_frame' | 'representative_holdout';
+export type LabelSplitStrategy = 'random' | 'temporal_blocks';
+export interface LabelImageProvenance {
+  clip: string; timestamp_ms?: number | null; frame_index?: number | null;
+  model_id?: string | null; model_name?: string | null; compare_model_id?: string | null; compare_model_name?: string | null;
+  reasons?: LabelSelectionReason[]; detail?: string | null; score?: number | null;
+  dhash?: string | null; proposed_boxes?: number | null; split_hint?: Split | null;
+}
+export interface UploadImageMeta { file?: string | null; provenance?: LabelImageProvenance | null; boxes?: Box[] | null; }
+export interface LabelSplitSummary {
+  strategy: LabelSplitStrategy; reviewed_only: boolean; total_images: number; eligible_images: number;
+  train_images: number; val_images: number; test_images: number;
+  excluded_unreviewed: number; excluded_unlabeled: number; excluded_guard_gap: number; excluded_near_duplicates: number;
+  guard_gap_s?: number | null; dedup_dhash_distance?: number | null;
+  train_clips: string[]; val_clips: string[]; test_clips: string[];
+  min_cross_split_gap_s?: number | null; min_cross_split_dhash_distance?: number | null; warnings: string[];
+}
 export interface LabelAgent {
   id: LabelAgentId; name: string; available: boolean; version: string | null;
   models: LabelModel[]; default_model: string | null; default_effort: LabelEffort; fast?: boolean; hint: string | null;
@@ -196,23 +213,30 @@ export interface LabelRun {
 export interface LabelJob {
   id: string; name: string; classes: string[]; instructions: string; created: Time;
   status: LabelJobStatus; counts: LabelCounts; run: LabelRun | null; usage: LabelUsage; dataset_id: string | null;
+  last_export?: LabelSplitSummary | null;
 }
 export interface LabelImage {
   id: string; file: string; width: number; height: number; status: LabelImageStatus;
   boxes: Box[]; source: LabelSource | null; error: string | null; reviewed?: boolean;
+  provenance?: LabelImageProvenance | null;
 }
 export interface CreateLabelJob { name: string; classes: string[]; instructions?: string; path?: string; }
 export type LabelJobFields = Partial<Pick<LabelJob, 'name' | 'classes' | 'instructions'>>;
 export interface UpdateLabelJob extends LabelJobFields { expect?: LabelJobFields; }
 export interface SkippedImage { file: string; reason: string; }
 export interface LabelImagesAdded { added: LabelImage[]; skipped: SkippedImage[]; job: LabelJob; }
-export interface LabelImagesQuery { status?: LabelImageStatus; offset?: number; limit?: number; ids?: readonly string[]; }
+export interface LabelImagesQuery { status?: LabelImageStatus; reviewed?: boolean; offset?: number; limit?: number; ids?: readonly string[]; }
 export interface LabelImagePage { total: number; images: LabelImage[]; }
 export interface StartLabeling {
   agent: LabelAgentId; model?: string | null; effort?: LabelEffort | null; fast?: boolean;
   scope?: LabelScope; image_ids?: string[] | null; note?: string; batch?: number | null; parallel?: number | null;
 }
-export interface LabelDatasetRequest { name?: string | null; val_fraction?: number; seed?: number; }
+export interface LabelDatasetRequest {
+  name?: string | null; val_fraction?: number; seed?: number; reviewed_only?: boolean;
+  split_strategy?: LabelSplitStrategy; guard_gap_s?: number | null;
+  dedup_dhash_distance?: number | null; dedup_local_luma?: boolean | null;
+  val_clips?: string[]; test_clips?: string[];
+}
 export interface LabelEventMap { job: LabelJob; image: LabelImage; removed: { id: string }; reload: Record<string, never>; log: LogLine; }
 
 // ---------- Vision benchmarks ----------

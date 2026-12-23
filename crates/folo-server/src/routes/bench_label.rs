@@ -174,9 +174,143 @@ async fn add_label_images(State(st): St, ApiPath(id): Path1, req: Request) -> Re
     json(&st, move |s| s.labeler()?.add_uploads(&id, uploads)).await
 }
 
-/// Parses a JSON array of [`UploadImageMeta`] with streaming entry and box bounds so malformed or
-/// amplified payloads fail immediately before allocating unbounded structures.
+/// Parses a JSON array of [`UploadImageMeta`] with streaming entry, per-image box, and total box
+/// bounds so malformed or amplified payloads fail immediately before allocating unbounded structures.
 fn parse_bounded_meta(bytes: &[u8]) -> Result<Vec<UploadImageMeta>> {
+    struct BoundedBoxesSeq<'a>(&'a mut usize);
+    impl<'de> serde::de::Visitor<'de> for BoundedBoxesSeq<'_> {
+        type Value = Vec<folo_api::BBox>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "a JSON array of at most {} boxes", crate::label::prompt::MAX_BOXES)
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let cap = seq.size_hint().unwrap_or(0).min(crate::label::prompt::MAX_BOXES.min(*self.0));
+            let mut out = Vec::with_capacity(cap);
+            while let Some(b) = seq.next_element::<folo_api::BBox>()? {
+                if out.len() >= crate::label::prompt::MAX_BOXES {
+                    return Err(serde::de::Error::custom(format!(
+                        "an image takes at most {} boxes",
+                        crate::label::prompt::MAX_BOXES
+                    )));
+                }
+                if *self.0 == 0 {
+                    return Err(serde::de::Error::custom(format!(
+                        "meta holds at most {MAX_META_TOTAL_BOXES} boxes in one upload"
+                    )));
+                }
+                *self.0 -= 1;
+                out.push(b);
+            }
+            Ok(out)
+        }
+    }
+
+    struct BoundedOptBoxesSeed<'a>(&'a mut usize);
+    impl<'de> serde::de::DeserializeSeed<'de> for BoundedOptBoxesSeed<'_> {
+        type Value = Option<Vec<folo_api::BBox>>;
+
+        fn deserialize<D: serde::Deserializer<'de>>(
+            self,
+            de: D,
+        ) -> std::result::Result<Self::Value, D::Error> {
+            struct OptBoxes<'a>(&'a mut usize);
+            impl<'de> serde::de::Visitor<'de> for OptBoxes<'_> {
+                type Value = Option<Vec<folo_api::BBox>>;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    write!(f, "null or a JSON array of boxes")
+                }
+
+                fn visit_none<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+                    Ok(None)
+                }
+
+                fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+                    Ok(None)
+                }
+
+                fn visit_some<D: serde::Deserializer<'de>>(
+                    self,
+                    de: D,
+                ) -> std::result::Result<Self::Value, D::Error> {
+                    de.deserialize_seq(BoundedBoxesSeq(self.0)).map(Some)
+                }
+
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    seq: A,
+                ) -> std::result::Result<Self::Value, A::Error> {
+                    BoundedBoxesSeq(self.0).visit_seq(seq).map(Some)
+                }
+            }
+            de.deserialize_option(OptBoxes(self.0))
+        }
+    }
+
+    struct BoundedEntrySeed<'a>(&'a mut usize);
+    impl<'de> serde::de::DeserializeSeed<'de> for BoundedEntrySeed<'_> {
+        type Value = UploadImageMeta;
+
+        fn deserialize<D: serde::Deserializer<'de>>(
+            self,
+            de: D,
+        ) -> std::result::Result<Self::Value, D::Error> {
+            struct EntryVisitor<'a>(&'a mut usize);
+            impl<'de> serde::de::Visitor<'de> for EntryVisitor<'_> {
+                type Value = UploadImageMeta;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("an UploadImageMeta JSON object")
+                }
+
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> std::result::Result<Self::Value, A::Error> {
+                    let mut file: Option<Option<String>> = None;
+                    let mut provenance: Option<Option<Box<folo_api::LabelImageProvenance>>> = None;
+                    let mut boxes: Option<Option<Vec<folo_api::BBox>>> = None;
+                    while let Some(key) = map.next_key::<String>()? {
+                        match key.as_str() {
+                            "file" => {
+                                if file.is_some() {
+                                    return Err(serde::de::Error::duplicate_field("file"));
+                                }
+                                file = Some(map.next_value()?);
+                            }
+                            "provenance" => {
+                                if provenance.is_some() {
+                                    return Err(serde::de::Error::duplicate_field("provenance"));
+                                }
+                                provenance = Some(map.next_value()?);
+                            }
+                            "boxes" => {
+                                if boxes.is_some() {
+                                    return Err(serde::de::Error::duplicate_field("boxes"));
+                                }
+                                boxes = Some(map.next_value_seed(BoundedOptBoxesSeed(self.0))?);
+                            }
+                            _ => {
+                                let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                            }
+                        }
+                    }
+                    Ok(UploadImageMeta {
+                        file: file.flatten(),
+                        provenance: provenance.flatten(),
+                        boxes: boxes.flatten(),
+                    })
+                }
+            }
+            de.deserialize_map(EntryVisitor(self.0))
+        }
+    }
+
     struct BoundedMetaVec;
     impl<'de> serde::de::Visitor<'de> for BoundedMetaVec {
         type Value = Vec<UploadImageMeta>;
@@ -191,27 +325,13 @@ fn parse_bounded_meta(bytes: &[u8]) -> Result<Vec<UploadImageMeta>> {
         ) -> std::result::Result<Self::Value, A::Error> {
             let cap = seq.size_hint().unwrap_or(0).min(crate::label::MAX_IMAGES);
             let mut out = Vec::with_capacity(cap);
-            let mut total_boxes = 0usize;
-            while let Some(entry) = seq.next_element::<UploadImageMeta>()? {
+            let mut remaining_boxes = MAX_META_TOTAL_BOXES;
+            while let Some(entry) = seq.next_element_seed(BoundedEntrySeed(&mut remaining_boxes))? {
                 if out.len() >= crate::label::MAX_IMAGES {
                     return Err(serde::de::Error::custom(format!(
                         "meta holds at most {} entries",
                         crate::label::MAX_IMAGES
                     )));
-                }
-                if let Some(boxes) = &entry.boxes {
-                    if boxes.len() > crate::label::prompt::MAX_BOXES {
-                        return Err(serde::de::Error::custom(format!(
-                            "an image takes at most {} boxes",
-                            crate::label::prompt::MAX_BOXES
-                        )));
-                    }
-                    total_boxes = total_boxes.saturating_add(boxes.len());
-                    if total_boxes > MAX_META_TOTAL_BOXES {
-                        return Err(serde::de::Error::custom(format!(
-                            "meta holds at most {MAX_META_TOTAL_BOXES} boxes in one upload"
-                        )));
-                    }
                 }
                 out.push(entry);
             }
@@ -259,42 +379,56 @@ fn attach_upload_meta(uploads: &mut [crate::label::Upload], entries: Vec<UploadI
         }
     }
     let mut exact_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    let mut base_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for u in uploads.iter() {
         *exact_counts.entry(u.name.clone()).or_insert(0) += 1;
-        let base = u.name.rsplit(['/', '\\']).next().unwrap_or(&u.name);
-        *base_counts.entry(base.to_string()).or_insert(0) += 1;
     }
+    let mut matched_upload = vec![false; uploads.len()];
     let mut matched_keys = std::collections::HashSet::with_capacity(by_name.len());
-    for u in uploads.iter_mut() {
-        let base = u.name.rsplit(['/', '\\']).next().unwrap_or(&u.name);
-        let key = if by_name.contains_key(&u.name) {
+
+    // Pass 1: resolve verbatim exact filename matches across the whole request first.
+    for (idx, u) in uploads.iter_mut().enumerate() {
+        if by_name.contains_key(&u.name) {
             if exact_counts.get(u.name.as_str()).copied().unwrap_or(0) > 1 {
                 return Err(invalid_body(format!(
                     "multiple uploaded images share file name '{}'; disambiguate or match positionally",
                     u.name
                 )));
             }
-            Some(u.name.clone())
-        } else if by_name.contains_key(base) {
-            if base_counts.get(base).copied().unwrap_or(0) > 1 {
-                return Err(invalid_body(format!(
-                    "meta basename '{base}' matches multiple uploaded images; specify full filenames or match positionally"
-                )));
-            }
-            Some(base.to_string())
-        } else {
-            None
-        };
-        if let Some(k) = key {
-            if !matched_keys.insert(k.clone()) {
-                return Err(invalid_body(format!(
-                    "multiple uploaded images share file name '{k}'; disambiguate or match positionally"
-                )));
-            }
-            if let Some(m) = by_name.get(&k) {
+            matched_keys.insert(u.name.clone());
+            matched_upload[idx] = true;
+            if let Some(m) = by_name.get(&u.name) {
                 u.boxes = m.boxes.clone();
                 u.provenance = m.provenance.as_deref().cloned();
+            }
+        }
+    }
+
+    // Pass 2: resolve unambiguous basename matches only among remaining unmatched entries/uploads.
+    if matched_keys.len() < by_name.len() {
+        let mut base_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for (idx, u) in uploads.iter().enumerate() {
+            if !matched_upload[idx] {
+                let base = u.name.rsplit(['/', '\\']).next().unwrap_or(&u.name);
+                *base_counts.entry(base.to_string()).or_insert(0) += 1;
+            }
+        }
+        for (idx, u) in uploads.iter_mut().enumerate() {
+            if matched_upload[idx] {
+                continue;
+            }
+            let base = u.name.rsplit(['/', '\\']).next().unwrap_or(&u.name);
+            if by_name.contains_key(base) && !matched_keys.contains(base) {
+                if base_counts.get(base).copied().unwrap_or(0) > 1 {
+                    return Err(invalid_body(format!(
+                        "meta basename '{base}' matches multiple uploaded images; specify full filenames or match positionally"
+                    )));
+                }
+                matched_keys.insert(base.to_string());
+                matched_upload[idx] = true;
+                if let Some(m) = by_name.get(base) {
+                    u.boxes = m.boxes.clone();
+                    u.provenance = m.provenance.as_deref().cloned();
+                }
             }
         }
     }

@@ -320,7 +320,8 @@ fn guard_gap_enforces_exact_boundaries_untimed_exclusion_and_val_empty_warning()
     );
     assert!(val_wiped.summary.warnings.iter().any(|w| w.contains("Guard gap") && w.contains("validation")));
 
-    // 3. Tiny positive guard_gap_s (< 1e-9) still blocks identical timestamps.
+    // 3. Tiny positive guard_gap_s (< 1e-9) blocks identical timestamps, and fractional ms gaps
+    //    (e.g. 0.0010000005s) strictly exclude 1ms separations via direct seconds comparison.
     let tiny_gap = plan_dataset_split(
         input_of(
             vec![
@@ -344,6 +345,9 @@ fn guard_gap_enforces_exact_boundaries_untimed_exclusion_and_val_empty_warning()
         (tiny_gap.summary.train_images, tiny_gap.summary.val_images, tiny_gap.summary.excluded_guard_gap),
         (1, 1, 1)
     );
+    assert!(within_guard_gap(0, 1, 0.001_000_000_5));
+    assert!(!within_guard_gap(0, 15_000, 15.0));
+    assert!(!within_guard_gap(0, 300, 0.3));
 
     // 4. Mixed untimed shared clips: untimed `train` on clip_a (shared with `test`) is dropped to
     // protect `test`, and untimed `train` on clip_b (shared with `val`) cannot leak alongside `val`.
@@ -402,6 +406,46 @@ fn fallback_filename_order_emits_unknown_frame_order_warning() {
     )
     .unwrap();
     assert!(plan.summary.warnings.iter().any(|w| w.contains("filename order")));
+
+    // Mixed timestamps with complete frame_index MUST order consistently by frame_index (no out-of-order tail!).
+    let mut f0 = cand("f0.jpg", Some("clip.mp4"), Some(0), distinct_hash(0), None, None);
+    let mut f10 = cand("f10.jpg", Some("clip.mp4"), None, distinct_hash(1), None, None);
+    let mut f20 = cand("f20.jpg", Some("clip.mp4"), Some(2_000), distinct_hash(2), None, None);
+    f0.provenance.as_deref_mut().unwrap().frame_index = Some(0);
+    f10.provenance.as_deref_mut().unwrap().frame_index = Some(10);
+    f20.provenance.as_deref_mut().unwrap().frame_index = Some(20);
+    let by_index = plan_dataset_split(
+        input_of(vec![f20, f0, f10], 0, 0),
+        &LabelDatasetRequest {
+            val_fraction: 0.34,
+            split_strategy: LabelSplitStrategy::TemporalBlocks,
+            ..Default::default()
+        },
+        false,
+    )
+    .unwrap();
+    assert_eq!(by_index.train.iter().map(|i| i.file.as_str()).collect::<Vec<_>>(), ["f0.jpg", "f10.jpg"]);
+    assert_eq!(by_index.val.iter().map(|i| i.file.as_str()).collect::<Vec<_>>(), ["f20.jpg"]);
+    assert!(by_index.summary.warnings.is_empty(), "{:?}", by_index.summary.warnings);
+
+    // Partial timestamps AND incomplete frame_index cannot guarantee chronology -> warn + filename order.
+    let mut m0 = cand("01.jpg", Some("clip.mp4"), Some(0), distinct_hash(0), None, None);
+    let mut m1 = cand("02.jpg", Some("clip.mp4"), None, distinct_hash(1), None, None);
+    let m2 = cand("03.jpg", Some("clip.mp4"), Some(2_000), distinct_hash(2), None, None);
+    m0.provenance.as_deref_mut().unwrap().frame_index = None;
+    m1.provenance.as_deref_mut().unwrap().frame_index = Some(10);
+    let mixed = plan_dataset_split(
+        input_of(vec![m2, m0, m1], 0, 0),
+        &LabelDatasetRequest {
+            val_fraction: 0.34,
+            split_strategy: LabelSplitStrategy::TemporalBlocks,
+            ..Default::default()
+        },
+        false,
+    )
+    .unwrap();
+    assert_eq!(mixed.val.iter().map(|i| i.file.as_str()).collect::<Vec<_>>(), ["03.jpg"]);
+    assert!(mixed.summary.warnings.iter().any(|w| w.contains("filename order")));
 }
 
 #[test]

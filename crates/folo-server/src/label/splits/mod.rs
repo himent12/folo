@@ -321,14 +321,25 @@ fn split_hint_of(c: &SplitCandidate) -> Option<Split> {
     c.provenance.as_deref().and_then(|p| p.split_hint)
 }
 
-fn temporal_sort_key(i: usize, c: &SplitCandidate) -> (&str, u64, u64, &str, usize) {
-    (
-        clip_of(c).unwrap_or(""),
-        timestamp_of(c).unwrap_or(u64::MAX),
-        frame_index_of(c).unwrap_or(u64::MAX),
-        c.item.file.as_str(),
-        i,
-    )
+#[derive(Clone, Copy)]
+enum TemporalOrder {
+    Timestamp,
+    FrameIndex,
+    Filename,
+}
+
+fn temporal_sort_key(order: TemporalOrder, i: usize, c: &SplitCandidate) -> (&str, u64, u64, &str, usize) {
+    let clip = clip_of(c).unwrap_or("");
+    let (primary, secondary) = match order {
+        TemporalOrder::Timestamp => {
+            (timestamp_of(c).unwrap_or(u64::MAX), frame_index_of(c).unwrap_or(u64::MAX))
+        }
+        TemporalOrder::FrameIndex => {
+            (frame_index_of(c).unwrap_or(u64::MAX), timestamp_of(c).unwrap_or(u64::MAX))
+        }
+        TemporalOrder::Filename => (0, 0),
+    };
+    (clip, primary, secondary, c.item.file.as_str(), i)
 }
 
 struct TemporalPartition {
@@ -491,15 +502,24 @@ fn partition_temporal(
         }
     }
 
-    // Single clip (or unclipped sequence) -> contiguous tail block.
-    if target_val > 0 && pool.iter().any(|c| timestamp_of(c).is_none() && frame_index_of(c).is_none()) {
-        warnings.push(
-            "Frames lacked timestamps and frame_index; temporal_blocks fell back to filename order, which may not match video chronology."
-                .into(),
-        );
-    }
+    // Single clip (or unclipped sequence) -> contiguous tail block using one consistent key across
+    // the entire sequence so partial timestamps never reorder untimed frames past later timed ones.
+    let order = if pool.iter().all(|c| timestamp_of(c).is_some()) {
+        TemporalOrder::Timestamp
+    } else if pool.iter().all(|c| frame_index_of(c).is_some()) {
+        TemporalOrder::FrameIndex
+    } else {
+        if target_val > 0 {
+            warnings.push(
+                "Frames lacked complete timestamps or frame_index; temporal_blocks fell back to filename order, which may not match video chronology."
+                    .into(),
+            );
+        }
+        TemporalOrder::Filename
+    };
     let mut indexed: Vec<(usize, SplitCandidate)> = pool.into_iter().enumerate().collect();
-    indexed.sort_by(|(ia, a), (ib, b)| temporal_sort_key(*ia, a).cmp(&temporal_sort_key(*ib, b)));
+    indexed
+        .sort_by(|(ia, a), (ib, b)| temporal_sort_key(order, *ia, a).cmp(&temporal_sort_key(order, *ib, b)));
     let ordered: Vec<SplitCandidate> = indexed.into_iter().map(|(_, c)| c).collect();
     let split_at = ordered.len().saturating_sub(target_val);
     let mut iter = ordered.into_iter();
@@ -564,7 +584,8 @@ fn exclude_untimed_shared_clips(
         return 0;
     }
 
-    let mut dropped_by_clip: BTreeMap<String, u64> = BTreeMap::new();
+    let mut dropped_untimed_by_clip: BTreeMap<String, u64> = BTreeMap::new();
+    let mut dropped_val_for_untimed_train: BTreeMap<String, u64> = BTreeMap::new();
     // Always drop untimed frames from `val` and `test` in shared clips so untimed frames never
     // enter held-out splits unverifiably.
     for split in [&mut *val, &mut *test] {
@@ -573,7 +594,7 @@ fn exclude_untimed_shared_clips(
                 && let Some(clip) = clip_of(c)
                 && shared.contains(clip)
             {
-                *dropped_by_clip.entry(clip.to_string()).or_insert(0) += 1;
+                *dropped_untimed_by_clip.entry(clip.to_string()).or_insert(0) += 1;
                 return false;
             }
             true
@@ -588,7 +609,7 @@ fn exclude_untimed_shared_clips(
                 && let Some(clip) = clip_of(c)
                 && test_clips.contains(clip)
             {
-                *dropped_by_clip.entry(clip.to_string()).or_insert(0) += 1;
+                *dropped_untimed_by_clip.entry(clip.to_string()).or_insert(0) += 1;
                 return false;
             }
             true
@@ -610,7 +631,7 @@ fn exclude_untimed_shared_clips(
                     && let Some(clip) = clip_of(c)
                     && val_clips.contains(clip)
                 {
-                    *dropped_by_clip.entry(clip.to_string()).or_insert(0) += 1;
+                    *dropped_untimed_by_clip.entry(clip.to_string()).or_insert(0) += 1;
                     return false;
                 }
                 true
@@ -625,7 +646,7 @@ fn exclude_untimed_shared_clips(
                 if let Some(clip) = clip_of(c)
                     && untimed_train_clips.contains(clip)
                 {
-                    *dropped_by_clip.entry(clip.to_string()).or_insert(0) += 1;
+                    *dropped_val_for_untimed_train.entry(clip.to_string()).or_insert(0) += 1;
                     return false;
                 }
                 true
@@ -634,10 +655,16 @@ fn exclude_untimed_shared_clips(
     }
 
     let mut total = 0u64;
-    for (clip, count) in dropped_by_clip {
+    for (clip, count) in dropped_untimed_by_clip {
         total += count;
         warnings.push(format!(
             "Excluded {count} untimed frame(s) from shared clip '{clip}' because guard_gap_s requires timestamps to verify temporal separation."
+        ));
+    }
+    for (clip, count) in dropped_val_for_untimed_train {
+        total += count;
+        warnings.push(format!(
+            "Excluded {count} validation frame(s) from shared clip '{clip}' because all remaining training frames on that clip lacked timestamps required by guard_gap_s."
         ));
     }
     total
@@ -666,8 +693,8 @@ fn enforce_guard_gaps(
     dropped
 }
 
-fn within_guard_gap(a_ms: u64, b_ms: u64, gap_ms: f64) -> bool {
-    a_ms == b_ms || (a_ms.abs_diff(b_ms) as f64) < (gap_ms - 1e-6).max(0.0)
+fn within_guard_gap(a_ms: u64, b_ms: u64, guard_gap_s: f64) -> bool {
+    (a_ms.abs_diff(b_ms) as f64 / 1000.0) < guard_gap_s
 }
 
 fn enforce_pair_gap(
@@ -681,7 +708,6 @@ fn enforce_pair_gap(
     if trim_side.is_empty() || protect_side.is_empty() {
         return 0;
     }
-    let gap_ms = guard_gap_s * 1000.0;
     let mut protect_times: BTreeMap<&str, Vec<u64>> = BTreeMap::new();
     for p in protect_side.iter() {
         if let (Some(clip), Some(ts)) = (clip_of(p), timestamp_of(p)) {
@@ -692,7 +718,9 @@ fn enforce_pair_gap(
         let (Some(clip), Some(ts)) = (clip_of(c), timestamp_of(c)) else {
             return false;
         };
-        protect_times.get(clip).is_some_and(|pts| pts.iter().any(|&p_ms| within_guard_gap(ts, p_ms, gap_ms)))
+        protect_times
+            .get(clip)
+            .is_some_and(|pts| pts.iter().any(|&p_ms| within_guard_gap(ts, p_ms, guard_gap_s)))
     };
 
     let surviving = trim_side.iter().filter(|c| !collides_protect(c)).count();
@@ -714,7 +742,9 @@ fn enforce_pair_gap(
         let (Some(clip), Some(ts)) = (clip_of(p), timestamp_of(p)) else {
             return true;
         };
-        !trim_times.get(clip).is_some_and(|tts| tts.iter().any(|&t_ms| within_guard_gap(ts, t_ms, gap_ms)))
+        !trim_times
+            .get(clip)
+            .is_some_and(|tts| tts.iter().any(|&t_ms| within_guard_gap(ts, t_ms, guard_gap_s)))
     });
     let dropped = (before - protect_side.len()) as u64;
     if dropped > 0 && protect_side.is_empty() {

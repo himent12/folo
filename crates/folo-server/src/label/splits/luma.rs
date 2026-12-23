@@ -104,9 +104,6 @@ pub(crate) fn write_luma_sig(path: &Path, sig: &[u8; LUMA_GRID_LEN]) -> std::io:
     write_atomic(path, sig)
 }
 
-/// Ensures every candidate has verified `sha256`, `dhash`, and (when `use_local_luma`) `luma_sig`
-/// derived from the same verified read. When `strict` is true (dataset export), any missing,
-/// unreadable, resized or byte-modified file fails immediately before deduplication.
 struct HydratedHash {
     dhash: u64,
     digest: String,
@@ -114,8 +111,9 @@ struct HydratedHash {
 }
 
 /// Ensures every candidate has verified `sha256`, `dhash`, and (when `use_local_luma`) `luma_sig`
-/// derived from the same verified read. When `strict` is true (dataset export), any missing,
-/// unreadable, resized or byte-modified file fails immediately before deduplication.
+/// derived from the same verified read. When `strict` is true (dataset export), every eligible file
+/// — including uploads with cached hashes — is verified on disk before deduplication so missing,
+/// unreadable, resized or byte-modified sources fail immediately rather than being deduplicated away.
 pub(super) fn hydrate_verified_hashes(
     train: &mut [SplitCandidate],
     val: &mut [SplitCandidate],
@@ -142,15 +140,38 @@ pub(super) fn hydrate_verified_hashes(
                 let need_read =
                     c.dhash.is_none() || c.item.sha256.is_none() || (use_local_luma && c.luma_sig.is_none());
                 if !need_read {
+                    if !strict {
+                        return Ok(None);
+                    }
+                    // Fast path for strict export: verify cached bytes still match the recorded SHA-256
+                    // without re-decoding; any read error or digest mismatch falls through to full
+                    // verified decode so Missing/Unreadable/DimensionsChanged/ContentChanged report accurately.
+                    if let Some(expected) = c.item.sha256.as_deref()
+                        && let Ok(bytes) = std::fs::read(&c.item.source)
+                        && dataset::sha256_bytes(&bytes) == expected
+                    {
+                        return Ok(None);
+                    }
+                    folo_data::par::serial(|| {
+                        dataset::read_verified_image(
+                            &c.item.source,
+                            &c.item.file,
+                            (c.item.width, c.item.height),
+                            c.item.sha256.as_deref(),
+                            false,
+                        )
+                    })?;
                     return Ok(None);
                 }
-                let (_bytes, digest, decoded) = dataset::read_verified_image(
-                    &c.item.source,
-                    &c.item.file,
-                    (c.item.width, c.item.height),
-                    c.item.sha256.as_deref(),
-                    true,
-                )?;
+                let (_bytes, digest, decoded) = folo_data::par::serial(|| {
+                    dataset::read_verified_image(
+                        &c.item.source,
+                        &c.item.file,
+                        (c.item.width, c.item.height),
+                        c.item.sha256.as_deref(),
+                        true,
+                    )
+                })?;
                 let dhash = folo_data::dhash_image(&decoded);
                 let luma_sig = use_local_luma.then(|| Arc::new(luma_grid_64x36(&decoded)));
                 Ok(Some(HydratedHash { dhash, digest, luma_sig }))

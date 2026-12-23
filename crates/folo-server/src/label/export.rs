@@ -57,7 +57,7 @@ impl Labeler {
 
     /// Writes the job's labeled images as a YOLO dataset into a new folder under `<data dir>/datasets`.
     pub fn write_dataset(&self, id: &str, req: &LabelDatasetRequest) -> Result<WrittenDataset> {
-        let clips = validate_dataset_request(req)?;
+        validate_dataset_request(req)?;
         let export = Exporting::begin(self.job(id)?)?;
         let job = &export.0;
         let (name, classes, input) = {
@@ -95,27 +95,24 @@ impl Labeler {
             )
             .hint("label images first: POST /api/label/jobs/{id}/start, or draw boxes by hand"));
         }
-        if !clips.val.is_empty() && plan.unmatched_val_clips.len() == clips.val.len() {
+        if !plan.unmatched_val_clips.is_empty() {
             return Err(Error::new(
                 StatusCode::BAD_REQUEST,
                 "invalid_dataset",
-                format!(
-                    "none of the requested val_clips matched any eligible image ({})",
-                    plan.unmatched_val_clips.join(", ")
-                ),
+                format!("requested val_clips had unmatched clip(s): {}", plan.unmatched_val_clips.join(", ")),
             )
-            .hint("check the clip names in val_clips or omit val_clips"));
+            .hint("check the clip names in val_clips or omit unmatched clips"));
         }
-        if !clips.test.is_empty() && plan.unmatched_test_clips.len() == clips.test.len() {
+        if !plan.unmatched_test_clips.is_empty() {
             return Err(Error::new(
                 StatusCode::BAD_REQUEST,
                 "invalid_dataset",
                 format!(
-                    "none of the requested test_clips matched any eligible image ({})",
+                    "requested test_clips had unmatched clip(s): {}",
                     plan.unmatched_test_clips.join(", ")
                 ),
             )
-            .hint("check the clip names in test_clips or omit test_clips"));
+            .hint("check the clip names in test_clips or omit unmatched clips"));
         }
         if plan.train.is_empty() {
             return Err(Error::new(

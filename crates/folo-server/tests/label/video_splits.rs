@@ -601,7 +601,20 @@ async fn meta_security_bounds_corrupt_header_skip_and_folder_tamper_verification
     );
     f.app.err(huge_req, 400, "invalid_body").await;
 
-    // 5. Verbatim whitespace filename matching + ambiguous basename rejection + positional matching.
+    // 4b. Per-image box cap (> MAX_BOXES = 1000) rejected during streaming parse.
+    let too_many_boxes = format!(
+        r#"[{{"file":"a.png","boxes":[{}]}}]"#,
+        vec![r#"{"class":0,"x1":1,"y1":1,"x2":5,"y2":5}"#; 1_001].join(",")
+    );
+    let box_cap_req = common::multipart(
+        &format!("{uri}/images"),
+        &[("meta", too_many_boxes.as_str())],
+        &[("image", "a.png", Some("image/png"), ok_png.as_slice())],
+    );
+    f.app.err(box_cap_req, 400, "invalid_body").await;
+
+    // 5. Verbatim whitespace filename matching + exact-before-basename resolution + ambiguous basename
+    //    rejection + positional matching.
     let ws_files = [(" frame.png", patterned_png(50)), ("frame.png", patterned_png(51))];
     let ws_meta = json!([
         { "file": " frame.png", "boxes": [], "provenance": { "clip": "ws_clip.mp4", "timestamp_ms": 1000 } }
@@ -611,6 +624,17 @@ async fn meta_security_bounds_corrupt_header_skip_and_folder_tamper_verification
     assert_eq!(ws_added.added.len(), 2);
     assert_eq!(ws_added.added[0].provenance.as_ref().unwrap().clip, "ws_clip.mp4");
     assert!(ws_added.added[1].provenance.is_none());
+
+    // Exact match `exact.png` must succeed even when `nested/exact.png` shares its basename!
+    let exact_nested_files = [("exact.png", patterned_png(56)), ("nested/exact.png", patterned_png(57))];
+    let exact_nested_meta = json!([
+        { "file": "exact.png", "boxes": [], "provenance": { "clip": "exact_clip.mp4", "timestamp_ms": 1000 } }
+    ]);
+    let exact_nested: LabelImagesAdded =
+        f.app.ok(upload_with_meta(&format!("{uri}/images"), &exact_nested_files, &exact_nested_meta)).await;
+    assert_eq!(exact_nested.added.len(), 2);
+    assert_eq!(exact_nested.added[0].provenance.as_ref().unwrap().clip, "exact_clip.mp4");
+    assert!(exact_nested.added[1].provenance.is_none());
 
     // Ambiguous basename across two subdirectories must fail with 400 invalid_body.
     let ambig_files = [("dir1/same.png", patterned_png(52)), ("dir2/same.png", patterned_png(53))];
@@ -690,26 +714,70 @@ async fn meta_security_bounds_corrupt_header_skip_and_folder_tamper_verification
         )
         .await;
 
-    // 8. Unmatched explicit test_clips / val_clips rejected on export (never silently empties split).
+    // 8. Partial and full unmatched explicit test_clips / val_clips rejected on export (never silently
+    //    routes intended holdout clip into train), AND tampered metadata-bearing upload with cached
+    //    sha256/dhash/luma fails strict export BEFORE deduplication can discard it!
     let unmatched_job: LabelJob =
         f.app.post("/api/label/jobs", json!({ "name": "typo-clip", "classes": ["cat"] })).await;
     let uuri = format!("/api/label/jobs/{}", unmatched_job.id);
+    let u_a = patterned_png(80);
+    let u_b = patterned_png(81);
+    let u_c = near_duplicate_png(80);
     let uadded: LabelImagesAdded = f
         .app
         .ok(upload_with_meta(
             &format!("{uuri}/images"),
-            &[("u1.png", patterned_png(80))],
-            &json!([{ "file": "u1.png", "boxes": [], "provenance": { "clip": "real.mp4", "timestamp_ms": 0 } }]),
+            &[("u1.png", u_a.clone()), ("u2.png", u_b.clone()), ("u3.png", u_c)],
+            &json!([
+                { "file": "u1.png", "boxes": [], "provenance": { "clip": "real_train.mp4", "timestamp_ms": 0, "split_hint": "train" } },
+                { "file": "u2.png", "boxes": [], "provenance": { "clip": "real_test.mp4", "timestamp_ms": 0, "split_hint": "test" } },
+                { "file": "u3.png", "boxes": [], "provenance": { "clip": "real_val.mp4", "timestamp_ms": 0, "split_hint": "val" } }
+            ]),
         ))
         .await;
-    f.put_img(&unmatched_job.id, &uadded.added[0].id, json!({ "reviewed": true })).await;
+    let uids: Vec<String> = uadded.added.iter().map(|i| i.id.clone()).collect();
+    f.review(&unmatched_job.id, json!({ "image_ids": uids, "reviewed": true })).await;
+
+    // Partial mismatch: one real clip + one misspelled clip in test_clips -> 400 invalid_dataset!
     f.app
         .err_post(
             &format!("{uuri}/dataset"),
             json!({
                 "reviewed_only": true,
                 "split_strategy": "temporal_blocks",
-                "test_clips": ["misspelled.mp4"]
+                "test_clips": ["real_test.mp4", "misspelled.mp4"]
+            }),
+            400,
+            "invalid_dataset",
+        )
+        .await;
+    // Partial mismatch in val_clips -> 400 invalid_dataset!
+    f.app
+        .err_post(
+            &format!("{uuri}/dataset"),
+            json!({
+                "reviewed_only": true,
+                "split_strategy": "temporal_blocks",
+                "val_clips": ["real_val.mp4", "misspelled_val.mp4"]
+            }),
+            400,
+            "invalid_dataset",
+        )
+        .await;
+
+    // Tamper u3.png on disk (metadata-bearing upload whose sha256, dHash AND .luma sidecar are all
+    // cached, AND which deduplication would discard as a near-duplicate of u1.png!).
+    // Strict export MUST still catch ContentChanged (400 invalid_dataset) rather than dropping it!
+    let u3_disk = home.join("label").join(&unmatched_job.id).join("images").join(&uadded.added[2].file);
+    assert!(u3_disk.is_file());
+    std::fs::write(&u3_disk, &u_a).unwrap();
+    f.app
+        .err_post(
+            &format!("{uuri}/dataset"),
+            json!({
+                "reviewed_only": true,
+                "split_strategy": "temporal_blocks",
+                "dedup_dhash_distance": 6
             }),
             400,
             "invalid_dataset",

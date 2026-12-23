@@ -1170,8 +1170,9 @@ exported more than once.
   remaining pool, explicit `val_clips` hold out named clips for checkpoint-selection `val`, else mixed
   `provenance.split_hint` (`train` / `val`) is honoured, else when two or more distinct clips exist whole clips are
   held out, else a single clip is split into an earlier `train` block and a contiguous tail `val` block ordered by
-  timestamp (warning when frames lack timestamps and `frame_index` and fall back to filename order). Exporting fails
-  with `400 invalid_dataset` if explicit `val_clips` or `test_clips` match no eligible image. `guard_gap_s`
+  timestamp (or by `frame_index` when all frames carry indices, warning when frames lack complete timestamps or
+  `frame_index` and fall back to filename order). Exporting fails
+  with `400 invalid_dataset` if any clip in `val_clips` or `test_clips` matches no eligible image. `guard_gap_s`
   (`0..=86400`, `temporal_blocks` only) excludes untimed frames in shared clips and excludes same-clip frames closer
   than `guard_gap_s` seconds across `train`, `val` and `test` (always protecting reserved untouched `test` frames
   first; for `train` vs `val`, trimming `train` first or trimming `val` with a warning when trimming `train` would
