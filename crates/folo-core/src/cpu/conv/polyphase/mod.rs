@@ -317,7 +317,7 @@ pub(crate) fn try_conv2d_act_cat_polyphase(
             };
             for (xv, &(off, img_stride, cx)) in xvs.iter().zip(&part_layouts) {
                 let xd = f32s(xv, OP)?;
-                let last_start = off.checked_add((n - 1).checked_mul(img_stride).unwrap_or(usize::MAX));
+                let last_start = (n - 1).checked_mul(img_stride).and_then(|s| off.checked_add(s));
                 let last_end = last_start.and_then(|s| s.checked_add(cx * hw));
                 if last_end.is_none_or(|e| e > xd.len()) {
                     return Ok((None, SmallVec::new(), 0u64));
