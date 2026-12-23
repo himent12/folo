@@ -128,6 +128,8 @@ impl Labeler {
         let write_manifest = req.split_strategy == LabelSplitStrategy::TemporalBlocks
             || req.reviewed_only
             || req.dedup_dhash_distance.is_some()
+            || plan.dedup_ran
+            || plan.had_video_provenance
             || !plan.summary.train_clips.is_empty()
             || !plan.summary.val_clips.is_empty()
             || !plan.summary.test_clips.is_empty()

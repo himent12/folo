@@ -51,6 +51,8 @@ pub(super) struct SplitPlan {
     pub summary: LabelSplitSummary,
     pub unmatched_val_clips: Vec<String>,
     pub unmatched_test_clips: Vec<String>,
+    pub dedup_ran: bool,
+    pub had_video_provenance: bool,
 }
 
 /// Validated explicit clip overrides from [`LabelDatasetRequest`].
@@ -141,6 +143,8 @@ pub(super) fn plan_dataset_split(
             test: Vec::new(),
             unmatched_val_clips: clips.val,
             unmatched_test_clips: clips.test,
+            dedup_ran: false,
+            had_video_provenance: false,
             summary: LabelSplitSummary {
                 strategy: req.split_strategy,
                 reviewed_only: req.reviewed_only,
@@ -165,6 +169,7 @@ pub(super) fn plan_dataset_split(
         });
     }
 
+    let had_video_provenance = eligible.iter().any(|c| c.provenance.is_some());
     let TemporalPartition { mut train, mut val, mut test, unmatched_val_clips, unmatched_test_clips } =
         match req.split_strategy {
             LabelSplitStrategy::Random => {
@@ -212,9 +217,8 @@ pub(super) fn plan_dataset_split(
     let mut excluded_near_duplicates = 0u64;
     let mut min_cross_split_dhash_distance = None;
     let (train_before_dedup, val_before_dedup, test_before_dedup) = (train.len(), val.len(), test.len());
-    let has_video_provenance =
-        train.iter().chain(val.iter()).chain(test.iter()).any(|c| c.provenance.is_some());
-    if req.dedup_dhash_distance.is_some() || has_video_provenance {
+    let dedup_ran = req.dedup_dhash_distance.is_some() || had_video_provenance;
+    if dedup_ran {
         let need_perceptual = req.dedup_dhash_distance.is_some();
         let use_local_luma = need_perceptual
             && req.dedup_local_luma.unwrap_or(req.split_strategy == LabelSplitStrategy::TemporalBlocks);
@@ -232,25 +236,33 @@ pub(super) fn plan_dataset_split(
         if need_perceptual {
             min_cross_split_dhash_distance = compute_min_cross_split_dhash(&train, &val, &test);
         }
-        let reason = match req.dedup_dhash_distance {
-            Some(max_dist) => format!("matched within dHash distance {max_dist}"),
-            None => "were exact byte duplicates".to_string(),
-        };
         if train_before_dedup > 0 && train.is_empty() && !test.is_empty() {
-            warnings.push(format!(
-                "All training images {reason} against the reserved untouched test set and were excluded to prevent leakage. Add independent training footage instead of repeating the held-out clip."
-            ));
+            let msg = match req.dedup_dhash_distance {
+                Some(max_dist) => format!(
+                    "All training images matched the reserved untouched test set within dHash distance {max_dist} and were excluded to prevent leakage. Add independent training footage instead of repeating the held-out clip."
+                ),
+                None => "All training images were exact byte duplicates of the reserved untouched test set and were excluded to prevent leakage. Add independent training footage instead of repeating the held-out clip.".into(),
+            };
+            warnings.push(msg);
         }
         if val_before_dedup > 0 && val.is_empty() && (!train.is_empty() || !test.is_empty()) {
             warned_val_empty = true;
-            warnings.push(format!(
-                "All held-out validation images {reason} against training or test images and were excluded to prevent leakage. Add a separate clip for held-out evaluation."
-            ));
+            let msg = match req.dedup_dhash_distance {
+                Some(max_dist) => format!(
+                    "All held-out validation images matched training or test images within dHash distance {max_dist} and were excluded to prevent leakage. Add a separate clip for held-out evaluation."
+                ),
+                None => "All held-out validation images were exact byte duplicates of training or test images and were excluded to prevent leakage. Add a separate clip for held-out evaluation.".into(),
+            };
+            warnings.push(msg);
         }
         if test_before_dedup > 0 && test.is_empty() && !train.is_empty() {
-            warnings.push(format!(
-                "All untouched test images were excluded during deduplication ({reason}). Add an independent clip for untouched test evaluation."
-            ));
+            let msg = match req.dedup_dhash_distance {
+                Some(max_dist) => format!(
+                    "All untouched test images were excluded during deduplication within dHash distance {max_dist}. Add an independent clip for untouched test evaluation."
+                ),
+                None => "All untouched test images were excluded as exact byte duplicates during deduplication. Add an independent clip for untouched test evaluation.".into(),
+            };
+            warnings.push(msg);
         }
     }
 
@@ -302,6 +314,8 @@ pub(super) fn plan_dataset_split(
         summary,
         unmatched_val_clips,
         unmatched_test_clips,
+        dedup_ran,
+        had_video_provenance,
     })
 }
 

@@ -906,4 +906,39 @@ async fn meta_security_bounds_corrupt_header_skip_and_folder_tamper_verification
         .await;
     assert_eq!(rand_no_dhash.excluded_near_duplicates, 1);
     assert_eq!(rand_no_dhash.train_images + rand_no_dhash.val_images, 2);
+
+    // Mixed plain + provenance exact duplicate exported with `random` and `dedup_dhash_distance`
+    // omitted MUST still write `active_learning_split.json` even when the sole provenance copy is
+    // the one deduplicated away (leaving all surviving clip lists empty).
+    let mix_job: LabelJob =
+        f.app.post("/api/label/jobs", json!({ "name": "mixed-random-manifest", "classes": ["cat"] })).await;
+    let muri = format!("/api/label/jobs/{}", mix_job.id);
+    let shared_mix = patterned_png(95);
+    let plain_req = common::multipart(
+        &format!("{muri}/images"),
+        &[],
+        &[("image", "plain.png", Some("image/png"), shared_mix.as_slice())],
+    );
+    let plain_added: LabelImagesAdded = f.app.ok(plain_req).await;
+    let prov_added: LabelImagesAdded = f
+        .app
+        .ok(upload_with_meta(
+            &format!("{muri}/images"),
+            &[("video_copy.png", shared_mix)],
+            &json!([{ "file": "video_copy.png", "boxes": [], "provenance": { "clip": "clip_x.mp4", "timestamp_ms": 0 } }]),
+        ))
+        .await;
+    f.put_img(&mix_job.id, &plain_added.added[0].id, json!({ "boxes": [] })).await;
+    f.put_img(&mix_job.id, &prov_added.added[0].id, json!({ "reviewed": true })).await;
+    let mix_ds: Dataset = f
+        .app
+        .created(
+            &format!("{muri}/dataset"),
+            json!({ "name": "mixed-rand", "val_fraction": 0.5, "seed": 0, "split_strategy": "random" }),
+        )
+        .await;
+    assert_eq!(mix_ds.splits.train + mix_ds.splits.val, 1);
+    assert!(Path::new(&mix_ds.path).join("active_learning_split.json").is_file());
+    let mix_summary = f.job(&mix_job.id).await.last_export.unwrap();
+    assert_eq!(mix_summary.excluded_near_duplicates, 1);
 }
