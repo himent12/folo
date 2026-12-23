@@ -68,7 +68,7 @@ images you may not share with them.
    detail note, priority score, split role, and original proposed box count vs current boxes). For unreviewed
    model-proposed frames (`source: "model"`), the primary approval action is labeled **Approve proposals** when boxes
    were proposed or **Confirm empty frame** when 0 boxes were proposed (marking `reviewed: true` with `boxes: []`),
-   while drawing missed boxes saves them as hand-edited and reviewed (`source: "manual"`). The To review and Reviewed filters and the count in the header show how far you are. A save or
+   while drawing missed boxes saves them as hand-edited and reviewed (`source: "manual"`). The To review (`?show=review` or `?show=unreviewed`) and Reviewed filters, clip (`?clip=`), selection reason (`?reason=`), and split (`?split=`) pickers, and the count in the header show how far you are. A save or
    a Looks right is made on the boxes you see: if another tab, the CLI or an agent changed them first, nothing is
    saved or marked, your edits stay, and the editor shows the new boxes to look at again. To ask the agent for
    a correction, describe the change in the editor, for example “Tighten the box around the handle.” If the
@@ -93,7 +93,9 @@ images you may not share with them.
    exclusions (`unreviewed`, `unlabeled`, `guard gap`, `near-duplicates`), minimum cross-split temporal gap and `dHash`
    distance, and server warnings. Export waits for a fresh successful preview matching the current settings and is
    disabled whenever `0` training images remain or when `reviewed_only` + `temporal_blocks` still has unreviewed
-   reserved untouched test frames. Against older servers without `label_video_splits`, Studio hides the unsupported
+   reserved untouched test frames. Switching a video job to **Random** requires explicit opt-in to retire any reserved
+   untouched test holdout (and when a server lacks `label_random_holdout_guard`, explicit opt-in is always required for
+   video jobs under **Random** so concurrent uploads cannot silently discard test reservations). Against older servers without `label_video_splits`, Studio hides the unsupported
    safeguard controls, exports classic random train/val splits on plain jobs, and blocks silent export of unreviewed
    model proposals.
 

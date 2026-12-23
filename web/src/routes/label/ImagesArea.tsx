@@ -24,7 +24,7 @@ import TileGrid, { dominantAspect, type Density } from '$lib/ui/TileGrid';
 import ToggleButton from '$lib/ui/ToggleButton';
 import Viewfinder from '$lib/ui/Viewfinder';
 import { DisplayMenu } from '../dataset/ToolbarControls';
-import { extraReasons, formatTimestampMs, hasVideoProvenance, ProvenanceBadge, reasonLabel, splitHintLabel, STANDARD_REASONS } from './Provenance';
+import { distinctClips, extraReasons, formatTimestampMs, hasVideoProvenance, ProvenanceBadge, reasonLabel, splitHintLabel, STANDARD_REASONS } from './Provenance';
 import UploadStatus, { type Uploads } from './UploadStatus';
 import { isEmptyModelProposal } from './words';
 
@@ -78,6 +78,8 @@ export default function ImagesArea(props: {
   jobId: string; classes: readonly string[]; images: readonly LabelImage[]; show: Show; uploads: Uploads;
   filter?: {
     classId: number | null;
+    clip?: string | null;
+    clips?: readonly string[];
     reason?: string | null;
     split?: Split | null;
     hasProvenance?: boolean;
@@ -86,6 +88,7 @@ export default function ImagesArea(props: {
     shown: readonly LabelImage[];
   };
   onclass?: (value: string | null) => void;
+  onclip?: (value: string | null) => void;
   onreason?: (value: string | null) => void;
   onsplit?: (value: string | null) => void;
   onclear?: () => void;
@@ -114,13 +117,17 @@ export default function ImagesArea(props: {
   });
   const shown = computed(() => props.filter?.shown ?? (props.show === 'all' ? props.images : props.images.filter((i) => inFilter(i, props.show))));
   const classId = () => props.filter?.classId ?? null;
+  const clipFilter = () => props.filter?.clip ?? null;
   const reasonFilter = () => props.filter?.reason ?? null;
   const splitFilter = () => props.filter?.split ?? null;
+  const clipsList = computed(() => props.filter?.clips ?? distinctClips(props.images));
   const showClassPicker = computed(() => !!props.onclass && hasImages.get() && props.classes.length > 0);
+  const showClipPicker = computed(() => hasProvenance.get() && !!props.onclip && hasImages.get() && clipsList.get().length > 0);
   const showReasonPicker = computed(() => hasProvenance.get() && !!props.onreason && hasImages.get());
   const showSplitPicker = computed(() => hasProvenance.get() && !!props.onsplit && hasImages.get());
-  const filterKey = () => `${props.show}:${classId() ?? 'all'}:${reasonFilter() ?? 'all'}:${splitFilter() ?? 'all'}`;
+  const filterKey = () => `${props.show}:${classId() ?? 'all'}:${clipFilter() ?? 'all'}:${reasonFilter() ?? 'all'}:${splitFilter() ?? 'all'}`;
   const classOptions = computed(() => [{ value: '', label: 'All classes' }, ...props.classes.map((label, i) => ({ value: String(i), label }))]);
+  const clipOptions = computed(() => [{ value: '', label: 'All clips' }, ...clipsList.get().map((c) => ({ value: c, label: c }))]);
   const reasonOptions = computed(() => {
     const custom = props.filter?.customReasons ?? extraReasons(props.images);
     return [
@@ -133,6 +140,12 @@ export default function ImagesArea(props: {
     <span class="class-pick">
       <Select label="Filter images by class" size="sm" options={classOptions.get()} value={String(classId() ?? '')}
         onchange={(value) => props.onclass?.(value || null)} />
+    </span>
+  ) : null;
+  const clipPicker = () => showClipPicker.get() ? (
+    <span class="prov-pick">
+      <Select label="Filter images by clip" size="sm" options={clipOptions.get()} value={clipFilter() ?? ''}
+        onchange={(value) => props.onclip?.(value || null)} />
     </span>
   ) : null;
   const reasonPicker = () => showReasonPicker.get() ? (
@@ -223,14 +236,15 @@ export default function ImagesArea(props: {
   };
 
   const emptyFiltered = () => {
-    const cls = classId(), rsn = reasonFilter(), spl = splitFilter();
-    if (cls === null && rsn === null && spl === null) return emptyFilterDescription(props.show, counts.get());
-    if (rsn === null && spl === null) {
+    const cls = classId(), clp = clipFilter(), rsn = reasonFilter(), spl = splitFilter();
+    if (cls === null && clp === null && rsn === null && spl === null) return emptyFilterDescription(props.show, counts.get());
+    if (clp === null && rsn === null && spl === null) {
       return props.show === 'all' ? `No images have a “${props.classes[cls!]}” box.`
         : `No images with a “${props.classes[cls!]}” box match this status.`;
     }
     const criteria = [
       cls !== null ? `class “${props.classes[cls]}”` : null,
+      clp !== null ? `clip “${clp}”` : null,
       rsn !== null ? `reason “${reasonLabel(rsn)}”` : null,
       spl !== null ? `split “${splitHintLabel(spl)}”` : null,
       props.show !== 'all' ? 'this status' : null,
@@ -244,7 +258,7 @@ export default function ImagesArea(props: {
         {compact.get() ? (
           <>
             <div class="filters" class:wrap={hasProvenance.get()}><span class="pick"><Select label="Filter images by status" size="sm" options={options.get().map((o) => ({ value: o.value, label: `${o.label} · ${o.meta}`, short: split.get() ? o.label : undefined }))} value={props.show} onchange={props.onshow} /></span>
-            {classPicker()}{reasonPicker()}{splitPicker()}</div>
+            {classPicker()}{clipPicker()}{reasonPicker()}{splitPicker()}</div>
             {split.get() ? <span class="summary">{count(shown.get().length, 'image')}</span> : null}
             {display()}
             {split.get() ? <Button size="sm" icon={ImagePlus} onclick={() => props.onadd('upload')}>Add images</Button>
@@ -253,7 +267,7 @@ export default function ImagesArea(props: {
         ) : (
           <>
             <Segmented label="Filter images by status" size="sm" options={options.get()} value={props.show} onchange={props.onshow} disabled={!hasImages.get()} />
-            {classPicker()}{reasonPicker()}{splitPicker()}
+            {classPicker()}{clipPicker()}{reasonPicker()}{splitPicker()}
             <span class="spacer"></span>
             {width.get() && width.get() < 910 ? display() : (
               <>

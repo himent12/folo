@@ -245,10 +245,31 @@ describe('LabelJob gallery provenance filters and tiles', () => {
     expect([...splitSel!.options].map((o) => o.textContent)).toEqual([
       'All splits', 'Train', 'Val', 'Untouched test',
     ]);
+    const clipSel = env.target.querySelector<HTMLSelectElement>('select[aria-label="Filter images by clip"]');
+    expect(clipSel).not.toBeNull();
+    expect([...clipSel!.options].map((o) => o.textContent)).toEqual([
+      'All clips', 'dashcam-01.mp4', 'dashcam-02.mp4', 'holdout-03.mp4',
+    ]);
 
     const statusAll = () => qa<HTMLButtonElement>('[aria-label="Filter images by status"] [role="radio"]', env.target)
       .find((b) => b.textContent?.startsWith('All'))?.textContent;
     expect(statusAll()).toBe('All4');
+
+    setSelect(clipSel!, 'dashcam-01.mp4');
+    expect(router.route.query.get('clip')).toBe('dashcam-01.mp4');
+    expect(statusAll()).toBe('All2');
+    setSelect(clipSel!, '');
+    expect(router.route.query.has('clip')).toBe(false);
+    expect(statusAll()).toBe('All4');
+
+    // ?show=unreviewed aliases ?show=review (labeled unreviewed frames only).
+    router.go(`/datasets/label/${fixture.job.id}?show=unreviewed`, { replace: true });
+    flushSync();
+    const reviewTab = qa<HTMLButtonElement>('[aria-label="Filter images by status"] [role="radio"]', env.target)
+      .find((b) => b.textContent?.startsWith('To review'))!;
+    expect(reviewTab.getAttribute('aria-checked')).toBe('true');
+    router.go(`/datasets/label/${fixture.job.id}`, { replace: true });
+    flushSync();
 
     setSelect(reasonSel!, 'uncertain');
     expect(router.route.query.get('reason')).toBe('uncertain');
@@ -581,12 +602,45 @@ describe('DatasetDialog leakage-safe options and live preview', () => {
     expect(createBtn().disabled).toBe(true);
     expect(q('dialog[open] footer .why').textContent).toMatch(/reserved untouched test frame/i);
 
-    // Switching to Random split clears the temporal holdout gate and re-enables Create.
+    // Switching to Random split STILL gates Create until the user explicitly confirms retiring the reserved test holdout.
     const randRadio = [...document.querySelectorAll<HTMLButtonElement>('dialog[open] [aria-label="Split strategy"] [role="radio"]')]
       .find((b) => b.textContent?.trim() === 'Random')!;
+    const tempRadio = [...document.querySelectorAll<HTMLButtonElement>('dialog[open] [aria-label="Split strategy"] [role="radio"]')]
+      .find((b) => b.textContent?.trim() === 'Temporal blocks')!;
     click(randRadio);
-    await until(() => previewSpy.mock.calls.some(([, r]) => r.split_strategy === 'random') && !createBtn().disabled, 'random unblocks create');
+    await until(() => previewSpy.mock.calls.some(([, r]) => r.split_strategy === 'random'), 'random preview requested');
+    expect(document.querySelector('[data-random-holdout-warning]')?.textContent).toMatch(/1 reserved untouched test frame/i);
+    expect(createBtn().disabled).toBe(true);
+    expect(q('dialog[open] footer .why').textContent).toMatch(/Confirm retiring the untouched test holdout/i);
     expect(createSpy).not.toHaveBeenCalled();
+
+    // Flipping the explicit retirement switch unlocks Create; switching back to Temporal blocks resets consent.
+    const retireSwitch = () => switchByLabel('Retire untouched test holdout and export with Random split')!;
+    click(retireSwitch());
+    await until(() => !createBtn().disabled, 'explicit holdout retirement unlocks create');
+    click(tempRadio);
+    click(randRadio);
+    await until(() => createBtn().disabled && !retireSwitch().checked, 'switching strategy resets holdout consent');
+    expect(createSpy).not.toHaveBeenCalled();
+
+    // A video job with 0 reserved test frames on a server lacking label_random_holdout_guard still requires opt-in for Random.
+    env.resetSubcase();
+    const noTestImages = fixture.images.filter((im) => im.provenance?.split_hint !== 'test');
+    vi.spyOn(hub.api, 'previewLabelDataset').mockResolvedValue({
+      strategy: 'random', reviewed_only: true, total_images: 3, eligible_images: 3,
+      train_images: 2, val_images: 1, test_images: 0,
+      excluded_unreviewed: 0, excluded_unlabeled: 0, excluded_guard_gap: 0, excluded_near_duplicates: 0,
+    });
+    env.open(DatasetDialog, { open: true, job: fixture.job, images: noTestImages, oncreated: noop });
+    await until(() => !createBtn().disabled, 'initial temporal preview');
+    const randRadio2 = [...document.querySelectorAll<HTMLButtonElement>('dialog[open] [aria-label="Split strategy"] [role="radio"]')]
+      .find((b) => b.textContent?.trim() === 'Random')!;
+    click(randRadio2);
+    await until(() => !!document.querySelector('[data-random-holdout-warning]'), 'server guard absence warns on random');
+    expect(document.querySelector('[data-random-holdout-warning]')?.textContent).toMatch(/label_random_holdout_guard/);
+    expect(createBtn().disabled).toBe(true);
+    click(switchByLabel('Retire untouched test holdout and export with Random split')!);
+    await until(() => !createBtn().disabled, 'opt-in unlocks random without server guard');
 
     // Informational override warning mentioning a clip named `reserved untouched test frames.mp4` must NOT false-trigger the holdout gate!
     env.resetSubcase();

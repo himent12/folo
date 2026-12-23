@@ -37,7 +37,7 @@ import { AgentChoice, Instructions } from './label/agentChoice';
 import { AddImagesDialog, DatasetDialog, JobDialog, labelUnavailable, Unsupported } from './label/Dialogs';
 import Editor from './label/Editor';
 import ImagesArea, { inFilter, type Show } from './label/ImagesArea';
-import { extraReasons, hasVideoProvenance, STANDARD_REASONS } from './label/Provenance';
+import { distinctClips, extraReasons, hasVideoProvenance, STANDARD_REASONS } from './label/Provenance';
 import { Uploads } from './label/UploadStatus';
 import { images as imagesText, jobStatus, toLabel } from './label/words';
 import { datasetPresence, datasetsFor, type DatasetPresence } from './overview/newDatasets';
@@ -59,7 +59,11 @@ function JobConfirm(props: {
 
 export default function LabelJob() {
   const id = computed(() => router.route.params.id ?? '');
-  const show = computed<Show>(() => { const s = router.route.query.get('show'); return s === 'pending' || s === 'review' || s === 'reviewed' || s === 'failed' ? s : 'all'; });
+  const show = computed<Show>(() => {
+    const s = router.route.query.get('show');
+    if (s === 'unreviewed') return 'review';
+    return s === 'pending' || s === 'review' || s === 'reviewed' || s === 'failed' ? s : 'all';
+  });
   const imageParam = computed(() => router.route.query.get('image'));
 
   const system = new Resource((s) => hub.api.system(s));
@@ -77,12 +81,18 @@ export default function LabelJob() {
 
   const { setQuery, isBacking } = useQueryPatch('label-job', () => id.peek(), (x) => `/datasets/label/${encodeURIComponent(x)}`, 'labeljob.from');
   const videoJob = computed(() => hasVideoProvenance(live.images));
+  const clips = computed(() => distinctClips(live.images));
   const customReasons = computed(() => extraReasons(live.images));
   const classId = computed(() => {
     const raw = router.route.query.get('class');
     if (!raw || !/^(0|[1-9]\d*)$/.test(raw)) return null;
     const index = Number(raw);
     return index < (job.get()?.classes.length ?? 0) ? index : null;
+  });
+  const clipFilter = computed(() => {
+    if (!videoJob.get()) return null;
+    const raw = router.route.query.get('clip')?.trim();
+    return raw && clips.get().includes(raw) ? raw : null;
   });
   const reason = computed(() => {
     if (!videoJob.get()) return null;
@@ -97,10 +107,11 @@ export default function LabelJob() {
     return raw === 'train' || raw === 'val' || raw === 'test' ? raw : null;
   });
   const matching = computed(() => {
-    const cls = classId.get(), rsn = reason.get(), spl = splitFilter.get();
-    if (cls === null && rsn === null && spl === null) return live.images;
+    const cls = classId.get(), clp = clipFilter.get(), rsn = reason.get(), spl = splitFilter.get();
+    if (cls === null && clp === null && rsn === null && spl === null) return live.images;
     return live.images.filter((i) =>
       (cls === null || i.boxes.some((b) => b.class === cls))
+      && (clp === null || i.provenance?.clip?.trim() === clp)
       && (rsn === null || (i.provenance?.reasons?.some((r) => r.trim() === rsn) ?? false))
       && (spl === null || i.provenance?.split_hint === spl),
     );
@@ -299,6 +310,8 @@ export default function LabelJob() {
                   jobId={j().id} classes={j().classes} images={matching.get()} show={show.get()} uploads={uploads}
                   filter={{
                     classId: classId.get(),
+                    clip: clipFilter.get(),
+                    clips: clips.get(),
                     reason: reason.get(),
                     split: splitFilter.get(),
                     hasProvenance: videoJob.get(),
@@ -307,9 +320,10 @@ export default function LabelJob() {
                     shown: shown.get(),
                   }}
                   onclass={(value) => setQuery({ class: value })}
+                  onclip={(value) => setQuery({ clip: value })}
                   onreason={(value) => setQuery({ reason: value })}
                   onsplit={(value) => setQuery({ split: value })}
-                  onclear={() => setQuery({ class: null, reason: null, split: null, show: null })}
+                  onclear={() => setQuery({ class: null, clip: null, reason: null, split: null, show: null })}
                   onshow={(s) => setQuery({ show: s === 'all' ? null : s })}
                   onopen={(imageId) => setQuery({ image: imageId }, !imageParam.peek())}
                   onbrowse={() => fileInput?.click()} onadd={openAdd}
@@ -333,7 +347,7 @@ export default function LabelJob() {
 
           <Editor live={live} job={j()} images={shown.get()} imageId={imageParam.get()} choice={choice} onnavigate={(to) => setQuery({ image: to })} />
           <AddImagesDialog bind:open={addOpen} bind:tab={addTab} uploads={uploads} onbrowse={() => fileInput?.click()} />
-          <DatasetDialog bind:open={datasetOpen} job={j()} images={live.images} oncreated={created} />
+          <DatasetDialog bind:open={datasetOpen} job={j()} images={live.images} system={system.data} oncreated={created} />
           <JobDialog bind:open={editOpen} job={j()} hasBoxes={live.images.some((i) => i.boxes.length > 0)} onsave={(change) => saveJob(j().id, change)} />
 
           <JobConfirm open={stopOpen} busy={stopBusy.get()} status={stopStatus} title={`Stop labeling ${j().name}?`} description="The agent's calls in flight end, and the images they held keep the labels they had. What it has labeled so far stays." cancelLabel="Keep labeling" confirmLabel="Stop" icon={Square} onConfirm={stop} />

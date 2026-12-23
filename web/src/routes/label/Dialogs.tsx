@@ -132,7 +132,7 @@ export function AddImagesDialog(props: { open?: boolean; tab?: 'upload' | 'folde
 }
 
 // ---------- DatasetDialog ----------
-export interface DatasetDialogProps { open?: boolean; job: LabelJob; images?: readonly LabelImage[]; oncreated: (ds: Dataset) => void }
+export interface DatasetDialogProps { open?: boolean; job: LabelJob; images?: readonly LabelImage[]; system?: SystemInfo; oncreated: (ds: Dataset) => void }
 const VAL_SHARES = [{ value: '0.1', label: '10%' }, { value: '0.2', label: '20%' }, { value: '0.3', label: '30%' }] as const;
 const SPLIT_STRATEGIES: { value: LabelSplitStrategy; label: string }[] = [
   { value: 'random', label: 'Random' },
@@ -261,6 +261,7 @@ export function DatasetDialog(props: DatasetDialogProps) {
   const name = signal(''), val = signal<'0.1' | '0.2' | '0.3'>('0.2');
   const reviewedOnly = signal(false), strategy = signal<LabelSplitStrategy>('random');
   const guardGap = signal<number | null>(15), dedupDist = signal<number | null>(6), localLuma = signal(true);
+  const allowRandomDiscardHoldout = signal(false);
   const guardBadInput = signal(false), dedupBadInput = signal(false);
   const valClips = signal<string[]>([]), testClips = signal<string[]>([]);
   const busy = signal(false), touched = signal(false), taken = signal<ReadonlySet<string>>(new Set());
@@ -278,6 +279,9 @@ export function DatasetDialog(props: DatasetDialogProps) {
   const hasVideo = computed(() => hasVideoProvenance(props.images ?? []));
   const hasModel = computed(() => hasModelProposals(props.images ?? []));
   const isVideoOrModel = computed(() => hasVideo.get() || hasModel.get());
+  const reservedTestCount = computed(() =>
+    (props.images ?? []).reduce((n, i) => n + (i.provenance?.split_hint === 'test' ? 1 : 0), 0),
+  );
   const clips = computed(() => distinctClips(props.images ?? []));
   const activeValClips = computed(() => {
     const avail = new Set(clips.get());
@@ -293,6 +297,16 @@ export function DatasetDialog(props: DatasetDialogProps) {
       .join('|'),
   );
   const legacyServer = computed(() => hub.lacks('label_video_splits') || previewUnsupported.get());
+  const hasRandomHoldoutGuard = computed(() =>
+    (props.system ? hasFeature(props.system, 'label_random_holdout_guard') : false)
+    || (hub.features?.includes('label_random_holdout_guard') ?? false),
+  );
+  const randomDiscardsHoldout = computed(() =>
+    !legacyServer.get()
+    && strategy.get() === 'random'
+    && (reservedTestCount.get() > 0 || (hasVideo.get() && !hasRandomHoldoutGuard.get())),
+  );
+  const blockedByRandomHoldout = computed(() => randomDiscardsHoldout.get() && !allowRandomDiscardHoldout.get());
   const jobId = computed(() => props.job.id);
 
   const stopPreview = () => {
@@ -325,6 +339,7 @@ export function DatasetDialog(props: DatasetDialogProps) {
       reviewedOnly.set(video || model);
       strategy.set(video ? 'temporal_blocks' : 'random');
       guardGap.set(15); dedupDist.set(6); localLuma.set(true);
+      allowRandomDiscardHoldout.set(false);
       guardBadInput.set(false); dedupBadInput.set(false);
       valClips.set([]); testClips.set([]);
       lastNumericKey = '15|6';
@@ -488,7 +503,11 @@ export function DatasetDialog(props: DatasetDialogProps) {
   };
   const strategyBinding = {
     get: () => strategy.get(),
-    set: (v: LabelSplitStrategy) => { userEditedStrategy = true; strategy.set(v); },
+    set: (v: LabelSplitStrategy) => {
+      userEditedStrategy = true;
+      strategy.set(v);
+      if (v !== 'random') allowRandomDiscardHoldout.set(false);
+    },
   };
 
   const toggleValClip = (clip: string) => {
@@ -517,6 +536,7 @@ export function DatasetDialog(props: DatasetDialogProps) {
   });
   const splitBlockReason = computed(() => {
     if (legacyServer.get()) return legacySafeguardReason.get();
+    if (blockedByRandomHoldout.get()) return 'Confirm retiring the untouched test holdout or switch back to Temporal blocks.';
     if (previewError.get()) return 'Split preview failed — retry before creating.';
     if (previewBusy.get() || previewKey.get() !== currentPreviewKey.get()) return 'Checking split preview…';
     const s = preview.get();
@@ -543,7 +563,7 @@ export function DatasetDialog(props: DatasetDialogProps) {
 
   async function submit(e: SubmitEvent) {
     e.preventDefault();
-    if (busy.peek() || paramError.peek()) return;
+    if (busy.peek() || paramError.peek() || blockedByRandomHoldout.peek()) return;
     if (legacyServer.peek() && legacySafeguardReason.peek()) return;
     if (!legacyServer.peek() && previewError.peek()) return;
     if (!legacyServer.peek() && previewKey.peek() === currentPreviewKey.peek() && splitBlockReason.peek()) return;
@@ -671,6 +691,27 @@ export function DatasetDialog(props: DatasetDialogProps) {
                 </div>
               </div>
             ) : null}
+          </div>
+        ) : null}
+
+        {randomDiscardsHoldout.get() ? (
+          <div class="random-holdout" role="alert" data-random-holdout-warning>
+            <div class="random-holdout-head">
+              <TriangleAlert size={15} class="warn-ico" aria-hidden="true" />
+              <div>
+                <p class="random-holdout-title">Random split discards the untouched test holdout</p>
+                <p class="random-holdout-text">
+                  {reservedTestCount.get() > 0
+                    ? `This job has ${count(reservedTestCount.get(), 'reserved untouched test frame')}. Random export ignores clip boundaries and test reservations, allowing reserved test frames to enter training with 0 test frames held out.`
+                    : 'This server does not advertise atomic random holdout protection (label_random_holdout_guard). Random export ignores clip boundaries and any concurrently uploaded test reservations, so explicit opt-in is required.'}
+                </p>
+              </div>
+            </div>
+            <Switch
+              id={`${uid}-retire-holdout`}
+              label="Retire untouched test holdout and export with Random split"
+              bind:checked={allowRandomDiscardHoldout}
+            />
           </div>
         ) : null}
 
@@ -868,5 +909,9 @@ css`
   .preview-warnings { display: grid; gap: var(--space-1); padding-top: var(--space-2); border-top: 1px solid var(--line-subtle); }
   .preview-warnings li { display: flex; align-items: flex-start; gap: var(--space-2); font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-primary); }
   .warn-ico { color: var(--warning-text); flex-shrink: 0; margin-top: 1px; }
+  .random-holdout { display: grid; gap: var(--space-2); padding: var(--space-3); border: 1px solid var(--danger-solid); border-radius: var(--radius-md); background: color-mix(in srgb, var(--danger-solid) 8%, var(--bg-inset)); }
+  .random-holdout-head { display: flex; align-items: flex-start; gap: var(--space-2); }
+  .random-holdout-title { font-size: var(--type-sm-size); font-weight: var(--weight-semibold); color: var(--text-primary); }
+  .random-holdout-text { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); margin-top: 2px; }
   @media (max-width: 767px) { .why { flex-basis: 100%; } .two-col { grid-template-columns: minmax(0, 1fr); } }
 `;
