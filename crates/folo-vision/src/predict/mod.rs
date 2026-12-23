@@ -390,6 +390,11 @@ impl Predictor {
         self.multi_label = multi_label;
     }
 
+    /// Optional pre-NMS candidate cap (`None` uses [`NmsConfig::default`]'s `max_candidates`).
+    pub fn max_nms(&self) -> Option<usize> {
+        self.max_nms
+    }
+
     /// Cap pre-NMS candidate count (`None` uses [`NmsConfig::default`]'s `max_nms`).
     pub fn set_max_nms(&mut self, max_nms: Option<usize>) {
         self.max_nms = max_nms;

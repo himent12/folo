@@ -339,10 +339,10 @@ impl ResolvedInference {
     /// images per forward pass.
     ///
     /// Note: [`ValConfig`] does not encode letterbox shape (`self.rect`) or single-pass RGB edge refinement
-    /// (`self.refine_edges`). Callers validating a resolved preset should dispatch to
-    /// [`crate::val::validate_refined_edges_detector`] when `self.refine_edges` is `true`,
-    /// [`crate::val::validate_rect_detector`] when `self.rect` is `true`, or
-    /// [`crate::val::validate_detector`] otherwise.
+    /// (`self.refine_edges`). Callers validating a resolved preset should check `self.rect` first and
+    /// dispatch to [`crate::val::validate_rect_detector`] passing `self.refine_edges` when `self.rect` is
+    /// `true`, otherwise [`crate::val::validate_refined_edges_detector`] when `self.refine_edges` is `true`,
+    /// or [`crate::val::validate_detector`] for plain square validation.
     pub fn val_config(&self, batch: usize) -> ValConfig {
         ValConfig {
             nms: self.nms_config(),

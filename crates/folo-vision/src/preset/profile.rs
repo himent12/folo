@@ -525,6 +525,7 @@ struct PredictorStateGuard<'a> {
     saved_inc: bool,
     saved_multi_label: bool,
     saved_refine_edges: bool,
+    saved_max_nms: Option<usize>,
     saved_detailed_timing: bool,
     saved_head: crate::model::HeadMode,
 }
@@ -536,6 +537,7 @@ impl<'a> PredictorStateGuard<'a> {
         let saved_inc = predictor.conf_inclusive();
         let saved_multi_label = predictor.multi_label();
         let saved_refine_edges = predictor.refine_edges();
+        let saved_max_nms = predictor.max_nms();
         let saved_detailed_timing = predictor.detailed_timing();
         let saved_head = predictor.detector().head_mode();
         Self {
@@ -545,6 +547,7 @@ impl<'a> PredictorStateGuard<'a> {
             saved_inc,
             saved_multi_label,
             saved_refine_edges,
+            saved_max_nms,
             saved_detailed_timing,
             saved_head,
         }
@@ -561,6 +564,7 @@ impl Drop for PredictorStateGuard<'_> {
         self.predictor.set_conf_inclusive(self.saved_inc);
         self.predictor.set_multi_label(self.saved_multi_label);
         let _ = self.predictor.set_refine_edges(self.saved_refine_edges);
+        self.predictor.set_max_nms(self.saved_max_nms);
         self.predictor.set_detailed_timing(self.saved_detailed_timing);
     }
 }
@@ -625,6 +629,7 @@ pub fn profile_predictor(
         let predictor = &mut *guard.predictor;
         predictor.set_per_class_conf(None)?;
         predictor.set_conf_inclusive(false);
+        predictor.set_max_nms(None);
         predictor.set_detailed_timing(false);
 
         // Map each preset slot to its canonical execution slot so presets resolving to identical

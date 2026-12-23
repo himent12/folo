@@ -363,10 +363,11 @@ fn profile_predictor_runs_end_to_end_and_restores_predictor_state() {
         (&initial_cfg, Some(&pcc), true, true, true)
     );
 
-    // Successful run with `head` override, `per_class_conf`, `refine_edges`, and `detailed_timing = true` restores every field.
+    // Successful run with `head` override, `per_class_conf`, `refine_edges`, `max_nms`, and `detailed_timing = true` restores every field.
     pred_v2.set_per_class_conf(Some(pcc.clone())).unwrap();
     pred_v2.set_detailed_timing(true);
     pred_v2.set_refine_edges(true).unwrap();
+    pred_v2.set_max_nms(Some(100));
     let o2o_cfg = pred_v2.config().clone();
     let head_ov_report = profile_predictor(
         &mut pred_v2,
@@ -386,9 +387,10 @@ fn profile_predictor_runs_end_to_end_and_restores_predictor_state() {
             pred_v2.detector().head_mode(),
             pred_v2.per_class_conf(),
             pred_v2.refine_edges(),
+            pred_v2.max_nms(),
             pred_v2.detailed_timing()
         ),
-        (&o2o_cfg, HeadMode::O2o, Some(&pcc), true, true)
+        (&o2o_cfg, HeadMode::O2o, Some(&pcc), true, Some(100), true)
     );
 
     // `profile_detector` honors explicit `overrides.imgsz` even if checkpoint metadata has non-multiple-of-32 `imgsz = 650`.
