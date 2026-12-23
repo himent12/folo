@@ -96,7 +96,7 @@ images you may not share with them.
    reserved untouched test frames. Switching a video job to **Random** requires explicit opt-in to retire clip
    boundaries and any reserved untouched test holdout. Against older servers without `label_video_splits`, Studio hides the unsupported
    safeguard controls, exports classic random train/val splits on plain jobs, and blocks silent export of unreviewed
-   model proposals or reserved untouched test frames.
+   model proposals or video jobs (including reserved untouched test frames).
 
 When two people edit a job, Studio and Desktop send the previous values of the fields they change.
 On servers with `label_job_expect`, a rename can save alongside an instruction edit. If both people

@@ -662,11 +662,17 @@ describe('DatasetDialog leakage-safe options and live preview', () => {
     await until(() => loadingPreviewSpy.mock.calls.length === 1 && !createBtn().disabled, 'loaded video defaults');
     expect(loadingPreviewSpy.mock.calls[0]?.[1]).toMatchObject({ reviewed_only: true, split_strategy: 'temporal_blocks' });
 
-    // Legacy 404/501 preview fallback still blocks export when a reviewed reserved test frame is known.
+    // Legacy 404/501 preview fallback still blocks export when a reviewed reserved test frame or video provenance is known.
     env.resetSubcase();
     vi.spyOn(hub.api, 'previewLabelDataset').mockRejectedValue(new ApiError(404, 'not_found', 'legacy'));
     env.open(DatasetDialog, { open: true, job: fixture.job, images: fixture.images, oncreated: noop });
     await until(() => q('dialog[open] footer .why').textContent?.includes('reserved untouched test frames'), 'legacy reserved test block');
+    expect(createBtn().disabled).toBe(true);
+
+    env.resetSubcase();
+    vi.spyOn(hub.api, 'previewLabelDataset').mockRejectedValue(new ApiError(404, 'not_found', 'legacy'));
+    env.open(DatasetDialog, { open: true, job: fixture.job, images: noTestImages, oncreated: noop });
+    await until(() => q('dialog[open] footer .why').textContent?.includes('cannot enforce temporal splits for video jobs'), 'legacy video job block');
     expect(createBtn().disabled).toBe(true);
 
     // Informational override warning mentioning a clip named `reserved untouched test frames.mp4` must NOT false-trigger the holdout gate!

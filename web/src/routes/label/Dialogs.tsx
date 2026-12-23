@@ -543,6 +543,9 @@ export function DatasetDialog(props: DatasetDialogProps) {
     if (reservedTestCount.get() > 0) {
       return 'This server cannot preserve reserved untouched test frames without temporal splits. Upgrade the server or remove reserved test frames before exporting.';
     }
+    if (hasVideo.get()) {
+      return 'This server cannot enforce temporal splits for video jobs. Upgrade the server before exporting video frames.';
+    }
     return null;
   });
   const splitBlockReason = computed(() => {
