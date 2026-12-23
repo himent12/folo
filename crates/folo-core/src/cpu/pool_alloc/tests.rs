@@ -364,3 +364,40 @@ fn batched_credit_tls_zero_global_rmw_hot_path_and_mt_stress() {
     poison_uninit(false);
     clear_buffer_cache();
 }
+
+#[test]
+fn idle_tls_credit_is_reclaimed_when_tls_global_cap_is_exhausted() {
+    // Limit = 4 MiB => `tls_global_cap = 2 MiB`, `per_thread_cap = 2 MiB`, `batch_chunk = 512 KiB`.
+    // Four idle slots reserve the full `2 MiB` `tls_global_cap` then empty their buffers.
+    const LIMIT: usize = 4 * CREDIT_CHUNK;
+    static RECLAIM_CACHE: Cache = Cache::new(LIMIT);
+    let idle_slots: Vec<_> = (0..4)
+        .map(|_| {
+            let s = RECLAIM_CACHE.register_slot();
+            RECLAIM_CACHE.recycle_with_slot(Some(&s), vec![0.0; N]);
+            let _ = RECLAIM_CACHE.take_with_slot(Some(&s), N).expect("own TLS hit");
+            s
+        })
+        .collect();
+    assert_eq!(RECLAIM_CACHE.tls_bytes(), 0);
+    assert_eq!(RECLAIM_CACHE.tls_credit.load(Ordering::Acquire), LIMIT / 2);
+
+    // A new thread's slot must reclaim idle credit and keep its recycled buffer in TLS (not spill to pool).
+    let fresh = RECLAIM_CACHE.register_slot();
+    RECLAIM_CACHE.recycle_with_slot(Some(&fresh), vec![0.0; N]);
+    assert_eq!(fresh.live_bytes.load(Ordering::Acquire), N * 4);
+    assert_eq!(RECLAIM_CACHE.tls_bytes(), N * 4);
+    assert_eq!(RECLAIM_CACHE.pool_bytes.load(Ordering::Acquire), 0);
+    assert!(RECLAIM_CACHE.take_with_slot(Some(&fresh), N).is_some());
+
+    drop(fresh);
+    drop(idle_slots);
+    assert_eq!(
+        (
+            RECLAIM_CACHE.bytes(),
+            RECLAIM_CACHE.tls_credit.load(Ordering::Acquire),
+            RECLAIM_CACHE.total_credit.load(Ordering::Acquire),
+        ),
+        (0, 0, 0)
+    );
+}

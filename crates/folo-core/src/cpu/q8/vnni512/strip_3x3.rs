@@ -5,13 +5,11 @@
 use std::arch::x86_64::*;
 
 use super::super::fused_3x3::{BatchRowArgs, walk_3x3_taps};
-use super::super::fused_epi::{
-    AlignedTile, GroupEpi, Scratch256, apply_epi_256_raw, dispatch_epi8, store_tile_4x3,
-};
+use super::super::fused_epi::{AlignedTile, GroupEpi, Scratch256, dispatch_epi8, store_tile_4x3};
 use super::super::kernel::{MR, NR};
 use super::{
-    AlignedTile512, NR512, Scratch512, emit_contig_512, emit_contig_512_pair, load_and_dp_8x3_512,
-    load_and_dp_512, sweep_zmm_cols,
+    AlignedTile512, NR512, Scratch512, emit_contig_512, emit_contig_512_pair, emit_pair_8,
+    load_and_dp_8x3_512, load_and_dp_512, sweep_zmm_cols,
 };
 
 #[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vl,avx512vnni")]
@@ -202,26 +200,12 @@ unsafe fn compute_3x3_row<const IS_S2: bool, const SILU: bool, const HAS_RES: bo
                                 $col,
                                 (&mut sc24.acc, &mut acc24_1),
                             );
-                            ge0.emit_contig::<SILU, HAS_RES, OUT_U8, 1, false>(
-                                std::ptr::null(),
+                            emit_pair_8::<SILU, HAS_RES, OUT_U8>(
+                                (&ge0, &ge1),
                                 &mut sc24,
+                                &acc24_1,
                                 row_off + $col,
                                 $len,
-                            );
-                            let acc1_ptr = acc24_1.0.as_ptr() as *const i32;
-                            ge1.emit_contig_w::<HAS_RES, OUT_U8, NR>(
-                                (&mut sc24.qw, &mut sc24.fv),
-                                row_off + $col,
-                                $len,
-                                8,
-                                |rp, q_dst, f_dst, f_stride| {
-                                    apply_epi_256_raw::<SILU, HAS_RES, OUT_U8, 1, false, true>(
-                                        acc1_ptr,
-                                        std::ptr::null(),
-                                        &ge1,
-                                        (rp, q_dst, f_dst, f_stride),
-                                    );
-                                },
                             );
                         }};
                     }

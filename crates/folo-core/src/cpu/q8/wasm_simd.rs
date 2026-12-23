@@ -548,8 +548,8 @@ unsafe fn emit_regs_wasm<
                 let q = [0, 1, 2, 3].map(|r| quant_lane_wasm(y[r], v_inv[r], lo, hi, v_zero[r]));
                 v128_store(q_dst.add(col) as *mut v128, pack_c4_wasm(q));
             } else {
-                for r in 0..4 {
-                    v128_store(f_dst.add(r * f_stride + col) as *mut v128, y[r]);
+                for (r, &v) in y.iter().enumerate() {
+                    v128_store(f_dst.add(r * f_stride + col) as *mut v128, v);
                 }
             }
         }
@@ -649,8 +649,7 @@ pub(super) unsafe fn run_conv_wasm(a: &WasmConvArgs<'_>) {
                                                     f32x4_convert_i32x4(i32x4_sub(acc[r][k], vc)),
                                                     vs,
                                                 );
-                                                tf[r][k] =
-                                                    if pi == 0 { prod } else { f32x4_add(prod, tf[r][k]) };
+                                                tf[r][k] = f32x4_add(prod, tf[r][k]);
                                             }
                                         }
                                     }

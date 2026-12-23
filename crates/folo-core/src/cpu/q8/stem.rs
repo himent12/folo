@@ -477,13 +477,13 @@ pub fn stem_spd12_u8(x_rgb0: &[u32], n: usize, h: usize, w: usize, cv: &QConv, o
         let (mut acc, mut qw, mut fv) = ([[0; NR]; MR], [0u32; NR], [[0f32; NR]; MR]);
         let (s0, rest) = strip.split_at_mut(strip_w);
         let (s1, s2) = rest.split_at_mut(strip_w);
-        let row_ptrs = [s0.as_ptr(), s1.as_ptr(), s2.as_ptr()];
         for row_idx in r0..r1 {
             let (img, oy) = (row_idx / oh, row_idx % oh);
             let src = &x_rgb0[img * hw..(img + 1) * hw];
             let (r_even, r_odd) =
                 (&src[(2 * oy) * w..(2 * oy + 1) * w], &src[(2 * oy + 1) * w..(2 * oy + 2) * w]);
             pack_rgb0_to_spd12_row(r_even, r_odd, &mut s0[..ow], &mut s1[..ow], &mut s2[..ow], ow);
+            let row_ptrs = [s0.as_ptr(), s1.as_ptr(), s2.as_ptr()];
             #[cfg(target_arch = "x86_64")]
             if let Some(isa) = fused_isa {
                 let args = super::fused::StemRowArgs {

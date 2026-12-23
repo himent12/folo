@@ -498,7 +498,7 @@ impl Cache {
     fn tls_bytes(&self) -> usize {
         let mut sum = 0usize;
         for entry in self.live_slots() {
-            sum += entry.live_bytes.load(Ordering::Acquire);
+            sum = sum.saturating_add(entry.live_bytes.load(Ordering::Acquire));
         }
         sum.min(self.tls_credit.load(Ordering::Acquire))
     }
@@ -506,7 +506,7 @@ impl Cache {
     fn bytes(&self) -> usize {
         let mut tls = 0usize;
         for entry in self.live_slots() {
-            tls += entry.live_bytes.load(Ordering::Acquire);
+            tls = tls.saturating_add(entry.live_bytes.load(Ordering::Acquire));
         }
         let total = self.pool_bytes.load(Ordering::Acquire).saturating_add(tls);
         total.min(self.total_credit.load(Ordering::Acquire))
@@ -598,7 +598,7 @@ impl Cache {
             return;
         }
         let (mut spill, mut stale) = (Vec::new(), Vec::new());
-        let (leftover, expected_epoch) = if let Some(entry) = entry {
+        let (mut leftover, mut expected_epoch) = if let Some(entry) = entry {
             let mut s = lock(&entry.slot);
             let cur_epoch = self.epoch.load(Ordering::Acquire);
             s.sync_epoch(cur_epoch, &mut stale, &entry.live_bytes);
@@ -612,6 +612,39 @@ impl Cache {
             (Some(v), self.epoch.load(Ordering::Acquire))
         };
         drop(stale);
+        if let (Some(entry), Some(buf)) = (entry, leftover.take()) {
+            let bytes = buf.len() * 4;
+            let limit = self.limit.load(Ordering::Acquire);
+            let per_thread_cap = TLS_MAX_BYTES.min(limit / 2);
+            if bytes <= TLS_MAX_BUF_BYTES
+                && bytes <= per_thread_cap
+                && self.tls_credit.load(Ordering::Acquire) > 0
+            {
+                // Reclaim idle reservations from other threads outside our own slot lock, then retry once.
+                self.reclaim_idle_credit();
+                let (mut retry_spill, mut retry_stale) = (Vec::new(), Vec::new());
+                let (retry_leftover, retry_epoch) = {
+                    let mut s = lock(&entry.slot);
+                    let cur_epoch = self.epoch.load(Ordering::Acquire);
+                    s.sync_epoch(cur_epoch, &mut retry_stale, &entry.live_bytes);
+                    let cur_limit = self.limit.load(Ordering::Acquire);
+                    if cur_limit == 0 {
+                        (None, cur_epoch)
+                    } else {
+                        (s.put(buf, cur_limit, &mut retry_spill, &entry.live_bytes), cur_epoch)
+                    }
+                };
+                drop(retry_stale);
+                if retry_epoch != expected_epoch {
+                    drop(std::mem::take(&mut spill));
+                    expected_epoch = retry_epoch;
+                }
+                spill.extend(retry_spill);
+                leftover = retry_leftover;
+            } else {
+                leftover = Some(buf);
+            }
+        }
         spill.extend(leftover);
         if !spill.is_empty() {
             self.put_global(spill, expected_epoch);
@@ -643,7 +676,8 @@ pub fn set_buffer_cache_limit(bytes: usize) {
 pub fn clear_buffer_cache() {
     CACHE.clear();
 }
-/// Bytes currently held by the cache.
+/// Bytes currently held by the cache: exact when quiescent, and an upper-bounded concurrent estimate
+/// when buffers migrate between per-thread magazines mid-read.
 pub fn buffer_cache_bytes() -> usize {
     CACHE.bytes()
 }
