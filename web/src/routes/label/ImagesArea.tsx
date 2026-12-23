@@ -125,7 +125,7 @@ export default function ImagesArea(props: {
   const showClipPicker = computed(() => hasProvenance.get() && !!props.onclip && hasImages.get() && clipsList.get().length > 0);
   const showReasonPicker = computed(() => hasProvenance.get() && !!props.onreason && hasImages.get());
   const showSplitPicker = computed(() => hasProvenance.get() && !!props.onsplit && hasImages.get());
-  const filterKey = () => `${props.show}:${classId() ?? 'all'}:${clipFilter() ?? 'all'}:${reasonFilter() ?? 'all'}:${splitFilter() ?? 'all'}`;
+  const filterKey = () => JSON.stringify([props.show, classId(), clipFilter(), reasonFilter(), splitFilter()]);
   const classOptions = computed(() => [{ value: '', label: 'All classes' }, ...props.classes.map((label, i) => ({ value: String(i), label }))]);
   const clipOptions = computed(() => [{ value: '', label: 'All clips' }, ...clipsList.get().map((c) => ({ value: c, label: c }))]);
   const reasonOptions = computed(() => {

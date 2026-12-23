@@ -93,11 +93,10 @@ images you may not share with them.
    exclusions (`unreviewed`, `unlabeled`, `guard gap`, `near-duplicates`), minimum cross-split temporal gap and `dHash`
    distance, and server warnings. Export waits for a fresh successful preview matching the current settings and is
    disabled whenever `0` training images remain or when `reviewed_only` + `temporal_blocks` still has unreviewed
-   reserved untouched test frames. Switching a video job to **Random** requires explicit opt-in to retire any reserved
-   untouched test holdout (and when a server lacks `label_random_holdout_guard`, explicit opt-in is always required for
-   video jobs under **Random** so concurrent uploads cannot silently discard test reservations). Against older servers without `label_video_splits`, Studio hides the unsupported
+   reserved untouched test frames. Switching a video job to **Random** requires explicit opt-in to retire clip
+   boundaries and any reserved untouched test holdout. Against older servers without `label_video_splits`, Studio hides the unsupported
    safeguard controls, exports classic random train/val splits on plain jobs, and blocks silent export of unreviewed
-   model proposals.
+   model proposals or reserved untouched test frames.
 
 When two people edit a job, Studio and Desktop send the previous values of the fields they change.
 On servers with `label_job_expect`, a rename can save alongside an instruction edit. If both people

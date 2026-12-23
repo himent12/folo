@@ -223,7 +223,7 @@ export default function LabelJob() {
   const onfiles = (e: Event) => { const input = e.currentTarget as HTMLInputElement; void uploads.files([...(input.files ?? [])]); input.value = ''; };
 
   const phone = new MediaQuery(media.phone, false);
-  const datasetWhy = computed(() => { const cur = job.get(); return !cur ? null : running.get() ? 'Wait for the agent to finish' : cur.counts.labeled === 0 ? 'Label an image first' : null; });
+  const datasetWhy = computed(() => { const cur = job.get(); return !cur ? null : running.get() ? 'Wait for the agent to finish' : live.loading ? 'Loading images…' : cur.counts.labeled === 0 ? 'Label an image first' : null; });
   const datasetNext = computed(() => !!job.get() && !datasetWhy.get() && job.get()!.counts.images > 0 && toLabel(job.get()!) === 0);
   const editItems: MenuItem[] = [{ label: 'Edit job', icon: Pencil, onclick: () => editOpen.set(true) }, { label: 'Delete job', icon: Trash, danger: true, onclick: () => deleteOpen.set(true) }];
   const phoneItems = computed<MenuItem[]>(() => [
@@ -347,7 +347,7 @@ export default function LabelJob() {
 
           <Editor live={live} job={j()} images={shown.get()} imageId={imageParam.get()} choice={choice} onnavigate={(to) => setQuery({ image: to })} />
           <AddImagesDialog bind:open={addOpen} bind:tab={addTab} uploads={uploads} onbrowse={() => fileInput?.click()} />
-          <DatasetDialog bind:open={datasetOpen} job={j()} images={live.images} system={system.data} oncreated={created} />
+          <DatasetDialog bind:open={datasetOpen} job={j()} images={live.images} imagesLoading={live.loading} oncreated={created} />
           <JobDialog bind:open={editOpen} job={j()} hasBoxes={live.images.some((i) => i.boxes.length > 0)} onsave={(change) => saveJob(j().id, change)} />
 
           <JobConfirm open={stopOpen} busy={stopBusy.get()} status={stopStatus} title={`Stop labeling ${j().name}?`} description="The agent's calls in flight end, and the images they held keep the labels they had. What it has labeled so far stays." cancelLabel="Keep labeling" confirmLabel="Stop" icon={Square} onConfirm={stop} />

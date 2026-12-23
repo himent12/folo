@@ -132,7 +132,7 @@ export function AddImagesDialog(props: { open?: boolean; tab?: 'upload' | 'folde
 }
 
 // ---------- DatasetDialog ----------
-export interface DatasetDialogProps { open?: boolean; job: LabelJob; images?: readonly LabelImage[]; system?: SystemInfo; oncreated: (ds: Dataset) => void }
+export interface DatasetDialogProps { open?: boolean; job: LabelJob; images?: readonly LabelImage[]; imagesLoading?: boolean; oncreated: (ds: Dataset) => void }
 const VAL_SHARES = [{ value: '0.1', label: '10%' }, { value: '0.2', label: '20%' }, { value: '0.3', label: '30%' }] as const;
 const SPLIT_STRATEGIES: { value: LabelSplitStrategy; label: string }[] = [
   { value: 'random', label: 'Random' },
@@ -296,15 +296,13 @@ export function DatasetDialog(props: DatasetDialogProps) {
       .map((i) => `${i.id}:${i.status}:${i.reviewed ? 1 : 0}:${i.provenance?.clip ?? ''}:${i.provenance?.split_hint ?? ''}:${i.provenance?.timestamp_ms ?? ''}`)
       .join('|'),
   );
+  const imagesLoading = computed(() => !!props.imagesLoading);
   const legacyServer = computed(() => hub.lacks('label_video_splits') || previewUnsupported.get());
-  const hasRandomHoldoutGuard = computed(() =>
-    (props.system ? hasFeature(props.system, 'label_random_holdout_guard') : false)
-    || (hub.features?.includes('label_random_holdout_guard') ?? false),
-  );
   const randomDiscardsHoldout = computed(() =>
     !legacyServer.get()
+    && !imagesLoading.get()
     && strategy.get() === 'random'
-    && (reservedTestCount.get() > 0 || (hasVideo.get() && !hasRandomHoldoutGuard.get())),
+    && (reservedTestCount.get() > 0 || hasVideo.get()),
   );
   const blockedByRandomHoldout = computed(() => randomDiscardsHoldout.get() && !allowRandomDiscardHoldout.get());
   const jobId = computed(() => props.job.id);
@@ -364,6 +362,14 @@ export function DatasetDialog(props: DatasetDialogProps) {
       if (videoOrModel && !userEditedReviewedOnly && !reviewedOnly.peek()) reviewedOnly.set(true);
       if (video && !userEditedStrategy && strategy.peek() !== 'temporal_blocks') strategy.set('temporal_blocks');
     });
+  });
+  // Reset random holdout opt-in whenever the holdout warning clears (e.g. strategy change or live SSE update).
+  effect(() => {
+    if (!randomDiscardsHoldout.get()) {
+      untrack(() => {
+        if (allowRandomDiscardHoldout.peek()) allowRandomDiscardHoldout.set(false);
+      });
+    }
   });
   onCleanup(() => { opening++; stopPreview(); });
 
@@ -436,12 +442,13 @@ export function DatasetDialog(props: DatasetDialogProps) {
     const numericKey = `${guardGap.get() ?? ''}|${dedupDist.get() ?? ''}`;
     const invalid = paramError.get();
     const legacy = legacyServer.get();
+    const waitingImages = imagesLoading.get();
     const epochNow = hub.epoch;
     void previewRetry.get();
 
     untrack(() => {
       stopPreview();
-      if (legacy) {
+      if (legacy || waitingImages) {
         preview.set(null);
         previewKey.set(null);
         previewBusy.set(false);
@@ -528,13 +535,18 @@ export function DatasetDialog(props: DatasetDialogProps) {
   const valImages = computed(() => Math.min(Math.max(0, labeled.get() - 1), Math.round(labeled.get() * Number(val.get()))));
   const classicMode = computed(() => legacyServer.get() || (!isVideoOrModel.get() && !reviewedOnly.get() && !temporal.get()));
   const legacySafeguardReason = computed(() => {
-    if (!legacyServer.get() || !isVideoOrModel.get()) return null;
+    if (!legacyServer.get()) return null;
     const unreviewedProposals = (props.images ?? []).some((i) => i.status === 'labeled' && !i.reviewed && (i.source === 'model' || !!i.provenance));
-    return unreviewedProposals
-      ? 'This server cannot enforce Reviewed truth only or temporal splits. Upgrade the server or review all proposals before exporting.'
-      : null;
+    if (unreviewedProposals) {
+      return 'This server cannot enforce Reviewed truth only or temporal splits. Upgrade the server or review all proposals before exporting.';
+    }
+    if (reservedTestCount.get() > 0) {
+      return 'This server cannot preserve reserved untouched test frames without temporal splits. Upgrade the server or remove reserved test frames before exporting.';
+    }
+    return null;
   });
   const splitBlockReason = computed(() => {
+    if (imagesLoading.get()) return 'Loading job images…';
     if (legacyServer.get()) return legacySafeguardReason.get();
     if (blockedByRandomHoldout.get()) return 'Confirm retiring the untouched test holdout or switch back to Temporal blocks.';
     if (previewError.get()) return 'Split preview failed — retry before creating.';
@@ -563,7 +575,7 @@ export function DatasetDialog(props: DatasetDialogProps) {
 
   async function submit(e: SubmitEvent) {
     e.preventDefault();
-    if (busy.peek() || paramError.peek() || blockedByRandomHoldout.peek()) return;
+    if (busy.peek() || imagesLoading.peek() || paramError.peek() || blockedByRandomHoldout.peek()) return;
     if (legacyServer.peek() && legacySafeguardReason.peek()) return;
     if (!legacyServer.peek() && previewError.peek()) return;
     if (!legacyServer.peek() && previewKey.peek() === currentPreviewKey.peek() && splitBlockReason.peek()) return;
@@ -703,7 +715,7 @@ export function DatasetDialog(props: DatasetDialogProps) {
                 <p class="random-holdout-text">
                   {reservedTestCount.get() > 0
                     ? `This job has ${count(reservedTestCount.get(), 'reserved untouched test frame')}. Random export ignores clip boundaries and test reservations, allowing reserved test frames to enter training with 0 test frames held out.`
-                    : 'This server does not advertise atomic random holdout protection (label_random_holdout_guard). Random export ignores clip boundaries and any concurrently uploaded test reservations, so explicit opt-in is required.'}
+                    : 'Random export ignores clip boundaries and any concurrently uploaded test reservations, allowing frames from the same clip into both train and val. Confirm to proceed with Random split.'}
                 </p>
               </div>
             </div>

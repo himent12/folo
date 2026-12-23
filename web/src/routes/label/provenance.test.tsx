@@ -218,6 +218,7 @@ describe('LabelJob gallery provenance filters and tiles', () => {
   it('omits video reason/split controls on classic non-video jobs', async () => {
     await openJobPage(env, '/datasets/label/lb_51d0');
     expect(selectByAria('Filter images by class', env.target)).not.toBeNull();
+    expect(selectByAria('Filter images by clip', env.target)).toBeNull();
     expect(selectByAria('Filter images by selection reason', env.target)).toBeNull();
     expect(selectByAria('Filter images by split role', env.target)).toBeNull();
     expect(env.target.querySelector('[data-provenance-badge]')).toBeNull();
@@ -623,7 +624,7 @@ describe('DatasetDialog leakage-safe options and live preview', () => {
     await until(() => createBtn().disabled && !retireSwitch().checked, 'switching strategy resets holdout consent');
     expect(createSpy).not.toHaveBeenCalled();
 
-    // A video job with 0 reserved test frames on a server lacking label_random_holdout_guard still requires opt-in for Random.
+    // A video job with 0 reserved test frames still requires explicit opt-in before switching to Random.
     env.resetSubcase();
     const noTestImages = fixture.images.filter((im) => im.provenance?.split_hint !== 'test');
     vi.spyOn(hub.api, 'previewLabelDataset').mockResolvedValue({
@@ -636,11 +637,37 @@ describe('DatasetDialog leakage-safe options and live preview', () => {
     const randRadio2 = [...document.querySelectorAll<HTMLButtonElement>('dialog[open] [aria-label="Split strategy"] [role="radio"]')]
       .find((b) => b.textContent?.trim() === 'Random')!;
     click(randRadio2);
-    await until(() => !!document.querySelector('[data-random-holdout-warning]'), 'server guard absence warns on random');
-    expect(document.querySelector('[data-random-holdout-warning]')?.textContent).toMatch(/label_random_holdout_guard/);
+    await until(() => !!document.querySelector('[data-random-holdout-warning]'), 'video random warns');
+    expect(document.querySelector('[data-random-holdout-warning]')?.textContent).toMatch(/clip boundaries/i);
     expect(createBtn().disabled).toBe(true);
     click(switchByLabel('Retire untouched test holdout and export with Random split')!);
-    await until(() => !createBtn().disabled, 'opt-in unlocks random without server guard');
+    await until(() => !createBtn().disabled, 'opt-in unlocks random');
+
+    // Initial image load blocks preview and Create until imagesLoading clears, then applies safe video defaults.
+    env.resetSubcase();
+    const loadingPreviewSpy = vi.spyOn(hub.api, 'previewLabelDataset').mockResolvedValue({
+      strategy: 'temporal_blocks', reviewed_only: true, total_images: 4, eligible_images: 4,
+      train_images: 2, val_images: 1, test_images: 1,
+      excluded_unreviewed: 0, excluded_unlabeled: 0, excluded_guard_gap: 0, excluded_near_duplicates: 0,
+    });
+    const loadProps = deep<DatasetDialogProps>({ open: true, job: fixture.job, images: [], imagesLoading: true, oncreated: noop });
+    env.open(DatasetDialog, loadProps);
+    flushSync();
+    expect(createBtn().disabled).toBe(true);
+    expect(q('dialog[open] footer .why').textContent).toMatch(/Loading job images/i);
+    expect(loadingPreviewSpy).not.toHaveBeenCalled();
+    loadProps.images = fixture.images;
+    loadProps.imagesLoading = false;
+    flushSync();
+    await until(() => loadingPreviewSpy.mock.calls.length === 1 && !createBtn().disabled, 'loaded video defaults');
+    expect(loadingPreviewSpy.mock.calls[0]?.[1]).toMatchObject({ reviewed_only: true, split_strategy: 'temporal_blocks' });
+
+    // Legacy 404/501 preview fallback still blocks export when a reviewed reserved test frame is known.
+    env.resetSubcase();
+    vi.spyOn(hub.api, 'previewLabelDataset').mockRejectedValue(new ApiError(404, 'not_found', 'legacy'));
+    env.open(DatasetDialog, { open: true, job: fixture.job, images: fixture.images, oncreated: noop });
+    await until(() => q('dialog[open] footer .why').textContent?.includes('reserved untouched test frames'), 'legacy reserved test block');
+    expect(createBtn().disabled).toBe(true);
 
     // Informational override warning mentioning a clip named `reserved untouched test frames.mp4` must NOT false-trigger the holdout gate!
     env.resetSubcase();
