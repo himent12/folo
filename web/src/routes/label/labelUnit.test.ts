@@ -255,12 +255,14 @@ describe('label words, class rules, filter empty copy, and skip reasons', () => 
     const img = (status: LabelImage['status'], boxes = 0, source: LabelImage['source'] = 'agent', error: string | null = null) =>
       ({ status, boxes: Array.from({ length: boxes }), source, error }) as LabelImage;
     expect([
-      imageState(img('labeled', 3)), imageState(img('labeled', 0, 'manual')), imageState(img('failed')),
+      imageState(img('labeled', 3)), imageState(img('labeled', 0, 'manual')), imageState(img('labeled', 2, 'model')),
+      imageState(img('labeled', 0, 'model')), imageState(img('failed')),
       imageState(img('failed', 0, 'agent', 'the reply left this image out')),
       imageState({ ...img('labeled', 2, 'agent', 'the reply has no JSON object'), reviewed: true }),
       leaveDescription('a.jpg', false, false), leaveDescription(undefined, false, false),
     ]).toEqual([
-      '3 boxes, drawn by the agent', 'No objects, edited by hand', 'The agent could not label it',
+      '3 boxes, drawn by the agent', 'No objects, edited by hand', '2 boxes, proposed by model',
+      'No objects, proposed by model', 'The agent could not label it',
       'The agent could not label it: the reply left this image out',
       '2 boxes, drawn by the agent, reviewed. Last ask failed: the reply has no JSON object',
       'a.jpg has boxes you have not saved.', 'This image has boxes you have not saved.',

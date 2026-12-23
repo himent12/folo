@@ -883,6 +883,7 @@ mod tests {
             source: (status == LabelImageStatus::Labeled).then_some(LabelSource::Agent),
             error: None,
             reviewed: false,
+            provenance: None,
         }
     }
 

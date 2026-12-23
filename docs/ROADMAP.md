@@ -88,6 +88,10 @@ are the order the project was built in; what is open is marked `[ ]` or `[~]`, m
 - [x] agent labeling: unlabeled images → boxes by Claude Code, Codex or Antigravity (one tool-free model request per
   batch) → review in Studio, FOLO Desktop, `folo label` or MCP tools → a registered YOLO dataset (`/api/label`,
   `folo label`, 10 MCP tools, docs/LABELING.md; #165, #423, #740)
+- [~] active learning from video in Studio: mine long videos with detection, ByteTrack tracking, uncertainty /
+  disappearing-object / two-model disagreement ranking, visually distinct review selection with provenance and
+  model-proposed boxes, leakage-safe temporal-block / guard-gap / `dHash`-deduplicated reviewed splits, confirmed
+  fine-tuning, and honest before/after held-out evaluation (server provenance & leakage-safe splits landing first)
 
 - [x] vision benchmarks: a frozen set of labeled images (from a dataset split, a labeling job, or deterministic
   generated synthetic scenes) plus a plan of stress conditions, any vision model as a contestant (FOLO models, Claude

@@ -272,7 +272,12 @@ impl Inner {
 
     pub(super) async fn export_label_dataset(&self, a: ExportLabelDatasetArgs) -> Result<Output, Error> {
         self.confine_reads("exporting a dataset")?;
-        let req = LabelDatasetRequest { name: a.name, val_fraction: a.val_fraction, seed: a.seed };
+        let req = LabelDatasetRequest {
+            name: a.name,
+            val_fraction: a.val_fraction,
+            seed: a.seed,
+            ..Default::default()
+        };
         let r = self.labels_job(a.job_id, move |l, id| l.export(id, req)).await?;
         out(
             &r,

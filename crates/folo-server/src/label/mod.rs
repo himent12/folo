@@ -4,8 +4,8 @@
 //! Files: this one holds [`Labeler`]; `job` (`job.json`, state, events), `images` (upload/folder/query/edit/delete),
 //! `labeling` (start/stop a run), `run` (batch execution), [`agent`] (`Agent` trait and child runner), [`claude`],
 //! [`codex`], [`antigravity`] (agents), `ask` (per-batch retries), `faults` (passing faults and limits), `tree`
-//! (process tree cleanup), [`prompt`] (prompts and reply parsing), `validate` (input checks), `export` and `dataset`
-//! (YOLO dataset export).
+//! (process tree cleanup), [`prompt`] (prompts and reply parsing), `validate` (input checks), `splits`
+//! (leakage-safe temporal/clip splitting and perceptual deduplication), `export` and `dataset` (YOLO dataset export).
 
 pub mod agent;
 pub mod antigravity;
@@ -20,6 +20,7 @@ pub(crate) mod job;
 mod labeling;
 pub mod prompt;
 mod run;
+mod splits;
 mod tree;
 mod validate;
 
@@ -32,7 +33,10 @@ use std::sync::{Arc, RwLock, Weak};
 use std::time::Duration;
 
 use axum::http::StatusCode;
-use folo_api::{BBox, CreateLabelJob, LabelAgent, LabelEvent, LabelJob, LogLine, UpdateLabelJob};
+use folo_api::{
+    BBox, CreateLabelJob, LabelAgent, LabelEvent, LabelImageProvenance, LabelJob, LabelSplitSummary, LogLine,
+    UpdateLabelJob,
+};
 use tokio::sync::broadcast;
 
 pub use agent::{Agent, AgentError, AgentReply, AgentRequest};
@@ -71,12 +75,16 @@ pub const MAX_PARALLEL: u32 = 8;
 pub const DEFAULT_PARALLEL: u32 = 3;
 const BULK_IMAGES: usize = 100;
 
-/// An uploaded file: the name the client gave it and its bytes.
+/// An uploaded file: the name the client gave it, its bytes, and optional model proposals / provenance.
 pub struct Upload {
     /// File name (folders in it are dropped).
     pub name: String,
     /// The file.
     pub bytes: Vec<u8>,
+    /// Optional model-proposed boxes (`Some([])` records an unreviewed empty-frame proposal).
+    pub boxes: Option<Vec<BBox>>,
+    /// Optional video/model active-learning provenance.
+    pub provenance: Option<LabelImageProvenance>,
 }
 
 /// A dataset folder [`Labeler::write_dataset`] wrote, to be registered.
@@ -85,6 +93,8 @@ pub struct WrittenDataset {
     pub name: String,
     /// Its folder.
     pub path: PathBuf,
+    /// Split and leakage-audit summary of this export.
+    pub summary: LabelSplitSummary,
     export: Exporting,
 }
 

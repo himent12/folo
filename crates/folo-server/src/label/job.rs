@@ -7,8 +7,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use folo_api::{
-    BBox, LabelCounts, LabelEvent, LabelImage, LabelImageStatus, LabelJob, LabelJobStatus, LabelRun,
-    LabelSource, LabelUsage, LogLevel, LogLine,
+    BBox, LabelCounts, LabelEvent, LabelImage, LabelImageProvenance, LabelImageStatus, LabelJob,
+    LabelJobStatus, LabelRun, LabelSource, LabelSplitSummary, LabelUsage, LogLevel, LogLine,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
@@ -33,6 +33,8 @@ pub struct Record {
     pub hash: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dhash: Option<u64>,
     pub width: u32,
     pub height: u32,
     pub status: LabelImageStatus,
@@ -41,6 +43,11 @@ pub struct Record {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reviewed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<Box<LabelImageProvenance>>,
+    /// Cached `64x36` local mean-luminance grid (persisted in `<job>/sigs/<id>.luma` when present).
+    #[serde(skip)]
+    pub luma_sig: Option<Arc<[u8; super::splits::LUMA_GRID_LEN]>>,
 }
 
 impl Record {
@@ -58,6 +65,7 @@ impl Record {
             external,
             hash,
             sha256,
+            dhash: None,
             width,
             height,
             status: LabelImageStatus::Pending,
@@ -65,6 +73,8 @@ impl Record {
             source: None,
             error: None,
             reviewed: false,
+            provenance: None,
+            luma_sig: None,
         }
     }
 }
@@ -82,6 +92,8 @@ pub struct JobFile {
     pub run: Option<LabelRun>,
     pub usage: LabelUsage,
     pub dataset_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_export: Option<LabelSplitSummary>,
 }
 
 impl JobFile {
@@ -98,6 +110,7 @@ impl JobFile {
             run: None,
             usage: LabelUsage::default(),
             dataset_id: None,
+            last_export: None,
         }
     }
 }
@@ -146,6 +159,7 @@ impl State {
             run: self.file.run.clone(),
             usage: self.file.usage,
             dataset_id: self.file.dataset_id.clone(),
+            last_export: self.file.last_export.clone(),
         }
     }
 
@@ -173,6 +187,7 @@ impl State {
             source: r.source,
             error: r.error.clone(),
             reviewed: self.reviewed(r),
+            provenance: r.provenance.clone(),
         }
     }
     pub fn record(&self, image_id: &str) -> Result<&Record> {
@@ -310,6 +325,12 @@ impl Job {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
+        let sig_names: HashSet<String> = state.file.images.iter().map(|r| format!("{}.luma", r.id)).collect();
+        for entry in std::fs::read_dir(self.sigs_dir()).into_iter().flatten().flatten() {
+            if !sig_names.contains(entry.file_name().to_string_lossy().as_ref()) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
     }
 
     pub fn image_path(&self, r: &Record) -> PathBuf {
@@ -317,6 +338,12 @@ impl Job {
     }
     pub fn images_dir(&self) -> PathBuf {
         self.dir.join("images")
+    }
+    pub fn sigs_dir(&self) -> PathBuf {
+        self.dir.join("sigs")
+    }
+    pub fn luma_sig_path(&self, image_id: &str) -> PathBuf {
+        self.sigs_dir().join(format!("{image_id}.luma"))
     }
     pub fn save(&self, state: &State) -> Result<()> {
         if state.deleted { Ok(()) } else { write_json(&self.dir.join("job.json"), &state.file) }

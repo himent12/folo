@@ -528,7 +528,7 @@ export class HttpApi implements Api {
   createLabelJob = (body: CreateLabelJob) => this.#post<LabelJob>('/label/jobs', body);
   updateLabelJob = (id: string, body: UpdateLabelJob) => this.#put<LabelJob>(this.#lbl(id), body);
   deleteLabelJob = (id: string) => this.#del(this.#lbl(id));
-  labelImages = (jobId: string, q: LabelImagesQuery = {}, signal?: AbortSignal) => this.#envelope<LabelImagePage>(`${this.#lbl(jobId, '/images')}${qs({ status: q.status, ids: q.ids?.join(','), offset: q.offset, limit: q.limit })}`, 'images', true, signal);
+  labelImages = (jobId: string, q: LabelImagesQuery = {}, signal?: AbortSignal) => this.#envelope<LabelImagePage>(`${this.#lbl(jobId, '/images')}${qs({ status: q.status, reviewed: q.reviewed === undefined ? undefined : String(q.reviewed), ids: q.ids?.join(','), offset: q.offset, limit: q.limit })}`, 'images', true, signal);
   async addLabelImages(jobId: string, files: File[], onprogress?: (p: UploadProgress) => void) {
     const send = (chunk: File[]) => { const fd = new FormData(); for (const f of chunk) fd.append('image', f, f.name); return this.#post<LabelImagesAdded>(this.#lbl(jobId, '/images'), fd); };
     return (await uploadInChunks(files, send, onprogress)) ?? { added: [], skipped: [], job: await this.labelJob(jobId) };

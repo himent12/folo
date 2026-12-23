@@ -115,7 +115,12 @@ pub fn run(cmd: LabelCommand, out: Out) -> Result<(), CliError> {
             if !bounds::LABEL_VAL_FRACTION.contains_f64(f64::from(a.val_fraction)) {
                 return Err(usage(format!("--val-fraction must be in 0..=0.5, got {}", a.val_fraction)));
             }
-            let req = LabelDatasetRequest { name: a.name, val_fraction: a.val_fraction, seed: a.seed };
+            let req = LabelDatasetRequest {
+                name: a.name,
+                val_fraction: a.val_fraction,
+                seed: a.seed,
+                ..Default::default()
+            };
             let r = open(&a.conn, true)?.labels.export(&a.job, req).map_err(api_error)?;
             out.record(&r);
             let next =

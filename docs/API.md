@@ -94,7 +94,11 @@ CLI's exit code; a test keeps the sources in line with it). Messages that wrap a
   (`reviewed` and `ids` on `GET /api/label/jobs/{id}/images`; older servers ignore them), `label_revisions`
   (`expect` on `PUT /api/label/jobs/{id}/images/{image_id}` and `POST /api/label/jobs/{id}/review`),
   `label_job_expect` (conditional edits on `PUT /api/label/jobs/{id}`), `label_image_path`
-  (`path` on `GET /api/label/jobs/{id}/images`; older servers ignore it), `uploads` (`/api/uploads`),
+  (`path` on `GET /api/label/jobs/{id}/images`; older servers ignore it), `label_provenance` (optional multipart
+  `meta` JSON on `POST /api/label/jobs/{id}/images` with model-proposed boxes `source: "model"` and
+  `LabelImageProvenance`), `label_video_splits` (`reviewed_only`, `split_strategy`, `guard_gap_s`,
+  `dedup_dhash_distance`, `dedup_local_luma`, `val_clips`, `test_clips` on `POST /api/label/jobs/{id}/dataset` and
+  `POST /api/label/jobs/{id}/dataset/preview`), `uploads` (`/api/uploads`),
   `run_cursors` (`after_step` / `after_epoch` on `/metrics`, `after` and `total` on `/logs`, `Range` on `/weights`),
   `run_checkpoint` (`checkpoint` on `POST /api/runs`; these three are what a cloud worker needs, docs/CLOUD.md),
   `cloud` (`/api/cloud`, `TrainConfig.compute`, `Run.cloud` and `cloud` events), `colab_swarm` (paid Colab detector groups via `compute.swarm_size`), `vision_bench` (the `/api/bench` endpoints, Vision benchmarks below), `bench_upload_safe` (client-chosen `?entry_id=` on `POST /api/bench/benchmarks/{id}/entries` and atomic conditional `?only_if_open=true[&delete=true]` on `POST .../stop`), `bench_generated_source` (`source: { "kind": "generated", ... }` on `POST /api/bench/benchmarks`), `train_auto_batch` (`batch: "auto"`, `auto_batch`, and `auto_batch_target` on `POST /api/runs`), `predict_options` (optional `tile` / `tta` fields on `POST /api/predict`), `val_diagnostics` (optional `diagnostics` / `worst` / `diag_*` fields on `POST /api/val`), `export_dynamic_axes` (optional independent `dynamic_batch` / `dynamic_hw` fields on `POST /api/models/{id}/export`), `folo2_arch` (`folo2-n..folo2-x` architectures on `POST /api/runs` and `POST /api/runs/estimate`), `threshold_calibration` (calibrated `thresholds` on `POST /api/val` and optional `per_class_conf` / `conf_inclusive` fields on `POST /api/predict`), `train_schedule_overrides` (optional `cos_lr`, `patience`, `lrf`, and `warmup_epochs` fields on `POST /api/runs`), `world_models` (the `/api/world` endpoints, World models below), `world_rl` (Omni RL Lab), `world_wasm` (Studio includes the in-browser world model runtime), and `rl` (`FEATURE_RL`, the `/api/rl` endpoints, Reinforcement learning & agent-generated environments below). `folo mcp --server` refuses the
@@ -994,10 +998,22 @@ exported more than once.
 **Images**
 - `POST /api/label/jobs/{id}/images` → `{ "added": [LabelImage], "skipped": [{ "file", "reason" }], "job": LabelJob }`.
   Either `multipart/form-data` with one `image` file part per image (JPEG, PNG, BMP, WebP; up to 64 MiB per
-  request, so a client sends a large set in several requests; the files are stored in the job's folder), or JSON
+  request, so a client sends a large set in several requests; the files are stored in the job's folder) plus an
+  optional `meta` JSON field (feature `label_provenance`, capped at 4 MiB, at most 10000 entries and 50000 total
+  boxes) carrying an array of `UploadImageMeta` objects matched verbatim by `file` name (or unambiguous basename) or
+  positionally when `file` is omitted on every entry, or JSON
   `{ "path": "/data/photos" }` for a folder on the server's machine (searched recursively, in path order; or one
-  image file), whose images are read in place, not copied. A file that is not a readable image, an upload with
-  the bytes of an image the job already has, or a folder image it already has (the same file) is listed in
+  image file), whose images are read in place, not copied. Each `UploadImageMeta` may attach
+  `provenance: LabelImageProvenance` (source clip, timestamp, frame index, model / comparison model, selection
+  reasons, detail, priority score, perceptual `dhash`, and `split_hint`) and optional `boxes: [Box]` (validated and
+  clipped against the job's classes and image dimensions; `boxes: []` records an unreviewed background proposal).
+  Images uploaded with `boxes` enter the job as `status: "labeled"`, `source: "model"`, `reviewed: false` so a person
+  can correct or approve them; metadata-bearing uploads require a bounded pixel decode (at most 64 megapixels;
+  unreadable or corrupt files are skipped without saving client-supplied hashes) from which the server derives the
+  authoritative 64-bit `dHash` (overwriting `provenance.dhash`) and a `64x36` local luminance signature. Invalid
+  `meta` JSON, over-limit `meta` payloads, unmatched or ambiguous filenames, invalid provenance fields or
+  out-of-range `boxes` fail the request atomically with `400 invalid_body` without saving partial uploads. A file that is not a readable image, a plain upload with
+  the bytes of an image the job already has (or a provenance-bearing upload matching an existing upload's bytes, `clip`, `split_hint` and `timestamp_ms`; provenance uploads with distinct clip/split provenance are preserved so split deduplication applies `test` priority regardless of upload order), or a folder image it already has (the same file) is listed in
   `skipped` with the reason instead of failing the request; so is everything past the job's limit of 10000
   images, and a folder without a single image (one entry for the folder, naming a few of the other files'
   extensions) or a `path` to a file that is not an image. File names are unique within a job: a second `a.jpg` becomes `a-2.jpg`. The path is taken without the
@@ -1130,22 +1146,53 @@ exported more than once.
   what it used counts that, and a Codex turn that completed without a reply counts its tokens). `cost_usd` is Claude Code's own figure (list prices, also on a subscription), or Antigravity's when an ACP `usage_update` reports USD; Codex reports none.
 
 **Making the dataset**
-- `POST /api/label/jobs/{id}/dataset` body `{ "name"?, "val_fraction"?: 0.2, "seed"?: 0 }` → `201 Dataset` with
-  `stats`. Writes the job's `labeled` images as a YOLO dataset into `<data dir>/datasets/<name>` (the name
+- `POST /api/label/jobs/{id}/dataset/preview` body `LabelDatasetRequest` → `LabelSplitSummary` (feature
+  `label_video_splits`): previews the exact `train`, `val` and untouched `test` counts, exclusions
+  (`excluded_unlabeled`, `excluded_unreviewed`, `excluded_guard_gap`, `excluded_near_duplicates`), clip lists,
+  minimum cross-split temporal gap and `dHash` Hamming distance, and any degradation warnings without writing files
+  or mutating the job.
+- `POST /api/label/jobs/{id}/dataset` body `{ "name"?, "val_fraction"?: 0.2, "seed"?: 0, "reviewed_only"?: false,
+  "split_strategy"?: "random" | "temporal_blocks", "guard_gap_s"?, "dedup_dhash_distance"?, "dedup_local_luma"?,
+  "val_clips"?: [], "test_clips"?: [] }` →
+  `201 Dataset` with `stats`. Writes the job's eligible `labeled` images (only `reviewed: true` images when
+  `reviewed_only: true`, feature `label_video_splits`) as a YOLO dataset into `<data dir>/datasets/<name>` (the name
   lowercased to `a-z0-9-`, with `-2`, `-3`, ... when taken, as for synthetic datasets) and registers it:
-  `images/{train,val}/` (the files copied byte for byte), `labels/{train,val}/<stem>.txt` and a `data.yaml` with
-  the job's classes. `pending` and `failed` images are left out; a labeled image without boxes is a background
-  image (an empty label file). The images are shuffled with `seed` and `round(n · val_fraction)` of them go to
-  `val` (`val_fraction` in `0..=0.5`, else `400 invalid_body`; at least one image always stays in `train`).
+  `images/{train,val,test}/` (the files copied byte for byte; `val` and `test` only when non-empty),
+  `labels/{train,val,test}/<stem>.txt`, `data.yaml` with the job's classes, and `active_learning_split.json`
+  containing the `LabelSplitSummary` when video split, `reviewed_only`, deduplication or clip provenance is active.
+  `pending` and `failed` images are left out; a labeled image without boxes is a background image (an empty label
+  file; unreviewed empty model proposals are excluded whenever `reviewed_only: true`).
+  Under `split_strategy: "random"` (the default), images are shuffled with `seed` and `round(n · val_fraction)` go to
+  `val` (`val_fraction` in `0..=0.5`, else `400 invalid_body`; at least one image stays in `train`).
+  Under `split_strategy: "temporal_blocks"` (feature `label_video_splits`), images are partitioned without temporal
+  leakage: explicit `test_clips` are placed in the untouched `test` split while preserving `provenance.split_hint:
+  "test"` on unlisted clips (unless explicitly reassigned to `val` by `val_clips`, which emits a warning); among the
+  remaining pool, explicit `val_clips` hold out named clips for checkpoint-selection `val`, else mixed
+  `provenance.split_hint` (`train` / `val`) is honoured, else when two or more distinct clips exist whole clips are
+  held out, else a single clip is split into an earlier `train` block and a contiguous tail `val` block ordered by
+  timestamp (or by `frame_index` when all frames carry indices, warning when frames lack complete timestamps or
+  `frame_index` and fall back to filename order). Exporting fails
+  with `400 invalid_dataset` if any clip in `val_clips` or `test_clips` matches no eligible image. `guard_gap_s`
+  (`0..=86400`, `temporal_blocks` only) excludes untimed frames in shared clips and excludes same-clip frames closer
+  than `guard_gap_s` seconds across `train`, `val` and `test` (always protecting reserved untouched `test` frames
+  first; for `train` vs `val`, trimming `train` first or trimming `val` with a warning when trimming `train` would
+  leave `train` empty). Exact SHA-256 duplicates across video-provenance uploads are always deduplicated across all
+  clips and splits (protecting reserved untouched `test` first, then `train`, then `val`) even when
+  `dedup_dhash_distance` is omitted. `dedup_dhash_distance` (`0..=64`) additionally deduplicates 64-bit `dHash`
+  collisions across all splits using the same `test` → `train` → `val` priority; when `dedup_local_luma`
+  is true (the default under `temporal_blocks`, false under `random`), `dHash` collisions are verified against a
+  `64x36` rounded BT.601 mean-luminance grid (distinct when more than 6 cells differ by at least 10) so fixed-camera
+  video with moving subjects does not collapse while exact copies and re-encoded repeats stay blocked.
   `name` defaults to the job's. Each labeled image is read once, decoded and checked against its stored size (and
-  its content SHA-256 recorded when it was added) before the dataset is registered: `400 invalid_dataset` when no
-  image is labeled or a source image changed on disk since it was added (dimensions or bytes differ), `422
-  image_decode_failed` when a source image is corrupt or truncated, `404 image_not_found` when a labeled image added
-  from a folder is no longer on disk (the message counts them and names one; on any failure nothing is written or
-  registered and `dataset_id` stays unchanged), `409 label_job_active` while a run is active. While the dataset is written the job cannot be changed, deleted or given to an agent, and its
-  images cannot be edited or removed (`409 label_job_active`); images can still be added (they are not part of
-  that dataset). The job keeps existing and remembers the dataset as `dataset_id`; exporting again makes
-  another dataset.
+  its content SHA-256 recorded when it was added) before deduplication or registration: `400 invalid_dataset` when no
+  eligible (or reviewed) image exists, no `train` image survives split filters, any clip in `val_clips` or `test_clips` matches no eligible image,
+  or a source image changed on disk since it was added (dimensions or bytes differ), `422 image_decode_failed` when a
+  source image is corrupt or truncated, `404 image_not_found` when a labeled image added from a folder is no longer
+  on disk (the message counts them and names one; on any failure nothing is written or registered and `dataset_id`
+  stays unchanged), `409 label_job_active` while a run is active. While the dataset is written the job cannot be
+  changed, deleted or given to an agent, and its images cannot be edited or removed (`409 label_job_active`); images
+  can still be added (they are not part of that dataset). The job keeps existing and remembers the dataset as
+  `dataset_id` and its split audit summary as `last_export`; exporting again makes another dataset.
 
 ```jsonc
 // LabelAgent
@@ -1162,7 +1209,8 @@ exported more than once.
   "counts": { "images": 120, "pending": 20, "labeled": 96, "failed": 4, "boxes": 513 },  // images by status
   "run": LabelRun | null,        // the active run, else the most recent one
   "usage": LabelUsage,           // every run of the job
-  "dataset_id": "ds_8f2c" | null }
+  "dataset_id": "ds_8f2c" | null,
+  "last_export"?: LabelSplitSummary } // split & leakage audit of the latest dataset export (absent before the first)
 // LabelRun
 { "id": "lr_9f1c...", // unique per run (absent from older servers): `started` has one-second resolution
   "agent": "claude", "model": "sonnet" | null, "effort": "low|medium|high", "fast"?: true, "started": "...",
@@ -1171,14 +1219,28 @@ exported more than once.
   "outcome": null | "completed|stopped|failed", "error": null | "...", "hint"?: "...", "usage": LabelUsage }
 // LabelUsage
 { "calls": 4, "input_tokens": 18400, "cached_input_tokens": 3252, "output_tokens": 5100, "cost_usd": 0.021 | null }
+// LabelImageProvenance
+{ "clip": "game.mp4", "timestamp_ms"?: 12500, "frame_index"?: 300,
+  "model_id"?: "m_base", "model_name"?: "folo-n", "compare_model_id"?: "m_alt", "compare_model_name"?: "folo-s",
+  "reasons"?: ["uncertain", "disappeared", "disagreement"], "detail"?: "Low-confidence detection",
+  "score"?: 0.87, "dhash"?: "a1b2c3d4e5f60718", "proposed_boxes"?: 2, "split_hint"?: "train|val|test" }
+// UploadImageMeta (elements of optional multipart `meta` JSON array on POST /api/label/jobs/{id}/images)
+{ "file"?: "frame_01.jpg", "boxes"?: [Box], "provenance"?: LabelImageProvenance }
 // LabelImage
 { "id": "17", "file": "IMG_0042.jpg", "width": 1920, "height": 1080,
   "status": "pending|labeling|labeled|failed",
   "boxes": [Box],                       // pixel xyxy; kept while the image is labeled again
-  "source": null | "agent|manual",      // who drew `boxes`
+  "source": null | "agent|manual|model", // who drew `boxes`
   "error": null | "...",                // why the last agent call failed; a labeled image it failed for stays labeled,
                                         // boxes, review and all (new labels or saved boxes clear it)
-  "reviewed": false }                   // a person checked its labels (labeled images only); new agent labels clear it
+  "reviewed": false,                    // a person checked its labels (labeled images only); new agent labels clear it
+  "provenance"?: LabelImageProvenance } // optional video/active-learning provenance
+// LabelSplitSummary (returned by POST /api/label/jobs/{id}/dataset/preview and stored on LabelJob.last_export)
+{ "strategy": "random|temporal_blocks", "reviewed_only": true, "total_images": 50, "eligible_images": 48,
+  "train_images": 30, "val_images": 8, "test_images": 8, "excluded_unreviewed": 2, "excluded_unlabeled": 0,
+  "excluded_guard_gap": 1, "excluded_near_duplicates": 1, "guard_gap_s"?: 15.0, "dedup_dhash_distance"?: 6,
+  "train_clips"?: ["game.mp4"], "val_clips"?: ["game2.mp4"], "test_clips"?: ["game3.mp4"],
+  "min_cross_split_gap_s"?: 20.0, "min_cross_split_dhash_distance"?: 14, "warnings"?: ["..."] }
 // StartLabeling (only agent is required; the rest shows the defaults)
 { "agent": "claude", "model": null, "effort": null, "fast": false, "scope": "unlabeled", "image_ids": null,
   "note": "", "batch": null, "parallel": null }

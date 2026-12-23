@@ -115,6 +115,7 @@ pub(super) fn images(items: &[LabelImageSummary], total: u64, offset: u64, out: 
         let src = match i.source {
             Some(folo_api::LabelSource::Agent) => "agent",
             Some(folo_api::LabelSource::Manual) => "manual",
+            Some(folo_api::LabelSource::Model) => "model",
             None => "-",
         };
         let rev = if i.reviewed { "yes" } else { "no" };

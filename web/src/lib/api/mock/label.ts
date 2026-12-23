@@ -204,7 +204,7 @@ export class MockLabeling {
     const j = this.#job(id, now);
     if (q.status && !['pending', 'labeling', 'labeled', 'failed'].includes(q.status))
       throw new ApiError(400, 'invalid_query', `unknown status \`${q.status}\`: pending, labeling, labeled or failed`);
-    const all = j.images.filter((i) => (!q.status || i.status === q.status) && (!q.ids || q.ids.includes(i.id)));
+    const all = j.images.filter((i) => (!q.status || i.status === q.status) && (q.reviewed === undefined || Boolean(i.reviewed && i.status === 'labeled') === q.reviewed) && (!q.ids || q.ids.includes(i.id)));
     return { total: all.length, images: pageSlice(all, q.offset, q.limit, 1000).map(serializeImage) };
   }
 

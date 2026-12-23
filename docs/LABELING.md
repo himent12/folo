@@ -68,6 +68,16 @@ images you may not share with them.
    val, registered and ready for a training run. Images without labels are left out; a labeled image without
    boxes is kept as a background image. The job stays, so you can add images, label them and export again.
 
+   For frames mined from video (`label_provenance` and `label_video_splits`), uploads can carry clip, timestamp,
+   detector model, selection reasons, and initial model-proposed boxes (`source: "model"`, starting unreviewed so a
+   person checks or edits every frame, including empty frames). Dataset export supports `reviewed_only: true`,
+   `split_strategy: "temporal_blocks"` (separating `train`, checkpoint-selection `val` via `val_clips` / whole clips /
+   tail blocks, and an untouched `test` split via `test_clips` or `split_hint: "test"`), same-clip `guard_gap_s`, and
+   authoritative 64-bit `dHash` deduplication (`dedup_dhash_distance`, paired with a `64×36` local mean-luminance
+   check `dedup_local_luma` in video mode so fixed-camera moving subjects remain distinct while exact and re-encoded
+   repeats stay blocked across all splits); `POST /api/label/jobs/{id}/dataset/preview` previews the split and audit
+   warnings before exporting.
+
 When two people edit a job, Studio and Desktop send the previous values of the fields they change.
 On servers with `label_job_expect`, a rename can save alongside an instruction edit. If both people
 change the same field, the first save wins. For instructions in Studio, compare the saved version
