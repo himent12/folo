@@ -552,8 +552,9 @@ impl FoloV2Model {
         let (p5, g_scene) = b.hyper.forward_with_scene(&y)?;
 
         let reuse = self.fused
-            && self.config.scale == "s"
-            && (x.device().is_gpu() || (x.device().is_cpu() && !cfg!(target_arch = "wasm32")))
+            && ((self.config.scale == "s"
+                && (x.device().is_gpu() || (x.device().is_cpu() && !cfg!(target_arch = "wasm32"))))
+                || (self.config.scale == "n" && x.device().is_gpu()))
             && !folo_core::is_grad_enabled()
             && !self.is_training();
         let td4 = if reuse {

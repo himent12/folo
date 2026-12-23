@@ -423,36 +423,57 @@ fn inline_dfl_stats_detect_and_sites_match_cpu_and_dfl_stats_kernel() {
                             }
                         }
 
-                        // Also exercise `detect_decode_sites_with_iou_stats` with per-site iou logits.
+                        // Also exercise `detect_decode_sites_with_iou_stats` using the prefilter `pre_conf`
+                        // required by `detect_decode_sites_with_iou` so every post-fusion survivor is admitted.
+                        let pre_conf = (conf.powf(1.0 / (1.0 - 0.25)) - 1e-4).max(0.0);
+                        let box_g_f32 = f32s(&box_g);
                         let iou_l_f32 = f32s(&iou_g);
+                        let mut iou_level_tensors = Vec::new();
                         let mut iou_tensors = Vec::new();
                         let mut cls_tensors = Vec::new();
                         start = 0;
-                        for ((_, sites, _, _, _, _), &(lh, lw2, _)) in level_tensors.iter().zip(&levels) {
+                        for &(lh, lw2, lstride) in &levels {
                             let la = lh * lw2;
+                            let cls_l =
+                                cls_g.narrow(2, start, la).unwrap().reshape([b, nc, lh, lw2]).unwrap();
+                            let (sites, recs, _field) = cls_l
+                                .detect_class_sites(&ClassSites { conf: pre_conf, cap: la })
+                                .unwrap()
+                                .unwrap();
                             let s_host = sites.to_vec::<u32>().unwrap();
+                            let mut raw_sites = vec![0.0f32; b * 4 * rm * la];
                             let mut iou_sites = vec![0.0f32; b * la];
                             for img in 0..b {
                                 let row = &s_host[img * (1 + la)..(img + 1) * (1 + la)];
                                 for slot in 0..row[0] as usize {
                                     let cell = row[1 + slot] as usize;
+                                    for ch in 0..4 * rm {
+                                        raw_sites[(img * 4 * rm + ch) * la + slot] =
+                                            box_g_f32[(img * 4 * rm + ch) * a + start + cell];
+                                    }
                                     iou_sites[img * la + slot] = iou_l_f32[img * a + start + cell];
                                 }
                             }
+                            let raw_g =
+                                to_dev(&Tensor::from_vec(raw_sites, [b, 4 * rm, la]).unwrap(), dev, dt);
+                            iou_level_tensors.push((raw_g, sites, recs, lw2, lstride, start));
                             iou_tensors.push(to_dev(
                                 &Tensor::from_vec(iou_sites, [b, 1, la]).unwrap(),
                                 dev,
                                 dt,
                             ));
-                            cls_tensors
-                                .push(cls_g.narrow(2, start, la).unwrap().reshape([b, nc, lh, lw2]).unwrap());
+                            cls_tensors.push(cls_l);
                             start += la;
                         }
+                        let iou_parts: Vec<_> = iou_level_tensors
+                            .iter()
+                            .map(|(r, s, rc, lw, st, beg)| (r, s, rc, *lw, *st, *beg))
+                            .collect();
                         let iou_refs: Vec<&Tensor> = iou_tensors.iter().collect();
                         let cls_refs: Vec<&Tensor> = cls_tensors.iter().collect();
                         let (si_words, si_ops) = trace_ops(&ctx, || {
                             detect_decode_sites_with_iou_stats(
-                                &parts, &iou_refs, &cls_refs, rm, conf, 0.25, stats_mask,
+                                &iou_parts, &iou_refs, &cls_refs, rm, conf, 0.25, stats_mask,
                             )
                             .unwrap()
                             .unwrap()
@@ -463,17 +484,46 @@ fn inline_dfl_stats_detect_and_sites_match_cpu_and_dfl_stats_kernel() {
                             "expected sites_decode_iou without det_dfl_stats, got {si_names:?}"
                         );
                         let si_got = unpack_inline(&si_words.to_vec::<u32>().unwrap(), b, a, 2, stats_mask);
-                        // Every emitted IoU site must have valid matching stats vs CPU reference.
+                        // Every emitted IoU site (including count, m1, m2, and entropy) must match CPU reference.
                         for img in 0..b {
-                            for sr in &si_got[img] {
-                                let an_u = sr.anchor as usize;
-                                if let Some(gm1) = sr.m1 {
-                                    for side in 0..4 {
-                                        let logits: Vec<f32> =
-                                            (0..rm).map(|k| box_ref[bidx(img, side, k, an_u)]).collect();
-                                        let (cm1, _, _) = cpu_dfl_side(&logits);
-                                        assert_f32_or_nan(gm1[side], cm1, 5e-5, "sites_iou m1");
+                            let mut want_iou = Vec::new();
+                            for an in 0..a {
+                                let p_iou = sigmoid_cpu(iou_ref[img * a + an]);
+                                let (mut bc, mut bs) = (0u32, f32::NEG_INFINITY);
+                                for c in 0..nc {
+                                    let p = sigmoid_cpu(cls_ref[(img * nc + c) * a + an]);
+                                    let sc = fuse_cls_iou_cpu(p, p_iou, 0.25);
+                                    if c == 0 || sc > bs {
+                                        (bc, bs) = (c as u32, sc);
                                     }
+                                }
+                                if bs.partial_cmp(&conf) == Some(Ordering::Greater) {
+                                    want_iou.push((an as u32, bc, bs));
+                                }
+                            }
+                            assert_eq!(si_got[img].len(), want_iou.len(), "sites_iou count mismatch");
+                            for (sr, &(an, bc, bs)) in si_got[img].iter().zip(&want_iou) {
+                                assert_eq!((sr.anchor, sr.class), (an, bc));
+                                assert!((sr.score - bs).abs() <= 2e-5);
+                                let an_u = an as usize;
+                                let (mut esum, mut enan) = (0.0f32, false);
+                                for side in 0..4 {
+                                    let logits: Vec<f32> =
+                                        (0..rm).map(|k| box_ref[bidx(img, side, k, an_u)]).collect();
+                                    let (cm1, cm2, cent) = cpu_dfl_side(&logits);
+                                    if let (Some(gm1), Some(gm2)) = (sr.m1, sr.m2) {
+                                        assert_f32_or_nan(gm1[side], cm1, 5e-5, "sites_iou m1");
+                                        assert_f32_or_nan(gm2[side], cm2, 5e-4, "sites_iou m2");
+                                    }
+                                    if cent.is_nan() {
+                                        enan = true;
+                                    } else {
+                                        esum += cent;
+                                    }
+                                }
+                                if let Some(ge) = sr.ent {
+                                    let want_e = if enan { f32::NAN } else { 0.25 * esum };
+                                    assert_f32_or_nan(ge, want_e, 5e-5, "sites_iou entropy");
                                 }
                             }
                         }
@@ -518,6 +568,29 @@ fn inline_dfl_stats_detect_and_sites_match_cpu_and_dfl_stats_kernel() {
         }
     });
     assert!(plans.replays() >= 2 && plans.refusal().is_none());
+
+    // Shared-StorageCell views (narrow slices of one packed head tensor) must not deadlock.
+    let packed = to_dev(&Tensor::rand_uniform([1, 68, a], -2.0, 2.0, &mut rng), dev, DType::F32);
+    let bx_view = packed.narrow(1, 0, 64).unwrap();
+    let cl_view = packed.narrow(1, 64, 4).unwrap();
+    let got_shared =
+        detect_candidates_with_stats(&bx_view, &cl_view, None, &anc_gpu, &dec, 0.0, 3).unwrap().unwrap();
+    let got_dense = detect_candidates_with_stats(
+        &bx_view.contiguous().unwrap(),
+        &cl_view.contiguous().unwrap(),
+        None,
+        &anc_gpu,
+        &dec,
+        0.0,
+        3,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        unpack_inline(&got_shared.to_vec::<u32>().unwrap(), 1, a, 1, 3)[0].len(),
+        unpack_inline(&got_dense.to_vec::<u32>().unwrap(), 1, a, 1, 3)[0].len(),
+        "shared-StorageCell view parity"
+    );
 
     // Invalid stats_mask is rejected.
     let bx_bad = to_dev(&Tensor::zeros([1, 64, a]), dev, DType::F32);
@@ -629,6 +702,15 @@ fn sppf_maxpool3_bit_exact_all_modes_poisoned_and_planned() {
                     }
                 }
             }
+        }
+
+        // All-negative inputs across all 3 modes (0=PLANE_VEC4, 1=PLANE_SCALAR, 2=TILED_16X16)
+        // verify out-of-bounds `-inf` padding never beats negative activations.
+        for &neg_shape in &[[2usize, 4, 20, 20], [2, 3, 7, 11], [1, 2, 48, 48]] {
+            let x_neg = Tensor::rand_uniform(neg_shape, -10.0, -1.0, &mut Rng::seed(2098));
+            let want_neg = cpu_sppf_maxpool3(&x_neg);
+            let got_neg = try_sppf_maxpool3(&to_dev(&x_neg, dev, DType::F32)).unwrap().unwrap();
+            assert_eq!(f32_bits(&got_neg), f32_bits(&want_neg), "all-negative shape={neg_shape:?}");
         }
 
         // Non-contiguous input view (narrow along channel dim).

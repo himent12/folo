@@ -610,3 +610,79 @@ fn v2_gpu_lazy_head_iou_head_plans_predictor_and_distillation() {
     let (wp, wc) = (run_kd(0.0, false), run_kd(0.5, true));
     assert!(wp.iter().all(|v| v.is_finite()) && wc.iter().all(|v| v.is_finite()) && wp != wc);
 }
+
+#[test]
+fn v2_iou_inline_dfl_stats_and_batched_model_project_upcat2x_dispatch() {
+    let Some((dev, ctx, _guard)) = gpu_with_tc(false) else { return };
+    let _g = no_grad();
+    let prev_tc = ctx.tensor_cores();
+    ctx.set_tensor_cores(false);
+
+    // 1. v2 iou_head SEBF+DFL-Rank runs `sites_decode_iou` inline without `det_dfl_stats`.
+    let mi = v2_model(4, HeadMode::O2m, true, dev, DType::F32, 0.0);
+    let x160 = rand_input([2, 3, 160, 160], 119, dev, DType::F32);
+    let nms_sebf = NmsConfig {
+        conf: 0.25,
+        iou: 0.78,
+        fusion: BoxFusion::Sebf,
+        score: ScoreRule::DflRank,
+        ..Default::default()
+    };
+    if mi.candidates_first_applies(dev, &nms_sebf) {
+        let want_v2 = mi.forward(&x160).unwrap().detections(&nms_sebf, DEFAULT_IOU_FUSION_ALPHA).unwrap();
+        ctx.trace_begin();
+        let cands_v2 = mi.predict_candidates(&x160, &nms_sebf).unwrap();
+        let ops_v2: Vec<&str> = ctx.trace_end().iter().map(|o| o.name).collect();
+        assert!(
+            ops_v2.contains(&"sites_decode_iou") && !ops_v2.contains(&"det_dfl_stats"),
+            "v2 iou_head SEBF+DFL-Rank should inline DFL stats: {ops_v2:?}"
+        );
+        let got_v2: Vec<_> = cands_v2.iter().map(|c| mi.finish_candidates(c, &nms_sebf)).collect();
+        assert_batch_det_bits_eq(&got_v2, &want_v2, "v2 iou_head inline SEBF+DFL-Rank");
+    }
+
+    // 2. Model-level `project_upcat2x` & `sppf_maxpool3` dispatch at B = 2
+    //    (384x384 -> coarse 12x12=144 & 24x24=576 >= 128 sites).
+    let x384 = rand_input([2, 3, 384, 384], 121, dev, DType::F32);
+    let mut ms = FoloModel::new(folo_vision::model::ModelConfig::new("s", 4).unwrap()).unwrap();
+    ms.eval();
+    ms.fuse().unwrap();
+    ms.to_device(dev).unwrap();
+    ctx.trace_begin();
+    let _ = ms.forward(&x384).unwrap();
+    let ops_s: Vec<&str> = ctx.trace_end().iter().map(|o| o.name).collect();
+    assert_eq!(
+        ops_s.iter().filter(|&&n| n == "project_upcat2x").count(),
+        2,
+        "folo-s B=2 should dispatch project_upcat2x for both neck stages: {ops_s:?}"
+    );
+    assert_eq!(
+        ops_s.iter().filter(|&&n| n == "sppf_maxpool3").count(),
+        1,
+        "folo-s B=2 should dispatch sppf_maxpool3: {ops_s:?}"
+    );
+
+    for (tag, plus) in [("folo2-n", false), ("folo2-n-plus", true)] {
+        let mut cfg = FoloV2Config::new("n", 4).unwrap();
+        cfg.plus = plus;
+        let mut mv2 = FoloV2Model::with_rng(cfg, &mut Rng::seed(123 + u64::from(plus))).unwrap();
+        mv2.eval();
+        mv2.fuse().unwrap();
+        mv2.to_device(dev).unwrap();
+        ctx.trace_begin();
+        let _ = mv2.forward(&x384).unwrap();
+        let ops_n: Vec<&str> = ctx.trace_end().iter().map(|o| o.name).collect();
+        assert_eq!(
+            ops_n.iter().filter(|&&n| n == "project_upcat2x").count(),
+            2,
+            "{tag} B=2 should dispatch project_upcat2x for both neck stages: {ops_n:?}"
+        );
+        assert_eq!(
+            ops_n.iter().filter(|&&n| n == "sppf_maxpool3").count(),
+            1,
+            "{tag} B=2 should dispatch sppf_maxpool3: {ops_n:?}"
+        );
+    }
+
+    ctx.set_tensor_cores(prev_tc);
+}

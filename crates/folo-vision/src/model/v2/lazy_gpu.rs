@@ -254,6 +254,15 @@ impl FoloV2Model {
         }
         let refs: Vec<_> = parts.iter().map(|(r, s, c, w, st, a)| (r, s, c, *w, *st, *a)).collect();
         let (ious, classes): (Vec<_>, Vec<_>) = (ious.iter().collect(), classes.iter().collect());
+        let stats_mask = (u32::from(wants.moments()) * folo_gpu::DETECT_STATS_MOMENTS)
+            | (u32::from(wants.ent) * folo_gpu::DETECT_STATS_ENTROPY);
+        if stats_mask != 0
+            && let Some(records) = folo_gpu::detect_decode_sites_with_iou_stats(
+                &refs, &ious, &classes, rm, conf, alpha, stats_mask,
+            )?
+        {
+            return Ok(Some(vec![records]));
+        }
         let Some(records) = folo_gpu::detect_decode_sites_with_iou(&refs, &ious, &classes, rm, conf, alpha)?
         else {
             return Ok(None);

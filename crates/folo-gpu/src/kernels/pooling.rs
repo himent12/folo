@@ -556,37 +556,51 @@ fn gen_sppf_vec4(cap: u32) -> String {
             stage(3, false),
         );
     }
+    // Unroll the 3 pooling stages so every `workgroupBarrier()` sits in top-level uniform control flow
+    // (FXC rejects `workgroupBarrier()` inside loops / `if (s < 3u)` with error X3663).
+    let stage = |s: u32, write_back: bool| {
+        let store_sh = if write_back { " sh_a[u] = m;" } else { "" };
+        let bar_end = if write_back { "\n  workgroupBarrier();" } else { "" };
+        format!(
+            "  if (valid) {{ for (var u = lid; u < hw4; u += {wg}u) {{ let y = u / w4; let x4 = u - y * w4; let hl = x4 > 0u; let hr = x4 + 1u < w4; let left = select(neg_inf, sh_a[select(0u, u - 1u, hl)], hl); let right = select(neg_inf, sh_a[select(0u, u + 1u, hr)], hr); sh_b[u] = horiz_max_vec4(left, sh_a[u], right); }} }}\n\
+             \x20 workgroupBarrier();\n\
+             \x20 if (valid) {{ let dst_base4 = y_base4 + {s}u * c_stride4; for (var u = lid; u < hw4; u += {wg}u) {{ let y = u / w4; let x4 = u - y * w4; let yi = i32(y); let r0 = u32(max(yi - 2, 0)) * w4 + x4; let r1 = u32(max(yi - 1, 0)) * w4 + x4; let r3 = u32(min(yi + 1, h_max)) * w4 + x4; let r4 = u32(min(yi + 2, h_max)) * w4 + x4; let m = max_nan4(max_nan4(max_nan4(max_nan4(sh_b[r0], sh_b[r1]), sh_b[u]), sh_b[r3]), sh_b[r4]);{store_sh} Y[dst_base4 + u] = vec4<T>(m); }} }}{bar_end}\n"
+        )
+    };
     format!(
         "{hdr}@compute @workgroup_size({wg}) fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {{\n\
          \x20 let p = wid.y * nwg.x + wid.x; let valid = p < pu(0u); let c = pu(1u); let h = pu(2u); let w4 = pu(3u); let hw4 = pu(4u); let neg_inf = vec4<f32>(pf(5u));\n\
          \x20 let bi = p / c; let ci = p - bi * c; let x_base4 = p * hw4; let y_base4 = (bi * 4u * c + ci) * hw4; let c_stride4 = c * hw4; let h_max = i32(h) - 1;\n\
          \x20 if (valid) {{ for (var u = lid; u < hw4; u += {wg}u) {{ let v = vec4<f32>(X[x_base4 + u]); sh_a[u] = v; Y[y_base4 + u] = vec4<T>(v); }} }}\n\
-         \x20 workgroupBarrier();\n\
-         \x20 for (var s = 1u; s <= 3u; s++) {{\n\
-         \x20   if (valid) {{ for (var u = lid; u < hw4; u += {wg}u) {{ let y = u / w4; let x4 = u - y * w4; let hl = x4 > 0u; let hr = x4 + 1u < w4; let left = select(neg_inf, sh_a[select(0u, u - 1u, hl)], hl); let right = select(neg_inf, sh_a[select(0u, u + 1u, hr)], hr); sh_b[u] = horiz_max_vec4(left, sh_a[u], right); }} }}\n\
-         \x20   workgroupBarrier();\n\
-         \x20   if (valid) {{ let dst_base4 = y_base4 + s * c_stride4; for (var u = lid; u < hw4; u += {wg}u) {{ let y = u / w4; let x4 = u - y * w4; let yi = i32(y); let r0 = u32(max(yi - 2, 0)) * w4 + x4; let r1 = u32(max(yi - 1, 0)) * w4 + x4; let r3 = u32(min(yi + 1, h_max)) * w4 + x4; let r4 = u32(min(yi + 2, h_max)) * w4 + x4; let m = max_nan4(max_nan4(max_nan4(max_nan4(sh_b[r0], sh_b[r1]), sh_b[u]), sh_b[r3]), sh_b[r4]); if (s < 3u) {{ sh_a[u] = m; }} Y[dst_base4 + u] = vec4<T>(m); }} }}\n\
-         \x20   if (s < 3u) {{ workgroupBarrier(); }}\n\
-         \x20 }}\n}}\n",
+         \x20 workgroupBarrier();\n{}{}{}}}\n",
+        stage(1, true),
+        stage(2, true),
+        stage(3, false),
     )
 }
 
 fn gen_sppf_scalar(cap: u32) -> String {
     let wg = if cap <= 256 { 128u32 } else { 256u32 };
+    let stage = |s: u32, write_back: bool| {
+        let store_sh = if write_back { " sh_a[u] = m;" } else { "" };
+        let bar_end = if write_back { "\n  workgroupBarrier();" } else { "" };
+        format!(
+            "  if (valid) {{ for (var u = lid; u < hw; u += {wg}u) {{ let y = u / w; let x = u - y * w; let row = y * w; var m = neg_inf; for (var dx = -2; dx <= 2; dx++) {{ let ix = i32(x) + dx; if (ix >= 0 && ix < i32(w)) {{ m = max_nan(m, sh_a[row + u32(ix)]); }} }} sh_b[u] = m; }} }}\n\
+             \x20 workgroupBarrier();\n\
+             \x20 if (valid) {{ let dst_base = y_base + {s}u * c_stride; for (var u = lid; u < hw; u += {wg}u) {{ let y = u / w; let x = u - y * w; var m = neg_inf; for (var dy = -2; dy <= 2; dy++) {{ let iy = i32(y) + dy; if (iy >= 0 && iy < i32(h)) {{ m = max_nan(m, sh_b[u32(iy) * w + x]); }} }}{store_sh} Y[dst_base + u] = T(m); }} }}{bar_end}\n"
+        )
+    };
     format!(
         "{WGSL_ISNAN1}{MAX_NAN_SCALAR}{}var<workgroup> sh_a: array<f32, {cap}u>; var<workgroup> sh_b: array<f32, {cap}u>;\n\
          @compute @workgroup_size({wg}) fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {{\n\
          \x20 let p = wid.y * nwg.x + wid.x; let valid = p < pu(0u); let c = pu(1u); let h = pu(2u); let w = pu(3u); let hw = pu(4u); let neg_inf = pf(5u);\n\
          \x20 let bi = p / c; let ci = p - bi * c; let x_base = p * hw; let y_base = (bi * 4u * c + ci) * hw; let c_stride = c * hw;\n\
          \x20 if (valid) {{ for (var u = lid; u < hw; u += {wg}u) {{ let v = f32(X[x_base + u]); sh_a[u] = v; Y[y_base + u] = T(v); }} }}\n\
-         \x20 workgroupBarrier();\n\
-         \x20 for (var s = 1u; s <= 3u; s++) {{\n\
-         \x20   if (valid) {{ for (var u = lid; u < hw; u += {wg}u) {{ let y = u / w; let x = u - y * w; let row = y * w; var m = neg_inf; for (var dx = -2; dx <= 2; dx++) {{ let ix = i32(x) + dx; if (ix >= 0 && ix < i32(w)) {{ m = max_nan(m, sh_a[row + u32(ix)]); }} }} sh_b[u] = m; }} }}\n\
-         \x20   workgroupBarrier();\n\
-         \x20   if (valid) {{ let dst_base = y_base + s * c_stride; for (var u = lid; u < hw; u += {wg}u) {{ let y = u / w; let x = u - y * w; var m = neg_inf; for (var dy = -2; dy <= 2; dy++) {{ let iy = i32(y) + dy; if (iy >= 0 && iy < i32(h)) {{ m = max_nan(m, sh_b[u32(iy) * w + x]); }} }} if (s < 3u) {{ sh_a[u] = m; }} Y[dst_base + u] = T(m); }} }}\n\
-         \x20   if (s < 3u) {{ workgroupBarrier(); }}\n\
-         \x20 }}\n}}\n",
+         \x20 workgroupBarrier();\n{}{}{}}}\n",
         emit_binds(&[("X", "T")], &[("Y", "T")]),
+        stage(1, true),
+        stage(2, true),
+        stage(3, false),
     )
 }
 

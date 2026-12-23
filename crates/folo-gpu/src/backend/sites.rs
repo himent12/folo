@@ -197,14 +197,30 @@ pub fn detect_decode_sites_with_stats(
         return Ok(None);
     }
     let rec_words = detect_record_words(stats_mask);
-    let words = rec_words
-        .checked_mul(slots)
-        .and_then(|n| HEADER_WORDS.checked_add(n))
-        .ok_or_else(|| inv_shape(first, "candidate output size overflows".into()))?;
-    let total_len =
-        b.checked_mul(words).ok_or_else(|| inv_shape(first, "candidate output size overflows".into()))?;
-    if words.max(total_len) > u32::MAX as usize {
-        return Err(limit().into());
+    let words = rec_words.checked_mul(slots).and_then(|n| HEADER_WORDS.checked_add(n));
+    let total_len = words.and_then(|w| b.checked_mul(w));
+    let (words, out_bytes) = match (words, total_len) {
+        (Some(w), Some(tot)) if w.max(tot) <= u32::MAX as usize => {
+            match elem(CoreDType::U32).buffer_bytes(tot) {
+                Ok(bytes) if stats_mask == 0 || super::vision::storage_fits(&ctx, bytes) => (w, bytes),
+                _ if stats_mask != 0 => return Ok(None),
+                Err(e) => return Err(e.into()),
+                Ok(bytes) => (w, bytes),
+            }
+        }
+        _ if stats_mask != 0 => return Ok(None),
+        (None, _) | (_, None) => return Err(inv_shape(first, "candidate output size overflows".into())),
+        (Some(_), Some(_)) => return Err(limit().into()),
+    };
+    if stats_mask != 0 {
+        for &(raw, sites, recs, ..) in parts {
+            for t in [raw, sites, recs] {
+                let Ok(bytes) = elem(t.dtype()).buffer_bytes(t.numel()) else { return Ok(None) };
+                if !super::vision::storage_fits(&ctx, bytes) {
+                    return Ok(None);
+                }
+            }
+        }
     }
 
     let _p = profile::scope(|| format!("detect_decode_sites {b}x{slots} rm={reg_max} stats={stats_mask}"));
@@ -241,7 +257,7 @@ pub fn detect_decode_sites_with_stats(
             start,
         })
         .collect();
-    let out = backend.ctx.alloc(elem(CoreDType::U32).buffer_bytes(total_len).core()?.max(4)).core()?;
+    let out = backend.ctx.alloc(out_bytes.max(4)).core()?;
     detect_sites::decode_sites_with_stats(&backend.ctx, &dl, b, reg_max, stats_mask, kdt(dtype), out.raw())
         .core()?;
     Ok(Some(tensor_from_buffer(device, CoreDType::U32, [b, words], out)?))
@@ -399,14 +415,30 @@ pub fn detect_decode_sites_with_iou_stats(
         return Ok(None);
     }
     let rec_words = detect_record_words(stats_mask);
-    let words = rec_words
-        .checked_mul(slots)
-        .and_then(|n| HEADER_WORDS.checked_add(n))
-        .ok_or_else(|| inv_shape(first, "candidate output size overflows".into()))?;
-    let total_len =
-        b.checked_mul(words).ok_or_else(|| inv_shape(first, "candidate output size overflows".into()))?;
-    if words.max(total_len) > u32::MAX as usize {
-        return Err(limit().into());
+    let words = rec_words.checked_mul(slots).and_then(|n| HEADER_WORDS.checked_add(n));
+    let total_len = words.and_then(|w| b.checked_mul(w));
+    let (words, out_bytes) = match (words, total_len) {
+        (Some(w), Some(tot)) if w.max(tot) <= u32::MAX as usize => {
+            match elem(CoreDType::U32).buffer_bytes(tot) {
+                Ok(bytes) if stats_mask == 0 || super::vision::storage_fits(&ctx, bytes) => (w, bytes),
+                _ if stats_mask != 0 => return Ok(None),
+                Err(e) => return Err(e.into()),
+                Ok(bytes) => (w, bytes),
+            }
+        }
+        _ if stats_mask != 0 => return Ok(None),
+        (None, _) | (_, None) => return Err(inv_shape(first, "candidate output size overflows".into())),
+        (Some(_), Some(_)) => return Err(limit().into()),
+    };
+    if stats_mask != 0 {
+        for ((&(raw, sites, recs, ..), &iou), &cls) in parts.iter().zip(ious).zip(classes) {
+            for t in [raw, sites, recs, iou, cls] {
+                let Ok(bytes) = elem(t.dtype()).buffer_bytes(t.numel()) else { return Ok(None) };
+                if !super::vision::storage_fits(&ctx, bytes) {
+                    return Ok(None);
+                }
+            }
+        }
     }
 
     let _p =
@@ -445,7 +477,7 @@ pub fn detect_decode_sites_with_iou_stats(
                 DecodeIouLevel { raw, sites, recs, iou, cls, cap, w, hw, nc, stride, start }
             })
             .collect();
-    let out = backend.ctx.alloc(elem(CoreDType::U32).buffer_bytes(total_len).core()?.max(4)).core()?;
+    let out = backend.ctx.alloc(out_bytes.max(4)).core()?;
     detect_sites::decode_sites_with_iou_stats(
         &backend.ctx,
         &dl,

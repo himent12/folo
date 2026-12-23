@@ -1258,7 +1258,7 @@ multiply-adds per stage and avoids writing an expanded input tensor.
 | Nano (v1) | 20×20 | 256 + 128 | 128 | 39,321,600 |
 | Nano (v1) | 40×40 | 128 + 128 | 64 | 39,321,600 |
 | Nano (v2 / v2-n-plus) | 20×20 | 192 + 128 | 128 | 29,491,200 |
-| Nano (v2-n-plus) | 40×40 | 128 + 128 + 32 | 64 | 39,321,600 |
+| Nano (v2 / v2-n-plus) | 40×40 | 128 + 128 + 32 | 64 | 39,321,600 |
 | Small (v1) | 20×20 | 512 + 256 | 256 | 157,286,400 |
 | Small (v1) | 40×40 | 256 + 256 | 128 | 157,286,400 |
 | Small (v2) | 20×20 | 384 + 256 | 256 | 117,964,800 |
@@ -1286,12 +1286,14 @@ expansion and the existing concatenated projection.
 Training keeps its original operations. The [ONNX exporter](VISION.md#project-before-upsampling)
 can project the coarse grid separately when you request `--project-neck`.
 
-`cargo bench -p folo-gpu --bench project` disables tensor cores for this
-comparison and checks every output bit against expansion followed by
-`conv2d_act_cat`. After two warm-up pairs it reports median microseconds
-from nine alternating pairs of 64 calls, with synchronization after each
-group. The unit test checks selected pixels separately with a scalar CPU
-loop and starts both GPU outputs with NaNs to catch missing writes.
+`cargo bench -p folo-gpu --bench project` sweeps `f32`, non-TC `f16`, and (with
+`FOLO_GPU_TENSOR_CORES=1`) `f16tc` at `B = 1` and `B = 16` across all eight neck
+tuples above, comparing `try_project_upcat2x` against `upsample_nearest2d(2)` +
+`conv2d_act_cat` (verifying accuracy on every shape and precision). After two
+warm-up pairs it reports median microseconds from nine alternating pairs of 32
+calls, with synchronization after each group. The unit test checks selected
+pixels separately with a scalar CPU loop and starts both GPU outputs with NaNs
+to catch missing writes.
 
 ##### Colab T4 results
 
