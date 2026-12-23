@@ -32,6 +32,7 @@ export interface ReviewGateDeps {
   readonly datasets: Resource<Dataset[]>;
   readonly labelJobs: Resource<LabelJob[] | undefined>;
   readonly videoSplitsConfirmed: { get(): boolean };
+  readonly hasRandomHoldoutGuard: { get(): boolean };
   readonly isAlive: () => boolean;
   readonly captureToken: () => WorkflowToken;
   readonly isCurrent: (tok: WorkflowToken) => boolean;
@@ -115,7 +116,9 @@ export function createReviewAndEvalState(deps: ReviewGateDeps) {
     if (!ds || !base || classesMatchExactOrder(ds.classes, base.classes)) return null;
     return `Exported dataset classes ${formatClassListPreview(ds.classes)} do not match base checkpoint "${base.name}" classes ${formatClassListPreview(base.classes)} in exact order. Fine-tuning can adapt the detection head, but Step 4 /api/val requires matching class lists in identical order to score "${base.name}" on this dataset.`;
   });
-  const randomDiscardsHoldout = computed(() => exportSplitStrategy.get() === 'random' && reservedTestTotal.get() > 0);
+  const randomDiscardsHoldout = computed(() =>
+    exportSplitStrategy.get() === 'random' && (reservedTestTotal.get() > 0 || !deps.hasRandomHoldoutGuard.get()),
+  );
   const blockedByRandomHoldout = computed(() => randomDiscardsHoldout.get() && !allowRandomDiscardHoldout.get());
 
   // ---------- Step 4 signals ----------
@@ -289,8 +292,10 @@ export function createReviewAndEvalState(deps: ReviewGateDeps) {
         unreviewedTotal.set(0);
         unreviewedTestImages.set([]);
         reservedTestTotal.set(0);
-        exportedDataset.set(null);
-        exportedForJobId.set(null);
+        if (snapExportSeq === exportSeq) {
+          exportedDataset.set(null);
+          exportedForJobId.set(null);
+        }
       } finally {
         if (jobAbort === ctrl) {
           jobAbort = null;

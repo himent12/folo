@@ -81,6 +81,7 @@ async fn provenance_model_proposals_empty_frames_and_validation() {
     let features = system["features"].as_array().unwrap();
     assert!(features.contains(&json!("label_provenance")), "{system}");
     assert!(features.contains(&json!("label_video_splits")), "{system}");
+    assert!(features.contains(&json!("label_random_holdout_guard")), "{system}");
 
     let job: LabelJob =
         f.app.post("/api/label/jobs", json!({ "name": "court-al", "classes": ["player", "ball"] })).await;

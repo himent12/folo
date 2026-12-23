@@ -40,6 +40,8 @@ pub const FEATURE_LABEL_IMAGE_PATH: &str = "label_image_path";
 pub const FEATURE_LABEL_PROVENANCE: &str = "label_provenance";
 /// [`SystemResponse::features`](crate::SystemResponse::features): `POST /api/label/jobs/{id}/dataset` and `POST /api/label/jobs/{id}/dataset/preview` honour `reviewed_only`, `split_strategy`, `guard_gap_s`, `dedup_dhash_distance`, `dedup_local_luma`, `val_clips` and `test_clips`.
 pub const FEATURE_LABEL_VIDEO_SPLITS: &str = "label_video_splits";
+/// [`SystemResponse::features`](crate::SystemResponse::features): `POST /api/label/jobs/{id}/dataset` and `POST /api/label/jobs/{id}/dataset/preview` atomically enforce `refuse_discarding_test_holdout` against the export job snapshot.
+pub const FEATURE_LABEL_RANDOM_HOLDOUT_GUARD: &str = "label_random_holdout_guard";
 
 defaults! { fn default_val_fraction() -> f32 = 0.2; }
 

@@ -194,8 +194,17 @@ export default function FineTunePanel(props: { s: VideoWorkflowState }) {
                   <div class="banner-body">
                     <p class="banner-title">Random split discards the untouched test holdout</p>
                     <p class="banner-text">
-                      This job has {count(s.reservedTestTotal.get(), 'reserved untouched test frame')}. Random export ignores
-                      clip boundaries and test reservations, allowing reserved test frames to enter training with 0 test frames held out.
+                      {s.reservedTestTotal.get() > 0 ? (
+                        <>
+                          This job has {count(s.reservedTestTotal.get(), 'reserved untouched test frame')}. Random export ignores
+                          clip boundaries and test reservations, allowing reserved test frames to enter training with 0 test frames held out.
+                        </>
+                      ) : (
+                        <>
+                          This server does not advertise atomic random holdout protection (<code>label_random_holdout_guard</code>).
+                          Random export ignores clip boundaries and any concurrently uploaded test reservations, so explicit opt-in is required.
+                        </>
+                      )}
                     </p>
                     <div class="holdout-optin">
                       <Switch

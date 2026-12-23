@@ -8,8 +8,19 @@ import type { SelectionReason } from '$lib/video/signals';
 
 export const VIDEO_PROVENANCE_FEATURE = 'label_provenance';
 export const VIDEO_SPLITS_FEATURE = 'label_video_splits';
+export const VIDEO_RANDOM_HOLDOUT_GUARD_FEATURE = 'label_random_holdout_guard';
 
 export type VideoFeatureState = 'confirmed' | 'unsupported' | 'pending';
+
+/** Returns true iff the server positively advertises `feature`. */
+export function hasVideoFeature(
+  system: SystemInfo | undefined,
+  hubFeatures: readonly string[] | null,
+  feature: string,
+): boolean {
+  const list = system ? (system.features ?? []) : hubFeatures;
+  return Array.isArray(list) && list.includes(feature);
+}
 
 /**
  * Positively confirms that the connected server advertises both `label_provenance` and

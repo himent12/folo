@@ -1164,8 +1164,9 @@ exported more than once.
   file; unreviewed empty model proposals are excluded whenever `reviewed_only: true`).
   Under `split_strategy: "random"` (the default), images are shuffled with `seed` and `round(n · val_fraction)` go to
   `val` (`val_fraction` in `0..=0.5`, else `400 invalid_body`; at least one image stays in `train`). When
-  `refuse_discarding_test_holdout: true` is also supplied, the server atomically rejects export (`400 invalid_dataset`)
-  against the job snapshot if any image carries `provenance.split_hint: "test"`.
+  `refuse_discarding_test_holdout: true` is also supplied (feature `label_random_holdout_guard`), the server
+  atomically rejects export (`400 invalid_dataset`) against the job snapshot if any image carries
+  `provenance.split_hint: "test"`.
   Under `split_strategy: "temporal_blocks"` (feature `label_video_splits`), images are partitioned without temporal
   leakage: explicit `test_clips` are placed in the untouched `test` split while preserving `provenance.split_hint:
   "test"` on unlisted clips (unless explicitly reassigned to `val` by `val_clips`, which emits a warning); among the

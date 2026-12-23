@@ -30,9 +30,9 @@ import {
 } from './classMap';
 import { consumePendingVideoHandoff } from './handoffStore';
 import {
-  clampFloat, clampInt, createDemoLoopedStressClip, createDemoThreeClips, isAbort, NONE_OPTION,
-  suggestVideoJobName, videoFeatureState, type ClipEntry, type ReasonFilter, type RuntimeChoice,
-  type SplitFilter, type VideoStep,
+  clampFloat, clampInt, createDemoLoopedStressClip, createDemoThreeClips, hasVideoFeature, isAbort, NONE_OPTION,
+  suggestVideoJobName, VIDEO_RANDOM_HOLDOUT_GUARD_FEATURE, videoFeatureState, type ClipEntry, type ReasonFilter,
+  type RuntimeChoice, type SplitFilter, type VideoStep,
 } from './helpers';
 import { createReviewAndEvalState, type WorkflowToken } from './reviewGateState';
 
@@ -78,6 +78,9 @@ export function createVideoActiveLearningState() {
   const videoSplitsUnsupported = computed(() => !unsupported.get() && videoFeatureStatus.get() === 'unsupported');
   const videoSplitsConfirmed = computed(() => !unsupported.get() && videoFeatureStatus.get() === 'confirmed');
   const videoSplitsPending = computed(() => !unsupported.get() && videoFeatureStatus.get() === 'pending');
+  const hasRandomHoldoutGuard = computed(() =>
+    videoSplitsConfirmed.get() && hasVideoFeature(system.data, hub.features, VIDEO_RANDOM_HOLDOUT_GUARD_FEATURE),
+  );
 
   const probedWasm = signal<boolean | null>(null);
   const servedHere = computed(() => hub.api.mock || servedBy(hub.serverUrl));
@@ -201,7 +204,7 @@ export function createVideoActiveLearningState() {
 
   // ---------- Step 3 & Step 4 controller ----------
   const step34 = createReviewAndEvalState({
-    step, models, datasets, labelJobs, videoSplitsConfirmed,
+    step, models, datasets, labelJobs, videoSplitsConfirmed, hasRandomHoldoutGuard,
     isAlive: () => alive, captureToken, isCurrent,
   });
 
@@ -798,7 +801,7 @@ export function createVideoActiveLearningState() {
 
   return {
     step, handoffNote, system, models, datasets, labelJobs,
-    unsupported, videoSplitsUnsupported, videoSplitsConfirmed, videoSplitsPending,
+    unsupported, videoSplitsUnsupported, videoSplitsConfirmed, videoSplitsPending, hasRandomHoldoutGuard,
     webgpu, wasmSupported, wasmDisabledReason,
     // Step 1
     clips, readyClips, hasSyntheticClips, hasLoopedStressClip, dragging,
