@@ -27,10 +27,13 @@ use self::convert::{Core, elem, strided_of};
 #[cfg(test)]
 pub(crate) use self::encode::conv_input;
 pub use self::plan::{ForwardPlans, Tensors};
-pub use self::sites::detect_decode_sites_with_iou;
+pub use self::sites::{
+    detect_decode_sites_with_iou, detect_decode_sites_with_iou_stats, detect_decode_sites_with_stats,
+};
 pub use self::vision::{
-    color_feedback, group_norm_film_act, motion_feedback, qk_rmsnorm_rope2d, try_forecast_midpoint,
-    try_project_upcat2x,
+    color_feedback, detect_candidates_with_stats, effective_storage_limit, group_norm_film_act,
+    motion_feedback, qk_rmsnorm_rope2d, set_storage_preflight_cap, storage_fits_limit, try_forecast_midpoint,
+    try_project_upcat2x, try_sppf_maxpool3,
 };
 use crate::context::GpuContext;
 use crate::error::GpuError;

@@ -358,6 +358,12 @@ impl_fuse!(Sppf => cv1, cv2);
 impl Forward for Sppf {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let y0 = self.cv1.forward(x)?;
+        if self.k == 5
+            && !folo_core::is_grad_enabled()
+            && let Some(cat) = folo_gpu::try_sppf_maxpool3(&y0)?
+        {
+            return self.cv2.forward(&cat);
+        }
         let pool = |t: &Tensor| t.max_pool2d(self.k, 1, self.k / 2);
         let y1 = pool(&y0)?;
         let y2 = pool(&y1)?;

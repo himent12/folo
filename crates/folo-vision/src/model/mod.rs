@@ -537,7 +537,10 @@ impl FoloModel {
         y = t(9, b.sppf.forward(&y)?);
         let x10 = t(10, b.psa.forward(&y)?);
         drop(y);
-        let reuse = !traced && nano;
+        let reuse = !traced
+            && self.fused
+            && !self.is_training()
+            && (self.config.scale == "n" || (self.config.scale == "s" && x.device().is_gpu()));
         let mut upcat = |l, block: &C3k2, low: &Tensor, skip: &Tensor| {
             if reuse {
                 block.forward_upcat(low, skip)

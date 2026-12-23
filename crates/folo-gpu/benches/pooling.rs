@@ -8,7 +8,7 @@ use folo_gpu::kernels::pooling::{self, Window2d};
 
 fn main() {
     let Some(ctx) = common::init_ctx("pooling") else { return };
-    let [a, b] = [0; 2].map(|_| common::alloc_zeroed(&ctx, DType::F32.bytes(16 * 128 * 160 * 160)));
+    let [a, b_buf] = [0; 2].map(|_| common::alloc_zeroed(&ctx, DType::F32.bytes(16 * 128 * 160 * 160)));
     let idx = common::alloc_zeroed(&ctx, DType::F32.bytes(16 * 128 * 80 * 80 * 2));
     println!("{:<52} {:>10} {:>10}", "case", "ms", "GB/s");
     let run = |name: String, traffic: f64, f: &mut dyn FnMut()| {
@@ -25,8 +25,32 @@ fn main() {
         ] {
             let (oh, ow) = win.output(h, w).unwrap();
             run(format!("{label} {dt:?}"), (planes * (h * w + oh * ow)) as f64 * eb, &mut || {
-                pooling::max_pool2d(&ctx, a.raw(), b.raw(), planes, h, w, &win, dt).unwrap();
+                pooling::max_pool2d(&ctx, a.raw(), b_buf.raw(), planes, h, w, &win, dt).unwrap();
             });
+        }
+        for (label, b, c, h, w) in [
+            ("sppf_unfused 3x5x5 [1,128,20,20]", 1, 128, 20, 20),
+            ("sppf_unfused 3x5x5 [16,128,20,20]", 16, 128, 20, 20),
+            ("sppf_unfused 3x5x5 [1,256,20,20]", 1, 256, 20, 20),
+            ("sppf_unfused 3x5x5 [16,256,20,20]", 16, 256, 20, 20),
+            ("sppf_unfused 3x5x5 [16,192,40,40]", 16, 192, 40, 40),
+        ] {
+            let win = Window2d::square(5, 1, 2);
+            let planes = b * c;
+            let traffic_unfused = (6 * planes * h * w) as f64 * eb;
+            let traffic_fused = (5 * planes * h * w) as f64 * eb;
+            run(format!("{label} {dt:?}"), traffic_unfused, &mut || {
+                pooling::max_pool2d(&ctx, a.raw(), b_buf.raw(), planes, h, w, &win, dt).unwrap();
+                pooling::max_pool2d(&ctx, b_buf.raw(), a.raw(), planes, h, w, &win, dt).unwrap();
+                pooling::max_pool2d(&ctx, a.raw(), b_buf.raw(), planes, h, w, &win, dt).unwrap();
+            });
+            run(
+                format!("{} {dt:?}", label.replacen("sppf_unfused", "sppf_maxpool3", 1)),
+                traffic_fused,
+                &mut || {
+                    pooling::sppf_maxpool3(&ctx, a.raw(), b_buf.raw(), [b, c, h, w], dt).unwrap();
+                },
+            );
         }
         for (label, planes, h, w, k, p) in [
             ("max_idx SPPF 5x5 s1 [16,256,20,20]", 16 * 256, 20, 20, 5, 2),
@@ -37,12 +61,28 @@ fn main() {
             let (oh, ow) = win.output(h, w).unwrap();
             let traffic = (planes * h * w) as f64 * eb + (planes * oh * ow) as f64 * (eb + 8.0);
             run(format!("{label} {dt:?}"), traffic, &mut || {
-                pool_grad::max_pool2d_indices(&ctx, a.raw(), b.raw(), idx.raw(), (planes, h, w), &win, dt)
-                    .unwrap();
+                pool_grad::max_pool2d_indices(
+                    &ctx,
+                    a.raw(),
+                    b_buf.raw(),
+                    idx.raw(),
+                    (planes, h, w),
+                    &win,
+                    dt,
+                )
+                .unwrap();
             });
             run(format!("{} {dt:?}", label.replacen("max_idx", "max_bwd", 1)), traffic, &mut || {
-                pool_grad::max_pool2d_backward(&ctx, b.raw(), idx.raw(), a.raw(), (planes, h, w), &win, dt)
-                    .unwrap();
+                pool_grad::max_pool2d_backward(
+                    &ctx,
+                    b_buf.raw(),
+                    idx.raw(),
+                    a.raw(),
+                    (planes, h, w),
+                    &win,
+                    dt,
+                )
+                .unwrap();
             });
         }
         for (label, planes, h, w) in [
@@ -51,8 +91,15 @@ fn main() {
             ("upsample_bwd 2x2 [16,128,160->80]", 16 * 128, 80, 80),
         ] {
             run(format!("{label} {dt:?}"), (planes * 5 * h * w) as f64 * eb, &mut || {
-                pool_grad::upsample_nearest2d_backward(&ctx, a.raw(), b.raw(), (planes, h, w), (2, 2), dt)
-                    .unwrap();
+                pool_grad::upsample_nearest2d_backward(
+                    &ctx,
+                    a.raw(),
+                    b_buf.raw(),
+                    (planes, h, w),
+                    (2, 2),
+                    dt,
+                )
+                .unwrap();
             });
         }
         let avg2 = Pool2d { kernel: (2, 2), stride: (2, 2), padding: (0, 0) };
@@ -61,10 +108,11 @@ fn main() {
         {
             let traffic = (planes * (h * w + (h / 2) * (w / 2))) as f64 * eb;
             run(format!("avg_pool 2x2 s2 fwd {label} {dt:?}"), traffic, &mut || {
-                pool_grad::avg_pool2d(&ctx, a.raw(), b.raw(), (planes, h, w), &avg2, dt).unwrap();
+                pool_grad::avg_pool2d(&ctx, a.raw(), b_buf.raw(), (planes, h, w), &avg2, dt).unwrap();
             });
             run(format!("avg_pool 2x2 s2 bwd {label} {dt:?}"), traffic, &mut || {
-                pool_grad::avg_pool2d_backward(&ctx, b.raw(), a.raw(), (planes, h, w), &avg2, dt).unwrap();
+                pool_grad::avg_pool2d_backward(&ctx, b_buf.raw(), a.raw(), (planes, h, w), &avg2, dt)
+                    .unwrap();
             });
         }
     }
@@ -76,10 +124,11 @@ fn main() {
     ] {
         let traffic = (planes * (h * w + 1)) as f64 * 4.0;
         run(format!("adaptive_avg GAP 1x1 fwd {label}"), traffic, &mut || {
-            pool_grad::adaptive_avg_pool2d(&ctx, a.raw(), b.raw(), (planes, h, w), (1, 1)).unwrap();
+            pool_grad::adaptive_avg_pool2d(&ctx, a.raw(), b_buf.raw(), (planes, h, w), (1, 1)).unwrap();
         });
         run(format!("adaptive_avg GAP 1x1 bwd {label}"), traffic, &mut || {
-            pool_grad::adaptive_avg_pool2d_backward(&ctx, b.raw(), a.raw(), (planes, h, w), (1, 1)).unwrap();
+            pool_grad::adaptive_avg_pool2d_backward(&ctx, b_buf.raw(), a.raw(), (planes, h, w), (1, 1))
+                .unwrap();
         });
     }
 }

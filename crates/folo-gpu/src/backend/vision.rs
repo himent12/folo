@@ -1,6 +1,8 @@
 //! Vision & detector [`GpuBackend`] op wrappers (`detect_candidates_with_iou`, `peak_suppress`,
 //! `peak_suppress_backward`).
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use folo_core::backend::{DetectDecode, View};
 use folo_core::{DType as CoreDType, Error, NormAct, Result, Shape, Storage};
 
@@ -10,6 +12,7 @@ use super::{BACKEND_NAME, GpuBackend};
 use crate::context::GpuContext;
 use crate::error::GpuError;
 use crate::kernels::peak_suppress::{self, PeakSuppressConfig, PeakSuppressGradOut};
+use crate::kernels::pooling;
 use crate::kernels::strided;
 use crate::kernels::vision::{self, AdagnAct, AdagnActConfig, AdagnFilmBuf, QkRmsNormRope2dConfig};
 use crate::pool::GpuBuffer;
@@ -20,6 +23,84 @@ fn check_shape_eq(op: &'static str, expected: &[usize], actual: &Shape) -> Resul
         return Err(Error::ShapeMismatch { op, lhs: Shape::new(expected), rhs: actual.clone() });
     }
     Ok(())
+}
+
+static STORAGE_PREFLIGHT_CAP: AtomicU64 = AtomicU64::new(0);
+
+/// Test-only override capping [`effective_storage_limit`] (pass `None` to clear). Returns the previous cap.
+#[doc(hidden)]
+pub fn set_storage_preflight_cap(cap: Option<u64>) -> Option<u64> {
+    let prev = STORAGE_PREFLIGHT_CAP.swap(cap.unwrap_or(0), Ordering::Relaxed);
+    (prev > 0).then_some(prev)
+}
+
+/// Effective single-storage-buffer byte ceiling for `ctx` (honoring any test preflight cap).
+pub(super) fn ctx_storage_limit(ctx: &GpuContext) -> u64 {
+    let hw = ctx.caps().max_buffer_size.min(ctx.caps().max_storage_buffer_binding_size);
+    let cap = STORAGE_PREFLIGHT_CAP.load(Ordering::Relaxed);
+    if cap > 0 { hw.min(cap) } else { hw }
+}
+
+/// Effective single-storage-buffer byte ceiling for a `folo-gpu` device (`None` on CPU / unknown device).
+pub fn effective_storage_limit(dev: folo_core::Device) -> Option<u64> {
+    super::context_for(dev).map(|ctx| ctx_storage_limit(&ctx))
+}
+
+/// Checks whether a storage buffer of `bytes` fits within `limit` after pool size-class rounding.
+pub fn storage_fits_limit(limit: u64, bytes: u64) -> bool {
+    crate::memory_budget::aligned_within_limit(bytes.max(4), limit).is_some()
+}
+
+/// Checks whether a storage buffer of `bytes` fits within `ctx`'s per-buffer and storage-binding limits.
+pub(super) fn storage_fits(ctx: &GpuContext, bytes: u64) -> bool {
+    storage_fits_limit(ctx_storage_limit(ctx), bytes)
+}
+
+/// Fused single-dispatch 3-stage `5×5` stride-1 pad-2 max-pool-and-concat for SPPF blocks:
+/// `[B, C, H, W] -> [B, 4*C, H, W]`, bit-exact with `cat([x, maxpool5(x), maxpool5^2(x), maxpool5^3(x)], dim=1)`.
+///
+/// Returns `Ok(None)` when gradients are enabled, `x` is not a dense-capable `F32`/`F16` GPU tensor (or `F16`
+/// without `shader-f16`), any dimension is zero, the output exceeds `u32` indexing, or the input/fused output
+/// exceeds the adapter's storage-buffer binding limit.
+pub fn try_sppf_maxpool3(x: &folo_core::Tensor) -> Result<Option<folo_core::Tensor>> {
+    const OP: &str = "sppf_maxpool3";
+    let dev = x.device();
+    let dt = x.dtype();
+    if folo_core::is_grad_enabled() || dev.is_cpu() || !matches!(dt, CoreDType::F32 | CoreDType::F16) {
+        return Ok(None);
+    }
+    let Ok((b, c, h, w)) = x.dims4() else { return Ok(None) };
+    if b == 0 || c == 0 || h == 0 || w == 0 {
+        return Ok(None);
+    }
+    let Some(out_c) = c.checked_mul(4) else { return Ok(None) };
+    let Some(in_elems) = b.checked_mul(c).and_then(|v| v.checked_mul(h)).and_then(|v| v.checked_mul(w))
+    else {
+        return Ok(None);
+    };
+    let Some(out_elems) = in_elems.checked_mul(4) else { return Ok(None) };
+    if out_elems > u32::MAX as usize {
+        return Ok(None);
+    }
+    let Some(ctx) = super::context_for(dev) else { return Ok(None) };
+    if ctx.caps().max_storage_buffers < 2
+        || ctx.caps().max_workgroup_storage < 5824
+        || (dt == CoreDType::F16 && !ctx.caps().shader_f16)
+    {
+        return Ok(None);
+    }
+    let (Ok(in_bytes), Ok(out_bytes)) = (elem(dt).buffer_bytes(in_elems), elem(dt).buffer_bytes(out_elems))
+    else {
+        return Ok(None);
+    };
+    if !storage_fits(&ctx, in_bytes) || !storage_fits(&ctx, out_bytes) {
+        return Ok(None);
+    }
+    let _p = profile::scope(|| format!("sppf_maxpool3 {b}x{c}x{h}x{w} {dt:?}"));
+    let xd = dense_gpu_tensor(&ctx, x, OP)?;
+    let out = ctx.alloc(out_bytes).core()?;
+    pooling::sppf_maxpool3(&ctx, xd.raw(), out.raw(), [b, c, h, w], kdt(dt)).core()?;
+    super::tensor_from_buffer(dev, dt, [b, out_c, h, w], out).map(Some)
 }
 
 /// Fused projection of a nearest-neighbor doubled grid and one or two skips, with
@@ -55,11 +136,9 @@ pub fn try_project_upcat2x(
     let Some(ctx) = super::context_for(dev) else {
         return Ok(None);
     };
-    if ctx.summary().vendor != 0x10de
-        || ctx.summary().backend != "Vulkan"
-        || ctx.caps().max_storage_buffers < 6
+    if ctx.caps().max_storage_buffers < 6
         || ctx.caps().max_workgroup_storage < 8256
-        || (dt == CoreDType::F16 && (!ctx.caps().shader_f16 || ctx.tensor_cores()))
+        || (dt == CoreDType::F16 && (!ctx.caps().shader_f16 || (ctx.tensor_cores() && !p.prefer_over_coop())))
     {
         return Ok(None);
     }
@@ -75,9 +154,9 @@ pub fn try_project_upcat2x(
         }
         None => None,
     };
-    let out = ctx.alloc(kdt(dt).bytes(p.out * 4 * p.h * p.w)).core()?;
+    let out = ctx.alloc(kdt(dt).bytes(p.batch * p.out * 4 * p.h * p.w)).core()?;
     p.run(&ctx, [&x, &s, d.as_ref().unwrap_or(ctx.dummy()), &w, &b, out.raw()], kdt(dt)).core()?;
-    super::tensor_from_buffer(dev, dt, [1, p.out, p.h * 2, p.w * 2], out).map(Some)
+    super::tensor_from_buffer(dev, dt, [p.batch, p.out, p.h * 2, p.w * 2], out).map(Some)
 }
 
 /// Average two equal-shaped, contiguous GPU predictions in a single dispatch.
@@ -500,6 +579,149 @@ pub fn qk_rmsnorm_rope2d(
     super::tensor_from_buffer(dev, x_dt, [batch, heads, seq_len, head_dim], out)
 }
 
+/// Decode raw detection-head outputs into `U32 [B, 1 + W·A]` candidate records on a `folo-gpu` device,
+/// optionally fusing `iou_raw` (`iou_alpha` in `0..=1`) and packing inline DFL side moments
+/// (`DETECT_STATS_MOMENTS`) and/or mean 4-side Shannon entropy (`DETECT_STATS_ENTROPY`) into each
+/// `detect_record_words(stats_mask)`-word record in one single-pass dispatch.
+///
+/// Returns `Ok(None)` when `box_raw` is not on a `folo-gpu` device, lacks 5 storage buffers, uses `F16`
+/// without `shader-f16`, or when `stats_mask != 0` and the wider output or bound input buffer exceeds the
+/// adapter's storage-buffer binding limit (allowing callers to fall back to compact 7-word decode + `dfl_stats`).
+#[allow(clippy::too_many_arguments)]
+pub fn detect_candidates_with_stats(
+    box_raw: &folo_core::Tensor,
+    cls_raw: &folo_core::Tensor,
+    iou_raw: Option<&folo_core::Tensor>,
+    anchors: &folo_core::Tensor,
+    p: &DetectDecode,
+    iou_alpha: f32,
+    stats_mask: u32,
+) -> Result<Option<folo_core::Tensor>> {
+    const OP: &str = "detect_candidates";
+    let dev = box_raw.device();
+    let Some(ctx) = super::context_for(dev) else { return Ok(None) };
+    let box_dt = box_raw.dtype();
+    if ctx.caps().max_storage_buffers < 5 || (box_dt == CoreDType::F16 && !ctx.caps().shader_f16) {
+        return Ok(None);
+    }
+    let inv_arg = |msg: String| Error::InvalidArgument { op: OP, msg };
+    let inv_shape = |msg: String| Error::InvalidShape { op: OP, shape: box_raw.shape().clone(), msg };
+    let check_dt = |t: &folo_core::Tensor, expected: CoreDType| -> Result<()> {
+        if t.dtype() != expected {
+            Err(Error::DTypeMismatch { op: OP, expected, got: t.dtype() })
+        } else {
+            Ok(())
+        }
+    };
+
+    if !iou_alpha.is_finite() || !(0.0..=1.0).contains(&iou_alpha) {
+        return Err(inv_arg(format!("iou_alpha must be in 0..=1, got {iou_alpha}")));
+    }
+    if stats_mask > (vision::DETECT_STATS_MOMENTS | vision::DETECT_STATS_ENTROPY) {
+        return Err(inv_arg(format!("invalid stats_mask {stats_mask}")));
+    }
+    if p.reg_max == 0 || p.num_classes == 0 {
+        return Err(inv_arg(format!("reg_max and num_classes must be non-zero ({p:?})")));
+    }
+    for t in [cls_raw, anchors].into_iter().chain(iou_raw) {
+        if t.device() != dev {
+            return Err(Error::DeviceMismatch { op: OP, lhs: dev, rhs: t.device() });
+        }
+    }
+    if !matches!(box_dt, CoreDType::F32 | CoreDType::F16) {
+        return Err(Error::UnsupportedDType { op: OP, dtype: box_dt });
+    }
+    check_dt(cls_raw, box_dt)?;
+    check_dt(anchors, CoreDType::F32)?;
+    if let Some(iou) = iou_raw {
+        check_dt(iou, box_dt)?;
+    }
+    let box_ch =
+        p.reg_max.checked_mul(4).ok_or_else(|| inv_shape(format!("4 * reg_max overflows ({p:?})")))?;
+    let [b, r, a] = *box_raw.dims() else {
+        return Err(inv_shape("expected [B, 4 * reg_max, A]".into()));
+    };
+    if a == 0 || r != box_ch {
+        return Err(inv_shape(format!("expected [{b}, {box_ch}, A] with A > 0")));
+    }
+    check_shape_eq(OP, &[b, p.num_classes, a], cls_raw.shape())?;
+    check_shape_eq(OP, &[3, a], anchors.shape())?;
+    if let Some(iou) = iou_raw {
+        check_shape_eq(OP, &[b, 1, a], iou.shape())?;
+    }
+
+    let rec_words = vision::detect_record_words(stats_mask);
+    let row_words = rec_words.checked_mul(a).and_then(|n| n.checked_add(1));
+    let words = row_words.and_then(|row| b.checked_mul(row));
+    let ba = b.checked_mul(a).ok_or_else(|| inv_shape("batch * anchors overflows".into()))?;
+    let max_in = ba
+        .checked_mul(p.num_classes.max(box_ch))
+        .ok_or_else(|| inv_shape("head input size overflows".into()))?;
+    let use_iou = iou_raw.filter(|_| iou_alpha > 0.0);
+    let (row_words, out_bytes) = match words {
+        Some(w) if w <= u32::MAX as usize && (max_in as u64) <= u32::MAX as u64 => {
+            match elem(CoreDType::U32).buffer_bytes(w) {
+                Ok(bytes) if stats_mask == 0 || storage_fits(&ctx, bytes) => (row_words.unwrap(), bytes),
+                _ if stats_mask != 0 => return Ok(None),
+                Err(e) => return Err(e.into()),
+                Ok(bytes) => (row_words.unwrap(), bytes),
+            }
+        }
+        _ if stats_mask != 0 => return Ok(None),
+        None => return Err(inv_shape("candidate output size overflows".into())),
+        Some(_) => return Err(GpuError::Limit("detect_candidates: head too large".into()).into()),
+    };
+    if stats_mask != 0 {
+        for t in [box_raw, cls_raw, anchors].into_iter().chain(use_iou) {
+            let Ok(bytes) = elem(t.dtype()).buffer_bytes(t.numel()) else { return Ok(None) };
+            if !storage_fits(&ctx, bytes) {
+                return Ok(None);
+            }
+        }
+    }
+
+    let _p = profile::scope(|| {
+        format!(
+            "detect_candidates {b}x{a} nc={} iou={} stats={stats_mask}",
+            p.num_classes,
+            use_iou.is_some() as u8
+        )
+    });
+    let backend = GpuBackend::new(ctx, dev);
+    // Hold one deduplicated read lock per distinct `StorageCell` across gather and dispatch so
+    // views sharing a cell never self-deadlock and no borrowed input buffer can be replaced mid-dispatch.
+    let inputs: Vec<&folo_core::Tensor> = [box_raw, cls_raw, anchors].into_iter().chain(use_iou).collect();
+    let out = folo_core::Tensor::with_views(&inputs, |views| -> Result<GpuBuffer> {
+        let (bv, cv, av, iv) = (views[0], views[1], views[2], views.get(3).copied());
+        for v in [bv, cv, av].into_iter().chain(iv) {
+            backend.buf(&v)?;
+            backend.check_fits(&v, OP)?;
+        }
+        let (bd, cd, ad) = (backend.dense(&bv)?, backend.dense(&cv)?, backend.dense(&av)?);
+        let id = iv.as_ref().map(|v| backend.dense(v)).transpose()?;
+        let out = backend.ctx.alloc(out_bytes.max(4)).core()?;
+        vision::detect_candidates_with_iou_stats(
+            &backend.ctx,
+            bd.raw(),
+            cd.raw(),
+            id.as_ref().map(|d| d.raw()),
+            ad.raw(),
+            out.raw(),
+            b,
+            a,
+            p.num_classes,
+            p.reg_max,
+            p.conf,
+            if iv.is_some() { iou_alpha } else { 0.0 },
+            stats_mask,
+            kdt(box_dt),
+        )
+        .core()?;
+        Ok(out)
+    })?;
+    super::tensor_from_buffer(dev, CoreDType::U32, [b, row_words], out).map(Some)
+}
+
 impl GpuBackend {
     pub(super) fn run_detect_candidates(
         &self,
@@ -509,6 +731,20 @@ impl GpuBackend {
         anchors: View<'_>,
         p: &DetectDecode,
         iou_alpha: f32,
+    ) -> Result<Storage> {
+        self.run_detect_candidates_stats(box_raw, cls_raw, iou_raw, anchors, p, iou_alpha, 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_detect_candidates_stats(
+        &self,
+        box_raw: View<'_>,
+        cls_raw: View<'_>,
+        iou_raw: Option<View<'_>>,
+        anchors: View<'_>,
+        p: &DetectDecode,
+        iou_alpha: f32,
+        stats_mask: u32,
     ) -> Result<Storage> {
         const OP: &str = "detect_candidates";
         let inv_arg = |msg: String| Error::InvalidArgument { op: OP, msg };
@@ -526,6 +762,9 @@ impl GpuBackend {
         }
         if !iou_alpha.is_finite() || !(0.0..=1.0).contains(&iou_alpha) {
             return Err(inv_arg(format!("iou_alpha must be in 0..=1, got {iou_alpha}")));
+        }
+        if stats_mask > (vision::DETECT_STATS_MOMENTS | vision::DETECT_STATS_ENTROPY) {
+            return Err(inv_arg(format!("invalid stats_mask {stats_mask}")));
         }
         for v in [&box_raw, &cls_raw, &anchors].into_iter().chain(iou_raw.as_ref()) {
             self.buf(v)?;
@@ -553,7 +792,8 @@ impl GpuBackend {
         if let Some(iv) = &iou_raw {
             check_shape_eq(OP, &[b, 1, a], iv.shape())?;
         }
-        let words = vision::RECORD_WORDS
+        let rec_words = vision::detect_record_words(stats_mask);
+        let words = rec_words
             .checked_mul(a)
             .and_then(|n| n.checked_add(1))
             .and_then(|row| b.checked_mul(row))
@@ -567,12 +807,16 @@ impl GpuBackend {
         }
         let use_iou = iou_raw.filter(|_| iou_alpha > 0.0);
         let _p = profile::scope(|| {
-            format!("detect_candidates {b}x{a} nc={} iou={}", p.num_classes, use_iou.is_some() as u8)
+            format!(
+                "detect_candidates {b}x{a} nc={} iou={} stats={stats_mask}",
+                p.num_classes,
+                use_iou.is_some() as u8
+            )
         });
         self.alloc_wrap(CoreDType::U32, words, |out| {
             let (bd, cd, ad) = (self.dense(&box_raw)?, self.dense(&cls_raw)?, self.dense(&anchors)?);
             let id = use_iou.as_ref().map(|iv| self.dense(iv)).transpose()?;
-            vision::detect_candidates_with_iou(
+            vision::detect_candidates_with_iou_stats(
                 &self.ctx,
                 bd.raw(),
                 cd.raw(),
@@ -585,6 +829,7 @@ impl GpuBackend {
                 p.reg_max,
                 p.conf,
                 if use_iou.is_some() { iou_alpha } else { 0.0 },
+                stats_mask,
                 kdt(box_dt),
             )
             .core()
@@ -700,5 +945,32 @@ impl GpuBackend {
             da_buf.map(|b| self.wrap(CoreDType::F32, cfg.c, b)),
             dg_buf.map(|b| self.wrap(gate_dt, gate_n, b)),
         ])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn storage_limit_preflight_guards_sppf_and_wide_inline_records() {
+        let webgpu_128m = 128 * 1024 * 1024u64;
+        // 64 MiB SPPF input fits on its own, but fused 4*C output (256 MiB) exceeds 128 MiB -> fallback.
+        let in_64m = elem(CoreDType::F32).buffer_bytes(16 * 1024 * 1024).unwrap();
+        let out_256m = elem(CoreDType::F32).buffer_bytes(64 * 1024 * 1024).unwrap();
+        assert!(storage_fits_limit(webgpu_128m, in_64m));
+        assert!(!storage_fits_limit(webgpu_128m, out_256m));
+        // 16 MiB input -> 64 MiB fused output fits cleanly.
+        assert!(storage_fits_limit(
+            webgpu_128m,
+            elem(CoreDType::F32).buffer_bytes(16 * 1024 * 1024).unwrap()
+        ));
+
+        // Wide 16-word inline DFL records for a large batch can exceed 128 MiB while 7-word compact fits.
+        let (b, a) = (256usize, 8400usize);
+        let compact_bytes = elem(CoreDType::U32).buffer_bytes(b * (1 + 7 * a)).unwrap();
+        let wide_bytes = elem(CoreDType::U32).buffer_bytes(b * (1 + 16 * a)).unwrap();
+        assert!(storage_fits_limit(webgpu_128m, compact_bytes));
+        assert!(!storage_fits_limit(webgpu_128m, wide_bytes));
     }
 }

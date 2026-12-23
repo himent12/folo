@@ -27,7 +27,9 @@ use folo_core::{ClassSites, DType, Device, Tensor, no_grad};
 use folo_nn::{Conv2d, ConvBnAct, Forward, Module, Result};
 
 use super::head::{HeadLevel, HeadMode};
-use super::predict::{DflWants, candidates_of_records, dfl_stats_channels, dfl_stats_with, moment_bins};
+use super::predict::{
+    DflWants, candidates_of_records, dfl_stats_channels, dfl_stats_with, moment_bins, unpack_inline_records,
+};
 use super::{FoloModel, HeadOutput, ImageCandidates, each_tensor};
 use crate::decode::Anchors;
 use crate::nms::NmsConfig;
@@ -175,8 +177,8 @@ pub(crate) fn device_anchors_tensor(dev: Device, anchors: &Anchors, rm: usize) -
 }
 
 /// Shared tail of `sites_on_device` for both `FoloModel` and [`super::v2::FoloV2Model`]: decodes site boxes
-/// into candidate records and, when DFL stats are requested, appends site lists to the `u32` buffer and
-/// computes the `[B, ch, Σ cap]` DFL stats tensor.
+/// into candidate records, packing optional DFL moments/entropy inline inside the single-pass decode kernel
+/// whenever supported (zero extra `cat`/`dfl_stats` dispatches and one readback buffer).
 pub(crate) fn finish_sites_on_device(
     parts: Vec<SitePart>,
     rm: usize,
@@ -184,11 +186,39 @@ pub(crate) fn finish_sites_on_device(
     bins: Option<&Tensor>,
 ) -> Result<Option<Vec<Tensor>>> {
     let refs: Vec<_> = parts.iter().map(|(r, s, c, w, st, a)| (r, s, c, *w, *st, *a)).collect();
+    let stats_mask = (u32::from(wants.moments()) * folo_gpu::DETECT_STATS_MOMENTS)
+        | (u32::from(wants.ent) * folo_gpu::DETECT_STATS_ENTROPY);
+    if stats_mask != 0
+        && let Some(out) = folo_gpu::detect_decode_sites_with_stats(&refs, rm, stats_mask)?
+    {
+        return Ok(Some(vec![out]));
+    }
     let Some(out) = Tensor::detect_decode_sites(&refs, rm)? else { return Ok(None) };
     pack_site_records(parts, out, rm, wants, bins)
 }
 
+/// Largest batch chunk size `1..=total_b` whose `cb * per_batch_bytes` fits within `dev`'s effective
+/// storage-buffer limit (`total_b` on CPU or when the whole tensor fits).
+pub(super) fn max_batch_for_storage(dev: Device, total_b: usize, per_batch_bytes: usize) -> usize {
+    if total_b <= 1 || per_batch_bytes == 0 {
+        return total_b.max(1);
+    }
+    let Some(limit) = folo_gpu::effective_storage_limit(dev) else {
+        return total_b;
+    };
+    let mut cb = total_b.min((limit as usize / per_batch_bytes).max(1));
+    while cb > 1 && !folo_gpu::storage_fits_limit(limit, (cb as u64).saturating_mul(per_batch_bytes as u64)) {
+        cb -= 1;
+    }
+    cb
+}
+
 /// Keep the common no-stats path to one compact readback, also for quality-fused records.
+///
+/// When `wants.any_stats()` falls back here (e.g. because the wider inline record buffer exceeded the adapter's
+/// storage-buffer binding limit), this keeps `out` (`[B, 2 + 7·Σ cap]`) and each level's `sites` separate
+/// instead of concatenating them into an even larger `u32` buffer, and computes per-level DFL stats in
+/// storage-bounded batch chunks.
 pub(crate) fn pack_site_records(
     parts: Vec<SitePart>,
     out: Tensor,
@@ -199,14 +229,30 @@ pub(crate) fn pack_site_records(
     if !wants.any_stats() {
         return Ok(Some(vec![out]));
     }
-    // `Σ cap ≥ 3` columns, so the column kernels the dense `A` takes.
-    let raws: Vec<&Tensor> = parts.iter().map(|p| &p.0).collect();
-    let stats = dfl_stats_with(&Tensor::cat(&raws, 2)?, rm, bins, wants.moments(), wants.ent)?;
-    let mut u32_parts: Vec<&Tensor> = Vec::with_capacity(1 + parts.len());
-    u32_parts.push(&out);
-    u32_parts.extend(parts.iter().map(|p| &p.1));
-    let packed = Tensor::cat(&u32_parts, 1)?;
-    Ok(Some(vec![packed, stats]))
+    let dev = out.device();
+    let b = out.dims()[0];
+    let ch = dfl_stats_channels(wants.moments(), wants.ent);
+    let mut result = Vec::with_capacity(1 + 2 * parts.len());
+    result.push(out);
+    for (_, sites, ..) in &parts {
+        result.push(sites.clone());
+    }
+    for (raw, ..) in &parts {
+        let cap = raw.dims()[2];
+        let per_batch_bytes = ch.saturating_mul(cap).saturating_mul(4);
+        let cb = max_batch_for_storage(dev, b, per_batch_bytes);
+        if cb >= b {
+            result.push(dfl_stats_with(raw, rm, bins, wants.moments(), wants.ent)?);
+        } else {
+            let mut b0 = 0;
+            while b0 < b {
+                let n = cb.min(b - b0);
+                result.push(dfl_stats_with(&raw.narrow(0, b0, n)?, rm, bins, wants.moments(), wants.ent)?);
+                b0 += n;
+            }
+        }
+    }
+    Ok(Some(result))
 }
 
 /// Stride of global `anchor` from per-level `(cap, stride, start)` layout.
@@ -444,61 +490,70 @@ pub(crate) fn read_sites_for_strides(
             (GPU_SITE_SLOTS[l].min(hw), stride as f32, at)
         })
         .collect();
-    let total_words = out[0].dims()[1];
-    let has_stats = out.len() == 2;
-    let site_words: usize = if has_stats { layout.iter().map(|l| 1 + l.0).sum() } else { 0 };
-    let rec_words = total_words - site_words;
-    let (v, stats_host) = if has_stats
+    let b = out[0].dims()[0];
+    let rec_words = out[0].dims()[1];
+    let has_separate_stats = out.len() > 1;
+    let inline_stats = !has_separate_stats && wants.any_stats();
+    let stats_mask = if inline_stats {
+        (u32::from(wants.moments()) * folo_gpu::DETECT_STATS_MOMENTS)
+            | (u32::from(wants.ent) * folo_gpu::DETECT_STATS_ENTROPY)
+    } else {
+        0
+    };
+    let rec_stride = folo_gpu::detect_record_words(stats_mask);
+    let host_tensors: Option<Vec<Tensor>> = if has_separate_stats
         && wants.any_stats()
-        && out[0].device() == out[1].device()
+        && out.iter().all(|t| t.device() == out[0].device())
         && let Some(ctx) = folo_gpu::context_for(out[0].device())
     {
-        // Batch the packed records/sites readback and DFL stats readback into one GPU round-trip.
-        let mut host = folo_gpu::download_many(&ctx, &[&out[0], &out[1]])?;
-        let stats_raw = host.pop().expect("stats").to_vec::<f32>()?;
-        let recs_raw = host.pop().expect("records").to_vec::<u32>()?;
-        (recs_raw, Some(stats_raw))
+        // Batch the records, per-level site lists, and chunked DFL stats into one GPU round-trip.
+        let refs: Vec<&Tensor> = out.iter().collect();
+        Some(folo_gpu::download_many(&ctx, &refs)?)
     } else {
-        (out[0].to_vec::<u32>()?, None)
+        None
     };
-    let mut cands = Vec::with_capacity(out[0].dims()[0]);
-    let mut fits = Vec::with_capacity(cands.capacity());
-    for row in v.chunks_exact(total_words) {
-        let rec = &row[..rec_words];
-        let n = (rec[0] as usize).min((rec_words - 2) / 7);
+    let v = match &host_tensors {
+        Some(h) => h[0].to_vec::<u32>()?,
+        None => out[0].to_vec::<u32>()?,
+    };
+    let mut cands = Vec::with_capacity(b);
+    let mut fits = Vec::with_capacity(b);
+    for rec in v.chunks_exact(rec_words) {
+        let n = (rec[0] as usize).min((rec_words - 2) / rec_stride);
         let fit = rec[1] == 0;
-        let list = candidates_of_records(&rec[2..2 + 7 * n], margin);
-        let strides = (want_strides && fit)
-            .then(|| list.iter().map(|c| stride_of(&layout, c.anchor as usize)).collect());
-        cands.push(ImageCandidates { cands: list, strides, ..ImageCandidates::default() });
+        if inline_stats {
+            let ic = if fit {
+                unpack_inline_records(
+                    &rec[2..2 + rec_stride * n],
+                    rec_stride,
+                    margin,
+                    wants,
+                    want_strides,
+                    |anc| stride_of(&layout, anc as usize),
+                )
+            } else {
+                ImageCandidates::default()
+            };
+            cands.push(ic);
+        } else {
+            let list = candidates_of_records(&rec[2..2 + 7 * n], margin);
+            let strides = (want_strides && fit)
+                .then(|| list.iter().map(|c| stride_of(&layout, c.anchor as usize)).collect());
+            cands.push(ImageCandidates { cands: list, strides, ..ImageCandidates::default() });
+        }
         fits.push(fit);
     }
-    if has_stats && wants.any_stats() {
-        unpack_site_stats(
-            &out[1],
-            stats_host,
-            &v,
-            total_words,
-            rec_words,
-            &layout,
-            &mut cands,
-            &fits,
-            wants,
-        )?;
+    if has_separate_stats && wants.any_stats() {
+        let src: &[Tensor] = host_tensors.as_deref().unwrap_or(out);
+        unpack_site_stats(&src[1..], &layout, &mut cands, &fits, wants)?;
     }
     Ok((cands, fits))
 }
 
-/// DFL precisions and/or entropies of the fitting images' candidates from the packed `u32` buffer's site lists
-/// and the single `stats` (`[B, ch, Σ cap]`) tensor (reusing `stats_host` when already downloaded in a batched
-/// readback).
-#[allow(clippy::too_many_arguments)]
+/// DFL precisions and/or entropies of the fitting images' candidates from separate per-level site lists
+/// (`tail[..L]`) and per-level batch-chunked DFL stats tensors (`tail[L..]`).
 fn unpack_site_stats(
-    stats: &Tensor,
-    stats_host: Option<Vec<f32>>,
-    packed_u32: &[u32],
-    total_words: usize,
-    rec_words: usize,
+    tail: &[Tensor],
     layout: &[(usize, f32, usize)],
     cands: &mut [ImageCandidates],
     fits: &[bool],
@@ -515,31 +570,73 @@ fn unpack_site_stats(
         }
         return Ok(());
     }
-    let cols: usize = layout.iter().map(|l| l.0).sum();
+    let b = cands.len();
+    let levels = layout.len();
     let ch = dfl_stats_channels(wants.moments(), wants.ent);
-    let m = stats_host.map_or_else(|| stats.to_vec::<f32>(), Ok)?;
+    let sites_host: Vec<Vec<u32>> =
+        tail[..levels].iter().map(|t| t.to_vec::<u32>()).collect::<folo_core::Result<Vec<_>>>()?;
+    let stats_tensors = &tail[levels..];
+    let mut stats_host: Vec<Vec<f32>> = Vec::with_capacity(stats_tensors.len());
+    let mut level_img_loc: Vec<Vec<(usize, usize)>> = vec![Vec::with_capacity(b); levels];
+    let mut cursor = 0usize;
+    for (l, &(cap, ..)) in layout.iter().enumerate() {
+        let mut seen = 0usize;
+        while seen < b {
+            let chunk = &stats_tensors[cursor];
+            let cb = chunk.dims()[0];
+            debug_assert_eq!(chunk.dims(), &[cb, ch, cap]);
+            stats_host.push(chunk.to_vec::<f32>()?);
+            for local_b in 0..cb {
+                level_img_loc[l].push((cursor, local_b));
+            }
+            seen += cb;
+            cursor += 1;
+        }
+    }
     for (i, (c, &fit)) in cands.iter_mut().zip(fits).enumerate() {
         if !fit {
             continue;
         }
-        // Global anchor -> (column, stride) of every slotted candidate, read straight from packed_u32.
         let mut at = HashMap::with_capacity(c.cands.len());
-        let mut col0 = 0;
-        let mut off = i * total_words + rec_words;
-        for &(cap, stride, start) in layout {
-            let row = &packed_u32[off..off + 1 + cap];
+        for (l, &(cap, stride, start)) in layout.iter().enumerate() {
+            let row = &sites_host[l][i * (1 + cap)..(i + 1) * (1 + cap)];
             for (k, &px) in row[1..].iter().take((row[0] as usize).min(cap)).enumerate() {
-                at.insert(start as u32 + px, (col0 + k, stride));
+                at.insert(start as u32 + px, (l, k, stride));
             }
-            col0 += cap;
-            off += 1 + cap;
         }
-        let img = &m[i * ch * cols..(i + 1) * ch * cols];
-        c.fill_stats_from_moments(img, cols, wants, |_, cand| {
-            at.get(&cand.anchor).copied().ok_or_else(|| {
+        let mut p = wants.side.then(|| Vec::with_capacity(c.cands.len()));
+        let mut bp = wants.bin.then(|| Vec::with_capacity(c.cands.len()));
+        let mut ent = wants.ent.then(|| Vec::with_capacity(c.cands.len()));
+        let ent_ch = if wants.moments() { 8 } else { 0 };
+        for cand in &c.cands {
+            let &(l, col, stride) = at.get(&cand.anchor).ok_or_else(|| {
                 folo_nn::Error::Invalid(format!("candidate anchor {} is in no site list", cand.anchor))
-            })
-        })?;
+            })?;
+            let cap = layout[l].0;
+            let (chunk_idx, local_b) = level_img_loc[l][i];
+            let img = &stats_host[chunk_idx][local_b * ch * cap..(local_b + 1) * ch * cap];
+            if let Some(pv) = &mut p {
+                pv.push(std::array::from_fn(|s| {
+                    let mean = img[s * cap + col];
+                    let var = (img[(4 + s) * cap + col] - mean * mean).max(0.0);
+                    crate::decode::side_precision(mean, var, stride)
+                }));
+            }
+            if let Some(bv) = &mut bp {
+                bv.push(std::array::from_fn(|s| {
+                    let mean = img[s * cap + col];
+                    let var = (img[(4 + s) * cap + col] - mean * mean).max(0.0);
+                    crate::decode::bin_precision(mean, var)
+                }));
+            }
+            if let Some(ev) = &mut ent {
+                let v = img[ent_ch * cap + col];
+                ev.push(if v.is_finite() { v.max(0.0) } else { f32::NAN });
+            }
+        }
+        c.precisions = p;
+        c.bin_precisions = bp;
+        c.entropies = ent;
     }
     Ok(())
 }

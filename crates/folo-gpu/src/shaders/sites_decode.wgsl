@@ -1,5 +1,6 @@
 // Shared DFL box decode and candidate emitter for `sites_decode` and `sites_decode_iou`.
-// Decodes `RAW [B, 4 * RM, CAP]` at column `s` into `(anchor, class, score, x1, y1, x2, y2)` in `OUT`.
+// Decodes `RAW [B, 4 * RM, CAP]` at column `s` into `(anchor, class, score, x1, y1, x2, y2[, mean[4], m2[4]][, ent])`
+// (`RECORD_WORDS` words) in `OUT`.
 // Params: 0 = B * CAP, 1 = CAP, 2 = RM, 3 = W, 4 = stride, 5 = first anchor, 6 = OUT words/img, 7 = level bit.
 @group(0) @binding(1) var<storage, read> RAW: array<T>;
 @group(0) @binding(2) var<storage, read> SITES: array<u32>;
@@ -7,7 +8,12 @@
 @group(0) @binding(4) var<storage, read_write> OUT: array<atomic<u32>>;
 
 fn sites_decode_emit(b: u32, s: u32, cap: u32, rm: u32, j: u32, best: u32, score_bits: u32, region: u32) {
+    let nan_f = bitcast<f32>(0x7fc00000u);
     var d = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
+    var m1 = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
+    var m2 = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
+    var ent_sum = 0.0;
+    var ent_bad = false;
     if (R > 0u) {
         var v: array<f32, R_CAP>;
         for (var side = 0u; side < 4u; side++) {
@@ -21,9 +27,31 @@ fn sites_decode_emit(b: u32, s: u32, cap: u32, rm: u32, j: u32, best: u32, score
                 v[k] = x;
                 m = max(m, x);
             }
-            var z = 0.0; var e = 0.0;
-            for (var k = 0u; k < R; k++) { let p = fexp(v[k] - m); z += p; e = fma(p, f32(k), e); }
-            d[side] = select(e / z, bitcast<f32>(0x7fc00000u), has_nan || !is_finite_f(m));
+            if (has_nan || !is_finite_f(m)) {
+                d[side] = nan_f;
+                if (HAS_MOMENTS) { m1[side] = nan_f; m2[side] = nan_f; }
+                if (HAS_ENT) { ent_bad = true; }
+                continue;
+            }
+            var z = 0.0; var e = 0.0; var e2 = 0.0; var su = 0.0;
+            for (var k = 0u; k < R; k++) {
+                let u = v[k] - m;
+                let p = fexp(u);
+                z += p;
+                let kf = f32(k);
+                e = fma(p, kf, e);
+                if (HAS_MOMENTS) { e2 = fma(p, kf * kf, e2); }
+                if (HAS_ENT && p > 0.0) { su = fma(p, u, su); }
+            }
+            d[side] = e / z;
+            if (HAS_MOMENTS || HAS_ENT) {
+                let inv_z = 1.0 / z;
+                if (HAS_MOMENTS) { m1[side] = e * inv_z; m2[side] = e2 * inv_z; }
+                if (HAS_ENT) {
+                    let side_ent = log_ge1(z) - su * inv_z;
+                    if (is_finite_f(side_ent)) { ent_sum += max(side_ent, 0.0); } else { ent_bad = true; }
+                }
+            }
         }
     } else {
         for (var side = 0u; side < 4u; side++) {
@@ -35,14 +63,36 @@ fn sites_decode_emit(b: u32, s: u32, cap: u32, rm: u32, j: u32, best: u32, score
                 has_nan = has_nan || is_nan_f(x);
                 m = max(m, x);
             }
-            var z = 0.0; var e = 0.0;
-            for (var k = 0u; k < rm; k++) { let p = fexp(f32(RAW[base + k * cap]) - m); z += p; e = fma(p, f32(k), e); }
-            d[side] = select(e / z, bitcast<f32>(0x7fc00000u), has_nan || !is_finite_f(m));
+            if (has_nan || !is_finite_f(m)) {
+                d[side] = nan_f;
+                if (HAS_MOMENTS) { m1[side] = nan_f; m2[side] = nan_f; }
+                if (HAS_ENT) { ent_bad = true; }
+                continue;
+            }
+            var z = 0.0; var e = 0.0; var e2 = 0.0; var su = 0.0;
+            for (var k = 0u; k < rm; k++) {
+                let u = f32(RAW[base + k * cap]) - m;
+                let p = fexp(u);
+                z += p;
+                let kf = f32(k);
+                e = fma(p, kf, e);
+                if (HAS_MOMENTS) { e2 = fma(p, kf * kf, e2); }
+                if (HAS_ENT && p > 0.0) { su = fma(p, u, su); }
+            }
+            d[side] = e / z;
+            if (HAS_MOMENTS || HAS_ENT) {
+                let inv_z = 1.0 / z;
+                if (HAS_MOMENTS) { m1[side] = e * inv_z; m2[side] = e2 * inv_z; }
+                if (HAS_ENT) {
+                    let side_ent = log_ge1(z) - su * inv_z;
+                    if (is_finite_f(side_ent)) { ent_sum += max(side_ent, 0.0); } else { ent_bad = true; }
+                }
+            }
         }
     }
     let w = pu(3u);
     let ax = f32(j % w) + 0.5; let ay = f32(j / w) + 0.5; let st = pf(4u);
-    let r = region + 2u + atomicAdd(&OUT[region], 1u) * 7u;
+    let r = region + 2u + atomicAdd(&OUT[region], 1u) * RECORD_WORDS;
     atomicStore(&OUT[r], pu(5u) + j);
     atomicStore(&OUT[r + 1u], best);
     atomicStore(&OUT[r + 2u], score_bits);
@@ -50,4 +100,18 @@ fn sites_decode_emit(b: u32, s: u32, cap: u32, rm: u32, j: u32, best: u32, score
     atomicStore(&OUT[r + 4u], bitcast<u32>((ay - d[1]) * st));
     atomicStore(&OUT[r + 5u], bitcast<u32>((ax + d[2]) * st));
     atomicStore(&OUT[r + 6u], bitcast<u32>((ay + d[3]) * st));
+    if (HAS_MOMENTS) {
+        atomicStore(&OUT[r + 7u], bitcast<u32>(m1[0]));
+        atomicStore(&OUT[r + 8u], bitcast<u32>(m1[1]));
+        atomicStore(&OUT[r + 9u], bitcast<u32>(m1[2]));
+        atomicStore(&OUT[r + 10u], bitcast<u32>(m1[3]));
+        atomicStore(&OUT[r + 11u], bitcast<u32>(m2[0]));
+        atomicStore(&OUT[r + 12u], bitcast<u32>(m2[1]));
+        atomicStore(&OUT[r + 13u], bitcast<u32>(m2[2]));
+        atomicStore(&OUT[r + 14u], bitcast<u32>(m2[3]));
+    }
+    if (HAS_ENT) {
+        let ent_off = select(7u, 15u, HAS_MOMENTS);
+        atomicStore(&OUT[r + ent_off], bitcast<u32>(select(0.25 * ent_sum, nan_f, ent_bad)));
+    }
 }

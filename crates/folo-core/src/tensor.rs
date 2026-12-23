@@ -665,6 +665,13 @@ impl Tensor {
         f(View::of_cell(&s, &self.0.layout, self.0.storage.derived()))
     }
 
+    /// Run `f` with backend [`View`]s of `ts`, holding one deduplicated read lock per distinct storage cell
+    /// across the entire call (so views sharing a cell never self-deadlock and no borrowed storage can be
+    /// mutated or replaced before `f` finishes).
+    pub fn with_views<R>(ts: &[&Tensor], f: impl FnOnce(&[View<'_>]) -> R) -> R {
+        crate::ops::with_views_dyn(ts, f)
+    }
+
     /// Value derived from this CPU `F32` tensor's row-major elements, cached with its storage until next write.
     pub fn derived_f32<T: std::any::Any + Send + Sync>(
         &self,
