@@ -271,6 +271,7 @@ export default function ReviewQueuePanel(props: { s: VideoWorkflowState }) {
             <div class="upload-form">
               <Segmented
                 label="Upload destination"
+                wrap
                 bind:value={s.uploadMode}
                 options={[
                   { value: 'new', label: 'Create new labeling job' },

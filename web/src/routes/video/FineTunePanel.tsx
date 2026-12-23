@@ -191,7 +191,7 @@ export default function FineTunePanel(props: { s: VideoWorkflowState }) {
                     <Input id={`${uid}-ds-name`} bind:value={s.exportDatasetName} placeholder="e.g. court-reviewed-v1" disabled={s.exporting.get()} />
                   </Field>
                   <Field label="Split strategy">
-                    <Segmented label="Split strategy" bind:value={s.exportSplitStrategy} options={SPLIT_STRATEGIES} disabled={s.exporting.get()} />
+                    <Segmented label="Split strategy" wrap bind:value={s.exportSplitStrategy} options={SPLIT_STRATEGIES} disabled={s.exporting.get()} />
                   </Field>
                 </div>
 

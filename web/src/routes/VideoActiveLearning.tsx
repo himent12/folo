@@ -84,4 +84,7 @@ export default function VideoActiveLearning() {
 css`
   .workflow { display: grid; gap: var(--space-5); }
   .step-body { min-width: 0; }
+  @media (max-width: 767px) {
+    .workflow :global(.tabs) { flex-wrap: wrap; gap: 0 var(--space-3); overflow-x: visible; }
+  }
 `;

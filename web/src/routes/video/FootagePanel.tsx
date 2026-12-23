@@ -7,8 +7,9 @@ import Square from '$icons/square';
 import Trash2 from '$icons/trash-2';
 import TriangleAlert from '$icons/triangle-alert';
 import Upload from '$icons/upload';
-import { computed, createUniqueId, css, For } from 'fw';
+import { computed, createUniqueId, css, For, MediaQuery } from 'fw';
 import { hub } from '$lib/api/index';
+import { media } from '$lib/design/tokens';
 import { count, duration } from '$lib/format';
 import Badge from '$lib/ui/Badge';
 import Button from '$lib/ui/Button';
@@ -33,6 +34,7 @@ const MULTI_VIDEO_ACCEPT = `video/*,${VIDEO_ACCEPT}`;
 export default function FootagePanel(props: { s: VideoWorkflowState }) {
   const s = props.s;
   const uid = createUniqueId();
+  const phone = new MediaQuery(media.phone, false);
   let fileInput!: HTMLInputElement;
 
   const modelOptions = computed(() =>
@@ -144,43 +146,17 @@ export default function FootagePanel(props: { s: VideoWorkflowState }) {
             />
           ) : (
             <div class="clip-list-wrap">
-              <table class="table clips-table" aria-label="Selected video clips">
-                <thead>
-                  <tr>
-                    <th scope="col">Clip</th>
-                    <th scope="col" class="r" style:width="96px">Duration</th>
-                    <th scope="col" class="r hide-sm" style:width="112px">Resolution</th>
-                    <th scope="col" class="r hide-md" style:width="80px">FPS</th>
-                    <th scope="col" style:width="168px">Split role</th>
-                    <th scope="col" class="r" style:width="56px"><span class="sr-only">Actions</span></th>
-                  </tr>
-                </thead>
-                <tbody>
+              {phone.current ? (
+                <ul class="clip-cards" aria-label="Selected video clips">
                   <For each={s.clips.get()} key={(c) => c.id}>
                     {(c) => (
-                      <tr data-clip-row={c().clip}>
-                        <td>
+                      <li class="clip-card" data-clip-row={c().clip}>
+                        <div class="clip-card-head">
                           <div class="clip-name">
                             <Ident value={c().clip} kind="id" />
                             {c().syntheticKind !== 'none' ? <Badge tone="outline">Synthetic</Badge> : null}
                             {c().loading ? <Badge tone="neutral">Reading…</Badge> : null}
                           </div>
-                          {c().error ? <span class="sub clip-err">{c().error}</span> : null}
-                        </td>
-                        <td class="r num">{c().loading ? '…' : formatClipDuration(c().durationMs)}</td>
-                        <td class="r num muted hide-sm">{c().width && c().height ? `${c().width}×${c().height}` : '—'}</td>
-                        <td class="r num muted hide-md">{c().fps ? `${c().fps}` : '—'}</td>
-                        <td>
-                          <Select
-                            size="sm"
-                            label={`Split role for ${c().clip}`}
-                            value={c().role}
-                            options={CLIP_ROLE_OPTIONS}
-                            disabled={s.scanning.get()}
-                            onchange={(role) => s.setClipRole(c().id, role)}
-                          />
-                        </td>
-                        <td class="r">
                           <Button
                             size="sm"
                             variant="ghost"
@@ -189,12 +165,78 @@ export default function FootagePanel(props: { s: VideoWorkflowState }) {
                             aria-label={`Remove ${c().clip}`}
                             onclick={() => s.removeClip(c().id)}
                           />
-                        </td>
-                      </tr>
+                        </div>
+                        <div class="clip-card-meta num">
+                          <span>{c().loading ? '…' : formatClipDuration(c().durationMs)}</span>
+                          {c().width && c().height ? <span>{c().width}×{c().height}</span> : null}
+                          {c().fps ? <span>{c().fps} fps</span> : null}
+                        </div>
+                        {c().error ? <span class="sub clip-err">{c().error}</span> : null}
+                        <Select
+                          size="sm"
+                          label={`Split role for ${c().clip}`}
+                          value={c().role}
+                          options={CLIP_ROLE_OPTIONS}
+                          disabled={s.scanning.get()}
+                          onchange={(role) => s.setClipRole(c().id, role)}
+                        />
+                      </li>
                     )}
                   </For>
-                </tbody>
-              </table>
+                </ul>
+              ) : (
+                <table class="table clips-table" aria-label="Selected video clips">
+                  <thead>
+                    <tr>
+                      <th scope="col">Clip</th>
+                      <th scope="col" class="r" style:width="96px">Duration</th>
+                      <th scope="col" class="r hide-sm" style:width="112px">Resolution</th>
+                      <th scope="col" class="r hide-md" style:width="80px">FPS</th>
+                      <th scope="col" style:width="168px">Split role</th>
+                      <th scope="col" class="r" style:width="56px"><span class="sr-only">Actions</span></th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <For each={s.clips.get()} key={(c) => c.id}>
+                      {(c) => (
+                        <tr data-clip-row={c().clip}>
+                          <td>
+                            <div class="clip-name">
+                              <Ident value={c().clip} kind="id" />
+                              {c().syntheticKind !== 'none' ? <Badge tone="outline">Synthetic</Badge> : null}
+                              {c().loading ? <Badge tone="neutral">Reading…</Badge> : null}
+                            </div>
+                            {c().error ? <span class="sub clip-err">{c().error}</span> : null}
+                          </td>
+                          <td class="r num">{c().loading ? '…' : formatClipDuration(c().durationMs)}</td>
+                          <td class="r num muted hide-sm">{c().width && c().height ? `${c().width}×${c().height}` : '—'}</td>
+                          <td class="r num muted hide-md">{c().fps ? `${c().fps}` : '—'}</td>
+                          <td>
+                            <Select
+                              size="sm"
+                              label={`Split role for ${c().clip}`}
+                              value={c().role}
+                              options={CLIP_ROLE_OPTIONS}
+                              disabled={s.scanning.get()}
+                              onchange={(role) => s.setClipRole(c().id, role)}
+                            />
+                          </td>
+                          <td class="r">
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              icon={Trash2}
+                              disabled={s.scanning.get()}
+                              aria-label={`Remove ${c().clip}`}
+                              onclick={() => s.removeClip(c().id)}
+                            />
+                          </td>
+                        </tr>
+                      )}
+                    </For>
+                  </tbody>
+                </table>
+              )}
 
               {hub.api.mock ? (
                 <div class="demo-bar">
@@ -255,7 +297,7 @@ export default function FootagePanel(props: { s: VideoWorkflowState }) {
             </div>
 
             <Field label="Inference runtime" hint="Choose server /api/predict or in-browser folo-wasm when bundled.">
-              <Segmented label="Inference runtime" bind:value={s.runtime} options={runtimeOptions.get()} disabled={s.scanning.get()} />
+              <Segmented label="Inference runtime" wrap bind:value={s.runtime} options={runtimeOptions.get()} disabled={s.scanning.get()} />
             </Field>
 
             <div class="four-col">
@@ -343,7 +385,12 @@ css`
   .drop-zone { border-radius: var(--radius-md); background: var(--bg-inset); transition: background-color var(--dur-fast) var(--ease-standard); }
   .drop-zone.dragging { background: color-mix(in srgb, var(--bg-inset), var(--accent-solid) 6%); }
   .clip-list-wrap { background: var(--bg-panel); border-radius: var(--radius-md); overflow-x: auto; }
-  .clip-name { display: inline-flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); }
+  .clip-cards { display: grid; }
+  .clip-card { display: grid; gap: var(--space-2); padding: var(--space-3); border-bottom: 1px solid var(--line-subtle); }
+  .clip-card:last-child { border-bottom: 0; }
+  .clip-card-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); min-width: 0; }
+  .clip-card-meta { display: flex; flex-wrap: wrap; gap: var(--space-2); font-size: var(--type-sm-size); color: var(--text-secondary); }
+  .clip-name { display: inline-flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); min-width: 0; overflow-wrap: anywhere; }
   .clip-err { color: var(--danger-text); }
   .demo-bar { display: flex; flex-wrap: wrap; gap: var(--space-2); padding: var(--space-2) var(--space-4); border-top: 1px solid var(--line-subtle); }
   .settings-form { display: grid; gap: var(--space-4); }
