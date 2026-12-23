@@ -93,6 +93,11 @@ impl ForwardPlans {
         }
     }
 
+    /// Whether forward plan recording/replay is currently enabled for this owner.
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
     /// Calls answered from a plan so far.
     pub fn replays(&self) -> u64 {
         self.replays.load(Ordering::Relaxed)

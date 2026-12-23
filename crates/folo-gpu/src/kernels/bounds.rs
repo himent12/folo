@@ -161,6 +161,23 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
             spec.get("GRP"),
             Some(SpecVal::U32(g)) if super::vision::rope_norm::ALLOWED_GRPS.contains(&g)
         ),
+        "channel_scale_f32_gate" => {
+            let packed = spec.get_bool("PACKED_HALF");
+            let vec4 = spec.get_bool("VEC4");
+            !(packed && (vec4 || spec.is_f16()))
+        }
+        "fdr_summary" => {
+            let r_ok = matches!(spec.get("R"), Some(SpecVal::U32(r)) if r == 0 || (2..=MAX_REG_MAX).contains(&(r as usize)));
+            let in_packed = spec.get_bool("IN_PACKED_HALF");
+            let in_f16 = spec.get_bool("IN_F16");
+            let out_f16 = spec.get_bool("OUT_F16");
+            r_ok && !(in_packed && (in_f16 || out_f16 || spec.is_f16()))
+                && (spec.is_f16() == (in_f16 || out_f16))
+        }
+        "conv1x1_sites_add" => {
+            let packed = spec.get_bool("PACKED_HALF");
+            matches!(spec.get("BASE_MODE"), Some(SpecVal::U32(0..=2))) && !(packed && spec.is_f16())
+        }
         _ => true,
     }
 }
@@ -405,6 +422,12 @@ mod tests {
             ("adagn_act", sp!(VEC4 = false, HW_VEC4 = false, CACHE = false, ACT = 0)),
             ("qk_rmsnorm_rope2d", sp!(GRP = 16, CACHE = true, HAS_W = true, X_F16 = true, f16)),
             ("qk_rmsnorm_rope2d", sp!(GRP = 256, CACHE = false, HAS_W = false)),
+            ("channel_scale_f32_gate", sp!(VEC4 = true, PACKED_HALF = false, f16)),
+            ("channel_scale_f32_gate", sp!(PACKED_HALF = true)),
+            ("fdr_summary", sp!(IN_PACKED_HALF = false, IN_F16 = true, OUT_F16 = true, R = 16, f16)),
+            ("fdr_summary", sp!(IN_PACKED_HALF = true, IN_F16 = false, OUT_F16 = false, R = 0)),
+            ("conv1x1_sites_add", sp!(PACKED_HALF = false, BASE_MODE = 1, HAS_BIAS = true, f16)),
+            ("conv1x1_sites_add", sp!(PACKED_HALF = true, BASE_MODE = 2, HAS_BIAS = false)),
         ];
         let bad = [
             ("conv_halo_silu", sp!()),
@@ -571,6 +594,16 @@ mod tests {
             ("qk_rmsnorm_rope2d", sp!()),
             ("qk_rmsnorm_rope2d", sp!(GRP = 0)),
             ("qk_rmsnorm_rope2d", sp!(GRP = 12)),
+            ("channel_scale_f32_gate", sp!(PACKED_HALF = true, VEC4 = true)),
+            ("channel_scale_f32_gate", sp!(PACKED_HALF = true, f16)),
+            ("fdr_summary", sp!()),
+            ("fdr_summary", sp!(R = 1)),
+            ("fdr_summary", sp!(R = 33)),
+            ("fdr_summary", sp!(IN_PACKED_HALF = true, IN_F16 = true, R = 16, f16)),
+            ("fdr_summary", sp!(IN_F16 = true, OUT_F16 = false, R = 16)),
+            ("conv1x1_sites_add", sp!()),
+            ("conv1x1_sites_add", sp!(BASE_MODE = 3)),
+            ("conv1x1_sites_add", sp!(PACKED_HALF = true, BASE_MODE = 1, f16)),
         ];
         for (want, cases) in [(true, ok.as_slice()), (false, bad.as_slice())] {
             for (n, s) in cases {

@@ -584,18 +584,23 @@ impl FoloV2Model {
         let out5 = n.out5.forward_cat(&[&nd4, &p5])?;
         drop(p5);
 
-        let p3_head = match &n.pad_p3 {
-            Some(gate) => gate.forward(&out3_raw, &g_scene)?,
-            None => out3_raw,
-        };
-        let p4_head = match &n.pad_p4 {
-            Some(gate) => gate.forward(&out4_raw, &g_scene)?,
-            None => out4_raw,
-        };
-        let feats = [p3_head, p4_head, out5];
         match &n.mhc_mix {
-            Some(mix) => mix.forward(feats),
-            None => Ok(feats),
+            Some(mix) => mix.forward_with_fullpad(
+                [out3_raw, out4_raw, out5],
+                [n.pad_p3.as_ref(), n.pad_p4.as_ref()],
+                &g_scene,
+            ),
+            None => {
+                let p3_head = match &n.pad_p3 {
+                    Some(gate) => gate.forward(&out3_raw, &g_scene)?,
+                    None => out3_raw,
+                };
+                let p4_head = match &n.pad_p4 {
+                    Some(gate) => gate.forward(&out4_raw, &g_scene)?,
+                    None => out4_raw,
+                };
+                Ok([p3_head, p4_head, out5])
+            }
         }
     }
 
@@ -678,6 +683,30 @@ impl FoloV2Model {
         if x.device().is_cpu() { folo_core::cpu::in_pool(run) } else { run() }
     }
 
+    /// Pre-populate and collect every inference-only cached tensor (`BirkhoffNeckMix` Sinkhorn `H`,
+    /// `LoopedFdrHead` normalized bins and per-step folded `dw_conv + FdrStepFilm` weights) so GPU
+    /// [`folo_gpu::ForwardPlans`] tracks them as known external inputs and automatically invalidates
+    /// plans whenever any underlying weight changes.
+    pub(super) fn extra_plan_tensors(&self, dev: Device, dt: DType) -> Result<Vec<Tensor>> {
+        if folo_core::is_grad_enabled() || folo_core::autocast_dtype().is_some() || !self.plans.is_enabled() {
+            return Ok(Vec::new());
+        }
+        let mut extra = Vec::new();
+        if let Some(mhc) = &self.neck.mhc_mix {
+            extra.push(mhc.cached_mixing_matrix()?);
+        }
+        if let Some(fdr) = &self.head.fdr {
+            extra.push(fdr.bins_on(dev)?);
+            for k in 0..fdr.loops {
+                if let Some((w_eff, b_eff)) = fdr.folded_dw(k, dev, dt)? {
+                    extra.push(w_eff);
+                    extra.push(b_eff);
+                }
+            }
+        }
+        Ok(extra)
+    }
+
     /// Eval forward through [`folo_gpu::ForwardPlans`]: with plans enabled ([`FoloV2Model::set_forward_plans`])
     /// and under `no_grad`, the second call per input shape, dtype, and head mode records the forward's GPU
     /// dispatches and later calls replay them bit for bit until any model tensor changes.
@@ -685,10 +714,10 @@ impl FoloV2Model {
         let (h, w) = self.check_input(x)?;
         let o2o = mode == HeadMode::O2o && self.has_o2o();
         let has_iou = self.head.has_iou_head;
-        let fdr_bins = self.head.fdr.as_ref().map(|f| f.bins_on(x.device())).transpose()?;
+        let extra = self.extra_plan_tensors(x.device(), x.dtype())?;
         let tensors = |f: &mut dyn FnMut(&Tensor)| {
             crate::model::each_tensor(self, f);
-            fdr_bins.iter().for_each(&mut *f);
+            extra.iter().for_each(&mut *f);
         };
         let sig = self.plan_signature();
         let mut out = self.plans.run(&[0, o2o as u64, has_iou as u64, sig], x, &tensors, |x| {

@@ -16,7 +16,8 @@ use crate::model::attn_simd::with_stack_or_heap;
 use crate::model::quant::cache::BoundaryGrids;
 use crate::model::quant::walk::{self, Exec};
 use crate::model::quant::{ConvView, int8_able_view, spd_stem_int8_able};
-use crate::model::v2::{FoloV2Model, FullPadGate, StemV2, WsQARepConv3x3};
+use crate::model::v2::mhc::{scale_f32_plane, sum_f32_slice};
+use crate::model::v2::{BirkhoffNeckMix, FoloV2Model, FullPadGate, StemV2, WsQARepConv3x3};
 
 type Spd3Row<'a> = (usize, ((&'a mut [u32], &'a mut [u32]), &'a mut [u32]));
 type Spd4Group<'a> = (usize, (((&'a mut [u32], &'a mut [u32]), &'a mut [u32]), &'a mut [u32]));
@@ -403,26 +404,65 @@ impl<'a> Int8<'a> {
         }
     }
 
-    /// Fused `dequantize` + relocated `FullPadGate`: folds each channel's `1 + tanh(proj(g_scene))` multiplier
-    /// directly into the per-channel dequantisation scale (`scale * gate_val`), writing the modulated `f32` head
-    /// input in a single pass with zero intermediate un-modulated `f32` tensor allocation.
-    pub(super) fn dequantize_fullpad_gate_impl(
-        &mut self,
-        x: &QAct<'a>,
-        gate: &FullPadGate,
-        g_scene: &Tensor,
-    ) -> Result<Tensor> {
-        if let QActRepr::U8(u) = &x.repr {
-            let [n, c, h, w] = u.m.dims;
-            let fused = with_stack_or_heap::<f32, 512, Result<Option<Tensor>>>(n * c, 0.0, |gates| {
-                if !gate.gate_values_cpu(g_scene, n, c, gates)? {
-                    return Ok(None);
+    /// Compute spatial means `[n * c]` directly from a `QAct` (`u8` C4 or `f32`), multiplied by optional
+    /// per-channel `pad_gates` (`[n * c]`), without allocating any full-resolution intermediate `f32` tensor.
+    fn qact_spatial_means(&self, x: &QAct<'a>, pad_gates: Option<&[f32]>) -> Result<Vec<f32>> {
+        let [n, c, h, w] = x.dims();
+        let hw = h * w;
+        let inv_hw = 1.0 / hw as f32;
+        let mut means = vec![0.0f32; n * c];
+        match &x.repr {
+            QActRepr::U8(u) => {
+                let pool = self.pool.borrow();
+                let view = u.view(&pool);
+                let grids = u.m.grids();
+                let groups = c / 4;
+                for img in 0..n {
+                    for g in 0..groups {
+                        let base = view.offset + img * view.img_stride + g * hw;
+                        let words = &view.data[base..base + hw];
+                        let mut sums = [0u64; 4];
+                        for &word in words {
+                            let [b0, b1, b2, b3] = word.to_le_bytes();
+                            sums[0] += u64::from(b0);
+                            sums[1] += u64::from(b1);
+                            sums[2] += u64::from(b2);
+                            sums[3] += u64::from(b3);
+                        }
+                        for (lane, &sum_l) in sums.iter().enumerate() {
+                            let ch = 4 * g + lane;
+                            let gr = grids[ch];
+                            let mean_q = (sum_l as f64 / hw as f64) as f32;
+                            means[img * c + ch] = (mean_q - f32::from(gr.zero)) * gr.scale;
+                        }
+                    }
                 }
+            }
+            QActRepr::F32(f) => {
+                f.tensor.with_f32_slice(|fs| {
+                    for (idx, dst) in means.iter_mut().enumerate() {
+                        *dst = sum_f32_slice(&fs[idx * hw..(idx + 1) * hw]) * inv_hw;
+                    }
+                })?;
+            }
+        }
+        if let Some(gp) = pad_gates {
+            for (mv, &gv) in means.iter_mut().zip(gp) {
+                *mv *= gv;
+            }
+        }
+        Ok(means)
+    }
+
+    /// Dequantise `x` (`QAct`) while folding per-`(img, ch)` `scales` (`[n * c]`) directly into the C4
+    /// dequantisation grids (or single-pass AVX2 scale if `x` is already `F32`).
+    fn dequantize_with_scales(&self, x: &QAct<'a>, scales: &[f32]) -> Result<Option<Tensor>> {
+        match &x.repr {
+            QActRepr::U8(u) => {
+                let [n, c, h, w] = u.m.dims;
                 let base_grids = u.m.grids();
-                // Guard against extreme `[0, f32::MAX]` grids or non-finite gates where folding `scale * gate`
-                // could alter `+Inf`/`NaN` boundary rounding vs separate dequantize + multiply.
                 let can_fold = base_grids.iter().all(|g| g.scale.is_finite() && g.scale.abs() <= 1e35)
-                    && gates.iter().all(|g| g.is_finite());
+                    && scales.iter().all(|g| g.is_finite());
                 if !can_fold {
                     return Ok(None);
                 }
@@ -432,7 +472,7 @@ impl<'a> Int8<'a> {
                 let view = u.view(&pool);
                 with_stack_or_heap::<Grid, 512, _>(c, Grid { scale: 0.0, zero: 0 }, |scaled| {
                     for img in 0..n {
-                        let g_row = &gates[img * c..(img + 1) * c];
+                        let g_row = &scales[img * c..(img + 1) * c];
                         for ch in 0..c {
                             scaled[ch] =
                                 Grid { scale: base_grids[ch].scale * g_row[ch], zero: base_grids[ch].zero };
@@ -455,6 +495,37 @@ impl<'a> Int8<'a> {
                 });
                 drop(pool);
                 Ok(Some(Tensor::from_vec(out, [n, c, h, w])?))
+            }
+            QActRepr::F32(f) => {
+                let [n, c, h, w] = f.m.dims;
+                let hw = h * w;
+                let mut out = folo_core::cpu::take_buffer(n * c * hw);
+                f.tensor.with_f32_slice(|fs| {
+                    for (idx, dst) in out.chunks_exact_mut(hw).enumerate() {
+                        scale_f32_plane(&fs[idx * hw..(idx + 1) * hw], scales[idx], dst);
+                    }
+                })?;
+                Ok(Some(Tensor::from_vec(out, [n, c, h, w])?))
+            }
+        }
+    }
+
+    /// Fused `dequantize` + relocated `FullPadGate`: folds each channel's `1 + tanh(proj(g_scene))` multiplier
+    /// directly into the per-channel dequantisation scale (`scale * gate_val`), writing the modulated `f32` head
+    /// input in a single pass with zero intermediate un-modulated `f32` tensor allocation.
+    pub(super) fn dequantize_fullpad_gate_impl(
+        &mut self,
+        x: &QAct<'a>,
+        gate: &FullPadGate,
+        g_scene: &Tensor,
+    ) -> Result<Tensor> {
+        if let QActRepr::U8(u) = &x.repr {
+            let [n, c, _, _] = u.m.dims;
+            let fused = with_stack_or_heap::<f32, 512, Result<Option<Tensor>>>(n * c, 0.0, |gates| {
+                if !gate.gate_values_cpu(g_scene, n, c, gates)? {
+                    return Ok(None);
+                }
+                self.dequantize_with_scales(x, gates)
             })?;
             if let Some(t) = fused {
                 return Ok(t);
@@ -462,6 +533,100 @@ impl<'a> Int8<'a> {
         }
         let raw = x.to_f32()?;
         gate.forward(&raw, g_scene)
+    }
+
+    /// Fused `dequantize + FullPadGate × BirkhoffNeckMix` for `FoloV2Model` int8 inference: computes spatial
+    /// means straight from C4 `u8`, solves `g_mhc`, and folds `g_pad * g_mhc` into per-channel dequantisation
+    /// scales in one pass (zero extra full-resolution pass).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn finalize_v2_head_inputs_impl(
+        &mut self,
+        out3_raw: &QAct<'a>,
+        out4_raw: &QAct<'a>,
+        out5: Tensor,
+        pad_p3: Option<&FullPadGate>,
+        pad_p4: Option<&FullPadGate>,
+        mhc_mix: &BirkhoffNeckMix,
+        g_scene: &Tensor,
+    ) -> Result<[Tensor; 3]> {
+        let [n, c3, h3, w3] = out3_raw.dims();
+        let [n4, c4, h4, w4] = out4_raw.dims();
+        let (n5, c5, h5, w5) = out5.dims4()?;
+        if n > 0
+            && n == n4
+            && n == n5
+            && h3 * w3 > 0
+            && h4 * w4 > 0
+            && h5 * w5 > 0
+            && [c3, c4, c5] == mhc_mix.channels
+            && out5.device().is_cpu()
+            && out5.dtype() == folo_core::DType::F32
+        {
+            let mut pad3_vals = None;
+            let mut pad4_vals = None;
+            let mut pad_ok = true;
+            if let Some(p3) = pad_p3 {
+                let mut v = vec![0.0f32; n * c3];
+                if p3.gate_values_cpu(g_scene, n, c3, &mut v)? {
+                    pad3_vals = Some(v);
+                } else {
+                    pad_ok = false;
+                }
+            }
+            if pad_ok && let Some(p4) = pad_p4 {
+                let mut v = vec![0.0f32; n * c4];
+                if p4.gate_values_cpu(g_scene, n, c4, &mut v)? {
+                    pad4_vals = Some(v);
+                } else {
+                    pad_ok = false;
+                }
+            }
+            if pad_ok {
+                let m3 = self.qact_spatial_means(out3_raw, pad3_vals.as_deref())?;
+                let m4 = self.qact_spatial_means(out4_raw, pad4_vals.as_deref())?;
+                let hw5 = h5 * w5;
+                let inv_hw5 = 1.0 / hw5 as f32;
+                let mut m5 = vec![0.0f32; n * c5];
+                out5.with_f32_slice(|fs| {
+                    for (idx, dst) in m5.iter_mut().enumerate() {
+                        *dst = sum_f32_slice(&fs[idx * hw5..(idx + 1) * hw5]) * inv_hw5;
+                    }
+                })?;
+                if let Some(mut g_mhc) = mhc_mix.compute_mhc_gates_from_means_cpu([&m3, &m4, &m5], n)? {
+                    if let Some(gp3) = &pad3_vals {
+                        for (a, &b) in g_mhc[0].iter_mut().zip(gp3) {
+                            *a *= b;
+                        }
+                    }
+                    if let Some(gp4) = &pad4_vals {
+                        for (a, &b) in g_mhc[1].iter_mut().zip(gp4) {
+                            *a *= b;
+                        }
+                    }
+                    if let (Some(p3_t), Some(p4_t)) = (
+                        self.dequantize_with_scales(out3_raw, &g_mhc[0])?,
+                        self.dequantize_with_scales(out4_raw, &g_mhc[1])?,
+                    ) {
+                        let mut p5_buf = folo_core::cpu::take_buffer(n * c5 * hw5);
+                        out5.with_f32_slice(|fs| {
+                            for (idx, dst) in p5_buf.chunks_exact_mut(hw5).enumerate() {
+                                scale_f32_plane(&fs[idx * hw5..(idx + 1) * hw5], g_mhc[2][idx], dst);
+                            }
+                        })?;
+                        return Ok([p3_t, p4_t, Tensor::from_vec(p5_buf, [n, c5, h5, w5])?]);
+                    }
+                }
+            }
+        }
+        let p3 = match pad_p3 {
+            Some(gate) => self.dequantize_fullpad_gate_impl(out3_raw, gate, g_scene)?,
+            None => out3_raw.to_f32()?,
+        };
+        let p4 = match pad_p4 {
+            Some(gate) => self.dequantize_fullpad_gate_impl(out4_raw, gate, g_scene)?,
+            None => out4_raw.to_f32()?,
+        };
+        mhc_mix.forward([p3, p4, out5])
     }
 }
 

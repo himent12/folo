@@ -672,6 +672,12 @@ impl Tensor {
         crate::ops::with_views_dyn(ts, f)
     }
 
+    /// Non-blocking deduplicated read [`View`]s across `ts`: acquires one `try_read` guard per distinct
+    /// storage cell and invokes `f`, returning `None` immediately if any input storage is write-locked.
+    pub fn try_with_views<R>(ts: &[&Tensor], f: impl FnOnce(&[View<'_>]) -> R) -> Option<R> {
+        crate::ops::try_with_views_dyn(ts, f)
+    }
+
     /// Value derived from this CPU `F32` tensor's row-major elements, cached with its storage until next write.
     pub fn derived_f32<T: std::any::Any + Send + Sync>(
         &self,

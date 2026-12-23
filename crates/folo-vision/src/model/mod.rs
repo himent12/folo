@@ -509,7 +509,6 @@ impl FoloModel {
                     Ok(t(l + 1, blk.forward_cat(&[a, c])?))
                 }
             };
-        let nano = self.config.scale == "n" && self.fused && !self.is_training();
         let mut y = t(0, b.stem.forward(x)?);
         y = t(1, b.down2.forward(&y)?);
         y = t(2, b.stage2.forward(&y)?);

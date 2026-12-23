@@ -2,12 +2,14 @@
 //! and RGB HWC -> CHW normalization, and decoding the detection head into compact above-threshold candidates.
 
 pub mod adagn;
+pub mod fdr_mhc;
 mod project;
 mod readout;
 pub mod rope_norm;
 mod weights;
 
 pub use adagn::{AdagnAct, AdagnActConfig, AdagnFilmBuf, group_norm_film_act};
+pub use fdr_mhc::{SitesBaseMode, channel_scale_f32_gate, conv1x1_sites_add, fdr_summary};
 pub(crate) use project::Projection;
 pub use readout::motion_gains;
 pub use rope_norm::{QkRmsNormRope2dConfig, qk_rmsnorm_rope2d};
@@ -691,6 +693,9 @@ pub(crate) static DEFS: &[&KernelDef] = &[
     &project::PROJECT,
     &adagn::ADAGN_ACT,
     &rope_norm::QK_RMSNORM_ROPE2D,
+    &fdr_mhc::CHANNEL_SCALE_F32_GATE,
+    &fdr_mhc::FDR_SUMMARY,
+    &fdr_mhc::CONV1X1_SITES_ADD,
 ];
 
 #[cfg(test)]

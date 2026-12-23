@@ -21,7 +21,7 @@ use folo_nn::{ConvBnAct, Forward, Result};
 
 use crate::model::FoloModel;
 use crate::model::blocks::{Attention, Bottleneck, C2Psa, C3k, C3k2, C3k2Block, PsaBlock, Sppf};
-use crate::model::v2::{FullPadGate, HyperContext, StemV2, WsQARepConv3x3};
+use crate::model::v2::{BirkhoffNeckMix, FullPadGate, HyperContext, StemV2, WsQARepConv3x3};
 
 /// The ops of the quantised graph. Names are the conv's `.folo` prefix (`backbone.stage2.cv1`), or that of the
 /// `proj` conv plus `.in` for its quantised input; they identify a boundary's range in a [`super::Calibration`].
@@ -133,6 +133,29 @@ pub trait Exec {
     ) -> Result<Tensor> {
         let raw = self.dequantize(x)?;
         self.fullpad_gate(gate, &raw, g_scene)
+    }
+    /// Fused `FullPadGate × BirkhoffNeckMix` dequantisation over raw `[out3_raw, out4_raw]` and `f32` `out5`:
+    /// folds `g_pad * g_mhc` directly into per-channel C4 dequantisation scales with zero extra memory pass.
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_v2_head_inputs(
+        &mut self,
+        out3_raw: &Self::A,
+        out4_raw: &Self::A,
+        out5: Tensor,
+        pad_p3: Option<&FullPadGate>,
+        pad_p4: Option<&FullPadGate>,
+        mhc_mix: &BirkhoffNeckMix,
+        g_scene: &Tensor,
+    ) -> Result<[Tensor; 3]> {
+        let p3 = match pad_p3 {
+            Some(gate) => self.dequantize_fullpad_gate(out3_raw, gate, g_scene)?,
+            None => self.dequantize(out3_raw)?,
+        };
+        let p4 = match pad_p4 {
+            Some(gate) => self.dequantize_fullpad_gate(out4_raw, gate, g_scene)?,
+            None => self.dequantize(out4_raw)?,
+        };
+        mhc_mix.forward([p3, p4, out5])
     }
     /// `act(conv(cat(parts)))` directly as `f32`: used for the head-only P5 output (`neck.out5.cv2`) so an int8
     /// conv writes `f32` directly without a `u8` round-trip, and an `f32` conv skips requantisation.
