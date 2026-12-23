@@ -1,0 +1,68 @@
+use std::sync::Arc;
+
+use folo_data::Split;
+use folo_nn::Module;
+use folo_omni::{OmniDiagnoseConfig, diagnose_omni_vision_dataset, diagnose_omni_world_split};
+use folo_test_support::TestDir;
+
+use super::{ImbalancedWorldDs, make_tiny_vision_ds, mk_box, new_model, tiny_disc_cfg};
+
+#[test]
+fn diagnose_world_and_vision_reports_o2m_o2o_stal_and_preserves_mode() {
+    // 1. World dataset with one large player + one sub-stride tiny ball (3x3 px on 32x32).
+    let ds =
+        ImbalancedWorldDs::new(Split::Val, 2, 4, vec!["player".into(), "ball".into()], false, |_ep, fi| {
+            let mut boxes = vec![mk_box(0, 0.35, 0.45, 0.35, 0.55)];
+            if fi % 2 == 0 {
+                // 2.0 x 2.0 px ball centered at (6, 6) -> [5, 5, 7, 7]: contains zero [8, 16, 32] anchors
+                // (nearest anchors are stride-8 (4,4) and stride-16 (8,8), both capping DFL IoU at 4/9 = 0.444).
+                boxes.push(mk_box(1, 6.0 / 32.0, 6.0 / 32.0, 2.0 / 32.0, 2.0 / 32.0));
+            }
+            boxes
+        });
+    let mcfg = tiny_disc_cfg([32, 32], 2, 2, 4)
+        .with_class_names(vec!["player".into(), "ball".into()])
+        .with_o2o_head(true);
+    let model = new_model(mcfg, 42);
+    model.eval();
+    assert!(!model.is_training());
+
+    let mut cfg = OmniDiagnoseConfig { batch_size: 3, ..OmniDiagnoseConfig::default() };
+    let rep = diagnose_omni_world_split(&model, None, &ds, &ds.sidecar, "val", &cfg).unwrap();
+    assert!(!model.is_training(), "diagnose must never mutate model train/eval mode");
+    assert_eq!(rep.source, "world");
+    assert_eq!(rep.split, "val");
+    assert_eq!(rep.num_images, 8);
+    assert_eq!(rep.strides, vec![8, 16, 32]);
+    assert_eq!(rep.tiny.num_images, 8);
+    assert_eq!(rep.tiny.num_truths, 12); // 8 players + 4 balls
+    assert_eq!(rep.o2m_assign.num_images, 8);
+    assert_eq!(rep.o2m_assign.overall.gt_count, 12);
+    assert!(rep.o2o_assign.is_some(), "o2o_head=true should populate o2o_assign");
+
+    // The 4 tiny 3.2x3.2 balls centered at (8,8) have no stride-8 anchor inside and ceiling IoU < 0.5.
+    let ball_o2m = &rep.o2m_assign.per_class[1].assign;
+    assert_eq!(ball_o2m.gt_count, 4);
+    assert_eq!(ball_o2m.gt_without_inside_anchor, 4);
+    assert!(ball_o2m.dfl_ceiling_iou.max < 0.5, "got {}", ball_o2m.dfl_ceiling_iou.max);
+
+    // Enabling STAL guarantees zero starved balls; max_images caps evaluated frames cleanly.
+    cfg.tal.stal_min_px = 16.0;
+    cfg.max_images = Some(5);
+    cfg.iou_alpha = Some(0.0);
+    let rep_stal = diagnose_omni_world_split(&model, None, &ds, &ds.sidecar, "val", &cfg).unwrap();
+    assert_eq!(rep_stal.num_images, 5);
+    assert_eq!(rep_stal.iou_alpha, 0.0);
+    assert_eq!(rep_stal.o2m_assign.per_class[1].assign.gt_starved, 0);
+
+    // 2. Vision dataset path (YOLO) with rectangular/square loader + max_images cap.
+    let dir = TestDir::new("omni-diagnose-vision");
+    let (_train_ds, val_ds, vis_cfg) = make_tiny_vision_ds(&dir, 6, 32, 7);
+    let vis_model = new_model(vis_cfg, 9);
+    vis_model.eval();
+    let vcfg = OmniDiagnoseConfig { batch_size: 2, max_images: Some(2), ..OmniDiagnoseConfig::default() };
+    let vrep = diagnose_omni_vision_dataset(&vis_model, Arc::clone(&val_ds), "val", &vcfg).unwrap();
+    assert_eq!(vrep.source, "vision");
+    assert_eq!(vrep.num_images, val_ds.len().min(2) as u64);
+    assert_eq!(vrep.o2m_assign.num_images, vrep.num_images);
+}

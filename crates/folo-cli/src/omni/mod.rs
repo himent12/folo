@@ -5,6 +5,7 @@
 mod bench;
 mod bench_entry;
 mod detect;
+mod diagnose;
 mod export;
 mod plan;
 mod readiness;
@@ -47,6 +48,7 @@ pub fn run(cmd: OmniCommand, out: Out) -> Result<(), CliError> {
         OmniCommand::RlTrain(a) => rl::rl_train(a, out),
         OmniCommand::RlFit(a) => rl::rl_fit(a, out),
         OmniCommand::Detect(a) => detect::detect(a, out),
+        OmniCommand::Diagnose(a) => diagnose::diagnose(a, out),
         OmniCommand::Rollout(a) => rollout::rollout(a, out),
         OmniCommand::Plan(a) => plan::plan(a, out),
         OmniCommand::Bench(a) => bench::bench(a, out),

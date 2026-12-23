@@ -37,7 +37,7 @@ use crate::train::config::OmniBestMetric;
 const VAL_DET_MAX_FRAMES_PER_EPISODE: usize = 8;
 
 /// Exact lookup table mapping `u8` RGB pixels `0..=255` to `[0.0, 1.0]` for [`WorldVae::encode`].
-const U8_TO_ZERO_ONE: [f32; 256] = {
+pub(crate) const U8_TO_ZERO_ONE: [f32; 256] = {
     let mut t = [0.0f32; 256];
     let mut i = 0usize;
     while i < 256 {
@@ -168,7 +168,7 @@ fn clip_detections_to_bounds(
 /// Clip predicted detections to the valid letterboxed image content bounds (`ImageMeta`) when
 /// available, or `[0, pixel_w] x [0, pixel_h]` for full-frame world images, matching
 /// `folo-vision`'s standard validator behavior.
-fn clip_detections_to_image(
+pub(crate) fn clip_detections_to_image(
     dets: &[Detection],
     meta: Option<&ImageMeta>,
     pixel_w: u32,
@@ -186,7 +186,7 @@ fn clip_detections_to_image(
 
 /// Compute a safe validation chunk size that respects `WorldVae`'s GPU binding budget when
 /// encoding full-resolution RGB frames in latent mode.
-fn val_det_chunk_size(batch_size: usize, vae: Option<&WorldVae>, target_size: [u32; 2]) -> usize {
+pub(crate) fn val_det_chunk_size(batch_size: usize, vae: Option<&WorldVae>, target_size: [u32; 2]) -> usize {
     let base = batch_size.max(1);
     match vae {
         Some(v) => base.min(auto_latent_encode_batch(v, target_size)),
@@ -216,7 +216,7 @@ fn add_head_to_evaluator(
     Ok(())
 }
 
-pub(super) fn fit_frame(img: Image, target_size: [u32; 2]) -> Image {
+pub(crate) fn fit_frame(img: Image, target_size: [u32; 2]) -> Image {
     if [img.width, img.height] == target_size {
         img
     } else {
@@ -224,7 +224,7 @@ pub(super) fn fit_frame(img: Image, target_size: [u32; 2]) -> Image {
     }
 }
 
-pub(super) fn append_image_planar_lut(img: &Image, lut: &[f32; 256], out: &mut Vec<f32>) -> Result<()> {
+pub(crate) fn append_image_planar_lut(img: &Image, lut: &[f32; 256], out: &mut Vec<f32>) -> Result<()> {
     let plane = (img.width as usize) * (img.height as usize);
     ensure_omni!(
         img.data.len() == plane * 3,

@@ -2,6 +2,8 @@
 //! `bench`, `export`) and `folo describe omni` on deterministic CPU (`tiny-test`, `32x32`) fixtures.
 
 mod common;
+#[path = "omni/diagnose.rs"]
+mod diagnose;
 #[path = "omni/latent.rs"]
 mod latent;
 #[path = "omni/stream.rs"]
@@ -36,6 +38,7 @@ fn describe_omni_covers_every_subcommand_and_flag() {
             "rl-train",
             "rl-fit",
             "detect",
+            "diagnose",
             "rollout",
             "plan",
             "bench",
@@ -173,9 +176,36 @@ fn describe_omni_covers_every_subcommand_and_flag() {
         "args",
         &["model", "vae", "env", "episodes", "horizon", "eval_autonomous", "eval_passive_stress"],
     );
+    let diagnose = assert_describe_has(
+        &["omni", "diagnose"],
+        "args",
+        &[
+            "model",
+            "vae",
+            "dataset",
+            "split",
+            "conf",
+            "nms_conf",
+            "iou",
+            "max_det",
+            "center_radius",
+            "nwd_scale",
+            "iou_alpha",
+            "stal_min_px",
+            "min_box_size",
+            "nwd_weight",
+            "batch",
+            "max_images",
+            "device",
+            "out",
+        ],
+    );
     let arg = |d: &serde_json::Value, n: &str| {
         varr(&d["args"]).iter().find(|a| vs(&a["name"]) == n).unwrap().clone()
     };
+    assert_match(&arg(&diagnose, "nwd_scale"), json!({"bounds": {"exclusive_minimum": 0.0}}));
+    assert_match(&arg(&diagnose, "stal_min_px"), json!({"bounds": {"minimum": 0.0}}));
+    assert_match(&arg(&diagnose, "batch"), json!({"bounds": {"minimum": 1}}));
     assert_match(&arg(&train, "rare_class_oversample"), json!({"bounds": {"minimum": 1, "maximum": 16}}));
     assert_match(&arg(&detect, "reset_tags"), json!({"requires": ["--stdin-rgb24"]}));
     for (desc, name) in [

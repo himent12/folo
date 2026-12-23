@@ -1,5 +1,5 @@
-//! `folo omni` subcommands and value enums (`synth`, `train`, `rl-train`, `detect`, `rollout`,
-//! `plan`, `bench`, `readiness`, `export`).
+//! `folo omni` subcommands and value enums (`synth`, `train`, `rl-train`, `detect`, `diagnose`,
+//! `rollout`, `plan`, `bench`, `readiness`, `export`).
 
 use std::path::PathBuf;
 
@@ -37,6 +37,9 @@ pub enum OmniCommand {
     /// Detect objects in an image, frame directory, RGB24 stdin stream or dataset episode,
     /// with optional multi-step box anticipation (`--anticipate`).
     Detect(OmniDetectArgs),
+    /// Diagnose tiny-object detection quality, task-aligned assignment positives, DFL geometry
+    /// ceilings, IoU targets, and pre-NMS scores on a box-annotated world or static vision dataset.
+    Diagnose(OmniDiagnoseArgs),
     /// Run an action-conditioned unified rollout via `OmniRolloutEngine` from an image, built-in environment,
     /// or dataset episode, emitting predicted frames, anticipated detections, rewards, and done flags.
     Rollout(OmniRolloutArgs),
@@ -793,6 +796,60 @@ define_args! {
         pub iou: f32,
         @device,
         /// Optional JSON file path to save the structured `OmniRealWorldScorecard` atomically (must not already exist).
+        #[arg(long, visible_alias = "output", value_name = "PATH")]
+        pub out: Option<PathBuf>,
+    }
+}
+
+define_args! {
+    /// `folo omni diagnose`.
+    pub struct OmniDiagnoseArgs {
+        @omni_model,
+        @omni_vae,
+        /// Box-annotated world dataset (`world.yaml` + `<split>_boxes.json`) or static vision dataset (YOLO/COCO/VOC).
+        #[arg(long, value_name = "DIR")]
+        pub dataset: PathBuf,
+        /// Dataset split to diagnose (`train`, `val`, or `test`).
+        #[arg(long, value_enum, default_value_t = SplitArg::Val)]
+        pub split: SplitArg,
+        /// Operating confidence threshold for center hits, FP, bucket recalls, and pre-NMS pass rates [0..=1].
+        #[arg(long, default_value_t = 0.25)]
+        pub conf: f32,
+        /// Low confidence floor passed to NMS/top-k decoding so AP curves cover full recall [0..=1].
+        #[arg(long, default_value_t = 0.001)]
+        pub nms_conf: f32,
+        /// NMS IoU threshold for detection decoding [0..=1].
+        #[arg(long, default_value_t = 0.7)]
+        pub iou: f32,
+        /// Maximum detections kept per image after decoding [>= 1].
+        #[arg(long, default_value_t = 300)]
+        pub max_det: usize,
+        /// Euclidean center-distance hit radius in model-input pixels [>= 0].
+        #[arg(long, default_value_t = 8.0)]
+        pub center_radius: f32,
+        /// NWD Gaussian scale constant `C` in model-input pixels (> 0).
+        #[arg(long, default_value_t = 12.8)]
+        pub nwd_scale: f32,
+        /// Override `iou_head` score fusion exponent [0..=1] [default: 0.5 when iou_head is enabled, else 0.0].
+        #[arg(long)]
+        pub iou_alpha: Option<f32>,
+        /// Counterfactual STAL small-target threshold in model-input pixels (`0` = disabled) [>= 0].
+        #[arg(long, default_value_t = 0.0)]
+        pub stal_min_px: f32,
+        /// TAL candidate box widening floor in model-input pixels [>= 0].
+        #[arg(long, default_value_t = 16.0)]
+        pub min_box_size: f32,
+        /// TAL scale-adaptive NWD similarity weight [0..=1].
+        #[arg(long, default_value_t = 0.5)]
+        pub nwd_weight: f32,
+        /// Evaluation batch size [>= 1].
+        #[arg(long, default_value_t = 8)]
+        pub batch: usize,
+        /// Optional cap on evaluated images or frames [>= 1] [default: all images in the split].
+        #[arg(long, value_name = "N")]
+        pub max_images: Option<usize>,
+        @device,
+        /// Optional JSON file path to save the structured `OmniDiagnoseReport` atomically (must not already exist).
         #[arg(long, visible_alias = "output", value_name = "PATH")]
         pub out: Option<PathBuf>,
     }
