@@ -264,22 +264,33 @@ pub fn resolve_all_presets(
     ])
 }
 
-/// Format a positive latency budget in milliseconds without rounding away significant precision.
+/// Format a positive latency budget in milliseconds without losing exact precision.
 fn format_budget_ms(budget: f64) -> String {
-    if budget >= 1.0 && ((budget * 10.0).round() / 10.0 - budget).abs() < 1e-12 {
-        format!("{budget:.1}")
-    } else if budget >= 0.05 && ((budget * 100.0).round() / 100.0 - budget).abs() < 1e-12 {
-        format!("{budget:.2}")
-    } else {
-        format!("{budget}")
+    if budget >= 1.0 {
+        let s = format!("{budget:.1}");
+        if s.parse::<f64>() == Ok(budget) {
+            return s;
+        }
+    } else if budget >= 0.05 {
+        let s = format!("{budget:.2}");
+        if s.parse::<f64>() == Ok(budget) {
+            return s;
+        }
     }
+    format!("{budget}")
 }
 
 /// Format a measured latency in milliseconds while never contradicting `budget` due to 2-decimal rounding.
 fn format_latency_ms(ms: f64, budget: Option<f64>) -> String {
-    let rounded_2 = (ms * 100.0).round() / 100.0;
-    let contradicts = budget.is_some_and(|b| (ms <= b) != (rounded_2 <= b));
-    if ms >= 0.05 && !contradicts { format!("{ms:.2}") } else { format!("{ms}") }
+    if ms >= 0.05 {
+        let s = format!("{ms:.2}");
+        let contradicts =
+            budget.is_some_and(|b| s.parse::<f64>().is_ok_and(|displayed| (ms <= b) != (displayed <= b)));
+        if !contradicts {
+            return s;
+        }
+    }
+    format!("{ms}")
 }
 
 fn validate_timing_slice(

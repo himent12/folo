@@ -197,6 +197,25 @@ fn recommend_profile_selects_highest_feasible_distinct_tier_and_honors_override(
     let wire = serde_json::to_value(&r).unwrap();
     assert!(wire["presets"][0]["median_ms"].as_f64().unwrap() > 0.01002, "{wire}");
 
+    // Near-integer budgets (`0.9999999999999` vs `1.0`) and half-to-even ties (`1.125` vs `1.12`) must never contradict.
+    let near_one = [
+        mk_samples(InferencePreset::Fast, &[1.0]),
+        mk_samples(InferencePreset::Balanced, &[2.0]),
+        mk_samples(InferencePreset::Accurate, &[3.0]),
+    ];
+    let r = recommend_profile(meta(), &resolved, &near_one, Some(0.9999999999999), None).unwrap();
+    assert_eq!(r.meets_budget, Some(false));
+    assert!(r.reason.contains("0.9999999999999 ms budget"), "{}", r.reason);
+
+    let half_tie = [
+        mk_samples(InferencePreset::Fast, &[1.125]),
+        mk_samples(InferencePreset::Balanced, &[2.0]),
+        mk_samples(InferencePreset::Accurate, &[3.0]),
+    ];
+    let r = recommend_profile(meta(), &resolved, &half_tie, Some(1.12), None).unwrap();
+    assert_eq!(r.meets_budget, Some(false));
+    assert!(r.reason.contains("1.125 ms") && r.reason.contains("1.12 ms budget"), "{}", r.reason);
+
     // Reject missing, NaN, Inf, negative, out-of-order samples, `resolved.preset == None`,
     // mismatched `resolved.task != meta.task`, Unknown task, and guard NaN quantile in `percentile`.
     assert_eq!(percentile(&[10.0, 20.0], f64::NAN), 0.0);

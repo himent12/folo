@@ -335,7 +335,14 @@ impl ResolvedInference {
         }
     }
 
-    /// Build a [`ValConfig`] carrying these resolved settings at `batch` images per forward pass.
+    /// Build a [`ValConfig`] carrying these resolved NMS, size, head, and `iou_alpha` settings at `batch`
+    /// images per forward pass.
+    ///
+    /// Note: [`ValConfig`] does not encode letterbox shape (`self.rect`) or single-pass RGB edge refinement
+    /// (`self.refine_edges`). Callers validating a resolved preset should dispatch to
+    /// [`crate::val::validate_refined_edges_detector`] when `self.refine_edges` is `true`,
+    /// [`crate::val::validate_rect_detector`] when `self.rect` is `true`, or
+    /// [`crate::val::validate_detector`] otherwise.
     pub fn val_config(&self, batch: usize) -> ValConfig {
         ValConfig {
             nms: self.nms_config(),
