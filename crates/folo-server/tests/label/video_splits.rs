@@ -934,11 +934,17 @@ async fn meta_security_bounds_corrupt_header_skip_and_folder_tamper_verification
         .app
         .created(
             &format!("{muri}/dataset"),
-            json!({ "name": "mixed-rand", "val_fraction": 0.5, "seed": 0, "split_strategy": "random" }),
+            json!({ "name": "mixed-rand", "val_fraction": 0.5, "seed": 1, "split_strategy": "random" }),
         )
         .await;
     assert_eq!(mix_ds.splits.train + mix_ds.splits.val, 1);
     assert!(Path::new(&mix_ds.path).join("active_learning_split.json").is_file());
     let mix_summary = f.job(&mix_job.id).await.last_export.unwrap();
     assert_eq!(mix_summary.excluded_near_duplicates, 1);
+    assert!(
+        mix_summary.train_clips.is_empty()
+            && mix_summary.val_clips.is_empty()
+            && mix_summary.test_clips.is_empty(),
+        "expected plain image to survive and provenance copy to be dropped, got {mix_summary:?}"
+    );
 }
