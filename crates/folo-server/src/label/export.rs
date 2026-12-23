@@ -9,19 +9,48 @@ use crate::error::{Error, Result};
 use crate::util::{claim_dir, slug};
 
 use super::job::{Exporting, Job};
-use super::splits::{SplitCandidate, SplitInput, plan_dataset_split, validate_dataset_request};
+use super::splits::{
+    SplitCandidate, SplitInput, ValidatedClips, plan_dataset_split, validate_dataset_request,
+};
 use super::validate::check_name;
 use super::{JobImage, JobImages, Labeler, WrittenDataset, dataset, io_error};
 
-fn snapshot_split_input(job: &Job, state: &super::job::State, reviewed_only: bool) -> SplitInput {
+fn is_reserved_test_record(
+    r: &super::job::Record,
+    val_set: &std::collections::HashSet<&str>,
+    test_set: &std::collections::HashSet<&str>,
+) -> bool {
+    let Some(p) = r.provenance.as_deref() else { return false };
+    let clip = p.clip.trim();
+    let in_test_clips = !clip.is_empty() && test_set.contains(clip);
+    let hinted_test =
+        p.split_hint == Some(folo_api::Split::Test) && (clip.is_empty() || !val_set.contains(clip));
+    in_test_clips || hinted_test
+}
+
+fn snapshot_split_input(
+    job: &Job,
+    state: &super::job::State,
+    req: &LabelDatasetRequest,
+    clips: &ValidatedClips,
+) -> SplitInput {
     let total_images = state.file.images.len() as u64;
+    let val_set: std::collections::HashSet<&str> = clips.val.iter().map(String::as_str).collect();
+    let test_set: std::collections::HashSet<&str> = clips.test.iter().map(String::as_str).collect();
     let (mut excluded_unlabeled, mut excluded_unreviewed) = (0u64, 0u64);
     let mut eligible = Vec::new();
+    let mut unreviewed_reserved_test = Vec::new();
     for r in &state.file.images {
         if r.status != LabelImageStatus::Labeled {
             excluded_unlabeled += 1;
-        } else if reviewed_only && !r.reviewed {
+            if req.reviewed_only && is_reserved_test_record(r, &val_set, &test_set) {
+                unreviewed_reserved_test.push(r.file.clone());
+            }
+        } else if req.reviewed_only && !r.reviewed {
             excluded_unreviewed += 1;
+            if is_reserved_test_record(r, &val_set, &test_set) {
+                unreviewed_reserved_test.push(r.file.clone());
+            }
         } else {
             eligible.push(SplitCandidate {
                 item: dataset::Item {
@@ -39,25 +68,25 @@ fn snapshot_split_input(job: &Job, state: &super::job::State, reviewed_only: boo
             });
         }
     }
-    SplitInput { total_images, excluded_unlabeled, excluded_unreviewed, eligible }
+    SplitInput { total_images, excluded_unlabeled, excluded_unreviewed, eligible, unreviewed_reserved_test }
 }
 
 impl Labeler {
     /// `POST /api/label/jobs/{id}/dataset/preview`: previews train/val/test counts, exclusions and
     /// leakage audit without writing files or mutating the job.
     pub fn preview_dataset(&self, id: &str, req: &LabelDatasetRequest) -> Result<LabelSplitSummary> {
-        validate_dataset_request(req)?;
+        let clips = validate_dataset_request(req)?;
         let job = self.job(id)?;
         let input = {
             let state = job.live()?;
-            snapshot_split_input(&job, &state, req.reviewed_only)
+            snapshot_split_input(&job, &state, req, &clips)
         };
         Ok(plan_dataset_split(input, req, false)?.summary)
     }
 
     /// Writes the job's labeled images as a YOLO dataset into a new folder under `<data dir>/datasets`.
     pub fn write_dataset(&self, id: &str, req: &LabelDatasetRequest) -> Result<WrittenDataset> {
-        validate_dataset_request(req)?;
+        let clips = validate_dataset_request(req)?;
         let export = Exporting::begin(self.job(id)?)?;
         let job = &export.0;
         let (name, classes, input) = {
@@ -66,7 +95,7 @@ impl Labeler {
                 Some(name) => check_name(name)?,
                 None => state.file.name.clone(),
             };
-            let input = snapshot_split_input(job, &state, req.reviewed_only);
+            let input = snapshot_split_input(job, &state, req, &clips);
             (name, state.file.classes.clone(), input)
         };
         let eligible_missing: Vec<&dataset::Item> =
@@ -76,6 +105,23 @@ impl Labeler {
         }
 
         let plan = plan_dataset_split(input, req, true)?;
+        if !plan.unreviewed_reserved_test.is_empty() {
+            let sample = plan.unreviewed_reserved_test.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+            let extra = if plan.unreviewed_reserved_test.len() > 3 {
+                format!(" (+{} more)", plan.unreviewed_reserved_test.len() - 3)
+            } else {
+                String::new()
+            };
+            return Err(Error::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_dataset",
+                format!(
+                    "labeling job '{id}' still has {} unreviewed reserved untouched test frame(s) ({sample}{extra})",
+                    plan.unreviewed_reserved_test.len()
+                ),
+            )
+            .hint("review or remove reserved test frames before exporting with reviewed_only so cross-split deduplication and guard gaps protect the test holdout"));
+        }
         if plan.summary.eligible_images == 0 {
             if req.reviewed_only && plan.summary.excluded_unreviewed > 0 {
                 return Err(Error::new(

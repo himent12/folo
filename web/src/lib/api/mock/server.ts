@@ -19,7 +19,7 @@ import { FEATURE_WORLD_MODELS } from '../worldTypes';
 import { compute, REF_CPU, REF_STARTUP_S, referenceRates, referenceSpread, referenceVram } from '$lib/reference';
 import { MockBench } from './bench';
 import { COLAB_OFFERS, GCP_OFFERS, instanceAt, parseRemoteUrl, PROVIDERS, REMOTE_OFFER, RUNPOD_OFFERS, secretHint, seedConnection } from './cloud';
-import { image, imageIndex, indices, issues, specs, stats, synthEvaluation, toDataset, toModelEval, total, type MockDatasetSpec } from './datasets';
+import { image, imageIndex, indices, issues, specs, splitOffset, stats, synthEvaluation, toDataset, toModelEval, total, type MockDatasetSpec } from './datasets';
 import { mockAgents, MockLabeling } from './label';
 import { renderImage } from './render';
 import { hash, smoothNoise } from './rng';
@@ -536,15 +536,16 @@ export class MockServer {
       if (images === 0) throw new ApiError(400, 'invalid_dataset', `dataset '${ds.name}' has no ${split} images`);
       const { evaluation } = this.#evalFor(m, ds, split);
       const globalConf = r3(m.metrics?.best_f1_conf ?? 0.35);
-      // Ground-truth box counts are a property of the dataset split, not model-specific confusion rounding.
-      const dsCounts = stats(ds).class_counts;
-      const splitScale = images / Math.max(1, total(ds));
+      // Compute exact per-split class ground-truth counts directly from the split's images.
+      const splitCounts = ds.classes.map(() => 0);
+      const start = splitOffset(ds, split);
+      for (let i = start; i < start + images; i++) {
+        for (const b of image(ds, i).boxes) {
+          if (b.class >= 0 && b.class < splitCounts.length) splitCounts[b.class]!++;
+        }
+      }
       const evaluated = evaluation.per_class
-        .map((c) => {
-          const count = dsCounts[c.class];
-          const truths = count !== undefined ? Math.max(0, Math.round(count * splitScale)) : 0;
-          return { ...c, truths };
-        })
+        .map((c) => ({ ...c, truths: splitCounts[c.class] ?? 0 }))
         .filter((c) => c.truths > 0)
         .sort((a, b) => a.class - b.class);
       const perClassCal = evaluated.map((c) => {

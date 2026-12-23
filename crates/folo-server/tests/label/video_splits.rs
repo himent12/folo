@@ -830,8 +830,29 @@ async fn meta_security_bounds_corrupt_header_skip_and_folder_tamper_verification
         .await;
     assert_eq!((repeat.added.len(), repeat.skipped.len()), (0, 1));
 
-    let all_ids: Vec<String> = first.added.iter().chain(second.added.iter()).map(|i| i.id.clone()).collect();
-    f.review(&ord_job.id, json!({ "image_ids": all_ids, "reviewed": true })).await;
+    // Reviewing ONLY the training frames while `test_orig.png` remains unreviewed MUST warn on preview
+    // and refuse `reviewed_only` export atomically so `train_dup.png` can never leak into training!
+    let train_ids: Vec<String> = first.added.iter().map(|i| i.id.clone()).collect();
+    f.review(&ord_job.id, json!({ "image_ids": train_ids, "reviewed": true })).await;
+    let unrev_pre: LabelSplitSummary = f
+        .app
+        .post(
+            &format!("{ouri}/dataset/preview"),
+            json!({ "val_fraction": 0.0, "reviewed_only": true, "split_strategy": "temporal_blocks" }),
+        )
+        .await;
+    assert!(unrev_pre.warnings.iter().any(|w| w.contains("test_orig.png") && w.contains("unreviewed")));
+    f.app
+        .err_post(
+            &format!("{ouri}/dataset"),
+            json!({ "val_fraction": 0.0, "reviewed_only": true, "split_strategy": "temporal_blocks" }),
+            400,
+            "invalid_dataset",
+        )
+        .await;
+
+    let test_ids: Vec<String> = second.added.iter().map(|i| i.id.clone()).collect();
+    f.review(&ord_job.id, json!({ "image_ids": test_ids, "reviewed": true })).await;
     let ord_pre: LabelSplitSummary = f
         .app
         .post(

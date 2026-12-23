@@ -330,50 +330,76 @@ export class MockLabeling {
     const matchedMeta = matchChunkMeta(files, meta, badBody);
     const provUploadKey = (contentKey: string, p: LabelImageProvenance) =>
       JSON.stringify([contentKey, p.clip?.trim() ?? '', p.split_hint ?? null, p.timestamp_ms ?? null]);
-    const [added, skipped]: [Img[], SkippedImage[]] = [[], []];
+    const existingKeys = new Map<string, string>();
+    const existingProvKeys = new Map<string, string>();
+    for (const im of j.images) {
+      if (!('blob' in im.from)) continue;
+      existingKeys.set(im.from.key, im.file);
+      if (im.provenance) existingProvKeys.set(provUploadKey(im.from.key, im.provenance), im.file);
+    }
+
+    // Stage and validate the entire chunk before mutating `j.images` (matching Rust `Labeler::insert` atomicity).
+    interface StagedUpload {
+      file: File;
+      size: { width: number; height: number };
+      key: string;
+      dhash: bigint | null;
+      lumaGrid: Uint8Array | null;
+      provenance: LabelImageProvenance | null;
+      boxes: Box[] | null;
+    }
+    const staged: StagedUpload[] = [];
+    const skipped: SkippedImage[] = [];
+
     for (let i = 0; i < files.length; i++) {
       const f = files[i]!;
       const itemMeta = matchedMeta[i];
       let size: { width: number; height: number };
       try { size = await imageSize(f); } catch { skipped.push({ file: f.name, reason: 'not a readable image' }); continue; }
+      const clippedBoxes = itemMeta?.boxes !== undefined && itemMeta?.boxes !== null
+        ? this.#clipBoxes(j, size.width, size.height, itemMeta.boxes)
+        : null;
       const raw = new Uint8Array(await f.arrayBuffer());
       const key = `upload:${hashBytes(raw)}`;
-      // Match Rust `images.rs`: provenance-bearing uploads deduplicate on `(sha256, clip, split_hint, timestamp_ms)`
-      // so distinct split copies survive ingest and split-time dedup can protect reserved `test` first; plain uploads dedup by bytes.
-      const incomingProv = itemMeta?.provenance ?? null;
+      const incomingProv = itemMeta?.provenance ? structuredClone(itemMeta.provenance) : null;
       const incomingProvKey = incomingProv ? provUploadKey(key, incomingProv) : null;
-      const same = incomingProvKey
-        ? j.images.find((im) => 'blob' in im.from && im.provenance != null && provUploadKey(im.from.key, im.provenance) === incomingProvKey)
-        : j.images.find((im) => 'blob' in im.from && im.from.key === key);
-      if (same) {
-        skipped.push({ file: f.name, reason: `the job already has this image (${same.file})` });
+      const dupFile = incomingProvKey ? existingProvKeys.get(incomingProvKey) : existingKeys.get(key);
+      if (dupFile !== undefined) {
+        skipped.push({ file: f.name, reason: `the job already has this image (${dupFile})` });
         continue;
       }
-      const im = this.#pushImage(j, f.name, size.width, size.height, { blob: f, key }, added, skipped);
-      if (!im) continue;
+      let dhash: bigint | null = null;
+      let lumaGrid: Uint8Array | null = null;
       const bmp = decodeBmp24(raw);
       if (bmp) {
-        im.dhash = dhashRgb(bmp.rgb, bmp.width, bmp.height);
-        im.lumaGrid = lumaGrid64x36Rgb(bmp.rgb, bmp.width, bmp.height);
+        dhash = dhashRgb(bmp.rgb, bmp.width, bmp.height);
+        lumaGrid = lumaGrid64x36Rgb(bmp.rgb, bmp.width, bmp.height);
       } else {
         const decoded = await tryDecodeRgba(f);
         if (decoded) {
-          im.dhash = dhashRgba(decoded.rgba, decoded.width, decoded.height);
-          im.lumaGrid = lumaGrid64x36Rgba(decoded.rgba, decoded.width, decoded.height);
+          dhash = dhashRgba(decoded.rgba, decoded.width, decoded.height);
+          lumaGrid = lumaGrid64x36Rgba(decoded.rgba, decoded.width, decoded.height);
         }
       }
       if (incomingProv) {
-        const prov: LabelImageProvenance = structuredClone(incomingProv);
         // Server-computed dHash is authoritative whenever pixels decoded; never trust a spoofed client hash.
-        if (im.dhash !== null) prov.dhash = formatDhash(im.dhash);
-        else if (prov.dhash) im.dhash = parseDhash(prov.dhash);
-        im.provenance = prov;
+        if (dhash !== null) incomingProv.dhash = formatDhash(dhash);
+        else if (incomingProv.dhash) dhash = parseDhash(incomingProv.dhash);
+        if (clippedBoxes !== null) incomingProv.proposed_boxes = clippedBoxes.length;
       }
-      if (itemMeta?.boxes !== undefined && itemMeta?.boxes !== null) {
-        const clipped = this.#clipBoxes(j, size.width, size.height, itemMeta.boxes);
-        Object.assign(im, { boxes: clipped, status: 'labeled', source: 'model', error: null, reviewed: false });
-        if (im.provenance) im.provenance.proposed_boxes = clipped.length;
-      }
+      existingKeys.set(key, f.name);
+      if (incomingProvKey) existingProvKeys.set(incomingProvKey, f.name);
+      staged.push({ file: f, size, key, dhash, lumaGrid, provenance: incomingProv, boxes: clippedBoxes });
+    }
+
+    const added: Img[] = [];
+    for (const s of staged) {
+      const im = this.#pushImage(j, s.file.name, s.size.width, s.size.height, { blob: s.file, key: s.key }, added, skipped);
+      if (!im) continue;
+      im.dhash = s.dhash;
+      im.lumaGrid = s.lumaGrid;
+      if (s.provenance) im.provenance = s.provenance;
+      if (s.boxes !== null) Object.assign(im, { boxes: s.boxes, status: 'labeled', source: 'model', error: null, reviewed: false });
     }
     this.advance(j, now);
     return this.#added(j, added, skipped);
@@ -553,6 +579,16 @@ export class MockLabeling {
     if (this.#active(j)) throw this.#busy(j);
     const planned = planMockLabelSplit(j.images, body);
     const { summary } = planned;
+    if (planned.unreviewedReservedTest.length > 0) {
+      const sample = planned.unreviewedReservedTest.slice(0, 3).join(', ');
+      const extra = planned.unreviewedReservedTest.length > 3 ? ` (+${planned.unreviewedReservedTest.length - 3} more)` : '';
+      throw new ApiError(
+        400,
+        'invalid_dataset',
+        `labeling job '${id}' still has ${planned.unreviewedReservedTest.length} unreviewed reserved untouched test frame(s) (${sample}${extra})`,
+        'review or remove reserved test frames before exporting with reviewed_only so cross-split deduplication and guard gaps protect the test holdout',
+      );
+    }
     if (planned.unmatchedTestClips.length > 0) {
       throw new ApiError(400, 'invalid_dataset', `Requested untouched test clip(s) matched no eligible images: ${planned.unmatchedTestClips.join(', ')}.`, 'Fix test_clips or review images from those clips before exporting.');
     }

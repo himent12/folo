@@ -54,6 +54,7 @@ fn input_of(eligible: Vec<SplitCandidate>, unlabeled: u64, unreviewed: u64) -> S
         excluded_unlabeled: unlabeled,
         excluded_unreviewed: unreviewed,
         eligible,
+        unreviewed_reserved_test: Vec::new(),
     }
 }
 

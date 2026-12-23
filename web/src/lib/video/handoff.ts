@@ -456,7 +456,7 @@ function splitRoleFor(split: Split): EvalSplitRole {
 
 function splitTruthsFromReport(dataset: Dataset, report: ValReport): number | null {
   const perClass = report.thresholds?.per_class;
-  if (!perClass || perClass.length === 0) return null;
+  if (!perClass) return null;
   return perClass
     .filter((c) => c.class >= 0 && c.class < dataset.classes.length)
     .reduce((acc, c) => acc + c.truths, 0);
@@ -480,6 +480,7 @@ function toEvalSnapshot(
   conf: number,
   iou: number,
   presetOrResolutionNote: string | null,
+  datasetRevision?: string | null,
 ): EvalRunSnapshot {
   return {
     modelId: model.id,
@@ -503,13 +504,15 @@ function toEvalSnapshot(
       precision: c.precision,
       recall: c.recall,
     })),
+    ...(datasetRevision !== undefined ? { datasetRevision } : {}),
     presetOrResolutionNote,
   };
 }
 
 /**
  * Evaluates before and after models on the exact same dataset split with explicitly pinned
- * `imgsz`, `conf`, and `iou` (preferring untouched `test` when available) and returns an honest delta report.
+ * `imgsz`, `conf`, and `iou` (preferring untouched `test` when available), bracketing each
+ * evaluation with dataset revision checks, and returns an honest delta report.
  */
 export async function evaluateBeforeAfterModels(
   api: Pick<Api, 'dataset' | 'model' | 'valModel'>,
@@ -533,11 +536,20 @@ export async function evaluateBeforeAfterModels(
   const iou = opts.iou ?? 0.7;
   const note = opts.presetOrResolutionNote ?? `Pinned matched eval (imgsz=${imgsz}, conf=${conf}, iou=${iou})`;
 
+  const rev0 = dataset.revision ?? null;
   const beforeReport = await api.valModel({ model_id: beforeModel.id, dataset_id: dataset.id, split, imgsz, conf, iou }, opts.signal);
+  const midDataset = await api.dataset(opts.datasetId, opts.signal);
+  const rev1 = midDataset.revision ?? null;
   const afterReport = await api.valModel({ model_id: afterModel.id, dataset_id: dataset.id, split, imgsz, conf, iou }, opts.signal);
+  const endDataset = await api.dataset(opts.datasetId, opts.signal);
+  const rev2 = endDataset.revision ?? null;
 
-  const beforeSnapshot = toEvalSnapshot(beforeModel, dataset, beforeReport, splitRole, conf, iou, note);
-  const afterSnapshot = toEvalSnapshot(afterModel, dataset, afterReport, splitRole, conf, iou, note);
+  const revisionTracked = rev0 !== null || rev1 !== null || rev2 !== null;
+  const beforeRev = revisionTracked ? (rev0 && rev1 && rev0 === rev1 ? rev0 : null) : undefined;
+  const afterRev = revisionTracked ? (rev1 && rev2 && rev1 === rev2 ? rev1 : null) : undefined;
+
+  const beforeSnapshot = toEvalSnapshot(beforeModel, dataset, beforeReport, splitRole, conf, iou, note, beforeRev);
+  const afterSnapshot = toEvalSnapshot(afterModel, midDataset, afterReport, splitRole, conf, iou, note, afterRev);
   const comparison = compareBeforeAfter(beforeSnapshot, afterSnapshot);
 
   return {

@@ -297,11 +297,11 @@ describe('video scanner orchestration', () => {
     expect(wasmBoxes).toHaveLength(1);
     expect(wasmBoxes[0]!.name).toBe('player');
 
-    // BrowserEngine adapter supplies a stable cache tag when file and tag are omitted so weights are cached across frames.
-    const seenTags: (string | null | undefined)[] = [];
+    // BrowserEngine adapter supplies a stable cache tag when file and tag are omitted and omits imageKey so distinct clips never collide in the pixel cache.
+    const seenReqs: { tag?: string | null; imageKey?: string }[] = [];
     const fakeEngine = {
-      async predict(req: { tag?: string | null }) {
-        seenTags.push(req.tag);
+      async predict(req: { tag?: string | null; imageKey?: string }) {
+        seenReqs.push({ tag: req.tag, imageKey: req.imageKey });
         return {
           model_id: 'm_srv',
           image: { width: frame.width, height: frame.height },
@@ -316,10 +316,11 @@ describe('video scanner orchestration', () => {
     });
     await engineDet.detect(frame);
     await engineDet.detect(await src.seekFrame(1000));
-    expect(seenTags).toHaveLength(2);
-    expect(typeof seenTags[0]).toBe('string');
-    expect(seenTags[0]!.length).toBeGreaterThan(0);
-    expect(seenTags[1]).toBe(seenTags[0]);
+    expect(seenReqs).toHaveLength(2);
+    expect(typeof seenReqs[0]!.tag).toBe('string');
+    expect(seenReqs[0]!.tag!.length).toBeGreaterThan(0);
+    expect(seenReqs[1]!.tag).toBe(seenReqs[0]!.tag);
+    expect(seenReqs.every((r) => r.imageKey === undefined)).toBe(true);
   });
 
   it('rejects duplicate clip names, cancels cleanly during encoding, and handles HTML video frame-0/abort/dispose', async () => {
@@ -644,6 +645,48 @@ describe('video handoff end-to-end against MockApi', () => {
     expect(evalTruthDrift.comparison.verdict).toBe('unmatched');
     expect(evalTruthDrift.comparison.settingDifferences.some((d) => /ground-truth box count differs/i.test(d))).toBe(true);
 
+    // Zero-truth background-only report (`thresholds.per_class: []`) must stay 0 (never fallback to dataset.stats estimate).
+    let zeroCallIdx = 0;
+    valSpy.mockImplementation(async (body) => {
+      const report = await origVal(body);
+      if (++zeroCallIdx === 1 && report.thresholds) {
+        return { ...report, thresholds: { ...report.thresholds, per_class: [] } };
+      }
+      return report;
+    });
+    const evalZeroVsNonZero = await evaluateBeforeAfterModels(api, {
+      datasetId: dataset.id,
+      beforeModelId: 'm_shapes_e5',
+      afterModelId: finished.model_id!,
+      imgsz: 640,
+      conf: 0.25,
+      iou: 0.7,
+    });
+    expect(evalZeroVsNonZero.beforeSnapshot.boxes).toBe(0);
+    expect(evalZeroVsNonZero.afterSnapshot.boxes).toBeGreaterThan(0);
+    expect(evalZeroVsNonZero.comparison.verdict).toBe('unmatched');
+
+    // Dataset revision change between sequential evaluations (e.g., box moved preserving counts) MUST yield `unmatched`.
+    valSpy.mockImplementation(origVal);
+    const origDataset = api.dataset.bind(api);
+    let dsReadIdx = 0;
+    const dsSpy = vi.spyOn(api, 'dataset').mockImplementation(async (id) => {
+      const ds = await origDataset(id);
+      return { ...ds, revision: ++dsReadIdx <= 2 ? 'rev_1' : 'rev_2' };
+    });
+    const evalRevDrift = await evaluateBeforeAfterModels(api, {
+      datasetId: dataset.id,
+      beforeModelId: 'm_shapes_e5',
+      afterModelId: finished.model_id!,
+      imgsz: 640,
+      conf: 0.25,
+      iou: 0.7,
+    });
+    expect(evalRevDrift.comparison.settingsMatched).toBe(false);
+    expect(evalRevDrift.comparison.verdict).toBe('unmatched');
+    expect(evalRevDrift.comparison.settingDifferences.some((d) => /dataset revision/i.test(d))).toBe(true);
+    dsSpy.mockRestore();
+
     // Fallback to `checkpoint_val` disclosure when dataset has no `test` split, and defaults conf to 0.001 (COCO mAP).
     valSpy.mockRestore();
     const valDefaultSpy = vi.spyOn(api, 'valModel');
@@ -719,11 +762,12 @@ describe('video handoff end-to-end against MockApi', () => {
     expect(freshRes.added.added[0]!.provenance?.dhash).toBe(formatDhash(dhashRgba(fShared.rgba, fShared.width, fShared.height)));
 
     // 2. Leakage guard: if only the `train` copy is reviewed while the reserved `test` copy is still unreviewed,
-    //    `exportReviewedVideoDataset` MUST refuse with `UnreviewedTestHoldoutError` so `train-dup.bmp` cannot leak!
+    //    BOTH `exportReviewedVideoDataset` AND direct `createLabelDataset` MUST refuse so `train-dup.bmp` cannot leak!
     const trainImgs = freshRes.added.added.filter((im) => im.provenance?.split_hint === 'train');
     for (const im of trainImgs) await api.reviewLabelImage(freshRes.job.id, im.id, true);
     const splitReq = buildVideoDatasetRequest({ valFraction: 0, guardGapSec: 15, dedupDhashDistance: null });
     await expect(exportReviewedVideoDataset(api, freshRes.job.id, splitReq)).rejects.toBeInstanceOf(UnreviewedTestHoldoutError);
+    await expect(api.createLabelDataset(freshRes.job.id, splitReq)).rejects.toMatchObject({ status: 400, code: 'invalid_dataset' });
 
     // Once the reserved test copy is reviewed, exact dedup protects `test` and drops `train-dup.bmp` even without a dHash threshold!
     const testImg = freshRes.added.added.find((im) => im.provenance?.split_hint === 'test')!;
@@ -824,5 +868,18 @@ describe('video handoff end-to-end against MockApi', () => {
     expect(plainPrev.train_clips).toBeUndefined();
     expect(plainPrev.val_clips).toBeUndefined();
     expect(plainPrev.test_clips).toBeUndefined();
+
+    // Atomic chunk upload validation in MockApi: invalid box on 2nd file leaves ZERO images inserted in the job.
+    const atomicJob = await api.createLabelJob({ name: 'atomic-chunk', classes: ['player'] });
+    await expect(api.addLabelImages(
+      atomicJob.id,
+      [new File([makeBmp(20)], 'ok.bmp', { type: 'image/bmp' }), new File([makeBmp(21)], 'bad.bmp', { type: 'image/bmp' })],
+      undefined,
+      [
+        { file: 'ok.bmp', boxes: [{ class: 0, x1: 2, y1: 2, x2: 10, y2: 10 }] },
+        { file: 'bad.bmp', boxes: [{ class: 9, x1: 2, y1: 2, x2: 10, y2: 10 }] },
+      ],
+    )).rejects.toMatchObject({ status: 400, code: 'invalid_body' });
+    expect((await api.labelJob(atomicJob.id)).counts.images).toBe(0);
   });
 });

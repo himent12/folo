@@ -35,6 +35,7 @@ export interface PlannedMockSplit<T extends SplitCandidateImage> {
   test: T[];
   unmatchedValClips: string[];
   unmatchedTestClips: string[];
+  unreviewedReservedTest: string[];
   summary: LabelSplitSummary;
 }
 
@@ -565,27 +566,44 @@ export function planMockLabelSplit<T extends SplitCandidateImage>(
     throw badBody('val_clips and test_clips require split_strategy "temporal_blocks"');
   }
   const valClipSet = new Set(valClips);
+  const testClipSet = new Set(testClips);
   for (const c of testClips) {
     if (valClipSet.has(c)) throw badBody(`clip '${c}' cannot be listed in both val_clips and test_clips`);
   }
 
   const reviewedOnly = body.reviewed_only === true;
+  const isReservedTest = (im: SplitCandidateImage): boolean => {
+    const clip = clipOf(im);
+    const inTest = clip !== null && testClipSet.has(clip);
+    const hinted = splitHintOf(im) === 'test' && (clip === null || !valClipSet.has(clip));
+    return inTest || hinted;
+  };
   let excludedUnlabeled = 0;
   let excludedUnreviewed = 0;
   const eligible: T[] = [];
+  const unreviewedReservedTest: string[] = [];
   for (const im of images) {
     if (im.status !== 'labeled') {
       excludedUnlabeled++;
+      if (reviewedOnly && isReservedTest(im)) unreviewedReservedTest.push(im.file);
       continue;
     }
     if (reviewedOnly && !im.reviewed) {
       excludedUnreviewed++;
+      if (isReservedTest(im)) unreviewedReservedTest.push(im.file);
       continue;
     }
     eligible.push(im);
   }
 
   const warnings: string[] = [];
+  if (unreviewedReservedTest.length > 0) {
+    const sample = unreviewedReservedTest.slice(0, 3).join(', ');
+    const extra = unreviewedReservedTest.length > 3 ? ` (+${unreviewedReservedTest.length - 3} more)` : '';
+    warnings.push(
+      `${unreviewedReservedTest.length} reserved untouched test frame(s) are still unreviewed (${sample}${extra}); review or remove them before exporting with reviewed_only so cross-split deduplication and guard gaps protect the test holdout.`,
+    );
+  }
   if (eligible.length === 0) {
     if (reviewedOnly && excludedUnreviewed > 0) {
       warnings.push(`All ${excludedUnreviewed} labeled image(s) are still unreviewed; review them before exporting with reviewed_only.`);
@@ -596,7 +614,7 @@ export function planMockLabelSplit<T extends SplitCandidateImage>(
     for (const clip of valClips) warnings.push(`Requested held-out clip '${clip}' has no eligible images.`);
     return {
       train: [], val: [], test: [],
-      unmatchedValClips: [...valClips], unmatchedTestClips: [...testClips],
+      unmatchedValClips: [...valClips], unmatchedTestClips: [...testClips], unreviewedReservedTest,
       summary: {
         strategy, reviewed_only: reviewedOnly, total_images: images.length, eligible_images: 0,
         train_images: 0, val_images: 0, test_images: 0,
@@ -743,5 +761,5 @@ export function planMockLabelSplit<T extends SplitCandidateImage>(
     ...(warnings.length > 0 ? { warnings } : {}),
   };
 
-  return { train, val, test, unmatchedValClips, unmatchedTestClips, summary };
+  return { train, val, test, unmatchedValClips, unmatchedTestClips, unreviewedReservedTest, summary };
 }

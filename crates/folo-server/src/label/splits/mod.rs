@@ -41,6 +41,7 @@ pub(super) struct SplitInput {
     pub excluded_unlabeled: u64,
     pub excluded_unreviewed: u64,
     pub eligible: Vec<SplitCandidate>,
+    pub unreviewed_reserved_test: Vec<String>,
 }
 
 /// Planned train/val/test partition and its audit summary.
@@ -51,6 +52,7 @@ pub(super) struct SplitPlan {
     pub summary: LabelSplitSummary,
     pub unmatched_val_clips: Vec<String>,
     pub unmatched_test_clips: Vec<String>,
+    pub unreviewed_reserved_test: Vec<String>,
     pub dedup_ran: bool,
     pub had_video_provenance: bool,
 }
@@ -120,9 +122,27 @@ pub(super) fn plan_dataset_split(
     strict: bool,
 ) -> Result<SplitPlan> {
     let clips = validate_dataset_request(req)?;
-    let SplitInput { total_images, excluded_unlabeled, excluded_unreviewed, eligible } = input;
+    let SplitInput {
+        total_images,
+        excluded_unlabeled,
+        excluded_unreviewed,
+        eligible,
+        unreviewed_reserved_test,
+    } = input;
     let eligible_images = eligible.len() as u64;
     let mut warnings = Vec::new();
+    if !unreviewed_reserved_test.is_empty() {
+        let sample = unreviewed_reserved_test.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+        let extra = if unreviewed_reserved_test.len() > 3 {
+            format!(" (+{} more)", unreviewed_reserved_test.len() - 3)
+        } else {
+            String::new()
+        };
+        warnings.push(format!(
+            "{} reserved untouched test frame(s) are still unreviewed ({sample}{extra}); review or remove them before exporting with reviewed_only so cross-split deduplication and guard gaps protect the test holdout.",
+            unreviewed_reserved_test.len()
+        ));
+    }
     if eligible.is_empty() {
         if req.reviewed_only && excluded_unreviewed > 0 {
             warnings.push(format!(
@@ -143,6 +163,7 @@ pub(super) fn plan_dataset_split(
             test: Vec::new(),
             unmatched_val_clips: clips.val,
             unmatched_test_clips: clips.test,
+            unreviewed_reserved_test,
             dedup_ran: false,
             had_video_provenance: false,
             summary: LabelSplitSummary {
@@ -314,6 +335,7 @@ pub(super) fn plan_dataset_split(
         summary,
         unmatched_val_clips,
         unmatched_test_clips,
+        unreviewed_reserved_test,
         dedup_ran,
         had_video_provenance,
     })

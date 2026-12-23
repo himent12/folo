@@ -186,8 +186,9 @@ export async function createHtmlVideoFrameSource(file: File | Blob, clipName?: s
     disposed = true;
     const pending = cancelPendingSeek;
     cancelPendingSeek = null;
-    video.pause(); video.removeAttribute('src'); video.load(); URL.revokeObjectURL(url);
+    // Settle and detach listeners before tearing down the media element so `video.load()` cannot race with `onError`.
     pending?.(new Error(`VideoFrameSource for "${clip}" has been disposed.`));
+    video.pause(); video.removeAttribute('src'); video.load(); URL.revokeObjectURL(url);
   };
 
   try {
@@ -310,10 +311,11 @@ export function createWasmFrameDetector(opts: WasmFrameDetectorOptions): FrameDe
       if (signal?.aborted) throw abortError();
       const blob = frame.blob ?? await encode(frame);
       if (signal?.aborted) throw abortError();
+      // Omit `imageKey` so BrowserEngine keys its decoded pixel cache by unique Blob identity rather than clip name + timestamp.
       const pred = await opts.engine.predict({
         modelId: opts.modelId, file: opts.file ?? null, download: opts.download, tag: cacheTag,
         weightsFormat: opts.weightsFormat, backend: opts.backend, precision: opts.precision, signal,
-        image: () => Promise.resolve(blob), imageKey: `${frame.clip}:${frame.timestampMs}`,
+        image: () => Promise.resolve(blob),
         options: { conf: opts.conf ?? 0.25, iou: opts.iou ?? 0.7, maxDet: opts.maxDet ?? 300 },
       });
       return pred.boxes;

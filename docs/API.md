@@ -1185,7 +1185,8 @@ exported more than once.
   video with moving subjects does not collapse while exact copies and re-encoded repeats stay blocked.
   `name` defaults to the job's. Each labeled image is read once, decoded and checked against its stored size (and
   its content SHA-256 recorded when it was added) before deduplication or registration: `400 invalid_dataset` when no
-  eligible (or reviewed) image exists, no `train` image survives split filters, any clip in `val_clips` or `test_clips` matches no eligible image,
+  eligible (or reviewed) image exists, `reviewed_only: true` is requested while any reserved untouched `test` frame
+  (`test_clips` or unlisted `split_hint: "test"`) remains unreviewed, no `train` image survives split filters, any clip in `val_clips` or `test_clips` matches no eligible image,
   or a source image changed on disk since it was added (dimensions or bytes differ), `422 image_decode_failed` when a
   source image is corrupt or truncated, `404 image_not_found` when a labeled image added from a folder is no longer
   on disk (the message counts them and names one; on any failure nothing is written or registered and `dataset_id`

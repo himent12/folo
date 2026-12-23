@@ -95,6 +95,8 @@ export interface EvalRunSnapshot {
   precision: number;
   recall: number;
   perClass: readonly PerClassEvalSnapshot[];
+  /** Optional dataset revision verified across evaluation calls (`null` if revision changed or could not be verified). */
+  datasetRevision?: string | null;
   presetOrResolutionNote?: string | null;
 }
 
@@ -493,6 +495,13 @@ export function compareBeforeAfter(before: EvalRunSnapshot, after: EvalRunSnapsh
   }
   if (before.boxes !== after.boxes) {
     settingDifferences.push(`Ground-truth box count differs: before=${before.boxes}, after=${after.boxes}.`);
+  }
+  if (before.datasetRevision !== undefined || after.datasetRevision !== undefined) {
+    if (!before.datasetRevision || !after.datasetRevision || before.datasetRevision !== after.datasetRevision) {
+      settingDifferences.push(
+        `Dataset revision changed or could not be verified across evaluations (before=${before.datasetRevision ?? 'unverified'}, after=${after.datasetRevision ?? 'unverified'}).`,
+      );
+    }
   }
 
   const beforeNote = before.presetOrResolutionNote?.trim() || null;
