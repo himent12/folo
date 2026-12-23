@@ -29,7 +29,7 @@ import Select from '$lib/ui/Select';
 import Stat from '$lib/ui/Stat';
 import StatusBadge from '$lib/ui/StatusBadge';
 import Switch from '$lib/ui/Switch';
-import { NONE_OPTION } from './helpers';
+import { NONE_OPTION, RESERVED_TEST_WARN_RE } from './helpers';
 import type { VideoWorkflowState } from './state';
 
 const VAL_FRACTIONS = [
@@ -74,17 +74,28 @@ export default function FineTunePanel(props: { s: VideoWorkflowState }) {
     return Math.max(0, job.counts.images - s.unreviewedTotal.get());
   });
 
-  const blockedByUnreviewedTest = computed(() => s.exportReviewedOnly.get() && s.unreviewedTestImages.get().length > 0);
+  const isTemporal = computed(() => s.exportSplitStrategy.get() === 'temporal_blocks');
+  const blockedByUnreviewedTest = computed(() => {
+    if (!s.exportReviewedOnly.get() || !isTemporal.get()) return false;
+    if (s.unreviewedTestImages.get().length > 0) return true;
+    return s.splitPreview.get()?.warnings?.some((w) => RESERVED_TEST_WARN_RE.test(w)) ?? false;
+  });
 
   const exportGateReason = computed(() => {
     if (s.exporting.get()) return 'Exporting dataset…';
     if (!s.activeJobId.get().trim()) return 'Select a labeling job first';
+    if (s.jobLoading.get()) return 'Loading labeling job…';
+    if (s.previewLoading.get()) return 'Checking split preview…';
+    if (s.previewError.get()) return 'Split preview failed — refresh before exporting';
     if (blockedByUnreviewedTest.get()) {
       const n = s.unreviewedTestImages.get().length;
-      return `${count(n, 'reserved test frame')} still unreviewed — review in Labeling before exporting`;
+      return n > 0
+        ? `${count(n, 'reserved test frame')} still unreviewed — review in Labeling before exporting`
+        : 'Reserved untouched test frames are still unreviewed — review in Labeling before exporting';
     }
     const prev = s.splitPreview.get();
-    if (prev && prev.train_images <= 0) return '0 training images are eligible for export';
+    if (!prev) return 'Checking split preview…';
+    if (prev.train_images <= 0) return '0 training images are eligible for export';
     return null;
   });
 
@@ -110,7 +121,7 @@ export default function FineTunePanel(props: { s: VideoWorkflowState }) {
             {s.activeJobId.get() ? (
               <>
                 <Button size="sm" variant="ghost" icon={RefreshCw} loading={s.jobLoading.get() || s.previewLoading.get()} onclick={() => s.refreshJobPreview()}>Refresh</Button>
-                <Button size="sm" variant="secondary" iconRight={ExternalLink} href={href(`/datasets/label/${s.activeJobId.get()}`)}>Open in Labeling</Button>
+                <Button size="sm" variant="secondary" iconRight={ExternalLink} href={href(`/datasets/label/${s.activeJobId.get()}?from=video`)}>Open in Labeling</Button>
               </>
             ) : null}
           </>
@@ -158,7 +169,7 @@ export default function FineTunePanel(props: { s: VideoWorkflowState }) {
                       {s.unreviewedTestImages.get().length > 3 ? ` +${s.unreviewedTestImages.get().length - 3} more` : ''}).
                     </p>
                     <div class="banner-actions">
-                      <Button size="sm" variant="secondary" iconRight={ExternalLink} href={href(`/datasets/label/${s.activeJobId.get()}`)}>Review frames in Labeling</Button>
+                      <Button size="sm" variant="secondary" iconRight={ExternalLink} href={href(`/datasets/label/${s.activeJobId.get()}?from=video`)}>Review frames in Labeling</Button>
                     </div>
                   </div>
                 </div>
@@ -188,11 +199,11 @@ export default function FineTunePanel(props: { s: VideoWorkflowState }) {
                   <Field label="Validation share">
                     <Segmented label="Validation share" bind:value={s.exportValFraction} options={[...VAL_FRACTIONS]} disabled={s.exporting.get()} />
                   </Field>
-                  <Field label="Guard gap" for={`${uid}-ex-gap`}>
-                    <Input id={`${uid}-ex-gap`} type="number" min={0} max={300} suffix="s" bind:value={s.exportGuardGapSec} disabled={s.exporting.get()} />
+                  <Field label="Guard gap" for={`${uid}-ex-gap`} hint={isTemporal.get() ? undefined : 'Temporal blocks only.'}>
+                    <Input id={`${uid}-ex-gap`} type="number" min={0} max={300} suffix="s" bind:value={s.exportGuardGapSec} disabled={s.exporting.get() || !isTemporal.get()} />
                   </Field>
                   <Field label="Dedup dHash distance" for={`${uid}-ex-dhash`}>
-                    <Input id={`${uid}-ex-dhash`} type="number" min={0} max={24} bind:value={s.exportDedupDhash} disabled={s.exporting.get()} />
+                    <Input id={`${uid}-ex-dhash`} type="number" min={0} max={64} bind:value={s.exportDedupDhash} disabled={s.exporting.get()} />
                   </Field>
                 </div>
 

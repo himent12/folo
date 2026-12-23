@@ -323,7 +323,7 @@ export default function ReviewQueuePanel(props: { s: VideoWorkflowState }) {
                     </ul>
                     <div class="conflict-actions">
                       <Button size="sm" variant="secondary" onclick={() => { s.uploadMode.set('new'); s.uploadConflict.set(null); }}>Create a separate new job instead</Button>
-                      <Button size="sm" variant="ghost" iconRight={ExternalLink} href={href(`/datasets/label/${s.uploadConflict.get()!.job.id}`)}>Inspect job in Labeling</Button>
+                      <Button size="sm" variant="ghost" iconRight={ExternalLink} href={href(`/datasets/label/${s.uploadConflict.get()!.job.id}?from=video`)}>Inspect job in Labeling</Button>
                     </div>
                   </div>
                 </div>
@@ -342,7 +342,7 @@ export default function ReviewQueuePanel(props: { s: VideoWorkflowState }) {
                       <span>Proposals and provenance preserved</span>
                     </Meta>
                     <div class="success-actions">
-                      <Button size="sm" variant="primary" iconRight={ExternalLink} href={href(`/datasets/label/${s.uploadResult.get()!.job.id}`)} data-open-labeling-job>
+                      <Button size="sm" variant="primary" iconRight={ExternalLink} href={href(`/datasets/label/${s.uploadResult.get()!.job.id}?from=video`)} data-open-labeling-job>
                         Review frames in Labeling
                       </Button>
                       <Button size="sm" variant="secondary" iconRight={ArrowRight} onclick={() => s.step.set('finetune')}>

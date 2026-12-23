@@ -38,6 +38,7 @@ function stubBlobUrls() {
 function makeValReport(opts: {
   modelId: string;
   datasetId: string;
+  datasetRevision?: string | null;
   split: 'train' | 'val' | 'test';
   imgsz: number;
   images: number;
@@ -49,6 +50,7 @@ function makeValReport(opts: {
     model_id: opts.modelId,
     dataset_id: opts.datasetId,
     dataset_name: 'court-eval',
+    ...(opts.datasetRevision === undefined ? { dataset_revision: `rev:${opts.datasetId}:${opts.split}` } : opts.datasetRevision ? { dataset_revision: opts.datasetRevision } : {}),
     split: opts.split,
     imgsz: opts.imgsz,
     images: opts.images,
@@ -361,9 +363,18 @@ describe('Video active learning: Step 3 review gate, split preview, and explicit
     const { target } = openRoute(`/datasets/label/video?job=${job.id}`, () => <VideoActiveLearning />, { api });
     const gateBanner = await until(() => q('[data-unreviewed-test-gate]', target), 'unreviewed test gate banner');
     expect(textOf(gateBanner)).toContain('2 reserved untouched test frames');
+    expect(q<HTMLAnchorElement>(`a[href="#/datasets/label/${job.id}?from=video"]`, target)).not.toBeNull();
     const exportBtn = q<HTMLButtonElement>('button[data-export-dataset]', target)!;
     expect(exportBtn.disabled).toBe(true);
     expect(createDatasetSpy).not.toHaveBeenCalled();
+
+    // Switching Step 3 Split strategy to Random must omit `guard_gap_s` and unblock preview/export cleanly.
+    const randomRadio = btn(target, /^Random$/, '[role="radio"]');
+    click(randomRadio);
+    await until(() => !exportBtn.disabled && !q('[data-unreviewed-test-gate]', target), 'random strategy unblocks export');
+    const temporalRadio = btn(target, /Temporal blocks/, '[role="radio"]');
+    click(temporalRadio);
+    await until(() => !!q('[data-unreviewed-test-gate]', target) && exportBtn.disabled, 'temporal strategy restores holdout gate');
 
     // Mark the reserved test frames reviewed, then refresh Step 3 -> gate clears & live split preview shows splits.
     for (const im of uploaded.added) {

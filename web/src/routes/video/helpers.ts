@@ -3,8 +3,34 @@ import type { Split } from '$lib/api/types';
 import { createLoopedStressSource, createSyntheticVideoSource, type SyntheticVideoSource } from '$lib/video/fixtures';
 import type { BeforeAfterVerdict, EvalSplitRole } from '$lib/video/ranking';
 import type { ClipRole } from '$lib/video/sampling';
-import type { ScanPhase } from '$lib/video/scanner';
+import type { ScanPhase, VideoFrameSource } from '$lib/video/scanner';
 import type { SelectionReason } from '$lib/video/signals';
+
+export interface ClipEntry {
+  id: string;
+  clip: string;
+  durationMs: number;
+  width: number;
+  height: number;
+  fps: number | null;
+  role: ClipRole;
+  source: VideoFrameSource | null;
+  file: File | null;
+  loading: boolean;
+  error: string | null;
+  syntheticKind: 'none' | 'three_clip_demo' | 'looped_stress';
+}
+
+export const RESERVED_TEST_WARN_RE = /^\d+ reserved untouched test frame(?:\(s\)|s)? (?:is|are) still unreviewed\b/;
+
+export const isAbort = (err: unknown): boolean =>
+  (err instanceof DOMException && err.name === 'AbortError') || (err instanceof Error && err.name === 'AbortError');
+
+export const clampInt = (v: number, lo: number, hi: number, fallback: number): number =>
+  Number.isFinite(v) ? Math.min(hi, Math.max(lo, Math.floor(v))) : fallback;
+
+export const clampFloat = (v: number, lo: number, hi: number, fallback: number): number =>
+  Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : fallback;
 
 export type VideoStep = 'footage' | 'queue' | 'finetune' | 'eval';
 export type RuntimeChoice = 'server' | 'webgpu' | 'cpu';

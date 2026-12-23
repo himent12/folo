@@ -104,6 +104,38 @@ change the same field, the first save wins. For instructions in Studio, compare 
 with your draft and choose **Use saved** or **Edit my draft**. For other edits, copy your draft,
 reopen the job and combine the changes. On older servers, coordinate edits to avoid overwriting them.
 
+## Active learning from video in Studio
+
+Studio includes a dedicated four-step **Active learning from video** workflow at `#/datasets/label/video`,
+reachable via **From video** on the Labeling jobs list or **Find review frames** from Playground when a local
+video is loaded. It requires a server advertising `label_provenance` and `label_video_splits`.
+
+1. **Footage & scan.** Drop one or more local MP4/WebM/MOV clips (or load deterministic synthetic fixtures in
+   `?mock=1` demo mode) and optionally assign whole-clip split roles (`Auto`, `Train`, `Val`, `Untouched test`).
+   Choose a primary detector, an optional comparison model for frame-level disagreement, an inference runtime
+   (server `/api/predict`, browser WebGPU, or browser CPU WASM when bundled), and bounded sampling settings
+   (review budget, max sampled frames, cross-split guard gap, `dHash` threshold, and `64×36` local luminance
+   verification so fixed-camera moving subjects are not collapsed as duplicates). Scanning samples clips in
+   bounded bursts with ByteTrack burst resets, live progress, and clean cancellation.
+2. **Review queue & upload.** Inspect the protected **Untouched representative test holdout** (sampled
+   independently before hard-frame ranking) separately from the ranked hard frames (uncertainty, tracked
+   disappearances, empty drops marked `0 boxes (empty)`, and two-model disagreement), filter by selection reason
+   or split role, exclude any hard frames you do not want, and upload to a new or existing labeling job. Reserved
+   test holdout frames are uploaded first so cross-split deduplication never lets a colliding training frame evict
+   a reserved test frame; skipped reserved test conflicts surface an explicit alert without altering existing
+   reviewed labels.
+3. **Review gate & fine-tune.** Open the uploaded job in Labeling to review proposals and confirm empty frames,
+   then click **Video workflow** (which returns to `#/datasets/label/video?job=<id>`). Step 3 gates export on
+   unreviewed reserved test frames under `reviewed_only` + `temporal_blocks`, displays a live leakage-safe split
+   preview (`POST /api/label/jobs/{id}/dataset/preview`), exports the reviewed 3-way dataset, and opens an
+   explicit confirmation dialog before starting a fine-tuning run (`POST /api/runs`) with live progress and stop
+   control.
+4. **Before / after evaluation.** Run matched-settings `/api/val` evaluations (explicitly pinned `imgsz`, `conf`,
+   and `iou`) for the baseline and fine-tuned checkpoints, preferring the untouched `test` split. Studio verifies
+   identical evaluation inputs via each `ValReport.dataset_revision`, reports per-class and aggregate deltas
+   including honest regressions, discloses `checkpoint_val` optimism when evaluating on `val`, and marks
+   comparisons `unmatched` if settings, ground truth, or split revisions differ.
+
 ## Review in FOLO Desktop
 
 Open **Labeling** and choose a job. Between agent runs, use **Edit job** to change its name,

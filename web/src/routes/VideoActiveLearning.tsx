@@ -1,11 +1,14 @@
 // Active learning from video (`#/datasets/label/video`): 4-step workflow from local video scan to honest before/after evaluation.
 import ArrowLeft from '$icons/arrow-left';
+import Film from '$icons/film';
 import RotateCcw from '$icons/rotate-ccw';
 import { computed, css } from 'fw';
 import { href } from '$lib/router';
 import { setCrumbs } from '$lib/shell/crumbs';
 import Page from '$lib/shell/Page';
 import Button from '$lib/ui/Button';
+import EmptyState from '$lib/ui/EmptyState';
+import Panel from '$lib/ui/Panel';
 import Tabs, { type Tab } from '$lib/ui/Tabs';
 import { Unsupported } from './label/Dialogs';
 import BeforeAfterPanel from './video/BeforeAfterPanel';
@@ -49,6 +52,15 @@ export default function VideoActiveLearning() {
     >
       {s.unsupported.get() ? (
         <Unsupported />
+      ) : s.videoSplitsUnsupported.get() ? (
+        <Panel>
+          <EmptyState
+            icon={Film}
+            title="Video active learning requires a newer FOLO server"
+            description="This server supports classic image labeling, but lacks video provenance and leakage-safe split preview (label_provenance / label_video_splits). Upgrade folo serve to mine video clips safely."
+            actions={() => <Button variant="secondary" icon={ArrowLeft} href={href('/datasets/label')}>Back to Labeling jobs</Button>}
+          />
+        </Panel>
       ) : (
         <div class="workflow">
           <Tabs label="Video active-learning workflow steps" idPrefix="video-step" bind:value={s.step} tabs={tabs.get()} />

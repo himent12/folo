@@ -12,6 +12,7 @@ import {
   BrowserEngine, hasWebGpu, NO_WASM, probeWasm, servedBy, wasmFromFeatures, wasmFromSystem,
 } from '$lib/inference/browser';
 import { router } from '$lib/router';
+import { CLASSES_MAX } from '$lib/label';
 import { addClasses } from '$lib/ui/ClassChips';
 import { toast } from '$lib/ui/toast';
 import { DEFAULT_DHASH_THRESHOLD } from '$lib/video/dhash';
@@ -31,33 +32,11 @@ import { labelUnavailable } from '../label/Dialogs';
 import { probeVideoFrameStep } from '../playground/media';
 import { consumePendingVideoHandoff } from './handoffStore';
 import {
-  createDemoLoopedStressClip, createDemoThreeClips, NONE_OPTION, suggestVideoJobName,
-  type ReasonFilter, type RuntimeChoice, type SplitFilter, type VideoStep,
+  clampFloat, clampInt, createDemoLoopedStressClip, createDemoThreeClips, isAbort, NONE_OPTION,
+  suggestVideoJobName, type ClipEntry, type ReasonFilter, type RuntimeChoice, type SplitFilter, type VideoStep,
 } from './helpers';
 
-export interface ClipEntry {
-  id: string;
-  clip: string;
-  durationMs: number;
-  width: number;
-  height: number;
-  fps: number | null;
-  role: ClipRole;
-  source: VideoFrameSource | null;
-  file: File | null;
-  loading: boolean;
-  error: string | null;
-  syntheticKind: 'none' | 'three_clip_demo' | 'looped_stress';
-}
-
-const isAbort = (err: unknown): boolean =>
-  (err instanceof DOMException && err.name === 'AbortError') || (err instanceof Error && err.name === 'AbortError');
-
-const clampInt = (v: number, lo: number, hi: number, fallback: number): number =>
-  Number.isFinite(v) ? Math.min(hi, Math.max(lo, Math.floor(v))) : fallback;
-
-const clampFloat = (v: number, lo: number, hi: number, fallback: number): number =>
-  Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : fallback;
+export type { ClipEntry };
 
 /** Creates the reactive controller owning all 4 steps of `#/datasets/label/video` with strict resource cleanup. */
 export function createVideoActiveLearningState() {
@@ -89,6 +68,9 @@ export function createVideoActiveLearningState() {
     })),
   );
   const unsupported = computed(() => noLabel.get() || labelUnavailable(system.data, labelJobs.error));
+  const videoSplitsUnsupported = computed(() =>
+    !unsupported.get() && (hub.lacks('label_provenance') || hub.lacks('label_video_splits')),
+  );
 
   const probedWasm = signal<boolean | null>(null);
   const servedHere = computed(() => hub.api.mock || servedBy(hub.serverUrl));
@@ -317,12 +299,12 @@ export function createVideoActiveLearningState() {
     const strategy = exportSplitStrategy.get();
     const valFrac = Number(exportValFraction.get());
     const gapSec = clampFloat(exportGuardGapSec.get(), 0, 300, 15);
-    const dhashDist = clampInt(exportDedupDhash.get(), 0, 24, DEFAULT_DHASH_THRESHOLD);
+    const dhashDist = clampInt(exportDedupDhash.get(), 0, 64, DEFAULT_DHASH_THRESHOLD);
     const localLuma = exportDedupLocalLuma.get();
     const reviewedOnly = exportReviewedOnly.get();
     void jobRefreshTick.get();
     void hub.epoch;
-    if (!jobId || unsupported.get()) {
+    if (!jobId || unsupported.get() || videoSplitsUnsupported.get()) {
       untrack(() => {
         activeJob.set(null); splitPreview.set(null); unreviewedTotal.set(0);
         unreviewedTestImages.set([]); jobError.set(null); previewError.set(null);
@@ -342,7 +324,7 @@ export function createVideoActiveLearningState() {
       valFraction: valFrac,
       reviewedOnly,
       splitStrategy: strategy,
-      guardGapSec: gapSec,
+      ...(strategy === 'temporal_blocks' ? { guardGapSec: gapSec } : {}),
       dedupDhashDistance: dhashDist,
       dedupLocalLuma: localLuma,
     });
@@ -671,7 +653,7 @@ export function createVideoActiveLearningState() {
     if (selectedFrames.length === 0 && representativeFrames.length === 0) return;
 
     const mode = uploadMode.peek();
-    const classes = addClasses(uploadClasses.peek(), uploadClassDraft.peek(), 80);
+    const classes = addClasses(uploadClasses.peek(), uploadClassDraft.peek(), CLASSES_MAX);
     if (mode === 'new' && (!uploadJobName.peek().trim() || classes.length === 0)) return;
     if (mode === 'existing' && !uploadExistingJobId.peek().trim()) return;
 
@@ -728,13 +710,14 @@ export function createVideoActiveLearningState() {
     exporting.set(true);
     exportError.set(null);
     try {
+      const strategy = exportSplitStrategy.peek();
       const req = buildVideoDatasetRequest({
         name: exportDatasetName.peek().trim() || undefined,
         valFraction: Number(exportValFraction.peek()),
         reviewedOnly: exportReviewedOnly.peek(),
-        splitStrategy: exportSplitStrategy.peek(),
-        guardGapSec: clampFloat(exportGuardGapSec.peek(), 0, 300, 15),
-        dedupDhashDistance: clampInt(exportDedupDhash.peek(), 0, 24, DEFAULT_DHASH_THRESHOLD),
+        splitStrategy: strategy,
+        ...(strategy === 'temporal_blocks' ? { guardGapSec: clampFloat(exportGuardGapSec.peek(), 0, 300, 15) } : {}),
+        dedupDhashDistance: clampInt(exportDedupDhash.peek(), 0, 64, DEFAULT_DHASH_THRESHOLD),
         dedupLocalLuma: exportDedupLocalLuma.peek(),
       });
       const out = await exportReviewedVideoDataset(hub.api, jobId, req);
@@ -938,7 +921,7 @@ export function createVideoActiveLearningState() {
   });
 
   return {
-    step, handoffNote, system, models, datasets, labelJobs, unsupported,
+    step, handoffNote, system, models, datasets, labelJobs, unsupported, videoSplitsUnsupported,
     webgpu, wasmSupported, wasmDisabledReason,
     // Step 1
     clips, readyClips, hasSyntheticClips, hasLoopedStressClip, dragging,
