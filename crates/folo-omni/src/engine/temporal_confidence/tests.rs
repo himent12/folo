@@ -1,0 +1,590 @@
+//! Unit tests for [`TemporalConfidenceFilter`], [`TemporalConfidenceConfig`], and causal
+//! temporal confidence accumulation invariants.
+
+use folo_vision::boxes::Xyxy;
+use folo_vision::nms::Detection;
+
+use super::{
+    ConfidenceFilterStats, MAX_LOG_ODDS_CLAMP, MAX_STATIONARY_WINDOW, TemporalConfidenceConfig,
+    TemporalConfidenceFilter,
+};
+
+fn det_center(cx: f32, cy: f32, w: f32, h: f32, class: u32, score: f32) -> Detection {
+    Detection { bbox: Xyxy::new(cx - 0.5 * w, cy - 0.5 * h, cx + 0.5 * w, cy + 0.5 * h), score, class }
+}
+
+type DetBits = (u32, u32, [u32; 4]);
+
+fn det_bits(d: &Detection) -> DetBits {
+    (
+        d.class,
+        d.score.to_bits(),
+        [d.bbox.x1.to_bits(), d.bbox.y1.to_bits(), d.bbox.x2.to_bits(), d.bbox.y2.to_bits()],
+    )
+}
+
+#[test]
+fn config_defaults_recommended_serde_and_validation() {
+    let def = TemporalConfidenceConfig::default();
+    assert!(!def.enabled);
+    assert_eq!(def.prior_decay, 0.50);
+    assert_eq!(def.obs_weight, 1.0);
+    assert_eq!(def.continuity_gain, 1.50);
+    assert_eq!(def.base_radius_frac, 0.06);
+    assert_eq!(def.gap_radius_frac, 0.035);
+    assert_eq!(def.max_coast_frames, 4);
+    assert_eq!(def.miss_decay, 0.70);
+    assert_eq!(def.miss_penalty, 0.50);
+    assert_eq!(def.velocity_ema, 0.60);
+    assert_eq!(def.velocity_damping, 0.85);
+    assert_eq!(def.min_confirm_hits, 2);
+    assert_eq!(def.strong_confirm_score, 0.72);
+    assert_eq!(def.tentative_penalty, 0.55);
+    assert_eq!(def.stationary_radius_frac, 0.006);
+    assert_eq!(def.stationary_window, 45);
+    assert_eq!(def.stationary_grace, 3);
+    assert_eq!(def.stationary_penalty_per_repeat, 0.75);
+    assert_eq!(def.stationary_penalty_cap, 6.0);
+    assert_eq!(def.stationary_record_conf, 0.12);
+    assert_eq!(def.stationary_max_area_frac, Some(0.01));
+    assert_eq!(def.target_classes, None);
+    assert_eq!(def.log_odds_clamp, 8.0);
+    assert_eq!(def.max_tracks, 64);
+    def.validate().unwrap();
+
+    let rec = TemporalConfidenceConfig::recommended();
+    assert!(rec.enabled);
+    assert_eq!(rec.clone().with_enabled(false), def);
+    rec.validate().unwrap();
+
+    let partial: TemporalConfidenceConfig = serde_json::from_str(r#"{"enabled":true}"#).unwrap();
+    assert_eq!(partial, rec);
+    let rt: TemporalConfidenceConfig = serde_json::from_str(&serde_json::to_string(&rec).unwrap()).unwrap();
+    assert_eq!(rt, rec);
+
+    for bad in [
+        def.clone().with_prior_decay(-0.01),
+        def.clone().with_prior_decay(1.01),
+        def.clone().with_prior_decay(f32::NAN),
+        def.clone().with_obs_weight(0.0),
+        def.clone().with_obs_weight(-1.0),
+        def.clone().with_obs_weight(f32::INFINITY),
+        def.clone().with_continuity_gain(-0.1),
+        def.clone().with_continuity_gain(f32::NAN),
+        def.clone().with_base_radius_frac(0.0),
+        def.clone().with_base_radius_frac(1.01),
+        def.clone().with_gap_radius_frac(-0.01),
+        def.clone().with_gap_radius_frac(1.1),
+        def.clone().with_miss_decay(-0.1),
+        def.clone().with_miss_decay(1.1),
+        def.clone().with_miss_penalty(-0.01),
+        def.clone().with_velocity_ema(0.0),
+        def.clone().with_velocity_ema(1.1),
+        def.clone().with_velocity_damping(-0.1),
+        def.clone().with_velocity_damping(1.1),
+        def.clone().with_min_confirm_hits(0),
+        def.clone().with_strong_confirm_score(-0.01),
+        def.clone().with_strong_confirm_score(1.01),
+        def.clone().with_tentative_penalty(-0.01),
+        def.clone().with_stationary_radius_frac(-0.001),
+        def.clone().with_stationary_radius_frac(0.51),
+        def.clone().with_stationary_window(MAX_STATIONARY_WINDOW + 1),
+        def.clone().with_stationary_penalty_per_repeat(-0.1),
+        def.clone().with_stationary_penalty_cap(-0.1),
+        def.clone().with_stationary_record_conf(-0.1),
+        def.clone().with_stationary_record_conf(1.1),
+        def.clone().with_stationary_max_area_frac(Some(0.0)),
+        def.clone().with_stationary_max_area_frac(Some(1.01)),
+        def.clone().with_stationary_max_area_frac(Some(f32::NAN)),
+        def.clone().with_log_odds_clamp(0.0),
+        def.clone().with_log_odds_clamp(MAX_LOG_ODDS_CLAMP + 0.1),
+        def.clone().with_max_tracks(0),
+    ] {
+        assert!(bad.validate().is_err(), "expected invalid config to fail: {bad:?}");
+        assert!(TemporalConfidenceFilter::new(bad).is_err());
+    }
+}
+
+#[test]
+fn strict_causality_invariance_under_arbitrary_future_mutations() {
+    let wh = [1920u32, 1080u32];
+    // Build a 40-frame stream with a moving target, a stationary distractor, and an occlusion gap.
+    let mut prefix: Vec<Vec<Detection>> = Vec::with_capacity(20);
+    for t in 0..20usize {
+        let mut frame = vec![det_center(300.0, 240.0, 20.0, 20.0, 0, 0.72)];
+        // Occlusion gap on frames 11..=12; weak frames on 8..=9 and 13.
+        if !(11..=12).contains(&t) {
+            let score = match t {
+                8 | 9 | 13 => 0.16,
+                _ => 0.78,
+            };
+            let cx = 120.0 + 36.0 * (t as f32);
+            let cy = 500.0 + 4.0 * (t as f32);
+            frame.push(det_center(cx, cy, 18.0, 18.0, 0, score));
+        }
+        prefix.push(frame);
+    }
+
+    // Two wildly different futures for frames 20..40.
+    let mut future_a: Vec<Vec<Detection>> = Vec::with_capacity(20);
+    let mut future_b: Vec<Vec<Detection>> = Vec::with_capacity(20);
+    for k in 0..20usize {
+        let t = 20 + k;
+        future_a.push(vec![
+            det_center(300.0, 240.0, 20.0, 20.0, 0, 0.99),
+            det_center(120.0 + 36.0 * (t as f32), 500.0 + 4.0 * (t as f32), 18.0, 18.0, 0, 0.99),
+            det_center(1500.0 - 25.0 * (k as f32), 200.0, 24.0, 24.0, 1, 0.95),
+        ]);
+        future_b.push(if k % 3 == 0 {
+            Vec::new()
+        } else {
+            vec![det_center(900.0, 900.0, 40.0, 40.0, 2, 0.99)]
+        });
+    }
+
+    let run_stream = |mut frames: Vec<Vec<Detection>>| -> Vec<(Vec<DetBits>, ConfidenceFilterStats)> {
+        let mut filter = TemporalConfidenceFilter::new(TemporalConfidenceConfig::recommended()).unwrap();
+        frames
+            .iter_mut()
+            .map(|dets| {
+                let stats = filter.update(dets, wh).unwrap();
+                let bits = dets.iter().map(det_bits).collect();
+                (bits, stats)
+            })
+            .collect()
+    };
+
+    let mut stream_a = prefix.clone();
+    stream_a.extend(future_a);
+    let mut stream_b = prefix;
+    stream_b.extend(future_b);
+
+    let out_a = run_stream(stream_a);
+    let out_b = run_stream(stream_b);
+    assert_eq!(out_a.len(), 40);
+    assert_eq!(out_b.len(), 40);
+    for t in 0..20 {
+        assert_eq!(out_a[t], out_b[t], "prefix frame {t} must be bit-identical regardless of future");
+    }
+}
+
+#[test]
+fn stationary_distractor_suppressed_while_moving_target_retains_weak_frames() {
+    let wh = [1920u32, 1080u32];
+    let cfg = TemporalConfidenceConfig::recommended();
+    let grace = cfg.stationary_grace;
+    let mut filter = TemporalConfidenceFilter::new(cfg).unwrap();
+
+    let mut decoy_scores = Vec::with_capacity(15);
+    let mut moving_scores = Vec::with_capacity(15);
+
+    for t in 0..15usize {
+        let move_cx = 160.0 + 40.0 * (t as f32);
+        let move_cy = 520.0;
+        let move_raw = if t == 8 || t == 9 { 0.15 } else { 0.75 };
+        let decoy = det_center(1700.0, 200.0, 18.0, 18.0, 0, 0.75);
+        let moving = det_center(move_cx, move_cy, 18.0, 18.0, 0, move_raw);
+        let mut dets = vec![decoy, moving];
+        let stats = filter.update(&mut dets, wh).unwrap();
+        assert_eq!(stats.frames_seen, (t + 1) as u64);
+        assert_eq!(stats.detections_in, 2);
+        assert_eq!(stats.detections_scored, 2);
+
+        let d_score =
+            dets.iter().find(|d| (d.bbox.center().0 - 1700.0).abs() < 1.0).expect("decoy present").score;
+        let m_score = dets
+            .iter()
+            .find(|d| (d.bbox.center().0 - move_cx).abs() < 1.0)
+            .expect("moving target present")
+            .score;
+        decoy_scores.push(d_score);
+        moving_scores.push(m_score);
+    }
+
+    // After stationary_grace frames, stationary penalty ramps rapidly and drops well below 0.25.
+    assert!(
+        decoy_scores[grace + 1] < decoy_scores[grace],
+        "expected stationary decoy to start dropping after grace ({grace}): {decoy_scores:?}"
+    );
+    for (t, &s) in decoy_scores.iter().enumerate().skip(grace + 3) {
+        assert!(s < 0.25, "frame {t}: expected stationary decoy score < 0.25, got {s} ({decoy_scores:?})");
+    }
+    assert!(
+        *decoy_scores.last().unwrap() < 0.05,
+        "final stationary decoy should be heavily suppressed: {decoy_scores:?}"
+    );
+
+    // Moving target maintains strong filtered confidence across both weak frames (8 and 9).
+    for t in [8usize, 9] {
+        assert!(
+            moving_scores[t] > 0.35,
+            "frame {t}: expected moving target score > 0.35 on weak raw=0.15 frame, got {}",
+            moving_scores[t]
+        );
+    }
+}
+
+#[test]
+fn large_stationary_object_exempt_by_area_gate() {
+    let wh = [1920u32, 1080u32]; // area = 2,073,600 px^2; 1% gate = 20,736 px^2
+    let cfg = TemporalConfidenceConfig::recommended();
+    let mut filter = TemporalConfidenceFilter::new(cfg).unwrap();
+
+    // Large stationary object: 200x200 = 40,000 px^2 (~1.93% > 1% stationary_max_area_frac).
+    for t in 0..30usize {
+        let mut dets = vec![det_center(500.0, 500.0, 200.0, 200.0, 0, 0.78)];
+        let stats = filter.update(&mut dets, wh).unwrap();
+        assert_eq!(
+            stats.stationary_penalized, 0,
+            "frame {t}: large object must never be stationary-penalized"
+        );
+        assert!(
+            dets[0].score >= 0.75,
+            "frame {t}: large stationary object should remain high-confidence, got {}",
+            dets[0].score
+        );
+    }
+
+    // Class exclusion via target_classes: excluded class passes through completely untouched.
+    let cfg_cls = TemporalConfidenceConfig::recommended().with_target_classes(Some(vec![1]));
+    let mut filter_cls = TemporalConfidenceFilter::new(cfg_cls).unwrap();
+    for t in 0..30usize {
+        let mut dets = vec![
+            det_center(400.0, 400.0, 16.0, 16.0, 0, 0.63), // excluded class 0
+            det_center(900.0, 400.0, 16.0, 16.0, 1, 0.75), // target class 1 (small stationary)
+        ];
+        let stats = filter_cls.update(&mut dets, wh).unwrap();
+        assert_eq!(stats.detections_in, 2);
+        assert_eq!(stats.detections_scored, 1);
+        let c0 = dets.iter().find(|d| d.class == 0).unwrap();
+        assert_eq!(
+            c0.score.to_bits(),
+            0.63f32.to_bits(),
+            "frame {t}: excluded class score must be untouched"
+        );
+        let c1 = dets.iter().find(|d| d.class == 1).unwrap();
+        if t >= 10 {
+            assert!(c1.score < 0.25, "frame {t}: targeted small stationary decoy must be suppressed");
+        }
+    }
+}
+
+#[test]
+fn scene_cut_and_resolution_change_reset_cleanly() {
+    let cfg = TemporalConfidenceConfig::recommended();
+    let mut filter = TemporalConfidenceFilter::new(cfg.clone()).unwrap();
+    let wh_a = [1280u32, 720u32];
+    let wh_b = [1920u32, 1080u32];
+
+    // Warm up filter with 12 frames of stationary + moving detections at 1280x720.
+    for t in 0..12usize {
+        let mut dets = vec![
+            det_center(200.0, 200.0, 14.0, 14.0, 0, 0.75),
+            det_center(100.0 + 30.0 * (t as f32), 400.0, 14.0, 14.0, 0, 0.70),
+        ];
+        let _ = filter.update(&mut dets, wh_a).unwrap();
+    }
+    assert!(!filter.active_predictions().is_empty());
+
+    // 1. Explicit reset() must match a brand-new filter bit-for-bit on subsequent frames.
+    filter.reset();
+    assert!(filter.active_predictions().is_empty());
+    let mut fresh_after_reset = TemporalConfidenceFilter::new(cfg.clone()).unwrap();
+    for t in 0..6usize {
+        let frame = vec![
+            det_center(200.0, 200.0, 14.0, 14.0, 0, 0.75),
+            det_center(300.0 + 25.0 * (t as f32), 350.0, 16.0, 16.0, 0, 0.65),
+        ];
+        let mut d_a = frame.clone();
+        let mut d_b = frame;
+        let s_a = filter.update(&mut d_a, wh_a).unwrap();
+        let s_b = fresh_after_reset.update(&mut d_b, wh_a).unwrap();
+        assert_eq!(s_a, s_b);
+        assert_eq!(
+            d_a.iter().map(det_bits).collect::<Vec<_>>(),
+            d_b.iter().map(det_bits).collect::<Vec<_>>()
+        );
+        assert_eq!(filter.active_predictions(), fresh_after_reset.active_predictions());
+    }
+
+    // 2. Resolution change (1280x720 -> 1920x1080) must wipe history and match a fresh filter bit-for-bit.
+    let mut fresh_after_resize = TemporalConfidenceFilter::new(cfg).unwrap();
+    for t in 0..6usize {
+        let frame = vec![
+            det_center(200.0, 200.0, 14.0, 14.0, 0, 0.75),
+            det_center(600.0 + 40.0 * (t as f32), 500.0, 18.0, 18.0, 0, 0.68),
+        ];
+        let mut d_a = frame.clone();
+        let mut d_b = frame;
+        let s_a = filter.update(&mut d_a, wh_b).unwrap();
+        let s_b = fresh_after_resize.update(&mut d_b, wh_b).unwrap();
+        assert_eq!(s_a, s_b);
+        assert_eq!(
+            d_a.iter().map(det_bits).collect::<Vec<_>>(),
+            d_b.iter().map(det_bits).collect::<Vec<_>>()
+        );
+        assert_eq!(filter.active_predictions(), fresh_after_resize.active_predictions());
+    }
+}
+
+#[test]
+fn invalid_input_is_atomic_and_order_deterministic() {
+    let wh = [640u32, 480u32];
+    let cfg = TemporalConfidenceConfig::recommended();
+    let mut filter = TemporalConfidenceFilter::new(cfg.clone()).unwrap();
+
+    // Seed one valid frame so state is non-empty.
+    let mut seed_frame = vec![det_center(120.0, 200.0, 16.0, 16.0, 0, 0.80)];
+    let s0 = filter.update(&mut seed_frame, wh).unwrap();
+    assert_eq!(s0.frames_seen, 1);
+    let preds_before = filter.active_predictions();
+
+    // Invalid inputs must return Err without mutating `detections` OR filter state.
+    let good = det_center(140.0, 200.0, 16.0, 16.0, 0, 0.65);
+    let bad_cases = [
+        (wh, vec![good, det_center(200.0, 200.0, 10.0, 10.0, 0, f32::NAN)]),
+        (wh, vec![good, det_center(200.0, 200.0, 10.0, 10.0, 0, -0.01)]),
+        (wh, vec![good, det_center(200.0, 200.0, 10.0, 10.0, 0, 1.01)]),
+        (wh, vec![good, Detection { bbox: Xyxy::new(f32::INFINITY, 0.0, 10.0, 10.0), score: 0.5, class: 0 }]),
+        (wh, vec![good, Detection { bbox: Xyxy::new(20.0, 10.0, 10.0, 30.0), score: 0.5, class: 0 }]),
+        (wh, vec![good, Detection { bbox: Xyxy::new(10.0, 40.0, 20.0, 30.0), score: 0.5, class: 0 }]),
+        ([0, 480], vec![good]),
+        ([640, 0], vec![good]),
+    ];
+    for (dims, orig) in bad_cases {
+        let mut buf = orig.clone();
+        assert!(filter.update(&mut buf, dims).is_err(), "expected Err for dims={dims:?} buf={orig:?}");
+        assert_eq!(
+            buf.iter().map(det_bits).collect::<Vec<_>>(),
+            orig.iter().map(det_bits).collect::<Vec<_>>(),
+            "failed update must not mutate detection slice"
+        );
+        assert_eq!(filter.active_predictions(), preds_before);
+    }
+
+    // Disabled filter leaves detections untouched (bit-identical) while still rejecting invalid inputs.
+    let mut disabled = TemporalConfidenceFilter::new(TemporalConfidenceConfig::default()).unwrap();
+    let orig_disabled =
+        vec![det_center(50.0, 50.0, 10.0, 10.0, 1, 0.30), det_center(90.0, 90.0, 10.0, 10.0, 0, 0.80)];
+    let mut dis_buf = orig_disabled.clone();
+    let dis_stats = disabled.update(&mut dis_buf, wh).unwrap();
+    assert_eq!(dis_stats.frames_seen, 0);
+    assert_eq!(dis_stats.detections_in, 2);
+    assert_eq!(dis_stats.detections_scored, 0);
+    assert_eq!(
+        dis_buf.iter().map(det_bits).collect::<Vec<_>>(),
+        orig_disabled.iter().map(det_bits).collect::<Vec<_>>()
+    );
+    assert!(disabled.update(&mut [det_center(10.0, 10.0, 4.0, 4.0, 0, f32::NAN)], wh).is_err());
+
+    // Permutation invariance across multi-frame streams (including ties and spawns).
+    let mut f_fwd = TemporalConfidenceFilter::new(cfg.clone()).unwrap();
+    let mut f_rev = TemporalConfidenceFilter::new(cfg).unwrap();
+    for t in 0..8usize {
+        let items = vec![
+            det_center(80.0 + 18.0 * (t as f32), 100.0, 12.0, 12.0, 0, 0.60),
+            det_center(500.0 - 15.0 * (t as f32), 240.0, 12.0, 12.0, 0, 0.60),
+            det_center(320.0, 320.0, 10.0, 10.0, 0, 0.70),
+            det_center(200.0 + 12.0 * (t as f32), 400.0, 14.0, 14.0, 1, 0.55),
+        ];
+        let mut a = items.clone();
+        let mut b = items;
+        b.reverse();
+        let sa = f_fwd.update(&mut a, wh).unwrap();
+        let sb = f_rev.update(&mut b, wh).unwrap();
+        assert_eq!(sa, sb, "frame {t}: stats must be invariant to detection order");
+        assert_eq!(
+            a.iter().map(det_bits).collect::<Vec<_>>(),
+            b.iter().map(det_bits).collect::<Vec<_>>(),
+            "frame {t}: outputs must be bit-identical under input permutation"
+        );
+        assert_eq!(
+            f_fwd.active_predictions(),
+            f_rev.active_predictions(),
+            "frame {t}: active_predictions must be invariant to input permutation"
+        );
+    }
+}
+
+#[test]
+fn active_predictions_tracks_confirmed_moving_targets_only() {
+    let wh = [1920u32, 1080u32];
+    let mut filter = TemporalConfidenceFilter::new(TemporalConfidenceConfig::recommended()).unwrap();
+
+    // Run 10 frames with:
+    // - moving target class 0 at (+30, +10) px/frame
+    // - stationary decoy class 0 at (1500, 300)
+    // - single-frame weak unconfirmed blip class 1 on frame 9 (raw=0.30 < strong_confirm_score)
+    for t in 0..10usize {
+        let mut dets = vec![
+            det_center(200.0 + 30.0 * (t as f32), 100.0 + 10.0 * (t as f32), 16.0, 16.0, 0, 0.75),
+            det_center(1500.0, 300.0, 16.0, 16.0, 0, 0.80),
+        ];
+        if t == 9 {
+            dets.push(det_center(800.0, 800.0, 16.0, 16.0, 1, 0.30));
+        }
+        let _ = filter.update(&mut dets, wh).unwrap();
+    }
+
+    let preds = filter.active_predictions();
+    assert_eq!(preds.len(), 1, "only confirmed moving target should appear in active_predictions: {preds:?}");
+    let p = preds[0];
+    assert_eq!(p.class_id, 0);
+    assert!(p.confirmed);
+    assert_eq!(p.missed_frames, 0);
+    assert!(p.confidence > 0.80, "expected high track confidence, got {}", p.confidence);
+
+    // Last observed center at t=9 was (200 + 270, 100 + 90) = (470, 190); velocity converged to (30, 10).
+    let expected_cx = 470.0 + 30.0;
+    let expected_cy = 190.0 + 10.0;
+    assert!(
+        (p.predicted_center_px[0] - expected_cx).abs() < 1.5
+            && (p.predicted_center_px[1] - expected_cy).abs() < 1.5,
+        "expected 1-step predicted center near ({expected_cx}, {expected_cy}), got {:?}",
+        p.predicted_center_px
+    );
+
+    // One occluded frame coasts the confirmed moving target and advances missed_frames to 1.
+    let _ = filter.update(&mut [], wh).unwrap();
+    let coast = filter.active_predictions();
+    assert_eq!(coast.len(), 1);
+    assert_eq!(coast[0].track_id, p.track_id);
+    assert_eq!(coast[0].missed_frames, 1);
+    assert!(coast[0].predicted_center_px[0] > expected_cx);
+}
+
+#[test]
+fn max_tracks_eviction_prefers_retaining_active_high_confidence_tracks() {
+    let wh = [1000u32, 1000u32];
+    let cfg = TemporalConfidenceConfig::recommended().with_max_tracks(2);
+    let mut filter = TemporalConfidenceFilter::new(cfg).unwrap();
+
+    // Frame 0: spawn two tracks (A strong, B weaker).
+    let mut f0 =
+        vec![det_center(100.0, 100.0, 14.0, 14.0, 0, 0.90), det_center(500.0, 500.0, 14.0, 14.0, 0, 0.40)];
+    let s0 = filter.update(&mut f0, wh).unwrap();
+    assert_eq!(s0.active_tracks, 2);
+
+    // Frame 1: A moves and matches; B misses (gap=1); C spawns (gap=0). Cap=2 must evict coasting B.
+    let mut f1 =
+        vec![det_center(130.0, 100.0, 14.0, 14.0, 0, 0.90), det_center(800.0, 800.0, 14.0, 14.0, 0, 0.85)];
+    let s1 = filter.update(&mut f1, wh).unwrap();
+    assert_eq!(s1.active_tracks, 2);
+    let preds = filter.active_predictions();
+    assert_eq!(preds.len(), 2);
+    assert!(preds.iter().all(|p| p.missed_frames == 0));
+}
+
+#[test]
+fn temporal_detect_engine_integration_default_parity_reset_and_scene_cut() {
+    use folo_core::rng::Rng;
+    use folo_core::{Tensor, no_grad};
+    use folo_data::Image;
+    use folo_nn::Module;
+    use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
+    use folo_vision::nms::NmsConfig;
+
+    use crate::engine::{SceneCutGuardConfig, TemporalDetectEngine};
+    use crate::model::FoloOmniModel;
+    use crate::test_util::{make_img, tiny_disc_cfg};
+
+    let model = FoloOmniModel::new(tiny_disc_cfg(3), &mut Rng::seed(77)).unwrap();
+    {
+        let _ng = no_grad();
+        for (name, p) in model.named_parameters() {
+            if name.contains("detect_head.cls.") && name.ends_with(".out.bias") && p.dims() == [3] {
+                p.copy_from(&Tensor::from_slice(&[0.5f32, 0.2, -0.1], [3]).unwrap()).unwrap();
+            }
+        }
+    }
+    model.eval();
+
+    let nms = NmsConfig { conf: 0.05, iou: 0.7, max_det: 16, ..NmsConfig::default() };
+    let f0 = make_img(1);
+    let f1 = make_img(2);
+    let f_dark = Image::new(32, 32, [10, 10, 10]);
+    let f_bright = Image::new(32, 32, [245, 245, 245]);
+
+    // 1. Default None vs disabled TemporalConfidenceConfig::default() must be bit-identical.
+    let mut eng_none =
+        TemporalDetectEngine::new(model.clone_weights().unwrap(), nms.clone(), DEFAULT_IOU_FUSION_ALPHA)
+            .unwrap();
+    let mut eng_dis =
+        TemporalDetectEngine::new(model.clone_weights().unwrap(), nms.clone(), DEFAULT_IOU_FUSION_ALPHA)
+            .unwrap()
+            .with_temporal_confidence(TemporalConfidenceConfig::default())
+            .unwrap();
+    assert!(eng_none.temporal_confidence_config().is_none());
+    assert!(eng_dis.temporal_confidence_config().is_some_and(|c| !c.enabled));
+
+    let o0_none = eng_none.reset(&f0, 11).unwrap();
+    let o0_dis = eng_dis.reset(&f0, 11).unwrap();
+    assert!(!o0_none.detections.is_empty(), "boosted bias should emit candidate detections");
+    assert_eq!(
+        o0_none.detections.iter().map(det_bits).collect::<Vec<_>>(),
+        o0_dis.detections.iter().map(det_bits).collect::<Vec<_>>()
+    );
+    let o1_none = eng_none.detect_next(&f1, None).unwrap();
+    let o1_dis = eng_dis.detect_next(&f1, None).unwrap();
+    assert_eq!(
+        o1_none.detections.iter().map(det_bits).collect::<Vec<_>>(),
+        o1_dis.detections.iter().map(det_bits).collect::<Vec<_>>()
+    );
+    assert!(eng_none.temporal_confidence_predictions().is_empty());
+    assert!(eng_dis.temporal_confidence_predictions().is_empty());
+
+    // 2. Enabled filter modifies scores causally, stays valid & descending, and resets cleanly on reset().
+    let tc_cfg = TemporalConfidenceConfig::recommended();
+    let mut eng_on =
+        TemporalDetectEngine::new(model.clone_weights().unwrap(), nms.clone(), DEFAULT_IOU_FUSION_ALPHA)
+            .unwrap()
+            .with_temporal_confidence(tc_cfg.clone())
+            .unwrap()
+            .with_scene_cut_guard(SceneCutGuardConfig::recommended().with_min_shot_len(1))
+            .unwrap();
+
+    let a0 = eng_on.reset(&f_dark, 11).unwrap();
+    assert!(!a0.detections.is_empty());
+    assert!(a0.detections.iter().all(|d| d.score.is_finite() && (0.0..=1.0).contains(&d.score)));
+    assert!(a0.detections.windows(2).all(|w| w[0].score >= w[1].score));
+    let _ = eng_on.detect_next(&f_dark, None).unwrap();
+
+    // 3. Hard scene cut (dark -> bright) must reset TemporalConfidenceFilter to match a fresh reset()
+    //    engine bit-for-bit on the post-cut frame and following frame.
+    let cut_out = eng_on.detect_next(&f_bright, None).unwrap();
+    assert!(eng_on.last_scene_cut().is_some(), "dark -> bright must trigger scene cut");
+    let post_cut_next = eng_on.detect_next(&f_bright, None).unwrap();
+
+    let mut eng_fresh =
+        TemporalDetectEngine::new(model.clone_weights().unwrap(), nms.clone(), DEFAULT_IOU_FUSION_ALPHA)
+            .unwrap()
+            .with_temporal_confidence(tc_cfg.clone())
+            .unwrap();
+    let fresh0 = eng_fresh.reset(&f_bright, 11).unwrap();
+    let fresh1 = eng_fresh.detect_next(&f_bright, None).unwrap();
+    assert_eq!(
+        cut_out.detections.iter().map(det_bits).collect::<Vec<_>>(),
+        fresh0.detections.iter().map(det_bits).collect::<Vec<_>>(),
+        "scene cut must reset temporal confidence filter to match fresh reset()"
+    );
+    assert_eq!(
+        post_cut_next.detections.iter().map(det_bits).collect::<Vec<_>>(),
+        fresh1.detections.iter().map(det_bits).collect::<Vec<_>>(),
+        "post-cut stream must match fresh stream bit-for-bit"
+    );
+
+    // 4. Explicit reset() matches fresh engine bit-for-bit, and set_temporal_confidence(None) disables cleanly.
+    let re0 = eng_on.reset(&f_bright, 11).unwrap();
+    assert_eq!(
+        re0.detections.iter().map(det_bits).collect::<Vec<_>>(),
+        fresh0.detections.iter().map(det_bits).collect::<Vec<_>>()
+    );
+    eng_on.set_temporal_confidence(None).unwrap();
+    assert!(eng_on.temporal_confidence_config().is_none());
+    assert!(eng_on.temporal_confidence_predictions().is_empty());
+    let off0 = eng_on.reset(&f0, 11).unwrap();
+    assert_eq!(
+        off0.detections.iter().map(det_bits).collect::<Vec<_>>(),
+        o0_none.detections.iter().map(det_bits).collect::<Vec<_>>()
+    );
+}

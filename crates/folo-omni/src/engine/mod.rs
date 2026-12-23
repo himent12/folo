@@ -21,6 +21,10 @@
 //! - [`diverse_rollout`]: variance-reduced multi-future Rectified Flow sampling
 //!   ([`DiverseNoiseStrategy`], [`sample_diverse_noise`], [`sample_diverse_futures`]) using
 //!   antithetic and Gram-Schmidt orthogonalized Gaussian ensembles in a single batched pass.
+//! - [`temporal_confidence`]: strictly causal host-side temporal confidence accumulation
+//!   ([`TemporalConfidenceFilter`], [`TemporalConfidenceConfig`], [`ConfidenceFilterStats`],
+//!   [`PredictedTrackHint`]) combining stationary-gated Bayesian log-odds, hysteresis, kinematic
+//!   association, and area-gated stationary-distractor suppression.
 //! - [`venue_adapt`]: unsupervised test-time venue adaptation via zero-backprop RGB photometric
 //!   calibration ([`VenueColorProfile`], [`VenueColorCalibrator`]) and GroupNorm-affine entropy
 //!   minimization ([`VenueAdaptConfig`], [`NormAffineSnapshot`], [`VenueAdaptReport`],
@@ -36,6 +40,7 @@ pub mod preprocess;
 pub mod reflex;
 pub mod rollout;
 pub mod sampler;
+pub mod temporal_confidence;
 pub mod temporal_detect;
 pub mod tiled;
 pub mod tracker;
@@ -75,6 +80,10 @@ pub use preprocess::OmniResizePolicy;
 pub use reflex::{OmniReflexRunner, ReflexOutput};
 pub use rollout::{OmniRolloutEngine, OmniRolloutState, OmniRolloutStep};
 pub use sampler::{OmniSampleOutput, sample_next_frame_omni};
+pub use temporal_confidence::{
+    ConfidenceFilterStats, MAX_LOG_ODDS_CLAMP, MAX_STATIONARY_WINDOW, PredictedTrackHint,
+    TemporalConfidenceConfig, TemporalConfidenceFilter,
+};
 pub use temporal_detect::{
     AnticipatedStep, MAX_PERSISTENCE_OCCLUDED_FRAMES, MAX_PERSISTENCE_SLOTS, PersistentObjectSlot,
     TemporalDetectEngine, TemporalDetectOutput, TemporalPersistenceConfig,

@@ -545,6 +545,10 @@ define_args! {
         /// Maximum detections kept per frame [>= 1].
         #[arg(long, default_value_t = 300)]
         pub max_det: usize,
+        /// Enable strictly causal temporal confidence accumulation (`TemporalConfidenceFilter`) on streaming detections
+        /// to boost weak moving targets and suppress recurring small stationary false positives.
+        #[arg(long)]
+        pub temporal_confidence: bool,
         /// Enable world-prior-guided multi-object tracking (`OmniTracker`) on streaming inputs (`--frames`, `--stdin-rgb24`, `--dataset`).
         #[arg(long)]
         pub track: bool,

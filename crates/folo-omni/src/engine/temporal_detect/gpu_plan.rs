@@ -808,13 +808,6 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 next_prepared_prior,
                 next_frame_index,
             );
-            let persistent_objects = self
-                .persistence
-                .as_mut()
-                .map(|bank| bank.update(&detections, next_frame_index, pixel_hw))
-                .unwrap_or_default();
-            let tracks =
-                self.step_tracker(false, prev_action_tensor.is_some(), &detections, &anticipated_detections);
             Ok(Some(TemporalDetectOutput {
                 frame_index: next_frame_index,
                 detections,
@@ -822,8 +815,8 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 reward,
                 done_prob,
                 used_prior: final_used_prior,
-                persistent_objects,
-                tracks,
+                persistent_objects: Vec::new(),
+                tracks: Vec::new(),
                 uncertainty,
             }))
         })

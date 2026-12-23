@@ -17,7 +17,9 @@ use folo_data::world::{
     Action, ActionSpace, EpisodeTransitions, LoadedWorldDataset, WorldDataset, resize_frame,
 };
 use folo_data::{Image, Split};
-use folo_omni::{OmniModel, OmniTrackConfig, OmniWeightsMeta, TemporalDetectEngine};
+use folo_omni::{
+    OmniModel, OmniTrackConfig, OmniWeightsMeta, TemporalConfidenceConfig, TemporalDetectEngine,
+};
 use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
 use folo_vision::nms::NmsConfig;
 use folo_vision::track::{TrackConfig, TrackedDetection};
@@ -94,6 +96,7 @@ fn detect_with_model<M: OmniModel>(
     if let Some(ref img_path) = args.image
         && args.anticipate == 0
         && !args.track
+        && !args.temporal_confidence
     {
         let img = load_rgb_image(img_path)?;
         let orig_size = [img.width, img.height];
@@ -228,18 +231,26 @@ fn detect_with_model<M: OmniModel>(
         }
         tcfg
     });
-    // Keep ByteTrack's low-confidence second-stage recovery candidates reachable even when
-    // `--conf` is higher than `tcfg.low_thresh`; reported `detections` are still filtered at `args.conf`.
-    let engine_nms = if let Some(ref tcfg) = track_cfg {
-        NmsConfig { conf: args.conf.min(tcfg.low_thresh), ..nms.clone() }
-    } else {
-        nms
-    };
+    // Keep low-confidence candidates reachable when ByteTrack (`--track`) or causal temporal
+    // confidence accumulation (`--temporal-confidence`) is enabled; reported `detections` are still
+    // filtered at `args.conf` after host-side temporal filtering.
+    let mut engine_nms = nms;
+    if let Some(ref tcfg) = track_cfg {
+        engine_nms.conf = engine_nms.conf.min(tcfg.low_thresh);
+    }
+    if args.temporal_confidence {
+        engine_nms.conf = engine_nms.conf.min(0.05);
+    }
     let mut engine = TemporalDetectEngine::new(model, engine_nms, iou_alpha)
         .map_err(|e| omni_error("omni detect", e))?
         .with_predictive_fusion(args.predictive_fusion.is_on())
         .with_emit_anticipated(!args.no_anticipate)
         .with_emit_reward_done(!args.no_reward_done);
+    if args.temporal_confidence {
+        engine = engine
+            .with_temporal_confidence(TemporalConfidenceConfig::recommended())
+            .map_err(|e| omni_error("omni detect", e))?;
+    }
     if let Some(tcfg) = track_cfg {
         engine = engine
             .with_tracker(OmniTrackConfig { track: tcfg, ..OmniTrackConfig::default() })
@@ -469,14 +480,18 @@ fn detect_with_model<M: OmniModel>(
         done_rec["total_crops"] = json!(ad.total_crops());
         done_rec["mean_crops_per_frame"] = json!(mean_crops);
     }
+    if args.temporal_confidence {
+        done_rec["temporal_confidence"] = json!(true);
+    }
     emit(&done_rec)?;
     if !stream_json {
         let track_note =
             if args.track { format!(", {} unique track(s)", unique_tracks.len()) } else { String::new() };
         let crop_note =
             adaptive.as_ref().map_or(String::new(), |ad| format!(", {} crop(s)", ad.total_crops()));
+        let tc_note = if args.temporal_confidence { ", temporal-confidence=on" } else { "" };
         out.human(format!(
-            "omni detect (temporal, {source_kind}, fusion={})  {frames_processed} frame(s), \
+            "omni detect (temporal, {source_kind}, fusion={}{tc_note})  {frames_processed} frame(s), \
              {total_detections} total box(es){track_note}{crop_note}, {mean_ms:.2} ms/frame in {secs:.2}s",
             if args.predictive_fusion.is_on() { "on" } else { "off" },
         ));

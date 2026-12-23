@@ -1151,6 +1151,32 @@ resolution boundaries (whereas `TemporalDetectEngine` rejects frames whose resol
 provides `observe_external_frame(&frame)` for dual-rate System-2 → System-1 handoffs without spurious cuts on the next
 reflex tick. Inspect events via `last_scene_cut()` and `scene_cut_count()`.
 
+#### Strictly causal temporal confidence accumulation (`temporal_confidence`)
+`TemporalDetectEngine` also supports an opt-in, strictly causal (frame `t` depends only on observations `<= t`),
+`wasm32`-clean, zero-`unsafe` host-side confidence filter (`TemporalConfidenceFilter`,
+`crates/folo-omni/src/engine/temporal_confidence/`) attached via
+`with_temporal_confidence(TemporalConfidenceConfig::recommended())` or `set_temporal_confidence(...)` (and on the CLI
+via `folo omni detect --temporal-confidence`). Disabled by default (`None` / `enabled = false`) for bit-identical
+outputs and zero GPU syncs or `ForwardPlans` invalidation.
+
+- **Stationary-gated Bayesian log-odds & hysteresis:** maintains per-class constant-velocity tracks in `f64`,
+  combining prior log-odds carry (`prior_decay`), weighted observation log-odds (`obs_weight * logit(clamp(score))`),
+  and proximity continuity boost (`continuity_gain * (1 - dist / gate)`) on matched non-stationary tracks while
+  subtracting `tentative_penalty` until confirmation (`min_confirm_hits` or `strong_confirm_score`). Unmatched tracks
+  coast up to `max_coast_frames` with decaying log-odds and expanding kinematic gates (`base_radius_frac + gap *
+  gap_radius_frac`).
+- **Area-gated stationary-distractor suppression:** checks a bounded rolling history ring (`stationary_window`,
+  strictly frames `<= t - 1`, committed only after scoring frame `t`) for same-class repeats within
+  `stationary_radius_frac * max(W, H)`. Excess repeats beyond `stationary_grace` incur a capped log-odds penalty, gate
+  off both prior carry and continuity boost, block track hijacking (`repeats <= stationary_grace + 1`), and retire the
+  stationary track. Only detections satisfying `box_area / (W * H) <= stationary_max_area_frac` (default `Some(0.01)`)
+  receive or accumulate stationary penalties, exempting large stationary objects (e.g. standing players or parked
+  vehicles) without hardcoding class names.
+- **Causal track hints & clean resets:** `TemporalConfidenceFilter::active_predictions()` (exposed on the engine as
+  `temporal_confidence_predictions()`) returns deterministic 1-step-ahead `PredictedTrackHint` centers for confirmed
+  moving tracks. The filter runs after `unmap_detections` and before `OmniTracker` / persistence updates, and resets
+  automatically on `TemporalDetectEngine::reset()`, automatic `StreamCutGuard` scene cuts, and input resolution changes.
+
 ### `BatchedOmniRolloutEngine` (parallel counterfactual branches)
 Evaluates `B` counterfactual action trajectories in a single batched GPU pass with `ForwardPlans::run_many`, Common
 Random Numbers (`BatchedNoiseMode::Shared`, default) or independent noise, cached `prev_n3` propagated across both
