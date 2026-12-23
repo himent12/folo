@@ -576,7 +576,10 @@ describe('Video active learning: Reset, hub.epoch isolation, legacy servers, and
     await until(() => textOf(q('[data-exported-dataset]', t2)).includes('new-export-ds'), 'new export installed');
     const imgsBefore = labelImgsRaceSpy.mock.calls.length;
     refreshJobGate.resolve({ ...origJobR, dataset_id: oldDs.id });
-    await until(() => labelImgsRaceSpy.mock.calls.length > imgsBefore, 'stale refresh finished paging');
+    await until(
+      () => labelImgsRaceSpy.mock.calls.length > imgsBefore && !q<HTMLButtonElement>('button[data-export-dataset]', t2)?.disabled,
+      'stale refresh finished paging and hydration',
+    );
     expect(textOf(q('[data-exported-dataset]', t2))).toContain('new-export-ds');
 
     // Also verify a stale Refresh that FAILS after a newer Export succeeds does NOT clear exportedDataset!
