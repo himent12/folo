@@ -19,7 +19,6 @@ pub(crate) trait ModelIo: Module + Sized {
     fn io_to_device(&mut self, device: Device) -> Result<()>;
     fn io_load(&self, file: &ModelFile, opts: LoadOptions) -> Result<LoadReport>;
     fn io_set_int8(&mut self, cal: Option<quant::Calibration>) -> Result<()>;
-    fn io_set_coco_fit(&mut self, coco_fit: bool);
 }
 
 pub(crate) fn build_metadata(
@@ -57,7 +56,6 @@ pub(crate) fn load_from_file<M: ModelIo>(file: &ModelFile, purpose: Purpose) -> 
     let report = model.io_load(file, LoadOptions::strict(purpose))?;
     if purpose == Purpose::Inference {
         model.eval();
-        model.io_set_coco_fit(crate::preset::file_has_coco_fit(file));
     }
     Ok((model, report))
 }
@@ -73,7 +71,6 @@ pub(crate) fn load_for_inference<M: ModelIo>(file: &ModelFile, device: Device, d
         model.io_to_dtype(DType::F16)?;
         model.io_to_device(device)?;
         model.io_load(file, LoadOptions::strict(Purpose::Inference))?;
-        model.io_set_coco_fit(crate::preset::file_has_coco_fit(file));
         return Ok(model);
     }
     // Fused and converted on the CPU, then uploaded once (fusing on the device would read every block back).
@@ -165,9 +162,6 @@ macro_rules! impl_model_io {
             fn io_set_int8(&mut self, cal: Option<crate::model::quant::Calibration>) -> folo_nn::Result<()> {
                 self.set_int8(cal)
             }
-            fn io_set_coco_fit(&mut self, coco_fit: bool) {
-                self.set_coco_fit(coco_fit);
-            }
         }
 
         impl $ty {
@@ -245,7 +239,8 @@ macro_rules! impl_model_io {
                         "dfl_margin mismatch (file {source_margin}, model {target_margin}). Use partial loading for transfer."
                     )));
                 }
-                crate::model::io::load_checked(
+                let strict_infer = opts.strict && opts.purpose == folo_nn::io::Purpose::Inference;
+                let report = crate::model::io::load_checked(
                     self,
                     self.fused,
                     $fused_msg,
@@ -255,7 +250,10 @@ macro_rules! impl_model_io {
                     || {
                         let _ = self.active_int8();
                     },
-                )
+                )?;
+                let coco_fit = strict_infer && crate::preset::file_has_coco_fit(file);
+                self.coco_fit.store(coco_fit, std::sync::atomic::Ordering::Relaxed);
+                Ok(report)
             }
 
             /// Every tensor (parameters and buffers) with its name, in canonical order.
@@ -314,7 +312,7 @@ impl FoloModel {
             self.classes.clone(),
             self.imgsz,
             self.fused,
-            self.coco_fit,
+            self.coco_fit(),
             self.int8(),
         )
     }

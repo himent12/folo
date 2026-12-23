@@ -572,8 +572,10 @@ checkpoint-aware resolver (`resolve_inference`):
     (matching `docs/BENCHMARKS.md`'s Nano 40.36 / Small 45.73 AP) and analytical `sebf` + `dfl-loop` (`iou = 0.78`) on
     `CustomO2m` checkpoints without blindly applying COCO-fitted `dfl-rank` or `refine_edges` to incompatible heads or
     custom models.
-  - Public callers apply resolved settings (including `multi_label` and `nms_sigma` reporting on `EffectiveInference`)
-    via `Predictor::from_resolved`, `Predictor::from_resolved_with_precision`, or `Predictor::apply_resolved`.
+  - Public callers apply resolved settings (including `multi_label`, `refine_edges`, and `nms_sigma` reporting on
+    `EffectiveInference`) via `Predictor::from_resolved`, `Predictor::from_resolved_with_precision`, or
+    `Predictor::apply_resolved`, so `Predictor::predict`, `predict_file`, and `predict_batch` execute the exact pipeline
+    reported and profiled.
 - **Overrides & unsupported combinations:** Explicit `PresetOverrides` always win and are recorded in
   `EffectiveInference::overrides`. Multi-view modes (`tile`, `tta`, `paired`, `pyramid`) gracefully skip auto-enabled
   `refine_edges` with a note on `accurate`, while rejecting explicit `refine_edges = true` combined with multi-view or
@@ -675,5 +677,5 @@ default.
 The integration tests in `crates/folo-vision/tests/` are grouped into four binaries by topic: `model/` (`main.rs`,
 `v1.rs`, `v2.rs`, `v2_e2e.rs`, `o2o.rs`, `onnx.rs`), `train/` (`main.rs`, `assign_loss.rs`, `distill.rs`, `wave7.rs`,
 `auto_batch.rs`, `harden.rs`), `detect/` (`main.rs`, `int8.rs`, `int8_v2.rs`, `nms_fusion.rs`, `elc.rs`,
-`metrics_coco.rs`, `presets.rs`, `tile_tta.rs`, `track_thresholds.rs`), and `gpu/` (`main.rs`, `plan.rs`, `lazy_head.rs`, `loss.rs`,
+`metrics_coco.rs`, `presets/` (`mod.rs`, `profile.rs`), `tile_tta.rs`, `track_thresholds.rs`), and `gpu/` (`main.rs`, `plan.rs`, `lazy_head.rs`, `loss.rs`,
 `loss_math.rs`, `distill.rs`, `train_amp.rs`).

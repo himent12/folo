@@ -54,6 +54,7 @@ pub struct Predictor {
     per_class_conf: Option<BTreeMap<u32, f32>>,
     conf_inclusive: bool,
     multi_label: bool,
+    refine_edges: bool,
     max_nms: Option<usize>,
     detailed_timing: bool,
     fallback: Option<String>,
@@ -206,6 +207,7 @@ impl Predictor {
             per_class_conf: None,
             conf_inclusive: false,
             multi_label: false,
+            refine_edges: false,
             max_nms: None,
             detailed_timing: false,
             fallback: None,
@@ -236,9 +238,11 @@ impl Predictor {
         Ok(p)
     }
 
-    /// Build a [`Predictor`] configured from a [`crate::preset::ResolvedInference`] (including `multi_label`).
+    /// Build a [`Predictor`] configured from a [`crate::preset::ResolvedInference`] (including `multi_label`
+    /// and `refine_edges`).
     pub fn from_resolved(model: Detector, resolved: &crate::preset::ResolvedInference) -> Result<Self> {
         let mut p = Self::from_detector(model, resolved.predict_config())?;
+        p.set_refine_edges(resolved.refine_edges)?;
         p.set_multi_label(resolved.multi_label);
         Ok(p)
     }
@@ -250,6 +254,7 @@ impl Predictor {
         precision: Precision,
     ) -> Result<Self> {
         let mut p = Self::from_detector_with_precision(model, resolved.predict_config(), precision)?;
+        p.set_refine_edges(resolved.refine_edges)?;
         p.set_multi_label(resolved.multi_label);
         Ok(p)
     }
@@ -341,10 +346,37 @@ impl Predictor {
         self.conf_inclusive = inclusive;
     }
 
-    /// Apply every inference setting from a [`crate::preset::ResolvedInference`] (including `multi_label`).
+    /// Apply every inference setting from a [`crate::preset::ResolvedInference`] (including `multi_label`
+    /// and `refine_edges`).
     pub fn apply_resolved(&mut self, resolved: &crate::preset::ResolvedInference) -> Result<()> {
+        if resolved.refine_edges && self.model.in_channels() != 3 {
+            return Err(Error::Config(format!(
+                "refine_edges requires a 3-channel RGB model, got in_channels = {}",
+                self.model.in_channels()
+            )));
+        }
         self.set_config(resolved.predict_config())?;
         self.set_multi_label(resolved.multi_label);
+        self.refine_edges = resolved.refine_edges;
+        Ok(())
+    }
+
+    /// Whether single-pass RGB edge refinement runs by default in [`Self::predict`], [`Self::predict_file`],
+    /// and [`Self::predict_batch`].
+    pub fn refine_edges(&self) -> bool {
+        self.refine_edges
+    }
+
+    /// Enable or disable default single-pass RGB edge refinement in [`Self::predict`], [`Self::predict_file`],
+    /// and [`Self::predict_batch`] (requires a 3-channel RGB model).
+    pub fn set_refine_edges(&mut self, refine_edges: bool) -> Result<()> {
+        if refine_edges && self.model.in_channels() != 3 {
+            return Err(Error::Config(format!(
+                "refine_edges requires a 3-channel RGB model, got in_channels = {}",
+                self.model.in_channels()
+            )));
+        }
+        self.refine_edges = refine_edges;
         Ok(())
     }
 
@@ -441,19 +473,27 @@ impl Predictor {
         self.predict_file_with(path.as_ref(), |img| self.predict(img))
     }
 
-    /// Predict one image.
+    /// Predict one image (honoring [`Self::refine_edges`]).
     pub fn predict(&self, img: &Image) -> Result<Prediction> {
-        Ok(self.run_with_imgsz(&[img], self.cfg.rect, self.cfg.imgsz)?.pop().expect("one image in, one out"))
+        self.predict_with_edges(img, self.refine_edges)
     }
 
-    /// Predict one image, optionally applying single-pass RGB edge refinement ([`Self::predict_refined_edges`]).
+    /// Predict one image, explicitly choosing whether single-pass RGB edge refinement
+    /// ([`Self::predict_refined_edges`]) runs.
     pub fn predict_with_edges(&self, img: &Image, refine_edges: bool) -> Result<Prediction> {
-        if refine_edges { self.predict_refined_edges(img) } else { self.predict(img) }
+        if refine_edges {
+            self.predict_refined_edges(img)
+        } else {
+            Ok(self
+                .run_with_imgsz(&[img], self.cfg.rect, self.cfg.imgsz)?
+                .pop()
+                .expect("one image in, one out"))
+        }
     }
 
-    /// Predict a batch of images, in input order.
+    /// Predict a batch of images, in input order (honoring [`Self::refine_edges`]).
     pub fn predict_batch(&self, imgs: &[Image]) -> Result<Vec<Prediction>> {
-        self.predict_images(imgs, false)
+        self.predict_images(imgs, self.refine_edges)
     }
 
     /// Predict a batch of images, optionally applying single-pass RGB edge refinement.

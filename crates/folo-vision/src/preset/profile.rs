@@ -264,15 +264,22 @@ pub fn resolve_all_presets(
     ])
 }
 
-/// Format a positive latency budget in milliseconds without rounding tiny sub-0.05 ms budgets to `"0.0"`.
+/// Format a positive latency budget in milliseconds without rounding away significant precision.
 fn format_budget_ms(budget: f64) -> String {
-    if budget >= 1.0 {
+    if budget >= 1.0 && ((budget * 10.0).round() / 10.0 - budget).abs() < 1e-12 {
         format!("{budget:.1}")
-    } else if budget >= 0.05 {
+    } else if budget >= 0.05 && ((budget * 100.0).round() / 100.0 - budget).abs() < 1e-12 {
         format!("{budget:.2}")
     } else {
         format!("{budget}")
     }
+}
+
+/// Format a measured latency in milliseconds while never contradicting `budget` due to 2-decimal rounding.
+fn format_latency_ms(ms: f64, budget: Option<f64>) -> String {
+    let rounded_2 = (ms * 100.0).round() / 100.0;
+    let contradicts = budget.is_some_and(|b| (ms <= b) != (rounded_2 <= b));
+    if ms >= 0.05 && !contradicts { format!("{ms:.2}") } else { format!("{ms}") }
 }
 
 fn validate_timing_slice(
@@ -326,10 +333,16 @@ pub fn recommend_profile(
                 samples[idx].preset
             )));
         }
-        if resolved[idx].preset.is_some_and(|p| p != want) {
+        if resolved[idx].preset != Some(want) {
             return Err(Error::Config(format!(
-                "recommend_profile: resolved[{idx}] preset must be `{want}`, got `{}`",
-                resolved[idx].preset.unwrap()
+                "recommend_profile: resolved[{idx}] preset must be `{want}`, got {:?}",
+                resolved[idx].preset
+            )));
+        }
+        if resolved[idx].task != meta.task {
+            return Err(Error::Config(format!(
+                "recommend_profile: resolved[{idx}] task `{}` does not match report task `{}`",
+                resolved[idx].task, meta.task
             )));
         }
         validate_timing_slice(want, "total_ms", &samples[idx].total_ms, true)?;
@@ -350,16 +363,18 @@ pub fn recommend_profile(
             distinct.push(idx);
         }
     }
-    let accurate_distinct = !resolved[2].same_execution_as(&resolved[1]);
-    let balanced_distinct = !resolved[1].same_execution_as(&resolved[0]);
+    let accurate_distinct = distinct.contains(&2);
+    let balanced_distinct = distinct.contains(&1);
 
     let (recommended, meets_budget, mut reason) = match budget_ms {
         Some(budget) => {
             let budget_str = format_budget_ms(budget);
+            let fmt_ms = |v: f64| format_latency_ms(v, Some(budget));
             if accurate_distinct && entries[2].median_ms <= budget {
                 let mut msg = format!(
-                    "accurate meets the {budget_str} ms budget (median {:.2} ms, p90 {:.2} ms)",
-                    entries[2].median_ms, entries[2].p90_ms
+                    "accurate meets the {budget_str} ms budget (median {} ms, p90 {} ms)",
+                    fmt_ms(entries[2].median_ms),
+                    fmt_ms(entries[2].p90_ms)
                 );
                 if entries[2].p90_ms > budget {
                     msg.push_str("; p90 exceeds budget");
@@ -367,11 +382,15 @@ pub fn recommend_profile(
                 (InferencePreset::Accurate, Some(true), msg)
             } else if balanced_distinct && entries[1].median_ms <= budget {
                 let mut msg = format!(
-                    "balanced meets the {budget_str} ms budget (median {:.2} ms, p90 {:.2} ms)",
-                    entries[1].median_ms, entries[1].p90_ms
+                    "balanced meets the {budget_str} ms budget (median {} ms, p90 {} ms)",
+                    fmt_ms(entries[1].median_ms),
+                    fmt_ms(entries[1].p90_ms)
                 );
                 if accurate_distinct {
-                    msg.push_str(&format!("; accurate median {:.2} ms exceeds budget", entries[2].median_ms));
+                    msg.push_str(&format!(
+                        "; accurate median {} ms exceeds budget",
+                        fmt_ms(entries[2].median_ms)
+                    ));
                 } else {
                     msg.push_str("; accurate uses identical settings on this checkpoint");
                 }
@@ -382,18 +401,23 @@ pub fn recommend_profile(
             } else if entries[0].median_ms <= budget {
                 let mut msg = if !balanced_distinct && !accurate_distinct {
                     format!(
-                        "fast meets the {budget_str} ms budget (median {:.2} ms, p90 {:.2} ms; all presets resolve identically on this checkpoint)",
-                        entries[0].median_ms, entries[0].p90_ms
+                        "fast meets the {budget_str} ms budget (median {} ms, p90 {} ms; all presets resolve identically on this checkpoint)",
+                        fmt_ms(entries[0].median_ms),
+                        fmt_ms(entries[0].p90_ms)
                     )
                 } else if !balanced_distinct {
                     format!(
-                        "fast meets the {budget_str} ms budget (median {:.2} ms, p90 {:.2} ms; balanced uses identical settings and accurate median {:.2} ms exceeds budget)",
-                        entries[0].median_ms, entries[0].p90_ms, entries[2].median_ms
+                        "fast meets the {budget_str} ms budget (median {} ms, p90 {} ms; balanced uses identical settings and accurate median {} ms exceeds budget)",
+                        fmt_ms(entries[0].median_ms),
+                        fmt_ms(entries[0].p90_ms),
+                        fmt_ms(entries[2].median_ms)
                     )
                 } else {
                     format!(
-                        "fast meets the {budget_str} ms budget (median {:.2} ms, p90 {:.2} ms; balanced median {:.2} ms exceeds budget)",
-                        entries[0].median_ms, entries[0].p90_ms, entries[1].median_ms
+                        "fast meets the {budget_str} ms budget (median {} ms, p90 {} ms; balanced median {} ms exceeds budget)",
+                        fmt_ms(entries[0].median_ms),
+                        fmt_ms(entries[0].p90_ms),
+                        fmt_ms(entries[1].median_ms)
                     )
                 };
                 if entries[0].p90_ms > budget {
@@ -410,30 +434,35 @@ pub fn recommend_profile(
                     .unwrap_or(0);
                 let fastest = &entries[fastest_idx];
                 let msg = format!(
-                    "fastest measured preset ({}, median {:.2} ms, p90 {:.2} ms) exceeds the {budget_str} ms budget; consider a smaller imgsz, GPU, or lower precision",
-                    fastest.preset, fastest.median_ms, fastest.p90_ms
+                    "fastest measured preset ({}, median {} ms, p90 {} ms) exceeds the {budget_str} ms budget; consider a smaller imgsz, GPU, or lower precision",
+                    fastest.preset,
+                    fmt_ms(fastest.median_ms),
+                    fmt_ms(fastest.p90_ms)
                 );
                 (fastest.preset, Some(false), msg)
             }
         }
         None => {
+            let fmt_ms = |v: f64| format_latency_ms(v, None);
             let msg = if !balanced_distinct && !accurate_distinct {
                 format!(
-                    "balanced is the default preset (median {:.2} ms); all presets resolve identically on this {} checkpoint",
-                    entries[1].median_ms,
+                    "balanced is the default preset (median {} ms); all presets resolve identically on this {} checkpoint",
+                    fmt_ms(entries[1].median_ms),
                     resolved[1].tier.as_str()
                 )
             } else if !accurate_distinct {
                 format!(
-                    "balanced is recommended for this {} checkpoint (fast {:.2} ms, balanced {:.2} ms; accurate uses identical settings)",
+                    "balanced is recommended for this {} checkpoint (fast {} ms, balanced {} ms; accurate uses identical settings)",
                     resolved[1].tier.as_str(),
-                    entries[0].median_ms,
-                    entries[1].median_ms
+                    fmt_ms(entries[0].median_ms),
+                    fmt_ms(entries[1].median_ms)
                 )
             } else {
                 format!(
-                    "balanced is the checkpoint-aware default (fast {:.2} ms, balanced {:.2} ms, accurate {:.2} ms); pass budget_ms to auto-select for a latency target",
-                    entries[0].median_ms, entries[1].median_ms, entries[2].median_ms
+                    "balanced is the checkpoint-aware default (fast {} ms, balanced {} ms, accurate {} ms); pass budget_ms to auto-select for a latency target",
+                    fmt_ms(entries[0].median_ms),
+                    fmt_ms(entries[1].median_ms),
+                    fmt_ms(entries[2].median_ms)
                 )
             };
             (InferencePreset::Balanced, None, msg)
@@ -484,6 +513,7 @@ struct PredictorStateGuard<'a> {
     saved_pcc: Option<std::collections::BTreeMap<u32, f32>>,
     saved_inc: bool,
     saved_multi_label: bool,
+    saved_refine_edges: bool,
     saved_detailed_timing: bool,
     saved_head: crate::model::HeadMode,
 }
@@ -494,6 +524,7 @@ impl<'a> PredictorStateGuard<'a> {
         let saved_pcc = predictor.per_class_conf().cloned();
         let saved_inc = predictor.conf_inclusive();
         let saved_multi_label = predictor.multi_label();
+        let saved_refine_edges = predictor.refine_edges();
         let saved_detailed_timing = predictor.detailed_timing();
         let saved_head = predictor.detector().head_mode();
         Self {
@@ -502,6 +533,7 @@ impl<'a> PredictorStateGuard<'a> {
             saved_pcc,
             saved_inc,
             saved_multi_label,
+            saved_refine_edges,
             saved_detailed_timing,
             saved_head,
         }
@@ -517,6 +549,7 @@ impl Drop for PredictorStateGuard<'_> {
         let _ = self.predictor.set_per_class_conf(self.saved_pcc.clone());
         self.predictor.set_conf_inclusive(self.saved_inc);
         self.predictor.set_multi_label(self.saved_multi_label);
+        let _ = self.predictor.set_refine_edges(self.saved_refine_edges);
         self.predictor.set_detailed_timing(self.saved_detailed_timing);
     }
 }
@@ -601,7 +634,7 @@ pub fn profile_predictor(
             predictor.apply_resolved(&resolved[idx])?;
             for w in 0..warmup {
                 let img = &images[w % images.len()];
-                let _ = predictor.predict_with_edges(img, resolved[idx].refine_edges)?;
+                let _ = predictor.predict(img)?;
             }
         }
 
@@ -618,7 +651,7 @@ pub fn profile_predictor(
                 let idx = distinct[(round + offset) % n_distinct];
                 predictor.apply_resolved(&resolved[idx])?;
                 let t0 = Instant::now();
-                let pred = predictor.predict_with_edges(img, resolved[idx].refine_edges)?;
+                let pred = predictor.predict(img)?;
                 let wall_ms = t0.elapsed().as_secs_f64() * 1e3;
                 samples[idx].push(
                     wall_ms,
