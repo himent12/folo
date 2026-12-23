@@ -4,7 +4,7 @@ import { flush } from 'fw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { hub, type Api } from '$lib/api/index';
 import { MockApi } from '$lib/api/mock';
-import type { Dataset, LabelJob, LabelSplitSummary, Run, SystemInfo } from '$lib/api/types';
+import type { Dataset, LabelJob, LabelSplitSummary, Model, Run, SystemInfo, ValReport } from '$lib/api/types';
 import { LABEL_FEATURE } from '$lib/label';
 import { createHtmlVideoFrameSource, encodeRgbaToBmp24, type SelectedVideoFrame } from '$lib/video/scanner';
 import { uploadVideoSelectionToJob } from '$lib/video/handoff';
@@ -490,5 +490,147 @@ describe('Video active learning: Reset, hub.epoch isolation, legacy servers, and
     const evalMismatch = await until(() => q('[data-eval-class-mismatch]', target), 'Step 4 class mismatch banner');
     expect(textOf(evalMismatch)).toContain('identical class names in the same order');
     expect(q<HTMLButtonElement>('button[data-run-eval]', target)!.disabled).toBe(true);
+  });
+
+  it('enforces atomic refuse_discarding_test_holdout during preview race, rejects stale refresh hydration after export, aborts in-flight eval on openRunEvaluation, and seeds compatible eval pairs jointly on Reset', async () => {
+    stubDialogEnv();
+    const api = new MockApi('normal', 0);
+
+    // 1. Atomic server-side refuse_discarding_test_holdout catches a reserved test frame uploaded DURING previewLabelDataset!
+    const job = await api.createLabelJob({ name: 'toctou-job', classes: ['bolt', 'nut'] });
+    const init = await api.addLabelImages(
+      job.id,
+      [makeBmpFile('train0.bmp', 80)],
+      undefined,
+      [{ file: 'train0.bmp', boxes: [{ class: 0, x1: 4, y1: 4, x2: 20, y2: 20 }], provenance: { clip: 't.mp4', timestamp_ms: 1000, split_hint: 'train' } }],
+    );
+    await api.reviewLabelImage(job.id, init.added[0]!.id, true);
+
+    const { target } = openRoute(`/datasets/label/video?job=${job.id}`, () => <VideoActiveLearning />, { api });
+    await until(() => q('[data-split-preview]', target), 'initial preview');
+    click(btn(target, /^Random$/, '[role="radio"]'));
+    await until(() => !q<HTMLButtonElement>('button[data-export-dataset]', target)!.disabled, 'Random enabled');
+
+    // Inject a reserved test frame right inside previewLabelDataset (AFTER the client live image check ran!).
+    const realPreview = api.previewLabelDataset.bind(api);
+    let injected = false;
+    vi.spyOn(api, 'previewLabelDataset').mockImplementation(async (jid, req, sig) => {
+      const res = await realPreview(jid, req, sig);
+      if (!injected && req.refuse_discarding_test_holdout) {
+        injected = true;
+        await api.addLabelImages(
+          jid,
+          [makeBmpFile('race-test.bmp', 200)],
+          undefined,
+          [{ file: 'race-test.bmp', boxes: [{ class: 0, x1: 4, y1: 4, x2: 20, y2: 20 }], provenance: { clip: 'hold.mp4', timestamp_ms: 1000, split_hint: 'test' } }],
+        );
+      }
+      return res;
+    });
+    const createDsSpy = vi.spyOn(api, 'createLabelDataset');
+    click(q<HTMLButtonElement>('button[data-export-dataset]', target)!);
+    await until(() => createDsSpy.mock.calls.length === 1 && q('[data-random-holdout-warning]', target), 'server refused TOCTOU random discard and UI refreshed');
+    expect(createDsSpy.mock.calls[0]?.[1].refuse_discarding_test_holdout).toBe(true);
+    expect(q('[data-exported-dataset]', target)).toBeNull();
+    vi.restoreAllMocks();
+
+    // 2. Concurrent job refresh started BEFORE a newer export finishes must NOT overwrite exportedDataset with old dataset_id.
+    teardownRoute();
+    const api2 = new MockApi('normal', 0);
+    const allDs = await api2.datasets();
+    const allModels = await api2.models();
+    const jobR = await api2.createLabelJob({ name: 'refresh-race', classes: [...allDs[0]!.classes] });
+    const imgR = await api2.addLabelImages(
+      jobR.id,
+      [makeBmpFile('rr.bmp', 110)],
+      undefined,
+      [{ file: 'rr.bmp', boxes: [{ class: 0, x1: 4, y1: 4, x2: 20, y2: 20 }], provenance: { clip: 'r.mp4', timestamp_ms: 1000, split_hint: 'train' } }],
+    );
+    await api2.reviewLabelImage(jobR.id, imgR.added[0]!.id, true);
+    const oldDs: Dataset = { ...allDs[0]!, id: 'ds_old_export', name: 'old-export-ds' };
+    const newDs: Dataset = { ...allDs[0]!, id: 'ds_new_export', name: 'new-export-ds' };
+    const { target: t2 } = openRoute(`/datasets/label/video?job=${jobR.id}`, () => <VideoActiveLearning />, { api: api2 });
+    await until(() => q('[data-split-preview]', t2), 'refresh-race loaded');
+
+    const staleJobGate = deferred<LabelJob>();
+    const origJobR = await api2.labelJob(jobR.id);
+    vi.spyOn(api2, 'labelJob').mockReturnValueOnce(staleJobGate.promise);
+    vi.spyOn(api2, 'dataset').mockImplementation(async (id) => (id === oldDs.id ? oldDs : newDs));
+    vi.spyOn(api2, 'createLabelDataset').mockResolvedValueOnce(newDs);
+
+    // Start Refresh (holds old job snapshot), then complete Export (installs newDs), then resolve old Refresh.
+    click(btn(t2, 'Refresh'));
+    await until(() => q<HTMLButtonElement>('button[data-export-dataset]', t2)?.disabled, 'refreshing');
+    // Unblock job loading by clicking Refresh only? No — trigger export once preview settles isn't blocked if refresh started DURING export!
+    // Wait: reverse the order! Start Refresh while Export is ALREADY running:
+    staleJobGate.resolve({ ...origJobR, dataset_id: null });
+    await until(() => !q<HTMLButtonElement>('button[data-export-dataset]', t2)!.disabled, 'export ready');
+
+    const exportGate = deferred<Dataset>();
+    const refreshJobGate = deferred<LabelJob>();
+    vi.spyOn(api2, 'createLabelDataset').mockReturnValueOnce(exportGate.promise);
+    click(q<HTMLButtonElement>('button[data-export-dataset]', t2)!);
+    await until(() => q<HTMLButtonElement>('button[data-export-dataset]', t2)!.disabled, 'export in flight');
+
+    vi.spyOn(api2, 'labelJob').mockReturnValueOnce(refreshJobGate.promise);
+    click(btn(t2, 'Refresh'));
+    // Export finishes FIRST with newDs; THEN stale Refresh resolves with oldDs.id!
+    exportGate.resolve(newDs);
+    await until(() => textOf(q('[data-exported-dataset]', t2)).includes('new-export-ds'), 'new export installed');
+    refreshJobGate.resolve({ ...origJobR, dataset_id: oldDs.id });
+    await new Promise((r) => setTimeout(r, 30));
+    flush();
+    expect(textOf(q('[data-exported-dataset]', t2))).toContain('new-export-ds');
+
+    // 3. openRunEvaluation aborts any in-flight Step 4 evaluation so it cannot publish under the newly restored run.
+    const doneRun: Run = { ...(await api2.runs())[0]!, id: 'run_eval_abort', name: 'run-abort-ft', status: 'completed', epoch: 5, epochs: 5, model_id: allModels[0]!.id };
+    vi.spyOn(api2, 'createRun').mockResolvedValueOnce(doneRun);
+    vi.spyOn(api2, 'run').mockResolvedValue(doneRun);
+    vi.spyOn(api2, 'runEvents').mockReturnValue(() => {});
+    click(q<HTMLButtonElement>('button[data-open-finetune-confirm]', t2)!);
+    await until(() => q('dialog[open]', t2), 'confirm open');
+    click(q<HTMLButtonElement>('button[data-confirm-finetune]', t2)!);
+    await until(() => textOf(q('[data-active-run]', t2)).includes('Evaluate before vs after'), 'run completed');
+
+    // Start a slow Step 4 eval, jump back to Step 3, click Evaluate before vs after -> must abort the old eval!
+    const valGate = deferred<ValReport>();
+    let capturedValSig: AbortSignal | undefined;
+    vi.spyOn(api2 as Api, 'valModel').mockImplementationOnce((_req, sig) => {
+      capturedValSig = sig;
+      sig?.addEventListener('abort', () => valGate.reject(new DOMException('Aborted', 'AbortError')), { once: true });
+      return valGate.promise;
+    });
+    click(btn(t2, /4\. Before \/ after eval/, '[role="tab"]'));
+    const runEvalBtn = await until(() => {
+      const b = q<HTMLButtonElement>('button[data-run-eval]', t2);
+      return b && !b.disabled ? b : null;
+    }, 'eval button ready');
+    click(runEvalBtn);
+    await until(() => capturedValSig !== undefined, 'eval in flight');
+    click(btn(t2, /3\. Review gate/, '[role="tab"]'));
+    await until(() => q('[data-active-run]', t2), 'back on Step 3');
+    click(btn(t2, 'Evaluate before vs after'));
+    await until(() => q('[data-step-panel="eval"]', t2), 'restored Step 4');
+    expect(capturedValSig?.aborted).toBe(true);
+    expect(q('[data-eval-report]', t2)).toBeNull();
+
+    // 4. Reset jointly seeds compatible (dataset, model) when models[0] has classes A but datasets[0] + models[1] have classes B!
+    teardownRoute();
+    const api3 = new MockApi('normal', 0);
+    const dsB: Dataset = { ...(await api3.datasets())[0]!, id: 'ds_cls_b', name: 'court-b', classes: ['player', 'ball'] };
+    const mA: Model = { ...(await api3.models())[0]!, id: 'm_cls_a', name: 'cat-model', classes: ['cat'] };
+    const mB: Model = { ...(await api3.models())[1]!, id: 'm_cls_b', name: 'court-model', classes: ['player', 'ball'] };
+    vi.spyOn(api3, 'datasets').mockResolvedValue([dsB]);
+    vi.spyOn(api3, 'models').mockResolvedValue([mA, mB]);
+    const { target: t3 } = openRoute('/datasets/label/video', () => <VideoActiveLearning />, { api: api3 });
+    await until(() => q<HTMLSelectElement>('select[id$="-primary"]', t3)?.options.length === 2, '2 models loaded');
+    click(q<HTMLButtonElement>('button[data-load-demo="three-clip"]', t3)!);
+    await until(() => q<HTMLButtonElement>('button[data-reset-workflow]', t3), 'Reset visible');
+    click(q<HTMLButtonElement>('button[data-reset-workflow]', t3)!);
+    click(btn(t3, /4\. Before \/ after eval/, '[role="tab"]'));
+    const evalBtn3 = await until(() => q<HTMLButtonElement>('button[data-run-eval]', t3), 'Step 4 after Reset');
+    expect(q<HTMLSelectElement>('select[id$="-ds"]', t3)!.value).toBe('ds_cls_b');
+    expect(q<HTMLSelectElement>('select[id$="-before"]', t3)!.value).toBe('m_cls_b');
+    expect(evalBtn3.disabled).toBe(false);
   });
 });

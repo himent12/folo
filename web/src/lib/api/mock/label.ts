@@ -589,6 +589,16 @@ export class MockLabeling {
     if (this.#active(j)) throw this.#busy(j);
     const planned = planMockLabelSplit(j.images, body);
     const { summary } = planned;
+    if (planned.discardedReservedTest.length > 0) {
+      const sample = planned.discardedReservedTest.slice(0, 3).join(', ');
+      const extra = planned.discardedReservedTest.length > 3 ? ` (+${planned.discardedReservedTest.length - 3} more)` : '';
+      throw new ApiError(
+        400,
+        'invalid_dataset',
+        `labeling job '${id}' has ${planned.discardedReservedTest.length} reserved untouched test frame(s) (${sample}${extra}); random split would discard the test holdout`,
+        'use split_strategy "temporal_blocks" to protect the untouched test holdout, or explicitly confirm retiring the holdout (refuse_discarding_test_holdout: false)',
+      );
+    }
     if (planned.unreviewedReservedTest.length > 0) {
       const sample = planned.unreviewedReservedTest.slice(0, 3).join(', ');
       const extra = planned.unreviewedReservedTest.length > 3 ? ` (+${planned.unreviewedReservedTest.length - 3} more)` : '';

@@ -1153,7 +1153,7 @@ exported more than once.
   or mutating the job.
 - `POST /api/label/jobs/{id}/dataset` body `{ "name"?, "val_fraction"?: 0.2, "seed"?: 0, "reviewed_only"?: false,
   "split_strategy"?: "random" | "temporal_blocks", "guard_gap_s"?, "dedup_dhash_distance"?, "dedup_local_luma"?,
-  "val_clips"?: [], "test_clips"?: [] }` →
+  "val_clips"?: [], "test_clips"?: [], "refuse_discarding_test_holdout"?: false }` →
   `201 Dataset` with `stats`. Writes the job's eligible `labeled` images (only `reviewed: true` images when
   `reviewed_only: true`, feature `label_video_splits`) as a YOLO dataset into `<data dir>/datasets/<name>` (the name
   lowercased to `a-z0-9-`, with `-2`, `-3`, ... when taken, as for synthetic datasets) and registers it:
@@ -1163,7 +1163,9 @@ exported more than once.
   `pending` and `failed` images are left out; a labeled image without boxes is a background image (an empty label
   file; unreviewed empty model proposals are excluded whenever `reviewed_only: true`).
   Under `split_strategy: "random"` (the default), images are shuffled with `seed` and `round(n · val_fraction)` go to
-  `val` (`val_fraction` in `0..=0.5`, else `400 invalid_body`; at least one image stays in `train`).
+  `val` (`val_fraction` in `0..=0.5`, else `400 invalid_body`; at least one image stays in `train`). When
+  `refuse_discarding_test_holdout: true` is also supplied, the server atomically rejects export (`400 invalid_dataset`)
+  against the job snapshot if any image carries `provenance.split_hint: "test"`.
   Under `split_strategy: "temporal_blocks"` (feature `label_video_splits`), images are partitioned without temporal
   leakage: explicit `test_clips` are placed in the untouched `test` split while preserving `provenance.split_hint:
   "test"` on unlisted clips (unless explicitly reassigned to `val` by `val_clips`, which emits a warning); among the

@@ -235,7 +235,7 @@ export interface LabelDatasetRequest {
   name?: string | null; val_fraction?: number; seed?: number; reviewed_only?: boolean;
   split_strategy?: LabelSplitStrategy; guard_gap_s?: number | null;
   dedup_dhash_distance?: number | null; dedup_local_luma?: boolean | null;
-  val_clips?: string[]; test_clips?: string[];
+  val_clips?: string[]; test_clips?: string[]; refuse_discarding_test_holdout?: boolean;
 }
 export interface LabelEventMap { job: LabelJob; image: LabelImage; removed: { id: string }; reload: Record<string, never>; log: LogLine; }
 

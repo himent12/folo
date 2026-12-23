@@ -6,6 +6,7 @@
 mod common;
 mod jobs;
 mod runs;
+mod video_holdout_guards;
 mod video_splits;
 
 use std::path::Path;

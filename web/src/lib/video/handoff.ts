@@ -92,6 +92,7 @@ export interface VideoDatasetRequestOptions {
   dedupLocalLuma?: boolean | null;
   valClips?: readonly string[];
   testClips?: readonly string[];
+  refuseDiscardingTestHoldout?: boolean;
 }
 
 export interface ExportReviewedDatasetResult {
@@ -308,6 +309,7 @@ export function buildVideoDatasetRequest(opts?: VideoDatasetRequestOptions): Lab
     dedup_local_luma: opts?.dedupLocalLuma === undefined ? true : opts.dedupLocalLuma,
     ...(opts?.valClips && opts.valClips.length > 0 ? { val_clips: [...opts.valClips] } : {}),
     ...(opts?.testClips && opts.testClips.length > 0 ? { test_clips: [...opts.testClips] } : {}),
+    ...(opts?.refuseDiscardingTestHoldout ? { refuse_discarding_test_holdout: true } : {}),
   };
 }
 

@@ -369,6 +369,8 @@ api_structs! {
         pub val_clips: Vec<String> => "Explicit clip names placed into the `val` split (checkpoint selection) under `temporal_blocks`.",
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub test_clips: Vec<String> => "Explicit clip names placed into the untouched `test` split under `temporal_blocks` (never used for training or checkpoint selection).",
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub refuse_discarding_test_holdout: bool => "When true alongside `split_strategy: \"random\"`, refuse export (`400 invalid_dataset`) if the job snapshot contains any reserved `split_hint: \"test\"` frame so concurrent uploads cannot bypass explicit holdout-retirement consent.",
     }
     /// Split and leakage-audit summary returned by `POST /api/label/jobs/{id}/dataset/preview` and recorded on [`LabelJob::last_export`].
     LabelSplitSummary {
@@ -432,6 +434,7 @@ impl Default for LabelDatasetRequest {
             dedup_local_luma: None,
             val_clips: Vec::new(),
             test_clips: Vec::new(),
+            refuse_discarding_test_holdout: false,
         }
     }
 }

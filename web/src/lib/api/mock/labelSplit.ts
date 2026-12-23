@@ -36,6 +36,7 @@ export interface PlannedMockSplit<T extends SplitCandidateImage> {
   unmatchedValClips: string[];
   unmatchedTestClips: string[];
   unreviewedReservedTest: string[];
+  discardedReservedTest: string[];
   summary: LabelSplitSummary;
 }
 
@@ -583,7 +584,9 @@ export function planMockLabelSplit<T extends SplitCandidateImage>(
   let excludedUnreviewed = 0;
   const eligible: T[] = [];
   const unreviewedReservedTest: string[] = [];
+  const reservedTestImages: string[] = [];
   for (const im of images) {
+    if (splitHintOf(im) === 'test') reservedTestImages.push(im.file);
     if (im.status !== 'labeled') {
       excludedUnlabeled++;
       if (checkReservedTest && isReservedTest(im)) unreviewedReservedTest.push(im.file);
@@ -597,7 +600,17 @@ export function planMockLabelSplit<T extends SplitCandidateImage>(
     eligible.push(im);
   }
 
+  const discardedReservedTest = strategy === 'random' && body.refuse_discarding_test_holdout === true
+    ? reservedTestImages
+    : [];
   const warnings: string[] = [];
+  if (discardedReservedTest.length > 0) {
+    const sample = discardedReservedTest.slice(0, 3).join(', ');
+    const extra = discardedReservedTest.length > 3 ? ` (+${discardedReservedTest.length - 3} more)` : '';
+    warnings.push(
+      `${discardedReservedTest.length} reserved untouched test frame(s) (${sample}${extra}) would be discarded by random split; confirm retiring the holdout or use temporal_blocks.`,
+    );
+  }
   if (unreviewedReservedTest.length > 0) {
     const sample = unreviewedReservedTest.slice(0, 3).join(', ');
     const extra = unreviewedReservedTest.length > 3 ? ` (+${unreviewedReservedTest.length - 3} more)` : '';
@@ -615,7 +628,7 @@ export function planMockLabelSplit<T extends SplitCandidateImage>(
     for (const clip of valClips) warnings.push(`Requested held-out clip '${clip}' has no eligible images.`);
     return {
       train: [], val: [], test: [],
-      unmatchedValClips: [...valClips], unmatchedTestClips: [...testClips], unreviewedReservedTest,
+      unmatchedValClips: [...valClips], unmatchedTestClips: [...testClips], unreviewedReservedTest, discardedReservedTest,
       summary: {
         strategy, reviewed_only: reviewedOnly, total_images: images.length, eligible_images: 0,
         train_images: 0, val_images: 0, test_images: 0,
@@ -762,5 +775,5 @@ export function planMockLabelSplit<T extends SplitCandidateImage>(
     ...(warnings.length > 0 ? { warnings } : {}),
   };
 
-  return { train, val, test, unmatchedValClips, unmatchedTestClips, unreviewedReservedTest, summary };
+  return { train, val, test, unmatchedValClips, unmatchedTestClips, unreviewedReservedTest, discardedReservedTest, summary };
 }

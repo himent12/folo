@@ -220,21 +220,6 @@ export function createVideoActiveLearningState() {
       step34.fineTuneBaseModelId.set(preferred.id);
       step34.fineTuneImgsz.set(preferred.imgsz);
     }
-    const dsList = datasets.data;
-    const evalDs = dsList?.find((d) => d.id === step34.evalDatasetId.peek());
-    if (!step34.evalBeforeModelId.peek() || !list.some((m) => m.id === step34.evalBeforeModelId.peek())) {
-      const before = (evalDs ? list.find((m) => classesMatchExactOrder(evalDs.classes, m.classes)) : undefined)
-        ?? list.find((m) => m.id === primaryModelId.peek())
-        ?? list[0]!;
-      step34.evalBeforeModelId.set(before.id);
-      step34.evalImgsz.set(before.imgsz);
-    }
-    const beforeModel = list.find((m) => m.id === step34.evalBeforeModelId.peek()) ?? list[0]!;
-    if (!step34.evalAfterModelId.peek() || !list.some((m) => m.id === step34.evalAfterModelId.peek())) {
-      const after = list.find((m) => m.id !== beforeModel.id && classesMatchExactOrder(beforeModel.classes, m.classes))
-        ?? beforeModel;
-      step34.evalAfterModelId.set(after.id);
-    }
   }
 
   function seedLabelJobsDefault(list: readonly LabelJob[] | undefined): void {
@@ -244,14 +229,92 @@ export function createVideoActiveLearningState() {
     }
   }
 
-  function seedDatasetsDefault(list: readonly { id: string; classes: readonly string[] }[] | undefined): void {
-    if (!list || list.length === 0) return;
-    if (!step34.evalDatasetId.peek() || !list.some((d) => d.id === step34.evalDatasetId.peek())) {
-      const before = (models.data ?? []).find((m) => m.id === step34.evalBeforeModelId.peek());
-      const preferred = step34.exportedDataset.peek()?.id
-        ?? (before ? list.find((d) => classesMatchExactOrder(d.classes, before.classes))?.id : undefined)
-        ?? list[0]!.id;
-      step34.evalDatasetId.set(preferred);
+  /** Seeds Step 4 evaluation dataset + before/after models jointly to prefer an exact-order class-compatible pair. */
+  function seedEvalDefaults(
+    modelList: readonly Model[] | undefined,
+    dsList: readonly { id: string; classes: readonly string[] }[] | undefined,
+  ): void {
+    const hasModels = !!modelList && modelList.length > 0;
+    const hasDatasets = !!dsList && dsList.length > 0;
+    const curDs = hasDatasets ? dsList.find((d) => d.id === step34.evalDatasetId.peek()) ?? null : null;
+    const curBefore = hasModels ? modelList.find((m) => m.id === step34.evalBeforeModelId.peek()) ?? null : null;
+    const curAfter = hasModels ? modelList.find((m) => m.id === step34.evalAfterModelId.peek()) ?? null : null;
+
+    if (hasModels && hasDatasets) {
+      let chosenDs = curDs;
+      let chosenBefore = curBefore;
+
+      if (!chosenDs && !chosenBefore) {
+        const exported = step34.exportedDataset.peek();
+        const exportedInList = exported ? dsList.find((d) => d.id === exported.id) ?? null : null;
+        const primary = modelList.find((m) => m.id === primaryModelId.peek()) ?? null;
+        if (exportedInList) {
+          chosenDs = exportedInList;
+          chosenBefore = (primary && classesMatchExactOrder(exportedInList.classes, primary.classes) ? primary : null)
+            ?? modelList.find((m) => classesMatchExactOrder(exportedInList.classes, m.classes))
+            ?? primary
+            ?? modelList[0]!;
+        } else if (primary) {
+          const matchForPrimary = dsList.find((d) => classesMatchExactOrder(d.classes, primary.classes)) ?? null;
+          if (matchForPrimary) {
+            chosenDs = matchForPrimary;
+            chosenBefore = primary;
+          }
+        }
+        if (!chosenDs || !chosenBefore) {
+          outer: for (const ds of dsList) {
+            for (const m of modelList) {
+              if (classesMatchExactOrder(ds.classes, m.classes)) {
+                chosenDs = ds;
+                chosenBefore = m;
+                break outer;
+              }
+            }
+          }
+        }
+        chosenDs ??= dsList[0]!;
+        chosenBefore ??= primary ?? modelList[0]!;
+      } else if (!chosenDs && chosenBefore) {
+        const exported = step34.exportedDataset.peek();
+        chosenDs = (exported ? dsList.find((d) => d.id === exported.id) : undefined)
+          ?? dsList.find((d) => classesMatchExactOrder(d.classes, chosenBefore!.classes))
+          ?? dsList[0]!;
+      } else if (chosenDs && !chosenBefore) {
+        const primary = modelList.find((m) => m.id === primaryModelId.peek()) ?? null;
+        chosenBefore = (primary && classesMatchExactOrder(chosenDs.classes, primary.classes) ? primary : null)
+          ?? modelList.find((m) => classesMatchExactOrder(chosenDs!.classes, m.classes))
+          ?? primary
+          ?? modelList[0]!;
+      }
+
+      if (step34.evalDatasetId.peek() !== chosenDs!.id) step34.evalDatasetId.set(chosenDs!.id);
+      if (step34.evalBeforeModelId.peek() !== chosenBefore!.id) {
+        step34.evalBeforeModelId.set(chosenBefore!.id);
+        step34.evalImgsz.set(chosenBefore!.imgsz);
+      }
+      if (!curAfter) {
+        const after = modelList.find((m) => m.id !== chosenBefore!.id && classesMatchExactOrder(chosenDs!.classes, m.classes))
+          ?? modelList.find((m) => m.id !== chosenBefore!.id && classesMatchExactOrder(chosenBefore!.classes, m.classes))
+          ?? chosenBefore!;
+        step34.evalAfterModelId.set(after.id);
+      }
+      return;
+    }
+
+    if (hasDatasets && !curDs && !models.loading) {
+      step34.evalDatasetId.set(step34.exportedDataset.peek()?.id ?? dsList[0]!.id);
+    }
+    if (hasModels && !datasets.loading) {
+      if (!curBefore) {
+        const before = modelList.find((m) => m.id === primaryModelId.peek()) ?? modelList[0]!;
+        step34.evalBeforeModelId.set(before.id);
+        step34.evalImgsz.set(before.imgsz);
+      }
+      const before = modelList.find((m) => m.id === step34.evalBeforeModelId.peek()) ?? modelList[0]!;
+      if (!curAfter) {
+        const after = modelList.find((m) => m.id !== before.id && classesMatchExactOrder(before.classes, m.classes)) ?? before;
+        step34.evalAfterModelId.set(after.id);
+      }
     }
   }
 
@@ -262,10 +325,12 @@ export function createVideoActiveLearningState() {
 
   effect(() => {
     const list = models.data;
-    if (!list || list.length === 0) return;
+    const dsList = datasets.data;
+    void datasets.loading;
+    void models.loading;
     untrack(() => {
       seedModelsDefaults(list);
-      seedDatasetsDefault(datasets.data);
+      seedEvalDefaults(list, dsList);
     });
   });
 
@@ -286,15 +351,6 @@ export function createVideoActiveLearningState() {
     const list = labelJobs.data;
     if (!list || list.length === 0) return;
     untrack(() => seedLabelJobsDefault(list));
-  });
-
-  effect(() => {
-    const list = datasets.data;
-    if (!list || list.length === 0) return;
-    untrack(() => {
-      seedDatasetsDefault(list);
-      seedModelsDefaults(models.data);
-    });
   });
 
   // Sync `?job=<id>` query parameter to Step 3.
@@ -710,7 +766,7 @@ export function createVideoActiveLearningState() {
     // Re-seed defaults from already-loaded resources on the current server so Steps 1, 2, and 4 stay immediately usable.
     seedModelsDefaults(models.data);
     seedLabelJobsDefault(labelJobs.data);
-    seedDatasetsDefault(datasets.data);
+    seedEvalDefaults(models.data, datasets.data);
     step.set('footage');
   }
 

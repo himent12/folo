@@ -50,6 +50,7 @@ export function createReviewAndEvalState(deps: ReviewGateDeps) {
   let evalAbort: AbortController | null = null;
   let runLaunchSeq = 0;
   let stopSeq = 0;
+  let exportSeq = 0;
   let lastJobKey = '';
   let lastPreviewStaticKey = '';
   let lastJobEffectEpoch = hub.epoch;
@@ -221,6 +222,7 @@ export function createReviewAndEvalState(deps: ReviewGateDeps) {
 
     void tick;
     const tok = deps.captureToken();
+    const snapExportSeq = exportSeq;
     jobAbort?.abort();
     const ctrl = new AbortController();
     jobAbort = ctrl;
@@ -260,10 +262,19 @@ export function createReviewAndEvalState(deps: ReviewGateDeps) {
         unreviewedTestImages.set(unrevTest);
         reservedTestTotal.set(reservedCount);
 
-        if (job.dataset_id && (exportedForJobId.peek() !== jobId || exportedDataset.peek()?.id !== job.dataset_id)) {
+        if (
+          job.dataset_id
+          && snapExportSeq === exportSeq
+          && (exportedForJobId.peek() !== jobId || exportedDataset.peek()?.id !== job.dataset_id)
+        ) {
           const known = deps.datasets.data?.find((d) => d.id === job.dataset_id)
             ?? await tok.api.dataset(job.dataset_id, ctrl.signal).catch(() => null);
-          if (!deps.isCurrent(tok) || jobAbort !== ctrl || activeJobId.peek().trim() !== jobId) return;
+          if (
+            !deps.isCurrent(tok)
+            || jobAbort !== ctrl
+            || activeJobId.peek().trim() !== jobId
+            || snapExportSeq !== exportSeq
+          ) return;
           if (known && (exportedForJobId.peek() !== jobId || exportedDataset.peek()?.id !== known.id)) {
             exportedDataset.set(known);
             exportedForJobId.set(jobId);
@@ -438,9 +449,11 @@ export function createReviewAndEvalState(deps: ReviewGateDeps) {
         ...(strategy === 'temporal_blocks' ? { guardGapSec: clampFloat(exportGuardGapSec.peek(), 0, 300, 15) } : {}),
         dedupDhashDistance: clampInt(exportDedupDhash.peek(), 0, 64, DEFAULT_DHASH_THRESHOLD),
         dedupLocalLuma: exportDedupLocalLuma.peek(),
+        refuseDiscardingTestHoldout: strategy === 'random' && !allowRandomDiscardHoldout.peek(),
       });
       const out = await exportReviewedVideoDataset(tok.api, jobId, req, ctrl.signal);
       if (!deps.isCurrent(tok) || exportAbort !== ctrl || activeJobId.peek().trim() !== jobId) return;
+      exportSeq++;
       exportedDataset.set(out.dataset);
       exportedForJobId.set(jobId);
       splitPreview.set(out.preview);
@@ -453,6 +466,8 @@ export function createReviewAndEvalState(deps: ReviewGateDeps) {
       if (!deps.isCurrent(tok) || exportAbort !== ctrl || isAbort(err)) return;
       if (err instanceof UnreviewedTestHoldoutError) {
         unreviewedTestImages.set([...err.unreviewedTestImages]);
+      } else if (err instanceof Error && /random split would discard the test holdout/i.test(err.message)) {
+        refreshJobPreview();
       }
       exportError.set(err);
     } finally {
@@ -557,6 +572,9 @@ export function createReviewAndEvalState(deps: ReviewGateDeps) {
   }
 
   function openRunEvaluation(): void {
+    evalAbort?.abort();
+    evalAbort = null;
+    evaluating.set(false);
     const ctx = launchedRunContext.peek();
     const run = activeRun.peek();
     if (ctx) {
@@ -643,6 +661,7 @@ export function createReviewAndEvalState(deps: ReviewGateDeps) {
   function resetAllStep34(): void {
     runLaunchSeq++;
     stopSeq++;
+    exportSeq++;
     clearJobScopedState();
     runWatchAbort?.abort(); runWatchAbort = null;
     evalAbort?.abort(); evalAbort = null;
