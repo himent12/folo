@@ -43,6 +43,7 @@ pub(crate) fn plan_byte_limits(dedicated_bytes: u64, is_discrete: bool) -> (u64,
 }
 
 static RECORDING: AtomicUsize = AtomicUsize::new(0);
+static NEXT_PLAN_ID: AtomicU64 = AtomicU64::new(1);
 
 thread_local! {
     static REC: RefCell<Option<Recorder>> = const { RefCell::new(None) };
@@ -201,6 +202,7 @@ type LastBinds = Vec<DynamicBindCache>;
 type BucketKey = (u64, wgpu::BufferUsages);
 
 pub(crate) struct Plan {
+    pub id: u64,
     frozen: Frozen,
     pub signature: Vec<u64>,
     pub input_min_sizes: Vec<u64>,
@@ -312,12 +314,12 @@ impl PlanStore {
         self.entries.retain(|e| e.owner != owner);
     }
 
-    pub(crate) fn clear(&mut self) -> u64 {
+    pub(crate) fn drain(&mut self) -> (u64, Vec<Arc<Plan>>) {
         let bytes = self.bytes();
-        self.entries.clear();
+        let plans = self.entries.drain(..).map(|e| e.plan).collect();
         self.seen.clear();
         self.refused.clear();
-        bytes
+        (bytes, plans)
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -396,11 +398,23 @@ impl GpuContext {
         self.inner.plans_on.load(Ordering::Relaxed)
     }
 
+    /// Clears all stored plans and empties each drained plan's dynamic bind-group cache after
+    /// dropping the `plans` lock so no lingering `Arc<Plan>` clone keeps dynamic binds alive.
+    pub(super) fn clear_plans(&self) -> u64 {
+        let (bytes, plans) = self.plans().drain();
+        for plan in plans {
+            for cache in lock_unpoison(&plan.last).iter_mut() {
+                cache.clear();
+            }
+        }
+        bytes
+    }
+
     /// Enables or disables forward plans (disabling clears all stored plans).
     pub fn set_forward_plans(&self, on: bool) {
         self.inner.plans_on.store(on, Ordering::Relaxed);
         if !on {
-            self.plans().clear();
+            self.clear_plans();
         }
     }
 
@@ -418,6 +432,22 @@ impl GpuContext {
     #[cfg(test)]
     pub(crate) fn plan_internal_buffers(&self) -> usize {
         self.plans().entries.iter().map(|e| e.plan._internal.len()).sum()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn plan_dynamic_bind_entries(&self) -> usize {
+        self.plans()
+            .snapshot()
+            .iter()
+            .map(|p| lock_unpoison(&p.last).iter().map(|c| c.entries.len()).sum::<usize>())
+            .sum()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn plan_dynamic_bind_holds_id(&self, id: u64) -> bool {
+        self.plans().snapshot().iter().any(|p| {
+            lock_unpoison(&p.last).iter().any(|c| c.entries.iter().any(|(_, ids, _)| ids.contains(&id)))
+        })
     }
 
     /// Freezes traced operations into a [`Frozen`] list for [`GpuContext::replay_frozen`].
@@ -821,6 +851,7 @@ impl GpuContext {
         let last =
             std::sync::Mutex::new((0..frozen.dynamic.len()).map(|_| DynamicBindCache::default()).collect());
         Ok(Plan {
+            id: NEXT_PLAN_ID.fetch_add(1, Ordering::Relaxed),
             frozen,
             signature: Vec::new(),
             input_min_sizes,

@@ -159,8 +159,27 @@ impl ForwardPlans {
                 let inputs_fit = inputs.len() == plan.input_min_sizes.len()
                     && inputs.iter().zip(&plan.input_min_sizes).all(|(b, &min)| b.size() >= min);
                 if !aliased_ext && inputs_fit {
-                    self.replays.fetch_add(1, Ordering::Relaxed);
-                    return Ok(replay(&ctx, &plan, dev, &inputs)?);
+                    // Copy lightweight output specs and drop `Arc<Plan>` BEFORE allocating output buffers
+                    // so OOM recovery (`release_memory()`) can reclaim this plan's internal slots and
+                    // dynamic bind caches instead of finding our stack handle still pinning them.
+                    let plan_id = plan.id;
+                    let output_sizes = plan.output_sizes.clone();
+                    drop(plan);
+                    let bufs = output_sizes
+                        .iter()
+                        .map(|&n| ctx.alloc(n))
+                        .collect::<std::result::Result<Vec<_>, _>>()
+                        .core()?;
+                    if let Some(plan) = ctx.plans().get(self.id, hash_key)
+                        && plan.id == plan_id
+                        && plan.epoch == ctx.plan_epoch()
+                        && matches!(unchanged(&plan, xs, tensors), (true, false))
+                    {
+                        self.replays.fetch_add(1, Ordering::Relaxed);
+                        return Ok(replay(&ctx, &plan, dev, &inputs, bufs)?);
+                    }
+                    drop(bufs);
+                    return f(xs);
                 }
                 return f(xs);
             }
@@ -322,9 +341,13 @@ fn with_buf_refs<T, R>(
     }
 }
 
-fn replay(ctx: &GpuContext, plan: &Plan, device: Device, inputs: &[wgpu::Buffer]) -> Result<Vec<Tensor>> {
-    let bufs =
-        plan.output_sizes.iter().map(|&n| ctx.alloc(n)).collect::<std::result::Result<Vec<_>, _>>().core()?;
+fn replay(
+    ctx: &GpuContext,
+    plan: &Plan,
+    device: Device,
+    inputs: &[wgpu::Buffer],
+    bufs: Vec<crate::pool::GpuBuffer>,
+) -> Result<Vec<Tensor>> {
     with_buf_refs(
         inputs,
         |b| b,

@@ -148,7 +148,7 @@ impl GpuContext {
     pub fn release_memory(&self) -> Result<u64> {
         self.drop_finished_precompiles();
         self.bump_plan_epoch();
-        let planned = self.plans().clear();
+        let planned = self.clear_plans();
         let anchors: u64 = lock_unpoison(&self.inner.anchors).entries.drain(..).map(|e| e.buf.size()).sum();
         let old_static = {
             let mut cache = lock_unpoison(&self.inner.static_cache);
@@ -450,7 +450,10 @@ impl GpuContext {
         {
             self.trim_pool_for_pressure(class, vram.soft_limit_bytes)?;
         }
-        let retired = if self.pool().prepare_miss(class, usage) > 0 {
+        let evicted = self.pool().prepare_miss(class, usage);
+        // Always sweep pending retirements (including buffers discarded on `give()` while leaving the
+        // pool empty so `prepare_miss()` returns 0) before requesting a fresh driver allocation.
+        let retired = if evicted > 0 || self.inner.retired.load(Ordering::Acquire) {
             let mut b = self.batch();
             self.sweep_binds(&mut b)
         } else {

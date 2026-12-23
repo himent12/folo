@@ -202,7 +202,7 @@ impl BufferPool {
                 self.retired = Retired::Some(set);
             }
         }
-        self.retired_flag.store(true, Ordering::Relaxed);
+        self.retired_flag.store(true, Ordering::Release);
     }
 
     pub(crate) fn adopt(&mut self, buf: &wgpu::Buffer) -> bool {

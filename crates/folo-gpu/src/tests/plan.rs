@@ -649,7 +649,11 @@ fn plan_n_way_dynamic_binds_eager_head_start_and_vram_scaled_limits() {
     assert_eq!(ctx.plan_stats().1, ctx.memory_usage().plan_bytes);
 
     // 4. `trim_pool()` clears dynamic bind caches without dropping the cached plan.
+    let x0_id = crate::context::buffer_id(&crate::dense_buffer(&xs[0]).unwrap());
+    assert!(ctx.plan_dynamic_bind_entries() >= 6 && ctx.plan_dynamic_bind_holds_id(x0_id));
     ctx.trim_pool();
+    assert_eq!(ctx.plan_dynamic_bind_entries(), 0, "trim_pool() must empty every plan's DynamicBindCache");
+    assert!(!ctx.plan_dynamic_bind_holds_id(x0_id), "trim_pool() must evict cached buffer IDs immediately");
     let bg_trim = ctx.work_stats().bind_groups;
     let r_before = plans.replays();
     let out = plans.run(&[1], &xs[0], &|f| f(&w), call).unwrap();
@@ -658,6 +662,7 @@ fn plan_n_way_dynamic_binds_eager_head_start_and_vram_scaled_limits() {
         ctx.work_stats().bind_groups > bg_trim,
         "trim_pool() must clear dynamic bind cache so next replay recreates bind groups"
     );
+    assert!(ctx.plan_dynamic_bind_holds_id(x0_id));
     assert_eq!(&out[0].to_vec::<f32>().unwrap(), &wants[0]);
 
     // 5. Eager mode's 16-dispatch head-start is preserved after default plan replay.
@@ -708,6 +713,8 @@ fn plan_n_way_dynamic_binds_eager_head_start_and_vram_scaled_limits() {
     let out_steady = p_press.run(&[200], &big_x, &|f| f(&big_w), big_call).unwrap();
     assert_eq!(out_steady[0].to_vec::<f32>().unwrap()[0], 7.0);
     assert_eq!(ctx.work_stats().bind_groups, bg_steady, "steady replay hits dynamic bind cache");
+    let out_steady_id = crate::context::buffer_id(&crate::dense_buffer(&out_steady[0]).unwrap());
+    assert!(ctx.plan_dynamic_bind_holds_id(out_steady_id));
     drop(out_steady); // Return 1 MiB output buffer to idle pool while still referenced by `DynamicBindCache`.
 
     let trims_before = ctx.vram_stats().pressure_trims;
@@ -718,6 +725,10 @@ fn plan_n_way_dynamic_binds_eager_head_start_and_vram_scaled_limits() {
     let after_trim = ctx.vram_stats();
     assert!(after_trim.pressure_trims > trims_before, "expected pressure trim");
     assert_eq!(after_trim.pooled_bytes, 0, "expected idle pool buffers evicted under pressure");
+    assert!(
+        !ctx.plan_dynamic_bind_holds_id(out_steady_id),
+        "pressure trim must immediately retire evicted output buffer ID from DynamicBindCache"
+    );
     drop(spike);
     ctx.set_vram_soft_limit(None);
 
@@ -728,7 +739,25 @@ fn plan_n_way_dynamic_binds_eager_head_start_and_vram_scaled_limits() {
         ctx.work_stats().bind_groups > bg_after_trim,
         "pressure-evicted output buffer must have been retired from DynamicBindCache"
     );
-    drop((out_after, p_press, big_x, big_w));
+
+    // 7b. A discarded buffer on `give()` (leaving pool empty so `prepare_miss() == 0`) is still swept
+    // from `DynamicBindCache` before a fresh driver allocation in `alloc_usage()`.
+    let out_after_id = crate::context::buffer_id(&crate::dense_buffer(&out_after[0]).unwrap());
+    assert!(ctx.plan_dynamic_bind_holds_id(out_after_id));
+    ctx.trim_pool();
+    let out_disc = p_press.run(&[200], &big_x, &|f| f(&big_w), big_call).unwrap();
+    let disc_id = crate::context::buffer_id(&crate::dense_buffer(&out_disc[0]).unwrap());
+    assert!(ctx.plan_dynamic_bind_holds_id(disc_id));
+    ctx.set_vram_soft_limit(Some(1));
+    drop((out_after, out_disc)); // `cache_cap() == 0`: `give()` discards `disc_id` while leaving pool empty.
+    assert_eq!(ctx.vram_stats().pooled_bytes, 0);
+    ctx.set_vram_soft_limit(None);
+    let _fresh = ctx.alloc(2 * MIB).unwrap();
+    assert!(
+        !ctx.plan_dynamic_bind_holds_id(disc_id),
+        "alloc_usage() must sweep pending retirements even when prepare_miss() returns 0"
+    );
+    drop((_fresh, p_press, big_x, big_w));
 
     // 8. Crossing a submission boundary inside replay with explicit `set_flush_interval(64)` does not mutate `b.limit`.
     ctx.set_flush_interval(64);
