@@ -476,6 +476,12 @@ pub const ARG_BOUNDS: &[(&str, &str, NumericBounds)] = cmd_table! {
         ["critics"]: OMNI_RL_CRITICS, ["simnorm_groups"]: NON_NEGATIVE_INT,
     },
     "folo omni detect" => { ["max_frames", "max_det"]: POSITIVE_INT, ["anticipate", "track_buffer"]: NON_NEGATIVE_INT, ["conf", "iou"]: UNIT_INTERVAL },
+    "folo omni diagnose" => {
+        ["conf", "nms_conf", "iou", "iou_alpha", "nwd_weight"]: UNIT_INTERVAL,
+        ["max_det", "batch", "max_images"]: POSITIVE_INT,
+        ["center_radius", "stal_min_px", "min_box_size"]: NON_NEGATIVE_FLOAT,
+        ["nwd_scale"]: POSITIVE_FLOAT,
+    },
     "folo omni rollout" => { ["horizon", "denoise_steps"]: POSITIVE_INT, ["cfg"]: NON_NEGATIVE_FLOAT, ["conf", "iou"]: UNIT_INTERVAL },
     "folo omni plan" => {
         ["horizon", "samples", "beam_width", "iterations", "elites", "steps", "denoise_steps"]: POSITIVE_INT,

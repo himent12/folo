@@ -3,7 +3,7 @@
 //! and DFL/OT-DFL/CRPS-DFL terms ([`loss_with_assignment`], [`detection_loss`], [`dual_loss`], [`step_loss`]),
 //! plus opt-in distillation ([`distill`]).
 
-mod assignment;
+pub(crate) mod assignment;
 mod device;
 pub mod distill;
 mod terms;

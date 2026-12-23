@@ -1,9 +1,22 @@
-//! Per-image error diagnosis ([`ImageDiagnostics`], [`diagnose_image`], [`worst_images`]) and F1-optimal
-//! confidence threshold calibration ([`ThresholdCalibration`], [`OperatingPoint`], [`ClassThreshold`]).
+//! Per-image error diagnosis ([`ImageDiagnostics`], [`diagnose_image`], [`worst_images`]),
+//! F1-optimal confidence threshold calibration ([`ThresholdCalibration`], [`OperatingPoint`],
+//! [`ClassThreshold`]), tiny-object evaluation metrics ([`TinyEvaluator`], [`TinyEvalConfig`],
+//! [`TinyEvalReport`]), and task-aligned assignment / pre-NMS head diagnostics
+//! ([`AssignDiagAccumulator`], [`AssignDiagConfig`], [`AssignDiagReport`]).
 
+pub mod assign_diag;
 mod thresholds;
+pub mod tiny;
 
+pub use assign_diag::{
+    AssignClassDiag, AssignDiagAccumulator, AssignDiagConfig, AssignDiagReport, AssignGroupDiag,
+    AssignSizeBucketDiag, PreNmsClassScores, dfl_ceiling_iou,
+};
 pub use thresholds::{ClassThreshold, OperatingPoint, ThresholdCalibration, validate_per_class_conf};
+pub use tiny::{
+    DEFAULT_SIZE_EDGES_PX, DistSummary, SIZE_BUCKET_NAMES, SizeBucketReport, TinyClassReport, TinyEvalConfig,
+    TinyEvalReport, TinyEvaluator, nwd_f64,
+};
 
 use serde::{Deserialize, Serialize};
 

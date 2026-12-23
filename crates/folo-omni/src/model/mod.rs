@@ -286,6 +286,14 @@ impl FoloOmniModel {
         self.forward_vision_inner(image_neg1_to_1, None, false)
     }
 
+    /// Single-frame vision forward pass returning both `O2m` (`box_raw`, `cls_raw`, `iou_raw`) and
+    /// optional `O2o` (`head.o2o`) tensors in one forward pass without mutating model mode.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn forward_vision_both_heads(&self, image_neg1_to_1: &Tensor) -> Result<HeadOutputV2> {
+        let (pixel_hw, neck) = self.encode_neck_raw(image_neg1_to_1)?;
+        self.detect_head.forward_both_heads(&neck, pixel_hw)
+    }
+
     /// Internal temporal vision forward pass returning `(HeadOutputV2, raw_pre_gate_neck)` so
     /// [`crate::OmniObjective`] can reuse detached uncorrupted rows of `raw_pre_gate_neck` as
     /// clean JEPA `target_neck` features without re-running `encoder + neck`.

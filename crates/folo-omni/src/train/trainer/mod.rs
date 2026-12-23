@@ -2,10 +2,10 @@
 
 mod balance;
 mod loop_exec;
-mod step;
+pub(crate) mod step;
 #[cfg(test)]
 mod step_tests;
-mod val;
+pub(crate) mod val;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;

@@ -8,6 +8,7 @@ pub mod batch;
 pub mod checkpoint;
 pub mod co_train;
 pub mod config;
+pub mod diagnose;
 pub mod latent;
 pub mod pseudo_label;
 pub mod teacher;
@@ -19,6 +20,9 @@ pub use checkpoint::{
     save_omni_checkpoint, transfer_from_world_or_vision,
 };
 pub use config::{OmniAdaptScope, OmniBestMetric, OmniEpochReport, OmniTrainConfig, OmniTrainSummary};
+pub use diagnose::{
+    OmniDiagnoseConfig, OmniDiagnoseReport, diagnose_omni_vision_dataset, diagnose_omni_world_split,
+};
 pub use latent::vae_fingerprint;
 pub use pseudo_label::{
     PseudoLabelConfig, PseudoLabelReport, PseudoLabelTeacher, filter_temporal_boxes, frame_box_iou,

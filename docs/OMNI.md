@@ -2426,6 +2426,8 @@ current limits:
 
 ## Related docs
 
+- [notes/tiny-object-diagnostics.md](notes/tiny-object-diagnostics.md): TeamTrack basketball small-object root-cause diagnostics (`folo omni diagnose`, anchor ceilings, conflict stealing, `tss` imbalance, and pre-NMS scores for issue #1131).
+- [METRICS.md](METRICS.md#tiny-object-metrics-and-assignment-diagnostics): tiny-object evaluation (`TinyEvaluator`, NWD-AP, center recall, size buckets) and assignment diagnostics (`AssignDiagAccumulator`).
 - [crates/folo-omni/README.md](../crates/folo-omni/README.md): crate module map and test suites.
 - [examples/omni-arena/README.md](https://github.com/himent12/folo-examples/blob/main/omni-arena/README.md): full 6-axis showdown flags and hill-climb table.
 - [examples/omni-dashcam/README.md](https://github.com/himent12/folo-examples/blob/main/omni-dashcam/README.md): real-world urban dashcam perception, 2.0 s open-loop imagination, blackout recovery, TD(λ) RL+MPC, and live telemetry HUD video showcase.

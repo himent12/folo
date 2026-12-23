@@ -16,7 +16,7 @@ use crate::decode::{Anchors, dist2bbox, sigmoid};
 
 /// Vectorisation-friendly finiteness check over a slice (exact IEEE-754 semantics).
 #[inline]
-fn all_finite(s: &[f32]) -> bool {
+pub(crate) fn all_finite(s: &[f32]) -> bool {
     let mut acc = [0.0f32; 8];
     let (chunks, rest) = s.as_chunks::<8>();
     for ch in chunks {
@@ -27,7 +27,7 @@ fn all_finite(s: &[f32]) -> bool {
     acc.iter().all(|&v| v == 0.0) && rest.iter().all(|v| v.is_finite())
 }
 
-fn decode_masked_channel_major(
+pub(crate) fn decode_masked_channel_major(
     reg: &[f32],
     anchors: &Anchors,
     reg_max: usize,
@@ -99,7 +99,7 @@ fn decode_masked_channel_major(
     }
 }
 
-fn decode_single_anchor(reg: &[f32], anchors: &Anchors, reg_max: usize, a: usize) -> Xyxy {
+pub(crate) fn decode_single_anchor(reg: &[f32], anchors: &Anchors, reg_max: usize, a: usize) -> Xyxy {
     let n_a = anchors.len();
     let d = std::array::from_fn(|side| {
         let base = side * reg_max * n_a + a;
@@ -354,7 +354,7 @@ fn assign_image_general(
 }
 
 #[inline]
-fn box_is_finite(b: &Xyxy) -> bool {
+pub(crate) fn box_is_finite(b: &Xyxy) -> bool {
     b.x1.is_finite() && b.y1.is_finite() && b.x2.is_finite() && b.y2.is_finite()
 }
 

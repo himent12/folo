@@ -707,7 +707,7 @@ pub(crate) fn restore_model_from_cpu_snapshot(
     Ok(())
 }
 
-pub(super) fn vision_batch_to_neg_one_tensor(batch: &Batch, device: Device) -> Result<Tensor> {
+pub(crate) fn vision_batch_to_neg_one_tensor(batch: &Batch, device: Device) -> Result<Tensor> {
     let [b, c, h, w] = batch.shape;
     let expected = b
         .checked_mul(c)

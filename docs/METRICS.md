@@ -239,3 +239,42 @@ mAP50-95 numbers from those releases run about 0.03 above COCO's on the same pre
 low (`empty_pred_images` +0.056).
 
 COCO numbers (what papers report) are the pycocotools ones, which is why FOLO matches pycocotools.
+
+## Tiny-object metrics and assignment diagnostics
+
+Implementation: `crates/folo-vision/src/eval/tiny/mod.rs` (`TinyEvaluator`, `TinyEvalConfig`, `TinyEvalReport`,
+`nwd_f64`) and `crates/folo-vision/src/eval/assign_diag/{mod.rs,accumulate.rs}` (`AssignDiagAccumulator`,
+`AssignDiagConfig`, `AssignDiagReport`, `dfl_ceiling_iou`). Exposed for Omni models through
+`folo omni diagnose` ([CLI.md](CLI.md#unified-vision-world-models-folo-omni)).
+
+Standard IoU@0.50 mAP is unforgiving for 2–6 px targets where a 1–2 px shift drops IoU below `0.50` even
+when localization is useful. `TinyEvaluator` pairs standard per-class AP@0.50 (identical to `Evaluator`'s
+101-point COCO interpolation, capped by `max_dets_per_class`) with:
+
+- **NWD-AP@0.50 and NWD-AP@0.50:0.95**: the same 10-threshold (`0.50:0.05:0.95`), 101-point COCO
+  accumulation using Normalized Wasserstein Distance similarity
+  `exp(-sqrt(Δcx² + Δcy² + 0.25·(Δw² + Δh²)) / C)` (`C = 12.8` by default).
+- **1-to-1 center-distance matching** at `conf_thresh` (default `0.25`) within `center_radius_px`
+  (default `8.0` px) over all surviving post-NMS detections with positive area: greedy score-descending
+  matching to the nearest unmatched same-class GT, reporting `center_hits`, `center_fp`, `center_recall`,
+  `center_precision`, `center_f1`, `mean_center_error_px`, `any_conf_center_hits` (recall over surviving
+  post-NMS detections without the operating `conf_thresh` cutoff), `peak_pred_score`, and per-GT near-peak
+  score quantiles (`DistSummary`: min, mean, p50, p90, p99, max).
+- **Scale buckets on `sqrt(w · h)`**: `tiny` (`< 4 px`), `very_small` (`4–8 px`), `small` (`8–16 px`),
+  and `normal` (`>= 16 px`), reporting IoU@0.50, NWD@0.50, and center recall per scale bucket so small-object
+  progress and normal-object accuracy are tracked side by side.
+
+`AssignDiagAccumulator` inspects raw head tensors (`box_raw`, `cls_raw`, optional `iou_raw`) with bit-exact
+parity to `assign_batch` and reports:
+
+- **Anchor and DFL geometry limits**: `gt_without_inside_anchor`, `nearest_anchor_dist_px`, and
+  `dfl_ceiling_iou` (the maximum plain IoU representable under DFL's `[0, reg_max - 1]` simplex and
+  piecewise `remove_dfl_margin` decode).
+- **Assignment starvation and conflict stealing**: `gt_zero_candidates`, `gt_conflict_stolen` (GTs that had
+  top-k candidates before conflict resolution but lost all anchors), `gt_stal_rescued`, `gt_starved`,
+  `positives_per_gt`, `positives_by_stride`, and per-class `target_score_sum` (`tss`).
+- **Supervision and pre-NMS scores**: positive-anchor distributions of replayed pixel-space `pos_plain_iou`
+  (closely tracking `iou_quality_loss` on O2M positives; `iou_quality_loss` evaluates in grid units with a
+  `1e-7` denominator epsilon and supervises the shared quality head on O2M positives), `pos_nwd`,
+  `pos_tal_u`, `pos_soft_target`, `pos_p_cls`, `pos_p_iou`, and fused scores, plus global and GT-local
+  pre-NMS `p_cls` vs fused score pass rates at `conf_thresh`.

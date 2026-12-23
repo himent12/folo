@@ -1,0 +1,167 @@
+# Tiny-object detection diagnostics on TeamTrack basketball (#1131)
+
+Baseline diagnostics for [issue #1131](https://github.com/himent12/folo/issues/1131) using the new
+tiny-object metrics (`folo_vision::eval::tiny`), task-aligned assignment and pre-NMS diagnostics
+(`folo_vision::eval::assign_diag`), and `folo omni diagnose`.
+
+## Setup and verified splits
+
+All measurements evaluate existing local `folo-omni-n` checkpoints (`iou_head = true`, `o2o_head = false`,
+`reg_max = 16`, `strides = [8, 16, 32]`, `dfl_margin = 0`) trained on four Q2 TeamTrack basketball clips
+(`Q2_side_{0-30,60-90,120-150,210-240}`) and evaluated on disjoint Q4 clips sampled every 5th frame
+(`i = 0, 5, ..., 895`, 180 frames per clip) in the court ROI `[384, 3456) × [648, 1368)` of the 4K
+`3840×2160` frame:
+
+| split | clips | frames | total balls (4K primary denominator) | ball centers in ROI | clipped boxes in ROI | fully contained in ROI |
+|---|---|---:|---:|---:|---:|---:|
+| `primary3` (#1131) | `Q4_side_510-540`, `Q4_side_480-510`, `Q4_side_570-600` | 540 | **540** | 498 (42 out of ROI) | 499 | 497 |
+| `clip4` (extra held-out) | `Q4_side_300-330` | 180 | **180** | 180 (0 out of ROI) | 180 | 180 |
+
+At `320×96`, the basketball is roughly `3.0 × 3.6 px` (`sqrt(w·h) ≈ 3.3 px`, `tiny` bucket `< 4 px`) while
+players are roughly `9.0 × 22.2 px` (`sqrt(w·h) ≈ 14.1 px`, `small` bucket `8–16 px`). At `640×192`, the
+ball is `~6.0 × 7.2 px` (`very_small` `4–8 px`) and players are `~18 × 44 px` (`normal` `>= 16 px`).
+
+### Measurement planes (canvas diagnostic vs exact 4K `#1131`)
+
+Keep the two evaluation planes distinct:
+
+- **Exact `#1131` source-frame plane (for direct comparison to issue #1131 and `overview.py`):**
+  reproject each predicted box from the ROI canvas back into `3840×2160` source coordinates and match
+  against **all** original unclipped source labels (`540` balls on `primary3`, `180` on `clip4`) using
+  an isotropic `0.01 * 3840 = 38.4 px` Euclidean center radius and `IoU >= 0.50`. The `42/540` balls
+  whose centers leave `[384, 3456) × [648, 1368)` are out-of-ROI misses in any overview-only ROI crop.
+- **Canvas-space diagnostic plane (`folo omni diagnose` below):**
+  scores predictions directly on the cropped model canvas against clipped in-ROI ground truths (`499`
+  balls on `primary3`, `180` on `clip4`) using an isotropic pixel center radius (`4.5 px` at `320×96`,
+  `9.0 px` at `640×192`). Because the `3072×720` ROI is resized anisotropically to `320×96` (`9.6×`
+  horizontal vs `7.5×` vertical), a `38.4 px` circle in 4K projects to a `4.0 × 5.12 px` ellipse on
+  `320×96` (`8.0 × 10.24 px` on `640×192`). The single `4.5 px` / `9.0 px` canvas radius is therefore an
+  **approximate diagnostic radius**, not an exact match to `#1131`, and clipped in-ROI hit counts are
+  never projected to the full `540` denominator.
+
+## Baseline checkpoints diagnosed
+
+- `court.folo`: `320×96`, trained 14 epochs (`--subcell-weight 1`, Omni default TAL: `eps_free = true`,
+  `nwd_weight = 0.5`, `min_box_size = 16.0`, `stal_min_px = 0.0`, plain BCE, `iou_head = true`).
+- `focus.folo`: `320×96`, fine-tuned with `12×12` expanded ball labels.
+- `widefit.folo`: `640×192`, transferred and fine-tuned at 2× input resolution.
+
+## Canvas-space diagnostic metrics (`folo omni diagnose`, in-ROI clipped targets, `conf = 0.25`)
+
+All center-hit and FP counts in this table are measured on the cropped model canvas against clipped in-ROI
+targets (`499` balls on `primary3`, `180` on `clip4`) using the approximate isotropic canvas radius
+(`4.5 px` at `320×96`, `9.0 px` at `640×192`).
+
+| model (input, `r_px`) | split | player AP50 | player ctr recall | player FP | ball AP50 | ball NWD-AP50 | ball in-ROI ctr hits (approx `r`) | ball FP | ball any-conf ctr | ball peak score | ball near-GT p50 / p90 / max |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `court.folo` (`320×96`, `α=0.5`, `r=4.5`) | `primary3` | **0.9101** | 95.4% | 3029 | 0.0000 | 0.0082 | **0/499** | 0 | 283/499 | 0.222 | 0.009 / 0.039 / 0.141 |
+| `court.folo` (`320×96`, `α=0.0`, `r=4.5`) | `primary3` | 0.9073 | 93.1% | 1469 | 0.0000 | 0.0083 | **0/499** | 0 | 77/499 | 0.085 | 0.000 / 0.002 / 0.041 |
+| `court.folo` (`320×96`, `α=0.5`, `r=4.5`) | `clip4` | **0.9364** | 97.2% | 1011 | 0.0000 | 0.0127 | **0/180** | 0 | 110/180 | 0.247 | 0.011 / 0.042 / 0.176 |
+| `focus.folo` (`320×96`, `α=0.5`, `r=4.5`) | `primary3` | 0.9112 | 95.6% | 3131 | 0.0000 | 0.0087 | **1/499** | 28 | 292/499 | 0.478 | 0.007 / 0.033 / 0.271 |
+| `widefit.folo` (`640×192`, `α=0.5`, `r=9.0`) | `primary3` | **0.9433** | 99.1% | 2301 | 0.0000 | 0.0038 | **2/499** | 26 | 351/499 | 0.405 | 0.021 / 0.068 / 0.294 |
+| `widefit.folo` (`640×192`, `α=0.0`, `r=9.0`) | `primary3` | 0.9332 | 98.3% | 1222 | 0.0000 | 0.0037 | **0/499** | 1 | 188/499 | 0.258 | 0.000 / 0.007 / 0.157 |
+| `widefit.folo` (`640×192`, `α=0.5`, `r=9.0`) | `clip4` | **0.9765** | 99.2% | 808 | 0.0000 | 0.0024 | **0/180** | 13 | 129/180 | 0.447 | 0.022 / 0.077 / 0.211 |
+
+## Replayed `O2m` assignment, geometry-ceiling, and pre-NMS diagnostics (`primary3`)
+
+The numbers below replay the task-aligned assigner and pre-NMS head inspection on **frozen held-out
+checkpoints** evaluated on `primary3` (`540` frames, `5379` in-ROI players, `499` clipped in-ROI balls).
+Because these statistics are replayed at converged weights on held-out frames rather than logged online
+during Q2 training, they reflect the post-training assignment regime (where player predictions are already
+confident and accurate) rather than the exact early-epoch training trajectory.
+
+| model & replayed TAL mode | class | GTs | pos/GT | starved | conflict-stolen (pre-rescue) | STAL rescued | no anchor inside GT | DFL ceiling IoU (min / p50 / mean) | pos plain IoU | pos TAL `u` | pos `t_soft` | `tss` share | pre-NMS max `p_cls` / fused |
+|---|---|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|---|
+| `court.folo` (default TAL) | player | 5379 | 5.75 | 20 | 20 | 0 | 21 (0.4%) | 0.260 / 1.000 / 1.000 | 0.592 | 0.654 | 0.363 | **98.60%** | 0.976 / 0.952 |
+| `court.folo` (default TAL) | **ball** | 499 | **2.09** | **163 (32.7%)** | **163 (32.7%)** | 0 | **400 (80.2%)** | 0.040 / 0.771 / **0.760** | **0.036** | **0.268** | **0.153** | **1.40%** | **0.085** / 0.222 |
+| `court.folo` (`--stal-min-px 16`) | player | 5379 | 5.72 | 21 | 34 | **87** | 21 (0.4%) | 0.260 / 1.000 / 1.000 | 0.589 | 0.746 | 0.406 | **96.05%** | 0.976 / 0.952 |
+| `court.folo` (`--stal-min-px 16`) | **ball** | 499 | **2.94** | **0 (0.0%)** | **145** | **226** | 400 (80.2%) | 0.040 / 0.771 / 0.760 | 0.035 | **0.497** | **0.350** | **3.95%** | 0.085 / 0.222 |
+| `focus.folo` (default TAL) | player | 5379 | 5.76 | 23 | 23 | 0 | 21 (0.4%) | 0.260 / 1.000 / 1.000 | 0.606 | 0.666 | 0.375 | 98.67% | 0.968 / 0.947 |
+| `focus.folo` (default TAL) | **ball** | 499 | 2.05 | 171 (34.3%) | 171 (34.3%) | 0 | 400 (80.2%) | 0.040 / 0.771 / 0.760 | 0.036 | 0.260 | 0.153 | 1.33% | 0.372 / 0.478 |
+| `widefit.folo` (`640×192`, default) | player | 5379 | 9.49 | 7 | 7 | 0 | 1 (0.0%) | 0.521 / 1.000 / 1.000 | 0.739 | 0.742 | 0.531 | **99.24%** | 0.879 / 0.903 |
+| `widefit.folo` (`640×192`, default) | **ball** | 499 | 3.27 | 59 (11.8%) | 59 (11.8%) | 0 | 162 (32.5%) | 0.104 / 1.000 / 0.970 | **0.106** | **0.263** | **0.128** | **0.76%** | 0.258 / 0.405 |
+
+Notes on the replayed assignment numbers:
+
+- Under `--stal-min-px 16`, total `gt_stal_rescued` across both classes is `313 = 226` balls + `87` distant
+  players whose `sqrt(w·h) < 16 px` at `320×96`. For balls, pre-rescue conflict-stealing is `145/499`
+  (compared to `163/499` under default TAL) and post-rescue starvation drops to `0/499`.
+- Stride distribution of replayed ball positives on `court.folo` (`primary3`, default TAL):
+  `stride 8: 787 (75.6%)`, `stride 16: 191 (18.3%)`, `stride 32: 63 (6.1%)` — `24.4%` of replayed ball
+  positives land on P4/P5 cells `5–10×` wider than the ball because `min_box_size = 16.0` expands the
+  candidate region across coarse pyramid levels.
+
+## Diagnostic observations and hypotheses for follow-up ablations
+
+These replayed validation diagnostics point to five concrete failure mechanisms to test with controlled
+training and inference ablations in subsequent PRs (establishing causality requires measuring each change
+after retraining on the Q2 split):
+
+1. **Sub-stride anchor scarcity and DFL geometry ceiling (`no_in_anc = 80.2%`, per-GT best `ceil_iou` mean `0.760`):**
+   At `320×96` with `strides = [8, 16, 32]` and `dfl_margin = 0`, `400/499` in-ROI balls (`99/499` inside)
+   contain zero anchors under TAL's strict interior criterion (`px - x1 > eps` with `tal.eps = 1e-9`).
+   Because nonnegative DFL forces every predicted box to enclose its anchor center, off-center balls face
+   a geometric plain-IoU ceiling (mean of each GT's best achievable `dfl_ceiling_iou` across its candidate
+   and nearest anchors is `0.760`, `min 0.040`) and replayed positives average only `pos_plain_iou = 0.036`.
+   Using a boundary-inclusive grid check (`x1 <= px <= x2 && y1 <= py <= y2`), `109/499` in-ROI balls
+   (`109/497` fully contained; the `10`-ball difference is balls whose scaled edge lands on a grid point
+   within `1e-9`) touch a `[8, 16, 32]` offset-`0.5` grid point, versus `364/497` with an added stride-4
+   level, `435/497` with `dfl_margin = 2`, and `497/497` with `dfl_margin = 3` (idealized geometric
+   feasibility counts, not measured recall).
+2. **Replayed conflict stealing (`163/499 = 32.7%` starved under default TAL):**
+   In the replayed validation assignment, whenever a ball overlaps or passes near a player, the player's
+   higher TAL alignment similarity `u` (`0.654` vs `0.268`) wins shared anchors in `resolve_flat_picks`.
+   Nearly one third of in-ROI balls lose all positive anchors; if the same pattern holds during training,
+   plain BCE supervises `cls[ball] = 0` directly at those ball locations. Replaying `--stal-min-px 16` on
+   the same checkpoint drops ball starvation from `163` to `0`, rescues `226` balls (plus `87` small
+   players), and raises replayed ball `t_soft` from `0.153` to `0.350` (`tss` share `1.40% → 3.95%`).
+3. **Low replayed soft targets (`t_soft = 0.153` / `0.128`) and `tss` / plain-BCE imbalance:**
+   On `widefit.folo` (`640×192`), `no_in_anc` drops to `32.5%` and `ceil_iou` rises to `0.970`, yet ball
+   `AP50` remains `0.0000` and replayed ball `p_cls` averages `0.001`. A plausible hypothesis supported by
+   the replayed numbers is loss-weighting imbalance: doubling resolution raised player positives
+   (`5.75 → 9.49/GT`) and player `t_soft` (`0.363 → 0.531`), reducing the ball's share of the global `tss`
+   normalizer from `1.40%` to `0.76%` while ball `t_soft` fell to `0.128` against `2,517` plain-BCE
+   background anchors (`mal_gamma = 0`). Retraining ablations with STAL + MAL/VFL + `dfl_margin` will
+   test this directly.
+4. **In the evaluated checkpoints, raw `p_cls` is already collapsed (`<= 0.085`), not killed by `iou_head`:**
+   Turning off `iou_head` fusion at inference (`--iou-alpha 0.0`) shows that replayed ball `p_iou` averages
+   `0.569–0.631` while raw `p_cls` averages `0.000–0.001` (`max 0.085` on `court.folo`, `0.258` on
+   `widefit.folo`). On these checkpoints, `sqrt(p_cls * p_iou)` actually raised peak ball scores
+   (`0.085 → 0.222` on `court.folo`, `0.258 → 0.405` on `widefit.folo`) while roughly doubling player
+   false positives (`1469 → 3029` on `court.folo`, `1222 → 2301` on `widefit.folo`).
+5. **Sub-threshold signal exists below `conf = 0.25`:**
+   Even on the unmodified `court.folo` baseline, `283/499` (`56.7%`) in-ROI balls (`110/180 = 61.1%` on
+   `clip4`) have a sub-threshold detection within `4.5 px` (`any_conf_center_hits`), and `widefit.folo`
+   reaches `351/499` (`70.3%` within `9.0 px`). This suggests bounded high-resolution crops and causal
+   temporal confidence accumulation have weak native signal to build on alongside training improvements.
+
+## Planned follow-up PRs
+
+These diagnostic observations guide four focused follow-up PRs against `main`, each evaluated on the exact
+reprojected 4K `#1131` split (`540` balls on `primary3`, `180` on `clip4` at `38.4 px`) as well as
+`folo omni diagnose`:
+
+1. **Sub-stride assignment & supervision:** opt-in `dfl_margin` in `FoloOmniModel`, STAL (`--stal-min-px`),
+   and focal/MAL/VFL classification options (`--mal-gamma`, `--cls-loss`), plus controlled Q2→Q4 ablations.
+2. **Opt-in stride-4 (`P2`) detection head:** lightweight `s2 + up(n3)` neck branch and 4-level `[4, 8, 16, 32]`
+   head keeping dynamics at `H/8` and preserving `p3..p5` tensor names for clean `--transfer-from`.
+3. **Motion-guided adaptive high-resolution crops:** bounded-cost (`<= K` crops/frame) crop selector driven by
+   frame-to-frame motion salience (with static-distractor EMA discounting) + track predictions + sub-threshold
+   cues, merged cleanly with full-frame player detections.
+4. **Causal temporal confidence accumulation:** strictly causal log-odds / hysteresis evidence accumulator with
+   kinematic continuity and stationary-distractor suppression.
+
+## Limitations of this diagnostic step
+
+- This PR introduces only evaluation metrics, assignment diagnostics, and `folo omni diagnose`; no model
+  weights or training objectives were modified yet, so issue #1131 remains open.
+- Assignment numbers above are replayed on frozen held-out Q4 checkpoints rather than logged online across
+  Q2 training epochs; causal claims about training dynamics are deferred to the PR 2 and PR 3 retraining
+  ablations.
+- Canvas-space center-hit counts in `folo omni diagnose` use clipped in-ROI ground truths and an approximate
+  isotropic canvas radius (`4.5 px` / `9.0 px`); direct `#1131` comparisons in PRs 2–5 will reproject every
+  predicted box back to `3840×2160` and score against all `540` (`180` on `clip4`) original source truths
+  at `38.4 px`.
+- Wall-clock `latency_ms_per_image` numbers printed during diagnostic verification came from an unoptimized
+  debug CLI binary while running full diagnostic host readbacks; release-mode throughput and latency
+  comparisons belong to the runtime/architecture PRs that follow.

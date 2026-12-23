@@ -19,6 +19,7 @@ pub mod common;
 mod best_and_val;
 mod causal_and_perceptual;
 mod co_train_and_rect;
+mod diagnose;
 mod fast_parity_and_rare;
 mod latent_and_transfer;
 mod objective_and_losses;

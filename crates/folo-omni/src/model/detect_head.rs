@@ -280,6 +280,28 @@ impl OmniDetectHead {
         input_hw: [usize; 2],
         eval_mode: bool,
     ) -> Result<(HeadOutputV2, [Tensor; 3])> {
+        self.forward_with_cls_maps_inner(feats, input_hw, eval_mode, false)
+    }
+
+    /// Run detection head emitting primary `O2m` tensors together with optional `o2o` tensors
+    /// (`head.o2o`) without mutating `self.mode` (used by diagnostics to evaluate O2M, O2O, and
+    /// active inference detections in a single forward pass).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn forward_both_heads(
+        &self,
+        feats: &OmniNeckFeatures,
+        input_hw: [usize; 2],
+    ) -> Result<HeadOutputV2> {
+        Ok(self.forward_with_cls_maps_inner(feats, input_hw, false, true)?.0)
+    }
+
+    fn forward_with_cls_maps_inner(
+        &self,
+        feats: &OmniNeckFeatures,
+        input_hw: [usize; 2],
+        eval_mode: bool,
+        force_both_heads: bool,
+    ) -> Result<(HeadOutputV2, [Tensor; 3])> {
         let [ih, iw] = input_hw;
         ensure_omni!(
             ih > 0 && iw > 0,
@@ -331,7 +353,7 @@ impl OmniDetectHead {
         let _ = total_anchors;
 
         let anchors = make_anchors(ih_u32, iw_u32, &self.strides, 0.5);
-        let training = !eval_mode && self.mode.is_training();
+        let training = force_both_heads || (!eval_mode && self.mode.is_training());
         let eval_o2o = !training && self.head_mode() == HeadMode::O2o;
 
         let mut box_parts = Vec::with_capacity(3);

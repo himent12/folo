@@ -291,6 +291,7 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [src/objective/loss_types.rs](src/objective/loss_types.rs) | `OmniLoss`, `OmniLossValues`, packed on-device `OmniLossTensors`, and `StepPerceptionReuse` |
 | [src/objective/mod.rs](src/objective/mod.rs) | `OmniObjective` (`Joint`, `VisionOnly`, `WorldSelfSupervised`) |
 | [src/train/config.rs](src/train/config.rs) | `OmniTrainConfig`, `OmniAdaptScope` (`Full` / `DynamicsAndBridgesOnly` / `BridgesAndHeadOnly` / `DynamicsNormAndBridges`), `OmniBestMetric`, `OmniEpochReport` (with `val_map50`), `OmniTrainSummary`, differential-LR optimizer/WSD builders, sustained-occlusion BPTT/memory guards, resume compatibility checks |
+| [src/train/diagnose.rs](src/train/diagnose.rs) | Single-pass tiny-object and assignment/pre-NMS diagnostics (`OmniDiagnoseConfig`, `OmniDiagnoseReport`, `diagnose_omni_world_split`, `diagnose_omni_vision_dataset`) over world or static vision datasets |
 | [src/train/pseudo_label.rs](src/train/pseudo_label.rs) | Detector pseudo-labeling pipeline (`PseudoLabelConfig`, `PseudoLabelTeacher::{Vision, Omni}`, `PseudoLabelReport`, `filter_temporal_boxes`, `pseudo_label_world_dataset`) generating `<split>_boxes.json` sidecars for `Joint` bootstrapping on unlabeled video |
 | [src/train/batch/mod.rs](src/train/batch/mod.rs) | Sequence/box batch unpacking and single/multi-step Self-Forcing (`PrevN3Cache`) |
 | [src/train/batch/bptt.rs](src/train/batch/bptt.rs) | Truncated BPTT microbatch unrolling and perception-reusing BPTT Self-Forcing |

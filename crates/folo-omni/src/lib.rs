@@ -94,11 +94,12 @@ pub use rl::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use train::{
     FrozenVisionTeacher, OcclusionHorizonScore, OcclusionPersistenceConfig, OcclusionPersistenceReport,
-    OmniAdaptScope, OmniBestMetric, OmniCheckpointParts, OmniEpochReport, OmniResumed, OmniStepBudgetOutcome,
-    OmniTrainConfig, OmniTrainSummary, OmniTrainer, PseudoLabelConfig, PseudoLabelReport, PseudoLabelTeacher,
-    TransferReport, VisionTeacherConfig, evaluate_occlusion_persistence, filter_temporal_boxes,
-    frame_box_iou, inspect_omni_checkpoint, pseudo_label_world_dataset, resume_omni_checkpoint,
-    save_omni_checkpoint, transfer_from_world_or_vision, vae_fingerprint,
+    OmniAdaptScope, OmniBestMetric, OmniCheckpointParts, OmniDiagnoseConfig, OmniDiagnoseReport,
+    OmniEpochReport, OmniResumed, OmniStepBudgetOutcome, OmniTrainConfig, OmniTrainSummary, OmniTrainer,
+    PseudoLabelConfig, PseudoLabelReport, PseudoLabelTeacher, TransferReport, VisionTeacherConfig,
+    diagnose_omni_vision_dataset, diagnose_omni_world_split, evaluate_occlusion_persistence,
+    filter_temporal_boxes, frame_box_iou, inspect_omni_checkpoint, pseudo_label_world_dataset,
+    resume_omni_checkpoint, save_omni_checkpoint, transfer_from_world_or_vision, vae_fingerprint,
 };
 pub use uncertainty::{
     CHI2_4DOF_95, CHI2_4DOF_99, CHI2_4DOF_999, CalibratedDetection, DEFAULT_EMA_ALPHA, ForecastBoxFilter,
