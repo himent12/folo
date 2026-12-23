@@ -19,7 +19,7 @@ import { FEATURE_WORLD_MODELS } from '../worldTypes';
 import { compute, REF_CPU, REF_STARTUP_S, referenceRates, referenceSpread, referenceVram } from '$lib/reference';
 import { MockBench } from './bench';
 import { COLAB_OFFERS, GCP_OFFERS, instanceAt, parseRemoteUrl, PROVIDERS, REMOTE_OFFER, RUNPOD_OFFERS, secretHint, seedConnection } from './cloud';
-import { image, imageIndex, indices, issues, specs, stats, synthEvaluation, toDataset, toModelEval, total, type MockDatasetSpec } from './datasets';
+import { image, imageIndex, indices, issues, specs, splitOffset, stats, synthEvaluation, toDataset, toModelEval, total, type MockDatasetSpec } from './datasets';
 import { mockAgents, MockLabeling } from './label';
 import { renderImage } from './render';
 import { hash, smoothNoise } from './rng';
@@ -344,7 +344,7 @@ export class MockServer {
             ? ['export_onnx_switches', 'queue_control', 'weights_onnx']
             : ['export_onnx_switches', 'export_dynamic_axes', 'queue_control', 'weights_onnx', 'throughput', 'run_estimate', 'benchmark', 'run_cli', 'threshold_calibration', FOLO2_FEATURE]),
           ...(this.scenario === 'no-wasm' ? [] : ['web_wasm']),
-          ...(this.labeling() ? [LABEL_FEATURE, 'label_job_expect'] : []),
+          ...(this.labeling() ? [LABEL_FEATURE, 'label_job_expect', 'label_provenance', 'label_video_splits'] : []),
           ...(this.benching() ? [BENCH_FEATURE, BENCH_GENERATED_FEATURE] : []),
           ...(this.worldOn() ? [FEATURE_WORLD_MODELS] : []),
           ...(this.rlOn() ? [RL_FEATURE] : []),
@@ -536,8 +536,21 @@ export class MockServer {
       if (images === 0) throw new ApiError(400, 'invalid_dataset', `dataset '${ds.name}' has no ${split} images`);
       const { evaluation } = this.#evalFor(m, ds, split);
       const globalConf = r3(m.metrics?.best_f1_conf ?? 0.35);
+      // Compute exact per-split class ground-truth counts and a deterministic split revision from the split's images.
+      const splitCounts = ds.classes.map(() => 0);
+      const start = splitOffset(ds, split);
+      let revHash = hash(`${ds.id}:${split}:${ds.classes.join(',')}:${images}`);
+      for (let i = start; i < start + images; i++) {
+        const im = image(ds, i);
+        revHash = Math.imul(revHash ^ hash(`${im.file}:${im.width}x${im.height}:${im.boxes.length}`), 0x01000193);
+        for (const b of im.boxes) {
+          if (b.class >= 0 && b.class < splitCounts.length) splitCounts[b.class]!++;
+          revHash = Math.imul(revHash ^ ((b.class << 24) ^ b.x1 ^ (b.y1 << 6) ^ (b.x2 << 12) ^ (b.y2 << 18)), 0x01000193);
+        }
+      }
+      const datasetRevision = `mock:${ds.id}:${split}:${(revHash >>> 0).toString(16).padStart(8, '0')}`;
       const evaluated = evaluation.per_class
-        .map((c) => ({ ...c, truths: Math.round((evaluation.confusion[c.class] ?? []).reduce((a, b) => a + b, 0)) }))
+        .map((c) => ({ ...c, truths: splitCounts[c.class] ?? 0 }))
         .filter((c) => c.truths > 0)
         .sort((a, b) => a.class - b.class);
       const perClassCal = evaluated.map((c) => {
@@ -554,7 +567,7 @@ export class MockServer {
       const gR = r4(mean(evaluated.map((c) => c.recall)));
       const gF1 = r4(mean(evaluated.map((c) => f1(c.precision, c.recall))));
       return {
-        model_id: m.id, dataset_id: ds.id, dataset_name: ds.name, split, imgsz: body.imgsz ?? m.imgsz, images,
+        model_id: m.id, dataset_id: ds.id, dataset_name: ds.name, dataset_revision: datasetRevision, split, imgsz: body.imgsz ?? m.imgsz, images,
         val: { map50: r4(mean(evaluated.map((c) => c.map50))), map50_95: r4(mean(evaluated.map((c) => c.map50_95))), precision: gP, recall: gR, best_f1_conf: globalConf, per_class: evaluation.per_class },
         timing: { total_s: r3(images * 0.012), per_image_ms: 12 },
         ...(this.scenario === 'no-throughput'

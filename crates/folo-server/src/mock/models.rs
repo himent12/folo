@@ -306,6 +306,7 @@ pub(super) fn val_extended(
         model_id: model.id,
         dataset_id: meta.id.clone(),
         dataset_name: Some(meta.name.clone()),
+        dataset_revision: Some(format!("mock:{}:{}:{}", meta.id, req.split.as_str(), images)),
         split: req.split,
         imgsz,
         images,

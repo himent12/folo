@@ -82,9 +82,69 @@ export function matchDetections(truths: readonly Box[], preds: readonly Box[]): 
   return { right, ious, matched: used.size };
 }
 
+export interface DecodedBmp24 { width: number; height: number; rgb: Uint8Array; }
+
+/** Decodes an uncompressed 24-bit BMP buffer (`image/bmp`) into interleaved RGB pixels, returning `null` for non-BMP bytes. */
+export function decodeBmp24(bytes: Uint8Array): DecodedBmp24 | null {
+  if (bytes.length < 54 || bytes[0] !== 0x42 || bytes[1] !== 0x4d) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const pixelOffset = view.getUint32(10, true);
+  const headerSize = view.getUint32(14, true);
+  const width = view.getInt32(18, true);
+  const heightSigned = view.getInt32(22, true);
+  const planes = view.getUint16(26, true);
+  const bpp = view.getUint16(28, true);
+  const compression = view.getUint32(30, true);
+  const height = Math.abs(heightSigned);
+  if (headerSize < 40 || width <= 0 || height <= 0 || planes !== 1 || bpp !== 24 || compression !== 0) return null;
+  const rowStride = Math.ceil((width * 3) / 4) * 4;
+  if (pixelOffset < 54 || bytes.length < pixelOffset + rowStride * height) return null;
+  const rgb = new Uint8Array(width * height * 3);
+  const topDown = heightSigned < 0;
+  for (let y = 0; y < height; y++) {
+    const srcY = topDown ? y : height - 1 - y;
+    const srcRow = pixelOffset + srcY * rowStride;
+    const dstRow = y * width * 3;
+    for (let x = 0; x < width; x++) {
+      const s = srcRow + x * 3;
+      const d = dstRow + x * 3;
+      rgb[d] = bytes[s + 2]!;
+      rgb[d + 1] = bytes[s + 1]!;
+      rgb[d + 2] = bytes[s]!;
+    }
+  }
+  return { width, height, rgb };
+}
+
 export async function imageSize(file: Blob): Promise<{ width: number; height: number }> {
-  try { const bmp = await createImageBitmap(file); const out = { width: bmp.width, height: bmp.height }; bmp.close(); return out; }
-  catch { throw new ApiError(400, 'bad_image', 'That file is not an image FOLO can decode.', 'Use a JPEG, PNG, BMP or WebP.'); }
+  try {
+    const bmp = await createImageBitmap(file);
+    const out = { width: bmp.width, height: bmp.height };
+    bmp.close();
+    return out;
+  } catch {
+    const parsed = decodeBmp24(new Uint8Array(await file.arrayBuffer()));
+    if (parsed) return { width: parsed.width, height: parsed.height };
+    throw new ApiError(400, 'bad_image', 'That file is not an image FOLO can decode.', 'Use a JPEG, PNG, BMP or WebP.');
+  }
+}
+
+/** Best-effort RGBA pixel decode for browser mock uploads (returns `null` when 2D canvas / bitmap decoding is unavailable). */
+export async function tryDecodeRgba(file: Blob): Promise<{ width: number; height: number; rgba: Uint8ClampedArray } | null> {
+  if (typeof createImageBitmap !== 'function') return null;
+  if (typeof OffscreenCanvas === 'undefined' && typeof document === 'undefined') return null;
+  try {
+    const bmp = await createImageBitmap(file);
+    try {
+      const { width, height } = bmp;
+      if (!(width > 0 && height > 0)) return null;
+      const { ctx } = makeCanvas(width, height);
+      ctx.drawImage(bmp, 0, 0);
+      return { width, height, rgba: ctx.getImageData(0, 0, width, height).data };
+    } finally { bmp.close(); }
+  } catch {
+    return null;
+  }
 }
 
 function clampBox<T extends Scored>(b: T, W: number, H: number): T {

@@ -1185,7 +1185,8 @@ exported more than once.
   video with moving subjects does not collapse while exact copies and re-encoded repeats stay blocked.
   `name` defaults to the job's. Each labeled image is read once, decoded and checked against its stored size (and
   its content SHA-256 recorded when it was added) before deduplication or registration: `400 invalid_dataset` when no
-  eligible (or reviewed) image exists, no `train` image survives split filters, any clip in `val_clips` or `test_clips` matches no eligible image,
+  eligible (or reviewed) image exists, `split_strategy: "temporal_blocks"` with `reviewed_only: true` is requested while
+  any reserved untouched `test` frame (`test_clips` or unlisted `split_hint: "test"`) remains unreviewed, no `train` image survives split filters, any clip in `val_clips` or `test_clips` matches no eligible image,
   or a source image changed on disk since it was added (dimensions or bytes differ), `422 image_decode_failed` when a
   source image is corrupt or truncated, `404 image_not_found` when a labeled image added from a folder is no longer
   on disk (the message counts them and names one; on any failure nothing is written or registered and `dataset_id`
@@ -1976,9 +1977,12 @@ mostly shown) for the others.
 ## Validation
 - `POST /api/val` body `{ "model_id", "dataset_id", "split": "val", "imgsz": null, "conf": 0.001, "iou": 0.7,
   "diagnostics"?: false, "worst"?: 10, "diag_conf"?: 0.25, "diag_tp_iou"?: 0.50, "diag_bg_iou"?: 0.10 }` →
-  `{ "model_id", "dataset_id", "dataset_name", "split", "imgsz", "images", "val": Epoch.val, "timing": { "total_s", "per_image_ms" }, "diagnostics"?: ValDiagnostics, "thresholds"?: ThresholdCalibration }`.
+  `{ "model_id", "dataset_id", "dataset_name", "dataset_revision"?, "split", "imgsz", "images", "val": Epoch.val, "timing": { "total_s", "per_image_ms" }, "diagnostics"?: ValDiagnostics, "thresholds"?: ThresholdCalibration }`.
   `split` is the requested one (no fallback); `dataset_name` is the dataset's name (`null`, or missing, from older
-  servers). `thresholds` (when the server advertises `threshold_calibration`) carries calibrated global and per-class F1
+  servers); `dataset_revision` is a deterministic SHA-256 digest of the exact decoded split pixels and ground-truth
+  boxes consumed by this evaluation (omitted if any image failed to decode, was substituted, or changed across reads
+  during evaluation, or on older servers, so sequential before/after comparisons verify identical evaluation inputs
+  without relying on a cached dataset index). `thresholds` (when the server advertises `threshold_calibration`) carries calibrated global and per-class F1
   confidence thresholds (`global`, `macro_f1`, `per_class`). To apply them on `POST /api/predict` when `per_class` is
   non-empty, set `conf` to `thresholds.global.best_conf` (fallback for classes absent from `per_class`), build
   `per_class_conf` mapping each entry's `class` to `best_conf`, and set `conf_inclusive: true` (when `per_class` is

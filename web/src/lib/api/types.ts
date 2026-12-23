@@ -107,7 +107,7 @@ export interface ValRequest { model_id: string; dataset_id: string; split?: Spli
 export interface ThresholdOperatingPoint { best_conf: number; best_f1: number; precision: number; recall: number; }
 export interface ClassThreshold { class: number; name?: string; best_conf: number; best_f1: number; precision: number; recall: number; truths: number; preds: number; }
 export interface ThresholdCalibration { global: ThresholdOperatingPoint; macro_f1: number; per_class: ClassThreshold[]; }
-export interface ValReport { model_id: string; dataset_id: string; dataset_name?: string | null; split: Split; imgsz: number; images: number; val: Epoch['val']; timing: { total_s: number; per_image_ms: number }; thresholds?: ThresholdCalibration; }
+export interface ValReport { model_id: string; dataset_id: string; dataset_name?: string | null; dataset_revision?: string | null; split: Split; imgsz: number; images: number; val: Epoch['val']; timing: { total_s: number; per_image_ms: number }; thresholds?: ThresholdCalibration; }
 
 // ---------- Throughput & estimates ----------
 export type ThroughputSource = 'measured' | 'reference';

@@ -1,17 +1,20 @@
 // Mock agent labeling (docs/API.md): agent catalog/validation, deterministic job simulation, and dataset export.
+import { dhashRgb, dhashRgba, formatDhash, lumaGrid64x36Rgb, lumaGrid64x36Rgba, parseDhash } from '../../video/dhash';
 import { AGENT_NAME, boxRevision, classChangeError, classesError, folderPath, folderPathError, INSTRUCTIONS_MAX, JOB_NAME_MAX, NOTE_MAX } from '../../label';
 import { ApiError, type LabelEventHandlers } from '../client';
 import type {
   Box, CreateLabelJob, LabelAgent, LabelAgentId, LabelDatasetRequest, LabelEffort, LabelImage, LabelImagePage,
-  LabelImagesAdded, LabelImagesQuery, LabelImageStatus, LabelJob, LabelOutcome, LabelUsage, LogLine, SkippedImage,
-  StartLabeling, UpdateLabelJob,
+  LabelImageProvenance, LabelImagesAdded, LabelImagesQuery, LabelImageStatus, LabelJob, LabelOutcome, LabelSplitSummary,
+  LabelUsage, LogLine, SkippedImage, StartLabeling, UpdateLabelJob, UploadImageMeta,
 } from '../types';
+import { matchChunkMeta } from '../upload';
 import { image, specs, total, type MockDatasetSpec } from './datasets';
+import { planMockLabelSplit } from './labelSplit';
 import { renderImage } from './render';
 import { hash, hashBytes } from './rng';
 import {
-  agentCallUsage, badBody, clamp, conflict, EventHub, HOUR, imageSize, inventBoxes, iso, MIN, mustFind, normPath,
-  pageSlice, plural, predictBoxes, round, shortId, sliceLogs, UrlCache,
+  agentCallUsage, badBody, clamp, conflict, decodeBmp24, EventHub, HOUR, imageSize, inventBoxes, iso, MIN, mustFind,
+  normPath, pageSlice, plural, predictBoxes, round, shortId, sliceLogs, tryDecodeRgba, UrlCache,
 } from './util';
 
 export const BATCH_MS = 1500;
@@ -73,7 +76,14 @@ export function mockAgents(codex: boolean): LabelAgent[] {
 }
 
 export type ImgSource = { spec: MockDatasetSpec; index: number } | { blob: Blob; key: string };
-type Img = LabelImage & { from: ImgSource; before: { status: LabelImageStatus; error: string | null } | null; failures: number };
+type Img = LabelImage & {
+  from: ImgSource;
+  before: { status: LabelImageStatus; error: string | null } | null;
+  failures: number;
+  contentKey: string;
+  dhash: bigint | null;
+  lumaGrid: Uint8Array | null;
+};
 type Run = {
   agent: LabelAgentId; model: string | null; effort: LabelEffort; fast: boolean; note: string;
   startedAt: number; finishedAt: number | null; ids: string[]; left: Set<string>;
@@ -82,7 +92,8 @@ type Run = {
 };
 type Job = {
   id: string; name: string; classes: string[]; instructions: string; createdAt: number;
-  images: Img[]; run: Run | null; usage: LabelUsage; datasetId: string | null; logs: LogLine[]; nextImage: number; runs: number;
+  images: Img[]; run: Run | null; usage: LabelUsage; datasetId: string | null; lastExport: LabelSplitSummary | null;
+  logs: LogLine[]; nextImage: number; runs: number;
 };
 
 const zeroUsage = (): LabelUsage => ({ calls: 0, input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, cost_usd: null });
@@ -90,8 +101,10 @@ function addUsage(a: LabelUsage, b: LabelUsage) {
   a.calls += b.calls; a.input_tokens += b.input_tokens; a.cached_input_tokens += b.cached_input_tokens; a.output_tokens += b.output_tokens;
   if (b.cost_usd !== null) a.cost_usd = round((a.cost_usd ?? 0) + b.cost_usd, 6);
 }
-const serializeImage = ({ id, file, width, height, status, boxes, source, error, reviewed }: Img): LabelImage =>
-  ({ id, file, width, height, status, boxes, source, error, reviewed: reviewed && status === 'labeled' });
+const serializeImage = ({ id, file, width, height, status, boxes, source, error, reviewed, provenance }: Img): LabelImage => ({
+  id, file, width, height, status, boxes, source, error, reviewed: reviewed && status === 'labeled',
+  ...(provenance !== undefined ? { provenance: provenance ? structuredClone(provenance) : null } : {}),
+});
 
 function serializeJob(j: Job): LabelJob {
   const counts = { images: j.images.length, pending: 0, labeled: 0, failed: 0, boxes: 0 };
@@ -112,6 +125,7 @@ function serializeJob(j: Job): LabelJob {
       error: r.error, ...(r.hint ? { hint: r.hint } : {}), usage: { ...r.usage },
     } : null,
     usage: { ...j.usage }, dataset_id: j.datasetId,
+    ...(j.lastExport ? { last_export: structuredClone(j.lastExport) } : {}),
   };
 }
 
@@ -181,12 +195,15 @@ export class MockLabeling {
   }
 
   #make(id: string, name: string, classes: string[], instructions: string, createdAt: number): Job {
-    const job: Job = { id, name, classes, instructions, createdAt, images: [], run: null, usage: zeroUsage(), datasetId: null, logs: [], nextImage: 1, runs: 0 };
+    const job: Job = { id, name, classes, instructions, createdAt, images: [], run: null, usage: zeroUsage(), datasetId: null, lastExport: null, logs: [], nextImage: 1, runs: 0 };
     this.#jobs.unshift(job);
     return job;
   }
-  #img = (job: Job, file: string, width: number, height: number, from: ImgSource): Img =>
-    ({ id: String(job.nextImage++), file, width, height, status: 'pending', boxes: [], source: null, error: null, reviewed: false, from, before: null, failures: 0 });
+  #img = (job: Job, file: string, width: number, height: number, from: ImgSource): Img => ({
+    id: String(job.nextImage++), file, width, height, status: 'pending', boxes: [], source: null, error: null, reviewed: false,
+    from, before: null, failures: 0, contentKey: 'blob' in from ? from.key : `spec:${from.spec.id}:${from.index}`,
+    dhash: null, lumaGrid: null,
+  });
   #job(id: string, now?: number): Job {
     const j = mustFind(this.#jobs, (x) => x.id === id, 'label_job_not_found', `No labeling job with id ${id}.`, 'List them with GET /api/label/jobs.');
     if (now !== undefined) this.advance(j, now);
@@ -204,7 +221,11 @@ export class MockLabeling {
     const j = this.#job(id, now);
     if (q.status && !['pending', 'labeling', 'labeled', 'failed'].includes(q.status))
       throw new ApiError(400, 'invalid_query', `unknown status \`${q.status}\`: pending, labeling, labeled or failed`);
-    const all = j.images.filter((i) => (!q.status || i.status === q.status) && (q.reviewed === undefined || Boolean(i.reviewed && i.status === 'labeled') === q.reviewed) && (!q.ids || q.ids.includes(i.id)));
+    const all = j.images.filter((i) =>
+      (!q.status || i.status === q.status)
+      && (q.reviewed === undefined || Boolean(i.reviewed && i.status === 'labeled') === q.reviewed)
+      && (!q.ids || q.ids.includes(i.id)),
+    );
     return { total: all.length, images: pageSlice(all, q.offset, q.limit, 1000).map(serializeImage) };
   }
 
@@ -266,8 +287,8 @@ export class MockLabeling {
     return mustFind(specs, (d) => normPath(d.path) === normPath(path), 'path_not_found', `No folder at ${path}.`, 'The demo server cannot read your disk: try one of its own folders, such as D:/data/shapes.');
   }
 
-  #pushImage(job: Job, file: string, width: number, height: number, from: ImgSource, added: Img[], skipped: SkippedImage[], skipFile = file) {
-    if (job.images.length >= MAX_IMAGES) return void skipped.push({ file: skipFile, reason: FULL });
+  #pushImage(job: Job, file: string, width: number, height: number, from: ImgSource, added: Img[], skipped: SkippedImage[], skipFile = file): Img | null {
+    if (job.images.length >= MAX_IMAGES) { skipped.push({ file: skipFile, reason: FULL }); return null; }
     const taken = new Set(job.images.map((i) => i.file.toLowerCase()));
     let name = file;
     if (taken.has(name.toLowerCase())) {
@@ -278,6 +299,18 @@ export class MockLabeling {
     const im = this.#img(job, name, width, height, from);
     job.images.push(im);
     added.push(im);
+    return im;
+  }
+
+  #clipBoxes(j: Job, width: number, height: number, boxes: readonly Box[]): Box[] {
+    if (boxes.length > 1000) throw badBody('field `boxes`: at most 1000');
+    return boxes.map((b) => {
+      if (!Number.isInteger(b.class) || b.class < 0 || b.class >= j.classes.length) throw badBody(`field \`boxes\`: class ${b.class} is not one of the job's ${j.classes.length} classes`);
+      if (![b.x1, b.y1, b.x2, b.y2].every(Number.isFinite)) throw badBody('field `boxes`: a coordinate is not a number');
+      const c = { class: b.class, x1: clamp(Math.min(b.x1, b.x2), 0, width), y1: clamp(Math.min(b.y1, b.y2), 0, height), x2: clamp(Math.max(b.x1, b.x2), 0, width), y2: clamp(Math.max(b.y1, b.y2), 0, height) };
+      if (c.x2 - c.x1 < 1 || c.y2 - c.y1 < 1) throw badBody('field `boxes`: a box has less than a pixel left inside the image');
+      return c;
+    });
   }
 
   #import(job: Job, spec: MockDatasetSpec): LabelImagesAdded {
@@ -292,16 +325,91 @@ export class MockLabeling {
 
   importPath = (id: string, path: string, now: number): LabelImagesAdded => this.#import(this.#job(id, now), this.#folder(path));
 
-  async upload(id: string, files: File[], now: number): Promise<LabelImagesAdded> {
-    const j = this.#job(id);
-    const [added, skipped]: [Img[], SkippedImage[]] = [[], []];
-    for (const f of files) {
+  async upload(id: string, files: File[], now: number, meta?: readonly UploadImageMeta[]): Promise<LabelImagesAdded> {
+    this.#job(id);
+    const matchedMeta = matchChunkMeta(files, meta, badBody);
+    const provUploadKey = (contentKey: string, p: LabelImageProvenance) =>
+      JSON.stringify([contentKey, p.clip?.trim() ?? '', p.split_hint ?? null, p.timestamp_ms ?? null]);
+
+    // Phase 1 (async): decode bytes, dimensions, and perceptual hashes without touching live job state.
+    interface DecodedUpload {
+      file: File;
+      size: { width: number; height: number };
+      key: string;
+      dhash: bigint | null;
+      lumaGrid: Uint8Array | null;
+      provenance: LabelImageProvenance | null;
+      rawBoxes: readonly Box[] | null;
+    }
+    const decodedItems: (DecodedUpload | { skipped: SkippedImage })[] = [];
+
+    for (let i = 0; i < files.length; i++) {
+      const f = files[i]!;
+      const itemMeta = matchedMeta[i];
       let size: { width: number; height: number };
-      try { size = await imageSize(f); } catch { skipped.push({ file: f.name, reason: 'not a readable image' }); continue; }
-      const key = `upload:${hashBytes(new Uint8Array(await f.arrayBuffer()))}`;
-      const same = j.images.find((i) => 'blob' in i.from && i.from.key === key);
-      if (same) skipped.push({ file: f.name, reason: `the job already has this image (${same.file})` });
-      else this.#pushImage(j, f.name, size.width, size.height, { blob: f, key }, added, skipped);
+      try { size = await imageSize(f); } catch { decodedItems.push({ skipped: { file: f.name, reason: 'not a readable image' } }); continue; }
+      const raw = new Uint8Array(await f.arrayBuffer());
+      const key = `upload:${hashBytes(raw)}`;
+      let dhash: bigint | null = null;
+      let lumaGrid: Uint8Array | null = null;
+      const bmp = decodeBmp24(raw);
+      if (bmp) {
+        dhash = dhashRgb(bmp.rgb, bmp.width, bmp.height);
+        lumaGrid = lumaGrid64x36Rgb(bmp.rgb, bmp.width, bmp.height);
+      } else {
+        const decoded = await tryDecodeRgba(f);
+        if (decoded) {
+          dhash = dhashRgba(decoded.rgba, decoded.width, decoded.height);
+          lumaGrid = lumaGrid64x36Rgba(decoded.rgba, decoded.width, decoded.height);
+        }
+      }
+      const incomingProv = itemMeta?.provenance ? structuredClone(itemMeta.provenance) : null;
+      if (incomingProv) {
+        // Server-computed dHash is authoritative whenever pixels decoded; never trust a spoofed client hash.
+        if (dhash !== null) incomingProv.dhash = formatDhash(dhash);
+        else if (incomingProv.dhash) dhash = parseDhash(incomingProv.dhash);
+      }
+      const rawBoxes = itemMeta?.boxes !== undefined && itemMeta?.boxes !== null ? itemMeta.boxes : null;
+      decodedItems.push({ file: f, size, key, dhash, lumaGrid, provenance: incomingProv, rawBoxes });
+    }
+
+    // Phase 2 (synchronous commit): re-read the live job, validate every box against live `j.classes`,
+    // deduplicate against live `j.images` + earlier items in this chunk, and commit atomically.
+    const j = this.#job(id);
+    const validatedBoxes: (Box[] | null)[] = decodedItems.map((entry) =>
+      'skipped' in entry || entry.rawBoxes === null ? null : this.#clipBoxes(j, entry.size.width, entry.size.height, entry.rawBoxes),
+    );
+    const existingKeys = new Map<string, string>();
+    const existingProvKeys = new Map<string, string>();
+    for (const im of j.images) {
+      if (!('blob' in im.from)) continue;
+      existingKeys.set(im.from.key, im.file);
+      if (im.provenance) existingProvKeys.set(provUploadKey(im.from.key, im.provenance), im.file);
+    }
+
+    const added: Img[] = [];
+    const skipped: SkippedImage[] = [];
+    for (let i = 0; i < decodedItems.length; i++) {
+      const entry = decodedItems[i]!;
+      if ('skipped' in entry) { skipped.push(entry.skipped); continue; }
+      const incomingProvKey = entry.provenance ? provUploadKey(entry.key, entry.provenance) : null;
+      const dupFile = incomingProvKey ? existingProvKeys.get(incomingProvKey) : existingKeys.get(entry.key);
+      if (dupFile !== undefined) {
+        skipped.push({ file: entry.file.name, reason: `the job already has this image (${dupFile})` });
+        continue;
+      }
+      const im = this.#pushImage(j, entry.file.name, entry.size.width, entry.size.height, { blob: entry.file, key: entry.key }, added, skipped);
+      if (!im) continue;
+      existingKeys.set(entry.key, im.file);
+      if (incomingProvKey) existingProvKeys.set(incomingProvKey, im.file);
+      im.dhash = entry.dhash;
+      im.lumaGrid = entry.lumaGrid;
+      const clipped = validatedBoxes[i]!;
+      if (entry.provenance) {
+        if (clipped !== null) entry.provenance.proposed_boxes = clipped.length;
+        im.provenance = entry.provenance;
+      }
+      if (clipped !== null) Object.assign(im, { boxes: clipped, status: 'labeled', source: 'model', error: null, reviewed: false });
     }
     this.advance(j, now);
     return this.#added(j, added, skipped);
@@ -331,14 +439,7 @@ export class MockLabeling {
     const j = this.#job(id, now);
     const im = this.#image(j, imageId);
     this.#expect(im, expect);
-    if (boxes.length > 1000) throw badBody('field `boxes`: at most 1000');
-    const clipped: Box[] = boxes.map((b) => {
-      if (!Number.isInteger(b.class) || b.class < 0 || b.class >= j.classes.length) throw badBody(`field \`boxes\`: class ${b.class} is not one of the job's ${j.classes.length} classes`);
-      if (![b.x1, b.y1, b.x2, b.y2].every(Number.isFinite)) throw badBody('field `boxes`: a coordinate is not a number');
-      const c = { class: b.class, x1: clamp(Math.min(b.x1, b.x2), 0, im.width), y1: clamp(Math.min(b.y1, b.y2), 0, im.height), x2: clamp(Math.max(b.x1, b.x2), 0, im.width), y2: clamp(Math.max(b.y1, b.y2), 0, im.height) };
-      if (c.x2 - c.x1 < 1 || c.y2 - c.y1 < 1) throw badBody('field `boxes`: a box has less than a pixel left inside the image');
-      return c;
-    });
+    const clipped = this.#clipBoxes(j, im.width, im.height, boxes);
     this.#claim(j, im);
     Object.assign(im, { boxes: clipped, status: 'labeled', source: 'manual', error: null, reviewed: true });
     const out = this.#emitImage(j, im);
@@ -478,28 +579,56 @@ export class MockLabeling {
     this.#emitJob(j);
   }
 
+  previewDataset(id: string, body: LabelDatasetRequest, now: number): LabelSplitSummary {
+    const j = this.#job(id, now);
+    return planMockLabelSplit(j.images, body).summary;
+  }
+
   dataset(id: string, body: LabelDatasetRequest, taken: readonly string[], now: number): MockDatasetSpec {
     const j = this.#job(id, now);
     if (this.#active(j)) throw this.#busy(j);
-    const frac = body.val_fraction ?? 0.2;
-    if (!(frac >= 0 && frac <= 0.5)) throw badBody('field `val_fraction`: between 0 and 0.5');
-    const labeled = j.images.filter((i) => i.status === 'labeled');
-    if (!labeled.length) throw new ApiError(400, 'invalid_dataset', `No image of ${j.name} is labeled yet.`, 'Label some images first.');
+    const planned = planMockLabelSplit(j.images, body);
+    const { summary } = planned;
+    if (planned.unreviewedReservedTest.length > 0) {
+      const sample = planned.unreviewedReservedTest.slice(0, 3).join(', ');
+      const extra = planned.unreviewedReservedTest.length > 3 ? ` (+${planned.unreviewedReservedTest.length - 3} more)` : '';
+      throw new ApiError(
+        400,
+        'invalid_dataset',
+        `labeling job '${id}' still has ${planned.unreviewedReservedTest.length} unreviewed reserved untouched test frame(s) (${sample}${extra})`,
+        'review or remove reserved test frames before exporting with reviewed_only so cross-split deduplication and guard gaps protect the test holdout',
+      );
+    }
+    if (planned.unmatchedTestClips.length > 0) {
+      throw new ApiError(400, 'invalid_dataset', `Requested untouched test clip(s) matched no eligible images: ${planned.unmatchedTestClips.join(', ')}.`, 'Fix test_clips or review images from those clips before exporting.');
+    }
+    if (planned.unmatchedValClips.length > 0) {
+      throw new ApiError(400, 'invalid_dataset', `Requested validation clip(s) matched no eligible images: ${planned.unmatchedValClips.join(', ')}.`, 'Fix val_clips or review images from those clips before exporting.');
+    }
+    const kept = [...planned.train, ...planned.val, ...planned.test];
+    if (summary.train_images === 0) {
+      if (summary.reviewed_only && summary.excluded_unreviewed > 0) {
+        throw new ApiError(400, 'invalid_dataset', `No reviewed images of ${j.name} are ready to export (${summary.excluded_unreviewed} unreviewed).`, 'Review labeled images before exporting with reviewed_only.');
+      }
+      throw new ApiError(400, 'invalid_dataset', `No image of ${j.name} is eligible for training yet.`, 'Label and review some images first.');
+    }
     const base = (body.name?.trim() || j.name).toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '') || 'labeled';
     let name = base;
     for (let k = 2; taken.includes(name); k++) name = `${base}-${k}`;
-    const val = Math.min(labeled.length - 1, Math.round(labeled.length * frac));
-    const first = labeled.find((i) => 'spec' in i.from)?.from;
+    const first = kept.find((i) => 'spec' in i.from)?.from;
     const look = first && 'spec' in first ? first.spec : specs[1]!;
-    const counts = j.classes.map((_, c) => labeled.reduce((a, i) => a + i.boxes.filter((b) => b.class === c).length, 0));
+    const counts = j.classes.map((_, c) => kept.reduce((a, i) => a + i.boxes.filter((b) => b.class === c).length, 0));
     const dsId = shortId('ds', name + now);
     j.datasetId = dsId;
-    this.#log(j, now, 'info', `dataset '${name}' made: ${labeled.length - val} train and ${val} val images`);
+    j.lastExport = summary;
+    this.#log(j, now, 'info', `dataset '${name}' made: ${summary.train_images} train, ${summary.val_images} val and ${summary.test_images} test images`);
     return {
       ...look, id: dsId, name, path: `D:/folo/datasets/${name}`, format: 'yolo', classes: [...j.classes],
       classWeights: counts.map((c) => Math.max(1, c)), classShape: j.classes.map((_, c) => look.classShape[c] ?? 'square'),
-      splits: { train: labeled.length - val, val, test: 0 }, meanBoxes: counts.reduce((a, b) => a + b, 0) / labeled.length,
-      emptyRate: labeled.filter((i) => !i.boxes.length).length / labeled.length, brokenLabels: 0, createdAgoS: (this.t0 - now) / 1000, seed: hash(j.id),
+      splits: { train: summary.train_images, val: summary.val_images, test: summary.test_images },
+      meanBoxes: Math.max(0, counts.reduce((a, b) => a + b, 0) / Math.max(1, kept.length)),
+      emptyRate: kept.filter((i) => !i.boxes.length).length / Math.max(1, kept.length),
+      brokenLabels: 0, createdAgoS: (this.t0 - now) / 1000, seed: hash(j.id),
     };
   }
 

@@ -26,6 +26,8 @@ api_structs! {
         pub dataset_id: String => "Dataset it was evaluated on.",
         #[serde(default)] pub dataset_name: Option<String> =>
             "That dataset's name. Additive: missing (older servers) reads as `null`.",
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub dataset_revision: Option<String> =>
+            "Revision digest of the exact split images and ground-truth labels evaluated (`null`/omitted if unverified or on older servers).",
         pub split: Split =>
             "Split (the requested one: `POST /api/val` never falls back, an empty split is `invalid_dataset`).",
         pub imgsz: u32 => "Input size used.",
