@@ -2,8 +2,9 @@
 //! (`adagn_act`) over dense NCHW `[B, C, H, W]`.
 //!
 //! Designed for inference paths (e.g. `FlowWorldModel`, `DiTWorldModel`, `FoloOmniModel`):
-//! - One 256-thread workgroup per `(batch, group)` with shared-memory tree reduction and zero subgroup
-//!   requirements (100% WebGPU/wasm32 portable).
+//! - One 256-thread workgroup per `(batch, group)` using 32-wide subgroup reductions on native GPUs
+//!   (matching `gn_fwd` bit-for-bit on register-cached layers) with a zero-subgroup shared-memory tree
+//!   fallback (100% WebGPU/wasm32 portable).
 //! - Six storage buffer bindings (`X`, `GAMMA`, `BETA`, `FILM_SCALE`, `FILM_SHIFT`, `Y`; fits within the
 //!   8-buffer WebGPU baseline) and zero intermediate stats buffer allocation or writes.
 //! - Register-cached single-read path when per-group units `<= 1024` (`M <= 4096` with `vec4`, `M <= 1024`
@@ -14,8 +15,13 @@ use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
 use crate::kernels::gemm::check_dtype;
-use crate::kernels::layer_norm::{check_eps, check_param_buf, check_storage_buf, check_u32_span};
-use crate::kernels::{check_buf, check_storage_slots, emit_binds, prod, scalar_io, vec_prelude_for};
+use crate::kernels::layer_norm::{
+    REDUCE_EXTRA_PORTABLE, REDUCE_EXTRA_SG, check_eps, check_param_buf, check_storage_buf, check_u32_span,
+};
+use crate::kernels::{
+    WGSL_CHAN_MERGE, check_buf, check_storage_slots, emit_binds, prod, scalar_io, use_subgroups,
+    vec_prelude_for, wg256_entry, wg256_reduce_sum_fn,
+};
 use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
 
 /// Max per-group units (`M / 4` when `VEC4`, else `M`) cached in per-thread registers (4 units × 256 threads).
@@ -88,10 +94,62 @@ use Access::{Read as R, ReadWrite as RW};
 pub(super) static ADAGN_ACT: KernelDef =
     KernelDef { name: "adagn_act", storage: &[R, R, R, R, R, RW], source: Source::Generated(gen_adagn_act) };
 
+fn gen_reduce_chan_max(sg: bool) -> &'static str {
+    if sg {
+        "fn reduce_chan_max(lid: u32, sgid: u32, lane: u32, st_in: vec3<f32>, am_in: f32) -> vec4<f32> {\n\
+         \x20   var st = st_in;\n\
+         \x20   for (var off = 16u; off > 0u; off >>= 1u) {\n\
+         \x20       let nb = subgroupShuffleDown(st.x, off);\n\
+         \x20       let mb = subgroupShuffleDown(st.y, off);\n\
+         \x20       let qb = subgroupShuffleDown(st.z, off);\n\
+         \x20       if (lane < off) { st = chan_merge(st.x, st.y, st.z, nb, mb, qb); }\n\
+         \x20   }\n\
+         \x20   let rm = subgroupMax(am_in);\n\
+         \x20   let sg = min(sgid, 7u);\n\
+         \x20   if (lane == 0u) { sh_a[sg] = st.x; sh_b[sg] = st.y; sh_c[sg] = st.z; sh_d[sg] = rm; }\n\
+         \x20   workgroupBarrier();\n\
+         \x20   if (lid == 0u) {\n\
+         \x20       var acc = vec3<f32>(sh_a[0], sh_b[0], sh_c[0]);\n\
+         \x20       var vm = sh_d[0];\n\
+         \x20       for (var i = 1u; i < 8u; i += 1u) {\n\
+         \x20           acc = chan_merge(acc.x, acc.y, acc.z, sh_a[i], sh_b[i], sh_c[i]);\n\
+         \x20           vm = max(vm, sh_d[i]);\n\
+         \x20       }\n\
+         \x20       sh_u4 = vec4<f32>(acc, vm);\n\
+         \x20   }\n\
+         \x20   return workgroupUniformLoad(&sh_u4);\n\
+         }\n"
+    } else {
+        "fn reduce_chan_max(lid: u32, sgid: u32, lane: u32, st: vec3<f32>, am: f32) -> vec4<f32> {\n\
+         \x20   sh_a[lid] = st.x; sh_b[lid] = st.y; sh_c[lid] = st.z; sh_d[lid] = am;\n\
+         \x20   workgroupBarrier();\n\
+         \x20   for (var step = 128u; step > 0u; step >>= 1u) {\n\
+         \x20       if (lid < step) {\n\
+         \x20           let mg = chan_merge(\n\
+         \x20               sh_a[lid], sh_b[lid], sh_c[lid],\n\
+         \x20               sh_a[lid + step], sh_b[lid + step], sh_c[lid + step],\n\
+         \x20           );\n\
+         \x20           sh_a[lid] = mg.x; sh_b[lid] = mg.y; sh_c[lid] = mg.z;\n\
+         \x20           sh_d[lid] = max(sh_d[lid], sh_d[lid + step]);\n\
+         \x20       }\n\
+         \x20       workgroupBarrier();\n\
+         \x20   }\n\
+         \x20   if (lid == 0u) { sh_u4 = vec4<f32>(sh_a[0], sh_b[0], sh_c[0], sh_d[0]); }\n\
+         \x20   return workgroupUniformLoad(&sh_u4);\n\
+         }\n"
+    }
+}
+
 fn gen_adagn_act(spec: &Spec) -> String {
-    let half = spec.is_f16();
+    let (half, sg) = (spec.is_f16(), spec.is_subgroups());
+    let n = if sg { 8 } else { 256 };
+    let extra = if sg { REDUCE_EXTRA_SG } else { REDUCE_EXTRA_PORTABLE };
     format!(
-        "{}{}{}{}{}{}{}",
+        "{}{}{}{}{}{}\
+         var<workgroup> sh_a: array<f32, {n}>;\nvar<workgroup> sh_b: array<f32, {n}>;\n\
+         var<workgroup> sh_c: array<f32, {n}>;\nvar<workgroup> sh_d: array<f32, {n}>;\n\
+         var<workgroup> sh_u: vec2<f32>;\nvar<workgroup> sh_u4: vec4<f32>;\n\
+         {}{}{WGSL_CHAN_MERGE}{}{}{}",
         vec_prelude_for(spec),
         scalar_io("PG", "PGL", None, half && spec.get_bool("G_F16")),
         scalar_io("PB", "PBL", None, half && spec.get_bool("B_F16")),
@@ -101,7 +159,11 @@ fn gen_adagn_act(spec: &Spec) -> String {
             &[("X", "E"), ("GAMMA", "PG"), ("BETA", "PB"), ("FILM_SCALE", "PFS"), ("FILM_SHIFT", "PFB")],
             &[("Y", "E")],
         ),
+        wg256_reduce_sum_fn("reduce_sum1", "sh_a", sg, true),
+        extra,
+        gen_reduce_chan_max(sg),
         include_str!("../../shaders/adagn_act.wgsl"),
+        wg256_entry("adagn_act_run", sg),
     )
 }
 
@@ -148,7 +210,8 @@ fn check_film_buf(
 /// `y = act((z * gamma[c] + beta[c]) * (1 + film_scale[b, c]) + film_shift[b, c])`
 ///
 /// Missing `gamma`/`beta`/`film_scale`/`film_shift` act as identities (`1`, `0`, `0`, `0`).
-/// Accumulates in `F32` for both `F32` and `F16` storage buffers with zero subgroup instructions.
+/// Accumulates in `F32` for both `F32` and `F16` storage buffers, using 32-wide subgroup reductions when
+/// supported (`use_subgroups(ctx)`) and a zero-subgroup shared-memory tree fallback otherwise.
 #[allow(clippy::too_many_arguments)]
 pub fn group_norm_film_act(
     ctx: &GpuContext,
@@ -217,7 +280,8 @@ pub fn group_norm_film_act(
         .bool("HAS_FS", film_scale.is_some())
         .bool("HAS_FB", film_shift.is_some())
         .u32("ACT", cfg.act.code())
-        .f16(cfg.dtype == DType::F16);
+        .f16(cfg.dtype == DType::F16)
+        .subgroups(use_subgroups(ctx));
     if gamma.is_some_and(|(_, dt)| dt == DType::F16) {
         spec = spec.bool("G_F16", true);
     }
@@ -297,15 +361,22 @@ mod tests {
                                         .bool("FS_F16", has_film)
                                         .bool("FB_F16", has_film);
                                 }
-                                let wgsl = crate::pipeline::render(&ADAGN_ACT, &spec);
+                                let wgsl_portable =
+                                    crate::pipeline::render(&ADAGN_ACT, &spec.clone().subgroups(false));
                                 assert!(
-                                    !wgsl.contains("subgroup"),
-                                    "adagn_act emitted subgroup token for {}:\n{wgsl}",
+                                    !wgsl_portable.contains("subgroup"),
+                                    "adagn_act emitted subgroup token for {}:\n{wgsl_portable}",
                                     spec.describe()
                                 );
                                 assert!(
-                                    wgsl.contains("workgroupUniformLoad"),
-                                    "adagn_act must use workgroupUniformLoad for Naga uniformity"
+                                    wgsl_portable.contains("workgroupUniformLoad"),
+                                    "adagn_act portable must use workgroupUniformLoad for Naga uniformity"
+                                );
+                                let wgsl_sg = crate::pipeline::render(&ADAGN_ACT, &spec.subgroups(true));
+                                assert!(
+                                    wgsl_sg.contains("subgroupAdd")
+                                        && wgsl_sg.contains("workgroupUniformLoad"),
+                                    "adagn_act subgroup variant must emit subgroupAdd + workgroupUniformLoad"
                                 );
                             }
                         }

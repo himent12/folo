@@ -1,18 +1,11 @@
 // Single-dispatch fused GroupNorm + optional AdaGN/FiLM + optional GELU/SiLU over dense NCHW `[B, C, H, W]`.
-// 100% WebGPU/wasm32 portable: 1 workgroup of 256 threads per `(batch, group)`, portable shared-memory tree
-// reduction, F32 statistics/accumulation, and native F32 or F16 storage.
-// `kernels/vision/adagn.rs` prepends `vec_prelude_for`, parameter `scalar_io` helpers, and storage bindings.
+// 1 workgroup of 256 threads per `(batch, group)`, F32 statistics/accumulation, and native F32 or F16 storage.
+// `kernels/vision/adagn.rs` prepends `vec_prelude_for`, parameter `scalar_io` helpers, storage bindings,
+// workgroup reduction helpers (32-wide warp or portable shared-memory tree), and `main`.
 // Spec constants: VEC4, HW_VEC4, CACHE, HAS_GAMMA, HAS_BETA, HAS_FS, HAS_FB, ACT (0=None, 1=Gelu, 2=Silu),
 //                 G_F16, B_F16, FS_F16, FB_F16.
 // Params: 0 = ng, 1 = units, 2 = cpg, 3 = hw_or_hwu, 4 = num_groups, 5 = inv_m (f32), 6 = eps (f32),
 //         7 = sqrt(eps) (f32), 8 = step_c, 9 = step_s, 10 = fs_off, 11 = fs_stride, 12 = fb_off, 13 = fb_stride.
-
-var<workgroup> sh_n: array<f32, 256>;
-var<workgroup> sh_m: array<f32, 256>;
-var<workgroup> sh_q: array<f32, 256>;
-var<workgroup> sh_a: array<f32, 256>;
-var<workgroup> sh_u2: vec2<f32>;
-var<workgroup> sh_u4: vec4<f32>;
 
 fn adagn_is_fin1(x: f32) -> bool { return (bitcast<u32>(x) & 0x7fffffffu) < 0x7f800000u; }
 
@@ -56,9 +49,11 @@ fn adagn_act(x: vec4<f32>) -> vec4<f32> {
         let sat = select(vec4<f32>(0.0), x, x >= vec4<f32>(0.0));
         return select(select(raw, sat, abs(x) >= vec4<f32>(10.0)), x, adagn_isnan4(x));
     }
+    // Compute `(x * e) * r` for x < 0 so background Vulkan shader reassociation cannot swap
+    // `x * (e * r)` into `(x * e) * r` mid-process and perturb outputs by 1 ULP.
     let e = exp(-abs(x));
     let r = vec4<f32>(1.0) / (vec4<f32>(1.0) + e);
-    return x * select(e * r, r, x >= vec4<f32>(0.0));
+    return select(x * e, x, x >= vec4<f32>(0.0)) * r;
 }
 
 fn adagn_load_c(c: u32, fs_base: u32, fb_base: u32) -> vec4<f32> {
@@ -123,41 +118,6 @@ fn adagn_apply_unit(xh: vec4<f32>, g_base_c: u32, fs_base: u32, fb_base: u32, un
         );
     }
     return OUT(adagn_act(v));
-}
-
-fn reduce_sum_max(lid: u32, s: f32, mx: f32) -> vec2<f32> {
-    sh_m[lid] = s;
-    sh_q[lid] = mx;
-    workgroupBarrier();
-    for (var step = 128u; step > 0u; step >>= 1u) {
-        if (lid < step) {
-            sh_m[lid] += sh_m[lid + step];
-            sh_q[lid] = max(sh_q[lid], sh_q[lid + step]);
-        }
-        workgroupBarrier();
-    }
-    if (lid == 0u) { sh_u2 = vec2<f32>(sh_m[0], sh_q[0]); }
-    return workgroupUniformLoad(&sh_u2);
-}
-
-fn reduce_sum1(lid: u32, s: f32) -> f32 {
-    sh_m[lid] = s;
-    workgroupBarrier();
-    for (var step = 128u; step > 0u; step >>= 1u) {
-        if (lid < step) { sh_m[lid] += sh_m[lid + step]; }
-        workgroupBarrier();
-    }
-    if (lid == 0u) { sh_u2 = vec2<f32>(sh_m[0], 0.0); }
-    return workgroupUniformLoad(&sh_u2).x;
-}
-
-fn chan_merge(na: f32, ma: f32, qa: f32, nb: f32, mb: f32, qb: f32) -> vec3<f32> {
-    if (na == 0.0) { return vec3<f32>(nb, mb, qb); }
-    if (nb <= 0.0) { return vec3<f32>(na, ma, qa); }
-    let n = na + nb;
-    let d = mb - ma;
-    let delta = d * (nb / n);
-    return vec3<f32>(n, ma + delta, qa + qb + d * (delta * na));
 }
 
 fn stats_finish_shifted(k: f32, a4: vec4<f32>, s1: vec4<f32>, s2: vec4<f32>) -> vec3<f32> {
@@ -237,35 +197,7 @@ fn stats_slice_scaled(base: u32, units: u32, lid: u32, valid: bool, shift_s: i32
     return stats_finish_shifted(f32(k), a4, s1, s2);
 }
 
-fn reduce_chan_max(lid: u32, st: vec3<f32>, am: f32) -> vec4<f32> {
-    sh_n[lid] = st.x;
-    sh_m[lid] = st.y;
-    sh_q[lid] = st.z;
-    sh_a[lid] = am;
-    workgroupBarrier();
-    for (var step = 128u; step > 0u; step >>= 1u) {
-        if (lid < step) {
-            let mg = chan_merge(
-                sh_n[lid], sh_m[lid], sh_q[lid],
-                sh_n[lid + step], sh_m[lid + step], sh_q[lid + step],
-            );
-            sh_n[lid] = mg.x;
-            sh_m[lid] = mg.y;
-            sh_q[lid] = mg.z;
-            sh_a[lid] = max(sh_a[lid], sh_a[lid + step]);
-        }
-        workgroupBarrier();
-    }
-    if (lid == 0u) { sh_u4 = vec4<f32>(sh_n[0], sh_m[0], sh_q[0], sh_a[0]); }
-    return workgroupUniformLoad(&sh_u4);
-}
-
-@compute @workgroup_size(256)
-fn main(
-    @builtin(workgroup_id) wid: vec3<u32>,
-    @builtin(num_workgroups) nwg: vec3<u32>,
-    @builtin(local_invocation_index) lid: u32,
-) {
+fn adagn_act_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {
     let row = wid.y * nwg.x + wid.x;
     let ng = pu(0u);
     let units = pu(1u);
@@ -301,7 +233,7 @@ fn main(
         if (h1) { s += adagn_lane_sum(v1); am = max(am, adagn_lane_amax_or_inf(v1)); }
         if (h2) { s += adagn_lane_sum(v2); am = max(am, adagn_lane_amax_or_inf(v2)); }
         if (h3) { s += adagn_lane_sum(v3); am = max(am, adagn_lane_amax_or_inf(v3)); }
-        let sm = reduce_sum_max(lid, s, am);
+        let sm = reduce_sum_max(lid, sgid, lane, s, am);
         var mean = sm.x * inv_m;
         if (!adagn_is_fin1(sm.x) && sm.y > 0.0 && adagn_is_fin1(sm.y)) {
             var ss = 0.0;
@@ -309,7 +241,7 @@ fn main(
             if (h1) { ss += adagn_lane_sum(ldexp(v1, vec4<i32>(-32))); }
             if (h2) { ss += adagn_lane_sum(ldexp(v2, vec4<i32>(-32))); }
             if (h3) { ss += adagn_lane_sum(ldexp(v3, vec4<i32>(-32))); }
-            mean = ldexp(reduce_sum1(lid, ss) * inv_m, 32i);
+            mean = ldexp(reduce_sum1(lid, sgid, lane, ss) * inv_m, 32i);
         }
         let mv = vec4<f32>(mean);
         var sq = 0.0; var dam = 0.0;
@@ -317,7 +249,7 @@ fn main(
         if (h1) { let d1 = v1 - mv; sq += adagn_lane_sum(d1 * d1); dam = max(dam, adagn_lane_amax_or_inf(d1)); }
         if (h2) { let d2 = v2 - mv; sq += adagn_lane_sum(d2 * d2); dam = max(dam, adagn_lane_amax_or_inf(d2)); }
         if (h3) { let d3 = v3 - mv; sq += adagn_lane_sum(d3 * d3); dam = max(dam, adagn_lane_amax_or_inf(d3)); }
-        let sq_m = reduce_sum_max(lid, sq, dam);
+        let sq_m = reduce_sum_max(lid, sgid, lane, sq, dam);
         let ms = sq_m.x * inv_m;
         let finite_scale = select(sm.y, sq_m.y, adagn_is_fin1(sq_m.y));
         let need_scale = adagn_is_fin1(sm.y)
@@ -339,7 +271,7 @@ fn main(
             if (h2) { let u = (ldexp(v2, sv) - ms_s) * inv_adj; usq += adagn_lane_sum(u * u); }
             if (h3) { let u = (ldexp(v3, sv) - ms_s) * inv_adj; usq += adagn_lane_sum(u * u); }
             let es = ldexp(eps_sqrt, shift_s) * inv_adj;
-            let var_u = reduce_sum1(lid, usq) * inv_m + es * es;
+            let var_u = reduce_sum1(lid, sgid, lane, usq) * inv_m + es * es;
             inv_rms_s = select(inverseSqrt(var_u), 0.0, var_u == 0.0 && eps > 0.0);
         }
         if (!valid) { return; }
@@ -361,7 +293,7 @@ fn main(
 
     // Streaming single-read anchor-shifted moments + Chan tree merge (2 global reads + 1 global write total).
     let raw = stats_slice(base, units, lid, valid);
-    let tot = reduce_chan_max(lid, raw.xyz, raw.w);
+    let tot = reduce_chan_max(lid, sgid, lane, raw.xyz, raw.w);
     var mean_sh = tot.y;
     var m2_sh = tot.z;
     let wg_am = tot.w;
@@ -377,7 +309,7 @@ fn main(
     }
     if (shift_s != 0i) {
         let sc_slice = stats_slice_scaled(base, units, lid, valid, shift_s);
-        let sc_tot = reduce_chan_max(lid, sc_slice, wg_am);
+        let sc_tot = reduce_chan_max(lid, sgid, lane, sc_slice, wg_am);
         mean_sh = sc_tot.y;
         m2_sh = sc_tot.z;
     }

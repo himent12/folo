@@ -23,6 +23,14 @@ pub struct SwigluView<'a> {
     pub row_stride: usize,
 }
 
+const SILU_HELPER: &str = "
+fn swiglu_silu4(x: vec4<f32>) -> vec4<f32> {
+    let e = exp(-abs(x));
+    let r = vec4<f32>(1.0) / (vec4<f32>(1.0) + e);
+    return select(x * e, x, x >= vec4<f32>(0.0)) * r;
+}
+";
+
 const SIGM_HELPER: &str = "
 fn swiglu_sigm4(x: vec4<f32>) -> vec4<f32> {
     let e = exp(-abs(x));
@@ -61,12 +69,12 @@ fn views_load_wgsl(strided: bool) -> &'static str {
 
 fn gen_swiglu_fwd(spec: &Spec) -> String {
     format!(
-        "{}{SIGM_HELPER}\
+        "{}{SILU_HELPER}\
          @group(0) @binding(1) var<storage, read> GATE: array<E>;\n\
          @group(0) @binding(2) var<storage, read> UP: array<E>;\n\
          @group(0) @binding(3) var<storage, read_write> Y: array<E>;\n\
          {WGSL_MAIN_1D}{}\
-         Y[i] = OUT((g * swiglu_sigm4(g)) * u);\n}}\n",
+         Y[i] = OUT(swiglu_silu4(g) * u);\n}}\n",
         vec_prelude_for(spec),
         views_load_wgsl(spec.get_bool("STRIDED")),
     )
@@ -96,11 +104,11 @@ fn gen_swiglu_bwd(spec: &Spec) -> String {
 
 fn gen_swiglu_split_fwd(spec: &Spec) -> String {
     format!(
-        "{}{SIGM_HELPER}\
+        "{}{SILU_HELPER}\
          @group(0) @binding(1) var<storage, read> X: array<E>;\n\
          @group(0) @binding(2) var<storage, read_write> Y: array<E>;\n\
          {WGSL_MAIN_1D}{SPLIT_LOAD}\
-         Y[i] = OUT((g * swiglu_sigm4(g)) * u);\n}}\n",
+         Y[i] = OUT(swiglu_silu4(g) * u);\n}}\n",
         vec_prelude_for(spec),
     )
 }

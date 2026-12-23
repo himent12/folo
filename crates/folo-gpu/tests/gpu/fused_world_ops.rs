@@ -867,3 +867,70 @@ fn qk_rmsnorm_rope2d_edges_plan_and_guards() {
     );
     assert_registered(&ctx, "qk_rmsnorm_rope2d edges");
 }
+
+#[test]
+fn adagn_act_matches_group_norm_bit_exact_and_silu_is_replay_invariant() {
+    let _lock = TEST_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    let Some((dev, ctx)) = private_dev() else { return };
+    if ctx.caps().max_storage_buffers < 7 {
+        return;
+    }
+    let dtypes: Vec<DType> =
+        if ctx.caps().shader_f16 { vec![DType::F32, DType::F16] } else { vec![DType::F32] };
+    // Register-cached shapes covering HW_VEC4, cross-channel VEC4, and odd scalar paths.
+    let shapes: &[([usize; 4], usize)] = &[([2, 32, 8, 8], 8), ([1, 16, 1, 3], 4), ([2, 12, 5, 7], 4)];
+    for (si, &([b, c, h, w], groups)) in shapes.iter().enumerate() {
+        let x_src = bounded_f32(&[b, c, h, w], 700 + si as u64);
+        let g_src = Tensor::randn([c], 1.0, 0.15, &mut Rng::seed(720 + si as u64));
+        let b_src = Tensor::randn([c], 0.0, 0.15, &mut Rng::seed(740 + si as u64));
+        let fs_src = Tensor::randn([b, c], 0.0, 0.15, &mut Rng::seed(760 + si as u64));
+        let fb_src = Tensor::randn([b, c], 0.0, 0.15, &mut Rng::seed(780 + si as u64));
+        for &dt in &dtypes {
+            let x = to_dev(&x_src, dev, dt);
+            let g = to_dev(&g_src, dev, dt);
+            let bt = to_dev(&b_src, dev, dt);
+            let fs = to_dev(&fs_src, dev, dt);
+            let fb = to_dev(&fb_src, dev, dt);
+            for &has_film in &[false, true] {
+                for act in [NormAct::None, NormAct::Gelu, NormAct::Silu] {
+                    let (f_opt, b_opt) = (has_film.then_some(&fs), has_film.then_some(&fb));
+                    let y_adagn = with_no_grad(|| {
+                        group_norm_film_act(&x, groups, Some(&g), Some(&bt), f_opt, b_opt, 1e-5, act).unwrap()
+                    });
+                    let y_gn = with_no_grad(|| {
+                        x.group_norm_film_act(groups, Some(&g), Some(&bt), f_opt, b_opt, 1e-5, act).unwrap()
+                    });
+                    let a_bits: Vec<u32> = f32s(&y_adagn).into_iter().map(f32::to_bits).collect();
+                    let b_bits: Vec<u32> = f32s(&y_gn).into_iter().map(f32::to_bits).collect();
+                    assert_eq!(
+                        a_bits, b_bits,
+                        "adagn_act vs gn_fwd bit mismatch on [{b},{c},{h},{w}] g={groups} film={has_film} {act:?} {dt:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    // Repeated SiLU dispatches across the ~500-dispatch driver Tier-2 recompile threshold must stay
+    // bit-identical (guarding against `x * (e * r)` -> `(x * e) * r` mid-process reassociation).
+    let x_rep = to_dev(&randn(&[1, 32, 16, 16], 801), dev, DType::F32);
+    let g_rep = to_dev(&Tensor::randn([32], 1.0, 0.15, &mut Rng::seed(802)), dev, DType::F32);
+    let b_rep = to_dev(&Tensor::randn([32], 0.0, 0.15, &mut Rng::seed(803)), dev, DType::F32);
+    let run_silu = || {
+        with_no_grad(|| {
+            group_norm_film_act(&x_rep, 8, Some(&g_rep), Some(&b_rep), None, None, 1e-5, NormAct::Silu)
+                .unwrap()
+        })
+    };
+    let ref_bits: Vec<u32> = f32s(&run_silu()).into_iter().map(f32::to_bits).collect();
+    for iter in 1..=800usize {
+        let y = run_silu();
+        if matches!(iter, 1 | 100 | 300 | 550 | 800) {
+            let cur_bits: Vec<u32> = f32s(&y).into_iter().map(f32::to_bits).collect();
+            assert_eq!(
+                cur_bits, ref_bits,
+                "adagn_act SiLU output drifted by >=1 ULP at dispatch iter {iter}"
+            );
+        }
+    }
+}

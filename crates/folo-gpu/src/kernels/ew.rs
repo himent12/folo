@@ -198,7 +198,10 @@ fn push_ew_op(s: &mut String, kind: u32, op: u32, vec: bool) {
             9 => (0, "return cos(x);"),
             10 => (H_ISNAN | H_TANH, "return tanhv(x);"),
             11 => (H_SIGM, "return sigm(x);"),
-            12 => (H_SIGM, "return x * sigm(x);"),
+            12 => (
+                0,
+                "let e = exp(-abs(x)); let r = V(1.0) / (V(1.0) + e); return select(x * e, x, x >= V(0.0)) * r;",
+            ),
             13 => (H_ISNAN | H_MAXN, "return maxn(x, V(0.0));"),
             14 => (0, "return select(V(a) * x, x, x > V(0.0));"),
             15 => (0, "return x * clamp(x + V(3.0), V(0.0), V(6.0)) * V(1.0 / 6.0);"),
@@ -576,9 +579,11 @@ mod tests {
             assert!(!add_src.contains(dead), "add shader unexpectedly contains {dead}");
         }
 
+        let sigm_src = gen_ew(&Spec::new().u32("KIND", 1).u32("OP", 11).u32("RANK", 0).bool("VEC4", true));
+        assert!(sigm_src.contains("fn sigm(") && sigm_src.contains("fn un("));
         let silu_src = gen_ew(&Spec::new().u32("KIND", 1).u32("OP", 12).u32("RANK", 0).bool("VEC4", true));
-        assert!(silu_src.contains("fn sigm(") && silu_src.contains("fn un("));
-        for dead in ["fn unb(", "fn bin(", "fn pow1(", "fn tanhv(", "fn isnanv("] {
+        assert!(silu_src.contains("fn un(") && silu_src.contains("select(x * e, x, x >= V(0.0)) * r"));
+        for dead in ["fn unb(", "fn bin(", "fn pow1(", "fn tanhv(", "fn isnanv(", "fn sigm("] {
             assert!(!silu_src.contains(dead), "silu shader unexpectedly contains {dead}");
         }
 

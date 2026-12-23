@@ -17,21 +17,23 @@ use crate::eval::{ThresholdCalibration, validate_per_class_conf};
 #[cfg(test)]
 use crate::fusion::BoxFusion;
 use crate::metrics::{EvalConfig, EvalReport, Evaluator, Truth};
-use crate::model::v2::{DEFAULT_IOU_FUSION_ALPHA, FoloV2Model, fuse_cls_iou_scores, fuse_decoded_iou_ca};
+use crate::model::v2::{DEFAULT_IOU_FUSION_ALPHA, FoloV2Model, fuse_decoded_iou_ca};
 use crate::model::{Detector, DetectorOutput, DflAux, DflAuxOutputs, FoloModel, HeadMode};
-use crate::nms::{Detection, DflInputs, NmsConfig};
+use crate::nms::{Detection, NmsConfig};
 
 use crate::tta::paired::{ViewPair, ViewSet};
 use paired::Predicted;
 
 mod paired;
+mod post;
 mod rect;
 mod views;
 
+#[cfg(test)]
+use post::MIN_PAIRS;
+use post::{Decoded, Outputs, PairsOverflow, Post, pair_capacity, pairs_apply};
 use views::Views;
 pub use views::{CanvasCounts, validate_auto_size_detector};
-
-const MIN_PAIRS: usize = 16 * 1024;
 
 /// Validation settings. [`ValConfig::new`] gives MODEL.md §8.7's.
 #[derive(Clone, Debug, PartialEq)]
@@ -517,8 +519,14 @@ fn validate_views(
                             cfg.nms.candidate_conf(),
                             cap,
                         )?;
-                        let boxes = decoded.narrow(1, 0, 4)?;
-                        Outputs::Pairs { pairs, boxes, decoded, cap, anchors: a }
+                        let boxes = decoded.narrow(1, 0, 4)?.contiguous()?;
+                        drop(decoded);
+                        let overflow = PairsOverflow::DeviceIou {
+                            decoded: decoded_ba,
+                            iou_raw: iou_raw.to_dtype(DType::F32)?,
+                            iou_alpha: cfg.iou_alpha,
+                        };
+                        Outputs::Pairs { pairs, boxes, overflow, cap, anchors: a }
                     } else {
                         Outputs::DeviceIou {
                             decoded: decoded_ba,
@@ -540,7 +548,7 @@ fn validate_views(
                 let pairs =
                     folo_gpu::detect::multi_label_candidates(&decoded, cfg.nms.candidate_conf(), cap)?;
                 let boxes = decoded.narrow(1, 0, 4)?;
-                Outputs::Pairs { pairs, boxes, decoded, cap, anchors: a }
+                Outputs::Pairs { pairs, boxes, overflow: PairsOverflow::Decoded(decoded), cap, anchors: a }
             } else {
                 Outputs::Device(output.decoded_on_device()?, a)
             };
@@ -642,301 +650,8 @@ fn check_config_inner(model: &ValModel<'_>, classes: usize, cfg: &ValConfig) -> 
     Ok(())
 }
 
-struct Decoded {
-    images: Outputs,
-    edge_pixels: Option<([usize; 2], Vec<u8>)>,
-    aux: DflAuxOutputs,
-    nc: usize,
-    mode: HeadMode,
-    truths: Vec<Vec<Truth>>,
-    meta: Vec<folo_data::ImageMeta>,
-}
-
-enum Outputs {
-    Host(Vec<(Vec<Xyxy>, Vec<f32>)>),
-    Device(Tensor, usize),
-    DeviceIou { decoded: Tensor, iou_raw: Tensor, anchors: usize },
-    Pairs { pairs: Tensor, boxes: Tensor, decoded: Tensor, cap: usize, anchors: usize },
-}
-
 pub(crate) fn unmap_box(meta: &folo_data::ImageMeta, b: &Xyxy) -> Xyxy {
     Xyxy::from_array(meta.unmap_xyxy(b.to_array()))
-}
-
-fn pairs_apply(nms: &NmsConfig) -> bool {
-    nms.multi_label && nms.candidate_conf() >= f32::MIN_POSITIVE
-}
-
-fn pair_capacity(most: usize, a: usize, nc: usize) -> Option<usize> {
-    let half = (4 + nc).saturating_mul(a) / 2;
-    let (want, limit) = (most + most / 4, half.saturating_sub(1) / 3);
-    if want.saturating_mul(3) > half || limit == 0 {
-        return None;
-    }
-    Some(want.max(MIN_PAIRS).next_multiple_of(1024).min(limit))
-}
-
-/// Download `primary` tensors alongside any device DFL stats in `aux` in one GPU round-trip when possible.
-fn download_with_aux(primary: &[&Tensor], aux: DflAuxOutputs) -> Result<(Vec<Tensor>, DflAux)> {
-    let dev = primary[0].device();
-    if let Some(ctx) = folo_gpu::context_for(dev)
-        && primary.iter().all(|t| t.device() == dev)
-    {
-        let stats_t = aux.device_stats_tensor().filter(|s| s.device() == dev);
-        let mut dl: Vec<&Tensor> = primary.to_vec();
-        if let Some(s) = stats_t {
-            dl.push(s);
-        }
-        let mut host = folo_gpu::download_many(&ctx, &dl)?;
-        let stats_raw = stats_t.map(|_| host.pop().expect("aux stats").to_vec::<f32>()).transpose()?;
-        return Ok((host, aux.finish_with_stats(stats_raw)?));
-    }
-    let aux = aux.download()?;
-    let host = primary
-        .iter()
-        .map(|t| {
-            if t.device().is_cpu() {
-                Ok((*t).clone())
-            } else {
-                Tensor::from_storage(folo_core::Storage::Cpu(t.to_cpu_storage()?), t.shape().clone())
-            }
-        })
-        .collect::<folo_core::Result<_>>()?;
-    Ok((host, aux))
-}
-
-struct Post<'a> {
-    ev: Evaluator,
-    edge_recycler: Option<folo_data::BatchRecycler>,
-    samples: Vec<ValSample>,
-    kept: Vec<(usize, Vec<Detection>)>,
-    index: usize,
-    most: &'a AtomicUsize,
-    from_pairs: usize,
-    views: Option<(ViewSet, &'a NmsConfig)>,
-    waiting: Vec<Predicted>,
-    selected: Vec<Option<usize>>,
-    used: [usize; 3],
-}
-
-impl<'a> Post<'a> {
-    fn new(ev: Evaluator, most: &'a AtomicUsize) -> Self {
-        Post {
-            ev,
-            edge_recycler: None,
-            samples: Vec::new(),
-            kept: Vec::new(),
-            index: 0,
-            most,
-            from_pairs: 0,
-            views: None,
-            waiting: Vec::new(),
-            selected: Vec::new(),
-            used: [0; 3],
-        }
-    }
-
-    fn add(&mut self, d: Decoded, ds: &dyn Dataset, cfg: &ValConfig) -> Result<()> {
-        let Decoded { images, edge_pixels, aux, nc, mode, truths, meta } = d;
-        let run_images = |imgs: Vec<(Vec<Xyxy>, Vec<f32>)>, aux: &DflAux| -> Vec<Vec<Detection>> {
-            imgs.into_par_iter()
-                .enumerate()
-                .map(|(i, (b, s))| {
-                    crate::nms::postprocess_with_inputs(&b, &s, aux.inputs(i), nc, &cfg.nms, mode)
-                })
-                .collect()
-        };
-        let mut dets: Vec<Vec<Detection>> = match images {
-            Outputs::Host(images) => run_images(images, &aux.download()?),
-            Outputs::Device(t, a) => {
-                let (host, aux) = download_with_aux(&[&t], aux)?;
-                host[0].with_f32_slice(|all| {
-                    if mode == HeadMode::O2m {
-                        all.par_chunks_exact(a * (4 + nc))
-                            .enumerate()
-                            .map(|(i, rows)| {
-                                crate::nms::non_max_suppression_rows_with_inputs(
-                                    rows,
-                                    aux.inputs(i),
-                                    nc,
-                                    &cfg.nms,
-                                )
-                            })
-                            .collect()
-                    } else {
-                        run_images(crate::model::HeadOutput::split_decoded(all, a, nc), &aux)
-                    }
-                })?
-            }
-            Outputs::DeviceIou { decoded, iou_raw, anchors: a } => {
-                let (host, aux) = download_with_aux(&[&decoded, &iou_raw], aux)?;
-                host[0].with_f32_slice(|all| {
-                    host[1].with_f32_slice(|iou_vals| {
-                        let mut images = crate::model::HeadOutput::split_decoded(all, a, nc);
-                        images.par_iter_mut().zip(iou_vals.par_chunks_exact(a)).for_each(
-                            |((_, scores), iou_img)| {
-                                fuse_cls_iou_scores(scores, iou_img, nc, cfg.iou_alpha);
-                            },
-                        );
-                        run_images(images, &aux)
-                    })
-                })??
-            }
-            Outputs::Pairs { pairs, boxes, decoded, cap, anchors: a } => {
-                let (host, aux) = download_with_aux(&[&pairs, &boxes], aux)?;
-                let words = host[0].to_vec::<u32>()?;
-                host[1].with_f32_slice(|boxes_host| {
-                    self.pairs_nms_host(&words, boxes_host, &decoded, cap, a, nc, &cfg.nms, &aux)
-                })??
-            }
-        };
-        if let Some(([width, height], pixels)) = edge_pixels {
-            let stride = 3 * width * height;
-            if pixels.len() != dets.len() * stride || meta.len() != dets.len() {
-                return Err(Error::Dataset("edge pixels and detections disagree on batch size".into()));
-            }
-            dets.par_iter_mut()
-                .zip(&meta)
-                .zip(pixels.par_chunks_exact(stride))
-                .for_each(|((ds, m), p)| crate::edges::refine_planar(p, width, m, ds));
-            if let Some(pool) = &self.edge_recycler {
-                pool.recycle_u8(pixels);
-            }
-        }
-        let mut current = Predicted { dets, meta, truths };
-        if let Some((views, nms)) = self.views {
-            self.waiting.push(current);
-            if self.waiting.len() < views.count() {
-                return Ok(());
-            }
-            let first = self.waiting.remove(0);
-            current = first.join(&mut self.waiting, views, nms, &self.selected)?;
-            self.waiting.clear();
-        }
-        let Predicted { dets, meta, truths } = current;
-        for (i, dets) in dets.into_iter().enumerate() {
-            let meta = &meta[i];
-            let clipped = clipped_to_image(&dets, meta);
-            if cfg.eval.record_diagnostics {
-                let id = ds
-                    .image_path(meta.index)
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| format!("image_{}", meta.index));
-                self.ev.add_image_with_id(id, &clipped, &truths[i]);
-            } else {
-                self.ev.add_image(&clipped, &truths[i]);
-            }
-            let unmap_dets = |min_score: Option<f32>| -> Vec<Detection> {
-                dets.iter()
-                    .filter(|d| min_score.is_none_or(|c| d.score >= c))
-                    .map(|d| Detection { bbox: unmap_box(meta, &d.bbox), ..*d })
-                    .collect()
-            };
-            if self.index < cfg.samples {
-                self.samples.push(ValSample {
-                    index: meta.index,
-                    file: ds.image_path(meta.index).map(|p| p.display().to_string()),
-                    width: meta.orig_size[0],
-                    height: meta.orig_size[1],
-                    truth: truths[i]
-                        .iter()
-                        .map(|t| Truth { bbox: unmap_box(meta, &t.bbox), class: t.class })
-                        .collect(),
-                    pred: unmap_dets(Some(cfg.sample_conf)),
-                });
-            }
-            if cfg.keep_detections {
-                self.kept.push((meta.index, unmap_dets(None)));
-            }
-            self.index += 1;
-        }
-        Ok(())
-    }
-
-    #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
-    fn pairs_nms(
-        &mut self,
-        pairs: &Tensor,
-        boxes: &Tensor,
-        decoded: &Tensor,
-        cap: usize,
-        a: usize,
-        nc: usize,
-        nms: &NmsConfig,
-        aux: &DflAux,
-    ) -> Result<Vec<Vec<Detection>>> {
-        let (host, _) = download_with_aux(&[pairs, boxes], DflAuxOutputs::Host(DflAux::default()))?;
-        self.pairs_nms_host(
-            &host[0].to_vec::<u32>()?,
-            &host[1].to_vec::<f32>()?,
-            decoded,
-            cap,
-            a,
-            nc,
-            nms,
-            aux,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn pairs_nms_host(
-        &mut self,
-        words: &[u32],
-        boxes: &[f32],
-        decoded: &Tensor,
-        cap: usize,
-        a: usize,
-        nc: usize,
-        nms: &NmsConfig,
-        aux: &DflAux,
-    ) -> Result<Vec<Vec<Detection>>> {
-        let region = folo_gpu::detect::candidate_region_words(cap);
-        let b = words.len() / region;
-        let counts: Vec<usize> = (0..b).map(|i| words[i * region] as usize).collect();
-        self.most.fetch_max(counts.iter().copied().max().unwrap_or(0), Ordering::Relaxed);
-        self.from_pairs += counts.iter().filter(|&&n| n <= cap).count();
-        let mut full: Vec<Option<Vec<f32>>> = vec![None; b];
-        for (i, &n) in counts.iter().enumerate() {
-            if n > a * nc {
-                return Err(folo_nn::Error::Invalid(format!(
-                    "candidates: {n} pairs for {a} anchors x {nc} classes"
-                ))
-                .into());
-            }
-            if n > cap {
-                full[i] = Some(decoded.narrow(0, i, 1)?.transpose(1, 2)?.to_vec::<f32>()?);
-            }
-        }
-        (0..b)
-            .into_par_iter()
-            .map(|i| {
-                let dfl: DflInputs<'_> = aux.inputs(i);
-                if let Some(rows) = &full[i] {
-                    return Ok(crate::nms::non_max_suppression_rows_with_inputs(rows, dfl, nc, nms));
-                }
-                let n = counts[i];
-                let recs = &words[i * region + 1..][..folo_gpu::detect::CANDIDATE_RECORD_WORDS * n];
-                let mut list = Vec::with_capacity(n);
-                for w in recs.as_chunks::<3>().0 {
-                    if w[0] as usize >= a || w[1] as usize >= nc {
-                        return Err(folo_nn::Error::Invalid(format!(
-                            "candidates: pair ({}, {}) out of range",
-                            w[0], w[1]
-                        ))
-                        .into());
-                    }
-                    list.push((w[0], w[1], f32::from_bits(w[2])));
-                }
-                let bx = &boxes[i * 4 * a..(i + 1) * 4 * a];
-                let bbox = |j: u32| {
-                    let j = j as usize;
-                    Xyxy::new(bx[j], bx[a + j], bx[2 * a + j], bx[3 * a + j])
-                };
-                Ok(crate::nms::non_max_suppression_pairs_with_inputs(list, bbox, dfl, nms))
-            })
-            .collect()
-    }
 }
 
 /// `docs/API.md`'s `ValMetrics` of a report (`best_f1_conf` is `None` when no class has ground truth).
