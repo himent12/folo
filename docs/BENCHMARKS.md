@@ -86,7 +86,7 @@ Against the NMS head, Nano with edges scores higher on AP50, small-object AP and
 YOLO26n NMS scores higher on AP75, medium and large objects, and overall AP.
 The NMS head leads refined FOLO by 0.53 AP at Nano and 2.77 AP at Small.
 
-Changing only the FOLO postprocessing to `--fusion none --score none --iou 0.70` gave 38.93 AP for Nano and 44.67 AP for Small in `pycocotools`. All FOLO runs used one detector pass.
+Changing only the FOLO postprocessing to `--preset fast` (plain NMS: `--fusion none --score none --iou 0.70`) gave 38.93 AP for Nano and 44.67 AP for Small in `pycocotools`. With the default `--preset balanced` (`--fusion sebf --score dfl-rank --iou 0.78`), `folo-n` scores **40.14 AP** and `folo-s` scores **45.58 AP**; `--preset accurate` adds single-pass RGB edge refinement for **40.36 AP** (Nano) and **45.73 AP** (Small). All FOLO runs used one detector pass.
 
 ### Prediction latency
 
@@ -228,14 +228,20 @@ and host-side decoding. Runtime also depends on the implementation and device.
 
 ### Reproduce the accuracy runs
 
-Export the `COCO` environment variable with the path to a COCO root containing `val2017/` and `annotations/instances_val2017.json`. Use a build with [packed initializer support](FORMAT.md#training-initializers) and Looped-FDR / Birkhoff neck mixing support (`PR #1211` / `6212388ec` or newer for `folo-s`). Run on an empty weights cache or add `--force` to pull the `models-v2` files. Add `--refine-edges` to reproduce the `+edges` rows.
+Export the `COCO` environment variable with the path to a COCO root containing `val2017/` and `annotations/instances_val2017.json`. Use a build with [packed initializer support](FORMAT.md#training-initializers) and Looped-FDR / Birkhoff neck mixing support (`PR #1211` / `6212388ec` or newer for `folo-s`). Run on an empty weights cache or add `--force` to pull the `models-v2` files. The default `--preset balanced` applies SEBF + DFL-Rank at IoU `0.78` on COCO `o2m` checkpoints while keeping square 640×640 validation canvases (`conf 0.001`, `max-det 300`); pass `--preset accurate` to include RGB edge refinement (`+edges` rows) or `--preset fast` for plain NMS (`iou 0.70`, `38.93` / `44.67` AP).
 
 ```sh
 for name in folo-n folo-s; do
   folo weights pull "$name"
-  folo val --model "$name" --data "$COCO" --coco --imgsz 640 --device gpu:0 \
-    --batch 32 --workers 2 --conf 0.001 --max-det 300 --fusion sebf --iou 0.78 \
-    --score dfl-rank --save-json "$name.json" --json
+  # Balanced (default): 40.14 AP (folo-n) / 45.58 AP (folo-s)
+  folo val --model "$name" --data "$COCO" --coco --device gpu:0 \
+    --batch 32 --workers 2 --save-json "$name.json" --json
+  # Accurate (+edges): 40.36 AP (folo-n) / 45.73 AP (folo-s)
+  folo val --model "$name" --data "$COCO" --coco --preset accurate --device gpu:0 \
+    --batch 32 --workers 2 --save-json "$name-accurate.json" --json
+  # Fast (plain NMS, iou 0.70): 38.93 AP (folo-n) / 44.67 AP (folo-s)
+  folo val --model "$name" --data "$COCO" --coco --preset fast --device gpu:0 \
+    --batch 32 --workers 2 --save-json "$name-fast.json" --json
 done
 ```
 

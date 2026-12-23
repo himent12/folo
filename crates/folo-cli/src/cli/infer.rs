@@ -116,18 +116,46 @@ pub enum F32PolicyArg {
     None,
 }
 
+/// Inference preset controlling the latency/accuracy trade-off (`docs/VISION.md`, `docs/BENCHMARKS.md`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum PresetArg {
+    /// Lowest latency: plain NMS (`iou 0.70`, no fusion, score rescoring, or edge refinement) or NMS-free `o2o` top-k.
+    Fast,
+    /// Checkpoint-aware recommendation (default): SEBF + DFL-Rank (`iou 0.78`) on COCO `o2m`, model-free SEBF on
+    /// custom and `iou_head` `o2m` models, and top-k on `o2o`.
+    #[default]
+    Balanced,
+    /// Highest single-pass accuracy: adds RGB edge refinement on COCO `o2m` and analytical SEBF + DFL-Loop
+    /// (`iou 0.78`) on custom `o2m` models.
+    Accurate,
+}
+impl_enum_from!(PresetArg => folo_api::InferencePreset { Fast, Balanced, Accurate });
+
+/// Task defaults profiled by `folo profile`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum ProfileTaskArg {
+    /// Single-image prediction defaults (`conf 0.25`, rectangular letterboxing, single-label NMS).
+    #[default]
+    Predict,
+    /// Validation defaults (`conf 0.001`, square letterboxing, multi-label NMS).
+    Val,
+}
+impl_enum_from!(ProfileTaskArg => folo_api::InferenceTask { Predict, Val });
+
 /// Shared post-NMS box fusion options for `val` and `predict`.
 #[derive(Debug, Args)]
 pub struct FusionArgs {
     /// Refine each kept box from its NMS cluster (docs/MODEL.md §9.4): `vote` moves each side to the
     /// score-weighted mean of its cluster, `dfl` weighs each member's side by its score times the certainty of its
-    /// DFL distribution, and `sebf` (Student-t Exclusive Box Fusion) fuses exclusively owned cluster members with
-    /// `IoU⁴` affinity and 1-step Student-t (`ν = 3`) IRLS outlier rejection. Off by default.
-    #[arg(long, value_enum, default_value_t = FusionArg::None)]
-    pub fusion: FusionArg,
-    /// With --fusion: a kept box's cluster is the candidates of its class whose IoU with it is at least this [0..=1].
-    #[arg(long, default_value_t = folo_vision::fusion::FUSION_IOU)]
-    pub fusion_iou: f32,
+    /// DFL distribution, `sebf` (Student-t Exclusive Box Fusion) fuses exclusively owned cluster members with
+    /// `IoU⁴` affinity and 1-step Student-t (`ν = 3`) IRLS outlier rejection, and `w2` uses Wasserstein-2 barycenters
+    /// [default: from --preset].
+    #[arg(long, value_enum)]
+    pub fusion: Option<FusionArg>,
+    /// With --fusion: a kept box's cluster is the candidates of its class whose IoU with it is at least this [0..=1]
+    /// [default: 0.55].
+    #[arg(long)]
+    pub fusion_iou: Option<f32>,
 }
 
 /// Shared device and precision options for `val` and `predict`.
@@ -272,14 +300,21 @@ pub struct ValArgs {
     pub adaptive_pair: bool,
     /// Refine up to 32 boxes after one detector pass using RGB contrast near their edges.
     /// Keeps scores and classes unchanged. Fitted on COCO with Nano at 640 px, SEBF and DFL-Rank.
+    /// Overrides --preset when given.
     #[arg(long, conflicts_with_all = VIEW_ARGS)]
     pub refine_edges: bool,
+    /// Disable RGB edge refinement even when `--preset accurate` would otherwise enable it.
+    #[arg(long, conflicts_with = "refine_edges")]
+    pub no_refine_edges: bool,
+    /// Inference preset (`fast`, `balanced`, `accurate`); explicit flags override individual preset settings.
+    #[arg(long, value_enum, default_value_t = PresetArg::Balanced)]
+    pub preset: PresetArg,
     /// Confidence threshold [0..=1] (low for mAP).
     #[arg(long, default_value_t = 0.001)]
     pub conf: f32,
-    /// NMS IoU threshold [0..=1].
-    #[arg(long, default_value_t = 0.7)]
-    pub iou: f32,
+    /// NMS IoU threshold [0..=1] [default: from --preset: 0.78 with dfl-rank/dfl-loop, else 0.70].
+    #[arg(long)]
+    pub iou: Option<f32>,
     /// Maximum detections per image [>= 1] (COCO's AP reads the best 100 of them).
     #[arg(long, default_value_t = 300)]
     pub max_det: u32,
@@ -292,10 +327,9 @@ pub struct ValArgs {
     /// `--fusion dfl --iou 0.75 --max-det 1000`), `dfl-cgr` / `dfl-cgr-diou` gate greedy repulsion by suppressor confidence
     /// `p_m^{0.25}` (`γ = 3.0`, using IoU or `max(0, DIoU)`). `dfl-loop` runs four rounds of support and duplicate
     /// competition. `dfl-rank` adds a frozen COCO-trained scorer using DFL uncertainty, support and other boxes.
-    /// Try `--fusion sebf --iou 0.78 --max-det 1000` with confidence gating, the loop or the learned scorer.
-    /// `consensus` scales probabilities by cluster mass (changes the score scale). Off by default.
-    #[arg(long, value_enum, default_value_t = ScoreArg::None)]
-    pub score: ScoreArg,
+    /// `consensus` scales probabilities by cluster mass (changes the score scale) [default: from --preset].
+    #[arg(long, value_enum)]
+    pub score: Option<ScoreArg>,
     /// Head to evaluate [default: the model's: o2o, without NMS, for a model trained with --head o2o]; `o2m`
     /// evaluates such a model's one-to-many branch with NMS.
     #[arg(long, value_enum)]
@@ -332,6 +366,9 @@ pub struct ValArgs {
     /// With --diagnostics / --worst: background IoU threshold in error diagnosis [0..=1] (`<= --diag-tp-iou`) [default: 0.1].
     #[arg(long, value_name = "IOU")]
     pub diag_bg_iou: Option<f32>,
+    /// Argument ids passed explicitly on the command line (populated by `main::parse`, not a CLI flag).
+    #[arg(skip)]
+    pub explicit: Vec<String>,
 }
 
 /// `folo predict`.
@@ -343,6 +380,13 @@ pub struct PredictArgs {
     /// Images or folders of images (searched recursively).
     #[arg(required = true)]
     pub sources: Vec<PathBuf>,
+    /// Inference preset (`fast`, `balanced`, `accurate`); explicit flags override individual preset settings.
+    #[arg(long, value_enum, default_value_t = PresetArg::Balanced)]
+    pub preset: PresetArg,
+    /// Per-image latency budget in milliseconds (> 0): profiles `fast`, `balanced`, and `accurate` on this device
+    /// and checkpoint before running and selects the highest-accuracy feasible preset (unless `--preset` is passed explicitly).
+    #[arg(long, value_name = "MS", conflicts_with_all = VIEW_ARGS.into_iter().chain(TILE_ARGS).chain(TTA_ARGS).chain(["fit_area", "auto_size"]))]
+    pub budget_ms: Option<f64>,
     /// Confidence threshold [0..=1].
     #[arg(long, default_value_t = 0.25)]
     pub conf: f32,
@@ -350,9 +394,9 @@ pub struct PredictArgs {
     /// Mutually exclusive with --conf.
     #[arg(long, value_name = "FILE", conflicts_with = "conf")]
     pub thresholds: Option<PathBuf>,
-    /// NMS IoU threshold [0..=1].
-    #[arg(long, default_value_t = 0.7)]
-    pub iou: f32,
+    /// NMS IoU threshold [0..=1] [default: from --preset: 0.78 with dfl-rank/dfl-loop, else 0.70].
+    #[arg(long)]
+    pub iou: Option<f32>,
     /// Maximum detections per image [>= 1].
     #[arg(long, default_value_t = 300)]
     pub max_det: u32,
@@ -364,9 +408,9 @@ pub struct PredictArgs {
     /// log-odds from exclusive suppressor mass (plus DFL precision / entropy and soft repulsion) while preserving
     /// the `[0, 1]` scale; when `--conf > 0.10`, supporting anchors are gathered down to 0.10 before filtering
     /// final scores by `--conf` (for `--conf <= 0.10`, calibrated scores below `--conf` are kept in full).
-    /// `consensus` scales probabilities by cluster mass (changes the score scale). Off by default.
-    #[arg(long, value_enum, default_value_t = ScoreArg::None)]
-    pub score: ScoreArg,
+    /// `consensus` scales probabilities by cluster mass (changes the score scale) [default: from --preset].
+    #[arg(long, value_enum)]
+    pub score: Option<ScoreArg>,
     /// Head to predict with [default: the model's: o2o, without NMS, for a model trained with --head o2o]; `o2m`
     /// uses such a model's one-to-many branch with NMS.
     #[arg(long, value_enum)]
@@ -374,6 +418,9 @@ pub struct PredictArgs {
     /// Letterbox size in pixels [32..=8192, multiple of 32] [default: the model's training size].
     #[arg(long)]
     pub imgsz: Option<u32>,
+    /// Use a square `--imgsz × --imgsz` canvas instead of rectangular stride-32 padding trimming.
+    #[arg(long, conflicts_with_all = VIEW_ARGS.into_iter().chain(TILE_ARGS).chain(TTA_ARGS).chain(["fit_area", "auto_size"]))]
+    pub square: bool,
     /// Match the square base view with a second, horizontally mirrored square [32..=8192, multiple of 32].
     /// Runs inference twice. Each view collects candidates down to min(--conf, 0.10), then the matched
     /// results are filtered at --conf. Conflicts with --tile and --tta.
@@ -401,8 +448,12 @@ pub struct PredictArgs {
     pub adaptive_pair: bool,
     /// Refine up to 32 boxes after one detector pass using RGB contrast near their edges.
     /// Keeps scores and classes unchanged. Fitted on COCO with Nano at 640 px, SEBF and DFL-Rank.
+    /// Overrides --preset when given.
     #[arg(long, conflicts_with_all = VIEW_ARGS.into_iter().chain(TILE_ARGS).chain(TTA_ARGS))]
     pub refine_edges: bool,
+    /// Disable RGB edge refinement even when `--preset accurate` would otherwise enable it.
+    #[arg(long, conflicts_with = "refine_edges")]
+    pub no_refine_edges: bool,
     /// Choose a rectangle using the image aspect ratio, then trim padding. Runs one
     /// detector pass with at most --imgsz squared pixels and long side at most 1.5× --imgsz.
     #[arg(long, conflicts_with_all = VIEW_ARGS.into_iter().chain(TILE_ARGS).chain(TTA_ARGS))]
@@ -470,6 +521,56 @@ pub struct PredictArgs {
     /// Write annotated images (boxes coloured by class, with class id and score) to this folder.
     #[arg(long)]
     pub save: Option<PathBuf>,
+    /// Argument ids passed explicitly on the command line (populated by `main::parse`, not a CLI flag).
+    #[arg(skip)]
+    pub explicit: Vec<String>,
+}
+
+/// `folo profile`.
+#[derive(Debug, Args)]
+pub struct ProfileArgs {
+    /// Weights (.folo for `folo-*` or `folo2-*`, or a published name such as folo-n; EMA weights when the file has them).
+    #[arg(long)]
+    pub model: PathBuf,
+    /// Probe image file(s) to measure (repeatable; defaults to a deterministic 640×480 synthetic RGB probe image).
+    #[arg(long = "image", value_name = "PATH")]
+    pub images: Vec<PathBuf>,
+    /// Optional per-image latency budget in milliseconds (> 0) for automatic preset recommendation.
+    #[arg(long, value_name = "MS")]
+    pub budget_ms: Option<f64>,
+    /// Optional explicit preset override (`selected` honors this while `recommended` still reports the profile choice).
+    #[arg(long, value_enum)]
+    pub preset: Option<PresetArg>,
+    /// Task defaults to profile (`predict`: conf 0.25 + rect; `val`: conf 0.001 + square + multi-label).
+    #[arg(long, value_enum, default_value_t = ProfileTaskArg::Predict)]
+    pub task: ProfileTaskArg,
+    /// Input size override in pixels [32..=8192, multiple of 32] [default: the model's training size].
+    #[arg(long)]
+    pub imgsz: Option<u32>,
+    /// Force rectangular stride-32 letterboxing [default: true for predict, false for val].
+    #[arg(long, conflicts_with = "square")]
+    pub rect: bool,
+    /// Force square `--imgsz × --imgsz` letterboxing [default: false for predict, true for val].
+    #[arg(long, conflicts_with = "rect")]
+    pub square: bool,
+    /// Confidence threshold override [0..=1] [default: 0.25 for predict, 0.001 for val].
+    #[arg(long)]
+    pub conf: Option<f32>,
+    /// Maximum detections per image override [>= 1] [default: 300].
+    #[arg(long)]
+    pub max_det: Option<u32>,
+    /// Head branch override [default: the model's].
+    #[arg(long, value_enum)]
+    pub head: Option<HeadArg>,
+    /// Warmup passes per distinct preset [0..=100] [default: 3 on CPU, 5 on GPU].
+    #[arg(long)]
+    pub warmup: Option<usize>,
+    /// Timed repeats per preset [1..=500] [default: 10 on CPU, 20 on GPU].
+    #[arg(long)]
+    pub repeats: Option<usize>,
+    /// Device and precision options.
+    #[command(flatten)]
+    pub runtime: InferRuntimeArgs,
 }
 
 /// Cross-tile overlap metric for SAHI tiled inference (`folo predict --tile`).

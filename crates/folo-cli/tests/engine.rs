@@ -4,6 +4,8 @@
 mod common;
 #[path = "engine/infer.rs"]
 mod infer;
+#[path = "engine/presets.rs"]
+mod presets;
 #[path = "engine/s12_features.rs"]
 mod s12_features;
 #[path = "engine/s13_features.rs"]
@@ -42,7 +44,9 @@ fn folo_with(args: &[&str], cache: Option<&Path>) -> (i32, Vec<Value>, String) {
     if let Some(cache) = cache {
         cmd.env("FOLO_WEIGHTS_DIR", cache);
     }
-    if matches!(args.first(), Some(&"train" | &"val" | &"predict")) && !args.contains(&"--device") {
+    if matches!(args.first(), Some(&"train" | &"val" | &"predict" | &"profile"))
+        && !args.contains(&"--device")
+    {
         cmd.args(["--device", "cpu"]);
     }
     run_cmd_json(&mut cmd)

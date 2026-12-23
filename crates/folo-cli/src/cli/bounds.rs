@@ -391,6 +391,13 @@ pub const RL_BATCH_SIZE: NumericBounds = NumericBounds::int_range(1, 512);
 /// `folo rl train --adapt-epochs` (`0..=100`).
 pub const RL_ADAPT_EPOCHS: NumericBounds = NumericBounds::int_range(0, 100);
 
+/// `folo profile --warmup` (`0..=100`).
+pub const PROFILE_WARMUP: NumericBounds =
+    NumericBounds::int_range(0, folo_vision::preset::MAX_PROFILE_WARMUP as u64);
+/// `folo profile --repeats` (`1..=500`).
+pub const PROFILE_REPEATS: NumericBounds =
+    NumericBounds::int_range(1, folo_vision::preset::MAX_PROFILE_REPEATS as u64);
+
 /// Validated numeric bounds for CLI arguments, keyed by `(command_path, arg_id)`.
 pub const ARG_BOUNDS: &[(&str, &str, NumericBounds)] = cmd_table! {
     "folo serve" => { ["port"]: SERVE_PORT },
@@ -409,7 +416,12 @@ pub const ARG_BOUNDS: &[(&str, &str, NumericBounds)] = cmd_table! {
     "folo predict" => {
         ["conf", "iou", "fusion_iou", "track_high_thresh", "track_low_thresh", "track_new_thresh", "track_match_iou"]: UNIT_INTERVAL,
         ["max_det", "tile", "tile_batch", "track_min_hits"]: POSITIVE_INT,
-        ["imgsz", "paired_imgsz", "pyramid_sizes"]: INFER_IMGSZ, ["tile_overlap"]: TILE_OVERLAP, ["tta_scales"]: POSITIVE_FLOAT,
+        ["imgsz", "paired_imgsz", "pyramid_sizes"]: INFER_IMGSZ, ["tile_overlap"]: TILE_OVERLAP,
+        ["tta_scales", "budget_ms"]: POSITIVE_FLOAT,
+    },
+    "folo profile" => {
+        ["budget_ms"]: POSITIVE_FLOAT, ["imgsz"]: INFER_IMGSZ, ["conf"]: UNIT_INTERVAL,
+        ["max_det"]: POSITIVE_INT, ["warmup"]: PROFILE_WARMUP, ["repeats"]: PROFILE_REPEATS,
     },
     "folo export" => { ["imgsz"]: INFER_IMGSZ, ["batch", "max_det"]: POSITIVE_INT },
     "folo quantize" => {
@@ -555,6 +567,8 @@ pub const ARG_CLI_REQUIRES: &[(&str, &str, &[&str])] = cmd_table! {
 /// Effective defaults for conditional `Option<T>` arguments that cannot carry clap `default_value_t`.
 pub const ARG_EFFECTIVE_DEFAULTS: &[(&str, &str, &str)] = cmd_table! {
     "folo train" => { ["auto_batch_target"]: "0.80", ["max_hours"]: "12", ["swarm_size"]: "1", ["max_preempt_retries"]: "3" },
+    "folo val" => { ["fusion_iou"]: "0.55" },
+    "folo predict" => { ["fusion_iou"]: "0.55" },
     "folo bench compare" => { ["min_delta"]: "0.0" },
     "folo world train" => { ["self_forcing"]: "0.2", ["terminal_oversample"]: "4" },
     "folo world eval" => { ["split"]: "val" },

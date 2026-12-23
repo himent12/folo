@@ -273,6 +273,7 @@ fn write(
     let mut meta = file.metadata().clone();
     meta.fused = true;
     meta.imgsz = imgsz;
+    folo_vision::preset::propagate_coco_fit(file, &mut meta);
     cal.store(&mut meta).map_err(nn_error)?;
     let tensors = model.named_tensors().into_iter().map(|t| (t.name, t.tensor)).collect();
     output.write_with(|w| write_export(w, &meta, tensors, FloatDType::F32).map_err(nn_error))?;

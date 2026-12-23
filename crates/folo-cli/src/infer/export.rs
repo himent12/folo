@@ -165,17 +165,19 @@ pub fn export(mut args: ExportArgs, out: Out) -> Result<(), CliError> {
         return Ok(());
     }
     let fused = args.format != ExportFormatArg::Weights;
+    let mut out_meta = meta.clone();
+    folo_vision::preset::propagate_coco_fit(&file, &mut out_meta);
     if fused && meta.config.is_v2() {
         let (mut model, _) = FoloV2Model::from_file(&file, Purpose::Inference).map_err(nn)?;
         model.fuse().map_err(nn)?;
-        let mut out_meta = meta.clone();
         out_meta.fused = true;
         output.write_with(|w| folo_nn::io::write_export(w, &out_meta, model.state(), dtype).map_err(nn))?;
     } else if fused {
-        output.write_with(|w| file.export_to(w, dtype).map_err(nn))?;
+        let tensors = file.inference_tensors().map_err(nn)?;
+        output.write_with(|w| folo_nn::io::write_export(w, &out_meta, tensors, dtype).map_err(nn))?;
     } else {
         let (model, _) = Detector::from_file(&file, Purpose::Inference).map_err(nn)?;
-        output.write_with(|w| folo_nn::io::write_weights(w, meta, &model).map_err(nn))?;
+        output.write_with(|w| folo_nn::io::write_weights(w, &out_meta, &model).map_err(nn))?;
     }
     let out_path = output.publish()?;
     let bytes = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);

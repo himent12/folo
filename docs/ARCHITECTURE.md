@@ -216,7 +216,7 @@ Paths are under `crates/` unless they start with `web/`, `apps/` or `site/`. Eac
 | select one detector size from RGB | `folo-vision/src/predict/auto_size/`, `src/val/views.rs`, `folo-data/src/loader/canvas.rs`, `bench/sizing/fit.py` | `predict/auto_size/mod.rs`, `folo-data/tests/loader.rs`, `folo-cli/tests/engine/score.rs` | [Single-pass sizing](notes/auto-size.md) |
 | change paired image inference | `folo-vision/src/tta/paired.rs` (matching and scoring), `predict/paired.rs`, `val/paired.rs`, `folo-cli/src/infer/` | `folo-vision/tests/detect/tile_tta.rs`, `folo-cli/tests/engine/score.rs` | [Paired views](notes/paired-views.md) |
 | adjust box edges after one detector pass | `folo-vision/src/edges/`, `src/val/`, `folo-cli/src/infer/`, `bench/fusion/train_edges.py` | `folo-vision/src/edges/tests.rs`, `src/val/tests.rs`, `folo-cli/tests/engine/score.rs` | [RGB box edges](notes/box-edges.md) |
-| change inference presets or device profiling | `folo-api/src/presets.rs`, `folo-vision/src/preset/` (`coco.rs`, `resolve.rs`, `profile.rs`, `mod.rs`) | `folo-api/src/tests.rs`, `folo-vision/tests/detect/presets/` (`mod.rs`, `profile.rs`) | [VISION.md](VISION.md#inference-presets-and-device-profiling-preset) |
+| change inference presets or device profiling | `folo-api/src/presets.rs`, `folo-vision/src/preset/` (`coco.rs`, `resolve.rs`, `profile.rs`, `mod.rs`), `folo-cli/src/cli/infer.rs`, `folo-cli/src/infer/` (`mod.rs`, `predict.rs`, `profile.rs`) | `folo-api/src/tests.rs`, `folo-vision/tests/detect/presets/` (`mod.rs`, `profile.rs`), `folo-cli/tests/engine/presets.rs` | [VISION.md](VISION.md#inference-presets-and-device-profiling-preset), [CLI.md](CLI.md) |
 | change four-view image inference | `folo-vision/src/tta/pyramid.rs` (grouping, scoring and refinement), `tta/pyramid/readout/` (optional score and edge corrections), `tta/paired.rs` (matching and fourth-view decision), `predict/paired.rs`, `val/paired.rs`, `folo-cli/src/infer/` | `folo-vision/tests/detect/tile_tta.rs`, `folo-cli/tests/engine/score.rs` | [Four image views](notes/pyramid-views.md), [learning from four views](notes/pyramid-readout.md), [selective fourth view](notes/pyramid-readout.md#selective-fourth-view), [adaptive pair](notes/pyramid-readout.md#choosing-the-second-view) |
 | change World and Omni point forecasts | `folo-world/src/sampler/endpoint.rs`, `folo-omni/src/engine/sampler.rs`, `folo-omni/src/model/dynamics/ode_hoist.rs`, `folo-gpu/src/kernels/vision.rs`, `bench/forecast_controls.py` | `folo-world/tests/model_and_sampler/forecast.rs`, `folo-omni/tests/engine_and_planner/sampler_and_hoist.rs`, `folo-omni/tests/engine_and_planner/twolane_looped_kalman.rs`, `folo-cli/tests/{world,omni}.rs`, `folo-world/benches/endpoint.rs`, `folo-omni/benches/twolane_bench.rs` | [Opposite-noise forecasts](notes/opposite-noise.md) |
 | change the learned RGB feedback loop | `folo-world/src/sampler/motion/`, `folo-gpu/src/kernels/vision/`, `folo-gpu/src/shaders/motion_feedback.wgsl` | `folo-world/tests/gpu.rs`, `folo-omni/tests/engine_and_planner/rollout_and_temporal.rs` | [Motion feedback](notes/motion-feedback.md) |
@@ -471,13 +471,13 @@ trait as the HTTP handlers: the embedded `RealStore` / `MockStore`, or `proxy::H
 `folo serve` (`--server`).
 
 ### folo-cli
-The `folo` binary ([CLI.md](CLI.md)): `serve`, `describe`, `doctor`, `train`, `stop`, `val`, `predict`, `export`,
+The `folo` binary ([CLI.md](CLI.md)): `serve`, `describe`, `doctor`, `train`, `stop`, `val`, `predict`, `profile`, `export`,
 `quantize`, `bench`, `dataset check|stats|synth|convert`, `weights`, `cloud`, `label`, `world` (`envs|synth|stats|check|train|eval|bench|rollout|plan|export|inspect`), `omni` (`synth|train|detect|rollout|plan|bench|readiness|export`) and `mcp` (Model Context Protocol server over
 stdio so agents can train and run models); `bench` and `label` run folo-mcp's benchmark and labeling operations. Every
 command takes
 `--json` (one JSON object per line on stdout, human text on stderr; `folo mcp` keeps stdout for the protocol, also
 with `--json`) and uses stable exit codes. `cli.rs` is the clap tree and `main.rs` dispatches. Most commands have a
-module of their own; `val`, `predict` and `export` share `infer/`, `dataset` is `dataset/`, `stop` shares `train/`, `label`, `bench`, `world` and `omni` are
+module of their own; `val`, `predict`, `profile` and `export` share `infer/`, `dataset` is `dataset/`, `stop` shares `train/`, `label`, `bench`, `world` and `omni` are
 folders (`src/label/`, `src/bench/`, `src/world/`, `src/omni/`).
 
 ### folo-test-support
