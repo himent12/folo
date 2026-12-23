@@ -170,7 +170,8 @@ impl ForwardPlans {
                         .map(|&n| ctx.alloc(n))
                         .collect::<std::result::Result<Vec<_>, _>>()
                         .core()?;
-                    if let Some(plan) = ctx.plans().get(self.id, hash_key)
+                    let plan = ctx.plans().get(self.id, hash_key);
+                    if let Some(plan) = plan
                         && plan.id == plan_id
                         && plan.epoch == ctx.plan_epoch()
                         && matches!(unchanged(&plan, xs, tensors), (true, false))

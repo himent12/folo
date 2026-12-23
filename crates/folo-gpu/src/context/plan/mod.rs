@@ -436,16 +436,14 @@ impl GpuContext {
 
     #[cfg(test)]
     pub(crate) fn plan_dynamic_bind_entries(&self) -> usize {
-        self.plans()
-            .snapshot()
-            .iter()
-            .map(|p| lock_unpoison(&p.last).iter().map(|c| c.entries.len()).sum::<usize>())
-            .sum()
+        let plans = self.plans().snapshot();
+        plans.iter().map(|p| lock_unpoison(&p.last).iter().map(|c| c.entries.len()).sum::<usize>()).sum()
     }
 
     #[cfg(test)]
     pub(crate) fn plan_dynamic_bind_holds_id(&self, id: u64) -> bool {
-        self.plans().snapshot().iter().any(|p| {
+        let plans = self.plans().snapshot();
+        plans.iter().any(|p| {
             lock_unpoison(&p.last).iter().any(|c| c.entries.iter().any(|(_, ids, _)| ids.contains(&id)))
         })
     }
