@@ -165,3 +165,52 @@ reprojected 4K `#1131` split (`540` balls on `primary3`, `180` on `clip4` at `38
 - Wall-clock `latency_ms_per_image` numbers printed during diagnostic verification came from an unoptimized
   debug CLI binary while running full diagnostic host readbacks; release-mode throughput and latency
   comparisons belong to the runtime/architecture PRs that follow.
+
+## Motion-guided adaptive high-resolution crops (end-to-end 4K TeamTrack measurement)
+
+Evaluated `folo omni detect --stdin-rgb24 3840x2160` on the real TeamTrack 4K videos (`stride = 5`,
+`180` samples/clip) reprojected and scored against all original unclipped `3840×2160` source labels at the
+exact `#1131` circular `38.4 px` center radius (`IoU >= 0.50`, 101-point COCO AP50, `NWD-AP50(C=76.8)`).
+Both `court.folo` (`320×96` overview, `["player", "ball"]`) and `spotter.folo` (`192×192` crop detector,
+`["ball"]`, remapped cleanly into primary class `1`) were trained strictly on the four Q2 clips. Passing
+`--overview-roi 384,648,3456,1368` keeps `court.folo` on its native ROI aspect ratio and reprojects boxes
+to `3840×2160`, while `--adaptive-crops K --crop-size 480` searches all `3840×2160` pixels (`1 + K` total
+detector passes per sample vs. `1 + 27 = 28` RGB-only or `1 + 54 = 55` dual-pass workaround passes).
+
+### Validation (`Q4_side_270-300`, 180 balls: 168 in-ROI + 12 OOR, 1,800 players; CPU `opt-level=3`)
+
+| Configuration (`val`, full 4K + `--overview-roi`) | Crops / Passes | Player AP50 / Ctr / FP | Ball AP50 | Ball NWD50 (`76.8`) | Ball Ctr `@0.25` (`inROI`, `OOR`) | Ball FP `@0.25` | Any-conf Ctr | Rust timing (`prop` / `inf` / `step`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `court.folo` native (`K=0`) | 0 / 1 | 0.9196 / 1756/1800 / 1334 | 0.0000 | 0.0009 | 0/180 (0/168, 0/12) | 0 | 23/180 | `50.5 ms` |
+| `K=4`, `--crop-track-crops 0` (pure motion) | 4 / 5 | 0.9218 / 1755/1800 / 1315 | 0.3023 | 0.3344 | 80/180 (74/168, 6/12) | 269 | 122/180 | `0.74` / `76.5` / `140.6 ms` |
+| `K=4`, `--crop-track-crops 1` (causal track + motion) | 4 / 5 | 0.9218 / 1755/1800 / 1315 | 0.3378 | 0.3950 | 95/180 (86/168, 9/12) | 281 | 132/180 | `0.75` / `77.4` / `142.2 ms` |
+| `K=6`, `--crop-track-crops 0` (pure motion) | 6 / 7 | 0.9218 / 1755/1800 / 1315 | 0.3144 | 0.3412 | 86/180 (77/168, 9/12) | 383 | 125/180 | `0.80` / `120.6` / `186.2 ms` |
+| `K=6`, `--crop-track-crops 1` (causal track + motion) | 6 / 7 | 0.9218 / 1755/1800 / 1315 | 0.3388 | 0.3637 | 92/180 (81/168, 11/12) | 406 | 131/180 | `0.77` / `119.8` / `184.4 ms` |
+
+Sweeping confidence cutoffs strictly on `val` (`K=4`, `track=1`) maximizes ball center F1 at **`@0.70`**
+(`68/180` hits, `55` FP, `55.3%` precision, `F1 = 0.449`, `2.72 px` mean error); this cutoff was frozen
+before evaluating holdouts. Running same-model `court.folo` without `--crop-model` on `480×480` crops
+yielded `0/180` ball hits on `val` (`NWD50 = 0.0027`) because `court.folo` was trained exclusively on
+wide `320×96` court views rather than crop-scale patches.
+
+### Disjoint holdouts (`primary3` = 540 balls, untouched `clip4` = 180 balls; `K=4`, 5 total passes)
+
+| Run (`K=4`, full 4K + `--overview-roi`) | Split | Cutoff | Player AP50 / Ctr | Ball AP50 | Ball NWD50 (`76.8`) | Ball Ctr (`inROI`, `OOR`) | Ball FP | Prec | F1 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `court.folo` native (`K=0`, 1 pass) | `primary3` | `@0.25` | 0.9145 / 5150/5400 | 0.0000 | 0.0065 | 0/540 (0/498, 0/42) | 0 | 0.000 | 0.000 |
+| `court.folo` native (`K=0`, 1 pass) | `clip4` | `@0.25` | 0.9419 / 1759/1800 | 0.0000 | 0.0004 | 0/180 (0/180, 0/0) | 0 | 0.000 | 0.000 |
+| `K=4`, `track=0` (pure motion, 5 passes) | `primary3` | `@0.25` | 0.9158 / 5147/5400 | 0.2985 | 0.3358 | 246/540 (220/498, 26/42) | 771 | 0.242 | 0.316 |
+| `K=4`, `track=0` (pure motion, 5 passes) | `primary3` | `@0.70` | 0.9158 / 5147/5400 | 0.2985 | 0.3358 | 177/540 (159/498, 18/42) | 106 | 0.625 | 0.430 |
+| `K=4`, `track=1` (causal track + motion, 5 passes) | `primary3` | `@0.25` | 0.9158 / 5147/5400 | 0.3108 | 0.3530 | 258/540 (233/498, 25/42) | 801 | 0.244 | 0.323 |
+| `K=4`, `track=1` (causal track + motion, 5 passes) | `primary3` | `@0.70` | 0.9158 / 5147/5400 | 0.3108 | 0.3530 | 181/540 (163/498, 18/42) | 125 | 0.592 | 0.428 |
+| `K=4`, `track=0` (pure motion, 5 passes) | `clip4` | `@0.25` | 0.9412 / 1757/1800 | 0.2838 | 0.3279 | 70/180 (70/180, 0/0) | 295 | 0.192 | 0.257 |
+| `K=4`, `track=0` (pure motion, 5 passes) | `clip4` | `@0.70` | 0.9412 / 1757/1800 | 0.2838 | 0.3279 | 48/180 (48/180, 0/0) | 24 | 0.667 | 0.381 |
+| `K=4`, `track=1` (causal track + motion, 5 passes) | `clip4` | `@0.25` | 0.9412 / 1757/1800 | 0.3450 | 0.4059 | 89/180 (89/180, 0/0) | 319 | 0.218 | 0.303 |
+| `K=4`, `track=1` (causal track + motion, 5 passes) | `clip4` | `@0.70` | 0.9412 / 1757/1800 | 0.3450 | 0.4059 | 55/180 (55/180, 0/0) | 27 | 0.671 | 0.420 |
+
+Measured Rust proposal overhead on full `3840×2160` frames is `0.76–0.88 ms/frame` (`merge_ms = 0.07–0.08 ms/frame`),
+player AP50 is preserved (`0.9158` vs. `0.9145` on `primary3`, `0.9412` vs. `0.9419` on `clip4`), out-of-ROI
+high-arc/sideline balls are recovered (`25/42` at `@0.25`, `18/42` at `@0.70`), and causal track priors lift
+ball hits by `+12` (`primary3`) / `+19` (`clip4`) at identical `K=4` cost. Without causal temporal confidence
+filtering (the follow-up PR), `@0.25` still emits `801` (`primary3`) / `319` (`clip4`) false positives and
+`@0.70` trades recall for precision (`181/540` vs. the 55-pass workaround's `421/540`), so issue #1131 stays open.
