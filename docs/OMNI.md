@@ -1085,9 +1085,13 @@ let out = runner.run_on_frame(&model, &orig_frame, &full_frame_dets, &prev_track
   class-aware `merge_tiled_detections`; and suppresses cropped fragments (`area(c) < full_frame_protect_area_ratio *
   area(f)` with `IoS(f, c) >= merge_threshold`) so higher-confidence partial crops never replace or shrink complete
   full-frame detections.
-- **Dedicated subset crop detectors:** Attach a specialized crop detector via `AdaptiveCropRunner::with_class_remap`
-  (or `folo omni detect --crop-model <PATH>`) to remap subset or reordered crop class tables (such as `["ball"]` →
-  `["player", "ball"]`) cleanly into the primary model's class space before merging.
+- **Dedicated subset crop detectors & decoupled overview ROI:** Attach a specialized crop detector via
+  `AdaptiveCropRunner::with_class_remap` (or `folo omni detect --crop-model <PATH>`) to remap subset or
+  reordered crop class tables (such as `["ball"]` → `["player", "ball"]`) cleanly into the primary model's
+  class space before merging. On fixed cameras whose overview detector was trained on a sub-region,
+  `--overview-roi X1,Y1,X2,Y2` crops only the primary overview pass and reprojects its boxes back into full
+  source coordinates while `--adaptive-crops` searches the full source frame (`--crop-track-crops 0`
+  disables track-prior crops for pure-motion ablations).
 
 ### Multi-scale & horizontal-flip Test-Time Augmentation (`detect_image_tta`)
 

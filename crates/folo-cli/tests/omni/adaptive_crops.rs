@@ -49,12 +49,21 @@ fn describe_omni_detect_exposes_adaptive_crop_flags_and_bounds() {
     let detect = assert_describe_has(
         &["omni", "detect"],
         "args",
-        &["adaptive_crops", "crop_size", "crop_model", "crop_classes", "crop_conf"],
+        &[
+            "adaptive_crops",
+            "crop_size",
+            "crop_model",
+            "crop_classes",
+            "crop_conf",
+            "crop_track_crops",
+            "overview_roi",
+        ],
     );
     let arg = |name: &str| varr(&detect["args"]).iter().find(|a| vs(&a["name"]) == name).unwrap().clone();
     assert_match(&arg("adaptive_crops"), json!({"default": "0", "bounds": {"minimum": 0, "maximum": 16}}));
     assert_match(&arg("crop_size"), json!({"default": "480"}));
     assert_match(&arg("crop_conf"), json!({"bounds": {"minimum": 0.0, "maximum": 1.0}}));
+    assert_match(&arg("crop_track_crops"), json!({"bounds": {"minimum": 0, "maximum": 16}}));
 }
 
 #[test]
@@ -220,6 +229,67 @@ fn adaptive_crops_dedicated_crop_model_remapping_and_validation() {
         cmd_err(
             &["omni", "detect", "--model", s(&primary), "--crop-model", s(bad_crop), "--image", s(&img)],
             "--adaptive-crops 2 --crop-size 32 --device cpu",
+            2,
+            "invalid_config",
+        );
+    }
+}
+
+#[test]
+fn omni_detect_overview_roi_and_crop_track_crops_controls() {
+    let dir = TestDir::new("omni_adaptive_roi");
+    let model = dir.join("model.folo");
+    save_custom_tiny_omni(&model, vec!["player", "ball"], 2, 13);
+    let frames_dir = dir.join("frames");
+    for i in 0..3u32 {
+        write_dot_frame(&frames_dir.join(format!("frame_{i:03}.png")), 96, 64, Some((64 + i * 6, 8)));
+    }
+
+    // Decoupled `--overview-roi` reprojects primary detections into full 96x64 source coords while
+    // `--adaptive-crops 2 --crop-track-crops 0` searches the full 96x64 frame with zero track priors.
+    let (code, events, err) = cmd_json(
+        &["omni", "detect", "--model", s(&model), "--frames", s(&frames_dir)],
+        "--overview-roi 8,16,56,56 --adaptive-crops 2 --crop-size 32 --crop-track-crops 0 --conf 0.001 --device cpu",
+    );
+    assert_eq!(code, 0, "{err}");
+    let frames: Vec<&serde_json::Value> = events.iter().filter(|e| e["event"] == "frame").collect();
+    assert_eq!(frames.len(), 3);
+    for f in &frames {
+        assert_eq!(f["image"], json!([96, 64]));
+        assert_eq!(f["crop_stats"]["track_crops"].as_u64().unwrap(), 0);
+        for c in varr(&f["adaptive_crops"]) {
+            let r = varr(&c["rect"]);
+            assert!(r[0].as_u64().unwrap() + r[2].as_u64().unwrap() <= 96);
+            assert!(r[1].as_u64().unwrap() + r[3].as_u64().unwrap() <= 64);
+        }
+        for d in varr(&f["detections"]) {
+            assert!(d["x1"].as_f64().unwrap() >= 0.0 && d["x2"].as_f64().unwrap() <= 96.0);
+            assert!(d["y1"].as_f64().unwrap() >= 0.0 && d["y2"].as_f64().unwrap() <= 64.0);
+        }
+    }
+
+    // Overview-ROI without adaptive crops constrains emitted detections to the ROI bounds in source coords.
+    let single_img = frames_dir.join("frame_000.png");
+    let done_roi = cmd_ok(
+        &["omni", "detect", "--model", s(&model), "--image", s(&single_img)],
+        "--overview-roi 16,16,64,48 --conf 0.001 --device cpu",
+    );
+    for d in varr(&done_roi["detections"]) {
+        assert!(d["x1"].as_f64().unwrap() >= 16.0 - 1e-3 && d["x2"].as_f64().unwrap() <= 64.0 + 1e-3);
+        assert!(d["y1"].as_f64().unwrap() >= 16.0 - 1e-3 && d["y2"].as_f64().unwrap() <= 48.0 + 1e-3);
+    }
+
+    // Validation guards: out-of-bounds ROI, malformed ROI, track-crops > budget, track-crops without budget.
+    for extra in [
+        "--overview-roi 0,0,200,64 --device cpu",
+        "--overview-roi 32,16,16,48 --device cpu",
+        "--overview-roi 1,2,3 --device cpu",
+        "--crop-track-crops 1 --device cpu",
+        "--adaptive-crops 2 --crop-track-crops 3 --device cpu",
+    ] {
+        cmd_err(
+            &["omni", "detect", "--model", s(&model), "--image", s(&single_img)],
+            extra,
             2,
             "invalid_config",
         );

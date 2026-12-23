@@ -481,7 +481,7 @@ pub const ARG_BOUNDS: &[(&str, &str, NumericBounds)] = cmd_table! {
     "folo omni detect" => {
         ["max_frames", "max_det"]: POSITIVE_INT,
         ["anticipate", "track_buffer"]: NON_NEGATIVE_INT,
-        ["adaptive_crops"]: OMNI_ADAPTIVE_CROPS,
+        ["adaptive_crops", "crop_track_crops"]: OMNI_ADAPTIVE_CROPS,
         ["conf", "iou", "crop_conf"]: UNIT_INTERVAL,
     },
     "folo omni diagnose" => {

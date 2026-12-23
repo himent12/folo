@@ -37,7 +37,8 @@ use super::{
     load_omni_model, load_rgb_image, model_size_u32, omni_error, resolve_omni_action_space,
 };
 use adaptive::{
-    AdaptiveCropState, proposals_to_json, scale_detections_to_size, stats_to_json, validate_adaptive_args,
+    AdaptiveCropState, crop_overview_image, parse_overview_roi, project_detections_to_orig,
+    proposals_to_json, stats_to_json, validate_adaptive_args,
 };
 
 pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
@@ -86,6 +87,7 @@ fn detect_with_model<M: OmniModel>(
         .as_deref()
         .map(|spec| parse_actions(spec, &meta.model.action, Some(&action_space)))
         .transpose()?;
+    let overview_roi = args.overview_roi.as_deref().map(parse_overview_roi).transpose()?;
     let mut adaptive = AdaptiveCropState::maybe_new(&args, &meta, device, iou_alpha)?;
 
     let t0 = Instant::now();
@@ -96,21 +98,25 @@ fn detect_with_model<M: OmniModel>(
         let img = load_rgb_image(img_path)?;
         let orig_size = [img.width, img.height];
         let [orig_w, orig_h] = orig_size;
-        let resized: Cow<'_, Image> = if orig_size == target_size {
-            Cow::Borrowed(&img)
+        let overview_src: Cow<'_, Image> = match overview_roi {
+            Some(roi) => Cow::Owned(crop_overview_image(&img, roi)?),
+            None => Cow::Borrowed(&img),
+        };
+        let resized: Cow<'_, Image> = if [overview_src.width, overview_src.height] == target_size {
+            overview_src
         } else {
-            Cow::Owned(resize_frame(&img, target_size, Default::default()))
+            Cow::Owned(resize_frame(&overview_src, target_size, Default::default()))
         };
 
         let tf = Instant::now();
         let dets = model.detect_image(&resized, &nms, iou_alpha).map_err(|e| omni_error("omni detect", e))?;
+        let full_orig = project_detections_to_orig(&dets, target_size, overview_roi, orig_size);
         let (boxes, crop_out) = if let Some(ref mut ad) = adaptive {
-            let full_orig = scale_detections_to_size(&dets, target_size, orig_size);
             let co = ad.run_frame(&model, &img, &full_orig)?;
             let boxes = detections_to_scored_boxes(&co.detections, &class_names, orig_size, orig_size);
             (boxes, Some(co))
         } else {
-            (detections_to_scored_boxes(&dets, &class_names, target_size, orig_size), None)
+            (detections_to_scored_boxes(&full_orig, &class_names, orig_size, orig_size), None)
         };
         let step_ms = tf.elapsed().as_secs_f64() * 1000.0;
         let secs = t0.elapsed().as_secs_f64();
@@ -266,7 +272,7 @@ fn detect_with_model<M: OmniModel>(
     };
 
     for idx in 0..args.max_frames.unwrap_or(usize::MAX) {
-        let Some(item) = stream.next_frame(target_size, idx, keep_orig)? else { break };
+        let Some(item) = stream.next_frame(target_size, overview_roi, idx, keep_orig)? else { break };
         let [orig_w, orig_h] = item.orig_size;
         last_orig_size = item.orig_size;
 
@@ -296,29 +302,37 @@ fn detect_with_model<M: OmniModel>(
         let filtered_ant: Vec<_> =
             step_out.anticipated_detections.iter().filter(|d| d.score >= args.conf).cloned().collect();
 
+        let full_orig = project_detections_to_orig(&filtered_dets, target_size, overview_roi, item.orig_size);
+        let ant_orig = project_detections_to_orig(&filtered_ant, target_size, overview_roi, item.orig_size);
+
         let (boxes, crop_out) = if let Some(ref mut ad) = adaptive {
             let orig_frame: &Image = item.orig.as_deref().unwrap_or(&item.resized);
-            let full_orig = scale_detections_to_size(&filtered_dets, target_size, item.orig_size);
             let co = ad.run_frame(engine.model(), orig_frame, &full_orig)?;
-            ad.update_causal_hints(&step_out.tracks, &co.detections, target_size, item.orig_size, args.track);
+            ad.update_causal_hints(
+                &step_out.tracks,
+                &co.detections,
+                target_size,
+                overview_roi,
+                item.orig_size,
+                args.track,
+            );
             let boxes =
                 detections_to_scored_boxes(&co.detections, &class_names, item.orig_size, item.orig_size);
             (boxes, Some(co))
         } else {
-            (detections_to_scored_boxes(&filtered_dets, &class_names, target_size, item.orig_size), None)
+            (detections_to_scored_boxes(&full_orig, &class_names, item.orig_size, item.orig_size), None)
         };
         let step_ms = tf.elapsed().as_secs_f64() * 1000.0;
         total_ms += step_ms;
         frames_processed += 1;
 
-        let anticipated =
-            detections_to_scored_boxes(&filtered_ant, &class_names, target_size, item.orig_size);
+        let anticipated = detections_to_scored_boxes(&ant_orig, &class_names, item.orig_size, item.orig_size);
         total_detections += boxes.len();
         let tracks_json = if args.track {
             for tr in &step_out.tracks {
                 unique_tracks.insert((clip_index, tr.track_id));
             }
-            Some(tracks_to_json(&step_out.tracks, &class_names, target_size, item.orig_size))
+            Some(tracks_to_json(&step_out.tracks, &class_names, target_size, overview_roi, item.orig_size))
         } else {
             None
         };
@@ -386,7 +400,9 @@ fn detect_with_model<M: OmniModel>(
         for step in forecast {
             let filtered_step: Vec<_> =
                 step.detections.iter().filter(|d| d.score >= args.conf).cloned().collect();
-            let boxes = detections_to_scored_boxes(&filtered_step, &class_names, target_size, last_orig_size);
+            let step_orig =
+                project_detections_to_orig(&filtered_step, target_size, overview_roi, last_orig_size);
+            let boxes = detections_to_scored_boxes(&step_orig, &class_names, last_orig_size, last_orig_size);
             let wire = OmniForecastStep {
                 horizon: step.horizon as u32,
                 detections: boxes,
@@ -467,16 +483,24 @@ fn tracks_to_json(
     tracks: &[TrackedDetection],
     class_names: &[String],
     from_size: [u32; 2],
+    overview_roi: Option<[u32; 4]>,
     to_size: [u32; 2],
 ) -> Vec<serde_json::Value> {
-    let sx = to_size[0] as f32 / from_size[0].max(1) as f32;
-    let sy = to_size[1] as f32 / from_size[1].max(1) as f32;
-    let (max_x, max_y) = (to_size[0] as f32, to_size[1] as f32);
+    let (ox, oy, rw, rh) = match overview_roi {
+        Some([x1, y1, x2, y2]) => (x1 as f32, y1 as f32, (x2 - x1) as f32, (y2 - y1) as f32),
+        None => (0.0, 0.0, to_size[0] as f32, to_size[1] as f32),
+    };
+    let sx = rw / from_size[0].max(1) as f32;
+    let sy = rh / from_size[1].max(1) as f32;
+    let (min_x, max_x) = (ox, (ox + rw).min(to_size[0] as f32));
+    let (min_y, max_y) = (oy, (oy + rh).min(to_size[1] as f32));
     tracks
         .iter()
         .filter_map(|tr| {
-            let (x1, y1) = ((tr.bbox.x1 * sx).clamp(0.0, max_x), (tr.bbox.y1 * sy).clamp(0.0, max_y));
-            let (x2, y2) = ((tr.bbox.x2 * sx).clamp(0.0, max_x), (tr.bbox.y2 * sy).clamp(0.0, max_y));
+            let (x1, y1) =
+                ((ox + tr.bbox.x1 * sx).clamp(min_x, max_x), (oy + tr.bbox.y1 * sy).clamp(min_y, max_y));
+            let (x2, y2) =
+                ((ox + tr.bbox.x2 * sx).clamp(min_x, max_x), (oy + tr.bbox.y2 * sy).clamp(min_y, max_y));
             if !(x2 > x1 && y2 > y1) {
                 return None;
             }
@@ -528,6 +552,7 @@ impl FrameStream {
     fn next_frame(
         &mut self,
         target_size: [u32; 2],
+        overview_roi: Option<[u32; 4]>,
         idx: usize,
         keep_orig: bool,
     ) -> Result<Option<StreamedFrame<'_>>, CliError> {
@@ -557,7 +582,15 @@ impl FrameStream {
             }
         };
         let orig_size = [image.width, image.height];
-        let (resized, orig) = if orig_size == target_size {
+        let (resized, orig) = if let Some(roi) = overview_roi {
+            let cropped = crop_overview_image(&image, roi)?;
+            let r = if [cropped.width, cropped.height] == target_size {
+                Cow::Owned(cropped)
+            } else {
+                Cow::Owned(resize_frame(&cropped, target_size, Default::default()))
+            };
+            (r, keep_orig.then_some(image))
+        } else if orig_size == target_size {
             (image, None)
         } else {
             let r = Cow::Owned(resize_frame(&image, target_size, Default::default()));

@@ -27,8 +27,11 @@ const CROP_SIDE_MIN: u32 = 16;
 const CROP_SIDE_MAX: u32 = 4096;
 const DEFAULT_CROP_SIZE: [u32; 2] = [480, 480];
 
-/// Upfront validation of `--adaptive-crops` and companion crop flags before opening models.
+/// Upfront validation of `--adaptive-crops`, companion crop flags, and `--overview-roi` before opening models.
 pub(super) fn validate_adaptive_args(args: &OmniDetectArgs) -> Result<(), CliError> {
+    if let Some(ref roi_spec) = args.overview_roi {
+        parse_overview_roi(roi_spec)?;
+    }
     check_bound_u64(
         "--adaptive-crops",
         args.adaptive_crops as u64,
@@ -41,6 +44,7 @@ pub(super) fn validate_adaptive_args(args: &OmniDetectArgs) -> Result<(), CliErr
             (args.crop_model.is_some(), "--crop-model"),
             (args.crop_classes.is_some(), "--crop-classes"),
             (args.crop_conf.is_some(), "--crop-conf"),
+            (args.crop_track_crops.is_some(), "--crop-track-crops"),
         ] {
             if present {
                 return Err(invalid_config(format!("{flag} requires --adaptive-crops >= 1"))
@@ -48,6 +52,15 @@ pub(super) fn validate_adaptive_args(args: &OmniDetectArgs) -> Result<(), CliErr
             }
         }
         return Ok(());
+    }
+    if let Some(tc) = args.crop_track_crops {
+        check_bound_u64("--crop-track-crops", tc as u64, bounds::OMNI_ADAPTIVE_CROPS, "in 0..=16")?;
+        if tc > args.adaptive_crops {
+            return Err(invalid_config(format!(
+                "--crop-track-crops ({tc}) must be <= --adaptive-crops ({})",
+                args.adaptive_crops
+            )));
+        }
     }
     if let Some(ref spec) = args.crop_size {
         parse_crop_size(spec)?;
@@ -64,6 +77,50 @@ pub(super) fn validate_adaptive_args(args: &OmniDetectArgs) -> Result<(), CliErr
         return Err(invalid_config("--crop-classes must not be empty"));
     }
     Ok(())
+}
+
+/// Parse `--overview-roi <X1,Y1,X2,Y2>` in source image pixels (`x1 < x2`, `y1 < y2`).
+pub(super) fn parse_overview_roi(spec: &str) -> Result<[u32; 4], CliError> {
+    let parts: Vec<&str> = spec.split(',').map(str::trim).collect();
+    if parts.len() != 4 {
+        return Err(invalid_config(format!(
+            "--overview-roi `{spec}` must have 4 comma-separated pixel coordinates `x1,y1,x2,y2` (e.g. `384,648,3456,1368`)"
+        )));
+    }
+    let mut vals = [0u32; 4];
+    for (i, part) in parts.iter().enumerate() {
+        vals[i] = part.parse::<u32>().map_err(|_| {
+            invalid_config(format!(
+                "--overview-roi `{spec}` contains non-integer coordinate `{part}` (expected non-negative pixel integers `x1,y1,x2,y2`)"
+            ))
+        })?;
+    }
+    if vals[0] >= vals[2] || vals[1] >= vals[3] {
+        return Err(invalid_config(format!("--overview-roi `{spec}` requires x1 < x2 and y1 < y2")));
+    }
+    Ok(vals)
+}
+
+/// Crop an RGB24 [`Image`] to the validated source-pixel ROI `[x1, y1, x2, y2]`.
+pub(super) fn crop_overview_image(image: &Image, roi: [u32; 4]) -> Result<Image, CliError> {
+    let [x1, y1, x2, y2] = roi;
+    if x2 > image.width || y2 > image.height {
+        return Err(invalid_config(format!(
+            "--overview-roi {x1},{y1},{x2},{y2} exceeds frame dimensions {}x{}",
+            image.width, image.height
+        )));
+    }
+    let rw = (x2 - x1) as usize;
+    let rh = (y2 - y1) as usize;
+    let src_stride = image.width as usize * 3;
+    let row_bytes = rw * 3;
+    let mut out = vec![0u8; rh * row_bytes];
+    for row in 0..rh {
+        let src_off = (y1 as usize + row) * src_stride + x1 as usize * 3;
+        let dst_off = row * row_bytes;
+        out[dst_off..dst_off + row_bytes].copy_from_slice(&image.data[src_off..src_off + row_bytes]);
+    }
+    Ok(Image { width: x2 - x1, height: y2 - y1, data: out })
 }
 
 /// Parse `--crop-size <WxH|N>` with each side in `16..=4096`.
@@ -252,9 +309,10 @@ impl AdaptiveCropState {
         };
 
         let budget = args.adaptive_crops;
+        let max_track_crops = args.crop_track_crops.unwrap_or_else(|| 1usize.min(budget));
         let acfg = AdaptiveCropConfig::default()
             .with_max_crops(budget)
-            .with_max_track_crops(1usize.min(budget))
+            .with_max_track_crops(max_track_crops)
             .with_crop_size(crop_size)
             .with_crop_classes(crop_classes.clone())
             .with_max_det(args.max_det);
@@ -346,6 +404,7 @@ impl AdaptiveCropState {
         tracks: &[TrackedDetection],
         merged_dets_orig: &[Detection],
         from_size: [u32; 2],
+        overview_roi: Option<[u32; 4]>,
         orig_size: [u32; 2],
         track_enabled: bool,
     ) {
@@ -353,17 +412,22 @@ impl AdaptiveCropState {
         let allow_class = |cls: u32| self.crop_classes.as_ref().is_none_or(|allow| allow.contains(&cls));
 
         if track_enabled {
-            let sx = orig_size[0] as f32 / from_size[0].max(1) as f32;
-            let sy = orig_size[1] as f32 / from_size[1].max(1) as f32;
-            let (max_x, max_y) = (orig_size[0] as f32, orig_size[1] as f32);
+            let (ox, oy, rw, rh) = match overview_roi {
+                Some([x1, y1, x2, y2]) => (x1 as f32, y1 as f32, (x2 - x1) as f32, (y2 - y1) as f32),
+                None => (0.0, 0.0, orig_size[0] as f32, orig_size[1] as f32),
+            };
+            let sx = rw / from_size[0].max(1) as f32;
+            let sy = rh / from_size[1].max(1) as f32;
+            let (min_x, max_x) = (ox, (ox + rw).min(orig_size[0] as f32));
+            let (min_y, max_y) = (oy, (oy + rh).min(orig_size[1] as f32));
             for tr in tracks {
                 if !allow_class(tr.class_id) || !tr.score.is_finite() {
                     continue;
                 }
-                let x1 = (tr.bbox.x1 * sx).clamp(0.0, max_x);
-                let y1 = (tr.bbox.y1 * sy).clamp(0.0, max_y);
-                let x2 = (tr.bbox.x2 * sx).clamp(0.0, max_x);
-                let y2 = (tr.bbox.y2 * sy).clamp(0.0, max_y);
+                let x1 = (ox + tr.bbox.x1 * sx).clamp(min_x, max_x);
+                let y1 = (oy + tr.bbox.y1 * sy).clamp(min_y, max_y);
+                let x2 = (ox + tr.bbox.x2 * sx).clamp(min_x, max_x);
+                let y2 = (oy + tr.bbox.y2 * sy).clamp(min_y, max_y);
                 if x2 > x1 && y2 > y1 {
                     self.prev_hints.push(CropTrackHint {
                         center_px: [0.5 * (x1 + x2), 0.5 * (y1 + y2)],
@@ -396,24 +460,33 @@ impl AdaptiveCropState {
     }
 }
 
-/// Scale detections from model resolution `from_size` into original-frame pixel coordinates `to_size`.
-pub(super) fn scale_detections_to_size(
+/// Project detections from primary model resolution `from_size` (optionally cropped from
+/// `overview_roi`) into full source-frame pixel coordinates `orig_size`.
+pub(super) fn project_detections_to_orig(
     dets: &[Detection],
     from_size: [u32; 2],
-    to_size: [u32; 2],
+    overview_roi: Option<[u32; 4]>,
+    orig_size: [u32; 2],
 ) -> Vec<Detection> {
-    if from_size == to_size {
-        return dets.to_vec();
-    }
-    let sx = to_size[0] as f32 / from_size[0].max(1) as f32;
-    let sy = to_size[1] as f32 / from_size[1].max(1) as f32;
-    let (max_x, max_y) = (to_size[0] as f32, to_size[1] as f32);
+    let (ox, oy, rw, rh) = match overview_roi {
+        Some([x1, y1, x2, y2]) => (x1 as f32, y1 as f32, (x2 - x1) as f32, (y2 - y1) as f32),
+        None => {
+            if from_size == orig_size {
+                return dets.to_vec();
+            }
+            (0.0, 0.0, orig_size[0] as f32, orig_size[1] as f32)
+        }
+    };
+    let sx = rw / from_size[0].max(1) as f32;
+    let sy = rh / from_size[1].max(1) as f32;
+    let (min_x, max_x) = (ox, (ox + rw).min(orig_size[0] as f32));
+    let (min_y, max_y) = (oy, (oy + rh).min(orig_size[1] as f32));
     dets.iter()
         .filter_map(|d| {
-            let x1 = (d.bbox.x1 * sx).clamp(0.0, max_x);
-            let y1 = (d.bbox.y1 * sy).clamp(0.0, max_y);
-            let x2 = (d.bbox.x2 * sx).clamp(0.0, max_x);
-            let y2 = (d.bbox.y2 * sy).clamp(0.0, max_y);
+            let x1 = (ox + d.bbox.x1 * sx).clamp(min_x, max_x);
+            let y1 = (oy + d.bbox.y1 * sy).clamp(min_y, max_y);
+            let x2 = (ox + d.bbox.x2 * sx).clamp(min_x, max_x);
+            let y2 = (oy + d.bbox.y2 * sy).clamp(min_y, max_y);
             (d.score.is_finite() && x1.is_finite() && y1.is_finite() && x2 > x1 && y2 > y1)
                 .then_some(Detection { bbox: Xyxy::new(x1, y1, x2, y2), score: d.score, class: d.class })
         })

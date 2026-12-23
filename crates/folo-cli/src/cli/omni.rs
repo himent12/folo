@@ -566,6 +566,12 @@ define_args! {
         /// With `--adaptive-crops`: confidence threshold [0..=1] for crop detections [default: `--conf`].
         #[arg(long, value_name = "F")]
         pub crop_conf: Option<f32>,
+        /// With `--adaptive-crops`: maximum track-prior crops per frame [0..=K] (`0` disables track priors) [default: `min(1, K)`].
+        #[arg(long, value_name = "N")]
+        pub crop_track_crops: Option<usize>,
+        /// Optional source-pixel overview ROI (`x1,y1,x2,y2`) cropped for the primary model and reprojected into full source coordinates (decoupled from `--adaptive-crops`, which still searches the full source frame).
+        #[arg(long, value_name = "X1,Y1,X2,Y2")]
+        pub overview_roi: Option<String>,
         @device,
         @omni_tc,
         /// Deterministic RNG seed for temporal priors and anticipation.
