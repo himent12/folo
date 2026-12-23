@@ -64,21 +64,34 @@ GEMM driver takes its operands as `&dyn Operand` for the same reason. Keep new k
   row-pointer `rows.rs`/`arows.rs`, tile- or K-split parallelism) backs `matmul` and conv2d.
 - On x86-64 CPUs with AVX-512F (detected at runtime; disable with `FOLO_GEMM_NO_AVX512=1`), `gemm/pair.rs` pairs
   adjacent full `NR = 16` column panels into a `6×32` twin-column micro-kernel (12 ZMM accumulators, 2× K-unrolled
-  with an odd-K tail) whenever a tile has `m >= MR`, `n >= 2 * NR`, and `kc >= 32`. Each A broadcast feeds both panels
-  simultaneously, halving A broadcasts for full six-row strips across `gemm_blocked` (including `gemm_continue`),
-  `gemm_rows`, `gemm_packed_a_strided_b_serial` (Winograd, polyphase, `up2x`), and `gemm_arows` (SwiGLU FFN and
-  conv weight gradients). Because it preserves the `MR×NR` packing layout, `KC` blocking, sequential K FMA order,
-  and `RegEpi` epilogue arithmetic, its non-NaN outputs are bitwise identical to the AVX2 micro-kernel (preserving
-  exact NaN classification, infinities, and signed zeros).
-- Each GEMM task packs the B panels of its own columns into an L2-sized buffer one `KC` block at a time, reading
-  row-contiguous operands row by row so the prefetcher can follow (column tiles first, rows only when there are too
-  few columns, about three tasks per thread and none under `PAR_FLOPS` = `2²¹` ≈ 2.1 MFLOPs / 1.05M MACs). `Strided::pack`
+  with an odd-K tail, plus a native 16-wide AVX-512F ZMM register epilogue `store_block_avx512` reusing
+  `elementwise::silu16`)
+  whenever a tile has `m >= MR`, `n >= 2 * NR`, and `kc >= 32`. Each A broadcast feeds both panels
+  simultaneously, halving A broadcasts for full six-row strips across `gemm_blocked` (including `gemm_continue` and
+  `gemm_ex_packed_a`), `gemm_rows`, `gemm_packed_a_strided_b_serial` (Winograd, polyphase, `up2x`), and `gemm_arows`
+  (SwiGLU FFN and conv weight gradients). Because it preserves the `MR×NR` packing layout, `KC` blocking, sequential K
+  FMA order, and `RegEpi` epilogue arithmetic, its non-NaN outputs are bitwise identical to the AVX2 micro-kernel
+  (preserving exact NaN classification, infinities, and signed zeros). In `gemm/kernel.rs`, single-row strips (`mr == 1`)
+  take a specialized path that avoids padded multi-row tail loops.
+- Packed B panels use an odd-cache-line panel stride `b_panel_stride(kc) = (kc | 1) * NR` (64-byte aligned and coprime
+  to 64 L1D sets, preventing 4 KiB set-aliasing evictions at `KC = 256`), and `pack_rows_into_panels` tiles output
+  columns in 8-panel groups so packing stays L1-friendly on both P-cores and E-cores. Each GEMM task normally packs the
+  B panels of its own columns into an L2-sized buffer one `KC` block at a time, reading row-contiguous operands row by
+  row so the prefetcher can follow (column tiles first, rows only when there are too few columns, about three tasks per
+  thread and none under `PAR_FLOPS` = `2²¹` ≈ 2.1 MFLOPs / 1.05M MACs); when `tm >= 3` row tiles share the same B
+  column tiles in parallel (and the shared pack is at least 8,192 panel-rows — 512 KiB — and at most 2 MiB),
+  `gemm_blocked` packs each `KC` depth block's B panels once in parallel into a pooled buffer before dispatching the
+  `tm × tn` micro-kernel tiles in exact `kb` accumulation order. `Strided::pack`
   takes a contiguous copy path when `so == 1`; for transposed operands (`sk == 1`, `so != 1`, e.g. `X @ Wᵀ` in `Linear`),
   it packs through `transpose_f32_2d_serial` (8×8 AVX2 blocks when AVX2 is available and both panel dimensions are at
   least 8, with an L1-blocked scalar fallback).
-- A row-major A whose packed form fits one K super-block (16 MiB: every conv weight) is not packed at all: the
-  micro-kernels broadcast its rows through row pointers, the same FMAs in the same order (bit for bit the packed
-  path), so a conv forward has no serial packing pass.
+- For fused inference 1×1 convolutions (`!is_grad_enabled()`, `O/groups >= MR`, `C/groups >= 32`), `conv_forward` caches
+  MR-packed `[⌈(O/groups)/MR⌉][C/groups][MR]` weight panels on the weight storage via `View::derived` (invalidated
+  automatically on any write lock) and runs `gemm_ex_packed_a` with the packed-A micro-kernels in exact sequential K FMA
+  order. Other row-major A operands whose packed form fits one K super-block (16 MiB) are not packed at all: the
+  micro-kernels broadcast their rows through row pointers, the same FMAs in the same order (bit for bit the packed
+  path), so non-cached convs have no serial packing pass. In `gemm_rows`, aligned full-width tiles (`map.ow == map.wp`)
+  write directly into the destination buffer instead of copying through a `th × tw` scratch tile.
 - Register epilogues (`RegEpi`) fuse bias plus identity, SiLU, ReLU, LeakyReLU, or Hardswish directly onto the
   micro-kernel accumulators before storing; other activations run as a pass over each finished row segment in cache.
 - A batched `matmul` splits the pool between its matrices.
@@ -173,16 +186,20 @@ the result.
   Wasm SIMD128 (`cpu/conv/winograd_wasm.rs`) paths with register-fused bias + SiLU/ReLU epilogue, bit-exact with the
   scalar transforms.
 - Tiles are cut into L2-sized blocks (transforming inputs, running 16 small GEMMs through the row-pointer micro-kernel,
-  and transforming outputs while in L2) and switch to a two-pass split (`C` then `O`, keeping per-task `M` in L1/L2
-  scratch) when an image has fewer than half as many blocks as threads.
+  and transforming outputs while in L2). On multi-thread pools, `winograd_drive` switches to a two-pass split (`C` then
+  `O`, distributing `⌈O / MR⌉` output strips evenly across workers and keeping per-task `M` in L1/L2 scratch) whenever
+  `2 * blocks <= threads` or `blocks < 2 * threads && C · O >= 8192`; when `blocks * ⌈O / MR⌉ < threads` with
+  `C · O >= 8192` (e.g., coarse P5 maps on high-thread-count hybrid CPUs), it also parallelizes across the `XI`
+  independent GEMM planes before parallel output transforms, preserving bitwise determinism across thread counts.
 - Not bit for bit the direct conv: an F(2x2) output is within `(C + 8) · 2^-23 · 9 · Σ_c D_c · G_c` of the exact sum
   (`D_c`, `G_c`: the sums of |inputs| over its tile's 4x4 input patch and of |weights| over its 3x3 kernel in channel
   c; derived in the module doc and tested); COCO val AP of folo-n-coco changed by less than 1e-6.
 - The same bits for any thread count or batch. The autograd conv (`conv2d_with`) keeps the direct conv.
 
 ### Winograd F(4x4, 3x3)
-- On larger dense 3x3 stride-1 inference convs (`OH, OW >= 24`, `C >= 16`, `O >= 8`, `C + O <= 2048`, and either at
-  least 56 4x4 tiles with `C · O >= 2048` or at least 200 4x4 tiles), `cpu/conv/winograd4.rs` runs Winograd
+- On larger dense 3x3 stride-1 inference convs (`C >= 16`, `O >= 8`, `C + O <= 2048`, and either `OH, OW >= 24` with at
+  least 56 4x4 tiles and `C · O >= 2048` or at least 200 4x4 tiles, or exact 4-divisible maps with `OH, OW >= 20` and
+  `C · O >= 8192`, covering `20×20` P5 feature maps with zero border waste), `cpu/conv/winograd4.rs` runs Winograd
   F(4x4, 3x3) before F(2x2): 36 multiplies per 4x4 output tile and channel pair instead of 144 (4.0x FLOP reduction vs
   direct, 1.78x vs F(2x2)).
 - Uses well-conditioned interpolation points `(0, ±1/2, ±1, ∞)` rather than `(0, ±1, ±2, ∞)` so every multiplier in
@@ -496,7 +513,10 @@ These boundaries keep the same F32 rounding as the concatenated projection.
 The last block applies the bias and SiLU once. The CPU copies the inputs
 under one read guard per distinct storage. Views of the same tensor see
 the same version. A busy storage makes the optimization decline, and all
-guards drop before parallel work starts. The wider projections require
+guards drop before parallel work starts. The 2×2 coarse-to-fine upsample-add
+(`upsample_add2x`) runs in parallel with an AVX2 row-duplication kernel
+(`add_dup_row2_avx2`) that preserves exact bit-for-bit output across thread
+counts. The wider projections require
 a 256-channel reduction block, 64 to 6,400 coarse sites, full-width fine
 tiles and enough work saved per worker. Other shapes keep the existing path.
 

@@ -5,8 +5,8 @@
 //! across two adjacent `NR = 16` B panels simultaneously (`6 x 32` = 12 ZMM accumulators).
 //! Every lane executes the exact same FMAs in the exact same order as the AVX2 micro-kernel.
 
-use super::kernel::store_block_avx2;
-use super::{BiasAct, MR, NR};
+use super::{BiasAct, MR, NR, RegEpi};
+use crate::backend::UnaryOp;
 use std::arch::x86_64::*;
 use std::ops::Range;
 use std::sync::OnceLock;
@@ -34,11 +34,55 @@ pub(super) fn enabled(m: usize, n: usize, kc: usize) -> bool {
     m >= MR && n >= 2 * NR && kc >= MIN_KC && available()
 }
 
-/// Split one 512-bit register into its low and high 256-bit halves using only AVX-512F.
+/// Apply bias + fused activation in 16-wide AVX-512F registers, bit-identical to `apply_bias_act_avx2`.
 #[target_feature(enable = "avx512f")]
 #[inline]
-fn split_m512(v: __m512) -> [__m256; 2] {
-    [_mm512_castps512_ps256(v), _mm256_castpd_ps(_mm512_extractf64x4_pd::<1>(_mm512_castps_pd(v)))]
+fn apply_bias_act_avx512(v: __m512, act: Option<UnaryOp>, bv: __m512) -> __m512 {
+    let x = _mm512_add_ps(v, bv);
+    match act {
+        None => x,
+        Some(UnaryOp::Silu) => crate::cpu::elementwise::silu16(x),
+        Some(UnaryOp::Relu) => _mm512_max_ps(x, _mm512_setzero_ps()),
+        Some(UnaryOp::LeakyRelu(a)) => {
+            let pos = _mm512_cmp_ps_mask::<_CMP_GT_OQ>(x, _mm512_setzero_ps());
+            let neg = _mm512_mul_ps(_mm512_set1_ps(a), x);
+            _mm512_mask_blend_ps(pos, neg, x)
+        }
+        Some(UnaryOp::Hardswish) => {
+            let y = _mm512_add_ps(x, _mm512_set1_ps(3.0));
+            let c = _mm512_min_ps(_mm512_set1_ps(6.0), _mm512_max_ps(_mm512_setzero_ps(), y));
+            _mm512_mul_ps(_mm512_mul_ps(x, c), _mm512_set1_ps(1.0 / 6.0))
+        }
+        _ => unreachable!("apply_bias_act_avx512 called for unfused activation"),
+    }
+}
+
+/// Store a finished `mr x 16` ZMM register block directly into `dst` with optional accumulation and epilogue.
+///
+/// # Safety
+/// `dst` must cover `mr x NR` writable `f32`s with row stride `ldc` (initialized if `acc`), disjoint from
+/// inputs and other tasks, and the CPU must support AVX-512F.
+#[target_feature(enable = "avx512f")]
+#[inline]
+unsafe fn store_block_avx512(
+    block: &[__m512; MR],
+    dst: *mut f32,
+    ldc: usize,
+    mr: usize,
+    acc: bool,
+    epi: Option<&RegEpi>,
+) {
+    for (r, &raw) in block.iter().enumerate().take(mr) {
+        // SAFETY: caller guarantees `dst + r * ldc` covers `NR` writable floats (initialized if `acc`).
+        unsafe {
+            let row = dst.add(r * ldc);
+            let mut v = if acc { _mm512_add_ps(_mm512_loadu_ps(row), raw) } else { raw };
+            if let Some(re) = epi {
+                v = apply_bias_act_avx512(v, re.act, _mm512_set1_ps(re.bias[r]));
+            }
+            _mm512_storeu_ps(row, v);
+        }
+    }
 }
 
 /// Multiply a depth-`kc` block of A by two complete adjacent `NR`-wide panels of B.
@@ -123,34 +167,12 @@ pub(super) unsafe fn run<const STEP: usize, const SEED: bool>(
                 }
             }
         }
-        if let Some(e) = epi {
-            let re = e.kernel_rows(i, mr);
-            for (q, block) in z.into_iter().enumerate() {
-                let mut halves = [[_mm256_setzero_ps(); 2]; MR];
-                for (h, v) in halves.iter_mut().zip(block) {
-                    *h = split_m512(v);
-                }
-                // SAFETY: `dst` covers `mr x NR` writable columns (initialized if `acc`),
-                // disjoint from inputs and other tasks; AVX2+FMA are enabled.
-                unsafe {
-                    let dst = c.add(row_off + q * NR);
-                    store_block_avx2(&halves, dst, ldc, mr, NR, acc, Some(&re));
-                }
-            }
-        } else {
-            for (q, block) in z.into_iter().enumerate() {
-                // SAFETY: `dst` covers `mr x NR` writable columns (initialized if `acc`),
-                // disjoint from inputs and other tasks.
-                unsafe {
-                    let dst = c.add(row_off + q * NR);
-                    for (r, mut v) in block.into_iter().enumerate().take(mr) {
-                        let row = dst.add(r * ldc);
-                        if acc {
-                            v = _mm512_add_ps(_mm512_loadu_ps(row), v);
-                        }
-                        _mm512_storeu_ps(row, v);
-                    }
-                }
+        let re = epi.map(|e| e.kernel_rows(i, mr));
+        for (q, block) in z.iter().enumerate() {
+            // SAFETY: `dst` covers `mr x NR` writable columns (initialized if `acc`),
+            // disjoint from inputs and other tasks; AVX-512F is enabled.
+            unsafe {
+                store_block_avx512(block, c.add(row_off + q * NR), ldc, mr, acc, re.as_ref());
             }
         }
     }

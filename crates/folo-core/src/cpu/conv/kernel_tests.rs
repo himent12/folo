@@ -167,6 +167,9 @@ fn winograd_cases() -> Vec<Case> {
         (1, 2, [5, 300], 3, [3, 3], p(1)),
         (1, 300, [6, 7], 13, [3, 3], p(1)),
         (3, 32, [20, 20], 64, [3, 3], p(1)),
+        (1, 192, [20, 20], 192, [3, 3], p(1)),
+        (1, 256, [20, 20], 64, [3, 3], p(1)),
+        (1, 192, [20, 20], 32, [3, 3], p(1)),
         (1, 64, [40, 40], 64, [3, 3], p(1)),
         (1, 16, [80, 80], 32, [3, 3], p(1)),
     ]
@@ -382,6 +385,7 @@ fn winograd_f2_and_f4_reference_determinism_and_simd_parity() {
     check_with(&[(1, 512, [4, 4], 8, [3, 3], iso(1, 0, 1, 1))], ones, b2, winograd, false);
     check_with(&cases, case_data, b4, winograd4, false);
     check_with(&[(1, 512, [6, 6], 8, [3, 3], iso(1, 0, 1, 1))], ones, b4, winograd4, false);
+    check_with(&[(1, 512, [20, 20], 16, [3, 3], iso(1, 1, 1, 1))], ones, b4, winograd4, false);
 
     type FwdFn = fn(&[f32], &[f32], &mut [f32], &ConvGeom, Option<ChannelEpilogue<'_>>);
     let check_det = |sx: u32, sw: u32, ths: &[usize], fwd: FwdFn| {
@@ -411,8 +415,8 @@ fn winograd_f2_and_f4_reference_determinism_and_simd_parity() {
             }
         }
     };
-    check_det(70, 700, &[3, 28], winograd);
-    check_det(80, 800, &[3, 8, 28], winograd4);
+    check_det(70, 700, &[3, 4, 8, 28], winograd);
+    check_det(80, 800, &[3, 4, 8, 28], winograd4);
 
     let check_simd = |shapes: &[(usize, usize, [usize; 2], usize)],
                       sx: u32,

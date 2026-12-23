@@ -587,3 +587,90 @@ fn paired_panels_match_across_thread_budgets_and_special_ieee() {
         }
     }
 }
+
+#[test]
+fn b_panel_stride_avoids_4k_aliasing_and_packs_groups_bitwise() {
+    assert_eq!(b_panel_stride(0), 0);
+    for kc in 1..=KC + 4 {
+        let ps = b_panel_stride(kc);
+        assert!(ps >= kc * NR, "kc={kc} ps={ps}");
+        assert!(ps.is_multiple_of(NR), "kc={kc} ps={ps} not cache-line aligned");
+        assert_eq!((ps / NR) % 2, 1, "kc={kc} ps={ps} even cache-line multiple");
+        assert_ne!((ps * 4) % 4096, 0, "kc={kc} ps={ps} 4K alias");
+    }
+    for &(w, kc) in &[(1, 1), (16, 64), (17, 63), (128, 128), (135, 256), (512, 256), (529, 37)] {
+        let src = data(kc * w, 901 + w as u32);
+        let ps = b_panel_stride(kc);
+        let panels = w.div_ceil(NR);
+        let mut got = vec![f32::NAN; panels * ps];
+        pack_rows_into_panels(w, kc, ps, &mut got, |kk| &src[kk * w..(kk + 1) * w]);
+        for q in 0..panels {
+            let j0 = q * NR;
+            let nr = NR.min(w - j0);
+            for kk in 0..kc {
+                for jj in 0..NR {
+                    let v = got[q * ps + kk * NR + jj];
+                    let want = if jj < nr { src[kk * w + j0 + jj] } else { 0.0 };
+                    assert_eq!(v.to_bits(), want.to_bits(), "w={w} kc={kc} q={q} kk={kk} jj={jj}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn shared_b_pack_packed_a_direct_rows_and_mr1_are_bitwise_deterministic() {
+    // Shapes exercising:
+    // - shared B-pack (tm >= 3, n = 512 -> 32 panels * 256 = 8192 at 28 threads)
+    // - packed A vs ARows with partial MR (m = 1, 7, 130) and multi-KC (k = 300)
+    // - direct `out` writes in `gemm_rows` (`map.ow == map.wp`)
+    let cases = [(1usize, 37usize, 65usize), (7, 513, 300), (256, 512, 260), (130, 1600, 260)];
+    for &(m, n, k) in &cases {
+        let (a, b, bias) = (data(m * k, 1101 + m as u32), data(k * n, 1201 + n as u32), data(m, 1301));
+        let lhs = Strided::lhs(&a, 0, k, 1);
+        let rhs = Strided::rhs(&b, 0, n, 1);
+        let a_packed = pack_a_panels(&a, 0, m, k);
+        let rows: Vec<_> = (0..k).map(|p| b[p * n..].as_ptr()).collect();
+        let bp = RowPtrs { rows: &rows, n, pack: false };
+        let map = ColumnMap { wp: n, ow: n };
+        for act in [None, Some(UnaryOp::Silu), Some(UnaryOp::Sigmoid)] {
+            let epi = Some(BiasAct { bias: Some(&bias), act });
+            let mut ref_out = vec![f32::NAN; m * n];
+            gemm_ex(m, n, k, &lhs, &rhs, &mut ref_out, n, false, 1, epi);
+            let want = bits(&ref_out);
+            for threads in [1usize, 4, 8, 28] {
+                let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+                let (got_ex, got_pa, got_rows) = pool.install(|| {
+                    let mut c1 = vec![f32::NAN; m * n];
+                    let mut c2 = vec![f32::NAN; m * n];
+                    let mut c3 = vec![f32::NAN; m * n];
+                    gemm_ex(m, n, k, &lhs, &rhs, &mut c1, n, false, threads, epi);
+                    gemm_ex_packed_a(m, n, k, &a_packed, &rhs, &mut c2, n, false, threads, epi);
+                    gemm_rows(m, k, &lhs, &bp, &mut c3, map, threads, epi);
+                    (bits(&c1), bits(&c2), bits(&c3))
+                });
+                assert_eq!(got_ex, want, "gemm_ex {m}x{n}x{k} {act:?} t={threads}");
+                assert_eq!(got_pa, want, "gemm_ex_packed_a {m}x{n}x{k} {act:?} t={threads}");
+                assert_eq!(got_rows, want, "gemm_rows direct {m}x{n}x{k} {act:?} t={threads}");
+            }
+        }
+    }
+    // Multi-superblock (`sb.multi == true`) direct-out `gemm_rows` with transposed A (`ARows::of == None`
+    // and `m.div_ceil(MR) * MR * KC > PACK_BUDGET`, forcing `ks = KC < k`).
+    let (m, n, k) = (16_386usize, 19usize, 260usize);
+    assert!(m.div_ceil(MR) * MR * KC > PACK_BUDGET && k > KC);
+    let (a_t, b, bias) = (data(k * m, 1401), data(k * n, 1402), data(m, 1403));
+    let lhs_t = Strided::lhs(&a_t, 0, 1, m);
+    let rhs = Strided::rhs(&b, 0, n, 1);
+    let rows: Vec<_> = (0..k).map(|p| b[p * n..].as_ptr()).collect();
+    let bp = RowPtrs { rows: &rows, n, pack: false };
+    let map = ColumnMap { wp: n, ow: n };
+    for act in [Some(UnaryOp::Silu), Some(UnaryOp::Sigmoid)] {
+        let epi = Some(BiasAct { bias: Some(&bias), act });
+        let mut want = vec![f32::NAN; m * n];
+        gemm_ex(m, n, k, &lhs_t, &rhs, &mut want, n, false, 4, epi);
+        let mut got = vec![f32::NAN; m * n];
+        gemm_rows(m, k, &lhs_t, &bp, &mut got, map, 4, epi);
+        assert_eq!(bits(&got), bits(&want), "gemm_rows direct multi-superblock {act:?}");
+    }
+}

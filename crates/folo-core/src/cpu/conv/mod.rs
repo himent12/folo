@@ -24,7 +24,9 @@ use std::thread::LocalKey;
 
 use rayon::prelude::*;
 
-use super::gemm::{BiasAct, RowPtrs, Strided, gemm_ex, gemm_rows};
+use super::gemm::{
+    BiasAct, MR, PACK_BUDGET, RowPtrs, Strided, gemm_ex, gemm_ex_packed_a, gemm_rows, pack_a_panels_into,
+};
 use crate::backend::Conv2dParams;
 use crate::cpu::par_chunks;
 use depthwise::depthwise_forward;
@@ -39,6 +41,7 @@ pub use up2x::try_project_up2x;
 #[cfg(test)]
 pub(crate) use winograd::calls as winograd_calls;
 pub(crate) use winograd::{transform_weights, uses_winograd, winograd_forward, winograd_forward_at};
+pub use winograd4::uses_winograd4_3x3;
 #[cfg(test)]
 pub(crate) use winograd4::{calls4 as winograd4_calls, transform_weights4, transform4_attempts};
 pub(crate) use winograd4::{try_transform_weights4, uses_winograd4, winograd4_forward, winograd4_forward_at};
@@ -211,6 +214,44 @@ fn for_each_image(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static POINTWISE_PACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn pointwise_pack_count() -> usize {
+    POINTWISE_PACKS.get()
+}
+
+/// Whether a fused inference pointwise conv caches MR-packed A panels on the weight tensor.
+pub(crate) fn uses_packed_pointwise_a(g: &ConvGeom) -> bool {
+    !crate::is_grad_enabled()
+        && g.is_pointwise()
+        && g.og() >= MR
+        && g.kdim() >= 32
+        && g.p
+            .groups
+            .checked_mul(g.og().div_ceil(MR))
+            .and_then(|v| v.checked_mul(MR))
+            .and_then(|v| v.checked_mul(g.kdim()))
+            .is_some_and(|v| v <= PACK_BUDGET)
+}
+
+/// Pack pointwise weights `[O, C/groups, 1, 1]` into `[groups][og.div_ceil(MR)][kdim][MR]` panels.
+pub(crate) fn pack_pointwise_weights(wt: &[f32], g: &ConvGeom) -> Vec<f32> {
+    #[cfg(test)]
+    POINTWISE_PACKS.with(|c| c.set(c.get() + 1));
+    let (og, kdim, groups) = (g.og(), g.kdim(), g.p.groups);
+    let pm = og.div_ceil(MR);
+    let per_grp = pm * kdim * MR;
+    let mut out = vec![0.0f32; groups * per_grp];
+    for grp in 0..groups {
+        pack_a_panels_into(wt, grp * og * kdim, og, kdim, &mut out[grp * per_grp..(grp + 1) * per_grp]);
+    }
+    out
+}
+
 /// Forward conv2d into `out` (`[N, O, OH, OW]`): overwritten, or accumulated into if `accumulate`.
 pub(crate) fn conv2d_forward(
     x: &[f32],
@@ -221,13 +262,15 @@ pub(crate) fn conv2d_forward(
     epi: Option<ChannelEpilogue<'_>>,
 ) {
     let part = [ConvPart::contiguous(x, g.c, g.h * g.w)];
-    conv2d_forward_parts(ConvInput { parts: &part }, wt, out, g, accumulate, epi);
+    conv2d_forward_parts_with_packed(ConvInput { parts: &part }, wt, None, out, g, accumulate, epi);
 }
 
-/// [`conv2d_forward`] over the channel concatenation of the parts of `x`, reading each part in place.
-pub(crate) fn conv2d_forward_parts(
+/// [`conv2d_forward`] over the channel concatenation of the parts of `x`, reading each part in place,
+/// optionally reusing cached MR-packed pointwise weights `packed_a`.
+pub(crate) fn conv2d_forward_parts_with_packed(
     x: ConvInput<'_>,
     wt: &[f32],
+    packed_a: Option<&[f32]>,
     out: &mut [f32],
     g: &ConvGeom,
     accumulate: bool,
@@ -244,6 +287,7 @@ pub(crate) fn conv2d_forward_parts(
     let scratch = if !accumulate && !g.is_pointwise() { shifted_scratch(g) } else { 0 };
     // Read the thread-local grad mode before splitting images across Rayon workers.
     let pack = !accumulate && g.pack_shifted_panels();
+    let per_grp_packed = og.div_ceil(MR) * kdim * MR;
     for_each_image(out, g.o * ohw, g.n, scratch, |img, out_img, threads| {
         let planes = x.planes(img, hw);
         for grp in 0..g.p.groups {
@@ -257,7 +301,22 @@ pub(crate) fn conv2d_forward_parts(
                 gemm_rows(og, kdim, &a, &b, c, sr.map, threads, rows);
                 super::recycle(sr.buf);
             } else if g.is_pointwise() {
-                gemm_ex(og, ohw, kdim, &a, &PlaneRows { planes }, c, ohw, accumulate, threads, rows);
+                if let Some(pa) = packed_a {
+                    gemm_ex_packed_a(
+                        og,
+                        ohw,
+                        kdim,
+                        &pa[grp * per_grp_packed..(grp + 1) * per_grp_packed],
+                        &PlaneRows { planes },
+                        c,
+                        ohw,
+                        accumulate,
+                        threads,
+                        rows,
+                    );
+                } else {
+                    gemm_ex(og, ohw, kdim, &a, &PlaneRows { planes }, c, ohw, accumulate, threads, rows);
+                }
             } else {
                 gemm_ex(og, ohw, kdim, &a, &Im2Col { planes, g: *g }, c, ohw, accumulate, threads, rows);
             }

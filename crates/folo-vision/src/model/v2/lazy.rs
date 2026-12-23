@@ -118,7 +118,7 @@ impl FoloV2Model {
                     offset,
                     wants,
                     want_strides,
-                    true,
+                    Some((bx.conv1.in_channels, bx.conv1.out_channels)),
                     || bx.forward_box_only(x),
                     |sites, field| {
                         let h0 = rep_conv_at(&bx.conv0, x, field)?;
@@ -227,7 +227,11 @@ impl FoloV2Model {
         if need.iter().all(Vec::is_empty) {
             return Ok(vec![ImageCandidates::empty(wants, want_strides); b]);
         }
-        let tile = if h >= 24 && w >= 24 { 4 } else { 2 };
+        let tile = if folo_core::cpu::uses_winograd4_3x3(bx.conv1.in_channels, bx.conv1.out_channels, h, w) {
+            4
+        } else {
+            2
+        };
         let (box_raw, iou_raw) = match build_sparse_sites_and_field(need, b, h, w, tile)? {
             Some((sites_t, field_t)) => {
                 let h0 = rep_conv_at(&bx.conv0, x, &field_t)?;
@@ -471,5 +475,98 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// `FoloV2Model` candidate-first parity at P5 `20x20` (`640x640` input) under `poison_uninit(true)` when
+    /// `conv1` takes Winograd F(4x4) (`96->96`, `C*O = 9216 >= 8192`), and verifying stock `folo2-s`'s `32->32`
+    /// `conv1` stays on `tile = 2` (non-F(4x4)).
+    #[test]
+    fn lazy_v2_p5_20x20_f4_matches_dense_under_poison() {
+        folo_core::cpu::poison_uninit(true);
+        let mut rng = Rng::seed(909);
+        let mut m = FoloV2Model::with_rng(
+            FoloV2Config::new("s", 5).unwrap().with_head(HeadMode::O2m).with_iou_head(true),
+            &mut rng,
+        )
+        .unwrap();
+        let (h, w) = (20usize, 20usize);
+        let stock_c1 = &m.head.levels[2].box_branch.conv1;
+        assert!(
+            !folo_core::cpu::uses_winograd4_3x3(stock_c1.in_channels, stock_c1.out_channels, h, w),
+            "stock folo2-s 32->32 conv1 should stay on tile=2 at 20x20"
+        );
+        // Upgrade P5 box branch to `96->96` (`9216 >= 8192`) so `conv1` takes Winograd F(4x4) at 20x20.
+        let c_in = m.head.levels[2].box_branch.conv0.in_channels;
+        let mut init = crate::model::blocks::Init::new(&mut rng);
+        m.head.levels[2].box_branch =
+            crate::model::v2::BoxBranchV2::new(c_in, 96, m.head.reg_max, true, &mut init);
+        m.eval();
+        m.fuse().unwrap();
+        let lv = &m.head.levels[2];
+        assert!(folo_core::cpu::uses_winograd4_3x3(
+            lv.box_branch.conv1.in_channels,
+            lv.box_branch.conv1.out_channels,
+            h,
+            w,
+        ));
+        let feat = Tensor::rand_uniform([1, c_in, h, w], -1.0, 1.0, &mut rng);
+        let pts = [(0, 0), (3, 3), (4, 4), (7, 8), (19, 19)];
+        let need: Vec<Vec<crate::model::predict::Found>> =
+            vec![pts.iter().map(|&(y, x)| ((y * w + x) as u32, 0, 0.9)).collect()];
+        assert!(
+            super::build_sparse_sites_and_field(&need, 1, h, w, 4).unwrap().is_some(),
+            "expected sparse F(4x4) execution rather than dense fallback"
+        );
+        let nms = NmsConfig { conf: 0.01, iou: 0.7, max_det: 100, ..NmsConfig::default() };
+        let _g = no_grad();
+        let got = m
+            .run_box_iou_level_cpu(
+                2,
+                &feat,
+                &need,
+                0,
+                m.head.reg_max,
+                HeadMode::O2m,
+                &nms,
+                DEFAULT_IOU_FUSION_ALPHA,
+                m.dfl_wants(&nms),
+                m.wants_strides(&nms),
+            )
+            .unwrap();
+        let (dense_box, dense_iou) = lv.box_branch.forward_box_iou(&feat).unwrap();
+        let dense_iou = dense_iou.unwrap();
+        let mut want_cands = Vec::new();
+        dense_box
+            .with_f32_slice(|rg| {
+                dense_iou.with_f32_slice(|ig| {
+                    let mut bins = vec![0f32; m.head.reg_max];
+                    for &(j, raw_class, p_cls) in &need[0] {
+                        let j = j as usize;
+                        let (score, _) =
+                            super::super::iou::fuse_one_cls_iou(p_cls, ig[j], DEFAULT_IOU_FUSION_ALPHA);
+                        if !nms.score_passes(score, nms.candidate_conf_for_class(raw_class)) {
+                            continue;
+                        }
+                        let pt = [(j % w) as f32 + 0.5, (j / w) as f32 + 0.5];
+                        let (bbox, _, _, _) = crate::model::predict::dfl_box(
+                            &mut bins,
+                            |r| rg[r * h * w + j],
+                            pt,
+                            lv.stride as f32,
+                            m.dfl_wants(&nms),
+                        );
+                        want_cands.push((j as u32, score.to_bits(), bbox.to_array().map(f32::to_bits)));
+                    }
+                })
+            })
+            .unwrap()
+            .unwrap();
+        assert!(!want_cands.is_empty());
+        let got_cands: Vec<_> = got[0]
+            .cands
+            .iter()
+            .map(|c| (c.anchor, c.score.to_bits(), c.bbox.to_array().map(f32::to_bits)))
+            .collect();
+        assert_eq!(got_cands, want_cands);
     }
 }
