@@ -196,8 +196,8 @@ function SplitPreview(props: {
           ) : null}
         </div>
       ) : props.error ? (
-        <div class="preview-err-row" role="alert" data-preview-error>
-          <p class="preview-err"><CircleAlert size={14} strokeWidth={1.75} aria-hidden="true" /><span>{props.error}</span></p>
+        <div class="preview-err-row" data-preview-error>
+          <p class="preview-err" role="alert"><CircleAlert size={14} strokeWidth={1.75} aria-hidden="true" /><span>{props.error}</span></p>
           {props.onretry ? <Button size="sm" variant="ghost" onclick={props.onretry} data-preview-retry>Retry</Button> : null}
         </div>
       ) : props.summary ? (
@@ -254,7 +254,7 @@ function SplitPreview(props: {
   );
 }
 
-const RESERVED_TEST_WARN_RE = /^\d+ reserved untouched test frames? (?:is|are) still unreviewed\b/;
+const RESERVED_TEST_WARN_RE = /^\d+ reserved untouched test frame(?:\(s\)|s)? (?:is|are) still unreviewed\b/;
 
 export function DatasetDialog(props: DatasetDialogProps) {
   const open = bindable(props, 'open', false), uid = createUniqueId(), status = new DialogStatus();
@@ -265,7 +265,8 @@ export function DatasetDialog(props: DatasetDialogProps) {
   const valClips = signal<string[]>([]), testClips = signal<string[]>([]);
   const busy = signal(false), touched = signal(false), taken = signal<ReadonlySet<string>>(new Set());
   const preview = signal<LabelSplitSummary | null>(null), previewKey = signal<string | null>(null);
-  const previewBusy = signal(false), previewError = signal<string | null>(null), previewUnsupported = signal(false);
+  const previewBusy = signal(false), previewError = signal<string | null>(null), previewUnsupportedEpoch = signal<number | null>(null);
+  const previewUnsupported = computed(() => previewUnsupportedEpoch.get() === hub.epoch);
   const previewRetry = signal(0);
   let opening = 0, edited = false, userEditedReviewedOnly = false, userEditedStrategy = false;
   let lookup: Promise<void> = Promise.resolve();
@@ -286,7 +287,11 @@ export function DatasetDialog(props: DatasetDialogProps) {
     const avail = new Set(clips.get());
     return testClips.get().filter((c) => avail.has(c));
   });
-  const reviewedCount = computed(() => (props.images ?? []).reduce((n, i) => n + (i.status === 'labeled' && i.reviewed ? 1 : 0), 0));
+  const imageSplitSig = computed(() =>
+    (props.images ?? [])
+      .map((i) => `${i.id}:${i.status}:${i.reviewed ? 1 : 0}:${i.provenance?.clip ?? ''}:${i.provenance?.split_hint ?? ''}:${i.provenance?.timestamp_ms ?? ''}`)
+      .join('|'),
+  );
   const legacyServer = computed(() => hub.lacks('label_video_splits') || previewUnsupported.get());
   const jobId = computed(() => props.job.id);
 
@@ -307,7 +312,7 @@ export function DatasetDialog(props: DatasetDialogProps) {
         previewKey.set(null);
         previewBusy.set(false);
         previewError.set(null);
-        previewUnsupported.set(false);
+        previewUnsupportedEpoch.set(null);
       });
       return;
     }
@@ -324,7 +329,7 @@ export function DatasetDialog(props: DatasetDialogProps) {
       valClips.set([]); testClips.set([]);
       lastNumericKey = '15|6';
       touched.set(false); busy.set(false); taken.set(new Set()); edited = false;
-      preview.set(null); previewKey.set(null); previewError.set(null); previewUnsupported.set(false);
+      preview.set(null); previewKey.set(null); previewError.set(null); previewUnsupportedEpoch.set(null);
       const seq = ++opening;
       lookup = hub.api.datasets().then((list) => {
         if (seq !== opening || !open.peek()) return;
@@ -348,6 +353,14 @@ export function DatasetDialog(props: DatasetDialogProps) {
   onCleanup(() => { opening++; stopPreview(); });
 
   const temporal = computed(() => !legacyServer.get() && strategy.get() === 'temporal_blocks');
+  effect(() => {
+    if (!temporal.get()) {
+      untrack(() => {
+        if (guardBadInput.peek()) guardBadInput.set(false);
+        if (dedupBadInput.peek()) dedupBadInput.set(false);
+      });
+    }
+  });
   const guardParsed = computed(() => {
     if (!temporal.get()) return { value: null, error: null };
     if (guardBadInput.get()) return { value: null, error: 'Enter 0 to 86,400, or leave blank.' };
@@ -389,7 +402,7 @@ export function DatasetDialog(props: DatasetDialogProps) {
     labeled: props.job.counts.labeled,
     pending: props.job.counts.pending,
     failed: props.job.counts.failed,
-    reviewed: reviewedCount.get(),
+    imagesSig: imageSplitSig.get(),
     val: val.get(),
     reviewedOnly: reviewedOnly.get(),
     strategy: strategy.get(),
@@ -407,13 +420,13 @@ export function DatasetDialog(props: DatasetDialogProps) {
     const key = currentPreviewKey.get();
     const numericKey = `${guardGap.get() ?? ''}|${dedupDist.get() ?? ''}`;
     const invalid = paramError.get();
-    const lacksSplits = hub.lacks('label_video_splits');
+    const legacy = legacyServer.get();
     const epochNow = hub.epoch;
     void previewRetry.get();
 
     untrack(() => {
       stopPreview();
-      if (lacksSplits) {
+      if (legacy) {
         preview.set(null);
         previewKey.set(null);
         previewBusy.set(false);
@@ -437,7 +450,6 @@ export function DatasetDialog(props: DatasetDialogProps) {
         previewAbort = ctrl;
         previewBusy.set(true);
         previewError.set(null);
-        previewUnsupported.set(false);
         const req = buildRequest(false);
         pendingPreview = hub.api.previewLabelDataset(id, req, ctrl.signal).then(
           (summary) => {
@@ -453,7 +465,7 @@ export function DatasetDialog(props: DatasetDialogProps) {
             preview.set(null);
             previewKey.set(null);
             if (err instanceof ApiError && (err.status === 404 || err.status === 501)) {
-              previewUnsupported.set(true);
+              previewUnsupportedEpoch.set(epochNow);
             } else {
               previewError.set(err instanceof Error ? err.message : 'Could not preview the split.');
             }

@@ -152,7 +152,7 @@ export function ProvenanceBadge(props: ProvenanceBadgeProps) {
             </span>
           ) : null}
           <For each={shownReasons.get()}>
-            {(r) => <span class={`pchip tone-${reasonTone(r())}`} data-reason={r()} title={reasonLabel(r())}>{reasonLabel(r())}</span>}
+            {(r) => <span class={`pchip tone-${reasonTone(r())}`} data-reason={r()}>{reasonLabel(r())}</span>}
           </For>
           {overflow.get() > 0 ? <span class="pchip tone-neutral num">+{overflow.get()}</span> : null}
         </span>
@@ -189,7 +189,7 @@ export function ProvenancePanel(props: ProvenancePanelProps) {
   return (
     <section class="prov-panel" aria-label="Video provenance" data-provenance-panel>
       <div class="prov-head">
-        <h4>Video provenance</h4>
+        <h3>Video provenance</h3>
         {props.provenance.split_hint ? <Badge tone={splitTone(props.provenance.split_hint)}>{splitHintLabel(props.provenance.split_hint)}</Badge> : null}
       </div>
 
@@ -262,7 +262,7 @@ css`
 
   .prov-panel { display: grid; gap: var(--space-2); padding: var(--space-3); border: 1px solid var(--line-panel); border-radius: var(--radius-md); background: var(--bg-inset); }
   .prov-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); min-width: 0; }
-  .prov-head h4 { font-size: var(--type-md-size); font-weight: var(--weight-semibold); color: var(--text-primary); }
+  .prov-head h3 { font-size: var(--type-md-size); font-weight: var(--weight-semibold); color: var(--text-primary); }
   .prov-facts { display: grid; gap: var(--space-1); }
   .prov-fact { display: grid; grid-template-columns: 64px minmax(0, 1fr); align-items: baseline; gap: var(--space-2); font-size: var(--type-sm-size); line-height: var(--type-sm-line); }
   .prov-fact dt { color: var(--text-tertiary); }

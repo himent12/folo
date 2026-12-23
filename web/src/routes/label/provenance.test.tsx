@@ -570,7 +570,7 @@ describe('DatasetDialog leakage-safe options and live preview', () => {
       excluded_guard_gap: 0,
       excluded_near_duplicates: 0,
       ...(req.reviewed_only && req.split_strategy === 'temporal_blocks'
-        ? { warnings: ['1 reserved untouched test frame is still unreviewed (holdout.jpg). Review or remove reserved test frames before exporting with reviewed_only.'] }
+        ? { warnings: ['1 reserved untouched test frame(s) are still unreviewed (holdout.jpg); review or remove them before exporting with reviewed_only so cross-split deduplication and guard gaps protect the test holdout.'] }
         : {}),
     }));
     const createSpy = vi.spyOn(hub.api, 'createLabelDataset');
@@ -633,18 +633,22 @@ describe('DatasetDialog leakage-safe options and live preview', () => {
       hub.features = prevFeatures;
     }
 
-    // 2. 404 preview fallback hides unsupported controls and allows classic export.
+    // 2. 404 preview fallback stays sticky across validation-share changes (no extra 404 or control flicker) and allows classic export.
     env.resetSubcase();
-    vi.spyOn(hub.api, 'previewLabelDataset').mockRejectedValue(new ApiError(404, 'not_found', 'no preview'));
+    const p404 = vi.spyOn(hub.api, 'previewLabelDataset').mockRejectedValue(new ApiError(404, 'not_found', 'no preview'));
     const c404 = vi.spyOn(hub.api, 'createLabelDataset');
     const done404 = vi.fn();
     env.open(DatasetDialog, { open: true, job, images: plainImages, oncreated: done404 });
     await until(() => !!document.querySelector('[data-preview-legacy]'), '404 legacy fallback');
     expect(switchByLabel('Reviewed truth only')).toBeNull();
+    click(q<HTMLButtonElement>('dialog[open] [aria-label="Validation share"] [role="radio"]:not([aria-checked="true"])'));
+    await settle();
+    expect(p404).toHaveBeenCalledTimes(1);
+    expect(switchByLabel('Reviewed truth only')).toBeNull();
     expect(createBtn().disabled).toBe(false);
     submitForm();
     await vi.waitFor(() => expect(done404).toHaveBeenCalled());
-    expect(c404).toHaveBeenCalledWith('lb_51d0', { name: 'fasteners-review', val_fraction: 0.2 });
+    expect(c404).toHaveBeenCalledWith('lb_51d0', { name: 'fasteners-review', val_fraction: expect.any(Number) });
 
     // 3. Mid-open proposal arrival flips `reviewedOnly` to true unless the user explicitly opted out.
     env.resetSubcase();
@@ -719,6 +723,14 @@ describe('DatasetDialog leakage-safe options and live preview', () => {
     flushSync();
     await until(() => reqs.length >= 3, 'pruned clip preview');
     expect(reqs.at(-1)?.val_clips).toBeUndefined();
+
+    // Same-count SSE review swap (one train frame reviewed, one reserved test frame unreviewed) still invalidates preview!
+    const beforeSwapCalls = reqs.length;
+    clipProps.images = clipProps.images!.map((im) =>
+      im.provenance?.split_hint === 'test' ? { ...im, reviewed: false } : im,
+    );
+    flushSync();
+    await until(() => reqs.length > beforeSwapCalls, 'same-count review swap refreshes preview');
 
     // Out-of-range / non-integer numeric inputs show validation errors and disable Create.
     typeInput(q<HTMLInputElement>('dialog[open] input[id$="-dedup"]'), '1.5');
