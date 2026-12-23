@@ -266,6 +266,8 @@ export default function BeforeAfterPanel(props: { s: VideoWorkflowState }) {
     if (!s.evalDatasetId.get().trim()) return 'Select a dataset to evaluate on';
     if (!s.evalBeforeModelId.get().trim()) return 'Select a before (baseline) model';
     if (!s.evalAfterModelId.get().trim()) return 'Select an after (fine-tuned) model';
+    const mismatch = s.evalClassMismatch.get();
+    if (mismatch) return mismatch;
     return null;
   });
 
@@ -321,6 +323,13 @@ export default function BeforeAfterPanel(props: { s: VideoWorkflowState }) {
                 <Input id={`${uid}-iou`} type="number" min={0.05} max={0.99} step={0.05} bind:value={s.evalIou} disabled={s.evaluating.get()} />
               </Field>
             </div>
+
+            {s.evalClassMismatch.get() ? (
+              <div class="banner warn" role="status" data-eval-class-mismatch>
+                <TriangleAlert size={16} aria-hidden="true" />
+                <span>{s.evalClassMismatch.get()}</span>
+              </div>
+            ) : null}
 
             {s.evalError.get() ? <ErrorState error={s.evalError.get()} title="Evaluation failed" compact /> : null}
 

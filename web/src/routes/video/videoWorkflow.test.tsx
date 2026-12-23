@@ -440,12 +440,17 @@ describe('Video active learning: Step 4 honest matched-settings before/after eva
   it('renders untouched_test improvement, honest regression, checkpoint_val disclosure, and unmatched setting alerts', async () => {
     const api = new MockApi('normal', 0);
     const allDatasets = await api.datasets();
+    const allModels = await api.models();
     const baseDs = allDatasets[0]!;
     const dsWithTest = { ...baseDs, id: 'ds_test_ok', name: 'court-with-test', classes: ['player', 'ball'], splits: { train: 20, val: 6, test: 8 } };
     const dsNoTest = { ...baseDs, id: 'ds_val_only', name: 'court-val-only', classes: ['player', 'ball'], splits: { train: 20, val: 6, test: 0 } };
+    const mBefore = { ...allModels[0]!, id: 'm_court_base', name: 'court-base', classes: ['player', 'ball'] };
+    const mAfter = { ...allModels[1]!, id: 'm_court_ft', name: 'court-ft', classes: ['player', 'ball'] };
 
     vi.spyOn(api, 'datasets').mockResolvedValue([dsWithTest, dsNoTest]);
     vi.spyOn(api, 'dataset').mockImplementation(async (id) => (id === dsNoTest.id ? dsNoTest : dsWithTest));
+    vi.spyOn(api, 'models').mockResolvedValue([mBefore, mAfter]);
+    vi.spyOn(api, 'model').mockImplementation(async (id) => (id === mAfter.id ? mAfter : mBefore));
 
     let mode: 'improved' | 'regressed' | 'val_only' | 'unmatched' = 'improved';
     let valCall = 0;

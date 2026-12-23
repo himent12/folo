@@ -297,6 +297,13 @@ export default function FootagePanel(props: { s: VideoWorkflowState }) {
               </Field>
             </div>
 
+            {s.compareClassWarning.get() ? (
+              <div class="banner warn" role="status" data-compare-class-warning>
+                <TriangleAlert size={16} aria-hidden="true" />
+                <span>{s.compareClassWarning.get()}</span>
+              </div>
+            ) : null}
+
             <Field label="Inference runtime" hint="Choose server /api/predict or in-browser folo-wasm when bundled.">
               <Segmented label="Inference runtime" wrap bind:value={s.runtime} options={runtimeOptions.get()} disabled={s.scanning.get()} />
             </Field>

@@ -15,6 +15,7 @@ import {
   startConfirmedFineTune, UnreviewedTestHoldoutError, waitForTrainingRun, type EvaluateBeforeAfterResult,
 } from '$lib/video/handoff';
 import { datasetsChanged } from '../datasets/changes';
+import { classesMatchExactOrder, formatClassListPreview } from './classMap';
 import {
   clampFloat, clampInt, isAbort, type EvalResultContext, type LaunchedRunContext, type VideoStep,
 } from './helpers';
@@ -48,8 +49,11 @@ export function createReviewAndEvalState(deps: ReviewGateDeps) {
   let runWatchAbort: AbortController | null = null;
   let evalAbort: AbortController | null = null;
   let runLaunchSeq = 0;
+  let stopSeq = 0;
   let lastJobKey = '';
   let lastPreviewStaticKey = '';
+  let lastJobEffectEpoch = hub.epoch;
+  let lastPreviewEffectEpoch = hub.epoch;
 
   // ---------- Step 3 signals ----------
   const activeJobId = signal<string>('');
@@ -92,13 +96,23 @@ export function createReviewAndEvalState(deps: ReviewGateDeps) {
   const activeRun = signal<Run | null>(null);
   const launchedRunContext = signal<LaunchedRunContext | null>(null);
   const runWatchError = signal<unknown>(null);
-  const stoppingRun = signal(false);
+  const stoppingRunId = signal<string | null>(null);
 
+  const stoppingRun = computed(() => {
+    const id = activeRun.get()?.id;
+    return Boolean(id && stoppingRunId.get() === id);
+  });
   const fineTuneBaseModel = computed<Model | null>(() => (deps.models.data ?? []).find((m) => m.id === fineTuneBaseModelId.get()) ?? null);
   const activeExportedDataset = computed<Dataset | null>(() => {
     const ds = exportedDataset.get();
     const jobId = activeJobId.get().trim();
     return ds && jobId && exportedForJobId.get() === jobId ? ds : null;
+  });
+  const fineTuneClassMismatch = computed<string | null>(() => {
+    const ds = activeExportedDataset.get();
+    const base = fineTuneBaseModel.get();
+    if (!ds || !base || classesMatchExactOrder(ds.classes, base.classes)) return null;
+    return `Exported dataset classes ${formatClassListPreview(ds.classes)} do not match base checkpoint "${base.name}" classes ${formatClassListPreview(base.classes)} in exact order. Fine-tuning can adapt the detection head, but Step 4 /api/val requires matching class lists in identical order to score "${base.name}" on this dataset.`;
   });
   const randomDiscardsHoldout = computed(() => exportSplitStrategy.get() === 'random' && reservedTestTotal.get() > 0);
   const blockedByRandomHoldout = computed(() => randomDiscardsHoldout.get() && !allowRandomDiscardHoldout.get());
@@ -115,6 +129,22 @@ export function createReviewAndEvalState(deps: ReviewGateDeps) {
   const evalError = signal<unknown>(null);
   const evalResult = signal<EvaluateBeforeAfterResult | null>(null);
   const evalResultContext = signal<EvalResultContext | null>(null);
+
+  const evalClassMismatch = computed<string | null>(() => {
+    const ds = (deps.datasets.data ?? []).find((d) => d.id === evalDatasetId.get().trim());
+    const before = (deps.models.data ?? []).find((m) => m.id === evalBeforeModelId.get().trim());
+    const after = (deps.models.data ?? []).find((m) => m.id === evalAfterModelId.get().trim());
+    if (!ds) return null;
+    const issues: string[] = [];
+    if (before && !classesMatchExactOrder(ds.classes, before.classes)) {
+      issues.push(`before model "${before.name}" has ${formatClassListPreview(before.classes)}`);
+    }
+    if (after && (!before || after.id !== before.id) && !classesMatchExactOrder(ds.classes, after.classes)) {
+      issues.push(`after model "${after.name}" has ${formatClassListPreview(after.classes)}`);
+    }
+    if (issues.length === 0) return null;
+    return `Cannot run /api/val: dataset "${ds.name}" has classes ${formatClassListPreview(ds.classes)}, but ${issues.join(' and ')} (server requires identical class names in the same order).`;
+  });
 
   function clearPreviewTimer(): void {
     if (previewTimer !== null) { clearTimeout(previewTimer); previewTimer = null; }
@@ -139,6 +169,8 @@ export function createReviewAndEvalState(deps: ReviewGateDeps) {
     exporting.set(false);
     exportedDataset.set(null);
     exportedForJobId.set(null);
+    fineTuneRunName.set('');
+    startRunError.set(null);
     allowRandomDiscardHoldout.set(false);
     confirmFineTuneOpen.set(false);
     pendingTrainConfig.set(null);
@@ -158,6 +190,13 @@ export function createReviewAndEvalState(deps: ReviewGateDeps) {
     const tick = jobRefreshTick.get();
     const epoch = hub.epoch;
     const confirmed = deps.videoSplitsConfirmed.get();
+    if (epoch !== lastJobEffectEpoch) {
+      lastJobEffectEpoch = epoch;
+      if (jobId) {
+        untrack(() => { activeJobId.set(''); clearJobScopedState(); });
+      }
+      return;
+    }
     const jobKey = `${epoch}:${jobId}`;
 
     if (jobKey !== lastJobKey) {
@@ -221,11 +260,11 @@ export function createReviewAndEvalState(deps: ReviewGateDeps) {
         unreviewedTestImages.set(unrevTest);
         reservedTestTotal.set(reservedCount);
 
-        if (job.dataset_id && exportedForJobId.peek() !== jobId) {
+        if (job.dataset_id && (exportedForJobId.peek() !== jobId || exportedDataset.peek()?.id !== job.dataset_id)) {
           const known = deps.datasets.data?.find((d) => d.id === job.dataset_id)
             ?? await tok.api.dataset(job.dataset_id, ctrl.signal).catch(() => null);
           if (!deps.isCurrent(tok) || jobAbort !== ctrl || activeJobId.peek().trim() !== jobId) return;
-          if (known && exportedForJobId.peek() !== jobId) {
+          if (known && (exportedForJobId.peek() !== jobId || exportedDataset.peek()?.id !== known.id)) {
             exportedDataset.set(known);
             exportedForJobId.set(jobId);
             if (!fineTuneRunName.peek().trim()) fineTuneRunName.set(`${known.name}-ft`);
@@ -270,6 +309,17 @@ export function createReviewAndEvalState(deps: ReviewGateDeps) {
     const tick = jobRefreshTick.get();
     const epoch = hub.epoch;
     const confirmed = deps.videoSplitsConfirmed.get();
+    if (epoch !== lastPreviewEffectEpoch) {
+      lastPreviewEffectEpoch = epoch;
+      untrack(() => {
+        clearPreviewTimer();
+        previewAbort?.abort(); previewAbort = null;
+        previewLoading.set(false);
+        previewError.set(null);
+        splitPreview.set(null);
+      });
+      return;
+    }
 
     if (!jobId || !confirmed) {
       untrack(() => {
@@ -358,6 +408,28 @@ export function createReviewAndEvalState(deps: ReviewGateDeps) {
     exportError.set(null);
     try {
       const strategy = exportSplitStrategy.peek();
+      if (strategy === 'random' && !allowRandomDiscardHoldout.peek()) {
+        // Re-verify live reserved test frames before Random export so uploads into the same job
+        // or another session cannot bypass the explicit holdout-retirement confirmation.
+        let liveReserved = 0;
+        let offset = 0;
+        for (;;) {
+          const page = await tok.api.labelImages(jobId, { offset, limit: 1000 }, ctrl.signal);
+          if (!deps.isCurrent(tok) || exportAbort !== ctrl || activeJobId.peek().trim() !== jobId) return;
+          for (const im of page.images) {
+            if (im.provenance?.split_hint === 'test') liveReserved++;
+          }
+          offset += page.images.length;
+          if (offset >= page.total || page.images.length === 0) break;
+        }
+        reservedTestTotal.set(liveReserved);
+        if (liveReserved > 0) {
+          exportError.set(new Error(
+            `Cannot export with Random split: this job has ${liveReserved} reserved untouched test ${liveReserved === 1 ? 'frame' : 'frames'}. Confirm retiring the untouched test holdout or switch back to Temporal blocks.`,
+          ));
+          return;
+        }
+      }
       const req = buildVideoDatasetRequest({
         name: exportDatasetName.peek().trim() || undefined,
         valFraction: Number(exportValFraction.peek()),
@@ -470,6 +542,7 @@ export function createReviewAndEvalState(deps: ReviewGateDeps) {
     try {
       const run = await startConfirmedFineTune(tok.api, cfg, true);
       if (!deps.isCurrent(tok) || launchId !== runLaunchSeq) return;
+      stoppingRunId.set(null);
       activeRun.set(run);
       launchedRunContext.set(launchCtx);
       runsChanged();
@@ -483,19 +556,35 @@ export function createReviewAndEvalState(deps: ReviewGateDeps) {
     }
   }
 
+  function openRunEvaluation(): void {
+    const ctx = launchedRunContext.peek();
+    const run = activeRun.peek();
+    if (ctx) {
+      evalDatasetId.set(ctx.datasetId);
+      evalBeforeModelId.set(ctx.baseModelId);
+      evalImgsz.set(ctx.imgsz);
+    }
+    if (run?.model_id) evalAfterModelId.set(run.model_id);
+    evalResult.set(null);
+    evalResultContext.set(null);
+    evalError.set(null);
+    deps.step.set('eval');
+  }
+
   async function stopActiveRun(): Promise<void> {
     const cur = activeRun.peek();
-    if (!cur || stoppingRun.peek()) return;
+    if (!cur || stoppingRunId.peek() === cur.id) return;
     const tok = deps.captureToken();
     const targetRunId = cur.id;
-    stoppingRun.set(true);
+    const myStop = ++stopSeq;
+    stoppingRunId.set(targetRunId);
     try {
       const updated = await tok.api.stopRun(targetRunId);
       if (deps.isCurrent(tok) && activeRun.peek()?.id === targetRunId) activeRun.set(updated);
     } catch (err) {
       if (deps.isCurrent(tok) && activeRun.peek()?.id === targetRunId) runWatchError.set(err);
     } finally {
-      if (deps.isCurrent(tok) && activeRun.peek()?.id === targetRunId) stoppingRun.set(false);
+      if (myStop === stopSeq && deps.isAlive()) stoppingRunId.set(null);
     }
   }
 
@@ -505,6 +594,11 @@ export function createReviewAndEvalState(deps: ReviewGateDeps) {
     const beforeId = evalBeforeModelId.peek().trim();
     const afterId = evalAfterModelId.peek().trim();
     if (!dsId || !beforeId || !afterId || evaluating.peek()) return;
+    const classIssue = evalClassMismatch.peek();
+    if (classIssue) {
+      evalError.set(new Error(classIssue));
+      return;
+    }
 
     const tok = deps.captureToken();
     evalAbort?.abort();
@@ -548,6 +642,7 @@ export function createReviewAndEvalState(deps: ReviewGateDeps) {
 
   function resetAllStep34(): void {
     runLaunchSeq++;
+    stopSeq++;
     clearJobScopedState();
     runWatchAbort?.abort(); runWatchAbort = null;
     evalAbort?.abort(); evalAbort = null;
@@ -555,12 +650,13 @@ export function createReviewAndEvalState(deps: ReviewGateDeps) {
     lastPreviewStaticKey = '';
     activeJobId.set('');
     fineTuneRunName.set('');
+    fineTuneBaseModelId.set('');
     startingRun.set(false);
     startRunError.set(null);
     activeRun.set(null);
     launchedRunContext.set(null);
     runWatchError.set(null);
-    stoppingRun.set(false);
+    stoppingRunId.set(null);
     evalDatasetId.set('');
     evalBeforeModelId.set('');
     evalAfterModelId.set('');
@@ -584,14 +680,14 @@ export function createReviewAndEvalState(deps: ReviewGateDeps) {
     splitPreview, previewLoading, previewError,
     exportDatasetName, exportSplitStrategy, exportValFraction, exportGuardGapSec, exportDedupDhash,
     exportDedupLocalLuma, exportReviewedOnly, allowRandomDiscardHoldout, randomDiscardsHoldout, blockedByRandomHoldout,
-    exporting, exportError, exportedDataset: activeExportedDataset, exportedForJobId,
+    exporting, exportError, exportedDataset: activeExportedDataset, exportedForJobId, fineTuneClassMismatch,
     fineTuneRunName, fineTuneBaseModelId, fineTuneBaseModel, fineTuneEpochs, fineTuneBatch,
     fineTuneImgsz, fineTuneLr0, fineTuneDevice, confirmFineTuneOpen, pendingTrainConfig, pendingLaunchContext,
     startingRun, startRunError, activeRun, launchedRunContext, runWatchError, stoppingRun,
     refreshJobPreview, exportReviewedDataset, requestFineTuneConfirmation, cancelFineTuneConfirmation,
-    confirmAndStartFineTune, stopActiveRun,
+    confirmAndStartFineTune, openRunEvaluation, stopActiveRun,
     evalDatasetId, evalBeforeModelId, evalAfterModelId, evalSplit, evalImgsz, evalConf, evalIou,
-    evaluating, evalError, evalResult, evalResultContext, runEvaluation,
+    evalClassMismatch, evaluating, evalError, evalResult, evalResultContext, runEvaluation,
     resetAllStep34, disposeStep34,
   };
 }

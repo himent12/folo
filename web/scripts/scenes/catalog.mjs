@@ -219,6 +219,7 @@ export const labelScenes = [
   {
     name: 'label-video-eval', path: '/datasets/label/video', viewports: VP_DM,
     setup: async (page) => {
+      await until(page, '#video-step-eval');
       await tabClick(page, '4. Before / after eval');
       await clickWhen(page, 'button[data-run-eval]:enabled');
       await until(page, '[data-eval-report]', 10000);

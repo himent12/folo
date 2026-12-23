@@ -377,7 +377,13 @@ export class MockApi extends MockServer implements Api {
   labelAgents(): Promise<LabelAgent[]> { return this.#lbl('GET /api/label/agents', () => mockAgents(this.scenario === 'all-agents'), 80); }
   labelJobs(): Promise<LabelJob[]> { return this.#lbl('GET /api/label/jobs', (l, t) => l.jobs(t)); }
   labelJob(id: string): Promise<LabelJob> { return this.#lbl(`GET /api/label/jobs/${id}`, (l, t) => l.job(id, t)); }
-  createLabelJob(body: CreateLabelJob): Promise<LabelJob> { return this.#lbl('POST /api/label/jobs', (l, t) => l.create(body, t), 300); }
+  createLabelJob(body: CreateLabelJob, signal?: AbortSignal): Promise<LabelJob> {
+    if (signal?.aborted) return Promise.reject(new DOMException('Request aborted.', 'AbortError'));
+    return this.#lbl('POST /api/label/jobs', (l, t) => {
+      if (signal?.aborted) throw new DOMException('Request aborted.', 'AbortError');
+      return l.create(body, t);
+    }, 300);
+  }
   updateLabelJob(id: string, body: UpdateLabelJob): Promise<LabelJob> { return this.#lbl(`PUT /api/label/jobs/${id}`, (l, t) => l.update(id, body, t)); }
   deleteLabelJob(id: string): Promise<void> { return this.#lbl(`DELETE /api/label/jobs/${id}`, (l, t) => l.delete(id, t)); }
   labelImages(jobId: string, q: LabelImagesQuery = {}): Promise<LabelImagePage> { return this.#lbl(`GET /api/label/jobs/${jobId}/images`, (l, t) => l.images(jobId, q, t), 90); }
@@ -390,25 +396,31 @@ export class MockApi extends MockServer implements Api {
   labelLogs(jobId: string, limit = 500): Promise<{ lines: LogLine[] }> { return this.#lbl(`GET /api/label/jobs/${jobId}/logs`, (l, t) => l.logs(jobId, limit, t), 120); }
   async labelImageUrl(jobId: string, imageId: string, thumb?: number): Promise<string> { return this.state.label.imageUrl(jobId, imageId, thumb); }
 
-  addLabelImages(jobId: string, files: File[], onprogress?: (p: UploadProgress) => void, meta?: readonly UploadImageMeta[]): Promise<LabelImagesAdded> {
+  addLabelImages(jobId: string, files: File[], onprogress?: (p: UploadProgress) => void, meta?: readonly UploadImageMeta[], signal?: AbortSignal): Promise<LabelImagesAdded> {
+    if (signal?.aborted) return Promise.reject(new DOMException('Upload aborted.', 'AbortError'));
     return this.#lbl(`POST /api/label/jobs/${jobId}/images`, async (l) => {
       const resolved = resolveUploadMeta(files, meta, badBody);
       const send = async (chunk: File[], offset: number) => {
+        if (signal?.aborted) throw new DOMException('Upload aborted.', 'AbortError');
         const chunkMeta = sliceChunkMeta(chunk, offset, resolved);
         const part = await l.upload(jobId, chunk, Date.now(), chunkMeta);
         if (this.latency > 0) await sleep(this.latency * 2);
+        if (signal?.aborted) throw new DOMException('Upload aborted.', 'AbortError');
         return part;
       };
-      return (await uploadInChunks(files, send, onprogress, resolved, { makeError: badBody })) ?? { added: [], skipped: [], job: l.job(jobId, Date.now()) };
+      return (await uploadInChunks(files, send, onprogress, resolved, { makeError: badBody }, signal)) ?? { added: [], skipped: [], job: l.job(jobId, Date.now()) };
     });
   }
 
-  previewLabelDataset(jobId: string, body: LabelDatasetRequest): Promise<LabelSplitSummary> {
+  previewLabelDataset(jobId: string, body: LabelDatasetRequest, signal?: AbortSignal): Promise<LabelSplitSummary> {
+    if (signal?.aborted) return Promise.reject(new DOMException('Request aborted.', 'AbortError'));
     return this.#lbl(`POST /api/label/jobs/${jobId}/dataset/preview`, (l, t) => l.previewDataset(jobId, body, t), 120);
   }
 
-  createLabelDataset(jobId: string, body: LabelDatasetRequest): Promise<Dataset> {
+  createLabelDataset(jobId: string, body: LabelDatasetRequest, signal?: AbortSignal): Promise<Dataset> {
+    if (signal?.aborted) return Promise.reject(new DOMException('Request aborted.', 'AbortError'));
     return this.#lbl(`POST /api/label/jobs/${jobId}/dataset`, (l, t) => {
+      if (signal?.aborted) throw new DOMException('Request aborted.', 'AbortError');
       const spec = l.dataset(jobId, body, this.state.datasets.map((d) => d.name), t);
       this.state.datasets.unshift(spec);
       l.announce(jobId, t);

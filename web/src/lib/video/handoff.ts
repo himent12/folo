@@ -44,6 +44,7 @@ export interface UploadVideoSelectionOptions {
   /** When `false` (default), throws `ReservedTestUploadConflictError` if any reserved `test` frame is skipped on ingest. */
   allowSkippedTest?: boolean;
   onProgress?: (p: UploadProgress) => void;
+  signal?: AbortSignal;
 }
 
 export interface UploadVideoSelectionResult {
@@ -215,12 +216,14 @@ export async function uploadVideoSelectionToJob(
   api: Pick<Api, 'createLabelJob' | 'addLabelImages'>,
   opts: UploadVideoSelectionOptions,
 ): Promise<UploadVideoSelectionResult> {
+  if (opts.signal?.aborted) throw new DOMException('Upload aborted.', 'AbortError');
   let jobId = opts.existingJobId?.trim();
   if (!jobId) {
     const jobName = opts.jobName?.trim();
     if (!jobName) throw new Error('uploadVideoSelectionToJob requires either `existingJobId` or a non-empty `jobName`.');
     if (!opts.classes || opts.classes.length === 0) throw new Error('uploadVideoSelectionToJob requires at least one class when creating a new job.');
-    const created = await api.createLabelJob({ name: jobName, classes: [...opts.classes], instructions: opts.instructions ?? '' });
+    const created = await api.createLabelJob({ name: jobName, classes: [...opts.classes], instructions: opts.instructions ?? '' }, opts.signal);
+    if (opts.signal?.aborted) throw new DOMException('Upload aborted.', 'AbortError');
     jobId = created.id;
   }
 
@@ -268,7 +271,8 @@ export async function uploadVideoSelectionToJob(
     metas.push(prepared.meta);
   }
 
-  const added = await api.addLabelImages(jobId, files, opts.onProgress, metas);
+  if (opts.signal?.aborted) throw new DOMException('Upload aborted.', 'AbortError');
+  const added = await api.addLabelImages(jobId, files, opts.onProgress, metas, opts.signal);
   const skippedTestFrames = added.skipped.filter((s) => reservedTestNames.has(s.file));
   const warnings: string[] = [];
   let testUploadConflict: string | null = null;
@@ -357,7 +361,8 @@ export async function exportReviewedVideoDataset(
     const detail = reasons.length > 0 ? ` (${reasons.join(', ')})` : '';
     throw new Error(`Cannot export dataset from job "${jobId}": 0 training images eligible${detail}.`);
   }
-  const dataset = await api.createLabelDataset(jobId, req);
+  if (signal?.aborted) throw new DOMException('Export aborted.', 'AbortError');
+  const dataset = await api.createLabelDataset(jobId, req, signal);
   return { preview, dataset };
 }
 

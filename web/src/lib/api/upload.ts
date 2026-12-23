@@ -260,13 +260,19 @@ export async function uploadInChunks<F extends { name: string; size: number }>(
   onprogress?: (p: UploadProgress) => void,
   resolved?: ResolvedUploadMeta,
   limits?: UploadChunkLimits,
+  signal?: AbortSignal,
 ): Promise<LabelImagesAdded | null> {
   const parts: LabelImagesAdded[] = [];
   let sent = 0;
   const chunks = resolved ? chunkFilesWithMeta(files, resolved, limits) : chunkFiles(files, limits?.maxBytes, limits?.maxFiles);
   for (const chunk of chunks) {
+    if (signal?.aborted) throw new DOMException('Upload aborted.', 'AbortError');
     try { parts.push(await send(chunk, sent)); }
-    catch (e) { const done = mergeAdded(parts); throw done ? new UploadIncomplete(done, files.length - sent, e) : e; }
+    catch (e) {
+      if ((e instanceof DOMException || e instanceof Error) && e.name === 'AbortError') throw e;
+      const done = mergeAdded(parts);
+      throw done ? new UploadIncomplete(done, files.length - sent, e) : e;
+    }
     sent += chunk.length;
     onprogress?.({ sent, total: files.length });
   }

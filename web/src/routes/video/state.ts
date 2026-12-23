@@ -24,7 +24,10 @@ import {
 } from '$lib/video/scanner';
 import { labelUnavailable } from '../label/Dialogs';
 import { probeVideoFrameStep } from '../playground/media';
-import { resolveUploadClassMapping, type UploadClassMappingResult } from './classMap';
+import {
+  alignCompareBoxesToPrimary, classesMatchExactOrder, countSharedClassNames, resolveUploadClassMapping,
+  type UploadClassMappingResult,
+} from './classMap';
 import { consumePendingVideoHandoff } from './handoffStore';
 import {
   clampFloat, clampInt, createDemoLoopedStressClip, createDemoThreeClips, isAbort, NONE_OPTION,
@@ -126,6 +129,15 @@ export function createVideoActiveLearningState() {
     const id = compareModelId.get();
     return id && id !== NONE_OPTION ? (models.data ?? []).find((m) => m.id === id) ?? null : null;
   });
+  const compareClassWarning = computed<string | null>(() => {
+    const primary = primaryModel.get();
+    const compare = compareModel.get();
+    if (!primary || !compare || primary.id === compare.id) return null;
+    if (countSharedClassNames(primary.classes, compare.classes) === 0) {
+      return `Comparison model "${compare.name}" shares no class names with "${primary.name}". Every detection from "${compare.name}" will count as a disagreement.`;
+    }
+    return null;
+  });
 
   // ---------- Step 2: Review queue & upload ----------
   const reasonFilter = signal<ReasonFilter>('all');
@@ -193,6 +205,56 @@ export function createVideoActiveLearningState() {
     isAlive: () => alive, captureToken, isCurrent,
   });
 
+  // ---------- Default selection seeding (reused on initial load and after Reset) ----------
+  function seedModelsDefaults(list: readonly Model[] | undefined): void {
+    if (!list || list.length === 0) return;
+    const cur = primaryModelId.peek();
+    if (!cur || !list.some((m) => m.id === cur)) {
+      const chosen = list[0]!;
+      primaryModelId.set(chosen.id);
+      if (!classesEditedByUser) uploadClasses.set([...chosen.classes]);
+    }
+    const baseCur = step34.fineTuneBaseModelId.peek();
+    if (!baseCur || !list.some((m) => m.id === baseCur)) {
+      const preferred = list.find((m) => m.id === primaryModelId.peek()) ?? list[0]!;
+      step34.fineTuneBaseModelId.set(preferred.id);
+      step34.fineTuneImgsz.set(preferred.imgsz);
+    }
+    const dsList = datasets.data;
+    const evalDs = dsList?.find((d) => d.id === step34.evalDatasetId.peek());
+    if (!step34.evalBeforeModelId.peek() || !list.some((m) => m.id === step34.evalBeforeModelId.peek())) {
+      const before = (evalDs ? list.find((m) => classesMatchExactOrder(evalDs.classes, m.classes)) : undefined)
+        ?? list.find((m) => m.id === primaryModelId.peek())
+        ?? list[0]!;
+      step34.evalBeforeModelId.set(before.id);
+      step34.evalImgsz.set(before.imgsz);
+    }
+    const beforeModel = list.find((m) => m.id === step34.evalBeforeModelId.peek()) ?? list[0]!;
+    if (!step34.evalAfterModelId.peek() || !list.some((m) => m.id === step34.evalAfterModelId.peek())) {
+      const after = list.find((m) => m.id !== beforeModel.id && classesMatchExactOrder(beforeModel.classes, m.classes))
+        ?? beforeModel;
+      step34.evalAfterModelId.set(after.id);
+    }
+  }
+
+  function seedLabelJobsDefault(list: readonly LabelJob[] | undefined): void {
+    if (!list || list.length === 0) return;
+    if (!uploadExistingJobId.peek() || !list.some((j) => j.id === uploadExistingJobId.peek())) {
+      uploadExistingJobId.set(list[0]!.id);
+    }
+  }
+
+  function seedDatasetsDefault(list: readonly { id: string; classes: readonly string[] }[] | undefined): void {
+    if (!list || list.length === 0) return;
+    if (!step34.evalDatasetId.peek() || !list.some((d) => d.id === step34.evalDatasetId.peek())) {
+      const before = (models.data ?? []).find((m) => m.id === step34.evalBeforeModelId.peek());
+      const preferred = step34.exportedDataset.peek()?.id
+        ?? (before ? list.find((d) => classesMatchExactOrder(d.classes, before.classes))?.id : undefined)
+        ?? list[0]!.id;
+      step34.evalDatasetId.set(preferred);
+    }
+  }
+
   // ---------- Reactive synchronization effects ----------
   effect(() => {
     if (!wasmSupported.get() && untrack(() => runtime.get()) !== 'server') runtime.set('server');
@@ -202,27 +264,8 @@ export function createVideoActiveLearningState() {
     const list = models.data;
     if (!list || list.length === 0) return;
     untrack(() => {
-      const cur = primaryModelId.peek();
-      if (!cur || !list.some((m) => m.id === cur)) {
-        const chosen = list[0]!;
-        primaryModelId.set(chosen.id);
-        if (!classesEditedByUser) uploadClasses.set([...chosen.classes]);
-      }
-      const baseCur = step34.fineTuneBaseModelId.peek();
-      if (!baseCur || !list.some((m) => m.id === baseCur)) {
-        const preferred = list.find((m) => m.id === primaryModelId.peek()) ?? list[0]!;
-        step34.fineTuneBaseModelId.set(preferred.id);
-        step34.fineTuneImgsz.set(preferred.imgsz);
-      }
-      if (!step34.evalBeforeModelId.peek() || !list.some((m) => m.id === step34.evalBeforeModelId.peek())) {
-        const before = list.find((m) => m.id === primaryModelId.peek()) ?? list[0]!;
-        step34.evalBeforeModelId.set(before.id);
-        step34.evalImgsz.set(before.imgsz);
-      }
-      if (!step34.evalAfterModelId.peek() || !list.some((m) => m.id === step34.evalAfterModelId.peek())) {
-        const after = list.find((m) => m.id !== step34.evalBeforeModelId.peek()) ?? list[0]!;
-        step34.evalAfterModelId.set(after.id);
-      }
+      seedModelsDefaults(list);
+      seedDatasetsDefault(datasets.data);
     });
   });
 
@@ -242,20 +285,15 @@ export function createVideoActiveLearningState() {
   effect(() => {
     const list = labelJobs.data;
     if (!list || list.length === 0) return;
-    untrack(() => {
-      if (!uploadExistingJobId.peek() || !list.some((j) => j.id === uploadExistingJobId.peek())) {
-        uploadExistingJobId.set(list[0]!.id);
-      }
-    });
+    untrack(() => seedLabelJobsDefault(list));
   });
 
   effect(() => {
     const list = datasets.data;
     if (!list || list.length === 0) return;
     untrack(() => {
-      if (!step34.evalDatasetId.peek() || !list.some((d) => d.id === step34.evalDatasetId.peek())) {
-        step34.evalDatasetId.set(step34.exportedDataset.peek()?.id ?? list[0]!.id);
-      }
+      seedDatasetsDefault(list);
+      seedModelsDefaults(models.data);
     });
   });
 
@@ -463,12 +501,24 @@ export function createVideoActiveLearningState() {
     const t0 = Date.now();
     scanElapsedMs.set(0);
     clearScanTimer();
-    scanTimer = setInterval(() => { if (isCurrent(tok) && scanAbort === ctrl) scanElapsedMs.set(Date.now() - t0); }, 200);
+    const myTimer = setInterval(() => { if (isCurrent(tok) && scanAbort === ctrl) scanElapsedMs.set(Date.now() - t0); }, 200);
+    scanTimer = myTimer;
 
     try {
       const compare = compareModel.peek();
       const detector = buildDetector(tok, primary, ctrl.signal);
-      const compareDetector = compare && compare.id !== primary.id ? buildDetector(tok, compare, ctrl.signal) : null;
+      const rawCompareDetector = compare && compare.id !== primary.id ? buildDetector(tok, compare, ctrl.signal) : null;
+      const compareDetector: FrameDetector | null = rawCompareDetector && compare
+        ? {
+          modelId: rawCompareDetector.modelId,
+          modelName: rawCompareDetector.modelName,
+          async detect(frame, sig) {
+            const boxes = await rawCompareDetector.detect(frame, sig);
+            return alignCompareBoxesToPrimary(boxes, compare.classes, primary.classes);
+          },
+          dispose: rawCompareDetector.dispose ? () => rawCompareDetector.dispose?.() : undefined,
+        }
+        : null;
       const wrappedSources: VideoFrameSource[] = ready.map((entry) => ({
         clip: entry.clip,
         durationMs: entry.durationMs,
@@ -542,7 +592,7 @@ export function createVideoActiveLearningState() {
       if (isAbort(err)) scanCancelled.set(true);
       else scanError.set(err);
     } finally {
-      clearScanTimer();
+      if (scanTimer === myTimer) clearScanTimer();
       if (scanAbort === ctrl) {
         scanAbort = null;
         if (alive) scanning.set(false);
@@ -625,13 +675,14 @@ export function createVideoActiveLearningState() {
         compareModelId: meta.compareModelId,
         compareModelName: meta.compareModelName,
         allowSkippedTest: false,
+        signal: ctrl.signal,
         onProgress: (p) => { if (isCurrent(tok) && myUpload === uploadSeq) uploadProgress.set(p); },
       });
       if (!isCurrent(tok) || myUpload !== uploadSeq) return;
       uploadResult.set(uploaded);
       step34.activeJobId.set(uploaded.job.id);
       step34.exportDatasetName.set(uploaded.job.name);
-      void labelJobs.refresh();
+      step34.refreshJobPreview();
       toast.success('Frames uploaded to Labeling', `${uploaded.added.added.length} added to ${uploaded.job.name}`);
     } catch (err) {
       if (!isCurrent(tok) || myUpload !== uploadSeq || isAbort(err)) return;
@@ -652,9 +703,14 @@ export function createVideoActiveLearningState() {
     handoffNote.set(null);
     classesEditedByUser = false;
     uploadJobName.set('');
+    uploadClasses.set([]);
     uploadClassDraft.set('');
     uploadInstructions.set('');
     resetServerBoundState();
+    // Re-seed defaults from already-loaded resources on the current server so Steps 1, 2, and 4 stay immediately usable.
+    seedModelsDefaults(models.data);
+    seedLabelJobsDefault(labelJobs.data);
+    seedDatasetsDefault(datasets.data);
     step.set('footage');
   }
 
@@ -690,7 +746,7 @@ export function createVideoActiveLearningState() {
     webgpu, wasmSupported, wasmDisabledReason,
     // Step 1
     clips, readyClips, hasSyntheticClips, hasLoopedStressClip, dragging,
-    primaryModelId, compareModelId, primaryModel, compareModel, runtime,
+    primaryModelId, compareModelId, primaryModel, compareModel, compareClassWarning, runtime,
     reviewBudget, maxSamples, guardGapSec, dedupDhashDistance, dedupLocalLuma,
     scanning, scanProgress, scanElapsedMs, scanError, scanCancelled, scanResult, previewUrls,
     addFiles, clearClips, removeClip, setClipRole, loadDemoClips, startScan, cancelScan,

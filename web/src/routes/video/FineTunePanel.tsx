@@ -370,6 +370,13 @@ export default function FineTunePanel(props: { s: VideoWorkflowState }) {
             <Select id={`${uid}-device`} bind:value={s.fineTuneDevice} options={deviceOptions.get()} disabled={s.startingRun.get()} />
           </Field>
 
+          {s.fineTuneClassMismatch.get() ? (
+            <div class="banner warn" role="status" data-finetune-class-warning>
+              <TriangleAlert size={16} aria-hidden="true" />
+              <span>{s.fineTuneClassMismatch.get()}</span>
+            </div>
+          ) : null}
+
           {s.startRunError.get() ? <ErrorState error={s.startRunError.get()} title="Could not start fine-tuning run" compact /> : null}
 
           <div class="action-row">
@@ -404,7 +411,7 @@ export default function FineTunePanel(props: { s: VideoWorkflowState }) {
                   ) : null}
                   <Button size="sm" variant="secondary" iconRight={ExternalLink} href={href(`/runs/${s.activeRun.get()!.id}`)}>Open run</Button>
                   {s.activeRun.get()!.status === 'completed' ? (
-                    <Button size="sm" variant="primary" iconRight={ArrowRight} onclick={() => s.step.set('eval')}>Evaluate before vs after</Button>
+                    <Button size="sm" variant="primary" iconRight={ArrowRight} onclick={() => s.openRunEvaluation()}>Evaluate before vs after</Button>
                   ) : null}
                 </div>
               </div>
@@ -459,6 +466,12 @@ export default function FineTunePanel(props: { s: VideoWorkflowState }) {
             <div><dt>Device</dt><dd>{s.pendingTrainConfig.get()!.device}</dd></div>
           </dl>
         ) : null}
+        {s.fineTuneClassMismatch.get() ? (
+          <div class="banner warn confirm-warn" role="status" data-confirm-class-warning>
+            <TriangleAlert size={16} aria-hidden="true" />
+            <span>{s.fineTuneClassMismatch.get()}</span>
+          </div>
+        ) : null}
       </Dialog>
     </div>
   );
@@ -497,6 +510,7 @@ css`
   .run-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); }
   .run-meta { font-size: var(--type-sm-size); color: var(--text-secondary); }
   .confirm-summary { display: grid; gap: var(--space-3); }
+  .confirm-warn { margin-top: var(--space-3); }
   .confirm-summary > div { display: grid; gap: 2px; }
   .confirm-summary dt { font-size: var(--type-sm-size); color: var(--text-tertiary); font-weight: var(--weight-medium); }
   .confirm-summary dd { color: var(--text-primary); }

@@ -1,4 +1,5 @@
-// Pure class-name validation and remapping for video active-learning proposals uploaded to Labeling.
+// Pure class-name validation, comparison alignment, and exact-order checks for Video Active Learning.
+import type { ScoredBox } from '$lib/api/types';
 import type { SelectedVideoFrame } from '$lib/video/scanner';
 
 export type UploadClassMappingResult =
@@ -121,4 +122,61 @@ export function resolveUploadClassMapping(
     remappedBoxCount: sel.remappedBoxes + rep.remappedBoxes,
     remappedPairs: [...remappedPairs.values()],
   };
+}
+
+/**
+ * Aligns a comparison detector's boxes onto the primary detector's class index space by case-insensitive
+ * class name so two checkpoints with different class orderings do not score false class disagreements.
+ * Compare-only classes not present in `primaryClasses` receive deterministic negative sentinel indices.
+ */
+export function alignCompareBoxesToPrimary(
+  boxes: readonly ScoredBox[],
+  compareClasses: readonly string[],
+  primaryClasses: readonly string[],
+): ScoredBox[] {
+  if (boxes.length === 0) return [];
+  const primaryIndexByNorm = new Map<string, number>();
+  for (let i = 0; i < primaryClasses.length; i++) {
+    const key = primaryClasses[i]!.trim().toLowerCase();
+    if (key && !primaryIndexByNorm.has(key)) primaryIndexByNorm.set(key, i);
+  }
+  const extraKeyIndex = new Map<string, number>();
+  return boxes.map((box) => {
+    const rawName = box.name?.trim() || compareClasses[box.class]?.trim() || '';
+    if (rawName) {
+      const norm = rawName.toLowerCase();
+      const mapped = primaryIndexByNorm.get(norm);
+      if (mapped !== undefined) {
+        return { ...box, class: mapped, name: primaryClasses[mapped]! };
+      }
+      let extra = extraKeyIndex.get(norm);
+      if (extra === undefined) {
+        extra = -(extraKeyIndex.size + 1);
+        extraKeyIndex.set(norm, extra);
+      }
+      return { ...box, class: extra, name: rawName };
+    }
+    return { ...box, class: -(10_000 + Math.max(0, box.class)) };
+  });
+}
+
+/** Counts shared case-insensitive class names between two detector class lists. */
+export function countSharedClassNames(a: readonly string[], b: readonly string[]): number {
+  const setA = new Set(a.map((c) => c.trim().toLowerCase()).filter(Boolean));
+  let shared = 0;
+  for (const c of new Set(b.map((x) => x.trim().toLowerCase()).filter(Boolean))) {
+    if (setA.has(c)) shared++;
+  }
+  return shared;
+}
+
+/** Returns true iff two class lists match in exact length and exact order (required by `/api/val`). */
+export function classesMatchExactOrder(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((c, i) => c === b[i]);
+}
+
+/** Formats a concise class-list preview for compatibility warnings. */
+export function formatClassListPreview(classes: readonly string[], max = 6): string {
+  const head = classes.slice(0, max).join(', ');
+  return classes.length > max ? `[${head}, +${classes.length - max} more]` : `[${head}]`;
 }
