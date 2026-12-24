@@ -3,8 +3,9 @@
 use std::path::Path;
 
 use crate::common::{
-    StopAfter, log_messages, run_and_assert_resume_bit_exact, save_v2_iou_seed_checkpoint, shapes_cfg,
-    synth_train_data, train_opts, weights_hash,
+    StopAfter, log_messages, module_bits, run_and_assert_resume_bit_exact,
+    run_and_assert_resume_bit_exact_with, save_v2_iou_seed_checkpoint, shapes_cfg, synth_train_data,
+    train_opts, weights_hash,
 };
 use crate::resume;
 use folo_data::AugmentConfig;
@@ -266,4 +267,169 @@ fn folo2_distillation_cross_family_iou_head_context_and_resume() {
         "folo2 distill resume",
     );
     assert!(log_messages(&log_b2).iter().any(|l| l.contains("distilling from")));
+}
+
+fn v2_teacher_scale_file(dir: &TestDir, scale: &str, nc: usize, seed: u64) -> String {
+    let mut m =
+        FoloV2Model::with_rng(FoloV2Config::new(scale, nc).unwrap(), &mut folo_core::rng::Rng::seed(seed))
+            .unwrap();
+    m.set_classes(teacher_classes(nc)).unwrap();
+    m.fuse().unwrap();
+    let path = dir.join(format!("teacher-v2-{scale}-{nc}-{seed}.folo"));
+    m.save(&path).unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+#[test]
+fn folo2_cwd_and_cross_scale_cross_kd_resume_and_zero_export_cost() {
+    use folo_nn::Module;
+    use folo_nn::io::{FloatDType, FoloFile, ModelFile};
+
+    let dir = TestDir::new("distill-cwd-cross");
+    // Flagship large teacher (`folo2-l`: c_box=64, c_cls=128, neck=[256, 512, 512])
+    // distilling into nano student (`folo2-n`: c_box=32, c_cls=64, neck=[64, 128, 192]).
+    let teacher_l = v2_teacher_scale_file(&dir, "l", 2, 101);
+    let tiny_data = synth_train_data(&shapes_cfg(2, 1, 64, 13, &["circle", "square"]));
+    let mut distill = DistillConfig::new(&teacher_l);
+    distill.cwd_gain = 0.75;
+    distill.cwd_temperature = 3.5;
+    distill.cross_kd_gain = 0.5;
+    let cfg = TrainConfig { batch: 2, nbs: 2, workers: 0, distill: Some(distill), ..micro_v2(2) };
+
+    // Baseline student param count and zero-adapter inference export check.
+    let baseline_n = FoloV2Model::new(FoloV2Config::new("n", 2).unwrap()).unwrap();
+    let baseline_params = baseline_n.num_parameters();
+    let mut baseline_fused = FoloV2Model::new(FoloV2Config::new("n", 2).unwrap()).unwrap();
+    baseline_fused.fuse().unwrap();
+    let baseline_fused_params = baseline_fused.num_parameters();
+
+    let init_adapter_bits = std::cell::RefCell::new(Vec::new());
+    let init_student_bits = std::cell::RefCell::new(Vec::new());
+    let (dir_a, dir_b) = (dir.join("a"), dir.join("b"));
+    let (log_a, log_b2) = run_and_assert_resume_bit_exact_with(
+        cfg.clone(),
+        &tiny_data,
+        &dir_a,
+        &dir_b,
+        "folo2-l -> folo2-n CWD + cross-scale CrossKD",
+        |t| {
+            let ad = t.distill_adapters().expect("CWD + cross-scale CrossKD adapters attached");
+            assert!(ad.has_cwd() && ad.has_cross_kd());
+            // Optimizer groups contain both model and adapter params (weights -> decay, biases -> bias).
+            let opt_names: Vec<&str> =
+                t.param_groups().iter().flat_map(|g| g.params.iter().map(|(n, _)| n.as_str())).collect();
+            for (name, _) in ad.named_parameters() {
+                assert!(opt_names.contains(&name.as_str()), "missing adapter param {name} in optimizer");
+            }
+            // EMA never tracks distill_adapter.* tensors.
+            if let Some(ema) = t.ema_detector() {
+                assert!(!ema.named_tensors().iter().any(|nt| nt.name.starts_with("distill_adapter.")));
+            }
+            *init_adapter_bits.borrow_mut() = module_bits(ad);
+            *init_student_bits.borrow_mut() = module_bits(t.detector());
+        },
+        |resumed| {
+            let ad = resumed.distill_adapters().expect("resumed trainer keeps adapters");
+            assert!(ad.has_cwd() && ad.has_cross_kd());
+            // Adapters actually updated during epoch 1 (non-zero gradients flowed into them!).
+            assert_ne!(
+                module_bits(ad),
+                *init_adapter_bits.borrow(),
+                "adapter weights must update during training"
+            );
+            assert_ne!(
+                module_bits(resumed.detector()),
+                *init_student_bits.borrow(),
+                "student weights must update"
+            );
+        },
+    );
+
+    let msgs_a = log_messages(&log_a);
+    assert!(
+        msgs_a
+            .iter()
+            .any(|l| l.contains("cwd_gain 0.75 (T=3.5)") && l.contains("cross_kd_gain 0.5 (1x1 adapted)"))
+    );
+    assert!(msgs_a.iter().any(|l| l.starts_with("epoch 1: distillation cls") && l.contains("cwd ")));
+    assert!(
+        log_messages(&log_b2)
+            .iter()
+            .any(|l| l.starts_with("epoch 2: distillation cls") && l.contains("cwd "))
+    );
+
+    // Checkpoint persists distill_adapter.* tensors, NEVER ema.distill_adapter.*.
+    let ckpt = dir_a.join("weights/last.folo");
+    let ckpt_file = ModelFile::open(&ckpt).unwrap();
+    let ckpt_names: Vec<&str> = ckpt_file.tensor_infos().iter().map(|i| i.name.as_str()).collect();
+    assert!(ckpt_names.iter().any(|n| n.starts_with("distill_adapter.cwd.")));
+    assert!(ckpt_names.iter().any(|n| n.starts_with("distill_adapter.cross_box.")));
+    assert!(ckpt_names.iter().any(|n| n.starts_with("distill_adapter.cross_cls.")));
+    assert!(!ckpt_names.iter().any(|n| n.starts_with("ema.distill_adapter.")));
+
+    // Exported inference `.folo` (fused and unfused) has ZERO distill_adapter tensors and identical param count.
+    let direct_det = folo_vision::model::Detector::open(&ckpt).unwrap();
+    assert_eq!(direct_det.num_parameters(), baseline_params);
+    let fused_out = dir.join("exported-fused.folo");
+    direct_det.as_v2().unwrap().export(&fused_out, FloatDType::F32).unwrap();
+    let unfused_out = dir.join("exported-unfused.folo");
+    FoloFile::open(&ckpt).unwrap().export(&unfused_out, FloatDType::F32, false).unwrap();
+    for (name, path, want_params) in [
+        ("exported-fused.folo", &fused_out, baseline_fused_params),
+        ("exported-unfused.folo", &unfused_out, baseline_params),
+    ] {
+        let ef = ModelFile::open(path).unwrap();
+        assert!(
+            !ef.tensor_infos().iter().any(|i| i.name.contains("distill_adapter")),
+            "{name} must contain ZERO distill_adapter tensors"
+        );
+        let det = folo_vision::model::Detector::open(path).unwrap();
+        assert_eq!(det.num_parameters(), want_params, "{name} parameter count mismatch");
+    }
+}
+
+#[test]
+fn multi_teacher_ensemble_training_and_cwd_resume_override() {
+    let dir = TestDir::new("distill-ensemble");
+    let t1 = v2_teacher_scale_file(&dir, "n", 2, 201);
+    let t2 = v2_teacher_scale_file(&dir, "s", 2, 202);
+    let ens_spec = format!("{t1},{t2}");
+
+    let (h1, _) = train(with_teacher(micro_v2(1), &t1));
+    let (h2, _) = train(with_teacher(micro_v2(1), &t2));
+    let mut ens_d = DistillConfig::new(&ens_spec);
+    ens_d.cwd_gain = 0.5;
+    let ens_cfg = TrainConfig { distill: Some(ens_d), ..micro_v2(1) };
+    let (h_ens_a, log_ens) = train(ens_cfg.clone());
+    let (h_ens_b, _) = train(ens_cfg);
+    assert_eq!(h_ens_a, h_ens_b, "multi-teacher ensemble training must be deterministic");
+    assert_ne!(h_ens_a, h1);
+    assert_ne!(h_ens_a, h2);
+    assert!(log_ens.iter().any(|l| l.contains("2-teacher ensemble")));
+    assert!(log_ens.iter().any(|l| l.contains("CWD target primary teacher 0")));
+
+    // Turning CWD + CrossKD ON at resume from a non-distilled checkpoint attaches adapters cleanly.
+    let run_dir = dir.join("resume-enable-cwd");
+    Trainer::new(
+        micro_v2(2),
+        data(),
+        TrainOptions { after_epoch: Some(Box::new(StopAfter(1))), ..train_opts(Some(&run_dir)).0 },
+    )
+    .unwrap()
+    .run()
+    .unwrap();
+    let ckpt = run_dir.join("weights/last.folo");
+    let mut ov = DistillConfig::new(&t2);
+    ov.cwd_gain = 0.5;
+    ov.cross_kd_gain = 0.25;
+    let (opts, log) = train_opts(Some(&run_dir));
+    let mut resumed =
+        Trainer::resume(&ckpt, data(), opts, ResumeOverrides { distill: Some(ov), ..Default::default() })
+            .unwrap();
+    assert!(resumed.distill_adapters().is_some_and(|a| a.has_cwd() && !a.has_cross_kd()));
+    let summary = resumed.run().unwrap();
+    assert_eq!(summary.epochs_completed, 2);
+    assert!(
+        log_messages(&log).iter().any(|l| l.starts_with("epoch 2: distillation cls") && l.contains("cwd "))
+    );
 }

@@ -334,3 +334,319 @@ fn invalid_checkpoints_and_resume_mismatches() {
     .unwrap();
     assert_eq!(opened.checkpoint().unwrap().optim.param_steps.get("backbone.stem.conv.weight"), Some(&0));
 }
+
+struct FakeAdapters(Conv2d);
+
+impl Module for FakeAdapters {
+    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
+        f("distill_adapter.cwd.p3", &self.0);
+    }
+}
+
+#[test]
+fn distill_adapters_checkpoint_resume_and_export_exclusion() {
+    let make_run = |seed: u64, with_adapters: bool| {
+        let mut rng = Rng::seed(seed);
+        let model = net(3, &mut rng);
+        let ema = ModelEma::new(net(3, &mut Rng::seed(seed + 100)), &model).unwrap();
+        let adapters = with_adapters.then(|| {
+            FakeAdapters(Conv2d::try_new(Conv2dConfig::new(3, 3, 1), &mut Rng::seed(seed ^ 99)).unwrap())
+        });
+        let mut sg = StandardGroups::from_module(&model);
+        if let Some(ad) = &adapters {
+            let ag = StandardGroups::from_module(ad);
+            sg.decay.extend(ag.decay);
+            sg.bn.extend(ag.bn);
+            sg.bias.extend(ag.bias);
+        }
+        let opt = AdamW::new(sg.into_groups(0.01, 0.9, 5e-4)).unwrap();
+        let mut params = model.parameters();
+        if let Some(ad) = &adapters {
+            params.extend(ad.parameters());
+        }
+        let acc = GradAccumulator::new(&params);
+        let rng_state = RngState { seed, streams: [("data".to_string(), Rng::seed(seed ^ 0xda7a))].into() };
+        (model, adapters, opt, default_sched(), ema, acc, rng_state)
+    };
+    let step = |model: &Sequential,
+                adapters: Option<&FakeAdapters>,
+                opt: &mut AdamW,
+                sched: &mut LrSchedule,
+                ema: &mut ModelEma<Sequential>,
+                acc: &mut GradAccumulator,
+                rng: &mut RngState,
+                n: usize| {
+        for _ in 0..n {
+            let data = rng.streams.get_mut("data").unwrap();
+            let x = Tensor::randn([2, 3, 8, 8], 0.0, 1.0, data);
+            let mut loss = model.forward(&x).unwrap().square().unwrap().mean_all().unwrap();
+            if let Some(ad) = adapters {
+                let al = ad.0.forward(&x).unwrap().square().unwrap().mean_all().unwrap();
+                loss = loss.add(&al).unwrap();
+            }
+            acc.add(&loss.backward().unwrap()).unwrap();
+            sched.apply(opt);
+            opt.step(acc).unwrap();
+            ema.update(model).unwrap();
+            sched.advance();
+            acc.zero();
+        }
+    };
+    let snap =
+        |model: &Sequential, adapters: Option<&FakeAdapters>, opt: &AdamW, ema: &ModelEma<Sequential>| {
+            let mut s = state_bits(model);
+            if let Some(ad) = adapters {
+                s.extend(state_bits(ad));
+            }
+            s.extend(state_bits(ema.module()).into_iter().map(|(n, b)| (format!("ema.{n}"), b)));
+            s.extend(opt.state_tensors().unwrap().into_iter().map(|(n, t)| (n, bits(&t))));
+            s
+        };
+
+    let (m1, a1, mut o1, mut s1, mut e1, mut acc1, mut r1) = make_run(11, true);
+    step(&m1, a1.as_ref(), &mut o1, &mut s1, &mut e1, &mut acc1, &mut r1, 2);
+    let train_json = serde_json::json!({ "epochs": 2, "batch": 2 });
+    let parts = CheckpointParts {
+        model: &m1,
+        ema: Some(&e1),
+        optimizer: &o1,
+        schedule: &s1,
+        rng: &r1,
+        epoch: 1,
+        best: BestState { epoch: 0, fitness: Some(0.25) },
+        train_config: &train_json,
+    };
+    let (map, tensors) = checkpoint_contents_with_adapters(
+        &meta(FileKind::Checkpoint, 3),
+        &parts,
+        a1.as_ref().map(|a| a as &dyn Module),
+    )
+    .unwrap();
+    let ckpt_path = tmp("distill-adapter-ckpt.folo");
+    safetensors::write_file(&ckpt_path, Some(&map), &tensors).unwrap();
+
+    // Checkpoint holds distill_adapter.* and optim.distill_adapter.*, never ema.distill_adapter.*.
+    let file = ModelFile::open(&ckpt_path).unwrap();
+    let names: Vec<&str> = file.tensor_infos().iter().map(|i| i.name.as_str()).collect();
+    assert!(names.contains(&"distill_adapter.cwd.p3.weight"));
+    assert!(names.contains(&"distill_adapter.cwd.p3.bias"));
+    assert!(names.contains(&"optim.distill_adapter.cwd.p3.weight.exp_avg"));
+    assert!(!names.iter().any(|n| n.starts_with("ema.distill_adapter.")));
+
+    // Exported inference weights contain ZERO distill_adapter.* tensors.
+    let exported = tmp("distill-adapter-export.folo");
+    file.export(&exported, FloatDType::F32).unwrap();
+    let ef = ModelFile::open(&exported).unwrap();
+    assert!(!ef.tensor_infos().iter().any(|i| i.name.starts_with("distill_adapter.")));
+
+    // FileKind::Weights rejects distill_adapter.* tensors.
+    let mut bad_w = map.clone();
+    bad_w.insert("folo.kind".into(), "weights".into());
+    let adapter_only: Vec<_> = tensors
+        .iter()
+        .filter(|(n, _)| !n.starts_with("ema.") && !n.starts_with("optim.") && !n.starts_with("sched."))
+        .cloned()
+        .collect();
+    assert!(rewrite(&bad_w, &adapter_only).is_err());
+
+    // Strict bit-exact resume restores model, adapters, EMA, and optimizer identically.
+    step(&m1, a1.as_ref(), &mut o1, &mut s1, &mut e1, &mut acc1, &mut r1, 2);
+    let want = snap(&m1, a1.as_ref(), &o1, &e1);
+    let (m2, a2, mut o2, _, mut e2, mut acc2, _) = make_run(77, true);
+    let res = file
+        .resume_with_distill_adapters(
+            &m2,
+            a2.as_ref().map(|a| a as &dyn Module),
+            &mut o2,
+            Some(&mut e2),
+            Some(classes(3)),
+            false,
+        )
+        .unwrap();
+    let (mut s2, mut r2) = (res.schedule, res.rng);
+    step(&m2, a2.as_ref(), &mut o2, &mut s2, &mut e2, &mut acc2, &mut r2, 2);
+    assert_snapshots_eq(&snap(&m2, a2.as_ref(), &o2, &e2), &want, "distill adapter strict resume");
+
+    // Without allow_adapter_change, dropping adapters on resume fails; with allow_adapter_change=true it succeeds.
+    let (m3, _, mut o3, _, mut e3, _, _) = make_run(88, false);
+    assert!(
+        file.resume_with_distill_adapters(&m3, None, &mut o3, Some(&mut e3), Some(classes(3)), false)
+            .is_err()
+    );
+    file.resume_with_distill_adapters(&m3, None, &mut o3, Some(&mut e3), Some(classes(3)), true).unwrap();
+}
+
+#[test]
+fn musgd_distill_adapters_checkpoint_resume_strict_and_change() {
+    let make_musgd = |seed: u64, with_adapters: bool, momentum: f64, normuon: bool| {
+        let model = net(3, &mut Rng::seed(seed));
+        let ema = ModelEma::new(net(3, &mut Rng::seed(seed + 100)), &model).unwrap();
+        let adapters = with_adapters.then(|| {
+            FakeAdapters(Conv2d::try_new(Conv2dConfig::new(3, 3, 1), &mut Rng::seed(seed ^ 99)).unwrap())
+        });
+        let mut sg = StandardGroups::from_module(&model);
+        if let Some(ad) = &adapters {
+            let ag = StandardGroups::from_module(ad);
+            sg.decay.extend(ag.decay);
+            sg.bn.extend(ag.bn);
+            sg.bias.extend(ag.bias);
+            sg.depthwise.extend(ag.depthwise);
+        }
+        let mut opt = MuSgd::new(sg.into_groups(0.01, momentum, 5e-4)).unwrap();
+        if normuon {
+            opt = opt.with_normuon(0.95).unwrap();
+        }
+        let mut params = model.parameters();
+        if let Some(ad) = &adapters {
+            params.extend(ad.parameters());
+        }
+        let acc = GradAccumulator::new(&params);
+        let rng = RngState { seed, streams: [("data".to_string(), Rng::seed(seed ^ 0xda7a))].into() };
+        (model, adapters, opt, default_sched(), ema, acc, rng)
+    };
+    let step = |model: &Sequential,
+                adapters: Option<&FakeAdapters>,
+                opt: &mut MuSgd,
+                sched: &mut LrSchedule,
+                ema: &mut ModelEma<Sequential>,
+                acc: &mut GradAccumulator,
+                rng: &mut RngState,
+                n: usize| {
+        for _ in 0..n {
+            let data = rng.streams.get_mut("data").unwrap();
+            let x = Tensor::randn([2, 3, 8, 8], 0.0, 1.0, data);
+            let mut loss = model.forward(&x).unwrap().square().unwrap().mean_all().unwrap();
+            if let Some(ad) = adapters {
+                let al = ad.0.forward(&x).unwrap().square().unwrap().mean_all().unwrap();
+                loss = loss.add(&al).unwrap();
+            }
+            acc.add(&loss.backward().unwrap()).unwrap();
+            sched.apply(opt);
+            opt.step(acc).unwrap();
+            ema.update(model).unwrap();
+            sched.advance();
+            acc.zero();
+        }
+    };
+    let snap =
+        |model: &Sequential, adapters: Option<&FakeAdapters>, opt: &MuSgd, ema: &ModelEma<Sequential>| {
+            let mut s = state_bits(model);
+            if let Some(ad) = adapters {
+                s.extend(state_bits(ad));
+            }
+            s.extend(state_bits(ema.module()).into_iter().map(|(n, b)| (format!("ema.{n}"), b)));
+            s.extend(opt.state_tensors().unwrap().into_iter().map(|(n, t)| (n, bits(&t))));
+            s
+        };
+    let save_ckpt = |path: &Path,
+                     model: &Sequential,
+                     adapters: Option<&FakeAdapters>,
+                     opt: &MuSgd,
+                     sched: &LrSchedule,
+                     ema: &ModelEma<Sequential>,
+                     rng: &RngState| {
+        let train_json = serde_json::json!({ "epochs": 2, "batch": 2 });
+        let parts = CheckpointParts {
+            model,
+            ema: Some(ema),
+            optimizer: opt,
+            schedule: sched,
+            rng,
+            epoch: 1,
+            best: BestState { epoch: 0, fitness: Some(0.25) },
+            train_config: &train_json,
+        };
+        let (map, tensors) = checkpoint_contents_with_adapters(
+            &meta(FileKind::Checkpoint, 3),
+            &parts,
+            adapters.map(|a| a as &dyn Module),
+        )
+        .unwrap();
+        safetensors::write_file(path, Some(&map), &tensors).unwrap();
+    };
+
+    // 1. Strict bit-exact resume with MuSGD + NorMuon + DistillAdapters.
+    let (m1, a1, mut o1, mut s1, mut e1, mut acc1, mut r1) = make_musgd(21, true, 0.9, true);
+    step(&m1, a1.as_ref(), &mut o1, &mut s1, &mut e1, &mut acc1, &mut r1, 2);
+    let ckpt_ad = tmp("musgd-distill-adapter-ckpt.folo");
+    save_ckpt(&ckpt_ad, &m1, a1.as_ref(), &o1, &s1, &e1, &r1);
+
+    let f_ad = ModelFile::open(&ckpt_ad).unwrap();
+    let names: Vec<&str> = f_ad.tensor_infos().iter().map(|i| i.name.as_str()).collect();
+    assert!(names.contains(&"distill_adapter.cwd.p3.weight"));
+    assert!(names.contains(&"optim.distill_adapter.cwd.p3.weight.momentum_buffer"));
+    assert!(names.contains(&"optim.distill_adapter.cwd.p3.weight.muon_buffer"));
+    assert!(names.contains(&"optim.distill_adapter.cwd.p3.weight.normuon_v"));
+    assert!(names.contains(&"optim.distill_adapter.cwd.p3.bias.momentum_buffer"));
+    assert!(!names.iter().any(|n| n.starts_with("ema.distill_adapter.")));
+
+    step(&m1, a1.as_ref(), &mut o1, &mut s1, &mut e1, &mut acc1, &mut r1, 2);
+    let want = snap(&m1, a1.as_ref(), &o1, &e1);
+    let (m2, a2, mut o2, _, mut e2, mut acc2, _) = make_musgd(77, true, 0.9, true);
+    let res = f_ad
+        .resume_with_distill_adapters(
+            &m2,
+            a2.as_ref().map(|a| a as &dyn Module),
+            &mut o2,
+            Some(&mut e2),
+            Some(classes(3)),
+            false,
+        )
+        .unwrap();
+    let (mut s2, mut r2) = (res.schedule, res.rng);
+    step(&m2, a2.as_ref(), &mut o2, &mut s2, &mut e2, &mut acc2, &mut r2, 2);
+    assert_snapshots_eq(&snap(&m2, a2.as_ref(), &o2, &e2), &want, "musgd distill adapter strict resume");
+
+    // 2. Dropping adapters on resume with allow_adapter_change = true.
+    let (m_drop, _, mut o_drop, _, mut e_drop, mut acc_drop, _) = make_musgd(88, false, 0.9, true);
+    assert!(
+        f_ad.resume_with_distill_adapters(
+            &m_drop,
+            None,
+            &mut o_drop,
+            Some(&mut e_drop),
+            Some(classes(3)),
+            false
+        )
+        .is_err()
+    );
+    let r_drop = f_ad
+        .resume_with_distill_adapters(&m_drop, None, &mut o_drop, Some(&mut e_drop), Some(classes(3)), true)
+        .unwrap();
+    let (mut s_drop, mut rng_drop) = (r_drop.schedule, r_drop.rng);
+    step(&m_drop, None, &mut o_drop, &mut s_drop, &mut e_drop, &mut acc_drop, &mut rng_drop, 1);
+
+    // 3. Adding adapters onto a non-adapter MuSGD+NorMuon checkpoint (both momentum > 0 and momentum == 0).
+    for (tag, mom) in [("mom", 0.9), ("zero-mom", 0.0)] {
+        let (mp, _, mut op, mut sp, mut ep, mut accp, mut rp) = make_musgd(33, false, mom, true);
+        step(&mp, None, &mut op, &mut sp, &mut ep, &mut accp, &mut rp, 2);
+        let p = tmp(&format!("musgd-plain-{tag}.folo"));
+        save_ckpt(&p, &mp, None, &op, &sp, &ep, &rp);
+        let fp = ModelFile::open(&p).unwrap();
+
+        let (ma, aa, mut oa, _, mut ea, mut acca, _) = make_musgd(99, true, mom, true);
+        assert!(
+            fp.resume_with_distill_adapters(
+                &ma,
+                aa.as_ref().map(|a| a as &dyn Module),
+                &mut oa,
+                Some(&mut ea),
+                Some(classes(3)),
+                false,
+            )
+            .is_err()
+        );
+        let ra = fp
+            .resume_with_distill_adapters(
+                &ma,
+                aa.as_ref().map(|a| a as &dyn Module),
+                &mut oa,
+                Some(&mut ea),
+                Some(classes(3)),
+                true,
+            )
+            .unwrap();
+        let (mut sa, mut rnga) = (ra.schedule, ra.rng);
+        step(&ma, aa.as_ref(), &mut oa, &mut sa, &mut ea, &mut acca, &mut rnga, 2);
+    }
+}

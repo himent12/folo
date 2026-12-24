@@ -75,6 +75,39 @@ fn analytic_footprint_auto_batch_plans_limits_and_validation() {
     });
     assert!(d_o2o.fixed_bytes > d_o2m.fixed_bytes && d_o2m.per_sample_bytes > f32_fp.per_sample_bytes);
 
+    // CWD distillation adds adapter fixed bytes and pyramid/F32 working memory, and propagates from TrainConfig.
+    let no_cwd = estimate_training_footprint(&req_with("folo2-n", |r| {
+        r.teacher_arch = Some("folo2-l".into());
+        r.amp = true;
+    }))
+    .unwrap();
+    let with_cwd = estimate_training_footprint(&req_with("folo2-n", |r| {
+        r.teacher_arch = Some("folo2-l".into());
+        r.amp = true;
+        r.distill_cwd = true;
+    }))
+    .unwrap();
+    assert!(
+        with_cwd.fixed_bytes > no_cwd.fixed_bytes
+            && with_cwd.per_sample_bytes > no_cwd.per_sample_bytes
+            && with_cwd.max_single_tensor_per_sample >= no_cwd.max_single_tensor_per_sample
+    );
+    let mut cwd_tcfg = TrainConfig::for_arch("folo2-n");
+    let mut cwd_d = DistillConfig::new("t.folo");
+    cwd_d.cwd_gain = 1.0;
+    cwd_tcfg.distill = Some(cwd_d);
+    assert!(
+        AutoBatchRequest::from_train_config(&cwd_tcfg, 80, 1000, Some("folo2-l".into()), None, None)
+            .unwrap()
+            .distill_cwd
+    );
+    cwd_tcfg.distill.as_mut().unwrap().cwd_gain = 0.0;
+    assert!(
+        !AutoBatchRequest::from_train_config(&cwd_tcfg, 80, 1000, Some("folo2-l".into()), None, None)
+            .unwrap()
+            .distill_cwd
+    );
+
     // Table-driven plan cases: VRAM, storage binding, max buffer, unbounded, max_batch cap, OOM, reclaim, AMP high-res, non-divisible nbs
     let req = base_auto_batch_req("folo-n");
     let nfp = estimate_training_footprint(&req).unwrap();

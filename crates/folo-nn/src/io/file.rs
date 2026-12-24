@@ -25,6 +25,8 @@ pub enum Namespace {
     Optim,
     /// `sched.*`.
     Sched,
+    /// `distill_adapter.*`: training-only distillation adapter parameters (checkpoints only).
+    DistillAdapter,
     /// Top-level `__*`, reserved (ignored with a warning).
     Reserved,
 }
@@ -37,6 +39,7 @@ impl Namespace {
             "ema" => Self::Ema,
             "optim" => Self::Optim,
             "sched" => Self::Sched,
+            "distill_adapter" => Self::DistillAdapter,
             _ => Self::Model,
         }
     }
@@ -179,7 +182,7 @@ pub struct FoloFile {
     checkpoint: Option<CheckpointMeta>,
 }
 
-fn valid_segments(name: &str) -> bool {
+pub(crate) fn valid_segments(name: &str) -> bool {
     !name.is_empty() && !name.split('.').any(str::is_empty)
 }
 
@@ -187,7 +190,7 @@ pub(crate) fn validate_model_tensor_name(name: &str) -> Result<()> {
     ensure_err!(
         Namespace::of(name) == Namespace::Model && valid_segments(name),
         Invalid,
-        "invalid model tensor name `{name}` (must not be empty, have empty segments, or use reserved prefix `ema.`, `optim.`, `sched.`, or `__`)"
+        "invalid model tensor name `{name}` (must not be empty, have empty segments, or use reserved prefix `ema.`, `optim.`, `sched.`, `distill_adapter.`, or `__`)"
     );
     Ok(())
 }
@@ -267,6 +270,24 @@ impl FoloFile {
                 }
                 Namespace::Ema | Namespace::Optim | Namespace::Sched => {
                     ensure_err!(t.name.contains('.'), Metadata, "invalid tensor name `{}`", t.name);
+                    if meta.kind() == FileKind::Weights {
+                        non_model.push(t.name.as_str());
+                    }
+                }
+                Namespace::DistillAdapter => {
+                    ensure_err!(
+                        t.name.contains('.') && valid_segments(&t.name),
+                        Metadata,
+                        "invalid tensor name `{}`",
+                        t.name
+                    );
+                    ensure_err!(
+                        t.dtype.to_core() == Some(DType::F32),
+                        Metadata,
+                        "distill_adapter tensor `{}` is {}, expected F32",
+                        t.name,
+                        t.dtype.as_str()
+                    );
                     if meta.kind() == FileKind::Weights {
                         non_model.push(t.name.as_str());
                     }
@@ -608,6 +629,7 @@ mod tests {
             ("ema.backbone.stem.conv.weight", Namespace::Ema),
             ("optim.__step", Namespace::Optim),
             ("sched.__step", Namespace::Sched),
+            ("distill_adapter.cwd.p3.weight", Namespace::DistillAdapter),
             ("__future", Namespace::Reserved),
             ("emax.w", Namespace::Model),
         ] {

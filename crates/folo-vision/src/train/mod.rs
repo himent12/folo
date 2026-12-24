@@ -35,7 +35,7 @@ pub use events::{EventSink, channel_sink, event_record, rfc3339_now};
 pub use gauge::{GAUGE_TARGET_NORM, GaugeNormReport, apply_floor_gauge_norm};
 pub use run::{early_stopped_at, update_best};
 pub use setup::{resumed_close_mosaic, schedule_warnings};
-pub use teacher::resolve_teacher;
+pub use teacher::{resolve_teacher, resolve_teachers};
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -177,6 +177,7 @@ pub struct Trainer {
     model: Detector,
     ema: Option<ModelEma<Detector>>,
     teacher: Option<teacher::Teacher>,
+    distill_adapters: Option<crate::loss::distill::DistillAdapters>,
     opt: Box<dyn Optimizer>,
     sched: LrSchedule,
     acc: GradAccumulator,
@@ -250,6 +251,11 @@ impl Trainer {
     /// The optimizer's parameter groups.
     pub fn param_groups(&self) -> &[folo_nn::optim::ParamGroup] {
         self.opt.groups()
+    }
+    /// Training-only distillation projection adapters (`distill_adapter.*`), if CWD or cross-scale
+    /// CrossKD adapters are active.
+    pub fn distill_adapters(&self) -> Option<&crate::loss::distill::DistillAdapters> {
+        self.distill_adapters.as_ref()
     }
     /// Training batches per epoch, `nb`.
     pub fn batches_per_epoch(&self) -> usize {

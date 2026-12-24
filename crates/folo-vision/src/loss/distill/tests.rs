@@ -203,15 +203,30 @@ fn config_is_validated() {
         assert!(c.validate().is_ok(), "{c:?}");
     }
     let c: DistillConfig = serde_json::from_str(r#"{"teacher":"t.folo"}"#).unwrap();
-    assert_eq!((c.cls_gain, c.dfl_gain, c.temperature, c.cross_kd_gain), (0.5, 1.5, 4.0, 0.0));
+    assert_eq!(
+        (c.cls_gain, c.dfl_gain, c.temperature, c.cross_kd_gain, c.cwd_gain, c.cwd_temperature),
+        (0.5, 1.5, 4.0, 0.0, 0.0, DEFAULT_CWD_TEMPERATURE)
+    );
     let json = serde_json::to_string(&c).unwrap();
     assert!(!json.contains("cross_kd_gain"), "default 0.0 must be omitted from serde: {json}");
-    let with_cross = DistillConfig { cross_kd_gain: 0.75, ..c.clone() };
+    assert!(!json.contains("cwd_gain"), "default 0.0 must be omitted from serde: {json}");
+    assert!(!json.contains("cwd_temperature"), "default 4.0 must be omitted from serde: {json}");
+    let with_cross = DistillConfig { cross_kd_gain: 0.75, cwd_gain: 0.5, cwd_temperature: 2.5, ..c.clone() };
     assert!(with_cross.validate().is_ok());
     let rt: DistillConfig = serde_json::from_str(&serde_json::to_string(&with_cross).unwrap()).unwrap();
-    assert_eq!(rt.cross_kd_gain, 0.75);
+    assert_eq!((rt.cross_kd_gain, rt.cwd_gain, rt.cwd_temperature), (0.75, 0.5, 2.5));
     for bad in [-0.1, f32::NAN, f32::INFINITY, 1.1e6] {
         assert!(DistillConfig { cross_kd_gain: bad, ..c.clone() }.validate().is_err(), "cross_kd_gain={bad}");
+        assert!(DistillConfig { cwd_gain: bad, ..c.clone() }.validate().is_err(), "cwd_gain={bad}");
+    }
+    for bad_t in [0.0, -1.0, f32::NAN, f32::INFINITY, 0.049, 100.5] {
+        assert!(
+            DistillConfig { cwd_temperature: bad_t, ..c.clone() }.validate().is_err(),
+            "cwd_temperature={bad_t}"
+        );
+    }
+    for ok_t in [0.05, 100.0] {
+        assert!(DistillConfig { cwd_temperature: ok_t, ..c.clone() }.validate().is_ok());
     }
 }
 
@@ -292,4 +307,184 @@ fn cross_kd_loss_matches_scaled_distill_zero_and_gpu_parity() {
             assert!(max_abs_diff(&gpu_g[1], &cpu_g[1]) < 1e-4, "cls grad bckd={bckd_gamma}");
         }
     }
+}
+
+fn rand_pyramid(seed: u64, b: usize, chs: [usize; 3], hws: [(usize, usize); 3]) -> [Tensor; 3] {
+    let mut rng = Rng::seed(seed);
+    [
+        Tensor::randn([b, chs[0], hws[0].0, hws[0].1], 0.0, 1.5, &mut rng),
+        Tensor::randn([b, chs[1], hws[1].0, hws[1].1], 0.0, 1.5, &mut rng),
+        Tensor::randn([b, chs[2], hws[2].0, hws[2].1], 0.0, 1.5, &mut rng),
+    ]
+}
+
+#[test]
+fn cwd_loss_matches_finite_differences_properties_and_gpu_parity() {
+    let chs = [4, 6, 8];
+    let hws = [(4, 4), (3, 3), (2, 2)];
+    let s = rand_pyramid(41, 2, chs, hws);
+    let t = rand_pyramid(42, 2, chs, hws);
+
+    // 1. Finite-difference gradient check on CPU across multiple temperatures.
+    let opts = GradCheck { eps: 1e-2, atol: 2e-4, rtol: 1e-2, max_checks: 0, ..GradCheck::default() };
+    for temp in [1.0, 4.0] {
+        grad_check_with(
+            |v| cwd_loss(&[v[0].clone(), v[1].clone(), v[2].clone()], &t, temp, 0.75),
+            &[s[0].clone(), s[1].clone(), s[2].clone()],
+            &opts,
+        )
+        .unwrap();
+    }
+
+    // 2. Identical student & teacher features yield ~0 loss and ~0 gradients (including low T = 0.05 where
+    //    `softmax` underflows to subnormals/zero; exact `log_softmax` stays finite and exact).
+    for temp in [4.0f32, 0.05] {
+        let s_eq =
+            [s[0].detach().requires_grad_(), s[1].detach().requires_grad_(), s[2].detach().requires_grad_()];
+        let loss_eq = cwd_loss(&s_eq, &s, temp, 1.0).unwrap();
+        assert!(loss_eq.item::<f32>().unwrap().abs() < 1e-5, "T={temp}");
+        let g_eq = loss_eq.backward().unwrap();
+        for feat in &s_eq {
+            assert!(f32v(g_eq.get(feat).unwrap()).iter().all(|v| v.abs() < 1e-6), "T={temp}");
+        }
+    }
+
+    // 3. Distinct features give positive loss, non-zero student grads, and ZERO teacher grads.
+    let s_req =
+        [s[0].detach().requires_grad_(), s[1].detach().requires_grad_(), s[2].detach().requires_grad_()];
+    let t_req =
+        [t[0].detach().requires_grad_(), t[1].detach().requires_grad_(), t[2].detach().requires_grad_()];
+    let loss_pos = cwd_loss(&s_req, &t_req, 4.0, 1.25).unwrap();
+    let val = loss_pos.item::<f32>().unwrap();
+    assert!(val.is_finite() && val > 1e-2, "expected positive CWD loss, got {val}");
+    let g_pos = loss_pos.backward().unwrap();
+    for l in 0..3 {
+        let sg = f32v(g_pos.get(&s_req[l]).unwrap());
+        assert!(sg.iter().any(|v| v.abs() > 1e-4), "student level {l} must have non-zero grad");
+        assert!(g_pos.get(&t_req[l]).is_none(), "teacher level {l} must never receive gradients");
+    }
+
+    // 4. gain == 0.0 yields exact 0 loss and 0 grads even with NaN/Inf inputs.
+    let mut poison = vec![0.0f32; s[0].numel()];
+    poison[0] = f32::NAN;
+    poison[1] = f32::INFINITY;
+    let p0 = Tensor::from_vec(poison, s[0].shape().clone()).unwrap().requires_grad_();
+    let p_s = [p0.clone(), s[1].detach().requires_grad_(), s[2].detach().requires_grad_()];
+    let z = cwd_loss(&p_s, &t, 4.0, 0.0).unwrap();
+    assert_eq!(z.item::<f32>().unwrap(), 0.0);
+    let gz = z.backward().unwrap();
+    for feat in &p_s {
+        assert!(f32v(gz.get(feat).unwrap()).iter().all(|&v| v == 0.0));
+    }
+
+    // 5. Validation errors.
+    assert!(cwd_loss(&s, &t, 0.0, 1.0).is_err());
+    assert!(cwd_loss(&s, &t, -2.0, 1.0).is_err());
+    assert!(cwd_loss(&s, &t, f32::NAN, 1.0).is_err());
+    assert!(cwd_loss(&s, &t, 4.0, -0.1).is_err());
+    assert!(cwd_loss(&s, &t, 4.0, f32::INFINITY).is_err());
+    let wrong_shape = [s[0].reshape([2, 4, 16]).unwrap(), s[1].clone(), s[2].clone()];
+    assert!(cwd_loss(&wrong_shape, &t, 4.0, 1.0).is_err());
+    let wrong_t = [Tensor::zeros([2, 5, 4, 4]), t[1].clone(), t[2].clone()];
+    assert!(cwd_loss(&s, &wrong_t, 4.0, 1.0).is_err());
+
+    // 6. CPU vs GPU numerical parity (forward + backward across all 3 levels).
+    if let Ok(ctx) = folo_gpu::GpuContext::shared()
+        && ctx.summary().device_type != "Cpu"
+        && let Ok(dev) = folo_gpu::init()
+    {
+        for temp in [1.0f32, 4.0] {
+            let cs = [
+                s[0].detach().requires_grad_(),
+                s[1].detach().requires_grad_(),
+                s[2].detach().requires_grad_(),
+            ];
+            let cpu_loss = cwd_loss(&cs, &t, temp, 0.75).unwrap();
+            let cpu_val = cpu_loss.item::<f32>().unwrap();
+            let cpu_g = cpu_loss.backward().unwrap();
+
+            let gs = [
+                s[0].to_device(dev).unwrap().detach().requires_grad_(),
+                s[1].to_device(dev).unwrap().detach().requires_grad_(),
+                s[2].to_device(dev).unwrap().detach().requires_grad_(),
+            ];
+            let gt =
+                [t[0].to_device(dev).unwrap(), t[1].to_device(dev).unwrap(), t[2].to_device(dev).unwrap()];
+            let gpu_loss = cwd_loss(&gs, &gt, temp, 0.75).unwrap();
+            let gpu_val = gpu_loss.item::<f32>().unwrap();
+            assert!(
+                (gpu_val - cpu_val).abs() < 1e-4,
+                "CWD GPU value mismatch T={temp}: {gpu_val} vs {cpu_val}"
+            );
+            let gpu_g = gpu_loss.backward().unwrap();
+            for l in 0..3 {
+                assert!(
+                    max_abs_diff(&f32v(gpu_g.get(&gs[l]).unwrap()), &f32v(cpu_g.get(&cs[l]).unwrap())) < 1e-4,
+                    "CWD GPU grad mismatch level {l} T={temp}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn distill_adapters_init_projection_groups_and_namespaces() {
+    use crate::model::v2::CrossKdFeatures;
+    use folo_nn::Module;
+    use folo_nn::optim::StandardGroups;
+
+    let mut rng = Rng::seed(55);
+    // Same-width CWD adapters initialize to exact identity; matching CrossKD widths stay None.
+    let same =
+        DistillAdapters::new(Some(([4, 6, 8], [4, 6, 8])), Some(((32, 64), (32, 64))), &mut rng).unwrap();
+    assert!(same.has_cwd() && !same.has_cross_kd());
+    let pyr = rand_pyramid(56, 2, [4, 6, 8], [(4, 4), (3, 3), (2, 2)]);
+    let proj_same = same.project_pyramid(&pyr).unwrap();
+    for l in 0..3 {
+        assert!(max_abs_diff(&f32v(&proj_same[l]), &f32v(&pyr[l])) < 1e-6);
+    }
+
+    // Cross-scale CWD + CrossKD adapters project shapes cleanly and route weight->decay, bias->bias.
+    let both =
+        DistillAdapters::new(Some(([4, 6, 8], [8, 12, 16])), Some(((8, 12), (16, 24))), &mut rng).unwrap();
+    assert!(both.has_cwd() && both.has_cross_kd());
+    let names: Vec<String> = both.named_tensors().into_iter().map(|nt| nt.name).collect();
+    assert_eq!(names.len(), 18, "3 cwd + 3 cross_box + 3 cross_cls, each weight+bias");
+    assert!(names.iter().all(|n| n.starts_with("distill_adapter.")));
+    let sg = StandardGroups::from_module(&both);
+    assert_eq!((sg.decay.len(), sg.bn.len(), sg.bias.len()), (9, 0, 9));
+
+    let s_pyr = [
+        pyr[0].detach().requires_grad_(),
+        pyr[1].detach().requires_grad_(),
+        pyr[2].detach().requires_grad_(),
+    ];
+    let proj_pyr = both.project_pyramid(&s_pyr).unwrap();
+    assert_eq!(proj_pyr[0].dims(), &[2, 8, 4, 4]);
+    assert_eq!(proj_pyr[1].dims(), &[2, 12, 3, 3]);
+    assert_eq!(proj_pyr[2].dims(), &[2, 16, 2, 2]);
+    let s_cross = CrossKdFeatures {
+        box_feats: rand_pyramid(57, 2, [8, 8, 8], [(4, 4), (2, 2), (1, 1)]),
+        cls_feats: rand_pyramid(58, 2, [12, 12, 12], [(4, 4), (2, 2), (1, 1)]),
+    };
+    let proj_cross = both.project_cross_features(&s_cross).unwrap();
+    assert_eq!(proj_cross.box_feats[0].dims(), &[2, 16, 4, 4]);
+    assert_eq!(proj_cross.cls_feats[2].dims(), &[2, 24, 1, 1]);
+
+    // Gradients flow into both CWD/CrossKD adapter parameters and projected features.
+    let mut sum = proj_pyr[0].square().unwrap().mean_all().unwrap();
+    for t in proj_pyr[1..].iter().chain(&proj_cross.box_feats).chain(&proj_cross.cls_feats) {
+        sum = sum.add(&t.square().unwrap().mean_all().unwrap()).unwrap();
+    }
+    let g = sum.backward().unwrap();
+    for p in both.parameters() {
+        assert!(g.get(&p).is_some(), "every adapter param must receive gradients");
+    }
+    for f in &s_pyr {
+        assert!(g.get(f).is_some(), "input pyramid must receive gradients");
+    }
+
+    // Empty when both None or only matching CrossKD.
+    assert!(DistillAdapters::from_seed(None, None, 1).unwrap().is_none());
+    assert!(DistillAdapters::from_seed(None, Some(((32, 64), (32, 64))), 1).unwrap().is_none());
 }

@@ -1318,30 +1318,57 @@ Opt-in (`amp = true`, `folo train --amp`; default `false`), as `torch.autocast` 
   first steps of a run usually overflow at `2^16` and are skipped while the scale backs off (2–5 steps).
 
 ### 8.9 Distillation (`distill`, opt-in)
-Dense distillation from a frozen teacher: `TrainConfig.distill = { teacher, cls_gain, dfl_gain, temperature }`
-(`folo train --teacher <file or published name>`, `--set distill.<key>=<value>`). Absent (the
-default, and not written to `folo.train` or `config.json`), training is §8.3 exactly. Inference, export, `.folo` files
-and the HTTP API do not change: the teacher exists only in the trainer.
+Dense distillation from a frozen teacher (or multi-teacher ensemble): `TrainConfig.distill = { teacher, cls_gain, dfl_gain, temperature, ... }`
+(`folo train --teacher <file, published name, or comma-separated list>`, `--set distill.<key>=<value>`). Absent (the
+default, and not written to `folo.train` or `config.json`), training is §8.3 exactly. Inference, export, `.folo` weights
+files and the HTTP API do not change: the teacher and any training-only `1×1` projection adapters exist only in the trainer
+(and in training checkpoints under `distill_adapter.*` for bit-exact `--resume`; never in `ema.*` or exported inference weights).
 
 | key | default | notes |
 |---|---|---|
-| `teacher` | (required) | a `.folo` file or a published name (`folo weights pull`); same `nc`, `reg_max`, `dfl_margin` and strides as the student |
+| `teacher` | (required) | a `.folo` file, a published name (`folo weights pull`), or a comma-separated list (`path1.folo,path2.folo`) for equal-weight F32 logit ensembling (a raw string that names an existing file is treated as a single path even if it contains a comma); every teacher needs the student's `nc`, `reg_max`, `dfl_margin` and strides |
 | `cls_gain` | 0.5 | `λc`, 0 to 1e6 |
 | `dfl_gain` | 1.5 | `λd`, 0 to 1e6 |
 | `temperature` | 4.0 | `T`, 0.05 to 100 (DFL term only; 4 beat 1 on the proxy, docs/notes/hill/r4-distill.md) |
 | `bckd_gamma` | 0.0 | opt-in conflict-free Binary Classification KD exponent `γ ∈ [0, 5]` (`\|p_S − p_T\|^γ` focal weighting with positive teacher target clamping `max(p_T, t_GT)`); `0` keeps standard Bernoulli KL |
 | `gt_verify` | false | opt-in positive-only GT-verified DFL KD: distills box DFL only at supervised positive anchors where `IoU(teacher, GT) > IoU(student, GT) + 0.02` and `IoU(teacher, GT) > 0.50` |
-| `cross_kd_gain` | 0.0 | opt-in zero-adapter Box + Cls CrossKD loss weight for `folo2-*` student/teacher pairs sharing `c_box` and `c_cls` (`folo2-s → folo2-n` lock `c_box = 32, c_cls = 64`); feeds student head features through the frozen teacher head tail and aligns outputs against teacher predictions |
+| `cross_kd_gain` | 0.0 | opt-in Box + Cls CrossKD loss weight for any `folo2-*` teacher/student pair (`0` to `1e6`); uses the zero-adapter fast path when `c_box` and `c_cls` match (e.g. `folo2-s → folo2-n`), and automatically attaches training-only `1×1` Conv2d adapters (`distill_adapter.cross_{box,cls}.{p3,p4,p5}`) across mismatched scales (e.g. `folo2-l → folo2-n`) before running the frozen teacher head tail |
+| `cwd_gain` | 0.0 | opt-in Channel-Wise Knowledge Distillation (CWD, Shu et al. ICCV 2021) gain (`0` to `1e6`) on `[P3, P4, P5]` pre-head neck features via training-only `1×1` Conv2d adapters (`distill_adapter.cwd.{p3,p4,p5}`) |
+| `cwd_temperature` | 4.0 | spatial softmax temperature `T_cwd ∈ [0.05, 100]` for `cwd_loss` (omitted from serde JSON at the default `4.0`) |
 
-**Teacher.** Loaded once when the trainer is built (a new run and a resume alike; a missing file fails the run with
-an error naming `distill.teacher`; a resume may also turn distillation on or change it, `ResumeOverrides::distill`,
-`folo train --resume --teacher`, from the resumed epoch on, recorded in the run's config: the teacher holds no
-optimizer state), fused (§9.1), eval mode, on the trainer's device, in f16 on a GPU when `amp` is on
-and in f32 otherwise; its one-to-many branch is used whatever its `head`. A teacher with another `nc`, `reg_max` or
-strides is refused (both heads must have the same anchors, §6.2, and channels, §6.3, so the raw outputs align element
-by element). Class names that differ are only warned about: classes match by index. A teacher that is the run's
-own `weights/last.folo` or `best.folo` (after resolving links and `..`) is refused, also as a resume override: every
-epoch overwrites them, so the next resume would load another teacher; a copy outside `weights/` is accepted.
+**Teacher (and multi-teacher ensembles).** Loaded once when the trainer is built (a new run and a resume alike; a missing
+file fails the run with an error naming `distill.teacher`; a resume may also turn distillation on or change it,
+`ResumeOverrides::distill`, `folo train --resume --teacher`, from the resumed epoch on, recorded in the run's config: the
+teacher holds no optimizer state, and `ResumeOverrides::distill` cleanly adds, replaces, or drops training-only
+`DistillAdapters` while preserving live model weights, EMA, and model optimizer state), fused (§9.1), eval mode, on the
+trainer's device, in f16 on a GPU when `amp` is on and in f32 otherwise; each teacher's one-to-many branch is used whatever
+its `head`. Any teacher with another `nc`, `reg_max`, `dfl_margin` or strides is refused (both heads must have the same
+anchors, §6.2, and channels, §6.3, so the raw outputs align element by element). Class names that differ are only warned
+about: classes match by index. Any teacher that is the run's own `weights/last.folo` or `best.folo` (after resolving links
+and `..`) is refused, also as a resume override: every epoch overwrites them, so the next resume would load another
+teacher; a copy outside `weights/` is accepted. When `teacher` lists multiple comma-separated teachers, `Teacher::batch`
+runs every frozen teacher under `no_grad` and averages their raw `box_raw` and `cls_raw` logits with equal weight `1/K` in
+`F32` (zero extra student parameters); when `cwd_gain > 0` or `cross_kd_gain > 0` is combined with an ensemble, CWD neck
+features and the CrossKD head tail target primary teacher 0 (logged at startup).
+
+**Channel-Wise Knowledge Distillation (`cwd_gain > 0`) and Cross-Scale `DistillAdapters`.**
+When `cwd_gain > 0`, both the student and primary teacher 0 return their three pre-head neck feature maps `[P3, P4, P5]`
+(`[B, C_l, H_l, W_l]`) via `forward_with_pyramid`. Training-only `1×1` Conv2d linear projection adapters
+(`distill_adapter.cwd.{p3,p4,p5}`, mapping `C_s[l] → C_t[l]`; identity-initialized when `C_s[l] == C_t[l]`, Kaiming-uniform
+with zero bias otherwise) align the student's neck features to the teacher's channel basis before computing `cwd_loss` in
+`F32`:
+```
+log P_t = log_softmax(F_t / T_cwd, dim=HW),    P_t = exp(log P_t),    log P_s = log_softmax(F_s / T_cwd, dim=HW)
+KL_l = mean_{b,c} [ Σ_{hw} P_t · (log P_t − log P_s) ] · T_cwd²
+L_cwd = B · cwd_gain · (1/3) · Σ_{l ∈ {P3,P4,P5}} KL_l
+```
+Similarly, when `cross_kd_gain > 0` and primary teacher 0 and student are `FoloV2Model`s with differing `(c_box, c_cls)`,
+`DistillAdapters` attaches training-only `1×1` Conv2d projections `distill_adapter.cross_box.{p3,p4,p5}` (`c_box_s → c_box_t`)
+and `distill_adapter.cross_cls.{p3,p4,p5}` (`c_cls_s → c_cls_t`) before feeding `CrossKdFeatures` into the frozen teacher's
+`forward_cross_tail` (when `(c_box, c_cls)` already match, the zero-adapter fast path runs unchanged). All adapter weights
+join the optimizer's `decay` group and biases join `bias`, update on every step, and save under `distill_adapter.*` in
+checkpoints (`FORMAT.md`) so `--resume` is bit-exact — while **never** entering `ModelEma`, `ema.*`, or exported `.folo` /
+ONNX inference weights.
 
 **Targets (constants, no autograd).** Each training batch `x` (`[B, 3, H, W]`, the augmented batch the student sees)
 goes through the teacher before the student's forward, under `no_grad`; its outputs are cast to f32 and:
@@ -1373,9 +1400,9 @@ of the one-to-many loss: `L = w_m · (L_o2m + B · (λc · L_kc + λd · L_kd)) 
 inside `L_o2m` as above), so the teacher never outweighs the schedule that moves the emphasis to the one-to-one
 branch. For an `o2m` student `L` is the line above.
 
-**Reported.** `λc · L_kc` and `λd · L_kd` (without `B`, like §7.4's items) are read back once per batch; the epoch
-logs one line, `epoch E: distillation cls … dfl … over n batches (first quarter …, last quarter …)`, the means over
-its finite batches and over their first and last quarter; for an `o2o` student they are not weighted by `w_m`. `LossItems`, the `step` and `epoch` events and the API's
+**Reported.** `λc · L_kc`, `λd · L_kd`, and (when `cwd_gain > 0`) `L_cwd / B` (without `B`, like §7.4's items) are read
+back once per batch; the epoch logs one line, `epoch E: distillation cls … dfl … [cwd … ]over n batches (first quarter …, last quarter …)`,
+the means over its finite batches and over their first and last quarter; for an `o2o` student `cls`/`dfl` are not weighted by `w_m`. `LossItems`, the `step` and `epoch` events and the API's
 loss object do not change. A batch whose distillation terms are not finite is a non-finite batch (§8.3).
 
 **Mixed precision.** The teacher runs in f16 (its own fused f16 weights, f16 input; no autocast needed) and its
@@ -1994,7 +2021,9 @@ ch(base) = max(1, ceil(min(base, max_channels) · width / 16)) · 16
 | `l` | 1.00 | 512 | 64, 128, 256, 512, 512 | 2 | 4 (5) | 4 (5) | 2 | 2 (3) | 2 (3) | 48 | 64 | 128 | 25,059,616 | 83.32 |
 | `x` | 1.25 | 640 | 80, 160, 320, 640, 800 | 2 | 4 (5) | 4 (5) | 2 | 2 (3) | 3 (4) | 64 | 64 | 160 | 47,235,760 | 135.57 |
 
-`c_box = 32` and `c_cls = 64` are locked across `folo2-n` and `folo2-s` for zero-adapter Box + Cls CrossKD. Every
+`c_box = 32` and `c_cls = 64` are locked across `folo2-n` and `folo2-s` for zero-adapter Box + Cls CrossKD (while
+mismatched `folo2-*` teacher/student pairs such as `folo2-l → folo2-n` automatically attach training-only `1×1` Conv2d
+adapters in `DistillAdapters`, §8.9). Every
 `folo2-*` scale is smaller and lower-FLOP than v1 `folo-*`, and `folo2-n/s/m/x` are smaller and lower-FLOP than
 `yolo26n/s/m/x` (e.g. `folo2-n` 1.98M fused params / 5.43 GFLOPs, 4.84 lazy GFLOPs vs fused `yolo26n` 2.41M /
 5.48 GFLOPs; `folo2-l` is 25.06M / 83.32 GFLOPs vs `folo-l` 25.37M / 87.15 GFLOPs and `yolo26l` 24.8M).

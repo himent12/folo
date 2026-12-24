@@ -234,6 +234,8 @@ impl Detector {
         pub fn coco_fit(&self) -> bool;
         /// Detection head strides (`[8, 16, 32]`).
         pub fn strides(&self) -> [u32; 3];
+        /// Channel widths `[C_P3, C_P4, C_P5]` of the three neck feature maps entering the head.
+        pub fn neck_channels(&self) -> [usize; 3];
         /// Whether the model has the one-to-one head branch.
         pub fn has_o2o(&self) -> bool;
         /// Active evaluation head mode.
@@ -252,6 +254,8 @@ impl Detector {
         pub fn set_forward_plans(&self, on: bool);
         /// Cap the number of cached GPU forward plans for this detector (`None` uses the context limit).
         pub fn set_forward_plan_limit(&self, limit: Option<usize>);
+        /// Active per-detector GPU forward plan cap (`None` uses the context limit).
+        pub fn forward_plan_limit(&self) -> Option<usize>;
         /// Number of GPU forwards or candidate-first passes answered from a recorded plan so far.
         pub fn plan_replays(&self) -> u64;
         /// Why the last recording of this detector's forward did not become a GPU plan, if any.
@@ -319,11 +323,34 @@ impl Detector {
         self.forward_head(x, self.head_mode())
     }
 
+    /// Run forward pass using active `head_mode()`, also returning the `[P3, P4, P5]` neck features.
+    pub fn forward_with_pyramid(&self, x: &Tensor) -> Result<(DetectorOutput, [Tensor; 3])> {
+        self.forward_head_with_pyramid(x, self.head_mode())
+    }
+
     /// Run forward pass selecting `mode` in eval mode.
     pub fn forward_head(&self, x: &Tensor, mode: HeadMode) -> Result<DetectorOutput> {
         match self {
             Detector::V1(m) => Ok(DetectorOutput::from_v1(m.forward_head(x, mode)?)),
             Detector::V2(m) => Ok(DetectorOutput::from_v2(m.forward_head(x, mode)?)),
+        }
+    }
+
+    /// Run forward pass selecting `mode` in eval mode, also returning the `[P3, P4, P5]` neck features.
+    pub fn forward_head_with_pyramid(
+        &self,
+        x: &Tensor,
+        mode: HeadMode,
+    ) -> Result<(DetectorOutput, [Tensor; 3])> {
+        match self {
+            Detector::V1(m) => {
+                let (out, pyr) = m.forward_head_with_pyramid(x, mode)?;
+                Ok((DetectorOutput::from_v1(out), pyr))
+            }
+            Detector::V2(m) => {
+                let (out, pyr) = m.forward_head_with_pyramid(x, mode)?;
+                Ok((DetectorOutput::from_v2(out), pyr))
+            }
         }
     }
 }

@@ -13,7 +13,8 @@ mod task;
 
 pub use checkpoint::{
     BestState, CheckpointMeta, CheckpointParts, FileContents, Resumed, RngState, checkpoint_contents,
-    checkpoint_contents_any, save_checkpoint, save_checkpoint_any,
+    checkpoint_contents_any, checkpoint_contents_any_with_adapters, checkpoint_contents_with_adapters,
+    save_checkpoint, save_checkpoint_any,
 };
 pub use export::{
     export_module, export_module_any, export_tensors, export_tensors_any, fuse_bn_tensors, save_weights,

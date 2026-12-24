@@ -84,7 +84,7 @@ pub(super) fn estimate_footprint_details(req: &AutoBatchRequest) -> Result<Footp
         None => model_config_for(&req.arch, req.num_classes, req.head)?,
     };
     let imgsz = req.imgsz as usize;
-    let st = analyze_model(&mconf, imgsz, req.amp, true)?;
+    let mut st = analyze_model(&mconf, imgsz, req.amp, true)?;
     let (params_b, buffers_b) = (mul(st.params, 4), mul(st.bn_buffers, 4));
     let opt_b = match req.optimizer {
         OptimKind::Sgd => params_b,
@@ -119,6 +119,38 @@ pub(super) fn estimate_footprint_details(req: &AutoBatchRequest) -> Result<Footp
             per_sample = add(per_sample, (ts.eval_forward_bytes / 2).max(ts.max_single_tensor));
             max_single = max_single.max(ts.max_single_tensor);
             max_fixed = max_fixed.max(mul(ts.max_weight_elems, t_elem));
+        }
+        if req.distill_cwd {
+            let s_ch = st.neck_channels;
+            let t_ch = t_stats.as_ref().map_or(s_ch, |ts| ts.neck_channels);
+            let s_elem = st.elem();
+            let (mut ad_w, mut ad_b, mut ad_max_w) = (0u64, 0u64, 0u64);
+            for l in 0..3 {
+                let (cs, ct, h) = (s_ch[l], t_ch[l], imgsz / [8usize, 16, 32][l]);
+                let w = mul(cs as u64, ct as u64);
+                ad_w = add(ad_w, w);
+                ad_b = add(ad_b, ct as u64);
+                ad_max_w = ad_max_w.max(w).max(ct as u64);
+                st.push_conv(cs, ct, 1, 1, h);
+
+                let elems_s = mul3(cs as u64, h as u64, h as u64);
+                let elems_t = mul3(ct as u64, h as u64, h as u64);
+                // Retained student neck input + adapter output/grad + teacher pyramid + F32 CWD
+                // working tensors (`sf_f32`, `log_ps`, `pt`, `log_pt`, diff/grad intermediates).
+                let pyr_b = add(add(mul(elems_s, s_elem), mul3(elems_t, s_elem, 2)), mul(elems_t, t_elem));
+                let cwd_f32_b = mul3(elems_t, 6, 4);
+                per_sample = add(per_sample, add(pyr_b, cwd_f32_b));
+                max_single = max_single.max(mul(elems_t, 4));
+            }
+            let ad_params = add(ad_w, ad_b);
+            let ad_params_b = mul(ad_params, 4);
+            let ad_opt_b = match req.optimizer {
+                OptimKind::Sgd => ad_params_b,
+                OptimKind::MuSgd => mul(add(ad_params, ad_w), 4),
+                OptimKind::AdamW => mul(ad_params_b, 2),
+            };
+            fixed = add(fixed, add(mul(ad_params_b, 2), ad_opt_b));
+            max_fixed = max_fixed.max(mul(ad_max_w, 4));
         }
     }
     let (fixed_bytes, eval) =
@@ -258,6 +290,7 @@ struct ModelStats {
     per_sample_bytes: u64,
     eval_forward_bytes: u64,
     max_single_tensor: u64,
+    neck_channels: [usize; 3],
     convs: Vec<ConvWgradShape>,
 }
 
@@ -489,6 +522,7 @@ fn analyze_folo_v2_model(cfg: &FoloV2Config, imgsz: usize, amp: bool, record_con
         st.add_params(0, 9, 9, 0);
     }
     let levels = [(c16, h8), (c19, h16), (c22, h32)];
+    st.neck_channels = [c16, c19, c22];
     for (cin, h) in levels {
         st.v2_box_branch(cin, s.c_box, cfg.reg_max, h, cfg.iou_head);
         st.cls_branch_v2(cin, s.c_cls, cfg.num_classes, h);
@@ -579,6 +613,7 @@ fn analyze_folo_model(cfg: &ModelConfig, imgsz: usize, amp: bool, record_convs: 
         st.c3k2(cat_c, co, r2, s.c3k(c3k), 0.5, h);
     }
     let (reg_max, nc, o2o) = (cfg.reg_max as usize, cfg.num_classes, cfg.has_o2o());
+    st.neck_channels = [c16, c19, c22];
     st.detect_branch([c16, c19, c22], imgsz, nc, reg_max, cfg.compact_box);
     if o2o {
         let saved = st.eval_forward_bytes;

@@ -106,6 +106,10 @@ pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfi
             distill.entry("bckd_gamma").or_insert_with(|| json!(0.0));
             distill.entry("gt_verify").or_insert_with(|| json!(false));
             distill.entry("cross_kd_gain").or_insert_with(|| json!(0.0));
+            distill.entry("cwd_gain").or_insert_with(|| json!(0.0));
+            distill
+                .entry("cwd_temperature")
+                .or_insert_with(|| json!(folo_vision::loss::distill::DEFAULT_CWD_TEMPERATURE));
         }
     }
     for s in sets {
