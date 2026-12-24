@@ -1,7 +1,10 @@
 """Unit tests for bench/lut/{packing,fit,initialize}.py covering FOLO v2 Frontier blocks."""
 
+import contextlib
 import hashlib
+import io
 import json
+import os
 import struct
 import sys
 import tempfile
@@ -15,6 +18,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fit  # noqa: E402
 import initialize  # noqa: E402
 import packing  # noqa: E402
+
+
+def _temp_dir():
+    base = os.environ.get("FOLO_TEST_TMP")
+    if base:
+        Path(base).mkdir(parents=True, exist_ok=True)
+    return tempfile.TemporaryDirectory(dir=base or None, prefix="folo-lut-")
 
 
 def _write_safetensors(path: Path, meta: dict, tensors: dict[str, np.ndarray]):
@@ -181,9 +191,9 @@ class TestLutFrontier(unittest.TestCase):
         )
 
     def test_fit_load_accepts_frontier_scales(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _temp_dir() as tmp:
             tmp_path = Path(tmp)
-            for arch in ("folo2-n", "folo2-s", "folo2-l"):
+            for arch in ("folo2-n", "folo2-s", "folo2-l", "folo2-x"):
                 src = tmp_path / f"{arch}.folo"
                 obs = tmp_path / f"obs_{arch}"
                 obs.mkdir()
@@ -200,9 +210,52 @@ class TestLutFrontier(unittest.TestCase):
                 self.assertEqual(meta["folo.arch"], arch)
                 self.assertEqual(set(loaded), set(tensors))
 
+    def test_fit_solve_weight_only_and_smem_fallback(self):
+        # Frontier folo2-x (K=8640) and legacy spec=2 folo2-x (K=11520) fit within 48 KiB smem.
+        self.assertGreaterEqual(fit.MAX_SMEM_K, 8640)
+        self.assertGreaterEqual(fit.MAX_SMEM_K, 11520)
+        self.assertLessEqual(4 * (fit.MAX_SMEM_K + 1), 49152)
+
+        rng = np.random.default_rng(123)
+        with _temp_dir() as tmp:
+            tmp_path = Path(tmp)
+            for idx, (shape, bits) in enumerate(
+                [((64, 64), 4), ((64, 128), 5), ((64, 64, 1, 1), 6), ((32, 16, 3, 3), 8)]
+            ):
+                w = rng.normal(0.0, 0.25, shape).astype("<f2")
+                q, db, e0, e1, desc = fit.solve(w, bits, hpath=None)
+                self.assertEqual(q.shape, shape)
+                self.assertEqual(db.shape, (shape[0],))
+                self.assertTrue(np.isfinite(q).all() and np.all(db == 0.0))
+                self.assertEqual((e0, e1), (0, 0))
+                rmse = float(np.sqrt(np.mean((w.astype("f") - q.astype("f")) ** 2)))
+                self.assertLess(rmse, 0.05, f"shape={shape} bits={bits} rmse={rmse}")
+                out_path = tmp_path / f"solve_{idx}.folo"
+                meta = _frontier_meta(arch="folo2-n")
+                weights = {"layer.weight": q.copy(), "layer.bias": np.zeros((shape[0],), dtype="<f2")}
+                packing.export(meta, weights, {"layer.weight": desc}, out_path)
+                decoded = packing.unpack(out_path.read_bytes())
+                np.testing.assert_array_equal(decoded["layer.weight"].view("u2"), q.view("u2"))
+
+            # All-zero tensors (step-0 zero-init projections) round-trip to exact zeros.
+            for bits in (4, 6, 8):
+                zeros = np.zeros((64, 64), dtype="<f2")
+                q, _, _, _, desc = fit.solve(zeros, bits, hpath=None)
+                self.assertTrue(np.all(q == 0.0), f"bits={bits}")
+                self.assertTrue(np.all(np.diff(desc[1].astype("f")) >= 0.0), f"bits={bits}")
+
+            # K exceeding the 48 KiB shared-memory limit warns and falls back to weight-only.
+            oversized = rng.normal(0.0, 0.1, (2, fit.MAX_SMEM_K + 129)).astype("<f2")
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                q, db, e0, e1, _ = fit.solve(oversized, 4, hpath=tmp_path / "unused.x")
+            self.assertIn("falling back to weight-only", stderr.getvalue())
+            self.assertEqual((e0, e1), (0, 0))
+            self.assertTrue(np.isfinite(q).all() and np.all(db == 0.0))
+
     def test_export_unpack_and_initialize_frontier_round_trip(self):
         rng = np.random.default_rng(42)
-        with tempfile.TemporaryDirectory() as tmp:
+        with _temp_dir() as tmp:
             tmp_path = Path(tmp)
             fused_meta = _frontier_meta(arch="folo2-s", fused=True, dtype="F16")
             raw_meta = _frontier_meta(

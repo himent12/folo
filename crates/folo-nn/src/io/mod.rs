@@ -27,6 +27,7 @@ pub use file::{
 };
 pub use lut::{
     Lut1Summary, is_depthwise_weight, lut1_bits, pack_lut1_block, pack_lut1_bytes, pack_lut1_file,
+    pack_lut1_path,
 };
 pub use meta::{
     FOLO2_SPEC, FOLO2_SPEC_LEGACY, FORMAT_VERSION, FileKind, FloatDType, Metadata, Metrics, ModelConfig,

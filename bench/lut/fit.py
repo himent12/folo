@@ -8,11 +8,19 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import statistics
+import sys
 import time
 
 import numpy as np
 
 import packing
+
+# Default per-block CUDA shared memory is 48 KiB (49,152 bytes) with zero opt-in
+# extended smem. The kernel stores `width` gradient floats plus 1 broadcast float
+# (`sm[width]`) in dynamic shared memory (0 static smem), so K <= 12287 fits cleanly
+# inside 48 KiB — covering Frontier `folo2-x` (K=8640) and legacy `folo2-x` (K=11520).
+MAX_SMEM_K = 12287
 
 _KERNEL = None
 
@@ -24,9 +32,13 @@ def _cupy():
 
 
 def _ndtri(x):
-    from scipy.special import ndtri
+    try:
+        from scipy.special import ndtri
 
-    return ndtri(x)
+        return ndtri(x)
+    except ModuleNotFoundError:
+        norm = statistics.NormalDist()
+        return np.array([norm.inv_cdf(float(p)) for p in x], dtype=np.float32)
 
 
 def load(path, observations):
@@ -94,13 +106,12 @@ extern "C" __global__ void adjust(const float *H, float *Q, const float *g,
  extern __shared__ float sm[];
  int i=blockIdx.x*width, lane=threadIdx.x;
  for(int j=lane;j<width;j+=blockDim.x)sm[j]=g[i+j];
- __shared__ float delta;
  __syncthreads();
  for(int k=0;k<width;k++){
     int j=perm[rev?width-1-k:k];
     if(!lane){
       int code=codes[i+j];
-      delta=0;
+      float d=0.f;
       if (code<=last) {
        float c=scale[(i+j)/group];
        float old=Q[i+j];
@@ -114,13 +125,15 @@ extern "C" __global__ void adjust(const float *H, float *Q, const float *g,
        if(code!=a){
          float z=__half2float(__float2half_rn(c*book[a]));
          if(fabsf(tgt-z)<fabsf(tgt-old)){
-           delta=z-old;
+           d=z-old;
            codes[i+j]=a;Q[i+j]=z;
          }
        }
       }
+      sm[width]=d;
     }
     __syncthreads();
+    float delta=sm[width];
     if(delta!=0.f){
        for(int t=lane;t<width;t+=blockDim.x){
          sm[t]-=delta*H[j*width+t];
@@ -152,8 +165,14 @@ def solve(w, bits, hpath):
     gs, init, frac, tune = 128, 10, 0.008, 6
     W = w.reshape(len(w), -1).astype("f")
     M, K = W.shape
-    if hpath is not None and K > 8192:
-        raise ValueError("kernel exceeds the 32 KiB shared gradient buffer")
+    if hpath is not None and K > MAX_SMEM_K:
+        print(
+            f"warning: kernel width K={K} exceeds 48 KiB shared gradient buffer "
+            f"(max K={MAX_SMEM_K}); falling back to weight-only LUT1 fit",
+            file=sys.stderr,
+            flush=True,
+        )
+        hpath = None
     gs = next(t for t in range(min(gs, K), 0, -1) if K % t == 0)
     x = W.reshape(-1, gs)
     # Retain an exact residual for exceptional taps. The last code is reserved.
@@ -184,6 +203,8 @@ def solve(w, bits, hpath):
         book = np.where(c > 0, cent / np.maximum(c, 1), book).astype("<f2").astype("f")
         if not np.all(np.diff(book) >= 0.0):
             book = np.sort(book)
+            idx = np.searchsorted((book[:-1] + book[1:]) * 0.5, z)
+            idx[rare] = L
         y = np.append(book, np.float32(0.0))[idx]
         sig = (
             (
@@ -250,7 +271,7 @@ def solve(w, bits, hpath):
                         np.int32(L - 1),
                         np.int32(it % 2),
                     ),
-                    shared_mem=4 * K,
+                    shared_mem=4 * (K + 1),
                 )
                 if it + 1 == tune:
                     break
@@ -333,7 +354,8 @@ def fit(src, observations, dest, lean=False):
                 raise ValueError(f"bias overflow in {k}")
         v[:] = q
         state[k] = desc
-        error = f"{initial:.5f} -> {final:.5f}" if path else "weight-only"
+        used_hessian = path is not None and (v.size // len(v)) <= MAX_SMEM_K
+        error = f"{initial:.5f} -> {final:.5f}" if used_hessian else "weight-only"
         print(f"{k} {bits} bits {v.size} values {error}", flush=True)
     if not state:
         raise ValueError("no matrices to pack")
