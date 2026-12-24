@@ -446,7 +446,7 @@ pub(crate) fn future_pyramid_pixel_hw(future: &FuturePyramid, omni: &FoloOmniMod
             future.f3.dims()
         ))
     })?;
-    let stride3 = omni.config().detection_strides()[0] as usize;
+    let stride3 = omni.config().p3_to_p5_strides()[0] as usize;
     let px_h = h3.checked_mul(stride3).ok_or_else(|| {
         OmniError::Invalid(format!("FuturePyramid: pixel height {h3} * {stride3} overflows usize"))
     })?;

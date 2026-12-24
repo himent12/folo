@@ -294,7 +294,7 @@ impl DiagState {
             split: split.to_string(),
             class_names,
             image_size: mcfg.image_size,
-            strides: mcfg.detection_strides().to_vec(),
+            strides: mcfg.all_detection_strides(),
             dfl_margin: self.dfl_margin,
             iou_head: mcfg.iou_head,
             o2o_head: model.detect_head.o2o_cls.is_some(),

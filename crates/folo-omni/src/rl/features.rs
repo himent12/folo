@@ -669,6 +669,7 @@ pub fn extract_rl_features_from_future_mode(
 
     let s3 = if mode == OmniRlFeatureMode::ObjectRelations {
         let neck = OmniNeckFeatures {
+            n2: None,
             n3: f3.clone(),
             n4: match_dtype(&future.f4, omni.weight_dtype())?,
             n5: f5.clone(),

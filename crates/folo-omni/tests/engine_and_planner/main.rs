@@ -9,6 +9,7 @@ mod batched;
 mod fast_inference_mpc;
 mod fused_and_frontier;
 mod neck_algebra_parity;
+mod p2_head;
 mod planner;
 mod rollout_and_temporal;
 mod sampler_and_hoist;

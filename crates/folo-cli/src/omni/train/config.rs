@@ -326,6 +326,13 @@ pub(super) fn apply_resume_overrides(
             format!("checkpoint with dfl_margin={}", saved_model.dfl_margin),
         );
     }
+    if is_explicit("p2_head") && args.p2_head != saved_model.p2_head {
+        return reject(
+            "--p2-head",
+            args.p2_head.to_string(),
+            format!("checkpoint with p2_head={}", saved_model.p2_head),
+        );
+    }
     if is_explicit("rare_class_oversample") && args.rare_class_oversample != saved.rare_class_oversample {
         return reject(
             "--rare-class-oversample",

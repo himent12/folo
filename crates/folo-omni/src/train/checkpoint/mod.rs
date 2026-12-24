@@ -412,7 +412,7 @@ fn is_omni_box_margin_head_tensor(name: &str) -> bool {
     else {
         return false;
     };
-    matches!(level, "p3" | "p4" | "p5")
+    matches!(level, "p2" | "p3" | "p4" | "p5")
         && matches!(slot, "out" | "iou_out")
         && matches!(param, "weight" | "bias")
 }
@@ -423,8 +423,8 @@ fn is_omni_box_margin_head_tensor(name: &str) -> bool {
 /// file into `model`.
 ///
 /// For `omni -> omni` transfers, if source and destination `dfl_margin` differ,
-/// `detect_head.box.{p3,p4,p5}.{out,iou_out}.{weight,bias}` are skipped (keeping fresh priors) so
-/// semantically shifted box/IoU heads are never loaded silently.
+/// `detect_head.box.{p2,p3,p4,p5}.{out,iou_out}.{weight,bias}` are skipped (keeping fresh priors)
+/// so semantically shifted box/IoU heads are never loaded silently.
 pub fn transfer_from_world_or_vision(
     model: &FoloOmniModel,
     path: impl AsRef<Path>,

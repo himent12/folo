@@ -84,6 +84,7 @@ fn default_bit_identical_parity_gate_and_temporal_engine() {
         }
     }
     let neck = OmniNeckFeatures {
+        n2: None,
         n3: Tensor::randn([1, spec.neck[0], 4, 4], 0.0, 1.0, &mut rng),
         n4: Tensor::randn([1, spec.neck[1], 2, 2], 0.0, 1.0, &mut rng),
         n5: Tensor::randn([1, spec.neck[2], 1, 1], 0.0, 1.0, &mut rng),

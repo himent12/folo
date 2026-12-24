@@ -282,6 +282,9 @@ define_args! {
         /// training and shrinks predicted boxes on decode for tiny/sub-stride objects).
         #[arg(long, value_name = "PX", default_value_t = 0)]
         pub dfl_margin: u32,
+        /// Enable the opt-in stride-4 (`P2`) high-resolution detection branch (`[4, 8, 16, 32]` strides) for small objects.
+        #[arg(long)]
+        pub p2_head: bool,
         /// Maximum repeat factor for windows containing minority-class entity boxes in `joint` mode [1..=16] (`1` disables).
         #[arg(long, value_name = "N", default_value_t = 1)]
         pub rare_class_oversample: usize,
@@ -298,10 +301,10 @@ define_args! {
         /// Enable deterministic EMA running-scale balancing between flow and detection losses in `joint` mode.
         #[arg(long)]
         pub adaptive_task_balance: bool,
-        /// Location loss for current-frame classes with boxes smaller than one P3 cell (default 0).
+        /// Location loss for current-frame classes with boxes smaller than one finest detection cell (P3 stride 8 by default, or P2 stride 4 with `--p2-head`; default 0).
         #[arg(long, value_name = "W")]
         pub subcell_weight: Option<f32>,
-        /// STAL minimum effective GT side in pixels for tiny-object TAL assignment [>= 0] (`0` disables; evaluated against `dfl_margin`-expanded box dimensions).
+        /// STAL minimum GT scale in pixels for tiny-object TAL assignment [>= 0] (`0` disables; applies when the geometric mean of the `dfl_margin`-expanded GT width and height is below the threshold).
         #[arg(long, value_name = "PX")]
         pub stal_min_px: Option<f32>,
         /// Candidate selection widens GT sides shorter than this in pixels about their center [>= 0] (`0` disables; default `16`).

@@ -168,7 +168,7 @@ pub(super) fn extract_perception_and_optional_head(
         match reuse_plan {
             Some((prev_n3, dirty_idx)) if dirty_idx.is_empty() => {
                 let pyr_last = model.encoder.forward_neck_inputs_opt(&c_last, need_scene_vec)?;
-                let neck_last = model.neck.forward_from_inputs(&pyr_last)?;
+                let neck_last = model.neck.forward_from_inputs_opt(&pyr_last, need_det_head)?;
                 let scene_vec = pyr_last.scene_vec;
                 drop((pyr_last.s2, pyr_last.p3, pyr_last.p4, pyr_last.p5));
                 let prev_c = match_dtype(prev_n3, neck_last.n3.dtype())?;
@@ -187,8 +187,12 @@ pub(super) fn extract_perception_and_optional_head(
                     .encoder
                     .forward_neck_inputs_opt(&Tensor::cat(&[c_prev_dirty, c_last], 0)?, need_scene_vec)?;
                 let neck_view = wrap_neck_view(pyr_s, k_dirty, b)?;
-                let (neck_last, n3_dirty) =
-                    model.neck.forward_pair_offset_last_with_prev_n3(&neck_view, k_dirty, b)?;
+                let (neck_last, n3_dirty) = model.neck.forward_pair_offset_last_with_prev_n3_opt(
+                    &neck_view,
+                    k_dirty,
+                    b,
+                    need_det_head,
+                )?;
                 let scene_vec = neck_view.scene_vec;
                 drop((neck_view.s0, neck_view.s1, neck_view.s2, neck_view.p3, neck_view.p4, neck_view.p5));
                 let m_idx = override_merge_idx(&dirty_idx, b, dev)?;
@@ -203,7 +207,8 @@ pub(super) fn extract_perception_and_optional_head(
                     .encoder
                     .forward_neck_inputs_opt(&Tensor::cat(&[c_prev, c_last], 0)?, need_scene_vec)?;
                 let neck_view = wrap_neck_view(pyr_pair, b, b)?;
-                let (neck_last, n3_prev) = model.neck.forward_pair_last_with_prev_n3(&neck_view, b)?;
+                let (neck_last, n3_prev) =
+                    model.neck.forward_pair_last_with_prev_n3_opt(&neck_view, b, need_det_head)?;
                 let scene_vec = neck_view.scene_vec;
                 drop((neck_view.s0, neck_view.s1, neck_view.s2, neck_view.p3, neck_view.p4, neck_view.p5));
                 let delta_n3 = neck_last.n3.sub(&n3_prev)?;
@@ -212,7 +217,7 @@ pub(super) fn extract_perception_and_optional_head(
         }
     } else {
         let pyr = model.encoder.forward_neck_inputs_opt(&ctx_cast, need_scene_vec)?;
-        let neck = model.neck.forward_from_inputs(&pyr)?;
+        let neck = model.neck.forward_from_inputs_opt(&pyr, need_det_head)?;
         let scene_vec = pyr.scene_vec;
         drop((pyr.s2, pyr.p3, pyr.p4, pyr.p5));
         let delta_n3 = Tensor::zeros_with(neck.n3.dims(), neck.n3.dtype(), neck.n3.device())?;
@@ -483,6 +488,7 @@ pub(super) fn build_target_neck_reusing_clean_rows(
         corrupted_mask.iter().enumerate().filter_map(|(bi, &c)| c.then_some(bi as u32)).collect();
     if corr_idx.is_empty() {
         return Ok(OmniNeckFeatures {
+            n2: None,
             n3: raw_corrupt_neck.n3.detach(),
             n4: raw_corrupt_neck.n4.detach(),
             n5: raw_corrupt_neck.n5.detach(),
@@ -491,14 +497,14 @@ pub(super) fn build_target_neck_reusing_clean_rows(
     if corr_idx.len() == b {
         let x1_cast = match_dtype(x1_f32, model.weight_dtype())?;
         let pyr_next = model.encoder.forward_neck_inputs_opt(&x1_cast, false)?;
-        return model.neck.forward_from_inputs(&pyr_next);
+        return model.neck.forward_from_inputs_opt(&pyr_next, false);
     }
 
     let dev = x1_f32.device();
     let idx_dev = u32_idx_on(&corr_idx, dev)?;
     let x1_sub_cast = match_dtype(&x1_f32.index_select(0, &idx_dev)?, model.weight_dtype())?;
     let corr_pyr = model.encoder.forward_neck_inputs_opt(&x1_sub_cast, false)?;
-    let corr_neck = model.neck.forward_from_inputs(&corr_pyr)?;
+    let corr_neck = model.neck.forward_from_inputs_opt(&corr_pyr, false)?;
 
     let merge_idx = override_merge_idx(&corr_idx, b, dev)?;
     let merge_lvl = |raw_lvl: &Tensor, corr_lvl: &Tensor| -> Result<Tensor> {
@@ -507,6 +513,7 @@ pub(super) fn build_target_neck_reusing_clean_rows(
         Ok(Tensor::cat(&[r_det, c_det], 0)?.index_select(0, &merge_idx)?)
     };
     Ok(OmniNeckFeatures {
+        n2: None,
         n3: merge_lvl(&raw_corrupt_neck.n3, &corr_neck.n3)?,
         n4: merge_lvl(&raw_corrupt_neck.n4, &corr_neck.n4)?,
         n5: merge_lvl(&raw_corrupt_neck.n5, &corr_neck.n5)?,

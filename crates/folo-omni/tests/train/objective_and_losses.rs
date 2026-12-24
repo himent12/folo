@@ -217,6 +217,7 @@ fn flow_motion_laplacian_straight_and_jepa_grad_checks_and_invariants() {
         Tensor::randn([2, 8, 1, 1], 0.0, 0.5, &mut rng),
     );
     let jepa_tgt = OmniNeckFeatures {
+        n2: None,
         n3: Tensor::randn([2, 6, 4, 4], 0.0, 0.5, &mut rng),
         n4: Tensor::randn([2, 8, 2, 2], 0.0, 0.5, &mut rng),
         n5: Tensor::randn([2, 8, 1, 1], 0.0, 0.5, &mut rng),
@@ -246,7 +247,7 @@ fn flow_motion_laplacian_straight_and_jepa_grad_checks_and_invariants() {
         );
         let loss = jepa_future_feat_loss(
             &FuturePyramid { f3: l3.clone(), f4: l4.clone(), f5: l5.clone() },
-            &OmniNeckFeatures { n3: l3.detach(), n4: l4.detach(), n5: l5.detach() },
+            &OmniNeckFeatures { n2: None, n3: l3.detach(), n4: l4.detach(), n5: l5.detach() },
             &w4d,
             0.75,
         )
@@ -260,6 +261,7 @@ fn flow_motion_laplacian_straight_and_jepa_grad_checks_and_invariants() {
     let (lf3, lf4, lf5) =
         (f3.detach().requires_grad_(), f4.detach().requires_grad_(), f5.detach().requires_grad_());
     let f16_tgt = OmniNeckFeatures {
+        n2: None,
         n3: jepa_tgt.n3.to_dtype(DType::F16).unwrap(),
         n4: jepa_tgt.n4.to_dtype(DType::F16).unwrap(),
         n5: jepa_tgt.n5.to_dtype(DType::F16).unwrap(),

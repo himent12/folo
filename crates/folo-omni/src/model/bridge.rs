@@ -309,7 +309,7 @@ pub struct FuturePyramid {
 impl FuturePyramid {
     /// View this [`FuturePyramid`] as [`OmniNeckFeatures`] for direct decoding via [`super::detect_head::OmniDetectHead`].
     pub fn as_neck_features(&self) -> OmniNeckFeatures {
-        OmniNeckFeatures { n3: self.f3.clone(), n4: self.f4.clone(), n5: self.f5.clone() }
+        OmniNeckFeatures { n2: None, n3: self.f3.clone(), n4: self.f4.clone(), n5: self.f5.clone() }
     }
 }
 
@@ -490,16 +490,25 @@ pub fn damped_relax_neck(
         "damped_relax_neck: omega must be finite in [0.0, 1.0], got {omega}"
     );
     if omega == 1.0 {
-        return Ok(fused.clone());
+        let mut out = fused.clone();
+        if out.n2.is_none() {
+            out.n2 = prev.n2.clone();
+        }
+        return Ok(out);
     }
     if omega == 0.0 {
-        return Ok(prev.clone());
+        let mut out = prev.clone();
+        if out.n2.is_none() {
+            out.n2 = fused.n2.clone();
+        }
+        return Ok(out);
     }
     let relax = |a: &Tensor, b: &Tensor| -> Result<Tensor> {
         let b_c = match_dtype(b, a.dtype())?;
         Ok(a.add(&b_c.sub(a)?.mul_scalar(omega)?)?)
     };
     Ok(OmniNeckFeatures {
+        n2: fused.n2.clone().or_else(|| prev.n2.clone()),
         n3: relax(&prev.n3, &fused.n3)?,
         n4: relax(&prev.n4, &fused.n4)?,
         n5: relax(&prev.n5, &fused.n5)?,
@@ -521,16 +530,7 @@ impl super::FoloOmniModel {
         action: &Tensor,
         memory: Option<&Tensor>,
     ) -> Result<EquilibriumBridgeOutput> {
-        self.refine_bridge_equilibrium_with_loops(
-            ctx,
-            x_t,
-            context,
-            t,
-            tau,
-            action,
-            memory,
-            self.config().bridge_loops,
-        )
+        self.refine_bridge_equilibrium_with_n2(ctx, None, x_t, context, t, tau, action, memory, None)
     }
 
     /// Run an explicit number of bidirectional Perception ↔ Dynamics equilibrium loop iterations
@@ -547,6 +547,37 @@ impl super::FoloOmniModel {
         memory: Option<&Tensor>,
         loops: usize,
     ) -> Result<EquilibriumBridgeOutput> {
+        self.refine_bridge_equilibrium_with_n2(
+            initial_ctx,
+            None,
+            x_t,
+            context,
+            t,
+            tau,
+            action,
+            memory,
+            Some(loops),
+        )
+    }
+
+    /// Run bidirectional Perception ↔ Dynamics equilibrium refinement while carrying an optional
+    /// stride-4 `n2` feature map (e.g. from [`FoloOmniModel::extract_perception_context_with_n2`]
+    /// on `pixel_perception = true` models) into [`EquilibriumBridgeOutput::neck`]. Uses
+    /// `self.config().bridge_loops` when `loops` is `None`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn refine_bridge_equilibrium_with_n2(
+        &self,
+        initial_ctx: &OmniPerceptionContext,
+        initial_n2: Option<&Tensor>,
+        x_t: &Tensor,
+        context: &Tensor,
+        t: &Tensor,
+        tau: &Tensor,
+        action: &Tensor,
+        memory: Option<&Tensor>,
+        loops: Option<usize>,
+    ) -> Result<EquilibriumBridgeOutput> {
+        let loops = loops.unwrap_or(self.config().bridge_loops);
         ensure_omni!(
             (1..=MAX_BRIDGE_LOOPS).contains(&loops),
             "FoloOmniModel::refine_bridge_equilibrium: loops must be in 1..={MAX_BRIDGE_LOOPS}, got {loops}"
@@ -559,6 +590,7 @@ impl super::FoloOmniModel {
         }
         let mut cur_ctx = initial_ctx.clone();
         let mut cur_neck = OmniNeckFeatures {
+            n2: initial_n2.cloned(),
             n3: initial_ctx.n3.clone(),
             n4: initial_ctx.n4.clone(),
             n5: initial_ctx.n5.clone(),
@@ -638,16 +670,26 @@ impl super::FoloOmniModel {
     ) -> Result<(HeadOutputV2, EquilibriumBridgeOutput)> {
         ensure_omni!(
             !self.config().pixel_perception,
-            "FoloOmniModel::forward_vision_equilibrium: pixel_perception=true requires full-res RGB perception; call refine_bridge_equilibrium directly with an RGB-extracted OmniPerceptionContext"
+            "FoloOmniModel::forward_vision_equilibrium: pixel_perception=true requires full-res RGB perception; call extract_perception_context_with_n2 and refine_bridge_equilibrium_with_n2 directly"
         );
-        let initial_ctx = self.extract_perception_context(context)?;
+        let (initial_ctx, initial_n2) = self.extract_perception_context_with_n2(context)?;
         let (b, _, h, w) = context.dims4()?;
         let c_z = self.config().latent_channels;
         let dev = context.device();
         let dt = context.dtype();
         let z0 = Tensor::zeros_with([b, c_z, h, w], dt, dev)?;
         let t0 = Tensor::zeros_with([b], dt, dev)?;
-        let eq = self.refine_bridge_equilibrium(&initial_ctx, &z0, context, &t0, tau, action, memory)?;
+        let eq = self.refine_bridge_equilibrium_with_n2(
+            &initial_ctx,
+            initial_n2.as_ref(),
+            &z0,
+            context,
+            &t0,
+            tau,
+            action,
+            memory,
+            None,
+        )?;
         let ds = self.config().perception_downsample();
         let (head, _) = self.detect_head.forward_with_cls_maps_mode(&eq.neck, [h * ds, w * ds], eval_mode)?;
         Ok((head, eq))

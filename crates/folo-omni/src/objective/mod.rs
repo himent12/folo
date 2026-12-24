@@ -820,7 +820,7 @@ impl OmniObjective {
                     && std::ptr::eq(pt, jt)
                 {
                     let _ng = no_grad();
-                    Some(jt.neck.forward_from_inputs(tgt_pyr)?)
+                    Some(jt.neck.forward_from_inputs_opt(tgt_pyr, false)?)
                 } else {
                     Some(encode_clean_neck(jt, &x1_f32)?)
                 }

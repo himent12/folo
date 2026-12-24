@@ -40,8 +40,10 @@ fn device_cache_key(dev: Device) -> u64 {
 }
 
 #[inline]
-fn pack_strides_key(strides: [u32; 3]) -> (u64, u64) {
-    ((strides[0] as u64) | ((strides[1] as u64) << 32), strides[2] as u64)
+pub(crate) fn pack_strides_key(strides: &[u32]) -> (u64, u64) {
+    debug_assert!((1..=4).contains(&strides.len()));
+    let s = |i: usize| strides.get(i).copied().unwrap_or(0) as u64;
+    (s(0) | (s(1) << 32), s(2) | (s(3) << 32))
 }
 
 #[inline]
@@ -50,18 +52,20 @@ fn head_plan_key(
     has_iou: bool,
     dtype: DType,
     pixel_hw: [usize; 2],
-    strides: [u32; 3],
+    strides: &[u32],
 ) -> [u64; 8] {
-    let (s01, s2) = pack_strides_key(strides);
+    let (s01, s23) = pack_strides_key(strides);
     [
         PLAN_HEAD_TAG,
-        u64::from(eval_o2o) | (u64::from(crate::model::fused_omni_ops_enabled()) << 1),
+        u64::from(eval_o2o)
+            | (u64::from(crate::model::fused_omni_ops_enabled()) << 1)
+            | ((strides.len() as u64) << 2),
         u64::from(has_iou),
         u64::from(dtype == DType::F16),
         pixel_hw[0] as u64,
         pixel_hw[1] as u64,
         s01,
-        s2,
+        s23,
     ]
 }
 
@@ -74,20 +78,22 @@ fn cands_plan_key(
     pixel_hw: [usize; 2],
     floor: f32,
     eff_iou_alpha: f32,
-    strides: [u32; 3],
+    strides: &[u32],
     num_classes: usize,
 ) -> [u64; 10] {
-    let (s01, s2) = pack_strides_key(strides);
+    let (s01, s23) = pack_strides_key(strides);
     [
         PLAN_CANDS_TAG,
-        u64::from(eval_o2o) | (u64::from(crate::model::fused_omni_ops_enabled()) << 1),
+        u64::from(eval_o2o)
+            | (u64::from(crate::model::fused_omni_ops_enabled()) << 1)
+            | ((strides.len() as u64) << 2),
         u64::from(use_iou),
         u64::from(dtype == DType::F16),
         pixel_hw[0] as u64,
         pixel_hw[1] as u64,
         (floor.to_bits() as u64) | ((eff_iou_alpha.to_bits() as u64) << 32),
         s01,
-        s2,
+        s23,
         num_classes as u64,
     ]
 }
@@ -102,8 +108,13 @@ fn pack_head_tensors(head: HeadOutputV2) -> Vec<Tensor> {
     out
 }
 
-/// Validate `pixel_hw` and `strides` (`> 0`, divides `H` & `W`, checked anchor count arithmetic).
-pub(crate) fn validated_total_anchors_for_hw(pixel_hw: [usize; 2], strides: [u32; 3]) -> Result<usize> {
+/// Validate `pixel_hw` and `strides` (`1..=4` levels, each `> 0`, divides `H` & `W`, checked anchor count arithmetic).
+pub(crate) fn validated_total_anchors_for_hw(pixel_hw: [usize; 2], strides: &[u32]) -> Result<usize> {
+    ensure_omni!(
+        (1..=4).contains(&strides.len()),
+        "OmniDetectHead: expected 1..=4 detection strides, got {}",
+        strides.len()
+    );
     let [px_h, px_w] = pixel_hw;
     ensure_omni!(
         px_h > 0 && px_w > 0,
@@ -190,13 +201,13 @@ pub(crate) fn rgb8_u8_to_neg_one_gpu(u8_img: &Tensor, device: Device, dtype: DTy
 pub(crate) fn cached_omni_anchors_tensor(
     dev: Device,
     pixel_hw: [usize; 2],
-    strides: [u32; 3],
+    strides: &[u32],
 ) -> Result<Tensor> {
     let _ = validated_total_anchors_for_hw(pixel_hw, strides)?;
     let [px_h, px_w] = pixel_hw;
     let build = || -> Result<Tensor> {
         let _g = no_grad();
-        let anchors = make_anchors(px_h as u32, px_w as u32, &strides, 0.5);
+        let anchors = make_anchors(px_h as u32, px_w as u32, strides, 0.5);
         let a = anchors.len();
         let mut buf = Vec::with_capacity(3 * a);
         buf.extend(anchors.points.iter().map(|p| p[0]));
@@ -208,14 +219,8 @@ pub(crate) fn cached_omni_anchors_tensor(
     let Some(ctx) = folo_gpu::context_for(dev) else {
         return build();
     };
-    let key = [
-        device_cache_key(dev),
-        px_h as u64,
-        px_w as u64,
-        strides[0] as u64,
-        strides[1] as u64,
-        strides[2] as u64,
-    ];
+    let (s01, s23) = pack_strides_key(strides);
+    let key = [device_cache_key(dev), px_h as u64, px_w as u64, strides.len() as u64, s01, s23];
     Ok((*ctx.cached_static_value(OMNI_ANCHORS_NS, &key, OMNI_ANCHORS_CACHE_CAP, build)?).clone())
 }
 
@@ -268,7 +273,7 @@ impl FoloOmniModel {
             f5.dims(),
             spec.neck
         );
-        let neck_view = OmniNeckFeatures { n3: f3.clone(), n4: f4.clone(), n5: f5.clone() };
+        let neck_view = OmniNeckFeatures { n2: None, n3: f3.clone(), n4: f4.clone(), n5: f5.clone() };
         let [cls3, cls4, cls5] = self.detect_head.forward_cls_maps_only(&neck_view)?;
         let delta_n3 = if self.config.context_len >= 2
             && let Some(p) = prev_n3
@@ -480,14 +485,14 @@ impl FoloOmniModel {
         &self,
         mut outs: Vec<Tensor>,
         pixel_hw: [usize; 2],
+        strides: &[u32],
         caller: &str,
     ) -> Result<HeadOutputV2> {
         let iou_raw = if self.detect_head.has_iou_head { outs.pop() } else { None };
         let (Some(cls_raw), Some(box_raw)) = (outs.pop(), outs.pop()) else {
             return Err(OmniError::Invalid(format!("{caller}: missing head outputs")));
         };
-        let mut anchors =
-            make_anchors(pixel_hw[0] as u32, pixel_hw[1] as u32, &self.detect_head.strides, 0.5);
+        let mut anchors = make_anchors(pixel_hw[0] as u32, pixel_hw[1] as u32, strides, 0.5);
         anchors.dfl_margin = self.detect_head.dfl_margin;
         Ok(HeadOutputV2 {
             box_raw,
@@ -520,12 +525,12 @@ impl FoloOmniModel {
         u8_img: &Tensor,
         pixel_hw: [usize; 2],
     ) -> Result<HeadOutputV2> {
-        let strides = self.detect_head.strides;
-        let _ = validated_total_anchors_for_hw(pixel_hw, strides)?;
+        let strides = self.detect_head.active_strides(true);
+        let _ = validated_total_anchors_for_hw(pixel_hw, &strides)?;
         let mode = self.detect_head.head_mode();
         let has_iou = self.detect_head.has_iou_head;
         let dev = u8_img.device();
-        let plan_key = head_plan_key(mode == HeadMode::O2o, has_iou, self.weight_dtype(), pixel_hw, strides);
+        let plan_key = head_plan_key(mode == HeadMode::O2o, has_iou, self.weight_dtype(), pixel_hw, &strides);
         let list_ext = |f: &mut dyn FnMut(&Tensor)| {
             each_module_tensor(&self.encoder, f);
             each_module_tensor(&self.neck, f);
@@ -534,7 +539,7 @@ impl FoloOmniModel {
         let outs = self.vision_plans.run_many::<OmniError>(&plan_key, &[u8_img], &list_ext, |ins| {
             Ok(pack_head_tensors(self.forward_u8_head_eval(ins[0], dev, pixel_hw)?))
         })?;
-        self.unpack_head_output(outs, pixel_hw, "FoloOmniModel::forward_vision_eval_u8_planned")
+        self.unpack_head_output(outs, pixel_hw, &strides, "FoloOmniModel::forward_vision_eval_u8_planned")
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -544,6 +549,7 @@ impl FoloOmniModel {
         dev: Device,
         dtype: DType,
         pixel_hw: [usize; 2],
+        strides: &[u32],
         nms: &NmsConfig,
         iou_alpha: f32,
         inputs: &[&Tensor],
@@ -553,7 +559,6 @@ impl FoloOmniModel {
         if !can_use_gpu_candidate_decode(dev, nms, iou_alpha, &self.detect_head) {
             return Ok(None);
         }
-        let strides = self.detect_head.strides;
         let num_anchors = validated_total_anchors_for_hw(pixel_hw, strides)?;
         let mode = self.detect_head.head_mode();
         let use_iou = self.detect_head.has_iou_head && iou_alpha > 0.0;
@@ -610,11 +615,13 @@ impl FoloOmniModel {
         iou_alpha: f32,
     ) -> Result<Option<Vec<Detection>>> {
         let dev = u8_img.device();
+        let strides = self.detect_head.active_strides(true);
         let dets = self.run_gpu_cands_plan(
             &self.vision_plans,
             dev,
             self.weight_dtype(),
             pixel_hw,
+            &strides,
             nms,
             iou_alpha,
             &[u8_img],
@@ -636,7 +643,7 @@ impl FoloOmniModel {
         if dev.is_cpu() {
             return Ok(self.decode_future_head_eval(future, input_hw)?.detections(nms, iou_alpha)?);
         }
-        let strides = self.detect_head.strides;
+        let strides = &self.detect_head.strides;
         let _ = validated_total_anchors_for_hw(input_hw, strides)?;
         let plans = plans_override.unwrap_or(&self.future_head_plans);
         let inputs = [&future.f3, &future.f4, &future.f5];
@@ -649,6 +656,7 @@ impl FoloOmniModel {
             dev,
             future.f3.dtype(),
             input_hw,
+            strides,
             nms,
             iou_alpha,
             &inputs,
@@ -668,7 +676,7 @@ impl FoloOmniModel {
         let outs = plans.run_many::<OmniError>(&plan_key, &inputs, &list_ext, |ins| {
             Ok(pack_head_tensors(run_future_head(ins)?))
         })?;
-        let head = self.unpack_head_output(outs, input_hw, "decode_future_detections_planned")?;
+        let head = self.unpack_head_output(outs, input_hw, strides, "decode_future_detections_planned")?;
         Ok(head.detections(nms, iou_alpha)?)
     }
 }

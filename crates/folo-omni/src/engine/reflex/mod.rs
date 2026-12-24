@@ -294,8 +294,8 @@ impl OmniReflexRunner {
         let _ng = no_grad();
         let n3 = with_autocast(false, || -> Result<Tensor> {
             let pyr = omni.encoder.forward_neck_inputs_opt(&frame_in, false)?;
-            let neck = omni.neck.forward_from_inputs(&pyr)?;
-            ensure_tight_dense(&neck.n3)
+            let n3 = omni.neck.forward_n3_only(&pyr)?;
+            ensure_tight_dense(&n3)
         })?;
         self.prev_n3 = Some(n3);
         Ok(())

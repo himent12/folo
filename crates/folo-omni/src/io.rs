@@ -212,6 +212,16 @@ fn validate_omni_sentinels<'a>(
     for (name, want_shape) in sentinels {
         check_sentinel(name, want_shape)?;
     }
+    if meta.model.p2_head {
+        let c2 = spec.encoder[2];
+        let nc3 = spec.neck[0];
+        check_sentinel("neck.out2_proj.conv.weight", &[c2, nc3 + c2, 1, 1])?;
+        check_sentinel("detect_head.cls.p2.out.weight", &[meta.model.num_classes, spec.c_cls, 1, 1])?;
+        check_sentinel("detect_head.box.p2.out.weight", &[4 * meta.model.reg_max, spec.c_box, 1, 1])?;
+        if meta.model.o2o_head {
+            check_sentinel("detect_head.o2o.p2.cls.out.weight", &[meta.model.num_classes, spec.c_cls, 1, 1])?;
+        }
+    }
     if meta.model.bridge_step_mod {
         let step_dim = bridge_step_mod_dim(spec.cond_dim);
         check_sentinel("bridge_step_mod.n3.step_embed.weight", &[MAX_BRIDGE_LOOPS, step_dim])?;
