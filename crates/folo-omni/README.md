@@ -61,6 +61,10 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
     `emit_reward_done` A/B toggles), opt-in `TemporalPersistenceConfig` (fused neck feedback into `prev_n3` /
     `prepared_prior` plus zero-sync host `PersistentObjectSlot` coasting & re-identification across 5–30s occlusions),
     opt-in CPU RGB24 scene-cut auto-reset (`with_scene_cut_guard` / `SceneCutGuardConfig::recommended()`),
+    opt-in strictly causal host-side temporal confidence accumulation (`with_temporal_confidence` /
+    `TemporalConfidenceFilter` + `TemporalConfidenceConfig::recommended()`, lifting weak moving targets and
+    suppressing small recurring stationary false positives via area-gated rolling history while exposing causal
+    1-step `PredictedTrackHint`s),
     decoder-skipping action transitions (and memory-only bottleneck early exit when `use_predictive_fusion = false` or
     `emit_reward_done = false`), split-stage GPU `ForwardPlans::run_many` (`detect_plans` + `dynamics_plans`) + single
     `download_many` execution avoiding 256 MiB plan refusals and eviction thrashing at high resolutions, O(1)-forked
@@ -235,7 +239,9 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [src/engine/reflex/mod.rs](src/engine/reflex/mod.rs) | `OmniReflexRunner`, `ReflexOutput` (zero-dynamics 60+ Hz System-1 perception, stale-prior & surprise reliability gating, optional `OmniTracker` tracking, and fused `OmniActorCritic` evaluation) |
 | [src/engine/reflex/gpu_plan.rs](src/engine/reflex/gpu_plan.rs) | Single-plan GPU `ForwardPlans::run_many` + single `download_many` execution (including zero-extra-sync surprise telemetry) for `OmniReflexRunner::step` |
 | [src/engine/rollout.rs](src/engine/rollout.rs) | `OmniRolloutEngine`, `OmniRolloutState`, `OmniRolloutStep` (`ForwardPlans::run_many` + planned `anticipated_detections` + packed reward/done readback) |
-| [src/engine/temporal_detect/mod.rs](src/engine/temporal_detect/mod.rs) | `TemporalDetectEngine`, `TemporalDetectOutput`, `AnticipatedStep`, optional `OmniTracker` tracking, reliability gating, `emit_anticipated` / `emit_reward_done` / persistence toggles, and eager/CPU execution |
+| [src/engine/temporal_confidence/mod.rs](src/engine/temporal_confidence/mod.rs), [tests.rs](src/engine/temporal_confidence/tests.rs) | Opt-in `wasm32`-clean, strictly causal host-side temporal confidence filter (`TemporalConfidenceFilter`, `TemporalConfidenceConfig`, `ConfidenceFilterStats`, `PredictedTrackHint`) combining stationary-gated Bayesian log-odds, confirmation hysteresis, kinematic association, and area-gated stationary-distractor suppression |
+| [src/engine/temporal_detect/mod.rs](src/engine/temporal_detect/mod.rs) | `TemporalDetectEngine`, `TemporalDetectOutput`, `AnticipatedStep`, host finalization (`unmap_detections`, optional `TemporalConfidenceFilter`, `PersistentSlotBank`, `OmniTracker`), reliability gating, and `emit_anticipated` / `emit_reward_done` / persistence toggles |
+| [src/engine/temporal_detect/eager.rs](src/engine/temporal_detect/eager.rs) | Eager / CPU cold-start and streaming `detect_next_eager` execution path for `TemporalDetectEngine` |
 | [src/engine/temporal_detect/anticipate.rs](src/engine/temporal_detect/anticipate.rs) | Multi-step O(1)-forked anticipation (`anticipate`, `anticipate_unconditioned`, `anticipate_autonomous`, `anticipate_calibrated`, `anticipate_multimodal_with_engine`) and eager prior/memory transition helpers |
 | [src/engine/temporal_detect/persistence.rs](src/engine/temporal_detect/persistence.rs) | `TemporalPersistenceConfig`, `PersistentObjectSlot`, and deterministic host-side `PersistentSlotBank` occlusion coasting & re-ID |
 | [src/engine/temporal_detect/gpu_plan.rs](src/engine/temporal_detect/gpu_plan.rs) | Split-stage GPU `ForwardPlans::run_many` (`detect_plans` + `dynamics_plans`) + single `download_many` execution (including zero-extra-sync surprise telemetry) for `TemporalDetectEngine::detect_next` |

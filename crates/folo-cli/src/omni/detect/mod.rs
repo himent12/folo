@@ -17,7 +17,9 @@ use folo_data::world::{
     Action, ActionSpace, EpisodeTransitions, LoadedWorldDataset, WorldDataset, resize_frame,
 };
 use folo_data::{Image, Split};
-use folo_omni::{OmniModel, OmniTrackConfig, OmniWeightsMeta, TemporalDetectEngine};
+use folo_omni::{
+    OmniModel, OmniTrackConfig, OmniWeightsMeta, TemporalConfidenceConfig, TemporalDetectEngine,
+};
 use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
 use folo_vision::nms::NmsConfig;
 use folo_vision::track::{TrackConfig, TrackedDetection};
@@ -94,6 +96,7 @@ fn detect_with_model<M: OmniModel>(
     if let Some(ref img_path) = args.image
         && args.anticipate == 0
         && !args.track
+        && !args.temporal_confidence
     {
         let img = load_rgb_image(img_path)?;
         let orig_size = [img.width, img.height];
@@ -228,18 +231,34 @@ fn detect_with_model<M: OmniModel>(
         }
         tcfg
     });
-    // Keep ByteTrack's low-confidence second-stage recovery candidates reachable even when
-    // `--conf` is higher than `tcfg.low_thresh`; reported `detections` are still filtered at `args.conf`.
-    let engine_nms = if let Some(ref tcfg) = track_cfg {
-        NmsConfig { conf: args.conf.min(tcfg.low_thresh), ..nms.clone() }
-    } else {
-        nms
-    };
+    // Keep low-confidence candidates reachable when ByteTrack (`--track`) or causal temporal
+    // confidence accumulation (`--temporal-confidence`) is enabled; reported `detections` are still
+    // filtered at `args.conf` after host-side temporal filtering.
+    let mut engine_nms = nms;
+    if let Some(ref tcfg) = track_cfg {
+        engine_nms.conf = engine_nms.conf.min(tcfg.low_thresh);
+    }
+    // Only lower `engine_nms.conf` and raise `engine_nms.max_det` for standalone
+    // `--temporal-confidence`; when `--adaptive-crops` is active, overview detections stay gated at
+    // `--conf` (preventing sub-threshold overview boxes from suppressing strong crops during Step-3
+    // full-frame protection) while crop detections use the internal `0.05` floor in `AdaptiveCropState`.
+    if args.temporal_confidence && adaptive.is_none() {
+        engine_nms.conf = engine_nms.conf.min(0.05);
+        engine_nms.max_det = engine_nms.max_det.max(NmsConfig::default().max_det);
+    }
     let mut engine = TemporalDetectEngine::new(model, engine_nms, iou_alpha)
         .map_err(|e| omni_error("omni detect", e))?
         .with_predictive_fusion(args.predictive_fusion.is_on())
         .with_emit_anticipated(!args.no_anticipate)
         .with_emit_reward_done(!args.no_reward_done);
+    // When `--adaptive-crops` is active, temporal confidence filtering runs post-merge in full
+    // source-frame coordinates inside `AdaptiveCropState` (and feeds confirmed moving predictions
+    // back into next-frame crop hints) rather than pre-crop on the downscaled overview alone.
+    if args.temporal_confidence && adaptive.is_none() {
+        engine = engine
+            .with_temporal_confidence(TemporalConfidenceConfig::recommended())
+            .map_err(|e| omni_error("omni detect", e))?;
+    }
     if let Some(tcfg) = track_cfg {
         engine = engine
             .with_tracker(OmniTrackConfig { track: tcfg, ..OmniTrackConfig::default() })
@@ -274,6 +293,7 @@ fn detect_with_model<M: OmniModel>(
     for idx in 0..args.max_frames.unwrap_or(usize::MAX) {
         let Some(item) = stream.next_frame(target_size, overview_roi, idx, keep_orig)? else { break };
         let [orig_w, orig_h] = item.orig_size;
+        let orig_size_changed = idx > 0 && item.orig_size != last_orig_size;
         last_orig_size = item.orig_size;
 
         let tf = Instant::now();
@@ -295,15 +315,20 @@ fn detect_with_model<M: OmniModel>(
             }
             engine.reset(&item.resized, args.seed).map_err(|e| omni_error("omni detect", e))?
         } else {
+            if args.temporal_confidence && adaptive.is_none() && orig_size_changed {
+                engine.reset_temporal_confidence();
+            }
             engine
                 .detect_next(&item.resized, item.prev_action.as_ref())
                 .map_err(|e| omni_error("omni detect", e))?
         };
 
-        let filtered_dets: Vec<_> =
+        let mut filtered_dets: Vec<_> =
             step_out.detections.iter().filter(|d| d.score >= args.conf).cloned().collect();
-        let filtered_ant: Vec<_> =
+        filtered_dets.truncate(args.max_det);
+        let mut filtered_ant: Vec<_> =
             step_out.anticipated_detections.iter().filter(|d| d.score >= args.conf).cloned().collect();
+        filtered_ant.truncate(args.max_det);
 
         let full_orig = project_detections_to_orig(&filtered_dets, target_size, overview_roi, item.orig_size);
         let ant_orig = project_detections_to_orig(&filtered_ant, target_size, overview_roi, item.orig_size);
@@ -403,8 +428,9 @@ fn detect_with_model<M: OmniModel>(
         }
         .map_err(|e| omni_error("omni detect", e))?;
         for step in forecast {
-            let filtered_step: Vec<_> =
+            let mut filtered_step: Vec<_> =
                 step.detections.iter().filter(|d| d.score >= args.conf).cloned().collect();
+            filtered_step.truncate(args.max_det);
             let step_orig =
                 project_detections_to_orig(&filtered_step, target_size, overview_roi, last_orig_size);
             let boxes = detections_to_scored_boxes(&step_orig, &class_names, last_orig_size, last_orig_size);
@@ -469,14 +495,18 @@ fn detect_with_model<M: OmniModel>(
         done_rec["total_crops"] = json!(ad.total_crops());
         done_rec["mean_crops_per_frame"] = json!(mean_crops);
     }
+    if args.temporal_confidence {
+        done_rec["temporal_confidence"] = json!(true);
+    }
     emit(&done_rec)?;
     if !stream_json {
         let track_note =
             if args.track { format!(", {} unique track(s)", unique_tracks.len()) } else { String::new() };
         let crop_note =
             adaptive.as_ref().map_or(String::new(), |ad| format!(", {} crop(s)", ad.total_crops()));
+        let tc_note = if args.temporal_confidence { ", temporal-confidence=on" } else { "" };
         out.human(format!(
-            "omni detect (temporal, {source_kind}, fusion={})  {frames_processed} frame(s), \
+            "omni detect (temporal, {source_kind}, fusion={}{tc_note})  {frames_processed} frame(s), \
              {total_detections} total box(es){track_note}{crop_note}, {mean_ms:.2} ms/frame in {secs:.2}s",
             if args.predictive_fusion.is_on() { "on" } else { "off" },
         ));

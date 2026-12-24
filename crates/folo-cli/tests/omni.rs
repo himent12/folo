@@ -10,6 +10,8 @@ mod diagnose;
 mod latent;
 #[path = "omni/stream.rs"]
 mod stream;
+#[path = "omni/temporal_confidence.rs"]
+mod temporal_confidence;
 
 use std::path::Path;
 
@@ -100,6 +102,7 @@ fn describe_omni_covers_every_subcommand_and_flag() {
             "predictive_fusion",
             "anticipate",
             "no_anticipate",
+            "temporal_confidence",
             "conf",
             "iou",
             "device",

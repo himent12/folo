@@ -12,6 +12,7 @@ use folo_data::Image;
 use folo_omni::{
     AdaptiveCropConfig, AdaptiveCropOutput, AdaptiveCropProposal, AdaptiveCropRunner, AdaptiveCropStats,
     CropTrackHint, CutEvaluation, OmniModel, OmniWeightsMeta, SceneCutGuardConfig, StreamCutGuard,
+    TemporalConfidenceConfig, TemporalConfidenceFilter,
 };
 use folo_vision::boxes::Xyxy;
 use folo_vision::nms::{Detection, NmsConfig};
@@ -280,15 +281,20 @@ fn load_crop_model(
     Ok((loaded, meta))
 }
 
-/// Live adaptive cropping runner, optional dedicated crop model, source-frame scene-cut guard,
-/// and strictly causal (`<= t - 1`) track-prior hint cache.
+/// Live adaptive cropping runner, optional dedicated crop model, optional post-merge causal
+/// temporal confidence filter, source-frame scene-cut guard, and strictly causal (`<= t - 1`)
+/// track-prior hint cache.
 pub(super) struct AdaptiveCropState {
     runner: AdaptiveCropRunner,
     crop_model: Option<LoadedOmniModel>,
     crop_nms: NmsConfig,
     iou_alpha: f32,
     budget: usize,
+    final_conf: f32,
+    crop_final_conf: f32,
+    final_max_det: usize,
     crop_classes: Option<Vec<u32>>,
+    post_tc: Option<TemporalConfidenceFilter>,
     prev_hints: Vec<CropTrackHint>,
     prev_orig_size: Option<[u32; 2]>,
     cut_guard: StreamCutGuard,
@@ -321,16 +327,20 @@ impl AdaptiveCropState {
         let crop_classes =
             args.crop_classes.as_deref().map(|spec| parse_crop_classes(spec, primary_meta)).transpose()?;
 
-        let (crop_model, class_remap) = match args.crop_model.as_deref() {
+        let (crop_model, class_remap, crop_model_primary_classes) = match args.crop_model.as_deref() {
             Some(path) => {
                 let (loaded, crop_meta) =
                     load_crop_model(path, args.crop_vae.as_deref(), args.vae.as_deref(), device)?;
                 let remap = resolve_crop_class_remap(primary_meta, &crop_meta)?;
+                let primary_ids: Vec<u32> = match remap.as_deref() {
+                    Some(map) => {
+                        let uniq: BTreeSet<u32> = map.iter().flatten().copied().collect();
+                        uniq.into_iter().collect()
+                    }
+                    None => (0..crop_meta.model.num_classes as u32).collect(),
+                };
                 if let Some(ref allow) = crop_classes {
-                    let has_overlap = match remap.as_deref() {
-                        Some(map) => map.iter().flatten().any(|p| allow.contains(p)),
-                        None => (0..crop_meta.model.num_classes as u32).any(|c| allow.contains(&c)),
-                    };
+                    let has_overlap = primary_ids.iter().any(|p| allow.contains(p));
                     if !has_overlap {
                         return Err(invalid_config(format!(
                             "--crop-classes {:?} has no overlap with --crop-model classes {:?}",
@@ -338,31 +348,54 @@ impl AdaptiveCropState {
                         )));
                     }
                 }
-                (Some(loaded), remap)
+                (Some(loaded), remap, Some(primary_ids))
             }
-            None => (None, None),
+            None => (None, None, None),
         };
 
         let budget = args.adaptive_crops;
         let max_track_crops = args.crop_track_crops.unwrap_or_else(|| 1usize.min(budget));
+        // When `--temporal-confidence` runs post-merge, retain head-room above small `--max-det`
+        // values during merge so suppressible stationary distractors cannot crowd out weak moving
+        // targets before `post_tc.update` re-ranks them; `self.final_max_det` still enforces `--max-det`.
+        let merge_max_det = if args.temporal_confidence {
+            args.max_det.max(NmsConfig::default().max_det)
+        } else {
+            args.max_det
+        };
         let acfg = AdaptiveCropConfig::default()
             .with_max_crops(budget)
             .with_max_track_crops(max_track_crops)
             .with_crop_size(crop_size)
             .with_crop_classes(crop_classes.clone())
-            .with_max_det(args.max_det);
+            .with_max_det(merge_max_det);
         let mut runner = AdaptiveCropRunner::new(acfg).map_err(|e| omni_error("omni detect", e))?;
         runner.set_class_remap(class_remap);
 
-        let crop_conf = args.crop_conf.unwrap_or(args.conf);
+        let crop_final_conf = args.crop_conf.unwrap_or(args.conf);
+        let crop_nms_conf =
+            if args.temporal_confidence { crop_final_conf.min(0.05) } else { crop_final_conf };
         // Keep per-crop NMS head-room above small `--max-det` values so suppressible cropped
         // fragments cannot crowd out valid tiny detections before Step 3 full-frame protection;
-        // `AdaptiveCropConfig::max_det = args.max_det` still enforces the exact final output cap.
+        // `AdaptiveCropConfig::max_det` / `self.final_max_det` still enforces the exact final output cap.
         let crop_nms = NmsConfig {
-            conf: crop_conf,
+            conf: crop_nms_conf,
             iou: args.iou,
             max_det: args.max_det.max(NmsConfig::default().max_det),
             ..NmsConfig::default()
+        };
+        let post_tc = if args.temporal_confidence {
+            let mut tc_cfg = TemporalConfidenceConfig::recommended();
+            if let Some(ref allow) = crop_classes {
+                tc_cfg.target_classes = Some(allow.clone());
+            } else if let Some(ref ids) = crop_model_primary_classes
+                && ids.len() < primary_meta.model.num_classes
+            {
+                tc_cfg.target_classes = Some(ids.clone());
+            }
+            Some(TemporalConfidenceFilter::new(tc_cfg).map_err(|e| omni_error("omni detect", e))?)
+        } else {
+            None
         };
         let cut_guard = StreamCutGuard::new(SceneCutGuardConfig::recommended())
             .map_err(|e| omni_error("omni detect", e))?;
@@ -373,7 +406,11 @@ impl AdaptiveCropState {
             crop_nms,
             iou_alpha,
             budget,
+            final_conf: args.conf,
+            crop_final_conf,
+            final_max_det: args.max_det,
             crop_classes,
+            post_tc,
             prev_hints: Vec::new(),
             prev_orig_size: None,
             cut_guard,
@@ -392,18 +429,25 @@ impl AdaptiveCropState {
         self.total_crops
     }
 
-    /// Reset temporal proposer, cached causal hints, and source cut-guard history for a new clip.
+    /// Reset temporal proposer, post-merge confidence filter, cached causal hints, and source
+    /// cut-guard history for a new clip.
     pub(super) fn reset_for_clip(&mut self) {
         self.runner.reset();
+        if let Some(ref mut tc) = self.post_tc {
+            tc.reset();
+        }
         self.prev_hints.clear();
         self.prev_orig_size = None;
         self.cut_guard.reset();
     }
 
-    /// Reset temporal proposer and cached causal hints on a detected cut without invalidating
-    /// the pending `CutEvaluation` token in `self.cut_guard`.
+    /// Reset temporal proposer, post-merge confidence filter, and cached causal hints on a
+    /// detected cut without invalidating the pending `CutEvaluation` token in `self.cut_guard`.
     pub(super) fn reset_for_cut(&mut self) {
         self.runner.reset();
+        if let Some(ref mut tc) = self.post_tc {
+            tc.reset();
+        }
         self.prev_hints.clear();
     }
 
@@ -436,6 +480,9 @@ impl AdaptiveCropState {
         let size_changed = self.prev_orig_size.is_some_and(|prev| prev != orig_size);
         if size_changed {
             self.runner.reset();
+            if let Some(ref mut tc) = self.post_tc {
+                tc.reset();
+            }
             self.prev_hints.clear();
             self.cut_guard.reset();
             let (eval, thumb) = prepare(&self.cut_guard, &mut self.cut_thumb_buf)?;
@@ -470,7 +517,7 @@ impl AdaptiveCropState {
         }
         self.prev_orig_size = Some(orig_size);
 
-        let out = match self.crop_model.as_ref() {
+        let mut out = match self.crop_model.as_ref() {
             Some(LoadedOmniModel::Pixel(cm)) => self.runner.run_on_frame(
                 cm,
                 orig_frame,
@@ -497,6 +544,29 @@ impl AdaptiveCropState {
             ),
         }
         .map_err(|e| omni_error("omni detect", e))?;
+        if let Some(ref mut tc) = self.post_tc {
+            // Carry explicit merge-cluster provenance (`true` for full-frame clusters, including
+            // Vote/DFL-fused or border-clipped overview boxes; `false` for crop-only clusters)
+            // across `tc.update_with_tags` so `--conf` governs overview boxes while `--crop-conf`
+            // governs crop-only boxes.
+            tc.update_with_tags(&mut out.detections, &mut out.detection_from_overview, orig_size)
+                .map_err(|e| omni_error("omni detect", e))?;
+            let final_conf = self.final_conf;
+            let crop_final_conf = self.crop_final_conf;
+            let mut write = 0usize;
+            for read in 0..out.detections.len() {
+                let cutoff = if out.detection_from_overview[read] { final_conf } else { crop_final_conf };
+                if out.detections[read].score >= cutoff {
+                    out.detections[write] = out.detections[read];
+                    out.detection_from_overview[write] = out.detection_from_overview[read];
+                    write += 1;
+                }
+            }
+            let keep = write.min(self.final_max_det);
+            out.detections.truncate(keep);
+            out.detection_from_overview.truncate(keep);
+            out.stats.merged_detections = keep;
+        }
         self.total_crops += out.stats.crops_executed;
         Ok(out)
     }
@@ -513,6 +583,66 @@ impl AdaptiveCropState {
     ) {
         self.prev_hints.clear();
         let allow_class = |cls: u32| self.crop_classes.as_ref().is_none_or(|allow| allow.contains(&cls));
+
+        if let Some(ref tc) = self.post_tc {
+            // Feed strictly causal velocity-extrapolated predictions from confirmed moving tracks
+            // (including briefly coasting tracks; stationary distractors are excluded) for classes
+            // managed by `post_tc`, while preserving `--track` hints for any unmanaged classes.
+            let tc_manages_class =
+                |cls: u32| tc.config().target_classes.as_ref().is_none_or(|cs| cs.contains(&cls));
+            if track_enabled {
+                let (ox, oy, rw, rh) = match overview_roi {
+                    Some([x1, y1, x2, y2]) => (x1 as f32, y1 as f32, (x2 - x1) as f32, (y2 - y1) as f32),
+                    None => (0.0, 0.0, orig_size[0] as f32, orig_size[1] as f32),
+                };
+                let sx = rw / from_size[0].max(1) as f32;
+                let sy = rh / from_size[1].max(1) as f32;
+                let (min_x, max_x) = (ox, (ox + rw).min(orig_size[0] as f32));
+                let (min_y, max_y) = (oy, (oy + rh).min(orig_size[1] as f32));
+                for tr in tracks {
+                    if !allow_class(tr.class_id)
+                        || tc_manages_class(tr.class_id)
+                        || !tr.score.is_finite()
+                        || !tr.bbox.x1.is_finite()
+                        || !tr.bbox.y1.is_finite()
+                        || !tr.bbox.x2.is_finite()
+                        || !tr.bbox.y2.is_finite()
+                    {
+                        continue;
+                    }
+                    let x1 = (ox + tr.bbox.x1 * sx).clamp(min_x, max_x);
+                    let y1 = (oy + tr.bbox.y1 * sy).clamp(min_y, max_y);
+                    let x2 = (ox + tr.bbox.x2 * sx).clamp(min_x, max_x);
+                    let y2 = (oy + tr.bbox.y2 * sy).clamp(min_y, max_y);
+                    if x2 > x1 && y2 > y1 {
+                        self.prev_hints.push(CropTrackHint {
+                            center_px: [0.5 * (x1 + x2), 0.5 * (y1 + y2)],
+                            class_id: tr.class_id,
+                            priority: tr.score,
+                        });
+                    }
+                }
+            }
+            let (max_x, max_y) = (orig_size[0] as f32, orig_size[1] as f32);
+            for pred in tc.active_predictions() {
+                if !allow_class(pred.class_id)
+                    || !pred.confidence.is_finite()
+                    || !pred.predicted_center_px[0].is_finite()
+                    || !pred.predicted_center_px[1].is_finite()
+                {
+                    continue;
+                }
+                self.prev_hints.push(CropTrackHint {
+                    center_px: [
+                        pred.predicted_center_px[0].clamp(0.0, max_x),
+                        pred.predicted_center_px[1].clamp(0.0, max_y),
+                    ],
+                    class_id: pred.class_id,
+                    priority: pred.confidence,
+                });
+            }
+            return;
+        }
 
         if track_enabled {
             let (ox, oy, rw, rh) = match overview_roi {

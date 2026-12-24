@@ -1152,6 +1152,47 @@ resolution boundaries (whereas `TemporalDetectEngine` rejects frames whose resol
 provides `observe_external_frame(&frame)` for dual-rate System-2 → System-1 handoffs without spurious cuts on the next
 reflex tick. Inspect events via `last_scene_cut()` and `scene_cut_count()`.
 
+#### Strictly causal temporal confidence accumulation (`temporal_confidence`)
+`TemporalDetectEngine` also supports an opt-in, strictly causal (frame `t` depends only on observations `<= t`),
+`wasm32`-clean, zero-`unsafe` host-side confidence filter (`TemporalConfidenceFilter`,
+`crates/folo-omni/src/engine/temporal_confidence/`) attached via
+`with_temporal_confidence(TemporalConfidenceConfig::recommended())` or `set_temporal_confidence(...)` (and on the CLI
+via `folo omni detect --temporal-confidence`). Disabled by default (`None` / `enabled = false`) for bit-identical
+outputs and zero GPU syncs or `ForwardPlans` invalidation.
+
+- **Motion- and stationary-gated Bayesian log-odds & hysteresis:** maintains per-class constant-velocity tracks in
+  `f64` with score-aware greedy association (`min_assoc_conf`, `assoc_cost_score_weight`, `spawn_conf`) so sub-threshold
+  clutter cannot hijack active tracks. Matched moving tracks combine positive prior log-odds carry (`prior_decay`),
+  weighted observation log-odds (`obs_weight * logit(clamp(score))`), and proximity continuity boost
+  (`continuity_gain * (1 - dist / gate)`) while subtracting `tentative_penalty` until confirmation (`min_confirm_hits`
+  or `strong_confirm_score`). With `require_motion_for_boost = true` (default), small stationary-eligible objects must
+  actually move beyond `stationary_radius` (`d_pos > stationary_radius`) to receive prior carry, continuity boost, or
+  hit confirmation — preventing zero-displacement distractors from peaking during grace frames. Unmatched tracks coast
+  up to `max_coast_frames` with decaying log-odds and expanding kinematic gates (`base_radius_frac + gap *
+  gap_radius_frac`).
+- **Area-gated stationary-distractor suppression & scope:** checks a bounded rolling history ring (`stationary_window`,
+  strictly frames `<= t - 1`, committed only after scoring frame `t`) for same-class repeats within
+  `stationary_radius_frac * max(W, H)`. Excess repeats beyond `stationary_grace` incur a capped log-odds penalty, gate
+  off both prior carry and continuity boost, block track hijacking (`repeats <= stationary_grace + 1`), and retire the
+  stationary track. Only detections satisfying `box_area / (W * H) <= stationary_max_area_frac` (default `Some(0.0005)`)
+  receive or accumulate stationary penalties, exempting normal/large stationary objects (e.g. standing players or parked
+  vehicles) without hardcoding class names; optional `max_area_frac` and `target_classes` can additionally scope the
+  entire filter to small objects or selected classes while passing all other detections through bit-identically.
+- **Causal track hints, closed-loop adaptive cropping & clean resets:** `TemporalConfidenceFilter::active_predictions()`
+  (exposed on the engine as `temporal_confidence_predictions()` in model input coordinates `image_size`) returns
+  deterministic 1-step-ahead `PredictedTrackHint` centers for confirmed tracks that have demonstrated frame-to-frame
+  motion (`d_pos > stationary_radius`, excluding stationary or single-frame zero-velocity objects). On
+  `TemporalDetectEngine` standalone, the filter runs in model input coordinates before `OmniTracker` / persistence
+  updates and `unmap_detections`, resetting automatically on `TemporalDetectEngine::reset()`, automatic `StreamCutGuard`
+  scene cuts, and input resolution changes. When `folo omni detect` combines `--temporal-confidence` with
+  `--adaptive-crops K`, the filter runs post-merge in full source-frame pixel coordinates (auto-scoping
+  `target_classes` to `--crop-classes` or strict-subset `--crop-model` classes so large overview classes stay untouched,
+  keeping overview detections gated at `--conf` before merge and crop candidates reachable down to `min(--crop-conf,
+  0.05)` before post-filter `--crop-conf` / `--conf` provenance cutoffs), feeds its confirmed moving
+  `active_predictions()` back into `AdaptiveCropRunner` as strictly causal frame `t + 1` track-prior crop hints
+  (excluding stationary distractors), and resets cleanly on clip boundaries, source scene cuts, and source resolution
+  changes.
+
 ### `BatchedOmniRolloutEngine` (parallel counterfactual branches)
 Evaluates `B` counterfactual action trajectories in a single batched GPU pass with `ForwardPlans::run_many`, Common
 Random Numbers (`BatchedNoiseMode::Shared`, default) or independent noise, cached `prev_n3` propagated across both
