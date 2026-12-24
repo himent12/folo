@@ -1505,8 +1505,8 @@ The speed rows above should be read with these gaps in mind. **The folo-n 0.314 
 first two hill-climbs**: both checkpoints were trained with SGD before them; v3's 16 epochs used SGD as well (the
 original run's optimizer). folo-s is the first full-scale run with the hill-climb's trainer (the `auto` rule, MuSGD).
 
-**Hill-climb 4 (2026-11-15): v4.** The folo-n control row is the first folo-n trained under the current defaults
-(from scratch, 64 epochs, `auto` rule 5, MuSGD, AMP, seed 0; NOT PUBLISHED, a local file only), and v4 is the first
+**Hill-climb 4 (2026-11-15): v4.** The folo-n control row is the first folo-n trained under the defaults of that time
+(from scratch, 64 epochs, `auto` rule 5, MuSGD, AMP, seed 0; current default is `auto` rule 6; NOT PUBLISHED, a local file only), and v4 is the first
 distilled one: the control's epoch-32 checkpoint continued to epoch 64 with the frozen `folo-s-coco` as teacher
 (`folo train --teacher`), published as `folo-n-coco-v4` (release `weights-v5`). The teacher adds +0.0052 AP
 [+0.0032, +0.0075] over the control, and v4 is +0.0164 [+0.0129, +0.0197] over v3 (paired bootstrap over the 5000
@@ -1525,8 +1525,8 @@ no data beyond COCO train2017 in the student or its teacher.
 `folo val` and `folo predict` moves the four edges of each box NMS keeps to a weighted mean over the candidates of its
 class that overlap it (IoU at least `--fusion-iou`, 0.75, the kept box included), each side weighted by the member's score times the
 precision of its DFL distribution on that side, with NMS at IoU 0.65 instead of 0.7 and up to 1000 detections per
-image instead of 300. Scores, classes and which boxes are kept stay NMS's. It is off by default, and every table
-above is without it. On the published weights (one deterministic run each, `main`'s `folo val --coco`):
+image instead of 300. Scores, classes and which boxes are kept stay NMS's. It was off by default at the time, and every historical table
+above is without it (today `folo predict` and `folo val` default to `--preset balanced`, which enables SEBF + DFL-Rank on published COCO `o2m` weights and SEBF on custom `o2m` weights; [VISION.md](VISION.md#inference-presets-and-device-profiling-preset)). On the historical weights (one deterministic run each, `main`'s `folo val --coco`):
 
 | weights | default AP / AP50 / AP75 | with the fusion flags | gain |
 |---|---|---|---:|
@@ -2347,32 +2347,20 @@ the last list):
    the 80 px convs (26 on a plain GEMM of the same size, 31 on a 4096³ GEMM) and the f32 forward is still about 80%
    GEMM; register blocking or 128×64 / 64×128 f32 tiles with `BK` 16, tuned on conv shapes
    ([notes/hill/r2-gpu-gemm.md](notes/hill/r2-gpu-gemm.md)).
-3. **Accuracy at full scale**: the full COCO run under `auto` rule 5 is done (folo-n 0.3507, and 0.3559 with the
-   folo-s teacher over its second half, published as `folo-n-coco-v4`; [Hill-climb
-   4](#hill-climb-4-2026-11-15-accuracy)), and so is v4 continued for 64 epochs with the teacher (0.3701, +0.0141
-   [+0.0114, +0.0166] over v4, published as `folo-n-coco-v5`; [Hill-climb
-   5](#the-long-coco-run-published-as-folo-n-coco-v5)). Open: a teacher-free continuation of v4 of the same length, to split that gain between the epochs and the teacher
-   (its trainer mAP was still rising at epoch 64); a whole distilled run with the teacher from epoch 1, a second seed
-   per side, the teacher's training cost without other load; then `loss.cls_gain` by class count (+4.5% on the
-   80-class proxy, −0.006 on BCCD), `o2o_attached_epochs` with three seeds, an EMA time constant for short fine-tunes;
-   BCCD is level with yolo26n (0.625 vs 0.626), likely limited by the pretrained weights it started from (v2, COCO AP
-   0.317 vs 0.409; that benchmark's numbers stay v2's; separate two-seed starting-point checks, v3 against v4 and v4 against v5, are
-   in [examples/coco, Publish (v4)](https://github.com/himent12/folo-examples/blob/main/coco/README.md#publish-v4) and
-   [Publish (v5)](https://github.com/himent12/folo-examples/blob/main/coco/README.md#publish-v5))
-   ([notes/hill/r2-learn.md](notes/hill/r2-learn.md)). Post-hoc box refinement is not the way (Hill-climb 3, Tried and
-   lost): the next accuracy step has to change training (distillation from folo-s, a longer schedule; v3's landing
-   still gained 0.0004 in its last epoch), judged first on the top boxes' edge error by object size
-   ([notes/hill/r3-refine.md](notes/hill/r3-refine.md)).
-4. **CPU batch 1** (folo-n 12.7 ms; the cpu2 target was 12.5): pointwise convs at 40² and 20² (4.9 of 12.4 ms of
-   convs timed alone, 50–300 GF/s, waiting on the pool), Winograd F(4×4, 3×3) measured on a quiet machine (1.1–1.9x
-   per core, a tie under load), stride-2 convs as four phase convs with Winograd F(2, 2) (about 1.4x fewer
-   multiplies), the head's depthwise convs; CPU training: weight gradients (66 ms of the step) and BatchNorm's
-   backward (34 ms, memory-bound) ([notes/hill/r2-cpu.md](notes/hill/r2-cpu.md)). The opt-in int8 path (#300)
-   takes row 8 to 12.74 ms under load (base 14.91), short of its 10 ms target, because folo-n's int8 walk is not
-   conv-bound: an int8 (or cheaper) stem (3 ms of a 13.7 ms int8 walk), fewer quantise and dequantise boundaries
-   around attention, f32 for the conv shapes int8 loses at 28 threads (small 1×1 convs), a cheaper SiLU in the
-   epilogue that keeps scalar and AVX2 bit for bit (the 1×1 gate's remaining gap), an AVX-512 VNNI kernel, and a
-   quiet A/B of folo-s (1.82x in one loaded in-process run) ([notes/hill/r5-cpuq8.md](notes/hill/r5-cpuq8.md)).
+3. **Accuracy at full scale**: `models-v2` (#1221) pushed the published COCO detectors to **40.36 AP** (`folo-n` with
+   `--refine-edges`, #1196) and **45.73 AP** (`folo-s` with `--refine-edges`; see
+   [notes/coco-superkd-campaign.md](notes/coco-superkd-campaign.md)). Genuine open work: an equal-budget COCO
+   comparison against Ultralytics (same schedule and data on both trainers), a Stage 7 multi-epoch soup (`folo weights
+   soup`, #1254) + high-resolution polish campaign to push `folo-n` past `yolo26n` NMS (`40.89 AP`) and `folo-s` toward
+   `yolo26s` (`48.50 AP`) on COCO alone, a teacher-free vs distilled ablation and second seed per side, `loss.cls_gain`
+   by class count, `o2o_attached_epochs` with three seeds, and an EMA time constant for short fine-tunes.
+4. **CPU batch 1** (Winograd F(4×4, 3×3) #426, generalized polyphase stride-2 conv #1235, int8 direct `u8` stem
+   #424/#426, sensitivity-ranked selective f32 `folo quantize --f32-policy auto`, and bit-exact minimax SiLU #424/#426
+   have all shipped): open items are pointwise convs at 40² and 20², the head's depthwise convs, CPU training weight
+   gradients and BatchNorm backward ([notes/hill/r2-cpu.md](notes/hill/r2-cpu.md)), and remaining int8 items (fewer
+   quantise/dequantise boundaries around attention, an AVX-512 VNNI kernel, published int8 weights for `models-v2`
+   `folo-n`/`folo-s`, and verifying the 10 ms int8 row-8 target on a quiet machine;
+   [notes/hill/r5-cpuq8.md](notes/hill/r5-cpuq8.md)).
 5. **A first-ever start** (a machine's first run: no kernel list yet, a cold driver cache): 21–23 s (AMP) / 14 s (f32) of serial driver
    compilation on the training thread, 1.6 s more than 647b981f for AMP ([Hill-climb 2](#rows-worse-than-647b981f)).
    Deferred dispatch encoding in folo-gpu `context/`, so the precompile workers compile what the first epoch meets in
@@ -2412,9 +2400,9 @@ From hill-climb 3's notebooks (not ranked against the list above):
   0.03–0.09 ms per-replay walk of 300–400 tensors ([notes/hill/r3-plan.md](notes/hill/r3-plan.md)).
 - **Training-step plans** (row 9): a step records no plan, and its host side is a design of its own
   ([notes/hill/r3-plan.md](notes/hill/r3-plan.md)).
-- **Box fusion everywhere and cheaper** (Accuracy, "Box fusion, an option"): `--fusion` in the server's predict
-  API, Studio, ONNX export and folo-wasm (where `dfl` falls back to `vote`); the side moments read only at the
-  candidates instead of a `[B, 8, A]` readback (most of the 0.25–0.3 ms the GPU path pays); the ±2-bin window
+- **Box fusion everywhere** (server predict/val API and MCP now support presets and `--fusion` via #1257, and sparse
+  GPU DFL moment readback / inlined decode stats shipped in #428 and #1233): remaining items are exposing presets and
+  box fusion in Studio, Desktop, ONNX export, and `folo-wasm` (where `dfl` falls back to `vote`), plus the ±2-bin window
   expectation (+0.0003 AP on top, needs the same change in three decodes)
   ([notes/hill/r3-fusion.md](notes/hill/r3-fusion.md)).
 - **The bimodal rows** ([notes/hill/r3-fold-in.md](notes/hill/r3-fold-in.md), Leftovers): folo-n f32
@@ -2430,8 +2418,8 @@ From hill-climb 5's notebooks (not ranked):
   `mosaic_window = 0` by default): 1.56x loader throughput over a whole COCO epoch on a loaded machine, more when
   other work takes the cores; the proxy passed at K = 2048. Worth shipping as an opt-in for runs where the loader
   competes for the CPU ([notes/hill/r5-trainer.md](notes/hill/r5-trainer.md)).
-- **Published int8 weights and a BENCHMARKS row** for `folo quantize`'s output of folo-n-coco-v4 and folo-s-coco
-  ([notes/hill/r5-cpuq8.md](notes/hill/r5-cpuq8.md), Leftovers).
+- **Published int8 weights and a BENCHMARKS row** for `folo quantize --f32-policy auto` on the current `models-v2`
+  `folo-n` and `folo-s` downloads ([notes/hill/r5-cpuq8.md](notes/hill/r5-cpuq8.md), Leftovers).
 - **BN backward `dx` in the weight-gradient GEMM** (0.45-0.9 ms per AMP step), once `ConvBnAct` is one autograd op,
   together with the epilogue statistics of `gpu/bn-epilogue` ([notes/hill/r5-gputrain.md](notes/hill/r5-gputrain.md)).
 

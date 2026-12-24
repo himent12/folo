@@ -17,7 +17,7 @@ with a pre-release suffix (`0.2.0-rc.1`) makes a pre-release.
      to refresh their `package-lock.json`
    - `apps/desktop/Cargo.toml`: `[package] version = "0.2.0"`
    - refresh both lock files, which the release builds use with `--locked`: `cargo check --workspace` at the root
-     and `cargo check` in `apps/desktop/`
+     and `cargo check --workspace` in `apps/desktop/`
    - `cargo test -p folo-cli --test version` checks they agree.
    - add the version's section to `CHANGELOG.md` (grouped as Engine, Training, Inference and export, Server/API/MCP,
      Studio, Desktop, Docs, Known issues; from `gh pr list --state merged`). Open the PR as usual and land it.
@@ -93,7 +93,7 @@ git push origin :refs/tags/dryrun-0.2.0 && git tag -d dryrun-0.2.0     # once th
 | `plan` | Linux | the version, the tag check (tag builds, and dispatches with `tag`) and the build matrix |
 | `web` | Linux | `web/dist`: folo-wasm first (`scripts/build-wasm.sh` with SIMD128, wasm-bindgen-cli at the `Cargo.lock` version, binaryen's `wasm-opt` pinned by version and checksum), then `npm ci && npm run build`; fails unless `dist/folo-wasm/` has the module. Shared with every CLI build. Also `folo-wasm.tar.gz`: a `folo-wasm/` folder with the ES module, the `.wasm`, the TypeScript declarations, docs/WASM.md as `README.md` and the licenses |
 | `cli` | Windows, Linux (built in an `ubuntu:22.04` container), macOS (hosted `macos-latest`) | `folo-<target>.zip` (Windows) / `.tar.gz`: a `folo-<target>/` folder with the binary (built with `--features embed-web`), `README.md` and the licenses |
-| `desktop` | Windows | `folo-desktop-x86_64-pc-windows-msvc.zip` with `folo-desktop.exe`, built with `--profile dist` (thin LTO, one codegen unit; apps/desktop's plain `release` profile is the faster-building development one) (skipped while `apps/desktop/Cargo.toml` does not exist) |
+| `desktop` | Windows | `folo-desktop-x86_64-pc-windows-msvc.zip` with `folo-desktop.exe`, built with `--profile dist` (thin LTO, one codegen unit; apps/desktop's plain `release` profile is the faster-building development one) |
 | `release` | Linux | adds `install.sh` and `install.ps1` from `scripts/`, checks every `.sha256`, writes `SHA256SUMS`, uploads everything as the `release-<version>` artifact, creates or refreshes the draft release (tags, and dispatches with `tag` and `draft`) or previews it (dispatches with `tag` only) |
 | `install-test` | Linux, Windows | runs the `install.sh` / `install.ps1` assets against those assets (`--base-url`), checks the installed `folo` (and `folo-desktop`), checks that a tampered archive is refused, and runs the installed Linux `folo` in an `ubuntu:22.04` container, where it must start without loader warnings |
 

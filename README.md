@@ -287,7 +287,7 @@ Compare two runs, inspect errors by class and export the model you want to keep.
 ![Studio shows a running training job with live performance charts.](docs/img/studio-run-live.webp)
 
 - [Label images](docs/LABELING.md) with Claude Code, Codex or Antigravity and review the boxes before training.
-- [Train remotely](docs/CLOUD.md) or on your own machine. RunPod can resume a run after a spot interruption.
+- [Train remotely](docs/CLOUD.md) or on your own machine on RunPod, Google Colab (including GPU swarms), Google Cloud Compute Engine (with Spot VMs), or a remote FOLO server, including NVIDIA Blackwell GPUs and automatic preemption resume.
 - [Stress-test a model](docs/BENCH.md) under 12 conditions, including blur, low light and occlusion.
 - Try a photo, video or live camera in the Playground. Run inference on the server or [in your browser](docs/WASM.md).
 
@@ -318,7 +318,7 @@ cargo run --release -- --mock
 
 ## Use FOLO from an agent
 
-`folo mcp` exposes 54 [Model Context Protocol](https://modelcontextprotocol.io) tools over stdio. An agent can
+`folo mcp` exposes 57 [Model Context Protocol](https://modelcontextprotocol.io) tools over stdio. An agent can
 label a dataset, launch a training run, inspect failed predictions or try several actions from the same world state.
 Register FOLO with the command for your client.
 
@@ -376,7 +376,7 @@ FOLO is at **v0.1**. You can train detectors and world models locally, run pixel
 and [fit a controller directly from detector outputs](docs/OMNI.md#control-directly-from-a-folo-detector).
 The [Omni CLI](docs/CLI.md#unified-vision-world-models-folo-omni) supports both replay fitting and policy training.
 
-- Local training supports both detector generations. [Cloud training](docs/CLOUD.md) supports v1 detectors.
+- Local training supports both detector generations (`folo-*` and `folo2-*`). `folo train --cloud` currently supports v1 detectors (`folo-n..folo-x`); `folo-server` cloud workers gate `folo2-*` runs via `FEATURE_FOLO2_ARCH` ([docs/CLOUD.md](docs/CLOUD.md)).
 - The [COCO comparison](#accuracy) uses different training budgets. An equal-budget full-COCO comparison remains open.
 - [Export a leaderboard chart](docs/BENCH.md#export-a-leaderboard-chart) for your own images in Studio or from
   `folo bench show --json`.
@@ -404,7 +404,7 @@ You can also [run the docs site locally](site/README.md).
 | [CLI](docs/CLI.md) | Every `folo` command, `--json`, exit codes, dataset and world-model tools |
 | [LABELING](docs/LABELING.md) | Unlabeled images to a dataset with Claude Code, Codex or Antigravity |
 | [BENCH](docs/BENCH.md) | Vision benchmarks from your own images: conditions, 5-axis scoring, loops |
-| [CLOUD](docs/CLOUD.md) | Training on rented GPUs (RunPod) or remote FOLO servers with spot auto-resume |
+| [CLOUD](docs/CLOUD.md) | Training on RunPod, Google Colab (with GPU swarms), Google Cloud Compute Engine (with Spot VMs), or remote FOLO servers, including Blackwell GPUs and preemption auto-resume |
 | [AGENT_COOKBOOK](docs/AGENT_COOKBOOK.md) | Recipes for agents as MCP tool calls and `--json` commands |
 | [MCP](docs/MCP.md) | The `folo mcp` contract: 57 tools, resources, prompts, errors |
 | [API](docs/API.md) | The HTTP + SSE API behind Studio and Desktop |

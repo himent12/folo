@@ -48,7 +48,7 @@ Two folders are called `ui`: `src/ui/` is a module of this app (its stateless bu
 | `assets/` | the SVG icons (`LICENSE-lucide.txt` for the Lucide ones), the app icon, the application manifest (DPI awareness, Common Controls 6, the segment heap) |
 | `ui/` | folo-ui, the UI framework crate ([ui/README.md](ui/README.md)) |
 | `tools/` | developer scripts (Tools, below) |
-| `notes/` | the design review record: `REVIEW_RUBRIC.md` and `HILLCLIMB.md` |
+| `notes/` | the design review rubric (`REVIEW_RUBRIC.md`) |
 | `DIRECTION.md` | the design direction the screens are built against |
 
 ## Workspace, build, test
@@ -165,7 +165,7 @@ values, conflicting `--shot` and `--bench-frames`, or an invalid `--scenario` or
 
 Build output goes to `target\` unless `CARGO_TARGET_DIR` names another folder; the tools below look there too.
 
-Keyboard: `Ctrl K` palette · `Ctrl N` new run · `Ctrl O` open image (in Playground, with the model of the model or run page it was pressed on) · `Ctrl 1–8` screens (`Ctrl 5` benchmarks, `Ctrl 6` playground, `Ctrl 7` labeling, `Ctrl 8` world models) · `Ctrl ,` settings ·
+Keyboard: `Ctrl K` palette · `Ctrl N` new run · `Ctrl O` open image (in Playground, with the model of the model or run page it was pressed on) · `Ctrl 1–9` screens (`Ctrl 5` benchmarks, `Ctrl 6` playground, `Ctrl 7` labeling, `Ctrl 8` world models, `Ctrl 9` RL) · `Ctrl ,` settings ·
 `Ctrl B` toggle sidebar · `Ctrl Shift L` dark / light mode · `F11` full screen · `Alt ←` back · `Alt →` forward · `Esc` close (a dialog, an inline form, a delete waiting
 for its second click) or go up · `Ctrl Enter` submit the open dialog or form · `Tab` / arrows move focus ·
 `F6` next region. Text fields: `Home` / `End`, `Ctrl ←/→` word, `Ctrl Backspace` / `Ctrl Delete` delete a word,
@@ -174,7 +174,7 @@ for its second click) or go up · `Ctrl Enter` submit the open dialog or form ·
 ## Navigation and Overview
 
 The sidebar groups Overview, Datasets, Runs and Models under Workspace. Tools holds Benchmarks, Playground,
-Labeling and World Models. Below 680 px tall the headings give way to a divider. Below 1120 px wide, or when
+Labeling, World Models and RL. Below 680 px tall the headings give way to a divider. Below 1120 px wide, or when
 collapsed with `Ctrl B`, the sidebar shows icons with labels on hover or keyboard focus. The live run opens its
 dashboard, and the connection status opens Settings. Search in the title bar opens the same palette as `Ctrl K`.
 
@@ -418,7 +418,6 @@ on your desktop take the request and open their window on your screen.
 - `cross-check.sh` (bash, any host): type-checks and lints folo-ui for Linux and both macOS targets (CI runs it on
   Linux).
 - `make-icon.ps1` rebuilds just `assets/folo.ico` using the Studio artwork script after `npm ci` in `web/`.
-- `review-brief.md`: the brief a design reviewer gets with a round's shots.
 
 ## Data
 
@@ -641,8 +640,7 @@ answers over each caption area, the top edge and the page, and a non-client pres
 Minimize and Close, with any `--scenario` (an overlay open). It cannot drag. `interact-check.ps1` covers the
 page itself (Tools, above). All three find the window by its process and kill what they start by PID.
 
-`shots/` is gitignored. `notes/REVIEW_RUBRIC.md` and `notes/HILLCLIMB.md` are the record of the design review rounds:
-the rubric each round's shots were scored against, and the log of each round.
+`shots/` is gitignored. `notes/REVIEW_RUBRIC.md` is the rubric each design review round's shots were scored against.
 
 ## folo-ui
 

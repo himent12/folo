@@ -15,8 +15,6 @@ docs/BENCHMARKS.md, for example [The trainer (row 10)](../../docs/BENCHMARKS.md#
 | [`first_epoch.sh`](first_epoch.sh) | one epoch: `$BASE`, then `$NEW` with a deleted and with a warm GPU pipeline cache, per round; prints epoch 1's `duration_s`, the process wall and the compile timer's line |
 | [`cold_start.sh`](cold_start.sh) | first-ever runs: an empty FOLO cache and an empty NVIDIA shader cache (`__GL_SHADER_DISK_CACHE_PATH`) per run, and `$NEW` with its kernel list kept but no pipeline cache |
 | [`warm_start.sh`](warm_start.sh) | second starts of several binaries, each with its own cache folder filled by an untimed run; `train` (one epoch) or `predict` (one image) |
-| [`slow_write.sh`](slow_write.sh) | the checkpoint writer under a slow disk: sync, async and no delay, 4 epochs each; needs a binary built with `slow_write.patch` |
-| [`slow_write.patch`](slow_write.patch) | temporary instrumentation of `crates/folo-vision/src/train/writer/mod.rs` (`FOLO_TMP_WRITE_DELAY_MS`, `FOLO_TMP_SYNC`) for `slow_write.sh`; apply, build, then revert, as the script's header shows |
 
 ## What it needs
 
@@ -46,7 +44,6 @@ python bench/trainer/startup.py --bin base=... --bin new=... --rounds 3 --until-
 BASE=<main folo.exe> NEW=<new folo.exe> bench/trainer/first_epoch.sh ""        # or "--amp"
 BASE=... NEW=... OUT=<dir> bench/trainer/cold_start.sh ""
 OUT=<dir> bench/trainer/warm_start.sh train base=<path>/folo.exe new=<path>/folo.exe
-BIN=<patched folo.exe> bench/trainer/slow_write.sh
 ```
 
 `ROUNDS` (default 3) sets the rounds of the shell scripts. Output goes to `--out` / `$OUT`, by default under

@@ -16,7 +16,7 @@ Sizes are logical px. "Both" means both apps change; otherwise the app named aft
 | Part | The one look | From | Changes |
 |---|---|---|---|
 | Sidebar | 232 wide, `bg.panel`, the logo lockup at the top | both | none |
-| Nav rows | 36 high, 44 for touch. Workspace holds Overview, Datasets, Runs and Models. Tools holds Benchmarks, Playground, Labeling and World Models | both | A bar, accent icon and semibold label on `accent.muted` mark the current section |
+| Nav rows | 36 high, 44 for touch. Workspace holds Overview, Datasets, Runs and Models. Tools holds Benchmarks, Playground, Labeling, World Models and RL | both | A bar, accent icon and semibold label on `accent.muted` mark the current section |
 | Nav icons | Use the paths in `artwork.json` for both sidebars and the palette destinations | both | The same 18 px symbols when collapsed |
 | Runs badge | The number of training and queued runs at the right end of the Runs row: lime text on `accent.muted`, 20 high | Desktop | → Studio |
 | Live run | A shortcut above Settings shows the run name, percentage and progress rail, plus time remaining where available. The collapsed sidebar keeps the percentage and rail | both | Opens the run from any screen |
@@ -247,6 +247,11 @@ compact windows have jumps between review and agent controls. In Studio, the Wor
 the live frame has keyboard focus. Escape moves focus to Keyboard controls. Both apps label the last good
 image with its own step if the next frame fails to load. Reset clears the image. Both apps can retry the same
 frame without sending another action. Label the reciprocal of the latest step latency **Est. steps/s**.
+
+**RL.** Both apps organize the RL workspace around the same flow: selecting or registering a base model (detector,
+world model, Omni, or prior RL policy), generating procedural environments with a coding agent (Claude Code, Codex, or
+Antigravity) or picking built-in/saved environments with visual previews, launching multi-environment RL training with a
+live SSE progress/metrics monitor, and managing saved `.folo` policies.
 
 ## 5. What does not change
 

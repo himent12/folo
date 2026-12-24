@@ -206,6 +206,7 @@ Edit the paths in `artwork.json`. Studio and the docs site read those paths dire
 eight sizes of `folo.ico`. The icon step uses the same browser as Studio's screenshot tests.
 `npm run check` compares the generated SVGs with the source. Desktop builds from the committed assets.
 
-The eight main destinations use matching 24-unit line icons with round joins, 1.75-unit strokes and
-an 18 px display size in both sidebars. Give each action a text label. Keep the active section
+Studio and Desktop have nine main destinations: eight use matching custom 24-unit line icons in `artwork.json` with
+round joins, 1.75-unit strokes and an 18 px display size in both sidebars, while RL uses a standard icon at the same
+size. Give each action a text label. Keep the active section
 recognizable by weight and the short bar at its left edge as well as by colour.

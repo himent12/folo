@@ -15,9 +15,19 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
   `train --model` selects a scratch architecture, even if weights are cached.
 
 ### Added
-- `folo bench`: vision benchmarks from the command line, in process or through a `folo serve` (catalog, list,
+- **FOLO v2-Iso & frontier detector stack**: clean-sheet `folo2-n/s/m/l/x` detector family with `HyperContext`, `FullPadGate`, `LazyAlignHead` (`iou_head`), `LoopedFdrHead`, `BirkhoffNeckMix`, spatial-PE, P4 `AreaAttention`, P5 `AIFI`, wide-P5, cls-aware FDR, fused Looped-FDR and Birkhoff mHC inference paths, configurable `iou_alpha`, IoU-aware DFL-Rank, and pseudo-label tooling (#424, #560, #1211, #1217, #1234, #1251, #1255).
+- **FOLO-World**: action-conditioned Rectified Flow pixel and latent world models (`FlowWorldModel`, `DiTWorldModel`, `WorldVae`), `SpatialMemoryCell` / `DeltaMemoryCell`, `Split-MeanFlow`, `UniPc2`, single & batched GPU rollout engines, GPU MPC planners (`Exhaustive`, `BeamSearch`, `Cem`, `Mppi`), 2D/3D built-in environments, `folo world` CLI, `/api/world/*`, `folo-wasm` `FoloWorld`, 9 MCP world tools, and Studio/Desktop World Playgrounds (#933–#985, #1212, #1216).
+- **FOLO-Omni & RL**: unified Vision + World models (`folo-omni-tiny/n/s/m`, `LatentOmniModel`), bidirectional perception–dynamics bridges, `OmniRolloutEngine`, `TemporalDetectEngine` with strictly causal temporal confidence filtering, motion-guided adaptive high-resolution crops, opt-in stride-4 `P2` detection head, `dfl_margin` & sub-stride assignment controls, tiny-object diagnostics (`folo omni diagnose`), Object-Aware & Policy-Guided GPU MPC, native DreamerV3/TD-MPC2 imagination Actor-Critic RL (`folo omni rl-train` / `rl-fit`), agent-generated procedural RL environments (`folo rl`, `/api/rl`, Studio & Desktop RL workspaces), and browser `FoloOmni` (#990–#1016, #1213, #1218, #1237, #1240, #1245, #1250, #1256).
+- **Inference presets & device profiling**: checkpoint-aware `fast` / `balanced` / `accurate` inference presets across `folo-api`, `folo-vision`, `folo-cli` (`folo profile`), `folo-server`, and `folo-mcp` (`profile_model`) (#1243, #1247, #1257).
+- **Cloud compute expansion**: Google Colab runtimes and paid GPU swarms (sharded local SGD), Google Cloud Compute Engine GPU VMs with native TLS and Spot preemption auto-resume, and NVIDIA Blackwell GPU registration across Colab, GCP, and RunPod (#1248).
+- **Training, distillation, post-processing, and ensembling**: `NorMuon` and cautious `MuSgd` (including GPU-fused updates), multi-scale GPU buffer pool stabilization (`--set scale_interval`), `CWD` feature distillation, cross-scale `CrossKD` adapters and multi-teacher ensembles, `SEBF` + `DFL-Rank` / `DFL-Loop` / `--refine-edges` / paired & four-view pyramid TTA, `folo weights soup` checkpoint averaging, and multi-model Weighted Boxes Fusion (`bench/distill/wbf_ensemble.py`) for pseudo-labeling (#1181–#1206, #1210, #1214, #1249, #1252, #1253, #1254, #1259).
+- **Data curation, video active learning, and Antigravity agent**: Antigravity (`agy`) support for labeling, benchmarks, and RL env generation; video provenance tracking, leakage-safe splits, and Studio's end-to-end active learning from video workflow (`#/datasets/label/video`) (#423, #1236, #1238, #1241, #1246).
+- **CPU AVX-512F & WGSL GPU kernel waves**: runtime-dispatched AVX-512F 16-wide ops and `6×32` SGEMM, generalized polyphase stride-2 conv, fused `StemV2`, `q8` / Wasm / GEMM / Winograd optimizations, WebGPU-portable `adagn_act` & `qk_rmsnorm_rope2d`, F16 tensor-core & direct halo convs, coalesced `space_to_depth_2x2`, inlined DFL decode stats, and faster RGB edge refinement & SEBF+DFL-Rank post-processing (#1207, #1209, #1215, #1228–#1235).
+- **Interactive detector comparison & leaderboard export**: online/offline interactive detector plot and table in `site/` (`folo-detectors.html`) and SVG leaderboard chart export from Studio and saved CLI results (#1225, #1226).
+- **`folo bench`**: vision benchmarks from the command line, in process or through a `folo serve` (catalog, list,
   create, show, delete, run a model or a file of predictions, follow an entry, stop it; docs/CLI.md, Vision
   benchmarks). It replaces 0.1.0's placeholder, which answered `not_implemented` (#387).
+- **Examples split**: worked examples moved to the standalone [`himent12/folo-examples`](https://github.com/himent12/folo-examples) repository (#1032).
 
 ## 0.1.0 (2026-11)
 
@@ -54,7 +64,7 @@ one.
 
 #### Stress round of Studio and Desktop
 Sixteen agents used one area each of Studio, FOLO Desktop and the server as a hard user would and fixed what broke,
-with regression tests ([docs/notes/DOGFOOD-4.md](docs/notes/DOGFOOD-4.md) lists the pull requests).
+with regression tests.
 - **Desktop and the server it talks to**: Desktop opened before `folo serve` catches up once it answers on every
   screen; a run's event stream that goes silent ends instead of freezing the run page; a `FOLO_TOKEN` in the
   environment no longer locks Desktop out of the server it starts; pages and images that failed while the server

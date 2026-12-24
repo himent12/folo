@@ -106,7 +106,7 @@ The running processes. `┄` lines are not cargo dependencies: they are HTTP, SS
 | folo-client | blocking HTTP client of API.md; transfers in parts | api | `Client`, `transfer` | [SERVER.md](SERVER.md), [README](../crates/folo-client/README.md) |
 | folo-cloud | cloud compute providers behind one trait | api, client | `Provider`, `providers()`, `runpod`, `colab`, `gcp`, `remote`, `bootstrap` | [CLOUD.md](CLOUD.md), [README](../crates/folo-cloud/README.md) |
 | folo-mcp | the MCP server (rmcp, stdio) over the server's `Store`; the labeling and benchmark operations `folo label` and `folo bench` share | api, client, data, nn, omni, server, world | `build`, `serve_stdio`, `Backend`, `proxy::HttpStore`, `label::Labels`, `bench::Benchmarks` | [MCP.md](MCP.md), [README](../crates/folo-mcp/README.md) |
-| folo-cli | the `folo` binary | api, bench, client, data, gpu, mcp, nn, omni, server, vision, world | `cli::Command`, `main.rs` (`run`) | [CLI.md](CLI.md), [README](../crates/folo-cli/README.md) |
+| folo-cli | the `folo` binary | api, bench, client, core, data, gpu, mcp, nn, omni, server, vision, world | `cli::Command`, `main.rs` (`run`) | [CLI.md](CLI.md), [README](../crates/folo-cli/README.md) |
 | folo-test-support | test-only helpers (a dev-dependency) | none | `TestDir`, `TestFile`, `ChildGuard`, `FOLO_TEST_TMP` | [CI.md](CI.md#test-temp-dirs), [README](../crates/folo-test-support/README.md) |
 
 FOLO Desktop (`apps/desktop/`, crate `folo-desktop`) depends on folo-ui, folo-api, folo-bench, folo-core, folo-data,
@@ -206,7 +206,7 @@ Paths are under `crates/` unless they start with `web/`, `apps/` or `site/`. Eac
 | add a GPU kernel | `folo-gpu/src/shaders/<name>.wgsl` or a generator such as `folo-gpu/src/kernels/conv/halo.rs`, a `KernelDef` (listed in the module's `DEFS`) and entry point in `folo-gpu/src/kernels/<area>.rs`, a `GpuTensor` method if tensor-level | `folo-gpu/src/tests/<area>.rs` against a CPU loop | [GPU.md](GPU.md#adding-a-kernel) |
 | change the top-down detector projection | `folo-vision/src/model/blocks.rs`, `folo-core/src/cpu/pyramid.rs`, `folo-gpu/src/kernels/vision/project.rs` and `shaders/project_upcat2x.wgsl` | CPU and GPU module tests, `cargo bench -p folo-gpu --bench project` | [GPU projection](GPU.md#projecting-coarse-detector-features) |
 | add a layer | `folo-nn/src/layers/<file>.rs` (`Module`, plus `Forward` for one-in, one-out), re-exported from `layers/mod.rs` and `lib.rs` | `folo-nn/tests/modules.rs` | [NN.md](NN.md) |
-| add an optimizer | `folo-nn/src/optim/<name>.rs` (as `sgd.rs`, `adamw.rs`, `musgd.rs`) and `OptimKind` in `optim/mod.rs`; to make it selectable: `Optimizer` / `ResolvedOptimizer` in `folo-api/src/runs.rs`, `OptimizerChoice` in `folo-vision/src/train/config/mod.rs` and the constructor match in `train/setup.rs`, the CLI's value in `folo-cli/src/cli.rs` and its match in `config_of` (`folo-cli/src/train/config.rs`), `train_command` in `folo-server/src/cli.rs`, Studio's `web/src/lib/api/types.ts`, `web/src/routes/run/resolved.ts` and `web/src/routes/runnew/`, Desktop's exhaustive matches in `apps/desktop/src/api/mod.rs`, `apps/desktop/src/api/mock/training.rs`, `apps/desktop/src/screens/runs/mod.rs` and `compare_data.rs`, and `OPTIMIZERS` in `apps/desktop/src/app/forms.rs`; its state tensor names in `folo-nn/src/io/checkpoint.rs`; the optimizer match in `apps/desktop/src/overlays/new_run.rs` | `folo-nn/tests/optim/`; also update the exhaustive optimizer matches in `folo-cli/tests/studio_cli.rs`, `folo-nn/tests/folo_io/` and `folo-nn/tests/gpu/main.rs` | [NN.md](NN.md), [FORMAT.md](FORMAT.md) (`folo.optim`), [MODEL.md](MODEL.md) §8.2 |
+| add an optimizer | `folo-nn/src/optim/<name>.rs` (as `sgd.rs`, `adamw.rs`, `musgd.rs`) and `OptimKind` in `optim/mod.rs`; to make it selectable: `Optimizer` / `ResolvedOptimizer` in `folo-api/src/runs.rs`, `OptimizerChoice` in `folo-vision/src/train/config/mod.rs` and the constructor match in `train/setup.rs`, the CLI's value in `folo-cli/src/cli.rs` and its match in `config_of` (`folo-cli/src/train/config.rs`), `train_command` in `folo-server/src/cli.rs`, Studio's `web/src/lib/api/types.ts`, `web/src/routes/run/runModel.ts` and `web/src/routes/runnew/`, Desktop's exhaustive matches in `apps/desktop/src/api/mod.rs`, `apps/desktop/src/api/mock/training.rs`, `apps/desktop/src/screens/runs/mod.rs` and `compare_data.rs`, and `OPTIMIZERS` in `apps/desktop/src/app/forms.rs`; its state tensor names in `folo-nn/src/io/checkpoint.rs`; the optimizer match in `apps/desktop/src/overlays/new_run.rs` | `folo-nn/tests/optim/`; also update the exhaustive optimizer matches in `folo-cli/tests/studio_cli.rs`, `folo-nn/tests/folo_io/` and `folo-nn/tests/gpu/main.rs` | [NN.md](NN.md), [FORMAT.md](FORMAT.md) (`folo.optim`), [MODEL.md](MODEL.md) §8.2 |
 | add an augmentation | `folo-data/src/augment/` (the transform, its knob in `AugmentConfig` and `validate`, the chain in `pipeline.rs`); `Augment` in `folo-api/src/runs.rs`, `AugmentConfig` use in `folo-vision/src/train/config/mod.rs`, the flag in `folo-cli/src/cli.rs` and `train/config.rs`, `folo-server/src/cli.rs` | `folo-data/tests/augment.rs`; `train_defaults_match_the_api` in `folo-cli/src/main.rs` | [DATA.md](DATA.md), [API.md](API.md), [CLI.md](CLI.md) |
 | add a dataset format | a reader in `folo-data/src/dataset/` (as `yolo.rs`, `coco/`), `Format` and `detect_format` in `dataset/mod.rs`, `check.rs`, `convert/`; `DatasetFormat` in `folo-api/src/datasets.rs`; `FormatArg` in `folo-cli/src/cli/dataset.rs` with `format_of` and `format_name` in `folo-cli/src/dataset/mod.rs`; in folo-server, `data_format` in `index.rs` and `runs/mod.rs`, the `ds.format` match in `index.rs` (its `_ => Yolo` arm would label a new format YOLO) and the format match in `cli.rs`; the `DatasetFormat` match in `server_cli_commands_train_the_servers_config` (`folo-cli/src/train/tests.rs`); for a format that can be written, `TargetFormatArg` in `folo-cli/src/cli/dataset.rs` and its match in `convert` (`folo-cli/src/dataset/mod.rs`); `Label for DatasetFormat` in `apps/desktop/src/api/mod.rs`; Studio's `DatasetFormat` in `web/src/lib/api/types.ts` | `folo-data/tests/formats.rs` | [DATA.md](DATA.md), [API.md](API.md) |
 | change the detector | `folo-vision/src/model/` (`blocks.rs`, `head.rs`, `mod.rs`, `v2/` for FOLO v2-Iso, `quant/` for int8 inference); ONNX graphs mirror `forward` in `export/onnx/blocks.rs` (v1) and `export/onnx/v2.rs` (v2) | `folo-vision/tests/model/` (`v1.rs`, `v2.rs`, `v2_e2e.rs`, `o2o.rs`, `onnx.rs`), `folo-vision/tests/detect/` (`int8.rs`, `int8_v2.rs`); CLI ONNX parity `folo-cli/tests/onnx.rs` | [MODEL.md](MODEL.md) (normative), [VISION.md](VISION.md) |
@@ -234,10 +234,10 @@ Paths are under `crates/` unless they start with `web/`, `apps/` or `site/`. Eac
 | add an MCP tool | a `ToolDef` in `TOOLS` (`folo-mcp/src/tools/mod.rs`), its types in `types.rs` or `folo-api`, a match arm in `tools/dispatch.rs`, a handler in `tools/<area>.rs`; `ALL_TOOLS` in `folo-cli/tests/mcp/harness.rs` | `folo-mcp/src/tools/tests.rs` checks the tool count and list stated in README.md, QUICKSTART.md, MCP.md and `llms.txt`; `folo-cli/tests/mcp/` compares `tools/list` with `ALL_TOOLS` | [MCP.md](MCP.md) |
 | change the labeling tools or `folo label` | the operations in `folo-mcp/src/label/` (`ops.rs`; `compact.rs` for boxes in pixels of a view; `view.rs` for the drawn view; `hints.rs` for each front end's hints), the tool handlers in `folo-mcp/src/tools/label.rs` and types in `types/label.rs`, the CLI in `folo-cli/src/cli/label.rs` and `folo-cli/src/label/`; a new server filter, provenance check or split strategy in `folo-server/src/label/{images.rs,splits/,export.rs,validate.rs}` and `routes/bench_label.rs`, with a `FEATURE_*` and the fallback in `Labels` (`label/mod.rs`); Studio's video active-learning engine in `web/src/lib/video/` and screens in `web/src/routes/VideoActiveLearning.tsx`, `web/src/routes/video/`, `web/src/routes/LabelJob.tsx`, and `web/src/routes/label/` | `folo-mcp/src/tools/label_tests.rs`, `folo-cli/tests/label.rs`, `folo-server/tests/label/`, `web/src/lib/video/`, `web/src/routes/label/provenance.test.tsx`, `web/src/routes/video/videoWorkflow.test.tsx` | [MCP.md](MCP.md), [CLI.md](CLI.md#labeling), [LABELING.md](LABELING.md) |
 | change `folo bench`, the benchmark tools or their operations | the calls in `folo-mcp/src/bench/mod.rs` (one per `/api/bench` endpoint, in process or through a server), the operations in `bench/ops.rs` (compact results, a file of predictions, following an entry), hints in `bench/hints.rs`, types in `folo-mcp/src/types/bench.rs`, the tool handlers in `folo-mcp/src/tools/bench.rs`, the CLI in `folo-cli/src/cli/bench.rs` and `folo-cli/src/bench/` | `folo-mcp/src/bench/` unit tests, `folo-mcp/src/tools/bench_tests.rs`, `folo-cli/tests/bench.rs`, `folo-cli/tests/mcp/bench.rs` | [CLI.md](CLI.md#vision-benchmarks), [MCP.md](MCP.md#benchmarks), [BENCH.md](BENCH.md) |
-| change Colab swarm training | `folo-cloud/src/colab/` (balance and bootstrap), `folo-server/src/cloud/executor/swarm.rs` and `src/swarm/` (group lifecycle and exchange), `folo-vision/src/train/swarm.rs` (local SGD), `folo-data/src/loader/mod.rs` (shards) |
+| change Colab swarm training | `folo-cloud/src/colab/` (balance and bootstrap), `folo-server/src/cloud/executor/swarm.rs` and `src/swarm/` (group lifecycle and exchange), `folo-vision/src/train/swarm.rs` (local SGD), `folo-data/src/loader/mod.rs` (shards) | `folo-server/tests/cloud/swarm.rs`, `folo-vision/src/train/tests/swarm.rs` | [CLOUD.md](CLOUD.md#train-one-detector-on-a-colab-gpu-swarm) |
 | add a cloud provider | a type implementing `Provider` in `folo-cloud`, listed in `providers()` (`lib.rs`); mock offers in `folo-server/src/mock/`; Desktop's demo list in `apps/desktop/src/api/mock/cloud.rs` | the provider id lists asserted in `folo-cloud/src/lib.rs`, `folo-cli/tests/cloud.rs`, `folo-server/tests/api/runs.rs` | [CLOUD.md](CLOUD.md#adding-a-provider) |
 | add a labeling agent | a `LabelAgentId` variant with its entries in `ALL`, `as_str` and `display_name` (`folo-api/src/label.rs`); an `Agent` (`folo-server/src/label/agent.rs`) as `claude.rs` / `codex/` / `antigravity/`, added in `label/mod.rs`; `AgentArg` in `folo-cli/src/cli/label.rs` and `folo-cli/src/label/mod.rs`; Desktop's exhaustive `agent_name` in `apps/desktop/src/screens/bench/format.rs`; Studio's `LabelAgentId` in `web/src/lib/api/types.ts`, `AGENT_NAME` in `web/src/lib/label.ts` and `DEFAULT_BATCH` in `web/src/lib/api/mock/label.ts` | `folo-server/tests/label/` (scripted agents) | [LABELING.md](LABELING.md), [API.md](API.md) |
-| change the leaderboard chart export | `tools/charts/leaderboard.mjs` for rendering, `tools/charts/export.mjs` for JSON input and `web/src/routes/Benchmark.tsx` for Studio | `node --test tools/charts/leaderboard.test.mjs`, `cd web && npm run check && npm test` |
+| change the leaderboard chart export | `tools/charts/leaderboard.mjs` for rendering, `tools/charts/export.mjs` for JSON input and `web/src/routes/Benchmark.tsx` for Studio | `node --test tools/charts/leaderboard.test.mjs`, `cd web && npm run check && npm test` | [BENCH.md](BENCH.md#export-a-leaderboard-chart) |
 | update a published benchmark | `bench/baselines/` for the predictor runs, `tools/charts/` for data and figures, `site/scripts/detectors.ts` and `site/src/detectors.ts` for the interactive comparison | `python -m unittest discover -s bench/baselines`, `node tools/charts/render.mjs --check`, `cd site && npm run check && npm run check:charts && npm run build && npm run check:detectors` | [BENCHMARKS.md](BENCHMARKS.md#charts), [charts README](../tools/charts/README.md) |
 | add a benchmark condition | `Condition` and its parameter table in `folo-bench/src/conditions/mod.rs`, `transform.rs`, `catalog.rs`; bump `ENGINE_VERSION` (`lib.rs`); the mock catalogs in `web/src/lib/api/mock/benchCatalog.ts` and `apps/desktop/src/api/mock_bench/` | `folo-bench/tests/golden.rs`; `conditions/tests.rs` checks BENCH.md's table; update the condition-count and default-plan assertions in `folo-bench/src/plan.rs`, `folo-server/tests/bench/benchmarks.rs`, `web/src/lib/api/mock/benchLabel.test.ts`, `web/src/lib/bench/bench.test.ts`, `web/src/routes/bench/results.test.tsx`, and the ignored `real_server_bench_calls` test in `apps/desktop/src/api/http/tests.rs` | [BENCH.md](BENCH.md) |
 | add a Studio screen | `RouteName` and its pattern in `web/src/lib/router.ts`, a line in `ROUTES` (`web/src/routes.ts`), `web/src/routes/<Name>.tsx`; `web/src/lib/shell/nav.ts` for a top-level entry | `web/src/routes/<Name>.test.tsx` | [web/README.md](../web/README.md), `design/UNIFIED.md` |
@@ -309,7 +309,7 @@ Layers and training utilities ([NN.md](NN.md)).
 
 ### folo-data
 The data pipeline ([DATA.md](DATA.md): formats, augmentation parameters, determinism).
-- Formats: YOLO txt (`images/` + `labels/`, `data.yaml`), COCO JSON; auto-detected. Dataset statistics (class counts,
+- Formats: YOLO txt (`images/` + `labels/`, `data.yaml`), COCO JSON, and Pascal VOC XML; auto-detected. Dataset statistics (class counts,
   box-size distribution, empty images, broken labels) for Studio and `folo dataset stats`; a line-level checker
   (`check`) for `folo dataset check` and YOLO / COCO conversion (`convert`).
 - Image IO through `image` / `zune-jpeg`, decoded straight to `u8` RGB, with bit-exact AVX2/FMA SIMD resize, warp,
@@ -421,14 +421,16 @@ builds on.
 
 ### folo-wasm
 FOLO in the browser ([WASM.md](WASM.md): JS API, build and limits). `crates/folo-wasm` (wasm-bindgen) loads `.folo`
-files from bytes and runs `folo_vision::Predictor`, `folo_vision::ByteTracker`, and `folo_world::RolloutEngine` on
+files from bytes and runs `folo_vision::Predictor`, `folo_vision::ByteTracker`, `folo_world::RolloutEngine`
+(`world::WorldRuntime`), and `folo_omni` (`omni::OmniRuntime`, exposed to JS as `FoloOmni`) on
 WebGPU (folo-gpu's browser backend, async device creation, candidate-compacted async readback via
-`Tensor::detect_candidates`, and batched async world frame/reward/done readback via `download_many_async`) or on
+`Tensor::detect_candidates`, and batched async world/Omni frame/reward/done readback via `download_many_async`) or on
 folo-core's CPU kernels compiled to wasm (single-threaded, built with SIMD128, including direct SIMD128
 RGBA→planar-`f32` letterboxing in `src/simd/` and candidate-first decode). `FoloDetector.detect` resolves to
-`/api/predict`'s response shape plus the backend, and `FoloWorld.step` resolves to tight RGBA `Uint8Array` frames (plus
-optional shadow environment frames for Real vs Model split-screen), so Studio can run both detection and interactive
-world models in the page. `scripts/build-wasm.sh` builds it into `web/public/folo-wasm/`.
+`/api/predict`'s response shape plus the backend, `FoloWorld.step` resolves to tight RGBA `Uint8Array` frames (plus
+optional shadow environment frames for Real vs Model split-screen), and `FoloOmni` adds browser temporal detection,
+rollouts, anticipation, and MPC planning, so Studio and web pages can run detection, world models, and Omni in the
+browser. `scripts/build-wasm.sh` builds it into `web/public/folo-wasm/`.
 
 ## The service crates
 How they fit together, with the server's internals: [SERVER.md](SERVER.md).
@@ -459,26 +461,33 @@ use it.
 
 ### folo-cloud
 Cloud compute providers behind one trait ([CLOUD.md](CLOUD.md)): `Provider` (check credentials, list offers, launch,
-look up, find by name, terminate), with `RunPod`, which rents a pod per run and starts the worker with a bootstrap
-script, and `Remote`, a server that already runs. `providers()` lists them. The control plane that uses them is
-`folo_server::cloud`.
+look up, find by name, terminate), with `RunPod` (pods rented per run and started with a bootstrap script), `Colab`
+(Google Colab API GPU runtimes and paid GPU swarms), `Gcp` (Google Cloud Compute Engine GPU VMs with native TLS and
+Spot support), and `Remote` (a FOLO server that already runs). `providers()` lists them. The control plane that uses
+them is `folo_server::cloud`.
 
 ### folo-mcp
-`folo mcp` ([MCP.md](MCP.md)): an MCP server over stdio on the official `rmcp` SDK, with tools for datasets, training,
-runs, validation, prediction, export, cloud compute, labeling, benchmarks, and world models (9 world tools plus
-`folo://world/*` resources), `folo://` resources and prompts. It sits on the same `Store`
+`folo mcp` ([MCP.md](MCP.md)): an MCP server over stdio on the official `rmcp` SDK, with 57 tools covering datasets and
+curation (`audit_dataset`, `merge_datasets`, `filter_dataset`, `dataset_export`), training, runs, validation,
+prediction, device profiling (`profile_model`), export, cloud compute, labeling, benchmarks, world models (9 world tools
+plus `folo://world/*` resources), and FOLO-Omni inspection (`inspect_omni_model`, `check_omni_dataset_compat`), plus
+`folo://` resources and prompts. It sits on the same `Store`
 trait as the HTTP handlers: the embedded `RealStore` / `MockStore`, or `proxy::HttpStore`, which forwards to a running
 `folo serve` (`--server`).
 
 ### folo-cli
 The `folo` binary ([CLI.md](CLI.md)): `serve`, `describe`, `doctor`, `train`, `stop`, `val`, `predict`, `profile`, `export`,
-`quantize`, `bench`, `dataset check|stats|synth|convert`, `weights`, `cloud`, `label`, `world` (`envs|synth|stats|check|train|eval|bench|rollout|plan|export|inspect`), `omni` (`synth|train|detect|rollout|plan|bench|readiness|export`) and `mcp` (Model Context Protocol server over
+`quantize`, `bench`, `dataset check|stats|synth|convert|split|merge|filter|export`, `weights list|pull|soup`, `cloud`,
+`label`, `world` (`envs|synth|stats|check|pack|split|import|vae|train|eval|bench|rollout|plan|export|inspect`), `omni`
+(`synth|train|rl-train|rl-fit|detect|diagnose|rollout|plan|bench|readiness|export`), `rl`
+(`agents|base-models|register|envs|generate|train|runs|stop|policies`), and `mcp` (Model Context Protocol server over
 stdio so agents can train and run models); `bench` and `label` run folo-mcp's benchmark and labeling operations. Every
 command takes
 `--json` (one JSON object per line on stdout, human text on stderr; `folo mcp` keeps stdout for the protocol, also
 with `--json`) and uses stable exit codes. `cli.rs` is the clap tree and `main.rs` dispatches. Most commands have a
-module of their own; `val`, `predict`, `profile` and `export` share `infer/`, `dataset` is `dataset/`, `stop` shares `train/`, `label`, `bench`, `world` and `omni` are
-folders (`src/label/`, `src/bench/`, `src/world/`, `src/omni/`).
+module of their own; `val`, `predict`, `profile` and `export` share `infer/`, `dataset` is `dataset/`, `stop` shares
+`train/`, and `weights`, `label`, `bench`, `world`, `omni`, and `rl` are folders (`src/weights/`, `src/label/`,
+`src/bench/`, `src/world/`, `src/omni/`, `src/rl/`).
 
 ### folo-test-support
 Test-only helpers, used as a dev-dependency: `TestDir`, `TestFile` and `ChildGuard`, which keep test scratch folders
@@ -487,8 +496,8 @@ under `FOLO_TEST_TMP` and remove them, also when a test fails ([CI.md](CI.md#tes
 ## Front ends
 
 Studio and Desktop share the [wordmark and section icons](../design/README.md#logo-and-navigation).
-Their Workspace group has Overview, Datasets, Runs and Models. Tools has Benchmarks, Playground, Labeling
-and World Models. Labeling opens with `G L` in Studio or `Ctrl+7` in Desktop. On phones it stays under
+Their Workspace group has Overview, Datasets, Runs and Models. Tools has Benchmarks, Playground, Labeling,
+World Models and RL. Labeling opens with `G L` in Studio or `Ctrl+7` in Desktop (RL opens with `G E` or `Ctrl+9`). On phones Labeling stays under
 Datasets. Search, keyboard shortcuts and a Dark → Light → System switch sit in the apps' title bars.
 
 ### FOLO Studio
@@ -508,15 +517,15 @@ diagnostics panel with live ping latency and sanitized report copy. See [web/REA
 
 ### FOLO Desktop
 `apps/desktop/`: a native Rust app on folo-ui, its own UI framework (below), with the same design language and main
-screens as Studio (Overview, Datasets, Runs, Models, Benchmarks, Playground, Agent Labeling, World Models and Settings).
+screens as Studio (Overview, Datasets, Runs, Models, Benchmarks, Playground, Agent Labeling, World Models, RL and Settings).
 Both compare runs, trained models and benchmark entries and support importing external predictions.
 Trained model comparison (`web/src/routes/modelCompare/` and `apps/desktop/src/screens/models/compare/`) combines
 saved model metrics with per-class AP from each model's `/eval` report. Both apps check dataset revisions before and
 after evaluation. They show AP differences only for the same revision, split and image count. Desktop talks to
 a local `folo serve` over the same API
 (it can spawn one), so the engine and the UI stay decoupled, and Settings provides a direct Studio handoff alongside a
-themes-folder shortcut and saved server URL. Keyboard navigation covers `Ctrl+K` palette, `Ctrl+1–8` screens (`Ctrl+5`
-Benchmarks, `Ctrl+6` Playground, `Ctrl+7` Agent Labeling, `Ctrl+8` World Models), `Ctrl+,` Settings, `Ctrl+B` manual sidebar collapse, and `Alt+←/→` back/forward.
+themes-folder shortcut and saved server URL. Keyboard navigation covers `Ctrl+K` palette, `Ctrl+1–9` screens (`Ctrl+5`
+Benchmarks, `Ctrl+6` Playground, `Ctrl+7` Agent Labeling, `Ctrl+8` World Models, `Ctrl+9` RL), `Ctrl+,` Settings, `Ctrl+B` manual sidebar collapse, and `Alt+←/→` back/forward.
 Screen capabilities include dataset sorting, image search and clickable class bars, the image inspector (`B`/`L` box
 and label toggles, click-to-zoom, and Try in Playground), run throughput charts with loss smooth/log-y toggles,
 sortable per-class model metrics with export progress guards, and searchable/filterable Benchmarks with plan severity
@@ -566,8 +575,9 @@ platform, raster (the renderer), text, the app runtime, the window, the elements
 
 ## Agent-first design
 - Machine-readable everything: `--json`, JSON Schemas for configs, `folo describe` prints the CLI surface as JSON.
-- `folo mcp` (crate `folo-mcp`, on the official `rmcp` SDK) is an MCP server over stdio with tools for datasets,
-  training, runs, validation, prediction and export, `folo://` resources and prompts ([MCP.md](MCP.md)). It sits on
+- `folo mcp` (crate `folo-mcp`, on the official `rmcp` SDK) is an MCP server over stdio with 57 tools covering datasets
+  and curation, training, runs, validation, prediction, device profiling (`profile_model`), export, cloud compute,
+  labeling, benchmarks, world models, and Omni inspection, plus `folo://` resources and prompts ([MCP.md](MCP.md)). It sits on
   the same `Store` trait as the HTTP handlers: the embedded `RealStore` / `MockStore`, or an HTTP-backed store that
   forwards to a running `folo serve` (`--server`). Tool schemas come from the `folo-api` types through schemars (the
   crate's `schema` feature), so they match the HTTP API.

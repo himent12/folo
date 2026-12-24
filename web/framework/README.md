@@ -9,7 +9,7 @@ pixel-identically to the Svelte app before that one was removed (CHANGELOG, "Stu
 
 Related: [Studio's README](../README.md) (the app built on it, and how to add a screen or a component), the
 [root README](../../README.md) and [docs/ARCHITECTURE.md](../../docs/ARCHITECTURE.md).
-**Read [PORTING.md](PORTING.md) before writing a component**: every construct, with the Svelte 5 one it replaced.
+**Read [GUIDE.md](GUIDE.md) before writing a component**: every `fw` construct, pattern, and pitfall.
 
 ## Where things are
 
@@ -35,7 +35,7 @@ Related: [Studio's README](../README.md) (the app built on it, and how to add a 
 | `vendor/` | `svelte-elements.d.ts` and its licence |
 | `testing.ts` | `render()` / `flush()` / `tick()` / `fromHTML()` for vitest + happy-dom |
 | `bench/` | The js-framework-benchmark operations (`run.mjs`) and the runtime's size (`size.mjs`) |
-| `PORTING.md` | Every construct, with the Svelte 5 one it replaced |
+| `GUIDE.md` | Writing components in `fw`: every construct, pattern, and pitfall |
 
 Tests sit beside the code: `runtime/*.test.ts(x)` (with shared test helpers in `testing.ts`) and `compiler/*.test.ts`.
 
@@ -108,7 +108,7 @@ const _tmpl$1 = _$template('<tr><td class="col-md-1"></td><td class="col-md-4"><
   read) reads a lazy computed (`propMemo`), so the child re-runs only when the value changes.
 - Every JS expression stays at its original place in the output (generated code fills the gaps between them), so the
   source map is exact for all embedded code.
-- Text follows JSX whitespace rules (see PORTING.md §8 for the Svelte differences). Adjacent static text and
+- Text follows JSX whitespace rules (see GUIDE.md §8). Adjacent static text and
   expressions compile to one text node with one binding (`run`), where Svelte makes one: Chrome shapes per text node.
   A run part that turns out to render more than text (a prop the compiler could not see as a snippet) splits the run
   where Svelte's text sequence would end: the text before it stays in the run's node, the part is rendered after it,
@@ -263,6 +263,6 @@ Where the time goes, and what keeps it low:
   the same keyed row comes back while it runs (it is a new row). Effects of a removed branch stop at once (Svelte keeps
   them paused during the outro).
 - `<Icon/>` with a component from a variable is not reactive to the variable: `<Dynamic component={...}>` is.
-- Whitespace follows JSX, not Svelte (PORTING.md §8).
+- Whitespace follows JSX, not Svelte (GUIDE.md §8).
 - A keyed row's item is an accessor (`item()`), not a variable; unkeyed `{#each}` is `<Index>`.
 - Svelte throws on duplicate keys in a keyed `{#each}`; `For` renders duplicates.

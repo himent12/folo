@@ -6,8 +6,8 @@ Bug reports, measurements on other hardware and pull requests are all welcome. T
 
 ## Finding your way around
 
-- `crates/`: the Rust engine (folo-core, folo-gpu, folo-nn, folo-data, folo-vision) and the services and the `folo`
-  binary on top of it (folo-server, folo-mcp, folo-cli and their helpers), one cargo workspace.
+- `crates/`: the Rust engine (folo-core, folo-gpu, folo-nn, folo-data, folo-vision, folo-world, folo-omni) and the
+  services and the `folo` binary on top of it (folo-server, folo-mcp, folo-cli and their helpers), one cargo workspace.
 - `web/`: FOLO Studio, the web app. `apps/desktop/`: FOLO Desktop and its UI framework, a second cargo workspace.
 - `docs/`: the documentation. `examples/`, `bench/`: worked runs and the benchmark harnesses.
 - `tools/`, `scripts/`, `site/`, `design/`: CI helpers, the build and install scripts, the docs site, the shared
@@ -18,8 +18,9 @@ The [README's map](README.md#architecture-at-a-glance) links every folder's READ
 the "Where do I change ...?" table in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); [docs/README.md](docs/README.md)
 lists every doc by what it answers.
 
-A first contribution is easiest where no GPU is needed: the docs and the examples (checked by `npm run check` in
-`site/`), the CLI, the server and the dataset tools, which CI tests on runners without a GPU. A change to
+A first contribution is easiest where no GPU is needed: the docs (checked by `npm run check` in `site/`), the CLI, the
+server and the dataset tools, which CI tests on runners without a GPU (worked examples live in
+[`himent12/folo-examples`](https://github.com/himent12/folo-examples)). A change to
 `crates/folo-gpu` or a GPU path needs a machine with a GPU to test (see Building).
 
 ## Reporting a problem

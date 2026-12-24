@@ -1,4 +1,4 @@
-// fw: FOLO Studio's UI runtime. See ../README.md and ../PORTING.md.
+// fw: FOLO Studio's UI runtime. See ../README.md and ../GUIDE.md.
 
 export {
   signal, state, computed, effect, renderEffect, batch, flush, tick, untrack, isTracking,

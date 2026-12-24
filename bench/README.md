@@ -58,10 +58,12 @@ pycocotools evaluator for pooled AP and optional breakdowns by lead time and cli
 | [`learn/`](learn/README.md) | Trained from scratch on the same COCO subset, how do FOLO and Ultralytics compare, and what do their augmentations produce? | [docs/notes/hill/learn.md](../docs/notes/hill/learn.md) |
 | [`lut/`](lut/README.md) | How small can a detector file get? | Fit and verify [LUT1 weight blocks](../docs/FORMAT.md#packed-detector-weights) from unlabeled training images and prepare a single download for inference and fine-tuning |
 | `fusion/` | Which post-processing (NMS variants, box fusion) scores best on FOLO's pre-NMS candidates? | [Post-processing comparisons](../docs/notes/hill/r3-fusion.md) and [fitting DFL-Rank](../docs/notes/rank-decoder.md) with `train_rank.py`. [Four-view refinement](../docs/notes/pyramid-readout.md) uses `train_pyramid.py`. [Single-pass box edges](../docs/notes/box-edges.md) uses `train_edges.py` |
-| `refine/` | Can a small learned box refiner (PyTorch, on FOLO's feature dump) tighten the boxes? | [docs/notes/hill/r3-refine.md](../docs/notes/hill/r3-refine.md) |
-| [`distill/`](distill/README.md) | How much of the folo-n to folo-s gap is in the scores and how much in the boxes, and is folo-s a better localiser on the same objects? | [docs/notes/hill/r4-distill.md](../docs/notes/hill/r4-distill.md) |
+| [`motion/`](motion/README.md) | How well does the learned RGB feedback loop reduce rollout drift in World and Omni? | [Learned RGB feedback](../docs/notes/motion-feedback.md) |
+| `sizing/` | Which single-pass input size gives the best accuracy/compute trade-off per image from RGB features? | [Single-pass sizing](../docs/notes/auto-size.md) (`sizing/fit.py`) |
+| [`distill/`](distill/README.md) | Multi-model Weighted Boxes Fusion (WBF) pseudo-labeling (`pseudo_label.py`, `wbf_ensemble.py`, `make_pseudo_dataset.py`) plus legacy teacher-swap diagnostics | [bench/distill/README.md](distill/README.md), [docs/notes/hill/r4-distill.md](../docs/notes/hill/r4-distill.md) |
+| [`_common.py`](_common.py) | Shared stdlib-only CLI, JSON, Ultralytics isolation, and COCO helpers used across `bench/` harnesses | Shared utility module |
 
-`fusion/` and `refine/` are the working code of two lanes of hill-climb 3. Each script's docstring says what
+`fusion/` holds the post-processing and readout fitting scripts (originating from hill-climb 3). Each script's docstring says what
 it does; the notebooks above say how they were used. `fusion/` reads the dump that
 `cargo run -p folo-vision --example candidate_dump` writes, and `fusion/make_fixture.py` writes
 `crates/folo-vision/tests/fixtures/fusion/dfl.json`, which `crates/folo-vision/tests/detect/nms_fusion.rs` reads.
@@ -75,7 +77,7 @@ it does; the notebooks above say how they were used. `fusion/` reads the dump th
   turn off its auto-install and telemetry.
 - **`D:/` paths are the maintainers' machine** (AGENTS.md, On the maintainers' machine). Where a usage line or a
   default has one, pass your own path; where a shell script hard-codes one, the folder's README says so.
-- **Tests:** `baselines/`, `finetune/` and `parity/` have `test_*.py` files, run with
+- **Tests:** `baselines/`, `distill/`, `finetune/` and `parity/` have `test_*.py` files, run with
   `python -m unittest discover -s bench/<folder> -p "test_*.py"`. The [Linux engine job](../docs/CI.md#rust-workspace)
   runs the baseline tests, including verification of the published timing records.
   CI also runs `parity/onnx_check.py` through `crates/folo-vision/tests/model/onnx.rs` (`rust (linux, engine)`) and

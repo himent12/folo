@@ -1,4 +1,4 @@
-"""Shared stdlib-only helpers for bench/ harnesses (baselines, trainer, learn, fusion, refine, distill)."""
+"""Shared stdlib-only helpers for bench/ harnesses (baselines, trainer, learn, fusion, distill)."""
 
 from __future__ import annotations
 
