@@ -25,6 +25,9 @@ pub use file::{
     FoloFile, LoadOptions, LoadReport, ModelFile, Namespace, Purpose, SkipReason, Skipped, Source,
     is_class_output,
 };
+pub use lut::{
+    Lut1Summary, is_depthwise_weight, lut1_bits, pack_lut1_block, pack_lut1_bytes, pack_lut1_file,
+};
 pub use meta::{
     FOLO2_SPEC, FOLO2_SPEC_LEGACY, FORMAT_VERSION, FileKind, FloatDType, Metadata, Metrics, ModelConfig,
     scale_row, scale_row_v2, scale_row_v2_spec, scale_row_v2_spec_wide,

@@ -11,6 +11,7 @@ mod v2_e2e;
 mod v2_fdr_mhc;
 mod v2_frontier;
 mod v2_frontier_f16;
+mod v2_frontier_lut1;
 
 pub(crate) use common::*;
 pub(crate) use folo_core::rng::Rng as CoreRng;
