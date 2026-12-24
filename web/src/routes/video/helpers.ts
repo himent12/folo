@@ -53,7 +53,17 @@ export interface EvalResultContext {
   afterModelName: string;
 }
 
+export interface ScanModelMeta {
+  readonly modelId: string | null;
+  readonly modelName: string | null;
+  readonly modelClasses: readonly string[];
+  readonly compareModelId: string | null;
+  readonly compareModelName: string | null;
+}
+
 export interface PartialUploadRecovery {
+  readonly scanGen: number;
+  readonly modelMeta: ScanModelMeta;
   readonly job: LabelJob;
   readonly added: readonly LabelImage[];
   readonly skipped: readonly LabelImagesAdded['skipped'][number][];
@@ -65,30 +75,51 @@ export interface PartialUploadRecovery {
 
 /**
  * Orders frames identically to `uploadVideoSelectionToJob` (reserved test holdout first,
- * deduplicated by `candidate.id`) and returns the unsent tail after `UploadIncomplete`.
+ * deduplicated by `candidate.id`, with matching case-insensitive filename disambiguation),
+ * partitions into the acknowledged prefix and unsent tail after `UploadIncomplete`, and
+ * identifies any reserved test frames that were skipped in acknowledged chunks.
  */
-export function remainingFramesAfterIncomplete(
+export function partitionIncompleteUpload(
   selectedFrames: readonly SelectedVideoFrame[],
   representativeFrames: readonly SelectedVideoFrame[],
   unsent: number,
-): { remainingRepresentativeFrames: SelectedVideoFrame[]; remainingSelectedFrames: SelectedVideoFrame[] } {
+  skipped: readonly LabelImagesAdded['skipped'][number][],
+): {
+  remainingRepresentativeFrames: SelectedVideoFrame[];
+  remainingSelectedFrames: SelectedVideoFrame[];
+  skippedTestFrames: LabelImagesAdded['skipped'][number][];
+} {
   const seen = new Set<string>();
-  const ordered: { frame: SelectedVideoFrame; isReservedTest: boolean }[] = [];
-  for (const frame of [...representativeFrames, ...selectedFrames.filter((f) => f.candidate.splitHint === 'test')]) {
-    if (seen.has(frame.candidate.id)) continue;
+  const ordered: { frame: SelectedVideoFrame; isReservedTest: boolean; fileName: string }[] = [];
+  const usedNames = new Set<string>();
+  const pushOrdered = (frame: SelectedVideoFrame, isReservedTest: boolean) => {
+    if (seen.has(frame.candidate.id)) return;
     seen.add(frame.candidate.id);
-    ordered.push({ frame, isReservedTest: true });
+    let name = frame.fileName;
+    if (usedNames.has(name.toLowerCase())) {
+      const dot = name.lastIndexOf('.');
+      const [stem, ext] = dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, ''];
+      for (let k = 2; usedNames.has(name.toLowerCase()); k++) name = `${stem}-${k}${ext}`;
+    }
+    usedNames.add(name.toLowerCase());
+    ordered.push({ frame, isReservedTest, fileName: name });
+  };
+  for (const frame of [...representativeFrames, ...selectedFrames.filter((f) => f.candidate.splitHint === 'test')]) {
+    pushOrdered(frame, true);
   }
   for (const frame of selectedFrames) {
-    if (frame.candidate.splitHint === 'test' || seen.has(frame.candidate.id)) continue;
-    seen.add(frame.candidate.id);
-    ordered.push({ frame, isReservedTest: false });
+    if (frame.candidate.splitHint !== 'test') pushOrdered(frame, false);
   }
   const clampedUnsent = Math.max(0, Math.min(ordered.length, Math.floor(unsent)));
-  const tail = ordered.slice(ordered.length - clampedUnsent);
+  const splitAt = ordered.length - clampedUnsent;
+  const sentReservedNames = new Set(
+    ordered.slice(0, splitAt).filter((x) => x.isReservedTest).map((x) => x.fileName),
+  );
+  const tail = ordered.slice(splitAt);
   return {
     remainingRepresentativeFrames: tail.filter((x) => x.isReservedTest).map((x) => x.frame),
     remainingSelectedFrames: tail.filter((x) => !x.isReservedTest).map((x) => x.frame),
+    skippedTestFrames: skipped.filter((s) => sentReservedNames.has(s.file)),
   };
 }
 

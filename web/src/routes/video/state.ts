@@ -31,8 +31,9 @@ import {
 import { consumePendingVideoHandoff } from './handoffStore';
 import {
   clampFloat, clampInt, createDemoLoopedStressClip, createDemoThreeClips, hasVideoFeature, isAbort, NONE_OPTION,
-  remainingFramesAfterIncomplete, suggestVideoJobName, VIDEO_RANDOM_HOLDOUT_GUARD_FEATURE, videoFeatureState,
-  type ClipEntry, type PartialUploadRecovery, type ReasonFilter, type RuntimeChoice, type SplitFilter, type VideoStep,
+  partitionIncompleteUpload, suggestVideoJobName, VIDEO_RANDOM_HOLDOUT_GUARD_FEATURE, videoFeatureState,
+  type ClipEntry, type PartialUploadRecovery, type ReasonFilter, type RuntimeChoice, type ScanModelMeta,
+  type SplitFilter, type VideoStep,
 } from './helpers';
 import { createReviewAndEvalState, type WorkflowToken } from './reviewGateState';
 
@@ -42,6 +43,7 @@ export type { ClipEntry };
 export function createVideoActiveLearningState() {
   let alive = true;
   let workflowGen = 0;
+  let scanGen = 0;
   let clipSeq = 0;
   let clipResetSeq = 0;
   let uploadSeq = 0;
@@ -115,13 +117,9 @@ export function createVideoActiveLearningState() {
   const scanError = signal<unknown>(null);
   const scanCancelled = signal(false);
   const scanResult = signal<ScanVideoResult | null>(null);
-  const scanModelMeta = signal<{
-    modelId: string | null;
-    modelName: string | null;
-    modelClasses: readonly string[];
-    compareModelId: string | null;
-    compareModelName: string | null;
-  }>({ modelId: null, modelName: null, modelClasses: [], compareModelId: null, compareModelName: null });
+  const scanModelMeta = signal<ScanModelMeta>({
+    modelId: null, modelName: null, modelClasses: [], compareModelId: null, compareModelName: null,
+  });
   const previewUrls = signal<Map<string, string>>(new Map());
 
   const readyClips = computed(() => clips.get().filter((c) => c.source !== null && !c.loading && !c.error));
@@ -442,6 +440,7 @@ export function createVideoActiveLearningState() {
 
   function resetServerBoundState(): void {
     workflowGen++;
+    scanGen++;
     uploadSeq++;
     scanAbort?.abort(); scanAbort = null;
     uploadAbort?.abort(); uploadAbort = null;
@@ -658,6 +657,12 @@ export function createVideoActiveLearningState() {
       }
 
       revokePreviewUrls();
+      scanGen++;
+      uploadSeq++;
+      uploadAbort?.abort();
+      uploadAbort = null;
+      uploading.set(false);
+      uploadProgress.set(null);
       const urls = new Map<string, string>();
       for (const frame of [...res.selectedFrames, ...res.representativeFrames]) {
         if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
@@ -734,10 +739,13 @@ export function createVideoActiveLearningState() {
   }): Promise<void> {
     const classes = addClasses(uploadClasses.peek(), uploadClassDraft.peek(), CLASSES_MAX);
     const tok = captureToken();
+    const myScanGen = opts.priorPartial ? opts.priorPartial.scanGen : scanGen;
+    const meta = opts.priorPartial ? opts.priorPartial.modelMeta : scanModelMeta.peek();
     const myUpload = ++uploadSeq;
     uploadAbort?.abort();
     const ctrl = new AbortController();
     uploadAbort = ctrl;
+    const isActiveUpload = () => isCurrent(tok) && myUpload === uploadSeq && myScanGen === scanGen;
 
     uploading.set(true);
     uploadProgress.set(null);
@@ -747,11 +755,10 @@ export function createVideoActiveLearningState() {
     if (!opts.priorPartial) uploadPartial.set(null);
 
     try {
-      const meta = scanModelMeta.peek();
       const targetClasses = opts.mode === 'existing'
         ? (await tok.api.labelJob(opts.existingId, ctrl.signal)).classes
         : classes;
-      if (!isCurrent(tok) || myUpload !== uploadSeq || uploadAbort !== ctrl) return;
+      if (!isActiveUpload() || uploadAbort !== ctrl) return;
 
       const mapped = resolveUploadClassMapping(opts.selectedFrames, opts.representativeFrames, meta.modelClasses, targetClasses);
       if (!mapped.ok) {
@@ -772,9 +779,9 @@ export function createVideoActiveLearningState() {
         compareModelName: meta.compareModelName,
         allowSkippedTest: false,
         signal: ctrl.signal,
-        onProgress: (p) => { if (isCurrent(tok) && myUpload === uploadSeq) uploadProgress.set(p); },
+        onProgress: (p) => { if (isActiveUpload()) uploadProgress.set(p); },
       });
-      if (!isCurrent(tok) || myUpload !== uploadSeq) return;
+      if (!isActiveUpload()) return;
       const prior = opts.priorPartial;
       const mergedResult: UploadVideoSelectionResult = prior
         ? {
@@ -793,25 +800,33 @@ export function createVideoActiveLearningState() {
       step34.refreshJobPreview();
       toast.success('Frames uploaded to Labeling', `${mergedResult.added.added.length} added to ${mergedResult.job.name}`);
     } catch (err) {
-      if (!isCurrent(tok) || myUpload !== uploadSeq || isAbort(err)) return;
+      if (!isActiveUpload() || isAbort(err)) return;
       if (err instanceof UploadIncomplete) {
         const prior = opts.priorPartial;
         const combinedAdded = [...(prior?.added ?? []), ...err.added.added];
         const combinedSkipped = [...(prior?.skipped ?? []), ...err.added.skipped];
-        const rem = remainingFramesAfterIncomplete(opts.selectedFrames, opts.representativeFrames, err.unsent);
-        const remCount = rem.remainingRepresentativeFrames.length + rem.remainingSelectedFrames.length;
+        const part = partitionIncompleteUpload(opts.selectedFrames, opts.representativeFrames, err.unsent, err.added.skipped);
+        const remCount = part.remainingRepresentativeFrames.length + part.remainingSelectedFrames.length;
         const savedJob = err.added.job;
+        const combinedPayload = { job: savedJob, added: combinedAdded, skipped: combinedSkipped };
+        void labelJobs.refresh();
+        if (part.skippedTestFrames.length > 0) {
+          const details = part.skippedTestFrames.map((s) => `${s.file} (${s.reason})`).join('; ');
+          const msg = `Reserved test holdout conflict during partial upload (${remCount} unsent): ${part.skippedTestFrames.length} reserved test ${part.skippedTestFrames.length === 1 ? 'frame was' : 'frames were'} skipped on ingest (${details}). Existing labels were not modified; use a separate job or remove duplicate non-test frames before exporting.`;
+          uploadPartial.set(null);
+          uploadConflict.set(new ReservedTestUploadConflictError(msg, part.skippedTestFrames, combinedPayload, savedJob));
+          return;
+        }
         step34.activeJobId.set(savedJob.id);
         step34.exportDatasetName.set(savedJob.name);
         step34.refreshJobPreview();
         uploadMode.set('existing');
         uploadExistingJobId.set(savedJob.id);
-        void labelJobs.refresh();
         if (remCount === 0) {
           uploadPartial.set(null);
           uploadResult.set({
             job: savedJob,
-            added: { job: savedJob, added: combinedAdded, skipped: combinedSkipped },
+            added: combinedPayload,
             uploadedFiles: combinedAdded.map((im) => im.file),
             skippedTestFrames: [],
             testUploadConflict: null,
@@ -819,11 +834,13 @@ export function createVideoActiveLearningState() {
           });
         } else {
           uploadPartial.set({
+            scanGen: myScanGen,
+            modelMeta: meta,
             job: savedJob,
             added: combinedAdded,
             skipped: combinedSkipped,
-            remainingRepresentativeFrames: rem.remainingRepresentativeFrames,
-            remainingSelectedFrames: rem.remainingSelectedFrames,
+            remainingRepresentativeFrames: part.remainingRepresentativeFrames,
+            remainingSelectedFrames: part.remainingSelectedFrames,
             unsentCount: remCount,
             cause: err.cause,
           });
@@ -864,6 +881,10 @@ export function createVideoActiveLearningState() {
   async function resumePartialUpload(): Promise<void> {
     const partial = uploadPartial.peek();
     if (!partial || uploading.peek() || !videoSplitsConfirmed.get()) return;
+    if (partial.scanGen !== scanGen) {
+      uploadPartial.set(null);
+      return;
+    }
     await executeUpload({
       mode: 'existing',
       existingId: partial.job.id,

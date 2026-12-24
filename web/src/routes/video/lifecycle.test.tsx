@@ -889,5 +889,59 @@ describe('Video active learning: Reset, hub.epoch isolation, legacy servers, and
     expect(q<HTMLSelectElement>('select[id$="-before"]', t2)!.value).toBe(mBase.id);
     expect(q<HTMLSelectElement>('select[id$="-after"]', t2)!.value).toBe(mTrained.id);
     expect(q('[data-eval-report]', t2)).toBeNull();
+
+    // 4. UploadIncomplete with a skipped reserved test frame in an acknowledged chunk MUST surface
+    //    ReservedTestUploadConflictError instead of allowing Resume to report success.
+    // 5. Completing a rescan while an earlier upload is in flight MUST discard any late UploadIncomplete from the old scan.
+    teardownRoute();
+    const api3 = new MockApi('normal', 0);
+    const { target: t3 } = openRoute('/datasets/label/video', () => <VideoActiveLearning />, { api: api3 });
+    await until(() => q<HTMLSelectElement>('select[id$="-primary"]', t3)?.options.length, 't3 models');
+    click(q<HTMLButtonElement>('button[data-load-demo="three-clip"]', t3)!);
+    await until(() => !q<HTMLButtonElement>('button[data-start-scan]', t3)?.disabled, 't3 scan ready');
+    typeIn(q<HTMLInputElement>('input[id$="-samples"]', t3)!, '18');
+    typeIn(q<HTMLInputElement>('input[id$="-budget"]', t3)!, '4');
+    click(q<HTMLButtonElement>('button[data-start-scan]', t3)!);
+    await until(() => q('[data-step-panel="queue"]', t3), 't3 queue ready');
+
+    const conflictJob = await api3.createLabelJob({ name: 'conflict-partial', classes: ['bolt', 'nut', 'washer', 'screw'] });
+    const addPartialConflictSpy = vi.spyOn(api3, 'addLabelImages').mockImplementationOnce(async (_jobId, files) => {
+      throw new UploadIncomplete(
+        { job: conflictJob, added: [], skipped: [{ file: files[0]!.name, reason: 'duplicate' }] },
+        Math.max(1, files.length - 1),
+        new Error('chunk 2 dropped'),
+      );
+    });
+    click(q<HTMLButtonElement>('button[data-upload-labeling]', t3)!);
+    const conflictBanner = await until(() => q('[data-test-upload-conflict]', t3), 'skipped test holdout conflict surfaced');
+    expect(textOf(conflictBanner)).toContain('Reserved test holdout conflict during partial upload');
+    expect(q('[data-upload-partial]', t3)).toBeNull();
+    expect(addPartialConflictSpy).toHaveBeenCalledTimes(1);
+
+    // Start another upload that stalls mid-flight, switch to Step 1 and finish a rescan, then fail the old upload with UploadIncomplete.
+    const staleGate = deferred<never>();
+    let staleFiles: File[] = [];
+    let staleSignal: AbortSignal | undefined;
+    vi.spyOn(api3, 'addLabelImages').mockImplementationOnce((_jobId, files, _onp, _meta, sig) => {
+      staleFiles = files;
+      staleSignal = sig;
+      return staleGate.promise;
+    });
+    click(q<HTMLButtonElement>('button[data-upload-labeling]', t3)!);
+    await until(() => staleFiles.length > 0, 'stale upload in flight');
+    click(btn(t3, /1\. Footage & scan/, '[role="tab"]'));
+    await until(() => q<HTMLButtonElement>('button[data-start-scan]', t3), 'back on Step 1');
+    click(q<HTMLButtonElement>('button[data-start-scan]', t3)!);
+    await until(() => q('[data-step-panel="queue"]', t3), 'rescan completed');
+    expect(staleSignal?.aborted).toBe(true);
+    staleGate.reject(new UploadIncomplete(
+      { job: conflictJob, added: [], skipped: [] },
+      Math.max(1, staleFiles.length - 1),
+      new Error('late stale chunk error'),
+    ));
+    await Promise.resolve();
+    flush();
+    expect(q('[data-upload-partial]', t3)).toBeNull();
+    expect(textOf(t3)).not.toContain('late stale chunk error');
   });
 });
