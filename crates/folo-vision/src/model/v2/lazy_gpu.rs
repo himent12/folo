@@ -521,7 +521,7 @@ fn dense_candidates_from_v2_iou(
     let dev = out.box_raw.device();
     let aux_out = head.dfl_aux_outputs(nms)?;
     let stats_t = aux_out.device_stats_tensor().filter(|s| s.device() == dev);
-    let (aux, decoded) = if let Some((decoded, stats_raw)) =
+    let (aux, decoded) = if let Some((decoded, _, stats_raw)) =
         HeadOutputV2::download_decoded_with_iou(&head, iou_raw, stats_t, a, nc, iou_alpha)?
     {
         (aux_out.finish_with_stats(stats_raw)?, decoded)

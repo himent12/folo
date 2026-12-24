@@ -330,6 +330,14 @@ pub struct ValArgs {
     /// `consensus` scales probabilities by cluster mass (changes the score scale) [default: from --preset].
     #[arg(long, value_enum)]
     pub score: Option<ScoreArg>,
+    /// FOLO v2 IoU-head pre-NMS score fusion exponent in [0, 1) (`0` disables pre-NMS IoU fusion and keeps raw
+    /// class scores intact for `--score dfl-rank`; default `0.5`).
+    #[arg(long, default_value_t = folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA)]
+    pub iou_alpha: f32,
+    /// Post-rank IoU logit calibration blend weight in [0..=1] for `--score dfl-rank` on IoU-head models
+    /// (`sigmoid(logit(p_rank) + beta * (logit(p_iou) - logit(p_cls)))`; requires `--iou-alpha 0`; `0` disables).
+    #[arg(long, default_value_t = 0.0)]
+    pub iou_rank_blend: f32,
     /// Head to evaluate [default: the model's: o2o, without NMS, for a model trained with --head o2o]; `o2m`
     /// evaluates such a model's one-to-many branch with NMS.
     #[arg(long, value_enum)]
@@ -401,6 +409,9 @@ pub struct PredictArgs {
     /// Maximum detections per image [>= 1].
     #[arg(long, default_value_t = 300)]
     pub max_det: u32,
+    /// Batch size for multi-image inference [>= 1] (must stay at 1 with --auto-size).
+    #[arg(long, default_value_t = 1)]
+    pub batch: u32,
     /// Post-NMS box fusion options.
     #[command(flatten)]
     pub fusion: FusionArgs,
@@ -412,6 +423,14 @@ pub struct PredictArgs {
     /// `consensus` scales probabilities by cluster mass (changes the score scale) [default: from --preset].
     #[arg(long, value_enum)]
     pub score: Option<ScoreArg>,
+    /// FOLO v2 IoU-head pre-NMS score fusion exponent in [0, 1) (`0` disables pre-NMS IoU fusion and keeps raw
+    /// class scores intact for `--score dfl-rank`; default `0.5`).
+    #[arg(long, default_value_t = folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA)]
+    pub iou_alpha: f32,
+    /// Post-rank IoU logit calibration blend weight in [0..=1] for `--score dfl-rank` on IoU-head models
+    /// (`sigmoid(logit(p_rank) + beta * (logit(p_iou) - logit(p_cls)))`; requires `--iou-alpha 0`; `0` disables).
+    #[arg(long, default_value_t = 0.0)]
+    pub iou_rank_blend: f32,
     /// Head to predict with [default: the model's: o2o, without NMS, for a model trained with --head o2o]; `o2m`
     /// uses such a model's one-to-many branch with NMS.
     #[arg(long, value_enum)]

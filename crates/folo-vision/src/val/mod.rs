@@ -83,6 +83,12 @@ impl ValConfig {
         self
     }
 
+    /// Builder setting post-rescoring localization-quality logit blend `iou_rank_blend` in `[0, 1]`.
+    pub fn with_iou_rank_blend(mut self, iou_rank_blend: f32) -> Self {
+        self.nms.iou_rank_blend = iou_rank_blend;
+        self
+    }
+
     /// Builder setting the NMS suppression rule (`self.nms.nms_kind`).
     pub fn with_nms_kind(mut self, nms_kind: crate::nms::NmsKind) -> Self {
         self.nms.nms_kind = nms_kind;
@@ -495,7 +501,8 @@ fn validate_views(
             let (nc, mode, a) = (output.num_classes, output.mode, output.num_anchors());
             let cap = pair_capacity(most.load(Ordering::Relaxed), a, nc);
             let aux = output.dfl_aux_outputs(&cfg.nms)?;
-            let images = if cfg.iou_alpha > 0.0
+            let want_iou_logits = cfg.nms.wants_iou_logits();
+            let images = if (cfg.iou_alpha > 0.0 || want_iou_logits)
                 && let Some(iou_raw) = &det_out.iou_raw
             {
                 if !output.box_raw.device().is_cpu()
@@ -505,7 +512,29 @@ fn validate_views(
                 {
                     let _g = folo_core::no_grad();
                     let decoded_ba = output.decoded_on_device()?;
-                    if let Some(cap) = cap
+                    if cfg.iou_alpha == 0.0 {
+                        if let Some(cap) = cap
+                            && mode == HeadMode::O2m
+                            && pairs_apply(&cfg.nms)
+                            && folo_gpu::detect::supported(device)
+                        {
+                            let decoded_ca = decoded_ba.transpose(1, 2)?;
+                            let pairs = folo_gpu::detect::multi_label_candidates(
+                                &decoded_ca,
+                                cfg.nms.candidate_conf(),
+                                cap,
+                            )?;
+                            let boxes = decoded_ca.narrow(1, 0, 4)?;
+                            let overflow = PairsOverflow::DeviceIou {
+                                decoded: decoded_ca,
+                                iou_raw: iou_raw.clone(),
+                                iou_alpha: 0.0,
+                            };
+                            Outputs::Pairs { pairs, boxes, overflow, cap, anchors: a }
+                        } else {
+                            Outputs::DeviceIou { decoded: decoded_ba, iou_raw: iou_raw.clone(), anchors: a }
+                        }
+                    } else if let Some(cap) = cap
                         && let Some(conf_guard) = iou_pairs_conf_guard(&cfg.nms, cfg.iou_alpha, mode, device)
                     {
                         let decoded_ca = decoded_ba.transpose(1, 2)?;
@@ -525,6 +554,14 @@ fn validate_views(
                     } else {
                         Outputs::DeviceIou { decoded: decoded_ba, iou_raw: iou_raw.clone(), anchors: a }
                     }
+                } else if want_iou_logits && a > 0 {
+                    let images = det_out.decode_images(cfg.iou_alpha)?;
+                    let iou_host = if iou_raw.device().is_cpu() {
+                        iou_raw.to_dtype(DType::F32)?
+                    } else {
+                        iou_raw.to_device(Device::Cpu)?.to_dtype(DType::F32)?
+                    };
+                    Outputs::HostIou { images, iou_vals: iou_host.to_vec::<f32>()?, anchors: a }
                 } else {
                     Outputs::Host(det_out.decode_images(cfg.iou_alpha)?)
                 }
@@ -606,15 +643,29 @@ fn check_config_inner(model: &ValModel<'_>, classes: usize, cfg: &ValConfig) -> 
     if !unit(n.conf)
         || !unit(n.iou)
         || !unit(n.fusion_iou)
+        || !unit(n.iou_rank_blend)
         || !unit(cfg.sample_conf)
         || !(0.0..1.0).contains(&cfg.iou_alpha)
         || n.max_det == 0
         || n.max_candidates == 0
     {
         return Err(Error::Config(format!(
-            "validation needs conf, iou, fusion_iou and sample_conf in 0..=1, iou_alpha in [0, 1) and max_det, max_candidates >= 1; got \
-             conf {} iou {} fusion_iou {} sample_conf {} iou_alpha {} max_det {} max_candidates {}",
-            n.conf, n.iou, n.fusion_iou, cfg.sample_conf, cfg.iou_alpha, n.max_det, n.max_candidates
+            "validation needs conf, iou, fusion_iou, iou_rank_blend and sample_conf in 0..=1, iou_alpha in [0, 1) and max_det, max_candidates >= 1; got \
+             conf {} iou {} fusion_iou {} iou_rank_blend {} sample_conf {} iou_alpha {} max_det {} max_candidates {}",
+            n.conf,
+            n.iou,
+            n.fusion_iou,
+            n.iou_rank_blend,
+            cfg.sample_conf,
+            cfg.iou_alpha,
+            n.max_det,
+            n.max_candidates
+        )));
+    }
+    if n.iou_rank_blend > 0.0 && cfg.iou_alpha > 0.0 {
+        return Err(Error::Config(format!(
+            "iou_rank_blend ({}) requires iou_alpha == 0.0, got iou_alpha = {}",
+            n.iou_rank_blend, cfg.iou_alpha
         )));
     }
     if let Some(map) = &n.per_class_conf {

@@ -2070,7 +2070,10 @@ Decoupled three-level head on `[P3_head, P4_head, out5]` (`[c16, c19, c22]`, str
   (BCE-with-logits on foreground `iou_raw` against detached predicted-vs-GT plain IoU, weighted by `asg.score` and
   normalised by `max(sum_fg t_k, 1.0)`, added explicitly by callers) and `fuse_cls_iou_scores`
   (`p_cls^(1 − α) · p_iou^α`, called by `HeadOutputV2::detections` / `decode_images` with an explicit `alpha`, e.g.
-  `DEFAULT_IOU_FUSION_ALPHA = 0.5`; `HeadOutputV2::into_head_output()` drops `iou_raw`).
+  `DEFAULT_IOU_FUSION_ALPHA = 0.5`; CLI `--iou-alpha 0.0` disables pre-NMS fusion so `DFL-Rank` sees unshifted
+  class scores), plus `blend_rank_iou_score` (`sigmoid(logit(p_rank) + β · (logit(p_iou) − logit(p_cls)))`, opt-in
+  via `--iou-rank-blend` in `[0, 1]`, which requires `--iou-alpha 0.0` to avoid double-applying `p_iou`;
+  `HeadOutputV2::into_head_output()` drops `iou_raw`).
 - **`ClsBranchV2` (`head.cls.{p3,p4,p5}.*`):** depthwise-free dense branch: optional `align: Conv(C_L → c_cls, 1×1)`
   (omitted when `C_L == c_cls`, e.g. P3 on `folo2-n`) → `conv0: WsQARepConv3x3(c_cls → c_cls)` → `out: Conv2d(c_cls →
   nc, 1×1)`. Output bias is initialised to `MAL_CLS_BIAS_PRIOR = -4.59512` (`ln(0.01 / 0.99)`) when

@@ -647,7 +647,7 @@ impl Predictor {
         let (dets, inf, post) = match &self.model {
             Detector::V1(m) if m.candidates_first_applies(batch.input.device(), &nms) => run_cands!(m),
             Detector::V2(m)
-                if (!m.head.has_iou_head || default_iou_alpha)
+                if (!m.head.has_iou_head || (default_iou_alpha && !nms.wants_iou_logits()))
                     && m.candidates_first_applies(batch.input.device(), &nms) =>
             {
                 run_cands!(m)
@@ -714,7 +714,7 @@ impl Predictor {
             Detector::V2(m) => {
                 run_rgb0!(
                     m,
-                    !m.head.has_iou_head || default_iou_alpha,
+                    !m.head.has_iou_head || (default_iou_alpha && !nms.wants_iou_logits()),
                     |o: crate::model::v2::HeadOutputV2| o.detections(&nms, self.cfg.iou_alpha)
                 )
             }

@@ -15,6 +15,10 @@ fn default_soft_nms_sigma() -> f32 {
     DEFAULT_SOFT_NMS_SIGMA
 }
 
+fn is_zero_f32(v: &f32) -> bool {
+    *v == 0.0
+}
+
 /// Suppression rule used by NMS (default: [`NmsKind::Standard`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -132,6 +136,13 @@ pub struct NmsConfig {
     /// Use inclusive (`score >= conf`) thresholding and enforce thresholds on final post-rescoring scores.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub conf_inclusive: bool,
+    /// Optional post-rescoring localization-quality logit blend `beta` in `[0, 1]` (`0.0` disables).
+    ///
+    /// When `beta > 0.0`, `score != ScoreRule::None`, and [`crate::nms::DflInputs::iou_logits`] are
+    /// provided by a FOLO v2 `iou_head` model, calibrates each kept box's rescored probability via
+    /// `sigmoid(logit(p_rank) + beta * (logit(p_iou) - logit(p_cls)))`.
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub iou_rank_blend: f32,
 }
 
 impl Default for NmsConfig {
@@ -150,6 +161,7 @@ impl Default for NmsConfig {
             nms_kind: NmsKind::Standard,
             per_class_conf: None,
             conf_inclusive: false,
+            iou_rank_blend: 0.0,
         }
     }
 }
@@ -199,6 +211,12 @@ impl NmsConfig {
     #[inline]
     fn has_score_rule(&self) -> bool {
         !self.nms_kind.is_soft() && self.score != ScoreRule::None
+    }
+
+    /// True when post-rescoring localization-quality logit calibration (`iou_rank_blend > 0`) is active.
+    #[inline]
+    pub(crate) fn wants_iou_logits(&self) -> bool {
+        self.iou_rank_blend.is_finite() && self.iou_rank_blend > 0.0 && self.has_score_rule()
     }
 
     #[inline]

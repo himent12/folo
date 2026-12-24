@@ -20,6 +20,60 @@ const FULL: f32 = 0.01;
 const BOUND: f32 = 1.5;
 const FEATURE_CEILING: f32 = 0.999999;
 const FEATURES: usize = 25;
+/// Feature width of an IoU-aware DFL-Rank table (`25` base features + `kept_iou_logit`, `cluster_mean_iou_logit`).
+pub(super) const IOU_FEATURES: usize = FEATURES + 2;
+
+/// Compressed 12-unit SiLU + linear-skip readout table for either standard (`25`) or IoU-aware (`27`) DFL-Rank.
+#[allow(dead_code)]
+pub(super) struct RankTable<const F: usize> {
+    pub center: [f32; F],
+    pub gain: [f32; F],
+    pub bias: [f32; 12],
+    pub output: [f32; 12],
+    pub linear: [f32; F],
+    pub shift: f32,
+    pub input: [[f32; 12]; F],
+}
+
+/// Append finite `(kept_iou_logit, cluster_mean_iou_logit)` to a 25-feature base vector for IoU-aware DFL-Rank.
+#[allow(dead_code)]
+#[inline]
+pub(super) fn append_iou_features(
+    base: [f32; FEATURES],
+    kept_iou_logit: f32,
+    cluster_mean_iou_logit: f32,
+) -> Option<[f32; IOU_FEATURES]> {
+    if !kept_iou_logit.is_finite() || !cluster_mean_iou_logit.is_finite() {
+        return None;
+    }
+    let mut out = [0.0f32; IOU_FEATURES];
+    out[..FEATURES].copy_from_slice(&base);
+    out[FEATURES] = kept_iou_logit;
+    out[FEATURES + 1] = cluster_mean_iou_logit;
+    Some(out)
+}
+
+/// Evaluate a [`RankTable`] on an `F`-feature input vector (supports both `25`-feature and `27`-feature IoU tables).
+#[allow(dead_code)]
+pub(super) fn readout_with_table<const F: usize>(features: &[f32; F], table: &RankTable<F>) -> f32 {
+    let mut hidden = table.bias;
+    let mut correction = table.shift;
+    for j in 0..F {
+        let value = ((features[j] - table.center[j]) * table.gain[j]).clamp(-3., 3.);
+        correction += value * table.linear[j];
+        for (u, w) in hidden.iter_mut().zip(table.input[j]) {
+            *u += value * w;
+        }
+    }
+    for (u, w) in hidden.into_iter().zip(table.output) {
+        correction += w * u / (1. + (-u).exp());
+    }
+    let p = features[1];
+    let fade = ((p - FLOOR) / (FULL - FLOOR)).min(1.);
+    let delta = fade * correction.clamp(-BOUND, BOUND);
+    let base = if p > FEATURE_CEILING { (p / (1. - p)).ln() } else { features[2] };
+    branch_safe_sigmoid(f64::from(base + delta)) as f32
+}
 
 /// Precomputed per-kept-box exclusive cluster statistics gathered in the same pass as the DFL prior.
 #[derive(Clone, Copy, Default)]

@@ -7,17 +7,19 @@
 //! ```text
 //! cargo run --release -p folo-vision --example candidate_dump -- \
 //!     --model <weights.folo> --data D:/folo-data/coco --split val --out <dir> \
-//!     [--list <file of image file names>] [--half] [--batch 32] [--conf 0.001] [--device gpu:0] \
-//!     [--features] [--aug <seed>] [--input] [--stem]
+//!     [--list <file of image file names>] [--half] [--batch 32] [--imgsz 640] [--conf 0.001] \
+//!     [--iou-alpha 0.0] [--device gpu:0] [--features] [--aug <seed>] [--input] [--stem]
 //! ```
 //!
 //! Output folder:
-//! - `dump.json`: model, imgsz, reg_max, classes, conf, the anchor levels (stride, height, width, start), dtype.
+//! - `dump.json`: model, arch, imgsz, reg_max, classes, conf, iou_alpha, has_iou_head, the anchor levels
+//!   (stride, height, width, start), dtype.
 //! - `images.jsonl`: one line per image in loader order: dataset index, file, original size, letterbox ratio and
 //!   pad, and the offsets and counts of its anchors and pairs.
 //! - `anchors.bin`: per candidate anchor (in anchor order within an image) 4 + 4 + 4 + 4·reg_max little-endian
-//!   words: anchor index (u32), class-max score (f32), 2 unused (0), the network box `x1 y1 x2 y2` (f32), the
-//!   original-image box (f32, `ImageMeta::unmap_xyxy`, clipped), then the logits (f32).
+//!   words: anchor index (u32), class-max score (f32), raw `iou_out` logit (f32 bits, `0` when absent), unused (0),
+//!   the network box `x1 y1 x2 y2` (f32), the original-image box (f32, `ImageMeta::unmap_xyxy`, clipped), then the
+//!   logits (f32).
 //! - `pairs.bin`: per pair 3 words: the anchor's position in the image's anchor list (u32), class (u32), score
 //!   (f32); in `(anchor, class)` order.
 //! - `feats.bin` (with `--features`, lane `refine`, docs/notes/hill/r3-refine.md): per image the head's three
@@ -40,7 +42,8 @@ use std::sync::Arc;
 use folo_core::{DType, Tensor};
 use folo_data::{DataLoader, Dataset, FileDataset, LoaderConfig, OpenOptions, Split};
 use folo_nn::io::ModelFile;
-use folo_vision::model::{FoloModel, HeadMode};
+use folo_vision::model::v2::iou::fuse_cls_iou_scores;
+use folo_vision::model::{Detector, DetectorOutput, HeadMode};
 
 fn arg(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned())
@@ -78,6 +81,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let batch: usize = arg(&args, "--batch").map_or(Ok(32), |s| s.parse())?;
     let conf: f32 = arg(&args, "--conf").map_or(Ok(0.001), |s| s.parse())?;
+    let iou_alpha: f32 = arg(&args, "--iou-alpha").map_or(Ok(0.0), |s| s.parse())?;
+    if !iou_alpha.is_finite() || !(0.0..=1.0).contains(&iou_alpha) {
+        return Err(format!("--iou-alpha must be in 0..=1, got {iou_alpha}").into());
+    }
+    let imgsz_override: Option<u32> = arg(&args, "--imgsz").map(|s| s.parse()).transpose()?;
     let device = arg(&args, "--device").unwrap_or_else(|| "gpu:0".into());
     let (half, features, input, stem) = (flag("--half"), flag("--features"), flag("--input"), flag("--stem"));
     let aug: Option<u64> = arg(&args, "--aug").map(|s| s.parse()).transpose()?;
@@ -88,8 +96,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let device = folo_vision::train::resolve_device(&device)?;
     let file = ModelFile::open(&model_path)?;
     let dtype = if half { DType::F16 } else { DType::F32 };
-    let model = FoloModel::from_file_for_inference(&file, device, dtype)?;
-    let imgsz = model.imgsz();
+    let model = Detector::from_file_for_inference(&file, device, dtype)?;
+    if (features || stem) && !matches!(model, Detector::V1(_)) {
+        return Err("--features and --stem are only supported on FOLO v1 (folo-*) models".into());
+    }
+    let imgsz = imgsz_override.unwrap_or_else(|| model.imgsz());
 
     let ds = folo_data::open_splits(&data, &OpenOptions::default(), &[split])?;
     let part = ds.split(split);
@@ -174,33 +185,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let x = if bytes { x.div_scalar(255.0)? } else { x };
         let mut pyramid: Vec<Tensor> = Vec::new();
         let mut stem_out: Vec<Tensor> = Vec::new();
-        let output = {
+        let det_out = {
             let _g = folo_core::no_grad();
             if features || stem {
-                assert_eq!(model.head_mode(), HeadMode::O2m, "--features needs the o2m branch");
-                model.forward_traced(&x, &mut |l, t| {
+                let v1 = model.as_v1().expect("checked above");
+                assert_eq!(v1.head_mode(), HeadMode::O2m, "--features needs the o2m branch");
+                let head = v1.forward_traced(&x, &mut |l, t| {
                     if features && matches!(l, 16 | 19 | 22) {
                         pyramid.push(t.clone());
                     }
                     if stem && l <= 1 {
                         stem_out.push(t.clone());
                     }
-                })?
+                })?;
+                DetectorOutput::from_v1(head)
             } else {
                 model.forward_head(&x, HeadMode::O2m)?
             }
         };
+        let output = &det_out.head;
         let pyramid = download_levels::<folo_core::f16>(&pyramid, DType::F16)?;
         let stem_out = download_levels::<f32>(&stem_out, DType::F32)?;
         let (a, nc, rm) = (output.num_anchors(), output.num_classes, output.reg_max);
+        let has_iou_head = det_out.iou_raw.is_some();
         if header.is_none() {
             header = Some(serde_json::json!({
                 "model": model_path.display().to_string(),
+                "arch": model.arch(),
                 "imgsz": imgsz,
                 "reg_max": rm,
                 "num_classes": nc,
                 "classes": model.classes(),
                 "conf": conf,
+                "iou_alpha": iou_alpha,
+                "has_iou_head": has_iou_head,
                 "batch": batch,
                 "dtype": if half { "f16" } else { "f32" },
                 "device": device.to_string(),
@@ -211,27 +229,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }));
         }
         // The decode `folo val` post-processes on a GPU (HeadOutput::decoded_on_device), and the raw DFL logits.
-        let decoded = if output.box_raw.device().is_cpu() {
+        let mut decoded = if output.box_raw.device().is_cpu() {
             output.decode()?.to_vec::<f32>()?
         } else {
             output.decoded_on_device()?.to_vec::<f32>()?
         };
+        let iou_vec: Option<Vec<f32>> = match &det_out.iou_raw {
+            Some(t) => Some(t.to_device(folo_core::Device::Cpu)?.to_dtype(DType::F32)?.to_vec::<f32>()?),
+            None => None,
+        };
         let raw = output.box_raw.to_device(folo_core::Device::Cpu)?.to_dtype(DType::F32)?.to_vec::<f32>()?;
         let row = 4 + nc;
         for (i, meta) in b.meta.iter().enumerate() {
-            let img = &decoded[i * a * row..(i + 1) * a * row];
+            let img = &mut decoded[i * a * row..(i + 1) * a * row];
+            let img_iou = iou_vec.as_deref().map(|v| &v[i * a..(i + 1) * a]);
             let rg = &raw[i * 4 * rm * a..(i + 1) * 4 * rm * a];
             let (a0, p0) = (n_anchors, n_pairs);
             let mut local = 0u32;
             for j in 0..a {
-                let r = &img[j * row..(j + 1) * row];
+                let r = &mut img[j * row..(j + 1) * row];
+                let iou_logit_bits = match img_iou {
+                    Some(v) => {
+                        let z = v[j];
+                        if iou_alpha > 0.0 {
+                            fuse_cls_iou_scores(&mut r[4..], &[z], nc, iou_alpha);
+                        }
+                        z.to_bits()
+                    }
+                    None => 0u32,
+                };
                 let s = &r[4..];
                 if !s.iter().any(|&v| v > conf) {
                     continue;
                 }
                 let best = s.iter().copied().fold(f32::NEG_INFINITY, f32::max);
                 let orig = meta.unmap_xyxy([r[0], r[1], r[2], r[3]]);
-                write_u32s(&mut anchors_f, [j as u32, best.to_bits(), 0, 0])?;
+                write_u32s(&mut anchors_f, [j as u32, best.to_bits(), iou_logit_bits, 0])?;
                 write_u32s(&mut anchors_f, r[..4].iter().chain(&orig).map(|v| v.to_bits()))?;
                 write_u32s(&mut anchors_f, (0..4 * rm).map(|k| rg[k * a + j].to_bits()))?;
                 for (c, &v) in s.iter().enumerate() {
@@ -310,7 +343,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     header["images"] = n_images.into();
     header["anchor_records"] = n_anchors.into();
     header["pair_records"] = n_pairs.into();
-    header["anchor_words"] = (12 + 4 * model.config().reg_max).into();
+    header["anchor_words"] = (12 + 4 * model.reg_max()).into();
     header["features"] = features.into();
     header["input"] = input.into();
     header["stem"] = stem.into();

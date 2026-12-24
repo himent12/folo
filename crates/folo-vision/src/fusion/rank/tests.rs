@@ -580,3 +580,51 @@ fn fuse_sebf_and_dfl_rank_matches_reference_for_custom_owners_non_finite_and_mis
         assert_eq!(sf, sr, "has_ent={has_ent} has_st={has_st}");
     }
 }
+
+#[test]
+fn rank_table_matches_frozen_25_and_evaluates_27_feature_iou_table() {
+    use super::weights::{BIAS, CENTER, GAIN, INPUT, LINEAR, OUTPUT, SHIFT};
+
+    let t25 = RankTable {
+        center: CENTER,
+        gain: GAIN,
+        bias: BIAS,
+        output: OUTPUT,
+        linear: LINEAR,
+        shift: SHIFT,
+        input: INPUT,
+    };
+    let mut base = [0.0f32; FEATURES];
+    base[0] = 0.55;
+    base[1] = 0.60;
+    base[2] = (0.60f32 / 0.40f32).ln();
+    base[4] = 1.2;
+    base[5] = 0.9;
+    let p_scalar = {
+        let correction = readout_correction_scalar(&base);
+        let fade = ((base[1] - FLOOR) / (FULL - FLOOR)).min(1.);
+        branch_safe_sigmoid(f64::from(base[2] + fade * correction.clamp(-BOUND, BOUND))) as f32
+    };
+    assert_eq!(readout_with_table(&base, &t25).to_bits(), p_scalar.to_bits());
+
+    // 27-feature IoU table rejects non-finite IoU features and responds to finite IoU logits.
+    assert!(append_iou_features(base, f32::NAN, 0.0).is_none());
+    assert!(append_iou_features(base, 0.0, f32::INFINITY).is_none());
+    let f_low = append_iou_features(base, -2.0, -2.0).unwrap();
+    let f_high = append_iou_features(base, 2.0, 2.0).unwrap();
+    let mut linear27 = [0.0f32; IOU_FEATURES];
+    linear27[FEATURES] = 0.2;
+    linear27[FEATURES + 1] = 0.1;
+    let t27 = RankTable {
+        center: [0.0; IOU_FEATURES],
+        gain: [1.0; IOU_FEATURES],
+        bias: [0.0; 12],
+        output: [0.0; 12],
+        linear: linear27,
+        shift: 0.0,
+        input: [[0.0; 12]; IOU_FEATURES],
+    };
+    let p_low = readout_with_table(&f_low, &t27);
+    let p_high = readout_with_table(&f_high, &t27);
+    assert!(p_low > 0.0 && p_low < p_high && p_high < 1.0, "p_low={p_low} p_high={p_high}");
+}

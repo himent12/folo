@@ -27,8 +27,8 @@ use crate::output::{CliError, Out, record_path};
 
 use super::profile::{check_budget_ms, print_effective_human, print_profile_human};
 use super::{
-    check_fusion_iou, check_infer_args, check_pos, check_unit, class_name, ensure_parent, has_explicit,
-    invalid_config, open_model, precision_of, write_atomic,
+    check_fusion_iou, check_infer_args, check_iou_args, check_pos, check_unit, class_name, ensure_parent,
+    has_explicit, invalid_config, open_model, precision_of, write_atomic,
 };
 
 fn check_save_dir(save: Option<&Path>) -> Result<(), CliError> {
@@ -341,9 +341,94 @@ fn save_annotated(
     Ok(dst.to_path_buf())
 }
 
+/// Decodes a chunk of image paths in parallel (capped at 8 threads) while preserving input order.
+fn decode_chunk(chunk: &[(PathBuf, PathBuf)]) -> (Vec<Result<folo_data::Image, String>>, f64) {
+    let t = Instant::now();
+    let decode = |(p, _): &(PathBuf, PathBuf)| folo_data::read_image(p).map_err(|e| e.to_string());
+    if chunk.len() <= 1 {
+        let out = chunk.iter().map(decode).collect();
+        return (out, t.elapsed().as_secs_f64() * 1e3);
+    }
+    let workers = std::thread::available_parallelism().map_or(4, usize::from).min(8).min(chunk.len());
+    let slot_len = chunk.len().div_ceil(workers);
+    let mut parts: Vec<Vec<Result<folo_data::Image, String>>> = Vec::new();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = chunk
+            .chunks(slot_len)
+            .map(|slice| scope.spawn(move || slice.iter().map(decode).collect()))
+            .collect();
+        for h in handles {
+            parts.push(h.join().expect("image decode worker panicked"));
+        }
+    });
+    let out = parts.into_iter().flatten().collect();
+    (out, t.elapsed().as_secs_f64() * 1e3)
+}
+
+struct BatchOutput {
+    preds: Vec<folo_vision::Prediction>,
+    seconds: Vec<Option<u32>>,
+    canvases: Vec<Option<[u32; 2]>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_batch(
+    predictor: &Predictor,
+    imgs: &[folo_data::Image],
+    args: &PredictArgs,
+    refine_edges: bool,
+    pyramid: Option<[u32; 4]>,
+    predict_opts: &PredictOptions,
+    fourth: &mut usize,
+    chosen: &mut [usize; 3],
+    canvases: &mut folo_vision::val::CanvasCounts,
+) -> Result<BatchOutput, folo_vision::Error> {
+    let n = imgs.len();
+    let mut seconds = vec![None; n];
+    let mut canvas_out = vec![None; n];
+    let preds = if let Some(sides) = pyramid {
+        if args.adaptive_pair {
+            let (preds, picked) = predictor.predict_batch_adaptive_pair(imgs, sides)?;
+            for (slot, side) in seconds.iter_mut().zip(picked) {
+                *slot = Some(side);
+                let index = sides[1..].iter().position(|&s| s == side).expect("second view in schedule");
+                chosen[index] += 1;
+            }
+            preds
+        } else if args.adaptive_pyramid {
+            let (preds, used) = predictor.predict_batch_adaptive_pyramid(imgs, sides)?;
+            *fourth += used.into_iter().filter(|&u| u).count();
+            preds
+        } else if args.refine_pyramid {
+            predictor.predict_batch_refined_pyramid(imgs, sides)?
+        } else {
+            predictor.predict_batch_pyramid(imgs, sides)?
+        }
+    } else if let Some(side) = args.paired_imgsz {
+        predictor.predict_batch_paired(imgs, side)?
+    } else if args.auto_size {
+        let mut preds = Vec::with_capacity(n);
+        for (idx, img) in imgs.iter().enumerate() {
+            let (p, size) = predictor.predict_auto_size(img, refine_edges)?;
+            canvas_out[idx] = Some(size);
+            *canvases.entry(size).or_default() += 1;
+            preds.push(p);
+        }
+        preds
+    } else if args.fit_area {
+        predictor.predict_batch_fit_area(imgs, refine_edges)?
+    } else if refine_edges {
+        predictor.predict_batch_with_edges(imgs, true)?
+    } else {
+        predictor.predict_batch_with_options(imgs, predict_opts)?
+    };
+    Ok(BatchOutput { preds, seconds, canvases: canvas_out })
+}
+
 pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
     let eng = |e| engine_error("predict", e);
     check_fusion_iou(args.fusion.fusion_iou.unwrap_or(folo_vision::fusion::FUSION_IOU))?;
+    check_iou_args("predict", args.iou_alpha, args.iou_rank_blend)?;
     check_infer_args(
         "predict",
         args.conf,
@@ -351,8 +436,11 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
         args.max_det,
         args.imgsz,
         bounds::INFER_IMGSZ,
-        None,
+        Some(args.batch),
     )?;
+    if args.auto_size && args.batch != 1 {
+        return Err(invalid_config("predict", "--auto-size requires --batch 1"));
+    }
     if let Some(budget_ms) = args.budget_ms {
         check_budget_ms("predict", budget_ms)?;
     }
@@ -367,8 +455,10 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
         .transpose()?;
     check_save_dir(args.save.as_deref())?;
     check_save_outside(args.save.as_deref(), &args.sources)?;
-    let mut shape =
-        format!("imgsz {:?} head {:?} tile {:?} tta {}", args.imgsz, args.head, args.tile, args.tta);
+    let mut shape = format!(
+        "imgsz {:?} batch {} head {:?} tile {:?} tta {}",
+        args.imgsz, args.batch, args.head, args.tile, args.tta
+    );
     if args.auto_size {
         shape.push_str(" auto-size");
     } else if args.fit_area {
@@ -415,6 +505,8 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
         fusion: args.fusion.fusion.map(Into::into),
         fusion_iou: args.fusion.fusion_iou,
         score: args.score.map(Into::into),
+        iou_alpha: has_explicit(&args.explicit, "iou_alpha").then_some(args.iou_alpha),
+        iou_rank_blend: has_explicit(&args.explicit, "iou_rank_blend").then_some(args.iou_rank_blend),
         refine_edges: refine_edges_ov,
         multi_view,
         ..PresetOverrides::default()
@@ -483,119 +575,122 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
     let mut canvases = folo_vision::val::CanvasCounts::new();
     let mut unique_tracks: BTreeSet<u64> = BTreeSet::new();
     let (mut first, mut sum, t_all) = (None::<[f64; 4]>, [0f64; 4], Instant::now());
+    let batch_size = args.batch as usize;
 
-    for (i, (path, _)) in images.iter().enumerate() {
-        let t = Instant::now();
-        let img = match folo_data::read_image(path) {
-            Ok(i) => i,
-            Err(e) => {
+    for (chunk_idx, chunk) in images.chunks(batch_size).enumerate() {
+        let base_i = chunk_idx * batch_size;
+        let (decoded, chunk_decode_ms) = decode_chunk(chunk);
+        let mut ok_imgs = Vec::with_capacity(chunk.len());
+        let mut slot_map: Vec<Result<usize, String>> = Vec::with_capacity(chunk.len());
+        for res in decoded {
+            match res {
+                Ok(img) => {
+                    slot_map.push(Ok(ok_imgs.len()));
+                    ok_imgs.push(img);
+                }
+                Err(msg) => slot_map.push(Err(msg)),
+            }
+        }
+        let decode_ms = if ok_imgs.is_empty() { 0.0 } else { chunk_decode_ms / ok_imgs.len() as f64 };
+        let mut batch_out = if ok_imgs.is_empty() {
+            BatchOutput { preds: Vec::new(), seconds: Vec::new(), canvases: Vec::new() }
+        } else {
+            run_batch(
+                &predictor,
+                &ok_imgs,
+                &args,
+                resolved.refine_edges,
+                pyramid,
+                &predict_opts,
+                &mut fourth,
+                &mut chosen,
+                &mut canvases,
+            )
+            .map_err(eng)?
+        };
+        let mut ok_iter = ok_imgs
+            .into_iter()
+            .zip(batch_out.preds.drain(..))
+            .zip(batch_out.seconds.drain(..))
+            .zip(batch_out.canvases.drain(..));
+
+        for (offset, slot) in slot_map.into_iter().enumerate() {
+            let i = base_i + offset;
+            let (path, _) = &images[i];
+            if let Err(msg) = slot {
                 failed += 1;
-                out.record(&json!({ "event": "error", "file": json::path(path), "error": { "code": "image_decode_failed", "message": e.to_string() } }));
-                out.human(format!("{}: {e}", json::path(path)));
+                out.record(&json!({ "event": "error", "file": json::path(path), "error": { "code": "image_decode_failed", "message": msg } }));
+                out.human(format!("{}: {msg}", json::path(path)));
                 continue;
             }
-        };
-        let decode_ms = t.elapsed().as_secs_f64() * 1e3;
-        let mut second = None;
-        let mut canvas = None;
-        let mut p = if let Some(sides) = pyramid {
-            if args.adaptive_pair {
-                predictor.predict_adaptive_pair(&img, sides).map(|(prediction, side)| {
-                    second = Some(side);
-                    let index = sides[1..].iter().position(|&s| s == side).expect("second view in schedule");
-                    chosen[index] += 1;
-                    prediction
-                })
-            } else if args.adaptive_pyramid {
-                predictor.predict_adaptive_pyramid(&img, sides).map(|(p, used)| {
-                    fourth += usize::from(used);
-                    p
-                })
-            } else if args.refine_pyramid {
-                predictor.predict_refined_pyramid(&img, sides)
+            let (((img, mut p), second), canvas) = ok_iter.next().expect("decoded image matches prediction");
+            p.timing.preprocess_ms += decode_ms;
+            p.timing.total_ms += decode_ms;
+            let tracks = tracker.as_mut().map(|trk| {
+                let t_trk = Instant::now();
+                let active = step_tracker(trk, &p.detections, cal_gate.as_ref());
+                let trk_ms = t_trk.elapsed().as_secs_f64() * 1e3;
+                p.timing.postprocess_ms += trk_ms;
+                p.timing.total_ms += trk_ms;
+                unique_tracks.extend(active.iter().map(|tr| tr.track_id));
+                active
+            });
+            let ti = p.timing;
+            let parts = [ti.preprocess_ms, ti.inference_ms, ti.postprocess_ms, ti.total_ms];
+            if first.is_none() {
+                first = Some(parts);
             } else {
-                predictor.predict_pyramid(&img, sides)
+                for (s, v) in sum.iter_mut().zip(parts) {
+                    *s += v;
+                }
             }
-        } else if let Some(side) = args.paired_imgsz {
-            predictor.predict_paired(&img, side)
-        } else if args.auto_size {
-            predictor.predict_auto_size(&img, resolved.refine_edges).map(|(p, size)| {
-                canvas = Some(size);
-                *canvases.entry(size).or_default() += 1;
-                p
-            })
-        } else if args.fit_area {
-            predictor.predict_fit_area(&img, resolved.refine_edges)
-        } else if resolved.refine_edges {
-            predictor.predict_refined_edges(&img)
-        } else {
-            predictor.predict_with_options(&img, &predict_opts)
-        }
-        .map_err(eng)?;
-        p.timing.preprocess_ms += decode_ms;
-        p.timing.total_ms += decode_ms;
-        let tracks = tracker.as_mut().map(|trk| {
-            let t_trk = Instant::now();
-            let active = step_tracker(trk, &p.detections, cal_gate.as_ref());
-            let trk_ms = t_trk.elapsed().as_secs_f64() * 1e3;
-            p.timing.postprocess_ms += trk_ms;
-            p.timing.total_ms += trk_ms;
-            unique_tracks.extend(active.iter().map(|tr| tr.track_id));
-            active
-        });
-        let ti = p.timing;
-        let parts = [ti.preprocess_ms, ti.inference_ms, ti.postprocess_ms, ti.total_ms];
-        if first.is_none() {
-            first = Some(parts);
-        } else {
-            for (s, v) in sum.iter_mut().zip(parts) {
-                *s += v;
-            }
-        }
-        boxes += tracks.as_ref().map_or(p.detections.len(), Vec::len);
-        let saved = dests
-            .as_ref()
-            .map(|d| save_annotated(img, tracks.as_deref(), &p.detections, &d[i].0, d[i].1))
-            .transpose()?;
-        let (boxes_json, count, summary) = if let Some(active) = &tracks {
-            let summary = active
-                .iter()
-                .take(6)
-                .map(|tr| format!("#{} {} {:.2}", tr.track_id, class_name(&classes, tr.class_id), tr.score))
-                .collect::<Vec<_>>();
-            let arr: Vec<_> = active
-                .iter()
-                .map(|tr| {
-                    json!({
-                        "x1": tr.bbox.x1, "y1": tr.bbox.y1, "x2": tr.bbox.x2, "y2": tr.bbox.y2,
-                        "score": tr.score, "class": tr.class_id, "name": class_name(&classes, tr.class_id),
-                        "track_id": tr.track_id, "age": tr.age, "hits": tr.hits,
+            boxes += tracks.as_ref().map_or(p.detections.len(), Vec::len);
+            let saved = dests
+                .as_ref()
+                .map(|d| save_annotated(img, tracks.as_deref(), &p.detections, &d[i].0, d[i].1))
+                .transpose()?;
+            let (boxes_json, count, summary) = if let Some(active) = &tracks {
+                let summary = active
+                    .iter()
+                    .take(6)
+                    .map(|tr| {
+                        format!("#{} {} {:.2}", tr.track_id, class_name(&classes, tr.class_id), tr.score)
                     })
-                })
-                .collect();
-            (json!(arr), active.len(), summary)
-        } else {
-            let scored = p.scored_boxes(&classes);
-            let summary = scored.iter().take(6).map(|b| format!("{} {:.2}", b.name, b.score)).collect();
-            (json!(scored), p.detections.len(), summary)
-        };
-        let mut rec = json!({
-            "event": "prediction", "file": record_path(path), "image": { "width": p.width, "height": p.height },
-            "boxes": boxes_json, "timing": ti.to_api(), "device": device, "dtype": precision,
-            "saved": saved.as_ref().map(record_path),
-        });
-        if let Some(side) = second {
-            rec["second_imgsz"] = json!(side);
+                    .collect::<Vec<_>>();
+                let arr: Vec<_> = active
+                    .iter()
+                    .map(|tr| {
+                        json!({
+                            "x1": tr.bbox.x1, "y1": tr.bbox.y1, "x2": tr.bbox.x2, "y2": tr.bbox.y2,
+                            "score": tr.score, "class": tr.class_id, "name": class_name(&classes, tr.class_id),
+                            "track_id": tr.track_id, "age": tr.age, "hits": tr.hits,
+                        })
+                    })
+                    .collect();
+                (json!(arr), active.len(), summary)
+            } else {
+                let scored = p.scored_boxes(&classes);
+                let summary = scored.iter().take(6).map(|b| format!("{} {:.2}", b.name, b.score)).collect();
+                (json!(scored), p.detections.len(), summary)
+            };
+            let mut rec = json!({
+                "event": "prediction", "file": record_path(path), "image": { "width": p.width, "height": p.height },
+                "boxes": boxes_json, "timing": ti.to_api(), "device": device, "dtype": precision,
+                "saved": saved.as_ref().map(record_path),
+            });
+            if let Some(side) = second {
+                rec["second_imgsz"] = json!(side);
+            }
+            if let Some(size) = canvas {
+                rec["selected_canvas"] = json!(size);
+            }
+            if tracks.is_some() {
+                rec["frame_index"] = json!(frame_index);
+                frame_index += 1;
+            }
+            out.record(&rec);
+            out.human(image_line(&json::path(path), count, &summary, ti.total_ms));
         }
-        if let Some(size) = canvas {
-            rec["selected_canvas"] = json!(size);
-        }
-        if tracks.is_some() {
-            rec["frame_index"] = json!(frame_index);
-            frame_index += 1;
-        }
-        out.record(&rec);
-        out.human(image_line(&json::path(path), count, &summary, ti.total_ms));
     }
 
     let done = images.len() - failed;
@@ -632,10 +727,16 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
     }
     let mut done_rec = json!({
         "event": "done", "images": done, "failed": failed, "boxes": boxes,
-        "preset": effective.preset, "effective": effective,
+        "preset": effective.preset, "effective": effective, "iou_alpha": resolved.iou_alpha,
         "mean_timing": timing_obj(sum.map(|v| v / n)), "first_timing": first.map(timing_obj),
         "seconds": t_all.elapsed().as_secs_f64(), "saved_to": args.save.as_ref().map(record_path),
     });
+    if args.batch > 1 {
+        done_rec["batch"] = json!(args.batch);
+    }
+    if args.iou_rank_blend > 0.0 {
+        done_rec["iou_rank_blend"] = json!(args.iou_rank_blend);
+    }
     if args.auto_size {
         super::report_auto_size(out, &mut done_rec, &canvases);
     } else if args.fit_area {

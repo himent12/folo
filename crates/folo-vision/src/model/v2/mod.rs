@@ -45,7 +45,7 @@ pub use head::{
     BoxBranchV2, ClsBranchV2, CrossKdFeatures, HeadLevelV2, LazyAlignHead, O2oClsLevel, PeakSuppress,
 };
 pub(crate) use iou::fuse_one_cls_iou;
-pub use iou::{DEFAULT_IOU_FUSION_ALPHA, fuse_cls_iou_scores, iou_quality_loss};
+pub use iou::{DEFAULT_IOU_FUSION_ALPHA, blend_rank_iou_score, fuse_cls_iou_scores, iou_quality_loss};
 pub use mhc::{BirkhoffNeckMix, SINKHORN_STEPS, sinkhorn_knopp_3x3};
 pub use stage2::Stage2V2;
 
@@ -220,7 +220,11 @@ impl HeadOutputV2 {
             fuse_cls_iou_scores(scores, iou_img, nc, iou_alpha);
         }
     }
+}
 
+pub(super) type DecodedWithIou = (DecodedBatch, Vec<f32>, Option<Vec<f32>>);
+
+impl HeadOutputV2 {
     pub(super) fn download_decoded_with_iou(
         head: &HeadOutput,
         iou_raw: &Tensor,
@@ -228,7 +232,7 @@ impl HeadOutputV2 {
         a: usize,
         nc: usize,
         iou_alpha: f32,
-    ) -> Result<Option<(DecodedBatch, Option<Vec<f32>>)>> {
+    ) -> Result<Option<DecodedWithIou>> {
         let dev = head.box_raw.device();
         let Some(ctx) =
             (!dev.is_cpu() && iou_raw.device() == dev).then(|| folo_gpu::context_for(dev)).flatten()
@@ -249,8 +253,10 @@ impl HeadOutputV2 {
         let iou_vals = host.pop().expect("iou_raw").to_vec::<f32>()?;
         let all = host.pop().expect("decoded").to_vec::<f32>()?;
         let mut decoded = HeadOutput::split_decoded(&all, a, nc);
-        Self::fuse_iou_batch(&mut decoded, &iou_vals, a, nc, iou_alpha);
-        Ok(Some((decoded, extra_raw)))
+        if iou_alpha > 0.0 {
+            Self::fuse_iou_batch(&mut decoded, &iou_vals, a, nc, iou_alpha);
+        }
+        Ok(Some((decoded, iou_vals, extra_raw)))
     }
 
     /// Decode every image's `(boxes [A], scores [A, nc])` in input pixels, fusing `iou_raw` with exponent
@@ -266,7 +272,9 @@ impl HeadOutputV2 {
         let Some(iou_raw) = self.iou_raw.as_ref().filter(|_| iou_alpha > 0.0) else {
             return head.decode_images();
         };
-        if let Some((decoded, _)) = Self::download_decoded_with_iou(&head, iou_raw, None, a, nc, iou_alpha)? {
+        if let Some((decoded, _, _)) =
+            Self::download_decoded_with_iou(&head, iou_raw, None, a, nc, iou_alpha)?
+        {
             return Ok(decoded);
         }
         let _g = no_grad();
@@ -281,21 +289,37 @@ impl HeadOutputV2 {
     }
 
     /// Decode and post-process every image into detections, fusing `iou_raw` with exponent `iou_alpha` in
-    /// `0..=1` when `iou_raw` is present and `iou_alpha > 0`. When `iou_raw` is `None` or `iou_alpha == 0.0`,
-    /// delegates straight to [`HeadOutput::detections`] (preserving every fast path).
+    /// `0..=1` when `iou_raw` is present and `iou_alpha > 0`, and forwarding raw `iou_raw` logits into
+    /// post-rescoring calibration when `nms.iou_rank_blend > 0`. When `iou_raw` is `None` or both
+    /// `iou_alpha == 0.0` and `nms.iou_rank_blend == 0.0`, delegates straight to [`HeadOutput::detections`].
     pub fn detections(&self, nms: &NmsConfig, iou_alpha: f32) -> Result<Vec<Vec<Detection>>> {
         Self::check_iou_alpha("HeadOutputV2::detections", iou_alpha)?;
-        let (b, a, nc) = self.check_decode_shapes(iou_alpha > 0.0)?;
+        if !nms.iou_rank_blend.is_finite() || !(0.0..=1.0).contains(&nms.iou_rank_blend) {
+            return Err(Error::Invalid(format!(
+                "HeadOutputV2::detections: iou_rank_blend must be in 0..=1, got {}",
+                nms.iou_rank_blend
+            )));
+        }
+        if nms.iou_rank_blend > 0.0 && iou_alpha > 0.0 {
+            return Err(Error::Invalid(format!(
+                "HeadOutputV2::detections: iou_rank_blend ({}) requires iou_alpha == 0.0, got iou_alpha = {iou_alpha}",
+                nms.iou_rank_blend
+            )));
+        }
+        let want_iou_logits = nms.wants_iou_logits();
+        let need_iou = iou_alpha > 0.0 || want_iou_logits;
+        let (b, a, nc) = self.check_decode_shapes(need_iou)?;
         if a == 0 {
             return Ok(vec![Vec::new(); b]);
         }
         let head = self.clone().into_head_output();
-        let Some(iou_raw) = self.iou_raw.as_ref().filter(|_| iou_alpha > 0.0) else {
+        let Some(iou_raw) = self.iou_raw.as_ref().filter(|_| need_iou) else {
             return head.detections(nms);
         };
         let (mode, dev) = (self.mode, self.box_raw.device());
         let _g = no_grad();
         if !dev.is_cpu()
+            && !want_iou_logits
             && Self::gpu_iou_candidates_apply(mode, nms, iou_alpha)
             && let Some(imgs) = head.candidates_on_device_with_iou(nms, Some(iou_raw), iou_alpha)?
         {
@@ -303,17 +327,32 @@ impl HeadOutputV2 {
         }
         let aux_out = head.dfl_aux_outputs(nms)?;
         let stats_t = aux_out.device_stats_tensor().filter(|s| s.device() == dev);
-        let (aux, decoded) = if let Some((decoded, stats_raw)) =
+        let (aux, decoded, iou_vals) = if let Some((decoded, iou_vals, stats_raw)) =
             Self::download_decoded_with_iou(&head, iou_raw, stats_t, a, nc, iou_alpha)?
         {
-            (aux_out.finish_with_stats(stats_raw)?, decoded)
+            (aux_out.finish_with_stats(stats_raw)?, decoded, want_iou_logits.then_some(iou_vals))
         } else {
-            (aux_out.download()?, self.decode_images(iou_alpha)?)
+            let aux = aux_out.download()?;
+            let mut decoded = head.decode_images()?;
+            let iou_host = if iou_raw.device().is_cpu() {
+                iou_raw.to_dtype(DType::F32)?
+            } else {
+                iou_raw.to_device(Device::Cpu)?.to_dtype(DType::F32)?
+            };
+            let iou_vals = iou_host.to_vec::<f32>()?;
+            if iou_alpha > 0.0 {
+                Self::fuse_iou_batch(&mut decoded, &iou_vals, a, nc, iou_alpha);
+            }
+            (aux, decoded, want_iou_logits.then_some(iou_vals))
         };
         Ok(decoded
             .into_par_iter()
             .enumerate()
-            .map(|(i, (b, s))| postprocess_with_inputs(&b, &s, aux.inputs(i), nc, nms, mode))
+            .map(|(i, (b, s))| {
+                let mut dfl = aux.inputs(i);
+                dfl.iou_logits = iou_vals.as_deref().map(|v| &v[i * a..(i + 1) * a]);
+                postprocess_with_inputs(&b, &s, dfl, nc, nms, mode)
+            })
             .collect())
     }
 }

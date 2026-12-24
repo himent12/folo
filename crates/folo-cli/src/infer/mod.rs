@@ -267,6 +267,22 @@ pub(super) fn check_fusion_iou(v: f32) -> Result<(), CliError> {
     Err(usage_err(format!("--fusion-iou must be in 0..=1, got {v}")))
 }
 
+pub(super) fn check_iou_args(command: &str, iou_alpha: f32, iou_rank_blend: f32) -> Result<(), CliError> {
+    if !bounds::IOU_ALPHA.contains_f64(f64::from(iou_alpha)) {
+        return Err(invalid_config(command, format!("--iou-alpha must be in [0, 1), got {iou_alpha}")));
+    }
+    check_unit(command, "--iou-rank-blend", iou_rank_blend)?;
+    if iou_rank_blend > 0.0 && iou_alpha > 0.0 {
+        return Err(invalid_config(
+            command,
+            format!(
+                "--iou-rank-blend ({iou_rank_blend}) requires --iou-alpha 0.0, got --iou-alpha {iou_alpha}"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Validates `--conf`, `--iou`, `--max-det`, `--imgsz`, and optional `--batch` upfront.
 pub(super) fn check_infer_args(
     command: &str,
@@ -395,6 +411,7 @@ pub(super) fn has_explicit(explicit: &[String], id: &str) -> bool {
 pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
     let eng = |e| engine_error("val", e);
     check_fusion_iou(args.fusion.fusion_iou.unwrap_or(folo_vision::fusion::FUSION_IOU))?;
+    check_iou_args("val", args.iou_alpha, args.iou_rank_blend)?;
     check_infer_args(
         "val",
         args.conf,
@@ -453,6 +470,8 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         fusion: args.fusion.fusion.map(Into::into),
         fusion_iou: args.fusion.fusion_iou,
         score: args.score.map(Into::into),
+        iou_alpha: has_explicit(&args.explicit, "iou_alpha").then_some(args.iou_alpha),
+        iou_rank_blend: has_explicit(&args.explicit, "iou_rank_blend").then_some(args.iou_rank_blend),
         refine_edges: refine_edges_ov,
         multi_view,
         ..PresetOverrides::default()
@@ -614,8 +633,11 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         "best_f1_conf": m.best_f1_conf, "thresholds": thresholds::thresholds_json(cal, names),
         "per_class": per_class, "device": device, "dtype": precision, "head": head,
         "preset": effective.preset, "fusion": cfg.nms.fusion.as_str(), "score": cfg.nms.score.as_str(),
-        "effective": effective, "seconds": r.seconds, "coco": coco,
+        "iou_alpha": cfg.iou_alpha, "effective": effective, "seconds": r.seconds, "coco": coco,
     });
+    if cfg.nms.iou_rank_blend > 0.0 {
+        record["iou_rank_blend"] = json!(cfg.nms.iou_rank_blend);
+    }
     if let Some(counts) = canvases {
         record["imgsz"] = serde_json::Value::Null;
         report_auto_size(out, &mut record, &counts);

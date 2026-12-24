@@ -434,12 +434,28 @@ fn describe_and_help_expose_validated_numeric_bounds() {
     let e = cmd_err(&[], "predict --model absent.folo x.png --conf 1.1", 2, "invalid_config");
     assert!(vs(&e["hint"]).contains("folo describe predict --json"));
     let (unit, ge1) = (json!({"minimum": 0.0, "maximum": 1.0}), json!({"minimum": 1}));
+    let iou_alpha = json!({"minimum": 0.0, "exclusive_maximum": 1.0});
     let img_cap = json!({"minimum": 32, "maximum": 8192, "multiple_of": 32});
     let img_min = json!({"minimum": 32, "multiple_of": 32});
-    let p_chk =
-        vec![("conf", &unit), ("iou", &unit), ("fusion_iou", &unit), ("max_det", &ge1), ("imgsz", &img_cap)];
-    let v_chk =
-        vec![("conf", &unit), ("iou", &unit), ("max_det", &ge1), ("batch", &ge1), ("imgsz", &img_min)];
+    let p_chk = vec![
+        ("conf", &unit),
+        ("iou", &unit),
+        ("fusion_iou", &unit),
+        ("iou_alpha", &iou_alpha),
+        ("iou_rank_blend", &unit),
+        ("batch", &ge1),
+        ("max_det", &ge1),
+        ("imgsz", &img_cap),
+    ];
+    let v_chk = vec![
+        ("conf", &unit),
+        ("iou", &unit),
+        ("iou_alpha", &iou_alpha),
+        ("iou_rank_blend", &unit),
+        ("max_det", &ge1),
+        ("batch", &ge1),
+        ("imgsz", &img_min),
+    ];
     let e_chk = vec![("imgsz", &img_cap), ("batch", &ge1), ("max_det", &ge1)];
     for (cmd, checks, snippets) in [
         ("predict", p_chk, &["[0..=1]", "[>= 1]", "[32..=8192, multiple of 32]"][..]),
@@ -452,5 +468,32 @@ fn describe_and_help_expose_validated_numeric_bounds() {
         }
         let (code, stdout, _) = folo(&[cmd, "--help"]);
         assert!(code == 0 && snippets.iter().all(|sn| stdout.contains(sn)), "{cmd} --help:\n{stdout}");
+    }
+}
+
+#[test]
+fn iou_alpha_iou_rank_blend_and_predict_batch_reject_invalid_values() {
+    for (flags, needle) in [
+        ("val --model none.folo --data none --iou-alpha=-0.1", "--iou-alpha"),
+        ("val --model none.folo --data none --iou-alpha 1.0", "--iou-alpha"),
+        ("val --model none.folo --data none --iou-alpha 1.5", "--iou-alpha"),
+        ("val --model none.folo --data none --iou-alpha NaN", "--iou-alpha"),
+        ("val --model none.folo --data none --iou-rank-blend=-0.1", "--iou-rank-blend"),
+        ("val --model none.folo --data none --iou-rank-blend 1.5", "--iou-rank-blend"),
+        ("val --model none.folo --data none --iou-rank-blend NaN", "--iou-rank-blend"),
+        ("val --model none.folo --data none --iou-rank-blend 0.25", "--iou-alpha 0.0"),
+        ("val --model none.folo --data none --iou-alpha 0.25 --iou-rank-blend 0.25", "--iou-alpha 0.0"),
+        ("predict --model none.folo a.jpg --iou-alpha=-0.1", "--iou-alpha"),
+        ("predict --model none.folo a.jpg --iou-alpha 1.0", "--iou-alpha"),
+        ("predict --model none.folo a.jpg --iou-alpha NaN", "--iou-alpha"),
+        ("predict --model none.folo a.jpg --iou-rank-blend=-0.1", "--iou-rank-blend"),
+        ("predict --model none.folo a.jpg --iou-rank-blend 1.5", "--iou-rank-blend"),
+        ("predict --model none.folo a.jpg --iou-rank-blend 0.25", "--iou-alpha 0.0"),
+        ("predict --model none.folo a.jpg --iou-alpha 0.25 --iou-rank-blend 0.25", "--iou-alpha 0.0"),
+        ("predict --model none.folo a.jpg --batch 0", "--batch"),
+        ("predict --model none.folo a.jpg --auto-size --batch 2", "--auto-size"),
+    ] {
+        let e = cmd_err(&[], flags, 2, "invalid_config");
+        assert!(vs(&e["message"]).contains(needle), "{flags}: {e}");
     }
 }

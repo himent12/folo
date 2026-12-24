@@ -116,6 +116,7 @@ impl ImageCandidates {
             bin_precision: self.bin_precisions.as_deref(),
             entropy: self.entropies.as_deref(),
             strides: self.strides.as_deref(),
+            iou_logits: None,
         };
         finish_candidates(mode, &self.cands, dfl, nms)
     }

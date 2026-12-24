@@ -243,6 +243,8 @@ pub struct PresetOverrides {
     pub nms_kind: Option<NmsKind>,
     /// Explicit FOLO v2 localization-quality fusion exponent override.
     pub iou_alpha: Option<f32>,
+    /// Explicit post-rank IoU logit calibration blend weight override (`0..=1`; requires `iou_alpha == 0.0`).
+    pub iou_rank_blend: Option<f32>,
     /// Explicit RGB edge refinement override.
     pub refine_edges: Option<bool>,
     /// Multi-view inference context (`SinglePass` by default).
@@ -282,6 +284,8 @@ pub struct ResolvedInference {
     pub nms_kind: NmsKind,
     /// Effective FOLO v2 localization-quality fusion exponent.
     pub iou_alpha: f32,
+    /// Effective post-rank IoU logit calibration blend weight (`0..=1`).
+    pub iou_rank_blend: f32,
     /// Whether single-pass RGB edge refinement runs.
     pub refine_edges: bool,
     /// Explicit override names applied on top of preset/task defaults.
@@ -317,6 +321,7 @@ impl ResolvedInference {
             score: self.score,
             nms_kind: self.nms_kind,
             iou_alpha: self.iou_alpha,
+            iou_rank_blend: self.iou_rank_blend,
         }
     }
 
@@ -331,6 +336,7 @@ impl ResolvedInference {
             fusion_iou: self.fusion_iou,
             score: self.score,
             nms_kind: self.nms_kind,
+            iou_rank_blend: self.iou_rank_blend,
             ..NmsConfig::default()
         }
     }
@@ -392,6 +398,7 @@ impl ResolvedInference {
             && self.score == other.score
             && self.nms_kind == other.nms_kind
             && self.iou_alpha.to_bits() == other.iou_alpha.to_bits()
+            && self.iou_rank_blend.to_bits() == other.iou_rank_blend.to_bits()
             && self.refine_edges == other.refine_edges
     }
 }
@@ -572,6 +579,12 @@ pub fn resolve_inference(
     } else {
         DEFAULT_IOU_FUSION_ALPHA
     };
+    let iou_rank_blend = if let Some(v) = ov.iou_rank_blend {
+        overrides.push("iou_rank_blend".into());
+        v
+    } else {
+        0.0
+    };
 
     if let Some(v) = ov.fusion {
         overrides.push("fusion".into());
@@ -662,7 +675,19 @@ pub fn resolve_inference(
         ));
     }
 
-    validate_resolved(task, imgsz, conf, iou, fusion_iou, iou_alpha, max_det, nms_kind, score, fusion)?;
+    validate_resolved(
+        task,
+        imgsz,
+        conf,
+        iou,
+        fusion_iou,
+        iou_alpha,
+        iou_rank_blend,
+        max_det,
+        nms_kind,
+        score,
+        fusion,
+    )?;
 
     Ok(ResolvedInference {
         preset,
@@ -680,6 +705,7 @@ pub fn resolve_inference(
         score,
         nms_kind,
         iou_alpha,
+        iou_rank_blend,
         refine_edges,
         overrides,
         notes,
@@ -694,6 +720,7 @@ fn validate_resolved(
     iou: f32,
     fusion_iou: f32,
     iou_alpha: f32,
+    iou_rank_blend: f32,
     max_det: usize,
     nms_kind: NmsKind,
     score: ScoreRule,
@@ -720,6 +747,14 @@ fn validate_resolved(
     }
     if !iou_alpha.is_finite() || !(0.0..1.0).contains(&iou_alpha) {
         return Err(Error::Config(format!("iou_alpha must be in [0, 1), got {iou_alpha}")));
+    }
+    if !unit(iou_rank_blend) {
+        return Err(Error::Config(format!("iou_rank_blend must be in 0..=1, got {iou_rank_blend}")));
+    }
+    if iou_rank_blend > 0.0 && iou_alpha > 0.0 {
+        return Err(Error::Config(format!(
+            "iou_rank_blend ({iou_rank_blend}) requires iou_alpha == 0.0, got iou_alpha = {iou_alpha}"
+        )));
     }
     if max_det == 0 {
         return Err(Error::Config("max_det must be at least 1".into()));

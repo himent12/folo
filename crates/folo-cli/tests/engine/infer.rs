@@ -339,3 +339,62 @@ fn predict_sahi_tile_and_tta_validation_and_execution() {
     let l2 = run_ok(&a, "");
     assert_eq!((&l2[0]["event"], &l2.last().unwrap()["event"]), (&json!("prediction"), &json!("done")));
 }
+
+#[test]
+fn val_and_predict_propagate_iou_alpha_iou_rank_blend_and_batch() {
+    use folo_core::{Tensor, no_grad};
+    use folo_vision::model::v2::{FoloV2Config, FoloV2Model};
+
+    let tiny = tiny_run();
+    let dir = TestDir::new("cli-iou-alpha-batch");
+    let mut v2_cfg = FoloV2Config::new("n", 2).unwrap();
+    v2_cfg.iou_head = true;
+    let mut model = FoloV2Model::new(v2_cfg).unwrap();
+    model.set_imgsz(64);
+    {
+        let _g = no_grad();
+        for lv in &model.head.levels {
+            if let Some(iou_out) = &lv.box_branch.iou_out
+                && let Some(bias) = &iou_out.bias
+            {
+                bias.copy_from(&Tensor::from_vec(vec![4.0f32], [1]).unwrap()).unwrap();
+            }
+        }
+    }
+    let weights = dir.join("folo2-iou.folo");
+    model.save(&weights).unwrap();
+
+    // 1. `folo val` propagates `--iou-alpha` and `--iou-rank-blend`.
+    let v0 = run_ok(
+        &["val", "--device", "cpu", "--model", s(&weights), "--data", s(&tiny.data)],
+        "--conf 0.001 --fusion sebf --score dfl-rank --iou-alpha 0.0 --iou-rank-blend 0.25",
+    );
+    assert_eq!(v0[0]["iou_alpha"], json!(0.0));
+    assert_eq!(v0[0]["iou_rank_blend"], json!(0.25));
+
+    // 2. `folo predict` propagates `--iou-alpha` and `--batch` (batch 2 matches batch 1 in order & boxes).
+    let src_dir = tiny.data.join("images/val");
+    let p_a0_b1 = run_ok(
+        &["predict", "--device", "cpu", "--model", s(&weights), s(&src_dir)],
+        "--conf 0.0 --max-det 10 --iou-alpha 0.0 --batch 1",
+    );
+    let p_a0_b2 = run_ok(
+        &["predict", "--device", "cpu", "--model", s(&weights), s(&src_dir)],
+        "--conf 0.0 --max-det 10 --iou-alpha 0.0 --batch 2",
+    );
+    let p_a5_b2 = run_ok(
+        &["predict", "--device", "cpu", "--model", s(&weights), s(&src_dir)],
+        "--conf 0.0 --max-det 10 --iou-alpha 0.5 --batch 2",
+    );
+    assert_eq!(p_a0_b1.len(), p_a0_b2.len());
+    assert_eq!(p_a0_b2.last().unwrap()["batch"], json!(2));
+    assert_eq!(p_a0_b2.last().unwrap()["iou_alpha"], json!(0.0));
+    assert_eq!(p_a5_b2.last().unwrap()["iou_alpha"], json!(0.5));
+    for (r1, r2) in p_a0_b1[..p_a0_b1.len() - 1].iter().zip(&p_a0_b2[..p_a0_b2.len() - 1]) {
+        assert_eq!(r1["file"], r2["file"]);
+        assert_eq!(r1["boxes"], r2["boxes"]);
+    }
+    let s0 = p_a0_b2[0]["boxes"][0]["score"].as_f64().unwrap();
+    let s5 = p_a5_b2[0]["boxes"][0]["score"].as_f64().unwrap();
+    assert!(s0 < s5, "expected positive iou bias to raise score at alpha=0.5: a0={s0} a0.5={s5}");
+}

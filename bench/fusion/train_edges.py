@@ -121,7 +121,56 @@ def loss(p, data, center, gain, measure=False):
     return [x.T @ v, v.sum(0), linked.T @ u, u.sum(0), h.T @ grad, grad.sum(0)]
 
 
-def fit(source, outname, steps, seed, batch, H, D, lr):
+def filter_boxes(d, max_area_frac=None, max_box_side=None, imgsz=640.0):
+    """Filter whole 4-side box groups by normalized area fraction and/or max side length in canvas px."""
+    if max_area_frac is None and max_box_side is None:
+        return d
+    if d.shape[0] % 4 != 0:
+        raise ValueError(f"Expected row count divisible by 4, got {d.shape[0]}")
+    # Feature columns 4 and 5 (columns 12 and 13 overall) store ln(width) and ln(span).
+    side0 = d[::4]
+    box_w = np.exp(side0[:, 8 + 4].astype("f8"))
+    box_h = np.exp(side0[:, 8 + 5].astype("f8"))
+    keep = np.ones(len(side0), dtype=bool)
+    if max_area_frac is not None:
+        if not (0.0 < max_area_frac <= 1.0):
+            raise ValueError(f"--max-area-frac must be in (0, 1], got {max_area_frac}")
+        if imgsz <= 0.0:
+            raise ValueError(f"--imgsz must be > 0, got {imgsz}")
+        keep &= (box_w * box_h) / float(imgsz * imgsz) <= max_area_frac
+    if max_box_side is not None:
+        if max_box_side <= 0.0:
+            raise ValueError(f"--max-box-side must be > 0, got {max_box_side}")
+        keep &= np.maximum(box_w, box_h) <= max_box_side
+    if not keep.any():
+        raise ValueError("All edge training boxes were filtered out by box-size guards")
+    kept = int(keep.sum())
+    if kept < len(side0):
+        print(f"Box-size guard kept {kept:,}/{len(side0):,} boxes ({100.0 * kept / len(side0):.1f}%)", flush=True)
+    return np.ascontiguousarray(d.reshape(-1, 4, d.shape[1])[keep].reshape(-1, d.shape[1]))
+
+
+def fit(
+    source,
+    outname,
+    steps,
+    seed,
+    batch,
+    H,
+    D,
+    lr,
+    *,
+    stop_step=3600,
+    max_area_frac=None,
+    max_box_side=None,
+    imgsz=640.0,
+):
+    if steps < 1:
+        raise ValueError(f"--steps must be >= 1, got {steps}")
+    if stop_step < 1:
+        raise ValueError(f"--stop-step must be >= 1, got {stop_step}")
+    if batch < 4 or batch % 4 != 0:
+        raise ValueError(f"--batch must be a multiple of 4 >= 4, got {batch}")
     start = time.monotonic()
     d = load(source)
     assert (
@@ -129,6 +178,7 @@ def fit(source, outname, steps, seed, batch, H, D, lr):
         and (d[:, 5] >= 0.45).all()
         and np.all(d[:, 4].reshape(-1, 4) == np.arange(4)[None, :])
     )
+    d = filter_boxes(d, max_area_frac=max_area_frac, max_box_side=max_box_side, imgsz=imgsz)
     sample = d[::5, 8:].astype("d")
     center = xp.asarray(sample.mean(0).astype("f"))
     gain = xp.asarray((1 / np.maximum(0.025, sample.std(0))).astype("f"))
@@ -153,7 +203,7 @@ def fit(source, outname, steps, seed, batch, H, D, lr):
     def save(path):
         np.savez(path, *map(host, p), center=host(center), gain=host(gain))
 
-    for t in range(1, 3601):
+    for t in range(1, min(stop_step, steps) + 1):
         ind = (
             xp.asarray(rng.integers(len(data) // 4, size=(batch // 4, 1), dtype="i")) * 4
             + xp.arange(4)[None, :]
@@ -239,6 +289,23 @@ def main():
     s.add_argument("coco", type=Path)
     f = cmd.add_parser("fit")
     f.add_argument("--cpu", action="store_true")
+    f.add_argument(
+        "--max-area-frac",
+        type=float,
+        default=None,
+        help="drop training boxes whose canvas area exceeds this fraction of imgsz^2 in (0, 1]",
+    )
+    f.add_argument(
+        "--max-box-side",
+        type=float,
+        default=None,
+        help="drop training boxes whose max(width, height) in canvas pixels exceeds this limit",
+    )
+    f.add_argument("--imgsz", type=float, default=640.0, help="canvas side in pixels for --max-area-frac (default: 640)")
+    f.add_argument("--steps", type=int, default=5500, help="LR schedule horizon in steps (default: 5500)")
+    f.add_argument("--stop-step", type=int, default=3600, help="stop training after this many steps (default: 3600)")
+    f.add_argument("--batch", type=int, default=1536, help="mini-batch row count, multiple of 4 (default: 1536)")
+    f.add_argument("--seed", type=int, default=2316, help="RNG seed (default: 2316)")
     e = cmd.add_parser("export")
     for c in (s, f, e):
         c.add_argument("directory", type=Path)
@@ -251,8 +318,21 @@ def main():
     if a.action == "fit":
         if not a.cpu:
             import cupy as xp
-        # Use the frozen step 3,600 weights on the original 5,500-step schedule.
-        fit(root / "edges.f32", root / "edge.npz", 5500, 2316, 1536, 48, 24, 0.0025)
+        # Use the frozen step 3,600 weights on the original 5,500-step schedule by default.
+        fit(
+            root / "edges.f32",
+            root / "edge.npz",
+            a.steps,
+            a.seed,
+            a.batch,
+            48,
+            24,
+            0.0025,
+            stop_step=a.stop_step,
+            max_area_frac=a.max_area_frac,
+            max_box_side=a.max_box_side,
+            imgsz=a.imgsz,
+        )
     emit(root / "edge.npz", root / "weights.rs")
 
 
