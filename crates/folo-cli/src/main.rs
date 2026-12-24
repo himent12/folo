@@ -66,6 +66,8 @@ fn parse() -> Result<Cli, clap::Error> {
     let mut cli = Cli::from_arg_matches(&matches)?;
     match (&mut cli.command, matches.subcommand()) {
         (Command::Train(t), Some(("train", m))) => t.explicit = explicit_args(m),
+        (Command::Val(v), Some(("val", m))) => v.explicit = explicit_args(m),
+        (Command::Predict(p), Some(("predict", m))) => p.explicit = explicit_args(m),
         (Command::World(cli::WorldArgs { command: cli::WorldCommand::Train(t) }), Some(("world", wm))) => {
             if let Some(("train", m)) = wm.subcommand() {
                 t.explicit = explicit_args(m);
@@ -238,6 +240,7 @@ fn run(cli: Cli, out: Out) -> Result<(), CliError> {
         Command::Stop(args) => train::request_stop(&args.run_dir, out),
         Command::Val(args) => infer::val(args, out),
         Command::Predict(args) => infer::predict(args, out),
+        Command::Profile(args) => infer::profile(args, out),
         Command::Export(args) => infer::export(args, out),
         Command::Quantize(args) => quantize::quantize(args, out),
         Command::Bench(cmd) => bench::run(cmd, out),
@@ -434,8 +437,8 @@ mod tests {
         let names: Vec<&str> =
             d["commands"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap()).collect();
         for want in [
-            "serve", "describe", "doctor", "train", "stop", "val", "predict", "export", "quantize", "bench",
-            "dataset", "world", "omni", "rl", "mcp",
+            "serve", "describe", "doctor", "train", "stop", "val", "predict", "profile", "export",
+            "quantize", "bench", "dataset", "world", "omni", "rl", "mcp",
         ] {
             assert!(names.contains(&want), "{want} missing from {names:?}");
         }

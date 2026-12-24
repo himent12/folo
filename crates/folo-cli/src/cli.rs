@@ -72,6 +72,8 @@ pub enum Command {
     Val(ValArgs),
     /// Run inference on images or folders.
     Predict(PredictArgs),
+    /// Profile `fast`, `balanced`, and `accurate` presets on this device and checkpoint to recommend the best preset for a latency budget.
+    Profile(ProfileArgs),
     /// Export weights to another format.
     Export(ExportArgs),
     /// Calibrate int8 inference on sample images and write the weights with the calibration (docs/MODEL.md §9.6).

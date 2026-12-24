@@ -25,6 +25,32 @@ fn check_onnx_imgsz(imgsz: u32) -> Result<(), CliError> {
     Err(usage_err(format!("--imgsz {imgsz} must be a multiple of 32 in 32..={}", bounds::INFER_IMGSZ_MAX)))
 }
 
+fn write_folo_export_with(
+    file: &ModelFile,
+    format: ExportFormatArg,
+    dtype: FloatDType,
+    output: &mut OutputFile,
+    propagate: impl FnOnce(&ModelFile, &mut folo_nn::io::Metadata),
+) -> Result<(), CliError> {
+    let nn = |e| nn_error("export", e);
+    let meta = file.metadata();
+    let fused = format != ExportFormatArg::Weights;
+    let mut out_meta = meta.clone();
+    propagate(file, &mut out_meta);
+    if fused && meta.config.is_v2() {
+        let (mut model, _) = FoloV2Model::from_file(file, Purpose::Inference).map_err(nn)?;
+        model.fuse().map_err(nn)?;
+        out_meta.fused = true;
+        output.write_with(|w| folo_nn::io::write_export(w, &out_meta, model.state(), dtype).map_err(nn))
+    } else if fused {
+        let tensors = file.inference_tensors().map_err(nn)?;
+        output.write_with(|w| folo_nn::io::write_export(w, &out_meta, tensors, dtype).map_err(nn))
+    } else {
+        let (model, _) = Detector::from_file(file, Purpose::Inference).map_err(nn)?;
+        output.write_with(|w| folo_nn::io::write_weights(w, &out_meta, &model).map_err(nn))
+    }
+}
+
 pub fn export(mut args: ExportArgs, out: Out) -> Result<(), CliError> {
     let (eng, nn) = (|e| engine_error("export", e), |e| nn_error("export", e));
     let onnx = args.format == ExportFormatArg::Onnx;
@@ -165,18 +191,7 @@ pub fn export(mut args: ExportArgs, out: Out) -> Result<(), CliError> {
         return Ok(());
     }
     let fused = args.format != ExportFormatArg::Weights;
-    if fused && meta.config.is_v2() {
-        let (mut model, _) = FoloV2Model::from_file(&file, Purpose::Inference).map_err(nn)?;
-        model.fuse().map_err(nn)?;
-        let mut out_meta = meta.clone();
-        out_meta.fused = true;
-        output.write_with(|w| folo_nn::io::write_export(w, &out_meta, model.state(), dtype).map_err(nn))?;
-    } else if fused {
-        output.write_with(|w| file.export_to(w, dtype).map_err(nn))?;
-    } else {
-        let (model, _) = Detector::from_file(&file, Purpose::Inference).map_err(nn)?;
-        output.write_with(|w| folo_nn::io::write_weights(w, meta, &model).map_err(nn))?;
-    }
+    write_folo_export_with(&file, args.format, dtype, &mut output, folo_vision::preset::propagate_coco_fit)?;
     let out_path = output.publish()?;
     let bytes = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
     out.record(&json!({
@@ -192,4 +207,77 @@ pub fn export(mut args: ExportArgs, out: Out) -> Result<(), CliError> {
         bytes as f64 / 1e6
     ));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use folo_nn::Module;
+    use folo_nn::io::Metadata;
+    use folo_test_support::TestDir;
+    use folo_vision::model::v2::FoloV2Config;
+    use folo_vision::model::{FoloModel, ModelConfig};
+    use folo_vision::preset::{COCO_CLASSES, COCO_FIT_META_KEY, metadata_coco_fit};
+
+    use super::*;
+
+    fn save_unfused_keyless(path: &std::path::Path, v2: bool) {
+        let classes: Vec<String> = COCO_CLASSES.iter().map(|s| (*s).to_string()).collect();
+        let mut rng = folo_core::rng::Rng::seed(11);
+        if v2 {
+            let mut m = FoloV2Model::with_rng(FoloV2Config::new("n", 80).unwrap(), &mut rng).unwrap();
+            m.set_classes(classes).unwrap();
+            m.set_imgsz(64);
+            m.eval();
+            m.save(path).unwrap();
+        } else {
+            let mut m = FoloModel::with_rng(ModelConfig::new("n", 80).unwrap(), &mut rng).unwrap();
+            m.set_classes(classes).unwrap();
+            m.set_imgsz(64);
+            m.eval();
+            m.save(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn folo_export_wires_coco_fit_propagation_for_keyless_v1_and_v2_across_formats() {
+        let dir = TestDir::new("cli-export-coco-fit");
+        let stamp_true = |_file: &ModelFile, meta: &mut Metadata| {
+            meta.extra.insert(COCO_FIT_META_KEY.into(), "true".into());
+        };
+        for (tag, v2) in [("v1", false), ("v2", true)] {
+            let src = dir.join(format!("{tag}-src.folo"));
+            save_unfused_keyless(&src, v2);
+            let file = ModelFile::open(&src).unwrap();
+            assert_eq!(metadata_coco_fit(file.metadata()), None);
+
+            for (fmt, dtype, ext_tag) in [
+                (ExportFormatArg::FoloF16, FloatDType::F16, "f16"),
+                (ExportFormatArg::Folo, FloatDType::F32, "fused"),
+                (ExportFormatArg::Weights, FloatDType::F32, "weights"),
+            ] {
+                let stamped_dst = dir.join(format!("{tag}-{ext_tag}-stamped.folo"));
+                let mut out_stamped =
+                    OutputFile::new("export", &src, Some(stamped_dst.clone()), "", "folo").unwrap();
+                write_folo_export_with(&file, fmt, dtype, &mut out_stamped, stamp_true).unwrap();
+                out_stamped.publish().unwrap();
+                let reopened = ModelFile::open(&stamped_dst).unwrap();
+                assert_eq!(metadata_coco_fit(reopened.metadata()), Some(true), "{tag} {ext_tag} stamped");
+
+                let unmarked_dst = dir.join(format!("{tag}-{ext_tag}-unmarked.folo"));
+                let mut out_unmarked =
+                    OutputFile::new("export", &src, Some(unmarked_dst.clone()), "", "folo").unwrap();
+                write_folo_export_with(
+                    &file,
+                    fmt,
+                    dtype,
+                    &mut out_unmarked,
+                    folo_vision::preset::propagate_coco_fit,
+                )
+                .unwrap();
+                out_unmarked.publish().unwrap();
+                let reopened_unmarked = ModelFile::open(&unmarked_dst).unwrap();
+                assert_eq!(metadata_coco_fit(reopened_unmarked.metadata()), None, "{tag} {ext_tag} unmarked");
+            }
+        }
+    }
 }

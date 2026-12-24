@@ -9,6 +9,9 @@ use folo_api::json;
 use folo_data::ImageFormat;
 use folo_vision::fusion::ScoreRule;
 use folo_vision::model::HeadMode;
+use folo_vision::preset::{
+    FAST_IOU, MultiViewMode, PresetOverrides, ProfileConfig, profile_predictor, resolve_inference,
+};
 use folo_vision::tta::DEFAULT_TTA_SCALES;
 use folo_vision::{
     ByteTracker, Detection, PredictConfig, PredictOptions, Predictor, TileConfig, TileMergeMetric,
@@ -22,9 +25,10 @@ use crate::draw::{annotate, annotate_tracked};
 use crate::engine::engine_error;
 use crate::output::{CliError, Out, record_path};
 
+use super::profile::{check_budget_ms, print_effective_human, print_profile_human};
 use super::{
-    check_fusion_iou, check_infer_args, check_pos, check_unit, class_name, ensure_parent, invalid_config,
-    open_model, precision_of, write_atomic,
+    check_fusion_iou, check_infer_args, check_pos, check_unit, class_name, ensure_parent, has_explicit,
+    invalid_config, open_model, precision_of, write_atomic,
 };
 
 fn check_save_dir(save: Option<&Path>) -> Result<(), CliError> {
@@ -339,8 +343,19 @@ fn save_annotated(
 
 pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
     let eng = |e| engine_error("predict", e);
-    check_fusion_iou(args.fusion.fusion_iou)?;
-    check_infer_args("predict", args.conf, args.iou, args.max_det, args.imgsz, bounds::INFER_IMGSZ, None)?;
+    check_fusion_iou(args.fusion.fusion_iou.unwrap_or(folo_vision::fusion::FUSION_IOU))?;
+    check_infer_args(
+        "predict",
+        args.conf,
+        args.iou.unwrap_or(FAST_IOU),
+        args.max_det,
+        args.imgsz,
+        bounds::INFER_IMGSZ,
+        None,
+    )?;
+    if let Some(budget_ms) = args.budget_ms {
+        check_budget_ms("predict", budget_ms)?;
+    }
     super::check_paired_size("predict", args.imgsz, args.paired_imgsz)?;
     let pyramid =
         super::pyramid_sizes("predict", &args.pyramid_sizes, args.adaptive_pyramid, args.adaptive_pair)?;
@@ -364,36 +379,89 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
         shape.push_str(&format!(" pyramid {sides:?}"));
     }
     let model = open_model("predict", &args.model, &args.runtime, &shape)?;
-    if let Some((path, c)) = &cal {
-        super::thresholds::check_thresholds_for_model(path, c, model.classes().len())?;
+    if let Some((path, loaded)) = &cal {
+        super::thresholds::check_thresholds_for_model(path, &loaded.calibration, model.classes().len())?;
     }
-    let imgsz = if args.auto_size {
-        model.max_auto_size().map_err(eng)?
-    } else {
-        pyramid.map(|s| s[0]).or(args.imgsz).unwrap_or(model.imgsz())
-    };
-    predict_opts.validate(imgsz).map_err(eng)?;
+    let replaced_imgsz =
+        if args.auto_size { Some(model.max_auto_size().map_err(eng)?) } else { pyramid.map(|s| s[0]) };
+    let pre_imgsz = replaced_imgsz.or(args.imgsz).unwrap_or(model.imgsz());
+    predict_opts.validate(pre_imgsz).map_err(eng)?;
     let images = collect_images(&args.sources)?;
-    let score_rule: ScoreRule = args.score.into();
-    let head_mode = args.head.map(Into::into).unwrap_or_else(|| model.head_mode());
-    let cfg = PredictConfig {
-        imgsz,
-        conf: args.conf,
-        iou: args.iou,
-        max_det: args.max_det as usize,
-        rect: true,
-        head: args.head.map(Into::into),
-        fusion: args.fusion.fusion.into(),
-        fusion_iou: args.fusion.fusion_iou,
-        score: score_rule,
-        ..PredictConfig::default()
+    let multi_view = if pyramid.is_some() {
+        MultiViewMode::Pyramid
+    } else if args.paired_imgsz.is_some() {
+        MultiViewMode::Paired
+    } else if args.tile.is_some() {
+        MultiViewMode::Tile
+    } else if args.tta {
+        MultiViewMode::Tta
+    } else {
+        MultiViewMode::SinglePass
     };
-    let mut predictor = Predictor::from_detector(model, cfg).map_err(eng)?;
-    if let Some((_, c)) = &cal {
-        predictor = predictor.with_calibrated_thresholds(c).map_err(eng)?;
+    let refine_edges_ov = if args.refine_edges {
+        Some(true)
+    } else if args.no_refine_edges {
+        Some(false)
+    } else {
+        None
+    };
+    let ov = PresetOverrides {
+        imgsz: args.imgsz,
+        rect: args.square.then_some(false),
+        conf: has_explicit(&args.explicit, "conf").then_some(args.conf),
+        iou: args.iou,
+        max_det: has_explicit(&args.explicit, "max_det").then_some(args.max_det as usize),
+        head: args.head.map(Into::into),
+        fusion: args.fusion.fusion.map(Into::into),
+        fusion_iou: args.fusion.fusion_iou,
+        score: args.score.map(Into::into),
+        refine_edges: refine_edges_ov,
+        multi_view,
+        ..PresetOverrides::default()
+    };
+    let mut checkpoint = model.checkpoint_profile();
+    if let Some(sz) = replaced_imgsz {
+        checkpoint.imgsz = sz;
     }
-    let cal_gate =
-        cal.as_ref().filter(|(_, c)| !c.is_empty()).map(|(_, c)| (c.global.best_conf, c.per_class_map()));
+    let (resolved, mut predictor) = if let Some(budget_ms) = args.budget_ms {
+        let base_imgsz = args.imgsz.unwrap_or(checkpoint.imgsz);
+        let mut predictor =
+            Predictor::from_detector(model, PredictConfig { imgsz: base_imgsz, ..PredictConfig::default() })
+                .map_err(eng)?;
+        let probe = images.iter().find_map(|(p, _)| folo_data::read_image(p).ok());
+        let pcfg = ProfileConfig {
+            budget_ms: Some(budget_ms),
+            override_preset: has_explicit(&args.explicit, "preset").then_some(args.preset.into()),
+            task: folo_api::InferenceTask::Predict,
+            overrides: ov.clone(),
+            ..ProfileConfig::default()
+        };
+        let report = profile_predictor(&mut predictor, probe.as_ref().map(std::slice::from_ref), &pcfg)
+            .map_err(eng)?;
+        out.record(&json!({ "event": "profile", "profile": &report }));
+        print_profile_human(out, &report);
+        let resolved =
+            resolve_inference(&checkpoint, Some(report.selected), folo_api::InferenceTask::Predict, &ov)
+                .map_err(eng)?;
+        predictor.apply_resolved(&resolved).map_err(eng)?;
+        (resolved, predictor)
+    } else {
+        let resolved =
+            resolve_inference(&checkpoint, Some(args.preset.into()), folo_api::InferenceTask::Predict, &ov)
+                .map_err(eng)?;
+        let predictor = Predictor::from_resolved(model, &resolved).map_err(eng)?;
+        (resolved, predictor)
+    };
+    let imgsz = predictor.config().imgsz;
+    predict_opts.validate(imgsz).map_err(eng)?;
+    let (score_rule, head_mode) = (resolved.score, resolved.head);
+    if let Some((_, loaded)) = &cal {
+        predictor = predictor.with_calibrated_thresholds(&loaded.calibration).map_err(eng)?;
+    }
+    let cal_gate = cal
+        .as_ref()
+        .filter(|(_, l)| !l.calibration.is_empty())
+        .map(|(_, l)| (l.calibration.global.best_conf, l.calibration.per_class_map()));
     if let Some(tc) = &track_cfg {
         let floor = |c| track_det_conf(c, tc.low_thresh, score_rule, head_mode);
         let mut pcfg = predictor.config().clone();
@@ -451,14 +519,14 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
         } else if let Some(side) = args.paired_imgsz {
             predictor.predict_paired(&img, side)
         } else if args.auto_size {
-            predictor.predict_auto_size(&img, args.refine_edges).map(|(p, size)| {
+            predictor.predict_auto_size(&img, resolved.refine_edges).map(|(p, size)| {
                 canvas = Some(size);
                 *canvases.entry(size).or_default() += 1;
                 p
             })
         } else if args.fit_area {
-            predictor.predict_fit_area(&img, args.refine_edges)
-        } else if args.refine_edges {
+            predictor.predict_fit_area(&img, resolved.refine_edges)
+        } else if resolved.refine_edges {
             predictor.predict_refined_edges(&img)
         } else {
             predictor.predict_with_options(&img, &predict_opts)
@@ -541,8 +609,30 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
             "postprocess_ms": json::round_ms(v[2]), "total_ms": json::round_ms(v[3]),
         })
     };
+    let mut effective = resolved.to_api();
+    if pyramid.is_some() || args.paired_imgsz.is_some() {
+        effective.rect = false;
+    }
+    let threshold_mismatch = cal.as_ref().and_then(|(_, loaded)| {
+        if !loaded.calibration.is_empty() {
+            effective.conf = loaded.calibration.global.best_conf;
+        }
+        super::thresholds::threshold_mismatch_note(loaded, &resolved)
+    });
+    if let Some(note) = &threshold_mismatch {
+        effective.notes.push(note.clone());
+    }
+    let track_det_floor = track_cfg.as_ref().map(|_| predictor.config().conf);
+    if let Some(floor) = track_det_floor
+        && (floor - effective.conf).abs() > 1e-7
+    {
+        effective.notes.push(format!(
+            "tracking gathers candidates down to conf {floor:.3} before ByteTrack association"
+        ));
+    }
     let mut done_rec = json!({
         "event": "done", "images": done, "failed": failed, "boxes": boxes,
+        "preset": effective.preset, "effective": effective,
         "mean_timing": timing_obj(sum.map(|v| v / n)), "first_timing": first.map(timing_obj),
         "seconds": t_all.elapsed().as_secs_f64(), "saved_to": args.save.as_ref().map(record_path),
     });
@@ -552,7 +642,7 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
         done_rec["fit_area"] = json!(true);
         out.human(format!("fit one view to a {imgsz}×{imgsz} pixel budget per image"));
     }
-    if args.refine_edges {
+    if resolved.refine_edges {
         done_rec["refine_edges"] = json!(true);
         out.human("refined box edges from RGB pixels");
     } else if let Some(side) = args.paired_imgsz {
@@ -571,14 +661,20 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
     if tracker.is_some() {
         done_rec["tracked"] = json!(true);
         done_rec["unique_tracks"] = json!(unique_tracks.len());
+        if let Some(floor) = track_det_floor {
+            done_rec["track_det_conf"] = json!(floor);
+        }
     }
-    if let Some((path, c)) = &cal {
-        done_rec["thresholds"] = super::thresholds::predict_thresholds_json(path, c);
+    if let Some((path, loaded)) = &cal {
+        done_rec["thresholds"] =
+            super::thresholds::predict_thresholds_json(path, loaded, threshold_mismatch.as_deref());
     }
     out.record(&done_rec);
+    print_effective_human(out, &effective);
     let track_note =
         if tracker.is_some() { format!(", {} unique track(s)", unique_tracks.len()) } else { String::new() };
-    let thresh_note = cal.as_ref().map_or(String::new(), |(_, c)| {
+    let thresh_note = cal.as_ref().map_or(String::new(), |(_, loaded)| {
+        let c = &loaded.calibration;
         if c.is_empty() {
             "; thresholds file empty (default conf)".into()
         } else {

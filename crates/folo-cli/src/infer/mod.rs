@@ -1,18 +1,21 @@
-//! `folo val`, `folo predict` and `folo export`.
+//! `folo val`, `folo predict`, `folo profile` and `folo export`.
 //!
 //! - `mod.rs`: shared model loading, arg checks, atomic writes, and `val`.
 //! - `diag.rs`: `folo val --diagnostics` / `--worst` per-image error diagnosis.
 //! - `export.rs`: `folo export` (`.folo` and ONNX with independent dynamic axes and `folo2-*` support).
 //! - `predict.rs`: `predict`, ByteTrack `--track`, recursive image walking, `--save` path checks and saving.
+//! - `profile.rs`: `profile` (device/model preset profiler and latency-budget recommender).
 //! - `thresholds.rs`: calibrated per-class F1 threshold persistence (`--save-thresholds`) and loading (`--thresholds`).
 
 mod diag;
 mod export;
 mod predict;
+mod profile;
 mod thresholds;
 
 pub use export::export;
 pub use predict::predict;
+pub use profile::profile;
 
 use std::io::Write;
 use std::path::Path;
@@ -23,9 +26,10 @@ use folo_api::json;
 use folo_data::{Dataset, Split};
 use folo_nn::io::ModelFile;
 use folo_vision::predict::f16_unavailable;
+use folo_vision::preset::{FAST_IOU, MultiViewMode, PresetOverrides, resolve_inference};
 use folo_vision::train::{can_place, resolve_device};
 use folo_vision::val::{ValConfig, check_config_detector, val_metrics, validate_detector};
-use folo_vision::{Detector, NmsConfig, Precision};
+use folo_vision::{Detector, Precision};
 use serde_json::json;
 
 use crate::bench::{rt_err, usage_err};
@@ -384,13 +388,17 @@ fn report_auto_size(out: Out, record: &mut serde_json::Value, counts: &folo_visi
     out.human(format!("one RGB-selected canvas per image, {mean:.0} input pixels on average"));
 }
 
+pub(super) fn has_explicit(explicit: &[String], id: &str) -> bool {
+    explicit.iter().any(|s| s == id)
+}
+
 pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
     let eng = |e| engine_error("val", e);
-    check_fusion_iou(args.fusion.fusion_iou)?;
+    check_fusion_iou(args.fusion.fusion_iou.unwrap_or(folo_vision::fusion::FUSION_IOU))?;
     check_infer_args(
         "val",
         args.conf,
-        args.iou,
+        args.iou.unwrap_or(FAST_IOU),
         args.max_det,
         args.imgsz,
         if args.fit_area { bounds::INFER_IMGSZ } else { bounds::VAL_IMGSZ },
@@ -421,11 +429,44 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         shape.push_str(&format!(" pyramid {sides:?}"));
     }
     let model = open_model("val", &resolved_model, &args.runtime, &shape)?;
-    let imgsz = if args.auto_size {
-        model.max_auto_size().map_err(eng)?
+    let multi_view = if pyramid.is_some() {
+        MultiViewMode::Pyramid
+    } else if args.paired_imgsz.is_some() {
+        MultiViewMode::Paired
     } else {
-        pyramid.map(|s| s[0]).or(args.imgsz).unwrap_or(model.imgsz())
+        MultiViewMode::SinglePass
     };
+    let refine_edges_ov = if args.refine_edges {
+        Some(true)
+    } else if args.no_refine_edges {
+        Some(false)
+    } else {
+        None
+    };
+    let ov = PresetOverrides {
+        imgsz: args.imgsz,
+        rect: args.rect.then_some(true),
+        conf: has_explicit(&args.explicit, "conf").then_some(args.conf),
+        iou: args.iou,
+        max_det: has_explicit(&args.explicit, "max_det").then_some(args.max_det as usize),
+        head: args.head.map(Into::into),
+        fusion: args.fusion.fusion.map(Into::into),
+        fusion_iou: args.fusion.fusion_iou,
+        score: args.score.map(Into::into),
+        refine_edges: refine_edges_ov,
+        multi_view,
+        ..PresetOverrides::default()
+    };
+    let mut checkpoint = model.checkpoint_profile();
+    if args.auto_size {
+        checkpoint.imgsz = model.max_auto_size().map_err(eng)?;
+    } else if let Some(sides) = pyramid {
+        checkpoint.imgsz = sides[0];
+    }
+    let resolved =
+        resolve_inference(&checkpoint, Some(args.preset.into()), folo_api::InferenceTask::Val, &ov)
+            .map_err(eng)?;
+    let imgsz = resolved.imgsz;
     if args.fit_area && !bounds::INFER_IMGSZ.contains_u64(u64::from(imgsz)) {
         return Err(invalid_config(
             "val",
@@ -449,20 +490,11 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         );
     }
     let cfg = ValConfig {
-        nms: NmsConfig {
-            conf: args.conf,
-            iou: args.iou,
-            max_det: args.max_det as usize,
-            fusion: args.fusion.fusion.into(),
-            fusion_iou: args.fusion.fusion_iou,
-            score: args.score.into(),
-            ..NmsConfig::val()
-        },
+        imgsz,
         samples: 0,
         workers: args.workers.unwrap_or_else(folo_vision::train::default_workers),
         keep_detections: args.coco || save_js.is_some() || diag_settings.is_some(),
-        head: args.head.map(Into::into),
-        ..ValConfig::new(imgsz, args.batch as usize)
+        ..resolved.val_config(args.batch as usize)
     };
     check_config_detector(&model, part.class_names().len(), &cfg).map_err(eng)?;
     let coco_ctx = if args.coco || save_js.is_some() {
@@ -485,8 +517,7 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         }
         None
     };
-    let (device, precision, head) =
-        (model.device().to_string(), precision_of(&model), cfg.head.unwrap_or(model.head_mode()));
+    let (device, precision, head) = (model.device().to_string(), precision_of(&model), resolved.head);
     if let Some(path) = save_js {
         crate::coco::prepare_results(path)?;
     }
@@ -521,17 +552,17 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
     } else if let Some(side) = args.paired_imgsz {
         folo_vision::val::validate_paired_detector(&model, dataset, &cfg, side)
     } else if args.auto_size {
-        folo_vision::val::validate_auto_size_detector(&model, dataset, &cfg, args.refine_edges).map(
+        folo_vision::val::validate_auto_size_detector(&model, dataset, &cfg, resolved.refine_edges).map(
             |(result, counts)| {
                 canvases = Some(counts);
                 result
             },
         )
     } else if args.fit_area {
-        folo_vision::val::validate_fit_area_detector(&model, dataset, &cfg, args.refine_edges)
-    } else if args.rect {
-        folo_vision::val::validate_rect_detector(&model, dataset, &cfg, args.refine_edges)
-    } else if args.refine_edges {
+        folo_vision::val::validate_fit_area_detector(&model, dataset, &cfg, resolved.refine_edges)
+    } else if resolved.rect {
+        folo_vision::val::validate_rect_detector(&model, dataset, &cfg, resolved.refine_edges)
+    } else if resolved.refine_edges {
         folo_vision::val::validate_refined_edges_detector(&model, dataset, &cfg)
     } else {
         validate_detector(&model, dataset, &cfg)
@@ -539,7 +570,8 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
     .map_err(eng)?;
     let (m, cal, names) = (val_metrics(&r.report), r.thresholds(), model.classes());
     if let Some(path) = save_th {
-        thresholds::save_thresholds(path, cal, names)?;
+        let settings = thresholds::ThresholdSettings::from_resolved(&resolved);
+        thresholds::save_thresholds(path, cal, names, &settings)?;
     }
     let (mut coco, mut coco_text) = (serde_json::Value::Null, None);
     if let Some((gt, cats)) = &coco_ctx {
@@ -571,13 +603,18 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         .iter()
         .map(|c| json!({ "class": c.class, "name": class_name(names, c.class), "map50": c.map50, "map50_95": c.map50_95, "precision": c.precision, "recall": c.recall }))
         .collect();
+    let mut effective = resolved.to_api();
+    if args.fit_area || args.auto_size {
+        effective.rect = true;
+    }
     let mut record = json!({
         "model": json::path(&args.model), "data": json::path(&args.data), "split": split.as_str(),
         "imgsz": imgsz, "images": r.report.num_images, "boxes": r.report.num_truths,
         "map50": m.map50, "map50_95": m.map50_95, "precision": m.precision, "recall": m.recall,
         "best_f1_conf": m.best_f1_conf, "thresholds": thresholds::thresholds_json(cal, names),
         "per_class": per_class, "device": device, "dtype": precision, "head": head,
-        "fusion": cfg.nms.fusion.as_str(), "score": cfg.nms.score.as_str(), "seconds": r.seconds, "coco": coco,
+        "preset": effective.preset, "fusion": cfg.nms.fusion.as_str(), "score": cfg.nms.score.as_str(),
+        "effective": effective, "seconds": r.seconds, "coco": coco,
     });
     if let Some(counts) = canvases {
         record["imgsz"] = serde_json::Value::Null;
@@ -585,11 +622,11 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
     } else if args.fit_area {
         record["fit_area"] = json!(true);
         out.human(format!("fit one view to a {imgsz}×{imgsz} pixel budget per image"));
-    } else if args.rect {
+    } else if resolved.rect {
         record["rect"] = json!(true);
         out.human("trimmed padding for batches with matching canvas sizes");
     }
-    if args.refine_edges {
+    if resolved.refine_edges {
         record["refine_edges"] = json!(true);
         out.human("refined box edges from RGB pixels");
     } else if let Some(side) = args.paired_imgsz {
@@ -605,6 +642,7 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         record["diagnostics"] = d.json.clone();
     }
     out.record(&record);
+    profile::print_effective_human(out, &effective);
     let size = if args.auto_size { "automatic sizes".to_string() } else { format!("{imgsz}px") };
     out.human(format!(
         "{} on {} ({} images, {} boxes) at {size} on {device} ({precision}, head {head}) in {:.1}s",
