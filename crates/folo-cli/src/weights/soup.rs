@@ -54,11 +54,6 @@ pub fn soup(args: WeightsSoupArgs, out: Out) -> Result<(), CliError> {
         resolved.push(super::resolve(input)?);
     }
 
-    if let Some(parent) = args.output.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| io_err(format!("cannot create {}: {e}", json::path(parent))))?;
-    }
-
     let weighted_inputs: Vec<(PathBuf, f32)> = resolved.iter().cloned().zip(raw_weights).collect();
     let opts = SoupOptions { use_ema: !args.no_ema, fuse_bn: args.fuse_bn };
 
