@@ -4,7 +4,7 @@ import { ApiError, hub } from '$lib/api/index';
 import { modelsResource } from '$lib/api/models';
 import { Resource } from '$lib/api/resource';
 import type { LabelJob, Model } from '$lib/api/types';
-import type { UploadProgress } from '$lib/api/upload';
+import { UploadIncomplete, type UploadProgress } from '$lib/api/upload';
 import {
   BrowserEngine, hasWebGpu, NO_WASM, probeWasm, servedBy, wasmFromFeatures, wasmFromSystem,
 } from '$lib/inference/browser';
@@ -31,8 +31,8 @@ import {
 import { consumePendingVideoHandoff } from './handoffStore';
 import {
   clampFloat, clampInt, createDemoLoopedStressClip, createDemoThreeClips, hasVideoFeature, isAbort, NONE_OPTION,
-  suggestVideoJobName, VIDEO_RANDOM_HOLDOUT_GUARD_FEATURE, videoFeatureState, type ClipEntry, type ReasonFilter,
-  type RuntimeChoice, type SplitFilter, type VideoStep,
+  remainingFramesAfterIncomplete, suggestVideoJobName, VIDEO_RANDOM_HOLDOUT_GUARD_FEATURE, videoFeatureState,
+  type ClipEntry, type PartialUploadRecovery, type ReasonFilter, type RuntimeChoice, type SplitFilter, type VideoStep,
 } from './helpers';
 import { createReviewAndEvalState, type WorkflowToken } from './reviewGateState';
 
@@ -157,6 +157,7 @@ export function createVideoActiveLearningState() {
   const uploadProgress = signal<UploadProgress | null>(null);
   const uploadError = signal<unknown>(null);
   const uploadConflict = signal<ReservedTestUploadConflictError | null>(null);
+  const uploadPartial = signal<PartialUploadRecovery | null>(null);
   const uploadResult = signal<UploadVideoSelectionResult | null>(null);
   let classesEditedByUser = false;
 
@@ -464,6 +465,7 @@ export function createVideoActiveLearningState() {
     uploadProgress.set(null);
     uploadError.set(null);
     uploadConflict.set(null);
+    uploadPartial.set(null);
     uploadResult.set(null);
     step34.resetAllStep34();
   }
@@ -676,6 +678,7 @@ export function createVideoActiveLearningState() {
       reasonFilter.set('all');
       splitFilter.set('all');
       uploadConflict.set(null);
+      uploadPartial.set(null);
       uploadError.set(null);
       uploadResult.set(null);
       if (!uploadJobName.peek().trim()) uploadJobName.set(suggestVideoJobName(ready[0]?.clip));
@@ -722,20 +725,14 @@ export function createVideoActiveLearningState() {
     uploadClasses.set(next);
   }
 
-  async function uploadToLabeling(): Promise<void> {
-    if (uploading.peek() || !videoSplitsConfirmed.get()) return;
-    const res = scanResult.peek();
-    if (!res) return;
-    const selectedFrames = includedHardFrames.peek();
-    const representativeFrames = res.representativeFrames;
-    if (selectedFrames.length === 0 && representativeFrames.length === 0) return;
-
-    const mode = uploadMode.peek();
+  async function executeUpload(opts: {
+    mode: 'new' | 'existing';
+    existingId: string;
+    selectedFrames: readonly SelectedVideoFrame[];
+    representativeFrames: readonly SelectedVideoFrame[];
+    priorPartial: PartialUploadRecovery | null;
+  }): Promise<void> {
     const classes = addClasses(uploadClasses.peek(), uploadClassDraft.peek(), CLASSES_MAX);
-    const existingId = uploadExistingJobId.peek().trim();
-    if (mode === 'new' && (!uploadJobName.peek().trim() || classes.length === 0)) return;
-    if (mode === 'existing' && !existingId) return;
-
     const tok = captureToken();
     const myUpload = ++uploadSeq;
     uploadAbort?.abort();
@@ -747,23 +744,25 @@ export function createVideoActiveLearningState() {
     uploadError.set(null);
     uploadConflict.set(null);
     uploadResult.set(null);
+    if (!opts.priorPartial) uploadPartial.set(null);
 
     try {
       const meta = scanModelMeta.peek();
-      const targetClasses = mode === 'existing'
-        ? (await tok.api.labelJob(existingId, ctrl.signal)).classes
+      const targetClasses = opts.mode === 'existing'
+        ? (await tok.api.labelJob(opts.existingId, ctrl.signal)).classes
         : classes;
       if (!isCurrent(tok) || myUpload !== uploadSeq || uploadAbort !== ctrl) return;
 
-      const mapped = resolveUploadClassMapping(selectedFrames, representativeFrames, meta.modelClasses, targetClasses);
+      const mapped = resolveUploadClassMapping(opts.selectedFrames, opts.representativeFrames, meta.modelClasses, targetClasses);
       if (!mapped.ok) {
-        uploadError.set(new Error(mapped.error));
+        if (opts.priorPartial) uploadPartial.set({ ...opts.priorPartial, cause: new Error(mapped.error) });
+        else uploadError.set(new Error(mapped.error));
         return;
       }
 
       const uploaded = await uploadVideoSelectionToJob(tok.api, {
-        ...(mode === 'existing'
-          ? { existingJobId: existingId }
+        ...(opts.mode === 'existing'
+          ? { existingJobId: opts.existingId }
           : { jobName: uploadJobName.peek().trim(), classes, instructions: uploadInstructions.peek().trim() }),
         selectedFrames: mapped.selectedFrames,
         representativeFrames: mapped.representativeFrames,
@@ -776,23 +775,107 @@ export function createVideoActiveLearningState() {
         onProgress: (p) => { if (isCurrent(tok) && myUpload === uploadSeq) uploadProgress.set(p); },
       });
       if (!isCurrent(tok) || myUpload !== uploadSeq) return;
-      uploadResult.set(uploaded);
-      step34.activeJobId.set(uploaded.job.id);
-      step34.exportDatasetName.set(uploaded.job.name);
+      const prior = opts.priorPartial;
+      const mergedResult: UploadVideoSelectionResult = prior
+        ? {
+          ...uploaded,
+          added: {
+            job: uploaded.job,
+            added: [...prior.added, ...uploaded.added.added],
+            skipped: [...prior.skipped, ...uploaded.added.skipped],
+          },
+        }
+        : uploaded;
+      uploadPartial.set(null);
+      uploadResult.set(mergedResult);
+      step34.activeJobId.set(mergedResult.job.id);
+      step34.exportDatasetName.set(mergedResult.job.name);
       step34.refreshJobPreview();
-      toast.success('Frames uploaded to Labeling', `${uploaded.added.added.length} added to ${uploaded.job.name}`);
+      toast.success('Frames uploaded to Labeling', `${mergedResult.added.added.length} added to ${mergedResult.job.name}`);
     } catch (err) {
       if (!isCurrent(tok) || myUpload !== uploadSeq || isAbort(err)) return;
-      if (err instanceof ReservedTestUploadConflictError) {
+      if (err instanceof UploadIncomplete) {
+        const prior = opts.priorPartial;
+        const combinedAdded = [...(prior?.added ?? []), ...err.added.added];
+        const combinedSkipped = [...(prior?.skipped ?? []), ...err.added.skipped];
+        const rem = remainingFramesAfterIncomplete(opts.selectedFrames, opts.representativeFrames, err.unsent);
+        const remCount = rem.remainingRepresentativeFrames.length + rem.remainingSelectedFrames.length;
+        const savedJob = err.added.job;
+        step34.activeJobId.set(savedJob.id);
+        step34.exportDatasetName.set(savedJob.name);
+        step34.refreshJobPreview();
+        uploadMode.set('existing');
+        uploadExistingJobId.set(savedJob.id);
+        void labelJobs.refresh();
+        if (remCount === 0) {
+          uploadPartial.set(null);
+          uploadResult.set({
+            job: savedJob,
+            added: { job: savedJob, added: combinedAdded, skipped: combinedSkipped },
+            uploadedFiles: combinedAdded.map((im) => im.file),
+            skippedTestFrames: [],
+            testUploadConflict: null,
+            warnings: [],
+          });
+        } else {
+          uploadPartial.set({
+            job: savedJob,
+            added: combinedAdded,
+            skipped: combinedSkipped,
+            remainingRepresentativeFrames: rem.remainingRepresentativeFrames,
+            remainingSelectedFrames: rem.remainingSelectedFrames,
+            unsentCount: remCount,
+            cause: err.cause,
+          });
+        }
+      } else if (err instanceof ReservedTestUploadConflictError) {
+        uploadPartial.set(null);
         uploadConflict.set(err);
         void labelJobs.refresh();
+      } else if (opts.priorPartial) {
+        uploadPartial.set({ ...opts.priorPartial, cause: err });
       } else {
+        if (opts.mode === 'new') void labelJobs.refresh();
         uploadError.set(err);
       }
     } finally {
       if (uploadAbort === ctrl) uploadAbort = null;
       if (myUpload === uploadSeq && alive) uploading.set(false);
     }
+  }
+
+  async function uploadToLabeling(): Promise<void> {
+    if (uploading.peek() || !videoSplitsConfirmed.get() || uploadPartial.peek()) return;
+    const res = scanResult.peek();
+    if (!res) return;
+    const selectedFrames = includedHardFrames.peek();
+    const representativeFrames = res.representativeFrames;
+    if (selectedFrames.length === 0 && representativeFrames.length === 0) return;
+
+    const mode = uploadMode.peek();
+    const classes = addClasses(uploadClasses.peek(), uploadClassDraft.peek(), CLASSES_MAX);
+    const existingId = uploadExistingJobId.peek().trim();
+    if (mode === 'new' && (!uploadJobName.peek().trim() || classes.length === 0)) return;
+    if (mode === 'existing' && !existingId) return;
+
+    await executeUpload({ mode, existingId, selectedFrames, representativeFrames, priorPartial: null });
+  }
+
+  async function resumePartialUpload(): Promise<void> {
+    const partial = uploadPartial.peek();
+    if (!partial || uploading.peek() || !videoSplitsConfirmed.get()) return;
+    await executeUpload({
+      mode: 'existing',
+      existingId: partial.job.id,
+      selectedFrames: partial.remainingSelectedFrames,
+      representativeFrames: partial.remainingRepresentativeFrames,
+      priorPartial: partial,
+    });
+  }
+
+  function dismissPartialUpload(): void {
+    if (uploading.peek()) return;
+    uploadPartial.set(null);
   }
 
   function resetAll(): void {
@@ -850,8 +933,9 @@ export function createVideoActiveLearningState() {
     // Step 2
     clipFilter, availableScanClips, reasonFilter, splitFilter, excludedIds, includedHardFrames, filteredHardFrames, filteredRepresentativeFrames,
     uploadMode, uploadJobName, uploadClasses, uploadClassDraft, uploadInstructions, uploadExistingJobId,
-    uploadClassCheck, uploading, uploadProgress, uploadError, uploadConflict, uploadResult,
+    uploadClassCheck, uploading, uploadProgress, uploadError, uploadConflict, uploadPartial, uploadResult,
     toggleFrameIncluded, includeAllHardFrames, excludeAllHardFrames, setUploadClasses, uploadToLabeling,
+    resumePartialUpload, dismissPartialUpload,
     // Step 3 & Step 4
     ...step34,
     // Global

@@ -1,9 +1,9 @@
 // Pure formatting, capability, badge mapping, and synthetic demo fixture helpers for Video Active Learning.
-import type { Split, SystemInfo } from '$lib/api/types';
+import type { LabelImage, LabelImagesAdded, LabelJob, Split, SystemInfo } from '$lib/api/types';
 import { createLoopedStressSource, createSyntheticVideoSource, type SyntheticVideoSource } from '$lib/video/fixtures';
 import type { BeforeAfterVerdict, EvalSplitRole } from '$lib/video/ranking';
 import type { ClipRole } from '$lib/video/sampling';
-import type { ScanPhase, VideoFrameSource } from '$lib/video/scanner';
+import type { ScanPhase, SelectedVideoFrame, VideoFrameSource } from '$lib/video/scanner';
 import type { SelectionReason } from '$lib/video/signals';
 
 export const VIDEO_PROVENANCE_FEATURE = 'label_provenance';
@@ -51,6 +51,45 @@ export interface EvalResultContext {
   beforeModelName: string;
   afterModelId: string;
   afterModelName: string;
+}
+
+export interface PartialUploadRecovery {
+  readonly job: LabelJob;
+  readonly added: readonly LabelImage[];
+  readonly skipped: readonly LabelImagesAdded['skipped'][number][];
+  readonly remainingRepresentativeFrames: readonly SelectedVideoFrame[];
+  readonly remainingSelectedFrames: readonly SelectedVideoFrame[];
+  readonly unsentCount: number;
+  readonly cause: unknown;
+}
+
+/**
+ * Orders frames identically to `uploadVideoSelectionToJob` (reserved test holdout first,
+ * deduplicated by `candidate.id`) and returns the unsent tail after `UploadIncomplete`.
+ */
+export function remainingFramesAfterIncomplete(
+  selectedFrames: readonly SelectedVideoFrame[],
+  representativeFrames: readonly SelectedVideoFrame[],
+  unsent: number,
+): { remainingRepresentativeFrames: SelectedVideoFrame[]; remainingSelectedFrames: SelectedVideoFrame[] } {
+  const seen = new Set<string>();
+  const ordered: { frame: SelectedVideoFrame; isReservedTest: boolean }[] = [];
+  for (const frame of [...representativeFrames, ...selectedFrames.filter((f) => f.candidate.splitHint === 'test')]) {
+    if (seen.has(frame.candidate.id)) continue;
+    seen.add(frame.candidate.id);
+    ordered.push({ frame, isReservedTest: true });
+  }
+  for (const frame of selectedFrames) {
+    if (frame.candidate.splitHint === 'test' || seen.has(frame.candidate.id)) continue;
+    seen.add(frame.candidate.id);
+    ordered.push({ frame, isReservedTest: false });
+  }
+  const clampedUnsent = Math.max(0, Math.min(ordered.length, Math.floor(unsent)));
+  const tail = ordered.slice(ordered.length - clampedUnsent);
+  return {
+    remainingRepresentativeFrames: tail.filter((x) => x.isReservedTest).map((x) => x.frame),
+    remainingSelectedFrames: tail.filter((x) => !x.isReservedTest).map((x) => x.frame),
+  };
 }
 
 export interface ClipEntry {

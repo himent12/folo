@@ -437,7 +437,14 @@ export default function FineTunePanel(props: { s: VideoWorkflowState }) {
                   <span>{s.activeRun.get()!.device}</span>
                 </Meta>
               </div>
-              {s.runWatchError.get() ? <ErrorState error={s.runWatchError.get()} title="Lost live run updates" compact /> : null}
+              {s.runWatchError.get() ? (
+                <ErrorState
+                  error={s.runWatchError.get()}
+                  title="Lost live run updates"
+                  retry={runIsActive.get() ? () => s.retryRunWatch() : undefined}
+                  compact
+                />
+              ) : null}
             </div>
           ) : null}
         </div>

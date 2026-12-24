@@ -150,6 +150,7 @@ export default function ReviewQueuePanel(props: { s: VideoWorkflowState }) {
   const uploadGateReason = computed(() => {
     if (s.uploading.get()) return 'Upload in progress';
     if (!s.videoSplitsConfirmed.get()) return 'Confirming server video-labeling capabilities…';
+    if (s.uploadPartial.get()) return 'Send remaining frames above to finish the partial upload, or dismiss to start over';
     if (totalToUpload.get() === 0) return 'Include at least one frame to upload';
     if (s.uploadMode.get() === 'new') {
       if (!s.uploadJobName.get().trim()) return 'Enter a labeling job name';
@@ -364,6 +365,45 @@ export default function ReviewQueuePanel(props: { s: VideoWorkflowState }) {
                 </div>
               ) : null}
 
+              {s.uploadPartial.get() ? (
+                <div class="partial-banner" role="alert" data-upload-partial>
+                  <TriangleAlert size={16} aria-hidden="true" />
+                  <div class="conflict-body">
+                    <p class="conflict-title">Partial upload saved to {s.uploadPartial.get()!.job.name}</p>
+                    <Meta>
+                      <span>{count(s.uploadPartial.get()!.added.length, 'frame')} added</span>
+                      {s.uploadPartial.get()!.skipped.length ? <span>{count(s.uploadPartial.get()!.skipped.length, 'frame')} skipped</span> : null}
+                      <span>{count(s.uploadPartial.get()!.unsentCount, 'frame')} remaining unsent</span>
+                    </Meta>
+                    <p class="conflict-sub">
+                      {(() => { const cause = s.uploadPartial.get()!.cause; return cause instanceof Error ? cause.message : String(cause); })()}
+                    </p>
+                    <div class="conflict-actions">
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        icon={Upload}
+                        loading={s.uploading.get()}
+                        disabled={s.uploading.get() || !s.videoSplitsConfirmed.get()}
+                        data-resume-upload
+                        onclick={() => void s.resumePartialUpload()}
+                      >
+                        Send remaining {count(s.uploadPartial.get()!.unsentCount, 'frame')}
+                      </Button>
+                      <Button size="sm" variant="secondary" iconRight={ExternalLink} href={href(`/datasets/label/${s.uploadPartial.get()!.job.id}?from=video`)}>
+                        Inspect job in Labeling
+                      </Button>
+                      <Button size="sm" variant="secondary" iconRight={ArrowRight} onclick={() => s.step.set('finetune')}>
+                        Continue to Step 3
+                      </Button>
+                      <Button size="sm" variant="ghost" disabled={s.uploading.get()} data-dismiss-partial onclick={() => s.dismissPartialUpload()}>
+                        Dismiss
+                      </Button>
+                    </div>
+                  </div>
+                </div>
+              ) : null}
+
               {s.uploadError.get() ? <ErrorState error={s.uploadError.get()} title="Could not upload frames to Labeling" compact /> : null}
 
               {s.uploadResult.get() ? (
@@ -455,6 +495,8 @@ css`
   .upload-progress { display: grid; gap: var(--space-2); }
   .conflict-banner { display: flex; align-items: flex-start; gap: var(--space-3); padding: var(--space-4); border-radius: var(--radius-md); background: var(--danger-muted); border: 1px solid color-mix(in srgb, var(--danger-solid) 45%, var(--line-panel)); font-size: var(--type-sm-size); line-height: var(--type-sm-line); }
   .conflict-banner > :global(svg) { flex-shrink: 0; margin-top: 2px; color: var(--danger-text); }
+  .partial-banner { display: flex; align-items: flex-start; gap: var(--space-3); padding: var(--space-4); border-radius: var(--radius-md); background: var(--warning-muted); border: 1px solid color-mix(in srgb, var(--warning-solid) 45%, var(--line-panel)); font-size: var(--type-sm-size); line-height: var(--type-sm-line); }
+  .partial-banner > :global(svg) { flex-shrink: 0; margin-top: 2px; color: var(--warning-text); }
   .conflict-body, .success-body { display: grid; gap: var(--space-2); min-width: 0; }
   .conflict-title, .success-title { font-weight: var(--weight-semibold); color: var(--text-primary); }
   .conflict-sub { color: var(--text-secondary); }

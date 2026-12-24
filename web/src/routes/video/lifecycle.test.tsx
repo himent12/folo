@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { hub, type Api } from '$lib/api/index';
 import { MockApi } from '$lib/api/mock';
 import type { Dataset, LabelJob, LabelSplitSummary, Model, Run, SystemInfo, ValReport } from '$lib/api/types';
+import { UploadIncomplete } from '$lib/api/upload';
 import { LABEL_FEATURE } from '$lib/label';
 import { router } from '$lib/router';
 import { createHtmlVideoFrameSource, encodeRgbaToBmp24, type SelectedVideoFrame } from '$lib/video/scanner';
@@ -708,5 +709,185 @@ describe('Video active learning: Reset, hub.epoch isolation, legacy servers, and
     await until(() => q('[data-split-preview]', tBoot), 'job preview loaded after initial connect');
     hub.epoch++;
     await until(() => q<HTMLSelectElement>('select[id$="-job"]', tBoot)?.value === '__none__', 'subsequent server switch clears job');
+  });
+
+  it('recovers partial UploadIncomplete uploads without duplicate jobs or test conflicts, lets run watch retry after errors, and preserves active Step 4 evaluations when training completes', async () => {
+    stubDialogEnv();
+
+    // 1. Partial UploadIncomplete attaches saved job, blocks duplicate full re-upload, preserves recovery across failed retry, and sends ONLY remaining frames.
+    const api1 = new MockApi('normal', 0);
+    const { target: t1 } = openRoute('/datasets/label/video', () => <VideoActiveLearning />, { api: api1 });
+    await until(() => q<HTMLSelectElement>('select[id$="-primary"]', t1)?.options.length, 'models loaded');
+    click(q<HTMLButtonElement>('button[data-load-demo="three-clip"]', t1)!);
+    await until(() => !q<HTMLButtonElement>('button[data-start-scan]', t1)?.disabled, 'scan ready');
+    typeIn(q<HTMLInputElement>('input[id$="-samples"]', t1)!, '18');
+    typeIn(q<HTMLInputElement>('input[id$="-budget"]', t1)!, '4');
+    click(q<HTMLButtonElement>('button[data-start-scan]', t1)!);
+    await until(() => q('[data-step-panel="queue"]', t1), 'Step 2 ready');
+
+    const createJobSpy = vi.spyOn(api1, 'createLabelJob');
+    const realAdd = api1.addLabelImages.bind(api1);
+    let addCall = 0;
+    let totalSentBeforeFail = 0;
+    let expectedRemaining = 0;
+    const addSpy = vi.spyOn(api1, 'addLabelImages').mockImplementation(async (jobId, files, onp, meta, sig) => {
+      addCall++;
+      if (addCall === 1) {
+        const splitAt = Math.max(1, Math.min(files.length - 1, Math.ceil(files.length / 2)));
+        totalSentBeforeFail = splitAt;
+        expectedRemaining = files.length - splitAt;
+        const partial = await realAdd(jobId, files.slice(0, splitAt), onp, meta?.slice(0, splitAt), sig);
+        throw new UploadIncomplete(partial, expectedRemaining, new Error('chunk 2 gateway timeout'));
+      }
+      if (addCall === 2) {
+        throw new Error('still offline');
+      }
+      return realAdd(jobId, files, onp, meta, sig);
+    });
+
+    click(q<HTMLButtonElement>('button[data-upload-labeling]', t1)!);
+    const partialBanner = await until(() => q('[data-upload-partial]', t1), 'partial upload recovery banner');
+    expect(textOf(partialBanner)).toContain(`${totalSentBeforeFail}`);
+    expect(textOf(partialBanner)).toContain(`${expectedRemaining}`);
+    expect(textOf(partialBanner)).toContain('chunk 2 gateway timeout');
+    expect(q<HTMLButtonElement>('button[data-upload-labeling]', t1)!.disabled).toBe(true);
+    expect(createJobSpy).toHaveBeenCalledTimes(1);
+
+    // Retry while still offline keeps recovery banner intact with updated cause.
+    click(q<HTMLButtonElement>('button[data-resume-upload]', t1)!);
+    await until(() => textOf(q('[data-upload-partial]', t1)).includes('still offline'), 'recovery preserved on retry failure');
+
+    // Second retry sends ONLY the remaining frames into the same job (no duplicate job, no reserved-test conflict!).
+    click(q<HTMLButtonElement>('button[data-resume-upload]', t1)!);
+    const successBanner = await until(() => q('[data-upload-success]', t1), 'merged upload success');
+    expect(q('[data-upload-partial]', t1)).toBeNull();
+    expect(createJobSpy).toHaveBeenCalledTimes(1);
+    expect(addSpy).toHaveBeenCalledTimes(3);
+    expect(addSpy.mock.calls[2]?.[1].length).toBe(expectedRemaining);
+    expect(textOf(successBanner)).toContain(`${totalSentBeforeFail + expectedRemaining} frames added`);
+
+    // 2. Transient run-watch failure shows Retry, and clicking Retry resumes watching the same run to completion.
+    // 3. Training completing in the background does NOT overwrite an in-flight Step 4 evaluation or its controls.
+    teardownRoute();
+    const api2 = new MockApi('normal', 0);
+    const dsList = await api2.datasets();
+    const modelList = await api2.models();
+    const dsTrain = { ...dsList[0]!, id: 'ds_ft_target', name: 'ft-target-ds', classes: ['bolt', 'nut'], splits: { train: 10, val: 4, test: 4 } };
+    const dsOther = { ...dsList[0]!, id: 'ds_other_eval', name: 'other-eval-ds', classes: ['bolt', 'nut'], splits: { train: 10, val: 4, test: 4 } };
+    const mBase = { ...modelList[0]!, id: 'm_base_ft', name: 'base-ft', classes: ['bolt', 'nut'], imgsz: 640 };
+    const mTrained = { ...modelList[1]!, id: 'm_after_ft', name: 'after-ft', classes: ['bolt', 'nut'], imgsz: 640 };
+    const mOtherA = { ...modelList[0]!, id: 'm_other_a', name: 'other-a', classes: ['bolt', 'nut'], imgsz: 320 };
+    const mOtherB = { ...modelList[1]!, id: 'm_other_b', name: 'other-b', classes: ['bolt', 'nut'], imgsz: 320 };
+    vi.spyOn(api2, 'datasets').mockResolvedValue([dsTrain, dsOther]);
+    vi.spyOn(api2, 'dataset').mockImplementation(async (id) => (id === dsOther.id ? dsOther : dsTrain));
+    vi.spyOn(api2, 'models').mockResolvedValue([mBase, mTrained, mOtherA, mOtherB]);
+    vi.spyOn(api2, 'model').mockImplementation(async (id) => ([mBase, mTrained, mOtherA, mOtherB].find((m) => m.id === id) ?? mBase));
+
+    const job2 = await api2.createLabelJob({ name: 'watch-retry-job', classes: ['bolt', 'nut'] });
+    const img2 = await api2.addLabelImages(
+      job2.id,
+      [makeBmpFile('w0.bmp', 95)],
+      undefined,
+      [{ file: 'w0.bmp', boxes: [{ class: 0, x1: 4, y1: 4, x2: 20, y2: 20 }], provenance: { clip: 'w.mp4', timestamp_ms: 1000, split_hint: 'train' } }],
+    );
+    await api2.reviewLabelImage(job2.id, img2.added[0]!.id, true);
+    vi.spyOn(api2, 'createLabelDataset').mockResolvedValueOnce(dsTrain);
+
+    const runBase = (await api2.runs())[0]!;
+    const runningRun: Run = { ...runBase, id: 'run_retry_watch', name: 'retry-watch-ft', status: 'running', epoch: 2, epochs: 10, model_id: null };
+    const completedRun: Run = { ...runningRun, status: 'completed', epoch: 10, model_id: mTrained.id };
+
+    let runHandlers: { epoch?: (e: unknown) => void; status?: (s: { status: Run['status'] }) => void } | null = null;
+    vi.spyOn(api2, 'createRun').mockResolvedValueOnce(runningRun);
+    vi.spyOn(api2, 'runEvents').mockImplementation((_id, h) => {
+      runHandlers = h as typeof runHandlers;
+      return () => {};
+    });
+    let runPollCount = 0;
+    let shouldCompleteRun = false;
+    vi.spyOn(api2, 'run').mockImplementation(async () => {
+      runPollCount++;
+      if (runPollCount === 2) throw new Error('transient progress read failed');
+      return shouldCompleteRun ? completedRun : runningRun;
+    });
+
+    const { target: t2 } = openRoute(`/datasets/label/video?job=${job2.id}`, () => <VideoActiveLearning />, { api: api2 });
+    await until(() => q('[data-split-preview]', t2) && !q<HTMLButtonElement>('button[data-export-dataset]', t2)!.disabled, 'job2 ready');
+    click(q<HTMLButtonElement>('button[data-export-dataset]', t2)!);
+    await until(() => q('[data-exported-dataset]', t2), 'dsTrain exported');
+
+    click(q<HTMLButtonElement>('button[data-open-finetune-confirm]', t2)!);
+    await until(() => q('dialog[open]', t2), 'confirm dialog');
+    click(q<HTMLButtonElement>('button[data-confirm-finetune]', t2)!);
+    await until(() => q('[data-active-run]', t2) && runPollCount === 1 && runHandlers !== null, 'run started and watching');
+
+    // Trigger a single failed progress read -> error appears WITH a Retry button.
+    runHandlers!.epoch?.({});
+    const retryBtn = await until(() => {
+      const box = q('[data-active-run]', t2);
+      if (!box || !textOf(box).includes('Lost live run updates')) return null;
+      return Array.from(box.querySelectorAll('button')).find((b) => /Retry/i.test(b.textContent ?? '')) ?? null;
+    }, 'run watch error with Retry button');
+
+    // Click Retry -> resumes watching the same run (still running).
+    click(retryBtn);
+    await until(() => !textOf(q('[data-active-run]', t2)).includes('Lost live run updates') && runPollCount >= 3, 'run watch resumed');
+
+    // Jump to Step 4, pick another pair (dsOther, mOtherA vs mOtherB), and start a paused evaluation.
+    const valGate1 = deferred<ValReport>();
+    const valGate2 = deferred<ValReport>();
+    let valCalls = 0;
+    vi.spyOn(api2, 'valModel').mockImplementation(() => (++valCalls === 1 ? valGate1.promise : valGate2.promise));
+
+    click(btn(t2, /4\. Before \/ after eval/, '[role="tab"]'));
+    await until(() => q<HTMLSelectElement>('select[id$="-ds"]', t2), 'Step 4 controls');
+    chooseOpt(q<HTMLSelectElement>('select[id$="-ds"]', t2)!, dsOther.id);
+    chooseOpt(q<HTMLSelectElement>('select[id$="-before"]', t2)!, mOtherA.id);
+    chooseOpt(q<HTMLSelectElement>('select[id$="-after"]', t2)!, mOtherB.id);
+    click(q<HTMLButtonElement>('button[data-run-eval]', t2)!);
+    await until(() => valCalls === 1, 'Step 4 eval in flight');
+
+    // Training finishes in the background while Step 4 eval is running -> Step 4 controls MUST stay untouched!
+    shouldCompleteRun = true;
+    runHandlers!.status?.({ status: 'completed' });
+    await until(() => runPollCount >= 4, 'background run completion polled');
+    flush();
+    expect(q<HTMLSelectElement>('select[id$="-ds"]', t2)!.value).toBe(dsOther.id);
+    expect(q<HTMLSelectElement>('select[id$="-before"]', t2)!.value).toBe(mOtherA.id);
+    expect(q<HTMLSelectElement>('select[id$="-after"]', t2)!.value).toBe(mOtherB.id);
+
+    // Finish the Step 4 evaluation -> report matches the selected Step 4 controls!
+    const mkReport = (modelId: string, map: number): ValReport => ({
+      model_id: modelId, dataset_id: dsOther.id, dataset_name: dsOther.name, split: 'test', images: 4, imgsz: 320,
+      dataset_revision: 'rev_other',
+      val: { map50: map, map50_95: map, precision: map, recall: map, per_class: [{ class: 0, map50: map, map50_95: map, precision: map, recall: map }] },
+      timing: { total_s: 0.4, per_image_ms: 10 },
+      thresholds: {
+        global: { best_conf: 0.35, best_f1: map, precision: map, recall: map },
+        macro_f1: map,
+        per_class: [{ class: 0, best_conf: 0.35, best_f1: map, precision: map, recall: map, truths: 4, preds: 4 }],
+      },
+    });
+    valGate1.resolve(mkReport(mOtherA.id, 0.55));
+    await until(() => valCalls === 2, 'second eval call');
+    valGate2.resolve(mkReport(mOtherB.id, 0.65));
+    const report = await until(() => q('[data-eval-report]', t2), 'Step 4 report rendered');
+    expect(textOf(q('[data-eval-identities]', report))).toContain('other-eval-ds');
+    expect(textOf(q('[data-eval-identities]', report))).toContain('other-a');
+    expect(textOf(q('[data-eval-identities]', report))).toContain('other-b');
+    expect(q<HTMLSelectElement>('select[id$="-after"]', t2)!.value).toBe(mOtherB.id);
+
+    // Returning to Step 3 shows Evaluate before vs after, and clicking it explicitly switches Step 4 to the trained run.
+    click(btn(t2, /3\. Review gate/, '[role="tab"]'));
+    const openEvalBtn = await until(() => {
+      const box = q('[data-active-run]', t2);
+      return box ? Array.from(box.querySelectorAll('button')).find((b) => /Evaluate before vs after/i.test(b.textContent ?? '')) ?? null : null;
+    }, 'Evaluate before vs after button');
+    click(openEvalBtn);
+    await until(() => q('[data-step-panel="eval"]', t2), 'switched to Step 4 for completed run');
+    expect(q<HTMLSelectElement>('select[id$="-ds"]', t2)!.value).toBe(dsTrain.id);
+    expect(q<HTMLSelectElement>('select[id$="-before"]', t2)!.value).toBe(mBase.id);
+    expect(q<HTMLSelectElement>('select[id$="-after"]', t2)!.value).toBe(mTrained.id);
+    expect(q('[data-eval-report]', t2)).toBeNull();
   });
 });

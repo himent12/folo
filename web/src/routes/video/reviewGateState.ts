@@ -463,7 +463,9 @@ export function createReviewAndEvalState(deps: ReviewGateDeps) {
       exportedForJobId.set(jobId);
       splitPreview.set(out.preview);
       fineTuneRunName.set(`${out.dataset.name}-ft`);
-      evalDatasetId.set(out.dataset.id);
+      if (deps.step.peek() !== 'eval' && !evaluating.peek() && !evalResult.peek() && !evalError.peek()) {
+        evalDatasetId.set(out.dataset.id);
+      }
       datasetsChanged();
       void deps.datasets.refresh();
       toast.success('Reviewed dataset exported', `${out.dataset.name} (${out.preview.train_images} train · ${out.preview.val_images} val · ${out.preview.test_images} test)`);
@@ -532,20 +534,36 @@ export function createReviewAndEvalState(deps: ReviewGateDeps) {
       onUpdate: (r) => { if (deps.isCurrent(tok) && runWatchAbort === ctrl) activeRun.set(r); },
     }).then((finalRun) => {
       if (!deps.isCurrent(tok) || runWatchAbort !== ctrl) return;
+      runWatchAbort = null;
+      runWatchError.set(null);
       activeRun.set(finalRun);
       runsChanged();
       if (finalRun.status === 'completed') {
         modelsChanged();
         void deps.models.refresh();
-        if (finalRun.model_id) evalAfterModelId.set(finalRun.model_id);
-        evalBeforeModelId.set(launchCtx.baseModelId);
-        evalDatasetId.set(launchCtx.datasetId);
-        evalImgsz.set(launchCtx.imgsz);
+        if (deps.step.peek() !== 'eval' && !evaluating.peek() && !evalResult.peek() && !evalError.peek()) {
+          if (finalRun.model_id) evalAfterModelId.set(finalRun.model_id);
+          evalBeforeModelId.set(launchCtx.baseModelId);
+          evalDatasetId.set(launchCtx.datasetId);
+          evalImgsz.set(launchCtx.imgsz);
+        }
       }
     }, (err) => {
       if (!deps.isCurrent(tok) || runWatchAbort !== ctrl || isAbort(err)) return;
+      runWatchAbort = null;
       runWatchError.set(err);
     });
+  }
+
+  function retryRunWatch(): void {
+    const cur = activeRun.peek();
+    const ctx = launchedRunContext.peek();
+    if (!cur || !ctx) return;
+    if (cur.status === 'completed' || cur.status === 'failed' || cur.status === 'stopped') {
+      runWatchError.set(null);
+      return;
+    }
+    watchTrainingRun(cur.id, ctx, deps.captureToken());
   }
 
   async function confirmAndStartFineTune(): Promise<void> {
@@ -709,7 +727,7 @@ export function createReviewAndEvalState(deps: ReviewGateDeps) {
     fineTuneImgsz, fineTuneLr0, fineTuneDevice, confirmFineTuneOpen, pendingTrainConfig, pendingLaunchContext,
     startingRun, startRunError, activeRun, launchedRunContext, runWatchError, stoppingRun,
     refreshJobPreview, exportReviewedDataset, requestFineTuneConfirmation, cancelFineTuneConfirmation,
-    confirmAndStartFineTune, openRunEvaluation, stopActiveRun,
+    confirmAndStartFineTune, retryRunWatch, openRunEvaluation, stopActiveRun,
     evalDatasetId, evalBeforeModelId, evalAfterModelId, evalSplit, evalImgsz, evalConf, evalIou,
     evalClassMismatch, evaluating, evalError, evalResult, evalResultContext, runEvaluation,
     resetAllStep34, disposeStep34,
