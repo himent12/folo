@@ -64,7 +64,7 @@ class TestWbfEnsemble(unittest.TestCase):
 
         expected_scores = {
             "avg": ws_sum / sum(weights),  # 1.8 / 2.5 = 0.72
-            "max": 0.8,
+            "max": ws0 / max(weights),  # 1.2 / 1.5 = 0.8
             "box_and_model_avg": (ws_sum / (1.5 + 1.0)) * ((1.5 + 1.0) / 2.5),  # 0.72
         }
 
@@ -138,12 +138,12 @@ class TestWbfEnsemble(unittest.TestCase):
 
         expected_a_scores = {
             "avg": a_ws / total_w,  # 0.8
-            "max": 0.9,
+            "max": 1.8 / 2.0,  # 0.9
             "box_and_model_avg": (a_ws / total_w) * (total_w / total_w),  # 0.8
         }
         expected_b_scores = {
-            "avg": 1.0,  # clamped from 4.8 / 4.5 = 1.0666...
-            "max": 0.95,
+            "avg": 1.0,  # clamped from (4.8 / 3) * min(3, 3) / 4.5 = 1.0666...
+            "max": 1.9 / 2.0,  # 0.95
             "box_and_model_avg": (b_ws / b_sum_w) * (b_distinct_w / total_w),
         }
 
@@ -172,6 +172,52 @@ class TestWbfEnsemble(unittest.TestCase):
                     self.assertAlmostEqual(got, exp, places=12)
                 self.assertAlmostEqual(det_a["score"], expected_a_scores[conf_type], places=12)
                 self.assertAlmostEqual(det_b["score"], expected_b_scores[conf_type], places=12)
+
+    def test_avg_box_count_correction_and_weighted_max_conf(self) -> None:
+        # 1) Single model emitting two overlapping 0.3 boxes: num_boxes (2) > num_models (1)
+        #    `avg` MUST normalize to (0.6 / 2) * min(1, 2) / 1.0 = 0.3 (not 0.6).
+        single_dup = [
+            {"image_id": 1, "category_id": 1, "bbox": [10.0, 10.0, 50.0, 50.0], "score": 0.3},
+            {"image_id": 1, "category_id": 1, "bbox": [11.0, 11.0, 50.0, 50.0], "score": 0.3},
+        ]
+        # 2) Three uniform models emitting 4 overlapping 0.3 boxes: num_boxes (4) > num_models (3)
+        #    `avg` MUST normalize to (1.2 / 4) * min(3, 4) / 3.0 = 0.3 (not 0.4).
+        three_m0 = [
+            {"image_id": 2, "category_id": 1, "bbox": [10.0, 10.0, 50.0, 50.0], "score": 0.3},
+            {"image_id": 2, "category_id": 1, "bbox": [11.0, 10.0, 50.0, 50.0], "score": 0.3},
+        ]
+        three_m1 = [{"image_id": 2, "category_id": 1, "bbox": [10.0, 11.0, 50.0, 50.0], "score": 0.3}]
+        three_m2 = [{"image_id": 2, "category_id": 1, "bbox": [11.0, 11.0, 50.0, 50.0], "score": 0.3}]
+
+        # 3) `max` with non-uniform weights=[2.0, 1.0]:
+        #    - Model 1 lone 0.8 -> max_ws / max_weight = (1.0 * 0.8) / 2.0 = 0.4.
+        #    - Model 0 (0.6, ws=1.2) + Model 1 (0.9, ws=0.9) -> max_ws / max_weight = 1.2 / 2.0 = 0.6.
+        wm0 = [
+            {"image_id": 3, "category_id": 1, "bbox": [100.0, 100.0, 50.0, 50.0], "score": 0.6},
+        ]
+        wm1 = [
+            {"image_id": 3, "category_id": 1, "bbox": [10.0, 10.0, 50.0, 50.0], "score": 0.8},
+            {"image_id": 3, "category_id": 1, "bbox": [102.0, 102.0, 50.0, 50.0], "score": 0.9},
+        ]
+
+        for use_numpy in self._backends():
+            out_single, _ = wbf.fuse_detections([single_dup], conf_type="avg", use_numpy=use_numpy)
+            self.assertEqual(len(out_single), 1)
+            self.assertAlmostEqual(out_single[0]["score"], 0.3, places=12)
+
+            out_three, _ = wbf.fuse_detections(
+                [three_m0, three_m1, three_m2], conf_type="avg", use_numpy=use_numpy
+            )
+            self.assertEqual(len(out_three), 1)
+            self.assertAlmostEqual(out_three[0]["score"], 0.3, places=12)
+
+            out_wmax, _ = wbf.fuse_detections(
+                [wm0, wm1], weights=[2.0, 1.0], conf_type="max", use_numpy=use_numpy
+            )
+            self.assertEqual(len(out_wmax), 2)
+            by_x = {("lone" if d["bbox"][0] < 50.0 else "pair"): d for d in out_wmax}
+            self.assertAlmostEqual(by_x["lone"]["score"], 0.4, places=12)
+            self.assertAlmostEqual(by_x["pair"]["score"], 0.6, places=12)
 
     def test_min_models_filters_single_model_hallucinations(self) -> None:
         # 3 models:
@@ -337,8 +383,10 @@ class TestWbfEnsemble(unittest.TestCase):
             {"image_id": 1, "category_id": 1, "bbox": [10, 10, -5.0, 20], "score": 0.01},
             {"image_id": 1, "category_id": 1, "bbox": [10, 10, 20, 0.0], "score": 0.8},
             {"image_id": 1, "category_id": 1, "bbox": [10, 10, 20, -1.0], "score": 0.8},
-            # Area overflow
+            # Area overflow & float64 precision absorption (x + bw == x)
             {"image_id": 1, "category_id": 1, "bbox": [0.0, 0.0, 1e200, 1e200], "score": 0.8},
+            {"image_id": 1, "category_id": 1, "bbox": [1e16, 0.0, 1.0, 10.0], "score": 0.8},
+            {"image_id": 1, "category_id": 1, "bbox": [0.0, 1e16, 10.0, 1.0], "score": 0.8},
             # Out-of-range scores
             {"image_id": 1, "category_id": 1, "bbox": [10, 10, 20, 20], "score": -0.01},
             {"image_id": 1, "category_id": 1, "bbox": [10, 10, 20, 20], "score": 1.0001},
@@ -411,14 +459,31 @@ class TestWbfEnsemble(unittest.TestCase):
             wbf.fuse_files([m0_path, m1_path], out_fail, val_images_dir=val_dir)
         self.assertFalse(out_fail.exists())
 
-        # Fail closed on empty guard reference or --exclude-val without guard.
+        # Fail closed on missing guard paths.
+        with self.assertRaises(FileNotFoundError):
+            wbf.fuse_files([m0_path, m1_path], out_fail, val_annotations=self.root / "missing_val.json")
+        with self.assertRaises(FileNotFoundError):
+            wbf.fuse_files([m0_path, m1_path], out_fail, val_images_dir=self.root / "missing_val_dir")
+        with self.assertRaises(FileNotFoundError):
+            wbf.fuse_files([m0_path, m1_path], out_fail, forbidden_ids_path=self.root / "missing_forb.txt")
+
+        # Fail closed on empty guard references or --exclude-val without guard.
+        empty_dir = self.root / "empty_val_dir"
+        empty_dir.mkdir(parents=True, exist_ok=True)
+        empty_forb = self.root / "empty_forb.txt"
+        empty_forb.write_text("# comment only\n\n", encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "Validation leakage guard is empty"):
             wbf.fuse_files([m0_path, m1_path], out_fail, val_annotations=empty_val)
+        with self.assertRaisesRegex(ValueError, "Validation leakage guard is empty"):
+            wbf.fuse_files([m0_path, m1_path], out_fail, val_images_dir=empty_dir)
+        with self.assertRaisesRegex(ValueError, "Validation leakage guard is empty"):
+            wbf.fuse_files([m0_path, m1_path], out_fail, forbidden_ids_path=empty_forb)
         with self.assertRaisesRegex(ValueError, "--exclude-val requires"):
             wbf.fuse_files([m0_path, m1_path], out_fail, exclude_val=True)
 
-        # Opt-in --exclude-val strips both val2017 images cleanly.
+        # Opt-in --exclude-val strips both val2017 images cleanly (and overwrites existing output atomically).
         out_clean = self.root / "clean.json"
+        out_clean.write_text('[{"stale": true}]\n', encoding="utf-8")
         summary = wbf.fuse_files(
             [m0_path, m1_path],
             out_clean,
@@ -431,6 +496,8 @@ class TestWbfEnsemble(unittest.TestCase):
         self.assertEqual(summary["fused_boxes"], 1)
         loaded = json.loads(out_clean.read_text(encoding="utf-8"))
         self.assertEqual([d["image_id"] for d in loaded], [500])
+        leftovers = [p.name for p in out_clean.parent.iterdir() if p.name.startswith(".clean.json.")]
+        self.assertEqual(leftovers, [])
 
     def test_cli_and_integration_roundtrip_to_make_pseudo_dataset(self) -> None:
         cats = [

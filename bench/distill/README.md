@@ -19,17 +19,20 @@ they import `coco.py`, `dump.py` and `post.py` from `../fusion/`. Packages: nump
 
 To generate high-precision pseudo-labels for COCO `unlabeled2017` from multiple teacher checkpoints (for example `folo2-x`, `folo2-l`, and `folo2-s`) with zero `val2017` leakage:
 
+1. Prepare a COCO-layout folder (e.g. `datasets/coco_unlabeled/`) for `folo val --split test --save-json`: link or mount `datasets/coco/unlabeled2017` at `datasets/coco_unlabeled/test`, and write `datasets/coco_unlabeled/annotations/instances_test.json` combining `images` from `image_info_unlabeled2017.json`, `"annotations": []`, and `categories` from `instances_train2017.json`. (For a single teacher streaming JSONL directly over an image folder, use [`pseudo_label.py`](pseudo_label.py) / `folo predict` instead.)
+2. Run 4-view pyramid TTA per teacher, fuse the COCO results JSON files with [`wbf_ensemble.py`](wbf_ensemble.py), and export the merged training split with [`make_pseudo_dataset.py`](make_pseudo_dataset.py):
+
 ```bash
-# 1. Run 4-view pyramid TTA per teacher and save COCO results JSON
-folo val --model folo2-x.folo --data coco_unlabeled.yaml --split unlabeled \
+# 1. Export 4-view pyramid TTA COCO results JSON per teacher on the prepared test split
+folo val --model folo2-x.folo --data datasets/coco_unlabeled --split test \
   --pyramid-sizes 576,640,832,1152 --refine-pyramid --conf 0.05 \
   --save-json runs/pseudo/folo2_x.json
 
-folo val --model folo2-l.folo --data coco_unlabeled.yaml --split unlabeled \
+folo val --model folo2-l.folo --data datasets/coco_unlabeled --split test \
   --pyramid-sizes 576,640,832,1152 --refine-pyramid --conf 0.05 \
   --save-json runs/pseudo/folo2_l.json
 
-folo val --model folo2-s.folo --data coco_unlabeled.yaml --split unlabeled \
+folo val --model folo2-s.folo --data datasets/coco_unlabeled --split test \
   --pyramid-sizes 576,640,832,1152 --refine-pyramid --conf 0.05 \
   --save-json runs/pseudo/folo2_s.json
 
@@ -57,7 +60,7 @@ python bench/distill/make_pseudo_dataset.py \
   --output datasets/coco_pseudo_wbf
 ```
 
-`wbf_ensemble.py` uses pure Python with an automatic NumPy fast path when NumPy is installed, rejects non-finite or degenerate boxes (`w <= 0` / `h <= 0` or out-of-range scores), and writes `--output` atomically.
+`wbf_ensemble.py` uses pure Python with an automatic NumPy fast path when NumPy is installed, rejects non-finite or degenerate boxes (`w <= 0` / `h <= 0` or out-of-range scores), and writes `--output` atomically. Under `--conf-type avg`, cluster scores apply WBF's box-count correction `(sum(w_i * s_i) / num_boxes) * min(num_models, num_boxes) / sum(all_weights)`; `--conf-type box_and_model_avg` averages box scores weighted strictly by distinct participating models; `--conf-type max` computes `max(w_i * s_i) / max(all_weights)`.
 
 Run tests with `python -m unittest discover -s bench/distill -p "test_*.py" -v`.
 

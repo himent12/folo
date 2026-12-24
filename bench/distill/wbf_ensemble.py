@@ -117,9 +117,11 @@ def write_json_atomic(path: Path, payload: Any) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp_path, path)
-    except Exception:
-        if tmp_path.exists():
+    except BaseException:
+        try:
             tmp_path.unlink()
+        except OSError:
+            pass
         raise
 
 
@@ -128,15 +130,27 @@ def _cluster_final_score(
     conf_type: str,
     sum_ws: float,
     sum_w: float,
-    max_score: float,
+    max_ws: float,
+    num_boxes: int,
+    num_models: int,
     models: set[int],
     weights: list[float],
     total_weight: float,
+    max_weight: float,
 ) -> float:
+    """Compute final fused cluster confidence per WBF `conf_type`.
+
+    - `avg`: `(sum(w_i * s_i) / num_boxes) * min(num_models, num_boxes) / sum(all_weights)`.
+      Matches Solovyev et al.'s WBF box-count correction so > `num_models` boxes in
+      a cluster cannot inflate confidence beyond the mean weighted score.
+    - `max`: `max(w_i * s_i) / max(all_weights)`, preserving per-model weights.
+    - `box_and_model_avg`: `(sum(w_i * s_i) / sum(w_i)) * (sum(distinct_model_weights) / sum(all_weights))`,
+      averaging per-box score while weighting consensus strictly by distinct models.
+    """
     if conf_type == "avg":
-        raw = sum_ws / total_weight
+        raw = (sum_ws / num_boxes) * min(num_models, num_boxes) / total_weight
     elif conf_type == "max":
-        raw = max_score
+        raw = max_ws / max_weight
     elif conf_type == "box_and_model_avg":
         distinct_weight = sum(weights[m] for m in models)
         raw = (sum_ws / sum_w) * (distinct_weight / total_weight)
@@ -152,11 +166,11 @@ def _cluster_final_score(
 def _fuse_group_python(
     candidates: list[tuple[float, float, int, float, float, float, float, float, int]],
     iou_thr: float,
-) -> list[tuple[float, float, float, float, float, float, float, set[int]]]:
+) -> list[tuple[float, float, float, float, float, float, float, int, set[int]]]:
     """Pure-Python WBF clustering for one (image_id, category_id) group.
 
     Returns per-cluster tuples:
-    `(cx1, cy1, cx2, cy2, sum_ws, sum_w, max_score, models)`.
+    `(cx1, cy1, cx2, cy2, sum_ws, sum_w, max_ws, num_boxes, models)`.
     """
     # Parallel lists keep the hot inner loop free of per-cluster attribute lookups.
     c_x1: list[float] = []
@@ -174,10 +188,11 @@ def _fuse_group_python(
     c_sum_w_y1: list[float] = []
     c_sum_w_x2: list[float] = []
     c_sum_w_y2: list[float] = []
-    c_max_s: list[float] = []
+    c_max_ws: list[float] = []
+    c_count: list[int] = []
     c_models: list[set[int]] = []
 
-    for ws, score, model_idx, x1, y1, x2, y2, weight, _orig_idx in candidates:
+    for ws, _score, model_idx, x1, y1, x2, y2, weight, _orig_idx in candidates:
         area = (x2 - x1) * (y2 - y1)
         best_idx = -1
         best_iou = -1.0
@@ -218,7 +233,8 @@ def _fuse_group_python(
             c_sum_w_y1.append(weight * y1)
             c_sum_w_x2.append(weight * x2)
             c_sum_w_y2.append(weight * y2)
-            c_max_s.append(score)
+            c_max_ws.append(ws)
+            c_count.append(1)
             c_models.append({model_idx})
         else:
             new_ws = c_sum_ws[best_idx] + ws
@@ -242,8 +258,9 @@ def _fuse_group_python(
             c_sum_w_y1[best_idx] = sw_y1
             c_sum_w_x2[best_idx] = sw_x2
             c_sum_w_y2[best_idx] = sw_y2
-            if score > c_max_s[best_idx]:
-                c_max_s[best_idx] = score
+            if ws > c_max_ws[best_idx]:
+                c_max_ws[best_idx] = ws
+            c_count[best_idx] += 1
             c_models[best_idx].add(model_idx)
 
             if new_ws > 0.0:
@@ -271,7 +288,8 @@ def _fuse_group_python(
             c_y2[i],
             c_sum_ws[i],
             c_sum_w[i],
-            c_max_s[i],
+            c_max_ws[i],
+            c_count[i],
             c_models[i],
         )
         for i in range(len(c_x1))
@@ -281,7 +299,7 @@ def _fuse_group_python(
 def _fuse_group_numpy(
     candidates: list[tuple[float, float, int, float, float, float, float, float, int]],
     iou_thr: float,
-) -> list[tuple[float, float, float, float, float, float, float, set[int]]]:
+) -> list[tuple[float, float, float, float, float, float, float, int, set[int]]]:
     """NumPy-accelerated WBF clustering matching `_fuse_group_python` in float64."""
     assert _np is not None
     n = len(candidates)
@@ -301,11 +319,12 @@ def _fuse_group_numpy(
     c_sum_w_y1: list[float] = []
     c_sum_w_x2: list[float] = []
     c_sum_w_y2: list[float] = []
-    c_max_s: list[float] = []
+    c_max_ws: list[float] = []
+    c_count: list[int] = []
     c_models: list[set[int]] = []
     n_clusters = 0
 
-    for ws, score, model_idx, x1, y1, x2, y2, weight, _orig_idx in candidates:
+    for ws, _score, model_idx, x1, y1, x2, y2, weight, _orig_idx in candidates:
         area = (x2 - x1) * (y2 - y1)
         best_idx = -1
 
@@ -341,7 +360,8 @@ def _fuse_group_numpy(
             c_sum_w_y1.append(weight * y1)
             c_sum_w_x2.append(weight * x2)
             c_sum_w_y2.append(weight * y2)
-            c_max_s.append(score)
+            c_max_ws.append(ws)
+            c_count.append(1)
             c_models.append({model_idx})
         else:
             new_ws = c_sum_ws[best_idx] + ws
@@ -365,8 +385,9 @@ def _fuse_group_numpy(
             c_sum_w_y1[best_idx] = sw_y1
             c_sum_w_x2[best_idx] = sw_x2
             c_sum_w_y2[best_idx] = sw_y2
-            if score > c_max_s[best_idx]:
-                c_max_s[best_idx] = score
+            if ws > c_max_ws[best_idx]:
+                c_max_ws[best_idx] = ws
+            c_count[best_idx] += 1
             c_models[best_idx].add(model_idx)
 
             if new_ws > 0.0:
@@ -394,7 +415,8 @@ def _fuse_group_numpy(
             float(c_y2[i]),
             c_sum_ws[i],
             c_sum_w[i],
-            c_max_s[i],
+            c_max_ws[i],
+            c_count[i],
             c_models[i],
         )
         for i in range(n_clusters)
@@ -421,6 +443,7 @@ def fuse_detections(
     num_models = len(model_detections)
     model_weights = validate_weights(weights, num_models)
     total_weight = sum(model_weights)
+    max_weight = max(model_weights)
     if not math.isfinite(total_weight) or total_weight <= 0.0:
         raise ValueError(f"Sum of model weights must be finite and > 0, got {total_weight}")
 
@@ -523,6 +546,10 @@ def fuse_detections(
                 raise ValueError(
                     f"Model {model_idx} detection[{det_idx}] bbox corners or area overflow float64: {bbox!r}"
                 )
+            if x2 <= x or y2 <= y:
+                raise ValueError(
+                    f"Model {model_idx} detection[{det_idx}] bbox width/height absorbed in float64: {bbox!r}"
+                )
 
             if val_guard_requested:
                 is_val = (
@@ -577,7 +604,7 @@ def fuse_detections(
         else:
             clusters = _fuse_group_python(candidates, iou_thr_f)
 
-        for cx1, cy1, cx2, cy2, sum_ws, sum_w, max_s, models in clusters:
+        for cx1, cy1, cx2, cy2, sum_ws, sum_w, max_ws, num_boxes, models in clusters:
             total_clusters += 1
             n_distinct = len(models)
             if n_distinct >= 2:
@@ -590,10 +617,13 @@ def fuse_detections(
                 conf_type=conf_type,
                 sum_ws=sum_ws,
                 sum_w=sum_w,
-                max_score=max_s,
+                max_ws=max_ws,
+                num_boxes=num_boxes,
+                num_models=num_models,
                 models=models,
                 weights=model_weights,
                 total_weight=total_weight,
+                max_weight=max_weight,
             )
             if n_distinct >= 2:
                 consensus_boxes += 1
