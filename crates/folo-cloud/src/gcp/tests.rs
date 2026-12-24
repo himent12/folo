@@ -262,3 +262,95 @@ fn failure_mapping_secret_scrubbing_and_startup_script() {
         assert_eq!(res, Ok(()), "{script}");
     }
 }
+
+#[test]
+fn blackwell_catalog_parse_offer_and_launch_payload() {
+    const GIB: u64 = 1 << 30;
+    let f = Fixture::serve(vec![
+        oauth_ok(),
+        Answer::json(
+            200,
+            r#"{"items":[{"name":"nvidia-l4"},{"name":"nvidia-rtx-pro-6000"},{"name":"nvidia-h100-80gb"},{"name":"nvidia-b200"}]}"#,
+        ),
+        Answer::json(200, r#"{"name":"folo-worker-allow-7878"}"#),
+        Answer::json(200, r#"{"name":"op-g4","status":"DONE"}"#),
+        Answer::json(200, r#"{"name":"folo-worker-allow-7878"}"#),
+        Answer::json(200, r#"{"name":"op-a4","status":"DONE"}"#),
+    ]);
+    let (gcp, v) = (Gcp::with_urls(f.base(), f.url("/token")), adc_values("my-proj", Some("us-central1-a")));
+    let offers = gcp.offers(&v).unwrap();
+    let summary: Vec<(&str, &str, u64, &str)> = offers
+        .iter()
+        .map(|o| (o.id.as_str(), o.gpu.as_str(), o.vram_bytes, o.detail.as_deref().unwrap_or("")))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            ("nvidia-l4@spot", "L4", 24 * GIB, "Spot (preemptible) · g2-standard-4"),
+            ("nvidia-l4@standard", "L4", 24 * GIB, "Standard · g2-standard-4"),
+            (
+                "nvidia-rtx-pro-6000@spot",
+                "RTX PRO 6000 Blackwell",
+                96 * GIB,
+                "Spot (preemptible) · g4-standard-48"
+            ),
+            ("nvidia-h100-80gb@spot", "H100 80GB", 80 * GIB, "Spot (preemptible) · a3-highgpu-1g"),
+            ("nvidia-rtx-pro-6000@standard", "RTX PRO 6000 Blackwell", 96 * GIB, "Standard · g4-standard-48"),
+            ("nvidia-b200@spot", "B200 180GB Blackwell", 180 * GIB, "Spot (preemptible) · a4-highgpu-1g"),
+        ]
+    );
+
+    let (g4_spot, tier) = offers::parse_offer("nvidia-rtx-pro-6000@spot").unwrap();
+    assert_eq!(
+        (
+            g4_spot.machine_type,
+            g4_spot.attach_accelerator,
+            g4_spot.default_image,
+            g4_spot.boot_disk_type,
+            tier
+        ),
+        ("g4-standard-48", false, IMAGE_G2, "hyperdisk-balanced", offers::Tier::Spot)
+    );
+    let (g4_std, tier) = offers::parse_offer("nvidia-rtx-pro-6000@standard").unwrap();
+    assert_eq!((g4_std.machine_type, tier), ("g4-standard-48", offers::Tier::Standard));
+    let (b200_spot, tier) = offers::parse_offer("nvidia-b200@spot").unwrap();
+    assert_eq!(
+        (
+            b200_spot.machine_type,
+            b200_spot.attach_accelerator,
+            b200_spot.default_image,
+            b200_spot.boot_disk_type,
+            tier
+        ),
+        ("a4-highgpu-1g", false, IMAGE, "hyperdisk-balanced", offers::Tier::Spot)
+    );
+    assert!(offers::parse_offer("nvidia-b200@standard").is_none());
+    assert_eq!(
+        gcp.launch(&v, &test_spec("folo-b200-std", "nvidia-b200@standard", 50)).unwrap_err().kind,
+        ErrorKind::NoOffer
+    );
+
+    assert_eq!(gcp.launch(&v, &test_spec("folo-g4-1", "nvidia-rtx-pro-6000@spot", 60)).unwrap(), "folo-g4-1");
+    assert_eq!(gcp.launch(&v, &test_spec("folo-a4-1", "nvidia-b200@spot", 80)).unwrap(), "folo-a4-1");
+    let bodies: Vec<_> = f
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "POST" && r.path.ends_with("/instances"))
+        .map(|r| r.json())
+        .collect();
+    assert_eq!(bodies.len(), 2);
+    assert_eq!(bodies[0]["machineType"], "zones/us-central1-a/machineTypes/g4-standard-48");
+    assert_eq!(bodies[0]["disks"][0]["initializeParams"]["sourceImage"], IMAGE_G2);
+    assert_eq!(
+        bodies[0]["disks"][0]["initializeParams"]["diskType"],
+        "zones/us-central1-a/diskTypes/hyperdisk-balanced"
+    );
+    assert!(bodies[0].get("guestAccelerators").is_none());
+    assert_eq!(bodies[1]["machineType"], "zones/us-central1-a/machineTypes/a4-highgpu-1g");
+    assert_eq!(bodies[1]["disks"][0]["initializeParams"]["sourceImage"], IMAGE);
+    assert_eq!(
+        bodies[1]["disks"][0]["initializeParams"]["diskType"],
+        "zones/us-central1-a/diskTypes/hyperdisk-balanced"
+    );
+    assert!(bodies[1].get("guestAccelerators").is_none());
+}

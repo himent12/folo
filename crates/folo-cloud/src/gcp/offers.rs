@@ -7,6 +7,8 @@ use super::{Gcp, IMAGE, IMAGE_G2};
 use crate::{Error, ErrorKind, Result};
 
 const GIB: u64 = 1 << 30;
+const DISK_PD_BALANCED: &str = "pd-balanced";
+const DISK_HYPERDISK_BALANCED: &str = "hyperdisk-balanced";
 
 /// GCE provisioning tier for an offer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,11 +46,13 @@ pub(crate) struct GpuProfile {
     pub accelerator: &'static str,
     pub display_name: &'static str,
     pub machine_type: &'static str,
-    /// True for N1-attached GPUs (`guestAccelerators` required); false for G2/A2/A3 where the machine type embeds the GPU.
+    /// True for N1-attached GPUs (`guestAccelerators` required); false for G2/G4/A2/A3/A4 where the machine type embeds the GPU.
     pub attach_accelerator: bool,
     /// Default GCP boot image family compatible with this machine series (overridable via `FOLO_CLOUD_GCP_IMAGE`).
     pub default_image: &'static str,
-    /// Whether this machine type supports `STANDARD` on-demand provisioning without a reservation (false for `a3-highgpu-1g`).
+    /// GCE boot disk type supported by this machine series (`hyperdisk-balanced` for G4/A4, `pd-balanced` for N1/G2/A2/A3).
+    pub boot_disk_type: &'static str,
+    /// Whether this machine type supports `STANDARD` on-demand provisioning without a reservation (false for `a3-highgpu-1g` and `a4-highgpu-1g`).
     pub supports_standard: bool,
     pub vram_gib: u64,
     /// Reference US on-demand hourly price (USD, GPU + host VM combined).
@@ -58,10 +62,10 @@ pub(crate) struct GpuProfile {
 }
 
 macro_rules! gpu_profiles {
-    ($(($accel:expr, $name:expr, $mach:expr, $attach:expr, $img:expr, $std:expr, $vram:expr, $std_p:expr, $spot_p:expr)),* $(,)?) => {
+    ($(($accel:expr, $name:expr, $mach:expr, $attach:expr, $img:expr, $disk:expr, $std:expr, $vram:expr, $std_p:expr, $spot_p:expr)),* $(,)?) => {
         &[$(GpuProfile {
             accelerator: $accel, display_name: $name, machine_type: $mach, attach_accelerator: $attach,
-            default_image: $img, supports_standard: $std, vram_gib: $vram,
+            default_image: $img, boot_disk_type: $disk, supports_standard: $std, vram_gib: $vram,
             standard_usd_hr: $std_p, spot_usd_hr: $spot_p,
         }),*]
     };
@@ -69,12 +73,47 @@ macro_rules! gpu_profiles {
 
 /// NVIDIA GPU profiles FOLO knows how to launch on Compute Engine.
 pub(crate) const PROFILES: &[GpuProfile] = gpu_profiles![
-    ("nvidia-tesla-t4", "Tesla T4", "n1-standard-4", true, IMAGE, true, 16, 0.54, 0.16),
-    ("nvidia-l4", "L4", "g2-standard-4", false, IMAGE_G2, true, 24, 0.71, 0.28),
-    ("nvidia-tesla-v100", "Tesla V100", "n1-standard-8", true, IMAGE, true, 16, 2.86, 0.86),
-    ("nvidia-tesla-a100", "A100 40GB", "a2-highgpu-1g", false, IMAGE, true, 40, 3.67, 1.10),
-    ("nvidia-a100-80gb", "A100 80GB", "a2-ultragpu-1g", false, IMAGE, true, 80, 5.03, 1.51),
-    ("nvidia-h100-80gb", "H100 80GB", "a3-highgpu-1g", false, IMAGE, false, 80, 11.06, 3.32),
+    ("nvidia-tesla-t4", "Tesla T4", "n1-standard-4", true, IMAGE, DISK_PD_BALANCED, true, 16, 0.54, 0.16),
+    ("nvidia-l4", "L4", "g2-standard-4", false, IMAGE_G2, DISK_PD_BALANCED, true, 24, 0.71, 0.28),
+    ("nvidia-tesla-v100", "Tesla V100", "n1-standard-8", true, IMAGE, DISK_PD_BALANCED, true, 16, 2.86, 0.86),
+    ("nvidia-tesla-a100", "A100 40GB", "a2-highgpu-1g", false, IMAGE, DISK_PD_BALANCED, true, 40, 3.67, 1.10),
+    ("nvidia-a100-80gb", "A100 80GB", "a2-ultragpu-1g", false, IMAGE, DISK_PD_BALANCED, true, 80, 5.03, 1.51),
+    (
+        "nvidia-h100-80gb",
+        "H100 80GB",
+        "a3-highgpu-1g",
+        false,
+        IMAGE,
+        DISK_PD_BALANCED,
+        false,
+        80,
+        11.06,
+        3.32
+    ),
+    (
+        "nvidia-rtx-pro-6000",
+        "RTX PRO 6000 Blackwell",
+        "g4-standard-48",
+        false,
+        IMAGE_G2,
+        DISK_HYPERDISK_BALANCED,
+        true,
+        96,
+        4.50,
+        1.74
+    ),
+    (
+        "nvidia-b200",
+        "B200 180GB Blackwell",
+        "a4-highgpu-1g",
+        false,
+        IMAGE,
+        DISK_HYPERDISK_BALANCED,
+        false,
+        180,
+        16.11,
+        4.95
+    ),
 ];
 
 pub(crate) fn profile_of(accelerator: &str) -> Option<&'static GpuProfile> {

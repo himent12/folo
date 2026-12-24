@@ -393,3 +393,55 @@ fn state_find_terminate_and_secret_scrubbing() {
         !runpod(&f).launch(&values(), &spec("NVIDIA L4@secure")).unwrap_err().message.contains(&TOKEN[..8])
     );
 }
+
+#[test]
+fn blackwell_gpus_parse_with_accurate_vram_and_launch_payload() {
+    let secure = r#"{"gpus":[
+        {"id":"NVIDIA RTX PRO 6000 Blackwell Server Edition","name":"RTX PRO 6000 Blackwell","manufacturer":"NVIDIA","memory":96,"secure":true,"community":false,"price":{"secure":1.89},"availability":"HIGH"},
+        {"id":"NVIDIA B200","name":"B200","manufacturer":"NVIDIA","memory":"180","secure":true,"community":false,"price":{"secure":"4.99"},"availability":"MEDIUM"},
+        {"id":"NVIDIA GeForce RTX 5090","name":"RTX 5090","manufacturer":"NVIDIA","memory":32,"secure":true,"community":true,"price":{"secure":0.89,"community":0.69},"availability":"HIGH"}
+    ]}"#;
+    let community = r#"{"gpus":[
+        {"id":"NVIDIA GeForce RTX 5090","name":"RTX 5090","manufacturer":"NVIDIA","memory":32,"secure":true,"community":true,"price":{"secure":0.89,"community":0.69},"availability":"HIGH"}
+    ]}"#;
+    let f = catalog_fixture(Answer::json(200, secure), Answer::json(200, community));
+    let offers = runpod(&f).offers(&values()).unwrap();
+    let summary: Vec<_> = offers
+        .iter()
+        .map(|o| (o.id.as_str(), o.gpu.as_str(), o.vram_bytes, o.price_per_hour.unwrap(), o.availability))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            ("NVIDIA GeForce RTX 5090@community", "RTX 5090", 32 << 30, 0.69, CloudAvailability::High),
+            ("NVIDIA GeForce RTX 5090@secure", "RTX 5090", 32 << 30, 0.89, CloudAvailability::High),
+            (
+                "NVIDIA RTX PRO 6000 Blackwell Server Edition@secure",
+                "RTX PRO 6000 Blackwell",
+                96 << 30,
+                1.89,
+                CloudAvailability::High,
+            ),
+            ("NVIDIA B200@secure", "B200", 180 << 30, 4.99, CloudAvailability::Medium),
+        ]
+    );
+
+    let f2 = Fixture::serve(vec![
+        Answer::json(201, r#"{"id":"pod-rtx-pro-6000","status":"PROVISIONING"}"#),
+        Answer::json(201, r#"{"id":"pod-b200","status":"PROVISIONING"}"#),
+    ]);
+    let rp = runpod(&f2);
+    assert_eq!(
+        rp.launch(&values(), &spec("NVIDIA RTX PRO 6000 Blackwell Server Edition@secure")).unwrap(),
+        "pod-rtx-pro-6000"
+    );
+    assert_eq!(rp.launch(&values(), &spec("NVIDIA B200@secure")).unwrap(), "pod-b200");
+    let reqs = f2.requests();
+    assert_eq!(
+        reqs[0].json()["gpu"],
+        serde_json::json!({"id": "NVIDIA RTX PRO 6000 Blackwell Server Edition", "count": 1})
+    );
+    assert_eq!(reqs[0].json()["cloud"], "SECURE");
+    assert_eq!(reqs[1].json()["gpu"], serde_json::json!({"id": "NVIDIA B200", "count": 1}));
+    assert_eq!(reqs[1].json()["cloud"], "SECURE");
+}

@@ -308,8 +308,9 @@ when the run ends.
   (auto-detected from `quota_project_id` in ADC JSON when omitted), and optional `worker_base_url` overrides where the
   runtime downloads `install.sh` and the Linux release archive.
 - **Offers**: queries `GET /v1beta/runtimespecs` and exposes every eligible NVIDIA GPU runtime spec (`T4`, `L4`,
-  `A100`, `H100`, `G4` / `RTX PRO 6000`, etc.) with `price_per_hour: null` and `detail: "Colab Compute Units"` (since
-  Colab debits compute units from your subscription rather than USD/hour).
+  `V100`, `A100`, `H100`, and Blackwell GPUs including `G4` / `RTX_PRO_6000` / `RTX_PRO_6000_BLACKWELL` /
+  `BLACKWELL`, `B100`, `B200` / `NVIDIA_B200`, and `GB200`) with `price_per_hour: null` and
+  `detail: "Colab Compute Units"` (since Colab debits compute units from your subscription rather than USD/hour).
 - **Instance & worker**: `POST /v1beta/runtimes` provisions the runtime and polls its long-running operation to obtain
   its Jupyter `connectionInfo`. FOLO validates the HTTPS proxy URL, uploads a 256-bit `FOLO_TOKEN` and the Colab
   bootstrap script under `/content/` (`content/folo-token`, `content/folo-worker.sh`, avoiding hidden dotfiles that
@@ -447,16 +448,19 @@ Cloud credits from Google AI Ultra / Google Developer Program), and deletes the 
   token — and optional `worker_base_url`.
 - **Offers**: queries `GET /projects/{project}/zones/{zone}/acceleratorTypes` and offers `@spot` and `@standard`
   variants of every supported NVIDIA GPU available in that zone (`nvidia-tesla-t4`, `nvidia-l4`, `nvidia-tesla-v100`,
-  `nvidia-tesla-a100`, `nvidia-a100-80gb`), plus `@spot` for `nvidia-h100-80gb` (`a3-highgpu-1g`, which Google Cloud
-  restricts to Spot / Flex-start), paired with the matching GCE machine type (`n1-standard-4/8`, `g2-standard-4`,
-  `a2-highgpu-1g`, `a2-ultragpu-1g`, `a3-highgpu-1g`). Spot offers pair naturally with FOLO's automatic preemption
+  `nvidia-tesla-a100`, `nvidia-a100-80gb`, and Blackwell `nvidia-rtx-pro-6000`), plus `@spot` for `nvidia-h100-80gb`
+  (`a3-highgpu-1g`) and Blackwell `nvidia-b200` (`a4-highgpu-1g`), which Google Cloud restricts to Spot / Flex-start,
+  paired with the matching GCE machine type (`n1-standard-4/8`, `g2-standard-4`, `a2-highgpu-1g`, `a2-ultragpu-1g`,
+  `a3-highgpu-1g`, `g4-standard-48`, `a4-highgpu-1g`). Spot offers pair naturally with FOLO's automatic preemption
   checkpoint recovery (*Preemption and automatic resume*).
 - **Networking & native per-instance TLS**: before launch, FOLO ensures the `folo-worker-allow-7878` ingress firewall
   rule exists on `global/networks/default` for tag `folo-worker` and polls the GCE operation to completion (propagating
   firewall creation failures unless a concurrent caller installed the rule; if the account lacks firewall IAM
-  permissions, create that rule manually). N1/A2/A3 VMs boot Google's Deep Learning VM image and G2 (L4) VMs boot
-  Google's public Ubuntu 22.04 LTS image (`ubuntu-os-cloud`, where the startup script installs prebuilt `-gcp` NVIDIA
-  kernel modules and Vulkan/EGL driver packages automatically; overridable via `FOLO_CLOUD_GCP_IMAGE`) with a boot disk (`autoDelete: true`, minimum 50 GB), generate an ephemeral per-instance CA (`CA:TRUE`) and leaf
+  permissions, create that rule manually). N1/A2/A3/A4 VMs boot Google's Deep Learning VM image and G2 (L4) / G4
+  (RTX PRO 6000 Blackwell) VMs boot Google's public Ubuntu 22.04 LTS image (`ubuntu-os-cloud`, where the startup script
+  installs prebuilt `-gcp` NVIDIA open kernel modules and Vulkan/EGL driver packages automatically; overridable via
+  `FOLO_CLOUD_GCP_IMAGE`) with a boot disk (`autoDelete: true`, minimum 50 GB; `hyperdisk-balanced` for G4/A4 and
+  `pd-balanced` for N1/G2/A2/A3), generate an ephemeral per-instance CA (`CA:TRUE`) and leaf
   server certificate (`CA:FALSE`, `SAN=IP:<ext-ip>`, valid for at least 35 days) compatible with `rustls-webpki`,
   publish only the CA certificate PEM to GCE Guest Attributes (`folo/tls-cert`), read their 256-bit `FOLO_TOKEN` from
   instance metadata (`folo-token`), and serve HTTPS directly with `folo serve --tls-cert --tls-key --tensor-cores`. The
@@ -564,14 +568,14 @@ gcloud auth application-default login \
   --scopes=openid,https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/colaboratory
 folo cloud connect colab \
   --secret credentials_key=file:"$HOME/.config/gcloud/application_default_credentials.json"
-folo cloud offers <connection_id>       # e.g. T4@SHAPE_STANDARD, L4, A100@SHAPE_HIGHMEM, H100@SHAPE_HIGHMEM
+folo cloud offers <connection_id>       # e.g. T4@SHAPE_STANDARD, L4, A100@SHAPE_HIGHMEM, G4@SHAPE_HIGHMEM, B200
 ```
 
 **Connect Google Cloud (Compute Engine GPU VMs):**
 ```sh
 folo cloud connect gcp --set project=my-folo-project --set zone=us-central1-a \
   --secret credentials_key=file:"$HOME/.config/gcloud/application_default_credentials.json"
-folo cloud offers <connection_id>       # e.g. nvidia-l4@spot, nvidia-a100-80gb@spot, nvidia-l4@standard
+folo cloud offers <connection_id>       # e.g. nvidia-l4@spot, nvidia-rtx-pro-6000@spot, nvidia-b200@spot, nvidia-l4@standard
 ```
 
 **Connect a remote FOLO server (or a browser Colab notebook):**

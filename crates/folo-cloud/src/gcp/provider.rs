@@ -144,7 +144,7 @@ impl Provider for Gcp {
                 "initializeParams": {
                     "sourceImage": image,
                     "diskSizeGb": disk_gb.to_string(),
-                    "diskType": format!("zones/{zone}/diskTypes/pd-balanced"),
+                    "diskType": format!("zones/{zone}/diskTypes/{}", profile.boot_disk_type),
                 },
             }],
             "networkInterfaces": [{
