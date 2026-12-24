@@ -901,8 +901,9 @@ Implementation: `folo_vision::loss` (`detection_loss`, `LossConfig` with these w
 | `loss.golsd_temp` | 2.0 | softmax distillation temperature `T > 0` for GO-LSD (§7.4) |
 | `backbone_lr_scale` | 1.0 | opt-in differential LR multiplier (`> 0`) on `backbone.*` parameters (splits any optimizer group containing `backbone.*` parameters into `<group>.backbone` — leaving head-only `.cls` groups intact — and scales `bias.backbone`'s warmup start; default `1.0` keeps standard groups unchanged) |
 | `freeze_backbone_epochs` | 0 | opt-in count of initial epochs (`0..freeze_backbone_epochs`) during which `backbone.*` parameters have `requires_grad = false` and backbone BatchNorms stay in eval mode |
-| `v2_plus`, `v2_iou_head`, `v2_spd_stem`, `v2_fullpad`, `v2_mhc_neck` | none | `folo2-*` only: optional `bool` overrides on `FoloV2Config` (§11.1; rejected on `folo-*`) |
+| `v2_plus`, `v2_iou_head`, `v2_spd_stem`, `v2_fullpad`, `v2_mhc_neck`, `v2_wide_p5`, `v2_spatial_pe`, `v2_area_attn`, `v2_fdr_cls_ctx` | none | `folo2-*` only: optional `bool` overrides on `FoloV2Config` (§11.1; rejected on `folo-*`) |
 | `v2_fdr_loops` | none | `folo2-*` only: optional `usize` (`0..=8`) override for `FoloV2Config.fdr_loops` (§11.1, §11.4; rejected on `folo-*`) |
+| `v2_aifi_layers` | none | `folo2-*` only: optional `usize` (`0..=4`) override for `FoloV2Config.aifi_layers` (§11.1; rejected on `folo-*`) |
 | `iou_loss_gain` | 1.0 | loss gain for `folo2-*` opt-in `iou_head` quality branch (§11.4) |
 | `transfer_load_ema` | false | when starting from `--weights`, load `ema.*` weights (if present) instead of live weights (continuation-safe warm-start) |
 | `tiny_box_prior` | false | initialize box distances from the training labels when their mean area is at most one finest-grid cell on a run from scratch (§6.5) |

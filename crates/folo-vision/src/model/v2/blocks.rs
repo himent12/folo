@@ -647,9 +647,6 @@ impl HyperContext {
         h: usize,
         w: usize,
     ) -> Result<Option<(Tensor, Tensor)>> {
-        if self.pe.is_some() {
-            return Ok(None);
-        }
         let Some(n) = self.cpu_fast_eligible(av, b, h, w) else { return Ok(None) };
         let mut y_ctx = folo_core::cpu::take_buffer(b * self.c_g * n);
         let ((), g_scene) =

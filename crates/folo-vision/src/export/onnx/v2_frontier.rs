@@ -19,6 +19,13 @@ impl Graph {
         aa: &AreaAttentionBlock,
         x: &str,
     ) -> Result<String> {
+        if aa.channels == 0 || aa.heads == 0 || aa.areas == 0 || !aa.channels.is_multiple_of(aa.heads) {
+            return Err(folo_nn::Error::Invalid(format!(
+                "ONNX area_attention_block `{p}`: invalid channels={}, heads={}, areas={}",
+                aa.channels, aa.heads, aa.areas
+            ))
+            .into());
+        }
         let (c, heads, hd, a) = (aa.channels as i64, aa.heads as i64, aa.head_dim() as i64, aa.areas as i64);
         let qkv = self.conv(&format!("{p}.qkv"), &aa.qkv, x)?;
         let [q_sp, k_sp, v_sp] = self.split_n(&format!("{p}.qkv_split"), &qkv, &[c, c, c], 1);
@@ -78,12 +85,18 @@ impl Graph {
     }
 
     /// Emit dynamic ONNX opset-17 analytical 2-D sinusoidal PE `[1, H·W, C]` (`F32`) matching
-    /// [`crate::model::v2::build_2d_sincos_pe_vec`] for any static or dynamic `(H, W)`.
-    pub(super) fn aifi_2d_sincos_pe(&mut self, p: &str, x: &str, channels: usize) -> String {
+    /// [`crate::model::v2::build_2d_sincos_pe_vec`] for any static or dynamic `(H, W)` (`channels` must be a
+    /// positive multiple of 4).
+    pub(super) fn aifi_2d_sincos_pe(&mut self, p: &str, x: &str, channels: usize) -> Result<String> {
+        if channels == 0 || !channels.is_multiple_of(4) {
+            return Err(folo_nn::Error::Invalid(format!(
+                "ONNX aifi_2d_sincos_pe `{p}`: channels ({channels}) must be a positive multiple of 4"
+            ))
+            .into());
+        }
         let pos_dim = channels / 4;
-        let omega_vals: Vec<f32> = (0..pos_dim)
-            .map(|i| (1.0 / 10_000.0_f64.powf(i as f64 / pos_dim.max(1) as f64)) as f32)
-            .collect();
+        let omega_vals: Vec<f32> =
+            (0..pos_dim).map(|i| (1.0 / 10_000.0_f64.powf(i as f64 / pos_dim as f64)) as f32).collect();
         let omega = self.f32_init(&format!("{p}.omega"), &[1, 1, pos_dim], &omega_vals);
 
         let shape = self.op("Shape", &format!("{p}.shape"), &[x]);
@@ -116,7 +129,7 @@ impl Graph {
         let sy = self.op("Sin", &format!("{p}.sin_y"), &[&ay]);
         let cy = self.op("Cos", &format!("{p}.cos_y"), &[&ay]);
         let pe_hwc = self.concat(&format!("{p}.pe_hwc"), &[&sx, &cx, &sy, &cy], 2);
-        self.reshape(&format!("{p}.pe"), &pe_hwc, &[1, -1, channels as i64])
+        Ok(self.reshape(&format!("{p}.pe"), &pe_hwc, &[1, -1, channels as i64]))
     }
 
     fn layer_norm_f32(&mut self, p: &str, norm: &LayerNorm, x_f32: &str) -> Result<String> {

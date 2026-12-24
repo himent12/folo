@@ -146,12 +146,23 @@ impl FoloV2Model {
             hash_cba(&mut s, pe);
         }
         if let Some(aa) = &b.area_attn {
+            (aa.channels, aa.heads, aa.areas).hash(&mut s);
             for c in [&aa.qkv, &aa.pe, &aa.proj, &aa.ffn1, &aa.ffn2] {
                 hash_cba(&mut s, c);
             }
         }
         for blk in b.aifi.items() {
-            (blk.channels, blk.heads).hash(&mut s);
+            (
+                blk.channels,
+                blk.heads,
+                blk.norm1.epsilon().to_bits(),
+                blk.norm2.epsilon().to_bits(),
+                blk.norm1.weight.is_some(),
+                blk.norm1.bias.is_some(),
+                blk.norm2.weight.is_some(),
+                blk.norm2.bias.is_some(),
+            )
+                .hash(&mut s);
         }
         (
             h.reg_max,

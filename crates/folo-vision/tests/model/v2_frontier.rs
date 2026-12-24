@@ -586,6 +586,8 @@ fn frontier_int8_walk_calibration_and_fake_quant_parity() {
     let cal = quant::calibrate_v2(&m, || imgs.iter().cloned().map(Ok), Method::MinMax).unwrap();
     assert!(cal.ranges.contains_key("backbone.area_attn"));
     assert!(cal.ranges.contains_key("backbone.aifi"));
+    let sens = quant::analyze_sensitivity_v2(&m, &cal).unwrap();
+    assert!(!sens.is_empty() && sens.iter().all(|s| s.macs > 0 && s.mac_fraction.is_finite()));
 
     let x = rand_img_tensor(1, 64, 64, 409);
     let fq_feats = {
@@ -657,14 +659,21 @@ fn frontier_onnx_export_static_dynamic_o2o_half_and_ort_parity() {
     let e_o2o = m.to_onnx(&OnnxOptions::new(64)).unwrap();
     assert!(!e_dyn.bytes.is_empty() && !e_f16.bytes.is_empty() && !e_o2o.bytes.is_empty());
 
+    // Metadata omits `folo.v2.fdr_cls_ctx` when `fdr_loops == 0`.
+    let mut m_nofdr = v2_model(v2_cfg("n", 4).with_fdr_cls_ctx(true), Some(504));
+    m_nofdr.fuse().unwrap();
+    let e_nofdr = m_nofdr.to_onnx(&OnnxOptions::new(64)).unwrap();
+    assert!(!e_nofdr.metadata.contains_key("folo.v2.fdr_cls_ctx"));
+
     let Some(py) = onnx_python() else { return };
     let cases = [
-        ("o2m_raw", HeadMode::O2m, &e_raw, 1usize, 64usize, 64usize, false),
-        ("o2m_dyn", HeadMode::O2m, &e_dyn, 2, 64, 96, true),
-        ("o2o_raw", HeadMode::O2o, &e_o2o, 1, 64, 64, false),
+        ("o2m_raw", HeadMode::O2m, &e_raw, 1usize, 64usize, 64usize, false, false),
+        ("o2m_f16", HeadMode::O2m, &e_f16, 1, 64, 64, false, true),
+        ("o2m_dyn", HeadMode::O2m, &e_dyn, 2, 64, 96, true, false),
+        ("o2o_raw", HeadMode::O2o, &e_o2o, 1, 64, 64, false, false),
     ];
     let mut manifest = Vec::new();
-    for (name, mode, exp, b, h, w, decoded) in cases {
+    for (name, mode, exp, b, h, w, decoded, half) in cases {
         let model_path = dir.path().join(format!("{name}.onnx"));
         std::fs::write(&model_path, &exp.bytes).unwrap();
         let x = rand_img_tensor(b, h, w, 510 + b as u64);
@@ -707,8 +716,9 @@ fn frontier_onnx_export_static_dynamic_o2o_half_and_ort_parity() {
             "model": model_path,
             "input": in_path,
             "input_shape": [b, 3, h, w],
+            "half": half,
             "outputs": outs_meta,
-            "tol": if decoded { 2e-3 } else { 5e-4 },
+            "tol": if half { 2e-2 } else if decoded { 2e-3 } else { 5e-4 },
         }));
     }
     let mpath = dir.path().join("manifest.json");
@@ -719,10 +729,13 @@ for c in json.load(open(sys.argv[1])):
     onnx.checker.check_model(c["model"])
     sess = ort.InferenceSession(c["model"], providers=["CPUExecutionProvider"])
     x = np.fromfile(c["input"], dtype=np.float32).reshape(c["input_shape"])
+    if c["half"]:
+        x = x.astype(np.float16)
     got = sess.run(None, {"images": x})
     for g, w in zip(got, c["outputs"]):
+        assert np.all(np.isfinite(g)), f"{c['name']}.{w['name']}: non-finite output"
         want = np.fromfile(w["path"], dtype=np.float32).reshape(w["shape"])
-        diff = float(np.max(np.abs(g - want)))
+        diff = float(np.max(np.abs(g.astype(np.float32) - want)))
         assert diff <= c["tol"], f"{c['name']}.{w['name']}: max diff {diff} > {c['tol']}"
 print("OK")
 "#;
@@ -793,29 +806,52 @@ fn frontier_cpu_vs_gpu_forward_backward_plans_and_lazy_parity() {
         }
     }
 
-    // 2. Fused GPU ForwardPlans replay + lazy candidate-first parity (O2m & O2o) + AMP finiteness.
+    // 2. Fused GPU ForwardPlans replay (including alternating shapes) + non-empty lazy parity + AMP.
     let mut mf_cpu = v2_model(cfg.clone(), Some(601));
     activate_all_zero_inits(&mf_cpu, 602);
     randomize_bn_params(&mf_cpu, 604, (0.8, 1.2), (-0.1, 0.1));
+    // Bump cls biases so lazy candidate-first paths compare non-empty detections.
+    for l in &mf_cpu.head.levels {
+        if let Some(b) = &l.cls_branch.out.bias {
+            init::copy_(b, &Tensor::zeros(b.dims())).unwrap();
+        }
+    }
+    if let Some(o2o) = &mf_cpu.head.o2o_cls {
+        for ol in o2o {
+            if let Some(b) = &ol.cls_branch.out.bias {
+                init::copy_(b, &Tensor::zeros(b.dims())).unwrap();
+            }
+        }
+    }
     mf_cpu.fuse().unwrap();
     mf_cpu.eval();
     let mut mf_gpu = mf_cpu.fused_eval_clone().unwrap();
     mf_gpu.to_device(dev).unwrap();
     mf_gpu.set_forward_plans(true);
 
-    let nms = NmsConfig { conf: 0.01, iou: 0.7, max_det: 100, ..NmsConfig::default() };
+    let x_gpu_rect = rand_img_tensor(1, 64, 96, 605).to_device(dev).unwrap();
+    let nms = NmsConfig { conf: 0.25, iou: 0.7, max_det: 50, ..NmsConfig::default() };
     for mode in [HeadMode::O2m, HeadMode::O2o] {
         mf_cpu.set_head_mode(mode).unwrap();
         mf_gpu.set_head_mode(mode).unwrap();
         let _g = no_grad();
         let c_dense = mf_cpu.forward(&x_cpu).unwrap();
+        // Alternating 64×64 and 64×96 checks that AifiBlock LRU pe_cache preserves ForwardPlans without thrashing.
         let g_p1 = mf_gpu.forward(&x_gpu).unwrap();
+        let _r1 = mf_gpu.forward(&x_gpu_rect).unwrap();
         let g_p2 = mf_gpu.forward(&x_gpu).unwrap();
+        let r2 = mf_gpu.forward(&x_gpu_rect).unwrap();
         let g_p3 = mf_gpu.forward(&x_gpu).unwrap();
+        let r3 = mf_gpu.forward(&x_gpu_rect).unwrap();
         assert_eq!(
             f32s(&g_p2.box_raw.to_device(Device::Cpu).unwrap()),
             f32s(&g_p3.box_raw.to_device(Device::Cpu).unwrap()),
-            "ForwardPlans replay mismatch for {mode:?}"
+            "ForwardPlans 64x64 replay mismatch for {mode:?}"
+        );
+        assert_eq!(
+            f32s(&r2.box_raw.to_device(Device::Cpu).unwrap()),
+            f32s(&r3.box_raw.to_device(Device::Cpu).unwrap()),
+            "ForwardPlans 64x96 replay mismatch for {mode:?}"
         );
         let d_b = f32s(&c_dense.box_raw)
             .iter()
@@ -827,8 +863,17 @@ fn frontier_cpu_vs_gpu_forward_backward_plans_and_lazy_parity() {
         let det_dense_cpu = c_dense.detections(&nms, DEFAULT_IOU_FUSION_ALPHA).unwrap();
         let det_lazy_cpu = lazy_dets_v2(&mf_cpu, &x_cpu, &nms);
         let det_lazy_gpu = lazy_dets_v2(&mf_gpu, &x_gpu, &nms);
-        assert_eq!(det_dense_cpu[0].len(), det_lazy_cpu[0].len(), "CPU lazy count {mode:?}");
-        assert_eq!(det_dense_cpu[0].len(), det_lazy_gpu[0].len(), "GPU lazy count {mode:?}");
+        assert!(!det_dense_cpu[0].is_empty(), "expected non-empty detections for {mode:?}");
+        for (label, got) in [("CPU lazy", &det_lazy_cpu[0]), ("GPU lazy", &det_lazy_gpu[0])] {
+            assert_eq!(det_dense_cpu[0].len(), got.len(), "{label} count {mode:?}");
+            for (d0, d1) in det_dense_cpu[0].iter().zip(got) {
+                assert_eq!(d0.class, d1.class, "{label} class mismatch {mode:?}");
+                assert!((d0.score - d1.score).abs() < 2e-3, "{label} score diff {mode:?}");
+                for (u, v) in d0.bbox.to_array().into_iter().zip(d1.bbox.to_array()) {
+                    assert!((u - v).abs() < 2e-2, "{label} box diff {mode:?}: {u} vs {v}");
+                }
+            }
+        }
     }
 
     if ctx.caps().shader_f16 {
@@ -858,4 +903,88 @@ fn frontier_cpu_vs_gpu_forward_backward_plans_and_lazy_parity() {
         let bv16 = f32s(&o_f16.box_raw.to_dtype(DType::F32).unwrap().to_device(Device::Cpu).unwrap());
         assert!(bv16.iter().all(|v| v.is_finite()));
     }
+}
+
+#[test]
+fn fdr_cls_ctx_o2o_undetached_grad_routing_eval_parity_and_single_bn_update() {
+    let cfg =
+        v2_cfg("n", 4).with_head(HeadMode::O2o).with_iou_head(true).with_fdr_loops(1).with_fdr_cls_ctx(true);
+    let make = || {
+        let mut m = v2_model(cfg.clone(), Some(701));
+        activate_all_zero_inits(&m, 702);
+        randomize_bn_params(&m, 703, (0.8, 1.2), (-0.1, 0.1));
+        m.head.o2o_detach = false;
+        m
+    };
+    let x = rand_img_tensor(2, 64, 64, 704);
+
+    // 1. Training mode with o2o_detach = false: gradient routes into head.o2o.*.cls.* (not head.cls.*)
+    //    and box_branch BN running stats update only once per batch.
+    let m = make();
+    let m_ref = make();
+    m.train();
+    m_ref.train();
+    let out = m.forward(&x).unwrap();
+    let (o2o_box, _) = out.o2o.as_ref().expect("o2o outputs in train mode");
+    let ref_feats = m_ref.forward_features(&x).unwrap();
+    let _ = m_ref.head.forward_with_aux([&ref_feats[0], &ref_feats[1], &ref_feats[2]], true).unwrap();
+    for (a, b) in m.named_tensors().into_iter().zip(m_ref.named_tensors()) {
+        assert_eq!(a.name, b.name);
+        if a.name.starts_with("head.box.")
+            && (a.name.ends_with(".running_mean") || a.name.ends_with(".running_var"))
+        {
+            assert_eq!(f32s(&a.tensor), f32s(&b.tensor), "double BN running-stat update on `{}`", a.name);
+        }
+    }
+
+    let grads = mean_sq(o2o_box).backward().unwrap();
+    let mut o2o_cls_hit = false;
+    let mut fdr_cls_hit = false;
+    let mut backbone_hit = false;
+    for (name, p) in m.named_parameters() {
+        if name.starts_with("head.cls.") {
+            assert!(grads.get(&p).is_none(), "o2o box grad leaked into o2m `{name}`");
+        }
+        if let Some(g) = grads.get(&p) {
+            let max_g = f32s(g).into_iter().map(f32::abs).fold(0.0f32, f32::max);
+            if name.starts_with("head.o2o.") && max_g > 1e-7 {
+                o2o_cls_hit = true;
+            }
+            if name == "head.fdr.cls_proj.weight" && max_g > 1e-7 {
+                fdr_cls_hit = true;
+            }
+            if name.starts_with("backbone.") && max_g > 1e-7 {
+                backbone_hit = true;
+            }
+        }
+    }
+    assert!(o2o_cls_hit, "expected non-zero grad on head.o2o.*.cls.*");
+    assert!(fdr_cls_hit, "expected non-zero grad on head.fdr.cls_proj.weight");
+    assert!(backbone_hit, "expected backbone grad when o2o_detach = false");
+
+    // 2. Parity between training o2o box (both forward and forward_with_cross_features) and eval HeadMode::O2o.
+    let mut mf = make();
+    mf.fuse().unwrap();
+    mf.train();
+    let tr = mf.forward(&x).unwrap();
+    let (tr_cross, _) = mf.forward_with_cross_features(&x).unwrap();
+    let tr_o2o_box = &tr.o2o.as_ref().unwrap().0;
+    let tr_cross_o2o_box = &tr_cross.o2o.as_ref().unwrap().0;
+    mf.eval();
+    mf.set_head_mode(HeadMode::O2o).unwrap();
+    let (ev, ev_cross) = {
+        let _g = no_grad();
+        (mf.forward_head(&x, HeadMode::O2o).unwrap(), mf.forward_with_cross_features(&x).unwrap().0)
+    };
+    let max_diff = |a: &Tensor, b: &Tensor| {
+        f32s(a).iter().zip(f32s(b)).map(|(u, v)| (u - v).abs()).fold(0.0f32, f32::max)
+    };
+    assert!(max_diff(tr_o2o_box, &ev.box_raw) < 1e-5, "train o2o box != eval O2o box");
+    assert!(max_diff(tr_cross_o2o_box, &ev.box_raw) < 1e-5, "train cross o2o box != eval O2o box");
+    assert!(max_diff(&ev_cross.box_raw, &ev.box_raw) < 1e-5, "eval cross O2o box != eval O2o box");
+    assert!(
+        max_diff(ev_cross.iou_raw.as_ref().unwrap(), ev.iou_raw.as_ref().unwrap()) < 1e-5,
+        "eval cross O2o iou != eval O2o iou"
+    );
+    assert!(max_diff(tr_o2o_box, &tr.box_raw) > 1e-4, "o2o box must differ from o2m box with fdr_cls_ctx");
 }

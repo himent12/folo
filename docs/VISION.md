@@ -69,7 +69,7 @@ CPU int8 inference is also supported in `model::quant`):
   with softmax, FFN residual, and scene mean computed in `F32` for stability under `F16`/AMP),
   and `FullPadGate` (zero-init residual FiLM gate `feat * (1 + tanh(proj(g_scene)))`, multiplied in `F32` before casting
   back to `feat.dtype()` so small gate updates are not rounded away under `F16`/AMP).
-- **Backbone, SPD-PAN neck & `LazyAlignHead` (`mod.rs`, `head.rs`, `iou.rs`):** `NeckV2` projects lossless
+- **Backbone, SPD-PAN neck & `LazyAlignHead` (`mod.rs`, `head/`, `iou.rs`):** `NeckV2` projects lossless
   `space_to_depth_2x2(P2)` through `p2_proj` (`4·c1 → c1`) into P3 (keeping 8,400 anchors at 640×640) and applies
   `pad_p3`/`pad_p4` strictly to the `P3`/`P4` head inputs *after* `neck.down3`/`neck.down4` taps so the bottom-up neck
   stays free of float barriers by design. `LazyAlignHead` pairs a depthwise-free dense `ClsBranchV2` with `BoxBranchV2`

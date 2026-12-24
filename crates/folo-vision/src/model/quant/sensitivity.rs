@@ -353,6 +353,19 @@ impl Exec for Analyzer<'_> {
         Ok(Tensor::zeros([0]))
     }
 
+    fn finalize_v2_head_inputs(
+        &mut self,
+        _out3_raw: &SymAct,
+        _out4_raw: &SymAct,
+        _out5: Tensor,
+        _pad_p3: Option<&FullPadGate>,
+        _pad_p4: Option<&FullPadGate>,
+        _mhc_mix: &crate::model::v2::BirkhoffNeckMix,
+        _g_scene: &Tensor,
+    ) -> Result<[Tensor; 3]> {
+        Ok([Tensor::zeros([0]), Tensor::zeros([0]), Tensor::zeros([0])])
+    }
+
     fn conv_out_f32(&mut self, name: &str, conv: &ConvBnAct, parts: &[&SymAct]) -> Result<Tensor> {
         let cfg = conv.conv.config();
         let _ = self.inspect_conv(name, conv, parts, None)?;

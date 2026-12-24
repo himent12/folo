@@ -424,8 +424,10 @@ impl LazyAlignHead {
     ///
     /// When `o2o_detach` is true and autograd is enabled, gradients stop strictly at the backbone/neck feature
     /// inputs `feats` while `box_branch` weights still receive `o2o` box+DFL gradients (running `box_branch` on
-    /// the detached features). When `o2o_detach` is false or autograd is disabled, `shared_box` is reused directly
-    /// with zero redundant compute.
+    /// the detached features). When `fdr_cls_ctx` is active, `o2o` recomputes `box_branch` + FDR with its own
+    /// `o2o` class features (`head.o2o.*.cls.*`) instead of reusing `o2m`'s `shared_box`, keeping `box_branch`
+    /// BN running stats updated only once per training batch. Otherwise `shared_box` is reused directly with zero
+    /// redundant compute.
     pub fn forward_o2o(
         &self,
         feats: [&Tensor; 3],
@@ -469,19 +471,25 @@ impl LazyAlignHead {
         let (cls_parts, cls_ctx_feats): (Vec<_>, Vec<_>) = cls_res.into_iter().unzip();
         let cls_raw = Tensor::cat(&cls_parts, 2)?;
         let (box_raw, iou_raw) = match (shared_box, detach_feats) {
-            (Some(b), false) => (b.clone(), None),
-            (Some(_), true) => {
-                // Recompute on detached `feats` so `o2o` box+DFL losses train `box_branch` weights without
-                // pushing gradients into the backbone/neck, while keeping training-mode `box_branch` BN running
-                // stats updated only once per batch (from the `o2m` pass) and skipping `iou_out`.
+            (Some(b), false) if !want_cls_ctx => (b.clone(), None),
+            (Some(_), _) if is_grad_enabled() => {
+                // Recompute `box_branch` + FDR so `o2o` box+DFL losses use `cls_feats` (detached when
+                // `o2o_detach`) and `o2o`'s own `cls_ctx_feats` when `fdr_cls_ctx` is enabled, while keeping
+                // training-mode `box_branch` BN running stats updated only once per batch (from the `o2m` pass)
+                // and skipping `iou_out`.
                 let _no_bn = folo_nn::no_bn_stats_update();
                 let box_outs = Self::run_levels(false, |i| {
                     self.run_box_level(i, cls_feats[i], false, cls_ctx_feats[i].as_ref())
                 })?;
                 self.cat_box_iou(box_outs, false)?
             }
-            (None, _) => {
+            _ => {
+                // Either `shared_box` is `None`, or eval/no-grad with `want_cls_ctx` (cannot reuse `o2m`'s
+                // `shared_box` because `o2o` injects its own `cls_ctx_feats`). Guard BN running stats if
+                // `shared_box` was already computed on this batch.
+                let skip_bn = shared_box.is_some();
                 let box_outs = Self::run_levels(cpu_eval, |i| {
+                    let _no_bn = skip_bn.then(folo_nn::no_bn_stats_update);
                     self.run_box_level(i, cls_feats[i], true, cls_ctx_feats[i].as_ref())
                 })?;
                 self.cat_box_iou(box_outs, true)?

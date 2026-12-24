@@ -76,6 +76,11 @@ pub fn build_2d_sincos_pe_vec(h: usize, w: usize, c: usize) -> Vec<f32> {
 
 type PeCacheEntry = ((Device, usize, usize), Tensor);
 
+/// Bounded LRU cache capacity for [`AifiBlock`] 2-D sinusoidal PE tensors: large enough for multi-shape
+/// inference (`--rect`, TTA, 4-view pyramids) without invalidating GPU `ForwardPlans`, while preventing
+/// unbounded growth across multi-scale training.
+const PE_CACHE_CAPACITY: usize = 16;
+
 /// P5 2-D Sinusoidal-PE Transformer Encoder layer (`AIFI`) with zero-init LayerScale residuals.
 ///
 /// Tensor / child names: `norm1`, `qkv`, `proj`, `gamma1`, `norm2`, `ffn1`, `ffn2`, `gamma2`.
@@ -96,20 +101,20 @@ pub struct AifiBlock {
     pub ffn2: Linear,
     /// Zero-initialized 1-D LayerScale `[c]` on the FFN residual (`StandardGroups::bn`, no WD/Muon).
     pub gamma2: Tensor,
-    /// Feature dimension `C`.
+    /// Feature dimension `C` (positive multiple of 4, divisible by `heads`).
     pub channels: usize,
     /// Number of attention heads (`channels % heads == 0`).
     pub heads: usize,
-    /// Cached analytical 2-D sinusoidal PE `[1, H·W, C]` in `F32` for `(Device, H, W)` (not a parameter).
-    pe_cache: RwLock<Option<PeCacheEntry>>,
+    /// Bounded LRU cache of analytical 2-D sinusoidal PE `[1, H·W, C]` in `F32` keyed by `(Device, H, W)`.
+    pe_cache: RwLock<Vec<PeCacheEntry>>,
 }
 
 impl AifiBlock {
     /// Build `AifiBlock(channels, heads)` with zero-initialized `gamma1`/`gamma2`.
     pub fn new(channels: usize, heads: usize, init_ctx: &mut Init) -> Result<Self> {
-        if channels == 0 || heads == 0 || !channels.is_multiple_of(heads) {
+        if channels == 0 || !channels.is_multiple_of(4) || heads == 0 || !channels.is_multiple_of(heads) {
             return Err(Error::Invalid(format!(
-                "AifiBlock: channels ({channels}) must be positive and divisible by heads ({heads})"
+                "AifiBlock: channels ({channels}) must be a positive multiple of 4 and divisible by heads ({heads})"
             )));
         }
         Ok(Self {
@@ -123,7 +128,7 @@ impl AifiBlock {
             gamma2: Tensor::zeros([channels]).requires_grad_(),
             channels,
             heads,
-            pe_cache: RwLock::new(None),
+            pe_cache: RwLock::new(Vec::new()),
         })
     }
 
@@ -133,16 +138,42 @@ impl AifiBlock {
     }
 
     /// Return the cached analytical 2-D sinusoidal PE `[1, H·W, C]` in `F32` on `dev`.
-    pub fn cached_pe(&self, dev: Device, h: usize, w: usize) -> Result<Tensor> {
+    pub(crate) fn cached_pe(&self, dev: Device, h: usize, w: usize) -> Result<Tensor> {
         let key = (dev, h, w);
-        if let Some((k, t)) = self.pe_cache.read().expect("pe_cache poisoned").as_ref()
-            && *k == key
         {
-            return Ok(t.clone());
+            let cache = self.pe_cache.read().expect("pe_cache poisoned");
+            if let Some(pos) = cache.iter().rposition(|(k, _)| *k == key) {
+                let pe = cache[pos].1.clone();
+                if pos + 1 == cache.len() {
+                    return Ok(pe);
+                }
+                drop(cache);
+                let mut wcache = self.pe_cache.write().expect("pe_cache poisoned");
+                if let Some(wpos) = wcache.iter().rposition(|(k, _)| *k == key) {
+                    let entry = wcache.remove(wpos);
+                    let existing = entry.1.clone();
+                    wcache.push(entry);
+                    return Ok(existing);
+                }
+                return Ok(pe);
+            }
         }
-        let data = build_2d_sincos_pe_vec(h, w, self.channels);
-        let pe = Tensor::from_vec(data, [1, h * w, self.channels])?.to_device(dev)?;
-        *self.pe_cache.write().expect("pe_cache poisoned") = Some((key, pe.clone()));
+        let pe = {
+            let _g = folo_core::no_grad();
+            let data = build_2d_sincos_pe_vec(h, w, self.channels);
+            Tensor::from_vec(data, [1, h * w, self.channels])?.to_device(dev)?
+        };
+        let mut cache = self.pe_cache.write().expect("pe_cache poisoned");
+        if let Some(pos) = cache.iter().rposition(|(k, _)| *k == key) {
+            let entry = cache.remove(pos);
+            let existing = entry.1.clone();
+            cache.push(entry);
+            return Ok(existing);
+        }
+        if cache.len() >= PE_CACHE_CAPACITY {
+            cache.remove(0);
+        }
+        cache.push((key, pe.clone()));
         Ok(pe)
     }
 }
@@ -295,5 +326,25 @@ mod tests {
 
         let y_amp = folo_core::with_autocast(true, || blk.forward(&x_g)).unwrap();
         assert!(y_amp.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap().iter().all(|v| v.is_finite()));
+
+        // Channels must be a positive multiple of 4 (matching exact 4-part 2-D sincos PE).
+        assert!(AifiBlock::new(6, 2, &mut Init::new(&mut rng)).is_err());
+        assert!(AifiBlock::new(0, 1, &mut Init::new(&mut rng)).is_err());
+
+        // Bounded LRU pe_cache preserves stable TensorIds across alternating (H, W) shapes without eviction.
+        let blk2 = AifiBlock::new(8, 2, &mut Init::new(&mut rng)).unwrap();
+        let a1 = blk2.cached_pe(Device::Cpu, 2, 3).unwrap();
+        let b1 = blk2.cached_pe(Device::Cpu, 3, 2).unwrap();
+        let a2 = blk2.cached_pe(Device::Cpu, 2, 3).unwrap();
+        let b2 = blk2.cached_pe(Device::Cpu, 3, 2).unwrap();
+        assert_eq!(a1.id(), a2.id());
+        assert_eq!(b1.id(), b2.id());
+        assert_ne!(a1.id(), b1.id());
+        assert!(!a1.requires_grad() && !b1.requires_grad());
+        // Fill beyond capacity and verify LRU stays bounded at PE_CACHE_CAPACITY while keeping MRU entries.
+        for s in 1..=PE_CACHE_CAPACITY + 4 {
+            let _ = blk2.cached_pe(Device::Cpu, s, s + 1).unwrap();
+        }
+        assert_eq!(blk2.pe_cache.read().unwrap().len(), PE_CACHE_CAPACITY);
     }
 }

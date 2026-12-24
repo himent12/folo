@@ -112,7 +112,7 @@ pub(super) fn export_v2_layout(
             if cfg.aifi_layers > 0 {
                 m.insert("folo.v2.aifi_layers".into(), cfg.aifi_layers.to_string());
             }
-            if cfg.fdr_cls_ctx {
+            if cfg.fdr_loops > 0 && cfg.fdr_cls_ctx {
                 m.insert("folo.v2.fdr_cls_ctx".into(), "true".into());
             }
         },
@@ -357,7 +357,7 @@ impl Graph {
         let (mut p5, g_scene) =
             self.hyper_context("backbone.hyper", &b.hyper, &y, n.pad_p3.is_some() || n.pad_p4.is_some())?;
         if !b.aifi.is_empty() {
-            let pe = self.aifi_2d_sincos_pe("backbone.aifi", &p5, b.aifi.items()[0].channels);
+            let pe = self.aifi_2d_sincos_pe("backbone.aifi", &p5, b.aifi.items()[0].channels)?;
             for (k, blk) in b.aifi.items().iter().enumerate() {
                 p5 = self.aifi_block(&format!("backbone.aifi{k}"), blk, &p5, &pe)?;
             }
