@@ -164,7 +164,13 @@ fn omni_detect_temporal_confidence_stream_and_default_unchanged() {
         crop_rect[2].as_f64().unwrap(),
         crop_rect[3].as_f64().unwrap(),
     );
-    for d in varr(&f_hi_conf["detections"]) {
+    let hi_conf_dets = varr(&f_hi_conf["detections"]);
+    assert!(
+        !hi_conf_dets.is_empty(),
+        "expected crop detections to survive --conf 1.0 --crop-conf 0.0 inside sole crop"
+    );
+    assert_eq!(f_hi_conf["crop_stats"]["merged_detections"].as_u64(), Some(hi_conf_dets.len() as u64));
+    for d in hi_conf_dets {
         // Every surviving box with `--conf 1.0 --crop-conf 0.0` must come from inside the sole crop.
         assert!(
             d["x1"].as_f64().unwrap() >= cx1 - 1e-3

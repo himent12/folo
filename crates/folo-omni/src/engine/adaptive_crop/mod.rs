@@ -95,6 +95,12 @@ pub struct AdaptiveCropOutput {
     /// Final merged detections in original-frame pixel coordinates `[0, width] x [0, height]`,
     /// sorted deterministically by descending score.
     pub detections: Vec<Detection>,
+    /// Per-detection provenance aligned 1-to-1 with [`Self::detections`]: `true` when the merged
+    /// cluster originated from a full-frame overview detection (even if refined via box fusion with
+    /// an overlapping crop detection or clipped during border sanitization), `false` when it
+    /// originated solely from crops.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detection_from_overview: Vec<bool>,
     /// Proposed crops evaluated on this frame (`<= cfg.max_crops`).
     pub proposals: Vec<AdaptiveCropProposal>,
     /// Per-frame proposal, detection, and timing telemetry.
@@ -311,12 +317,13 @@ impl AdaptiveCropRunner {
         let t_merge = Timer::start();
         let crop_runs: Vec<(TileRect, &[Detection])> =
             per_crop_dets.iter().map(|(rect, dets)| (*rect, dets.as_slice())).collect();
-        let (detections, crop_detections_kept) = merge_full_and_crop_detections_inner(
-            full_frame_dets,
-            &crop_runs,
-            [frame.width, frame.height],
-            &cfg,
-        );
+        let (detections, detection_from_overview, crop_detections_kept) =
+            merge_full_and_crop_detections_inner(
+                full_frame_dets,
+                &crop_runs,
+                [frame.width, frame.height],
+                &cfg,
+            );
         let merge_ms = t_merge.elapsed_ms();
 
         let stats = AdaptiveCropStats {
@@ -332,7 +339,7 @@ impl AdaptiveCropRunner {
             infer_ms,
             merge_ms,
         };
-        Ok(AdaptiveCropOutput { detections, proposals, stats })
+        Ok(AdaptiveCropOutput { detections, detection_from_overview, proposals, stats })
     }
 }
 
@@ -355,15 +362,26 @@ pub fn merge_full_and_crop_detections(
     merge_full_and_crop_detections_inner(full_frame, crop_runs, frame_wh, cfg).0
 }
 
+#[cfg(test)]
+pub(crate) fn merge_full_and_crop_detections_with_origin(
+    full_frame: &[Detection],
+    crop_runs: &[(TileRect, &[Detection])],
+    frame_wh: [u32; 2],
+    cfg: &AdaptiveCropConfig,
+) -> (Vec<Detection>, Vec<bool>) {
+    let (dets, from_overview, _) = merge_full_and_crop_detections_inner(full_frame, crop_runs, frame_wh, cfg);
+    (dets, from_overview)
+}
+
 fn merge_full_and_crop_detections_inner(
     full_frame: &[Detection],
     crop_runs: &[(TileRect, &[Detection])],
     frame_wh: [u32; 2],
     cfg: &AdaptiveCropConfig,
-) -> (Vec<Detection>, usize) {
+) -> (Vec<Detection>, Vec<bool>, usize) {
     let [img_w, img_h] = frame_wh;
     if img_w == 0 || img_h == 0 || cfg.max_det == 0 {
-        return (Vec::new(), 0);
+        return (Vec::new(), Vec::new(), 0);
     }
     let (fw, fh) = (img_w as f32, img_h as f32);
     let threshold = if cfg.merge_threshold.is_finite() { cfg.merge_threshold.clamp(0.0, 1.0) } else { 0.5 };
@@ -500,32 +518,33 @@ fn merge_full_and_crop_detections_inner(
         }
     }
 
-    let mut out = Vec::with_capacity(full_clusters.len() + crop_clusters.len());
+    let mut tagged = Vec::with_capacity(full_clusters.len() + crop_clusters.len());
     for fc in full_clusters {
-        if fc.members.len() == 1 {
-            out.push(fc.orig);
+        let det = if fc.members.len() == 1 {
+            fc.orig
         } else {
-            out.push(fuse_cluster(
-                &fc.members,
-                Some((fc.orig.bbox, fc.orig_area)),
-                fw,
-                fh,
-                threshold,
-                cfg.merge_fusion,
-            ));
-        }
+            fuse_cluster(&fc.members, Some((fc.orig.bbox, fc.orig_area)), fw, fh, threshold, cfg.merge_fusion)
+        };
+        tagged.push((det, true));
     }
     for cc in crop_clusters {
-        if cc.members.len() == 1 {
-            out.push(cc.owner);
+        let det = if cc.members.len() == 1 {
+            cc.owner
         } else {
-            out.push(fuse_cluster(&cc.members, None, fw, fh, threshold, cfg.merge_fusion));
-        }
+            fuse_cluster(&cc.members, None, fw, fh, threshold, cfg.merge_fusion)
+        };
+        tagged.push((det, false));
     }
 
-    out.sort_unstable_by(cmp_det_desc);
-    out.truncate(cfg.max_det);
-    (out, crop_detections_kept)
+    tagged.sort_unstable_by(|(a, a_ov), (b, b_ov)| cmp_det_desc(a, b).then_with(|| b_ov.cmp(a_ov)));
+    tagged.truncate(cfg.max_det);
+    let mut out = Vec::with_capacity(tagged.len());
+    let mut from_overview = Vec::with_capacity(tagged.len());
+    for (det, is_ov) in tagged {
+        out.push(det);
+        from_overview.push(is_ov);
+    }
+    (out, from_overview, crop_detections_kept)
 }
 
 fn fuse_cluster(

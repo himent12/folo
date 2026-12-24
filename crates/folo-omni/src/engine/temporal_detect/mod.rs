@@ -121,6 +121,7 @@ pub(crate) struct TemporalDetectSnapshot {
     prev_prepared_prior: Option<PreparedObjectPrior>,
     prev_prepared_prior_tag: Option<PreparedPriorTag>,
     temporal_confidence: Option<TemporalConfidenceFilter>,
+    last_source_size: Option<[u32; 2]>,
     initialized: bool,
     frame_index: u64,
 }
@@ -150,6 +151,7 @@ pub struct TemporalDetectEngine<M: OmniModel> {
     pub(super) prev_prepared_prior_tag: Option<PreparedPriorTag>,
     persistence: Option<persistence::PersistentSlotBank>,
     pub(super) temporal_confidence: Option<TemporalConfidenceFilter>,
+    pub(super) last_source_size: Option<[u32; 2]>,
     pub(super) tracker: Option<OmniTracker>,
     pub(super) reliability_policy: FusionReliabilityPolicy,
     pub(super) calibration: OmniCalibration,
@@ -202,6 +204,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             prev_prepared_prior_tag: None,
             persistence: None,
             temporal_confidence: None,
+            last_source_size: None,
             tracker: None,
             reliability_policy: FusionReliabilityPolicy::default(),
             calibration: OmniCalibration::default(),
@@ -528,6 +531,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             prev_prepared_prior: self.prev_prepared_prior.clone(),
             prev_prepared_prior_tag: self.prev_prepared_prior_tag,
             temporal_confidence: self.temporal_confidence.clone(),
+            last_source_size: self.last_source_size,
             initialized: self.initialized,
             frame_index: self.frame_index,
         }
@@ -543,6 +547,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         self.prev_prepared_prior = snap.prev_prepared_prior;
         self.prev_prepared_prior_tag = snap.prev_prepared_prior_tag;
         self.temporal_confidence = snap.temporal_confidence;
+        self.last_source_size = snap.last_source_size;
         self.initialized = snap.initialized;
         self.frame_index = snap.frame_index;
         Ok(())
@@ -574,18 +579,21 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         &mut self,
         mut out: TemporalDetectOutput,
         lb: Option<Letterbox>,
+        source_size: [u32; 2],
         reset_stream_state: bool,
         prev_action_supplied: bool,
     ) -> Result<TemporalDetectOutput> {
         let [model_w, model_h] = self.rollout.omni_model().config().image_size;
         let target_wh = [model_w as u32, model_h as u32];
-        self.last_letterbox = lb;
+        let source_size_changed = self.last_source_size.is_some_and(|prev| prev != source_size);
         if let Some(ref mut filter) = self.temporal_confidence {
-            if reset_stream_state {
+            if reset_stream_state || source_size_changed {
                 filter.reset();
             }
             let _ = filter.update(&mut out.detections, target_wh)?;
         }
+        self.last_letterbox = lb;
+        self.last_source_size = Some(source_size);
         out.persistent_objects = self
             .persistence
             .as_mut()
@@ -623,7 +631,8 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         )?;
         let guard_init = self.cut_guard.prepare_reset(initial_frame)?;
         let out = self.run_cold_start_frame(&prepared_frame, seed, 0, "TemporalDetectEngine::reset")?;
-        let out = self.finalize_host_step(out, lb, true, false)?;
+        let out =
+            self.finalize_host_step(out, lb, [initial_frame.width, initial_frame.height], true, false)?;
         self.initialized = true;
         self.cut_guard.commit_reset(initial_frame, guard_init);
         Ok(out)
@@ -665,7 +674,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 next_frame_index,
                 "TemporalDetectEngine::detect_next",
             )?;
-            let out = self.finalize_host_step(out, lb, true, false)?;
+            let out = self.finalize_host_step(out, lb, [frame.width, frame.height], true, false)?;
             self.cut_guard.commit(frame, cut_eval);
             return Ok(out);
         }
@@ -684,7 +693,13 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         } else {
             self.detect_next_eager(&prepared_frame, prev_action_tensor.as_ref())?
         };
-        let out = self.finalize_host_step(out, lb, false, prev_action_tensor.is_some())?;
+        let out = self.finalize_host_step(
+            out,
+            lb,
+            [frame.width, frame.height],
+            false,
+            prev_action_tensor.is_some(),
+        )?;
         self.cut_guard.commit(frame, cut_eval);
         Ok(out)
     }

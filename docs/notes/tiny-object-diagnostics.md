@@ -230,13 +230,17 @@ crops vs. `55` passes for the dual-pass tiled workaround — **11× fewer passes
 
 **Reproducibility and overview-threshold note:** To obtain full ball precision–recall curves (`Ball AP50` and
 `NWD50(76.8)`), each run streams `--conf 0.25 --crop-conf 0.05` (with or without `--temporal-confidence`) and
-evaluates the emitted ball scores at `@0.25`, `@0.70`, and the val-frozen `@0.75` cutoff. With
+evaluates the emitted ball scores post-hoc at `@0.25`, `@0.70`, and the val-frozen `@0.75` cutoff. With
 `--temporal-confidence` enabled, `AdaptiveCropState` fixes the pre-temporal crop NMS floor at
 `min(--crop-conf, 0.05) = 0.05` and applies `--crop-conf` strictly after `TemporalConfidenceFilter::update` to
-crop-origin boxes while preserving `--conf 0.25` on overview boxes; passing `--conf 0.25 --crop-conf <cutoff>
---temporal-confidence` directly on the CLI reproduces the post-hoc cutoff counts identically (verified on `val`
-at `@0.65`: `109/180` ball hits, `102` in-ROI + `7` OOR, `60` FP, `1755/1800` player hits — exact single-box
-match). Using production `--conf 0.25` instead of `--conf 0.001` avoids feeding hundreds of sub-`0.25` overview
+crop-origin boxes while preserving `--conf 0.25` on overview-origin boxes (including fused overview+crop
+clusters). On the verified `val` run at `@0.65` (where `court.folo` emits zero overview ball boxes above
+`0.25`), passing `--conf 0.25 --crop-conf 0.65 --temporal-confidence` directly on the CLI reproduced the
+post-hoc `@0.65` counts identically (`109/180` ball hits, `102` in-ROI + `7` OOR, `60` FP, `1755/1800` player
+hits — exact single-box match); if an overview detector emits balls between `--conf` and `--crop-conf`, direct
+`--crop-conf` retains those overview-origin balls at `--conf`, so the table cutoffs below are reproduced by
+post-hoc filtering of the `--conf 0.25 --crop-conf 0.05` stream. Using production `--conf 0.25` instead of
+`--conf 0.001` avoids feeding hundreds of sub-`0.25` overview
 `ball` ghosts from `court.folo` (`320×96`) into Step-3 full-frame protection and temporal association, lifting
 both adaptive-crops-only (`primary3` Ball AP50 `0.3108 → 0.4712`) and closed-loop temporal confidence
 (`0.3718 → 0.5934`) while preserving exact `@0.25` player detections (`5147/5400`, `1757/1800`; player AP50

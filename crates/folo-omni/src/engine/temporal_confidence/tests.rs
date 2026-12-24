@@ -662,6 +662,93 @@ fn motion_gated_predictions_oscillating_target_retirement_guard_and_damping() {
         &Detection { bbox: Xyxy::new(20.0, 0.0, 10.0, 10.0), score: 0.5, class: 0 },
         wh4k
     ));
+
+    // 7. Flickering established stationary distractor (frames 0..=3 present at x=1000, frame 4
+    //    omitted, frame 5 returns) must NOT hijack or waive penalties for a nearby occluded
+    //    moving track (700 -> 760 -> 820 -> 880 -> 940 -> occluded).
+    let mut flick_f = TemporalConfidenceFilter::new(TemporalConfidenceConfig::recommended()).unwrap();
+    let track_xs = [700.0f32, 760.0, 820.0, 880.0, 940.0];
+    for (t, &mx) in track_xs.iter().enumerate() {
+        let mut dets = vec![det_center(mx, 800.0, 20.0, 20.0, 1, 0.70)];
+        if t <= 3 {
+            dets.push(det_center(1000.0, 800.0, 20.0, 20.0, 1, 0.70));
+        }
+        let _ = flick_f.update(&mut dets, wh4k).unwrap();
+    }
+    let before_flick = flick_f.active_predictions();
+    assert_eq!(before_flick.len(), 1);
+    let moving_track_id = before_flick[0].track_id;
+    // Frame 5: moving target occluded, established stationary distractor returns at x=1000 (right
+    // on the predicted center 940 + 60 = 1000).
+    let mut f5 = vec![det_center(1000.0, 800.0, 20.0, 20.0, 1, 0.70)];
+    let st5 = flick_f.update(&mut f5, wh4k).unwrap();
+    assert_eq!(
+        st5.matched_tracks, 0,
+        "returning established stationary distractor must not hijack moving track"
+    );
+    assert_eq!(
+        st5.stationary_penalized, 1,
+        "returning established stationary distractor must still be penalized"
+    );
+    assert!(f5[0].score < 0.25, "returning distractor score should remain suppressed, got {}", f5[0].score);
+    let after_flick = flick_f.active_predictions();
+    assert_eq!(after_flick.len(), 1);
+    assert_eq!(after_flick[0].track_id, moving_track_id);
+    assert_eq!(after_flick[0].missed_frames, 1);
+
+    // 8. Explicit merge provenance (`detection_from_overview`) survives `BoxFusion::Vote` coordinate
+    //    shifts, border clipping, and `TemporalConfidenceFilter::update_with_tags` reordering so
+    //    `--conf` stays bound to overview clusters while `--crop-conf` stays bound to crop clusters.
+    use crate::engine::adaptive_crop::{AdaptiveCropConfig, merge_full_and_crop_detections_with_origin};
+    use folo_vision::fusion::BoxFusion;
+    use folo_vision::tile::TileRect;
+
+    let crop_rect = TileRect { x: 100, y: 100, width: 200, height: 200 };
+    let ov_fused = Detection { bbox: Xyxy::new(150.0, 150.0, 180.0, 180.0), score: 0.65, class: 1 };
+    let ov_border = Detection { bbox: Xyxy::new(-2.0, 10.0, 28.0, 40.0), score: 0.60, class: 0 };
+    let crop_overlap = Detection { bbox: Xyxy::new(154.0, 150.0, 184.0, 180.0), score: 0.60, class: 1 };
+    let crop_only = Detection { bbox: Xyxy::new(220.0, 220.0, 240.0, 240.0), score: 0.70, class: 1 };
+    let mcfg = AdaptiveCropConfig { merge_fusion: BoxFusion::Vote, ..AdaptiveCropConfig::default() };
+    let (mut merged, mut from_ov) = merge_full_and_crop_detections_with_origin(
+        &[ov_fused, ov_border],
+        &[(crop_rect, &[crop_overlap, crop_only])],
+        [640, 480],
+        &mcfg,
+    );
+    assert_eq!(merged.len(), 3);
+    assert_eq!(from_ov.len(), 3);
+    // Raw merged order: [crop_only (0.84, cls 1), ov_fused (0.80, cls 1), ov_border (0.72, cls 0)].
+    assert_eq!(from_ov, vec![false, true, true]);
+    // Confirm vote fusion actually shifted the overview box's x1 away from 150.0 while keeping provenance.
+    let fused_idx = merged.iter().position(|d| d.bbox.x1 > 150.1 && d.bbox.x1 < 154.0).unwrap();
+    assert!(from_ov[fused_idx], "Vote-fused overview+crop box must keep overview provenance");
+    assert!(merged.iter().zip(&from_ov).any(|(d, &ov)| d.class == 0 && d.bbox.x1 == 0.0 && ov));
+    assert!(merged.iter().zip(&from_ov).any(|(d, &ov)| d.bbox.x1 == 220.0 && !ov));
+
+    // Scoping TC to class 1 drops class-1 tentative scores below unmanaged class-0 `ov_border` (0.72),
+    // forcing a full 3-cycle `[2, 0, 1]` permutation inside `update_with_tags`.
+    let mut tag_f = TemporalConfidenceFilter::new(
+        TemporalConfidenceConfig::recommended().with_target_classes(Some(vec![1])),
+    )
+    .unwrap();
+    // Atomic mismatch check leaves inputs unchanged.
+    assert!(tag_f.update_with_tags(&mut merged, &mut [true], [640, 480]).is_err());
+    let _ = tag_f.update_with_tags(&mut merged, &mut from_ov, [640, 480]).unwrap();
+    assert_eq!(
+        (merged[0].class, from_ov[0], merged[1].bbox.x1, from_ov[1], from_ov[2]),
+        (0, true, 220.0, false, true),
+        "3-cycle permutation in update_with_tags must keep tags aligned with reordered detections"
+    );
+    // With `--conf 0.25 --crop-conf 0.90`, both overview-origin boxes (fused & border-clipped)
+    // survive while the crop-only box (`0.84` -> tentative ~0.70 < 0.90) is filtered out.
+    let kept: Vec<_> =
+        merged.iter().zip(&from_ov).filter(|(d, ov)| d.score >= if **ov { 0.25 } else { 0.90 }).collect();
+    assert_eq!(
+        kept.len(),
+        2,
+        "both overview-backed boxes must survive --conf 0.25 even with --crop-conf 0.90"
+    );
+    assert!(kept.iter().all(|(_, ov)| **ov));
 }
 
 #[test]
@@ -794,7 +881,7 @@ fn temporal_detect_engine_integration_default_parity_reset_and_scene_cut() {
             .with_persistence(TemporalPersistenceConfig::default())
             .unwrap();
     let mut eng_strict =
-        TemporalDetectEngine::new(model.clone_weights().unwrap(), nms, DEFAULT_IOU_FUSION_ALPHA)
+        TemporalDetectEngine::new(model.clone_weights().unwrap(), nms.clone(), DEFAULT_IOU_FUSION_ALPHA)
             .unwrap()
             .with_tracker(OmniTrackConfig::default())
             .unwrap()
@@ -823,4 +910,62 @@ fn temporal_detect_engine_integration_default_parity_reset_and_scene_cut() {
             "Stretch persistence slot must stay bit-exact in 32x32 model coordinates"
         );
     }
+
+    // 6. Standalone `TemporalDetectEngine` with `Stretch` and default disabled scene-cut guard must
+    //    still reset `TemporalConfidenceFilter` when source input resolution changes (96x64 -> 192x128).
+    let wide_big = Image::new(192, 128, [120, 160, 200]);
+    let resize_tc_cfg = TemporalConfidenceConfig::recommended()
+        .with_stationary_grace(0)
+        .with_stationary_max_area_frac(None)
+        .with_stationary_penalty_per_repeat(2.0);
+    let mut eng_resize =
+        TemporalDetectEngine::new(model.clone_weights().unwrap(), nms.clone(), DEFAULT_IOU_FUSION_ALPHA)
+            .unwrap()
+            .with_resize_policy(OmniResizePolicy::Stretch)
+            .with_temporal_confidence(resize_tc_cfg.clone())
+            .unwrap();
+    let mut eng_same_res =
+        TemporalDetectEngine::new(model.clone_weights().unwrap(), nms.clone(), DEFAULT_IOU_FUSION_ALPHA)
+            .unwrap()
+            .with_resize_policy(OmniResizePolicy::Stretch)
+            .with_temporal_confidence(resize_tc_cfg.clone())
+            .unwrap();
+    let mut eng_fresh_tc =
+        TemporalDetectEngine::new(model.clone_weights().unwrap(), nms, DEFAULT_IOU_FUSION_ALPHA)
+            .unwrap()
+            .with_resize_policy(OmniResizePolicy::Stretch);
+
+    // Warm two 96x64 frames so stationary history is populated on `eng_resize` and `eng_same_res`,
+    // while `eng_fresh_tc` runs identical world-model frames with TC disabled until the resize boundary.
+    let _ = eng_resize.reset(&wide, 11).unwrap();
+    let _ = eng_resize.detect_next(&wide, None).unwrap();
+    let _ = eng_same_res.reset(&wide, 11).unwrap();
+    let _ = eng_same_res.detect_next(&wide, None).unwrap();
+    let _ = eng_fresh_tc.reset(&wide, 11).unwrap();
+    let _ = eng_fresh_tc.detect_next(&wide, None).unwrap();
+    eng_fresh_tc.set_temporal_confidence(Some(resize_tc_cfg)).unwrap();
+
+    // Frame 2: `eng_resize` & `eng_fresh_tc` switch to 192x128 (cut_guard disabled); `eng_same_res` stays 96x64.
+    let res2 = eng_resize.detect_next(&wide_big, None).unwrap();
+    let fresh2 = eng_fresh_tc.detect_next(&wide_big, None).unwrap();
+    let same2 = eng_same_res.detect_next(&wide, None).unwrap();
+    assert!(!res2.detections.is_empty());
+    assert_eq!(
+        res2.detections.iter().map(det_bits).collect::<Vec<_>>(),
+        fresh2.detections.iter().map(det_bits).collect::<Vec<_>>(),
+        "96x64 -> 192x128 resize must reset TemporalConfidenceFilter even with cut_guard disabled"
+    );
+    assert!(
+        res2.detections[0].score > same2.detections[0].score + 0.05,
+        "non-resized stream should carry stationary penalty ({}) while resized stream reset ({})",
+        same2.detections[0].score,
+        res2.detections[0].score
+    );
+    // Frame 3: following 192x128 frame also stays bit-identical to the fresh filter.
+    let res3 = eng_resize.detect_next(&wide_big, None).unwrap();
+    let fresh3 = eng_fresh_tc.detect_next(&wide_big, None).unwrap();
+    assert_eq!(
+        res3.detections.iter().map(det_bits).collect::<Vec<_>>(),
+        fresh3.detections.iter().map(det_bits).collect::<Vec<_>>()
+    );
 }

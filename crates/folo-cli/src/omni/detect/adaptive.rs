@@ -3,7 +3,7 @@
 //! `--crop-conf`, `--crop-track-crops`, `--overview-roi`).
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use folo_api::json;
@@ -545,53 +545,27 @@ impl AdaptiveCropState {
         }
         .map_err(|e| omni_error("omni detect", e))?;
         if let Some(ref mut tc) = self.post_tc {
-            // Preserve exact overview-vs-crop provenance across `merge_full_and_crop_detections`
-            // and `tc.update` (which mutates only `score` and order, never `class` or `bbox`) so
-            // `--conf` continues to govern overview detections while `--crop-conf` governs crops.
-            let det_full_key = |d: &Detection| {
-                (
-                    d.class,
-                    d.bbox.x1.to_bits(),
-                    d.bbox.y1.to_bits(),
-                    d.bbox.x2.to_bits(),
-                    d.bbox.y2.to_bits(),
-                    d.score.to_bits(),
-                )
-            };
-            let det_geom_key = |d: &Detection| {
-                (d.class, d.bbox.x1.to_bits(), d.bbox.y1.to_bits(), d.bbox.x2.to_bits(), d.bbox.y2.to_bits())
-            };
-            let mut full_counts: HashMap<_, usize> = HashMap::with_capacity(full_frame_dets_orig.len());
-            for d in full_frame_dets_orig {
-                *full_counts.entry(det_full_key(d)).or_insert(0) += 1;
-            }
-            let mut surviving_overview: HashMap<_, usize> = HashMap::new();
-            for d in &out.detections {
-                if let Some(cnt) = full_counts.get_mut(&det_full_key(d))
-                    && *cnt > 0
-                {
-                    *cnt -= 1;
-                    *surviving_overview.entry(det_geom_key(d)).or_insert(0) += 1;
-                }
-            }
-
-            tc.update(&mut out.detections, orig_size).map_err(|e| omni_error("omni detect", e))?;
+            // Carry explicit merge-cluster provenance (`true` for full-frame clusters, including
+            // Vote/DFL-fused or border-clipped overview boxes; `false` for crop-only clusters)
+            // across `tc.update_with_tags` so `--conf` governs overview boxes while `--crop-conf`
+            // governs crop-only boxes.
+            tc.update_with_tags(&mut out.detections, &mut out.detection_from_overview, orig_size)
+                .map_err(|e| omni_error("omni detect", e))?;
             let final_conf = self.final_conf;
             let crop_final_conf = self.crop_final_conf;
-            out.detections.retain(|d| {
-                let is_overview = if let Some(cnt) = surviving_overview.get_mut(&det_geom_key(d))
-                    && *cnt > 0
-                {
-                    *cnt -= 1;
-                    true
-                } else {
-                    false
-                };
-                let cutoff = if is_overview { final_conf } else { crop_final_conf };
-                d.score >= cutoff
-            });
-            out.detections.truncate(self.final_max_det);
-            out.stats.merged_detections = out.detections.len();
+            let mut write = 0usize;
+            for read in 0..out.detections.len() {
+                let cutoff = if out.detection_from_overview[read] { final_conf } else { crop_final_conf };
+                if out.detections[read].score >= cutoff {
+                    out.detections[write] = out.detections[read];
+                    out.detection_from_overview[write] = out.detection_from_overview[read];
+                    write += 1;
+                }
+            }
+            let keep = write.min(self.final_max_det);
+            out.detections.truncate(keep);
+            out.detection_from_overview.truncate(keep);
+            out.stats.merged_detections = keep;
         }
         self.total_crops += out.stats.crops_executed;
         Ok(out)

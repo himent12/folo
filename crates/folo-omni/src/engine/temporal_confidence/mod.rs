@@ -505,10 +505,20 @@ impl TemporalConfidenceFilter {
         self.cfg.target_classes.as_ref().is_none_or(|cs| cs.contains(&class_id))
     }
 
-    fn count_stationary_repeats(&self, class_id: u32, center: [f64; 2], stat_radius: f64) -> (usize, bool) {
+    fn count_stationary_repeats(
+        &self,
+        class_id: u32,
+        center: [f64; 2],
+        stat_radius: f64,
+        grace: usize,
+    ) -> (usize, bool) {
         let r2 = stat_radius * stat_radius;
         let last_idx = self.history.len().checked_sub(1);
+        let recent_start = self.history.len().saturating_sub(grace.saturating_mul(2).saturating_add(1));
         let mut count = 0usize;
+        let mut cur_run = 0usize;
+        let mut max_run = 0usize;
+        let mut recent_hits = 0usize;
         let mut in_prev_frame = false;
         for (si, snap) in self.history.iter().enumerate() {
             let hit = snap.iter().any(|&(cls, px, py)| {
@@ -521,12 +531,22 @@ impl TemporalConfidenceFilter {
             });
             if hit {
                 count += 1;
+                cur_run += 1;
+                max_run = max_run.max(cur_run);
+                if si >= recent_start {
+                    recent_hits += 1;
+                }
                 if Some(si) == last_idx {
                     in_prev_frame = true;
                 }
+            } else {
+                cur_run = 0;
             }
         }
-        (count, in_prev_frame)
+        // Distinguish a sustained stationary distractor (including one that flickers out for a
+        // single frame) from a moving target briefly revisiting an earlier coordinate.
+        let established_stationary = in_prev_frame || max_run > grace || recent_hits > grace;
+        (count, established_stationary)
     }
 
     /// Update temporal track and stationary-history state causally from `detections` on a frame of
@@ -542,7 +562,36 @@ impl TemporalConfidenceFilter {
         detections: &mut [Detection],
         frame_wh: [u32; 2],
     ) -> Result<ConfidenceFilterStats> {
+        self.update_inner::<()>(detections, None, frame_wh)
+    }
+
+    /// Like [`Self::update`], while permuting a parallel `tags` slice (same length as `detections`)
+    /// in exact lockstep with the post-update descending-score sort so callers preserve explicit
+    /// per-detection metadata (such as overview-vs-crop provenance) across reordering.
+    pub fn update_with_tags<T>(
+        &mut self,
+        detections: &mut [Detection],
+        tags: &mut [T],
+        frame_wh: [u32; 2],
+    ) -> Result<ConfidenceFilterStats> {
+        self.update_inner(detections, Some(tags), frame_wh)
+    }
+
+    fn update_inner<T>(
+        &mut self,
+        detections: &mut [Detection],
+        tags: Option<&mut [T]>,
+        frame_wh: [u32; 2],
+    ) -> Result<ConfidenceFilterStats> {
         // 1. Atomic input validation before mutating any state or detection.
+        if let Some(ref ts) = tags {
+            ensure_omni!(
+                ts.len() == detections.len(),
+                "TemporalConfidenceFilter::update_with_tags: tags length {} != detections length {}",
+                ts.len(),
+                detections.len()
+            );
+        }
         validate_update_inputs(detections, frame_wh)?;
 
         // 2. Disabled pass-through: leave detections and state untouched.
@@ -568,12 +617,13 @@ impl TemporalConfidenceFilter {
         let damp = f64::from(self.cfg.velocity_damping);
 
         // 4. Snapshot raw inputs and compute causal track predictions from state <= t - 1.
+        let grace = self.cfg.stationary_grace;
         let mut raw_scores = Vec::with_capacity(n_dets);
         let mut centers = Vec::with_capacity(n_dets);
         let mut eligible = Vec::with_capacity(n_dets);
         let mut stationary_eligible = Vec::with_capacity(n_dets);
         let mut repeats = Vec::with_capacity(n_dets);
-        let mut in_prev_frame = Vec::with_capacity(n_dets);
+        let mut established_stationary = Vec::with_capacity(n_dets);
         let mut detections_scored = 0usize;
 
         for d in detections.iter() {
@@ -589,8 +639,8 @@ impl TemporalConfidenceFilter {
                 && self.cfg.stationary_window > 0
                 && stat_radius > 0.0
                 && self.cfg.stationary_max_area_frac.is_none_or(|max_f| area_frac <= f64::from(max_f));
-            let (rep, prev_hit) = if is_stat_elig {
-                self.count_stationary_repeats(d.class, [cx, cy], stat_radius)
+            let (rep, est_stat) = if is_stat_elig {
+                self.count_stationary_repeats(d.class, [cx, cy], stat_radius, grace)
             } else {
                 (0, false)
             };
@@ -602,14 +652,13 @@ impl TemporalConfidenceFilter {
             eligible.push(is_elig);
             stationary_eligible.push(is_stat_elig);
             repeats.push(rep);
-            in_prev_frame.push(prev_hit);
+            established_stationary.push(est_stat);
         }
 
         let pred_centers: Vec<[f64; 2]> = self.tracks.iter().map(|k| predict_track_center(k, damp)).collect();
 
         // 5. Deterministic greedy 1-to-1 kinematic association (strictly guarding against sub-threshold
         //    clutter or stationary distractors hijacking moving tracks).
-        let grace = self.cfg.stationary_grace;
         let max_assoc_repeats = grace.saturating_add(1);
         let min_assoc = f64::from(self.cfg.min_assoc_conf);
         let score_weight = f64::from(self.cfg.assoc_cost_score_weight);
@@ -629,10 +678,10 @@ impl TemporalConfidenceFilter {
                 if repeats[di] > grace {
                     // Only allow a repeat-heavy detection to match if (a) it is retiring its own
                     // stationary track at the same spot (`d_pos <= stat_radius`, `repeats == grace + 1`),
-                    // or (b) a moving track just arrived at a spot that was unoccupied on frame `t - 1`
-                    // (e.g. an oscillating target revisiting an earlier coordinate).
+                    // or (b) a moving track arrived at a coordinate without sustained stationary
+                    // occupancy (e.g. an oscillating target revisiting an earlier position).
                     let retire_own_stationary = d_pos <= stat_radius && repeats[di] <= max_assoc_repeats;
-                    let moving_revisit = d_pos > stat_radius && !in_prev_frame[di] && trk.has_moved;
+                    let moving_revisit = d_pos > stat_radius && !established_stationary[di] && trk.has_moved;
                     if !retire_own_stationary && !moving_revisit {
                         continue;
                     }
@@ -702,7 +751,7 @@ impl TemporalConfidenceFilter {
                 let raw = raw_scores[di];
                 let obs_lo = obs_w * logit_clamped(raw);
                 let moved_step = d_pos > stat_radius;
-                let moving_revisit = moved_step && !in_prev_frame[di];
+                let moving_revisit = moved_step && !established_stationary[di];
                 let excess = if moving_revisit { 0 } else { repeats[di].saturating_sub(grace) };
                 let stat_pen = (stat_pen_step * (excess as f64)).min(stat_pen_cap);
                 let is_stationary = excess > 0;
@@ -840,8 +889,28 @@ impl TemporalConfidenceFilter {
             self.history.push_back(snap);
         }
 
-        // 8. Re-sort detections in deterministic descending-score order and advance frame counter.
-        detections.sort_by(cmp_detections_desc);
+        // 8. Re-sort detections (and parallel tags, if supplied) in deterministic descending-score
+        //    order and advance frame counter.
+        if let Some(tags) = tags {
+            let mut order: Vec<usize> = (0..n_dets).collect();
+            order.sort_by(|&a, &b| {
+                cmp_detections_desc(&detections[a], &detections[b]).then_with(|| a.cmp(&b))
+            });
+            // Apply forward permutation (`out[dst] = in[order[dst]]`) in-place by following cycles.
+            for start in 0..n_dets {
+                let mut cur = start;
+                while order[cur] != start {
+                    let next = order[cur];
+                    detections.swap(cur, next);
+                    tags.swap(cur, next);
+                    order[cur] = cur;
+                    cur = next;
+                }
+                order[cur] = cur;
+            }
+        } else {
+            detections.sort_by(cmp_detections_desc);
+        }
         self.frames_seen = self.frames_seen.saturating_add(1);
 
         Ok(ConfidenceFilterStats {
