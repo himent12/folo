@@ -621,30 +621,61 @@ fn group_norm_fwd_extreme_rescaling_cached_and_uncached_all_variants() {
         }
     }
 
-    // NaN / +Inf propagation on both `gn_fwd` and `gn_film_fwd`.
-    let special =
-        Tensor::from_slice(&[1.0f32, f32::NAN, 2.0, 3.0, f32::INFINITY, 1.0, 2.0, 3.0], [1, 2, 2, 2])
-            .unwrap();
-    let sp_g = to_dev(&special, dev, DType::F32);
+    // NaN / +Inf propagation on both `gn_fwd` and `gn_film_fwd`, covering cached (`CACHE_ROW = true`)
+    // and uncached non-split (`units = 1025`, `CACHE_ROW = false` `select(...)` tail) under both
+    // native and portable (`force_no_subgroups = true`) reductions.
+    let mut uncached_special = vec![1.0f32; 2 * 4100];
+    uncached_special[1] = f32::NAN;
+    uncached_special[4100] = f32::INFINITY;
+    let special_cases: &[(&[f32], [usize; 4], &'static str)] = &[
+        (&[1.0f32, f32::NAN, 2.0, 3.0, f32::INFINITY, 1.0, 2.0, 3.0], [1, 2, 2, 2], "cached"),
+        (&uncached_special, [1, 2, 1, 4100], "uncached 4100"),
+    ];
     let fs_sp = Tensor::zeros([1, 2]);
     let fb_sp = Tensor::zeros([1, 2]);
     let (fs_sp_g, fb_sp_g) = (to_dev(&fs_sp, dev, DType::F32), to_dev(&fb_sp, dev, DType::F32));
-    assert_close_t(
-        &sp_g.group_norm_act(2, None, None, 1e-5, NormAct::Gelu).unwrap(),
-        &special.group_norm_act(2, None, None, 1e-5, NormAct::Gelu).unwrap(),
-        0.0,
-        0.0,
-        "gn_fwd NaN/Inf gelu",
-    );
-    assert_close_t(
-        &sp_g
-            .group_norm_film_act(2, None, None, Some(&fs_sp_g), Some(&fb_sp_g), 1e-5, NormAct::Silu)
-            .unwrap(),
-        &special.group_norm_film_act(2, None, None, Some(&fs_sp), Some(&fb_sp), 1e-5, NormAct::Silu).unwrap(),
-        0.0,
-        0.0,
-        "gn_film_fwd NaN/Inf silu",
-    );
+    for &portable in &[false, true] {
+        let _fg = force_no_subgroups(portable);
+        for &(vals, shape, label) in special_cases {
+            let special = Tensor::from_slice(vals, shape).unwrap();
+            let sp_g = to_dev(&special, dev, DType::F32);
+            let (got_gn, ops_gn) = trace_with(&ctx, || {
+                folo_core::with_no_grad(|| sp_g.group_norm_act(2, None, None, 1e-5, NormAct::Gelu)).unwrap()
+            });
+            assert_eq!(ops_gn, vec!["gn_fwd"], "gn_fwd NaN/Inf {label} p={portable}");
+            assert_close_t(
+                &got_gn,
+                &special.group_norm_act(2, None, None, 1e-5, NormAct::Gelu).unwrap(),
+                0.0,
+                0.0,
+                &format!("gn_fwd NaN/Inf gelu {label} p={portable}"),
+            );
+            let (got_film, ops_film) = trace_with(&ctx, || {
+                folo_core::with_no_grad(|| {
+                    sp_g.group_norm_film_act(
+                        2,
+                        None,
+                        None,
+                        Some(&fs_sp_g),
+                        Some(&fb_sp_g),
+                        1e-5,
+                        NormAct::Silu,
+                    )
+                })
+                .unwrap()
+            });
+            assert_eq!(ops_film, vec!["gn_film_fwd"], "gn_film_fwd NaN/Inf {label} p={portable}");
+            assert_close_t(
+                &got_film,
+                &special
+                    .group_norm_film_act(2, None, None, Some(&fs_sp), Some(&fb_sp), 1e-5, NormAct::Silu)
+                    .unwrap(),
+                0.0,
+                0.0,
+                &format!("gn_film_fwd NaN/Inf silu {label} p={portable}"),
+            );
+        }
+    }
 
     // F16 cached + uncached non-split parity when supported by the adapter.
     if folo_core::backend::computes_f16(dev) {
@@ -669,6 +700,62 @@ fn group_norm_fwd_extreme_rescaling_cached_and_uncached_all_variants() {
             assert_eq!(got.dtype(), DType::F16);
             assert_close_t(&got.to_dtype(DType::F32).unwrap(), &want, 2e-2, 2e-2, label);
         }
+    }
+    assert!(ctx.kernels_without_registry().is_empty(), "{:?}", ctx.kernels_without_registry());
+}
+
+#[test]
+fn adagn_act_streaming_zero_input_large_gamma_stays_finite() {
+    let Some((ctx, dev)) = alloc_private_dev() else { return };
+
+    // Streaming (`units = 2048 > ADAGN_CACHE_MAX`) zero-filled F32 `[1, 1, 1, 8192]` with `gamma = 3e38`,
+    // `eps = 1e-5` (`rstd ≈ 316.2`): normalization-before-affine `((x - mean) * rstd) * gamma` must
+    // produce finite `0.0` (not `0.0 * (rstd * gamma) = 0.0 * Inf = NaN`), matching spatial-split GroupNorm.
+    let x_g = to_dev(&Tensor::zeros([1, 1, 1, 8192]), dev, DType::F32);
+    let gamma_g = to_dev(&Tensor::full([1], 3e38), dev, DType::F32);
+    let fs_g = to_dev(&Tensor::full([1, 1], 3e38), dev, DType::F32);
+    let fb_g = to_dev(&Tensor::full([1, 1], 0.25), dev, DType::F32);
+
+    for &portable in &[false, true] {
+        let _fg = force_no_subgroups(portable);
+        let (got, ops) = trace_with(&ctx, || {
+            folo_core::with_no_grad(|| {
+                crate::group_norm_film_act(&x_g, 1, Some(&gamma_g), None, None, None, 1e-5, NormAct::None)
+            })
+            .unwrap()
+        });
+        assert_eq!(ops, vec!["adagn_act"], "streaming plain p={portable}");
+        let vals = got.to_vec::<f32>().unwrap();
+        assert_eq!(vals.len(), 8192);
+        assert!(
+            vals.iter().all(|&v| v == 0.0),
+            "streaming adagn_act plain p={portable} produced non-zero or NaN: first={:?}",
+            vals.iter().copied().find(|&v| v != 0.0)
+        );
+
+        let (got_film, ops_film) = trace_with(&ctx, || {
+            folo_core::with_no_grad(|| {
+                crate::group_norm_film_act(
+                    &x_g,
+                    1,
+                    Some(&gamma_g),
+                    None,
+                    Some(&fs_g),
+                    Some(&fb_g),
+                    1e-5,
+                    NormAct::None,
+                )
+            })
+            .unwrap()
+        });
+        assert_eq!(ops_film, vec!["adagn_act"], "streaming film p={portable}");
+        let vals_film = got_film.to_vec::<f32>().unwrap();
+        assert_eq!(vals_film.len(), 8192);
+        assert!(
+            vals_film.iter().all(|&v| v == 0.25),
+            "streaming adagn_act film p={portable} produced unexpected value: first={:?}",
+            vals_film.iter().copied().find(|&v| v != 0.25)
+        );
     }
     assert!(ctx.kernels_without_registry().is_empty(), "{:?}", ctx.kernels_without_registry());
 }
