@@ -272,23 +272,22 @@ impl MuSgd {
             }
         };
         let first_dev = active[0].ps[0].device();
-        let (step_lr, fold_lr) = if active.iter().all(|a| a.lr.to_bits() == active[0].lr.to_bits()) {
-            (active[0].lr, false)
-        } else {
-            (1.0, true)
-        };
-        let can_fuse_all = normuon.is_none()
-            && active.iter().all(|a| !a.cautious)
-            && self.ortho != MuonOrtho::Ns5
+        let same_lr = active.iter().all(|a| a.lr.to_bits() == active[0].lr.to_bits());
+        let use_ext = normuon.is_some() || active[0].cautious;
+        let (step_lr, fold_lr) = if same_lr || use_ext { (active[0].lr, false) } else { (1.0, true) };
+        let can_fuse_all = self.ortho != MuonOrtho::Ns5
             && active.len() >= 2
             && !first_dev.is_cpu()
             && active.iter().all(|a| {
                 a.mu.to_bits() == active[0].mu.to_bits()
                     && a.nesterov == active[0].nesterov
+                    && a.cautious == active[0].cautious
                     && a.ps.iter().all(|p| p.device() == first_dev)
             })
             && check_aliasing(
-                active.iter().flat_map(|a| a.ps.iter().copied().chain(a.bs.iter().copied())),
+                active.iter().flat_map(|a| {
+                    a.ps.iter().copied().chain(a.bs.iter().copied()).chain(a.vs.iter().flatten().copied())
+                }),
                 active.iter().flat_map(|a| a.gs.iter().map(GradRef::as_tensor)),
             ) == (true, true);
         let fused_scales: Option<Vec<f32>> = can_fuse_all
@@ -308,23 +307,33 @@ impl MuSgd {
             let n = scales.len();
             let (mut ps, mut bs, mut dws, mut gr) =
                 (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
+            let mut vs = if normuon.is_some() { Vec::with_capacity(n) } else { Vec::new() };
+            let mut lrs = if use_ext && !same_lr { Vec::with_capacity(n) } else { Vec::new() };
             for a in &active {
                 ps.extend_from_slice(&a.ps);
                 bs.extend_from_slice(&a.bs);
                 dws.extend_from_slice(&a.dws);
                 gr.extend(a.gs.iter().map(GradRef::as_tensor));
+                if normuon.is_some() {
+                    vs.extend(a.vs.iter().map(|v| v.expect("allocated")));
+                }
+                if use_ext && !same_lr {
+                    lrs.extend(std::iter::repeat_n(a.lr, a.ps.len()));
+                }
             }
             let cfg = MuonStepCfg {
                 mu: active[0].mu,
                 nesterov: active[0].nesterov,
-                cautious: false,
+                cautious: active[0].cautious,
                 lr: step_lr,
                 ortho: self.ortho,
                 geo: self.geo,
-                normuon: None,
+                normuon,
             };
             axpby_many(&bs, &gr, cfg.mu, 1.0 - cfg.mu)?;
-            if muon_fused_with_scales(&ps, &bs, &gr, &scales, &dws, cfg)? {
+            let vs_opt = normuon.is_some().then_some(vs.as_slice());
+            let lrs_opt = (!lrs.is_empty()).then_some(lrs.as_slice());
+            if muon_fused_with_scales(&ps, &bs, &gr, vs_opt, &scales, lrs_opt, &dws, cfg)? {
                 return Ok(());
             }
             for a in &active {
@@ -357,13 +366,14 @@ impl MuSgd {
             }
             let gr: Vec<&Tensor> = a.gs.iter().map(GradRef::as_tensor).collect();
             axpby_many(&a.bs, &gr, c.mu, 1.0 - c.mu)?;
-            let fused_ok = if normuon.is_none() && !c.cautious {
-                let scales: Vec<f32> = a.ps.iter().zip(&a.dws).map(|(p, &dw)| scale_of(p, dw)).collect();
-                muon_fused_with_scales(&a.ps, &a.bs, &gr, &scales, &a.dws, c)?
+            let scales: Vec<f32> = a.ps.iter().zip(&a.dws).map(|(p, &dw)| scale_of(p, dw)).collect();
+            let vs: Vec<&Tensor> = if normuon.is_some() {
+                a.vs.iter().map(|v| v.expect("allocated")).collect()
             } else {
-                false
+                Vec::new()
             };
-            if !fused_ok {
+            let vs_opt = normuon.is_some().then_some(vs.as_slice());
+            if !muon_fused_with_scales(&a.ps, &a.bs, &gr, vs_opt, &scales, None, &a.dws, c)? {
                 muon_step_tensor_ops(&a.ps, &a.bs, &a.vs, &a.gs, &a.dws, c)?;
             }
         }
@@ -667,23 +677,30 @@ fn muon_step_tensor_ops(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn muon_fused_with_scales(
     ps: &[&Tensor],
     bs: &[&Tensor],
     gs: &[&Tensor],
+    vs: Option<&[&Tensor]>,
     scales: &[f32],
+    lrs: Option<&[f32]>,
     dws: &[bool],
     c: MuonStepCfg,
 ) -> Result<bool> {
     if ps.iter().all(|p| p.device().is_cpu()) {
         return Ok(false);
     }
-    let settings = if let Some(cs9) = c.ortho.cs9_schedule() {
+    let mut settings = if let Some(cs9) = c.ortho.cs9_schedule() {
         MuonSettings::from_cs9(c.mu, c.nesterov, cs9, NS_EPS, c.lr)
     } else {
         MuonSettings::from_schedule(c.mu, c.nesterov, c.ortho.schedule(), c.ortho.schatten4(), NS_EPS, c.lr)
     };
-    Ok(Tensor::muon_step_many_geo_(ps, bs, gs, scales, dws, &settings)?)
+    if let Some(cfg) = c.normuon {
+        settings = settings.with_normuon(cfg.beta2 as f32, cfg.eps as f32);
+    }
+    settings = settings.with_cautious(c.cautious);
+    Ok(Tensor::muon_step_many_ext_(ps, bs, gs, vs, scales, lrs, dws, &settings)?)
 }
 
 fn axpby_many(ps: &[&Tensor], gs: &[&Tensor], a: f32, b: f32) -> Result<()> {

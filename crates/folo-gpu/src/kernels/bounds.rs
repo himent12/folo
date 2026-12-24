@@ -133,6 +133,28 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
         "arg_reduce_rows" => spec.get_u32("MODE", 0) <= 2,
         "reduce_var_rows" => super::reduce::var_rows_fits(spec),
         "muon_gemm" => super::muon::gemm_fits(spec),
+        "muon_apply" => matches!(spec.get("PER_LR"), None | Some(SpecVal::Bool(_))),
+        "muon_dw_lmo" => {
+            matches!(spec.get("NESTEROV"), None | Some(SpecVal::Bool(_)))
+                && matches!(spec.get("PER_LR"), None | Some(SpecVal::Bool(_)))
+        }
+        "muon_dw_lmo_caut" => matches!(spec.get("NESTEROV"), None | Some(SpecVal::Bool(_))),
+        "muon_dw_lmo_norm" => {
+            matches!(spec.get("NESTEROV"), None | Some(SpecVal::Bool(_)))
+                && matches!(spec.get("CAUTIOUS"), None | Some(SpecVal::Bool(_)))
+        }
+        "optim_cautious_count" => {
+            matches!(spec.get("NS"), Some(SpecVal::U32(0 | 1)))
+                && ["DECOUPLED", "FLAG", "NESTEROV"]
+                    .iter()
+                    .all(|f| matches!(spec.get(f), None | Some(SpecVal::Bool(_))))
+        }
+        "optim_cautious_apply" => {
+            matches!(spec.get("NS"), Some(SpecVal::U32(0 | 1)))
+                && ["DECOUPLED", "FLAG", "CAUTIOUS_WD", "NESTEROV"]
+                    .iter()
+                    .all(|f| matches!(spec.get(f), None | Some(SpecVal::Bool(_))))
+        }
         "philox_rng" | "norm_bwd_param" | "norm_adaln_bwd_ac1" | "gn_bwd_param" => {
             matches!(spec.get("MODE"), Some(SpecVal::U32(0 | 1)))
         }
@@ -423,6 +445,19 @@ mod tests {
             ("optim", sp!(MODE = 2, FLAG = true, NESTEROV = false, VEC4 = true)),
             ("unscale_check", sp!(VEC4 = true, sg)),
             ("muon_s8", sp!()),
+            ("muon_normuon_rowsq", sp!()),
+            ("muon_normuon_update", sp!(J = 4)),
+            ("muon_cautious_count", sp!(J = 4)),
+            ("muon_cautious_count_norm", sp!(J = 4)),
+            ("muon_apply_norm", sp!(J = 4)),
+            ("muon_apply_cautious", sp!(J = 4)),
+            ("muon_dw_lmo_caut", sp!(J = 2, NESTEROV = true)),
+            ("muon_dw_lmo_norm", sp!(J = 2, NESTEROV = true, CAUTIOUS = true)),
+            ("optim_cautious_count", sp!(J = 4, NS = 1, DECOUPLED = false, FLAG = true, NESTEROV = true)),
+            (
+                "optim_cautious_apply",
+                sp!(J = 4, NS = 1, DECOUPLED = true, FLAG = true, CAUTIOUS_WD = true, NESTEROV = false),
+            ),
             ("philox_rng", sp!(MODE = 0)),
             ("philox_rng", sp!(MODE = 1, f16)),
             ("unary", sp!(OP = 40)),
@@ -529,6 +564,11 @@ mod tests {
             ("muon_gemm", sp!(MODE = 0, BM = 64, BN = 128, TM = 4, TN = 8)),
             ("muon_gemm", mu(1, 64, 4, 16)),
             ("muon_gemm", sp!(MODE = 2, BM = 32, BN = 32, TM = 8, TN = 8)),
+            ("muon_apply", sp!(J = 2, PER_LR = 1)),
+            ("muon_dw_lmo_norm", sp!(J = 2, NESTEROV = true, CAUTIOUS = 1)),
+            ("muon_dw_lmo_caut", sp!(J = 2, NESTEROV = 1)),
+            ("optim_cautious_count", sp!(J = 2, NS = 2)),
+            ("optim_cautious_apply", sp!(J = 2, NS = 1, CAUTIOUS_WD = 1)),
             ("arg_reduce_rows", sp!(MODE = 3)),
             ("reduce_var_rows", sp!(MODE = 3)),
             ("gemm_sites", sp!(BM = 65536)),

@@ -195,6 +195,20 @@ fn optim_step_bits_eq(a: &OptimStep, b: &OptimStep) -> bool {
             nesterov,
             cautious,
         )),
+        OptimStep::SgdCautious { lr, momentum, weight_decay, nesterov } => Some((
+            4,
+            [lr.to_bits(), momentum.to_bits(), weight_decay.to_bits(), 0, 0, 0, 0],
+            None,
+            nesterov,
+            false,
+        )),
+        OptimStep::SgdDecoupledCautious { lr, momentum, wd_step, nesterov, cautious_wd } => Some((
+            5,
+            [lr.to_bits(), momentum.to_bits(), wd_step.to_bits(), 0, 0, 0, 0],
+            None,
+            nesterov,
+            cautious_wd,
+        )),
         OptimStep::AdamW {
             decay,
             beta1,

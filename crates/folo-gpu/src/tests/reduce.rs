@@ -309,6 +309,82 @@ type OptState = Option<(Vec<f32>, GpuBuffer)>;
 
 fn cpu_optim_step(u: &OptimUpdate, p: &mut [f32], g: &[f32], [s0, s1]: &mut [OptState; 2]) {
     use OptimUpdate::*;
+    let same_sign = |a: f32, b: f32| (a > 0.0 && b > 0.0) || (a < 0.0 && b < 0.0);
+    if matches!(*u, SgdCautious { .. } | SgdDecoupledCautious { .. }) {
+        let n = p.len();
+        if n == 0 {
+            return;
+        }
+        match *u {
+            SgdCautious { lr, momentum, weight_decay, nesterov } => {
+                let mut active = 0usize;
+                for i in 0..n {
+                    let d = if weight_decay != 0.0 { g[i] + weight_decay * p[i] } else { g[i] };
+                    let uv = match s0 {
+                        Some((v, _)) => {
+                            v[i] = momentum * v[i] + d;
+                            if nesterov { d + momentum * v[i] } else { v[i] }
+                        }
+                        None => d,
+                    };
+                    active += usize::from(same_sign(uv, d));
+                }
+                let neg_lr = (n as f32 / active.max(1) as f32) * (-lr);
+                for i in 0..n {
+                    let d = if weight_decay != 0.0 { g[i] + weight_decay * p[i] } else { g[i] };
+                    let uv = match s0 {
+                        Some((v, _)) => {
+                            if nesterov {
+                                d + momentum * v[i]
+                            } else {
+                                v[i]
+                            }
+                        }
+                        None => d,
+                    };
+                    p[i] += (uv * if same_sign(uv, d) { 1.0 } else { 0.0 }) * neg_lr;
+                }
+            }
+            SgdDecoupledCautious { lr, momentum, wd_step, nesterov, cautious_wd } => {
+                let mut active = 0usize;
+                for i in 0..n {
+                    let uv = match s0 {
+                        Some((v, _)) => {
+                            v[i] = momentum * v[i] + g[i];
+                            if nesterov { g[i] + momentum * v[i] } else { v[i] }
+                        }
+                        None => g[i],
+                    };
+                    active += usize::from(same_sign(uv, g[i]));
+                }
+                let neg_lr = (n as f32 / active.max(1) as f32) * (-lr);
+                for i in 0..n {
+                    let uv = match s0 {
+                        Some((v, _)) => {
+                            if nesterov {
+                                g[i] + momentum * v[i]
+                            } else {
+                                v[i]
+                            }
+                        }
+                        None => g[i],
+                    };
+                    let u_m = uv * if same_sign(uv, g[i]) { 1.0 } else { 0.0 };
+                    let dec = if wd_step != 0.0 && (!cautious_wd || u_m * p[i] > 0.0) {
+                        wd_step * p[i]
+                    } else {
+                        0.0
+                    };
+                    p[i] += u_m * neg_lr;
+                    if wd_step != 0.0 {
+                        p[i] += -dec;
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+        return;
+    }
     let mom = |buf: &mut OptState, i, m, nes, d| match buf {
         Some((v, _)) => {
             v[i] = m * v[i] + d;
@@ -338,6 +414,7 @@ fn cpu_optim_step(u: &OptimUpdate, p: &mut [f32], g: &[f32], [s0, s1]: &mut [Opt
                 pi += (-step_size) * (b0[i] / (b1[i].sqrt() / bc2_sqrt + eps));
             }
             Axpby { a, b } => pi = pi * a + gi * b,
+            SgdCautious { .. } | SgdDecoupledCautious { .. } => unreachable!(),
         }
         p[i] = pi;
     }
@@ -404,6 +481,28 @@ fn optim_vec4_and_mixed_many_match_cpu() {
         (sd(0.85, 0.001, true, false), 1),
         (sd(0.0, 0.003, false, true), 0),
         (sd(0.85, 0.003, true, true), 1),
+        (OptimUpdate::SgdCautious { lr: 0.01, momentum: 0.0, weight_decay: 0.05, nesterov: false }, 0),
+        (OptimUpdate::SgdCautious { lr: 0.01, momentum: 0.9, weight_decay: 0.05, nesterov: true }, 1),
+        (
+            OptimUpdate::SgdDecoupledCautious {
+                lr: 0.02,
+                momentum: 0.0,
+                wd_step: 0.003,
+                nesterov: false,
+                cautious_wd: true,
+            },
+            0,
+        ),
+        (
+            OptimUpdate::SgdDecoupledCautious {
+                lr: 0.02,
+                momentum: 0.85,
+                wd_step: 0.003,
+                nesterov: true,
+                cautious_wd: true,
+            },
+            1,
+        ),
         (adamw, 2),
         (OptimUpdate::Axpby { a: 0.999, b: 0.001 }, 0),
     ];
@@ -421,6 +520,31 @@ fn optim_vec4_and_mixed_many_match_cpu() {
             optimizer_step_many(&ctx, &u, &items).unwrap();
             slots.iter_mut().for_each(|sl| sl.verify(&ctx, &u));
         }
+    }
+
+    // Verify NaN and Inf propagation in fused cautious SGD (including disagreeing +Inf * 0 = NaN).
+    for u in [
+        OptimUpdate::SgdCautious { lr: 0.05, momentum: 0.9, weight_decay: 0.01, nesterov: true },
+        OptimUpdate::SgdDecoupledCautious {
+            lr: 0.05,
+            momentum: 0.9,
+            wd_step: 0.002,
+            nesterov: true,
+            cautious_wd: true,
+        },
+    ] {
+        let mut p = vec![0.5f32; 8];
+        let g = vec![0.2, -0.2, f32::NAN, -1.0, 0.3, 0.3, 0.3, 0.3];
+        let s0 = vec![0.1, 0.1, 0.1, f32::INFINITY, 0.1, 0.1, 0.1, 0.1];
+        let (bp, bg, bs) = (upload_pod(&ctx, &p), upload_pod(&ctx, &g), upload_pod(&ctx, &s0));
+        optimizer_step(&ctx, &u, bp.raw(), bg.raw(), Some(bs.raw()), None, 8).unwrap();
+        let mut states = [Some((s0.clone(), upload_pod(&ctx, &s0))), None];
+        cpu_optim_step(&u, &mut p, &g, &mut states);
+        let got = read_pod::<f32>(&ctx, bp.raw(), 8);
+        assert!(got[2].is_nan() && p[2].is_nan(), "cautious SGD NaN propagation");
+        assert!(got[3].is_nan() && p[3].is_nan(), "cautious SGD disagreeing +Inf -> NaN");
+        close(&got[..2], &p[..2], 1e-6, 1e-6);
+        close(&got[4..], &p[4..], 1e-6, 1e-6);
     }
 
     let ok20 = vec![3.0f32; 20];

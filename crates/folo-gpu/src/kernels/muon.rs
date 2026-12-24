@@ -1,6 +1,8 @@
 //! MuSGD's Muon half on the GPU ([`muon_step_many`]): Nesterov mix, Frobenius normalisation, odd-quintic
-//! Newton–Schulz / Polar-FOLO / `Polar3-CS9` orthogonalisation, and parameter update in grouped `vec4` GEMMs.
+//! Newton–Schulz / Polar-FOLO / `Polar3-CS9` orthogonalisation, optional NorMuon row-wise second-moment
+//! normalisation, optional Cautious update masking, and parameter update in grouped `vec4` GEMMs.
 
+mod post;
 mod shader;
 
 use std::ops::Range;
@@ -37,12 +39,16 @@ pub struct MuonMatrix<'a> {
     pub m: &'a wgpu::Buffer,
     /// Gradient `g` (`rows · cols` f32).
     pub g: &'a wgpu::Buffer,
+    /// Optional NorMuon per-row second-moment EMA buffer `v` (`rows` f32), updated in place when NorMuon is enabled.
+    pub v: Option<&'a wgpu::Buffer>,
     /// Rows (first dimension).
     pub rows: usize,
     /// Columns (product of remaining dimensions).
     pub cols: usize,
     /// Factor of the orthogonalised direction (`folo_nn::optim::muon_scale`).
     pub scale: f32,
+    /// Optional per-matrix learning rate override (`None` uses [`MuonSettings::lr`]).
+    pub lr: Option<f32>,
     /// Exact zero-GEMM per-channel Polar LMO (depthwise convs).
     pub depthwise: bool,
 }
@@ -68,6 +74,12 @@ pub struct MuonSettings {
     pub eps: f32,
     /// Learning rate: `p = p · 1 + O · (−lr)`.
     pub lr: f32,
+    /// Optional NorMuon per-row second-moment EMA decay `beta2` in `[0, 1)`.
+    pub normuon_beta2: Option<f32>,
+    /// Numerical stability constant `eps > 0` for NorMuon (`sqrt(v + normuon_eps)` and `||O_hat||_F + normuon_eps`).
+    pub normuon_eps: f32,
+    /// Cautious sign-agreement update masking (`same_sign(O, g)` with `n / max(active, 1)` rescaling).
+    pub cautious: bool,
 }
 
 impl MuonSettings {
@@ -90,6 +102,9 @@ impl MuonSettings {
             schatten4: false,
             eps,
             lr,
+            normuon_beta2: None,
+            normuon_eps: 1e-10,
+            cautious: false,
         }
     }
 }
@@ -175,9 +190,24 @@ pub(crate) fn muon_step_within(
     if s.steps > MAX_STEPS {
         return Err(GpuError::Shape(format!("muon: steps {} exceeds maximum {MAX_STEPS}", s.steps)));
     }
+    if let Some(b2) = s.normuon_beta2
+        && (!b2.is_finite()
+            || !(0.0..1.0).contains(&b2)
+            || !s.normuon_eps.is_finite()
+            || s.normuon_eps <= 0.0)
+    {
+        return Err(GpuError::Shape(format!(
+            "muon: invalid normuon settings beta2={b2}, eps={}",
+            s.normuon_eps
+        )));
+    }
     for it in items {
         for (b, what) in [(it.p, "muon param"), (it.m, "muon momentum"), (it.g, "muon gradient")] {
             check_buf(b, it.rows * it.cols, DType::F32, what)?;
+        }
+        if s.normuon_beta2.is_some() {
+            let v = it.v.ok_or_else(|| GpuError::Shape("muon: normuon enabled without v buffer".into()))?;
+            check_buf(v, it.rows, DType::F32, "muon normuon_v")?;
         }
     }
     let items: Vec<&MuonMatrix<'_>> = items.iter().filter(|it| it.rows * it.cols > 0).collect();
@@ -189,8 +219,23 @@ pub(crate) fn muon_step_within(
     }
     let (dw_items, mat_items): (Vec<&MuonMatrix<'_>>, Vec<&MuonMatrix<'_>>) =
         items.into_iter().partition(|it| it.depthwise);
+    let dw_fits = dw_items.len() as u64 * 16 <= max_bytes
+        && dw_items.iter().all(|it| {
+            u32::try_from(it.rows).is_ok()
+                && u32::try_from(it.cols).is_ok()
+                && it.rows.checked_mul(it.cols).and_then(|n| u32::try_from(n).ok()).is_some()
+        });
+    if !dw_fits {
+        return Ok(false);
+    }
+    let has_per_lr = mat_items.iter().any(|it| it.lr.is_some_and(|lr| lr.to_bits() != s.lr.to_bits()));
+    let tbl_words = if s.normuon_beta2.is_some() || s.cautious || has_per_lr {
+        STRIDE as u64 + 5
+    } else {
+        STRIDE as u64 + 2
+    };
     let shapes: Vec<(usize, usize)> = mat_items.iter().map(|it| (it.rows, it.cols)).collect();
-    let Some(groups) = partition(&shapes, max_bytes) else { return Ok(false) };
+    let Some(groups) = partition_with(&shapes, max_bytes, tbl_words) else { return Ok(false) };
     if !dw_items.is_empty() {
         run_dw_group(ctx, &dw_items, s, bindings)?;
     }
@@ -233,7 +278,7 @@ fn pack_chunk_params(
 /// Packs and dispatches `items` in chunks of `j_max` over a multi-tensor Muon kernel.
 fn dispatch_many_chunks<'a>(
     ctx: &GpuContext,
-    (name, j_max, nesterov, tail, msg): (&'static str, usize, Option<bool>, &[u32], &str),
+    (name, j_max, nesterov, per_lr, tail, msg): (&'static str, usize, Option<bool>, bool, &[u32], &str),
     items: &[&MuonMatrix<'a>],
     mut base_for: impl FnMut(usize) -> Result<Params>,
     mut dims_for: impl FnMut(&MuonMatrix<'a>) -> (u64, usize),
@@ -243,6 +288,9 @@ fn dispatch_many_chunks<'a>(
         let mut sp = Spec::new().u32("J", chunk.len() as u32);
         if let Some(n) = nesterov {
             sp = sp.bool("NESTEROV", n);
+        }
+        if per_lr {
+            sp = sp.bool("PER_LR", true);
         }
         let k = ctx.kernel(shader::many_def(name, chunk.len()), sp)?;
         let (wg_e, cnts): (Vec<_>, Vec<_>) = chunk.iter().map(|it| dims_for(it)).unzip();
@@ -260,28 +308,75 @@ fn run_dw_group(
     s: &MuonSettings,
     bindings: usize,
 ) -> Result<()> {
-    let j_dw = MANY.min((bindings - 1) / 3).max(1);
+    let has_per_lr = items.iter().any(|it| it.lr.is_some_and(|lr| lr.to_bits() != s.lr.to_bits()));
+    let has_norm = s.normuon_beta2.is_some();
+    let use_ext = has_norm || s.cautious;
     let mut table: Vec<u32> = Vec::with_capacity(items.len() * 4);
     for it in items {
-        for v in [it.rows as u64, it.cols as u64, u64::from(it.scale.to_bits()), 0u64] {
+        let neg_lr = if use_ext || has_per_lr { (-it.lr.unwrap_or(s.lr)).to_bits() } else { 0u32 };
+        for v in [it.rows as u64, it.cols as u64, u64::from(it.scale.to_bits()), u64::from(neg_lr)] {
             table.push(u32_lim(v, "muon: dw too large")?);
         }
     }
     let tbuf = ctx.upload(bytemuck::cast_slice(&table))?;
-    dispatch_many_chunks(
-        ctx,
-        ("muon_dw_lmo", j_dw, Some(s.nesterov), &[s.eps.to_bits(), (-s.lr).to_bits()], "muon: dw too large"),
-        items,
-        |off| Ok(Params::new().uz(off)?.f(s.momentum).f(1.0 - s.momentum)),
-        |it| (it.rows as u64, it.rows),
-        |chunk, bufs| {
-            chunk.iter().for_each(|it| bufs.extend([it.p, it.g, it.m]));
-            bufs.push(tbuf.raw());
-        },
-    )
+    if !use_ext {
+        let j_dw = MANY.min((bindings - 1) / 3).max(1);
+        return dispatch_many_chunks(
+            ctx,
+            (
+                "muon_dw_lmo",
+                j_dw,
+                Some(s.nesterov),
+                has_per_lr,
+                &[s.eps.to_bits(), (-s.lr).to_bits()],
+                "muon: dw too large",
+            ),
+            items,
+            |off| Ok(Params::new().uz(off)?.f(s.momentum).f(1.0 - s.momentum)),
+            |it| (it.rows as u64, it.rows),
+            |chunk, bufs| {
+                chunk.iter().for_each(|it| bufs.extend([it.p, it.g, it.m]));
+                bufs.push(tbuf.raw());
+            },
+        );
+    }
+    let (name, per_item_b) = if has_norm { ("muon_dw_lmo_norm", 4) } else { ("muon_dw_lmo_caut", 3) };
+    let j_dw = MANY.min((bindings - 1) / per_item_b).max(1);
+    let beta2 = s.normuon_beta2.unwrap_or(0.0);
+    for (ci, chunk) in items.chunks(j_dw).enumerate() {
+        let mut sp = Spec::new().u32("J", chunk.len() as u32).bool("NESTEROV", s.nesterov);
+        if has_norm {
+            sp = sp.bool("CAUTIOUS", s.cautious);
+        }
+        let k = ctx.kernel(shader::many_def(name, chunk.len()), sp)?;
+        let p = Params::new()
+            .uz(ci * j_dw)?
+            .f(s.momentum)
+            .f(1.0 - s.momentum)
+            .f(s.eps)
+            .f(beta2)
+            .f(1.0 - beta2)
+            .f(s.normuon_eps)
+            .f(f32::NAN);
+        let mut bufs = Vec::with_capacity(chunk.len() * per_item_b + 1);
+        for it in chunk {
+            bufs.extend([it.p, it.g, it.m]);
+            if has_norm {
+                bufs.push(it.v.expect("validated"));
+            }
+        }
+        bufs.push(tbuf.raw());
+        ctx.dispatch(&k, &bufs, &p, [chunk.len() as u32, 1, 1])?;
+    }
+    Ok(())
 }
 
+#[cfg(test)]
 fn partition(shapes: &[(usize, usize)], max_bytes: u64) -> Option<Vec<Range<usize>>> {
+    partition_with(shapes, max_bytes, STRIDE as u64 + 2)
+}
+
+fn partition_with(shapes: &[(usize, usize)], max_bytes: u64, tbl_words: u64) -> Option<Vec<Range<usize>>> {
     let cap = (max_bytes / 4).min(u64::from(u32::MAX));
     let mut groups = Vec::new();
     let (mut start, mut sum) = (0, [0u64; 4]);
@@ -289,7 +384,7 @@ fn partition(shapes: &[(usize, usize)], max_bytes: u64) -> Option<Vec<Range<usiz
         let (r, c) = (rows.min(cols), rows.max(cols));
         let (n, n_sq) =
             ((r as u64).checked_mul(align4(c) as u64)?, (r as u64).checked_mul(align4(r) as u64)?);
-        let need = [n, n_sq, n.div_ceil(256).checked_mul(2)?, STRIDE as u64 + 2];
+        let need = [n, n_sq, n.div_ceil(256).checked_mul(2)?, tbl_words];
         if need.iter().any(|&v| v > cap) {
             return None;
         }
@@ -339,7 +434,11 @@ fn run_group(ctx: &GpuContext, items: &[&MuonMatrix<'_>], s: &MuonSettings, bind
         (tile_sq.workgroup_bytes(true) <= max_wg_bytes, tile_up.workgroup_bytes(true) <= max_wg_bytes);
 
     let count = items.len();
-    let mut table: Vec<u32> = Vec::with_capacity(count * (STRIDE + 2));
+    let has_norm = s.normuon_beta2.is_some();
+    let has_per_lr = items.iter().any(|it| it.lr.is_some_and(|lr| lr.to_bits() != s.lr.to_bits()));
+    let has_ext_tbl = has_norm || s.cautious || has_per_lr;
+    let tbl_stride = if has_ext_tbl { STRIDE + 5 } else { STRIDE + 2 };
+    let mut table: Vec<u32> = Vec::with_capacity(count * tbl_stride);
     let (mut off, mut off_sq, mut wg, mut t_sq, mut t_up) = (0u64, 0u64, 0u64, 0u64, 0u64);
     for it in items {
         let (r, c) = (it.rows.min(it.cols), it.rows.max(it.cols));
@@ -360,7 +459,28 @@ fn run_group(ctx: &GpuContext, items: &[&MuonMatrix<'_>], s: &MuonSettings, bind
     }
     table.extend(items.iter().map(|it| it.scale.to_bits()));
     table.resize(count * (STRIDE + 2), 1.0f32.to_bits());
+    let (mut total_rows, mut total_rwg) = (0u64, 0u64);
+    if has_ext_tbl {
+        table.extend(items.iter().map(|it| (-it.lr.unwrap_or(s.lr)).to_bits()));
+        for it in items {
+            table.push(u32_lim(total_rows, "muon: matrices too large")?);
+            total_rows += it.rows as u64;
+        }
+        for it in items {
+            table.push(u32_lim(total_rwg, "muon: matrices too large")?);
+            total_rwg += if it.rows > it.cols { it.rows.div_ceil(256) as u64 } else { it.rows as u64 };
+        }
+        u32_lim(total_rows, "muon: matrices too large")?;
+        u32_lim(total_rwg, "muon: matrices too large")?;
+    }
     let tbuf = ctx.upload(bytemuck::cast_slice(&table))?;
+    let active_buf = if s.cautious {
+        let ab = ctx.alloc(DType::F32.bytes(count))?;
+        ctx.clear(ab.raw(), (count * 4) as u64);
+        Some(ab)
+    } else {
+        None
+    };
     let (xa, xb) = (ctx.alloc(DType::F32.bytes(off as usize))?, ctx.alloc(DType::F32.bytes(off as usize))?);
     let (am, bm) =
         (ctx.alloc(DType::F32.bytes(off_sq as usize))?, ctx.alloc(DType::F32.bytes(off_sq as usize))?);
@@ -374,6 +494,7 @@ fn run_group(ctx: &GpuContext, items: &[&MuonMatrix<'_>], s: &MuonSettings, bind
             "muon_gather",
             j_gather,
             Some(s.nesterov),
+            false,
             &[u32::from(s.schatten4 || s.cs9)],
             "muon: matrices too large",
         ),
@@ -458,9 +579,83 @@ fn run_group(ctx: &GpuContext, items: &[&MuonMatrix<'_>], s: &MuonSettings, bind
             std::mem::swap(&mut cur, &mut next);
         }
     }
+    if let Some(beta2) = s.normuon_beta2 {
+        let rsq = ctx.alloc(DType::F32.bytes(total_rows as usize))?;
+        let rscale = ctx.alloc(DType::F32.bytes(total_rows as usize))?;
+        let k_rowsq = ctx.kernel(&post::NORMUON_ROWSQ, Spec::new())?;
+        ctx.dispatch(
+            &k_rowsq,
+            &[cur, rsq.raw(), tbuf.raw()],
+            &Params::new().uz(count)?.u(total_rwg as u32),
+            ctx.grid_1d(total_rwg * 256, 256)?,
+        )?;
+        let j_nm = MANY.min(bindings - 3);
+        for (ci, chunk) in items.chunks(j_nm).enumerate() {
+            let k_upd = ctx.kernel(
+                shader::many_def("muon_normuon_update", chunk.len()),
+                Spec::new().u32("J", chunk.len() as u32),
+            )?;
+            let p = Params::new().uz(ci * j_nm)?.uz(count)?.f(beta2).f(1.0 - beta2).f(s.normuon_eps);
+            let mut bufs = Vec::with_capacity(chunk.len() + 3);
+            bufs.extend(chunk.iter().map(|it| it.v.expect("validated")));
+            bufs.extend([rsq.raw(), rscale.raw(), tbuf.raw()]);
+            ctx.dispatch(&k_upd, &bufs, &p, [chunk.len() as u32, 1, 1])?;
+        }
+        if let Some(ab) = active_buf.as_ref() {
+            let j_cc = MANY.min(bindings - 4);
+            dispatch_many_chunks(
+                ctx,
+                ("muon_cautious_count_norm", j_cc, None, false, &[], "muon: matrices too large"),
+                items,
+                |off| Ok(Params::new().uz(off)?.uz(count)?.f(f32::NAN)),
+                |it| ((it.rows * it.cols) as u64, it.rows * it.cols),
+                |chunk, bufs| {
+                    bufs.extend(chunk.iter().map(|it| it.g).chain([cur, ab.raw(), rscale.raw(), tbuf.raw()]));
+                },
+            )?;
+            let j_ac = MANY.min(bindings - 3);
+            return dispatch_many_chunks(
+                ctx,
+                ("muon_apply_cautious", j_ac, None, false, &[], "muon: matrices too large"),
+                items,
+                |off| Params::new().uz(off)?.uz(count),
+                |it| ((it.rows * it.cols) as u64, it.rows * it.cols),
+                |chunk, bufs| bufs.extend(chunk.iter().map(|it| it.p).chain([cur, ab.raw(), tbuf.raw()])),
+            );
+        }
+        let j_an = MANY.min(bindings - 3);
+        return dispatch_many_chunks(
+            ctx,
+            ("muon_apply_norm", j_an, None, false, &[], "muon: matrices too large"),
+            items,
+            |off| Params::new().uz(off)?.uz(count),
+            |it| ((it.rows * it.cols) as u64, it.rows * it.cols),
+            |chunk, bufs| bufs.extend(chunk.iter().map(|it| it.p).chain([cur, rscale.raw(), tbuf.raw()])),
+        );
+    }
+    if let Some(ab) = active_buf.as_ref() {
+        let j_cc = MANY.min(bindings - 3);
+        dispatch_many_chunks(
+            ctx,
+            ("muon_cautious_count", j_cc, None, false, &[], "muon: matrices too large"),
+            items,
+            |off| Ok(Params::new().uz(off)?.uz(count)?.f(f32::NAN)),
+            |it| ((it.rows * it.cols) as u64, it.rows * it.cols),
+            |chunk, bufs| bufs.extend(chunk.iter().map(|it| it.g).chain([cur, ab.raw(), tbuf.raw()])),
+        )?;
+        let j_ac = MANY.min(bindings - 3);
+        return dispatch_many_chunks(
+            ctx,
+            ("muon_apply_cautious", j_ac, None, false, &[], "muon: matrices too large"),
+            items,
+            |off| Params::new().uz(off)?.uz(count),
+            |it| ((it.rows * it.cols) as u64, it.rows * it.cols),
+            |chunk, bufs| bufs.extend(chunk.iter().map(|it| it.p).chain([cur, ab.raw(), tbuf.raw()])),
+        );
+    }
     dispatch_many_chunks(
         ctx,
-        ("muon_apply", j_apply, None, &[0], "muon: matrices too large"),
+        ("muon_apply", j_apply, None, has_per_lr, &[0], "muon: matrices too large"),
         items,
         |off| Params::new().uz(off)?.f(-s.lr).uz(count),
         |it| ((it.rows * it.cols) as u64, it.rows * it.cols),
