@@ -92,7 +92,7 @@ feats! {
     F_PREDICT_OPTS = (FEATURE_PREDICT_OPTIONS, "SAHI tiling (`tile`) or TTA (`tta`)", "update folo serve, or run without `tile` / `tta`");
     F_THRESHOLDS = (FEATURE_THRESHOLD_CALIBRATION, "per-class threshold calibration (`per_class_conf` / `thresholds_path`)", "update folo serve, or run without `thresholds_path` / `per_class_conf`");
     F_VAL_DIAG = (FEATURE_VAL_DIAGNOSTICS, "validation error diagnostics (`diagnostics` / `worst`)", "update folo serve, or run `val` without `diagnostics` / `worst`");
-    F_INFERENCE_PRESETS = (FEATURE_INFERENCE_PRESETS, "inference presets and post-processing overrides (`preset`, `rect`, `refine_edges`, `fusion`, `score`, `nms_kind`, `iou_alpha`)", "update folo serve, or omit preset and post-processing override fields");
+    F_INFERENCE_PRESETS = (FEATURE_INFERENCE_PRESETS, "inference presets and post-processing overrides (`preset`, `rect`, `refine_edges`, `fusion`, `score`, `nms_kind`, `iou_alpha`, or `val` `max_det`)", "update folo serve, or omit preset and post-processing override fields");
     F_INFERENCE_PROFILE = (FEATURE_INFERENCE_PROFILE, "model preset profiling (`profile_model`)", "update folo serve to a build that advertises `inference_profile`");
 }
 

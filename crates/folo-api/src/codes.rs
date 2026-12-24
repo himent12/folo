@@ -79,6 +79,7 @@ pub const CODES: &[Code] = codes! {
     "world_session_not_found" 404 3 => "no such interactive world session";
     "world_rl_not_found" 404 3 => "no such RL experiment (it may have expired)";
     "method_not_allowed" 405 2 => "wrong HTTP method";
+    "profile_timeout" 408 1 => "model preset profiling exceeded the server wall-clock time limit";
     // Conflicts.
     "run_active" 409 1 => "the run is still queued, running or stopping";
     "run_not_active" 409 1 => "stopping a run that already finished";

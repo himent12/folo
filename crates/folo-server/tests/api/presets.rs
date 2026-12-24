@@ -180,6 +180,18 @@ async fn mock_presets_compatibility_and_profile_endpoint() {
         .await;
     assert_eq!(tiled_cap.effective.as_ref().unwrap().max_det, 2);
     assert!(tiled_cap.boxes.len() <= 2);
+    let tta_cap: PredictResponse = c
+        .post(
+            "/api/predict",
+            json!({
+                "model_id": "m_31aa", "dataset_id": "ds_5a1e", "image_id": img_id,
+                "max_det": 300, "conf": 0.0,
+                "tta": { "scales": [1.0], "hflip": false, "max_det": 2 }
+            }),
+        )
+        .await;
+    assert_eq!(tta_cap.effective.as_ref().unwrap().max_det, 2);
+    assert!(tta_cap.boxes.len() <= 2);
 
     // `POST /api/models/{id}/profile` with budget, override, and dataset probe image.
     let prof: InferenceProfileReport = c
@@ -445,6 +457,20 @@ async fn real_store_presets_coco_tier_native_parity_and_profile() {
         .await;
     assert_eq!(tile_cap_resp.effective.as_ref().unwrap().max_det, 2);
     assert!(tile_cap_resp.boxes.len() <= 2);
+    let tta_cap_resp: PredictResponse = c
+        .ok(multipart(
+            "/api/predict",
+            &[
+                ("model_id", &coco_fit_id),
+                ("conf", "0.01"),
+                ("max_det", "300"),
+                ("tta", r#"{"scales":[1.0],"hflip":false,"max_det":2}"#),
+            ],
+            &[("image", "probe.png", Some("image/png"), &probe_png)],
+        ))
+        .await;
+    assert_eq!(tta_cap_resp.effective.as_ref().unwrap().max_det, 2);
+    assert!(tta_cap_resp.boxes.len() <= 2);
 
     // 6. `GET /api/models/{id}/weights?format=f16` and `POST /api/models/{id}/export` (`folo-f16`)
     //    preserve `folo.coco_fit = "true"` for verified COCO checkpoints (v1 & v2) and NEVER grant it

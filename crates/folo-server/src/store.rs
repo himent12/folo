@@ -694,7 +694,7 @@ pub trait Store: Send + Sync + 'static {
     /// Runs inference with optional preset and explicit post-processing overrides (`POST /api/predict`).
     fn predict_with_spec(&self, mut input: PredictInput, spec: InferenceSpec) -> Result<PredictResponse> {
         check_inference_spec(&spec, &input.options)?;
-        if !spec.needs_preset_feature() {
+        if spec.preset.is_none() && spec.rect.is_none() && spec.refine_edges.is_none() {
             input.conf = spec.conf.unwrap_or(input.conf);
             input.iou = spec.iou.unwrap_or(input.iou);
             input.max_det = spec.max_det.unwrap_or(input.max_det);

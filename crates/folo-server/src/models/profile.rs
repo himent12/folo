@@ -184,6 +184,7 @@ pub(crate) fn profile_predictor_for_api_with_deadline(
                 let t0 = Instant::now();
                 let pred = predictor.predict(image).map_err(engine_error)?;
                 let wall_ms = t0.elapsed().as_secs_f64() * 1e3;
+                check_deadline(deadline, max_wall)?;
                 samples[idx].push(
                     wall_ms,
                     pred.timing.preprocess_ms,
