@@ -14,7 +14,7 @@ import { scoreModelDisagreement } from '$lib/video/signals';
 import Playground from '../Playground';
 import { mockVideoMedia, selectFiles, setupVideoElement } from '../playground/testHelpers';
 import {
-  btn, chooseOpt, click, deferred, mountView, openRoute, q, qa, setupHub, stubDialogEnv, teardownRoute, textOf, typeIn, until,
+  btn, chooseOpt, click, deferred, flushMicro, mountView, openRoute, q, qa, setupHub, stubDialogEnv, teardownRoute, textOf, typeIn, until,
 } from '../routeTestHarness.testing';
 import VideoActiveLearning from '../VideoActiveLearning';
 import { alignCompareBoxesToPrimary, resolveUploadClassMapping } from './classMap';
@@ -939,8 +939,7 @@ describe('Video active learning: Reset, hub.epoch isolation, legacy servers, and
       Math.max(1, staleFiles.length - 1),
       new Error('late stale chunk error'),
     ));
-    await Promise.resolve();
-    flush();
+    await flushMicro();
     expect(q('[data-upload-partial]', t3)).toBeNull();
     expect(textOf(t3)).not.toContain('late stale chunk error');
   });
