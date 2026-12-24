@@ -314,7 +314,8 @@ impl OmniDetectHead {
         Ok(self.levels[0].cls_branch.forward_with_feat(n3)?.0)
     }
 
-    /// Run detection head on `(n3, n4, n5)` for `input_hw = [height_px, width_px]`.
+    /// Run detection head on `(n3, n4, n5)` (plus optional stride-4 `n2` when `p2_head = true`)
+    /// for `input_hw = [height_px, width_px]`.
     pub fn forward_with_cls_maps(
         &self,
         feats: &OmniNeckFeatures,
@@ -576,7 +577,8 @@ impl OmniDetectHead {
         ))
     }
 
-    /// Run detection head on `(n3, n4, n5)` returning [`HeadOutputV2`].
+    /// Run detection head on `(n3, n4, n5)` (plus optional stride-4 `n2` when `p2_head = true`)
+    /// returning [`HeadOutputV2`].
     pub fn forward(&self, feats: &OmniNeckFeatures, input_hw: [usize; 2]) -> Result<HeadOutputV2> {
         Ok(self.forward_with_cls_maps(feats, input_hw)?.0)
     }

@@ -421,7 +421,7 @@ fn p2_head_bridge_loops_and_venue_adapt_o2m_o2o() {
         let mut model = make_p2_model(o2o, seed);
         let snap = NormAffineSnapshot::capture(&model, false).unwrap();
         let out2_w_before = to_cpu_f32(model.neck.out2_proj.as_ref().unwrap().norm.weight.as_ref().unwrap());
-        let conv_w_before = model.neck.out2_proj.as_ref().unwrap().conv.weight.detach().clone();
+        let conv_w_before = to_cpu_f32(&model.neck.out2_proj.as_ref().unwrap().conv.weight);
 
         let rep = adapt_group_norm_affine(&mut model, &frames, &vcfg).unwrap();
         assert!(rep.initial_entropy.is_finite() && rep.final_entropy.is_finite());
@@ -431,7 +431,8 @@ fn p2_head_bridge_loops_and_venue_adapt_o2m_o2o() {
             out2_w_before.iter().zip(&out2_w_after).any(|(a, b)| (a - b).abs() > 1e-6),
             "o2o={o2o}: neck.out2_proj.norm.weight must adapt when p2_head=true"
         );
-        assert_bits_eq(&model.neck.out2_proj.as_ref().unwrap().conv.weight, &conv_w_before, "conv frozen");
+        let conv_w_after = to_cpu_f32(&model.neck.out2_proj.as_ref().unwrap().conv.weight);
+        assert_eq!(conv_w_after, conv_w_before, "o2o={o2o}: conv weight must stay bit-exact frozen");
 
         snap.restore(&mut model).unwrap();
         let out2_w_restored =
@@ -684,6 +685,40 @@ fn p2_head_with_dfl_margin_decode_parity_cpu_and_gpu() {
     let _ = m2_gpu.detect_image(&imgs[0], &nms, alpha).unwrap();
     let det_gpu = m2_gpu.detect_image(&imgs[0], &nms, alpha).unwrap();
     assert_dets_close(&det_gpu, &eager_cpu, 1e-4, 1e-3, "gpu p2+dfl2 detect_image planned");
+
+    // Non-default `iou_alpha = 0.3` bypasses sparse GPU candidate decode and forces planned
+    // raw-head reconstruction (`unpack_head_output`) for both 4-level current (`detect_image`)
+    // and 3-level future (`OmniRolloutEngine::step` -> `anticipated_detections`).
+    let raw_alpha = 0.3f32;
+    let eager_raw_cpu = {
+        let _ng = no_grad();
+        m2.forward_vision(&x0).unwrap().0.detections(&nms, raw_alpha).unwrap().pop().unwrap()
+    };
+    assert!(!eager_raw_cpu.is_empty());
+    let _ = m2_gpu.detect_image(&imgs[0], &nms, raw_alpha).unwrap();
+    let det_raw_gpu = m2_gpu.detect_image(&imgs[0], &nms, raw_alpha).unwrap();
+    assert_dets_close(&det_raw_gpu, &eager_raw_cpu, 1e-4, 1e-3, "gpu p2+dfl2 raw-head detect_image replay");
+
+    let scfg_raw = SampleConfig::new(OdeSolver::Euler, 1).with_deterministic_init(true);
+    let mut ro_cpu = OmniRolloutEngine::new(m2.clone_weights().unwrap(), scfg_raw, 77).unwrap();
+    let mut ro_gpu = OmniRolloutEngine::new(clone_eval_on(&m2, gpu_dev, DType::F32), scfg_raw, 77).unwrap();
+    ro_cpu.reset_frames(&imgs[..2], Some(77)).unwrap();
+    ro_gpu.reset_frames(&imgs[..2], Some(77)).unwrap();
+    for step_idx in 0..2u32 {
+        let act = Action::Discrete(step_idx + 1);
+        let cpu_s = ro_cpu.step(&act).unwrap();
+        let gpu_s = ro_gpu.step(&act).unwrap();
+        let ant_cpu = cpu_s.anticipated_detections(ro_cpu.model(), &nms, raw_alpha).unwrap();
+        let ant_gpu = gpu_s.anticipated_detections(ro_gpu.model(), &nms, raw_alpha).unwrap();
+        assert!(!ant_cpu.is_empty());
+        assert_dets_close(
+            &ant_gpu,
+            &ant_cpu,
+            1e-3,
+            5e-3,
+            &format!("gpu p2+dfl2 raw-head rollout ant[{step_idx}]"),
+        );
+    }
 
     let mut reflex_gpu = OmniReflexRunner::new(nms.clone(), alpha).unwrap();
     let r0_gpu = reflex_gpu.step(&m2_gpu, None, &imgs[0]).unwrap();

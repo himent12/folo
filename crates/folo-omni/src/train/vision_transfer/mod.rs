@@ -151,8 +151,7 @@ pub(super) fn transfer_from_vision_detector(
     if is_v2 && let Some(dmeta) = detect_meta {
         let mcfg = model.config();
         let expected_strides = mcfg.p3_to_p5_strides();
-        let strides_match = (!mcfg.latent_space || mcfg.pixel_perception)
-            && dmeta.config.strides.as_slice() == expected_strides;
+        let strides_match = !mcfg.latent_space && dmeta.config.strides.as_slice() == expected_strides;
         if strides_match {
             let allow_box_out = dmeta.config.dfl_margin == mcfg.dfl_margin;
             let allow_cls_out = if !dmeta.classes.is_empty() && !mcfg.class_names.is_empty() {
