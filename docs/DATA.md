@@ -348,11 +348,13 @@ sample per rank. All workers keep the full dataset for augmentations that draw o
   maps a prediction back to the original image. The RAM cache stores the fitted image before padding.
   Estimate its footprint with `ram_cache_bytes_rect`.
 - `LoaderConfig { batch_size, imgsz, workers, shuffle, drop_last, seed, augment, epochs, prefetch_batches,
-  u8_images, cache, multi_scale }`. `workers` defaults to the logical CPU count, at most 16. When `multi_scale` is in
-  `(0.0, 0.5]`, each batch deterministically samples a square multiple-of-32 resolution in
+  u8_images, cache, multi_scale, multi_scale_interval }`. `workers` defaults to the logical CPU count, at most 16.
+  When `multi_scale` is in `(0.0, 0.5]`, each block of `multi_scale_interval` consecutive batches (default `1`,
+  must be `>= 1`) deterministically samples a square multiple-of-32 resolution in
   `[round_to_32(imgsz * (1 - multi_scale)), round_to_32(imgsz * (1 + multi_scale))]` (clamped `>= 64`), seeded by
-  `(seed, epoch, batch_idx)`, and the batch buffer pool pre-reserves up to the maximum scale so variable-resolution
-  batches reuse buffers without reallocations (`multi_scale == 0.0` is bit-identical to fixed `imgsz`).
+  `(seed, epoch, batch_idx / multi_scale_interval)`, and the batch buffer pool pre-reserves up to the maximum scale
+  so variable-resolution batches reuse buffers without reallocations (`multi_scale == 0.0` is bit-identical to fixed
+  `imgsz`).
 - On square batches, `cache: CacheMode::Ram` (`folo train --cache ram`) keeps every image decoded and resized to long side `imgsz`
   (what `resize_long_side` makes of it; when `multi_scale > 0`, kept at full decoded resolution so every sampled
   batch resizes directly from the decoded image without double-resizing) in memory, filled the first time a worker

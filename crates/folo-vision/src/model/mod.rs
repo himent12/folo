@@ -705,6 +705,11 @@ macro_rules! impl_detector_common {
                 self.plans.set_enabled(on);
             }
 
+            /// Cap the number of cached GPU forward plans for this model (`None` uses the context limit).
+            pub fn set_forward_plan_limit(&self, limit: Option<usize>) {
+                self.plans.set_max_plans(limit);
+            }
+
             /// Number of GPU forwards or candidate-first passes answered from a recorded plan so far.
             pub fn plan_replays(&self) -> u64 {
                 self.plans.replays()

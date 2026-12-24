@@ -221,4 +221,15 @@ mod tests {
         assert!(cleared_json["musgd"].get("normuon_beta2").is_none());
         assert!(cleared_json["musgd"].get("cautious").is_none());
     }
+
+    #[test]
+    fn apply_sets_supports_multi_scale_interval() {
+        let base = TrainConfig::for_arch("folo-n");
+        let cfg = apply_sets(base, &["multi_scale=0.25".into(), "multi_scale_interval=16".into()]).unwrap();
+        assert_eq!((cfg.multi_scale, cfg.multi_scale_interval), (0.25, 16));
+        cfg.validate().unwrap();
+
+        let bad = apply_sets(cfg, &["multi_scale_interval=0".into()]).unwrap();
+        assert!(bad.validate().is_err());
+    }
 }

@@ -281,18 +281,50 @@ impl PlanStore {
         false
     }
 
-    pub(crate) fn insert(&mut self, owner: u64, key: u64, plan: Plan) -> bool {
-        self.remove(owner, key);
-        if plan.bytes > self.max_bytes_each || plan.bytes > self.max_bytes {
-            return false;
+    pub(crate) fn owner_len(&self, owner: u64) -> usize {
+        self.entries.iter().filter(|e| e.owner == owner).count()
+    }
+
+    pub(crate) fn evict_owner_to(&mut self, owner: u64, max_plans: usize) -> Vec<Arc<Plan>> {
+        let mut evicted = Vec::new();
+        while self.owner_len(owner) > max_plans {
+            let lru = self
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.owner == owner)
+                .min_by_key(|(_, e)| e.used)
+                .map(|(i, _)| i)
+                .expect("owner has entries above cap");
+            evicted.push(self.entries.swap_remove(lru).plan);
+        }
+        evicted
+    }
+
+    pub(crate) fn insert(
+        &mut self,
+        owner: u64,
+        key: u64,
+        plan: Plan,
+        owner_cap: Option<usize>,
+    ) -> (bool, Vec<Arc<Plan>>) {
+        let mut evicted = Vec::new();
+        if let Some(pos) = self.entries.iter().position(|e| e.owner == owner && e.key == key) {
+            evicted.push(self.entries.swap_remove(pos).plan);
+        }
+        if owner_cap == Some(0) || plan.bytes > self.max_bytes_each || plan.bytes > self.max_bytes {
+            return (false, evicted);
+        }
+        if let Some(cap) = owner_cap {
+            evicted.extend(self.evict_owner_to(owner, cap.saturating_sub(1)));
         }
         while self.entries.len() >= MAX_PLANS || self.bytes() + plan.bytes > self.max_bytes {
             let lru = (0..self.entries.len()).min_by_key(|&i| self.entries[i].used).expect("not empty");
-            self.entries.swap_remove(lru);
+            evicted.push(self.entries.swap_remove(lru).plan);
         }
         self.tick += 1;
         self.entries.push(StoreEntry { owner, key, plan: Arc::new(plan), used: self.tick });
-        true
+        (true, evicted)
     }
 
     pub(crate) fn snapshot(&self) -> Vec<Arc<Plan>> {

@@ -184,7 +184,7 @@ impl Trainer {
                 && prev_hw.is_some_and(|p| p != (bh, bw))
                 && let Some(c) = &ctx
             {
-                c.trim_pool();
+                c.trim_pool_to_budget(c.dynamic_shape_pool_budget());
             }
             prev_hw = Some((bh, bw));
             let mut targets = targets_from_normalized(&batch.targets, n, bw, bh)?;

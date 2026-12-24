@@ -346,3 +346,23 @@ fn patience_zero_disables_early_stopping_and_from_api_and_auto_batch_multiscale(
     let req = AutoBatchRequest::from_train_config(&ms_cfg, 80, 1000, None, None, None).unwrap();
     assert_eq!(req.imgsz, 960);
 }
+
+#[test]
+fn multi_scale_interval_defaults_validation_and_backward_compat() {
+    let def = TrainConfig::default();
+    assert_eq!(def.multi_scale_interval, 1);
+    let raw = serde_json::to_value(&def).unwrap();
+    assert_eq!(raw["multi_scale_interval"], 1);
+
+    // Older configs without `multi_scale_interval` deserialize cleanly with default 1.
+    let legacy = without_keys(&def, &["multi_scale_interval"]);
+    assert_eq!(legacy.multi_scale_interval, 1);
+
+    let ok = TrainConfig { multi_scale: 0.25, multi_scale_interval: 16, ..def.clone() };
+    ok.validate().unwrap();
+    let round_trip: TrainConfig = serde_json::from_value(serde_json::to_value(&ok).unwrap()).unwrap();
+    assert_eq!((round_trip.multi_scale, round_trip.multi_scale_interval), (0.25, 16));
+
+    let err = TrainConfig { multi_scale_interval: 0, ..def }.validate().unwrap_err().to_string();
+    assert!(err.contains("multi_scale_interval"), "{err}");
+}

@@ -94,12 +94,17 @@ pub(super) struct Teacher {
     cfg: DistillConfig,
 }
 
+/// Maximum cached GPU forward plans kept by a frozen teacher during multi-scale training so varying
+/// `(H, W)` resolutions never pin unbounded activation memory in VRAM.
+pub(crate) const MAX_MULTISCALE_TEACHER_PLANS: usize = 8;
+
 impl Teacher {
     pub(super) fn load(
         cfg: &DistillConfig,
         student: &Detector,
         device: Device,
         amp: bool,
+        multi_scale: bool,
         run_dir: Option<&Path>,
     ) -> Result<(Self, Vec<(folo_api::LogLevel, String)>)> {
         let path = resolve_teacher(&cfg.teacher)?;
@@ -123,6 +128,9 @@ impl Teacher {
             }
         }
         model.set_forward_plans(true);
+        if multi_scale {
+            model.set_forward_plan_limit(Some(MAX_MULTISCALE_TEACHER_PLANS));
+        }
         if cfg.cross_kd_gain > 0.0 {
             let ok = match (model.as_v2(), student.as_v2()) {
                 (Some(tv2), Some(sv2)) => {
@@ -349,7 +357,7 @@ mod tests {
             Detector::from(FoloV2Model::with_rng(FoloV2Config::new("n", 3).unwrap(), &mut rng).unwrap());
         let mut cfg = DistillConfig::new(t_path.to_string_lossy().as_ref());
         cfg.cross_kd_gain = 0.5;
-        let (teacher, logs) = Teacher::load(&cfg, &student_det, Device::Cpu, false, None).unwrap();
+        let (teacher, logs) = Teacher::load(&cfg, &student_det, Device::Cpu, false, false, None).unwrap();
         assert!(logs.iter().any(|(_, m)| m.contains("cross_kd_gain 0.5")));
         assert!(teacher.supports_cross_kd(student_v2.head.c_box, student_v2.head.c_cls));
         assert!(!teacher.supports_cross_kd(48, 96));
@@ -357,7 +365,7 @@ mod tests {
         // Mismatched student scale (`folo2-m` has c_box=48, c_cls=96) is rejected when cross_kd_gain > 0.
         let m_det =
             Detector::from(FoloV2Model::with_rng(FoloV2Config::new("m", 3).unwrap(), &mut rng).unwrap());
-        assert!(Teacher::load(&cfg, &m_det, Device::Cpu, false, None).is_err());
+        assert!(Teacher::load(&cfg, &m_det, Device::Cpu, false, false, None).is_err());
 
         // End-to-end `batch` + `forward_with_cross_features` + `cross_forward` + `cross_loss` + `backward`.
         let x = Tensor::rand_uniform([2, 3, 64, 64], 0.0, 1.0, &mut rng);

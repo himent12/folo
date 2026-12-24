@@ -211,3 +211,47 @@ fn memory_budget_tracks_peaks_headroom_and_limit_diagnostics() {
     assert!(!fill_called);
     drop(a);
 }
+
+#[test]
+fn trim_pool_to_budget_retains_hot_classes_and_caps_idle_bytes() {
+    let ctx = try_private_gpu!();
+    ctx.release_memory().unwrap();
+
+    // Populate three non-adjacent size classes (1 MiB, 2 MiB, 4 MiB -> 7 MiB cached).
+    drop(ctx.alloc(MIB).unwrap());
+    drop(ctx.alloc(2 * MIB).unwrap());
+    drop(ctx.alloc(4 * MIB).unwrap());
+    assert_eq!(ctx.pool_stats().cached_bytes, 7 * MIB);
+
+    // Touch 1 MiB again so LRU order becomes [2 MiB (oldest), 4 MiB, 1 MiB (newest)].
+    let m0 = ctx.pool_stats().misses;
+    let hot1 = ctx.alloc(MIB).unwrap();
+    assert_eq!(ctx.pool_stats().misses, m0);
+    drop(hot1);
+
+    // Budget above current idle bytes is a zero-eviction no-op.
+    assert_eq!(ctx.trim_pool_to_budget(8 * MIB), 0);
+    assert_eq!(ctx.pool_stats().cached_bytes, 7 * MIB);
+
+    // Trimming to 5 MiB evicts only the oldest unused class (2 MiB), preserving 4 MiB + 1 MiB.
+    assert_eq!(ctx.trim_pool_to_budget(5 * MIB), 2 * MIB);
+    assert_eq!(ctx.pool_stats().cached_bytes, 5 * MIB);
+
+    // Both recently-used classes hit without reallocation; evicted 2 MiB misses.
+    let m1 = ctx.pool_stats().misses;
+    let keep1 = ctx.alloc(MIB).unwrap();
+    let keep4 = ctx.alloc(4 * MIB).unwrap();
+    assert_eq!(ctx.pool_stats().misses, m1, "retained hot size classes must hit");
+    let miss2 = ctx.alloc(2 * MIB).unwrap();
+    assert_eq!(ctx.pool_stats().misses, m1 + 1, "evicted oldest class must miss");
+    drop((keep1, keep4, miss2));
+
+    // `dynamic_shape_pool_budget` takes 75% of remaining headroom below `soft_limit_bytes`.
+    ctx.set_vram_soft_limit(Some(16 * MIB));
+    assert_eq!(ctx.dynamic_shape_pool_budget(), 12 * MIB);
+    let live4 = ctx.alloc(4 * MIB).unwrap();
+    assert_eq!(ctx.dynamic_shape_pool_budget(), 9 * MIB);
+    drop(live4);
+    ctx.set_vram_soft_limit(None);
+    ctx.release_memory().unwrap();
+}

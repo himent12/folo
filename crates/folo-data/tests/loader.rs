@@ -7,7 +7,7 @@ use folo_data::synthetic::{SyntheticConfig, SyntheticDataset};
 use folo_data::{
     AugmentConfig, BBox, Batch, CacheMode, DataError, DataLoader, Dataset, Image, InMemoryDataset,
     LoaderConfig, PAD_VALUE, Result, Rng, Sample, Split, TrainTransform, multi_scale_bounds,
-    multi_scale_imgsz, ram_cache_bytes_rect,
+    multi_scale_imgsz, multi_scale_imgsz_at, ram_cache_bytes_rect,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -310,6 +310,7 @@ fn invalid_configs_are_rejected() {
         LoaderConfig { multi_scale: 0.51, ..cfg(1) },
         LoaderConfig { multi_scale: f32::NAN, ..cfg(1) },
         LoaderConfig { multi_scale: f32::INFINITY, ..cfg(1) },
+        LoaderConfig { multi_scale_interval: 0, ..cfg(1) },
     ] {
         assert!(DataLoader::new(ds.clone(), c).is_err());
     }
@@ -865,4 +866,33 @@ fn rect_loader_geometry_augments_determinism_cache_and_validation() {
         assert_eq!(ram_cache_bytes_rect(ds.as_ref(), s), u64::MAX);
     }
     assert!(DataLoader::new_rect(ds, LoaderConfig::val(1, 64), [u32::MAX, 8]).is_err());
+}
+
+#[test]
+fn multi_scale_interval_batches_hold_resolution_across_workers() {
+    let ds = rect_dataset(36);
+    let base = LoaderConfig {
+        batch_size: 3,
+        imgsz: 128,
+        workers: 0,
+        seed: 42,
+        multi_scale: 0.5,
+        multi_scale_interval: 4,
+        ..Default::default()
+    };
+    let ref_e0 = collect(&DataLoader::new(ds.clone(), base.clone()).unwrap(), 0);
+    assert_eq!(ref_e0.len(), 12);
+    for (b_idx, batch) in ref_e0.iter().enumerate() {
+        let want = multi_scale_imgsz_at(128, 0.5, 4, 42, 0, b_idx) as usize;
+        assert_eq!(batch.shape, [3, 3, want, want]);
+    }
+    for block in ref_e0.as_chunks::<4>().0 {
+        assert!(block.iter().all(|b| b.shape[2..] == block[0].shape[2..]));
+    }
+    let distinct: std::collections::BTreeSet<_> = ref_e0.iter().map(|b| b.shape[2]).collect();
+    assert!(distinct.len() >= 2, "expected multiple scale buckets, got {distinct:?}");
+    for workers in [1, 2, 4] {
+        let l = DataLoader::new(ds.clone(), LoaderConfig { workers, ..base.clone() }).unwrap();
+        assert_eq!(collect(&l, 0), ref_e0, "workers={workers}");
+    }
 }

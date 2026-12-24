@@ -437,7 +437,9 @@ impl Trainer {
         let teacher = cfg
             .distill
             .as_ref()
-            .map(|d| Teacher::load(d, &model, device, cfg.amp, opts.run_dir.as_deref()))
+            .map(|d| {
+                Teacher::load(d, &model, device, cfg.amp, cfg.multi_scale > 0.0, opts.run_dir.as_deref())
+            })
             .transpose()?
             .map(|(t, logs)| {
                 pending_logs.extend(logs);
@@ -460,6 +462,7 @@ impl Trainer {
                 u8_images: folo_gpu::context_for(device).is_some(),
                 cache: opts.cache,
                 multi_scale: cfg.multi_scale,
+                multi_scale_interval: cfg.multi_scale_interval,
             },
         )?;
         let acc = GradAccumulator::new(&model.parameters());

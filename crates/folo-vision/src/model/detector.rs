@@ -250,6 +250,8 @@ impl Detector {
         pub fn transfer_from(&self, file: &ModelFile) -> Result<LoadReport>;
         /// Enable or disable recorded GPU forward plans (`folo-*` and `folo2-*`).
         pub fn set_forward_plans(&self, on: bool);
+        /// Cap the number of cached GPU forward plans for this detector (`None` uses the context limit).
+        pub fn set_forward_plan_limit(&self, limit: Option<usize>);
         /// Number of GPU forwards or candidate-first passes answered from a recorded plan so far.
         pub fn plan_replays(&self) -> u64;
         /// Why the last recording of this detector's forward did not become a GPU plan, if any.

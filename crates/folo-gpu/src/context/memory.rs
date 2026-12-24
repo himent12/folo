@@ -143,6 +143,49 @@ impl GpuContext {
         self.retire_plan_dynamic_binds(&Retired::All);
     }
 
+    /// Evicts the least-recently-returned idle buffers from the pool until cached bytes are at most
+    /// `max_idle_bytes`, sweeping only retired buffer IDs from the bind-group and forward-plan caches.
+    ///
+    /// Returns the number of idle bytes evicted (`0` when already within budget, without locking).
+    pub fn trim_pool_to_budget(&self, max_idle_bytes: u64) -> u64 {
+        if self.inner.vram.pooled_bytes.load(Ordering::Relaxed) <= max_idle_bytes {
+            return 0;
+        }
+        let (evicted, retired) = {
+            // Lock order: batch -> pool (same as encode/alloc/trim_pool).
+            let mut b = self.batch();
+            let evicted = self.pool().evict_to(max_idle_bytes);
+            let retired = if evicted > 0 || self.inner.retired.load(Ordering::Acquire) {
+                self.sweep_binds(&mut b)
+            } else {
+                Retired::None
+            };
+            (evicted, retired)
+        };
+        // Retire plan dynamic binds AFTER dropping `b` so `plans` is never locked under `batch`.
+        self.retire_plan_dynamic_binds(&retired);
+        evicted
+    }
+
+    /// Computes a safe idle-pool byte budget for dynamic-shape workloads (such as multi-scale training),
+    /// keeping hot size-class buffers warm in VRAM while preserving headroom for incoming shapes.
+    ///
+    /// Uses `75%` of remaining headroom below [`super::VramStats::soft_limit_bytes`] (after live allocations
+    /// and pinned forward plans) when a soft limit is active, or falls back to
+    /// `max(max_cached_bytes, peak_live_bytes)` when dedicated VRAM is unknown.
+    pub fn dynamic_shape_pool_budget(&self) -> u64 {
+        let vram = self.vram_stats();
+        if vram.soft_limit_bytes > 0 {
+            let plan_bytes = self.plans().bytes();
+            let used = vram.live_bytes.saturating_add(plan_bytes);
+            let headroom = vram.soft_limit_bytes.saturating_sub(used);
+            headroom.saturating_sub(headroom / 4)
+        } else {
+            let max_cached = self.pool().max_cached_bytes;
+            max_cached.max(vram.peak_live_bytes)
+        }
+    }
+
     /// Reclaims cached pool buffers, plans, anchors, static caches, staging buffers, uniform chunks, and finished
     /// precompiles, submitting and waiting for the GPU to free them. Returns bytes released.
     pub fn release_memory(&self) -> Result<u64> {
