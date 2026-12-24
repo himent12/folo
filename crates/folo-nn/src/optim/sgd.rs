@@ -71,16 +71,12 @@ impl Sgd {
         let scale_of = |gi: usize| lr_scales.map_or(1.0, |s| s[gi]);
         let sgd_step = |gi: usize| {
             let (c, decoupled) = sgd_params(&groups[gi], scale_of(gi));
-            to_optim_step(c, decoupled)
+            to_optim_step(c, decoupled, groups[gi].cautious)
         };
         let state = |gi: usize, pi: usize| -> Vec<&Tensor> {
             bufs[gi][pi].as_ref().filter(|_| groups[gi].momentum as f32 != 0.0).into_iter().collect()
         };
-        let done = if groups.iter().any(|g| g.cautious) {
-            None
-        } else {
-            step_many("sgd", groups, grads, sgd_step, state)?
-        };
+        let done = step_many("sgd", groups, grads, sgd_step, state)?;
         if done.as_ref().is_none_or(|d| !d.all_done()) {
             for_each_param_planned(plan, groups, grads, |gi, pi| {
                 if done.as_ref().is_some_and(|d| d.is_done(gi, pi)) {
@@ -110,17 +106,28 @@ fn sgd_params(grp: &ParamGroup, lr_scale: f64) -> (SgdParams, bool) {
     (c, decoupled)
 }
 
-fn to_optim_step(c: SgdParams, decoupled: bool) -> OptimStep {
-    if decoupled {
-        OptimStep::SgdDecoupled {
+fn to_optim_step(c: SgdParams, decoupled: bool, cautious: bool) -> OptimStep {
+    match (decoupled, cautious) {
+        (true, true) => OptimStep::SgdDecoupledCautious {
+            lr: c.lr,
+            momentum: c.mu,
+            wd_step: c.wd,
+            nesterov: c.nesterov,
+            cautious_wd: c.cautious_wd,
+        },
+        (true, false) => OptimStep::SgdDecoupled {
             lr: c.lr,
             momentum: c.mu,
             wd_step: c.wd,
             nesterov: c.nesterov,
             cautious: c.cautious_wd,
+        },
+        (false, true) => {
+            OptimStep::SgdCautious { lr: c.lr, momentum: c.mu, weight_decay: c.wd, nesterov: c.nesterov }
         }
-    } else {
-        OptimStep::Sgd { lr: c.lr, momentum: c.mu, weight_decay: c.wd, nesterov: c.nesterov }
+        (false, false) => {
+            OptimStep::Sgd { lr: c.lr, momentum: c.mu, weight_decay: c.wd, nesterov: c.nesterov }
+        }
     }
 }
 
@@ -143,9 +150,9 @@ fn update_param(p: &Tensor, g: &Tensor, buf: Option<&Tensor>, grp: &ParamGroup, 
         })?;
     }
     let g = g.to_dtype(DType::F32)?;
-    if !grp.cautious && !p.device().is_cpu() {
+    if !p.device().is_cpu() {
         let state: Vec<&Tensor> = buf.filter(|_| c.mu != 0.0).into_iter().collect();
-        if p.optimizer_step_(&g, &state, &to_optim_step(c, decoupled))? {
+        if p.optimizer_step_(&g, &state, &to_optim_step(c, decoupled, grp.cautious))? {
             return Ok(());
         }
     }

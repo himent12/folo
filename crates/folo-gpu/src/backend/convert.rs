@@ -89,6 +89,12 @@ pub(super) fn optim_update(step: &OptimStep) -> Option<OptimUpdate> {
         OptimStep::SgdDecoupled { lr, momentum, wd_step, nesterov, cautious } => {
             OptimUpdate::SgdDecoupled { lr, momentum, wd_step, nesterov, cautious }
         }
+        OptimStep::SgdCautious { lr, momentum, weight_decay, nesterov } => {
+            OptimUpdate::SgdCautious { lr, momentum, weight_decay, nesterov }
+        }
+        OptimStep::SgdDecoupledCautious { lr, momentum, wd_step, nesterov, cautious_wd } => {
+            OptimUpdate::SgdDecoupledCautious { lr, momentum, wd_step, nesterov, cautious_wd }
+        }
         OptimStep::AdamW {
             decay,
             beta1,

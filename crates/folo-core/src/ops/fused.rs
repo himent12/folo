@@ -118,7 +118,10 @@ fn conv_views_opt(
 
 fn check_optim_state_len(op: &'static str, step: &OptimStep, len: usize, k: Option<usize>) -> Result<()> {
     let ok = match step {
-        OptimStep::Sgd { .. } | OptimStep::SgdDecoupled { .. } => len <= 1,
+        OptimStep::Sgd { .. }
+        | OptimStep::SgdDecoupled { .. }
+        | OptimStep::SgdCautious { .. }
+        | OptimStep::SgdDecoupledCautious { .. } => len <= 1,
         OptimStep::AdamW { .. } => len == 2,
         OptimStep::Axpby { .. } => len == 0,
     };

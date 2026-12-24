@@ -374,9 +374,11 @@ impl GpuBackend {
                     p: self.storage_buf(it.param)?,
                     m: m.raw(),
                     g: g.raw(),
+                    v: it.normuon_v.as_deref().map(|v| self.storage_buf(v)).transpose()?,
                     rows: it.rows,
                     cols: it.cols,
                     scale: it.scale,
+                    lr: (it.lr.to_bits() != s.lr.to_bits()).then_some(it.lr),
                     depthwise: it.depthwise,
                 })
             })
@@ -391,6 +393,9 @@ impl GpuBackend {
             schatten4: s.schatten4,
             eps: s.eps,
             lr: s.lr,
+            normuon_beta2: s.normuon_beta2,
+            normuon_eps: s.normuon_eps,
+            cautious: s.cautious,
         };
         if muon::muon_step_many(&self.ctx, &mats, &settings).core()? {
             Ok(())

@@ -5,11 +5,12 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::{Mutex, OnceLock};
 
+use super::post;
 use super::{MANY, STRIDE};
 use crate::kernels::WGSL_MAIN_1D;
 use crate::pipeline::{Access, KernelDef, Source, Spec};
 
-fn mbinds(bs: &[(&str, bool, &str)]) -> String {
+pub(super) fn mbinds(bs: &[(&str, bool, &str)]) -> String {
     let mut s = String::new();
     for (i, &(n, rw, t)) in bs.iter().enumerate() {
         let a = if rw { "read_write" } else { "read" };
@@ -18,8 +19,8 @@ fn mbinds(bs: &[(&str, bool, &str)]) -> String {
     s
 }
 
-const RED256_SUM: &str = "  workgroupBarrier(); for (var h = 128u; h > 0u; h >>= 1u) { if (lid < h) { red[lid] += red[lid + h]; } workgroupBarrier(); }\n";
-const ORIENT: &str = "fn oriented_pad(e: u32, r: u32, c: u32, ld_c: u32, trans: bool) -> u32 { if (trans) { return (e % r) * ld_c + e / r; } return (e / c) * ld_c + e % c; }\n";
+pub(super) const RED256_SUM: &str = "  workgroupBarrier(); for (var h = 128u; h > 0u; h >>= 1u) { if (lid < h) { red[lid] += red[lid + h]; } workgroupBarrier(); }\n";
+pub(super) const ORIENT: &str = "fn oriented_pad(e: u32, r: u32, c: u32, ld_c: u32, trans: bool) -> u32 { if (trans) { return (e % r) * ld_c + e / r; } return (e / c) * ld_c + e % c; }\n";
 fn find_matrix(field: usize) -> String {
     format!(
         "fn find_matrix(w: u32) -> u32 {{ var lo = 0u; var hi = pu(0u); loop {{ if (lo + 1u >= hi) {{ break; }} let mid = (lo + hi) / 2u; if (TBL[mid * {STRIDE}u + {field}u] <= w) {{ lo = mid; }} else {{ hi = mid; }} }} return lo; }}\n"
@@ -34,7 +35,8 @@ pub(super) fn many_def(name: &'static str, j: usize) -> &'static KernelDef {
         let (storage, source): (Vec<Access>, fn(&Spec) -> String) = match name {
             "muon_gather" => (std::iter::repeat_n(r, 2 * j).chain([rw, rw, r]).collect(), gen_gather),
             "muon_dw_lmo" => ((0..j).flat_map(|_| [rw, r, r]).chain([r]).collect(), gen_dw_lmo),
-            _ => (std::iter::repeat_n(rw, j).chain([r, r]).collect(), gen_apply),
+            "muon_apply" => (std::iter::repeat_n(rw, j).chain([r, r]).collect(), gen_apply),
+            _ => post::many_spec(name, j),
         };
         Box::leak(Box::new(KernelDef {
             name,
@@ -46,11 +48,14 @@ pub(super) fn many_def(name: &'static str, j: usize) -> &'static KernelDef {
 
 pub(crate) fn many_def_for(name: &str, spec: &Spec) -> Option<&'static KernelDef> {
     let j = spec.get_u32("J", 0) as usize;
-    let name = ["muon_gather", "muon_apply", "muon_dw_lmo"].into_iter().find(|n| *n == name)?;
+    let name = ["muon_gather", "muon_apply", "muon_dw_lmo"]
+        .into_iter()
+        .chain(post::MANY_NAMES.iter().copied())
+        .find(|n| *n == name)?;
     (1..=MANY).contains(&j).then(|| many_def(name, j))
 }
 
-fn many_prologue(s: &mut String, j: usize, table_stride: usize) {
+pub(super) fn many_prologue(s: &mut String, j: usize, table_stride: usize) {
     s.push_str(WGSL_MAIN_1D);
     s.push_str("  let w = wid.y * nwg.x + wid.x;\n  if (w >= pu(3u)) { return; }\n  var t = 0u;\n");
     for t in 1..j {
@@ -95,6 +100,7 @@ fn gen_gather(spec: &Spec) -> String {
 
 fn gen_apply(spec: &Spec) -> String {
     let j = spec.get_u32("J", 1) as usize;
+    let per_lr = spec.get_bool("PER_LR");
     let mut s = String::new();
     for t in 0..j {
         let _ = writeln!(s, "@group(0) @binding({}) var<storage, read_write> P{t}: array<f32>;", t + 1);
@@ -106,12 +112,13 @@ fn gen_apply(spec: &Spec) -> String {
         j + 2
     );
     many_prologue(&mut s, j, STRIDE);
+    let lr_expr = if per_lr { "bitcast<f32>(TBL[pu(2u) * 10u + pu(0u) + t])" } else { "pf(1u)" };
     let _ = writeln!(
         s,
         "  if (!ok) {{ return; }} let r = TBL[q]; let c = TBL[q + 1u]; let ld_c = (c + 3u) & 0xfffffffcu; let sc = bitcast<f32>(TBL[pu(2u) * {STRIDE}u + pu(0u) + t]); var o = X[TBL[q + 3u] + oriented_pad(e, r, c, ld_c, TBL[q + 2u] != 0u)]; if (sc != 1.0) {{ o = o * sc; }} switch t {{"
     );
     for t in 0..j {
-        let _ = writeln!(s, "  case {t}u: {{ P{t}[e] = P{t}[e] * 1.0 + o * pf(1u); }}");
+        let _ = writeln!(s, "  case {t}u: {{ P{t}[e] = P{t}[e] * 1.0 + o * {lr_expr}; }}");
     }
     s.push_str("  default: {} }\n}\n");
     s
@@ -185,7 +192,8 @@ mdef!(S8_FORM_S0, "muon_s8", &[R, RW, R, RW], |_| gen_schatten(true));
 mdef!(GROUPED, "muon_gemm", &[R, R, R, RW, R], gen_grouped);
 
 /// This module's fixed kernels, for the precompile registry (`kernels::find_def`).
-pub(crate) static DEFS: &[&KernelDef] = &[&NORM, &DIVIDE, &S4_NORM, &S8_FORM_S0, &GROUPED];
+pub(crate) static DEFS: &[&KernelDef] =
+    &[&NORM, &DIVIDE, &S4_NORM, &S8_FORM_S0, &GROUPED, &post::NORMUON_ROWSQ];
 
 fn gen_grouped(spec: &Spec) -> String {
     let [mode, bm, bn, tm, tn, depth] =
@@ -450,6 +458,7 @@ fn gen_grouped(spec: &Spec) -> String {
 
 fn gen_dw_lmo(spec: &Spec) -> String {
     let j = spec.get_u32("J", 1) as usize;
+    let per_lr = spec.get_bool("PER_LR");
     let mut s = String::new();
     for t in 0..j {
         let _ = writeln!(
@@ -466,7 +475,11 @@ fn gen_dw_lmo(spec: &Spec) -> String {
         3 * j + 1
     );
     many_prologue(&mut s, j, 4);
-    s.push_str("  if (!ok) { return; } let cols = TBL[q + 1u]; let sc = bitcast<f32>(TBL[q + 2u]); let mu = pf(1u); let omu = pf(2u); let eps = pf(4u); let neg_lr = pf(5u); let base = e * cols; switch t {\n");
+    let neg_lr_expr = if per_lr { "bitcast<f32>(TBL[q + 3u])" } else { "pf(5u)" };
+    let _ = writeln!(
+        s,
+        "  if (!ok) {{ return; }} let cols = TBL[q + 1u]; let sc = bitcast<f32>(TBL[q + 2u]); let mu = pf(1u); let omu = pf(2u); let eps = pf(4u); let neg_lr = {neg_lr_expr}; let base = e * cols; switch t {{"
+    );
     for t in 0..j {
         let _ = writeln!(
             s,

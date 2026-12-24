@@ -249,6 +249,10 @@ pub enum OptimStep {
     Sgd { lr: f32, momentum: f32, weight_decay: f32, nesterov: bool },
     /// Decoupled or cautious-decoupled SGD (momentum accumulates raw `g`; decay `wd_step * p` gated by `u*p > 0` if `cautious`).
     SgdDecoupled { lr: f32, momentum: f32, wd_step: f32, nesterov: bool, cautious: bool },
+    /// Cautious-masked coupled-WD SGD (`same_sign(u, d)` with `n / max(active, 1)` rescaling).
+    SgdCautious { lr: f32, momentum: f32, weight_decay: f32, nesterov: bool },
+    /// Cautious-masked decoupled SGD (`same_sign(u, g)` with `n / max(active, 1)` rescaling and optional `cautious_wd`).
+    SgdDecoupledCautious { lr: f32, momentum: f32, wd_step: f32, nesterov: bool, cautious_wd: bool },
     /// AdamW with optional decoupled weight decay factor `decay = 1 - lr * wd`.
     AdamW {
         decay: Option<f32>,

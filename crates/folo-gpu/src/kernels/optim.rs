@@ -96,6 +96,22 @@ fn many_def(kind: u32, j: usize) -> &'static KernelDef {
             4 => (rep(r, j).chain([rw]).collect(), "norm_partials_many", gen_norm_partials_many),
             5 => (rep(r, j).chain([r, rw]).collect(), "norm_partials_many", gen_norm_partials_many),
             6 => (rep(rw, j).chain([r, r]).collect(), "scale_many", gen_scale_many),
+            7 | 8 => {
+                let ns = (kind - 7) as usize;
+                (
+                    (0..j).flat_map(|_| [r, r].into_iter().chain(rep(rw, ns))).chain([rw]).collect(),
+                    "optim_cautious_count",
+                    gen_optim_cautious_count,
+                )
+            }
+            9 | 10 => {
+                let ns = (kind - 9) as usize;
+                (
+                    (0..j).flat_map(|_| [rw, r].into_iter().chain(rep(r, ns))).chain([r]).collect(),
+                    "optim_cautious_apply",
+                    gen_optim_cautious_apply,
+                )
+            }
             ns => (
                 (0..j).flat_map(|_| [rw, r].into_iter().chain(rep(rw, ns as usize))).collect(),
                 "optim_many",
@@ -118,6 +134,8 @@ pub(crate) fn many_def_for(name: &str, spec: &Spec) -> Option<&'static KernelDef
     }
     let kind = match name {
         "optim_many" => Some(spec.get_u32("NS", 3)).filter(|&ns| ns <= 2)?,
+        "optim_cautious_count" => 7 + Some(spec.get_u32("NS", 2)).filter(|&ns| ns <= 1)?,
+        "optim_cautious_apply" => 9 + Some(spec.get_u32("NS", 2)).filter(|&ns| ns <= 1)?,
         "unscale_check_many" => 3,
         "norm_partials_many" => 4 + spec.get_u32("OP", 0).min(1),
         "scale_many" => 6,
@@ -210,6 +228,130 @@ fn gen_optim_many(spec: &Spec) -> String {
         )
     });
     s.push_str("}\n");
+    s
+}
+
+fn gen_optim_cautious_count(spec: &Spec) -> String {
+    let (j, ns, decoupled) =
+        (spec.get_u32("J", 1) as usize, spec.get_u32("NS", 0), spec.get_bool("DECOUPLED"));
+    let mut s = String::new();
+    let mut b = 1;
+    for t in 0..j {
+        let _ = writeln!(
+            s,
+            "@group(0) @binding({b}) var<storage, read> P{t}: array<f32>;\n@group(0) @binding({}) var<storage, read> G{t}: array<f32>;",
+            b + 1
+        );
+        b += 2;
+        if ns == 1 {
+            let _ = writeln!(s, "@group(0) @binding({b}) var<storage, read_write> S0_{t}: array<f32>;");
+            b += 1;
+        }
+    }
+    let _ = writeln!(
+        s,
+        "@group(0) @binding({b}) var<storage, read_write> ACTIVE: array<atomic<u32>>;\n\
+         var<workgroup> red_u: array<u32, 256>;\n\
+         @compute @workgroup_size(256)\n\
+         fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {{\n\
+         \x20 let w = wid.y * nwg.x + wid.x; if (w >= pu(0u)) {{ return; }}\n\
+         \x20 var j = 0u;"
+    );
+    for t in 1..j {
+        let _ = writeln!(s, "  if (w >= pu({}u)) {{ j = {t}u; }}", 16 + t);
+    }
+    s.push_str(
+        "  let i = (w - pu(16u + j)) * 256u + lid; var agree_u = 0u;\n\
+         \x20 if (i < pu(32u + j)) {\n\
+         \x20   switch j {\n",
+    );
+    for t in 0..j {
+        let body = if decoupled {
+            if ns == 1 {
+                format!(
+                    "let g = G{t}[i]; let mu = pf(2u); let b = mu * S0_{t}[i] + g; S0_{t}[i] = b; let u = select(b, g + mu * b, NESTEROV); agree_u = select(0u, 1u, (u > 0.0 && g > 0.0) || (u < 0.0 && g < 0.0));"
+                )
+            } else {
+                format!("let g = G{t}[i]; agree_u = select(0u, 1u, g > 0.0 || g < 0.0);")
+            }
+        } else if ns == 1 {
+            format!(
+                "let g = G{t}[i]; var d = g; if (FLAG) {{ d = g + pf(3u) * P{t}[i]; }} let mu = pf(2u); let b = mu * S0_{t}[i] + d; S0_{t}[i] = b; let u = select(b, d + mu * b, NESTEROV); agree_u = select(0u, 1u, (u > 0.0 && d > 0.0) || (u < 0.0 && d < 0.0));"
+            )
+        } else {
+            format!(
+                "let g = G{t}[i]; var d = g; if (FLAG) {{ d = g + pf(3u) * P{t}[i]; }} agree_u = select(0u, 1u, d > 0.0 || d < 0.0);"
+            )
+        };
+        let _ = writeln!(s, "    case {t}u: {{ {body} }}");
+    }
+    s.push_str(
+        "    default: {}\n    }\n  }\n\
+         \x20 red_u[lid] = agree_u;\n\
+         \x20 workgroupBarrier(); for (var h = 128u; h > 0u; h >>= 1u) { if (lid < h) { red_u[lid] += red_u[lid + h]; } workgroupBarrier(); }\n\
+         \x20 if (lid == 0u && red_u[0] != 0u) { atomicAdd(&ACTIVE[pu(4u) + j], red_u[0]); }\n\
+         }\n",
+    );
+    s
+}
+
+fn gen_optim_cautious_apply(spec: &Spec) -> String {
+    let (j, ns, decoupled) =
+        (spec.get_u32("J", 1) as usize, spec.get_u32("NS", 0), spec.get_bool("DECOUPLED"));
+    let mut s = String::new();
+    let mut b = 1;
+    for t in 0..j {
+        let _ = writeln!(
+            s,
+            "@group(0) @binding({b}) var<storage, read_write> P{t}: array<f32>;\n@group(0) @binding({}) var<storage, read> G{t}: array<f32>;",
+            b + 1
+        );
+        b += 2;
+        if ns == 1 {
+            let _ = writeln!(s, "@group(0) @binding({b}) var<storage, read> S0_{t}: array<f32>;");
+            b += 1;
+        }
+    }
+    let _ = writeln!(
+        s,
+        "@group(0) @binding({b}) var<storage, read> ACTIVE: array<u32>;\n\
+         fn mask_nan_safe(o: f32, agree: bool, nan: f32) -> f32 {{ let nf = (bitcast<u32>(o) & 0x7f800000u) == 0x7f800000u; return select(select(0.0, nan, nf), o, agree); }}\n\
+         @compute @workgroup_size(256)\n\
+         fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {{\n\
+         \x20 let w = wid.y * nwg.x + wid.x; if (w >= pu(0u)) {{ return; }}\n\
+         \x20 var j = 0u;"
+    );
+    for t in 1..j {
+        let _ = writeln!(s, "  if (w >= pu({}u)) {{ j = {t}u; }}", 16 + t);
+    }
+    s.push_str(
+        "  let i = (w - pu(16u + j)) * 256u + lid; let n = pu(32u + j); if (i >= n) { return; }\n\
+         \x20 let neg_lr = (f32(n) / f32(max(ACTIVE[pu(4u) + j], 1u))) * (-pf(1u));\n\
+         \x20 switch j {\n",
+    );
+    for t in 0..j {
+        let body = if decoupled {
+            let u_expr = if ns == 1 {
+                format!("let b = S0_{t}[i]; let u = select(b, g + pf(2u) * b, NESTEROV);")
+            } else {
+                "let u = g;".into()
+            };
+            format!(
+                "let g = G{t}[i]; var p = P{t}[i]; {u_expr} let u_m = mask_nan_safe(u, (u > 0.0 && g > 0.0) || (u < 0.0 && g < 0.0), pf(5u)); var decay = 0.0; if (FLAG) {{ if (!CAUTIOUS_WD || u_m * p > 0.0) {{ decay = pf(3u) * p; }} }} p = p + u_m * neg_lr; if (FLAG) {{ p = p + (-decay); }} P{t}[i] = p;"
+            )
+        } else {
+            let u_expr = if ns == 1 {
+                format!("let b = S0_{t}[i]; let u = select(b, d + pf(2u) * b, NESTEROV);")
+            } else {
+                "let u = d;".into()
+            };
+            format!(
+                "let g = G{t}[i]; var p = P{t}[i]; var d = g; if (FLAG) {{ d = g + pf(3u) * p; }} {u_expr} let u_m = mask_nan_safe(u, (u > 0.0 && d > 0.0) || (u < 0.0 && d < 0.0), pf(5u)); P{t}[i] = p + u_m * neg_lr;"
+            )
+        };
+        let _ = writeln!(s, "  case {t}u: {{ {body} }}");
+    }
+    s.push_str("  default: {}\n  }\n}\n");
     s
 }
 
@@ -393,6 +535,9 @@ pub fn optimizer_step_many(ctx: &GpuContext, u: &OptimUpdate, items: &[ManyItem<
     }) {
         return Err(shape_err("optimizer_step_many: tensors with different state buffers"));
     }
+    if matches!(u, OptimUpdate::SgdCautious { .. } | OptimUpdate::SgdDecoupledCautious { .. }) {
+        return optimizer_step_cautious_many(ctx, u, items, ns);
+    }
     let j_max = MANY.min(ctx.caps().max_storage_buffers as usize / (2 + ns));
     if j_max < 2 {
         return items.iter().try_for_each(|it| optimizer_step(ctx, u, it.p, it.g, it.s0, it.s1, it.n));
@@ -423,6 +568,71 @@ pub fn optimizer_step_many(ctx: &GpuContext, u: &OptimUpdate, items: &[ManyItem<
             chunk.iter().for_each(|it| bufs.extend([it.p, it.g].into_iter().chain(it.s0).chain(it.s1)))
         },
     )
+}
+
+fn optimizer_step_cautious_many(
+    ctx: &GpuContext,
+    u: &OptimUpdate,
+    items: &[ManyItem<'_>],
+    ns: usize,
+) -> Result<()> {
+    if ns > 1 {
+        return Err(shape_err("optimizer_step_many: cautious SGD accepts at most one state buffer"));
+    }
+    for it in items {
+        check_optim_bufs(it.p, it.g, it.s0, it.s1, it.n)?;
+    }
+    let live: Vec<&ManyItem<'_>> = items.iter().filter(|it| it.n > 0).collect();
+    if live.is_empty() {
+        return Ok(());
+    }
+    let (decoupled, lr, mu, wd, nesterov, cautious_wd) = match *u {
+        OptimUpdate::SgdCautious { lr, momentum, weight_decay, nesterov } => {
+            (false, lr, momentum, weight_decay, nesterov, false)
+        }
+        OptimUpdate::SgdDecoupledCautious { lr, momentum, wd_step, nesterov, cautious_wd } => {
+            (true, lr, momentum, wd_step, nesterov, cautious_wd)
+        }
+        _ => unreachable!(),
+    };
+    let flag = wd != 0.0;
+    let j_max = MANY.min((ctx.caps().max_storage_buffers as usize).saturating_sub(1) / (2 + ns)).max(1);
+    let active = ctx.alloc(DType::F32.bytes(live.len()))?;
+    ctx.clear(active.raw(), (live.len() * 4) as u64);
+    for (ci, chunk) in live.chunks(j_max).enumerate() {
+        let j = chunk.len();
+        let off = ci * j_max;
+        let ns_vec: Vec<usize> = chunk.iter().map(|it| it.n).collect();
+        let total_wgs: u64 = ns_vec.iter().map(|&n| (n as u64).div_ceil(256)).sum();
+        let wgs_u32 = u32::try_from(total_wgs).map_err(|_| GpuError::Limit("too many elements".into()))?;
+        let (p, wgs) =
+            many_params_wg(Params::new().u(wgs_u32).f(lr).f(mu).f(wd).uz(off)?.f(f32::NAN), &ns_vec, 256)?;
+        debug_assert_eq!(wgs, total_wgs);
+        let grid = ctx.grid_1d(wgs * 256, 256)?;
+        let mut bufs = Vec::with_capacity((2 + ns) * j + 1);
+        for it in chunk {
+            bufs.extend([it.p, it.g].into_iter().chain(it.s0));
+        }
+        bufs.push(active.raw());
+        let sp_cnt = Spec::new()
+            .u32("J", j as u32)
+            .u32("NS", ns as u32)
+            .bool("DECOUPLED", decoupled)
+            .bool("FLAG", flag)
+            .bool("NESTEROV", nesterov);
+        let k_cnt = ctx.kernel(many_def(7 + ns as u32, j), sp_cnt)?;
+        ctx.dispatch(&k_cnt, &bufs, &p, grid)?;
+        let sp_app = Spec::new()
+            .u32("J", j as u32)
+            .u32("NS", ns as u32)
+            .bool("DECOUPLED", decoupled)
+            .bool("FLAG", flag)
+            .bool("CAUTIOUS_WD", cautious_wd)
+            .bool("NESTEROV", nesterov);
+        let k_app = ctx.kernel(many_def(9 + ns as u32, j), sp_app)?;
+        ctx.dispatch(&k_app, &bufs, &p, grid)?;
+    }
+    Ok(())
 }
 
 /// What [`norm_partials_many`] reduces, per workgroup of 256 elements.
@@ -574,6 +784,9 @@ fn update_params(u: &OptimUpdate, momentum_buffer: bool, word0: usize) -> Result
             (2, decay.is_some(), false, p)
         }
         OptimUpdate::Axpby { a, b } => (3, false, false, p0.f(a).f(b)),
+        OptimUpdate::SgdCautious { .. } | OptimUpdate::SgdDecoupledCautious { .. } => {
+            unreachable!("handled by optimizer_step_cautious_many")
+        }
     })
 }
 
@@ -603,6 +816,30 @@ pub enum OptimUpdate {
         nesterov: bool,
         /// Cautious mask (`u · p > 0`).
         cautious: bool,
+    },
+    /// Cautious-masked coupled SGD (`same_sign(u, d)` with `n / max(active, 1)` rescaling).
+    SgdCautious {
+        /// Learning rate.
+        lr: f32,
+        /// Momentum.
+        momentum: f32,
+        /// Coupled weight decay (`0` for none).
+        weight_decay: f32,
+        /// Nesterov momentum.
+        nesterov: bool,
+    },
+    /// Cautious-masked decoupled SGD (`same_sign(u, g)` with `n / max(active, 1)` rescaling and optional `cautious_wd`).
+    SgdDecoupledCautious {
+        /// Learning rate for `u`.
+        lr: f32,
+        /// Momentum.
+        momentum: f32,
+        /// Pre-multiplied decoupled decay `lr_unscaled · wd`.
+        wd_step: f32,
+        /// Nesterov momentum.
+        nesterov: bool,
+        /// Cautious decoupled weight decay (`u_m · p > 0`).
+        cautious_wd: bool,
     },
     /// AdamW with precomputed bias corrections.
     AdamW {
@@ -645,6 +882,14 @@ pub fn optimizer_step(
     check_optim_bufs(p, g, s0, s1, n)?;
     if n == 0 {
         return Ok(());
+    }
+    if matches!(u, OptimUpdate::SgdCautious { .. } | OptimUpdate::SgdDecoupledCautious { .. }) {
+        return optimizer_step_cautious_many(
+            ctx,
+            u,
+            &[ManyItem { p, g, s0, s1, n }],
+            usize::from(s0.is_some()) + usize::from(s1.is_some()),
+        );
     }
     let vec4 = n.is_multiple_of(4);
     let units = if vec4 { n / 4 } else { n };
