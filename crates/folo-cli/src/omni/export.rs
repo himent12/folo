@@ -138,6 +138,7 @@ fn inspect_only(args: &OmniExportArgs, out: Out) -> Result<(), CliError> {
         "class_names": meta.model.class_names,
         "context_len": meta.model.context_len,
         "memory_channels": meta.model.memory_channels,
+        "dfl_margin": meta.model.dfl_margin,
         "latent_space": meta.model.latent_space,
         "action": meta.model.action,
         "action_space": meta.action_space,
@@ -167,8 +168,13 @@ fn inspect_only(args: &OmniExportArgs, out: Out) -> Result<(), CliError> {
         None => format!("{:?}", meta.model.action),
     };
     out.human(format!("  actions  {action_desc}"));
+    let margin_desc = if meta.model.dfl_margin > 0 {
+        format!("   dfl_margin {}", meta.model.dfl_margin)
+    } else {
+        String::new()
+    };
     out.human(format!(
-        "  heads    reward/done {}   iou {}   o2o {}   ema {}   params {}   size {}",
+        "  heads    reward/done {}   iou {}   o2o {}{margin_desc}   ema {}   params {}   size {}",
         if meta.model.predict_reward_done { "on" } else { "off" },
         if meta.model.iou_head { "on" } else { "off" },
         if meta.model.o2o_head { "on" } else { "off" },

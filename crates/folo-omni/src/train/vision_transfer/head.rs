@@ -4,9 +4,9 @@
 //! Transfers shape-compatible `box.{p3,p4,p5}.{conv0, conv1, out, iou_out}` and
 //! `cls.{p3,p4,p5}.{conv0/conv1, out}` layers from both unfused (`WsQARepConv3x3 + BN`) and fused
 //! (`Conv2d`) FOLO v2 checkpoints (direct `Conv2d` biases on `out` / `iou_out`; `GroupNorm` params
-//! untouched). Caller-supplied semantic guards skip `box.*.out` when `dfl_margin != 0` and skip
-//! `cls.*.out` when source and destination declare different ordered class names. The `o2o`
-//! auxiliary head branch is intentionally left untouched.
+//! untouched). Caller-supplied semantic guards skip `box.*.out` and `box.*.iou_out` when source
+//! and destination `dfl_margin` differ, and skip `cls.*.out` when source and destination declare
+//! different ordered class names. The `o2o` auxiliary head branch is intentionally left untouched.
 
 use std::collections::HashMap;
 
@@ -238,12 +238,15 @@ pub(super) fn match_head_convs(
     }
 
     // Priority 2: exact 1-to-1 counterpart `detect_head.<rest> <- head.<rest>` for all remaining slots,
-    // respecting `allow_box_out` (`dfl_margin == 0`) and `allow_cls_out` (matching ordered class names).
+    // respecting `allow_box_out` (matching `dfl_margin`) and `allow_cls_out` (matching ordered class names).
     for (di, dst) in dst_convs.iter().enumerate() {
         let Some(rest) = dst.block_prefix.strip_prefix("detect_head.") else {
             continue;
         };
-        if rest.starts_with("box.") && rest.ends_with(".out") && !allow_box_out {
+        if rest.starts_with("box.")
+            && (rest.ends_with(".out") || rest.ends_with(".iou_out"))
+            && !allow_box_out
+        {
             continue;
         }
         if rest.starts_with("cls.") && rest.ends_with(".out") && !allow_cls_out {

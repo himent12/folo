@@ -10,6 +10,8 @@ mod diagnose;
 mod latent;
 #[path = "omni/stream.rs"]
 mod stream;
+#[path = "omni/sub_stride.rs"]
+mod sub_stride;
 #[path = "omni/temporal_confidence.rs"]
 mod temporal_confidence;
 
@@ -212,6 +214,10 @@ fn describe_omni_covers_every_subcommand_and_flag() {
     assert_match(&arg(&diagnose, "stal_min_px"), json!({"bounds": {"minimum": 0.0}}));
     assert_match(&arg(&diagnose, "batch"), json!({"bounds": {"minimum": 1}}));
     assert_match(&arg(&train, "rare_class_oversample"), json!({"bounds": {"minimum": 1, "maximum": 16}}));
+    assert_match(&arg(&train, "dfl_margin"), json!({"bounds": {"minimum": 0, "maximum": 4}}));
+    assert_match(&arg(&train, "mal_gamma"), json!({"bounds": {"minimum": 0.0, "maximum": 5.0}}));
+    assert_match(&arg(&train, "box_nwd_weight"), json!({"bounds": {"minimum": 0.0, "maximum": 1.0}}));
+    assert_match(&arg(&train, "tal_nwd_weight"), json!({"bounds": {"minimum": 0.0, "maximum": 1.0}}));
     assert_match(&arg(&detect, "reset_tags"), json!({"requires": ["--stdin-rgb24"]}));
     for (desc, name) in [
         (&train, "val_every"),

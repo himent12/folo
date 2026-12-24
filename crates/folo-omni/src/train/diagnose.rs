@@ -204,7 +204,7 @@ impl DiagState {
             active_mode: model.detect_head.head_mode(),
             infer_secs: 0.0,
             images: 0,
-            dfl_margin: 0,
+            dfl_margin: mcfg.dfl_margin,
         }
     }
 

@@ -402,10 +402,29 @@ fn transfer_source_candidates(dst_name: &str) -> Vec<String> {
     candidates
 }
 
+fn is_omni_box_margin_head_tensor(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("detect_head.box.") else {
+        return false;
+    };
+    let mut parts = rest.split('.');
+    let (Some(level), Some(slot), Some(param), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    matches!(level, "p3" | "p4" | "p5")
+        && matches!(slot, "out" | "iou_out")
+        && matches!(param, "weight" | "bias")
+}
+
 /// Atomically transfer shape-compatible weights from a standalone `folo-world` (`FlowWorldModel` /
 /// `LatentFlowWorldModel`), standalone `folo-vision` detector (`FoloModel` / `FoloV2Model`, unfused
 /// `Conv2d + BatchNorm2d` or already-fused `Conv2d`), or `folo-omni` `.folo` weights/checkpoint
 /// file into `model`.
+///
+/// For `omni -> omni` transfers, if source and destination `dfl_margin` differ,
+/// `detect_head.box.{p3,p4,p5}.{out,iou_out}.{weight,bias}` are skipped (keeping fresh priors) so
+/// semantically shifted box/IoU heads are never loaded silently.
 pub fn transfer_from_world_or_vision(
     model: &FoloOmniModel,
     path: impl AsRef<Path>,
@@ -415,11 +434,25 @@ pub fn transfer_from_world_or_vision(
         return transfer_from_vision_detector(model, &file);
     }
     let source_task = file.task().to_string();
+    let skip_box_out = if file.task() == omni_task_kind() {
+        let cm = file
+            .as_custom_metadata()
+            .ok_or_else(|| OmniError::Invalid("omni .folo file is missing CustomMetadata".into()))?;
+        let src_meta: OmniWeightsMeta = cm.parse_config()?;
+        src_meta.validate()?;
+        src_meta.model.dfl_margin != model.config().dfl_margin
+    } else {
+        false
+    };
     let mut staged: Vec<(String, Tensor, Tensor)> = Vec::new();
     let mut skipped_names = Vec::new();
 
     let _ng = no_grad();
     for nt in model.named_tensors() {
+        if skip_box_out && is_omni_box_margin_head_tensor(&nt.name) {
+            skipped_names.push(nt.name);
+            continue;
+        }
         let dst_shape = nt.tensor.dims();
         let candidates = transfer_source_candidates(&nt.name);
         let matched = candidates

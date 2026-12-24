@@ -405,6 +405,22 @@ zero duplicate encoder/neck passes:
    default with `eps_free` TAL (`tal.eps_free = true`, `tal.nwd_weight = 0.5`), **`R-PIoU`** box regression
    (`BoxLossKind::Rpiou`), **`OT-DFL`** (`dfl_ot_weight`), scale-adaptive **`NWD`** (`0.5`) for tiny objects, plus
    optional `iou_quality_loss` and dual `o2m`/`o2o` loss.
+   Opt-in sub-stride supervision and assignment controls (100% backward-compatible when omitted / at defaults):
+   - **`dfl_margin`** (`OmniModelConfig::dfl_margin`, `0..=4`, default `0`, omitted from `.folo` JSON when `0`; CLI
+     `--dfl-margin`): expands ground-truth boxes symmetrically by `dfl_margin` pixels (unclipped at canvas borders,
+     matching `folo-vision`) inside `compute_heads_detection_losses_batched` and `compute_head_detection_loss_host`
+     for both box/cls assignment and `iou_quality_loss`, and shrinks predicted boxes back via `remove_dfl_margin` across
+     eager `HeadOutputV2` decoding and planned GPU candidate decoding (`detect_image`, `TemporalDetectEngine`,
+     `OmniReflexRunner`). Caller ground-truth boxes stay unexpanded so `subcell`, `build_object_weight_map`,
+     temporal occlusion knockout, and validation `mAP@50` always see true object extents.
+   - **STAL & classification loss overrides** (`LossConfig::tal.{stal_min_px, min_box_size, nwd_weight}`,
+     `LossConfig::{cls_loss, mal_gamma, vfl_alpha, vfl_gamma, qfl_beta, nwd_weight}`, and `iou_loss_weight`; CLI
+     `--stal-min-px`, `--min-box-size`, `--cls-loss bce|vfl|qfl`, `--mal-gamma`, `--vfl-alpha`, `--vfl-gamma`,
+     `--qfl-beta`, `--box-nwd-weight`, `--tal-nwd-weight`, `--iou-loss-weight`): lifts sub-stride targets via STAL
+     (automatically routing through host assignment + on-device differentiable GPU loss when `stal_min_px > 0`; note
+     that STAL tests the geometric mean of the `dfl_margin`-expanded box dimensions `sqrt((w + 2*m) * (h + 2*m))`, so
+     choose `stal_min_px` relative to expanded box sizes when pairing with `dfl_margin > 0`) and
+     supports BCE/MAL, VFL, and QFL classification losses.
    In `Joint` and `VisionOnly` training, `subcell_weight` (default `0`) adds a location loss to the current
    image's detection term. Small boxes can miss every anchor center even when their location matters for control.
    For each class present in an image, include it only if every box has both dimensions below the finest stride.
@@ -508,10 +524,12 @@ Training recipe highlights:
   - standalone `folo-vision` detectors (`folo.task = "detect"`, `FoloModel` v1 / `FoloV2Model` v2 — both unfused
     `Conv2d + BatchNorm2d` / `WsQARepConv3x3` and already-fused `Conv2d` files, validating expected BN and `gamma_id`
     tensors against `folo.fused`): folds `BatchNorm2d` into effective `Conv2d` weights (`w_eff = w * gamma /
-    sqrt(var + eps)`) and maps shape-compatible backbone/neck convolutions into `encoder.*` and `neck.*` while leaving
-    `GroupNorm`, attention/RoPE, head, bridge, and dynamics layers untouched;
+    sqrt(var + eps)`) and maps shape-compatible backbone/neck convolutions into `encoder.*` and `neck.*` (plus v2
+    `LazyAlignHead` layers into `detect_head.*`, skipping `box.*.out` and `box.*.iou_out` whenever source and
+    destination `dfl_margin` differ) while leaving `GroupNorm`, attention/RoPE, bridge, and dynamics layers untouched;
   - standalone `folo-world` (`FlowWorldModel` / `LatentFlowWorldModel` into `dynamics.*`); or
-  - existing `folo-omni` checkpoints — with zero partial mutation on failure. When matched tensor coverage
+  - existing `folo-omni` checkpoints (skipping `detect_head.box.*.{out,iou_out}.{weight,bias}` when source and
+    destination `dfl_margin` differ so fresh priors are preserved) — with zero partial mutation on failure. When matched tensor coverage
     (`TransferReport::coverage()`) falls below **25%** (for example, warm-starting a pure-`GroupNorm` `FoloOmniModel`
     from a `BatchNorm2d` v1 `folo-n-coco.folo` checkpoint), `TransferReport::low_coverage_warning` records an explicit
     diagnostic (surfaced by `folo omni train` in both human and `--json` output) so low-coverage transfers never

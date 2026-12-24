@@ -751,12 +751,26 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 (None, None)
             };
 
-            let detections =
-                decode_cands_with_tail(&det_cands_h, det_tail_h.as_deref(), det_n, cap, head_mode, &self.nms);
+            let dfl_margin = omni.detect_head.dfl_margin;
+            let detections = decode_cands_with_tail(
+                &det_cands_h,
+                det_tail_h.as_deref(),
+                det_n,
+                cap,
+                head_mode,
+                &self.nms,
+                dfl_margin,
+            );
             let anticipated_detections = match (&ant_cands_h, ant_n) {
-                (Some(ac_h), Some(n)) => {
-                    decode_cands_with_tail(ac_h, ant_tail_h.as_deref(), n, cap, head_mode, &self.nms)
-                }
+                (Some(ac_h), Some(n)) => decode_cands_with_tail(
+                    ac_h,
+                    ant_tail_h.as_deref(),
+                    n,
+                    cap,
+                    head_mode,
+                    &self.nms,
+                    dfl_margin,
+                ),
                 _ => Vec::new(),
             };
             let (reward, done_prob) = match rd_h {

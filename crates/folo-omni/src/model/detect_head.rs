@@ -148,6 +148,8 @@ pub struct OmniDetectHead {
     pub strides: [u32; 3],
     /// DFL bins per side (`reg_max >= 2`).
     pub reg_max: usize,
+    /// Symmetric DFL box-boundary margin in pixels (`0` = disabled).
+    pub dfl_margin: u32,
     /// Number of detection classes.
     pub num_classes: usize,
     /// Whether `iou_out` is enabled.
@@ -191,6 +193,7 @@ impl OmniDetectHead {
             o2o_cls,
             strides: config.detection_strides(),
             reg_max: config.reg_max,
+            dfl_margin: config.dfl_margin,
             num_classes: config.num_classes,
             has_iou_head: config.iou_head,
             o2o_detach: true,
@@ -352,7 +355,8 @@ impl OmniDetectHead {
         }
         let _ = total_anchors;
 
-        let anchors = make_anchors(ih_u32, iw_u32, &self.strides, 0.5);
+        let mut anchors = make_anchors(ih_u32, iw_u32, &self.strides, 0.5);
+        anchors.dfl_margin = self.dfl_margin;
         let training = force_both_heads || (!eval_mode && self.mode.is_training());
         let eval_o2o = !training && self.head_mode() == HeadMode::O2o;
 

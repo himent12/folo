@@ -30,6 +30,9 @@ pub const MAX_NUM_CLASSES: usize = 65_536;
 /// Maximum supported DFL bins per box side (`reg_max`).
 pub const MAX_REG_MAX: usize = 64;
 
+/// Maximum symmetric DFL box-boundary margin in pixels (`dfl_margin`).
+pub const MAX_DFL_MARGIN: u32 = 4;
+
 /// Maximum supported temporal context length (`context_len`).
 pub const MAX_CONTEXT_LEN: usize = 64;
 
@@ -232,6 +235,9 @@ fn is_false(v: &bool) -> bool {
 fn is_zero_usize(v: &usize) -> bool {
     *v == 0
 }
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
 fn default_bridge_loops() -> usize {
     1
 }
@@ -275,6 +281,12 @@ pub struct OmniModelConfig {
     pub predict_reward_done: bool,
     /// DFL bins per box side (`>= 2`, default `16`).
     pub reg_max: usize,
+    /// Symmetric DFL box-boundary margin in pixels (`0..=MAX_DFL_MARGIN`, default `0`; omitted on
+    /// serialization when `0`). When `> 0`, GT boxes are expanded symmetrically by `dfl_margin` px
+    /// during detection loss assignment/regression (unclipped at canvas borders) and shrunk back on
+    /// decode, giving sub-stride objects extra grid-cell support without changing tensor shapes.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub dfl_margin: u32,
     /// Enable the separate geometric IoU localization-quality head branch (`Conv1x1: c_box -> 1`).
     pub iou_head: bool,
     /// Enable the NMS-free one-to-one (`PeakSuppress`) classification head branch.
@@ -354,6 +366,7 @@ impl Default for OmniModelConfig {
             memory_object_gating: false,
             predict_reward_done: true,
             reg_max: 16,
+            dfl_margin: 0,
             iou_head: true,
             o2o_head: false,
             object_prior: true,
@@ -410,6 +423,8 @@ impl OmniModelConfig {
         with_reward_done(predict_reward_done: bool);
         /// Set DFL bins per side (`reg_max >= 2`).
         with_reg_max(reg_max: usize);
+        /// Set symmetric DFL box-boundary margin in pixels (`0..=MAX_DFL_MARGIN`, `0` = disabled).
+        with_dfl_margin(dfl_margin: u32);
         /// Enable or disable the separate geometric IoU quality head branch.
         with_iou_head(iou_head: bool);
         /// Enable or disable the NMS-free `PeakSuppress` O2O classification branch.
@@ -515,6 +530,7 @@ impl OmniModelConfig {
             && self.memory_object_gating == other.memory_object_gating
             && self.predict_reward_done == other.predict_reward_done
             && self.reg_max == other.reg_max
+            && self.dfl_margin == other.dfl_margin
             && self.iou_head == other.iou_head
             && self.o2o_head == other.o2o_head
             && self.object_prior == other.object_prior
@@ -546,6 +562,11 @@ impl OmniModelConfig {
         );
         check_range_usize(C, "context_len", self.context_len, 1, MAX_CONTEXT_LEN)?;
         check_range_usize(C, "reg_max", self.reg_max, 2, MAX_REG_MAX)?;
+        ensure_omni!(
+            self.dfl_margin <= MAX_DFL_MARGIN,
+            "{C}: dfl_margin ({}) exceeds MAX_DFL_MARGIN ({MAX_DFL_MARGIN})",
+            self.dfl_margin
+        );
         check_range_usize(C, "latent_channels", self.latent_channels, 1, MAX_LATENT_CHANNELS)?;
         check_mul_usize(C, "4 * reg_max", 4, self.reg_max)?;
         let ctx_plus_1 = self

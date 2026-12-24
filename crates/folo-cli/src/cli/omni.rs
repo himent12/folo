@@ -126,6 +126,25 @@ impl_enum_map!(OmniStrategyArg, "Canonical lowercase CLI name.", as_str -> &'sta
     Exhaustive => "exhaustive", Beam => "beam", Cem => "cem", Mppi => "mppi",
 });
 
+/// Classification loss kind for `folo omni train --cls-loss`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum OmniClsLossArg {
+    /// Standard binary cross-entropy (with optional `--mal-gamma` focal weighting).
+    Bce,
+    /// Varifocal Loss (IoU-weighted positives, asymmetric focal negatives; requires `--mal-gamma 0`).
+    Vfl,
+    /// Quality Focal Loss (continuous IoU quality targets; requires `--mal-gamma 0`).
+    Qfl,
+}
+impl_enum_map!(OmniClsLossArg, "Convert to `folo_vision::loss::ClsLossKind`.", to_cls_loss_kind -> folo_vision::loss::ClsLossKind {
+    Bce => folo_vision::loss::ClsLossKind::Bce,
+    Vfl => folo_vision::loss::ClsLossKind::Vfl,
+    Qfl => folo_vision::loss::ClsLossKind::Qfl,
+});
+impl_enum_map!(OmniClsLossArg, "Canonical lowercase CLI name.", as_str -> &'static str {
+    Bce => "bce", Vfl => "vfl", Qfl => "qfl",
+});
+
 /// Best-checkpoint selection criterion for `folo omni train`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub enum OmniBestMetricArg {
@@ -259,6 +278,10 @@ define_args! {
         /// Recurrent spatial bottleneck memory channels (`0` disables memory, or multiple of scale groups in `4..=512`).
         #[arg(long, default_value_t = 0)]
         pub memory_channels: usize,
+        /// Symmetric DFL box-boundary margin in pixels [0..=4] (`0` disables; expands GT boxes during detection
+        /// training and shrinks predicted boxes on decode for tiny/sub-stride objects).
+        #[arg(long, value_name = "PX", default_value_t = 0)]
+        pub dfl_margin: u32,
         /// Maximum repeat factor for windows containing minority-class entity boxes in `joint` mode [1..=16] (`1` disables).
         #[arg(long, value_name = "N", default_value_t = 1)]
         pub rare_class_oversample: usize,
@@ -278,6 +301,36 @@ define_args! {
         /// Location loss for current-frame classes with boxes smaller than one P3 cell (default 0).
         #[arg(long, value_name = "W")]
         pub subcell_weight: Option<f32>,
+        /// STAL minimum effective GT side in pixels for tiny-object TAL assignment [>= 0] (`0` disables; evaluated against `dfl_margin`-expanded box dimensions).
+        #[arg(long, value_name = "PX")]
+        pub stal_min_px: Option<f32>,
+        /// Candidate selection widens GT sides shorter than this in pixels about their center [>= 0] (`0` disables; default `16`).
+        #[arg(long, value_name = "PX")]
+        pub min_box_size: Option<f32>,
+        /// Detection classification loss kind (`bce`, `vfl`, or `qfl`; `vfl`/`qfl` require `--mal-gamma 0`).
+        #[arg(long, value_enum)]
+        pub cls_loss: Option<OmniClsLossArg>,
+        /// MAL focal exponent `gamma` for `bce` classification loss [0..=5] (`0` disables; incompatible with `vfl`/`qfl`).
+        #[arg(long, value_name = "G")]
+        pub mal_gamma: Option<f32>,
+        /// Varifocal Loss negative weighting factor `alpha` [> 0] (active when `--cls-loss vfl`).
+        #[arg(long, value_name = "A")]
+        pub vfl_alpha: Option<f32>,
+        /// Varifocal Loss focusing exponent `gamma` [>= 0] (active when `--cls-loss vfl`).
+        #[arg(long, value_name = "G")]
+        pub vfl_gamma: Option<f32>,
+        /// Quality Focal Loss focusing exponent `beta` (`0` disables, or `>= 1.0`; active when `--cls-loss qfl`).
+        #[arg(long, value_name = "B")]
+        pub qfl_beta: Option<f32>,
+        /// Normalized Wasserstein Distance weight blended into the box regression loss [0..=1].
+        #[arg(long, value_name = "W")]
+        pub box_nwd_weight: Option<f32>,
+        /// Normalized Wasserstein Distance weight blended into TAL assignment IoU [0..=1].
+        #[arg(long, value_name = "W")]
+        pub tal_nwd_weight: Option<f32>,
+        /// Weight applied to the separate geometric IoU localization-quality head loss [>= 0].
+        #[arg(long, value_name = "W")]
+        pub iou_loss_weight: Option<f32>,
         /// Motion-aware Rectified Flow salience boost `lambda_motion` [>= 0] (`0` disables).
         #[arg(long, value_name = "W")]
         pub motion_flow_weight: Option<f32>,

@@ -486,6 +486,9 @@ impl FoloOmniModel {
         let (Some(cls_raw), Some(box_raw)) = (outs.pop(), outs.pop()) else {
             return Err(OmniError::Invalid(format!("{caller}: missing head outputs")));
         };
+        let mut anchors =
+            make_anchors(pixel_hw[0] as u32, pixel_hw[1] as u32, &self.detect_head.strides, 0.5);
+        anchors.dfl_margin = self.detect_head.dfl_margin;
         Ok(HeadOutputV2 {
             box_raw,
             cls_raw,
@@ -493,7 +496,7 @@ impl FoloOmniModel {
             aux_box_raw: Vec::new(),
             mode: self.detect_head.head_mode(),
             o2o: None,
-            anchors: make_anchors(pixel_hw[0] as u32, pixel_hw[1] as u32, &self.detect_head.strides, 0.5),
+            anchors,
             reg_max: self.detect_head.reg_max,
             num_classes: self.detect_head.num_classes,
         })
@@ -592,7 +595,11 @@ impl FoloOmniModel {
             };
             Ok(vec![cands])
         })?;
-        outs.pop().map(|cands| finish_gpu_candidate_tensors(&cands, num_anchors, mode, nms)).transpose()
+        outs.pop()
+            .map(|cands| {
+                finish_gpu_candidate_tensors(&cands, num_anchors, mode, nms, self.detect_head.dfl_margin)
+            })
+            .transpose()
     }
 
     pub(crate) fn detect_image_gpu_planned(

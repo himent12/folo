@@ -359,6 +359,13 @@ impl OmniObjectiveConfig {
         ] {
             check_nonneg_f32(C, name, w)?;
         }
+        // Preserve acceptance of finite negative legacy values saved via the Rust API (e.g. -1.0
+        // disabling candidate widening); CLI `--min-box-size` enforces `>= 0` separately.
+        ensure_omni!(
+            self.loss_cfg.tal.min_box_size.is_finite(),
+            "{C}: loss_cfg.tal.min_box_size must be finite, got {}",
+            self.loss_cfg.tal.min_box_size
+        );
         ensure_omni!(
             self.loss_cfg.reg_max >= 2,
             "loss_cfg.reg_max must be >= 2, got {}",
