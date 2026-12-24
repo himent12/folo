@@ -118,15 +118,21 @@ fn export_rgb_edge_rows() -> Result<(), Box<dyn std::error::Error>> {
         })
         .collect();
     let part = FileDataset::new(Split::Train, model.classes().to_vec(), entries);
+    let batch_size: usize = std::env::var("FOLO_EDGE_BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(24);
+    let iou_alpha: f32 =
+        std::env::var("FOLO_EDGE_IOU_ALPHA").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+    let iou_rank_blend: f32 =
+        std::env::var("FOLO_EDGE_IOU_RANK_BLEND").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
     let loader = DataLoader::new(
         Arc::new(part),
-        LoaderConfig { workers: 2, u8_images: true, ..LoaderConfig::val(24, 640) },
+        LoaderConfig { workers: 2, u8_images: true, ..LoaderConfig::val(batch_size, 640) },
     )?;
     let cfg = NmsConfig {
         max_det: 300,
         iou: 0.78,
         score: ScoreRule::DflRank,
         fusion: BoxFusion::Sebf,
+        iou_rank_blend,
         ..NmsConfig::val()
     };
     let mut out = BufWriter::with_capacity(1 << 20, File::create_new(root.join("edges.f32"))?);
@@ -138,7 +144,7 @@ fn export_rgb_edge_rows() -> Result<(), Box<dyn std::error::Error>> {
             .to_device(device)?
             .to_dtype(DType::F16)?
             .div_scalar(255.)?;
-        let dets = model.forward(&x)?.detections(&cfg, 0.)?;
+        let dets = model.forward(&x)?.detections(&cfg, iou_alpha)?;
         assert_eq!(dets.len(), b.meta.len());
         let (images, tail) = b.images_u8.as_chunks::<{ 3 * 640 * 640 }>();
         assert!(tail.is_empty());

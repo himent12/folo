@@ -283,6 +283,8 @@ pub const NON_NEGATIVE_FLOAT: NumericBounds = NumericBounds::float_min(0.0, true
 pub const POSITIVE_FLOAT: NumericBounds = NumericBounds::float_min(0.0, false);
 /// Half-open unit interval `[0, 1)` (SAHI tile overlap ratio).
 pub const TILE_OVERLAP: NumericBounds = NumericBounds::float_range(0.0, true, 1.0, false);
+/// Half-open unit interval `[0, 1)` (FOLO v2 IoU-head score fusion exponent `--iou-alpha`).
+pub const IOU_ALPHA: NumericBounds = NumericBounds::float_range(0.0, true, 1.0, false);
 /// Network stride divisor for square input sizes.
 pub const IMGSZ_STRIDE: u64 = 32;
 /// Maximum square input size for inference, ONNX export, quantization, and synthetic generation.
@@ -411,11 +413,13 @@ pub const ARG_BOUNDS: &[(&str, &str, NumericBounds)] = cmd_table! {
     },
     "folo val" => {
         ["batch", "max_det", "worst"]: POSITIVE_INT, ["imgsz"]: VAL_IMGSZ, ["paired_imgsz","pyramid_sizes"]: INFER_IMGSZ,
-        ["conf", "iou", "fusion_iou", "diag_conf", "diag_tp_iou", "diag_bg_iou"]: UNIT_INTERVAL,
+        ["conf", "iou", "fusion_iou", "iou_rank_blend", "diag_conf", "diag_tp_iou", "diag_bg_iou"]: UNIT_INTERVAL,
+        ["iou_alpha"]: IOU_ALPHA,
     },
     "folo predict" => {
-        ["conf", "iou", "fusion_iou", "track_high_thresh", "track_low_thresh", "track_new_thresh", "track_match_iou"]: UNIT_INTERVAL,
-        ["max_det", "tile", "tile_batch", "track_min_hits"]: POSITIVE_INT,
+        ["conf", "iou", "fusion_iou", "iou_rank_blend", "track_high_thresh", "track_low_thresh", "track_new_thresh", "track_match_iou"]: UNIT_INTERVAL,
+        ["iou_alpha"]: IOU_ALPHA,
+        ["batch", "max_det", "tile", "tile_batch", "track_min_hits"]: POSITIVE_INT,
         ["imgsz", "paired_imgsz", "pyramid_sizes"]: INFER_IMGSZ, ["tile_overlap"]: TILE_OVERLAP,
         ["tta_scales", "budget_ms"]: POSITIVE_FLOAT,
     },

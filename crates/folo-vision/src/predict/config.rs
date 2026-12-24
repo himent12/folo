@@ -9,6 +9,10 @@ use crate::model::HeadMode;
 use crate::model::v2::DEFAULT_IOU_FUSION_ALPHA;
 use crate::nms::{Detection, NmsConfig, NmsKind};
 
+fn is_zero_f32(v: &f32) -> bool {
+    *v == 0.0
+}
+
 /// Prediction settings; defaults are MODEL.md §9.3's `predict` column at `imgsz = 640`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -36,6 +40,9 @@ pub struct PredictConfig {
     pub nms_kind: NmsKind,
     /// FOLO v2 localization-quality fusion exponent `alpha` in `[0, 1)` (`p_cls^(1 - alpha) * p_iou^alpha`, default `0.5`).
     pub iou_alpha: f32,
+    /// Optional post-rescoring localization-quality logit blend `beta` in `[0, 1]` (`0.0` disables; see [`NmsConfig::iou_rank_blend`]).
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub iou_rank_blend: f32,
 }
 
 impl Default for PredictConfig {
@@ -52,6 +59,7 @@ impl Default for PredictConfig {
             score: ScoreRule::None,
             nms_kind: NmsKind::Standard,
             iou_alpha: DEFAULT_IOU_FUSION_ALPHA,
+            iou_rank_blend: 0.0,
         }
     }
 }
@@ -93,6 +101,18 @@ impl PredictConfig {
         if !(0.0..1.0).contains(&self.iou_alpha) {
             return Err(Error::Config(format!("iou_alpha must be in [0, 1), got {}", self.iou_alpha)));
         }
+        if !(0.0..=1.0).contains(&self.iou_rank_blend) {
+            return Err(Error::Config(format!(
+                "iou_rank_blend must be in 0..=1, got {}",
+                self.iou_rank_blend
+            )));
+        }
+        if self.iou_rank_blend > 0.0 && self.iou_alpha > 0.0 {
+            return Err(Error::Config(format!(
+                "iou_rank_blend ({}) requires iou_alpha == 0.0, got iou_alpha = {}",
+                self.iou_rank_blend, self.iou_alpha
+            )));
+        }
         if self.max_det == 0 {
             return Err(Error::Config("max_det must be at least 1".into()));
         }
@@ -108,6 +128,7 @@ impl PredictConfig {
             fusion_iou: self.fusion_iou,
             score: self.score,
             nms_kind: self.nms_kind,
+            iou_rank_blend: self.iou_rank_blend,
             ..NmsConfig::default()
         }
     }

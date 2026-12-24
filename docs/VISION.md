@@ -243,6 +243,19 @@ Opt-in post-processing on `o2m` NMS clusters (MODEL.md §9.4, configured via `Nm
   stride data leaves the DFL-Loop scores unchanged.
   Single-label calibrated rules lower pre-NMS candidate extraction to
   `CALIBRATED_PRE_CONF = 0.10` when `conf > 0.10` and post-filter at `conf`.
+- **FOLO v2 IoU-head score fusion & post-rank calibration (`model/v2/iou.rs`, `NmsConfig::iou_rank_blend`):**
+  `PredictConfig::iou_alpha` and `ValConfig::iou_alpha` (CLI `--iou-alpha`, default `0.5`, in `[0, 1)`) control
+  pre-NMS fusion `p_cls^(1 - alpha) * sigmoid(iou_raw)^alpha`. Setting `iou_alpha = 0.0` skips pre-NMS IoU fusion
+  (and takes the fast GPU `Outputs::Pairs` path without downloading `iou_raw` when `iou_rank_blend == 0.0`), matching
+  an `iou_head = false` checkpoint bit-for-bit so `DflRank` sees unshifted `p_cls` logits. Opt-in
+  `NmsConfig::iou_rank_blend` (`PredictConfig::iou_rank_blend`, `ValConfig::with_iou_rank_blend`, CLI
+  `--iou-rank-blend` in `[0..=1]`, default `0.0`; requires `iou_alpha == 0.0` to avoid double-applying `p_iou`) passes
+  per-anchor `iou_logits` through `DflInputs` and blends
+  `sigmoid(logit(p_rank) + beta * (logit(p_iou) - logit(p_cls)))` via `blend_rank_iou_score` after `DflRank` /
+  `DflLoop` rescoring. `examples/candidate_dump.rs` supports both `folo-*` and `folo2-*`, stores `iou_logit` in word 2
+  of `anchors.bin` (`has_iou_head: true`), and `fusion/rank/fit.rs` (`FOLO_RANK_WITH_IOU=1`) + `bench/fusion/train_rank.py`
+  (`--with-iou`) emit 27-feature `RankTable<27>` modules (`fusion/rank/mod.rs`) or JSON reports (`iou_logit`,
+  `cluster_mean_iou_logit`).
 
 ## The Trainer
 `folo_vision::train::Trainer` implements MODEL.md §8.

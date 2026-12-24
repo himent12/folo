@@ -41,6 +41,11 @@ impl DetectorOutput {
 
     /// Decode `(boxes, scores)` per image, fusing `iou_raw` with exponent `iou_alpha` when present.
     pub fn decode_images(&self, iou_alpha: f32) -> Result<Vec<(Vec<Xyxy>, Vec<f32>)>> {
+        if !iou_alpha.is_finite() || !(0.0..=1.0).contains(&iou_alpha) {
+            return Err(folo_nn::Error::Invalid(format!(
+                "DetectorOutput::decode_images: iou_alpha must be in 0..=1, got {iou_alpha}"
+            )));
+        }
         if self.iou_raw.is_some() && iou_alpha > 0.0 {
             self.as_v2_output().decode_images(iou_alpha)
         } else {
@@ -48,9 +53,27 @@ impl DetectorOutput {
         }
     }
 
-    /// Decode and post-process detections per image, fusing `iou_raw` with exponent `iou_alpha` when present.
+    /// Decode and post-process detections per image, fusing `iou_raw` with exponent `iou_alpha` when present
+    /// and forwarding `iou_raw` logits into post-rescoring calibration when `nms.iou_rank_blend > 0`.
     pub fn detections(&self, nms: &NmsConfig, iou_alpha: f32) -> Result<Vec<Vec<Detection>>> {
-        if self.iou_raw.is_some() && iou_alpha > 0.0 {
+        if !iou_alpha.is_finite() || !(0.0..=1.0).contains(&iou_alpha) {
+            return Err(folo_nn::Error::Invalid(format!(
+                "DetectorOutput::detections: iou_alpha must be in 0..=1, got {iou_alpha}"
+            )));
+        }
+        if !nms.iou_rank_blend.is_finite() || !(0.0..=1.0).contains(&nms.iou_rank_blend) {
+            return Err(folo_nn::Error::Invalid(format!(
+                "DetectorOutput::detections: iou_rank_blend must be in 0..=1, got {}",
+                nms.iou_rank_blend
+            )));
+        }
+        if nms.iou_rank_blend > 0.0 && iou_alpha > 0.0 {
+            return Err(folo_nn::Error::Invalid(format!(
+                "DetectorOutput::detections: iou_rank_blend ({}) requires iou_alpha == 0.0, got iou_alpha = {iou_alpha}",
+                nms.iou_rank_blend
+            )));
+        }
+        if self.iou_raw.is_some() && (iou_alpha > 0.0 || nms.wants_iou_logits()) {
             self.as_v2_output().detections(nms, iou_alpha)
         } else {
             self.head.detections(nms)

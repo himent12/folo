@@ -111,6 +111,14 @@ fn targets(input: &RankInput<'_>, p: &[f32], meta: &ImageMeta, truth: &[Truth]) 
     result
 }
 
+#[derive(Deserialize)]
+struct LevelMeta {
+    stride: u32,
+    height: usize,
+    width: usize,
+    start: usize,
+}
+
 struct Candidate {
     // candidate_dump writes pairs in (anchor, class) order.
     order: usize,
@@ -120,15 +128,45 @@ struct Candidate {
     stride: f32,
     entropy: f32,
     precision: [f32; 4],
+    /// Raw `iou_out` logit stored in word 2 of `anchors.bin` when `dump.json` has `has_iou_head = true`.
+    iou_logit: Option<f32>,
 }
 
-fn candidates(anchors: &[u8], pairs: &[u8], single: bool) -> Vec<Candidate> {
+fn anchor_stride(anchor_idx: u32, levels: &[LevelMeta]) -> f32 {
+    let idx = anchor_idx as usize;
+    for l in levels {
+        let end = l.start + l.height * l.width;
+        if (l.start..end).contains(&idx) {
+            return l.stride as f32;
+        }
+    }
+    panic!("anchor index {anchor_idx} outside candidate_dump levels")
+}
+
+fn default_640_levels() -> [LevelMeta; 3] {
+    [
+        LevelMeta { stride: 8, height: 80, width: 80, start: 0 },
+        LevelMeta { stride: 16, height: 40, width: 40, start: 6400 },
+        LevelMeta { stride: 32, height: 20, width: 20, start: 8000 },
+    ]
+}
+
+fn candidates(
+    anchors: &[u8],
+    pairs: &[u8],
+    single: bool,
+    reg_max: usize,
+    levels: &[LevelMeta],
+    has_iou_head: bool,
+) -> Vec<Candidate> {
+    let anchor_words = 12 + 4 * reg_max;
     let word = |buf: &[u8], i: usize| u32::from_le_bytes(buf[i * 4..i * 4 + 4].try_into().unwrap());
     let mut rows = Vec::new();
     let mut previous = None;
+    let mut logits = vec![0.0f32; 4 * reg_max];
     for (order, pair) in pairs.as_chunks::<12>().0.iter().enumerate() {
         let local = word(pair, 0) as usize;
-        let a = &anchors[local * 76 * 4..];
+        let a = &anchors[local * anchor_words * 4..];
         let f = |i| f32::from_bits(word(a, i));
         let score = f32::from_bits(word(pair, 2));
         if score <= (if single { 0.10 } else { 0.001 })
@@ -137,21 +175,19 @@ fn candidates(anchors: &[u8], pairs: &[u8], single: bool) -> Vec<Candidate> {
             continue;
         }
         previous = Some(local);
-        let stride = match word(a, 0) {
-            0..6400 => 8.,
-            6400..8000 => 16.,
-            8000..8400 => 32.,
-            _ => panic!("expected 640px candidate_dump anchors"),
-        };
-        let logits: [f32; 64] = std::array::from_fn(|i| f(i + 12));
+        let stride = anchor_stride(word(a, 0), levels);
+        for (k, dst) in logits.iter_mut().enumerate() {
+            *dst = f(k + 12);
+        }
         rows.push(Candidate {
             order,
             bbox: Xyxy::from_array(std::array::from_fn(|i| f(i + 4))),
             class: word(pair, 1),
             score,
             stride,
-            entropy: dfl_entropy(&logits, 16),
-            precision: side_precisions(&logits, 16, stride),
+            entropy: dfl_entropy(&logits, reg_max),
+            precision: side_precisions(&logits, reg_max, stride),
+            iou_logit: has_iou_head.then(|| f(2)),
         });
     }
     cap(&mut rows, 30_000);
@@ -180,6 +216,7 @@ fn capped_rows_keep_the_earliest_tie_and_restore_anchor_order() {
             stride: 8.,
             entropy: 0.,
             precision: [1.; 4],
+            iou_logit: None,
         })
         .collect();
     cap(&mut rows, 2);
@@ -191,6 +228,7 @@ fn export_image(
     rows: &[Candidate],
     meta: &ImageMeta,
     truth: &[Truth],
+    with_iou: bool,
 ) -> std::io::Result<()> {
     const IOU: f32 = 0.78;
     let boxes: Vec<_> = rows.iter().map(|a| a.bbox).collect();
@@ -233,23 +271,48 @@ fn export_image(
             for value in y.into_iter().chain(x) {
                 out.write_all(&value.to_le_bytes())?;
             }
+            if with_iou {
+                let kept_iou = rows[kept[i]].iou_logit.filter(|v| v.is_finite()).unwrap_or(0.0);
+                let (mut sum, mut count) = (0.0f32, 0u32);
+                for m in members.of(i, kept[i]) {
+                    if let Some(v) = rows[m].iou_logit
+                        && v.is_finite()
+                    {
+                        sum += v;
+                        count += 1;
+                    }
+                }
+                let cluster_mean_iou = if count > 0 { sum / count as f32 } else { kept_iou };
+                out.write_all(&kept_iou.to_le_bytes())?;
+                out.write_all(&cluster_mean_iou.to_le_bytes())?;
+            }
         }
     }
     Ok(())
 }
 
 #[test]
-#[ignore = "manual DFL-Rank training export needs COCO training annotations and a 640px candidate_dump"]
+#[ignore = "manual DFL-Rank training export needs COCO training annotations and a candidate_dump"]
 fn export_rank_training_rows() -> Result<(), Box<dyn std::error::Error>> {
     let dump = PathBuf::from(std::env::var("FOLO_RANK_DUMP")?);
     let annotations = std::env::var("FOLO_RANK_TRUTH")?;
     let destination = std::env::var("FOLO_RANK_ROWS")?;
+    let with_iou = std::env::var("FOLO_RANK_WITH_IOU")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
     let cfg: serde_json::Value = serde_json::from_slice(&std::fs::read(dump.join("dump.json"))?)?;
-    assert_eq!(cfg["imgsz"], 640);
-    assert_eq!(cfg["reg_max"], 16);
-    assert_eq!(cfg["anchor_words"], 76);
+    let reg_max = cfg["reg_max"].as_u64().expect("reg_max in dump.json") as usize;
+    let anchor_words = cfg["anchor_words"].as_u64().expect("anchor_words in dump.json") as usize;
+    assert_eq!(anchor_words, 12 + 4 * reg_max);
     assert!(cfg["aug"].is_null());
     assert_eq!(cfg["conf"].as_f64().unwrap() as f32, 0.001);
+    let has_iou_head = cfg.get("has_iou_head").and_then(|v| v.as_bool()).unwrap_or(false);
+    if with_iou {
+        assert!(has_iou_head, "FOLO_RANK_WITH_IOU=1 requires a candidate_dump with has_iou_head=true");
+    }
+    let levels: Vec<LevelMeta> = match cfg.get("levels") {
+        Some(v) => serde_json::from_value(v.clone())?,
+        None => default_640_levels().into_iter().collect(),
+    };
     let mut data: GroundTruth = serde_json::from_slice(&std::fs::read(annotations)?)?;
     data.categories.sort_by_key(|c| c.id);
     let mut gt: HashMap<u64, Vec<Truth>> = data.images.into_iter().map(|im| (im.id, Vec::new())).collect();
@@ -275,21 +338,28 @@ fn export_rank_training_rows() -> Result<(), Box<dyn std::error::Error>> {
     let mut anchors = File::open(dump.join("anchors.bin"))?;
     let mut pairs = File::open(dump.join("pairs.bin"))?;
     let mut out = BufWriter::new(File::create_new(destination)?);
+    let anchor_bytes = anchor_words * 4;
     // Dense val-style rows first, then the single-label prediction distribution.
     // Stream a single image at a time so the dump can exceed available RAM.
     for single in [false, true] {
         let (mut ab, mut pb) = (Vec::new(), Vec::new());
         for (index, r) in images.iter().enumerate() {
-            anchors.seek(SeekFrom::Start(r.anchor_start as u64 * 76 * 4))?;
+            anchors.seek(SeekFrom::Start(r.anchor_start as u64 * anchor_bytes as u64))?;
             pairs.seek(SeekFrom::Start(r.pair_start as u64 * 12))?;
-            ab.resize(r.anchors * 76 * 4, 0);
+            ab.resize(r.anchors * anchor_bytes, 0);
             pb.resize(r.pairs * 12, 0);
             anchors.read_exact(&mut ab)?;
             pairs.read_exact(&mut pb)?;
             let meta = ImageMeta { index, orig_size: r.orig, ratio: r.ratio, pad: r.pad };
             let id: u64 = r.file.split('.').next().unwrap().parse()?;
             let truth = gt.get(&id).expect("candidate image missing from training annotations");
-            export_image(&mut out, &candidates(&ab, &pb, single), &meta, truth)?;
+            export_image(
+                &mut out,
+                &candidates(&ab, &pb, single, reg_max, &levels, has_iou_head),
+                &meta,
+                truth,
+                with_iou,
+            )?;
         }
     }
     out.flush()?;

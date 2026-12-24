@@ -92,6 +92,7 @@ fn download_pairs(
 
 pub(super) enum Outputs {
     Host(Vec<(Vec<Xyxy>, Vec<f32>)>),
+    HostIou { images: Vec<(Vec<Xyxy>, Vec<f32>)>, iou_vals: Vec<f32>, anchors: usize },
     Device(Tensor, usize),
     DeviceIou { decoded: Tensor, iou_raw: Tensor, anchors: usize },
     Pairs { pairs: Tensor, boxes: Tensor, overflow: PairsOverflow, cap: usize, anchors: usize },
@@ -172,16 +173,25 @@ impl<'a> Post<'a> {
 
     pub(super) fn add(&mut self, d: Decoded, ds: &dyn Dataset, cfg: &ValConfig) -> Result<()> {
         let Decoded { images, edge_pixels, aux, nc, mode, truths, meta } = d;
-        let run_images = |imgs: Vec<(Vec<Xyxy>, Vec<f32>)>, aux: &DflAux| -> Vec<Vec<Detection>> {
+        let run_images_iou = |imgs: Vec<(Vec<Xyxy>, Vec<f32>)>,
+                              aux: &DflAux,
+                              iou_vals: Option<(&[f32], usize)>|
+         -> Vec<Vec<Detection>> {
             imgs.into_par_iter()
                 .enumerate()
                 .map(|(i, (b, s))| {
-                    crate::nms::postprocess_with_inputs(&b, &s, aux.inputs(i), nc, &cfg.nms, mode)
+                    let mut dfl = aux.inputs(i);
+                    dfl.iou_logits = iou_vals.map(|(v, a)| &v[i * a..(i + 1) * a]);
+                    crate::nms::postprocess_with_inputs(&b, &s, dfl, nc, &cfg.nms, mode)
                 })
                 .collect()
         };
         let mut dets: Vec<Vec<Detection>> = match images {
-            Outputs::Host(images) => run_images(images, &aux.download()?),
+            Outputs::Host(images) => run_images_iou(images, &aux.download()?, None),
+            Outputs::HostIou { images, iou_vals, anchors: a } => {
+                let iou_arg = cfg.nms.wants_iou_logits().then_some((iou_vals.as_slice(), a));
+                run_images_iou(images, &aux.download()?, iou_arg)
+            }
             Outputs::Device(t, a) => {
                 let (host, aux) = download_with_aux(&[&t], aux)?;
                 host[0].with_f32_slice(|all| {
@@ -198,21 +208,24 @@ impl<'a> Post<'a> {
                             })
                             .collect()
                     } else {
-                        run_images(crate::model::HeadOutput::split_decoded(all, a, nc), &aux)
+                        run_images_iou(crate::model::HeadOutput::split_decoded(all, a, nc), &aux, None)
                     }
                 })?
             }
             Outputs::DeviceIou { decoded, iou_raw, anchors: a } => {
                 let (host, aux) = download_with_aux(&[&decoded, &iou_raw], aux)?;
                 let iou_vals = host_f32_vec(&host[1])?;
+                let iou_arg = cfg.nms.wants_iou_logits().then_some((iou_vals.as_slice(), a));
                 host[0].with_f32_slice(|all| {
                     let mut images = crate::model::HeadOutput::split_decoded(all, a, nc);
-                    images.par_iter_mut().zip(iou_vals.par_chunks_exact(a)).for_each(
-                        |((_, scores), iou_img)| {
-                            fuse_cls_iou_scores(scores, iou_img, nc, cfg.iou_alpha);
-                        },
-                    );
-                    run_images(images, &aux)
+                    if cfg.iou_alpha > 0.0 {
+                        images.par_iter_mut().zip(iou_vals.par_chunks_exact(a)).for_each(
+                            |((_, scores), iou_img)| {
+                                fuse_cls_iou_scores(scores, iou_img, nc, cfg.iou_alpha);
+                            },
+                        );
+                    }
+                    run_images_iou(images, &aux, iou_arg)
                 })?
             }
             Outputs::Pairs { pairs, boxes, overflow, cap, anchors: a } => {
@@ -391,25 +404,31 @@ impl<'a> Post<'a> {
             }
         }
         let cand_conf = nms.candidate_conf();
+        let want_iou_logits = nms.wants_iou_logits();
         (0..b)
             .into_par_iter()
             .map(|i| {
-                let dfl: DflInputs<'_> = aux.inputs(i);
+                let mut dfl: DflInputs<'_> = aux.inputs(i);
+                if want_iou_logits && let Some((iou_vals, _)) = iou_host {
+                    dfl.iou_logits = Some(&iou_vals[i * a..(i + 1) * a]);
+                }
                 if let Some(rows) = &full[i] {
                     return Ok(match iou_host {
-                        None => crate::nms::non_max_suppression_rows_with_inputs(rows, dfl, nc, nms),
-                        Some((iou_vals, iou_alpha)) => {
+                        Some((iou_vals, iou_alpha)) if iou_alpha > 0.0 => {
                             let mut imgs = crate::model::HeadOutput::split_decoded(rows, a, nc);
                             let (boxes, scores) = &mut imgs[0];
                             fuse_cls_iou_scores(scores, &iou_vals[i * a..(i + 1) * a], nc, iou_alpha);
                             crate::nms::postprocess_with_inputs(boxes, scores, dfl, nc, nms, HeadMode::O2m)
                         }
+                        _ => crate::nms::non_max_suppression_rows_with_inputs(rows, dfl, nc, nms),
                     });
                 }
                 let n = counts[i];
                 let recs = &words[i * region + 1..][..folo_gpu::detect::CANDIDATE_RECORD_WORDS * n];
                 let mut list = Vec::with_capacity(n);
-                let iou_img = iou_host.map(|(vals, alpha)| (&vals[i * a..(i + 1) * a], alpha));
+                let iou_img = iou_host
+                    .filter(|&(_, al)| al > 0.0)
+                    .map(|(vals, alpha)| (&vals[i * a..(i + 1) * a], alpha));
                 for w in recs.as_chunks::<3>().0 {
                     if w[0] as usize >= a || w[1] as usize >= nc {
                         return Err(folo_nn::Error::Invalid(format!(

@@ -44,6 +44,9 @@ pub struct DflInputs<'a> {
     pub entropy: Option<&'a [f32]>,
     /// Anchor stride in input pixels for cross-scale consensus.
     pub strides: Option<&'a [f32]>,
+    /// Optional raw localization-quality logits (`iou_raw`, pre-sigmoid) for post-rescoring
+    /// IoU logit calibration ([`NmsConfig::iou_rank_blend`]).
+    pub iou_logits: Option<&'a [f32]>,
 }
 
 impl DflInputs<'_> {
@@ -52,6 +55,7 @@ impl DflInputs<'_> {
         assert!(self.bin_precision.is_none_or(|p| p.len() == n), "{ctx}: bin_precision length mismatch");
         assert!(self.entropy.is_none_or(|e| e.len() == n), "{ctx}: entropy length mismatch");
         assert!(self.strides.is_none_or(|s| s.len() == n), "{ctx}: strides length mismatch");
+        assert!(self.iou_logits.is_none_or(|v| v.len() == n), "{ctx}: iou_logits length mismatch");
     }
 }
 
@@ -293,7 +297,20 @@ fn finish(
         });
         (dets, new_scores)
     };
-    if let Some(new_scores) = new_scores {
+    if let Some(mut new_scores) = new_scores {
+        if cfg.wants_iou_logits()
+            && let Some(iou_logits) = dfl.iou_logits
+        {
+            for (i, &k) in kept.iter().enumerate() {
+                let z_iou = iou_logits[cs[k].idx as usize];
+                new_scores[i] = crate::model::v2::blend_rank_iou_score(
+                    new_scores[i],
+                    scores[k],
+                    z_iou,
+                    cfg.iou_rank_blend,
+                );
+            }
+        }
         for (d, s) in dets.iter_mut().zip(new_scores) {
             d.score = s;
         }

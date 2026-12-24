@@ -76,6 +76,7 @@ impl DflAux {
             bin_precision: self.bin_precision.as_ref().map(|p| p[img].as_slice()),
             entropy: self.entropy.as_ref().map(|e| e[img].as_slice()),
             strides: self.strides.as_deref(),
+            iou_logits: None,
         }
     }
 }

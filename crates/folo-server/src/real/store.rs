@@ -594,6 +594,7 @@ impl Store for RealStore {
             score: postproc.score,
             nms_kind: postproc.nms_kind,
             iou_alpha: postproc.iou_alpha,
+            iou_rank_blend: 0.0,
         })
         .map_err(engine_error)?;
         p.set_per_class_conf(input.per_class_conf).map_err(engine_error)?;
