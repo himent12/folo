@@ -34,7 +34,7 @@ pub mod rl;
 pub mod train;
 pub mod uncertainty;
 
-pub use config::{MAX_BRIDGE_LOOPS, OmniModelConfig, OmniScale, OmniScaleSpec};
+pub use config::{MAX_BRIDGE_LOOPS, MAX_DFL_MARGIN, OmniModelConfig, OmniScale, OmniScaleSpec};
 pub use engine::{
     AdaptiveCropConfig, AdaptiveCropOutput, AdaptiveCropProposal, AdaptiveCropProposer, AdaptiveCropRunner,
     AdaptiveCropStats, AnticipatedStep, AutonomousForecastMode, BatchedOmniRolloutEngine, BatchedOmniState,

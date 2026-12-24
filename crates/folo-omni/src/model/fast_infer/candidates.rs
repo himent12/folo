@@ -106,15 +106,16 @@ pub(crate) fn decode_cands_with_tail(
     cap: usize,
     mode: HeadMode,
     nms: &NmsConfig,
+    dfl_margin: u32,
 ) -> Vec<Detection> {
     const W: usize = DETECT_RECORD_WORDS;
     if let Some(tail) = tail {
         let mut full = Vec::with_capacity(W * n);
         full.extend_from_slice(&head[1..1 + W * cap]);
         full.extend_from_slice(tail);
-        decode_one_image_records(&full, mode, nms)
+        decode_one_image_records(&full, mode, nms, dfl_margin)
     } else {
-        decode_one_image_records(&head[1..1 + W * n], mode, nms)
+        decode_one_image_records(&head[1..1 + W * n], mode, nms, dfl_margin)
     }
 }
 
@@ -125,6 +126,7 @@ pub(crate) fn decode_candidate_records_host(
     num_anchors: usize,
     mode: HeadMode,
     nms: &NmsConfig,
+    dfl_margin: u32,
 ) -> Result<Option<Vec<Vec<Detection>>>> {
     const W: usize = DETECT_RECORD_WORDS;
     let expected_cands = batch.checked_mul(row_words).ok_or_else(|| {
@@ -148,12 +150,17 @@ pub(crate) fn decode_candidate_records_host(
     Ok(Some(
         cands_host
             .chunks_exact(row_words)
-            .map(|row| decode_one_image_records(&row[1..1 + W * (row[0] as usize)], mode, nms))
+            .map(|row| decode_one_image_records(&row[1..1 + W * (row[0] as usize)], mode, nms, dfl_margin))
             .collect(),
     ))
 }
 
-pub(crate) fn decode_one_image_records(rec: &[u32], mode: HeadMode, nms: &NmsConfig) -> Vec<Detection> {
+pub(crate) fn decode_one_image_records(
+    rec: &[u32],
+    mode: HeadMode,
+    nms: &NmsConfig,
+    dfl_margin: u32,
+) -> Vec<Detection> {
     const W: usize = DETECT_RECORD_WORDS;
     if rec.is_empty() {
         return Vec::new();
@@ -174,7 +181,8 @@ pub(crate) fn decode_one_image_records(rec: &[u32], mode: HeadMode, nms: &NmsCon
                     f32::from_bits(chunk[4]),
                     f32::from_bits(chunk[5]),
                     f32::from_bits(chunk[6]),
-                ),
+                )
+                .remove_dfl_margin(dfl_margin),
             })
         })
         .collect();
@@ -201,12 +209,15 @@ pub(crate) fn finish_gpu_candidate_tensors(
     num_anchors: usize,
     mode: HeadMode,
     nms: &NmsConfig,
+    dfl_margin: u32,
 ) -> Result<Vec<Vec<Detection>>> {
     const W: usize = DETECT_RECORD_WORDS;
     let b = cands_u32.dims()[0];
     let (cands_slice, cap, row_words) = slice_candidate_prefix(cands_u32, num_anchors)?;
     let cands_host = cands_slice.to_vec::<u32>()?;
-    if let Some(dets) = decode_candidate_records_host(&cands_host, b, row_words, num_anchors, mode, nms)? {
+    if let Some(dets) =
+        decode_candidate_records_host(&cands_host, b, row_words, num_anchors, mode, nms, dfl_margin)?
+    {
         return Ok(dets);
     }
 
@@ -226,7 +237,7 @@ pub(crate) fn finish_gpu_candidate_tensors(
         .map(|row| {
             let n = row[0] as usize;
             let tail = (n > cap).then(|| tail_iter.next().expect("overflow tail"));
-            decode_cands_with_tail(row, tail.as_deref(), n, cap, mode, nms)
+            decode_cands_with_tail(row, tail.as_deref(), n, cap, mode, nms, dfl_margin)
         })
         .collect())
 }
@@ -253,18 +264,19 @@ mod tests {
             ..NmsConfig::default()
         };
         assert!(super::supports_candidate_config(&nms, 0.0, None));
-        let o2m = super::decode_one_image_records(&records, HeadMode::O2m, &nms);
+        let o2m = super::decode_one_image_records(&records, HeadMode::O2m, &nms, 0);
         assert_eq!(o2m.len(), 1);
         assert_eq!((o2m[0].class, o2m[0].score), (1, 0.125));
-        assert!(super::decode_one_image_records(&records, HeadMode::O2o, &nms).is_empty());
+        assert!(super::decode_one_image_records(&records, HeadMode::O2o, &nms, 0).is_empty());
         nms.conf_inclusive = false;
-        assert!(super::decode_one_image_records(&records, HeadMode::O2m, &nms).is_empty());
+        assert!(super::decode_one_image_records(&records, HeadMode::O2m, &nms, 0).is_empty());
         nms.max_det = 2;
         assert_eq!(
             super::decode_one_image_records(
                 &[record(2, 2, 0.6), record(1, 1, 0.2)].concat(),
                 HeadMode::O2o,
-                &nms
+                &nms,
+                0,
             )
             .len(),
             2
@@ -307,8 +319,39 @@ mod tests {
     }
 
     #[test]
+    fn decode_one_image_records_applies_dfl_margin_near_borders() {
+        // Pre-margin box [-3, -2, 6, 7] shrinks by 4 px to [1, 2, 2, 3] (< 4x4 near border).
+        let rec_small = [
+            0u32,
+            1,
+            0.9f32.to_bits(),
+            (-3.0f32).to_bits(),
+            (-2.0f32).to_bits(),
+            6.0f32.to_bits(),
+            7.0f32.to_bits(),
+        ];
+        // Pre-margin box [0, 0, 5, 5] shrinks symmetrically by min(4, (5 - 0.5) / 2) = 2.25 px per
+        // side, preserving a 0.5 px minimum extent around center (2.5, 2.5) -> [2.25, 2.25, 2.75, 2.75].
+        let rec_collapsed = [
+            1u32,
+            0,
+            0.8f32.to_bits(),
+            0.0f32.to_bits(),
+            0.0f32.to_bits(),
+            5.0f32.to_bits(),
+            5.0f32.to_bits(),
+        ];
+        let records = [rec_small, rec_collapsed].concat();
+        let nms = NmsConfig { conf: 0.25, iou: 0.5, ..NmsConfig::default() };
+        let dets = super::decode_one_image_records(&records, HeadMode::O2m, &nms, 4);
+        assert_eq!(dets.len(), 2);
+        assert_eq!(dets[0].bbox, folo_vision::boxes::Xyxy::new(1.0, 2.0, 2.0, 3.0));
+        assert_eq!(dets[1].bbox, folo_vision::boxes::Xyxy::new(2.25, 2.25, 2.75, 2.75));
+    }
+
+    #[test]
     fn decode_candidate_records_host_rejects_mismatched_len() {
-        let err = decode_candidate_records_host(&[0u32; 5], 1, 8, 1, HeadMode::O2m, &NmsConfig::default());
+        let err = decode_candidate_records_host(&[0u32; 5], 1, 8, 1, HeadMode::O2m, &NmsConfig::default(), 0);
         assert!(err.is_err());
     }
 
@@ -335,7 +378,7 @@ mod tests {
 
         let nms = NmsConfig { conf: 0.25, iou: 0.45, ..NmsConfig::default() };
         let alpha = 0.5f32;
-        let dense_head = folo_vision::model::v2::HeadOutputV2 {
+        let mut dense_head = folo_vision::model::v2::HeadOutputV2 {
             box_raw: box_raw.clone(),
             cls_raw: cls_raw.clone(),
             iou_raw: Some(iou_raw.clone()),
@@ -353,34 +396,39 @@ mod tests {
             per_class_conf: Some([(0, 0.5)].into()),
             ..nms.clone()
         };
-        for (cfg, floor, exact) in
-            [(&nms, nms.conf, false), (&calibrated, calibrated.candidate_conf_for(HeadMode::O2m), true)]
-        {
-            let dense = dense_head.detections(cfg, alpha).unwrap().pop().unwrap();
-            let cands = super::gpu_detect_candidates_in_plan(
-                &box_raw,
-                &cls_raw,
-                Some(&iou_raw),
-                &anchors_t,
-                reg_max,
-                num_classes,
-                floor,
-                alpha,
-            )
-            .unwrap()
-            .expect("GPU detect_candidates supported");
-            let sparse = super::finish_gpu_candidate_tensors(&cands, num_anchors, HeadMode::O2m, cfg)
+        for dfl_margin in [0u32, 4] {
+            dense_head.anchors.dfl_margin = dfl_margin;
+            for (cfg, floor, exact) in
+                [(&nms, nms.conf, false), (&calibrated, calibrated.candidate_conf_for(HeadMode::O2m), true)]
+            {
+                let dense = dense_head.detections(cfg, alpha).unwrap().pop().unwrap();
+                let cands = super::gpu_detect_candidates_in_plan(
+                    &box_raw,
+                    &cls_raw,
+                    Some(&iou_raw),
+                    &anchors_t,
+                    reg_max,
+                    num_classes,
+                    floor,
+                    alpha,
+                )
                 .unwrap()
-                .pop()
-                .unwrap();
-            assert_eq!(dense.len(), 1);
-            assert_eq!(sparse.len(), dense.len());
-            assert_eq!(sparse[0].class, 0);
-            assert_eq!(sparse[0].class, dense[0].class);
-            if exact {
-                assert_eq!(sparse[0].score, dense[0].score);
-            } else {
-                assert!((sparse[0].score - dense[0].score).abs() < 1e-6);
+                .expect("GPU detect_candidates supported");
+                let sparse =
+                    super::finish_gpu_candidate_tensors(&cands, num_anchors, HeadMode::O2m, cfg, dfl_margin)
+                        .unwrap()
+                        .pop()
+                        .unwrap();
+                assert_eq!(dense.len(), 1);
+                assert_eq!(sparse.len(), dense.len());
+                assert_eq!(sparse[0].class, 0);
+                assert_eq!(sparse[0].class, dense[0].class);
+                assert_eq!(sparse[0].bbox, dense[0].bbox, "dfl_margin={dfl_margin} bbox mismatch");
+                if exact {
+                    assert_eq!(sparse[0].score, dense[0].score);
+                } else {
+                    assert!((sparse[0].score - dense[0].score).abs() < 1e-6);
+                }
             }
         }
     }

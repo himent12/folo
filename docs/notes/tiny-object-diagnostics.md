@@ -308,3 +308,38 @@ Key takeaways from the production `--conf 0.25` holdout runs (`5` total passes, 
   passes), `@0.25` recall (`399/540`, `124/180`) approaches but still trails the exhaustive workaround (`421/540`,
   `142/180`) while high-precision `@0.75` reaches `307/540` (`80.4%` prec) / `92/180` (`75.4%` prec), so issue
   #1131 remains open.
+
+## Sub-stride assignment & `dfl_margin` ablations at native `320×96` (negative result)
+
+To test whether sub-stride assignment and focal/MAL classification controls alone can recover the `320×96`
+overview basketball without high-resolution cropping, we fine-tuned `court.folo` (`folo-omni-n`, `320×96`,
+`context_len = 3`, single-pass native overview) on TeamTrack Q2 for `6` epochs (`536` optimizer steps,
+`batch = 8`, `seed = 0`, GPU AMP + tensor cores) and evaluated `best.folo` (`folo omni detect --conf 0.001
+--max-det 300 --predictive-fusion on`) reprojected to `3840×2160` source coordinates against all original
+unclipped labels at `#1131`'s circular `38.4 px` center radius (`@0.25`):
+
+| Run (`320×96` native, 1 pass, 6 ep Q2 fine-tune from `court.folo`) | Split | Transfer | Player AP50 / Ctr (`@0.25`) | Ball NWD50 (`76.8`) | Ball Ctr (`@0.25`) | Ball FP (`@0.25`) | Ball Prec | Ball Any-Conf Ctr | Peak Ball Score |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `court.folo` zero-shot ref | `val` | — | 0.9196 / 1756/1800 | 0.0009 | 0/180 | 0 | — | 23/180 | 0.172 |
+| `pr2_6ep_ctrl` (defaults: `dfl_margin=0`, BCE) | `val` | 378/378 | 0.9141 / 1748/1800 | 0.0004 | 0/180 | 0 | — | 24/180 | 0.158 |
+| `pr2_6ep_dfl3_mal2` (`--dfl-margin 3 --mal-gamma 2`) | `val` | 366/378 | 0.9134 / 1771/1800 | 0.0014 | 1/180 | 15 | 0.063 | 14/180 | 0.414 |
+| `pr2_6ep_cand` (`--dfl-margin 3 --stal-min-px 12 --mal-gamma 2`, NWD) | `val` | 366/378 | 0.9001 / 1773/1800 | 0.0011 | 7/180 | 152 | 0.044 | 43/180 | 0.464 |
+| `court.folo` zero-shot ref | `primary3` | — | 0.9145 / 5150/5400 | 0.0065 | 0/540 | 0 | — | 77/540 | 0.228 |
+| `pr2_6ep_ctrl` (defaults: `dfl_margin=0`, BCE) | `primary3` | 378/378 | 0.9110 / 5134/5400 | 0.0015 | 0/540 | 0 | — | 83/540 | 0.232 |
+| `pr2_6ep_dfl3_mal2` (`--dfl-margin 3 --mal-gamma 2`) | `primary3` | 366/378 | 0.9055 / 5264/5400 | 0.0013 | 2/540 | 72 | 0.027 | 59/540 | 0.537 |
+| `pr2_6ep_cand` (`--dfl-margin 3 --stal-min-px 12 --mal-gamma 2`, NWD) | `primary3` | 366/378 | 0.8983 / 5263/5400 | 0.0014 | 11/540 | 520 | 0.021 | 115/540 | 0.574 |
+| `court.folo` zero-shot ref | `clip4` | — | 0.9419 / 1759/1800 | 0.0004 | 0/180 | 0 | — | 24/180 | 0.220 |
+| `pr2_6ep_ctrl` (defaults: `dfl_margin=0`, BCE) | `clip4` | 378/378 | 0.9413 / 1750/1800 | 0.0003 | 0/180 | 0 | — | 26/180 | 0.225 |
+| `pr2_6ep_dfl3_mal2` (`--dfl-margin 3 --mal-gamma 2`) | `clip4` | 366/378 | 0.9362 / 1772/1800 | 0.0009 | 0/180 | 22 | 0.000 | 37/180 | 0.504 |
+| `pr2_6ep_cand` (`--dfl-margin 3 --stal-min-px 12 --mal-gamma 2`, NWD) | `clip4` | 366/378 | 0.9377 / 1773/1800 | 0.0008 | 2/180 | 264 | 0.008 | 49/180 | 0.560 |
+
+**Interpretation (negative result for native `320×96` alone):** The transfer guard cleanly skipped the `12`
+`box.{p3,p4,p5}.{out,iou_out}` tensors when changing `dfl_margin` from `0 → 3` (`366/378 = 96.8%` loaded), and
+combining `--dfl-margin 3`, STAL, MAL, and NWD lifted peak ball confidence (`0.232 → 0.574`) and unthresholded
+center hits (`83 → 115/540`), confirming that the sub-stride assignment path operates end to end. However, at
+`@0.25` this produced only **`11/540` hits at `520` false positives (`2.1%` precision)** on `primary3` and
+**`2/180` at `264` false positives (`0.8%` precision)** on untouched `clip4`, while slightly lowering player
+AP50 (`0.9110 → 0.8983` on `primary3`). At `~3×5 px` effective ball resolution on a `320×96` input, relaxing
+assignment alone cannot overcome the visual information bottleneck without higher-resolution features or
+crops. Accordingly, all `dfl_margin`, STAL, NWD, and focal/MAL knobs remain strictly **opt-in** with unchanged
+defaults, while the adaptive-crop + causal temporal-confidence pipeline above delivers the measured 4K gains.

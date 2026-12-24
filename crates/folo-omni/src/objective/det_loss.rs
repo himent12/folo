@@ -7,6 +7,8 @@
 //! ~24+ mid-step GPU→CPU sync stalls and ~90+ unfused detection kernels with 1 single sync and
 //! 3 fused GPU kernels.
 
+use std::borrow::Cow;
+
 use folo_core::{DType, Device, Tensor, with_autocast};
 use folo_vision::boxes::Xyxy;
 use folo_vision::loss::{
@@ -267,11 +269,32 @@ fn head_gpu_fused_supported(
     true
 }
 
+/// Expand ground-truth boxes symmetrically by `dfl_margin` pixels (intentionally unclipped at
+/// canvas borders, matching `folo-vision`) when `dfl_margin > 0`, borrowing `targets` with zero
+/// allocations when `dfl_margin == 0`.
+fn expand_targets_for_dfl_margin<'a>(
+    targets: &'a [ImageTargets],
+    dfl_margin: u32,
+) -> Cow<'a, [ImageTargets]> {
+    if dfl_margin == 0 {
+        return Cow::Borrowed(targets);
+    }
+    let m = dfl_margin as f32;
+    let expanded = targets
+        .iter()
+        .map(|t| ImageTargets {
+            boxes: t.boxes.iter().map(|b| Xyxy::new(b.x1 - m, b.y1 - m, b.x2 + m, b.y2 + m)).collect(),
+            labels: t.labels.clone(),
+        })
+        .collect();
+    Cow::Owned(expanded)
+}
+
 /// One pending GPU fused detection head encoded without host syncs.
 struct PendingGpuHead<'a> {
     slot: usize,
     head: &'a HeadOutputV2,
-    targets: &'a [ImageTargets],
+    targets: Cow<'a, [ImageTargets]>,
     box_f32: Tensor,
     iou_raw_f32: Option<Tensor>,
     o2m_loss: folo_gpu::detect::DeviceLoss,
@@ -337,7 +360,8 @@ pub(super) fn compute_heads_detection_losses_batched(
 
             // Phase 1: Encode ALL supported GPU heads with fused GPU kernels (ZERO host syncs!).
             for slot in gpu_slots {
-                let (head, targets) = heads[slot];
+                let (head, raw_targets) = heads[slot];
+                let targets = expand_targets_for_dfl_margin(raw_targets, head.anchors.dfl_margin);
                 let eff_cfg = LossConfig { reg_max: head.reg_max, ..*loss_cfg };
                 let primary_cfg = if head.mode == HeadMode::O2o && head.o2o.is_none() {
                     eff_cfg.o2o_branch(true)
@@ -348,53 +372,56 @@ pub(super) fn compute_heads_detection_losses_batched(
                 let cls_f32 = match_dtype(&head.cls_raw, DType::F32)?;
                 let want_iou = head.iou_raw.is_some() && iou_loss_weight > 0.0;
 
-                let tables: Vec<(Vec<[f32; 4]>, &[u32])> = targets
-                    .iter()
-                    .map(|t| (t.boxes.iter().map(|b| [b.x1, b.y1, b.x2, b.y2]).collect(), &t.labels[..]))
-                    .collect();
-                let gts: Vec<folo_gpu::detect::ImageGt<'_>> = tables
-                    .iter()
-                    .map(|(boxes, labels)| folo_gpu::detect::ImageGt { boxes, labels })
-                    .collect();
-                let anchor_table = folo_gpu::detect::AnchorTable {
-                    points: &head.anchors.points,
-                    strides: &head.anchors.strides,
-                };
-                let primary_settings = to_gpu_loss_settings(&primary_cfg);
+                let (o2m_loss, o2m_asg, o2o_loss) = {
+                    let tables: Vec<(Vec<[f32; 4]>, &[u32])> = targets
+                        .iter()
+                        .map(|t| (t.boxes.iter().map(|b| [b.x1, b.y1, b.x2, b.y2]).collect(), &t.labels[..]))
+                        .collect();
+                    let gts: Vec<folo_gpu::detect::ImageGt<'_>> = tables
+                        .iter()
+                        .map(|(boxes, labels)| folo_gpu::detect::ImageGt { boxes, labels })
+                        .collect();
+                    let anchor_table = folo_gpu::detect::AnchorTable {
+                        points: &head.anchors.points,
+                        strides: &head.anchors.strides,
+                    };
+                    let primary_settings = to_gpu_loss_settings(&primary_cfg);
 
-                let (o2m_loss, o2m_asg) = if want_iou {
-                    let (l, a) = folo_gpu::detect::detection_loss_with_assignment(
-                        &box_f32,
-                        &cls_f32,
-                        &anchor_table,
-                        &gts,
-                        &primary_settings,
-                    )?;
-                    (l, Some(a))
-                } else {
-                    let l = folo_gpu::detect::detection_loss(
-                        &box_f32,
-                        &cls_f32,
-                        &anchor_table,
-                        &gts,
-                        &primary_settings,
-                    )?;
-                    (l, None)
-                };
+                    let (o2m_loss, o2m_asg) = if want_iou {
+                        let (l, a) = folo_gpu::detect::detection_loss_with_assignment(
+                            &box_f32,
+                            &cls_f32,
+                            &anchor_table,
+                            &gts,
+                            &primary_settings,
+                        )?;
+                        (l, Some(a))
+                    } else {
+                        let l = folo_gpu::detect::detection_loss(
+                            &box_f32,
+                            &cls_f32,
+                            &anchor_table,
+                            &gts,
+                            &primary_settings,
+                        )?;
+                        (l, None)
+                    };
 
-                let o2o_loss = if let Some((o2o_box, o2o_cls)) = &head.o2o {
-                    let o2o_settings = to_gpu_loss_settings(&eff_cfg.o2o_branch(true));
-                    let o2o_box_f32 = match_dtype(o2o_box, DType::F32)?;
-                    let o2o_cls_f32 = match_dtype(o2o_cls, DType::F32)?;
-                    Some(folo_gpu::detect::detection_loss(
-                        &o2o_box_f32,
-                        &o2o_cls_f32,
-                        &anchor_table,
-                        &gts,
-                        &o2o_settings,
-                    )?)
-                } else {
-                    None
+                    let o2o_loss = if let Some((o2o_box, o2o_cls)) = &head.o2o {
+                        let o2o_settings = to_gpu_loss_settings(&eff_cfg.o2o_branch(true));
+                        let o2o_box_f32 = match_dtype(o2o_box, DType::F32)?;
+                        let o2o_cls_f32 = match_dtype(o2o_cls, DType::F32)?;
+                        Some(folo_gpu::detect::detection_loss(
+                            &o2o_box_f32,
+                            &o2o_cls_f32,
+                            &anchor_table,
+                            &gts,
+                            &o2o_settings,
+                        )?)
+                    } else {
+                        None
+                    };
+                    (o2m_loss, o2m_asg, o2o_loss)
                 };
 
                 let iou_raw_f32 = if want_iou {
@@ -478,7 +505,7 @@ pub(super) fn compute_heads_detection_losses_batched(
                             b,
                             p.head.anchors.len(),
                             p.head.num_classes,
-                            p.targets,
+                            p.targets.as_ref(),
                             g,
                             k,
                             &picks,
@@ -540,6 +567,8 @@ fn compute_head_detection_loss_host(
 ) -> Result<HeadDetLoss> {
     let b = targets.len();
     ensure_omni!(b > 0, "compute_head_detection_loss: empty batch");
+    let exp_targets = expand_targets_for_dfl_margin(targets, head.anchors.dfl_margin);
+    let targets = exp_targets.as_ref();
     let eff_cfg = LossConfig { reg_max: head.reg_max, ..*loss_cfg };
     let primary_cfg =
         if head.mode == HeadMode::O2o && head.o2o.is_none() { eff_cfg.o2o_branch(true) } else { eff_cfg };
@@ -603,8 +632,197 @@ mod tests {
     use folo_vision::model::v2::HeadOutputV2;
 
     use super::{
+        compute_head_detection_loss, compute_head_detection_loss_host,
         compute_heads_detection_losses_batched, fused_detect_dims_supported, head_gpu_fused_supported,
     };
+    use crate::objective::OmniObjectiveConfig;
+
+    #[test]
+    fn dfl_margin_gpu_fused_vs_host_parity_subcell_unexpanded_and_stal_fallback() {
+        let mut rng = Rng::seed(721);
+        let (b, reg_max, nc) = (2usize, 4usize, 3usize);
+        let mut anchors = make_anchors(32, 32, &[8, 16, 32], 0.5);
+        anchors.dfl_margin = 4;
+        let num_anchors = anchors.len();
+        // Sub-8px targets (including near border) so unexpanded boxes qualify for `subcell` while
+        // `dfl_margin = 4` expanded boxes (11x11 >= 8) would NOT if targets were wrongly mutated.
+        let targets = vec![
+            ImageTargets { boxes: vec![Xyxy::new(1.0, 1.0, 4.0, 4.0)], labels: vec![0] },
+            ImageTargets { boxes: vec![Xyxy::new(11.0, 11.0, 14.0, 14.0)], labels: vec![2] },
+        ];
+        let box_c = Tensor::randn([b, 4 * reg_max, num_anchors], 0.0, 0.5, &mut rng);
+        let cls_c = Tensor::randn([b, nc, num_anchors], -1.0, 0.5, &mut rng);
+        let iou_c = Tensor::randn([b, 1, num_anchors], 0.0, 0.4, &mut rng);
+        let o2o_box_c = Tensor::randn([b, 4 * reg_max, num_anchors], 0.0, 0.5, &mut rng);
+        let o2o_cls_c = Tensor::randn([b, nc, num_anchors], -1.0, 0.5, &mut rng);
+
+        let mk_head = |bx: Tensor, cl: Tensor, iou: Tensor, ob: Tensor, oc: Tensor| HeadOutputV2 {
+            box_raw: bx,
+            cls_raw: cl,
+            iou_raw: Some(iou),
+            aux_box_raw: Vec::new(),
+            mode: HeadMode::O2m,
+            o2o: Some((ob, oc)),
+            anchors: anchors.clone(),
+            reg_max,
+            num_classes: nc,
+        };
+        let mut obj_cfg =
+            OmniObjectiveConfig { iou_loss_weight: 0.25, subcell_weight: 0.0, ..Default::default() };
+        obj_cfg.loss_cfg.reg_max = reg_max;
+
+        let h_cpu = mk_head(
+            box_c.detach().requires_grad_(),
+            cls_c.detach().requires_grad_(),
+            iou_c.detach().requires_grad_(),
+            o2o_box_c.detach().requires_grad_(),
+            o2o_cls_c.detach().requires_grad_(),
+        );
+        let base_cpu = compute_head_detection_loss(&h_cpu, &targets, &obj_cfg, 0.5).unwrap();
+        assert!(base_cpu.known_finite);
+        let base_val = base_cpu.tensor.item::<f32>().unwrap();
+        assert!(base_val.is_finite() && base_val > 0.0);
+
+        // Enabling `subcell_weight = 0.25` with `dfl_margin = 4` MUST still add positive location loss
+        // because `subcell::add` sees the caller's unexpanded 3x3 (< 8px) boxes.
+        obj_cfg.subcell_weight = 0.25;
+        let sub_cpu = compute_head_detection_loss(&h_cpu, &targets, &obj_cfg, 0.5).unwrap();
+        assert!(sub_cpu.known_finite);
+        let sub_val = sub_cpu.tensor.item::<f32>().unwrap();
+        assert!(
+            sub_val > base_val + 1e-4,
+            "subcell_weight=0.25 must supervise unexpanded <8px boxes even when dfl_margin=4 (base={base_val}, sub={sub_val})"
+        );
+        let sub_grads = sub_cpu.tensor.backward().unwrap();
+        for t in [&h_cpu.box_raw, &h_cpu.cls_raw, h_cpu.iou_raw.as_ref().unwrap()] {
+            let g = sub_grads.get(t).unwrap().to_vec::<f32>().unwrap();
+            assert!(g.iter().all(|v| v.is_finite()) && g.iter().any(|v| v.abs() > 1e-7));
+        }
+
+        // GPU fused vs GPU host-fallback parity with `dfl_margin = 4`, `iou_head`, `o2o_head`, `subcell`.
+        let Ok(ctx) = folo_gpu::GpuContext::shared() else { return };
+        if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
+            return;
+        }
+        let Ok(gpu_dev) = folo_gpu::init() else { return };
+        let to_gpu_req = |t: &Tensor| t.detach().to_device(gpu_dev).unwrap().requires_grad_();
+        let h_gpu_fused = mk_head(
+            to_gpu_req(&box_c),
+            to_gpu_req(&cls_c),
+            to_gpu_req(&iou_c),
+            to_gpu_req(&o2o_box_c),
+            to_gpu_req(&o2o_cls_c),
+        );
+        let h_gpu_host = mk_head(
+            to_gpu_req(&box_c),
+            to_gpu_req(&cls_c),
+            to_gpu_req(&iou_c),
+            to_gpu_req(&o2o_box_c),
+            to_gpu_req(&o2o_cls_c),
+        );
+        let caps = ctx.caps();
+        let max_sb = caps.max_buffer_size.min(caps.max_storage_buffer_binding_size);
+        assert!(head_gpu_fused_supported(
+            &h_gpu_fused,
+            &targets,
+            &obj_cfg.loss_cfg,
+            gpu_dev,
+            caps.max_workgroups_per_dim,
+            caps.max_workgroup_storage,
+            max_sb,
+        ));
+        let g_fused = compute_head_detection_loss(&h_gpu_fused, &targets, &obj_cfg, 0.5).unwrap();
+        let mut g_host = compute_head_detection_loss_host(
+            &h_gpu_host,
+            &targets,
+            &obj_cfg.loss_cfg,
+            obj_cfg.iou_loss_weight,
+            0.5,
+        )
+        .unwrap();
+        super::super::subcell::add(&mut g_host, &h_gpu_host, &targets, obj_cfg.subcell_weight).unwrap();
+        assert!(g_fused.known_finite && g_host.known_finite);
+        let fv = g_fused.tensor.to_device(Device::Cpu).unwrap().item::<f32>().unwrap();
+        let hv = g_host.tensor.to_device(Device::Cpu).unwrap().item::<f32>().unwrap();
+        assert!((fv - hv).abs() <= 1e-3 + 1e-4 * hv.abs(), "GPU fused {fv} vs GPU host {hv}");
+        assert!((fv - sub_val).abs() <= 1e-3 + 1e-4 * sub_val.abs(), "GPU fused {fv} vs CPU {sub_val}");
+
+        let fg = g_fused.tensor.backward().unwrap();
+        let hg = g_host.tensor.backward().unwrap();
+        for (name, ft, ht) in [
+            ("box_raw", &h_gpu_fused.box_raw, &h_gpu_host.box_raw),
+            ("cls_raw", &h_gpu_fused.cls_raw, &h_gpu_host.cls_raw),
+            ("iou_raw", h_gpu_fused.iou_raw.as_ref().unwrap(), h_gpu_host.iou_raw.as_ref().unwrap()),
+            ("o2o_box", &h_gpu_fused.o2o.as_ref().unwrap().0, &h_gpu_host.o2o.as_ref().unwrap().0),
+            ("o2o_cls", &h_gpu_fused.o2o.as_ref().unwrap().1, &h_gpu_host.o2o.as_ref().unwrap().1),
+        ] {
+            let a = fg
+                .get(ft)
+                .unwrap_or_else(|| panic!("missing fused grad for {name}"))
+                .to_device(Device::Cpu)
+                .unwrap()
+                .to_vec::<f32>()
+                .unwrap();
+            let b_v = hg
+                .get(ht)
+                .unwrap_or_else(|| panic!("missing host grad for {name}"))
+                .to_device(Device::Cpu)
+                .unwrap()
+                .to_vec::<f32>()
+                .unwrap();
+            assert_eq!(a.len(), b_v.len(), "{name} grad len");
+            for (i, (&x, &y)) in a.iter().zip(&b_v).enumerate() {
+                assert!(
+                    x.is_finite() && (x - y).abs() <= 2e-3 + 1e-3 * y.abs(),
+                    "{name} grad[{i}]: fused {x} vs host {y}"
+                );
+            }
+        }
+
+        // `stal_min_px = 16.0` cleanly routes to host-assigner fallback + GPU differentiable loss.
+        let mut stal_cfg = obj_cfg.loss_cfg;
+        stal_cfg.tal.stal_min_px = 16.0;
+        assert!(!head_gpu_fused_supported(
+            &h_gpu_fused,
+            &targets,
+            &stal_cfg,
+            gpu_dev,
+            caps.max_workgroups_per_dim,
+            caps.max_workgroup_storage,
+            max_sb,
+        ));
+        let h_stal_c = mk_head(
+            box_c.detach().requires_grad_(),
+            cls_c.detach().requires_grad_(),
+            iou_c.detach().requires_grad_(),
+            o2o_box_c.detach().requires_grad_(),
+            o2o_cls_c.detach().requires_grad_(),
+        );
+        let h_stal_g = mk_head(
+            to_gpu_req(&box_c),
+            to_gpu_req(&cls_c),
+            to_gpu_req(&iou_c),
+            to_gpu_req(&o2o_box_c),
+            to_gpu_req(&o2o_cls_c),
+        );
+        let sc = compute_heads_detection_losses_batched(&[(&h_stal_c, &targets)], &stal_cfg, 0.25, 0.5)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let sg = compute_heads_detection_losses_batched(&[(&h_stal_g, &targets)], &stal_cfg, 0.25, 0.5)
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert!(sc.known_finite && sg.known_finite && sg.tensor.requires_grad());
+        let scv = sc.tensor.item::<f32>().unwrap();
+        let sgv = sg.tensor.to_device(Device::Cpu).unwrap().item::<f32>().unwrap();
+        assert!((scv - sgv).abs() <= 1e-3 + 1e-4 * scv.abs(), "STAL CPU {scv} vs GPU fallback {sgv}");
+        let sg_grads = sg.tensor.backward().unwrap();
+        for t in [&h_stal_g.box_raw, &h_stal_g.cls_raw, h_stal_g.iou_raw.as_ref().unwrap()] {
+            let v = sg_grads.get(t).unwrap().to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
+            assert!(v.iter().all(|x| x.is_finite()) && v.iter().any(|x| x.abs() > 1e-7));
+        }
+    }
 
     #[test]
     fn fused_detect_dims_limits_and_per_head_gpu_fallback() {

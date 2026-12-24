@@ -16,7 +16,7 @@ use folo_omni::{
 };
 
 use crate::bench::not_found_err;
-use crate::cli::{OmniTrainArgs, bounds};
+use crate::cli::{OmniClsLossArg, OmniTrainArgs, bounds};
 use crate::output::CliError;
 use crate::world::{
     check_bound_f64, check_bound_u64, check_non_empty_path, check_non_neg_f32, check_pos, check_unit_f32,
@@ -52,6 +52,7 @@ pub(super) fn validate_train_args(args: &OmniTrainArgs) -> Result<(), CliError> 
         bounds::WORLD_MEMORY_CHANNELS,
         "0 or in 4..=512",
     )?;
+    check_bound_u64("--dfl-margin", u64::from(args.dfl_margin), bounds::OMNI_DFL_MARGIN, "in 0..=4")?;
     check_bound_u64(
         "--rare-class-oversample",
         args.rare_class_oversample as u64,
@@ -60,6 +61,10 @@ pub(super) fn validate_train_args(args: &OmniTrainArgs) -> Result<(), CliError> 
     )?;
     for (flag, opt) in [
         ("--subcell-weight", args.subcell_weight),
+        ("--stal-min-px", args.stal_min_px),
+        ("--min-box-size", args.min_box_size),
+        ("--vfl-gamma", args.vfl_gamma),
+        ("--iou-loss-weight", args.iou_loss_weight),
         ("--motion-flow-weight", args.motion_flow_weight),
         ("--laplacian-flow-weight", args.laplacian_flow_weight),
         ("--flow-straightness-weight", args.flow_straightness_weight),
@@ -70,6 +75,8 @@ pub(super) fn validate_train_args(args: &OmniTrainArgs) -> Result<(), CliError> 
         }
     }
     for (flag, opt) in [
+        ("--box-nwd-weight", args.box_nwd_weight),
+        ("--tal-nwd-weight", args.tal_nwd_weight),
         ("--prior-grad-scale", args.prior_grad_scale),
         ("--small-entity-knockout-prob", args.small_entity_knockout_prob),
         ("--context-corrupt-prob", args.context_corrupt_prob),
@@ -77,6 +84,27 @@ pub(super) fn validate_train_args(args: &OmniTrainArgs) -> Result<(), CliError> 
         if let Some(v) = opt {
             check_unit_f32(flag, v)?;
         }
+    }
+    if let Some(g) = args.mal_gamma {
+        check_bound_f64("--mal-gamma", f64::from(g), bounds::OMNI_MAL_GAMMA, "in 0..=5")?;
+    }
+    if let Some(a) = args.vfl_alpha {
+        check_bound_f64("--vfl-alpha", f64::from(a), bounds::POSITIVE_FLOAT, "and > 0")?;
+    }
+    if let Some(b) = args.qfl_beta {
+        check_non_neg_f32("--qfl-beta", b)?;
+        if b > 0.0 && b < 1.0 {
+            return Err(invalid_config(format!("`--qfl-beta` must be 0 or >= 1.0, got {b}")));
+        }
+    }
+    if let (Some(cls), Some(mal)) = (args.cls_loss, args.mal_gamma)
+        && cls != OmniClsLossArg::Bce
+        && mal > 0.0
+    {
+        return Err(invalid_config(format!(
+            "`--cls-loss {}` cannot be combined with `--mal-gamma {mal}` > 0 (set `--mal-gamma 0` or `--cls-loss bce`)",
+            cls.as_str()
+        )));
     }
     check_bound_f64("--encoder-lr-scale", args.encoder_lr_scale, bounds::POSITIVE_FLOAT, "and > 0")?;
     check_bound_f64("--dynamics-lr-scale", args.dynamics_lr_scale, bounds::POSITIVE_FLOAT, "and > 0")?;
@@ -147,6 +175,36 @@ pub(super) fn is_sota_v2_objective(obj: &OmniObjectiveConfig) -> bool {
 fn apply_objective_overrides(args: &OmniTrainArgs, obj: &mut OmniObjectiveConfig) {
     if let Some(w) = args.subcell_weight {
         obj.subcell_weight = w;
+    }
+    if let Some(px) = args.stal_min_px {
+        obj.loss_cfg.tal.stal_min_px = px;
+    }
+    if let Some(px) = args.min_box_size {
+        obj.loss_cfg.tal.min_box_size = px;
+    }
+    if let Some(cls) = args.cls_loss {
+        obj.loss_cfg.cls_loss = cls.to_cls_loss_kind();
+    }
+    if let Some(g) = args.mal_gamma {
+        obj.loss_cfg.mal_gamma = g;
+    }
+    if let Some(a) = args.vfl_alpha {
+        obj.loss_cfg.vfl_alpha = a;
+    }
+    if let Some(g) = args.vfl_gamma {
+        obj.loss_cfg.vfl_gamma = g;
+    }
+    if let Some(b) = args.qfl_beta {
+        obj.loss_cfg.qfl_beta = b;
+    }
+    if let Some(w) = args.box_nwd_weight {
+        obj.loss_cfg.nwd_weight = w;
+    }
+    if let Some(w) = args.tal_nwd_weight {
+        obj.loss_cfg.tal.nwd_weight = w;
+    }
+    if let Some(w) = args.iou_loss_weight {
+        obj.iou_loss_weight = w;
     }
     if let Some(w) = args.motion_flow_weight {
         obj.motion_flow_weight = w;
@@ -259,6 +317,13 @@ pub(super) fn apply_resume_overrides(
             "--memory-channels",
             args.memory_channels.to_string(),
             format!("checkpoint with memory_channels={}", saved_model.memory_channels),
+        );
+    }
+    if is_explicit("dfl_margin") && args.dfl_margin != saved_model.dfl_margin {
+        return reject(
+            "--dfl-margin",
+            args.dfl_margin.to_string(),
+            format!("checkpoint with dfl_margin={}", saved_model.dfl_margin),
         );
     }
     if is_explicit("rare_class_oversample") && args.rare_class_oversample != saved.rare_class_oversample {

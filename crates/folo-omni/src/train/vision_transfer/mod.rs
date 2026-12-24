@@ -13,8 +13,8 @@
 //!   into different strides.
 //! - Transfers shape-compatible `FoloV2Model::LazyAlignHead` (`head.*`, `o2m` branch) convolutions
 //!   and output projections into `OmniDetectHead` (`detect_head.*`) via [`head`], enforcing matching
-//!   effective strides (skipping latent-space models), `dfl_margin == 0` for `box.*.out`, and
-//!   matching ordered class names for `cls.*.out`.
+//!   effective strides (skipping latent-space models), matching `dfl_margin` for `box.*.out` and
+//!   `box.*.iou_out`, and matching ordered class names for `cls.*.out`.
 //! - Transfers direct `Conv2d` biases (e.g. `GnResBlock.conv1/conv2` and head `out`/`iou_out`) while
 //!   intentionally leaving `ConvGnSilu` `GroupNorm` `{weight, bias}` untouched so folded BN bias
 //!   (`beta - k * running_mean`) never double-subtracts the running mean after GroupNorm centering.
@@ -153,7 +153,7 @@ pub(super) fn transfer_from_vision_detector(
         let expected_strides = [8 * ds, 16 * ds, 32 * ds];
         let strides_match = !mcfg.latent_space && dmeta.config.strides.as_slice() == expected_strides;
         if strides_match {
-            let allow_box_out = dmeta.config.dfl_margin == 0;
+            let allow_box_out = dmeta.config.dfl_margin == mcfg.dfl_margin;
             let allow_cls_out = if !dmeta.classes.is_empty() && !mcfg.class_names.is_empty() {
                 dmeta.classes == mcfg.class_names
             } else {

@@ -193,6 +193,14 @@ are the order the project was built in; what is open is marked `[ ]` or `[~]`, m
   and opt-in `folo omni detect --adaptive-crops <K>` / `--crop-size` / `--crop-model` (with exact class-name
   remapping) / `--crop-vae` / `--crop-classes` / `--crop-conf` / `--crop-track-crops` / `--overview-roi`
   ([OMNI.md](OMNI.md#motion-guided-adaptive-high-resolution-crops-adaptivecroprunner)).
+- [x] **Omni sub-stride target assignment & `dfl_margin`** (`folo-omni`, `folo-cli`, #1131): opt-in
+  `OmniModelConfig::dfl_margin` (`0..=4`, omitted from `.folo` JSON when `0`) wired across eager `HeadOutputV2` and
+  planned GPU candidate decode (`detect_image`, `TemporalDetectEngine`, `OmniReflexRunner`), zero-alloc-when-zero GT
+  box expansion in detection/IoU loss (keeping `subcell`, object masks, occlusion, and validation mAP50 unexpanded),
+  `dfl_margin`-mismatch `box.*.{out,iou_out}` transfer guards for both `vision -> omni` and `omni -> omni`, and opt-in
+  CLI assignment/classification controls (`--dfl-margin`, `--stal-min-px`, `--min-box-size`, `--cls-loss bce|vfl|qfl`,
+  `--mal-gamma`, `--vfl-alpha`, `--vfl-gamma`, `--qfl-beta`, `--box-nwd-weight`, `--tal-nwd-weight`, `--iou-loss-weight`;
+  [OMNI.md](OMNI.md), [CLI.md](CLI.md#unified-vision-world-models-folo-omni)).
 - [x] **Frontier Architecture, Optimizer & Kernel Wave (`folo-core`, `folo-gpu`, `folo-nn`, `folo-vision`, `folo-world`, `folo-omni`, `folo-cli`, #1207–#1218)**:
   opt-in model, loss, and optimizer extensions plus runtime-dispatched CPU/GPU kernels — `.folo`-backward-compatible and `wasm32`-clean across all three model families ([BENCHMARKS.md](BENCHMARKS.md#frontier-wave-2026-12)):
   pure AVX-512F 16-wide activations/AdaGN-FiLM-GELU ([notes/avx512-ops.md](notes/avx512-ops.md), #1207) and `6×32` twin-column SGEMM (PR #1209 Xeon 2.00 GHz A/B: `sgemm 512³` **1.58×**, `try_swiglu_ffn` **1.60×–1.93×**, `folo-s` 640px 1-thread **1.38×**, non-NaN bit-exact to AVX2);

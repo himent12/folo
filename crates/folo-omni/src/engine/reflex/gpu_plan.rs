@@ -336,8 +336,15 @@ impl OmniReflexRunner {
         } else {
             None
         };
-        let detections =
-            decode_cands_with_tail(&det_cands_h, tail_h.as_deref(), det_n, cap, head_mode, &self.nms);
+        let detections = decode_cands_with_tail(
+            &det_cands_h,
+            tail_h.as_deref(),
+            det_n,
+            cap,
+            head_mode,
+            &self.nms,
+            omni.detect_head.dfl_margin,
+        );
         // Materialize fallible `next_prev_n3` and telemetry BEFORE mutating `self.tracker`,
         // `self.prev_n3`, or `self.frame_index` so an error leaves the runner strictly unchanged.
         let next_prev_n3_dense = next_prev_n3.as_ref().map(ensure_tight_dense).transpose()?;

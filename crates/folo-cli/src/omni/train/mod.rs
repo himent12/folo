@@ -258,6 +258,7 @@ pub(super) fn train(args: OmniTrainArgs, out: Out) -> Result<(), CliError> {
         "weights": weights_json,
         "seconds": secs,
     });
+    done["dfl_margin"] = json!(mcfg.dfl_margin);
     done["subcell_weight"] = json!(tcfg.objective.subcell_weight);
     out.record(&done);
     let map_summary = run_out.best_val_map50.map_or_else(String::new, |m| format!(", best_val_map50={m:.4}"));
@@ -424,6 +425,7 @@ fn build_world_trainer(
         )
         .with_class_names(class_names)
         .with_memory_channels(args.memory_channels)
+        .with_dfl_margin(args.dfl_margin)
         .with_reward_done(loaded.manifest.has_rewards || loaded.manifest.has_dones);
         if let Some(ref v) = vae {
             model_cfg = model_cfg.with_latent(v.latent_channels(), v.spatial_downsample());
@@ -525,7 +527,8 @@ fn build_vision_trainer(
         WorldActionConfig::Discrete { num_actions: 1 },
     )
     .with_class_names(class_names)
-    .with_memory_channels(args.memory_channels);
+    .with_memory_channels(args.memory_channels)
+    .with_dfl_margin(args.dfl_margin);
     model_cfg.validate().map_err(|e| omni_error("omni train", e))?;
 
     let model =

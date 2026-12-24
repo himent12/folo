@@ -371,6 +371,10 @@ pub const WORLD_EPISODE_LEN: NumericBounds = NumericBounds::int_min(2);
 pub const WORLD_DISCOUNT: NumericBounds = NumericBounds::float_range(0.0, false, 1.0, true);
 /// `folo omni train --context` (`1..=64`).
 pub const OMNI_CONTEXT_LEN: NumericBounds = NumericBounds::int_range(1, 64);
+/// `folo omni train --dfl-margin` (`0..=4`).
+pub const OMNI_DFL_MARGIN: NumericBounds = NumericBounds::int_range(0, folo_omni::MAX_DFL_MARGIN as u64);
+/// `folo omni train --mal-gamma` (`0..=5`).
+pub const OMNI_MAL_GAMMA: NumericBounds = NumericBounds::float_range(0.0, true, 5.0, true);
 /// `folo omni train --rare-class-oversample` (`1..=16`).
 pub const OMNI_RARE_CLASS_OVERSAMPLE: NumericBounds = NumericBounds::int_range(1, 16);
 /// `folo omni rl-train --critics` (`1..=16`).
@@ -478,11 +482,12 @@ pub const ARG_BOUNDS: &[(&str, &str, NumericBounds)] = cmd_table! {
     "folo omni train" => {
         ["epochs"]: TRAIN_EPOCHS, ["steps", "batch", "aux_vision_every"]: POSITIVE_INT, ["lr"]: TRAIN_LR0,
         ["context"]: OMNI_CONTEXT_LEN, ["memory_channels"]: WORLD_MEMORY_CHANNELS,
+        ["dfl_margin"]: OMNI_DFL_MARGIN, ["mal_gamma"]: OMNI_MAL_GAMMA,
         ["rare_class_oversample"]: OMNI_RARE_CLASS_OVERSAMPLE,
-        ["subcell_weight", "motion_flow_weight", "laplacian_flow_weight", "flow_straightness_weight", "jepa_cosine_weight"]: NON_NEGATIVE_FLOAT,
-        ["prior_grad_scale", "small_entity_knockout_prob", "context_corrupt_prob"]: UNIT_INTERVAL,
+        ["subcell_weight", "stal_min_px", "min_box_size", "vfl_gamma", "qfl_beta", "iou_loss_weight", "motion_flow_weight", "laplacian_flow_weight", "flow_straightness_weight", "jepa_cosine_weight"]: NON_NEGATIVE_FLOAT,
+        ["box_nwd_weight", "tal_nwd_weight", "prior_grad_scale", "small_entity_knockout_prob", "context_corrupt_prob"]: UNIT_INTERVAL,
         ["freeze_encoder_epochs", "val_every"]: NON_NEGATIVE_INT,
-        ["encoder_lr_scale", "dynamics_lr_scale", "aux_vision_weight"]: POSITIVE_FLOAT,
+        ["vfl_alpha", "encoder_lr_scale", "dynamics_lr_scale", "aux_vision_weight"]: POSITIVE_FLOAT,
     },
     "folo omni rl-train" => {
         ["iterations", "batch_size", "horizon", "steps", "hidden_dim"]: POSITIVE_INT,
