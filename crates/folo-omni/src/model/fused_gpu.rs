@@ -643,8 +643,18 @@ mod tests {
             }
             let a = y_adagn.to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
             let b = y_split.to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
-            let max_diff = a.iter().zip(&b).map(|(u, v)| (u - v).abs()).fold(0.0f32, f32::max);
-            assert!(max_diff < 1e-4, "adagn_act vs spatial-split FiLM+SiLU max_diff={max_diff}");
+            assert_eq!(a.len(), b.len(), "adagn_act vs spatial-split length mismatch");
+            for (i, (&g, &w)) in a.iter().zip(&b).enumerate() {
+                assert!(
+                    g.is_finite() && w.is_finite(),
+                    "adagn_act vs spatial-split FiLM+SiLU non-finite at [{i}]: got={g}, want={w}"
+                );
+                let diff = (g - w).abs();
+                assert!(
+                    diff < 1e-4,
+                    "adagn_act vs spatial-split FiLM+SiLU drift at [{i}]: got={g}, want={w}, diff={diff}"
+                );
+            }
         });
     }
 }

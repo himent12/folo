@@ -68,14 +68,21 @@ fn adagn_load_c(c: u32, fs_base: u32, fb_base: u32) -> vec4<f32> {
 
 // Multiply normalized activations by a scale parameter (`gamma` or `1 + film_scale`) in the
 // streaming (`CACHE = false`) path without letting shader compilers (e.g. NVIDIA Vulkan SPIR-V
-// reassociation) fold `rstd * s` into `Inf` and turn finite `0.0 * s = 0.0` into `NaN`.
-// Normal parameters (`|s| <= 1e7`) run plain `v * s`.
+// reassociation) fold `rstd * s` into `Inf` and turn finite `0.0 * s = 0.0` into `NaN`, while
+// keeping `|ldexp(s, -pos_sh)| in [1.0, 4.0)` so small normal `v` never underflows and guarding
+// against SPIR-V `Ldexp` overflow poison. Normal parameters (`|s| <= 1e7`) run plain `v * s`.
 fn adagn_mul_scale(v: vec4<f32>, s: f32) -> vec4<f32> {
-    let a = abs(s);
     var out = vec4<f32>(0.0);
-    if (adagn_is_fin1(s) && a > 1e7) {
-        let sh = select(-64i, -104i, a > 1e20);
-        out = ldexp(v * ldexp(s, sh), vec4<i32>(-sh));
+    if (adagn_is_fin1(s) && abs(s) > 1e7) {
+        let exp_s = i32((bitcast<u32>(s) >> 23u) & 0xffu) - 127i;
+        let pos_sh = min(exp_s, 126i);
+        let prod = v * ldexp(s, -pos_sh);
+        let prod_exp = (bitcast<vec4<u32>>(prod) >> vec4<u32>(23u)) & vec4<u32>(0xffu);
+        let can_ldexp = (prod_exp + vec4<u32>(u32(pos_sh))) <= vec4<u32>(254u);
+        let prod_safe = select(vec4<f32>(0.0), prod, can_ldexp);
+        let safe_sh = select(vec4<i32>(0i), vec4<i32>(pos_sh), can_ldexp);
+        let pow2 = bitcast<f32>(u32(127i + pos_sh) << 23u);
+        out = select(prod * pow2, ldexp(prod_safe, safe_sh), can_ldexp);
     } else {
         out = v * s;
     }
@@ -83,15 +90,23 @@ fn adagn_mul_scale(v: vec4<f32>, s: f32) -> vec4<f32> {
 }
 
 fn adagn_mul_scale4(v: vec4<f32>, s: vec4<f32>) -> vec4<f32> {
-    let a = abs(s);
+    let direct = v * s;
     let fin = (bitcast<vec4<u32>>(s) & vec4<u32>(0x7fffffffu)) < vec4<u32>(0x7f800000u);
-    let huge = select(vec4<bool>(false), a > vec4<f32>(1e7), fin);
-    var out = vec4<f32>(0.0);
+    let huge = select(vec4<bool>(false), abs(s) > vec4<f32>(1e7), fin);
+    var out = direct;
     if (any(huge)) {
-        let sh = select(vec4<i32>(0i), select(vec4<i32>(-64i), vec4<i32>(-104i), a > vec4<f32>(1e20)), huge);
-        out = ldexp(v * ldexp(s, sh), -sh);
-    } else {
-        out = v * s;
+        let s_safe = select(vec4<f32>(1.0), s, huge);
+        let exp_s =
+            vec4<i32>((bitcast<vec4<u32>>(s_safe) >> vec4<u32>(23u)) & vec4<u32>(0xffu)) - vec4<i32>(127i);
+        let pos_sh = select(vec4<i32>(0i), min(exp_s, vec4<i32>(126i)), huge);
+        let prod = v * ldexp(s_safe, -pos_sh);
+        let prod_exp = (bitcast<vec4<u32>>(prod) >> vec4<u32>(23u)) & vec4<u32>(0xffu);
+        let can_ldexp = (prod_exp + vec4<u32>(pos_sh)) <= vec4<u32>(254u);
+        let prod_safe = select(vec4<f32>(0.0), prod, can_ldexp);
+        let safe_sh = select(vec4<i32>(0i), pos_sh, can_ldexp);
+        let pow2 = bitcast<vec4<f32>>((vec4<u32>(127u) + vec4<u32>(pos_sh)) << vec4<u32>(23u));
+        let scaled = select(prod * pow2, ldexp(prod_safe, safe_sh), can_ldexp);
+        out = select(direct, scaled, huge);
     }
     return out;
 }
