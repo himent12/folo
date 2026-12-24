@@ -391,9 +391,12 @@ CLI's exit code; a test keeps the sources in line with it). Messages that wrap a
   Profiles `fast`, `balanced`, and `accurate` presets on the live device and model with warmup passes and interleaved
   repeats (sharing measurements across presets that resolve identically on that checkpoint), recommending the highest
   accuracy tier whose median latency meets `budget_ms` (or `balanced` when `budget_ms` is omitted). Honors
-  `override_preset` in `selected` while still reporting `recommended`. Refuses to run concurrently with an active
-  training run or another benchmark probe (`409 run_active`). Errors: `400 invalid_body`, `404 model_not_found`,
-  `404 dataset_not_found` / `image_not_found`, `409 run_active`.
+  `override_preset` in `selected` while still reporting `recommended`. Server-side workload bounds cap `imgsz`
+  (`32..=2048`, multiple of 32), `warmup` (`0..=20`), `repeats` (`1..=100`), `max_det` (`1..=3000`), combined
+  pixel-passes (`imgsz² × (warmup + repeats) <= 640² × 256`), and wall-clock runtime (30 s, returning `408
+  profile_timeout`). Refuses to run concurrently with an active training run or another benchmark probe
+  (`409 run_active`). Errors: `400 invalid_body`, `404 model_not_found`, `404 dataset_not_found` /
+  `image_not_found`, `408 profile_timeout`, `409 run_active`.
 - `POST /api/models/{id}/export` body `{ "format": "folo-f16|onnx", "decode"?: false, "dynamic"?: false,
   "dynamic_batch"?: false, "dynamic_hw"?: false, "half"?: false }` → `{ "path", "bytes" }`. The switches are
   `folo export`'s `--decode`, `--dynamic`, `--dynamic-batch`, `--dynamic-hw` and `--half` and only apply to `onnx`
@@ -764,7 +767,7 @@ CLI's exit code; a test keeps the sources in line with it). Messages that wrap a
   docs/VISION.md) with every explicit field winning as an override. When `preset` is omitted and no legacy
   post-processing override (`iou`, `fusion`, `fusion_iou`, `score`, `nms_kind`, `iou_alpha`, `refine_edges`) is sent,
   `balanced` applies by default. When `preset` is omitted and any post-processing field is sent (for example older
-  clients passing `iou: 1.0`), raw legacy settings (`preset: null`) are preserved. Combining explicit
+  clients passing `iou: 1.0`), raw legacy settings (`effective.preset` omitted) are preserved. Combining explicit
   `refine_edges: true` with `tile` or `tta` returns `400 invalid_body`; `preset: "accurate"` with `tile` or `tta`
   skips edge refinement cleanly and records a note in `effective.notes`. `effective` is omitted by older servers.
   `cold` (absent when false) marks the model's first prediction since the server loaded it: its `timing` includes the
@@ -2009,8 +2012,9 @@ mostly shown) for the others.
 
 ## Validation
 - `POST /api/val` body `{ "model_id", "dataset_id", "split": "val", "imgsz": null, "preset"?: "fast"|"balanced"|"accurate",
-  "conf"?: 0.001, "iou"?: from preset, "rect"?: false, "fusion"?, "fusion_iou"?, "score"?, "nms_kind"?, "iou_alpha"?,
-  "refine_edges"?, "diagnostics"?: false, "worst"?: 10, "diag_conf"?: 0.25, "diag_tp_iou"?: 0.50, "diag_bg_iou"?: 0.10 }` →
+  "conf"?: 0.001, "iou"?: from preset, "max_det"?: 300, "rect"?: false, "fusion"?, "fusion_iou"?, "score"?,
+  "nms_kind"?, "iou_alpha"?, "refine_edges"?, "diagnostics"?: false, "worst"?: 10, "diag_conf"?: 0.25,
+  "diag_tp_iou"?: 0.50, "diag_bg_iou"?: 0.10 }` →
   `{ "model_id", "dataset_id", "dataset_name", "dataset_revision"?, "split", "imgsz", "images", "val": Epoch.val, "timing": { "total_s", "per_image_ms" }, "effective"?: EffectiveInference, "diagnostics"?: ValDiagnostics, "thresholds"?: ThresholdCalibration }`.
   `split` is the requested one (no fallback); `dataset_name` is the dataset's name (`null`, or missing, from older
   servers); `dataset_revision` is a deterministic SHA-256 digest of the exact decoded split pixels and ground-truth
@@ -2032,11 +2036,12 @@ mostly shown) for the others.
   `failing_images`, `summary`, and `worst_images` ranked by total errors descending); passing `diag_*` without
   `diagnostics: true` or `worst`, or `diag_bg_iou > diag_tp_iou`, is `400 invalid_body`.
   Only `model_id` and `dataset_id` are required; `imgsz: null` uses the model's size. Errors: `model_not_found`,
-  `dataset_not_found`, `invalid_body` (`conf` / `iou` outside `0..=1`, an `imgsz` that is not a multiple of 32
-  in `32..=4096`), `invalid_dataset` (an empty split, as `folo val` reports it; real mode: the dataset's classes
-  are not the model's, in the same order). Real mode runs folo-vision's evaluator (docs/METRICS.md) on the server's `--device`
-  (at its `--precision`, as `/api/predict`; the cached `/eval` metrics are always f32) with the resolved preset and
-  overrides (the other NMS settings as in validation during training: multi-label, `max_det` 300), so `"preset": "fast"`
+  `dataset_not_found`, `invalid_body` (`conf` / `iou` outside `0..=1`, `max_det` outside `1..=3000`, an `imgsz` that is
+  not a multiple of 32 in `32..=4096`), `invalid_dataset` (an empty split, as `folo val` reports it; real mode: the
+  dataset's classes are not the model's, in the same order). Real mode runs folo-vision's evaluator (docs/METRICS.md) on
+  the server's `--device` (at its `--precision`, as `/api/predict`; the cached `/eval` metrics are always f32) with the
+  resolved preset and overrides (multi-label, default `max_det` 300 capped to `1..=3000`, and Matrix-NMS pre-NMS
+  candidates capped to 1024 as on `/api/predict`), so `"preset": "fast"`
   on the validation split reproduces `/eval`'s per-class numbers; it is computed on every request (not
   cached). `timing.total_s` includes loading the model and the dataset; `per_image_ms` is the evaluation loop
   divided by `images`. The MCP `val` tool calls it (through the store, or over HTTP in proxy mode).

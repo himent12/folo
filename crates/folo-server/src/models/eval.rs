@@ -10,7 +10,7 @@ use folo_api::{InferenceTask, ModelEval, PrCurve, SplitFallback, ValReport, ValT
 use folo_core::Device;
 use folo_data::{Dataset as _, Split};
 use folo_vision::eval::{ImageDiagnostics, diagnose_image, worst_images};
-use folo_vision::preset::{MultiViewMode, resolve_inference};
+use folo_vision::preset::{MultiViewMode, ResolvedInference, resolve_inference};
 use folo_vision::val::{
     ValConfig, val_metrics, validate_detector, validate_rect_detector, validate_refined_edges_detector,
 };
@@ -236,6 +236,15 @@ pub fn check_val_params(imgsz: Option<u32>, conf: f32, iou: f32) -> Result<()> {
     Ok(())
 }
 
+/// Builds the [`ValConfig`] executed by `POST /api/val`, applying server-side Matrix-NMS candidate caps.
+pub(crate) fn val_config_for_api(resolved: &ResolvedInference, keep_detections: bool) -> ValConfig {
+    let mut cfg = ValConfig { samples: 0, keep_detections, ..resolved.val_config(EVAL_BATCH) };
+    if resolved.nms_kind.is_matrix() {
+        cfg.nms.max_candidates = cfg.nms.max_candidates.min(crate::store::MAX_PREDICT_MATRIX_NMS_CANDIDATES);
+    }
+    cfg
+}
+
 /// Runs `POST /api/val` resolving [`InferenceSpec`] centrally against the checkpoint, with optional
 /// per-image diagnostics and calibrated F1 thresholds.
 #[allow(clippy::too_many_arguments)]
@@ -277,7 +286,7 @@ pub fn val_with_spec(
     let resolved =
         resolve_inference(&model.checkpoint_profile(), spec.effective_preset(), InferenceTask::Val, &ov)
             .map_err(engine_error)?;
-    let cfg = ValConfig { samples: 0, keep_detections: diag.is_some(), ..resolved.val_config(EVAL_BATCH) };
+    let cfg = val_config_for_api(&resolved, diag.is_some());
     let hashed = Arc::new(HashedDataset::new(part.clone(), ds.root.clone()));
     let dataset_arc = Arc::clone(&hashed) as Arc<dyn folo_data::Dataset>;
     let r = if resolved.rect {
@@ -639,5 +648,36 @@ mod tests {
         std::fs::write(&img_path, b"not a valid png").unwrap();
         assert!(hashed_err.get(0).is_err());
         assert!(hashed_err.finish(&ds4.classes, Split::Test, 1).is_none());
+    }
+
+    #[test]
+    fn val_config_for_api_caps_matrix_nms_candidates() {
+        let cp = folo_vision::preset::CheckpointProfile {
+            arch: "folo-n".into(),
+            family: "folo".into(),
+            scale: "n".into(),
+            default_head: folo_vision::model::HeadMode::O2m,
+            has_o2o: false,
+            has_iou_head: false,
+            reg_max: 16,
+            in_channels: 3,
+            strides: [8, 16, 32],
+            imgsz: 640,
+            is_coco_classes: false,
+            coco_fit: false,
+            is_int8: false,
+        };
+        let resolve_kind = |nms_kind| {
+            let ov = folo_vision::preset::PresetOverrides { nms_kind: Some(nms_kind), ..Default::default() };
+            resolve_inference(&cp, None, InferenceTask::Val, &ov).unwrap()
+        };
+        let std_cfg = val_config_for_api(&resolve_kind(folo_vision::nms::NmsKind::Standard), false);
+        assert_eq!(std_cfg.nms.max_candidates, 30_000);
+        let lin_cfg = val_config_for_api(&resolve_kind(folo_vision::nms::NmsKind::MatrixLinear), false);
+        assert_eq!(lin_cfg.nms.max_candidates, crate::store::MAX_PREDICT_MATRIX_NMS_CANDIDATES);
+        let gau_cfg =
+            val_config_for_api(&resolve_kind(folo_vision::nms::NmsKind::MatrixGaussian { sigma: 0.4 }), true);
+        assert_eq!(gau_cfg.nms.max_candidates, crate::store::MAX_PREDICT_MATRIX_NMS_CANDIDATES);
+        assert!(gau_cfg.keep_detections);
     }
 }

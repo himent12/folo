@@ -26,16 +26,18 @@ pub use diag::{
     FEATURE_BENCH_UPLOAD_SAFE, FEATURE_CLOUD_SPOT_RESUME, FEATURE_EXPORT_DYNAMIC_AXES, FEATURE_FOLO2_ARCH,
     FEATURE_INFERENCE_PRESETS, FEATURE_INFERENCE_PROFILE, FEATURE_PREDICT_OPTIONS,
     FEATURE_THRESHOLD_CALIBRATION, FEATURE_TRAIN_AUTO_BATCH, FEATURE_TRAIN_SCHEDULE_OVERRIDES,
-    FEATURE_VAL_DIAGNOSTICS, FUSION_IOU, ImageDiagnostics, InferenceSpec, MAX_PREDICT_CROP_BYTES,
-    MAX_PREDICT_MATRIX_NMS_CANDIDATES, MAX_PREDICT_TILE_BATCH, MAX_PREDICT_TILES, MAX_PREDICT_TTA_VIEWS,
-    MAX_PREEMPT_RETRIES, MAX_PROFILE_REPEATS, MAX_PROFILE_WARMUP, MAX_VAL_DIAG_WORST, MultiViewMode, NmsKind,
-    OperatingPoint, PredictOptions, PredictPostproc, PresetOverrides, RunOptions, ScoreRule,
-    ThresholdCalibration, TileConfig, TileMergeMetric, TtaConfig, ValDiagConfig, ValDiagnostics,
-    ValDiagnosticsSummary, ValExtended, check_arch_override, check_auto_batch_options, check_export_axes,
-    check_inference_spec, check_max_preempt_retries, check_per_class_conf, check_predict_options,
-    check_predict_postproc, check_predict_workload, check_profile_request, check_val_diag_config,
-    check_val_inference_spec, default_run_name_for_arch, effective_arch, parse_arch_override,
-    parse_nms_kind_str, parse_nms_kind_value, validate_per_class_conf,
+    FEATURE_VAL_DIAGNOSTICS, FUSION_IOU, ImageDiagnostics, InferenceSpec, MAX_API_PROFILE_IMGSZ,
+    MAX_API_PROFILE_PIXEL_PASSES, MAX_API_PROFILE_REPEATS, MAX_API_PROFILE_WALL_SECS, MAX_API_PROFILE_WARMUP,
+    MAX_PREDICT_CROP_BYTES, MAX_PREDICT_MATRIX_NMS_CANDIDATES, MAX_PREDICT_TILE_BATCH, MAX_PREDICT_TILES,
+    MAX_PREDICT_TTA_VIEWS, MAX_PREEMPT_RETRIES, MAX_PROFILE_REPEATS, MAX_PROFILE_WARMUP, MAX_VAL_DIAG_WORST,
+    MAX_VAL_MAX_DET, MultiViewMode, NmsKind, OperatingPoint, PredictOptions, PredictPostproc,
+    PresetOverrides, RunOptions, ScoreRule, ThresholdCalibration, TileConfig, TileMergeMetric, TtaConfig,
+    ValDiagConfig, ValDiagnostics, ValDiagnosticsSummary, ValExtended, check_arch_override,
+    check_auto_batch_options, check_export_axes, check_inference_spec, check_max_preempt_retries,
+    check_per_class_conf, check_predict_options, check_predict_postproc, check_predict_workload,
+    check_profile_request, check_profile_workload, check_val_diag_config, check_val_inference_spec,
+    default_run_name_for_arch, effective_arch, parse_arch_override, parse_nms_kind_str, parse_nms_kind_value,
+    validate_per_class_conf,
 };
 
 /// Filter and page of `GET /api/datasets/{id}/images`.
@@ -690,9 +692,12 @@ pub trait Store: Send + Sync + 'static {
         Err(Error::not_implemented("prediction post-processing overrides"))
     }
     /// Runs inference with optional preset and explicit post-processing overrides (`POST /api/predict`).
-    fn predict_with_spec(&self, input: PredictInput, spec: InferenceSpec) -> Result<PredictResponse> {
+    fn predict_with_spec(&self, mut input: PredictInput, spec: InferenceSpec) -> Result<PredictResponse> {
         check_inference_spec(&spec, &input.options)?;
         if !spec.needs_preset_feature() {
+            input.conf = spec.conf.unwrap_or(input.conf);
+            input.iou = spec.iou.unwrap_or(input.iou);
+            input.max_det = spec.max_det.unwrap_or(input.max_det);
             return self.predict_with_postproc(input, spec.to_legacy_postproc());
         }
         Err(Error::not_implemented("inference presets"))
@@ -740,12 +745,14 @@ pub trait Store: Send + Sync + 'static {
     /// Evaluates a model with preset/override resolution, optional diagnostics, and calibrated thresholds.
     fn val_with_spec(
         &self,
-        req: ValRequest,
+        mut req: ValRequest,
         diag: Option<ValDiagConfig>,
         spec: InferenceSpec,
     ) -> Result<ValExtended> {
         check_val_inference_spec(&spec)?;
-        if !spec.needs_preset_feature() {
+        if !spec.needs_val_preset_feature() {
+            req.conf = spec.conf.unwrap_or(req.conf);
+            req.iou = spec.iou.unwrap_or(req.iou);
             return self.val_extended(req, diag);
         }
         Err(Error::not_implemented("inference presets"))

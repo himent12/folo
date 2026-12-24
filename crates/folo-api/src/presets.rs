@@ -100,7 +100,7 @@ api_structs! {
     EffectiveInference {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub preset: Option<InferencePreset> =>
-            "Requested preset (`fast`, `balanced`, or `accurate`), or `null` when running raw legacy / explicit-only settings.",
+            "Requested preset (`fast`, `balanced`, or `accurate`), omitted when running raw legacy / explicit-only settings.",
         #[serde(default)]
         pub task: InferenceTask => "Task whose baseline defaults (`conf`, `rect`, `multi_label`) applied (`predict` or `val`).",
         pub imgsz: u32 => "Effective letterbox input size in pixels.",

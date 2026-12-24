@@ -27,7 +27,8 @@ use crate::store::{
     self as st, ClassThreshold, DynamicAxes, ImageDiagnostics, ImageQuery, InferenceSpec, OperatingPoint,
     PredictInput, PredictSource, Store, ThresholdCalibration, ValDiagConfig, ValDiagnostics,
     ValDiagnosticsSummary, ValExtended, Weights, WeightsBody, WeightsFormat, check_inference_spec,
-    check_profile_request, check_val_diag_config, check_val_inference_spec, weights_file_name,
+    check_profile_request, check_profile_workload, check_val_diag_config, check_val_inference_spec,
+    weights_file_name,
 };
 use crate::util::{Rng, fnv1a, noise};
 
@@ -664,7 +665,14 @@ impl MockStore {
                     }
                 })
                 .collect();
-        boxes.truncate(resolved.max_det);
+        let final_max_det = if let Some(tile) = &input.options.tile {
+            resolved.max_det.min(tile.max_det)
+        } else if let Some(tta) = &input.options.tta {
+            tta.max_det.map_or(resolved.max_det, |n| resolved.max_det.min(n))
+        } else {
+            resolved.max_det
+        };
+        boxes.truncate(final_max_det);
         let mut r = Rng::new(seed ^ 0x7131);
         let mp = w as f64 * h as f64 / 1e6;
         let pre = r2(0.35 + 0.28 * mp + 0.1 * r.f32() as f64);
@@ -675,6 +683,8 @@ impl MockStore {
             + 0.015 * boxes.len() as f64
             + 0.05 * r.f32() as f64
             + mock_postproc_overhead_ms(&resolved));
+        let mut effective = resolved.to_api();
+        effective.max_det = final_max_det as u32;
         Ok(PredictResponse {
             model_id: model.id,
             image: folo_api::ImageSize { width: w, height: h },
@@ -687,7 +697,7 @@ impl MockStore {
             },
             device: "gpu:0".into(),
             cold: false,
-            effective: Some(Box::new(resolved.to_api())),
+            effective: Some(Box::new(effective)),
         })
     }
 
@@ -698,6 +708,14 @@ impl MockStore {
     ) -> Result<InferenceProfileReport> {
         check_profile_request(&req)?;
         let (model, arch_name) = self.model_with_arch(id)?;
+        check_profile_workload(model.imgsz, true, &req)?;
+        if self.active_user_run().is_some() {
+            return Err(Error::conflict(
+                "run_active",
+                "a training run is queued or running; profiling now would measure both slower",
+            )
+            .hint("wait until it finishes (or stop it), then profile again"));
+        }
         let (probe_size, probe_source) = match (&req.dataset_id, &req.image_id) {
             (Some(ds_id), Some(img_id)) => {
                 let (w, h, _) = self.dataset(ds_id)?.truth(img_id)?;

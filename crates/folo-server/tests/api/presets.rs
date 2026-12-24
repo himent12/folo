@@ -167,6 +167,20 @@ async fn mock_presets_compatibility_and_profile_endpoint() {
         (Some(InferencePreset::Accurate), true, "dfl-loop", 0.78)
     );
 
+    // Tile / TTA `max_det` caps BOTH returned boxes and `effective.max_det`.
+    let tiled_cap: PredictResponse = c
+        .post(
+            "/api/predict",
+            json!({
+                "model_id": "m_31aa", "dataset_id": "ds_5a1e", "image_id": img_id,
+                "max_det": 300, "conf": 0.0,
+                "tile": { "tile_width": 640, "tile_height": 640, "max_det": 2 }
+            }),
+        )
+        .await;
+    assert_eq!(tiled_cap.effective.as_ref().unwrap().max_det, 2);
+    assert!(tiled_cap.boxes.len() <= 2);
+
     // `POST /api/models/{id}/profile` with budget, override, and dataset probe image.
     let prof: InferenceProfileReport = c
         .post(
@@ -194,6 +208,12 @@ async fn mock_presets_compatibility_and_profile_endpoint() {
         (InferencePreset::Accurate, Some(true), "image", InferenceTask::Val)
     );
 
+    // MockStore enforces `409 run_active` on `/api/models/{id}/profile` while a user run is active.
+    let run: folo_api::Run =
+        c.post("/api/runs", json!({ "dataset_id": "ds_5a1e", "epochs": 1, "batch": 4 })).await;
+    c.err_post("/api/models/m_31aa/profile", json!({}), 409, "run_active").await;
+    let _: folo_api::Run = c.post(&format!("/api/runs/{}/stop", run.id), json!({})).await;
+
     // Validation & unsupported combinations.
     c.err_posts(
         "/api/predict",
@@ -216,6 +236,13 @@ async fn mock_presets_compatibility_and_profile_endpoint() {
         ],
     )
     .await;
+    c.err_post(
+        "/api/val",
+        json!({ "model_id": "m_31aa", "dataset_id": "ds_5a1e", "max_det": 3001 }),
+        400,
+        "invalid_body",
+    )
+    .await;
     c.err_posts(
         "/api/models/m_31aa/profile",
         &[
@@ -224,8 +251,12 @@ async fn mock_presets_compatibility_and_profile_endpoint() {
             (json!({ "override_preset": "turbo" }), 400, "invalid_body", "override_preset"),
             (json!({ "dataset_id": "ds_5a1e" }), 400, "invalid_body", "dataset_id"),
             (json!({ "repeats": 0 }), 400, "invalid_body", "repeats"),
-            (json!({ "warmup": 101 }), 400, "invalid_body", "warmup"),
+            (json!({ "repeats": 101 }), 400, "invalid_body", "repeats"),
+            (json!({ "warmup": 21 }), 400, "invalid_body", "warmup"),
+            (json!({ "imgsz": 4096 }), 400, "invalid_body", "imgsz"),
+            (json!({ "imgsz": 2048, "warmup": 10, "repeats": 40 }), 400, "invalid_body", "repeats"),
             (json!({ "max_det": 0 }), 400, "invalid_body", "max_det"),
+            (json!({ "max_det": 3001 }), 400, "invalid_body", "max_det"),
         ],
     )
     .await;
@@ -389,7 +420,8 @@ async fn real_store_presets_coco_tier_native_parity_and_profile() {
         ("soft_gaussian", Some(0.4), "none", "none")
     );
 
-    // 5. Accurate + TTA on COCO gracefully skips `refine_edges` with a note (never silently crashes).
+    // 5. Accurate + TTA on COCO gracefully skips `refine_edges` with a note, and tile `max_det`
+    //    caps both returned boxes and `effective.max_det`.
     let mp_tta = multipart(
         "/api/predict",
         &[("model_id", &coco_fit_id), ("preset", "accurate"), ("tta", r#"{"scales":[1.0],"hflip":false}"#)],
@@ -398,6 +430,21 @@ async fn real_store_presets_coco_tier_native_parity_and_profile() {
     let tta_resp: PredictResponse = c.ok(mp_tta).await;
     let teff = tta_resp.effective.as_ref().unwrap();
     assert!(!teff.refine_edges && teff.notes.iter().any(|n| n.contains("refine_edges skipped")));
+
+    let tile_cap_resp: PredictResponse = c
+        .ok(multipart(
+            "/api/predict",
+            &[
+                ("model_id", &coco_fit_id),
+                ("conf", "0.01"),
+                ("max_det", "300"),
+                ("tile", r#"{"tile_width":64,"tile_height":64,"max_det":2}"#),
+            ],
+            &[("image", "probe.png", Some("image/png"), &probe_png)],
+        ))
+        .await;
+    assert_eq!(tile_cap_resp.effective.as_ref().unwrap().max_det, 2);
+    assert!(tile_cap_resp.boxes.len() <= 2);
 
     // 6. `GET /api/models/{id}/weights?format=f16` and `POST /api/models/{id}/export` (`folo-f16`)
     //    preserve `folo.coco_fit = "true"` for verified COCO checkpoints (v1 & v2) and NEVER grant it
@@ -513,6 +560,90 @@ async fn real_store_presets_coco_tier_native_parity_and_profile() {
         ),
         (fastest_measured, InferencePreset::Accurate, true, Some(false), "image")
     );
+
+    // 9. Real `POST /api/val` #1246 held-out compatibility regression (80-class COCO dataset):
+    //    explicit `iou: 0.7` with omitted `preset` preserves identical raw legacy settings (omitting
+    //    `effective.preset` in JSON) on both verified COCO and unmarked custom models; omitting `iou`
+    //    resolves `Balanced` per checkpoint tier; Matrix-NMS runs cleanly under the 1,024-candidate cap.
+    let coco_ds_dir = dir.join("coco80_ds");
+    std::fs::create_dir_all(coco_ds_dir.join("images/val")).unwrap();
+    std::fs::create_dir_all(coco_ds_dir.join("labels/val")).unwrap();
+    let mut yaml = String::from("val: images/val\nnames:\n");
+    for (idx, name) in COCO_CLASSES.iter().enumerate() {
+        yaml.push_str(&format!("  {idx}: {name}\n"));
+    }
+    std::fs::write(coco_ds_dir.join("data.yaml"), yaml).unwrap();
+    for i in 0..2 {
+        std::fs::write(coco_ds_dir.join(format!("images/val/v{i}.png")), png_bytes(10 + i, 64, 64)).unwrap();
+        std::fs::write(coco_ds_dir.join(format!("labels/val/v{i}.txt")), "0 0.5 0.5 0.3 0.3\n").unwrap();
+    }
+    let coco_ds: Dataset =
+        c.post("/api/datasets", json!({ "path": coco_ds_dir, "name": "coco80_val", "format": "yolo" })).await;
+    for (label, model_id) in [("coco_fit", &coco_fit_id), ("coco_unmarked", &coco_unmarked_id)] {
+        let raw_val: serde_json::Value = c
+            .post(
+                "/api/val",
+                json!({
+                    "model_id": model_id, "dataset_id": coco_ds.id, "split": "val",
+                    "conf": 0.001, "iou": 0.7
+                }),
+            )
+            .await;
+        assert!(raw_val["effective"].get("preset").is_none(), "raw val omits preset on {label}");
+        let parsed: ValReport = serde_json::from_value(raw_val).unwrap();
+        let eff = parsed.effective.as_ref().unwrap();
+        assert_eq!(
+            (
+                eff.preset,
+                eff.fusion.as_str(),
+                eff.score.as_str(),
+                eff.refine_edges,
+                eff.iou,
+                eff.rect,
+                eff.multi_label
+            ),
+            (None, "none", "none", false, 0.7, false, true),
+            "legacy val explicit iou=0.7 on {label}"
+        );
+    }
+    let bal_coco_val: ValReport = c
+        .post("/api/val", json!({ "model_id": coco_fit_id, "dataset_id": coco_ds.id, "split": "val" }))
+        .await;
+    let bceff = bal_coco_val.effective.as_ref().unwrap();
+    assert_eq!(
+        (
+            bceff.preset,
+            bceff.checkpoint_profile.as_str(),
+            bceff.fusion.as_str(),
+            bceff.score.as_str(),
+            bceff.iou
+        ),
+        (Some(InferencePreset::Balanced), "coco_o2m", "sebf", "dfl-rank", 0.78)
+    );
+    let bal_custom_val: ValReport = c
+        .post("/api/val", json!({ "model_id": coco_unmarked_id, "dataset_id": coco_ds.id, "split": "val" }))
+        .await;
+    let bumeff = bal_custom_val.effective.as_ref().unwrap();
+    assert_eq!(
+        (
+            bumeff.preset,
+            bumeff.checkpoint_profile.as_str(),
+            bumeff.fusion.as_str(),
+            bumeff.score.as_str(),
+            bumeff.iou
+        ),
+        (Some(InferencePreset::Balanced), "custom_o2m", "sebf", "none", 0.70)
+    );
+    let mat_val: ValReport = c
+        .post(
+            "/api/val",
+            json!({
+                "model_id": coco_unmarked_id, "dataset_id": coco_ds.id, "split": "val",
+                "nms_kind": "matrix_linear"
+            }),
+        )
+        .await;
+    assert_eq!(mat_val.effective.as_ref().unwrap().nms_kind, "matrix_linear");
 
     store.shutdown();
 }

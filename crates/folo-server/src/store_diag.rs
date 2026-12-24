@@ -55,8 +55,20 @@ pub const MAX_PREDICT_TILE_BATCH: usize = 32;
 pub const MAX_PREDICT_CROP_BYTES: u64 = 256 * 1024 * 1024;
 /// Maximum TTA views permitted in a single predict call.
 pub const MAX_PREDICT_TTA_VIEWS: usize = 16;
-/// Pre-NMS candidate cap for O(N^2) Matrix-NMS in HTTP `POST /api/predict`.
+/// Pre-NMS candidate cap for O(N^2) Matrix-NMS in HTTP `POST /api/predict` and `POST /api/val`.
 pub const MAX_PREDICT_MATRIX_NMS_CANDIDATES: usize = 1024;
+/// Maximum retained detections per image allowed on HTTP/MCP `POST /api/val` and `POST /api/models/{id}/profile`.
+pub const MAX_VAL_MAX_DET: u32 = 3_000;
+/// Maximum input resolution allowed on HTTP/MCP `POST /api/models/{id}/profile`.
+pub const MAX_API_PROFILE_IMGSZ: u32 = 2048;
+/// Maximum warmup passes per distinct preset allowed on HTTP/MCP `POST /api/models/{id}/profile`.
+pub const MAX_API_PROFILE_WARMUP: u32 = 20;
+/// Maximum timed repeats per preset allowed on HTTP/MCP `POST /api/models/{id}/profile`.
+pub const MAX_API_PROFILE_REPEATS: u32 = 100;
+/// Maximum `imgsz² × (warmup + repeats)` pixel-passes per distinct preset on HTTP/MCP `POST /api/models/{id}/profile`.
+pub const MAX_API_PROFILE_PIXEL_PASSES: u64 = 640 * 640 * 256;
+/// Server-side wall-clock deadline (in seconds) for HTTP/MCP `POST /api/models/{id}/profile`.
+pub const MAX_API_PROFILE_WALL_SECS: u64 = 30;
 
 fn bad_body(msg: impl Into<String>) -> Error {
     Error::new(StatusCode::BAD_REQUEST, "invalid_body", msg)
@@ -194,6 +206,11 @@ impl InferenceSpec {
             || self.iou_alpha.is_some()
     }
 
+    /// True when forwarding this spec to `POST /api/val` requires `FEATURE_INFERENCE_PRESETS` on a remote server.
+    pub fn needs_val_preset_feature(&self) -> bool {
+        self.needs_preset_feature() || self.max_det.is_some()
+    }
+
     /// Builds a legacy-raw spec from `PredictInput` and `PredictPostproc` (for older Rust `Store::predict` callers).
     pub fn legacy_predict(input: &crate::store::PredictInput, postproc: PredictPostproc) -> Self {
         Self {
@@ -242,6 +259,7 @@ impl InferenceSpec {
             score: self.score,
             nms_kind: self.nms_kind,
             iou_alpha: self.iou_alpha,
+            iou_rank_blend: None,
             refine_edges: self.refine_edges,
             multi_view,
         }
@@ -313,7 +331,13 @@ pub fn check_inference_spec(spec: &InferenceSpec, options: &PredictOptions) -> R
 
 /// Validates [`InferenceSpec`] for `POST /api/val`.
 pub fn check_val_inference_spec(spec: &InferenceSpec) -> Result<()> {
-    check_inference_spec(spec, &PredictOptions::default())
+    check_inference_spec(spec, &PredictOptions::default())?;
+    if let Some(max_det) = spec.max_det
+        && max_det > MAX_VAL_MAX_DET
+    {
+        return Err(bad_field("max_det", format!("must be in 1..={MAX_VAL_MAX_DET}, got {max_det}")));
+    }
+    Ok(())
 }
 
 /// Validates [`InferenceProfileRequest`] upfront (`400 invalid_body`) before acquiring the GPU or proxying.
@@ -330,9 +354,12 @@ pub fn check_profile_request(req: &InferenceProfileRequest) -> Result<()> {
         return Err(bad_field("task", "expected predict or val"));
     }
     if let Some(s) = req.imgsz
-        && (!s.is_multiple_of(32) || !(32..=8192).contains(&s))
+        && (!s.is_multiple_of(32) || !(32..=MAX_API_PROFILE_IMGSZ).contains(&s))
     {
-        return Err(bad_field("imgsz", format!("must be a multiple of 32 in 32..=8192, got {s}")));
+        return Err(bad_field(
+            "imgsz",
+            format!("must be a multiple of 32 in 32..={MAX_API_PROFILE_IMGSZ}, got {s}"),
+        ));
     }
     if let Some(c) = req.conf
         && !(0.0..=1.0).contains(&c)
@@ -340,19 +367,22 @@ pub fn check_profile_request(req: &InferenceProfileRequest) -> Result<()> {
         return Err(bad_field("conf", format!("must be in 0..=1, got {c}")));
     }
     if let Some(m) = req.max_det
-        && m == 0
+        && (m == 0 || m > MAX_VAL_MAX_DET)
     {
-        return Err(bad_field("max_det", "must be at least 1"));
+        return Err(bad_field("max_det", format!("must be in 1..={MAX_VAL_MAX_DET}, got {m}")));
     }
     if let Some(w) = req.warmup
-        && w as usize > MAX_PROFILE_WARMUP
+        && w > MAX_API_PROFILE_WARMUP
     {
-        return Err(bad_field("warmup", format!("must be at most {MAX_PROFILE_WARMUP}, got {w}")));
+        return Err(bad_field("warmup", format!("must be at most {MAX_API_PROFILE_WARMUP}, got {w}")));
     }
     if let Some(r) = req.repeats
-        && (r == 0 || r as usize > MAX_PROFILE_REPEATS)
+        && (r == 0 || r > MAX_API_PROFILE_REPEATS)
     {
-        return Err(bad_field("repeats", format!("must be in 1..={MAX_PROFILE_REPEATS}, got {r}")));
+        return Err(bad_field("repeats", format!("must be in 1..={MAX_API_PROFILE_REPEATS}, got {r}")));
+    }
+    if let Some(s) = req.imgsz {
+        check_profile_workload(s, false, req)?;
     }
     match (&req.dataset_id, &req.image_id) {
         (None, None) => {}
@@ -363,6 +393,40 @@ pub fn check_profile_request(req: &InferenceProfileRequest) -> Result<()> {
                 "dataset_id and image_id must both be non-empty when profiling on a dataset image",
             ));
         }
+    }
+    Ok(())
+}
+
+/// Validates combined profiling resolution and pass budget (`imgsz² × (warmup + repeats)`) against
+/// server limits before acquiring the training gate or predictor lock.
+pub fn check_profile_workload(model_imgsz: u32, is_gpu: bool, req: &InferenceProfileRequest) -> Result<()> {
+    let imgsz = req.imgsz.unwrap_or(model_imgsz);
+    if !imgsz.is_multiple_of(32) || !(32..=MAX_API_PROFILE_IMGSZ).contains(&imgsz) {
+        return Err(bad_field(
+            "imgsz",
+            format!("effective imgsz must be a multiple of 32 in 32..={MAX_API_PROFILE_IMGSZ}, got {imgsz}"),
+        ));
+    }
+    let warmup = req.warmup.unwrap_or(if is_gpu {
+        folo_vision::preset::DEFAULT_GPU_WARMUP as u32
+    } else {
+        folo_vision::preset::DEFAULT_CPU_WARMUP as u32
+    });
+    let repeats = req.repeats.unwrap_or(if is_gpu {
+        folo_vision::preset::DEFAULT_GPU_REPEATS as u32
+    } else {
+        folo_vision::preset::DEFAULT_CPU_REPEATS as u32
+    });
+    let passes = warmup as u64 + repeats as u64;
+    let pixel_passes = (imgsz as u64).saturating_mul(imgsz as u64).saturating_mul(passes);
+    if pixel_passes > MAX_API_PROFILE_PIXEL_PASSES {
+        return Err(bad_field(
+            "repeats",
+            format!(
+                "combined profiling workload ({imgsz}x{imgsz} x {passes} passes) exceeds the server limit \
+                 ({MAX_API_PROFILE_PIXEL_PASSES} pixel-passes); reduce imgsz, warmup, or repeats"
+            ),
+        ));
     }
     Ok(())
 }

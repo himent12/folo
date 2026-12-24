@@ -339,7 +339,7 @@ Two read-only, zero-GPU-init tools let agents inspect a local FOLO-Omni (`.folo`
 | `check_omni_dataset_compat` | `{ model_path, dataset_path }` (local Omni `.folo` weights/checkpoint and local world dataset directory or `world.yaml`) | `{ compatible, model_path, dataset_path, model, dataset: { environment?, storage, resolution, fps, action_space, has_rewards, has_dones, episodes: { train, val, test, total }, box_sidecars: { train, val, test }, box_classes }, checks: { action_space_ok, class_names_ok, rewards_dones_ok, episodes_ok, resolution_ok }, error_count, warning_count, issues: [{ severity: "error"\|"warning"\|"info", category, message, fix_hint }] }` — validates action space kind/cardinality/names, `<split>_boxes.json` class alignment and ordering, `has_rewards`/`has_dones`, train/val episode counts and `context_len + 1` length bounds, and resolution with actionable fix hints |
 
 Read-only mode (`--read-only`) exposes only `folo_info`, `list_*`,
-`get_dataset`, `run_status`, `val`, `predict`, `predict_batch`, `compare_runs`, `cloud_connections`, `cloud_offers`,
+`get_dataset`, `run_status`, `val`, `predict`, `predict_batch`, `profile_model`, `compare_runs`, `cloud_connections`, `cloud_offers`,
 `cloud_instances`, `label_status`, `view_label_image`, `bench_catalog`, `get_benchmark`, `bench_entry`,
 `compare_bench_entries`, `world_datasets`, `world_runs`, `world_models`, `world_rollout`,
 `inspect_omni_model` and `check_omni_dataset_compat` (`list_*`
