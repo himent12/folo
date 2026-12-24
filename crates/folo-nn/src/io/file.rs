@@ -111,6 +111,16 @@ pub enum Source {
     Ema,
 }
 
+impl Source {
+    /// `"model"` or `"ema"`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Model => "model",
+            Self::Ema => "ema",
+        }
+    }
+}
+
 /// Why a tensor was skipped (partial loading).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SkipReason {
@@ -382,6 +392,18 @@ impl FoloFile {
         self.container.tensors.iter().any(|t| t.name.starts_with("ema.") && !t.name.starts_with("ema.__"))
     }
 
+    /// True if the file stores LUT-packed detector weights (`folo.packing`).
+    pub fn is_packed(&self) -> bool {
+        !self.packed.is_empty()
+    }
+
+    pub(super) fn raw_tensor_bytes(&self, name: &str) -> Result<(&TensorInfo, &[u8])> {
+        let &i =
+            self.index.get(name).ok_or_else(|| Error::Load(format!("the file has no tensor `{name}`")))?;
+        let info = &self.container.tensors[i];
+        Ok((info, self.container.data(&self.bytes, info)))
+    }
+
     /// Decode a tensor (CPU).
     pub fn tensor(&self, name: &str) -> Result<Tensor> {
         let &i =
@@ -598,6 +620,8 @@ impl ModelFile {
         pub fn names(&self, ns: Namespace) -> Vec<&str>;
         /// True if the file has `ema.*` model tensors.
         pub fn has_ema(&self) -> bool;
+        /// True if the file stores LUT-packed detector weights (`folo.packing`).
+        pub fn is_packed(&self) -> bool;
         /// Decode a tensor (CPU).
         pub fn tensor(&self, name: &str) -> Result<Tensor>;
         /// Load the file into `model` under `no_grad` following docs/FORMAT.md's loading rules.

@@ -285,3 +285,102 @@ fn failed_force_repull_preserves_existing_cached_weights() {
     );
     assert_installed(&cache, bytes);
 }
+
+#[test]
+fn weights_soup_cli_json_weighted_and_errors() {
+    let dir = TestDir::new("weights-soup-cli");
+    let m1 = dir.join("m1.folo");
+    let m2 = dir.join("m2.folo");
+    save_tiny_model(&m1, &["cat", "dog"], None, 1);
+    save_tiny_model(&m2, &["cat", "dog"], None, 2);
+    let out = dir.join("nested").join("soup.folo");
+
+    let (code, lines, stderr) = run_cmd_json(folo_cmd().args([
+        "weights",
+        "soup",
+        m1.to_str().unwrap(),
+        m2.to_str().unwrap(),
+        "-o",
+        out.to_str().unwrap(),
+        "--weights",
+        "3,1",
+        "--json",
+    ]));
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let rec = &lines[0];
+    assert_match(
+        rec,
+        json!({
+            "event": "done",
+            "path": folo_api::json::path(&out),
+            "weights": [0.75, 0.25],
+            "sources": ["model", "model"],
+            "arch": "folo-n",
+            "task": "detect",
+            "use_ema": true,
+            "fused": false,
+        }),
+    );
+    assert!(rec["bytes"].as_u64().unwrap() > 0);
+    assert!(rec["tensors"].as_u64().unwrap() > 0);
+
+    let opened = folo_nn::io::ModelFile::open(&out).unwrap();
+    assert!(!opened.metadata().fused);
+    assert!(opened.metadata().extra.contains_key("folo.soup"));
+
+    // Optional --fuse-bn produces fused inference weights.
+    let out_fused = dir.join("soup-fused.folo");
+    let (code, lines, stderr) = run_cmd_json(folo_cmd().args([
+        "weights",
+        "soup",
+        m1.to_str().unwrap(),
+        m2.to_str().unwrap(),
+        "--output",
+        out_fused.to_str().unwrap(),
+        "--no-ema",
+        "--fuse-bn",
+        "--json",
+    ]));
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(lines[0]["fused"], json!(true));
+    assert_eq!(lines[0]["use_ema"], json!(false));
+    assert!(folo_nn::io::ModelFile::open(&out_fused).unwrap().metadata().fused);
+
+    // Usage errors: < 2 inputs, mismatched --weights count, non-positive weight.
+    let (code, lines, _) = run_cmd_json(folo_cmd().args([
+        "weights",
+        "soup",
+        m1.to_str().unwrap(),
+        "-o",
+        out.to_str().unwrap(),
+        "--json",
+    ]));
+    assert_eq!((code, lines[0]["error"]["code"].as_str()), (2, Some("usage")));
+
+    let (code, lines, _) = run_cmd_json(folo_cmd().args([
+        "weights",
+        "soup",
+        m1.to_str().unwrap(),
+        m2.to_str().unwrap(),
+        "-o",
+        out.to_str().unwrap(),
+        "--weights",
+        "1,2,3",
+        "--json",
+    ]));
+    assert_eq!((code, lines[0]["error"]["code"].as_str()), (2, Some("usage")));
+
+    let (code, lines, _) = run_cmd_json(folo_cmd().args([
+        "weights",
+        "soup",
+        m1.to_str().unwrap(),
+        m2.to_str().unwrap(),
+        "-o",
+        out.to_str().unwrap(),
+        "--weights",
+        "-1,2",
+        "--json",
+    ]));
+    assert_eq!((code, lines[0]["error"]["code"].as_str()), (2, Some("usage")));
+}

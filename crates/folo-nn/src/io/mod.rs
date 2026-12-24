@@ -9,6 +9,7 @@ mod meta;
 mod publish;
 mod replace;
 pub mod safetensors;
+mod soup;
 mod task;
 
 pub use checkpoint::{
@@ -30,6 +31,7 @@ pub use meta::{
 };
 pub use publish::{TEMP_PREFIX, publish_free, publish_new, temp_path};
 pub use replace::{RenameRetry, rename_over, rename_over_observed, rename_over_with};
+pub use soup::{SoupOptions, SoupSummary, soup_files};
 pub use task::{CustomMetadata, FileMetadata, TaskKind};
 
 use std::collections::BTreeMap;
