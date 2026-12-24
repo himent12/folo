@@ -81,7 +81,7 @@ pub struct BatchItemResult {
     pub width: u32,
     pub height: u32,
     pub model_id: String,
-    pub iou_bits: u32,
+    pub iou: super::PlayIou,
     pub target: Option<crate::local::Target>,
     pub floor: f32,
     /// Lowest returned score if the enhanced candidate limit was reached.
@@ -96,7 +96,7 @@ impl BatchItemResult {
     pub fn matches_current(
         &self,
         model_id: &str,
-        iou: f32,
+        iou: super::PlayIou,
         target: Option<crate::local::Target>,
         conf: f32,
         per_class: &BTreeMap<u32, f32>,
@@ -104,7 +104,7 @@ impl BatchItemResult {
     ) -> bool {
         self.model_id == model_id
             && self.target == target
-            && (e2e || self.iou_bits == iou.to_bits())
+            && (e2e || self.iou.matches(iou))
             && thresholds_match(&self.per_class_conf, self.floor, conf, per_class)
     }
 }
@@ -114,7 +114,7 @@ impl BatchItemResult {
 pub enum BatchItemStatus {
     Pending,
     Running,
-    Done(BatchItemResult),
+    Done(Box<BatchItemResult>),
     Failed(String),
 }
 
@@ -234,9 +234,8 @@ impl PlayBatchState {
     }
 
     /// Marks any completed item whose recorded NMS IoU differs from `iou` back to `Pending`.
-    pub fn invalidate_mismatched_iou(&mut self, iou: f32) {
-        let bits = iou.to_bits();
-        self.reset_where(|s| matches!(s, BatchItemStatus::Done(res) if res.iou_bits != bits));
+    pub fn invalidate_mismatched_iou(&mut self, iou: super::PlayIou) {
+        self.reset_where(|s| matches!(s, BatchItemStatus::Done(res) if !res.iou.matches(iou)));
     }
 
     /// Marks any completed item whose fetched confidence floor or per-class map no longer matches.
@@ -260,7 +259,7 @@ impl PlayBatchState {
         &self,
         idx: usize,
         model_id: &str,
-        iou: f32,
+        iou: super::PlayIou,
         target: Option<crate::local::Target>,
         conf: f32,
         per_class: &BTreeMap<u32, f32>,
@@ -281,7 +280,7 @@ impl PlayBatchState {
     pub fn summary(
         &self,
         model_id: Option<&str>,
-        iou: f32,
+        iou: super::PlayIou,
         target: Option<crate::local::Target>,
         conf: f32,
         per_class: &BTreeMap<u32, f32>,
@@ -318,7 +317,7 @@ impl PlayBatchState {
         idx: usize,
         filter: BatchQaFilter,
         model_id: Option<&str>,
-        iou: f32,
+        iou: super::PlayIou,
         target: Option<crate::local::Target>,
         conf: f32,
         per_class: &BTreeMap<u32, f32>,
@@ -348,7 +347,7 @@ impl PlayBatchState {
     pub fn filtered_indices(
         &self,
         model_id: Option<&str>,
-        iou: f32,
+        iou: super::PlayIou,
         target: Option<crate::local::Target>,
         conf: f32,
         per_class: &BTreeMap<u32, f32>,
@@ -378,7 +377,7 @@ impl PlayBatchState {
     pub fn qa_counts(
         &self,
         model_id: Option<&str>,
-        iou: f32,
+        iou: super::PlayIou,
         target: Option<crate::local::Target>,
         conf: f32,
         per_class: &BTreeMap<u32, f32>,
@@ -460,7 +459,7 @@ impl FoloApp {
         self.play_model.as_deref().is_some_and(|m| {
             res.matches_current(
                 m,
-                self.play_iou,
+                self.play_iou_setting(),
                 self.play_target,
                 self.play_conf,
                 &self.play_thresholds.per_class,
@@ -472,7 +471,7 @@ impl FoloApp {
     pub(super) fn play_batch_summary(&self, e2e: bool) -> BatchSummary {
         self.play_batch.summary(
             self.play_model.as_deref(),
-            self.play_iou,
+            self.play_iou_setting(),
             self.play_target,
             self.play_conf,
             &self.play_thresholds.per_class,
@@ -485,7 +484,7 @@ impl FoloApp {
         let classes = self.play_shown_model().map(|m| m.classes.as_slice()).unwrap_or(&[]);
         self.play_batch.qa_counts(
             self.play_model.as_deref(),
-            self.play_iou,
+            self.play_iou_setting(),
             self.play_target,
             self.play_conf,
             &self.play_thresholds.per_class,
@@ -512,7 +511,7 @@ impl FoloApp {
     pub(crate) fn play_batch_filtered_indices(&self) -> Vec<usize> {
         self.play_batch.filtered_indices(
             self.play_model.as_deref(),
-            self.play_iou,
+            self.play_iou_setting(),
             self.play_target,
             self.play_conf,
             &self.play_thresholds.per_class,
@@ -567,7 +566,17 @@ mod tests {
             ("m_1", 0.7, None, 0.02, &empty, false, false),
             ("m_1", 0.7, None, 0.25, &ov, false, false),
         ] {
-            assert_eq!(res.matches_current(model, iou, target, conf, pc, e2e), want);
+            assert_eq!(
+                res.matches_current(
+                    model,
+                    crate::screens::playground::PlayIou::new(iou, false),
+                    target,
+                    conf,
+                    pc,
+                    e2e
+                ),
+                want
+            );
         }
 
         let mut st = PlayBatchState {
@@ -575,7 +584,7 @@ mod tests {
                 PlayBatchItem {
                     name: "shapes / a.png".into(),
                     source: PlayBatchSource::Dataset { dataset_id: "ds".into(), image_id: "i1".into() },
-                    status: BatchItemStatus::Done(res),
+                    status: BatchItemStatus::Done(Box::new(res)),
                 },
                 PlayBatchItem {
                     name: "b.png".into(),
@@ -587,7 +596,8 @@ mod tests {
             ..Default::default()
         };
         assert!(st.is_active() && batch_tile_label("shapes / a.png") == "a.png");
-        let s = st.summary(Some("m_1"), 0.7, None, 0.25, &empty, None, false);
+        let default_iou = crate::screens::playground::PlayIou::new(0.7, false);
+        let s = st.summary(Some("m_1"), default_iou, None, 0.25, &empty, None, false);
         assert_eq!((s.total, s.done, s.running, s.total_detections), (2, 1, 1, 1));
         assert!(st.cancel() && !st.running && matches!(st.items[1].status, BatchItemStatus::Pending));
 
@@ -607,10 +617,12 @@ mod tests {
             ],
             ..Default::default()
         };
-        let filt = |q: &PlayBatchState| q.filtered_indices(Some("m_1"), 0.7, None, 0.25, &empty, None, false);
+        let filt = |q: &PlayBatchState| {
+            q.filtered_indices(Some("m_1"), default_iou, None, 0.25, &empty, None, false)
+        };
         let counts = qa.qa_counts(
             Some("m_1"),
-            0.7,
+            default_iou,
             None,
             0.25,
             &empty,

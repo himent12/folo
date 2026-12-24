@@ -525,6 +525,7 @@ function toEvalSnapshot(
       recall: c.recall,
     })),
     ...(datasetRevision !== undefined ? { datasetRevision } : {}),
+    ...(report.effective !== undefined ? { effective: report.effective } : {}),
     presetOrResolutionNote,
   };
 }
@@ -556,6 +557,8 @@ export async function evaluateBeforeAfterModels(
   const iou = opts.iou ?? 0.7;
   const note = opts.presetOrResolutionNote ?? `Pinned matched eval (imgsz=${imgsz}, conf=${conf}, iou=${iou})`;
 
+  // Pass explicit `iou` without `preset` so preset-aware servers keep legacy raw execution
+  // semantics identically across published COCO baselines and custom fine-tuned checkpoints.
   const beforeReport = await api.valModel({ model_id: beforeModel.id, dataset_id: dataset.id, split, imgsz, conf, iou }, opts.signal);
   const afterReport = await api.valModel({ model_id: afterModel.id, dataset_id: dataset.id, split, imgsz, conf, iou }, opts.signal);
 

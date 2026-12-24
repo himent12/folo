@@ -624,6 +624,11 @@ checkpoint-aware resolver (`resolve_inference`):
   unrounded median/p90/p95/min/max and stage timings, recommends the highest-quality distinct preset whose median meets
   `budget_ms` (or the fastest measured distinct tier with `meets_budget = false` when no tier meets budget), and honors
   explicit `override_preset` while preserving the underlying `recommended` preset.
+  Studio and Desktop limit Auto-profile to Standard single-pass inference on Model A. Switching to SAHI
+  or TTA clears the report because the additional views change the latency. Editing the budget or
+  starting a new measurement also clears the previous recommendation.
+  Desktop uses `profile_predictor_while` to check for cancellation before each warmup and timed pass.
+  Cancelling restores the predictor and discards partial measurements.
 
 ## ONNX export
 - `folo_vision::export::onnx`: `FoloModel::to_onnx` and `FoloV2Model::to_onnx` (`export_v2`, `v2.rs`) turn a fused v1

@@ -223,7 +223,7 @@ describe('Playground: Compare A/B, Export & Inference Options (SAHI / TTA)', () 
     await until(() => sK1.target.querySelector('section[aria-labelledby="pg-timing"]')?.textContent?.includes('SAHI 640px'), 'SAHI settled'); sK1.view.unmount();
     const sK2 = mountPlaygroundView(pg, { api: apiK, mode: 'live', features: ['run_cli', 'predict_options'] });
     await until(() => sK2.target.querySelector('#pg-panel tbody tr'), 'restored SAHI detections');
-    expect([sK2.target.querySelector('[data-inference-options] .inf-badge')?.textContent, seenK.length]).toEqual(['SAHI 640px', 2]);
+    expect([sK2.target.querySelector('[data-inference-options] .inf-badge')?.textContent, seenK.length]).toEqual(['Fast · SAHI 640px', 2]);
     btn(await openInfPanel(sK2.target), /^Standard$/).click(); await until(() => seenK.length === 3, 'standard re-run');
     expect([seenK[2]?.tile, seenK[2]?.tta]).toEqual([undefined, undefined]); await until(() => session.get()?.pred !== null, 'standard saved');
     const cur = session.get()!; sK2.view.unmount();
@@ -353,11 +353,11 @@ describe('Per-class confidence thresholds, candidate floors, ByteTrack threshold
     const engine = wasm.makeEngine(), predSig = signal<Prediction | null>(null), confSig = signal(0.25), pccSig = signal<PerClassConfMap>({ 0: 0.8 });
     const dLow = createRoot((d) => (useSinglePredict(makeSinglePredictInput({ engine, pred: predSig, conf: confSig, perClassConf: pccSig })), d));
     flushSync(); await vi.waitFor(() => expect(predSig.peek()).not.toBeNull());
-    expect([wasm.detectOpts, predSig.peek()!.boxes.map((b) => b.score)]).toEqual([[{ conf: 0.01, iou: 1, maxDet: 1000 }], [0.9, 0.5]]);
+    expect([wasm.detectOpts, predSig.peek()!.boxes.map((b) => b.score)]).toEqual([[{ iou: 1, conf: 0.01, maxDet: 1000 }], [0.9, 0.5]]);
     const visible = () => filterDetections(predSig.peek()!.boxes, { conf: confSig.peek(), iou: 0.7, maxDet: 300, perClassConf: pccSig.peek() }).map((b) => b.score);
     expect(visible()).toEqual([0.9]); pccSig.set({}); flushSync(); expect([visible(), wasm.detectOpts.length]).toEqual([[0.9, 0.5], 1]); dLow();
     const mixed = await askWithFloors({ engine, model: 'm1', source: makeFileSource('b.png', { width: 10, height: 10 }), on: 'cpu', file: null, conf: 0.25, perClassConf: { 0: 0.8, 1: 0.005 }, signal: new AbortController().signal });
-    expect([wasm.detectOpts[1], mixed.boxes.map((b) => [b.class, b.score])]).toEqual([{ conf: 0.01, iou: 1, maxDet: 1000, perClassConf: { 1: 0.005 }, confInclusive: true }, [[0, 0.9], [0, 0.5], [1, 0.005]]]);
+    expect([wasm.detectOpts[1], mixed.boxes.map((b) => [b.class, b.score])]).toEqual([{ iou: 1, conf: 0.01, maxDet: 1000, perClassConf: { 1: 0.005 }, confInclusive: true }, [[0, 0.9], [0, 0.5], [1, 0.005]]]);
 
     const wasmT = makeFakeWasm({ withTracker: true, trackerMode: 'passthrough' });
     const predT = signal<Prediction | null>(null), frameSeq = signal(1), confT = signal(0.25), maxDetT = signal(300), pccT = signal<PerClassConfMap>({ 0: 0.7 });

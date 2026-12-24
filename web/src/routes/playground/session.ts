@@ -2,19 +2,19 @@
 import { effect, onCleanup, signal, untrack, type Signal } from 'fw';
 import { ApiError } from '$lib/api/client';
 import { hub } from '$lib/api/index';
-import type { Dataset, DatasetImage as Img, Prediction, Split } from '$lib/api/types';
-import { inferenceMetaKey, type InferenceConfig } from '$lib/inference/browser';
+import type { Dataset, DatasetImage as Img, InferencePreset, Prediction, Split } from '$lib/api/types';
+import { DEFAULT_INFERENCE_PRESET, inferenceMetaKey, type InferenceConfig } from '$lib/inference/browser';
 import { router } from '$lib/router';
 import { toast } from '$lib/ui/toast';
 import { formatConfThreshold, isFiniteUnit, normalizePerClassConf, parseClassId, roundConf, sortedClassIds, type PerClassConfMap } from './perClassConf';
 import { takePlaygroundImage } from './openImage';
-import { DEFAULTS, type Source } from './predict';
+import { DEFAULTS, predPresetKey, type Source } from './predict';
 import type { CompareViewMode } from './useCompare';
 
 type KeptSource = { kind: 'file'; file: Blob; name: string; width: number; height: number } | { kind: 'dataset'; ds: Dataset; img: Img; at?: number };
 export interface Session {
   source: KeptSource | null; pred: Prediction | null; runOn: string; inference?: InferenceConfig;
-  conf: number; iou: number; maxDet: number; perClassConf?: PerClassConfMap; perClassModelId?: string | null; perClassClasses?: string[];
+  conf: number; iou: number; iouOverridden?: boolean; maxDet: number; perClassConf?: PerClassConfMap; perClassModelId?: string | null; perClassClasses?: string[];
   labels: boolean; scores: boolean; truth: boolean; hidden: number[];
 }
 interface ThresholdHandoff { modelId: string; modelName?: string; globalConf: number; perClassConf: PerClassConfMap; classes: string[] }
@@ -82,6 +82,11 @@ export function fromUrl(q: URLSearchParams): FromUrl {
   };
 }
 
+export function presetFromUrl(q: URLSearchParams): InferencePreset | null {
+  const raw = q.get('preset')?.trim().toLowerCase();
+  return raw === 'fast' || raw === 'balanced' || raw === 'accurate' ? raw : null;
+}
+
 const compareFromUrl = (q: URLSearchParams) => {
   const rawView = q.get('view');
   return { compare: q.get('compare') === '1' || q.get('compare') === 'true', modelB: q.get('modelB') || null, view: rawView === 'split' || rawView === 'side-by-side' ? (rawView as CompareViewMode) : null };
@@ -89,17 +94,18 @@ const compareFromUrl = (q: URLSearchParams) => {
 
 export function playgroundPath(s: {
   model: string | null; source: Source | null; imageRef?: ImageRef | null;
-  conf: number; iou: number; maxDet: number; perClassConf?: Readonly<Record<number, number>> | null;
+  conf: number; iou: number; iouOverridden?: boolean; maxDet: number; preset?: InferencePreset | null; perClassConf?: Readonly<Record<number, number>> | null;
   explicitConf?: boolean; explicitPerClass?: boolean; compare?: boolean; modelB?: string | null; view?: CompareViewMode;
 }): string {
   const q = new URLSearchParams();
   if (s.model) q.set('model', s.model);
+  if (s.preset && s.preset !== DEFAULT_INFERENCE_PRESET) q.set('preset', s.preset);
   if (s.compare) { q.set('compare', '1'); if (s.modelB) q.set('modelB', s.modelB); if (s.view && s.view !== 'side-by-side') q.set('view', s.view); }
   const ref = s.imageRef ?? (s.source?.kind === 'dataset' ? { dataset: s.source.ds.id, image: s.source.img.id, split: s.source.img.split, at: s.source.at ?? null } : null);
   if (ref) { q.set('dataset', ref.dataset); q.set('image', ref.image); q.set('split', ref.split); if (ref.at !== null) q.set('at', String(ref.at)); }
   const normPcc = normalizePerClassConf(s.perClassConf), pccCount = Object.keys(normPcc).length, pcc = serializePerClassParam(normPcc);
   if (s.conf !== DEFAULTS.conf || s.explicitConf || pccCount > 0) q.set('conf', String(s.conf));
-  if (s.iou !== DEFAULTS.iou) q.set('iou', String(s.iou));
+  if (s.iouOverridden) q.set('iou', String(s.iou));
   if (s.maxDet !== DEFAULTS.maxDet) q.set('max', String(s.maxDet));
   if (pcc !== null) q.set('pcc', pcc);
   else if (s.explicitPerClass && pccCount === 0) q.set('pcc', '');
@@ -124,8 +130,8 @@ async function findImage(ref: ImageRef, sig?: AbortSignal): Promise<{ ds: Datase
 
 export interface Kept {
   source: Signal<Source | null>; pred: Signal<Prediction | null>; predMatchesSource?: () => boolean; runOn: Signal<string>;
-  inference?: { config: () => InferenceConfig; restore: (cfg: InferenceConfig) => void };
-  conf: Signal<number>; iou: Signal<number>; maxDet: Signal<number>; perClassConf?: Signal<PerClassConfMap>;
+  inference?: { config: () => InferenceConfig; restore: (cfg: InferenceConfig) => void; preset?: Signal<InferencePreset> };
+  conf: Signal<number>; iou: Signal<number>; iouOverridden?: Signal<boolean>; maxDet: Signal<number>; perClassConf?: Signal<PerClassConfMap>;
   classes?: () => string[]; onRestorePerClassOrigin?: (origin: { modelId: string | null; classes: string[] }) => void;
   labels: Signal<boolean>; scores: Signal<boolean>; truth: Signal<boolean>; hidden: Signal<Set<number>>;
   compare?: Signal<boolean>; modelB?: () => string | null; pickModelB?: (id: string) => void; compareView?: Signal<CompareViewMode>;
@@ -137,8 +143,8 @@ export interface Kept {
 const sourceKey = (s: Source) => (s.kind === 'file' ? `file:${s.name}:${s.file.size}` : `ds:${s.ds.id}:${s.img.id}`);
 
 /** Restores and persists Playground session/URL state; returns a one-shot `restored(...)` reuse check. */
-export function keepSession(k: Kept): (model: string, s: Source, runOn: string, infKey?: string) => boolean {
-  const saved = session.get(), url = fromUrl(router.route.query), urlPcc = perClassFromUrl(router.route.query);
+export function keepSession(k: Kept): (model: string, s: Source, runOn: string, infKey?: string, presetKey?: string) => boolean {
+  const saved = session.get(), url = fromUrl(router.route.query), urlPcc = perClassFromUrl(router.route.query), urlPreset = presetFromUrl(router.route.query);
   const handoff = consumeThresholdHandoff(url.model);
   let perClassOrigin: { modelId: string | null; classes: string[] } | null = null;
   let keepExplicitConf = false, keepExplicitEmptyPcc = false;
@@ -174,6 +180,7 @@ export function keepSession(k: Kept): (model: string, s: Source, runOn: string, 
 
   applyCompare(router.route.query, false);
   if (saved) { k.labels.set(saved.labels); k.scores.set(saved.scores); k.truth.set(saved.truth); k.runOn.set(saved.runOn); if (saved.inference) k.inference?.restore(saved.inference); }
+  if (urlPreset) k.inference?.preset?.set(urlPreset);
 
   keepExplicitConf = handoff !== null || url.conf === DEFAULTS.conf;
   keepExplicitEmptyPcc = (handoff !== null && !Object.keys(handoff.perClassConf).length) || (urlPcc !== null && !Object.keys(urlPcc).length);
@@ -181,7 +188,9 @@ export function keepSession(k: Kept): (model: string, s: Source, runOn: string, 
   else if (urlPcc !== null && k.perClassConf) setPcc(urlPcc, url.model ? { modelId: url.model, classes: [] } : null);
   else if (saved?.perClassConf && k.perClassConf) setPcc(saved.perClassConf, { modelId: saved.perClassModelId ?? saved.pred?.model_id ?? null, classes: [...(saved.perClassClasses ?? [])] }, true);
   k.conf.set(handoff?.globalConf ?? url.conf ?? saved?.conf ?? DEFAULTS.conf);
-  k.iou.set(url.iou ?? saved?.iou ?? DEFAULTS.iou);
+  const restoreIou = !urlPreset && saved?.iouOverridden;
+  k.iou.set(url.iou ?? (restoreIou ? saved.iou : DEFAULTS.iou));
+  k.iouOverridden?.set(url.iou !== null || !!restoreIou);
   k.maxDet.set(url.maxDet ?? saved?.maxDet ?? DEFAULTS.maxDet);
 
   const linking = signal<{ ref: ImageRef; live: () => boolean } | null>(null);
@@ -216,7 +225,7 @@ export function keepSession(k: Kept): (model: string, s: Source, runOn: string, 
   else if (keptSrc && (!url.image || (keptSrc.kind === 'dataset' && keptSrc.ds.id === url.image.dataset && keptSrc.img.id === url.image.image))) {
     const s = restore(keptSrc);
     k.setSource(s);
-    if (saved?.pred) { k.pred.set(saved.pred); k.hidden.set(new Set(saved.hidden)); reuse = `${saved.pred.model_id}|${sourceKey(s)}|${saved.runOn}|${inferenceMetaKey(saved.pred.inference)}`; }
+    if (saved?.pred) { k.pred.set(saved.pred); k.hidden.set(new Set(saved.hidden)); reuse = `${saved.pred.model_id}|${sourceKey(s)}|${saved.runOn}|${inferenceMetaKey(saved.pred.inference)}|${predPresetKey(saved.pred)}`; }
   } else if (url.image) follow(url.image);
 
   function apply(u: FromUrl, q: URLSearchParams, skipModel = false) {
@@ -229,7 +238,9 @@ export function keepSession(k: Kept): (model: string, s: Source, runOn: string, 
       if (k.perClassConf) setPcc(extPcc ?? {}, u.model ? { modelId: u.model, classes: [] } : null, extPcc === null || !!u.model);
       k.conf.set(u.conf ?? DEFAULTS.conf);
     }
-    k.iou.set(u.iou ?? DEFAULTS.iou); k.maxDet.set(u.maxDet ?? DEFAULTS.maxDet);
+    const extPreset = presetFromUrl(q);
+    if (k.inference?.preset) k.inference.preset.set(extPreset ?? DEFAULT_INFERENCE_PRESET);
+    k.iou.set(u.iou ?? DEFAULTS.iou); k.iouOverridden?.set(u.iou !== null); k.maxDet.set(u.maxDet ?? DEFAULTS.maxDet);
     const ref = u.image;
     if (!ref) return cancelLink();
     const s = k.source.peek(), l = linking.peek();
@@ -247,7 +258,7 @@ export function keepSession(k: Kept): (model: string, s: Source, runOn: string, 
     const read = <T,>(s: Signal<T>) => (peek ? s.peek() : s.get()), cmpOn = k.compare ? read(k.compare) : false;
     return playgroundPath({
       model: modelOverride !== undefined ? modelOverride : k.model(), source: read(k.source), imageRef: activeImageRef(peek),
-      conf: read(k.conf), iou: read(k.iou), maxDet: read(k.maxDet), perClassConf: k.perClassConf ? read(k.perClassConf) : undefined,
+      conf: read(k.conf), iou: read(k.iou), iouOverridden: k.iouOverridden && read(k.iouOverridden), maxDet: read(k.maxDet), preset: k.inference?.preset ? read(k.inference.preset) : undefined, perClassConf: k.perClassConf ? read(k.perClassConf) : undefined,
       explicitConf: keepExplicitConf, explicitPerClass: keepExplicitEmptyPcc, compare: cmpOn,
       modelB: cmpOn && k.modelB ? (peek ? untrack(() => k.modelB!()) : k.modelB()) : null,
       view: cmpOn && k.compareView ? read(k.compareView) : undefined,
@@ -276,7 +287,7 @@ export function keepSession(k: Kept): (model: string, s: Source, runOn: string, 
     })() : {};
     session.set({
       source: keep(k.source.get()), pred: (k.predMatchesSource ? k.predMatchesSource() : true) ? k.pred.get() : null,
-      runOn: k.runOn.get(), inference: k.inference?.config(), conf: k.conf.get(), iou: k.iou.get(), maxDet: k.maxDet.get(), ...pccFields,
+      runOn: k.runOn.get(), inference: k.inference?.config(), conf: k.conf.get(), iou: k.iou.get(), iouOverridden: k.iouOverridden?.get(), maxDet: k.maxDet.get(), ...pccFields,
       labels: k.labels.get(), scores: k.scores.get(), truth: k.truth.get(), hidden: [...k.hidden.get()],
     });
   });
@@ -288,5 +299,5 @@ export function keepSession(k: Kept): (model: string, s: Source, runOn: string, 
     return () => clearTimeout(timer);
   });
 
-  return (model, s, runOn, infKey = 'standard') => { const r = reuse; reuse = null; return r !== null && r === `${model}|${sourceKey(s)}|${runOn}|${infKey}`; };
+  return (model, s, runOn, infKey = 'standard', pKey = DEFAULT_INFERENCE_PRESET) => { const r = reuse; reuse = null; return r !== null && r === `${model}|${sourceKey(s)}|${runOn}|${infKey}|${pKey}`; };
 }

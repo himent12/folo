@@ -4,13 +4,14 @@ import { ApiError } from '$lib/api/client';
 import type { PredictBox, Prediction } from '$lib/api/types';
 import type { ViewBox } from '$lib/detect/DetectionView';
 import { effectiveMinConf, filterDetections, thresholdForClass } from '$lib/detect/nms';
+import { inferenceMetaKey } from '$lib/inference/browser';
 import type { BrowserEngine, FoloTrackedBox, FoloTrackOptions, Tracker } from '$lib/inference/browser';
 import type { CsvCell } from '$lib/tableExport';
 import { toast } from '$lib/ui/toast';
 import { exportTracksCsv as downloadTracksCsv, exportTracksJson as downloadTracksJson } from './export';
 import type { MediaMode } from './media';
 import { perClassConfKey, type PerClassConfMap } from './perClassConf';
-import { score } from './predict';
+import { filterIouFor, predPresetKey, score } from './predict';
 
 interface TrackTrailPoint { x: number; y: number }
 export interface TrackTrail { track_id: number; class: number; points: TrackTrailPoint[] }
@@ -200,13 +201,15 @@ export function useTracking(input: UseTrackingInput) {
     untrack(() => {
       if (!tracker || p === lastProcessedPred) return;
       const cur = trackedFrame.peek();
-      if (fk !== null && fk === lastProcessedFrameKey && cur?.frameKey === fk && cur.threshKey === trackerThreshKey && cur.pred.model_id === p.model_id && (cur.pred.backend ?? 'server') === (p.backend ?? 'server')) {
+      if (fk !== null && fk === lastProcessedFrameKey && cur?.frameKey === fk && cur.threshKey === trackerThreshKey && cur.pred.model_id === p.model_id
+        && predPresetKey(cur.pred) === predPresetKey(p) && inferenceMetaKey(cur.pred.inference) === inferenceMetaKey(p.inference)
+        && (cur.pred.backend ?? 'server') === (p.backend ?? 'server')) {
         lastProcessedPred = p; return trackedFrame.set({ pred: p, frameKey: fk, threshKey: cur.threshKey, boxes: cur.boxes });
       }
       lastProcessedPred = p; lastProcessedFrameKey = fk;
       const c = input.conf(), pcc = input.perClassConf?.(), eff = effectiveMinConf(c, pcc), cls = input.classes();
       const eligible = p.boxes.filter((b) => { const t = thresholdForClass(b.class, c, pcc); return b.score >= t || (b.score >= Math.min(0.1, t) && b.score < eff && activeTrackedClasses.has(b.class)); });
-      const tracked = tracker.update(filterDetections(eligible, { conf: Math.min(0.1, eff), iou: input.o2o() ? 1 : input.iou(), maxDet: input.maxDet() }));
+      const tracked = tracker.update(filterDetections(eligible, { conf: Math.min(0.1, eff), iou: filterIouFor(p, input.iou(), input.o2o()), maxDet: input.maxDet() }));
       for (const t of tracked) activeTrackedClasses.add(t.class);
       const boxes: PredictBox[] = tracked.map((t) => ({ class: t.class, name: cls[t.class] ?? t.name, score: t.score, x1: t.x1, y1: t.y1, x2: t.x2, y2: t.y2, track_id: t.track_id }));
       const meta = input.frameMeta?.(); fallbackFrame++;

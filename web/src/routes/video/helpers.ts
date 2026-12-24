@@ -1,10 +1,13 @@
 // Pure formatting, capability, badge mapping, and synthetic demo fixture helpers for Video Active Learning.
 import type { LabelImage, LabelImagesAdded, LabelJob, Split, SystemInfo } from '$lib/api/types';
 import { createLoopedStressSource, createSyntheticVideoSource, type SyntheticVideoSource } from '$lib/video/fixtures';
+import { describeEffectiveMismatch, effectiveSettingsMatch } from '$lib/video/effective';
 import type { BeforeAfterVerdict, EvalSplitRole } from '$lib/video/ranking';
 import type { ClipRole } from '$lib/video/sampling';
 import type { ScanPhase, SelectedVideoFrame, VideoFrameSource } from '$lib/video/scanner';
 import type { SelectionReason } from '$lib/video/signals';
+
+export { describeEffectiveMismatch, effectiveSettingsMatch };
 
 export const VIDEO_PROVENANCE_FEATURE = 'label_provenance';
 export const VIDEO_SPLITS_FEATURE = 'label_video_splits';

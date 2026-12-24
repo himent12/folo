@@ -161,7 +161,7 @@ interface ImagePanelProps {
   pred: Prediction | null; cut?: boolean; kept: Det[]; trails?: readonly ViewTrail[]; truthBoxes: Img['boxes']; truthOnly?: Set<number> | null;
   classes: string[]; labels: boolean; scores: boolean; only: Set<number> | null; activeIdx: number | null; selectedIdx: number | null;
   hover?: Det | null; pickFromImage: (i: number) => void; predicting: boolean; unsyncedPreview?: 'ready' | 'loading' | 'error' | null;
-  engine: BrowserEngine; sheetShown: boolean; tablet: boolean; o2o?: boolean; rail: boolean; conf?: number; iou?: number;
+  engine: BrowserEngine; sheetShown: boolean; tablet: boolean; o2o?: boolean; rail: boolean; conf?: number; iou?: number; onIouEdit?: () => void;
   result: { boxes: Det[]; ms: number } | null; rows: { b: Det; i: number }[]; hidden: Set<number>; maxDet: number; weightsMissing: boolean;
   moreBtn?: HTMLElement | undefined; closeSheet: () => void; moreOpen?: boolean; sheetTitle: string; sheetEl?: HTMLElement | undefined;
   resetButton: () => JSX.Element; moreBody: () => JSX.Element; compareStage?: (() => JSX.Element) | null;
@@ -335,7 +335,7 @@ export default function ImagePanel(props: ImagePanelProps) {
             <Slider inline label="Confidence" bind:value={conf} min={0} max={1} step={0.01} format={formatConfThreshold} />
             {props.tablet && !props.o2o ? (
               <div class="qiou" title="Non-max suppression: a lower-scoring box of the same class is dropped when it overlaps a kept one by more than this.">
-                <Slider inline label="Overlap (IoU)" bind:value={iou} min={0.05} max={0.95} step={0.05} />
+                <Slider id="pg-iou-quick" inline label="Overlap (IoU)" bind:value={iou} oninput={props.onIouEdit} min={0.05} max={0.95} step={0.05} />
               </div>
             ) : null}
           </div>

@@ -265,9 +265,7 @@ impl FoloApp {
                         AccessibleRole::Slider { value: value.clamp(min, max), min, max, step },
                     )
                     .on_accessible_value(cx.listener(move |this, v, _, cx| {
-                        if let AccessibleValue::Range(x) = v {
-                            this.adjust_slider(key, (*x - min) / span, cx);
-                        }
+                        this.set_accessible_slider(key, v, cx);
                     }))
                 })
             })
@@ -302,7 +300,9 @@ impl FoloApp {
                     "end" => 1.0,
                     _ => return,
                 };
-                this.adjust_slider(key, next, cx);
+                if key != "play-iou" || next.clamp(0., 1.) != f {
+                    this.adjust_slider(key, next, cx);
+                }
                 cx.stop_propagation();
             }))
             .child(
@@ -361,10 +361,22 @@ impl FoloApp {
             )
     }
 
+    /// Accessibility sets an absolute value, even when the thumb already shows that value.
+    pub(crate) fn set_accessible_slider(
+        &mut self,
+        key: &str,
+        value: &AccessibleValue,
+        cx: &mut Context<Self>,
+    ) {
+        let range = self.slider_ranges.borrow().get(key).copied();
+        if let (AccessibleValue::Range(x), Some((min, max))) = (value, range) {
+            self.adjust_slider(key, (*x - min) / (max - min), cx);
+        }
+    }
+
     fn adjust_slider(&mut self, key: &str, fraction: f32, cx: &mut Context<Self>) {
-        let prev_iou = self.play_iou;
         self.set_slider(key, fraction.clamp(0., 1.), cx);
-        if key == "play-iou" && (self.play_iou - prev_iou).abs() > f32::EPSILON {
+        if key == "play-iou" {
             self.on_play_iou_changed(cx);
         }
     }

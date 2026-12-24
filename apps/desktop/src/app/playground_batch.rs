@@ -400,7 +400,7 @@ impl FoloApp {
         self.play_batch.fresh_result(
             idx,
             model_id,
-            self.play_iou,
+            self.play_iou_setting(),
             self.play_target,
             self.play_conf,
             &self.play_thresholds.per_class,
@@ -516,18 +516,18 @@ impl FoloApp {
         let Some(item) = self.play_batch.items.get_mut(idx) else { return };
         match (r, meta) {
             (Ok(pred), Some(meta)) => {
-                item.status = BatchItemStatus::Done(BatchItemResult {
+                item.status = BatchItemStatus::Done(Box::new(BatchItemResult {
                     pred: pred.clone(),
                     width,
                     height,
                     model_id: meta.model_id.clone(),
-                    iou_bits: meta.iou_bits,
+                    iou: meta.iou,
                     target: meta.target,
                     floor: meta.floor,
                     candidate_cutoff: meta.candidate_cutoff,
                     per_class_conf: meta.per_class_conf.clone(),
                     content_hash,
-                });
+                }));
             }
             (Err(e), _) => item.status = BatchItemStatus::Failed(e.message.clone()),
             _ => {}
@@ -585,8 +585,8 @@ impl FoloApp {
             PredictInput::Dataset { dataset_id: String::new(), image_id: String::new() },
             &per_class,
         );
-        let (iou_bits, target, local_gen, ticket) = (
-            self.play_iou.to_bits(),
+        let (iou, target, local_gen, ticket) = (
+            self.play_iou_setting(),
             self.play_target,
             crate::local::generation(),
             crate::local::Ticket::take(&self.play_batch.line),
@@ -601,12 +601,12 @@ impl FoloApp {
                 normalize_box_names(&mut pred);
                 let (width, height) = dims.unwrap_or((pred.image.width, pred.image.height));
                 Ok(BatchItemResult {
+                    iou: iou.resolved(&pred),
                     pred,
                     candidate_cutoff,
                     width,
                     height,
                     model_id: req.model_id,
-                    iou_bits,
                     target,
                     floor,
                     per_class_conf: per_class,
@@ -647,7 +647,7 @@ impl FoloApp {
                     let meta = batch_item_meta(self.play_image_gen, &res);
                     self.apply_pred_a_ready(res.pred.clone(), meta);
                 }
-                self.play_batch.items[idx].status = BatchItemStatus::Done(res);
+                self.play_batch.items[idx].status = BatchItemStatus::Done(Box::new(res));
                 self.reconcile_play_batch_active(cx);
             }
             Err(e) => self.play_batch.items[idx].status = BatchItemStatus::Failed(e.message),
@@ -659,7 +659,7 @@ impl FoloApp {
             self.play_batch.running = false;
             let s = self.play_batch.summary(
                 Some(model_id),
-                self.play_iou,
+                self.play_iou_setting(),
                 self.play_target,
                 self.play_conf,
                 &self.play_thresholds.per_class,

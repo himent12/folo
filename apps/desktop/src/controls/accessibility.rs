@@ -89,6 +89,7 @@ pub(super) fn choice(
         "nr-device" => "Device",
         "model-cmp-ap" => "Average precision",
         "play-mode" => "Playground mode",
+        "play-preset" => "Inference preset",
         "play-method" => "Inference method",
         "play-tile-size" => "Tile size in pixels",
         "play-overlap" => "Tile overlap",

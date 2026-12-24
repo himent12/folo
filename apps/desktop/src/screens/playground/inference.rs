@@ -21,8 +21,8 @@ use crate::ui::*;
 pub(crate) const CANDIDATES: u32 = 30_000;
 const DISPLAY_LIMIT: usize = 300;
 
-/// Apply the visible IoU threshold after merging tiles or views. Suppressing overlaps
-/// inside each pass instead changes the boxes involved in coordinate averaging.
+/// Apply class thresholds and the display cap after merging tiles or views.
+/// Only legacy servers need client-side overlap suppression.
 pub(crate) struct EnhancedFilter {
     iou: f32,
     global: f32,
@@ -90,6 +90,7 @@ enum Mode {
 /// Remember each mode's tuning when switching back to it. Only active settings go on the wire.
 #[derive(Clone, Copy)]
 pub(crate) struct PlayInference {
+    pub(crate) preset: crate::api::InferencePreset,
     pub(super) expanded: bool,
     resume_on_health: bool,
     mode: Mode,
@@ -103,6 +104,7 @@ pub(crate) struct PlayInference {
 impl Default for PlayInference {
     fn default() -> Self {
         Self {
+            preset: crate::api::InferencePreset::Balanced,
             expanded: false,
             resume_on_health: false,
             mode: Mode::Standard,
@@ -133,7 +135,7 @@ impl Enhancement {
         }
     }
 
-    fn options(self, iou: f32, limit: usize) -> PredictOptions {
+    fn options(self, iou: Option<f32>, limit: usize) -> PredictOptions {
         match self {
             Self::Sahi { tile_size, overlap, full_image } => PredictOptions::with_tile(TileConfig {
                 overlap_x: overlap,
@@ -145,7 +147,7 @@ impl Enhancement {
             Self::Tta { hflip, scales } => PredictOptions::with_tta(TtaConfig {
                 hflip,
                 scales: scales.to_vec(),
-                merge_iou: Some(if iou >= 0.99 { 0.7 } else { iou }),
+                merge_iou: iou,
                 max_det: Some(limit),
                 ..Default::default()
             }),
@@ -168,7 +170,7 @@ impl PlayInference {
         }
     }
 
-    pub(crate) fn options(&self, iou: f32, limit: u32) -> PredictOptions {
+    pub(crate) fn options(&self, iou: Option<f32>, limit: u32) -> PredictOptions {
         self.active().map(|mode| mode.options(iou, limit as usize)).unwrap_or_default()
     }
 
@@ -225,6 +227,7 @@ impl FoloApp {
             self.refresh_play_inference(cx);
             return;
         }
+        let mut changed = self.reconcile_play_preset();
         if self.play_inference.active().is_some()
             && (self.simulated_predictions()
                 || (self.play_target.is_none()
@@ -232,6 +235,9 @@ impl FoloApp {
                     && !self.store.supports_predict_options()))
         {
             self.play_inference.standard();
+            changed = true;
+        }
+        if changed {
             self.refresh_play_inference(cx);
         } else if self.play_inference.resume_on_health && self.store.health.ready().is_some() {
             self.play_inference.resume_on_health = false;
@@ -246,6 +252,7 @@ impl FoloApp {
             self.play_inference.standard();
         }
         if self.play_inference.active() != before {
+            self.play_profile.clear();
             self.refresh_play_inference(cx);
         }
         cx.notify();
@@ -397,25 +404,94 @@ mod tests {
     #[test]
     fn presets_match_studio_and_send_one_method_at_a_time() {
         let mut state = PlayInference::default();
-        assert_eq!(state.options(0.6, 200), PredictOptions::default());
+        assert_eq!(state.options(Some(0.6), 200), PredictOptions::default());
         state.mode = Mode::Sahi;
-        let options = state.options(0.6, 200);
+        let options = state.options(Some(0.6), 200);
         assert!(options.tta.is_none());
         let tile = options.tile.unwrap();
         assert_eq!((tile.tile_width, tile.tile_height, tile.max_det), (640, 640, 200));
         assert_eq!((tile.overlap_x, tile.overlap_y, tile.full_image), (0.2, 0.2, true));
         state.mode = Mode::Tta;
-        let options = state.options(0.6, 200);
+        let options = state.options(Some(0.6), 200);
         assert!(options.tile.is_none());
         let tta = options.tta.unwrap();
         assert_eq!((tta.hflip, tta.merge_iou, tta.max_det), (true, Some(0.6), Some(200)));
         assert_eq!(tta.scales, SCALES);
         state.multi = false;
         state.flip = false;
-        let single = state.options(1., 300).tta.unwrap();
-        assert_eq!((single.scales, single.hflip, single.merge_iou), (vec![1.], false, Some(0.7)));
+        let single = state.options(None, 300).tta.unwrap();
+        assert_eq!((single.scales, single.hflip, single.merge_iou), (vec![1.], false, None));
         let summary = serde_json::to_value(state.active()).unwrap();
         assert_eq!(summary, serde_json::json!({"mode": "tta", "scales": [1.], "hflip": false}));
+    }
+
+    #[test]
+    fn enhanced_modes_clear_standard_reports_and_block_profiling() {
+        use crate::api::http::HttpBackend;
+        use crate::store::Load;
+        use std::sync::Arc;
+
+        let mut h = AppHarness::on(Route::Playground);
+        h.act_settle(|app, cx| {
+            app.pick_play_model("m_31aa".into(), cx);
+            app.run_play_profile(cx);
+        });
+        h.upd_cx(|app, cx| {
+            let report = app.play_profile.report.ready().unwrap().clone();
+            let original = app.store.api.clone();
+            app.store.api = Arc::new(HttpBackend::new("http://127.0.0.1:1"));
+            let mut health = app.store.health.ready().unwrap().clone();
+            health.mock = false;
+            app.store.health = Load::Ready(health);
+            app.play_target = Some(crate::local::Target::Cpu);
+            for mode in [Mode::Sahi, Mode::Tta] {
+                app.play_profile.report = Load::Ready(report.clone());
+                app.change_inference(|state| state.mode = mode, cx);
+                assert!(matches!(app.play_profile.report, Load::Idle));
+                assert!(app.play_profile_unavailable().unwrap().contains("Standard"));
+                app.run_play_profile(cx);
+                assert!(matches!(app.play_profile.report, Load::Idle));
+                app.change_inference(|state| state.mode = Mode::Standard, cx);
+                assert!(app.play_profile_unavailable().is_none());
+                assert!(matches!(app.play_profile.report, Load::Idle));
+            }
+            app.store.api = original;
+        });
+    }
+
+    #[test]
+    fn enhanced_presets_use_engine_iou_without_a_second_suppression_pass() {
+        use crate::api::{InferencePreset, PredictInput};
+        use crate::app::test_helpers::mk_scored;
+        let mut h = AppHarness::open();
+        h.settle();
+        h.upd_cx(|app, cx| {
+            app.play_target = Some(crate::local::Target::Cpu);
+            for mode in [Mode::Sahi, Mode::Tta] {
+                app.play_inference.mode = mode;
+                app.play_inference.preset = InferencePreset::Accurate;
+                for manual in [true, false] {
+                    if manual {
+                        app.play_iou = 0.55;
+                        app.on_play_iou_changed(cx);
+                    } else {
+                        app.reset_play_iou_override(cx);
+                    }
+                    let input = PredictInput::Dataset { dataset_id: "ds".into(), image_id: "img".into() };
+                    let (req, _, filter) =
+                        app.build_predict_request("m_31aa".into(), input, &BTreeMap::new());
+                    assert_eq!(req.preset, Some(InferencePreset::Accurate));
+                    assert_eq!(req.iou_override, manual);
+                    assert_eq!(req.iou, if manual { 0.55 } else { 0.70 });
+                    if let Some(tta) = req.options.tta {
+                        assert_eq!(tta.merge_iou, manual.then_some(0.55));
+                    }
+                    let mut boxes = vec![mk_scored(0, "box", 0.9, 2., 2., 18., 18.); 2];
+                    filter.unwrap().apply(&mut boxes);
+                    assert_eq!(boxes.len(), 2);
+                }
+            }
+        });
     }
 
     #[test]

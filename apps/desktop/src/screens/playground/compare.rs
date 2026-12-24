@@ -56,7 +56,7 @@ pub enum CompareClassFilter {
 pub struct PlayPredMeta {
     pub image_gen: u64,
     pub model_id: String,
-    pub iou_bits: u32,
+    pub iou: super::PlayIou,
     pub target: Option<crate::local::Target>,
     pub floor: f32,
     /// Lowest score before display filtering when the enhanced candidate pool was full.
@@ -75,7 +75,7 @@ impl PlayPredMeta {
         &self,
         image_gen: u64,
         model_id: &str,
-        iou: f32,
+        iou: super::PlayIou,
         target: Option<crate::local::Target>,
         conf: f32,
         per_class: &BTreeMap<u32, f32>,
@@ -84,7 +84,7 @@ impl PlayPredMeta {
         self.image_gen == image_gen
             && self.model_id == model_id
             && self.target == target
-            && (e2e || self.iou_bits == iou.to_bits())
+            && (e2e || self.iou.matches(iou))
             && super::thresholds::thresholds_match(&self.per_class_conf, self.floor, conf, per_class)
     }
 }
@@ -428,6 +428,8 @@ pub fn compare_detections_json(
         iou: Option<f32>,
         #[serde(skip_serializing_if = "Option::is_none")]
         per_class_conf: Option<&'a BTreeMap<u32, f32>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        effective: Option<&'a crate::api::EffectiveInference>,
         device: &'a str,
         cold: bool,
         timing: &'a Timing,
@@ -459,6 +461,7 @@ pub fn compare_detections_json(
             model_id: s.model_id,
             iou: s.iou,
             per_class_conf: s.per_class_conf.filter(|m| !m.is_empty()),
+            effective: s.pred.effective.as_deref(),
             device: &s.pred.device,
             cold: s.pred.cold,
             timing: &s.pred.timing,
@@ -649,13 +652,12 @@ mod tests {
             let (mid_a, mid_b) =
                 (this.play_model.clone().unwrap(), this.play_compare.model_b.clone().unwrap());
             let image_gen = this.play_compare.pred_a_meta.as_ref().unwrap().image_gen;
-            let (iou_bits, floor) =
-                (this.play_iou.to_bits(), this.play_conf.min(crate::app::PLAY_CONF_FLOOR));
+            let (iou, floor) = (this.play_iou_setting(), this.play_conf.min(crate::app::PLAY_CONF_FLOOR));
             let mk_meta = |model_id, target| {
                 Some(PlayPredMeta {
                     image_gen,
                     model_id,
-                    iou_bits,
+                    iou,
                     target,
                     floor,
                     candidate_cutoff: None,

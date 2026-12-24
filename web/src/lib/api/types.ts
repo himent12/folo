@@ -98,16 +98,51 @@ export interface RunEventMap {
 }
 
 // ---------- Inference & validation ----------
+export const FEATURE_INFERENCE_PRESETS = 'inference_presets';
+export const FEATURE_INFERENCE_PROFILE = 'inference_profile';
+export type InferencePreset = 'fast' | 'balanced' | 'accurate';
+export type InferenceTask = 'predict' | 'val';
+export type BoxFusion = 'none' | 'vote' | 'dfl' | 'sebf' | 'w2';
+export type ScoreRule = 'none' | 'consensus' | 'elc' | 'dfl-consensus' | 'dfl-repulse' | 'dfl-cgr' | 'dfl-cgr-diou' | 'dfl-loop' | 'dfl-rank';
+export type NmsKind = 'standard' | 'diou' | 'soft_linear' | 'soft_gaussian' | 'matrix_linear' | 'matrix_gaussian';
+export interface EffectiveInference {
+  preset?: InferencePreset | null; task: InferenceTask; imgsz: number; rect: boolean; conf: number; iou: number; max_det: number;
+  multi_label: boolean; head: 'o2m' | 'o2o' | (string & {}); fusion: BoxFusion | (string & {}); fusion_iou: number;
+  score: ScoreRule | (string & {}); nms_kind: NmsKind | (string & {}); nms_sigma?: number | null; iou_alpha: number; refine_edges: boolean;
+  checkpoint_profile: string; overrides?: string[]; notes?: string[];
+}
+export interface PresetProfileEntry {
+  preset: InferencePreset; effective: EffectiveInference; median_ms: number; p90_ms: number; p95_ms: number; min_ms: number; max_ms: number;
+  preprocess_ms: number; inference_ms: number; postprocess_ms: number; mean_detections: number; meets_budget?: boolean | null;
+}
+export interface InferenceProfileRequest {
+  budget_ms?: number | null; override_preset?: InferencePreset | null; task?: InferenceTask; imgsz?: number; rect?: boolean;
+  conf?: number; max_det?: number; warmup?: number; repeats?: number; dataset_id?: string; image_id?: string;
+}
+export interface InferenceProfileReport {
+  model_id?: string | null; arch: string; device: string; precision: string; task: InferenceTask;
+  probe_size: { width: number; height: number }; probe_source: string; warmup: number; repeats: number;
+  budget_ms?: number | null; presets: PresetProfileEntry[]; recommended: InferencePreset; selected: InferencePreset;
+  overridden: boolean; meets_budget?: boolean | null; reason: string; backend?: 'webgpu' | 'cpu';
+}
 export interface PredictBox extends ScoredBox { track_id?: number; }
 export interface Timing { preprocess_ms: number; inference_ms: number; postprocess_ms: number; total_ms: number; }
-export interface Prediction { model_id: string; image: { width: number; height: number }; boxes: PredictBox[]; timing: Timing; device: string; backend?: 'webgpu' | 'cpu'; cold?: boolean; inference?: InferenceMeta; }
-export interface PredictOptions { model_id: string; conf?: number; iou?: number; max_det?: number; tile?: ServerTilePayload; tta?: ServerTtaPayload; }
+export interface Prediction { model_id: string; image: { width: number; height: number }; boxes: PredictBox[]; timing: Timing; device: string; backend?: 'webgpu' | 'cpu'; cold?: boolean; inference?: InferenceMeta; effective?: EffectiveInference; }
+export interface PredictOptions {
+  model_id: string; preset?: InferencePreset; conf?: number; iou?: number; max_det?: number;
+  rect?: boolean; fusion?: BoxFusion; fusion_iou?: number; score?: ScoreRule;
+  nms_kind?: NmsKind; iou_alpha?: number; refine_edges?: boolean; tile?: ServerTilePayload; tta?: ServerTtaPayload;
+}
 export type PredictInput = { kind: 'file'; file: Blob } | { kind: 'dataset'; dataset_id: string; image_id: string };
-export interface ValRequest { model_id: string; dataset_id: string; split?: Split; imgsz?: number | null; conf?: number; iou?: number; }
+export interface ValRequest {
+  model_id: string; dataset_id: string; split?: Split; imgsz?: number | null; preset?: InferencePreset; conf?: number; iou?: number;
+  max_det?: number; rect?: boolean; fusion?: BoxFusion; fusion_iou?: number; score?: ScoreRule;
+  nms_kind?: NmsKind; iou_alpha?: number; refine_edges?: boolean;
+}
 export interface ThresholdOperatingPoint { best_conf: number; best_f1: number; precision: number; recall: number; }
 export interface ClassThreshold { class: number; name?: string; best_conf: number; best_f1: number; precision: number; recall: number; truths: number; preds: number; }
 export interface ThresholdCalibration { global: ThresholdOperatingPoint; macro_f1: number; per_class: ClassThreshold[]; }
-export interface ValReport { model_id: string; dataset_id: string; dataset_name?: string | null; dataset_revision?: string | null; split: Split; imgsz: number; images: number; val: Epoch['val']; timing: { total_s: number; per_image_ms: number }; thresholds?: ThresholdCalibration; }
+export interface ValReport { model_id: string; dataset_id: string; dataset_name?: string | null; dataset_revision?: string | null; split: Split; imgsz: number; images: number; val: Epoch['val']; timing: { total_s: number; per_image_ms: number }; thresholds?: ThresholdCalibration; effective?: EffectiveInference; }
 
 // ---------- Throughput & estimates ----------
 export type ThroughputSource = 'measured' | 'reference';

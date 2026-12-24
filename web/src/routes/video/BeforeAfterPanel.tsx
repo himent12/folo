@@ -21,7 +21,7 @@ import Stat from '$lib/ui/Stat';
 import type { EvaluateBeforeAfterResult } from '$lib/video/handoff';
 import type { PerClassDeltaStatus } from '$lib/video/ranking';
 import {
-  formatSignedPp, SPLIT_ROLE_LABEL, VERDICT_META, type BadgeTone, type EvalResultContext,
+  describeEffectiveMismatch, formatSignedPp, SPLIT_ROLE_LABEL, VERDICT_META, type BadgeTone, type EvalResultContext,
 } from './helpers';
 import type { VideoWorkflowState } from './state';
 
@@ -45,14 +45,27 @@ export function EvalComparisonReport(props: { result: EvaluateBeforeAfterResult;
   const phone = new MediaQuery(media.phone, false);
   const r = () => props.result;
   const cmp = () => r().comparison;
-  const matched = () => cmp().settingsMatched;
-  const verdict = () => VERDICT_META[cmp().verdict];
+  const extraEffectiveDiffs = () => (
+    r().beforeSnapshot.effective === undefined && r().afterSnapshot.effective === undefined
+      ? describeEffectiveMismatch(r().beforeReport.effective, r().afterReport.effective)
+      : []
+  );
+  const settingDifferences = () => [...cmp().settingDifferences, ...extraEffectiveDiffs()];
+  const matched = () => cmp().settingsMatched && extraEffectiveDiffs().length === 0;
+  const verdictKey = () => (matched() ? cmp().verdict : 'unmatched');
+  const verdict = () => VERDICT_META[verdictKey()];
+  const summaryText = () => (
+    !matched() && cmp().settingsMatched
+      ? `Settings did not match (${settingDifferences().length} difference${settingDifferences().length === 1 ? '' : 's'}); re-run both models with identical split, imgsz, conf, iou, and effective inference settings before judging improvement.`
+      : cmp().summary
+  );
+  const matchedEffective = () => (matched() ? (r().beforeReport.effective ?? r().beforeSnapshot.effective ?? null) : null);
   const datasetLabel = () => props.context?.datasetName || r().beforeReport.dataset_name || r().beforeReport.dataset_id;
   const beforeLabel = () => props.context?.beforeModelName || r().beforeSnapshot.modelName;
   const afterLabel = () => props.context?.afterModelName || r().afterSnapshot.modelName;
 
   return (
-    <div class="report-wrap" data-eval-report data-verdict={cmp().verdict} data-split-role={cmp().splitRole}>
+    <div class="report-wrap" data-eval-report data-verdict={verdictKey()} data-split-role={cmp().splitRole}>
       {cmp().disclosure ? (
         <div class="banner warn" role="status" data-eval-disclosure={cmp().splitRole}>
           <TriangleAlert size={16} aria-hidden="true" />
@@ -69,9 +82,9 @@ export function EvalComparisonReport(props: { result: EvaluateBeforeAfterResult;
         <div class="banner danger" role="alert" data-eval-unmatched>
           <CircleAlert size={16} aria-hidden="true" />
           <div class="banner-body">
-            <p class="banner-title">Unmatched evaluation settings ({count(cmp().settingDifferences.length, 'difference')})</p>
+            <p class="banner-title">Unmatched evaluation settings ({count(settingDifferences().length, 'difference')})</p>
             <ul>
-              <For each={cmp().settingDifferences} key={(d) => d}>{(d) => <li>{d()}</li>}</For>
+              <For each={settingDifferences()} key={(d) => d}>{(d) => <li>{d()}</li>}</For>
             </ul>
           </div>
         </div>
@@ -82,7 +95,7 @@ export function EvalComparisonReport(props: { result: EvaluateBeforeAfterResult;
         actions={() => <Badge tone={verdict().tone} data-verdict-badge>{verdict().label}</Badge>}
       >
         <div class="stack">
-          <p class="summary" data-eval-summary>{cmp().summary}</p>
+          <p class="summary" data-eval-summary>{summaryText()}</p>
 
           <div class="effective-settings" data-eval-identities>
             <Meta>
@@ -98,6 +111,12 @@ export function EvalComparisonReport(props: { result: EvaluateBeforeAfterResult;
               <span>imgsz {num(r().settings.imgsz)}</span>
               <span>conf {r().settings.conf}</span>
               <span>iou {r().settings.iou}</span>
+              {matchedEffective() ? (
+                <span>
+                  Effective: {matchedEffective()!.head} · fusion {matchedEffective()!.fusion} · score {matchedEffective()!.score}
+                  {matchedEffective()!.refine_edges ? ' · edge refine' : ''}
+                </span>
+              ) : null}
               <span>{count(r().beforeSnapshot.images, 'image')}</span>
               <span>{count(r().beforeSnapshot.boxes, 'GT box')}</span>
               <span>{matched() ? 'Settings matched' : 'Settings unmatched — deltas suppressed'}</span>

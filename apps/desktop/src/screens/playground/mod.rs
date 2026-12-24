@@ -9,6 +9,7 @@ mod compare_ui;
 mod export;
 mod inference;
 mod page;
+mod profile;
 mod side;
 mod stage;
 mod thresholds;
@@ -54,6 +55,7 @@ pub use export::{
 #[cfg(test)]
 pub(crate) use page::filter_detections;
 pub(crate) use page::{detections_json, pick_val_samples};
+pub use profile::{PlayIou, PlayProfileState, format_effective_summary};
 pub(crate) use thresholds::calibrated_classes;
 pub use thresholds::{
     MAX_THRESHOLDS_JSON_BYTES, PlayThresholdsState, calibration_to_overrides, effective_conf,
@@ -554,7 +556,7 @@ pub(super) mod test_util {
         PlayBatchItem {
             name: name.to_string().into(),
             source: PlayBatchSource::Dataset { dataset_id: "ds".into(), image_id: name.into() },
-            status: BatchItemStatus::Done(batch_result("m_1", 0.7, 0.05, boxes)),
+            status: BatchItemStatus::Done(Box::new(batch_result("m_1", 0.7, 0.05, boxes))),
         }
     }
     pub(super) fn open_compare_sample(

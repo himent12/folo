@@ -1,5 +1,5 @@
 // Deterministic diverse top-K review frame selection, cross-split anti-leakage, and honest before/after evaluation math.
-import type { ScoredBox, Split } from '$lib/api/types';
+import type { EffectiveInference, ScoredBox, Split } from '$lib/api/types';
 import {
   DEFAULT_DHASH_THRESHOLD,
   LUMA_CELL_DIFF_THRESH,
@@ -8,7 +8,10 @@ import {
   hammingDistance,
   lumaGridsNearDuplicate,
 } from './dhash';
+import { describeEffectiveMismatch, effectiveSettingsMatch } from './effective';
 import type { SelectionReason } from './signals';
+
+export { describeEffectiveMismatch, effectiveSettingsMatch };
 
 /** Default hard-frame review queue budget. */
 export const DEFAULT_REVIEW_BUDGET = 50;
@@ -97,6 +100,8 @@ export interface EvalRunSnapshot {
   perClass: readonly PerClassEvalSnapshot[];
   /** Optional dataset revision verified across evaluation calls (`null` if revision changed or could not be verified). */
   datasetRevision?: string | null;
+  /** Optional server-reported effective inference execution settings returned by `POST /api/val`. */
+  effective?: EffectiveInference | null;
   presetOrResolutionNote?: string | null;
 }
 
@@ -503,6 +508,7 @@ export function compareBeforeAfter(before: EvalRunSnapshot, after: EvalRunSnapsh
       );
     }
   }
+  settingDifferences.push(...describeEffectiveMismatch(before.effective, after.effective));
 
   const beforeNote = before.presetOrResolutionNote?.trim() || null;
   const afterNote = after.presetOrResolutionNote?.trim() || null;
@@ -629,7 +635,7 @@ export function compareBeforeAfter(before: EvalRunSnapshot, after: EvalRunSnapsh
 
   let summary: string;
   if (verdict === 'unmatched') {
-    summary = `Settings did not match (${settingDifferences.length} difference${settingDifferences.length === 1 ? '' : 's'}); re-run both models with identical split, imgsz, conf, and iou before judging improvement.`;
+    summary = `Settings did not match (${settingDifferences.length} difference${settingDifferences.length === 1 ? '' : 's'}); re-run both models with identical split, imgsz, conf, iou, and effective inference settings before judging improvement.`;
   } else if (verdict === 'improved') {
     summary = `${after.modelName} improved over ${before.modelName} (mAP50-95 ${formatSignedDelta(deltas.map50_95)}, mAP50 ${formatSignedDelta(deltas.map50)}).`;
   } else if (verdict === 'regressed') {

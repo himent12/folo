@@ -118,15 +118,28 @@ fn mock_eval_operating_points_images_and_stream_stop_flush() {
     let req = |conf| PredictRequest {
         model_id: model_id.clone(),
         input: PredictInput::Dataset { dataset_id: "ds_8f2c".into(), image_id: img_id.clone() },
+        preset: Some(InferencePreset::Balanced),
         conf,
         iou: 0.45,
+        iou_override: false,
         max_det: 100,
         per_class_conf: None,
         conf_inclusive: false,
         options: Default::default(),
     };
-    let (lo, hi) = (m.predict(&req(0.1)).unwrap().boxes, m.predict(&req(0.6)).unwrap().boxes);
+    let pred_lo = m.predict(&req(0.1)).unwrap();
+    assert_eq!(pred_lo.effective.as_ref().and_then(|e| e.preset), Some(InferencePreset::Balanced));
+    let (lo, hi) = (pred_lo.boxes, m.predict(&req(0.6)).unwrap().boxes);
     assert!(hi.len() <= lo.len() && lo.iter().all(|b| b.score >= 0.1) && hi.iter().all(|b| b.score >= 0.6));
+    // User-created local run `cm_run` is active, so profiling refuses with 409 run_active until stopped.
+    let prof_req = InferenceProfileRequest {
+        budget_ms: Some(50.0),
+        override_preset: Some(InferencePreset::Fast),
+        ..Default::default()
+    };
+    assert_eq!(m.profile_model(&model_id, &prof_req).unwrap_err().code, "run_active");
+    let prof = m2.profile_model(&model_id, &prof_req).unwrap();
+    assert_eq!((prof.presets.len(), prof.selected, prof.overridden), (3, InferencePreset::Fast, true));
     for r in m.runs().unwrap() {
         for e in m.metrics(&r.id).unwrap().epochs {
             let c = e.val.best_f1_conf.unwrap_or_else(|| panic!("{} ep {}", r.id, e.epoch));
@@ -458,4 +471,91 @@ fn cloud_lifecycle_end_lines_stop_preservation_dedupe_and_phase_stream() {
     );
     assert_eq!((statuses.first(), statuses.last()), (Some(&RunStatus::Queued), Some(&RunStatus::Completed)));
     assert!(statuses.contains(&RunStatus::Running));
+}
+
+#[test]
+fn mock_presets_raw_legacy_profile_bounds_and_run_active() {
+    let m = MockBackend::new(0, true);
+    let model_id = "m_31aa"; // custom o2m model
+    let img_id =
+        m.images("ds_8f2c", &ImageQuery { limit: 1, ..Default::default() }).unwrap().images[0].id.clone();
+
+    for (id, tier, score, iou) in
+        [("m_31aa", "custom_o2m", "dfl-loop", 0.78), ("m_7c12", "iou_head", "none", 0.70)]
+    {
+        let report = m.profile_model(id, &Default::default()).unwrap();
+        let e = &report.presets[2].effective;
+        assert_eq!((e.checkpoint_profile.as_str(), e.score.as_str(), e.iou), (tier, score, iou));
+    }
+
+    let req = InferenceProfileRequest { imgsz: Some(320), rect: Some(false), ..Default::default() };
+    let report = m.profile_model(model_id, &req).unwrap();
+    assert_eq!(report.presets.len(), 3);
+    for preset in &report.presets {
+        let e = &preset.effective;
+        assert_eq!((e.imgsz, e.rect), (320, false));
+        assert_eq!(e.overrides, ["imgsz", "rect"]);
+    }
+
+    // Omitting preset with explicit IoU preserves raw legacy semantics (preset: None, fusion: none, score: none).
+    let raw = m
+        .predict(&PredictRequest {
+            model_id: model_id.into(),
+            input: PredictInput::Dataset { dataset_id: "ds_8f2c".into(), image_id: img_id.clone() },
+            preset: None,
+            conf: 0.25,
+            iou: 0.70,
+            iou_override: false,
+            max_det: 300,
+            per_class_conf: None,
+            conf_inclusive: false,
+            options: Default::default(),
+        })
+        .unwrap();
+    let eff = raw.effective.expect("raw effective");
+    assert_eq!(
+        (eff.preset, eff.fusion.as_str(), eff.score.as_str(), eff.refine_edges, eff.nms_sigma),
+        (None, "none", "none", false, None)
+    );
+
+    // PR 3 profile request and workload bounds.
+    let bad_cases = [
+        InferenceProfileRequest { budget_ms: Some(0.0), ..Default::default() },
+        InferenceProfileRequest { override_preset: Some(InferencePreset::Unknown), ..Default::default() },
+        InferenceProfileRequest { task: Some(InferenceTask::Unknown), ..Default::default() },
+        InferenceProfileRequest { imgsz: Some(2080), ..Default::default() },
+        InferenceProfileRequest { imgsz: Some(650), ..Default::default() },
+        InferenceProfileRequest { conf: Some(1.5), ..Default::default() },
+        InferenceProfileRequest { max_det: Some(0), ..Default::default() },
+        InferenceProfileRequest { max_det: Some(3001), ..Default::default() },
+        InferenceProfileRequest { warmup: Some(21), ..Default::default() },
+        InferenceProfileRequest { repeats: Some(0), ..Default::default() },
+        InferenceProfileRequest { repeats: Some(101), ..Default::default() },
+        InferenceProfileRequest {
+            imgsz: Some(2048),
+            warmup: Some(10),
+            repeats: Some(20),
+            ..Default::default()
+        },
+        InferenceProfileRequest { dataset_id: Some("ds_8f2c".into()), image_id: None, ..Default::default() },
+    ];
+    for req in bad_cases {
+        assert_eq!(m.profile_model(model_id, &req).unwrap_err().code, "invalid_body", "{req:?}");
+    }
+
+    // Cloud runs do not block local profiling, whereas an active local user run returns 409 run_active until stopped.
+    let _cloud = new_cloud_run(&m);
+    assert!(m.profile_model(model_id, &InferenceProfileRequest::default()).is_ok());
+
+    let local_cfg: TrainConfig = serde_json::from_value(
+        serde_json::json!({ "dataset_id": "ds_8f2c", "name": "local-active", "batch": 8, "epochs": 5 }),
+    )
+    .unwrap();
+    let local_run = m.create_run(local_cfg).unwrap();
+    assert_eq!(
+        m.profile_model(model_id, &InferenceProfileRequest::default()).unwrap_err().code,
+        "run_active"
+    );
+    m.stop_run(&local_run.id).unwrap();
+    assert!(m.profile_model(model_id, &InferenceProfileRequest::default()).is_ok());
 }

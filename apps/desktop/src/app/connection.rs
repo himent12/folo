@@ -183,6 +183,10 @@ impl FoloApp {
             (None, None, None, None);
         self.play_thresholds.reset_for_backend();
         self.play_inference = Default::default();
+        self.play_iou_override = false;
+        self.play_profile.reset_for_backend();
+        let budget_input = self.play_profile_budget.clone();
+        set_input(&budget_input, "33.3", cx);
         self.play_fetched_per_class.clear();
         self.play_thresh_import_seq += 1;
         self.play_compare.reset_for_backend();

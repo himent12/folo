@@ -8,6 +8,7 @@ use crate::api::*;
 use crate::synth::{Rng, hash};
 
 use super::cloud::{Ended, cloud_providers};
+use super::presets::mock_effective;
 use super::training::{epoch_line, log_cloud_end, with_reference};
 use super::{
     CPU_NAME, GPU_NAME, MOCK_NOW, MockBackend, STEP_DT, ensure, err, find_run, find_run_mut, log_line,
@@ -122,7 +123,7 @@ impl Backend for MockBackend {
             version: "0.1.0".into(),
             api: folo_api::API_VERSION.into(),
             mock: true,
-            features: Vec::new(),
+            features: vec![FEATURE_INFERENCE_PRESETS.into(), FEATURE_INFERENCE_PROFILE.into()],
         })
     }
 
@@ -169,6 +170,8 @@ impl Backend for MockBackend {
             "throughput",
             "benchmark",
             FEATURE_THRESHOLD_CALIBRATION,
+            FEATURE_INFERENCE_PRESETS,
+            FEATURE_INFERENCE_PROFILE,
             crate::arch::FEATURE_FOLO2_ARCH,
             folo_api::FEATURE_CLOUD,
             crate::cloud::SPOT_RESUME,
@@ -750,19 +753,52 @@ impl Backend for MockBackend {
                     if req.conf_inclusive { b.score >= t } else { b.score > t }
                 })
                 .collect();
+            let final_max_det = if let Some(tile) = &req.options.tile {
+                req.max_det.min(tile.max_det as u32)
+            } else if let Some(tta) = &req.options.tta {
+                tta.max_det.map_or(req.max_det, |n| req.max_det.min(n as u32))
+            } else {
+                req.max_det
+            };
             boxes.sort_by(|a, b| b.score.total_cmp(&a.score));
-            boxes.truncate(req.max_det as usize);
+            boxes.truncate(final_max_det as usize);
             let scale = match m.arch.as_str() {
                 "folo-n" => 1.0,
                 "folo-s" => 1.7,
                 "folo-m" => 3.1,
                 _ => 5.4,
             } * (m.imgsz as f32 / 640.0).powi(2);
+            let multi_view = if req.options.tile.is_some() {
+                Some("tiled")
+            } else if req.options.tta.is_some() {
+                Some("tta")
+            } else {
+                None
+            };
+            let effective = mock_effective(
+                m,
+                self.model_arch(&m.id)?.as_deref().unwrap_or(m.arch.as_str()),
+                InferenceTask::Predict,
+                req.preset,
+                req.conf,
+                (req.iou_override || req.preset.is_none()).then_some(req.iou),
+                final_max_det,
+                multi_view,
+                None,
+                None,
+            );
             let mut rng = Rng::new(seed ^ 0x71);
+            let post_extra = if effective.refine_edges {
+                0.72
+            } else if effective.fusion == "sebf" {
+                0.24
+            } else {
+                0.0
+            };
             let (pre, inf, post) = (
                 0.62 + 0.1 * rng.f32(),
                 2.9 * scale * (1.0 + 0.05 * rng.normal()),
-                0.14 + 0.02 * boxes.len() as f32,
+                0.14 + post_extra + 0.02 * boxes.len() as f32,
             );
             Ok(PredictResponse {
                 model_id: m.id.clone(),
@@ -776,11 +812,17 @@ impl Backend for MockBackend {
                 },
                 device: "gpu:0".into(),
                 cold: false,
-                effective: None,
+                effective: Some(Box::new(effective)),
             })
         })();
         self.hold_point("predict");
         r
+    }
+
+    fn profile_model(&self, id: &str, req: &InferenceProfileRequest) -> ApiResult<InferenceProfileReport> {
+        let report = self.profile_model_impl(id, req);
+        self.hold_point("profile");
+        report
     }
 
     fn bench_catalog(&self) -> ApiResult<BenchCatalog> {

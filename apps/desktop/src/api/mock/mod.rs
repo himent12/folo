@@ -2,6 +2,7 @@
 
 mod backend;
 mod cloud;
+mod presets;
 mod rl;
 #[cfg(test)]
 mod tests;

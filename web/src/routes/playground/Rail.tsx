@@ -29,13 +29,13 @@ export function Swatch(props: { color: string }) { return <span class="sw" style
 
 const noNms = (inline?: boolean) => <p class="no-nms" class:inline={!!inline}><span>Overlap (IoU)</span><span class="faint">Not used · end-to-end model</span></p>;
 
-interface SliderValues { conf?: number; iou?: number; maxDet?: number }
+interface SliderValues { conf?: number; iou?: number; onIouEdit?: () => void; maxDet?: number }
 
 export function SecondarySliders(props: SliderValues & { inline: boolean; o2o?: boolean }) {
   const iou = bindable(props, 'iou', DEFAULTS.iou), maxDet = bindable(props, 'maxDet', DEFAULTS.maxDet);
   return (
     <>
-      {props.o2o ? noNms(props.inline) : <div title={NMS_TIP}><Slider inline={props.inline} label="Overlap (IoU)" bind:value={iou} min={0.05} max={0.95} step={0.05} hint={IOU_HINT} /></div>}
+      {props.o2o ? noNms(props.inline) : <div title={NMS_TIP}><Slider id={props.inline ? 'pg-iou-quick' : 'pg-iou'} inline={props.inline} label="Overlap (IoU)" bind:value={iou} oninput={props.onIouEdit} min={0.05} max={0.95} step={0.05} hint={IOU_HINT} /></div>}
       <Slider inline={props.inline} label="Max detections" bind:value={maxDet} min={1} max={300} step={1} format={round} hint={MAX_HINT} />
     </>
   );
@@ -47,7 +47,7 @@ export function RailThresholds(props: SliderValues & { o2o: boolean; perClassThr
     <>
       <div class="r-sliders">
         <span use:tooltip={CONF_HINT}><Slider label="Confidence" bind:value={conf} min={0} max={1} step={0.01} format={formatConfThreshold} /></span>
-        {props.o2o ? noNms(false) : <span use:tooltip={`${IOU_HINT} ${NMS_TIP}`}><Slider label="Overlap (IoU)" bind:value={iou} min={0.05} max={0.95} step={0.05} /></span>}
+        {props.o2o ? noNms(false) : <span use:tooltip={`${IOU_HINT} ${NMS_TIP}`}><Slider id="pg-iou" label="Overlap (IoU)" bind:value={iou} oninput={props.onIouEdit} min={0.05} max={0.95} step={0.05} /></span>}
         <span use:tooltip={MAX_HINT}><Slider label="Max detections" bind:value={maxDet} min={1} max={300} step={1} format={round} /></span>
       </div>
       {props.perClassThresholds?.()}
@@ -63,7 +63,7 @@ export function MoreBody(props: SliderValues & { tablet: boolean; o2o?: boolean;
         {props.tablet ? (
           <>{props.o2o ? noNms(true) : null}<Slider inline label="Max detections" bind:value={maxDet} min={1} max={300} step={1} format={round} /></>
         ) : (
-          <><Slider inline label="Confidence" bind:value={conf} min={0} max={1} step={0.01} format={formatConfThreshold} /><SecondarySliders inline o2o={props.o2o} bind:iou={iou} bind:maxDet={maxDet} /></>
+          <><Slider inline label="Confidence" bind:value={conf} min={0} max={1} step={0.01} format={formatConfThreshold} /><SecondarySliders inline o2o={props.o2o} bind:iou={iou} onIouEdit={props.onIouEdit} bind:maxDet={maxDet} /></>
         )}
       </div>
       {props.perClassThresholds?.()}

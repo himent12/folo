@@ -3,11 +3,11 @@ import { computed, effect, signal, untrack, type Signal } from 'fw';
 import type { Model, Prediction } from '$lib/api/types';
 import { filterDetections } from '$lib/detect/nms';
 import { ms } from '$lib/format';
-import { DEFAULT_INFERENCE_CONFIG, inferenceConfigKey, inferenceMetaKey, type BrowserEngine, type BrowserPrecision, type InferenceConfig } from '$lib/inference/browser';
+import { DEFAULT_INFERENCE_CONFIG, DEFAULT_INFERENCE_PRESET, inferenceConfigKey, inferenceMetaKey,  type BrowserEngine, type BrowserPrecision, type InferenceConfig } from '$lib/inference/browser';
 import type { ModelChoice } from '$lib/scoreSummary';
 import { mapPerClassConfToClasses, type PerClassConfMap } from './perClassConf';
 import { classCounts, detectionIndex, exportFilterJson, predictionJson, visibleClasses, visibleRows } from './playgroundState';
-import { activeLocalWeightsFile, askAllWhenCut, dispatchPrediction, sourceImageKey, type Det, type RunOn, type Source } from './predict';
+import { activeLocalWeightsFile, askAllWhenCut, dispatchPrediction, filterIouFor, predPresetKey, presetPlan, sourceImageKey, type Det, type RunOn, type Source } from './predict';
 import { createZoomState, resetZoomState } from './ZoomStage';
 
 export type CompareViewMode = 'side-by-side' | 'split';
@@ -85,7 +85,7 @@ export function comparePredictionJson(opts: {
   const s = opts.summary;
   return {
     mode: 'compare' as const, view: opts.view, image: opts.predA?.image ?? opts.predB?.image ?? null,
-    filter: exportFilterJson({ ...baseFilter, o2o: opts.o2oA && opts.o2oB, perClassConf: opts.filter.perClassConf }),
+    filter: exportFilterJson({ ...baseFilter, iou: a && 'iou' in a.filter ? a.filter.iou : b && 'iou' in b.filter ? b.filter.iou : baseFilter.iou, o2o: opts.o2oA && opts.o2oB, perClassConf: opts.filter.perClassConf }),
     comparison: {
       count_a: s.countA, count_b: s.countB, count_delta: s.countDelta,
       latency_a_ms: s.latencyA, latency_b_ms: s.latencyB, latency_delta_ms: s.latencyDeltaMs, speedup_ratio: s.speedupRatio,
@@ -108,6 +108,7 @@ export interface CompareControllerInput {
   localWeights: Signal<Map<string, File>>; dropLocalB: (id: string, f: File, e: unknown) => void;
   badFileB: Signal<{ name: string; why: string | null } | null>; engine: BrowserEngine;
   inferenceFor?: (on: RunOn) => InferenceConfig; precisionFor?: (on: RunOn) => BrowserPrecision;
+  iouOverride?: () => number | null; serverPresets?: () => boolean;
   isLiveStream?: () => boolean; isUnsyncedVideoPreview?: () => boolean;
 }
 
@@ -120,7 +121,11 @@ export function createCompareController(input: CompareControllerInput) {
 
   let reuseSwapA: string | null = null, reuseSwapB: string | null = null, lastModelBId: string | null = null, lastPrecB: BrowserPrecision | null = null;
   const infOf = (on: RunOn) => (input.inferenceFor ? input.inferenceFor(on) : DEFAULT_INFERENCE_CONFIG);
-  const swapKey = (id: string, s: Source, on: RunOn, infKey: string) => `${id}|${sourceImageKey(s)}|${on}|${infKey}`;
+  const presetKeyOf = (on: RunOn, inf: InferenceConfig): string => {
+    const serverPresets = input.serverPresets ? input.serverPresets() : true;
+    return presetPlan(on, inf, serverPresets, input.engine, input.iouOverride).pKey;
+  };
+  const swapKey = (id: string, s: Source, on: RunOn, infKey: string, pKey: string = DEFAULT_INFERENCE_PRESET) => `${id}|${sourceImageKey(s)}|${on}|${infKey}|${pKey}`;
 
   const modelB = computed((): Model | null => {
     const list = input.ranked();
@@ -152,11 +157,13 @@ export function createCompareController(input: CompareControllerInput) {
     if (!aId || !bId || (aId === bId && prevRunA === prevRunB)) return;
     const s = input.source.peek(), prevPredA = input.predA.peek(), prevPredB = predB.peek();
     const prevKeyA = input.predSourceKeyA.peek(), prevKeyB = predBSourceKey.peek();
-    const infKeyA = inferenceConfigKey(untrack(() => infOf(prevRunB))), infKeyB = inferenceConfigKey(untrack(() => infOf(prevRunA)));
-    const canReuse = (p: Prediction | null, id: string, on: RunOn, key: string | null, infKey: string) =>
-      !!s && !!p && p.model_id === id && (p.backend ?? 'server') === on && key === sourceImageKey(s) && inferenceMetaKey(p.inference) === infKey;
-    if (canReuse(prevPredB, bId, prevRunB, prevKeyB, infKeyA)) reuseSwapA = swapKey(bId, s!, prevRunB, infKeyA);
-    if (canReuse(prevPredA, aId, prevRunA, prevKeyA, infKeyB)) reuseSwapB = swapKey(aId, s!, prevRunA, infKeyB);
+    const infA = untrack(() => infOf(prevRunB)), infB = untrack(() => infOf(prevRunA));
+    const infKeyA = inferenceConfigKey(infA), infKeyB = inferenceConfigKey(infB);
+    const pKeyA = untrack(() => presetKeyOf(prevRunB, infA)), pKeyB = untrack(() => presetKeyOf(prevRunA, infB));
+    const canReuse = (p: Prediction | null, id: string, on: RunOn, key: string | null, infKey: string, pKey: string) =>
+      !!s && !!p && p.model_id === id && (p.backend ?? 'server') === on && key === sourceImageKey(s) && inferenceMetaKey(p.inference) === infKey && predPresetKey(p) === pKey;
+    if (canReuse(prevPredB, bId, prevRunB, prevKeyB, infKeyA, pKeyA)) reuseSwapA = swapKey(bId, s!, prevRunB, infKeyA, pKeyA);
+    if (canReuse(prevPredA, aId, prevRunA, prevKeyA, infKeyB, pKeyB)) reuseSwapB = swapKey(aId, s!, prevRunA, infKeyB, pKeyB);
     pickedModelB.set(aId); input.runOnA.set(prevRunB); runOnB.set(prevRunA);
     input.predA.set(prevPredB); input.predSourceKeyA.set(prevKeyB); predB.set(prevPredA); predBSourceKey.set(prevKeyA);
     input.hoverA.set(null); input.pickedA.set(null); hoverB.set(null); pickedB.set(null);
@@ -164,7 +171,8 @@ export function createCompareController(input: CompareControllerInput) {
   }
 
   const consumeReuseA = (id: string, s: Source, on: RunOn): boolean => {
-    const match = reuseSwapA !== null && reuseSwapA === swapKey(id, s, on, inferenceConfigKey(untrack(() => infOf(on))));
+    const inf = untrack(() => infOf(on));
+    const match = reuseSwapA !== null && reuseSwapA === swapKey(id, s, on, inferenceConfigKey(inf), untrack(() => presetKeyOf(on, inf)));
     reuseSwapA = null;
     return match;
   };
@@ -182,6 +190,8 @@ export function createCompareController(input: CompareControllerInput) {
   effect(() => {
     const onCompare = compare.get(), id = modelBId.get(), s = input.source.get(), on = runOnB.get(), file = activeFileB.get();
     const inf = effectiveInfB.get(), infKey = inferenceConfigKey(inf);
+    const serverPresets = input.serverPresets ? input.serverPresets() : true;
+    const { iouOv, pKey } = presetPlan(on, inf, serverPresets, input.engine, input.iouOverride);
     const prec: BrowserPrecision = on !== 'server' && input.precisionFor ? input.precisionFor(on) : 'auto';
     void retryTickB.get();
     if (!onCompare || !id || !s) {
@@ -190,14 +200,14 @@ export function createCompareController(input: CompareControllerInput) {
         if (!onCompare) { reuseSwapB = null; errorB.set(null); weightsMissingB.set(false); inspectSide.set('a'); hoverB.set(null); pickedB.set(null); }
       });
     }
-    const reused = untrack(() => { const hit = reuseSwapB !== null && reuseSwapB === swapKey(id, s, on, infKey); reuseSwapB = null; return hit; });
+    const reused = untrack(() => { const hit = reuseSwapB !== null && reuseSwapB === swapKey(id, s, on, infKey, pKey); reuseSwapB = null; return hit; });
     if (reused) return untrack(() => { predictingB.set(false); errorB.set(null); weightsMissingB.set(false); });
 
     const ctrl = new AbortController(), precChanged = on !== 'server' && lastPrecB !== null && lastPrecB !== prec;
     lastPrecB = on !== 'server' ? prec : null;
     dispatchPrediction({
       engine: input.engine, model: id, source: s, on, file, conf: untrack(() => input.conf.peek()), perClassConf: untrack(() => perClassConfB.get()),
-      precision: prec, inference: inf, infKey, precChanged, ctrl, pred: predB, predSourceKey: predBSourceKey,
+      precision: prec, inference: inf, infKey, presetKey: pKey, iouOverride: iouOv, serverPresets, precChanged, ctrl, pred: predB, predSourceKey: predBSourceKey,
       predicting: predictingB, error: errorB, weightsMissing: weightsMissingB, hover: hoverB, picked: pickedB,
       onSuccess: () => input.badFileB.set(null),
       onFailure: (kind, e) => { if (kind === 'drop-local') input.dropLocalB(id, file!, e); else if (kind === 'weights-missing') weightsMissingB.set(true); else { input.badFileB.set(null); errorB.set(e); } },
@@ -210,14 +220,15 @@ export function createCompareController(input: CompareControllerInput) {
     model: () => (compare.get() ? modelBId.get() : null), source: () => (compare.get() ? input.source.get() : null),
     runOn: () => runOnB.get(), precision: input.precisionFor ? () => untrack(() => input.precisionFor!(runOnB.peek())) : undefined,
     file: () => activeFileB.peek(), busy: () => predictingB.get() || !!input.isLiveStream?.(), engine: input.engine,
-    inference: () => untrack(() => infOf(runOnB.peek())), weightsMissing: () => weightsMissingB.set(true),
+    inference: () => untrack(() => infOf(runOnB.peek())), iouOverride: input.iouOverride, serverPresets: input.serverPresets,
+    weightsMissing: () => weightsMissingB.set(true),
   });
 
   const resultB = computed(() => {
     const p = predB.get();
     if (!p) return null;
     const t0 = performance.now();
-    return { boxes: filterDetections(p.boxes, { conf: input.conf.get(), iou: o2oB.get() ? 1 : input.iou.get(), maxDet: input.maxDet.get(), perClassConf: perClassConfB.get() }), ms: performance.now() - t0 };
+    return { boxes: filterDetections(p.boxes, { conf: input.conf.get(), iou: filterIouFor(p, input.iou.get(), o2oB.get()), maxDet: input.maxDet.get(), perClassConf: perClassConfB.get() }), ms: performance.now() - t0 };
   });
   const keptB = computed(() => resultB.get()?.boxes ?? []);
   const allHiddenNames = computed(() => {

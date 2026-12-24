@@ -97,8 +97,12 @@ pub struct PredictRequest {
     pub input: PredictInput,
     /// Shared by the local engine and the JSON and multipart server requests.
     pub options: folo_vision::PredictOptions,
+    /// High-level inference preset (`None` preserves raw legacy settings on older servers).
+    pub preset: Option<InferencePreset>,
     pub conf: f32,
     pub iou: f32,
+    /// True when the caller explicitly overrode NMS IoU instead of accepting the preset default.
+    pub iou_override: bool,
     pub max_det: u32,
     pub per_class_conf: Option<BTreeMap<u32, f32>>,
     pub conf_inclusive: bool,
@@ -229,6 +233,7 @@ pub trait Backend: Send + Sync + 'static {
     }
 
     unsupported_one! {
+        fn profile_model(&self, _id: &str, _req: &InferenceProfileRequest) -> ApiResult<InferenceProfileReport> => "This server doesn't profile inference presets";
         fn val_thresholds(&self, _model_id: &str, _dataset_id: &str, _split: Split) -> ApiResult<Option<folo_vision::ThresholdCalibration>> => "This server doesn't calibrate thresholds";
         fn run_cli(&self, _id: &str) -> ApiResult<CliCommand> => "This server can't build the run's command";
         fn estimate_run(&self, _config: &TrainConfig) -> ApiResult<RunEstimate> => "This server can't estimate a run";
@@ -419,15 +424,17 @@ pub mod types {
         CliCommand, CloudAvailability, CloudConnection, CloudConnectionStatus, CloudField, CloudInstance,
         CloudInstanceStatus, CloudOffer, CloudOfferList, CloudPhase, CloudProvider, Compute, Confidence,
         ConnectCloud, CostEstimate, CpuInfo, CreateBench, CreateLabelJob, CreateWorldSession, Dataset,
-        DatasetFormat, DatasetStats, DesignBench, Epoch, EstimateBasis, EstimatePhase, ExportResult,
-        FEATURE_AGENT_LABELING, FEATURE_RL, FEATURE_VISION_BENCH, FEATURE_WORLD_MODELS, FEATURE_WORLD_RL,
-        GenerateRlEnvsRequest, GenerateRlEnvsResponse, GpuBackend, GpuInfo, Head, Health, Histogram,
-        ImageInfo, ImagePage, ImageSize, ImportLabelImages, InferPrecision, InferThroughput, IssueCounts,
-        IssuePage, LabelAgent, LabelAgentId, LabelAgentList, LabelCounts, LabelDatasetRequest, LabelEffort,
-        LabelEvent, LabelImage, LabelImagePage, LabelImageStatus, LabelImagesAdded, LabelJob, LabelJobList,
-        LabelJobStatus, LabelModel, LabelOutcome, LabelRun, LabelScope, LabelSource, LabelUsage, LogLevel,
-        LogLine, Loss, MemoryInfo, Model, ModelEval, ModelMetrics, ModelPrecision, ModelSource,
-        OmniPlanObjective, Optimizer, PhaseKind, PrCurve, PredictResponse, QueueAction, QueueRequest,
+        DatasetFormat, DatasetStats, DesignBench, EffectiveInference, Epoch, EstimateBasis, EstimatePhase,
+        ExportResult, FEATURE_AGENT_LABELING, FEATURE_INFERENCE_PRESETS, FEATURE_INFERENCE_PROFILE,
+        FEATURE_RL, FEATURE_VISION_BENCH, FEATURE_WORLD_MODELS, FEATURE_WORLD_RL, GenerateRlEnvsRequest,
+        GenerateRlEnvsResponse, GpuBackend, GpuInfo, Head, Health, Histogram, ImageInfo, ImagePage,
+        ImageSize, ImportLabelImages, InferPrecision, InferThroughput, InferencePreset,
+        InferenceProfileReport, InferenceProfileRequest, InferenceTask, IssueCounts, IssuePage, LabelAgent,
+        LabelAgentId, LabelAgentList, LabelCounts, LabelDatasetRequest, LabelEffort, LabelEvent, LabelImage,
+        LabelImagePage, LabelImageStatus, LabelImagesAdded, LabelJob, LabelJobList, LabelJobStatus,
+        LabelModel, LabelOutcome, LabelRun, LabelScope, LabelSource, LabelUsage, LogLevel, LogLine, Loss,
+        MemoryInfo, Model, ModelEval, ModelMetrics, ModelPrecision, ModelSource, OmniPlanObjective,
+        Optimizer, PhaseKind, PrCurve, PredictResponse, PresetProfileEntry, QueueAction, QueueRequest,
         RegisterDataset, RegisterRlBaseModel, ResolvedOptimizer, ResolvedTrain, RlBaseModel, RlBaseModelKind,
         RlBaseModelList, RlEnv, RlEnvDifficulty, RlEnvEvalEvent, RlEnvGenerator, RlEnvList, RlEnvScore,
         RlEnvSource, RlEvent, RlPhaseEvent, RlPolicy, RlPolicyList, RlPreset, RlRun, RlRunConfig, RlRunDone,
@@ -490,6 +497,7 @@ pub mod types {
         RlRunStatus { Queued => "Queued", Running => "Running", Done => "Done", Failed => "Failed", Stopped => "Stopped" }
         RlRunPhase { Queued => "Queued", PreparingBase => "Preparing base", AdaptingDynamics => "Adapting dynamics", CollectingEpisodes => "Collecting episodes", TrainingRl => "Training RL", Evaluating => "Evaluating", Done => "Done", Failed => "Failed", Stopped => "Stopped" }
         RlPreset { Fast => "Fast", Balanced => "Balanced", Sota => "SOTA" }
+        InferencePreset { Fast => "Fast", Balanced => "Balanced", Accurate => "Accurate", Unknown => "Unknown" }
     }
 
     /// Derived values of a run.

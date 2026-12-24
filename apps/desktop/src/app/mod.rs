@@ -308,7 +308,10 @@ pub struct FoloApp {
     pub play_class: Option<u32>,
     pub play_picker_open: bool,
     pub play_iou: f32,
+    pub play_iou_override: bool,
     pub play_inference: crate::screens::playground::PlayInference,
+    pub play_profile: crate::screens::playground::PlayProfileState,
+    pub play_profile_budget: Entity<TextInput>,
     pub(crate) play_iou_committed: f32,
     pub play_target: Option<crate::local::Target>,
     play_line: Arc<std::sync::atomic::AtomicU64>,
@@ -479,6 +482,10 @@ impl FoloApp {
             cx,
             |this, _, _| this.play_thresholds.import_error = None,
         );
+        let play_profile_budget = sub_input("Budget ms (e.g. 33.3)", cx, |this, text, _| {
+            this.play_profile.budget_changed(text);
+        });
+        set_input(&play_profile_budget, "33.3", cx);
         let rl_goal_input = sub_input(
             "Describe the target skills, hazards, or curriculum to generate…",
             cx,
@@ -604,7 +611,10 @@ impl FoloApp {
             play_class: None,
             play_picker_open: false,
             play_iou: 0.7,
+            play_iou_override: false,
             play_inference: Default::default(),
+            play_profile: Default::default(),
+            play_profile_budget,
             play_iou_committed: 0.7,
             play_target: None,
             play_line: Default::default(),

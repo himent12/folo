@@ -2,21 +2,22 @@
 import ChevronRight from '$icons/chevron-right';
 import { computed, createUniqueId, css, signal, type Signal } from 'fw';
 import { hub } from '$lib/api/index';
-import type { Prediction } from '$lib/api/types';
+import type { InferencePreset, Prediction } from '$lib/api/types';
 import {
-  BROWSER_PRECISION_OPTIONS, DEFAULT_INFERENCE_CONFIG, DEFAULT_TILE_OPTIONS, DEFAULT_TTA_OPTIONS,
-  inferenceConfigKey, inferenceMetaOf, inferenceShortTag, normalizeBrowserPrecision, scalesForPreset,
-  TILE_OVERLAP_OPTIONS, TILE_SIZE_OPTIONS, ttaScalePreset,
+  BROWSER_PRECISION_OPTIONS, DEFAULT_INFERENCE_CONFIG, DEFAULT_INFERENCE_PRESET, DEFAULT_TILE_OPTIONS, DEFAULT_TTA_OPTIONS,
+  inferenceConfigKey, inferenceMetaOf, inferencePresetLabel, inferenceShortTag, normalizeBrowserPrecision, normalizeInferencePreset,
+  scalesForPreset, TILE_OVERLAP_OPTIONS, TILE_SIZE_OPTIONS, ttaScalePreset,
   type BrowserEngine, type BrowserPrecision, type DetectorInfo, type InferenceConfig, type InferenceMode, type TtaScalePreset,
 } from '$lib/inference/browser';
 import Segmented from '$lib/ui/Segmented';
 import Switch from '$lib/ui/Switch';
 import type { RunOn } from './predict';
+import PresetProfile, { type PresetProfilerController } from './PresetProfile';
 
 interface InferenceAvailability { sahi: boolean; tta: boolean; sahiReason: string | null; ttaReason: string | null; note: string | null }
 interface UseInferenceOptionsInput {
   runOn: Signal<RunOn>; compareRunOn?: () => RunOn | null; activePredictions?: () => (Prediction | null)[];
-  engine: BrowserEngine; browserOff: () => string | null; serverPredictOptions: () => boolean;
+  engine: BrowserEngine; browserOff: () => string | null; serverPredictOptions: () => boolean; serverPresets?: () => boolean;
 }
 
 const unavailable = (reason: string): InferenceAvailability => ({ sahi: false, tta: false, sahiReason: reason, ttaReason: reason, note: reason });
@@ -36,13 +37,14 @@ export function resolveInferenceAvailability(opts: {
 }
 
 export function useInferenceOptions(input: UseInferenceOptionsInput) {
+  const preset = signal<InferencePreset>(DEFAULT_INFERENCE_PRESET);
   const mode = signal<InferenceMode>('standard'), tileSize = signal<number>(DEFAULT_TILE_OPTIONS.tileSize);
   const overlap = signal<number>(DEFAULT_TILE_OPTIONS.overlap), fullImage = signal<boolean>(DEFAULT_TILE_OPTIONS.fullImage);
   const hflip = signal<boolean>(DEFAULT_TTA_OPTIONS.hflip), scalePreset = signal<TtaScalePreset>(ttaScalePreset(DEFAULT_TTA_OPTIONS.scales));
   const precision = signal<BrowserPrecision>('auto');
 
   const modeConfig = computed<InferenceConfig>(() => ({
-    mode: mode.get(), tile: { tileSize: tileSize.get(), overlap: overlap.get(), fullImage: fullImage.get() },
+    preset: preset.get(), mode: mode.get(), tile: { tileSize: tileSize.get(), overlap: overlap.get(), fullImage: fullImage.get() },
     tta: { hflip: hflip.get(), scales: scalesForPreset(scalePreset.get()) },
   }));
   const config = computed<InferenceConfig>(() => { const p = precision.get(), base = modeConfig.get(); return p !== 'auto' ? { ...base, precision: p } : base; });
@@ -86,7 +88,7 @@ export function useInferenceOptions(input: UseInferenceOptionsInput) {
     const cfg = modeConfig.get();
     if (cfg.mode === 'standard') return cfg;
     const avail = availabilityFor(on);
-    return (cfg.mode === 'sahi' && !avail.sahi) || (cfg.mode === 'tta' && !avail.tta) ? DEFAULT_INFERENCE_CONFIG : cfg;
+    return (cfg.mode === 'sahi' && !avail.sahi) || (cfg.mode === 'tta' && !avail.tta) ? { ...DEFAULT_INFERENCE_CONFIG, preset: cfg.preset } : cfg;
   };
   const effective = computed(() => effectiveFor(input.runOn.get()));
   const effectiveKey = computed(() => inferenceConfigKey(effective.get()));
@@ -96,7 +98,15 @@ export function useInferenceOptions(input: UseInferenceOptionsInput) {
     const modeTag = inferenceShortTag(effectiveMeta.get() ?? (onB ? inferenceMetaOf(effectiveFor(onB)) : undefined));
     const prec = hasBrowserBackend.get() ? precision.get() : 'auto';
     const precTag = prec === 'int8' ? 'INT8' : prec !== 'auto' ? prec : null;
-    return modeTag && precTag ? `${modeTag} · ${precTag}` : (modeTag ?? precTag);
+    const legacy = (on: RunOn) => on === 'server' || hub.api.mock
+      ? input.serverPresets?.() === false : !!input.browserOff() || input.engine.capabilities.profile === false;
+    const legacyA = legacy(input.runOn.get()), legacyB = onB ? legacy(onB) : legacyA;
+    const shown = legacyA && legacyB ? 'fast' : preset.get();
+    const presetTag = legacyA !== legacyB && shown !== 'fast'
+      ? `${inferencePresetLabel(shown)} (${legacyA ? 'A' : 'B'}: Fast)`
+      : shown !== DEFAULT_INFERENCE_PRESET ? inferencePresetLabel(shown) : null;
+    const parts = [presetTag, modeTag, precTag].filter(Boolean);
+    return parts.length ? parts.join(' · ') : null;
   });
   const displayMode = computed<InferenceMode>(() => {
     const m = modeConfig.get().mode;
@@ -106,14 +116,16 @@ export function useInferenceOptions(input: UseInferenceOptionsInput) {
   });
 
   function restore(saved: InferenceConfig) {
+    preset.set(normalizeInferencePreset(saved.preset));
     mode.set(saved.mode); tileSize.set(saved.tile.tileSize); overlap.set(saved.tile.overlap); fullImage.set(saved.tile.fullImage);
     hflip.set(saved.tta.hflip); scalePreset.set(ttaScalePreset(saved.tta.scales)); precision.set(normalizeBrowserPrecision(saved.precision));
   }
 
   return {
-    mode, displayMode, tileSize, overlap, fullImage, hflip, scalePreset, precision,
+    preset, mode, displayMode, tileSize, overlap, fullImage, hflip, scalePreset, precision,
     hasBrowserBackend, hasWebGpuBackend, engineInfo, activePrecisionFallback, precisionFor,
     config, availability, effective, effectiveKey, effectiveMeta, badge, availabilityFor, effectiveFor,
+    setPreset: (next: InferencePreset) => preset.set(normalizeInferencePreset(next)),
     setMode: (next: InferenceMode) => { const a = availability.peek(); if ((next === 'sahi' && !a.sahi) || (next === 'tta' && !a.tta)) return; mode.set(next); },
     restore, reset: () => restore(DEFAULT_INFERENCE_CONFIG),
   };
@@ -125,7 +137,10 @@ const TILE_SIZE_SEG = TILE_SIZE_OPTIONS.map((px) => ({ value: String(px), label:
 const OVERLAP_SEG = TILE_OVERLAP_OPTIONS.map((v) => ({ value: String(v), label: `${Math.round(v * 100)}%` }));
 const TTA_SCALE_SEG: { value: TtaScalePreset; label: string }[] = [{ value: 'multi', label: '3 scales' }, { value: 'single', label: '1.0× only' }];
 
-export default function InferenceOptions(props: { ctrl: InferenceOptionsController; inline?: boolean }) {
+export default function InferenceOptions(props: {
+  ctrl: InferenceOptionsController; inline?: boolean; profiler?: PresetProfilerController;
+  effective?: Prediction['effective']; profileDisabled?: boolean;
+}) {
   const open = signal(false), noteId = `inf-note-${createUniqueId()}`;
   const modeValue = { get: () => props.ctrl.displayMode.get(), set: (v: InferenceMode) => props.ctrl.setMode(v) };
   const tileSizeValue = { get: () => String(props.ctrl.tileSize.get()), set: (v: string) => props.ctrl.tileSize.set(Number(v)) };
@@ -149,6 +164,15 @@ export default function InferenceOptions(props: { ctrl: InferenceOptionsControll
 
   return (
     <div class="inf-opt" class:inline={!!props.inline} data-inference-options>
+      {props.profiler ? (
+        <PresetProfile
+          preset={props.ctrl.preset}
+          setPreset={props.profiler.selectPreset}
+          effective={props.effective}
+          profiler={props.profiler}
+          disabled={props.profileDisabled}
+        />
+      ) : null}
       <button type="button" class="inf-toggle" aria-expanded={open.get()} onclick={() => open.set(!open.peek())}>
         <ChevronRight size={14} class={open.get() ? 'chev open' : 'chev'} aria-hidden="true" />
         <span class="inf-title">Inference options</span>
@@ -190,7 +214,7 @@ css`
   .inf-toggle :global(svg.chev) { flex-shrink: 0; color: var(--text-tertiary); transition: transform var(--dur-fast) var(--ease-standard); }
   .inf-toggle :global(svg.chev.open) { transform: rotate(90deg); }
   .inf-title { font-size: var(--type-base-size); line-height: var(--type-base-line); font-weight: var(--weight-medium); color: var(--text-primary); }
-  .inf-badge { margin-left: auto; font-size: var(--type-sm-size); color: var(--text-tertiary); white-space: nowrap; }
+  .inf-badge { margin-left: auto; font-size: var(--type-sm-size); color: var(--text-tertiary); text-align: right; white-space: normal; }
   .inf-badge.active { padding: 0 var(--space-2); border-radius: var(--radius-sm); background: var(--accent-muted); color: var(--accent-text); font-weight: var(--weight-medium); }
   .inf-body, .inf-group { display: grid; gap: var(--space-3); }
   .inf-body { padding-top: var(--space-1); }

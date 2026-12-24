@@ -3,7 +3,10 @@ import { computed, effect, onCleanup, onWindow, signal, untrack, type MediaQuery
 import { hub } from '$lib/api/index';
 import { modelsResource, refreshOnModelsChange } from '$lib/api/models';
 import { Resource } from '$lib/api/resource';
-import { FEATURE_WORLD_MODELS, type Dataset, type DatasetImage as Img, type Model, type Prediction, type Run } from '$lib/api/types';
+import {
+  FEATURE_INFERENCE_PRESETS, FEATURE_INFERENCE_PROFILE, FEATURE_WORLD_MODELS,
+  type Dataset, type DatasetImage as Img, type Model, type Prediction, type Run,
+} from '$lib/api/types';
 import { archFamily, archScaleRank } from '$lib/arch';
 import { sentence } from '$lib/format';
 import { hasWebGpu, inferenceShortTag, NO_WASM, probeWasm, servedBy, wasmFromFeatures, wasmFromSystem, type BrowserEngine } from '$lib/inference/browser';
@@ -14,7 +17,7 @@ import { toast } from '$lib/ui/toast';
 import { noDatasetsYet, refreshOnDatasetChange } from '../firstStep';
 import { isVideoFile } from './media';
 import { hasPerClassConf, perClassConfForExport } from './perClassConf';
-import { BACKEND_NAME, DEFAULTS, looksLikeFolo, sourceImageKey, type Det, type RunOn, type Source } from './predict';
+import { BACKEND_NAME, DEFAULTS, isEngineSuppressed, looksLikeFolo, playgroundEffective, sourceImageKey, type Det, type RunOn, type Source } from './predict';
 
 export type { Det };
 export type Seg = 'file' | 'dataset' | 'video' | 'webcam';
@@ -139,7 +142,10 @@ export function predictionJson(pred: Prediction | null, hasResult: boolean, kept
   return {
     model_id: pred.model_id, image: pred.image,
     boxes: kept.map((b) => ({ ...(b.track_id !== undefined ? { track_id: b.track_id } : {}), class: b.class, name: b.name, score: b.score, x1: b.x1, y1: b.y1, x2: b.x2, y2: b.y2 })),
-    timing: pred.timing, device: pred.device, ...(pred.inference ? { inference: pred.inference } : {}), filter: exportFilterJson(filter),
+    timing: pred.timing, device: pred.device,
+    ...(pred.inference ? { inference: pred.inference } : {}),
+    ...(pred.effective ? { effective: playgroundEffective(pred, filter.iou, filter.o2o) } : {}),
+    filter: exportFilterJson({ ...filter, iou: isEngineSuppressed(pred) ? pred.effective!.iou : filter.iou }),
   };
 }
 
@@ -263,12 +269,22 @@ export function useWasmAvailability(runOn: Signal<RunOn>, needRealWasm?: () => b
     if (hub.api.mock || hub.serverMock === true || hub.offline) return false;
     return hub.features !== null ? hub.features.includes('predict_options') : !!system.data?.features?.includes('predict_options');
   });
+  const serverPresets = computed(() => {
+    if (hub.offline) return false;
+    const feats = hub.features ?? system.data?.features ?? null;
+    return feats === null ? true : feats.includes(FEATURE_INFERENCE_PRESETS);
+  });
+  const serverProfile = computed(() => {
+    if (hub.offline) return false;
+    const feats = hub.features ?? system.data?.features ?? null;
+    return feats === null ? true : feats.includes(FEATURE_INFERENCE_PROFILE);
+  });
   const hasWorldModels = computed(() =>
     hub.features !== null
       ? hub.features.includes(FEATURE_WORLD_MODELS)
       : !!system.data?.features?.includes(FEATURE_WORLD_MODELS),
   );
-  return { system, webgpu, browserOff, trackerBrowserOff, runOnNote, serverPredictOptions, hasWorldModels };
+  return { system, webgpu, browserOff, trackerBrowserOff, runOnNote, serverPredictOptions, serverPresets, serverProfile, hasWorldModels };
 }
 
 export function useLocalWeights(input: { modelAId: () => string | null; modelBId: () => string | null; isDestroyed: () => boolean }) {

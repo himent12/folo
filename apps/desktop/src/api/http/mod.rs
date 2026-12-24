@@ -488,6 +488,7 @@ impl Backend for HttpBackend {
         fn dataset(&self, id: &str) -> Dataset => get(&format!("/datasets/{}", seg(id)));
         fn models(&self) -> Vec<Model> => get_field("/models", folo_api::ModelList, models);
         fn model_eval(&self, id: &str) -> ModelEval => get(&format!("/models/{}/eval", seg(id)));
+        fn profile_model(&self, id: &str, req: &InferenceProfileRequest) -> InferenceProfileReport => post_slow(&format!("/models/{}/profile", seg(id)), req);
         fn runs(&self) -> Vec<Run> => get_field("/runs", folo_api::RunList, runs);
         fn run(&self, id: &str) -> Run => get(&format!("/runs/{}", seg(id)));
         fn create_run(&self, config: TrainConfig) -> Run => post("/runs", &config);
@@ -837,6 +838,7 @@ impl Backend for HttpBackend {
 
     fn predict(&self, req: &PredictRequest) -> ApiResult<PredictResponse> {
         let per_class = req.per_class_conf.as_ref().filter(|m| !m.is_empty());
+        let wire_iou = (req.iou_override || req.preset.is_none()).then_some(req.iou);
         match &req.input {
             PredictInput::Dataset { dataset_id, image_id } => {
                 #[derive(serde::Serialize)]
@@ -845,11 +847,14 @@ impl Backend for HttpBackend {
                     dataset_id: &'a str,
                     image_id: &'a str,
                     #[serde(skip_serializing_if = "Option::is_none")]
+                    preset: Option<InferencePreset>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
                     tile: Option<&'a folo_vision::TileConfig>,
                     #[serde(skip_serializing_if = "Option::is_none")]
                     tta: Option<&'a folo_vision::TtaConfig>,
                     conf: f32,
-                    iou: f32,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    iou: Option<f32>,
                     max_det: u32,
                     #[serde(skip_serializing_if = "Option::is_none")]
                     per_class_conf: Option<&'a P>,
@@ -862,10 +867,11 @@ impl Backend for HttpBackend {
                         model_id: &req.model_id,
                         dataset_id,
                         image_id,
+                        preset: req.preset,
                         tile: req.options.tile.as_ref(),
                         tta: req.options.tta.as_ref(),
                         conf: req.conf,
-                        iou: req.iou,
+                        iou: wire_iou,
                         max_det: req.max_det,
                         per_class_conf: per_class,
                         conf_inclusive: req.conf_inclusive,
@@ -885,10 +891,15 @@ impl Backend for HttpBackend {
                 for (k, v) in [
                     ("model_id", req.model_id.as_str()),
                     ("conf", &req.conf.to_string()),
-                    ("iou", &req.iou.to_string()),
                     ("max_det", &req.max_det.to_string()),
                 ] {
                     field(k, v);
+                }
+                if let Some(preset) = req.preset {
+                    field("preset", preset.as_str());
+                }
+                if let Some(iou) = wire_iou {
+                    field("iou", &iou.to_string());
                 }
                 if let Some(encoded) = per_class.and_then(|m| serde_json::to_string(m).ok()) {
                     field("per_class_conf", &encoded);

@@ -90,11 +90,51 @@ describe('BrowserEngine', () => {
     const pSahi = await ep.predict({ ...req('m1', null, 'cpu'), precision: 'f32', inference: { ...DEFAULT_INFERENCE_CONFIG, mode: 'sahi', tile: { tileSize: 512, overlap: 0.3, fullImage: false } } });
     const pTta = await ep.predict({ ...req('m1', null, 'webgpu'), precision: 'int8', inference: { ...DEFAULT_INFERENCE_CONFIG, mode: 'tta', tta: { hflip: true, scales: [0.83, 1.0] } } });
     expect([ep.capabilities, detectorInfoBadge(ep.infoFor(p1)), pSahi.inference?.mode, pTta.inference?.mode, ep.infoFor(pTta)?.precisionFallback, ep.precisionFor(p1)])
-      .toEqual([{ tiled: true, tta: true, tracker: false }, 'folo2-n · FOLO v2 · o2o · IoU head · INT8', 'sahi', 'tta', 'int8 runs on CPU', 'auto']);
+      .toEqual([{ tiled: true, tta: true, tracker: false, profile: false }, 'folo2-n · FOLO v2 · o2o · IoU head · INT8', 'sahi', 'tta', 'int8 runs on CPU', 'auto']);
     const cloned = { ...p1 }; ep.copyPredictionInfo(p1, cloned); expect(ep.infoFor(cloned)?.precision).toBe('int8');
     const eOld = new BrowserEngine(async () => fakeWasm().mod, pixels);
     for (const [mode, code] of [['sahi', 'wasm_sahi_unsupported'], ['tta', 'wasm_tta_unsupported']] as const)
       await expect(eOld.predict({ ...req('m1', null), inference: { ...DEFAULT_INFERENCE_CONFIG, mode } })).rejects.toMatchObject({ status: 501, code });
+    await expect(eOld.profile({ ...req('m1', null) })).rejects.toMatchObject({ status: 501, code: 'wasm_profile_unsupported' });
+
+    const seenProf: unknown[][] = [];
+    const seenPresetDetect: (WasmDetectOptions | undefined)[] = [];
+    const wasmEff = {
+      preset: 'balanced' as const, task: 'predict' as const, imgsz: 640, rect: true, conf: 0.01, iou: 0.78, max_det: 1000,
+      multi_label: false, head: 'o2m' as const, fusion: 'sebf' as const, fusion_iou: 0.75, score: 'dfl-rank' as const,
+      nms_kind: 'standard' as const, nms_sigma: null, iou_alpha: 0.5, refine_edges: false, checkpoint_profile: 'coco_o2m',
+    };
+    const wProf = fakeWasm({
+      onLoad: (o) => ({
+        detect: async (_img, _w, _h, dOpts) => {
+          seenPresetDetect.push(dOpts);
+          return { ...mkPred(o.modelId, o.backend), effective: wasmEff };
+        },
+        profile: async (...args: unknown[]) => {
+          seenProf.push(args);
+          const profOpts = (args.length > 1 ? args[3] : args[0]) as { budgetMs?: number; overridePreset?: 'fast' | 'balanced' | 'accurate' } | undefined;
+          return {
+            model_id: o.modelId, arch: 'folo-n', device: o.backend === 'webgpu' ? 'gpu:0' : 'cpu', precision: 'f32',
+            task: 'predict', probe_size: { width: 640, height: 480 }, probe_source: args.length > 1 ? 'image' : 'synthetic',
+            warmup: 3, repeats: 10, budget_ms: profOpts?.budgetMs ?? null, presets: [], recommended: 'balanced',
+            selected: profOpts?.overridePreset ?? 'balanced', overridden: profOpts?.overridePreset != null,
+            meets_budget: true, reason: 'balanced meets budget', backend: o.backend,
+          };
+        },
+      }),
+    });
+    const eProf = new BrowserEngine(async () => wProf.mod, pixels);
+    const predPreset = await eProf.predict({
+      ...req('m1', null, 'cpu'),
+      options: { preset: 'balanced', conf: 0.01, maxDet: 1000 },
+    });
+    expect(seenPresetDetect[0]).toEqual({ preset: 'balanced', conf: 0.01, maxDet: 1000 });
+    expect(seenPresetDetect[0]?.iou).toBeUndefined();
+    expect(predPreset.effective).toEqual(wasmEff);
+    const profSyn = await eProf.profile({ modelId: 'm1', file: null, download: async () => new ArrayBuffer(8), tag: '"t1"', backend: 'cpu', options: { budgetMs: 16.7, overridePreset: 'fast' } });
+    const profImg = await eProf.profile({ modelId: 'm1', file: null, download: async () => new ArrayBuffer(8), tag: '"t1"', backend: 'cpu', image: async () => new Blob(), imageKey: 'img1', options: { budgetMs: 16.7 } });
+    expect([eProf.capabilities.profile, profSyn.probe_source, profSyn.selected, profSyn.overridden, profImg.probe_source, seenProf.length]).toEqual([true, 'synthetic', 'fast', true, 'image', 2]);
+    expect(seenProf[0]?.[0]).toEqual({ budgetMs: 16.7, overridePreset: 'fast' });
 
     const answer = (types: Record<string, string | null>) => {
       const calls: string[] = [];

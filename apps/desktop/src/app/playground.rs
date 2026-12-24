@@ -105,7 +105,7 @@ pub(super) fn batch_item_meta(
     PlayPredMeta {
         image_gen,
         model_id: res.model_id.clone(),
-        iou_bits: res.iou_bits,
+        iou: res.iou,
         target: res.target,
         floor: res.floor,
         candidate_cutoff: res.candidate_cutoff,
@@ -219,24 +219,38 @@ impl FoloApp {
     }
 
     /// Builds a `PredictRequest` and its effective confidence floor from current Playground settings.
-    pub(super) fn build_predict_request(
+    pub(crate) fn build_predict_request(
         &self,
         model_id: String,
         input: PredictInput,
         per_class: &BTreeMap<u32, f32>,
     ) -> (PredictRequest, f32, Option<EnhancedFilter>) {
+        let preset = (!self.play_server_lacks_presets()).then_some(self.play_inference.preset);
         if self.play_inference.active().is_some() {
             let e2e = self.store.model(&model_id).is_some_and(|m| self.model_e2e(m));
-            let filter = EnhancedFilter::new(if e2e { 1. } else { self.play_iou }, self.play_conf, per_class);
+            let filter = EnhancedFilter::new(
+                if e2e || preset.is_some() { 1. } else { self.play_iou },
+                self.play_conf,
+                per_class,
+            );
             let conf = filter.floor();
             let floor = if per_class.is_empty() { conf } else { self.play_conf };
             let req = PredictRequest {
                 model_id,
                 input,
+                preset,
                 conf,
-                iou: 1.,
+                iou: if preset.is_some() { self.play_iou } else { 1. },
+                iou_override: self.play_iou_override,
                 max_det: CANDIDATES,
-                options: self.play_inference.options(1., CANDIDATES),
+                options: self.play_inference.options(
+                    if preset.is_none() {
+                        Some(0.7)
+                    } else {
+                        self.play_iou_override.then_some(self.play_iou)
+                    },
+                    CANDIDATES,
+                ),
                 per_class_conf: None,
                 conf_inclusive: false,
             };
@@ -248,8 +262,10 @@ impl FoloApp {
             PredictRequest {
                 model_id,
                 input,
+                preset,
                 conf,
                 iou: self.play_iou,
+                iou_override: self.play_iou_override,
                 max_det,
                 options: Default::default(),
                 per_class_conf,
@@ -290,7 +306,7 @@ impl FoloApp {
             candidate_cutoff: None,
             image_gen: self.play_image_gen,
             model_id: model,
-            iou_bits: self.play_iou.to_bits(),
+            iou: self.play_iou_setting(),
             target: self.play_target,
             floor,
             per_class_conf: per_class.clone(),
@@ -302,6 +318,7 @@ impl FoloApp {
             move |api| execute_predict(api, &req, filter, target, generation, &ticket),
             move |this, r, cx| {
                 let pred = r.map(|(pred, cutoff)| {
+                    meta.iou = meta.iou.resolved(&pred);
                     meta.candidate_cutoff = cutoff;
                     pred
                 });
@@ -349,7 +366,7 @@ impl FoloApp {
         self.clear_stage_hover(is_b);
     }
 
-    pub(super) fn note_unreachable<T>(&mut self, r: &ApiResult<T>) {
+    pub(crate) fn note_unreachable<T>(&mut self, r: &ApiResult<T>) {
         if let Err(e) = r
             && e.code == "server_unreachable"
         {
@@ -424,6 +441,7 @@ impl FoloApp {
         if self.play_model.as_deref() != Some(id.as_str()) {
             let prev_classes = self.play_shown_model().map(|m| m.classes.clone());
             self.play_class = None;
+            self.play_profile.clear();
             self.remap_play_thresholds_for_model(prev_classes, Some(id.as_str()));
             if reset_batch {
                 self.clear_play_hover();
@@ -532,6 +550,7 @@ impl FoloApp {
     }
 
     fn reset_stage(&mut self, next: Option<PlayImage>) -> Option<Arc<folo_ui::RenderImage>> {
+        self.play_profile.clear();
         self.play_image_gen += 1;
         let old = std::mem::replace(&mut self.play_image, next).map(|p| p.image);
         self.clear_play_hover();
@@ -606,6 +625,8 @@ impl FoloApp {
             return;
         }
         self.play_target = target;
+        self.reconcile_play_preset();
+        self.play_profile.clear();
         if self.play_inference_unavailable().is_some() && self.play_inference.active().is_some() {
             self.play_inference.standard();
             self.refresh_play_inference(cx);
@@ -753,6 +774,7 @@ impl FoloApp {
         self.clear_play_hover();
         self.play_thresholds.per_class.clear();
         self.play_thresholds.clear_feedback();
+        self.play_profile.clear();
         self.play_fetched_per_class.clear();
         self.play_thresh_import_seq += 1;
     }
@@ -787,14 +809,17 @@ impl FoloApp {
 
     /// Commits a Playground NMS IoU change: invalidates mismatched batch work and reruns predictions.
     pub(crate) fn on_play_iou_changed(&mut self, cx: &mut Context<Self>) {
-        if (self.play_iou - self.play_iou_committed).abs() <= 1e-4 {
+        if (self.play_iou - self.play_iou_committed).abs() <= 1e-4
+            && (self.play_iou_override || self.play_differing_ious() == [None, None])
+        {
             return;
         }
         self.play_iou_committed = self.play_iou;
+        self.play_iou_override = true;
         let e2e = self.play_a_e2e();
         self.cancel_play_batch();
         if !e2e {
-            self.play_batch.invalidate_mismatched_iou(self.play_iou);
+            self.play_batch.invalidate_mismatched_iou(self.play_iou_setting());
         }
         if !self.reconcile_play_batch_active(cx) {
             self.run_stage_predict(cx);
