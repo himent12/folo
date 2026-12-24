@@ -27,7 +27,7 @@ pub use file::{
 };
 pub use meta::{
     FOLO2_SPEC, FOLO2_SPEC_LEGACY, FORMAT_VERSION, FileKind, FloatDType, Metadata, Metrics, ModelConfig,
-    scale_row, scale_row_v2, scale_row_v2_spec,
+    scale_row, scale_row_v2, scale_row_v2_spec, scale_row_v2_spec_wide,
 };
 pub use publish::{TEMP_PREFIX, publish_free, publish_new, temp_path};
 pub use replace::{RenameRetry, rename_over, rename_over_observed, rename_over_with};

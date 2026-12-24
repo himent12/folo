@@ -281,12 +281,18 @@ impl FoloV2Model {
             per_img
         };
 
+        let want_cls_ctx = fdr.cls_proj.is_some();
         let boxed: Vec<Vec<ImageCandidates>> = if o2o {
-            let found: Vec<(Tensor, Vec<Vec<Found>>)> = (0..3)
+            let found: Vec<(Tensor, Option<Tensor>, Vec<Vec<Found>>)> = (0..3)
                 .into_par_iter()
                 .map(|l| {
                     with_no_grad(|| {
-                        let cls = self.head.forward_cls_level(l, &feats[l], true)?;
+                        let (cls, feat_cls) = if want_cls_ctx {
+                            let (c, fc) = self.head.forward_cls_level_with_feat(l, &feats[l], true)?;
+                            (c, Some(fc))
+                        } else {
+                            (self.head.forward_cls_level(l, &feats[l], true)?, None)
+                        };
                         let per_img = filter_level(extract_cls_candidates(
                             &cls,
                             b,
@@ -294,23 +300,24 @@ impl FoloV2Model {
                             self.head.num_classes,
                             pre_conf,
                         )?);
-                        Ok::<_, Error>((cls, per_img))
+                        Ok::<_, Error>((cls, feat_cls, per_img))
                     })
                 })
                 .collect::<Result<_>>()?;
-            if found.iter().all(|(_, lv)| lv.iter().all(Vec::is_empty)) {
+            if found.iter().all(|(_, _, lv)| lv.iter().all(Vec::is_empty)) {
                 return Ok(vec![ImageCandidates::empty(cfg.wants, cfg.want_strides); b]);
             }
             (0..3)
                 .into_par_iter()
                 .map(|l| {
                     with_no_grad(|| {
-                        if found[l].1.iter().all(Vec::is_empty) {
+                        if found[l].2.iter().all(Vec::is_empty) {
                             return Ok(vec![ImageCandidates::empty(cfg.wants, cfg.want_strides); b]);
                         }
                         let (bx0, feat_box) =
                             self.head.levels[l].box_branch.forward_box_only_with_feat(&feats[l])?;
-                        let h = fdr.step_hidden(0, &feat_box, &bx0)?;
+                        let cls_ctx = fdr.project_cls_ctx(found[l].1.as_ref())?;
+                        let h = fdr.step_hidden_with_cls(0, &feat_box, &bx0, cls_ctx.as_ref())?;
                         self.eval_fdr1_sites_level_cpu(
                             fdr,
                             l,
@@ -318,7 +325,7 @@ impl FoloV2Model {
                             &bx0,
                             &h,
                             &found[l].0,
-                            &found[l].1,
+                            &found[l].2,
                             offsets[l],
                             cfg,
                         )
@@ -340,7 +347,17 @@ impl FoloV2Model {
                 || {
                     (0..3)
                         .into_par_iter()
-                        .map(|l| with_no_grad(|| self.head.levels[l].cls_branch.forward(&feats[l])))
+                        .map(|l| {
+                            with_no_grad(|| {
+                                if want_cls_ctx {
+                                    let (c, fc) =
+                                        self.head.levels[l].cls_branch.forward_with_feat(&feats[l])?;
+                                    Ok((c, Some(fc)))
+                                } else {
+                                    Ok((self.head.levels[l].cls_branch.forward(&feats[l])?, None))
+                                }
+                            })
+                        })
                         .collect::<Result<Vec<_>>>()
                 },
             );
@@ -350,8 +367,9 @@ impl FoloV2Model {
                 .map(|l| {
                     with_no_grad(|| {
                         let (bx0, feat_box) = &box_res[l];
-                        let cx0 = &cls_res[l];
-                        let h = fdr.step_hidden(0, feat_box, bx0)?;
+                        let (cx0, feat_cls) = &cls_res[l];
+                        let cls_ctx = fdr.project_cls_ctx(feat_cls.as_ref())?;
+                        let h = fdr.step_hidden_with_cls(0, feat_box, bx0, cls_ctx.as_ref())?;
                         let cx1 = LoopedFdrHead::apply_delta(&fdr.cls_delta, &h, cx0)?;
                         let need = filter_level(extract_cls_candidates(
                             &cx1,

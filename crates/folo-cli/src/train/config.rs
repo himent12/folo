@@ -87,6 +87,11 @@ pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfi
             "v2_fullpad",
             "v2_fdr_loops",
             "v2_mhc_neck",
+            "v2_wide_p5",
+            "v2_spatial_pe",
+            "v2_area_attn",
+            "v2_aifi_layers",
+            "v2_fdr_cls_ctx",
             "transfer_bias_lr_cap",
         ] {
             root.entry(key).or_insert(serde_json::Value::Null);
@@ -200,6 +205,28 @@ mod tests {
         assert_eq!(cfg.loss.tal.stal_min_px, 16.0);
         assert_eq!(cfg.loss.golsd_weight, 0.5);
         assert_eq!(cfg.loss.golsd_temp, 2.5);
+
+        let frontier = apply_sets(
+            TrainConfig::for_arch("folo2-l"),
+            &[
+                "v2_wide_p5=true".into(),
+                "v2_spatial_pe=true".into(),
+                "v2_area_attn=true".into(),
+                "v2_aifi_layers=2".into(),
+                "v2_fdr_cls_ctx=true".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                frontier.v2_wide_p5,
+                frontier.v2_spatial_pe,
+                frontier.v2_area_attn,
+                frontier.v2_aifi_layers,
+                frontier.v2_fdr_cls_ctx
+            ),
+            (Some(true), Some(true), Some(true), Some(2), Some(true))
+        );
 
         let parsed = <crate::cli::FusionArg as clap::ValueEnum>::from_str("w2", true).unwrap();
         assert_eq!(folo_vision::fusion::BoxFusion::from(parsed), folo_vision::fusion::BoxFusion::W2);

@@ -2,19 +2,22 @@
 //!
 //! Inspired by D-FINE (ICLR 2025) Fine-Grained Distribution Refinement and weight-shared looped depth:
 //! given coarse step-0 box DFL logits `L^(0) [B, 4·reg_max, H, W]`, class logits `C^(0) [B, nc, H, W]`,
-//! optional IoU quality logits `I^(0) [B, 1, H, W]`, and the pre-output box feature map `feat_box
-//! [B, c_box, H, W]`, each refinement iteration `k = 0..loops`:
+//! optional IoU quality logits `I^(0) [B, 1, H, W]`, the pre-output box feature map `feat_box [B, c_box, H, W]`,
+//! and optional classification feature context `feat_cls [B, c_cls, H, W]` (when `fdr_cls_ctx == true`),
+//! each refinement iteration `k = 0..loops`:
 //! 1. Extracts an 8-channel scale-invariant localization summary `[B, 8, H, W]` from `P^(k) = softmax(L^(k))`:
 //!    4 normalized expected edge distances in `[0, 1]` and 4 normalized edge Shannon entropies in `[0, 1]`.
 //! 2. Runs a compact weight-shared residual adapter across all pyramid levels and loop steps:
-//!    `Conv1×1(c_box + 8 → c_box) → SiLU → Conv3×3_dw(c_box) → per-step FiLM → SiLU`,
+//!    `SiLU(Conv1×1(c_box + 8 → c_box) [+ cls_proj(feat_cls)]) → Conv3×3_dw(c_box) → per-step FiLM → SiLU`,
 //!    followed by zero-initialized `1×1` output heads predicting residual logit refinements `ΔL`, `ΔC`,
 //!    and optional `ΔI`.
 //!
-//! Because output deltas are zero-initialized and weights are shared across pyramid levels and iterations,
-//! step 0 reproduces standard FOLO v2 identically while adding `< 18,000` fused parameters even on 80-class
-//! models. During training, intermediate loop box logits (`L^(0)..L^(K-1)`) are returned for GO-LSD
-//! self-distillation ([`crate::loss::go_lsd_loss`]).
+//! Because output deltas (and optional bias-free `cls_proj`) are zero-initialized and weights are shared
+//! across pyramid levels and iterations, step 0 reproduces standard FOLO v2 identically. During training,
+//! intermediate loop box logits (`L^(0)..L^(K-1)`) are returned for GO-LSD self-distillation
+//! ([`crate::loss::go_lsd_loss`]).
+
+mod summary;
 
 use std::sync::RwLock;
 
@@ -22,6 +25,9 @@ use folo_core::{DType, Device, Tensor, TensorId, UnaryOp, is_grad_enabled, no_gr
 use folo_nn::{Conv2d, Conv2dConfig, Error, Forward, Module, ModuleList, Result, TensorKind, init};
 
 use crate::model::blocks::Init;
+use summary::{fdr_summary_canonical, fdr_summary_ref};
+
+pub use summary::fdr_summary;
 
 /// Per-iteration FiLM modulation parameters for [`LoopedFdrHead`].
 ///
@@ -72,280 +78,13 @@ impl Module for FdrStepFilm {
     }
 }
 
-fn zero_conv1x1(c_in: usize, c_out: usize, rng: &mut folo_core::rng::Rng) -> Result<Conv2d> {
-    let conv = Conv2d::new(Conv2dConfig::new(c_in, c_out, 1), rng);
+fn zero_conv1x1(c_in: usize, c_out: usize, bias: bool, rng: &mut folo_core::rng::Rng) -> Result<Conv2d> {
+    let conv = Conv2d::new(Conv2dConfig::new(c_in, c_out, 1).bias(bias), rng);
     init::constant_(&conv.weight, 0.0)?;
     if let Some(b) = &conv.bias {
         init::constant_(b, 0.0)?;
     }
     Ok(conv)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn fdr_summary_side_scalar(
-    src_side: &[f32],
-    reg_max: usize,
-    hw: usize,
-    start: usize,
-    end: usize,
-    inv_rm1: f32,
-    inv_log_r: f32,
-    dst_dist: &mut [f32],
-    dst_ent: &mut [f32],
-) {
-    for p in start..end {
-        let mut m = f32::NEG_INFINITY;
-        let mut has_nan = false;
-        for k in 0..reg_max {
-            let v = src_side[k * hw + p];
-            if v.is_nan() {
-                has_nan = true;
-            }
-            if v > m {
-                m = v;
-            }
-        }
-        if has_nan || !m.is_finite() {
-            dst_dist[p] = f32::NAN;
-            dst_ent[p] = f32::NAN;
-            continue;
-        }
-        let mut z = 0.0f32;
-        let mut dist = 0.0f32;
-        let mut su = 0.0f32;
-        for k in 0..reg_max {
-            let u = src_side[k * hw + p] - m;
-            let e = u.exp();
-            z += e;
-            dist += e * k as f32;
-            if e > 0.0 {
-                su += e * u;
-            }
-        }
-        dst_dist[p] = (dist / z) * inv_rm1;
-        dst_ent[p] = (z.ln() - su / z).max(0.0) * inv_log_r;
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn fdr_summary_side_avx2(
-    src_side: &[f32],
-    reg_max: usize,
-    hw: usize,
-    inv_rm1: f32,
-    inv_log_r: f32,
-    dst_dist: &mut [f32],
-    dst_ent: &mut [f32],
-) -> usize {
-    use std::arch::x86_64::*;
-    let zero = _mm256_setzero_ps();
-    let one = _mm256_set1_ps(1.0);
-    let neg_inf = _mm256_set1_ps(f32::NEG_INFINITY);
-    let pos_inf = _mm256_set1_ps(f32::INFINITY);
-    let sign_mask = _mm256_set1_ps(-0.0);
-    let exp_lo = _mm256_set1_ps(-87.336_54);
-    let log2e = _mm256_set1_ps(std::f32::consts::LOG2_E);
-    let ln2_hi = _mm256_set1_ps(0.693_359_4);
-    let ln2_lo = _mm256_set1_ps(-2.121_944_4e-4);
-    let c2 = _mm256_set1_ps(0.5);
-    let c3 = _mm256_set1_ps(1.0 / 6.0);
-    let c4 = _mm256_set1_ps(1.0 / 24.0);
-    let c5 = _mm256_set1_ps(1.0 / 120.0);
-    let c6 = _mm256_set1_ps(1.0 / 720.0);
-    let c127 = _mm256_set1_epi32(127);
-
-    let sp = src_side.as_ptr();
-    let mut p = 0usize;
-    while p + 8 <= hw {
-        let mut m = neg_inf;
-        let mut any_nan = zero;
-        for k in 0..reg_max {
-            let v = unsafe { _mm256_loadu_ps(sp.add(k * hw + p)) };
-            any_nan = _mm256_or_ps(any_nan, _mm256_cmp_ps::<_CMP_UNORD_Q>(v, v));
-            m = _mm256_max_ps(m, v);
-        }
-        let abs_m = _mm256_andnot_ps(sign_mask, m);
-        let finite_m = _mm256_cmp_ps::<_CMP_LT_OQ>(abs_m, pos_inf);
-        if _mm256_movemask_ps(any_nan) != 0 || _mm256_movemask_ps(finite_m) != 0xFF {
-            fdr_summary_side_scalar(src_side, reg_max, hw, p, p + 8, inv_rm1, inv_log_r, dst_dist, dst_ent);
-            p += 8;
-            continue;
-        }
-        let mut z = zero;
-        let mut dist = zero;
-        let mut su = zero;
-        for k in 0..reg_max {
-            let v = unsafe { _mm256_loadu_ps(sp.add(k * hw + p)) };
-            let u = _mm256_sub_ps(v, m);
-            let active = _mm256_cmp_ps::<_CMP_GT_OQ>(u, exp_lo);
-            let uc = _mm256_max_ps(u, exp_lo);
-            let n = _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(_mm256_mul_ps(
-                uc, log2e,
-            ));
-            let r = _mm256_fnmadd_ps(n, ln2_lo, _mm256_fnmadd_ps(n, ln2_hi, uc));
-            let mut poly = _mm256_fmadd_ps(c6, r, c5);
-            poly = _mm256_fmadd_ps(poly, r, c4);
-            poly = _mm256_fmadd_ps(poly, r, c3);
-            poly = _mm256_fmadd_ps(poly, r, c2);
-            poly = _mm256_fmadd_ps(poly, r, one);
-            poly = _mm256_fmadd_ps(poly, r, one);
-            let ni = _mm256_cvtps_epi32(n);
-            let pow2n = _mm256_castsi256_ps(_mm256_slli_epi32::<23>(_mm256_add_epi32(ni, c127)));
-            let e = _mm256_and_ps(active, _mm256_mul_ps(poly, pow2n));
-            z = _mm256_add_ps(z, e);
-            if k > 0 {
-                dist = _mm256_fmadd_ps(e, _mm256_set1_ps(k as f32), dist);
-            }
-            let eu = _mm256_and_ps(active, _mm256_mul_ps(e, uc));
-            su = _mm256_add_ps(su, eu);
-        }
-        let mut za = [0.0f32; 8];
-        let mut da = [0.0f32; 8];
-        let mut sua = [0.0f32; 8];
-        unsafe {
-            _mm256_storeu_ps(za.as_mut_ptr(), z);
-            _mm256_storeu_ps(da.as_mut_ptr(), dist);
-            _mm256_storeu_ps(sua.as_mut_ptr(), su);
-        }
-        for lane in 0..8 {
-            let zv = za[lane];
-            dst_dist[p + lane] = (da[lane] / zv) * inv_rm1;
-            dst_ent[p + lane] = (zv.ln() - sua[lane] / zv).max(0.0) * inv_log_r;
-        }
-        p += 8;
-    }
-    p
-}
-
-fn fdr_summary_cpu(box_logits: &Tensor, reg_max: usize) -> Result<Tensor> {
-    let l_f32 = if box_logits.dtype() == DType::F32 {
-        box_logits.clone()
-    } else {
-        box_logits.to_dtype(DType::F32)?
-    };
-    let (b, _, h, w) = l_f32.dims4()?;
-    let hw = h * w;
-    if b == 0 || hw == 0 {
-        return Ok(Tensor::zeros([b, 8, h, w]));
-    }
-    let inv_rm1 = 1.0f32 / (reg_max - 1) as f32;
-    let inv_log_r = 1.0f32 / (reg_max as f32).ln();
-    let mut out = folo_core::cpu::take_buffer(b * 8 * hw);
-    #[cfg(target_arch = "x86_64")]
-    let use_avx2 = std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma");
-    l_f32.with_f32_slice(|src| {
-        for bi in 0..b {
-            let out_b = &mut out[bi * 8 * hw..(bi + 1) * 8 * hw];
-            let (dist_all, ent_all) = out_b.split_at_mut(4 * hw);
-            for side in 0..4 {
-                let s0 = (bi * 4 + side) * reg_max * hw;
-                let src_side = &src[s0..s0 + reg_max * hw];
-                let dst_dist = &mut dist_all[side * hw..(side + 1) * hw];
-                let dst_ent = &mut ent_all[side * hw..(side + 1) * hw];
-                #[cfg(target_arch = "x86_64")]
-                let done = if use_avx2 && hw >= 8 {
-                    // SAFETY: AVX2+FMA detected above and slices cover `reg_max * hw` / `hw`.
-                    unsafe {
-                        fdr_summary_side_avx2(src_side, reg_max, hw, inv_rm1, inv_log_r, dst_dist, dst_ent)
-                    }
-                } else {
-                    0
-                };
-                #[cfg(not(target_arch = "x86_64"))]
-                let done = 0usize;
-                if done < hw {
-                    fdr_summary_side_scalar(
-                        src_side, reg_max, hw, done, hw, inv_rm1, inv_log_r, dst_dist, dst_ent,
-                    );
-                }
-            }
-        }
-    })?;
-    Ok(Tensor::from_vec(out, [b, 8, h, w])?)
-}
-
-fn fdr_summary_ref(box_logits: &Tensor, reg_max: usize, bins_norm: &Tensor) -> Result<Tensor> {
-    let (b, _, h, w) = box_logits.dims4()?;
-    let l_f32 = if box_logits.dtype() == DType::F32 {
-        box_logits.clone()
-    } else {
-        box_logits.to_dtype(DType::F32)?
-    };
-    let l5 = l_f32.reshape([b, 4, reg_max, h, w])?;
-    let p = l5.softmax(2)?;
-    let log_p = l5.log_softmax(2)?;
-    let dist_norm = p.mul(bins_norm)?.sum(2, false)?;
-    let inv_log_r = -1.0f32 / (reg_max as f32).ln();
-    let zeros = Tensor::zeros_like(&p)?;
-    let safe_log_p = p.gt_scalar(0.0)?.where_cond(&log_p, &zeros)?;
-    let ent_norm = p.mul(&safe_log_p)?.sum(2, false)?.mul_scalar(inv_log_r)?;
-    Ok(Tensor::cat(&[&dist_norm, &ent_norm], 1)?)
-}
-
-fn is_canonical_bins_norm(bins_norm: &Tensor, reg_max: usize) -> bool {
-    if !bins_norm.device().is_cpu()
-        || bins_norm.dtype() != DType::F32
-        || bins_norm.dims() != [1, 1, reg_max, 1, 1]
-    {
-        return false;
-    }
-    let inv = 1.0f32 / (reg_max - 1) as f32;
-    bins_norm
-        .with_f32_slice(|bs| {
-            bs.len() == reg_max
-                && bs.iter().enumerate().all(|(r, &v)| v.to_bits() == (r as f32 * inv).to_bits())
-        })
-        .unwrap_or(false)
-}
-
-fn check_fdr_summary_input(box_logits: &Tensor, reg_max: usize) -> Result<()> {
-    if reg_max < 2 {
-        return Err(Error::Invalid(format!("fdr_summary: reg_max must be >= 2, got {reg_max}")));
-    }
-    let expected_c = reg_max
-        .checked_mul(4)
-        .ok_or_else(|| Error::Invalid(format!("fdr_summary: reg_max={reg_max} overflows 4*reg_max")))?;
-    let (_, c, _, _) = box_logits.dims4().map_err(|_| {
-        Error::Invalid(format!("fdr_summary: expected [B, 4*reg_max, H, W], got {:?}", box_logits.dims()))
-    })?;
-    if c != expected_c {
-        return Err(Error::Invalid(format!(
-            "fdr_summary: expected {expected_c} channels for reg_max={reg_max}, got {c}",
-        )));
-    }
-    Ok(())
-}
-
-/// Internal canonical inference-only `fdr_summary` (`bins_norm[r] = r / (reg_max - 1)`), dispatching the
-/// single-pass GPU (`folo_gpu::try_fdr_summary`) or CPU AVX2+FMA/scalar kernel directly into `out_dtype`.
-fn fdr_summary_canonical(box_logits: &Tensor, reg_max: usize, out_dtype: DType) -> Result<Option<Tensor>> {
-    check_fdr_summary_input(box_logits, reg_max)?;
-    if is_grad_enabled() {
-        return Ok(None);
-    }
-    if !box_logits.device().is_cpu() {
-        return Ok(folo_gpu::try_fdr_summary(box_logits, reg_max, out_dtype)?);
-    }
-    if out_dtype == DType::F32 {
-        return Ok(Some(fdr_summary_cpu(box_logits, reg_max)?));
-    }
-    Ok(None)
-}
-
-/// Extract the 8-channel scale-invariant localization summary `[B, 8, H, W]` (`F32`) from DFL box logits
-/// `box_logits [B, 4·reg_max, H, W]`:
-/// - channels `0..4`: normalized expected edge distance `E[r] / (reg_max - 1) ∈ [0, 1]` per side,
-/// - channels `4..8`: normalized Shannon entropy `H(P) / ln(reg_max) ∈ [0, 1]` per side.
-///
-/// Honors arbitrary caller-supplied `bins_norm`; dispatches the single-pass fused CPU path only when
-/// `!is_grad_enabled()` and `bins_norm` is proven identical to canonical `[0..reg_max] / (reg_max - 1)`.
-pub fn fdr_summary(box_logits: &Tensor, reg_max: usize, bins_norm: &Tensor) -> Result<Tensor> {
-    check_fdr_summary_input(box_logits, reg_max)?;
-    if !is_grad_enabled() && box_logits.device().is_cpu() && is_canonical_bins_norm(bins_norm, reg_max) {
-        return fdr_summary_cpu(box_logits, reg_max);
-    }
-    fdr_summary_ref(box_logits, reg_max, bins_norm)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -366,11 +105,14 @@ type FoldedDwEntry = (FoldedDwKey, Option<(Tensor, Tensor)>);
 /// Weight-shared Looped Fine-Grained Distribution Refinement adapter attached to [`super::LazyAlignHead`].
 ///
 /// Tensor names under `head.fdr.*`:
-/// `in_proj.{weight,bias}`, `dw_conv.{weight,bias}`, `step{k}.{step_gamma,bias}`,
-/// `box_delta.{weight,bias}`, `cls_delta.{weight,bias}`, optional `iou_delta.{weight,bias}`.
+/// `in_proj.{weight,bias}`, optional `cls_proj.weight`, `dw_conv.{weight,bias}`,
+/// `step{k}.{step_gamma,bias}`, `box_delta.{weight,bias}`, `cls_delta.{weight,bias}`,
+/// optional `iou_delta.{weight,bias}`.
 pub struct LoopedFdrHead {
     /// Feature + localization-summary projection `Conv1×1(c_box + 8 → c_box)`.
     pub in_proj: Conv2d,
+    /// Optional zero-initialized bias-free classification-context projection `Conv1×1(c_cls → c_box)`.
+    pub cls_proj: Option<Conv2d>,
     /// Local spatial context `Conv3×3_dw(c_box → c_box, groups = c_box)`.
     pub dw_conv: Conv2d,
     /// Per-iteration learned FiLM modulation (`loops` entries).
@@ -383,6 +125,8 @@ pub struct LoopedFdrHead {
     pub iou_delta: Option<Conv2d>,
     /// Box branch hidden width.
     pub c_box: usize,
+    /// Classification branch hidden width (`0` when `cls_proj` is `None`).
+    pub c_cls: usize,
     /// DFL bins per side.
     pub reg_max: usize,
     /// Number of detection classes.
@@ -397,7 +141,7 @@ pub struct LoopedFdrHead {
 }
 
 impl LoopedFdrHead {
-    /// Build a zero-output-initialized weight-shared `LoopedFdrHead`.
+    /// Build a zero-output-initialized weight-shared `LoopedFdrHead` (without `cls_proj`).
     pub fn new(
         c_box: usize,
         reg_max: usize,
@@ -406,35 +150,66 @@ impl LoopedFdrHead {
         iou_head: bool,
         init_ctx: &mut Init,
     ) -> Result<Self> {
+        Self::new_with_cls_ctx(c_box, 0, reg_max, num_classes, loops, iou_head, false, init_ctx)
+    }
+
+    /// Build a zero-output-initialized weight-shared `LoopedFdrHead`, optionally attaching zero-initialized
+    /// bias-free `cls_proj: Conv1×1(c_cls → c_box)` when `fdr_cls_ctx == true`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_cls_ctx(
+        c_box: usize,
+        c_cls: usize,
+        reg_max: usize,
+        num_classes: usize,
+        loops: usize,
+        iou_head: bool,
+        fdr_cls_ctx: bool,
+        init_ctx: &mut Init,
+    ) -> Result<Self> {
         if loops == 0 {
             return Err(Error::Invalid("LoopedFdrHead::new: loops must be >= 1".into()));
         }
         if reg_max < 2 {
             return Err(Error::Invalid(format!("LoopedFdrHead::new: reg_max must be >= 2, got {reg_max}")));
         }
+        if fdr_cls_ctx && c_cls == 0 {
+            return Err(Error::Invalid("LoopedFdrHead::new_with_cls_ctx: c_cls must be > 0".into()));
+        }
         let in_proj = Conv2d::new(Conv2dConfig::new(c_box + 8, c_box, 1), init_ctx.rng);
         let dw_conv = Conv2d::new(Conv2dConfig::new(c_box, c_box, 3).groups(c_box), init_ctx.rng);
         let steps = ModuleList::with_prefix("step", (0..loops).map(|_| FdrStepFilm::new(c_box)).collect());
-        let box_delta = zero_conv1x1(c_box, 4 * reg_max, init_ctx.rng)?;
-        let cls_delta = zero_conv1x1(c_box, num_classes, init_ctx.rng)?;
-        let iou_delta = iou_head.then(|| zero_conv1x1(c_box, 1, init_ctx.rng)).transpose()?;
+        let box_delta = zero_conv1x1(c_box, 4 * reg_max, true, init_ctx.rng)?;
+        let cls_delta = zero_conv1x1(c_box, num_classes, true, init_ctx.rng)?;
+        let iou_delta = iou_head.then(|| zero_conv1x1(c_box, 1, true, init_ctx.rng)).transpose()?;
+        // Allocate optional `cls_proj` after base FDR weights so enabling `fdr_cls_ctx` leaves base RNG identical.
+        let cls_proj = fdr_cls_ctx.then(|| zero_conv1x1(c_cls, c_box, false, init_ctx.rng)).transpose()?;
         let bins_data: Vec<f32> = (0..reg_max).map(|r| r as f32 / (reg_max - 1) as f32).collect();
         let bins_cache = RwLock::new(Tensor::from_vec(bins_data, [1, 1, reg_max, 1, 1])?);
         let dw_folded_cache = RwLock::new(vec![None; loops]);
         Ok(Self {
             in_proj,
+            cls_proj,
             dw_conv,
             steps,
             box_delta,
             cls_delta,
             iou_delta,
             c_box,
+            c_cls: if fdr_cls_ctx { c_cls } else { 0 },
             reg_max,
             num_classes,
             loops,
             bins_cache,
             dw_folded_cache,
         })
+    }
+
+    /// Pre-project `feat_cls [B, c_cls, H, W]` once per pyramid level via `cls_proj` when enabled.
+    pub(crate) fn project_cls_ctx(&self, feat_cls: Option<&Tensor>) -> Result<Option<Tensor>> {
+        match (&self.cls_proj, feat_cls) {
+            (Some(cp), Some(fc)) => Ok(Some(cp.forward(fc)?)),
+            _ => Ok(None),
+        }
     }
 
     pub(crate) fn bins_on(&self, dev: Device) -> Result<Tensor> {
@@ -483,7 +258,6 @@ impl LoopedFdrHead {
             let _g = no_grad();
             folo_core::with_autocast(false, || -> Result<Option<(Tensor, Tensor)>> {
                 if cfg!(target_arch = "wasm32") && !dev.is_cpu() && dt == DType::F16 {
-                    // Avoid blocking GPU readback in browser WebGPU when checking F16 overflow.
                     return Ok(None);
                 }
                 let to_dev_f32 = |t: &Tensor| -> Result<Tensor> {
@@ -544,9 +318,25 @@ impl LoopedFdrHead {
         Ok(folded)
     }
 
-    /// Compute step `k`'s post-FiLM/SiLU hidden state `[B, c_box, H, W]`.
-    pub(crate) fn step_hidden(&self, k: usize, feat_box: &Tensor, box_logits: &Tensor) -> Result<Tensor> {
+    /// Compute step `k`'s post-FiLM/SiLU hidden state `[B, c_box, H, W]` with optional pre-projected
+    /// `cls_ctx = cls_proj(feat_cls)` (`[B, c_box, H, W]`).
+    pub(crate) fn step_hidden_with_cls(
+        &self,
+        k: usize,
+        feat_box: &Tensor,
+        box_logits: &Tensor,
+        cls_ctx: Option<&Tensor>,
+    ) -> Result<Tensor> {
         let feat_dt = feat_box.dtype();
+        let add_cls_silu = |pre: Tensor| -> Result<Tensor> {
+            match cls_ctx {
+                Some(cc) => {
+                    let cc = if cc.dtype() == pre.dtype() { cc.clone() } else { cc.to_dtype(pre.dtype())? };
+                    Ok(pre.add(&cc)?.silu()?)
+                }
+                None => Ok(pre.silu()?),
+            }
+        };
         if !is_grad_enabled() && folo_core::autocast_dtype().is_none() {
             let summary = if let Some(s) = fdr_summary_canonical(box_logits, self.reg_max, feat_dt)? {
                 s
@@ -557,16 +347,27 @@ impl LoopedFdrHead {
             };
             let p_in = self.in_proj.config().params();
             let h = if feat_box.dtype() == self.in_proj.weight.dtype() && summary.dtype() == feat_dt {
-                Tensor::conv2d_act_cat(
-                    &[feat_box, &summary],
-                    &self.in_proj.weight,
-                    self.in_proj.bias.as_ref(),
-                    &p_in,
-                    Some(UnaryOp::Silu),
-                )?
+                if cls_ctx.is_none() {
+                    Tensor::conv2d_act_cat(
+                        &[feat_box, &summary],
+                        &self.in_proj.weight,
+                        self.in_proj.bias.as_ref(),
+                        &p_in,
+                        Some(UnaryOp::Silu),
+                    )?
+                } else {
+                    let pre = Tensor::conv2d_act_cat(
+                        &[feat_box, &summary],
+                        &self.in_proj.weight,
+                        self.in_proj.bias.as_ref(),
+                        &p_in,
+                        None,
+                    )?;
+                    add_cls_silu(pre)?
+                }
             } else {
                 let inp = Tensor::cat(&[feat_box, &summary], 1)?;
-                self.in_proj.forward(&inp)?.silu()?
+                add_cls_silu(self.in_proj.forward(&inp)?)?
             };
             if let Some((w_eff, b_eff)) = self.folded_dw(k, h.device(), h.dtype())? {
                 let p_dw = self.dw_conv.config().params();
@@ -580,9 +381,15 @@ impl LoopedFdrHead {
         let summary =
             if summary_f32.dtype() == feat_dt { summary_f32 } else { summary_f32.to_dtype(feat_dt)? };
         let inp = Tensor::cat(&[feat_box, &summary], 1)?;
-        let h = self.in_proj.forward(&inp)?.silu()?;
+        let h = add_cls_silu(self.in_proj.forward(&inp)?)?;
         let h = self.dw_conv.forward(&h)?;
         self.steps.items()[k].apply(&h)
+    }
+
+    /// Compute step `k`'s post-FiLM/SiLU hidden state `[B, c_box, H, W]` without classification context.
+    #[cfg(test)]
+    pub(crate) fn step_hidden(&self, k: usize, feat_box: &Tensor, box_logits: &Tensor) -> Result<Tensor> {
+        self.step_hidden_with_cls(k, feat_box, box_logits, None)
     }
 
     fn add_delta(base: &Tensor, delta: Tensor) -> Result<Tensor> {
@@ -605,24 +412,36 @@ impl LoopedFdrHead {
     }
 
     /// Refine one pyramid level's `(box_logits, cls_logits, iou_logits)` across `self.loops` weight-shared
-    /// iterations.
-    ///
-    /// When `record_aux` is `true`, returns the `self.loops` pre-refinement intermediate box logits
-    /// `[L^(0), ..., L^(K-1)]` (each `[B, 4·reg_max, H, W]`) for GO-LSD self-distillation.
+    /// iterations without classification-branch feature injection.
     pub fn refine_level(
         &self,
         feat_box: &Tensor,
+        box_logits: Tensor,
+        cls_logits: Tensor,
+        iou_logits: Option<Tensor>,
+        record_aux: bool,
+    ) -> Result<(Tensor, Tensor, Option<Tensor>, Vec<Tensor>)> {
+        self.refine_level_with_cls_feat(feat_box, None, box_logits, cls_logits, iou_logits, record_aux)
+    }
+
+    /// Refine one pyramid level's `(box_logits, cls_logits, iou_logits)` across `self.loops` weight-shared
+    /// iterations, optionally injecting `cls_proj(feat_cls)` into `step_hidden`.
+    pub fn refine_level_with_cls_feat(
+        &self,
+        feat_box: &Tensor,
+        feat_cls: Option<&Tensor>,
         mut box_logits: Tensor,
         mut cls_logits: Tensor,
         mut iou_logits: Option<Tensor>,
         record_aux: bool,
     ) -> Result<(Tensor, Tensor, Option<Tensor>, Vec<Tensor>)> {
+        let cls_ctx = self.project_cls_ctx(feat_cls)?;
         let mut aux = Vec::with_capacity(if record_aux { self.loops } else { 0 });
         for k in 0..self.loops {
             if record_aux {
                 aux.push(box_logits.clone());
             }
-            let h = self.step_hidden(k, feat_box, &box_logits)?;
+            let h = self.step_hidden_with_cls(k, feat_box, &box_logits, cls_ctx.as_ref())?;
             box_logits = Self::apply_delta(&self.box_delta, &h, &box_logits)?;
             cls_logits = Self::apply_delta(&self.cls_delta, &h, &cls_logits)?;
             if let Some(iou_m) = &self.iou_delta
@@ -634,16 +453,28 @@ impl LoopedFdrHead {
         Ok((box_logits, cls_logits, iou_logits, aux))
     }
 
-    /// Refine only `(box_logits, iou_logits)` (used by the `o2o` branch which shares `BoxBranchV2` and keeps
-    /// its own `PeakSuppress` classification head).
+    /// Refine only `(box_logits, iou_logits)` without classification-branch feature injection.
     pub fn refine_box_only(
         &self,
         feat_box: &Tensor,
+        box_logits: Tensor,
+        iou_logits: Option<Tensor>,
+    ) -> Result<(Tensor, Option<Tensor>)> {
+        self.refine_box_only_with_cls_feat(feat_box, None, box_logits, iou_logits)
+    }
+
+    /// Refine only `(box_logits, iou_logits)` (used by the `o2o` branch), optionally injecting
+    /// `cls_proj(feat_cls)` into `step_hidden`.
+    pub fn refine_box_only_with_cls_feat(
+        &self,
+        feat_box: &Tensor,
+        feat_cls: Option<&Tensor>,
         mut box_logits: Tensor,
         mut iou_logits: Option<Tensor>,
     ) -> Result<(Tensor, Option<Tensor>)> {
+        let cls_ctx = self.project_cls_ctx(feat_cls)?;
         for k in 0..self.loops {
-            let h = self.step_hidden(k, feat_box, &box_logits)?;
+            let h = self.step_hidden_with_cls(k, feat_box, &box_logits, cls_ctx.as_ref())?;
             box_logits = Self::apply_delta(&self.box_delta, &h, &box_logits)?;
             if let Some(iou_m) = &self.iou_delta
                 && let Some(iou_cur) = iou_logits.take()
@@ -658,6 +489,9 @@ impl LoopedFdrHead {
 impl Module for LoopedFdrHead {
     fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
         f("in_proj", &self.in_proj);
+        if let Some(cp) = &self.cls_proj {
+            f("cls_proj", cp);
+        }
         f("dw_conv", &self.dw_conv);
         self.steps.visit_children(f);
         f("box_delta", &self.box_delta);
@@ -681,7 +515,12 @@ mod tests {
         assert!(fdr.num_parameters() < 18_000, "fdr params = {}", fdr.num_parameters());
         assert_eq!(fdr.num_parameters(), 6_481);
 
+        let fdr_ctx =
+            LoopedFdrHead::new_with_cls_ctx(32, 64, 16, 80, 1, true, true, &mut Init::new(&mut rng)).unwrap();
+        assert_eq!(fdr_ctx.num_parameters(), 6_481 + 64 * 32);
+
         let feat = Tensor::rand_uniform([2, 32, 4, 4], -1.0, 1.0, &mut rng);
+        let feat_cls = Tensor::rand_uniform([2, 64, 4, 4], -1.0, 1.0, &mut rng);
         let bx0 = Tensor::rand_uniform([2, 64, 4, 4], -2.0, 2.0, &mut rng);
         let cx0 = Tensor::rand_uniform([2, 80, 4, 4], -2.0, 2.0, &mut rng);
         let ix0 = Tensor::rand_uniform([2, 1, 4, 4], -1.0, 1.0, &mut rng);
@@ -693,14 +532,29 @@ mod tests {
         assert_eq!(cx1.to_vec::<f32>().unwrap(), cx0.to_vec::<f32>().unwrap());
         assert_eq!(ix1.unwrap().to_vec::<f32>().unwrap(), ix0.to_vec::<f32>().unwrap());
         assert_eq!(aux[0].to_vec::<f32>().unwrap(), bx0.to_vec::<f32>().unwrap());
+
+        let (bx2, cx2, ix2, _) = fdr_ctx
+            .refine_level_with_cls_feat(
+                &feat,
+                Some(&feat_cls),
+                bx0.clone(),
+                cx0.clone(),
+                Some(ix0.clone()),
+                false,
+            )
+            .unwrap();
+        assert_eq!(bx2.to_vec::<f32>().unwrap(), bx0.to_vec::<f32>().unwrap());
+        assert_eq!(cx2.to_vec::<f32>().unwrap(), cx0.to_vec::<f32>().unwrap());
+        assert_eq!(ix2.unwrap().to_vec::<f32>().unwrap(), ix0.to_vec::<f32>().unwrap());
     }
 
     #[test]
     fn looped_fdr_finite_difference_grad_check() {
         let mut rng = Rng::seed(29);
-        let fdr = LoopedFdrHead::new(4, 4, 3, 2, true, &mut Init::new(&mut rng)).unwrap();
-        // Activate output heads and per-step FiLM so every branch carries non-zero gradients.
+        let fdr =
+            LoopedFdrHead::new_with_cls_ctx(4, 6, 4, 3, 2, true, true, &mut Init::new(&mut rng)).unwrap();
         for t in [
+            &fdr.cls_proj.as_ref().unwrap().weight,
             &fdr.box_delta.weight,
             fdr.box_delta.bias.as_ref().unwrap(),
             &fdr.cls_delta.weight,
@@ -716,6 +570,7 @@ mod tests {
         }
 
         let feat = Tensor::rand_uniform([1, 4, 3, 3], -0.8, 0.8, &mut rng);
+        let feat_cls = Tensor::rand_uniform([1, 6, 3, 3], -0.8, 0.8, &mut rng);
         let bx0 = Tensor::rand_uniform([1, 16, 3, 3], -1.2, 1.2, &mut rng);
         let cx0 = Tensor::rand_uniform([1, 3, 3, 3], -1.0, 1.0, &mut rng);
         let ix0 = Tensor::rand_uniform([1, 1, 3, 3], -0.8, 0.8, &mut rng);
@@ -728,20 +583,27 @@ mod tests {
         grad_check_with(
             |v| {
                 let (bx, cx, ix, _) = fdr
-                    .refine_level(&v[0], v[1].clone(), v[2].clone(), Some(v[3].clone()), false)
+                    .refine_level_with_cls_feat(
+                        &v[0],
+                        Some(&v[4]),
+                        v[1].clone(),
+                        v[2].clone(),
+                        Some(v[3].clone()),
+                        false,
+                    )
                     .map_err(|e| folo_core::Error::Autograd(e.to_string()))?;
                 bx.mul(&wb)?
                     .mean_all()?
                     .add(&cx.mul(&wc)?.mean_all()?)?
                     .add(&ix.unwrap().mul(&wi)?.mean_all()?)
             },
-            &[feat.clone(), bx0.clone(), cx0.clone(), ix0.clone()],
+            &[feat.clone(), bx0.clone(), cx0.clone(), ix0.clone(), feat_cls.clone()],
             &opts,
         )
         .unwrap();
 
-        // Parameter gradient check on every learnable parameter in LoopedFdrHead.
-        let (bx, cx, ix, aux) = fdr.refine_level(&feat, bx0, cx0, Some(ix0), true).unwrap();
+        let (bx, cx, ix, aux) =
+            fdr.refine_level_with_cls_feat(&feat, Some(&feat_cls), bx0, cx0, Some(ix0), true).unwrap();
         assert_eq!(aux.len(), 2);
         let loss = bx
             .mul(&wb)
@@ -766,7 +628,6 @@ mod tests {
     #[test]
     fn fdr_summary_cpu_gpu_parity_and_folded_dw_cache_invalidation() {
         let mut rng = Rng::seed(3031);
-        // 1. CPU single-pass fdr_summary (AVX2+FMA + scalar tail + extreme logits) vs reference
         for &(b, rm, h, w) in &[(2usize, 16usize, 5usize, 7usize), (1, 4, 3, 4), (1, 36, 2, 5)] {
             let mut data: Vec<f32> = (0..b * 4 * rm * h * w).map(|_| rng.uniform(-7.0, 7.0)).collect();
             let hw = h * w;
@@ -793,7 +654,6 @@ mod tests {
             }
         }
 
-        // 2. Folded dw_conv + FdrStepFilm parity vs unfused training graph, plus cache invalidation
         let mut fdr = LoopedFdrHead::new(16, 16, 5, 2, true, &mut Init::new(&mut rng)).unwrap();
         for t in [
             &fdr.box_delta.weight,
@@ -828,7 +688,6 @@ mod tests {
                 assert!((av - bv).abs() < 1e-4, "fdr folded {tag}: {av} vs {bv}");
             }
         }
-        // Cache hit then invalidation when mutating dw_conv.weight, step_gamma, and bias
         let (w0, b0) = fdr.folded_dw(0, Device::Cpu, DType::F32).unwrap().unwrap();
         let (w1, b1) = fdr.folded_dw(0, Device::Cpu, DType::F32).unwrap().unwrap();
         assert_eq!((w0.id(), b0.id()), (w1.id(), b1.id()));
@@ -843,8 +702,6 @@ mod tests {
         let (_, b4) = fdr.folded_dw(0, Device::Cpu, DType::F32).unwrap().unwrap();
         assert_ne!(b0.id(), b4.id(), "step.bias mutation must invalidate folded_dw cache");
 
-        // 2b. Public `fdr_summary` respects arbitrary caller-supplied `bins_norm` (e.g. all zeros) under no_grad,
-        //     and malformed channel counts (`63 != 4*16`) return Err in both `fdr_summary` and `refine_level`.
         {
             let _g = no_grad();
             let zero_bins = Tensor::zeros([1, 1, 16, 1, 1]);
@@ -863,17 +720,13 @@ mod tests {
             assert!(fdr.refine_level(&bad_feat, bad_box, bad_cls, None, false).is_err());
         }
 
-        // 2c. F16 FiLM weight-folding overflow guard (40000 * (1 + tanh(1)) > 65504 -> unfused fallback)
         {
             let fdr_ov = LoopedFdrHead::new(4, 4, 2, 1, false, &mut Init::new(&mut rng)).unwrap();
             init::constant_(&fdr_ov.dw_conv.weight, 40_000.0).unwrap();
             init::constant_(fdr_ov.dw_conv.bias.as_ref().unwrap(), 0.0).unwrap();
             init::constant_(&fdr_ov.steps.items()[0].step_gamma, 1.0).unwrap();
             init::constant_(&fdr_ov.steps.items()[0].bias, 0.0).unwrap();
-            assert!(
-                fdr_ov.folded_dw(0, Device::Cpu, DType::F16).unwrap().is_none(),
-                "expected folded_dw F16 overflow guard to return None"
-            );
+            assert!(fdr_ov.folded_dw(0, Device::Cpu, DType::F16).unwrap().is_none());
             if let Ok(ctx) = folo_gpu::GpuContext::shared()
                 && ctx.summary().device_type != "Cpu"
                 && ctx.caps().shader_f16
@@ -911,17 +764,13 @@ mod tests {
                     .unwrap()
                     .to_vec::<f32>()
                     .unwrap();
-                assert!(
-                    gv.iter().all(|v| v.is_finite()),
-                    "F16 overflow fallback produced non-finite: {gv:?}"
-                );
+                assert!(gv.iter().all(|v| v.is_finite()));
                 for (a, b) in gv.iter().zip(&rv) {
                     assert!((a - b).abs() < 1e-2, "F16 overflow fallback mismatch: {a} vs {b}");
                 }
             }
         }
 
-        // Verify post-mutation inference matches unfused reference
         let (bx_m_ref, _, _, _) =
             fdr.refine_level(&feat, bx0.clone(), cx0.clone(), Some(ix0.clone()), false).unwrap();
         let (bx_m_inf, _, _, _) = {
@@ -932,7 +781,6 @@ mod tests {
             assert!((av - bv).abs() < 1e-4, "post-mutation folded mismatch: {av} vs {bv}");
         }
 
-        // 3. GPU F32 + F16 parity
         let Ok(ctx) = folo_gpu::GpuContext::shared() else { return };
         if ctx.summary().device_type == "Cpu" {
             return;

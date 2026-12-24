@@ -78,6 +78,26 @@ pub struct FoloV2Config {
     /// omitted on serde when `false`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mhc_neck: bool,
+    /// Spec 3 channel-width reallocation with wider P5 channels (`n/s: max_channels=1024, stage5_m=1`,
+    /// `m: 896 / stage5_m=2`, `l: 512 / stage5_m=3`, `x: 768 / stage5_m=3`; omitted on serde when `false`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wide_p5: bool,
+    /// Add fused-friendly depthwise `5×5` spatial positional encoding on `V` inside `HyperContext`
+    /// (`false` = disabled; omitted on serde when `false`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub spatial_pe: bool,
+    /// Add YOLO12-style P4 Area Self-Attention (`A2`) with `DWConv7×7` PE after `backbone.stage4`
+    /// (`false` = disabled; omitted on serde when `false`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub area_attn: bool,
+    /// Number of RT-DETR / D-FINE style P5 AIFI 2-D sinusoidal-PE transformer encoder layers after
+    /// `backbone.hyper` (`0..=4`; `0` = disabled; omitted on serde when `0`).
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub aifi_layers: usize,
+    /// Inject zero-initialized `ClsBranchV2` feature context (`Conv1×1(c_cls → c_box, bias=false)`) into
+    /// `LoopedFdrHead::step_hidden` when `fdr_loops > 0` (`false` = disabled; omitted on serde when `false`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fdr_cls_ctx: bool,
     /// BatchNorm epsilon (default `1e-3`).
     pub bn_eps: f64,
     /// BatchNorm momentum (default `0.03`).
@@ -109,6 +129,11 @@ impl FoloV2Config {
             mal_bias_prior: false,
             fdr_loops: 0,
             mhc_neck: false,
+            wide_p5: false,
+            spatial_pe: false,
+            area_attn: false,
+            aifi_layers: 0,
+            fdr_cls_ctx: false,
             bn_eps: BN_EPS,
             bn_momentum: BN_MOMENTUM,
         };
@@ -140,6 +165,16 @@ impl FoloV2Config {
         pub fn with_fdr_loops(fdr_loops: usize);
         /// Enable or disable Birkhoff doubly-stochastic multi-scale neck context mixing.
         pub fn with_mhc_neck(mhc_neck: bool);
+        /// Enable or disable spec-3 wide-P5 channel-width reallocation.
+        pub fn with_wide_p5(wide_p5: bool);
+        /// Enable or disable depthwise `5×5` spatial positional encoding inside `HyperContext`.
+        pub fn with_spatial_pe(spatial_pe: bool);
+        /// Enable or disable P4 Area Self-Attention (`A2`) after `backbone.stage4`.
+        pub fn with_area_attn(area_attn: bool);
+        /// Set the number of P5 AIFI 2-D sinusoidal-PE transformer encoder layers (`0..=4`).
+        pub fn with_aifi_layers(aifi_layers: usize);
+        /// Enable or disable classification-context injection into `LoopedFdrHead`.
+        pub fn with_fdr_cls_ctx(fdr_cls_ctx: bool);
     }
 
     /// Whether the config builds the dual `o2m + o2o` head.
@@ -166,6 +201,16 @@ impl FoloV2Config {
         mc.mal_bias_prior = Some(self.mal_bias_prior);
         mc.fdr_loops = (self.fdr_loops > 0).then_some(self.fdr_loops as u32);
         mc.mhc_neck = self.mhc_neck.then_some(true);
+        if self.wide_p5 {
+            mc.wide_p5 = Some(true);
+            if let Some((_, _, m)) = folo_nn::io::scale_row_v2_spec_wide(&self.scale, self.spec, true) {
+                mc.max_channels = m;
+            }
+        }
+        mc.spatial_pe = self.spatial_pe.then_some(true);
+        mc.area_attn = self.area_attn.then_some(true);
+        mc.aifi_layers = (self.aifi_layers > 0).then_some(self.aifi_layers as u32);
+        mc.fdr_cls_ctx = self.fdr_cls_ctx.then_some(true);
         mc.validate()?;
         Ok(mc)
     }
@@ -202,6 +247,11 @@ impl FoloV2Config {
             mal_bias_prior: mc.mal_bias_prior.unwrap_or(false),
             fdr_loops: mc.fdr_loops.unwrap_or(0) as usize,
             mhc_neck: mc.mhc_neck.unwrap_or(false),
+            wide_p5: mc.wide_p5.unwrap_or(false),
+            spatial_pe: mc.spatial_pe.unwrap_or(false),
+            area_attn: mc.area_attn.unwrap_or(false),
+            aifi_layers: mc.aifi_layers.unwrap_or(0) as usize,
+            fdr_cls_ctx: mc.fdr_cls_ctx.unwrap_or(false),
             bn_eps: mc.bn_eps,
             bn_momentum: mc.bn_momentum,
         };
@@ -233,6 +283,11 @@ impl FoloV2Config {
         check!(self.reg_max >= 2, "reg_max must be at least 2, got {}", self.reg_max);
         check!(self.dfl_margin <= 4, "dfl_margin must be in 0..=4, got {}", self.dfl_margin);
         check!(self.fdr_loops <= 8, "fdr_loops must be in 0..=8, got {}", self.fdr_loops);
+        check!(self.aifi_layers <= 4, "aifi_layers must be in 0..=4, got {}", self.aifi_layers);
+        check!(
+            !(self.is_legacy_spec() && self.wide_p5),
+            "wide_p5 requires spec {FOLO2_SPEC} (not supported on legacy spec {FOLO2_SPEC_LEGACY})"
+        );
         check!(
             self.bn_eps.is_finite() && self.bn_eps > 0.0,
             "bn_eps must be finite and > 0, got {}",
@@ -281,10 +336,10 @@ impl ScalingV2 {
         let legacy = cfg.is_legacy_spec();
         let (
             width,
-            max_channels,
+            mut max_channels,
             stage2_m,
             bb_m,
-            stage5_m,
+            mut stage5_m,
             neck_m,
             out3_m,
             out5_m,
@@ -304,6 +359,16 @@ impl ScalingV2 {
             (false, "x") => (1.25, 640, 2, 4, 4, 2, 2, 3, 64, 64, 160),
             (_, other) => panic!("FoloV2Config::validate must be called first (got `{other}`)"),
         };
+        if !legacy && cfg.wide_p5 {
+            (max_channels, stage5_m) = match cfg.scale.as_str() {
+                "n" => (1024, 1),
+                "s" => (1024, 1),
+                "m" => (896, 2),
+                "l" => (512, 3),
+                "x" => (768, 3),
+                _ => unreachable!("validated above"),
+            };
+        }
         let plus = usize::from(cfg.plus);
         ScalingV2 {
             width,

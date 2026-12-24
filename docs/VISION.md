@@ -12,7 +12,7 @@ code](../crates/folo-vision/README.md#from-modelmd-to-the-code).
 model/             FoloModel & Detector: detector.rs (unified v1/v2 dispatch), blocks.rs (MODEL.md §2),
                    head.rs (§6), io.rs (.folo through folo-nn), predict/ (decode, DFL aux stats and the raw prediction path),
                    lazy.rs / lazy_gpu.rs (candidate-first head), quant/ (int8 inference, §9.6),
-                   v2/ (FOLO v2-Iso model family + fdr.rs Looped-FDR, mhc.rs Birkhoff neck mix, io.rs `.folo` weights/export/transfer, lazy.rs / lazy_gpu.rs)
+                   v2/ (FOLO v2-Iso model family + area_attn.rs P4 A2, aifi.rs P5 AIFI, fdr/ Looped-FDR, mhc.rs Birkhoff neck mix, io.rs `.folo` weights/export/transfer, lazy.rs / lazy_gpu.rs)
 loss/              the detection loss: assignment.rs (host assigner), terms/ (BCE/MAL/VFL/QFL,
                    CIoU/R-PIoU/S-AEIoU/Inner-CIoU/WIoU v3/NWD, DFL/OT-DFL/CRPS-DFL, golsd.rs GO-LSD), device.rs (GPU),
                    distill/ (dense/BCKD/GT-verified distillation, §8.9)
@@ -32,7 +32,7 @@ tta/pyramid.rs     Four-view groups, scale-dependent scores and repeated localiz
 tta/pyramid/readout/  Optional learned score and edge corrections, offline fit and tests
 edges/                Optional single-pass RGB box localization, training exporter and tests
 track/             ByteTrack multi-object tracking (mod.rs: ByteTracker, TrackConfig, TrackedDetection, Predictor::predict_sequence; kalman.rs; assign.rs)
-export/onnx/       ONNX export: graph.rs, blocks.rs (v1), v2.rs (FOLO v2-Iso), decode.rs, proto.rs
+export/onnx/       ONNX export: graph.rs, blocks.rs (v1), v2.rs / v2_frontier.rs (FOLO v2-Iso), decode.rs, proto.rs
 precompile.rs      GPU pipeline precompile for a run's kernels
 ```
 
@@ -69,7 +69,7 @@ CPU int8 inference is also supported in `model::quant`):
   with softmax, FFN residual, and scene mean computed in `F32` for stability under `F16`/AMP),
   and `FullPadGate` (zero-init residual FiLM gate `feat * (1 + tanh(proj(g_scene)))`, multiplied in `F32` before casting
   back to `feat.dtype()` so small gate updates are not rounded away under `F16`/AMP).
-- **Backbone, SPD-PAN neck & `LazyAlignHead` (`mod.rs`, `head.rs`, `iou.rs`):** `NeckV2` projects lossless
+- **Backbone, SPD-PAN neck & `LazyAlignHead` (`mod.rs`, `head/`, `iou.rs`):** `NeckV2` projects lossless
   `space_to_depth_2x2(P2)` through `p2_proj` (`4·c1 → c1`) into P3 (keeping 8,400 anchors at 640×640) and applies
   `pad_p3`/`pad_p4` strictly to the `P3`/`P4` head inputs *after* `neck.down3`/`neck.down4` taps so the bottom-up neck
   stays free of float barriers by design. `LazyAlignHead` pairs a depthwise-free dense `ClsBranchV2` with `BoxBranchV2`
@@ -79,7 +79,12 @@ CPU int8 inference is also supported in `model::quant`):
   `decode_images` with an explicit `alpha`, e.g. `DEFAULT_IOU_FUSION_ALPHA = 0.5`), plus optional `o2o`
   (`O2oClsLevel` with `PeakSuppress` 3×3 local-peak-preserving lateral inhibition sharing `BoxBranchV2`).
   `HeadOutputV2::into_head_output()` converts directly to v1's `HeadOutput` (dropping `iou_raw` and `aux_box_raw`).
-- **Opt-in Looped-FDR & Birkhoff neck mixing (`fdr.rs`, `mhc.rs`):** both default off (`fdr_loops = 0`,
+- **Opt-in frontier extensions (`config.rs`, `blocks.rs`, `area_attn.rs`, `aifi.rs`, `fdr/`):** `wide_p5`
+  reallocates P5 `stage5_m` depth into wider P5 channels (`P5=256` on `n`, `P5=512` on `s`), `spatial_pe` adds a
+  fused-friendly `DWConv5×5` residual PE on `V` inside `HyperContext`, `area_attn` adds P4 Area Self-Attention (`A2` +
+  `DWConv7×7` PE + zero-init `gamma1`/`gamma2`), `aifi_layers` (`0..=4`) adds P5 2-D sinusoidal-PE Transformer Encoder
+  layers (zero-init `gamma1`/`gamma2`), and `fdr_cls_ctx` injects zero-init `cls_proj(feat_cls)` into `LoopedFdrHead`.
+- **Opt-in Looped-FDR & Birkhoff neck mixing (`fdr/`, `mhc.rs`):** both default off (`fdr_loops = 0`,
   `mhc_neck = false`, omitted on serde for 100% backward compatibility with existing `.folo` checkpoints) and are
   zero-initialized for exact step-0 identity:
   - `LoopedFdrHead` (`fdr_loops >= 1`, `<= 8`): runs weight-shared residual refinement across loop steps and pyramid

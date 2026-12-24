@@ -145,21 +145,29 @@ pub const FOLO2_SPEC_LEGACY: u32 = 2;
 /// Current compact FOLO v2 architecture spec (`folo2`, docs/MODEL.md §11).
 pub const FOLO2_SPEC: u32 = 3;
 
-/// `(depth, width, max_channels)` of a v2 scale for `spec` (`2` legacy or `3` compact).
-pub fn scale_row_v2_spec(scale: &str, spec: u32) -> Option<(f64, f64, u32)> {
-    let (w, m_legacy, m_compact) = match scale {
-        "n" => (0.25, 1024, 768),
-        "s" => (0.50, 1024, 768),
-        "m" => (0.75, 768, 768),
-        "l" => (1.00, 768, 512),
-        "x" => (1.25, 1024, 640),
+/// `(depth, width, max_channels)` of a v2 scale for `spec` (`2` legacy or `3` compact) and `wide_p5`.
+///
+/// `wide_p5 = true` is valid only on `spec = 3` and reallocates P5 capacity (`"n": 1024`, `"s": 1024`,
+/// `"m": 896`, `"l": 512`, `"x": 768`).
+pub fn scale_row_v2_spec_wide(scale: &str, spec: u32, wide_p5: bool) -> Option<(f64, f64, u32)> {
+    let (w, m_legacy, m_compact, m_wide) = match scale {
+        "n" => (0.25, 1024, 768, 1024),
+        "s" => (0.50, 1024, 768, 1024),
+        "m" => (0.75, 768, 768, 896),
+        "l" => (1.00, 768, 512, 512),
+        "x" => (1.25, 1024, 640, 768),
         _ => return None,
     };
     match spec {
-        FOLO2_SPEC_LEGACY => Some((1.00, w, m_legacy)),
-        FOLO2_SPEC => Some((1.00, w, m_compact)),
+        FOLO2_SPEC_LEGACY if !wide_p5 => Some((1.00, w, m_legacy)),
+        FOLO2_SPEC => Some((1.00, w, if wide_p5 { m_wide } else { m_compact })),
         _ => None,
     }
+}
+
+/// `(depth, width, max_channels)` of a v2 scale for `spec` (`2` legacy or `3` compact).
+pub fn scale_row_v2_spec(scale: &str, spec: u32) -> Option<(f64, f64, u32)> {
+    scale_row_v2_spec_wide(scale, spec, false)
 }
 
 /// `(depth, width, max_channels)` of the current compact v2-Iso scale (`spec = 3`).
@@ -237,6 +245,21 @@ pub struct ModelConfig {
     /// FOLO v2 only: Birkhoff doubly-stochastic cross-scale neck context mixing (`None` or `Some(false)` = disabled).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mhc_neck: Option<bool>,
+    /// FOLO v2 only (spec 3): channel-width reallocation with wider P5 channels (`None` or `Some(false)` = disabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wide_p5: Option<bool>,
+    /// FOLO v2 only: depthwise `5×5` spatial positional encoding inside `HyperContext` (`None` or `Some(false)` = disabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spatial_pe: Option<bool>,
+    /// FOLO v2 only: P4 Area Self-Attention (`A2`) with `DWConv7×7` PE (`None` or `Some(false)` = disabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub area_attn: Option<bool>,
+    /// FOLO v2 only: number of P5 AIFI 2-D sinusoidal-PE transformer encoder layers (`0..=4`; `None` or `Some(0)` = disabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aifi_layers: Option<u32>,
+    /// FOLO v2 only: inject `ClsBranchV2` feature context into `LoopedFdrHead` (`None` or `Some(false)` = disabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fdr_cls_ctx: Option<bool>,
 }
 
 impl ModelConfig {
@@ -265,6 +288,11 @@ impl ModelConfig {
             mal_bias_prior: v2.then_some(false),
             fdr_loops: None,
             mhc_neck: None,
+            wide_p5: None,
+            spatial_pe: None,
+            area_attn: None,
+            aifi_layers: None,
+            fdr_cls_ctx: None,
         };
         c.validate()?;
         Ok(c)
@@ -325,20 +353,40 @@ impl ModelConfig {
                     self.fullpad,
                     self.mal_bias_prior,
                     self.mhc_neck,
+                    self.wide_p5,
+                    self.spatial_pe,
+                    self.area_attn,
+                    self.fdr_cls_ctx,
                 ];
                 check!(
-                    v2_flags.iter().all(Option::is_none) && self.fdr_loops.is_none(),
-                    "v2-only fields (iou_head, spd_stem, plus, fullpad, mal_bias_prior, fdr_loops, mhc_neck) are not valid for family `folo`"
+                    v2_flags.iter().all(Option::is_none)
+                        && self.fdr_loops.is_none()
+                        && self.aifi_layers.is_none(),
+                    "v2-only fields (iou_head, spd_stem, plus, fullpad, mal_bias_prior, fdr_loops, mhc_neck, wide_p5, spatial_pe, area_attn, aifi_layers, fdr_cls_ctx) are not valid for family `folo`"
                 );
                 Some(scale_row(&self.scale))
             }
             "folo2" if matches!(self.spec, FOLO2_SPEC_LEGACY | FOLO2_SPEC) => {
+                let wide = self.wide_p5.unwrap_or(false);
                 check!(
                     self.fdr_loops.unwrap_or(0) <= 8,
                     "fdr_loops {} (requires <= 8)",
                     self.fdr_loops.unwrap_or(0)
                 );
-                Some(scale_row_v2_spec(&self.scale, self.spec))
+                check!(
+                    self.aifi_layers.unwrap_or(0) <= 4,
+                    "aifi_layers {} (requires <= 4)",
+                    self.aifi_layers.unwrap_or(0)
+                );
+                check!(
+                    !(self.spec == FOLO2_SPEC_LEGACY && wide),
+                    "wide_p5 is not supported for legacy folo2 spec {FOLO2_SPEC_LEGACY} (requires spec {FOLO2_SPEC})"
+                );
+                if self.spec == FOLO2_SPEC_LEGACY && wide {
+                    None
+                } else {
+                    Some(scale_row_v2_spec_wide(&self.scale, self.spec, wide))
+                }
             }
             "folo2" => {
                 check!(
@@ -565,6 +613,22 @@ mod tests {
         bad = c.clone();
         bad.mhc_neck = Some(true);
         assert!(bad.validate().is_err());
+        for bad_v1 in [
+            ModelConfig { wide_p5: Some(true), ..c.clone() },
+            ModelConfig { spatial_pe: Some(true), ..c.clone() },
+            ModelConfig { area_attn: Some(true), ..c.clone() },
+            ModelConfig { aifi_layers: Some(1), ..c.clone() },
+            ModelConfig { fdr_cls_ctx: Some(true), ..c.clone() },
+        ] {
+            assert!(bad_v1.validate().is_err());
+        }
+        assert!(
+            !s.contains("wide_p5")
+                && !s.contains("spatial_pe")
+                && !s.contains("area_attn")
+                && !s.contains("aifi_layers")
+                && !s.contains("fdr_cls_ctx")
+        );
         assert!(serde_json::from_str::<ModelConfig>(&s.replace("\"family\"", "\"x\":1,\"family\"")).is_err());
         assert!(Metadata::new(FileKind::Weights, c, vec!["a".into()], 640).is_err());
 
@@ -611,6 +675,30 @@ mod tests {
             bad_v2.spec = spec;
             assert!(bad_v2.validate().is_err());
         }
+        let v2_default_json = serde_json::to_string(&ModelConfig::new_v2("n", 80).unwrap()).unwrap();
+        for k in ["wide_p5", "spatial_pe", "area_attn", "aifi_layers", "fdr_cls_ctx"] {
+            assert!(!v2_default_json.contains(k), "default v2 json must omit `{k}`");
+        }
+        for (scale, wide_max) in [("n", 1024), ("s", 1024), ("m", 896), ("l", 512), ("x", 768)] {
+            let mut v2w = ModelConfig::new_v2(scale, 80).unwrap();
+            v2w.wide_p5 = Some(true);
+            v2w.max_channels = wide_max;
+            v2w.spatial_pe = Some(true);
+            v2w.area_attn = Some(true);
+            v2w.aifi_layers = Some(2);
+            v2w.fdr_cls_ctx = Some(true);
+            v2w.validate().unwrap();
+            assert_eq!(
+                serde_json::from_str::<ModelConfig>(&serde_json::to_string(&v2w).unwrap()).unwrap(),
+                v2w
+            );
+        }
+        let mut bad_aifi = ModelConfig::new_v2("n", 4).unwrap();
+        bad_aifi.aifi_layers = Some(5);
+        assert!(bad_aifi.validate().is_err());
+        let mut bad_legacy_wide = ModelConfig::new_v2_spec("n", 4, FOLO2_SPEC_LEGACY).unwrap();
+        bad_legacy_wide.wide_p5 = Some(true);
+        assert!(bad_legacy_wide.validate().is_err());
 
         let mut ckpt = Metadata::new(
             FileKind::Checkpoint,

@@ -8,6 +8,8 @@
 //! - [`head`]: [`LazyAlignHead`] with DW-free dense `cls`, aligned `box.out = 64`, separate opt-in
 //!   `iou_out`, and `PeakSuppress` `o2o` spatial competition.
 
+pub mod aifi;
+pub mod area_attn;
 pub mod blocks;
 pub mod config;
 pub mod fdr;
@@ -17,25 +19,25 @@ pub mod iou;
 mod lazy;
 mod lazy_gpu;
 pub mod mhc;
+mod output;
 mod stage2;
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use folo_core::rng::Rng;
-use folo_core::{DType, Device, Tensor, no_grad};
+use folo_core::{DType, Device, Tensor};
 use folo_nn::{ConvBnAct, Error, Forward, Mode, Module, ModuleList, Result};
-use rayon::prelude::*;
 
-use crate::boxes::Xyxy;
 use crate::decode::Anchors;
 use crate::model::blocks::{Init, Sppf, impl_fuse, impl_module_children};
 use crate::model::{
-    HeadMode, HeadOutput, check_model_hw, check_model_input, clone_active_int8, copy_named_tensors,
-    finalize_eval_clone, impl_detector_common, quant, validate_set_int8,
+    HeadMode, check_model_hw, check_model_input, clone_active_int8, copy_named_tensors, finalize_eval_clone,
+    impl_detector_common, quant, validate_set_int8,
 };
-use crate::nms::{Detection, NmsConfig, postprocess_with_inputs};
 
+pub use aifi::{AifiBlock, build_2d_sincos_pe_vec, default_aifi_heads};
+pub use area_attn::{AreaAttentionBlock, DEFAULT_AREA_ATTN_AREAS, default_area_heads, effective_areas};
 pub use blocks::{
     FoloBlock, FullPadGate, HyperContext, QARepBranches, StemV2, WsQARepConv3x3, space_to_depth_2x2,
 };
@@ -47,6 +49,7 @@ pub use head::{
 pub(crate) use iou::fuse_one_cls_iou;
 pub use iou::{DEFAULT_IOU_FUSION_ALPHA, blend_rank_iou_score, fuse_cls_iou_scores, iou_quality_loss};
 pub use mhc::{BirkhoffNeckMix, SINKHORN_STEPS, sinkhorn_knopp_3x3};
+pub use output::HeadOutputV2;
 pub use stage2::Stage2V2;
 
 /// FOLO v2 backbone: `StemV2`, `stage2` (P2 tap), `FoloBlock` stages 3–5 (P3–P4 taps), `SPPF`, and
@@ -66,6 +69,8 @@ pub struct BackboneV2 {
     pub down4: ConvBnAct,
     /// Layer 6: `FoloBlock(c5 → c6, bb_m, c_mid = c6 / 2)` (P4 tap).
     pub stage4: FoloBlock,
+    /// Optional P4 Area Self-Attention (`A2`) with `DWConv7×7` PE applied after `stage4` (`area_attn`).
+    pub area_attn: Option<AreaAttentionBlock>,
     /// Layer 7: `Conv(c6 → c7, 3×3, s=2)`, P5/32.
     pub down5: ConvBnAct,
     /// Layer 8: `FoloBlock(c7 → c8, stage5_m, c_mid = c8 / 2)`.
@@ -74,10 +79,15 @@ pub struct BackboneV2 {
     pub sppf: Sppf,
     /// Layer 10: `HyperContext(c9, M)` at P5, returning `(P5, g_scene)`.
     pub hyper: HyperContext,
+    /// Optional P5 AIFI 2-D sinusoidal-PE transformer encoder layers (`aifi0..aifi{k-1}`, `aifi_layers`).
+    pub aifi: ModuleList<AifiBlock>,
 }
 
-impl_module_children!(BackboneV2 => stem, down2, stage2, down3, stage3, down4, stage4, down5, stage5, sppf, hyper);
-impl_fuse!(BackboneV2 => stem, down2, stage2, down3, stage3, down4, stage4, down5, stage5, sppf, hyper);
+impl_module_children!(
+    BackboneV2 => stem, down2, stage2, down3, stage3, down4, stage4,
+        (opt "area_attn": area_attn), down5, stage5, sppf, hyper, (flat aifi)
+);
+impl_fuse!(BackboneV2 => stem, down2, stage2, down3, stage3, down4, stage4, area_attn, down5, stage5, sppf, hyper, aifi);
 
 /// FOLO v2 SPD-PAN neck with lossless `SPD-P2→P3` cross-scale injection and relocated `FullPAD-Lite`
 /// FiLM gates applied strictly to `f32` head inputs (`P3_head`, `P4_head`) AFTER `down3`/`down4` taps.
@@ -106,256 +116,6 @@ pub struct NeckV2 {
 
 impl_module_children!(NeckV2 => td4, p2_proj, out3, down3, out4, down4, out5, (opt "pad_p3": pad_p3), (opt "pad_p4": pad_p4), (opt "mhc_mix": mhc_mix));
 impl_fuse!(NeckV2 => td4, p2_proj, out3, down3, out4, down4, out5);
-
-/// Raw forward output of [`FoloV2Model`].
-///
-/// Mirrors [`HeadOutput`] with the opt-in [`HeadOutputV2::iou_raw`] localization-quality logit tensor
-/// (`[B, 1, A]`), and converts cleanly into [`HeadOutput`] via [`HeadOutputV2::into_head_output`].
-#[derive(Clone)]
-pub struct HeadOutputV2 {
-    /// `[B, 4·reg_max, A]`: DFL logits (strictly `64` channels for `reg_max = 16`).
-    pub box_raw: Tensor,
-    /// `[B, nc, A]`: class logits of [`HeadOutputV2::mode`].
-    pub cls_raw: Tensor,
-    /// Optional `[B, 1, A]` geometric localization-quality logits (when `config.iou_head == true`).
-    pub iou_raw: Option<Tensor>,
-    /// Intermediate Looped-FDR box logits `[L^(0), ..., L^(K-1)]` (each `[B, 4·reg_max, A]`) emitted
-    /// during training when `config.fdr_loops >= 1` for GO-LSD self-distillation; empty otherwise.
-    pub aux_box_raw: Vec<Tensor>,
-    /// Branch producing `box_raw` and `cls_raw`.
-    pub mode: HeadMode,
-    /// In training mode on an `o2o` model, the one-to-one `(box_raw, cls_raw)` outputs.
-    pub o2o: Option<(Tensor, Tensor)>,
-    /// Anchors for this input spatial size (8,400 at 640×640).
-    pub anchors: Anchors,
-    /// DFL bins per side.
-    pub reg_max: usize,
-    /// Number of classes.
-    pub num_classes: usize,
-}
-
-type DecodedBatch = Vec<(Vec<Xyxy>, Vec<f32>)>;
-
-impl HeadOutputV2 {
-    /// Whether compact GPU quality fusion preserves the requested selection semantics.
-    ///
-    /// Soft and Matrix NMS skip non-finite classes before selecting an O2m winner. A
-    /// GPU can also flush a tiny sigmoid/product before the square root lifts it
-    /// above a very small cutoff. Inclusive thresholds can be the exact scores
-    /// returned by validation. Preserve reference arithmetic in all three cases.
-    pub fn gpu_iou_candidates_apply(mode: HeadMode, nms: &NmsConfig, alpha: f32) -> bool {
-        alpha == DEFAULT_IOU_FUSION_ALPHA
-            && !nms.multi_label
-            && !nms.conf_inclusive
-            && !(mode == HeadMode::O2m && nms.nms_kind.is_soft())
-            && nms.candidate_conf_for(mode) > f32::MIN_POSITIVE.sqrt()
-    }
-
-    /// Batch size `B`.
-    pub fn batch(&self) -> usize {
-        self.box_raw.dims()[0]
-    }
-
-    /// Anchors per image `A`.
-    pub fn num_anchors(&self) -> usize {
-        self.anchors.len()
-    }
-
-    /// Convert into v1's [`HeadOutput`] for compatibility with existing decode/NMS/loss utilities.
-    pub fn into_head_output(self) -> HeadOutput {
-        HeadOutput {
-            box_raw: self.box_raw,
-            cls_raw: self.cls_raw,
-            mode: self.mode,
-            o2o: self.o2o,
-            anchors: self.anchors,
-            reg_max: self.reg_max,
-            num_classes: self.num_classes,
-        }
-    }
-
-    /// Validate `box_raw`, `cls_raw`, `anchors`, and optional `iou_raw` shapes before decoding.
-    fn check_decode_shapes(&self, check_iou: bool) -> Result<(usize, usize, usize)> {
-        let (b, a, nc, rm) = (self.batch(), self.num_anchors(), self.num_classes, self.reg_max);
-        if nc == 0 || rm < 2 {
-            return Err(Error::Invalid(format!("HeadOutputV2: invalid num_classes={nc} or reg_max={rm}")));
-        }
-        if self.anchors.strides.len() != a
-            || self.box_raw.dims() != [b, 4 * rm, a]
-            || self.cls_raw.dims() != [b, nc, a]
-        {
-            return Err(Error::Invalid(format!(
-                "HeadOutputV2: box_raw {:?} / cls_raw {:?} do not match {a} anchors (nc={nc}, reg_max={rm})",
-                self.box_raw.dims(),
-                self.cls_raw.dims()
-            )));
-        }
-        if check_iou
-            && let Some(iou_raw) = &self.iou_raw
-            && iou_raw.dims() != [b, 1, a]
-        {
-            return Err(Error::Invalid(format!(
-                "HeadOutputV2: iou_raw {:?} does not match [{b}, 1, {a}]",
-                iou_raw.dims()
-            )));
-        }
-        Ok((b, a, nc))
-    }
-
-    fn check_iou_alpha(ctx: &str, iou_alpha: f32) -> Result<()> {
-        if !iou_alpha.is_finite() || !(0.0..=1.0).contains(&iou_alpha) {
-            return Err(Error::Invalid(format!("{ctx}: iou_alpha must be in 0..=1, got {iou_alpha}")));
-        }
-        Ok(())
-    }
-
-    fn fuse_iou_batch(
-        decoded: &mut [(Vec<Xyxy>, Vec<f32>)],
-        iou_vals: &[f32],
-        a: usize,
-        nc: usize,
-        iou_alpha: f32,
-    ) {
-        for ((_, scores), iou_img) in decoded.iter_mut().zip(iou_vals.chunks_exact(a)) {
-            fuse_cls_iou_scores(scores, iou_img, nc, iou_alpha);
-        }
-    }
-}
-
-pub(super) type DecodedWithIou = (DecodedBatch, Vec<f32>, Option<Vec<f32>>);
-
-impl HeadOutputV2 {
-    pub(super) fn download_decoded_with_iou(
-        head: &HeadOutput,
-        iou_raw: &Tensor,
-        extra: Option<&Tensor>,
-        a: usize,
-        nc: usize,
-        iou_alpha: f32,
-    ) -> Result<Option<DecodedWithIou>> {
-        let dev = head.box_raw.device();
-        let Some(ctx) =
-            (!dev.is_cpu() && iou_raw.device() == dev).then(|| folo_gpu::context_for(dev)).flatten()
-        else {
-            return Ok(None);
-        };
-        let _g = no_grad();
-        let dec_t = head.decoded_on_device()?;
-        let iou_f32 = iou_raw.to_dtype(DType::F32)?;
-        let mut dl: Vec<&Tensor> = Vec::with_capacity(3);
-        dl.push(&dec_t);
-        dl.push(&iou_f32);
-        if let Some(s) = extra {
-            dl.push(s);
-        }
-        let mut host = folo_gpu::download_many(&ctx, &dl)?;
-        let extra_raw = extra.map(|_| host.pop().expect("aux stats").to_vec::<f32>()).transpose()?;
-        let iou_vals = host.pop().expect("iou_raw").to_vec::<f32>()?;
-        let all = host.pop().expect("decoded").to_vec::<f32>()?;
-        let mut decoded = HeadOutput::split_decoded(&all, a, nc);
-        if iou_alpha > 0.0 {
-            Self::fuse_iou_batch(&mut decoded, &iou_vals, a, nc, iou_alpha);
-        }
-        Ok(Some((decoded, iou_vals, extra_raw)))
-    }
-
-    /// Decode every image's `(boxes [A], scores [A, nc])` in input pixels, fusing `iou_raw` with exponent
-    /// `iou_alpha` in `0..=1` (`p_cls^(1 - alpha) * sigmoid(iou_raw)^alpha`) when `iou_raw` is present and
-    /// `iou_alpha > 0`.
-    pub fn decode_images(&self, iou_alpha: f32) -> Result<Vec<(Vec<Xyxy>, Vec<f32>)>> {
-        Self::check_iou_alpha("HeadOutputV2::decode_images", iou_alpha)?;
-        let (b, a, nc) = self.check_decode_shapes(iou_alpha > 0.0)?;
-        if a == 0 {
-            return Ok(vec![(Vec::new(), Vec::new()); b]);
-        }
-        let head = self.clone().into_head_output();
-        let Some(iou_raw) = self.iou_raw.as_ref().filter(|_| iou_alpha > 0.0) else {
-            return head.decode_images();
-        };
-        if let Some((decoded, _, _)) =
-            Self::download_decoded_with_iou(&head, iou_raw, None, a, nc, iou_alpha)?
-        {
-            return Ok(decoded);
-        }
-        let _g = no_grad();
-        let mut decoded = head.decode_images()?;
-        let iou_host = if iou_raw.device().is_cpu() {
-            iou_raw.to_dtype(DType::F32)?
-        } else {
-            iou_raw.to_device(Device::Cpu)?.to_dtype(DType::F32)?
-        };
-        Self::fuse_iou_batch(&mut decoded, &iou_host.to_vec::<f32>()?, a, nc, iou_alpha);
-        Ok(decoded)
-    }
-
-    /// Decode and post-process every image into detections, fusing `iou_raw` with exponent `iou_alpha` in
-    /// `0..=1` when `iou_raw` is present and `iou_alpha > 0`, and forwarding raw `iou_raw` logits into
-    /// post-rescoring calibration when `nms.iou_rank_blend > 0`. When `iou_raw` is `None` or both
-    /// `iou_alpha == 0.0` and `nms.iou_rank_blend == 0.0`, delegates straight to [`HeadOutput::detections`].
-    pub fn detections(&self, nms: &NmsConfig, iou_alpha: f32) -> Result<Vec<Vec<Detection>>> {
-        Self::check_iou_alpha("HeadOutputV2::detections", iou_alpha)?;
-        if !nms.iou_rank_blend.is_finite() || !(0.0..=1.0).contains(&nms.iou_rank_blend) {
-            return Err(Error::Invalid(format!(
-                "HeadOutputV2::detections: iou_rank_blend must be in 0..=1, got {}",
-                nms.iou_rank_blend
-            )));
-        }
-        if nms.iou_rank_blend > 0.0 && iou_alpha > 0.0 {
-            return Err(Error::Invalid(format!(
-                "HeadOutputV2::detections: iou_rank_blend ({}) requires iou_alpha == 0.0, got iou_alpha = {iou_alpha}",
-                nms.iou_rank_blend
-            )));
-        }
-        let want_iou_logits = nms.wants_iou_logits();
-        let need_iou = iou_alpha > 0.0 || want_iou_logits;
-        let (b, a, nc) = self.check_decode_shapes(need_iou)?;
-        if a == 0 {
-            return Ok(vec![Vec::new(); b]);
-        }
-        let head = self.clone().into_head_output();
-        let Some(iou_raw) = self.iou_raw.as_ref().filter(|_| need_iou) else {
-            return head.detections(nms);
-        };
-        let (mode, dev) = (self.mode, self.box_raw.device());
-        let _g = no_grad();
-        if !dev.is_cpu()
-            && !want_iou_logits
-            && Self::gpu_iou_candidates_apply(mode, nms, iou_alpha)
-            && let Some(imgs) = head.candidates_on_device_with_iou(nms, Some(iou_raw), iou_alpha)?
-        {
-            return Ok(imgs.into_par_iter().map(|c| c.finish(mode, nms)).collect());
-        }
-        let aux_out = head.dfl_aux_outputs(nms)?;
-        let stats_t = aux_out.device_stats_tensor().filter(|s| s.device() == dev);
-        let (aux, decoded, iou_vals) = if let Some((decoded, iou_vals, stats_raw)) =
-            Self::download_decoded_with_iou(&head, iou_raw, stats_t, a, nc, iou_alpha)?
-        {
-            (aux_out.finish_with_stats(stats_raw)?, decoded, want_iou_logits.then_some(iou_vals))
-        } else {
-            let aux = aux_out.download()?;
-            let mut decoded = head.decode_images()?;
-            let iou_host = if iou_raw.device().is_cpu() {
-                iou_raw.to_dtype(DType::F32)?
-            } else {
-                iou_raw.to_device(Device::Cpu)?.to_dtype(DType::F32)?
-            };
-            let iou_vals = iou_host.to_vec::<f32>()?;
-            if iou_alpha > 0.0 {
-                Self::fuse_iou_batch(&mut decoded, &iou_vals, a, nc, iou_alpha);
-            }
-            (aux, decoded, want_iou_logits.then_some(iou_vals))
-        };
-        Ok(decoded
-            .into_par_iter()
-            .enumerate()
-            .map(|(i, (b, s))| {
-                let mut dfl = aux.inputs(i);
-                dfl.iou_logits = iou_vals.as_deref().map(|v| &v[i * a..(i + 1) * a]);
-                postprocess_with_inputs(&b, &s, dfl, nc, nms, mode)
-            })
-            .collect())
-    }
-}
 
 /// A FOLO v2 detector (`folo2-<scale>`).
 pub struct FoloV2Model {
@@ -406,7 +166,7 @@ impl FoloV2Model {
         } else {
             Stage2V2::Folo(Box::new(FoloBlock::new(c1, c1, s.stage2_m, c1 / 2, i)))
         };
-        let backbone = BackboneV2 {
+        let mut backbone = BackboneV2 {
             stem: StemV2::new(config.in_channels, c0, config.spd_stem, i),
             down2: i.conv(c0, c1, 3, 2),
             stage2,
@@ -414,10 +174,12 @@ impl FoloV2Model {
             stage3: FoloBlock::new(c3, c4, s.bb_m, c3 / 2, i),
             down4: i.conv(c4, c5, 3, 2),
             stage4: FoloBlock::new(c5, c6, s.bb_m, c6 / 2, i),
+            area_attn: None,
             down5: i.conv(c6, c7, 3, 2),
             stage5: FoloBlock::new(c7, c8, s.stage5_m, c8 / 2, i),
             sppf: Sppf::new(c8, c9, 5, i),
-            hyper: HyperContext::new(c9, s.hyper_edges, i),
+            hyper: HyperContext::new_with_pe(c9, s.hyper_edges, config.spatial_pe, i),
+            aifi: ModuleList::with_prefix("aifi", Vec::new()),
         };
 
         let pad_p3 = config.fullpad.then(|| FullPadGate::new(c_g, c16, i)).transpose()?;
@@ -447,15 +209,27 @@ impl FoloV2Model {
             config.mal_bias_prior,
             i,
         )?;
-        // Initialize opt-in residual wrappers after the base backbone/neck/head so enabling
-        // `mhc_neck` or `fdr_loops` leaves same-seed base weights and step-0 outputs unchanged.
+        // Initialize opt-in zero-init residual wrappers after the base backbone/neck/head so enabling
+        // `mhc_neck`, `fdr_loops`, `fdr_cls_ctx`, `area_attn`, or `aifi_layers` leaves same-seed base
+        // weights and step-0 outputs unchanged.
         neck.mhc_mix = config
             .mhc_neck
             .then(|| {
                 BirkhoffNeckMix::new([c16, c19, c22], BirkhoffNeckMix::default_d_ctx([c16, c19, c22]), i)
             })
             .transpose()?;
-        let head = head.with_fdr(config.fdr_loops, i)?;
+        let head = head.with_fdr_cls_ctx(config.fdr_loops, config.fdr_cls_ctx, i)?;
+        backbone.area_attn = config
+            .area_attn
+            .then(|| AreaAttentionBlock::new(c6, default_area_heads(c6), DEFAULT_AREA_ATTN_AREAS, i))
+            .transpose()?;
+        if config.aifi_layers > 0 {
+            let aifi_heads = default_aifi_heads(c9);
+            let blocks = (0..config.aifi_layers)
+                .map(|_| AifiBlock::new(c9, aifi_heads, i))
+                .collect::<Result<Vec<_>>>()?;
+            backbone.aifi = ModuleList::with_prefix("aifi", blocks);
+        }
         let head_mode = config.head;
         let classes = (0..config.num_classes).map(|k| format!("class{k}")).collect();
         Ok(FoloV2Model {
@@ -595,10 +369,17 @@ impl FoloV2Model {
         let p3 = b.stage3.forward(&y)?;
         let y = b.down4.forward(&p3)?;
         let p4 = b.stage4.forward(&y)?;
+        let p4 = match &b.area_attn {
+            Some(a) => a.forward(&p4)?,
+            None => p4,
+        };
         let y = b.down5.forward(&p4)?;
         let y = b.stage5.forward(&y)?;
         let y = b.sppf.forward(&y)?;
-        let (p5, g_scene) = b.hyper.forward_with_scene(&y)?;
+        let (mut p5, g_scene) = b.hyper.forward_with_scene(&y)?;
+        for blk in b.aifi.items() {
+            p5 = blk.forward(&p5)?;
+        }
 
         let reuse = self.fused
             && ((self.config.scale == "s"
@@ -685,10 +466,14 @@ impl FoloV2Model {
             let (active_mode, box_raw, cls_raw, iou_raw, o2o) = if self.is_training() {
                 let o2o = self.head.forward_o2o(feats, Some(&b_raw))?.map(|(b, c, _)| (b, c));
                 (HeadMode::O2m, b_raw, c_raw, i_raw, o2o)
-            } else if self.head_mode == HeadMode::O2o
-                && let Some((ob, oc, oi)) = self.head.forward_o2o(feats, Some(&b_raw))?
-            {
-                (HeadMode::O2o, ob, oc, oi.or(i_raw), None)
+            } else if self.head_mode == HeadMode::O2o {
+                let shared =
+                    (!self.head.fdr.as_ref().is_some_and(|f| f.cls_proj.is_some())).then_some(&b_raw);
+                if let Some((ob, oc, oi)) = self.head.forward_o2o(feats, shared)? {
+                    (HeadMode::O2o, ob, oc, oi.or(i_raw), None)
+                } else {
+                    (HeadMode::O2m, b_raw, c_raw, i_raw, None)
+                }
             } else {
                 (HeadMode::O2m, b_raw, c_raw, i_raw, None)
             };
@@ -769,15 +554,24 @@ impl FoloV2Model {
         if x.device().is_cpu() { folo_core::cpu::in_pool(run) } else { run() }
     }
 
-    /// Pre-populate and collect every inference-only cached tensor (`BirkhoffNeckMix` Sinkhorn `H`,
-    /// `LoopedFdrHead` normalized bins and per-step folded `dw_conv + FdrStepFilm` weights) so GPU
-    /// [`folo_gpu::ForwardPlans`] tracks them as known external inputs and automatically invalidates
-    /// plans whenever any underlying weight changes.
-    pub(super) fn extra_plan_tensors(&self, dev: Device, dt: DType) -> Result<Vec<Tensor>> {
+    /// Pre-populate and collect every inference-only cached tensor (`AifiBlock` 2-D sinusoidal PE,
+    /// `BirkhoffNeckMix` Sinkhorn `H`, `LoopedFdrHead` normalized bins and per-step folded
+    /// `dw_conv + FdrStepFilm` weights) so GPU [`folo_gpu::ForwardPlans`] tracks them as known external
+    /// inputs and automatically invalidates plans whenever any underlying weight changes.
+    pub(super) fn extra_plan_tensors(
+        &self,
+        dev: Device,
+        dt: DType,
+        h: usize,
+        w: usize,
+    ) -> Result<Vec<Tensor>> {
         if folo_core::is_grad_enabled() || folo_core::autocast_dtype().is_some() || !self.plans.is_enabled() {
             return Ok(Vec::new());
         }
         let mut extra = Vec::new();
+        for blk in self.backbone.aifi.items() {
+            extra.push(blk.cached_pe(dev, h / 32, w / 32)?);
+        }
         if let Some(mhc) = &self.neck.mhc_mix {
             extra.push(mhc.cached_mixing_matrix()?);
         }
@@ -800,7 +594,7 @@ impl FoloV2Model {
         let (h, w) = self.check_input(x)?;
         let o2o = mode == HeadMode::O2o && self.has_o2o();
         let has_iou = self.head.has_iou_head;
-        let extra = self.extra_plan_tensors(x.device(), x.dtype())?;
+        let extra = self.extra_plan_tensors(x.device(), x.dtype(), h, w)?;
         let tensors = |f: &mut dyn FnMut(&Tensor)| {
             crate::model::each_tensor(self, f);
             extra.iter().for_each(&mut *f);
@@ -838,7 +632,7 @@ impl FoloV2Model {
         let (h, w) = self.check_input(x)?;
         let o2o = mode == HeadMode::O2o && self.has_o2o();
         let has_iou = self.head.has_iou_head;
-        let extra = self.extra_plan_tensors(x.device(), x.dtype())?;
+        let extra = self.extra_plan_tensors(x.device(), x.dtype(), h, w)?;
         let tensors = |f: &mut dyn FnMut(&Tensor)| {
             crate::model::each_tensor(self, f);
             extra.iter().for_each(&mut *f);

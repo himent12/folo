@@ -329,8 +329,41 @@ impl Exec for Analyzer<'_> {
         Ok((Tensor::zeros([0]), Tensor::zeros([0])))
     }
 
+    fn area_attn_f32(
+        &mut self,
+        _block: &crate::model::v2::AreaAttentionBlock,
+        x: &SymAct,
+        boundary: &str,
+    ) -> Result<SymAct> {
+        self.pending_attn_dims = Some(x.dims);
+        self.quantize(boundary, &Tensor::zeros([0]))
+    }
+
+    fn aifi_f32(
+        &mut self,
+        _blocks: &[crate::model::v2::AifiBlock],
+        x: &SymAct,
+        boundary: &str,
+    ) -> Result<SymAct> {
+        self.pending_attn_dims = Some(x.dims);
+        self.quantize(boundary, &Tensor::zeros([0]))
+    }
+
     fn fullpad_gate(&mut self, _gate: &FullPadGate, _feat: &Tensor, _g_scene: &Tensor) -> Result<Tensor> {
         Ok(Tensor::zeros([0]))
+    }
+
+    fn finalize_v2_head_inputs(
+        &mut self,
+        _out3_raw: &SymAct,
+        _out4_raw: &SymAct,
+        _out5: Tensor,
+        _pad_p3: Option<&FullPadGate>,
+        _pad_p4: Option<&FullPadGate>,
+        _mhc_mix: &crate::model::v2::BirkhoffNeckMix,
+        _g_scene: &Tensor,
+    ) -> Result<[Tensor; 3]> {
+        Ok([Tensor::zeros([0]), Tensor::zeros([0]), Tensor::zeros([0])])
     }
 
     fn conv_out_f32(&mut self, name: &str, conv: &ConvBnAct, parts: &[&SymAct]) -> Result<Tensor> {

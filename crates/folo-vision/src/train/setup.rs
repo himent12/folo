@@ -161,7 +161,20 @@ impl Trainer {
             let (src, scale) = (&file.metadata().config, cfg.scale().ok()?);
             (cfg.is_v2() && src.is_v2() && src.scale == scale).then(|| {
                 let mut mc = ModelConfig::new_v2_spec(scale, data.classes.len(), src.spec).ok()?;
-                (mc.head, mc.iou_head, mc.spd_stem, mc.plus, mc.fullpad, mc.fdr_loops, mc.mhc_neck) = (
+                (
+                    mc.head,
+                    mc.iou_head,
+                    mc.spd_stem,
+                    mc.plus,
+                    mc.fullpad,
+                    mc.fdr_loops,
+                    mc.mhc_neck,
+                    mc.wide_p5,
+                    mc.spatial_pe,
+                    mc.area_attn,
+                    mc.aifi_layers,
+                    mc.fdr_cls_ctx,
+                ) = (
                     cfg.head.as_str().into(),
                     src.iou_head,
                     src.spd_stem,
@@ -169,6 +182,11 @@ impl Trainer {
                     src.fullpad,
                     src.fdr_loops,
                     src.mhc_neck,
+                    src.wide_p5,
+                    src.spatial_pe,
+                    src.area_attn,
+                    src.aifi_layers,
+                    src.fdr_cls_ctx,
                 );
                 apply_v2_overrides(&cfg, &mut mc);
                 Some(mc)
@@ -564,6 +582,26 @@ fn apply_v2_overrides(cfg: &TrainConfig, mc: &mut ModelConfig) {
     }
     if let Some(mhc) = cfg.v2_mhc_neck {
         mc.mhc_neck = mhc.then_some(true);
+    }
+    if let Some(wide) = cfg.v2_wide_p5 {
+        mc.wide_p5 = wide.then_some(true);
+    }
+    if let Some(pe) = cfg.v2_spatial_pe {
+        mc.spatial_pe = pe.then_some(true);
+    }
+    if let Some(aa) = cfg.v2_area_attn {
+        mc.area_attn = aa.then_some(true);
+    }
+    if let Some(layers) = cfg.v2_aifi_layers {
+        mc.aifi_layers = (layers > 0).then_some(layers as u32);
+    }
+    if let Some(fdr_ctx) = cfg.v2_fdr_cls_ctx {
+        mc.fdr_cls_ctx = fdr_ctx.then_some(true);
+    }
+    if let Some((_, _, m)) =
+        folo_nn::io::scale_row_v2_spec_wide(&mc.scale, mc.spec, mc.wide_p5.unwrap_or(false))
+    {
+        mc.max_channels = m;
     }
     if cfg.loss.uses_focal_bias_prior() {
         mc.mal_bias_prior = Some(true);

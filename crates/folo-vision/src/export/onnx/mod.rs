@@ -6,6 +6,7 @@ mod blocks;
 mod decode;
 mod graph;
 mod v2;
+mod v2_frontier;
 
 use std::collections::BTreeMap;
 use std::path::Path;
