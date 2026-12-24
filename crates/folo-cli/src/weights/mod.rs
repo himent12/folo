@@ -2,6 +2,7 @@
 //! name → path resolution behind `folo train --weights <name>` and `--model <name>` (docs/CLI.md, Weights).
 
 mod download;
+mod soup;
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -52,6 +53,7 @@ pub fn run(cmd: WeightsCommand, out: Out) -> Result<(), CliError> {
             Ok(())
         }
         WeightsCommand::Pull(args) => pull(args, out),
+        WeightsCommand::Soup(args) => soup::soup(args, out),
     }
 }
 

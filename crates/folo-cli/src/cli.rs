@@ -83,7 +83,8 @@ pub enum Command {
     /// Inspect and generate datasets.
     #[command(subcommand)]
     Dataset(DatasetCommand),
-    /// Published pretrained weights: list them, download them into the local cache.
+    /// Pretrained weights and checkpoints: list or download published weights, or average compatible `.folo`
+    /// files into a model soup.
     #[command(subcommand)]
     Weights(WeightsCommand),
     /// Cloud compute (docs/CLOUD.md): providers, connections, offers and instances of the data dir, with or without
@@ -472,6 +473,9 @@ pub enum WeightsCommand {
     /// Download published weights from the repository's GitHub release (over HTTPS; the GitHub CLI `gh`
     /// only as a fallback when that is refused) and verify their SHA-256 against the release's SHA256SUMS.
     Pull(WeightsPullArgs),
+    /// Average two or more compatible `.folo` checkpoints or weights files into one model soup.
+    #[command(allow_negative_numbers = true)]
+    Soup(WeightsSoupArgs),
 }
 
 /// `folo weights pull`.
@@ -485,6 +489,26 @@ pub struct WeightsPullArgs {
     /// GitHub repository (owner/name) whose release holds the weights.
     #[arg(long, default_value = crate::WEIGHTS_REPO)]
     pub repo: String,
+}
+
+/// `folo weights soup`.
+#[derive(Debug, Args)]
+pub struct WeightsSoupArgs {
+    /// Two or more compatible `.folo` checkpoints or weights files (or cached published names) to average.
+    #[arg(value_name = "INPUT", required = true)]
+    pub inputs: Vec<PathBuf>,
+    /// Output `.folo` weights file path (written atomically).
+    #[arg(short = 'o', long, value_name = "PATH")]
+    pub output: PathBuf,
+    /// Per-input positive weights, comma-separated (normalized to sum to 1.0) [default: uniform].
+    #[arg(long, value_name = "W1,W2,...", value_delimiter = ',')]
+    pub weights: Option<Vec<f32>>,
+    /// Average live model tensors instead of `ema.*` tensors when inputs are checkpoints with EMA.
+    #[arg(long)]
+    pub no_ema: bool,
+    /// Fuse Conv+BN layers into inference form on export (otherwise preserves unfused weights).
+    #[arg(long)]
+    pub fuse_bn: bool,
 }
 
 /// `folo cloud`.

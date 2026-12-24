@@ -156,6 +156,7 @@ head. Prediction, validation and export take the architecture from the file.
 | `dataset export PATH --out DIR [--format coco] [--from auto\|yolo\|coco\|voc] [--split train\|val\|test]... [--images copy\|link\|reference] [--pretty] [--description TEXT]` | works | Exports a YOLO, COCO, or Pascal VOC dataset to COCO Detection JSON (`annotations/instances_<split>.json`) with selectable split filtering, image materialization (`copy`, `link`, or zero-copy `reference`), and pretty-printing. See [Datasets](#datasets). |
 | `weights list` | works | Every published weights name (see [Weights](#weights)), whether it is downloaded, and its cache path. One record per name with `--json`: `{"name","release","asset","path","cached","about"}`. |
 | `weights pull NAME [--force] [--repo himent12/folo]` | works | Downloads a published weights file and its release's `SHA256SUMS` over plain HTTPS, without credentials (`https://github.com/<repo>/releases/download/<tag>/<file>`, redirects followed; `$FOLO_WEIGHTS_BASE_URL` downloads `<base>/<tag>/<file>` instead). Transient HTTP (`408`/`429`/`5xx`), transport/IO, or truncated-body failures retry up to 3 times (4 total attempts) with exponential backoff (base `500 ms`, capped at `10 s`, honoring numeric and HTTP-date `Retry-After` headers; `FOLO_WEIGHTS_RETRY_DELAY_MS` adjusts the base delay, `0` disables sleeping). When HTTPS is refused (`404`, as for a private repository's release, a draft or a missing release, or `401`/`403`), it does not retry and falls back to the GitHub CLI (`gh release download`, which needs `gh auth login` and access to the repository). It checks the SHA-256 against `SHA256SUMS`, verifies that the file opens as a `.folo` file, syncs it to disk (`sync_all`), and atomically renames it into the cache (`rename_over`, preserving any existing cached file until the replacement is ready); on any failure nothing is installed. Already cached: nothing is downloaded unless `--force`. `--json`: `{"event":"done","name","path","downloaded","sha256","bytes","via"}` (`via`: `https`, `gh`, or `null` when nothing was downloaded). Unknown name: `weights_not_found` (exit 3); refused and then `gh` missing or failing: `gh_failed` (the message says both); no network, a timeout, a server error or a cut download: `download_failed` (no fallback to `gh`); bad hash: `checksum_mismatch` (exit 1). |
+| `weights soup INPUTS... --output PATH [--weights W1,W2,...] [--no-ema] [--fuse-bn]` | works | Weighted linear averaging ("model soup") of two or more compatible `.folo` checkpoints or weights files in `f64`, writing a clean `F32` weights file atomically with provenance in `folo.soup`. See [Weights](#weights). |
 | `cloud providers\|connect\|connections\|check\|disconnect\|offers\|instances\|terminate [--data-dir DIR]` | works | Cloud compute on the data dir, with or without a server running: see [Cloud](#cloud). |
 | `label agents\|jobs\|create\|add\|start\|stop\|status\|images\|view\|set\|review\|export [--data-dir DIR] [--server URL [--token SECRET] [--tls-ca PATH]]` | works | Agent labeling (docs/LABELING.md): a job of images labeled by Claude Code, Codex or Antigravity, reviewed and corrected, exported as a dataset; through the data dir's `folo serve`, or in this process. See [Labeling](#labeling). |
 | `world envs\|synth\|import\|pack\|split\|stats\|check\|vae\|train\|eval\|bench\|rollout\|plan\|export\|inspect` | works | Action-conditioned flow-matching world models ([WORLD.md](WORLD.md)): 10 built-in environments (core `arena`/`breakout`/`drive`, 2D arcade `pong`/`snake`/`shooter`/`pacman`, 3D `fps3d`/`flight3d`/`racer3d`), synthetic episode generation, custom dataset import (`frames+log`, `video+log`, `episodes.jsonl`), `.fep` packing & episode splitting, dataset inspection and validation, `WorldVae` training/export/inspect, pixel & latent `FlowWorldModel` training (`--size WxH`, `--memory-channels`, `--bptt-steps`, `--self-forcing`, `--self-forcing-steps`, `--self-forcing-ramp-epochs`, `--shortcut-weight`/`--shortcut-dt`/`--shortcut-fraction`, `--context-noise`/`--context-noise-prob`, `--schedule`, `--cfg`, `--cfg-rescale`, `--terminal-oversample`, `--cache none\|ram`, `--flip-augment`, `--vae`), batched GPU evaluation (`--eval-batch-size`, `--schedule`, `--cfg-rescale`), 4-axis benchmarking, autoregressive rollout with PNG filmstrips, GPU/CPU MPC planning (`beam`, `cem`, `mppi`, `exhaustive`, `--compare-random`), F16/F32 weight export, and `.folo` header inspection. See [World models](#world-models). |
@@ -409,6 +410,33 @@ first fine-tune is two commands ([QUICKSTART](QUICKSTART.md#fine-tune-from-pretr
 `folo weights pull folo-n` (or `folo-s`), then `folo train --data <dataset> --weights folo-n`. Without `folo`,
 `gh release download models-v2 --repo himent12/folo --pattern 'folo-n.folo' --pattern SHA256SUMS` (or the
 release URLs) then `sha256sum -c --ignore-missing SHA256SUMS` does the same by hand.
+
+### `folo weights soup INPUTS... --output PATH [--weights W1,W2,...] [--no-ema] [--fuse-bn]`
+
+Computes a weighted linear average ("model soup") of two or more compatible `.folo` checkpoints or weights files and
+writes the resulting `weights` file atomically to `-o` / `--output`:
+
+- **Inputs & compatibility.** Accepts local `.folo` files (or cached published names). Every input must share the same
+  task, architecture, `folo.config`, class list (for detectors), fusion status (`folo.fused`), and logical tensor keys
+  and shapes. LUT-packed (`folo.packing`) and int8-quantized (`folo.quant`) files are rejected (`invalid_weights`,
+  exit 1) because linear averaging requires unpacked floating-point weights.
+- **Weights.** Uniform averaging (`1/N`) by default. When `--weights W1,W2,...` is supplied, its count must equal the
+  number of inputs, every value must be finite and strictly positive (`usage`, exit 2 otherwise), and the weights are
+  normalized to sum to `1.0`.
+- **EMA & precision.** By default, each input uses its `ema.*` tensors when present and falls back to its model
+  namespace otherwise (so checkpoints with EMA and plain weights files can be averaged together); pass `--no-ema` to
+  average live model tensors instead. All floating-point tensors (`F32`, `F16`, `BF16`, `F64`) are accumulated in `f64`
+  and written as `F32`; integer buffers (such as `num_batches_tracked`) take the element-wise maximum.
+- **Fusion & provenance.** Unfused inputs produce unfused `weights` files by default (ready for `folo val`,
+  `folo predict`, `folo train --weights`, or LUT packing); pass `--fuse-bn` to fold Conv+BN pairs on export (`folo.fused
+  = "true"`). Provenance (input file names, normalized weights, sources, and flags) is recorded in `folo.soup`.
+- **`--json`.** Emits one record: `{"event":"done","path","inputs","weights","sources","arch","task","tensors",
+  "float_tensors","non_float_tensors","use_ema","fused","bytes","seconds"}`.
+
+```sh
+folo weights soup runs/a/weights/best.folo runs/b/weights/best.folo -o soup.folo
+folo weights soup ckpt1.folo ckpt2.folo ckpt3.folo --weights 0.5,0.3,0.2 --fuse-bn -o soup-fused.folo --json
+```
 
 ## Cloud
 

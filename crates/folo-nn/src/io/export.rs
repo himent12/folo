@@ -176,7 +176,7 @@ fn bn_eps_for(meta: &FileMetadata) -> Result<f64> {
     }
 }
 
-fn export_contents_any(
+pub(super) fn export_contents_any(
     meta: &FileMetadata,
     tensors: Vec<(String, Tensor)>,
     dtype: FloatDType,
