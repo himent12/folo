@@ -389,7 +389,7 @@ mod tests {
             reg_max,
             num_classes,
         };
-        let anchors_t = super::super::cached_omni_anchors_tensor(dev, pixel_hw, strides).unwrap();
+        let anchors_t = super::super::cached_omni_anchors_tensor(dev, pixel_hw, &strides).unwrap();
         let calibrated = NmsConfig {
             conf: 0.7,
             conf_inclusive: true,

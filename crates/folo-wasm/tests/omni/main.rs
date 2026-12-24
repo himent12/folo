@@ -788,3 +788,72 @@ fn omni_objectives_continuous_and_gpu_parity() {
         32 * 32 * 4
     );
 }
+
+#[test]
+fn p2_head_load_step_detect_and_anticipate() {
+    let space = arena_space();
+    let cfg = arena_cfg(space.size()).with_p2_head(true);
+    let model = FoloOmniModel::new(cfg.clone(), &mut Rng::seed(1131)).unwrap();
+    perturb_zero_inits(&model, 1132);
+    {
+        let _g = no_grad();
+        for (name, p) in model.named_parameters() {
+            if (name.contains("detect_head.cls.p2.") || name.contains("detect_head.o2o.p2."))
+                && name.ends_with(".out.bias")
+            {
+                p.copy_from(&Tensor::full(p.dims(), 1.5)).unwrap();
+            }
+        }
+    }
+    let bytes = write_omni_weights_to_bytes(
+        &model,
+        &OmniWeightsMeta::new(cfg, OdeSolver::Euler, 1, Some(space)).unwrap(),
+        None,
+    )
+    .unwrap();
+
+    let rt = load_omni(&bytes, OmniLoadOptions { backend: BackendChoice::Cpu, ..Default::default() });
+    assert_eq!(rt.backend(), Backend::Cpu);
+
+    // 1. Single-frame 4-level P2-P5 detection.
+    let frame0 = pattern_rgba(32, 32, 11);
+    let det = pollster::block_on(rt.detect_rgba(
+        &frame0,
+        32,
+        32,
+        DetectOptions { conf: 0.05, ..Default::default() },
+    ))
+    .unwrap();
+    assert!(!det.boxes.is_empty(), "p2_head=true detect_rgba must produce detections");
+
+    // 2. Environment reset + step_async (3-level anticipated detections from FuturePyramid).
+    let reset = rt.reset_env("arena", 7).unwrap();
+    assert_eq!(reset.rgba.len(), 32 * 32 * 4);
+    let step = pollster::block_on(rt.step_async(
+        WorldActionValue::Discrete(1),
+        OmniStepOptions { conf: Some(0.05), ..Default::default() },
+    ))
+    .unwrap();
+    assert_eq!(step.rgba.len(), 32 * 32 * 4);
+    assert!(step.reward.is_some() && step.done_prob.is_some());
+
+    // 3. Streaming detect_next_rgba (4-level current + 3-level anticipated coexistence).
+    let frame1 = pattern_rgba(32, 32, 23);
+    let t_out = pollster::block_on(rt.detect_next_rgba(
+        &frame1,
+        32,
+        32,
+        Some(WorldActionValue::Discrete(1)),
+        OmniTemporalOptions { conf: Some(0.05), use_predictive_fusion: Some(true), ..Default::default() },
+    ))
+    .unwrap();
+    assert!(t_out.used_prior && !t_out.detections.is_empty());
+
+    // 4. Passive anticipation works cleanly on p2_head=true checkpoint.
+    let passive = pollster::block_on(rt.anticipate_passive_async(
+        2,
+        folo_wasm::OmniAnticipateOptions { conf: Some(0.05), ..Default::default() },
+    ))
+    .unwrap();
+    assert_eq!(passive.steps.len(), 2);
+}

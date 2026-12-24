@@ -283,7 +283,7 @@ fn grad_check_vision_and_bridges() {
     {
         let out = gate
             .forward(
-                &OmniNeckFeatures { n3: n3.clone(), n4: n4.clone(), n5: n5.clone() },
+                &OmniNeckFeatures { n2: None, n3: n3.clone(), n4: n4.clone(), n5: n5.clone() },
                 &FuturePyramid { f3: f3.clone(), f4: f4.clone(), f5: f5.clone() },
             )
             .unwrap();
@@ -300,7 +300,12 @@ fn grad_check_vision_and_bridges() {
         |ins| {
             let out = gate
                 .forward(
-                    &OmniNeckFeatures { n3: ins[0].clone(), n4: ins[1].clone(), n5: ins[2].clone() },
+                    &OmniNeckFeatures {
+                        n2: None,
+                        n3: ins[0].clone(),
+                        n4: ins[1].clone(),
+                        n5: ins[2].clone(),
+                    },
                     &FuturePyramid { f3: ins[3].clone(), f4: ins[4].clone(), f5: ins[5].clone() },
                 )
                 .map_err(|e| map_err("predictive_gate", e))?;
@@ -663,8 +668,12 @@ fn amp_autocast_predictive_fusion_grad_scaler_no_overflow() {
     let mut rng = Rng::seed(901);
     let gate = PredictiveFusionGate::new([16, 24, 24], &mut rng).unwrap();
     let mk_t = |c, s, r: &mut Rng| Tensor::randn([2, c, s, s], 0.0, 1.0, r).requires_grad_();
-    let neck =
-        OmniNeckFeatures { n3: mk_t(16, 8, &mut rng), n4: mk_t(24, 4, &mut rng), n5: mk_t(24, 2, &mut rng) };
+    let neck = OmniNeckFeatures {
+        n2: None,
+        n3: mk_t(16, 8, &mut rng),
+        n4: mk_t(24, 4, &mut rng),
+        n5: mk_t(24, 2, &mut rng),
+    };
     let prior =
         FuturePyramid { f3: mk_t(16, 8, &mut rng), f4: mk_t(24, 4, &mut rng), f5: mk_t(24, 2, &mut rng) };
 
@@ -696,7 +705,7 @@ fn amp_autocast_predictive_fusion_grad_scaler_no_overflow() {
             |t: &Tensor| t.detach().to_device(dev).unwrap().to_dtype(DType::F16).unwrap().requires_grad_();
         let fg = gg
             .forward(
-                &OmniNeckFeatures { n3: h(&neck.n3), n4: h(&neck.n4), n5: h(&neck.n5) },
+                &OmniNeckFeatures { n2: None, n3: h(&neck.n3), n4: h(&neck.n4), n5: h(&neck.n5) },
                 &FuturePyramid { f3: h(&prior.f3), f4: h(&prior.f4), f5: h(&prior.f5) },
             )
             .unwrap();

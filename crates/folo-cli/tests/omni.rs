@@ -8,6 +8,8 @@ mod common;
 mod diagnose;
 #[path = "omni/latent.rs"]
 mod latent;
+#[path = "omni/p2_head.rs"]
+mod p2_head;
 #[path = "omni/stream.rs"]
 mod stream;
 #[path = "omni/sub_stride.rs"]
@@ -86,6 +88,7 @@ fn describe_omni_covers_every_subcommand_and_flag() {
             "aux_vision_every",
             "aux_vision_weight",
             "vae",
+            "p2_head",
             "seed",
             "amp",
         ],

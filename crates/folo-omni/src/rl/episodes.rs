@@ -340,7 +340,7 @@ pub(crate) fn build_cached_episode(
                 device,
             )?;
             let inputs = omni.encoder.forward_neck_inputs_opt(&frames, false)?;
-            let neck = omni.neck.forward_from_inputs(&inputs)?;
+            let neck = omni.neck.forward_from_inputs_opt(&inputs, score && scorer.needs_detections())?;
             drop(inputs);
             let mut cls_maps = None;
             if let Some(scored) = &mut rewards {

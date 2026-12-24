@@ -81,7 +81,16 @@ fn ref_neck_forward(neck: &OmniNeck, pyr: &PerceptionPyramid) -> OmniNeckFeature
                 .unwrap(),
         )
         .unwrap();
-    OmniNeckFeatures { n3, n4, n5 }
+    let n2 = match (&neck.out2_proj, &neck.out2_res) {
+        (Some(proj), Some(res)) => {
+            let (_, _, h2, w2) = pyr.s2.dims4().unwrap();
+            let up3 = ref_up(&n3, [h2, w2]);
+            let cat = Tensor::cat(&[up3.clone(), ref_cast(&pyr.s2, up3.dtype())], 1).unwrap();
+            Some(res.forward(&proj.forward(&cat).unwrap()).unwrap())
+        }
+        _ => None,
+    };
+    OmniNeckFeatures { n2, n3, n4, n5 }
 }
 
 fn make_pyramid(
@@ -338,5 +347,119 @@ fn omni_neck_algebra_forward_autograd_amp_and_gpu_plans() {
             }
             assert_eq!((dm.vision_plan_replays(), dm.vision_plan_refusal()), (3, None));
         }
+    }
+}
+
+#[test]
+fn omni_neck_p2_algebra_forward_autograd_and_gpu_plans() {
+    let cfg = tiny_disc_cfg([32, 32], 3, 2, 4).with_p2_head(true);
+    let mut rng = Rng::seed(2110);
+    let neck = OmniNeck::new(&cfg, &mut rng).unwrap();
+    neck.eval();
+
+    let grids = [
+        ("even", make_pyramid(2, [8, 8], [4, 4], [2, 2], [1, 1], &mut rng)),
+        ("odd_p3p4", make_pyramid(2, [10, 10], [5, 5], [3, 3], [2, 2], &mut rng)),
+        ("large_gpu", make_pyramid(2, [64, 64], [32, 32], [16, 16], [8, 8], &mut rng)),
+    ];
+
+    // 1. CPU F32 forward parity (`conv_gn_silu_up_split` for `out2_proj`) + grad == no_grad bit-exact.
+    for (lbl, pyr) in &grids[..2] {
+        let g_grad = neck.forward(pyr).unwrap();
+        let (g_ng, want) = {
+            let _ng = no_grad();
+            (neck.forward(pyr).unwrap(), ref_neck_forward(&neck, pyr))
+        };
+        assert_bits_eq(g_grad.n2.as_ref().unwrap(), g_ng.n2.as_ref().unwrap(), lbl);
+        assert_max_abs(g_ng.n2.as_ref().unwrap(), want.n2.as_ref().unwrap(), 1e-5, lbl);
+    }
+
+    // 2. CPU autograd backward parity + central finite-diff on `out2_proj.conv.weight`.
+    let pyr = &grids[0].1;
+    let (n_opt, n_ref) = (
+        OmniNeck::new(&cfg, &mut Rng::seed(2121)).unwrap(),
+        OmniNeck::new(&cfg, &mut Rng::seed(2121)).unwrap(),
+    );
+    let (p_opt, p_ref) =
+        (pyr_to(pyr, Device::Cpu, DType::F32, true), pyr_to(pyr, Device::Cpu, DType::F32, true));
+    let (o_opt, o_ref) = (n_opt.forward(&p_opt).unwrap(), ref_neck_forward(&n_ref, &p_ref));
+    let mut wr = Rng::seed(2122);
+    let ws = [
+        Tensor::randn(o_opt.n3.dims(), 0.0, 0.5, &mut wr),
+        Tensor::randn(o_opt.n4.dims(), 0.0, 0.5, &mut wr),
+        Tensor::randn(o_opt.n5.dims(), 0.0, 0.5, &mut wr),
+    ];
+    let w2 = Tensor::randn(o_opt.n2.as_ref().unwrap().dims(), 0.0, 0.5, &mut wr);
+    let loss_with_n2 = |out: &OmniNeckFeatures| {
+        neck_loss(out, &ws, false)
+            .add(&out.n2.as_ref().unwrap().to_dtype(DType::F32).unwrap().mul(&w2).unwrap().sum_all().unwrap())
+            .unwrap()
+    };
+    let (g_o, g_r) = (loss_with_n2(&o_opt).backward().unwrap(), loss_with_n2(&o_ref).backward().unwrap());
+    assert_max_abs(g_o.get(&p_opt.s2).unwrap(), g_r.get(&p_ref.s2).unwrap(), 1e-4, "p2 cpu s2 grad");
+    for ((name, t1), (_, t2)) in n_opt.named_parameters().into_iter().zip(n_ref.named_parameters()) {
+        assert_max_abs(g_o.get(&t1).unwrap(), g_r.get(&t2).unwrap(), 1e-4, &format!("p2 grad {name}"));
+    }
+    let out2_w = &n_opt.out2_proj.as_ref().unwrap().conv.weight;
+    let ana = out2_w.to_vec::<f32>().unwrap();
+    let gvec = g_o.get(out2_w).unwrap().to_vec::<f32>().unwrap();
+    assert!(gvec.iter().any(|v| v.abs() > 1e-5), "out2_proj weight grad must be non-zero");
+    for idx in (0..ana.len()).step_by((ana.len() / 6).max(1)) {
+        let eval = |delta: f32| {
+            let mut v = ana.clone();
+            v[idx] += delta;
+            let _ng = no_grad();
+            out2_w.copy_from(&Tensor::from_vec(v, out2_w.dims()).unwrap()).unwrap();
+            loss_with_n2(&n_opt.forward(&p_opt).unwrap()).to_vec::<f32>().unwrap()[0]
+        };
+        let num = (eval(1e-3) - eval(-1e-3)) / 2e-3;
+        {
+            let _ng = no_grad();
+            out2_w.copy_from(&Tensor::from_vec(ana.clone(), out2_w.dims()).unwrap()).unwrap();
+        }
+        assert!((num - gvec[idx]).abs() <= 2e-2 + 2e-2 * num.abs(), "out2 fd[{idx}]: {} vs {num}", gvec[idx]);
+    }
+
+    // 3. GPU F32/F16 forward parity + `detect_image` ForwardPlans replays with `p2_head = true`.
+    let Some(dev) = gpu() else { return };
+    let _gpu_guard = gpu_plan_lock();
+    for dt in [DType::F32, DType::F16] {
+        if dt == DType::F16 && !gpu_supports_f16(dev) {
+            continue;
+        }
+        let mut gn = OmniNeck::new(&cfg, &mut Rng::seed(2110)).unwrap();
+        if dt != DType::F32 {
+            gn.to_dtype(dt).unwrap();
+        }
+        gn.to_device(dev).unwrap();
+        gn.eval();
+        let _ng = no_grad();
+        for (_, p) in &grids {
+            let gp = pyr_to(p, dev, dt, false);
+            let (got, want) = (gn.forward(&gp).unwrap(), ref_neck_forward(&gn, &gp));
+            let (md, me) = max_and_mean_abs_diff(got.n2.as_ref().unwrap(), want.n2.as_ref().unwrap());
+            if dt == DType::F32 {
+                assert!(md < 1e-5, "gpu p2 f32 md={md}");
+            } else {
+                assert!(md < 1e-2 && me < 1e-3, "gpu p2 f16 md={md} me={me}");
+            }
+        }
+    }
+    let base_m = folo_omni::FoloOmniModel::new(
+        tiny_disc_cfg([64, 64], 3, 2, 4).with_p2_head(true).with_o2o_head(true),
+        &mut Rng::seed(2130),
+    )
+    .unwrap();
+    let nms = NmsConfig { conf: 0.25, iou: 0.45, ..NmsConfig::default() };
+    for dt in [DType::F32, DType::F16] {
+        if dt == DType::F16 && !gpu_supports_f16(dev) {
+            continue;
+        }
+        let dm = clone_eval_on(&base_m, dev, dt);
+        let img = make_test_image(64, 64, 9);
+        for _ in 0..5 {
+            let _ = dm.detect_image(&img, &nms, DEFAULT_IOU_FUSION_ALPHA).unwrap();
+        }
+        assert_eq!((dm.vision_plan_replays(), dm.vision_plan_refusal()), (3, None));
     }
 }

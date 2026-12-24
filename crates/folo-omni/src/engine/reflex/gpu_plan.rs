@@ -8,8 +8,8 @@ use folo_vision::model::HeadMode;
 use crate::error::{OmniError, Result, ensure_omni};
 use crate::model::fast_infer::{
     cached_omni_anchors_tensor, decode_cands_with_tail, gpu_detect_candidates_in_plan,
-    host_tensor_to_f32_vec, rgb8_u8_to_neg_one_gpu, slice_candidate_prefix, upload_rgb8_image_gpu,
-    validated_total_anchors_for_hw,
+    host_tensor_to_f32_vec, pack_strides_key, rgb8_u8_to_neg_one_gpu, slice_candidate_prefix,
+    upload_rgb8_image_gpu, validated_total_anchors_for_hw,
 };
 use crate::model::{FuturePyramid, each_module_tensor};
 use crate::rl::features::geospatial_static_externals;
@@ -57,15 +57,15 @@ impl OmniReflexRunner {
         let ds_dyn = omni.config().effective_downsample();
         let h_dyn = img_h / ds_dyn;
         let w_dyn = img_w / ds_dyn;
-        let strides = omni.detect_head.strides;
+        let strides = omni.detect_head.active_strides(true);
         let reg_max = omni.detect_head.reg_max;
         let num_classes = omni.detect_head.num_classes;
-        let num_anchors = validated_total_anchors_for_hw(pixel_hw, strides)?;
+        let num_anchors = validated_total_anchors_for_hw(pixel_hw, &strides)?;
         let eval_o2o = omni.detect_head.head_mode() == HeadMode::O2o;
         let head_mode = if eval_o2o { HeadMode::O2o } else { HeadMode::O2m };
         let use_iou = omni.detect_head.has_iou_head && self.iou_alpha > 0.0;
         let eff_iou_alpha = if use_iou { self.iou_alpha } else { 0.0 };
-        let anchors_t = cached_omni_anchors_tensor(device, pixel_hw, strides)?;
+        let anchors_t = cached_omni_anchors_tensor(device, pixel_hw, &strides)?;
 
         let stale_prior = !clear_temporal && self.is_prior_stale(omni);
         let prior_in = if clear_temporal || stale_prior {
@@ -132,7 +132,8 @@ impl OmniReflexRunner {
             | (u64::from(actor_only) << 12)
             | (u64::from(use_reliability_gate) << 13)
             | (u64::from(emit_no_prior_obs) << 14)
-            | (u64::from(crate::model::fused_omni_ops_enabled()) << 15);
+            | (u64::from(crate::model::fused_omni_ops_enabled()) << 15)
+            | (u64::from(strides.len() == 4) << 16);
         let dt_tag = match dtype {
             DType::F16 => 1u64,
             _ => 0u64,
@@ -144,7 +145,7 @@ impl OmniReflexRunner {
         };
         let floor = self.nms.candidate_conf_for(head_mode);
         let conf_alpha_bits = (floor.to_bits() as u64) | ((canonical_f32_bits(eff_iou_alpha) as u64) << 32);
-        let strides_01 = (strides[0] as u64) | ((strides[1] as u64) << 32);
+        let (strides_01, strides_23) = pack_strides_key(&strides);
         let ac_meta_a =
             ac.map_or(0u64, |a| (a.config().feature_dim as u64) | ((a.config().action.size() as u64) << 32));
         let ac_meta_b = ac.map_or(0u64, |a| {
@@ -167,7 +168,7 @@ impl OmniReflexRunner {
             num_classes as u64,
             reg_max as u64,
             strides_01,
-            strides[2] as u64,
+            strides_23,
             omni.config().memory_channels as u64,
             ac_meta_a,
             ac_meta_b,

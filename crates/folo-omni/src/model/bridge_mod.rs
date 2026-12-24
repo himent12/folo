@@ -50,6 +50,7 @@ impl BridgeStepModulator {
     /// Modulate `{ n3, n4, n5 }` for 0-based equilibrium iteration `step` (`0..MAX_BRIDGE_LOOPS`).
     pub fn modulate_neck(&self, neck: &OmniNeckFeatures, step: usize) -> Result<OmniNeckFeatures> {
         Ok(OmniNeckFeatures {
+            n2: neck.n2.clone(),
             n3: self.n3.modulate_4d(&neck.n3, step)?,
             n4: self.n4.modulate_4d(&neck.n4, step)?,
             n5: self.n5.modulate_4d(&neck.n5, step)?,

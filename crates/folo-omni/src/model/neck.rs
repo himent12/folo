@@ -124,6 +124,8 @@ fn conv_gn_silu_up_split(
 /// Multi-scale detection features emitted by [`OmniNeck`] (or fused by [`PredictiveFusionGate`]).
 #[derive(Debug, Clone)]
 pub struct OmniNeckFeatures {
+    /// Optional stride-4 high-resolution detection features `[B, enc_c2, H/4, W/4]` when `p2_head = true`.
+    pub n2: Option<Tensor>,
     /// Stride-8 detection & object-prior features `[B, neck_c3, H/8, W/8]`.
     pub n3: Tensor,
     /// Stride-16 detection features `[B, neck_c4, H/16, W/16]`.
@@ -164,6 +166,10 @@ pub struct OmniNeck {
     pub out5_proj: ConvGnSilu,
     /// P5 refinement residual block.
     pub out5_res: GnResBlock,
+    /// Optional top-down stride-4 P2 fusion projection `cat[up(n3), s2] -> c2` when `p2_head = true`.
+    pub out2_proj: Option<ConvGnSilu>,
+    /// Optional stride-4 P2 refinement residual block (`c2 -> c2`) when `p2_head = true`.
+    pub out2_res: Option<GnResBlock>,
 }
 
 impl OmniNeck {
@@ -189,6 +195,14 @@ impl OmniNeck {
         let out5_proj = ConvGnSilu::new(nc4 + c5, nc5, 1, 1, 0, groups, rng)?;
         let out5_res = GnResBlock::new(nc5, nc5, groups, rng)?;
 
+        let (out2_proj, out2_res) = if config.p2_head {
+            let proj = ConvGnSilu::new(nc3 + c2, c2, 1, 1, 0, groups, rng)?;
+            let res = GnResBlock::new(c2, c2, groups, rng)?;
+            (Some(proj), Some(res))
+        } else {
+            (None, None)
+        };
+
         Ok(Self {
             td4_proj,
             td4_res,
@@ -201,6 +215,8 @@ impl OmniNeck {
             down4,
             out5_proj,
             out5_res,
+            out2_proj,
+            out2_res,
         })
     }
 
@@ -275,20 +291,51 @@ impl OmniNeck {
         Ok((n4, n5))
     }
 
-    fn forward_levels(&self, s2: &Tensor, p3: &Tensor, p4: &Tensor, p5: &Tensor) -> Result<OmniNeckFeatures> {
-        let (n3, td4) = self.forward_top_down_levels(s2, p3, p4, p5)?;
-        let (n4, n5) = self.forward_bottom_up(&n3, &td4, p5)?;
-        Ok(OmniNeckFeatures { n3, n4, n5 })
+    /// Compute optional stride-4 P2 neck features `out2_res(conv_gn_silu_up_split(out2_proj, n3, &[s2], [h2, w2]))`.
+    fn forward_p2(&self, s2: &Tensor, n3: &Tensor) -> Result<Option<Tensor>> {
+        let (Some(out2_proj), Some(out2_res)) = (&self.out2_proj, &self.out2_res) else {
+            return Ok(None);
+        };
+        let (_, _, h2, w2) = s2.dims4()?;
+        let fused = conv_gn_silu_up_split(out2_proj, n3, &[s2], [h2, w2])?;
+        Ok(Some(out2_res.forward(&fused)?))
     }
 
-    /// Fuse [`PerceptionPyramid`] `(s2, p3, p4, p5)` into [`OmniNeckFeatures`] `{ n3, n4, n5 }`.
+    fn forward_levels_opt(
+        &self,
+        s2: &Tensor,
+        p3: &Tensor,
+        p4: &Tensor,
+        p5: &Tensor,
+        compute_p2: bool,
+    ) -> Result<OmniNeckFeatures> {
+        let (n3, td4) = self.forward_top_down_levels(s2, p3, p4, p5)?;
+        let n2 = if compute_p2 { self.forward_p2(s2, &n3)? } else { None };
+        let (n4, n5) = self.forward_bottom_up(&n3, &td4, p5)?;
+        Ok(OmniNeckFeatures { n2, n3, n4, n5 })
+    }
+
+    fn forward_levels(&self, s2: &Tensor, p3: &Tensor, p4: &Tensor, p5: &Tensor) -> Result<OmniNeckFeatures> {
+        self.forward_levels_opt(s2, p3, p4, p5, true)
+    }
+
+    /// Fuse [`PerceptionPyramid`] `(s2, p3, p4, p5)` into [`OmniNeckFeatures`] `{ n2?, n3, n4, n5 }`.
     pub fn forward(&self, pyr: &PerceptionPyramid) -> Result<OmniNeckFeatures> {
         self.forward_levels(&pyr.s2, &pyr.p3, &pyr.p4, &pyr.p5)
     }
 
-    /// Fuse compact [`NeckInputs`] `(s2, p3, p4, p5)` into [`OmniNeckFeatures`] `{ n3, n4, n5 }`.
+    /// Fuse compact [`NeckInputs`] `(s2, p3, p4, p5)` into [`OmniNeckFeatures`] `{ n2?, n3, n4, n5 }`.
     pub(crate) fn forward_from_inputs(&self, pyr: &NeckInputs) -> Result<OmniNeckFeatures> {
         self.forward_levels(&pyr.s2, &pyr.p3, &pyr.p4, &pyr.p5)
+    }
+
+    /// Fuse compact [`NeckInputs`] with explicit control over whether optional stride-4 `n2` is computed.
+    pub(crate) fn forward_from_inputs_opt(
+        &self,
+        pyr: &NeckInputs,
+        compute_p2: bool,
+    ) -> Result<OmniNeckFeatures> {
+        self.forward_levels_opt(&pyr.s2, &pyr.p3, &pyr.p4, &pyr.p5, compute_p2)
     }
 
     /// Compute only the stride-8 `n3` neck feature map from [`NeckInputs`], skipping the
@@ -305,7 +352,8 @@ impl OmniNeck {
         Ok(self.forward_top_down(pyr)?.0)
     }
 
-    fn forward_pair_levels_last_with_prev_n3(
+    #[allow(clippy::too_many_arguments)]
+    fn forward_pair_levels_last_with_prev_n3_opt(
         &self,
         s2: &Tensor,
         p3: &Tensor,
@@ -313,52 +361,64 @@ impl OmniNeck {
         p5: &Tensor,
         prev_len: usize,
         batch: usize,
+        compute_p2: bool,
     ) -> Result<(OmniNeckFeatures, Tensor)> {
         let (n3_pair, td4_pair) = self.forward_top_down_levels(s2, p3, p4, p5)?;
         let n3_prev = n3_pair.narrow(0, 0, prev_len)?;
         let n3_last = n3_pair.narrow(0, prev_len, batch)?;
         let td4_last = td4_pair.narrow(0, prev_len, batch)?;
         let p5_last = p5.narrow(0, prev_len, batch)?;
+        let n2_last = if compute_p2 && self.out2_proj.is_some() {
+            let s2_last = s2.narrow(0, prev_len, batch)?;
+            self.forward_p2(&s2_last, &n3_last)?
+        } else {
+            None
+        };
         let (n4_last, n5_last) = self.forward_bottom_up(&n3_last, &td4_last, &p5_last)?;
-        Ok((OmniNeckFeatures { n3: n3_last, n4: n4_last, n5: n5_last }, n3_prev))
+        Ok((OmniNeckFeatures { n2: n2_last, n3: n3_last, n4: n4_last, n5: n5_last }, n3_prev))
     }
 
-    pub(crate) fn forward_pair_offset_last_with_prev_n3(
+    pub(crate) fn forward_pair_offset_last_with_prev_n3_opt(
         &self,
         pyr_pair: &PerceptionPyramid,
         prev_len: usize,
         batch: usize,
+        compute_p2: bool,
     ) -> Result<(OmniNeckFeatures, Tensor)> {
-        self.forward_pair_levels_last_with_prev_n3(
+        self.forward_pair_levels_last_with_prev_n3_opt(
             &pyr_pair.s2,
             &pyr_pair.p3,
             &pyr_pair.p4,
             &pyr_pair.p5,
             prev_len,
             batch,
+            compute_p2,
         )
     }
 
-    pub(crate) fn forward_pair_last_with_prev_n3(
+    pub(crate) fn forward_pair_last_with_prev_n3_opt(
         &self,
         pyr_pair: &PerceptionPyramid,
         batch: usize,
+        compute_p2: bool,
     ) -> Result<(OmniNeckFeatures, Tensor)> {
-        self.forward_pair_offset_last_with_prev_n3(pyr_pair, batch, batch)
+        self.forward_pair_offset_last_with_prev_n3_opt(pyr_pair, batch, batch, compute_p2)
     }
 
-    pub(crate) fn forward_pair_inputs_last_with_prev_n3(
+    pub(crate) fn forward_pair_inputs_last_with_prev_n3_opt(
         &self,
         pyr_pair: &NeckInputs,
         batch: usize,
+        compute_p2: bool,
     ) -> Result<(OmniNeckFeatures, Tensor)> {
-        self.forward_pair_levels_last_with_prev_n3(
+        self.forward_pair_levels_last_with_prev_n3_opt(
             &pyr_pair.s2,
             &pyr_pair.p3,
             &pyr_pair.p4,
             &pyr_pair.p5,
             batch,
             batch,
+            compute_p2,
         )
     }
 }
@@ -376,6 +436,12 @@ impl Module for OmniNeck {
         f("down4", &self.down4);
         f("out5_proj", &self.out5_proj);
         f("out5_res", &self.out5_res);
+        if let Some(ref proj) = self.out2_proj {
+            f("out2_proj", proj);
+        }
+        if let Some(ref res) = self.out2_res {
+            f("out2_res", res);
+        }
     }
 }
 
@@ -607,6 +673,7 @@ impl PredictiveFusionGate {
     /// Fuse current [`OmniNeckFeatures`] with a world-predicted [`FuturePyramid`].
     pub fn forward(&self, neck: &OmniNeckFeatures, prior: &FuturePyramid) -> Result<OmniNeckFeatures> {
         Ok(OmniNeckFeatures {
+            n2: neck.n2.clone(),
             n3: self.p3.forward(&neck.n3, &prior.f3)?,
             n4: self.p4.forward(&neck.n4, &prior.f4)?,
             n5: self.p5.forward(&neck.n5, &prior.f5)?,
@@ -629,6 +696,7 @@ impl PredictiveFusionGate {
         let p4 = self.p4.prepare_telemetry(&neck.n4, &prior.f4)?;
         let p5 = self.p5.prepare_telemetry(&neck.n5, &prior.f5)?;
         let fused = OmniNeckFeatures {
+            n2: neck.n2.clone(),
             n3: self.p3.blend_prepared(&neck.n3, &p3, reliability_scale, None)?,
             n4: self.p4.blend_prepared(&neck.n4, &p4, reliability_scale, None)?,
             n5: self.p5.blend_prepared(&neck.n5, &p5, reliability_scale, None)?,
@@ -668,6 +736,7 @@ impl PredictiveFusionGate {
             reliability_params,
         )?;
         let fused = OmniNeckFeatures {
+            n2: neck.n2.clone(),
             n3: self.p3.blend_prepared(&neck.n3, &p3, None, Some(&scale_t))?,
             n4: self.p4.blend_prepared(&neck.n4, &p4, None, Some(&scale_t))?,
             n5: self.p5.blend_prepared(&neck.n5, &p5, None, Some(&scale_t))?,
@@ -729,10 +798,35 @@ mod tests {
         };
         let (full, pair) = {
             let _ng = no_grad();
-            (neck.forward(&pyr).unwrap(), neck.forward_pair_last_with_prev_n3(&pyr, 1).unwrap())
+            (neck.forward(&pyr).unwrap(), neck.forward_pair_last_with_prev_n3_opt(&pyr, 1, true).unwrap())
         };
         assert_close(&pair.0.n4, &full.n4.narrow(0, 1, 1).unwrap(), 1e-5, 1e-5, "pair n4");
         assert_close(&pair.0.n5, &full.n5.narrow(0, 1, 1).unwrap(), 1e-5, 1e-5, "pair n5");
+        assert!(pair.0.n2.is_none());
+
+        // `p2_head = true`: `forward_pair_last_with_prev_n3_opt` computes `n2` for the last batch only
+        // when `compute_p2 = true`, and skips `n2` cleanly when `compute_p2 = false`.
+        let p2_cfg = tiny_disc_cfg(3).with_p2_head(true);
+        let p2_neck = OmniNeck::new(&p2_cfg, &mut Rng::seed(1302)).unwrap();
+        p2_neck.eval();
+        let (pair_p2, pair_skip, full_p2) = {
+            let _ng = no_grad();
+            (
+                p2_neck.forward_pair_last_with_prev_n3_opt(&pyr, 1, true).unwrap(),
+                p2_neck.forward_pair_last_with_prev_n3_opt(&pyr, 1, false).unwrap(),
+                p2_neck.forward(&pyr).unwrap(),
+            )
+        };
+        assert!(pair_skip.0.n2.is_none());
+        assert_close(&pair_p2.1, &full_p2.n3.narrow(0, 0, 1).unwrap(), 1e-5, 1e-5, "p2 pair prev_n3");
+        assert_close(
+            pair_p2.0.n2.as_ref().unwrap(),
+            &full_p2.n2.as_ref().unwrap().narrow(0, 1, 1).unwrap(),
+            1e-5,
+            1e-5,
+            "p2 pair n2",
+        );
+        assert_close(&pair_p2.0.n3, &full_p2.n3.narrow(0, 1, 1).unwrap(), 1e-5, 1e-5, "p2 pair n3");
 
         let Some(dev) = gpu() else { return };
         if !folo_core::backend::computes_f16(dev) {
@@ -755,6 +849,7 @@ mod tests {
                 .requires_grad_()
         };
         let n = OmniNeckFeatures {
+            n2: None,
             n3: mk([2, 16, 32, 32], &mut rng),
             n4: mk([2, 24, 4, 4], &mut rng),
             n5: mk([2, 24, 2, 2], &mut rng),

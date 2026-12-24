@@ -88,7 +88,7 @@ impl OmniClsBranch {
         })
     }
 
-    fn forward_with_feat(&self, x: &Tensor) -> Result<(Tensor, Tensor)> {
+    pub(crate) fn forward_with_feat(&self, x: &Tensor) -> Result<(Tensor, Tensor)> {
         let feat = self.conv1.forward(&self.conv0.forward(x)?)?;
         Ok((self.out.forward(&feat)?, feat))
     }
@@ -138,14 +138,22 @@ pub struct OmniHeadLevel {
     pub cls_branch: OmniClsBranch,
 }
 
-/// Decoupled GroupNorm + SiLU anchor-free detection head over `(n3, n4, n5)`.
+/// Decoupled GroupNorm + SiLU anchor-free detection head over `(n3, n4, n5)` (plus optional
+/// stride-4 `n2` when `p2_head = true`).
 pub struct OmniDetectHead {
     /// Per-level `o2m` box & classification branches `[p3, p4, p5]`.
     pub levels: [OmniHeadLevel; 3],
     /// Optional NMS-free one-to-one (`PeakSuppress`) classification branches `[p3, p4, p5]`.
     pub o2o_cls: Option<[OmniO2oLevel; 3]>,
-    /// Effective detection strides in pixels (`[8, 16, 32]` in pixel mode, scaled by `latent_downsample` in latent mode).
+    /// Optional stride-4 (`P2`) box & classification branches when `p2_head = true`.
+    pub p2_level: Option<OmniHeadLevel>,
+    /// Optional stride-4 (`P2`) NMS-free one-to-one (`PeakSuppress`) classification branch when `p2_head && o2o_head`.
+    pub o2o_p2: Option<OmniO2oLevel>,
+    /// Effective P3–P5 detection strides in pixels (`[8, 16, 32]` in pixel or `pixel_perception`
+    /// mode, scaled by `latent_downsample` in coupled latent mode).
     pub strides: [u32; 3],
+    /// Effective stride-4 (`P2`) pixel stride (`4 * perception_downsample`) when `p2_head = true`.
+    pub p2_stride: Option<u32>,
     /// DFL bins per side (`reg_max >= 2`).
     pub reg_max: usize,
     /// Symmetric DFL box-boundary margin in pixels (`0` = disabled).
@@ -188,10 +196,26 @@ impl OmniDetectHead {
         } else {
             None
         };
+        let (p2_level, o2o_p2, p2_stride) = if config.p2_head {
+            let c2 = spec.encoder[2];
+            let p2 = make_level(c2, rng)?;
+            let o2o2 = if config.o2o_head {
+                Some(OmniO2oLevel::new(c2, spec.c_cls, config.num_classes, spec.groups, rng)?)
+            } else {
+                None
+            };
+            let s2 = 4u32 * (config.perception_downsample() as u32);
+            (Some(p2), o2o2, Some(s2))
+        } else {
+            (None, None, None)
+        };
         let head = Self {
             levels,
             o2o_cls,
-            strides: config.detection_strides(),
+            p2_level,
+            o2o_p2,
+            strides: config.p3_to_p5_strides(),
+            p2_stride,
             reg_max: config.reg_max,
             dfl_margin: config.dfl_margin,
             num_classes: config.num_classes,
@@ -215,7 +239,7 @@ impl OmniDetectHead {
         };
         let box_prior: Vec<f32> = (0..4).flat_map(|_| (0..self.reg_max).map(|b| -(b as f32))).collect();
         let box_prior_cpu = Tensor::from_vec(box_prior, [4 * self.reg_max])?;
-        for l in &self.levels {
+        let init_level = |l: &OmniHeadLevel| -> Result<()> {
             if let Some(b) = l.box_branch.out.bias.as_ref() {
                 let _ng = folo_core::no_grad();
                 let target = if b.device().is_cpu() {
@@ -226,14 +250,36 @@ impl OmniDetectHead {
                 b.copy_from(&match_dtype(&target, b.dtype())?)?;
             }
             set_b(l.box_branch.iou_out.as_ref().and_then(|iou| iou.bias.as_ref()), 0.0)?;
-            set_b(l.cls_branch.out.bias.as_ref(), MAL_CLS_BIAS_PRIOR)?;
+            set_b(l.cls_branch.out.bias.as_ref(), MAL_CLS_BIAS_PRIOR)
+        };
+        for l in &self.levels {
+            init_level(l)?;
         }
         if let Some(o2o) = &self.o2o_cls {
             for ol in o2o {
                 set_b(ol.cls.out.bias.as_ref(), MAL_CLS_BIAS_PRIOR)?;
             }
         }
+        if let Some(ref p2) = self.p2_level {
+            init_level(p2)?;
+        }
+        if let Some(ref o2o2) = self.o2o_p2 {
+            set_b(o2o2.cls.out.bias.as_ref(), MAL_CLS_BIAS_PRIOR)?;
+        }
         Ok(())
+    }
+
+    /// Active detection strides for a forward pass (`[p2, p3, p4, p5]` when
+    /// `has_n2 && self.p2_level.is_some()`, else `[p3, p4, p5]`).
+    pub fn active_strides(&self, has_n2: bool) -> Vec<u32> {
+        if has_n2
+            && self.p2_level.is_some()
+            && let Some(p2_s) = self.p2_stride
+        {
+            vec![p2_s, self.strides[0], self.strides[1], self.strides[2]]
+        } else {
+            self.strides.to_vec()
+        }
     }
 
     /// Active evaluation head mode. If the optional one-to-one classifiers have been removed, both
@@ -268,7 +314,8 @@ impl OmniDetectHead {
         Ok(self.levels[0].cls_branch.forward_with_feat(n3)?.0)
     }
 
-    /// Run detection head on `(n3, n4, n5)` for `input_hw = [height_px, width_px]`.
+    /// Run detection head on `(n3, n4, n5)` (plus optional stride-4 `n2` when `p2_head = true`)
+    /// for `input_hw = [height_px, width_px]`.
     pub fn forward_with_cls_maps(
         &self,
         feats: &OmniNeckFeatures,
@@ -318,9 +365,46 @@ impl OmniDetectHead {
             OmniError::Invalid(format!("OmniDetectHead: 4 * reg_max ({}) overflows usize", self.reg_max))
         })?;
 
+        ensure_omni!(
+            !(self.p2_level.is_none() && feats.n2.is_some()),
+            "OmniDetectHead: received stride-4 n2 features but p2_head is disabled"
+        );
+        let use_p2 = self.p2_level.is_some() && feats.n2.is_some();
+
         let arr = feats.as_array();
         let mut expected_batch = None;
         let mut total_anchors = 0usize;
+        let mut p2_shape = None;
+        let mut active_strides = Vec::with_capacity(if use_p2 { 4 } else { 3 });
+
+        if use_p2 {
+            let n2 = feats.n2.as_ref().expect("checked");
+            let s2 = self.p2_stride.ok_or_else(|| {
+                OmniError::Invalid("OmniDetectHead: p2_level enabled without p2_stride".into())
+            })?;
+            ensure_omni!(s2 != 0, "OmniDetectHead: p2 level has zero stride");
+            let (b2, _, h2, w2) = n2.dims4().map_err(|_| {
+                OmniError::Invalid(format!(
+                    "OmniDetectHead: p2 level expected 4-D NCHW tensor, got {:?}",
+                    n2.dims()
+                ))
+            })?;
+            expected_batch = Some(b2);
+            let (want_h, want_w) = (ih_u32.div_ceil(s2) as usize, iw_u32.div_ceil(s2) as usize);
+            ensure_omni!(
+                (h2, w2) == (want_h, want_w),
+                "OmniDetectHead: p2 feature map [{h2}, {w2}] does not match expected [{want_h}, {want_w}] for input_hw={input_hw:?} and stride={s2}"
+            );
+            let hw = h2.checked_mul(w2).ok_or_else(|| {
+                OmniError::Invalid(format!("OmniDetectHead: p2 anchor count {h2} * {w2} overflows usize"))
+            })?;
+            total_anchors = total_anchors.checked_add(hw).ok_or_else(|| {
+                OmniError::Invalid("OmniDetectHead: total anchor count overflows usize".into())
+            })?;
+            p2_shape = Some((b2, h2, w2));
+            active_strides.push(s2);
+        }
+
         let mut level_shapes = [(0usize, 0usize, 0usize); 3];
         for (i, &feat) in arr.iter().enumerate() {
             let (b, _, h, w) = feat.dims4().map_err(|_| {
@@ -352,18 +436,38 @@ impl OmniDetectHead {
                 OmniError::Invalid("OmniDetectHead: total anchor count overflows usize".into())
             })?;
             level_shapes[i] = (b, h, w);
+            active_strides.push(s);
         }
         let _ = total_anchors;
 
-        let mut anchors = make_anchors(ih_u32, iw_u32, &self.strides, 0.5);
+        let mut anchors = make_anchors(ih_u32, iw_u32, &active_strides, 0.5);
         anchors.dfl_margin = self.dfl_margin;
         let training = force_both_heads || (!eval_mode && self.mode.is_training());
         let eval_o2o = !training && self.head_mode() == HeadMode::O2o;
 
-        let mut box_parts = Vec::with_capacity(3);
-        let mut iou_parts = Vec::with_capacity(3);
+        let n_levels = active_strides.len();
+        let mut box_parts = Vec::with_capacity(n_levels);
+        let mut iou_parts = Vec::with_capacity(n_levels);
         let mut cls_maps_vec = Vec::with_capacity(3);
-        let mut cls_flat = Vec::with_capacity(3);
+        let mut cls_flat = Vec::with_capacity(n_levels);
+
+        if let (Some(p2_lvl), Some(n2), Some((b2, h2, w2))) = (&self.p2_level, &feats.n2, p2_shape) {
+            let hw = h2 * w2;
+            let (bx, iou) = p2_lvl.box_branch.forward(n2, self.has_iou_head)?;
+            box_parts.push(bx.reshape([b2, box_ch, hw])?);
+            if let Some(iou_t) = iou {
+                iou_parts.push(iou_t.reshape([b2, 1, hw])?);
+            }
+            let cls_map = if eval_o2o {
+                let o2o2 = self.o2o_p2.as_ref().ok_or_else(|| {
+                    OmniError::Invalid("OmniDetectHead: HeadMode::O2o with p2_head requires o2o_p2".into())
+                })?;
+                o2o2.forward_logits(n2)?
+            } else {
+                p2_lvl.cls_branch.forward_with_feat(n2)?.0
+            };
+            cls_flat.push(cls_map.reshape([b2, self.num_classes, hw])?);
+        }
 
         for (i, &feat) in arr.iter().enumerate() {
             let (b, h, w) = level_shapes[i];
@@ -400,28 +504,51 @@ impl OmniDetectHead {
                     } else {
                         arr
                     };
-                    let o2o_cls_parts: Vec<Tensor> = o2o_feats
-                        .iter()
-                        .enumerate()
-                        .map(|(i, &f)| {
-                            let (b, h, w) = level_shapes[i];
-                            Ok(o2o_levels[i].forward_logits(f)?.reshape([b, self.num_classes, h * w])?)
-                        })
-                        .collect::<Result<_>>()?;
+                    let p2_o2o_feat = if use_p2 {
+                        let n2 = feats.n2.as_ref().expect("checked");
+                        Some(if detach_feats { n2.detach() } else { n2.clone() })
+                    } else {
+                        None
+                    };
+                    let mut o2o_cls_parts = Vec::with_capacity(n_levels);
+                    if let (Some(n2_f), Some((b2, h2, w2))) = (&p2_o2o_feat, p2_shape) {
+                        let o2o2 = self.o2o_p2.as_ref().ok_or_else(|| {
+                            OmniError::Invalid("OmniDetectHead: o2o_cls with p2_head requires o2o_p2".into())
+                        })?;
+                        o2o_cls_parts.push(o2o2.forward_logits(n2_f)?.reshape([
+                            b2,
+                            self.num_classes,
+                            h2 * w2,
+                        ])?);
+                    }
+                    for (i, &f) in o2o_feats.iter().enumerate() {
+                        let (b, h, w) = level_shapes[i];
+                        o2o_cls_parts.push(o2o_levels[i].forward_logits(f)?.reshape([
+                            b,
+                            self.num_classes,
+                            h * w,
+                        ])?);
+                    }
                     let o2o_cls_raw = Tensor::cat(&o2o_cls_parts, 2)?;
                     let o2o_box_raw = if detach_feats {
-                        let parts: Vec<Tensor> = o2o_feats
-                            .iter()
-                            .enumerate()
-                            .map(|(i, &f)| {
-                                let (b, h, w) = level_shapes[i];
-                                Ok(self.levels[i].box_branch.forward(f, false)?.0.reshape([
-                                    b,
-                                    box_ch,
-                                    h * w,
-                                ])?)
-                            })
-                            .collect::<Result<_>>()?;
+                        let mut parts = Vec::with_capacity(n_levels);
+                        if let (Some(p2_lvl), Some(n2_f), Some((b2, h2, w2))) =
+                            (&self.p2_level, &p2_o2o_feat, p2_shape)
+                        {
+                            parts.push(p2_lvl.box_branch.forward(n2_f, false)?.0.reshape([
+                                b2,
+                                box_ch,
+                                h2 * w2,
+                            ])?);
+                        }
+                        for (i, &f) in o2o_feats.iter().enumerate() {
+                            let (b, h, w) = level_shapes[i];
+                            parts.push(self.levels[i].box_branch.forward(f, false)?.0.reshape([
+                                b,
+                                box_ch,
+                                h * w,
+                            ])?);
+                        }
                         Tensor::cat(&parts, 2)?
                     } else {
                         box_raw.clone()
@@ -450,7 +577,8 @@ impl OmniDetectHead {
         ))
     }
 
-    /// Run detection head on `(n3, n4, n5)` returning [`HeadOutputV2`].
+    /// Run detection head on `(n3, n4, n5)` (plus optional stride-4 `n2` when `p2_head = true`)
+    /// returning [`HeadOutputV2`].
     pub fn forward(&self, feats: &OmniNeckFeatures, input_hw: [usize; 2]) -> Result<HeadOutputV2> {
         Ok(self.forward_with_cls_maps(feats, input_hw)?.0)
     }
@@ -470,6 +598,13 @@ impl Module for OmniDetectHead {
             for (ol, name) in o2o.iter().zip(LEVEL_NAMES) {
                 f(&format!("o2o.{name}"), ol);
             }
+        }
+        if let Some(ref p2) = self.p2_level {
+            f("box.p2", &p2.box_branch);
+            f("cls.p2", &p2.cls_branch);
+        }
+        if let Some(ref o2o2) = self.o2o_p2 {
+            f("o2o.p2", o2o2);
         }
     }
 }

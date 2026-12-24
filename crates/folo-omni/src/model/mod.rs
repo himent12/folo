@@ -452,6 +452,24 @@ impl FoloOmniModel {
         context: &Tensor,
         prev_n3: Option<&Tensor>,
     ) -> Result<OmniPerceptionContext> {
+        Ok(self.extract_perception_context_inner(context, prev_n3, false)?.0)
+    }
+
+    /// Extract [`OmniPerceptionContext`] and optional stride-4 `n2` (`Some` iff `p2_head = true`)
+    /// from perception-space `context` (supports RGB frames when `pixel_perception = true`).
+    pub fn extract_perception_context_with_n2(
+        &self,
+        context: &Tensor,
+    ) -> Result<(OmniPerceptionContext, Option<Tensor>)> {
+        self.extract_perception_context_inner(context, None, true)
+    }
+
+    fn extract_perception_context_inner(
+        &self,
+        context: &Tensor,
+        prev_n3: Option<&Tensor>,
+        include_p2: bool,
+    ) -> Result<(OmniPerceptionContext, Option<Tensor>)> {
         let c_in = self.config.perception_in_channels();
         let l = self.config.context_len;
         let expected_cc = c_in * l;
@@ -479,7 +497,7 @@ impl FoloOmniModel {
             None
         };
         let _ = b;
-        self.extract_perception_context_from_frames(&c_last, c_prev.as_ref(), eff_prev_n3)
+        self.extract_perception_context_from_frames_opt(&c_last, c_prev.as_ref(), eff_prev_n3, include_p2)
     }
 
     /// Extract [`OmniPerceptionContext`] directly from perception-space `c_last` (`[B, C_in, H, W]`)
@@ -490,11 +508,21 @@ impl FoloOmniModel {
         c_prev: Option<&Tensor>,
         prev_n3: Option<&Tensor>,
     ) -> Result<OmniPerceptionContext> {
+        Ok(self.extract_perception_context_from_frames_opt(c_last, c_prev, prev_n3, false)?.0)
+    }
+
+    fn extract_perception_context_from_frames_opt(
+        &self,
+        c_last: &Tensor,
+        c_prev: Option<&Tensor>,
+        prev_n3: Option<&Tensor>,
+        include_p2: bool,
+    ) -> Result<(OmniPerceptionContext, Option<Tensor>)> {
         let (b, _, _, _) = c_last.dims4()?;
         let last_cast = ops::match_dtype(c_last, self.weight_dtype())?;
         let (neck_last, delta_n3, scene_vec) = if let Some(n3_prev) = prev_n3 {
             let pyr_last = self.encoder.forward_neck_inputs(&last_cast)?;
-            let neck_last = self.neck.forward_from_inputs(&pyr_last)?;
+            let neck_last = self.neck.forward_from_inputs_opt(&pyr_last, include_p2)?;
             let scene_vec = pyr_last.scene_vec;
             drop((pyr_last.s2, pyr_last.p3, pyr_last.p4, pyr_last.p5));
             let n3_prev_c = ops::match_dtype(n3_prev, neck_last.n3.dtype())?;
@@ -510,14 +538,15 @@ impl FoloOmniModel {
             let prev_cast = ops::match_dtype(prev_f, self.weight_dtype())?;
             let pair = Tensor::cat(&[prev_cast, last_cast], 0)?;
             let pyr_pair = self.encoder.forward_neck_inputs(&pair)?;
-            let (neck_last, n3_prev) = self.neck.forward_pair_inputs_last_with_prev_n3(&pyr_pair, b)?;
+            let (neck_last, n3_prev) =
+                self.neck.forward_pair_inputs_last_with_prev_n3_opt(&pyr_pair, b, include_p2)?;
             let scene_vec = pyr_pair.scene_vec.narrow(0, b, b)?;
             drop(pyr_pair);
             let delta_n3 = neck_last.n3.sub(&n3_prev)?;
             (neck_last, delta_n3, scene_vec)
         } else {
             let pyr = self.encoder.forward_neck_inputs(&last_cast)?;
-            let neck = self.neck.forward_from_inputs(&pyr)?;
+            let neck = self.neck.forward_from_inputs_opt(&pyr, include_p2)?;
             let scene_vec = pyr.scene_vec;
             drop((pyr.s2, pyr.p3, pyr.p4, pyr.p5));
             let delta_n3 = Tensor::zeros_with(neck.n3.dims(), neck.n3.dtype(), neck.n3.device())?;
@@ -529,16 +558,19 @@ impl FoloOmniModel {
         let s4 = cls4.sigmoid()?;
         let s5 = cls5.sigmoid()?;
 
-        Ok(OmniPerceptionContext {
-            n3: neck_last.n3,
-            n4: neck_last.n4,
-            n5: neck_last.n5,
-            s3,
-            s4,
-            s5,
-            delta_n3,
-            scene_vec,
-        })
+        Ok((
+            OmniPerceptionContext {
+                n3: neck_last.n3,
+                n4: neck_last.n4,
+                n5: neck_last.n5,
+                s3,
+                s4,
+                s5,
+                delta_n3,
+                scene_vec,
+            },
+            neck_last.n2,
+        ))
     }
 
     /// Compute the P3 neck feature map `n3` (`[B, neck_c3, H/8, W/8]`) for a single frame/latent

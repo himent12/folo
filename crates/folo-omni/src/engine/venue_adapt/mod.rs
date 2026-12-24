@@ -452,7 +452,12 @@ fn extract_cls_logits_from_neck(
         Ok(omni.detect_head.forward_with_cls_maps_mode(neck, pixel_hw, true)?.0.cls_raw)
     } else {
         let maps = omni.detect_head.forward_cls_maps_only(neck)?;
-        let mut flat = Vec::with_capacity(3);
+        let mut flat = Vec::with_capacity(4);
+        if let (Some(n2), Some(p2)) = (&neck.n2, &omni.detect_head.p2_level) {
+            let m2 = p2.cls_branch.forward_with_feat(n2)?.0;
+            let (b, nc, h, w) = m2.dims4()?;
+            flat.push(m2.reshape([b, nc, h * w])?);
+        }
         for m in maps {
             let (b, nc, h, w) = m.dims4()?;
             flat.push(m.reshape([b, nc, h * w])?);

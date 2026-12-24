@@ -145,6 +145,7 @@ fn inspect_only(args: &OmniExportArgs, out: Out) -> Result<(), CliError> {
         "default_solver": solver_name(meta.default_solver),
         "default_denoise_steps": meta.default_denoise_steps,
         "predict_reward_done": meta.model.predict_reward_done,
+        "p2_head": meta.model.p2_head,
         "precision": precision,
         "has_ema": has_ema,
         "bytes": bytes,
@@ -174,10 +175,11 @@ fn inspect_only(args: &OmniExportArgs, out: Out) -> Result<(), CliError> {
         String::new()
     };
     out.human(format!(
-        "  heads    reward/done {}   iou {}   o2o {}{margin_desc}   ema {}   params {}   size {}",
+        "  heads    reward/done {}   iou {}   o2o {}   p2 {}{margin_desc}   ema {}   params {}   size {}",
         if meta.model.predict_reward_done { "on" } else { "off" },
         if meta.model.iou_head { "on" } else { "off" },
         if meta.model.o2o_head { "on" } else { "off" },
+        if meta.model.p2_head { "on" } else { "off" },
         if has_ema { "yes" } else { "no" },
         params,
         format_bytes(bytes),

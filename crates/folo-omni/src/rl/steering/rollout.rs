@@ -40,7 +40,7 @@ impl<M: OmniModel> Trials<'_, M> {
             self.model.codec().encode(&pixels.add_scalar(1.)?.mul_scalar(0.5)?)?
         };
         let inputs = world.encoder.forward_neck_inputs_opt(&frames.to_dtype(world.weight_dtype())?, false)?;
-        let neck = world.neck.forward_from_inputs(&inputs)?;
+        let neck = world.neck.forward_from_inputs_opt(&inputs, false)?;
         let mode = OmniRlFeatureMode::ObjectRelations;
         let s3 = policy_class_map(world, &neck, None, mode)?;
         Ok(object_relations(&s3, neck.n3.dtype())?.tensor)

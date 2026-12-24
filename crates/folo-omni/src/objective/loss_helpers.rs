@@ -481,7 +481,7 @@ pub(super) fn encode_clean_neck(model: &FoloOmniModel, x1_f32: &Tensor) -> Resul
     let _ng = no_grad();
     let x1_cast = match_dtype(x1_f32, model.weight_dtype())?;
     let pyr_next = model.encoder.forward_neck_inputs_opt(&x1_cast, false)?;
-    model.neck.forward_from_inputs(&pyr_next)
+    model.neck.forward_from_inputs_opt(&pyr_next, false)
 }
 
 #[cfg(test)]

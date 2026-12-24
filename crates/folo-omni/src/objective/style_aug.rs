@@ -104,7 +104,7 @@ pub fn mix_feature_style(feat: &Tensor, prob: f32, alpha: f32, rng: &mut Rng) ->
     match_dtype(&out_f32, orig_dt)
 }
 
-/// Apply [`mix_feature_style`] independently to `n3`, `n4`, and `n5` neck features during training.
+/// Apply [`mix_feature_style`] independently to `n3`, `n4`, `n5`, and optional `n2` neck features during training.
 pub(crate) fn mix_neck_features(
     neck: &OmniNeckFeatures,
     prob: f32,
@@ -114,11 +114,11 @@ pub(crate) fn mix_neck_features(
     if prob == 0.0 {
         return Ok(neck.clone());
     }
-    Ok(OmniNeckFeatures {
-        n3: mix_feature_style(&neck.n3, prob, alpha, rng)?,
-        n4: mix_feature_style(&neck.n4, prob, alpha, rng)?,
-        n5: mix_feature_style(&neck.n5, prob, alpha, rng)?,
-    })
+    let n3 = mix_feature_style(&neck.n3, prob, alpha, rng)?;
+    let n4 = mix_feature_style(&neck.n4, prob, alpha, rng)?;
+    let n5 = mix_feature_style(&neck.n5, prob, alpha, rng)?;
+    let n2 = neck.n2.as_ref().map(|t| mix_feature_style(t, prob, alpha, rng)).transpose()?;
+    Ok(OmniNeckFeatures { n2, n3, n4, n5 })
 }
 
 #[cfg(test)]

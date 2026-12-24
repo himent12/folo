@@ -124,10 +124,10 @@ impl<M: OmniModel> OmniRlTrainer<M> {
                         let l = mcfg.context_len;
                         let ctx_cast = match_dtype(&eng.state().context, omni.weight_dtype())?;
                         let c_last = ctx_cast.narrow(1, c_z * (l - 1), c_z)?;
-                        let pyr = omni.encoder.forward_neck_inputs(&c_last)?;
-                        let neck = omni.neck.forward_from_inputs(&pyr)?;
+                        let pyr = omni.encoder.forward_neck_inputs_opt(&c_last, false)?;
+                        let n3 = omni.neck.forward_n3_only(&pyr)?;
                         drop(pyr);
-                        Ok(Some(neck.n3.detach()))
+                        Ok(Some(n3.detach()))
                     })?
                 } else {
                     None

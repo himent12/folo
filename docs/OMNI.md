@@ -59,14 +59,19 @@ flowchart LR
   at `B = 1` streaming and autoregressive rollout batch sizes. `OmniPerceptionEncoder` extracts a 6-level pyramid
   `s0..p5` (strides `1, 2, 4, 8, 16, 32`) with lightweight `OmniSppf` and 2-D RoPE QK-RMSNorm global self-attention
   (`p5_attn`) at `p5`, plus a pooled `scene_vec = cat[GAP(p5), GMP(p5)]`. `OmniNeck` fuses `(s2, p3, p4, p5)` via a
-  PAN-FPN neck with lossless `space_to_depth_2x2` (`SPD-P2 -> P3`) injection for small-object fidelity.
-- **Anchor-free decoupled head (`OmniDetectHead`):** operates over `{n3, n4, n5}` and emits exact
+  PAN-FPN neck with lossless `space_to_depth_2x2` (`SPD-P2 -> P3`) injection for small-object fidelity, plus an opt-in
+  stride-4 top-down branch (`p2_head = true`, default `false`: `out2_proj` using fused algebraic `conv_gn_silu_up_split`
+  over `(n3, s2)` → `out2_res` emitting `n2` at `[B, c2, H/4, W/4]` while leaving dynamics/JEPA/priors at `H/8`).
+- **Anchor-free decoupled head (`OmniDetectHead`):** operates over `{n3, n4, n5}` (or `{n2, n3, n4, n5}` with strides
+  `[4*ds, 8*ds, 16*ds, 32*ds]` when `p2_head = true` and `n2` is present) and emits exact
   `folo_vision::model::v2::HeadOutputV2` compatible with FOLO's decoding, NMS, IoU score fusion, and detection losses
   ([VISION.md](VISION.md)). Includes an optional geometric localization-quality branch (`iou_head`, default `true`), an
   optional NMS-free one-to-one classification branch (`o2o_head` with `PeakSuppress`, default `false`), a localized
   geometric DFL box bias prior (`bias[bin] = -bin`) in `reset_priors()` so initial predicted boxes match each stride's
   native scale (preventing small-object collapse on 4 px sprites), and zero-redundant `forward_with_cls_maps` /
-  `forward_cls_maps_only` entry points.
+  `forward_cls_maps_only` entry points. When `p2_head = true`, `FuturePyramid` decoding (`n2: None`) continues running
+  3-level P3–P5 detection cleanly alongside 4-level P2–P5 current-frame detection (`cls_maps` remains `[p3, p4, p5]`,
+  and `--transfer-from` loads all existing 3-level `p3..p5` weights).
 - **Vision → World bridge (`OmniPerceptionContext` + `ObjectPriorInjector`):** `OmniPerceptionContext` bundles
   `{n3, n4, n5}`, class saliency maps `{s3, s4, s5} = sigmoid(cls_logits)`, temporal P3 feature motion
   `delta_n3 = n3_last - n3_prev` (zeros when `context_len == 1`), and `scene_vec` — extracted **once** per environment
@@ -325,7 +330,7 @@ medians improved.
 | `SpatialCodec` | `PixelIdentityCodec` (`[-1, 1]` RGB) | owned `folo_world::WorldVae` (e.g. `d4` or `d8`) |
 | operating channels `C_z` | `3` | `WorldVae::config().latent_channels` (e.g. `4` or `8`) |
 | resolution constraints | `W, H >= 32`, divisible by `32` | `W, H` divisible by `ds`; `W/ds, H/ds >= 32` and divisible by `32` (e.g. `256×256` with `d8` → `32×32` latent) |
-| detection strides (pixels) | `[8, 16, 32]` | `[8 * ds, 16 * ds, 32 * ds]` |
+| detection strides (pixels) | `[8, 16, 32]` (`[4, 8, 16, 32]` with `p2_head`) | `[8 * ds, 16 * ds, 32 * ds]` (`[4 * ds, 8 * ds, 16 * ds, 32 * ds]` with `p2_head`) |
 | single-frame `detect_image` | `FoloOmniModel::detect_image` (cached via `vision_plans`) | `LatentOmniModel::detect_image` (encodes via `WorldVae` then runs `forward_vision`) |
 | high-res tiled `detect_image_tiled` | `OmniModel::detect_image_tiled` / `folo_omni::detect_image_tiled` (SAHI overlapping tiles + optional full frame) | `OmniModel::detect_image_tiled` / `folo_omni::detect_image_tiled` (batches `WorldVae::encode` + `forward_vision`) |
 | motion-guided adaptive crops `AdaptiveCropRunner` | `folo_omni::AdaptiveCropProposer` + `AdaptiveCropRunner` + `merge_full_and_crop_detections` (`<= K` crops/frame, full-frame protection) | `folo_omni::AdaptiveCropRunner` (uniform `OmniModel` dispatch over pixel or latent crop models, optional class remapping) |
@@ -358,15 +363,16 @@ FOLO-Omni stores weights and full resumable checkpoints in the safetensors-compa
 - **`folo.arch`:** `"folo-omni-tiny"`, `"folo-omni-n"`, `"folo-omni-s"`, or `"folo-omni-m"`.
 - **`folo.config` (`OmniWeightsMeta`):** JSON object containing `"family": "folo-omni"`, `"spec": 1`
   (`OMNI_FORMAT_SPEC`), `model` (`OmniModelConfig` including `class_names`, `context_len`, `action`, `memory_channels`,
-  `iou_head`, `o2o_head`, `object_prior`, `predictive_fusion`, optional `bridge_loops`, optional `bridge_step_mod`,
-  optional `diff_attn`, and latent settings), `default_solver`, `default_denoise_steps` (default `4`), and optional
-  `action_space`.
+  `iou_head`, `o2o_head`, optional `p2_head`, `object_prior`, `predictive_fusion`, optional `bridge_loops`, optional
+  `bridge_step_mod`, optional `diff_attn`, and latent settings), `default_solver`, `default_denoise_steps` (default `4`),
+  and optional `action_space`.
 - **Sentinel validation & EMA preference:** `load_omni_weights` / `load_omni_weights_from_bytes` verify 6 core sentinel
   tensor shapes (`encoder.stem_conv.conv.weight`, `encoder.p5_rope.cos_h`, `detect_head.cls.p3.out.weight`,
   `detect_head.box.p3.out.weight`, `dynamics.in_conv.weight`, `dynamics.out_conv.weight`) plus conditional sentinels for
-  `bridge_step_mod` (`bridge_step_mod.n3.step_embed.weight`, `bridge_step_mod.n3.proj.weight`) and `diff_attn`
-  (`dynamics.mid.rope2d.cos_h`, `dynamics.mid.attn.0.attn.lambda_q1`) before instantiating weights and automatically load
-  `ema.*` tensors for inference when present.
+  `p2_head` (`neck.out2_proj.conv.weight`, `detect_head.cls.p2.out.weight`, `detect_head.box.p2.out.weight`, and
+  `detect_head.o2o.p2.cls.out.weight` when `o2o_head = true`), `bridge_step_mod` (`bridge_step_mod.n3.step_embed.weight`,
+  `bridge_step_mod.n3.proj.weight`), and `diff_attn` (`dynamics.mid.rope2d.cos_h`, `dynamics.mid.attn.0.attn.lambda_q1`)
+  before instantiating weights and automatically load `ema.*` tensors for inference when present.
 - **Unfused F16 export & browser bytes:** `export_omni_f16` writes unfused `F16` weights (`fuse = false`, leaving
   `folo.fused` unset since `FoloOmniModel` has zero BatchNorm layers). `write_omni_weights_to_bytes` and
   `load_omni_weights_from_bytes` are 100% `wasm32`-clean; native checkpoints (`weights/last.folo`) additionally record

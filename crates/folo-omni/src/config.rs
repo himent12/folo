@@ -292,6 +292,12 @@ pub struct OmniModelConfig {
     /// Enable the NMS-free one-to-one (`PeakSuppress`) classification head branch.
     #[serde(skip_serializing_if = "is_false")]
     pub o2o_head: bool,
+    /// Enable the opt-in stride-4 (`P2`) high-resolution detection branch (`OmniNeck` top-down
+    /// `out2_proj`/`out2_res` + `OmniDetectHead` `p2_level`/`o2o_p2`), emitting 4-level
+    /// `[4*ds, 8*ds, 16*ds, 32*ds]` detections while keeping dynamics and `FuturePyramid` at `H/8`
+    /// (`false` by default; omitted on serialization when `false`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub p2_head: bool,
     /// Enable Vision → World `ObjectPriorInjector` conditioning into the dynamics core.
     pub object_prior: bool,
     /// Apply parameter-free RMS normalization (`x / sqrt(mean(x^2, dim=-1) + 1e-6)`) independently
@@ -369,6 +375,7 @@ impl Default for OmniModelConfig {
             dfl_margin: 0,
             iou_head: true,
             o2o_head: false,
+            p2_head: false,
             object_prior: true,
             normalize_scene_prior: false,
             predictive_fusion: true,
@@ -429,6 +436,8 @@ impl OmniModelConfig {
         with_iou_head(iou_head: bool);
         /// Enable or disable the NMS-free `PeakSuppress` O2O classification branch.
         with_o2o_head(o2o_head: bool);
+        /// Enable or disable the opt-in stride-4 (`P2`) high-resolution detection branch.
+        with_p2_head(p2_head: bool);
         /// Enable or disable Vision → World `ObjectPriorInjector`.
         with_object_prior(object_prior: bool);
         /// Enable or disable parameter-free RMS scene/neck normalization in `ObjectPriorInjector`.
@@ -499,11 +508,26 @@ impl OmniModelConfig {
         [w, h]
     }
 
-    /// Effective detection head strides in input pixels (`[8, 16, 32]` in pixel or `pixel_perception`
-    /// mode, `[8 * ds, 16 * ds, 32 * ds]` in coupled latent mode).
-    pub const fn detection_strides(&self) -> [u32; 3] {
+    /// Effective P3–P5 detection head strides in input pixels (`[8, 16, 32]` in pixel or
+    /// `pixel_perception` mode, `[8 * ds, 16 * ds, 32 * ds]` in coupled latent mode).
+    ///
+    /// Matches [`crate::FuturePyramid`] strides even when `p2_head = true`.
+    pub const fn p3_to_p5_strides(&self) -> [u32; 3] {
         let ds = self.perception_downsample() as u32;
         [8 * ds, 16 * ds, 32 * ds]
+    }
+
+    /// Effective P3–P5 detection head strides in input pixels (`[8, 16, 32]` in pixel or
+    /// `pixel_perception` mode, `[8 * ds, 16 * ds, 32 * ds]` in coupled latent mode).
+    pub const fn detection_strides(&self) -> [u32; 3] {
+        self.p3_to_p5_strides()
+    }
+
+    /// All active detection head strides in input pixels (`[4 * ds, 8 * ds, 16 * ds, 32 * ds]`
+    /// when `p2_head = true`, else `[8 * ds, 16 * ds, 32 * ds]`).
+    pub fn all_detection_strides(&self) -> Vec<u32> {
+        let ds = self.perception_downsample() as u32;
+        if self.p2_head { vec![4 * ds, 8 * ds, 16 * ds, 32 * ds] } else { vec![8 * ds, 16 * ds, 32 * ds] }
     }
 
     /// Total input channels fed into the dynamics UNet stem (`latent_channels * (1 + context_len)`).
@@ -533,6 +557,7 @@ impl OmniModelConfig {
             && self.dfl_margin == other.dfl_margin
             && self.iou_head == other.iou_head
             && self.o2o_head == other.o2o_head
+            && self.p2_head == other.p2_head
             && self.object_prior == other.object_prior
             && self.normalize_scene_prior == other.normalize_scene_prior
             && self.predictive_fusion == other.predictive_fusion

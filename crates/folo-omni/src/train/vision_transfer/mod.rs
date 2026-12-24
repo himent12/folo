@@ -12,9 +12,10 @@
 //!   copying stride-2 `backbone.stem` into stride-1 `encoder.stem_conv` or cross-stage blocks
 //!   into different strides.
 //! - Transfers shape-compatible `FoloV2Model::LazyAlignHead` (`head.*`, `o2m` branch) convolutions
-//!   and output projections into `OmniDetectHead` (`detect_head.*`) via [`head`], enforcing matching
-//!   effective strides (skipping latent-space models), matching `dfl_margin` for `box.*.out` and
-//!   `box.*.iou_out`, and matching ordered class names for `cls.*.out`.
+//!   and output projections into `OmniDetectHead` (`detect_head.*` P3–P5 levels; optional P2 layers
+//!   stay untouched) via [`head`], enforcing matching effective strides (skipping latent-space
+//!   models), matching `dfl_margin` for `box.*.out` and `box.*.iou_out`, and matching ordered class
+//!   names for `cls.*.out`.
 //! - Transfers direct `Conv2d` biases (e.g. `GnResBlock.conv1/conv2` and head `out`/`iou_out`) while
 //!   intentionally leaving `ConvGnSilu` `GroupNorm` `{weight, bias}` untouched so folded BN bias
 //!   (`beta - k * running_mean`) never double-subtracts the running mean after GroupNorm centering.
@@ -149,8 +150,7 @@ pub(super) fn transfer_from_vision_detector(
 
     if is_v2 && let Some(dmeta) = detect_meta {
         let mcfg = model.config();
-        let ds = mcfg.effective_downsample() as u32;
-        let expected_strides = [8 * ds, 16 * ds, 32 * ds];
+        let expected_strides = mcfg.p3_to_p5_strides();
         let strides_match = !mcfg.latent_space && dmeta.config.strides.as_slice() == expected_strides;
         if strides_match {
             let allow_box_out = dmeta.config.dfl_margin == mcfg.dfl_margin;
@@ -543,6 +543,7 @@ fn classify_dst_stage(subsystem: Subsystem, block_prefix: &str) -> PyramidStage 
             let seg =
                 block_prefix.strip_prefix("neck.").unwrap_or(block_prefix).split('.').next().unwrap_or("");
             match seg {
+                "out2_proj" | "out2_res" => PyramidStage::S4,
                 "p2_proj" | "out3_proj" | "out3_res" => PyramidStage::S8,
                 "td4_proj" | "td4_res" | "down3" | "out4_proj" | "out4_res" => PyramidStage::S16,
                 "down4" | "out5_proj" | "out5_res" => PyramidStage::S32,

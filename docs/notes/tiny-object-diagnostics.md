@@ -313,33 +313,78 @@ Key takeaways from the production `--conf 0.25` holdout runs (`5` total passes, 
 
 To test whether sub-stride assignment and focal/MAL classification controls alone can recover the `320×96`
 overview basketball without high-resolution cropping, we fine-tuned `court.folo` (`folo-omni-n`, `320×96`,
-`context_len = 3`, single-pass native overview) on TeamTrack Q2 for `6` epochs (`536` optimizer steps,
-`batch = 8`, `seed = 0`, GPU AMP + tensor cores) and evaluated `best.folo` (`folo omni detect --conf 0.001
---max-det 300 --predictive-fusion on`) reprojected to `3840×2160` source coordinates against all original
-unclipped labels at `#1131`'s circular `38.4 px` center radius (`@0.25`):
+`context_len = 3`, single-pass native overview on `320×96` court-ROI crops `[384, 3456) × [648, 1368)` from
+TeamTrack Q2 clips `Q2_side_{0-30,60-90,120-150,210-240}`) for `6` epochs (`536` optimizer steps, `batch = 8`,
+default cosine `lr = 3e-4`, `seed = 0`, GPU AMP + tensor cores, `--subcell-weight 1.0`, unchanged Omni default
+`--box-nwd-weight 0.5 --tal-nwd-weight 0.5 --min-box-size 16`, `--no-val` so `best.folo` selects the lowest
+epoch `train_loss.total`: epoch `1` for `pr2_6ep_ctrl` and epoch `6` for `pr2_6ep_dfl3_mal2` and
+`pr2_6ep_cand`). Each `best.folo` was evaluated with `folo omni detect --frames <320x96_roi_frames>
+--predictive-fusion on --no-anticipate --no-reward-done --conf 0.001 --max-det 300 --json`, reprojected from
+`[0, 320) × [0, 96)` back onto court ROI `[384, 3456) × [648, 1368)` in `3840×2160` source coordinates, and
+scored against all original unclipped labels at `#1131`'s circular `38.4 px` center radius (`@0.25`):
 
-| Run (`320×96` native, 1 pass, 6 ep Q2 fine-tune from `court.folo`) | Split | Transfer | Player AP50 / Ctr (`@0.25`) | Ball NWD50 (`76.8`) | Ball Ctr (`@0.25`) | Ball FP (`@0.25`) | Ball Prec | Ball Any-Conf Ctr | Peak Ball Score |
+| Run (`320×96` native, 1 pass, 6 ep Q2 fine-tune from `court.folo`; default `box/tal_nwd=0.5/0.5`, `subcell=1.0`) | Split | Transfer | Player AP50 / Ctr (`@0.25`) | Ball NWD50 (`76.8`) | Ball Ctr (`@0.25`) | Ball FP (`@0.25`) | Ball Prec | Ball Any-Conf Ctr | Peak Ball Score |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
 | `court.folo` zero-shot ref | `val` | — | 0.9196 / 1756/1800 | 0.0009 | 0/180 | 0 | — | 23/180 | 0.172 |
-| `pr2_6ep_ctrl` (defaults: `dfl_margin=0`, BCE) | `val` | 378/378 | 0.9141 / 1748/1800 | 0.0004 | 0/180 | 0 | — | 24/180 | 0.158 |
+| `pr2_6ep_ctrl` (defaults: `dfl_margin=0`, `stal=0`, `mal=0`) | `val` | 378/378 | 0.9141 / 1748/1800 | 0.0004 | 0/180 | 0 | — | 24/180 | 0.158 |
 | `pr2_6ep_dfl3_mal2` (`--dfl-margin 3 --mal-gamma 2`) | `val` | 366/378 | 0.9134 / 1771/1800 | 0.0014 | 1/180 | 15 | 0.063 | 14/180 | 0.414 |
-| `pr2_6ep_cand` (`--dfl-margin 3 --stal-min-px 12 --mal-gamma 2`, NWD) | `val` | 366/378 | 0.9001 / 1773/1800 | 0.0011 | 7/180 | 152 | 0.044 | 43/180 | 0.464 |
+| `pr2_6ep_cand` (`--dfl-margin 3 --stal-min-px 12 --mal-gamma 2`) | `val` | 366/378 | 0.9001 / 1773/1800 | 0.0011 | 7/180 | 152 | 0.044 | 43/180 | 0.464 |
 | `court.folo` zero-shot ref | `primary3` | — | 0.9145 / 5150/5400 | 0.0065 | 0/540 | 0 | — | 77/540 | 0.228 |
-| `pr2_6ep_ctrl` (defaults: `dfl_margin=0`, BCE) | `primary3` | 378/378 | 0.9110 / 5134/5400 | 0.0015 | 0/540 | 0 | — | 83/540 | 0.232 |
+| `pr2_6ep_ctrl` (defaults: `dfl_margin=0`, `stal=0`, `mal=0`) | `primary3` | 378/378 | 0.9110 / 5134/5400 | 0.0015 | 0/540 | 0 | — | 83/540 | 0.232 |
 | `pr2_6ep_dfl3_mal2` (`--dfl-margin 3 --mal-gamma 2`) | `primary3` | 366/378 | 0.9055 / 5264/5400 | 0.0013 | 2/540 | 72 | 0.027 | 59/540 | 0.537 |
-| `pr2_6ep_cand` (`--dfl-margin 3 --stal-min-px 12 --mal-gamma 2`, NWD) | `primary3` | 366/378 | 0.8983 / 5263/5400 | 0.0014 | 11/540 | 520 | 0.021 | 115/540 | 0.574 |
+| `pr2_6ep_cand` (`--dfl-margin 3 --stal-min-px 12 --mal-gamma 2`) | `primary3` | 366/378 | 0.8983 / 5263/5400 | 0.0014 | 11/540 | 520 | 0.021 | 115/540 | 0.574 |
 | `court.folo` zero-shot ref | `clip4` | — | 0.9419 / 1759/1800 | 0.0004 | 0/180 | 0 | — | 24/180 | 0.220 |
-| `pr2_6ep_ctrl` (defaults: `dfl_margin=0`, BCE) | `clip4` | 378/378 | 0.9413 / 1750/1800 | 0.0003 | 0/180 | 0 | — | 26/180 | 0.225 |
+| `pr2_6ep_ctrl` (defaults: `dfl_margin=0`, `stal=0`, `mal=0`) | `clip4` | 378/378 | 0.9413 / 1750/1800 | 0.0003 | 0/180 | 0 | — | 26/180 | 0.225 |
 | `pr2_6ep_dfl3_mal2` (`--dfl-margin 3 --mal-gamma 2`) | `clip4` | 366/378 | 0.9362 / 1772/1800 | 0.0009 | 0/180 | 22 | 0.000 | 37/180 | 0.504 |
-| `pr2_6ep_cand` (`--dfl-margin 3 --stal-min-px 12 --mal-gamma 2`, NWD) | `clip4` | 366/378 | 0.9377 / 1773/1800 | 0.0008 | 2/180 | 264 | 0.008 | 49/180 | 0.560 |
+| `pr2_6ep_cand` (`--dfl-margin 3 --stal-min-px 12 --mal-gamma 2`) | `clip4` | 366/378 | 0.9377 / 1773/1800 | 0.0008 | 2/180 | 264 | 0.008 | 49/180 | 0.560 |
 
-**Interpretation (negative result for native `320×96` alone):** The transfer guard cleanly skipped the `12`
-`box.{p3,p4,p5}.{out,iou_out}` tensors when changing `dfl_margin` from `0 → 3` (`366/378 = 96.8%` loaded), and
-combining `--dfl-margin 3`, STAL, MAL, and NWD lifted peak ball confidence (`0.232 → 0.574`) and unthresholded
+**Interpretation (negative result for the tested 6-epoch `320×96` recipes):** The transfer guard cleanly
+skipped the `12` `box.{p3,p4,p5}.{out,iou_out}` tensors when changing `dfl_margin` from `0 → 3`
+(`366/378 = 96.8%` loaded), and combining `--dfl-margin 3`, `--stal-min-px 12`, and `--mal-gamma 2` (with
+Omni's unchanged `0.5/0.5` NWD defaults) lifted peak ball confidence (`0.232 → 0.574`) and unthresholded
 center hits (`83 → 115/540`), confirming that the sub-stride assignment path operates end to end. However, at
-`@0.25` this produced only **`11/540` hits at `520` false positives (`2.1%` precision)** on `primary3` and
-**`2/180` at `264` false positives (`0.8%` precision)** on untouched `clip4`, while slightly lowering player
-AP50 (`0.9110 → 0.8983` on `primary3`). At `~3×5 px` effective ball resolution on a `320×96` input, relaxing
-assignment alone cannot overcome the visual information bottleneck without higher-resolution features or
-crops. Accordingly, all `dfl_margin`, STAL, NWD, and focal/MAL knobs remain strictly **opt-in** with unchanged
-defaults, while the adaptive-crop + causal temporal-confidence pipeline above delivers the measured 4K gains.
+`@0.25` these tested 6-epoch `320×96` recipes fell short, producing only **`11/540` hits at `520` false
+positives (`2.1%` precision)** on `primary3` and **`2/180` at `264` false positives (`0.8%` precision)** on
+untouched `clip4`, while slightly lowering player AP50 (`0.9110 → 0.8983` on `primary3`). At `~3.0×3.6 px`
+effective ball resolution on a `320×96` input, these tested 6-epoch assignment recipes did not overcome the
+low-resolution appearance ambiguity without higher-resolution features or crops. Accordingly, all `dfl_margin`,
+STAL, NWD overrides, and focal/MAL knobs remain strictly **opt-in** with unchanged defaults, while the
+adaptive-crop + causal temporal-confidence pipeline above delivers the measured 4K gains.
+
+## Stride-4 `P2` head (`--p2-head`) ablation at native `320×96`
+
+Using the exact same `320×96` TeamTrack Q2 court-ROI fine-tune setup from `court.folo` (`context_len = 3`,
+`batch = 8`, `lr = 3e-4`, `seed = 0`, GPU AMP + tensor cores, `--subcell-weight 1.0`, unchanged defaults
+`dfl_margin = 0`, `stal_min_px = 0`, `mal_gamma = 0`, `box/tal_nwd = 0.5/0.5`, `--no-val`), we enabled
+`--p2-head` (`[4, 8, 16, 32]` current-frame strides, keeping `FuturePyramid` at `[8, 16, 32]`). Transfer
+loaded all `378/407` (`92.9%`) existing `court.folo` tensors and initialized the `29` new P2 neck + head
+tensors. Over `5` completed epochs (`446` optimizer steps), `best.folo` selected epoch `3` (`267` steps,
+lowest `train_loss.total = 0.4146`) and was evaluated with the exact same `folo omni detect --conf 0.001` →
+`3840×2160` source-coordinate `38.4 px` protocol alongside both zero-shot `court.folo` and the P2-off Q2
+fine-tune control `pr2_6ep_ctrl` (`best.folo` at epoch 1 / step 87, lowest `train_loss.total = 0.3462`):
+
+| Run (`320×96` native, 1 pass, Q2 fine-tune from `court.folo`) | Split | Transfer | Player AP50 / Ctr (`@0.25`) | Ball NWD50 (`76.8`) | Ball Ctr (`@0.25`) | Ball FP (`@0.25`) | Ball Prec | Ball Any-Conf Ctr | Peak Ball Score |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `court.folo` zero-shot ref (`[8,16,32]`) | `val` | — | 0.9196 / 1756/1800 | 0.0009 | 0/180 | 0 | — | 23/180 (12.8%) | 0.172 |
+| `pr2_6ep_ctrl` (`p2_head=false`, ep 1 best) | `val` | 378/378 | 0.9141 / 1748/1800 | 0.0004 | 0/180 | 0 | — | 24/180 (13.3%) | 0.158 |
+| `pr3_ep3_best` (`--p2-head`, `[4,8,16,32]`, ep 3) | `val` | 378/407 | 0.9178 / 1760/1800 | 0.0168 | 0/180 | 13 | 0.000 | **104/180 (57.8%)** | 0.307 |
+| `court.folo` zero-shot ref (`[8,16,32]`) | `primary3` | — | 0.9145 / 5150/5400 | 0.0065 | 0/540 | 0 | — | 77/540 (14.3%) | 0.228 |
+| `pr2_6ep_ctrl` (`p2_head=false`, ep 1 best) | `primary3` | 378/378 | 0.9110 / 5134/5400 | 0.0015 | 0/540 | 0 | — | 83/540 (15.4%) | 0.232 |
+| `pr3_ep3_best` (`--p2-head`, `[4,8,16,32]`, ep 3) | `primary3` | 378/407 | **0.9161** / 5163/5400 | 0.0064 | 1/540 | 53 | 0.019 | **271/540 (50.2%)** | 0.451 |
+| `court.folo` zero-shot ref (`[8,16,32]`) | `clip4` | — | 0.9419 / 1759/1800 | 0.0004 | 0/180 | 0 | — | 24/180 (13.3%) | 0.220 |
+| `pr2_6ep_ctrl` (`p2_head=false`, ep 1 best) | `clip4` | 378/378 | 0.9413 / 1750/1800 | 0.0003 | 0/180 | 0 | — | 26/180 (14.4%) | 0.225 |
+| `pr3_ep3_best` (`--p2-head`, `[4,8,16,32]`, ep 3) | `clip4` | 378/407 | **0.9456** / 1762/1800 | 0.0077 | 0/180 | 9 | 0.000 | **106/180 (58.9%)** | 0.341 |
+
+**Interpretation (observed unthresholded lift, negative `@0.25` result alone on `320×96`):** Relative to both
+zero-shot `court.folo` and the P2-off Q2 fine-tune control `pr2_6ep_ctrl`, the 3-epoch `--p2-head` fine-tune
+preserved or slightly improved player AP50 (`0.9145 → 0.9161` on `primary3`, `0.9419 → 0.9456` on `clip4`)
+and yielded **`3.3×–4.5×`** higher unthresholded ball center recall across every split (`23–24 → 104/180` on
+`val`, `77–83 → 271/540` on `primary3`, `24–26 → 106/180` on `clip4`, and `18×–19×` `NWD50(76.8)` vs.
+`court.folo` on `val` / `clip4`). Note that `pr2_6ep_ctrl` selected epoch 1 under lowest-train-loss selection
+and per-level hit attribution (`P2` vs. `P3–P5`) was not logged separately, so this lift is reported as an
+observed result of the P2 fine-tune rather than a per-level causal breakdown. Moreover, with plain BCE over
+this short `320×96` fine-tune, confidence separation remained low at `@0.25` (**`1/540` hits at `53` FP** on
+`primary3` and **`0/180` at `9` FP** on `clip4`). Therefore `--p2-head` ships strictly **opt-in**
+(`p2_head = false` by default, bit-identical `.folo` compatibility) for deployments with higher input
+resolution or longer small-object training recipes, while the adaptive-crop + causal temporal-confidence path
+provides the primary 4K small-object gain today.
