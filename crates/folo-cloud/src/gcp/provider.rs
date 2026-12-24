@@ -162,6 +162,9 @@ impl Provider for Gcp {
                 ],
             },
         });
+        if let Some(nic_type) = profile.nic_type {
+            body["networkInterfaces"][0]["nicType"] = json!(nic_type);
+        }
         if profile.attach_accelerator {
             body["guestAccelerators"] = json!([{
                 "acceleratorType": format!("zones/{zone}/acceleratorTypes/{}", profile.accelerator),

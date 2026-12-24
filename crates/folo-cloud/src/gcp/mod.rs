@@ -24,7 +24,7 @@ pub const COMPUTE_BASE_URL: &str = "https://compute.googleapis.com/compute/v1";
 pub const COMPUTE_SCOPE: &str = "https://www.googleapis.com/auth/compute";
 /// Default zone when the connection leaves `zone` blank.
 pub const DEFAULT_ZONE: &str = "us-central1-a";
-/// Default GCP Deep Learning VM image with NVIDIA drivers preinstalled (N1/A2/A3/A4).
+/// Default GCP Deep Learning VM image with NVIDIA drivers preinstalled (N1/A2/A3).
 pub const IMAGE: &str =
     "projects/deeplearning-platform-release/global/images/family/common-cu129-ubuntu-2204-nvidia-580";
 /// Default GCP public Ubuntu 22.04 LTS image for G2 (L4) and G4 (RTX PRO 6000 Blackwell) VMs (Google excludes
@@ -286,7 +286,7 @@ if ! apt_install; then
 fi
 
 # 3. Ensure NVIDIA kernel driver + Vulkan/EGL userland are present.
-#    - Deep Learning VM images (N1/A2/A3/A4) preinstall or auto-install drivers; wait briefly if initializing.
+#    - Deep Learning VM images (N1/A2/A3) preinstall or auto-install drivers; wait briefly if initializing.
 #    - Public Ubuntu LTS images (G2/G4) install matching prebuilt `linux-modules-nvidia-*-gcp` packages
 #      (preferring `-open-` kernel modules required by Blackwell) plus `nvidia-utils-*` and `libnvidia-gl-*`
 #      and load `nvidia` + `nvidia_uvm` without rebooting.

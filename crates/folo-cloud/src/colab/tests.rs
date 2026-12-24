@@ -465,9 +465,9 @@ fn blackwell_offers_discovery_sorting_vram_and_parse_offer() {
             ("RTX_PRO_6000", "RTX PRO 6000 Blackwell", 96 * GIB),
             ("RTX_PRO_6000_BLACKWELL", "RTX PRO 6000 Blackwell", 96 * GIB),
             ("G4@SHAPE_HIGHMEM", "RTX PRO 6000 Blackwell", 96 * GIB),
-            ("B100", "B100 Blackwell", 192 * GIB),
-            ("B200", "B200 Blackwell", 192 * GIB),
-            ("NVIDIA_B200", "B200 Blackwell", 192 * GIB),
+            ("B100", "B100 Blackwell", 180 * GIB),
+            ("B200", "B200 Blackwell", 180 * GIB),
+            ("NVIDIA_B200", "B200 Blackwell", 180 * GIB),
             ("GB200@SHAPE_HIGHMEM", "GB200 Blackwell", 192 * GIB),
             ("FUTURE_GPU@SHAPE_STANDARD", "FUTURE GPU", 0),
         ]
