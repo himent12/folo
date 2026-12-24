@@ -323,6 +323,7 @@ struct TrackState {
     hits: u32,
     gap: u32,
     confirmed: bool,
+    has_moved: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -368,15 +369,14 @@ fn sigmoid_f64(x: f64) -> f64 {
 
 #[inline]
 fn predict_track_center(track: &TrackState, velocity_damping: f64) -> [f64; 2] {
-    let step = (track.gap as f64) + 1.0;
-    let damp = if track.gap == 0 || velocity_damping == 1.0 {
+    let steps = track.gap.min((i32::MAX - 1) as u32) + 1;
+    let factor = if (velocity_damping - 1.0).abs() < 1e-12 {
+        f64::from(steps)
+    } else if velocity_damping <= 0.0 {
         1.0
-    } else if velocity_damping == 0.0 {
-        0.0
     } else {
-        velocity_damping.powi(track.gap.min(i32::MAX as u32) as i32)
+        (1.0 - velocity_damping.powi(steps as i32)) / (1.0 - velocity_damping)
     };
-    let factor = step * damp;
     [track.pos[0] + track.vel[0] * factor, track.pos[1] + track.vel[1] * factor]
 }
 
@@ -441,22 +441,24 @@ impl TemporalConfidenceFilter {
         if !self.cfg.enabled || frame_wh[0] == 0 || frame_wh[1] == 0 {
             return false;
         }
+        if !(det.bbox.x1.is_finite()
+            && det.bbox.y1.is_finite()
+            && det.bbox.x2.is_finite()
+            && det.bbox.y2.is_finite()
+            && det.bbox.x1 <= det.bbox.x2
+            && det.bbox.y1 <= det.bbox.y2)
+        {
+            return false;
+        }
         if !self.is_target_class(det.class) {
             return false;
         }
         let Some(max_f) = self.cfg.max_area_frac else {
             return true;
         };
-        if !(det.bbox.x1.is_finite()
-            && det.bbox.y1.is_finite()
-            && det.bbox.x2.is_finite()
-            && det.bbox.y2.is_finite())
-        {
-            return false;
-        }
         let frame_area = f64::from(frame_wh[0]) * f64::from(frame_wh[1]);
-        let box_area = (f64::from(det.bbox.x2) - f64::from(det.bbox.x1)).max(0.0)
-            * (f64::from(det.bbox.y2) - f64::from(det.bbox.y1)).max(0.0);
+        let box_area = (f64::from(det.bbox.x2) - f64::from(det.bbox.x1))
+            * (f64::from(det.bbox.y2) - f64::from(det.bbox.y1));
         box_area / frame_area <= f64::from(max_f)
     }
 
@@ -471,8 +473,8 @@ impl TemporalConfidenceFilter {
     }
 
     /// Strictly causal 1-step-ahead predicted centers from current state `<= t` for all confirmed
-    /// non-stationary tracks, sorted deterministically by descending `confidence`, then ascending
-    /// `track_id`.
+    /// tracks that have demonstrated frame-to-frame motion (`d_pos > stationary_radius`), sorted
+    /// deterministically by descending `confidence`, then ascending `track_id`.
     pub fn active_predictions(&self) -> Vec<PredictedTrackHint> {
         if !self.cfg.enabled {
             return Vec::new();
@@ -481,7 +483,7 @@ impl TemporalConfidenceFilter {
         let mut out: Vec<PredictedTrackHint> = self
             .tracks
             .iter()
-            .filter(|k| k.confirmed)
+            .filter(|k| k.confirmed && k.has_moved)
             .map(|k| {
                 let pred = predict_track_center(k, damp);
                 PredictedTrackHint {
@@ -503,10 +505,12 @@ impl TemporalConfidenceFilter {
         self.cfg.target_classes.as_ref().is_none_or(|cs| cs.contains(&class_id))
     }
 
-    fn count_stationary_repeats(&self, class_id: u32, center: [f64; 2], stat_radius: f64) -> usize {
+    fn count_stationary_repeats(&self, class_id: u32, center: [f64; 2], stat_radius: f64) -> (usize, bool) {
         let r2 = stat_radius * stat_radius;
+        let last_idx = self.history.len().checked_sub(1);
         let mut count = 0usize;
-        for snap in &self.history {
+        let mut in_prev_frame = false;
+        for (si, snap) in self.history.iter().enumerate() {
             let hit = snap.iter().any(|&(cls, px, py)| {
                 if cls != class_id {
                     return false;
@@ -517,9 +521,12 @@ impl TemporalConfidenceFilter {
             });
             if hit {
                 count += 1;
+                if Some(si) == last_idx {
+                    in_prev_frame = true;
+                }
             }
         }
-        count
+        (count, in_prev_frame)
     }
 
     /// Update temporal track and stationary-history state causally from `detections` on a frame of
@@ -566,6 +573,7 @@ impl TemporalConfidenceFilter {
         let mut eligible = Vec::with_capacity(n_dets);
         let mut stationary_eligible = Vec::with_capacity(n_dets);
         let mut repeats = Vec::with_capacity(n_dets);
+        let mut in_prev_frame = Vec::with_capacity(n_dets);
         let mut detections_scored = 0usize;
 
         for d in detections.iter() {
@@ -581,8 +589,11 @@ impl TemporalConfidenceFilter {
                 && self.cfg.stationary_window > 0
                 && stat_radius > 0.0
                 && self.cfg.stationary_max_area_frac.is_none_or(|max_f| area_frac <= f64::from(max_f));
-            let rep =
-                if is_stat_elig { self.count_stationary_repeats(d.class, [cx, cy], stat_radius) } else { 0 };
+            let (rep, prev_hit) = if is_stat_elig {
+                self.count_stationary_repeats(d.class, [cx, cy], stat_radius)
+            } else {
+                (0, false)
+            };
             if is_elig {
                 detections_scored += 1;
             }
@@ -591,13 +602,15 @@ impl TemporalConfidenceFilter {
             eligible.push(is_elig);
             stationary_eligible.push(is_stat_elig);
             repeats.push(rep);
+            in_prev_frame.push(prev_hit);
         }
 
         let pred_centers: Vec<[f64; 2]> = self.tracks.iter().map(|k| predict_track_center(k, damp)).collect();
 
         // 5. Deterministic greedy 1-to-1 kinematic association (strictly guarding against sub-threshold
         //    clutter or stationary distractors hijacking moving tracks).
-        let max_assoc_repeats = self.cfg.stationary_grace.saturating_add(1);
+        let grace = self.cfg.stationary_grace;
+        let max_assoc_repeats = grace.saturating_add(1);
         let min_assoc = f64::from(self.cfg.min_assoc_conf);
         let score_weight = f64::from(self.cfg.assoc_cost_score_weight);
         let base_r = f64::from(self.cfg.base_radius_frac);
@@ -607,16 +620,23 @@ impl TemporalConfidenceFilter {
             let gate = (base_r + gap_r * f64::from(trk.gap)) * scale;
             let p_pred = pred_centers[ti];
             for (di, d) in detections.iter().enumerate() {
-                if !eligible[di]
-                    || d.class != trk.class
-                    || raw_scores[di] < min_assoc
-                    || repeats[di] > max_assoc_repeats
-                {
+                if !eligible[di] || d.class != trk.class || raw_scores[di] < min_assoc {
                     continue;
                 }
                 let c = centers[di];
                 let d_pred = (c[0] - p_pred[0]).hypot(c[1] - p_pred[1]);
                 let d_pos = (c[0] - trk.pos[0]).hypot(c[1] - trk.pos[1]);
+                if repeats[di] > grace {
+                    // Only allow a repeat-heavy detection to match if (a) it is retiring its own
+                    // stationary track at the same spot (`d_pos <= stat_radius`, `repeats == grace + 1`),
+                    // or (b) a moving track just arrived at a spot that was unoccupied on frame `t - 1`
+                    // (e.g. an oscillating target revisiting an earlier coordinate).
+                    let retire_own_stationary = d_pos <= stat_radius && repeats[di] <= max_assoc_repeats;
+                    let moving_revisit = d_pos > stat_radius && !in_prev_frame[di] && trk.has_moved;
+                    if !retire_own_stationary && !moving_revisit {
+                        continue;
+                    }
+                }
                 let dist = d_pred.min(d_pos);
                 if dist <= gate {
                     let cost = (dist / gate) - score_weight * raw_scores[di];
@@ -681,13 +701,15 @@ impl TemporalConfidenceFilter {
             if let Some((di, dist, d_pos, gate)) = track_match[ti] {
                 let raw = raw_scores[di];
                 let obs_lo = obs_w * logit_clamped(raw);
-                let excess = repeats[di].saturating_sub(grace);
+                let moved_step = d_pos > stat_radius;
+                let moving_revisit = moved_step && !in_prev_frame[di];
+                let excess = if moving_revisit { 0 } else { repeats[di].saturating_sub(grace) };
                 let stat_pen = (stat_pen_step * (excess as f64)).min(stat_pen_cap);
                 let is_stationary = excess > 0;
                 if stat_pen > 0.0 {
                     stationary_penalized += 1;
                 }
-                let moved = !require_motion || !stationary_eligible[di] || d_pos > stat_radius;
+                let moved = !require_motion || !stationary_eligible[di] || moved_step;
                 let allow_boost = !is_stationary && moved;
                 let carry = if allow_boost { prior_decay * trk.log_odds.max(0.0) } else { 0.0 };
                 let boost = if allow_boost { cont_gain * (1.0 - dist / gate).clamp(0.0, 1.0) } else { 0.0 };
@@ -704,6 +726,9 @@ impl TemporalConfidenceFilter {
                 trk.pos = c;
                 trk.hits = trk.hits.saturating_add(1);
                 trk.gap = 0;
+                if moved_step {
+                    trk.has_moved = true;
+                }
 
                 if allow_boost && (trk.hits >= self.cfg.min_confirm_hits || raw >= strong_conf) {
                     trk.confirmed = true;
@@ -738,7 +763,8 @@ impl TemporalConfidenceFilter {
                 stationary_penalized += 1;
             }
             let init_lo = (obs_lo - stat_pen).clamp(-clamp, clamp);
-            let confirmed = !is_stationary && raw >= strong_conf;
+            let one_hit_ok = self.cfg.min_confirm_hits <= 1 && (!require_motion || !stationary_eligible[di]);
+            let confirmed = !is_stationary && (raw >= strong_conf || one_hit_ok);
             let emit_lo = init_lo - if confirmed { 0.0 } else { tent_pen };
             detections[di].score = (sigmoid_f64(emit_lo) as f32).clamp(0.0, 1.0);
 
@@ -772,6 +798,7 @@ impl TemporalConfidenceFilter {
                 hits: 1,
                 gap: 0,
                 confirmed,
+                has_moved: false,
             });
         }
 

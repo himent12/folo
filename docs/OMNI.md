@@ -1178,16 +1178,19 @@ outputs and zero GPU syncs or `ForwardPlans` invalidation.
   vehicles) without hardcoding class names; optional `max_area_frac` and `target_classes` can additionally scope the
   entire filter to small objects or selected classes while passing all other detections through bit-identically.
 - **Causal track hints, closed-loop adaptive cropping & clean resets:** `TemporalConfidenceFilter::active_predictions()`
-  (exposed on the engine as `temporal_confidence_predictions()`) returns deterministic 1-step-ahead `PredictedTrackHint`
-  centers for confirmed moving tracks. On `TemporalDetectEngine` standalone, the filter runs after `unmap_detections`
-  and before `OmniTracker` / persistence updates, resetting automatically on `TemporalDetectEngine::reset()`, automatic
-  `StreamCutGuard` scene cuts, and input resolution changes. When `folo omni detect` combines `--temporal-confidence`
-  with `--adaptive-crops K`, the filter runs post-merge in full source-frame pixel coordinates (auto-scoping
+  (exposed on the engine as `temporal_confidence_predictions()` in model input coordinates `image_size`) returns
+  deterministic 1-step-ahead `PredictedTrackHint` centers for confirmed tracks that have demonstrated frame-to-frame
+  motion (`d_pos > stationary_radius`, excluding stationary or single-frame zero-velocity objects). On
+  `TemporalDetectEngine` standalone, the filter runs in model input coordinates before `OmniTracker` / persistence
+  updates and `unmap_detections`, resetting automatically on `TemporalDetectEngine::reset()`, automatic `StreamCutGuard`
+  scene cuts, and input resolution changes. When `folo omni detect` combines `--temporal-confidence` with
+  `--adaptive-crops K`, the filter runs post-merge in full source-frame pixel coordinates (auto-scoping
   `target_classes` to `--crop-classes` or strict-subset `--crop-model` classes so large overview classes stay untouched,
-  keeping crop/eligible candidates reachable down to `0.05` before final `--crop-conf` / `--conf` filtering), feeds its
-  confirmed moving `active_predictions()` back into `AdaptiveCropRunner` as strictly causal frame `t + 1` track-prior
-  crop hints (excluding stationary distractors), and resets cleanly on clip boundaries, source scene cuts, and source
-  resolution changes.
+  keeping overview detections gated at `--conf` before merge and crop candidates reachable down to `min(--crop-conf,
+  0.05)` before post-filter `--crop-conf` / `--conf` provenance cutoffs), feeds its confirmed moving
+  `active_predictions()` back into `AdaptiveCropRunner` as strictly causal frame `t + 1` track-prior crop hints
+  (excluding stationary distractors), and resets cleanly on clip boundaries, source scene cuts, and source resolution
+  changes.
 
 ### `BatchedOmniRolloutEngine` (parallel counterfactual branches)
 Evaluates `B` counterfactual action trajectories in a single batched GPU pass with `ForwardPlans::run_many`, Common

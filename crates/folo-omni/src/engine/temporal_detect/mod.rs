@@ -435,8 +435,10 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         self.temporal_confidence.as_ref().map(TemporalConfidenceFilter::config)
     }
 
-    /// Strictly causal 1-step-ahead predicted centers from the attached
-    /// [`TemporalConfidenceFilter`] for confirmed moving tracks (empty when disabled).
+    /// Strictly causal 1-step-ahead predicted centers (in model input coordinates `image_size`,
+    /// matching [`TemporalDetectOutput::tracks`] and [`TemporalDetectOutput::persistent_objects`])
+    /// from the attached [`TemporalConfidenceFilter`] for confirmed moving tracks (empty when
+    /// disabled).
     pub fn temporal_confidence_predictions(&self) -> Vec<PredictedTrackHint> {
         self.temporal_confidence.as_ref().map_or_else(Vec::new, TemporalConfidenceFilter::active_predictions)
     }
@@ -571,20 +573,18 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
     fn finalize_host_step(
         &mut self,
         mut out: TemporalDetectOutput,
-        frame: &Image,
         lb: Option<Letterbox>,
         reset_stream_state: bool,
         prev_action_supplied: bool,
     ) -> Result<TemporalDetectOutput> {
-        let frame_wh = [frame.width, frame.height];
+        let [model_w, model_h] = self.rollout.omni_model().config().image_size;
+        let target_wh = [model_w as u32, model_h as u32];
         self.last_letterbox = lb;
-        unmap_detections(&mut out.detections, lb.as_ref());
-        unmap_detections(&mut out.anticipated_detections, lb.as_ref());
         if let Some(ref mut filter) = self.temporal_confidence {
             if reset_stream_state {
                 filter.reset();
             }
-            let _ = filter.update(&mut out.detections, frame_wh)?;
+            let _ = filter.update(&mut out.detections, target_wh)?;
         }
         out.persistent_objects = self
             .persistence
@@ -593,7 +593,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 if reset_stream_state {
                     bank.reset();
                 }
-                bank.update(&out.detections, out.frame_index, [frame.height as usize, frame.width as usize])
+                bank.update(&out.detections, out.frame_index, [model_h, model_w])
             })
             .unwrap_or_default();
         out.tracks = self.step_tracker(
@@ -601,8 +601,10 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             prev_action_supplied,
             &out.detections,
             &out.anticipated_detections,
-            frame_wh,
+            target_wh,
         );
+        unmap_detections(&mut out.detections, lb.as_ref());
+        unmap_detections(&mut out.anticipated_detections, lb.as_ref());
         Ok(out)
     }
 
@@ -621,7 +623,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         )?;
         let guard_init = self.cut_guard.prepare_reset(initial_frame)?;
         let out = self.run_cold_start_frame(&prepared_frame, seed, 0, "TemporalDetectEngine::reset")?;
-        let out = self.finalize_host_step(out, initial_frame, lb, true, false)?;
+        let out = self.finalize_host_step(out, lb, true, false)?;
         self.initialized = true;
         self.cut_guard.commit_reset(initial_frame, guard_init);
         Ok(out)
@@ -663,7 +665,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 next_frame_index,
                 "TemporalDetectEngine::detect_next",
             )?;
-            let out = self.finalize_host_step(out, frame, lb, true, false)?;
+            let out = self.finalize_host_step(out, lb, true, false)?;
             self.cut_guard.commit(frame, cut_eval);
             return Ok(out);
         }
@@ -682,7 +684,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         } else {
             self.detect_next_eager(&prepared_frame, prev_action_tensor.as_ref())?
         };
-        let out = self.finalize_host_step(out, frame, lb, false, prev_action_tensor.is_some())?;
+        let out = self.finalize_host_step(out, lb, false, prev_action_tensor.is_some())?;
         self.cut_guard.commit(frame, cut_eval);
         Ok(out)
     }

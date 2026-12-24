@@ -303,23 +303,24 @@ fn motion_gate_blocks_stationary_boost_and_min_assoc_blocks_clutter_hijack() {
 
 #[test]
 fn large_stationary_object_exempt_by_area_gate() {
-    let wh = [1920u32, 1080u32]; // area = 2,073,600 px^2; 1% gate = 20,736 px^2
+    let wh = [1920u32, 1080u32]; // area = 2,073,600 px^2; 0.05% default gate = 1,036.8 px^2
     let cfg = TemporalConfidenceConfig::recommended();
     let mut filter = TemporalConfidenceFilter::new(cfg).unwrap();
 
-    // Large stationary object: 200x200 = 40,000 px^2 (~1.93% > 1% stationary_max_area_frac).
-    for t in 0..30usize {
-        let mut dets = vec![det_center(500.0, 500.0, 200.0, 200.0, 0, 0.78)];
+    // Boundary check around default `stationary_max_area_frac = Some(0.0005)` (1,036.8 px^2):
+    // 40x40 = 1,600 px^2 (0.077% > 0.05%) stays exempt; 30x30 = 900 px^2 (0.043% <= 0.05%) is penalized.
+    for t in 0..12usize {
+        let mut dets = vec![
+            det_center(500.0, 500.0, 40.0, 40.0, 0, 0.78),
+            det_center(1200.0, 500.0, 30.0, 30.0, 0, 0.78),
+        ];
         let stats = filter.update(&mut dets, wh).unwrap();
-        assert_eq!(
-            stats.stationary_penalized, 0,
-            "frame {t}: large object must never be stationary-penalized"
-        );
-        assert!(
-            dets[0].score >= 0.75,
-            "frame {t}: large stationary object should remain high-confidence, got {}",
-            dets[0].score
-        );
+        let big = dets.iter().find(|d| (d.bbox.x2 - d.bbox.x1) > 35.0).unwrap();
+        let small = dets.iter().find(|d| (d.bbox.x2 - d.bbox.x1) < 35.0).unwrap();
+        assert!(big.score >= 0.75, "frame {t}: object above 0.05% gate must stay exempt, got {}", big.score);
+        if t >= 6 {
+            assert!(stats.stationary_penalized == 1 && small.score < 0.25);
+        }
     }
 
     // Class exclusion via target_classes: excluded class passes through completely untouched.
@@ -547,9 +548,120 @@ fn max_tracks_eviction_prefers_retaining_active_high_confidence_tracks() {
         vec![det_center(130.0, 100.0, 14.0, 14.0, 0, 0.90), det_center(800.0, 800.0, 14.0, 14.0, 0, 0.85)];
     let s1 = filter.update(&mut f1, wh).unwrap();
     assert_eq!(s1.active_tracks, 2);
-    let preds = filter.active_predictions();
-    assert_eq!(preds.len(), 2);
-    assert!(preds.iter().all(|p| p.missed_frames == 0));
+    // Only A has shown frame-to-frame motion so far; C stays out of `active_predictions` until it moves.
+    let preds1 = filter.active_predictions();
+    assert_eq!(preds1.len(), 1);
+    assert_eq!(preds1[0].missed_frames, 0);
+
+    // Frame 2: both A and C move -> both appear in `active_predictions` (proving B was evicted and C kept).
+    let mut f2 =
+        vec![det_center(160.0, 100.0, 14.0, 14.0, 0, 0.90), det_center(830.0, 800.0, 14.0, 14.0, 0, 0.85)];
+    let s2 = filter.update(&mut f2, wh).unwrap();
+    assert_eq!(s2.active_tracks, 2);
+    let preds2 = filter.active_predictions();
+    assert_eq!(preds2.len(), 2);
+    assert!(preds2.iter().all(|p| p.missed_frames == 0));
+}
+
+#[test]
+fn motion_gated_predictions_oscillating_target_retirement_guard_and_damping() {
+    let wh4k = [3840u32, 2160u32];
+
+    // 1. Single-frame / repeated zero-velocity high-confidence boxes (both small and large) must
+    //    never enter `active_predictions()` before demonstrating motion (`d_pos > stat_radius`).
+    let mut stat_f = TemporalConfidenceFilter::new(TemporalConfidenceConfig::recommended()).unwrap();
+    for _ in 0..4 {
+        let mut dets = vec![
+            det_center(600.0, 600.0, 20.0, 20.0, 0, 0.95),
+            det_center(1800.0, 1000.0, 200.0, 200.0, 1, 0.95),
+        ];
+        let _ = stat_f.update(&mut dets, wh4k).unwrap();
+        assert!(
+            stat_f.active_predictions().is_empty(),
+            "zero-displacement stationary objects must never reserve motion prediction hints"
+        );
+    }
+
+    // 2. Oscillating small target moving 40 px every frame (> ~23 px stationary radius on 4K)
+    //    across a repeated x=1040 coordinate must NOT be penalized or retired as stationary.
+    let mut osc_f = TemporalConfidenceFilter::new(TemporalConfidenceConfig::recommended()).unwrap();
+    let xs = [1000.0f32, 1040.0, 1080.0, 1040.0, 1000.0, 1040.0, 1080.0, 1040.0];
+    let mut last_score = 0.0f32;
+    for (t, &x) in xs.iter().enumerate() {
+        let mut dets = vec![det_center(x, 800.0, 20.0, 20.0, 1, 0.60)];
+        let stats = osc_f.update(&mut dets, wh4k).unwrap();
+        last_score = dets[0].score;
+        if t >= 1 {
+            assert_eq!(stats.stationary_penalized, 0, "frame {t}: moving revisit must not be penalized");
+            assert_eq!(osc_f.active_predictions().len(), 1, "frame {t}: moving track must stay alive");
+        }
+    }
+    assert!(last_score >= 0.60, "oscillating moving target score dropped unexpectedly: {last_score}");
+
+    // 3. Stationary distractor at `repeats == grace + 1` (frame 3) within kinematic gate (~230 px)
+    //    of an occluded confirmed moving track must NOT match and retire the moving track.
+    let mut guard_f = TemporalConfidenceFilter::new(TemporalConfidenceConfig::recommended()).unwrap();
+    let mov_xs = [820.0f32, 880.0, 940.0];
+    for &mx in &mov_xs {
+        let mut dets = vec![
+            det_center(mx, 800.0, 20.0, 20.0, 1, 0.70),
+            det_center(1000.0, 800.0, 20.0, 20.0, 1, 0.70), // stationary distractor
+        ];
+        let _ = guard_f.update(&mut dets, wh4k).unwrap();
+    }
+    assert_eq!(guard_f.active_predictions().len(), 1);
+    let moving_id = guard_f.active_predictions()[0].track_id;
+    // Frame 3: moving ball is briefly occluded; only the stationary distractor at x=1000 (`repeats=3`)
+    // is present (60 px away from moving track at x=940, well inside the 230 px gate).
+    let mut f3 = vec![det_center(1000.0, 800.0, 20.0, 20.0, 1, 0.70)];
+    let _ = guard_f.update(&mut f3, wh4k).unwrap();
+    let after_occ = guard_f.active_predictions();
+    assert_eq!(after_occ.len(), 1, "moving track must coast rather than be retired by nearby distractor");
+    assert_eq!(after_occ[0].track_id, moving_id);
+    assert_eq!(after_occ[0].missed_frames, 1);
+
+    // 4. `min_confirm_hits == 1` with `require_motion_for_boost = false` confirms immediately on frame 0.
+    let cfg_1hit =
+        TemporalConfidenceConfig::recommended().with_min_confirm_hits(1).with_require_motion_for_boost(false);
+    let mut f_1hit = TemporalConfidenceFilter::new(cfg_1hit).unwrap();
+    let mut d0 = vec![det_center(300.0, 300.0, 20.0, 20.0, 0, 0.40)];
+    let _ = f_1hit.update(&mut d0, wh4k).unwrap();
+    assert!(
+        (d0[0].score - 0.40).abs() < 1e-4,
+        "min_confirm_hits=1 with require_motion_for_boost=false must omit tentative_penalty, got {}",
+        d0[0].score
+    );
+
+    // 5. Monotonic coasting prediction for `velocity_damping = 0.4` and `0.0` (must never reverse).
+    for damp in [0.4f32, 0.0f32] {
+        let mut df = TemporalConfidenceFilter::new(
+            TemporalConfidenceConfig::recommended().with_velocity_damping(damp).with_max_coast_frames(4),
+        )
+        .unwrap();
+        let _ = df.update(&mut [det_center(200.0, 400.0, 20.0, 20.0, 0, 0.80)], wh4k).unwrap();
+        let _ = df.update(&mut [det_center(260.0, 400.0, 20.0, 20.0, 0, 0.80)], wh4k).unwrap();
+        let mut prev_x = df.active_predictions()[0].predicted_center_px[0];
+        for gap in 1..=3 {
+            let _ = df.update(&mut [], wh4k).unwrap();
+            let cur_x = df.active_predictions()[0].predicted_center_px[0];
+            assert!(
+                cur_x >= prev_x - 1e-4,
+                "damp={damp} gap={gap}: predicted center reversed from {prev_x} to {cur_x}"
+            );
+            prev_x = cur_x;
+        }
+    }
+
+    // 6. `is_eligible_detection` rejects non-finite and inverted boxes even when `max_area_frac == None`.
+    assert!(stat_f.is_eligible_detection(&det_center(100.0, 100.0, 20.0, 20.0, 0, 0.5), wh4k));
+    assert!(!stat_f.is_eligible_detection(
+        &Detection { bbox: Xyxy::new(f32::NAN, 0.0, 10.0, 10.0), score: 0.5, class: 0 },
+        wh4k
+    ));
+    assert!(!stat_f.is_eligible_detection(
+        &Detection { bbox: Xyxy::new(20.0, 0.0, 10.0, 10.0), score: 0.5, class: 0 },
+        wh4k
+    ));
 }
 
 #[test]
@@ -561,7 +673,10 @@ fn temporal_detect_engine_integration_default_parity_reset_and_scene_cut() {
     use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
     use folo_vision::nms::NmsConfig;
 
-    use crate::engine::{SceneCutGuardConfig, TemporalDetectEngine};
+    use crate::engine::{
+        OmniResizePolicy, OmniTrackConfig, SceneCutGuardConfig, TemporalDetectEngine,
+        TemporalPersistenceConfig,
+    };
     use crate::model::FoloOmniModel;
     use crate::test_util::{make_img, tiny_disc_cfg};
 
@@ -664,4 +779,48 @@ fn temporal_detect_engine_integration_default_parity_reset_and_scene_cut() {
         off0.detections.iter().map(det_bits).collect::<Vec<_>>(),
         o0_none.detections.iter().map(det_bits).collect::<Vec<_>>()
     );
+
+    // 5. Resizing policy parity (`Stretch` 96x64 -> 32x32 with `temporal_confidence = None`):
+    //    `tracks` and `persistent_objects` stay bit-identical to a `Strict` 32x32 engine (model
+    //    coordinates) while `detections` are unmapped to source 96x64 coordinates.
+    let wide = Image::new(96, 64, [120, 160, 200]);
+    let stretched_32 = folo_data::world::resize_frame(&wide, [32, 32], Default::default());
+    let mut eng_stretch =
+        TemporalDetectEngine::new(model.clone_weights().unwrap(), nms.clone(), DEFAULT_IOU_FUSION_ALPHA)
+            .unwrap()
+            .with_resize_policy(OmniResizePolicy::Stretch)
+            .with_tracker(OmniTrackConfig::default())
+            .unwrap()
+            .with_persistence(TemporalPersistenceConfig::default())
+            .unwrap();
+    let mut eng_strict =
+        TemporalDetectEngine::new(model.clone_weights().unwrap(), nms, DEFAULT_IOU_FUSION_ALPHA)
+            .unwrap()
+            .with_tracker(OmniTrackConfig::default())
+            .unwrap()
+            .with_persistence(TemporalPersistenceConfig::default())
+            .unwrap();
+    let s0 = eng_stretch.reset(&wide, 11).unwrap();
+    let r0 = eng_strict.reset(&stretched_32, 11).unwrap();
+    assert!(!s0.detections.is_empty() && !s0.tracks.is_empty() && !s0.persistent_objects.is_empty());
+    assert!(
+        s0.detections.iter().any(|d| d.bbox.x2 > 48.0 || d.bbox.y2 > 40.0),
+        "expected unmapped detections to span 96x64 source frame"
+    );
+    assert_eq!(s0.tracks.len(), r0.tracks.len());
+    for (a, b) in s0.tracks.iter().zip(&r0.tracks) {
+        assert_eq!(
+            (a.track_id, a.class_id, a.bbox.to_array().map(f32::to_bits), a.score.to_bits()),
+            (b.track_id, b.class_id, b.bbox.to_array().map(f32::to_bits), b.score.to_bits()),
+            "Stretch tracker output must stay bit-exact in 32x32 model coordinates"
+        );
+    }
+    assert_eq!(s0.persistent_objects.len(), r0.persistent_objects.len());
+    for (a, b) in s0.persistent_objects.iter().zip(&r0.persistent_objects) {
+        assert_eq!(
+            (a.slot_id, a.class_id, a.bbox.to_array().map(f32::to_bits), a.last_conf.to_bits()),
+            (b.slot_id, b.class_id, b.bbox.to_array().map(f32::to_bits), b.last_conf.to_bits()),
+            "Stretch persistence slot must stay bit-exact in 32x32 model coordinates"
+        );
+    }
 }

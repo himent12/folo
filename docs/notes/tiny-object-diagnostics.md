@@ -220,66 +220,87 @@ filtering (measured next), `@0.25` still emits `801` (`primary3`) / `319` (`clip
 ## Strictly causal temporal confidence accumulation + closed-loop crops (end-to-end 4K TeamTrack measurement)
 
 Evaluated `folo omni detect --stdin-rgb24 3840x2160` on the exact same real TeamTrack 4K videos (`stride = 5`,
-`180` samples/clip), matching the adaptive-crop evaluation flags (`--overview-roi 384,648,3456,1368
---adaptive-crops 4 --crop-size 480 --crop-model spotter.folo --crop-classes ball --crop-conf 0.05`) and adding
-`--temporal-confidence` (`TemporalConfidenceConfig::recommended()`, auto-scoped to `target_classes = Some([1])`
-from `--crop-classes ball`, feeding confirmed moving `active_predictions()` back into frame `t + 1` track-prior
-crops while excluding stationary distractors). Every configuration runs **5 total detector passes per sample**
-(`1` overview + `4` crops vs. `55` passes for the dual-pass tiled workaround — **11× fewer passes**).
+`180` samples/clip), using the production overview threshold `--conf 0.25` paired with
+`--overview-roi 384,648,3456,1368 --adaptive-crops 4 --crop-size 480 --crop-model spotter.folo
+--crop-classes ball --crop-track-crops <0|1> --temporal-confidence` (`TemporalConfidenceConfig::recommended()`,
+auto-scoped to `target_classes = Some([1])` from `--crop-classes ball`, feeding confirmed moving
+`active_predictions()` back into frame `t + 1` track-prior crops when `--crop-track-crops 1` while excluding
+stationary distractors). Every configuration runs **5 total detector passes per sample** (`1` overview + `4`
+crops vs. `55` passes for the dual-pass tiled workaround — **11× fewer passes**).
 
-### Validation (`Q4_side_270-300`, 180 balls: 168 in-ROI + 12 OOR, 1,800 players; CPU `opt-level=3`)
+**Reproducibility and overview-threshold note:** To obtain full ball precision–recall curves (`Ball AP50` and
+`NWD50(76.8)`), each run streams `--conf 0.25 --crop-conf 0.05` (with or without `--temporal-confidence`) and
+evaluates the emitted ball scores at `@0.25`, `@0.70`, and the val-frozen `@0.75` cutoff. With
+`--temporal-confidence` enabled, `AdaptiveCropState` fixes the pre-temporal crop NMS floor at
+`min(--crop-conf, 0.05) = 0.05` and applies `--crop-conf` strictly after `TemporalConfidenceFilter::update` to
+crop-origin boxes while preserving `--conf 0.25` on overview boxes; passing `--conf 0.25 --crop-conf <cutoff>
+--temporal-confidence` directly on the CLI reproduces the post-hoc cutoff counts identically (verified on `val`
+at `@0.65`: `109/180` ball hits, `102` in-ROI + `7` OOR, `60` FP, `1755/1800` player hits — exact single-box
+match). Using production `--conf 0.25` instead of `--conf 0.001` avoids feeding hundreds of sub-`0.25` overview
+`ball` ghosts from `court.folo` (`320×96`) into Step-3 full-frame protection and temporal association, lifting
+both adaptive-crops-only (`primary3` Ball AP50 `0.3108 → 0.4712`) and closed-loop temporal confidence
+(`0.3718 → 0.5934`) while preserving exact `@0.25` player detections (`5147/5400`, `1757/1800`; player AP50
+above `0.25` omits only the `0.001..0.249` recall tail: `0.9169` `val`, `0.9020` `primary3`, `0.9349` `clip4`).
 
-| Configuration (`val`, `K=4`, `--crop-conf 0.05`) | Cutoff (`--crop-conf`) | Player AP50 / Ctr (`@0.25`) | Ball AP50 | Ball NWD50 (`76.8`) | Ball Ctr (`inROI`, `OOR`) | Ball FP | Prec | F1 |
+### Validation (`Q4_side_270-300`, 180 balls: 168 in-ROI + 12 OOR, 1,800 players; `--conf 0.25`, crop NMS floor `0.05`, CPU `opt-level=3`)
+
+| Configuration (`val`, `K=4`, `--conf 0.25`, pre-TC crop floor `0.05`) | Post-TC Ball Cutoff | Player Ctr `@0.25` | Ball AP50 | Ball NWD50 (`76.8`) | Ball Ctr (`inROI`, `OOR`) | Ball FP | Prec | F1 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Adaptive crops only (`track=0`, no TC) | `@0.25` | 0.9218 / 1755/1800 | 0.3023 | 0.3344 | 80/180 (74, 6) | 269 | 0.229 | 0.302 |
-| Adaptive crops only (`track=1`, no TC) | `@0.25` | 0.9218 / 1755/1800 | 0.3378 | 0.3950 | 95/180 (86, 9) | 281 | 0.253 | 0.342 |
-| Adaptive crops only (`track=1`, no TC) | `@0.70` | 0.9218 / 1755/1800 | 0.3378 | 0.3950 | 68/180 (62, 6) | 55 | 0.553 | 0.449 |
-| `+ --temporal-confidence` (`track=0`, post-merge only) | `@0.25` | 0.9218 / 1755/1800 | 0.3521 | 0.3896 | 76/180 (70, 6) | 186 | 0.290 | 0.344 |
-| `+ --temporal-confidence` (`track=0`, post-merge only) | `@0.65` | 0.9218 / 1755/1800 | 0.3521 | 0.3896 | 64/180 (59, 5) | 47 | 0.577 | 0.440 |
-| `+ --temporal-confidence` (`track=1`, closed-loop) | `@0.25` | 0.9218 / 1755/1800 | **0.4533** | **0.4944** | 95/180 (87, 8) | 203 | 0.319 | 0.397 |
-| `+ --temporal-confidence` (`track=1`, closed-loop) | `@0.65` | 0.9218 / 1755/1800 | **0.4533** | **0.4944** | **84/180 (77, 7)** | **44** | **0.656** | **0.545** |
-| `+ --temporal-confidence` (`track=1`, closed-loop) | `@0.70` | 0.9218 / 1755/1800 | **0.4533** | **0.4944** | 81/180 (75, 6) | 38 | 0.681 | 0.542 |
+| Adaptive crops only (`--crop-track-crops 1`, no TC) | `@0.25` | 1755/1800 | 0.4670 | 0.5048 | 121/180 (110, 11) | 403 | 0.231 | 0.344 |
+| Adaptive crops only (`--crop-track-crops 1`, no TC) | `@0.70` | 1755/1800 | 0.4670 | 0.5048 | 90/180 (84, 6) | 61 | 0.596 | 0.544 |
+| Adaptive crops only (`--crop-track-crops 1`, no TC) | `@0.75` | 1755/1800 | 0.4670 | 0.5048 | 68/180 (66, 2) | 26 | 0.723 | 0.496 |
+| `+ --temporal-confidence` (`--crop-track-crops 0`, no track crop) | `@0.25` | 1755/1800 | 0.4638 | 0.5009 | 99/180 (93, 6) | 247 | 0.286 | 0.376 |
+| `+ --temporal-confidence` (`--crop-track-crops 0`, no track crop) | `@0.75` | 1755/1800 | 0.4638 | 0.5009 | 81/180 (77, 4) | 35 | 0.698 | 0.547 |
+| `+ --temporal-confidence` (`--crop-track-crops 1`, closed-loop) | `@0.25` | 1755/1800 | **0.5731** | **0.6420** | **125/180 (117, 8)** | **250** | **0.333** | **0.450** |
+| `+ --temporal-confidence` (`--crop-track-crops 1`, closed-loop) | `@0.70` | 1755/1800 | **0.5731** | **0.6420** | 107/180 (101, 6) | 50 | 0.682 | 0.635 |
+| `+ --temporal-confidence` (`--crop-track-crops 1`, closed-loop) | `@0.75` | 1755/1800 | **0.5731** | **0.6420** | **102/180 (96, 6)** | **31** | **0.767** | **0.652** |
 
-Sweeping confidence cutoffs strictly on `val` (`--conf 0.001` full-curve run, then confirmed at `--crop-conf 0.05`)
-freezes the operating point at **`@0.65`** (`84/180` hits, `44` FP, `65.6%` precision, `F1 = 0.545` vs.
-adaptive-crops-only `@0.70`: `68/180`, `55` FP, `F1 = 0.449`). Both `@0.25`, val-frozen `@0.65`, and apples-to-apples
-`@0.70` are reported below on the disjoint holdouts without any holdout tuning.
+Sweeping post-TC ball cutoffs strictly on `val` (`--conf 0.25 --crop-conf 0.05 --crop-track-crops 1
+--temporal-confidence`) maximizes ball center F1 at **`@0.75`** (`102/180` hits, `31` FP, `76.7%` precision,
+`F1 = 0.652`, vs. adaptive-crops-only peak `@0.70`: `90/180`, `61` FP, `F1 = 0.544`). This cutoff was frozen
+strictly on `val` before evaluating the disjoint holdouts below (with `@0.25` and `@0.70` reported alongside).
 
-### Disjoint holdouts (`primary3` = 540 balls, untouched `clip4` = 180 balls; `K=4`, 5 total passes)
+### Disjoint holdouts (`primary3` = 540 balls, untouched `clip4` = 180 balls; `K=4`, 5 total passes, `--conf 0.25`)
 
-| Run (`K=4`, full 4K + `--overview-roi`, `--crop-conf 0.05`) | Split | Ball Cutoff | Player AP50 / Ctr (`@0.25`) | Ball AP50 | Ball NWD50 (`76.8`) | Ball Ctr (`inROI`, `OOR`) | Ball FP | Prec | F1 |
+| Run (`K=4`, full 4K + `--overview-roi`, `--conf 0.25`, pre-TC crop floor `0.05`) | Split | Post-TC Ball Cutoff | Player Ctr `@0.25` | Ball AP50 | Ball NWD50 (`76.8`) | Ball Ctr (`inROI`, `OOR`) | Ball FP | Prec | F1 |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Adaptive crops only (`track=1`, no TC) | `primary3` | `@0.25` | 0.9158 / 5147/5400 | 0.3108 | 0.3530 | 258/540 (233, 25) | 801 | 0.244 | 0.323 |
-| Adaptive crops only (`track=1`, no TC) | `primary3` | `@0.70` | 0.9158 / 5147/5400 | 0.3108 | 0.3530 | 181/540 (163, 18) | 125 | 0.592 | 0.428 |
-| `+ --temporal-confidence` (`track=0`, post-merge only) | `primary3` | `@0.25` | 0.9158 / 5147/5400 | 0.3496 | 0.3957 | 232/540 (204, 28) | 476 | 0.328 | 0.372 |
-| `+ --temporal-confidence` (`track=0`, post-merge only) | `primary3` | `@0.65` | 0.9158 / 5147/5400 | 0.3496 | 0.3957 | 181/540 (160, 21) | 69 | 0.724 | 0.458 |
-| `+ --temporal-confidence` (`track=0`, post-merge only) | `primary3` | `@0.70` | 0.9158 / 5147/5400 | 0.3496 | 0.3957 | 175/540 (154, 21) | 51 | 0.774 | 0.457 |
-| `+ --temporal-confidence` (`track=1`, closed-loop) | `primary3` | `@0.25` | 0.9158 / 5147/5400 | **0.3940** | **0.4689** | **273/540 (236, 37)** | **495** | **0.355** | **0.417** |
-| `+ --temporal-confidence` (`track=1`, closed-loop) | `primary3` | `@0.65` | 0.9158 / 5147/5400 | **0.3940** | **0.4689** | **216/540 (184, 32)** | **80** | **0.730** | **0.517** |
-| `+ --temporal-confidence` (`track=1`, closed-loop) | `primary3` | `@0.70` | 0.9158 / 5147/5400 | **0.3940** | **0.4689** | 207/540 (177, 30) | **58** | **0.781** | 0.514 |
-| Adaptive crops only (`track=1`, no TC) | `clip4` | `@0.25` | 0.9412 / 1757/1800 | 0.3450 | 0.4059 | 89/180 (89, 0) | 319 | 0.218 | 0.303 |
-| Adaptive crops only (`track=1`, no TC) | `clip4` | `@0.70` | 0.9412 / 1757/1800 | 0.3450 | 0.4059 | 55/180 (55, 0) | 27 | 0.671 | 0.420 |
-| `+ --temporal-confidence` (`track=0`, post-merge only) | `clip4` | `@0.25` | 0.9412 / 1757/1800 | 0.3160 | 0.3739 | 74/180 (74, 0) | 178 | 0.294 | 0.343 |
-| `+ --temporal-confidence` (`track=0`, post-merge only) | `clip4` | `@0.65` | 0.9412 / 1757/1800 | 0.3160 | 0.3739 | 55/180 (55, 0) | 27 | 0.671 | 0.420 |
-| `+ --temporal-confidence` (`track=0`, post-merge only) | `clip4` | `@0.70` | 0.9412 / 1757/1800 | 0.3160 | 0.3739 | 54/180 (54, 0) | 17 | 0.761 | 0.430 |
-| `+ --temporal-confidence` (`track=1`, closed-loop) | `clip4` | `@0.25` | 0.9412 / 1757/1800 | **0.3612** | **0.4315** | 85/180 (85, 0) | **180** | **0.321** | **0.382** |
-| `+ --temporal-confidence` (`track=1`, closed-loop) | `clip4` | `@0.65` | 0.9412 / 1757/1800 | **0.3612** | **0.4315** | **67/180 (67, 0)** | **26** | **0.720** | **0.491** |
-| `+ --temporal-confidence` (`track=1`, closed-loop) | `clip4` | `@0.70` | 0.9412 / 1757/1800 | **0.3612** | **0.4315** | 65/180 (65, 0) | **15** | **0.812** | **0.500** |
+| Adaptive crops only (`--crop-track-crops 1`, no TC) | `primary3` | `@0.25` | 5147/5400 | 0.4712 | 0.5163 | 379/540 (353, 26) | 1282 | 0.228 | 0.344 |
+| Adaptive crops only (`--crop-track-crops 1`, no TC) | `primary3` | `@0.70` | 5147/5400 | 0.4712 | 0.5163 | 280/540 (261, 19) | 236 | 0.543 | 0.530 |
+| Adaptive crops only (`--crop-track-crops 1`, no TC) | `primary3` | `@0.75` | 5147/5400 | 0.4712 | 0.5163 | 243/540 (226, 17) | 134 | 0.645 | 0.530 |
+| `+ --temporal-confidence` (`--crop-track-crops 0`, no track crop) | `primary3` | `@0.25` | 5147/5400 | 0.5135 | 0.5709 | 344/540 (316, 28) | 784 | 0.305 | 0.412 |
+| `+ --temporal-confidence` (`--crop-track-crops 0`, no track crop) | `primary3` | `@0.70` | 5147/5400 | 0.5135 | 0.5709 | 275/540 (254, 21) | 107 | 0.720 | 0.597 |
+| `+ --temporal-confidence` (`--crop-track-crops 0`, no track crop) | `primary3` | `@0.75` | 5147/5400 | 0.5135 | 0.5709 | 256/540 (235, 21) | 73 | 0.778 | 0.589 |
+| `+ --temporal-confidence` (`--crop-track-crops 1`, closed-loop) | `primary3` | `@0.25` | 5147/5400 | **0.5934** | **0.6845** | **399/540 (361, 38)** | **794** | **0.334** | **0.460** |
+| `+ --temporal-confidence` (`--crop-track-crops 1`, closed-loop) | `primary3` | `@0.70` | 5147/5400 | **0.5934** | **0.6845** | **326/540 (294, 32)** | **101** | **0.763** | **0.674** |
+| `+ --temporal-confidence` (`--crop-track-crops 1`, closed-loop) | `primary3` | `@0.75` | 5147/5400 | **0.5934** | **0.6845** | **307/540 (276, 31)** | **75** | **0.804** | **0.666** |
+| Adaptive crops only (`--crop-track-crops 1`, no TC) | `clip4` | `@0.25` | 1757/1800 | 0.5114 | 0.5698 | 130/180 (130, 0) | 456 | 0.222 | 0.339 |
+| Adaptive crops only (`--crop-track-crops 1`, no TC) | `clip4` | `@0.70` | 1757/1800 | 0.5114 | 0.5698 | 81/180 (81, 0) | 39 | 0.675 | 0.540 |
+| Adaptive crops only (`--crop-track-crops 1`, no TC) | `clip4` | `@0.75` | 1757/1800 | 0.5114 | 0.5698 | 67/180 (67, 0) | 13 | 0.838 | 0.515 |
+| `+ --temporal-confidence` (`--crop-track-crops 0`, no track crop) | `clip4` | `@0.25` | 1757/1800 | 0.4100 | 0.4642 | 99/180 (99, 0) | 306 | 0.244 | 0.338 |
+| `+ --temporal-confidence` (`--crop-track-crops 0`, no track crop) | `clip4` | `@0.70` | 1757/1800 | 0.4100 | 0.4642 | 71/180 (71, 0) | 42 | 0.628 | 0.485 |
+| `+ --temporal-confidence` (`--crop-track-crops 0`, no track crop) | `clip4` | `@0.75` | 1757/1800 | 0.4100 | 0.4642 | 68/180 (68, 0) | 24 | 0.739 | 0.500 |
+| `+ --temporal-confidence` (`--crop-track-crops 1`, closed-loop) | `clip4` | `@0.25` | 1757/1800 | **0.5376** | **0.5986** | 124/180 (124, 0) | **295** | **0.296** | **0.414** |
+| `+ --temporal-confidence` (`--crop-track-crops 1`, closed-loop) | `clip4` | `@0.70` | 1757/1800 | **0.5376** | **0.5986** | **98/180 (98, 0)** | 39 | **0.715** | **0.618** |
+| `+ --temporal-confidence` (`--crop-track-crops 1`, closed-loop) | `clip4` | `@0.75` | 1757/1800 | **0.5376** | **0.5986** | **92/180 (92, 0)** | 30 | 0.754 | **0.609** |
 
-*Player Ctr (`@0.25`) reflects decoupled CLI execution (`--conf 0.25 --crop-conf <cutoff>`) where players remain
-unmodified at `--conf 0.25` while temporal confidence filters only `--crop-classes ball`.*
+Key takeaways from the production `--conf 0.25` holdout runs (`5` total passes, `propose_ms = 0.73–0.82 ms`,
+`merge_ms = 0.02–0.07 ms`, negligible host temporal filter overhead):
 
-Key takeaways from the apples-to-apples holdout runs (5 total passes, `propose_ms = 0.87–0.90 ms`, `merge_ms =
-0.07–0.08 ms`, negligible sub-0.1 ms host temporal filter overhead):
-
-- **Post-merge temporal filtering alone (`track=0`)** cuts false positives by `29–52%` across cutoffs and lifts
-  `primary3` Ball AP50 from `0.2985` to `0.3496` (`+0.0511`) and `clip4` from `0.2838` to `0.3160` (`+0.0322`).
-- **Closed-loop guidance (`track=1`, `active_predictions()` → causal `CropTrackHint`)** adds a second substantial
-  gain on top by extrapolating confirmed moving tracks across brief occlusions while keeping stationary distractors
-  out of the track-prior crop slot: `primary3` rises to **`0.3940` Ball AP50** (`+0.0832` over adaptive crops alone)
-  and **`0.4689` NWD50** (`+0.1159`), recovering **`37/42` (`88.1%`)** out-of-ROI balls at `@0.25` and delivering
-  **`216/540` hits at `80` FP (`73.0%` precision, `F1 = 0.517`)** at val-frozen `@0.65` (and **`67/180` hits at `26`
-  FP, `72.0%` precision, `F1 = 0.491`** on untouched `clip4`), with zero player AP50 change (`0.9158` / `0.9412`).
+- **Closed-loop guidance (`--crop-track-crops 1`, `active_predictions()` → causal `CropTrackHint`) + temporal
+  confidence** delivers large, consistent gains across every split: `primary3` rises from `0.4712` to **`0.5934`
+  Ball AP50** (`+0.1222`) and `0.5163` to **`0.6845` NWD50** (`+0.1682`), reaching **`399/540` (`73.9%` recall;
+  `38/42 = 90.5%` OOR)** at `@0.25` while cutting false positives by `38.1%` (`1,282 → 794`), and **`307/540` at
+  `75` FP (`80.4%` precision, `F1 = 0.666`)** at val-frozen `@0.75` (`+64` hits and `-44.0%` FP vs. adaptive crops
+  alone at `@0.75`, and `+46` hits / `-57.2%` FP at `@0.70`: `326/540`, `101` FP, `F1 = 0.674`).
+- **Untouched `clip4`** shows the same direction: Ball AP50 rises from `0.5114` to **`0.5376`** (`NWD50`
+  `0.5698 → 0.5986`), `@0.25` cuts false positives by `35.3%` (`456 → 295`, `F1` `0.339 → 0.414`), `@0.70` gains
+  `+17` hits (`81 → 98/180`) at identical `39` FP (`F1` `0.540 → 0.618`), and val-frozen `@0.75` gains `+25` hits
+  (`67 → 92/180`, `30` FP, `75.4%` precision, `F1 = 0.609`).
+- **Ablating track-prior crops (`--crop-track-crops 0`)** confirms that both components matter: post-merge
+  temporal confidence alone lifts `primary3` Ball AP50 (`0.4712 → 0.5135`) and `@0.75` F1 (`0.530 → 0.589`), while
+  closing the loop with confirmed moving `active_predictions()` adds another `+0.0799` AP50 on `primary3` and
+  `+0.1276` AP50 on `clip4` (where pure-motion crops miss low-contrast intervals without track continuity).
 - **Remaining gap:** At `K=4` (`5` total passes vs. the `55`-pass dual-pass tiled workaround — 11× fewer detector
-  passes), recall at high precision (`216/540` at `@0.65`, `273/540` at `@0.25`) still trails the exhaustive
-  workaround (`421/540`, `142/180` on `clip4`), so issue #1131 remains open.
+  passes), `@0.25` recall (`399/540`, `124/180`) approaches but still trails the exhaustive workaround (`421/540`,
+  `142/180`) while high-precision `@0.75` reaches `307/540` (`80.4%` prec) / `92/180` (`75.4%` prec), so issue
+  #1131 remains open.

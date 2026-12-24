@@ -238,7 +238,11 @@ fn detect_with_model<M: OmniModel>(
     if let Some(ref tcfg) = track_cfg {
         engine_nms.conf = engine_nms.conf.min(tcfg.low_thresh);
     }
-    if args.temporal_confidence {
+    // Only lower `engine_nms.conf` and raise `engine_nms.max_det` for standalone
+    // `--temporal-confidence`; when `--adaptive-crops` is active, overview detections stay gated at
+    // `--conf` (preventing sub-threshold overview boxes from suppressing strong crops during Step-3
+    // full-frame protection) while crop detections use the internal `0.05` floor in `AdaptiveCropState`.
+    if args.temporal_confidence && adaptive.is_none() {
         engine_nms.conf = engine_nms.conf.min(0.05);
         engine_nms.max_det = engine_nms.max_det.max(NmsConfig::default().max_det);
     }
@@ -315,20 +319,14 @@ fn detect_with_model<M: OmniModel>(
                 .map_err(|e| omni_error("omni detect", e))?
         };
 
+        let mut filtered_dets: Vec<_> =
+            step_out.detections.iter().filter(|d| d.score >= args.conf).cloned().collect();
+        filtered_dets.truncate(args.max_det);
         let mut filtered_ant: Vec<_> =
             step_out.anticipated_detections.iter().filter(|d| d.score >= args.conf).cloned().collect();
         filtered_ant.truncate(args.max_det);
 
-        let full_orig = if let Some(ref ad) = adaptive {
-            let proj =
-                project_detections_to_orig(&step_out.detections, target_size, overview_roi, item.orig_size);
-            ad.filter_overview_for_merge(proj, item.orig_size)
-        } else {
-            let mut filtered_dets: Vec<_> =
-                step_out.detections.iter().filter(|d| d.score >= args.conf).cloned().collect();
-            filtered_dets.truncate(args.max_det);
-            project_detections_to_orig(&filtered_dets, target_size, overview_roi, item.orig_size)
-        };
+        let full_orig = project_detections_to_orig(&filtered_dets, target_size, overview_roi, item.orig_size);
         let ant_orig = project_detections_to_orig(&filtered_ant, target_size, overview_roi, item.orig_size);
 
         let (boxes, crop_out) = if let Some(ref mut ad) = adaptive {

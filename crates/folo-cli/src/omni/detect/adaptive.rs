@@ -3,7 +3,7 @@
 //! `--crop-conf`, `--crop-track-crops`, `--overview-roi`).
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
 use folo_api::json;
@@ -451,22 +451,6 @@ impl AdaptiveCropState {
         self.prev_hints.clear();
     }
 
-    /// Retain overview detections eligible to enter adaptive crop merging: non-TC classes stay
-    /// gated at `--conf` so sub-threshold overview ghosts cannot trigger Step-3 full-frame
-    /// protection, while TC-eligible candidates pass through down to the internal floor (`0.05`).
-    pub(super) fn filter_overview_for_merge(
-        &self,
-        mut full_orig: Vec<Detection>,
-        orig_size: [u32; 2],
-    ) -> Vec<Detection> {
-        let final_conf = self.final_conf;
-        full_orig.retain(|d| {
-            d.score >= final_conf
-                || self.post_tc.as_ref().is_some_and(|tc| tc.is_eligible_detection(d, orig_size))
-        });
-        full_orig
-    }
-
     /// Evaluate the full source frame (independent of `--overview-roi`) for either a source
     /// resolution change or a hard scene cut, returning a transactional [`SourceCutCheck`].
     pub(super) fn evaluate_source_cut(
@@ -561,15 +545,53 @@ impl AdaptiveCropState {
         }
         .map_err(|e| omni_error("omni detect", e))?;
         if let Some(ref mut tc) = self.post_tc {
+            // Preserve exact overview-vs-crop provenance across `merge_full_and_crop_detections`
+            // and `tc.update` (which mutates only `score` and order, never `class` or `bbox`) so
+            // `--conf` continues to govern overview detections while `--crop-conf` governs crops.
+            let det_full_key = |d: &Detection| {
+                (
+                    d.class,
+                    d.bbox.x1.to_bits(),
+                    d.bbox.y1.to_bits(),
+                    d.bbox.x2.to_bits(),
+                    d.bbox.y2.to_bits(),
+                    d.score.to_bits(),
+                )
+            };
+            let det_geom_key = |d: &Detection| {
+                (d.class, d.bbox.x1.to_bits(), d.bbox.y1.to_bits(), d.bbox.x2.to_bits(), d.bbox.y2.to_bits())
+            };
+            let mut full_counts: HashMap<_, usize> = HashMap::with_capacity(full_frame_dets_orig.len());
+            for d in full_frame_dets_orig {
+                *full_counts.entry(det_full_key(d)).or_insert(0) += 1;
+            }
+            let mut surviving_overview: HashMap<_, usize> = HashMap::new();
+            for d in &out.detections {
+                if let Some(cnt) = full_counts.get_mut(&det_full_key(d))
+                    && *cnt > 0
+                {
+                    *cnt -= 1;
+                    *surviving_overview.entry(det_geom_key(d)).or_insert(0) += 1;
+                }
+            }
+
             tc.update(&mut out.detections, orig_size).map_err(|e| omni_error("omni detect", e))?;
             let final_conf = self.final_conf;
             let crop_final_conf = self.crop_final_conf;
             out.detections.retain(|d| {
-                let cutoff =
-                    if tc.is_eligible_detection(d, orig_size) { crop_final_conf } else { final_conf };
+                let is_overview = if let Some(cnt) = surviving_overview.get_mut(&det_geom_key(d))
+                    && *cnt > 0
+                {
+                    *cnt -= 1;
+                    true
+                } else {
+                    false
+                };
+                let cutoff = if is_overview { final_conf } else { crop_final_conf };
                 d.score >= cutoff
             });
             out.detections.truncate(self.final_max_det);
+            out.stats.merged_detections = out.detections.len();
         }
         self.total_crops += out.stats.crops_executed;
         Ok(out)

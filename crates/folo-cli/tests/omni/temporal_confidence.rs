@@ -140,5 +140,51 @@ fn omni_detect_temporal_confidence_stream_and_default_unchanged() {
             assert!((0.25..=1.0).contains(&sc), "combined box score {sc} must satisfy --conf 0.25");
         }
         assert!(f.get("adaptive_crops").is_some() && f.get("crop_stats").is_some());
+        assert_eq!(
+            f["crop_stats"]["merged_detections"].as_u64(),
+            Some(dets.len() as u64),
+            "crop_stats.merged_detections must match post-TC emitted detections count"
+        );
     }
+
+    // 5. Provenance check without `--crop-classes`: `--conf` governs overview detections while
+    //    `--crop-conf` governs crop detections (no leaking sub-`--conf` overview boxes when
+    //    `--conf 1.0 --crop-conf 0.0`, and no dropping overview boxes when `--conf 0.25 --crop-conf 1.0`).
+    let single_hi = hi_dir.join("0000.png");
+    let (c_hi_conf, l_hi_conf, e_hi_conf) = cmd_json(
+        &["omni", "detect", "--model", s(&model_path), "--image", s(&single_hi)],
+        "--conf 1.0 --crop-conf 0.0 --iou 0.7 --no-anticipate --adaptive-crops 1 --crop-size 32 --temporal-confidence --device cpu",
+    );
+    assert_eq!(c_hi_conf, 0, "{e_hi_conf}");
+    let f_hi_conf = l_hi_conf.iter().find(|v| v["event"] == "frame").unwrap();
+    let crop_rect = varr(&f_hi_conf["adaptive_crops"])[0]["rect"].as_array().unwrap();
+    let (cx1, cy1, cw, ch) = (
+        crop_rect[0].as_f64().unwrap(),
+        crop_rect[1].as_f64().unwrap(),
+        crop_rect[2].as_f64().unwrap(),
+        crop_rect[3].as_f64().unwrap(),
+    );
+    for d in varr(&f_hi_conf["detections"]) {
+        // Every surviving box with `--conf 1.0 --crop-conf 0.0` must come from inside the sole crop.
+        assert!(
+            d["x1"].as_f64().unwrap() >= cx1 - 1e-3
+                && d["y1"].as_f64().unwrap() >= cy1 - 1e-3
+                && d["x2"].as_f64().unwrap() <= cx1 + cw + 1e-3
+                && d["y2"].as_f64().unwrap() <= cy1 + ch + 1e-3,
+            "overview box leaked past --conf 1.0 outside sole crop [{cx1},{cy1},{cw},{ch}]: {d}"
+        );
+    }
+
+    let (c_hi_crop, l_hi_crop, e_hi_crop) = cmd_json(
+        &["omni", "detect", "--model", s(&model_path), "--image", s(&single_hi)],
+        "--conf 0.25 --crop-conf 1.0 --iou 0.7 --no-anticipate --adaptive-crops 1 --crop-size 32 --temporal-confidence --device cpu",
+    );
+    assert_eq!(c_hi_crop, 0, "{e_hi_crop}");
+    let f_hi_crop = l_hi_crop.iter().find(|v| v["event"] == "frame").unwrap();
+    let kept_overview = varr(&f_hi_crop["detections"]);
+    assert!(
+        !kept_overview.is_empty(),
+        "overview detections >= --conf 0.25 must not be dropped by --crop-conf 1.0"
+    );
+    assert_eq!(f_hi_crop["crop_stats"]["merged_detections"].as_u64(), Some(kept_overview.len() as u64));
 }
