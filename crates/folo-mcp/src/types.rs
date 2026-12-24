@@ -5,9 +5,10 @@
 use std::collections::BTreeMap;
 
 use folo_api::{
-    Arch, BBox, BestEpoch, Capabilities, DatasetFormat, DatasetIssue, Epoch, ExportFormat, GpuInfo, Head,
-    IssueCounts, IssueSeverity, LogLine, Loss, ModelMetrics, ModelPrecision, ModelSource, Run, RunStatus,
-    Split, Splits, Step, TrainConfig, TrainedWith, ValMetrics,
+    Arch, BBox, BestEpoch, Capabilities, DatasetFormat, DatasetIssue, EffectiveInference, Epoch,
+    ExportFormat, GpuInfo, Head, InferencePreset, InferenceTask, IssueCounts, IssueSeverity, LogLine, Loss,
+    ModelMetrics, ModelPrecision, ModelSource, Run, RunStatus, Split, Splits, Step, TrainConfig, TrainedWith,
+    ValMetrics,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -87,6 +88,74 @@ macro_rules! defaults {
     };
 }
 
+/// Post-NMS box fusion rule override for MCP `predict`, `predict_batch`, and `val`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum BoxFusionArg {
+    /// Disable box fusion.
+    None,
+    /// Confidence-weighted cluster voting.
+    Vote,
+    /// DFL-sharpness-weighted cluster fusion.
+    Dfl,
+    /// Soft-exponent box fusion.
+    Sebf,
+    /// Squared-weight box fusion.
+    W2,
+}
+
+impl From<BoxFusionArg> for folo_server::store::BoxFusion {
+    fn from(v: BoxFusionArg) -> Self {
+        match v {
+            BoxFusionArg::None => Self::None,
+            BoxFusionArg::Vote => Self::Vote,
+            BoxFusionArg::Dfl => Self::Dfl,
+            BoxFusionArg::Sebf => Self::Sebf,
+            BoxFusionArg::W2 => Self::W2,
+        }
+    }
+}
+
+/// Post-NMS score recalibration rule override for MCP `predict`, `predict_batch`, and `val`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum ScoreRuleArg {
+    /// Raw classifier score.
+    None,
+    /// Cluster consensus rescoring.
+    Consensus,
+    /// Expected localization confidence.
+    Elc,
+    /// DFL consensus rescoring.
+    DflConsensus,
+    /// DFL repulsion rescoring.
+    DflRepulse,
+    /// DFL calibrated geometric reliability.
+    DflCgr,
+    /// DFL CGR with DIoU weighting.
+    DflCgrDiou,
+    /// Analytical DFL-Loop rescoring.
+    DflLoop,
+    /// Frozen COCO-fitted DFL-Rank rescoring.
+    DflRank,
+}
+
+impl From<ScoreRuleArg> for folo_server::store::ScoreRule {
+    fn from(v: ScoreRuleArg) -> Self {
+        match v {
+            ScoreRuleArg::None => Self::None,
+            ScoreRuleArg::Consensus => Self::Consensus,
+            ScoreRuleArg::Elc => Self::Elc,
+            ScoreRuleArg::DflConsensus => Self::DflConsensus,
+            ScoreRuleArg::DflRepulse => Self::DflRepulse,
+            ScoreRuleArg::DflCgr => Self::DflCgr,
+            ScoreRuleArg::DflCgrDiou => Self::DflCgrDiou,
+            ScoreRuleArg::DflLoop => Self::DflLoop,
+            ScoreRuleArg::DflRank => Self::DflRank,
+        }
+    }
+}
+
 macro_rules! predict_args_struct {
     (
         $(#[$meta:meta])*
@@ -98,11 +167,27 @@ macro_rules! predict_args_struct {
         pub struct $name {
             #[doc = "Model id."] pub model_id: String,
             $(#[doc = $sdoc] $(#[$sm])* pub $sf: $st,)*
-            #[doc = "Confidence threshold (default 0.25; mutually exclusive with `thresholds_path`; fallback for classes omitted from `per_class_conf`)."]
+            #[doc = "Preset (`fast`, `balanced`, `accurate`); default `balanced` unless legacy postproc overrides are set."]
+            #[serde(default)] pub preset: Option<InferencePreset>,
+            #[doc = "Confidence threshold (default 0.25; exclusive with `thresholds_path`)."]
             #[serde(default)] #[schemars(range(min = 0.0, max = 1.0))] pub conf: Option<f32>,
-            #[doc = "NMS IoU threshold."]
-            #[serde(default = "folo_api::default_iou")] #[schemars(range(min = 0.0, max = 1.0))] pub iou: f32,
+            #[doc = "NMS IoU threshold override (`0..=1`)."]
+            #[serde(default)] #[schemars(range(min = 0.0, max = 1.0))] pub iou: Option<f32>,
             $(#[doc = $mdoc] $(#[$mm])* pub $mf: $mt,)*
+            #[doc = "Rectangular letterbox override (default true; false forces square)."]
+            #[serde(default)] pub rect: Option<bool>,
+            #[doc = "Box fusion override (`none`, `vote`, `dfl`, `sebf`, `w2`)."]
+            #[serde(default)] pub fusion: Option<BoxFusionArg>,
+            #[doc = "Fusion cluster IoU threshold (`0..=1`)."]
+            #[serde(default)] #[schemars(range(min = 0.0, max = 1.0))] pub fusion_iou: Option<f32>,
+            #[doc = "Score rescoring rule override."]
+            #[serde(default)] pub score: Option<ScoreRuleArg>,
+            #[doc = "NMS rule (`standard`, `diou`, `soft_linear`, `soft_gaussian`, `matrix_linear`, `matrix_gaussian`)."]
+            #[serde(default)] pub nms_kind: Option<String>,
+            #[doc = "v2 IoU-head fusion exponent (`[0, 1)`)."]
+            #[serde(default)] #[schemars(range(min = 0.0, max = 1.0))] pub iou_alpha: Option<f32>,
+            #[doc = "Single-pass RGB edge refinement override (exclusive with `tile`/`tta`)."]
+            #[serde(default)] pub refine_edges: Option<bool>,
             #[doc = "SAHI square tile size in pixels (`>= 1`). Mutually exclusive with `tta`."]
             #[serde(default)] #[schemars(range(min = 1))] pub tile: Option<u32>,
             #[doc = "Tile overlap ratio in `[0, 1)` (requires `tile`; default 0.2)."]
@@ -228,13 +313,36 @@ mcp_args! {
         dataset_id: String => "Dataset id.",
         #[serde(default = "default_val_split")] split: Split => "Split to evaluate.",
         #[serde(default)] imgsz: Option<u32> => "Square input size [default: the model's].",
-        #[serde(default = "folo_api::default_val_conf")] #[schemars(range(min = 0.0, max = 1.0))] conf: f32 => "Confidence threshold.",
-        #[serde(default = "folo_api::default_iou")] #[schemars(range(min = 0.0, max = 1.0))] iou: f32 => "NMS IoU threshold.",
+        #[serde(default)] preset: Option<InferencePreset> => "Inference preset (`fast`, `balanced`, `accurate`). Defaults to `balanced` when no legacy post-processing overrides are given.",
+        #[serde(default)] #[schemars(range(min = 0.0, max = 1.0))] conf: Option<f32> => "Confidence threshold override (default 0.001).",
+        #[serde(default)] #[schemars(range(min = 0.0, max = 1.0))] iou: Option<f32> => "NMS IoU threshold override (defaults from `preset`).",
+        #[serde(default)] rect: Option<bool> => "Rectangular letterbox override (default false square for val).",
+        #[serde(default)] fusion: Option<BoxFusionArg> => "Post-NMS box fusion override.",
+        #[serde(default)] #[schemars(range(min = 0.0, max = 1.0))] fusion_iou: Option<f32> => "Cluster IoU threshold override for box fusion.",
+        #[serde(default)] score: Option<ScoreRuleArg> => "Post-NMS score rule override.",
+        #[serde(default)] nms_kind: Option<String> => "NMS suppression rule override.",
+        #[serde(default)] #[schemars(range(min = 0.0, max = 1.0))] iou_alpha: Option<f32> => "FOLO v2 localization-quality fusion exponent override.",
+        #[serde(default)] refine_edges: Option<bool> => "Single-pass RGB edge refinement override.",
         #[serde(default)] diagnostics: bool => "Include per-image error diagnosis summary and worst failing images.",
         #[serde(default)] #[schemars(range(min = 1, max = 50))] worst: Option<usize> => "Return the worst N failing images (1..=50; implies `diagnostics: true`).",
         #[serde(default)] #[schemars(range(min = 0.0, max = 1.0))] diag_conf: Option<f32> => "Confidence threshold for error diagnosis (default 0.25; requires `diagnostics` or `worst`).",
         #[serde(default)] #[schemars(range(min = 0.0, max = 1.0))] diag_tp_iou: Option<f32> => "TP IoU threshold for error diagnosis (default 0.50; requires `diagnostics` or `worst`).",
         #[serde(default)] #[schemars(range(min = 0.0, max = 1.0))] diag_bg_iou: Option<f32> => "Background IoU threshold for error diagnosis (default 0.10; requires `diagnostics` or `worst`).",
+    }
+    /// `profile_model`.
+    ProfileModelArgs {
+        model_id: String => "Model id.",
+        #[serde(default)] budget_ms: Option<f64> => "Target per-image latency budget in ms (null recommends the checkpoint default).",
+        #[serde(default)] override_preset: Option<InferencePreset> => "Explicit preset override (`selected` honors this while reporting `recommended`).",
+        #[serde(default)] task: Option<InferenceTask> => "Task defaults to profile (`predict` or `val`; default `predict`).",
+        #[serde(default)] #[schemars(range(min = 32, max = 2048))] imgsz: Option<u32> => "Input size override (multiple of 32 in 32..=2048).",
+        #[serde(default)] rect: Option<bool> => "Rectangular letterbox override.",
+        #[serde(default)] #[schemars(range(min = 0.0, max = 1.0))] conf: Option<f32> => "Confidence threshold override.",
+        #[serde(default)] #[schemars(range(min = 1, max = 3000))] max_det: Option<u32> => "Maximum detections override (1..=3000).",
+        #[serde(default)] #[schemars(range(min = 0, max = 20))] warmup: Option<u32> => "Warmup passes per distinct preset (0..=20).",
+        #[serde(default)] #[schemars(range(min = 1, max = 100))] repeats: Option<u32> => "Timed repeats per preset (1..=100).",
+        #[serde(default)] dataset_id: Option<String> => "Optional dataset id for a real probe image (requires `image_id`).",
+        #[serde(default)] image_id: Option<String> => "Optional image id within `dataset_id` for a real probe image.",
     }
     /// `export`.
     ExportArgs {
@@ -261,7 +369,7 @@ predict_args_struct! {
         #[serde(default)] image_id: Option<String> => "A dataset image: its id (with `dataset_id`).",
     }
     after_iou {
-        #[serde(default = "folo_api::default_max_det")] #[schemars(range(min = 1, max = 300))] max_det: u32 => "Maximum detections.",
+        #[serde(default)] #[schemars(range(min = 1, max = 300))] max_det: Option<u32> => "Maximum detections (default 300).",
     }
 }
 
@@ -359,6 +467,7 @@ mcp_dto! {
         per_class_counts: BTreeMap<String, u64> => "Boxes per class name.",
         timing: BatchTiming => "Timing.",
         details_uri: String => "Resource with the per-image boxes.",
+        #[serde(skip_serializing_if = "Option::is_none")] effective: Option<EffectiveInference> => "Effective inference settings resolved for this batch.",
     }
     /// `compare_runs` result.
     CompareResult {

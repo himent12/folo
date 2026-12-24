@@ -5,4 +5,5 @@ mod common;
 
 mod datasets_models;
 mod http;
+mod presets;
 mod runs;

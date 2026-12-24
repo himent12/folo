@@ -3,7 +3,8 @@
 //! [`api`] is the `/api` router. Handlers parse the request, call [`Store`] (via [`blocking`] when touching disk or
 //! CPU), and turn the answer into JSON, SSE, or bytes; errors leave as [`Error`]. Files by area:
 //! - `system`: `/health`, `/system`, `/system/throughput`, `/system/benchmark` (plus [`system::Preparation`]);
-//! - `assets`: `/datasets*`, `/models*`, `/val`, `/predict*`, plus shared `serve_image`;
+//! - `assets`: `/datasets*`, `/models*`, plus shared `serve_image` and `serve_weights`;
+//! - `infer`: `/models/{id}/profile`, `/val`, `/predict*`;
 //! - `runs`: `/runs*` and `/runs/estimate` with live SSE;
 //! - `bench_label`: `/label/*` and `/bench/*` with live SSE;
 //! - `world`: `/world/*` (envs, datasets, runs + SSE, models, sessions);
@@ -91,6 +92,7 @@ macro_rules! handler {
 
 mod assets;
 mod bench_label;
+mod infer;
 mod rl;
 mod runs;
 pub(crate) mod system;
@@ -175,6 +177,7 @@ pub fn api() -> Router<AppState> {
         )
         .route("/cloud/instances/{id}", delete(handler!(json | s, id | s.terminate_instance(id))))
         .merge(assets::routes())
+        .merge(infer::routes())
         .merge(runs::routes())
         .merge(bench_label::routes())
         .nest("/world", world::routes())

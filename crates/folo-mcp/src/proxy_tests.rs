@@ -290,7 +290,39 @@ fn capability_gating_folo2_arch_spot_resume_simd_and_multipart() {
         conf: 0.001,
         iou: 0.7,
     };
-    assert_not_impl(older.val_with_diagnostics(vr, Some(ValDiagConfig::default())).unwrap_err());
+    assert_not_impl(older.val_with_diagnostics(vr.clone(), Some(ValDiagConfig::default())).unwrap_err());
+    assert_not_impl(
+        older
+            .val_with_spec(
+                vr.clone(),
+                None,
+                folo_server::store::InferenceSpec {
+                    preset: Some(folo_api::InferencePreset::Accurate),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err(),
+    );
+    assert_not_impl(
+        older
+            .val_with_spec(
+                vr,
+                None,
+                folo_server::store::InferenceSpec { max_det: Some(50), ..Default::default() },
+            )
+            .unwrap_err(),
+    );
+    assert_not_impl(older.profile_model("m1", folo_api::InferenceProfileRequest::default()).unwrap_err());
+    assert_err(
+        older
+            .profile_model(
+                "m1",
+                folo_api::InferenceProfileRequest { budget_ms: Some(-1.0), ..Default::default() },
+            )
+            .unwrap_err(),
+        StatusCode::BAD_REQUEST,
+        "invalid_body",
+    );
     assert_not_impl(
         older.export_model_with_axes("m1", onnx(Default::default()), DynamicAxes::BATCH).unwrap_err(),
     );
@@ -488,4 +520,91 @@ fn route_forwarding_query_encoding_and_segment_guards() {
     s.run_logs("r1", &LogsQuery { limit: 99999, after: Some(9) }).unwrap();
     s.cloud_offers("cc_1", true).unwrap();
     assert_eq!(srv.requests().len(), 10);
+}
+
+#[test]
+fn legacy_predict_and_val_forward_without_capability_probe() {
+    let pred_resp = json!({
+        "model_id": "m1",
+        "image": { "width": 64, "height": 64 },
+        "boxes": [],
+        "timing": { "preprocess_ms": 0.1, "inference_ms": 0.2, "postprocess_ms": 0.1, "total_ms": 0.4 },
+        "device": "cpu"
+    })
+    .to_string();
+    let val_resp = json!({
+        "model_id": "m1",
+        "dataset_id": "ds1",
+        "dataset_name": "ds1",
+        "split": "val",
+        "imgsz": 64,
+        "images": 1,
+        "val": { "map50": 0.0, "map50_95": 0.0, "precision": 0.0, "recall": 0.0, "per_class": [] },
+        "timing": { "total_s": 0.1, "per_image_ms": 100.0 }
+    })
+    .to_string();
+    let seen_bodies = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+    let seen_c = Arc::clone(&seen_bodies);
+    let srv = MockApi::raw(move |req, body, _| match req {
+        "POST /api/predict" => {
+            seen_c.lock().unwrap().push((req.into(), serde_json::from_str(body).unwrap()));
+            Reply::json("200 OK", pred_resp.clone())
+        }
+        "POST /api/val" => {
+            seen_c.lock().unwrap().push((req.into(), serde_json::from_str(body).unwrap()));
+            Reply::json("200 OK", val_resp.clone())
+        }
+        other => panic!("legacy proxy call unexpectedly hit {other}"),
+    });
+    let s = HttpStore::new(&srv.base, None);
+    let mk_input = || PredictInput {
+        model_id: "m1".into(),
+        source: PredictSource::Dataset { dataset_id: "ds1".into(), image_id: "0".into() },
+        conf: 0.25,
+        iou: 0.7,
+        max_det: 300,
+        options: Default::default(),
+        per_class_conf: None,
+        conf_inclusive: false,
+    };
+    let vr = ValRequest {
+        model_id: "m1".into(),
+        dataset_id: "ds1".into(),
+        split: Split::Val,
+        imgsz: None,
+        conf: 0.001,
+        iou: 0.7,
+    };
+
+    // Omitted preset + omitted iou: sparse body (no `iou` key) and NO `/api/health` or `/api/system` probe.
+    s.predict_with_spec(mk_input(), InferenceSpec::default()).unwrap();
+    // Explicit legacy `iou`: preserves `iou` and still performs NO capability probe.
+    s.predict_with_spec(mk_input(), InferenceSpec { iou: Some(1.0), ..Default::default() }).unwrap();
+    // Default `predict_with_postproc` delegates cleanly without probing.
+    s.predict_with_postproc(mk_input(), Default::default()).unwrap();
+    // Omitted preset + omitted iou on `/api/val`, and explicit `iou` on `/api/val`: no capability probe.
+    s.val_with_spec(vr.clone(), None, InferenceSpec::default()).unwrap();
+    s.val_with_spec(vr, None, InferenceSpec { iou: Some(0.7), ..Default::default() }).unwrap();
+
+    assert_eq!(
+        srv.requests(),
+        ["POST /api/predict", "POST /api/predict", "POST /api/predict", "POST /api/val", "POST /api/val"]
+    );
+    let bodies = seen_bodies.lock().unwrap();
+    assert!(bodies[0].1.get("iou").is_none());
+    assert_eq!(bodies[1].1["iou"], json!(1.0f32));
+    assert_eq!(bodies[2].1["iou"], json!(0.7f32));
+    assert!(bodies[3].1.get("iou").is_none());
+    assert_eq!(bodies[4].1["iou"], json!(0.7f32));
+
+    // Non-default `predict_with_postproc` still gates on `FEATURE_INFERENCE_PRESETS`.
+    let older = old_proxy();
+    assert_not_impl(
+        older
+            .predict_with_postproc(
+                mk_input(),
+                PredictPostproc { fusion: folo_server::store::BoxFusion::Sebf, ..Default::default() },
+            )
+            .unwrap_err(),
+    );
 }

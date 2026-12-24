@@ -126,7 +126,7 @@ bash tools/test-tmp.sh cargo test -p folo-cli   # as CI runs them: fails if a te
 | `tests/codes.rs` | Every error code the CLI, server and MCP sources construct is in `folo_api::codes` |
 | `tests/version.rs` | Every version in the repository matches the workspace version |
 | `tests/onnx.rs` | ONNX export parity against onnxruntime (see below) |
-| `tests/mcp/` | `folo mcp` over raw JSON-RPC: `main.rs` (the binary), `harness.rs` (client, schema checks, `ALL_TOOLS`), `protocol.rs`, `real_store.rs`, `bench.rs`, `proxy.rs`, `confine.rs` |
+| `tests/mcp/` | `folo mcp` over raw JSON-RPC: `main.rs` (the binary), `harness.rs` (client, schema checks, `ALL_TOOLS`), `protocol.rs`, `presets.rs` (CLI/HTTP/MCP preset and `profile_model` parity), `real_store.rs`, `bench.rs`, `proxy.rs`, `confine.rs` |
 
 - No test needs a GPU: `tests/engine.rs` passes `--device cpu` to the engine commands.
 - `tests/onnx.rs` needs a Python with `onnx`, `onnxruntime` and `numpy` (`FOLO_ONNX_PYTHON`, else the venv at

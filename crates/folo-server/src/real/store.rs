@@ -8,12 +8,12 @@ use axum::http::StatusCode;
 use folo_api::{
     BenchmarkReport, BenchmarkRequest, Capabilities, CliCommand, CloudConnection, CloudInstance,
     CloudOfferList, CloudProvider, ConnectCloud, CreateUpload, Dataset, DatasetFormat, ExportResult,
-    ExportSpec, GpuInfo, GpuPool, ImagePage, ImageSize, InferPrecision, Model, ModelEval, PredictResponse,
-    RegisterDataset, Run, RunEstimate, RunLogs, RunMetrics, RunSamples, SyntheticDataset, ThroughputTable,
-    TrainConfig, Upload, UploadCreated, UploadKind, Uploaded, ValReport, ValRequest,
+    ExportSpec, GpuInfo, GpuPool, ImagePage, ImageSize, InferPrecision, InferenceProfileReport,
+    InferenceProfileRequest, InferenceTask, Model, ModelEval, PredictResponse, RegisterDataset, Run,
+    RunEstimate, RunLogs, RunMetrics, RunSamples, SyntheticDataset, ThroughputTable, TrainConfig, Upload,
+    UploadCreated, UploadKind, Uploaded, ValReport, ValRequest,
 };
 use folo_core::Device;
-use folo_vision::PredictConfig;
 
 use crate::bench::Benches;
 use crate::cloud;
@@ -23,12 +23,13 @@ use crate::index::{data_error, decode_image, read_image_with, requested_path, wr
 use crate::label::Labeler;
 use crate::runs::{CheckpointSnapshot, run_model_id};
 use crate::store::{
-    AutoBatchOptions, CloudPreemptionStatus, DynamicAxes, ImageData, ImageQuery, IssueQuery, LogsQuery,
-    MAX_PREDICT_MATRIX_NMS_CANDIDATES, MetricsQuery, NmsKind, PredictInput, PredictPostproc, PredictSource,
-    QueueMove, RunOptions, RunSseSubscription, Store, Subscription, ValDiagConfig, ValDiagnostics,
-    ValExtended, Weights, WeightsFormat, check_export, check_export_axes, check_max_preempt_retries,
-    check_per_class_conf, check_predict_options, check_predict_postproc, check_predict_workload,
-    check_val_diag_config, weights_file_name,
+    AutoBatchOptions, CloudPreemptionStatus, DynamicAxes, ImageData, ImageQuery, InferenceSpec, IssueQuery,
+    LogsQuery, MAX_PREDICT_MATRIX_NMS_CANDIDATES, MetricsQuery, MultiViewMode, PredictInput, PredictPostproc,
+    PredictSource, QueueMove, RunOptions, RunSseSubscription, Store, Subscription, ValDiagConfig,
+    ValDiagnostics, ValExtended, Weights, WeightsFormat, check_export, check_export_axes,
+    check_inference_spec, check_max_preempt_retries, check_per_class_conf, check_predict_options,
+    check_predict_postproc, check_predict_workload, check_profile_request, check_profile_workload,
+    check_val_diag_config, check_val_inference_spec, weights_file_name,
 };
 use crate::throughput::{EstimateInput, InferKey, InferSample};
 use crate::uploads::Uploads;
@@ -525,7 +526,8 @@ impl Store for RealStore {
     }
 
     fn predict(&self, input: PredictInput) -> Result<PredictResponse> {
-        self.predict_with_postproc(input, PredictPostproc::default())
+        let spec = InferenceSpec::legacy_predict(&input, PredictPostproc::default());
+        self.predict_with_spec(input, spec)
     }
 
     fn predict_with_postproc(
@@ -533,8 +535,14 @@ impl Store for RealStore {
         input: PredictInput,
         postproc: PredictPostproc,
     ) -> Result<PredictResponse> {
-        check_predict_options(&input.options)?;
         check_predict_postproc(&postproc)?;
+        let spec = InferenceSpec::legacy_predict(&input, postproc);
+        self.predict_with_spec(input, spec)
+    }
+
+    fn predict_with_spec(&self, input: PredictInput, spec: InferenceSpec) -> Result<PredictResponse> {
+        check_predict_options(&input.options)?;
+        check_inference_spec(&spec, &input.options)?;
         if let Some(map) = &input.per_class_conf {
             check_per_class_conf(map, None)?;
         }
@@ -572,45 +580,58 @@ impl Store for RealStore {
         let decode_ms = t0.elapsed().as_secs_f64() * 1e3;
         check_predict_workload(&input.options, m.model.imgsz, Some((decoded.width, decoded.height)))?;
         let mut options = input.options;
-        if let Some(tile) = &mut options.tile {
-            tile.max_det = tile.max_det.min(input.max_det as usize);
-        }
-        if let Some(tta) = &mut options.tta {
-            tta.max_det = Some(tta.max_det.map_or(input.max_det as usize, |n| n.min(input.max_det as usize)));
-        }
+        let multi_view = if options.tile.is_some() {
+            MultiViewMode::Tile
+        } else if options.tta.is_some() {
+            MultiViewMode::Tta
+        } else {
+            MultiViewMode::SinglePass
+        };
         let loaded = self.predictors.get(&m.path, device, self.precision)?;
         let mut guard = loaded.lock().unwrap();
         let warm = guard.warm;
-        let p = &mut guard.predictor;
-        p.set_config(PredictConfig {
-            imgsz: p.imgsz(),
-            conf: input.conf,
-            iou: input.iou,
-            max_det: input.max_det as usize,
-            rect: true,
-            head: None,
-            fusion: postproc.fusion,
-            fusion_iou: postproc.fusion_iou,
-            score: postproc.score,
-            nms_kind: postproc.nms_kind,
-            iou_alpha: postproc.iou_alpha,
-            iou_rank_blend: 0.0,
-        })
+        let ov = spec.to_preset_overrides(None, multi_view);
+        let resolved = folo_vision::preset::resolve_inference(
+            &guard.predictor.detector().checkpoint_profile(),
+            spec.effective_preset(),
+            InferenceTask::Predict,
+            &ov,
+        )
         .map_err(engine_error)?;
+        if let Some(tile) = &mut options.tile {
+            tile.max_det = tile.max_det.min(resolved.max_det);
+        }
+        if let Some(tta) = &mut options.tta {
+            tta.max_det = Some(tta.max_det.map_or(resolved.max_det, |n| n.min(resolved.max_det)));
+        }
+        let final_max_det = if let Some(tile) = &options.tile {
+            tile.max_det
+        } else if let Some(tta) = &options.tta {
+            tta.max_det.unwrap_or(resolved.max_det)
+        } else {
+            resolved.max_det
+        };
+        let p = &mut guard.predictor;
+        p.apply_resolved(&resolved).map_err(engine_error)?;
         p.set_per_class_conf(input.per_class_conf).map_err(engine_error)?;
         p.set_conf_inclusive(input.conf_inclusive);
-        let is_matrix = matches!(postproc.nms_kind, NmsKind::MatrixLinear | NmsKind::MatrixGaussian { .. });
+        let is_matrix = resolved.nms_kind.is_matrix();
         p.set_max_nms(is_matrix.then_some(MAX_PREDICT_MATRIX_NMS_CANDIDATES));
         check_predict_workload(&options, p.imgsz(), Some((decoded.width, decoded.height)))?;
-        let mut pred = p.predict_with_options(&decoded, &options).map_err(engine_error)?;
+        let mut pred = if options.tile.is_some() || options.tta.is_some() {
+            p.predict_with_options(&decoded, &options).map_err(engine_error)?
+        } else {
+            p.predict(&decoded).map_err(engine_error)?
+        };
         guard.warm = true;
-        pred.detections.truncate(input.max_det as usize);
+        pred.detections.truncate(final_max_det);
         let p = &guard.predictor;
         let mut timing = pred.timing.to_api();
         timing.preprocess_ms += decode_ms;
         timing.total_ms += decode_ms;
         if options.tile.is_none()
             && options.tta.is_none()
+            && !resolved.refine_edges
             && warm
             && idle
             && !self.runs.busy()
@@ -632,6 +653,8 @@ impl Store for RealStore {
                 inference_ms: timing.inference_ms,
             });
         }
+        let mut effective = resolved.to_api();
+        effective.max_det = final_max_det as u32;
         Ok(PredictResponse {
             model_id: m.model.id.clone(),
             image: ImageSize { width: pred.width, height: pred.height },
@@ -639,7 +662,33 @@ impl Store for RealStore {
             timing,
             device: p.device().to_string(),
             cold: !warm,
+            effective: Some(Box::new(effective)),
         })
+    }
+
+    fn profile_model(&self, id: &str, req: InferenceProfileRequest) -> Result<InferenceProfileReport> {
+        check_profile_request(&req)?;
+        let _gpu = self.idle.using();
+        let m = self.model(id)?;
+        let device = engine::resolve(&self.device)?;
+        check_profile_workload(m.model.imgsz, !device.is_cpu(), &req)?;
+        let probe_path = match (&req.dataset_id, &req.image_id) {
+            (Some(ds), Some(im)) => Some(self.entry(ds)?.current()?.image_path(im)?),
+            _ => None,
+        };
+        _gpu.on(device);
+        let _gate = self.runs.probe_gate()?;
+        let probe = probe_path.as_deref().map(decode_image).transpose()?;
+        let loaded = self.predictors.get(&m.path, device, self.precision)?;
+        let mut guard = loaded.lock().unwrap();
+        let report = crate::models::profile_predictor_for_api(
+            &mut guard.predictor,
+            &m.model.id,
+            probe.as_ref(),
+            &req,
+        )?;
+        guard.warm = true;
+        Ok(report)
     }
 
     fn val(&self, req: ValRequest) -> Result<ValReport> {
@@ -654,7 +703,22 @@ impl Store for RealStore {
     }
 
     fn val_extended(&self, req: ValRequest, diag: Option<ValDiagConfig>) -> Result<ValExtended> {
-        crate::models::check_val_params(req.imgsz, req.conf, req.iou)?;
+        let spec = InferenceSpec::legacy_val(&req);
+        self.val_with_spec(req, diag, spec)
+    }
+
+    fn val_with_spec(
+        &self,
+        req: ValRequest,
+        diag: Option<ValDiagConfig>,
+        spec: InferenceSpec,
+    ) -> Result<ValExtended> {
+        crate::models::check_val_params(
+            req.imgsz,
+            spec.conf.unwrap_or(req.conf),
+            spec.iou.unwrap_or(req.iou),
+        )?;
+        check_val_inference_spec(&spec)?;
         if let Some(d) = &diag {
             check_val_diag_config(d)?;
         }
@@ -665,7 +729,7 @@ impl Store for RealStore {
         let device = engine::resolve(&self.device)?;
         _gpu.on(device);
         let (ds, p) = (self.dataset_ref(&e), self.precision);
-        crate::models::val_extended(&m, &ds, req.split, req.imgsz, req.conf, req.iou, device, p, diag)
+        crate::models::val_with_spec(&m, &ds, req.split, req.imgsz, spec, device, p, diag)
     }
 
     fn labeler(&self) -> Result<&Labeler> {

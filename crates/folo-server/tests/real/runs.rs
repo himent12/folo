@@ -296,10 +296,14 @@ async fn train_evaluate_predict_and_reload() {
     assert_eq!(app.get::<ModelEval>(&eval_uri).await, eval);
     assert!(home.join("cache/eval").join(format!("{model_id}.json")).is_file());
 
-    let v: ValReport = app.post("/api/val", json!({ "model_id": model_id, "dataset_id": ds.id })).await;
+    let v: ValReport =
+        app.post("/api/val", json!({ "model_id": model_id, "dataset_id": ds.id, "preset": "fast" })).await;
     assert_eq!((v.split, v.images, v.imgsz), (Split::Val, 1, 64));
     assert_eq!((v.dataset_id.as_str(), v.dataset_name.as_deref()), (ds.id.as_str(), Some("tiny")));
     assert_eq!((v.val.per_class, v.val.best_f1_conf), (eval.per_class.clone(), eval.best_f1_conf));
+    assert_eq!(v.effective.as_ref().and_then(|e| e.preset), Some(InferencePreset::Fast));
+    let v_def: ValReport = app.post("/api/val", json!({ "model_id": model_id, "dataset_id": ds.id })).await;
+    assert_eq!(v_def.effective.as_ref().and_then(|e| e.preset), Some(InferencePreset::Balanced));
     assert!(eval.best_f1_conf.is_some_and(|c| (0.0..=1.0).contains(&c)));
     assert!(v.timing.total_s > 0.0 && v.timing.per_image_ms > 0.0);
     let tr: ValReport = app

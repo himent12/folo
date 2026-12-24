@@ -100,7 +100,7 @@ api_structs! {
     EffectiveInference {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub preset: Option<InferencePreset> =>
-            "Requested preset (`fast`, `balanced`, or `accurate`), or `null` when running raw legacy / explicit-only settings.",
+            "Requested preset (`fast`, `balanced`, or `accurate`), omitted when running raw legacy / explicit-only settings.",
         #[serde(default)]
         pub task: InferenceTask => "Task whose baseline defaults (`conf`, `rect`, `multi_label`) applied (`predict` or `val`).",
         pub imgsz: u32 => "Effective letterbox input size in pixels.",
@@ -154,6 +154,8 @@ api_structs! {
         pub budget_ms: Option<f64> => "Target per-image latency budget in milliseconds (`null` measures all presets and recommends the checkpoint default).",
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub override_preset: Option<InferencePreset> => "Optional explicit preset override (`selected` honors this while still reporting `recommended`).",
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub task: Option<InferenceTask> => "Optional task defaults to profile (`predict` or `val`; `null` profiles `predict`).",
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub imgsz: Option<u32> => "Optional input size override (multiple of 32 in `32..=8192`; `null` uses the model's training size).",
         #[serde(default, skip_serializing_if = "Option::is_none")]

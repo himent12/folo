@@ -192,6 +192,25 @@ fn inference_preset_and_profile_wire_compatibility() {
         (rep.model_id, rep.task, rep.overridden, rep.meets_budget),
         (None, InferenceTask::Predict, false, None)
     );
+
+    // Legacy PredictResponse and ValReport without `effective` deserialize cleanly and omit `effective` when None.
+    let old_pred: PredictResponse = serde_json::from_value(json!({
+        "model_id": "m_1", "image": { "width": 640, "height": 480 }, "boxes": [],
+        "timing": { "preprocess_ms": 0.5, "inference_ms": 2.0, "postprocess_ms": 0.2, "total_ms": 2.7 },
+        "device": "cpu"
+    }))
+    .unwrap();
+    assert!(old_pred.effective.is_none());
+    assert!(serde_json::to_value(&old_pred).unwrap().get("effective").is_none());
+
+    let old_val: ValReport = serde_json::from_value(json!({
+        "model_id": "m_1", "dataset_id": "ds_1", "split": "val", "imgsz": 640, "images": 10,
+        "val": { "map50": 0.5, "map50_95": 0.3, "precision": 0.6, "recall": 0.5, "per_class": [] },
+        "timing": { "total_s": 1.0, "per_image_ms": 100.0 }
+    }))
+    .unwrap();
+    assert!(old_val.effective.is_none());
+    assert!(serde_json::to_value(&old_val).unwrap().get("effective").is_none());
 }
 
 #[cfg(feature = "schema")]

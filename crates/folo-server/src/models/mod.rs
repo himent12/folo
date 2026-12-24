@@ -1,11 +1,12 @@
 //! Real-store models: `.folo` header metadata, bounded LRU caches, `<data dir>/models` scanning, published
-//! weights, `/eval` + `POST /api/val`, derived `/weights`, and `/export`.
+//! weights, `/eval` + `POST /api/val`, preset profiling (`/profile`), derived `/weights`, and `/export`.
 //!
-//! Files: `mod.rs`, `meta.rs`, `weights.rs`, `eval.rs`, `export.rs`, `tests.rs`.
+//! Files: `mod.rs`, `meta.rs`, `weights.rs`, `eval.rs`, `profile.rs`, `export.rs`, `tests.rs`.
 
 mod eval;
 mod export;
 mod meta;
+mod profile;
 mod weights;
 
 #[cfg(test)]
@@ -22,10 +23,11 @@ use folo_api::ModelSource;
 use crate::engine::FileKey;
 use crate::error::{Error, Result};
 
-pub use eval::{EVAL_BATCH, check_val_params, val_extended};
+pub use eval::{EVAL_BATCH, check_val_params, val_with_spec};
 pub use export::onnx_export;
 pub use meta::{FileMeta, ModelRef, file_model_id, model_of};
 pub(crate) use meta::{gflops_640, read_meta};
+pub use profile::{checkpoint_profile_for_model, profile_predictor_for_api};
 
 use eval::EvalCache;
 use weights::DerivedLocks;

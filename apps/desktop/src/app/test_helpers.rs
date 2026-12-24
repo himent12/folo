@@ -131,7 +131,7 @@ fwd_fns! {
     fn mk_pred(model_id: &str, width: u32, height: u32, boxes: Vec<ScoredBox>) -> PredictResponse => PredictResponse {
         model_id: model_id.into(), image: ImageSize { width, height }, boxes,
         timing: Timing { preprocess_ms: 1.0, inference_ms: 5.0, postprocess_ms: 0.5, total_ms: 6.5 },
-        device: "cpu".into(), cold: false,
+        device: "cpu".into(), cold: false, effective: None,
     };
     fn mk_batch_res(
         model_id: &str, width: u32, height: u32, iou: f32, floor: f32, per_class_conf: BTreeMap<u32, f32>,

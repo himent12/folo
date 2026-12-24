@@ -38,6 +38,8 @@ fn features(st: &AppState) -> Vec<String> {
         crate::store::FEATURE_FOLO2_ARCH,
         crate::store::FEATURE_THRESHOLD_CALIBRATION,
         crate::store::FEATURE_TRAIN_SCHEDULE_OVERRIDES,
+        folo_api::FEATURE_INFERENCE_PRESETS,
+        folo_api::FEATURE_INFERENCE_PROFILE,
     ];
     let (labeling, benches, rl) =
         (st.store.labeler().is_ok(), st.store.benches().is_ok(), st.store.rl().is_ok());

@@ -8,19 +8,21 @@ use std::time::{Duration, Instant};
 use folo_api::{
     CloudConnection, CloudConnectionList, CloudInstance, CloudInstanceList, CloudOfferList, CloudProvider,
     CloudProviderList, ConnectCloud, Dataset, DatasetList, ExportResult, ExportSpec,
-    FEATURE_EXPORT_ONNX_SWITCHES, FEATURE_WORLD_MODELS, GpuInfo, Health, ImagePage, IssuePage, Model,
-    ModelEval, ModelList, PredictRequest, PredictResponse, QueueAction, QueueRequest, RegisterDataset, Run,
-    RunEstimate, RunList, RunLogs, RunMetrics, RunSamples, SyntheticDataset, SystemInfo, SystemResponse,
-    ThroughputTable, TrainConfig, ValReport, ValRequest,
+    FEATURE_EXPORT_ONNX_SWITCHES, FEATURE_INFERENCE_PRESETS, FEATURE_INFERENCE_PROFILE, FEATURE_WORLD_MODELS,
+    GpuInfo, Health, ImagePage, InferenceProfileReport, InferenceProfileRequest, IssuePage, Model, ModelEval,
+    ModelList, PredictResponse, QueueAction, QueueRequest, RegisterDataset, Run, RunEstimate, RunList,
+    RunLogs, RunMetrics, RunSamples, SyntheticDataset, SystemInfo, SystemResponse, ThroughputTable,
+    TrainConfig, ValReport, ValRequest,
 };
 use folo_client::{Client, encode};
 use folo_server::store::{
     AutoBatchOptions, CloudPreemptionStatus, DynamicAxes, FEATURE_CLOUD_SPOT_RESUME,
     FEATURE_EXPORT_DYNAMIC_AXES, FEATURE_FOLO2_ARCH, FEATURE_PREDICT_OPTIONS, FEATURE_THRESHOLD_CALIBRATION,
-    FEATURE_TRAIN_AUTO_BATCH, FEATURE_VAL_DIAGNOSTICS, ImageData, ImageQuery, IssueQuery, LogsQuery,
-    MetricsQuery, PredictInput, PredictSource, QueueMove, RunOptions, Store, Subscription,
-    ThresholdCalibration, ValDiagConfig, ValDiagnostics, ValExtended, check_arch_override,
-    check_auto_batch_options, check_export_axes, check_max_preempt_retries, check_val_diag_config,
+    FEATURE_TRAIN_AUTO_BATCH, FEATURE_VAL_DIAGNOSTICS, ImageData, ImageQuery, InferenceSpec, IssueQuery,
+    LogsQuery, MetricsQuery, PredictInput, PredictPostproc, PredictSource, QueueMove, RunOptions, Store,
+    Subscription, ThresholdCalibration, ValDiagConfig, ValDiagnostics, ValExtended, check_arch_override,
+    check_auto_batch_options, check_export_axes, check_inference_spec, check_max_preempt_retries,
+    check_predict_postproc, check_profile_request, check_val_diag_config, check_val_inference_spec,
 };
 use http::{HeaderMap, StatusCode};
 use serde::Serialize;
@@ -90,6 +92,8 @@ feats! {
     F_PREDICT_OPTS = (FEATURE_PREDICT_OPTIONS, "SAHI tiling (`tile`) or TTA (`tta`)", "update folo serve, or run without `tile` / `tta`");
     F_THRESHOLDS = (FEATURE_THRESHOLD_CALIBRATION, "per-class threshold calibration (`per_class_conf` / `thresholds_path`)", "update folo serve, or run without `thresholds_path` / `per_class_conf`");
     F_VAL_DIAG = (FEATURE_VAL_DIAGNOSTICS, "validation error diagnostics (`diagnostics` / `worst`)", "update folo serve, or run `val` without `diagnostics` / `worst`");
+    F_INFERENCE_PRESETS = (FEATURE_INFERENCE_PRESETS, "inference presets and post-processing overrides (`preset`, `rect`, `refine_edges`, `fusion`, `score`, `nms_kind`, `iou_alpha`, or `val` `max_det`)", "update folo serve, or omit preset and post-processing override fields");
+    F_INFERENCE_PROFILE = (FEATURE_INFERENCE_PROFILE, "model preset profiling (`profile_model`)", "update folo serve to a build that advertises `inference_profile`");
 }
 
 #[derive(Default)]
@@ -666,11 +670,30 @@ impl Store for HttpStore {
     }
 
     fn predict(&self, input: PredictInput) -> Result<PredictResponse, Error> {
+        let spec = InferenceSpec::legacy_predict(&input, Default::default());
+        self.predict_with_spec(input, spec)
+    }
+
+    fn predict_with_postproc(
+        &self,
+        input: PredictInput,
+        postproc: PredictPostproc,
+    ) -> Result<PredictResponse, Error> {
+        check_predict_postproc(&postproc)?;
+        let spec = InferenceSpec::legacy_predict(&input, postproc);
+        self.predict_with_spec(input, spec)
+    }
+
+    fn predict_with_spec(&self, input: PredictInput, spec: InferenceSpec) -> Result<PredictResponse, Error> {
+        check_inference_spec(&spec, &input.options)?;
         if input.options.tile.is_some() || input.options.tta.is_some() {
             self.need(F_PREDICT_OPTS)?;
         }
         if input.per_class_conf.is_some() || input.conf_inclusive {
             self.need(F_THRESHOLDS)?;
+        }
+        if spec.needs_preset_feature() {
+            self.need(F_INFERENCE_PRESETS)?;
         }
         let mut extras: Vec<(&str, Value)> = Vec::new();
         if let Some(tile) = &input.options.tile {
@@ -685,35 +708,82 @@ impl Store for HttpStore {
         if input.conf_inclusive {
             extras.push(("conf_inclusive", json!(true)));
         }
+        if let Some(p) = spec.preset {
+            extras.push(("preset", json!(p.as_str())));
+        }
+        if let Some(r) = spec.rect {
+            extras.push(("rect", json!(r)));
+        }
+        if let Some(f) = spec.fusion {
+            extras.push(("fusion", json!(f.as_str())));
+        }
+        if let Some(fi) = spec.fusion_iou {
+            extras.push(("fusion_iou", json!(fi)));
+        }
+        if let Some(sc) = spec.score {
+            extras.push(("score", json!(sc.as_str())));
+        }
+        if let Some(nk) = spec.nms_kind {
+            extras.push(("nms_kind", to_json(&nk)?));
+        }
+        if let Some(ia) = spec.iou_alpha {
+            extras.push(("iou_alpha", json!(ia)));
+        }
+        if let Some(re) = spec.refine_edges {
+            extras.push(("refine_edges", json!(re)));
+        }
         match input.source {
             PredictSource::Dataset { dataset_id, image_id } => {
-                let mut body = to_json(&PredictRequest {
-                    model_id: input.model_id,
-                    dataset_id,
-                    image_id,
-                    conf: input.conf,
-                    iou: input.iou,
-                    max_det: input.max_det,
-                })?;
+                let mut m = serde_json::Map::new();
+                m.insert("model_id".into(), json!(input.model_id));
+                m.insert("dataset_id".into(), json!(dataset_id));
+                m.insert("image_id".into(), json!(image_id));
+                if let Some(c) = spec.conf {
+                    m.insert("conf".into(), json!(c));
+                }
+                if let Some(i) = spec.iou {
+                    m.insert("iou".into(), json!(i));
+                }
+                if let Some(md) = spec.max_det {
+                    m.insert("max_det".into(), json!(md));
+                }
+                let mut body = Value::Object(m);
                 for (k, v) in extras {
                     body[k] = v;
                 }
                 self.post("/predict", &body)
             }
             PredictSource::Upload(bytes) => {
-                let mut fields = vec![
-                    ("model_id", input.model_id),
-                    ("conf", input.conf.to_string()),
-                    ("iou", input.iou.to_string()),
-                    ("max_det", input.max_det.to_string()),
-                ];
+                let mut fields = vec![("model_id", input.model_id)];
+                if let Some(c) = spec.conf {
+                    fields.push(("conf", c.to_string()));
+                }
+                if let Some(i) = spec.iou {
+                    fields.push(("iou", i.to_string()));
+                }
+                if let Some(md) = spec.max_det {
+                    fields.push(("max_det", md.to_string()));
+                }
                 for (k, v) in extras {
-                    fields.push((k, serde_json::to_string(&v).map_err(|e| Error::internal(e.to_string()))?));
+                    let encoded = match v {
+                        Value::String(s) => s,
+                        Value::Bool(b) => b.to_string(),
+                        Value::Number(n) => n.to_string(),
+                        other => serde_json::to_string(&other).map_err(|e| Error::internal(e.to_string()))?,
+                    };
+                    fields.push((k, encoded));
                 }
                 let (ct, body) = multipart(&fields, &bytes)?;
                 self.client.send("/predict", &ct, &body).map_err(store_error)
             }
         }
+    }
+
+    fn profile_model(&self, id: &str, req: InferenceProfileRequest) -> Result<InferenceProfileReport, Error> {
+        check_profile_request(&req)?;
+        let path = seg("model", "/models", id, "/profile")?;
+        self.need(F_INFERENCE_PROFILE)?;
+        self.post(&path, &req)
     }
 
     fn val_with_diagnostics(
@@ -725,7 +795,61 @@ impl Store for HttpStore {
     }
 
     fn val_extended(&self, req: ValRequest, diag: Option<ValDiagConfig>) -> Result<ValExtended, Error> {
-        let mut body = to_json(&req)?;
+        let spec = InferenceSpec::legacy_val(&req);
+        self.val_with_spec(req, diag, spec)
+    }
+
+    fn val_with_spec(
+        &self,
+        req: ValRequest,
+        diag: Option<ValDiagConfig>,
+        spec: InferenceSpec,
+    ) -> Result<ValExtended, Error> {
+        check_val_inference_spec(&spec)?;
+        if spec.needs_val_preset_feature() {
+            self.need(F_INFERENCE_PRESETS)?;
+        }
+        let mut m = serde_json::Map::new();
+        m.insert("model_id".into(), json!(req.model_id));
+        m.insert("dataset_id".into(), json!(req.dataset_id));
+        m.insert("split".into(), to_json(&req.split)?);
+        if let Some(imgsz) = req.imgsz {
+            m.insert("imgsz".into(), json!(imgsz));
+        }
+        if let Some(p) = spec.preset {
+            m.insert("preset".into(), json!(p.as_str()));
+        }
+        if let Some(c) = spec.conf {
+            m.insert("conf".into(), json!(c));
+        }
+        if let Some(i) = spec.iou {
+            m.insert("iou".into(), json!(i));
+        }
+        if let Some(md) = spec.max_det {
+            m.insert("max_det".into(), json!(md));
+        }
+        if let Some(r) = spec.rect {
+            m.insert("rect".into(), json!(r));
+        }
+        if let Some(f) = spec.fusion {
+            m.insert("fusion".into(), json!(f.as_str()));
+        }
+        if let Some(fi) = spec.fusion_iou {
+            m.insert("fusion_iou".into(), json!(fi));
+        }
+        if let Some(sc) = spec.score {
+            m.insert("score".into(), json!(sc.as_str()));
+        }
+        if let Some(nk) = spec.nms_kind {
+            m.insert("nms_kind".into(), to_json(&nk)?);
+        }
+        if let Some(ia) = spec.iou_alpha {
+            m.insert("iou_alpha".into(), json!(ia));
+        }
+        if let Some(re) = spec.refine_edges {
+            m.insert("refine_edges".into(), json!(re));
+        }
+        let mut body = Value::Object(m);
         if let Some(cfg) = diag {
             check_val_diag_config(&cfg)?;
             self.need(F_VAL_DIAG)?;

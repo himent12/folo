@@ -78,15 +78,25 @@ fn load_fused_v2(file: &ModelFile) -> Result<FoloV2Model> {
     Ok(model)
 }
 
-pub(crate) fn export_folo_f16(file: &ModelFile, path: &Path) -> Result<()> {
-    if file.metadata().config.is_v2() {
+fn export_folo_f16_with(
+    file: &ModelFile,
+    path: &Path,
+    propagate: impl FnOnce(&ModelFile, &mut folo_nn::io::Metadata),
+) -> Result<()> {
+    let mut meta = file.metadata().clone();
+    propagate(file, &mut meta);
+    if meta.config.is_v2() {
         let model = load_fused_v2(file)?;
-        let mut meta = file.metadata().clone();
         meta.fused = true;
         folo_nn::io::export_tensors(path, &meta, model.state(), FloatDType::F16).map_err(nn_error)
     } else {
-        file.export(path, FloatDType::F16).map_err(nn_error)
+        let tensors = file.inference_tensors().map_err(nn_error)?;
+        folo_nn::io::export_tensors(path, &meta, tensors, FloatDType::F16).map_err(nn_error)
     }
+}
+
+pub(crate) fn export_folo_f16(file: &ModelFile, path: &Path) -> Result<()> {
+    export_folo_f16_with(file, path, folo_vision::preset::propagate_coco_fit)
 }
 
 /// Exports `file` (v1 or v2) to ONNX with `switches`.
@@ -113,5 +123,72 @@ pub fn onnx_export_with_axes(
         onnx::export_v2_with_axes(&model, &opts, axes).map_err(engine_error)
     } else {
         onnx::export_file_with_axes(file, &opts, axes).map_err(engine_error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use folo_nn::Module;
+    use folo_nn::io::Metadata;
+    use folo_test_support::TestDir;
+    use folo_vision::model::v2::FoloV2Config;
+    use folo_vision::model::{FoloModel, ModelConfig};
+    use folo_vision::preset::{COCO_CLASSES, COCO_FIT_META_KEY, metadata_coco_fit};
+
+    use super::*;
+
+    fn save_unfused_keyless(path: &Path, v2: bool) {
+        let classes: Vec<String> = COCO_CLASSES.iter().map(|s| (*s).to_string()).collect();
+        let mut rng = folo_core::rng::Rng::seed(13);
+        if v2 {
+            let mut m = FoloV2Model::with_rng(FoloV2Config::new("n", 80).unwrap(), &mut rng).unwrap();
+            m.set_classes(classes).unwrap();
+            m.set_imgsz(64);
+            m.eval();
+            m.save(path).unwrap();
+        } else {
+            let mut m = FoloModel::with_rng(ModelConfig::new("n", 80).unwrap(), &mut rng).unwrap();
+            m.set_classes(classes).unwrap();
+            m.set_imgsz(64);
+            m.eval();
+            m.save(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn export_folo_f16_propagates_coco_fit_for_keyless_v1_and_v2_without_marking_custom_80_class() {
+        let dir = TestDir::new("server-export-f16-coco-fit");
+        let stamp_true = |_file: &ModelFile, meta: &mut Metadata| {
+            meta.extra.insert(COCO_FIT_META_KEY.into(), "true".into());
+        };
+        for (tag, v2) in [("v1", false), ("v2", true)] {
+            let src = dir.join(format!("{tag}-src.folo"));
+            save_unfused_keyless(&src, v2);
+            let file = ModelFile::open(&src).unwrap();
+            assert_eq!(metadata_coco_fit(file.metadata()), None);
+
+            // Keyless published release seam: stamped `folo.coco_fit = "true"` survives fused F16 export.
+            let stamped = dir.join(format!("{tag}-stamped-f16.folo"));
+            export_folo_f16_with(&file, &stamped, stamp_true).unwrap();
+            let reopened_stamped = ModelFile::open(&stamped).unwrap();
+            assert_eq!(reopened_stamped.metadata().dtype, FloatDType::F16, "{tag} stamped dtype");
+            assert!(reopened_stamped.metadata().fused, "{tag} stamped fused");
+            assert_eq!(metadata_coco_fit(reopened_stamped.metadata()), Some(true), "{tag} stamped coco_fit");
+
+            // Unmarked 80-class custom checkpoint: real `export_folo_f16` must NEVER grant `folo.coco_fit`.
+            let unmarked = dir.join(format!("{tag}-unmarked-f16.folo"));
+            export_folo_f16(&file, &unmarked).unwrap();
+            let reopened_unmarked = ModelFile::open(&unmarked).unwrap();
+            assert_eq!(reopened_unmarked.metadata().dtype, FloatDType::F16, "{tag} unmarked dtype");
+            assert!(reopened_unmarked.metadata().fused, "{tag} unmarked fused");
+            assert_eq!(metadata_coco_fit(reopened_unmarked.metadata()), None, "{tag} unmarked coco_fit");
+        }
+        // Atomic writes leave no `.tmp` files behind.
+        let temps: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(temps.is_empty(), "leftover temp files: {temps:?}");
     }
 }
