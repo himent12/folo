@@ -582,21 +582,26 @@ fn motion_gated_predictions_oscillating_target_retirement_guard_and_damping() {
         );
     }
 
-    // 2. Oscillating small target moving 40 px every frame (> ~23 px stationary radius on 4K)
-    //    across a repeated x=1040 coordinate must NOT be penalized or retired as stationary.
-    let mut osc_f = TemporalConfidenceFilter::new(TemporalConfidenceConfig::recommended()).unwrap();
-    let xs = [1000.0f32, 1040.0, 1080.0, 1040.0, 1000.0, 1040.0, 1080.0, 1040.0];
-    let mut last_score = 0.0f32;
-    for (t, &x) in xs.iter().enumerate() {
-        let mut dets = vec![det_center(x, 800.0, 20.0, 20.0, 1, 0.60)];
-        let stats = osc_f.update(&mut dets, wh4k).unwrap();
-        last_score = dets[0].score;
-        if t >= 1 {
-            assert_eq!(stats.stationary_penalized, 0, "frame {t}: moving revisit must not be penalized");
-            assert_eq!(osc_f.active_predictions().len(), 1, "frame {t}: moving track must stay alive");
+    // 2. Oscillating & zigzagging small targets moving > ~23 px every frame on 4K across nearby
+    //    or repeated x coordinates must NOT populate stationary history, get penalized, or retire.
+    let seqs: [&[f32]; 2] = [
+        &[1000.0, 1040.0, 1080.0, 1040.0, 1000.0, 1040.0, 1080.0, 1040.0],
+        &[1000.0, 1040.0, 1080.0, 1040.0, 1100.0, 1060.0],
+    ];
+    for xs in seqs {
+        let mut osc_f = TemporalConfidenceFilter::new(TemporalConfidenceConfig::recommended()).unwrap();
+        let mut last_score = 0.0f32;
+        for (t, &x) in xs.iter().enumerate() {
+            let mut dets = vec![det_center(x, 800.0, 20.0, 20.0, 1, 0.60)];
+            let stats = osc_f.update(&mut dets, wh4k).unwrap();
+            last_score = dets[0].score;
+            if t >= 1 {
+                assert_eq!(stats.stationary_penalized, 0, "frame {t}: moving revisit must not be penalized");
+                assert_eq!(osc_f.active_predictions().len(), 1, "frame {t}: moving track must stay alive");
+            }
         }
+        assert!(last_score >= 0.60, "moving target score dropped unexpectedly: {last_score}");
     }
-    assert!(last_score >= 0.60, "oscillating moving target score dropped unexpectedly: {last_score}");
 
     // 3. Stationary distractor at `repeats == grace + 1` (frame 3) within kinematic gate (~230 px)
     //    of an occluded confirmed moving track must NOT match and retire the moving track.

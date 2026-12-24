@@ -739,6 +739,7 @@ impl TemporalConfidenceFilter {
         let grace = self.cfg.stationary_grace;
 
         let mut stationary_penalized = 0usize;
+        let mut matched_moving = vec![false; n_dets];
         let mut next_tracks: Vec<TrackState> = Vec::with_capacity(n_tracks + n_dets);
 
         for (ti, mut trk) in self.tracks.drain(..).enumerate() {
@@ -750,6 +751,9 @@ impl TemporalConfidenceFilter {
                 let excess = if moving_revisit { 0 } else { repeats[di].saturating_sub(grace) };
                 let stat_pen = (stat_pen_step * (excess as f64)).min(stat_pen_cap);
                 let is_stationary = excess > 0;
+                if moved_step && !is_stationary {
+                    matched_moving[di] = true;
+                }
                 if stat_pen > 0.0 {
                     stationary_penalized += 1;
                 }
@@ -876,7 +880,9 @@ impl TemporalConfidenceFilter {
                 self.history.pop_front();
             }
             for di in 0..n_dets {
-                if stationary_eligible[di] && raw_scores[di] >= record_conf {
+                // Skip detections that just stepped past `stat_radius` along a live track so a
+                // zigzagging moving object cannot populate stationary history around its own path.
+                if stationary_eligible[di] && !matched_moving[di] && raw_scores[di] >= record_conf {
                     let c = centers[di];
                     snap.push((detections[di].class, c[0], c[1]));
                 }
