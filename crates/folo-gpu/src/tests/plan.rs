@@ -786,3 +786,56 @@ fn plan_n_way_dynamic_binds_eager_head_start_and_vram_scaled_limits() {
     );
     drop(eager);
 }
+
+#[test]
+fn forward_plans_owner_cap_bounds_multiscale_memory_with_lru_eviction() {
+    let Some((ctx, d)) = register_private_dev(19) else { return };
+    let _g = no_grad();
+    ctx.release_memory().unwrap();
+
+    let plans = ForwardPlans::new();
+    assert_eq!(plans.max_plans(), None);
+    plans.set_max_plans(Some(4));
+    assert_eq!(plans.max_plans(), Some(4));
+
+    let shapes: Vec<Tensor> =
+        (0..10).map(|i| on_dev(Tensor::full([1, 4, 16 + i * 4, 16 + i * 4], 1.0f32), d)).collect();
+    let call = |x: &Tensor| -> Result<Vec<Tensor>> { Ok(vec![x.mul_scalar(2.0)?.add_scalar(1.0)?]) };
+
+    let mut peak_bytes = 0u64;
+    for x in &shapes {
+        // Two sightings record the plan; third replays it.
+        for _ in 0..3 {
+            let out = plans.run(&[500], x, &|_| {}, call).unwrap();
+            assert_eq!(out[0].to_vec::<f32>().unwrap()[0], 3.0);
+        }
+        let (count, bytes) = ctx.plan_stats();
+        assert!(count <= 4, "per-owner cap must keep cached plans <= 4, got {count}");
+        peak_bytes = peak_bytes.max(bytes);
+    }
+    assert_eq!(ctx.plan_stats().0, 4);
+
+    // The 4 most recently used shapes (`shapes[6..10]`) must still replay immediately.
+    let r0 = plans.replays();
+    for x in &shapes[6..10] {
+        let out = plans.run(&[500], x, &|_| {}, call).unwrap();
+        assert_eq!(out[0].to_vec::<f32>().unwrap()[0], 3.0);
+    }
+    assert_eq!(plans.replays() - r0, 4, "the 4 hot shapes must remain cached");
+
+    // Lowering the cap immediately evicts LRU plans and reduces pinned bytes.
+    let bytes_at_4 = ctx.plan_stats().1;
+    plans.set_max_plans(Some(2));
+    assert_eq!(ctx.plan_stats().0, 2);
+    assert!(ctx.plan_stats().1 < bytes_at_4 && peak_bytes > 0);
+
+    // Cap 0 disables caching and drops all remaining owner plans.
+    plans.set_max_plans(Some(0));
+    assert_eq!(ctx.plan_stats().0, 0);
+    let r1 = plans.replays();
+    for _ in 0..3 {
+        let out = plans.run(&[500], &shapes[9], &|_| {}, call).unwrap();
+        assert_eq!(out[0].to_vec::<f32>().unwrap()[0], 3.0);
+    }
+    assert_eq!((ctx.plan_stats().0, plans.replays()), (0, r1));
+}

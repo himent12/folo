@@ -867,7 +867,8 @@ Implementation: `folo_vision::loss` (`detection_loss`, `LossConfig` with these w
 | `warmup_bias_lr` | 0.1 | 0.1 under `auto` rule 4; 0.0 when an older `auto` rule chooses |
 | `cos_lr` | false | legacy cosine switch (honoured when `lr_schedule = linear`; superseded by `lr_schedule`) |
 | `lr_schedule` | `linear` | learning-rate schedule (§8.4): `linear`, `cosine`, `wsd` (Warmup–Stable–Decay with `wsd_decay_fraction` default `0.2` and `wsd_tail = cosine\|linear\|sqrt`), `one_cycle` (forces `warmup_iters = 0`), or `cosine_restarts` (`restarts_cycles` default `2`) |
-| `multi_scale` | 0.0 | per-batch multi-scale training fraction in `0.0..=0.5` (samples square multiples of 32 in `[imgsz·(1−f), imgsz·(1+f)]`, docs/DATA.md) |
+| `multi_scale` | 0.0 | multi-scale training fraction in `0.0..=0.5` (samples square multiples of 32 in `[imgsz·(1−f), imgsz·(1+f)]`, docs/DATA.md) |
+| `multi_scale_interval` | 1 | consecutive batches to hold each sampled multi-scale resolution (`>= 1`; e.g. `16` amortises shape switches and teacher plans) |
 | `close_mosaic` | 10 | epochs at the end with mosaic off, at most half of the run (§8.6) |
 | `ema` | true | `false`: no EMA (§8.5) |
 | `ema_mode` | `legacy` | EMA decay schedule (§8.5): `legacy` exponential ramp (default) or opt-in `power` (`PC-PEMA`, Prior-Shifted LR-Phase-Coupled Power-Law EMA); missing in older configs reads as `legacy` |

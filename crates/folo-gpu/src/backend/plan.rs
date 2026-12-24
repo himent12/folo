@@ -1,7 +1,7 @@
 //! [`ForwardPlans`]: records a pure GPU forward call on its second sighting per key and replays it directly.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use folo_core::{Device, Result, Tensor, autocast_dtype, is_grad_enabled};
 
@@ -24,6 +24,7 @@ pub type Tensors<'a> = dyn Fn(&mut dyn FnMut(&Tensor)) + 'a;
 pub struct ForwardPlans {
     id: u64,
     enabled: AtomicBool,
+    max_plans: AtomicUsize,
     replays: AtomicU64,
     refusal: Mutex<Option<String>>,
 }
@@ -61,6 +62,7 @@ impl ForwardPlans {
         Self {
             id: NEXT_OWNER.fetch_add(1, Ordering::Relaxed),
             enabled: AtomicBool::new(on),
+            max_plans: AtomicUsize::new(usize::MAX),
             replays: AtomicU64::new(0),
             refusal: Mutex::new(None),
         }
@@ -96,6 +98,25 @@ impl ForwardPlans {
     /// Whether forward plan recording/replay is currently enabled for this owner.
     pub fn is_enabled(&self) -> bool {
         self.enabled.load(Ordering::Relaxed)
+    }
+
+    /// Sets an optional per-owner LRU cap on cached plans (`None` uses the context-wide [`crate::MAX_PLANS`]
+    /// and byte caps). Immediately evicts excess LRU plans belonging to this owner when lowered.
+    pub fn set_max_plans(&self, limit: Option<usize>) {
+        self.max_plans.store(limit.unwrap_or(usize::MAX), Ordering::Relaxed);
+        if let Some(cap) = limit {
+            let ctxs: Vec<_> = lock_unpoison(contexts()).iter().map(|(_, c)| c.clone()).collect();
+            for ctx in ctxs {
+                let evicted = ctx.plans().evict_owner_to(self.id, cap);
+                drop(evicted);
+            }
+        }
+    }
+
+    /// Active per-owner plan cap, or `None` when bounded only by the context-wide caps.
+    pub fn max_plans(&self) -> Option<usize> {
+        let v = self.max_plans.load(Ordering::Relaxed);
+        (v != usize::MAX).then_some(v)
     }
 
     /// Calls answered from a plan so far.
@@ -135,7 +156,7 @@ impl ForwardPlans {
         tensors: &Tensors<'_>,
         f: impl FnOnce(&[&Tensor]) -> std::result::Result<Vec<Tensor>, E>,
     ) -> std::result::Result<Vec<Tensor>, E> {
-        if !self.enabled.load(Ordering::Relaxed) {
+        if !self.enabled.load(Ordering::Relaxed) || self.max_plans.load(Ordering::Relaxed) == 0 {
             return f(xs);
         }
         let Some((ctx, dev, inputs)) = self.eligible_many(xs) else { return f(xs) };
@@ -232,19 +253,27 @@ impl ForwardPlans {
             plan.signature = if heap.is_empty() { inline[..total].to_vec() } else { heap };
             Ok::<Plan, String>(plan)
         })();
-        let refusal = match plan {
+        let (refusal, evicted) = match plan {
             Ok(plan) => {
                 let mut plans = ctx.plans();
                 if plan.epoch != ctx.plan_epoch() {
-                    None
+                    (None, Vec::new())
                 } else {
-                    let max_each = plans.limits().1;
-                    (!plans.insert(self.id, hash_key, plan))
-                        .then(|| format!("the plan would hold more than {max_each} bytes"))
+                    let owner_cap = self.max_plans();
+                    if owner_cap == Some(0) {
+                        (None, Vec::new())
+                    } else {
+                        let max_each = plans.limits().1;
+                        let (inserted, evicted) = plans.insert(self.id, hash_key, plan, owner_cap);
+                        let refusal =
+                            (!inserted).then(|| format!("the plan would hold more than {max_each} bytes"));
+                        (refusal, evicted)
+                    }
                 }
             }
-            Err(why) => Some(why),
+            Err(why) => (Some(why), Vec::new()),
         };
+        drop(evicted);
         if refusal.is_some() {
             ctx.plans().refuse(self.id, hash_key);
         }

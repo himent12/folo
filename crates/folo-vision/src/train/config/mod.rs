@@ -252,6 +252,9 @@ pub struct TrainConfig {
     /// Multi-scale training fraction in `0.0..=0.5` (`0.0` keeps fixed `imgsz`; e.g. `0.25` samples per-batch
     /// square sizes in multiples of 32 from `[0.75 * imgsz, 1.25 * imgsz]`).
     pub multi_scale: f32,
+    /// Number of consecutive batches to hold each sampled multi-scale resolution (`>= 1`, default `1`).
+    #[serde(default = "default_one")]
+    pub multi_scale_interval: usize,
 }
 
 /// `musgd.*` (docs/MODEL.md §8.2): Muon/SGD step weights, class-branch LR factor, orthogonalisation schedule,
@@ -362,6 +365,7 @@ impl Default for TrainConfig {
             transfer_bias_lr_cap: None,
             ema_bn_recalibrate_batches: 0,
             multi_scale: 0.0,
+            multi_scale_interval: 1,
         }
     }
 }
@@ -382,6 +386,9 @@ fn legacy_muon_ortho() -> folo_nn::optim::MuonOrtho {
 }
 fn legacy_musgd_config() -> MuSgdConfig {
     MuSgdConfig { ortho: legacy_muon_ortho(), ..MuSgdConfig::default() }
+}
+fn default_one() -> usize {
+    1
 }
 fn is_false(b: &bool) -> bool {
     !*b
@@ -599,6 +606,11 @@ impl TrainConfig {
             self.multi_scale.is_finite() && (0.0..=0.5).contains(&self.multi_scale),
             "multi_scale must be in 0..=0.5, got {}",
             self.multi_scale
+        );
+        check!(
+            self.multi_scale_interval >= 1,
+            "multi_scale_interval must be at least 1, got {}",
+            self.multi_scale_interval
         );
         self.augment.validate().map_err(|e| Error::Config(format!("augment: {e}")))?;
         l.validate_params().map_err(Error::Config)?;

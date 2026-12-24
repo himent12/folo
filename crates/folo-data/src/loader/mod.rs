@@ -60,6 +60,9 @@ pub struct LoaderConfig {
     /// deterministically samples a square multiple-of-32 resolution in
     /// `[round_to_32(imgsz * (1 - multi_scale)), round_to_32(imgsz * (1 + multi_scale))]` (clamped `>= 64`).
     pub multi_scale: f32,
+    /// Number of consecutive batches to hold each sampled multi-scale resolution (default `1`, resample
+    /// every batch; must be `>= 1`). Ignored when `multi_scale == 0.0`.
+    pub multi_scale_interval: usize,
 }
 
 impl Default for LoaderConfig {
@@ -77,6 +80,7 @@ impl Default for LoaderConfig {
             u8_images: false,
             cache: CacheMode::None,
             multi_scale: 0.0,
+            multi_scale_interval: 1,
         }
     }
 }
@@ -120,6 +124,19 @@ pub fn multi_scale_imgsz(imgsz: u32, multi_scale: f32, seed: u64, epoch: u32, ba
     let steps = ((hi - lo) / 32) as usize + 1;
     let mut rng = Rng::derive(&[seed, epoch as u64, batch_idx as u64, MULTI_SCALE_TAG]);
     lo + (rng.below(steps) as u32) * 32
+}
+
+/// Deterministic square multiple-of-32 resolution held constant for `interval` consecutive batches (`>= 1`).
+/// Equal to [`multi_scale_imgsz`] when `interval == 1`.
+pub fn multi_scale_imgsz_at(
+    imgsz: u32,
+    multi_scale: f32,
+    interval: usize,
+    seed: u64,
+    epoch: u32,
+    batch_idx: usize,
+) -> u32 {
+    multi_scale_imgsz(imgsz, multi_scale, seed, epoch, batch_idx / interval.max(1))
 }
 
 /// Where an image in a batch came from and how it was letterboxed.
@@ -216,8 +233,14 @@ impl Shared {
             }
         }
         if self.cfg.multi_scale > 0.0 {
-            let s =
-                multi_scale_imgsz(self.output_size[0], self.cfg.multi_scale, self.cfg.seed, epoch, batch_idx);
+            let s = multi_scale_imgsz_at(
+                self.output_size[0],
+                self.cfg.multi_scale,
+                self.cfg.multi_scale_interval,
+                self.cfg.seed,
+                epoch,
+                batch_idx,
+            );
             [s, s]
         } else {
             self.output_size
@@ -338,6 +361,9 @@ impl DataLoader {
                 "multi_scale must be finite and in [0, 0.5], got {}",
                 cfg.multi_scale
             )));
+        }
+        if cfg.multi_scale_interval == 0 {
+            return Err(DataError::Config("multi_scale_interval must be at least 1".into()));
         }
         if ow != oh && cfg.multi_scale > 0.0 {
             return Err(DataError::Config(format!("multi_scale requires a square output, got {ow}x{oh}")));
@@ -880,6 +906,69 @@ impl Drop for EpochIter {
             for t in threads.drain(..) {
                 let _ = t.join();
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dataset::{InMemoryDataset, Split};
+    use crate::image::{Image, Sample};
+
+    fn tiny_ds(n: usize) -> Arc<dyn Dataset> {
+        let samples = (0..n)
+            .map(|k| Sample {
+                image: Image { width: 32, height: 32, data: vec![(k * 17) as u8; 32 * 32 * 3] },
+                boxes: Vec::new(),
+            })
+            .collect();
+        Arc::new(InMemoryDataset { samples, classes: vec!["obj".into()], split: Split::Train })
+    }
+
+    #[test]
+    fn multi_scale_interval_holds_constant_and_is_worker_deterministic() {
+        for b in 0..16 {
+            assert_eq!(multi_scale_imgsz_at(640, 0.25, 1, 7, 0, b), multi_scale_imgsz(640, 0.25, 7, 0, b));
+            assert_eq!(
+                multi_scale_imgsz_at(640, 0.25, 4, 7, 0, b),
+                multi_scale_imgsz(640, 0.25, 7, 0, b / 4)
+            );
+        }
+        let ds = tiny_ds(24);
+        assert!(
+            DataLoader::new(ds.clone(), LoaderConfig { multi_scale_interval: 0, ..Default::default() })
+                .is_err()
+        );
+        let base = LoaderConfig {
+            batch_size: 2,
+            imgsz: 128,
+            workers: 0,
+            seed: 42,
+            multi_scale: 0.5,
+            multi_scale_interval: 4,
+            augment: None,
+            ..Default::default()
+        };
+        let sync_batches: Vec<Batch> =
+            DataLoader::new(ds.clone(), base.clone()).unwrap().epoch(0).map(Result::unwrap).collect();
+        assert_eq!(sync_batches.len(), 12);
+        for (b_idx, batch) in sync_batches.iter().enumerate() {
+            let want = multi_scale_imgsz_at(128, 0.5, 4, 42, 0, b_idx) as usize;
+            assert_eq!(batch.shape, [2, 3, want, want]);
+        }
+        for block in sync_batches.as_chunks::<4>().0 {
+            assert!(block.iter().all(|b| b.shape[2..] == block[0].shape[2..]));
+        }
+        let distinct: std::collections::BTreeSet<_> = sync_batches.iter().map(|b| b.shape[2]).collect();
+        assert!(distinct.len() >= 2, "expected multiple scale buckets across blocks, got {distinct:?}");
+        for workers in [1, 2, 4] {
+            let got: Vec<Batch> = DataLoader::new(ds.clone(), LoaderConfig { workers, ..base.clone() })
+                .unwrap()
+                .epoch(0)
+                .map(Result::unwrap)
+                .collect();
+            assert_eq!(got, sync_batches, "workers={workers}");
         }
     }
 }

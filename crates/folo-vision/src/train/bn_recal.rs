@@ -125,6 +125,7 @@ pub fn recalibrate_bn_stats(
             u8_images: ctx.is_some(),
             cache: folo_data::CacheMode::None,
             multi_scale: 0.0,
+            multi_scale_interval: 1,
         },
     )?;
 
