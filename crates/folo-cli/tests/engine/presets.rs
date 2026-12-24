@@ -214,6 +214,7 @@ fn profile_command_and_predict_budget_ms_measure_and_recommend_presets() {
     // Upfront validation before opening model.
     for (flags, flag) in [
         ("--budget-ms 0", "--budget-ms"),
+        ("--budget-ms -5", "--budget-ms"),
         ("--budget-ms=-5", "--budget-ms"),
         ("--conf 1.5", "--conf"),
         ("--max-det 0", "--max-det"),
@@ -321,9 +322,20 @@ fn profile_command_and_predict_budget_ms_measure_and_recommend_presets() {
         "--imgsz 64 --preset accurate",
     );
     assert!(
-        mis["thresholds"]["mismatch"].as_str().is_some_and(|m| m.contains("dfl-loop")),
-        "expected score mismatch warning: {}",
+        mis["thresholds"]["mismatch"]
+            .as_str()
+            .is_some_and(|m| m.contains("dfl-loop") && m.contains("--head o2m --fusion sebf --score none")),
+        "expected score mismatch warning with explicit flags: {}",
         mis["thresholds"]
+    );
+    let fus_mis = run_last(
+        &["predict", "--model", s(&best), "--thresholds", s(&thr_path), s(&img)],
+        "--imgsz 64 --preset balanced --fusion none",
+    );
+    assert!(
+        fus_mis["thresholds"]["mismatch"].as_str().is_some_and(|m| m.contains("fusion `none`")),
+        "expected fusion mismatch warning: {}",
+        fus_mis["thresholds"]
     );
     assert!(
         mis["effective"]["notes"]

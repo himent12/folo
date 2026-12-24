@@ -164,11 +164,13 @@ pub(super) fn print_profile_human(out: Out, report: &InferenceProfileReport) {
         let settings =
             format!("head={} fusion={} score={} iou={:.2}{edges}", eff.head, eff.fusion, eff.score, eff.iou);
         let median = format_latency_ms(entry.median_ms, report.budget_ms);
+        let p90 = format_latency_ms(entry.p90_ms, report.budget_ms);
+        let p95 = format_latency_ms(entry.p95_ms, report.budget_ms);
         out.human(format!(
-            "  {label:<10} {:>9} {:>7.2}ms {:>7.2}ms {:>5.2}ms {:>5.2}ms {:>5.2}ms {:>6.1} {:>6}  {settings}",
+            "  {label:<10} {:>9} {:>9} {:>9} {:>5.2}ms {:>5.2}ms {:>5.2}ms {:>6.1} {:>6}  {settings}",
             median,
-            entry.p90_ms,
-            entry.p95_ms,
+            p90,
+            p95,
             entry.preprocess_ms,
             entry.inference_ms,
             entry.postprocess_ms,

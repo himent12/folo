@@ -180,16 +180,14 @@ pub(super) fn threshold_mismatch_note(
     }
     match &loaded.settings {
         Some(saved) => {
-            let (cur_score, cur_head) = (resolved.score.as_str(), resolved.head.as_str());
-            if saved.score != cur_score || saved.head != cur_head {
-                let preset_hint = saved.preset.map_or_else(
-                    || format!("--head {} --score {}", saved.head, saved.score),
-                    |p| format!("--preset {}", p.as_str()),
-                );
+            let (cur_head, cur_fusion, cur_score) =
+                (resolved.head.as_str(), resolved.fusion.as_str(), resolved.score.as_str());
+            if saved.score != cur_score || saved.head != cur_head || saved.fusion != cur_fusion {
                 Some(format!(
-                    "thresholds were calibrated with head `{}` and score `{}` (active: head `{cur_head}`, \
-                     score `{cur_score}`); pass `{preset_hint}` or re-run `folo val --save-thresholds`",
-                    saved.head, saved.score
+                    "thresholds were calibrated with head `{}`, fusion `{}`, score `{}` (active: head `{cur_head}`, \
+                     fusion `{cur_fusion}`, score `{cur_score}`); pass `--head {} --fusion {} --score {}` or \
+                     re-run `folo val --save-thresholds`",
+                    saved.head, saved.fusion, saved.score, saved.head, saved.fusion, saved.score
                 ))
             } else {
                 None

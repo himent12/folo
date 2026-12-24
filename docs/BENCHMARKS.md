@@ -228,7 +228,7 @@ and host-side decoding. Runtime also depends on the implementation and device.
 
 ### Reproduce the accuracy runs
 
-Export the `COCO` environment variable with the path to a COCO root containing `val2017/` and `annotations/instances_val2017.json`. Use a build with [packed initializer support](FORMAT.md#training-initializers) and Looped-FDR / Birkhoff neck mixing support (`PR #1211` / `6212388ec` or newer for `folo-s`). Run on an empty weights cache or add `--force` to pull the `models-v2` files. The default `--preset balanced` applies SEBF + DFL-Rank at IoU `0.78` on COCO `o2m` checkpoints while keeping square 640×640 validation canvases (`conf 0.001`, `max-det 300`); pass `--preset accurate` to include RGB edge refinement (`+edges` rows) or `--preset fast` for plain NMS (`iou 0.70`, `38.93` / `44.67` AP).
+Export the `COCO` environment variable with the path to a COCO root containing `val2017/` and `annotations/instances_val2017.json`. Use a preset-capable build (with [packed initializer support](FORMAT.md#training-initializers), Looped-FDR / Birkhoff neck mixing support, and `--preset` CLI support). Run on an empty weights cache or add `--force` to pull the `models-v2` files. The default `--preset balanced` applies SEBF + DFL-Rank at IoU `0.78` on verified COCO `o2m` checkpoints while keeping square 640×640 validation canvases (`conf 0.001`, `max-det 300`); pass `--preset accurate` to include RGB edge refinement (`+edges` rows) or `--preset fast` for plain NMS (`iou 0.70`, `38.93` / `44.67` AP).
 
 ```sh
 for name in folo-n folo-s; do
