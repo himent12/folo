@@ -428,3 +428,55 @@ fn errors_credential_rejection_poll_429_and_script_syntax() {
         assert_eq!(res, Ok(()), "{script}");
     }
 }
+
+#[test]
+fn blackwell_offers_discovery_sorting_vram_and_parse_offer() {
+    const GIB: u64 = 1 << 30;
+    let f = Fixture::serve(vec![
+        oauth_ok(),
+        Answer::json(
+            200,
+            r#"{"runtimeSpecs":[
+                {"key":{"variant":"VARIANT_GPU","accelerator":"FUTURE_GPU","shape":"SHAPE_STANDARD"},"eligible":true},
+                {"key":{"variant":"VARIANT_GPU","accelerator":"GB200","shape":"SHAPE_HIGHMEM"},"eligible":true},
+                {"key":{"variant":"VARIANT_GPU","accelerator":"NVIDIA_B200","shape":"SHAPE_UNSPECIFIED"},"eligible":true},
+                {"key":{"variant":"VARIANT_GPU","accelerator":"B200","shape":"SHAPE_HIGHMEM"},"eligible":false},
+                {"key":{"variant":"VARIANT_GPU","accelerator":"B200","shape":"SHAPE_UNSPECIFIED"},"eligible":true},
+                {"key":{"variant":"VARIANT_GPU","accelerator":"B100","shape":"SHAPE_UNSPECIFIED"},"eligible":true},
+                {"key":{"variant":"VARIANT_GPU","accelerator":"G4","shape":"SHAPE_HIGHMEM"},"eligible":true},
+                {"key":{"variant":"VARIANT_GPU","accelerator":"RTX_PRO_6000_BLACKWELL","shape":"SHAPE_UNSPECIFIED"},"eligible":true},
+                {"key":{"variant":"VARIANT_GPU","accelerator":"RTX_PRO_6000","shape":"SHAPE_UNSPECIFIED"},"eligible":true},
+                {"key":{"variant":"VARIANT_GPU","accelerator":"BLACKWELL","shape":"SHAPE_UNSPECIFIED"},"eligible":true},
+                {"key":{"variant":"VARIANT_GPU","accelerator":"G4","shape":"SHAPE_STANDARD"},"eligible":true},
+                {"key":{"variant":"VARIANT_GPU","accelerator":"H100","shape":"SHAPE_UNSPECIFIED"},"eligible":true}
+            ]}"#,
+        ),
+    ]);
+    let colab = Colab::with_urls(f.base(), f.url("/token"));
+    let offers = colab.offers(&adc_values()).unwrap();
+    let summary: Vec<(&str, &str, u64)> =
+        offers.iter().map(|o| (o.id.as_str(), o.gpu.as_str(), o.vram_bytes)).collect();
+    assert_eq!(
+        summary,
+        [
+            ("H100", "H100", 80 * GIB),
+            ("BLACKWELL", "RTX PRO 6000 Blackwell", 96 * GIB),
+            ("G4@SHAPE_STANDARD", "RTX PRO 6000 Blackwell", 96 * GIB),
+            ("RTX_PRO_6000", "RTX PRO 6000 Blackwell", 96 * GIB),
+            ("RTX_PRO_6000_BLACKWELL", "RTX PRO 6000 Blackwell", 96 * GIB),
+            ("G4@SHAPE_HIGHMEM", "RTX PRO 6000 Blackwell", 96 * GIB),
+            ("B100", "B100 Blackwell", 180 * GIB),
+            ("B200", "B200 Blackwell", 180 * GIB),
+            ("NVIDIA_B200", "B200 Blackwell", 180 * GIB),
+            ("GB200@SHAPE_HIGHMEM", "GB200 Blackwell", 192 * GIB),
+            ("FUTURE_GPU@SHAPE_STANDARD", "FUTURE GPU", 0),
+        ]
+    );
+    assert_eq!(offers[5].detail.as_deref(), Some("Colab Compute Units · High-RAM"));
+    assert_eq!(offers::parse_offer("G4"), Some(("G4", "SHAPE_UNSPECIFIED")));
+    assert_eq!(offers::parse_offer("RTX_PRO_6000"), Some(("RTX_PRO_6000", "SHAPE_UNSPECIFIED")));
+    assert_eq!(offers::parse_offer("B200"), Some(("B200", "SHAPE_UNSPECIFIED")));
+    assert_eq!(offers::parse_offer("G4@SHAPE_HIGHMEM"), Some(("G4", "SHAPE_HIGHMEM")));
+    assert_eq!(offers::parse_offer("G4@"), None);
+    assert_eq!(offers::parse_offer("@SHAPE_HIGHMEM"), None);
+}

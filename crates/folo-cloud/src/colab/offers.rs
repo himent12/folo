@@ -54,7 +54,12 @@ fn gpu_meta(accelerator: &str) -> (String, u64, u32) {
         "A100" => ("A100".into(), 40, 40),
         "A100_80GB" | "A100-80GB" => ("A100 80GB".into(), 80, 50),
         "H100" => ("H100".into(), 80, 60),
-        "G4" | "RTX_PRO_6000" => ("RTX PRO 6000 Blackwell".into(), 96, 70),
+        "G4" | "RTX_PRO_6000" | "RTX_PRO_6000_BLACKWELL" | "BLACKWELL" => {
+            ("RTX PRO 6000 Blackwell".into(), 96, 70)
+        }
+        "B100" => ("B100 Blackwell".into(), 180, 75),
+        "B200" | "NVIDIA_B200" => ("B200 Blackwell".into(), 180, 80),
+        "GB200" => ("GB200 Blackwell".into(), 192, 85),
         other => (other.replace('_', " "), 0, 100),
     }
 }

@@ -144,7 +144,7 @@ impl Provider for Gcp {
                 "initializeParams": {
                     "sourceImage": image,
                     "diskSizeGb": disk_gb.to_string(),
-                    "diskType": format!("zones/{zone}/diskTypes/pd-balanced"),
+                    "diskType": format!("zones/{zone}/diskTypes/{}", profile.boot_disk_type),
                 },
             }],
             "networkInterfaces": [{
@@ -162,6 +162,9 @@ impl Provider for Gcp {
                 ],
             },
         });
+        if let Some(nic_type) = profile.nic_type {
+            body["networkInterfaces"][0]["nicType"] = json!(nic_type);
+        }
         if profile.attach_accelerator {
             body["guestAccelerators"] = json!([{
                 "acceleratorType": format!("zones/{zone}/acceleratorTypes/{}", profile.accelerator),

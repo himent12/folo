@@ -27,9 +27,9 @@ pub const DEFAULT_ZONE: &str = "us-central1-a";
 /// Default GCP Deep Learning VM image with NVIDIA drivers preinstalled (N1/A2/A3).
 pub const IMAGE: &str =
     "projects/deeplearning-platform-release/global/images/family/common-cu129-ubuntu-2204-nvidia-580";
-/// Default GCP public Ubuntu 22.04 LTS image for G2 (L4) VMs (Google excludes both Deep Learning VM images
-/// and `ubuntu-os-accelerator-images` on G2); the startup script installs prebuilt `-gcp` NVIDIA kernel modules
-/// and Vulkan/EGL driver libraries directly from Ubuntu's archive.
+/// Default GCP public Ubuntu 22.04 LTS image for G2 (L4) and G4 (RTX PRO 6000 Blackwell) VMs (Google excludes
+/// Deep Learning VM images on G2, and G4 boots cleanly with open kernel modules); the startup script installs
+/// prebuilt `-gcp` NVIDIA kernel modules and Vulkan/EGL driver libraries directly from Ubuntu's archive.
 pub const IMAGE_G2: &str = "projects/ubuntu-os-cloud/global/images/family/ubuntu-2204-lts";
 /// Overrides [`IMAGE`] / [`IMAGE_G2`] for testing or custom GPU images.
 pub const IMAGE_ENV: &str = "FOLO_CLOUD_GCP_IMAGE";
@@ -287,8 +287,9 @@ fi
 
 # 3. Ensure NVIDIA kernel driver + Vulkan/EGL userland are present.
 #    - Deep Learning VM images (N1/A2/A3) preinstall or auto-install drivers; wait briefly if initializing.
-#    - Public Ubuntu LTS images (G2/L4) install matching prebuilt `linux-modules-nvidia-*-gcp` packages
-#      plus `nvidia-utils-*` and `libnvidia-gl-*` and load `nvidia` + `nvidia_uvm` without rebooting.
+#    - Public Ubuntu LTS images (G2/G4) install matching prebuilt `linux-modules-nvidia-*-gcp` packages
+#      (preferring `-open-` kernel modules required by Blackwell) plus `nvidia-utils-*` and `libnvidia-gl-*`
+#      and load `nvidia` + `nvidia_uvm` without rebooting.
 if command -v nvidia-smi >/dev/null 2>&1 || [ -d /opt/deeplearning ]; then
   for _ in $(seq 1 30); do
     if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi >/dev/null 2>&1; then
