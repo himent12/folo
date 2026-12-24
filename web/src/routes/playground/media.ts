@@ -357,6 +357,7 @@ interface UseMediaSessionInput {
 
 export function useMediaSession(input: UseMediaSessionInput) {
   const mode = signal<MediaMode>('none'), videoEl = signal<HTMLVideoElement | undefined>(undefined), videoUrl = signal<string | null>(null);
+  const videoFileState = signal<File | null>(null), videoFile = computed(() => videoFileState.get());
   const videoName = signal(''), duration = signal(0), currentTime = signal(0), frameStep = signal(DEFAULT_FRAME_STEP_SEC);
   const playing = signal(false), videoReady = signal(false), seeking = signal(false), awaitingCapture = signal(false);
   const videoErr = signal<string | null>(null), autoDetect = signal(true), videoDims = signal<{ width: number; height: number } | null>(null);
@@ -499,7 +500,7 @@ export function useMediaSession(input: UseMediaSessionInput) {
     const el = videoEl.peek(), old = videoUrl.peek();
     if (el && mode.peek() === 'video') { el.pause(); el.removeAttribute('src'); el.load(); }
     if (old) URL.revokeObjectURL(old);
-    videoUrl.set(null); videoName.set(''); duration.set(0); currentTime.set(0); frameStep.set(DEFAULT_FRAME_STEP_SEC);
+    videoUrl.set(null); videoFileState.set(null); videoName.set(''); duration.set(0); currentTime.set(0); frameStep.set(DEFAULT_FRAME_STEP_SEC);
     playing.set(false); videoReady.set(false); seeking.set(false); awaitingCapture.set(false); videoErr.set(null); videoDims.set(null); frameSynced.set(false);
   }
 
@@ -512,7 +513,7 @@ export function useMediaSession(input: UseMediaSessionInput) {
 
   function loadVideo(file: File) {
     resetSession('video');
-    const seq = ++videoSeq; videoName.set(file.name); videoUrl.set(URL.createObjectURL(file));
+    const seq = ++videoSeq; videoFileState.set(file); videoName.set(file.name); videoUrl.set(URL.createObjectURL(file));
     void probeVideoFrameStep(file).then((step) => {
       if (!alive || seq !== videoSeq || mode.peek() !== 'video' || step === null || !isValidFrameStep(step)) return;
       containerStepKnown = true; cancelFrameObserver(); frameStep.set(step);
@@ -633,7 +634,7 @@ export function useMediaSession(input: UseMediaSessionInput) {
   onCleanup(() => { alive = false; stopAll(false); resetCaptureCanvas(); });
 
   return {
-    mode, videoEl, videoUrl, videoName, duration, currentTime, frameStep, playing, videoReady, seeking, awaitingCapture,
+    mode, videoEl, videoUrl, videoFile, videoName, duration, currentTime, frameStep, playing, videoReady, seeking, awaitingCapture,
     videoErr, autoDetect, videoDims, frameSynced, previewTick, camActive, camStarting, camPaused, camErr, camDims,
     canCamera, liveStreaming, fps, latencyMs, sessionSeq, frameSeq, lastFrameMeta, videoEvents,
     loadVideo, startWebcam, stopWebcam: () => stopAll(true), stopAll, toggleCamPause, seekTo, stepFrame, togglePlay,

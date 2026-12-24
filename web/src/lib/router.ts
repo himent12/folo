@@ -2,7 +2,7 @@
 import { computed, signal } from 'fw';
 
 export type RouteName =
-  | 'overview' | 'datasets' | 'dataset' | 'label-jobs' | 'label-job'
+  | 'overview' | 'datasets' | 'dataset' | 'label-jobs' | 'label-video' | 'label-job'
   | 'runs' | 'run-new' | 'run-compare' | 'run' | 'models' | 'model-compare' | 'model'
   | 'benchmarks' | 'benchmark' | 'bench-entry' | 'bench-compare' | 'bench-loop'
   | 'playground' | 'world' | 'rl' | 'settings' | 'not-found';
@@ -12,7 +12,7 @@ export interface EntryChange { from: number; to: number; traverse: boolean; }
 
 const table: [RouteName, RegExp, string[]][] = [
   ['overview', /^\/$/, []], ['datasets', /^\/datasets$/, []], ['label-jobs', /^\/datasets\/label$/, []],
-  ['label-job', /^\/datasets\/label\/([^/]+)$/, ['id']], ['dataset', /^\/datasets\/([^/]+)$/, ['id']],
+  ['label-video', /^\/datasets\/label\/video$/, []], ['label-job', /^\/datasets\/label\/([^/]+)$/, ['id']], ['dataset', /^\/datasets\/([^/]+)$/, ['id']],
   ['runs', /^\/runs$/, []], ['run-new', /^\/runs\/new$/, []], ['run-compare', /^\/runs\/compare$/, []],
   ['run', /^\/runs\/([^/]+)$/, ['id']], ['models', /^\/models$/, []], ['model-compare', /^\/models\/compare$/, []],
   ['model', /^\/models\/([^/]+)$/, ['id']],
@@ -24,7 +24,7 @@ const table: [RouteName, RegExp, string[]][] = [
 ];
 
 const SECTION: Partial<Record<RouteName, string>> = {
-  dataset: 'datasets', 'label-job': 'label-jobs',
+  dataset: 'datasets', 'label-video': 'label-jobs', 'label-job': 'label-jobs',
   run: 'runs', 'run-new': 'runs', 'run-compare': 'runs', model: 'models', 'model-compare': 'models',
   benchmark: 'benchmarks', 'bench-entry': 'benchmarks', 'bench-compare': 'benchmarks', 'bench-loop': 'benchmarks',
 };

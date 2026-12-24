@@ -33,15 +33,19 @@ fn snapshot_split_input(
     state: &super::job::State,
     req: &LabelDatasetRequest,
     clips: &ValidatedClips,
-) -> SplitInput {
+) -> (SplitInput, Vec<String>) {
     let total_images = state.file.images.len() as u64;
     let val_set: std::collections::HashSet<&str> = clips.val.iter().map(String::as_str).collect();
     let test_set: std::collections::HashSet<&str> = clips.test.iter().map(String::as_str).collect();
     let (mut excluded_unlabeled, mut excluded_unreviewed) = (0u64, 0u64);
     let mut eligible = Vec::new();
     let mut unreviewed_reserved_test = Vec::new();
+    let mut reserved_test_images = Vec::new();
     let check_reserved_test = req.reviewed_only && req.split_strategy == LabelSplitStrategy::TemporalBlocks;
     for r in &state.file.images {
+        if r.provenance.as_deref().and_then(|p| p.split_hint) == Some(folo_api::Split::Test) {
+            reserved_test_images.push(r.file.clone());
+        }
         if r.status != LabelImageStatus::Labeled {
             excluded_unlabeled += 1;
             if check_reserved_test && is_reserved_test_record(r, &val_set, &test_set) {
@@ -69,7 +73,16 @@ fn snapshot_split_input(
             });
         }
     }
-    SplitInput { total_images, excluded_unlabeled, excluded_unreviewed, eligible, unreviewed_reserved_test }
+    (
+        SplitInput {
+            total_images,
+            excluded_unlabeled,
+            excluded_unreviewed,
+            eligible,
+            unreviewed_reserved_test,
+        },
+        reserved_test_images,
+    )
 }
 
 impl Labeler {
@@ -78,11 +91,27 @@ impl Labeler {
     pub fn preview_dataset(&self, id: &str, req: &LabelDatasetRequest) -> Result<LabelSplitSummary> {
         let clips = validate_dataset_request(req)?;
         let job = self.job(id)?;
-        let input = {
+        let (input, reserved_test_images) = {
             let state = job.live()?;
             snapshot_split_input(&job, &state, req, &clips)
         };
-        Ok(plan_dataset_split(input, req, false)?.summary)
+        let mut summary = plan_dataset_split(input, req, false)?.summary;
+        if req.split_strategy == LabelSplitStrategy::Random
+            && req.refuse_discarding_test_holdout
+            && !reserved_test_images.is_empty()
+        {
+            let sample = reserved_test_images.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+            let extra = if reserved_test_images.len() > 3 {
+                format!(" (+{} more)", reserved_test_images.len() - 3)
+            } else {
+                String::new()
+            };
+            summary.warnings.push(format!(
+                "{} reserved untouched test frame(s) ({sample}{extra}) would be discarded by random split; confirm retiring the holdout or use temporal_blocks.",
+                reserved_test_images.len()
+            ));
+        }
+        Ok(summary)
     }
 
     /// Writes the job's labeled images as a YOLO dataset into a new folder under `<data dir>/datasets`.
@@ -90,15 +119,35 @@ impl Labeler {
         let clips = validate_dataset_request(req)?;
         let export = Exporting::begin(self.job(id)?)?;
         let job = &export.0;
-        let (name, classes, input) = {
+        let (name, classes, input, reserved_test_images) = {
             let state = job.lock();
             let name = match req.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
                 Some(name) => check_name(name)?,
                 None => state.file.name.clone(),
             };
-            let input = snapshot_split_input(job, &state, req, &clips);
-            (name, state.file.classes.clone(), input)
+            let (input, reserved_test_images) = snapshot_split_input(job, &state, req, &clips);
+            (name, state.file.classes.clone(), input, reserved_test_images)
         };
+        if req.split_strategy == LabelSplitStrategy::Random
+            && req.refuse_discarding_test_holdout
+            && !reserved_test_images.is_empty()
+        {
+            let sample = reserved_test_images.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+            let extra = if reserved_test_images.len() > 3 {
+                format!(" (+{} more)", reserved_test_images.len() - 3)
+            } else {
+                String::new()
+            };
+            return Err(Error::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_dataset",
+                format!(
+                    "labeling job '{id}' has {} reserved untouched test frame(s) ({sample}{extra}); random split would discard the test holdout",
+                    reserved_test_images.len()
+                ),
+            )
+            .hint("use split_strategy \"temporal_blocks\" to protect the untouched test holdout, or explicitly confirm retiring the holdout (refuse_discarding_test_holdout: false)"));
+        }
         let eligible_missing: Vec<&dataset::Item> =
             input.eligible.iter().map(|c| &c.item).filter(|i| !i.source.is_file()).collect();
         if let Some(first) = eligible_missing.first() {

@@ -1,6 +1,7 @@
 // One labeling job (`#/datasets/label/<id>`): image grid, agent rail + logs, box editor, upload/edit/dataset dialogs.
 import ArrowLeft from '$icons/arrow-left';
 import Database from '$icons/database';
+import Film from '$icons/film';
 import ImagePlus from '$icons/image-plus';
 import Pencil from '$icons/pencil';
 import RotateCw from '$icons/rotate-cw';
@@ -82,6 +83,7 @@ export default function LabelJob() {
   const { setQuery, isBacking } = useQueryPatch('label-job', () => id.peek(), (x) => `/datasets/label/${encodeURIComponent(x)}`, 'labeljob.from');
   const videoJob = computed(() => hasVideoProvenance(live.images));
   const clips = computed(() => distinctClips(live.images));
+  const showVideoWorkflowLink = computed(() => videoJob.get() || router.route.query.get('from') === 'video');
   const customReasons = computed(() => extraReasons(live.images));
   const classId = computed(() => {
     const raw = router.route.query.get('class');
@@ -228,6 +230,7 @@ export default function LabelJob() {
   const editItems: MenuItem[] = [{ label: 'Edit job', icon: Pencil, onclick: () => editOpen.set(true) }, { label: 'Delete job', icon: Trash, danger: true, onclick: () => deleteOpen.set(true) }];
   const phoneItems = computed<MenuItem[]>(() => [
     ...(!datasetNext.get() && !datasetWhy.get() ? [{ label: 'Create dataset', icon: Database, onclick: () => datasetOpen.set(true) }] : []),
+    ...(showVideoWorkflowLink.get() ? [{ label: 'Video workflow', icon: Film, onclick: () => router.go(`/datasets/label/video?job=${encodeURIComponent(j().id)}`) }] : []),
     { label: 'Add images', icon: ImagePlus, onclick: () => openAdd('upload') },
     ...editItems,
   ]);
@@ -299,6 +302,7 @@ export default function LabelJob() {
               <>{datasetNext.get() ? <Button variant="primary" icon={Database} onclick={() => datasetOpen.set(true)}>Create dataset</Button> : null}<Menu label="More job actions" items={phoneItems.get()} /></>
             ) : (
               <>
+                {showVideoWorkflowLink.get() ? <Button variant="secondary" icon={Film} href={href(`/datasets/label/video?job=${encodeURIComponent(j().id)}`)} data-video-workflow-link>Video workflow</Button> : null}
                 <Gate reason={datasetWhy.get()}>{(why) => <Button variant={datasetNext.get() ? 'primary' : 'secondary'} icon={Database} disabled={!!why()} aria-describedby={why()} onclick={() => datasetOpen.set(true)}>Create dataset</Button>}</Gate>
                 <Menu label="More job actions" items={editItems} />
               </>
@@ -347,7 +351,7 @@ export default function LabelJob() {
 
           <Editor live={live} job={j()} images={shown.get()} imageId={imageParam.get()} choice={choice} onnavigate={(to) => setQuery({ image: to })} />
           <AddImagesDialog bind:open={addOpen} bind:tab={addTab} uploads={uploads} onbrowse={() => fileInput?.click()} />
-          <DatasetDialog bind:open={datasetOpen} job={j()} images={live.images} imagesLoading={live.loading} oncreated={created} />
+          <DatasetDialog bind:open={datasetOpen} job={j()} images={live.images} imagesLoading={live.loading} system={system.data} oncreated={created} />
           <JobDialog bind:open={editOpen} job={j()} hasBoxes={live.images.some((i) => i.boxes.length > 0)} onsave={(change) => saveJob(j().id, change)} />
 
           <JobConfirm open={stopOpen} busy={stopBusy.get()} status={stopStatus} title={`Stop labeling ${j().name}?`} description="The agent's calls in flight end, and the images they held keep the labels they had. What it has labeled so far stays." cancelLabel="Keep labeling" confirmLabel="Stop" icon={Square} onConfirm={stop} />

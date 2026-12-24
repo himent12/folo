@@ -51,6 +51,7 @@ fn features(st: &AppState) -> Vec<String> {
         (labeling, folo_api::FEATURE_LABEL_IMAGE_PATH),
         (labeling, folo_api::FEATURE_LABEL_PROVENANCE),
         (labeling, folo_api::FEATURE_LABEL_VIDEO_SPLITS),
+        (labeling, folo_api::FEATURE_LABEL_RANDOM_HOLDOUT_GUARD),
         (benches, folo_api::FEATURE_VISION_BENCH),
         (benches, crate::store::FEATURE_BENCH_UPLOAD_SAFE),
         (benches, crate::store::FEATURE_BENCH_GENERATED_SOURCE),

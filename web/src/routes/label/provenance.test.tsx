@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { ApiError, hub } from '$lib/api/index';
 import type { Dataset, LabelDatasetRequest, LabelImage, LabelImageProvenance, LabelJob, LabelSplitSummary } from '$lib/api/types';
 import { parse, router } from '$lib/router';
+import { encodeRgbaToBmp24 } from '$lib/video/scanner';
 import { undescribedFields } from '$lib/ui/fieldA11y';
 import LabelJobPage from '../LabelJob';
 import { DatasetDialog, type DatasetDialogProps } from './Dialogs';
@@ -564,6 +565,31 @@ describe('DatasetDialog leakage-safe options and live preview', () => {
     await vi.waitFor(() => expect(oncreated).toHaveBeenCalled());
     expect(createSpy).toHaveBeenCalledWith('lb_51d0', { name: 'fasteners-review', val_fraction: 0.2 });
 
+    // Classic Random export arms refuse_discarding_test_holdout on servers advertising label_random_holdout_guard
+    // so a concurrently uploaded first reserved test frame is atomically rejected before SSE updates the dialog.
+    env.resetSubcase();
+    const guardSys = await hub.api.system();
+    const guardedCreateSpy = vi.spyOn(hub.api, 'createLabelDataset');
+    const guardedDone = vi.fn();
+    // Upload a reserved test frame directly to the mock job AFTER capturing the stale plain `images` list.
+    const lateBmp = encodeRgbaToBmp24(new Uint8Array([10, 20, 30, 255]), 1, 1);
+    const addedLate = await hub.api.addLabelImages(
+      'lb_51d0',
+      [new File([lateBmp], 'late_holdout.bmp', { type: 'image/bmp' })],
+      undefined,
+      [{ file: 'late_holdout.bmp', provenance: { clip: 'late.mp4', split_hint: 'test' } }],
+    );
+    expect(addedLate.added).toHaveLength(1);
+    env.open(DatasetDialog, { open: true, job, images, system: guardSys, oncreated: guardedDone });
+    await until(() => q('[data-preview-train]').textContent?.includes('29'), 'guarded classic preview');
+    submitForm();
+    await until(() => q('dialog[open] [role="alert"]')?.textContent?.match(/reserved untouched test/i), 'atomic server rejection on stale classic dialog');
+    expect(guardedCreateSpy).toHaveBeenCalledWith(
+      'lb_51d0',
+      expect.objectContaining({ val_fraction: 0.2, refuse_discarding_test_holdout: true }),
+    );
+    expect(guardedDone).not.toHaveBeenCalled();
+
     // Non-video job with model proposals defaults to reviewed_only: true + Random split.
     env.resetSubcase();
     const modelOnlyImages = [makeLabelImage({ id: 'm1', status: 'labeled', source: 'model', reviewed: false })];
@@ -616,13 +642,23 @@ describe('DatasetDialog leakage-safe options and live preview', () => {
     expect(createSpy).not.toHaveBeenCalled();
 
     // Flipping the explicit retirement switch unlocks Create; switching back to Temporal blocks resets consent.
-    const retireSwitch = () => switchByLabel('Retire untouched test holdout and export with Random split')!;
-    click(retireSwitch());
-    await until(() => !createBtn().disabled, 'explicit holdout retirement unlocks create');
-    click(tempRadio);
-    click(randRadio);
-    await until(() => createBtn().disabled && !retireSwitch().checked, 'switching strategy resets holdout consent');
-    expect(createSpy).not.toHaveBeenCalled();
+    // On a server advertising label_random_holdout_guard, Random preview arms refuse_discarding_test_holdout before opt-in and omits it after opt-in.
+    const prevFeats = hub.features;
+    hub.features = ['agent_labeling', 'label_provenance', 'label_video_splits', 'label_random_holdout_guard'];
+    try {
+      const retireSwitch = () => switchByLabel('Retire untouched test holdout and export with Random split')!;
+      click(tempRadio);
+      click(randRadio);
+      await until(() => previewSpy.mock.calls.some(([, r]) => r.split_strategy === 'random' && r.refuse_discarding_test_holdout === true), 'arms refuse_discarding_test_holdout before opt-in');
+      click(retireSwitch());
+      await until(() => !createBtn().disabled && previewSpy.mock.calls.at(-1)?.[1]?.refuse_discarding_test_holdout !== true, 'explicit holdout retirement unlocks create and omits guard');
+      click(tempRadio);
+      click(randRadio);
+      await until(() => createBtn().disabled && !retireSwitch().checked, 'switching strategy resets holdout consent');
+      expect(createSpy).not.toHaveBeenCalled();
+    } finally {
+      hub.features = prevFeats;
+    }
 
     // A video job with 0 reserved test frames still requires explicit opt-in before switching to Random.
     env.resetSubcase();

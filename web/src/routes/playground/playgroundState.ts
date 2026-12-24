@@ -268,7 +268,7 @@ export function useWasmAvailability(runOn: Signal<RunOn>, needRealWasm?: () => b
       ? hub.features.includes(FEATURE_WORLD_MODELS)
       : !!system.data?.features?.includes(FEATURE_WORLD_MODELS),
   );
-  return { webgpu, browserOff, trackerBrowserOff, runOnNote, serverPredictOptions, hasWorldModels };
+  return { system, webgpu, browserOff, trackerBrowserOff, runOnNote, serverPredictOptions, hasWorldModels };
 }
 
 export function useLocalWeights(input: { modelAId: () => string | null; modelBId: () => string | null; isDestroyed: () => boolean }) {

@@ -10,7 +10,7 @@ const runIds = res.runs.map((/** @type {{ id: string }} */ r) => r.id), dsId = d
 const paths = [
   '/', '/datasets', ...ds.datasets.map((/** @type {{ id: string }} */ d) => `/datasets/${d.id}?tab=stats`), ...(dsId ? [`/datasets/${dsId}?tab=images`] : []),
   '/runs', ...runIds.map((/** @type {string} */ id) => `/runs/${id}`), '/runs/new', runIds.length ? `/runs/compare?ids=${runIds.slice(0, 3).join(',')}` : '/runs/compare',
-  '/models', ...models.models.map((/** @type {{ id: string }} */ m) => `/models/${m.id}`), modelId ? `/playground?model=${modelId}` : '/playground', '/world', '/settings',
+  '/models', ...models.models.map((/** @type {{ id: string }} */ m) => `/models/${m.id}`), modelId ? `/playground?model=${modelId}` : '/playground', '/datasets/label/video', '/world', '/settings',
 ];
 
 const browser = await launchBrowser({ fallback: false });

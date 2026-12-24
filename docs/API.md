@@ -98,7 +98,8 @@ CLI's exit code; a test keeps the sources in line with it). Messages that wrap a
   `meta` JSON on `POST /api/label/jobs/{id}/images` with model-proposed boxes `source: "model"` and
   `LabelImageProvenance`), `label_video_splits` (`reviewed_only`, `split_strategy`, `guard_gap_s`,
   `dedup_dhash_distance`, `dedup_local_luma`, `val_clips`, `test_clips` on `POST /api/label/jobs/{id}/dataset` and
-  `POST /api/label/jobs/{id}/dataset/preview`), `uploads` (`/api/uploads`),
+  `POST /api/label/jobs/{id}/dataset/preview`), `label_random_holdout_guard` (`refuse_discarding_test_holdout` on
+  `POST /api/label/jobs/{id}/dataset` and `POST /api/label/jobs/{id}/dataset/preview`), `uploads` (`/api/uploads`),
   `run_cursors` (`after_step` / `after_epoch` on `/metrics`, `after` and `total` on `/logs`, `Range` on `/weights`),
   `run_checkpoint` (`checkpoint` on `POST /api/runs`; these three are what a cloud worker needs, docs/CLOUD.md),
   `cloud` (`/api/cloud`, `TrainConfig.compute`, `Run.cloud` and `cloud` events), `colab_swarm` (paid Colab detector groups via `compute.swarm_size`), `vision_bench` (the `/api/bench` endpoints, Vision benchmarks below), `bench_upload_safe` (client-chosen `?entry_id=` on `POST /api/bench/benchmarks/{id}/entries` and atomic conditional `?only_if_open=true[&delete=true]` on `POST .../stop`), `bench_generated_source` (`source: { "kind": "generated", ... }` on `POST /api/bench/benchmarks`), `train_auto_batch` (`batch: "auto"`, `auto_batch`, and `auto_batch_target` on `POST /api/runs`), `predict_options` (optional `tile` / `tta` fields on `POST /api/predict`), `val_diagnostics` (optional `diagnostics` / `worst` / `diag_*` fields on `POST /api/val`), `export_dynamic_axes` (optional independent `dynamic_batch` / `dynamic_hw` fields on `POST /api/models/{id}/export`), `folo2_arch` (`folo2-n..folo2-x` architectures on `POST /api/runs` and `POST /api/runs/estimate`), `threshold_calibration` (calibrated `thresholds` on `POST /api/val` and optional `per_class_conf` / `conf_inclusive` fields on `POST /api/predict`), `train_schedule_overrides` (optional `cos_lr`, `patience`, `lrf`, and `warmup_epochs` fields on `POST /api/runs`), `world_models` (the `/api/world` endpoints, World models below), `world_rl` (Omni RL Lab), `world_wasm` (Studio includes the in-browser world model runtime), and `rl` (`FEATURE_RL`, the `/api/rl` endpoints, Reinforcement learning & agent-generated environments below). `folo mcp --server` refuses the
@@ -1153,7 +1154,7 @@ exported more than once.
   or mutating the job.
 - `POST /api/label/jobs/{id}/dataset` body `{ "name"?, "val_fraction"?: 0.2, "seed"?: 0, "reviewed_only"?: false,
   "split_strategy"?: "random" | "temporal_blocks", "guard_gap_s"?, "dedup_dhash_distance"?, "dedup_local_luma"?,
-  "val_clips"?: [], "test_clips"?: [] }` →
+  "val_clips"?: [], "test_clips"?: [], "refuse_discarding_test_holdout"?: false }` →
   `201 Dataset` with `stats`. Writes the job's eligible `labeled` images (only `reviewed: true` images when
   `reviewed_only: true`, feature `label_video_splits`) as a YOLO dataset into `<data dir>/datasets/<name>` (the name
   lowercased to `a-z0-9-`, with `-2`, `-3`, ... when taken, as for synthetic datasets) and registers it:
@@ -1163,7 +1164,10 @@ exported more than once.
   `pending` and `failed` images are left out; a labeled image without boxes is a background image (an empty label
   file; unreviewed empty model proposals are excluded whenever `reviewed_only: true`).
   Under `split_strategy: "random"` (the default), images are shuffled with `seed` and `round(n · val_fraction)` go to
-  `val` (`val_fraction` in `0..=0.5`, else `400 invalid_body`; at least one image stays in `train`).
+  `val` (`val_fraction` in `0..=0.5`, else `400 invalid_body`; at least one image stays in `train`). When
+  `refuse_discarding_test_holdout: true` is also supplied (feature `label_random_holdout_guard`), the server
+  atomically rejects export (`400 invalid_dataset`) against the job snapshot if any image carries
+  `provenance.split_hint: "test"`.
   Under `split_strategy: "temporal_blocks"` (feature `label_video_splits`), images are partitioned without temporal
   leakage: explicit `test_clips` are placed in the untouched `test` split while preserving `provenance.split_hint:
   "test"` on unlisted clips (unless explicitly reassigned to `val` by `val_clips`, which emits a warning); among the

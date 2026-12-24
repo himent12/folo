@@ -8,6 +8,7 @@ import Play from '$icons/play';
 import RefreshCw from '$icons/refresh-cw';
 import RotateCcw from '$icons/rotate-ccw';
 import Scan from '$icons/scan';
+import ScanSearch from '$icons/scan-search';
 import Square from '$icons/square';
 import TriangleAlert from '$icons/triangle-alert';
 import { createUniqueId, css, effect, For, onCleanup, signal } from 'fw';
@@ -123,7 +124,7 @@ function TrackSummaryBar(props: { tracking: TrackingController }) {
   );
 }
 
-export default function MediaBar(props: { media: MediaSession; predicting: boolean; tracking?: TrackingController }) {
+export default function MediaBar(props: { media: MediaSession; predicting: boolean; tracking?: TrackingController; onSendToVideoReview?: () => void }) {
   const m = props.media, uid = createUniqueId(), barEl = signal<HTMLDivElement | undefined>(undefined);
   let pendingFocus: { action: VideoAction; url: string | null; sawDisabled: boolean } | null = null, focusSeq = 0;
 
@@ -204,6 +205,7 @@ export default function MediaBar(props: { media: MediaSession; predicting: boole
               <div class="auto-wrap"><Switch label="Auto" bind:checked={m.autoDetect} /></div>
               {props.tracking ? <TrackControl tracking={props.tracking} uid={uid} /> : null}
               <Button size="sm" variant="ghost" icon={Scan} data-video-action="detect" disabled={!m.videoReady.get() || m.seeking.get() || props.predicting} onblur={(e) => { if (pendingFocus?.action === 'detect' && !(e.currentTarget as HTMLButtonElement).disabled) cancelPendingFocus(); }} onclick={onDetectClick}>Detect frame</Button>
+              {props.onSendToVideoReview ? <Button size="sm" variant="ghost" icon={ScanSearch} data-video-action="review-frames" disabled={!m.videoReady.get()} onclick={() => props.onSendToVideoReview?.()}>Find review frames</Button> : null}
             </div>
           </div>
           {trackSummary()}

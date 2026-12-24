@@ -242,11 +242,11 @@ export interface Api {
   labelAgents(signal?: AbortSignal): Promise<LabelAgent[]>;
   labelJobs(signal?: AbortSignal): Promise<LabelJob[]>;
   labelJob(id: string, signal?: AbortSignal): Promise<LabelJob>;
-  createLabelJob(body: CreateLabelJob): Promise<LabelJob>;
+  createLabelJob(body: CreateLabelJob, signal?: AbortSignal): Promise<LabelJob>;
   updateLabelJob(id: string, body: UpdateLabelJob): Promise<LabelJob>;
   deleteLabelJob(id: string): Promise<void>;
   labelImages(jobId: string, q?: LabelImagesQuery, signal?: AbortSignal): Promise<LabelImagePage>;
-  addLabelImages(jobId: string, files: File[], onprogress?: (p: UploadProgress) => void, meta?: readonly UploadImageMeta[]): Promise<LabelImagesAdded>;
+  addLabelImages(jobId: string, files: File[], onprogress?: (p: UploadProgress) => void, meta?: readonly UploadImageMeta[], signal?: AbortSignal): Promise<LabelImagesAdded>;
   importLabelImages(jobId: string, path: string): Promise<LabelImagesAdded>;
   updateLabelImage(jobId: string, imageId: string, boxes: Box[], expect?: string): Promise<LabelImage>;
   reviewLabelImage(jobId: string, imageId: string, reviewed: boolean, expect?: string): Promise<LabelImage>;
@@ -256,7 +256,7 @@ export interface Api {
   labelEvents(jobId: string, handlers: LabelEventHandlers): () => void;
   labelLogs(jobId: string, limit?: number, signal?: AbortSignal): Promise<{ lines: LogLine[] }>;
   previewLabelDataset(jobId: string, body: LabelDatasetRequest, signal?: AbortSignal): Promise<LabelSplitSummary>;
-  createLabelDataset(jobId: string, body: LabelDatasetRequest): Promise<Dataset>;
+  createLabelDataset(jobId: string, body: LabelDatasetRequest, signal?: AbortSignal): Promise<Dataset>;
   labelImageUrl(jobId: string, imageId: string, thumb?: number): Promise<string>;
 
   benchCatalog(signal?: AbortSignal): Promise<BenchCatalog>;
@@ -526,20 +526,20 @@ export class HttpApi implements Api {
   labelAgents = (signal?: AbortSignal) => this.#list<LabelAgent>('/label/agents', 'agents', signal);
   labelJobs = (signal?: AbortSignal) => this.#list<LabelJob>('/label/jobs', 'jobs', signal);
   labelJob = (id: string, signal?: AbortSignal) => this.#get<LabelJob>(this.#lbl(id), signal);
-  createLabelJob = (body: CreateLabelJob) => this.#post<LabelJob>('/label/jobs', body);
+  createLabelJob = (body: CreateLabelJob, signal?: AbortSignal) => this.#post<LabelJob>('/label/jobs', body, signal);
   updateLabelJob = (id: string, body: UpdateLabelJob) => this.#put<LabelJob>(this.#lbl(id), body);
   deleteLabelJob = (id: string) => this.#del(this.#lbl(id));
   labelImages = (jobId: string, q: LabelImagesQuery = {}, signal?: AbortSignal) => this.#envelope<LabelImagePage>(`${this.#lbl(jobId, '/images')}${qs({ status: q.status, reviewed: q.reviewed, ids: q.ids?.join(','), offset: q.offset, limit: q.limit })}`, 'images', true, signal);
-  async addLabelImages(jobId: string, files: File[], onprogress?: (p: UploadProgress) => void, meta?: readonly UploadImageMeta[]) {
+  async addLabelImages(jobId: string, files: File[], onprogress?: (p: UploadProgress) => void, meta?: readonly UploadImageMeta[], signal?: AbortSignal) {
     const resolved = resolveUploadMeta(files, meta);
     const send = (chunk: File[], offset: number) => {
       const fd = new FormData();
       for (const f of chunk) fd.append('image', f, f.name);
       const chunkMeta = sliceChunkMeta(chunk, offset, resolved);
       if (chunkMeta) fd.append('meta', JSON.stringify(chunkMeta));
-      return this.#post<LabelImagesAdded>(this.#lbl(jobId, '/images'), fd);
+      return this.#post<LabelImagesAdded>(this.#lbl(jobId, '/images'), fd, signal);
     };
-    return (await uploadInChunks(files, send, onprogress, resolved)) ?? { added: [], skipped: [], job: await this.labelJob(jobId) };
+    return (await uploadInChunks(files, send, onprogress, resolved, undefined, signal)) ?? { added: [], skipped: [], job: await this.labelJob(jobId, signal) };
   }
   importLabelImages = (jobId: string, path: string) => this.#post<LabelImagesAdded>(this.#lbl(jobId, '/images'), { path });
   updateLabelImage = (jobId: string, imageId: string, boxes: Box[], expect?: string) => this.#put<LabelImage>(this.#lbl(jobId, `/images/${enc(imageId)}`), { boxes, expect });
@@ -550,7 +550,7 @@ export class HttpApi implements Api {
   labelEvents = (jobId: string, handlers: LabelEventHandlers) => this.#stream(this.#lbl(jobId, '/events'), LABEL_EVENTS, handlers);
   labelLogs = (jobId: string, limit?: number, signal?: AbortSignal) => this.#get<{ lines: LogLine[] }>(`${this.#lbl(jobId, '/logs')}${qs({ limit })}`, signal);
   previewLabelDataset = (jobId: string, body: LabelDatasetRequest, signal?: AbortSignal) => this.#post<LabelSplitSummary>(this.#lbl(jobId, '/dataset/preview'), body, signal);
-  createLabelDataset = (jobId: string, body: LabelDatasetRequest) => this.#post<Dataset>(this.#lbl(jobId, '/dataset'), body);
+  createLabelDataset = (jobId: string, body: LabelDatasetRequest, signal?: AbortSignal) => this.#post<Dataset>(this.#lbl(jobId, '/dataset'), body, signal);
   labelImageUrl = async (jobId: string, imageId: string, thumb?: number) => `${this.base}/api${this.#lbl(jobId, `/images/${enc(imageId)}`)}${qs({ thumb })}`;
 
   // ---------- Vision benchmarks ----------

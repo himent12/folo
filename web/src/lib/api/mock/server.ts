@@ -344,7 +344,7 @@ export class MockServer {
             ? ['export_onnx_switches', 'queue_control', 'weights_onnx']
             : ['export_onnx_switches', 'export_dynamic_axes', 'queue_control', 'weights_onnx', 'throughput', 'run_estimate', 'benchmark', 'run_cli', 'threshold_calibration', FOLO2_FEATURE]),
           ...(this.scenario === 'no-wasm' ? [] : ['web_wasm']),
-          ...(this.labeling() ? [LABEL_FEATURE, 'label_job_expect', 'label_provenance', 'label_video_splits'] : []),
+          ...(this.labeling() ? [LABEL_FEATURE, 'label_job_expect', 'label_provenance', 'label_video_splits', 'label_random_holdout_guard'] : []),
           ...(this.benching() ? [BENCH_FEATURE, BENCH_GENERATED_FEATURE] : []),
           ...(this.worldOn() ? [FEATURE_WORLD_MODELS] : []),
           ...(this.rlOn() ? [RL_FEATURE] : []),

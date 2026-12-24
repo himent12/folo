@@ -40,6 +40,8 @@ pub const FEATURE_LABEL_IMAGE_PATH: &str = "label_image_path";
 pub const FEATURE_LABEL_PROVENANCE: &str = "label_provenance";
 /// [`SystemResponse::features`](crate::SystemResponse::features): `POST /api/label/jobs/{id}/dataset` and `POST /api/label/jobs/{id}/dataset/preview` honour `reviewed_only`, `split_strategy`, `guard_gap_s`, `dedup_dhash_distance`, `dedup_local_luma`, `val_clips` and `test_clips`.
 pub const FEATURE_LABEL_VIDEO_SPLITS: &str = "label_video_splits";
+/// [`SystemResponse::features`](crate::SystemResponse::features): `POST /api/label/jobs/{id}/dataset` atomically rejects (`400 invalid_dataset`) and `POST /api/label/jobs/{id}/dataset/preview` warns when `refuse_discarding_test_holdout: true` is paired with `split_strategy: "random"` on a job containing reserved test frames.
+pub const FEATURE_LABEL_RANDOM_HOLDOUT_GUARD: &str = "label_random_holdout_guard";
 
 defaults! { fn default_val_fraction() -> f32 = 0.2; }
 
@@ -369,6 +371,8 @@ api_structs! {
         pub val_clips: Vec<String> => "Explicit clip names placed into the `val` split (checkpoint selection) under `temporal_blocks`.",
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub test_clips: Vec<String> => "Explicit clip names placed into the untouched `test` split under `temporal_blocks` (never used for training or checkpoint selection).",
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub refuse_discarding_test_holdout: bool => "When true alongside `split_strategy: \"random\"`, refuse export (`400 invalid_dataset`) if the job snapshot contains any reserved `split_hint: \"test\"` frame so concurrent uploads cannot bypass explicit holdout-retirement consent.",
     }
     /// Split and leakage-audit summary returned by `POST /api/label/jobs/{id}/dataset/preview` and recorded on [`LabelJob::last_export`].
     LabelSplitSummary {
@@ -432,6 +436,7 @@ impl Default for LabelDatasetRequest {
             dedup_local_luma: None,
             val_clips: Vec::new(),
             test_clips: Vec::new(),
+            refuse_discarding_test_holdout: false,
         }
     }
 }
