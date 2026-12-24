@@ -74,6 +74,9 @@ mod tests {
             shape: [sizes.len(), 3, 96, 96],
             targets: Vec::new(),
             meta: Vec::new(),
+            vfm_target: None,
+            vfm_mask: None,
+            vfm_shape: None,
         };
         let opts = LetterboxOptions { stride: rect.then_some(32), ..Default::default() };
         for (index, &[w, h]) in sizes.iter().enumerate() {

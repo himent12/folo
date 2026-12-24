@@ -487,4 +487,220 @@ fn distill_adapters_init_projection_groups_and_namespaces() {
     // Empty when both None or only matching CrossKD.
     assert!(DistillAdapters::from_seed(None, None, 1).unwrap().is_none());
     assert!(DistillAdapters::from_seed(None, Some(((32, 64), (32, 64))), 1).unwrap().is_none());
+
+    // Standalone VFM P5 adapter (`distill_adapter.vfm_p5.{weight,bias}`) + StandardGroups + projection.
+    let vfm_only = DistillAdapters::from_seed_with_vfm(None, None, Some((8, 12)), 7).unwrap().unwrap();
+    assert!(!vfm_only.has_cwd() && !vfm_only.has_cross_kd() && vfm_only.has_vfm());
+    let vfm_names: Vec<String> = vfm_only.named_tensors().into_iter().map(|nt| nt.name).collect();
+    assert_eq!(vfm_names, vec!["distill_adapter.vfm_p5.weight", "distill_adapter.vfm_p5.bias"]);
+    let vfm_sg = StandardGroups::from_module(&vfm_only);
+    assert_eq!((vfm_sg.decay.len(), vfm_sg.bn.len(), vfm_sg.bias.len()), (1, 0, 1));
+    let p5_in = pyr[2].detach().requires_grad_();
+    let p5_proj = vfm_only.project_vfm_p5(&p5_in).unwrap();
+    assert_eq!(p5_proj.dims(), &[2, 12, 2, 2]);
+    let gv = p5_proj.square().unwrap().mean_all().unwrap().backward().unwrap();
+    for p in vfm_only.parameters() {
+        assert!(gv.get(&p).is_some(), "vfm_p5 adapter param must receive gradients");
+    }
+    assert!(gv.get(&p5_in).is_some(), "P5 input must receive gradients");
+}
+
+#[test]
+fn vfm_config_validation_and_serde() {
+    // Standalone VFM without detector teacher is valid.
+    let standalone = DistillConfig::new_vfm("/data/vfm_train,/data/vfm_unlabeled", 1.0);
+    assert!(!standalone.has_teacher() && standalone.has_vfm());
+    assert!(standalone.validate().is_ok());
+
+    // Default teacher config omits vfm_dir and vfm_gain from JSON.
+    let teacher_only = DistillConfig::new("folo-s");
+    let json = serde_json::to_string(&teacher_only).unwrap();
+    assert!(!json.contains("vfm_dir") && !json.contains("vfm_gain"), "{json}");
+
+    // Round-trip standalone & combined configs.
+    let rt: DistillConfig = serde_json::from_str(&serde_json::to_string(&standalone).unwrap()).unwrap();
+    assert_eq!(rt, standalone);
+    let combined = DistillConfig {
+        vfm_dir: Some("/data/vfm".into()),
+        vfm_gain: 0.75,
+        cwd_gain: 0.5,
+        ..DistillConfig::new("folo-s")
+    };
+    assert!(combined.has_teacher() && combined.has_vfm());
+    assert!(combined.validate().is_ok());
+
+    // Invalid combinations rejected.
+    for bad in [
+        DistillConfig { vfm_gain: 1.0, ..DistillConfig::new("folo-s") }, // vfm_gain > 0 without vfm_dir
+        DistillConfig { vfm_dir: Some("  ".into()), vfm_gain: 1.0, ..DistillConfig::default() },
+        DistillConfig { vfm_dir: Some("/data/vfm".into()), vfm_gain: 0.0, ..DistillConfig::default() },
+        DistillConfig { vfm_dir: Some("/data/vfm".into()), vfm_gain: -0.1, ..DistillConfig::default() },
+        DistillConfig { vfm_dir: Some("/data/vfm".into()), vfm_gain: f32::NAN, ..DistillConfig::default() },
+        DistillConfig { vfm_dir: Some("/data/vfm".into()), vfm_gain: 1.1e6, ..DistillConfig::default() },
+        DistillConfig { cwd_gain: 0.5, ..standalone.clone() }, // cwd without teacher
+        DistillConfig { cross_kd_gain: 0.5, ..standalone },    // cross_kd without teacher
+    ] {
+        assert!(bad.validate().is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn vfm_cosine_loss_grad_check_properties_edge_cases_and_gpu_parity() {
+    let mut rng = Rng::seed(71);
+    let (b, c_s, c_v, h, w) = (2, 6, 8, 3, 4);
+    let pred = Tensor::randn([b, c_v, h, w], 0.0, 1.2, &mut rng);
+    let target = Tensor::randn([b, c_v, h, w], 0.0, 1.2, &mut rng);
+    let full_mask = Tensor::ones([b, 1, h, w]);
+    let mut part_mask_vec = vec![0.0f32; b * h * w];
+    for (i, slot) in part_mask_vec.iter_mut().enumerate() {
+        if i % 3 != 0 {
+            *slot = 1.0;
+        }
+    }
+    let part_mask = Tensor::from_vec(part_mask_vec, [b, 1, h, w]).unwrap();
+
+    // 1. CPU finite-difference gradient check on `vfm_cosine_loss` (full + partial mask) and `vfm_p5_cosine_loss`.
+    let opts = GradCheck { eps: 1e-2, atol: 2e-4, rtol: 1e-2, max_checks: 0, ..GradCheck::default() };
+    for mask in [&full_mask, &part_mask] {
+        grad_check_with(|v| vfm_cosine_loss(&v[0], &target, mask, 0.75), std::slice::from_ref(&pred), &opts)
+            .unwrap();
+    }
+    let p5 = Tensor::randn([b, c_s, h, w], 0.0, 1.0, &mut rng);
+    let ad = DistillAdapters::from_seed_with_vfm(None, None, Some((c_s, c_v)), 72).unwrap().unwrap();
+    grad_check_with(
+        |v| vfm_p5_cosine_loss(&v[0], ad.vfm_p5.as_ref().unwrap(), &target, &part_mask, 0.75),
+        std::slice::from_ref(&p5),
+        &opts,
+    )
+    .unwrap();
+
+    // 2. Exact cosine identities: parallel (scale-invariant) -> ~0, orthogonal -> gain*B, opposite -> 2*gain*B.
+    let aligned = target.mul_scalar(3.5).unwrap().detach().requires_grad_();
+    let l_eq = vfm_cosine_loss(&aligned, &target, &full_mask, 1.25).unwrap();
+    assert!(l_eq.item::<f32>().unwrap().abs() < 1e-5);
+    let g_eq = l_eq.backward().unwrap();
+    assert!(f32v(g_eq.get(&aligned).unwrap()).iter().all(|v| v.abs() < 1e-5));
+
+    let mut e0 = vec![0.0f32; b * c_v * h * w];
+    let mut e1 = vec![0.0f32; b * c_v * h * w];
+    let hw = h * w;
+    for bi in 0..b {
+        for pos in 0..hw {
+            e0[(bi * c_v) * hw + pos] = 2.0;
+            e1[(bi * c_v + 1) * hw + pos] = 3.0;
+        }
+    }
+    let t0 = Tensor::from_vec(e0, [b, c_v, h, w]).unwrap();
+    let t1 = Tensor::from_vec(e1, [b, c_v, h, w]).unwrap();
+    let l_orth = vfm_cosine_loss(&t0, &t1, &part_mask, 0.75).unwrap().item::<f32>().unwrap();
+    assert!((l_orth - 0.75 * b as f32).abs() < 1e-5, "orthogonal loss {l_orth}");
+    let l_opp = vfm_cosine_loss(&t0.neg().unwrap(), &t0, &part_mask, 0.75).unwrap().item::<f32>().unwrap();
+    assert!((l_opp - 1.5 * b as f32).abs() < 1e-5, "opposite loss {l_opp}");
+
+    // Target and mask never receive gradients.
+    let p_req = pred.detach().requires_grad_();
+    let t_req = target.detach().requires_grad_();
+    let m_req = part_mask.detach().requires_grad_();
+    let g_pos = vfm_cosine_loss(&p_req, &t_req, &m_req, 1.0).unwrap().backward().unwrap();
+    assert!(f32v(g_pos.get(&p_req).unwrap()).iter().any(|v| v.abs() > 1e-4));
+    assert!(g_pos.get(&t_req).is_none() && g_pos.get(&m_req).is_none());
+
+    // 3. Zero-gain, empty-mask, and masked-cell NaN/Inf safety on CPU (and GPU below).
+    let zero_mask = Tensor::zeros([b, 1, h, w]);
+    let zero_pred = Tensor::zeros([b, c_v, h, w]).requires_grad_();
+    let l_empty = vfm_cosine_loss(&zero_pred, &target, &zero_mask, 1.0).unwrap();
+    assert_eq!(l_empty.item::<f32>().unwrap(), 0.0);
+    let g_empty = l_empty.backward().unwrap();
+    assert!(f32v(g_empty.get(&zero_pred).unwrap()).iter().all(|&v| v == 0.0));
+
+    let mut poison = f32v(&pred);
+    poison[0] = f32::NAN;
+    poison[1] = f32::INFINITY;
+    let p_poison = Tensor::from_vec(poison, pred.shape().clone()).unwrap().requires_grad_();
+    let l_zero_gain = vfm_cosine_loss(&p_poison, &target, &full_mask, 0.0).unwrap();
+    assert_eq!(l_zero_gain.item::<f32>().unwrap(), 0.0);
+    let g_zg = l_zero_gain.backward().unwrap();
+    assert!(f32v(g_zg.get(&p_poison).unwrap()).iter().all(|&v| v == 0.0));
+
+    // All-zero mask with NaN/Inf in pred and target yields exact 0.0 loss and exact 0.0 grads.
+    let mut poison_all_p = vec![f32::NAN; pred.numel()];
+    poison_all_p[0] = f32::INFINITY;
+    poison_all_p[1] = f32::NEG_INFINITY;
+    let mut poison_all_t = vec![f32::NEG_INFINITY; target.numel()];
+    poison_all_t[0] = f32::NAN;
+    let t_poison_all = Tensor::from_vec(poison_all_t, target.shape().clone()).unwrap();
+    let p_poison_all = Tensor::from_vec(poison_all_p.clone(), pred.shape().clone()).unwrap().requires_grad_();
+    let l_empty_nan = vfm_cosine_loss(&p_poison_all, &t_poison_all, &zero_mask, 1.0).unwrap();
+    assert_eq!(l_empty_nan.item::<f32>().unwrap(), 0.0);
+    let g_empty_nan = l_empty_nan.backward().unwrap();
+    assert!(f32v(g_empty_nan.get(&p_poison_all).unwrap()).iter().all(|&v| v == 0.0));
+
+    // Partial mask with NaN/Inf on masked cells (where part_mask == 0, i.e., `i % 3 == 0`) matches clean inputs.
+    let clean_p = pred.detach().requires_grad_();
+    let clean_l = vfm_cosine_loss(&clean_p, &target, &part_mask, 0.75).unwrap();
+    let clean_v = clean_l.item::<f32>().unwrap();
+    let clean_g = f32v(clean_l.backward().unwrap().get(&clean_p).unwrap());
+
+    let mut masked_p_vec = f32v(&pred);
+    let mut masked_t_vec = f32v(&target);
+    let mut part_mask_nan_vec = f32v(&part_mask);
+    for bi in 0..b {
+        for pos in 0..hw {
+            let m_idx = bi * hw + pos;
+            if part_mask_nan_vec[m_idx] == 0.0 {
+                if pos == 0 {
+                    part_mask_nan_vec[m_idx] = f32::NAN;
+                }
+                for ch in 0..c_v {
+                    let idx = (bi * c_v + ch) * hw + pos;
+                    masked_p_vec[idx] = if (ch + pos) % 2 == 0 { f32::NAN } else { f32::INFINITY };
+                    masked_t_vec[idx] = if ch % 2 == 0 { f32::NEG_INFINITY } else { f32::NAN };
+                }
+            }
+        }
+    }
+    let masked_p_base = Tensor::from_vec(masked_p_vec, pred.shape().clone()).unwrap();
+    let masked_t = Tensor::from_vec(masked_t_vec, target.shape().clone()).unwrap();
+    let part_mask_nan = Tensor::from_vec(part_mask_nan_vec, part_mask.shape().clone()).unwrap();
+    let mp = masked_p_base.detach().requires_grad_();
+    let ml = vfm_cosine_loss(&mp, &masked_t, &part_mask_nan, 0.75).unwrap();
+    assert!((ml.item::<f32>().unwrap() - clean_v).abs() < 1e-6);
+    let mg = f32v(ml.backward().unwrap().get(&mp).unwrap());
+    assert!(max_abs_diff(&mg, &clean_g) < 1e-6);
+
+    // 4. Validation errors.
+    assert!(vfm_cosine_loss(&pred, &target, &full_mask, -0.1).is_err());
+    assert!(vfm_cosine_loss(&pred, &target, &full_mask, f32::NAN).is_err());
+    assert!(vfm_cosine_loss(&pred, &Tensor::zeros([b, c_v + 1, h, w]), &full_mask, 1.0).is_err());
+    assert!(vfm_cosine_loss(&pred, &target, &Tensor::ones([b, 2, h, w]), 1.0).is_err());
+
+    // 5. CPU vs GPU numerical parity (partial mask, empty mask, and NaN/Inf on masked cells).
+    if let Ok(ctx) = folo_gpu::GpuContext::shared()
+        && ctx.summary().device_type != "Cpu"
+        && let Ok(dev) = folo_gpu::init()
+    {
+        for (name, p_in, t_in, mask) in [
+            ("partial", &pred, &target, &part_mask),
+            ("empty", &pred, &target, &zero_mask),
+            ("empty_nan", &p_poison_all, &t_poison_all, &zero_mask),
+            ("partial_masked_nan", &masked_p_base, &masked_t, &part_mask_nan),
+        ] {
+            let cp = p_in.detach().requires_grad_();
+            let cpu_l = vfm_cosine_loss(&cp, t_in, mask, 0.75).unwrap();
+            let cpu_v = cpu_l.item::<f32>().unwrap();
+            let cpu_g = f32v(cpu_l.backward().unwrap().get(&cp).unwrap());
+
+            let gp = p_in.to_device(dev).unwrap().detach().requires_grad_();
+            let gt = t_in.to_device(dev).unwrap();
+            let gm = mask.to_device(dev).unwrap();
+            let gpu_l = vfm_cosine_loss(&gp, &gt, &gm, 0.75).unwrap();
+            let gpu_v = gpu_l.item::<f32>().unwrap();
+            assert!(
+                gpu_v.is_finite() && (gpu_v - cpu_v).abs() < 1e-4,
+                "VFM GPU value mismatch ({name}): {gpu_v} vs {cpu_v}"
+            );
+            let gpu_g = f32v(gpu_l.backward().unwrap().get(&gp).unwrap());
+            assert!(max_abs_diff(&gpu_g, &cpu_g) < 1e-4, "VFM GPU grad mismatch ({name})");
+        }
+    }
 }

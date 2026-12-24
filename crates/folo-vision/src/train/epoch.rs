@@ -41,10 +41,40 @@ struct StepInputs<'a> {
     snapshot: &'a RunningStats,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct KdReport {
+    pub(super) detector: Option<(f32, f32)>,
+    pub(super) cwd: Option<f32>,
+    pub(super) vfm: Option<f32>,
+}
+
+impl KdReport {
+    fn is_finite(self) -> bool {
+        self.detector.is_none_or(|(c, d)| c.is_finite() && d.is_finite())
+            && self.cwd.is_none_or(f32::is_finite)
+            && self.vfm.is_none_or(f32::is_finite)
+    }
+
+    fn note(self) -> String {
+        let mut p = Vec::with_capacity(4);
+        if let Some((c, d)) = self.detector {
+            p.push(format!("cls {c}"));
+            p.push(format!("dfl {d}"));
+        }
+        if let Some(w) = self.cwd {
+            p.push(format!("cwd {w}"));
+        }
+        if let Some(v) = self.vfm {
+            p.push(format!("vfm {v}"));
+        }
+        format!(" (distillation {})", p.join(", "))
+    }
+}
+
 struct StepOutcome {
     finite: bool,
     items: LossItems,
-    kd: Option<(f32, f32, Option<f32>)>,
+    kd: Option<KdReport>,
     wiou_means: (Option<f32>, Option<f32>),
     grads: Option<Grads>,
 }
@@ -147,11 +177,12 @@ impl Trainer {
         }
         let loss_cfg = self.epoch_loss_cfg(e);
         let o2o_cfg = loss_cfg.o2o_branch(self.cfg.o2o_keeps_tal);
-        let need_kd_asg = self.cfg.distill.as_ref().is_some_and(|d| d.bckd_gamma > 0.0 || d.gt_verify);
+        let need_kd_asg = self.teacher.is_some()
+            && self.cfg.distill.as_ref().is_some_and(|d| d.bckd_gamma > 0.0 || d.gt_verify);
         self.acc.zero();
         let (nb, acc_n) = (self.nb, self.accumulate);
         let decay = self.opt.groups().iter().position(|g| g.name == "decay").unwrap_or(0);
-        let (mut sum, mut kd_items) = ([0f64; 3], Vec::<(f32, f32, Option<f32>)>::new());
+        let (mut sum, mut kd_items) = ([0f64; 3], Vec::<KdReport>::new());
         let (mut finite_batches, mut window_finite, mut epoch_images) = (0usize, false, 0usize);
         let (epoch_start, skipped_before) =
             (Instant::now(), self.scaler.as_ref().map_or(0, GradScaler::skipped_steps));
@@ -202,6 +233,24 @@ impl Trainer {
                 }
             }
             let x = feed::load_batch_tensor(ctx.as_ref(), self.device, &mut batch, staged, in_dt)?;
+            let want_vfm = self.cfg.distill.as_ref().is_some_and(|d| d.has_vfm());
+            let vfm_batch = if want_vfm {
+                let _g = folo_core::no_grad();
+                let vt = batch
+                    .vfm_target
+                    .take()
+                    .ok_or_else(|| Error::Failed("missing vfm_target in batch".into()))?;
+                let vm =
+                    batch.vfm_mask.take().ok_or_else(|| Error::Failed("missing vfm_mask in batch".into()))?;
+                let [vb, vc, vh, vw] =
+                    batch.vfm_shape.ok_or_else(|| Error::Failed("missing vfm_shape in batch".into()))?;
+                Some((
+                    Tensor::from_vec(vt, [vb, vc, vh, vw])?.to_device(self.device)?,
+                    Tensor::from_vec(vm, [vb, 1, vh, vw])?.to_device(self.device)?,
+                ))
+            } else {
+                None
+            };
             let lr = self.sched.lr_at(self.sched.step(), &self.opt.groups()[decay]);
             if snapshot_dirty {
                 snapshot.recapture()?;
@@ -212,46 +261,49 @@ impl Trainer {
                 self.teacher.is_some() && self.cfg.distill.as_ref().is_some_and(|d| d.cwd_gain > 0.0);
             let want_cross_kd =
                 self.teacher.is_some() && self.cfg.distill.as_ref().is_some_and(|d| d.cross_kd_gain > 0.0);
-            let (det_out, student_pyramid, cross_out) =
-                if want_cross_kd && let (Some(t), Some(v2)) = (&self.teacher, self.model.as_v2()) {
-                    let (v2_out, s_pyr, cross_in) = {
-                        let _amp = self.scaler.is_some().then(folo_core::autocast);
-                        let (v2_out, pyr, cross_feats) = v2.forward_with_pyramid_and_cross_features(&x)?;
-                        let cross_in = match &self.distill_adapters {
-                            Some(ad) if ad.has_cross_kd() => ad.project_cross_features(&cross_feats)?,
-                            _ => cross_feats,
-                        };
-                        let s_pyr = if want_cwd {
-                            let ad = self.distill_adapters.as_ref().expect("cwd adapters");
-                            Some(ad.project_pyramid(&pyr)?)
-                        } else {
-                            None
-                        };
-                        (v2_out, s_pyr, cross_in)
+            let (det_out, student_pyramid, vfm_pred, cross_out) = if want_cross_kd
+                && let (Some(t), Some(v2)) = (&self.teacher, self.model.as_v2())
+            {
+                let (v2_out, s_pyr, vp, cross_in) = {
+                    let _amp = self.scaler.is_some().then(folo_core::autocast);
+                    let (v2_out, pyr, cross_feats) = v2.forward_with_pyramid_and_cross_features(&x)?;
+                    let cross_in = match &self.distill_adapters {
+                        Some(ad) if ad.has_cross_kd() => ad.project_cross_features(&cross_feats)?,
+                        _ => cross_feats,
                     };
-                    let co = t.cross_forward(&cross_in)?;
-                    (crate::model::DetectorOutput::from_v2(v2_out), s_pyr, Some(co))
-                } else if want_cwd {
-                    let (out, s_pyr) = {
-                        let _amp = self.scaler.is_some().then(folo_core::autocast);
-                        let (out, pyr) = self.model.forward_with_pyramid(&x)?;
-                        let ad = self.distill_adapters.as_ref().expect("cwd adapters");
-                        let s_pyr = ad.project_pyramid(&pyr)?;
-                        (out, s_pyr)
-                    };
-                    (out, Some(s_pyr), None)
-                } else {
-                    let out = {
-                        let _amp = self.scaler.is_some().then(folo_core::autocast);
-                        self.model.forward(&x)?
-                    };
-                    (out, None, None)
+                    let s_pyr = want_cwd
+                        .then(|| self.distill_adapters.as_ref().expect("cwd adapters").project_pyramid(&pyr))
+                        .transpose()?;
+                    let vp = want_vfm
+                        .then(|| self.distill_adapters.as_ref().expect("vfm adapter").project_vfm_p5(&pyr[2]))
+                        .transpose()?;
+                    (v2_out, s_pyr, vp, cross_in)
                 };
+                let co = t.cross_forward(&cross_in)?;
+                (crate::model::DetectorOutput::from_v2(v2_out), s_pyr, vp, Some(co))
+            } else if want_cwd || want_vfm {
+                let (out, s_pyr, vp) = {
+                    let _amp = self.scaler.is_some().then(folo_core::autocast);
+                    let (out, pyr) = self.model.forward_with_pyramid(&x)?;
+                    let ad = self.distill_adapters.as_ref().expect("distill adapters");
+                    let s_pyr = want_cwd.then(|| ad.project_pyramid(&pyr)).transpose()?;
+                    let vp = want_vfm.then(|| ad.project_vfm_p5(&pyr[2])).transpose()?;
+                    (out, s_pyr, vp)
+                };
+                (out, s_pyr, vp, None)
+            } else {
+                let out = {
+                    let _amp = self.scaler.is_some().then(folo_core::autocast);
+                    self.model.forward(&x)?
+                };
+                (out, None, None, None)
+            };
             drop(x);
             let (box_raw, cls_raw) =
                 (det_out.head.box_raw.to_dtype(DType::F32)?, det_out.head.cls_raw.to_dtype(DType::F32)?);
             let can_pipe = ctx.is_some()
                 && teacher_batch.is_none()
+                && vfm_pred.is_none()
                 && !(loss_cfg.golsd_weight > 0.0 && !det_out.aux_box_raw.is_empty())
                 && box_raw.device() == self.device
                 && det_out.iou_raw.as_ref().is_none_or(|t| t.device() == self.device)
@@ -282,6 +334,7 @@ impl Trainer {
                     inp,
                     teacher_batch,
                     student_pyramid,
+                    vfm_pred.zip(vfm_batch),
                     cross_out,
                     need_kd_asg,
                 )?
@@ -314,10 +367,7 @@ impl Trainer {
                 snapshot.restore()?;
                 self.consecutive_bad += 1;
                 let bad = self.consecutive_bad;
-                let kd_note = step.kd.map_or(String::new(), |(c, d, cwd)| match cwd {
-                    Some(w) => format!(" (distillation cls {c}, dfl {d}, cwd {w})"),
-                    None => format!(" (distillation cls {c}, dfl {d})"),
-                });
+                let kd_note = step.kd.map_or(String::new(), KdReport::note);
                 self.emitter.log(
                     LogLevel::Warn,
                     format!(
@@ -527,12 +577,14 @@ impl Trainer {
         Ok(StepOutcome::pipelined(finite, items, finite.then_some(grads_res).transpose()?))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_standard_step(
         &self,
         ctx: Option<&folo_gpu::GpuContext>,
         inp: StepInputs<'_>,
         teacher_batch: Option<TeacherBatch>,
         student_pyramid: Option<[Tensor; 3]>,
+        vfm_inputs: Option<(Tensor, (Tensor, Tensor))>,
         cross_out: Option<super::teacher::TeacherOutput>,
         need_kd_asg: bool,
     ) -> Result<StepOutcome> {
@@ -630,10 +682,17 @@ impl Trainer {
             }
             _ => (None, None),
         };
+        let vfm_loss_t = match (&vfm_inputs, &self.cfg.distill) {
+            (Some((pred, (vt, vm))), Some(d)) if loss.is_finite() && d.vfm_gain > 0.0 => {
+                Some(crate::loss::distill::vfm_cosine_loss(pred, vt, vm, d.vfm_gain)?)
+            }
+            _ => None,
+        };
         drop((
             kd_asg,
             teacher_batch,
             student_pyramid,
+            vfm_inputs,
             cross_out,
             inp.iou_raw,
             inp.aux_box_raw,
@@ -662,27 +721,23 @@ impl Trainer {
             inp.n,
         )?;
         let bn_probe = inp.snapshot.prepare_live_finite_check()?;
-        let (iou_val, cwd_val, bn_finite) = {
+        let (iou_val, cwd_val, vfm_val, bn_finite) = {
             let bn_dev = match &bn_probe {
                 LiveFiniteCheck::DeviceScalar(s) if s.device() == self.device => Some(s),
                 _ => None,
             };
-            let mut batch_dl: Vec<&Tensor> = Vec::with_capacity(3);
-            let mut iou_idx = None;
-            let mut cwd_idx = None;
-            let mut bn_idx = None;
+            let mut batch_dl: Vec<&Tensor> = Vec::with_capacity(4);
+            let (mut iou_idx, mut cwd_idx, mut vfm_idx, mut bn_idx) = (None, None, None, None);
             if ctx.is_some() {
-                if let Some(l) = &iou_loss
-                    && l.device() == self.device
+                for (slot, term) in
+                    [(&mut iou_idx, &iou_loss), (&mut cwd_idx, &cwd_loss_t), (&mut vfm_idx, &vfm_loss_t)]
                 {
-                    iou_idx = Some(batch_dl.len());
-                    batch_dl.push(l);
-                }
-                if let Some(l) = &cwd_loss_t
-                    && l.device() == self.device
-                {
-                    cwd_idx = Some(batch_dl.len());
-                    batch_dl.push(l);
+                    if let Some(l) = term
+                        && l.device() == self.device
+                    {
+                        *slot = Some(batch_dl.len());
+                        batch_dl.push(l);
+                    }
                 }
                 if let Some(s) = bn_dev
                     && !batch_dl.is_empty()
@@ -696,48 +751,40 @@ impl Trainer {
             } else {
                 Vec::new()
             };
-            let iv = match (iou_idx, &iou_loss) {
-                (Some(i), _) => Some(host[i].item::<f32>()?),
-                (None, Some(l)) => Some(l.item::<f32>()?),
-                (None, None) => None,
-            };
-            let cv = match (cwd_idx, &cwd_loss_t) {
-                (Some(i), _) => Some(host[i].item::<f32>()?),
-                (None, Some(l)) => Some(l.item::<f32>()?),
-                (None, None) => None,
+            let read = |idx: Option<usize>, term: &Option<Tensor>| -> Result<Option<f32>> {
+                Ok(match (idx, term) {
+                    (Some(i), _) => Some(host[i].item::<f32>()?),
+                    (None, Some(l)) => Some(l.item::<f32>()?),
+                    (None, None) => None,
+                })
             };
             let bn_ok = match (bn_idx, bn_probe) {
                 (Some(i), _) => host[i].item::<f32>()?.is_finite(),
                 (None, LiveFiniteCheck::Ready(ok)) => ok,
                 (None, LiveFiniteCheck::DeviceScalar(s)) => s.item::<f32>()?.is_finite(),
             };
-            (iv, cv, bn_ok)
+            (read(iou_idx, &iou_loss)?, read(cwd_idx, &cwd_loss_t)?, read(vfm_idx, &vfm_loss_t)?, bn_ok)
         };
-        let iou_ok = match (iou_loss, iou_val) {
-            (Some(l_iou), Some(v)) if v.is_finite() => {
-                loss.total = loss.total.add(&l_iou)?;
-                loss.total_value += v;
-                true
+        let mut extra_ok = true;
+        for (term, val) in [(iou_loss, iou_val), (cwd_loss_t, cwd_val), (vfm_loss_t, vfm_val)] {
+            match (term, val) {
+                (Some(t), Some(v)) if v.is_finite() => {
+                    loss.total = loss.total.add(&t)?;
+                    loss.total_value += v;
+                }
+                (Some(_), _) => extra_ok = false,
+                (None, _) => {}
             }
-            (Some(_), _) => false,
-            (None, _) => true,
-        };
-        let cwd_ok = match (cwd_loss_t, cwd_val) {
-            (Some(l_cwd), Some(v)) if v.is_finite() => {
-                loss.total = loss.total.add(&l_cwd)?;
-                loss.total_value += v;
-                true
-            }
-            (Some(_), _) => false,
-            (None, _) => true,
-        };
-        let cwd_item = cwd_val.map(|v| v / inp.n.max(1) as f32);
-        let kd = kd.map(|k| (k.cls, k.dfl, cwd_item));
-        let finite = loss.is_finite()
-            && kd.is_none_or(|(c, d, w)| c.is_finite() && d.is_finite() && w.is_none_or(f32::is_finite))
-            && iou_ok
-            && cwd_ok
-            && bn_finite;
+        }
+        let inv_n = 1.0 / inp.n.max(1) as f32;
+        let cwd_item = cwd_val.map(|v| v * inv_n);
+        let vfm_item = vfm_val.map(|v| v * inv_n);
+        let kd = (kd.is_some() || cwd_item.is_some() || vfm_item.is_some()).then(|| KdReport {
+            detector: kd.map(|k| (k.cls, k.dfl)),
+            cwd: cwd_item,
+            vfm: vfm_item,
+        });
+        let finite = loss.is_finite() && kd.is_none_or(KdReport::is_finite) && extra_ok && bn_finite;
         let grads = finite.then(|| backward_with_scaler(&loss.total, self.scaler.as_ref())).transpose()?;
         let (items, wiou_means) = (loss.items, (loss.mean_iou_loss, loss.mean_iou_loss_o2o));
         drop((loss, inp.out));
@@ -853,18 +900,32 @@ impl Trainer {
     }
 }
 
-pub(super) fn distill_line(e: u32, items: &[(f32, f32, Option<f32>)]) -> String {
-    let has_cwd = items.iter().any(|(_, _, w)| w.is_some());
-    let mean = |s: &[(f32, f32, Option<f32>)]| {
+pub(super) fn distill_line(e: u32, items: &[KdReport]) -> String {
+    let has_det = items.iter().any(|r| r.detector.is_some());
+    let has_cwd = items.iter().any(|r| r.cwd.is_some());
+    let has_vfm = items.iter().any(|r| r.vfm.is_some());
+    let mean = |s: &[KdReport]| {
         let n = s.len().max(1) as f64;
-        let sum = s.iter().fold([0f64; 3], |a, &(c, d, w)| {
-            [a[0] + c as f64, a[1] + d as f64, a[2] + w.unwrap_or(0.0) as f64]
+        let sum = s.iter().fold([0f64; 4], |a, r| {
+            let (c, d) = r.detector.unwrap_or((0.0, 0.0));
+            [
+                a[0] + c as f64,
+                a[1] + d as f64,
+                a[2] + r.cwd.unwrap_or(0.0) as f64,
+                a[3] + r.vfm.unwrap_or(0.0) as f64,
+            ]
         });
-        if has_cwd {
-            format!("cls {:.5} dfl {:.5} cwd {:.5}", sum[0] / n, sum[1] / n, sum[2] / n)
-        } else {
-            format!("cls {:.5} dfl {:.5}", sum[0] / n, sum[1] / n)
+        let mut parts = Vec::with_capacity(3);
+        if has_det {
+            parts.push(format!("cls {:.5} dfl {:.5}", sum[0] / n, sum[1] / n));
         }
+        if has_cwd {
+            parts.push(format!("cwd {:.5}", sum[2] / n));
+        }
+        if has_vfm {
+            parts.push(format!("vfm {:.5}", sum[3] / n));
+        }
+        parts.join(" ")
     };
     let q = items.len().div_ceil(4);
     format!(

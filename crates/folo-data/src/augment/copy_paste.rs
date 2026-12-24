@@ -8,6 +8,7 @@ use crate::bbox::BBox;
 use crate::buffers::scratch_u32;
 use crate::image::{Image, Sample};
 use crate::rng::Rng;
+use crate::vfm::PasteOp;
 
 /// Maximum allowed Intersection-over-existing-Area (IoA) between a pasted box and any existing target box.
 /// Candidates exceeding this threshold are skipped so existing objects are not obliterated.
@@ -120,6 +121,17 @@ fn blit_crop(
 /// any valid box), applying mild random scaling, enforcing `filter`, and skipping any candidate whose [`box_ioa`]
 /// with an existing box in `dst` exceeds [`MAX_IOA`] (`0.5`).
 pub fn copy_paste(dst: &mut Sample, donor: &Sample, filter: &BoxFilter, rng: &mut Rng) {
+    copy_paste_recording(dst, donor, filter, rng, None);
+}
+
+/// [`copy_paste`], optionally recording each accepted paste rectangle for VFM feature alignment.
+pub(crate) fn copy_paste_recording(
+    dst: &mut Sample,
+    donor: &Sample,
+    filter: &BoxFilter,
+    rng: &mut Rng,
+    mut ops: Option<&mut Vec<PasteOp>>,
+) {
     let (dw, dh) = (dst.image.width, dst.image.height);
     let (sw, sh) = (donor.image.width, donor.image.height);
     if dw == 0 || dh == 0 || sw == 0 || sh == 0 || donor.boxes.is_empty() {
@@ -178,6 +190,9 @@ pub fn copy_paste(dst: &mut Sample, donor: &Sample, filter: &BoxFilter, rng: &mu
         }
 
         blit_crop(&donor.image, crop, &mut dst.image, dx0, dy0, tw, th);
+        if let Some(out) = ops.as_deref_mut() {
+            out.push(PasteOp { src: crop, dst: [dx0, dy0, dx0 + tw, dy0 + th] });
+        }
         dst.boxes.push(cand);
     }
 }

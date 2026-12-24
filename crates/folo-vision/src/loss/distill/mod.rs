@@ -7,6 +7,7 @@ mod cwd;
 mod fused;
 #[cfg(test)]
 mod tests;
+mod vfm;
 
 use folo_core::{DType, Error, Result, Tensor, no_grad};
 use serde::{Deserialize, Serialize};
@@ -20,9 +21,12 @@ pub use cross_kd::{
 };
 pub use cwd::cwd_loss;
 pub use fused::{distill_loss_fused, distill_loss_fused_with_context, fused_supported};
+pub use vfm::{vfm_cosine_loss, vfm_p5_cosine_loss};
 
 /// Default CWD spatial softmax temperature (`4.0`).
 pub const DEFAULT_CWD_TEMPERATURE: f32 = 4.0;
+/// Default VFM P5 cosine feature distillation gain (`1.0`) when `--vfm-dir` is enabled on the CLI.
+pub const DEFAULT_VFM_GAIN: f32 = 1.0;
 
 fn is_zero_f32(v: &f32) -> bool {
     *v == 0.0
@@ -63,6 +67,14 @@ pub struct DistillConfig {
     /// Spatial softmax temperature `T` (`0.05..=100.0`, default `4.0`) for [`cwd_loss`].
     #[serde(skip_serializing_if = "is_default_cwd_temperature")]
     pub cwd_temperature: f32,
+    /// Optional `.fvfm` Vision Foundation Model dense feature bank directory (or comma-separated list of
+    /// directories sharing `(grid_h, grid_w, channels)`). May be used standalone without `teacher` or combined
+    /// with a detector teacher.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vfm_dir: Option<String>,
+    /// Precomputed VFM P5 cosine feature distillation gain (`0.0` = disabled; `0.0..=MAX_GAIN`).
+    #[serde(skip_serializing_if = "is_zero_f32")]
+    pub vfm_gain: f32,
 }
 
 impl Default for DistillConfig {
@@ -77,6 +89,8 @@ impl Default for DistillConfig {
             cross_kd_gain: 0.0,
             cwd_gain: 0.0,
             cwd_temperature: DEFAULT_CWD_TEMPERATURE,
+            vfm_dir: None,
+            vfm_gain: 0.0,
         }
     }
 }
@@ -92,16 +106,29 @@ impl DistillConfig {
         Self { teacher: teacher.into(), ..Self::default() }
     }
 
+    /// Standalone VFM dense feature distillation settings (no detector teacher).
+    pub fn new_vfm(vfm_dir: impl Into<String>, vfm_gain: f32) -> Self {
+        Self { vfm_dir: Some(vfm_dir.into()), vfm_gain, ..Self::default() }
+    }
+
+    /// Whether a frozen detector teacher (or multi-teacher ensemble) is configured.
+    pub fn has_teacher(&self) -> bool {
+        !self.teacher.trim().is_empty()
+    }
+
+    /// Whether precomputed VFM P5 dense feature distillation is active.
+    pub fn has_vfm(&self) -> bool {
+        self.vfm_gain > 0.0 && self.vfm_dir.as_deref().is_some_and(|s| !s.trim().is_empty())
+    }
+
     /// Validate distillation settings.
     pub fn validate(&self) -> std::result::Result<(), String> {
-        if self.teacher.trim().is_empty() {
-            return Err("distill.teacher must name a .folo weights file or published weights".into());
-        }
         for (name, v, lo, hi, fmt_range) in [
             ("distill.cls_gain", self.cls_gain, 0.0, MAX_GAIN, None),
             ("distill.dfl_gain", self.dfl_gain, 0.0, MAX_GAIN, None),
             ("distill.cross_kd_gain", self.cross_kd_gain, 0.0, MAX_GAIN, None),
             ("distill.cwd_gain", self.cwd_gain, 0.0, MAX_GAIN, None),
+            ("distill.vfm_gain", self.vfm_gain, 0.0, MAX_GAIN, None),
             ("distill.temperature", self.temperature, *TEMPERATURE.start(), *TEMPERATURE.end(), None),
             ("distill.cwd_temperature", self.cwd_temperature, *TEMPERATURE.start(), *TEMPERATURE.end(), None),
             ("distill.bckd_gamma", self.bckd_gamma, 0.0, 5.0, Some("in 0..=5")),
@@ -111,6 +138,28 @@ impl DistillConfig {
                     Some(r) => format!("{name} must be {r}, got {v}"),
                     None => format!("{name} must be a number from {lo} to {hi}, got {v}"),
                 });
+            }
+        }
+        if let Some(dir) = &self.vfm_dir
+            && dir.trim().is_empty()
+        {
+            return Err("distill.vfm_dir must not be empty".into());
+        }
+        if self.vfm_gain > 0.0 && self.vfm_dir.as_deref().is_none_or(|s| s.trim().is_empty()) {
+            return Err("distill.vfm_gain > 0 requires distill.vfm_dir to be set".into());
+        }
+        if !self.has_teacher() {
+            if !self.has_vfm() {
+                return Err(
+                    "distill.teacher must name a .folo weights file or published weights (or set distill.vfm_dir and distill.vfm_gain > 0)"
+                        .into(),
+                );
+            }
+            if self.cwd_gain > 0.0 {
+                return Err("distill.cwd_gain > 0 requires distill.teacher to be set".into());
+            }
+            if self.cross_kd_gain > 0.0 {
+                return Err("distill.cross_kd_gain > 0 requires distill.teacher to be set".into());
             }
         }
         Ok(())

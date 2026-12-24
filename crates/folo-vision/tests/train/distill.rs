@@ -433,3 +433,224 @@ fn multi_teacher_ensemble_training_and_cwd_resume_override() {
         log_messages(&log).iter().any(|l| l.starts_with("epoch 2: distillation cls") && l.contains("cwd "))
     );
 }
+
+fn write_tiny_vfm_bank(dir: &Path, grid_h: usize, grid_w: usize, channels: usize, files: &[String]) {
+    std::fs::create_dir_all(dir).unwrap();
+    let elems = grid_h * grid_w * channels;
+    let record_bytes = 4 + elems;
+    let scale = 1.0f32 / 64.0;
+    let mut bin = Vec::with_capacity(files.len() * record_bytes);
+    for (slot, _) in files.iter().enumerate() {
+        bin.extend_from_slice(&scale.to_le_bytes());
+        for gy in 0..grid_h {
+            for gx in 0..grid_w {
+                for c in 0..channels {
+                    let v = (((slot + 1) * 7 + gy * 13 + gx * 19 + c * 29) % 101) as f32 / 100.0 - 0.5;
+                    let q = (v / scale).round().clamp(-127.0, 127.0) as i8;
+                    bin.push(q as u8);
+                }
+            }
+        }
+    }
+    let meta = serde_json::json!({
+        "version": 1,
+        "model": "vit_large_patch14_reg4_dinov2.lvd142m",
+        "license": "Apache-2.0",
+        "grid_h": grid_h,
+        "grid_w": grid_w,
+        "channels": channels,
+        "dtype": "i8",
+        "layout": "hwc",
+        "count": files.len(),
+        "record_bytes": record_bytes,
+        "files": files,
+    });
+    std::fs::write(dir.join("meta.json"), serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
+    std::fs::write(dir.join("features.bin"), bin).unwrap();
+}
+
+#[test]
+fn folo2_vfm_standalone_and_combined_kd_resume_and_zero_export_cost() {
+    use folo_data::{Dataset, ImageFormat, Split};
+    use folo_nn::Module;
+    use folo_nn::io::{FloatDType, FoloFile, ModelFile};
+
+    let dir = TestDir::new("distill-vfm");
+    let ds_dir = dir.join("yolo-ds");
+    folo_data::synthetic::write_yolo(
+        &shapes_cfg(4, 2, 64, 31, &["circle", "square"]),
+        &ds_dir,
+        ImageFormat::Png,
+    )
+    .unwrap();
+    let loaded = folo_data::open(&ds_dir).unwrap();
+    let train_split = std::sync::Arc::new(loaded.split(Split::Train).clone());
+    let val_split = std::sync::Arc::new(loaded.split(Split::Val).clone());
+    let disk_data = TrainData { train: train_split.clone(), val: val_split, classes: loaded.classes.clone() };
+
+    // Populate a `.fvfm` bank covering 3 of the 4 train images (1 intentionally missing -> mask == 0).
+    let files: Vec<String> = (0..train_split.len().saturating_sub(1))
+        .map(|i| train_split.image_path(i).unwrap().file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(files.len(), 3);
+    let vfm_dir = dir.join("vfm_bank");
+    write_tiny_vfm_bank(&vfm_dir, 4, 4, 12, &files);
+    let vfm_spec = vfm_dir.to_string_lossy().into_owned();
+
+    // Baseline student param count (unfused & fused).
+    let baseline_n = FoloV2Model::new(FoloV2Config::new("n", 2).unwrap()).unwrap();
+    let baseline_params = baseline_n.num_parameters();
+    let mut baseline_fused = FoloV2Model::new(FoloV2Config::new("n", 2).unwrap()).unwrap();
+    baseline_fused.fuse().unwrap();
+    let baseline_fused_params = baseline_fused.num_parameters();
+
+    // 1. Standalone VFM KD WITHOUT a detector teacher (`teacher == ""`): bit-exact resume + adapter updates.
+    let vfm_cfg = TrainConfig {
+        batch: 2,
+        nbs: 2,
+        workers: 2,
+        distill: Some(DistillConfig::new_vfm(vfm_spec.clone(), 1.0)),
+        ..micro_v2(2)
+    };
+    let init_ad = std::cell::RefCell::new(Vec::new());
+    let init_stu = std::cell::RefCell::new(Vec::new());
+    let (dir_a, dir_b) = (dir.join("vfm-a"), dir.join("vfm-b"));
+    let (log_a, log_b2) = run_and_assert_resume_bit_exact_with(
+        vfm_cfg.clone(),
+        &disk_data,
+        &dir_a,
+        &dir_b,
+        "standalone VFM P5 KD",
+        |t| {
+            let ad = t.distill_adapters().expect("vfm_p5 adapter attached");
+            assert!(ad.has_vfm() && !ad.has_cwd() && !ad.has_cross_kd());
+            let opt_names: Vec<&str> =
+                t.param_groups().iter().flat_map(|g| g.params.iter().map(|(n, _)| n.as_str())).collect();
+            for (name, _) in ad.named_parameters() {
+                assert!(opt_names.contains(&name.as_str()), "missing {name} in optimizer");
+            }
+            if let Some(ema) = t.ema_detector() {
+                assert!(!ema.named_tensors().iter().any(|nt| nt.name.starts_with("distill_adapter.")));
+            }
+            *init_ad.borrow_mut() = module_bits(ad);
+            *init_stu.borrow_mut() = module_bits(t.detector());
+        },
+        |resumed| {
+            let ad = resumed.distill_adapters().expect("resumed trainer keeps vfm_p5 adapter");
+            assert!(ad.has_vfm() && !ad.has_cwd() && !ad.has_cross_kd());
+            assert_ne!(module_bits(ad), *init_ad.borrow(), "vfm_p5 adapter weights must update");
+            assert_ne!(module_bits(resumed.detector()), *init_stu.borrow(), "student weights must update");
+        },
+    );
+    let msgs_a = log_messages(&log_a);
+    assert!(
+        msgs_a.iter().any(
+            |l| l.contains("VFM dense feature distillation") && l.contains("matched 3/4 training images")
+        )
+    );
+    assert!(msgs_a.iter().any(|l| l.starts_with("epoch 1: distillation vfm ") && !l.contains(" cls ")));
+    assert!(log_messages(&log_b2).iter().any(|l| l.starts_with("epoch 2: distillation vfm ")));
+
+    // Checkpoint persists `distill_adapter.vfm_p5.*` and NEVER `ema.distill_adapter.*`; exports strip it completely.
+    let ckpt = dir_a.join("weights/last.folo");
+    let ckpt_file = ModelFile::open(&ckpt).unwrap();
+    let ckpt_names: Vec<&str> = ckpt_file.tensor_infos().iter().map(|i| i.name.as_str()).collect();
+    assert!(ckpt_names.contains(&"distill_adapter.vfm_p5.weight"));
+    assert!(ckpt_names.contains(&"distill_adapter.vfm_p5.bias"));
+    assert!(!ckpt_names.iter().any(|n| n.starts_with("ema.distill_adapter.")));
+
+    let direct_det = folo_vision::model::Detector::open(&ckpt).unwrap();
+    assert_eq!(direct_det.num_parameters(), baseline_params);
+    let probe = folo_core::Tensor::randn([1, 3, 64, 64], 0.0, 1.0, &mut folo_core::rng::Rng::seed(99));
+    let ref_det = folo_vision::model::Detector::open(&ckpt).unwrap();
+    ref_det.set_training(false);
+    let ref_out = ref_det.forward(&probe).unwrap();
+
+    let fused_out = dir.join("vfm-exported-fused.folo");
+    direct_det.as_v2().unwrap().export(&fused_out, FloatDType::F32).unwrap();
+    let unfused_out = dir.join("vfm-exported-unfused.folo");
+    FoloFile::open(&ckpt).unwrap().export(&unfused_out, FloatDType::F32, false).unwrap();
+    for (name, path, want_params) in [
+        ("vfm-exported-fused.folo", &fused_out, baseline_fused_params),
+        ("vfm-exported-unfused.folo", &unfused_out, baseline_params),
+    ] {
+        let ef = ModelFile::open(path).unwrap();
+        assert!(!ef.tensor_infos().iter().any(|i| i.name.contains("distill_adapter")), "{name}");
+        let det = folo_vision::model::Detector::open(path).unwrap();
+        assert_eq!(det.num_parameters(), want_params, "{name}");
+        det.set_training(false);
+        let out = det.forward(&probe).unwrap();
+        let a = ref_out.head.cls_raw.to_vec::<f32>().unwrap();
+        let b = out.head.cls_raw.to_vec::<f32>().unwrap();
+        let max_d = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+        assert!(max_d < 1e-4, "{name}: exported inference output diverged ({max_d})");
+    }
+
+    // 2. Standalone VFM with MuSGD differs from no-distill baseline.
+    let plain_musgd_cfg = TrainConfig {
+        batch: 2,
+        nbs: 2,
+        workers: 0,
+        optimizer: OptimizerChoice::Musgd,
+        lr0: 0.01,
+        ..micro_v2(1)
+    };
+    let vfm_musgd_cfg = TrainConfig {
+        distill: Some(DistillConfig::new_vfm(vfm_spec.clone(), 1.0)),
+        ..plain_musgd_cfg.clone()
+    };
+    let mut t_plain = Trainer::new(plain_musgd_cfg, disk_data.clone(), TrainOptions::default()).unwrap();
+    t_plain.run().unwrap();
+    let mut t_vfm_m = Trainer::new(vfm_musgd_cfg, disk_data.clone(), TrainOptions::default()).unwrap();
+    t_vfm_m.run().unwrap();
+    assert_ne!(weights_hash(&t_plain), weights_hash(&t_vfm_m));
+
+    // 3. Combined `--teacher` (CWD) + `--vfm-dir` (VFM P5) training & bit-exact resume.
+    let teacher_s = v2_teacher_scale_file(&dir, "s", 2, 303);
+    let mut comb_d = DistillConfig::new(&teacher_s);
+    comb_d.cwd_gain = 0.5;
+    comb_d.vfm_dir = Some(vfm_spec.clone());
+    comb_d.vfm_gain = 1.0;
+    let comb_cfg = TrainConfig { batch: 2, nbs: 2, workers: 0, distill: Some(comb_d), ..micro_v2(2) };
+    let (log_comb, _) = run_and_assert_resume_bit_exact_with(
+        comb_cfg,
+        &disk_data,
+        &dir.join("comb-a"),
+        &dir.join("comb-b"),
+        "combined CWD + VFM P5 KD",
+        |t| {
+            let ad = t.distill_adapters().expect("cwd + vfm adapters attached");
+            assert!(ad.has_cwd() && ad.has_vfm());
+        },
+        |_| {},
+    );
+    let comb_msgs = log_messages(&log_comb);
+    assert!(
+        comb_msgs
+            .iter()
+            .any(|l| l.starts_with("epoch 1: distillation cls") && l.contains("cwd ") && l.contains("vfm "))
+    );
+
+    // 4. Enabling standalone VFM on resume from a non-distilled checkpoint via `ResumeOverrides::distill`.
+    let res_dir = dir.join("resume-enable-vfm");
+    Trainer::new(
+        TrainConfig { batch: 2, nbs: 2, workers: 0, ..micro_v2(2) },
+        disk_data.clone(),
+        TrainOptions { after_epoch: Some(Box::new(StopAfter(1))), ..train_opts(Some(&res_dir)).0 },
+    )
+    .unwrap()
+    .run()
+    .unwrap();
+    let (opts_r, log_r) = train_opts(Some(&res_dir));
+    let mut resumed = Trainer::resume(
+        res_dir.join("weights/last.folo"),
+        disk_data,
+        opts_r,
+        ResumeOverrides { distill: Some(DistillConfig::new_vfm(vfm_spec, 0.8)), ..Default::default() },
+    )
+    .unwrap();
+    assert!(resumed.distill_adapters().is_some_and(|a| a.has_vfm() && !a.has_cwd()));
+    let summary = resumed.run().unwrap();
+    assert_eq!(summary.epochs_completed, 2);
+    assert!(log_messages(&log_r).iter().any(|l| l.starts_with("epoch 2: distillation vfm ")));
+}

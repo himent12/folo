@@ -32,7 +32,7 @@ fn make_adapter_conv(c_in: usize, c_out: usize, rng: &mut Rng) -> Result<Conv2d>
     Ok(conv)
 }
 
-fn forward_adapter_conv(conv: &Conv2d, x: &Tensor) -> Result<Tensor> {
+pub(super) fn forward_adapter_conv(conv: &Conv2d, x: &Tensor) -> Result<Tensor> {
     if x.dtype() != conv.weight.dtype() && folo_core::autocast_dtype().is_none() {
         conv.forward(&x.to_dtype(conv.weight.dtype())?)
     } else {
@@ -40,10 +40,11 @@ fn forward_adapter_conv(conv: &Conv2d, x: &Tensor) -> Result<Tensor> {
     }
 }
 
-/// Training-only `1×1` Conv2d channel projection adapters for CWD neck distillation and cross-scale
-/// FOLO v2 CrossKD.
+/// Training-only `1×1` Conv2d channel projection adapters for CWD neck distillation, cross-scale
+/// FOLO v2 CrossKD, and precomputed VFM P5 dense feature distillation.
 ///
-/// Tensor names follow `distill_adapter.{cwd,cross_box,cross_cls}.{p3,p4,p5}.{weight,bias}`.
+/// Tensor names follow `distill_adapter.{cwd,cross_box,cross_cls}.{p3,p4,p5}.{weight,bias}` and
+/// `distill_adapter.vfm_p5.{weight,bias}`.
 pub struct DistillAdapters {
     /// Per-level `[P3, P4, P5]` `1×1` Conv2d projections `C_s[l] -> C_t[l]` for CWD neck features.
     pub cwd: Option<[Conv2d; 3]>,
@@ -51,6 +52,8 @@ pub struct DistillAdapters {
     pub cross_box: Option<[Conv2d; 3]>,
     /// Per-level `[P3, P4, P5]` `1×1` Conv2d projections `c_cls_s -> c_cls_t` for cross-scale CrossKD.
     pub cross_cls: Option<[Conv2d; 3]>,
+    /// Optional `1×1` Conv2d projection `C_P5_student -> C_vfm` for precomputed VFM P5 distillation.
+    pub vfm_p5: Option<Conv2d>,
 }
 
 impl DistillAdapters {
@@ -62,6 +65,16 @@ impl DistillAdapters {
     pub fn new(
         cwd_channels: Option<([usize; 3], [usize; 3])>,
         cross_kd_widths: Option<((usize, usize), (usize, usize))>,
+        rng: &mut Rng,
+    ) -> Result<Self> {
+        Self::new_with_vfm(cwd_channels, cross_kd_widths, None, rng)
+    }
+
+    /// Like [`Self::new`], also attaching `vfm_p5` (`C_P5_student -> C_vfm`) when `vfm_channels` is `Some`.
+    pub fn new_with_vfm(
+        cwd_channels: Option<([usize; 3], [usize; 3])>,
+        cross_kd_widths: Option<((usize, usize), (usize, usize))>,
+        vfm_channels: Option<(usize, usize)>,
         rng: &mut Rng,
     ) -> Result<Self> {
         let cwd = match cwd_channels {
@@ -87,7 +100,11 @@ impl DistillAdapters {
             ),
             _ => (None, None),
         };
-        Ok(Self { cwd, cross_box, cross_cls })
+        let vfm_p5 = match vfm_channels {
+            Some((s_p5, vfm_c)) => Some(make_adapter_conv(s_p5, vfm_c, rng)?),
+            None => None,
+        };
+        Ok(Self { cwd, cross_box, cross_cls, vfm_p5 })
     }
 
     /// Build [`DistillAdapters`] deterministically from a run's `seed` (without touching the student
@@ -97,14 +114,24 @@ impl DistillAdapters {
         cross_kd_widths: Option<((usize, usize), (usize, usize))>,
         seed: u64,
     ) -> Result<Option<Self>> {
+        Self::from_seed_with_vfm(cwd_channels, cross_kd_widths, None, seed)
+    }
+
+    /// Like [`Self::from_seed`], also attaching `vfm_p5` when `vfm_channels` is `Some((p5_ch, vfm_ch))`.
+    pub fn from_seed_with_vfm(
+        cwd_channels: Option<([usize; 3], [usize; 3])>,
+        cross_kd_widths: Option<((usize, usize), (usize, usize))>,
+        vfm_channels: Option<(usize, usize)>,
+        seed: u64,
+    ) -> Result<Option<Self>> {
         let mut rng = Rng::seed(seed ^ ADAPTER_SEED_SALT);
-        let ad = Self::new(cwd_channels, cross_kd_widths, &mut rng)?;
+        let ad = Self::new_with_vfm(cwd_channels, cross_kd_widths, vfm_channels, &mut rng)?;
         Ok((!ad.is_empty()).then_some(ad))
     }
 
     /// True when no adapters were constructed.
     pub fn is_empty(&self) -> bool {
-        self.cwd.is_none() && self.cross_box.is_none() && self.cross_cls.is_none()
+        self.cwd.is_none() && self.cross_box.is_none() && self.cross_cls.is_none() && self.vfm_p5.is_none()
     }
 
     /// True when CWD neck feature projection adapters are present.
@@ -115,6 +142,19 @@ impl DistillAdapters {
     /// True when cross-scale CrossKD head feature projection adapters are present.
     pub fn has_cross_kd(&self) -> bool {
         self.cross_box.is_some() || self.cross_cls.is_some()
+    }
+
+    /// True when the P5 VFM projection adapter is present.
+    pub fn has_vfm(&self) -> bool {
+        self.vfm_p5.is_some()
+    }
+
+    /// Project student P5 features (`[B, C_P5, H/32, W/32]`) into VFM channel space `[B, C_vfm, H/32, W/32]`.
+    pub fn project_vfm_p5(&self, p5: &Tensor) -> Result<Tensor> {
+        let Some(conv) = &self.vfm_p5 else {
+            return Err(Error::Invalid("DistillAdapters::project_vfm_p5: VFM adapter is not enabled".into()));
+        };
+        forward_adapter_conv(conv, p5)
     }
 
     /// Project student `[P3, P4, P5]` neck features into teacher neck channel widths for [`super::cwd_loss`].
@@ -175,6 +215,9 @@ impl Module for DistillAdapters {
             for (name, conv) in CROSS_CLS_NAMES.iter().zip(cc) {
                 f(name, conv);
             }
+        }
+        if let Some(vfm) = &self.vfm_p5 {
+            f("distill_adapter.vfm_p5", vfm);
         }
     }
 }

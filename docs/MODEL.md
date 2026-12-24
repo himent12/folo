@@ -1342,15 +1342,18 @@ Opt-in (`amp = true`, `folo train --amp`; default `false`), as `torch.autocast` 
   first steps of a run usually overflow at `2^16` and are skipped while the scale backs off (2–5 steps).
 
 ### 8.9 Distillation (`distill`, opt-in)
-Dense distillation from a frozen teacher (or multi-teacher ensemble): `TrainConfig.distill = { teacher, cls_gain, dfl_gain, temperature, ... }`
-(`folo train --teacher <file, published name, or comma-separated list>`, `--set distill.<key>=<value>`). Absent (the
-default, and not written to `folo.train` or `config.json`), training is §8.3 exactly. Inference, export, `.folo` weights
-files and the HTTP API do not change: the teacher and any training-only `1×1` projection adapters exist only in the trainer
-(and in training checkpoints under `distill_adapter.*` for bit-exact `--resume`; never in `ema.*` or exported inference weights).
+Dense distillation from a frozen detector teacher (or multi-teacher ensemble) and/or precomputed Vision Foundation Model
+(VFM) P5 dense feature banks: `TrainConfig.distill = { teacher, cls_gain, dfl_gain, temperature, vfm_dir, vfm_gain, ... }`
+(`folo train --teacher <file, published name, or comma-separated list> [--vfm-dir <dir[,dir2]>]`, `--set distill.<key>=<value>`).
+Standalone VFM distillation (`--vfm-dir` + `vfm_gain > 0`, with `teacher` omitted/empty) is supported without a detector
+teacher, and both may be combined in the same run. Absent (the default, and not written to `folo.train` or `config.json`),
+training is §8.3 exactly. Inference, export, `.folo` weights files and the HTTP API do not change: the teacher and any
+training-only `1×1` projection adapters exist only in the trainer (and in training checkpoints under `distill_adapter.*` for
+bit-exact `--resume`; never in `ema.*` or exported inference weights).
 
 | key | default | notes |
 |---|---|---|
-| `teacher` | (required) | a `.folo` file, a published name (`folo weights pull`), or a comma-separated list (`path1.folo,path2.folo`) for equal-weight F32 logit ensembling (a raw string that names an existing file is treated as a single path even if it contains a comma); every teacher needs the student's `nc`, `reg_max`, `dfl_margin` and strides |
+| `teacher` | `""` | a `.folo` file, a published name (`folo weights pull`), or a comma-separated list (`path1.folo,path2.folo`) for equal-weight F32 logit ensembling (a raw string that names an existing file is treated as a single path even if it contains a comma); every teacher needs the student's `nc`, `reg_max`, `dfl_margin` and strides; optional when `vfm_gain > 0` |
 | `cls_gain` | 0.5 | `λc`, 0 to 1e6 |
 | `dfl_gain` | 1.5 | `λd`, 0 to 1e6 |
 | `temperature` | 4.0 | `T`, 0.05 to 100 (DFL term only; 4 beat 1 on the proxy, docs/notes/hill/r4-distill.md) |
@@ -1359,6 +1362,8 @@ files and the HTTP API do not change: the teacher and any training-only `1×1` p
 | `cross_kd_gain` | 0.0 | opt-in Box + Cls CrossKD loss weight for any `folo2-*` teacher/student pair (`0` to `1e6`); uses the zero-adapter fast path when `c_box` and `c_cls` match (e.g. `folo2-s → folo2-n`), and automatically attaches training-only `1×1` Conv2d adapters (`distill_adapter.cross_{box,cls}.{p3,p4,p5}`) across mismatched scales (e.g. `folo2-l → folo2-n`) before running the frozen teacher head tail |
 | `cwd_gain` | 0.0 | opt-in Channel-Wise Knowledge Distillation (CWD, Shu et al. ICCV 2021) gain (`0` to `1e6`) on `[P3, P4, P5]` pre-head neck features via training-only `1×1` Conv2d adapters (`distill_adapter.cwd.{p3,p4,p5}`) |
 | `cwd_temperature` | 4.0 | spatial softmax temperature `T_cwd ∈ [0.05, 100]` for `cwd_loss` (omitted from serde JSON at the default `4.0`) |
+| `vfm_dir` | none | optional `.fvfm` v1 precomputed VFM feature-bank directory, or comma-separated list of directories with identical `(grid_h, grid_w, channels)` (docs/DATA.md, `VfmStore`; required when `vfm_gain > 0`) |
+| `vfm_gain` | 0.0 | opt-in P5 dense VFM cosine distillation gain (`0` to `1e6`; `folo train --vfm-dir` defaults it to `1.0` unless overridden by `--set distill.vfm_gain=...`) |
 
 **Teacher (and multi-teacher ensembles).** Loaded once when the trainer is built (a new run and a resume alike; a missing
 file fails the run with an error naming `distill.teacher`; a resume may also turn distillation on or change it,
@@ -1394,6 +1399,22 @@ join the optimizer's `decay` group and biases join `bias`, update on every step,
 checkpoints (`FORMAT.md`) so `--resume` is bit-exact — while **never** entering `ModelEma`, `ema.*`, or exported `.folo` /
 ONNX inference weights.
 
+**Precomputed VFM Dense Feature Distillation (`vfm_dir` + `vfm_gain > 0`).**
+When `vfm_gain > 0` and `vfm_dir` points to one or more `.fvfm` v1 banks (e.g. Apache-2.0 DINOv2-Large extracted via
+`bench/distill/extract_vfm_dinov2.py`, docs/DATA.md), `folo-data` warps each training sample's precomputed spatial grid
+through the exact active augmentation geometry (letterbox, mosaic4 + affine, random affine, copy-paste, mixup, flips, and
+multi-scale) onto the stride-32 P5 grid `[B, C_vfm, H/32, W/32]` alongside a binary validity mask `[B, 1, H/32, W/32]`
+(`0` on padding, out-of-bounds affine regions, or images missing from the bank). The trainer reuses the student's single-pass
+P5 pre-head neck feature map (zero duplicate backbone/neck forward), projects it with a training-only `1×1` Conv2d adapter
+`distill_adapter.vfm_p5.{weight,bias}` (`C_P5 → C_vfm`, excluded from EMA and inference exports), casts to `F32` outside
+autocast, and applies masked spatial cosine loss (`loss/distill/vfm.rs`):
+```
+u = pred / sqrt(Σ_c pred² + 1e-12),     v = target / sqrt(Σ_c target² + 1e-12)
+cos = Σ_c (u · v),                      L_vfm = B · vfm_gain · Σ_{b,h,w} ((1 − cos) · mask) / max(Σ mask, 1)
+```
+When `Σ mask == 0` or `vfm_gain == 0`, `vfm_cosine_loss` returns a graph-connected zero scalar with exact zero gradients.
+This works both standalone (without `--teacher`) and combined with detector logits / CWD / CrossKD distillation.
+
 **Targets (constants, no autograd).** Each training batch `x` (`[B, 3, H, W]`, the augmented batch the student sees)
 goes through the teacher before the student's forward, under `no_grad`; its outputs are cast to f32 and:
 - `p~ = sigmoid(cls_raw_T)`, `[B, nc, A]`; `s~ = softmax(box_raw_T / T)` over the `reg_max` bins of each side,
@@ -1424,8 +1445,8 @@ of the one-to-many loss: `L = w_m · (L_o2m + B · (λc · L_kc + λd · L_kd)) 
 inside `L_o2m` as above), so the teacher never outweighs the schedule that moves the emphasis to the one-to-one
 branch. For an `o2m` student `L` is the line above.
 
-**Reported.** `λc · L_kc`, `λd · L_kd`, and (when `cwd_gain > 0`) `L_cwd / B` (without `B`, like §7.4's items) are read
-back once per batch; the epoch logs one line, `epoch E: distillation cls … dfl … [cwd … ]over n batches (first quarter …, last quarter …)`,
+**Reported.** `λc · L_kc`, `λd · L_kd`, `L_cwd / B` (when `cwd_gain > 0`), and `L_vfm / B` (when `vfm_gain > 0`, without `B`, like §7.4's items) are read
+back once per batch; the epoch logs one line (`epoch E: distillation cls … dfl … [cwd … ][vfm … ]over n batches …` with a detector teacher, or `epoch E: distillation vfm … over n batches …` for standalone VFM),
 the means over its finite batches and over their first and last quarter; for an `o2o` student `cls`/`dfl` are not weighted by `w_m`. `LossItems`, the `step` and `epoch` events and the API's
 loss object do not change. A batch whose distillation terms are not finite is a non-finite batch (§8.3).
 

@@ -328,6 +328,12 @@ pub struct TrainArgs {
     /// and distill.temperature 4; change them with --set distill.<key>=<value>.
     #[arg(long, conflicts_with = "cloud")]
     pub teacher: Option<String>,
+    /// Precomputed Vision Foundation Model (VFM) `.fvfm` feature bank directory (or comma-separated list of
+    /// directories sharing `(grid_h, grid_w, channels)`) for exact augmentation-aligned P5 cosine distillation
+    /// (docs/MODEL.md §8.9). May be used standalone without `--teacher` or combined with `--teacher`. Starts at
+    /// `distill.vfm_gain = 1.0`; override with `--set distill.vfm_gain=<value>`.
+    #[arg(long = "vfm-dir", value_name = "PATH[,PATH2]", conflicts_with = "cloud")]
+    pub vfm_dir: Option<String>,
     /// Run name [default: <dataset>-<arch suffix>]; an existing run folder gets a numeric suffix.
     #[arg(long)]
     pub name: Option<String>,
@@ -420,8 +426,8 @@ pub struct TrainArgs {
     #[arg(long, default_value = "runs", conflicts_with = "cloud")]
     pub project: PathBuf,
     /// Continue an interrupted run from its checkpoint (runs/<name>/weights/last.folo). The run's stored settings
-    /// are used: only --workers, --device, --data, --format, --cache, --project, --json-events, --teacher and
-    /// --set distill.* may differ, other flags must match or be left out. A run that completed cannot be resumed;
+    /// are used: only --workers, --device, --data, --format, --cache, --project, --json-events, --teacher, --vfm-dir
+    /// and --set distill.* may differ, other flags must match or be left out. A run that completed cannot be resumed;
     /// start a new run with --model <run>/weights/best.folo instead.
     #[arg(long)]
     pub resume: Option<PathBuf>,

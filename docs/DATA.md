@@ -347,13 +347,30 @@ sample per rank. All workers keep the full dataset for augmentations that draw o
   maps a prediction back to the original image. The RAM cache stores the fitted image before padding.
   Estimate its footprint with `ram_cache_bytes_rect`.
 - `LoaderConfig { batch_size, imgsz, workers, shuffle, drop_last, seed, augment, epochs, prefetch_batches,
-  u8_images, cache, multi_scale, multi_scale_interval }`. `workers` defaults to the logical CPU count, at most 16.
+  u8_images, cache, multi_scale, multi_scale_interval, vfm }`. `workers` defaults to the logical CPU count, at most 16.
   When `multi_scale` is in `(0.0, 0.5]`, each block of `multi_scale_interval` consecutive batches (default `1`,
   must be `>= 1`) deterministically samples a square multiple-of-32 resolution in
   `[round_to_32(imgsz * (1 - multi_scale)), round_to_32(imgsz * (1 + multi_scale))]` (clamped `>= 64`), seeded by
   `(seed, epoch, batch_idx / multi_scale_interval)`, and the batch buffer pool pre-reserves up to the maximum scale
   so variable-resolution batches reuse buffers without reallocations (`multi_scale == 0.0` is bit-identical to fixed
   `imgsz`).
+- **Precomputed VFM feature banks (`.fvfm` v1, `src/vfm/`)**: when `LoaderConfig::vfm` is `Some(Arc<VfmStore>)`
+  (default `None`, zero overhead and zero RNG stream perturbation when unset), `DataLoader` requires output dimensions
+  divisible by `VFM_P5_STRIDE` (`32`) and attaches `Batch::vfm_target: Option<Vec<f32>>` (`[B, C_vfm, H/32, W/32]`
+  NCHW), `Batch::vfm_mask: Option<Vec<f32>>` (`[B, 1, H/32, W/32]`), and `Batch::vfm_shape: Option<[usize; 4]>`.
+  Each `.fvfm` directory holds `meta.json` (`version = 1`, `model`, `license`, `grid_h`, `grid_w`, `channels`,
+  `dtype = "i8"`, `layout = "hwc"`, `count == files.len()`, `record_bytes == 4 + grid_h * grid_w * channels`) and
+  `features.bin` (`count * record_bytes` bytes; each record starts with a positive finite little-endian `f32` `scale`
+  followed by `i8` HWC quantized values where `val_f32 = (q as f32) * scale`). `VfmStore::open_spec` accepts one or more
+  comma-separated bank directories (validating identical `(grid_h, grid_w, channels)` across all banks, e.g. combining
+  `train2017` and `unlabeled2017`), matches dataset paths by both exact entry name and basename (`Path::file_name`), and
+  reads records concurrently across worker threads with positional file I/O (`pread` / `seek_read`, zero mmap crate).
+  For every training sample, `TrainTransform` tracks the exact geometric path — letterbox padding, 4-donor mosaic4 +
+  `mosaic_affine` (mapping each output P5 cell center `((gx + 0.5)·32, (gy + 0.5)·32)` through the inverted `2×3`
+  affine matrix into the matching donor quadrant's normalized `(u, v) ∈ [0, 1]²`), non-mosaic random affine,
+  `copy_paste`, `mixup` (valid-aware `lam·f1 + (1 − lam)·f2` blending), `flipud` / `fliplr`, and `multi_scale` —
+  bilinearly samples the donor HWC `i8·scale` grid, and L2-normalizes every valid token vector. Padding, out-of-bounds
+  cells, and dataset images absent from `VfmStore` emit `mask = 0.0` cleanly without failing training.
 - On square batches, `cache: CacheMode::Ram` (`folo train --cache ram`) keeps every image decoded and resized to long side `imgsz`
   (what `resize_long_side` makes of it; when `multi_scale > 0`, kept at full decoded resolution so every sampled
   batch resizes directly from the decoded image without double-resizing) in memory, filled the first time a worker

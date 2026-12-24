@@ -20,6 +20,7 @@ Distillation and pseudo-labeling scripts under `bench/distill/`:
 | [`pseudo_label.py`](pseudo_label.py) | Runs batched high-AP `folo predict --json` (`--batch`, `--pyramid-sizes`, `--refine-pyramid`, `--refine-edges`, `--iou-alpha`, `--iou-rank-blend`) over an unlabeled image folder (e.g. COCO `unlabeled2017`) | streaming JSONL predictions + optional merged dataset |
 | [`wbf_ensemble.py`](wbf_ensemble.py) | Multi-model Weighted Boxes Fusion (Solovyev et al.) over COCO results JSON files with per-model weights, `--iou-thr`, `--skip-box-thr`, `--conf-type` (`avg`/`max`/`box_and_model_avg`), `--min-models` consensus filter, and optional fail-closed `val2017` leakage guard | atomically written fused COCO results JSON + JSON summary stats on stdout |
 | [`make_pseudo_dataset.py`](make_pseudo_dataset.py) | Converts `folo predict --json` JSONL or COCO results JSON + real `train2017` into a merged YOLO or COCO training split with `--min-conf`, `--per-class-conf`, `--class-topk`, optional `--soft-scores`, and fail-closed zero `val2017` leakage guard | YOLO (`data.yaml`, `images/train`, `labels/train`) or COCO (`annotations/instances_train.json`) + `pseudo_summary.json` |
+| [`extract_vfm_dinov2.py`](extract_vfm_dinov2.py) | Extracts precomputed Apache-2.0 DINOv2-Large (`vit_large_patch14_reg4_dinov2.lvd142m`) dense spatial patch tokens into FOLO's `.fvfm` v1 format (direct full-frame resize for exact `(u, v)` alignment with `folo-data`, deterministic orthonormal channel projection, bilinear grid resize to `20×20`, symmetric `i8` quantization, and fail-closed zero-`val2017` guard unless `--allow-val` is passed) | `<output>/meta.json` + `<output>/features.bin` (`.fvfm` v1 bank for `folo train --vfm-dir`) |
 
 ## Multi-model WBF pseudo-labeling
 
@@ -68,7 +69,7 @@ python bench/distill/make_pseudo_dataset.py \
 
 `wbf_ensemble.py` uses pure Python with an automatic NumPy fast path when NumPy is installed, rejects non-finite or degenerate boxes (`w <= 0` / `h <= 0` or out-of-range scores), and writes `--output` atomically. Under `--conf-type avg`, cluster scores apply WBF's box-count correction `(sum(w_i * s_i) / num_boxes) * min(num_models, num_boxes) / sum(all_weights)`; `--conf-type box_and_model_avg` averages box scores weighted strictly by distinct participating models; `--conf-type max` computes `max(w_i * s_i) / max(all_weights)`.
 
-Run tests with `python -m unittest discover -s bench/distill -p "test_*.py" -v`.
+Run tests with `python -m unittest discover -s bench/distill -p "test_*.py" -v` (covers `wbf_ensemble.py`, `make_pseudo_dataset.py`, and `extract_vfm_dinov2.py`, no GPU or `torch` required).
 
 Run from the repository root, e.g. `python bench/distill/swap.py > swap.log` with numpy and pycocotools importable.
 The logs behind the notebook's numbers are `D:/folo-build/hill4/counsel-a-swap.log` and
