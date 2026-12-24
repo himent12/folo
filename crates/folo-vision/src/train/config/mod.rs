@@ -240,6 +240,21 @@ pub struct TrainConfig {
     /// FOLO v2 only: override `FoloV2Config::mhc_neck` (Birkhoff neck context mixing) when `Some`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v2_mhc_neck: Option<bool>,
+    /// FOLO v2 only (spec 3): override `FoloV2Config::wide_p5` (wide-P5 channel reallocation) when `Some`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v2_wide_p5: Option<bool>,
+    /// FOLO v2 only: override `FoloV2Config::spatial_pe` (`DWConv5×5` PE in `HyperContext`) when `Some`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v2_spatial_pe: Option<bool>,
+    /// FOLO v2 only: override `FoloV2Config::area_attn` (P4 Area Self-Attention `A2`) when `Some`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v2_area_attn: Option<bool>,
+    /// FOLO v2 only: override `FoloV2Config::aifi_layers` (P5 AIFI encoder layers, `0..=4`) when `Some`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v2_aifi_layers: Option<usize>,
+    /// FOLO v2 only: override `FoloV2Config::fdr_cls_ctx` (cls-context injection in `LoopedFdrHead`) when `Some`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v2_fdr_cls_ctx: Option<bool>,
     /// Loss gain for FOLO v2's opt-in `iou_head` localization-quality branch (default `1.0`).
     pub iou_loss_gain: f32,
     /// When starting from `--weights`, load `ema.*` weights (if present) instead of raw live weights.
@@ -360,6 +375,11 @@ impl Default for TrainConfig {
             v2_fullpad: None,
             v2_fdr_loops: None,
             v2_mhc_neck: None,
+            v2_wide_p5: None,
+            v2_spatial_pe: None,
+            v2_area_attn: None,
+            v2_aifi_layers: None,
+            v2_fdr_cls_ctx: None,
             iou_loss_gain: 1.0,
             transfer_load_ema: false,
             transfer_bias_lr_cap: None,
@@ -555,14 +575,28 @@ impl TrainConfig {
         check!(self.restarts_cycles > 0, "restarts_cycles must be at least 1");
         check!(
             self.is_v2()
-                || ([self.v2_plus, self.v2_iou_head, self.v2_spd_stem, self.v2_fullpad, self.v2_mhc_neck]
-                    .iter()
-                    .all(Option::is_none)
-                    && self.v2_fdr_loops.is_none()),
-            "v2_plus / v2_iou_head / v2_spd_stem / v2_fullpad / v2_fdr_loops / v2_mhc_neck apply only to folo2-* models"
+                || ([
+                    self.v2_plus,
+                    self.v2_iou_head,
+                    self.v2_spd_stem,
+                    self.v2_fullpad,
+                    self.v2_mhc_neck,
+                    self.v2_wide_p5,
+                    self.v2_spatial_pe,
+                    self.v2_area_attn,
+                    self.v2_fdr_cls_ctx,
+                ]
+                .iter()
+                .all(Option::is_none)
+                    && self.v2_fdr_loops.is_none()
+                    && self.v2_aifi_layers.is_none()),
+            "v2_plus / v2_iou_head / v2_spd_stem / v2_fullpad / v2_fdr_loops / v2_mhc_neck / v2_wide_p5 / v2_spatial_pe / v2_area_attn / v2_aifi_layers / v2_fdr_cls_ctx apply only to folo2-* models"
         );
         if let Some(loops) = self.v2_fdr_loops {
             check!(loops <= 8, "v2_fdr_loops must be in 0..=8, got {loops}");
+        }
+        if let Some(layers) = self.v2_aifi_layers {
+            check!(layers <= 4, "v2_aifi_layers must be in 0..=4, got {layers}");
         }
         if let Some(beta2) = m.normuon_beta2 {
             folo_nn::optim::NorMuonConfig::new(beta2)

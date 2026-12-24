@@ -1,0 +1,275 @@
+//! Scale-invariant 8-channel DFL localization summary (`fdr_summary`) with AVX2+FMA CPU and GPU fast paths.
+
+use folo_core::{DType, Tensor, is_grad_enabled};
+use folo_nn::{Error, Result};
+
+#[allow(clippy::too_many_arguments)]
+fn fdr_summary_side_scalar(
+    src_side: &[f32],
+    reg_max: usize,
+    hw: usize,
+    start: usize,
+    end: usize,
+    inv_rm1: f32,
+    inv_log_r: f32,
+    dst_dist: &mut [f32],
+    dst_ent: &mut [f32],
+) {
+    for p in start..end {
+        let mut m = f32::NEG_INFINITY;
+        let mut has_nan = false;
+        for k in 0..reg_max {
+            let v = src_side[k * hw + p];
+            if v.is_nan() {
+                has_nan = true;
+            }
+            if v > m {
+                m = v;
+            }
+        }
+        if has_nan || !m.is_finite() {
+            dst_dist[p] = f32::NAN;
+            dst_ent[p] = f32::NAN;
+            continue;
+        }
+        let mut z = 0.0f32;
+        let mut dist = 0.0f32;
+        let mut su = 0.0f32;
+        for k in 0..reg_max {
+            let u = src_side[k * hw + p] - m;
+            let e = u.exp();
+            z += e;
+            dist += e * k as f32;
+            if e > 0.0 {
+                su += e * u;
+            }
+        }
+        dst_dist[p] = (dist / z) * inv_rm1;
+        dst_ent[p] = (z.ln() - su / z).max(0.0) * inv_log_r;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn fdr_summary_side_avx2(
+    src_side: &[f32],
+    reg_max: usize,
+    hw: usize,
+    inv_rm1: f32,
+    inv_log_r: f32,
+    dst_dist: &mut [f32],
+    dst_ent: &mut [f32],
+) -> usize {
+    use std::arch::x86_64::*;
+    let zero = _mm256_setzero_ps();
+    let one = _mm256_set1_ps(1.0);
+    let neg_inf = _mm256_set1_ps(f32::NEG_INFINITY);
+    let pos_inf = _mm256_set1_ps(f32::INFINITY);
+    let sign_mask = _mm256_set1_ps(-0.0);
+    let exp_lo = _mm256_set1_ps(-87.336_54);
+    let log2e = _mm256_set1_ps(std::f32::consts::LOG2_E);
+    let ln2_hi = _mm256_set1_ps(0.693_359_4);
+    let ln2_lo = _mm256_set1_ps(-2.121_944_4e-4);
+    let c2 = _mm256_set1_ps(0.5);
+    let c3 = _mm256_set1_ps(1.0 / 6.0);
+    let c4 = _mm256_set1_ps(1.0 / 24.0);
+    let c5 = _mm256_set1_ps(1.0 / 120.0);
+    let c6 = _mm256_set1_ps(1.0 / 720.0);
+    let c127 = _mm256_set1_epi32(127);
+
+    let sp = src_side.as_ptr();
+    let mut p = 0usize;
+    while p + 8 <= hw {
+        let mut m = neg_inf;
+        let mut any_nan = zero;
+        for k in 0..reg_max {
+            let v = unsafe { _mm256_loadu_ps(sp.add(k * hw + p)) };
+            any_nan = _mm256_or_ps(any_nan, _mm256_cmp_ps::<_CMP_UNORD_Q>(v, v));
+            m = _mm256_max_ps(m, v);
+        }
+        let abs_m = _mm256_andnot_ps(sign_mask, m);
+        let finite_m = _mm256_cmp_ps::<_CMP_LT_OQ>(abs_m, pos_inf);
+        if _mm256_movemask_ps(any_nan) != 0 || _mm256_movemask_ps(finite_m) != 0xFF {
+            fdr_summary_side_scalar(src_side, reg_max, hw, p, p + 8, inv_rm1, inv_log_r, dst_dist, dst_ent);
+            p += 8;
+            continue;
+        }
+        let mut z = zero;
+        let mut dist = zero;
+        let mut su = zero;
+        for k in 0..reg_max {
+            let v = unsafe { _mm256_loadu_ps(sp.add(k * hw + p)) };
+            let u = _mm256_sub_ps(v, m);
+            let active = _mm256_cmp_ps::<_CMP_GT_OQ>(u, exp_lo);
+            let uc = _mm256_max_ps(u, exp_lo);
+            let n = _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(_mm256_mul_ps(
+                uc, log2e,
+            ));
+            let r = _mm256_fnmadd_ps(n, ln2_lo, _mm256_fnmadd_ps(n, ln2_hi, uc));
+            let mut poly = _mm256_fmadd_ps(c6, r, c5);
+            poly = _mm256_fmadd_ps(poly, r, c4);
+            poly = _mm256_fmadd_ps(poly, r, c3);
+            poly = _mm256_fmadd_ps(poly, r, c2);
+            poly = _mm256_fmadd_ps(poly, r, one);
+            poly = _mm256_fmadd_ps(poly, r, one);
+            let ni = _mm256_cvtps_epi32(n);
+            let pow2n = _mm256_castsi256_ps(_mm256_slli_epi32::<23>(_mm256_add_epi32(ni, c127)));
+            let e = _mm256_and_ps(active, _mm256_mul_ps(poly, pow2n));
+            z = _mm256_add_ps(z, e);
+            if k > 0 {
+                dist = _mm256_fmadd_ps(e, _mm256_set1_ps(k as f32), dist);
+            }
+            let eu = _mm256_and_ps(active, _mm256_mul_ps(e, uc));
+            su = _mm256_add_ps(su, eu);
+        }
+        let mut za = [0.0f32; 8];
+        let mut da = [0.0f32; 8];
+        let mut sua = [0.0f32; 8];
+        unsafe {
+            _mm256_storeu_ps(za.as_mut_ptr(), z);
+            _mm256_storeu_ps(da.as_mut_ptr(), dist);
+            _mm256_storeu_ps(sua.as_mut_ptr(), su);
+        }
+        for lane in 0..8 {
+            let zv = za[lane];
+            dst_dist[p + lane] = (da[lane] / zv) * inv_rm1;
+            dst_ent[p + lane] = (zv.ln() - sua[lane] / zv).max(0.0) * inv_log_r;
+        }
+        p += 8;
+    }
+    p
+}
+
+fn fdr_summary_cpu(box_logits: &Tensor, reg_max: usize) -> Result<Tensor> {
+    let l_f32 = if box_logits.dtype() == DType::F32 {
+        box_logits.clone()
+    } else {
+        box_logits.to_dtype(DType::F32)?
+    };
+    let (b, _, h, w) = l_f32.dims4()?;
+    let hw = h * w;
+    if b == 0 || hw == 0 {
+        return Ok(Tensor::zeros([b, 8, h, w]));
+    }
+    let inv_rm1 = 1.0f32 / (reg_max - 1) as f32;
+    let inv_log_r = 1.0f32 / (reg_max as f32).ln();
+    let mut out = folo_core::cpu::take_buffer(b * 8 * hw);
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma");
+    l_f32.with_f32_slice(|src| {
+        for bi in 0..b {
+            let out_b = &mut out[bi * 8 * hw..(bi + 1) * 8 * hw];
+            let (dist_all, ent_all) = out_b.split_at_mut(4 * hw);
+            for side in 0..4 {
+                let s0 = (bi * 4 + side) * reg_max * hw;
+                let src_side = &src[s0..s0 + reg_max * hw];
+                let dst_dist = &mut dist_all[side * hw..(side + 1) * hw];
+                let dst_ent = &mut ent_all[side * hw..(side + 1) * hw];
+                #[cfg(target_arch = "x86_64")]
+                let done = if use_avx2 && hw >= 8 {
+                    // SAFETY: AVX2+FMA detected above and slices cover `reg_max * hw` / `hw`.
+                    unsafe {
+                        fdr_summary_side_avx2(src_side, reg_max, hw, inv_rm1, inv_log_r, dst_dist, dst_ent)
+                    }
+                } else {
+                    0
+                };
+                #[cfg(not(target_arch = "x86_64"))]
+                let done = 0usize;
+                if done < hw {
+                    fdr_summary_side_scalar(
+                        src_side, reg_max, hw, done, hw, inv_rm1, inv_log_r, dst_dist, dst_ent,
+                    );
+                }
+            }
+        }
+    })?;
+    Ok(Tensor::from_vec(out, [b, 8, h, w])?)
+}
+
+pub(super) fn fdr_summary_ref(box_logits: &Tensor, reg_max: usize, bins_norm: &Tensor) -> Result<Tensor> {
+    let (b, _, h, w) = box_logits.dims4()?;
+    let l_f32 = if box_logits.dtype() == DType::F32 {
+        box_logits.clone()
+    } else {
+        box_logits.to_dtype(DType::F32)?
+    };
+    let l5 = l_f32.reshape([b, 4, reg_max, h, w])?;
+    let p = l5.softmax(2)?;
+    let log_p = l5.log_softmax(2)?;
+    let dist_norm = p.mul(bins_norm)?.sum(2, false)?;
+    let inv_log_r = -1.0f32 / (reg_max as f32).ln();
+    let zeros = Tensor::zeros_like(&p)?;
+    let safe_log_p = p.gt_scalar(0.0)?.where_cond(&log_p, &zeros)?;
+    let ent_norm = p.mul(&safe_log_p)?.sum(2, false)?.mul_scalar(inv_log_r)?;
+    Ok(Tensor::cat(&[&dist_norm, &ent_norm], 1)?)
+}
+
+fn is_canonical_bins_norm(bins_norm: &Tensor, reg_max: usize) -> bool {
+    if !bins_norm.device().is_cpu()
+        || bins_norm.dtype() != DType::F32
+        || bins_norm.dims() != [1, 1, reg_max, 1, 1]
+    {
+        return false;
+    }
+    let inv = 1.0f32 / (reg_max - 1) as f32;
+    bins_norm
+        .with_f32_slice(|bs| {
+            bs.len() == reg_max
+                && bs.iter().enumerate().all(|(r, &v)| v.to_bits() == (r as f32 * inv).to_bits())
+        })
+        .unwrap_or(false)
+}
+
+fn check_fdr_summary_input(box_logits: &Tensor, reg_max: usize) -> Result<()> {
+    if reg_max < 2 {
+        return Err(Error::Invalid(format!("fdr_summary: reg_max must be >= 2, got {reg_max}")));
+    }
+    let expected_c = reg_max
+        .checked_mul(4)
+        .ok_or_else(|| Error::Invalid(format!("fdr_summary: reg_max={reg_max} overflows 4*reg_max")))?;
+    let (_, c, _, _) = box_logits.dims4().map_err(|_| {
+        Error::Invalid(format!("fdr_summary: expected [B, 4*reg_max, H, W], got {:?}", box_logits.dims()))
+    })?;
+    if c != expected_c {
+        return Err(Error::Invalid(format!(
+            "fdr_summary: expected {expected_c} channels for reg_max={reg_max}, got {c}",
+        )));
+    }
+    Ok(())
+}
+
+/// Internal canonical inference-only `fdr_summary` (`bins_norm[r] = r / (reg_max - 1)`), dispatching the
+/// single-pass GPU (`folo_gpu::try_fdr_summary`) or CPU AVX2+FMA/scalar kernel directly into `out_dtype`.
+pub(super) fn fdr_summary_canonical(
+    box_logits: &Tensor,
+    reg_max: usize,
+    out_dtype: DType,
+) -> Result<Option<Tensor>> {
+    check_fdr_summary_input(box_logits, reg_max)?;
+    if is_grad_enabled() {
+        return Ok(None);
+    }
+    if !box_logits.device().is_cpu() {
+        return Ok(folo_gpu::try_fdr_summary(box_logits, reg_max, out_dtype)?);
+    }
+    if out_dtype == DType::F32 {
+        return Ok(Some(fdr_summary_cpu(box_logits, reg_max)?));
+    }
+    Ok(None)
+}
+
+/// Extract the 8-channel scale-invariant localization summary `[B, 8, H, W]` (`F32`) from DFL box logits
+/// `box_logits [B, 4·reg_max, H, W]`:
+/// - channels `0..4`: normalized expected edge distance `E[r] / (reg_max - 1) ∈ [0, 1]` per side,
+/// - channels `4..8`: normalized Shannon entropy `H(P) / ln(reg_max) ∈ [0, 1]` per side.
+///
+/// Honors arbitrary caller-supplied `bins_norm`; dispatches the single-pass fused CPU path only when
+/// `!is_grad_enabled()` and `bins_norm` is proven identical to canonical `[0..reg_max] / (reg_max - 1)`.
+pub fn fdr_summary(box_logits: &Tensor, reg_max: usize, bins_norm: &Tensor) -> Result<Tensor> {
+    check_fdr_summary_input(box_logits, reg_max)?;
+    if !is_grad_enabled() && box_logits.device().is_cpu() && is_canonical_bins_norm(bins_norm, reg_max) {
+        return fdr_summary_cpu(box_logits, reg_max);
+    }
+    fdr_summary_ref(box_logits, reg_max, bins_norm)
+}

@@ -134,7 +134,10 @@ pub fn features_v2<E: Exec>(model: &FoloV2Model, e: &mut E, x: &Tensor) -> Resul
     let p3 = stage(e, &mut nb, "backbone.stage3", &bb.stage3, &[&y], p3_f32)?;
     y = down(e, "backbone.down4", &bb.down4, &p3, e.wants_f32("backbone.stage4.cv1", &bb.stage4.cv1))?;
     let p4_f32 = e.wants_f32("backbone.down5", &bb.down5) && e.wants_f32("neck.td4.cv1", &nk.td4.cv1);
-    let p4 = stage(e, &mut nb, "backbone.stage4", &bb.stage4, &[&y], p4_f32)?;
+    let mut p4 = stage(e, &mut nb, "backbone.stage4", &bb.stage4, &[&y], p4_f32 || bb.area_attn.is_some())?;
+    if let Some(aa) = &bb.area_attn {
+        p4 = e.area_attn_f32(aa, &p4, "backbone.area_attn")?;
+    }
     y = down(e, "backbone.down5", &bb.down5, &p4, e.wants_f32("backbone.stage5.cv1", &bb.stage5.cv1))?;
     y = stage(
         e,
@@ -153,8 +156,12 @@ pub fn features_v2<E: Exec>(model: &FoloV2Model, e: &mut E, x: &Tensor) -> Resul
     let (td4_f32, out5_f32) =
         (e.wants_f32("neck.td4.cv1", &nk.td4.cv1), e.wants_f32("neck.out5.cv1", &nk.out5.cv1));
     nb.set("backbone.hyper");
-    let (p5, g_scene) = hyper_context(e, &mut nb, &bb.hyper, &y, td4_f32 && out5_f32)?;
+    let (mut p5, g_scene) =
+        hyper_context(e, &mut nb, &bb.hyper, &y, (td4_f32 && out5_f32) || !bb.aifi.is_empty())?;
     drop(y);
+    if !bb.aifi.is_empty() {
+        p5 = e.aifi_f32(bb.aifi.items(), &p5, "backbone.aifi")?;
+    }
 
     let up11 = e.upsample2_for(&p5, td4_f32)?;
     let (out3_f32, out4_f32) =

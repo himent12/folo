@@ -21,7 +21,9 @@ use folo_nn::{ConvBnAct, Forward, Result};
 
 use crate::model::FoloModel;
 use crate::model::blocks::{Attention, Bottleneck, C2Psa, C3k, C3k2, C3k2Block, PsaBlock, Sppf};
-use crate::model::v2::{BirkhoffNeckMix, FullPadGate, HyperContext, StemV2, WsQARepConv3x3};
+use crate::model::v2::{
+    AifiBlock, AreaAttentionBlock, BirkhoffNeckMix, FullPadGate, HyperContext, StemV2, WsQARepConv3x3,
+};
 
 /// The ops of the quantised graph. Names are the conv's `.folo` prefix (`backbone.stage2.cv1`), or that of the
 /// `proj` conv plus `.in` for its quantised input; they identify a boundary's range in a [`super::Calibration`].
@@ -118,6 +120,20 @@ pub trait Exec {
         let (y_ctx, g_scene) = self.hyper_attend_and_scene(h_ctx, av, b, h, w)?;
         let pin = self.quantize(pin_name, &y_ctx)?;
         Ok((pin, g_scene))
+    }
+    /// FOLO v2 P4 `AreaAttentionBlock` executed in `f32`, re-quantised onto `boundary`.
+    fn area_attn_f32(&mut self, block: &AreaAttentionBlock, x: &Self::A, boundary: &str) -> Result<Self::A> {
+        let xf = self.dequantize(x)?;
+        let y = block.forward(&xf)?;
+        self.quantize(boundary, &y)
+    }
+    /// FOLO v2 P5 `AifiBlock` stack executed in `f32`, re-quantised onto `boundary`.
+    fn aifi_f32(&mut self, blocks: &[AifiBlock], x: &Self::A, boundary: &str) -> Result<Self::A> {
+        let mut t = self.dequantize(x)?;
+        for blk in blocks {
+            t = blk.forward(&t)?;
+        }
+        self.quantize(boundary, &t)
     }
     /// FOLO v2 relocated `FullPadGate` modulation on `f32` head inputs (`P3_head`/`P4_head`).
     fn fullpad_gate(&mut self, gate: &FullPadGate, feat: &Tensor, g_scene: &Tensor) -> Result<Tensor> {

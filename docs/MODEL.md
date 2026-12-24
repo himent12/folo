@@ -2010,8 +2010,11 @@ ch(base) = max(1, ceil(min(base, max_channels) · width / 16)) · 16
 `FoloV2Config::new(scale, num_classes)` defaults to `in_channels = 3`, `reg_max = 16` (`≥ 2`), `strides = [8, 16, 32]`,
 `head = O2m`, `iou_head = false`, `spd_stem = true`, `plus = false`, `fullpad = true`, `mal_bias_prior = false`,
 `fdr_loops = 0` (`0..=8`, omitted on serde when `0`), `mhc_neck = false` (omitted on serde when `false`),
-`bn_eps = 1e-3`, and `bn_momentum = 0.03`. Setting `plus = true` (`v2-Plus`) adds `+1` `WsQARepConv3x3` layer to
-`bb_m` (`stage3`/`stage4`), `stage5_m` (`stage5`), `out3_m` (`neck.out3`), and `out5_m` (`neck.out5`).
+`wide_p5 = false`, `spatial_pe = false`, `area_attn = false`, `aifi_layers = 0` (`0..=4`), `fdr_cls_ctx = false`
+(all five frontier extensions opt-in and omitted on serde when default so existing `spec: 2` and `spec: 3` `.folo`
+files stay bit-identical), `bn_eps = 1e-3`, and `bn_momentum = 0.03`. Setting `plus = true` (`v2-Plus`) adds `+1`
+`WsQARepConv3x3` layer to `bb_m` (`stage3`/`stage4`), `stage5_m` (`stage5`), `out3_m` (`neck.out3`), and `out5_m`
+(`neck.out5`).
 
 | scale | `width` | `max_ch` | `ch(64,128,256,512,1024)` | `stage2_m` | `bb_m` (`+plus`) | `stage5_m` (`+plus`) | `neck_m` | `out3_m` (`+plus`) | `out5_m` (`+plus`) | `hyper_edges` `M` | `c_box` | `c_cls` | fused params (nc=80) | GFLOPs @640 |
 |---|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -2027,6 +2030,20 @@ adapters in `DistillAdapters`, §8.9). Every
 `folo2-*` scale is smaller and lower-FLOP than v1 `folo-*`, and `folo2-n/s/m/x` are smaller and lower-FLOP than
 `yolo26n/s/m/x` (e.g. `folo2-n` 1.98M fused params / 5.43 GFLOPs, 4.84 lazy GFLOPs vs fused `yolo26n` 2.41M /
 5.48 GFLOPs; `folo2-l` is 25.06M / 83.32 GFLOPs vs `folo-l` 25.37M / 87.15 GFLOPs and `yolo26l` 24.8M).
+
+**Opt-in `wide_p5 = true` (spec 3 channel-width reallocation):** trades P5 `stage5_m` depth for wider P5 channels
+(`max_channels` / `stage5_m`: `n: 1024 / 1 → P5=256`, `s: 1024 / 1 → P5=512`, `m: 896 / 2 → P5=672`,
+`l: 512 / 3 → P5=512`, `x: 768 / 3 → P5=960`), keeping flagship frontier budgets strictly competitive:
+
+| Frontier configuration (`nc = 80`) | `P5` ch | fused params | GFLOPs @640 | Reference ceiling |
+|---|---:|---:|---:|---|
+| `folo2-n` (`wide_p5`) | 256 | 2,304,000 | 5.69 | `< 2.41M` `yolo26n` |
+| `folo2-n` (`wide_p5 + spatial_pe + fdr=1 + fdr_cls_ctx + mhc`) | 256 | 2,330,665 | 5.83 | `< 2.41M` `yolo26n` |
+| `folo2-n` (`wide_p5 + spatial_pe + area_attn + fdr=1 + fdr_cls_ctx + mhc`) | 256 | 2,469,289 | 6.60 | Nano + P4 `A2` |
+| `folo2-s` (`wide_p5`) | 512 | 8,425,104 | 19.21 | `< 9.50M` `yolo26s` |
+| `folo2-s` (`wide_p5 + spatial_pe + area_attn + fdr=1 + fdr_cls_ctx + mhc`) | 512 | 9,037,993 | 21.73 | `< 9.50M` `yolo26s` |
+| `folo2-l` (`wide_p5 + spatial_pe + area_attn + aifi=1 + fdr=1 + fdr_cls_ctx + mhc`) | 512 | 28,854,665 | 93.34 | `≤ 29.0M` frontier Large |
+| `folo2-l` (`wide_p5 + spatial_pe + area_attn + aifi=2 + fdr=1 + fdr_cls_ctx + mhc`) | 512 | 30,958,473 | 95.34 | Large + 2-layer AIFI |
 
 ### 11.2 Building blocks (`model/v2/blocks.rs`)
 
@@ -2056,7 +2073,25 @@ adapters in `DistillAdapters`, §8.9). Every
   `g_scene = mean(E', dim=1)` (`[B, c_g]` in `F32`); `A_bcast = softmax(A_logits, dim=1)` (`F32`, `H·W`-invariant
   convex combination over hyperedges) broadcasts `Y_ctx = E'^T · A_bcast` reshaped to `[B, c_g, H, W]`;
   `out_proj: Conv(c_g → c_p5, 1×1, act=none)` runs in the active dtype and its output is cast back to `x.dtype()`
-  before adding to `x` (`(x + out_proj(Y_ctx), g_scene)`).
+  before adding to `x` (`(x + out_proj(Y_ctx), g_scene)`). When `spatial_pe = true`, a fused-friendly depthwise `5×5`
+  positional encoding `pe: Conv(c_g → c_g, 5×5, g=c_g, act=none)` is applied to spatial `V` (`[B, c_g, H, W]`) and
+  added to `Y_ctx` in `F32` (`Y_ctx + pe(V)`) before `out_proj`.
+- **Opt-in `AreaAttentionBlock(c, heads, areas)` (`backbone.area_attn.*`, when `area_attn = true`,
+  `model/v2/area_attn.rs`):** YOLO12-style P4 Area Self-Attention (`A2`) applied right after `backbone.stage4`
+  (`40×40` at 640 px, `areas = 4` → 4 horizontal strips of 400 tokens, falling back to the largest divisor of `H·W`
+  `≤ areas` for arbitrary spatial sizes; `heads` targets `head_dim = 32` with `head_dim % 16 == 0`). Computes
+  `qkv: Conv(c → 3·c, 1×1, none)` → multi-head `F32` FlashAttention (`O(N)` memory) → residual
+  `pe: DWConv7×7(c, none)` on spatial `V` → `proj: Conv(c → c, 1×1, none)` → zero-initialized 1-D LayerScale `gamma1`
+  (`x + gamma1 · attn`), followed by `ffn: Conv(c → 2·c, 1×1, SiLU) → Conv(2·c → c, 1×1, none)` with zero-initialized
+  1-D LayerScale `gamma2`. Both `gamma1` and `gamma2` are excluded from weight decay and Muon (`StandardGroups::bn`),
+  making step 0 exact identity.
+- **Opt-in `AifiBlock(c, heads)` (`backbone.aifi0..aifi{k-1}.*`, when `aifi_layers ∈ 1..=4`, `model/v2/aifi.rs`):**
+  RT-DETR / D-FINE style 2-D sinusoidal-PE Transformer Encoder stack applied to P5 (`20×20 = 400` tokens) right after
+  `backbone.hyper`. Uses deterministic analytical 2-D sinusoidal positional encoding (temperature `10000`, zero extra
+  parameters, cached per `(Device, H, W)` and emitted dynamically in ONNX opset 17, added to `Q` and `K`), Pre-Norm
+  `LayerNorm` in `F32`, multi-head `F32` FlashAttention (`heads` targeting `head_dim = 64` with `head_dim % 16 == 0`),
+  `2×` SiLU MLP FFN (`Linear(c → 2·c) → SiLU → Linear(2·c → c)`), and zero-initialized 1-D LayerScale `gamma1`/`gamma2`
+  (step-0 exact identity, excluded from weight decay and Muon).
 - **`FullPadGate(c_g → c_tgt)`:** residual FiLM gate `feat * (1 + tanh(proj(g_scene)))` with `proj: Linear(c_g → c_tgt)`
   zero-initialised (weight and bias `0.0`), making step 0 exact identity. Computes the `tanh` gate and multiplication in
   `F32` before casting back to `feat.dtype()` so small gate updates are not rounded away under `F16` AMP or half-precision
@@ -2088,7 +2123,7 @@ With `(c0, c1, c3, c4) = ch(64, 128, 256, 512)`, `(c5, c6, c7, c8) = ch(512, 512
      at `4·I_3`), and modulates each level by a zero-initialized residual FiLM gate `feat_l * (1 + tanh(out_l(z_mix_l)))`
      in `F32` (exact step-0 identity; `+12,729` params on `folo2-n`).
 
-### 11.4 `LazyAlignHead` and `PeakSuppress` (`model/v2/head.rs`)
+### 11.4 `LazyAlignHead` and `PeakSuppress` (`model/v2/head/`)
 
 Decoupled three-level head on `[P3_head, P4_head, out5]` (`[c16, c19, c22]`, strides `[8, 16, 32]`):
 
@@ -2119,15 +2154,18 @@ Decoupled three-level head on `[P3_head, P4_head, out5]` (`[c16, c19, c22]`, str
   are detached before `o2o` and the shared `box_branch` replays `forward_box_only` (skipping `iou_out`) while
   snapshotting and restoring training-mode BN running stats so BN updates only once per batch; when `o2o_detach = false`,
   under `no_grad()`, or in eval mode, `box_branch` is not run twice.
-- **Opt-in `LoopedFdrHead` (`head.fdr.*`, when `fdr_loops >= 1`, `model/v2/fdr.rs`):** inspired by D-FINE FDR and
+- **Opt-in `LoopedFdrHead` (`head.fdr.*`, when `fdr_loops >= 1`, `model/v2/fdr/`):** inspired by D-FINE FDR and
   weight-shared looped depth, iteratively refines the step-0 coarse box logits `L^(0)`, class logits `C^(0)`, and
   optional IoU logits across `fdr_loops` residual loops in one single backbone pass. At each step `k = 1..=fdr_loops`,
   `fdr_summary` extracts an 8-channel scale-invariant localization summary `[B, 8, H, W]` from `P^(k-1) = softmax(L^(k-1))`
   in `F32` (4 normalized expected edge distances in `[0, 1]` + 4 normalized Shannon entropies in `[0, 1]`), concatenates
   it with the level's box feature map `feat_box [B, c_box, H, W]`, and passes it through a weight-shared residual adapter
-  `Conv1×1(c_box + 8 → c_box) → SiLU → DWConv3×3(c_box) → FiLM_k(1 + step_gamma_k, bias_k) → SiLU` followed by
-  zero-initialized `1×1` delta heads `box_delta`, `cls_delta` (excluded by `is_class_output` on cross-class transfer),
-  and optional `iou_delta`:
+  `SiLU(Conv1×1(c_box + 8 → c_box) [+ cls_proj(feat_cls)]) → DWConv3×3(c_box) → FiLM_k(1 + step_gamma_k, bias_k) → SiLU`
+  followed by zero-initialized `1×1` delta heads `box_delta`, `cls_delta` (excluded by `is_class_output` on cross-class
+  transfer), and optional `iou_delta`. When `fdr_cls_ctx = true`, a zero-initialized bias-free
+  `cls_proj: Conv2d(c_cls → c_box, 1×1)` (`+2,048` params on `n`/`s`, `+8,192` on `l`) injects `ClsBranchV2`'s
+  post-`conv0` classification feature `feat_cls` (precomputed once per level) into every step while preserving exact
+  step-0 identity:
   ```
   L^(k) = L^(k-1) + box_delta(h_k),    C^(k) = C^(k-1) + cls_delta(h_k)
   ```

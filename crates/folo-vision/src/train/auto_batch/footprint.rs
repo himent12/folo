@@ -415,13 +415,39 @@ impl ModelStats {
         self.add_cat(cat_c, h);
         self.pw(cat_c, c2, h);
     }
-    fn hyper_context(&mut self, c5: usize, m_edges: usize, h: usize) {
+    fn hyper_context(&mut self, c5: usize, m_edges: usize, spatial_pe: bool, h: usize) {
         let c_g = c5 / 2;
         self.pw(c5, m_edges + c_g, h);
+        if spatial_pe {
+            self.conv(c_g, c_g, 5, c_g, h);
+        }
         let ae = mul(mul3(m_edges as u64, h as u64, h as u64), 4);
         self.add_act(mul(ae, 6), mul(ae, 3), ae);
         (0..2).for_each(|_| self.linear_bias(c_g, c_g, m_edges));
         self.pw(c_g, c5, h);
+    }
+    fn area_attn(&mut self, c: usize, h: usize) {
+        self.pw(c, 3 * c, h);
+        let f32_map = mul(mul3(c as u64, h as u64, h as u64), 4);
+        // FlashAttention retains O(N) Q, K, V, O in F32 (no L×L score buffer).
+        self.add_act(mul(f32_map, 6), mul(f32_map, 4), f32_map);
+        self.conv(c, c, 7, c, h);
+        self.pw(c, c, h);
+        self.pw(c, 2 * c, h);
+        self.pw(2 * c, c, h);
+        // Zero-init 1-D LayerScale gamma1 + gamma2.
+        self.add_params(0, mul(c as u64, 2), c as u64, 0);
+    }
+    fn aifi_block(&mut self, c: usize, h: usize) {
+        let toks = h.saturating_mul(h);
+        // Pre-Norm LayerNorm1 + LayerNorm2 (weight + bias each) + LayerScale gamma1 + gamma2.
+        self.add_params(0, mul(c as u64, 6), c as u64, 0);
+        let f32_tok = mul3(toks as u64, c as u64, 4);
+        self.add_act(mul(f32_tok, 8), mul(f32_tok, 4), f32_tok);
+        self.linear_bias(c, 3 * c, toks);
+        self.linear_bias(c, c, toks);
+        self.linear_bias(c, 2 * c, toks);
+        self.linear_bias(2 * c, c, toks);
     }
     fn v2_box_branch(&mut self, cin: usize, c_box: usize, reg_max: usize, h: usize, iou_head: bool) {
         self.ws_qarep(cin, c_box, h);
@@ -489,16 +515,18 @@ fn analyze_folo_v2_model(cfg: &FoloV2Config, imgsz: usize, amp: bool, record_con
     } else {
         st.folo_block(c1, c1, s.stage2_m, c1 / 2, h4);
     }
-    for (ci, cd, co, m, cm, h) in [
-        (c1, c3, c4, s.bb_m, c3 / 2, h8),
-        (c4, c5, c6, s.bb_m, c6 / 2, h16),
-        (c6, c7, c8, s.stage5_m, c8 / 2, h32),
-    ] {
-        st.conv(ci, cd, 3, 1, h);
-        st.folo_block(cd, co, m, cm, h);
+    st.conv(c1, c3, 3, 1, h8);
+    st.folo_block(c3, c4, s.bb_m, c3 / 2, h8);
+    st.conv(c4, c5, 3, 1, h16);
+    st.folo_block(c5, c6, s.bb_m, c6 / 2, h16);
+    if cfg.area_attn {
+        st.area_attn(c6, h16);
     }
+    st.conv(c6, c7, 3, 1, h32);
+    st.folo_block(c7, c8, s.stage5_m, c8 / 2, h32);
     st.sppf(c8, c9, h32);
-    st.hyper_context(c9, s.hyper_edges, h32);
+    st.hyper_context(c9, s.hyper_edges, cfg.spatial_pe, h32);
+    (0..cfg.aifi_layers).for_each(|_| st.aifi_block(c9, h32));
     st.max_single_tensor = st.max_single_tensor.max(st.sq_bytes(c9 + c6, h16));
     st.folo_block(c9 + c6, c13, s.neck_m, c13 / 2, h16);
     st.pw(4 * c1, c1, h8);
@@ -530,14 +558,15 @@ fn analyze_folo_v2_model(cfg: &FoloV2Config, imgsz: usize, amp: bool, record_con
     if cfg.fdr_loops > 0 {
         let r4 = 4 * cfg.reg_max;
         let in_w = ((s.c_box + 8) * s.c_box) as u64;
+        let cls_w = if cfg.fdr_cls_ctx { (s.c_cls * s.c_box) as u64 } else { 0 };
         let dw_w = (s.c_box * 9) as u64;
         let bx_w = (s.c_box * r4) as u64;
         let cl_w = (s.c_box * cfg.num_classes) as u64;
         let iou_w = if cfg.iou_head { s.c_box as u64 } else { 0 };
-        let conv_w = in_w + dw_w + bx_w + cl_w + iou_w;
+        let conv_w = in_w + cls_w + dw_w + bx_w + cl_w + iou_w;
         let biases = (2 * s.c_box + r4 + cfg.num_classes + usize::from(cfg.iou_head)) as u64;
         let film = (2 * cfg.fdr_loops * s.c_box) as u64;
-        st.add_params(conv_w, biases + film, in_w.max(bx_w).max(cl_w), 0);
+        st.add_params(conv_w, biases + film, in_w.max(cls_w).max(bx_w).max(cl_w), 0);
         for &(_, h) in &levels {
             // Retained F32 tensors per loop: softmax/log_softmax/safe_log_p (`3 * r4`), summary (`8`),
             // and F32 FiLM intermediates (`2 * c_box`).
@@ -554,6 +583,11 @@ fn analyze_folo_v2_model(cfg: &FoloV2Config, imgsz: usize, amp: bool, record_con
                 f32_single.max(st.sq_bytes(cfg.num_classes, h)),
             );
             st.push_conv(s.c_box + 8, s.c_box, 1, 1, h);
+            if cfg.fdr_cls_ctx {
+                let cc_b = st.sq_bytes(s.c_box, h);
+                st.add_act(mul(cc_b, 2), cc_b, cc_b);
+                st.push_conv(s.c_cls, s.c_box, 1, 1, h);
+            }
             st.push_conv(s.c_box, s.c_box, 3, s.c_box, h);
             st.push_conv(s.c_box, r4, 1, 1, h);
             st.push_conv(s.c_box, cfg.num_classes, 1, 1, h);

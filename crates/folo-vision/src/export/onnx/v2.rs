@@ -100,6 +100,21 @@ pub(super) fn export_v2_layout(
             if cfg.mhc_neck {
                 m.insert("folo.v2.mhc_neck".into(), "true".into());
             }
+            if cfg.wide_p5 {
+                m.insert("folo.v2.wide_p5".into(), "true".into());
+            }
+            if cfg.spatial_pe {
+                m.insert("folo.v2.spatial_pe".into(), "true".into());
+            }
+            if cfg.area_attn {
+                m.insert("folo.v2.area_attn".into(), "true".into());
+            }
+            if cfg.aifi_layers > 0 {
+                m.insert("folo.v2.aifi_layers".into(), cfg.aifi_layers.to_string());
+            }
+            if cfg.fdr_cls_ctx {
+                m.insert("folo.v2.fdr_cls_ctx".into(), "true".into());
+            }
         },
     )
 }
@@ -202,7 +217,12 @@ impl Graph {
         let e_prime = self.transpose(&format!("{p}.e_prime"), &e_prime_t, &[0, 2, 1]);
         let y_flat = self.op("MatMul", &format!("{p}.bcast"), &[&e_prime, &a_bcast]);
         let v_shape = self.op("Shape", &format!("{p}.v_shape"), &[&v_sp]);
-        let y_ctx = self.op("Reshape", &format!("{p}.y_ctx"), &[&y_flat, &v_shape]);
+        let mut y_ctx = self.op("Reshape", &format!("{p}.y_ctx"), &[&y_flat, &v_shape]);
+        if let Some(pe) = &hc.pe {
+            let pe_out = self.conv(&format!("{p}.pe"), pe, &v_sp)?;
+            let pe_f32 = self.cast_if_half(&format!("{p}.pe_f32"), &pe_out, DataType::Float);
+            y_ctx = self.add(&format!("{p}.pe_add"), &y_ctx, &pe_f32);
+        }
         let y_ctx = self.cast_if_half(&format!("{p}.y_ctx_f16"), &y_ctx, DataType::Float16);
         let proj = self.conv(&format!("{p}.out_proj"), &hc.out_proj, &y_ctx)?;
         Ok((self.add(&format!("{p}.out_add"), x, &proj), g_scene))
@@ -327,11 +347,21 @@ impl Graph {
         let p3 = self.folo_block("backbone.stage3", &b.stage3, &[&y])?;
         let y = self.conv("backbone.down4", &b.down4, &p3)?;
         let p4 = self.folo_block("backbone.stage4", &b.stage4, &[&y])?;
+        let p4 = match &b.area_attn {
+            Some(aa) => self.area_attention_block("backbone.area_attn", aa, &p4)?,
+            None => p4,
+        };
         let y = self.conv("backbone.down5", &b.down5, &p4)?;
         let y = self.folo_block("backbone.stage5", &b.stage5, &[&y])?;
         let y = self.sppf("backbone.sppf", &b.sppf, &y)?;
-        let (p5, g_scene) =
+        let (mut p5, g_scene) =
             self.hyper_context("backbone.hyper", &b.hyper, &y, n.pad_p3.is_some() || n.pad_p4.is_some())?;
+        if !b.aifi.is_empty() {
+            let pe = self.aifi_2d_sincos_pe("backbone.aifi", &p5, b.aifi.items()[0].channels);
+            for (k, blk) in b.aifi.items().iter().enumerate() {
+                p5 = self.aifi_block(&format!("backbone.aifi{k}"), blk, &p5, &pe)?;
+            }
+        }
 
         let td4 = if project_neck {
             let width = b.hyper.out_proj.conv.config().out_channels;
@@ -399,6 +429,8 @@ impl Graph {
     fn prepare_fdr_inits(&mut self, fdr: &LoopedFdrHead, e2e: bool) -> Result<FdrOnnxInits> {
         let p = "head.fdr";
         let in_proj = self.conv2d_inits(&format!("{p}.in_proj"), &fdr.in_proj)?;
+        let cls_proj =
+            fdr.cls_proj.as_ref().map(|c| self.conv2d_inits(&format!("{p}.cls_proj"), c)).transpose()?;
         let dw_conv = self.conv2d_inits(&format!("{p}.dw_conv"), &fdr.dw_conv)?;
         let box_delta = self.conv2d_inits(&format!("{p}.box_delta"), &fdr.box_delta)?;
         let cls_delta =
@@ -424,6 +456,7 @@ impl Graph {
         let zero_f32 = self.f32_init(&format!("{p}.zero"), &[], &[0.0]);
         Ok(FdrOnnxInits {
             in_proj,
+            cls_proj,
             dw_conv,
             box_delta,
             cls_delta,
@@ -442,10 +475,21 @@ impl Graph {
         fdr: &LoopedFdrHead,
         inits: &FdrOnnxInits,
         feat: &str,
+        cls_feat: &str,
         mut bx: String,
         mut cls: String,
         mut iou: Option<String>,
     ) -> Result<(String, String, Option<String>)> {
+        let cls_ctx = match (&fdr.cls_proj, &inits.cls_proj) {
+            (Some(cp), Some((wc, bc))) => Some(self.conv2d_with_inits(
+                &format!("{tag}.cls_proj"),
+                cp.config(),
+                wc,
+                bc.as_deref(),
+                cls_feat,
+            )),
+            _ => None,
+        };
         let shape = self.op("Shape", &format!("{tag}.feat_shape"), &[feat]);
         let (z0, z1, z2, z4) = (
             self.i64_const(&[0], false),
@@ -475,13 +519,16 @@ impl Graph {
             let sum_4d = self.op("Reshape", &format!("{sp}.sum_4d"), &[&sum_flat, &sum_shape]);
             let sum_in = self.cast_if_half(&format!("{sp}.sum_in"), &sum_4d, DataType::Float16);
             let inp = self.concat(&format!("{sp}.inp"), &[feat, &sum_in], 1);
-            let h = self.conv2d_with_inits(
+            let mut h = self.conv2d_with_inits(
                 &format!("{sp}.in_proj"),
                 fdr.in_proj.config(),
                 &inits.in_proj.0,
                 inits.in_proj.1.as_deref(),
                 &inp,
             );
+            if let Some(cc) = &cls_ctx {
+                h = self.add(&format!("{sp}.cls_ctx_add"), &h, cc);
+            }
             let h = self.act(&format!("{sp}.in_act"), folo_nn::Activation::Silu, &h)?;
             let h = self.conv2d_with_inits(
                 &format!("{sp}.dw"),
@@ -549,19 +596,27 @@ impl Graph {
             let iou =
                 bb.iou_out.as_ref().map(|m| self.conv2d(&format!("{bp}.iou_out"), m, &feat)).transpose()?;
             if let (Some(fdr), Some(inits)) = (&h.fdr, &fdr_inits) {
-                let (cp, out) = if e2e {
+                let (cp, out, cls_feat) = if e2e {
                     let (ol, op) = (&h.o2o_cls.as_ref().expect("o2o branch")[i], format!("head.o2o.{name}"));
                     let (logits, cls_feat) = self.cls_branch_v2(&format!("{op}.cls"), &ol.cls_branch, x)?;
                     let z =
                         self.peak_suppress(&format!("{op}.suppress"), &ol.suppress, &logits, &cls_feat)?;
-                    (op, z)
+                    (op, z, cls_feat)
                 } else {
                     let cp = format!("head.cls.{name}");
-                    let (logits, _) = self.cls_branch_v2(&cp, &l.cls_branch, x)?;
-                    (cp, logits)
+                    let (logits, cls_feat) = self.cls_branch_v2(&cp, &l.cls_branch, x)?;
+                    (cp, logits, cls_feat)
                 };
-                let (bx, out, iou) =
-                    self.refine_fdr_level(&format!("head.fdr.{name}"), fdr, inits, &feat, bx, out, iou)?;
+                let (bx, out, iou) = self.refine_fdr_level(
+                    &format!("head.fdr.{name}"),
+                    fdr,
+                    inits,
+                    &feat,
+                    &cls_feat,
+                    bx,
+                    out,
+                    iou,
+                )?;
                 boxes.push(self.reshape(&format!("{bp}.flat"), &bx, &[0, r4, -1]));
                 if let Some(iou) = iou {
                     ious.push(self.reshape(&format!("{bp}.iou_flat"), &iou, &[0, 1, -1]));
@@ -601,6 +656,7 @@ impl Graph {
 
 struct FdrOnnxInits {
     in_proj: (String, Option<String>),
+    cls_proj: Option<(String, Option<String>)>,
     dw_conv: (String, Option<String>),
     box_delta: (String, Option<String>),
     cls_delta: Option<(String, Option<String>)>,

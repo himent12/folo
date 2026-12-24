@@ -8,6 +8,8 @@
 //! - [`head`]: [`LazyAlignHead`] with DW-free dense `cls`, aligned `box.out = 64`, separate opt-in
 //!   `iou_out`, and `PeakSuppress` `o2o` spatial competition.
 
+pub mod aifi;
+pub mod area_attn;
 pub mod blocks;
 pub mod config;
 pub mod fdr;
@@ -36,6 +38,8 @@ use crate::model::{
 };
 use crate::nms::{Detection, NmsConfig, postprocess_with_inputs};
 
+pub use aifi::{AifiBlock, build_2d_sincos_pe_vec, default_aifi_heads};
+pub use area_attn::{AreaAttentionBlock, DEFAULT_AREA_ATTN_AREAS, default_area_heads, effective_areas};
 pub use blocks::{
     FoloBlock, FullPadGate, HyperContext, QARepBranches, StemV2, WsQARepConv3x3, space_to_depth_2x2,
 };
@@ -66,6 +70,8 @@ pub struct BackboneV2 {
     pub down4: ConvBnAct,
     /// Layer 6: `FoloBlock(c5 → c6, bb_m, c_mid = c6 / 2)` (P4 tap).
     pub stage4: FoloBlock,
+    /// Optional P4 Area Self-Attention (`A2`) with `DWConv7×7` PE applied after `stage4` (`area_attn`).
+    pub area_attn: Option<AreaAttentionBlock>,
     /// Layer 7: `Conv(c6 → c7, 3×3, s=2)`, P5/32.
     pub down5: ConvBnAct,
     /// Layer 8: `FoloBlock(c7 → c8, stage5_m, c_mid = c8 / 2)`.
@@ -74,10 +80,15 @@ pub struct BackboneV2 {
     pub sppf: Sppf,
     /// Layer 10: `HyperContext(c9, M)` at P5, returning `(P5, g_scene)`.
     pub hyper: HyperContext,
+    /// Optional P5 AIFI 2-D sinusoidal-PE transformer encoder layers (`aifi0..aifi{k-1}`, `aifi_layers`).
+    pub aifi: ModuleList<AifiBlock>,
 }
 
-impl_module_children!(BackboneV2 => stem, down2, stage2, down3, stage3, down4, stage4, down5, stage5, sppf, hyper);
-impl_fuse!(BackboneV2 => stem, down2, stage2, down3, stage3, down4, stage4, down5, stage5, sppf, hyper);
+impl_module_children!(
+    BackboneV2 => stem, down2, stage2, down3, stage3, down4, stage4,
+        (opt "area_attn": area_attn), down5, stage5, sppf, hyper, (flat aifi)
+);
+impl_fuse!(BackboneV2 => stem, down2, stage2, down3, stage3, down4, stage4, area_attn, down5, stage5, sppf, hyper, aifi);
 
 /// FOLO v2 SPD-PAN neck with lossless `SPD-P2→P3` cross-scale injection and relocated `FullPAD-Lite`
 /// FiLM gates applied strictly to `f32` head inputs (`P3_head`, `P4_head`) AFTER `down3`/`down4` taps.
@@ -406,7 +417,7 @@ impl FoloV2Model {
         } else {
             Stage2V2::Folo(Box::new(FoloBlock::new(c1, c1, s.stage2_m, c1 / 2, i)))
         };
-        let backbone = BackboneV2 {
+        let mut backbone = BackboneV2 {
             stem: StemV2::new(config.in_channels, c0, config.spd_stem, i),
             down2: i.conv(c0, c1, 3, 2),
             stage2,
@@ -414,10 +425,12 @@ impl FoloV2Model {
             stage3: FoloBlock::new(c3, c4, s.bb_m, c3 / 2, i),
             down4: i.conv(c4, c5, 3, 2),
             stage4: FoloBlock::new(c5, c6, s.bb_m, c6 / 2, i),
+            area_attn: None,
             down5: i.conv(c6, c7, 3, 2),
             stage5: FoloBlock::new(c7, c8, s.stage5_m, c8 / 2, i),
             sppf: Sppf::new(c8, c9, 5, i),
-            hyper: HyperContext::new(c9, s.hyper_edges, i),
+            hyper: HyperContext::new_with_pe(c9, s.hyper_edges, config.spatial_pe, i),
+            aifi: ModuleList::with_prefix("aifi", Vec::new()),
         };
 
         let pad_p3 = config.fullpad.then(|| FullPadGate::new(c_g, c16, i)).transpose()?;
@@ -447,15 +460,27 @@ impl FoloV2Model {
             config.mal_bias_prior,
             i,
         )?;
-        // Initialize opt-in residual wrappers after the base backbone/neck/head so enabling
-        // `mhc_neck` or `fdr_loops` leaves same-seed base weights and step-0 outputs unchanged.
+        // Initialize opt-in zero-init residual wrappers after the base backbone/neck/head so enabling
+        // `mhc_neck`, `fdr_loops`, `fdr_cls_ctx`, `area_attn`, or `aifi_layers` leaves same-seed base
+        // weights and step-0 outputs unchanged.
         neck.mhc_mix = config
             .mhc_neck
             .then(|| {
                 BirkhoffNeckMix::new([c16, c19, c22], BirkhoffNeckMix::default_d_ctx([c16, c19, c22]), i)
             })
             .transpose()?;
-        let head = head.with_fdr(config.fdr_loops, i)?;
+        let head = head.with_fdr_cls_ctx(config.fdr_loops, config.fdr_cls_ctx, i)?;
+        backbone.area_attn = config
+            .area_attn
+            .then(|| AreaAttentionBlock::new(c6, default_area_heads(c6), DEFAULT_AREA_ATTN_AREAS, i))
+            .transpose()?;
+        if config.aifi_layers > 0 {
+            let aifi_heads = default_aifi_heads(c9);
+            let blocks = (0..config.aifi_layers)
+                .map(|_| AifiBlock::new(c9, aifi_heads, i))
+                .collect::<Result<Vec<_>>>()?;
+            backbone.aifi = ModuleList::with_prefix("aifi", blocks);
+        }
         let head_mode = config.head;
         let classes = (0..config.num_classes).map(|k| format!("class{k}")).collect();
         Ok(FoloV2Model {
@@ -595,10 +620,17 @@ impl FoloV2Model {
         let p3 = b.stage3.forward(&y)?;
         let y = b.down4.forward(&p3)?;
         let p4 = b.stage4.forward(&y)?;
+        let p4 = match &b.area_attn {
+            Some(a) => a.forward(&p4)?,
+            None => p4,
+        };
         let y = b.down5.forward(&p4)?;
         let y = b.stage5.forward(&y)?;
         let y = b.sppf.forward(&y)?;
-        let (p5, g_scene) = b.hyper.forward_with_scene(&y)?;
+        let (mut p5, g_scene) = b.hyper.forward_with_scene(&y)?;
+        for blk in b.aifi.items() {
+            p5 = blk.forward(&p5)?;
+        }
 
         let reuse = self.fused
             && ((self.config.scale == "s"
@@ -685,10 +717,14 @@ impl FoloV2Model {
             let (active_mode, box_raw, cls_raw, iou_raw, o2o) = if self.is_training() {
                 let o2o = self.head.forward_o2o(feats, Some(&b_raw))?.map(|(b, c, _)| (b, c));
                 (HeadMode::O2m, b_raw, c_raw, i_raw, o2o)
-            } else if self.head_mode == HeadMode::O2o
-                && let Some((ob, oc, oi)) = self.head.forward_o2o(feats, Some(&b_raw))?
-            {
-                (HeadMode::O2o, ob, oc, oi.or(i_raw), None)
+            } else if self.head_mode == HeadMode::O2o {
+                let shared =
+                    (!self.head.fdr.as_ref().is_some_and(|f| f.cls_proj.is_some())).then_some(&b_raw);
+                if let Some((ob, oc, oi)) = self.head.forward_o2o(feats, shared)? {
+                    (HeadMode::O2o, ob, oc, oi.or(i_raw), None)
+                } else {
+                    (HeadMode::O2m, b_raw, c_raw, i_raw, None)
+                }
             } else {
                 (HeadMode::O2m, b_raw, c_raw, i_raw, None)
             };
@@ -769,15 +805,24 @@ impl FoloV2Model {
         if x.device().is_cpu() { folo_core::cpu::in_pool(run) } else { run() }
     }
 
-    /// Pre-populate and collect every inference-only cached tensor (`BirkhoffNeckMix` Sinkhorn `H`,
-    /// `LoopedFdrHead` normalized bins and per-step folded `dw_conv + FdrStepFilm` weights) so GPU
-    /// [`folo_gpu::ForwardPlans`] tracks them as known external inputs and automatically invalidates
-    /// plans whenever any underlying weight changes.
-    pub(super) fn extra_plan_tensors(&self, dev: Device, dt: DType) -> Result<Vec<Tensor>> {
+    /// Pre-populate and collect every inference-only cached tensor (`AifiBlock` 2-D sinusoidal PE,
+    /// `BirkhoffNeckMix` Sinkhorn `H`, `LoopedFdrHead` normalized bins and per-step folded
+    /// `dw_conv + FdrStepFilm` weights) so GPU [`folo_gpu::ForwardPlans`] tracks them as known external
+    /// inputs and automatically invalidates plans whenever any underlying weight changes.
+    pub(super) fn extra_plan_tensors(
+        &self,
+        dev: Device,
+        dt: DType,
+        h: usize,
+        w: usize,
+    ) -> Result<Vec<Tensor>> {
         if folo_core::is_grad_enabled() || folo_core::autocast_dtype().is_some() || !self.plans.is_enabled() {
             return Ok(Vec::new());
         }
         let mut extra = Vec::new();
+        for blk in self.backbone.aifi.items() {
+            extra.push(blk.cached_pe(dev, h / 32, w / 32)?);
+        }
         if let Some(mhc) = &self.neck.mhc_mix {
             extra.push(mhc.cached_mixing_matrix()?);
         }
@@ -800,7 +845,7 @@ impl FoloV2Model {
         let (h, w) = self.check_input(x)?;
         let o2o = mode == HeadMode::O2o && self.has_o2o();
         let has_iou = self.head.has_iou_head;
-        let extra = self.extra_plan_tensors(x.device(), x.dtype())?;
+        let extra = self.extra_plan_tensors(x.device(), x.dtype(), h, w)?;
         let tensors = |f: &mut dyn FnMut(&Tensor)| {
             crate::model::each_tensor(self, f);
             extra.iter().for_each(&mut *f);

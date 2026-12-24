@@ -134,22 +134,39 @@ impl FoloV2Model {
             b.sppf.k,
             b.hyper.m_edges,
             b.hyper.c_g,
+            b.hyper.pe.is_some(),
+            b.area_attn.as_ref().map(|a| (a.channels, a.heads, a.areas)),
+            b.aifi.len(),
             n.pad_p3.as_ref().map(|g| g.c_tgt),
             n.pad_p4.as_ref().map(|g| g.c_tgt),
             n.mhc_mix.as_ref().map(|m| (m.channels, m.d_ctx)),
         )
             .hash(&mut s);
+        if let Some(pe) = &b.hyper.pe {
+            hash_cba(&mut s, pe);
+        }
+        if let Some(aa) = &b.area_attn {
+            for c in [&aa.qkv, &aa.pe, &aa.proj, &aa.ffn1, &aa.ffn2] {
+                hash_cba(&mut s, c);
+            }
+        }
+        for blk in b.aifi.items() {
+            (blk.channels, blk.heads).hash(&mut s);
+        }
         (
             h.reg_max,
             h.num_classes,
             h.has_iou_head,
             h.o2o_detach,
             h.levels.len(),
-            h.fdr.as_ref().map(|f| (f.c_box, f.reg_max, f.loops, f.iou_delta.is_some())),
+            h.fdr.as_ref().map(|f| (f.c_box, f.c_cls, f.reg_max, f.loops, f.iou_delta.is_some())),
         )
             .hash(&mut s);
         if let Some(fdr) = &h.fdr {
             hash_conv2d(&mut s, &fdr.in_proj);
+            if let Some(cp) = &fdr.cls_proj {
+                hash_conv2d(&mut s, cp);
+            }
             hash_conv2d(&mut s, &fdr.dw_conv);
             hash_conv2d(&mut s, &fdr.box_delta);
             hash_conv2d(&mut s, &fdr.cls_delta);
@@ -196,7 +213,7 @@ impl FoloV2Model {
         }
         // Only the final floor needs to be in the plan key. The class prefilter is derived from it
         // at a fixed alpha and plan_signature() already distinguishes heads with quality logits.
-        let extra = self.extra_plan_tensors(x.device(), x.dtype())?;
+        let extra = self.extra_plan_tensors(x.device(), x.dtype(), h, w)?;
         let plan_tensors = (!extra.is_empty()).then(|| {
             let mut ts = Vec::with_capacity(256 + extra.len());
             crate::model::each_tensor(self, &mut |t| ts.push(t.clone()));
@@ -282,11 +299,28 @@ impl FoloV2Model {
             let lv = &self.head.levels[l];
             let bx = &lv.box_branch;
             let (bx0, feat_box) = bx.forward_box_only_with_feat(x)?;
-            let h = fdr.step_hidden(0, &feat_box, &bx0)?;
-            let cls = if o2o {
-                self.head.forward_cls_level(l, x, true)?
+            let want_cls_ctx = fdr.cls_proj.is_some();
+            let (h, cls) = if o2o {
+                let (cls, feat_cls) = if want_cls_ctx {
+                    let (c, fc) = self.head.forward_cls_level_with_feat(l, x, true)?;
+                    (c, Some(fc))
+                } else {
+                    (self.head.forward_cls_level(l, x, true)?, None)
+                };
+                let cls_ctx = fdr.project_cls_ctx(feat_cls.as_ref())?;
+                let h = fdr.step_hidden_with_cls(0, &feat_box, &bx0, cls_ctx.as_ref())?;
+                (h, cls)
             } else {
-                LoopedFdrHead::apply_delta(&fdr.cls_delta, &h, &lv.cls_branch.forward(x)?)?
+                let (cx0, feat_cls) = if want_cls_ctx {
+                    let (c, fc) = lv.cls_branch.forward_with_feat(x)?;
+                    (c, Some(fc))
+                } else {
+                    (lv.cls_branch.forward(x)?, None)
+                };
+                let cls_ctx = fdr.project_cls_ctx(feat_cls.as_ref())?;
+                let h = fdr.step_hidden_with_cls(0, &feat_box, &bx0, cls_ctx.as_ref())?;
+                let cls = LoopedFdrHead::apply_delta(&fdr.cls_delta, &h, &cx0)?;
+                (h, cls)
             };
             let cap = GPU_SITE_SLOTS[l].min(h_dim * w_dim);
             let Some((sites, recs, _field)) = cls.detect_class_sites(&ClassSites { conf: site_conf, cap })?

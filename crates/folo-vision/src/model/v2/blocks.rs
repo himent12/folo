@@ -381,6 +381,8 @@ impl Forward for FoloBlock {
 pub struct HyperContext {
     /// Fused `Conv(c5 → m_edges + c_g, 1×1, act=none)`.
     pub av_proj: ConvBnAct,
+    /// Optional fused-friendly `DWConv5×5(c_g → c_g, g=c_g, act=Identity)` residual PE on `V` (`spatial_pe`).
+    pub pe: Option<ConvBnAct>,
     /// First hyperedge FFN projection (`c_g → c_g`).
     pub ffn1: Linear,
     /// Second hyperedge FFN projection (`c_g → c_g`).
@@ -406,17 +408,30 @@ fn cast_if_no_autocast(t: &Tensor, target: DType) -> folo_core::Result<Tensor> {
 }
 
 impl HyperContext {
-    /// Build `HyperContext(c5, m_edges)`.
+    /// Build `HyperContext(c5, m_edges)` without spatial positional encoding.
     pub fn new(c5: usize, m_edges: usize, init_ctx: &mut Init) -> Self {
+        Self::new_with_pe(c5, m_edges, false, init_ctx)
+    }
+
+    /// Build `HyperContext(c5, m_edges)`, adding `DWConv5×5` PE on `V` when `spatial_pe == true`.
+    pub fn new_with_pe(c5: usize, m_edges: usize, spatial_pe: bool, init_ctx: &mut Init) -> Self {
         let c_g = c5 / 2;
         HyperContext {
             av_proj: init_ctx.conv_with(c5, m_edges + c_g, 1, 1, 1, Activation::Identity),
             ffn1: Linear::new(c_g, c_g, true, init_ctx.rng),
             ffn2: Linear::new(c_g, c_g, true, init_ctx.rng),
             out_proj: init_ctx.conv_with(c_g, c5, 1, 1, 1, Activation::Identity),
+            pe: spatial_pe.then(|| init_ctx.conv_with(c_g, c_g, 5, 1, c_g, Activation::Identity)),
             m_edges,
             c_g,
         }
+    }
+
+    fn apply_pe(&self, av: &Tensor, y_ctx: Tensor) -> Result<Tensor> {
+        let Some(pe) = &self.pe else { return Ok(y_ctx) };
+        let v_sp = av.narrow(1, self.m_edges, self.c_g)?;
+        let pe_out = to_f32_if_needed(pe.forward(&cast_if_no_autocast(&v_sp, pe.conv.weight.dtype())?)?)?;
+        Ok(to_f32_if_needed(y_ctx)?.add(&pe_out)?)
     }
 
     /// Run the hypergraph gather, hyperedge FFN, scene pooling, and broadcast from `av = av_proj(x)`
@@ -430,8 +445,8 @@ impl HyperContext {
         h: usize,
         w: usize,
     ) -> Result<(Tensor, Tensor)> {
-        if let Some(pair) = self.attend_and_scene_cpu_fast(av, b, h, w)? {
-            return Ok(pair);
+        if let Some((y_ctx, g_scene)) = self.attend_and_scene_cpu_fast(av, b, h, w)? {
+            return Ok((self.apply_pe(av, y_ctx)?, g_scene));
         }
         let n = h * w;
         let a_logits = to_f32_if_needed(av.narrow(1, 0, self.m_edges)?.reshape([b, self.m_edges, n])?)?;
@@ -447,7 +462,7 @@ impl HyperContext {
         let e_prime_t = e_t_f32.add(&e_ffn_f32)?; // [B, M, C_g] in F32
         let g_scene = e_prime_t.mean(1, false)?; // [B, C_g] in F32
         let y_ctx = e_prime_t.transpose(1, 2)?.matmul(&a_bcast)?.reshape([b, self.c_g, h, w])?;
-        Ok((y_ctx, g_scene))
+        Ok((self.apply_pe(av, y_ctx)?, g_scene))
     }
 
     fn cpu_fast_eligible(&self, av: &Tensor, b: usize, h: usize, w: usize) -> Option<usize> {
@@ -632,6 +647,9 @@ impl HyperContext {
         h: usize,
         w: usize,
     ) -> Result<Option<(Tensor, Tensor)>> {
+        if self.pe.is_some() {
+            return Ok(None);
+        }
         let Some(n) = self.cpu_fast_eligible(av, b, h, w) else { return Ok(None) };
         let mut y_ctx = folo_core::cpu::take_buffer(b * self.c_g * n);
         let ((), g_scene) =
@@ -653,6 +671,9 @@ impl HyperContext {
         grids: &[Grid],
         out_u32: &mut [u32],
     ) -> Result<Option<Tensor>> {
+        if self.pe.is_some() {
+            return Ok(None);
+        }
         let Some(n) = self.cpu_fast_eligible(av, b, h, w) else { return Ok(None) };
         let cg = self.c_g;
         if !cg.is_multiple_of(4) || grids.len() != cg || out_u32.len() < b * (cg / 4) * n {
@@ -712,8 +733,8 @@ impl HyperContext {
     }
 }
 
-impl_module_children!(HyperContext => av_proj, ffn1, ffn2, out_proj);
-impl_fuse!(HyperContext => av_proj, out_proj);
+impl_module_children!(HyperContext => av_proj, (opt "pe": pe), ffn1, ffn2, out_proj);
+impl_fuse!(HyperContext => av_proj, pe, out_proj);
 
 impl Forward for HyperContext {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
