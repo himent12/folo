@@ -106,6 +106,54 @@ impl LoadedRankTable {
         matches!(self, Self::Iou(_))
     }
 
+    /// Deterministic content fingerprint (`"dfl-rank-25:<hex>"` or `"dfl-rank-27:<hex>"`) over
+    /// all canonical table weights (normalizing `-0.0` to `+0.0`), suitable for recording which
+    /// rank table produced calibrated thresholds.
+    pub fn fingerprint(&self) -> String {
+        fn hash_table<const F: usize>(t: &RankTable<F>) -> u128 {
+            const FNV_OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+            const FNV_PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+            let mut h = FNV_OFFSET;
+            let mut feed_bytes = |bytes: &[u8]| {
+                for &b in bytes {
+                    h ^= u128::from(b);
+                    h = h.wrapping_mul(FNV_PRIME);
+                }
+            };
+            feed_bytes(&(F as u32).to_le_bytes());
+            let mut feed_f32 = |v: f32| {
+                let bits = if v == 0.0 { 0u32 } else { v.to_bits() };
+                feed_bytes(&bits.to_le_bytes());
+            };
+            for &v in &t.center {
+                feed_f32(v);
+            }
+            for &v in &t.gain {
+                feed_f32(v);
+            }
+            for &v in &t.bias {
+                feed_f32(v);
+            }
+            for &v in &t.output {
+                feed_f32(v);
+            }
+            for &v in &t.linear {
+                feed_f32(v);
+            }
+            feed_f32(t.shift);
+            for row in &t.input {
+                for &v in row {
+                    feed_f32(v);
+                }
+            }
+            h
+        }
+        match self {
+            Self::Base(t) => format!("dfl-rank-{FEATURES}:{:032x}", hash_table(t)),
+            Self::Iou(t) => format!("dfl-rank-{IOU_FEATURES}:{:032x}", hash_table(t)),
+        }
+    }
+
     /// Parse and validate a DFL-Rank JSON table emitted by `bench/fusion/train_rank.py`.
     pub fn from_json_str(json: &str) -> Result<Self> {
         let raw: RawRankTable = serde_json::from_str(json)

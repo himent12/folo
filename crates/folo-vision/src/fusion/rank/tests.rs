@@ -769,6 +769,55 @@ fn loaded_rank_table_json_validation_and_25_feature_parity() {
     for (idx, bad) in bad_cases.iter().enumerate() {
         assert!(LoadedRankTable::from_json_str(bad).is_err(), "case {idx} should fail: {bad}");
     }
+
+    // Extreme finite weights that overflow `w * u` and `exp(-u)` must stay finite (never NaN)
+    // and fingerprints must be deterministic across `-0.0` / `+0.0` and distinct across tables.
+    let extreme_neg = LoadedRankTable::Base(Box::new(RankTable {
+        center: [0.0; FEATURES],
+        gain: [1.0; FEATURES],
+        bias: [-100.0; HIDDEN],
+        output: [1e38; HIDDEN],
+        linear: [0.0; FEATURES],
+        shift: 0.0,
+        input: [[0.0; HIDDEN]; FEATURES],
+    }));
+    let extreme_cancel = LoadedRankTable::Base(Box::new(RankTable {
+        center: [0.0; FEATURES],
+        gain: [1.0; FEATURES],
+        bias: [100.0; HIDDEN],
+        output: [1e38, -1e38, 1e38, -1e38, 1e38, -1e38, 1e38, -1e38, 1e38, -1e38, 1e38, -1e38],
+        linear: [0.0; FEATURES],
+        shift: 0.0,
+        input: [[0.0; HIDDEN]; FEATURES],
+    }));
+    for tbl in [&extreme_neg, &extreme_cancel] {
+        let parsed = LoadedRankTable::from_json_str(&tbl.to_json_string().unwrap()).unwrap();
+        let cfg = NmsConfig {
+            conf: 0.,
+            iou: 0.78,
+            fusion: BoxFusion::Sebf,
+            score: ScoreRule::DflRank,
+            ..Default::default()
+        }
+        .with_rank_table(Arc::new(parsed));
+        let dets = nms_candidates_with_inputs(&candidates, dfl, &cfg);
+        assert_eq!(dets.len(), 3);
+        assert!(dets.iter().all(|d| d.score.is_finite() && (0.0..=1.0).contains(&d.score)), "{dets:?}");
+    }
+
+    let neg_zero = LoadedRankTable::Base(Box::new(RankTable {
+        center: [-0.0; FEATURES],
+        gain: [1.0; FEATURES],
+        bias: [-100.0; HIDDEN],
+        output: [1e38; HIDDEN],
+        linear: [-0.0; FEATURES],
+        shift: -0.0,
+        input: [[-0.0; HIDDEN]; FEATURES],
+    }));
+    assert_eq!(extreme_neg.fingerprint(), neg_zero.fingerprint());
+    assert_ne!(extreme_neg.fingerprint(), extreme_cancel.fingerprint());
+    assert!(extreme_neg.fingerprint().starts_with("dfl-rank-25:"));
+    assert!(table27_arc.fingerprint().starts_with("dfl-rank-27:"));
 }
 
 #[test]

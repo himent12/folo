@@ -73,13 +73,22 @@ pub(super) fn readout_with_table<const F: usize>(features: &[f32; F], table: &Ra
         }
     }
     for (u, w) in hidden.into_iter().zip(table.output) {
-        correction += w * u / (1. + (-u).exp());
+        // Guard `(-u).exp()` overflow (`u < -88.72` in f32 where `silu(u) == 0`) so extreme
+        // `w * u` cannot form `inf / inf = NaN`.
+        let denom = 1. + (-u).exp();
+        if denom.is_finite() {
+            correction += w * u / denom;
+        }
     }
     let p = features[1];
+    if !correction.is_finite() {
+        return p;
+    }
     let fade = ((p - FLOOR) / (FULL - FLOOR)).min(1.);
     let delta = fade * correction.clamp(-BOUND, BOUND);
     let base = if p > FEATURE_CEILING { (p / (1. - p)).ln() } else { features[2] };
-    branch_safe_sigmoid(f64::from(base + delta)) as f32
+    let out = branch_safe_sigmoid(f64::from(base + delta)) as f32;
+    if out.is_finite() { out } else { p }
 }
 
 /// Precomputed per-kept-box exclusive cluster statistics gathered in the same pass as the DFL prior.

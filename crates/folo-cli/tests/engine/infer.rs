@@ -461,6 +461,7 @@ fn val_and_predict_propagate_iou_alpha_iou_rank_blend_and_batch() {
     assert!(vs(&bad_no_iou["message"]).contains("iou_head"));
 
     // Valid `folo val` and `folo predict` with 27-feature `--rank-table` and `--refine-edges --edge-max-area-frac`.
+    let saved_th = dir.join("rank27-thresholds.json");
     let v_rt = run_ok(
         &[
             "val",
@@ -474,6 +475,8 @@ fn val_and_predict_propagate_iou_alpha_iou_rank_blend_and_batch() {
             "dfl-rank",
             "--rank-table",
             s(&table27_path),
+            "--save-thresholds",
+            s(&saved_th),
         ],
         "--conf 0.001 --fusion sebf --iou-alpha 0.0 --refine-edges --edge-max-area-frac 0.25",
     );
@@ -481,6 +484,10 @@ fn val_and_predict_propagate_iou_alpha_iou_rank_blend_and_batch() {
     assert!(v_rt[0]["rank_table"].is_string());
     assert_eq!(v_rt[0]["refine_edges"], json!(true));
     assert_eq!(v_rt[0]["edge_max_area_frac"], json!(0.25));
+
+    // Saved thresholds record the custom rank-table fingerprint, match cleanly when reused, and warn on mismatch.
+    let th_doc: Value = serde_json::from_slice(&std::fs::read(&saved_th).unwrap()).unwrap();
+    assert_eq!(th_doc["calibration_settings"]["rank_table"], json!(table27.fingerprint()));
 
     let p_rt = run_ok(
         &[
@@ -493,13 +500,34 @@ fn val_and_predict_propagate_iou_alpha_iou_rank_blend_and_batch() {
             "dfl-rank",
             "--rank-table",
             s(&table27_path),
+            "--thresholds",
+            s(&saved_th),
             s(&src_dir),
         ],
-        "--conf 0.0 --max-det 10 --fusion sebf --iou-alpha 0.0 --refine-edges --edge-max-area-frac 0.25",
+        "--max-det 10 --fusion sebf --iou-alpha 0.0 --refine-edges --edge-max-area-frac 0.25",
     );
     let done = p_rt.last().unwrap();
     assert_eq!(done["rank_table_features"], json!(27));
     assert!(done["rank_table"].is_string());
     assert_eq!(done["refine_edges"], json!(true));
     assert_eq!(done["edge_max_area_frac"], json!(0.25));
+    assert!(done["thresholds"].get("mismatch").is_none(), "same table should not warn: {done}");
+
+    let p_mismatch = run_ok(
+        &[
+            "predict",
+            "--device",
+            "cpu",
+            "--model",
+            s(&weights),
+            "--score",
+            "dfl-rank",
+            "--thresholds",
+            s(&saved_th),
+            s(&src_dir),
+        ],
+        "--max-det 10 --fusion sebf --iou-alpha 0.0",
+    );
+    let mismatch_msg = vs(&p_mismatch.last().unwrap()["thresholds"]["mismatch"]);
+    assert!(mismatch_msg.contains("rank_table"), "{mismatch_msg}");
 }

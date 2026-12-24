@@ -262,6 +262,7 @@ impl InferenceSpec {
             iou_rank_blend: None,
             refine_edges: self.refine_edges,
             multi_view,
+            ..PresetOverrides::default()
         }
     }
 }

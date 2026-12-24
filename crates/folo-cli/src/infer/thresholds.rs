@@ -78,6 +78,8 @@ pub(super) struct ThresholdSettings {
     pub head: String,
     pub fusion: String,
     pub score: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rank_table: Option<String>,
 }
 
 impl ThresholdSettings {
@@ -87,6 +89,7 @@ impl ThresholdSettings {
             head: resolved.head.as_str().into(),
             fusion: resolved.fusion.as_str().into(),
             score: resolved.score.as_str().into(),
+            rank_table: resolved.rank_table.as_deref().map(folo_vision::LoadedRankTable::fingerprint),
         }
     }
 }
@@ -182,12 +185,21 @@ pub(super) fn threshold_mismatch_note(
         Some(saved) => {
             let (cur_head, cur_fusion, cur_score) =
                 (resolved.head.as_str(), resolved.fusion.as_str(), resolved.score.as_str());
+            let cur_rank_table =
+                resolved.rank_table.as_deref().map(folo_vision::LoadedRankTable::fingerprint);
             if saved.score != cur_score || saved.head != cur_head || saved.fusion != cur_fusion {
                 Some(format!(
                     "thresholds were calibrated with head `{}`, fusion `{}`, score `{}` (active: head `{cur_head}`, \
                      fusion `{cur_fusion}`, score `{cur_score}`); pass `--head {} --fusion {} --score {}` or \
                      re-run `folo val --save-thresholds`",
                     saved.head, saved.fusion, saved.score, saved.head, saved.fusion, saved.score
+                ))
+            } else if saved.rank_table != cur_rank_table {
+                let saved_tbl = saved.rank_table.as_deref().unwrap_or("built-in");
+                let cur_tbl = cur_rank_table.as_deref().unwrap_or("built-in");
+                Some(format!(
+                    "thresholds were calibrated with rank_table `{saved_tbl}` (active: `{cur_tbl}`); \
+                     pass the matching `--rank-table` or re-run `folo val --save-thresholds`"
                 ))
             } else {
                 None
@@ -310,6 +322,7 @@ mod tests {
             head: "o2m".into(),
             fusion: "sebf".into(),
             score: "dfl-rank".into(),
+            rank_table: None,
         };
         save_thresholds(&path, &cal, &classes, &settings).unwrap();
         let loaded = load_thresholds(&path).unwrap();
