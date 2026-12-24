@@ -28,8 +28,8 @@ Conventions used throughout:
 | optimizer | `auto`: MuSGD (SGD + Nesterov plus a Muon step on conv weights) for every run since rule 4; v1 picked AdamW for short runs, SGD for long ones (§8.2) |
 | schedule | linear LR decay to `lrf = 0.01`, 3 warmup epochs (bias LR 0.1 → lr0, momentum 0.8 → 0.937), nominal batch 64 via gradient accumulation |
 | EMA | `d = 0.9999 · (1 − exp(−updates / 2000))`, over parameters and BN running stats |
-| precision | f32 training (no AMP); f32 or f16 inference after Conv+BN fusion |
-| distillation | opt-in (`distill`, §8.9): a frozen teacher's class probabilities and DFL distributions at the shared anchors; off by default, training-only |
+| precision | f32 training by default, opt-in f16 AMP with dynamic loss scaling (§8.8); f32, f16, or CPU int8 (§9.6) inference after Conv+BN fusion |
+| distillation | opt-in (`distill`, §8.9): frozen single-teacher or multi-teacher ensemble logit KD, BCKD, GT-verified DFL KD, CWD neck feature KD, and CrossKD head-tail KD (with training-only `1×1` adapters); off by default, training-only |
 
 ### 0.1 Recipe & inference extensions (summary)
 
@@ -37,6 +37,7 @@ Conventions used throughout:
 |---|---|---|---|
 | **Polar-FOLO / Polar3-CS9** | `musgd.ortho = polar4` (default for new MuSGD runs; `polar5`, `polar3_cs9`, legacy `ns5`) | 4-step minimax Remez orthogonalisation + step-0 Schatten-4 rescaling (12 GEMMs vs 15 for `ns5`); opt-in `polar3_cs9` runs 3-step Completed-Square degree-9 + step-0 Schatten-8 (6 wide `r×c` GEMMs, total degree 729) | §8.2 |
 | **Conv-GeoMuon** | `musgd.geo = geo` (default in `for_arch`; legacy default `legacy`) | flattened 2-D conv aspect scaling `sqrt(max(1, c_out / (c_in · k_h · k_w)))` + zero-GEMM per-channel Polar LMO on depthwise convs | §8.2, §11.5 |
+| **NorMuon / Cautious MuSGD** | `musgd.normuon_beta2` (`none`), `musgd.cautious` (`false`) | neuron-wise per-row F32 second-moment normalisation after Muon orthogonalisation (preserving `‖O‖_F`) and sign-aligned cautious update masking (`u · g > 0` with mean-preserving rescale) on every MuSGD group | §8.2 |
 | **R-PIoU** | `loss.box_loss = rpiou` (default in `for_arch` at `box_gain = 5.5`; legacy `ciou`) | purely algebraic Rational-Focal Edge-Decoupled IoU (`rpiou_beta = 0.5`, `rpiou_kappa = 2.0`, `rpiou_delta = 0.5`) | §7.2, §11.5 |
 | **S-AEIoU** | `loss.box_loss = saeiou` (opt-in) | Scale-Normalized Algebraic Edge IoU: scale-normalized focal-IoU `(1 − u)(1 + β·u)` + shape-weighted per-edge inverse-sqrt penalty (`rpiou_beta = 0.5`, `rpiou_kappa = 2.0`, `rpiou_delta = 0.5`; zero `atan`/`exp`, sharing R-PIoU's exponent-split DFL Jacobian on GPU backward) | §7.2 |
 | **Inner-CIoU / WIoU v3** | `loss.box_loss = inner_ciou \| wiou_v3` (opt-in) | auxiliary-box Inner-CIoU (`inner_ratio = 0.7`) or dynamic non-monotonic Wise-IoU v3 (`wiou_alpha = 1.9`, `wiou_delta = 3.0`, `wiou_momentum = 0.01`, EMAs in `folo.wiou_iou_mean` and `folo.wiou_iou_mean_o2o`) | §7.2 |
@@ -44,11 +45,12 @@ Conventions used throughout:
 | **Backbone LR / freeze** | `backbone_lr_scale` (`1.0`), `freeze_backbone_epochs` (`0`) | differential LR multiplier on `<group>.backbone` groups and initial backbone weight/BN freezing for transfer fine-tuning | §8.1 |
 | **OT-DFL** | `loss.dfl_ot_weight = 0.25` (default in `for_arch`; legacy `0.0`) | exact `O(R)` log-space 1-D optimal-transport cumulative tail barrier added to DFL (active when `reg_max > 2`) | §7.4, §11.5 |
 | **CRPS-DFL** | `loss.dfl_crps_weight > 0` (opt-in; default `0.0`) | closed-form `O(R)` 1-D excess CRPS / squared Energy Distance over dual-ended CDF masses `F_k` and `S_k` (`reg_max >= 2`, tails never cancel) | §7.4 |
+| **Distillation (CWD / CrossKD / multi-teacher)** | `distill.teacher` (single or comma-separated), `cwd_gain`, `cross_kd_gain`, `bckd_gamma`, `gt_verify` | frozen single-teacher or equal-weight multi-teacher F32 logit KD, Channel-Wise neck feature KD (`cwd_gain`), and Box + Cls CrossKD (`cross_kd_gain`) with zero-adapter fast path or training-only `1×1` `DistillAdapters` | §8.9 |
 | **PC-PEMA** | `ema_mode = power` (opt-in; default `legacy`) | Prior-Shifted LR-Phase-Coupled Power-Law EMA (`γ₀ = 6.94`, `ρ = 0.25`, `lf_min = 0.01`, prior shift `t₀`) | §8.5 |
-| **SEBF / DFL-CGR(-DIoU)** | `--fusion sebf --score dfl-cgr\|dfl-cgr-diou` (opt-in; default `none`) | 1-step Student-t (`ν = 3`) IRLS exclusive-ownership box fusion (`IoU^4 · score · side_precision`) + confidence-gated greedy repulsion (`p_m^0.25`, `γ = 3.0`, IoU or `max(0, DIoU)`) | §9.4 |
+| **SEBF / W2 / DFL-CGR / DFL-Rank** | `--fusion sebf\|w2`, `--score dfl-cgr\|dfl-cgr-diou\|dfl-loop\|dfl-rank`, `--iou-alpha` (`0.5`), `--iou-rank-blend` | Student-t (`ν = 3`) IRLS exclusive-ownership fusion (`sebf`) or exact closed-form 2-Wasserstein Gaussian box barycenter (`w2`); confidence-gated repulsion (`dfl-cgr`/`dfl-cgr-diou`), 4-round neighbor message passing (`dfl-loop`), 12-unit learned readout (`dfl-rank`), and IoU quality score fusion (`iou_alpha` / `iou_rank_blend`) | §9.4, §11.4 |
 | **DIoU-NMS / Soft-NMS** | `NmsConfig.nms_kind` (`{"kind": "diou" \| "soft_linear" \| "soft_gaussian"}`; default `standard`) | center-distance-aware DIoU-NMS (`IoU − ρ²/c² > iou`) or score-decaying Linear / Gaussian Soft-NMS (`sigma = 0.5`) | §9.3 |
-| **int8 CPU** | `folo quantize`, `--precision int8` (opt-in; default `f32`) | post-training CPU int8 backbone/neck (`version: 2` per-channel C4 grids, per-part concat decoupling, direct `u8` stem `q8::stem_u8`, P5-tail `neck.out5.*` in `f32`; head stays `f32`) | §9.6 |
-| **FOLO v2-Iso** | `FoloV2Model` / `FoloV2Config` (`folo2-n/s/m/l/x`) | clean-sheet `ceil16`-aligned detector family (`StemV2`, `WsQARepConv3x3`, `FoloBlock`, `HyperContext`, `FullPadGate`, `LazyAlignHead`, `PeakSuppress`) | §11 |
+| **int8 CPU** | `folo quantize`, `--precision int8` (opt-in; default `f32`) | post-training CPU int8 backbone/neck for both `folo-*` and `folo2-*` (`version: 2` per-channel C4 grids, per-part concat decoupling, direct `u8` stem `q8::stem_u8` / `SPD(2×2)` `stem_spd12_u8`, sensitivity-selected `f32_convs`; head stays `f32`) | §9.6 |
+| **FOLO v2-Iso & frontier** | `FoloV2Model` / `FoloV2Config` (`folo2-n/s/m/l/x`, opt-in `wide_p5`, `spatial_pe`, `area_attn`, `aifi_layers`, `fdr_loops`, `fdr_cls_ctx`, `mhc_neck`) | clean-sheet `ceil16`-aligned detector family (`StemV2`, `WsQARepConv3x3`, `FoloBlock`, `HyperContext`, `FullPadGate`, `LazyAlignHead`, `PeakSuppress`) plus opt-in wide-P5 scaling, `HyperContext` DW `5×5` spatial PE, P4 `AreaAttentionBlock`, P5 `AifiBlock` stack (`1..=4`), `BirkhoffNeckMix`, and `LoopedFdrHead` (`fdr_loops`, `fdr_cls_ctx`) | §11 |
 
 ## 1. Design rationale
 
@@ -1143,18 +1145,33 @@ run (`e · nb + k + 1`), and `Run.steps_per_epoch = nb`. The optimizer iteration
 
 ### 8.4 LR schedule and warmup
 The schedule is a function of the iteration `t` (optimizer steps, FORMAT.md's `unit: "iteration"`), with
-`T = epochs · spe` iterations in total:
+`T = epochs · spe` iterations in total and normalised progress `x = min(t / max(T − 1, 1), 1)`:
 ```
-warmup_iters W = 0                                                     if warmup_epochs <= 0
+warmup_iters W = 0                                                     if warmup_epochs <= 0 (or type == one_cycle)
                = min(max(round(warmup_epochs · spe), F), max(epochs − 1, 0) · spe)     otherwise
              F = min(warmup_floor, floor(0.3 · T))                     the warmup floor (`warmup_floor`, default 0)
-lf(t) = (1 − t / max(T − 1, 1)) · (1 − lrf) + lrf                      linear (default)
-lf(t) = lrf + (1 − lrf) · (1 + cos(π · t / max(T − 1, 1))) / 2         cosine (`cos_lr`)
+lf(t) = (1 − x) · (1 − lrf) + lrf                                      linear (default)
+lf(t) = lrf + (1 − lrf) · (1 + cos(π · x)) / 2                         cosine (`cos_lr`)
+lf(t) = 1.0                                                            wsd, for t_c <= decay_start
+      = keep(u) + (1 − keep(u)) · lrf                                  wsd, u = clamp((t_c − decay_start) / (last − decay_start), 0, 1)
+        decay_start = max(W, last · (1 − df)), df ∈ (0, 1] (default 0.2), last = T − 1, t_c = min(t, last)
+        keep(u) = 1 − u (linear, default) | (1 + cos(π · u)) / 2 (cosine) | 1 − sqrt(u) (sqrt)
+lf(t) = 1.0                                                            cosine_restarts (SGDR), for t_c < W
+      = lrf + (1 − lrf) · (1 + cos(π · u)) / 2                         cosine_restarts, u = rem / max(len − 1, 1) within cycle
+        cycle 0 has length T_0 (`restart_period`, default ceil(max(T − W, 1) / 3)), cycle k has length T_0 · T_mult^k (`restart_mult`, default 1)
+lf(t) = lrf + (1 − lrf) · (1 − x)^p                                    polynomial (`poly_power` p > 0, default 1.0)
+lf(t) = rise(x / pct) + (1 − rise(x / pct)) / div                      one_cycle, x <= pct (pct = `one_cycle_pct_start` ∈ (0, 1), default 0.3;
+      = cos_decay((x − pct) / (1 − pct)) · (1 − lrf) + lrf             one_cycle, x > pct   div = `one_cycle_div_factor` >= 1, default 25.0)
+        where rise(u) = (1 − cos(π · u)) / 2,  cos_decay(u) = (1 + cos(π · u)) / 2
 target_g = lr0 · lf(t)                                                 every group
 t <  W:  lr_g = interp(t, [0, W], [start_g, target_g]),   start_g = warmup_bias_lr for `bias`, 0 otherwise
          momentum = interp(t, [0, W], [warmup_momentum, momentum])     (SGD μ, or AdamW β1)
 t >= W:  lr_g = target_g,  momentum = momentum
 ```
+For `one_cycle` (Smith & Topin 2019), `W` must be `0` because the cosine rise from `lr0 / div` to `lr0` over the first
+`pct` of the run acts as its own warmup (`lrf ∈ [0, 1]`), and momentum cycles inversely by cosine from `base_momentum`
+down to `warmup_momentum` on `x <= pct` and back to `base_momentum` on `x > pct`.
+
 `warmup_floor` defaults to 0: the warmup is `warmup_epochs` of optimizer steps, as Ultralytics 8.4 counts it (it
 dropped the older 100-iteration floor). Runs made before the key existed had a floor of 100 (their configs and
 checkpoints keep it, and a resume uses the stored `warmup_iters` anyway); with it a 205-image fine-tune (4 steps per
@@ -1164,11 +1181,14 @@ what it asks for (only by `(epochs − 1) · spe`). The trainer warns when the r
 `W > T / 2` (`folo_vision::train::schedule_warnings`; `warn` log lines after the first one, and `warnings` in the
 run's `config.json`).
 
-`interp` is linear interpolation. When `T ≥ 2`, the first iteration's target is `lr0` and the last one's exactly
-`lr0 · lrf`. A run with `T = 1` takes its single step at `lr0` (and `W = 0`, since `epochs − 1 = 0`). This
-fills FORMAT.md's `folo.sched` as `type`, `epochs`, `steps_per_epoch = spe`, `lrf`, `warmup_iters = W`,
-`warmup_bias_lr`, `warmup_momentum` and `step = t`. Compared with the reference trainer (per-batch warmup with an
-accumulation ramp, per-epoch decay), this is one clock instead of three, and the run is otherwise equivalent.
+`interp` is linear interpolation. When `T ≥ 2`, the first iteration's target is `lr0` (or `lr0 / div` for `one_cycle`)
+and the last one's is `lr0 · lrf` (except `cosine_restarts`, which ends at its final cycle phase). A run with `T = 1`
+takes its single step at `lr0` (and `W = 0`, since `epochs − 1 = 0`). This fills FORMAT.md's `folo.sched` as `type`
+(`"linear" | "cosine" | "wsd" | "cosine_restarts" | "polynomial" | "one_cycle"`), `epochs`, `steps_per_epoch = spe`,
+`lrf`, `warmup_iters = W`, `warmup_bias_lr`, `warmup_momentum`, `step = t`, plus optional type-specific fields
+(`decay_fraction`, `wsd_tail`, `restart_period`, `restart_mult`, `poly_power`, `one_cycle_pct_start`,
+`one_cycle_div_factor`). Compared with the reference trainer (per-batch warmup with an accumulation ramp, per-epoch
+decay), this is one clock instead of three, and the run is otherwise equivalent.
 
 ### 8.5 EMA
 With `ema = true`: an f32 copy of every parameter and BN running statistic, initialised from the model at the start
@@ -1192,7 +1212,7 @@ log line (`EMA window N steps`). `ema_run_fraction = 0` gives every run the defa
 mean (`GET /api/runs/{id}/cli` of such a fine-tune ends with `--set ema_run_fraction=0` when its command starts from
 weights; a command without `--weights` trains from scratch and cannot repeat a fine-tune's scaled EMA, docs/API.md).
 
-Why (docs/notes/hill/r6-finetune.md; folo-n from `folo-n-coco-v5`, the four sets of
+Why (docs/notes/hill/r6-finetune.md; folo-n from legacy checkpoint `folo-n-coco-v5`, the four sets of
 docs/BENCHMARKS.md "Fine-tuning on small datasets", three seeds per side, paired by seed): trained on each train split
 minus a seeded 20% hold-out, `best.folo` chosen on that hold-out and scored on the reported split, which neither side
 saw, the window raises AP by 0.0052 over the four sets (BCCD +0.0096, brain-tumor −0.0044, signature +0.0098,
@@ -1497,7 +1517,7 @@ the first `max_det`, then map boxes back (§9.2). Output per image:
 
 ### 9.4 Box fusion (opt-in)
 Off by default (`NmsConfig::fusion = none`; every published number is without it). `folo val` / `folo predict`
-`--fusion vote|dfl|sebf [--fusion-iou 0.75]` refine each box NMS keeps from the candidates it suppressed
+`--fusion vote|dfl|sebf|w2 [--fusion-iou 0.75]` refine each box NMS keeps from the candidates it suppressed
 (`crates/folo-vision/src/fusion/mod.rs`). Scores, classes, which candidates are kept and their order stay NMS's; only the
 four edges move.
 
@@ -1647,11 +1667,11 @@ Callers without DFL logits or anchor strides (`nms_detections`, `folo-wasm`) gra
 terms. `o2o` ignores `--score`. On a locked 5,000-image held-out COCO `val2017` evaluation (pycocotools-exact, 1,000
 paired image bootstrap resamples, seed 0), `--fusion dfl --score dfl-repulse --iou 0.75 --max-det 1000` achieves:
 
-- **`folo-n-coco-v5`**: **0.37678 AP** (`AP50 0.53487`, `AP_S 0.18726`, `AP_M 0.41123`, `AP_L 0.54690`, `AR100 0.59950`):
+- **Legacy `folo-n-coco-v5`**: **0.37678 AP** (`AP50 0.53487`, `AP_S 0.18726`, `AP_M 0.41123`, `AP_L 0.54690`, `AR100 0.59950`):
   **+0.00671 AP** over `B0` (`0.37008`, 95% CI `[+0.00559, +0.00774]`, `P(≤0) = 0.0000`) and **+0.00087 AP** over
   `B70 + dfl + dfl-consensus` (`0.37591`, 95% CI `[+0.00034, +0.00141]`, `P(≤0) = 0.0010`), lifting every size bucket
   S/M/L (matching the `train-dev` gain of `+0.00086` AP within `0.00001`).
-- **`folo-s-coco`**: **0.42202 AP** (`AP50 0.58759`, `AP_S 0.23517`, `AP_M 0.46475`, `AP_L 0.58841`, `AR100 0.63365`):
+- **Legacy `folo-s-coco`**: **0.42202 AP** (`AP50 0.58759`, `AP_S 0.23517`, `AP_M 0.46475`, `AP_L 0.58841`, `AR100 0.63365`):
   **+0.00586 AP** over `B0` (`0.41616`, 95% CI `[+0.00499, +0.00676]`, `P(≤0) = 0.0000`) and **+0.00067 AP** over
   `B70 + dfl + dfl-consensus` (`0.42135`, 95% CI `[+0.00033, +0.00121]`, `P(≤0) = 0.0000`), beating or matching SOTA
   on every size bucket S/M/L.
@@ -1713,11 +1733,11 @@ Developed strictly on the 5,000-image `train2017` `train-dev` split (both `folo-
 On the single locked 5,000-image COCO `val2017` evaluation (pycocotools-exact, 1,000 paired image bootstrap resamples,
 seed 0), `--fusion sebf --score dfl-cgr --iou 0.78 --max-det 1000` achieves:
 
-- **`folo-n-coco-v5`**: **0.37764 AP** (`AP50 0.53234`, `AP75 0.40854`, `AP_S 0.1889`, `AP_M 0.4128`, `AP_L 0.5477`,
+- **Legacy `folo-n-coco-v5`**: **0.37764 AP** (`AP50 0.53234`, `AP75 0.40854`, `AP_S 0.1889`, `AP_M 0.4128`, `AP_L 0.5477`,
   `AR100 0.60472`): **+0.00756 AP** over `B0` (`0.37008`, 95% CI `[+0.00649, +0.00850]`, `P(≤0) = 0.0000`) and
   **+0.00086 AP** over `dfl + dfl-repulse` (`0.37678`, 95% CI `[+0.00057, +0.00120]`, `P(≤0) = 0.0000`), lifting
   `AP75` by `+0.00267` and every size bucket S/M/L.
-- **`folo-s-coco`**: **0.42263 AP** (`AP50 0.58569`, `AP75 0.46014`, `AP_S 0.2367`, `AP_M 0.4657`, `AP_L 0.5882`,
+- **Legacy `folo-s-coco`**: **0.42263 AP** (`AP50 0.58569`, `AP75 0.46014`, `AP_S 0.2367`, `AP_M 0.4657`, `AP_L 0.5882`,
   `AR100 0.63883`): **+0.00647 AP** over `B0` (`0.41616`, 95% CI `[+0.00565, +0.00736]`, `P(≤0) = 0.0000`) and
   **+0.00061 AP** over `dfl + dfl-repulse` (`0.42202`, 95% CI `[+0.00032, +0.00092]`, `P(≤0) = 0.0000`), lifting
   `AP75` by `+0.00166` and `AR100` by `+0.00518`.
@@ -1784,12 +1804,14 @@ raw outputs (§6.3, `HeadOutput`) are not made on these paths; training, validat
 export and every other consumer of them use the dense forward. Box fusion and DFL scoring (§9.4) are served as on
 the dense path: `vote` needs only the boxes and scores, and `dfl` / `sebf` / `dfl-consensus` / `dfl-repulse` / `dfl-cgr` take each
 candidate's side moments and/or Shannon entropy from its own box logits, which are the dense logits bit for bit, with
-the dense path's functions: on the CPU in a single softmax pass per candidate; on a GPU via a single combined stats
-tensor (`[B, 8|1|9, Σ cap]`) over the candidates' columns while packing the records and all three levels' site lists
-into one `u32` buffer (cutting GPU readbacks from 5 to at most 2, and skipping the stats readback when no fitting image
-has candidates). With forward plans on (§9.1), the GPU path from the input to the packed `u32` buffer and DFL stats is
-one recorded plan; the readbacks follow the replay (cutting warm `folo predict --half --tensor-cores` `folo-n`
-inference latency with DFL fusion + scoring by 16–23%, to `1.56 ms` inference / `0.026 ms` postprocess).
+the dense path's functions: on the CPU in a single softmax pass per candidate; on a GPU via inline stats packing inside
+the single-pass site decode (`folo_gpu::detect_decode_sites_with_stats` / `folo_gpu::detect_decode_sites_with_iou_stats`,
+appending the requested DFL side moments and/or entropy words directly to each candidate record in **one** readback buffer,
+eliminating separate `cat` / `dfl_stats` dispatches). A separate `dfl_stats` pass (`pack_site_records`, reading `out`,
+the per-level site lists, and storage-bounded per-level stats tensors) is used only as a fallback when the wider inline
+record buffer exceeds the adapter's storage-buffer binding limit or inline stats are unavailable (such as the `fdr_loops == 1`
+IoU-head path). With forward plans on (§9.1), the GPU path from the input to the packed candidate record buffer is one
+recorded plan; the single readback follows the replay.
 
 For the optional FOLO v2 IoU head, the GPU first screens class probabilities with a
 conservative lower bound derived from the final confidence floor. The default geometric
@@ -1811,10 +1833,12 @@ Run `cargo bench -p folo-vision --bench candidates -- --iou-replay` to time a 25
 four-class predictor with seeded weights on a GPU.
 
 ### 9.6 int8 inference (opt-in, CPU)
-Post-training quantisation of the backbone and neck (layers 0–22); the head (§6) stays `f32`. Opt-in:
-`folo quantize` calibrates a fused `f32` model and stores the ranges with the weights (`folo.quant`,
-docs/FORMAT.md), and `folo val` / `folo predict --precision int8` (or `FoloModel::set_int8`) run it on the CPU.
-GPU forwards, training, export and the `f32` default are unchanged.
+Post-training quantisation of the backbone and neck for both FOLO v1 (`folo-*`, layers 0–22) and FOLO v2 (`folo2-*`,
+`model/quant/walk/v2.rs`, `model/quant/exec/v2.rs`, including direct `u8` `SPD(2×2)` stem packing and zero-copy C4
+`space_to_depth_2x2` on `P2 → P3`, keeping `FullPadGate` / `BirkhoffNeckMix` and the head in `f32`); the head (§6,
+§11.4) always stays `f32`. Opt-in: `folo quantize` calibrates a fused `f32` model and stores the ranges with the
+weights (`folo.quant`, docs/FORMAT.md), and `folo val` / `folo predict --precision int8` (or `FoloModel::set_int8` /
+`FoloV2Model::set_int8`) run it on the CPU. GPU forwards, training, export and the `f32` default are unchanged.
 
 - **Schema versions (`version: 1` and `version: 2`).** `folo quantize` writes `version: 2` (`VERSION_V2`): per-channel
   C4 activation grids (`channel_ranges`), per-part concat scale decoupling, direct `u8` stem (`u8_stem: true`), and
@@ -1872,17 +1896,22 @@ GPU forwards, training, export and the `f32` default are unchanged.
   keeping its output in deferred `f32` until an int8 consumer reads it. Conversely, an int8 conv whose downstream
   consumers all run in `f32` (such as `neck.out5.cv2` or a producer feeding an `f32` consumer) writes `QOut::F32`
   directly without a `u8` round-trip. The fake-quant reference mirrors the same `f32` weights and boundaries.
-- **CPU.** The fast kernel needs AVX-VNNI (`vpdpbusd` on 256-bit registers, with AVX2 and FMA). Without it, AVX-512
-  VNNI CPUs included (that form is not used), the int8 convs run a portable kernel with the same integers that is
-  several times slower than the `f32` path: one folo-n row-8 run in review took 66.3 ms against 17.0 ms in `f32`.
-  `folo val` / `folo predict --precision int8` print a `note:` on stderr then.
+- **CPU.** `folo-core/src/cpu/q8/` dispatches at run time across:
+  1. **512-bit ZMM AVX-512 VNNI** (`q8/vnni512/`, `avx512f + avx512bw + avx512vl + avx512vnni`, paired `8 × 48` / `4 × 48` / `4 × 24` microkernels + 16-lane SiLU; disabled by `FOLO_Q8_NO_AVX512`),
+  2. **256-bit AVX-VNNI** (`vpdpbusd` + AVX2 + FMA),
+  3. **256-bit AVX-512 VNNI VL** (`avx512vnni + avx512vl` + AVX2),
+  4. **Exact AVX2** (`vpmaddwd` on sign-extended even/odd 16-bit pairs, no VNNI required),
+  5. **Wasm SIMD128** (`q8/wasm_simd.rs`, `i32x4_dot_i16x8`), and
+  6. **Portable scalar** fallback (also selectable via `FOLO_Q8_SCALAR`; `FOLO_Q8_NO_VNNI` disables VNNI paths).
+  All paths produce the exact same `i32` accumulators and `f32` epilogue bits. On CPUs without hardware VNNI
+  (`!q8::uses_vnni()`), `folo val` / `folo predict --precision int8` print a `note:` on stderr.
 
 FOLO's implementation: folo-core's `cpu::q8` kernels (docs/CORE.md, int8 convs) under folo-vision's
-`model::quant` (the graph walk is shared by calibration, the int8 executor and a fake-quant reference that runs the
-same grids in `f32`). Historical `version: 1` COCO val2017 measurement (per-tensor grids, `f32` stem, empty
-`f32_convs`, against the same weights in `f32` on the CPU; paired bootstrap, 95% intervals): folo-n-coco-v4 loses
-0.0019 AP (0.3559 → 0.3541, −0.0028 to −0.0010) and folo-s-coco 0.0025 (0.4162 → 0.4137, −0.0039 to −0.0014):
-docs/notes/hill/r5-cpuq8.md.
+`model::quant` (the graph walk — `walk/mod.rs` for v1 and `walk/v2.rs` for v2 — is shared by calibration, the int8
+executor `exec/{mod,v2}.rs`, and a fake-quant reference that runs the same grids in `f32`). Historical `version: 1`
+COCO val2017 measurement (per-tensor grids, `f32` stem, empty `f32_convs`, against the same weights in `f32` on the
+CPU; paired bootstrap, 95% intervals): legacy `folo-n-coco-v4` loses 0.0019 AP (0.3559 → 0.3541, −0.0028 to −0.0010)
+and legacy `folo-s-coco` 0.0025 (0.4162 → 0.4137, −0.0039 to −0.0014): docs/notes/hill/r5-cpuq8.md.
 
 ## 10. Verification plan
 
@@ -2175,8 +2204,11 @@ Decoupled three-level head on `[P3_head, P4_head, out5]` (`[c16, c19, c22]`, str
   matches standard v2 identically (`aux_box_raw` stores `[L^(0), ..., L^(K-1)]` during training for GO-LSD, §7.4). On
   `folo2-n` (`nc = 80`), `fdr_loops = 1` adds `+6,448` fused parameters (`1,987,440` total), and combining
   `fdr_loops = 1` + `mhc_neck = true` yields **`2,000,169` fused parameters** — strictly under `2,380,000` and `408,763`
-  fewer than YOLO26n (`2,408,932`). Candidate-first lazy prediction automatically falls back to dense evaluation when
-  `fdr_loops >= 1` because `cls_delta` couples the box summary back into class logits.
+  fewer than YOLO26n (`2,408,932`). Candidate-first lazy prediction (`v2/lazy.rs` on CPU and `v2/lazy_gpu.rs` on GPU)
+  supports `fdr_loops <= 1`: when `fdr_loops == 1`, `box_delta`, `iou_out`, and `iou_delta` are evaluated strictly at
+  surviving candidate sites (via sparse site evaluation on CPU — where `o2o` also skips `box_branch` + `fdr.step_hidden(0)`
+  on levels with no surviving candidates — and via `folo_gpu::try_conv1x1_sites_add` on GPU). Only `fdr_loops >= 2`
+  falls back to dense evaluation.
 
 ### 11.5 Unified FOLO Training Recipe (`TrainConfig::for_arch`)
 

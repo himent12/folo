@@ -40,7 +40,7 @@ are normative, this one is the map.
 | `Embedding`, `SinusoidalTimeEmbedding` | Discrete lookup (`[V, D]` initialised `N(0, 0.02²)`, accepts `I64`/`U32` of any rank) and sinusoidal timestep embedding (`[B]` or `[B, 1]` → `[B, dim]`) with a registered `freqs` buffer so GPU forward performs zero host uploads (`ForwardPlans`-compatible) |
 | `FiLM`, `AdaLNZero` | Zero-initialised conditioning projections: `FiLM` (`cond_dim → 2·C`) for AdaGN `modulate_4d`/`modulate_3d` (exact identity at init), and DiT-style `AdaLNZero` (`cond_dim → 6·D`) returning `AdaLNZeroMod` with `modulate` and `gate` helpers |
 | `RoPE`, `RoPE2d` | 1-D (`[B, H, N, D]`, `offset`) and 2-D spatial (`[B, H, h·w, D]`, independent Y/X halves) rotary embeddings storing `cos`/`sin` tables as registered `Buffer`s for upload-free GPU replay |
-| `MultiHeadAttention`, `KvCache` | Fused QKV self-attention (`MultiHeadAttentionConfig`: optional per-head QK-`RmsNorm` on by default, `bias`, `causal`, `out_zero_init`), `forward`, `forward_with` (1-D/2-D RoPE, additive `attn_mask`, incremental `KvCache` with `truncate` for branching rollouts), and `forward_2d` (`NCHW → NCHW`), AMP/`F16`-safe |
+| `MultiHeadAttention`, `KvCache` | Fused QKV self-attention (`MultiHeadAttentionConfig`: optional per-head QK-`RmsNorm` on by default, `bias`, `causal`, `out_zero_init`), `forward`, `forward_with` (1-D/2-D RoPE, additive `attn_mask`, incremental `KvCache` with `truncate` for branching rollouts), `forward_2d` (`NCHW → NCHW`), and `forward_2d_windowed` (bottom/right-padded, cyclically shifted `window × window` local 2-D RoPE attention delegating to `forward_2d` when `h, w <= window`), AMP/`F16`-safe |
 | `DiffMultiHeadAttention` | Differential multi-head self-attention (`DiffMultiHeadAttentionConfig`): paired `(Q1, K1)` / `(Q2, K2)` subspaces with optional QK-`RmsNorm`, 1-D/2-D RoPE, causal/additive masking, reparameterised `λ = exp(clamp(λ_q1·λ_k1)) − exp(clamp(λ_q2·λ_k2)) + λ_init` (`diff_attn_lambda_init`), `O(N)` strict-`F32` `Tensor::flash_attn` inference fast path when unmasked with `v_head_dim % qk_head_dim == 0` and `qk_head_dim ≤ 1024` (query-tiled under `no_grad` otherwise; exact batched softmax during training), `F32` per-head `RmsNorm` (`subln`) scaled by `(1 − λ_init)`, and `forward_2d` |
 | `ManifoldHyperConnect`, `sinkhorn_birkhoff` | `N`-stream manifold-constrained hyper-connections (`ManifoldHyperConnectConfig`: static or input-conditioned `DynamicRouter`) over `[B, N, ...]`, `[B, N, T, D]`, and `[B, N, C, H, W]`: projects `H_res` onto the Birkhoff polytope via differentiable `F32` fused `log_softmax` Sinkhorn–Knopp with exact deficit outer-product completion (`sinkhorn_birkhoff`, exact unit row/column sums, exact mean conservation, `‖H_res‖₂ ≤ 1`, non-increasing L2 energy), convex `softmax` read weights `H_pre`, zero-initialised bounded write weights `H_post`, and step-0 residual identity (`H_res ≈ I_N`, `H_post = 0`) |
 | `LoopedStepModulator` | Weight-shared recurrent-depth step conditioning (`step_embed[k] → SiLU → Linear → (gamma_k, beta_k)` zero-initialised): modulates `[B, C, H, W]` (`modulate_4d`) or `[B, T, D]` (`modulate_3d`) as `x * (1 + gamma_k) + beta_k` with exact step-0 identity and upload-free on-device step slicing |
@@ -62,9 +62,11 @@ non-finite batch). Buffers on a device are checked with one readback per device 
 
 ## Init (`folo_nn::init`)
 `kaiming_uniform` / `kaiming_normal` (gain from the leaky-ReLU slope, fan-in or fan-out), `xavier_uniform` /
-`xavier_normal`, `uniform`, `normal`, PyTorch fans, and `constant_` / `copy_` for re-initialising a parameter in
-place. Every sampler draws row-major from a `folo_core::rng::Rng`, so initialising in canonical order from one seed
-is reproducible everywhere. Head priors (MODEL.md §6.5): `BOX_BIAS_PRIOR = 2.0`, `cls_bias_prior(nc, stride)`.
+`xavier_normal`, `orthogonal` (Saxe et al. 2014 / Mezzadri 2007 seeded orthogonal initialisation for rank `>= 2`
+tensors via thin Householder QR in `f64`), `uniform`, `normal`, PyTorch fans, and `constant_` / `copy_` for
+re-initialising a parameter in place. Every sampler draws row-major from a `folo_core::rng::Rng`, so initialising in
+canonical order from one seed is reproducible everywhere. Head priors (MODEL.md §6.5): `BOX_BIAS_PRIOR = 2.0`,
+`cls_bias_prior(nc, stride)`.
 
 ## Optimizers (`folo_nn::optim`)
 - `ParamGroup`: name, `(name, tensor)` list, base LR / momentum (μ or β1) / weight decay / Nesterov / β2 / ε, plus
@@ -86,14 +88,22 @@ is reproducible everywhere. Head priors (MODEL.md §6.5): `BOX_BIAS_PRIOR = 2.0`
   single-parameter kernel `Tensor::optimizer_step_` as fallback), and fall back to tensor ops with the same
   arithmetic elsewhere.
 - `GradAccumulator` sums gradients over a window of backward passes into private buffers (reused across windows),
-  implements `GradSource` for the step, and does MODEL.md's global-norm clipping (`clip_grad_norm`). On the GPU a pass
-  adds with one multi-tensor `buf = buf + g` call (16 buffers per dispatch), and clipping stays on the device: the norm (in `f32`) and
+  implements `GradSource` for the step, and provides both MODEL.md's global-norm clipping (`clip_grad_norm`) and
+  Adaptive Gradient Clipping (`optim/agc.rs`, Brock et al. 2021: `clip_grad_agc_tensor(param, grad, clip_factor, eps)`
+  and `GradAccumulator::clip_grad_agc(clip_factor, eps, skip_1d)` returning `AgcStats { clipped_units, total_units, max_ratio }`,
+  clipping each output unit's gradient norm against `clip_factor * max(‖W_i‖_F, eps)` with exact `f64` unit norms and
+  leaving non-finite units untouched). On the GPU a pass
+  adds with one multi-tensor `buf = buf + g` call (16 buffers per dispatch), and global-norm clipping stays on the device: the norm (in `f32`) and
   the factor `max_norm / (n + 1e-6)` (or 1) are device scalars that scale every buffer, so no value is read back
   (`clip_grad_norm` then returns NaN instead of the norm). On the GPU the largest magnitude, the sum of squares and
   the scaling are multi-tensor calls (`Tensor::norm_partials_many`, `Tensor::scale_many_`: 16 buffers per
   dispatch, one partial per 256 elements, then one reduction), about 60 dispatches per window instead of ten tensor
   ops per buffer. The maximum and the scaling equal the tensor ops bit for bit; the sum of squares adds the same
   f32 terms in another (fixed) order.
+- **Cautious update masking (`optim/cautious.rs`):** opt-in per-group sign-aligned update masking (Liang et al. 2024)
+  for `AdamW`, `Sgd`, and `MuSgd`: zeroes coordinates where the proposed update `u` disagrees in sign with the
+  reference gradient `g` (`d = g + wd·p` for coupled SGD) and rescales active entries by `n / max(active, 1)` while
+  preserving `NaN` propagation (serialized as `"cautious": true` in `folo.optim` groups; omitted when `false`).
 - Mixed precision: `GradAccumulator::unscale_clip(inv_scale, max_norm)` unscales the accumulated gradients, clips
   them and returns whether all are finite, with one readback on the GPU: with clipping the unscale is folded into the
   clip factors and the finiteness check is the clipping norm itself (the overflow-safe sum makes it non-finite
@@ -107,18 +117,23 @@ is reproducible everywhere. Head priors (MODEL.md §6.5): `BOX_BIAS_PRIOR = 2.0`
   and `optim.*` tensors of FORMAT.md. `MuSgd::with_weights(groups, MuSgdWeights { muon, sgd })` sets MuSGD's step
   weights (MODEL.md §8.2; default 0.2 / 1.0), `MuSgd::with_ortho(groups, weights, ortho)` sets its
   orthogonalisation schedule (`MuonOrtho::Polar4` default, `Polar5`, `Polar3Cs9`, or legacy `Ns5`; `orthogonalize_with` /
-  `orthogonalize_many_with` expose the schedules directly), and `MuSgd::with_ortho_and_geo(groups, weights, ortho, geo)`
+  `orthogonalize_many_with` expose the schedules directly), `MuSgd::with_ortho_and_geo(groups, weights, ortho, geo)`
   selects Conv-GeoMuon (`MuonGeoMode::Geo`: true 2-D flattened conv aspect scaling + exact zero-GEMM per-channel Polar
-  LMO for depthwise convs; default `Legacy`). `MuonOrtho::Polar3Cs9` (`POLAR3_CS9_COEFFS: [Cs9StepCoeffs; 3]`,
+  LMO for depthwise convs; default `Legacy`), and `MuSgd::with_normuon(beta2)` / `with_norm_mode(MuonNormMode)`
+  (`optim/normuon.rs`, `MuonNormMode::{None, NorMuon(NorMuonConfig)}`, defaults `beta2 = 0.95`, `eps = 1e-10`) enables
+  **NorMuon** neuron-wise second-moment normalisation after orthogonalisation (tracking per-row F32 EMA
+  `optim.<param>.normuon_v` of shape `[dims[0]]` and rescaling back to `‖O‖_F`, persisted via `folo.optim.muon_norm`).
+  `MuonOrtho::Polar3Cs9` (`POLAR3_CS9_COEFFS: [Cs9StepCoeffs; 3]`,
   `cs9_schedule()`, `is_cs9()`) runs a 3-step Completed-Square Paterson–Stockmeyer degree-9 odd polynomial
   (`S = δ·I + γ·A + A²`, `q₄(A) = ξ·I + η·A + c₄·S²`, `X' = q₄(A)·X`, 6 wide `r × c` GEMMs vs 8 in `Polar4`, total
   degree 729) paired with zero-extra-GEMM step-0 Schatten-8 spectral rescaling
   `α₈ = ‖A₀²‖_F^(1/4) + eps / (‖u‖_F + eps)`. Weights other than the defaults (`musgd`), schedules other than legacy
-  `Ns5` (`muon_ortho`: `"polar4"`, `"polar5"`, `"polar3_cs9"`), and non-legacy geometric modes (`muon_geo`, plus
-  `muon_depthwise` naming the depthwise conv weights when `Geo` is active) are part of its contract; `apply_contract`
-  adopts the file's weights when present (keeping the optimizer's otherwise) and restores `muon_ortho` (defaulting
-  absent `muon_ortho` to `Ns5` so pre-Polar checkpoints resume with legacy 5-step Newton–Schulz), `muon_geo`
-  (defaulting absent `muon_geo` to `Legacy`), and the depthwise parameter mask from `muon_depthwise`.
+  `Ns5` (`muon_ortho`: `"polar4"`, `"polar5"`, `"polar3_cs9"`), non-legacy geometric modes (`muon_geo`, plus
+  `muon_depthwise` naming the depthwise conv weights when `Geo` is active), and non-`None` `muon_norm` are part of
+  its contract; `apply_contract` adopts the file's weights when present (keeping the optimizer's otherwise) and
+  restores `muon_ortho` (defaulting absent `muon_ortho` to `Ns5` so pre-Polar checkpoints resume with legacy 5-step
+  Newton–Schulz), `muon_geo` (defaulting absent `muon_geo` to `Legacy`), `muon_norm` (defaulting absent `muon_norm` to
+  `MuonNormMode::None`), and the depthwise parameter mask from `muon_depthwise`.
 
 ## Mixed precision (`folo_nn::amp`)
 - `GradScaler`: dynamic loss scaling as `torch.cuda.amp.GradScaler` (docs/MODEL.md §8.8): `scale()` (initially
@@ -145,10 +160,16 @@ is reproducible everywhere. Head priors (MODEL.md §6.5): `BOX_BIAS_PRIOR = 2.0`
     `decay_fraction` (default `0.2`, in `(0, 1]`) down to `lrf` with `WsdTail::{Linear, Cosine, Sqrt}`.
   - `CosineRestarts` (opt-in SGDR): after warmup, repeats cosine cycles starting at `restart_period` iterations and
     multiplying cycle length by `restart_mult` (`T_mult >= 1`) each restart (defaults: `3` equal cycles, `T_mult = 1`).
+  - `Polynomial` (opt-in power-law decay, `with_poly_power(power)`): `lf(t) = lrf + (1 − lrf) · (1 − x)^p` with finite
+    `p > 0` (default `1.0`).
+  - `OneCycle` (opt-in OneCycleLR, Smith & Topin 2019, `with_one_cycle(pct_start, div_factor)`): cosine rise from
+    `lr0 / div_factor` to `lr0` over the first `pct_start` of the run (`default 0.3`, `div_factor = 25.0`), then cosine
+    anneal to `lr0 · lrf` (`lrf ∈ [0, 1]`), with inverse cosine momentum cycling between `base_momentum` and
+    `warmup_momentum`; requires `warmup_iters == 0`.
   Each optimizer step: `sched.apply(&mut opt)` (LR and momentum of every group at iteration `t`; the `bias` group
   warms up from `warmup_bias_lr`), `opt.step(..)`, `sched.advance()`. `sched.effective_lf(t)` returns the effective
   non-bias LR multiplier including linear warmup (`(t / W) · lf(t)` during warmup, `lf(t)` after), used by PC-PEMA.
-  `contract()` / `from_contract()` are `folo.sched` (optional WSD / restart fields serialize only when set).
+  `contract()` / `from_contract()` are `folo.sched` (optional type-specific fields serialize only when set).
 - `ModelEma<M>` keeps a second instance of the model (eval mode, no grad, on the source's device), caches its tracked
   parameter and floating-buffer handles to avoid repeated module-tree walks on every step, and updates them with
   either the legacy exponential ramp `d = decay · (1 − exp(−updates / tau))` (`EmaMode::Legacy`, default) or opt-in
@@ -199,6 +220,12 @@ is reproducible everywhere. Head priors (MODEL.md §6.5): `BOX_BIAS_PRIOR = 2.0`
   fuse Conv+BN in `F32` (`fuse_bn_tensors`), cast floats to `F16`/`F32`, and write a `weights` file (`save_weights`,
   `save_weights_any`, `export_module`, `export_module_any`, `export_tensors`, `export_tensors_any`, plus `write_*` and
   `export_to` into any `io::Write`).
+- Model soup (`folo_nn::io::soup`): `soup_files(inputs, output, &SoupOptions)` computes a weighted linear average of
+  two or more compatible `.folo` checkpoints or weights files in exact `f64` (rejecting LUT-packed, int8-quantized,
+  quantized-dtype, mismatched-config, or non-finite inputs; combining non-floating integer buffers via element-wise
+  max) and writes a clean `F32` `weights` file atomically, returning `SoupSummary`. `SoupOptions` controls
+  `use_ema` (default `true`, preferring `ema.*` per input) and `fuse_bn` (default `false`); outputs record `folo.soup`
+  provenance and preserve `folo.coco_fit = "true"` on detection files if and only if every input carries it.
 
 ## Example
 See the crate docs (`cargo doc -p folo-nn --open`): a two-block model with SGD, the schedule, gradient

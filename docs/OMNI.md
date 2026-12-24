@@ -329,8 +329,8 @@ medians improved.
 | `latent_space` | `false` (default) | `true` (`OmniModelConfig::with_latent(c_z, ds)`) |
 | `SpatialCodec` | `PixelIdentityCodec` (`[-1, 1]` RGB) | owned `folo_world::WorldVae` (e.g. `d4` or `d8`) |
 | operating channels `C_z` | `3` | `WorldVae::config().latent_channels` (e.g. `4` or `8`) |
-| resolution constraints | `W, H >= 32`, divisible by `32` | `W, H` divisible by `ds`; `W/ds, H/ds >= 32` and divisible by `32` (e.g. `256×256` with `d8` → `32×32` latent) |
-| detection strides (pixels) | `[8, 16, 32]` (`[4, 8, 16, 32]` with `p2_head`) | `[8 * ds, 16 * ds, 32 * ds]` (`[4 * ds, 8 * ds, 16 * ds, 32 * ds]` with `p2_head`) |
+| resolution constraints | `W, H >= 32`, divisible by `32` | `W, H` divisible by `ds`; `W/ds, H/ds >= 32` and divisible by `32` (e.g. `256×256` with `d8` → `32×32` latent); `pixel_perception = true` (`d4` only) also requires `W, H` divisible by `32` (with `W/4, H/4 >= 32` and divisible by `32`) |
+| detection strides (pixels) | `[8, 16, 32]` (`[4, 8, 16, 32]` with `p2_head`) | `[8 * ds, 16 * ds, 32 * ds]` (`[4 * ds, 8 * ds, 16 * ds, 32 * ds]` with `p2_head`); native `[8, 16, 32]` (`[4, 8, 16, 32]` with `p2_head`) when `pixel_perception = true` (`d4`) |
 | single-frame `detect_image` | `FoloOmniModel::detect_image` (cached via `vision_plans`) | `LatentOmniModel::detect_image` (encodes via `WorldVae` then runs `forward_vision`) |
 | high-res tiled `detect_image_tiled` | `OmniModel::detect_image_tiled` / `folo_omni::detect_image_tiled` (SAHI overlapping tiles + optional full frame) | `OmniModel::detect_image_tiled` / `folo_omni::detect_image_tiled` (batches `WorldVae::encode` + `forward_vision`) |
 | motion-guided adaptive crops `AdaptiveCropRunner` | `folo_omni::AdaptiveCropProposer` + `AdaptiveCropRunner` + `merge_full_and_crop_detections` (`<= K` crops/frame, full-frame protection) | `folo_omni::AdaptiveCropRunner` (uniform `OmniModel` dispatch over pixel or latent crop models, optional class remapping) |
@@ -363,21 +363,27 @@ FOLO-Omni stores weights and full resumable checkpoints in the safetensors-compa
 - **`folo.arch`:** `"folo-omni-tiny"`, `"folo-omni-n"`, `"folo-omni-s"`, or `"folo-omni-m"`.
 - **`folo.config` (`OmniWeightsMeta`):** JSON object containing `"family": "folo-omni"`, `"spec": 1`
   (`OMNI_FORMAT_SPEC`), `model` (`OmniModelConfig` including `class_names`, `context_len`, `action`, `memory_channels`,
-  `iou_head`, `o2o_head`, optional `p2_head`, `object_prior`, `predictive_fusion`, optional `bridge_loops`, optional
-  `bridge_step_mod`, optional `diff_attn`, and latent settings), `default_solver`, `default_denoise_steps` (default `4`),
-  and optional `action_space`.
+  `memory_horizon_steps`, `memory_object_gating`, `dfl_margin`, `iou_head`, `o2o_head`, `p2_head`, `object_prior`,
+  `normalize_scene_prior`, `predictive_fusion`, `bridge_loops`, `bridge_step_mod`, `diff_attn`, `action_prior_head`,
+  `spd_stem`, `attn_window`, `pixel_perception`, and latent settings), `default_solver`, `default_denoise_steps`
+  (default `4`), optional `action_space`, and optional `calibration` (`OmniCalibration`).
 - **Sentinel validation & EMA preference:** `load_omni_weights` / `load_omni_weights_from_bytes` verify 6 core sentinel
-  tensor shapes (`encoder.stem_conv.conv.weight`, `encoder.p5_rope.cos_h`, `detect_head.cls.p3.out.weight`,
-  `detect_head.box.p3.out.weight`, `dynamics.in_conv.weight`, `dynamics.out_conv.weight`) plus conditional sentinels for
-  `p2_head` (`neck.out2_proj.conv.weight`, `detect_head.cls.p2.out.weight`, `detect_head.box.p2.out.weight`, and
-  `detect_head.o2o.p2.cls.out.weight` when `o2o_head = true`), `bridge_step_mod` (`bridge_step_mod.n3.step_embed.weight`,
-  `bridge_step_mod.n3.proj.weight`), and `diff_attn` (`dynamics.mid.rope2d.cos_h`, `dynamics.mid.attn.0.attn.lambda_q1`)
-  before instantiating weights and automatically load `ema.*` tensors for inference when present.
+  tensor shapes (`encoder.stem_spd.conv.weight` when `spd_stem = true`, else `encoder.stem_conv.conv.weight`;
+  `encoder.p5_rope.cos_h`, `detect_head.cls.p3.out.weight`, `detect_head.box.p3.out.weight`, `dynamics.in_conv.weight`,
+  `dynamics.out_conv.weight`) plus conditional sentinels for `p2_head` (`neck.out2_proj.conv.weight`,
+  `detect_head.cls.p2.out.weight`, `detect_head.box.p2.out.weight`, and `detect_head.o2o.p2.cls.out.weight` when
+  `o2o_head = true`), `bridge_step_mod` (`bridge_step_mod.n3.step_embed.weight`, `bridge_step_mod.n3.proj.weight`),
+  `diff_attn` (`dynamics.mid.rope2d.cos_h`, `dynamics.mid.attn.0.attn.lambda_q1`), and `action_prior_head`
+  (`action_prior.fc1.weight` plus `action_prior.logits_out.weight` for discrete or `action_prior.mean_out.weight` for
+  continuous actions) before instantiating weights and automatically load `ema.*` tensors for inference when present.
 - **Unfused F16 export & browser bytes:** `export_omni_f16` writes unfused `F16` weights (`fuse = false`, leaving
   `folo.fused` unset since `FoloOmniModel` has zero BatchNorm layers). `write_omni_weights_to_bytes` and
   `load_omni_weights_from_bytes` are 100% `wasm32`-clean; native checkpoints (`weights/last.folo`) additionally record
-  `folo.omni.best_from_val` (`"true"` / `"false"`) alongside standard `folo.train`, `folo.optim`, `folo.sched`,
-  optional `folo.ema` (when `use_ema = true`), `folo.rng`, `folo.epoch`, `folo.best`, and optional `folo.amp`.
+  `folo.omni.best_from_val` (`"true"` / `"false"`), `folo.omni.objective_rev`, and optional `folo.omni.best_step`,
+  `folo.omni.best_hash`, `folo.omni.vae_fingerprint`, `folo.omni.vae_latent_scale`, `folo.omni.aux_vision_state`,
+  `folo.omni.task_balance_state`, and `folo.omni.teacher_fingerprint` alongside standard `folo.train`, `folo.optim`,
+  `folo.sched`, optional `folo.ema` (when `use_ema = true`), `folo.rng`, `folo.epoch`, `folo.best`, and optional
+  `folo.amp`.
 
 ## Bidirectional training objective & `OmniTrainer`
 
@@ -537,7 +543,7 @@ Training recipe highlights:
   - existing `folo-omni` checkpoints (skipping `detect_head.box.*.{out,iou_out}.{weight,bias}` when source and
     destination `dfl_margin` differ so fresh priors are preserved) — with zero partial mutation on failure. When matched tensor coverage
     (`TransferReport::coverage()`) falls below **25%** (for example, warm-starting a pure-`GroupNorm` `FoloOmniModel`
-    from a `BatchNorm2d` v1 `folo-n-coco.folo` checkpoint), `TransferReport::low_coverage_warning` records an explicit
+    from a `BatchNorm2d` v1 `folo-n.folo` checkpoint), `TransferReport::low_coverage_warning` records an explicit
     diagnostic (surfaced by `folo omni train` in both human and `--json` output) so low-coverage transfers never
     succeed silently.
 
@@ -611,11 +617,12 @@ Full `OmniRolloutEngine` 1-step Euler `ForwardPlans` replays (`10/10` replays,
 `refusal = None`): `15.232 ms/frame` (`64×64` F16), `28.693 ms/frame` (`64×64`
 F32), `39.248 ms/frame` (`320×96` F16), and `43.701 ms/frame` (`192×192` F16).
 Note that on NVIDIA Vulkan F32 at larger grids (`192×192`: `0.92×`, `320×96`:
-`0.92×–0.93×`), `folo-gpu`'s `B = 1`-only `conv_halo` direct 3×3 kernel
-triggers on level-1 (`H/2 * W/2 >= 3840`), so the sampler caps two-lane F32
-batching at `128×128` pixels while keeping `512×512` for F16/AMP where Tensor
-Core cooperative convolutions (`coop::encode_conv`) accelerate both `B = 1` and
-`B = 2` (`1.12×–1.38×`).
+`0.92×–0.93×`), `folo-gpu`'s `conv_halo` direct 3×3 kernel (now generalized to
+batched `N * m_tiles <= 65,535`, with its F32 spatial threshold still gating
+dispatch) already saturates level-1 (`H/2 * W/2 >= 3840`) at `B = 1`, so the
+sampler caps two-lane F32 batching at `128×128` pixels while keeping `512×512`
+for F16/AMP where Tensor Core cooperative convolutions (`coop::encode_conv`)
+accelerate both `B = 1` and `B = 2` (`1.12×–1.38×`).
 
 Averaging differs from drawing separate futures with opposite noise.
 With multiple futures, combining the two would duplicate paired branches.
@@ -2437,14 +2444,20 @@ current limits:
 
 ### 2. Long-horizon temporal memory
 
-- **Context ring vs ConvGRU half-life:** Exact frame-level memory spans only the `context_len` ring buffer (e.g. `4`
-  frames ≈ `0.13 s` at 30 FPS). Longer persistence relies on the optional `SpatialMemoryCell` ConvGRU
-  (`memory_channels > 0`) on the `H/8` bottleneck grid, trained with truncated BPTT (`bptt_steps`).
-- **Current limit:** Truncated BPTT (`bptt_steps`) limits gradient history during training rather than establishing an
-  analytical bound on ConvGRU inference half-life, but empirically a single recurrent spatial grid tends to fade or
-  drift over multi-second occlusions when objects remain hidden for tens of frames or leave the field of view.
-  FOLO-Omni does not yet ship multi-timescale recurrent banks or explicit object-slot / ReID tracklet memory. For
-  multi-second or minute-scale identity persistence, pair FOLO-Omni with an external tracker or slot store.
+- **What ships today:** Exact frame-level memory spans the `context_len` ring buffer (e.g. `4` frames ≈ `0.13 s` at
+  30 FPS). Longer persistence combines three shipped layers:
+  1. **Multi-timescale recurrent memory:** `SpatialMemoryCell` supports Chrono-initialized multi-timescale lanes via
+     `memory_horizon_steps` (`4..=10_000`, log-uniform fast/slow forgetting timescales with strict `F32` state carry)
+     plus opt-in object-grounded `MemoryWriteGate` (`memory_object_gating = true`).
+  2. **Explicit object-slot persistence:** `PersistentSlotBank` / `PersistentObjectSlot` (`TemporalPersistenceConfig`)
+     maintains per-object appearance and motion state across multi-second occlusions.
+  3. **Built-in tracking:** `OmniTracker` (`OmniTrackConfig`) assigns persistent track IDs and is wired directly into
+     both `TemporalDetectEngine` and `OmniReflexRunner`.
+- **Current limit:** Truncated BPTT (`bptt_steps`) still bounds recurrent gradient history during training, so
+  `SpatialMemoryCell` cannot learn arbitrary minute-scale dependencies without long-sequence supervision; slot banks
+  have a fixed capacity (`MAX_PERSISTENCE_SLOTS`) and coasted slots rely on motion/IoU continuity without a separate
+  cross-camera ReID embedding model, so identity matching across long full-exit/re-entry gaps or camera handoffs still
+  benefits from an external ReID store.
 
 ### 3. Causal action-free prediction
 
@@ -2460,33 +2473,39 @@ current limits:
 
 ### 4. Predictive uncertainty & abstention
 
-- **What exists today:** `PredictiveFusionGate` computes the residual fusion `neck + gamma * sigmoid(gate) * (prior - neck)`
-  between observed neck features and the `FuturePyramid` prior (where `sigmoid(gate)` is bounded in `(0, 1)`, while
-  the learned scalar `gamma` is unconstrained and can make the effective blend weight negative or exceed `1`), and
-  `NmsConfig::with_per_class_conf` lets operators tune per-class detection cutoffs on held-out validation data.
-- **Current limit:** FOLO-Omni does **not** ship a built-in calibrated uncertainty head, automatic scene-cut detector,
-  or abstention gate. Because `TemporalDetectEngine::detect_next` shifts the `context_len` frame ring and carries
-  recurrent `memory` forward across frames, pre-cut state can continue influencing detections for multiple frames
-  after a hard camera cut, sudden teleport, or severe out-of-distribution shock unless the operator explicitly calls
-  `TemporalDetectEngine::reset` to flush both `context` and `memory`.
-- **Practical mitigations:** Monitor frame-to-frame surprise telemetry (for example, pixel/SSIM jump or feature
-  disagreement between current `n3` and prior `f3`) to call `TemporalDetectEngine::reset` or temporarily disable fusion
-  (`set_use_predictive_fusion(false)`) on scene cuts; for offline/slower safety-critical queries, run multi-seed
-  ensembles via `BatchedOmniRolloutEngine` with `BatchedNoiseMode::Independent` to measure predictive spread.
+- **What ships today:**
+  - **Bounded convex fusion:** `PredictiveFusionGate` blends `neck + gamma * sigmoid(gate) * (prior - neck)` where
+    `gamma` is clamped to `[0.0, 1.0]` after every optimizer step (`train/trainer/step.rs`), keeping fusion strictly
+    convex during training and inference.
+  - **Uncertainty, calibration & reliability gating (`src/uncertainty/`):** `SurpriseTracker` and
+    `FusionReliabilityPolicy` compute per-level surprise (`surprise_l1`, `surprise_rel`) and observation energy ratio
+    (separating sensor blackouts from OOD shocks) to softly attenuate or abstain from prior fusion; `OmniCalibration`
+    (persisted in `folo.config.calibration`) provides post-hoc temperature scaling, horizon reliability decay, and
+    split-conformal thresholds; `dfl_box_uncertainty` exposes 4-side DFL entropy and pixel standard deviations; and
+    `sample_next_frame_omni_ensemble` / `OmniEnsembleOutput` measures flow/feature dispersion, reward std, and BALD
+    mutual information.
+  - **Automatic scene-cut protection:** `StreamCutGuard` (`SceneCutGuardConfig`) is wired into `TemporalDetectEngine`
+    and `OmniReflexRunner` to detect hard cuts and flush stale `context` and `memory` transactionally without manual
+    `reset()` calls.
+  - **Per-class cutoffs:** `NmsConfig::with_per_class_conf` lets operators tune per-class detection cutoffs on held-out
+    validation data.
+- **Current limit:** `FusionReliabilityPolicy` and `StreamCutGuard` are opt-in (disabled by default for bit-exact
+  compatibility), post-hoc `OmniCalibration` parameters must still be fit on representative held-out domain data (and
+  can go stale under severe domain shift), and multi-member ensemble variance (`sample_next_frame_omni_ensemble`)
+  multiplies dynamics compute by `K`.
 
 ### 5. Multiple possible futures
 
-- **Default deterministic single-pass prior (`t = 0, z0 = 0`):** By default `TemporalDetectEngine` (configured via
-  `SampleConfig::new(OdeSolver::Euler, 1).with_deterministic_init(true)`, though callers can supply other solvers or
-  step counts via `with_sample_config` / `set_sample_config`) and `TemporalOcclusionTraining` run a single
-  deterministic `t = 0, z0 = 0` Rectified Flow evaluation. This yields a deterministic learned prior with no analytical
-  conditional-mean guarantee; empirically, under genuine multimodality (a vehicle approaching an intersection that may
-  turn left or right, or an occluded pedestrian who may stop or step out), single-pass predictions tend to hedge or
-  blur across competing outcomes.
-- **Stochastic multi-step sampling:** Empirically, sharper and more distinct mode samples generally require multi-step
-  stochastic integration (`SampleConfig::with_deterministic_init(false)` with `2..8` Euler/Midpoint/Heun steps across
-  `B` branches using `BatchedOmniRolloutEngine` and `BatchedNoiseMode::Independent`), multiplying dynamics cost by
-  `num_steps × B` and trading away single-pass streaming latency.
+- **What ships today:** `MultiFutureForecaster` (`MultiFutureConfig`, `MultiFutureForecast`) and
+  `sample_diverse_futures` (`DiverseFutureConfig`, `DiverseNoiseStrategy`, `cluster_trajectories`,
+  `compute_horizon_consensus`) ship first-class batched multi-future forecasting, trajectory clustering, and consensus
+  scoring without manual state cloning.
+- **Current limit:** By default `TemporalDetectEngine` (`SampleConfig::new(OdeSolver::Euler, 1).with_deterministic_init(true)`)
+  and `TemporalOcclusionTraining` still run a single deterministic `t = 0, z0 = 0` Rectified Flow evaluation for
+  minimum streaming latency, which can hedge or blur across genuinely multimodal futures (e.g. an approaching vehicle
+  that may turn left or right). Drawing sharp, distinct mode samples via `MultiFutureForecaster` or
+  `sample_diverse_futures` with multi-step stochastic integration (`2..8` Euler/Midpoint/Heun steps across `B` branches)
+  multiplies dynamics cost by `num_steps × B` and trades away single-pass streaming latency.
 
 ### 6. Practical video resolution scaling & non-square aspect ratios
 
@@ -2494,21 +2513,27 @@ current limits:
   ratios (`image_size = [width, height]`, e.g. widescreen 16:9 `512×288`, 5:3 `640×384` / `1280×768`, 4:3 `128×96`, or
   portrait `96×160`; note `folo omni train --size` currently caps at `1024` unless driven through the Rust API or a
   dataset manifest), provided operating dimensions `[W / ds, H / ds]` are `>= 32`, divisible by `32`, and fit within
-  `max_grid_hw >= max(op_W, op_H) / 8`. Anchor grids, 2-D RoPE frequencies, box decoding, object weight maps,
-  corruption masks, and GPU `ForwardPlans` keys all track `[H, W]` independently without squaring or transposing.
-- **Pixel-space vs VAE-latent compute & VRAM tradeoffs:** Convolutions scale as `O(H · W)`, while the `H/8 × W/8`
-  dynamics bottleneck self-attention scales quadratically in token count as `O((H · W)^2 / 4096)`:
-  - **Pixel-space (`FoloOmniModel`):** sharpest fine-detail and tiny-object localization (`strides = [8, 16, 32]`),
-    well-suited up to roughly `128×128`–`256×160` (`256`–`640` bottleneck tokens). At `512×288` or `640×384`, full
-    pixel-space dynamics (`2,304`–`3,840` bottleneck tokens) becomes heavy in VRAM and latency (whereas `VisionOnly`
-    detection skips dynamics and runs attention only at `P5`, e.g. `16×9 = 144` tokens at `512×288`).
+  `max_grid_hw >= max(op_W, op_H) / 8` (with `pixel_perception = true` on `d4` also requiring `W, H` divisible by `32`).
+  Anchor grids, 2-D RoPE frequencies, box decoding, object weight maps, corruption masks, and GPU `ForwardPlans` keys
+  all track `[H, W]` independently without squaring or transposing.
+- **Pixel-space vs VAE-latent compute & VRAM tradeoffs:** Convolutions scale as `O(H · W)`, while global `H/8 × W/8`
+  dynamics bottleneck self-attention scales quadratically in token count as `O((H · W)^2 / 4096)` (opt-in
+  `attn_window > 0` restricts 2-D RoPE attention to local windows):
+  - **Pixel-space (`FoloOmniModel`):** sharpest fine-detail and tiny-object localization (`strides = [8, 16, 32]`, or
+    `[4, 8, 16, 32]` with `p2_head = true`), well-suited up to roughly `128×128`–`256×160` (`256`–`640` bottleneck
+    tokens). At `512×288` or `640×384`, full pixel-space dynamics (`2,304`–`3,840` bottleneck tokens) becomes heavy in
+    VRAM and latency (whereas `VisionOnly` detection skips dynamics and runs attention only at `P5`, e.g.
+    `16×9 = 144` tokens at `512×288`).
   - **Latent-space (`LatentOmniModel` + `WorldVae`):** compresses dynamics by `d4` (`4×`, requiring `image_size`
     divisible by `128`) or `d8` (`8×`, requiring `image_size` divisible by `256`) per axis (e.g. 4:3 `512×384` with
     `d4` → `128×96` latent / `192` bottleneck tokens `16×12`; 5:3 `640×384` with `d4` → `160×96` latent / `240`
-    bottleneck tokens `20×12`; 5:3 `1280×768` with `d8` → `160×96` latent / `240` bottleneck tokens). Tradeoff: VAE
-    reconstruction caps crispness on fine text or 1–2 px edges, and effective
-    detection strides grow to `[8 * ds, 16 * ds, 32 * ds]` (`[32, 64, 128]` for `d4`; `[64, 128, 256]` for `d8`),
-    reducing recall on very small objects compared to a pixel-space detector.
+    bottleneck tokens `20×12`; 5:3 `1280×768` with `d8` → `160×96` latent / `240` bottleneck tokens). Standard latent
+    mode uses detection strides `[8 * ds, 16 * ds, 32 * ds]` (or `[4 * ds, 8 * ds, 16 * ds, 32 * ds]` with
+    `p2_head = true`, e.g. stride `16` on `d4`). For high-res small-object detection without pixel-space dynamics cost,
+    `d4` latent models support `pixel_perception = true` (`W, H % 32 == 0`), running the perception encoder, neck, and
+    detection head directly on full-resolution RGB at native `[8, 16, 32]` strides (or `[4, 8, 16, 32]` with
+    `p2_head = true`) while keeping dynamics on `d4` latents; VAE reconstruction still caps predicted-frame crispness on
+    fine text or 1–2 px edges.
 
 ### 7. Sample efficiency
 
@@ -2528,7 +2553,7 @@ current limits:
 
 | scenario | recommended stack | why |
 |---|---|---|
-| Clean, well-lit, high-FPS video with mostly linear motion, high-res (`720p`–`4K`) small objects, or multi-minute track IDs | **Standalone `folo-vision` (`FoloV2Model`) + classical tracker (Kalman / SORT / ByteTrack)** | Faster single-frame latency (`1,154` vs `863` FPS F16 at `256×256` for Nano), zero dynamics VRAM/training data overhead, finer pixel-level small-object recall, and explicit track ID assignment (which FOLO-Omni does not emit). |
+| Clean, well-lit, high-FPS video with mostly linear motion, high-res (`720p`–`4K`) small objects, or multi-minute cross-camera ReID | **Standalone `folo-vision` (`FoloV2Model`) + classical/ReID tracker (Kalman / SORT / ByteTrack)** | Faster single-frame latency (`1,154` vs `863` FPS F16 at `256×256` for Nano), zero dynamics VRAM/training data overhead, and lightweight linear tracking when learned visual dynamics are unnecessary. |
 | Short-horizon severe occlusion, motion blur, transient blackout, or low-light dropout | **`FoloOmniModel` (`TemporalDetectEngine`, `fusion = ON`)** | `PredictiveFusionGate` recovers occluded/degraded detections from scene-consistent learned dynamics (`+0.2209` mAP@0.50 on Severity-3 occlusion in `arena`) rather than blind box-only extrapolation. |
 | Nonlinear or interaction-driven dynamics (bounces, collisions, braking/steering) | **`FoloOmniModel` / `LatentOmniModel`** | Learned visual physics models sudden velocity/heading changes that break linear constant-velocity Kalman trackers. |
 | Anticipatory `t + 1..H` box forecasting or closed-loop action-conditioned planning / RL | **`FoloOmniModel` (`OmniRolloutEngine`, `OmniPlanner`, `OmniRlTrainer`)** | Decodes future boxes directly from `FuturePyramid` with zero pixel re-encoding and evaluates counterfactual action branches on the shared backbone. |

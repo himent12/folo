@@ -30,11 +30,13 @@ The kernel layer sees neither a `GpuTensor` nor a folo-core tensor: both front e
 - **Features and limits.** `shader-f16` is requested when the adapter has it, and native adapters also request
   `SUBGROUP` (plus `SUBGROUP_BARRIER` for tensor cores) when supported. When `kernels::use_subgroups(ctx)` is true
   (native adapters with `SUBGROUP` and reported subgroup width `(32, 32)`; always `false` on `wasm32` / browser
-  WebGPU), row reductions, softmax, BatchNorm, depthwise weight gradients (`conv2d_depthwise_grad`), and gradient-norm
-  partials use 1-barrier 32-wide subgroup reductions (and `topk` selection passes for `d > 512` use 2-barrier 32-wide
-  subgroup reductions, skipping the second barrier on the final pass; portable shared-memory tree fallback otherwise),
-  and `unscale_check*` coalesces overflow flags with `subgroupAny` and no workgroup barrier (direct per-element
-  `atomicOr` otherwise). The device asks for the adapter's
+  WebGPU), row reductions (`reduce_rows`, `arg_reduce_rows`), softmax (`softmax`, `softmax_backward`), normalization
+  (`layer_norm`, `group_norm`, `adagn_act`, BatchNorm), depthwise weight gradients (`conv2d_depthwise_grad`), partial
+  weight-gradient slab reductions (`conv2d_wgrad_reduce`), detection loss and suppression reductions (`det_bce_fwd`,
+  `det_combine`, `peak_suppress`), and gradient-norm partials (`norm_partials_many`) use 1-barrier 32-wide subgroup
+  reductions (and `topk` selection passes for `d > 512` use 2-barrier 32-wide subgroup reductions, skipping the second
+  barrier on the final pass; portable shared-memory tree fallback otherwise), and `unscale_check*` coalesces overflow
+  flags with `subgroupAny` and no workgroup barrier (direct per-element `atomicOr` otherwise). The device asks for the adapter's
   full limits: the largest storage buffers and bindings, and all the workgroup memory (48 KiB on NVIDIA Vulkan).
   Adapters with fewer than 4 storage buffers per stage, less than 16 KiB of workgroup memory or fewer than 256
   invocations per workgroup are rejected.
@@ -100,7 +102,12 @@ each subsequent window rollover smoothly halves `H` toward `max(live, recent_win
 excess idle buffers, so one-off spikes (validation, larger batches, Self-Forcing rollouts) decay back to steady state
 without thrashing regular training steps. The cap is enforced on every free, on every allocation miss (before the new
 buffer is created) and when a need window rolls over; what does not fit is evicted, least recently freed first.
-`trim_pool()` empties the lists and `pool_stats()` reports hits, misses and bytes. With a fixed 2 GiB cap that
+`trim_pool()` empties the lists, `ctx.trim_pool_to_budget(max_idle_bytes)` evicts least-recently-returned idle buffers
+down to `max_idle_bytes` while sweeping only retired buffer IDs from the bind-group and forward-plan caches (fast-pathing
+without locking when already within budget), `ctx.dynamic_shape_pool_budget()` computes a safe idle-pool budget for
+dynamic-shape workloads such as multi-scale training (`75%` of remaining headroom below `soft_limit_bytes` after live
+allocations and pinned forward plans, or `max(max_cached_bytes, peak_live_bytes)` when dedicated VRAM is unknown), and
+`pool_stats()` reports hits, misses and bytes. With a fixed 2 GiB cap that
 dropped the buffer being returned, batch-16 training thrashed the driver allocator (171 GB allocated in one
 benchmark run, batch-1 inference after it 3.5x slower). `PoolStats::peak_live_bytes` is the largest `live_bytes`
 seen, PyTorch's `max_memory_allocated` counterpart (in size-class bytes), `peak_held_bytes` the largest live plus
@@ -302,7 +309,9 @@ records another runs as it is (its work becomes part of the outer plan). A conte
 plans, least recently used first out, with total and per-plan byte caps scaling with dedicated VRAM on discrete GPUs (`DiscreteGpu`:
 `max(1 GiB, dedicated / 4).min(4 GiB)` total and `max(256 MiB, dedicated / 8).min(1 GiB)` per plan, keeping the
 conservative `MAX_PLAN_BYTES` (1 GiB) / `MAX_PLAN_BYTES_EACH` (256 MiB) caps on integrated GPUs, WebGPU, or unknown VRAM; queryable via
-`ctx.plan_byte_limits()`). Pinned bytes count only the plan's own aliased intermediate slots and uniform buffer
+`ctx.plan_byte_limits()`). Individual owners can additionally set a per-owner LRU cap via `ForwardPlans::set_max_plans(Option<usize>)`
+(queryable via `ForwardPlans::max_plans()`), which immediately evicts excess LRU plans belonging to that owner when lowered
+(and disables plan recording/replay when `Some(0)`). Pinned bytes count only the plan's own aliased intermediate slots and uniform buffer
 (caller-owned inputs and freshly allocated replay outputs are excluded); automatic pool evictions / pressure trims and `trim_pool()` retire evicted buffers from each plan's dynamic bind cache without dropping plans, `release_memory()` drops them all, a dropped owner drops its
 own, and `ctx.plan_stats()` reports how many and how many bytes. A `FoloModel` on its own has plans off (its
 layers' settings are public fields); `Predictor` turns them on for its model, which it never lends out mutably, so
@@ -311,10 +320,13 @@ layers' settings are public fields); `Predictor` turns them on for its model, wh
 (contexts created afterwards) turn them off for a context. Two calls of a model are planned: its forward, and the
 device side of candidate-first prediction (docs/MODEL.md §9.5), which is what a `Predictor` runs. The latter's
 site lists have fixed capacities, so everything from the input to the decoded records (the features, the class
-branches, the class pass, the box branch at the sites, the decode, and with DFL fusion the moments) is one plan,
-keyed also by the head branch, `conf` (it sits in the class pass's parameter block), the slots and whether DFL
-fusion wants the moments; a replayed prediction is one flat list of dispatches, then the readback of the records
-(with DFL fusion also the moments and the three site lists, read one by one). An image with more
+branches, the class pass, the box branch at the sites, the decode, and with DFL fusion inline moments/entropy) is one
+plan, keyed also by the head branch, `conf` (it sits in the class pass's parameter block), the slots and whether DFL
+fusion wants moments/entropy; a replayed prediction is one flat list of dispatches followed by **one** packed readback
+buffer (`detect_decode_sites_with_stats` / `detect_decode_sites_with_iou_stats`, packing inline `STATS_MASK` DFL
+moments/entropy directly into `sites_decode.wgsl` / `sites_decode_iou.wgsl`; separate `dfl_stats` and site-list
+readbacks are used only as a fallback when the wider inline record buffer exceeds the adapter's storage binding limit
+or inline stats are unavailable). An image with more
 candidates than slots is answered by the dense head on features computed again, unplanned. Measured on the
 published weights at 640×640, plans on against off in one process, a quiet GPU: folo-n b1 candidate-first calls
 1.12 → 1.05 ms in f32 and 0.97 → 0.88 ms on tensor cores, folo-s about 2% (a tie); docs/notes/hill/r3-plan.md. On
@@ -814,7 +826,7 @@ three process medians in microseconds per projection. Ratios divide those median
 
 The end-to-end comparison used a trained FOLO-n COCO v6 detector, Vulkan, one JPEG at a time.
 The checkpoint SHA-256 was `3c2808a427c3ea038470f4a38917307796684fa3f92f40e485c4dc7ef8651a82`.
-Run `folo predict --model folo-n-coco-v6.folo --device gpu:0 --precision f32 --imgsz 640 --json`
+Run `folo predict --model folo-n.folo --device gpu:0 --precision f32 --imgsz 640 --json`
 with the first 96 COCO val2017 JPGs in filename order. Repeat with `f16`. Rank adds
 `--score dfl-rank --fusion sebf --iou 0.78 --max-det 1000`. Paired adds `--paired-imgsz 960` to Rank.
 Keep the default confidence of 0.25. Total time includes decoding, preprocessing, inference and
@@ -1769,9 +1781,14 @@ and folo-s from 105 to 140 / 167 to 246, on a host shared with other jobs (alter
   fit workgroup storage, avoiding scalar shared-memory scatters.
 - Timings are wall-clock; GPU timestamp queries would make small-kernel numbers more precise.
 - `max_pool2d` has no `ceil_mode`; upsampling is nearest-only.
-- Backend: no general elementwise fusion. The fused paths are Conv + bias + activation (inference), BatchNorm +
-  activation (training), the optimizer updates and the detection loss (`folo_gpu::detect`); other chains (residual
-  adds, attention, gradient accumulation and clipping) are separate memory passes.
+- Backend: no automatic compiler-level DAG fusion for arbitrary elementwise chains. Hand-fused kernels cover the hot
+  detector, world, and training paths — including Conv + bias + activation (`conv2d_act`, `conv2d_act_cat`), fused
+  residual convs (`conv2d_add`, `conv_halo_res`), 2× upsample convs (`conv2d_up2x`), `FlashAttention`,
+  `qkv_qk_norm_rope2d`, `qk_rmsnorm_rope2d`, `layer_norm_adaln`, `adagn_act` (GroupNorm + FiLM + activation), `swiglu`,
+  BatchNorm + activation, `sppf_maxpool3`, `project_upcat2x`, `peak_suppress`, `fdr_summary`, `conv1x1_sites_add`,
+  detection loss (`folo_gpu::detect`), multi-tensor gradient clipping (`norm_partials_many`, `scale_many`), and
+  multi-tensor optimizer updates (`optimizer_step_many`, `muon_step_many`); arbitrary un-specialised elementwise
+  compositions and cross-microbatch gradient accumulation remain separate memory passes.
 - Backend: strided convolution input gradients with dilation > 1 still run the transposed-conv GEMM over every
   tap (dilated strided convs keep the old path; the detector has none).
 - Backend: index ops do not report out-of-range indices (see [folo-core backend](#folo-core-backend)).

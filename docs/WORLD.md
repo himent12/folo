@@ -588,7 +588,7 @@ channels to recover the corrected RGB, including after a latents-only step.
 The option rejects latent codecs, unclamped solves and gradient recording
 through differentiable inputs. Existing serialized configs omit the
 disabled option and deserialize with it off. Rust callers initializing
-every `SampleConfig` field explicitly must include both `color_feedback: false` and `antithetic_mean: false`
+every `SampleConfig` field explicitly must include `color_feedback: false`, `motion_feedback: false`, and `antithetic_mean: false`
 or use a constructor with the builder.
 
 #### Measuring feedback
@@ -759,11 +759,17 @@ World weights and checkpoints use the `folo.task = "world"` v1 extension documen
   byte-identical v1 `.folo` headers and validated against `dec.up.{i}.up_conv.weight` shapes on load),
   with `wasm32`-clean `write_world_vae_to_bytes` / `load_world_vae_from_bytes` plus native `save_world_vae`,
   `load_world_vae`, `inspect_world_vae_meta`, and `export_world_vae_f16`.
+- Standalone `WorldValueHead` weights use `folo.task = "world-value"` (`WORLD_VALUE_TASK`),
+  `folo.arch = "folo-world-value-c<in_channels>b<num_bins>"`, and `folo.config` (`WorldValueHeadMeta`) carrying
+  `"family": "folo-world-value"` (`WORLD_VALUE_FAMILY`), `"spec": 1` (`WORLD_VALUE_FORMAT_SPEC`), and `value_head`
+  (`WorldValueHeadConfig`), with `wasm32`-clean `WorldValueHead::{to_bytes, to_bytes_with_metrics, from_bytes}` and
+  native `inspect_world_value_head_meta`.
 
 ## Evaluation (`WorldEvaluator` & `folo-bench`)
 
-`WorldEvaluator` evaluates any `RolloutEngine<W>` against built-in deterministic environments
-(`arena`, `breakout`, `drive`) or held-out `WorldDataset` splits, returning `folo_api::WorldEvalReport`
+`WorldEvaluator` evaluates any `RolloutEngine<W>` against all 10 built-in deterministic environments
+(`ALL_ENV_NAMES`: `arena`, `breakout`, `drive`, `pong`, `snake`, `shooter`, `pacman`, `fps3d`, `flight3d`, `racer3d`)
+or held-out `WorldDataset` splits, returning `folo_api::WorldEvalReport`
 (per-horizon PSNR/SSIM/MSE/motion delta, `copy_last_delta_psnr`, counterfactual `acs_acc` & `acs_div`,
 `step_ms`, `fps`, optional `reward_mae` & `done_f1`) plus entity tracking metrics. On held-out datasets
 with termination labels (`ds.has_dones()`) and a model that predicts terminations

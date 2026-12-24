@@ -198,7 +198,7 @@ const world = await FoloWorld.load(bytes, { backend: "auto", precision: "auto", 
 world.backend();                                       // "webgpu" | "cpu"
 world.info();                                          // arch, width, height, latentSpace, memoryChannels, contextFrames, actionSpace, params, ...
 
-// Seed from a built-in pure-Rust environment ("arena" | "breakout" | "drive") — also enables Real vs Model shadow stepping:
+// Seed from a built-in pure-Rust environment ("arena" | "breakout" | "drive" | "pong" | "snake" | "shooter" | "pacman" | "fps3d" | "flight3d" | "racer3d") — also enables Real vs Model shadow stepping:
 const initRgba = world.resetEnv("arena", 42);          // Uint8Array (width * height * 4)
 // Or seed from custom canvas RGBA pixels (single frame or oldest-to-newest array):
 // world.resetRgba(imageData.data, imageData.width, imageData.height, 42);
@@ -247,7 +247,8 @@ Options (`WorldLoadOptions`, all optional):
   of frames) of size `width × height × 4`, resizing to the model's rectangular `width × height` if needed, and clears
   any active shadow environment.
 - `world.resetEnv(envId, seed?) → Uint8Array`: resets the context buffer (and clears any recurrent memory state) from a
-  built-in pure-Rust environment (`"arena"`, `"breakout"`, or `"drive"`), retains a shadow environment rendered at the
+  built-in pure-Rust environment (`"arena"`, `"breakout"`, `"drive"`, `"pong"`, `"snake"`, `"shooter"`, `"pacman"`,
+  `"fps3d"`, `"flight3d"`, or `"racer3d"`), retains a shadow environment rendered at the
   model's rectangular `width × height` for zero-server Real vs Model stepping, and returns the initial frame as a tight
   RGBA `Uint8Array` (`width × height × 4`).
 - `world.step(action, options?) → Promise<WorldStepJsResult>`: advances one rollout step with a discrete index
@@ -317,7 +318,7 @@ const det = await omni.detect(imageData, undefined, undefined, {
   fitMode: "letterbox", // "stretch" (default) | "letterbox" (aspect-preserving for webcams/video)
 });
 
-// 2. Seed rollout & temporal engines from a built-in environment ("arena" | "breakout" | "drive") or RGBA pixels:
+// 2. Seed rollout & temporal engines from a built-in environment ("arena" | "breakout" | "drive" | "pong" | "snake" | "shooter" | "pacman" | "fps3d" | "flight3d" | "racer3d") or RGBA pixels:
 const initOut = omni.resetEnv("arena", 42);            // { width, height, rgba, detections, anticipatedDetections, ... }
 // Or: const initImg = omni.resetRgba(imageData, undefined, undefined, 42);
 
@@ -401,7 +402,8 @@ Options (`FoloOmniLoadOptions`, all optional; unknown fields are ignored):
   Resolves to `{ width, height, boxes, timingMs, backend, device }` with finite `boxes` unmapped back to caller image
   coordinates.
 - `omni.resetEnv(envName, seed?) → FoloOmniResetResult`: synchronously resets both the rollout engine and the streaming
-  temporal engine from a built-in pure-Rust environment (`"arena"`, `"breakout"`, or `"drive"`), retaining a shadow
+  temporal engine from a built-in pure-Rust environment (`"arena"`, `"breakout"`, `"drive"`, `"pong"`, `"snake"`,
+  `"shooter"`, `"pacman"`, `"fps3d"`, `"flight3d"`, or `"racer3d"`), retaining a shadow
   environment for Real vs Model split-screen. Returns
   `{ width, height, rgba, detections, anticipatedDetections, reward, doneProb, shadowEnv, timingMs }`.
   **Note on `wasm32` WebGPU:** because synchronous JS methods cannot block on GPU→CPU readbacks in the browser,
