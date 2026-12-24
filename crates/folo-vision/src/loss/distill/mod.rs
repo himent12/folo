@@ -1,7 +1,9 @@
 //! Dense distillation (docs/MODEL.md §8.9): student raw head outputs learn a frozen teacher's class
 //! probabilities and DFL distributions, anchor by anchor.
 
+mod adapters;
 mod cross_kd;
+mod cwd;
 mod fused;
 #[cfg(test)]
 mod tests;
@@ -12,13 +14,21 @@ use serde::{Deserialize, Serialize};
 use super::invalid;
 use super::terms::sum_fixed_order;
 
+pub use adapters::DistillAdapters;
 pub use cross_kd::{
     cross_kd_loss, cross_kd_loss_fused, cross_kd_loss_fused_with_context, cross_kd_loss_with_context,
 };
+pub use cwd::cwd_loss;
 pub use fused::{distill_loss_fused, distill_loss_fused_with_context, fused_supported};
+
+/// Default CWD spatial softmax temperature (`4.0`).
+pub const DEFAULT_CWD_TEMPERATURE: f32 = 4.0;
 
 fn is_zero_f32(v: &f32) -> bool {
     *v == 0.0
+}
+fn is_default_cwd_temperature(v: &f32) -> bool {
+    *v == DEFAULT_CWD_TEMPERATURE
 }
 fn is_false(v: &bool) -> bool {
     !*v
@@ -42,9 +52,17 @@ pub struct DistillConfig {
     /// GT-Verified DFL KD (`false` = legacy `max_c p_T` weighting).
     #[serde(skip_serializing_if = "is_false")]
     pub gt_verify: bool,
-    /// Zero-adapter Box + Cls CrossKD gain multiplier (`0.0` = disabled; docs/MODEL.md §11.1).
+    /// Box + Cls CrossKD gain multiplier (`0.0` = disabled; zero-adapter when head widths match,
+    /// training-only `1×1` adapters across mismatched `folo2` scales; docs/MODEL.md §8.9, §11.1).
     #[serde(skip_serializing_if = "is_zero_f32")]
     pub cross_kd_gain: f32,
+    /// Channel-Wise Knowledge Distillation (CWD, Shu et al. ICCV 2021) gain on `[P3, P4, P5]` neck
+    /// features (`0.0` = disabled; docs/MODEL.md §8.9).
+    #[serde(skip_serializing_if = "is_zero_f32")]
+    pub cwd_gain: f32,
+    /// Spatial softmax temperature `T` (`0.05..=100.0`, default `4.0`) for [`cwd_loss`].
+    #[serde(skip_serializing_if = "is_default_cwd_temperature")]
+    pub cwd_temperature: f32,
 }
 
 impl Default for DistillConfig {
@@ -57,6 +75,8 @@ impl Default for DistillConfig {
             bckd_gamma: 0.0,
             gt_verify: false,
             cross_kd_gain: 0.0,
+            cwd_gain: 0.0,
+            cwd_temperature: DEFAULT_CWD_TEMPERATURE,
         }
     }
 }
@@ -81,7 +101,9 @@ impl DistillConfig {
             ("distill.cls_gain", self.cls_gain, 0.0, MAX_GAIN, None),
             ("distill.dfl_gain", self.dfl_gain, 0.0, MAX_GAIN, None),
             ("distill.cross_kd_gain", self.cross_kd_gain, 0.0, MAX_GAIN, None),
+            ("distill.cwd_gain", self.cwd_gain, 0.0, MAX_GAIN, None),
             ("distill.temperature", self.temperature, *TEMPERATURE.start(), *TEMPERATURE.end(), None),
+            ("distill.cwd_temperature", self.cwd_temperature, *TEMPERATURE.start(), *TEMPERATURE.end(), None),
             ("distill.bckd_gamma", self.bckd_gamma, 0.0, 5.0, Some("in 0..=5")),
         ] {
             if !(lo..=hi).contains(&v) {

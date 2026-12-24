@@ -156,6 +156,14 @@ impl Trainer {
             .filter(|nt| nt.tensor.dtype().is_float())
             .map(|nt| (nt.name, nt.tensor))
             .collect();
+        if let Some(ad) = &self.distill_adapters {
+            tensors.extend(
+                ad.named_tensors()
+                    .into_iter()
+                    .filter(|nt| nt.tensor.dtype().is_float())
+                    .map(|nt| (nt.name, nt.tensor)),
+            );
+        }
         let mut stats = None;
         if let Some(l) = &loss {
             if let Some(ema) = &self.ema {

@@ -180,8 +180,7 @@ fn start(
     let name = explicit_name.unwrap_or_else(|| format!("{ds_name}-{suffix}"));
     let mut base = config_of(args, name.clone(), absolute(data_arg), arch, weights_head);
     if let Some(t) = &args.teacher {
-        crate::weights::resolve(Path::new(t))?;
-        base.distill = Some(folo_vision::DistillConfig::new(teacher_setting(t)));
+        base.distill = Some(folo_vision::DistillConfig::new(resolve_teacher_setting(t)?));
     }
     let mut cfg = apply_sets(base, &args.set)?;
     if let Some(target) = args.auto_batch_target {
@@ -222,9 +221,35 @@ fn absolute(p: &str) -> String {
     std::path::absolute(p).map_or_else(|_| p.to_string(), json::path)
 }
 
-/// `distill.teacher` of `--teacher t`: an existing file made absolute, else `t` as given.
+/// `distill.teacher` of a single teacher entry `t`: an existing file made absolute, else `t` as given.
 pub(super) fn teacher_setting(t: &str) -> String {
     if Path::new(t).is_file() { absolute(t) } else { t.to_string() }
+}
+
+/// Validates and normalizes `--teacher` for `distill.teacher`: a single `.folo` file (even with a
+/// comma in its filename), a single published name, or a comma-separated list of `.folo` files /
+/// published names for equal-weight multi-teacher ensembling.
+pub(super) fn resolve_teacher_setting(t: &str) -> Result<String, CliError> {
+    if Path::new(t).is_file() {
+        crate::weights::resolve(Path::new(t))?;
+        return Ok(absolute(t));
+    }
+    if t.contains(',') {
+        let mut out = Vec::new();
+        for part in t.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                return Err(invalid_config(format!(
+                    "--teacher `{t}` contains an empty entry in its comma-separated teacher list"
+                )));
+            }
+            crate::weights::resolve(Path::new(trimmed))?;
+            out.push(teacher_setting(trimmed));
+        }
+        return Ok(out.join(","));
+    }
+    crate::weights::resolve(Path::new(t))?;
+    Ok(teacher_setting(t))
 }
 
 fn train_data(ds: &folo_data::LoadedDataset) -> Result<TrainData, CliError> {

@@ -16,7 +16,7 @@ use crate::output::{CliError, Out};
 
 use super::progress::progress_sink;
 use super::stop::RunClaim;
-use super::{check_auto_batch_target, invalid_config, teacher_setting, train_data};
+use super::{check_auto_batch_target, invalid_config, resolve_teacher_setting, train_data};
 
 pub(super) fn resume(
     args: &TrainArgs,
@@ -130,8 +130,7 @@ pub(super) fn resume_distill(
     }
     let mut base = TrainConfig { distill: stored.distill.clone(), ..TrainConfig::default() };
     if let Some(t) = &args.teacher {
-        crate::weights::resolve(Path::new(t))?;
-        let teacher = teacher_setting(t);
+        let teacher = resolve_teacher_setting(t)?;
         base.distill = Some(match base.distill.take() {
             Some(d) => folo_vision::DistillConfig { teacher, ..d },
             None => folo_vision::DistillConfig::new(teacher),

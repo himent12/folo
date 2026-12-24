@@ -232,6 +232,7 @@ impl Trainer {
         cfg.workers = overrides.workers.unwrap_or(cfg.workers);
         cfg.device = overrides.device.unwrap_or(cfg.device);
         cfg.data_format = overrides.data_format.unwrap_or(cfg.data_format);
+        let distill_override = overrides.distill.is_some();
         cfg.distill = overrides.distill.or(cfg.distill);
         cfg.augment.close_mosaic_fixed = Some(resumed_close_mosaic(&c.train, &cfg));
         if let Some(n) = c.train.get(TRAIN_IMAGES_KEY).and_then(|v| v.as_u64())
@@ -252,7 +253,14 @@ impl Trainer {
         validate_setup(&cfg, &data, &opts)?;
         let mut t = Self::build(cfg, data, opts, true, Some(&file.metadata().config))?;
         let ema = t.ema.as_mut().map(|e| e as &mut dyn EmaState);
-        let r = file.resume(&t.model, t.opt.as_mut(), ema, Some(t.data.classes.clone()))?;
+        let r = file.resume_with_distill_adapters(
+            &t.model,
+            t.distill_adapters.as_ref().map(|a| a as &dyn Module),
+            t.opt.as_mut(),
+            ema,
+            Some(t.data.classes.clone()),
+            distill_override,
+        )?;
         if c.optim.kind == OptimKind::AdamW
             && c.optim.param_steps.is_empty()
             && t.cfg.freeze_backbone_epochs > 0
@@ -445,7 +453,25 @@ impl Trainer {
                 pending_logs.extend(logs);
                 t
             });
-        let opt = build_optimizer(&cfg, resolved, accumulate, &model)?;
+        let mut distill_adapters = match (&teacher, &cfg.distill) {
+            (Some(t), Some(d)) => {
+                let cwd_ch = (d.cwd_gain > 0.0).then(|| (model.neck_channels(), t.primary_neck_channels()));
+                let cross_ch = if d.cross_kd_gain > 0.0 {
+                    match (model.as_v2(), t.primary_v2_head_widths()) {
+                        (Some(sv2), Some(tw)) => Some(((sv2.head.c_box, sv2.head.c_cls), tw)),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                crate::loss::distill::DistillAdapters::from_seed(cwd_ch, cross_ch, cfg.seed)?
+            }
+            _ => None,
+        };
+        if let Some(ad) = &mut distill_adapters {
+            ad.to_device(device)?;
+        }
+        let opt = build_optimizer(&cfg, resolved, accumulate, &model, distill_adapters.as_ref())?;
         let sched = build_schedule(&cfg, resolved, spe)?;
         let loader = DataLoader::new(
             data.train.clone(),
@@ -465,7 +491,11 @@ impl Trainer {
                 multi_scale_interval: cfg.multi_scale_interval,
             },
         )?;
-        let acc = GradAccumulator::new(&model.parameters());
+        let mut acc_params = model.parameters();
+        if let Some(ad) = &distill_adapters {
+            acc_params.extend(ad.parameters());
+        }
+        let acc = GradAccumulator::new(&acc_params);
         let loss_cfg = LossConfig { reg_max: model.reg_max(), ..cfg.loss };
         let file = opts
             .run_dir
@@ -492,6 +522,7 @@ impl Trainer {
             model,
             ema,
             teacher,
+            distill_adapters,
             opt,
             sched,
             acc,
@@ -584,16 +615,34 @@ fn apply_auto_batch(
         ));
         return Ok(None);
     };
-    let (t_arch, t_head, t_cfg) = match &cfg.distill {
+    let (t_arch, t_head, t_params, t_cfg) = match &cfg.distill {
         Some(d) => {
-            let tc = ModelFile::open(super::resolve_teacher(&d.teacher)?)?.metadata().config.clone();
+            let paths = super::resolve_teachers(&d.teacher)?;
+            let mut best: Option<(usize, ModelConfig)> = None;
+            let mut total_params = 0usize;
+            for p in &paths {
+                let file = ModelFile::open(p)?;
+                let tc = file.metadata().config.clone();
+                let params: usize = file
+                    .names(folo_nn::io::Namespace::Model)
+                    .into_iter()
+                    .filter_map(|n| file.info(n))
+                    .map(|i| i.shape.iter().product::<usize>())
+                    .sum();
+                total_params = total_params.saturating_add(params);
+                if best.as_ref().is_none_or(|(bp, _)| params > *bp) {
+                    best = Some((params, tc));
+                }
+            }
+            let tc = best.expect("at least one teacher").1;
             let head = if tc.has_o2o() { HeadMode::O2o } else { HeadMode::O2m };
-            (Some(format!("{}-{}", tc.family, tc.scale)), Some(head), Some(tc))
+            let extra_params = (paths.len() > 1).then_some(total_params);
+            (Some(format!("{}-{}", tc.family, tc.scale)), Some(head), extra_params, Some(tc))
         }
-        None => (None, None, None),
+        None => (None, None, None, None),
     };
     let orig_wd = cfg.resolved_wd_mode(cfg.resolve_optimizer(n_train, nc).kind, cfg.accumulate()).2;
-    let mut req = super::AutoBatchRequest::from_train_config(cfg, nc, n_train, t_arch, t_head, None)?
+    let mut req = super::AutoBatchRequest::from_train_config(cfg, nc, n_train, t_arch, t_head, t_params)?
         .with_model_config(mconf.clone());
     if let Some(tc) = t_cfg {
         req = req.with_teacher_config(tc);
@@ -653,6 +702,7 @@ fn build_optimizer(
     resolved: ResolvedOptim,
     accumulate: usize,
     model: &Detector,
+    adapters: Option<&crate::loss::distill::DistillAdapters>,
 ) -> Result<Box<dyn Optimizer>> {
     let (decoupled, cautious, wd) = cfg.resolved_wd_mode(resolved.kind, accumulate);
     if resolved.kind == OptimKind::AdamW && cautious {
@@ -663,7 +713,14 @@ fn build_optimizer(
             "cls_lr_close_scale applies only to MuSGD (which has a separate .cls parameter group)".into(),
         ));
     }
-    let sg = StandardGroups::from_module(model);
+    let mut sg = StandardGroups::from_module(model);
+    if let Some(ad) = adapters {
+        let ad_sg = StandardGroups::from_module(ad);
+        sg.decay.extend(ad_sg.decay);
+        sg.bn.extend(ad_sg.bn);
+        sg.bias.extend(ad_sg.bias);
+        sg.depthwise.extend(ad_sg.depthwise);
+    }
     let mut groups = match resolved.kind {
         OptimKind::MuSgd => {
             sg.into_boosted_groups(resolved.lr0, resolved.momentum, wd, is_cls_head_param, cfg.musgd.cls_lr)

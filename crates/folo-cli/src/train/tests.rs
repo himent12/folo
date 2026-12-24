@@ -148,6 +148,9 @@ fn teacher_flag_and_distill_keys() {
             "loss.tal.eps_free=true",
             "distill.bckd_gamma=1.5",
             "distill.gt_verify=true",
+            "distill.cross_kd_gain=0.5",
+            "distill.cwd_gain=0.75",
+            "distill.cwd_temperature=3.0",
         ],
     )
     .unwrap();
@@ -167,11 +170,26 @@ fn teacher_flag_and_distill_keys() {
             c.loss.tal.nwd_weight,
             c.loss.tal.eps_free,
             d.bckd_gamma,
-            d.gt_verify
+            d.gt_verify,
+            d.cross_kd_gain,
+            d.cwd_gain,
+            d.cwd_temperature,
         ),
-        (1.5, 0.5, 0.5, true, 1.5, true)
+        (1.5, 0.5, 0.5, true, 1.5, true, 0.5, 0.75, 3.0)
     );
     assert_eq!(apply(TrainConfig::default(), &["distill.cls_gain=1"]).unwrap_err().code, "invalid_config");
+
+    // Multi-teacher comma-separated resolution (and literal comma filename + empty entry error).
+    wr(dir.join("t2.folo"), b"y");
+    let file2 = folo_api::json::path(dir.join("t2.folo"));
+    assert_eq!(
+        super::resolve_teacher_setting(&format!("{file}, {file2}")).unwrap(),
+        format!("{file},{file2}")
+    );
+    wr(dir.join("a,b.folo"), b"z");
+    let comma_file = folo_api::json::path(dir.join("a,b.folo"));
+    assert_eq!(super::resolve_teacher_setting(&comma_file).unwrap(), comma_file);
+    assert_eq!(super::resolve_teacher_setting(&format!("{file},")).unwrap_err().code, "invalid_config");
 
     let w = apply(
         TrainConfig::default(),
@@ -224,6 +242,15 @@ fn resume_overrides_the_teacher() {
     assert_eq!((d.teacher.as_str(), d.cls_gain, d.temperature), (file.as_str(), 0.25, 3.0));
     let d = resume_distill(&args(&["--set", "distill.dfl_gain=0"]), &distilled).unwrap().unwrap();
     assert_eq!((d.teacher.as_str(), d.dfl_gain), ("folo-s", 0.0));
+    wr(dir.join("t2.folo"), b"y");
+    let file2 = folo_api::json::path(dir.join("t2.folo"));
+    let ens = resume_distill(
+        &args(&["--teacher", &format!("{file},{file2}"), "--set", "distill.cwd_gain=0.5"]),
+        &plain,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!((ens.teacher.as_str(), ens.cwd_gain), (format!("{file},{file2}").as_str(), 0.5));
     for (extra, cfg, needle) in [
         (&["--set", "distill.dfl_gain=1"][..], &plain, "--teacher"),
         (&["--teacher", &file, "--set", "distill.temperature=0"], &plain, "distill.temperature"),

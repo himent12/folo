@@ -479,6 +479,12 @@ impl FoloV2Model {
         self.config.strides
     }
 
+    /// Channel widths `[C_P3, C_P4, C_P5]` of the three neck feature maps entering the detection head.
+    pub fn neck_channels(&self) -> [usize; 3] {
+        let s = ScalingV2::of(&self.config);
+        [s.ch(256), s.ch(512), s.ch(1024)]
+    }
+
     /// Whether the model has the one-to-one (`PeakSuppress`) head branch.
     pub fn has_o2o(&self) -> bool {
         self.head.o2o_cls.is_some()
@@ -562,7 +568,7 @@ impl FoloV2Model {
         self.check_hw(b, h, w)?;
         folo_core::cpu::in_pool(|| {
             let feats = quant::exec::features_v2_rgb0_u8(self, plan, rgb0, b, h, w)?;
-            self.head_from_features(feats, h, w, self.head_mode)
+            self.head_from_features([&feats[0], &feats[1], &feats[2]], h, w, self.head_mode)
         })
     }
 
@@ -652,13 +658,28 @@ impl FoloV2Model {
         self.forward_head(x, self.head_mode)
     }
 
+    /// [`FoloV2Model::forward`], also returning the three neck feature maps `[P3, P4, P5]` entering the head.
+    pub fn forward_with_pyramid(&self, x: &Tensor) -> Result<(HeadOutputV2, [Tensor; 3])> {
+        self.forward_head_with_pyramid(x, self.head_mode)
+    }
+
     /// Run the detector forward pass and also return the intermediate `o2m` [`CrossKdFeatures`]
-    /// (`box.conv0` and `cls.align` outputs at `[P3, P4, P5]`) for zero-adapter CrossKD.
+    /// (`box.conv0` and `cls.align` outputs at `[P3, P4, P5]`) for CrossKD.
     pub fn forward_with_cross_features(&self, x: &Tensor) -> Result<(HeadOutputV2, CrossKdFeatures)> {
-        let run = || -> Result<(HeadOutputV2, CrossKdFeatures)> {
+        let (out, _, cross) = self.forward_with_pyramid_and_cross_features(x)?;
+        Ok((out, cross))
+    }
+
+    /// Run the detector forward pass once, returning `(output, [P3, P4, P5], CrossKdFeatures)` with
+    /// zero redundant compute when combining CWD neck feature distillation and CrossKD.
+    pub fn forward_with_pyramid_and_cross_features(
+        &self,
+        x: &Tensor,
+    ) -> Result<(HeadOutputV2, [Tensor; 3], CrossKdFeatures)> {
+        let run = || -> Result<(HeadOutputV2, [Tensor; 3], CrossKdFeatures)> {
             let (h, w) = self.check_input(x)?;
-            let [p3, p4, p5] = self.forward_features(x)?;
-            let feats = [&p3, &p4, &p5];
+            let pyramid = self.forward_features(x)?;
+            let feats = [&pyramid[0], &pyramid[1], &pyramid[2]];
             let (b_raw, c_raw, i_raw, aux_box_raw, cross) =
                 self.head.forward_with_cross_features_and_aux(feats, self.is_training())?;
             let (active_mode, box_raw, cls_raw, iou_raw, o2o) = if self.is_training() {
@@ -681,6 +702,7 @@ impl FoloV2Model {
                     o2o,
                     self.anchors(h, w),
                 ),
+                pyramid,
                 cross,
             ))
         };
@@ -721,7 +743,28 @@ impl FoloV2Model {
         let run = || -> Result<HeadOutputV2> {
             let (h, w) = self.check_input(x)?;
             let feats = self.forward_features(x)?;
-            self.head_from_features(feats, h, w, mode)
+            self.head_from_features([&feats[0], &feats[1], &feats[2]], h, w, mode)
+        };
+        if x.device().is_cpu() { folo_core::cpu::in_pool(run) } else { run() }
+    }
+
+    /// [`FoloV2Model::forward_head`], also returning the three neck feature maps `[P3, P4, P5]` entering the head.
+    pub fn forward_head_with_pyramid(
+        &self,
+        x: &Tensor,
+        mode: HeadMode,
+    ) -> Result<(HeadOutputV2, [Tensor; 3])> {
+        if mode == HeadMode::O2o && !self.has_o2o() {
+            return Err(Error::Invalid(format!("{} has no one-to-one head branch", self.arch())));
+        }
+        if !x.device().is_cpu() && self.fused && !self.is_training() {
+            return self.forward_planned_with_pyramid(x, mode);
+        }
+        let run = || -> Result<(HeadOutputV2, [Tensor; 3])> {
+            let (h, w) = self.check_input(x)?;
+            let feats = self.forward_features(x)?;
+            let out = self.head_from_features([&feats[0], &feats[1], &feats[2]], h, w, mode)?;
+            Ok((out, feats))
         };
         if x.device().is_cpu() { folo_core::cpu::in_pool(run) } else { run() }
     }
@@ -765,7 +808,7 @@ impl FoloV2Model {
         let sig = self.plan_signature();
         let mut out = self.plans.run(&[0, o2o as u64, has_iou as u64, sig], x, &tensors, |x| {
             let feats = self.forward_features(x)?;
-            let o = self.head_from_features(feats, h, w, mode)?;
+            let o = self.head_from_features([&feats[0], &feats[1], &feats[2]], h, w, mode)?;
             let mut tensors = Vec::with_capacity(2 + usize::from(o.iou_raw.is_some()));
             tensors.extend([o.box_raw, o.cls_raw]);
             if let Some(iou) = o.iou_raw {
@@ -784,6 +827,49 @@ impl FoloV2Model {
             if o2o { HeadMode::O2o } else { HeadMode::O2m },
             None,
             self.anchors(h, w),
+        ))
+    }
+
+    fn forward_planned_with_pyramid(
+        &self,
+        x: &Tensor,
+        mode: HeadMode,
+    ) -> Result<(HeadOutputV2, [Tensor; 3])> {
+        let (h, w) = self.check_input(x)?;
+        let o2o = mode == HeadMode::O2o && self.has_o2o();
+        let has_iou = self.head.has_iou_head;
+        let extra = self.extra_plan_tensors(x.device(), x.dtype())?;
+        let tensors = |f: &mut dyn FnMut(&Tensor)| {
+            crate::model::each_tensor(self, f);
+            extra.iter().for_each(&mut *f);
+        };
+        let sig = self.plan_signature();
+        let mut out = self.plans.run(&[2, o2o as u64, has_iou as u64, sig], x, &tensors, |x| {
+            let [p3, p4, p5] = self.forward_features(x)?;
+            let o = self.head_from_features([&p3, &p4, &p5], h, w, mode)?;
+            let mut tensors = Vec::with_capacity(5 + usize::from(o.iou_raw.is_some()));
+            tensors.extend([o.box_raw, o.cls_raw, p3, p4, p5]);
+            if let Some(iou) = o.iou_raw {
+                tensors.push(iou);
+            }
+            Ok::<_, Error>(tensors)
+        })?;
+        let iou_raw = if has_iou { out.pop() } else { None };
+        let (Some(p5), Some(p4), Some(p3), Some(cls_raw), Some(box_raw)) =
+            (out.pop(), out.pop(), out.pop(), out.pop(), out.pop())
+        else {
+            unreachable!("forward_planned_with_pyramid returns box_raw, cls_raw, and 3 pyramid levels");
+        };
+        Ok((
+            self.make_head_output(
+                box_raw,
+                cls_raw,
+                iou_raw,
+                if o2o { HeadMode::O2o } else { HeadMode::O2m },
+                None,
+                self.anchors(h, w),
+            ),
+            [p3, p4, p5],
         ))
     }
 
@@ -825,12 +911,11 @@ impl FoloV2Model {
 
     fn head_from_features(
         &self,
-        [p3, p4, p5]: [Tensor; 3],
+        feats: [&Tensor; 3],
         h: usize,
         w: usize,
         mode: HeadMode,
     ) -> Result<HeadOutputV2> {
-        let feats = [&p3, &p4, &p5];
         let (active_mode, box_raw, cls_raw, iou_raw, aux_box_raw, o2o) = if self.is_training() {
             let (b_raw, c_raw, i_raw, aux) = self.head.forward_with_aux(feats, self.head.fdr.is_some())?;
             let o2o = self.head.forward_o2o(feats, Some(&b_raw))?.map(|(b, c, _)| (b, c));

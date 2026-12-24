@@ -551,6 +551,7 @@ pub fn base_auto_batch_req(arch: &str) -> AutoBatchRequest {
         teacher_params: None,
         model_config: None,
         teacher_config: None,
+        distill_cwd: false,
     }
 }
 

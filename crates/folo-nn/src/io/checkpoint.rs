@@ -152,15 +152,16 @@ pub(crate) fn validate(file: &FoloFile) -> Result<CheckpointMeta> {
     }
 
     let model: BTreeSet<&str> = file.names(Namespace::Model).into_iter().collect();
+    let adapters: BTreeSet<&str> = file.names(Namespace::DistillAdapter).into_iter().collect();
     let (mut seen, mut muon_params) = (BTreeSet::new(), BTreeSet::new());
     for g in &optim.groups {
         let is_muon = crate::optim::is_muon_group(&g.name);
         for p in &g.params {
             ensure_err!(seen.insert(p.as_str()), Metadata, "folo.optim: `{p}` is in more than one group");
             ensure_err!(
-                model.contains(p.as_str()),
+                model.contains(p.as_str()) || adapters.contains(p.as_str()),
                 Metadata,
-                "folo.optim: group `{}` lists `{p}`, which is not a model tensor",
+                "folo.optim: group `{}` lists `{p}`, which is not a model or distill_adapter tensor",
                 g.name
             );
             if is_muon {
@@ -168,6 +169,12 @@ pub(crate) fn validate(file: &FoloFile) -> Result<CheckpointMeta> {
             }
         }
     }
+    let ungrouped_adapters: Vec<&str> = adapters.difference(&seen).copied().collect();
+    ensure_err!(
+        ungrouped_adapters.is_empty(),
+        Metadata,
+        "folo.optim: distill_adapter tensors not in any optimizer group: {ungrouped_adapters:?}"
+    );
     let mut dw_seen = BTreeSet::new();
     for p in &optim.muon_depthwise {
         ensure_err!(dw_seen.insert(p.as_str()), Metadata, "folo.optim: duplicate `{p}` in `muon_depthwise`");
@@ -282,11 +289,32 @@ pub type FileContents = (BTreeMap<String, String>, Vec<(String, Tensor)>);
 
 /// Tensors and metadata map of a checkpoint (what [`save_checkpoint`] writes).
 pub fn checkpoint_contents(meta: &Metadata, p: &CheckpointParts<'_>) -> Result<FileContents> {
-    checkpoint_contents_any(&FileMetadata::Detect(meta.clone()), p)
+    checkpoint_contents_with_adapters(meta, p, None)
+}
+
+/// [`checkpoint_contents`] with optional training-only distillation adapters (`distill_adapter.*`).
+///
+/// Adapter tensors are written in [`Namespace::DistillAdapter`] (checkpoint-only, excluded from
+/// `ema.*` and exported inference weights) and must be grouped in `p.optimizer`.
+pub fn checkpoint_contents_with_adapters(
+    meta: &Metadata,
+    p: &CheckpointParts<'_>,
+    adapters: Option<&dyn Module>,
+) -> Result<FileContents> {
+    checkpoint_contents_any_with_adapters(&FileMetadata::Detect(meta.clone()), p, adapters)
 }
 
 /// Tensors and metadata map of a checkpoint for any task (what [`save_checkpoint_any`] writes).
 pub fn checkpoint_contents_any(meta: &FileMetadata, p: &CheckpointParts<'_>) -> Result<FileContents> {
+    checkpoint_contents_any_with_adapters(meta, p, None)
+}
+
+/// [`checkpoint_contents_any`] with optional training-only distillation adapters (`distill_adapter.*`).
+pub fn checkpoint_contents_any_with_adapters(
+    meta: &FileMetadata,
+    p: &CheckpointParts<'_>,
+    adapters: Option<&dyn Module>,
+) -> Result<FileContents> {
     meta.validate()?;
     ensure_err!(!meta.fused(), Invalid, "a checkpoint cannot be fused");
     let step = p.optimizer.step_count();
@@ -300,15 +328,34 @@ pub fn checkpoint_contents_any(meta: &FileMetadata, p: &CheckpointParts<'_>) -> 
     for t in &model {
         super::file::validate_model_tensor_name(&t.name)?;
     }
-    let params: BTreeSet<&str> =
-        model.iter().filter(|t| t.kind == crate::TensorKind::Parameter).map(|t| t.name.as_str()).collect();
+    let adapter_tensors = adapters.map(Module::named_tensors).unwrap_or_default();
+    for t in &adapter_tensors {
+        ensure_err!(
+            Namespace::of(&t.name) == Namespace::DistillAdapter && super::file::valid_segments(&t.name),
+            Invalid,
+            "invalid distill_adapter tensor name `{}` (must start with `distill_adapter.`)",
+            t.name
+        );
+        ensure_err!(
+            t.kind == crate::TensorKind::Parameter && t.tensor.dtype() == DType::F32,
+            Invalid,
+            "distill_adapter tensor `{}` must be an F32 parameter",
+            t.name
+        );
+    }
+    let params: BTreeSet<&str> = model
+        .iter()
+        .chain(&adapter_tensors)
+        .filter(|t| t.kind == crate::TensorKind::Parameter)
+        .map(|t| t.name.as_str())
+        .collect();
     let grouped: BTreeSet<&str> =
         p.optimizer.groups().iter().flat_map(|g| &g.params).map(|(n, _)| n.as_str()).collect();
     if params != grouped {
         let (missing, extra): (Vec<_>, Vec<_>) =
             (params.difference(&grouped).collect(), grouped.difference(&params).collect());
         return Err(Error::Invalid(format!(
-            "every model parameter must be in exactly one optimizer group; ungrouped {missing:?}, not in the model {extra:?}"
+            "every model and distill_adapter parameter must be in exactly one optimizer group; ungrouped {missing:?}, not in the model {extra:?}"
         )));
     }
 
@@ -326,6 +373,7 @@ pub fn checkpoint_contents_any(meta: &FileMetadata, p: &CheckpointParts<'_>) -> 
     ]);
 
     let mut tensors: Vec<(String, Tensor)> = model.into_iter().map(|t| (t.name, t.tensor)).collect();
+    tensors.extend(adapter_tensors.into_iter().map(|t| (t.name, t.tensor)));
     if let Some(ema) = p.ema {
         map.insert("folo.ema".into(), to_json(&ema.contract()));
         tensors.extend(ema.ema_tensors().into_iter().map(|(n, t)| (format!("ema.{n}"), t)));
@@ -436,13 +484,207 @@ impl FoloFile {
         optimizer.load_state(c.optim.step, &state)?;
 
         if let (Some(ema), Some(contract)) = (ema, c.ema) {
-            let t = self
-                .names(Namespace::Ema)
-                .into_iter()
-                .filter(|n| !n.starts_with("ema.__"))
-                .map(|f| Ok((f["ema.".len()..].to_string(), self.tensor(f)?)))
-                .collect::<Result<HashMap<_, _>>>()?;
-            ema.restore(&t, c.ema_updates.expect("validated with folo.ema"), contract)?;
+            self.restore_ema(ema, c, contract)?;
+        }
+        Ok(Resumed {
+            schedule: LrSchedule::from_contract(c.sched.clone())?,
+            rng: c.rng.clone(),
+            epoch: c.epoch,
+            best: c.best,
+            train_config: c.train.clone(),
+            report,
+        })
+    }
+
+    fn restore_ema(
+        &self,
+        ema: &mut dyn EmaState,
+        c: &CheckpointMeta,
+        contract: crate::ema::EmaContract,
+    ) -> Result<()> {
+        let t = self
+            .names(Namespace::Ema)
+            .into_iter()
+            .filter(|n| !n.starts_with("ema.__"))
+            .map(|f| Ok((f["ema.".len()..].to_string(), self.tensor(f)?)))
+            .collect::<Result<HashMap<_, _>>>()?;
+        ema.restore(&t, c.ema_updates.expect("validated with folo.ema"), contract)
+    }
+
+    pub(super) fn resume_with_distill_adapters_inner(
+        &self,
+        model: &dyn Module,
+        adapters: Option<&dyn Module>,
+        optimizer: &mut dyn Optimizer,
+        ema: Option<&mut dyn EmaState>,
+        classes: Option<Vec<String>>,
+        allow_adapter_change: bool,
+    ) -> Result<Resumed> {
+        let file_adapters: BTreeSet<&str> = self.names(Namespace::DistillAdapter).into_iter().collect();
+        let live_adapters = adapters.map(Module::named_tensors).unwrap_or_default();
+        let live_names: BTreeSet<&str> = live_adapters.iter().map(|t| t.name.as_str()).collect();
+        let shapes_match = live_adapters.iter().all(|t| {
+            self.info(&t.name)
+                .is_some_and(|i| i.shape == t.tensor.dims() && i.dtype.to_core() == Some(DType::F32))
+        });
+        if file_adapters == live_names && shapes_match {
+            let resumed = self.resume_inner(model, optimizer, ema, classes)?;
+            let _g = folo_core::no_grad();
+            for t in &live_adapters {
+                let src = self.tensor(&t.name)?.to_dtype(t.tensor.dtype())?.to_device(t.tensor.device())?;
+                t.tensor.copy_from(&src)?;
+            }
+            return Ok(resumed);
+        }
+        if !allow_adapter_change {
+            let mut problems = Vec::new();
+            for n in live_names.difference(&file_adapters) {
+                problems.push(format!("missing `{n}`"));
+            }
+            for n in file_adapters.difference(&live_names) {
+                problems.push(format!("unexpected `{n}`"));
+            }
+            for t in &live_adapters {
+                if let Some(i) = self.info(&t.name)
+                    && i.shape != t.tensor.dims()
+                {
+                    problems.push(format!(
+                        "`{}` has shape {:?} in the checkpoint, {:?} in the run",
+                        t.name,
+                        i.shape,
+                        t.tensor.dims()
+                    ));
+                }
+            }
+            return Err(Error::Load(format!("distill_adapter mismatch on resume: {}", problems.join("; "))));
+        }
+
+        let c = self
+            .checkpoint()
+            .ok_or_else(|| Error::Load("not a checkpoint (folo.kind is `weights`)".into()))?;
+        match (&ema, c.ema) {
+            (Some(_), None) => return Err(Error::Load("the run has EMA but the checkpoint has none".into())),
+            (None, Some(_)) => return Err(Error::Load("the checkpoint has EMA but the run has none".into())),
+            _ => {}
+        }
+        let report = self.load(model, &LoadOptions { classes, ..LoadOptions::strict(Purpose::Training) })?;
+
+        let mut reused_adapters = BTreeSet::new();
+        {
+            let _g = folo_core::no_grad();
+            for t in &live_adapters {
+                if let Some(info) = self.info(&t.name)
+                    && info.shape == t.tensor.dims()
+                    && info.dtype.to_core() == Some(DType::F32)
+                {
+                    let src =
+                        self.tensor(&t.name)?.to_dtype(t.tensor.dtype())?.to_device(t.tensor.device())?;
+                    t.tensor.copy_from(&src)?;
+                    reused_adapters.insert(t.name.as_str());
+                }
+            }
+        }
+
+        ensure_err!(
+            c.optim.kind == optimizer.kind(),
+            Load,
+            "checkpoint optimizer is {}, but the run uses {}",
+            c.optim.kind.as_str(),
+            optimizer.kind().as_str()
+        );
+        let opt_groups = optimizer.groups();
+        ensure_err!(
+            opt_groups.len() == c.optim.groups.len()
+                && opt_groups.iter().zip(&c.optim.groups).all(|(g, f)| g.name == f.name),
+            Load,
+            "optimizer group mismatch on resume"
+        );
+        let mut adapted_contract = c.optim.clone();
+        let mut live_param_set = BTreeSet::new();
+        for (g, gc) in opt_groups.iter().zip(&mut adapted_contract.groups) {
+            let ours: BTreeSet<&str> = g
+                .params
+                .iter()
+                .map(|(n, _)| n.as_str())
+                .filter(|n| Namespace::of(n) != Namespace::DistillAdapter)
+                .collect();
+            let theirs: BTreeSet<&str> = gc
+                .params
+                .iter()
+                .map(String::as_str)
+                .filter(|n| Namespace::of(n) != Namespace::DistillAdapter)
+                .collect();
+            ensure_err!(ours == theirs, Load, "optimizer model parameter mismatch in group `{}`", g.name);
+            gc.params = g.params.iter().map(|(n, _)| n.clone()).collect();
+            for (n, _) in &g.params {
+                live_param_set.insert(n.as_str());
+            }
+        }
+        adapted_contract.muon_depthwise.retain(|n| live_param_set.contains(n.as_str()));
+        adapted_contract.param_steps.retain(|n, _| {
+            live_param_set.contains(n.as_str())
+                && (Namespace::of(n) != Namespace::DistillAdapter || reused_adapters.contains(n.as_str()))
+        });
+        if c.optim.kind == OptimKind::AdamW && c.optim.step > 0 {
+            for t in &live_adapters {
+                if !reused_adapters.contains(t.name.as_str()) {
+                    adapted_contract.param_steps.insert(t.name.clone(), 0);
+                }
+            }
+        }
+        optimizer.apply_contract(&adapted_contract)?;
+
+        let states: &[&str] = match optimizer.kind() {
+            OptimKind::Sgd => &["momentum_buffer"],
+            OptimKind::AdamW => &["exp_avg", "exp_avg_sq"],
+            OptimKind::MuSgd => &["momentum_buffer", "muon_buffer"],
+        };
+        let want_normuon = optimizer.kind() == OptimKind::MuSgd
+            && adapted_contract.muon_norm.and_then(|m| m.config()).is_some();
+        let mut state = HashMap::new();
+        for g in optimizer.groups() {
+            for (pname, param) in &g.params {
+                let is_fresh_adapter = Namespace::of(pname) == Namespace::DistillAdapter
+                    && !reused_adapters.contains(pname.as_str());
+                let load_or_zero = |key: String, shape: &[usize]| -> Result<Option<Tensor>> {
+                    let full = format!("optim.{key}");
+                    if !is_fresh_adapter {
+                        if self.info(&full).is_some() {
+                            return Ok(Some(self.tensor(&full)?));
+                        }
+                        return Ok(None);
+                    }
+                    if c.optim.step == 0 {
+                        return Ok(None);
+                    }
+                    Ok(Some(Tensor::zeros_with(shape, DType::F32, folo_core::Device::Cpu)?))
+                };
+                for &s in states {
+                    if s == "muon_buffer" && !crate::optim::MuSgd::uses_muon(g, param) {
+                        continue;
+                    }
+                    if s == "momentum_buffer"
+                        && matches!(optimizer.kind(), OptimKind::Sgd | OptimKind::MuSgd)
+                        && g.base_momentum == 0.0
+                    {
+                        continue;
+                    }
+                    let key = format!("{pname}.{s}");
+                    if let Some(t) = load_or_zero(key.clone(), param.dims())? {
+                        state.insert(key, t);
+                    }
+                }
+                if want_normuon && crate::optim::MuSgd::uses_muon(g, param) {
+                    let key = format!("{pname}.normuon_v");
+                    if let Some(t) = load_or_zero(key.clone(), &[param.dims()[0]])? {
+                        state.insert(key, t);
+                    }
+                }
+            }
+        }
+        optimizer.load_state(c.optim.step, &state)?;
+        if let (Some(ema), Some(contract)) = (ema, c.ema) {
+            self.restore_ema(ema, c, contract)?;
         }
         Ok(Resumed {
             schedule: LrSchedule::from_contract(c.sched.clone())?,
@@ -465,6 +707,31 @@ impl ModelFile {
         classes: Option<Vec<String>>,
     ) -> Result<Resumed> {
         self.0.resume_inner(model, optimizer, ema, classes)
+    }
+
+    /// Resume training with optional training-only distillation adapters (`distill_adapter.*`).
+    ///
+    /// When `allow_adapter_change` is `false`, the checkpoint's `distill_adapter.*` tensors must match
+    /// `adapters` strictly (bit-exact resume). When `allow_adapter_change` is `true` (e.g. a resume
+    /// override changed distillation settings), model parameters and their optimizer state are still
+    /// strictly restored while newly attached adapters start with fresh zero optimizer state.
+    pub fn resume_with_distill_adapters(
+        &self,
+        model: &dyn Module,
+        adapters: Option<&dyn Module>,
+        optimizer: &mut dyn Optimizer,
+        ema: Option<&mut dyn EmaState>,
+        classes: Option<Vec<String>>,
+        allow_adapter_change: bool,
+    ) -> Result<Resumed> {
+        self.0.resume_with_distill_adapters_inner(
+            model,
+            adapters,
+            optimizer,
+            ema,
+            classes,
+            allow_adapter_change,
+        )
     }
 }
 

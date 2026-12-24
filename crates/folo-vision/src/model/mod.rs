@@ -36,6 +36,7 @@
 
 pub(crate) mod attn_simd;
 pub mod blocks;
+mod common;
 pub mod detector;
 pub mod head;
 mod io;
@@ -45,13 +46,17 @@ mod predict;
 pub mod quant;
 pub mod v2;
 
+pub(crate) use common::{
+    active_int8_plan, clone_active_int8, copy_named_tensors, finalize_eval_clone, has_u8_stem, u8_stem_plan,
+    validate_set_int8,
+};
 pub use detector::{Detector, DetectorOutput};
 
 use folo_core::rng::Rng;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use folo_core::{DType, Device, Tensor};
+use folo_core::Tensor;
 use folo_nn::{ConvBnAct, Error, Forward, Mode, Module, Result};
 
 use crate::decode::Anchors;
@@ -319,6 +324,12 @@ impl FoloModel {
         [self.config.strides[0], self.config.strides[1], self.config.strides[2]]
     }
 
+    /// Channel widths `[C_P3, C_P4, C_P5]` of the three neck feature maps entering the detection head.
+    pub fn neck_channels(&self) -> [usize; 3] {
+        let s = Scaling::of(&self.config);
+        [s.ch(256), s.ch(512), s.ch(1024)]
+    }
+
     /// Whether the model has the one-to-one (NMS-free) branch (`head = "o2o"`, MODEL.md §6.6).
     pub fn has_o2o(&self) -> bool {
         self.head.o2o.is_some()
@@ -386,6 +397,11 @@ impl FoloModel {
         self.forward_in_pool(x, self.head_mode)
     }
 
+    /// [`FoloModel::forward`], also returning the three neck feature maps `[P3, P4, P5]` entering the head.
+    pub fn forward_with_pyramid(&self, x: &Tensor) -> Result<(HeadOutput, [Tensor; 3])> {
+        self.forward_head_with_pyramid(x, self.head_mode)
+    }
+
     /// [`FoloModel::forward`] in eval mode with the `mode` branch (`o2o` needs a model that has it).
     pub fn forward_head(&self, x: &Tensor, mode: HeadMode) -> Result<HeadOutput> {
         if mode == HeadMode::O2o && !self.has_o2o() {
@@ -396,6 +412,24 @@ impl FoloModel {
             )));
         }
         self.forward_in_pool(x, mode)
+    }
+
+    /// [`FoloModel::forward_head`], also returning the three neck feature maps `[P3, P4, P5]` entering the head.
+    pub fn forward_head_with_pyramid(&self, x: &Tensor, mode: HeadMode) -> Result<(HeadOutput, [Tensor; 3])> {
+        if mode == HeadMode::O2o && !self.has_o2o() {
+            return Err(Error::Invalid(format!(
+                "{} has no one-to-one (NMS-free) head (folo.config head is `{}`)",
+                self.arch(),
+                self.config.head
+            )));
+        }
+        if x.device().is_cpu() {
+            folo_core::cpu::in_pool(|| self.forward_impl_with_pyramid(x, None, mode))
+        } else if self.fused && !self.is_training() {
+            self.forward_planned_with_pyramid(x, mode)
+        } else {
+            self.forward_impl_with_pyramid(x, None, mode)
+        }
     }
 
     fn forward_in_pool(&self, x: &Tensor, mode: HeadMode) -> Result<HeadOutput> {
@@ -428,6 +462,33 @@ impl FoloModel {
         })
     }
 
+    fn forward_planned_with_pyramid(&self, x: &Tensor, mode: HeadMode) -> Result<(HeadOutput, [Tensor; 3])> {
+        let (h, w) = self.check_input(x)?;
+        let o2o = mode == HeadMode::O2o && self.has_o2o();
+        let tensors = |f: &mut dyn FnMut(&Tensor)| each_tensor(self, f);
+        let mut out = self.plans.run(&[2, o2o as u64], x, &tensors, |x| {
+            let (o, [p3, p4, p5]) = self.forward_impl_with_pyramid(x, None, mode)?;
+            Ok::<_, Error>(vec![o.box_raw, o.cls_raw, p3, p4, p5])
+        })?;
+        let (Some(p5), Some(p4), Some(p3), Some(cls_raw), Some(box_raw)) =
+            (out.pop(), out.pop(), out.pop(), out.pop(), out.pop())
+        else {
+            unreachable!("five outputs")
+        };
+        Ok((
+            HeadOutput {
+                box_raw,
+                cls_raw,
+                mode: if o2o { HeadMode::O2o } else { HeadMode::O2m },
+                o2o: None,
+                anchors: self.anchors(h, w),
+                reg_max: self.head.reg_max,
+                num_classes: self.head.num_classes,
+            },
+            [p3, p4, p5],
+        ))
+    }
+
     /// [`FoloModel::forward`], calling `trace(layer, output)` with the output of every layer 0–22 of
     /// MODEL.md §4 (see [`LAYER_NAMES`]) as it is computed.
     pub fn forward_traced(&self, x: &Tensor, trace: &mut dyn FnMut(usize, &Tensor)) -> Result<HeadOutput> {
@@ -446,7 +507,7 @@ impl FoloModel {
     ) -> Result<HeadOutput> {
         self.check_hw(b, h, w)?;
         let feats = quant::exec::features_rgb0_u8(self, plan, rgb0, b, h, w)?;
-        self.head_from_features(feats, h, w, self.head_mode)
+        self.head_from_features([&feats[0], &feats[1], &feats[2]], h, w, self.head_mode)
     }
 
     fn forward_impl(
@@ -457,17 +518,28 @@ impl FoloModel {
     ) -> Result<HeadOutput> {
         let (h, w) = self.check_input(x)?;
         let feats = self.features(x, trace)?;
-        self.head_from_features(feats, h, w, head_mode)
+        self.head_from_features([&feats[0], &feats[1], &feats[2]], h, w, head_mode)
+    }
+
+    fn forward_impl_with_pyramid(
+        &self,
+        x: &Tensor,
+        trace: Option<&mut LayerTrace<'_>>,
+        head_mode: HeadMode,
+    ) -> Result<(HeadOutput, [Tensor; 3])> {
+        let (h, w) = self.check_input(x)?;
+        let feats = self.features(x, trace)?;
+        let out = self.head_from_features([&feats[0], &feats[1], &feats[2]], h, w, head_mode)?;
+        Ok((out, feats))
     }
 
     fn head_from_features(
         &self,
-        [x16, x19, x22]: [Tensor; 3],
+        feats: [&Tensor; 3],
         h: usize,
         w: usize,
         head_mode: HeadMode,
     ) -> Result<HeadOutput> {
-        let feats = [&x16, &x19, &x22];
         let (mode, (box_raw, cls_raw), o2o) = if self.is_training() {
             (HeadMode::O2m, self.head.forward(feats)?, self.head.forward_o2o(feats)?)
         } else if head_mode == HeadMode::O2o
@@ -710,6 +782,11 @@ macro_rules! impl_detector_common {
                 self.plans.set_max_plans(limit);
             }
 
+            /// Active per-model GPU forward plan cap (`None` uses the context limit).
+            pub fn forward_plan_limit(&self) -> Option<usize> {
+                self.plans.max_plans()
+            }
+
             /// Number of GPU forwards or candidate-first passes answered from a recorded plan so far.
             pub fn plan_replays(&self) -> u64 {
                 self.plans.replays()
@@ -805,137 +882,6 @@ pub(crate) fn check_model_input(
     }
     check_model_hw(label, in_ch, stride, b, h, w)?;
     Ok((h, w))
-}
-
-pub(crate) fn copy_named_tensors(
-    src: &dyn Module,
-    dst: &dyn Module,
-    ctx: &str,
-    to_cpu_f32: bool,
-) -> Result<()> {
-    let _g = folo_core::no_grad();
-    let src_ts = src.named_tensors();
-    let dst_ts = dst.named_tensors();
-    if src_ts.len() != dst_ts.len() {
-        return Err(Error::Invalid(format!(
-            "{ctx}: tensor count mismatch ({} vs {})",
-            src_ts.len(),
-            dst_ts.len()
-        )));
-    }
-    for (s, d) in src_ts.iter().zip(&dst_ts) {
-        if s.name != d.name {
-            return Err(Error::Invalid(format!(
-                "{ctx}: tensor name mismatch (`{}` vs `{}`)",
-                s.name, d.name
-            )));
-        }
-        if to_cpu_f32 {
-            let cpu = if s.tensor.device().is_cpu() {
-                s.tensor.clone()
-            } else {
-                s.tensor.to_device(Device::Cpu)?
-            };
-            let f32_t = if cpu.dtype() == DType::F32 { cpu } else { cpu.to_dtype(DType::F32)? };
-            d.tensor.copy_from(&f32_t)?;
-        } else if d.tensor.device() != s.tensor.device() {
-            d.tensor.copy_from(&s.tensor.to_device(d.tensor.device())?)?;
-        } else {
-            d.tensor.copy_from(&s.tensor)?;
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn clone_active_int8(
-    dst: &dyn Module,
-    active: Option<&Arc<quant::Int8Plan>>,
-) -> Option<Arc<quant::Int8Plan>> {
-    active.map(|p| Arc::new(quant::Int8Plan::new_for_module(p.calibration().clone(), dst)))
-}
-
-pub(crate) fn finalize_eval_clone(m: &dyn Module) {
-    m.eval();
-    for p in m.parameters() {
-        p.set_requires_grad(false);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn validate_set_int8(
-    module: &dyn Module,
-    fused: bool,
-    dtype: DType,
-    dev: Device,
-    in_ch: usize,
-    cal: Option<quant::Calibration>,
-    fuse_hint: &str,
-    fp_err: &str,
-    check_fake: impl FnOnce(&quant::Calibration, &Tensor) -> Result<()>,
-) -> Result<Option<Arc<quant::Int8Plan>>> {
-    if cal.is_some() && (!fused || dtype != DType::F32) {
-        return Err(Error::Invalid(format!("int8 needs a fused F32 model ({fuse_hint})")));
-    }
-    if cal.is_some() && !dev.is_cpu() {
-        return Err(Error::Invalid("int8 runs on the CPU: move the model there first".into()));
-    }
-    if let Some(want) = cal.as_ref().and_then(|c| c.weights.as_deref())
-        && want != quant::fingerprint_module(module)?
-    {
-        return Err(Error::Invalid(fp_err.into()));
-    }
-    if let Some(c) = &cal {
-        let x = Tensor::zeros([1, in_ch, 64, 64]);
-        let _g = folo_core::no_grad();
-        check_fake(c, &x).map_err(|e| Error::Invalid(e.to_string()))?;
-    }
-    Ok(cal.map(|c| Arc::new(quant::Int8Plan::new_for_module(c, module))))
-}
-
-pub(crate) fn active_int8_plan<'a>(
-    module: &dyn Module,
-    dtype: DType,
-    int8: &'a Option<Arc<quant::Int8Plan>>,
-) -> Option<&'a Arc<quant::Int8Plan>> {
-    (dtype == DType::F32)
-        .then(|| int8.as_ref().filter(|p| p.check_module(module, || quant::fingerprint_module(module))))
-        .flatten()
-}
-
-#[inline]
-pub(crate) fn has_u8_stem(
-    dev: Device,
-    training: bool,
-    in_ch: usize,
-    dtype: DType,
-    int8: &Option<Arc<quant::Int8Plan>>,
-    stem_name: &str,
-) -> bool {
-    dev.is_cpu()
-        && !training
-        && in_ch == 3
-        && dtype == DType::F32
-        && int8.as_ref().is_some_and(|p| {
-            !p.is_invalidated() && p.calibration().u8_stem && !p.calibration().is_f32(stem_name)
-        })
-}
-
-pub(crate) fn u8_stem_plan(
-    module: &dyn Module,
-    dev: Device,
-    training: bool,
-    in_ch: usize,
-    dtype: DType,
-    int8: &Option<Arc<quant::Int8Plan>>,
-    stem_name: &str,
-) -> Option<Arc<quant::Int8Plan>> {
-    (dev.is_cpu() && !training && in_ch == 3)
-        .then(|| {
-            active_int8_plan(module, dtype, int8)
-                .filter(|p| p.calibration().u8_stem && !p.calibration().is_f32(stem_name))
-                .cloned()
-        })
-        .flatten()
 }
 
 #[cfg(test)]

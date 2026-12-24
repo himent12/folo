@@ -1,0 +1,180 @@
+//! Training-only `1×1` linear projection adapters ([`DistillAdapters`]) for CWD neck feature
+//! distillation and cross-scale FOLO v2 CrossKD (`docs/MODEL.md` §8.9).
+//!
+//! All adapter tensors live under the `distill_adapter.*` namespace ([`folo_nn::io::Namespace::DistillAdapter`]),
+//! so checkpoints persist adapter weights and optimizer state bit-exactly for `--resume` while
+//! [`folo_nn::ModelEma`] and exported inference `.folo` weights never include them.
+
+use folo_core::rng::Rng;
+use folo_core::{Tensor, no_grad};
+use folo_nn::{Conv2d, Conv2dConfig, Error, Forward, Module, Result, init};
+
+use crate::model::v2::CrossKdFeatures;
+
+/// Deterministic RNG mixer for training-only distillation adapters so enabling adapters never perturbs
+/// the student detector's own weight initialization stream.
+const ADAPTER_SEED_SALT: u64 = 0x4449_5354_4144_4150; // "DISTADAP"
+
+fn make_adapter_conv(c_in: usize, c_out: usize, rng: &mut Rng) -> Result<Conv2d> {
+    let conv = Conv2d::try_new(Conv2dConfig::new(c_in, c_out, 1), rng)?;
+    if let Some(bias) = &conv.bias {
+        init::constant_(bias, 0.0)?;
+    }
+    if c_in == c_out {
+        let mut eye = vec![0.0f32; c_out * c_in];
+        for i in 0..c_in {
+            eye[i * c_in + i] = 1.0;
+        }
+        let _g = no_grad();
+        let eye_t = Tensor::from_vec(eye, [c_out, c_in, 1, 1])?;
+        conv.weight.copy_from(&eye_t)?;
+    }
+    Ok(conv)
+}
+
+fn forward_adapter_conv(conv: &Conv2d, x: &Tensor) -> Result<Tensor> {
+    if x.dtype() != conv.weight.dtype() && folo_core::autocast_dtype().is_none() {
+        conv.forward(&x.to_dtype(conv.weight.dtype())?)
+    } else {
+        conv.forward(x)
+    }
+}
+
+/// Training-only `1×1` Conv2d channel projection adapters for CWD neck distillation and cross-scale
+/// FOLO v2 CrossKD.
+///
+/// Tensor names follow `distill_adapter.{cwd,cross_box,cross_cls}.{p3,p4,p5}.{weight,bias}`.
+pub struct DistillAdapters {
+    /// Per-level `[P3, P4, P5]` `1×1` Conv2d projections `C_s[l] -> C_t[l]` for CWD neck features.
+    pub cwd: Option<[Conv2d; 3]>,
+    /// Per-level `[P3, P4, P5]` `1×1` Conv2d projections `c_box_s -> c_box_t` for cross-scale CrossKD.
+    pub cross_box: Option<[Conv2d; 3]>,
+    /// Per-level `[P3, P4, P5]` `1×1` Conv2d projections `c_cls_s -> c_cls_t` for cross-scale CrossKD.
+    pub cross_cls: Option<[Conv2d; 3]>,
+}
+
+impl DistillAdapters {
+    /// Construct the required training-only adapters from optional CWD `(student_neck_ch, teacher_neck_ch)`
+    /// and optional CrossKD `((student_c_box, student_c_cls), (teacher_c_box, teacher_c_cls))`.
+    ///
+    /// When `cross_kd_widths` has matching `(c_box, c_cls)`, `cross_box` and `cross_cls` stay `None`
+    /// (preserving the zero-adapter fast path).
+    pub fn new(
+        cwd_channels: Option<([usize; 3], [usize; 3])>,
+        cross_kd_widths: Option<((usize, usize), (usize, usize))>,
+        rng: &mut Rng,
+    ) -> Result<Self> {
+        let cwd = match cwd_channels {
+            Some((s_ch, t_ch)) => Some([
+                make_adapter_conv(s_ch[0], t_ch[0], rng)?,
+                make_adapter_conv(s_ch[1], t_ch[1], rng)?,
+                make_adapter_conv(s_ch[2], t_ch[2], rng)?,
+            ]),
+            None => None,
+        };
+        let (cross_box, cross_cls) = match cross_kd_widths {
+            Some(((sb, sc), (tb, tc))) if sb != tb || sc != tc => (
+                Some([
+                    make_adapter_conv(sb, tb, rng)?,
+                    make_adapter_conv(sb, tb, rng)?,
+                    make_adapter_conv(sb, tb, rng)?,
+                ]),
+                Some([
+                    make_adapter_conv(sc, tc, rng)?,
+                    make_adapter_conv(sc, tc, rng)?,
+                    make_adapter_conv(sc, tc, rng)?,
+                ]),
+            ),
+            _ => (None, None),
+        };
+        Ok(Self { cwd, cross_box, cross_cls })
+    }
+
+    /// Build [`DistillAdapters`] deterministically from a run's `seed` (without touching the student
+    /// model's own RNG), returning `Ok(None)` when neither CWD nor cross-scale CrossKD adapters are needed.
+    pub fn from_seed(
+        cwd_channels: Option<([usize; 3], [usize; 3])>,
+        cross_kd_widths: Option<((usize, usize), (usize, usize))>,
+        seed: u64,
+    ) -> Result<Option<Self>> {
+        let mut rng = Rng::seed(seed ^ ADAPTER_SEED_SALT);
+        let ad = Self::new(cwd_channels, cross_kd_widths, &mut rng)?;
+        Ok((!ad.is_empty()).then_some(ad))
+    }
+
+    /// True when no adapters were constructed.
+    pub fn is_empty(&self) -> bool {
+        self.cwd.is_none() && self.cross_box.is_none() && self.cross_cls.is_none()
+    }
+
+    /// True when CWD neck feature projection adapters are present.
+    pub fn has_cwd(&self) -> bool {
+        self.cwd.is_some()
+    }
+
+    /// True when cross-scale CrossKD head feature projection adapters are present.
+    pub fn has_cross_kd(&self) -> bool {
+        self.cross_box.is_some() || self.cross_cls.is_some()
+    }
+
+    /// Project student `[P3, P4, P5]` neck features into teacher neck channel widths for [`super::cwd_loss`].
+    pub fn project_pyramid(&self, feats: &[Tensor; 3]) -> Result<[Tensor; 3]> {
+        let Some(convs) = &self.cwd else {
+            return Err(Error::Invalid(
+                "DistillAdapters::project_pyramid: CWD adapters are not enabled".into(),
+            ));
+        };
+        Ok([
+            forward_adapter_conv(&convs[0], &feats[0])?,
+            forward_adapter_conv(&convs[1], &feats[1])?,
+            forward_adapter_conv(&convs[2], &feats[2])?,
+        ])
+    }
+
+    /// Project student [`CrossKdFeatures`] into teacher `(c_box, c_cls)` widths for cross-scale CrossKD.
+    pub fn project_cross_features(&self, feats: &CrossKdFeatures) -> Result<CrossKdFeatures> {
+        let box_feats = match &self.cross_box {
+            Some(convs) => [
+                forward_adapter_conv(&convs[0], &feats.box_feats[0])?,
+                forward_adapter_conv(&convs[1], &feats.box_feats[1])?,
+                forward_adapter_conv(&convs[2], &feats.box_feats[2])?,
+            ],
+            None => feats.box_feats.clone(),
+        };
+        let cls_feats = match &self.cross_cls {
+            Some(convs) => [
+                forward_adapter_conv(&convs[0], &feats.cls_feats[0])?,
+                forward_adapter_conv(&convs[1], &feats.cls_feats[1])?,
+                forward_adapter_conv(&convs[2], &feats.cls_feats[2])?,
+            ],
+            None => feats.cls_feats.clone(),
+        };
+        Ok(CrossKdFeatures { box_feats, cls_feats })
+    }
+}
+
+impl Module for DistillAdapters {
+    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
+        const CWD_NAMES: [&str; 3] =
+            ["distill_adapter.cwd.p3", "distill_adapter.cwd.p4", "distill_adapter.cwd.p5"];
+        const CROSS_BOX_NAMES: [&str; 3] =
+            ["distill_adapter.cross_box.p3", "distill_adapter.cross_box.p4", "distill_adapter.cross_box.p5"];
+        const CROSS_CLS_NAMES: [&str; 3] =
+            ["distill_adapter.cross_cls.p3", "distill_adapter.cross_cls.p4", "distill_adapter.cross_cls.p5"];
+        if let Some(cwd) = &self.cwd {
+            for (name, conv) in CWD_NAMES.iter().zip(cwd) {
+                f(name, conv);
+            }
+        }
+        if let Some(cb) = &self.cross_box {
+            for (name, conv) in CROSS_BOX_NAMES.iter().zip(cb) {
+                f(name, conv);
+            }
+        }
+        if let Some(cc) = &self.cross_cls {
+            for (name, conv) in CROSS_CLS_NAMES.iter().zip(cc) {
+                f(name, conv);
+            }
+        }
+    }
+}

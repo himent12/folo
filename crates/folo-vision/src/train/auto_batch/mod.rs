@@ -71,6 +71,9 @@ pub struct AutoBatchRequest {
     /// Optional resolved distillation teacher [`folo_nn::io::ModelConfig`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub teacher_config: Option<folo_nn::io::ModelConfig>,
+    /// Whether Channel-Wise Knowledge Distillation (`distill.cwd_gain > 0`) is enabled on `[P3, P4, P5]`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub distill_cwd: bool,
 }
 
 impl AutoBatchRequest {
@@ -113,6 +116,7 @@ impl AutoBatchRequest {
                 None
             },
             teacher_config: None,
+            distill_cwd: cfg.distill.as_ref().is_some_and(|d| d.cwd_gain > 0.0),
         };
         req.validate()?;
         Ok(req)
@@ -127,6 +131,12 @@ impl AutoBatchRequest {
     /// Attach the resolved distillation teacher [`folo_nn::io::ModelConfig`].
     pub fn with_teacher_config(mut self, teacher_config: folo_nn::io::ModelConfig) -> Self {
         self.teacher_config = Some(teacher_config);
+        self
+    }
+
+    /// Enable or disable CWD working-memory accounting (`distill.cwd_gain > 0`).
+    pub fn with_distill_cwd(mut self, enabled: bool) -> Self {
+        self.distill_cwd = enabled;
         self
     }
 
