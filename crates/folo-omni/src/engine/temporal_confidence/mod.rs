@@ -516,8 +516,6 @@ impl TemporalConfidenceFilter {
         let last_idx = self.history.len().checked_sub(1);
         let recent_start = self.history.len().saturating_sub(grace.saturating_mul(2).saturating_add(1));
         let mut count = 0usize;
-        let mut cur_run = 0usize;
-        let mut max_run = 0usize;
         let mut recent_hits = 0usize;
         let mut in_prev_frame = false;
         for (si, snap) in self.history.iter().enumerate() {
@@ -531,21 +529,18 @@ impl TemporalConfidenceFilter {
             });
             if hit {
                 count += 1;
-                cur_run += 1;
-                max_run = max_run.max(cur_run);
                 if si >= recent_start {
                     recent_hits += 1;
                 }
                 if Some(si) == last_idx {
                     in_prev_frame = true;
                 }
-            } else {
-                cur_run = 0;
             }
         }
-        // Distinguish a sustained stationary distractor (including one that flickers out for a
-        // single frame) from a moving target briefly revisiting an earlier coordinate.
-        let established_stationary = in_prev_frame || max_run > grace || recent_hits > grace;
+        // Distinguish a recent sustained stationary distractor (including one that flickers out
+        // for a single frame) from a moving target briefly revisiting an earlier coordinate or
+        // passing through a spot that has been empty for more than `2 * grace` frames.
+        let established_stationary = in_prev_frame || recent_hits > grace;
         (count, established_stationary)
     }
 

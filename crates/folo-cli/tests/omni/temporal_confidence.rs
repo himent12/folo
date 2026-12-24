@@ -193,4 +193,32 @@ fn omni_detect_temporal_confidence_stream_and_default_unchanged() {
         "overview detections >= --conf 0.25 must not be dropped by --crop-conf 1.0"
     );
     assert_eq!(f_hi_crop["crop_stats"]["merged_detections"].as_u64(), Some(kept_overview.len() as u64));
+
+    // 6. Standalone `--frames --temporal-confidence` (without `--adaptive-crops`) resets its
+    //    confidence filter across mixed-resolution frames (64x48 -> 64x48 -> 96x64).
+    let mix_dir = dir.path().join("frames_mixed");
+    write_rgb(&mix_dir.join("0000.png"), 64, 48, [120, 160, 200]);
+    write_rgb(&mix_dir.join("0001.png"), 64, 48, [120, 160, 200]);
+    write_rgb(&mix_dir.join("0002.png"), 96, 64, [120, 160, 200]);
+    let (c_mix, l_mix, e_mix) = cmd_json(
+        &["omni", "detect", "--model", s(&model_path), "--frames", s(&mix_dir)],
+        "--conf 0.05 --iou 0.7 --predictive-fusion off --no-anticipate --temporal-confidence --device cpu",
+    );
+    assert_eq!(c_mix, 0, "{e_mix}");
+    let mix_frames: Vec<_> = l_mix.iter().filter(|v| v["event"] == "frame").collect();
+    assert_eq!(mix_frames.len(), 3);
+    assert_eq!(mix_frames[0]["image"], json!([64, 48]));
+    assert_eq!(mix_frames[2]["image"], json!([96, 64]));
+    let scores_of = |f: &serde_json::Value| -> Vec<f64> {
+        varr(&f["detections"]).iter().map(|d| d["score"].as_f64().unwrap()).collect()
+    };
+    let (s0, s1, s2) = (scores_of(mix_frames[0]), scores_of(mix_frames[1]), scores_of(mix_frames[2]));
+    assert!(!s0.is_empty(), "expected detections on mixed-size stream");
+    assert_ne!(s1, s0, "frame 1 at same resolution should reflect temporal continuity");
+    assert_eq!(
+        s2, s0,
+        "frame 2 after 64x48 -> 96x64 resize must reset temporal confidence to frame-0 scores"
+    );
+    let mix_done = l_mix.iter().find(|v| v["event"] == "done").unwrap();
+    assert_eq!(mix_done["temporal_confidence"], true);
 }

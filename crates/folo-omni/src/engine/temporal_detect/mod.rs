@@ -438,6 +438,14 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         self.temporal_confidence.as_ref().map(TemporalConfidenceFilter::config)
     }
 
+    /// Reset only the attached [`TemporalConfidenceFilter`] state (if any), leaving world-model
+    /// rollout, tracker, and persistence state intact.
+    pub fn reset_temporal_confidence(&mut self) {
+        if let Some(ref mut filter) = self.temporal_confidence {
+            filter.reset();
+        }
+    }
+
     /// Strictly causal 1-step-ahead predicted centers (in model input coordinates `image_size`,
     /// matching [`TemporalDetectOutput::tracks`] and [`TemporalDetectOutput::persistent_objects`])
     /// from the attached [`TemporalConfidenceFilter`] for confirmed moving tracks (empty when

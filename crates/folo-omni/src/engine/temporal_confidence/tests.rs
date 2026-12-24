@@ -696,6 +696,24 @@ fn motion_gated_predictions_oscillating_target_retirement_guard_and_damping() {
     assert_eq!(after_flick[0].track_id, moving_track_id);
     assert_eq!(after_flick[0].missed_frames, 1);
 
+    // 7b. Stale stationary run (frames 0..=2 at x=1000, empty on frames 3..=7) must NOT suppress
+    //     a moving target arriving through 820 -> 880 -> 940 -> 1000 on frames 5..=8.
+    let mut stale_f = TemporalConfidenceFilter::new(TemporalConfidenceConfig::recommended()).unwrap();
+    for _ in 0..3 {
+        let _ = stale_f.update(&mut [det_center(1000.0, 800.0, 20.0, 20.0, 1, 0.70)], wh4k).unwrap();
+    }
+    for _ in 3..5 {
+        let _ = stale_f.update(&mut [], wh4k).unwrap();
+    }
+    for &mx in &[820.0f32, 880.0, 940.0] {
+        let _ = stale_f.update(&mut [det_center(mx, 800.0, 20.0, 20.0, 1, 0.70)], wh4k).unwrap();
+    }
+    let mut arrive = vec![det_center(1000.0, 800.0, 20.0, 20.0, 1, 0.70)];
+    let st_arr = stale_f.update(&mut arrive, wh4k).unwrap();
+    assert_eq!(st_arr.matched_tracks, 1, "moving ball must match through stale empty spot");
+    assert_eq!(st_arr.stationary_penalized, 0, "stale empty spot must not penalize arriving ball");
+    assert!(arrive[0].score >= 0.70, "arriving ball score dropped to {}", arrive[0].score);
+
     // 8. Explicit merge provenance (`detection_from_overview`) survives `BoxFusion::Vote` coordinate
     //    shifts, border clipping, and `TemporalConfidenceFilter::update_with_tags` reordering so
     //    `--conf` stays bound to overview clusters while `--crop-conf` stays bound to crop clusters.
@@ -717,7 +735,7 @@ fn motion_gated_predictions_oscillating_target_retirement_guard_and_damping() {
     );
     assert_eq!(merged.len(), 3);
     assert_eq!(from_ov.len(), 3);
-    // Raw merged order: [crop_only (0.84, cls 1), ov_fused (0.80, cls 1), ov_border (0.72, cls 0)].
+    // Raw merged order: [crop_only (0.70, cls 1), ov_fused (0.65, cls 1), ov_border (0.60, cls 0)].
     assert_eq!(from_ov, vec![false, true, true]);
     // Confirm vote fusion actually shifted the overview box's x1 away from 150.0 while keeping provenance.
     let fused_idx = merged.iter().position(|d| d.bbox.x1 > 150.1 && d.bbox.x1 < 154.0).unwrap();
@@ -725,7 +743,7 @@ fn motion_gated_predictions_oscillating_target_retirement_guard_and_damping() {
     assert!(merged.iter().zip(&from_ov).any(|(d, &ov)| d.class == 0 && d.bbox.x1 == 0.0 && ov));
     assert!(merged.iter().zip(&from_ov).any(|(d, &ov)| d.bbox.x1 == 220.0 && !ov));
 
-    // Scoping TC to class 1 drops class-1 tentative scores below unmanaged class-0 `ov_border` (0.72),
+    // Scoping TC to class 1 drops class-1 tentative scores below unmanaged class-0 `ov_border` (0.60),
     // forcing a full 3-cycle `[2, 0, 1]` permutation inside `update_with_tags`.
     let mut tag_f = TemporalConfidenceFilter::new(
         TemporalConfidenceConfig::recommended().with_target_classes(Some(vec![1])),
@@ -740,7 +758,7 @@ fn motion_gated_predictions_oscillating_target_retirement_guard_and_damping() {
         "3-cycle permutation in update_with_tags must keep tags aligned with reordered detections"
     );
     // With `--conf 0.25 --crop-conf 0.90`, both overview-origin boxes (fused & border-clipped)
-    // survive while the crop-only box (`0.84` -> tentative ~0.70 < 0.90) is filtered out.
+    // survive while the crop-only box (`0.70` -> tentative ~0.512 < 0.90) is filtered out.
     let kept: Vec<_> =
         merged.iter().zip(&from_ov).filter(|(d, ov)| d.score >= if **ov { 0.25 } else { 0.90 }).collect();
     assert_eq!(

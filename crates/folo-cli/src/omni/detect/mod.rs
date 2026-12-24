@@ -293,6 +293,7 @@ fn detect_with_model<M: OmniModel>(
     for idx in 0..args.max_frames.unwrap_or(usize::MAX) {
         let Some(item) = stream.next_frame(target_size, overview_roi, idx, keep_orig)? else { break };
         let [orig_w, orig_h] = item.orig_size;
+        let orig_size_changed = idx > 0 && item.orig_size != last_orig_size;
         last_orig_size = item.orig_size;
 
         let tf = Instant::now();
@@ -314,6 +315,9 @@ fn detect_with_model<M: OmniModel>(
             }
             engine.reset(&item.resized, args.seed).map_err(|e| omni_error("omni detect", e))?
         } else {
+            if args.temporal_confidence && adaptive.is_none() && orig_size_changed {
+                engine.reset_temporal_confidence();
+            }
             engine
                 .detect_next(&item.resized, item.prev_action.as_ref())
                 .map_err(|e| omni_error("omni detect", e))?
