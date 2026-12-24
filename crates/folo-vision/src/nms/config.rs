@@ -215,7 +215,7 @@ impl NmsConfig {
 
     /// True when post-rescoring localization-quality logit calibration (`iou_rank_blend > 0`) is active.
     #[inline]
-    pub(crate) fn wants_iou_logits(&self) -> bool {
+    pub fn wants_iou_logits(&self) -> bool {
         self.iou_rank_blend.is_finite() && self.iou_rank_blend > 0.0 && self.has_score_rule()
     }
 

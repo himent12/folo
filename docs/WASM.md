@@ -36,8 +36,9 @@ const det = await FoloDetector.load(bytes, { backend: "auto", modelId: "m_31aa" 
 det.backend;                                           // "webgpu" | "cpu"
 det.info();                                            // see below
 
-const res = await det.detect(imageData, undefined, undefined, { conf: 0.25, iou: 0.7, maxDet: 300 });
+const res = await det.detect(imageData, undefined, undefined, { preset: "balanced", conf: 0.25 });
 // or: await det.detect(rgbaBytes, width, height, options)
+const prof = await det.profile({ budgetMs: 33.3 });    // auto-recommends fast | balanced | accurate on this device
 const tiled = await det.detectTiled(imageData, undefined, undefined, { tileSize: 640, overlap: 0.2, fullImage: true });
 const tta = await det.detectTta(imageData, undefined, undefined, { hflip: true, scales: [0.83, 1.0, 1.17] });
 
@@ -69,8 +70,22 @@ detached buffer, ...). `detect` likewise never throws: every problem rejects its
 `image` is an `ImageData` (or any `{ data, width, height }`, in which case `width` / `height` may be `undefined`),
 or raw RGBA bytes (`Uint8Array` / `Uint8ClampedArray`, `width × height × 4`, rows top to bottom) with `width` and
 `height`. Alpha is ignored. The pixels are copied before the call returns, so the buffer may be reused at once.
-Options are `/api/predict`'s, with its defaults: `conf` (0.25, `0..=1`), `iou` (0.7, `0..=1`), `maxDet` (300, `>= 1`),
-plus optional calibrated-threshold parity options:
+Options match `/api/predict` (docs/API.md), resolved centrally through `folo_vision::preset::resolve_inference`:
+- `preset`: `"fast"`, `"balanced"`, or `"accurate"`. When `preset` is omitted and no explicit post-processing override
+  (`iou`, `fusion`, `fusionIou`, `score`, `nmsKind`, `iouAlpha`, `iouRankBlend`, `refineEdges`) is supplied, `detect` defaults to
+  `"balanced"` (checkpoint-aware: `sebf` + `dfl-rank` + `iou 0.78` on COCO `o2m`, model-free `sebf` + `iou 0.70` on
+  custom or `iou_head` checkpoints, NMS-free top-k on `o2o`). Passing an explicit post-processing knob such as
+  `{ iou: 0.7 }` without `preset` preserves legacy plain post-processing (`fusion: "none"`, `score: "none"`,
+  `refine_edges: false`) for backward compatibility (rank blending uses an explicit score rule with `iouAlpha: 0`, e.g.
+  `{ fusion: "sebf", score: "dfl-rank", iouAlpha: 0, iouRankBlend: 0.5 }`).
+- `conf` (0.25, `0..=1`), `iou` (`0..=1`, preset default `0.70` or `0.78`), `maxDet` (300, `>= 1`), `rect` (`true`
+  stride-32 rectangular letterbox; `false` forces square), `head` (`"o2m"` | `"o2o"`).
+- Explicit post-processing overrides (always win over preset defaults): `fusion` (`"none" | "vote" | "dfl" | "sebf" |
+  "w2"`), `fusionIou` (`0..=1`), `score` (`"none" | "consensus" | "elc" | "dfl-consensus" | "dfl-repulse" | "dfl-cgr"
+  | "dfl-cgr-diou" | "dfl-loop" | "dfl-rank"`), `nmsKind` (`"standard" | "diou" | "soft_linear" | "soft_gaussian" |
+  "matrix_linear" | "matrix_gaussian"`, or tagged `{ kind: "soft_gaussian" | "matrix_gaussian", sigma?: number }`),
+  `iouAlpha` (`[0, 1)`), `iouRankBlend` (`0..=1`, requires `iouAlpha: 0` on `iou_head` checkpoints to blend post-rescoring
+  rank with localization-quality logits), and `refineEdges` (single-pass RGB edge refinement).
 - `perClassConf`: optional `Record<number, number>` mapping canonical non-negative integer class IDs (`"0"`, `"1"`, ...)
   to finite confidence thresholds in `[0, 1]`. Classes present in `perClassConf` use their mapped threshold instead of
   `conf`; all other classes fall back to `conf`.
@@ -79,13 +94,18 @@ plus optional calibrated-threshold parity options:
   Both `perClassConf` and `confInclusive` are inherited by `detectTiled` and `detectTta` on both CPU and WebGPU paths.
 - `fitMode`: applies only to `FoloOmni.detect` (`"stretch"` | `"letterbox"`) and is ignored by `FoloDetector` (which
   always uses aspect-preserving letterboxing matching the native predictor).
-The result is `/api/predict`'s response plus `backend`:
+The result is `/api/predict`'s response (including `effective`: the resolved preset — omitted in raw legacy mode —
+thresholds, fusion/score/NMS rules, `nms_sigma` when Gaussian NMS is active, `refine_edges`, `checkpoint_profile`,
+`overrides`, and advisory `notes`) plus `backend`:
 
 ```jsonc
 { "model_id": "m_31aa", "image": { "width": 1280, "height": 720 },
   "boxes": [{ "class": 1, "name": "square", "score": 0.93, "x1": 10, "y1": 20, "x2": 200, "y2": 180 }],
-  "timing": { "preprocess_ms": 2.8, "inference_ms": 10.8, "postprocess_ms": 0.1, "total_ms": 13.7 },
+  "timing": { "preprocess_ms": 2.8, "inference_ms": 10.8, "postprocess_ms": 0.4, "total_ms": 14.0 },
   "device": "gpu:0",            // "gpu:0" on WebGPU, "cpu" on the CPU, as the server reports them
+  "effective": { "preset": "balanced", "task": "predict", "imgsz": 640, "rect": true, "conf": 0.25, "iou": 0.78,
+    "max_det": 300, "multi_label": false, "head": "o2m", "fusion": "sebf", "fusion_iou": 0.75, "score": "dfl-rank",
+    "nms_kind": "standard", "iou_alpha": 0.5, "refine_edges": false, "checkpoint_profile": "coco_o2m" },
   "backend": "webgpu" }         // "webgpu" | "cpu"
 ```
 
@@ -113,7 +133,10 @@ detections deterministically in original-image pixel coordinates. When the image
 directly to a single pass with zero slicing overhead. Grids exceeding 4,096 tiles (`MAX_BROWSER_TILES`, checked in
 `O(1)` before allocating the tile grid) reject with an `Error`.
 
-Options extend `FoloDetectOptions` (`conf`, `iou`, `maxDet`, `perClassConf`, `confInclusive`):
+Options extend `FoloDetectOptions` (including `preset`, `conf`, `iou`, `maxDet`, `rect`, `head`, `fusion`,
+`fusionIou`, `score`, `nmsKind` (string or `{ kind, sigma? }`), `iouAlpha`, `iouRankBlend`, `perClassConf`, and
+`confInclusive`; explicit `refineEdges: true` is rejected in tiled mode and preset `accurate` skips edge refinement
+with a note in `effective.notes`; Matrix-NMS pre-NMS candidates are capped at `1024`):
 
 | option | default | meaning |
 |---|---|---|
@@ -122,7 +145,7 @@ Options extend `FoloDetectOptions` (`conf`, `iou`, `maxDet`, `perClassConf`, `co
 | `overlap` | `0.2` | convenience symmetric overlap ratio in `[0, 1)` (`overlapX` / `overlapY` override it) |
 | `overlapX`, `overlapY` | `overlap` (or `0.2`) | horizontal / vertical overlap ratios in `[0, 1)` |
 | `fullImage` | `true` | also run one full-image pass alongside the tiles (also accepts `fullImagePass`) |
-| `tileBatch` | `8` | maximum cropped tiles predicted per WebGPU batch (`>= 1`) |
+| `tileBatch` | `8` | maximum cropped tiles predicted per WebGPU batch (`>= 1`; additionally bounded by 32 MiB host RGB crop and 64 MiB letterboxed input tensor budgets per batch; pre-merge detections are capped at 200,000) |
 | `mergeMetric` | `"ios"` | `"ios"` (Intersection-over-Smaller, suppresses truncated tile-seam fragments) or `"iou"` |
 | `mergeThreshold` | `0.5` | cross-tile merge overlap threshold in `[0, 1]` (also accepts `mergeIou`) |
 | `mergeFusion` | `"vote"` | cross-tile box refinement: `"vote"`, `"none"`, `"dfl"`, or `"sebf"` |
@@ -135,22 +158,38 @@ mirrored via SIMD128 4-pixel-per-instruction RGBA reversal on the CPU), maps mir
 coordinates, and merges all views deterministically. When TTA resolves to a single unflipped view, it runs a single
 pass at that size without cross-view merging.
 
-Options extend `FoloDetectOptions` (`conf`, `iou`, `maxDet`, `perClassConf`, `confInclusive`):
+Options extend `FoloDetectOptions` (including `preset`, `conf`, `iou`, `maxDet`, `rect`, `head`, `fusion`,
+`fusionIou`, `score`, `nmsKind` (string or `{ kind, sigma? }`), `iouAlpha`, `iouRankBlend`, `perClassConf`, and
+`confInclusive`; explicit `refineEdges: true` is rejected in TTA mode and preset `accurate` skips edge refinement
+with a note in `effective.notes`; Matrix-NMS pre-NMS candidates are capped at `1024`):
 
 | option | default | meaning |
 |---|---|---|
 | `hflip` | `true` | also evaluate a horizontally flipped copy of the image at each scale |
 | `scales` | `[0.83, 1.0, 1.17]` | positive finite multipliers applied to the detector's `imgsz` (each rounded multiple of 32 must lie in `32..=8192`; duplicates are deduplicated in first-seen order) |
-| `mergeIou` | `iou` (`0.7`) | cross-view IoU threshold in `[0, 1]` |
+| `mergeIou` | resolved `iou` | cross-view IoU threshold in `[0, 1]` (defaults to the resolved preset's `iou`, e.g. `0.78` on COCO `balanced`/`accurate` or `0.70` on `fast`/custom `balanced`) |
 | `mergeFusion` | `"vote"` | cross-view box refinement: `"vote"`, `"none"`, `"dfl"`, or `"sebf"` |
 | `classAgnostic` | `false` | merge overlapping detections across different classes |
 
+### `detector.profile(options?)` & `detector.profile(image, width?, height?, options?) → Promise<FoloInferenceProfileReport>`
+Profiles `fast`, `balanced`, and `accurate` presets directly on the loaded browser backend (WebGPU or WASM CPU) and
+checkpoint with warmup and interleaved timed rounds (rotating preset order per round), delegating percentile
+summarization and budget recommendation to `folo_vision::preset::recommend_profile`. When no image is supplied (either
+`det.profile(options)` or `det.profile(null, undefined, undefined, options)`), uses the deterministic 640×480
+high-contrast synthetic probe image (`probe_source: "synthetic"`); passing an `ImageData`, `{ data, width, height }`,
+or raw RGBA bytes profiles on that exact image (`probe_source: "image"`).
+
+Options (`FoloProfileOptions`, all optional): `budgetMs` (finite > 0), `overridePreset` (`"fast" | "balanced" |
+"accurate"`), `task` (`"predict"` default or `"val"`), `imgsz`, `rect`, `conf`, `maxDet`, `head`, `warmup` (`0..=100`,
+defaults 3 CPU / 5 WebGPU), and `repeats` (`1..=500`, defaults 10 CPU / 20 WebGPU). Returns the same
+`InferenceProfileReport` shape as `POST /api/models/{id}/profile` (docs/API.md) plus `backend` (`"webgpu" | "cpu"`).
+
 ### `detector.info() → FoloDetectorInfo`
-`{ backend, device, adapter, fallback, precision, precisionFallback, simd128, threads, family, arch, headMode, hasO2o, hasIouHead, imgsz, classes, modelId }`:
+`{ backend, device, adapter, fallback, precision, precisionFallback, simd128, threads, family, arch, headMode, hasO2o, hasIouHead, checkpointProfile, imgsz, classes, modelId }`:
 `adapter` is the GPU adapter's name, or `null` when the browser does not disclose it (Chrome does not); `fallback` is
 why `auto` chose the CPU (`null` otherwise); `precision` is what the model runs in (`"f32"`, `"f16"`, or `"int8"`) and
 `precisionFallback` why a requested or embedded precision runs in f32 (`null` otherwise); `simd128` is whether the module was built with SIMD128 (always, from the script);
-`threads` is 1 (see Limitations); `family` is `"folo"` or `"folo2"`; `arch` is e.g. `"folo-n"` or `"folo2-n"`; `headMode` is `"o2m"` (NMS) or `"o2o"` (NMS-free top-k); `hasO2o` reports whether the model includes a one-to-one head branch; and `hasIouHead` reports whether a FOLO v2 model includes the `iou_head` localization-quality branch.
+`threads` is 1 (see Limitations); `family` is `"folo"` or `"folo2"`; `arch` is e.g. `"folo-n"` or `"folo2-n"`; `headMode` is `"o2m"` (NMS) or `"o2o"` (NMS-free top-k); `hasO2o` reports whether the model includes a one-to-one head branch; `hasIouHead` reports whether a FOLO v2 model includes the `iou_head` localization-quality branch; and `checkpointProfile` reports the capability tier guiding preset selection (`"coco_o2m"`, `"custom_o2m"`, `"iou_head"`, `"o2o"`, or `"non_standard"`).
 
 ### `new FoloTracker(options?) → FoloTracker`
 Stateful **ByteTrack** multi-object tracker backed by `folo_vision::ByteTracker` (decoupled 8-state constant-velocity Kalman filter + two-stage IoU Hungarian association) for tracking objects across video or webcam frames in the browser. Call `tracker.free()` when finished.
@@ -480,9 +519,11 @@ Options (`FoloOmniLoadOptions`, all optional; unknown fields are ignored):
 - `hasWebGpu()`: whether `navigator.gpu` exists. A `true` does not guarantee a usable device; `auto` checks that.
 - `version()`: the crate version.
 
-`folo_wasm.d.ts` types all of the above (`FoloBackend`, `FoloFrameFitMode`, `FoloLoadOptions`, `FoloDetectOptions`,
-`FoloTileDetectOptions`, `FoloTtaDetectOptions`, `FoloTileMergeMetric`, `FoloBoxFusion`, `FoloDetectResult`, `FoloBox`,
-`FoloDetectorInfo`, `FoloImage`, `FoloTracker`, `FoloTrackOptions`, `FoloTrackConfig`, `FoloTrackInputBox`,
+`folo_wasm.d.ts` types all of the above (`FoloBackend`, `FoloFrameFitMode`, `FoloInferencePreset`, `FoloInferenceTask`,
+`FoloLoadOptions`, `FoloDetectOptions`, `FoloTileDetectOptions`, `FoloTtaDetectOptions`, `FoloTileMergeMetric`,
+`FoloBoxFusion`, `FoloScoreRule`, `FoloNmsKind`, `FoloEffectiveInference`, `FoloProfileOptions`,
+`FoloPresetProfileEntry`, `FoloInferenceProfileReport`, `FoloDetectResult`, `FoloBox`, `FoloDetectorInfo`, `FoloImage`,
+`FoloTracker`, `FoloTrackOptions`, `FoloTrackConfig`, `FoloTrackInputBox`,
 `FoloTrackState`, `FoloTrackedBox`, `FoloTrackerInfo`, `FoloWorld`, `WorldOdeSolver`, `WorldPrecisionChoice`,
 `WorldPrecision`, `WorldActionSpace`, `WorldLoadOptions`, `WorldStepOptions`, `WorldInfo`, `WorldStepJsResult`,
 `WorldPlanStrategy`, `WorldNoiseMode`, `WorldActionValue`, `WorldPlanOptions`, `WorldPlanResult`,
@@ -513,15 +554,21 @@ and reuse it per image: loading parses and fuses the model and, on WebGPU, compi
   the decoded FOLO v2 head and its `iou_raw` tensor into one awaited round trip. The blocking ones (`GpuContext::new`, `sync`'s wait, `Tensor::to_vec` of a GPU
   tensor) return a "use the async variant" error in the browser instead of hanging. To avoid downloading the full
   `~2.8 MiB` decoded head on every frame, `Detector::detect` runs device-side candidate extraction
-  (`Tensor::detect_candidates_with_iou`, including quality fusion for `iou_head` models and a cached `[3, A]`
+  (`folo_gpu::detect_candidates_with_stats` when SEBF, DFL-Loop, or DFL-Rank needs inline DFL moments/entropy, or
+  `Tensor::detect_candidates_with_iou` otherwise, including quality fusion for `iou_head` models and a cached `[3, A]`
   device anchors tensor per canvas shape) and awaits a compact
-  async readback (`download_candidate_records_batch`: `~28 KiB` per image for the count plus up to
-  `CANDIDATE_READBACK` = 1,024 7-word records, issuing a second readback only on overflow and falling back to dense `decoded_on_device()` when candidate
-  extraction is unavailable). Quality heads use the same [reference score cases](MODEL.md#95-candidate-first-evaluation)
+  async readback (`download_candidate_records_batch`: count plus up to
+  `CANDIDATE_READBACK` = 1,024 inline records, issuing a second readback only on overflow and falling back to dense
+  `decoded_on_device()` + `folo_gpu::detect::dfl_stats` when candidate extraction is unavailable), followed by optional
+  single-pass RGB edge refinement (`folo_vision::edges::refine_image_boxes` on WebGPU or `refine_planar_f32_boxes` on
+  the CPU). Quality heads use the same [reference score cases](MODEL.md#95-candidate-first-evaluation)
   as native prediction, including thresholds calibrated with inclusive validation scores. Shader compile errors are
   reported through the device's error sink at the next readback (natively they still come from an error scope at
   pipeline creation). The kernels are the native WGSL unchanged; Chrome's compiler (Tint) is stricter than Naga in
-  places (it rejects `-3.4028235e38` as out of `f32` range, so `softmax` spells `-f32::MAX` by its bits).
+  places (it rejects `-3.4028235e38` as out of `f32` range, so `softmax` spells `-f32::MAX` by its bits, and rejects
+  const-evaluated `bitcast<f32>(0x7fc00000u)` as non-representable `NaN`, so `f32`/`u32` detection and DFL-stats
+  shaders store raw `0x7fc00000u` sentinels directly while `f16` `fdr_summary` materializes quiet `NaN` via the runtime
+  `qnan_f()` helper in `detect_common.wgsl`).
 - **CPU.** rayon runs on the calling thread on wasm (no threads without the `atomics` target feature), so the
   parallel paths need no separate code. `.cargo/config.toml` (and the build script, and CI) enable `+simd128` for
   wasm32, which every current browser supports:
@@ -566,7 +613,8 @@ Chrome's D3D12 Dawn, i7-14700KF), `crates/folo-wasm/demo/test.mjs`:
 
 ## Demo and browser test
 `crates/folo-wasm/demo/index.html` is a standalone page (vanilla JS): pick a `.folo` model and an image, choose the
-backend, detect, draw the boxes, and benchmark 20 runs. Serve the repository root (any static server; `.wasm` should
+backend and inference preset (or run Auto-profile to measure `fast` / `balanced` / `accurate`), detect, draw the boxes,
+and benchmark 20 runs. Serve the repository root (any static server; `.wasm` should
 be `application/wasm`) after building, and open `/crates/folo-wasm/demo/`.
 
 `crates/folo-wasm/demo/test.mjs` is the automated check: it serves the repository, opens the demo in headless
@@ -579,7 +627,7 @@ folo predict --model shapes-n.folo img.jpg --imgsz 640 --device cpu --json > nat
 node crates/folo-wasm/demo/test.mjs --model shapes-n.folo --image img.jpg --imgsz 640 --expect native.json
 ```
 
-Options: `--backends webgpu,cpu,auto`, `--runs 20`, `--conf 0.25`, `--imgsz <n>`, `--chrome <path>`,
+Options: `--backends webgpu,cpu,auto`, `--preset fast|balanced|accurate`, `--iou <n>`, `--runs 20`, `--conf 0.25`, `--imgsz <n>`, `--chrome <path>`,
 `--chrome-args="<flags>"` (e.g. `--disable-gpu` to exercise `auto`'s CPU fallback), `--headed`, `--screenshots <dir>`.
 Chrome runs with `--enable-unsafe-webgpu`, which headless Chrome needs for WebGPU. The script exits non-zero when a
 backend fails, runs on another backend than requested, disagrees with the native boxes (same class, IoU ≥ 0.98,

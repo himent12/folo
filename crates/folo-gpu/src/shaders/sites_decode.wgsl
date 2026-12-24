@@ -8,10 +8,10 @@
 @group(0) @binding(4) var<storage, read_write> OUT: array<atomic<u32>>;
 
 fn sites_decode_emit(b: u32, s: u32, cap: u32, rm: u32, j: u32, best: u32, score_bits: u32, region: u32) {
-    let nan_f = bitcast<f32>(0x7fc00000u);
     var d = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
     var m1 = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
     var m2 = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
+    var bad = array<bool, 4>(false, false, false, false);
     var ent_sum = 0.0;
     var ent_bad = false;
     if (R > 0u) {
@@ -28,8 +28,7 @@ fn sites_decode_emit(b: u32, s: u32, cap: u32, rm: u32, j: u32, best: u32, score
                 m = max(m, x);
             }
             if (has_nan || !is_finite_f(m)) {
-                d[side] = nan_f;
-                if (HAS_MOMENTS) { m1[side] = nan_f; m2[side] = nan_f; }
+                bad[side] = true;
                 if (HAS_ENT) { ent_bad = true; }
                 continue;
             }
@@ -64,8 +63,7 @@ fn sites_decode_emit(b: u32, s: u32, cap: u32, rm: u32, j: u32, best: u32, score
                 m = max(m, x);
             }
             if (has_nan || !is_finite_f(m)) {
-                d[side] = nan_f;
-                if (HAS_MOMENTS) { m1[side] = nan_f; m2[side] = nan_f; }
+                bad[side] = true;
                 if (HAS_ENT) { ent_bad = true; }
                 continue;
             }
@@ -96,22 +94,22 @@ fn sites_decode_emit(b: u32, s: u32, cap: u32, rm: u32, j: u32, best: u32, score
     atomicStore(&OUT[r], pu(5u) + j);
     atomicStore(&OUT[r + 1u], best);
     atomicStore(&OUT[r + 2u], score_bits);
-    atomicStore(&OUT[r + 3u], bitcast<u32>((ax - d[0]) * st));
-    atomicStore(&OUT[r + 4u], bitcast<u32>((ay - d[1]) * st));
-    atomicStore(&OUT[r + 5u], bitcast<u32>((ax + d[2]) * st));
-    atomicStore(&OUT[r + 6u], bitcast<u32>((ay + d[3]) * st));
+    atomicStore(&OUT[r + 3u], select(bitcast<u32>((ax - d[0]) * st), 0x7fc00000u, bad[0]));
+    atomicStore(&OUT[r + 4u], select(bitcast<u32>((ay - d[1]) * st), 0x7fc00000u, bad[1]));
+    atomicStore(&OUT[r + 5u], select(bitcast<u32>((ax + d[2]) * st), 0x7fc00000u, bad[2]));
+    atomicStore(&OUT[r + 6u], select(bitcast<u32>((ay + d[3]) * st), 0x7fc00000u, bad[3]));
     if (HAS_MOMENTS) {
-        atomicStore(&OUT[r + 7u], bitcast<u32>(m1[0]));
-        atomicStore(&OUT[r + 8u], bitcast<u32>(m1[1]));
-        atomicStore(&OUT[r + 9u], bitcast<u32>(m1[2]));
-        atomicStore(&OUT[r + 10u], bitcast<u32>(m1[3]));
-        atomicStore(&OUT[r + 11u], bitcast<u32>(m2[0]));
-        atomicStore(&OUT[r + 12u], bitcast<u32>(m2[1]));
-        atomicStore(&OUT[r + 13u], bitcast<u32>(m2[2]));
-        atomicStore(&OUT[r + 14u], bitcast<u32>(m2[3]));
+        atomicStore(&OUT[r + 7u], select(bitcast<u32>(m1[0]), 0x7fc00000u, bad[0]));
+        atomicStore(&OUT[r + 8u], select(bitcast<u32>(m1[1]), 0x7fc00000u, bad[1]));
+        atomicStore(&OUT[r + 9u], select(bitcast<u32>(m1[2]), 0x7fc00000u, bad[2]));
+        atomicStore(&OUT[r + 10u], select(bitcast<u32>(m1[3]), 0x7fc00000u, bad[3]));
+        atomicStore(&OUT[r + 11u], select(bitcast<u32>(m2[0]), 0x7fc00000u, bad[0]));
+        atomicStore(&OUT[r + 12u], select(bitcast<u32>(m2[1]), 0x7fc00000u, bad[1]));
+        atomicStore(&OUT[r + 13u], select(bitcast<u32>(m2[2]), 0x7fc00000u, bad[2]));
+        atomicStore(&OUT[r + 14u], select(bitcast<u32>(m2[3]), 0x7fc00000u, bad[3]));
     }
     if (HAS_ENT) {
         let ent_off = select(7u, 15u, HAS_MOMENTS);
-        atomicStore(&OUT[r + ent_off], bitcast<u32>(select(0.25 * ent_sum, nan_f, ent_bad)));
+        atomicStore(&OUT[r + ent_off], select(bitcast<u32>(0.25 * ent_sum), 0x7fc00000u, ent_bad));
     }
 }

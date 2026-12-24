@@ -30,9 +30,18 @@
     <label>Backend
       <select id="backend"><option value="auto">auto</option><option value="webgpu">webgpu</option><option value="cpu">cpu</option></select>
     </label>
+    <label>Preset
+      <select id="preset">
+        <option value="" selected>default (balanced)</option>
+        <option value="fast">fast</option>
+        <option value="balanced">balanced</option>
+        <option value="accurate">accurate</option>
+      </select>
+    </label>
     <label>conf <input id="conf" type="number" min="0" max="1" step="0.05" value="0.25" style="width: 5em"></label>
     <button id="run" disabled>Detect</button>
     <button id="bench" disabled>Benchmark ×20</button>
+    <button id="profile" disabled>Auto-profile</button>
   </div>
   <div id="status">Loading folo-wasm…</div>
   <canvas id="canvas" width="640" height="360"></canvas>
@@ -97,23 +106,26 @@ function draw(boxes) {
   $("boxes").textContent = boxes.map((b) => `${b.name} ${b.score.toFixed(3)} [${b.x1.toFixed(1)}, ${b.y1.toFixed(1)}, ${b.x2.toFixed(1)}, ${b.y2.toFixed(1)}]`).join("\n");
 }
 
-async function detect(backend, conf) {
+async function detect(backend, conf, preset, iou) {
   const det = await ensureDetector(backend);
-  return det.detect(imageData, undefined, undefined, { conf, iou: 0.7, maxDet: 300 });
+  const opts = { conf, maxDet: 300 };
+  if (preset) opts.preset = preset;
+  if (iou !== undefined && iou !== null) opts.iou = iou;
+  return det.detect(imageData, undefined, undefined, opts);
 }
 
 /** Runs `runs` detections after `warmup` and reports the median and min of the timings (ms). */
-async function bench(backend, runs = 20, warmup = 3, conf = 0.25) {
+async function bench(backend, runs = 20, warmup = 3, conf = 0.25, preset, iou) {
   await ensureDetector(backend);
   let first = performance.now();
-  await detect(backend, conf);
+  await detect(backend, conf, preset, iou);
   first = performance.now() - first;
-  for (let i = 1; i < warmup; i++) await detect(backend, conf);
+  for (let i = 1; i < warmup; i++) await detect(backend, conf, preset, iou);
   const wall = [], total = [];
   let last;
   for (let i = 0; i < runs; i++) {
     const t = performance.now();
-    last = await detect(backend, conf);
+    last = await detect(backend, conf, preset, iou);
     wall.push(performance.now() - t);
     total.push(last.timing.total_ms);
   }
@@ -121,36 +133,53 @@ async function bench(backend, runs = 20, warmup = 3, conf = 0.25) {
   const r = { backend: detector.backend, info: detector.info(), load_ms: loadMs, first_ms: first, runs,
               wall_ms_median: med(wall), wall_ms_min: Math.min(...wall), total_ms_median: med(total), last };
   draw(last.boxes);
-  status(`${r.backend}: median ${r.wall_ms_median.toFixed(1)} ms per image (min ${r.wall_ms_min.toFixed(1)}), ` +
+  const p = last.effective?.preset ?? "custom";
+  status(`${r.backend} (${p}): median ${r.wall_ms_median.toFixed(1)} ms per image (min ${r.wall_ms_min.toFixed(1)}), ` +
     `${runs} runs after ${warmup} warm-up; load ${loadMs.toFixed(0)} ms, first call ${first.toFixed(0)} ms`);
   return r;
 }
 
 function ready() {
   const ok = modelBytes && imageData;
-  $("run").disabled = !ok; $("bench").disabled = !ok;
+  $("run").disabled = !ok; $("bench").disabled = !ok; $("profile").disabled = !ok;
 }
 
 $("model").onchange = async (e) => { modelBytes = new Uint8Array(await e.target.files[0].arrayBuffer()); detector?.free(); detector = null; ready(); };
 $("image").onchange = async (e) => { await loadImage(e.target.files[0]); ready(); };
 $("run").onclick = async () => {
   try {
-    const r = await detect($("backend").value, Number($("conf").value));
+    const r = await detect($("backend").value, Number($("conf").value), $("preset").value || undefined);
     draw(r.boxes);
     const t = r.timing;
-    status(`${r.boxes.length} boxes on ${r.backend}: total ${t.total_ms.toFixed(1)} ms ` +
+    const p = r.effective?.preset ?? "custom";
+    status(`${r.boxes.length} boxes on ${r.backend} (${p}): total ${t.total_ms.toFixed(1)} ms ` +
       `(pre ${t.preprocess_ms.toFixed(1)}, inference ${t.inference_ms.toFixed(1)}, post ${t.postprocess_ms.toFixed(1)})`);
   } catch (e) { status(String(e)); console.error(e); }
 };
 $("bench").onclick = async () => {
   try {
     status("Benchmarking…");
-    await bench($("backend").value, 20, 3, Number($("conf").value));
+    await bench($("backend").value, 20, 3, Number($("conf").value), $("preset").value || undefined);
+  } catch (e) { status(String(e)); console.error(e); }
+};
+$("profile").onclick = async () => {
+  try {
+    status("Profiling presets (fast / balanced / accurate)…");
+    const rep = await window.foloDemo.profile($("backend").value, {
+      conf: Number($("conf").value),
+      warmup: 2,
+      repeats: 5,
+    });
+    $("preset").value = rep.selected;
+    const rows = rep.presets
+      .map((p) => `${p.preset}: ${p.median_ms.toFixed(1)} ms (p90 ${p.p90_ms.toFixed(1)}, ${p.mean_detections.toFixed(1)} boxes)`)
+      .join("\n");
+    status(`Profile (${rep.backend}, ${rep.arch}) → recommended ${rep.recommended}: ${rep.reason}\n${rows}`);
   } catch (e) { status(String(e)); console.error(e); }
 };
 
 // For automated tests (crates/folo-wasm/demo/test.mjs): `?model=<url>&image=<url>` preloads both, and
-// `&imgsz=<n>` overrides the model's letterbox size.
+// `&imgsz=<n>&preset=<fast|balanced|accurate>` overrides the model's letterbox size or inference preset.
 window.foloDemo = {
   async setup(modelUrl, imageUrl) {
     modelBytes = new Uint8Array(await (await fetch(modelUrl)).arrayBuffer());
@@ -158,7 +187,15 @@ window.foloDemo = {
     detector?.free(); detector = null;
     ready();
   },
-  async detect(backend, conf = 0.25) { const r = await detect(backend, conf); draw(r.boxes); return { result: r, info: detector.info() }; },
+  async detect(backend, conf = 0.25, preset, iou) {
+    const r = await detect(backend, conf, preset, iou);
+    draw(r.boxes);
+    return { result: r, info: detector.info() };
+  },
+  async profile(backend, options = {}) {
+    const det = await ensureDetector(backend);
+    return det.profile(imageData, undefined, undefined, options);
+  },
   bench,
   hasWebGpu,
   /** Bad inputs must reject (not throw, not hang): returns `{ case: "rejected: <message>" | <problem> }`. */
@@ -185,6 +222,9 @@ window.foloDemo = {
       "detect huge": () => det.detect(new Uint8Array(0), 65536, 65536),
       "detect no size": () => det.detect(new Uint8Array(16)),
       "detect bad conf": () => det.detect(imageData, undefined, undefined, { conf: 2 }),
+      "detect bad preset": () => det.detect(imageData, undefined, undefined, { preset: "turbo" }),
+      "profile bad budgetMs": () => det.profile({ budgetMs: 0 }),
+      "profile dims without image": () => det.profile(null, 64, 48),
       "detect perClassConf undefined entry": () => det.detect(imageData, undefined, undefined, { perClassConf: { 0: undefined } }),
       "detect perClassConf function entry": () => det.detect(imageData, undefined, undefined, { perClassConf: { 0: () => 0.5 } }),
       "detect perClassConf symbol entry": () => det.detect(imageData, undefined, undefined, { perClassConf: { 0: Symbol("x") } }),
@@ -210,6 +250,7 @@ window.foloDemo = {
   },
 };
 
+if (params.get("preset")) $("preset").value = params.get("preset");
 await init();
 status(`folo-wasm ${version()} ready. WebGPU ${hasWebGpu() ? "available" : "not available"} in this browser.`);
 if (params.get("model") && params.get("image")) await window.foloDemo.setup(params.get("model"), params.get("image"));

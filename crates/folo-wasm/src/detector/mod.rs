@@ -3,101 +3,75 @@
 //! [`Detector::load`] parses a `.folo` file, builds the fused eval-mode model and places it on WebGPU or the CPU
 //! (`auto` tries WebGPU and checks it with one small forward pass, falling back to the CPU).
 //!
-//! - [`Detector::detect`] runs single-pass inference (`folo_vision::Predictor` pipeline):
-//!   - on WebGPU, RGBA pixels are stripped into a reusable RGB scratch buffer, uploaded, and decoded on the
-//!     device (`Tensor::detect_candidates_with_iou`) so only compact candidate records come back via an awaited
-//!     [`folo_gpu::download_async`] (~28 KiB per frame instead of ~2.8 MiB for the dense `[B, A, 4 + nc]` head),
-//!     falling back to dense readback only when a backend lacks the candidate kernel;
+//! - [`Detector::detect`] resolves `fast` / `balanced` / `accurate` inference presets (defaulting to
+//!   `balanced` unless explicit legacy post-processing overrides are passed) via
+//!   [`folo_vision::preset::resolve_inference`] and runs single-pass inference (`folo_vision::Predictor` pipeline):
+//!   - on WebGPU ([`gpu`]), RGBA pixels are stripped into a reusable RGB scratch buffer, uploaded, and decoded on
+//!     the device (`folo_gpu::detect_candidates_with_stats` / `Tensor::detect_candidates_with_iou`) so compact
+//!     candidate records (including inline DFL moments/entropy when SEBF, DFL-Loop, or DFL-Rank is active) return
+//!     via an awaited [`folo_gpu::download_async`], falling back to dense async readback (with device DFL stats)
+//!     when needed, followed by optional single-pass RGB edge refinement (`folo_vision::edges::refine_image_boxes`);
 //!   - on the CPU, RGBA pixels are letterboxed directly into planar `f32` using reusable scratch buffers (and
-//!     wasm SIMD128 when built with `+simd128`) without an intermediate RGB image copy, then run through
-//!     candidate-first / sparse decode.
+//!     wasm SIMD128 when built with `+simd128`) without an intermediate RGB image copy, run through
+//!     candidate-first / sparse decode, and optionally refined directly from the planar `f32` canvas via
+//!     `folo_vision::edges::refine_planar_f32_boxes`.
 //! - [`Detector::detect_tiled`] ([`tiled`]) runs SAHI overlapping tiled inference with optional full-image pass
 //!   and deterministic IoS/IoU merging (`folo_vision::tile`).
 //! - [`Detector::detect_tta`] ([`tta`]) runs multi-scale and/or horizontal-flip Test-Time Augmentation with
 //!   deterministic cross-view merging (`folo_vision::tta`).
+//! - [`Detector::profile`] ([`profile`]) benchmarks `fast`, `balanced`, and `accurate` presets directly on the
+//!   loaded WebGPU or CPU backend and recommends the best preset for a latency budget.
 
+mod gpu;
 mod options;
+mod profile;
 mod tiled;
 mod tta;
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, VecDeque};
-use std::future::Future;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use std::time::Instant;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use web_time::Instant;
 
-use folo_core::backend::DETECT_RECORD_WORDS;
-use folo_core::{DType, DetectDecode, Device, Tensor, no_grad};
+use folo_api::{EffectiveInference, InferencePreset};
+use folo_core::{Device, Tensor, no_grad};
 use folo_data::{Image, Letterbox, LetterboxOptions, PAD_VALUE};
 use folo_gpu::GpuContext;
 use folo_nn::io::{ModelFile, Purpose};
 use folo_vision::boxes::Xyxy;
+use folo_vision::edges::refine_planar_f32_boxes;
 use folo_vision::model::HeadMode;
 use folo_vision::model::quant;
-use folo_vision::model::v2::{HeadOutputV2, fuse_cls_iou_scores};
-use folo_vision::nms::{Candidate, Detection, NmsConfig, nms_candidates, postprocess, topk_candidates};
+use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
+use folo_vision::nms::{Detection, NmsConfig};
+use folo_vision::preset::{CheckpointProfile, ResolvedInference};
 use folo_vision::{
-    Detector as VisionDetector, DetectorOutput, HeadOutput, Precision as VisionPrecision, PredictConfig,
-    Predictor, Timing,
+    Detector as VisionDetector, Precision as VisionPrecision, PredictConfig, Predictor, Timing,
 };
 
 use crate::runtime::{available_threads, gpu_adapter_name};
 use crate::simd::{RgbaScratch, letterbox_rgba_planar_f32_with_scratch, rgba_to_rgb};
 
+use gpu::{BatchError, CachedAnchors};
 pub use options::{
     Backend, BackendChoice, DetectOptions, DetectResult, DetectorInfo, FrameFitMode, LoadOptions, Precision,
-    TileDetectOptions, TtaDetectOptions,
+    ProfileOptions, ProfileResult,
 };
-pub(crate) use options::{deserialize_fit_mode, nms_config, parse_class_id_key};
-pub use tiled::MAX_BROWSER_TILES;
+pub(crate) use options::{deserialize_fit_mode, nms_from_resolved, parse_class_id_key};
+pub use tiled::{MAX_BROWSER_TILES, TileDetectOptions};
+pub use tta::TtaDetectOptions;
 
 /// `u8` pixel → network input (`folo_vision::predict::INV_255`).
 const INV_255: f32 = 1.0 / 255.0;
-
-/// Records per image in the first async GPU candidate download (`folo_vision`'s `CANDIDATE_READBACK`).
-/// Counts plus up to this many candidates return in one readback; a second readback runs only on overflow.
-const CANDIDATE_READBACK: usize = 1024;
-
-/// Cached `[3, A]` GPU anchor tensor for one network input canvas `[H, W]`.
-struct CachedAnchors {
-    canvas: [usize; 2],
-    num_anchors: usize,
-    tensor: Tensor,
-}
-
-/// Typed GPU batch error preserving whether a failure is an OOM / device-buffer-limit error eligible for
-/// chunk-halving fallback.
-pub(crate) enum BatchError {
-    Oom(String),
-    Other(String),
-}
-
-impl BatchError {
-    fn into_string(self) -> String {
-        match self {
-            Self::Oom(s) | Self::Other(s) => s,
-        }
-    }
-
-    fn from_vision(e: folo_vision::Error) -> Self {
-        let is_oom = e.is_gpu_out_of_memory()
-            || matches!(&e, folo_vision::Error::Core(ce) | folo_vision::Error::Nn(folo_nn::Error::Core(ce)) if is_core_gpu_oom(ce));
-        if is_oom { Self::Oom(e.to_string()) } else { Self::Other(e.to_string()) }
-    }
-
-    fn from_core(e: folo_core::Error) -> Self {
-        if is_core_gpu_oom(&e) { Self::Oom(e.to_string()) } else { Self::Other(e.to_string()) }
-    }
-}
 
 /// A loaded model ready to detect. See the module docs.
 pub struct Detector {
     // Only `set_config` needs `&mut`; no borrow is held across an await, so concurrent `detect` calls are fine.
     predictor: RefCell<Predictor>,
     base_cfg: PredictConfig,
+    default_head: HeadMode,
     anchors: RefCell<Option<CachedAnchors>>,
     pub(crate) scratch: RefCell<RgbaScratch>,
     rgba_pool: RefCell<Vec<u8>>,
@@ -166,7 +140,7 @@ fn cpu_model(file: &ModelFile) -> Result<VisionDetector, String> {
     Ok(model)
 }
 
-fn validate_imgsz(imgsz: u32) -> Result<(), String> {
+pub(super) fn validate_imgsz(imgsz: u32) -> Result<(), String> {
     if imgsz == 0 || !imgsz.is_multiple_of(32) || imgsz > 8192 {
         return Err(format!("imgsz must be a multiple of 32 in 32..=8192, got {imgsz}"));
     }
@@ -290,9 +264,11 @@ impl Detector {
         fallback: Option<String>,
         precision_fallback: Option<String>,
     ) -> Self {
+        let default_head = predictor.detector().head_mode();
         Detector {
             predictor: RefCell::new(predictor),
             base_cfg,
+            default_head,
             anchors: RefCell::new(None),
             scratch: RefCell::new(RgbaScratch::default()),
             rgba_pool: RefCell::new(Vec::new()),
@@ -326,14 +302,22 @@ impl Detector {
             None,
             precision_fallback,
         );
-        // One pass on a small gray image, letterboxed to the configured size like any input, compiles the
+        // One fast pass on a small gray image, letterboxed to the configured size like any input, compiles the
         // kernels a real call needs (so the first `detect` is fast) and surfaces shader or device errors now,
         // so `auto` can still fall back to the CPU.
         let gray = vec![114u8; 64 * 64 * 4];
-        d.detect(&gray, 64, 64, DetectOptions::default())
+        d.detect(&gray, 64, 64, DetectOptions::default().with_preset(InferencePreset::Fast))
             .await
             .map_err(|e| format!("test pass failed: {e}"))?;
         Ok(d)
+    }
+
+    /// Static checkpoint capabilities of the loaded detector (preserving initial `default_head`).
+    pub(crate) fn checkpoint_profile(&self) -> CheckpointProfile {
+        let p = self.predictor.borrow();
+        let mut profile = p.detector().checkpoint_profile();
+        profile.default_head = self.default_head;
+        profile
     }
 
     /// Take a reusable RGBA byte buffer of length `len` (zero heap allocation once warmed up).
@@ -370,6 +354,9 @@ impl Detector {
             Precision::F32
         };
         let precision_fallback = self.precision_fallback.clone().or_else(|| p.fallback().map(str::to_string));
+        let mut profile = det.checkpoint_profile();
+        profile.default_head = self.default_head;
+        let tier = profile.tier_for(self.default_head);
         DetectorInfo {
             backend: self.backend,
             device: p.device().to_string(),
@@ -381,9 +368,10 @@ impl Detector {
             threads: available_threads(),
             family: if det.is_v2() { "folo2" } else { "folo" }.to_string(),
             arch: p.arch(),
-            head_mode: det.head_mode().as_str().to_string(),
+            head_mode: self.default_head.as_str().to_string(),
             has_o2o: det.has_o2o(),
             has_iou_head: p.model_v2().is_some_and(|m| m.config().iou_head),
+            checkpoint_profile: tier.as_str().to_string(),
             imgsz: self.base_cfg.imgsz,
             classes: p.classes().to_vec(),
             model_id: self.model_id.clone(),
@@ -401,48 +389,39 @@ impl Detector {
     ) -> Result<DetectResult, String> {
         let t0 = Instant::now();
         validate_rgba(rgba, width, height)?;
-        let (cfg, nms) = self.build_predict_and_nms(
-            opts.conf,
-            opts.iou,
-            opts.max_det,
-            opts.per_class_conf,
-            opts.conf_inclusive,
-            self.base_cfg.imgsz,
-        )?;
-        self.detect_single_with_cfg(rgba, width, height, &cfg, &nms, t0).await
+        let profile = self.checkpoint_profile();
+        let resolved = opts.resolve(&profile, self.base_cfg.imgsz)?;
+        let nms = nms_from_resolved(&resolved, opts.per_class_conf, opts.conf_inclusive)?;
+        self.detect_single_resolved(rgba, width, height, &resolved, &nms, t0).await
     }
 
-    /// Build and validate a per-call [`PredictConfig`] and [`NmsConfig`] (including `per_class_conf` and
-    /// `conf_inclusive`) from [`Detector::base_cfg`].
-    pub(crate) fn build_predict_and_nms(
+    /// Single-pass detection at a pre-resolved [`ResolvedInference`] and [`NmsConfig`].
+    pub(crate) async fn detect_single_resolved(
         &self,
-        conf: f32,
-        iou: f32,
-        max_det: usize,
-        per_class_conf: Option<BTreeMap<u32, f32>>,
-        conf_inclusive: bool,
-        imgsz: u32,
-    ) -> Result<(PredictConfig, NmsConfig), String> {
-        let cfg = self.predict_config(conf, iou, max_det, imgsz)?;
-        let nms = nms_config(&cfg, per_class_conf, conf_inclusive)?;
-        Ok((cfg, nms))
-    }
-
-    /// Build and validate a per-call [`PredictConfig`] from [`Detector::base_cfg`].
-    pub(crate) fn predict_config(
-        &self,
-        conf: f32,
-        iou: f32,
-        max_det: usize,
-        imgsz: u32,
-    ) -> Result<PredictConfig, String> {
-        validate_detect_params(conf, iou, max_det)?;
-        validate_imgsz(imgsz)?;
-        Ok(PredictConfig { conf, iou, max_det, imgsz, ..self.base_cfg.clone() })
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        resolved: &ResolvedInference,
+        nms: &NmsConfig,
+        t0: Instant,
+    ) -> Result<DetectResult, String> {
+        let cfg = resolved.predict_config();
+        self.detect_single_with_cfg(
+            rgba,
+            width,
+            height,
+            &cfg,
+            nms,
+            resolved.refine_edges,
+            resolved.to_api(),
+            t0,
+        )
+        .await
     }
 
     /// Single-pass detection at an explicit validated `cfg` (used by `detect`, single-tile `detect_tiled`, and
     /// single-view `detect_tta`).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn detect_single_with_cfg(
         &self,
         rgba: &[u8],
@@ -450,32 +429,46 @@ impl Detector {
         height: u32,
         cfg: &PredictConfig,
         nms: &NmsConfig,
+        refine_edges: bool,
+        effective: EffectiveInference,
         t0: Instant,
     ) -> Result<DetectResult, String> {
         let Some(ctx) = &self.gpu else {
-            let (detections, timing) =
-                self.detect_cpu_raw(rgba, width, height, cfg.imgsz, cfg.rect, nms, t0)?;
-            return Ok(self.build_result(width, height, detections, timing));
+            let head = cfg.head.unwrap_or(self.default_head);
+            let (detections, timing) = self.detect_cpu_raw(
+                rgba,
+                width,
+                height,
+                cfg.imgsz,
+                cfg.rect,
+                head,
+                cfg.iou_alpha,
+                refine_edges,
+                nms,
+                t0,
+            )?;
+            return Ok(self.build_result(width, height, detections, timing, effective));
         };
 
         let pooled = PooledRgb::new(self, rgba, width, height)?;
         let rgb_ms = ms(t0);
         let (mut dets, timing) = self
-            .detect_gpu_batch_once(ctx, std::slice::from_ref(pooled.image()), cfg, nms)
+            .detect_gpu_batch_once(ctx, std::slice::from_ref(pooled.image()), cfg, nms, refine_edges)
             .await
             .map_err(BatchError::into_string)?;
         let detections = dets.pop().expect("one image in, one out");
         let timing = Timing::new(rgb_ms + timing.preprocess_ms, timing.inference_ms, timing.postprocess_ms);
-        Ok(self.build_result(width, height, detections, timing))
+        Ok(self.build_result(width, height, detections, timing, effective))
     }
 
-    /// Wrap detections and timing into a [`DetectResult`] matching docs/API.md's `/api/predict`.
+    /// Wrap detections, timing, and effective settings into a [`DetectResult`] matching docs/API.md's `/api/predict`.
     pub(crate) fn build_result(
         &self,
         width: u32,
         height: u32,
         detections: Vec<Detection>,
         timing: Timing,
+        effective: EffectiveInference,
     ) -> DetectResult {
         let p = self.predictor.borrow();
         let pred = folo_vision::Prediction { width, height, detections, timing };
@@ -487,15 +480,16 @@ impl Detector {
                 timing: pred.timing.to_api(),
                 device: p.device().to_string(),
                 cold: false,
-                effective: None,
+                effective: Some(Box::new(effective)),
             },
             backend: self.backend,
         }
     }
 
     /// Direct CPU path: letterboxes RGBA straight into planar `f32` (reusing [`Detector::scratch`], zero
-    /// intermediate RGB allocation) and runs candidate-first / sparse CPU decode, matching
-    /// `folo_vision::Predictor::predict` bit for bit.
+    /// intermediate RGB allocation), runs candidate-first / sparse CPU decode, and optionally refines edges
+    /// directly from the planar `f32` canvas — matching `folo_vision::Predictor::predict[_refined_edges]` bit
+    /// for bit.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn detect_cpu_raw(
         &self,
@@ -504,6 +498,9 @@ impl Detector {
         height: u32,
         imgsz: u32,
         rect: bool,
+        head: HeadMode,
+        iou_alpha: f32,
+        refine_edges: bool,
         nms: &NmsConfig,
         t0: Instant,
     ) -> Result<(Vec<Detection>, Timing), String> {
@@ -529,6 +526,8 @@ impl Detector {
 
         let p = self.predictor.borrow();
         let det = p.detector();
+        let default_iou_alpha = (iou_alpha - DEFAULT_IOU_FUSION_ALPHA).abs() == 0.0;
+        let same_head = head == det.head_mode();
         macro_rules! run_cands {
             ($model:expr) => {{
                 let t1 = Instant::now();
@@ -538,11 +537,14 @@ impl Detector {
                 ($model.finish_candidates(&cands[0], nms), inf, ms(t2))
             }};
         }
-        let (raw_dets, inf, post) = if let Some(m) = det.as_v1()
+        let (mut raw_dets, inf, mut post) = if same_head
+            && let Some(m) = det.as_v1()
             && m.candidates_first_applies(Device::Cpu, nms)
         {
             run_cands!(m)
-        } else if let Some(m) = det.as_v2()
+        } else if same_head
+            && let Some(m) = det.as_v2()
+            && (!m.head.has_iou_head || (default_iou_alpha && nms.iou_rank_blend == 0.0))
             && m.candidates_first_applies(Device::Cpu, nms)
         {
             run_cands!(m)
@@ -550,17 +552,23 @@ impl Detector {
             let t1 = Instant::now();
             let out = {
                 let _g = no_grad();
-                det.forward(&input).map_err(err)?
+                det.forward_head(&input, head).map_err(err)?
             };
             let inf = ms(t1);
             let t2 = Instant::now();
-            let dets = out
-                .detections(nms, DetectorOutput::default_iou_alpha())
-                .map_err(err)?
-                .pop()
-                .expect("one image in, one out");
+            let dets = out.detections(nms, iou_alpha).map_err(err)?.pop().expect("one image in, one out");
             (dets, inf, ms(t2))
         };
+
+        if refine_edges {
+            let t_edge = Instant::now();
+            input
+                .with_f32_slice(|pixels| {
+                    refine_planar_f32_boxes(pixels, oh, ow, &lb, &mut raw_dets);
+                })
+                .map_err(err)?;
+            post += ms(t_edge);
+        }
 
         let t_unmap = Instant::now();
         let detections: Vec<Detection> = raw_dets
@@ -570,285 +578,9 @@ impl Detector {
                 Detection { bbox: Xyxy::new(x1, y1, x2, y2), ..d }
             })
             .collect();
-        let post = post + ms(t_unmap);
+        post += ms(t_unmap);
         Ok((detections, Timing::new(pre, inf, post)))
     }
-
-    /// Run a batch of RGB images on WebGPU with automatic half-split fallback on GPU OOM / buffer-limit errors,
-    /// preserving input order.
-    pub(crate) async fn detect_gpu_batch(
-        &self,
-        ctx: &GpuContext,
-        imgs: &[Image],
-        cfg: &PredictConfig,
-        nms: &NmsConfig,
-    ) -> Result<(Vec<Vec<Detection>>, Timing), String> {
-        run_chunks_with_oom_fallback(imgs, |chunk| self.detect_gpu_batch_once(ctx, chunk, cfg, nms)).await
-    }
-
-    /// Execute one WebGPU batch (`imgs.len() >= 1`) with device-side candidate extraction and compact async
-    /// readback (falling back to dense readback only when candidate extraction is unavailable).
-    async fn detect_gpu_batch_once(
-        &self,
-        ctx: &GpuContext,
-        imgs: &[Image],
-        cfg: &PredictConfig,
-        nms: &NmsConfig,
-    ) -> Result<(Vec<Vec<Detection>>, Timing), BatchError> {
-        let t0 = Instant::now();
-        let (batch, pre, t1, det_out, canvas) = {
-            let mut p = self.predictor.borrow_mut();
-            p.set_config(cfg.clone()).map_err(BatchError::from_vision)?;
-            let batch = p.prepare(imgs, cfg.rect).map_err(BatchError::from_vision)?;
-            let dims = batch.input.dims();
-            let canvas = [dims[2], dims[3]];
-            let pre = ms(t0);
-            let t1 = Instant::now();
-            let det_out = p.forward_detector(&batch).map_err(BatchError::from_vision)?;
-            (batch, pre, t1, det_out, canvas)
-        };
-
-        // Keep quality fusion, thresholding and DFL decoding on the same path as native prediction.
-        let gpu_cands = self.try_gpu_candidates(&det_out.head, det_out.iou_raw.as_ref(), canvas, nms)?;
-        let (dets, inf, t2) = match gpu_cands {
-            Some((cands_tensor, mode, b, a)) => {
-                let margin = det_out.head.anchors.dfl_margin;
-                drop(det_out);
-                let records = download_candidate_records_batch(ctx, &cands_tensor, b, a).await?;
-                let (inf, t2) = (ms(t1), Instant::now());
-                let raw_dets = records
-                    .into_iter()
-                    .map(|r| {
-                        let cands = candidates_of_records(&r, margin);
-                        match mode {
-                            HeadMode::O2m => nms_candidates(&cands, nms),
-                            HeadMode::O2o => topk_candidates(&cands, nms),
-                        }
-                    })
-                    .collect();
-                (self.predictor.borrow().finish_detections(&batch, raw_dets), inf, t2)
-            }
-            None => {
-                let (nc, b, a) = (det_out.head.num_classes, det_out.head.batch(), det_out.head.num_anchors());
-                let dec = det_out.head.decoded_on_device().map_err(|e| BatchError::from_vision(e.into()))?;
-                let iou_f32 = det_out
-                    .iou_raw
-                    .map(|iou| -> Result<Tensor, BatchError> {
-                        if iou.dims() != [b, 1, a] {
-                            return Err(BatchError::Other(format!(
-                                "iou_raw {:?} does not match [{b}, 1, {a}]",
-                                iou.dims()
-                            )));
-                        }
-                        let _g = no_grad();
-                        if iou.dtype() == DType::F32 {
-                            Ok(iou)
-                        } else {
-                            iou.to_dtype(DType::F32).map_err(BatchError::from_core)
-                        }
-                    })
-                    .transpose()?;
-                drop(det_out.head);
-                let (host, iou_host) = match iou_f32 {
-                    Some(iou) => {
-                        let mut both = folo_gpu::download_many_async(ctx, &[&dec, &iou])
-                            .await
-                            .map_err(BatchError::from_core)?;
-                        let iou_host = both.pop().expect("iou_raw download");
-                        (both.pop().expect("decoded head download"), Some(iou_host))
-                    }
-                    None => (folo_gpu::download_async(ctx, &dec).await.map_err(BatchError::from_core)?, None),
-                };
-                let (inf, t2) = (ms(t1), Instant::now());
-                let all = host.to_vec::<f32>().map_err(BatchError::from_core)?;
-                let mut decoded = HeadOutput::split_decoded(&all, a, nc);
-                if let Some(iou_host) = iou_host {
-                    let iou_vals = iou_host.to_vec::<f32>().map_err(BatchError::from_core)?;
-                    if iou_vals.len() != b * a {
-                        return Err(BatchError::Other(format!(
-                            "iou_raw: expected {} values, got {}",
-                            b * a,
-                            iou_vals.len()
-                        )));
-                    }
-                    let alpha = DetectorOutput::default_iou_alpha();
-                    for ((_, scores), iou_img) in decoded.iter_mut().zip(iou_vals.chunks_exact(a)) {
-                        fuse_cls_iou_scores(scores, iou_img, nc, alpha);
-                    }
-                }
-                let p = self.predictor.borrow();
-                let mode = p.detector().head_mode();
-                let raw_dets =
-                    decoded.into_iter().map(|(b, sc)| postprocess(&b, &sc, nc, nms, mode)).collect();
-                (p.finish_detections(&batch, raw_dets), inf, t2)
-            }
-        };
-
-        Ok((dets, Timing::new(pre, inf, ms(t2))))
-    }
-
-    fn try_gpu_candidates(
-        &self,
-        out: &HeadOutput,
-        iou_raw: Option<&Tensor>,
-        canvas: [usize; 2],
-        nms: &NmsConfig,
-    ) -> Result<Option<(Tensor, HeadMode, usize, usize)>, BatchError> {
-        let _g = no_grad();
-        let (b, a, nc, rm) = (out.batch(), out.num_anchors(), out.num_classes, out.reg_max);
-        let alpha = DetectorOutput::default_iou_alpha();
-        if nms.multi_label
-            || (iou_raw.is_some() && !HeadOutputV2::gpu_iou_candidates_apply(out.mode, nms, alpha))
-            || b == 0
-            || a == 0
-            || nc == 0
-            || out.box_raw.dims() != [b, 4 * rm, a]
-            || out.cls_raw.dims() != [b, nc, a]
-        {
-            return Ok(None);
-        }
-        let anchors = self.gpu_anchors(out, canvas, out.box_raw.device())?;
-        let params = DetectDecode { reg_max: rm, num_classes: nc, conf: nms.candidate_conf_for(out.mode) };
-        let cands =
-            Tensor::detect_candidates_with_iou(&out.box_raw, &out.cls_raw, iou_raw, &anchors, &params, alpha)
-                .map_err(BatchError::from_core)?;
-        Ok(cands.map(|c| (c, out.mode, b, a)))
-    }
-
-    fn gpu_anchors(&self, out: &HeadOutput, canvas: [usize; 2], dev: Device) -> Result<Tensor, BatchError> {
-        let a = out.num_anchors();
-        if let Some(c) = self.anchors.borrow().as_ref()
-            && c.canvas == canvas
-            && c.num_anchors == a
-            && c.tensor.device() == dev
-        {
-            return Ok(c.tensor.clone());
-        }
-        let mut v = Vec::with_capacity(3 * a);
-        v.extend(out.anchors.points.iter().map(|p| p[0]));
-        v.extend(out.anchors.points.iter().map(|p| p[1]));
-        v.extend_from_slice(&out.anchors.strides);
-        let tensor =
-            Tensor::from_vec(v, [3, a]).and_then(|t| t.to_device(dev)).map_err(BatchError::from_core)?;
-        *self.anchors.borrow_mut() = Some(CachedAnchors { canvas, num_anchors: a, tensor: tensor.clone() });
-        Ok(tensor)
-    }
-}
-
-/// Iterative chunk-halving driver for GPU batch execution: splits a failing chunk in half on [`BatchError::Oom`]
-/// while preserving exact input order and failing immediately on non-OOM or single-element errors.
-async fn run_chunks_with_oom_fallback<'a, T, R, F, Fut>(
-    items: &'a [T],
-    mut run_chunk: F,
-) -> Result<(Vec<R>, Timing), String>
-where
-    F: FnMut(&'a [T]) -> Fut,
-    Fut: Future<Output = Result<(Vec<R>, Timing), BatchError>>,
-{
-    let mut pending: VecDeque<&'a [T]> = VecDeque::from([items]);
-    let mut all = Vec::with_capacity(items.len());
-    let mut timing = TimingAcc::default();
-    while let Some(chunk) = pending.pop_front() {
-        match run_chunk(chunk).await {
-            Ok((out, t)) => {
-                all.extend(out);
-                timing.add(t);
-            }
-            Err(BatchError::Oom(_)) if chunk.len() > 1 => {
-                let mid = chunk.len() / 2;
-                pending.push_front(&chunk[mid..]);
-                pending.push_front(&chunk[..mid]);
-            }
-            Err(e) => return Err(e.into_string()),
-        }
-    }
-    Ok((all, timing.finish()))
-}
-
-fn is_core_gpu_oom(e: &folo_core::Error) -> bool {
-    let folo_core::Error::Backend { backend: "wgpu", msg } = e else { return false };
-    const PATTERNS: [&str; 4] = [
-        "exceeds max_storage_buffer_binding_size",
-        "exceeds max_buffer_size",
-        "exceeds estimated remaining VRAM",
-        "bytes exceeds the device limit",
-    ];
-    PATTERNS.iter().any(|p| msg.contains(p)) || {
-        let lower = msg.to_ascii_lowercase();
-        lower.contains("out of memory") || lower.contains("outofmemory")
-    }
-}
-
-/// Downloads the compacted `[B, 1 + 7 * A]` candidate buffer asynchronously: one readback of the counts plus up
-/// to `CANDIDATE_READBACK` records per image, and a second readback only for any image that overflows that cap.
-async fn download_candidate_records_batch(
-    ctx: &GpuContext,
-    cands: &Tensor,
-    b: usize,
-    a: usize,
-) -> Result<Vec<Vec<u32>>, BatchError> {
-    const W: usize = DETECT_RECORD_WORDS;
-    let cap = CANDIDATE_READBACK.min(a);
-    let stride = 1 + W * cap;
-    let head_view = cands.narrow(1, 0, stride).map_err(BatchError::from_core)?;
-    let head = folo_gpu::download_async(ctx, &head_view)
-        .await
-        .and_then(|t| t.to_vec::<u32>())
-        .map_err(BatchError::from_core)?;
-    if head.len() != b * stride {
-        return Err(BatchError::Other(format!(
-            "detect_candidates: expected {} header words, got {}",
-            b * stride,
-            head.len()
-        )));
-    }
-    let mut records: Vec<Option<Vec<u32>>> = Vec::with_capacity(b);
-    let (mut overflow_indices, mut overflow_views) = (Vec::new(), Vec::new());
-    for (i, row) in head.chunks_exact(stride).enumerate() {
-        let n = row[0] as usize;
-        if n > a {
-            return Err(BatchError::Other(format!("detect_candidates: {n} candidates for {a} anchors")));
-        }
-        if n <= cap {
-            records.push(Some(row[1..1 + W * n].to_vec()));
-        } else {
-            let full_view =
-                cands.narrow(0, i, 1).and_then(|t| t.narrow(1, 1, W * n)).map_err(BatchError::from_core)?;
-            overflow_indices.push(i);
-            overflow_views.push(full_view);
-            records.push(None);
-        }
-    }
-    if !overflow_views.is_empty() {
-        let refs: Vec<&Tensor> = overflow_views.iter().collect();
-        let downloaded = folo_gpu::download_many_async(ctx, &refs).await.map_err(BatchError::from_core)?;
-        for (i, t) in overflow_indices.into_iter().zip(downloaded) {
-            records[i] = Some(t.to_vec::<u32>().map_err(BatchError::from_core)?);
-        }
-    }
-    Ok(records.into_iter().map(|r| r.expect("populated record row")).collect())
-}
-
-fn candidates_of_records(r: &[u32], margin: u32) -> Vec<Candidate> {
-    let mut c: Vec<Candidate> = r
-        .as_chunks::<DETECT_RECORD_WORDS>()
-        .0
-        .iter()
-        .map(|w| Candidate {
-            anchor: w[0],
-            class: w[1],
-            score: f32::from_bits(w[2]),
-            bbox: Xyxy::new(
-                f32::from_bits(w[3]),
-                f32::from_bits(w[4]),
-                f32::from_bits(w[5]),
-                f32::from_bits(w[6]),
-            )
-            .remove_dfl_margin(margin),
-        })
-        .collect();
-    c.sort_unstable_by_key(|c| c.anchor);
-    c
 }
 
 /// Validates RGBA image dimensions and byte length, returning the pixel count `width * height`.
@@ -884,7 +616,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn validators_and_oom_classifier_cover_edge_cases() {
+    fn validators_cover_edge_cases() {
         for ok in [32, 640, 8192] {
             assert!(validate_imgsz(ok).is_ok());
         }
@@ -895,56 +627,5 @@ mod tests {
         for (c, i, m) in [(f32::NAN, 0.5, 10), (0.5, f32::INFINITY, 10), (0.5, 0.5, 0)] {
             assert!(validate_detect_params(c, i, m).is_err());
         }
-        for msg in [
-            "storage buffer of 200 bytes exceeds max_storage_buffer_binding_size (128 bytes)",
-            "buffer of 200 bytes exceeds max_buffer_size (128 bytes)",
-            "storage buffer of 200 bytes exceeds estimated remaining VRAM (128 bytes)",
-            "buffer of 200 bytes exceeds the device limit (128 bytes)",
-            "wgpu Out of Memory",
-        ] {
-            let core_err = folo_core::Error::Backend { backend: "wgpu", msg: msg.into() };
-            assert!(
-                is_core_gpu_oom(&core_err) && matches!(BatchError::from_core(core_err), BatchError::Oom(_))
-            );
-        }
-        let non_oom = folo_core::Error::Backend { backend: "wgpu", msg: "invalid tensor shape".into() };
-        assert!(!is_core_gpu_oom(&non_oom) && matches!(BatchError::from_core(non_oom), BatchError::Other(_)));
-    }
-
-    #[test]
-    fn oom_fallback_splits_storage_limit_batches_in_order() {
-        let items = [10u32, 20, 30, 40, 50, 60];
-        let mut seen = Vec::new();
-        let (out, timing) = pollster::block_on(run_chunks_with_oom_fallback(&items, |chunk| {
-            seen.push(chunk.len());
-            let v = chunk.to_vec();
-            async move {
-                if v.len() > 2 {
-                    return Err(BatchError::from_core(folo_core::Error::Backend {
-                        backend: "wgpu",
-                        msg: "exceeds max_storage_buffer_binding_size".into(),
-                    }));
-                }
-                Ok((v, Timing::new(1.0, 2.0, 0.5)))
-            }
-        }))
-        .unwrap();
-        assert_eq!((out, seen), (items.to_vec(), vec![6, 3, 1, 2, 3, 1, 2]));
-        assert!(timing.total_ms > 0.0);
-
-        let mut calls = 0usize;
-        let err = pollster::block_on(run_chunks_with_oom_fallback(&items, |_| {
-            calls += 1;
-            async { Err::<(Vec<u32>, Timing), _>(BatchError::Other("shader validation failed".into())) }
-        }))
-        .unwrap_err();
-        assert_eq!(calls, 1);
-        assert!(err.contains("shader validation failed"));
-
-        let err = pollster::block_on(run_chunks_with_oom_fallback(&items[..1], |_| async {
-            Err::<(Vec<u32>, Timing), _>(BatchError::Oom("exceeds max_buffer_size".into()))
-        }))
-        .unwrap_err();
-        assert!(err.contains("max_buffer_size"));
     }
 }

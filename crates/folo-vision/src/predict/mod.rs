@@ -808,6 +808,11 @@ impl PreparedBatch {
         self.sizes.is_empty()
     }
 
+    /// Per-image letterbox geometry matching `input` (used by browser WebGPU edge refinement).
+    pub fn letterboxes(&self) -> &[Letterbox] {
+        &self.letterboxes
+    }
+
     /// One [`Prediction`] per image from detections and a per-image timing.
     pub fn predictions(&self, dets: Vec<Vec<Detection>>, timing: Timing) -> Vec<Prediction> {
         self.sizes

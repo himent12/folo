@@ -250,7 +250,7 @@ fn gen_bwd_dq_coop(spec: &Spec) -> String {
          \x20   if (gr < n_q) {{ qv = Q[q_base + gr * {hd}u + d]; dov = DO[{do_off}{hd}u + d]; }}\n\
          \x20   Qs[r * {stride_d}u + d] = qv; dOs[r * {stride_d}u + d] = dov;\n\
          \x20 }}\n  workgroupBarrier();\n\
-         \x20 var l_i = bitcast<f32>(0xff800000u); var d_i = 0.0;\n\
+         \x20 var l_i = -1e38; var d_i = 0.0;\n\
          \x20 if (q_row < n_q) {{ l_i = LSE[bh * n_q + q_row]; d_i = D[bh * n_q + q_row]; }}",
         br * hd
     );
@@ -420,7 +420,7 @@ fn gen_bwd_dkv_coop(spec: &Spec) -> String {
          \x20   }}\n\
          \x20   if (tid < {INNER_BLK}u) {{\n\
          \x20     let gq = q0 + tid;\n\
-         \x20     var lv = bitcast<f32>(0xff800000u); var dv_s = 0.0;\n\
+         \x20     var lv = -1e38; var dv_s = 0.0;\n\
          \x20     if (gq < n_q) {{ lv = LSE[bh * n_q + gq]; dv_s = D[bh * n_q + gq]; }}\n\
          \x20     Ls[tid] = lv; Ds[tid] = dv_s;\n\
          \x20   }}\n    workgroupBarrier();",

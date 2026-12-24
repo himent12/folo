@@ -5,7 +5,8 @@
 //   sh scripts/build-wasm.sh
 //   node crates/folo-wasm/demo/test.mjs --model shapes-n.folo --image img.jpg [--expect native.json] [--runs 20]
 //
-// Options: --conf 0.25   --imgsz <n>   --backends webgpu,cpu,auto   --chrome <chrome executable>
+// Options: --conf 0.25   --preset fast|balanced|accurate   --iou <n>   --imgsz <n>
+//          --backends webgpu,cpu,auto   --chrome <chrome executable>
 //          --chrome-args="<extra Chrome flags>"   --headed   --screenshots <dir>
 // playwright-core comes from web/node_modules (`npm ci` in web/) or anywhere Node resolves it.
 import { createServer } from "node:http";
@@ -31,6 +32,8 @@ if (!args.model || !args.image) {
 }
 const runs = Number(args.runs ?? 20);
 const conf = Number(args.conf ?? 0.25);
+const preset = args.preset ?? null;
+const iouOpt = args.iou !== undefined ? Number(args.iou) : null;
 const backends = (args.backends ?? "webgpu,cpu").split(",");
 
 let playwright;
@@ -108,6 +111,10 @@ if (args.expect) {
   const lines = readFileSync(args.expect, "utf8").split(/\r?\n/).filter((l) => l.trim().startsWith("{"));
   const rec = lines.map((l) => JSON.parse(l)).find((r) => Array.isArray(r.boxes));
   expected = rec?.boxes ?? null;
+  if (!expected) {
+    console.error(`--expect ${args.expect}: no JSON record with a 'boxes' array found`);
+    process.exit(2);
+  }
 }
 
 const summary = { chrome: chrome ?? "playwright default", results: [] };
@@ -118,11 +125,15 @@ for (const backend of backends) {
   page.on("console", (m) => logs.push(`${m.type()}: ${m.text()}`));
   page.on("pageerror", (e) => logs.push(`pageerror: ${e.message}`));
   const imgsz = args.imgsz ? `&imgsz=${args.imgsz}` : "";
-  await page.goto(`${base}/crates/folo-wasm/demo/?model=/__model&image=/__image${imgsz}`);
+  const presetQ = preset ? `&preset=${encodeURIComponent(preset)}` : "";
+  await page.goto(`${base}/crates/folo-wasm/demo/?model=/__model&image=/__image${imgsz}${presetQ}`);
   await page.waitForFunction(() => window.foloDemoReady === true, null, { timeout: 120_000 });
   let r;
   try {
-    r = await page.evaluate(([b, n, c]) => window.foloDemo.bench(b, n, 3, c), [backend, runs, conf]);
+    r = await page.evaluate(
+      ([b, n, c, p, io]) => window.foloDemo.bench(b, n, 3, c, p ?? undefined, io ?? undefined),
+      [backend, runs, conf, preset, iouOpt],
+    );
   } catch (e) {
     console.error(`[${backend}] failed: ${e.message}\n${logs.join("\n")}`);
     failed = true;
@@ -137,6 +148,7 @@ for (const backend of backends) {
     simd128: r.info.simd128,
     imgsz: r.info.imgsz,
     image: r.last.image,
+    effective: r.last.effective,
     boxes: r.last.boxes.length,
     load_ms: +r.load_ms.toFixed(1),
     first_call_ms: +r.first_ms.toFixed(1),

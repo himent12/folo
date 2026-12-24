@@ -10,7 +10,16 @@ import init, {
   type FoloBackend,
   type FoloDetectResult,
   type FoloDetectorInfo,
+  type FoloEffectiveInference,
   type FoloFrameFitMode,
+  type FoloInferencePreset,
+  type FoloInferenceProfileReport,
+  type FoloInferenceTask,
+  type FoloNmsKind,
+  type FoloOmniDetectOptions,
+  type FoloPresetProfileEntry,
+  type FoloProfileOptions,
+  type FoloScoreRule,
   type FoloOmniAnticipateOptions,
   type FoloOmniAnticipateResult,
   type FoloOmniAnticipatedStep,
@@ -50,15 +59,46 @@ export async function check(bytes: Uint8Array, buffer: ArrayBuffer, img: ImageDa
   const a: FoloDetector = await FoloDetector.load(bytes);
   const b = await FoloDetector.load(buffer, { backend: "cpu", modelId: "m_1", imgsz: 320, precision: "f16" });
   const c = await FoloDetector.load(bytes, { backend: "cpu", precision: "int8" });
+  const preset: FoloInferencePreset = "balanced";
+  const scoreRule: FoloScoreRule = "dfl-rank";
+  const nmsKind: FoloNmsKind = { kind: "soft_gaussian", sigma: 0.4 };
   const r1: FoloDetectResult = await a.detect(img);
   const r2 = await b.detect(rgba, 64, 48, {
+    preset,
     conf: 0.5,
     iou: 0.6,
     maxDet: 10,
+    rect: true,
+    fusion: "sebf",
+    fusionIou: 0.75,
+    score: scoreRule,
+    nmsKind,
+    iouAlpha: 0.0,
+    iouRankBlend: 0.5,
+    refineEdges: false,
     perClassConf: { 0: 0.35, 2: 0.6 },
     confInclusive: true,
   });
-  const r3 = await c.detect(img, undefined, undefined, { conf: 0.3, perClassConf: { 1: 0.4 } });
+  const r3 = await c.detect(img, undefined, undefined, { preset: "accurate", conf: 0.3, perClassConf: { 1: 0.4 } });
+  const eff: FoloEffectiveInference | undefined = r1.effective;
+  const nmsSigma: number | undefined = eff?.nms_sigma;
+  const profTask: FoloInferenceTask = "predict";
+  const profOpts: FoloProfileOptions = { budgetMs: 33.3, overridePreset: "fast", task: profTask, warmup: 1, repeats: 2 };
+  const prof1: FoloInferenceProfileReport = await a.profile(profOpts);
+  const prof2: FoloInferenceProfileReport = await a.profile(img, undefined, undefined, { budgetMs: 50 });
+  const prof3: FoloInferenceProfileReport = await b.profile(rgba, 64, 48, { repeats: 1 });
+  const prof4: FoloInferenceProfileReport = await a.profile(null, undefined, undefined, { repeats: 1 });
+  // Negative type checks: profile() rejects numeric dimensions without an image and raw buffers without dimensions.
+  // @ts-expect-error width/height require an image argument
+  const _badProfileNull = a.profile(null, 64, 48);
+  // @ts-expect-error width/height require an image argument
+  const _badProfileUndef = a.profile(undefined, 64, 48);
+  // @ts-expect-error raw RGBA buffer requires explicit width and height
+  const _badProfileRawNoDims = a.profile(new Uint8Array(4));
+  // @ts-expect-error raw RGBA buffer requires both width and height
+  const _badProfileRawOneDim = a.profile(new Uint8Array(4), 1);
+  void [_badProfileNull, _badProfileUndef, _badProfileRawNoDims, _badProfileRawOneDim, prof4];
+  const profEntry: FoloPresetProfileEntry | undefined = prof1.presets[0];
   const tileOpts: FoloTileDetectOptions = {
     tileSize: 320,
     overlap: 0.2,
@@ -103,6 +143,7 @@ export async function check(bytes: Uint8Array, buffer: ArrayBuffer, img: ImageDa
   const headMode: "o2m" | "o2o" = info.headMode;
   const hasO2o: boolean = info.hasO2o;
   const hasIouHead: boolean = info.hasIouHead;
+  const checkpointProfile: string = info.checkpointProfile;
 
   const trackOpts: FoloTrackOptions = {
     highThresh: 0.5,
@@ -200,7 +241,8 @@ export async function check(bytes: Uint8Array, buffer: ArrayBuffer, img: ImageDa
   const omniInfo: FoloOmniInfo = omni.info();
   const omniSupportsPlanning: boolean = omniInfo.supportsPlanning;
   const fitMode: FoloFrameFitMode = "letterbox";
-  const omniDet: FoloOmniDetectResult = await omni.detect(img, undefined, undefined, { conf: 0.25, fitMode });
+  const omniDetOpts: FoloOmniDetectOptions = { conf: 0.25, fitMode };
+  const omniDet: FoloOmniDetectResult = await omni.detect(img, undefined, undefined, omniDetOpts);
   const omniInit: FoloOmniResetResult = omni.resetEnv("arena", 42);
   const omniResetImg: FoloOmniResetResult = omni.resetRgba(rgba, 64, 48, 7);
   const omniStepOpts: FoloOmniStepOptions = { solver: "euler", denoiseSteps: 1, conf: 0.25, decodeAnticipated: true };
@@ -265,7 +307,9 @@ export async function check(bytes: Uint8Array, buffer: ArrayBuffer, img: ImageDa
   return r1.boxes.length + r2.timing.total_ms + r3.image.width + r4.boxes.length + r5.boxes.length
     + r6.boxes.length + r7.boxes.length + info.classes.length + backend.length
     + precision.length + (why ?? "").length + family.length + headMode.length
-    + (hasO2o ? 1 : 0) + (hasIouHead ? 1 : 0) + firstTrackId + cfg.trackBuffer + tinfo.frameId
+    + (hasO2o ? 1 : 0) + (hasIouHead ? 1 : 0) + checkpointProfile.length + (eff?.imgsz ?? 0) + (nmsSigma ?? 0)
+    + prof1.presets.length + prof2.recommended.length + prof3.selected.length + (profEntry?.median_ms ?? 0)
+    + firstTrackId + cfg.trackBuffer + tinfo.frameId
     + worldBackend.length + worldInfo.params + (isLatent ? 1 : 0) + memCh + envInit.length
     + ws1.rgba.length + ws2.step + (ws3.realRgba?.length ?? 0) + planRes.branchesEvaluated
     + (typeof planAct === "number" ? planAct : planAct.length) + planStep.plan.planningMs
