@@ -972,6 +972,7 @@ fn fdr_cls_ctx_o2o_undetached_grad_routing_eval_parity_and_single_bn_update() {
     let tr_cross_o2o_box = &tr_cross.o2o.as_ref().unwrap().0;
     mf.eval();
     mf.set_head_mode(HeadMode::O2o).unwrap();
+    let ev_cross_grad = mf.forward_with_cross_features(&x).unwrap().0;
     let (ev, ev_cross) = {
         let _g = no_grad();
         (mf.forward_head(&x, HeadMode::O2o).unwrap(), mf.forward_with_cross_features(&x).unwrap().0)
@@ -981,10 +982,12 @@ fn fdr_cls_ctx_o2o_undetached_grad_routing_eval_parity_and_single_bn_update() {
     };
     assert!(max_diff(tr_o2o_box, &ev.box_raw) < 1e-5, "train o2o box != eval O2o box");
     assert!(max_diff(tr_cross_o2o_box, &ev.box_raw) < 1e-5, "train cross o2o box != eval O2o box");
-    assert!(max_diff(&ev_cross.box_raw, &ev.box_raw) < 1e-5, "eval cross O2o box != eval O2o box");
-    assert!(
-        max_diff(ev_cross.iou_raw.as_ref().unwrap(), ev.iou_raw.as_ref().unwrap()) < 1e-5,
-        "eval cross O2o iou != eval O2o iou"
-    );
+    for (tag, cand) in [("no_grad", &ev_cross), ("grad", &ev_cross_grad)] {
+        assert!(max_diff(&cand.box_raw, &ev.box_raw) < 1e-5, "eval cross ({tag}) O2o box != eval O2o box");
+        assert!(
+            max_diff(cand.iou_raw.as_ref().unwrap(), ev.iou_raw.as_ref().unwrap()) < 1e-5,
+            "eval cross ({tag}) O2o iou != eval O2o iou"
+        );
+    }
     assert!(max_diff(tr_o2o_box, &tr.box_raw) > 1e-4, "o2o box must differ from o2m box with fdr_cls_ctx");
 }

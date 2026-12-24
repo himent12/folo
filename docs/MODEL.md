@@ -2154,7 +2154,8 @@ Decoupled three-level head on `[P3_head, P4_head, out5]` (`[c16, c19, c22]`, str
   training mode when both `o2o_detach = true` (default) and autograd is enabled (`is_grad_enabled()`), feature inputs
   are detached before `o2o` and the shared `box_branch` replays `forward_box_only` (skipping `iou_out`) while
   snapshotting and restoring training-mode BN running stats so BN updates only once per batch; when `o2o_detach = false`,
-  under `no_grad()`, or in eval mode, `box_branch` is not run twice.
+  under `no_grad()`, or in eval mode, `box_branch` is not run twice (except when `fdr_cls_ctx = true`, where `o2o`
+  runs `box_branch` + FDR with its own `o2o` class features while still updating BN running stats only once).
 - **Opt-in `LoopedFdrHead` (`head.fdr.*`, when `fdr_loops >= 1`, `model/v2/fdr/`):** inspired by D-FINE FDR and
   weight-shared looped depth, iteratively refines the step-0 coarse box logits `L^(0)`, class logits `C^(0)`, and
   optional IoU logits across `fdr_loops` residual loops in one single backbone pass. At each step `k = 1..=fdr_loops`,

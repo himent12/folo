@@ -467,7 +467,9 @@ impl FoloV2Model {
                 let o2o = self.head.forward_o2o(feats, Some(&b_raw))?.map(|(b, c, _)| (b, c));
                 (HeadMode::O2m, b_raw, c_raw, i_raw, o2o)
             } else if self.head_mode == HeadMode::O2o {
-                if let Some((ob, oc, oi)) = self.head.forward_o2o(feats, Some(&b_raw))? {
+                let shared =
+                    (!self.head.fdr.as_ref().is_some_and(|f| f.cls_proj.is_some())).then_some(&b_raw);
+                if let Some((ob, oc, oi)) = self.head.forward_o2o(feats, shared)? {
                     (HeadMode::O2o, ob, oc, oi.or(i_raw), None)
                 } else {
                     (HeadMode::O2m, b_raw, c_raw, i_raw, None)
