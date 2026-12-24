@@ -104,8 +104,9 @@ flowchart LR
 - **WebGPU-portable fused WGSL inference (`adagn_act` & `qk_rmsnorm_rope2d`):** during GPU inference (`!is_grad_enabled()`,
   non-differentiable tensors), `FoloOmniModel` dispatches single-kernel `folo_gpu::group_norm_film_act` (`adagn_act`, 6
   storage buffers, zero stats-buffer allocation, zero-copy strided `[B, 2*C]` FiLM views) across GroupNorm + FiLM +
-  SiLU/GELU blocks (register-cached `units <= 1024` on native GPUs, keeping wide-SM 2-pass spatial split above `1024`,
-  and all spatial sizes on constrained 6/7-buffer WebGPU adapters) and `folo_gpu::qk_rmsnorm_rope2d` (7 storage buffers,
+  SiLU/GELU blocks (register-cached `units <= 1024` on subgroup-capable native GPUs, keeping wide-SM 2-pass spatial split
+  above `1024` when the adapter exposes subgroups and enough storage slots, and all spatial sizes on non-subgroup or
+  constrained 6/7-buffer WebGPU adapters) and `folo_gpu::qk_rmsnorm_rope2d` (7 storage buffers,
   zero `rstd` allocation) on Q/K in `DiffBottleneckAttnBlock` on all GPUs and in standard `MultiHeadAttention` on
   7–9-buffer WebGPU adapters. Composes bit-identically with `ForwardPlans` replay and two-lane `OdePairMode::Antithetic`;
   set `FOLO_NO_FUSED_OMNI_OPS=1` (or `set_fused_omni_ops_enabled(false)`) for paired A/B testing on the same binary.

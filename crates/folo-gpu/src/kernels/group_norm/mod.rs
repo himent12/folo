@@ -884,4 +884,52 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn gn_fwd_scale_helpers_are_branchless_single_return_for_dx12_fxc() {
+        for def in [&GN_FWD, &GN_FILM_FWD] {
+            let has_film = def.name == "gn_film_fwd";
+            for &cache in &[true, false] {
+                for &vec4 in &[true, false] {
+                    for &sg in &[false, true] {
+                        let mut spec = Spec::new()
+                            .u32("ACT", 2)
+                            .bool("HAS_W", true)
+                            .bool("HAS_B", true)
+                            .bool("VEC4", vec4)
+                            .bool("HW_VEC4", vec4)
+                            .bool("CACHE", cache)
+                            .subgroups(sg);
+                        if has_film {
+                            spec = spec.bool("HAS_FS", true).bool("HAS_FB", true);
+                        }
+                        let wgsl = crate::pipeline::render(def, &spec);
+                        assert!(
+                            wgsl.contains("workgroupUniformLoad"),
+                            "{} must keep workgroupUniformLoad for uniform reductions",
+                            def.name
+                        );
+                        for fn_hdr in ["fn gn_need_scale(", "fn gn_scale_params("] {
+                            let start = wgsl.find(fn_hdr).unwrap_or_else(|| {
+                                panic!("{} missing {fn_hdr} ({})", def.name, spec.describe())
+                            });
+                            let body_end = wgsl[start..].find("\n}\n").unwrap();
+                            let body = &wgsl[start..start + body_end];
+                            assert_eq!(
+                                body.matches("return ").count(),
+                                1,
+                                "{} {fn_hdr} must stay single-return to avoid DX12 FXC X4000/X3663",
+                                def.name
+                            );
+                            assert!(
+                                !body.contains("if ("),
+                                "{} {fn_hdr} must stay branchless to avoid DX12 FXC X4000/X3663",
+                                def.name
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

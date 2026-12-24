@@ -53,14 +53,32 @@ pub fn set_fused_omni_ops_enabled(on: bool) -> bool {
 
 /// Maximum per-group units (`(C / G) * H * W / 4` when `VEC4`, else `(C / G) * H * W`) for which
 /// single-workgroup-per-group `adagn_act` is preferred over the native 2-pass spatial-split
-/// GroupNorm when `ng = B * G < 256` and the adapter has `>= 8` (FiLM) / `>= 6` (plain) storage
-/// buffers.
+/// GroupNorm when `ng = B * G < 256` on subgroup-capable adapters with `>= 8` (FiLM) / `>= 6`
+/// (plain) storage buffers.
 ///
 /// Matches `ADAGN_CACHE_MAX = GN_CACHE_MAX = 1024`: below this threshold `adagn_act` runs in a
 /// single register-cached pass with zero stats-buffer allocation; above it (with small `ng`),
-/// native 2-pass spatial-split saturates wide GPU SMs. On constrained 6/7-buffer WebGPU adapters
-/// (where 8-buffer split FiLM cannot run), `adagn_act` is always selected regardless of size.
+/// native 2-pass spatial-split saturates wide GPU SMs. On non-subgroup adapters (e.g. DX12 WARP /
+/// WebGPU), `adagn_act` is always selected regardless of size (matching
+/// `folo_world::model::fused_ops::try_gpu_adagn_act` on `!caps.subgroups` adapters), as well as on
+/// constrained 6/7-buffer adapters where 8-buffer split FiLM cannot run.
 const ADAGN_SINGLE_WG_MAX_UNITS_SMALL_NG: usize = 1024;
+
+/// Returns `true` when `try_fused_group_norm_film_act` should defer a large low-occupancy group
+/// to the backend's 2-pass spatial-split GroupNorm instead of single-workgroup `adagn_act`.
+const fn should_defer_to_backend_split(
+    subgroups: bool,
+    max_storage_buffers: u32,
+    has_film: bool,
+    ng: usize,
+    units: usize,
+) -> bool {
+    let need_backend_slots = if has_film { 8 } else { 6 };
+    subgroups
+        && max_storage_buffers >= need_backend_slots
+        && ng < 256
+        && units > ADAGN_SINGLE_WG_MAX_UNITS_SMALL_NG
+}
 
 fn opt_param_dtype_ok(p: &Tensor, x_dt: DType, f16_ok: bool) -> bool {
     match p.dtype() {
@@ -109,6 +127,17 @@ fn try_fused_group_norm_film_act(
     film_shift: Option<&Tensor>,
     act: NormAct,
 ) -> Result<Option<Tensor>> {
+    try_fused_group_norm_film_act_with_subgroups(norm, x, film_scale, film_shift, act, None)
+}
+
+fn try_fused_group_norm_film_act_with_subgroups(
+    norm: &GroupNorm,
+    x: &Tensor,
+    film_scale: Option<&Tensor>,
+    film_shift: Option<&Tensor>,
+    act: NormAct,
+    subgroups_override: Option<bool>,
+) -> Result<Option<Tensor>> {
     let dev = x.device();
     if dev.is_cpu() {
         return Ok(None);
@@ -148,19 +177,18 @@ fn try_fused_group_norm_film_act(
     if !(x_dt == DType::F32 || (x_dt == DType::F16 && f16_ok)) {
         return Ok(None);
     }
-    // On adapters with >= 8 (FiLM) / >= 6 (plain) storage buffers, huge low-occupancy groups
-    // (`B * G < 256` with very large per-group spatial work) can saturate more SMs via the backend's
-    // 2-pass spatial-split kernel, while small/medium groups benefit from single-dispatch zero-stats
-    // `adagn_act`.
+    // On subgroup-capable adapters with >= 8 (FiLM) / >= 6 (plain) storage buffers, huge
+    // low-occupancy groups (`B * G < 256` with very large per-group spatial work) can saturate
+    // more SMs via the backend's 2-pass spatial-split kernel, while small/medium groups and
+    // non-subgroup adapters (e.g. DX12 WARP / WebGPU) run single-dispatch zero-stats `adagn_act`,
+    // matching `folo_world::model::fused_ops::try_gpu_adagn_act` on `!caps.subgroups` adapters.
     let has_film = film_scale.is_some() || film_shift.is_some();
-    let need_backend_slots = if has_film { 8 } else { 6 };
-    if caps.max_storage_buffers >= need_backend_slots {
-        let ng = batch.saturating_mul(num_groups);
-        let m = (channels / num_groups).saturating_mul(height).saturating_mul(width);
-        let units = if m.is_multiple_of(4) { m / 4 } else { m };
-        if ng < 256 && units > ADAGN_SINGLE_WG_MAX_UNITS_SMALL_NG {
-            return Ok(None);
-        }
+    let ng = batch.saturating_mul(num_groups);
+    let m = (channels / num_groups).saturating_mul(height).saturating_mul(width);
+    let units = if m.is_multiple_of(4) { m / 4 } else { m };
+    let subgroups = subgroups_override.unwrap_or(caps.subgroups);
+    if should_defer_to_backend_split(subgroups, caps.max_storage_buffers, has_film, ng, units) {
+        return Ok(None);
     }
 
     for p in [norm.weight.as_ref(), norm.bias.as_ref()].into_iter().flatten() {
@@ -422,4 +450,211 @@ pub(crate) fn try_mha_2d_portable_fused(
     let out = Tensor::flash_attn_with(&q, &k, &v, scale, cfg.causal, 0, true)?.reshape([b, n, c])?;
     let proj = attn.out_proj.forward(&out)?;
     Ok(Some(proj.transpose(1, 2)?.contiguous()?.reshape([b, c, gh, gw])?))
+}
+
+#[cfg(test)]
+mod tests {
+    use folo_core::rng::Rng;
+    use folo_core::{Device, NormAct, Tensor, with_no_grad};
+    use folo_nn::{Forward, GroupNorm};
+
+    use super::{
+        group_norm_film_act_infer, set_fused_omni_ops_enabled, should_defer_to_backend_split,
+        try_fused_group_norm_film_act, try_fused_group_norm_film_act_with_subgroups,
+    };
+
+    struct FusedOpsGuard(bool);
+
+    impl FusedOpsGuard {
+        fn set(on: bool) -> Self {
+            Self(set_fused_omni_ops_enabled(on))
+        }
+    }
+
+    impl Drop for FusedOpsGuard {
+        fn drop(&mut self) {
+            set_fused_omni_ops_enabled(self.0);
+        }
+    }
+
+    fn private_gpu_for_test(ord: usize) -> Option<(Device, folo_gpu::GpuContext)> {
+        let ctx = match folo_gpu::GpuContext::with_options(&folo_gpu::GpuOptions::from_env()) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("note: skipping GPU test, no adapter: {e}");
+                return None;
+            }
+        };
+        if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
+            eprintln!("note: skipping GPU test on software adapter {}", ctx.summary().name);
+            return None;
+        }
+        let dev = Device::Gpu(ord);
+        folo_gpu::register(ctx.clone(), dev).ok()?;
+        Some((dev, ctx))
+    }
+
+    fn trace_names<R>(ctx: &folo_gpu::GpuContext, f: impl FnOnce() -> R) -> (R, Vec<&'static str>) {
+        ctx.trace_begin();
+        let out = f();
+        let ops = ctx.trace_end().into_iter().map(|op| op.name).collect();
+        (out, ops)
+    }
+
+    #[test]
+    fn subgroup_gate_defers_large_groups_only_with_subgroups_and_slots() {
+        // 1-group, 2,048-unit case with sufficient storage slots: differs strictly across `subgroups`.
+        assert!(should_defer_to_backend_split(true, 8, false, 1, 2048));
+        assert!(should_defer_to_backend_split(true, 8, true, 1, 2048));
+        assert!(!should_defer_to_backend_split(false, 8, false, 1, 2048));
+        assert!(!should_defer_to_backend_split(false, 8, true, 1, 2048));
+
+        // Storage slot boundaries (6 for plain, 8 for FiLM).
+        assert!(should_defer_to_backend_split(true, 6, false, 1, 2048));
+        assert!(!should_defer_to_backend_split(true, 6, true, 1, 2048));
+        assert!(!should_defer_to_backend_split(true, 7, true, 1, 2048));
+        assert!(!should_defer_to_backend_split(true, 5, false, 1, 2048));
+
+        // Cache threshold (`units <= 1024`) and high-occupancy threshold (`ng >= 256`).
+        assert!(!should_defer_to_backend_split(true, 8, false, 1, 1024));
+        assert!(should_defer_to_backend_split(true, 8, false, 1, 1025));
+        assert!(should_defer_to_backend_split(true, 8, false, 255, 2048));
+        assert!(!should_defer_to_backend_split(true, 8, false, 256, 2048));
+    }
+
+    #[test]
+    fn try_fused_group_norm_film_act_subgroup_gate_and_zero_input_large_gamma_gpu() {
+        let Some((dev, ctx)) = private_gpu_for_test(251) else {
+            return;
+        };
+        let caps = ctx.caps();
+        if caps.max_storage_buffers < 6 {
+            return;
+        }
+        let _guard = FusedOpsGuard::set(true);
+
+        // 1-group, 2,048-unit F32 case (`[1, 1, 1, 8192]`, `eps = 1e-5`, `gamma = 3e38`, zero input):
+        // verifies kernel selection on both sides of the subgroup gate AND finite `0.0` output
+        // (guarding against `0 * (rstd * gamma) = 0 * Inf = NaN`).
+        let mut norm = GroupNorm::new(1, 1).unwrap().eps(1e-5).unwrap();
+        norm.weight = Some(Tensor::full([1], 3e38).to_device(dev).unwrap());
+        norm.bias = None;
+        let x_zero = Tensor::zeros([1, 1, 1, 8192]).to_device(dev).unwrap();
+
+        with_no_grad(|| {
+            // 1. Live adapter capability check through unmodified `try_fused_group_norm_film_act`
+            //    and `group_norm_film_act_infer`.
+            let (live_try, live_try_ops) = trace_names(&ctx, || {
+                try_fused_group_norm_film_act(&norm, &x_zero, None, None, NormAct::None).unwrap()
+            });
+            let (live_infer, live_infer_ops) = trace_names(&ctx, || {
+                group_norm_film_act_infer(&norm, &x_zero, None, None, NormAct::None).unwrap()
+            });
+            if caps.subgroups {
+                assert!(live_try.is_none(), "subgroups=true adapter must defer 1-group 2048-unit op");
+                assert!(live_try_ops.is_empty(), "deferred try should dispatch nothing: {live_try_ops:?}");
+                assert_eq!(live_infer_ops, vec!["gn_stats_part", "gn_apply_split"]);
+            } else {
+                assert!(live_try.is_some(), "subgroups=false adapter must select adagn_act");
+                assert_eq!(live_try_ops, vec!["adagn_act"]);
+                assert_eq!(live_infer_ops, vec!["adagn_act"]);
+            }
+            let live_vals = live_infer.to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
+            assert_eq!(live_vals.len(), 8192);
+            assert!(
+                live_vals.iter().all(|&v| v == 0.0),
+                "live zero-input large-gamma produced non-zero/NaN: {:?}",
+                live_vals.iter().copied().find(|&v| v != 0.0)
+            );
+
+            // 2. Explicitly verify BOTH sides of the subgroup gate on this GPU (`subgroups = false`
+            //    -> `adagn_act`, `subgroups = true` -> deferred 2-pass spatial split).
+            let (no_sg_out, no_sg_ops) = trace_names(&ctx, || {
+                try_fused_group_norm_film_act_with_subgroups(
+                    &norm,
+                    &x_zero,
+                    None,
+                    None,
+                    NormAct::None,
+                    Some(false),
+                )
+                .unwrap()
+            });
+            let no_sg_out = no_sg_out.expect("subgroups=false side must return Some");
+            assert_eq!(no_sg_ops, vec!["adagn_act"]);
+            let no_sg_vals = no_sg_out.to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
+            assert_eq!(no_sg_vals.len(), 8192);
+            assert!(
+                no_sg_vals.iter().all(|&v| v == 0.0),
+                "adagn_act zero-input large-gamma produced non-zero/NaN: {:?}",
+                no_sg_vals.iter().copied().find(|&v| v != 0.0)
+            );
+
+            let (sg_try, sg_try_ops) = trace_names(&ctx, || {
+                try_fused_group_norm_film_act_with_subgroups(
+                    &norm,
+                    &x_zero,
+                    None,
+                    None,
+                    NormAct::None,
+                    Some(true),
+                )
+                .unwrap()
+            });
+            assert!(sg_try.is_none(), "subgroups=true side must defer to spatial-split");
+            assert!(sg_try_ops.is_empty(), "deferred side must not dispatch: {sg_try_ops:?}");
+            let (split_out, split_ops) = trace_names(&ctx, || norm.forward(&x_zero).unwrap());
+            assert_eq!(split_ops, vec!["gn_stats_part", "gn_apply_split"]);
+            let split_vals = split_out.to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
+            assert!(
+                split_vals.iter().all(|&v| v == 0.0),
+                "spatial-split zero-input large-gamma produced non-zero/NaN: {:?}",
+                split_vals.iter().copied().find(|&v| v != 0.0)
+            );
+
+            // 3. Parity between streaming `adagn_act` (`subgroups = false`) and 2-pass spatial-split
+            //    (`subgroups = true` fallback) on non-trivial FiLM + SiLU 1-group 2,048-unit input.
+            let mut rng = Rng::seed(9401);
+            let x_rand = Tensor::randn([1, 1, 1, 8192], 0.0, 1.0, &mut rng).to_device(dev).unwrap();
+            let mut norm_film = GroupNorm::new(1, 1).unwrap().eps(1e-5).unwrap();
+            norm_film.weight = Some(Tensor::full([1], 1.25).to_device(dev).unwrap());
+            norm_film.bias = Some(Tensor::full([1], -0.25).to_device(dev).unwrap());
+            let fs = Tensor::full([1, 1], 0.2).to_device(dev).unwrap();
+            let fb = Tensor::full([1, 1], 0.1).to_device(dev).unwrap();
+
+            let (y_adagn, ops_adagn) = trace_names(&ctx, || {
+                try_fused_group_norm_film_act_with_subgroups(
+                    &norm_film,
+                    &x_rand,
+                    Some(&fs),
+                    Some(&fb),
+                    NormAct::Silu,
+                    Some(false),
+                )
+                .unwrap()
+                .expect("subgroups=false FiLM must run adagn_act")
+            });
+            assert_eq!(ops_adagn, vec!["adagn_act"]);
+            let (y_split, ops_split) = trace_names(&ctx, || {
+                norm_film.forward_film_act(&x_rand, Some(&fs), Some(&fb), NormAct::Silu).unwrap()
+            });
+            if caps.max_storage_buffers >= 8 {
+                assert_eq!(ops_split, vec!["gn_stats_part", "gn_film_apply_split"]);
+            }
+            let a = y_adagn.to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
+            let b = y_split.to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
+            assert_eq!(a.len(), b.len(), "adagn_act vs spatial-split length mismatch");
+            for (i, (&g, &w)) in a.iter().zip(&b).enumerate() {
+                assert!(
+                    g.is_finite() && w.is_finite(),
+                    "adagn_act vs spatial-split FiLM+SiLU non-finite at [{i}]: got={g}, want={w}"
+                );
+                let diff = (g - w).abs();
+                assert!(
+                    diff < 1e-4,
+                    "adagn_act vs spatial-split FiLM+SiLU drift at [{i}]: got={g}, want={w}, diff={diff}"
+                );
+            }
+        });
+    }
 }

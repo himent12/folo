@@ -66,13 +66,49 @@ fn adagn_load_c(c: u32, fs_base: u32, fb_base: u32) -> vec4<f32> {
     return vec4<f32>(gc, bc, sc, fc);
 }
 
-fn adagn_load_affine(c: u32, fs_base: u32, fb_base: u32, rstd: f32) -> vec2<f32> {
-    let cp = adagn_load_c(c, fs_base, fb_base);
-    return vec2<f32>(rstd * cp.x * cp.z, cp.y * cp.z + cp.w);
+// Multiply normalized activations by a scale parameter (`gamma` or `1 + film_scale`) in the
+// streaming (`CACHE = false`) path without letting shader compilers (e.g. NVIDIA Vulkan SPIR-V
+// reassociation) fold `rstd * s` into `Inf` and turn finite `0.0 * s = 0.0` into `NaN`, while
+// keeping `|ldexp(s, -pos_sh)| in [1.0, 4.0)` so small normal `v` never underflows and guarding
+// against SPIR-V `Ldexp` overflow poison. Normal parameters (`|s| <= 1e7`) run plain `v * s`.
+fn adagn_mul_scale(v: vec4<f32>, s: f32) -> vec4<f32> {
+    var out = vec4<f32>(0.0);
+    if (adagn_is_fin1(s) && abs(s) > 1e7) {
+        let exp_s = i32((bitcast<u32>(s) >> 23u) & 0xffu) - 127i;
+        let pos_sh = min(exp_s, 126i);
+        let prod = v * ldexp(s, -pos_sh);
+        let prod_exp = (bitcast<vec4<u32>>(prod) >> vec4<u32>(23u)) & vec4<u32>(0xffu);
+        let can_ldexp = (prod_exp + vec4<u32>(u32(pos_sh))) <= vec4<u32>(254u);
+        let prod_safe = select(vec4<f32>(0.0), prod, can_ldexp);
+        let safe_sh = select(vec4<i32>(0i), vec4<i32>(pos_sh), can_ldexp);
+        let pow2 = bitcast<f32>(u32(127i + pos_sh) << 23u);
+        out = select(prod * pow2, ldexp(prod_safe, safe_sh), can_ldexp);
+    } else {
+        out = v * s;
+    }
+    return out;
 }
 
-fn adagn_apply_affine(dx: vec4<f32>, aff: vec2<f32>) -> E {
-    return OUT(adagn_act(dx * aff.x + vec4<f32>(aff.y)));
+fn adagn_mul_scale4(v: vec4<f32>, s: vec4<f32>) -> vec4<f32> {
+    let direct = v * s;
+    let fin = (bitcast<vec4<u32>>(s) & vec4<u32>(0x7fffffffu)) < vec4<u32>(0x7f800000u);
+    let huge = select(vec4<bool>(false), abs(s) > vec4<f32>(1e7), fin);
+    var out = direct;
+    if (any(huge)) {
+        let s_safe = select(vec4<f32>(1.0), s, huge);
+        let exp_s =
+            vec4<i32>((bitcast<vec4<u32>>(s_safe) >> vec4<u32>(23u)) & vec4<u32>(0xffu)) - vec4<i32>(127i);
+        let pos_sh = select(vec4<i32>(0i), min(exp_s, vec4<i32>(126i)), huge);
+        let prod = v * ldexp(s_safe, -pos_sh);
+        let prod_exp = (bitcast<vec4<u32>>(prod) >> vec4<u32>(23u)) & vec4<u32>(0xffu);
+        let can_ldexp = (prod_exp + vec4<u32>(pos_sh)) <= vec4<u32>(254u);
+        let prod_safe = select(vec4<f32>(0.0), prod, can_ldexp);
+        let safe_sh = select(vec4<i32>(0i), pos_sh, can_ldexp);
+        let pow2 = bitcast<vec4<f32>>((vec4<u32>(127u) + vec4<u32>(pos_sh)) << vec4<u32>(23u));
+        let scaled = select(prod * pow2, ldexp(prod_safe, safe_sh), can_ldexp);
+        out = select(direct, scaled, huge);
+    }
+    return out;
 }
 
 fn adagn_apply_c(xh: vec4<f32>, cp: vec4<f32>) -> E {
@@ -80,6 +116,15 @@ fn adagn_apply_c(xh: vec4<f32>, cp: vec4<f32>) -> E {
     if (HAS_GAMMA) { v *= cp.x; }
     if (HAS_BETA) { v += vec4<f32>(cp.y); }
     if (HAS_FS) { v *= cp.z; }
+    if (HAS_FB) { v += vec4<f32>(cp.w); }
+    return OUT(adagn_act(v));
+}
+
+fn adagn_apply_c_stream(xh: vec4<f32>, cp: vec4<f32>) -> E {
+    var v = xh;
+    if (HAS_GAMMA) { v = adagn_mul_scale(v, cp.x); }
+    if (HAS_BETA) { v += vec4<f32>(cp.y); }
+    if (HAS_FS) { v = adagn_mul_scale(v, cp.z); }
     if (HAS_FB) { v += vec4<f32>(cp.w); }
     return OUT(adagn_act(v));
 }
@@ -108,6 +153,48 @@ fn adagn_apply_unit(xh: vec4<f32>, g_base_c: u32, fs_base: u32, fb_base: u32, un
             1.0 + PFSL(FILM_SCALE[fs_base + c1]),
             1.0 + PFSL(FILM_SCALE[fs_base + c2]),
             1.0 + PFSL(FILM_SCALE[fs_base + c3]),
+        );
+    }
+    if (HAS_FB) {
+        v += vec4<f32>(
+            PFBL(FILM_SHIFT[fb_base + c0]),
+            PFBL(FILM_SHIFT[fb_base + c1]),
+            PFBL(FILM_SHIFT[fb_base + c2]),
+            PFBL(FILM_SHIFT[fb_base + c3]),
+        );
+    }
+    return OUT(adagn_act(v));
+}
+
+fn adagn_apply_unit_stream(xh: vec4<f32>, g_base_c: u32, fs_base: u32, fb_base: u32, unit: u32, hw_or_hwu: u32) -> E {
+    if (!HAS_GAMMA && !HAS_BETA && !HAS_FS && !HAS_FB) { return OUT(adagn_act(xh)); }
+    if (!VEC || HW_VEC4) {
+        return adagn_apply_c_stream(xh, adagn_load_c(g_base_c + unit / hw_or_hwu, fs_base, fb_base));
+    }
+    let e0 = unit * 4u;
+    let cg0 = e0 / hw_or_hwu;
+    let s0 = e0 - cg0 * hw_or_hwu;
+    if (s0 + 3u < hw_or_hwu) {
+        return adagn_apply_c_stream(xh, adagn_load_c(g_base_c + cg0, fs_base, fb_base));
+    }
+    let c0 = g_base_c + cg0;
+    let c1 = g_base_c + (e0 + 1u) / hw_or_hwu;
+    let c2 = g_base_c + (e0 + 2u) / hw_or_hwu;
+    let c3 = g_base_c + (e0 + 3u) / hw_or_hwu;
+    var v = xh;
+    if (HAS_GAMMA) {
+        v = adagn_mul_scale4(v, vec4<f32>(PGL(GAMMA[c0]), PGL(GAMMA[c1]), PGL(GAMMA[c2]), PGL(GAMMA[c3])));
+    }
+    if (HAS_BETA) { v += vec4<f32>(PBL(BETA[c0]), PBL(BETA[c1]), PBL(BETA[c2]), PBL(BETA[c3])); }
+    if (HAS_FS) {
+        v = adagn_mul_scale4(
+            v,
+            vec4<f32>(
+                1.0 + PFSL(FILM_SCALE[fs_base + c0]),
+                1.0 + PFSL(FILM_SCALE[fs_base + c1]),
+                1.0 + PFSL(FILM_SCALE[fs_base + c2]),
+                1.0 + PFSL(FILM_SCALE[fs_base + c3]),
+            ),
         );
     }
     if (HAS_FB) {
@@ -327,29 +414,29 @@ fn adagn_act_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32)
         var cg = i / hw_or_hwu;
         var si = i - cg * hw_or_hwu;
         var last_cg = 0xffffffffu;
-        var aff = vec2<f32>(rstd_sh, 0.0);
+        var cp = vec4<f32>(1.0, 0.0, 1.0, 0.0);
         if (shift_s == 0i) {
             loop {
                 if (cg != last_cg) {
                     last_cg = cg;
-                    aff = adagn_load_affine(g_base_c + cg, fs_base, fb_base, rstd_sh);
+                    cp = adagn_load_c(g_base_c + cg, fs_base, fb_base);
                 }
                 if (step_c == 0u && i + 768u < units && si + 3u * step_s < hw_or_hwu) {
                     let x0 = V4(X[base + i]);
                     let x1 = V4(X[base + i + 256u]);
                     let x2 = V4(X[base + i + 512u]);
                     let x3 = V4(X[base + i + 768u]);
-                    Y[base + i] = adagn_apply_affine(x0 - mv, aff);
-                    Y[base + i + 256u] = adagn_apply_affine(x1 - mv, aff);
-                    Y[base + i + 512u] = adagn_apply_affine(x2 - mv, aff);
-                    Y[base + i + 768u] = adagn_apply_affine(x3 - mv, aff);
+                    Y[base + i] = adagn_apply_c_stream((x0 - mv) * rstd_sh, cp);
+                    Y[base + i + 256u] = adagn_apply_c_stream((x1 - mv) * rstd_sh, cp);
+                    Y[base + i + 512u] = adagn_apply_c_stream((x2 - mv) * rstd_sh, cp);
+                    Y[base + i + 768u] = adagn_apply_c_stream((x3 - mv) * rstd_sh, cp);
                     i += 1024u;
                     si += 4u * step_s;
                     if (i >= units) { break; }
                     if (si >= hw_or_hwu) { si -= hw_or_hwu; cg += 1u; }
                     continue;
                 }
-                Y[base + i] = adagn_apply_affine(V4(X[base + i]) - mv, aff);
+                Y[base + i] = adagn_apply_c_stream((V4(X[base + i]) - mv) * rstd_sh, cp);
                 i += 256u;
                 if (i >= units) { break; }
                 cg += step_c;
@@ -361,12 +448,12 @@ fn adagn_act_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32)
             loop {
                 if (cg != last_cg) {
                     last_cg = cg;
-                    aff = adagn_load_affine(g_base_c + cg, fs_base, fb_base, rstd_sh);
+                    cp = adagn_load_c(g_base_c + cg, fs_base, fb_base);
                 }
                 let vx = V4(X[base + i]);
                 let fin = (bitcast<vec4<u32>>(vx) & vec4<u32>(0x7fffffffu)) < vec4<u32>(0x7f800000u);
                 let xs = select(vx, ldexp(vx, sv), fin);
-                Y[base + i] = adagn_apply_affine(xs - mv, aff);
+                Y[base + i] = adagn_apply_c_stream((xs - mv) * rstd_sh, cp);
                 i += 256u;
                 if (i >= units) { break; }
                 cg += step_c;
@@ -379,7 +466,7 @@ fn adagn_act_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32)
 
     if (shift_s == 0i) {
         for (var i = lid; i < units; i += 256u) {
-            Y[base + i] = adagn_apply_unit((V4(X[base + i]) - mv) * rstd_sh, g_base_c, fs_base, fb_base, i, hw_or_hwu);
+            Y[base + i] = adagn_apply_unit_stream((V4(X[base + i]) - mv) * rstd_sh, g_base_c, fs_base, fb_base, i, hw_or_hwu);
         }
     } else {
         let sv = vec4<i32>(shift_s);
@@ -387,7 +474,7 @@ fn adagn_act_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32)
             let vx = V4(X[base + i]);
             let fin = (bitcast<vec4<u32>>(vx) & vec4<u32>(0x7fffffffu)) < vec4<u32>(0x7f800000u);
             let xs = select(vx, ldexp(vx, sv), fin);
-            Y[base + i] = adagn_apply_unit((xs - mv) * rstd_sh, g_base_c, fs_base, fb_base, i, hw_or_hwu);
+            Y[base + i] = adagn_apply_unit_stream((xs - mv) * rstd_sh, g_base_c, fs_base, fb_base, i, hw_or_hwu);
         }
     }
 }
