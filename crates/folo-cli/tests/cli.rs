@@ -435,6 +435,7 @@ fn describe_and_help_expose_validated_numeric_bounds() {
     assert!(vs(&e["hint"]).contains("folo describe predict --json"));
     let (unit, ge1) = (json!({"minimum": 0.0, "maximum": 1.0}), json!({"minimum": 1}));
     let iou_alpha = json!({"minimum": 0.0, "exclusive_maximum": 1.0});
+    let edge_frac = json!({"exclusive_minimum": 0.0, "maximum": 1.0});
     let img_cap = json!({"minimum": 32, "maximum": 8192, "multiple_of": 32});
     let img_min = json!({"minimum": 32, "multiple_of": 32});
     let p_chk = vec![
@@ -443,6 +444,7 @@ fn describe_and_help_expose_validated_numeric_bounds() {
         ("fusion_iou", &unit),
         ("iou_alpha", &iou_alpha),
         ("iou_rank_blend", &unit),
+        ("edge_max_area_frac", &edge_frac),
         ("batch", &ge1),
         ("max_det", &ge1),
         ("imgsz", &img_cap),
@@ -452,6 +454,7 @@ fn describe_and_help_expose_validated_numeric_bounds() {
         ("iou", &unit),
         ("iou_alpha", &iou_alpha),
         ("iou_rank_blend", &unit),
+        ("edge_max_area_frac", &edge_frac),
         ("max_det", &ge1),
         ("batch", &ge1),
         ("imgsz", &img_min),
@@ -492,8 +495,57 @@ fn iou_alpha_iou_rank_blend_and_predict_batch_reject_invalid_values() {
         ("predict --model none.folo a.jpg --iou-alpha 0.25 --iou-rank-blend 0.25", "--iou-alpha 0.0"),
         ("predict --model none.folo a.jpg --batch 0", "--batch"),
         ("predict --model none.folo a.jpg --auto-size --batch 2", "--auto-size"),
+        ("val --model none.folo --data none --refine-edges --edge-max-area-frac 0", "--edge-max-area-frac"),
+        (
+            "val --model none.folo --data none --refine-edges --edge-max-area-frac -0.1",
+            "--edge-max-area-frac",
+        ),
+        ("val --model none.folo --data none --refine-edges --edge-max-area-frac 1.5", "--edge-max-area-frac"),
+        ("val --model none.folo --data none --refine-edges --edge-max-area-frac NaN", "--edge-max-area-frac"),
+        ("predict --model none.folo a.jpg --refine-edges --edge-max-area-frac 0", "--edge-max-area-frac"),
+        ("predict --model none.folo a.jpg --refine-edges --edge-max-area-frac -0.2", "--edge-max-area-frac"),
+        ("predict --model none.folo a.jpg --refine-edges --edge-max-area-frac 1.1", "--edge-max-area-frac"),
+        ("val --model none.folo --data none --score none --rank-table table.json", "--score dfl-rank"),
+        ("predict --model none.folo a.jpg --score none --rank-table table.json", "--score dfl-rank"),
     ] {
         let e = cmd_err(&[], flags, 2, "invalid_config");
         assert!(vs(&e["message"]).contains(needle), "{flags}: {e}");
     }
+    // `--edge-max-area-frac` without `--refine-edges` is rejected by clap (exit 2).
+    for flags in [
+        "val --model none.folo --data none --edge-max-area-frac 0.25",
+        "predict --model none.folo a.jpg --edge-max-area-frac 0.25",
+    ] {
+        let e = cmd_err(&[], flags, 2, "usage");
+        assert!(vs(&e["message"]).contains("--refine-edges"), "{flags}: {e}");
+    }
+    // Missing `--rank-table` file fails with `path_not_found` (exit 3), invalid JSON fails with `invalid_config` (exit 2).
+    let dir = TestDir::new("cli-rank-table-args");
+    let missing = dir.join("absent.json");
+    let bad = dir.join("bad.json");
+    std::fs::write(&bad, r#"{"num_features": 26}"#).unwrap();
+    let e_miss = cmd_err(
+        &[
+            "val",
+            "--model",
+            "none.folo",
+            "--data",
+            "none",
+            "--score",
+            "dfl-rank",
+            "--rank-table",
+            s(&missing),
+        ],
+        "",
+        3,
+        "path_not_found",
+    );
+    assert!(vs(&e_miss["message"]).contains("--rank-table"));
+    let e_bad = cmd_err(
+        &["predict", "--model", "none.folo", "a.jpg", "--score", "dfl-rank", "--rank-table", s(&bad)],
+        "",
+        2,
+        "invalid_config",
+    );
+    assert!(vs(&e_bad["message"]).contains("--rank-table"));
 }

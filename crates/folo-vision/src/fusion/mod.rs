@@ -149,6 +149,7 @@ mod prefilter;
 mod rank;
 pub mod wasserstein;
 use prefilter::{Bands, Buckets, Members};
+pub use rank::{LoadedRankTable, RankTable};
 pub use wasserstein::{
     GaussianBox, fuse_boxes_w2, w2_barycenter, w2_barycenter_precision, w2_distance, w2_squared_distance,
 };
@@ -418,6 +419,8 @@ fn dfl_repulse_scores_impl(
         entropy,
         stride,
         rule,
+        None,
+        None::<fn(usize) -> f32>,
     )
 }
 
@@ -526,6 +529,8 @@ fn finish_repulse_scores<E, S>(
     entropy: Option<E>,
     stride: Option<S>,
     rule: ScoreRule,
+    rank_table: Option<&LoadedRankTable>,
+    iou_features: Option<&[[f32; 2]]>,
 ) -> Vec<f32>
 where
     E: Fn(usize) -> f32,
@@ -574,6 +579,8 @@ where
             stats,
             ent_fn,
             st_fn,
+            rank_table,
+            iou_features,
             &mut probabilities,
         );
     }
@@ -582,7 +589,7 @@ where
 
 /// Generic (vtable-free) DFL-Repulse / CGR / Loop / Rank scorer merging Pass 2 and Pass 3 into one cluster scan.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn dfl_repulse_scores_with<E, S>(
+pub(crate) fn dfl_repulse_scores_with<E, S, I>(
     kept: &[usize],
     boxes: &[Xyxy],
     repulse_boxes: &[Xyxy],
@@ -593,10 +600,13 @@ pub(crate) fn dfl_repulse_scores_with<E, S>(
     entropy: Option<E>,
     stride: Option<S>,
     rule: ScoreRule,
+    rank_table: Option<&LoadedRankTable>,
+    iou_logits: Option<I>,
 ) -> Vec<f32>
 where
     E: Fn(usize) -> f32,
     S: Fn(usize) -> f32,
+    I: Fn(usize) -> f32,
 {
     assert_eq!(repulse_boxes.len(), kept.len(), "dfl_repulse_scores: repulse_boxes length mismatch");
     assert_eq!(scores.len(), boxes.len(), "dfl_repulse_scores: boxes/scores length mismatch");
@@ -606,6 +616,9 @@ where
     let grouped = Members::new(kept, classes, false, &owners);
     let n_kept = kept.len();
     let want_rank = rule == ScoreRule::DflRank && entropy.is_some() && stride.is_some();
+    let iou_features = (want_rank && rank_table.is_some_and(LoadedRankTable::is_iou_aware))
+        .then(|| iou_logits.map(|f| rank::collect_cluster_iou_features(kept, &grouped, f)))
+        .flatten();
     let (mut z, mut valid) = (vec![0.0f64; n_kept], vec![false; n_kept]);
     let mut stats = want_rank.then(|| vec![rank::ClusterStats::default(); n_kept]);
     for (kp, &k) in kept.iter().enumerate() {
@@ -636,6 +649,8 @@ where
         entropy,
         stride,
         rule,
+        rank_table,
+        iou_features.as_deref(),
     )
 }
 
@@ -643,7 +658,7 @@ where
 /// Shares one `Members` table, avoids the redundant `repulse` box copy, uses concrete closures (no `&dyn Fn`),
 /// and reuses SEBF's cluster member list for both `z[kp]` and `ClusterStats[kp]` when `fusion_iou == ELC_IOU`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn fuse_sebf_and_dfl_rank<P, E, S>(
+pub(crate) fn fuse_sebf_and_dfl_rank<P, E, S, I>(
     kept: &[usize],
     boxes: &[Xyxy],
     scores: &[f32],
@@ -654,16 +669,22 @@ pub(crate) fn fuse_sebf_and_dfl_rank<P, E, S>(
     precision: Option<P>,
     entropy: Option<E>,
     stride: Option<S>,
+    rank_table: Option<&LoadedRankTable>,
+    iou_logits: Option<I>,
 ) -> (Vec<Xyxy>, Vec<f32>)
 where
     P: Fn(usize) -> [f32; 4],
     E: Fn(usize) -> f32,
     S: Fn(usize) -> f32,
+    I: Fn(usize) -> f32,
 {
     let owners = resolve_owners("fuse_boxes_sebf", kept, boxes, scores, classes, false, owner, nms_iou, true);
     let grouped = Members::new(kept, classes, false, &owners);
     let n_kept = kept.len();
     let want_rank = entropy.is_some() && stride.is_some();
+    let iou_features = (want_rank && rank_table.is_some_and(LoadedRankTable::is_iou_aware))
+        .then(|| iou_logits.map(|f| rank::collect_cluster_iou_features(kept, &grouped, f)))
+        .flatten();
     let reuse_members = fusion_iou == ELC_IOU;
     let mut fused = Vec::with_capacity(n_kept);
     let (mut z, mut valid) = (vec![0.0f64; n_kept], vec![false; n_kept]);
@@ -708,6 +729,8 @@ where
         entropy,
         stride,
         ScoreRule::DflRank,
+        rank_table,
+        iou_features.as_deref(),
     );
     (fused, probabilities)
 }

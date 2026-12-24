@@ -50,7 +50,7 @@ fn nano(model: &Detector, root: &Path, categories: &[u32], side: u32) -> Export 
         lb.apply_planar_f32(&img, 114, 1., &mut input);
         let x = Tensor::from_vec(input, [1, 3, s, s])?.div_scalar(255.)?;
         let mut detections = model.forward(&x)?.detections(&cfg, 0.5)?;
-        crate::edges::refine_batch(&[&img], &[lb], &mut detections);
+        crate::edges::refine_batch(&[&img], &[lb], &mut detections, None);
         for d in &detections[0] {
             let [x, y, r, b] = lb.unmap_xyxy(d.bbox.to_array());
             let (w, h) = (r - x, b - y);

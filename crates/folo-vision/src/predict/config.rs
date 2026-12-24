@@ -1,10 +1,12 @@
 //! Prediction configuration, timing breakdown, prediction output, and precision types.
 
+use std::sync::Arc;
+
 use folo_core::{DType, Device};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
-use crate::fusion::{BoxFusion, FUSION_IOU, ScoreRule};
+use crate::fusion::{BoxFusion, FUSION_IOU, LoadedRankTable, ScoreRule};
 use crate::model::HeadMode;
 use crate::model::v2::DEFAULT_IOU_FUSION_ALPHA;
 use crate::nms::{Detection, NmsConfig, NmsKind};
@@ -52,6 +54,12 @@ pub struct PredictConfig {
     /// merge detections symmetrically (`false` by default; zero overhead when disabled).
     #[serde(default, skip_serializing_if = "is_false")]
     pub tta_hflip: bool,
+    /// Optional runtime JSON-loaded DFL-Rank readout table (`None` uses built-in 25-feature COCO weights).
+    #[serde(skip)]
+    pub rank_table: Option<Arc<LoadedRankTable>>,
+    /// Optional scale gate for RGB Box-Edges refinement (`(0.0, 1.0]`; `None` refines all eligible boxes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge_max_area_frac: Option<f32>,
 }
 
 impl Default for PredictConfig {
@@ -70,6 +78,8 @@ impl Default for PredictConfig {
             iou_alpha: DEFAULT_IOU_FUSION_ALPHA,
             iou_rank_blend: 0.0,
             tta_hflip: false,
+            rank_table: None,
+            edge_max_area_frac: None,
         }
     }
 }
@@ -123,6 +133,21 @@ impl PredictConfig {
                 self.iou_rank_blend, self.iou_alpha
             )));
         }
+        if let Some(table) = &self.rank_table {
+            if self.score != ScoreRule::DflRank {
+                return Err(Error::Config(format!(
+                    "rank_table requires score == ScoreRule::DflRank, got {}",
+                    self.score.as_str()
+                )));
+            }
+            if table.is_iou_aware() && self.iou_alpha > 0.0 {
+                return Err(Error::Config(format!(
+                    "27-feature IoU rank_table requires iou_alpha == 0.0, got iou_alpha = {}",
+                    self.iou_alpha
+                )));
+            }
+        }
+        crate::edges::validate_edge_max_area_frac(self.edge_max_area_frac)?;
         if self.max_det == 0 {
             return Err(Error::Config("max_det must be at least 1".into()));
         }
@@ -139,6 +164,7 @@ impl PredictConfig {
             score: self.score,
             nms_kind: self.nms_kind,
             iou_rank_blend: self.iou_rank_blend,
+            rank_table: self.rank_table.clone(),
             ..NmsConfig::default()
         }
     }

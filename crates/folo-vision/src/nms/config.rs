@@ -1,11 +1,12 @@
 //! NMS configuration, suppression kinds, and detection output types.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
 use crate::boxes::Xyxy;
-use crate::fusion::{BoxFusion, FUSION_IOU, ScoreRule};
+use crate::fusion::{BoxFusion, FUSION_IOU, LoadedRankTable, ScoreRule};
 use crate::model::HeadMode;
 
 /// Default Gaussian bandwidth `sigma` for [`NmsKind::SoftGaussian`] (Bodla et al. 2017).
@@ -143,6 +144,12 @@ pub struct NmsConfig {
     /// `sigmoid(logit(p_rank) + beta * (logit(p_iou) - logit(p_cls)))`.
     #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub iou_rank_blend: f32,
+    /// Optional runtime JSON-loaded DFL-Rank readout table (`None` uses the built-in 25-feature COCO table).
+    ///
+    /// Applies when `score == ScoreRule::DflRank`. A 27-feature [`LoadedRankTable::Iou`] table requires a
+    /// FOLO v2 `iou_head` model providing [`crate::nms::DflInputs::iou_logits`] and `iou_alpha == 0.0`.
+    #[serde(skip)]
+    pub rank_table: Option<Arc<LoadedRankTable>>,
 }
 
 impl Default for NmsConfig {
@@ -162,6 +169,7 @@ impl Default for NmsConfig {
             per_class_conf: None,
             conf_inclusive: false,
             iou_rank_blend: 0.0,
+            rank_table: None,
         }
     }
 }
@@ -213,10 +221,25 @@ impl NmsConfig {
         !self.nms_kind.is_soft() && self.score != ScoreRule::None
     }
 
-    /// True when post-rescoring localization-quality logit calibration (`iou_rank_blend > 0`) is active.
+    /// Builder attaching a runtime DFL-Rank readout table ([`LoadedRankTable`]).
+    pub fn with_rank_table(mut self, rank_table: Arc<LoadedRankTable>) -> Self {
+        self.rank_table = Some(rank_table);
+        self
+    }
+
+    /// True when a 27-feature IoU-aware runtime DFL-Rank table is active for `ScoreRule::DflRank`.
+    #[inline]
+    pub(crate) fn has_iou_rank_table(&self) -> bool {
+        self.score == ScoreRule::DflRank
+            && self.rank_table.as_deref().is_some_and(LoadedRankTable::is_iou_aware)
+    }
+
+    /// True when post-rescoring localization-quality logit calibration (`iou_rank_blend > 0`)
+    /// or a 27-feature IoU-aware `DFL-Rank` table needs raw `iou_raw` logits.
     #[inline]
     pub fn wants_iou_logits(&self) -> bool {
-        self.iou_rank_blend.is_finite() && self.iou_rank_blend > 0.0 && self.has_score_rule()
+        self.has_score_rule()
+            && ((self.iou_rank_blend.is_finite() && self.iou_rank_blend > 0.0) || self.has_iou_rank_table())
     }
 
     #[inline]

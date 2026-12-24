@@ -293,6 +293,8 @@ fn readout_simd_and_fused_sebf_dfl_rank_match_reference_on_dense_80_class_scene(
             Some(|i| prec[i]),
             Some(|i| entropy[i]),
             Some(|i| strides[i]),
+            None,
+            None::<fn(usize) -> f32>,
         );
         let fused_ref = fuse_boxes_sebf(
             &kept,
@@ -486,6 +488,8 @@ fn fuse_sebf_and_dfl_rank_matches_reference_for_custom_owners_non_finite_and_mis
         Some(|i| prec[i]),
         Some(|i| ent[i]),
         Some(|i| st[i]),
+        None,
+        None::<fn(usize) -> f32>,
     );
     let fused_ref = fuse_boxes_sebf(
         &kept,
@@ -529,6 +533,8 @@ fn fuse_sebf_and_dfl_rank_matches_reference_for_custom_owners_non_finite_and_mis
         None::<fn(usize) -> [f32; 4]>,
         Some(|i| ent[i]),
         Some(|i| st[i]),
+        None,
+        None::<fn(usize) -> f32>,
     );
     let nf_fused_ref =
         fuse_boxes_sebf(&nf_kept, &nf_boxes, &nf_scores, &nf_classes, false, 0.75, None, 0.78, None);
@@ -562,6 +568,8 @@ fn fuse_sebf_and_dfl_rank_matches_reference_for_custom_owners_non_finite_and_mis
             Some(|i| prec[i]),
             has_ent.then_some(|i| ent[i]),
             has_st.then_some(|i| st[i]),
+            None,
+            None::<fn(usize) -> f32>,
         );
         let fr =
             fuse_boxes_sebf(&kept, &boxes, &scores, &classes, false, 0.75, None, 0.78, Some(&|i| prec[i]));
@@ -627,4 +635,287 @@ fn rank_table_matches_frozen_25_and_evaluates_27_feature_iou_table() {
     let p_low = readout_with_table(&f_low, &t27);
     let p_high = readout_with_table(&f_high, &t27);
     assert!(p_low > 0.0 && p_low < p_high && p_high < 1.0, "p_low={p_low} p_high={p_high}");
+}
+
+#[test]
+fn loaded_rank_table_json_validation_and_25_feature_parity() {
+    use std::sync::Arc;
+
+    use super::weights::{BIAS, CENTER, GAIN, INPUT, LINEAR, OUTPUT, SHIFT};
+
+    let builtin = LoadedRankTable::Base(Box::new(RankTable {
+        center: CENTER,
+        gain: GAIN,
+        bias: BIAS,
+        output: OUTPUT,
+        linear: LINEAR,
+        shift: SHIFT,
+        input: INPUT,
+    }));
+    let json_25 = builtin.to_json_string().unwrap();
+    let parsed_25 = LoadedRankTable::from_json_str(&json_25).unwrap();
+    assert_eq!(parsed_25, builtin);
+    assert_eq!(parsed_25.num_features(), 25);
+    assert!(!parsed_25.is_iou_aware());
+
+    // File loading round-trip via TestDir.
+    let dir = folo_test_support::TestDir::new("rank-table-json");
+    let path = dir.join("rank25.json");
+    std::fs::write(&path, &json_25).unwrap();
+    assert_eq!(LoadedRankTable::from_file(&path).unwrap(), builtin);
+
+    // 25-feature runtime table matches default built-in DFL-Rank on NMS candidates (SEBF + plain).
+    let boxes = [rect(0.), rect(1.), rect(8.), rect(0.)];
+    let scores = [0.91, 0.68, 0.73, 0.53];
+    let classes = [2, 2, 2, 5];
+    let entropy = [0.5, 1.1, 0.6, 1.];
+    let strides = [8., 16., 8., 8.];
+    let candidates = [0, 1, 2, 3].map(|i| Candidate {
+        anchor: i as u32,
+        class: classes[i],
+        score: scores[i],
+        bbox: boxes[i],
+    });
+    let dfl = DflInputs { entropy: Some(&entropy), strides: Some(&strides), ..Default::default() };
+    let table_arc = Arc::new(parsed_25);
+    for fusion in [BoxFusion::Sebf, BoxFusion::None] {
+        let cfg_builtin =
+            NmsConfig { conf: 0., iou: 0.78, fusion, score: ScoreRule::DflRank, ..Default::default() };
+        let cfg_loaded = cfg_builtin.clone().with_rank_table(Arc::clone(&table_arc));
+        let dets_builtin = nms_candidates_with_inputs(&candidates, dfl, &cfg_builtin);
+        let dets_loaded = nms_candidates_with_inputs(&candidates, dfl, &cfg_loaded);
+        assert_eq!(dets_builtin.len(), dets_loaded.len());
+        for (a, b) in dets_builtin.iter().zip(&dets_loaded) {
+            assert_eq!(a.class, b.class);
+            assert_eq!(a.bbox, b.bbox);
+            assert!((a.score - b.score).abs() < 1e-6, "fusion={fusion:?} a={} b={}", a.score, b.score);
+        }
+    }
+
+    // 27-feature IoU table parses, validates, and responds to `iou_logits` on both SEBF and non-SEBF paths.
+    let mut linear27 = [0.0f32; IOU_FEATURES];
+    linear27[FEATURES] = 0.25;
+    linear27[FEATURES + 1] = 0.15;
+    let table27 = LoadedRankTable::Iou(Box::new(RankTable {
+        center: [0.0; IOU_FEATURES],
+        gain: [1.0; IOU_FEATURES],
+        bias: [0.0; HIDDEN],
+        output: [0.0; HIDDEN],
+        linear: linear27,
+        shift: 0.0,
+        input: [[0.0; HIDDEN]; IOU_FEATURES],
+    }));
+    let json_27 = table27.to_json_string().unwrap();
+    let parsed_27 = LoadedRankTable::from_json_str(&json_27).unwrap();
+    assert_eq!(parsed_27, table27);
+    assert_eq!(parsed_27.num_features(), 27);
+    assert!(parsed_27.is_iou_aware());
+
+    let table27_arc = Arc::new(parsed_27);
+    let low_iou = [-2.5f32, -2.5, -2.5, -2.5];
+    let high_iou = [2.5f32, 2.5, 2.5, 2.5];
+    for fusion in [BoxFusion::Sebf, BoxFusion::None] {
+        let cfg = NmsConfig { conf: 0., iou: 0.78, fusion, score: ScoreRule::DflRank, ..Default::default() }
+            .with_rank_table(Arc::clone(&table27_arc));
+        let d_low =
+            nms_candidates_with_inputs(&candidates, DflInputs { iou_logits: Some(&low_iou), ..dfl }, &cfg);
+        let d_high =
+            nms_candidates_with_inputs(&candidates, DflInputs { iou_logits: Some(&high_iou), ..dfl }, &cfg);
+        assert_eq!(d_low.len(), d_high.len());
+        assert!(d_low[0].score < d_high[0].score, "low={} high={}", d_low[0].score, d_high[0].score);
+    }
+
+    // Invalid JSON cases must fail cleanly.
+    let base_val: serde_json::Value = serde_json::from_str(&json_25).unwrap();
+    let bad_cases = [
+        {
+            let mut v = base_val.clone();
+            v["num_features"] = serde_json::json!(26);
+            v.to_string()
+        },
+        {
+            let mut v = base_val.clone();
+            v["center"].as_array_mut().unwrap().pop();
+            v.to_string()
+        },
+        {
+            let mut v = base_val.clone();
+            v["bias"].as_array_mut().unwrap().pop();
+            v.to_string()
+        },
+        {
+            let mut v = base_val.clone();
+            v["input"][0].as_array_mut().unwrap().pop();
+            v.to_string()
+        },
+        {
+            let mut v = base_val.clone();
+            v["gain"][0] = serde_json::json!(0.0);
+            v.to_string()
+        },
+        {
+            let mut v = base_val.clone();
+            v["shift"] = serde_json::json!(1e300);
+            v.to_string()
+        },
+        {
+            let mut v = base_val.clone();
+            v["extra_field"] = serde_json::json!(1);
+            v.to_string()
+        },
+        json_25.replace("-0.123962", "NaN"),
+        json_25.replace("-0.123962", "Infinity"),
+    ];
+    for (idx, bad) in bad_cases.iter().enumerate() {
+        assert!(LoadedRankTable::from_json_str(bad).is_err(), "case {idx} should fail: {bad}");
+    }
+}
+
+#[test]
+fn runtime_iou_rank_table_end_to_end_head_predictor_and_val() {
+    use std::sync::Arc;
+
+    use folo_core::{Tensor, no_grad};
+    use folo_data::synthetic::{SyntheticConfig, SyntheticDataset};
+    use folo_data::{Dataset, Image, Split};
+
+    use crate::model::v2::{FoloV2Config, FoloV2Model};
+    use crate::model::{Detector, DetectorOutput};
+    use crate::predict::{PredictConfig, Predictor};
+    use crate::preset::{PresetOverrides, resolve_inference};
+    use crate::val::{ValConfig, validate_v2};
+
+    let mut linear27 = [0.0f32; IOU_FEATURES];
+    linear27[FEATURES] = 0.35;
+    linear27[FEATURES + 1] = 0.25;
+    let table27 = Arc::new(LoadedRankTable::Iou(Box::new(RankTable {
+        center: [0.0; IOU_FEATURES],
+        gain: [1.0; IOU_FEATURES],
+        bias: [0.0; HIDDEN],
+        output: [0.0; HIDDEN],
+        linear: linear27,
+        shift: 0.0,
+        input: [[0.0; HIDDEN]; IOU_FEATURES],
+    })));
+
+    let make_model = |iou_head: bool, iou_bias: f32| {
+        let mut cfg = FoloV2Config::new("n", 2).unwrap();
+        cfg.iou_head = iou_head;
+        let mut m = FoloV2Model::new(cfg).unwrap();
+        m.set_imgsz(64);
+        if iou_head {
+            let _g = no_grad();
+            for lv in &m.head.levels {
+                if let Some(iou_out) = &lv.box_branch.iou_out
+                    && let Some(bias) = &iou_out.bias
+                {
+                    bias.copy_from(&Tensor::from_vec(vec![iou_bias], [1]).unwrap()).unwrap();
+                }
+            }
+        }
+        m.fused_eval_clone().unwrap()
+    };
+
+    let m_low = make_model(true, -3.5);
+    let m_high = make_model(true, 3.5);
+    let m_no_iou = make_model(false, 0.0);
+
+    let x = Tensor::full([1, 3, 64, 64], 0.45f32);
+    let (out_low, out_high, out_no_iou) = {
+        let _g = no_grad();
+        (m_low.forward(&x).unwrap(), m_high.forward(&x).unwrap(), m_no_iou.forward(&x).unwrap())
+    };
+    let nms27 = NmsConfig {
+        conf: 0.0,
+        iou: 0.78,
+        max_det: 20,
+        fusion: BoxFusion::Sebf,
+        score: ScoreRule::DflRank,
+        ..NmsConfig::val()
+    }
+    .with_rank_table(Arc::clone(&table27));
+
+    // 1. Positive vs negative IoU logits shift final DFL-Rank scores on HeadOutputV2::detections.
+    let d_low = out_low.detections(&nms27, 0.0).unwrap();
+    let d_high = out_high.detections(&nms27, 0.0).unwrap();
+    assert!(!d_low[0].is_empty() && d_low[0].len() == d_high[0].len());
+    assert!(
+        d_low[0][0].score < d_high[0][0].score,
+        "expected 27-feature IoU table to boost positive iou_logits: low={} high={}",
+        d_low[0][0].score,
+        d_high[0][0].score
+    );
+
+    // 2. Rejects iou_alpha > 0.0, score != DflRank, and models without an IoU head across all entry points.
+    assert!(out_high.detections(&nms27, 0.5).is_err());
+    assert!(DetectorOutput::from_v2(out_high.clone()).detections(&nms27, 0.5).is_err());
+    assert!(out_no_iou.detections(&nms27, 0.0).is_err());
+    assert!(DetectorOutput::from_v2(out_no_iou.clone()).detections(&nms27, 0.0).is_err());
+    assert!(out_no_iou.clone().into_head_output().detections(&nms27).is_err());
+    let bad_score_nms = NmsConfig { score: ScoreRule::None, ..nms27.clone() };
+    assert!(out_high.detections(&bad_score_nms, 0.0).is_err());
+
+    let pcfg_bad_alpha = PredictConfig {
+        imgsz: 64,
+        conf: 0.0,
+        iou_alpha: 0.5,
+        fusion: BoxFusion::Sebf,
+        score: ScoreRule::DflRank,
+        rank_table: Some(Arc::clone(&table27)),
+        ..PredictConfig::default()
+    };
+    assert!(pcfg_bad_alpha.validate().is_err());
+    let pcfg_ok = PredictConfig { iou_alpha: 0.0, ..pcfg_bad_alpha };
+    assert!(Predictor::new_v2(m_no_iou.fused_eval_clone().unwrap(), pcfg_ok.clone()).is_err());
+
+    let img = Image::new(64, 64, [115, 115, 115]);
+    let p_low =
+        Predictor::new_v2(m_low.fused_eval_clone().unwrap(), pcfg_ok.clone()).unwrap().predict(&img).unwrap();
+    let p_high =
+        Predictor::new_v2(m_high.fused_eval_clone().unwrap(), pcfg_ok).unwrap().predict(&img).unwrap();
+    assert!(!p_low.detections.is_empty() && p_low.detections[0].score < p_high.detections[0].score);
+
+    let ds: Arc<dyn Dataset> = Arc::new(
+        SyntheticDataset::new(
+            SyntheticConfig {
+                images: 1,
+                classes: vec!["circle".into(), "square".into()],
+                imgsz: 64,
+                seed: 7,
+                val_fraction: 0.0,
+                ..SyntheticConfig::default()
+            },
+            Split::Train,
+        )
+        .unwrap(),
+    );
+    let vcfg_bad_alpha =
+        ValConfig { nms: nms27.clone(), keep_detections: true, iou_alpha: 0.5, ..ValConfig::new(64, 1) };
+    assert!(validate_v2(&m_high, ds.clone(), &vcfg_bad_alpha).is_err());
+    let vcfg_ok = ValConfig { iou_alpha: 0.0, ..vcfg_bad_alpha };
+    assert!(validate_v2(&m_no_iou, ds.clone(), &vcfg_ok).is_err());
+    let v_low = validate_v2(&m_low, ds.clone(), &vcfg_ok).unwrap().detections;
+    let v_high = validate_v2(&m_high, ds, &vcfg_ok).unwrap().detections;
+    assert!(!v_low[0].1.is_empty() && v_low[0].1[0].score < v_high[0].1[0].score);
+
+    // Preset resolution rejects 27-feature IoU table on non-IoU profile or with iou_alpha > 0.
+    let prof_no_iou = Detector::from(m_no_iou).checkpoint_profile();
+    let prof_iou = Detector::from(m_high).checkpoint_profile();
+    let ov_ok = PresetOverrides {
+        score: Some(ScoreRule::DflRank),
+        iou_alpha: Some(0.0),
+        rank_table: Some(Arc::clone(&table27)),
+        ..Default::default()
+    };
+    assert!(resolve_inference(&prof_no_iou, None, folo_api::InferenceTask::Val, &ov_ok).is_err());
+    assert!(
+        resolve_inference(
+            &prof_iou,
+            None,
+            folo_api::InferenceTask::Val,
+            &PresetOverrides { iou_alpha: Some(0.5), ..ov_ok.clone() }
+        )
+        .is_err()
+    );
+    assert!(resolve_inference(&prof_iou, None, folo_api::InferenceTask::Val, &ov_ok).is_ok());
 }

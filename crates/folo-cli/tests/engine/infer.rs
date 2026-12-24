@@ -397,4 +397,109 @@ fn val_and_predict_propagate_iou_alpha_iou_rank_blend_and_batch() {
     let s0 = p_a0_b2[0]["boxes"][0]["score"].as_f64().unwrap();
     let s5 = p_a5_b2[0]["boxes"][0]["score"].as_f64().unwrap();
     assert!(s0 < s5, "expected positive iou bias to raise score at alpha=0.5: a0={s0} a0.5={s5}");
+
+    // 3. Runtime 27-feature IoU `--rank-table` and `--edge-max-area-frac` wire end-to-end on `val` and `predict`.
+    let mut linear27 = [0.0f32; 27];
+    linear27[25] = 0.3;
+    linear27[26] = 0.2;
+    let table27 = folo_vision::LoadedRankTable::Iou(Box::new(folo_vision::RankTable {
+        center: [0.0; 27],
+        gain: [1.0; 27],
+        bias: [0.0; 12],
+        output: [0.0; 12],
+        linear: linear27,
+        shift: 0.0,
+        input: [[0.0; 12]; 27],
+    }));
+    let table27_path = dir.join("rank27.json");
+    std::fs::write(&table27_path, table27.to_json_string().unwrap()).unwrap();
+
+    // 27-feature table rejects `--iou-alpha > 0` before model load and rejects a non-`iou_head` model.
+    let bad_alpha = run_err(
+        &[
+            "val",
+            "--device",
+            "cpu",
+            "--model",
+            s(&weights),
+            "--data",
+            s(&tiny.data),
+            "--score",
+            "dfl-rank",
+            "--rank-table",
+            s(&table27_path),
+            "--iou-alpha",
+            "0.5",
+        ],
+        "",
+        2,
+        "invalid_config",
+    );
+    assert!(vs(&bad_alpha["message"]).contains("--iou-alpha 0.0"));
+
+    let best = tiny.run.join("weights/best.folo");
+    let bad_no_iou = run_err(
+        &[
+            "val",
+            "--device",
+            "cpu",
+            "--model",
+            s(&best),
+            "--data",
+            s(&tiny.data),
+            "--score",
+            "dfl-rank",
+            "--rank-table",
+            s(&table27_path),
+            "--iou-alpha",
+            "0.0",
+        ],
+        "",
+        2,
+        "invalid_config",
+    );
+    assert!(vs(&bad_no_iou["message"]).contains("iou_head"));
+
+    // Valid `folo val` and `folo predict` with 27-feature `--rank-table` and `--refine-edges --edge-max-area-frac`.
+    let v_rt = run_ok(
+        &[
+            "val",
+            "--device",
+            "cpu",
+            "--model",
+            s(&weights),
+            "--data",
+            s(&tiny.data),
+            "--score",
+            "dfl-rank",
+            "--rank-table",
+            s(&table27_path),
+        ],
+        "--conf 0.001 --fusion sebf --iou-alpha 0.0 --refine-edges --edge-max-area-frac 0.25",
+    );
+    assert_eq!(v_rt[0]["rank_table_features"], json!(27));
+    assert!(v_rt[0]["rank_table"].is_string());
+    assert_eq!(v_rt[0]["refine_edges"], json!(true));
+    assert_eq!(v_rt[0]["edge_max_area_frac"], json!(0.25));
+
+    let p_rt = run_ok(
+        &[
+            "predict",
+            "--device",
+            "cpu",
+            "--model",
+            s(&weights),
+            "--score",
+            "dfl-rank",
+            "--rank-table",
+            s(&table27_path),
+            s(&src_dir),
+        ],
+        "--conf 0.0 --max-det 10 --fusion sebf --iou-alpha 0.0 --refine-edges --edge-max-area-frac 0.25",
+    );
+    let done = p_rt.last().unwrap();
+    assert_eq!(done["rank_table_features"], json!(27));
+    assert!(done["rank_table"].is_string());
+    assert_eq!(done["refine_edges"], json!(true));
+    assert_eq!(done["edge_max_area_frac"], json!(0.25));
 }

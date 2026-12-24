@@ -81,7 +81,7 @@ fn compute_letterboxes(imgs: &[&Image], rect: bool, size: [u32; 2]) -> Result<Ve
 #[derive(Clone, Copy)]
 enum ViewOutput<'a> {
     Standard { mirror: bool },
-    Edges { imgs: &'a [&'a Image], mirror: bool },
+    Edges { imgs: &'a [&'a Image], mirror: bool, max_area_frac: Option<f32> },
 }
 
 fn mirrored_letterboxes(letterboxes: &[Letterbox]) -> Vec<Letterbox> {
@@ -105,7 +105,7 @@ impl ViewOutput<'_> {
                     reflect_detections_h(dets, letterboxes);
                 }
             }
-            Self::Edges { imgs, mirror } => {
+            Self::Edges { imgs, mirror, max_area_frac } => {
                 let mirrored_lbs = mirror.then(|| mirrored_letterboxes(letterboxes));
                 let edge_lbs = mirrored_lbs.as_deref().unwrap_or(letterboxes);
                 let mut refined = false;
@@ -116,7 +116,14 @@ impl ViewOutput<'_> {
                     let (h, w) = (*h, *w);
                     if input
                         .with_f32_slice(|pixels| {
-                            crate::edges::refine_batch_planar_f32(pixels, h, w, edge_lbs, dets);
+                            crate::edges::refine_batch_planar_f32(
+                                pixels,
+                                h,
+                                w,
+                                edge_lbs,
+                                dets,
+                                max_area_frac,
+                            );
                         })
                         .is_ok()
                     {
@@ -127,9 +134,9 @@ impl ViewOutput<'_> {
                     if mirror {
                         let flipped: Vec<Image> = imgs.iter().map(|i| i.oriented(2)).collect();
                         let refs: Vec<&Image> = flipped.iter().collect();
-                        crate::edges::refine_batch(&refs, edge_lbs, dets);
+                        crate::edges::refine_batch(&refs, edge_lbs, dets, max_area_frac);
                     } else {
-                        crate::edges::refine_batch(imgs, letterboxes, dets);
+                        crate::edges::refine_batch(imgs, letterboxes, dets, max_area_frac);
                     }
                 }
                 if mirror {
@@ -153,13 +160,13 @@ impl ViewOutput<'_> {
                     reflect_detections_h(dets, letterboxes);
                 }
             }
-            Self::Edges { mirror, .. } => {
+            Self::Edges { mirror, max_area_frac, .. } => {
                 if mirror {
                     let edge_lbs = mirrored_letterboxes(letterboxes);
-                    crate::edges::refine_batch_rgb0(rgb0, h, w, &edge_lbs, dets);
+                    crate::edges::refine_batch_rgb0(rgb0, h, w, &edge_lbs, dets, max_area_frac);
                     reflect_detections_h(dets, letterboxes);
                 } else {
-                    crate::edges::refine_batch_rgb0(rgb0, h, w, letterboxes, dets);
+                    crate::edges::refine_batch_rgb0(rgb0, h, w, letterboxes, dets, max_area_frac);
                 }
             }
         }
@@ -237,6 +244,13 @@ impl Predictor {
     /// Wrap any [`Detector`] (`folo-*` or `folo2-*`), fusing it and enabling forward plans.
     pub fn from_detector(mut model: Detector, cfg: PredictConfig) -> Result<Self> {
         cfg.validate()?;
+        if cfg.rank_table.as_deref().is_some_and(crate::fusion::LoadedRankTable::is_iou_aware)
+            && !model.has_iou_head()
+        {
+            return Err(Error::Config(
+                "27-feature IoU rank_table requires a FOLO v2 model with an iou_head".into(),
+            ));
+        }
         if let Some(h) = cfg.head {
             model.set_head_mode(h)?;
         }
@@ -350,6 +364,13 @@ impl Predictor {
     /// Change the settings. `head: None` keeps the current branch.
     pub fn set_config(&mut self, cfg: PredictConfig) -> Result<()> {
         cfg.validate()?;
+        if cfg.rank_table.as_deref().is_some_and(crate::fusion::LoadedRankTable::is_iou_aware)
+            && !self.model.has_iou_head()
+        {
+            return Err(Error::Config(
+                "27-feature IoU rank_table requires a FOLO v2 model with an iou_head".into(),
+            ));
+        }
         if let Some(h) = cfg.head {
             self.model.set_head_mode(h)?;
         }
@@ -599,7 +620,11 @@ impl Predictor {
         const CPU_BATCH_CHUNK: usize = 2;
         let run = |chunk: &[&Image]| {
             let output = if edges {
-                ViewOutput::Edges { imgs: chunk, mirror: mirrored }
+                ViewOutput::Edges {
+                    imgs: chunk,
+                    mirror: mirrored,
+                    max_area_frac: self.cfg.edge_max_area_frac,
+                }
             } else {
                 ViewOutput::Standard { mirror: mirrored }
             };

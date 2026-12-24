@@ -1749,8 +1749,13 @@ Developed strictly on the 5,000-image `train2017` `train-dev` split (both `folo-
 - **`--score dfl-rank`** adds a 12-unit SiLU readout and a linear skip to the frozen loop scores.
   It uses DFL uncertainty, proposal scatter, same-class shape agreement and ambiguity between
   overlapping labels. Up to 24 senders contribute. Missing DFL entropy or stride data leaves the
-  loop scores unchanged. The weights were fit on COCO train2017 with FOLO-n v6. Use
+  loop scores unchanged. The built-in weights were fit on COCO train2017 with FOLO-n v6. Use
   `--fusion sebf --iou 0.78 --max-det 1000` to reproduce 0.39383 COCO val2017 AP at 640.
+  Custom 25-feature base or 27-feature IoU-aware readout tables trained with
+  `bench/fusion/train_rank.py` (`--json` / `.json`) can be loaded at runtime via
+  `LoadedRankTable::from_file` / `--rank-table FILE` (`NmsConfig::rank_table`). A 27-feature
+  IoU-aware table appends `(kept_iou_logit, cluster_mean_iou_logit)` from the detector's
+  `iou_head` and requires `--iou-alpha 0.0` so pre-NMS scores are not double-fused.
   See the [training, equations and validation breakdown](notes/rank-decoder.md) and
   measure the effect on your own data before selecting a threshold.
 
@@ -1776,7 +1781,10 @@ single-view detections are retained and how the final cutoff is applied.
 **One view with RGB adjustment.** [`--refine-edges`](notes/box-edges.md)
 uses a shared predictor over strips sampled along the four sides of each
 retained box. It changes coordinates after NMS while preserving the ranking.
-It runs on the host and is disabled by default.
+It runs on the host and is disabled by default. Optional scale gating via
+`edge_max_area_frac` (`--edge-max-area-frac FRAC` in `(0, 1]`) leaves any box
+whose clamped area exceeds `FRAC` of the active image area untouched so large
+objects are preserved while small and medium boxes receive edge refinement.
 
 **Four views.** With `--pyramid-sizes`, match all six pairs across
 four square passes. Merge the strongest reciprocal links first, skipping

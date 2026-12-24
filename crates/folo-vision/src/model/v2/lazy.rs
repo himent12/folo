@@ -93,6 +93,7 @@ impl FoloV2Model {
             && !self.is_training()
             && self.head.fdr.as_ref().is_none_or(|f| f.loops == 1)
             && !nms.multi_label
+            && !nms.wants_iou_logits()
             && !crate::model::lazy_gpu::is_dx12_software_adapter(device)
             && (!device.is_cpu() || self.dtype() == DType::F32)
     }

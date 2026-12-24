@@ -175,6 +175,11 @@ def main():
         action="store_true",
         help="read 30-column rows (27 features including iou_logit and cluster_mean_iou_logit) and emit a `RankTable<27>` module (or JSON)",
     )
+    p.add_argument(
+        "--json",
+        action="store_true",
+        help="emit runtime JSON format (`LoadedRankTable::from_file`) regardless of output file extension",
+    )
     p.add_argument("--steps", type=int, default=7200, help="Adam training steps (default: 7200)")
     p.add_argument("--batch", type=int, default=2048, help="mini-batch size (default: 2048)")
     p.add_argument("--seed", type=int, default=2316, help="RNG seed (default: 2316)")
@@ -196,7 +201,7 @@ def main():
         raise ValueError("Invalid feature or target in training data")
     print(f"Fitting on {len(rows):,} rows ({len(center)} features)", flush=True)
     weights = train(rows, steps=args.steps, batch=args.batch, seed=args.seed, center=center, gain=gain)
-    if args.output.suffix.lower() == ".json":
+    if args.json or args.output.suffix.lower() == ".json":
         text = compress_json(*weights, center=center, gain=gain)
     else:
         text = compress(*weights, center=center, gain=gain, as_table=args.with_iou)
