@@ -567,8 +567,9 @@ pub const ARG_CLI_REQUIRES: &[(&str, &str, &[&str])] = cmd_table! {
 /// Effective defaults for conditional `Option<T>` arguments that cannot carry clap `default_value_t`.
 pub const ARG_EFFECTIVE_DEFAULTS: &[(&str, &str, &str)] = cmd_table! {
     "folo train" => { ["auto_batch_target"]: "0.80", ["max_hours"]: "12", ["swarm_size"]: "1", ["max_preempt_retries"]: "3" },
-    "folo val" => { ["fusion_iou"]: "0.55" },
-    "folo predict" => { ["fusion_iou"]: "0.55" },
+    "folo val" => { ["fusion_iou"]: "0.75" },
+    "folo predict" => { ["fusion_iou"]: "0.75" },
+    "folo profile" => { ["max_det"]: "300" },
     "folo bench compare" => { ["min_delta"]: "0.0" },
     "folo world train" => { ["self_forcing"]: "0.2", ["terminal_oversample"]: "4" },
     "folo world eval" => { ["split"]: "val" },
@@ -597,6 +598,16 @@ pub fn effective_default(cmd_path: &str, arg_id: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn effective_defaults_match_engine_constants() {
+        for cmd in ["folo val", "folo predict"] {
+            let s = effective_default(cmd, "fusion_iou").expect("fusion_iou default");
+            let parsed: f32 = s.parse().expect("f32");
+            assert!((parsed - folo_vision::fusion::FUSION_IOU).abs() < 1e-6, "{cmd}: {s}");
+        }
+        assert_eq!(effective_default("folo profile", "max_det"), Some("300"));
+    }
 
     #[test]
     fn contains_f64_handles_inclusive_exclusive_nonfinite_and_multiple_of() {

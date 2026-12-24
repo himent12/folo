@@ -1,4 +1,4 @@
-//! Inference, evaluation, quantization, and export arguments (`val`, `predict`, `export`, `quantize`).
+//! Inference, profiling, evaluation, quantization, and export arguments (`val`, `predict`, `profile`, `export`, `quantize`).
 
 use std::path::PathBuf;
 
@@ -153,12 +153,12 @@ pub struct FusionArgs {
     #[arg(long, value_enum)]
     pub fusion: Option<FusionArg>,
     /// With --fusion: a kept box's cluster is the candidates of its class whose IoU with it is at least this [0..=1]
-    /// [default: 0.55].
+    /// [default: 0.75].
     #[arg(long)]
     pub fusion_iou: Option<f32>,
 }
 
-/// Shared device and precision options for `val` and `predict`.
+/// Shared device and precision options for `val`, `predict`, and `profile`.
 #[derive(Debug, Args)]
 pub struct InferRuntimeArgs {
     /// Device: auto, cpu or gpu:<n>.
@@ -383,9 +383,10 @@ pub struct PredictArgs {
     /// Inference preset (`fast`, `balanced`, `accurate`); explicit flags override individual preset settings.
     #[arg(long, value_enum, default_value_t = PresetArg::Balanced)]
     pub preset: PresetArg,
-    /// Per-image latency budget in milliseconds (> 0): profiles `fast`, `balanced`, and `accurate` on this device
-    /// and checkpoint before running and selects the highest-accuracy feasible preset (unless `--preset` is passed explicitly).
-    #[arg(long, value_name = "MS", conflicts_with_all = VIEW_ARGS.into_iter().chain(TILE_ARGS).chain(TTA_ARGS).chain(["fit_area", "auto_size"]))]
+    /// Per-image decoded latency budget in milliseconds (> 0; covers preprocess + inference + postprocess, excluding
+    /// image file decoding and `--save` writing): profiles `fast`, `balanced`, and `accurate` on this device and
+    /// checkpoint before running and selects the highest-accuracy feasible preset (unless `--preset` is passed explicitly).
+    #[arg(long, value_name = "MS", conflicts_with_all = VIEW_ARGS.into_iter().chain(TILE_ARGS).chain(TTA_ARGS).chain(["fit_area", "auto_size", "thresholds", "track"]))]
     pub budget_ms: Option<f64>,
     /// Confidence threshold [0..=1].
     #[arg(long, default_value_t = 0.25)]
@@ -535,7 +536,8 @@ pub struct ProfileArgs {
     /// Probe image file(s) to measure (repeatable; defaults to a deterministic 640×480 synthetic RGB probe image).
     #[arg(long = "image", value_name = "PATH")]
     pub images: Vec<PathBuf>,
-    /// Optional per-image latency budget in milliseconds (> 0) for automatic preset recommendation.
+    /// Optional per-image decoded latency budget in milliseconds (> 0; covers preprocess + inference + postprocess,
+    /// excluding image file decoding) for automatic preset recommendation.
     #[arg(long, value_name = "MS")]
     pub budget_ms: Option<f64>,
     /// Optional explicit preset override (`selected` honors this while `recommended` still reports the profile choice).

@@ -227,9 +227,32 @@ fn profile_command_and_predict_budget_ms_measure_and_recommend_presets() {
     run_err(&["predict", "--model", "none.folo", "a.jpg"], "--budget-ms 0", 2, "invalid_config");
     run_err(&["profile", "--model", s(&best), "--image", "missing-image.png"], "", 3, "path_not_found");
 
-    // Describe covers `folo profile` with accurate numeric bounds.
+    // Describe covers `folo profile`, `val`, and `predict` with accurate numeric defaults and conflicts.
     let desc = run_last(&["describe", "profile"], "");
     assert_eq!(desc["path"], "folo profile");
+    let prof_args = desc["args"].as_array().unwrap();
+    assert_eq!(prof_args.iter().find(|a| a["long"] == "--max-det").unwrap()["default"], json!("300"));
+    for cmd in ["val", "predict"] {
+        let d = run_last(&["describe", cmd], "");
+        let fi = d["args"].as_array().unwrap().iter().find(|a| a["long"] == "--fusion-iou").unwrap();
+        assert_eq!(fi["default"], json!("0.75"), "{cmd} describe fusion_iou: {fi}");
+    }
+    let pred_desc = run_last(&["describe", "predict"], "");
+    let budget_arg =
+        pred_desc["args"].as_array().unwrap().iter().find(|a| a["long"] == "--budget-ms").unwrap();
+    let budget_conflicts = budget_arg["conflicts_with"].as_array().unwrap();
+    for flag in ["--thresholds", "--track"] {
+        assert!(budget_conflicts.iter().any(|v| v == flag), "missing {flag} in {budget_conflicts:?}");
+    }
+
+    // `effective.fusion_iou` matches the advertised 0.75 default, and multi-view / fit-area `effective.rect`
+    // reflects the executed letterbox mode.
+    let paired = run_last(&["predict", "--model", s(&best), s(&img)], "--imgsz 64 --paired-imgsz 64");
+    assert_eq!(paired["effective"]["rect"], json!(false));
+    assert!((paired["effective"]["fusion_iou"].as_f64().unwrap() - 0.75).abs() < 1e-6);
+    let fit =
+        run_last(&["val", "--model", s(&best), "--data", s(&tiny.data)], "--workers 1 --imgsz 64 --fit-area");
+    assert_eq!(fit["effective"]["rect"], json!(true));
 
     // Real CPU profile with generous budget recommends Accurate and respects explicit --preset override.
     let rep = run_last(
@@ -266,7 +289,8 @@ fn profile_command_and_predict_budget_ms_measure_and_recommend_presets() {
         tight["reason"]
     );
 
-    // `folo predict --budget-ms` emits a `profile` event before predictions and applies the chosen preset.
+    // `folo predict --budget-ms` emits a `profile` event before predictions and applies the chosen preset,
+    // while honoring an explicit `--preset` override.
     let lines = run_ok(&["predict", "--model", s(&best), s(&img)], "--imgsz 64 --budget-ms 10000");
     assert_eq!(lines[0]["event"], "profile");
     assert_eq!(lines[0]["profile"]["recommended"], "accurate");
@@ -274,4 +298,42 @@ fn profile_command_and_predict_budget_ms_measure_and_recommend_presets() {
     assert_eq!(done["event"], "done");
     assert_eq!(done["preset"], "accurate");
     assert_eq!(done["effective"]["score"], "dfl-loop");
+
+    let ov_lines =
+        run_ok(&["predict", "--model", s(&best), s(&img)], "--imgsz 64 --budget-ms 10000 --preset fast");
+    assert_eq!(ov_lines[0]["profile"]["recommended"], "accurate");
+    assert_eq!(ov_lines[0]["profile"]["selected"], "fast");
+    assert_eq!(ov_lines[0]["profile"]["overridden"], json!(true));
+    assert_eq!(ov_lines.last().unwrap()["preset"], "fast");
+
+    // `val --save-thresholds` records calibration_settings and `predict --thresholds` reports score mismatches
+    // while reconciling `effective.conf` to the loaded global fallback threshold.
+    let thr_dir = TestDir::new("cli-presets-thresholds");
+    let thr_path = thr_dir.join("cal.json");
+    run_last(
+        &["val", "--model", s(&best), "--data", s(&tiny.data), "--save-thresholds", s(&thr_path)],
+        "--workers 1 --imgsz 64 --preset balanced",
+    );
+    let saved_thr: serde_json::Value = serde_json::from_slice(&std::fs::read(&thr_path).unwrap()).unwrap();
+    assert_eq!(saved_thr["calibration_settings"]["score"], json!("none"));
+    let mis = run_last(
+        &["predict", "--model", s(&best), "--thresholds", s(&thr_path), s(&img)],
+        "--imgsz 64 --preset accurate",
+    );
+    assert!(
+        mis["thresholds"]["mismatch"].as_str().is_some_and(|m| m.contains("dfl-loop")),
+        "expected score mismatch warning: {}",
+        mis["thresholds"]
+    );
+    assert!(
+        mis["effective"]["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n.as_str().is_some_and(|t| t.contains("dfl-loop"))),
+        "expected mismatch note in effective.notes: {}",
+        mis["effective"]
+    );
+    let expected_global = saved_thr["global"]["best_conf"].as_f64().unwrap();
+    assert!((mis["effective"]["conf"].as_f64().unwrap() - expected_global).abs() < 1e-6);
 }

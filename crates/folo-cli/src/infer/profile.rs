@@ -8,7 +8,7 @@ use folo_vision::Predictor;
 use folo_vision::predict::PredictConfig;
 use folo_vision::preset::{PresetOverrides, ProfileConfig, profile_predictor};
 
-use crate::bench::{not_found_err, rt_err, usage_err};
+use crate::bench::{io_err, not_found_err, rt_err, usage_err};
 use crate::cli::{ProfileArgs, bounds};
 use crate::engine::engine_error;
 use crate::output::{CliError, Out};
@@ -66,8 +66,11 @@ fn check_probe_path(path: &Path) -> Result<(), CliError> {
     if path.as_os_str().is_empty() {
         return Err(usage_err("--image path must not be empty"));
     }
-    let meta = std::fs::metadata(path).map_err(|_| {
-        not_found_err("path_not_found", format!("{} does not exist", folo_api::json::path(path)))
+    let meta = std::fs::metadata(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => {
+            not_found_err("path_not_found", format!("{} does not exist", folo_api::json::path(path)))
+        }
+        _ => io_err(format!("cannot read {}: {e}", folo_api::json::path(path))),
     })?;
     if !meta.is_file() {
         return Err(usage_err(format!("--image {} is not a file", folo_api::json::path(path)))
@@ -112,6 +115,18 @@ fn format_budget_ms(budget: f64) -> String {
     format!("{budget} ms")
 }
 
+fn format_latency_ms(ms: f64, budget: Option<f64>) -> String {
+    if ms >= 0.05 {
+        let s = format!("{ms:.2}");
+        let contradicts =
+            budget.is_some_and(|b| s.parse::<f64>().is_ok_and(|displayed| (ms <= b) != (displayed <= b)));
+        if !contradicts {
+            return format!("{s}ms");
+        }
+    }
+    format!("{ms}ms")
+}
+
 pub(super) fn print_profile_human(out: Out, report: &InferenceProfileReport) {
     let budget = report.budget_ms.map_or_else(|| "none".to_string(), format_budget_ms);
     out.human(format!(
@@ -148,9 +163,10 @@ pub(super) fn print_profile_human(out: Out, report: &InferenceProfileReport) {
         let edges = if eff.refine_edges { "+edges" } else { "" };
         let settings =
             format!("head={} fusion={} score={} iou={:.2}{edges}", eff.head, eff.fusion, eff.score, eff.iou);
+        let median = format_latency_ms(entry.median_ms, report.budget_ms);
         out.human(format!(
-            "  {label:<10} {:>7.2}ms {:>7.2}ms {:>7.2}ms {:>5.2}ms {:>5.2}ms {:>5.2}ms {:>6.1} {:>6}  {settings}",
-            entry.median_ms,
+            "  {label:<10} {:>9} {:>7.2}ms {:>7.2}ms {:>5.2}ms {:>5.2}ms {:>5.2}ms {:>6.1} {:>6}  {settings}",
+            median,
             entry.p90_ms,
             entry.p95_ms,
             entry.preprocess_ms,
@@ -231,7 +247,7 @@ pub fn profile(args: ProfileArgs, out: Out) -> Result<(), CliError> {
 
 #[cfg(test)]
 mod tests {
-    use super::format_budget_ms;
+    use super::{format_budget_ms, format_latency_ms};
 
     #[test]
     fn format_budget_ms_preserves_sub_tenth_budgets() {
@@ -239,5 +255,12 @@ mod tests {
         assert_eq!(format_budget_ms(0.25), "0.25 ms");
         assert_eq!(format_budget_ms(0.0001), "0.0001 ms");
         assert_eq!(format_budget_ms(0.9999999), "0.9999999 ms");
+    }
+
+    #[test]
+    fn format_latency_ms_never_contradicts_budget() {
+        assert_eq!(format_latency_ms(1.234, Some(10.0)), "1.23ms");
+        assert_eq!(format_latency_ms(0.0045, Some(0.004)), "0.0045ms");
+        assert_eq!(format_latency_ms(1.004, Some(1.0)), "1.004ms");
     }
 }

@@ -457,18 +457,16 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         multi_view,
         ..PresetOverrides::default()
     };
-    let resolved = resolve_inference(
-        &model.checkpoint_profile(),
-        Some(args.preset.into()),
-        folo_api::InferenceTask::Val,
-        &ov,
-    )
-    .map_err(eng)?;
-    let imgsz = if args.auto_size {
-        model.max_auto_size().map_err(eng)?
-    } else {
-        pyramid.map(|s| s[0]).unwrap_or(resolved.imgsz)
-    };
+    let mut checkpoint = model.checkpoint_profile();
+    if args.auto_size {
+        checkpoint.imgsz = model.max_auto_size().map_err(eng)?;
+    } else if let Some(sides) = pyramid {
+        checkpoint.imgsz = sides[0];
+    }
+    let resolved =
+        resolve_inference(&checkpoint, Some(args.preset.into()), folo_api::InferenceTask::Val, &ov)
+            .map_err(eng)?;
+    let imgsz = resolved.imgsz;
     if args.fit_area && !bounds::INFER_IMGSZ.contains_u64(u64::from(imgsz)) {
         return Err(invalid_config(
             "val",
@@ -572,7 +570,8 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
     .map_err(eng)?;
     let (m, cal, names) = (val_metrics(&r.report), r.thresholds(), model.classes());
     if let Some(path) = save_th {
-        thresholds::save_thresholds(path, cal, names)?;
+        let settings = thresholds::ThresholdSettings::from_resolved(&resolved);
+        thresholds::save_thresholds(path, cal, names, &settings)?;
     }
     let (mut coco, mut coco_text) = (serde_json::Value::Null, None);
     if let Some((gt, cats)) = &coco_ctx {
@@ -605,8 +604,8 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         .map(|c| json!({ "class": c.class, "name": class_name(names, c.class), "map50": c.map50, "map50_95": c.map50_95, "precision": c.precision, "recall": c.recall }))
         .collect();
     let mut effective = resolved.to_api();
-    if pyramid.is_some() {
-        effective.imgsz = imgsz;
+    if args.fit_area || args.auto_size {
+        effective.rect = true;
     }
     let mut record = json!({
         "model": json::path(&args.model), "data": json::path(&args.data), "split": split.as_str(),

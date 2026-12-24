@@ -379,9 +379,13 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
         shape.push_str(&format!(" pyramid {sides:?}"));
     }
     let model = open_model("predict", &args.model, &args.runtime, &shape)?;
-    if let Some((path, c)) = &cal {
-        super::thresholds::check_thresholds_for_model(path, c, model.classes().len())?;
+    if let Some((path, loaded)) = &cal {
+        super::thresholds::check_thresholds_for_model(path, &loaded.calibration, model.classes().len())?;
     }
+    let replaced_imgsz =
+        if args.auto_size { Some(model.max_auto_size().map_err(eng)?) } else { pyramid.map(|s| s[0]) };
+    let pre_imgsz = replaced_imgsz.or(args.imgsz).unwrap_or(model.imgsz());
+    predict_opts.validate(pre_imgsz).map_err(eng)?;
     let images = collect_images(&args.sources)?;
     let multi_view = if pyramid.is_some() {
         MultiViewMode::Pyramid
@@ -415,9 +419,12 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
         multi_view,
         ..PresetOverrides::default()
     };
-    let checkpoint = model.checkpoint_profile();
+    let mut checkpoint = model.checkpoint_profile();
+    if let Some(sz) = replaced_imgsz {
+        checkpoint.imgsz = sz;
+    }
     let (resolved, mut predictor) = if let Some(budget_ms) = args.budget_ms {
-        let base_imgsz = args.imgsz.unwrap_or(model.imgsz());
+        let base_imgsz = args.imgsz.unwrap_or(checkpoint.imgsz);
         let mut predictor =
             Predictor::from_detector(model, PredictConfig { imgsz: base_imgsz, ..PredictConfig::default() })
                 .map_err(eng)?;
@@ -442,26 +449,19 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
         let resolved =
             resolve_inference(&checkpoint, Some(args.preset.into()), folo_api::InferenceTask::Predict, &ov)
                 .map_err(eng)?;
-        let mut predictor = Predictor::from_resolved(model, &resolved).map_err(eng)?;
-        if args.auto_size {
-            let mut cfg = predictor.config().clone();
-            cfg.imgsz = predictor.detector().max_auto_size().map_err(eng)?;
-            predictor.set_config(cfg).map_err(eng)?;
-        } else if let Some(sides) = pyramid {
-            let mut cfg = predictor.config().clone();
-            cfg.imgsz = sides[0];
-            predictor.set_config(cfg).map_err(eng)?;
-        }
+        let predictor = Predictor::from_resolved(model, &resolved).map_err(eng)?;
         (resolved, predictor)
     };
     let imgsz = predictor.config().imgsz;
     predict_opts.validate(imgsz).map_err(eng)?;
     let (score_rule, head_mode) = (resolved.score, resolved.head);
-    if let Some((_, c)) = &cal {
-        predictor = predictor.with_calibrated_thresholds(c).map_err(eng)?;
+    if let Some((_, loaded)) = &cal {
+        predictor = predictor.with_calibrated_thresholds(&loaded.calibration).map_err(eng)?;
     }
-    let cal_gate =
-        cal.as_ref().filter(|(_, c)| !c.is_empty()).map(|(_, c)| (c.global.best_conf, c.per_class_map()));
+    let cal_gate = cal
+        .as_ref()
+        .filter(|(_, l)| !l.calibration.is_empty())
+        .map(|(_, l)| (l.calibration.global.best_conf, l.calibration.per_class_map()));
     if let Some(tc) = &track_cfg {
         let floor = |c| track_det_conf(c, tc.low_thresh, score_rule, head_mode);
         let mut pcfg = predictor.config().clone();
@@ -610,8 +610,25 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
         })
     };
     let mut effective = resolved.to_api();
-    if pyramid.is_some() {
-        effective.imgsz = imgsz;
+    if pyramid.is_some() || args.paired_imgsz.is_some() {
+        effective.rect = false;
+    }
+    let threshold_mismatch = cal.as_ref().and_then(|(_, loaded)| {
+        if !loaded.calibration.is_empty() {
+            effective.conf = loaded.calibration.global.best_conf;
+        }
+        super::thresholds::threshold_mismatch_note(loaded, &resolved)
+    });
+    if let Some(note) = &threshold_mismatch {
+        effective.notes.push(note.clone());
+    }
+    let track_det_floor = track_cfg.as_ref().map(|_| predictor.config().conf);
+    if let Some(floor) = track_det_floor
+        && (floor - effective.conf).abs() > 1e-7
+    {
+        effective.notes.push(format!(
+            "tracking gathers candidates down to conf {floor:.3} before ByteTrack association"
+        ));
     }
     let mut done_rec = json!({
         "event": "done", "images": done, "failed": failed, "boxes": boxes,
@@ -644,15 +661,20 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
     if tracker.is_some() {
         done_rec["tracked"] = json!(true);
         done_rec["unique_tracks"] = json!(unique_tracks.len());
+        if let Some(floor) = track_det_floor {
+            done_rec["track_det_conf"] = json!(floor);
+        }
     }
-    if let Some((path, c)) = &cal {
-        done_rec["thresholds"] = super::thresholds::predict_thresholds_json(path, c);
+    if let Some((path, loaded)) = &cal {
+        done_rec["thresholds"] =
+            super::thresholds::predict_thresholds_json(path, loaded, threshold_mismatch.as_deref());
     }
     out.record(&done_rec);
     print_effective_human(out, &effective);
     let track_note =
         if tracker.is_some() { format!(", {} unique track(s)", unique_tracks.len()) } else { String::new() };
-    let thresh_note = cal.as_ref().map_or(String::new(), |(_, c)| {
+    let thresh_note = cal.as_ref().map_or(String::new(), |(_, loaded)| {
+        let c = &loaded.calibration;
         if c.is_empty() {
             "; thresholds file empty (default conf)".into()
         } else {

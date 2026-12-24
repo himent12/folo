@@ -270,10 +270,21 @@ fn write(
     imgsz: u32,
     output: &mut OutputFile,
 ) -> Result<(), CliError> {
+    write_with_propagate(file, model, cal, imgsz, output, folo_vision::preset::propagate_coco_fit)
+}
+
+fn write_with_propagate(
+    file: &ModelFile,
+    model: &Detector,
+    cal: &Calibration,
+    imgsz: u32,
+    output: &mut OutputFile,
+    propagate: impl FnOnce(&ModelFile, &mut folo_nn::io::Metadata),
+) -> Result<(), CliError> {
     let mut meta = file.metadata().clone();
     meta.fused = true;
     meta.imgsz = imgsz;
-    folo_vision::preset::propagate_coco_fit(file, &mut meta);
+    propagate(file, &mut meta);
     cal.store(&mut meta).map_err(nn_error)?;
     let tensors = model.named_tensors().into_iter().map(|t| (t.name, t.tensor)).collect();
     output.write_with(|w| write_export(w, &meta, tensors, FloatDType::F32).map_err(nn_error))?;
@@ -435,7 +446,7 @@ fn stem_conv_name(model: &Detector) -> &'static str {
     }
 }
 
-fn eligible_conv_names(model: &Detector) -> Result<Vec<String>, CliError> {
+fn symbolic_calibration(model: &Detector) -> Result<Calibration, CliError> {
     let mut collector = BoundaryCollector { ranges: BTreeMap::new(), pending_attn_dims: None };
     let _g = folo_core::no_grad();
     match model {
@@ -448,7 +459,7 @@ fn eligible_conv_names(model: &Detector) -> Result<Vec<String>, CliError> {
             let _ = quant::walk::features_v2(m, &mut collector, &x).map_err(nn_error)?;
         }
     }
-    let dummy = Calibration {
+    Ok(Calibration {
         version: quant::VERSION_V2,
         method: Method::MinMax,
         images: 0,
@@ -457,7 +468,11 @@ fn eligible_conv_names(model: &Detector) -> Result<Vec<String>, CliError> {
         u8_stem: false,
         f32_convs: Vec::new(),
         weights: None,
-    };
+    })
+}
+
+fn eligible_conv_names(model: &Detector) -> Result<Vec<String>, CliError> {
+    let dummy = symbolic_calibration(model)?;
     let mut names: Vec<String> = quant::analyze_sensitivity_detector(model, &dummy)
         .map_err(nn_error)?
         .into_iter()
@@ -571,6 +586,76 @@ mod tests {
             assert_eq!((err.exit, err.code.as_str()), (ExitCode::Usage, "usage"), "{err:?}");
             assert!(err.message.contains("bogus.conv"), "{}", err.message);
             assert!(err.hint.as_deref().unwrap_or("").contains("examples of eligible conv names"), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn quantize_write_propagates_coco_fit_for_keyless_v1_and_v2() {
+        use folo_nn::io::Metadata;
+        use folo_test_support::TestDir;
+        use folo_vision::preset::{COCO_CLASSES, COCO_FIT_META_KEY, metadata_coco_fit};
+
+        let dir = TestDir::new("cli-quantize-coco-fit");
+        let classes: Vec<String> = COCO_CLASSES.iter().map(|s| (*s).to_string()).collect();
+        let stamp_true = |_file: &ModelFile, meta: &mut Metadata| {
+            meta.extra.insert(COCO_FIT_META_KEY.into(), "true".into());
+        };
+
+        for (tag, v2) in [("v1", false), ("v2", true)] {
+            let src = dir.join(format!("{tag}-src.folo"));
+            let mut rng = folo_core::rng::Rng::seed(13);
+            if v2 {
+                let mut m = folo_vision::FoloV2Model::with_rng(
+                    folo_vision::FoloV2Config::new("n", 80).unwrap(),
+                    &mut rng,
+                )
+                .unwrap();
+                m.set_classes(classes.clone()).unwrap();
+                m.set_imgsz(64);
+                m.eval();
+                m.fuse().unwrap();
+                m.save(&src).unwrap();
+            } else {
+                let mut m = folo_vision::FoloModel::with_rng(
+                    folo_vision::ModelConfig::new("n", 80).unwrap(),
+                    &mut rng,
+                )
+                .unwrap();
+                m.set_classes(classes.clone()).unwrap();
+                m.set_imgsz(64);
+                m.eval();
+                m.fuse().unwrap();
+                m.save(&src).unwrap();
+            }
+            let file = ModelFile::open(&src).unwrap();
+            assert_eq!(metadata_coco_fit(file.metadata()), None);
+            let det = open_cpu(&file).unwrap();
+            let mut cal = symbolic_calibration(&det).unwrap();
+            cal.images = 1;
+
+            let stamped_dst = dir.join(format!("{tag}-int8-stamped.folo"));
+            let mut out_stamped =
+                OutputFile::new("quantize", &src, Some(stamped_dst.clone()), "", "folo").unwrap();
+            write_with_propagate(&file, &det, &cal, 64, &mut out_stamped, stamp_true).unwrap();
+            out_stamped.publish().unwrap();
+            let reopened = ModelFile::open(&stamped_dst).unwrap();
+            assert_eq!(metadata_coco_fit(reopened.metadata()), Some(true), "{tag} stamped");
+
+            let unmarked_dst = dir.join(format!("{tag}-int8-unmarked.folo"));
+            let mut out_unmarked =
+                OutputFile::new("quantize", &src, Some(unmarked_dst.clone()), "", "folo").unwrap();
+            write_with_propagate(
+                &file,
+                &det,
+                &cal,
+                64,
+                &mut out_unmarked,
+                folo_vision::preset::propagate_coco_fit,
+            )
+            .unwrap();
+            out_unmarked.publish().unwrap();
+            let reopened_unmarked = ModelFile::open(&unmarked_dst).unwrap();
+            assert_eq!(metadata_coco_fit(reopened_unmarked.metadata()), None, "{tag} unmarked");
         }
     }
 }

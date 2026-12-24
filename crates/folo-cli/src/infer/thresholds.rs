@@ -3,8 +3,11 @@
 
 use std::path::Path;
 
-use folo_api::json;
+use folo_api::{InferencePreset, json};
 use folo_vision::ThresholdCalibration;
+use folo_vision::fusion::ScoreRule;
+use folo_vision::preset::ResolvedInference;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::bench::{io_err, not_found_err, rt_err, usage_err};
@@ -67,6 +70,34 @@ pub(super) fn check_save_thresholds_path(
     Ok(())
 }
 
+/// Resolved scoring context recorded alongside saved per-class F1 thresholds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct ThresholdSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<InferencePreset>,
+    pub head: String,
+    pub fusion: String,
+    pub score: String,
+}
+
+impl ThresholdSettings {
+    pub(super) fn from_resolved(resolved: &ResolvedInference) -> Self {
+        Self {
+            preset: resolved.preset,
+            head: resolved.head.as_str().into(),
+            fusion: resolved.fusion.as_str().into(),
+            score: resolved.score.as_str().into(),
+        }
+    }
+}
+
+/// A loaded thresholds file together with optional calibration settings metadata.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct LoadedThresholds {
+    pub calibration: ThresholdCalibration,
+    pub settings: Option<ThresholdSettings>,
+}
+
 pub(super) fn thresholds_json(cal: &ThresholdCalibration, classes: &[String]) -> Value {
     json!({
         "global": {
@@ -85,15 +116,18 @@ pub(super) fn save_thresholds(
     path: &Path,
     cal: &ThresholdCalibration,
     classes: &[String],
+    settings: &ThresholdSettings,
 ) -> Result<(), CliError> {
     create_parent(path)?;
-    let mut bytes = serde_json::to_vec_pretty(&thresholds_json(cal, classes))
+    let mut doc = thresholds_json(cal, classes);
+    doc["calibration_settings"] = json!(settings);
+    let mut bytes = serde_json::to_vec_pretty(&doc)
         .map_err(|e| rt_err("internal", format!("serializing thresholds JSON: {e}")))?;
     bytes.push(b'\n');
     write_atomic(path, &bytes).map_err(|e| io_err(format!("cannot write {}: {e}", json::path(path))))
 }
 
-pub(super) fn load_thresholds(path: &Path) -> Result<ThresholdCalibration, CliError> {
+pub(super) fn load_thresholds(path: &Path) -> Result<LoadedThresholds, CliError> {
     if path.as_os_str().is_empty() {
         return Err(usage_err("--thresholds file path must not be empty").hint(LOAD_HINT));
     }
@@ -117,13 +151,58 @@ pub(super) fn load_thresholds(path: &Path) -> Result<ThresholdCalibration, CliEr
         ));
     }
     let bytes = std::fs::read(path).map_err(read_err)?;
-    let cal: ThresholdCalibration = serde_json::from_slice(&bytes).map_err(|e| {
+    let raw: Value = serde_json::from_slice(&bytes).map_err(|e| {
+        bad_cfg(format!("--thresholds {shown} is not valid ThresholdCalibration JSON: {e}"), LOAD_HINT)
+    })?;
+    let cal: ThresholdCalibration = serde_json::from_value(raw.clone()).map_err(|e| {
         bad_cfg(format!("--thresholds {shown} is not valid ThresholdCalibration JSON: {e}"), LOAD_HINT)
     })?;
     cal.validate().map_err(|e| {
         bad_cfg(format!("--thresholds {shown}: {e}"), "regenerate with `folo val --save-thresholds <path>`")
     })?;
-    Ok(cal)
+    let settings = match raw.get("calibration_settings") {
+        Some(v) if !v.is_null() => {
+            Some(serde_json::from_value::<ThresholdSettings>(v.clone()).map_err(|e| {
+                bad_cfg(format!("--thresholds {shown} has invalid calibration_settings: {e}"), LOAD_HINT)
+            })?)
+        }
+        _ => None,
+    };
+    Ok(LoadedThresholds { calibration: cal, settings })
+}
+
+pub(super) fn threshold_mismatch_note(
+    loaded: &LoadedThresholds,
+    resolved: &ResolvedInference,
+) -> Option<String> {
+    if loaded.calibration.is_empty() {
+        return None;
+    }
+    match &loaded.settings {
+        Some(saved) => {
+            let (cur_score, cur_head) = (resolved.score.as_str(), resolved.head.as_str());
+            if saved.score != cur_score || saved.head != cur_head {
+                let preset_hint = saved.preset.map_or_else(
+                    || format!("--head {} --score {}", saved.head, saved.score),
+                    |p| format!("--preset {}", p.as_str()),
+                );
+                Some(format!(
+                    "thresholds were calibrated with head `{}` and score `{}` (active: head `{cur_head}`, \
+                     score `{cur_score}`); pass `{preset_hint}` or re-run `folo val --save-thresholds`",
+                    saved.head, saved.score
+                ))
+            } else {
+                None
+            }
+        }
+        None if resolved.score != ScoreRule::None => Some(format!(
+            "thresholds file has no calibration_settings (likely calibrated before presets with plain NMS), \
+             but active score rule is `{}`; pass `--preset fast` to match legacy plain-NMS scores or \
+             re-run `folo val --save-thresholds`",
+            resolved.score.as_str()
+        )),
+        None => None,
+    }
 }
 
 pub(super) fn check_thresholds_for_model(
@@ -180,11 +259,23 @@ pub(super) fn human_val_lines(
     ]
 }
 
-pub(super) fn predict_thresholds_json(path: &Path, cal: &ThresholdCalibration) -> Value {
-    json!({
+pub(super) fn predict_thresholds_json(
+    path: &Path,
+    loaded: &LoadedThresholds,
+    mismatch: Option<&str>,
+) -> Value {
+    let cal = &loaded.calibration;
+    let mut rec = json!({
         "path": crate::output::record_path(path), "active": !cal.is_empty(),
         "global_conf": cal.global.best_conf, "macro_f1": cal.macro_f1, "per_class_count": cal.per_class.len(),
-    })
+    });
+    if let Some(settings) = &loaded.settings {
+        rec["calibration_settings"] = json!(settings);
+    }
+    if let Some(msg) = mismatch {
+        rec["mismatch"] = json!(msg);
+    }
+    rec
 }
 
 #[cfg(test)]
@@ -216,18 +307,29 @@ mod tests {
         let dir = TestDir::new("cli-thresholds-roundtrip");
         let path = dir.join("nested/thresholds.json");
         let (cal, classes) = (sample_calibration(), vec!["circle".into(), "square".into()]);
-        save_thresholds(&path, &cal, &classes).unwrap();
-        assert_eq!(load_thresholds(&path).unwrap(), cal);
+        let settings = ThresholdSettings {
+            preset: Some(InferencePreset::Balanced),
+            head: "o2m".into(),
+            fusion: "sebf".into(),
+            score: "dfl-rank".into(),
+        };
+        save_thresholds(&path, &cal, &classes, &settings).unwrap();
+        let loaded = load_thresholds(&path).unwrap();
+        assert_eq!((loaded.calibration, loaded.settings), (cal.clone(), Some(settings.clone())));
         let raw: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(
-            (&raw["per_class"][0]["name"], &raw["per_class"][1]["name"]),
-            (&json!("circle"), &json!("square"))
+            (
+                &raw["per_class"][0]["name"],
+                &raw["per_class"][1]["name"],
+                &raw["calibration_settings"]["score"]
+            ),
+            (&json!("circle"), &json!("square"), &json!("dfl-rank"))
         );
 
         let mut updated = cal;
         updated.per_class[0].best_conf = 0.42;
-        save_thresholds(&path, &updated, &classes).unwrap();
-        assert_eq!(load_thresholds(&path).unwrap(), updated);
+        save_thresholds(&path, &updated, &classes, &settings).unwrap();
+        assert_eq!(load_thresholds(&path).unwrap().calibration, updated);
         let names: Vec<_> = std::fs::read_dir(path.parent().unwrap())
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
