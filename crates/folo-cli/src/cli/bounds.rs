@@ -406,6 +406,14 @@ pub const PROFILE_WARMUP: NumericBounds =
 pub const PROFILE_REPEATS: NumericBounds =
     NumericBounds::int_range(1, folo_vision::preset::MAX_PROFILE_REPEATS as u64);
 
+/// Parses a `WxH` frame dimension spec for `--stdin-rgb24`, bounding each side to `1..=8192` before allocation.
+pub fn rgb24_size(spec: &str) -> Result<[u32; 2], &'static str> {
+    const USAGE: &str = "expected WxH with each side in 1..=8192 (e.g. 1920x1080)";
+    let (w, h) = spec.split_once(['x', 'X']).ok_or(USAGE)?;
+    let side = |s: &str| s.parse::<u32>().ok().filter(|n| (1..=8192).contains(n)).ok_or(USAGE);
+    Ok([side(w)?, side(h)?])
+}
+
 /// Validated numeric bounds for CLI arguments, keyed by `(command_path, arg_id)`.
 pub const ARG_BOUNDS: &[(&str, &str, NumericBounds)] = cmd_table! {
     "folo serve" => { ["port"]: SERVE_PORT },
@@ -427,7 +435,7 @@ pub const ARG_BOUNDS: &[(&str, &str, NumericBounds)] = cmd_table! {
         ["conf", "iou", "fusion_iou", "iou_rank_blend", "track_high_thresh", "track_low_thresh", "track_new_thresh", "track_match_iou"]: UNIT_INTERVAL,
         ["iou_alpha"]: IOU_ALPHA,
         ["edge_max_area_frac"]: EDGE_MAX_AREA_FRAC,
-        ["batch", "max_det", "tile", "tile_batch", "track_min_hits"]: POSITIVE_INT,
+        ["batch", "max_det", "tile", "tile_batch", "track_min_hits", "vid_stride", "max_frames"]: POSITIVE_INT,
         ["imgsz", "paired_imgsz", "pyramid_sizes"]: INFER_IMGSZ, ["tile_overlap"]: TILE_OVERLAP,
         ["tta_scales", "budget_ms"]: POSITIVE_FLOAT,
     },
@@ -558,6 +566,7 @@ pub const ARG_REQUIRES: &[(&str, &str, &[&str])] = cmd_table! {
         ["tile_overlap", "no_tile_full_image", "tile_batch", "tile_merge"]: &["tile"],
         ["tta_scales", "no_tta_hflip"]: &["tta"],
         ["track_high_thresh", "track_low_thresh", "track_new_thresh", "track_match_iou", "track_buffer", "track_min_hits", "track_class_agnostic"]: &["track"],
+        ["reset_tags"]: &["stdin_rgb24"],
     },
     "folo bench create" => { ["images", "classes", "imgsz", "vary_aspect"]: &["generated"] },
     "folo bench compare" => { ["min_delta"]: &["fail_on_regression"] },

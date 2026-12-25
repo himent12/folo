@@ -394,13 +394,26 @@ pub struct ValArgs {
 
 /// `folo predict`.
 #[derive(Debug, Args)]
+#[command(group(clap::ArgGroup::new("input").required(true).multiple(true).args(["sources", "stdin_rgb24"])))]
 pub struct PredictArgs {
     /// Weights (.folo for `folo-*` or `folo2-*`, or a published name such as folo-n; EMA weights when the file has them).
     #[arg(long)]
     pub model: PathBuf,
-    /// Images or folders of images (searched recursively).
-    #[arg(required = true)]
-    pub sources: Vec<PathBuf>,
+    /// Images, folders (searched recursively), or HTTP/HTTPS MJPEG stream URLs.
+    pub sources: Vec<String>,
+    /// Read tightly packed RGB24 frames from stdin until EOF (1..=8192 per side).
+    /// With `--json`, flushes one frame record per processed frame immediately.
+    #[arg(long, value_name = "WxH", value_parser = super::bounds::rgb24_size, conflicts_with = "sources")]
+    pub stdin_rgb24: Option<[u32; 2]>,
+    /// With `--stdin-rgb24`: prefix each frame with a byte (`0` = continue, `1` = reset ByteTrack before this frame).
+    #[arg(long, requires = "stdin_rgb24", conflicts_with = "sources")]
+    pub reset_tags: bool,
+    /// Process every Nth frame of a stream or input list [>= 1].
+    #[arg(long, value_name = "N", default_value_t = 1)]
+    pub vid_stride: usize,
+    /// Maximum number of processed frames to emit before stopping [>= 1].
+    #[arg(long, value_name = "N")]
+    pub max_frames: Option<usize>,
     /// Inference preset (`fast`, `balanced`, `accurate`); explicit flags override individual preset settings.
     #[arg(long, value_enum, default_value_t = PresetArg::Balanced)]
     pub preset: PresetArg,
@@ -564,7 +577,7 @@ pub struct PredictArgs {
     /// With --track: allow tracks to match detections across different classes (default is class-aware).
     #[arg(long, requires = "track")]
     pub track_class_agnostic: bool,
-    /// Write annotated images (boxes coloured by class, with class id and score) to this folder.
+    /// Write annotated images (boxes coloured by class, with class id and score; per-frame PNGs in stream mode) to this folder.
     #[arg(long)]
     pub save: Option<PathBuf>,
     /// Argument ids passed explicitly on the command line (populated by `main::parse`, not a CLI flag).

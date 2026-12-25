@@ -3,7 +3,7 @@
 //! - `mod.rs`: shared model loading, arg checks, atomic writes, and `val`.
 //! - `diag.rs`: `folo val --diagnostics` / `--worst` per-image error diagnosis.
 //! - `export.rs`: `folo export` (`.folo` and ONNX with independent dynamic axes and `folo2-*` support).
-//! - `predict.rs`: `predict`, ByteTrack `--track`, recursive image walking, `--save` path checks and saving.
+//! - `predict/`: `predict` (static images/folders, `--stdin-rgb24` / `--reset-tags`, HTTP/HTTPS MJPEG streams, ByteTrack `--track`, `--save`).
 //! - `profile.rs`: `profile` (device/model preset profiler and latency-budget recommender).
 //! - `thresholds.rs`: calibrated per-class F1 threshold persistence (`--save-thresholds`) and loading (`--thresholds`).
 

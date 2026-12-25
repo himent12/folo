@@ -534,14 +534,6 @@ define_args! {
     }
 }
 
-// Bound the reusable RGB24 buffer before allocation, including on 32-bit targets.
-fn rgb24_size(spec: &str) -> Result<[u32; 2], &'static str> {
-    const USAGE: &str = "expected WxH with each side in 1..=8192 (e.g. 1920x1080)";
-    let (w, h) = spec.split_once(['x', 'X']).ok_or(USAGE)?;
-    let side = |s: &str| s.parse::<u32>().ok().filter(|n| (1..=8192).contains(n)).ok_or(USAGE);
-    Ok([side(w)?, side(h)?])
-}
-
 define_args! {
     /// `folo omni detect`.
     #[command(allow_negative_numbers = true)]
@@ -557,7 +549,7 @@ define_args! {
         pub frames: Option<PathBuf>,
         /// Read tightly packed RGB24 frames from stdin until EOF (1..=8192 per side).
         /// With `--json`, flush one frame record per input.
-        #[arg(long, value_name = "WxH", value_parser = rgb24_size)]
+        #[arg(long, value_name = "WxH", value_parser = super::bounds::rgb24_size)]
         pub stdin_rgb24: Option<[u32; 2]>,
         /// With `--stdin-rgb24`, prefix each frame with a byte (0 = continue, 1 = reset before this frame).
         #[arg(long, requires = "stdin_rgb24", conflicts_with_all = ["image", "frames", "dataset"])]
