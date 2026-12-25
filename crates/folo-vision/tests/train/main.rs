@@ -8,6 +8,7 @@ mod common;
 mod distill;
 mod harden;
 mod normuon_frontier;
+mod soft_weights;
 mod wave7;
 
 use std::path::Path;
@@ -219,7 +220,8 @@ fn schedule_config_validation_stop_early_stop_and_metadata_preservation() {
     send::<Predictor>();
 
     let img = folo_data::Image::new(64, 64, [0; 3]);
-    let samples = (0..800).map(|_| folo_data::Sample { image: img.clone(), boxes: vec![] }).collect();
+    let samples =
+        (0..800).map(|_| folo_data::Sample { image: img.clone(), boxes: vec![], weights: None }).collect();
     let classes: Vec<String> = ["a", "b", "c", "d"].map(String::from).to_vec();
     let ds = Arc::new(InMemoryDataset { samples, classes: classes.clone(), split: Split::Train });
     let cfg = TrainConfig { epochs: 30, batch: 16, imgsz: 64, workers: 0, ..TrainConfig::default() };

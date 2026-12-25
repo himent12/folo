@@ -77,6 +77,7 @@ impl TinySubStrideDataset {
             samples.push(Sample {
                 image: Image { width: 32, height: 32, data },
                 boxes: vec![BBox::new(cls, cx, cy, w, h)],
+                weights: None,
             });
         }
         Self { classes: vec!["dot_r".into(), "dot_g".into()], samples }
@@ -282,7 +283,8 @@ fn stal_min_px_lifts_sub_stride_target_on_cpu_and_gpu() {
     let model = new_model(cfg.clone(), 301);
     let x = Tensor::randn([1, 3, 32, 32], 0.0, 0.5, &mut Rng::seed(302));
     // 2x2 box centered at (6, 6): strictly between P3 (4, 12), P4 (8, 24), and P5 (16) centers.
-    let starved_targets = vec![ImageTargets { boxes: vec![Xyxy::new(5.0, 5.0, 7.0, 7.0)], labels: vec![0] }];
+    let starved_targets =
+        vec![ImageTargets { boxes: vec![Xyxy::new(5.0, 5.0, 7.0, 7.0)], labels: vec![0], weights: None }];
     let starved_norm = [[0.0f32, 0.0, 6.0 / 32.0, 6.0 / 32.0, 2.0 / 32.0, 2.0 / 32.0]];
 
     // Verify assignment starvation with `stal_min_px = 0.0` vs lifting with `stal_min_px = 16.0`.

@@ -101,12 +101,21 @@ pub(super) enum ParsedImage {
     Bad(String),
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) enum ParsedScore {
+    #[default]
+    Missing,
+    Valid(f64),
+    Invalid(String),
+}
+
 #[derive(Debug, Default, PartialEq)]
 pub(super) struct AnnFields {
     pub(super) image_id: Option<IdKey>,
     pub(super) category_id: Option<u64>,
     pub(super) bbox: ParsedBbox,
     pub(super) iscrowd: bool,
+    pub(super) score: ParsedScore,
     pub(super) text: String,
 }
 
@@ -174,6 +183,19 @@ impl Sections {
                         })
                         .map_or_else(|| ParsedBbox::Invalid(v.clone()), ParsedBbox::Valid),
                 };
+                let score = match a.get("score") {
+                    None => ParsedScore::Missing,
+                    Some(v) => match v {
+                        Value::Number(n) => {
+                            n.as_f64().map_or_else(|| ParsedScore::Invalid(n.to_string()), ParsedScore::Valid)
+                        }
+                        Value::Null => ParsedScore::Invalid("null".into()),
+                        Value::Bool(b) => ParsedScore::Invalid(b.to_string()),
+                        Value::String(s) => ParsedScore::Invalid(format!("{s:?}")),
+                        Value::Array(_) => ParsedScore::Invalid("array".into()),
+                        Value::Object(_) => ParsedScore::Invalid("object".into()),
+                    },
+                };
                 AnnFields {
                     image_id: a.get("image_id").and_then(IdKey::from_value),
                     category_id: a.get("category_id").and_then(whole_number_value),
@@ -181,6 +203,7 @@ impl Sections {
                     iscrowd: a
                         .get("iscrowd")
                         .is_some_and(|v| v.as_bool() == Some(true) || whole_number_value(v) == Some(1)),
+                    score,
                     text: String::new(),
                 }
             })
@@ -207,8 +230,17 @@ fn parse_tolerant(text: &str, read_full: bool) -> serde_json::Result<Sections> {
         .annotations
         .into_iter()
         .map(|r| {
-            serde_json::from_str(r.get())
-                .unwrap_or_else(|_| AnnFields { text: r.get().to_string(), ..Default::default() })
+            serde_json::from_str(r.get()).unwrap_or_else(|_| {
+                let mut score = ParsedScore::Missing;
+                if let Ok(fields) =
+                    serde_json::from_str::<std::collections::HashMap<Cow<'_, str>, &RawValue>>(r.get())
+                    && let Some(raw_s) = fields.get("score")
+                {
+                    score = serde_json::from_str::<ParsedScore>(raw_s.get())
+                        .unwrap_or_else(|_| ParsedScore::Invalid(raw_s.get().to_string()));
+                }
+                AnnFields { score, text: r.get().to_string(), ..Default::default() }
+            })
         })
         .collect();
     Ok(Sections { images, categories: raw.categories, annotations })
@@ -399,6 +431,7 @@ any_deser!(AnnFields, non_object(|text| AnnFields { text, ..Default::default() }
             "category_id" => a.category_id = map.next_value::<OptWholeNumber>()?.0,
             "bbox" => a.bbox = map.next_value::<ParsedBbox>()?,
             "iscrowd" => a.iscrowd = map.next_value::<IsCrowd>()?.0,
+            "score" => a.score = map.next_value::<ParsedScore>()?,
             _ => { let _ = map.next_value::<IgnoredAny>()?; }
         }
     }
@@ -446,6 +479,18 @@ any_deser!(IsCrowd, ignore(IsCrowd(false); str, unit, seq, map);
     u64(v) => IsCrowd(v == 1);
     i64(v) => IsCrowd(v == 1);
     f64(f) => IsCrowd(f == 1.0);
+);
+
+any_deser!(ParsedScore, ignore(ParsedScore::Missing;);
+    i64(v) => ParsedScore::Valid(v as f64);
+    u64(v) => ParsedScore::Valid(v as f64);
+    f64(v) => ParsedScore::Valid(v);
+    bool(v) => ParsedScore::Invalid(v.to_string());
+    str(v) => ParsedScore::Invalid(format!("{v:?}"));
+    string(v) => ParsedScore::Invalid(format!("{v:?}"));
+    unit => ParsedScore::Invalid("null".into());
+    seq(s) => { drain_seq(s)?; Ok(ParsedScore::Invalid("array".into())) }
+    map(m) => { drain_map(m)?; Ok(ParsedScore::Invalid("object".into())) }
 );
 
 enum BboxElem {

@@ -340,8 +340,16 @@ fn amp_gradients_unscale_clip_o2o_and_v2_autocast_parity() {
     let (bo, co) = out_o.o2o.clone().unwrap();
     assert!([&out_o.box_raw, &out_o.cls_raw, &bo, &co].iter().all(|t| t.dtype() == DType::F16));
     let tgts = vec![
-        folo_vision::ImageTargets { boxes: vec![folo_vision::Xyxy::new(8., 8., 40., 44.)], labels: vec![1] },
-        folo_vision::ImageTargets { boxes: vec![folo_vision::Xyxy::new(20., 4., 60., 30.)], labels: vec![0] },
+        folo_vision::ImageTargets {
+            boxes: vec![folo_vision::Xyxy::new(8., 8., 40., 44.)],
+            labels: vec![1],
+            weights: None,
+        },
+        folo_vision::ImageTargets {
+            boxes: vec![folo_vision::Xyxy::new(20., 4., 60., 30.)],
+            labels: vec![0],
+            weights: None,
+        },
     ];
     let g_o = folo_vision::detection_loss(
         &bo.to_dtype(DType::F32).unwrap(),

@@ -1,6 +1,7 @@
 // Task-aligned assigner, step 5 (docs/MODEL.md §7.3): one WG per (gt g, image b), one thread per pick.
 // Writes SLOT = (t bits, is_pos) and DENSE = [label + 1 | t bits] for owned picks (first K2 if K2 > 0).
-// Spec: K (<= 64), K2 (0 = off). Params: 0 = A, 1 = G, 2 = B·A, 3 = label off, 4 = eps, 5 = eps_free.
+// Spec: K (<= 64), K2 (0 = off), HAS_WEIGHTS (optional bool).
+// Params: 0 = A, 1 = G, 2 = B·A, 3 = label off, 4 = eps, 5 = eps_free [, 6 = weight off when HAS_WEIGHTS].
 @group(0) @binding(1) var<storage, read> PICK: array<u32>;
 @group(0) @binding(2) var<storage, read> OWN: array<u32>;
 @group(0) @binding(3) var<storage, read> META: array<u32>;
@@ -47,6 +48,9 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
         if (pos) {
             if (pu(5u) != 0u) { t = select(0.0, (m / MM[0]) * UM[0], MM[0] > 0.0); }
             else { t = m * UM[0] / (MM[0] + pf(4u)); }
+// @if HAS_WEIGHTS
+            t = t * bitcast<f32>(META[pu(6u) + gi]);
+// @endif
             let cell = b * na + a;
             DENSE[cell] = META[pu(3u) + gi] + 1u;
             DENSE[pu(2u) + cell] = bitcast<u32>(t);

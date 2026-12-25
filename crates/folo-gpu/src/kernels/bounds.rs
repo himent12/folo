@@ -99,6 +99,11 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
         "tal_topk" => {
             (1..=MAX_TOPK).contains(&u("K", 0)) && [1, 2, 4, 8, 16, 32, 64, 128].contains(&u("WG", 0))
         }
+        "tal_targets" => {
+            (1..=MAX_TOPK).contains(&u("K", 0))
+                && u("K2", 0) <= MAX_TOPK
+                && matches!(spec.get("HAS_WEIGHTS"), None | Some(SpecVal::Bool(_)))
+        }
         "det_box" => {
             let r_ok =
                 matches!(spec.get("R"), Some(SpecVal::U32(r)) if (2..=MAX_REG_MAX).contains(&(r as usize)));
@@ -412,6 +417,8 @@ mod tests {
             ("u8_to_float_scale", sp!(VEC4 = true, f16)),
             ("rgb8_hwc_to_chw_norm", sp!(VEC4 = true)),
             ("tal_topk", sp!(K = 64, WG = 16)),
+            ("tal_targets", sp!(K = 10, K2 = 0)),
+            ("tal_targets", sp!(K = 10, K2 = 1, HAS_WEIGHTS = true)),
             ("det_box", sp!(R = 16, K = 10)),
             (
                 "det_box",
@@ -589,7 +596,9 @@ mod tests {
             ("scatter", sp!(RANK = 65536)),
             ("scatter_vec4", sp!(RANK = 9)),
             ("tal_topk", sp!(K = 65)),
+            ("tal_targets", sp!(K = 0)),
             ("tal_targets", sp!(K = 10, K2 = 65536)),
+            ("tal_targets", sp!(K = 10, HAS_WEIGHTS = 1)),
             ("det_box", sp!(R = 33)),
             ("det_box", sp!(R = 1, K = 10)),
             ("det_box", sp!(R = 16, K = 0)),

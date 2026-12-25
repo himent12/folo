@@ -3,6 +3,7 @@
 
 use super::{ClassNormalize, build_normalized_map, remap_entry_boxes, unify_classes};
 use crate::convert::{format_yolo_labels, format_yolo_yaml, image_extension, mkdir};
+use crate::dataset::soft_scores::{SOFT_SCORES_FILE, format_sidecar_row, validate_entry_weights};
 use crate::dataset::{ImageEntry, LoadReport, LoadedDataset, open};
 use crate::error::{DataError, Result};
 use crate::split::{SplitConfig, stratified_indices};
@@ -125,13 +126,19 @@ fn merge_internal(datasets: &[&LoadedDataset], config: &MergeConfig) -> Result<M
         let label = format!("dataset #{ds_idx} ({})", crate::paths::shown(&ds.root));
         for split in Split::ALL {
             for e in ds.split(split).entries() {
-                let boxes = remap_entry_boxes(e, lut, &label)?;
+                let (boxes, weights) = remap_entry_boxes(e, lut, &label)?;
                 if config.drop_empty_images && boxes.is_empty() {
                     continue;
                 }
                 let item = (
                     ds_idx,
-                    ImageEntry { image: e.image.clone(), label: e.label.clone(), size: e.size, boxes },
+                    ImageEntry {
+                        image: e.image.clone(),
+                        label: e.label.clone(),
+                        size: e.size,
+                        boxes,
+                        weights,
+                    },
                 );
                 match config.splits {
                     MergeSplitPolicy::Preserve => splits[split as usize].push(item),
@@ -190,7 +197,7 @@ pub(super) fn validate_yolo_boxes(entry: &ImageEntry, num_classes: usize) -> Res
             )));
         }
     }
-    Ok(())
+    validate_entry_weights(entry)
 }
 
 fn open_exclusive(path: &Path) -> std::io::Result<std::fs::File> {
@@ -215,7 +222,7 @@ fn write_entry_resolving_os_aliases(
     ext: &str,
     img_dir: &Path,
     lbl_dir: &Path,
-) -> Result<bool> {
+) -> Result<(String, bool)> {
     crate::guard::check(&entry.image).map_err(|e| DataError::io(&entry.image, e))?;
     let label_text = format_yolo_labels(&entry.boxes);
     let (mut candidate, mut n) = (initial_stem.to_string(), 0usize);
@@ -230,7 +237,7 @@ fn write_entry_resolving_os_aliases(
                             std::fs::File::open(&entry.image).map_err(|e| DataError::io(&entry.image, e))?;
                         std::io::copy(&mut src, &mut img_file).map_err(|e| DataError::io(&img_path, e))?;
                         lbl_file.write_all(label_text.as_bytes()).map_err(|e| DataError::io(&lbl_path, e))?;
-                        return Ok(n > 0);
+                        return Ok((candidate, n > 0));
                     }
                     Err(e) => e,
                 };
@@ -312,6 +319,7 @@ pub(super) fn write_yolo_splits<T: YoloSplitItem>(
     let claim = crate::unfinished::claim(out)?;
     let (mut split_counts, mut boxes, mut renamed_collisions) = ([0usize; 3], 0usize, 0usize);
     let mut yaml_splits = String::new();
+    let mut sidecar_rows: Vec<String> = Vec::new();
 
     for split in Split::ALL {
         let items = splits[split as usize];
@@ -328,10 +336,13 @@ pub(super) fn write_yolo_splits<T: YoloSplitItem>(
 
         if resolved.iter().any(|(stem, _, _)| !stem.is_ascii()) {
             for (item, (stem, ext, already_renamed)) in items.iter().zip(&resolved) {
-                if write_entry_resolving_os_aliases(item.entry(), stem, ext, &img_dir, &lbl_dir)?
-                    && !already_renamed
-                {
+                let (final_stem, os_renamed) =
+                    write_entry_resolving_os_aliases(item.entry(), stem, ext, &img_dir, &lbl_dir)?;
+                if os_renamed && !already_renamed {
                     renamed_collisions += 1;
+                }
+                if let Some(ws) = item.entry().weights.as_deref().filter(|w| !w.is_empty()) {
+                    sidecar_rows.push(format_sidecar_row(&format!("images/{split}/{final_stem}{ext}"), ws)?);
                 }
             }
         } else {
@@ -344,6 +355,11 @@ pub(super) fn write_yolo_splits<T: YoloSplitItem>(
                     format_yolo_labels(&item.entry().boxes).as_bytes(),
                 )
             })?;
+            for (item, (stem, ext, _)) in items.iter().zip(&resolved) {
+                if let Some(ws) = item.entry().weights.as_deref().filter(|w| !w.is_empty()) {
+                    sidecar_rows.push(format_sidecar_row(&format!("images/{split}/{stem}{ext}"), ws)?);
+                }
+            }
         }
 
         let _ = writeln!(yaml_splits, "{split}: images/{split}");
@@ -354,6 +370,14 @@ pub(super) fn write_yolo_splits<T: YoloSplitItem>(
     let yaml = format_yolo_yaml(yaml_header, &yaml_splits, classes);
     mkdir(out)?;
     write_exclusive(&out.join("data.yaml"), yaml.as_bytes())?;
+    if !sidecar_rows.is_empty() {
+        let mut text = String::new();
+        for row in &sidecar_rows {
+            text.push_str(row);
+            text.push('\n');
+        }
+        write_exclusive(&out.join(SOFT_SCORES_FILE), text.as_bytes())?;
+    }
     claim.finish()?;
     Ok((split_counts, boxes, renamed_collisions))
 }
@@ -463,7 +487,13 @@ mod tests {
 
     #[test]
     fn merge_filename_collision_and_prefixes() {
-        let make = |p: &str| ImageEntry { image: PathBuf::from(p), label: None, size: None, boxes: vec![] };
+        let make = |p: &str| ImageEntry {
+            image: PathBuf::from(p),
+            label: None,
+            size: None,
+            boxes: vec![],
+            weights: None,
+        };
         let items = vec![
             (0, make("a/0001.jpg")),
             (0, make("a/unique.png")),

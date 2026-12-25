@@ -176,6 +176,8 @@ pub struct Sample {
     pub image: Image,
     /// Boxes in normalised `cx, cy, w, h`.
     pub boxes: Vec<BBox>,
+    /// Optional per-box soft confidence scores in `(0.0, 1.0]`, aligned 1:1 with `boxes` (`None` = all `1.0`).
+    pub weights: Option<Vec<f32>>,
 }
 
 /// Image file extensions folo-data reads (lower case).

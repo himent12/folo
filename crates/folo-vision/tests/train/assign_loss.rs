@@ -54,6 +54,7 @@ fn random_targets(rng: &mut Rng, counts: &[usize], nc: usize, size: f32) -> Vec<
         .map(|&g| ImageTargets {
             boxes: (0..g).map(|_| rng.bbox(size, 0.1 * size, 0.6 * size)).collect(),
             labels: (0..g).map(|_| rng.below(nc) as u32).collect(),
+            weights: None,
         })
         .collect()
 }
@@ -442,7 +443,11 @@ fn detection_loss_reference_parity_scaling_dfl_and_grad_check() {
         (
             tensor(r, &[1, 4 * R, a128_8.len()]),
             tensor(vec![0f32; 2 * a128_8.len()], &[1, 2, a128_8.len()]),
-            vec![ImageTargets { boxes: gts_p.iter().map(|g| g.scale(8., 8.)).collect(), labels: vec![0, 1] }],
+            vec![ImageTargets {
+                boxes: gts_p.iter().map(|g| g.scale(8., 8.)).collect(),
+                labels: vec![0, 1],
+                weights: None,
+            }],
         )
     };
     let (pb, pc, pt) = mk_perf(30.0);
@@ -499,8 +504,12 @@ fn detection_loss_reference_parity_scaling_dfl_and_grad_check() {
     let a_gc = make_anchors(32, 32, &[8, 16], 0.5);
     let (gbx, gcl) = random_head(&mut Rng::new(31), 2, 3, a_gc.len(), (-2.0, 2.0));
     let gtgts = [
-        ImageTargets { boxes: vec![xy(3., 4., 22., 27.), xy(14., 10., 30., 18.)], labels: vec![0, 2] },
-        ImageTargets { boxes: vec![xy(6., 2., 26., 20.)], labels: vec![1] },
+        ImageTargets {
+            boxes: vec![xy(3., 4., 22., 27.), xy(14., 10., 30., 18.)],
+            labels: vec![0, 2],
+            weights: None,
+        },
+        ImageTargets { boxes: vec![xy(6., 2., 26., 20.)], labels: vec![1], weights: None },
     ];
     let cfg = LossConfig::default();
     let gasg = assign_batch(&gbx, &gcl, &a_gc, &gtgts, &cfg).unwrap();
@@ -565,7 +574,7 @@ fn detection_loss_safety_validation_and_determinism() {
         assert!(targets_from_normalized(&[bad], 3, 320, 640).is_err());
     }
     let (zb, zc, gt) = (Tensor::zeros([2, 64, a64.len()]), Tensor::zeros([2, 3, a64.len()]), |l: u32| {
-        ImageTargets { boxes: vec![xy(0., 0., 9., 9.)], labels: vec![l] }
+        ImageTargets { boxes: vec![xy(0., 0., 9., 9.)], labels: vec![l], weights: None }
     });
     assert!(
         detection_loss(&zb, &zc, &a64, &[gt(0), gt(3)], &cfg).is_err()

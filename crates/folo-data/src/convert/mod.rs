@@ -7,6 +7,7 @@ pub use coco::{CocoExportOptions, CocoExportReport, CocoImageMode, CocoSplitRepo
 pub use voc::{VocExportOptions, VocExportReport, VocImageMode, VocSplitReport, export_voc};
 
 use crate::bbox::BBox;
+use crate::dataset::soft_scores::{SOFT_SCORES_FILE, format_sidecar_row, validate_entry_weights};
 use crate::dataset::{Dataset, ImageEntry, LoadedDataset};
 use crate::error::{DataError, Result};
 use crate::image::probe_size;
@@ -71,8 +72,15 @@ pub fn convert(ds: &LoadedDataset, out: &Path, to: Format) -> Result<Converted> 
         _ => {}
     }
 
+    for split in Split::ALL {
+        for e in ds.split(split).entries() {
+            validate_entry_weights(e)?;
+        }
+    }
+
     let claim = crate::unfinished::claim(out)?;
     let (mut splits, mut boxes, mut yaml_splits) = ([0usize; 3], 0usize, String::new());
+    let mut sidecar_rows: Vec<String> = Vec::new();
     for split in Split::ALL {
         let d = ds.split(split);
         if d.is_empty() {
@@ -88,6 +96,11 @@ pub fn convert(ds: &LoadedDataset, out: &Path, to: Format) -> Result<Converted> 
             let p = lbl_dir.join(Path::new(name).with_extension("txt"));
             std::fs::write(&p, format_yolo_labels(&e.boxes)).map_err(|err| DataError::io(&p, err))
         })?;
+        for (e, name) in d.entries().iter().zip(&names) {
+            if let Some(ws) = e.weights.as_deref().filter(|w| !w.is_empty()) {
+                sidecar_rows.push(format_sidecar_row(&format!("images/{split}/{name}"), ws)?);
+            }
+        }
         let _ = writeln!(yaml_splits, "{split}: images/{split}");
         splits[split as usize] = d.len();
         boxes += d.entries().iter().map(|e| e.boxes.len()).sum::<usize>();
@@ -100,6 +113,15 @@ pub fn convert(ds: &LoadedDataset, out: &Path, to: Format) -> Result<Converted> 
     mkdir(out)?;
     let p = out.join("data.yaml");
     std::fs::write(&p, yaml).map_err(|e| DataError::io(&p, e))?;
+    if !sidecar_rows.is_empty() {
+        let mut text = String::new();
+        for row in &sidecar_rows {
+            text.push_str(row);
+            text.push('\n');
+        }
+        let sp = out.join(SOFT_SCORES_FILE);
+        std::fs::write(&sp, text).map_err(|e| DataError::io(&sp, e))?;
+    }
     claim.finish()?;
     Ok(Converted { root: out.to_path_buf(), format: to, splits, boxes })
 }
@@ -178,6 +200,7 @@ pub(super) fn validate_common_entries(ds: &LoadedDataset, splits: &[Split]) -> R
                     )));
                 }
             }
+            validate_entry_weights(e)?;
         }
     }
     Ok(())

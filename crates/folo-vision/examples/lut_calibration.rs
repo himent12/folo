@@ -263,7 +263,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Err(format!("expected one training filename per line, got {name:?}").into());
         }
         let image = Path::new(dir).join(name);
-        entries.push(ImageEntry { image, label: None, size: None, boxes: Vec::new() });
+        entries.push(ImageEntry { image, label: None, size: None, boxes: Vec::new(), weights: None });
     }
     entries.sort_by(|a, b| a.image.cmp(&b.image));
     if entries.is_empty() || entries.windows(2).any(|w| w[0].image == w[1].image) {

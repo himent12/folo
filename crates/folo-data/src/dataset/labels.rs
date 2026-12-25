@@ -7,6 +7,10 @@ use std::collections::HashSet;
 pub(crate) struct ParsedLabels {
     pub boxes: Vec<BBox>,
     pub warnings: Vec<String>,
+    /// Total non-empty lines parsed from the label file (including dropped degenerate/duplicate lines).
+    pub raw_lines: usize,
+    /// Zero-based indices (in `0..raw_lines`, strictly increasing) of lines dropped as degenerate or duplicate.
+    pub dropped_indices: Vec<usize>,
 }
 
 /// Class ids at or above this are rejected.
@@ -202,7 +206,12 @@ pub(crate) fn parse_yolo(text: &str, num_classes: Option<usize>) -> Result<Parse
     } else {
         (text.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1).min(text.len() / 9 + 1)
     };
-    let mut out = ParsedLabels { boxes: Vec::with_capacity(est), warnings: Vec::new() };
+    let mut out = ParsedLabels {
+        boxes: Vec::with_capacity(est),
+        warnings: Vec::new(),
+        raw_lines: 0,
+        dropped_indices: Vec::new(),
+    };
     let mut dedup = BoxDedup::new(est);
     let (mut clipped, mut degenerate) = (0usize, 0usize);
     for (ln, raw) in text.lines().enumerate() {
@@ -211,15 +220,19 @@ pub(crate) fn parse_yolo(text: &str, num_classes: Option<usize>) -> Result<Parse
             continue;
         }
         let line_no = ln + 1;
+        let raw_idx = out.raw_lines;
+        out.raw_lines += 1;
         match parse_line(line, num_classes).map_err(|(_, m)| (line_no, m))? {
             Line::Degenerate { clipped: c } => {
                 clipped += usize::from(c);
                 degenerate += 1;
+                out.dropped_indices.push(raw_idx);
             }
             Line::Box { b, clipped: c } => {
                 clipped += usize::from(c);
                 if dedup.is_dup(&out.boxes, &b) {
                     out.warnings.push(format!("line {line_no}: duplicate label removed"));
+                    out.dropped_indices.push(raw_idx);
                 } else {
                     out.boxes.push(b);
                 }

@@ -15,7 +15,7 @@ static DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 /// Files of a dataset in one folder below which the folder is neither listed nor cached.
 pub const MIN_FILES: usize = 256;
 /// Version of the cached data; part of every file's header.
-pub(crate) const FORMAT: u32 = 4;
+pub(crate) const FORMAT: u32 = 5;
 const MAGIC: &[u8; 8] = b"FOLOSCAN";
 const MAX_CACHE_FILE: u64 = 1 << 30;
 const KINDS: [&str; 2] = [coco::KIND, probe::KIND];

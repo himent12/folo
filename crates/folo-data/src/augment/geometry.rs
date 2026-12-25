@@ -53,10 +53,20 @@ pub fn affine_sample(s: &Sample, m: &Affine, width: u32, height: u32, filter: &B
     if m.is_identity() && s.image.width == width && s.image.height == height {
         return s.clone();
     }
-    Sample {
-        image: warp_affine(&s.image, m, width, height, [PAD_VALUE; 3]),
-        boxes: transform_boxes(&s.boxes, s.image.width, s.image.height, m, width, height, filter),
-    }
+    let mut boxes = s.boxes.clone();
+    let mut weights = s.weights.clone();
+    transform_boxes_in_place(
+        &mut boxes,
+        weights.as_mut(),
+        None,
+        s.image.width,
+        s.image.height,
+        m,
+        width,
+        height,
+        filter,
+    );
+    Sample { image: warp_affine(&s.image, m, width, height, [PAD_VALUE; 3]), boxes, weights }
 }
 
 /// Transforms normalised boxes of a `src_w x src_h` image through `m` into normalised boxes of `width x height`.
@@ -84,7 +94,7 @@ fn transform_boxes_with_areas(
     filter: &BoxFilter,
 ) -> Vec<BBox> {
     let mut out = boxes.to_vec();
-    transform_boxes_in_place(&mut out, orig_areas, src_w, src_h, m, width, height, filter);
+    transform_boxes_in_place(&mut out, None, orig_areas, src_w, src_h, m, width, height, filter);
     out
 }
 
@@ -257,10 +267,11 @@ impl<'a> BoxTransform<'a> {
     }
 }
 
-/// Transforms `boxes` in place without allocating a second `Vec<BBox>`.
+/// Transforms `boxes` (and optional aligned `weights`) in place without allocating a second `Vec<BBox>`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn transform_boxes_in_place(
     boxes: &mut Vec<BBox>,
+    mut weights: Option<&mut Vec<f32>>,
     orig_areas: Option<&[f32]>,
     src_w: u32,
     src_h: u32,
@@ -272,21 +283,33 @@ pub(crate) fn transform_boxes_in_place(
     if let Some(areas) = orig_areas {
         assert_eq!(areas.len(), boxes.len(), "orig_areas length must match boxes length");
     }
+    if let Some(ws) = weights.as_deref() {
+        assert_eq!(ws.len(), boxes.len(), "weights length must match boxes length");
+    }
     if boxes.is_empty() {
         return;
     }
     let Some(xf) = BoxTransform::new(src_w, src_h, m, width, height, filter) else {
         boxes.clear();
+        if let Some(ws) = weights {
+            ws.clear();
+        }
         return;
     };
     let mut write = 0usize;
     for read in 0..boxes.len() {
         if let Some(t) = xf.map(&boxes[read], orig_areas.map(|a| a[read])) {
             boxes[write] = t;
+            if let Some(ws) = weights.as_deref_mut() {
+                ws[write] = ws[read];
+            }
             write += 1;
         }
     }
     boxes.truncate(write);
+    if let Some(ws) = weights {
+        ws.truncate(write);
+    }
 }
 
 /// Builds the YOLO-style random affine for a `src_w x src_h` input rendered into `out_w x out_h`: centre, rotate and
@@ -322,9 +345,11 @@ pub fn random_affine(s: &Sample, out_w: u32, out_h: u32, cfg: &AugmentConfig, rn
 /// [`random_affine`] of the sample whose image is `plane`'s source image ([`Plane::render`]) and whose boxes are
 /// `boxes`, without rendering it (mosaic tiles are warped where they lie). When `orig_areas` is provided, each box's
 /// `min_area_ratio` check uses `orig_areas[i] * |det(m)|` as its unclipped area.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn random_affine_plane(
     plane: &Plane,
     boxes: &[BBox],
+    weights: Option<&[f32]>,
     orig_areas: Option<&[f32]>,
     out_w: u32,
     out_h: u32,
@@ -334,12 +359,26 @@ pub(crate) fn random_affine_plane(
     let (w, h) = (plane.width, plane.height);
     let m = random_affine_matrix(w, h, out_w, out_h, cfg, rng);
     if m.is_identity() && (w, h) == (out_w, out_h) {
-        return Sample { image: plane.render(), boxes: boxes.to_vec() };
+        return Sample {
+            image: plane.render(),
+            boxes: boxes.to_vec(),
+            weights: weights.map(<[f32]>::to_vec),
+        };
     }
-    Sample {
-        image: warp_plane(plane, &m, out_w, out_h),
-        boxes: transform_boxes_with_areas(boxes, orig_areas, w, h, &m, out_w, out_h, &cfg.box_filter()),
-    }
+    let mut out_boxes = boxes.to_vec();
+    let mut out_weights = weights.map(<[f32]>::to_vec);
+    transform_boxes_in_place(
+        &mut out_boxes,
+        out_weights.as_mut(),
+        orig_areas,
+        w,
+        h,
+        &m,
+        out_w,
+        out_h,
+        &cfg.box_filter(),
+    );
+    Sample { image: warp_plane(plane, &m, out_w, out_h), boxes: out_boxes, weights: out_weights }
 }
 
 /// Mirrors an image left to right in place.
@@ -415,7 +454,7 @@ pub(crate) fn resize_fit_rect(s: Sample, out_w: u32, out_h: u32) -> Sample {
     }
     let image = crate::resize::resize(&s.image, nw, nh);
     crate::buffers::recycle(s.image.data);
-    Sample { image, boxes: s.boxes }
+    Sample { image, boxes: s.boxes, weights: s.weights }
 }
 
 #[cfg(test)]
@@ -505,7 +544,7 @@ mod tests {
     ) -> Vec<BBox> {
         let out = transform_boxes_with_areas(b, areas, src[0], src[1], m, out_sz[0], out_sz[1], f);
         let mut ip = b.to_vec();
-        transform_boxes_in_place(&mut ip, areas, src[0], src[1], m, out_sz[0], out_sz[1], f);
+        transform_boxes_in_place(&mut ip, None, areas, src[0], src[1], m, out_sz[0], out_sz[1], f);
         assert_eq!(out, ip);
         out
     }
@@ -577,6 +616,7 @@ mod tests {
             let orig = Sample {
                 image: Image { width: w, height: h, data },
                 boxes: vec![BBox::new(0, 0.25, 0.3, 0.2, 0.4)],
+                weights: None,
             };
             let (mut lr, mut ud) = (orig.clone(), orig.clone());
             flip_lr(&mut lr);
@@ -592,12 +632,14 @@ mod tests {
         let mut ov_ud = Sample {
             image: Image { width: 1, height: 2, data: vec![1, 2, 3, 4, 5, 6, 7, 8, 9] },
             boxes: vec![BBox::new(0, 0.5, 0.25, 0.2, 0.2)],
+            weights: None,
         };
         flip_ud(&mut ov_ud);
         assert_eq!(ov_ud.image.data, vec![4, 5, 6, 1, 2, 3, 7, 8, 9]);
         let mut ov_lr = Sample {
             image: Image { width: 2, height: 1, data: vec![1, 2, 3, 4, 5, 6, 9, 9, 9] },
             boxes: vec![],
+            weights: None,
         };
         flip_lr(&mut ov_lr);
         assert_eq!(ov_lr.image.data, vec![4, 5, 6, 1, 2, 3, 9, 9, 9]);
@@ -605,6 +647,7 @@ mod tests {
             let mut s = Sample {
                 image: Image { width: w, height: h, data: Vec::new() },
                 boxes: vec![BBox::new(0, 0.25, 0.5, 0.2, 0.2)],
+                weights: None,
             };
             flip_lr(&mut s);
             assert!((s.boxes[0].cx - 0.75).abs() < 1e-6);
@@ -612,14 +655,16 @@ mod tests {
         assert!(
             std::panic::catch_unwind(|| flip_ud(&mut Sample {
                 image: Image { width: 1, height: 4, data: vec![1; 9] },
-                boxes: vec![]
+                boxes: vec![],
+                weights: None,
             }))
             .is_err()
         );
         assert!(
             std::panic::catch_unwind(|| flip_lr(&mut Sample {
                 image: Image { width: 4, height: 2, data: vec![1; 6] },
-                boxes: vec![]
+                boxes: vec![],
+                weights: None,
             }))
             .is_err()
         );
@@ -652,7 +697,7 @@ mod tests {
                 && both(&boxes, None, [100, 100], &singular, [64, 64], &PERM).is_empty()
         );
         let warped = affine_sample(
-            &Sample { image: Image::new(32, 32, [200, 10, 20]), boxes },
+            &Sample { image: Image::new(32, 32, [200, 10, 20]), boxes, weights: None },
             &singular,
             32,
             32,

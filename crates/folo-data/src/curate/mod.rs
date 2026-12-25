@@ -15,6 +15,7 @@ pub use merge::{
 use crate::bbox::BBox;
 use crate::convert::{Converted, convert};
 use crate::dataset::labels::BoxDedup;
+use crate::dataset::soft_scores::validate_entry_weights;
 use crate::dataset::{ImageEntry, LoadReport, LoadedDataset};
 use crate::error::{DataError, Result};
 use crate::image::probe_size;
@@ -292,24 +293,29 @@ fn lookup_class(lut: &[Option<u32>], class: u32, image: &Path, prefix: Option<&s
     })
 }
 
-/// Remaps an entry's boxes using `lut` and deduplicates exact duplicate boxes in O(B) average time.
+/// Remaps an entry's boxes (and optional aligned weights) using `lut` and deduplicates exact duplicate boxes.
 pub(super) fn remap_entry_boxes(
     entry: &ImageEntry,
     lut: &[Option<u32>],
     dataset_label: &str,
-) -> Result<Vec<BBox>> {
+) -> Result<(Vec<BBox>, Option<Vec<f32>>)> {
+    validate_entry_weights(entry)?;
     let mut out = Vec::with_capacity(entry.boxes.len());
+    let mut out_w = entry.weights.as_ref().map(|w| Vec::with_capacity(w.len()));
     let mut dedup = BoxDedup::new(entry.boxes.len());
-    for b in &entry.boxes {
+    for (idx, b) in entry.boxes.iter().enumerate() {
         let Some(new_class) = lookup_class(lut, b.class, &entry.image, Some(dataset_label))? else {
             continue;
         };
         let nb = BBox { class: new_class, ..*b };
         if !dedup.is_dup(&out, &nb) {
             out.push(nb);
+            if let (Some(dst), Some(src)) = (out_w.as_mut(), entry.weights.as_deref()) {
+                dst.push(src[idx]);
+            }
         }
     }
-    Ok(out)
+    Ok((out, out_w.filter(|w| !w.is_empty())))
 }
 
 /// Remaps, unifies, or drops classes on an opened [`LoadedDataset`], compacting surviving class IDs to `0..n`.
@@ -323,9 +329,15 @@ pub fn remap_classes(dataset: &LoadedDataset, config: &RemapConfig) -> Result<Lo
         let entries = dataset.split(split).entries();
         let mut kept = Vec::with_capacity(entries.len());
         for e in entries {
-            let boxes = remap_entry_boxes(e, lut, &label)?;
+            let (boxes, weights) = remap_entry_boxes(e, lut, &label)?;
             if !(config.drop_empty_images && boxes.is_empty()) {
-                kept.push(ImageEntry { image: e.image.clone(), label: e.label.clone(), size: e.size, boxes });
+                kept.push(ImageEntry {
+                    image: e.image.clone(),
+                    label: e.label.clone(),
+                    size: e.size,
+                    boxes,
+                    weights,
+                });
             }
         }
         splits[split as usize] = kept;
@@ -384,10 +396,12 @@ pub fn filter_dataset(dataset: &LoadedDataset, config: &FilterConfig) -> Result<
             continue;
         }
         let entries = dataset.split(split).entries();
-        let mut prefiltered: Vec<(usize, Vec<BBox>)> = Vec::with_capacity(entries.len());
+        let mut prefiltered: Vec<(usize, Vec<BBox>, Option<Vec<f32>>)> = Vec::with_capacity(entries.len());
         for (idx, e) in entries.iter().enumerate() {
+            validate_entry_weights(e)?;
             let mut boxes = Vec::with_capacity(e.boxes.len());
-            for b in &e.boxes {
+            let mut weights = e.weights.as_ref().map(|w| Vec::with_capacity(w.len()));
+            for (bi, b) in e.boxes.iter().enumerate() {
                 let Some(new_class) = lookup_class(&class_lut, b.class, &e.image, None)? else { continue };
                 if has_area_bounds
                     && (!b.w.is_finite()
@@ -399,16 +413,19 @@ pub fn filter_dataset(dataset: &LoadedDataset, config: &FilterConfig) -> Result<
                     continue;
                 }
                 boxes.push(BBox { class: new_class, ..*b });
+                if let (Some(dst), Some(src)) = (weights.as_mut(), e.weights.as_deref()) {
+                    dst.push(src[bi]);
+                }
             }
             if !(config.drop_empty_images && boxes.is_empty()) {
-                prefiltered.push((idx, boxes));
+                prefiltered.push((idx, boxes, weights));
             }
         }
 
         let resolved_sizes: Vec<Option<(u32, u32)>> = if has_img_bounds || has_px_bounds {
             prefiltered
                 .par_iter()
-                .map(|(idx, boxes)| {
+                .map(|(idx, boxes, _)| {
                     let e = &entries[*idx];
                     if !(has_img_bounds || (has_px_bounds && !boxes.is_empty())) {
                         return Ok(e.size);
@@ -435,11 +452,11 @@ pub fn filter_dataset(dataset: &LoadedDataset, config: &FilterConfig) -> Result<
                 })
                 .collect::<Result<_>>()?
         } else {
-            prefiltered.iter().map(|(idx, _)| entries[*idx].size).collect()
+            prefiltered.iter().map(|(idx, _, _)| entries[*idx].size).collect()
         };
 
         kept.clear();
-        for ((idx, mut boxes), sz) in prefiltered.into_iter().zip(resolved_sizes) {
+        for ((idx, mut boxes, mut weights), sz) in prefiltered.into_iter().zip(resolved_sizes) {
             let e = &entries[idx];
             if has_img_bounds
                 && let Some((iw, ih)) = sz
@@ -452,17 +469,36 @@ pub fn filter_dataset(dataset: &LoadedDataset, config: &FilterConfig) -> Result<
             }
             if has_px_bounds && let Some((iw, ih)) = sz {
                 let (fw, fh) = (iw as f32, ih as f32);
-                boxes.retain(|b| {
-                    b.w.is_finite()
+                let mut write = 0usize;
+                for read in 0..boxes.len() {
+                    let b = boxes[read];
+                    if b.w.is_finite()
                         && b.h.is_finite()
                         && b.w >= 0.0
                         && b.h >= 0.0
                         && !out_of_bounds(b.w * fw, config.min_box_width_px, config.max_box_width_px)
                         && !out_of_bounds(b.h * fh, config.min_box_height_px, config.max_box_height_px)
-                });
+                    {
+                        boxes[write] = b;
+                        if let Some(ws) = weights.as_mut() {
+                            ws[write] = ws[read];
+                        }
+                        write += 1;
+                    }
+                }
+                boxes.truncate(write);
+                if let Some(ws) = weights.as_mut() {
+                    ws.truncate(write);
+                }
             }
             if !(config.drop_empty_images && boxes.is_empty()) {
-                kept.push(ImageEntry { image: e.image.clone(), label: e.label.clone(), size: sz, boxes });
+                kept.push(ImageEntry {
+                    image: e.image.clone(),
+                    label: e.label.clone(),
+                    size: sz,
+                    boxes,
+                    weights: weights.filter(|w| !w.is_empty()),
+                });
             }
         }
         splits[split as usize] = std::mem::take(&mut kept);

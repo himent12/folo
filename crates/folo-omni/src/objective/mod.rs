@@ -174,7 +174,7 @@ impl OmniObjective {
         #[cfg(target_arch = "wasm32")]
         guard_wasm32_gpu_readback(images_neg1_to_1.device(), "compute_vision_only_step_with_rng")?;
         let (det_t, _) =
-            self.compute_vision_only_step_tensor(model, images_neg1_to_1, targets, o2m_w, rng)?;
+            self.compute_vision_only_step_tensor(model, images_neg1_to_1, targets, None, o2m_w, rng)?;
         let det_val = with_autocast(false, || -> Result<f32> {
             Ok(det_t.detach().to_device(Device::Cpu)?.item::<f32>()?)
         })?;
@@ -191,10 +191,11 @@ impl OmniObjective {
         model: &FoloOmniModel,
         images_neg1_to_1: &Tensor,
         targets: &[[f32; 6]],
+        target_weights: Option<&[f32]>,
         o2m_w: f32,
         rng: Option<&mut Rng>,
     ) -> Result<(Tensor, bool)> {
-        let img_targets = parse_vision_targets(model, images_neg1_to_1, targets)?;
+        let img_targets = parse_vision_targets(model, images_neg1_to_1, targets, target_weights)?;
         let head = if model.is_training()
             && self.config.feature_style_jitter_prob > 0.0
             && let Some(r) = rng

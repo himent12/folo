@@ -5,6 +5,7 @@ use std::io::{Read, Write};
 use std::path::Path;
 
 use crate::convert::image_extension;
+use crate::dataset::soft_scores::{SOFT_SCORES_FILE, format_sidecar_row, validate_entry_weights};
 use crate::dataset::{Dataset, LoadedDataset};
 use crate::error::{DataError, Result};
 use crate::{BBox, Split};
@@ -87,21 +88,32 @@ fn visit(ds: &LoadedDataset, mut f: impl FnMut(&str, Content) -> Result<()>) -> 
             crate::paths::shown(&ds.root)
         )));
     }
+    for split in Split::ALL {
+        for e in ds.split(split).entries() {
+            validate_entry_weights(e)?;
+        }
+    }
     f("data.yaml", Content::Text(&yaml(ds)))?;
     let mut label = String::new();
+    let mut sidecar = String::new();
     for split in Split::ALL {
         let d = ds.split(split);
         let digits = MIN_DIGITS.max(d.len().saturating_sub(1).to_string().len());
         for (i, e) in d.entries().iter().enumerate() {
+            let img_rel = format!("images/{split}/{i:0digits$}.{}", image_extension(&e.image));
             let len = std::fs::metadata(&e.image).map_err(|err| DataError::io(&e.image, err))?.len();
-            f(
-                &format!("images/{split}/{i:0digits$}.{}", image_extension(&e.image)),
-                Content::File(&e.image, len),
-            )?;
+            f(&img_rel, Content::File(&e.image, len))?;
             label.clear();
             write_label(&mut label, &e.boxes);
             f(&format!("labels/{split}/{i:0digits$}.txt"), Content::Text(&label))?;
+            if let Some(ws) = e.weights.as_deref().filter(|w| !w.is_empty()) {
+                sidecar.push_str(&format_sidecar_row(&img_rel, ws)?);
+                sidecar.push('\n');
+            }
         }
+    }
+    if !sidecar.is_empty() {
+        f(SOFT_SCORES_FILE, Content::Text(&sidecar))?;
     }
     Ok(())
 }

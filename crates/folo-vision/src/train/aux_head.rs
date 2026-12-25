@@ -206,10 +206,11 @@ mod tests {
 
     fn tiny_targets() -> Vec<ImageTargets> {
         vec![
-            ImageTargets { boxes: vec![Xyxy::new(8.0, 8.0, 28.0, 28.0)], labels: vec![0] },
+            ImageTargets { boxes: vec![Xyxy::new(8.0, 8.0, 28.0, 28.0)], labels: vec![0], weights: None },
             ImageTargets {
                 boxes: vec![Xyxy::new(20.0, 16.0, 52.0, 48.0), Xyxy::new(4.0, 32.0, 20.0, 56.0)],
                 labels: vec![1, 2],
+                weights: None,
             },
         ]
     }

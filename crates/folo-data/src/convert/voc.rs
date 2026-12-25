@@ -225,7 +225,18 @@ fn validate_voc_inputs(ds: &LoadedDataset, splits: &[Split], opts: &VocExportOpt
             "invalid Pascal VOC <folder> value ({folder:?}): must be non-empty, trimmed, single-line, valid XML 1.0 text"
         )));
     }
-    validate_common_entries(ds, splits)
+    validate_common_entries(ds, splits)?;
+    for &split in splits {
+        for e in ds.split(split).entries() {
+            if e.weights.as_deref().is_some_and(|w| !w.is_empty()) {
+                return Err(DataError::Config(format!(
+                    "cannot export dataset with per-box soft weights to Pascal VOC ({} carries soft scores; Pascal VOC XML has no score field — export to YOLO or COCO instead)",
+                    crate::paths::shown(&e.image)
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn sanitize_voc_stem_and_ext(p: &Path) -> (String, String) {

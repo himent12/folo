@@ -23,6 +23,7 @@ fn make_vision_batch(fill: f32) -> Batch {
         images_u8: Vec::new(),
         shape: [1, 3, 32, 32],
         targets: vec![[0.0, 0.0, 0.5, 0.5, 0.25, 0.25]],
+        target_weights: None,
         meta: Vec::new(),
         vfm_target: None,
         vfm_mask: None,
@@ -100,6 +101,7 @@ fn encode_vision_batch_chunked_matches_unsplit_and_validates_lengths() {
         images_u8: Vec::new(),
         shape: [3, 3, 32, 32],
         targets: Vec::new(),
+        target_weights: None,
         meta: Vec::new(),
         vfm_target: None,
         vfm_mask: None,
@@ -209,4 +211,37 @@ fn non_finite_microbatch_and_fused_gpu_amp_overflow_skip_and_recover() {
             assert_eq!(tr.step_count(), 1);
         }
     }
+}
+
+#[test]
+fn vision_microbatch_applies_soft_target_weights_when_gamma_enabled() {
+    let mk = |gamma: f32| {
+        let (dir, mut tr) = make_vis_trainer(Device::Cpu, false, 1, 0.0);
+        let mut ocfg = tr.cfg.objective.clone();
+        ocfg.loss_cfg.pseudo_weight_gamma = gamma;
+        tr.cfg.objective = ocfg.clone();
+        tr.objective = crate::objective::OmniObjective::new(ocfg).unwrap();
+        (dir, tr)
+    };
+    let batch_none = make_vision_batch(0.4);
+    let batch_one = Batch { target_weights: Some(vec![1.0]), ..make_vision_batch(0.4) };
+    let batch_soft = Batch { target_weights: Some(vec![0.25]), ..make_vision_batch(0.4) };
+
+    // Active gamma > 0: `weight = 1.0` matches unweighted `None`, while `weight = 0.25` scales the loss.
+    let (_d1, mut tr_none) = mk(1.5);
+    let (_d2, mut tr_one) = mk(1.5);
+    let (_d3, mut tr_soft) = mk(1.5);
+    let l_none = tr_none.step_vision_batch(&batch_none).unwrap().det;
+    let l_one = tr_one.step_vision_batch(&batch_one).unwrap().det;
+    let l_soft = tr_soft.step_vision_batch(&batch_soft).unwrap().det;
+    assert!(l_none.is_finite() && l_one.is_finite() && l_soft.is_finite());
+    assert!((l_none - l_one).abs() < 1e-6, "w=1.0 ({l_one}) must match unweighted ({l_none})");
+    assert!((l_soft - l_one).abs() > 1e-4, "w=0.25 ({l_soft}) must differ from w=1.0 ({l_one})");
+
+    // Disabled gamma == 0: `batch.target_weights` is ignored bit-identically.
+    let (_d4, mut tr_g0_none) = mk(0.0);
+    let (_d5, mut tr_g0_soft) = mk(0.0);
+    let g0_none = tr_g0_none.step_vision_batch(&batch_none).unwrap().det;
+    let g0_soft = tr_g0_soft.step_vision_batch(&batch_soft).unwrap().det;
+    assert_eq!(g0_none.to_bits(), g0_soft.to_bits(), "gamma=0 must ignore target_weights bit-identically");
 }

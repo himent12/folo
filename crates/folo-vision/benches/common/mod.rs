@@ -69,6 +69,7 @@ impl Rng {
             .map(|_| ImageTargets {
                 boxes: (0..gts).map(|_| self.bbox(size, min_side, max_side)).collect(),
                 labels: (0..gts).map(|_| self.below(nc) as u32).collect(),
+                weights: None,
             })
             .collect()
     }

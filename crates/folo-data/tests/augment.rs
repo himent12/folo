@@ -236,7 +236,7 @@ fn an_empty_mosaic_is_empty() {
 #[test]
 fn edge_sizes_empty_labels_oob_mosaic_and_formats_end_to_end() {
     let mut parts: Vec<Sample> = (0..4)
-        .map(|k| Sample { image: Image::new(32, 32, [(k * 50) as u8, 20, 40]), boxes: vec![] })
+        .map(|k| Sample { image: Image::new(32, 32, [(k * 50) as u8, 20, 40]), boxes: vec![], weights: None })
         .collect();
     parts[0].boxes.push(BBox::new(0, 0.9, 0.9, 0.6, 0.6));
     let mut rng_peek = Rng::new(17);
@@ -252,6 +252,7 @@ fn edge_sizes_empty_labels_oob_mosaic_and_formats_end_to_end() {
         .map(|(k, (w, h))| Sample {
             image: Image::new(w, h, [(k * 40 + 10) as u8, 80, 160]),
             boxes: if k % 2 == 0 { vec![] } else { vec![BBox::new(0, 0.5, 0.5, 0.5, 0.5)] },
+            weights: None,
         })
         .collect();
 
@@ -272,8 +273,12 @@ fn edge_sizes_empty_labels_oob_mosaic_and_formats_end_to_end() {
     ))
     .unwrap();
     assert_eq!(rgba_img.pixel(1, 0), [44, 55, 66]);
-    odd_samples.push(Sample { image: luma_img, boxes: vec![] });
-    odd_samples.push(Sample { image: rgba_img, boxes: vec![BBox::new(0, 0.5, 0.5, 0.6, 0.8)] });
+    odd_samples.push(Sample { image: luma_img, boxes: vec![], weights: None });
+    odd_samples.push(Sample {
+        image: rgba_img,
+        boxes: vec![BBox::new(0, 0.5, 0.5, 0.6, 0.8)],
+        weights: None,
+    });
 
     for s in &odd_samples {
         let (lb, _) = letterbox_sample(s, 32, 32, &LetterboxOptions::default());
@@ -540,6 +545,7 @@ fn photometric_ops_properties_and_zero_prob_noop() {
         let mut erased = Sample {
             image: Image::new(100, 100, [10, 20, 30]),
             boxes: vec![BBox::new(0, 0.5, 0.5, 0.8, 0.8)],
+            weights: None,
         };
         random_erasing(&mut erased, &mut Rng::new(seed));
         let painted = erased.image.data.as_chunks::<3>().0.iter().filter(|&&p| p == [PAD_VALUE; 3]).count();

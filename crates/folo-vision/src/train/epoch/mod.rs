@@ -15,7 +15,7 @@ use super::distill_step::{
 use super::feed;
 use super::{BatchSource, MAX_AMP_SKIPS, MAX_NONFINITE_BATCHES, Trainer};
 use crate::error::{Error, Result};
-use crate::loss::{BoxLossKind, LossConfig, device_loss_supported, targets_from_normalized};
+use crate::loss::{BoxLossKind, LossConfig, device_loss_supported, targets_from_normalized_with_weights};
 
 struct RestoreGrad(Vec<(Tensor, bool)>);
 impl Drop for RestoreGrad {
@@ -108,7 +108,9 @@ impl Trainer {
                 c.trim_pool_to_budget(c.dynamic_shape_pool_budget());
             }
             prev_hw = Some((bh, bw));
-            let mut targets = targets_from_normalized(&batch.targets, n, bw, bh)?;
+            let tw =
+                (loss_cfg.pseudo_weight_gamma > 0.0).then_some(batch.target_weights.as_deref()).flatten();
+            let mut targets = targets_from_normalized_with_weights(&batch.targets, tw, n, bw, bh)?;
             // The distance for each side is d + margin. Keep the border even at
             // the edge of the canvas so decoding can undo it without moving the centre.
             let margin = self.model.dfl_margin() as f32;

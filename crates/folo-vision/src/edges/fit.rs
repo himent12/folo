@@ -115,6 +115,7 @@ fn export_rgb_edge_rows() -> Result<(), Box<dyn std::error::Error>> {
             label: None,
             size: None,
             boxes: vec![],
+            weights: None,
         })
         .collect();
     let part = FileDataset::new(Split::Train, model.classes().to_vec(), entries);

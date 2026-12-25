@@ -46,8 +46,9 @@ fn sample_batch(seed: u64) -> (Tensor, Tensor, folo_vision::decode::Anchors, Vec
         ImageTargets {
             boxes: vec![Xyxy::new(6., 6., 14., 14.), Xyxy::new(20., 18., 58., 56.)],
             labels: vec![0, 2],
+            weights: None,
         },
-        ImageTargets { boxes: vec![Xyxy::new(10., 28., 22., 38.)], labels: vec![1] },
+        ImageTargets { boxes: vec![Xyxy::new(10., 28., 22., 38.)], labels: vec![1], weights: None },
     ];
     (
         Tensor::randn([2, 64, anchors.len()], 0., 1.2, &mut rng),
@@ -485,6 +486,7 @@ fn wave7_safety_validation_resume_and_gpu_distill_regressions() {
                 .map(|px| folo_data::Sample {
                     image: folo_data::Image::new(64, 64, [px; 3]),
                     boxes: vec![folo_data::BBox::new(0, 0.5, 0.5, 0.4, 0.4)],
+                    weights: None,
                 })
                 .to_vec(),
             classes: vec!["circle".into(), "square".into()],

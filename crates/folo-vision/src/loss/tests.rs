@@ -89,9 +89,10 @@ fn fused_matches_composite() {
         ImageTargets {
             boxes: vec![Xyxy::new(10.0, 12.0, 60.0, 70.0), Xyxy::new(40.0, 5.0, 90.0, 40.0)],
             labels: vec![1, 4],
+            weights: None,
         },
         ImageTargets::default(),
-        ImageTargets { boxes: vec![Xyxy::new(20.0, 30.0, 34.0, 41.0)], labels: vec![0] },
+        ImageTargets { boxes: vec![Xyxy::new(20.0, 30.0, 34.0, 41.0)], labels: vec![0], weights: None },
     ];
     let cfg = LossConfig::default();
     let asg = assign_batch(&bx, &cx, &anchors, &targets, &cfg).unwrap();
@@ -170,6 +171,7 @@ fn new_losses_finite_diff_and_edge_cases() {
     let targets = vec![ImageTargets {
         boxes: vec![Xyxy::new(10.0, 12.0, 46.0, 50.0), Xyxy::new(22.0, 18.0, 34.0, 30.0)],
         labels: vec![0, 1],
+        weights: None,
     }];
     let eps = 1e-3f32;
     let assert_fd = |base: &[f32], idxs: &[usize], ana: &[f32], eval: &dyn Fn(Vec<f32>) -> f32| {
@@ -290,8 +292,8 @@ fn vfl_qfl_and_focal_specializations_parity_grad_and_edge_cases() {
         Tensor::rand_uniform([b, nc, a], -4.0, 3.0, &mut rng),
     );
     let targets = vec![
-        ImageTargets { boxes: vec![Xyxy::new(8.0, 8.0, 40.0, 44.0)], labels: vec![1] },
-        ImageTargets { boxes: vec![Xyxy::new(16.0, 12.0, 56.0, 52.0)], labels: vec![3] },
+        ImageTargets { boxes: vec![Xyxy::new(8.0, 8.0, 40.0, 44.0)], labels: vec![1], weights: None },
+        ImageTargets { boxes: vec![Xyxy::new(16.0, 12.0, 56.0, 52.0)], labels: vec![3], weights: None },
     ];
     let base_asg = assign_batch(&bx, &cx, &anchors, &targets, &LossConfig::default()).unwrap();
     assert!(base_asg.num_fg() > 0);
@@ -501,7 +503,8 @@ fn inner_ciou_wiou_v3_and_ciou_parity_grad_and_validation() {
     let mut rng = folo_core::rng::Rng::seed(99);
     let bx = Tensor::rand_uniform([1, 64, anchors.len()], 0.0, 3.0, &mut rng).requires_grad_();
     let cx = Tensor::rand_uniform([1, 3, anchors.len()], -3.0, 2.0, &mut rng).requires_grad_();
-    let targets = vec![ImageTargets { boxes: vec![Xyxy::new(10.0, 10.0, 42.0, 46.0)], labels: vec![0] }];
+    let targets =
+        vec![ImageTargets { boxes: vec![Xyxy::new(10.0, 10.0, 42.0, 46.0)], labels: vec![0], weights: None }];
     for cfg in [
         lc(|c| (c.cls_loss, c.box_loss, c.inner_ratio) = (ClsLossKind::Vfl, BoxLossKind::InnerCiou, 0.7)),
         lc(|c| {

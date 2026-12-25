@@ -91,8 +91,9 @@ fn o2o_assignment_schedule_and_dual_loss_grad_check() {
         ImageTargets {
             boxes: vec![Xyxy::new(3., 4., 22., 27.), Xyxy::new(14., 10., 30., 18.)],
             labels: vec![0, 2],
+            weights: None,
         },
-        ImageTargets { boxes: vec![Xyxy::new(6., 2., 26., 20.)], labels: vec![1] },
+        ImageTargets { boxes: vec![Xyxy::new(6., 2., 26., 20.)], labels: vec![1], weights: None },
     ];
     let (cfg_m, cfg_o) = (LossConfig::default(), LossConfig::o2o());
     let (am, ao) = (
@@ -146,8 +147,8 @@ fn o2o_grad_routing_names_io_transfer_and_topk_postproc() {
         let out = m.forward(&rand_img_tensor(2, 64, 64, 4)).unwrap();
         let (bo, co) = out.o2o.clone().unwrap();
         let targets = [
-            ImageTargets { boxes: vec![Xyxy::new(8., 8., 40., 44.)], labels: vec![1] },
-            ImageTargets { boxes: vec![Xyxy::new(20., 4., 60., 30.)], labels: vec![0] },
+            ImageTargets { boxes: vec![Xyxy::new(8., 8., 40., 44.)], labels: vec![1], weights: None },
+            ImageTargets { boxes: vec![Xyxy::new(20., 4., 60., 30.)], labels: vec![0], weights: None },
         ];
         let named = |n: &str| m.named_tensors().into_iter().find(|t| t.name == n).unwrap().tensor;
         let g = detection_loss(&bo, &co, &out.anchors, &targets, &LossConfig::o2o())

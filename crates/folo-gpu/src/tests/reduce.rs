@@ -244,8 +244,12 @@ fn detect_cached_anchors_and_subgroup_loss_match_portable() {
     let cls_t = on_dev(Tensor::from_slice(&cls_data, [b, nc, a]).unwrap(), dev);
     let anchors = AnchorTable { points: &pts, strides: &strides };
     let gts = [
-        ImageGt { boxes: &[[16.0, 16.0, 96.0, 88.0], [120.0, 40.0, 220.0, 160.0]], labels: &[0, 2] },
-        ImageGt { boxes: &[[32.0, 48.0, 160.0, 180.0]], labels: &[1] },
+        ImageGt {
+            boxes: &[[16.0, 16.0, 96.0, 88.0], [120.0, 40.0, 220.0, 160.0]],
+            labels: &[0, 2],
+            weights: None,
+        },
+        ImageGt { boxes: &[[32.0, 48.0, 160.0, 180.0]], labels: &[1], weights: None },
     ];
     let tal = TalSettings {
         topk: 10,

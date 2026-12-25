@@ -34,7 +34,7 @@ fn tiny_box_prior_matches_letterboxed_targets_in_all_box_heads_and_ema() {
     // unrounded height would give 63.70 px² and incorrectly apply the prior.
     let split = |split, boxes| {
         Arc::new(InMemoryDataset {
-            samples: vec![Sample { image: Image::new(128, 65, [0; 3]), boxes }],
+            samples: vec![Sample { image: Image::new(128, 65, [0; 3]), boxes, weights: None }],
             classes: vec!["target".into()],
             split,
         })
@@ -343,10 +343,12 @@ fn trainer_transfer_match_classes_populates_live_ema_preserves_focal_prior_and_l
                     Sample {
                         image: Image::new(64, 64, [0; 3]),
                         boxes: vec![BBox::new(0, 0.5, 0.5, 0.3, 0.3)],
+                        weights: None,
                     },
                     Sample {
                         image: Image::new(64, 64, [0; 3]),
                         boxes: vec![BBox::new(0, 0.4, 0.4, 0.2, 0.2)],
+                        weights: None,
                     },
                 ],
                 classes: classes.clone(),

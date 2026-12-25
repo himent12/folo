@@ -6,7 +6,7 @@ use super::{
     Candidate, Format, IssueKind, LabelSource, LoadReport, LoadedDataset, OpenOptions, Split, files_with_ext,
 };
 use crate::error::{DataError, Result};
-use parse::{IdKey, ParsedBbox, ParsedImage, Sections, whole_number_value};
+use parse::{IdKey, ParsedBbox, ParsedImage, ParsedScore, Sections, whole_number_value};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -79,7 +79,8 @@ struct Parsed {
     split: Split,
     path: PathBuf,
     images: Vec<ImageRow>,
-    anns: Vec<(IdKey, u64, ParsedBbox)>,
+    anns: Vec<(IdKey, u64, ParsedBbox, Option<f32>)>,
+    has_scores: bool,
 }
 
 pub(crate) fn open_jsons(
@@ -115,6 +116,7 @@ pub(crate) fn open_jsons(
                 image,
                 labels: LabelSource::PixelBoxes {
                     boxes: im.boxes,
+                    weights: im.weights,
                     declared: im.declared,
                     broken,
                     label: None,
@@ -129,8 +131,9 @@ pub(crate) fn open_jsons(
             cands,
             Some(classes.len()),
             opts,
+            None,
             &mut report,
-        ));
+        )?);
     }
     Ok(LoadedDataset::from_split_map(
         Format::Coco,
@@ -164,6 +167,7 @@ pub(crate) struct ImageAnnotations {
     pub row: usize,
     pub declared: Option<(u32, u32)>,
     pub boxes: Vec<(u32, [f32; 4])>,
+    pub weights: Option<Vec<f32>>,
     pub broken: Option<String>,
 }
 
@@ -232,7 +236,21 @@ pub(crate) fn read_annotations(
             }
         }
         let mut anns = Vec::with_capacity(sections.annotations.len());
+        let mut has_scores = false;
         for a in sections.annotations {
+            let score = match a.score {
+                ParsedScore::Missing => None,
+                ParsedScore::Valid(v) => {
+                    let ctx = format!("{} annotation score", crate::paths::shown(&path));
+                    Some(super::soft_scores::validate_score(v, &ctx)?)
+                }
+                ParsedScore::Invalid(desc) => {
+                    return Err(DataError::Format(format!(
+                        "{}: annotation `score` must be a finite number in (0.0, 1.0], got {desc}",
+                        crate::paths::shown(&path)
+                    )));
+                }
+            };
             if a.iscrowd {
                 continue;
             }
@@ -244,9 +262,12 @@ pub(crate) fn read_annotations(
                 );
                 continue;
             };
-            anns.push((img, a.category_id.unwrap_or(NO_CATEGORY), a.bbox));
+            if score.is_some() {
+                has_scores = true;
+            }
+            anns.push((img, a.category_id.unwrap_or(NO_CATEGORY), a.bbox, score));
         }
-        parsed.push(Parsed { split, path, images: imgs, anns });
+        parsed.push(Parsed { split, path, images: imgs, anns, has_scores });
     }
     if parsed.is_empty() && other_files.is_empty() {
         return Err(DataError::Format(format!(
@@ -272,15 +293,16 @@ pub(crate) fn read_annotations(
                 std::collections::hash_map::Entry::Occupied(e) => Some(*e.get()),
             })
             .collect();
-        let mut per_image = vec![(Vec::new(), None); p.images.len()];
-        for (img, cat, bbox) in &p.anns {
+        type PerImageAcc = (Vec<(u32, [f32; 4])>, Vec<f32>, Option<String>);
+        let mut per_image: Vec<PerImageAcc> = vec![(Vec::new(), Vec::new(), None); p.images.len()];
+        for (img, cat, bbox, score) in &p.anns {
             let Some(&slot) = first_row.get(img) else {
                 report.push(IssueKind::Other, &p.path, format!("annotation for unknown image id {img}"));
                 continue;
             };
             let entry = &mut per_image[slot];
             let Some(&class) = remap.get(cat) else {
-                entry.1.get_or_insert_with(|| match *cat {
+                entry.2.get_or_insert_with(|| match *cat {
                     NO_CATEGORY => "category_id is missing or not a whole number".into(),
                     cat => format!("unknown category id {cat}"),
                 });
@@ -293,6 +315,9 @@ pub(crate) fn read_annotations(
                         && *h >= 0.0 =>
                 {
                     entry.0.push((class, [*x as f32, *y as f32, (x + w) as f32, (y + h) as f32]));
+                    if p.has_scores {
+                        entry.1.push(score.unwrap_or(1.0));
+                    }
                 }
                 ParsedBbox::Valid([x, y, w, h]) => {
                     let why = if *w < 0.0 || *h < 0.0 {
@@ -300,13 +325,13 @@ pub(crate) fn read_annotations(
                     } else {
                         "coordinates out of range"
                     };
-                    entry.1.get_or_insert_with(|| format!("bad bbox [{x},{y},{w},{h}]: {why}"));
+                    entry.2.get_or_insert_with(|| format!("bad bbox [{x},{y},{w},{h}]: {why}"));
                 }
                 ParsedBbox::Missing => {
-                    entry.1.get_or_insert_with(|| "bad bbox null".into());
+                    entry.2.get_or_insert_with(|| "bad bbox null".into());
                 }
                 ParsedBbox::Invalid(v) => {
-                    entry.1.get_or_insert_with(|| format!("bad bbox {v}"));
+                    entry.2.get_or_insert_with(|| format!("bad bbox {v}"));
                 }
             }
         }
@@ -323,8 +348,14 @@ pub(crate) fn read_annotations(
                 );
                 continue;
             }
-            let (boxes, broken) = std::mem::take(&mut per_image[row]);
-            images.push(ImageAnnotations { row, declared: *declared, boxes, broken });
+            let (boxes, weights, broken) = std::mem::take(&mut per_image[row]);
+            images.push(ImageAnnotations {
+                row,
+                declared: *declared,
+                boxes,
+                weights: p.has_scores.then_some(weights),
+                broken,
+            });
         }
         drop(first_row);
         splits.push(SplitAnnotations {
@@ -555,8 +586,8 @@ mod tests {
             assert_eq!(a.annotations.len(), b.annotations.len(), "{c}");
             for (x, y) in a.annotations.iter().zip(&b.annotations) {
                 assert_eq!(
-                    (&x.image_id, x.category_id, &x.bbox, x.iscrowd),
-                    (&y.image_id, y.category_id, &y.bbox, y.iscrowd),
+                    (&x.image_id, x.category_id, &x.bbox, x.iscrowd, &x.score),
+                    (&y.image_id, y.category_id, &y.bbox, y.iscrowd, &y.score),
                     "{c}"
                 );
             }

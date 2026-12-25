@@ -225,6 +225,17 @@ fn head_gpu_fused_supported(
         return false;
     }
     let g = targets.iter().map(|t| t.boxes.len()).max().unwrap_or(0);
+    if loss_cfg.pseudo_weight_gamma > 0.0 && targets.iter().any(|t| t.weights.is_some()) {
+        let extra_meta = a
+            .checked_mul(3)
+            .and_then(|v| b.checked_mul(g).and_then(|bg| bg.checked_mul(6)).and_then(|u| v.checked_add(u)))
+            .and_then(|v| v.checked_add(b));
+        if extra_meta
+            .is_none_or(|m| m >= (u32::MAX as usize) / 4 || (m as u64) * 4 > max_storage_buffer_binding_size)
+        {
+            return false;
+        }
+    }
     if !fused_detect_dims_supported(
         b,
         a,
@@ -285,6 +296,7 @@ fn expand_targets_for_dfl_margin<'a>(
         .map(|t| ImageTargets {
             boxes: t.boxes.iter().map(|b| Xyxy::new(b.x1 - m, b.y1 - m, b.x2 + m, b.y2 + m)).collect(),
             labels: t.labels.clone(),
+            weights: t.weights.clone(),
         })
         .collect();
     Cow::Owned(expanded)
@@ -315,10 +327,13 @@ pub(super) fn compute_heads_detection_losses_batched(
         return Ok(Vec::new());
     }
     for (i, (_, targets)) in heads.iter().enumerate() {
-        ensure_omni!(
-            !targets.is_empty(),
-            "compute_heads_detection_losses_batched: empty targets for head {i}"
-        );
+        ensure_omni!(!targets.is_empty(), "det_loss: empty targets for head {i}");
+        for (im, t) in targets.iter().enumerate() {
+            if let Some(ws) = &t.weights {
+                ensure_omni!(ws.len() == t.boxes.len(), "det_loss: h{i}[{im}] weights/boxes len mismatch");
+                ensure_omni!(ws.iter().all(|w| w.is_finite()), "det_loss: h{i}[{im}] non-finite weight");
+            }
+        }
     }
 
     let gpu_ctx = heads
@@ -373,13 +388,38 @@ pub(super) fn compute_heads_detection_losses_batched(
                 let want_iou = head.iou_raw.is_some() && iou_loss_weight > 0.0;
 
                 let (o2m_loss, o2m_asg, o2o_loss) = {
-                    let tables: Vec<(Vec<[f32; 4]>, &[u32])> = targets
+                    let use_w =
+                        primary_cfg.pseudo_weight_gamma > 0.0 && targets.iter().any(|t| t.weights.is_some());
+                    type GpuGtRow<'a> = (Vec<[f32; 4]>, &'a [u32], Option<Vec<f32>>);
+                    let tables: Vec<GpuGtRow<'_>> = targets
                         .iter()
-                        .map(|t| (t.boxes.iter().map(|b| [b.x1, b.y1, b.x2, b.y2]).collect(), &t.labels[..]))
+                        .map(|t| {
+                            let ws = use_w.then(|| {
+                                t.weights.as_ref().map(|ws| {
+                                    ws.iter()
+                                        .map(|&s| {
+                                            folo_vision::assign::pseudo_gt_weight(
+                                                s,
+                                                primary_cfg.pseudo_weight_gamma,
+                                            )
+                                        })
+                                        .collect()
+                                })
+                            });
+                            (
+                                t.boxes.iter().map(|b| [b.x1, b.y1, b.x2, b.y2]).collect(),
+                                &t.labels[..],
+                                ws.flatten(),
+                            )
+                        })
                         .collect();
                     let gts: Vec<folo_gpu::detect::ImageGt<'_>> = tables
                         .iter()
-                        .map(|(boxes, labels)| folo_gpu::detect::ImageGt { boxes, labels })
+                        .map(|(boxes, labels, weights)| folo_gpu::detect::ImageGt {
+                            boxes,
+                            labels,
+                            weights: weights.as_deref(),
+                        })
                         .collect();
                     let anchor_table = folo_gpu::detect::AnchorTable {
                         points: &head.anchors.points,
@@ -647,8 +687,8 @@ mod tests {
         // Sub-8px targets (including near border) so unexpanded boxes qualify for `subcell` while
         // `dfl_margin = 4` expanded boxes (11x11 >= 8) would NOT if targets were wrongly mutated.
         let targets = vec![
-            ImageTargets { boxes: vec![Xyxy::new(1.0, 1.0, 4.0, 4.0)], labels: vec![0] },
-            ImageTargets { boxes: vec![Xyxy::new(11.0, 11.0, 14.0, 14.0)], labels: vec![2] },
+            ImageTargets { boxes: vec![Xyxy::new(1.0, 1.0, 4.0, 4.0)], labels: vec![0], weights: None },
+            ImageTargets { boxes: vec![Xyxy::new(11.0, 11.0, 14.0, 14.0)], labels: vec![2], weights: None },
         ];
         let box_c = Tensor::randn([b, 4 * reg_max, num_anchors], 0.0, 0.5, &mut rng);
         let cls_c = Tensor::randn([b, nc, num_anchors], -1.0, 0.5, &mut rng);
@@ -861,8 +901,8 @@ mod tests {
         let mut rng = Rng::seed(711);
         let reg_max = 2usize;
         let targets = vec![
-            ImageTargets { boxes: vec![Xyxy::new(1.0, 1.0, 7.0, 7.0)], labels: vec![0] },
-            ImageTargets { boxes: vec![Xyxy::new(1.0, 1.0, 7.0, 7.0)], labels: vec![1] },
+            ImageTargets { boxes: vec![Xyxy::new(1.0, 1.0, 7.0, 7.0)], labels: vec![0], weights: None },
+            ImageTargets { boxes: vec![Xyxy::new(1.0, 1.0, 7.0, 7.0)], labels: vec![1], weights: None },
         ];
         let lcfg = LossConfig { reg_max, ..LossConfig::default() };
         let mk =
@@ -944,5 +984,10 @@ mod tests {
             !nan_r[0].known_finite
                 && nan_r[0].tensor.to_device(Device::Cpu).unwrap().item::<f32>().unwrap().is_nan()
         );
+        for bad_w in [vec![0.5, 0.5], vec![f32::NAN], vec![f32::INFINITY], vec![f32::NEG_INFINITY]] {
+            let bt = [ImageTargets { weights: Some(bad_w), ..targets[0].clone() }, targets[1].clone()];
+            assert!(compute_heads_detection_losses_batched(&[(&h0_c, &bt)], &lcfg, 0.0, 0.5).is_err());
+            assert!(compute_heads_detection_losses_batched(&[(&h0_g, &bt)], &lcfg, 0.0, 0.5).is_err());
+        }
     }
 }

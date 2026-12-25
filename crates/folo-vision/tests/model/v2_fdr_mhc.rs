@@ -242,8 +242,8 @@ fn fdr_aux_box_raw_golsd_gradients_and_auto_batch_param_parity() {
         assert_eq!(aux.dims(), out.box_raw.dims());
     }
     let targets = [
-        ImageTargets { boxes: vec![Xyxy::new(10., 10., 36., 36.)], labels: vec![0] },
-        ImageTargets { boxes: vec![Xyxy::new(20., 20., 26., 26.)], labels: vec![2] },
+        ImageTargets { boxes: vec![Xyxy::new(10., 10., 36., 36.)], labels: vec![0], weights: None },
+        ImageTargets { boxes: vec![Xyxy::new(20., 20., 26., 26.)], labels: vec![2], weights: None },
     ];
     let lcfg = LossConfig {
         tal: TalConfig { stal_min_px: 16.0, ..TalConfig::default() },
@@ -350,7 +350,8 @@ fn stal_assigns_4px_and_8px_boxes_when_standard_tal_misses_them() {
         Tensor::rand_uniform([1, 64, n_a], -1.5, 2.5, &mut rng),
         Tensor::rand_uniform([1, nc, n_a], -3.0, 2.0, &mut rng),
     );
-    let targs = [ImageTargets { boxes: vec![large_box, tiny_4px, tiny_8px], labels: vec![0, 1, 2] }];
+    let targs =
+        [ImageTargets { boxes: vec![large_box, tiny_4px, tiny_8px], labels: vec![0, 1, 2], weights: None }];
     let lcfg = LossConfig {
         tal: TalConfig { min_box_size: 0.0, stal_min_px: 16.0, ..TalConfig::default() },
         ..LossConfig::default()

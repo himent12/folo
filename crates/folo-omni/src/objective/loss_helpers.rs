@@ -5,7 +5,7 @@ use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad};
 use folo_data::world::FrameBox;
 use folo_vision::boxes::Xyxy;
-use folo_vision::loss::{ImageTargets, targets_from_normalized};
+use folo_vision::loss::{ImageTargets, targets_from_normalized_with_weights};
 use folo_vision::model::v2::HeadOutputV2;
 use folo_world::WorldActionConfig;
 
@@ -448,6 +448,7 @@ pub(super) fn parse_vision_targets(
     model: &FoloOmniModel,
     images_neg1_to_1: &Tensor,
     targets: &[[f32; 6]],
+    target_weights: Option<&[f32]>,
 ) -> Result<Vec<ImageTargets>> {
     let (b, _, h, w) = images_neg1_to_1.dims4().map_err(|_| {
         OmniError::Invalid(format!(
@@ -456,7 +457,7 @@ pub(super) fn parse_vision_targets(
         ))
     })?;
     let ds = model.config().perception_downsample();
-    Ok(targets_from_normalized(targets, b, (h * ds) as u32, (w * ds) as u32)?)
+    Ok(targets_from_normalized_with_weights(targets, target_weights, b, (h * ds) as u32, (w * ds) as u32)?)
 }
 
 pub(super) fn validate_teacher_arch(

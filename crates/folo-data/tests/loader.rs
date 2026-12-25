@@ -464,6 +464,7 @@ fn batch_buffer_pooling_reuses_allocations_and_preserves_outputs() {
                 images_u8: Vec::new(),
                 shape: b.shape,
                 targets: b.targets,
+                target_weights: b.target_weights,
                 meta: b.meta,
                 vfm_target: None,
                 vfm_mask: None,
@@ -628,6 +629,7 @@ fn multi_scale_loader_determinism_boxes_pooling_and_ram_cache() {
                     data: (0..13 * 6 * 3).map(|i| ((i * 31 + k * 17) & 0xff) as u8).collect(),
                 },
                 boxes: vec![BBox::new((k % 2) as u32, 0.5, 0.5, 0.4, 0.4)],
+                weights: None,
             })
             .collect(),
         classes: ["a", "b"].map(String::from).into(),
@@ -715,6 +717,7 @@ fn rect_loader_geometry_augments_determinism_cache_and_validation() {
         samples: vec![Sample {
             image: Image::new(640, 640, [20, 200, 40]),
             boxes: vec![BBox::new(0, 0.5, 0.5, 0.25, 0.25)],
+            weights: None,
         }],
         classes: vec!["obj".into()],
         split: Split::Val,

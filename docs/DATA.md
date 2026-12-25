@@ -42,6 +42,17 @@ produces plain buffers that the trainer wraps in tensors.
 - A label file is **broken** (and its image skipped) if a value is not a finite number, a line has the wrong number of
   values, a class id is negative, fractional or `>= nc`, a size is negative, or coordinates are clearly not
   normalised.
+- Optional **per-box soft pseudo-label scores** (`dataset/soft_scores.rs`): when `<dataset_root>/soft_scores.jsonl`
+  exists (written by `bench/distill/make_pseudo_dataset.py --soft-scores`), each non-empty line is a JSON object
+  `{"file": "...", "is_pseudo": bool, "scores": [f32, ...]}` matched against each image's lexically normalized
+  root-relative path, `images/`-stripped relative path, or unambiguous basename. Duplicate keys, alias-key collisions
+  matching the same image (e.g. both `images/train/a.png` and `train/a.png` or `a.png`), and basename keys matching a
+  filename that appears more than once across any scanned split or subdirectory all fail closed with
+  `DataError::Format`.
+  Every score must be finite and in `(0.0, 1.0]`, and `scores.len()` must match the raw non-empty label line count of
+  that image (aligned through any dropped zero-size or duplicate lines; mismatches fail closed with
+  `DataError::Format`). Images absent from the sidecar (for example `val` splits or unlisted real images) stay
+  unweighted (`None`), and datasets without `soft_scores.jsonl` pay zero overhead.
 
 ### COCO
 - A file's split is the first of `train`, `val`, `test` found anywhere in its name, then in its folder's name
@@ -60,9 +71,12 @@ produces plain buffers that the trainer wraps in tensors.
   reported (`other`).
 - COCO files are parsed in a single streaming pass (`dataset/coco/`: `mod.rs`, `parse.rs`) without
   building `serde_json::Value` trees for `images` or `annotations` and without double-scanning huge `segmentation`
-  arrays — reading only `image_id`, `category_id`, `bbox` and `iscrowd`, validating UTF-8 up front across the entire
-  file, and isolating an overflowing numeric field in a single row via per-entry fallback so the rest of the split is
-  retained. The official COCO folder (`annotations/`, `train2017/`, `val2017/`) opens directly; see examples/coco.
+  arrays — reading only `image_id`, `category_id`, `bbox`, `iscrowd`, and optional `score`, validating UTF-8 up front
+  across the entire file, and isolating an overflowing numeric field in a single row via per-entry fallback so the rest
+  of the split is retained. When any annotation carries `"score"` (e.g. from `make_pseudo_dataset.py --soft-scores`),
+  every present score must be finite in `(0.0, 1.0]` (invalid scores fail with `DataError::Format`); omitted scores in
+  a mixed real + pseudo split default to `1.0`, while splits with no `"score"` fields carry `None` with zero overhead.
+  The official COCO folder (`annotations/`, `train2017/`, `val2017/`) opens directly; see examples/coco.
 - `read_coco_ground_truth(json)` reads one instances file strictly, with what the loader drops (crowd regions, the
   `area` field and boxes in f64, image and category ids); `open_coco_ground_truth(path, split)` does that for a
   split's file and resolves every image's path exactly as the loader does, so dataset entries match COCO images by
@@ -104,13 +118,17 @@ an open keeps what it learnt in `dir` and the next one reuses it (`dataset/cache
 
 - **Per folder** (`dir-<hash>.bin`, keyed by the folder's canonical path, links resolved; a folder that cannot be
   canonicalised or whose path is not UTF-8 is not cached): every image's probe result (its size, or
-  the codec's message when it cannot be decoded) and every YOLO label's parse (boxes and warnings, or why it is
-  broken, with the class count it was checked against), each with the file's length and modification time. One
+  the codec's message when it cannot be decoded) and every YOLO label's sidecar-independent raw parse (boxes,
+  warnings, raw non-empty line count, and dropped line indices, or why it is broken, with the class count it was
+  checked against), each with the file's length and modification time. One
   directory read gives those for every file of the folder (free on Windows, where a `stat` opens the file), and a
-  file is reused only while both match. IO errors are never cached, and files modified in the last 2 s are not
-  cached (a same-tick rewrite could keep both).
+  file is reused only while both match. When `soft_scores.jsonl` is present, per-image sidecar alignment runs in
+  memory after the cache lookup so editing or deleting `soft_scores.jsonl` takes effect immediately without
+  re-reading `.txt` files or poisoning sibling images that share a label stem. IO errors are never cached, and files
+  modified in the last 2 s are not cached (a same-tick rewrite could keep both).
 - **Per COCO annotation set** (`coco-<hash>.bin`, keyed by the JSON paths as given and canonical, and the wanted
-  splits): everything derived from the JSON files alone (classes, issues, each image's boxes), reused only while
+  splits): everything derived from the JSON files alone (classes, issues, each image's boxes and optional soft
+  weights), reused only while
   every JSON file keeps its length and modification time. The image folder is still chosen and the images still
   checked against the disk (through the per-folder entries) at every open.
 
@@ -203,7 +221,9 @@ rebuilds its dataset indexes then). Nothing installs one by default; `folo mcp
   background images keep balanced representation across splits.
 - `convert::convert(&loaded, out, Format::Yolo | Format::Coco | Format::Voc)` writes an opened dataset in the target
   format (images copied unchanged, stems made unique per split for YOLO/COCO and whitespace-free/unique across all
-  splits for VOC, COCO category ids 1-based; VOC export writes classic 1-based inclusive integer `<bndbox>`
+  splits for VOC, COCO category ids 1-based; YOLO export and curation writers emit `soft_scores.jsonl` and COCO export
+  writes per-annotation `"score"` whenever entries carry soft weights, omitting both on unweighted datasets, while VOC
+  export fails closed with `DataError::Config` if any exported entry carries soft weights; VOC export writes classic 1-based inclusive integer `<bndbox>`
   coordinates by rounding widths `>= 1` px to `[round(x1) + 1, round(x2)]` and collapsing sub-pixel boxes to a
   1-pixel box at `floor(midpoint) + 1`, and requires single-line trimmed non-empty class names; the CLI supports
   `--to yolo | coco | voc` on `folo dataset convert`, `folo dataset split`, and `folo dataset filter`).
@@ -251,6 +271,8 @@ lies on disk:
   h`, normalised, each `f32` in its shortest exact decimal; an empty file for an image without boxes). `<index>` is
   the image's 0-based place in its split, zero-padded to 7 digits (more for larger splits), so names sort in
   dataset order;
+- `soft_scores.jsonl` (when any entry carries non-empty per-box soft weights, keyed by `images/<split>/<index>.<ext>`;
+  omitted on unweighted datasets);
 - ustar headers with mode `0644`, owner 0 and modification time 0, so the bytes depend only on the dataset; the
   end-of-archive marker last.
 
@@ -398,7 +420,10 @@ sample per rank. All workers keep the full dataset for augmentations that draw o
 - Batches: `images` is `n * 3 * s * s` `f32` in `0..1` (`NCHW`, RGB), or, with `u8_images`, `images_u8` holds the same
   pixels as `u8` (`value / 255` is the float; a quarter of the bytes, for a GPU that converts them itself, as the
   trainer and validation do on a GPU) and `images` is empty. `shape = [n, 3, s, s]`, `targets` rows are
-  `[batch_idx, class, cx, cy, w, h]` normalised to the network input, `meta` has the dataset index, original size,
+  `[batch_idx, class, cx, cy, w, h]` normalised to the network input, `target_weights` (`Option<Vec<f32>>`) is aligned
+  1:1 with `targets` when any sample in the batch carries per-box soft scores (`Sample::weights`, propagated in lockstep
+  through letterbox, mosaic, affine, copy-paste, mixup, flips, and random erasing; `None` with zero overhead on
+  standard unweighted datasets), and `meta` has the dataset index, original size,
   letterbox ratio and pad of each image.
 - The epoch order is a shuffle seeded by `(seed, epoch)`; sample position `p` draws all its randomness from
   `Rng::derive(&[seed, epoch, p])`. Workers claim positions from a shared `Gate` (tracking one active `current_batch`

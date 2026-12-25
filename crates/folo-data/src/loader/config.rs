@@ -165,6 +165,9 @@ pub struct Batch {
     pub shape: [usize; 4],
     /// One row per box: `[batch_idx, class, cx, cy, w, h]`, coordinates normalised to the network input.
     pub targets: Vec<[f32; 6]>,
+    /// Optional per-box soft confidence scores in `(0.0, 1.0]` aligned 1:1 with [`Batch::targets`].
+    /// `None` when no sample in the batch carries soft weights (zero overhead on unweighted datasets).
+    pub target_weights: Option<Vec<f32>>,
     /// Per image: dataset index, original size, letterbox ratio and pad.
     pub meta: Vec<ImageMeta>,
     /// Optional aligned stride-32 P5 VFM target features (`[B, C_vfm, H/32, W/32]` contiguous `f32`, NCHW)

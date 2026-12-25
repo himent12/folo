@@ -81,10 +81,10 @@ pub(crate) enum ImageProbe {
     Corrupt(String),
 }
 
-/// What parsing a YOLO label file gave.
+/// What parsing a YOLO label file gave (independent of any `soft_scores.jsonl` sidecar).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum LabelParse {
-    Parsed { boxes: Vec<BBox>, warnings: Vec<String> },
+    Parsed { boxes: Vec<BBox>, warnings: Vec<String>, raw_lines: u32, dropped_indices: Vec<u32> },
     Broken(String),
 }
 
@@ -220,13 +220,15 @@ fn encode(d: &DirCache) -> Vec<u8> {
         e.stamp(*s);
         e.u64(nc.unwrap_or(u64::MAX));
         match p {
-            LabelParse::Parsed { boxes, warnings } => {
+            LabelParse::Parsed { boxes, warnings, raw_lines, dropped_indices } => {
                 e.u8(0);
                 e.slice(boxes, |e, b| {
                     e.u32(b.class);
                     e.f32s([b.cx, b.cy, b.w, b.h]);
                 });
                 e.slice(warnings, |e, w| e.str(w));
+                e.u32(*raw_lines);
+                e.slice(dropped_indices, |e, &idx| e.u32(idx));
             }
             LabelParse::Broken(m) => {
                 e.u8(1);
@@ -253,14 +255,23 @@ fn decode(bytes: &[u8]) -> Option<DirCache> {
         let (name, s) = (d.str()?.to_string(), d.stamp()?);
         let nc = Some(d.u64()?).filter(|&n| n != u64::MAX);
         let p = match d.u8()? {
-            0 => LabelParse::Parsed {
-                boxes: d.vec(20, |d| {
+            0 => {
+                let boxes = d.vec(20, |d| {
                     let class = d.u32()?;
                     let [cx, cy, w, h] = d.f32s()?;
                     Some(BBox::new(class, cx, cy, w, h))
-                })?,
-                warnings: d.vec(8, |d| Some(d.str()?.to_string()))?,
-            },
+                })?;
+                let warnings = d.vec(8, |d| Some(d.str()?.to_string()))?;
+                let raw_lines = d.u32()?;
+                let dropped_indices = d.vec(4, |d| d.u32())?;
+                let valid = dropped_indices.windows(2).all(|w| w[0] < w[1])
+                    && dropped_indices.last().is_none_or(|&last| last < raw_lines)
+                    && boxes.len().checked_add(dropped_indices.len()) == Some(raw_lines as usize);
+                if !valid {
+                    return None;
+                }
+                LabelParse::Parsed { boxes, warnings, raw_lines, dropped_indices }
+            }
             1 => LabelParse::Broken(d.str()?.to_string()),
             _ => return None,
         };

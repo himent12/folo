@@ -225,7 +225,14 @@ fn voc_cand(
     Resolved::Cand(
         Candidate {
             image,
-            labels: LabelSource::PixelBoxes { boxes, declared, broken, label, source_kind: "XML" },
+            labels: LabelSource::PixelBoxes {
+                boxes,
+                weights: None,
+                declared,
+                broken,
+                label,
+                source_kind: "XML",
+            },
         },
         sources,
     )
@@ -384,7 +391,7 @@ fn open_voc_inner(
                 }
             }
         }
-        built.insert(split, build_entries(candidates, Some(classes.len()), opts, &mut report));
+        built.insert(split, build_entries(candidates, Some(classes.len()), opts, None, &mut report)?);
     }
 
     Ok(LoadedDataset::from_split_map(

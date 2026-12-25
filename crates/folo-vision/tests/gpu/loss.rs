@@ -34,7 +34,7 @@ pub(crate) fn case(seed: u64, size: u32, nc: usize) -> (Anchors, Tensor, Tensor,
             boxes.push(Xyxy::new(last.x1 + 1.5, last.y1 - 1.0, last.x2 + 2.0, last.y2 + 0.5));
             labels.push(0);
         }
-        targets.push(ImageTargets { boxes, labels });
+        targets.push(ImageTargets { boxes, labels, weights: None });
     }
     (anchors, box_raw, cls_raw, targets)
 }
@@ -43,7 +43,7 @@ pub(crate) fn single_anchor(pt: [f32; 2], stride: f32) -> Anchors {
     Anchors { points: vec![pt], strides: vec![stride], ..Default::default() }
 }
 pub(crate) fn single_gt(x1: f32, y1: f32, x2: f32, y2: f32) -> Vec<ImageTargets> {
-    vec![ImageTargets { boxes: vec![Xyxy::new(x1, y1, x2, y2)], labels: vec![0] }]
+    vec![ImageTargets { boxes: vec![Xyxy::new(x1, y1, x2, y2)], labels: vec![0], weights: None }]
 }
 pub(crate) fn side_pattern(pat: &[f32], a: usize) -> Tensor {
     let r = pat.len();
@@ -172,7 +172,7 @@ pub(crate) fn check_case(
     check_parity(dev, &anc, (&bx, &cx), &tgts, cfg, opts, tag)
 }
 
-fn gpu_loss_settings(
+pub(crate) fn gpu_loss_settings(
     cfg: &LossConfig,
     cls_loss: folo_gpu::detect::ClsLossKind,
 ) -> folo_gpu::detect::LossSettings {
@@ -315,7 +315,7 @@ fn gpu_loss_edge_cases_fallback_jacobians_and_validation() {
     let gts: Vec<_> = boxes
         .iter()
         .zip(&tgts)
-        .map(|(b, t)| folo_gpu::detect::ImageGt { boxes: b, labels: &t.labels })
+        .map(|(b, t)| folo_gpu::detect::ImageGt { boxes: b, labels: &t.labels, weights: None })
         .collect();
     let at = folo_gpu::detect::AnchorTable { points: &anc.points, strides: &anc.strides };
     let s = gpu_loss_settings(&cfg, folo_gpu::detect::ClsLossKind::Bce);
@@ -434,7 +434,7 @@ fn gpu_loss_edge_cases_fallback_jacobians_and_validation() {
             &on_dev(&bx32, dev),
             &on_dev(&cx32, dev),
             &at32,
-            &[folo_gpu::detect::ImageGt { boxes: &[[2., 2., 26., 26.]], labels: &[0] }],
+            &[folo_gpu::detect::ImageGt { boxes: &[[2., 2., 26., 26.]], labels: &[0], weights: None }],
             &gpu_loss_settings(&LossConfig { mal_gamma: 1.0, ..cfg }, folo_gpu::detect::ClsLossKind::Vfl)
         )
         .is_err()

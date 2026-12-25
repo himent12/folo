@@ -411,10 +411,14 @@ impl OmniTrainer {
         };
         let (det_t, det_known_finite) = {
             let _amp = self.cfg.amp.then(folo_core::autocast);
+            let target_weights = (self.objective.config().loss_cfg.pseudo_weight_gamma > 0.0)
+                .then_some(batch.target_weights.as_deref())
+                .flatten();
             self.objective.compute_vision_only_step_tensor(
                 &self.model,
                 &model_in,
                 &batch.targets,
+                target_weights,
                 o2m_w,
                 self.rng.streams.get_mut("omni"),
             )?
