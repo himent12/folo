@@ -96,6 +96,7 @@ pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfi
         ] {
             root.entry(key).or_insert(serde_json::Value::Null);
         }
+        root.entry("save_every_steps").or_insert_with(|| json!(0u64));
         if let Some(loss) = root.get_mut("loss").and_then(serde_json::Value::as_object_mut) {
             loss.entry("golsd_weight").or_insert_with(|| json!(0.0));
             loss.entry("golsd_temp").or_insert_with(|| json!(2.0));
@@ -262,5 +263,26 @@ mod tests {
 
         let bad = apply_sets(cfg, &["multi_scale_interval=0".into()]).unwrap();
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn apply_sets_supports_save_every_steps() {
+        let base = TrainConfig::for_arch("folo-n");
+        assert!(serde_json::to_value(&base).unwrap().get("save_every_steps").is_none());
+
+        let cfg = apply_sets(base, &["save_every_steps=5".into()]).unwrap();
+        assert_eq!(cfg.save_every_steps, 5);
+        cfg.validate().unwrap();
+
+        let disabled = apply_sets(cfg, &["save_every_steps=0".into()]).unwrap();
+        assert_eq!(disabled.save_every_steps, 0);
+        assert!(serde_json::to_value(&disabled).unwrap().get("save_every_steps").is_none());
+
+        for bad in
+            ["save_every_steps=-1", "save_every_steps=1.5", "save_every_steps=nope", "save_every_steps=null"]
+        {
+            let err = apply_sets(TrainConfig::for_arch("folo-n"), &[bad.into()]).unwrap_err();
+            assert_eq!(err.code, "invalid_config", "{bad}");
+        }
     }
 }

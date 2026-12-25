@@ -262,3 +262,80 @@ fn export_fuses_and_matches_unfused_eval() {
         .is_err()
     );
 }
+
+#[test]
+fn weights_file_accepts_optional_unfused_ema_and_validates_strictly() {
+    let dir = TestDir::new("nn-weights-ema");
+    let model = net(3, &mut Rng::seed(42));
+    let ema_model = net(3, &mut Rng::seed(99));
+    let mut md = meta(FileKind::Weights, 3);
+    md.extra.insert("folo.epoch".into(), "1".into());
+    md.extra.insert("folo.step".into(), "4".into());
+    let map = md.to_map();
+    let mut tensors: Vec<(String, Tensor)> =
+        model.named_tensors().into_iter().map(|t| (t.name, t.tensor)).collect();
+    tensors.extend(ema_model.named_tensors().into_iter().map(|t| (format!("ema.{}", t.name), t.tensor)));
+
+    let path = dir.join("step.folo");
+    safetensors::write_file(&path, Some(&map), &tensors).unwrap();
+    let file = ModelFile::open(&path).unwrap();
+    assert_eq!(file.metadata().kind, FileKind::Weights);
+    assert!(file.checkpoint().is_none() && file.has_ema());
+    assert_eq!(file.metadata().extra.get("folo.step").map(String::as_str), Some("4"));
+
+    let infer_dst = net(3, &mut Rng::seed(1));
+    let rep_inf = file.load(&infer_dst, &LoadOptions::strict(Purpose::Inference)).unwrap();
+    assert_eq!(rep_inf.source, Source::Ema);
+    for (a, b) in infer_dst.named_tensors().iter().zip(ema_model.named_tensors()) {
+        assert_eq!(bits(&a.tensor), bits(&b.tensor), "ema {}", a.name);
+    }
+
+    let train_dst = net(3, &mut Rng::seed(2));
+    let rep_tr = file.load(&train_dst, &LoadOptions::strict(Purpose::Training)).unwrap();
+    assert_eq!(rep_tr.source, Source::Model);
+    for (a, b) in train_dst.named_tensors().iter().zip(model.named_tensors()) {
+        assert_eq!(bits(&a.tensor), bits(&b.tensor), "model {}", a.name);
+    }
+
+    // Export strips ema.* and snapshot/checkpoint keys (`folo.epoch`, `folo.step`) and produces a clean fused weights file.
+    let exported = dir.join("exported.folo");
+    file.export(&exported, FloatDType::F32).unwrap();
+    let ef = ModelFile::open(&exported).unwrap();
+    assert!(!ef.has_ema() && ef.metadata().fused);
+    assert!(
+        !ef.metadata().extra.contains_key("folo.epoch") && !ef.metadata().extra.contains_key("folo.step")
+    );
+
+    // Reject fused weights with ema.*, ema.__updates, partial ema.*, shape mismatches, and dtype mismatches.
+    let mut fused_map = map.clone();
+    fused_map.insert("folo.fused".into(), "true".into());
+    let bad = |m: &std::collections::BTreeMap<String, String>, ts: &[(String, Tensor)]| {
+        let mut buf = Vec::new();
+        safetensors::write(&mut buf, Some(m), ts).unwrap();
+        ModelFile::from_bytes(buf).is_err()
+    };
+    assert!(bad(&fused_map, &tensors));
+
+    let mut with_counter = tensors.clone();
+    with_counter
+        .push(("ema.__updates".into(), Tensor::from_vec(vec![4i64], folo_core::Shape::scalar()).unwrap()));
+    assert!(bad(&map, &with_counter));
+
+    let partial = &tensors[..tensors.len() - 1];
+    assert!(bad(&map, partial));
+
+    let mut bad_shape = tensors.clone();
+    let last = bad_shape.len() - 1;
+    bad_shape[last].1 = Tensor::zeros([1]);
+    assert!(bad(&map, &bad_shape));
+
+    let mut bad_float_dtype = tensors.clone();
+    bad_float_dtype[last].1 = bad_float_dtype[last].1.to_dtype(folo_core::DType::F16).unwrap();
+    assert!(bad(&map, &bad_float_dtype));
+
+    let mut bad_nonfloat_dtype = tensors.clone();
+    let n = bad_nonfloat_dtype[last].1.numel();
+    let shape = bad_nonfloat_dtype[last].1.dims().to_vec();
+    bad_nonfloat_dtype[last].1 = Tensor::from_vec(vec![0u8; n], shape).unwrap();
+    assert!(bad(&map, &bad_nonfloat_dtype));
+}

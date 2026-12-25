@@ -3,13 +3,14 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use folo_api::LogLevel;
 use folo_core::Device;
 use folo_core::rng::Rng;
-use folo_nn::EmaState;
-use folo_nn::io::{CheckpointParts, FileContents, Metrics, RngState};
+use folo_nn::io::{CheckpointParts, FileContents, FileKind, Metrics, RngState};
+use folo_nn::{EmaState, Module};
 
 use super::{
-    AMP_KEY, CLOSE_MOSAIC_KEY, NONFINITE_STREAK_KEY, TRAIN_IMAGES_KEY, Trainer, WIOU_IOU_MEAN_KEY,
+    AMP_KEY, CLOSE_MOSAIC_KEY, NONFINITE_STREAK_KEY, STEP_KEY, TRAIN_IMAGES_KEY, Trainer, WIOU_IOU_MEAN_KEY,
     WIOU_IOU_MEAN_O2O_KEY, f32_decimal, rfc3339_now,
 };
 use crate::error::{Error, Result};
@@ -83,6 +84,67 @@ impl Trainer {
         download_all(&mut tensors)?;
         Ok((map, tensors))
     }
+
+    /// Atomically write a clean mid-epoch weights snapshot (`folo.kind = "weights"`) to `path`,
+    /// containing live model weights, optional `ema.*` weights, and `folo.epoch` / `folo.step` metadata.
+    pub(super) fn save_step_weights(&self, path: &Path, epoch: u32, step: u64) -> Result<()> {
+        let _g = folo_core::no_grad();
+        let mut meta = self.model.metadata()?;
+        meta.kind = FileKind::Weights;
+        meta.created = Some(rfc3339_now());
+        meta.extra.insert("folo.epoch".into(), (epoch + 1).to_string());
+        meta.extra.insert(STEP_KEY.into(), step.to_string());
+        let map = meta.to_map();
+        let mut tensors: Vec<(String, folo_core::Tensor)> =
+            self.model.named_tensors().into_iter().map(|t| (t.name, t.tensor)).collect();
+        if let Some(ema) = &self.ema {
+            tensors.extend(ema.ema_tensors().into_iter().map(|(n, t)| (format!("ema.{n}"), t)));
+        }
+        download_all(&mut tensors)?;
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
+        }
+        Ok(folo_nn::io::safetensors::write_file(path, Some(&map), &tensors)?)
+    }
+
+    /// Snapshot `weights/step.folo` (when `opts_dir` is configured on the leader) and emit a structured
+    /// mid-epoch progress log. Leaves `weights/last.folo`, RNG, EMA, and optimizer state untouched.
+    pub(super) fn record_step_checkpoint(&mut self, ctx: StepLogContext) -> Result<()> {
+        let is_follower = self.swarm.as_ref().is_some_and(|s| s.rank() != 0);
+        let saved = if !is_follower && let Some(dir) = &self.opts_dir {
+            let path = dir.join("weights/step.folo");
+            self.save_step_weights(&path, ctx.epoch, ctx.opt_step)?;
+            true
+        } else {
+            false
+        };
+        let [b, c, d] = ctx.mean_loss;
+        let saved_note = if saved { "; saved weights/step.folo" } else { "" };
+        self.emitter.log(
+            LogLevel::Info,
+            format!(
+                "epoch {} batch {}/{} step {}: loss box {b:.4} cls {c:.4} dfl {d:.4}, lr {:.6}, {:.1} img/s{saved_note}",
+                ctx.epoch + 1,
+                ctx.batch + 1,
+                ctx.nb,
+                ctx.opt_step,
+                ctx.lr,
+                ctx.imgs_per_s,
+            ),
+        );
+        Ok(())
+    }
+}
+
+/// Metrics passed to [`Trainer::record_step_checkpoint`].
+pub(super) struct StepLogContext {
+    pub(super) epoch: u32,
+    pub(super) batch: usize,
+    pub(super) nb: usize,
+    pub(super) opt_step: u64,
+    pub(super) lr: f64,
+    pub(super) mean_loss: [f64; 3],
+    pub(super) imgs_per_s: f64,
 }
 
 pub(super) const DOWNLOAD_CHUNK: u64 = 128 << 20;

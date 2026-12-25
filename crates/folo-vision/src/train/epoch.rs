@@ -335,9 +335,10 @@ impl Trainer {
                     )));
                 }
             }
+            let mut stepped = false;
             if (k + 1).is_multiple_of(acc_n) || k + 1 == nb {
                 if window_finite {
-                    self.optimizer_step(e, k)?;
+                    stepped = self.optimizer_step(e, k)?;
                 }
                 self.acc.zero();
                 window_finite = false;
@@ -355,10 +356,27 @@ impl Trainer {
             clock.batches[phase] += 1;
             clock.wall[phase] += batch_start.elapsed().as_secs_f64();
             clock.step[phase] += received.elapsed().as_secs_f64();
-            batch_start = Instant::now();
             self.poll_write()?;
+            let elapsed = epoch_start.elapsed().as_secs_f64().max(1e-9);
+            if stepped
+                && self.cfg.save_every_steps > 0
+                && k + 1 < nb
+                && self.sched.step() > 0
+                && self.sched.step().is_multiple_of(self.cfg.save_every_steps)
+            {
+                let mean_loss = sum.map(|s| s / finite_batches.max(1) as f64);
+                self.record_step_checkpoint(super::checkpoint::StepLogContext {
+                    epoch: e,
+                    batch: k,
+                    nb,
+                    opt_step: self.sched.step(),
+                    lr,
+                    mean_loss,
+                    imgs_per_s: epoch_images as f64 / elapsed,
+                })?;
+            }
+            batch_start = Instant::now();
             if step.finite {
-                let elapsed = epoch_start.elapsed().as_secs_f64().max(1e-9);
                 let i = step.items;
                 let loss = folo_api::Loss { box_: i.box_, cls: i.cls, dfl: i.dfl, total: i.total() };
                 self.emitter.step(
@@ -789,7 +807,7 @@ impl Trainer {
         self.apply_schedule(e);
         Ok(self.acc.unscale_clip(inv_scale, self.cfg.clip_grad_norm)?)
     }
-    pub(super) fn optimizer_step(&mut self, e: u32, k: usize) -> Result<()> {
+    pub(super) fn optimizer_step(&mut self, e: u32, k: usize) -> Result<bool> {
         let inv_scale = self.scaler.as_ref().map_or(1.0, GradScaler::inv_scale);
         let finite = self.prepare_and_check_grads(e, inv_scale)?;
         if let Some(scaler) = self.scaler.as_mut() {
@@ -810,21 +828,21 @@ impl Trainer {
                         k + 1
                     )));
                 }
-                return Ok(());
+                return Ok(false);
             }
         } else if !finite {
             self.emitter.log(
                 LogLevel::Warn,
                 format!("epoch {} batch {}: non-finite gradient; optimizer step skipped", e + 1, k + 1),
             );
-            return Ok(());
+            return Ok(false);
         }
         self.opt.step(&self.acc)?;
         if let Some(ema) = &mut self.ema {
             ema.update_with_lf(&self.model, self.sched.effective_lf(self.sched.step()))?;
         }
         self.sched.advance();
-        Ok(())
+        Ok(true)
     }
     fn eta(&self, e: u32, k: usize, clock: &Clock) -> f64 {
         (eta_s(clock, self.nb, e, k, self.cfg.epochs, |ep| self.mosaic_phase(ep)) * 10.0).round() / 10.0

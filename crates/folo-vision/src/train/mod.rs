@@ -75,6 +75,8 @@ pub const AMP_KEY: &str = "folo.amp";
 pub const WIOU_IOU_MEAN_KEY: &str = "folo.wiou_iou_mean";
 /// Checkpoint metadata key holding the WIoU v3 running EMA `L_IoU_bar` of the `o2o` branch.
 pub const WIOU_IOU_MEAN_O2O_KEY: &str = "folo.wiou_iou_mean_o2o";
+/// Metadata key holding the global optimizer step in a mid-epoch `weights/step.folo` snapshot.
+pub const STEP_KEY: &str = "folo.step";
 /// Consecutive optimizer steps skipped for non-finite gradients that fail a mixed-precision run (§8.8).
 pub const MAX_AMP_SKIPS: usize = 50;
 

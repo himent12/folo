@@ -69,7 +69,8 @@ All values are strings; structured values are JSON encoded into a string.
 | `folo.sched` | checkpoint | JSON: LR / momentum schedule contract, see below |
 | `folo.ema` | checkpoint, if EMA | JSON: `{ "decay": 0.9999, "tau": 2000 }` in legacy mode (a fine-tune's shorter window has a smaller pair: docs/MODEL.md §8.5), or with an optional `"power": { "gamma_0": 6.94, "rho": 0.25, "lf_min": 0.01, "t_0": <f64> }` object for `PC-PEMA` (`EmaPowerConfig`, docs/MODEL.md §8.5). `power` uses `#[serde(default, skip_serializing_if = "Option::is_none")]`, so legacy `folo.ema` entries omit it and stay byte-identical while older checkpoints without `power` deserialize cleanly to legacy exponential ramp EMA (`decay × (1 − exp(−u / tau))`, `u = ema.__updates`). Both `EmaContract` and `EmaPowerConfig` reject unknown fields and validate all `power` parameters on open and resume |
 | `folo.rng` | checkpoint | JSON: `{ "algo": "<generator name from folo_core::rng, e.g. xoshiro256pp>", "seed": <u64>, "streams": { "<stream name>": "<state as lowercase hex of the generator's state words, little-endian>" } }`. Stream names are defined by the trainer (e.g. `data`, `augment`, `init`) |
-| `folo.epoch` | checkpoint | number of completed epochs. In v1, checkpoints are written only at epoch boundaries, so no within-epoch loader position is stored |
+| `folo.epoch` | checkpoint | number of completed epochs in a checkpoint (`folo.kind = "checkpoint"`). In v1, checkpoints are written only at epoch boundaries, so no within-epoch loader position is stored. Opt-in mid-epoch `weights/step.folo` snapshots (`folo.kind = "weights"`) also record the 1-based epoch in progress here alongside `folo.step` |
+| `folo.step` | no | global optimizer step count recorded in mid-epoch `weights/step.folo` snapshots (`save_every_steps > 0`, docs/MODEL.md §8.3) |
 | `folo.metrics` | no | JSON object: for detection, best validation metrics `{ "map50", "map50_95", "precision", "recall", "best_f1_conf"? }` (`best_f1_conf`: the confidence precision and recall are taken at, docs/METRICS.md; absent in files written before it); for non-detection tasks, any JSON object (non-object JSON values are rejected) |
 | `folo.amp` | checkpoint, if `folo.train` has `"amp": true` | JSON: the loss scaler of a mixed-precision run (docs/MODEL.md §8.8), `{ "scale": 16384.0, "growth_factor": 2.0, "backoff_factor": 0.5, "growth_interval": 2000, "growth_tracker": <finite steps since the last growth or backoff, below growth_interval>, "skipped_steps": <steps skipped for overflow in the run>, "skip_streak": <steps skipped in a row up to now, at most skipped_steps> }`. `scale` lies in `[2^-126, 2^126]` (it and its inverse are normal f32 values). Every scale the default factors reach from `2^16` is a power of two, so the number round-trips exactly and a resume continues bit-exactly, including a run of skipped steps that spans the checkpoint (it still fails at the trainer's limit). A mixed-precision checkpoint without it does not resume |
 | `folo.best` | checkpoint | JSON: early-stopping state `{ "epoch": <best epoch, -1 if none>, "fitness": <best fitness, null if none> }`, see docs/MODEL.md (validation schedule) |
@@ -233,7 +234,7 @@ Every tensor name falls into exactly one namespace, decided by its first dotted 
 | `sched.` | scheduler scalars, e.g. `sched.__step: I64` |
 | `__` (top level) | reserved for future use. Readers ignore unknown `__*` tensors with a warning |
 
-A `weights` file contains only the model namespace. A `checkpoint` contains the model namespace (the live training
+A `weights` file normally contains only the model namespace; an unfused, non-packed `weights` file (such as a mid-epoch `weights/step.folo` snapshot) may also include a complete `ema.` tensor set (matching every floating model tensor in shape and dtype, with no `ema.__*` counters). Fused weights files and LUT-packed weights files forbid `ema.`, and every `weights` file forbids `optim.`, `sched.`, and `distill_adapter.`. A `checkpoint` contains the model namespace (the live training
 weights), optional `distill_adapter.` tensors when training-only distillation adapters are active, a complete `ema.` set
 when EMA is enabled, and `optim.` / `sched.`.
 
@@ -347,7 +348,7 @@ models without BatchNorm; passing `fuse = true` on an unfused custom-task model 
 `<prefix>.conv.weight` + `<prefix>.bn.{weight,bias,running_mean,running_var}` Conv+BN pair and honours optional
 positive `f32`-finite `folo.config.bn_eps`, defaulting to `1e-3`). Every
 weights export drops the checkpoint-only metadata keys listed above (`folo.train`, `folo.optim`, `folo.sched`,
-`folo.ema`, `folo.rng`, `folo.epoch`, `folo.best`, `folo.amp`), preserves `folo.metrics`, `folo.created` and unknown
+`folo.ema`, `folo.rng`, `folo.epoch`, `folo.step`, `folo.best`, `folo.amp`), preserves `folo.metrics`, `folo.created` and unknown
 `folo.*` keys, and stamps `folo.version` with the exporter's version.
 
 ## Implementation notes

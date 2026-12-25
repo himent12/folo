@@ -11,9 +11,18 @@ use crate::{Error, Result};
 /// `folo.format`.
 pub const FORMAT_VERSION: &str = "1";
 
-/// Keys only checkpoints carry. Dropped when metadata is reused for a weights file.
-pub(crate) const CHECKPOINT_KEYS: [&str; 8] =
-    ["folo.train", "folo.optim", "folo.sched", "folo.ema", "folo.rng", "folo.epoch", "folo.best", "folo.amp"];
+/// Keys only checkpoints (and mid-epoch step snapshots) carry. Dropped when metadata is reused for a weights file.
+pub(crate) const CHECKPOINT_KEYS: [&str; 9] = [
+    "folo.train",
+    "folo.optim",
+    "folo.sched",
+    "folo.ema",
+    "folo.rng",
+    "folo.epoch",
+    "folo.step",
+    "folo.best",
+    "folo.amp",
+];
 
 pub(super) fn write_optional_meta(
     m: &mut BTreeMap<String, String>,
@@ -708,13 +717,14 @@ mod tests {
         )
         .unwrap();
         (ckpt.created, ckpt.version) = (Some("2026-11-21T00:00:00Z".into()), Some("0.0.1".into()));
-        const EXPECTED_CKPT_KEYS: [&str; 8] = [
+        const EXPECTED_CKPT_KEYS: [&str; 9] = [
             "folo.train",
             "folo.optim",
             "folo.sched",
             "folo.ema",
             "folo.rng",
             "folo.epoch",
+            "folo.step",
             "folo.best",
             "folo.amp",
         ];

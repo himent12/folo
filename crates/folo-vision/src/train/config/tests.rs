@@ -366,3 +366,23 @@ fn multi_scale_interval_defaults_validation_and_backward_compat() {
     let err = TrainConfig { multi_scale_interval: 0, ..def }.validate().unwrap_err().to_string();
     assert!(err.contains("multi_scale_interval"), "{err}");
 }
+
+#[test]
+fn save_every_steps_defaults_omission_and_round_trip() {
+    let def = TrainConfig::default();
+    assert_eq!(def.save_every_steps, 0);
+    let raw = serde_json::to_value(&def).unwrap();
+    assert!(raw.get("save_every_steps").is_none(), "default 0 must be omitted from JSON");
+
+    // Older configs without `save_every_steps` deserialize cleanly to 0.
+    let legacy = without_keys(&def, &["save_every_steps"]);
+    assert_eq!(legacy.save_every_steps, 0);
+    legacy.validate().unwrap();
+
+    let enabled = TrainConfig { save_every_steps: 250, ..def };
+    enabled.validate().unwrap();
+    let val = serde_json::to_value(&enabled).unwrap();
+    assert_eq!(val["save_every_steps"], 250);
+    let round_trip: TrainConfig = serde_json::from_value(val).unwrap();
+    assert_eq!(round_trip.save_every_steps, 250);
+}

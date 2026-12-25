@@ -109,9 +109,13 @@ fn checkpoint_uses_amp(ckpt: &Path) -> bool {
         == Some(true)
 }
 
-/// Removes the folder of a new run that failed before its first checkpoint.
+/// Removes the folder of a new run that failed before writing any checkpoint or step snapshot.
 fn discard_if_empty(run_dir: &Path, out: Out) {
-    if !run_dir.join("weights").join("last.folo").exists() && std::fs::remove_dir_all(run_dir).is_ok() {
+    let weights = run_dir.join("weights");
+    if !weights.join("last.folo").exists()
+        && !weights.join("step.folo").exists()
+        && std::fs::remove_dir_all(run_dir).is_ok()
+    {
         out.human(format!("removed {} (no epoch finished)", json::path(run_dir)));
     }
 }
