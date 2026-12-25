@@ -482,3 +482,112 @@ fn gpu_dual_scale_vfm_p4_p5_f32_and_amp_v1_v2_parity() {
         }
     }
 }
+
+#[test]
+fn gpu_cwd_and_vfm_loss_route_to_fused_kernels_in_f32_and_f16() {
+    use folo_vision::loss::distill::{cwd_loss, vfm_cosine_loss};
+
+    let Some((dev, ctx, _g)) = gpu_with_tc(false) else { return };
+    if ctx.caps().max_storage_buffers < 6 {
+        return;
+    }
+    let mut rng = Rng::seed(2026);
+    let dts: &[DType] = if ctx.caps().shader_f16 { &[DType::F32, DType::F16] } else { &[DType::F32] };
+
+    for &dt in dts {
+        let dims = [[2, 8, 8, 8], [2, 12, 5, 5], [2, 16, 4, 4]];
+        let s_cpu = [
+            Tensor::randn(dims[0], 0.0, 1.5, &mut rng),
+            Tensor::randn(dims[1], 0.0, 1.5, &mut rng),
+            Tensor::randn(dims[2], 0.0, 1.5, &mut rng),
+        ];
+        let t_cpu = [
+            Tensor::randn(dims[0], 0.0, 1.5, &mut rng),
+            Tensor::randn(dims[1], 0.0, 1.5, &mut rng),
+            Tensor::randn(dims[2], 0.0, 1.5, &mut rng),
+        ];
+        let q = |x: &Tensor| {
+            if dt == DType::F16 {
+                x.to_dtype(DType::F16).unwrap().to_dtype(DType::F32).unwrap()
+            } else {
+                x.clone()
+            }
+        };
+        let cs =
+            [q(&s_cpu[0]).requires_grad_(), q(&s_cpu[1]).requires_grad_(), q(&s_cpu[2]).requires_grad_()];
+        let ct = [q(&t_cpu[0]), q(&t_cpu[1]), q(&t_cpu[2])];
+        let l_cpu = cwd_loss(&cs, &ct, 4.0, 0.75).unwrap();
+        let g_cpu = l_cpu.backward().unwrap();
+
+        let to_g = |x: &Tensor| {
+            let y = on_dev(x, dev);
+            if dt == DType::F16 { y.to_dtype(DType::F16).unwrap() } else { y }
+        };
+        let gs = [
+            to_g(&s_cpu[0]).detach().requires_grad_(),
+            to_g(&s_cpu[1]).detach().requires_grad_(),
+            to_g(&s_cpu[2]).detach().requires_grad_(),
+        ];
+        let gt = [to_g(&t_cpu[0]), to_g(&t_cpu[1]), to_g(&t_cpu[2])];
+        ctx.trace_begin();
+        let l_gpu = cwd_loss(&gs, &gt, 4.0, 0.75).unwrap();
+        let cwd_fwd_ops = ctx.trace_end();
+        assert_eq!(
+            cwd_fwd_ops.iter().map(|o| o.name).collect::<Vec<_>>(),
+            vec!["cwd_fwd", "cwd_fwd", "cwd_fwd", "cwd_combine"]
+        );
+        let tol = if dt == DType::F16 { 3e-3 } else { 1e-4 };
+        assert!((l_gpu.item::<f32>().unwrap() - l_cpu.item::<f32>().unwrap()).abs() < tol);
+        let seed = Tensor::full_with([], 1.0, DType::F32, dev).unwrap();
+        ctx.trace_begin();
+        let g_gpu = l_gpu.backward_with(&seed).unwrap();
+        let cwd_bwd_ops = ctx.trace_end();
+        assert_eq!(cwd_bwd_ops.iter().map(|o| o.name).collect::<Vec<_>>(), vec!["cwd_bwd"; 3]);
+        for l in 0..3 {
+            let gg = g_gpu.get(&gs[l]).unwrap();
+            assert_eq!(gg.dtype(), dt);
+            close_scale(
+                &f32s(&gg.to_dtype(DType::F32).unwrap()),
+                &f32s(g_cpu.get(&cs[l]).unwrap()),
+                tol,
+                tol,
+                false,
+                "vision cwd",
+            );
+        }
+
+        // VFM cosine routing & parity.
+        let vp_cpu = Tensor::randn([2, 32, 6, 8], 0.0, 1.2, &mut rng);
+        let vt_cpu = Tensor::randn([2, 32, 6, 8], 0.0, 1.2, &mut rng);
+        let vm_cpu =
+            Tensor::from_vec((0..2 * 48).map(|i| if i % 4 == 0 { 0.0 } else { 1.0 }).collect(), [2, 1, 6, 8])
+                .unwrap();
+        let vpc = q(&vp_cpu).requires_grad_();
+        let vl_cpu = vfm_cosine_loss(&vpc, &q(&vt_cpu), &q(&vm_cpu), 1.0).unwrap();
+        let vg_cpu = vl_cpu.backward().unwrap();
+
+        let vpg = to_g(&vp_cpu).detach().requires_grad_();
+        let vtg = to_g(&vt_cpu);
+        let vmg = to_g(&vm_cpu);
+        ctx.trace_begin();
+        let vl_gpu = vfm_cosine_loss(&vpg, &vtg, &vmg, 1.0).unwrap();
+        let vfm_fwd_ops = ctx.trace_end();
+        assert_eq!(vfm_fwd_ops.iter().map(|o| o.name).collect::<Vec<_>>(), vec!["vfm_fwd", "vfm_combine"]);
+        assert!((vl_gpu.item::<f32>().unwrap() - vl_cpu.item::<f32>().unwrap()).abs() < tol);
+        ctx.trace_begin();
+        let vg_gpu = vl_gpu.backward_with(&seed).unwrap();
+        let vfm_bwd_ops = ctx.trace_end();
+        assert_eq!(vfm_bwd_ops.iter().map(|o| o.name).collect::<Vec<_>>(), vec!["vfm_bwd"]);
+        let vgg = vg_gpu.get(&vpg).unwrap();
+        assert_eq!(vgg.dtype(), dt);
+        close_scale(
+            &f32s(&vgg.to_dtype(DType::F32).unwrap()),
+            &f32s(vg_cpu.get(&vpc).unwrap()),
+            tol,
+            tol,
+            false,
+            "vision vfm",
+        );
+    }
+    assert!(ctx.kernels_without_registry().is_empty(), "{:?}", ctx.kernels_without_registry());
+}

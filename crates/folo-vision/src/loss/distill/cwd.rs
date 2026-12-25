@@ -19,6 +19,13 @@ use super::{MAX_GAIN, TEMPERATURE};
 use crate::loss::invalid;
 use crate::loss::terms::sum_fixed_order;
 
+fn check_dtype(t: &Tensor) -> Result<()> {
+    match t.dtype() {
+        DType::F32 | DType::F16 => Ok(()),
+        other => Err(Error::DTypeMismatch { op: "cwd_loss", expected: DType::F32, got: other }),
+    }
+}
+
 fn as_f32(t: &Tensor) -> Result<Tensor> {
     match t.dtype() {
         DType::F32 => Ok(t.clone()),
@@ -30,12 +37,16 @@ fn as_f32(t: &Tensor) -> Result<Tensor> {
 fn zero_cwd_loss(s: &[Tensor; 3]) -> Result<Tensor> {
     let dev = s[0].device();
     let out = Tensor::zeros_with([], DType::F32, dev)?;
-    let shapes = [s[0].shape().clone(), s[1].shape().clone(), s[2].shape().clone()];
+    let specs = [
+        (s[0].shape().clone(), s[0].dtype()),
+        (s[1].shape().clone(), s[1].dtype()),
+        (s[2].shape().clone(), s[2].dtype()),
+    ];
     Tensor::custom_op("cwd_zero", &[&s[0], &s[1], &s[2]], out, move |_| {
         Ok(vec![
-            Some(Tensor::zeros_with(&shapes[0], DType::F32, dev)?),
-            Some(Tensor::zeros_with(&shapes[1], DType::F32, dev)?),
-            Some(Tensor::zeros_with(&shapes[2], DType::F32, dev)?),
+            Some(Tensor::zeros_with(&specs[0].0, specs[0].1, dev)?),
+            Some(Tensor::zeros_with(&specs[1].0, specs[1].1, dev)?),
+            Some(Tensor::zeros_with(&specs[2].0, specs[2].1, dev)?),
         ])
     })
 }
@@ -69,7 +80,7 @@ pub fn cwd_loss(
     }
     let dev = student_feats[0].device();
     let mut batch: Option<usize> = None;
-    let mut dims = [(0usize, 0usize, 0usize, 0usize); 3];
+    let mut dims = [[0usize; 4]; 3];
     for l in 0..3 {
         let (sf, tf) = (&student_feats[l], &teacher_feats[l]);
         if sf.device() != dev || tf.device() != dev {
@@ -103,23 +114,27 @@ pub fn cwd_loss(
             return Err(invalid(format!("cwd_loss: level {l} batch {sb} != level 0 batch {b0}")));
         }
         batch = Some(sb);
-        dims[l] = (sb, sc, sh, sw);
+        dims[l] = [sb, sc, sh, sw];
+    }
+
+    for l in 0..3 {
+        check_dtype(&student_feats[l])?;
+        check_dtype(&teacher_feats[l])?;
+    }
+    if gain == 0.0 {
+        return zero_cwd_loss(student_feats);
+    }
+    if folo_gpu::distill::supports_cwd(dev, &dims) {
+        return folo_gpu::distill::cwd_loss(student_feats, teacher_feats, temp, gain);
     }
 
     let s_f32 = [as_f32(&student_feats[0])?, as_f32(&student_feats[1])?, as_f32(&student_feats[2])?];
-    if gain == 0.0 {
-        for tf in teacher_feats {
-            let _ = as_f32(tf)?;
-        }
-        return zero_cwd_loss(&s_f32);
-    }
-
     let b = batch.expect("3 levels");
     let t2 = temp * temp;
     let mut level_sum: Option<Tensor> = None;
 
     for l in 0..3 {
-        let (bl, c, h, w) = dims[l];
+        let [bl, c, h, w] = dims[l];
         let hw = h * w;
         let sf_flat = s_f32[l].contiguous()?.reshape([bl, c, hw])?;
         let sf_scaled = if temp == 1.0 { sf_flat } else { sf_flat.div_scalar(temp)? };

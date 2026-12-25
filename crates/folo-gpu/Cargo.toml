@@ -89,3 +89,7 @@ harness = false
 [[bench]]
 name = "flash_attn"
 harness = false
+
+[[bench]]
+name = "distill_feat"
+harness = false

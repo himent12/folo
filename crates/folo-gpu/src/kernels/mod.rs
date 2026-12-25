@@ -35,7 +35,8 @@
 //!   kernels (`vision/adagn.rs`: fused `GroupNorm + AdaGN/FiLM + GELU/SiLU`; `vision/rope_norm.rs`: fused
 //!   `QK-RMSNorm + 2-D spatial RoPE`); `peak_suppress.rs`: fused `3×3` peak-preserving lateral suppression
 //!   forward and atomic-free backward; `detect.rs`: the assigner and detection loss; `detect_sites.rs`:
-//!   candidate-first detection.
+//!   candidate-first detection; `distill.rs`: fused class + DFL KL distillation; `distill_feat.rs`: fused
+//!   CWD neck feature KL and masked VFM cosine distillation.
 //!
 //! Modules only the tensor wrapper (and the benches) call: `elementwise.rs` (unary, broadcasting binary and bias +
 //! activation; its [`elementwise::UnaryOp`] is also the fused activation of the GEMM and conv epilogues) and
@@ -49,6 +50,7 @@ pub mod coop;
 pub mod detect;
 pub mod detect_sites;
 pub mod distill;
+pub mod distill_feat;
 pub mod elementwise;
 pub mod ew;
 pub mod flash_attn;
@@ -103,6 +105,7 @@ pub(crate) fn all_defs() -> impl Iterator<Item = &'static KernelDef> {
         detect::DEFS,
         detect_sites::DEFS,
         distill::DEFS,
+        distill_feat::DEFS,
         elementwise::DEFS,
         ew::DEFS,
         flash_attn::DEFS,

@@ -211,6 +211,27 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
             let packed = spec.get_bool("PACKED_HALF");
             matches!(spec.get("BASE_MODE"), Some(SpecVal::U32(0..=2))) && !(packed && spec.is_f16())
         }
+        "cwd_fwd" | "cwd_bwd" => {
+            let cache_ok = match spec.get("CACHE_N") {
+                None => true,
+                Some(SpecVal::U32(n)) => super::distill_feat::CWD_CACHE_NS.contains(&n),
+                Some(_) => false,
+            };
+            cache_ok
+                && ["S_F16", "T_F16", "VEC4"]
+                    .iter()
+                    .all(|f| matches!(spec.get(f), None | Some(SpecVal::Bool(_))))
+                && spec.is_f16() == (spec.get_bool("S_F16") || spec.get_bool("T_F16"))
+        }
+        "cwd_combine" | "vfm_combine" => !spec.is_f16(),
+        "vfm_fwd" | "vfm_bwd" => {
+            ["P_F16", "T_F16", "M_F16", "VEC4"]
+                .iter()
+                .all(|f| matches!(spec.get(f), None | Some(SpecVal::Bool(_))))
+                && spec.is_f16()
+                    == (spec.get_bool("P_F16") || spec.get_bool("T_F16") || spec.get_bool("M_F16"))
+                && !(name == "vfm_bwd" && spec.is_subgroups())
+        }
         _ => true,
     }
 }
@@ -478,6 +499,12 @@ mod tests {
             ("fdr_summary", sp!(IN_PACKED_HALF = true, IN_F16 = false, OUT_F16 = false, R = 0)),
             ("conv1x1_sites_add", sp!(PACKED_HALF = false, BASE_MODE = 1, HAS_BIAS = true, f16)),
             ("conv1x1_sites_add", sp!(PACKED_HALF = true, BASE_MODE = 2, HAS_BIAS = false)),
+            ("cwd_fwd", sp!(S_F16 = true, T_F16 = true, VEC4 = true, CACHE_N = 4, f16, sg)),
+            ("cwd_bwd", sp!(S_F16 = false, T_F16 = true, VEC4 = false, CACHE_N = 0, f16, nosg)),
+            ("cwd_combine", sp!(sg)),
+            ("vfm_fwd", sp!(P_F16 = true, T_F16 = false, M_F16 = false, VEC4 = true, f16, sg)),
+            ("vfm_combine", sp!(nosg)),
+            ("vfm_bwd", sp!(P_F16 = true, T_F16 = true, M_F16 = false, VEC4 = true, f16)),
         ];
         let bad = [
             ("conv_halo_silu", sp!()),
@@ -663,6 +690,13 @@ mod tests {
             ("conv1x1_sites_add", sp!()),
             ("conv1x1_sites_add", sp!(BASE_MODE = 3)),
             ("conv1x1_sites_add", sp!(PACKED_HALF = true, BASE_MODE = 1, f16)),
+            ("cwd_fwd", sp!(CACHE_N = 3)),
+            ("cwd_fwd", sp!(S_F16 = true, T_F16 = false, CACHE_N = 1)),
+            ("cwd_bwd", sp!(CACHE_N = 8, f16, S_F16 = true)),
+            ("cwd_combine", sp!(f16)),
+            ("vfm_combine", sp!(f16)),
+            ("vfm_fwd", sp!(P_F16 = true, T_F16 = false, M_F16 = false)),
+            ("vfm_bwd", sp!(P_F16 = false, T_F16 = false, M_F16 = false, sg)),
         ];
         for (want, cases) in [(true, ok.as_slice()), (false, bad.as_slice())] {
             for (n, s) in cases {
