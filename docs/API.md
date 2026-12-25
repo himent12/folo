@@ -539,7 +539,7 @@ CLI's exit code; a test keeps the sources in line with it). Messages that wrap a
   invalid targets with `400 invalid_config`. Provider refusals after creation surface on the run. A continuation
   keeps the saved width, so `compute: null` is only possible at width 1. Estimates use a single GPU as a reference.
   See [Colab GPU swarms](CLOUD.md#train-one-detector-on-a-colab-gpu-swarm).
-- `GET /api/runs/{id}` → `Run` (with optional flattened `cloud_preemption`: `{ "retries", "max_retries", "recovering", "preempted_instances" }` for cloud runs when feature `cloud_spot_resume` is active)
+- `GET /api/runs/{id}` → `Run` (with optional flattened `cloud_preemption`: `{ "retries", "max_retries", "recovering", "preempted_instances"? }` for cloud runs when feature `cloud_spot_resume` is active; `"preempted_instances"` is omitted when empty)
 - `POST /api/runs/{id}/stop` → `Run` (status `stopping` → `stopped`; the last finished epoch's checkpoint is kept,
   none before the first epoch ends). `409 run_not_active` when the run already finished. A queued run stops at once
   (one that never started is better deleted: `DELETE /api/runs/{id}` below); a running one after its current batch (the epoch in
@@ -694,7 +694,7 @@ CLI's exit code; a test keeps the sources in line with it). Messages that wrap a
   "resolved": null | ResolvedTrain,   // what the trainer resolved `config` to (below); null until it is built
   "cloud"?: RunCloud,           // only for cloud runs (config.compute): where it executes and how far it is
   "cloud_preemption"?: { "retries": 1, "max_retries": 3, "recovering": false,
-                         "preempted_instances": ["ci_7e1b"] } } // flattened on GET /api/runs/{id} for cloud runs
+                         "preempted_instances"?: ["ci_7e1b"] } } // flattened on GET /api/runs/{id} for cloud runs; preempted_instances omitted when empty
 // RunCloud (docs/CLOUD.md has the lifecycle). `device` of a cloud run is the worker's GPU once it trains.
 { "connection_id": "cc_1f2e", "provider": "runpod", "offer": CloudOffer,   // the offer as it was at the start
   "instance_id": "ci_8a2f" | null,  // GET /api/cloud/instances; null before the launch and for `remote`

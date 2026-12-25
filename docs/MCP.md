@@ -435,9 +435,10 @@ In read-only mode, `train_on_folder` and `label_folder` are not listed.
   Writes go to a temp file first and are then renamed into place.
 - Tool-supplied paths (`register_dataset.path`, `dataset_export.out`, `predict.image_path`, `predict.thresholds_path`, `predict_batch.paths/glob/thresholds_path`, the `paths` of
   `create_label_job`, `start_bench_entry.predictions_file`, `world_synth.path`, `inspect_omni_model.path`, `check_omni_dataset_compat.model_path/dataset_path`) may be absolute or relative
-  to `--data-dir`, and are resolved on the machine running `folo mcp` (in proxy mode the label paths are the
-  server's: an absolute path, of the server's OS, is passed on as given, and a relative one is
-  `invalid_arguments`). `--data-dir` is where FOLO **writes**; it is not
+  to `--data-dir`, and are resolved on the machine running `folo mcp` (in proxy mode, `create_label_job.paths` must be
+  absolute paths of the server's OS and relative ones are `invalid_arguments`, while `register_dataset.path` and
+  `world_synth.path` are resolved locally then sent to the server, so the dataset must exist at that path on the
+  server's disk — folders are not uploaded). `--data-dir` is where FOLO **writes**; it is not
   a read sandbox. `--confine` restricts reads to `--data-dir` as well, using canonicalised paths with symlinks and
   junctions resolved, and rejects anything outside it with `path_outside_data_dir`. Datasets are confined where they are read:
   a dataset root inside the data dir can still reference files elsewhere (a `data.yaml` `path:`, image lists, linked
