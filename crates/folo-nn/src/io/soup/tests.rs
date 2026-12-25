@@ -499,3 +499,68 @@ fn soup_to_bytes_matches_soup_files_byte_for_byte() {
     assert!(!mem_summary.fused);
     assert!(mem_summary.output.as_os_str().is_empty());
 }
+
+#[test]
+fn soup_to_bytes_allow_single_and_validate_soup_inputs() {
+    let dir = TestDir::new("soup-single-and-validate");
+    let mut meta = detect_meta("n", &["cat", "dog"]);
+    meta.extra.insert("folo.coco_fit".into(), "true".into());
+    let ckpt = dir.join("ckpt.folo");
+    let plain = dir.join("plain.folo");
+    let diff_arch = dir.join("diff_arch.folo");
+
+    let live = SimpleNet::new(vec![1.0, 2.0, 3.0, 4.0], vec![5.0, 6.0], 7);
+    let ema = SimpleNet::new(vec![10.0, 20.0, 30.0, 40.0], vec![50.0, 60.0], 7);
+    write_ckpt(&ckpt, &meta, &live, Some(&ema));
+    save_weights(&plain, &meta, &live).unwrap();
+    save_weights(&diff_arch, &detect_meta("s", &["cat", "dog"]), &live).unwrap();
+
+    // `soup_to_bytes` still strictly requires >= 2 inputs.
+    assert!(
+        soup_to_bytes(&[(ckpt.clone(), 1.0)], &SoupOptions::default())
+            .unwrap_err()
+            .to_string()
+            .contains("at least 2")
+    );
+    // `soup_to_bytes_allow_single` rejects empty input.
+    assert!(
+        soup_to_bytes_allow_single(&[], &SoupOptions::default())
+            .unwrap_err()
+            .to_string()
+            .contains("at least 1")
+    );
+
+    // Single EMA checkpoint extracts `ema.*` into a clean weights container.
+    let (ema_bytes, ema_sum) =
+        soup_to_bytes_allow_single(&[(ckpt.clone(), 1.0)], &SoupOptions { use_ema: true, fuse_bn: false })
+            .unwrap();
+    assert_eq!(ema_sum.weights, vec![1.0]);
+    assert_eq!(ema_sum.sources, vec![Source::Ema]);
+    let ema_file = ModelFile::from_bytes(ema_bytes).unwrap();
+    assert_eq!(ema_file.metadata().kind, FileKind::Weights);
+    assert!(!ema_file.has_ema());
+    assert_eq!(ema_file.metadata().extra.get("folo.coco_fit").map(String::as_str), Some("true"));
+    assert_eq!(ema_file.tensor("layer.weight").unwrap().to_vec::<f32>().unwrap(), [10.0, 20.0, 30.0, 40.0]);
+    let prov: serde_json::Value = serde_json::from_str(&ema_file.metadata().extra["folo.soup"]).unwrap();
+    assert_eq!(prov["inputs"], serde_json::json!(["ckpt.folo"]));
+    assert_eq!(prov["weights"], serde_json::json!([1.0]));
+    assert_eq!(prov["sources"], serde_json::json!(["ema"]));
+
+    // `use_ema: false` extracts live model tensors instead.
+    let (live_bytes, live_sum) =
+        soup_to_bytes_allow_single(&[(ckpt.clone(), 1.0)], &SoupOptions { use_ema: false, fuse_bn: false })
+            .unwrap();
+    assert_eq!(live_sum.sources, vec![Source::Model]);
+    let live_file = ModelFile::from_bytes(live_bytes).unwrap();
+    assert_eq!(live_file.tensor("layer.weight").unwrap().to_vec::<f32>().unwrap(), [1.0, 2.0, 3.0, 4.0]);
+
+    // `validate_soup_inputs` accepts compatible pairs and rejects incompatible pairs / singletons.
+    validate_soup_inputs(&[ckpt.clone(), plain.clone()], &SoupOptions::default()).unwrap();
+    assert!(validate_soup_inputs(std::slice::from_ref(&ckpt), &SoupOptions::default()).is_err());
+    assert!(
+        validate_soup_inputs(&[ckpt, diff_arch], &SoupOptions::default())
+            .unwrap_err()
+            .to_string()
+            .contains("architectures")
+    );
+}

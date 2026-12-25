@@ -504,6 +504,7 @@ pub struct WeightsPullArgs {
 
 /// `folo weights soup`.
 #[derive(Debug, Args)]
+#[command(group(clap::ArgGroup::new("soup_data").args(["recalibrate_data", "greedy_data"]).multiple(true)))]
 pub struct WeightsSoupArgs {
     /// Two or more compatible `.folo` checkpoints or weights files (or cached published names) to average.
     #[arg(value_name = "INPUT", required = true)]
@@ -518,7 +519,8 @@ pub struct WeightsSoupArgs {
     #[arg(long)]
     pub no_ema: bool,
     /// Fuse Conv+BN layers into inference form on export (otherwise preserves unfused weights).
-    /// With `--recalibrate-data`, fusion runs after BatchNorm recalibration (supporting both `folo-*` and `folo2-*`).
+    /// With `--recalibrate-data` or `--greedy-data`, fusion runs after BatchNorm recalibration / selection
+    /// (supporting both `folo-*` and `folo2-*`).
     #[arg(long)]
     pub fuse_bn: bool,
     /// Opt-in SWA BatchNorm recalibration dataset: recompute exact cumulative `running_mean` / `running_var`
@@ -526,23 +528,36 @@ pub struct WeightsSoupArgs {
     /// VOC .xml) right before optional `--fuse-bn`.
     #[arg(long = "recalibrate-data", value_name = "DIR")]
     pub recalibrate_data: Option<PathBuf>,
-    /// With `--recalibrate-data`: format of the dataset (`auto`, `yolo`, `coco`, or `voc`) [default: auto].
-    #[arg(long, value_enum, requires = "recalibrate_data")]
+    /// Opt-in Greedy Validation-Guided Model Soup dataset (Wortsman et al., ICML 2022): score each
+    /// candidate on the `val` split (YOLO, COCO or Pascal VOC folder, data.yaml, COCO .json or VOC .xml),
+    /// sort descending by `mAP50-95`, and greedily add a candidate to an equal-weight average only when it
+    /// strictly improves validation `mAP50-95` (conflicts with `--weights`).
+    #[arg(long = "greedy-data", value_name = "DIR", conflicts_with = "weights")]
+    pub greedy_data: Option<PathBuf>,
+    /// With `--greedy-data`: minimum `mAP50-95` improvement required to keep an added candidate [0..=1] [default: 0.0].
+    #[arg(long = "greedy-min-delta", value_name = "F64", requires = "greedy_data")]
+    pub greedy_min_delta: Option<f64>,
+    /// With `--greedy-data`: evaluate candidates and greedy trials in `f16` on GPU (falls back to `f32` on CPU;
+    /// BatchNorm recalibration and saved output weights always remain `f32`).
+    #[arg(long, requires = "greedy_data")]
+    pub half: bool,
+    /// With `--recalibrate-data` or `--greedy-data`: format of the dataset (`auto`, `yolo`, `coco`, or `voc`) [default: auto].
+    #[arg(long, value_enum, requires = "soup_data")]
     pub format: Option<FormatArg>,
     /// With `--recalibrate-data`: maximum clean training batches to accumulate [>= 1] [default: 64].
     #[arg(long = "recalibrate-batches", value_name = "N", requires = "recalibrate_data")]
     pub recalibrate_batches: Option<usize>,
-    /// With `--recalibrate-data`: batch size for recalibration passes [>= 1] [default: 16].
-    #[arg(long, value_name = "N", requires = "recalibrate_data")]
+    /// With `--recalibrate-data` or `--greedy-data`: batch size for recalibration / validation passes [>= 1] [default: 16].
+    #[arg(long, value_name = "N", requires = "soup_data")]
     pub batch: Option<u32>,
-    /// With `--recalibrate-data`: square input size in pixels [64..=8192, multiple of 32] [default: the souped model's imgsz].
-    #[arg(long, value_name = "PX", requires = "recalibrate_data")]
+    /// With `--recalibrate-data` or `--greedy-data`: square input size in pixels [32..=8192, multiple of 32; 64..=8192 with --recalibrate-data] [default: the model's imgsz].
+    #[arg(long, value_name = "PX", requires = "soup_data")]
     pub imgsz: Option<u32>,
-    /// With `--recalibrate-data`: device (`auto`, `cpu`, or `gpu:<n>`) [default: auto].
-    #[arg(long, requires = "recalibrate_data")]
+    /// With `--recalibrate-data` or `--greedy-data`: device (`auto`, `cpu`, or `gpu:<n>`) [default: auto].
+    #[arg(long, requires = "soup_data")]
     pub device: Option<String>,
-    /// With `--recalibrate-data`: data loader worker threads [default: min(cores, 16)].
-    #[arg(long, value_name = "N", requires = "recalibrate_data")]
+    /// With `--recalibrate-data` or `--greedy-data`: data loader worker threads [default: min(cores, 16)].
+    #[arg(long, value_name = "N", requires = "soup_data")]
     pub workers: Option<usize>,
     /// With `--recalibrate-data`: deterministic RNG seed for shuffling recalibration batches [default: 0].
     #[arg(long, value_name = "U64", requires = "recalibrate_data")]

@@ -297,42 +297,39 @@ struct PreparedSoup {
     fused: bool,
 }
 
-fn prepare_soup(inputs: &[(PathBuf, f32)], opts: &SoupOptions) -> Result<PreparedSoup> {
+struct ValidatedInputs {
+    files: Vec<FoloFile>,
+    sources: Vec<Source>,
+    entries_per_file: Vec<Vec<(String, String)>>,
+    plan: Vec<(String, Vec<usize>, usize, TensorKindAvg)>,
+    float_tensors: usize,
+    non_float_tensors: usize,
+}
+
+fn open_and_validate_inputs(
+    paths: &[PathBuf],
+    opts: &SoupOptions,
+    min_inputs: usize,
+) -> Result<ValidatedInputs> {
     ensure_err!(
-        inputs.len() >= 2,
+        paths.len() >= min_inputs,
         Invalid,
-        "model soup requires at least 2 input .folo files, got {}",
-        inputs.len()
+        "model soup requires at least {min_inputs} input .folo {}, got {}",
+        if min_inputs == 1 { "file" } else { "files" },
+        paths.len()
     );
 
-    let mut weight_sum = 0.0f64;
-    for (path, w) in inputs {
-        ensure_err!(
-            w.is_finite() && *w > 0.0,
-            Invalid,
-            "soup weight for {} must be finite and > 0, got {w}",
-            path.display()
-        );
-        weight_sum += f64::from(*w);
-    }
-    ensure_err!(
-        weight_sum.is_finite() && weight_sum > 0.0,
-        Invalid,
-        "sum of soup weights must be finite and > 0, got {weight_sum}"
-    );
-    let weights_norm: Vec<f64> = inputs.iter().map(|(_, w)| f64::from(*w) / weight_sum).collect();
-
-    let mut files = Vec::with_capacity(inputs.len());
-    for (path, _) in inputs {
+    let mut files = Vec::with_capacity(paths.len());
+    for path in paths {
         let f = FoloFile::open(path)?;
         check_not_packed_or_quantized(path, &f)?;
         files.push(f);
     }
 
-    let first_path = &inputs[0].0;
+    let first_path = &paths[0];
     let first_meta = files[0].file_metadata();
     for (i, f) in files.iter().enumerate().skip(1) {
-        check_metadata_compatible(first_path, first_meta, &inputs[i].0, f.file_metadata())?;
+        check_metadata_compatible(first_path, first_meta, &paths[i], f.file_metadata())?;
     }
 
     if opts.fuse_bn && !first_meta.fused() && first_meta.as_detect().is_some_and(|m| m.config.is_v2()) {
@@ -363,7 +360,7 @@ fn prepare_soup(inputs: &[(PathBuf, f32)], opts: &SoupOptions) -> Result<Prepare
             return Err(Error::Invalid(format!(
                 "tensor keys differ between {} and {} (missing: {missing:?}, unexpected: {extra:?})",
                 first_path.display(),
-                inputs[i].0.display()
+                paths[i].display()
             )));
         }
     }
@@ -384,17 +381,17 @@ fn prepare_soup(inputs: &[(PathBuf, f32)], opts: &SoupOptions) -> Result<Prepare
                 "tensor `{logical}` shape mismatch: {} has {:?}, but {} has {:?}",
                 first_path.display(),
                 ref_info.shape,
-                inputs[f_idx].0.display(),
+                paths[f_idx].display(),
                 info.shape
             );
-            let other_kind = classify_dtype(logical, &inputs[f_idx].0, info.dtype)?;
+            let other_kind = classify_dtype(logical, &paths[f_idx], info.dtype)?;
             ensure_err!(
                 other_kind == kind,
                 Invalid,
                 "tensor `{logical}` dtype mismatch: {} has {}, but {} has {}",
                 first_path.display(),
                 ref_info.dtype.as_str(),
-                inputs[f_idx].0.display(),
+                paths[f_idx].display(),
                 info.dtype.as_str()
             );
         }
@@ -405,6 +402,40 @@ fn prepare_soup(inputs: &[(PathBuf, f32)], opts: &SoupOptions) -> Result<Prepare
         }
         plan.push((logical.clone(), ref_info.shape.clone(), ref_info.numel(), kind));
     }
+
+    Ok(ValidatedInputs { files, sources, entries_per_file, plan, float_tensors, non_float_tensors })
+}
+
+fn prepare_soup(inputs: &[(PathBuf, f32)], opts: &SoupOptions, min_inputs: usize) -> Result<PreparedSoup> {
+    let paths: Vec<PathBuf> = inputs.iter().map(|(p, _)| p.clone()).collect();
+    ensure_err!(
+        inputs.len() >= min_inputs,
+        Invalid,
+        "model soup requires at least {min_inputs} input .folo {}, got {}",
+        if min_inputs == 1 { "file" } else { "files" },
+        inputs.len()
+    );
+
+    let mut weight_sum = 0.0f64;
+    for (path, w) in inputs {
+        ensure_err!(
+            w.is_finite() && *w > 0.0,
+            Invalid,
+            "soup weight for {} must be finite and > 0, got {w}",
+            path.display()
+        );
+        weight_sum += f64::from(*w);
+    }
+    ensure_err!(
+        weight_sum.is_finite() && weight_sum > 0.0,
+        Invalid,
+        "sum of soup weights must be finite and > 0, got {weight_sum}"
+    );
+    let weights_norm: Vec<f64> = inputs.iter().map(|(_, w)| f64::from(*w) / weight_sum).collect();
+
+    let ValidatedInputs { files, sources, entries_per_file, plan, float_tensors, non_float_tensors } =
+        open_and_validate_inputs(&paths, opts, min_inputs)?;
+    let first_meta = files[0].file_metadata();
 
     let mut averaged: Vec<(String, Tensor)> = Vec::with_capacity(plan.len());
     for (t_idx, (logical, shape, numel, kind)) in plan.into_iter().enumerate() {
@@ -505,6 +536,15 @@ fn prepare_soup(inputs: &[(PathBuf, f32)], opts: &SoupOptions) -> Result<Prepare
     })
 }
 
+/// Validate upfront that two or more `.folo` files are compatible for [`soup_files`] / [`soup_to_bytes`]
+/// (unpacked, unquantized, matching task/architecture/config/classes/fusion status, identical logical tensor
+/// keys, shapes, and dtype categories) without decoding tensor payloads or leaving file handles open.
+pub fn validate_soup_inputs(inputs: &[PathBuf], opts: &SoupOptions) -> Result<()> {
+    let validated = open_and_validate_inputs(inputs, opts, 2)?;
+    drop(validated);
+    Ok(())
+}
+
 /// Compute a weighted linear average ("model soup") of two or more compatible `.folo` files and write the
 /// resulting `weights` file atomically to `output`.
 ///
@@ -527,7 +567,7 @@ fn prepare_soup(inputs: &[(PathBuf, f32)], opts: &SoupOptions) -> Result<Prepare
 /// - All input handles are dropped before `output` (and any missing parent directories) are created and
 ///   written atomically, so replacing an input path in place is safe on Windows as well as Unix.
 pub fn soup_files(inputs: &[(PathBuf, f32)], output: &Path, opts: &SoupOptions) -> Result<SoupSummary> {
-    let prepared = prepare_soup(inputs, opts)?;
+    let prepared = prepare_soup(inputs, opts, 2)?;
     let tensors_written = prepared.tensors.len();
 
     if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -550,14 +590,7 @@ pub fn soup_files(inputs: &[(PathBuf, f32)], output: &Path, opts: &SoupOptions) 
     })
 }
 
-/// Compute a weighted linear average ("model soup") of two or more compatible `.folo` files into an in-memory
-/// `.folo` container (avoiding any temporary files on disk when the caller needs post-processing such as
-/// BatchNorm recalibration before writing the final output).
-///
-/// Follows the exact validation, precision, and provenance rules of [`soup_files`]; [`SoupSummary::output`]
-/// is empty because nothing is written to disk.
-pub fn soup_to_bytes(inputs: &[(PathBuf, f32)], opts: &SoupOptions) -> Result<(Vec<u8>, SoupSummary)> {
-    let prepared = prepare_soup(inputs, opts)?;
+fn serialize_prepared_to_bytes(prepared: PreparedSoup) -> Result<(Vec<u8>, SoupSummary)> {
     let tensors_written = prepared.tensors.len();
     let mut bytes = Vec::new();
     safetensors::write(&mut bytes, Some(&prepared.meta_map), &prepared.tensors)?;
@@ -578,4 +611,25 @@ pub fn soup_to_bytes(inputs: &[(PathBuf, f32)], opts: &SoupOptions) -> Result<(V
             bytes: byte_len,
         },
     ))
+}
+
+/// Compute a weighted linear average ("model soup") of two or more compatible `.folo` files into an in-memory
+/// `.folo` container (avoiding any temporary files on disk when the caller needs post-processing such as
+/// BatchNorm recalibration before writing the final output).
+///
+/// Follows the exact validation, precision, and provenance rules of [`soup_files`]; [`SoupSummary::output`]
+/// is empty because nothing is written to disk.
+pub fn soup_to_bytes(inputs: &[(PathBuf, f32)], opts: &SoupOptions) -> Result<(Vec<u8>, SoupSummary)> {
+    serialize_prepared_to_bytes(prepare_soup(inputs, opts, 2)?)
+}
+
+/// Variant of [`soup_to_bytes`] that also accepts a single input (`inputs.len() >= 1`), extracting the chosen
+/// namespace (`ema.*` or live model) into a clean `F32` in-memory `weights` container with `folo.soup`
+/// provenance. Used by validation-guided Greedy Model Soup when a single candidate wins or during per-candidate
+/// evaluation.
+pub fn soup_to_bytes_allow_single(
+    inputs: &[(PathBuf, f32)],
+    opts: &SoupOptions,
+) -> Result<(Vec<u8>, SoupSummary)> {
+    serialize_prepared_to_bytes(prepare_soup(inputs, opts, 1)?)
 }

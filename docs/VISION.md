@@ -304,7 +304,8 @@ Resuming requires the saved group size. Using the model as starting weights perm
   ramp by default, or opt-in `EmaMode::Power` `PC-PEMA` with prior shift `t_0 = 0.0` from scratch or `warmup_iters` /
   `max(round(0.03 * total), 1)` on `--weights` transfer, stepped via `ema.update_with_lf(&self.model, lf)`), and opt-in
   clean-batch EMA BatchNorm recalibration (`train/bn_recal.rs`, `recalibrate_bn_stats` controlled by
-  `TrainConfig.ema_bn_recalibrate_batches`).
+  `TrainConfig.ema_bn_recalibrate_batches`; also reused by `folo weights soup --recalibrate-data` and validation-guided
+  Greedy Model Soup `folo weights soup --greedy-data` alongside `val::validate_detector`).
 - **Floor Conv+BN Gauge Normalization (`train/gauge.rs`):** opt-in (`TrainConfig.gauge_norm`), applied once at setup
   when a new run starts from transferred weights (skipped on checkpoint resume) via `apply_floor_gauge_norm`. For every
   unfused, bias-free `F32` `ConvBnAct` layer and every unfused `F32` FOLO v2 `WsQARepConv3x3` block (using each output

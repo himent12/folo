@@ -454,7 +454,8 @@ pub const ARG_BOUNDS: &[(&str, &str, NumericBounds)] = cmd_table! {
     },
     "folo weights soup" => {
         ["recalibrate_batches", "batch"]: POSITIVE_INT,
-        ["imgsz"]: RECAL_IMGSZ,
+        ["imgsz"]: INFER_IMGSZ,
+        ["greedy_min_delta"]: UNIT_INTERVAL,
     },
     "folo dataset check" => { ["dhash_threshold"]: DHASH_THRESHOLD },
     "folo dataset synth" => { ["images"]: SYNTH_IMAGES, ["imgsz"]: SYNTH_IMGSZ, ["val_frac"]: UNIT_INTERVAL },
@@ -580,7 +581,8 @@ pub const ARG_REQUIRES: &[(&str, &str, &[&str])] = cmd_table! {
     "folo bench compare" => { ["min_delta"]: &["fail_on_regression"] },
     "folo train" => { ["offer", "max_hours", "disk_gb", "swarm_size", "hybrid", "max_preempt_retries"]: &["cloud"] },
     "folo weights soup" => {
-        ["format", "recalibrate_batches", "batch", "imgsz", "device", "workers", "seed"]: &["recalibrate_data"],
+        ["recalibrate_batches", "seed"]: &["recalibrate_data"],
+        ["greedy_min_delta", "half"]: &["greedy_data"],
     },
     "folo world import" => { ["chunk_overlap"]: &["episode_len"] },
     "folo world eval" => { ["split"]: &["data"] },
@@ -601,11 +603,20 @@ pub const ARG_CLI_REQUIRES: &[(&str, &str, &[&str])] = cmd_table! {
     },
 };
 
+/// Disjunctive peer arguments where at least one peer must be supplied whenever an argument is passed,
+/// keyed by `(command_path, arg_id)`.
+pub const ARG_REQUIRES_ANY: &[(&str, &str, &[&str])] = cmd_table! {
+    "folo weights soup" => {
+        ["format", "batch", "imgsz", "device", "workers"]: &["recalibrate_data", "greedy_data"],
+    },
+};
+
 /// Effective defaults for conditional `Option<T>` arguments that cannot carry clap `default_value_t`.
 pub const ARG_EFFECTIVE_DEFAULTS: &[(&str, &str, &str)] = cmd_table! {
     "folo train" => { ["auto_batch_target"]: "0.80", ["max_hours"]: "12", ["swarm_size"]: "1", ["max_preempt_retries"]: "3" },
     "folo weights soup" => {
         ["format"]: "auto", ["recalibrate_batches"]: "64", ["batch"]: "16", ["device"]: "auto", ["seed"]: "0",
+        ["greedy_min_delta"]: "0.0",
     },
     "folo val" => { ["fusion_iou"]: "0.75" },
     "folo predict" => { ["fusion_iou"]: "0.75" },
@@ -628,6 +639,11 @@ pub fn required_args(cmd_path: &str, arg_id: &str) -> &'static [&'static str] {
         .chain(ARG_CLI_REQUIRES.iter())
         .find(|&&(p, a, _)| p == cmd_path && a == arg_id)
         .map_or(&[], |&(_, _, reqs)| reqs)
+}
+
+/// Looks up the disjunctive peer argument ids (at least one required) for `(cmd_path, arg_id)`.
+pub fn required_any_args(cmd_path: &str, arg_id: &str) -> &'static [&'static str] {
+    ARG_REQUIRES_ANY.iter().find(|&&(p, a, _)| p == cmd_path && a == arg_id).map_or(&[], |&(_, _, reqs)| reqs)
 }
 
 /// Looks up the effective default value for a conditional argument, if one is declared.

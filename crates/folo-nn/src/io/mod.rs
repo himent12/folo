@@ -35,7 +35,9 @@ pub use meta::{
 };
 pub use publish::{TEMP_PREFIX, publish_free, publish_new, temp_path};
 pub use replace::{RenameRetry, rename_over, rename_over_observed, rename_over_with};
-pub use soup::{SoupOptions, SoupSummary, soup_files, soup_to_bytes};
+pub use soup::{
+    SoupOptions, SoupSummary, soup_files, soup_to_bytes, soup_to_bytes_allow_single, validate_soup_inputs,
+};
 pub use task::{CustomMetadata, FileMetadata, TaskKind};
 
 use std::collections::BTreeMap;
