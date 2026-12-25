@@ -461,4 +461,33 @@ describe('Playground inference presets & latency-budget profiling', () => {
     await mock.stopRun(run.id);
     await expect(mock.profileModel('folo-n', { override_preset: 'accurate' })).resolves.toMatchObject({ selected: 'accurate', overridden: true });
   });
+
+  it('disables Auto-profile and clears reports while live video/webcam capture is streaming', async () => {
+    const streaming = signal(false);
+    const engine = new BrowserEngine();
+    let profiler!: ReturnType<typeof usePresetProfiler>;
+    const dispose = createRoot((d) => {
+      profiler = usePresetProfiler({
+        modelId: () => 'folo-n', source: () => null, runOn: () => 'server', localWeights: () => new Map(),
+        precision: () => 'auto', iouOverride: () => null, sliderIou: () => 0.7, enhanced: () => false,
+        streaming: () => streaming.get(), resetIou: () => {}, setPreset: () => {}, engine,
+        serverPresets: () => true, serverProfile: () => true, browserOff: () => null,
+      });
+      return d;
+    });
+    try {
+      expect(profiler.availability.get().profile).toBe(true);
+      streaming.set(true);
+      flush();
+      expect(profiler.availability.get().profile).toBe(false);
+      expect(profiler.availability.get().profileNote).toContain('Pause live capture');
+      await expect(profiler.run()).resolves.toBeNull();
+      streaming.set(false);
+      flush();
+      expect(profiler.availability.get().profile).toBe(true);
+      expect(profiler.availability.get().profileNote).toBeNull();
+    } finally {
+      dispose();
+    }
+  });
 });

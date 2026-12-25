@@ -23,6 +23,7 @@ export interface PresetProfilerInput {
   iouOverride: () => number | null;
   sliderIou: () => number;
   enhanced: () => boolean;
+  streaming?: () => boolean;
   resetIou: () => void;
   setPreset: (p: InferencePreset) => void;
   engine: BrowserEngine;
@@ -150,6 +151,9 @@ export function usePresetProfiler(input: PresetProfilerInput) {
     if (input.enhanced()) {
       a.profile = false;
       a.profileNote = 'Auto-profile measures a single pass. Switch Inference to Standard to profile.';
+    } else if (input.streaming?.()) {
+      a.profile = false;
+      a.profileNote = 'Pause live capture before profiling so incoming frames do not interrupt the measurement.';
     }
     return a;
   });
@@ -157,7 +161,7 @@ export function usePresetProfiler(input: PresetProfilerInput) {
 
   function scope() {
     const id = input.modelId(), src = input.source();
-    return [id, input.runOn(), input.precision(), input.enhanced(), hub.epoch, id && input.localWeights().get(id), src && sourceImageKey(src)];
+    return [id, input.runOn(), input.precision(), input.enhanced(), !!input.streaming?.(), hub.epoch, id && input.localWeights().get(id), src && sourceImageKey(src)];
   }
   let lastScope = scope();
   const changed = (a: ReturnType<typeof scope>, b: ReturnType<typeof scope>) => a.some((v, i) => v !== b[i]);

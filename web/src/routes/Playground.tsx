@@ -203,9 +203,12 @@ export default function Playground() {
     iouOverride: () => iouOverride.get(),
     resetIou: () => {
       resetIou();
-      (document.getElementById('pg-iou-quick') ?? document.getElementById('pg-iou'))?.focus();
+      (document.getElementById('pg-iou-quick')
+        ?? document.getElementById('pg-iou')
+        ?? document.querySelector<HTMLElement>('[aria-label="Inference preset"] button[aria-pressed="true"]'))?.focus();
     },
     sliderIou: () => iou.get(), enhanced: () => inf.displayMode.get() !== 'standard',
+    streaming: () => mediaSession.liveStreaming.get(),
     serverPresets: () => serverPresets.get(), serverProfile: () => serverProfile.get(),
     browserOff: () => browserOff.get(),
   });
