@@ -220,13 +220,16 @@ canonical order from one seed is reproducible everywhere. Head priors (MODEL.md 
   fuse Conv+BN in `F32` (`fuse_bn_tensors`), cast floats to `F16`/`F32`, and write a `weights` file (`save_weights`,
   `save_weights_any`, `export_module`, `export_module_any`, `export_tensors`, `export_tensors_any`, plus `write_*` and
   `export_to` into any `io::Write`).
-- Model soup (`folo_nn::io::soup`): `soup_files(inputs, output, &SoupOptions)` (and in-memory `soup_to_bytes(inputs,
-  &SoupOptions)`) computes a weighted linear average of two or more compatible `.folo` checkpoints or weights files in
-  exact `f64` (rejecting LUT-packed, int8-quantized, quantized-dtype, mismatched-config, or non-finite inputs; combining
-  non-floating integer buffers via element-wise max) and writes a clean `F32` `weights` file atomically (or serializes
-  it to bytes for post-processing such as SWA BatchNorm recalibration), returning `SoupSummary`. `SoupOptions` controls
-  `use_ema` (default `true`, preferring `ema.*` per input) and `fuse_bn` (default `false`); outputs record `folo.soup`
-  provenance and preserve `folo.coco_fit = "true"` on detection files if and only if every input carries it.
+- Model soup (`folo_nn::io::soup`): `soup_files(inputs, output, &SoupOptions)`, in-memory `soup_to_bytes(inputs,
+  &SoupOptions)`, single-capable `soup_to_bytes_allow_single(inputs, &SoupOptions)` (used by validation-guided Greedy
+  Model Soup when a single candidate wins or during per-candidate evaluation), and upfront `validate_soup_inputs(inputs,
+  &SoupOptions)` compute a weighted linear average of compatible `.folo` checkpoints or weights files in exact `f64`
+  (rejecting LUT-packed, int8-quantized, quantized-dtype, mismatched-config, or non-finite inputs; combining
+  non-floating integer buffers via element-wise max) and write a clean `F32` `weights` file atomically (or serialize it
+  to bytes for post-processing such as SWA BatchNorm recalibration and greedy selection), returning `SoupSummary`.
+  `SoupOptions` controls `use_ema` (default `true`, preferring `ema.*` per input) and `fuse_bn` (default `false`);
+  outputs record `folo.soup` provenance and preserve `folo.coco_fit = "true"` on detection files if and only if every
+  included input carries it.
 
 ## Example
 See the crate docs (`cargo doc -p folo-nn --open`): a two-block model with SGD, the schedule, gradient

@@ -101,6 +101,20 @@ fn arg_requires(cmd: &Command, cmd_path: &str, arg: &Arg) -> Vec<String> {
         .collect()
 }
 
+fn arg_requires_any(cmd: &Command, cmd_path: &str, arg: &Arg) -> Vec<String> {
+    let self_id = arg.get_id();
+    crate::cli::bounds::required_any_args(cmd_path, self_id.as_str())
+        .iter()
+        .filter_map(|&req_id| {
+            cmd.get_arguments()
+                .find(|a| a.get_id() == req_id && !a.is_hide_set() && a.get_id() != self_id)
+                .map(arg_label)
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
 fn describe_group(cmd: &Command, group: &ArgGroup) -> Value {
     let args: Vec<String> = group.get_args().filter_map(|id| visible_arg(cmd, id)).map(arg_label).collect();
     json!({
@@ -162,12 +176,22 @@ fn describe_arg(cmd: &Command, cmd_path: &str, arg: &Arg) -> Value {
         "requires": arg_requires(cmd, cmd_path, arg),
         "help": styled(arg.get_help()),
     });
+    let req_any = arg_requires_any(cmd, cmd_path, arg);
+    if !req_any.is_empty() {
+        result["requires_any"] = json!(req_any);
+    }
     // Clap exposes the unconditional default but not the predicate in default_value_if.
     if cmd_path == "folo val" && arg.get_id() == "batch" {
         result["when_present"] = json!({
             "--auto-size": {
                 "default": "1",
                 "bounds": crate::cli::bounds::NumericBounds::int_range(1, 1).to_json(),
+            },
+        });
+    } else if cmd_path == "folo weights soup" && arg.get_id() == "imgsz" {
+        result["when_present"] = json!({
+            "--recalibrate-data": {
+                "bounds": crate::cli::bounds::RECAL_IMGSZ.to_json(),
             },
         });
     }

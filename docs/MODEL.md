@@ -1332,8 +1332,8 @@ augmentation: resize as above and pad to a square `s × s` (§9.2) only.
   filtered directly from the already-downloaded host checkpoint tensors (model namespace + optional complete `ema.*`,
   excluding `ema.__*`, `optim.*`, `sched.*`, `distill_adapter.*`, `aux_head.*`, with zero extra GPU downloads) and
   prunes older `epoch_<digits>.folo` files to retain the `keep_last_epochs` most recent snapshots (continuing
-  seamlessly across `--resume`). Each snapshot passes `FoloFile::open` and `folo weights soup --recalibrate-data`
-  directly.
+  seamlessly across `--resume`). Each snapshot passes `FoloFile::open`, `folo weights soup --recalibrate-data`, and
+  validation-guided Greedy Model Soup (`folo weights soup --greedy-data`, Wortsman et al. ICML 2022) directly.
 - v1 reports training losses only (API `Epoch.train_loss`). Validation loss is not computed.
 
 ### 8.8 Mixed precision (`amp`)
