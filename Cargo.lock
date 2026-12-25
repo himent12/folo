@@ -843,6 +843,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "folo-ffi"
+version = "0.1.0"
+dependencies = [
+ "folo-api",
+ "folo-core",
+ "folo-data",
+ "folo-gpu",
+ "folo-nn",
+ "folo-test-support",
+ "folo-vision",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "folo-gpu"
 version = "0.1.0"
 dependencies = [
