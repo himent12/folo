@@ -654,3 +654,73 @@ fn folo2_vfm_standalone_and_combined_kd_resume_and_zero_export_cost() {
     assert_eq!(summary.epochs_completed, 2);
     assert!(log_messages(&log_r).iter().any(|l| l.starts_with("epoch 2: distillation vfm ")));
 }
+
+#[test]
+fn folo2_iou_head_distillation_validation_training_and_multi_teacher() {
+    let dir = TestDir::new("distill-iou-head");
+    let t_iou1 = v2_teacher_file(&dir, 2, 301, HeadMode::O2m, true);
+    let t_iou2 = v2_teacher_file(&dir, 2, 302, HeadMode::O2m, true);
+    let t_no_iou = v2_teacher_file(&dir, 2, 303, HeadMode::O2m, false);
+
+    // 1. Fail closed when student lacks v2_iou_head=true (both v1 and v2 students) or teacher lacks iou_head.
+    let mut d_iou = DistillConfig::new(&t_iou1);
+    d_iou.iou_gain = 1.0;
+    for bad_cfg in [
+        TrainConfig { distill: Some(d_iou.clone()), ..micro(1) },
+        TrainConfig { distill: Some(d_iou.clone()), ..micro_v2(1) },
+    ] {
+        let msg = Trainer::new(bad_cfg, data(), TrainOptions::default()).err().unwrap().to_string();
+        assert!(msg.contains("distill.iou_gain") && msg.contains("v2_iou_head"), "got: {msg}");
+    }
+    let student_iou = |epochs: u32, distill: DistillConfig| TrainConfig {
+        v2_iou_head: Some(true),
+        distill: Some(distill),
+        ..micro_v2(epochs)
+    };
+    for bad_teacher in [&t_no_iou, &format!("{t_no_iou},{t_no_iou}")] {
+        let mut d_bad = DistillConfig::new(bad_teacher);
+        d_bad.iou_gain = 1.0;
+        let msg =
+            Trainer::new(student_iou(1, d_bad), data(), TrainOptions::default()).err().unwrap().to_string();
+        assert!(msg.contains("distill.iou_gain") && msg.contains("iou_head"), "got: {msg}");
+    }
+
+    // 2. End-to-end single-teacher training: deterministic, differs from iou_gain == 0.0, logs iou term.
+    let (h_zero, log_zero) = train(student_iou(1, DistillConfig::new(&t_iou1)));
+    assert!(!log_zero.iter().any(|l| l.contains("iou_gain")));
+    assert!(!log_zero.iter().any(|l| l.starts_with("epoch 1: distillation") && l.contains(" iou ")));
+
+    let (h_iou, log_iou) = train(student_iou(1, d_iou.clone()));
+    assert_eq!(h_iou, train(student_iou(1, d_iou.clone())).0);
+    assert_ne!(h_iou, h_zero, "distill.iou_gain > 0 must update student weights differently from 0.0");
+    assert!(log_iou.iter().any(|l| l.contains("iou_gain 1")));
+    assert!(log_iou.iter().any(|l| l.starts_with("epoch 1: distillation cls") && l.contains(" iou ")));
+
+    // 3. Bit-exact resume with distill.iou_gain > 0.
+    let (_, log_resumed) = run_and_assert_resume_bit_exact(
+        student_iou(2, d_iou),
+        &data(),
+        &dir.join("iou-a"),
+        &dir.join("iou-b"),
+        "folo2 iou_head distill resume",
+    );
+    assert!(
+        log_messages(&log_resumed)
+            .iter()
+            .any(|l| l.starts_with("epoch 2: distillation cls") && l.contains(" iou "))
+    );
+
+    // 4. Multi-teacher averaging (2 IoU-head teachers, plus mixed 1 IoU-head + 1 non-IoU-head teacher).
+    let mut d_ens = DistillConfig::new(format!("{t_iou1},{t_iou2}"));
+    d_ens.iou_gain = 1.0;
+    let (h_ens, log_ens) = train(student_iou(1, d_ens.clone()));
+    assert_eq!(h_ens, train(student_iou(1, d_ens)).0);
+    assert_ne!(h_ens, h_iou);
+    assert!(log_ens.iter().any(|l| l.contains("iou_gain 1 (2/2 teachers)")));
+
+    let mut d_mix = DistillConfig::new(format!("{t_no_iou},{t_iou1}"));
+    d_mix.iou_gain = 0.5;
+    let (h_mix, log_mix) = train(student_iou(1, d_mix));
+    assert_ne!(h_mix, h_zero);
+    assert!(log_mix.iter().any(|l| l.contains("iou_gain 0.5 (1/2 teachers)")));
+}

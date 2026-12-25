@@ -151,6 +151,7 @@ fn teacher_flag_and_distill_keys() {
             "distill.cross_kd_gain=0.5",
             "distill.cwd_gain=0.75",
             "distill.cwd_temperature=3.0",
+            "distill.iou_gain=1.0",
         ],
     )
     .unwrap();
@@ -174,8 +175,9 @@ fn teacher_flag_and_distill_keys() {
             d.cross_kd_gain,
             d.cwd_gain,
             d.cwd_temperature,
+            d.iou_gain,
         ),
-        (1.5, 0.5, 0.5, true, 1.5, true, 0.5, 0.75, 3.0)
+        (1.5, 0.5, 0.5, true, 1.5, true, 0.5, 0.75, 3.0, 1.0)
     );
     assert_eq!(apply(TrainConfig::default(), &["distill.cls_gain=1"]).unwrap_err().code, "invalid_config");
 
@@ -245,12 +247,22 @@ fn resume_overrides_the_teacher() {
     wr(dir.join("t2.folo"), b"y");
     let file2 = folo_api::json::path(dir.join("t2.folo"));
     let ens = resume_distill(
-        &args(&["--teacher", &format!("{file},{file2}"), "--set", "distill.cwd_gain=0.5"]),
+        &args(&[
+            "--teacher",
+            &format!("{file},{file2}"),
+            "--set",
+            "distill.cwd_gain=0.5",
+            "--set",
+            "distill.iou_gain=1.0",
+        ]),
         &plain,
     )
     .unwrap()
     .unwrap();
-    assert_eq!((ens.teacher.as_str(), ens.cwd_gain), (format!("{file},{file2}").as_str(), 0.5));
+    assert_eq!(
+        (ens.teacher.as_str(), ens.cwd_gain, ens.iou_gain),
+        (format!("{file},{file2}").as_str(), 0.5, 1.0)
+    );
     for (extra, cfg, needle) in [
         (&["--set", "distill.dfl_gain=1"][..], &plain, "--teacher"),
         (&["--teacher", &file, "--set", "distill.temperature=0"], &plain, "distill.temperature"),

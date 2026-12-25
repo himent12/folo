@@ -123,7 +123,7 @@ Each step names the file and the function or type that does it. Paths are under 
    before the run folder is created, then `reserve_dir` (`<project>/<name>`, or `<name>2`, ...), which takes the
    folder's `train.lock` and writes `folo-train.json` (`train/stop.rs`: what `folo stop` checks).
 3. `TrainOptions { run_dir, events: progress_sink(..) }` → `folo_vision::Trainer::new`
-   (`folo-vision/src/train/setup.rs`) → `Trainer::run` (`train/run.rs`), which runs the epochs (`train/epoch.rs`)
+   (`folo-vision/src/train/setup.rs`) → `Trainer::run` (`train/run.rs`), which runs the epochs (`train/epoch/`)
    and writes `config.json`, `metrics.jsonl`, `weights/{last,best}.folo` and `samples/` (`train/writer/`).
 4. Every `RunEvent` reaches `progress_sink` (`folo-cli/src/train/progress.rs`): a progress view, or JSON lines with
    `--json`; `finish` prints the summary.
