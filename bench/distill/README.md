@@ -2,10 +2,11 @@
 
 Distillation and pseudo-labeling scripts under `bench/distill/`:
 
-- **Multi-model WBF pseudo-labeling pipeline** (`pseudo_label.py`, `wbf_ensemble.py`, `make_pseudo_dataset.py`, plus
-  unit tests): generates high-precision pseudo-labels for unlabeled images (such as COCO `unlabeled2017`) from one or
-  more teacher checkpoints, fuses multi-teacher predictions via Weighted Boxes Fusion with fail-closed `val2017`
-  leakage checks, and exports merged YOLO or COCO training splits.
+- **Multi-model WBF pseudo-labeling pipeline** (`pseudo_label.py`, `wbf_ensemble.py`, `wbf_jsonl.py`,
+  `make_pseudo_dataset.py`, plus unit tests): generates high-precision pseudo-labels for unlabeled images (such as COCO
+  `unlabeled2017`) from one or more teacher checkpoints, fuses multi-teacher predictions (either `folo predict --json`
+  JSONL streams or COCO results JSON) via Weighted Boxes Fusion with fail-closed `val2017` leakage checks, and exports
+  merged YOLO or COCO training splits.
 - **Legacy teacher-swap diagnostics** (`swap.py`, `nvs.py`): two CPU-only measurements that motivated the dense
   distillation of hill-climb 4 ([docs/notes/hill/r4-distill.md](../../docs/notes/hill/r4-distill.md)). Both read
   hill-climb 3's candidate dumps of val2017 (`cargo run -p folo-vision --example candidate_dump`, see
@@ -17,16 +18,67 @@ Distillation and pseudo-labeling scripts under `bench/distill/`:
 |---|---|---|
 | [`swap.py`](swap.py) | At anchors that are candidates (class-max score > 0.001) in both dumps: the student's scores with the teacher's boxes, halfway boxes, the teacher's scores with the student's boxes; AP of each after the default post-processing (hard NMS 0.7, 300 detections); per-side DFL statistics | stdout, one `AP ...` line per configuration |
 | [`nvs.py`](nvs.py) | Per non-crowd truth, each model's top-scoring same-class detection at IoU >= 0.5 ("primary"): recall, edge error and IoU by object size; AP with the other model's primary boxes or scores swapped in on the truths both find | stdout; `nvs_rows.npy` in the working directory |
-| [`pseudo_label.py`](pseudo_label.py) | Runs batched high-AP `folo predict --json` (`--batch`, `--pyramid-sizes`, `--refine-pyramid`, `--tta-hflip`, `--refine-edges`, `--iou-alpha`, `--iou-rank-blend`) over an unlabeled image folder (e.g. COCO `unlabeled2017`) | streaming JSONL predictions + optional merged dataset |
-| [`wbf_ensemble.py`](wbf_ensemble.py) | Multi-model Weighted Boxes Fusion (Solovyev et al.) over COCO results JSON files with per-model weights, `--iou-thr`, `--skip-box-thr`, `--conf-type` (`avg`/`max`/`box_and_model_avg`), `--min-models` consensus filter, and optional fail-closed `val2017` leakage guard | atomically written fused COCO results JSON + JSON summary stats on stdout |
+| [`pseudo_label.py`](pseudo_label.py) | Runs batched high-AP `folo predict --json` (`--batch`, `--pyramid-sizes`, `--refine-pyramid`, `--tta-hflip`, `--refine-edges`, `--edge-max-area-frac`, `--score dfl-rank`, `--rank-table`, `--iou-alpha`, `--iou-rank-blend`) over an unlabeled image folder (e.g. COCO `unlabeled2017`) | streaming JSONL predictions + optional merged dataset |
+| [`wbf_ensemble.py`](wbf_ensemble.py) | Multi-model Weighted Boxes Fusion (Solovyev et al.) over COCO results JSON or `folo predict --json` JSONL files (`--input-format {auto,coco,jsonl}`) with per-model weights, `--iou-thr`, `--skip-box-thr`, `--conf-type` (`avg`/`max`/`box_and_model_avg`), `--min-models` consensus filter, and optional fail-closed `val2017` leakage guard | atomically written fused COCO results JSON or JSONL + JSON summary stats on stdout |
+| [`wbf_jsonl.py`](wbf_jsonl.py) | JSONL parsing, strict box/record validation, cross-mount unique-basename image reconciliation, fail-closed `val2017` leakage checks, and atomic JSONL writer shared by `wbf_ensemble.py` | helper module imported by `wbf_ensemble.py` |
 | [`make_pseudo_dataset.py`](make_pseudo_dataset.py) | Converts `folo predict --json` JSONL or COCO results JSON + real `train2017` into a merged YOLO or COCO training split with `--min-conf`, `--per-class-conf`, `--class-topk`, optional `--soft-scores`, and fail-closed zero `val2017` leakage guard | YOLO (`data.yaml`, `images/train`, `labels/train`) or COCO (`annotations/instances_train.json`) + `pseudo_summary.json` |
 | [`extract_vfm_dinov2.py`](extract_vfm_dinov2.py) | Extracts precomputed Apache-2.0 DINOv2-Large (`vit_large_patch14_reg4_dinov2.lvd142m`) dense spatial patch tokens into FOLO's `.fvfm` v1 format (direct full-frame resize for exact `(u, v)` alignment with `folo-data`, deterministic orthonormal channel projection, bilinear grid resize to `20×20`, symmetric `i8` quantization, and fail-closed zero-`val2017` guard unless `--allow-val` is passed) | `<output>/meta.json` + `<output>/features.bin` (`.fvfm` v1 bank for `folo train --vfm-dir`) |
 
 ## Multi-model WBF pseudo-labeling
 
-To generate high-precision pseudo-labels for COCO `unlabeled2017` from multiple teacher checkpoints (for example `folo2-x`, `folo2-l`, and `folo2-s`) with zero `val2017` leakage:
+To generate high-precision pseudo-labels for COCO `unlabeled2017` from multiple teacher checkpoints (for example `folo2-x`, `folo2-l`, and `folo2-s`) with zero `val2017` leakage, you can use either the **native JSONL pipeline** (no COCO test-split wrapper required) or the **COCO `folo val --save-json` pipeline**.
 
-1. Prepare a COCO-layout folder (e.g. `datasets/coco_unlabeled/`) for `folo val --split test --save-json`: link or mount `datasets/coco/unlabeled2017` at `datasets/coco_unlabeled/test`, and write `datasets/coco_unlabeled/annotations/instances_test.json` combining `images` from `image_info_unlabeled2017.json`, `"annotations": []`, and `categories` from `instances_train2017.json`. (For a single teacher streaming JSONL directly over an image folder, use [`pseudo_label.py`](pseudo_label.py) / `folo predict` instead.)
+### Native JSONL workflow (`pseudo_label.py` → `wbf_ensemble.py` → `make_pseudo_dataset.py`)
+
+`pseudo_label.py` drives `folo predict --json` directly over an unlabeled image folder (supporting 8-view pyramid TTA, `--rank-table` with `--score dfl-rank`, and single-scale `--refine-edges --edge-max-area-frac`). `wbf_ensemble.py` auto-detects `folo predict --json` JSONL inputs (`--input-format auto`, or explicit `--input-format jsonl`), matches images across teachers by canonical exact path or unique basename (failing closed on duplicate basenames within one teacher or mismatched dimensions across teachers), preserves class `name` metadata, and emits one deterministic sorted `{"event": "prediction", ...}` line per non-excluded image (including empty-box images so `make_pseudo_dataset.py` tracks `dropped_empty` accurately):
+
+```bash
+# 1. Stream 8-view pyramid TTA JSONL per teacher (add --rank-table FILE with --score dfl-rank,
+#    or for single-scale runs use --refine-edges --edge-max-area-frac 0.30 instead of --pyramid-sizes)
+python bench/distill/pseudo_label.py \
+  --model folo2-x.folo --source datasets/coco/unlabeled2017 \
+  --pyramid-sizes 576,640,832,1152 --tta-hflip --refine-pyramid \
+  --predict-conf 0.05 --iou-alpha 0.0 --half \
+  --out-jsonl runs/pseudo/folo2_x.jsonl
+
+python bench/distill/pseudo_label.py \
+  --model folo2-l.folo --source datasets/coco/unlabeled2017 \
+  --pyramid-sizes 576,640,832,1152 --tta-hflip --refine-pyramid \
+  --predict-conf 0.05 --iou-alpha 0.0 --half \
+  --out-jsonl runs/pseudo/folo2_l.jsonl
+
+python bench/distill/pseudo_label.py \
+  --model folo2-s.folo --source datasets/coco/unlabeled2017 \
+  --pyramid-sizes 576,640,832,1152 --tta-hflip --refine-pyramid \
+  --predict-conf 0.05 --iou-alpha 0.0 --half \
+  --out-jsonl runs/pseudo/folo2_s.jsonl
+
+# 2. Fuse teacher JSONL streams directly with Weighted Boxes Fusion (auto-detected JSONL)
+python bench/distill/wbf_ensemble.py \
+  --inputs runs/pseudo/folo2_x.jsonl runs/pseudo/folo2_l.jsonl runs/pseudo/folo2_s.jsonl \
+  --weights 1.5,1.2,1.0 \
+  --iou-thr 0.55 \
+  --skip-box-thr 0.05 \
+  --conf-type avg \
+  --min-models 2 \
+  --val-annotations datasets/coco/annotations/instances_val2017.json \
+  --output runs/pseudo/unlabeled2017_wbf.jsonl
+
+# 3. Build the merged train2017 + unlabeled2017 pseudo-label split straight from the fused JSONL
+python bench/distill/make_pseudo_dataset.py \
+  --predictions runs/pseudo/unlabeled2017_wbf.jsonl \
+  --unlabeled-dir datasets/coco/unlabeled2017 \
+  --train-annotations datasets/coco/annotations/instances_train2017.json \
+  --train-images-dir datasets/coco/train2017 \
+  --val-annotations datasets/coco/annotations/instances_val2017.json \
+  --min-conf 0.45 \
+  --soft-scores \
+  --output datasets/coco_pseudo_wbf
+```
+
+### COCO `folo val --save-json` workflow
+
+1. Prepare a COCO-layout folder (e.g. `datasets/coco_unlabeled/`) for `folo val --split test --save-json`: link or mount `datasets/coco/unlabeled2017` at `datasets/coco_unlabeled/test`, and write `datasets/coco_unlabeled/annotations/instances_test.json` combining `images` from `image_info_unlabeled2017.json`, `"annotations": []`, and `categories` from `instances_train2017.json`.
 2. Run 8-view pyramid horizontal-flip TTA (`4 scales × 2 flips`, or omit `--tta-hflip` for 4-view pyramid TTA) per teacher, fuse the COCO results JSON files with [`wbf_ensemble.py`](wbf_ensemble.py), and export the merged training split with [`make_pseudo_dataset.py`](make_pseudo_dataset.py):
 
 ```bash
@@ -67,9 +119,9 @@ python bench/distill/make_pseudo_dataset.py \
   --output datasets/coco_pseudo_wbf
 ```
 
-`wbf_ensemble.py` uses pure Python with an automatic NumPy fast path when NumPy is installed, rejects non-finite or degenerate boxes (`w <= 0` / `h <= 0` or out-of-range scores), and writes `--output` atomically. Under `--conf-type avg`, cluster scores apply WBF's box-count correction `(sum(w_i * s_i) / num_boxes) * min(num_models, num_boxes) / sum(all_weights)`; `--conf-type box_and_model_avg` averages box scores weighted strictly by distinct participating models; `--conf-type max` computes `max(w_i * s_i) / max(all_weights)`.
+`wbf_ensemble.py` uses pure Python with an automatic NumPy fast path when NumPy is installed, rejects mixed COCO/JSONL inputs and malformed boxes (non-finite coordinates/scores, out-of-range scores, inverted JSONL boxes with `x2 < x1` or `y2 < y1`, or COCO boxes with `w <= 0` / `h <= 0`), drops finite zero-area letterbox-clipped JSONL boxes (`x1 == x2` or `y1 == y2`, counted in `skipped_zero_area_boxes`) before clustering while keeping the image record and `val2017` leakage checks intact, shares the exact same WBF clustering math between COCO JSON and JSONL inputs, and writes `--output` atomically. Under `--conf-type avg`, cluster scores apply WBF's box-count correction `(sum(w_i * s_i) / num_boxes) * min(num_models, num_boxes) / sum(all_weights)`; `--conf-type box_and_model_avg` averages box scores weighted strictly by distinct participating models; `--conf-type max` computes `max(w_i * s_i) / max(all_weights)`.
 
-Run tests with `python -m unittest discover -s bench/distill -p "test_*.py" -v` (covers `wbf_ensemble.py`, `make_pseudo_dataset.py`, and `extract_vfm_dinov2.py`, no GPU or `torch` required).
+Run tests with `python -m unittest discover -s bench/distill -p "test_*.py" -v` (covers `pseudo_label.py`, `wbf_ensemble.py`, `wbf_jsonl.py`, `make_pseudo_dataset.py`, and `extract_vfm_dinov2.py`, no GPU or `torch` required).
 
 Run from the repository root, e.g. `python bench/distill/swap.py > swap.log` with numpy and pycocotools importable.
 The logs behind the notebook's numbers are `D:/folo-build/hill4/counsel-a-swap.log` and
