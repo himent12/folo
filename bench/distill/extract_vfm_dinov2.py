@@ -328,10 +328,6 @@ class FvfmWriter:
                 fh.close()
             except OSError:
                 pass
-            try:
-                self._lock_path.unlink(missing_ok=True)
-            except OSError:
-                pass
 
     def write(self, entry_name: str, feat_hwc: np.ndarray, *, normalize_tokens: bool = True) -> None:
         if self._closed:

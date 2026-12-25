@@ -229,11 +229,11 @@ class ExtractVfmDinov2Tests(unittest.TestCase):
                 raise
 
             self.assertEqual(meta["count"], 2)
-            self.assertFalse((out_dir / ".fvfm.lock").exists())
             self.assertTrue((out_dir / "features.bin").is_file())
             self.assertTrue((out_dir / "meta.json").is_file())
 
-            # Aborting releases the lock and cleans up per-writer temp files.
+            # Aborting releases the lock (without unlinking the lock inode) and cleans up temp files,
+            # allowing an immediate subsequent writer on the same output directory.
             abort_dir = Path(tmp) / "abort_bank"
             w2 = vfm.FvfmWriter(
                 abort_dir,
@@ -245,15 +245,11 @@ class ExtractVfmDinov2Tests(unittest.TestCase):
             )
             w2.write("001.jpg", feat)
             w2.abort()
-            self.assertFalse((abort_dir / ".fvfm.lock").exists())
             self.assertEqual(list(abort_dir.glob("*.tmp")), [])
 
-            # A stale unlocked .fvfm.lock left behind by a killed process must not block retries.
-            stale_dir = Path(tmp) / "stale_bank"
-            stale_dir.mkdir(parents=True, exist_ok=True)
-            (stale_dir / ".fvfm.lock").write_text("stale\n", encoding="utf-8")
+            # A leftover unlocked .fvfm.lock (from abort or a killed process) must not block retries.
             w3 = vfm.FvfmWriter(
-                stale_dir,
+                abort_dir,
                 model="test-model",
                 license_name="Apache-2.0",
                 grid_h=2,
@@ -263,7 +259,6 @@ class ExtractVfmDinov2Tests(unittest.TestCase):
             w3.write("001.jpg", feat)
             meta3 = w3.finish()
             self.assertEqual(meta3["count"], 1)
-            self.assertFalse((stale_dir / ".fvfm.lock").exists())
 
 
 if __name__ == "__main__":
