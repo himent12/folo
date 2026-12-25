@@ -7,6 +7,8 @@ mod tests;
 use std::io::{ErrorKind, Read};
 use std::time::{Duration, Instant};
 
+use ureq::ResponseExt;
+
 use crate::bench::rt_err;
 use crate::output::CliError;
 
@@ -123,26 +125,89 @@ pub(super) fn redact_url(url: &str) -> String {
     out
 }
 
-fn redact_urls_in_text(text: &str) -> String {
-    if !text.contains("://") && !text.contains('@') && !text.contains('?') {
+/// Extracts non-empty credential / sensitive query values (both raw and percent-decoded) from a URL,
+/// deduplicated and sorted longest-first for secondary stderr scrubbing.
+pub(super) fn extract_url_secrets(url: &str) -> Vec<String> {
+    let without_frag = url.split('#').next().unwrap_or(url);
+    let mut secrets = Vec::new();
+    let mut push_both = |raw: &str| {
+        if !raw.is_empty() {
+            secrets.push(raw.to_string());
+            let decoded = percent_decode_key(raw);
+            if !decoded.is_empty() && decoded != raw {
+                secrets.push(decoded);
+            }
+        }
+    };
+    if let Some(scheme_end) = without_frag.find("://") {
+        let rest = &without_frag[scheme_end + 3..];
+        let auth_end = rest.find(['/', '?']).unwrap_or(rest.len());
+        let authority = &rest[..auth_end];
+        if let Some(at) = authority.rfind('@') {
+            let userinfo = &authority[..at];
+            if let Some((_, pass)) = userinfo.split_once(':') {
+                push_both(pass);
+            } else {
+                push_both(userinfo);
+            }
+        }
+    }
+    if let Some((_, query)) = without_frag.split_once('?') {
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=')
+                && is_sensitive_query_key(k)
+            {
+                push_both(v);
+            }
+        }
+    }
+    secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    secrets.dedup();
+    secrets
+}
+
+fn redact_token(tok: &str) -> String {
+    let trimmed = tok
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';'))
+        .trim_end_matches(':');
+    if trimmed.contains("://") {
+        let red = redact_url(trimmed);
+        return tok.replace(trimmed, &red);
+    }
+    if let Some(rest) = trimmed.strip_prefix("//") {
+        let red = redact_url(&format!("http://{rest}"));
+        let red = red.strip_prefix("http:").unwrap_or(&red);
+        return tok.replace(trimmed, red);
+    }
+    if let Some((k, v)) = trimmed.split_once('=')
+        && is_sensitive_query_key(k)
+        && !v.is_empty()
+    {
+        return tok.replace(trimmed, &format!("{k}=***"));
+    }
+    tok.to_string()
+}
+
+pub(super) fn redact_urls_in_text(text: &str) -> String {
+    if !text.contains("://") && !text.contains('@') && !text.contains('?') && !text.contains('=') {
         return text.to_string();
     }
-    text.split(' ')
-        .map(|tok| {
-            let trimmed = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | ',' | ';'));
-            if trimmed.contains("://") {
-                let red = redact_url(trimmed);
-                tok.replace(trimmed, &red)
-            } else if let Some(rest) = trimmed.strip_prefix("//") {
-                let red = redact_url(&format!("http://{rest}"));
-                let red = red.strip_prefix("http:").unwrap_or(&red);
-                tok.replace(trimmed, red)
-            } else {
-                tok.to_string()
+    let mut out = String::with_capacity(text.len());
+    let mut start = None;
+    for (idx, ch) in text.char_indices() {
+        if ch.is_ascii_whitespace() {
+            if let Some(s) = start.take() {
+                out.push_str(&redact_token(&text[s..idx]));
             }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+            out.push(ch);
+        } else if start.is_none() {
+            start = Some(idx);
+        }
+    }
+    if let Some(s) = start {
+        out.push_str(&redact_token(&text[s..]));
+    }
+    out
 }
 
 fn sanitize_connect_error(err: &ureq::Error, raw_url: &str, safe_url: &str) -> String {
@@ -175,6 +240,34 @@ pub(super) fn is_truncated_jpeg(bytes: &[u8]) -> bool {
 pub(super) enum HttpStreamKind {
     Multipart { boundary: String },
     SingleImage,
+    Video,
+}
+
+const HTTP_VIDEO_EXTENSIONS: &[&str] = &["mp4", "mkv", "mov", "webm", "avi", "m4v", "m3u8", "mpd", "ts"];
+
+fn url_has_video_ext(url: &str) -> bool {
+    let without_frag = url.split(['?', '#']).next().unwrap_or("");
+    let path_part = match without_frag.find("://") {
+        Some(idx) => {
+            let rest = &without_frag[idx + 3..];
+            match rest.find('/') {
+                Some(slash) => &rest[slash + 1..],
+                None => return false,
+            }
+        }
+        None => without_frag,
+    };
+    let last_seg = path_part.rsplit('/').next().unwrap_or("");
+    let Some((_, ext)) = last_seg.rsplit_once('.') else { return false };
+    HTTP_VIDEO_EXTENSIONS.iter().any(|&v| ext.eq_ignore_ascii_case(v))
+}
+
+fn url_has_userinfo(url: &str) -> bool {
+    let without_frag = url.split(['?', '#']).next().unwrap_or(url);
+    let Some(scheme_end) = without_frag.find("://") else { return false };
+    let rest = &without_frag[scheme_end + 3..];
+    let auth_end = rest.find('/').unwrap_or(rest.len());
+    rest[..auth_end].contains('@')
 }
 
 fn split_ct_params(raw: &str) -> Result<Vec<String>, String> {
@@ -242,10 +335,21 @@ pub(super) fn parse_content_type(raw: &str) -> Result<HttpStreamKind, String> {
     {
         return Ok(HttpStreamKind::SingleImage);
     }
+    if (media.strip_prefix("video/").is_some_and(|s| !s.is_empty()))
+        || matches!(
+            media.as_str(),
+            "application/vnd.apple.mpegurl" | "application/x-mpegurl" | "application/dash+xml"
+        )
+    {
+        return Ok(HttpStreamKind::Video);
+    }
     if media.is_empty() {
-        Err("missing Content-Type header (expected `multipart/x-mixed-replace` or `image/*`)".into())
+        Err("missing Content-Type header (expected `multipart/x-mixed-replace`, `image/*`, or `video/*`)"
+            .into())
     } else {
-        Err(format!("unsupported Content-Type `{media}` (expected `multipart/x-mixed-replace` or `image/*`)"))
+        Err(format!(
+            "unsupported Content-Type `{media}` (expected `multipart/x-mixed-replace`, `image/*`, or `video/*`)"
+        ))
     }
 }
 
@@ -279,8 +383,25 @@ pub(super) struct MjpegSource {
     started: Instant,
 }
 
+/// Result of probing an HTTP/HTTPS stream URL: handled directly in pure Rust or handed off to `ffmpeg`.
+pub(super) enum HttpConnect {
+    Mjpeg(Box<MjpegSource>),
+    Video,
+}
+
 impl MjpegSource {
+    #[cfg(test)]
     pub(super) fn connect(url: &str) -> Result<Self, CliError> {
+        match Self::connect_http(url)? {
+            HttpConnect::Mjpeg(src) => Ok(*src),
+            HttpConnect::Video => Err(rt_err(
+                "stream_error",
+                format!("stream {} serves video content requiring ffmpeg", redact_url(url)),
+            )),
+        }
+    }
+
+    pub(super) fn connect_http(url: &str) -> Result<HttpConnect, CliError> {
         let safe_url = redact_url(url);
         let timeout = stream_timeout();
         let max_bytes = max_frame_bytes();
@@ -298,18 +419,37 @@ impl MjpegSource {
         let res = agent.get(url).call().map_err(|e| {
             let detail = sanitize_connect_error(&e, url, &safe_url);
             rt_err("stream_error", format!("could not connect to stream {safe_url}: {detail}"))
-                .hint("check that the URL is reachable and serves an HTTP/HTTPS MJPEG stream")
+                .hint("check that the URL is reachable and serves an HTTP/HTTPS MJPEG or video stream")
         })?;
         let status = res.status().as_u16();
+        let final_uri = res.get_uri().to_string();
         if !res.status().is_success() {
+            // `ureq` 3 does not automatically turn URL `user:pass@` into HTTP Basic/Digest auth; when an
+            // authenticated video-extension URL returns 401, hand it off to `ffmpeg` which supports both.
+            if status == 401
+                && url_has_userinfo(url)
+                && (url_has_video_ext(url) || url_has_video_ext(&final_uri))
+            {
+                return Ok(HttpConnect::Video);
+            }
             return Err(rt_err("stream_error", format!("stream {safe_url} returned HTTP {status}"))
                 .hint("verify the stream endpoint URL and credentials"));
         }
         let ct = res.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("");
-        let kind = parse_content_type(ct).map_err(|msg| {
-            rt_err("stream_error", format!("stream {safe_url}: {msg}"))
-                .hint("expected an HTTP/HTTPS `multipart/x-mixed-replace; boundary=...` MJPEG stream")
-        })?;
+        let media_only = ct.split(';').next().unwrap_or("").trim();
+        let kind = if media_only.eq_ignore_ascii_case("application/octet-stream")
+            && (url_has_video_ext(url) || url_has_video_ext(&final_uri))
+        {
+            HttpStreamKind::Video
+        } else {
+            parse_content_type(ct).map_err(|msg| {
+                rt_err("stream_error", format!("stream {safe_url}: {msg}"))
+                    .hint("expected an HTTP/HTTPS `multipart/x-mixed-replace; boundary=...`, `image/*`, or `video/*` stream")
+            })?
+        };
+        if matches!(kind, HttpStreamKind::Video) {
+            return Ok(HttpConnect::Video);
+        }
         if matches!(kind, HttpStreamKind::SingleImage)
             && let Some(raw_len) = res.headers().get("content-length").and_then(|v| v.to_str().ok())
         {
@@ -333,8 +473,9 @@ impl MjpegSource {
             HttpStreamKind::SingleImage => {
                 MjpegInner::SingleImage { reader: Some(reader), max_frame_bytes: max_bytes }
             }
+            HttpStreamKind::Video => unreachable!("handled above"),
         };
-        Ok(Self { safe_url, inner, source_frame: 0, started: Instant::now() })
+        Ok(HttpConnect::Mjpeg(Box::new(Self { safe_url, inner, source_frame: 0, started: Instant::now() })))
     }
 }
 

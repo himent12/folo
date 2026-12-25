@@ -119,7 +119,7 @@ fn every_error_code_is_in_the_shared_vocabulary() {
     }
     assert!(seen > 50, "the scan found {seen} codes");
     assert!(helper_seen >= 45, "the helper scan found {helper_seen} codes");
-    for what in ["dataset", "image", "model", "run", "label_job", "path", "device"] {
+    for what in ["dataset", "image", "model", "run", "label_job", "path", "device", "ffmpeg"] {
         assert_eq!(folo_api::codes::exit_code(&format!("{what}_not_found")), 3, "{what}");
     }
     for code in [

@@ -14,9 +14,11 @@ use crate::output::{CliError, Out, record_path};
 
 use super::super::profile::print_effective_human;
 use super::track::step_tracker;
+use super::video::resolve_ffmpeg_bin;
+use super::video_writer::VideoWriter;
 use super::{
-    BatchOutput, PredictSession, finalize_done_record, format_boxes_json, image_line, run_batch,
-    save_annotated, timing_obj,
+    BatchOutput, PredictSession, annotate_frame, finalize_done_record, format_boxes_json, image_line,
+    run_batch, save_annotated_image, timing_obj,
 };
 
 /// Collects every image under `sources` (recursively in name order), paired with its relative path.
@@ -146,6 +148,13 @@ pub(super) fn run_images(
     let mut unique_tracks: BTreeSet<u64> = BTreeSet::new();
     let (mut first, mut sum, t_all) = (None::<[f64; 4]>, [0f64; 4], Instant::now());
     let batch_size = args.batch as usize;
+    let mut video_writer = args.save_video.as_ref().map(|p| {
+        VideoWriter::new(
+            p.clone(),
+            resolve_ffmpeg_bin(args.ffmpeg.as_deref()),
+            30.0 / args.vid_stride.max(1) as f64,
+        )
+    });
 
     for (chunk_idx, chunk) in images.chunks(batch_size).enumerate() {
         let base_i = chunk_idx * batch_size;
@@ -193,7 +202,8 @@ pub(super) fn run_images(
                 out.human(format!("{}: {msg}", json::path(path)));
                 continue;
             }
-            let (((img, mut p), second), canvas) = ok_iter.next().expect("decoded image matches prediction");
+            let (((mut img, mut p), second), canvas) =
+                ok_iter.next().expect("decoded image matches prediction");
             p.timing.preprocess_ms += decode_ms;
             p.timing.total_ms += decode_ms;
             let tracks = session.tracker.as_mut().map(|trk| {
@@ -215,10 +225,13 @@ pub(super) fn run_images(
                 }
             }
             boxes += tracks.as_ref().map_or(p.detections.len(), Vec::len);
-            let saved = dests
-                .as_ref()
-                .map(|d| save_annotated(img, tracks.as_deref(), &p.detections, &d[i].0, d[i].1))
-                .transpose()?;
+            if dests.is_some() || video_writer.is_some() {
+                annotate_frame(&mut img, tracks.as_deref(), &p.detections);
+            }
+            let saved = dests.as_ref().map(|d| save_annotated_image(&img, &d[i].0, d[i].1)).transpose()?;
+            if let Some(writer) = video_writer.as_mut() {
+                writer.write_frame(&img)?;
+            }
             let (boxes_json, count, summary) = format_boxes_json(&p, tracks.as_deref(), &session.classes);
             let mut rec = json!({
                 "event": "prediction", "file": record_path(path), "image": { "width": p.width, "height": p.height },
@@ -240,6 +253,7 @@ pub(super) fn run_images(
         }
     }
 
+    let saved_video = video_writer.map(VideoWriter::finish).transpose()?.flatten();
     let done = images.len() - failed;
     if done == 1 {
         sum = first.unwrap_or_default();
@@ -252,6 +266,9 @@ pub(super) fn run_images(
         "mean_timing": timing_obj(sum.map(|v| v / n)), "first_timing": first.map(timing_obj),
         "seconds": t_all.elapsed().as_secs_f64(), "saved_to": args.save.as_ref().map(record_path),
     });
+    if args.save_video.is_some() {
+        done_rec["saved_video"] = json!(saved_video.as_ref().map(record_path));
+    }
     finalize_done_record(
         &session,
         args,
@@ -273,8 +290,10 @@ pub(super) fn run_images(
     let warm = if done > 1 { "; the first image, with warm-up, left out" } else { "" };
     let saved_note =
         args.save.as_ref().map_or(String::new(), |d| format!("; annotated images in {}", json::path(d)));
+    let video_note =
+        saved_video.as_ref().map_or(String::new(), |p| format!("; annotated video in {}", json::path(p)));
     out.human(format!(
-        "{done} images, {boxes} boxes{track_note}; mean {:.1} ms (pre {:.1}, inference {:.1}, post {:.1}{warm}){thresh_note}{saved_note}",
+        "{done} images, {boxes} boxes{track_note}; mean {:.1} ms (pre {:.1}, inference {:.1}, post {:.1}{warm}){thresh_note}{saved_note}{video_note}",
         sum[3] / n, sum[0] / n, sum[1] / n, sum[2] / n
     ));
     if failed == images.len() {

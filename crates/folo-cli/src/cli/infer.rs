@@ -399,7 +399,8 @@ pub struct PredictArgs {
     /// Weights (.folo for `folo-*` or `folo2-*`, or a published name such as folo-n; EMA weights when the file has them).
     #[arg(long)]
     pub model: PathBuf,
-    /// Images, folders (searched recursively), or HTTP/HTTPS MJPEG stream URLs.
+    /// Images, folders (searched recursively), video files (`.mp4`/`.mkv`/`.mov`/`.webm`/`.avi`/`.m4v`),
+    /// or `http(s)://` / `rtsp(s)://` stream URLs.
     pub sources: Vec<PathBuf>,
     /// Read tightly packed RGB24 frames from stdin until EOF (1..=8192 per side).
     /// With `--json`, flushes one frame record per processed frame immediately (when `--batch 1`;
@@ -581,6 +582,14 @@ pub struct PredictArgs {
     /// Write annotated images (boxes coloured by class, with class id and score; per-frame PNGs in stream mode) to this folder.
     #[arg(long)]
     pub save: Option<PathBuf>,
+    /// Write annotated frames (with class id, score, and `#<track_id>` when `--track` is active) to an `.mp4`,
+    /// `.mkv`, or `.webm` video file via `ffmpeg` (written atomically via a temporary file and rename).
+    #[arg(long, value_name = "PATH")]
+    pub save_video: Option<PathBuf>,
+    /// Path to the `ffmpeg` executable used for video file / RTSP decoding and `--save-video` encoding
+    /// [default: `ffmpeg` on PATH].
+    #[arg(long, value_name = "PATH", env = "FOLO_FFMPEG")]
+    pub ffmpeg: Option<PathBuf>,
     /// Argument ids passed explicitly on the command line (populated by `main::parse`, not a CLI flag).
     #[arg(skip)]
     pub explicit: Vec<String>,

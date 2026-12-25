@@ -1,11 +1,14 @@
-//! `folo predict`: static image/folder inference, live `--stdin-rgb24` / `--reset-tags` streams,
-//! pure-Rust HTTP/HTTPS MJPEG streams, ByteTrack `--track`, and atomic annotated frame saving.
+//! `folo predict`: static image/folder inference, direct video files and `rtsp(s)://` / HTTP video streams
+//! via `ffmpeg`, live `--stdin-rgb24` / `--reset-tags` streams, pure-Rust HTTP/HTTPS MJPEG streams,
+//! ByteTrack `--track`, and atomic annotated image / video (`--save`, `--save-video`) saving.
 
 mod images;
 mod mjpeg;
 mod rgb24;
 mod stream;
 mod track;
+mod video;
+mod video_writer;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -24,7 +27,7 @@ use folo_vision::{
 };
 use serde_json::{Value, json};
 
-use crate::bench::{io_err, usage_err};
+use crate::bench::{io_err, not_found_err, usage_err};
 use crate::cli::{PredictArgs, bounds};
 use crate::draw::{annotate, annotate_tracked};
 use crate::engine::engine_error;
@@ -37,10 +40,12 @@ use super::{
     ensure_parent, has_explicit, invalid_config, load_rank_table, open_model, precision_of, write_atomic,
 };
 use images::{collect_images, run_images};
-use mjpeg::MjpegSource;
+use mjpeg::{HttpConnect, MjpegSource};
 use rgb24::Rgb24StdinSource;
-use stream::{FrameSource, run_stream};
+use stream::{StreamOpenFn, StreamOpener, run_stream};
 use track::{build_track_config, track_det_conf};
+use video::{FfmpegVideoSource, probe_ffmpeg, resolve_ffmpeg_bin};
+use video_writer::check_save_video_path;
 
 /// Shared initialized predictor, preset, threshold, and tracker state used by both image and stream runs.
 pub(super) struct PredictSession {
@@ -84,10 +89,16 @@ pub(super) struct BatchOutput {
     pub(super) canvases: Vec<Option<[u32; 2]>>,
 }
 
+enum StreamTarget {
+    Http(String),
+    Rtsp(String),
+    VideoFile(PathBuf),
+}
+
 enum PredictInput {
     Images(Vec<PathBuf>),
     StdinRgb24 { width: u32, height: u32, reset_tags: bool },
-    HttpStreams(Vec<String>),
+    Streams(Vec<StreamTarget>),
 }
 
 fn url_scheme(s: &str) -> Option<&str> {
@@ -107,7 +118,7 @@ fn classify_input(args: &PredictArgs) -> Result<PredictInput, CliError> {
     if let Some([width, height]) = args.stdin_rgb24 {
         return Ok(PredictInput::StdinRgb24 { width, height, reset_tags: args.reset_tags });
     }
-    let (mut paths, mut urls) = (Vec::new(), Vec::new());
+    let (mut paths, mut streams) = (Vec::new(), Vec::new());
     for raw in &args.sources {
         if raw.as_os_str().is_empty() || raw.to_str().is_some_and(|s| s.trim().is_empty()) {
             return Err(usage_err("prediction source must not be empty"));
@@ -116,20 +127,26 @@ fn classify_input(args: &PredictArgs) -> Result<PredictInput, CliError> {
             && let Some(scheme) = url_scheme(text)
         {
             if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
-                urls.push(text.to_string());
+                streams.push(StreamTarget::Http(text.to_string()));
+            } else if video::is_rtsp_scheme(scheme) {
+                streams.push(StreamTarget::Rtsp(text.to_string()));
             } else {
                 return Err(usage_err(format!("unsupported URL scheme `{scheme}://` in source"))
-                    .hint("pass image paths/folders, HTTP/HTTPS MJPEG URLs, or `--stdin-rgb24 WxH`"));
+                    .hint("pass image paths/folders, video files, `http(s)://` or `rtsp(s)://` URLs, or `--stdin-rgb24 WxH`"));
             }
+        } else if !raw.is_dir() && video::is_video_path(raw) {
+            streams.push(StreamTarget::VideoFile(raw.clone()));
         } else {
             paths.push(raw.clone());
         }
     }
-    if !paths.is_empty() && !urls.is_empty() {
-        return Err(usage_err("cannot mix local image paths and stream URLs in one `folo predict` command")
-            .hint("run image paths and live stream URLs in separate `folo predict` calls"));
+    if !paths.is_empty() && !streams.is_empty() {
+        return Err(usage_err(
+            "cannot mix static image paths/folders with video files or stream URLs in one `folo predict` command",
+        )
+        .hint("run image paths and video/live stream sources in separate `folo predict` calls"));
     }
-    if !urls.is_empty() { Ok(PredictInput::HttpStreams(urls)) } else { Ok(PredictInput::Images(paths)) }
+    if !streams.is_empty() { Ok(PredictInput::Streams(streams)) } else { Ok(PredictInput::Images(paths)) }
 }
 
 fn check_save_dir(save: Option<&Path>) -> Result<(), CliError> {
@@ -220,20 +237,25 @@ fn build_predict_options(args: &PredictArgs) -> Result<PredictOptions, CliError>
     Ok(PredictOptions { tta, tile })
 }
 
-pub(super) fn save_annotated(
-    mut canvas: folo_data::Image,
+pub(super) fn annotate_frame(
+    canvas: &mut folo_data::Image,
     tracks: Option<&[TrackedDetection]>,
     detections: &[Detection],
+) {
+    match tracks {
+        Some(active) => annotate_tracked(canvas, active),
+        None => annotate(canvas, detections),
+    }
+}
+
+pub(super) fn save_annotated_image(
+    canvas: &folo_data::Image,
     dst: &Path,
     fmt: ImageFormat,
 ) -> Result<PathBuf, CliError> {
-    match tracks {
-        Some(active) => annotate_tracked(&mut canvas, active),
-        None => annotate(&mut canvas, detections),
-    }
     let io = |e: String| io_err(format!("cannot write {}: {e}", json::path(dst)));
     ensure_parent(dst).map_err(|e| io(e.to_string()))?;
-    let encoded = folo_data::encode(&canvas, fmt).map_err(|e| io(e.to_string()))?;
+    let encoded = folo_data::encode(canvas, fmt).map_err(|e| io(e.to_string()))?;
     write_atomic(dst, &encoded).map_err(|e| io(e.to_string()))?;
     Ok(dst.to_path_buf())
 }
@@ -455,7 +477,21 @@ fn validate_upfront(
     let _ = super::pyramid_sizes("predict", &args.pyramid_sizes, args.adaptive_pyramid, args.adaptive_pair)?;
     let _ = build_predict_options(args)?;
     let _ = build_track_config(args)?;
+    if let Some(ffmpeg) = args.ffmpeg.as_deref()
+        && (ffmpeg.as_os_str().is_empty() || ffmpeg.to_str().is_some_and(|s| s.trim().is_empty()))
+    {
+        return Err(usage_err("--ffmpeg path must not be empty")
+            .hint("pass a path to an ffmpeg executable or omit `--ffmpeg` to use PATH"));
+    }
     check_save_dir(args.save.as_deref())?;
+    check_save_video_path(
+        args.save_video.as_deref(),
+        &args.model,
+        args.thresholds.as_deref(),
+        args.rank_table.as_deref(),
+        args.save.as_deref(),
+        &args.sources,
+    )?;
     let input = classify_input(args)?;
     if let PredictInput::Images(paths) = &input {
         check_save_outside(args.save.as_deref(), paths)?;
@@ -643,26 +679,75 @@ pub(super) fn setup_session(
 
 pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
     let (input, rank_table) = validate_upfront(&args)?;
+    let ffmpeg_bin = resolve_ffmpeg_bin(args.ffmpeg.as_deref());
     match input {
         PredictInput::Images(paths) => {
             let (session, images) = setup_images_session(&args, rank_table, &paths, out)?;
+            if args.save_video.is_some() {
+                probe_ffmpeg(&ffmpeg_bin)?;
+            }
             run_images(session, images, &args, out)
         }
         PredictInput::StdinRgb24 { width, height, reset_tags } => {
             let session = setup_session(&args, rank_table, None, out)?;
-            let opener: Box<dyn FnOnce() -> Result<Box<dyn FrameSource>, CliError> + Send> =
-                Box::new(move || Ok(Box::new(Rgb24StdinSource::new(width, height, reset_tags))));
+            if args.save_video.is_some() {
+                probe_ffmpeg(&ffmpeg_bin)?;
+            }
+            let opener: StreamOpenFn =
+                Box::new(move |_| Ok(Box::new(Rgb24StdinSource::new(width, height, reset_tags))));
             run_stream(session, vec![("stdin".into(), opener)], &args, out)
         }
-        PredictInput::HttpStreams(urls) => {
+        PredictInput::Streams(targets) => {
             let session = setup_session(&args, rank_table, None, out)?;
-            let openers = urls
+            for target in &targets {
+                if let StreamTarget::VideoFile(path) = target
+                    && !path.exists()
+                {
+                    return Err(not_found_err(
+                        "path_not_found",
+                        format!("video file not found: {}", json::path(path)),
+                    ));
+                }
+            }
+            let needs_ffmpeg = args.save_video.is_some()
+                || targets.iter().any(|t| matches!(t, StreamTarget::Rtsp(_) | StreamTarget::VideoFile(_)));
+            if needs_ffmpeg {
+                probe_ffmpeg(&ffmpeg_bin)?;
+            }
+            let openers: Vec<StreamOpener> = targets
                 .into_iter()
-                .map(|url| {
-                    let label = mjpeg::redact_url(&url);
-                    let open: Box<dyn FnOnce() -> Result<Box<dyn FrameSource>, CliError> + Send> =
-                        Box::new(move || Ok(Box::new(MjpegSource::connect(&url)?)));
-                    (label, open)
+                .map(|target| -> StreamOpener {
+                    let bin = ffmpeg_bin.clone();
+                    match target {
+                        StreamTarget::Http(url) => {
+                            let label = mjpeg::redact_url(&url);
+                            let open: StreamOpenFn =
+                                Box::new(move |cancel| match MjpegSource::connect_http(&url)? {
+                                    HttpConnect::Mjpeg(src) => Ok(src),
+                                    HttpConnect::Video => Ok(Box::new(FfmpegVideoSource::open_url(
+                                        &url,
+                                        &bin,
+                                        false,
+                                        Some(cancel),
+                                    )?)),
+                                });
+                            (label, open)
+                        }
+                        StreamTarget::Rtsp(url) => {
+                            let label = mjpeg::redact_url(&url);
+                            let open: StreamOpenFn = Box::new(move |cancel| {
+                                Ok(Box::new(FfmpegVideoSource::open_url(&url, &bin, true, Some(cancel))?))
+                            });
+                            (label, open)
+                        }
+                        StreamTarget::VideoFile(path) => {
+                            let label = record_path(&path);
+                            let open: StreamOpenFn = Box::new(move |cancel| {
+                                Ok(Box::new(FfmpegVideoSource::open_file(&path, &bin, Some(cancel))?))
+                            });
+                            (label, open)
+                        }
+                    }
                 })
                 .collect();
             run_stream(session, openers, &args, out)

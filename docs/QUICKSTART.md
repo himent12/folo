@@ -68,11 +68,16 @@ bit-exactly, with `folo train --resume runs/shapes-n/weights/last.folo`.
 
 ```sh
 folo predict --model runs/shapes-n/weights/best.folo datasets/shapes/images/val --save runs/shapes-n/pred
+folo predict --model folo-n video.mp4 --track --preset fast --half --save-video annotated.mp4 --json
 folo val --model runs/shapes-n/weights/best.folo --data datasets/shapes
 ```
 
-`predict` takes images or folders (it searches folders recursively) and prints the boxes for each image.
-`--save DIR` writes copies of the images with the boxes drawn on them. Both `predict` and `val` default to
+`predict` takes images, folders (searched recursively), video files (`.mp4`/`.mkv`/`.mov`/`.webm`/`.avi`/`.m4v`),
+`rtsp://` or HTTP MJPEG camera streams, or `--stdin-rgb24 WxH` pipes and prints the boxes for each frame
+([CLI.md](CLI.md#live-streaming-in-folo-predict)).
+`--save DIR` writes annotated image copies, and `--save-video PATH` exports an annotated `.mp4`/`.mkv`/`.webm` video
+with class labels, scores, and `#<track_id>` tags when `--track` is enabled (`ffmpeg` required for video/RTSP decoding
+and video export; HTTP MJPEG and `--stdin-rgb24` work with zero external tools). Both `predict` and `val` default to
 `--preset balanced` ([VISION.md](VISION.md#inference-presets-and-device-profiling-preset)): SEBF + DFL-Rank at IoU
 `0.78` on published COCO `o2m` models, SEBF at IoU `0.70` on custom `o2m` checkpoints (and plain top-k on `o2o`
 models), with `predict` defaults `--conf 0.25 --max-det 300` (`val` uses `--conf 0.001`). Pass `--preset fast` for

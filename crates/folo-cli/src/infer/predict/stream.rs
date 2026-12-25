@@ -17,9 +17,11 @@ use crate::output::{CliError, Out, record_path};
 use super::super::profile::print_effective_human;
 use super::mjpeg::is_truncated_jpeg;
 use super::track::step_tracker;
+use super::video::{CancelSlot, resolve_ffmpeg_bin};
+use super::video_writer::VideoWriter;
 use super::{
-    PredictSession, finalize_done_record, format_boxes_json, image_line, run_batch, save_annotated,
-    timing_obj,
+    PredictSession, annotate_frame, finalize_done_record, format_boxes_json, image_line, run_batch,
+    save_annotated_image, timing_obj,
 };
 
 const INTERRUPT_POLL: Duration = Duration::from_millis(50);
@@ -45,6 +47,11 @@ pub(super) struct RawFrame {
 
 /// Abstraction implemented by streaming frame sources (`--stdin-rgb24`, MJPEG, video/RTSP).
 pub(super) trait FrameSource: Send + 'static {
+    /// Probed source frame rate in frames/second when known (used to set default `--save-video` FPS).
+    fn source_fps(&self) -> Option<f64> {
+        None
+    }
+
     /// Reads the next frame from the stream; when `skip` is true, image decoding/copying may be omitted.
     fn next_frame(&mut self, skip: bool) -> Result<Option<RawFrame>, CliError>;
 }
@@ -61,40 +68,45 @@ enum OpenOutcome {
 }
 
 /// Request-driven background reader so Ctrl+C unblocks immediately even while opening a stream or waiting on
-/// stdin / a live socket, while never reading ahead past `--max-frames`.
+/// stdin / a live socket / `ffmpeg`, while never reading ahead past `--max-frames` and always terminating
+/// spawned video subprocesses on drop or interrupt.
 struct InterruptibleReader {
-    req_tx: mpsc::SyncSender<bool>,
-    resp_rx: mpsc::Receiver<Result<Option<RawFrame>, CliError>>,
+    req_tx: Option<mpsc::SyncSender<bool>>,
+    resp_rx: Option<mpsc::Receiver<Result<Option<RawFrame>, CliError>>>,
+    cancel_slot: CancelSlot,
+    join: Option<std::thread::JoinHandle<()>>,
+    source_fps: Option<f64>,
 }
 
 impl InterruptibleReader {
-    fn open(
-        open: Box<dyn FnOnce() -> Result<Box<dyn FrameSource>, CliError> + Send>,
-        stop: &AtomicBool,
-    ) -> Result<OpenOutcome, CliError> {
+    fn open(open: StreamOpenFn, stop: &AtomicBool) -> Result<OpenOutcome, CliError> {
         if stop.load(Ordering::Relaxed) {
             return Ok(OpenOutcome::Interrupted);
         }
-        let (open_tx, open_rx) = mpsc::sync_channel::<Result<(), CliError>>(1);
+        let cancel_slot = CancelSlot::default();
+        let worker_cancel = cancel_slot.clone();
+        let (open_tx, open_rx) = mpsc::sync_channel::<Result<Option<f64>, CliError>>(1);
         let (req_tx, req_rx) = mpsc::sync_channel::<bool>(0);
-        let (resp_tx, resp_rx) = mpsc::sync_channel::<Result<Option<RawFrame>, CliError>>(0);
-        std::thread::spawn(move || {
-            let mut source = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(open)) {
-                Ok(Ok(src)) => {
-                    if open_tx.send(Ok(())).is_err() {
+        let (resp_tx, resp_rx) = mpsc::sync_channel::<Result<Option<RawFrame>, CliError>>(1);
+        let join = std::thread::spawn(move || {
+            let mut source =
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || open(worker_cancel))) {
+                    Ok(Ok(src)) => {
+                        let fps = src.source_fps();
+                        if open_tx.send(Ok(fps)).is_err() {
+                            return;
+                        }
+                        src
+                    }
+                    Ok(Err(e)) => {
+                        let _ = open_tx.send(Err(e));
                         return;
                     }
-                    src
-                }
-                Ok(Err(e)) => {
-                    let _ = open_tx.send(Err(e));
-                    return;
-                }
-                Err(_) => {
-                    let _ = open_tx.send(Err(rt_err("internal", "stream opener panicked")));
-                    return;
-                }
-            };
+                    Err(_) => {
+                        let _ = open_tx.send(Err(rt_err("internal", "stream opener panicked")));
+                        return;
+                    }
+                };
             while let Ok(skip) = req_rx.recv() {
                 let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     source.next_frame(skip)
@@ -110,10 +122,33 @@ impl InterruptibleReader {
         });
         loop {
             match open_rx.recv_timeout(INTERRUPT_POLL) {
-                Ok(Ok(())) => return Ok(OpenOutcome::Ready(Self { req_tx, resp_rx })),
-                Ok(Err(e)) => return Err(e),
+                Ok(Ok(source_fps)) => {
+                    return Ok(OpenOutcome::Ready(Self {
+                        req_tx: Some(req_tx),
+                        resp_rx: Some(resp_rx),
+                        cancel_slot,
+                        join: Some(join),
+                        source_fps,
+                    }));
+                }
+                Ok(Err(e)) => {
+                    drop(open_rx);
+                    drop(req_tx);
+                    drop(resp_rx);
+                    if cancel_slot.had_child() {
+                        let _ = join.join();
+                    }
+                    return Err(e);
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     if stop.load(Ordering::Relaxed) {
+                        drop(open_rx);
+                        drop(req_tx);
+                        drop(resp_rx);
+                        cancel_slot.cancel();
+                        if cancel_slot.had_child() {
+                            let _ = join.join();
+                        }
                         return Ok(OpenOutcome::Interrupted);
                     }
                 }
@@ -124,15 +159,22 @@ impl InterruptibleReader {
         }
     }
 
+    fn source_fps(&self) -> Option<f64> {
+        self.source_fps
+    }
+
     fn next(&self, skip: bool, stop: &AtomicBool) -> Result<NextOutcome, CliError> {
         if stop.load(Ordering::Relaxed) {
             return Ok(NextOutcome::Interrupted);
         }
-        if self.req_tx.send(skip).is_err() {
+        if self.req_tx.as_ref().is_none_or(|tx| tx.send(skip).is_err()) {
             return Err(rt_err("internal", "stream reader thread terminated unexpectedly"));
         }
+        let Some(ref resp_rx) = self.resp_rx else {
+            return Err(rt_err("internal", "stream reader closed"));
+        };
         loop {
-            match self.resp_rx.recv_timeout(INTERRUPT_POLL) {
+            match resp_rx.recv_timeout(INTERRUPT_POLL) {
                 Ok(Ok(Some(frame))) => return Ok(NextOutcome::Frame(frame)),
                 Ok(Ok(None)) => return Ok(NextOutcome::Eof),
                 Ok(Err(e)) => return Err(e),
@@ -149,8 +191,26 @@ impl InterruptibleReader {
     }
 }
 
+impl Drop for InterruptibleReader {
+    fn drop(&mut self) {
+        // Drop both channel endpoints BEFORE cancelling/joining so a worker finishing `next_frame()`
+        // can never block in `resp_tx.send(...)` while `drop()` waits on `join.join()`.
+        drop(self.req_tx.take());
+        drop(self.resp_rx.take());
+        self.cancel_slot.cancel();
+        if self.cancel_slot.had_child()
+            && let Some(join) = self.join.take()
+        {
+            let _ = join.join();
+        }
+    }
+}
+
+/// Closure opening one streaming [`FrameSource`] on the reader thread with a shared [`CancelSlot`].
+pub(super) type StreamOpenFn = Box<dyn FnOnce(CancelSlot) -> Result<Box<dyn FrameSource>, CliError> + Send>;
+
 /// Lazy stream source opener paired with its redacted display label.
-pub(super) type StreamOpener = (String, Box<dyn FnOnce() -> Result<Box<dyn FrameSource>, CliError> + Send>);
+pub(super) type StreamOpener = (String, StreamOpenFn);
 
 /// Runs streaming inference with Ctrl+C graceful stop handling.
 pub(super) fn run_stream(
@@ -235,6 +295,9 @@ pub(super) fn run_stream_with_stop(
     let (mut first, mut sum, t_all) = (None::<[f64; 4]>, [0f64; 4], Instant::now());
     let mut stop_reason = "eof";
     let mut stopped_early = false;
+    let mut video_writer = args.save_video.as_ref().map(|p| {
+        VideoWriter::new(p.clone(), resolve_ffmpeg_bin(args.ffmpeg.as_deref()), 30.0 / vid_stride as f64)
+    });
 
     'sources: for (src_idx, (_, open)) in sources.into_iter().enumerate() {
         if let Some(limit) = max_frames
@@ -256,6 +319,9 @@ pub(super) fn run_stream_with_stop(
                 break 'sources;
             }
         };
+        if let (Some(writer), Some(fps)) = (video_writer.as_mut(), reader.source_fps()) {
+            writer.set_fps(fps / vid_stride as f64);
+        }
         let mut local_source_frame = 0usize;
         let mut pending_reset = src_idx > 0;
         let mut imgs: Vec<Image> = Vec::with_capacity(batch_size);
@@ -388,7 +454,7 @@ pub(super) fn run_stream_with_stop(
             )
             .map_err(eng)?;
 
-            for ((((img, meta), mut p), second), canvas) in imgs
+            for ((((mut img, meta), mut p), second), canvas) in imgs
                 .drain(..)
                 .zip(metas.drain(..))
                 .zip(batch_out.preds.drain(..))
@@ -429,14 +495,20 @@ pub(super) fn run_stream_with_stop(
                 let frame_num = frames_processed;
                 frames_processed += 1;
 
+                if args.save.is_some() || video_writer.is_some() {
+                    annotate_frame(&mut img, tracks.as_deref(), &p.detections);
+                }
                 let saved = args
                     .save
                     .as_deref()
                     .map(|dir| {
                         let dst = dir.join(format!("frame_{frame_num:06}.png"));
-                        save_annotated(img, tracks.as_deref(), &p.detections, &dst, ImageFormat::Png)
+                        save_annotated_image(&img, &dst, ImageFormat::Png)
                     })
                     .transpose()?;
+                if let Some(writer) = video_writer.as_mut() {
+                    writer.write_frame(&img)?;
+                }
 
                 let (boxes_json, count, summary) = format_boxes_json(&p, tracks.as_deref(), &session.classes);
                 let mut rec = json!({
@@ -504,6 +576,7 @@ pub(super) fn run_stream_with_stop(
         }
     }
 
+    let saved_video = video_writer.map(VideoWriter::finish).transpose()?.flatten();
     if frames_processed == 1 {
         sum = first.unwrap_or_default();
     }
@@ -542,6 +615,9 @@ pub(super) fn run_stream_with_stop(
     if let Some(limit) = max_frames {
         done_rec["max_frames"] = json!(limit);
     }
+    if args.save_video.is_some() {
+        done_rec["saved_video"] = json!(saved_video.as_ref().map(record_path));
+    }
     finalize_done_record(
         &session,
         args,
@@ -564,8 +640,10 @@ pub(super) fn run_stream_with_stop(
         let thresh_note = session.thresholds_human_note();
         let saved_note =
             args.save.as_ref().map_or(String::new(), |d| format!("; annotated frames in {}", json::path(d)));
+        let video_note =
+            saved_video.as_ref().map_or(String::new(), |p| format!("; annotated video in {}", json::path(p)));
         out.human(format!(
-            "{frames_processed} frames ({source_frames_seen} read, {fps:.1} fps), {boxes} boxes{track_note}{stop_note}; mean {:.1} ms{thresh_note}{saved_note}",
+            "{frames_processed} frames ({source_frames_seen} read, {fps:.1} fps), {boxes} boxes{track_note}{stop_note}; mean {:.1} ms{thresh_note}{saved_note}{video_note}",
             sum[3] / n
         ));
     }
@@ -594,7 +672,7 @@ mod tests {
         label: String,
         remaining: usize,
         idx: usize,
-        stop_after: Option<(usize, Arc<AtomicBool>, mpsc::Receiver<()>)>,
+        stop_after: Option<(usize, Arc<AtomicBool>, CancelSlot)>,
         panic_at: Option<usize>,
     }
 
@@ -603,11 +681,16 @@ mod tests {
             if self.panic_at == Some(self.idx) {
                 panic!("simulated reader panic");
             }
-            if let Some((at, flag, release_rx)) = &self.stop_after
+            if let Some((at, flag, cancel)) = &self.stop_after
                 && self.idx == *at
             {
                 flag.store(true, Ordering::Relaxed);
-                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                // Block until `InterruptibleReader::drop` calls `cancel_slot.cancel()`, then return a frame
+                // to prove `Drop` drops `resp_rx` before joining the worker (no rendezvous deadlock).
+                assert!(
+                    cancel.wait_cancelled(Duration::from_secs(5)),
+                    "CancelSlot was not cancelled on drop"
+                );
             }
             if self.idx >= self.remaining {
                 return Ok(None);
@@ -661,21 +744,23 @@ mod tests {
     fn graceful_stop_during_read_and_open_and_reader_panic_is_surfaced() {
         let (dir, args) = tiny_predict_fixture("predict-stream-stop");
         let out = Out { json: false };
-        // 1. Interrupt while blocked in `next_frame` stops deterministically without sleep or error.
+        // 1. Interrupt while blocked in `next_frame` with `had_child() == true`: worker blocks until
+        // `InterruptibleReader::drop` calls `cancel_slot.cancel()`, then returns a frame to verify `Drop`
+        // drops `resp_rx` before `join.join()` (no deadlock).
         let session = setup_session(&args, None, None, out).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
-        let (release_tx, release_rx) = mpsc::channel::<()>();
-        let src = ScriptedSource {
-            label: "scripted".into(),
-            remaining: 10,
-            idx: 0,
-            stop_after: Some((2, stop.clone(), release_rx)),
-            panic_at: None,
-        };
-        let opener: Box<dyn FnOnce() -> Result<Box<dyn FrameSource>, CliError> + Send> =
-            Box::new(move || Ok(Box::new(src)));
+        let stop_flag = stop.clone();
+        let opener: StreamOpenFn = Box::new(move |cancel| {
+            cancel.mark_child_for_test();
+            Ok(Box::new(ScriptedSource {
+                label: "scripted".into(),
+                remaining: 10,
+                idx: 0,
+                stop_after: Some((2, stop_flag, cancel)),
+                panic_at: None,
+            }))
+        });
         run_stream_with_stop(session, vec![("scripted".into(), opener)], &args, out, stop).unwrap();
-        drop(release_tx);
         assert!(dir.join("out/frame_000000.png").is_file());
         assert!(dir.join("out/frame_000001.png").is_file());
         assert!(!dir.join("out/frame_000002.png").exists());
@@ -685,12 +770,11 @@ mod tests {
         let stop_open = Arc::new(AtomicBool::new(false));
         let stop_flag = stop_open.clone();
         let (open_rel_tx, open_rel_rx) = mpsc::channel::<()>();
-        let blocking_opener: Box<dyn FnOnce() -> Result<Box<dyn FrameSource>, CliError> + Send> =
-            Box::new(move || {
-                stop_flag.store(true, Ordering::Relaxed);
-                let _ = open_rel_rx.recv_timeout(Duration::from_secs(5));
-                Err(rt_err("stream_error", "should not reach caller"))
-            });
+        let blocking_opener: StreamOpenFn = Box::new(move |_| {
+            stop_flag.store(true, Ordering::Relaxed);
+            let _ = open_rel_rx.recv_timeout(Duration::from_secs(5));
+            Err(rt_err("stream_error", "should not reach caller"))
+        });
         run_stream_with_stop(session, vec![("slow-open".into(), blocking_opener)], &args, out, stop_open)
             .unwrap();
         drop(open_rel_tx);
@@ -704,8 +788,7 @@ mod tests {
             stop_after: None,
             panic_at: Some(1),
         };
-        let panic_opener: Box<dyn FnOnce() -> Result<Box<dyn FrameSource>, CliError> + Send> =
-            Box::new(move || Ok(Box::new(src_panic)));
+        let panic_opener: StreamOpenFn = Box::new(move |_| Ok(Box::new(src_panic)));
         let err = run_stream_with_stop(
             session,
             vec![("panic".into(), panic_opener)],

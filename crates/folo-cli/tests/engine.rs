@@ -18,6 +18,8 @@ mod s15_thresholds;
 mod score;
 #[path = "engine/stream.rs"]
 mod stream;
+#[path = "engine/video.rs"]
+mod video;
 #[path = "engine/weights.rs"]
 mod weights;
 

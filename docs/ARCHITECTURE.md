@@ -138,10 +138,12 @@ Each step names the file and the function or type that does it. Paths are under 
    `--thresholds`, and ByteTrack `--track` (`predict/track.rs`).
 4. Static images/folders (`predict/images.rs`): `folo_data::read_image` → `run_batch` → optional `annotate` and
    `write_atomic` → a `prediction` record; a `done` record at the end.
-5. Streaming inputs (`predict/stream.rs`, `--stdin-rgb24` in `predict/rgb24.rs`, pure-Rust HTTP/HTTPS MJPEG in
-   `predict/mjpeg/`): reads frames with `--vid-stride` / `--max-frames` and Ctrl+C graceful stop, flushes one compact
-   JSON `prediction` line per processed frame immediately, writes optional per-frame annotated PNGs (`--save`), and
-   ends with a streaming `done` summary (`frames`, `fps`, `tracks`, `stopped_early`).
+5. Streaming & video inputs (`predict/stream.rs`, `--stdin-rgb24` in `predict/rgb24.rs`, pure-Rust HTTP/HTTPS MJPEG in
+   `predict/mjpeg/`, video files & `rtsp(s)://` / HTTP video decoding via `ffmpeg` in `predict/video/`, atomic
+   `--save-video` export in `predict/video_writer.rs`): reads frames with `--vid-stride` / `--max-frames`, RAII child
+   process cleanup, and Ctrl+C graceful stop, flushes one compact JSON `prediction` line per processed frame
+   immediately, writes optional per-frame annotated PNGs (`--save`) and/or an annotated video (`--save-video`), and
+   ends with a streaming `done` summary (`frames`, `fps`, `tracks`, `stopped_early`, `saved_video`).
 
 ### A training run started from Studio
 1. `web/src/lib/api/client.ts` `createRun` → `POST /api/runs`.
