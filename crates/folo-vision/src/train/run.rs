@@ -216,7 +216,7 @@ impl Trainer {
                 self.best_metrics = Some(metrics.clone());
             }
             (self.epoch, self.at_boundary) = (e + 1, true);
-            let files = self.epoch_files(e, improved, &val.samples)?;
+            let files = self.epoch_files(e, improved, &metrics, &val.samples)?;
             let duration_s = t0.elapsed().as_secs_f64();
             if let Some(s) = &self.swarm {
                 self.emitter.log(LogLevel::Info, format!(

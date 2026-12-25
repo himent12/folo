@@ -282,6 +282,10 @@ pub struct TrainConfig {
     /// Opt-in mid-epoch snapshot & progress log interval in global optimizer steps (`0` disables).
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub save_every_steps: u64,
+    /// Opt-in number of most-recent unfused epoch weight snapshots (`weights/epoch_NNN.folo`) to
+    /// retain for SWA model soups (`0` disables, valid `0..=100`; omitted from JSON when `0`).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub keep_last_epochs: u32,
 }
 
 /// `musgd.*` (docs/MODEL.md §8.2): Muon/SGD step weights, class-branch LR factor, orthogonalisation schedule,
@@ -401,6 +405,7 @@ impl Default for TrainConfig {
             multi_scale: 0.0,
             multi_scale_interval: 1,
             save_every_steps: 0,
+            keep_last_epochs: 0,
         }
     }
 }
@@ -427,6 +432,9 @@ fn default_one() -> usize {
 }
 fn is_false(b: &bool) -> bool {
     !*b
+}
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
 }
 fn is_zero_u64(v: &u64) -> bool {
     *v == 0
@@ -676,6 +684,11 @@ impl TrainConfig {
             self.multi_scale_interval >= 1,
             "multi_scale_interval must be at least 1, got {}",
             self.multi_scale_interval
+        );
+        check!(
+            self.keep_last_epochs <= 100,
+            "keep_last_epochs must be in 0..=100, got {}",
+            self.keep_last_epochs
         );
         self.augment.validate().map_err(|e| Error::Config(format!("augment: {e}")))?;
         l.validate_params().map_err(Error::Config)?;

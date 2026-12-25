@@ -437,3 +437,34 @@ fn aux_head_gain_serde_defaults_and_validation() {
         assert_eq!(rt.aux_head_gain, 0.3);
     }
 }
+
+#[test]
+fn keep_last_epochs_defaults_omission_bounds_and_round_trip() {
+    let def = TrainConfig::default();
+    assert_eq!(def.keep_last_epochs, 0);
+    let raw = serde_json::to_value(&def).unwrap();
+    assert!(raw.get("keep_last_epochs").is_none(), "default 0 must be omitted from JSON");
+
+    // Older configs without `keep_last_epochs` deserialize cleanly to 0.
+    let legacy = without_keys(&def, &["keep_last_epochs"]);
+    assert_eq!(legacy.keep_last_epochs, 0);
+    legacy.validate().unwrap();
+
+    for ok in [0, 1, 5, 100] {
+        let cfg = TrainConfig { keep_last_epochs: ok, ..def.clone() };
+        cfg.validate().unwrap();
+        let val = serde_json::to_value(&cfg).unwrap();
+        if ok == 0 {
+            assert!(val.get("keep_last_epochs").is_none(), "0 must be omitted from JSON");
+        } else {
+            assert_eq!(val["keep_last_epochs"], ok);
+        }
+        let rt: TrainConfig = serde_json::from_value(val).unwrap();
+        assert_eq!(rt.keep_last_epochs, ok);
+    }
+
+    for bad in [101, 500, u32::MAX] {
+        let err = TrainConfig { keep_last_epochs: bad, ..def.clone() }.validate().unwrap_err().to_string();
+        assert!(err.contains("keep_last_epochs"), "expected keep_last_epochs in `{err}`");
+    }
+}
