@@ -75,7 +75,8 @@ CPU int8 inference is also supported in `model::quant`):
   `pad_p3`/`pad_p4` strictly to the `P3`/`P4` head inputs *after* `neck.down3`/`neck.down4` taps so the bottom-up neck
   stays free of float barriers by design. `LazyAlignHead` pairs a depthwise-free dense `ClsBranchV2` with `BoxBranchV2`
   (`2 × WsQARepConv3x3` + `4·reg_max` `out` — `64` channels at default `reg_max = 16` — and opt-in separate
-  `iou_out: Conv1×1(c_box → 1)` with standalone `iou_quality_loss` helper to supervise it against detached
+  `iou_out: Conv1×1(c_box → 1)` with standalone `iou_quality_loss` helper — and zero-sync fused GPU kernel
+  `folo_gpu::detect::iou_quality_loss` directly on device `Assignment` during GPU training — to supervise it against detached
   predicted-vs-GT plain IoU and `fuse_cls_iou_scores` `p_cls^(1 − α) · p_iou^α` used by `HeadOutputV2::detections` /
   `decode_images` with an explicit `alpha`, e.g. `DEFAULT_IOU_FUSION_ALPHA = 0.5`), plus optional `o2o`
   (`O2oClsLevel` with `PeakSuppress` 3×3 local-peak-preserving lateral inhibition sharing `BoxBranchV2`).
@@ -206,13 +207,15 @@ A shared zero-allocation graph walk (`walk/`) drives calibration, sensitivity an
     1D excess CRPS / squared Energy Distance term over dual-ended CDF masses `F_k` and `S_k` (any `reg_max >= 2`: host
     `f64` custom op `crps_dfl` on CPU, fused in `det_box.wgsl` on GPU when `device_loss_supported` holds, or host `f64`
     readback on the fallback path); `LossConfig.golsd_weight > 0` (`loss/terms/golsd.rs`, `go_lsd_loss` /
-    `go_lsd_loss_for_assignment`) adds Global Optimal Localization Self-Distillation (temperature-scaled KL divergence
+    `go_lsd_loss_for_assignment`, and zero-sync fused GPU `folo_gpu::detect::go_lsd_loss` directly on device `Assignment`
+    during GPU training) adds Global Optimal Localization Self-Distillation (temperature-scaled KL divergence
     at `golsd_temp`, default `2.0`, from the detached final-loop DFL distribution back into earlier `aux_box_raw`
     iterations on foreground anchors when `fdr_loops >= 1`). `InnerCiou` and `WiouV3` run through the host-assigner + `loss_with_assignment`
     path (device-generic tensor composites with foreground host `atan` / focusing-gain readback; `Vfl` and `Qfl` only
     fall back there when paired with a host-only box loss or out-of-range `topk`/`reg_max`).
   - *Distillation (`loss/distill/`, `train/teacher/`):* dense teacher output KD (MODEL.md §8.9, fused GPU path in
-    `distill/fused.rs`), multi-teacher `F32` logit ensembles (`train/teacher/` via comma-separated
+    `distill/fused.rs` including zero-sync device-normalised `distill_loss_fused_device` / `cross_kd_loss_fused_device` /
+    `iou_distill_loss_with_inv_normaliser`), multi-teacher `F32` logit ensembles (`train/teacher/` via comma-separated
     `distill.teacher`, equal-weight by default or opt-in `DistillConfig.teacher_weights` normalized in `f64` with
     subset renormalization for `iou_prob`), `DistillConfig.bckd_gamma > 0` (BCKD focal disagreement weighting `sg(|p_S − p_T|^γ)` with
     positive teacher clamping), `DistillConfig.gt_verify` (positive-only GT-verified DFL KD gating where
@@ -342,11 +345,14 @@ Resuming requires the saved group size. Using the model as starting weights perm
   callback and to the run's `metrics.jsonl`; the CLI's progress view, `--json` and the server consume them.
 - **Devices:** the device is a parameter. On a GPU (`place_model` moves the model; optimizer, EMA and gradient
   buffers follow) a feeder thread stages each `u8` batch for upload while the previous step runs, accumulation and
-  clipping stay on the device, and the standard GPU batch path encodes forward, `o2m` (and `o2o`) loss stats, and
+  clipping stay on the device, and the pipelined GPU batch path (`train/epoch/step.rs`) runs with **zero mid-step host
+  syncs** across all device-supported FOLO v1/v2 training configurations (`o2m`, `o2o`, `AuxBackboneHead`, fused GPU
+  `iou_quality_loss`, fused GPU `go_lsd_loss`, dual-scale P5/P4 `vfm_cosine_loss`, and device-normalised `teacher`
+  dense/BCKD/GT-verify/CWD/CrossKD/IoU-KD): it encodes forward, every loss term, and
   `RunningStats::prepare_live_finite_check` into one non-blocking `folo_gpu::download_many_deferred` submission,
   immediately encodes and flushes `backward()` so the GPU never idles before backward, and collects the earlier
-  submission while backward executes (dropping the freshly computed gradients and restoring `RunningStats` on a
-  non-finite batch without touching `GradAccumulator`).
+  submission while backward executes (dropping the freshly computed gradients and restoring `RunningStats` on any
+  non-finite term without touching `GradAccumulator`).
 - **GPU Auto-Batch Prober (`train/auto_batch/`):** opt-in (`TrainConfig.auto_batch = true`,
   `auto_batch_target = 0.80` in `0.25..=0.95`), wired into `Trainer::new` before `place_model` (skipped on CPU and on
   checkpoint resume so resumed schedules stay bit-exact). Queries `folo-gpu`'s `MemoryBudget` (`memory_budget()`,

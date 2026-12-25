@@ -101,3 +101,7 @@ harness = false
 [[bench]]
 name = "fdr_train"
 harness = false
+
+[[bench]]
+name = "detect_aux"
+harness = false

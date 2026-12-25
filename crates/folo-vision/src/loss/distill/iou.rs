@@ -41,28 +41,12 @@ fn zero_iou_distill_loss(s_f32: &Tensor) -> Result<Tensor> {
     })
 }
 
-/// Anchor-weighted Bernoulli KL distillation loss for FOLO v2's `iou_out` localization-quality
-/// branch (`[B, 1, A]`).
-///
-/// - `student_iou_raw`: student raw IoU logits `[B, 1, A]` (`F32` or `F16`; computed in `F32`),
-///   differentiable.
-/// - `teacher_iou_prob`: frozen teacher IoU probabilities `sigmoid(iou_raw_T)` (or ensemble average
-///   across IoU-head teachers), `[B, 1, A]`, detached internally under `no_grad`.
-/// - `anchor_weights`: per-anchor objectness weights `w_a = max_c p_T[b, c, a]`, `[B, 1, A]`,
-///   detached internally under `no_grad`.
-/// - `target_score_sum`: unfloored supervised target-score sum `Σ T` (normalized by `max(tss, 1.0)`).
-/// - `gain`: non-negative loss weight `∈ [0.0, MAX_GAIN]`.
-///
-/// Returns a rank-0 `F32` scalar scaled by `B * gain` to match [`super::distill_loss`] and
-/// [`crate::loss::detection_loss`] batch scaling. When `gain == 0.0`, validates inputs and returns
-/// a graph-connected zero scalar with exact zero gradients.
-pub fn iou_distill_loss(
+fn iou_distill_unnorm(
     student_iou_raw: &Tensor,
     teacher_iou_prob: &Tensor,
     anchor_weights: &Tensor,
-    target_score_sum: f32,
     gain: f32,
-) -> Result<Tensor> {
+) -> Result<(Tensor, Option<usize>)> {
     if !(0.0..=MAX_GAIN).contains(&gain) {
         return Err(invalid(format!("{OP}: gain must be in 0..={MAX_GAIN}, got {gain}")));
     }
@@ -98,7 +82,7 @@ pub fn iou_distill_loss(
                 return Err(Error::DTypeMismatch { op: OP, expected: DType::F32, got: t.dtype() });
             }
         }
-        return zero_iou_distill_loss(&s_f32);
+        return Ok((zero_iou_distill_loss(&s_f32)?, None));
     }
 
     let (p, h, w) = {
@@ -111,8 +95,62 @@ pub fn iou_distill_loss(
         (p, h, w)
     };
 
-    let n = target_score_sum.max(1.0);
     let kl = s_f32.softplus()?.sub(&s_f32.mul(&p)?)?.sub(&h)?;
     let weighted = kl.mul(&w)?;
-    sum_fixed_order(&weighted.sum(2, false)?)?.mul_scalar((b as f32) * gain / n)
+    Ok((sum_fixed_order(&weighted.sum(2, false)?)?, Some(b)))
+}
+
+/// Anchor-weighted Bernoulli KL distillation loss for FOLO v2's `iou_out` localization-quality
+/// branch (`[B, 1, A]`).
+///
+/// - `student_iou_raw`: student raw IoU logits `[B, 1, A]` (`F32` or `F16`; computed in `F32`),
+///   differentiable.
+/// - `teacher_iou_prob`: frozen teacher IoU probabilities `sigmoid(iou_raw_T)` (or ensemble average
+///   across IoU-head teachers), `[B, 1, A]`, detached internally under `no_grad`.
+/// - `anchor_weights`: per-anchor objectness weights `w_a = max_c p_T[b, c, a]`, `[B, 1, A]`,
+///   detached internally under `no_grad`.
+/// - `target_score_sum`: unfloored supervised target-score sum `Σ T` (normalized by `max(tss, 1.0)`).
+/// - `gain`: non-negative loss weight `∈ [0.0, MAX_GAIN]`.
+///
+/// Returns a rank-0 `F32` scalar scaled by `B * gain` to match [`super::distill_loss`] and
+/// [`crate::loss::detection_loss`] batch scaling. When `gain == 0.0`, validates inputs and returns
+/// a graph-connected zero scalar with exact zero gradients.
+pub fn iou_distill_loss(
+    student_iou_raw: &Tensor,
+    teacher_iou_prob: &Tensor,
+    anchor_weights: &Tensor,
+    target_score_sum: f32,
+    gain: f32,
+) -> Result<Tensor> {
+    let (sum, batch) = iou_distill_unnorm(student_iou_raw, teacher_iou_prob, anchor_weights, gain)?;
+    let Some(b) = batch else { return Ok(sum) };
+    let n = target_score_sum.max(1.0);
+    sum.mul_scalar((b as f32) * gain / n)
+}
+
+/// Zero-sync device-normalised variant of [`iou_distill_loss`] taking a detached rank-0 `F32`
+/// scalar `inv_normaliser` (`= 1.0 / max(target_score_sum, 1.0)`) on the same device.
+pub fn iou_distill_loss_with_inv_normaliser(
+    student_iou_raw: &Tensor,
+    teacher_iou_prob: &Tensor,
+    anchor_weights: &Tensor,
+    inv_normaliser: &Tensor,
+    gain: f32,
+) -> Result<Tensor> {
+    let dev = student_iou_raw.device();
+    if inv_normaliser.device() != dev {
+        return Err(Error::DeviceMismatch { op: OP, lhs: dev, rhs: inv_normaliser.device() });
+    }
+    if inv_normaliser.dtype() != DType::F32 {
+        return Err(Error::DTypeMismatch { op: OP, expected: DType::F32, got: inv_normaliser.dtype() });
+    }
+    if !inv_normaliser.dims().is_empty() {
+        return Err(invalid(format!(
+            "{OP}: inv_normaliser {:?} must be a rank-0 scalar",
+            inv_normaliser.dims()
+        )));
+    }
+    let (sum, batch) = iou_distill_unnorm(student_iou_raw, teacher_iou_prob, anchor_weights, gain)?;
+    let Some(b) = batch else { return Ok(sum) };
+    sum.mul_scalar((b as f32) * gain)?.mul(&inv_normaliser.detach())
 }

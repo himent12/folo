@@ -3,9 +3,10 @@
 //! read each head once and the teacher's class head twice, for the class term and the DFL weight, and so do the
 //! gradients). Values agree with the tensor path to float rounding (tests/gpu/distill.rs), not bit for bit.
 
-use folo_core::{Result, Tensor};
+use folo_core::{DType, Error, Result, Tensor};
 
 use super::{DistillConfig, DistillLoss};
+use crate::loss::invalid;
 
 /// Whether [`distill_loss_fused`] runs for a class head `cls_raw: [B, nc, A]` with `reg_max` bins per side: on a
 /// folo-gpu device and at sizes the kernels take.
@@ -62,4 +63,54 @@ pub fn distill_loss_fused_with_context(
     )?;
     let v = kd.stats.to_vec::<f32>()?;
     Ok(DistillLoss { total: kd.total, cls: v[0], dfl: v[1] })
+}
+
+/// Zero-sync device-normalised variant of [`distill_loss_fused_with_context`].
+///
+/// Encodes [`folo_gpu::distill::distill_loss_with_context`] with `normaliser = 1.0` (zero host
+/// readback), scales `total` on device by the detached rank-0 `F32` scalar `inv_normaliser`
+/// (`1.0 / max(target_score_sum, 1.0)`), and returns `(scaled_total, raw_stats)` where `raw_stats`
+/// is `[4]` `F32` holding unnormalized `(cls, dfl, bad_flag, 0)`.
+pub fn distill_loss_fused_device(
+    box_raw: &Tensor,
+    cls_raw: &Tensor,
+    teacher_box: &Tensor,
+    teacher_cls: &Tensor,
+    inv_normaliser: &Tensor,
+    cfg: &DistillConfig,
+    gt_asg: Option<&folo_gpu::detect::Assignment>,
+) -> Result<(Tensor, Tensor)> {
+    const OP: &str = "distill_loss_fused_device";
+    let dev = box_raw.device();
+    if inv_normaliser.device() != dev {
+        return Err(Error::DeviceMismatch { op: OP, lhs: dev, rhs: inv_normaliser.device() });
+    }
+    if inv_normaliser.dtype() != DType::F32 {
+        return Err(Error::DTypeMismatch { op: OP, expected: DType::F32, got: inv_normaliser.dtype() });
+    }
+    if !inv_normaliser.dims().is_empty() {
+        return Err(invalid(format!(
+            "{OP}: inv_normaliser {:?} must be a rank-0 scalar",
+            inv_normaliser.dims()
+        )));
+    }
+    let (_, ch, _) = box_raw.dims3()?;
+    let s = folo_gpu::distill::KdSettings {
+        reg_max: ch / 4,
+        cls_gain: cfg.cls_gain,
+        dfl_gain: cfg.dfl_gain,
+        temperature: cfg.temperature,
+        normaliser: 1.0,
+        bckd_gamma: cfg.bckd_gamma,
+    };
+    let kd = folo_gpu::distill::distill_loss_with_context(
+        box_raw,
+        cls_raw,
+        teacher_box,
+        teacher_cls,
+        &s,
+        gt_asg,
+        cfg.gt_verify,
+    )?;
+    Ok((kd.total.mul(&inv_normaliser.detach())?, kd.stats))
 }

@@ -128,6 +128,32 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
         "det_candidates_iou" => {
             !spec.is_f16() && matches!(spec.get("IOU_F16"), None | Some(SpecVal::Bool(_)))
         }
+        "det_iou_fwd" | "det_iou_bwd" => {
+            let r_ok =
+                matches!(spec.get("R"), Some(SpecVal::U32(r)) if (2..=MAX_REG_MAX).contains(&(r as usize)));
+            let k_ok =
+                matches!(spec.get("K"), Some(SpecVal::U32(k)) if (1..=MAX_TOPK).contains(&(k as usize)));
+            let flags_ok =
+                ["IOU_F16", "BOX_F16"].iter().all(|f| matches!(spec.get(f), None | Some(SpecVal::Bool(_))));
+            r_ok && k_ok
+                && flags_ok
+                && !spec.is_subgroups()
+                && spec.is_f16() == (spec.get_bool("IOU_F16") || spec.get_bool("BOX_F16"))
+        }
+        "det_golsd_fwd" | "det_golsd_bwd" => {
+            let r_ok =
+                matches!(spec.get("R"), Some(SpecVal::U32(r)) if (2..=MAX_REG_MAX).contains(&(r as usize)));
+            let k_ok =
+                matches!(spec.get("K"), Some(SpecVal::U32(k)) if (1..=MAX_TOPK).contains(&(k as usize)));
+            let flags_ok = ["EARLY_F16", "FINAL_F16"]
+                .iter()
+                .all(|f| matches!(spec.get(f), None | Some(SpecVal::Bool(_))));
+            r_ok && k_ok
+                && flags_ok
+                && !spec.is_subgroups()
+                && spec.is_f16() == (spec.get_bool("EARLY_F16") || spec.get_bool("FINAL_F16"))
+        }
+        "det_aux_reduce" => !spec.is_f16(),
         _ if name.starts_with("tal_") || name.starts_with("det_") => {
             u("K", 0) <= MAX_TOPK && u("K2", 0) <= MAX_TOPK && u("R", 0) <= MAX_REG_MAX
         }
@@ -507,6 +533,14 @@ mod tests {
             ("sites_decode_iou", sp!(f16, R = 16, STATS_MASK = 3)),
             ("det_candidates_iou", sp!(IOU_F16 = false)),
             ("det_candidates_iou", sp!(IOU_F16 = true)),
+            ("det_iou_fwd", sp!(R = 16, K = 10, IOU_F16 = false, BOX_F16 = false)),
+            ("det_iou_fwd", sp!(R = 16, K = 10, IOU_F16 = true, BOX_F16 = false, f16)),
+            ("det_iou_bwd", sp!(R = 32, K = 64, IOU_F16 = true, BOX_F16 = true, f16)),
+            ("det_golsd_fwd", sp!(R = 16, K = 10, EARLY_F16 = false, FINAL_F16 = false)),
+            ("det_golsd_fwd", sp!(R = 16, K = 10, EARLY_F16 = true, FINAL_F16 = false, f16)),
+            ("det_golsd_bwd", sp!(R = 2, K = 1, EARLY_F16 = true, FINAL_F16 = true, f16)),
+            ("det_aux_reduce", sp!(sg)),
+            ("det_aux_reduce", sp!(nosg)),
             ("det_bce_fwd", sp!(sg)),
             ("det_combine", sp!(sg)),
             ("reduce_rows", sp!(OP = 0, VEC4 = true, sg)),
@@ -675,6 +709,25 @@ mod tests {
             ("sites_decode_iou", sp!(R = 33)),
             ("sites_decode_iou", sp!(R = 16, STATS_MASK = 4)),
             ("det_candidates_iou", sp!(f16)),
+            ("det_iou_fwd", sp!()),
+            ("det_iou_fwd", sp!(R = 1, K = 10)),
+            ("det_iou_fwd", sp!(R = 33, K = 10)),
+            ("det_iou_fwd", sp!(R = 16, K = 0)),
+            ("det_iou_fwd", sp!(R = 16, K = 65)),
+            ("det_iou_fwd", sp!(R = 16, K = 10, IOU_F16 = true)),
+            ("det_iou_bwd", sp!(R = 16, K = 10, f16)),
+            ("det_iou_bwd", sp!(R = 16, K = 10, sg)),
+            ("det_iou_bwd", sp!(R = 16, K = 10, IOU_F16 = 1)),
+            ("det_golsd_fwd", sp!()),
+            ("det_golsd_fwd", sp!(R = 1, K = 10)),
+            ("det_golsd_fwd", sp!(R = 33, K = 10)),
+            ("det_golsd_fwd", sp!(R = 16, K = 0)),
+            ("det_golsd_fwd", sp!(R = 16, K = 65)),
+            ("det_golsd_fwd", sp!(R = 16, K = 10, EARLY_F16 = true)),
+            ("det_golsd_bwd", sp!(R = 16, K = 10, f16)),
+            ("det_golsd_bwd", sp!(R = 16, K = 10, sg)),
+            ("det_golsd_bwd", sp!(R = 16, K = 10, FINAL_F16 = 1)),
+            ("det_aux_reduce", sp!(f16)),
             ("muon_gemm", sp!(MODE = 3)),
             ("muon_gemm", sp!(base mu(0, 32, 4, 32), S8 = true)),
             ("muon_gemm", sp!(base mu(1, 32, 4, 32), S4 = true, S8 = true)),

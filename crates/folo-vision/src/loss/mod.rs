@@ -14,9 +14,7 @@ mod tests_math;
 
 pub use assignment::assign_batch;
 pub use device::assign_batch_device;
-pub(crate) use device::{
-    assignment_from_device_slices, decode_device_loss_values, encode_detection_loss_device,
-};
+pub(crate) use device::{decode_device_loss_values, encode_detection_loss_device};
 pub use distill::{
     DEFAULT_VFM_GAIN, DistillAdapters, DistillConfig, DistillLoss, DistillTargets, TeacherView, cwd_loss,
     distill_loss, distill_loss_with_context, gt_verify_weights_cpu, iou_distill_loss, vfm_cosine_loss,
