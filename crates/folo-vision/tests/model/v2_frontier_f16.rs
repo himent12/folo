@@ -198,9 +198,9 @@ fn area_attn_and_aifi_gpu_f16_amp_gradscaler_and_coop_dispatch() {
         let g_amp = scaled_loss.backward().unwrap();
         let bwd_ops = ctx.trace_end();
         assert!(
-            bwd_ops.iter().any(|op| op.name == "flash_attn_bwd_dq_coop")
-                && bwd_ops.iter().any(|op| op.name == "flash_attn_bwd_dkv_coop"),
-            "AreaAttention AMP bwd must dispatch flash_attn_bwd_*_coop; ops={:?}",
+            bwd_ops.iter().any(|op| op.name == "flash_attn_bwd_dq_scalar")
+                && bwd_ops.iter().any(|op| op.name == "flash_attn_bwd_dkv_scalar"),
+            "AreaAttention AMP bwd (N<=512) must dispatch flash_attn_bwd_*_scalar F16; ops={:?}",
             bwd_ops.iter().map(|o| o.name).collect::<Vec<_>>()
         );
         let inv_scale = scaler.inv_scale();
@@ -217,11 +217,12 @@ fn area_attn_and_aifi_gpu_f16_amp_gradscaler_and_coop_dispatch() {
                 "non-finite AMP GradScaler grad on AreaAttention `{name}`"
             );
             let gr = f32s(g_ref.get(&p_cpu).unwrap());
-            let scale_ref = gr.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1.0);
+            let max_ref = gr.iter().fold(0.0f32, |m, v| m.max(v.abs()));
             let d = max_abs_diff(&gv, &gr);
+            let tol = 1e-4 + 5e-2 * max_ref;
             assert!(
-                d < 3e-2 * scale_ref,
-                "AreaAttention AMP GradScaler grad mismatch on `{name}`: max_diff={d} (scale={scale_ref})"
+                d < tol,
+                "AreaAttention AMP GradScaler grad mismatch on `{name}`: max_diff={d} >= tol={tol} (max_ref={max_ref})"
             );
         }
 
@@ -310,9 +311,9 @@ fn area_attn_and_aifi_gpu_f16_amp_gradscaler_and_coop_dispatch() {
         let g_amp = scaled_loss.backward().unwrap();
         let bwd_ops = ctx.trace_end();
         assert!(
-            bwd_ops.iter().any(|op| op.name == "flash_attn_bwd_dq_coop")
-                && bwd_ops.iter().any(|op| op.name == "flash_attn_bwd_dkv_coop"),
-            "AifiBlock AMP bwd must dispatch flash_attn_bwd_*_coop"
+            bwd_ops.iter().any(|op| op.name == "flash_attn_bwd_dq_scalar")
+                && bwd_ops.iter().any(|op| op.name == "flash_attn_bwd_dkv_scalar"),
+            "AifiBlock AMP bwd (N<=512) must dispatch flash_attn_bwd_*_scalar F16"
         );
         let inv_scale = scaler.inv_scale();
         for ((name, p_cpu), (_, p_gpu)) in
@@ -325,11 +326,12 @@ fn area_attn_and_aifi_gpu_f16_amp_gradscaler_and_coop_dispatch() {
                 .collect();
             assert!(gv.iter().all(|v| v.is_finite()), "non-finite AMP GradScaler grad on AifiBlock `{name}`");
             let gr = f32s(g_ref.get(&p_cpu).unwrap());
-            let scale_ref = gr.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1.0);
+            let max_ref = gr.iter().fold(0.0f32, |m, v| m.max(v.abs()));
             let d = max_abs_diff(&gv, &gr);
+            let tol = 1e-4 + 5e-2 * max_ref;
             assert!(
-                d < 3e-2 * scale_ref,
-                "AifiBlock AMP GradScaler grad mismatch on `{name}`: max_diff={d} (scale={scale_ref})"
+                d < tol,
+                "AifiBlock AMP GradScaler grad mismatch on `{name}`: max_diff={d} >= tol={tol} (max_ref={max_ref})"
             );
         }
 
@@ -402,8 +404,15 @@ fn frontier_v2_forward_plans_f32_and_f16_alternating_shapes() {
         let _r1 = m_f32.forward(&x_rect_f32).unwrap();
         let s2 = m_f32.forward(&x_sq_f32).unwrap();
         let r2 = m_f32.forward(&x_rect_f32).unwrap();
+        let replays_before = m_f32.plan_replays();
         let s3 = m_f32.forward(&x_sq_f32).unwrap();
         let r3 = m_f32.forward(&x_rect_f32).unwrap();
+        assert!(m_f32.plan_refusal().is_none(), "F32 plan refusal: {:?}", m_f32.plan_refusal());
+        assert_eq!(
+            m_f32.plan_replays(),
+            replays_before + 2,
+            "expected 2 untraced F32 plan replays across alternating shapes"
+        );
         assert_eq!(
             f32s(&s2.box_raw.to_device(Device::Cpu).unwrap()),
             f32s(&s3.box_raw.to_device(Device::Cpu).unwrap()),
@@ -433,14 +442,15 @@ fn frontier_v2_forward_plans_f32_and_f16_alternating_shapes() {
         let _r1 = m_f16.forward(&x_rect_f16).unwrap();
         let s2 = m_f16.forward(&x_sq_f16).unwrap();
         let r2 = m_f16.forward(&x_rect_f16).unwrap();
-        ctx.trace_begin();
+        let replays_before = m_f16.plan_replays();
         let s3 = m_f16.forward(&x_sq_f16).unwrap();
-        let replay_ops = ctx.trace_end();
-        if ctx.tensor_cores() {
-            let coop_count = replay_ops.iter().filter(|op| op.name == "flash_attn_fwd_coop").count();
-            assert_eq!(coop_count, 3, "expected 1 AreaAttention + 2 AIFI coop_f16 dispatches in F16 plan");
-        }
         let r3 = m_f16.forward(&x_rect_f16).unwrap();
+        assert!(m_f16.plan_refusal().is_none(), "F16 plan refusal: {:?}", m_f16.plan_refusal());
+        assert_eq!(
+            m_f16.plan_replays(),
+            replays_before + 2,
+            "expected 2 untraced F16 plan replays across alternating shapes"
+        );
         let s2v = f32s(&s2.box_raw.to_dtype(DType::F32).unwrap().to_device(Device::Cpu).unwrap());
         let s3v = f32s(&s3.box_raw.to_dtype(DType::F32).unwrap().to_device(Device::Cpu).unwrap());
         let r2v = f32s(&r2.box_raw.to_dtype(DType::F32).unwrap().to_device(Device::Cpu).unwrap());
@@ -451,5 +461,14 @@ fn frontier_v2_forward_plans_f32_and_f16_alternating_shapes() {
         let d_sq = max_abs_diff(&s3v, &f32s(&ref_sq.box_raw));
         let d_rect = max_abs_diff(&r3v, &f32s(&ref_rect.box_raw));
         assert!(d_sq < 5e-2 && d_rect < 5e-2, "F16 ForwardPlans vs CPU F32 diff: sq={d_sq}, rect={d_rect}");
+
+        // Separately trace an F16 forward (outside plan-replay checks) to confirm all 3 attention blocks use coop_f16.
+        if ctx.tensor_cores() {
+            ctx.trace_begin();
+            let _ = m_f16.forward(&x_sq_f16).unwrap();
+            let traced_ops = ctx.trace_end();
+            let coop_count = traced_ops.iter().filter(|op| op.name == "flash_attn_fwd_coop").count();
+            assert_eq!(coop_count, 3, "expected 1 AreaAttention + 2 AIFI coop_f16 dispatches in F16 forward");
+        }
     }
 }

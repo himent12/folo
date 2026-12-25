@@ -8,37 +8,14 @@
 //! SiLU MLP FFN with zero-initialized 1-D per-channel LayerScale (`gamma1`, `gamma2`) in `F32` so step 0 is
 //! exact identity for smooth checkpoint transfer and AMP stability.
 
-use folo_core::{DType, Device, Tensor};
+use folo_core::{DType, Tensor};
 use folo_nn::{Activation, ConvBnAct, Error, Forward, Module, Result, TensorKind};
 
+use super::{active_attn_dtype, cast_if_no_autocast, to_dtype_if_needed, to_f32};
 use crate::model::blocks::{Init, impl_fuse};
 
 /// Default number of spatial strips for P4 Area Self-Attention (`40×40 → 4 × 400` tokens at 640 px).
 pub const DEFAULT_AREA_ATTN_AREAS: usize = 4;
-
-fn to_dtype_if_needed(t: Tensor, dt: DType) -> folo_core::Result<Tensor> {
-    if t.dtype() == dt { Ok(t) } else { t.to_dtype(dt) }
-}
-
-fn to_f32(t: Tensor) -> folo_core::Result<Tensor> {
-    to_dtype_if_needed(t, DType::F32)
-}
-
-fn active_attn_dtype(dev: Device, out_dtype: DType) -> DType {
-    if folo_core::backend::computes_f16(dev) {
-        folo_core::autocast_dtype().unwrap_or(out_dtype)
-    } else {
-        out_dtype
-    }
-}
-
-fn cast_if_no_autocast(t: &Tensor, target: DType) -> folo_core::Result<Tensor> {
-    if t.dtype() != target && folo_core::autocast_dtype().is_none() {
-        t.to_dtype(target)
-    } else {
-        Ok(t.clone())
-    }
-}
 
 fn add_layerscale_residual(x: &Tensor, delta: &Tensor, gamma: &Tensor, out_dtype: DType) -> Result<Tensor> {
     let c = x.dims4()?.1;

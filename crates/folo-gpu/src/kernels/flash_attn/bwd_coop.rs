@@ -45,9 +45,16 @@ fn bwd_shared_bytes(outer: u32, hd: u32, extra_ld: u32) -> u32 {
     resident + streamed + ss + ps + extra_ld
 }
 
+/// Minimum sequence length where `bwd_coop` is selected over subgroup-tiled `bwd_scalar` `F16`.
+/// For `N <= 512` (including P4 `AreaAttention` and P5 `AIFI` at `N = 400`), `bwd_scalar` `F16`
+/// (`vec4<f16>` I/O with pure `f32` accumulators) is 1.4x–1.8x faster than `bwd_coop` on RTX 4080 SUPER
+/// while keeping `fwd_coop` Tensor Cores enabled for forward.
+const BWD_COOP_MIN_SEQ: usize = 513;
+
 pub(super) fn can_use_coop(ctx: &GpuContext, cfg: FlashAttnConfig) -> bool {
     ctx.tensor_cores()
         && cfg.dtype == DType::F16
+        && cfg.n_q.max(cfg.n_kv) >= BWD_COOP_MIN_SEQ
         && cfg.head_dim >= 16
         && cfg.head_dim <= TILED_MAX_HD
         && cfg.head_dim.is_multiple_of(16)

@@ -14,31 +14,8 @@ use std::sync::RwLock;
 use folo_core::{DType, Device, Tensor};
 use folo_nn::{Error, Forward, LayerNorm, Linear, Module, Result, TensorKind};
 
+use super::{active_attn_dtype, cast_if_no_autocast, to_dtype_if_needed, to_f32};
 use crate::model::blocks::{Fuse, Init};
-
-fn to_dtype_if_needed(t: Tensor, dt: DType) -> folo_core::Result<Tensor> {
-    if t.dtype() == dt { Ok(t) } else { t.to_dtype(dt) }
-}
-
-fn to_f32(t: Tensor) -> folo_core::Result<Tensor> {
-    to_dtype_if_needed(t, DType::F32)
-}
-
-fn active_attn_dtype(dev: Device, out_dtype: DType) -> DType {
-    if folo_core::backend::computes_f16(dev) {
-        folo_core::autocast_dtype().unwrap_or(out_dtype)
-    } else {
-        out_dtype
-    }
-}
-
-fn cast_if_no_autocast(t: &Tensor, target: DType) -> folo_core::Result<Tensor> {
-    if t.dtype() != target && folo_core::autocast_dtype().is_none() {
-        t.to_dtype(target)
-    } else {
-        Ok(t.clone())
-    }
-}
 
 fn layer_norm_f32(norm: &LayerNorm, x: &Tensor) -> Result<Tensor> {
     let w = norm.weight.as_ref().map(|t| to_f32(t.clone())).transpose()?;
@@ -174,8 +151,7 @@ impl AifiBlock {
         let pe = {
             let _g = folo_core::no_grad();
             let data = build_2d_sincos_pe_vec(h, w, self.channels);
-            let t = Tensor::from_vec(data, [1, h * w, self.channels])?;
-            let t = if dt == DType::F32 { t } else { t.to_dtype(dt)? };
+            let t = to_dtype_if_needed(Tensor::from_vec(data, [1, h * w, self.channels])?, dt)?;
             t.to_device(dev)?
         };
         let mut cache = self.pe_cache.write().expect("pe_cache poisoned");
@@ -349,6 +325,17 @@ mod tests {
 
         let y_amp = folo_core::with_autocast(true, || blk.forward(&x_g)).unwrap();
         assert!(y_amp.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap().iter().all(|v| v.is_finite()));
+
+        // On non-F16 backends (CPU), F16 input with F32 weights falls back to F32 internally without DTypeMismatch.
+        let x_f16 = x_g.to_dtype(DType::F16).unwrap();
+        for autocast in [false, true] {
+            let y_f16 = folo_core::with_autocast(autocast, || blk.forward(&x_f16)).unwrap();
+            assert_eq!(y_f16.dtype(), DType::F16);
+            assert!(
+                y_f16.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap().iter().all(|v| v.is_finite()),
+                "CPU F16 input fallback non-finite (autocast={autocast})"
+            );
+        }
 
         // Channels must be a positive multiple of 4 (matching exact 4-part 2-D sincos PE).
         assert!(AifiBlock::new(6, 2, &mut Init::new(&mut rng)).is_err());
