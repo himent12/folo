@@ -29,10 +29,11 @@ be a worker, and a provider only has to start one.
   using your GCP project and credits; `remote` uses a `folo serve` that already runs somewhere (a workstation, a VM,
   or a browser Colab notebook started with [examples/colab/folo_worker.ipynb](https://github.com/himent12/folo-examples/blob/main/colab/README.md)). A
   provider that *provisions* launches an instance per run and terminates it afterwards; `remote` does not.
-- **Connection**: a provider plus your credentials for it (`/api/cloud/connections`): an API key for RunPod, a URL
-  and token for a remote server. Credentials are checked when the connection is made, kept in the data dir
-  (`cloud/connections.json`, readable by the owner only) and never returned by the API, logged or sent anywhere but
-  the provider.
+- **Connection**: a provider plus your credentials for it (`/api/cloud/connections`): an API key for RunPod, refreshable
+  Google OAuth `authorized_user` ADC credentials for Colab, GCP credentials (`authorized_user` ADC, service account JSON
+  key, or OAuth2 access token plus project/zone) for Compute Engine, or a URL and token for a remote server. Credentials
+  are checked when the connection is made, kept in the data dir (`cloud/connections.json`, readable by the owner only)
+  and never returned by the API, logged or sent anywhere but the provider.
 - **Offer**: something a connection can run on right now (`…/connections/{id}/offers`): a GPU type with its memory,
   price per hour and availability. A remote server has one offer, its own GPU, at no price.
 - **Instance**: a machine FOLO launched (`/api/cloud/instances`), with what it costs so far. FOLO terminates every
@@ -308,9 +309,10 @@ when the run ends.
   (auto-detected from `quota_project_id` in ADC JSON when omitted), and optional `worker_base_url` overrides where the
   runtime downloads `install.sh` and the Linux release archive.
 - **Offers**: queries `GET /v1beta/runtimespecs` and exposes every eligible NVIDIA GPU runtime spec (`T4`, `L4`,
-  `V100`, `A100`, `H100`, and Blackwell GPUs including `G4` / `RTX_PRO_6000` / `RTX_PRO_6000_BLACKWELL` /
-  `BLACKWELL`, `B100`, `B200` / `NVIDIA_B200`, and `GB200`) with `price_per_hour: null` and
-  `detail: "Colab Compute Units"` (since Colab debits compute units from your subscription rather than USD/hour).
+  `V100`, `A100`, `A100_80GB` / `A100-80GB`, `H100`, and Blackwell GPUs including `G4` / `RTX_PRO_6000` /
+  `RTX_PRO_6000_BLACKWELL` / `BLACKWELL`, `B100`, `B200` / `NVIDIA_B200`, and `GB200`) with `price_per_hour: null` and
+  `detail: "Colab Compute Units"` (plus `· High-RAM` or `· Standard RAM` when a `SHAPE_HIGHMEM` / `SHAPE_STANDARD`
+  shape is reported, since Colab debits compute units from your subscription rather than USD/hour).
 - **Instance & worker**: `POST /v1beta/runtimes` provisions the runtime and polls its long-running operation to obtain
   its Jupyter `connectionInfo`. FOLO validates the HTTPS proxy URL, uploads a 256-bit `FOLO_TOKEN` and the Colab
   bootstrap script under `/content/` (`content/folo-token`, `content/folo-worker.sh`, avoiding hidden dotfiles that
@@ -610,15 +612,15 @@ folo cloud check cc_9b1c               # re-verify reachability, token and worke
 
 | error code / symptom | likely cause | what to do |
 |---|---|---|
-| `cloud_auth_failed` (`422`) | Invalid/revoked RunPod API key, key missing pod read+write permissions, or wrong/missing `--token` on a `remote` server. | For RunPod, verify key permissions in RunPod Console → Settings → API Keys; for `remote`, verify `--token` / `FOLO_TOKEN`. Re-test with `folo cloud check <id>`. |
-| `cloud_refused` (`409`) | RunPod out of stock (`low` stock often means none), low account balance (`402`), account pool restriction (`403`), or a `remote` server too old (missing `uploads`, `run_cursors` or `run_checkpoint`). | Pick another offer (`folo cloud offers <id>`), top up balance, or upgrade the `remote` `folo` binary. |
+| `cloud_auth_failed` (`422`) | Invalid/revoked RunPod API key or missing pod write permissions, invalid/expired Colab OAuth ADC JSON (or non-refreshable service-account/static token on Colab), expired/invalid GCP credentials or missing Compute Engine IAM roles, or wrong/missing `--token` on a `remote` server. | For RunPod, verify key permissions in RunPod Console → Settings → API Keys; for Colab, regenerate `authorized_user` ADC with the `colaboratory` scope; for GCP, verify ADC/service-account JSON and Compute Engine permissions; for `remote`, verify `--token` / `FOLO_TOKEN`. Re-test with `folo cloud check <id>`. |
+| `cloud_refused` (`409`) | RunPod out of stock (`low` stock often means none), low account balance (`402`), or pool restriction (`403`); Colab empty/missing paid compute-unit balance or concurrent-runtime limit; GCP zone stockout or GPU quota exhaustion; or a `remote` server too old (missing `uploads`, `run_cursors` or `run_checkpoint`). | Pick another offer or zone (`folo cloud offers <id>`), top up RunPod balance / Colab compute units or request GCP GPU quota, reduce `--swarm-size`, or upgrade the `remote` `folo` binary. |
 | `cloud_unavailable` (`502`) | Provider API unreachable, or `remote` server down, scheme mismatch (`https://` against plain HTTP or `http://` against TLS), or untrusted self-signed / private-CA certificate. | Check network / server status. Follow the scheme hint (`http://` vs `https://`), or set `FOLO_TLS_CA=<ca.pem>` for a self-signed or private-CA `remote` server. |
-| `cloud_boot_failed` (`502`) | Worker download URL answered `404` (unpublished dev version or private repo, checked before renting), pod failed setup and self-terminated, worker lacked a usable Vulkan GPU (`llvmpipe` / no adapter), or `amp: true` requested without tensor cores. | For dev builds, set `worker_base_url` or `FOLO_CLOUD_WORKER_BASE_URL` to a hosted `install.sh` + archive; check the pod log in RunPod's console; for `amp` on a `remote` server, start it with `--tensor-cores`. |
+| `cloud_boot_failed` (`502`) | Worker download URL answered `404` (unpublished dev version or private repo, checked before renting), RunPod pod failed setup and self-terminated, Colab wrote `content/folo-worker-failed` or GCP published Guest Attribute `folo/worker-failed`, GCP worker unreachable on TCP 7878 because the `folo-worker-allow-7878` firewall rule was absent and IAM lacked firewall permissions, worker lacked a usable Vulkan GPU (`llvmpipe` / no adapter), or `amp: true` requested without tensor cores. | For dev builds, set `worker_base_url` or `FOLO_CLOUD_WORKER_BASE_URL` to a hosted `install.sh` + archive; inspect the provider's instance/serial log (RunPod console, Colab runtime, or GCE serial console); on GCP, create the `folo-worker-allow-7878` ingress firewall rule manually if IAM disallows automatic firewall management; for `amp` on a `remote` server, start it with `--tensor-cores`. |
 | `cloud_sync_failed` (`502`) | Dataset/weights upload or final weight download failed after retries while the instance was still alive (e.g. prolonged network outage or worker disk full). | Check `compute.disk_gb` and link stability, then resume (`resume_run_id`) or start again; `remote` servers reuse already-uploaded fingerprinted datasets. |
 | `cloud_instance_lost` (`502`) | Instance was terminated by hand, preempted/lost before any checkpoint was synced or after automatic resume exhausted its 3 retries (`max_preemption_retries`), `remote` worker was unreachable for 10 min, or a stopped worker vanished before collection. | Checkpoints already synced to `runs/<id>/weights/last.folo` stay on disk. Resume the run (`resume_run_id`) on a new instance or locally (`"compute": null`). |
 | `offer_not_found` (`404`) | Offer ID is stale or no longer in the provider catalog. | Refresh offers (`GET /api/cloud/connections/{id}/offers?refresh=true` or `folo cloud offers <id>`). |
 | `connection_in_use` (`409`) | Tried to disconnect a connection that still has live instances or active cloud runs. | Stop active runs and wait for `folo cloud instances` to show all instances `terminated` (or terminate them manually). |
-| `invalid_config` (`400`) | `device` set to something other than `auto`, `max_hours` outside `0.25..=720`, or `disk_gb` outside `10..=4096`. | Omit `device` (or pass `"auto"`) and keep limits in range. |
+| `invalid_config` (`400`) | `device` set to something other than `auto` (or `hybrid` for two-GPU Colab hybrid swarms), `max_hours` outside `0.25..=720`, or `disk_gb` outside `10..=4096`. | Omit `device` (or pass `"auto"`, or `"hybrid"` with Colab `swarm_size: 2`) and keep limits in range. |
 | `Worker not answering` (`unanswered_since` set) | Temporary proxy blip or network drop while training continues on the worker. | Wait — the worker keeps training and polling backs off up to 30 s, then catches up gap-free via cursors when reachable again. |
 | Instance stuck `terminating` | Provider API failed to confirm termination. | The server's reaper retries every 30 s (and on restart) until confirmed; run `folo cloud terminate <ci_id>` to retry immediately or verify in the provider console. |
 | `cloud/connections.json` malformed (`internal`) | File was hand-edited into invalid JSON. FOLO never overwrites it. | Fix the JSON syntax or move the file aside so FOLO can create a fresh one. |

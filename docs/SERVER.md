@@ -10,24 +10,30 @@ folo-cli and folo-mcp sit on it. The contracts live elsewhere and are not repeat
 ```text
 lib.rs             Server: the router and its middleware, Options, AppState, serve / serve_tls
 tls.rs             native TLS (rustls + ring): TlsConfig PEM validation and HTTPS accept / graceful drain loop
-routes/            one module per area of API.md (datasets, models, runs, inference, system, uploads, label, cloud,
-                   bench); routes::blocking runs a Store call on tokio's blocking pool; mod.rs reports full request
-                   paths via OriginalUri on 404/405; routes/models.rs serves weak-ETag conditional JSON responses
-store.rs           the Store trait: everything a handler needs, whatever the data source, plus pre-serialized SseFrame
+routes/            handler modules grouped by area (`mod.rs`, `system.rs`, `assets.rs`, `infer.rs`, `runs.rs`,
+                   `bench_label.rs`, `world.rs`, `rl.rs`); `routes::blocking` runs a Store call on tokio's blocking
+                   pool; `mod.rs` reports full request paths via `OriginalUri` on 404/405; `assets.rs` serves weak-ETag
+                   conditional JSON responses
+store.rs, store_diag.rs   the Store trait (everything a handler needs, whatever the data source, plus pre-serialized
+                   SseFrame) and validation diagnostics, threshold calibration, prediction guards, and preset helpers
 real/              RealStore: the glue between the trait and the services below
-mock/              MockStore: deterministic data for `folo serve --mock` (mock/runs/ simulates training)
+mock/              MockStore: deterministic data for `folo serve --mock` (`mock/runs.rs` simulates training; `mock/world/`
+                   and `mock/rl/` back world models and RL)
 runs/              the run registry, the FIFO queue and its worker thread, incremental metrics cache, streaming /logs,
                    history and resume
+swarm/             private Colab worker exchange protocol (`mod.rs`, `mailbox.rs`, `reduce.rs`)
 engine.rs          device selection, GPU info, engine error mapping, single-flight predictor LRU cache of /api/predict
 index.rs           dataset indexes, single-pass split-sliced image paging, single-pass issue paging, and their Fingerprint
 models/            models: finished runs' weights, <data dir>/models, published weights, bounded LRU caches,
-                   single-flight /eval, per-(model, variant) derived weights, exports (mod, meta, weights, eval, export)
+                   single-flight /eval, per-(model, variant) derived weights, preset profiling, exports
+                   (mod, meta, weights, eval, profile, export)
 uploads/           upload sessions (/api/uploads): cached uploads.json, condvar sweeper, streaming tar unpacker
                    (mod, fingerprints, pipe, unpack)
-cloud/             the cloud control plane: connections, ledger, reaper, executor/ (one thread per cloud run)
-label/             agent labeling: jobs, parallel image probes, the Agent trait, claude.rs, codex.rs and antigravity/
+cloud/             the cloud control plane: connections, ledger, reaper, world.rs, executor/ (one thread per cloud run)
+label/             agent labeling: jobs, parallel image probes, the Agent trait, claude.rs, codex/, antigravity/, splits/
 bench/             vision benchmarks: storage, single-flight variant render caches, entries, scheduling and loops
-world/             world models (/api/world/*): envs, datasets, FIFO training runs + SSE, models and interactive rollout sessions
+world/             world models (/api/world/*): envs, datasets, FIFO training runs + SSE, models, interactive sessions and RL Lab
+rl/                reinforcement learning (/api/rl/*): base models, procedural envs, agent generation, FIFO RL runs + SSE, policies
 throughput/        the measured throughput table and run-time estimates
 cli.rs             the `folo train` command of a TrainConfig (GET /api/runs/{id}/cli)
 probe.rs           POST /api/system/benchmark
@@ -62,14 +68,15 @@ service, the file under `real/` connects it to `RealStore`.
 5. the request log and trace layer (without headers, so a token never reaches the log).
 
 Handlers are thin: they parse the request and call the `Store`, through `routes::blocking` for calls that may touch
-the disk or burn CPU (including `list_datasets` and `label_logs`). All three SSE streams (`GET /api/runs/{id}/events`,
-`GET /api/label/jobs/{id}/events`, `GET /api/bench/benchmarks/{id}/events`) broadcast shared pre-serialized `SseFrame`
+the disk or burn CPU (including `list_datasets` and `label_logs`). All five SSE streams (`GET /api/runs/{id}/events`,
+`GET /api/label/jobs/{id}/events`, `GET /api/bench/benchmarks/{id}/events`, `GET /api/world/runs/{id}/events`,
+`GET /api/rl/runs/{id}/events`) broadcast shared pre-serialized `SseFrame`
 payloads so events are serialized once regardless of subscriber count. Each stream sends an initial state snapshot
 first, then live frames from a broadcast receiver, with a keep-alive comment every 15 s (`KEEP_ALIVE`), ending when
 the resource is deleted or the server shuts down. When a slow subscriber lags, the stream atomically snapshots current
-state and resubscribes at the live tail so stale buffered transitions cannot arrive after the snapshot: runs send a
-warning `log` frame followed by a fresh `status` snapshot; labeling jobs send `reload` followed by a fresh `job`
-snapshot; benchmarks send a fresh `bench` snapshot.
+state and resubscribes at the live tail so stale buffered transitions cannot arrive after the snapshot: detector and
+world runs send a warning `log` frame followed by a fresh `status` snapshot; RL runs send a fresh `status` snapshot;
+labeling jobs send `reload` followed by a fresh `job` snapshot; benchmarks send a fresh `bench` snapshot.
 
 ```text
   HTTP / SSE client (Studio, Desktop, folo-client, folo mcp --server)
@@ -88,7 +95,8 @@ snapshot; benchmarks send a fresh `bench` snapshot.
                       ▼
            routes::api() handlers
              ├── request/response ──► direct Store call or routes::blocking (spawn_blocking)
-             ├── SSE streams (/runs/{id}/events, /label/jobs/{id}/events, /bench/benchmarks/{id}/events)
+             ├── SSE streams (/runs/{id}/events, /label/jobs/{id}/events, /bench/benchmarks/{id}/events,
+             │      /world/runs/{id}/events, /rl/runs/{id}/events)
              │      └── subscribe via Store / service ──► initial snapshot + tokio::sync::broadcast
              │                                            + 15 s KEEP_ALIVE + shutdown watch
              ▼
@@ -98,10 +106,12 @@ snapshot; benchmarks send a fresh `bench` snapshot.
              ├── Models / Predictors ◄── folo-gpu-idle
              ├── Uploads   ◄── folo-uploads + folo-<upload_id>
              ├── Cloud     ◄── folo-cloud-reaper, folo-cloud-<run_id>,
-             │                 folo-cloud-copy-<run_id>
+             │                 folo-cloud-copy-<run_id>, folo-cloud-world-<run_id>
              ├── Labeler   ◄── folo-label-<job_id> (agent CLI calls)
-             └── Benches   ◄── folo-bench-models, folo-bench-expiry,
-                               folo-bench-agent-<id>, folo-bench-loop-<id>
+             ├── Benches   ◄── folo-bench-models, folo-bench-expiry,
+             │                 folo-bench-agent-<id>, folo-bench-loop-<id>
+             ├── Worlds    ◄── folo-world-runs, folo-rl-lab
+             └── RlService ◄── folo-rl-runs
 ```
 
 ## The Store trait
@@ -113,8 +123,9 @@ snapshot; benchmarks send a fresh `bench` snapshot.
   HTTP. `subscribe` (a run's event stream) answers `not_implemented`, and it has no labeler or benchmarks.
 
 The services hang off the real store, all built in `RealStore::open_with_cloud`: `Runs` (training), `Models`,
-`Predictors`, `Throughput`, `Uploads`, `Cloud`, `Labeler` and `Benches`. The store hands the labeler and the benchmarks
-out through `Store::labeler` and `Store::benches`; the mock has neither.
+`Predictors`, `Throughput`, `Uploads`, `Cloud`, `Labeler`, `Benches`, `Worlds` and `RlService`. The store hands out
+the optional services through `Store::labeler`, `Store::benches`, `Store::worlds` and `Store::rl`; the mock implements
+`MockWorlds` and `MockRl`, and has neither labeler nor benches.
 
 ## Datasets, models and inference
 - The real store's datasets are read with folo-data (YOLO, COCO, and Pascal VOC auto-detected under `format: "auto"`)
@@ -154,7 +165,7 @@ out through `Store::labeler` and `Store::benches`; the mock has neither.
   an id already loaded: the folder named after the id is the run). Labeling jobs (`label/`) and benchmarks (`bench/`)
   skip copies the same way, picked by the id in `job.json` / `bench.json` before anything loads them
   (`util::folders_by_id`): a copy whose record the loader takes wins over an original it refuses. A file in place of
-  `runs/`, `label/`, `bench/`, `datasets/`, `models/` or `uploads/` would be read as an empty folder: `folo serve`
+  `runs/`, `label/`, `bench/`, `datasets/`, `models/`, `uploads/`, `world/` or `rl/` would be read as an empty folder: `folo serve`
   refuses to start instead, naming it (`RealStore::check_layout`).
 - The trainer's event sink is `RunEntry::on_event` (`runs/entry.rs`): it updates the run, persists what matters and
   forwards each event to SSE subscribers through a per-run broadcast channel (`Runs::subscribe`, `runs/history.rs`).
@@ -181,7 +192,8 @@ out through `Store::labeler` and `Store::benches`; the mock has neither.
 | `cloud/connections.json`, `cloud/instances/` | cloud connections and the instance ledger |
 | `label/<id>/` | labeling jobs |
 | `bench/<id>/` | vision benchmarks |
-| `world/datasets.json`, `world/datasets/`, `world/runs/<id>/`, `world/models/` | world episode datasets, training runs, and trained/exported world models |
+| `world/datasets.json`, `world/datasets/`, `world/runs/<id>/`, `world/models/` | world episode datasets, training runs, and trained/exported world models (plus `.eval/` and `.vae/` / `vae_links.json`) |
+| `rl/base_models.json`, `rl/envs/`, `rl/runs/`, `rl/policies.json`, `rl/policies/` | RL base models, persisted procedural environments, RL training runs, and saved `omni-rl` policies |
 | `serve.lock`, `serve.json` | the lock of the one store that owns the data dir, and the address of the server that holds it |
 
 ## Cloud compute
@@ -191,8 +203,10 @@ a run of this server.
   uploads in parts (`/api/uploads`, a dataset as the tar stream `folo_data::pack` writes), cursors on a run's history
   and `Range` downloads of its weights are all it needs, so any FOLO server can be one.
 - `folo-cloud` holds the providers behind one trait (`Provider`: check credentials, list offers, launch, look up, find
-  by name, terminate): `RunPod` rents a pod per run and starts the worker with a bootstrap script; `Remote` is a
-  server that already runs.
+  by name, terminate): `RunPod` (`runpod`) rents a pod per run and starts the worker with a bootstrap script; `Colab`
+  (`colab`) provisions Google Colaboratory GPU runtimes (single-GPU and multi-GPU swarms); `Gcp` (`gcp`) launches
+  on-demand or Spot Google Compute Engine GPU VMs with native per-instance TLS; and `Remote` (`remote`) is a server
+  that already runs.
 - `Cloud` is the control plane of a data dir: connections (`cloud/connections.json`, owner-only, never served), the
   instance ledger (`cloud/instances/<id>.json`, written before the provider is called), a reaper thread that retries
   terminations and cleans up after crashes, and one executor thread per cloud run through the phases provisioning →
@@ -269,10 +283,11 @@ labeling job read through the `Store` and graded by folo-bench. `Benches` is the
 | `folo-index` | `RealStore::open_with_cloud` (`real/mod.rs`) | Checks fingerprints and loads or rebuilds index caches for registered datasets in parallel (via rayon) on startup; exits once done. |
 | `folo-runs` | `Runs::ensure_worker` (`runs/queue.rs`) | Spawned lazily on the first local run; trains queued local runs one at a time in FIFO order. |
 | `folo-world-runs` | `WorldRuns::ensure_worker` (`world/runs/queue.rs`) | Spawned lazily on the first world training run; trains queued world runs one at a time in FIFO order. |
+| `folo-rl-runs` | `RlRuns::ensure_worker` (`rl/runs.rs`) | Spawned lazily on the first RL training run; trains queued multi-environment Dyna RL runs one at a time in FIFO order. |
 | `folo-rl-lab` | `Lab::start` (`world/rl/mod.rs`) | One CPU experiment per real store. The worker fits a 32×32 Omni world on four synthetic episodes, freezes it, then trains and evaluates an actor. It checks for cancellation between training steps and simulator transitions. Shutdown closes admission and requests cancellation. No weights or episodes are written to disk. |
 | `folo-gpu-idle` | `RealStore::open_with_cloud` (`real/gpu_idle.rs`) | Holds `Weak` refs; clears cached predictors after 300 s (`PREDICTOR_IDLE`) and releases GPU pool buffers after 30 s (`GPU_IDLE_RELEASE`) when idle. Exits when `RealStore` drops. |
 | `folo-uploads`, `folo-<upload_id>` | `Uploads::open` / `Unpacker::start` (`uploads/`) | Condvar-gated sweeper expires idle upload sessions (`UPLOAD_IDLE` = 1 h; zero idle wakeups, exits immediately on shutdown; holds `Weak` ref). Each dataset tar upload spawns one streaming unpacker thread `folo-<id>` joined on session close/drop. |
-| `folo-cloud-reaper`, `folo-cloud-<run_id>`, `folo-cloud-copy-<run_id>` | `Cloud::recover_and_reap` / `executor::spawn` / `Exec::start_copy` (`cloud/`) | Reaper sweeps every 30 s (`reaper_every`) for unfollowed/terminating/unseen instances; one executor thread per active cloud run; optional background checkpoint-download thread (`Exec::start_copy`) during `training`. |
+| `folo-cloud-reaper`, `folo-cloud-<run_id>`, `folo-cloud-copy-<run_id>`, `folo-cloud-world-<run_id>` | `Cloud::recover_and_reap` / `executor::spawn` / `Exec::start_copy` / `cloud::world::spawn` (`cloud/`) | Reaper sweeps every 30 s (`reaper_every`) for unfollowed/terminating/unseen instances; one executor thread per active cloud detector run (`folo-cloud-<run_id>`) or cloud world-model run (`folo-cloud-world-<run_id>`); optional background checkpoint-download thread (`Exec::start_copy`) during `training`. |
 | `folo-label-<job_id>` | `Labeler::start` (`label/labeling.rs`) | One thread per active labeling job, driving `parallel` worker calls in a thread scope and child CLI processes. |
 | `folo-bench-models`, `folo-bench-expiry`, `folo-bench-agent-<id>`, `folo-bench-loop-<id>` | `Benches::open` / `entries.rs` / `bench/mod.rs` | Persistent FIFO model-entry worker and condvar-gated open external-entry expiry sweeper (30 min timeout; sleeps the full tick up to 60 s and wakes immediately on timeout updates or shutdown); one thread per active agent entry or self-improvement loop. |
 
@@ -284,10 +299,11 @@ When `Ctrl+C` or `SIGTERM` resolves `shutdown_signal()`:
    2. `cloud.shutdown()` — sets `Halt`, lets `training` runs keep training on their workers and leaves `collecting` runs' instances alive so the next server recovers them and finishes collecting weights (earlier phases release their instances), stops `folo-cloud-reaper`, waits up to `cloud::SHUTDOWN_WAIT` (30 s) for tracked executors and the reaper, and joins those that finished (in-flight `folo-cloud-copy-*` threads are cancelled separately and may outlive their executor).
    3. `benches.shutdown()` — sets `closing`, fails open external entries, cancels active entries and loops, drains the model queue, unparks `folo-bench-expiry` and joins benchmark threads (before `runs`, because a loop may stop the run it follows).
    4. `labeler.shutdown()` — cancels active labeling jobs (killing in-flight agent CLI process trees) and joins `folo-label-*` threads.
-   5. `worlds.shutdown(Some(SHUTDOWN_WAIT))` — rejects new world runs (`503 shutting_down`), marks queued world runs `stopped` (`interrupted`), signals the active world run to stop and waits up to `SHUTDOWN_WAIT` (60 s) for the active-run slot to clear.
-   6. `runs.shutdown(Some(SHUTDOWN_WAIT))` — rejects new runs (`503 shutting_down`), marks queued runs `stopped` (`interrupted`), signals the active local run to stop after its current batch (keeping its last checkpoint) and waits up to `SHUTDOWN_WAIT` (60 s) for the active-run slot to clear (the `folo-runs` thread's handle is not retained or joined).
-   7. `throughput.flush()` — writes buffered throughput measurements to `throughput.json`.
-3. Dropping `RealStore` lets weak-referenced sweepers (`folo-gpu-idle`, `folo-uploads`) exit; `Drop for RealStore` (and `Drop for Cloud`) also run `benches`, `labeler`, `cloud` and non-waiting `worlds` and `runs` shutdown as a safety net when a store is dropped without `Server::serve`.
+   5. `rl.shutdown(Some(SHUTDOWN_WAIT))` — rejects new RL runs (`503 shutting_down`), cancels queued/active RL runs and waits up to `SHUTDOWN_WAIT` (60 s) for the active RL run to finish.
+   6. `worlds.shutdown(Some(SHUTDOWN_WAIT))` — rejects new world runs (`503 shutting_down`), marks queued world runs `stopped` (`interrupted`), signals the active world run to stop and waits up to `SHUTDOWN_WAIT` (60 s) for the active-run slot to clear.
+   7. `runs.shutdown(Some(SHUTDOWN_WAIT))` — rejects new runs (`503 shutting_down`), marks queued runs `stopped` (`interrupted`), signals the active local run to stop after its current batch (keeping its last checkpoint) and waits up to `SHUTDOWN_WAIT` (60 s) for the active-run slot to clear (the `folo-runs` thread's handle is not retained or joined).
+   8. `throughput.flush()` — writes buffered throughput measurements to `throughput.json`.
+3. Dropping `RealStore` lets weak-referenced sweepers (`folo-gpu-idle`, `folo-uploads`) exit; `Drop for RealStore` (and `Drop for Cloud`) also run `benches`, `labeler`, `cloud` and non-waiting `rl`, `worlds` and `runs` shutdown as a safety net when a store is dropped without `Server::serve`.
 
 ## folo-cli on the server
 - `folo serve` (`crates/folo-cli/src/serve.rs`) opens `RealStore` on the data dir (or `MockStore` with `--mock`) and
@@ -311,10 +327,11 @@ instead. Tool calls go through the same `Store` methods as the HTTP handlers, an
 layer polls runs instead. The tools, resources and prompts are in [MCP.md](MCP.md).
 
 ## Tests
-`crates/folo-server/tests/` holds the integration tests, grouped into six multi-file binaries plus three focused single-file binaries:
-- `api/` (`http.rs`, `runs.rs`, `datasets_models.rs`): HTTP/API endpoints across mock and real stores through `tower::ServiceExt::oneshot` (including real-store dataset, validation and prediction checks in `datasets_models.rs` and real-store `folo2` training, validation, prediction and export in `runs.rs`), plus SSE, cloud mock offers, auth tokens, TLS, static files, CORS and compression (labeling and benchmark endpoint suites live in `label/` and `bench/`);
+`crates/folo-server/tests/` holds the integration tests, grouped into seven multi-file binaries plus three focused single-file binaries:
+- `api/` (`http.rs`, `runs.rs`, `datasets_models.rs`, `presets.rs`): HTTP/API endpoints across mock and real stores through `tower::ServiceExt::oneshot` (including real-store dataset, validation, preset/profile and prediction checks in `datasets_models.rs` and `presets.rs`, and real-store `folo2` training, validation, prediction and export in `runs.rs`), plus SSE, cloud mock offers, auth tokens, TLS, static files, CORS and compression (labeling and benchmark endpoint suites live in `label/` and `bench/`);
 - `real/` (`runs.rs`, `datasets.rs`, `queue_hw.rs`, `uploads.rs`, `weights_worker.rs`): the real store's runs, datasets, models, uploads, weights, worker transfers and inference end to end on tiny synthetic datasets;
-- `cloud/` (`lifecycle.rs`, `recovery.rs`, `harness.rs`): the cloud control plane against in-process workers;
-- `label/` and `bench/`: agent labeling and vision benchmarks over HTTP, with scripted agents;
-- `world/` (`main.rs`, `regressions.rs`): world models end to end (`/api/world/*`) across mock and real stores, plus concurrency, budget, cache, PNG/JSON validation, and deletion regressions;
+- `cloud/` (`lifecycle.rs`, `recovery.rs`, `swarm.rs`, `harness.rs`): the cloud control plane against in-process workers, including preemption recovery and Colab swarm lifecycles;
+- `label/` (`jobs.rs`, `runs.rs`, `video_splits.rs`, `video_holdout_guards.rs`) and `bench/` (`benchmarks.rs`, `external_loops.rs`, `agents_restarts.rs`): agent labeling (including video provenance and leakage-safe temporal splits) and vision benchmarks over HTTP, with scripted agents;
+- `world/` (`main.rs`, `regressions.rs`, `cloud_and_knobs.rs`, `cloud_sse_fallback.rs`, `latent_and_augment.rs`): world models end to end (`/api/world/*`) across mock and real stores, including cloud world training, SSE-to-REST fallback, latent VAE/augmentation knobs, and concurrency, budget, cache, PNG/JSON validation, and deletion regressions;
+- `rl/` (`main.rs`, `training.rs`): reinforcement learning and agent-generated procedural RL environments (`/api/rl/*`) across mock and real stores;
 - single files: `confined_diagnostics.rs`, `real_system.rs` and the ignored `label_live.rs`.

@@ -400,6 +400,34 @@ Three reference baselines anchor the curve (`StatelessMemoryBaseline`, `ShortBuf
 public-seed testing, held-out evaluations against external models should supply evaluator-owned `LongMemoryConfig::seed`
 values.
 
+### Unified Vision-World suites (`folo_bench::omni`)
+Beyond long-horizon occlusion memory, `folo_bench::omni` provides pure in-memory, zero-`libm`, 128-bit fingerprinted
+suites for evaluating unified Vision-World models (`OmniEntry`) across every dimension needed before deployment:
+
+- **6-axis core & stress suite (`eval/`, `stress.rs`)**: `evaluate_omni_entry` grades clean detection, live-frame
+  temporal stress and occlusion recovery (`occlusion`, `sustained_occlusion`, `noise`, `low_light`, `motion_blur`),
+  anticipatory future detection, world fidelity / pixel & object-level ACS / entity tracking / reward & done, latency,
+  and closed-loop MPC return; `eval/autonomous.rs` adds unprivileged action-free autonomous rollouts (`reset_passive` /
+  `step_rollout_autonomous`) and measures the oracle action gap.
+- **Calibration & scene-cut OOD (`eval/calibration.rs`)**: `evaluate_omni_calibration` computes equal-width binned ECE
+  and Brier score (`compute_ece_brier`), selective-prediction AURC (`compute_aurc`), exact Mann-Whitney U AUROC
+  (`compute_auroc`), and a swapped-episode prior-mismatch / scene-cut OOD probe (`ood_auroc` and
+  `prior_mismatch_delta_map50`).
+- **Zero-shot unseen-venue generalization (`generalization/`)**: `evaluate_omni_generalization` scores detection,
+  1-step forecast, world fidelity, and class-matched box-IoU entity tracking across an in-domain procedural room and
+  unseen venues with novel palettes, layouts, lighting shifts, and camera shifts (`ZoomCrop`, `Aspect16x9`).
+- **Stochastic ambiguity & multimodal forecasting (`multimodal/`)**: `evaluate_omni_multimodal` tests multi-future
+  branching across three ambiguous scenarios (`IntersectionFork`, `OccludedEmergence`, `StochasticOpponent`) using
+  Best-of-K trajectory errors (`min_ade_k`, `min_fde_k`, `oracle_k_map50`), mode coverage, mode Brier score, strictly
+  proper empirical CRPS (`crps_centroid`), and `spread_skill_ratio`.
+- **8-capability real-world readiness (`readiness/`)**: `evaluate_omni_readiness` (exposed via `folo omni readiness`)
+  produces an `OmniRealWorldScorecard` across clean detection, unseen lighting/palette shifts, sustained full-frame
+  blackouts, passive observation/forecasting, scene-cut recovery, resolution scaling, and head-to-head occlusion
+  comparison against `DetectorKalmanTrackerEntry`.
+- **Detector + ByteTracker comparison (`tracker_entry/`)**: `evaluate_tracker_comparison` pairs any `OmniEntry` against
+  a first-class `DetectorTrackerOmniEntry` (`Detector + ByteTracker`, or `OracleDetectorTrackerEntry`) with matched
+  identity metrics and nonlinear-event forecast splits.
+
 ## Limits
 - Detection benchmarks in Studio / Desktop / `/api/bench` cover boxes only: no masks, keypoints or classification benchmarks yet (world-model rollouts are graded via `folo_bench::world`).
 - Up to 5000 images and 80 classes per benchmark.

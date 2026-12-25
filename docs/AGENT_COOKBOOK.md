@@ -64,7 +64,8 @@ folo train --weights runs/cats-s/weights/best.folo --data /data/cats --epochs 20
 ```
 
 `compare_runs` compares what the runs measured on their own validation split while training; `val` puts both
-models on the same split, thresholds (`conf` 0.001 and `iou` 0.7 by default, the mAP settings) and image size
+models on the same split, default `preset: "balanced"` (resolving to SEBF + DFL-Rank at `iou` `0.78` on verified
+COCO `o2m` models, or `0.70` under `preset: "fast"` or custom `o2m`, with `conf` `0.001`), and image size
 (`imgsz`, default the model's). Read `folo://runs/{id}/metrics` for full loss and mAP curves, and
 `folo://runs/{id}/samples/{epoch}` for a JPEG grid of validation predictions (truth outlined white). The
 `diagnose_run { "run_id": "run_4c1a" }` prompt asks for an over / underfitting analysis and a TrainConfig diff.
@@ -128,6 +129,8 @@ folo export --model runs/cats-s/weights/best.folo --json   # {"path":"runs/cats-
 folo predict --model runs/cats-s/weights/best-f16.folo /data/photos --conf 0.25 --save annotated --json
 # {"event":"prediction","file":"/data/photos/garden.jpg","image":{...},"boxes":[...],"timing":{...},"saved":"..."}
 # ... one per image, then {"event":"done","images":12,"failed":0,"boxes":31,"mean_timing":{...}}
+folo profile --model runs/cats-s/weights/best-f16.folo --budget-ms 15 --json   # pick the best preset for a latency budget
+folo weights soup run_a/weights/best.folo run_b/weights/best.folo --output runs/cats-s/weights/soup.folo --json
 ```
 
 ## 5. Use FOLO from a script via `--json`
@@ -292,16 +295,13 @@ Run `folo-s` fine-tuning locally because cloud training requires a v1 architectu
 keeping the run's stored `amp` setting (so an `amp: true` run needs a local GPU started with `--tensor-cores` /
 `FOLO_GPU_TENSOR_CORES=1`, or else start a new f32 run using the run's weights).
 
-CLI (`folo weights` and `folo cloud` manage the local cache, connections, offers and instances; `folo train` runs
-locally, so launch cloud runs via MCP `train` above or `POST /api/runs` on `folo serve`):
+CLI (`folo weights`, `folo cloud`, and `folo train --cloud <CONNECTION_ID>` `[--offer ID] [--max-hours H] [--disk-gb GB] [--max-preempt-retries N] [--swarm-size N] [--hybrid]` manage the local cache, connections, offers, instances, and cloud runs directly):
 ```sh
 folo weights pull folo-n --json
 RUNPOD_API_KEY=rpa_... folo cloud connect runpod --secret api_key=env:RUNPOD_API_KEY --json
 folo cloud offers cc_4d2a --json                  # one offer per line, cheapest first
-curl -s http://127.0.0.1:7878/api/runs -H 'Content-Type: application/json' -d '{
-  "dataset_id": "ds_8f21", "weights": "folo-n", "epochs": 50, "imgsz": 640, "amp": true,
-  "compute": { "connection_id": "cc_4d2a", "offer_id": "NVIDIA GeForce RTX 4090@secure", "max_hours": 4 }
-}'
+folo train --data /data/cats --weights folo-n --epochs 50 --imgsz 640 --amp \
+  --cloud cc_4d2a --offer "NVIDIA GeForce RTX 4090@secure" --max-hours 4 --json
 folo cloud instances --json
 folo cloud terminate ci_8a2f --json
 ```
@@ -329,13 +329,17 @@ folo predict --model runs/cats-s/weights/best.folo /data/photos \
   --fusion sebf --score dfl-cgr --iou 0.78 --max-det 1000 --conf 0.25 --json
 ```
 
-MCP note: `quantize`, `--precision int8`, `--fusion` and `--score` are CLI workflows only. Embedded `folo mcp` has
-no `--precision` flag and always runs `f32` on `--device`; `f16` inference through MCP only applies in proxy mode
-when `folo serve` is started with `--precision f16`. In both modes, MCP `val` and `predict` use the model's default
-head (standard NMS for `o2m`, NMS-free for `o2o`):
+MCP note: `val`, `predict`, and `predict_batch` accept checkpoint-aware `preset` (`fast` / `balanced` / `accurate`,
+default `balanced`), `fusion`, `fusion_iou`, `score`, `nms_kind`, `iou_alpha`, and `refine_edges` directly, and
+`profile_model` (CLI: `folo profile`) benchmarks all three presets against an optional `budget_ms` on the live device.
+Only `quantize`, `--precision int8`, and `folo weights soup` remain CLI-only workflows. Embedded `folo mcp` has no
+`--precision` flag and runs `f32` on `--device`; `f16` inference through MCP applies in proxy mode when `folo serve` is
+started with `--precision f16`:
 
 ```
-→ val { "model_id": "m_4c1a", "dataset_id": "ds_8f21", "split": "val" }   ← default baseline (f32 embedded; f32/f16 via folo serve)
+→ profile_model { "model_id": "m_4c1a", "budget_ms": 15 }               ← compares fast / balanced / accurate latency
+→ val { "model_id": "m_4c1a", "dataset_id": "ds_8f21", "split": "val",
+        "fusion": "sebf", "score": "dfl-cgr", "iou": 0.78 }             ← custom post-processing overrides on MCP
 ```
 
 On CPUs without AVX-VNNI (including AVX-512 VNNI), `--precision int8` falls back to a portable path slower than `f32`

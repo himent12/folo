@@ -212,9 +212,14 @@ total}`):
 | Check progress, tokens & log | `folo label status JOB [--log 5]` | `label_status { job_id, log_lines? }` |
 | List / filter images | `folo label images JOB [--status ...] [--reviewed true\|false] [--boxes]` | `list_label_images { job_id, status?, reviewed?, include_boxes? }` |
 | View next or specific image | `folo label view JOB [IMAGE] [-o FILE] [--size 1024] [--from 1]` | `view_label_image { job_id, image_id?, size?, from? }` |
-| Edit boxes (manual + reviewed) | `folo label set JOB IMAGE (--box ... \| --clear \| --relabel/--remove/--add) --expect REV [--size WxH]` *(required with `--box`/`--add`)* | `set_label_boxes { job_id, image_id, expect, size?, boxes? \| relabel/remove/add }` *(`size` required with non-empty `boxes`/`add`)* |
+| Edit boxes (manual + reviewed) | `folo label set JOB IMAGE (--box ... \| --clear \| --relabel/--remove/--add) --expect REV [--size WxH]` *(required with `--box`/`--add`; class specs accept index, name, `id:INDEX`, or `name:CLASS`)* | `set_label_boxes { job_id, image_id, expect, size?, boxes? \| relabel/remove/add }` *(`size` required with non-empty `boxes`/`add`)* |
 | Mark reviewed ("Looks right") | `folo label review JOB IMAGE... [--undo] [--expect ID=REV]...` | `review_label_images { job_id, image_ids, reviewed?, expect? }` |
 | Export registered YOLO dataset | `folo label export JOB [--name N] [--val-fraction 0.2] [--seed 0]` | `export_label_dataset { job_id, name?, val_fraction?, seed? }` |
+
+Video-split and preview options (`reviewed_only`, `split_strategy`, `guard_gap_s`, `dedup_dhash_distance`,
+`dedup_local_luma`, `val_clips`, `test_clips`, `refuse_discarding_test_holdout`, and
+`POST /api/label/jobs/{id}/dataset/preview`) are HTTP API / Studio only and are not yet exposed as flags on
+`folo label export` or arguments on MCP `export_label_dataset`.
 
 Everything Studio does is also the HTTP API ([API.md](API.md), Agent labeling):
 

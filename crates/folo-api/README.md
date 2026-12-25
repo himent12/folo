@@ -3,7 +3,7 @@
 The serde request and response types of [docs/API.md](../../docs/API.md): data types only, no IO and no async. It
 depends on no workspace crate (serde, serde_json, and schemars behind the `schema` feature). Its users are
 folo-server, folo-cli, folo-client, folo-mcp, folo-cloud, folo-vision (the trainer takes its `TrainConfig` and sends
-its `RunEvent`s), folo-bench, folo-wasm and FOLO Desktop (`apps/desktop`, a separate cargo workspace that depends on
+its `RunEvent`s), folo-world, folo-omni, folo-bench, folo-wasm and FOLO Desktop (`apps/desktop`, a separate cargo workspace that depends on
 it by path). Field names and enum spellings are the wire format.
 
 ## Where things are
@@ -12,7 +12,7 @@ Every module but `codes`, `json`, `omni`, `omni_readiness`, `rl`, `weights` and 
 
 | Path | What it holds | docs/API.md section |
 |---|---|---|
-| `src/system.rs` | Health, host CPU, memory and GPUs, `capabilities`, `API_VERSION`, `CliCommand`, `FEATURE_*` names (others sit next to their types) | System |
+| `src/system.rs` | Health, host CPU, memory and GPUs, `capabilities`, `API_VERSION`, `CliCommand`, `FEATURE_*` names (others sit next to their types here or in `crates/folo-server/src/store.rs`) | System |
 | `src/datasets.rs` | Datasets, their statistics, images, boxes and issues | Datasets |
 | `src/models.rs` | Models, their validation results and exports | Models |
 | `src/runs.rs` | `TrainConfig`, `Run`, what the trainer resolved, the training queue | Training runs |
@@ -74,7 +74,7 @@ folo-mcp.
 | Add a field to a request or response | The type in `src/<section>.rs` (`#[serde(default)]` for a response field); a test in `src/tests.rs` when older servers lack it; the section in `docs/API.md`; `web/src/lib/api/types.ts`; the server code that fills it (crates/folo-server) |
 | Add an enum value | The variant (and its `as_str` / `ALL` where the enum has them, as `LabelAgentId` in `src/label.rs`); `docs/API.md`; the web types; every `match` the compiler then points at, also in `apps/desktop` |
 | Add an error code | `CODES` in `src/codes.rs`; the Errors table in `docs/API.md`; `crates/folo-cli/tests/codes.rs` fails on a code the sources use that is not listed |
-| Announce an optional API feature | A `FEATURE_*` constant next to its types; the server lists it in `/api/system` and `/api/health` (`features` in crates/folo-server/src/routes/system.rs, or `Store::features`) |
+| Announce an optional API feature | A `FEATURE_*` constant in `folo-api` (`src/system.rs` or next to its types) or `crates/folo-server/src/store.rs` (re-exported from `store_diag.rs`); the server lists it in `/api/system` and `/api/health` (`features` in `crates/folo-server/src/routes/system.rs`, or `Store::features`) |
 
 ## Tests and benchmarks
 
