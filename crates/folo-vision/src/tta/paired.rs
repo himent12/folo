@@ -203,6 +203,9 @@ pub(crate) fn reflect_detections_h(dets: &mut [Vec<Detection>], letterboxes: &[f
 /// Symmetrically merge original-view and unflipped horizontal-mirror detections in original
 /// pixels using equal-scale reciprocal matching (neutral preference: score-weighted box average,
 /// geometric miss-probability score combination, 0.5x singleton penalty) and final `nms` rules.
+///
+/// Unlike [`ViewPair::merge`] (which caps matching at 128 detections per view), matches every
+/// retained detection so crowded images (e.g. `max_det = 300`) never lose or duplicate objects.
 pub(crate) fn merge_hflip(
     orig: &[Detection],
     unflipped: &[Detection],
@@ -211,7 +214,52 @@ pub(crate) fn merge_hflip(
 ) -> Vec<Detection> {
     // Equal resolutions set `separation = 0`, reducing `ViewPair::merge` to an exact neutral vote.
     let neutral = ViewPair { base: 640, mirrored: 640, pivot: 112. / 640., separation: 0. };
-    neutral.merge(orig, unflipped, size, nms)
+    if orig.len() <= LIMIT && unflipped.len() <= LIMIT {
+        return neutral.merge(orig, unflipped, size, nms);
+    }
+    let scale = Scale { pivot: neutral.pivot * size[0].max(size[1]) as f32, separation: 0. };
+    let (left, right) = links_all(orig, unflipped);
+    let mut out = Vec::with_capacity(orig.len() + unflipped.len());
+    for (i, d) in orig.iter().enumerate() {
+        if let Some(j) = reciprocal(&left, &right, i) {
+            out.push(scale.combine(d, &unflipped[j]));
+        } else {
+            out.push(scale.single(d, -1.));
+        }
+    }
+    for (i, d) in unflipped.iter().enumerate() {
+        if reciprocal(&right, &left, i).is_none() {
+            out.push(scale.single(d, 1.));
+        }
+    }
+    finish(out, nms)
+}
+
+/// Unbounded reciprocal matching helper matching [`links`] semantics across all retained detections.
+fn links_all(a: &[Detection], b: &[Detection]) -> (Vec<Link>, Vec<Link>) {
+    let (mut left, mut right) = (vec![Link::default(); a.len()], vec![Link::default(); b.len()]);
+    let mut by_class: std::collections::HashMap<u32, Vec<usize>> = std::collections::HashMap::new();
+    let mut roots = Vec::with_capacity(b.len());
+    for (j, d) in b.iter().enumerate() {
+        by_class.entry(d.class).or_default().push(j);
+        roots.push(d.score.sqrt());
+    }
+    for (i, x) in a.iter().enumerate() {
+        let Some(indices) = by_class.get(&x.class) else {
+            continue;
+        };
+        let root = x.score.sqrt();
+        for &j in indices {
+            let iou = box_iou(&x.bbox, &b[j].bbox);
+            if iou >= 0.375 {
+                let square = iou * iou;
+                let k = square * square;
+                left[i].offer(j, k * roots[j]);
+                right[j].offer(i, k * root);
+            }
+        }
+    }
+    (left, right)
 }
 
 impl ViewPair {
@@ -547,5 +595,18 @@ mod tests {
         let merged_zero = merge_hflip(&z, &z, [64, 64], &nms);
         assert_eq!(merged_zero.len(), 2);
         assert!(merged_zero.iter().all(|det| det.bbox.to_array().iter().all(|v| v.is_finite())));
+
+        // Crowded images (> 128 detections per view, e.g. max_det = 300) match every object
+        // without halving scores or emitting duplicates past index 127.
+        let crowded: Vec<Detection> = (0..150)
+            .map(|i| {
+                let x = (i as f32) * 30.0;
+                Detection { bbox: Xyxy::new(x, 0.0, x + 10.0, 10.0), score: 0.80, class: (i % 5) as u32 }
+            })
+            .collect();
+        let crowded_nms = NmsConfig { conf: 0.50, max_det: 300, ..NmsConfig::default() };
+        let merged_crowded = merge_hflip(&crowded, &crowded, [5000, 100], &crowded_nms);
+        assert_eq!(merged_crowded.len(), 150, "all 150 crowded matches must survive without halving");
+        assert!(merged_crowded.iter().all(|det| (det.score - 0.80).abs() <= 1e-6));
     }
 }
