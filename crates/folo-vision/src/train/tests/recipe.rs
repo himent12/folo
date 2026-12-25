@@ -329,3 +329,139 @@ fn ema_bn_recalibrate_updates_stats_preserves_weights_and_guards_nonfinite() {
     let res = assert_bit_exact_resume(cfg, data, "train-bn-recal-resume", |_| {});
     assert!(RunningStats::all_finite(res.ema_detector().unwrap()).unwrap());
 }
+
+#[test]
+fn trainer_transfer_match_classes_populates_live_ema_preserves_focal_prior_and_logs() {
+    use folo_data::{BBox, Image, InMemoryDataset, Sample, Split};
+    use std::sync::Arc;
+
+    let make_data = |names: &[&str]| {
+        let classes: Vec<String> = names.iter().map(|&s| s.to_string()).collect();
+        let split = |split| {
+            Arc::new(InMemoryDataset {
+                samples: vec![
+                    Sample {
+                        image: Image::new(64, 64, [0; 3]),
+                        boxes: vec![BBox::new(0, 0.5, 0.5, 0.3, 0.3)],
+                    },
+                    Sample {
+                        image: Image::new(64, 64, [0; 3]),
+                        boxes: vec![BBox::new(0, 0.4, 0.4, 0.2, 0.2)],
+                    },
+                ],
+                classes: classes.clone(),
+                split,
+            })
+        };
+        TrainData { train: split(Split::Train), val: split(Split::Val), classes }
+    };
+
+    let dir = TestDir::new("trainer-class-transfer");
+    let ckpt = dir.join("src_6cls.folo");
+
+    // Source 6-class folo2-n model with FDR + cls_ctx + iou_head, saved as a full checkpoint with
+    // distinct live vs EMA class-output weights.
+    let src_data = make_data(&["person", "Dinning Table", "Moniter/TV", "Hair Dryer", "Sofa", "zebra"]);
+    let mut src_cfg = tiny_v2_cfg();
+    src_cfg.v2_fdr_loops = Some(1);
+    src_cfg.v2_fdr_cls_ctx = Some(true);
+    src_cfg.v2_iou_head = Some(true);
+    let src = Trainer::new(src_cfg, src_data, TrainOptions::default()).unwrap();
+    {
+        let _g = folo_core::no_grad();
+        let stamp = |det: &crate::model::Detector, base: f32| {
+            for (name, p) in det.named_parameters() {
+                if folo_nn::io::is_class_output(&name) {
+                    let dims = p.dims();
+                    let row_len: usize = dims[1..].iter().product();
+                    let mut v = Vec::with_capacity(dims[0] * row_len);
+                    for c in 0..dims[0] {
+                        for j in 0..row_len {
+                            v.push(base + (c as f32) * 10.0 + (j as f32) * 0.01);
+                        }
+                    }
+                    folo_nn::init::copy_(&p, &folo_core::Tensor::from_vec(v, p.shape().clone()).unwrap())
+                        .unwrap();
+                }
+            }
+        };
+        stamp(src.detector(), 1.0);
+        stamp(src.ema_detector().unwrap(), 200.0);
+    }
+    src.save_checkpoint(&ckpt).unwrap();
+
+    // Target 4-class dataset: 3 matched (indices 0<-2, 1<-1, 3<-4) and 1 unmatched (index 2).
+    let dst_data = make_data(&["tv", "dining table", "custom_only", "couch"]);
+
+    for (load_ema, base) in [(false, 1.0_f32), (true, 200.0_f32)] {
+        let mut cfg = tiny_v2_cfg();
+        cfg.transfer_match_classes = true;
+        cfg.transfer_load_ema = load_ema;
+        cfg.ema = true;
+        cfg.loss.mal_gamma = 1.5; // enables focal bias prior (-4.59512)
+        let tr = Trainer::new(
+            cfg,
+            dst_data.clone(),
+            TrainOptions { weights: Some(ckpt.clone()), ..Default::default() },
+        )
+        .unwrap();
+
+        assert!(
+            tr.pending_logs.iter().any(|(_, msg)| {
+                msg.contains("partially transferred 8 classification output tensors by class name")
+                    && !msg.contains("keep their fresh initialisation")
+            }),
+            "expected non-contradictory transfer summary log line, got {:?}",
+            tr.pending_logs
+        );
+        assert!(
+            tr.pending_logs.iter().any(|(_, msg)| {
+                msg.contains("matched 3 of 4 classes by name across 8 classification output tensors")
+            }),
+            "expected class-match log line, got {:?}",
+            tr.pending_logs
+        );
+
+        // Both live and EMA detectors must carry the exact matched rows AND retain focal prior on row 2.
+        for det in [tr.detector(), tr.ema_detector().unwrap()] {
+            let params: std::collections::HashMap<_, _> = det.named_parameters().into_iter().collect();
+            for lv in ["p3", "p4", "p5"] {
+                let b = params[&format!("head.cls.{lv}.out.bias")].to_vec::<f32>().unwrap();
+                assert!((b[0] - (base + 20.0)).abs() < 1e-5, "{lv} dst 0 <- src 2");
+                assert!((b[1] - (base + 10.0)).abs() < 1e-5, "{lv} dst 1 <- src 1");
+                assert!((b[2] - (-4.595_12)).abs() < 1e-5, "{lv} unmatched dst 2 keeps focal prior");
+                assert!((b[3] - (base + 40.0)).abs() < 1e-5, "{lv} dst 3 <- src 4");
+
+                let w = params[&format!("head.cls.{lv}.out.weight")].to_vec::<f32>().unwrap();
+                let row_len = w.len() / 4;
+                assert!((w[0] - (base + 20.0)).abs() < 1e-5);
+                assert!((w[row_len] - (base + 10.0)).abs() < 1e-5);
+                assert!((w[3 * row_len] - (base + 40.0)).abs() < 1e-5);
+            }
+            let fdr_b = params["head.fdr.cls_delta.bias"].to_vec::<f32>().unwrap();
+            assert!((fdr_b[0] - (base + 20.0)).abs() < 1e-5);
+            assert!((fdr_b[1] - (base + 10.0)).abs() < 1e-5);
+            assert!((fdr_b[2] - 0.0).abs() < 1e-6, "unmatched FDR cls_delta bias stays zero-init");
+            assert!((fdr_b[3] - (base + 40.0)).abs() < 1e-5);
+        }
+    }
+
+    // With `transfer_match_classes = false` (default), class outputs keep focal prior everywhere and no
+    // class-match log line is emitted.
+    let mut cfg_off = tiny_v2_cfg();
+    cfg_off.transfer_match_classes = false;
+    cfg_off.loss.mal_gamma = 1.5;
+    let tr_off =
+        Trainer::new(cfg_off, dst_data, TrainOptions { weights: Some(ckpt), ..Default::default() }).unwrap();
+    assert!(!tr_off.pending_logs.iter().any(|(_, msg)| msg.contains("matched ")));
+    let p3_b = tr_off
+        .detector()
+        .named_parameters()
+        .into_iter()
+        .find(|(n, _)| n == "head.cls.p3.out.bias")
+        .unwrap()
+        .1
+        .to_vec::<f32>()
+        .unwrap();
+    assert!(p3_b.iter().all(|&v| (v - (-4.595_12)).abs() < 1e-5));
+}

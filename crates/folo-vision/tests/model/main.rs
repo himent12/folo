@@ -1,6 +1,7 @@
 //! Consolidated model integration test binary: FOLO v1 (`folo-*`), FOLO v2-Iso (`folo2-*`),
 //! end-to-end `folo2` training/export/prediction, ONNX export, and NMS-free `o2o` head.
 
+mod class_transfer;
 #[path = "../common/mod.rs"]
 mod common;
 mod o2o;

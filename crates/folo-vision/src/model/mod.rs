@@ -36,6 +36,7 @@
 
 pub(crate) mod attn_simd;
 pub mod blocks;
+pub mod class_transfer;
 mod common;
 pub mod detector;
 pub mod head;
@@ -46,6 +47,7 @@ mod predict;
 pub mod quant;
 pub mod v2;
 
+pub use class_transfer::ClassTransferReport;
 pub(crate) use common::{
     active_int8_plan, clone_active_int8, copy_named_tensors, finalize_eval_clone, has_u8_stem, u8_stem_plan,
     validate_set_int8,

@@ -908,6 +908,7 @@ Implementation: `folo_vision::loss` (`detection_loss`, `LossConfig` with these w
 | `v2_aifi_layers` | none | `folo2-*` only: optional `usize` (`0..=4`) override for `FoloV2Config.aifi_layers` (§11.1; rejected on `folo-*`) |
 | `iou_loss_gain` | 1.0 | loss gain for `folo2-*` opt-in `iou_head` quality branch (§11.4) |
 | `transfer_load_ema` | false | when starting from `--weights`, load `ema.*` weights (if present) instead of live weights (continuation-safe warm-start) |
+| `transfer_match_classes` | false | when starting from `--weights`, partially copy classification output rows whose class names match between the source checkpoint and target dataset (keeping fresh init on unmatched classes) |
 | `tiny_box_prior` | false | initialize box distances from the training labels when their mean area is at most one finest-grid cell on a run from scratch (§6.5) |
 | `dfl_margin` | 0 or inherited | allow negative side distances by up to 0–4 whole input pixels (§6.4) |
 | `transfer_bias_lr_cap` | none | optional upper clamp on `warmup_bias_lr` during `--weights` transfer runs |

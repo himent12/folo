@@ -9,6 +9,7 @@ use folo_nn::io::{
 };
 use folo_nn::{Error, Module, Result};
 
+use super::class_transfer::{ClassTransferReport, apply_class_row_transfer, snapshot_class_outputs};
 use super::{FoloModel, quant};
 
 /// Shared `.folo` file-loading contract for [`FoloModel`] and [`super::v2::FoloV2Model`].
@@ -271,15 +272,25 @@ impl_model_io!(
     build: |meta| FoloModel::new(meta.config.clone())
 );
 
-pub(crate) fn transfer_from_with_ema_impl(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn transfer_from_with_options_impl(
     fused_err: Option<&str>,
     has_o2o: bool,
+    dst_classes: &[String],
     file: &ModelFile,
     load_ema: bool,
+    match_classes: bool,
     load: impl FnOnce(LoadOptions) -> Result<LoadReport>,
-    state: impl FnOnce() -> Vec<(String, Tensor)>,
+    state: impl Fn() -> Vec<(String, Tensor)>,
     map_o2o: impl Fn(&str) -> Option<String>,
-) -> Result<LoadReport> {
+) -> Result<(LoadReport, Option<ClassTransferReport>)> {
+    let src_classes = &file.metadata().classes;
+    let fresh_snapshot =
+        if match_classes && src_classes != dst_classes && src_classes.len() == dst_classes.len() {
+            Some(snapshot_class_outputs(&state())?)
+        } else {
+            None
+        };
     let opts = if load_ema && file.has_ema() {
         if file.metadata().fused {
             return Err(Error::Load(
@@ -299,7 +310,19 @@ pub(crate) fn transfer_from_with_ema_impl(
     if has_o2o && !report.loaded.iter().any(|n| n.starts_with("head.o2o.")) {
         copy_o2o_transfer(state(), &mut report, map_o2o)?;
     }
-    Ok(report)
+    let class_report = if match_classes {
+        Some(apply_class_row_transfer(
+            &state(),
+            dst_classes,
+            has_o2o,
+            file,
+            report.source,
+            fresh_snapshot.as_ref(),
+        )?)
+    } else {
+        None
+    };
+    Ok((report, class_report))
 }
 
 impl FoloModel {
@@ -337,13 +360,26 @@ impl FoloModel {
     /// `ema.*` tensors (for example a full training checkpoint), loads from the `ema.*` namespace instead
     /// of the raw live model weights; otherwise falls back to loading the model namespace.
     pub fn transfer_from_with_ema(&self, file: &ModelFile, load_ema: bool) -> Result<LoadReport> {
-        transfer_from_with_ema_impl(
+        Ok(self.transfer_from_with_options(file, load_ema, false)?.0)
+    }
+
+    /// Transfer learning with optional EMA source selection and optional semantic class-name partial row
+    /// transfer onto classification output tensors (`match_classes`).
+    pub fn transfer_from_with_options(
+        &self,
+        file: &ModelFile,
+        load_ema: bool,
+        match_classes: bool,
+    ) -> Result<(LoadReport, Option<ClassTransferReport>)> {
+        transfer_from_with_options_impl(
             self.fused.then_some(
                 "this model is fused (Conv+BN folded) and can only be loaded for inference; build an unfused model to train",
             ),
             self.has_o2o(),
+            &self.classes,
             file,
             load_ema,
+            match_classes,
             |opts| self.load(file, opts),
             || self.state(),
             |name| name.strip_prefix("head.").map(|rest| format!("head.o2o.{rest}")),
@@ -359,6 +395,20 @@ impl crate::model::Detector {
         match self {
             Self::V1(m) => m.transfer_from_with_ema(file, load_ema),
             Self::V2(m) => m.transfer_from_with_ema(file, load_ema),
+        }
+    }
+
+    /// Transfer learning with optional EMA source selection and optional semantic class-name partial row
+    /// transfer onto classification output tensors (`match_classes`).
+    pub fn transfer_from_with_options(
+        &self,
+        file: &ModelFile,
+        load_ema: bool,
+        match_classes: bool,
+    ) -> Result<(LoadReport, Option<ClassTransferReport>)> {
+        match self {
+            Self::V1(m) => m.transfer_from_with_options(file, load_ema, match_classes),
+            Self::V2(m) => m.transfer_from_with_options(file, load_ema, match_classes),
         }
     }
 }

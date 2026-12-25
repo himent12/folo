@@ -730,7 +730,7 @@ fn lr_schedule_flag_and_train_recipe_set_keys() {
              --set lr_schedule=wsd --set wsd_decay_fraction=0.25 --set wsd_tail=sqrt \
              --set restarts_cycles=3 --set v2_plus=true --set v2_iou_head=true \
              --set v2_spd_stem=false --set v2_fullpad=false --set iou_loss_gain=1.25 \
-             --set transfer_load_ema=true --set transfer_bias_lr_cap=0.01 \
+             --set transfer_load_ema=true --set transfer_match_classes=true --set transfer_bias_lr_cap=0.01 \
              --set ema_bn_recalibrate_batches=32",
     );
     assert_eq!((c.lr_schedule, c.wsd_tail, c.restarts_cycles), (LrScheduleKind::Wsd, WsdTailKind::Sqrt, 3));
@@ -740,8 +740,8 @@ fn lr_schedule_flag_and_train_recipe_set_keys() {
         (Some(true), Some(true), Some(false), Some(false))
     );
     assert_eq!(
-        (c.transfer_load_ema, c.transfer_bias_lr_cap, c.ema_bn_recalibrate_batches),
-        (true, Some(0.01), 32)
+        (c.transfer_load_ema, c.transfer_match_classes, c.transfer_bias_lr_cap, c.ema_bn_recalibrate_batches),
+        (true, true, Some(0.01), 32)
     );
     c.validate().unwrap();
 

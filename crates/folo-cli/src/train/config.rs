@@ -107,6 +107,7 @@ pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfi
             root.entry(key).or_insert(serde_json::Value::Null);
         }
         root.entry("save_every_steps").or_insert_with(|| json!(0u64));
+        root.entry("transfer_match_classes").or_insert_with(|| json!(false));
         if sets_vfm_dir {
             root.entry("distill").or_insert_with(|| {
                 serde_json::to_value(folo_vision::DistillConfig::default()).expect("distill serializes")
@@ -301,5 +302,20 @@ mod tests {
             let err = apply_sets(TrainConfig::for_arch("folo-n"), &[bad.into()]).unwrap_err();
             assert_eq!(err.code, "invalid_config", "{bad}");
         }
+    }
+
+    #[test]
+    fn apply_sets_supports_transfer_match_classes() {
+        let base = TrainConfig::for_arch("folo2-n");
+        assert!(!base.transfer_match_classes);
+        assert!(serde_json::to_value(&base).unwrap().get("transfer_match_classes").is_none());
+
+        let enabled = apply_sets(base, &["transfer_match_classes=true".into()]).unwrap();
+        assert!(enabled.transfer_match_classes);
+        enabled.validate().unwrap();
+
+        let disabled = apply_sets(enabled, &["transfer_match_classes=false".into()]).unwrap();
+        assert!(!disabled.transfer_match_classes);
+        assert!(serde_json::to_value(&disabled).unwrap().get("transfer_match_classes").is_none());
     }
 }
