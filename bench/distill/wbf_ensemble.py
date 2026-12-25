@@ -113,7 +113,7 @@ def validate_weights(weights: Sequence[float] | None, num_models: int) -> list[f
 
 def load_coco_results(path: Path) -> list[dict[str, Any]]:
     """Load a standard COCO results JSON list from disk."""
-    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw = json.loads(path.read_text(encoding="utf-8-sig"))
     if not isinstance(raw, list):
         raise ValueError(f"COCO results file {path} must contain a JSON list")
     return raw

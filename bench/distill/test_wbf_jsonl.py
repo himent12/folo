@@ -464,12 +464,15 @@ class TestWbfJsonl(unittest.TestCase):
             {"class": -1, "x1": 0, "y1": 0, "x2": 10, "y2": 10, "score": 0.9},
             {"class": True, "x1": 0, "y1": 0, "x2": 10, "y2": 10, "score": 0.9},
             {"class": 0.0, "x1": 0, "y1": 0, "x2": 10, "y2": 10, "score": 0.9},
-            {"class": 0, "x1": 10, "y1": 0, "x2": 10, "y2": 10, "score": 0.9},
+            {"class": 0, "x1": 180.0, "y1": 0.0, "x2": 100.0, "y2": 10.0, "score": 0.9},
+            {"class": 0, "x1": 180.0, "y1": 0.0, "x2": 100.0, "y2": 0.0, "score": 0.9},
             {"class": 0, "x1": 20, "y1": 0, "x2": 10, "y2": 10, "score": 0.9},
             {"class": 0, "x1": 0, "y1": 10, "x2": 10, "y2": 5, "score": 0.01},  # below skip_box_thr!
             {"class": 0, "x1": float("nan"), "y1": 0, "x2": 10, "y2": 10, "score": 0.9},
             {"class": 0, "x1": 0, "y1": 0, "x2": float("inf"), "y2": 10, "score": 0.9},
             {"class": 0, "x1": 0, "y1": 0, "x2": 1e200, "y2": 1e200, "score": 0.9},
+            {"class": 0, "x1": 100.0, "y1": 0.0, "x2": 180.0, "y2": 0.0, "score": 1.5},  # zero-area + bad score
+            {"class": -1, "x1": 100.0, "y1": 0.0, "x2": 180.0, "y2": 0.0, "score": 0.5},  # zero-area + bad class
             {"class": 0, "x1": 0, "y1": 0, "x2": 10, "y2": 10, "score": -0.01},
             {"class": 0, "x1": 0, "y1": 0, "x2": 10, "y2": 10, "score": 1.01},
             {"class": 0, "x1": 0, "y1": 0, "x2": 10, "y2": 10, "score": float("nan")},
@@ -484,8 +487,11 @@ class TestWbfJsonl(unittest.TestCase):
 
         bad_records: list[object] = [
             {"event": "unknown", "file": "/a/1.jpg", "image": {"width": 100, "height": 100}, "boxes": []},
+            {"event": ["prediction"], "file": "/a/1.jpg", "image": {"width": 100, "height": 100}, "boxes": []},
+            {"event": {"k": "v"}, "file": "/a/1.jpg", "image": {"width": 100, "height": 100}, "boxes": []},
             {"event": "prediction", "file": "", "image": {"width": 100, "height": 100}, "boxes": []},
             {"event": "prediction", "file": "/a/dir/", "image": {"width": 100, "height": 100}, "boxes": []},
+            {"event": "prediction", "file": "/data/   ", "image": {"width": 100, "height": 100}, "boxes": []},
             {"event": "prediction", "file": "/a/1.jpg", "image": {"width": 0, "height": 100}, "boxes": []},
             {"event": "prediction", "file": "/a/1.jpg", "image": {"width": 100, "height": -5}, "boxes": []},
             {"event": "prediction", "file": "/a/1.jpg", "image": {"width": True, "height": 100}, "boxes": []},
@@ -496,6 +502,90 @@ class TestWbfJsonl(unittest.TestCase):
             with self.subTest(rec=rec):
                 with self.assertRaises(ValueError):
                     wbf.fuse_jsonl_records([[rec]])  # type: ignore[list-item]
+
+        # Unhashable event in JSONL file fails with ValueError (not TypeError) in detect & load
+        bad_ev_file = _write_jsonl(self.root / "bad_ev.jsonl", [{"event": ["prediction"], "file": "/a/1.jpg"}])
+        with self.assertRaises(ValueError):
+            wbf.detect_input_format(bad_ev_file)
+        with self.assertRaises(ValueError):
+            wbf.load_jsonl_predictions(bad_ev_file)
+
+    def test_zero_area_clipped_boxes_bom_and_unicode_digit_stems(self) -> None:
+        # 1) Finite zero-area letterbox-clipped boxes (x1==x2 or y1==y2, above or below skip_box_thr)
+        #    are dropped cleanly while valid boxes fuse normally and image records stay preserved.
+        t0 = [
+            _pred_rec(
+                "/data/000000000010.jpg",
+                [
+                    {"class": 0, "name": "person", "x1": 100.0, "y1": 0.0, "x2": 180.0, "y2": 0.0, "score": 0.85},
+                    {"class": 0, "name": "person", "x1": 10.0, "y1": 20.0, "x2": 110.0, "y2": 120.0, "score": 0.8},
+                ],
+            ),
+            _pred_rec(
+                "/data/000000000011.jpg",
+                [{"class": 0, "name": "person", "x1": 0.0, "y1": 10.0, "x2": 0.0, "y2": 50.0, "score": 0.01}],
+            ),
+        ]
+        t1 = [
+            _pred_rec(
+                "/data/000000000010.jpg",
+                [{"class": 0, "name": "person", "x1": 20.0, "y1": 30.0, "x2": 120.0, "y2": 130.0, "score": 0.6}],
+            ),
+            _pred_rec("/data/000000000011.jpg", []),
+        ]
+        fused, summary = wbf.fuse_jsonl_records([t0, t1], conf_type="avg")
+        self.assertEqual(summary["skipped_zero_area_boxes"], 2)
+        self.assertEqual(summary["skipped_low_score_boxes"], 0)
+        self.assertEqual(summary["images"], 2)
+        self.assertEqual(summary["images_with_boxes"], 1)
+        self.assertEqual(summary["empty_images"], 1)
+        self.assertEqual(summary["fused_boxes"], 1)
+        self.assertEqual(len(fused[0]["boxes"]), 1)
+        self.assertEqual(fused[1]["boxes"], [])
+
+        # Zero-area box on a leaked val2017 image still fails closed under the val guard
+        val_ann = _write_json(
+            self.root / "val_zero.json",
+            {"images": [{"id": 999, "file_name": "000000000999.jpg", "width": 640, "height": 480}], "annotations": []},
+        )
+        leaked_zero = [
+            _pred_rec(
+                "/data/000000000999.jpg",
+                [{"class": 0, "x1": 100.0, "y1": 0.0, "x2": 180.0, "y2": 0.0, "score": 0.5}],
+            )
+        ]
+        with self.assertRaisesRegex(ValueError, "val2017 leakage detected"):
+            wbf.fuse_jsonl_records([leaked_zero], val_annotations=val_ann)
+
+        # 2) Non-ASCII digit stems (e.g. Unicode superscript `².jpg`) never crash int() under val guard
+        uni_rec = [
+            _pred_rec(
+                "/data/\u00b2.jpg",
+                [{"class": 0, "x1": 10.0, "y1": 10.0, "x2": 50.0, "y2": 50.0, "score": 0.9}],
+            )
+        ]
+        uni_fused, uni_sum = wbf.fuse_jsonl_records([uni_rec], val_annotations=val_ann)
+        self.assertEqual(uni_sum["val_overlap_images"], 0)
+        self.assertEqual(len(uni_fused), 1)
+        self.assertEqual(uni_fused[0]["file"], "/data/\u00b2.jpg")
+
+        # 3) UTF-8 BOM + leading whitespace in both JSONL and COCO JSON files
+        bom_jsonl = self.root / "bom.jsonl"
+        bom_jsonl.write_bytes(
+            ("\ufeff   " + json.dumps(_pred_rec("/data/1.jpg", [{"class": 0, "x1": 10, "y1": 10, "x2": 50, "y2": 50, "score": 0.9}])) + "\n").encode("utf-8")
+        )
+        bom_coco = self.root / "bom.json"
+        bom_coco.write_bytes(
+            ('\ufeff   [{"image_id": 1, "category_id": 1, "bbox": [10, 10, 40, 40], "score": 0.9}]\n').encode("utf-8")
+        )
+        self.assertEqual(wbf.detect_input_format(bom_jsonl), "jsonl")
+        self.assertEqual(wbf.detect_input_format(bom_coco), "coco")
+        bom_j_sum = wbf.fuse_files([bom_jsonl], self.root / "bom_out.jsonl")
+        bom_c_sum = wbf.fuse_files([bom_coco], self.root / "bom_out.json")
+        self.assertEqual(bom_j_sum["format"], "jsonl")
+        self.assertEqual(bom_j_sum["fused_boxes"], 1)
+        self.assertEqual(bom_c_sum["format"], "coco")
+        self.assertEqual(bom_c_sum["fused_boxes"], 1)
 
     def test_val2017_leakage_guard_fail_closed_and_exclude_val(self) -> None:
         val_ann = _write_json(

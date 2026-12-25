@@ -54,7 +54,7 @@ def _extract_basename(file_str: Any, label: str) -> str:
     if file_str.endswith(("/", "\\")):
         raise ValueError(f"{label} must point to an image file, not a directory: {file_str!r}")
     parts = _split_path_parts(file_str)
-    if not parts or parts[-1] in (".", ".."):
+    if not parts or not parts[-1].strip() or parts[-1] in (".", ".."):
         raise ValueError(f"{label} has no valid image filename: {file_str!r}")
     return parts[-1]
 
@@ -71,7 +71,7 @@ def _is_forbidden_jsonl_image(
 ) -> bool:
     base_lower = basename.lower()
     stem_lower = PurePosixPath(base_lower).stem
-    num_id = int(stem_lower) if stem_lower.isdigit() else None
+    num_id = int(stem_lower) if (stem_lower.isascii() and stem_lower.isdigit()) else None
     if stem_lower in val_stems or base_lower in val_stems:
         return True
     if num_id is not None and (
@@ -85,11 +85,9 @@ def _is_forbidden_jsonl_image(
 
 def detect_input_format(path: Path) -> str:
     """Inspect a prediction file and classify it as `'coco'` or `'jsonl'`."""
-    with path.open("r", encoding="utf-8") as handle:
-        for line_idx, line in enumerate(handle, start=1):
+    with path.open("r", encoding="utf-8-sig") as handle:
+        for line in handle:
             s = line.strip()
-            if line_idx == 1:
-                s = s.lstrip("\ufeff")
             if not s:
                 continue
             if s.startswith("["):
@@ -103,7 +101,9 @@ def detect_input_format(path: Path) -> str:
                     ) from exc
                 if isinstance(obj, dict):
                     ev = obj.get("event")
-                    if ev == "prediction" or ev in KNOWN_NON_PREDICTION_EVENTS:
+                    if isinstance(ev, str) and (
+                        ev == "prediction" or ev in KNOWN_NON_PREDICTION_EVENTS
+                    ):
                         return "jsonl"
                     if ev is None and "file" in obj and "image" in obj and "boxes" in obj:
                         return "jsonl"
@@ -145,11 +145,9 @@ def resolve_input_format(inputs: Sequence[Path], input_format: str = "auto") -> 
 def load_jsonl_predictions(path: Path) -> list[dict[str, Any]]:
     """Load `folo predict --json` prediction records from a JSONL file."""
     records: list[dict[str, Any]] = []
-    with path.open("r", encoding="utf-8") as handle:
+    with path.open("r", encoding="utf-8-sig") as handle:
         for line_no, line in enumerate(handle, start=1):
             s = line.strip()
-            if line_no == 1:
-                s = s.lstrip("\ufeff")
             if not s:
                 continue
             try:
@@ -161,9 +159,9 @@ def load_jsonl_predictions(path: Path) -> list[dict[str, Any]]:
                     f"JSONL record at {path}:{line_no} must be a JSON object, got {type(obj).__name__}"
                 )
             ev = obj.get("event")
-            if ev in KNOWN_NON_PREDICTION_EVENTS:
+            if isinstance(ev, str) and ev in KNOWN_NON_PREDICTION_EVENTS:
                 continue
-            if ev not in (None, "prediction"):
+            if ev is not None and ev != "prediction":
                 raise ValueError(f"Unsupported JSONL event {ev!r} at {path}:{line_no}")
             records.append(obj)
     return records
@@ -249,9 +247,9 @@ def fuse_jsonl_records(
                     f"Model {model_idx} record[{rec_idx}] must be a dict, got {type(rec).__name__}"
                 )
             ev = rec.get("event")
-            if ev in KNOWN_NON_PREDICTION_EVENTS:
+            if isinstance(ev, str) and ev in KNOWN_NON_PREDICTION_EVENTS:
                 continue
-            if ev not in (None, "prediction"):
+            if ev is not None and ev != "prediction":
                 raise ValueError(f"Model {model_idx} record[{rec_idx}] has unsupported event {ev!r}")
 
             for key in ("file", "image", "boxes"):
@@ -350,9 +348,9 @@ def fuse_jsonl_records(
                 y1 = _to_finite_float(b["y1"], f"{prefix}.y1")
                 x2 = _to_finite_float(b["x2"], f"{prefix}.x2")
                 y2 = _to_finite_float(b["y2"], f"{prefix}.y2")
-                if x2 <= x1 or y2 <= y1:
+                if x2 < x1 or y2 < y1:
                     raise ValueError(
-                        f"Model {model_idx} record[{rec_idx}] box[{box_idx}] must satisfy x2 > x1 and y2 > y1, "
+                        f"Model {model_idx} record[{rec_idx}] box[{box_idx}] must satisfy x2 >= x1 and y2 >= y1, "
                         f"got ({x1}, {y1}, {x2}, {y2})"
                     )
                 bw = x2 - x1
@@ -395,6 +393,7 @@ def fuse_jsonl_records(
     ] = defaultdict(list)
     kept_boxes_per_model: list[int] = []
     skipped_low_score = 0
+    skipped_zero_area = 0
     val_overlap_boxes = 0
 
     for model_idx, model_recs in enumerate(validated_per_model):
@@ -407,6 +406,10 @@ def fuse_jsonl_records(
                 orig_idx += len(parsed_boxes)
                 continue
             for cls_id, x1, y1, x2, y2, score in parsed_boxes:
+                if x2 == x1 or y2 == y1:
+                    skipped_zero_area += 1
+                    orig_idx += 1
+                    continue
                 if score < params.skip_box_thr:
                     skipped_low_score += 1
                     orig_idx += 1
@@ -477,6 +480,7 @@ def fuse_jsonl_records(
         extra={
             "images_with_boxes": images_with_boxes,
             "empty_images": images_out - images_with_boxes,
+            "skipped_zero_area_boxes": skipped_zero_area,
         },
     )
     return fused_records, summary
