@@ -175,7 +175,7 @@ fn detail_mass(detections: impl Iterator<Item = Detection>, size: [u32; 2], stop
 /// CPU `F32` reverses whole rows in place; GPU and other dtypes stay on device.
 pub(crate) fn reflect_tensor_h(x: Tensor) -> Result<Tensor> {
     let width = x.dims()[3];
-    if x.device().is_cpu() && x.dtype() == folo_core::DType::F32 {
+    if x.device().is_cpu() && x.dtype() == folo_core::DType::F32 && x.is_contiguous() {
         x.update_f32(|v| v.chunks_exact_mut(width).for_each(<[_]>::reverse))?;
         return Ok(x);
     }

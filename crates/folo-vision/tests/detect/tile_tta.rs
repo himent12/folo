@@ -588,6 +588,35 @@ fn tta_hflip_predictor_and_val_parity_single_and_pyramid() {
     for ((_, vd), pd) in val_rpyr0.detections.iter().zip(&pr_rpyr) {
         assert_multiset_close(vd, &pd.detections, "refined-pyramid 8-view");
     }
-    let val_rpyr_off = validate_refined_pyramid_detector(&model, ds, &make_val(false, 0), sides).unwrap();
+    let val_rpyr_off =
+        validate_refined_pyramid_detector(&model, ds.clone(), &make_val(false, 0), sides).unwrap();
     assert_ne!(val_rpyr0.detections, val_rpyr_off.detections);
+
+    // 4. Adaptive pyramid and adaptive pair parity under tta_hflip=true (Predictor vs val).
+    let asc_sides = [64, 96, 128, 160];
+    let (val_apyr, val_fourth) = folo_vision::val::validate_adaptive_pyramid_detector(
+        &model,
+        ds.clone(),
+        &make_val(true, 0),
+        asc_sides,
+    )
+    .unwrap();
+    let (pr_apyr, pr_fourth) = pred_on.predict_batch_adaptive_pyramid(&imgs, asc_sides).unwrap();
+    assert_eq!(val_fourth, pr_fourth.iter().filter(|&&used| used).count());
+    for ((_, vd), pd) in val_apyr.detections.iter().zip(&pr_apyr) {
+        assert_multiset_close(vd, &pd.detections, "adaptive-pyramid tta_hflip=true");
+    }
+
+    let (val_apair, val_chosen) =
+        folo_vision::val::validate_adaptive_pair_detector(&model, ds, &make_val(true, 0), asc_sides).unwrap();
+    let (pr_apair, pr_chosen) = pred_on.predict_batch_adaptive_pair(&imgs, asc_sides).unwrap();
+    let pr_counts = [
+        pr_chosen.iter().filter(|&&s| s == asc_sides[1]).count(),
+        pr_chosen.iter().filter(|&&s| s == asc_sides[2]).count(),
+        pr_chosen.iter().filter(|&&s| s == asc_sides[3]).count(),
+    ];
+    assert_eq!(val_chosen, pr_counts);
+    for ((_, vd), pd) in val_apair.detections.iter().zip(&pr_apair) {
+        assert_multiset_close(vd, &pd.detections, "adaptive-pair tta_hflip=true");
+    }
 }

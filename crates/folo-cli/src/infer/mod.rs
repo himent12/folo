@@ -664,7 +664,13 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
     if args.tta_hflip {
         record["tta_hflip"] = json!(true);
         let note = if pyramid.is_some() {
-            "horizontal-flip TTA enabled (8 views: 4 scales × 2 flips)"
+            if args.adaptive_pair {
+                "horizontal-flip TTA enabled (4 views: adaptive 2 scales × 2 flips)"
+            } else if args.adaptive_pyramid {
+                "horizontal-flip TTA enabled (6–8 views: adaptive 3–4 scales × 2 flips)"
+            } else {
+                "horizontal-flip TTA enabled (8 views: 4 scales × 2 flips)"
+            }
         } else if args.paired_imgsz.is_some() {
             "horizontal-flip TTA enabled (4 views: 2 scales × 2 flips)"
         } else {
