@@ -24,6 +24,13 @@ use crate::loss::terms::sum_fixed_order;
 
 const NORM_EPS_SQ: f32 = 1e-12;
 
+fn check_dtype(t: &Tensor) -> Result<()> {
+    match t.dtype() {
+        DType::F32 | DType::F16 => Ok(()),
+        other => Err(Error::DTypeMismatch { op: "vfm_cosine_loss", expected: DType::F32, got: other }),
+    }
+}
+
 fn as_f32(t: &Tensor) -> Result<Tensor> {
     match t.dtype() {
         DType::F32 => Ok(t.clone()),
@@ -36,9 +43,8 @@ fn zero_vfm_loss(pred: &Tensor) -> Result<Tensor> {
     let dev = pred.device();
     let out = Tensor::zeros_with([], DType::F32, dev)?;
     let shape = pred.shape().clone();
-    Tensor::custom_op("vfm_zero", &[pred], out, move |_| {
-        Ok(vec![Some(Tensor::zeros_with(&shape, DType::F32, dev)?)])
-    })
+    let dt = pred.dtype();
+    Tensor::custom_op("vfm_zero", &[pred], out, move |_| Ok(vec![Some(Tensor::zeros_with(&shape, dt, dev)?)]))
 }
 
 /// Masked L2-normalized cosine feature distillation loss on projected P5 features.
@@ -90,12 +96,17 @@ pub fn vfm_cosine_loss(pred: &Tensor, target: &Tensor, mask: &Tensor, gain: f32)
         return Err(invalid(format!("vfm_cosine_loss: shape [{b}, {c}, {h}, {w}] must be non-empty")));
     }
 
-    let pred_f32 = as_f32(pred)?;
+    check_dtype(pred)?;
+    check_dtype(target)?;
+    check_dtype(mask)?;
     if gain == 0.0 {
-        let _ = as_f32(target)?;
-        let _ = as_f32(mask)?;
-        return zero_vfm_loss(&pred_f32);
+        return zero_vfm_loss(pred);
     }
+    if folo_gpu::distill::supports_vfm(dev, [b, c, h, w]) {
+        return folo_gpu::distill::vfm_cosine_loss(pred, target, mask, gain);
+    }
+
+    let pred_f32 = as_f32(pred)?;
 
     let (target_norm, mask_pos, mask_clean, zero_scalar) = {
         let _g = no_grad();

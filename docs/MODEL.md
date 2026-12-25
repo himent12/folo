@@ -1421,6 +1421,9 @@ log P_t = log_softmax(F_t / T_cwd, dim=HW),    P_t = exp(log P_t),    log P_s = 
 KL_l = mean_{b,c} [ Σ_{hw} P_t · (log P_t − log P_s) ] · T_cwd²
 L_cwd = B · cwd_gain · (1/3) · Σ_{l ∈ {P3,P4,P5}} KL_l
 ```
+On GPU devices, `cwd_loss` automatically dispatches to fused WGSL forward/backward kernels (`folo_gpu::distill::cwd_loss`,
+computing in `F32` registers directly over native `F16`/`F32` feature maps with zero `[B, C, H, W]` intermediates saved on
+the autograd tape and zero host readbacks).
 Similarly, when `cross_kd_gain > 0` and primary teacher 0 and student are `FoloV2Model`s with differing `(c_box, c_cls)`,
 `DistillAdapters` attaches training-only `1×1` Conv2d projections `distill_adapter.cross_box.{p3,p4,p5}` (`c_box_s → c_box_t`)
 and `distill_adapter.cross_cls.{p3,p4,p5}` (`c_cls_s → c_cls_t`) before feeding `CrossKdFeatures` into the frozen teacher's
@@ -1447,6 +1450,9 @@ u = pred / sqrt(Σ_c pred² + 1e-12),     v = target / sqrt(Σ_c target² + 1e-1
 cos = Σ_c (u · v),                      L_vfm(s) = B · gain_s · Σ_{b,h,w} ((1 − cos) · mask) / max(Σ mask, 1)
 ```
 When `Σ mask == 0` or `gain_s == 0`, `vfm_cosine_loss` returns a graph-connected zero scalar with exact zero gradients.
+On GPU devices, `vfm_cosine_loss` automatically dispatches to fused WGSL forward/backward kernels
+(`folo_gpu::distill::vfm_cosine_loss`, computing in `F32` registers directly over native `F16`/`F32` tensors with zero
+`[B, C, H, W]` tape intermediates and zero host readbacks).
 Both `vfm_gain` and `vfm_p4_gain` work standalone (without `--teacher`), together (dual-scale P4+P5), or combined with
 detector logits / CWD / CrossKD distillation on both `folo-*` (v1) and `folo2-*` (v2) across CPU, GPU, and AMP.
 
