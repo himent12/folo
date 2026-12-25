@@ -411,6 +411,7 @@ class TestMakePseudoDataset(unittest.TestCase):
                 "--pyramid-sizes",
                 "576,640,832,1152",
                 "--refine-pyramid",
+                "--tta-hflip",
                 "--iou-alpha",
                 "0.0",
                 "--iou-rank-blend",
@@ -419,8 +420,21 @@ class TestMakePseudoDataset(unittest.TestCase):
             ]
         )
         cmd = pl.build_predict_command(args)
-        for token in ("--batch", "16", "--pyramid-sizes", "--refine-pyramid", "--iou-alpha", "0.0", "--iou-rank-blend", "0.25", "--half"):
+        for token in (
+            "--batch",
+            "16",
+            "--pyramid-sizes",
+            "--refine-pyramid",
+            "--tta-hflip",
+            "--iou-alpha",
+            "0.0",
+            "--iou-rank-blend",
+            "0.25",
+            "--half",
+        ):
             self.assertIn(token, cmd)
+        args_no_flip = pl.parse_args(["--model", "m.folo", "--source", "s", "--out-jsonl", "o.jsonl"])
+        self.assertNotIn("--tta-hflip", pl.build_predict_command(args_no_flip))
 
 
 class TestFusionRefitters(unittest.TestCase):

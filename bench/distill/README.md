@@ -17,7 +17,7 @@ Distillation and pseudo-labeling scripts under `bench/distill/`:
 |---|---|---|
 | [`swap.py`](swap.py) | At anchors that are candidates (class-max score > 0.001) in both dumps: the student's scores with the teacher's boxes, halfway boxes, the teacher's scores with the student's boxes; AP of each after the default post-processing (hard NMS 0.7, 300 detections); per-side DFL statistics | stdout, one `AP ...` line per configuration |
 | [`nvs.py`](nvs.py) | Per non-crowd truth, each model's top-scoring same-class detection at IoU >= 0.5 ("primary"): recall, edge error and IoU by object size; AP with the other model's primary boxes or scores swapped in on the truths both find | stdout; `nvs_rows.npy` in the working directory |
-| [`pseudo_label.py`](pseudo_label.py) | Runs batched high-AP `folo predict --json` (`--batch`, `--pyramid-sizes`, `--refine-pyramid`, `--refine-edges`, `--iou-alpha`, `--iou-rank-blend`) over an unlabeled image folder (e.g. COCO `unlabeled2017`) | streaming JSONL predictions + optional merged dataset |
+| [`pseudo_label.py`](pseudo_label.py) | Runs batched high-AP `folo predict --json` (`--batch`, `--pyramid-sizes`, `--refine-pyramid`, `--tta-hflip`, `--refine-edges`, `--iou-alpha`, `--iou-rank-blend`) over an unlabeled image folder (e.g. COCO `unlabeled2017`) | streaming JSONL predictions + optional merged dataset |
 | [`wbf_ensemble.py`](wbf_ensemble.py) | Multi-model Weighted Boxes Fusion (Solovyev et al.) over COCO results JSON files with per-model weights, `--iou-thr`, `--skip-box-thr`, `--conf-type` (`avg`/`max`/`box_and_model_avg`), `--min-models` consensus filter, and optional fail-closed `val2017` leakage guard | atomically written fused COCO results JSON + JSON summary stats on stdout |
 | [`make_pseudo_dataset.py`](make_pseudo_dataset.py) | Converts `folo predict --json` JSONL or COCO results JSON + real `train2017` into a merged YOLO or COCO training split with `--min-conf`, `--per-class-conf`, `--class-topk`, optional `--soft-scores`, and fail-closed zero `val2017` leakage guard | YOLO (`data.yaml`, `images/train`, `labels/train`) or COCO (`annotations/instances_train.json`) + `pseudo_summary.json` |
 
@@ -26,20 +26,20 @@ Distillation and pseudo-labeling scripts under `bench/distill/`:
 To generate high-precision pseudo-labels for COCO `unlabeled2017` from multiple teacher checkpoints (for example `folo2-x`, `folo2-l`, and `folo2-s`) with zero `val2017` leakage:
 
 1. Prepare a COCO-layout folder (e.g. `datasets/coco_unlabeled/`) for `folo val --split test --save-json`: link or mount `datasets/coco/unlabeled2017` at `datasets/coco_unlabeled/test`, and write `datasets/coco_unlabeled/annotations/instances_test.json` combining `images` from `image_info_unlabeled2017.json`, `"annotations": []`, and `categories` from `instances_train2017.json`. (For a single teacher streaming JSONL directly over an image folder, use [`pseudo_label.py`](pseudo_label.py) / `folo predict` instead.)
-2. Run 4-view pyramid TTA per teacher, fuse the COCO results JSON files with [`wbf_ensemble.py`](wbf_ensemble.py), and export the merged training split with [`make_pseudo_dataset.py`](make_pseudo_dataset.py):
+2. Run 8-view pyramid horizontal-flip TTA (`4 scales × 2 flips`, or omit `--tta-hflip` for 4-view pyramid TTA) per teacher, fuse the COCO results JSON files with [`wbf_ensemble.py`](wbf_ensemble.py), and export the merged training split with [`make_pseudo_dataset.py`](make_pseudo_dataset.py):
 
 ```bash
-# 1. Export 4-view pyramid TTA COCO results JSON per teacher on the prepared test split
+# 1. Export 8-view pyramid TTA (4 scales × 2 flips) COCO results JSON per teacher on the prepared test split
 folo val --model folo2-x.folo --data datasets/coco_unlabeled --split test \
-  --pyramid-sizes 576,640,832,1152 --refine-pyramid --conf 0.05 \
+  --pyramid-sizes 576,640,832,1152 --tta-hflip --refine-pyramid --conf 0.05 \
   --save-json runs/pseudo/folo2_x.json
 
 folo val --model folo2-l.folo --data datasets/coco_unlabeled --split test \
-  --pyramid-sizes 576,640,832,1152 --refine-pyramid --conf 0.05 \
+  --pyramid-sizes 576,640,832,1152 --tta-hflip --refine-pyramid --conf 0.05 \
   --save-json runs/pseudo/folo2_l.json
 
 folo val --model folo2-s.folo --data datasets/coco_unlabeled --split test \
-  --pyramid-sizes 576,640,832,1152 --refine-pyramid --conf 0.05 \
+  --pyramid-sizes 576,640,832,1152 --tta-hflip --refine-pyramid --conf 0.05 \
   --save-json runs/pseudo/folo2_s.json
 
 # 2. Fuse teacher predictions with Weighted Boxes Fusion (dropping single-model hallucinations)

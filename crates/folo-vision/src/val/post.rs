@@ -28,6 +28,14 @@ pub(super) struct Decoded {
     pub(super) mode: HeadMode,
     pub(super) truths: Vec<Vec<Truth>>,
     pub(super) meta: Vec<folo_data::ImageMeta>,
+    pub(super) mirrored_width: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum PostMerge<'a> {
+    None,
+    HflipSingle(&'a NmsConfig),
+    Multi { views: ViewSet, nms: &'a NmsConfig, hflip: bool },
 }
 
 pub(super) enum PairsOverflow {
@@ -148,7 +156,7 @@ pub(super) struct Post<'a> {
     index: usize,
     most: &'a AtomicUsize,
     pub(super) from_pairs: usize,
-    pub(super) views: Option<(ViewSet, &'a NmsConfig)>,
+    pub(super) merge: PostMerge<'a>,
     pub(super) waiting: Vec<Predicted>,
     pub(super) selected: Vec<Option<usize>>,
     pub(super) used: [usize; 3],
@@ -164,7 +172,7 @@ impl<'a> Post<'a> {
             index: 0,
             most,
             from_pairs: 0,
-            views: None,
+            merge: PostMerge::None,
             waiting: Vec::new(),
             selected: Vec::new(),
             used: [0; 3],
@@ -172,7 +180,7 @@ impl<'a> Post<'a> {
     }
 
     pub(super) fn add(&mut self, d: Decoded, ds: &dyn Dataset, cfg: &ValConfig) -> Result<()> {
-        let Decoded { images, edge_pixels, aux, nc, mode, truths, meta } = d;
+        let Decoded { images, edge_pixels, aux, nc, mode, truths, meta, mirrored_width } = d;
         let run_images_iou = |imgs: Vec<(Vec<Xyxy>, Vec<f32>)>,
                               aux: &DflAux,
                               iou_vals: Option<(&[f32], usize)>|
@@ -243,30 +251,62 @@ impl<'a> Post<'a> {
                 )?
             }
         };
-        if let Some(([width, height], pixels)) = edge_pixels {
+        if let Some(([width, height], mut pixels)) = edge_pixels {
             let stride = 3 * width * height;
             if pixels.len() != dets.len() * stride || meta.len() != dets.len() {
                 return Err(Error::Dataset("edge pixels and detections disagree on batch size".into()));
             }
-            dets.par_iter_mut()
-                .zip(&meta)
-                .zip(pixels.par_chunks_exact(stride))
-                .for_each(|((ds, m), p)| crate::edges::refine_planar(p, width, m, ds));
-            if let Some(pool) = &self.edge_recycler {
-                pool.recycle_u8(pixels);
+            if mirrored_width.is_some() {
+                pixels.par_chunks_exact_mut(width).for_each(<[_]>::reverse);
+                dets.par_iter_mut().zip(&meta).zip(pixels.par_chunks_exact(stride)).for_each(
+                    |((ds, m), p)| {
+                        let rw = (m.orig_size[0] as f32 * m.ratio[0]).round();
+                        let mirrored_m =
+                            folo_data::ImageMeta { pad: [width as f32 - rw - m.pad[0], m.pad[1]], ..*m };
+                        crate::edges::refine_planar(p, width, &mirrored_m, ds);
+                    },
+                );
+            } else {
+                dets.par_iter_mut()
+                    .zip(&meta)
+                    .zip(pixels.par_chunks_exact(stride))
+                    .for_each(|((ds, m), p)| crate::edges::refine_planar(p, width, m, ds));
+                if let Some(pool) = &self.edge_recycler {
+                    pool.recycle_u8(pixels);
+                }
             }
         }
-        let mut current = Predicted { dets, meta, truths };
-        if let Some((views, nms)) = self.views {
-            self.waiting.push(current);
-            if self.waiting.len() < views.count() {
-                return Ok(());
+        let mut current = Predicted { dets, meta, truths, mirrored_width };
+        match self.merge {
+            PostMerge::None => {}
+            PostMerge::HflipSingle(nms) => {
+                self.waiting.push(current);
+                if self.waiting.len() < 2 {
+                    return Ok(());
+                }
+                let flipped = self.waiting.pop().expect("mirrored pass");
+                let orig = self.waiting.pop().expect("original pass");
+                current = orig.join_hflip_single(flipped, nms)?;
             }
-            let first = self.waiting.remove(0);
-            current = first.join(&mut self.waiting, views, nms, &self.selected)?;
-            self.waiting.clear();
+            PostMerge::Multi { views, nms, hflip: false } => {
+                self.waiting.push(current);
+                if self.waiting.len() < views.count() {
+                    return Ok(());
+                }
+                let first = self.waiting.remove(0);
+                current = first.join(&mut self.waiting, views, nms, &self.selected)?;
+                self.waiting.clear();
+            }
+            PostMerge::Multi { views, nms, hflip: true } => {
+                self.waiting.push(current);
+                if self.waiting.len() < views.count() * 2 {
+                    return Ok(());
+                }
+                let all = std::mem::take(&mut self.waiting);
+                current = Predicted::join_hflip_multi(all, views, nms, &self.selected)?;
+            }
         }
-        let Predicted { dets, meta, truths } = current;
+        let Predicted { dets, meta, truths, .. } = current;
         for (i, dets) in dets.into_iter().enumerate() {
             let meta = &meta[i];
             let clipped = clipped_to_image(&dets, meta);

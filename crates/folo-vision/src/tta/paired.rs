@@ -171,6 +171,97 @@ fn detail_mass(detections: impl Iterator<Item = Detection>, size: [u32; 2], stop
     if confident && mass.is_finite() { mass } else { f64::INFINITY }
 }
 
+/// Flip a `[B, C, H, W]` canvas tensor horizontally along `dim = 3` (width).
+/// CPU `F32` reverses whole rows in place; GPU and other dtypes stay on device.
+pub(crate) fn reflect_tensor_h(x: Tensor) -> Result<Tensor> {
+    let width = x.dims()[3];
+    if x.device().is_cpu() && x.dtype() == folo_core::DType::F32 && x.is_contiguous() {
+        x.update_f32(|v| v.chunks_exact_mut(width).for_each(<[_]>::reverse))?;
+        return Ok(x);
+    }
+    let idx = Tensor::from_vec((0..width as u32).rev().collect::<Vec<_>>(), [width])?;
+    Ok(x.index_select(3, &idx.to_device(x.device())?)?)
+}
+
+/// Invert horizontal reflection on a box in a `canvas_w`-wide coordinate frame.
+#[inline]
+pub(crate) fn reflect_box_h(b: Xyxy, canvas_w: f32) -> Xyxy {
+    Xyxy::new(canvas_w - b.x2, b.y1, canvas_w - b.x1, b.y2)
+}
+
+/// Invert horizontal reflection on every batch image's canvas-space detections using each
+/// image's actual letterbox canvas width (`lb.out[0]`).
+pub(crate) fn reflect_detections_h(dets: &mut [Vec<Detection>], letterboxes: &[folo_data::Letterbox]) {
+    for (ds, lb) in dets.iter_mut().zip(letterboxes) {
+        let w = lb.out[0] as f32;
+        for d in ds {
+            d.bbox = reflect_box_h(d.bbox, w);
+        }
+    }
+}
+
+/// Symmetrically merge original-view and unflipped horizontal-mirror detections in original
+/// pixels using equal-scale reciprocal matching (neutral preference: score-weighted box average,
+/// geometric miss-probability score combination, 0.5x singleton penalty) and final `nms` rules.
+///
+/// Unlike [`ViewPair::merge`] (which caps matching at 128 detections per view), matches every
+/// retained detection so crowded images (e.g. `max_det = 300`) never lose or duplicate objects.
+pub(crate) fn merge_hflip(
+    orig: &[Detection],
+    unflipped: &[Detection],
+    size: [u32; 2],
+    nms: &NmsConfig,
+) -> Vec<Detection> {
+    // Equal resolutions set `separation = 0`, reducing `ViewPair::merge` to an exact neutral vote.
+    let neutral = ViewPair { base: 640, mirrored: 640, pivot: 112. / 640., separation: 0. };
+    if orig.len() <= LIMIT && unflipped.len() <= LIMIT {
+        return neutral.merge(orig, unflipped, size, nms);
+    }
+    let scale = Scale { pivot: neutral.pivot * size[0].max(size[1]) as f32, separation: 0. };
+    let (left, right) = links_all(orig, unflipped);
+    let mut out = Vec::with_capacity(orig.len() + unflipped.len());
+    for (i, d) in orig.iter().enumerate() {
+        if let Some(j) = reciprocal(&left, &right, i) {
+            out.push(scale.combine(d, &unflipped[j]));
+        } else {
+            out.push(scale.single(d, -1.));
+        }
+    }
+    for (i, d) in unflipped.iter().enumerate() {
+        if reciprocal(&right, &left, i).is_none() {
+            out.push(scale.single(d, 1.));
+        }
+    }
+    finish(out, nms)
+}
+
+/// Unbounded reciprocal matching helper matching [`links`] semantics across all retained detections.
+fn links_all(a: &[Detection], b: &[Detection]) -> (Vec<Link>, Vec<Link>) {
+    let (mut left, mut right) = (vec![Link::default(); a.len()], vec![Link::default(); b.len()]);
+    let mut by_class: std::collections::HashMap<u32, Vec<usize>> = std::collections::HashMap::new();
+    let mut roots = Vec::with_capacity(b.len());
+    for (j, d) in b.iter().enumerate() {
+        by_class.entry(d.class).or_default().push(j);
+        roots.push(d.score.sqrt());
+    }
+    for (i, x) in a.iter().enumerate() {
+        let Some(indices) = by_class.get(&x.class) else {
+            continue;
+        };
+        let root = x.score.sqrt();
+        for &j in indices {
+            let iou = box_iou(&x.bbox, &b[j].bbox);
+            if iou >= 0.375 {
+                let square = iou * iou;
+                let k = square * square;
+                left[i].offer(j, k * roots[j]);
+                right[j].offer(i, k * root);
+            }
+        }
+    }
+    (left, right)
+}
+
 impl ViewPair {
     pub(crate) fn new(base: u32, mirrored: u32) -> Result<Self> {
         for side in [base, mirrored] {
@@ -210,25 +301,8 @@ impl ViewPair {
     /// The input is the fresh, private canvas of this view. CPU F32 can
     /// reverse whole rows in place. GPU and other dtypes stay on device.
     pub(crate) fn reflect_input(self, x: Tensor) -> Result<Tensor> {
-        let width = self.mirrored;
-        if x.device().is_cpu() && x.dtype() == folo_core::DType::F32 {
-            x.update_f32(|v| v.chunks_exact_mut(width as usize).for_each(<[_]>::reverse))?;
-            return Ok(x);
-        }
-        let idx = Tensor::from_vec((0..width).rev().collect::<Vec<_>>(), [width as usize])?;
-        Ok(x.index_select(3, &idx.to_device(x.device())?)?)
-    }
-
-    /// Invert the reflection before removing this view's padding.
-    pub(crate) fn reflect_box(self, b: Xyxy) -> Xyxy {
-        let w = self.mirrored as f32;
-        Xyxy::new(w - b.x2, b.y1, w - b.x1, b.y2)
-    }
-
-    pub(crate) fn reflect_detections(self, dets: &mut [Vec<Detection>]) {
-        for d in dets.iter_mut().flatten() {
-            d.bbox = self.reflect_box(d.bbox);
-        }
+        debug_assert_eq!(x.dims()[3], self.mirrored as usize);
+        reflect_tensor_h(x)
     }
 
     /// The two input lists have already undergone per-view NMS and score
@@ -355,7 +429,8 @@ impl Scale {
         let weight = |u: f32, v: f32| {
             let bias = (1.5 * self.preference(0.5 * (u + v))).clamp(-0.9375, 0.9375);
             let w = t * (1. + bias);
-            w / (w + s * (1. - bias))
+            let denom = w + s * (1. - bias);
+            if denom > 0. { w / denom } else { 0.5 }
         };
         let wx = weight(x.width(), y.width());
         let wy = weight(x.height(), y.height());
@@ -461,5 +536,77 @@ mod tests {
         assert_eq!(view.max_det, LIMIT);
         assert_eq!(view.conf_for_class(7), 0.10);
         assert_eq!(nms.conf_for_class(7), 0.35);
+    }
+
+    #[test]
+    fn hflip_reflection_geometry_and_symmetric_merge() {
+        use folo_data::{BBox, Letterbox, LetterboxOptions};
+
+        // Verify canvas reflection + unmap matches folo-data flip_lr (cx -> 1 - cx) and unflip_xyxy_h
+        // across landscape, square, and odd-padded portrait canvases to <= 1e-4 px.
+        for ([w, h], canvas) in [([128u32, 96], 64u32), ([64, 64], 64), ([37, 81], 64), ([53, 96], 96)] {
+            let lb = Letterbox::compute(w, h, canvas, canvas, &LetterboxOptions::default());
+            let gt = BBox::new(1, 0.28, 0.42, 0.24, 0.30);
+            let [x1, y1, x2, y2] = gt.pixel_xyxy(w, h);
+            let orig_box = Xyxy::new(x1, y1, x2, y2);
+
+            // Ground-truth mirror box under folo-data's `flip_lr` convention (`cx' = 1 - cx`).
+            let flipped_gt = BBox::new(1, 1.0 - gt.cx, gt.cy, gt.w, gt.h);
+            let [fx1, fy1, fx2, fy2] = flipped_gt.pixel_xyxy(w, h);
+            let unflipped_img = crate::tta::unflip_xyxy_h(Xyxy::new(fx1, fy1, fx2, fy2), w);
+            for (g, want) in unflipped_img.to_array().into_iter().zip(orig_box.to_array()) {
+                assert!((g - want).abs() <= 1e-4, "{w}x{h} image unflip: got {g} want {want}");
+            }
+
+            // Canvas-space reflection before unmap (including odd left/right padding).
+            let [cx1, cy1, cx2, cy2] = [
+                lb.pad[0] + x1 * lb.ratio[0],
+                lb.pad[1] + y1 * lb.ratio[1],
+                lb.pad[0] + x2 * lb.ratio[0],
+                lb.pad[1] + y2 * lb.ratio[1],
+            ];
+            let mirrored_canvas = reflect_box_h(Xyxy::new(cx1, cy1, cx2, cy2), lb.out[0] as f32);
+            let unreflected_canvas = reflect_box_h(mirrored_canvas, lb.out[0] as f32);
+            let unmapped = lb.unmap_xyxy(unreflected_canvas.to_array());
+            for (g, want) in unmapped.into_iter().zip(orig_box.to_array()) {
+                assert!((g - want).abs() <= 1e-4, "{w}x{h} canvas unflip: got {g} want {want}");
+            }
+        }
+
+        // Neutral merge is symmetric in (a, b), halves unmatched singletons, and handles zero scores safely.
+        let a = [d(10., 0.80, 0), d(40., 0.60, 1)];
+        let b = [d(11., 0.70, 0), d(80., 0.50, 2)];
+        let nms = NmsConfig { conf: 0.0, conf_inclusive: true, ..NmsConfig::default() };
+        let ab = merge_hflip(&a, &b, [120, 40], &nms);
+        let ba = merge_hflip(&b, &a, [120, 40], &nms);
+        assert_eq!(ab.len(), 3);
+        assert_eq!(ba.len(), 3);
+        for (x, y) in ab.iter().zip(&ba) {
+            assert_eq!(x.class, y.class);
+            assert!((x.score - y.score).abs() <= 1e-6);
+            for (u, v) in x.bbox.to_array().into_iter().zip(y.bbox.to_array()) {
+                assert!((u - v).abs() <= 1e-5);
+            }
+        }
+        assert!((ab[1].score - 0.30).abs() <= 1e-6);
+        assert!((ab[2].score - 0.25).abs() <= 1e-6);
+
+        let z = [d(10., 0.0, 0)];
+        let merged_zero = merge_hflip(&z, &z, [64, 64], &nms);
+        assert_eq!(merged_zero.len(), 2);
+        assert!(merged_zero.iter().all(|det| det.bbox.to_array().iter().all(|v| v.is_finite())));
+
+        // Crowded images (> 128 detections per view, e.g. max_det = 300) match every object
+        // without halving scores or emitting duplicates past index 127.
+        let crowded: Vec<Detection> = (0..150)
+            .map(|i| {
+                let x = (i as f32) * 30.0;
+                Detection { bbox: Xyxy::new(x, 0.0, x + 10.0, 10.0), score: 0.80, class: (i % 5) as u32 }
+            })
+            .collect();
+        let crowded_nms = NmsConfig { conf: 0.50, max_det: 300, ..NmsConfig::default() };
+        let merged_crowded = merge_hflip(&crowded, &crowded, [5000, 100], &crowded_nms);
+        assert_eq!(merged_crowded.len(), 150, "all 150 crowded matches must survive without halving");
+        assert!(merged_crowded.iter().all(|det| (det.score - 0.80).abs() <= 1e-6));
     }
 }

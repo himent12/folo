@@ -2,7 +2,8 @@
 
 Designed for large unlabeled corpora such as COCO `unlabeled2017` (123,403 JPEGs):
 - Drives `folo predict --json --batch <N>` with full support for `--pyramid-sizes`, `--refine-pyramid`,
-  `--refine-edges`, `--fusion sebf`, `--score dfl-rank`, `--iou 0.78`, `--iou-alpha 0.0`, and `--iou-rank-blend`.
+  `--tta-hflip`, `--refine-edges`, `--fusion sebf`, `--score dfl-rank`, `--iou 0.78`, `--iou-alpha 0.0`,
+  and `--iou-rank-blend`.
 - Streams JSONL directly to disk with constant memory and periodic progress reporting.
 - Optionally converts the resulting JSONL + real `train2017` into a clean YOLO or COCO dataset via
   `make_pseudo_dataset.py` with zero `val2017` leakage enforcement.
@@ -56,6 +57,8 @@ def build_predict_command(args: argparse.Namespace) -> list[str]:
         cmd.extend(["--imgsz", str(args.imgsz)])
     if args.refine_edges and not args.pyramid_sizes:
         cmd.append("--refine-edges")
+    if args.tta_hflip:
+        cmd.append("--tta-hflip")
     if args.half:
         cmd.append("--half")
     if args.tensor_cores:
@@ -133,6 +136,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="optional 4-view pyramid sizes, e.g. 576,640,832,1152",
     )
     p.add_argument("--refine-pyramid", action="store_true", help="enable --refine-pyramid with --pyramid-sizes")
+    p.add_argument(
+        "--tta-hflip",
+        action="store_true",
+        help="enable --tta-hflip (2-view single-scale or 8-view 4×2 pyramid TTA)",
+    )
     p.add_argument("--refine-edges", action="store_true", help="enable single-pass --refine-edges")
     p.add_argument(
         "--predict-conf",
