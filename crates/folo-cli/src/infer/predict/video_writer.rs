@@ -190,7 +190,7 @@ impl VideoWriter {
             self.fps = fps;
             return Ok(());
         }
-        let tol = 1e-3 * self.fps.max(1.0);
+        let tol = 5e-4 * self.fps;
         if (fps - self.fps).abs() > tol {
             return Err(rt_err(
                 "stream_error",

@@ -123,14 +123,6 @@ impl CancelSlot {
         g.cancelled
     }
 
-    #[cfg(all(test, unix))]
-    fn wait_child_spawned(&self, timeout: Duration) -> bool {
-        let g = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
-        let (g, _) =
-            self.inner.1.wait_timeout_while(g, timeout, |s| !s.had_child).unwrap_or_else(|e| e.into_inner());
-        g.had_child
-    }
-
     /// Marks the slot cancelled and forcefully terminates any active subprocess tree while still unreaped.
     pub(in super::super) fn cancel(&self) {
         let mut g = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -453,7 +445,15 @@ mod tests {
 
     use super::*;
 
-    fn pid_alive(pid: u32) -> bool {
+    fn pid_is_running(pid: u32) -> bool {
+        // On Linux containers without a zombie-reaping PID 1, `kill -0` succeeds on a zombie reparented
+        // after its wrapper exited; treat `/proc/<pid>/stat` state `'Z'` (or `'X'`) as terminated.
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            && let Some(after_comm) = stat.rsplit_once(')').map(|(_, r)| r)
+            && matches!(after_comm.split_whitespace().next(), Some("Z" | "X"))
+        {
+            return false;
+        }
         Command::new("kill")
             .args(["-0", &pid.to_string()])
             .stdin(Stdio::null())
@@ -463,43 +463,52 @@ mod tests {
             .is_ok_and(|s| s.success())
     }
 
+    fn assert_pid_terminated(pid: u32, label: &str) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while pid_is_running(pid) {
+            assert!(Instant::now() < deadline, "background helper {pid} survived {label}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     #[test]
     fn exited_wrapper_with_lingering_pipe_helper_respects_timeout_and_cancel() {
         let dir = TestDir::new("predict-proc-wrapper-helper");
         let pid1_file = dir.join("helper1.pid");
+        let script = r#"sleep 30 & p=$!; printf '%s\n' "$p" > "$1.tmp" && mv "$1.tmp" "$1"; exit 0"#;
         // Wrapper spawns a 30s background helper inheriting stdout/stderr and exits immediately.
         let mut cmd = Command::new("sh");
-        cmd.args(["-c", &format!("sleep 30 & echo $! > '{}'; exit 0", pid1_file.display())]);
+        cmd.args(["-c", script, "sh"]).arg(&pid1_file);
         let t0 = Instant::now();
-        let err = run_command_with_cancel(cmd, Some(CancelSlot::default()), Duration::from_millis(200))
+        let err = run_command_with_cancel(cmd, Some(CancelSlot::default()), Duration::from_millis(250))
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::TimedOut);
         assert!(t0.elapsed() < Duration::from_secs(5), "hung waiting on wrapper helper: {:?}", t0.elapsed());
-        if let Ok(txt) = std::fs::read_to_string(&pid1_file)
-            && let Ok(helper_pid) = txt.trim().parse::<u32>()
-        {
-            assert!(!pid_alive(helper_pid), "background helper {helper_pid} survived timeout");
-        }
+        let helper1_pid: u32 = std::fs::read_to_string(&pid1_file).unwrap().trim().parse().unwrap();
+        assert_pid_terminated(helper1_pid, "timeout");
 
-        // Same exited wrapper cancelled via `CancelSlot::cancel()` unblocks immediately and kills the group.
+        // Same exited wrapper cancelled via `CancelSlot::cancel()` after the helper PID file is published
+        // unblocks immediately and kills the lingering helper's process group.
         let pid2_file = dir.join("helper2.pid");
         let slot = CancelSlot::default();
         let killer = slot.clone();
+        let wait_path = pid2_file.clone();
         let cancel_thread = std::thread::spawn(move || {
-            assert!(killer.wait_child_spawned(Duration::from_secs(5)));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !wait_path.is_file() {
+                assert!(Instant::now() < deadline, "wrapper never published helper2.pid");
+                std::thread::sleep(Duration::from_millis(5));
+            }
             killer.cancel();
         });
         let mut cmd2 = Command::new("sh");
-        cmd2.args(["-c", &format!("sleep 30 & echo $! > '{}'; exit 0", pid2_file.display())]);
+        cmd2.args(["-c", script, "sh"]).arg(&pid2_file);
         let t1 = Instant::now();
         let err2 = run_command_with_cancel(cmd2, Some(slot), Duration::from_secs(10)).unwrap_err();
         cancel_thread.join().unwrap();
         assert_eq!(err2.kind(), ErrorKind::Interrupted);
         assert!(t1.elapsed() < Duration::from_secs(5), "cancel hung on wrapper helper: {:?}", t1.elapsed());
-        if let Ok(txt) = std::fs::read_to_string(&pid2_file)
-            && let Ok(helper_pid) = txt.trim().parse::<u32>()
-        {
-            assert!(!pid_alive(helper_pid), "background helper {helper_pid} survived cancel");
-        }
+        let helper2_pid: u32 = std::fs::read_to_string(&pid2_file).unwrap().trim().parse().unwrap();
+        assert_pid_terminated(helper2_pid, "cancel");
     }
 }
