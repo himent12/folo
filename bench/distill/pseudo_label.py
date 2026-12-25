@@ -2,8 +2,8 @@
 
 Designed for large unlabeled corpora such as COCO `unlabeled2017` (123,403 JPEGs):
 - Drives `folo predict --json --batch <N>` with full support for `--pyramid-sizes`, `--refine-pyramid`,
-  `--tta-hflip`, `--refine-edges`, `--fusion sebf`, `--score dfl-rank`, `--iou 0.78`, `--iou-alpha 0.0`,
-  and `--iou-rank-blend`.
+  `--tta-hflip`, `--refine-edges`, `--edge-max-area-frac`, `--fusion sebf`, `--score dfl-rank`, `--rank-table`,
+  `--iou 0.78`, `--iou-alpha 0.0`, and `--iou-rank-blend`.
 - Streams JSONL directly to disk with constant memory and periodic progress reporting.
 - Optionally converts the resulting JSONL + real `train2017` into a clean YOLO or COCO dataset via
   `make_pseudo_dataset.py` with zero `val2017` leakage enforcement.
@@ -13,16 +13,53 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
 import subprocess
 import sys
 import time
 
-from make_pseudo_dataset import build_dataset
+try:
+    from make_pseudo_dataset import build_dataset
+except ImportError:  # pragma: no cover - package import fallback
+    from bench.distill.make_pseudo_dataset import build_dataset
+
+
+def _non_empty_path(raw: str) -> Path:
+    if not raw or not raw.strip():
+        raise argparse.ArgumentTypeError("path must not be empty")
+    return Path(raw)
 
 
 def build_predict_command(args: argparse.Namespace) -> list[str]:
     """Build the exact `folo predict` command line for batched high-AP pseudo-labeling."""
+    rank_table = getattr(args, "rank_table", None)
+    if rank_table is not None:
+        if not str(rank_table).strip():
+            raise ValueError("--rank-table path must not be empty")
+        if args.score != "dfl-rank":
+            raise ValueError(
+                f"--rank-table requires --score dfl-rank, got --score {args.score!r}"
+            )
+
+    edge_max_area_frac = getattr(args, "edge_max_area_frac", None)
+    if edge_max_area_frac is not None:
+        if (
+            isinstance(edge_max_area_frac, bool)
+            or not isinstance(edge_max_area_frac, (int, float))
+            or not math.isfinite(edge_max_area_frac)
+            or not (0.0 < float(edge_max_area_frac) <= 1.0)
+        ):
+            raise ValueError(
+                f"--edge-max-area-frac must be finite in (0, 1], got {edge_max_area_frac!r}"
+            )
+        if not args.refine_edges:
+            raise ValueError("--edge-max-area-frac requires --refine-edges")
+        if args.pyramid_sizes:
+            raise ValueError(
+                "--edge-max-area-frac conflicts with --pyramid-sizes (requires single-scale --refine-edges)"
+            )
+
     cmd = [
         args.folo,
         "predict",
@@ -49,6 +86,8 @@ def build_predict_command(args: argparse.Namespace) -> list[str]:
     ]
     if args.iou_rank_blend > 0.0:
         cmd.extend(["--iou-rank-blend", str(args.iou_rank_blend)])
+    if rank_table is not None:
+        cmd.extend(["--rank-table", str(rank_table)])
     if args.pyramid_sizes:
         cmd.extend(["--pyramid-sizes", args.pyramid_sizes])
         if args.refine_pyramid:
@@ -57,6 +96,8 @@ def build_predict_command(args: argparse.Namespace) -> list[str]:
         cmd.extend(["--imgsz", str(args.imgsz)])
     if args.refine_edges and not args.pyramid_sizes:
         cmd.append("--refine-edges")
+        if edge_max_area_frac is not None:
+            cmd.extend(["--edge-max-area-frac", str(edge_max_area_frac)])
     if args.tta_hflip:
         cmd.append("--tta-hflip")
     if args.half:
@@ -143,6 +184,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument("--refine-edges", action="store_true", help="enable single-pass --refine-edges")
     p.add_argument(
+        "--edge-max-area-frac",
+        type=float,
+        default=None,
+        help="with single-scale --refine-edges: skip RGB edge refinement for boxes above this image area fraction in (0, 1]",
+    )
+    p.add_argument(
         "--predict-conf",
         type=float,
         default=0.20,
@@ -163,6 +210,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=float,
         default=0.0,
         help="optional post-rank IoU logit calibration blend weight in [0, 1]",
+    )
+    p.add_argument(
+        "--rank-table",
+        type=_non_empty_path,
+        default=None,
+        help="optional runtime JSON DFL-Rank readout table (requires --score dfl-rank)",
     )
     p.add_argument("--device", default="auto", help="device: auto, cpu, gpu, or gpu:<n>")
     p.add_argument("--half", action="store_true", help="run teacher inference in f16")
@@ -231,4 +284,8 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        sys.exit(2)
