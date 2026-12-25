@@ -329,7 +329,7 @@ medians improved.
 | `latent_space` | `false` (default) | `true` (`OmniModelConfig::with_latent(c_z, ds)`) |
 | `SpatialCodec` | `PixelIdentityCodec` (`[-1, 1]` RGB) | owned `folo_world::WorldVae` (e.g. `d4` or `d8`) |
 | operating channels `C_z` | `3` | `WorldVae::config().latent_channels` (e.g. `4` or `8`) |
-| resolution constraints | `W, H >= 32`, divisible by `32` | `W, H` divisible by `ds`; `W/ds, H/ds >= 32` and divisible by `32` (e.g. `256×256` with `d8` → `32×32` latent); `pixel_perception = true` (`d4` only) also requires `W, H` divisible by `32` (with `W/4, H/4 >= 32` and divisible by `32`) |
+| resolution constraints | `W, H >= 32`, divisible by `32` | `W, H` divisible by `ds`; `W/ds, H/ds >= 32` and divisible by `32` (e.g. `256×256` with `d8` → `32×32` latent); with `pixel_perception = true` (`d4` only), this relaxes to `W, H >= 32` and divisible by `32` (latent `W/4, H/4 >= 8` and divisible by `8`) |
 | detection strides (pixels) | `[8, 16, 32]` (`[4, 8, 16, 32]` with `p2_head`) | `[8 * ds, 16 * ds, 32 * ds]` (`[4 * ds, 8 * ds, 16 * ds, 32 * ds]` with `p2_head`); native `[8, 16, 32]` (`[4, 8, 16, 32]` with `p2_head`) when `pixel_perception = true` (`d4`) |
 | single-frame `detect_image` | `FoloOmniModel::detect_image` (cached via `vision_plans`) | `LatentOmniModel::detect_image` (encodes via `WorldVae` then runs `forward_vision`) |
 | high-res tiled `detect_image_tiled` | `OmniModel::detect_image_tiled` / `folo_omni::detect_image_tiled` (SAHI overlapping tiles + optional full frame) | `OmniModel::detect_image_tiled` / `folo_omni::detect_image_tiled` (batches `WorldVae::encode` + `forward_vision`) |
@@ -2449,8 +2449,8 @@ current limits:
   1. **Multi-timescale recurrent memory:** `SpatialMemoryCell` supports Chrono-initialized multi-timescale lanes via
      `memory_horizon_steps` (`4..=10_000`, log-uniform fast/slow forgetting timescales with strict `F32` state carry)
      plus opt-in object-grounded `MemoryWriteGate` (`memory_object_gating = true`).
-  2. **Explicit object-slot persistence:** `PersistentSlotBank` / `PersistentObjectSlot` (`TemporalPersistenceConfig`)
-     maintains per-object appearance and motion state across multi-second occlusions.
+  2. **Explicit object-slot persistence:** `PersistentObjectSlot` / `TemporalPersistenceConfig` (backed by internal
+     `PersistentSlotBank`) maintains per-object appearance and motion state across multi-second occlusions.
   3. **Built-in tracking:** `OmniTracker` (`OmniTrackConfig`) assigns persistent track IDs and is wired directly into
      both `TemporalDetectEngine` and `OmniReflexRunner`.
 - **Current limit:** Truncated BPTT (`bptt_steps`) still bounds recurrent gradient history during training, so
@@ -2512,8 +2512,9 @@ current limits:
 - **Native non-square support:** Both `FoloOmniModel` and `LatentOmniModel` support arbitrary rectangular aspect
   ratios (`image_size = [width, height]`, e.g. widescreen 16:9 `512×288`, 5:3 `640×384` / `1280×768`, 4:3 `128×96`, or
   portrait `96×160`; note `folo omni train --size` currently caps at `1024` unless driven through the Rust API or a
-  dataset manifest), provided operating dimensions `[W / ds, H / ds]` are `>= 32`, divisible by `32`, and fit within
-  `max_grid_hw >= max(op_W, op_H) / 8` (with `pixel_perception = true` on `d4` also requiring `W, H` divisible by `32`).
+  dataset manifest), provided standard operating dimensions `[W / ds, H / ds]` are `>= 32` and divisible by `32`
+  (or, with `pixel_perception = true` on `d4`, `W, H >= 32` and divisible by `32`, giving latent `[W / 4, H / 4] >= 8`
+  and divisible by `8`) and fit within `max_grid_hw >= if attn_window > 0 { attn_window } else { max(op_W, op_H) / 8 }`.
   Anchor grids, 2-D RoPE frequencies, box decoding, object weight maps, corruption masks, and GPU `ForwardPlans` keys
   all track `[H, W]` independently without squaring or transposing.
 - **Pixel-space vs VAE-latent compute & VRAM tradeoffs:** Convolutions scale as `O(H · W)`, while global `H/8 × W/8`

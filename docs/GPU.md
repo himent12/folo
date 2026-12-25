@@ -826,7 +826,7 @@ three process medians in microseconds per projection. Ratios divide those median
 
 The end-to-end comparison used a trained FOLO-n COCO v6 detector, Vulkan, one JPEG at a time.
 The checkpoint SHA-256 was `3c2808a427c3ea038470f4a38917307796684fa3f92f40e485c4dc7ef8651a82`.
-Run `folo predict --model folo-n.folo --device gpu:0 --precision f32 --imgsz 640 --json`
+Run `folo predict --model folo-n-coco-v6.folo --device gpu:0 --precision f32 --imgsz 640 --json`
 with the first 96 COCO val2017 JPGs in filename order. Repeat with `f16`. Rank adds
 `--score dfl-rank --fusion sebf --iou 0.78 --max-det 1000`. Paired adds `--paired-imgsz 960` to Rank.
 Keep the default confidence of 0.25. Total time includes decoding, preprocessing, inference and

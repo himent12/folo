@@ -731,13 +731,14 @@ for timings and numerical drift on trained models.
   step).
 
 ### Elementwise, normalisation, softmax, reductions, transpose and casts
-- **AVX-512F, AVX2 & Wasm SIMD128 elementwise (`cpu/elementwise/{avx512_ops.rs, simd.rs, simd_log_tanh.rs, wasm_simd.rs, wasm_ops.rs}`):**
-  standalone `Exp`, `Sigmoid`, `Silu`, `Gelu` (tanh approximation with `|x| >= 10` saturation guard), `Log`, `Tanh`,
-  `Softplus`, arithmetic/math unary ops, binary ops, comparisons, `where_cond`, and their backward kernels use 16-wide
-  pure-`avx512f` kernels (`avx512_ops.rs`, runtime-dispatched when `avx512f` is detected and `FOLO_NO_AVX512` is unset),
-  8-lane non-FMA division-free AVX2 kernels on `x86_64`, and 4-lane non-FMA Wasm SIMD128 kernels (`wasm_simd.rs`,
-  `wasm_ops.rs`) on `wasm32 +simd128` (except `log_bwd`, which runs exact IEEE-754 `g / x`), paired with bit-exact scalar
-  twins for all non-NaN inputs (and preserving NaN payloads on single-operand ops). `ln_scalar` / AVX2 `ln8`
+- **AVX-512F, AVX2 & Wasm SIMD128 elementwise (`cpu/elementwise/{avx512_ops.rs, simd.rs, simd_log_tanh.rs, inplace_simd.rs, wasm_simd.rs, wasm_ops.rs}`):**
+  16-wide pure-`avx512f` kernels (runtime-dispatched when `avx512f` is detected and `FOLO_NO_AVX512` is unset) cover
+  forward standalone `Exp`, `Sigmoid`, `Silu`, `Gelu` (tanh approximation with `|x| >= 10` saturation guard), `Log`,
+  `Tanh`, `Softplus`, arithmetic/math unary ops, transcendental backward kernels (except `log_bwd`, which runs exact
+  IEEE-754 `g / x`), binary arithmetic/min/max/comparisons (except `Pow` and `Atan2`), and in-place ops. `where_cond`,
+  arithmetic/math `unary_backward`, and non-AVX-512F CPUs dispatch to 8-lane non-FMA division-free AVX2 kernels on
+  `x86_64` or 4-lane non-FMA Wasm SIMD128 kernels (`wasm_simd.rs`, `wasm_ops.rs`) on `wasm32 +simd128`, paired with
+  bit-exact scalar twins for all non-NaN inputs (and preserving NaN payloads on single-operand ops). `ln_scalar` / AVX2 `ln8`
   (`simd_log_tanh.rs`) and Wasm SIMD128 `ln4` (`wasm_simd.rs`) evaluate the degree-10 `ln(1 + f)` polynomial
   (`LN_C2..LN_C10`) with a depth-reduced Estrin tree (`f4 = f2 * f2`, parallel degree-1 pairs `q0..q3`, then `r0`, `t3`,
   `r1`) instead of a serial Horner chain, reducing multiply-add dependency depth while preserving exact
