@@ -1188,9 +1188,10 @@ This is the contract for folo-gpu and any other device.
   materialising `[B, H, N_q, N_kv]`. `batch_norm_act` and `optimizer_step` write
   into `&mut Storage` arguments (running statistics, parameters, optimizer state) that folo-core has write-locked,
   checked to be contiguous and distinct. The trait has further optional hooks with the same `NotSupported` default
-  (`conv2d_act_at`, `conv2d_act_at_tiles`, `conv2d_act_sites`, the multi-tensor `optimizer_step_many` /
+  (`conv2d_act_at`, `conv2d_act_sites`, the multi-tensor `optimizer_step_many` /
   `unscale_check_many` / `norm_partials_many` / `scale_many` / `muon_step_many` updates, `unscale_check`,
-  `detect_class_sites`, `detect_decode_sites`, `rand_uniform_philox`, `rand_normal_philox`); each one's doc comment in
+  `detect_class_sites`, `detect_decode_sites`, `rand_uniform_philox`, `rand_normal_philox`), plus composing defaults
+  such as `conv2d_act_at_tiles` (delegates to `conv2d_act_at`); each one's doc comment in
   `backend/mod.rs` names the `Tensor` method that reaches it.
 - **Synchronisation.** `synchronize` (default no-op) waits for queued device work and reports asynchronous errors;
   `folo_core::backend::synchronize(device)` calls it. Backends may queue work lazily: only `download` (`to_vec`,
