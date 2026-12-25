@@ -21,18 +21,12 @@ use folo_vision::{Detector, Predictor};
 use crate::{borrow_json, cstr, path_cstr, take_json};
 
 fn checkpoints_dir() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("FOLO_REAL_CHECKPOINTS_DIR") {
-        let dir = PathBuf::from(p);
-        if dir.join("folo-n.folo").exists() && dir.join("coco_139_rgb.png").exists() {
-            return Some(dir);
-        }
-    }
-    let default_win = PathBuf::from(r"D:\folo-build\folo-wave-70b1c3db-checkpoints");
-    if default_win.join("folo-n.folo").exists()
-        && default_win.join("folo-s.folo").exists()
-        && default_win.join("coco_139_rgb.png").exists()
+    let dir = PathBuf::from(std::env::var("FOLO_REAL_CHECKPOINTS_DIR").ok()?);
+    if dir.join("folo-n.folo").exists()
+        && dir.join("folo-s.folo").exists()
+        && dir.join("coco_139_rgb.png").exists()
     {
-        return Some(default_win);
+        return Some(dir);
     }
     None
 }
@@ -154,7 +148,9 @@ fn verify_model_on_cpu_and_gpu(weights: &Path, img_path: &Path, expected_family:
             unsafe { folo_detector_predict_file(det, img_c.as_ptr(), bal.as_ptr(), &mut cpred) },
             FoloStatus::Ok.code()
         );
-        let cp_first = unsafe { &*(*cpred).detections };
+        let cp_res = unsafe { &*cpred };
+        assert!(cp_res.num_detections > 0, "expected CPU COCO detections");
+        let cp_first = unsafe { &*cp_res.detections };
         assert_eq!(first_box.class_id, cp_first.class_id);
         assert!((first_box.score - cp_first.score).abs() < 1e-2);
         assert!((first_box.x1 - cp_first.x1).abs() < 2.0);
@@ -193,24 +189,27 @@ fn published_models_v2_folo_n_and_folo_s_parity_and_coco_fit_export() {
     verify_model_on_cpu_and_gpu(&folo_n, &img, "folo");
     verify_model_on_cpu_and_gpu(&folo_s, &img, "folo2");
 
-    // Verify exporting SHA-256-recognized published folo-n.folo to folo-f16 preserves folo.coco_fit!
+    // Verify exporting SHA-256-recognized published folo-n.folo and folo-s.folo to folo-f16 preserves folo.coco_fit!
     let tmp = TestDir::new("ffi-real-export");
-    let out_f16 = tmp.join("folo-n-f16.folo");
-    let mut sum_ptr: *mut c_char = ptr::null_mut();
-    assert_eq!(
-        unsafe {
-            folo_export(
-                path_cstr(&folo_n).as_ptr(),
-                cstr("folo-f16").as_ptr(),
-                path_cstr(&out_f16).as_ptr(),
-                ptr::null(),
-                &mut sum_ptr,
-            )
-        },
-        FoloStatus::Ok.code()
-    );
-    let summary = take_json(sum_ptr);
-    assert_eq!(summary["coco_fit"], true);
-    let reopened = ModelFile::open(&out_f16).unwrap();
-    assert_eq!(metadata_coco_fit(reopened.metadata()), Some(true));
+    for (name, src) in [("folo-n-f16.folo", &folo_n), ("folo-s-f16.folo", &folo_s)] {
+        let out_f16 = tmp.join(name);
+        let mut sum_ptr: *mut c_char = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                folo_export(
+                    path_cstr(src).as_ptr(),
+                    cstr("folo-f16").as_ptr(),
+                    path_cstr(&out_f16).as_ptr(),
+                    ptr::null(),
+                    &mut sum_ptr,
+                )
+            },
+            FoloStatus::Ok.code(),
+            "export {name}"
+        );
+        let summary = take_json(sum_ptr);
+        assert_eq!(summary["coco_fit"], true);
+        let reopened = ModelFile::open(&out_f16).unwrap();
+        assert_eq!(metadata_coco_fit(reopened.metadata()), Some(true));
+    }
 }

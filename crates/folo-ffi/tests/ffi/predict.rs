@@ -15,7 +15,10 @@ use folo_test_support::TestDir;
 use folo_vision::preset::{InferencePreset, InferenceTask, PresetOverrides, resolve_inference};
 use folo_vision::{Detector, Predictor};
 
-use crate::{borrow_json, cstr, path_cstr, save_tiny_v1, save_tiny_v2, synthetic_rgb_image, take_json};
+use crate::{
+    borrow_json, cstr, path_cstr, save_tiny_v1, save_tiny_v2, save_tiny_v2_o2o_iou, synthetic_rgb_image,
+    take_json,
+};
 
 fn assert_pred_matches_rust(ffi_pred: *const FoloPrediction, rust_pred: &folo_vision::Prediction) {
     let p = unsafe { &*ffi_pred };
@@ -105,10 +108,7 @@ fn v1_and_v2_exact_parity_across_file_rgb_rgba_strided_and_batches() {
                 "{tag} {preset_name} predict_file"
             );
             assert_pred_matches_rust(pred_file, &ref_pred);
-            unsafe {
-                folo_prediction_free(pred_file);
-                folo_prediction_free(pred_file); // double-free safe
-            }
+            unsafe { folo_prediction_free(pred_file) };
 
             // 2. predict_rgb
             let mut pred_rgb: *mut FoloPrediction = ptr::null_mut();
@@ -209,10 +209,7 @@ fn v1_and_v2_exact_parity_across_file_rgb_rgba_strided_and_batches() {
         assert_pred_matches_rust(&items[0], &ref_sq);
         assert_pred_matches_rust(&items[1], &ref_sq);
         assert_eq!(borrow_json(bf.json)["count"], 2);
-        unsafe {
-            folo_batch_prediction_free(batch_f);
-            folo_batch_prediction_free(batch_f); // double-free safe
-        }
+        unsafe { folo_batch_prediction_free(batch_f) };
 
         let views = [
             FoloImageView {
@@ -431,8 +428,187 @@ fn int8_quantized_checkpoint_loads_and_matches_rust_open_int8() {
     );
     assert_pred_matches_rust(pred, &ref_pred);
 
+    // Exporting an int8-calibrated checkpoint to folo-f16 strips stale folo.quant metadata.
+    let f16_dst = dir.join("quant-n-f16.folo");
+    assert_eq!(
+        unsafe {
+            folo_ffi::folo_export(
+                path_cstr(&qpath).as_ptr(),
+                cstr("folo-f16").as_ptr(),
+                path_cstr(&f16_dst).as_ptr(),
+                ptr::null(),
+                ptr::null_mut(),
+            )
+        },
+        FoloStatus::Ok.code()
+    );
+    let f16_file = folo_nn::io::ModelFile::open(&f16_dst).unwrap();
+    assert!(
+        !f16_file.metadata().extra.contains_key(folo_vision::model::quant::META_KEY),
+        "folo-f16 export must strip folo.quant calibration metadata"
+    );
+
     unsafe {
         folo_prediction_free(pred);
+        folo_detector_free(det);
+    }
+}
+
+#[test]
+fn o2o_head_override_does_not_leak_and_advanced_v2_options_and_mixed_batches_match() {
+    let dir = TestDir::new("ffi-o2o-and-advanced");
+    let weights = dir.join("v2-o2o-iou.folo");
+    save_tiny_v2_o2o_iou(&weights, vec!["alpha".into(), "beta".into()], 64);
+
+    let wide = synthetic_rgb_image(96, 64);
+    let tall = synthetic_rgb_image(64, 96);
+
+    // Load with an explicit default imgsz override (96 vs model's 64) and null tensor_cores.
+    let load_opts = cstr(r#"{"device":"cpu","precision":"f32","imgsz":96,"tensor_cores":null}"#);
+    let mut det: *mut FoloDetector = ptr::null_mut();
+    assert_eq!(
+        unsafe { folo_detector_load(path_cstr(&weights).as_ptr(), load_opts.as_ptr(), &mut det) },
+        FoloStatus::Ok.code()
+    );
+
+    let mut info_ptr: *mut c_char = ptr::null_mut();
+    assert_eq!(unsafe { folo_detector_info_json(det, &mut info_ptr) }, FoloStatus::Ok.code());
+    let info = take_json(info_ptr);
+    assert_eq!(info["head_mode"], "o2o");
+    assert_eq!(info["has_o2o"], true);
+    assert_eq!(info["has_iou_head"], true);
+    assert_eq!(info["imgsz"], 96);
+    assert_eq!(info["model_imgsz"], 64);
+    assert_eq!(info["checkpoint_profile"], "o2o");
+    assert_eq!(info["tensor_cores"], false);
+
+    // 1. Call predict with head="o2m" and imgsz=64 overrides (plus null booleans & advanced NMS/fusion/IoU options).
+    let o2m_opts = cstr(
+        r#"{"preset":"fast","head":"o2m","imgsz":64,"conf":0.01,"max_det":8,"fusion":"vote","score":"consensus","nms_kind":"diou","iou_alpha":0.0,"iou_rank_blend":0.25,"multi_label":true,"conf_inclusive":null,"detailed_timing":true}"#,
+    );
+    let mut p_o2m: *mut FoloPrediction = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            folo_detector_predict_rgb(
+                det,
+                wide.data.as_ptr(),
+                wide.data.len(),
+                96,
+                64,
+                o2m_opts.as_ptr(),
+                &mut p_o2m,
+            )
+        },
+        FoloStatus::Ok.code()
+    );
+    let j_o2m = borrow_json(unsafe { &*p_o2m }.json);
+    assert_eq!(j_o2m["effective"]["head"], "o2m");
+    assert_eq!(j_o2m["effective"]["imgsz"], 64);
+    assert_eq!(j_o2m["effective"]["fusion"], "vote");
+    assert_eq!(j_o2m["effective"]["score"], "consensus");
+    assert_eq!(j_o2m["effective"]["nms_kind"], "diou");
+    assert_eq!(j_o2m["effective"]["multi_label"], true);
+    assert!((j_o2m["iou_rank_blend"].as_f64().unwrap() - 0.25).abs() < 1e-6);
+    unsafe { folo_prediction_free(p_o2m) };
+
+    // Also verify tagged-object nms_kind + iou_alpha on v2 iou_head checkpoint.
+    let soft_opts = cstr(
+        r#"{"preset":"fast","head":"o2m","imgsz":64,"conf":0.01,"nms_kind":{"kind":"soft_gaussian","sigma":0.4},"iou_alpha":0.5}"#,
+    );
+    let mut p_soft: *mut FoloPrediction = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            folo_detector_predict_rgb(
+                det,
+                wide.data.as_ptr(),
+                wide.data.len(),
+                96,
+                64,
+                soft_opts.as_ptr(),
+                &mut p_soft,
+            )
+        },
+        FoloStatus::Ok.code()
+    );
+    assert_eq!(borrow_json(unsafe { &*p_soft }.json)["effective"]["nms_kind"], "soft_gaussian");
+    unsafe { folo_prediction_free(p_soft) };
+
+    // 2. Subsequent info_json(), default predict(NULL), and profile_file(NULL) MUST see restored o2o head and default imgsz=96!
+    assert_eq!(unsafe { folo_detector_info_json(det, &mut info_ptr) }, FoloStatus::Ok.code());
+    let info_after = take_json(info_ptr);
+    assert_eq!(info_after["head_mode"], "o2o", "head_mode must be restored after o2m override");
+    assert_eq!(info_after["checkpoint_profile"], "o2o");
+
+    let mut p_def: *mut FoloPrediction = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            folo_detector_predict_rgb(
+                det,
+                wide.data.as_ptr(),
+                wide.data.len(),
+                96,
+                64,
+                ptr::null(),
+                &mut p_def,
+            )
+        },
+        FoloStatus::Ok.code()
+    );
+    let j_def = borrow_json(unsafe { &*p_def }.json);
+    assert_eq!(j_def["effective"]["head"], "o2o", "NULL options must not inherit previous head=o2m");
+    assert_eq!(j_def["effective"]["imgsz"], 96, "NULL options must honor load-time imgsz=96");
+    unsafe { folo_prediction_free(p_def) };
+
+    // Profile after imgsz=64 predict must use default_imgsz=96 (not leaked 64) and o2o head.
+    let prof_opts = cstr(r#"{"warmup":0,"repeats":1}"#);
+    let mut prof_ptr: *mut c_char = ptr::null_mut();
+    assert_eq!(
+        unsafe { folo_detector_profile_file(det, ptr::null(), prof_opts.as_ptr(), &mut prof_ptr) },
+        FoloStatus::Ok.code()
+    );
+    let prof = take_json(prof_ptr);
+    assert_eq!(prof["presets"][0]["effective"]["imgsz"], 96);
+    assert_eq!(prof["presets"][0]["effective"]["head"], "o2o");
+
+    // 3. Mixed-aspect-ratio batch parity vs Predictor::predict_batch.
+    let views = [
+        FoloImageView {
+            data: wide.data.as_ptr(),
+            data_len: wide.data.len(),
+            width: wide.width,
+            height: wide.height,
+            channels: 3,
+            stride_bytes: 0,
+        },
+        FoloImageView {
+            data: tall.data.as_ptr(),
+            data_len: tall.data.len(),
+            width: tall.width,
+            height: tall.height,
+            channels: 3,
+            stride_bytes: 0,
+        },
+    ];
+    let batch_opts = cstr(r#"{"preset":"fast","conf":0.01,"max_det":8,"imgsz":64}"#);
+    let mut batch: *mut FoloBatchPrediction = ptr::null_mut();
+    assert_eq!(
+        unsafe { folo_detector_predict_batch_rgb(det, views.as_ptr(), 2, batch_opts.as_ptr(), &mut batch) },
+        FoloStatus::Ok.code()
+    );
+    let ref_det = Detector::open(&weights).unwrap();
+    let cp = ref_det.checkpoint_profile();
+    let ov = PresetOverrides { conf: Some(0.01), max_det: Some(8), imgsz: Some(64), ..Default::default() };
+    let resolved = resolve_inference(&cp, Some(InferencePreset::Fast), InferenceTask::Predict, &ov).unwrap();
+    let ref_preds =
+        Predictor::from_resolved(ref_det, &resolved).unwrap().predict_batch(&[wide, tall]).unwrap();
+    let b = unsafe { &*batch };
+    assert_eq!(b.count, 2);
+    let items = unsafe { std::slice::from_raw_parts(b.items, b.count) };
+    assert_pred_matches_rust(&items[0], &ref_preds[0]);
+    assert_pred_matches_rust(&items[1], &ref_preds[1]);
+
+    unsafe {
+        folo_batch_prediction_free(batch);
         folo_detector_free(det);
     }
 }

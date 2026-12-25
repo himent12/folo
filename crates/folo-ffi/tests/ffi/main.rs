@@ -13,7 +13,7 @@ use folo_data::Image;
 use folo_ffi::{folo_last_error, folo_last_error_code, folo_string_free};
 use folo_nn::Module;
 use folo_vision::model::v2::{FoloV2Config, FoloV2Model};
-use folo_vision::model::{FoloModel, ModelConfig};
+use folo_vision::model::{FoloModel, HeadMode, ModelConfig};
 
 pub(crate) fn cstr(s: &str) -> CString {
     CString::new(s).expect("test string has no interior NUL")
@@ -70,6 +70,19 @@ pub(crate) fn save_tiny_v2(path: &Path, classes: Vec<String>, imgsz: u32, coco_f
     model.set_classes(classes).unwrap();
     model.set_imgsz(imgsz);
     model.set_coco_fit(coco_fit);
+    model.eval();
+    model.save(path).unwrap();
+}
+
+pub(crate) fn save_tiny_v2_o2o_iou(path: &Path, classes: Vec<String>, imgsz: u32) {
+    let nc = classes.len();
+    let mut rng = Rng::seed(29);
+    let mut cfg = FoloV2Config::new("n", nc).unwrap();
+    cfg.head = HeadMode::O2o;
+    cfg.iou_head = true;
+    let mut model = FoloV2Model::with_rng(cfg, &mut rng).unwrap();
+    model.set_classes(classes).unwrap();
+    model.set_imgsz(imgsz);
     model.eval();
     model.save(path).unwrap();
 }

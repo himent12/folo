@@ -1,6 +1,6 @@
 //! Compute device enumeration, GPU backend registration (`auto`, `cpu`, `gpu:<n>`), and precision selection.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use folo_core::Device;
@@ -64,48 +64,117 @@ fn api_backend_supported(name: &str) -> bool {
     matches!(name, "Vulkan" | "Dx12" | "Metal")
 }
 
-fn adapter_rank(a: &AdapterSummary) -> (u8, u8) {
+fn backend_rank(backend: &str) -> u8 {
+    match backend {
+        "Vulkan" | "Metal" => 0,
+        "Dx12" => 1,
+        _ => 2,
+    }
+}
+
+fn adapter_rank(a: &AdapterSummary) -> (u8, u8, usize) {
     let ty = match a.device_type.as_str() {
         "DiscreteGpu" => 0,
         "IntegratedGpu" => 1,
         "VirtualGpu" => 2,
         _ => 3,
     };
-    (ty, u8::from(!matches!(a.backend.as_str(), "Vulkan" | "Metal")))
+    (ty, backend_rank(&a.backend), a.index)
 }
 
-/// Physical GPU adapters in ranked, deduplicated order (ordinal `i` corresponds to `gpu:<i>`).
-fn physical_gpus() -> &'static [AdapterSummary] {
+/// Deduplicates multiple API backends per physical GPU model while preserving identical multi-GPU cards,
+/// then orders the preferred `gpu:0` adapter (honoring an already-active `gpu:0` or `FOLO_GPU_ADAPTER`)
+/// at ordinal `0` so enumeration and registration share one consistent adapter-to-ID mapping.
+pub(crate) fn rank_and_dedup_gpus(
+    raw: Vec<AdapterSummary>,
+    active_gpu0: Option<&AdapterSummary>,
+    adapter_filter: Option<&str>,
+) -> Vec<AdapterSummary> {
+    let mut physical: Vec<AdapterSummary> =
+        raw.into_iter().filter(|a| a.device_type != "Cpu" && api_backend_supported(&a.backend)).collect();
+
+    // Find the best backend available for each (vendor, device, name) hardware model.
+    // If an active gpu:0 or numeric adapter filter explicitly picks a specific backend for that model,
+    // prefer that backend so it stays representable without duplicate backend views.
+    let mut best_backend: HashMap<(u32, u32, String), String> = HashMap::new();
+    for a in &physical {
+        let key = (a.vendor, a.device, a.name.clone());
+        match best_backend.get(&key) {
+            Some(cur) if backend_rank(cur) <= backend_rank(&a.backend) => {}
+            _ => {
+                best_backend.insert(key, a.backend.clone());
+            }
+        }
+    }
+
+    // If an active gpu:0 context already exists or numeric filter points to a specific adapter index,
+    // ensure its backend is chosen for its hardware model.
+    if let Some(active) = active_gpu0
+        && active.device_type != "Cpu"
+        && api_backend_supported(&active.backend)
+    {
+        best_backend.insert((active.vendor, active.device, active.name.clone()), active.backend.clone());
+    } else if let Some(filter) = adapter_filter.map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(idx) = filter.parse::<usize>()
+        && let Some(target) = physical.iter().find(|a| a.index == idx)
+    {
+        best_backend.insert((target.vendor, target.device, target.name.clone()), target.backend.clone());
+    }
+
+    // Keep ALL physical cards that match their model's chosen backend (preserving identical multi-GPUs!).
+    physical
+        .retain(|a| best_backend.get(&(a.vendor, a.device, a.name.clone())).is_some_and(|b| b == &a.backend));
+    physical.sort_by_key(adapter_rank);
+
+    // Move the active gpu:0 (or FOLO_GPU_ADAPTER match) to ordinal 0 so gpu:0 matches folo_gpu::init().
+    let primary_pos = if let Some(active) = active_gpu0 {
+        physical
+            .iter()
+            .position(|a| a.index == active.index)
+            .or_else(|| physical.iter().position(|a| a.name == active.name && a.backend == active.backend))
+    } else if let Some(filter) = adapter_filter.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(idx) = filter.parse::<usize>() {
+            physical.iter().position(|a| a.index == idx)
+        } else {
+            let f = filter.to_ascii_lowercase();
+            physical
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| a.name.to_ascii_lowercase().contains(&f))
+                .min_by_key(|(_, a)| adapter_rank(a))
+                .map(|(pos, _)| pos)
+        }
+    } else {
+        None
+    };
+
+    if let Some(pos) = primary_pos
+        && pos > 0
+    {
+        let chosen = physical.remove(pos);
+        physical.insert(0, chosen);
+    }
+
+    physical
+}
+
+/// Canonical physical GPUs in ordinal order (`gpu:0`, `gpu:1`, ...), shared by enumeration and registration.
+fn canonical_gpus() -> &'static [AdapterSummary] {
     static GPUS: OnceLock<Vec<AdapterSummary>> = OnceLock::new();
     GPUS.get_or_init(|| {
-        let mut adapters: Vec<_> = GpuContext::enumerate(&GpuOptions::from_env())
-            .into_iter()
-            .filter(|a| a.device_type != "Cpu" && api_backend_supported(&a.backend))
-            .collect();
-        adapters.sort_by_key(adapter_rank);
-        if folo_core::backend::backend(Device::Gpu(0)).is_ok()
-            && let Ok(ctx) = GpuContext::shared()
-        {
-            let s = ctx.summary();
-            if let Some(i) = adapters.iter().position(|a| a.name == s.name && a.backend == s.backend) {
-                let active = adapters.remove(i);
-                adapters.insert(0, active);
-            }
-        }
-        let mut seen = HashSet::new();
-        let mut dedup = Vec::new();
-        for a in adapters {
-            if seen.insert((a.vendor, a.device, a.name.clone())) {
-                dedup.push(a);
-            }
-        }
-        dedup
+        let env_opts = GpuOptions::from_env();
+        let raw = GpuContext::enumerate(&env_opts);
+        let active_ctx = folo_core::backend::backend(Device::Gpu(0))
+            .ok()
+            .and_then(|_| folo_gpu::context_for(Device::Gpu(0)));
+        let active_summary = active_ctx.as_ref().map(|c| c.summary());
+        rank_and_dedup_gpus(raw, active_summary, env_opts.adapter.as_deref())
     })
 }
 
 /// Enumerates CPU and physical GPU devices as a serializable [`DevicesReport`].
 pub(crate) fn devices_report() -> DevicesReport {
-    let gpus = physical_gpus();
+    let gpus = canonical_gpus();
     let mut devices = Vec::with_capacity(1 + gpus.len());
     devices.push(DeviceEntry {
         id: "cpu".into(),
@@ -135,12 +204,12 @@ pub(crate) fn devices_report() -> DevicesReport {
             int8_fast: None,
         });
     }
-    let default_device = if gpus.is_empty() { "cpu".into() } else { "gpu:0".into() };
+    let default_device = if !gpus.is_empty() { "gpu:0".into() } else { "cpu".into() };
     DevicesReport { default_device, devices }
 }
 
-/// Ensures GPU ordinal `index` is registered in `folo-core`'s backend registry.
-fn ensure_gpu_registered(index: usize) -> FfiResult<Device> {
+/// Ensures GPU ordinal `index` is registered in `folo-core`'s backend registry using [`canonical_gpus`].
+fn ensure_gpu_registered(index: usize, tensor_cores: bool) -> FfiResult<Device> {
     let dev = Device::Gpu(index);
     if folo_core::backend::backend(dev).is_ok() {
         return Ok(dev);
@@ -152,14 +221,7 @@ fn ensure_gpu_registered(index: usize) -> FfiResult<Device> {
         return Ok(dev);
     }
 
-    if index == 0 {
-        folo_gpu::init().map_err(|e| {
-            FfiError::device_not_found(format!("device gpu:0 is not available: {e}; use `cpu` or `auto`"))
-        })?;
-        return Ok(dev);
-    }
-
-    let gpus = physical_gpus();
+    let gpus = canonical_gpus();
     let Some(summary) = gpus.get(index) else {
         let avail: Vec<String> =
             std::iter::once("cpu".to_string()).chain((0..gpus.len()).map(|i| format!("gpu:{i}"))).collect();
@@ -169,8 +231,20 @@ fn ensure_gpu_registered(index: usize) -> FfiResult<Device> {
         )));
     };
 
+    if index == 0 {
+        if tensor_cores {
+            folo_gpu::context::request_tensor_cores();
+        }
+        folo_gpu::init().map_err(|e| {
+            FfiError::device_not_found(format!("device gpu:0 is not available: {e}; use `cpu` or `auto`"))
+        })?;
+        return Ok(dev);
+    }
+
+    // For index >= 1, keep tensor_cores local to this adapter's GpuOptions without mutating global state.
     let mut opts = GpuOptions::from_env();
     opts.adapter = Some(summary.index.to_string());
+    opts.tensor_cores |= tensor_cores;
     let ctx = GpuContext::with_options(&opts).map_err(|e| {
         FfiError::device_not_found(format!("cannot initialize gpu:{index} ({}): {e}", summary.name))
     })?;
@@ -208,21 +282,25 @@ pub(crate) fn resolve_target(
         });
     }
 
-    if tensor_cores {
-        folo_gpu::context::request_tensor_cores();
-    }
-
     let device = match norm.as_str() {
         "cpu" => Device::Cpu,
-        "" | "auto" => ensure_gpu_registered(0).unwrap_or(Device::Cpu),
-        "gpu" | "cuda" => ensure_gpu_registered(0)?,
+        "" | "auto" => {
+            if folo_core::backend::backend(Device::Gpu(0)).is_ok() {
+                Device::Gpu(0)
+            } else if canonical_gpus().is_empty() {
+                Device::Cpu
+            } else {
+                ensure_gpu_registered(0, tensor_cores).unwrap_or(Device::Cpu)
+            }
+        }
+        "gpu" | "cuda" => ensure_gpu_registered(0, tensor_cores)?,
         other => {
             let ordinal = other
                 .strip_prefix("gpu:")
                 .or_else(|| other.strip_prefix("cuda:"))
                 .and_then(|n| n.parse::<usize>().ok());
             match ordinal {
-                Some(i) => ensure_gpu_registered(i)?,
+                Some(i) => ensure_gpu_registered(i, tensor_cores)?,
                 None => {
                     return Err(FfiError::invalid_config(format!(
                         "device must be auto, cpu, gpu, or gpu:<n>, got `{device_spec}`"
@@ -249,10 +327,49 @@ pub(crate) fn adapter_name(device: Device) -> Option<String> {
     (!device.is_cpu()).then(|| folo_gpu::context_for(device).map(|ctx| ctx.summary().name.clone())).flatten()
 }
 
+/// Active tensor-core state and human-readable status for `device`.
+pub(crate) fn tensor_core_info(device: Device) -> (bool, Option<String>) {
+    if device.is_cpu() {
+        return (false, None);
+    }
+    match folo_gpu::context_for(device) {
+        Some(ctx) => (ctx.tensor_cores(), Some(ctx.tensor_cores_status())),
+        None => (false, None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::error::FoloStatus;
+
+    fn mock_adapter(
+        index: usize,
+        vendor: u32,
+        device: u32,
+        name: &str,
+        device_type: &str,
+        backend: &str,
+    ) -> AdapterSummary {
+        AdapterSummary {
+            index,
+            name: name.into(),
+            vendor,
+            device,
+            device_type: device_type.into(),
+            backend: backend.into(),
+            driver: String::new(),
+            driver_info: String::new(),
+            shader_f16: true,
+            tensor_cores: false,
+            memory_bytes: 0,
+            max_buffer_size: 0,
+            max_storage_buffer_binding_size: 0,
+            max_compute_workgroup_storage_size: 0,
+            max_compute_invocations_per_workgroup: 0,
+            subgroup_size: (32, 32),
+        }
+    }
 
     #[test]
     fn resolves_cpu_and_rejects_bad_device_and_precision_combos() {
@@ -282,5 +399,35 @@ mod tests {
 
         let err = RequestedPrecision::parse("bf16").unwrap_err();
         assert_eq!(err.status, FoloStatus::InvalidConfig);
+    }
+
+    #[test]
+    fn rank_and_dedup_preserves_identical_multi_gpus_filters_cpu_and_honors_adapter_filter() {
+        // Two identical RTX 4090 cards each visible on both Vulkan and Dx12, plus a software CPU adapter.
+        let raw = vec![
+            mock_adapter(0, 0x10de, 0x2684, "RTX 4090", "DiscreteGpu", "Vulkan"),
+            mock_adapter(1, 0x10de, 0x2684, "RTX 4090", "DiscreteGpu", "Vulkan"),
+            mock_adapter(2, 0x10de, 0x2684, "RTX 4090", "DiscreteGpu", "Dx12"),
+            mock_adapter(3, 0x10de, 0x2684, "RTX 4090", "DiscreteGpu", "Dx12"),
+            mock_adapter(4, 0x8086, 0x1234, "Intel UHD", "IntegratedGpu", "Vulkan"),
+            mock_adapter(5, 0x1414, 0x008c, "Microsoft Basic Render Driver", "Cpu", "Dx12"),
+        ];
+
+        // Default ordering: both identical RTX 4090 Vulkan cards preserved, then Intel UHD; Dx12 views & Cpu dropped.
+        let ranked = rank_and_dedup_gpus(raw.clone(), None, None);
+        assert_eq!(ranked.len(), 3);
+        assert_eq!(ranked.iter().map(|a| a.index).collect::<Vec<_>>(), vec![0, 1, 4]);
+
+        // FOLO_GPU_ADAPTER by substring ("intel") promotes Intel UHD to ordinal 0 without aliasing!
+        let by_name = rank_and_dedup_gpus(raw.clone(), None, Some("intel"));
+        assert_eq!(by_name.iter().map(|a| a.index).collect::<Vec<_>>(), vec![4, 0, 1]);
+
+        // FOLO_GPU_ADAPTER by numeric index ("1") promotes the 2nd RTX 4090 to ordinal 0 while keeping card 0 at ordinal 1!
+        let by_idx = rank_and_dedup_gpus(raw.clone(), None, Some("1"));
+        assert_eq!(by_idx.iter().map(|a| a.index).collect::<Vec<_>>(), vec![1, 0, 4]);
+
+        // Software-only host produces empty physical GPU list (so `auto` chooses native CPU).
+        let sw_only = vec![mock_adapter(0, 0x1414, 0x008c, "WARP", "Cpu", "Dx12")];
+        assert!(rank_and_dedup_gpus(sw_only, None, None).is_empty());
     }
 }

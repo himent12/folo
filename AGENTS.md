@@ -141,6 +141,8 @@ crates/folo-cli      the `folo` binary (serve / describe / doctor / train / stop
                      quantize / bench / dataset / weights / cloud / label / world / omni / rl / mcp), docs/CLI.md
 crates/folo-wasm     FOLO detectors, world models, and FOLO-Omni in the browser (wasm-bindgen; WebGPU or wasm CPU),
                      docs/WASM.md
+crates/folo-ffi      versioned, panic-safe C ABI shared library (`cdylib` + `rlib`, `include/folo.h`) for C/C++ and
+                     native language bindings; docs/FFI.md
 crates/folo-test-support  test-only helpers (a dev-dependency): TestDir / TestFile / ChildGuard, FOLO_TEST_TMP
 web/                 FOLO Studio (TypeScript + Vite on fw, our own UI framework in web/framework; custom design system, no UI kit)
 apps/desktop/        FOLO Desktop (Rust, its own cargo workspace: the app and ui/ = folo-ui, its UI framework;

@@ -40,17 +40,17 @@ flags.
   `*_free` functions do not overwrite them.
 - **Deterministic out-pointers**: every output pointer (`out_detector`, `out_prediction`, `out_batch`, `out_tracks`,
   `out_tracker`, `out_json`) is cleared to `NULL` before any fallible work runs.
-- **Opaque handle safety**: `FoloDetector*` and `FoloTracker*` are opaque handles backed by thread-safe registries.
-  Null, forged, cross-type, or already-freed handles return `FOLO_ERR_INVALID_HANDLE` instead of dereferencing
-  invalid memory.
-- **Cleanup & double-free protection**:
-  - Free `out_json` strings with `folo_string_free()`.
-  - Free detectors with `folo_detector_free()`, trackers with `folo_tracker_free()`, predictions with
-    `folo_prediction_free()`, batch predictions with `folo_batch_prediction_free()`, and track lists with
-    `folo_track_list_free()`.
-  - Every `*_free` function accepts `NULL` and safely ignores double-free calls.
-  - Embedded `json` fields inside `FoloPrediction`, `FoloBatchPrediction`, and `FoloTrackList` are owned by their
-    enclosing struct; do **not** pass them to `folo_string_free()`.
+- **Opaque handle safety**: `FoloDetector*` and `FoloTracker*` are opaque handles backed by thread-safe registries
+  using non-reused monotonic tokens. Null, forged, cross-type, or already-freed handles return
+  `FOLO_ERR_INVALID_HANDLE` instead of dereferencing invalid memory, and `folo_detector_free()` /
+  `folo_tracker_free()` are safe on `NULL` and double-free.
+- **Heap result ownership**:
+  - Free `out_json` strings with `folo_string_free()`, predictions with `folo_prediction_free()`, batch predictions
+    with `folo_batch_prediction_free()`, and track lists with `folo_track_list_free()`.
+  - All `*_free` functions safely accept `NULL` and leave `folo_last_error()` untouched. Each non-`NULL` heap result
+    pointer (`char*`, `FoloPrediction*`, `FoloBatchPrediction*`, `FoloTrackList*`) must be freed **at most once**.
+  - Embedded `const char* json` fields inside `FoloPrediction`, `FoloBatchPrediction`, and `FoloTrackList` are owned
+    by their enclosing struct; do **not** pass them to `folo_string_free()`.
 
 ## Status codes (`FoloStatus`)
 
@@ -85,8 +85,9 @@ flags.
   - `imgsz`: optional default input size (multiple of 32 in `32..=8192`).
   - `tensor_cores`: optional bool (default `false`).
 - `folo_detector_info_json(detector, char** out_json)` — returns model metadata (`arch`, `family`, `scale`, `task`,
-  `device`, `adapter`, `precision`, `precision_fallback`, `imgsz`, `model_imgsz`, `in_channels`, `num_classes`,
-  `classes`, `head_mode`, `has_o2o`, `has_iou_head`, `coco_fit`, `checkpoint_profile`, `is_int8`).
+  `device`, `adapter`, `precision`, `precision_fallback`, `tensor_cores`, `tensor_cores_status`, `imgsz`,
+  `model_imgsz`, `in_channels`, `num_classes`, `classes`, `head_mode`, `has_o2o`, `has_iou_head`, `coco_fit`,
+  `checkpoint_profile`, `is_int8`).
 - `folo_detector_free(detector)` — releases the detector handle.
 
 ### Inference & profiling
@@ -99,16 +100,21 @@ flags.
 - `folo_detector_predict_batch_files(detector, image_paths, count, options_json, out_batch)`
 - `folo_detector_predict_batch_rgb(detector, FoloImageView* images, count, options_json, out_batch)`
 
-Every prediction returns both compact C structs (`FoloPrediction.detections[0..num_detections]` and
-`FoloPrediction.timing`) and full JSON in `FoloPrediction.json` (containing `image`, `boxes` with class `name`,
-`timing`, `device`, `precision`, and `effective` settings).
+Every single-image prediction returns both compact C structs (`FoloPrediction.detections[0..num_detections]` and
+`FoloPrediction.timing`) and full JSON in `FoloPrediction.json` (`image`, `boxes` with `class`, `name`, `score`,
+`x1`/`y1`/`x2`/`y2`, `timing`, `device`, `precision`, `effective` settings including `preset`, `conf`, `iou`, `imgsz`,
+`max_det`, `rect`, `head`, `fusion`, `score`, `nms_kind`, `refine_edges`, `multi_label`, plus top-level
+`iou_rank_blend` when non-zero). Batched calls return `FoloBatchPrediction.items[0..count]` plus
+`FoloBatchPrediction.json` (`count`, `device`, `precision`, `effective`, optional `iou_rank_blend`, and `results`).
 
-Supported `options_json` fields for prediction (omitting `preset` defaults to `"balanced"`, matching `folo predict`):
-`preset` (`"fast"`, `"balanced"`, `"accurate"`), `conf`, `iou`, `imgsz`, `max_det`, `rect`, `head` (`"o2m"`, `"o2o"`),
-`fusion` (`"none"`, `"vote"`, `"dfl"`, `"sebf"`, `"w2"`), `fusion_iou`, `score` (`"none"`, `"consensus"`, `"elc"`,
-`"dfl-consensus"`, `"dfl-repulse"`, `"dfl-cgr"`, `"dfl-cgr-diou"`, `"dfl-loop"`, `"dfl-rank"`), `nms_kind`
-(`"standard"`, `"diou"`, `"soft_linear"`, `"soft_gaussian"`, `"matrix_linear"`, `"matrix_gaussian"`), `nms_sigma`,
-`iou_alpha`, `iou_rank_blend`, `refine_edges`, `multi_label`, `per_class_conf` (`{"0": 0.4, ...}`), `conf_inclusive`,
+Supported `options_json` fields for prediction (omitting `preset` defaults to `"balanced"`, matching `folo predict`;
+optional booleans accept JSON `null` as `false`):
+`preset` (`"fast"`, `"balanced"`, `"accurate"`), `conf`, `iou`, `imgsz`, `max_det`, `rect`, `head` (`"o2m"`, `"o2o"`,
+`"end2end"`), `fusion` (`"none"`, `"vote"`, `"dfl"`, `"sebf"`, `"w2"`), `fusion_iou`, `score` (`"none"`,
+`"consensus"`, `"elc"`, `"dfl-consensus"`, `"dfl-repulse"`, `"dfl-cgr"`, `"dfl-cgr-diou"`, `"dfl-loop"`,
+`"dfl-rank"`), `nms_kind` (string `"standard"`, `"diou"`, `"soft_linear"`, `"soft_gaussian"`, `"matrix_linear"`,
+`"matrix_gaussian"`, or tagged JSON object such as `{"kind":"soft_gaussian","sigma":0.5}`), `nms_sigma`, `iou_alpha`,
+`iou_rank_blend`, `refine_edges`, `multi_label`, `per_class_conf` (`{"0": 0.4, ...}`), `conf_inclusive`,
 `detailed_timing`.
 
 - `folo_detector_profile_file(detector, image_path, options_json, out_json)` — pass `image_path = NULL` (or `""`) for
@@ -124,12 +130,15 @@ Supported `options_json` fields for profiling: `budget_ms`, `override_preset`, `
 - `folo_tracker_new(options_json, out_tracker)` — options: `high_thresh`, `low_thresh`, `new_track_thresh`,
   `match_iou`, `second_match_iou`, `tentative_match_iou`, `track_buffer`, `min_hits`, `class_aware`.
 - `folo_tracker_update(tracker, detections, num_detections, out_tracks)` — returns `FoloTrackList` with C structs
-  (`track_id`, `age`, `hits`, `class_id`, `score`, `x1`, `y1`, `x2`, `y2`), `frame_id`, and JSON.
+  (`track_id`, `age`, `hits`, `class_id`, `score`, `x1`, `y1`, `x2`, `y2`), `frame_id`, and `FoloTrackList.json`
+  (`frame_id`, `active_count`, `lost_count`, and `tracks`).
 - `folo_tracker_reset(tracker)` / `folo_tracker_free(tracker)` / `folo_track_list_free(list)`.
 - `folo_export(model_path, format, output_path, options_json, out_json)` — `format` is `"folo"`, `"folo-f16"`,
-  `"weights"`, or `"onnx"`. Preserves `folo.coco_fit` metadata across `.folo` exports. ONNX-only options: `imgsz`,
-  `batch`, `dynamic`, `dynamic_batch`, `dynamic_hw`, `half`, `project_neck`, `decode`, `max_det`, `head`. `out_json`
-  may be `NULL`.
+  `"weights"`, or `"onnx"`. Writes atomically via a sibling temporary file and overwrites `output_path` if it already
+  exists. Preserves `folo.coco_fit` metadata across `.folo` exports (stripping `folo.quant` on `folo-f16`). ONNX-only
+  options: `imgsz`, `batch`, `dynamic`, `dynamic_batch`, `dynamic_hw`, `half`, `project_neck`, `decode`, `max_det`,
+  `head`. `out_json` may be `NULL`; when non-`NULL`, returns summary JSON (`path`, `bytes`, `format`, `dtype`, `fused`,
+  `source`, `arch`, `classes`, `coco_fit`, `seconds`, plus ONNX `opset`/`inputs`/`outputs` fields).
 
 ## Minimal C example
 

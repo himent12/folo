@@ -1,11 +1,9 @@
-//! Error codes, thread-local last-error storage, panic isolation, and live pointer guards.
+//! Error codes, thread-local last-error storage, panic isolation, and safe C string helpers.
 
 use std::any::Any;
 use std::cell::RefCell;
-use std::collections::HashSet;
 use std::ffi::{CStr, CString, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Mutex, OnceLock};
 
 /// Status codes returned by every `folo_*` C ABI entrypoint (`include/folo.h`).
 #[repr(i32)]
@@ -153,36 +151,52 @@ thread_local! {
     };
 }
 
-/// Clears the current thread's last-error slot.
+/// Clears the current thread's last-error slot (TLS-teardown safe).
 pub(crate) fn clear_last_error() {
-    LAST_ERROR.with(|slot| {
-        let mut s = slot.borrow_mut();
-        s.message = None;
-        s.code = None;
+    let _ = LAST_ERROR.try_with(|slot| {
+        if let Ok(mut s) = slot.try_borrow_mut() {
+            s.message = None;
+            s.code = None;
+        }
     });
 }
 
-/// Records `err` into the current thread's last-error slot and returns its integer status code.
+/// Records `err` into the current thread's last-error slot and returns its integer status code
+/// (TLS-teardown safe).
 pub(crate) fn set_last_error(err: &FfiError) -> i32 {
     let sanitized =
         if err.message.contains('\0') { err.message.replace('\0', " ") } else { err.message.clone() };
-    let cmsg = CString::new(sanitized).unwrap_or_else(|_| CString::new("error formatting message").unwrap());
-    LAST_ERROR.with(|slot| {
-        let mut s = slot.borrow_mut();
-        s.message = Some(cmsg);
-        s.code = Some(err.status.as_code_cstr());
+    let cmsg = CString::new(sanitized).unwrap_or_else(|_| c"error formatting message".to_owned());
+    let _ = LAST_ERROR.try_with(|slot| {
+        if let Ok(mut s) = slot.try_borrow_mut() {
+            s.message = Some(cmsg);
+            s.code = Some(err.status.as_code_cstr());
+        }
     });
     err.status.code()
 }
 
-/// Returns a borrowed pointer to the thread-local error message, or NULL if no error is stored.
+/// Returns a borrowed pointer to the thread-local error message, or NULL if no error is stored
+/// (or during TLS teardown).
 pub(crate) fn last_error_ptr() -> *const c_char {
-    LAST_ERROR.with(|slot| slot.borrow().message.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()))
+    LAST_ERROR
+        .try_with(|slot| {
+            slot.try_borrow()
+                .ok()
+                .and_then(|s| s.message.as_ref().map(|m| m.as_ptr()))
+                .unwrap_or(std::ptr::null())
+        })
+        .unwrap_or(std::ptr::null())
 }
 
-/// Returns a borrowed pointer to the thread-local snake_case error code, or NULL if no error is stored.
+/// Returns a borrowed pointer to the thread-local snake_case error code, or NULL if no error is stored
+/// (or during TLS teardown).
 pub(crate) fn last_error_code_ptr() -> *const c_char {
-    LAST_ERROR.with(|slot| slot.borrow().code.map_or(std::ptr::null(), |s| s.as_ptr()))
+    LAST_ERROR
+        .try_with(|slot| {
+            slot.try_borrow().ok().and_then(|s| s.code.map(|c| c.as_ptr())).unwrap_or(std::ptr::null())
+        })
+        .unwrap_or(std::ptr::null())
 }
 
 fn panic_message(payload: &(dyn Any + Send)) -> String {
@@ -260,58 +274,29 @@ pub(crate) unsafe fn init_out_ptr<T>(out: *mut *mut T, name: &str) -> FfiResult<
     Ok(())
 }
 
-/// Tracks live heap allocations for safe double-free protection across C ABI boundaries.
-pub(crate) struct LiveSet {
-    inner: OnceLock<Mutex<HashSet<usize>>>,
+/// Converts `s` into a [`CString`], failing cleanly on unexpected interior NUL bytes.
+pub(crate) fn make_cstring(s: String) -> FfiResult<CString> {
+    CString::new(s)
+        .map_err(|_| FfiError::internal("output string unexpectedly contained an interior NUL byte"))
 }
-
-impl LiveSet {
-    pub(crate) const fn new() -> Self {
-        Self { inner: OnceLock::new() }
-    }
-
-    fn map(&self) -> &Mutex<HashSet<usize>> {
-        self.inner.get_or_init(|| Mutex::new(HashSet::new()))
-    }
-
-    pub(crate) fn insert(&self, addr: usize) {
-        self.map().lock().unwrap_or_else(|e| e.into_inner()).insert(addr);
-    }
-
-    pub(crate) fn remove(&self, addr: usize) -> bool {
-        self.map().lock().unwrap_or_else(|e| e.into_inner()).remove(&addr)
-    }
-}
-
-static LIVE_STRINGS: LiveSet = LiveSet::new();
 
 /// Converts `s` into a heap-allocated NUL-terminated C string owned by the caller
-/// (freed with `folo_string_free`).
+/// (must be freed at most once with `folo_string_free`).
 pub(crate) fn alloc_owned_cstring(s: String) -> FfiResult<*mut c_char> {
-    let cstr = CString::new(s)
-        .map_err(|_| FfiError::internal("output string unexpectedly contained an interior NUL byte"))?;
-    let ptr = cstr.into_raw();
-    LIVE_STRINGS.insert(ptr as usize);
-    Ok(ptr)
-}
-
-/// Converts `s` into a raw C string owned by an enclosing struct (NOT registered in `LIVE_STRINGS`).
-pub(crate) fn alloc_struct_cstring(s: String) -> FfiResult<*mut c_char> {
-    let cstr = CString::new(s)
-        .map_err(|_| FfiError::internal("output JSON unexpectedly contained an interior NUL byte"))?;
-    Ok(cstr.into_raw())
+    Ok(make_cstring(s)?.into_raw())
 }
 
 /// Frees a C string previously allocated by [`alloc_owned_cstring`].
-/// Safe on NULL, invalid pointers, and double-free.
-pub(crate) fn free_owned_cstring(ptr: *mut c_char) {
+/// Safe on NULL; non-null pointers must be freed at most once.
+///
+/// # Safety
+/// `ptr` must be NULL or a live pointer previously returned by [`alloc_owned_cstring`].
+pub(crate) unsafe fn free_owned_cstring(ptr: *mut c_char) {
     if ptr.is_null() {
         return;
     }
-    if LIVE_STRINGS.remove(ptr as usize) {
-        // SAFETY: `ptr` was returned by `CString::into_raw` in `alloc_owned_cstring` and has not been freed.
-        let _ = unsafe { CString::from_raw(ptr) };
-    }
+    // SAFETY: Caller guarantees `ptr` came from `CString::into_raw` and has not been freed.
+    let _ = unsafe { CString::from_raw(ptr) };
 }
 
 #[cfg(test)]
@@ -344,12 +329,13 @@ mod tests {
     }
 
     #[test]
-    fn owned_cstring_double_free_and_last_error_preservation() {
+    fn owned_cstring_free_preserves_last_error_and_allows_null() {
         let _ = ffi_guard(|| Err(FfiError::invalid_config("keep me")));
         let ptr = alloc_owned_cstring("hello".into()).unwrap();
-        free_owned_cstring(ptr);
-        free_owned_cstring(ptr); // double-free is a safe no-op
-        free_owned_cstring(std::ptr::null_mut());
+        unsafe {
+            free_owned_cstring(ptr);
+            free_owned_cstring(std::ptr::null_mut());
+        }
         // Freeing strings must not clobber thread-local last error.
         let msg = unsafe { CStr::from_ptr(last_error_ptr()) }.to_str().unwrap();
         assert_eq!(msg, "keep me");

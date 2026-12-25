@@ -1,8 +1,8 @@
 //! Model export (`folo`, `folo-f16`, `weights`, `onnx`) preserving `folo.coco_fit` metadata.
 
 use std::collections::BTreeMap;
-use std::io::Write;
-use std::path::Path;
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -55,15 +55,29 @@ fn ensure_parent(path: &Path) -> FfiResult<()> {
     Ok(())
 }
 
+/// RAII cleanup guard removing a temporary sibling file on error or panic unless disarmed.
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 fn write_atomic_with<F>(dst: &Path, write_fn: F) -> FfiResult<()>
 where
-    F: FnOnce(&mut std::fs::File) -> FfiResult<()>,
+    F: FnOnce(&mut BufWriter<std::fs::File>) -> FfiResult<()>,
 {
     static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
     ensure_parent(dst)?;
     let dir = dst.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let dst_name = dst.file_name().map(|n| n.to_string_lossy().to_lowercase());
-    let (tmp, mut file) = loop {
+    let (tmp, file) = loop {
         let name = format!(
             "{}ffi-{}-{}.tmp",
             folo_nn::io::TEMP_PREFIX,
@@ -83,17 +97,20 @@ where
         }
     };
 
-    let res = (|| -> FfiResult<()> {
-        write_fn(&mut file)?;
-        file.sync_all().map_err(|e| FfiError::io(format!("cannot flush {}: {e}", tmp.display())))?;
-        drop(file);
-        folo_nn::io::rename_over(&tmp, dst)
-            .map_err(|e| FfiError::io(format!("cannot publish {}: {e}", dst.display())))
-    })();
-    if res.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+    // Guard is declared before `writer` so on unwind `writer` drops and closes the handle before `remove_file`.
+    let mut guard = TempFileGuard { path: tmp, armed: true };
+    {
+        let mut writer = BufWriter::with_capacity(1 << 20, file);
+        write_fn(&mut writer)?;
+        let inner = writer
+            .into_inner()
+            .map_err(|e| FfiError::io(format!("cannot flush {}: {}", guard.path.display(), e.error())))?;
+        inner.sync_all().map_err(|e| FfiError::io(format!("cannot sync {}: {e}", guard.path.display())))?;
     }
-    res
+    folo_nn::io::rename_over(&guard.path, dst)
+        .map_err(|e| FfiError::io(format!("cannot publish {}: {e}", dst.display())))?;
+    guard.armed = false;
+    Ok(())
 }
 
 fn check_onnx_imgsz(imgsz: u32) -> FfiResult<()> {
@@ -208,8 +225,8 @@ pub(crate) fn export_model(
             onnx::export_file_with_axes(&file, &onnx_opts, axes).map_err(FfiError::from_vision)?
         };
 
-        write_atomic_with(output_path, |f| {
-            f.write_all(&exported.bytes)
+        write_atomic_with(output_path, |w| {
+            w.write_all(&exported.bytes)
                 .map_err(|e| FfiError::io(format!("cannot write {}: {e}", output_path.display())))
         })?;
 
@@ -272,18 +289,18 @@ pub(crate) fn export_model(
         model.fuse().map_err(FfiError::from_nn)?;
         out_meta.fused = true;
         let state = model.state();
-        write_atomic_with(output_path, |f| {
-            folo_nn::io::write_export(f, &out_meta, state, dtype).map_err(FfiError::from_nn)
+        write_atomic_with(output_path, |w| {
+            folo_nn::io::write_export(w, &out_meta, state, dtype).map_err(FfiError::from_nn)
         })?;
     } else if fused {
         let tensors = file.inference_tensors().map_err(FfiError::from_nn)?;
-        write_atomic_with(output_path, |f| {
-            folo_nn::io::write_export(f, &out_meta, tensors, dtype).map_err(FfiError::from_nn)
+        write_atomic_with(output_path, |w| {
+            folo_nn::io::write_export(w, &out_meta, tensors, dtype).map_err(FfiError::from_nn)
         })?;
     } else {
         let (model, _) = Detector::from_file(&file, Purpose::Inference).map_err(FfiError::from_nn)?;
-        write_atomic_with(output_path, |f| {
-            folo_nn::io::write_weights(f, &out_meta, &model).map_err(FfiError::from_nn)
+        write_atomic_with(output_path, |w| {
+            folo_nn::io::write_weights(w, &out_meta, &model).map_err(FfiError::from_nn)
         })?;
     }
 

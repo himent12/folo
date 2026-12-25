@@ -39,9 +39,9 @@ table in [The crates](#the-crates) lists them all).
      │   │                 │
      │   │                 └──► folo-cloud ──► folo-client ──► folo-api
      │   └──► folo-bench
-     │            │                folo-wasm        folo-desktop (apps/desktop/, on folo-ui)
-     ▼            ▼                    │                 │
- folo-vision ◄────┴────────────────────┴─────────────────┘    folo-world (sibling to folo-vision)
+     │            │       folo-wasm    folo-ffi    folo-desktop (apps/desktop/, on folo-ui)
+     ▼            ▼           │           │            │
+ folo-vision ◄────┴───────────┴───────────┴────────────┘    folo-world (sibling to folo-vision)
      ▲                                                             ▲
      └─────────────────────── folo-omni ───────────────────────────┘
      │                                                             │
@@ -50,10 +50,10 @@ table in [The crates](#the-crates) lists them all).
      └──► folo-gpu ──┴──► folo-core ◄──────────────────────────────┘
 
  Among the edges not drawn: folo-api is a direct dependency of folo-cli, folo-mcp, folo-server, folo-cloud,
- folo-bench, folo-vision, folo-world, folo-omni, folo-wasm and folo-desktop; folo-server also uses folo-world
- and folo-omni (for `/api/world` and `/api/rl`); folo-omni also uses folo-nn,
- folo-gpu, folo-data and folo-core; folo-wasm and folo-desktop also use folo-nn,
- folo-gpu, folo-data and folo-core. folo-test-support is a dev-dependency only.
+ folo-bench, folo-vision, folo-world, folo-omni, folo-wasm, folo-ffi and folo-desktop; folo-server also uses
+ folo-world and folo-omni (for `/api/world` and `/api/rl`); folo-omni also uses folo-nn, folo-gpu, folo-data and
+ folo-core; folo-wasm, folo-ffi and folo-desktop also use folo-nn, folo-gpu, folo-data and folo-core.
+ folo-test-support is a dev-dependency only.
 ```
 
 The running processes. `┄` lines are not cargo dependencies: they are HTTP, SSE, stdio or spawned processes.
@@ -436,6 +436,13 @@ RGBA→planar-`f32` letterboxing in `src/simd/` and candidate-first decode). `Fo
 optional shadow environment frames for Real vs Model split-screen), and `FoloOmni` adds browser temporal detection,
 rollouts, anticipation, and MPC planning, so Studio and web pages can run detection, world models, and Omni in the
 browser. `scripts/build-wasm.sh` builds it into `web/public/folo-wasm/`.
+
+### folo-ffi
+Versioned, panic-safe native C99/C++ ABI shared library ([FFI.md](FFI.md): `include/folo.h`, ownership rules, JSON
+schemas and C example). `crates/folo-ffi` compiles as `cdylib` + `rlib` with zero CPython or external ML framework
+linker dependencies, wrapping `folo_vision::Predictor`, `folo_vision::preset` profiling, `folo_vision::ByteTracker`,
+`folo_gpu` device discovery/registration, and `.folo`/ONNX export behind `catch_unwind` FFI guards, thread-local
+errors, and thread-safe opaque handle registries (`FoloDetector`, `FoloTracker`).
 
 ## The service crates
 How they fit together, with the server's internals: [SERVER.md](SERVER.md).

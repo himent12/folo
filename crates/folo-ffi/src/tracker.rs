@@ -21,7 +21,7 @@ fn trackers() -> &'static RwLock<HashMap<usize, Arc<TrackerHandle>>> {
 
 pub(crate) fn create_tracker(cfg: TrackConfig) -> FfiResult<*mut FoloTracker> {
     let tracker = ByteTracker::new(cfg).map_err(FfiError::from_vision)?;
-    let token = next_handle_token();
+    let token = next_handle_token()?;
     trackers()
         .write()
         .unwrap_or_else(|e| e.into_inner())
@@ -29,7 +29,7 @@ pub(crate) fn create_tracker(cfg: TrackConfig) -> FfiResult<*mut FoloTracker> {
     Ok(std::ptr::without_provenance_mut(token))
 }
 
-fn lookup_tracker(ptr: *const FoloTracker) -> FfiResult<Arc<TrackerHandle>> {
+pub(crate) fn lookup_tracker(ptr: *const FoloTracker) -> FfiResult<Arc<TrackerHandle>> {
     if ptr.is_null() {
         return Err(FfiError::invalid_handle("tracker"));
     }
@@ -71,11 +71,10 @@ struct TrackListJson {
     tracks: Vec<TrackEntryJson>,
 }
 
-pub(crate) fn update_tracker(
-    ptr: *mut FoloTracker,
+pub(crate) fn update_tracker_handle(
+    handle: &TrackerHandle,
     detections: &[FoloDetection],
 ) -> FfiResult<*mut FoloTrackList> {
-    let handle = lookup_tracker(ptr)?;
     let dets: Vec<Detection> = detections
         .iter()
         .map(|d| Detection { bbox: Xyxy::new(d.x1, d.y1, d.x2, d.y2), score: d.score, class: d.class_id })

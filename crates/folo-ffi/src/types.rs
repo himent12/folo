@@ -1,11 +1,11 @@
-//! C-compatible `#[repr(C)]` FFI structs, lifetime cleanup, and checked image-view decoding.
+//! C-compatible `#[repr(C)]` FFI structs, RAII-staged allocation/cleanup, and checked image-view decoding.
 
 use std::ffi::{CString, c_char};
 
 use folo_data::Image;
 use folo_vision::{Detection, Prediction, TrackedDetection};
 
-use crate::error::{FfiError, FfiResult, LiveSet, alloc_struct_cstring};
+use crate::error::{FfiError, FfiResult, make_cstring};
 
 /// Maximum single raw image buffer accepted across FFI (256 MiB, preventing pathological allocations).
 const MAX_IMAGE_BYTES: usize = 256 * 1024 * 1024;
@@ -71,7 +71,7 @@ impl From<folo_vision::Timing> for FoloTiming {
     }
 }
 
-/// Single-image prediction result (free with `folo_prediction_free`).
+/// Single-image prediction result (free at most once with `folo_prediction_free`).
 #[repr(C)]
 pub struct FoloPrediction {
     /// Original image width in pixels.
@@ -85,10 +85,10 @@ pub struct FoloPrediction {
     /// Per-stage timing breakdown.
     pub timing: FoloTiming,
     /// Full structured JSON response (owned by this struct; do not pass to `folo_string_free`).
-    pub json: *mut c_char,
+    pub json: *const c_char,
 }
 
-/// Batch prediction result (free with `folo_batch_prediction_free`).
+/// Batch prediction result (free at most once with `folo_batch_prediction_free`).
 #[repr(C)]
 pub struct FoloBatchPrediction {
     /// Owned array of `count` predictions (NULL when `count == 0`).
@@ -96,7 +96,7 @@ pub struct FoloBatchPrediction {
     /// Number of entries in `items`.
     pub count: usize,
     /// Full batch JSON response (owned by this struct; do not pass to `folo_string_free`).
-    pub json: *mut c_char,
+    pub json: *const c_char,
 }
 
 /// Borrowed HWC `u8` image buffer view (`channels` = 3 RGB or 4 RGBA, optional row stride).
@@ -157,7 +157,7 @@ impl From<&TrackedDetection> for FoloTrackedDetection {
     }
 }
 
-/// Active tracks returned by `folo_tracker_update` (free with `folo_track_list_free`).
+/// Active tracks returned by `folo_tracker_update` (free at most once with `folo_track_list_free`).
 #[repr(C)]
 pub struct FoloTrackList {
     /// Owned array of `count` tracked detections (NULL when `count == 0`).
@@ -167,19 +167,51 @@ pub struct FoloTrackList {
     /// Tracker frame counter after this update.
     pub frame_id: u64,
     /// Full structured JSON response (owned by this struct; do not pass to `folo_string_free`).
-    pub json: *mut c_char,
+    pub json: *const c_char,
 }
 
-static LIVE_PREDICTIONS: LiveSet = LiveSet::new();
-static LIVE_BATCHES: LiveSet = LiveSet::new();
-static LIVE_TRACK_LISTS: LiveSet = LiveSet::new();
+/// Safe RAII staging representation of one [`FoloPrediction`] so fallible serialization/CString steps
+/// can never leak raw heap pointers on error or unwind.
+pub(crate) struct StagedPrediction {
+    width: u32,
+    height: u32,
+    timing: FoloTiming,
+    detections: Box<[FoloDetection]>,
+    json: CString,
+}
 
-fn boxed_slice_into_raw<T>(vec: Vec<T>) -> (*mut T, usize) {
-    if vec.is_empty() {
+impl StagedPrediction {
+    pub(crate) fn new(pred: &Prediction, json_str: String) -> FfiResult<Self> {
+        let json = make_cstring(json_str)?;
+        let detections: Box<[FoloDetection]> = pred.detections.iter().map(FoloDetection::from).collect();
+        Ok(Self {
+            width: pred.width,
+            height: pred.height,
+            timing: FoloTiming::from(pred.timing),
+            detections,
+            json,
+        })
+    }
+
+    fn into_raw_struct(self) -> FoloPrediction {
+        let (detections, num_detections) = boxed_slice_into_raw(self.detections);
+        let json = self.json.into_raw().cast_const();
+        FoloPrediction {
+            width: self.width,
+            height: self.height,
+            detections,
+            num_detections,
+            timing: self.timing,
+            json,
+        }
+    }
+}
+
+fn boxed_slice_into_raw<T>(slice: Box<[T]>) -> (*mut T, usize) {
+    let len = slice.len();
+    if len == 0 {
         return (std::ptr::null_mut(), 0);
     }
-    let slice: Box<[T]> = vec.into_boxed_slice();
-    let len = slice.len();
     let ptr = Box::into_raw(slice) as *mut T;
     (ptr, len)
 }
@@ -191,129 +223,108 @@ unsafe fn free_boxed_slice<T>(ptr: *mut T, len: usize) {
     }
 }
 
-unsafe fn free_struct_cstring(ptr: *mut c_char) {
+unsafe fn free_struct_cstring(ptr: *const c_char) {
     if !ptr.is_null() {
-        // SAFETY: `ptr` came from `CString::into_raw` in `alloc_struct_cstring`.
-        let _ = unsafe { CString::from_raw(ptr) };
+        // SAFETY: `ptr` came from `CString::into_raw` in this module and has not been freed.
+        let _ = unsafe { CString::from_raw(ptr.cast_mut()) };
     }
 }
 
-/// Build an unboxed [`FoloPrediction`] (used both standalone and inside [`FoloBatchPrediction`]).
-pub(crate) fn build_prediction_struct(pred: &Prediction, json_str: String) -> FfiResult<FoloPrediction> {
-    let json = alloc_struct_cstring(json_str)?;
-    let dets: Vec<FoloDetection> = pred.detections.iter().map(FoloDetection::from).collect();
-    let (detections, num_detections) = boxed_slice_into_raw(dets);
-    Ok(FoloPrediction {
-        width: pred.width,
-        height: pred.height,
-        detections,
-        num_detections,
-        timing: FoloTiming::from(pred.timing),
-        json,
-    })
-}
-
-/// Box a [`FoloPrediction`] and track it for safe freeing via [`free_prediction`].
+/// Box a single [`FoloPrediction`] cleanly (infallible once [`StagedPrediction`] succeeds).
 pub(crate) fn alloc_prediction(pred: &Prediction, json_str: String) -> FfiResult<*mut FoloPrediction> {
-    let raw = Box::into_raw(Box::new(build_prediction_struct(pred, json_str)?));
-    LIVE_PREDICTIONS.insert(raw as usize);
-    Ok(raw)
+    let staged = StagedPrediction::new(pred, json_str)?;
+    Ok(Box::into_raw(Box::new(staged.into_raw_struct())))
 }
 
 unsafe fn drop_prediction_fields(pred: &mut FoloPrediction) {
-    // SAFETY: `detections`/`num_detections` and `json` were allocated by `build_prediction_struct`.
+    // SAFETY: `detections`/`num_detections` and `json` were allocated by `StagedPrediction::into_raw_struct`.
     unsafe {
         free_boxed_slice(pred.detections, pred.num_detections);
         free_struct_cstring(pred.json);
     }
     pred.detections = std::ptr::null_mut();
     pred.num_detections = 0;
-    pred.json = std::ptr::null_mut();
+    pred.json = std::ptr::null();
 }
 
-/// Frees a [`FoloPrediction`] allocated by [`alloc_prediction`]. Safe on NULL and double-free.
-pub(crate) fn free_prediction(ptr: *mut FoloPrediction) {
+/// Frees a [`FoloPrediction`] allocated by [`alloc_prediction`]. Safe on NULL; free non-null pointers at most once.
+///
+/// # Safety
+/// `ptr` must be NULL or a live pointer previously returned by [`alloc_prediction`].
+pub(crate) unsafe fn free_prediction(ptr: *mut FoloPrediction) {
     if ptr.is_null() {
         return;
     }
-    if LIVE_PREDICTIONS.remove(ptr as usize) {
-        // SAFETY: `ptr` was allocated by `alloc_prediction` and removed from `LIVE_PREDICTIONS` once.
-        let mut boxed = unsafe { Box::from_raw(ptr) };
-        // SAFETY: Fields were populated by `build_prediction_struct`.
-        unsafe { drop_prediction_fields(&mut boxed) };
-    }
+    // SAFETY: Caller guarantees `ptr` was returned by `alloc_prediction` and has not been freed.
+    let mut boxed = unsafe { Box::from_raw(ptr) };
+    // SAFETY: Fields were populated by `StagedPrediction::into_raw_struct`.
+    unsafe { drop_prediction_fields(&mut boxed) };
 }
 
-/// Box a [`FoloBatchPrediction`] and track it for safe freeing via [`free_batch_prediction`].
+/// Box a [`FoloBatchPrediction`] from already-staged items and batch JSON (zero leak on any error).
 pub(crate) fn alloc_batch_prediction(
-    items_vec: Vec<FoloPrediction>,
-    json_str: String,
+    staged_items: Vec<StagedPrediction>,
+    batch_json: String,
 ) -> FfiResult<*mut FoloBatchPrediction> {
-    let json = match alloc_struct_cstring(json_str) {
-        Ok(ptr) => ptr,
-        Err(e) => {
-            for mut item in items_vec {
-                // SAFETY: Each item was produced by `build_prediction_struct`.
-                unsafe { drop_prediction_fields(&mut item) };
-            }
-            return Err(e);
-        }
-    };
-    let (items, count) = boxed_slice_into_raw(items_vec);
-    let raw = Box::into_raw(Box::new(FoloBatchPrediction { items, count, json }));
-    LIVE_BATCHES.insert(raw as usize);
-    Ok(raw)
+    let batch_cstr = make_cstring(batch_json)?;
+    // From here on, conversions into raw pointers are infallible (except Box allocation).
+    let raw_items: Box<[FoloPrediction]> =
+        staged_items.into_iter().map(StagedPrediction::into_raw_struct).collect();
+    let (items, count) = boxed_slice_into_raw(raw_items);
+    let json = batch_cstr.into_raw().cast_const();
+    Ok(Box::into_raw(Box::new(FoloBatchPrediction { items, count, json })))
 }
 
-/// Frees a [`FoloBatchPrediction`] and all owned [`FoloPrediction`] items. Safe on NULL and double-free.
-pub(crate) fn free_batch_prediction(ptr: *mut FoloBatchPrediction) {
+/// Frees a [`FoloBatchPrediction`] and all owned [`FoloPrediction`] items. Safe on NULL; free at most once.
+///
+/// # Safety
+/// `ptr` must be NULL or a live pointer previously returned by [`alloc_batch_prediction`].
+pub(crate) unsafe fn free_batch_prediction(ptr: *mut FoloBatchPrediction) {
     if ptr.is_null() {
         return;
     }
-    if LIVE_BATCHES.remove(ptr as usize) {
-        // SAFETY: `ptr` was allocated by `alloc_batch_prediction` and removed once.
-        let boxed = unsafe { Box::from_raw(ptr) };
-        if !boxed.items.is_null() && boxed.count > 0 {
-            // SAFETY: `items` and `count` came from `boxed_slice_into_raw`.
-            let mut slice =
-                unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(boxed.items, boxed.count)) };
-            for item in slice.iter_mut() {
-                // SAFETY: Each item was produced by `build_prediction_struct`.
-                unsafe { drop_prediction_fields(item) };
-            }
+    // SAFETY: Caller guarantees `ptr` was returned by `alloc_batch_prediction` and has not been freed.
+    let boxed = unsafe { Box::from_raw(ptr) };
+    if !boxed.items.is_null() && boxed.count > 0 {
+        // SAFETY: `items` and `count` came from `boxed_slice_into_raw`.
+        let mut slice =
+            unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(boxed.items, boxed.count)) };
+        for item in slice.iter_mut() {
+            // SAFETY: Each item was produced by `StagedPrediction::into_raw_struct`.
+            unsafe { drop_prediction_fields(item) };
         }
-        // SAFETY: `json` came from `alloc_struct_cstring`.
-        unsafe { free_struct_cstring(boxed.json) };
     }
+    // SAFETY: `json` came from `CString::into_raw`.
+    unsafe { free_struct_cstring(boxed.json) };
 }
 
-/// Box a [`FoloTrackList`] and track it for safe freeing via [`free_track_list`].
+/// Box a [`FoloTrackList`] with RAII staging so no raw pointer leaks on failure.
 pub(crate) fn alloc_track_list(
     tracks_vec: &[TrackedDetection],
     frame_id: u64,
     json_str: String,
 ) -> FfiResult<*mut FoloTrackList> {
-    let json = alloc_struct_cstring(json_str)?;
-    let converted: Vec<FoloTrackedDetection> = tracks_vec.iter().map(FoloTrackedDetection::from).collect();
+    let cstr = make_cstring(json_str)?;
+    let converted: Box<[FoloTrackedDetection]> = tracks_vec.iter().map(FoloTrackedDetection::from).collect();
     let (tracks, count) = boxed_slice_into_raw(converted);
-    let raw = Box::into_raw(Box::new(FoloTrackList { tracks, count, frame_id, json }));
-    LIVE_TRACK_LISTS.insert(raw as usize);
-    Ok(raw)
+    let json = cstr.into_raw().cast_const();
+    Ok(Box::into_raw(Box::new(FoloTrackList { tracks, count, frame_id, json })))
 }
 
-/// Frees a [`FoloTrackList`] allocated by [`alloc_track_list`]. Safe on NULL and double-free.
-pub(crate) fn free_track_list(ptr: *mut FoloTrackList) {
+/// Frees a [`FoloTrackList`] allocated by [`alloc_track_list`]. Safe on NULL; free at most once.
+///
+/// # Safety
+/// `ptr` must be NULL or a live pointer previously returned by [`alloc_track_list`].
+pub(crate) unsafe fn free_track_list(ptr: *mut FoloTrackList) {
     if ptr.is_null() {
         return;
     }
-    if LIVE_TRACK_LISTS.remove(ptr as usize) {
-        // SAFETY: `ptr` was allocated by `alloc_track_list` and removed once.
-        let boxed = unsafe { Box::from_raw(ptr) };
-        // SAFETY: `tracks`/`count` and `json` were allocated by `alloc_track_list`.
-        unsafe {
-            free_boxed_slice(boxed.tracks, boxed.count);
-            free_struct_cstring(boxed.json);
-        }
+    // SAFETY: Caller guarantees `ptr` was returned by `alloc_track_list` and has not been freed.
+    let boxed = unsafe { Box::from_raw(ptr) };
+    // SAFETY: `tracks`/`count` and `json` were allocated by `alloc_track_list`.
+    unsafe {
+        free_boxed_slice(boxed.tracks, boxed.count);
+        free_struct_cstring(boxed.json);
     }
 }
 
@@ -458,7 +469,6 @@ mod tests {
     #[test]
     fn image_view_checks_null_zero_overflow_channels_and_stride() {
         let buf = [10u8, 20, 30, 255, 40, 50, 60, 128];
-        // Null data
         let err = unsafe {
             image_from_view(&FoloImageView {
                 data: std::ptr::null(),
@@ -472,13 +482,11 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.status, FoloStatus::NullPointer);
 
-        // Zero width / height
         let err = unsafe { image_from_rgb(buf.as_ptr(), 0, 0, 1) }.unwrap_err();
         assert_eq!(err.status, FoloStatus::InvalidImage);
         let err = unsafe { image_from_rgb(buf.as_ptr(), 0, 1, 0) }.unwrap_err();
         assert_eq!(err.status, FoloStatus::InvalidImage);
 
-        // Invalid channel count
         let err = unsafe {
             image_from_view(&FoloImageView {
                 data: buf.as_ptr(),
@@ -492,11 +500,9 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.status, FoloStatus::InvalidImage);
 
-        // Dimension overflow
         let err = unsafe { image_from_rgb(buf.as_ptr(), buf.len(), u32::MAX, u32::MAX) }.unwrap_err();
         assert_eq!(err.status, FoloStatus::InvalidImage);
 
-        // Stride smaller than row
         let err = unsafe {
             image_from_view(&FoloImageView {
                 data: buf.as_ptr(),
@@ -510,12 +516,10 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.status, FoloStatus::InvalidImage);
 
-        // Valid RGBA strip
         let img = unsafe { image_from_rgba(buf.as_ptr(), buf.len(), 2, 1) }.unwrap();
         assert_eq!((img.width, img.height), (2, 1));
         assert_eq!(img.data, vec![10, 20, 30, 40, 50, 60]);
 
-        // Valid strided RGB (2 rows of width 1 with stride 4)
         let strided = [1u8, 2, 3, 99, 4, 5, 6, 88];
         let img = unsafe {
             image_from_view(&FoloImageView {

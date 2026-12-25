@@ -50,10 +50,7 @@ fn tracker_matches_rust_bytetrack_and_resets_cleanly() {
         assert_eq!(got[0].class_id, want[0].class_id);
         assert_eq!(got[0].x1.to_bits(), want[0].bbox.x1.to_bits());
         assert_eq!(borrow_json(tl.json)["tracks"][0]["track_id"], want[0].track_id);
-        unsafe {
-            folo_track_list_free(list);
-            folo_track_list_free(list); // double-free safe
-        }
+        unsafe { folo_track_list_free(list) };
     }
 
     // Empty frame (coasting): NULL pointer with count 0 succeeds cleanly.
@@ -78,6 +75,33 @@ fn tracker_matches_rust_bytetrack_and_resets_cleanly() {
     unsafe {
         folo_track_list_free(list);
         folo_tracker_free(trk);
+    }
+
+    // Exercise ByteTrack auto-clamping (high_thresh=0.05 clamps default low_thresh<=0.05), min_hits=2,
+    // class_aware=false, and malformed NaN/inverted detection boxes without panicking.
+    let edge_opts = cstr(r#"{"high_thresh":0.05,"min_hits":2,"class_aware":false}"#);
+    let mut trk2: *mut FoloTracker = ptr::null_mut();
+    assert_eq!(unsafe { folo_tracker_new(edge_opts.as_ptr(), &mut trk2) }, FoloStatus::Ok.code());
+    let f1 = [
+        fdet(10.0, 10.0, 50.0, 50.0, 0.80, 0),
+        fdet(f32::NAN, 0.0, 10.0, 10.0, 0.90, 0),
+        fdet(60.0, 60.0, 20.0, 20.0, 0.90, 0),
+    ];
+    let mut l1: *mut FoloTrackList = ptr::null_mut();
+    assert_eq!(unsafe { folo_tracker_update(trk2, f1.as_ptr(), f1.len(), &mut l1) }, FoloStatus::Ok.code());
+    assert_eq!(unsafe { &*l1 }.count, 0, "min_hits=2 keeps tentative track unconfirmed on frame 1");
+    unsafe { folo_track_list_free(l1) };
+
+    // Frame 2 with different class_id (class_aware=false) confirms the same track!
+    let f2 = [fdet(12.0, 11.0, 52.0, 51.0, 0.85, 7)];
+    let mut l2: *mut FoloTrackList = ptr::null_mut();
+    assert_eq!(unsafe { folo_tracker_update(trk2, f2.as_ptr(), f2.len(), &mut l2) }, FoloStatus::Ok.code());
+    let tl2 = unsafe { &*l2 };
+    assert_eq!(tl2.count, 1);
+    assert_eq!(unsafe { &*tl2.tracks }.hits, 2);
+    unsafe {
+        folo_track_list_free(l2);
+        folo_tracker_free(trk2);
     }
 }
 
@@ -204,5 +228,52 @@ fn export_v1_and_v2_formats_preserve_coco_fit_and_validate_options() {
         assert_eq!(onnx_json["dynamic_batch"], true);
         assert!(onnx_json["bytes"].as_u64().unwrap() > 100);
         assert!(onnx_dst.exists());
+
+        // ONNX export with decode=true, half=true, and atomic overwrite of existing onnx_dst!
+        let dec_opts = cstr(r#"{"imgsz":64,"decode":true,"half":true,"max_det":20}"#);
+        let mut dec_summary: *mut c_char = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                folo_export(
+                    path_cstr(&stamped_src).as_ptr(),
+                    cstr("onnx").as_ptr(),
+                    path_cstr(&onnx_dst).as_ptr(),
+                    dec_opts.as_ptr(),
+                    &mut dec_summary,
+                )
+            },
+            FoloStatus::Ok.code(),
+            "{tag} onnx decode+half overwrite"
+        );
+        let dec_json = take_json(dec_summary);
+        assert_eq!(dec_json["dtype"], "f16");
+        assert_eq!(dec_json["decode"], true);
+
+        // Mutually exclusive batch + dynamic_batch and directory output_path fail cleanly.
+        let conflict = cstr(r#"{"batch":2,"dynamic_batch":true}"#);
+        assert_eq!(
+            unsafe {
+                folo_export(
+                    path_cstr(&stamped_src).as_ptr(),
+                    cstr("onnx").as_ptr(),
+                    path_cstr(&dir.join(format!("{tag}-conflict.onnx"))).as_ptr(),
+                    conflict.as_ptr(),
+                    ptr::null_mut(),
+                )
+            },
+            FoloStatus::InvalidConfig.code()
+        );
+        assert_eq!(
+            unsafe {
+                folo_export(
+                    path_cstr(&stamped_src).as_ptr(),
+                    cstr("folo").as_ptr(),
+                    path_cstr(dir.path()).as_ptr(),
+                    ptr::null(),
+                    ptr::null_mut(),
+                )
+            },
+            FoloStatus::InvalidConfig.code()
+        );
     }
 }

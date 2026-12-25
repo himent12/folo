@@ -85,7 +85,7 @@ fn null_pointers_invalid_utf8_and_invalid_handles() {
         FoloStatus::InvalidHandle.code()
     );
 
-    // Cross-type handle confusion: tracker handle passed to detector API must be rejected cleanly.
+    // Cross-type handle confusion: tracker handle passed to detector API and detector handle passed to tracker API.
     let mut trk: *mut FoloTracker = ptr::null_mut();
     assert_eq!(unsafe { folo_tracker_new(ptr::null(), &mut trk) }, FoloStatus::Ok.code());
     assert_eq!(
@@ -93,12 +93,27 @@ fn null_pointers_invalid_utf8_and_invalid_handles() {
         FoloStatus::InvalidHandle.code()
     );
 
-    // Freeing a detector handle twice and using after free
+    // Tracker update must validate the tracker handle BEFORE inspecting detections pointer.
+    let mut list: *mut FoloTrackList = ptr::null_mut();
+    assert_eq!(
+        unsafe { folo_tracker_update(ptr::null_mut(), ptr::null(), 1, &mut list) },
+        FoloStatus::InvalidHandle.code()
+    );
+    assert!(list.is_null());
+
+    // Load a real detector and verify cross-type detector -> tracker rejection too.
     assert_eq!(
         unsafe { folo_detector_load(model_c.as_ptr(), cpu_opts.as_ptr(), &mut det) },
         FoloStatus::Ok.code()
     );
     assert!(!det.is_null());
+    assert_eq!(unsafe { folo_tracker_reset(det.cast::<FoloTracker>()) }, FoloStatus::InvalidHandle.code());
+    assert_eq!(
+        unsafe { folo_tracker_update(det.cast::<FoloTracker>(), ptr::null(), 0, &mut list) },
+        FoloStatus::InvalidHandle.code()
+    );
+
+    // Freeing a detector handle twice and using after free
     unsafe {
         folo_detector_free(det);
         folo_detector_free(det); // double-free safe
@@ -203,24 +218,48 @@ fn buffer_overflow_bad_options_and_export_null_validation() {
         );
     }
 
-    // Batch NULL array with count > 0
+    // Batch NULL array with small, huge (1 << 40), and usize::MAX counts must never OOM-abort or panic!
     let mut batch: *mut FoloBatchPrediction = ptr::null_mut();
+    let huge_counts: &[usize] =
+        if usize::BITS >= 64 { &[1, 1usize << 40, usize::MAX] } else { &[1, usize::MAX] };
+    for &cnt in huge_counts {
+        assert_eq!(
+            unsafe { folo_detector_predict_batch_files(det, ptr::null(), cnt, ptr::null(), &mut batch) },
+            FoloStatus::NullPointer.code(),
+            "batch_files(NULL, {cnt}) must return NullPointer"
+        );
+        assert!(batch.is_null());
+        assert_eq!(
+            unsafe { folo_detector_predict_batch_rgb(det, ptr::null(), cnt, ptr::null(), &mut batch) },
+            FoloStatus::NullPointer.code(),
+            "batch_rgb(NULL, {cnt}) must return NullPointer"
+        );
+        assert!(batch.is_null());
+    }
+    // Non-NULL array with overflowing count must return InvalidConfig (never panic or abort).
+    let dummy_path_ptr: *const c_char = model_c.as_ptr();
     assert_eq!(
-        unsafe { folo_detector_predict_batch_files(det, ptr::null(), 1, ptr::null(), &mut batch) },
-        FoloStatus::NullPointer.code()
-    );
-    assert_eq!(
-        unsafe { folo_detector_predict_batch_rgb(det, ptr::null(), 1, ptr::null(), &mut batch) },
-        FoloStatus::NullPointer.code()
-    );
-
-    // Profile bad options
-    let mut prof: *mut c_char = ptr::null_mut();
-    let bad_budget = cstr(r#"{"budget_ms":-1.0}"#);
-    assert_eq!(
-        unsafe { folo_detector_profile_file(det, ptr::null(), bad_budget.as_ptr(), &mut prof) },
+        unsafe {
+            folo_detector_predict_batch_files(det, &dummy_path_ptr, usize::MAX, ptr::null(), &mut batch)
+        },
         FoloStatus::InvalidConfig.code()
     );
+    assert!(batch.is_null());
+    assert_eq!(
+        unsafe { folo_detector_predict_batch_rgb(det, &bad_view, usize::MAX, ptr::null(), &mut batch) },
+        FoloStatus::InvalidConfig.code()
+    );
+    assert!(batch.is_null());
+
+    // Profile bad options must fail BEFORE touching disk (even when image_path does not exist).
+    let mut prof: *mut c_char = ptr::null_mut();
+    let bad_budget = cstr(r#"{"budget_ms":-1.0}"#);
+    let missing_path = path_cstr(&dir.join("does-not-exist.png"));
+    assert_eq!(
+        unsafe { folo_detector_profile_file(det, missing_path.as_ptr(), bad_budget.as_ptr(), &mut prof) },
+        FoloStatus::InvalidConfig.code()
+    );
+    assert!(prof.is_null());
     assert_eq!(
         unsafe { folo_detector_profile_rgb(det, ptr::null(), 3, 1, 1, ptr::null(), &mut prof) },
         FoloStatus::NullPointer.code()

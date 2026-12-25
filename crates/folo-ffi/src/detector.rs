@@ -10,23 +10,54 @@ use folo_api::{EffectiveInference, ImageSize, InferenceProfileReport, ScoredBox}
 use folo_core::Device;
 use folo_data::Image;
 use folo_nn::io::ModelFile;
+use folo_vision::model::HeadMode;
 use folo_vision::model::quant::Calibration;
-use folo_vision::preset::{CheckpointProfile, ResolvedInference, profile_predictor};
+use folo_vision::preset::{CheckpointProfile, ResolvedInference, profile_predictor, resolve_all_presets};
 use folo_vision::{Detector, PredictConfig, Prediction, Predictor};
 use serde::Serialize;
 
-use crate::device::{adapter_name, resolve_target};
+use crate::device::{adapter_name, resolve_target, tensor_core_info};
 use crate::error::{FfiError, FfiResult};
 use crate::options::{LoadOptions, MAX_MATRIX_NMS_CANDIDATES, PredictOptions, ProfileOptions};
 use crate::types::{
-    FoloBatchPrediction, FoloDetector, FoloPrediction, alloc_batch_prediction, alloc_prediction,
-    build_prediction_struct,
+    FoloBatchPrediction, FoloDetector, FoloPrediction, StagedPrediction, alloc_batch_prediction,
+    alloc_prediction,
 };
 
 struct DetectorInner {
     predictor: Predictor,
     default_imgsz: u32,
+    model_imgsz: u32,
+    default_head: HeadMode,
     precision_fallback: Option<String>,
+}
+
+impl DetectorInner {
+    fn checkpoint_profile(&self) -> CheckpointProfile {
+        let mut cp = CheckpointProfile::from_detector(self.predictor.detector());
+        cp.default_head = self.default_head;
+        cp.imgsz = self.model_imgsz;
+        cp
+    }
+
+    fn restore_default_head(&mut self) {
+        if self.predictor.detector().head_mode() != self.default_head {
+            let mut cfg = self.predictor.config().clone();
+            cfg.head = Some(self.default_head);
+            let _ = self.predictor.set_config(cfg);
+        }
+    }
+}
+
+/// RAII guard restoring the detector's load-time `default_head` on every exit path (normal, error, or panic).
+struct HeadRestoreGuard<'a> {
+    inner: &'a mut DetectorInner,
+}
+
+impl Drop for HeadRestoreGuard<'_> {
+    fn drop(&mut self) {
+        self.inner.restore_default_head();
+    }
 }
 
 /// Thread-safe handle payload stored in the global detector table.
@@ -34,12 +65,21 @@ pub(crate) struct DetectorHandle {
     inner: Mutex<DetectorInner>,
 }
 
+const MAX_HANDLE_ID: usize = usize::MAX >> 3;
 static NEXT_HANDLE_ID: AtomicUsize = AtomicUsize::new(1);
 
-pub(crate) fn next_handle_token() -> usize {
-    let id = NEXT_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
-    // Shifted left by 3 so the opaque token is always non-zero and 8-byte aligned.
-    id.checked_shl(3).expect("FFI handle space exhausted")
+/// Allocates a unique, non-zero, 8-byte-aligned handle token that never wraps or collides.
+pub(crate) fn next_handle_token() -> FfiResult<usize> {
+    let mut cur = NEXT_HANDLE_ID.load(Ordering::Relaxed);
+    loop {
+        if cur > MAX_HANDLE_ID {
+            return Err(FfiError::internal("FFI handle space exhausted"));
+        }
+        match NEXT_HANDLE_ID.compare_exchange_weak(cur, cur + 1, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(id) => return Ok(id << 3),
+            Err(observed) => cur = observed,
+        }
+    }
 }
 
 fn detectors() -> &'static RwLock<HashMap<usize, Arc<DetectorHandle>>> {
@@ -47,10 +87,10 @@ fn detectors() -> &'static RwLock<HashMap<usize, Arc<DetectorHandle>>> {
     TABLE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-pub(crate) fn insert_detector(handle: DetectorHandle) -> *mut FoloDetector {
-    let token = next_handle_token();
+pub(crate) fn insert_detector(handle: DetectorHandle) -> FfiResult<*mut FoloDetector> {
+    let token = next_handle_token()?;
     detectors().write().unwrap_or_else(|e| e.into_inner()).insert(token, Arc::new(handle));
-    std::ptr::without_provenance_mut(token)
+    Ok(std::ptr::without_provenance_mut(token))
 }
 
 pub(crate) fn lookup_detector(ptr: *const FoloDetector) -> FfiResult<Arc<DetectorHandle>> {
@@ -116,7 +156,9 @@ pub(crate) fn load_detector(path: &Path, opts: &LoadOptions) -> FfiResult<Detect
         Detector::from_file_for_inference(&file, target.device, dtype).map_err(FfiError::from_nn)?
     };
 
-    let default_imgsz = opts.imgsz.unwrap_or_else(|| model.imgsz());
+    let model_imgsz = model.imgsz();
+    let default_head = model.head_mode();
+    let default_imgsz = opts.imgsz.unwrap_or(model_imgsz);
     let base_cfg = PredictConfig { imgsz: default_imgsz, ..PredictConfig::default() };
     let predictor = Predictor::from_detector(model, base_cfg).map_err(FfiError::from_vision)?;
 
@@ -124,6 +166,8 @@ pub(crate) fn load_detector(path: &Path, opts: &LoadOptions) -> FfiResult<Detect
         inner: Mutex::new(DetectorInner {
             predictor,
             default_imgsz,
+            model_imgsz,
+            default_head,
             precision_fallback: target.precision_fallback,
         }),
     })
@@ -137,6 +181,9 @@ struct DetectorInfoJson {
     task: &'static str,
     device: String,
     adapter: Option<String>,
+    tensor_cores: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tensor_cores_status: Option<String>,
     precision: String,
     precision_fallback: Option<String>,
     imgsz: u32,
@@ -156,8 +203,9 @@ struct DetectorInfoJson {
 pub(crate) fn detector_info_json(handle: &DetectorHandle) -> FfiResult<String> {
     let guard = handle.inner.lock().unwrap_or_else(|e| e.into_inner());
     let det = guard.predictor.detector();
-    let cp = CheckpointProfile::from_detector(det);
-    let tier = cp.tier_for(det.head_mode());
+    let cp = guard.checkpoint_profile();
+    let tier = cp.tier_for(guard.default_head);
+    let (tensor_cores, tensor_cores_status) = tensor_core_info(det.device());
     let info = DetectorInfoJson {
         arch: det.arch(),
         family: det.family().to_string(),
@@ -165,14 +213,16 @@ pub(crate) fn detector_info_json(handle: &DetectorHandle) -> FfiResult<String> {
         task: "detect",
         device: det.device().to_string(),
         adapter: adapter_name(det.device()),
+        tensor_cores,
+        tensor_cores_status,
         precision: precision_str(&guard.predictor).to_string(),
         precision_fallback: guard.precision_fallback.clone(),
         imgsz: guard.default_imgsz,
-        model_imgsz: det.imgsz(),
+        model_imgsz: guard.model_imgsz,
         in_channels: det.in_channels(),
         num_classes: det.num_classes(),
         classes: det.classes().to_vec(),
-        head_mode: det.head_mode().as_str().to_string(),
+        head_mode: guard.default_head.as_str().to_string(),
         has_o2o: det.has_o2o(),
         has_iou_head: det.has_iou_head(),
         coco_fit: det.coco_fit(),
@@ -190,6 +240,8 @@ struct PredictionJson {
     device: String,
     precision: String,
     effective: EffectiveInference,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    iou_rank_blend: Option<f32>,
 }
 
 #[derive(Serialize)]
@@ -198,6 +250,8 @@ struct BatchPredictionJson {
     device: String,
     precision: String,
     effective: EffectiveInference,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    iou_rank_blend: Option<f32>,
     results: Vec<PredictionJson>,
 }
 
@@ -223,6 +277,7 @@ fn prediction_json_object(
     device: &str,
     precision: &str,
     effective: &EffectiveInference,
+    iou_rank_blend: Option<f32>,
 ) -> PredictionJson {
     PredictionJson {
         image: ImageSize { width: pred.width, height: pred.height },
@@ -231,6 +286,7 @@ fn prediction_json_object(
         device: device.to_string(),
         precision: precision.to_string(),
         effective: effective.clone(),
+        iou_rank_blend,
     }
 }
 
@@ -242,17 +298,18 @@ pub(crate) fn predict_image_owned(
     extra_decode_ms: f64,
 ) -> FfiResult<*mut FoloPrediction> {
     let mut guard = handle.inner.lock().unwrap_or_else(|e| e.into_inner());
-    let profile = CheckpointProfile::from_detector(guard.predictor.detector());
+    let profile = guard.checkpoint_profile();
     let (resolved, per_class_conf) = opts.resolve(&profile, guard.default_imgsz)?;
+    let restore = HeadRestoreGuard { inner: &mut guard };
     apply_predict_settings(
-        &mut guard.predictor,
+        &mut restore.inner.predictor,
         &resolved,
         per_class_conf,
         opts.conf_inclusive,
         opts.detailed_timing,
     )?;
 
-    let mut pred = guard.predictor.predict(img).map_err(FfiError::from_vision)?;
+    let mut pred = restore.inner.predictor.predict(img).map_err(FfiError::from_vision)?;
     if extra_decode_ms > 0.0 {
         pred.timing = folo_vision::Timing::new(
             pred.timing.preprocess_ms + extra_decode_ms,
@@ -261,10 +318,18 @@ pub(crate) fn predict_image_owned(
         );
     }
 
-    let device = guard.predictor.device().to_string();
-    let precision = precision_str(&guard.predictor).to_string();
+    let device = restore.inner.predictor.device().to_string();
+    let precision = precision_str(&restore.inner.predictor).to_string();
     let effective = resolved.to_api();
-    let json_obj = prediction_json_object(&pred, guard.predictor.classes(), &device, &precision, &effective);
+    let iou_rank_blend = (resolved.iou_rank_blend > 0.0).then_some(resolved.iou_rank_blend);
+    let json_obj = prediction_json_object(
+        &pred,
+        restore.inner.predictor.classes(),
+        &device,
+        &precision,
+        &effective,
+        iou_rank_blend,
+    );
     let json_str = serde_json::to_string(&json_obj)
         .map_err(|e| FfiError::internal(format!("JSON serialization failed: {e}")))?;
     alloc_prediction(&pred, json_str)
@@ -282,7 +347,7 @@ pub(crate) fn predict_file(
     // Validate options up front so bad options fail deterministically before disk I/O.
     {
         let guard = handle.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let profile = CheckpointProfile::from_detector(guard.predictor.detector());
+        let profile = guard.checkpoint_profile();
         let _ = opts.resolve(&profile, guard.default_imgsz)?;
     }
     let t0 = Instant::now();
@@ -299,20 +364,21 @@ pub(crate) fn predict_batch_owned(
     per_image_decode_ms: f64,
 ) -> FfiResult<*mut FoloBatchPrediction> {
     let mut guard = handle.inner.lock().unwrap_or_else(|e| e.into_inner());
-    let profile = CheckpointProfile::from_detector(guard.predictor.detector());
+    let profile = guard.checkpoint_profile();
     let (resolved, per_class_conf) = opts.resolve(&profile, guard.default_imgsz)?;
-    apply_predict_settings(
-        &mut guard.predictor,
-        &resolved,
-        per_class_conf,
-        opts.conf_inclusive,
-        opts.detailed_timing,
-    )?;
+    let restore = HeadRestoreGuard { inner: &mut guard };
 
     let mut preds = if imgs.is_empty() {
         Vec::new()
     } else {
-        guard.predictor.predict_batch(imgs).map_err(FfiError::from_vision)?
+        apply_predict_settings(
+            &mut restore.inner.predictor,
+            &resolved,
+            per_class_conf,
+            opts.conf_inclusive,
+            opts.detailed_timing,
+        )?;
+        restore.inner.predictor.predict_batch(imgs).map_err(FfiError::from_vision)?
     };
     if per_image_decode_ms > 0.0 {
         for p in &mut preds {
@@ -324,18 +390,20 @@ pub(crate) fn predict_batch_owned(
         }
     }
 
-    let device = guard.predictor.device().to_string();
-    let precision = precision_str(&guard.predictor).to_string();
+    let device = restore.inner.predictor.device().to_string();
+    let precision = precision_str(&restore.inner.predictor).to_string();
     let effective = resolved.to_api();
-    let classes = guard.predictor.classes();
+    let iou_rank_blend = (resolved.iou_rank_blend > 0.0).then_some(resolved.iou_rank_blend);
+    let classes = restore.inner.predictor.classes();
 
+    // Stage all items with safe RAII types first so no raw pointer can ever leak on error or unwind.
     let mut json_results = Vec::with_capacity(preds.len());
-    let mut items = Vec::with_capacity(preds.len());
+    let mut staged_items = Vec::with_capacity(preds.len());
     for p in &preds {
-        let obj = prediction_json_object(p, classes, &device, &precision, &effective);
+        let obj = prediction_json_object(p, classes, &device, &precision, &effective, iou_rank_blend);
         let item_json = serde_json::to_string(&obj)
             .map_err(|e| FfiError::internal(format!("JSON serialization failed: {e}")))?;
-        items.push(build_prediction_struct(p, item_json)?);
+        staged_items.push(StagedPrediction::new(p, item_json)?);
         json_results.push(obj);
     }
 
@@ -344,11 +412,12 @@ pub(crate) fn predict_batch_owned(
         device,
         precision,
         effective,
+        iou_rank_blend,
         results: json_results,
     };
     let batch_json = serde_json::to_string(&batch_json_obj)
         .map_err(|e| FfiError::internal(format!("JSON serialization failed: {e}")))?;
-    alloc_batch_prediction(items, batch_json)
+    alloc_batch_prediction(staged_items, batch_json)
 }
 
 /// Decodes a batch of image paths and runs batched prediction.
@@ -365,7 +434,7 @@ pub(crate) fn predict_batch_files(
     // Validate options up front before decoding.
     {
         let guard = handle.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let profile = CheckpointProfile::from_detector(guard.predictor.detector());
+        let profile = guard.checkpoint_profile();
         let _ = opts.resolve(&profile, guard.default_imgsz)?;
     }
     let t0 = Instant::now();
@@ -378,6 +447,15 @@ pub(crate) fn predict_batch_files(
     predict_batch_owned(handle, &imgs, opts, per_image_decode_ms)
 }
 
+/// Validates [`ProfileOptions`] against `handle`'s checkpoint profile up front (before disk I/O).
+pub(crate) fn validate_profile_options(handle: &DetectorHandle, opts: &ProfileOptions) -> FfiResult<()> {
+    let guard = handle.inner.lock().unwrap_or_else(|e| e.into_inner());
+    let cfg = opts.to_profile_config(guard.default_imgsz, guard.model_imgsz)?;
+    let cp = guard.checkpoint_profile();
+    let _ = resolve_all_presets(&cp, cfg.task, &cfg.overrides).map_err(FfiError::from_vision)?;
+    Ok(())
+}
+
 /// Runs hardware latency-budget preset profiling on the detector's live device and weights.
 pub(crate) fn profile_detector_handle(
     handle: &DetectorHandle,
@@ -385,7 +463,8 @@ pub(crate) fn profile_detector_handle(
     opts: &ProfileOptions,
 ) -> FfiResult<String> {
     let mut guard = handle.inner.lock().unwrap_or_else(|e| e.into_inner());
-    let cfg = opts.to_profile_config(guard.default_imgsz, guard.predictor.imgsz())?;
+    guard.restore_default_head();
+    let cfg = opts.to_profile_config(guard.default_imgsz, guard.model_imgsz)?;
     let slice = probe.map(std::slice::from_ref);
     let report: InferenceProfileReport =
         profile_predictor(&mut guard.predictor, slice, &cfg).map_err(FfiError::from_vision)?;

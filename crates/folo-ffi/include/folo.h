@@ -10,12 +10,18 @@
  *   positive FoloStatus code on failure.
  * - On failure, folo_last_error() returns a thread-local UTF-8 message and
  *   folo_last_error_code() returns a stable snake_case code string (both
- *   borrowed; do not free).
+ *   borrowed; do not free; invalidated by the next non-free FOLO call on the
+ *   same thread).
  * - Output pointer parameters (`out_*`) are always set to NULL on failure.
- * - All *_free functions safely accept NULL and guard against double-free.
+ * - Opaque handle cleanup (`folo_detector_free`, `folo_tracker_free`) is safe
+ *   on NULL, double-free, and subsequent use-after-free (returns
+ *   FOLO_ERR_INVALID_HANDLE).
+ * - Heap-allocated result pointers (`char*`, `FoloPrediction*`,
+ *   `FoloBatchPrediction*`, `FoloTrackList*`) are NULL-safe and must be freed
+ *   at most once with their matching `*_free` function.
  * - JSON strings embedded inside result structs (`FoloPrediction.json`,
- *   `FoloBatchPrediction.json`, `FoloTrackList.json`) are owned by their
- *   enclosing struct; do NOT pass them to folo_string_free().
+ *   `FoloBatchPrediction.json`, `FoloTrackList.json`) are `const char*` owned
+ *   by their enclosing struct; do NOT pass them to folo_string_free().
  */
 
 #ifndef FOLO_FFI_H
@@ -81,7 +87,7 @@ typedef struct FoloPrediction {
     size_t num_detections;
     FoloTiming timing;
     /** Full JSON response (owned by this FoloPrediction; do not free separately). */
-    char* json;
+    const char* json;
 } FoloPrediction;
 
 /** Batch prediction result (free with folo_batch_prediction_free). */
@@ -90,7 +96,7 @@ typedef struct FoloBatchPrediction {
     FoloPrediction* items;
     size_t count;
     /** Full batch JSON response (owned by this batch; do not free separately). */
-    char* json;
+    const char* json;
 } FoloBatchPrediction;
 
 /** Borrowed HWC u8 image buffer view (RGB or RGBA, optional row stride). */
@@ -124,7 +130,7 @@ typedef struct FoloTrackList {
     size_t count;
     uint64_t frame_id;
     /** Full JSON response (owned by this FoloTrackList; do not free separately). */
-    char* json;
+    const char* json;
 } FoloTrackList;
 
 /* -------------------------------------------------------------------------- */
@@ -140,13 +146,15 @@ const char* folo_version(void);
 /**
  * Returns the thread-local error message from the last failed FOLO call on the
  * current thread, or NULL if the last call succeeded. Borrowed; do not free.
+ * Valid until the next non-free FOLO call on the same thread.
  */
 const char* folo_last_error(void);
 
 /**
  * Returns the thread-local stable snake_case error code from the last failed
  * FOLO call on the current thread, or NULL if the last call succeeded.
- * Borrowed; do not free.
+ * Borrowed; do not free. Valid until the next non-free FOLO call on the same
+ * thread.
  */
 const char* folo_last_error_code(void);
 
@@ -155,7 +163,8 @@ void folo_clear_error(void);
 
 /**
  * Frees a heap-allocated UTF-8 string returned via an `out_json` parameter.
- * Safe on NULL and double-free safe. Does not modify folo_last_error().
+ * Safe on NULL; each non-NULL string must be freed at most once. Does not
+ * modify folo_last_error().
  */
 void folo_string_free(char* s);
 
@@ -274,10 +283,10 @@ int32_t folo_detector_predict_batch_rgb(
     FoloBatchPrediction** out_batch
 );
 
-/** Frees a FoloPrediction. Safe on NULL and double-free safe. */
+/** Frees a FoloPrediction. Safe on NULL; each non-NULL pointer must be freed at most once. */
 void folo_prediction_free(FoloPrediction* prediction);
 
-/** Frees a FoloBatchPrediction and all owned items. Safe on NULL and double-free safe. */
+/** Frees a FoloBatchPrediction and all owned items. Safe on NULL; each non-NULL pointer must be freed at most once. */
 void folo_batch_prediction_free(FoloBatchPrediction* batch);
 
 /**
@@ -348,7 +357,7 @@ int32_t folo_tracker_reset(FoloTracker* tracker);
 /** Frees a FoloTracker handle. Safe on NULL and double-free safe. */
 void folo_tracker_free(FoloTracker* tracker);
 
-/** Frees a FoloTrackList. Safe on NULL and double-free safe. */
+/** Frees a FoloTrackList. Safe on NULL; each non-NULL pointer must be freed at most once. */
 void folo_track_list_free(FoloTrackList* list);
 
 /* -------------------------------------------------------------------------- */
@@ -358,7 +367,8 @@ void folo_track_list_free(FoloTrackList* list);
 /**
  * Exports a `.folo` checkpoint to `"folo"` (fused f32), `"folo-f16"` (fused
  * f16), `"weights"` (unfused f32), or `"onnx"` (opset 17), preserving
- * `folo.coco_fit` metadata on `.folo` outputs.
+ * `folo.coco_fit` metadata on `.folo` outputs. Writes atomically via a sibling
+ * temporary file and overwrites `output_path` if it already exists.
  *
  * `options_json` may be NULL or empty. ONNX-only options: `imgsz`, `batch`,
  * `dynamic`, `dynamic_batch`, `dynamic_hw`, `half`, `project_neck`, `decode`,

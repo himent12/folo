@@ -21,6 +21,14 @@ use crate::error::{FfiError, FfiResult};
 /// Matrix-NMS candidate cap matching `folo-server` and `folo-wasm`.
 pub(crate) const MAX_MATRIX_NMS_CANDIDATES: usize = 1024;
 
+/// Deserialize a boolean flag accepting JSON `null` as `false` (consistent with all optional fields).
+fn deserialize_bool_or_null<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or(false))
+}
+
 /// Parse a canonical base-10 non-negative `u32` class ID string (`"0"` or `[1-9][0-9]*`).
 fn parse_class_id_key(key: &str) -> Option<u32> {
     if key.is_empty() || !key.bytes().all(|b| b.is_ascii_digit()) {
@@ -183,6 +191,7 @@ pub(crate) struct LoadOptions {
     pub(crate) device: Option<String>,
     pub(crate) precision: Option<String>,
     pub(crate) imgsz: Option<u32>,
+    #[serde(default, deserialize_with = "deserialize_bool_or_null")]
     pub(crate) tensor_cores: bool,
 }
 
@@ -240,7 +249,9 @@ pub(crate) struct PredictOptions {
     pub(crate) multi_label: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_per_class_conf")]
     pub(crate) per_class_conf: Option<BTreeMap<u32, f32>>,
+    #[serde(default, deserialize_with = "deserialize_bool_or_null")]
     pub(crate) conf_inclusive: bool,
+    #[serde(default, deserialize_with = "deserialize_bool_or_null")]
     pub(crate) detailed_timing: bool,
 }
 
@@ -412,11 +423,17 @@ impl TrackerOptions {
 pub(crate) struct ExportOptions {
     pub(crate) imgsz: Option<u32>,
     pub(crate) batch: Option<usize>,
+    #[serde(default, deserialize_with = "deserialize_bool_or_null")]
     pub(crate) dynamic: bool,
+    #[serde(default, deserialize_with = "deserialize_bool_or_null")]
     pub(crate) dynamic_batch: bool,
+    #[serde(default, deserialize_with = "deserialize_bool_or_null")]
     pub(crate) dynamic_hw: bool,
+    #[serde(default, deserialize_with = "deserialize_bool_or_null")]
     pub(crate) half: bool,
+    #[serde(default, deserialize_with = "deserialize_bool_or_null")]
     pub(crate) project_neck: bool,
+    #[serde(default, deserialize_with = "deserialize_bool_or_null")]
     pub(crate) decode: bool,
     pub(crate) max_det: Option<usize>,
     #[serde(default, deserialize_with = "deserialize_opt_head")]
@@ -437,7 +454,7 @@ mod tests {
     use crate::error::FoloStatus;
 
     #[test]
-    fn rejects_unknown_keys_and_invalid_enums() {
+    fn rejects_unknown_keys_and_invalid_enums_and_accepts_null_booleans() {
         assert_eq!(
             LoadOptions::parse(Some(r#"{"devcie":"cpu"}"#)).unwrap_err().status,
             FoloStatus::InvalidConfig
@@ -474,5 +491,15 @@ mod tests {
             ExportOptions::parse(Some(r#"{"nope":true}"#)).unwrap_err().status,
             FoloStatus::InvalidConfig
         );
+
+        // Null booleans behave identically to omission across all option types.
+        assert!(!LoadOptions::parse(Some(r#"{"tensor_cores":null}"#)).unwrap().tensor_cores);
+        let po = PredictOptions::parse(Some(r#"{"conf_inclusive":null,"detailed_timing":null}"#)).unwrap();
+        assert!(!po.conf_inclusive && !po.detailed_timing);
+        let eo = ExportOptions::parse(Some(
+            r#"{"dynamic":null,"dynamic_batch":null,"dynamic_hw":null,"half":null,"project_neck":null,"decode":null}"#,
+        ))
+        .unwrap();
+        assert!(!eo.dynamic && !eo.half && !eo.decode && !eo.project_neck);
     }
 }
