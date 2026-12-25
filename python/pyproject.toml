@@ -1,0 +1,49 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "folo"
+version = "0.1.0"
+description = "Native Python SDK for FOLO real-time object detection, preset profiling, ByteTrack tracking, and export"
+readme = "README.md"
+license = { text = "MIT OR Apache-2.0" }
+requires-python = ">=3.9"
+authors = [{ name = "FOLO contributors" }]
+keywords = ["folo", "object-detection", "yolo", "computer-vision", "bytetrack", "onnx", "wgpu", "rust"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Scientific/Engineering :: Image Recognition",
+    "Typing :: Typed",
+]
+dependencies = []
+
+[project.optional-dependencies]
+numpy = ["numpy>=1.21"]
+pillow = ["pillow>=9.0"]
+all = ["numpy>=1.21", "pillow>=9.0"]
+
+[project.urls]
+Homepage = "https://github.com/himent12/folo"
+Repository = "https://github.com/himent12/folo"
+Documentation = "https://github.com/himent12/folo/blob/main/docs/PYTHON.md"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["folo*"]
+
+[tool.setuptools.package-data]
+folo = ["py.typed", "_libs/*", "*.dll", "*.so", "*.dylib"]

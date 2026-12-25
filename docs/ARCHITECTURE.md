@@ -75,6 +75,7 @@ The running processes. `┄` lines are not cargo dependencies: they are HTTP, SS
 | path | what it is | read more |
 |---|---|---|
 | `crates/` | the cargo workspace of the engine and services: the 17 crates below | [The crates](#the-crates) |
+| `python/` | native Python 3.9–3.13 SDK (`folo`) over `folo-ffi` (`ctypes`, zero required deps, optional zero-copy NumPy & Pillow interop) | [python/README.md](../python/README.md), [PYTHON.md](PYTHON.md) |
 | `web/` | FOLO Studio: TypeScript + Vite on fw, FOLO's own UI framework (`web/framework/`) | [web/README.md](../web/README.md) |
 | `apps/desktop/` | FOLO Desktop, its own cargo workspace: the app and `ui/` (folo-ui, its UI framework) | [apps/desktop/README.md](../apps/desktop/README.md) |
 | `design/` | the design system both apps share: `tokens.json` (with the built-in colour themes under `themes`), fonts, the logo, `UNIFIED.md` (screen by screen), `THEMES.md` (themes and the custom theme format, with examples in `themes/` and the shared cases in `theme-cases.json`), `contrast.mjs` (the colour checks) | [design/README.md](../design/README.md) |
@@ -254,6 +255,7 @@ Paths are under `crates/` unless they start with `web/`, `apps/` or `site/`. Eac
 | add a theme | an entry in `themes` of `design/tokens.json` (id, name, mode, description, the colours it overrides); `node design/contrast.mjs` until every check passes; `npm run tokens` in `web/` (Studio's `tokens.css` / `tokens.ts`, and the data line of `web/index.html`'s first-paint script); Desktop picks it up through `apps/desktop/build.rs` at the next build | `design/contrast.mjs` checks it; the built-in id lists in `design/contrast.test.mjs`, `web/src/lib/libDom.test.ts`, `web/src/routes/settings/settings.test.tsx`, `web/src/routes/settings/unit.test.ts` and `apps/desktop/src/theme/mod.rs`; `npm run check` fails while the first-paint data is stale and `web/src/lib/design/design.test.ts` holds it to `tokens.ts`; the rest of Studio's (`web/src/lib/design/design.test.ts`, `web/scripts/scripts.test.mjs`) and Desktop's (`apps/desktop/src/theme/`, `app/theme_tests.rs`) theme tests run unchanged | `design/THEMES.md` (the table of built-in themes) |
 | add a docs page | `docs/<NAME>.md`, its entry in `NAV` (`site/scripts/config.ts`), the docs table of `README.md`, `docs/README.md`, `llms.txt` | `npm run check` in `site/` (links, anchors, images) | [site/README.md](../site/README.md) |
 | change the C ABI (`folo-ffi`) | `folo-ffi/include/folo.h` and `folo-ffi/src/` (`lib.rs`, `types.rs`, `error.rs`, `options.rs`, `detector.rs`, `tracker.rs`, `device.rs`, `export.rs`) | `folo-ffi/tests/ffi/` (`soundness.rs`, `predict.rs`, `tracker_export.rs`, `real_models.rs`) | [FFI.md](FFI.md), [folo-ffi README](../crates/folo-ffi/README.md) |
+| change the Python SDK (`python/folo`) | `python/folo/` (`__init__.py`, `_ffi.py`, `_images.py`, `detector.py`, `tracker.py`, `types.py`, `errors.py`) and `python/pyproject.toml` | `PYTHONPATH=python python -m unittest discover -s python/tests -p "test_*.py"` (`python/tests/`) | [PYTHON.md](PYTHON.md), [python/README.md](../python/README.md) |
 
 ## The engine crates
 

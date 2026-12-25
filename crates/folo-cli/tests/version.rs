@@ -34,6 +34,23 @@ fn versions_match_the_workspace() {
             "apps/desktop/Cargo.toml: bump it with the workspace version"
         );
     }
+    // Python SDK package metadata and module __version__ must match the workspace version.
+    if let Ok(pyproject) = std::fs::read_to_string(repo().join("python/pyproject.toml")) {
+        let project =
+            pyproject.split_once("[project]").map(|(_, p)| p).expect("[project] in python/pyproject.toml");
+        assert_eq!(
+            first_version(project),
+            Some(want),
+            "python/pyproject.toml: bump it with the workspace version"
+        );
+    }
+    if let Ok(py_init) = std::fs::read_to_string(repo().join("python/folo/__init__.py")) {
+        let needle = format!("__version__ = \"{want}\"");
+        assert!(
+            py_init.contains(&needle),
+            "python/folo/__init__.py: bump __version__ with the workspace version"
+        );
+    }
 }
 
 #[test]

@@ -152,3 +152,12 @@ jobs:
           bash tools/ci-retry.sh bash tools/test-tmp.sh cargo test --workspace
           --exclude folo-core --exclude folo-gpu --exclude folo-nn --exclude folo-data
           --exclude folo-vision --exclude folo-world --exclude folo-omni
+      - name: test Python SDK (stdlib unittest over folo-ffi)
+        if: matrix.os == 'linux' && matrix.shard == 'apps'
+        shell: bash
+        run: |
+          cargo build -p folo-ffi -p folo-cli
+          target_dir="${CARGO_TARGET_DIR:-target}"
+          FOLO_LIB="$target_dir/debug/libfolo_ffi.so" \
+          FOLO_CLI="$target_dir/debug/folo" \
+          PYTHONPATH=python bash tools/test-tmp.sh python -m unittest discover -s python/tests -p "test_*.py" -v

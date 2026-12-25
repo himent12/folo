@@ -30,6 +30,7 @@ The examples are worked runs: [shapes](https://github.com/himent12/folo-examples
 | [AGENT_COOKBOOK](AGENT_COOKBOOK.md) | How does an agent do a common task, as MCP tool calls and as `folo ... --json` commands? |
 | [MCP](MCP.md) | What are `folo mcp`'s tools, resources, prompts and errors? |
 | [API](API.md) | What is the HTTP + SSE contract of `folo serve`, used by Studio, Desktop and `folo mcp --server`? |
+| [PYTHON](PYTHON.md) | How do I run FOLO detection, preset profiling, ByteTrack tracking, and export from Python with zero ML framework dependencies? |
 
 [llms.txt](../llms.txt) is an index of these docs written for agents.
 

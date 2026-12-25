@@ -1,0 +1,99 @@
+"""Shared stdlib-only helpers for FOLO Python SDK unittest suites."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import struct
+import sys
+import tempfile
+import zlib
+from pathlib import Path
+from typing import Optional
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+PYTHON_DIR = REPO_ROOT / "python"
+if str(PYTHON_DIR) not in sys.path:
+    sys.path.insert(0, str(PYTHON_DIR))
+
+
+def make_temp_dir(prefix: str) -> Path:
+    """Creates a scratch directory inside ``FOLO_TEST_TMP`` when set (cleanable via ``shutil.rmtree``)."""
+    base = os.environ.get("FOLO_TEST_TMP", "").strip()
+    if base:
+        Path(base).mkdir(parents=True, exist_ok=True)
+        return Path(tempfile.mkdtemp(prefix=f"folo-py-{prefix}-", dir=base))
+    return Path(tempfile.mkdtemp(prefix=f"folo-py-{prefix}-"))
+
+
+def remove_temp_dir(path: Optional[Path]) -> None:
+    if path is not None and path.exists():
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def synthetic_rgb_bytes(width: int, height: int) -> bytes:
+    """Generates a deterministic HWC RGB ``uint8`` gradient + high-contrast box image."""
+    buf = bytearray(width * height * 3)
+    for y in range(height):
+        for x in range(width):
+            off = (y * width + x) * 3
+            if width // 4 <= x < 3 * width // 4 and height // 4 <= y < 3 * height // 4:
+                buf[off] = 230
+                buf[off + 1] = 45
+                buf[off + 2] = 60
+            else:
+                buf[off] = (x * 255 // max(1, width - 1)) & 0xFF
+                buf[off + 1] = (y * 255 // max(1, height - 1)) & 0xFF
+                buf[off + 2] = ((x + y) * 127 // max(1, width + height - 2)) & 0xFF
+    return bytes(buf)
+
+
+def write_rgb_png(path: Path, rgb: bytes, width: int, height: int) -> None:
+    """Writes an uncompressed-filter RGB PNG using only Python stdlib ``struct`` and ``zlib``."""
+    assert len(rgb) == width * height * 3
+
+    def chunk(tag: bytes, payload: bytes) -> bytes:
+        crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
+        return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
+
+    row_bytes = width * 3
+    raw_rows = bytearray()
+    for y in range(height):
+        raw_rows.append(0)  # PNG filter type 0 (None)
+        raw_rows.extend(rgb[y * row_bytes : (y + 1) * row_bytes])
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(raw_rows), 6)) + chunk(b"IEND", b"")
+    path.write_bytes(png)
+
+
+def find_folo_cli() -> Optional[Path]:
+    """Locates a built ``folo`` CLI binary if present in ``FOLO_CLI``, ``CARGO_TARGET_DIR``, or ``target/``."""
+    exe = "folo.exe" if sys.platform == "win32" else "folo"
+    env_cli = os.environ.get("FOLO_CLI", "").strip()
+    if env_cli and Path(env_cli).is_file():
+        return Path(env_cli).resolve()
+
+    search_roots = []
+    cargo_target = os.environ.get("CARGO_TARGET_DIR", "").strip()
+    if cargo_target:
+        search_roots.append(Path(cargo_target))
+    search_roots.append(REPO_ROOT / "target")
+
+    for root in search_roots:
+        for profile in ("release", "fast", "debug"):
+            cand = root / profile / exe
+            if cand.is_file():
+                return cand.resolve()
+    return None
+
+
+def real_checkpoints_dir() -> Optional[Path]:
+    """Returns ``FOLO_REAL_CHECKPOINTS_DIR`` when ``folo-n.folo``, ``folo-s.folo``, and ``coco_139_rgb.png`` exist."""
+    raw = os.environ.get("FOLO_REAL_CHECKPOINTS_DIR", "").strip()
+    if not raw:
+        return None
+    d = Path(raw)
+    if (d / "folo-n.folo").is_file() and (d / "folo-s.folo").is_file() and (d / "coco_139_rgb.png").is_file():
+        return d
+    return None

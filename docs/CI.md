@@ -31,6 +31,9 @@ or broken venv fails the test.
 The Linux engine job also runs `python -m unittest discover -s bench/baselines -p "test_*.py"`.
 These standard-library tests check the benchmark schedule, recompute [detector latency](BENCHMARKS.md#prediction-latency)
 from the individual timings and verify the published table. CI needs no detector weights or COCO images for this check.
+The Linux `apps` job similarly builds `folo-ffi` and `folo-cli` and runs the stdlib-only Python SDK test suite
+(`python -m unittest discover -s python/tests -p "test_*.py"`) through `tools/test-tmp.sh` against the freshly built
+`libfolo_ffi.so` ([PYTHON.md](PYTHON.md)).
 
 On GitHub-hosted runners, each shard sets `CARGO_BUILD_JOBS=$(nproc)` to match the available CPUs and uses its
 own `Swatinem/rust-cache` key. The default `jobs = 8` in `.cargo/config.toml` would schedule twice as many build
