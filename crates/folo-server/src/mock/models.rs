@@ -13,7 +13,7 @@ use folo_api::{
     InferenceProfileReport, InferenceProfileRequest, InferenceTask, Model, ModelEval, ModelPrecision,
     PrCurve, PredictResponse, ScoredBox, Split, ValMetrics, ValReport, ValRequest, ValTiming,
 };
-use folo_nn::io::{FloatDType, ModelConfig, ModelFile, write_weights};
+use folo_nn::io::{FloatDType, ModelConfig, ModelFile, Purpose, write_export, write_weights};
 use folo_vision::model::HeadMode;
 use folo_vision::preset::{
     DEFAULT_GPU_REPEATS, DEFAULT_GPU_WARMUP, DEFAULT_PROBE_SIZE, MultiViewMode, PresetOverrides,
@@ -527,8 +527,18 @@ impl MockWeights {
                 out
             }
             WeightsFormat::F16 => {
+                let file = load_base()?;
                 let mut out = Vec::new();
-                load_base()?.export_to(&mut out, FloatDType::F16).map_err(internal)?;
+                if is_v2 {
+                    let (mut model, _) =
+                        FoloV2Model::from_file(&file, Purpose::Inference).map_err(internal)?;
+                    model.fuse().map_err(internal)?;
+                    let mut meta = file.metadata().clone();
+                    meta.fused = true;
+                    write_export(&mut out, &meta, model.state(), FloatDType::F16).map_err(internal)?;
+                } else {
+                    file.export_to(&mut out, FloatDType::F16).map_err(internal)?;
+                }
                 out
             }
             WeightsFormat::Onnx(switches) => crate::models::onnx_export(&load_base()?, switches)?.bytes,

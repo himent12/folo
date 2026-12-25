@@ -171,9 +171,13 @@ fn small_plus_catalog_uses_the_deeper_network_cost() {
         }
     );
     assert!(!checkpoint_profile_for_model(&fmodel, &fmeta.arch_name).has_iou_head);
+    let mut no_v2 = fmodel.clone();
+    no_v2.v2 = None;
+    assert!(!checkpoint_profile_for_model(&no_v2, &fmeta.arch_name).has_iou_head);
     let mut with_iou = fmodel;
     with_iou.v2.as_mut().unwrap().iou_head = true;
     assert!(checkpoint_profile_for_model(&with_iou, &fmeta.arch_name).has_iou_head);
+    assert!(!checkpoint_profile_for_model(&with_iou, "folo-s").has_iou_head);
 }
 
 #[test]

@@ -56,6 +56,7 @@ fn unknown_enums_additive_fields_and_events() {
     };
     let fv2 = serde_json::to_value(frontier_v2).unwrap();
     assert_eq!(serde_json::from_value::<ModelV2Config>(fv2.clone()).unwrap(), frontier_v2);
+    assert_eq!(serde_json::from_value::<ModelV2Config>(json!({ "spec": 3 })).unwrap(), compact_v2);
     assert_eq!(
         (&fv2["fdr_loops"], &fv2["mhc_neck"], &fv2["aifi_layers"]),
         (&json!(1), &json!(true), &json!(2))

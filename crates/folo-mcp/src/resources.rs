@@ -433,6 +433,7 @@ mod tests {
                 "ds 1".into(),
                 vec![("arch".into(), "folo-s".into()), ("amp".into(), "true".into())],
             ),
+            FoloUri::Estimate("ds_1".into(), vec![("arch".into(), "folo2-s".into())]),
             FoloUri::WorldEnvs,
             FoloUri::WorldDatasets,
             FoloUri::WorldRuns,

@@ -61,6 +61,7 @@ impl Runs {
                 if file.arch_override.is_none()
                     && let Some(arch) = crate::cli::recorded_arch(&d)
                     && arch.starts_with("folo2-")
+                    && crate::store::check_arch_override(Some(&arch)).is_ok()
                 {
                     file.arch_override = Some(arch);
                 }

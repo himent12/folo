@@ -474,7 +474,10 @@ CLI's exit code; a test keeps the sources in line with it). Messages that wrap a
   "fused"?: false,                                          // additive: missing (older servers) = unknown
   "source"?: "run|file|published",                          // additive: omitted by older servers
   "about"?: "COCO-pretrained Nano detector",                // published weights summary; omitted otherwise
-  "path"?: "/home/me/.folo/runs/run_7d1e/weights/best.folo" } // file path on server (`/` separators); omitted in mock
+  "path"?: "/home/me/.folo/runs/run_7d1e/weights/best.folo", // file path on server (`/` separators); omitted in mock
+  "v2"?: { "spec": 3, "plus": false, "iou_head": false,     // additive: FOLO v2 structural recipe (present on folo2-*;
+           "spd_stem": true, "fullpad": true,               // optional frontier fields fdr_loops, mhc_neck, wide_p5,
+           "fdr_loops"?: 1, "mhc_neck"?: true } }           // spatial_pe, area_attn, aifi_layers, fdr_cls_ctx omitted when off
 ```
 
 ## Training runs

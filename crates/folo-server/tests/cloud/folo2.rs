@@ -46,6 +46,7 @@ async fn strip_folo2_gate(State(strip_folo2): State<Arc<AtomicBool>>, req: Reque
 struct RemoteV2Env {
     store: Arc<RealStore>,
     worker: Arc<RealStore>,
+    strip_folo2: Arc<AtomicBool>,
     ds: Dataset,
     conn: CloudConnection,
     home: std::path::PathBuf,
@@ -63,7 +64,7 @@ impl RemoteV2Env {
         let options = Options { token: Token::new(REMOTE_TOKEN), ..Options::default() };
         let router = Server::new(worker.clone(), options)
             .router()
-            .layer(axum::middleware::from_fn_with_state(strip_folo2, strip_folo2_gate));
+            .layer(axum::middleware::from_fn_with_state(strip_folo2.clone(), strip_folo2_gate));
         let live = Live::start(router);
         let home = dir.join("home");
         let store = Arc::new(
@@ -76,7 +77,7 @@ impl RemoteV2Env {
         let conn = store
             .connect_cloud(ConnectCloud { provider: "remote".into(), name: String::new(), values })
             .unwrap();
-        Self { store, worker, ds, conn, home, _live: live, _dir: dir }
+        Self { store, worker, strip_folo2, ds, conn, home, _live: live, _dir: dir }
     }
 
     fn remote_compute(&self) -> Value {
@@ -274,6 +275,25 @@ fn remote_folo2_s_frontier_transfer_resume_and_coco_fit_isolation() {
     r.store.stop_run(&transfer_run.id).unwrap();
     assert_eq!(finished(&r.store, &transfer_run.id).status, RunStatus::Stopped);
     r.worker.hold_runs_after_epochs(false);
+
+    // Resuming onto a worker lacking FEATURE_FOLO2_ARCH fails in Booting before uploading last.folo.
+    let worker_models_before_resume = r.worker.list_models().unwrap().len();
+    r.strip_folo2.store(true, Ordering::SeqCst);
+    resume(&r.store, &transfer_run.id, json!({}));
+    let gated_resume = finished(&r.store, &transfer_run.id);
+    assert_eq!(gated_resume.status, RunStatus::Failed);
+    assert_eq!(gated_resume.error_code.as_deref(), Some("cloud_boot_failed"));
+    assert!(
+        gated_resume.error.as_deref().is_some_and(|e| e.contains(FEATURE_FOLO2_ARCH)),
+        "{:?}",
+        gated_resume.error
+    );
+    assert_eq!(
+        r.worker.list_models().unwrap().len(),
+        worker_models_before_resume,
+        "checkpoint last.folo must not upload when worker lacks folo2_arch"
+    );
+    r.strip_folo2.store(false, Ordering::SeqCst);
 
     resume(&r.store, &transfer_run.id, json!({}));
     let transfer_done = finished(&r.store, &transfer_run.id);

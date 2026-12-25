@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(doc)]
 use crate::weights;
-use crate::{ClassMetrics, Head, Split, is_zero_u32};
+use crate::{ClassMetrics, Head, Split, default_true, is_zero_u32};
 
 api_enums! {
     /// [`Model::source`].
@@ -90,8 +90,8 @@ api_structs! {
         pub spec: u32 => "FOLO v2 architecture spec (`2` legacy or `3` compact).",
         #[serde(default)] pub plus: bool => "High-capacity `v2-Plus` depth tier.",
         #[serde(default)] pub iou_head: bool => "Separate localization-quality (`iou_out`) branch.",
-        #[serde(default)] pub spd_stem: bool => "Lossless `SPD(2x2) + Conv1x1` stem.",
-        #[serde(default)] pub fullpad: bool => "Relocated `FullPAD-Lite` FiLM gates on P3/P4 head inputs.",
+        #[serde(default = "default_true")] pub spd_stem: bool => "Lossless `SPD(2x2) + Conv1x1` stem.",
+        #[serde(default = "default_true")] pub fullpad: bool => "Relocated `FullPAD-Lite` FiLM gates on P3/P4 head inputs.",
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         pub mal_bias_prior: bool => "MAL focal bias prior on `cls.out.bias`.",
         #[serde(default, skip_serializing_if = "is_zero_u32")]

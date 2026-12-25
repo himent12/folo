@@ -472,6 +472,14 @@ async fn folo2_capability_estimate_cli_and_cloud_support_on_mock() {
     let (_, mock_w) = c.bytes(&format!("/api/models/{mid}/weights")).await;
     let mock_wf = folo_nn::io::ModelFile::from_bytes(mock_w).unwrap();
     assert!(mock_wf.metadata().config.is_v2(), "mock folo2 weights must be v2");
+    let (_, mock_f16) = c.bytes(&format!("/api/models/{mid}/weights?format=f16")).await;
+    let mock_f16_wf = folo_nn::io::ModelFile::from_bytes(mock_f16).unwrap();
+    assert!(
+        mock_f16_wf.metadata().config.is_v2()
+            && mock_f16_wf.metadata().dtype == folo_nn::io::FloatDType::F16
+            && mock_f16_wf.metadata().fused,
+        "mock folo2 ?format=f16 must return fused f16 v2 weights"
+    );
     assert!(
         c.get::<RunLogs>(&format!("/api/runs/{}/logs", run.id))
             .await

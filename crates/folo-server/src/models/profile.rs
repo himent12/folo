@@ -238,7 +238,7 @@ pub fn checkpoint_profile_for_model(model: &Model, arch_name: &str) -> Checkpoin
         scale: scale.to_string(),
         default_head: if has_o2o { HeadMode::O2o } else { HeadMode::O2m },
         has_o2o,
-        has_iou_head: model.v2.map_or(is_v2, |v| v.iou_head),
+        has_iou_head: is_v2 && model.v2.is_some_and(|v| v.iou_head),
         reg_max: 16,
         in_channels: 3,
         strides: [8, 16, 32],
