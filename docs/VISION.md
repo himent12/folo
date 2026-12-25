@@ -208,9 +208,10 @@ A shared zero-allocation graph walk (`walk/`) drives calibration, sensitivity an
     iterations on foreground anchors when `fdr_loops >= 1`). `InnerCiou` and `WiouV3` run through the host-assigner + `loss_with_assignment`
     path (device-generic tensor composites with foreground host `atan` / focusing-gain readback; `Vfl` and `Qfl` only
     fall back there when paired with a host-only box loss or out-of-range `topk`/`reg_max`).
-  - *Distillation (`loss/distill/`, `train/teacher.rs`):* dense teacher output KD (MODEL.md §8.9, fused GPU path in
-    `distill/fused.rs`), multi-teacher equal-weight `F32` logit ensembles (`train/teacher.rs` via comma-separated
-    `distill.teacher`), `DistillConfig.bckd_gamma > 0` (BCKD focal disagreement weighting `sg(|p_S − p_T|^γ)` with
+  - *Distillation (`loss/distill/`, `train/teacher/`):* dense teacher output KD (MODEL.md §8.9, fused GPU path in
+    `distill/fused.rs`), multi-teacher `F32` logit ensembles (`train/teacher/` via comma-separated
+    `distill.teacher`, equal-weight by default or opt-in `DistillConfig.teacher_weights` normalized in `f64` with
+    subset renormalization for `iou_prob`), `DistillConfig.bckd_gamma > 0` (BCKD focal disagreement weighting `sg(|p_S − p_T|^γ)` with
     positive teacher clamping), `DistillConfig.gt_verify` (positive-only GT-verified DFL KD gating where
     `IoU(b_T, g) > IoU(b_S, g) + 0.02` and `IoU(b_T, g) > 0.50`, weighted by `IoU_T − IoU_S`), Channel-Wise Knowledge
     Distillation on `[P3, P4, P5]` neck features (`distill/cwd.rs` `cwd_loss`, `distill.cwd_gain` / `cwd_temperature`),
@@ -731,7 +732,7 @@ default.
 ## Tests
 The integration tests in `crates/folo-vision/tests/` are grouped into four binaries by topic: `model/` (`main.rs`,
 `v1.rs`, `v2.rs`, `v2_e2e.rs`, `v2_fdr_mhc.rs`, `v2_frontier.rs`, `o2o.rs`, `onnx.rs`), `train/` (`main.rs`,
-`assign_loss.rs`, `distill.rs`, `wave7.rs`, `auto_batch.rs`, `harden.rs`, `normuon_frontier.rs`), `detect/`
+`assign_loss.rs`, `distill.rs`, `distill_weights.rs`, `wave7.rs`, `auto_batch.rs`, `harden.rs`, `normuon_frontier.rs`), `detect/`
 (`main.rs`, `int8.rs`, `int8_v2.rs`, `nms_fusion.rs`, `elc.rs`, `metrics_coco.rs`, `presets/` (`mod.rs`, `profile.rs`),
 `tile_tta.rs`, `track_thresholds.rs`), and `gpu/` (`main.rs`, `plan.rs`, `lazy_head.rs`, `loss.rs`, `loss_math.rs`,
 `distill.rs`, `train_amp.rs`).

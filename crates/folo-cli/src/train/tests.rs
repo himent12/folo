@@ -152,6 +152,7 @@ fn teacher_flag_and_distill_keys() {
             "distill.cwd_gain=0.75",
             "distill.cwd_temperature=3.0",
             "distill.iou_gain=1.0",
+            "distill.teacher_weights=[0.6,0.4]",
         ],
     )
     .unwrap();
@@ -176,8 +177,9 @@ fn teacher_flag_and_distill_keys() {
             d.cwd_gain,
             d.cwd_temperature,
             d.iou_gain,
+            d.teacher_weights.as_deref(),
         ),
-        (1.5, 0.5, 0.5, true, 1.5, true, 0.5, 0.75, 3.0, 1.0)
+        (1.5, 0.5, 0.5, true, 1.5, true, 0.5, 0.75, 3.0, 1.0, Some(&[0.6f32, 0.4][..]))
     );
     assert_eq!(apply(TrainConfig::default(), &["distill.cls_gain=1"]).unwrap_err().code, "invalid_config");
 
@@ -254,19 +256,35 @@ fn resume_overrides_the_teacher() {
             "distill.cwd_gain=0.5",
             "--set",
             "distill.iou_gain=1.0",
+            "--set",
+            "distill.teacher_weights=[0.6,0.4]",
         ]),
         &plain,
     )
     .unwrap()
     .unwrap();
     assert_eq!(
-        (ens.teacher.as_str(), ens.cwd_gain, ens.iou_gain),
-        (format!("{file},{file2}").as_str(), 0.5, 1.0)
+        (ens.teacher.as_str(), ens.cwd_gain, ens.iou_gain, ens.teacher_weights.as_deref()),
+        (format!("{file},{file2}").as_str(), 0.5, 1.0, Some(&[0.6f32, 0.4][..]))
     );
+    let weighted_stored = TrainConfig { distill: Some(ens), ..Default::default() };
+    let cleared_w =
+        resume_distill(&args(&["--set", "distill.teacher_weights=null"]), &weighted_stored).unwrap().unwrap();
+    assert_eq!(cleared_w.teacher_weights, None);
+    let vfm_dir = dir.join("vfm_only");
+    std::fs::create_dir_all(&vfm_dir).unwrap();
+    let vfm_s = folo_api::json::path(&vfm_dir);
     for (extra, cfg, needle) in [
         (&["--set", "distill.dfl_gain=1"][..], &plain, "--teacher"),
         (&["--teacher", &file, "--set", "distill.temperature=0"], &plain, "distill.temperature"),
         (&["--teacher", "no/such/teacher.folo"], &plain, ""),
+        (
+            &["--teacher", &format!("{file},{file2}"), "--set", "distill.teacher_weights=[1.0]"],
+            &plain,
+            "expected 2",
+        ),
+        (&["--teacher", &file], &weighted_stored, "expected 1"),
+        (&["--vfm-dir", &vfm_s, "--set", "distill.teacher_weights=[1.0]"], &plain, "distill.teacher_weights"),
     ] {
         let msg = resume_distill(&args(extra), cfg).unwrap_err().message;
         assert!(msg.contains(needle), "{extra:?}: {msg}");

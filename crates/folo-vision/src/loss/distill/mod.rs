@@ -46,6 +46,11 @@ fn is_false(v: &bool) -> bool {
 pub struct DistillConfig {
     /// Teacher `.folo` weights file or published name.
     pub teacher: String,
+    /// Opt-in per-teacher weights for multi-teacher ensembles (`None` = equal `1/M` weights; omitted from
+    /// serialized JSON when `None`; must be finite, strictly positive, and match the resolved teacher count;
+    /// docs/MODEL.md §8.9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub teacher_weights: Option<Vec<f32>>,
     /// `lambda_c`, weight of the class term `L_kc`.
     pub cls_gain: f32,
     /// `lambda_d`, weight of the DFL term `L_kd`.
@@ -90,6 +95,7 @@ impl Default for DistillConfig {
     fn default() -> Self {
         Self {
             teacher: String::new(),
+            teacher_weights: None,
             cls_gain: 0.5,
             dfl_gain: 1.5,
             temperature: 4.0,
@@ -205,9 +211,68 @@ impl DistillConfig {
             if self.iou_gain > 0.0 {
                 return Err("distill.iou_gain > 0 requires distill.teacher to be set".into());
             }
+            if self.teacher_weights.is_some() {
+                return Err("distill.teacher_weights requires distill.teacher to be set".into());
+            }
+        }
+        if let Some(ws) = &self.teacher_weights {
+            normalize_weights(ws)?;
         }
         Ok(())
     }
+
+    /// Resolve normalized per-teacher ensemble weights summing to `1.0` for `count >= 1` teachers.
+    ///
+    /// Returns uniform `1.0 / count` weights when `teacher_weights` is `None`. When `Some`, verifies
+    /// non-empty weights matching `count`, finite strictly positive entries, and normal (`>= f32::MIN_POSITIVE`)
+    /// `f64`-normalized `f32` weights.
+    pub fn normalized_teacher_weights(&self, count: usize) -> crate::error::Result<Vec<f32>> {
+        if count == 0 {
+            return Err(crate::error::Error::Config(
+                "distill teacher count must be at least 1, got 0".into(),
+            ));
+        }
+        let Some(ws) = &self.teacher_weights else {
+            return Ok(vec![1.0 / count as f32; count]);
+        };
+        if ws.is_empty() {
+            return Err(crate::error::Error::Config("distill.teacher_weights must not be empty".into()));
+        }
+        if ws.len() != count {
+            return Err(crate::error::Error::Config(format!(
+                "distill.teacher_weights has {} weight(s), expected {count} to match distill.teacher",
+                ws.len()
+            )));
+        }
+        normalize_weights(ws).map_err(crate::error::Error::Config)
+    }
+}
+
+fn normalize_weights(ws: &[f32]) -> std::result::Result<Vec<f32>, String> {
+    if ws.is_empty() {
+        return Err("distill.teacher_weights must not be empty".into());
+    }
+    let mut sum = 0.0f64;
+    for (i, &w) in ws.iter().enumerate() {
+        if !(w.is_finite() && w > 0.0) {
+            return Err(format!("distill.teacher_weights[{i}] must be a finite number > 0, got {w}"));
+        }
+        sum += f64::from(w);
+    }
+    if !(sum.is_finite() && sum > 0.0) {
+        return Err(format!("distill.teacher_weights sum must be finite and > 0, got {sum}"));
+    }
+    let mut out = Vec::with_capacity(ws.len());
+    for (i, &w) in ws.iter().enumerate() {
+        let norm = (f64::from(w) / sum) as f32;
+        if !(norm.is_normal() && norm > 0.0) {
+            return Err(format!(
+                "distill.teacher_weights[{i}] ({w}) underflows after normalization (sum {sum}); reduce the ratio between teacher weights"
+            ));
+        }
+        out.push(norm);
+    }
+    Ok(out)
 }
 
 /// Teacher probabilities of one forward (built under `no_grad`, `F32`).

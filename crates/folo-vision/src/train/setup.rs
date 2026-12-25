@@ -776,6 +776,7 @@ fn apply_auto_batch(
     let (t_arch, t_head, t_params, t_cfg) = match &cfg.distill {
         Some(d) if d.has_teacher() => {
             let paths = super::resolve_teachers(&d.teacher)?;
+            d.normalized_teacher_weights(paths.len())?;
             let mut best: Option<(usize, ModelConfig)> = None;
             let mut total_params = 0usize;
             for p in &paths {

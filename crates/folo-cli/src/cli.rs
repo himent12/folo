@@ -323,7 +323,8 @@ pub struct TrainArgs {
     #[arg(long, conflicts_with = "model")]
     pub weights: Option<String>,
     /// Distil from this frozen teacher (docs/MODEL.md §8.9): a .folo file, a published name such as folo-s,
-    /// or a comma-separated list of teachers (`path1.folo,path2.folo`) for equal-weight logit ensembling,
+    /// or a comma-separated list of teachers (`path1.folo,path2.folo`) for multi-teacher logit ensembling
+    /// (equal-weight by default, or weighted via `--set distill.teacher_weights=[w1,w2,...]`),
     /// with the student's classes, reg_max and strides. Starts with distill.cls_gain 0.5, distill.dfl_gain 1.5,
     /// and distill.temperature 4; change them with --set distill.<key>=<value>.
     #[arg(long, conflicts_with = "cloud")]
