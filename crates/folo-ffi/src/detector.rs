@@ -129,6 +129,9 @@ fn precision_str(predictor: &Predictor) -> &'static str {
 
 /// Loads a `.folo` checkpoint (`folo-*` or `folo2-*`) according to `opts`.
 pub(crate) fn load_detector(path: &Path, opts: &LoadOptions) -> FfiResult<DetectorHandle> {
+    if path.as_os_str().is_empty() {
+        return Err(FfiError::invalid_config("model_path must not be empty"));
+    }
     let req_precision = opts.requested_precision()?;
     let target = resolve_target(opts.device_spec(), req_precision, opts.tensor_cores)?;
     let file = read_model_file(path)?;

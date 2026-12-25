@@ -317,6 +317,7 @@ impl PredictOptions {
             iou_rank_blend: self.iou_rank_blend,
             refine_edges: self.refine_edges,
             multi_view: MultiViewMode::SinglePass,
+            ..PresetOverrides::default()
         };
         let preset = Some(self.preset.unwrap_or(InferencePreset::Balanced));
         let resolved =

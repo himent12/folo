@@ -137,11 +137,16 @@ pub(crate) fn rank_and_dedup_gpus(
             physical.iter().position(|a| a.index == idx)
         } else {
             let f = filter.to_ascii_lowercase();
+            // Match `folo_gpu::GpuContext::with_options_async`, which uses `Iterator::max_by_key` on
+            // `(device_type_score, backend_score)` and therefore breaks ties toward the LAST matching index.
             physical
                 .iter()
                 .enumerate()
                 .filter(|(_, a)| a.name.to_ascii_lowercase().contains(&f))
-                .min_by_key(|(_, a)| adapter_rank(a))
+                .min_by_key(|(_, a)| {
+                    let (ty, backend, idx) = adapter_rank(a);
+                    (ty, backend, std::cmp::Reverse(idx))
+                })
                 .map(|(pos, _)| pos)
         }
     } else {
@@ -421,6 +426,11 @@ mod tests {
         // FOLO_GPU_ADAPTER by substring ("intel") promotes Intel UHD to ordinal 0 without aliasing!
         let by_name = rank_and_dedup_gpus(raw.clone(), None, Some("intel"));
         assert_eq!(by_name.iter().map(|a| a.index).collect::<Vec<_>>(), vec![4, 0, 1]);
+
+        // Ambiguous substring ("rtx") matching two identical cards breaks ties toward the last matching index
+        // (`index 1`), matching `folo_gpu`'s `max_by_key` selection so `gpu:0` and `gpu:1` stay disjoint.
+        let by_tied_name = rank_and_dedup_gpus(raw.clone(), None, Some("rtx"));
+        assert_eq!(by_tied_name.iter().map(|a| a.index).collect::<Vec<_>>(), vec![1, 0, 4]);
 
         // FOLO_GPU_ADAPTER by numeric index ("1") promotes the 2nd RTX 4090 to ordinal 0 while keeping card 0 at ordinal 1!
         let by_idx = rank_and_dedup_gpus(raw.clone(), None, Some("1"));
