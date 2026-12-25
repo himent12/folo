@@ -140,7 +140,7 @@ pub(super) fn compute_shortcut_predictions<W: WorldModel + ?Sized>(
     };
 
     // Student prediction WITH grad (under caller's active autocast state for AMP F16).
-    let mem_sc = memory.map(&slice_b).transpose()?;
+    let mem_sc = memory.map(slice_b).transpose()?;
     let sc_pred =
         student.predict_velocity_with_memory(&x_t_sc, &ctx_sc, &t_sc, &tau_sc, &act_sc, mem_sc.as_ref())?;
     Ok((sc_pred.velocity, v_target))

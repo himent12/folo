@@ -269,8 +269,8 @@ pub fn summarize_comparison(
                 count_b: has_b.then_some(b.count),
                 delta: (has_a && has_b).then_some(b.count as isize - a.count as isize),
                 status,
-                mean_score_a: (has_a && a.fin > 0).then(|| (a.sum / a.fin as f64) as f32),
-                mean_score_b: (has_b && b.fin > 0).then(|| (b.sum / b.fin as f64) as f32),
+                mean_score_a: (has_a && a.fin > 0).then_some((a.sum / a.fin as f64) as f32),
+                mean_score_b: (has_b && b.fin > 0).then_some((b.sum / b.fin as f64) as f32),
             }
         })
         .collect();

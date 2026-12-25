@@ -147,7 +147,7 @@ pub(super) fn compute_meanflow_predictions<W: WorldModel + ?Sized>(
     };
 
     // Differentiable student evaluation on the macro-interval `(z_r, r)` (respects active AMP).
-    let mem_mf = memory.map(&slice_b).transpose()?;
+    let mem_mf = memory.map(slice_b).transpose()?;
     let mf_pred =
         student.predict_velocity_with_memory(&z_r, &ctx_mf, &r, &tau_mf, &act_mf, mem_mf.as_ref())?;
     Ok((mf_pred.velocity, u_target))

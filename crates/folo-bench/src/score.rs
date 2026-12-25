@@ -505,7 +505,7 @@ fn localization(recs: &[Rec], conf: f32) -> BenchLocalization {
             histogram[iou_bin(v)] += 1;
         }
     }
-    BenchLocalization { mean_iou: (n > 0).then(|| (sum / n as f64) as f32), matches: n, histogram }
+    BenchLocalization { mean_iou: (n > 0).then_some((sum / n as f64) as f32), matches: n, histogram }
 }
 
 /// Confidence grid point `i` of the self-labeling curve (`i / 100` in f32, the value a score is compared with).
@@ -550,7 +550,7 @@ impl Kept {
     }
 
     fn precision(&self) -> Option<f32> {
-        (self.labels > 0).then(|| (self.right as f64 / self.labels as f64) as f32)
+        (self.labels > 0).then_some((self.right as f64 / self.labels as f64) as f32)
     }
 }
 
@@ -610,7 +610,7 @@ fn self_labeling(recs: &[Rec], truths: u64, images: u64, scored: bool) -> BenchS
         threshold: t_star.map(grid),
         precision: at.precision().unwrap_or(0.0),
         recall: axis,
-        mean_iou: (at.right > 0).then(|| (at.iou_sum / at.right as f64) as f32),
+        mean_iou: (at.right > 0).then_some((at.iou_sum / at.right as f64) as f32),
         labels_per_image: if images == 0 { 0.0 } else { (at.labels as f64 / images as f64) as f32 },
         labels: at.labels,
         readiness,

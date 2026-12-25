@@ -406,7 +406,7 @@ pub(super) fn compute_straight_flow_reference(
     let ctx_sub = slice_b(ctx_noisy)?;
     let tau_sub = slice_b(tau_dev)?;
     let act_sub = slice_b(action_in)?;
-    let mem_sub = memory.map(&slice_b).transpose()?;
+    let mem_sub = memory.map(slice_b).transpose()?;
     let pctx_sub = if !teacher.config().object_prior {
         None
     } else if let Some(c) = cached_ctx {
@@ -637,7 +637,7 @@ pub(super) fn compute_omni_shortcut_predictions(
         })?
     };
 
-    let mem_sc = memory.map(&slice_b).transpose()?;
+    let mem_sc = memory.map(slice_b).transpose()?;
     let student_ctx_sc = cached_student_ctx.map(|c| slice_perception_ctx(c, k, batch)).transpose()?;
     let sc_pred = student.predict_velocity_omni_opts(
         &x_t_sc,

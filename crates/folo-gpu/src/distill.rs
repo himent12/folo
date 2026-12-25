@@ -113,8 +113,8 @@ impl Saved {
         let bufs = Buffers { ctx: self.ctx.clone(), device: self.device };
         let (dbox, dbox_b) = bufs.alloc(DType::F32, &[d.b, 4 * d.reg_max, d.a], false)?;
         let (dcls, dcls_b) = bufs.alloc(DType::F32, &[d.b, d.nc, d.a], false)?;
-        let gt_b = self.gt_dense.as_ref().map(&buf).transpose()?;
-        let vw_b = self.ver_w.as_ref().map(&buf).transpose()?;
+        let gt_b = self.gt_dense.as_ref().map(buf).transpose()?;
+        let vw_b = self.ver_w.as_ref().map(buf).transpose()?;
         k::backward(
             &self.ctx,
             d,

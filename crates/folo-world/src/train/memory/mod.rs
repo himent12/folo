@@ -158,8 +158,8 @@ pub(super) fn compute_bptt_microbatch<W: WorldModel + ?Sized>(
     let (avg_tensor, packed) = with_autocast(false, || -> Result<(Tensor, FlowLossTensors)> {
         let avg_tot = scale(total_tensor.expect("bptt_steps >= 1"))?;
         let avg_vel = scale(sum_vel.expect("bptt_steps >= 1"))?;
-        let avg_rew = sum_rew.map(&scale).transpose()?;
-        let avg_done = sum_done.map(&scale).transpose()?;
+        let avg_rew = sum_rew.map(scale).transpose()?;
+        let avg_done = sum_done.map(scale).transpose()?;
         let packed = FlowLossTensors {
             total: avg_tot.clone(),
             velocity: avg_vel,
