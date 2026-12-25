@@ -4,6 +4,42 @@ import json
 import struct
 import numpy as np
 
+ALLOWED_ARCHS = frozenset(
+    f"{fam}-{scale}" for fam in ("folo", "folo2") for scale in ("n", "s", "m", "l", "x")
+)
+
+
+def is_depthwise(weight):
+    """True for depthwise 2-D convolution kernels of shape [C, 1, kH, kW]."""
+    return weight.ndim == 4 and weight.shape[1] == 1
+
+
+def nbits(name, weight, nano, lean=None):
+    """Select LUT1 bit width (3..=8), or 16 to leave the tensor uncompressed in F16.
+
+    Depthwise convolutions (e.g. backbone.hyper.pe, backbone.area_attn.pe), 1-D
+    parameters (biases, LayerNorm, LayerScale gamma1/gamma2), iterative FDR head
+    weights (head.fdr.*), and small matrices (< 4096 elements) stay in F16.
+    """
+    if (
+        weight.ndim not in (2, 4)
+        or weight.size < 4096
+        or is_depthwise(weight)
+        or name.startswith("head.fdr.")
+    ):
+        return 16
+    if lean is not None:
+        return lean[name]
+    if nano:
+        if weight.size <= 8192:
+            return 8
+        return 6 if weight.size < 120000 else 5
+    if weight.size < 32768:
+        return 8
+    if weight.size < 65536 or name.startswith("head."):
+        return 6
+    return 5 if weight.size <= 128000 else 4
+
 
 def encode(shape, desc):
     bits, book, scales, idx, raw = desc

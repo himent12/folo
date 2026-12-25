@@ -12,8 +12,10 @@ Start at the repository root with the 2017 COCO training images in
 The reference run used the archived `folo2-s-plus-coco-f16.folo`
 identified by its digest below. Current [published models](../../docs/CLI.md#weights)
 already contain packed weights.
-The example also accepts a fused F16 FOLO-n. Use a new directory and output
-path. Use a fresh patch dump for each checkpoint.
+The example also accepts any fused F16 `folo` or `folo2` detector (`n/s/m/l/x`),
+including FOLO v2 Frontier models (`wide_p5`, `spatial_pe`, `area_attn`,
+`aifi_layers`, `fdr_loops`, `fdr_cls_ctx`, `mhc_neck`, `iou_head`). Use a new
+directory and output path. Use a fresh patch dump for each checkpoint.
 
 The reference run used a Colab T4, Vulkan, NumPy 2.4.6, SciPy 1.16.3 and
 CuPy 14.0.1 for CUDA 13. Only the offline fitter needs CuPy. The capture
@@ -80,9 +82,18 @@ minimize `(w − q) H (w − q)ᵀ` for the **decoded** row `q`.
   own covariance block. Apply the proposed changes to a row together
   only when the full covariance gives a smaller quadratic error after
   rounding. Finally add `(w−q) μ` to its bias where available.
-* Keep small matrices and biases in F16. The size thresholds in `nbits`
-  reserve more bits for small layers and output towers by default. The fitter checks
-  an independent unpack against the complete fitted state before writing.
+* Keep small matrices (`< 4096` elements), 1-D tensors (biases, LayerNorm,
+  LayerScale `gamma1`/`gamma2`), depthwise convolutions (`[C, 1, kH, kW]`,
+  including `backbone.hyper.pe` and `backbone.area_attn.pe`), and iterative FDR
+  head weights (`head.fdr.*`, including `head.fdr.cls_proj`) in F16. Dense 4-D
+  `AreaAttentionBlock` projections (`backbone.area_attn.{qkv,proj,ffn1,ffn2}`)
+  and 2-D `AifiBlock` linear projections (`backbone.aifi*.{qkv,proj,ffn1,ffn2}`)
+  are captured by `lut_calibration` for Hessian-calibrated fitting (with
+  weight-only fallback for 2-D projections whose `.x` dump is absent). The size
+  thresholds in `nbits` reserve more bits for small layers and output towers by
+  default. The fitter checks an independent unpack against the complete fitted
+  state before writing. Run the pure-NumPy unit tests with
+  `python -m unittest discover -s bench/lut -p "test_*.py"`.
 
 The reconstruction objective follows
 [Optimal Brain Compression](https://arxiv.org/abs/2208.11580). The scale

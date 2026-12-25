@@ -77,7 +77,7 @@ it does; the notebooks above say how they were used. `fusion/` reads the dump th
   turn off its auto-install and telemetry.
 - **`D:/` paths are the maintainers' machine** (AGENTS.md, On the maintainers' machine). Where a usage line or a
   default has one, pass your own path; where a shell script hard-codes one, the folder's README says so.
-- **Tests:** `baselines/`, `distill/`, `finetune/` and `parity/` have `test_*.py` files, run with
+- **Tests:** `baselines/`, `distill/`, `finetune/`, `lut/` and `parity/` have `test_*.py` files, run with
   `python -m unittest discover -s bench/<folder> -p "test_*.py"`. The [Linux engine job](../docs/CI.md#rust-workspace)
   runs the baseline tests, including verification of the published timing records.
   CI also runs `parity/onnx_check.py` through `crates/folo-vision/tests/model/onnx.rs` (`rust (linux, engine)`) and

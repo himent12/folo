@@ -89,6 +89,13 @@ def model_config(header):
         "plus": None,
         "fullpad": None,
         "mal_bias_prior": None,
+        "fdr_loops": None,
+        "mhc_neck": None,
+        "wide_p5": None,
+        "spatial_pe": None,
+        "area_attn": None,
+        "aifi_layers": None,
+        "fdr_cls_ctx": None,
     }
     cfg.update(json.loads(header["folo.config"]))
     return cfg

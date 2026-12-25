@@ -158,9 +158,16 @@ packing versions are rejected. Ordinary files without a marker use the
 standard dtype rules, including for `U8` tensors.
 
 All tensors belong to the model namespace. At least one must be a packed
-weight. Keep small tensors, including biases, in F16. Store each packed
-`*.weight` as a one-dimensional `U8` vector. The physical tensor length is
-the exact byte count below. Multi-byte numbers are little-endian.
+weight. Keep small tensors (`< 4096` elements), 1-D parameters (biases,
+LayerNorm, LayerScale `gamma1`/`gamma2`), depthwise convolutions
+(`[C, 1, kH, kW]`, including `backbone.hyper.pe` and `backbone.area_attn.pe`),
+and iterative FDR head weights (`head.fdr.*`, including `head.fdr.cls_proj`)
+in F16. Store each packed `*.weight` (dense 4-D convolutions including
+`backbone.area_attn.{qkv,proj,ffn1,ffn2}.conv.weight`, and dense 2-D linear
+projections including `backbone.aifi*.{qkv,proj,ffn1,ffn2}.weight`,
+`backbone.hyper.ffn*`, `neck.pad_*`, and `neck.mhc_mix.*`) as a
+one-dimensional `U8` vector. The physical tensor length is the exact byte
+count below. Multi-byte numbers are little-endian.
 
 | Byte offset | Type | Meaning |
 |---:|---|---|

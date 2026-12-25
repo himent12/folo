@@ -8,13 +8,37 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import statistics
+import sys
 import time
 
-import cupy as cp
 import numpy as np
-from scipy.special import ndtri
 
 import packing
+
+# Default per-block CUDA shared memory is 48 KiB (49,152 bytes) with zero opt-in
+# extended smem. The kernel stores `width` gradient floats plus 1 broadcast float
+# (`sm[width]`) in dynamic shared memory (0 static smem), so K <= 12287 fits cleanly
+# inside 48 KiB — covering Frontier `folo2-x` (K=8640) and legacy `folo2-x` (K=11520).
+MAX_SMEM_K = 12287
+
+_KERNEL = None
+
+
+def _cupy():
+    import cupy as cp
+
+    return cp
+
+
+def _ndtri(x):
+    try:
+        from scipy.special import ndtri
+
+        return ndtri(x)
+    except ModuleNotFoundError:
+        norm = statistics.NormalDist()
+        return np.array([norm.inv_cdf(float(p)) for p in x], dtype=np.float32)
 
 
 def load(path, observations):
@@ -36,10 +60,10 @@ def load(path, observations):
         or meta["folo.imgsz"] != "640"
         or cfg["head"] != "o2m"
         or cfg["num_classes"] != 80
-        or meta["folo.arch"] not in ("folo2-s", "folo-n")
+        or meta["folo.arch"] not in packing.ALLOWED_ARCHS
     ):
         raise ValueError(
-            "use ordinary fused F16 COCO weights for FOLO2-s or FOLO-n at 640"
+            "use ordinary fused F16 COCO weights for FOLO or FOLO2 at 640"
         )
     weights = {}
     prev = 0
@@ -65,39 +89,29 @@ def load(path, observations):
     return meta, weights
 
 
-def nbits(name, weight, nano, lean=None):
-    if weight.ndim not in (2, 4) or weight.size < 4096:
-        return 16
-    if lean is not None:
-        return lean[name]
-    if nano:
-        if weight.size <= 8192:
-            return 8
-        return 6 if weight.size < 120000 else 5
-    if weight.size < 32768:
-        return 8
-    if weight.size < 65536 or name.startswith("head."):
-        return 6
-    return 5 if weight.size <= 128000 else 4
+nbits = packing.nbits
 
 
 # Each block owns one output filter. One lane chooses a replacement code,
 # then the block updates the coupled residual gradient for all other taps.
-code = cp.RawKernel(
-    r"""
+def _adjust_kernel():
+    global _KERNEL
+    if _KERNEL is None:
+        cp = _cupy()
+        _KERNEL = cp.RawKernel(
+            r"""
 #include <cuda_fp16.h>
 extern "C" __global__ void adjust(const float *H, float *Q, const float *g,
   const float *scale,const float *book, int *codes,const int *perm,int width,int group,int last,int rev) {
  extern __shared__ float sm[];
  int i=blockIdx.x*width, lane=threadIdx.x;
  for(int j=lane;j<width;j+=blockDim.x)sm[j]=g[i+j];
- __shared__ float delta;
  __syncthreads();
  for(int k=0;k<width;k++){
     int j=perm[rev?width-1-k:k];
     if(!lane){
       int code=codes[i+j];
-      delta=0;
+      float d=0.f;
       if (code<=last) {
        float c=scale[(i+j)/group];
        float old=Q[i+j];
@@ -111,13 +125,15 @@ extern "C" __global__ void adjust(const float *H, float *Q, const float *g,
        if(code!=a){
          float z=__half2float(__float2half_rn(c*book[a]));
          if(fabsf(tgt-z)<fabsf(tgt-old)){
-           delta=z-old;
+           d=z-old;
            codes[i+j]=a;Q[i+j]=z;
          }
        }
       }
+      sm[width]=d;
     }
     __syncthreads();
+    float delta=sm[width];
     if(delta!=0.f){
        for(int t=lane;t<width;t+=blockDim.x){
          sm[t]-=delta*H[j*width+t];
@@ -126,11 +142,13 @@ extern "C" __global__ void adjust(const float *H, float *Q, const float *g,
     __syncthreads();
  }
 }""",
-    "adjust",
-)
+            "adjust",
+        )
+    return _KERNEL
 
 
 def hstats(path, n):
+    cp = _cupy()
     if path.stat().st_size % (2 * n):
         raise ValueError(f"incomplete sample in {path}")
     a = np.fromfile(path, "<f2").reshape(-1, n)
@@ -147,8 +165,14 @@ def solve(w, bits, hpath):
     gs, init, frac, tune = 128, 10, 0.008, 6
     W = w.reshape(len(w), -1).astype("f")
     M, K = W.shape
-    if K > 8192:
-        raise ValueError("kernel exceeds the 32 KiB shared gradient buffer")
+    if hpath is not None and K > MAX_SMEM_K:
+        print(
+            f"warning: kernel width K={K} exceeds 48 KiB shared gradient buffer "
+            f"(max K={MAX_SMEM_K}); falling back to weight-only LUT1 fit",
+            file=sys.stderr,
+            flush=True,
+        )
+        hpath = None
     gs = next(t for t in range(min(gs, K), 0, -1) if K % t == 0)
     x = W.reshape(-1, gs)
     # Retain an exact residual for exceptional taps. The last code is reserved.
@@ -166,7 +190,7 @@ def solve(w, bits, hpath):
         )
     else:
         rare = np.zeros_like(x, dtype=bool)
-    initbook = ndtri((np.arange(L, dtype=np.float32) + 0.5) / L) * (
+    initbook = _ndtri((np.arange(L, dtype=np.float32) + 0.5) / L) * (
         1.50 if L <= 32 else 1.90
     )
     book = initbook.copy()
@@ -177,6 +201,10 @@ def solve(w, bits, hpath):
         c = np.bincount(idx.ravel(), minlength=L + 1)[:L]
         cent = np.bincount(idx.ravel(), weights=z.ravel(), minlength=L + 1)[:L]
         book = np.where(c > 0, cent / np.maximum(c, 1), book).astype("<f2").astype("f")
+        if not np.all(np.diff(book) >= 0.0):
+            book = np.sort(book)
+            idx = np.searchsorted((book[:-1] + book[1:]) * 0.5, z)
+            idx[rare] = L
         y = np.append(book, np.float32(0.0))[idx]
         sig = (
             (
@@ -196,14 +224,16 @@ def solve(w, bits, hpath):
         .astype("<f2")
         .astype("f")
     )
-    W = cp.asarray(W)
-    Q = cp.asarray(q.reshape(M, K))
-    S = cp.asarray(sig)
-    indices = cp.asarray(idx)
-    B = cp.asarray(np.append(book, np.float32(0.0)))
     e0 = e1 = 0
     bias = np.zeros(M, "f")
     if hpath is not None:
+        cp = _cupy()
+        code = _adjust_kernel()
+        W_g = cp.asarray(W)
+        Q = cp.asarray(q.reshape(M, K))
+        S = cp.asarray(sig)
+        indices = cp.asarray(idx)
+        B = cp.asarray(np.append(book, np.float32(0.0)))
         H, mu = hstats(hpath, K)
         diag = cp.diag(H).copy()
         order = cp.argsort(-diag).astype("i")
@@ -211,9 +241,9 @@ def solve(w, bits, hpath):
         levels = K // gs
 
         def err():
-            diff = W - Q
+            diff = W_g - Q
             return (
-                float(((diff @ H) * diff).sum() / ((W @ H) * W).sum().clip(min=1e-12))
+                float(((diff @ H) * diff).sum() / ((W_g @ H) * W_g).sum().clip(min=1e-12))
                 ** 0.5
             )
 
@@ -224,7 +254,7 @@ def solve(w, bits, hpath):
             p = cp.arange(levels)[:, None] * gs + cp.arange(gs)[None, :]
             HH = H[p[:, :, None], p[:, None, :]]
             for it in range(tune):
-                g = (W - Q) @ H
+                g = (W_g - Q) @ H
                 code(
                     (M,),
                     (128,),
@@ -241,11 +271,11 @@ def solve(w, bits, hpath):
                         np.int32(L - 1),
                         np.int32(it % 2),
                     ),
-                    shared_mem=4 * K,
+                    shared_mem=4 * (K + 1),
                 )
                 if it + 1 == tune:
                     break
-                g = (W - Q) @ H
+                g = (W_g - Q) @ H
                 C = B[indices].reshape(M, levels, gs).transpose(1, 0, 2).copy()
                 HC = (C @ HH).transpose(1, 0, 2).reshape(-1, gs)
                 y = C.transpose(1, 0, 2).reshape(-1, gs)
@@ -254,7 +284,7 @@ def solve(w, bits, hpath):
                 ).clip(min=1e-12)
                 S2 = (S + diff * 0.8).clip(min=1e-7).astype("e").astype("f")
                 Q2 = (
-                    cp.where(indices == L, W.reshape(-1, gs), y * S2)
+                    cp.where(indices == L, W_g.reshape(-1, gs), y * S2)
                     .reshape(M, K)
                     .astype("e")
                     .astype("f")
@@ -268,10 +298,14 @@ def solve(w, bits, hpath):
                     S.reshape(M, levels, 1),
                 ).reshape(-1, 1)
         e1 = err()
-        bias = cp.asnumpy((W - Q) @ mu)
-    out = cp.asnumpy(Q).reshape(w.shape).astype("<f2")
-    ss = cp.asnumpy(S).ravel().astype("<f2")
-    ii = cp.asnumpy(indices).reshape(-1)
+        bias = cp.asnumpy((W_g - Q) @ mu)
+        out = cp.asnumpy(Q).reshape(w.shape).astype("<f2")
+        ss = cp.asnumpy(S).ravel().astype("<f2")
+        ii = cp.asnumpy(indices).reshape(-1)
+    else:
+        out = q.reshape(w.shape).astype("<f2")
+        ss = sig.ravel().astype("<f2")
+        ii = idx.reshape(-1)
     rr = x[rare].astype("<f2")
     return out, bias, e0, e1, (bits, book.astype("<f2"), ss, ii, rr)
 
@@ -282,12 +316,19 @@ def fit(src, observations, dest, lean=False):
     nano = meta["folo.arch"] == "folo-n"
     plan = None
     if lean:
+        if meta["folo.arch"] not in ("folo-n", "folo2-s"):
+            raise ValueError("--lean is only defined for compact FOLO-n and FOLO2-s")
         if nano and not json.loads(meta["folo.config"]).get("compact_box"):
             raise ValueError("--lean requires the compact box head for FOLO-n")
         name = "nano.json" if nano else "lean.json"
         plan = json.loads(Path(__file__).with_name(name).read_text())
         expected = {
-            k for k, v in weights.items() if v.ndim in (2, 4) and v.size >= 4096
+            k
+            for k, v in weights.items()
+            if v.ndim in (2, 4)
+            and v.size >= 4096
+            and not packing.is_depthwise(v)
+            and not k.startswith("head.fdr.")
         }
         if plan.keys() != expected or any(b not in range(3, 9) for b in plan.values()):
             raise ValueError(f"weight layout or bit count disagrees with {name}")
@@ -299,9 +340,10 @@ def fit(src, observations, dest, lean=False):
         if not k.endswith(".weight"):
             raise ValueError(f"unexpected matrix {k}")
         name = k.removesuffix(".weight").removesuffix(".conv")
-        # Hypergraph and PAD projections are linear. These use the alternating
-        # codebook and scale fit alone. Require observations for every convolution.
-        path = observations / (name + ".x") if v.ndim == 4 else None
+        # Require observations for every packed 4-D convolution; use captured
+        # observations for 2-D linear layers (e.g. AIFI) when present, else weight-only.
+        cand = observations / (name + ".x")
+        path = cand if (v.ndim == 4 or cand.exists()) else None
         q, db, initial, final, desc = solve(v, bits, path)
         if not np.isfinite(q).all() or not np.isfinite(db).all():
             raise ValueError(f"non-finite result for {k}")
@@ -312,7 +354,8 @@ def fit(src, observations, dest, lean=False):
                 raise ValueError(f"bias overflow in {k}")
         v[:] = q
         state[k] = desc
-        error = f"{initial:.5f} -> {final:.5f}" if path else "weight-only"
+        used_hessian = path is not None and (v.size // len(v)) <= MAX_SMEM_K
+        error = f"{initial:.5f} -> {final:.5f}" if used_hessian else "weight-only"
         print(f"{k} {bits} bits {v.size} values {error}", flush=True)
     if not state:
         raise ValueError("no matrices to pack")
