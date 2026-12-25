@@ -127,6 +127,7 @@ pub fn recalibrate_bn_stats(
             multi_scale: 0.0,
             multi_scale_interval: 1,
             vfm: None,
+            vfm_p4: false,
         },
     )?;
 

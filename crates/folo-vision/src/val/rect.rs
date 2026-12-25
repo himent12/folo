@@ -77,6 +77,9 @@ mod tests {
             vfm_target: None,
             vfm_mask: None,
             vfm_shape: None,
+            vfm_p4_target: None,
+            vfm_p4_mask: None,
+            vfm_p4_shape: None,
         };
         let opts = LetterboxOptions { stride: rect.then_some(32), ..Default::default() };
         for (index, &[w, h]) in sizes.iter().enumerate() {

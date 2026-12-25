@@ -329,9 +329,10 @@ pub struct TrainArgs {
     #[arg(long, conflicts_with = "cloud")]
     pub teacher: Option<String>,
     /// Precomputed Vision Foundation Model (VFM) `.fvfm` feature bank directory (or comma-separated list of
-    /// directories sharing `(grid_h, grid_w, channels)`) for exact augmentation-aligned P5 cosine distillation
-    /// (docs/MODEL.md §8.9). May be used standalone without `--teacher` or combined with `--teacher`. Starts at
-    /// `distill.vfm_gain = 1.0`; override with `--set distill.vfm_gain=<value>`.
+    /// directories sharing `(grid_h, grid_w, channels)`) for exact augmentation-aligned P5 (and opt-in P4) cosine
+    /// distillation (docs/MODEL.md §8.9). May be used standalone without `--teacher` or combined with `--teacher`.
+    /// Starts at `distill.vfm_gain = 1.0` and `distill.vfm_p4_gain = 0.0`; override with
+    /// `--set distill.vfm_gain=<value>` and `--set distill.vfm_p4_gain=<value>`.
     #[arg(long = "vfm-dir", value_name = "PATH[,PATH2]", conflicts_with = "cloud")]
     pub vfm_dir: Option<String>,
     /// Run name [default: <dataset>-<arch suffix>]; an existing run folder gets a numeric suffix.

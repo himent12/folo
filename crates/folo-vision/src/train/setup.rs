@@ -449,15 +449,20 @@ impl Trainer {
                 let matched = (0..n_train)
                     .filter(|&i| data.train.image_path(i).and_then(|p| store.lookup_path(p)).is_some())
                     .count();
+                let gains = match (d.vfm_gain > 0.0, d.vfm_p4_gain > 0.0) {
+                    (true, true) => format!("vfm_gain {}, vfm_p4_gain {}", d.vfm_gain, d.vfm_p4_gain),
+                    (true, false) => format!("vfm_gain {}", d.vfm_gain),
+                    (false, true) => format!("vfm_p4_gain {}", d.vfm_p4_gain),
+                    (false, false) => unreachable!("has_vfm() requires vfm_gain > 0 or vfm_p4_gain > 0"),
+                };
                 pending_logs.push((
                     LogLevel::Info,
                     format!(
-                        "VFM dense feature distillation: {spec} ({}x{}x{}, {} records, matched {matched}/{n_train} training images), vfm_gain {}",
+                        "VFM dense feature distillation: {spec} ({}x{}x{}, {} records, matched {matched}/{n_train} training images), {gains}",
                         store.grid_h(),
                         store.grid_w(),
                         store.channels(),
                         store.len(),
-                        d.vfm_gain
                     ),
                 ));
                 if matched == 0 {
@@ -560,8 +565,14 @@ impl Trainer {
                     },
                     _ => None,
                 };
-                let vfm_ch = vfm_store.as_ref().map(|s| (model.neck_channels()[2], s.channels()));
-                crate::loss::distill::DistillAdapters::from_seed_with_vfm(cwd_ch, cross_ch, vfm_ch, cfg.seed)?
+                let neck = model.neck_channels();
+                let vfm_p5_ch =
+                    vfm_store.as_ref().filter(|_| d.has_vfm_p5()).map(|s| (neck[2], s.channels()));
+                let vfm_p4_ch =
+                    vfm_store.as_ref().filter(|_| d.has_vfm_p4()).map(|s| (neck[1], s.channels()));
+                crate::loss::distill::DistillAdapters::from_seed_with_vfm_scales(
+                    cwd_ch, cross_ch, vfm_p5_ch, vfm_p4_ch, cfg.seed,
+                )?
             }
             None => None,
         };
@@ -607,6 +618,7 @@ impl Trainer {
                 multi_scale: cfg.multi_scale,
                 multi_scale_interval: cfg.multi_scale_interval,
                 vfm: vfm_store,
+                vfm_p4: cfg.distill.as_ref().is_some_and(|d| d.has_vfm_p4()),
             },
         )?;
         let mut acc_params = model.parameters();
@@ -785,9 +797,12 @@ fn apply_auto_batch(
         _ => (None, None, None, None),
     };
     let orig_wd = cfg.resolved_wd_mode(cfg.resolve_optimizer(n_train, nc).kind, cfg.accumulate()).2;
+    let vfm_p5_ch = cfg.distill.as_ref().filter(|d| d.has_vfm_p5()).and(vfm_channels);
+    let vfm_p4_ch = cfg.distill.as_ref().filter(|d| d.has_vfm_p4()).and(vfm_channels);
     let mut req = super::AutoBatchRequest::from_train_config(cfg, nc, n_train, t_arch, t_head, t_params)?
         .with_model_config(mconf.clone())
-        .with_distill_vfm_channels(vfm_channels);
+        .with_distill_vfm_channels(vfm_p5_ch)
+        .with_distill_vfm_p4_channels(vfm_p4_ch);
     if let Some(tc) = t_cfg {
         req = req.with_teacher_config(tc);
     }

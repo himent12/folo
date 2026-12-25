@@ -9,6 +9,7 @@ pub mod bn_recal;
 mod checkpoint;
 mod config;
 mod device;
+mod distill_step;
 mod epoch;
 mod events;
 pub(crate) mod feed;
@@ -258,7 +259,7 @@ impl Trainer {
         self.opt.groups()
     }
     /// Training-only distillation projection adapters (`distill_adapter.*`), if CWD, cross-scale
-    /// CrossKD, or VFM P5 adapters are active.
+    /// CrossKD, or VFM P5/P4 adapters are active.
     pub fn distill_adapters(&self) -> Option<&crate::loss::distill::DistillAdapters> {
         self.distill_adapters.as_ref()
     }

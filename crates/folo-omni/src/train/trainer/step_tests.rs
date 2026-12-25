@@ -27,6 +27,9 @@ fn make_vision_batch(fill: f32) -> Batch {
         vfm_target: None,
         vfm_mask: None,
         vfm_shape: None,
+        vfm_p4_target: None,
+        vfm_p4_mask: None,
+        vfm_p4_shape: None,
     }
 }
 
@@ -101,6 +104,9 @@ fn encode_vision_batch_chunked_matches_unsplit_and_validates_lengths() {
         vfm_target: None,
         vfm_mask: None,
         vfm_shape: None,
+        vfm_p4_target: None,
+        vfm_p4_mask: None,
+        vfm_p4_shape: None,
     };
     let full = encode_vision_batch_chunked(&vae, &batch, Device::Cpu, 8).unwrap().to_vec::<f32>().unwrap();
     for k in [1usize, 2] {

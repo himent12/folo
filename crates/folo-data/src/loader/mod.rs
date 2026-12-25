@@ -7,14 +7,18 @@
 //! channel; dropping the epoch iterator stops and joins all threads.
 
 mod canvas;
+mod config;
 mod pool;
 #[cfg(test)]
 mod tests;
 
 use canvas::Canvases;
+pub use config::{
+    Batch, ImageMeta, LoaderConfig, Throughput, multi_scale_bounds, multi_scale_imgsz, multi_scale_imgsz_at,
+};
 pub use pool::BatchRecycler;
 
-use crate::augment::{AugmentConfig, FetchedSample, ProducedMeta, TrainTransform};
+use crate::augment::{FetchedSample, ProducedMeta, TrainTransform};
 use crate::buffers;
 use crate::dataset::{Dataset, Issue, IssueKind};
 use crate::error::{DataError, Result};
@@ -22,7 +26,7 @@ use crate::par;
 use crate::ram_cache::{CacheMode, RamCache};
 use crate::rng::Rng;
 use crate::simd::PlanarDst;
-use crate::vfm::{VfmContext, VfmLoc, VfmStore, check_vfm_output_size, collate_vfm};
+use crate::vfm::{VfmContext, VfmLoc, check_vfm_output_size, collate_vfm_dual};
 use crossbeam_channel::{Receiver, bounded, unbounded};
 use pool::{BatchAlloc, BatchBufPool, Slot};
 use std::collections::BTreeMap;
@@ -31,198 +35,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Instant;
-
-/// Loader settings.
-#[derive(Clone, Debug, PartialEq)]
-pub struct LoaderConfig {
-    /// Images per batch.
-    pub batch_size: usize,
-    /// Square output size; a multiple of 32 is typical.
-    pub imgsz: u32,
-    /// Worker threads. `0` decodes on the consumer thread (useful for debugging); results do not depend on it.
-    pub workers: usize,
-    /// Shuffle the order each epoch.
-    pub shuffle: bool,
-    /// Drop the last incomplete batch.
-    pub drop_last: bool,
-    /// Seed for shuffling and augmentation.
-    pub seed: u64,
-    /// Augmentation; `None` for validation (letterbox only).
-    pub augment: Option<AugmentConfig>,
-    /// Total epochs of the run, used for `close_mosaic` (0 = unknown, mosaic always on).
-    pub epochs: u32,
-    /// Finished batches buffered ahead of the consumer.
-    pub prefetch_batches: usize,
-    /// Deliver the pixels as `u8` ([`Batch::images_u8`], a quarter of the bytes, for uploading to a GPU that
-    /// converts them) instead of `f32` in `0..1` ([`Batch::images`]).
-    pub u8_images: bool,
-    /// Keep images between epochs ([`CacheMode::Ram`]: decoded and resized, `--cache ram`). Batches are the same
-    /// either way.
-    pub cache: CacheMode,
-    /// Multi-scale training jitter in `[0.0, 0.5]` (default `0.0`, disabled). When `> 0.0`, each batch
-    /// deterministically samples a square multiple-of-32 resolution in
-    /// `[round_to_32(imgsz * (1 - multi_scale)), round_to_32(imgsz * (1 + multi_scale))]` (clamped `>= 64`).
-    pub multi_scale: f32,
-    /// Number of consecutive batches to hold each sampled multi-scale resolution (default `1`, resample
-    /// every batch; must be `>= 1`). Ignored when `multi_scale == 0.0`.
-    pub multi_scale_interval: usize,
-    /// Optional precomputed VFM feature bank for exact augmentation-aligned stride-32 (`P5`) feature targets.
-    /// `None` (default) incurs zero overhead and leaves [`Batch::vfm_target`] / [`Batch::vfm_mask`] `None`.
-    pub vfm: Option<Arc<VfmStore>>,
-}
-
-impl Default for LoaderConfig {
-    fn default() -> Self {
-        LoaderConfig {
-            batch_size: 16,
-            imgsz: 640,
-            workers: std::thread::available_parallelism().map_or(4, |n| n.get().min(16)),
-            shuffle: true,
-            drop_last: false,
-            seed: 0,
-            augment: Some(AugmentConfig::default()),
-            epochs: 0,
-            prefetch_batches: 2,
-            u8_images: false,
-            cache: CacheMode::None,
-            multi_scale: 0.0,
-            multi_scale_interval: 1,
-            vfm: None,
-        }
-    }
-}
-
-impl LoaderConfig {
-    /// A validation loader config: no shuffle, no augmentation, keep the last batch.
-    pub fn val(batch_size: usize, imgsz: u32) -> Self {
-        LoaderConfig { batch_size, imgsz, shuffle: false, augment: None, ..LoaderConfig::default() }
-    }
-}
-
-#[inline]
-fn round_to_32(v: f64) -> u32 {
-    let steps = (v / 32.0).round().clamp(2.0, (u32::MAX / 32) as f64) as u32;
-    steps * 32
-}
-
-/// Inclusive `[lo, hi]` multiple-of-32 resolution bounds (each `>= 64`) for `imgsz` and `multi_scale`.
-/// Returns `(imgsz, imgsz)` when `multi_scale <= 0.0`.
-pub fn multi_scale_bounds(imgsz: u32, multi_scale: f32) -> (u32, u32) {
-    if multi_scale <= 0.0 {
-        return (imgsz, imgsz);
-    }
-    let (s, ms) = (imgsz as f64, multi_scale as f64);
-    let lo = round_to_32(s * (1.0 - ms));
-    let hi = round_to_32(s * (1.0 + ms)).max(lo);
-    (lo, hi)
-}
-
-/// Deterministic square multiple-of-32 resolution sampled for `(seed, epoch, batch_idx)` when `multi_scale > 0.0`.
-/// Returns `imgsz` unchanged when `multi_scale <= 0.0`.
-pub fn multi_scale_imgsz(imgsz: u32, multi_scale: f32, seed: u64, epoch: u32, batch_idx: usize) -> u32 {
-    if multi_scale <= 0.0 {
-        return imgsz;
-    }
-    let (lo, hi) = multi_scale_bounds(imgsz, multi_scale);
-    if lo == hi {
-        return lo;
-    }
-    const MULTI_SCALE_TAG: u64 = 0x4D53_4341_4C45_0001;
-    let steps = ((hi - lo) / 32) as usize + 1;
-    let mut rng = Rng::derive(&[seed, epoch as u64, batch_idx as u64, MULTI_SCALE_TAG]);
-    lo + (rng.below(steps) as u32) * 32
-}
-
-/// Deterministic square multiple-of-32 resolution held constant for `interval` consecutive batches (`>= 1`).
-/// Equal to [`multi_scale_imgsz`] when `interval == 1`.
-pub fn multi_scale_imgsz_at(
-    imgsz: u32,
-    multi_scale: f32,
-    interval: usize,
-    seed: u64,
-    epoch: u32,
-    batch_idx: usize,
-) -> u32 {
-    multi_scale_imgsz(imgsz, multi_scale, seed, epoch, batch_idx / interval.max(1))
-}
-
-/// Where an image in a batch came from and how it was letterboxed.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ImageMeta {
-    /// Index in the dataset of the image actually used (an unreadable image is replaced by the next readable one).
-    pub index: usize,
-    /// Original `[width, height]` as decoded (after EXIF orientation).
-    pub orig_size: [u32; 2],
-    /// Letterbox scale `[x, y]` from original to network pixels (validation only; see [`crate::Transformed`]).
-    pub ratio: [f32; 2],
-    /// Letterbox padding `[left, top]` in network pixels.
-    pub pad: [f32; 2],
-}
-
-impl ImageMeta {
-    /// Maps network-pixel corners `[x1, y1, x2, y2]` back to original pixels (clipped).
-    pub fn unmap_xyxy(&self, [x1, y1, x2, y2]: [f32; 4]) -> [f32; 4] {
-        let ([rx, ry], [px, py]) = (self.ratio, self.pad);
-        let (w, h) = (self.orig_size[0] as f32, self.orig_size[1] as f32);
-        [
-            ((x1 - px) / rx).clamp(0.0, w),
-            ((y1 - py) / ry).clamp(0.0, h),
-            ((x2 - px) / rx).clamp(0.0, w),
-            ((y2 - py) / ry).clamp(0.0, h),
-        ]
-    }
-}
-
-/// A batch ready for the network.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Batch {
-    /// `n * 3 * h * w` floats in `0..1`, `NCHW`, contiguous, channels `R G B`; empty with
-    /// [`LoaderConfig::u8_images`].
-    pub images: Vec<f32>,
-    /// With [`LoaderConfig::u8_images`]: the same pixels as `u8` (`NCHW`, `R G B`, `value / 255` is the float);
-    /// empty otherwise.
-    pub images_u8: Vec<u8>,
-    /// `[n, 3, h, w]`.
-    pub shape: [usize; 4],
-    /// One row per box: `[batch_idx, class, cx, cy, w, h]`, coordinates normalised to the network input.
-    pub targets: Vec<[f32; 6]>,
-    /// Per image: dataset index, original size, letterbox ratio and pad.
-    pub meta: Vec<ImageMeta>,
-    /// Optional aligned stride-32 P5 VFM target features (`[B, C_vfm, H/32, W/32]` contiguous `f32`, NCHW)
-    /// when [`LoaderConfig::vfm`] is set; `None` otherwise.
-    pub vfm_target: Option<Vec<f32>>,
-    /// Optional aligned stride-32 P5 VFM valid mask (`[B, 1, H/32, W/32]` contiguous `f32`, `1.0` valid / `0.0` pad
-    /// or missing image) when [`LoaderConfig::vfm`] is set; `None` otherwise.
-    pub vfm_mask: Option<Vec<f32>>,
-    /// Shape `[B, C_vfm, H/32, W/32]` of [`Batch::vfm_target`] (and `[B, 1, H/32, W/32]` of [`Batch::vfm_mask`]),
-    /// `None` when [`LoaderConfig::vfm`] is unset.
-    pub vfm_shape: Option<[usize; 4]>,
-}
-
-impl Batch {
-    /// Number of images.
-    pub fn len(&self) -> usize {
-        self.shape[0]
-    }
-
-    /// Whether the batch has no images.
-    pub fn is_empty(&self) -> bool {
-        self.shape[0] == 0
-    }
-}
-
-/// Throughput of an epoch so far.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Throughput {
-    /// Images delivered to the consumer.
-    pub images: usize,
-    /// Batches delivered.
-    pub batches: usize,
-    /// Seconds since the epoch started.
-    pub seconds: f64,
-    /// `images / seconds`.
-    pub images_per_s: f64,
-}
 
 struct Shared {
     ds: Arc<dyn Dataset>,
@@ -303,7 +115,11 @@ impl Shared {
     ) -> Result<ProducedMeta> {
         let mut rng = Rng::derive(&[self.cfg.seed, epoch as u64, pos as u64]);
         let lookup = |i: usize| self.vfm_slots.as_deref().and_then(|s| s.get(i).copied().flatten());
-        let vfm_ctx = self.cfg.vfm.as_deref().map(|store| VfmContext { store, lookup: &lookup });
+        let vfm_ctx = self.cfg.vfm.as_deref().map(|store| VfmContext {
+            store,
+            lookup: &lookup,
+            want_p4: self.cfg.vfm_p4,
+        });
         let run = || {
             transform.apply_into_planar(
                 size,
@@ -405,6 +221,11 @@ impl DataLoader {
         }
         if ds.is_empty() {
             return Err(DataError::Config("dataset is empty".into()));
+        }
+        if cfg.vfm_p4 && cfg.vfm.is_none() {
+            return Err(DataError::Config(
+                "LoaderConfig::vfm_p4 requires LoaderConfig::vfm to be set".into(),
+            ));
         }
         if cfg.vfm.is_some() {
             check_vfm_output_size(output_size)?;
@@ -836,8 +657,21 @@ fn finish_batch(items: &mut Vec<DoneSample>) -> Batch {
     let (w, h) = (w_u32 as usize, h_u32 as usize);
     let (images, images_u8) = alloc.into_vecs();
     debug_assert_eq!(images.len().max(images_u8.len()), n * 3 * h * w);
-    let (vfm_target, vfm_mask, vfm_shape) = collate_vfm(&vfm_samples);
-    Batch { images, images_u8, shape: [n, 3, h, w], targets, meta, vfm_target, vfm_mask, vfm_shape }
+    let ((vfm_target, vfm_mask, vfm_shape), (vfm_p4_target, vfm_p4_mask, vfm_p4_shape)) =
+        collate_vfm_dual(&vfm_samples);
+    Batch {
+        images,
+        images_u8,
+        shape: [n, 3, h, w],
+        targets,
+        meta,
+        vfm_target,
+        vfm_mask,
+        vfm_shape,
+        vfm_p4_target,
+        vfm_p4_mask,
+        vfm_p4_shape,
+    }
 }
 
 /// Iterator over one epoch's batches. Dropping it stops the workers and joins them.
@@ -920,7 +754,8 @@ impl Iterator for EpochIter {
                         Err(e)
                     }
                     None => {
-                        let (vfm_target, vfm_mask, vfm_shape) = collate_vfm(&vfm_samples);
+                        let ((vfm_target, vfm_mask, vfm_shape), (vfm_p4_target, vfm_p4_mask, vfm_p4_shape)) =
+                            collate_vfm_dual(&vfm_samples);
                         Ok(Batch {
                             images,
                             images_u8,
@@ -930,6 +765,9 @@ impl Iterator for EpochIter {
                             vfm_target,
                             vfm_mask,
                             vfm_shape,
+                            vfm_p4_target,
+                            vfm_p4_mask,
+                            vfm_p4_shape,
                         })
                     }
                 }

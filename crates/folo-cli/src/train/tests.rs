@@ -370,6 +370,72 @@ fn vfm_flag_standalone_combined_and_resume_overrides() {
     };
     let d_tuned = resume_distill(&args(&["--set", "distill.vfm_gain=0.25"]), &vfm_stored).unwrap().unwrap();
     assert_eq!((d_tuned.vfm_dir.as_deref(), d_tuned.vfm_gain), (Some(v1_s.as_str()), 0.25));
+
+    // 4. Dual-scale P4+P5 and standalone P4 (`distill.vfm_p4_gain`) on fresh runs and `--resume`.
+    let fresh_dual = apply(
+        TrainConfig {
+            distill: Some(folo_vision::DistillConfig::new_vfm(
+                v1_s.clone(),
+                folo_vision::loss::DEFAULT_VFM_GAIN,
+            )),
+            ..Default::default()
+        },
+        &["distill.vfm_p4_gain=0.5"],
+    )
+    .unwrap();
+    let d_dual = fresh_dual.distill.as_ref().unwrap();
+    assert_eq!((d_dual.vfm_gain, d_dual.vfm_p4_gain), (1.0, 0.5));
+    assert!(fresh_dual.validate().is_ok());
+
+    let fresh_p4_only =
+        apply(TrainConfig::default(), &[&format!("distill.vfm_dir={v1_s}"), "distill.vfm_p4_gain=0.5"])
+            .unwrap();
+    let d_p4 = fresh_p4_only.distill.as_ref().unwrap();
+    assert!(!d_p4.has_teacher() && d_p4.has_vfm() && !d_p4.has_vfm_p5() && d_p4.has_vfm_p4());
+    assert_eq!((d_p4.vfm_gain, d_p4.vfm_p4_gain), (0.0, 0.5));
+    assert!(fresh_p4_only.validate().is_ok());
+
+    // Bare `--set distill.vfm_p4_gain=0.5` without `vfm_dir` fails.
+    assert_eq!(
+        apply(TrainConfig::default(), &["distill.vfm_p4_gain=0.5"]).unwrap_err().code,
+        "invalid_config"
+    );
+    assert!(resume_distill(&args(&["--teacher", &t_s, "--set", "distill.vfm_p4_gain=0.5"]), &plain).is_err());
+
+    // Resume: enable P4 alongside P5, drop P4, and re-point `--vfm-dir` on standalone-P4 checkpoint without turning on P5.
+    let d_res_dual = resume_distill(&args(&["--vfm-dir", &v1_s, "--set", "distill.vfm_p4_gain=0.5"]), &plain)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (d_res_dual.vfm_dir.as_deref(), d_res_dual.vfm_gain, d_res_dual.vfm_p4_gain),
+        (Some(v1_s.as_str()), 1.0, 0.5)
+    );
+
+    let d_res_p4_only = resume_distill(
+        &args(&["--vfm-dir", &v1_s, "--set", "distill.vfm_gain=0", "--set", "distill.vfm_p4_gain=0.5"]),
+        &plain,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!((d_res_p4_only.vfm_gain, d_res_p4_only.vfm_p4_gain), (0.0, 0.5));
+
+    let p4_stored = TrainConfig {
+        distill: Some(folo_vision::DistillConfig::new_vfm_dual(v1_s.clone(), 0.0, 0.5)),
+        ..Default::default()
+    };
+    let d_repoint = resume_distill(&args(&["--vfm-dir", &v2_s]), &p4_stored).unwrap().unwrap();
+    assert_eq!(
+        (d_repoint.vfm_dir.as_deref(), d_repoint.vfm_gain, d_repoint.vfm_p4_gain),
+        (Some(v2_s.as_str()), 0.0, 0.5)
+    );
+
+    let dual_stored = TrainConfig {
+        distill: Some(folo_vision::DistillConfig::new_vfm_dual(v1_s.clone(), 1.0, 0.5)),
+        ..Default::default()
+    };
+    let d_drop_p4 =
+        resume_distill(&args(&["--set", "distill.vfm_p4_gain=0"]), &dual_stored).unwrap().unwrap();
+    assert_eq!((d_drop_p4.vfm_gain, d_drop_p4.vfm_p4_gain), (1.0, 0.0));
 }
 
 #[test]

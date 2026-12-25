@@ -108,14 +108,31 @@ fn analytic_footprint_auto_batch_plans_limits_and_validation() {
             .distill_cwd
     );
 
-    // Standalone VFM P5 distillation adds adapter fixed bytes and P5 cosine working memory without a teacher.
+    // Standalone VFM P5 and dual-scale P4+P5 distillation add adapter fixed bytes & working memory without a teacher.
     let no_vfm = estimate_training_footprint(&req_with("folo2-l", |r| r.amp = true)).unwrap();
     let with_vfm = estimate_training_footprint(&req_with("folo2-l", |r| {
         r.amp = true;
         r.distill_vfm_channels = Some(384);
     }))
     .unwrap();
+    let with_vfm_p4 = estimate_training_footprint(&req_with("folo2-l", |r| {
+        r.amp = true;
+        r.distill_vfm_p4_channels = Some(384);
+    }))
+    .unwrap();
+    let with_vfm_dual = estimate_training_footprint(&req_with("folo2-l", |r| {
+        r.amp = true;
+        r.distill_vfm_channels = Some(384);
+        r.distill_vfm_p4_channels = Some(384);
+    }))
+    .unwrap();
     assert!(with_vfm.fixed_bytes > no_vfm.fixed_bytes && with_vfm.per_sample_bytes > no_vfm.per_sample_bytes);
+    assert!(
+        with_vfm_p4.fixed_bytes > no_vfm.fixed_bytes
+            && with_vfm_p4.per_sample_bytes > with_vfm.per_sample_bytes
+            && with_vfm_dual.fixed_bytes > with_vfm.fixed_bytes
+            && with_vfm_dual.per_sample_bytes > with_vfm_p4.per_sample_bytes
+    );
 
     // AuxBackboneHead adds training-only fixed + per-sample memory without changing model_params.
     let no_aux = estimate_training_footprint(&req_with("folo2-n", |r| r.amp = true)).unwrap();
@@ -230,6 +247,8 @@ fn analytic_footprint_auto_batch_plans_limits_and_validation() {
         AutoBatchRequest { target_utilization: MAX_AUTO_BATCH_UTILIZATION + 0.01, ..req.clone() },
         AutoBatchRequest { target_utilization: f64::NAN, ..req.clone() },
         AutoBatchRequest { max_batch: Some(0), ..req.clone() },
+        AutoBatchRequest { distill_vfm_channels: Some(0), ..req.clone() },
+        AutoBatchRequest { distill_vfm_p4_channels: Some(0), ..req.clone() },
         AutoBatchRequest { val_batch: 4097, ..req.clone() },
         AutoBatchRequest { teacher_arch: Some("folo-q".into()), ..req },
     ] {

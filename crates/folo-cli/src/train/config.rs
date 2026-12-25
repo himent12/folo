@@ -135,6 +135,7 @@ pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfi
                 .or_insert_with(|| json!(folo_vision::loss::distill::DEFAULT_CWD_TEMPERATURE));
             distill.entry("vfm_dir").or_insert(serde_json::Value::Null);
             distill.entry("vfm_gain").or_insert_with(|| json!(0.0));
+            distill.entry("vfm_p4_gain").or_insert_with(|| json!(0.0));
             distill.entry("iou_gain").or_insert_with(|| json!(0.0));
         }
     }

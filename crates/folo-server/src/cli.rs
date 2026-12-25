@@ -343,6 +343,9 @@ pub fn with_distill(mut cmd: CliCommand, distill: Option<folo_vision::DistillCon
         if d.vfm_gain != folo_vision::loss::DEFAULT_VFM_GAIN {
             cmd.argv.extend(["--set".to_string(), format!("distill.vfm_gain={}", d.vfm_gain)]);
         }
+        if d.vfm_p4_gain != start.vfm_p4_gain {
+            cmd.argv.extend(["--set".to_string(), format!("distill.vfm_p4_gain={}", d.vfm_p4_gain)]);
+        }
     }
     cmd.cli = shell_join(&cmd.argv);
     cmd
@@ -671,6 +674,14 @@ mod tests {
         assert_eq!(
             with_distill(base(&c), Some(folo_vision::DistillConfig::new_vfm("D:/vfm", 0.5))).cli,
             "folo train --data D:/coco --format coco --vfm-dir D:/vfm --set distill.vfm_gain=0.5"
+        );
+        assert_eq!(
+            with_distill(base(&c), Some(folo_vision::DistillConfig::new_vfm_dual("D:/vfm", 1.0, 0.5))).cli,
+            "folo train --data D:/coco --format coco --vfm-dir D:/vfm --set distill.vfm_p4_gain=0.5"
+        );
+        assert_eq!(
+            with_distill(base(&c), Some(folo_vision::DistillConfig::new_vfm_dual("D:/vfm", 0.0, 0.5))).cli,
+            "folo train --data D:/coco --format coco --vfm-dir D:/vfm --set distill.vfm_gain=0 --set distill.vfm_p4_gain=0.5"
         );
 
         // Auto rule, warmup floor, EMA window, and auto-batch pinning.

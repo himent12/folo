@@ -143,7 +143,7 @@ pub(super) fn resume_distill(
         base.distill = Some(match base.distill.take() {
             Some(mut d) => {
                 d.vfm_dir = Some(resolved);
-                if d.vfm_gain == 0.0 {
+                if d.vfm_gain == 0.0 && d.vfm_p4_gain == 0.0 {
                     d.vfm_gain = folo_vision::loss::DEFAULT_VFM_GAIN;
                 }
                 d

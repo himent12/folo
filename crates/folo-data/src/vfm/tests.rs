@@ -207,3 +207,65 @@ fn format_and_parse_spec_preserve_commas_in_multi_bank_paths() {
     assert!(store.lookup_name("a.jpg").is_some());
     assert!(store.lookup_name("b.jpg").is_some());
 }
+
+#[test]
+fn dual_scale_p4_p5_reuses_donor_reads_with_zero_extra_io() {
+    use crate::warp::Affine;
+
+    let root = TestDir::new("vfm-zero-extra-io");
+    let bank = root.join("bank");
+    let (gh, gw, c) = (4, 4, 4);
+    let mk =
+        |seed: i8| -> Vec<i8> { (0..gh * gw * c).map(|i| seed.wrapping_add((i % 31) as i8 + 1)).collect() };
+    write_bank(
+        &bank,
+        gh,
+        gw,
+        c,
+        &[
+            ("a.jpg", 0.05, mk(1)),
+            ("b.jpg", 0.05, mk(2)),
+            ("c.jpg", 0.05, mk(3)),
+            ("d.jpg", 0.05, mk(4)),
+            ("donor.jpg", 0.05, mk(5)),
+        ],
+    );
+    let store = VfmStore::open(&bank).unwrap();
+    let names = ["a.jpg", "b.jpg", "c.jpg", "d.jpg", "donor.jpg"];
+    let lookup = |i: usize| names.get(i).and_then(|n| store.lookup_name(n));
+
+    // 4-quadrant mosaic tiles covering a 256x256 plane warped to 128x128.
+    let tiles = [
+        VfmTile { dataset_index: 0, dst: [0, 0, 128, 128], src: [0, 0], img_size: [128, 128] },
+        VfmTile { dataset_index: 1, dst: [128, 0, 256, 128], src: [0, 0], img_size: [128, 128] },
+        VfmTile { dataset_index: 2, dst: [0, 128, 128, 256], src: [0, 0], img_size: [128, 128] },
+        VfmTile { dataset_index: 3, dst: [128, 128, 256, 256], src: [0, 0], img_size: [128, 128] },
+    ];
+    let m = Affine::scale(0.5, 0.5);
+    let pastes = [PasteOp { src: [16, 16, 80, 80], dst: [32, 32, 96, 96] }];
+
+    let ctx_p5 = VfmContext { store: &store, lookup: &lookup, want_p4: false };
+    store.reset_reads();
+    let mut s_p5 = warp_vfm_from_tiles(&ctx_p5, &tiles, &m, [128, 128], false, false).unwrap();
+    let reads_warp_p5 = store.total_reads();
+    assert_eq!(reads_warp_p5, 4);
+    apply_copy_paste_vfm(&ctx_p5, &mut s_p5, 4, [128, 128], &pastes).unwrap();
+    let reads_cp_p5 = store.total_reads() - reads_warp_p5;
+    assert_eq!(reads_cp_p5, 1);
+    assert!(s_p5.p4.is_none());
+
+    let ctx_dual = VfmContext { store: &store, lookup: &lookup, want_p4: true };
+    store.reset_reads();
+    let mut s_dual = warp_vfm_from_tiles(&ctx_dual, &tiles, &m, [128, 128], false, false).unwrap();
+    let reads_warp_dual = store.total_reads();
+    assert_eq!(reads_warp_dual, reads_warp_p5, "P4+P5 warp must perform zero extra disk reads");
+    apply_copy_paste_vfm(&ctx_dual, &mut s_dual, 4, [128, 128], &pastes).unwrap();
+    let reads_cp_dual = store.total_reads() - reads_warp_dual;
+    assert_eq!(reads_cp_dual, reads_cp_p5, "P4+P5 copy_paste must perform zero extra disk reads");
+
+    // P5 output must be bit-identical whether P4 is enabled or disabled.
+    assert_eq!(s_dual.p5, s_p5.p5);
+    let p4 = s_dual.p4.as_ref().expect("P4 sample populated");
+    assert_eq!((p4.channels, p4.gh, p4.gw), (c, 8, 8));
+    assert!(p4.mask.iter().all(|&v| v == 1.0));
+}

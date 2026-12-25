@@ -24,7 +24,7 @@ use crate::simd::hsv::rgb_row_to_planar_fused;
 use crate::simd::planar::{mixup_blend_u8, mixup_blend_u8_into};
 use crate::simd::{PlanarDst, for_planar_bands};
 use crate::vfm::{
-    PasteOp, VfmContext, VfmSample, VfmStore, VfmTile, apply_copy_paste_vfm, blend_mixup_vfm,
+    PasteOp, VfmContext, VfmSample, VfmSamples, VfmStore, VfmTile, apply_copy_paste_vfm, blend_mixup_vfm,
     flip_vfm_in_place, warp_vfm_from_tiles,
 };
 use crate::warp::{Affine, Plane, PlaneTiles, Tile, warp_plane, warp_plane_fused};
@@ -167,7 +167,7 @@ struct PrimaryMeta {
 }
 
 impl PrimaryMeta {
-    fn into_produced(self, boxes: Vec<BBox>, vfm: Option<VfmSample>) -> ProducedMeta {
+    fn into_produced(self, boxes: Vec<BBox>, vfm: Option<VfmSamples>) -> ProducedMeta {
         ProducedMeta { index: self.index, orig_size: self.orig_size, letterbox: self.letterbox, boxes, vfm }
     }
 
@@ -297,7 +297,7 @@ pub(crate) struct ProducedMeta {
     pub orig_size: [u32; 2],
     pub letterbox: Letterbox,
     pub boxes: Vec<BBox>,
-    pub vfm: Option<VfmSample>,
+    pub vfm: Option<VfmSamples>,
 }
 
 fn mixup_to_planar_fused(
@@ -410,9 +410,9 @@ impl PostOps {
 }
 
 enum PlaneOutcome {
-    Fused(Option<VfmSample>),
-    NeedsCopyPaste(Image, Option<VfmSample>),
-    NeedsMixup(Image, Option<VfmSample>),
+    Fused(Option<VfmSamples>),
+    NeedsCopyPaste(Image, Option<VfmSamples>),
+    NeedsMixup(Image, Option<VfmSamples>),
 }
 
 /// A transformed sample plus the letterbox geometry of its primary image.
@@ -487,7 +487,7 @@ impl TrainTransform {
         rng: &mut Rng,
     ) -> Result<(Transformed, VfmSample)> {
         let lookup = |i: usize| ds.image_path(i).and_then(|p| store.lookup_path(p));
-        let vfm_ctx = VfmContext { store, lookup: &lookup };
+        let vfm_ctx = VfmContext { store, lookup: &lookup, want_p4: false };
         let (tr, vfm) = self.apply_rect_inner(
             size,
             index,
@@ -496,7 +496,31 @@ impl TrainTransform {
             rng,
             Some(&vfm_ctx),
         )?;
-        Ok((tr, vfm.expect("vfm context always produces VfmSample")))
+        Ok((tr, vfm.expect("vfm context always produces VfmSamples").p5))
+    }
+
+    /// Produces the transformed sample for `index` of `ds` together with its augmentation-aligned
+    /// P5 (`stride 32`) and P4 (`stride 16`) VFM targets, sharing each donor `.fvfm` record read.
+    pub fn apply_dataset_with_vfm_dual(
+        &self,
+        size: [u32; 2],
+        ds: &dyn Dataset,
+        index: usize,
+        store: &VfmStore,
+        rng: &mut Rng,
+    ) -> Result<(Transformed, VfmSample, VfmSample)> {
+        let lookup = |i: usize| ds.image_path(i).and_then(|p| store.lookup_path(p));
+        let vfm_ctx = VfmContext { store, lookup: &lookup, want_p4: true };
+        let (tr, vfm) = self.apply_rect_inner(
+            size,
+            index,
+            ds.len(),
+            &|i| ds.get(i).map(|s| Fetched::decoded(i, s)),
+            rng,
+            Some(&vfm_ctx),
+        )?;
+        let VfmSamples { p5, p4 } = vfm.expect("vfm context always produces VfmSamples");
+        Ok((tr, p5, p4.expect("want_p4 always produces P4 VfmSample")))
     }
 
     /// Produces the transformed sample for dataset `index` at rectangular output `size = [width, height]`.
@@ -519,7 +543,7 @@ impl TrainTransform {
         fetch: &F,
         rng: &mut Rng,
         vfm: Option<&VfmContext<'_>>,
-    ) -> Result<(Transformed, Option<VfmSample>)> {
+    ) -> Result<(Transformed, Option<VfmSamples>)> {
         check_output_size(size)?;
         let fetch_owned = |i| fetch(i).map(FetchedSample::Owned);
         let Some(cfg) = &self.augment else {
@@ -717,7 +741,7 @@ impl TrainTransform {
         meta: PrimaryMeta,
         img: Image,
         boxes: Vec<BBox>,
-        mut vfm_out: Option<VfmSample>,
+        mut vfm_out: Option<VfmSamples>,
         len: usize,
         fetch: &F,
         rng: &mut Rng,
@@ -764,7 +788,7 @@ impl TrainTransform {
         meta: PrimaryMeta,
         mut img: Image,
         mut boxes: Vec<BBox>,
-        mut vfm_out: Option<VfmSample>,
+        mut vfm_out: Option<VfmSamples>,
         len: usize,
         fetch: &F,
         rng: &mut Rng,
@@ -812,7 +836,7 @@ impl TrainTransform {
         fetch: &F,
         rng: &mut Rng,
         vfm: Option<&VfmContext<'_>>,
-    ) -> Result<(Transformed, Option<VfmSample>)> {
+    ) -> Result<(Transformed, Option<VfmSamples>)> {
         let [ow, oh] = out;
         if self.mosaic && rng.chance(cfg.mosaic) {
             let (parts, meta) = fetch_mosaic_parts(index, len, out, fetch, rng)?;

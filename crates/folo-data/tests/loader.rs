@@ -468,6 +468,9 @@ fn batch_buffer_pooling_reuses_allocations_and_preserves_outputs() {
                 vfm_target: None,
                 vfm_mask: None,
                 vfm_shape: None,
+                vfm_p4_target: None,
+                vfm_p4_mask: None,
+                vfm_p4_shape: None,
             };
         }
         assert_eq!(first_epoch, second_epoch, "workers={workers} u8={u8_images}");
