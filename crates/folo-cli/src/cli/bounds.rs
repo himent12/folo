@@ -294,6 +294,10 @@ pub const INFER_IMGSZ_MAX: u32 = 8192;
 /// Square input size for `predict`, `export`, and `quantize`: `32..=8192`, multiple of 32.
 pub const INFER_IMGSZ: NumericBounds =
     NumericBounds::int_range_multiple(IMGSZ_STRIDE, INFER_IMGSZ_MAX as u64, IMGSZ_STRIDE);
+/// Square input size for `folo weights soup --recalibrate-data`: `64..=8192`, multiple of 32
+/// (`>= 64` guarantees stride-32 feature maps are at least `2×2` so BatchNorm training has `N·H·W >= 4`).
+pub const RECAL_IMGSZ: NumericBounds =
+    NumericBounds::int_range_multiple(64, INFER_IMGSZ_MAX as u64, IMGSZ_STRIDE);
 /// Square input size for `val`: `>= 32`, multiple of 32.
 pub const VAL_IMGSZ: NumericBounds = NumericBounds::int_min_multiple(IMGSZ_STRIDE, IMGSZ_STRIDE);
 /// `folo train --epochs`.
@@ -450,7 +454,7 @@ pub const ARG_BOUNDS: &[(&str, &str, NumericBounds)] = cmd_table! {
     },
     "folo weights soup" => {
         ["recalibrate_batches", "batch"]: POSITIVE_INT,
-        ["imgsz"]: INFER_IMGSZ,
+        ["imgsz"]: RECAL_IMGSZ,
     },
     "folo dataset check" => { ["dhash_threshold"]: DHASH_THRESHOLD },
     "folo dataset synth" => { ["images"]: SYNTH_IMAGES, ["imgsz"]: SYNTH_IMGSZ, ["val_frac"]: UNIT_INTERVAL },
@@ -673,6 +677,7 @@ mod tests {
         for &(b, ok, bad) in &[
             (POSITIVE_INT, &[1u64][..], &[0u64][..]),
             (INFER_IMGSZ, &[32, 8192], &[0, 33, 8224]),
+            (RECAL_IMGSZ, &[64, 8192], &[0, 32, 65, 8224]),
             (NumericBounds::int_min_multiple(1, 0), &[], &[32]),
             (BENCH_SEED, &[0, (1u64 << 53) - 1], &[1u64 << 53]),
             (UNIT_INTERVAL, &[0, 1], &[2, 42]),

@@ -41,16 +41,55 @@ fn soup_nn_err(e: folo_nn::Error) -> CliError {
 }
 
 fn check_recal_imgsz(imgsz: u32, from: &str) -> Result<(), CliError> {
-    if bounds::INFER_IMGSZ.contains_u64(u64::from(imgsz)) {
+    if bounds::RECAL_IMGSZ.contains_u64(u64::from(imgsz)) {
         return Ok(());
     }
-    Err(usage_err(format!("{from} {imgsz} must be a multiple of 32 in 32..={}", bounds::INFER_IMGSZ_MAX)))
+    Err(usage_err(format!("{from} {imgsz} must be a multiple of 32 in 64..={}", bounds::INFER_IMGSZ_MAX)))
+}
+
+fn validate_device_syntax(s: &str) -> Result<(), CliError> {
+    let norm = s.trim().to_ascii_lowercase();
+    let valid = matches!(norm.as_str(), "cpu" | "auto" | "" | "gpu" | "cuda")
+        || norm
+            .strip_prefix("gpu:")
+            .or_else(|| norm.strip_prefix("cuda:"))
+            .and_then(|n| n.parse::<usize>().ok())
+            .is_some();
+    if valid {
+        return Ok(());
+    }
+    Err(engine_error(
+        "weights soup",
+        folo_vision::Error::Config(format!("device must be auto, cpu or gpu:<n>, got `{s}`")),
+    ))
 }
 
 fn precheck_unfused_detectors(resolved: &[PathBuf]) -> Result<(), CliError> {
     for path in resolved {
         let file = FoloFile::open(path).map_err(soup_nn_err)?;
+        if file.is_packed() {
+            return Err(rt_err(
+                "invalid_weights",
+                format!(
+                    "{}: cannot average or recalibrate LUT-packed weights; model soup requires unpacked \
+                     floating-point tensors",
+                    json::path(path)
+                ),
+            )
+            .hint("pass unpacked floating-point checkpoints or weights files"));
+        }
         let meta = file.file_metadata();
+        if meta.extra().contains_key("folo.quant") {
+            return Err(rt_err(
+                "invalid_weights",
+                format!(
+                    "{}: cannot average or recalibrate int8-quantized weights (`folo.quant` is present); \
+                     model soup requires unquantized floating-point checkpoints or weights",
+                    json::path(path)
+                ),
+            )
+            .hint("pass unquantized floating-point checkpoints or weights files"));
+        }
         if !meta.task().is_detect() {
             return Err(rt_err(
                 "invalid_weights",
@@ -114,7 +153,6 @@ fn update_soup_provenance(
 
 #[allow(clippy::too_many_arguments)]
 fn run_with_recalibration(
-    resolved: &[PathBuf],
     weighted_inputs: &[(PathBuf, f32)],
     output: &Path,
     use_ema: bool,
@@ -128,8 +166,6 @@ fn run_with_recalibration(
     workers: Option<usize>,
     seed: u64,
 ) -> Result<(SoupSummary, RecalInfo, f64), CliError> {
-    precheck_unfused_detectors(resolved)?;
-
     let (ds, _) = open_dataset_splits_path(recal_data, crate::dataset::format_of(format), &[Split::Train])?;
     if ds.train.is_empty() {
         let hint = if !ds.report.issues.is_empty() {
@@ -319,16 +355,19 @@ pub fn soup(args: WeightsSoupArgs, out: Out) -> Result<(), CliError> {
             check_recal_imgsz(sz, "--imgsz")?;
         }
         let device_spec = args.device.as_deref().unwrap_or("auto");
-        crate::engine::init_device(device_spec);
-        let device = resolve_device(device_spec).map_err(|e| engine_error("weights soup", e))?;
-        can_place(device).map_err(|e| engine_error("weights soup", e))?;
+        validate_device_syntax(device_spec)?;
 
         for input in &args.inputs {
             resolved.push(super::resolve(input)?);
         }
+        precheck_unfused_detectors(&resolved)?;
+
+        crate::engine::init_device(device_spec);
+        let device = resolve_device(device_spec).map_err(|e| engine_error("weights soup", e))?;
+        can_place(device).map_err(|e| engine_error("weights soup", e))?;
+
         let weighted_inputs: Vec<(PathBuf, f32)> = resolved.iter().cloned().zip(raw_weights).collect();
         let (summary, recal, elapsed) = run_with_recalibration(
-            &resolved,
             &weighted_inputs,
             &args.output,
             use_ema,
@@ -478,6 +517,7 @@ mod tests {
                 "--recalibrate-batches",
             ),
             (WeightsSoupArgs { batch: Some(0), ..base_recal_args() }, ExitCode::Usage, "usage", "--batch"),
+            (WeightsSoupArgs { imgsz: Some(32), ..base_recal_args() }, ExitCode::Usage, "usage", "--imgsz"),
             (WeightsSoupArgs { imgsz: Some(33), ..base_recal_args() }, ExitCode::Usage, "usage", "--imgsz"),
             (WeightsSoupArgs { imgsz: Some(0), ..base_recal_args() }, ExitCode::Usage, "usage", "--imgsz"),
             (WeightsSoupArgs { imgsz: Some(8224), ..base_recal_args() }, ExitCode::Usage, "usage", "--imgsz"),

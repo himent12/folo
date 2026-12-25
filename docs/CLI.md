@@ -476,10 +476,10 @@ writes the resulting `weights` file atomically to `-o` / `--output`:
   batches on `--device` (`auto`, `cpu`, or `gpu:<n>`, default `auto`) leaving all conv weights and BN `γ`/`β`
   untouched, and runs optional `--fuse-bn` **after** recalibration (supporting both `folo-*` and `folo2-*`). Companion
   flags require `--recalibrate-data`: `--format auto|yolo|coco|voc` (default `auto`), `--recalibrate-batches N` (`>= 1`,
-  default `64`), `--batch N` (`>= 1`, default `16`), `--imgsz PX` (`32..=8192`, multiple of 32; default: souped model's
+  default `64`), `--batch N` (`>= 1`, default `16`), `--imgsz PX` (`64..=8192`, multiple of 32; default: souped model's
   `imgsz`), `--device`, `--workers N` (default: `min(cores, 16)`), and `--seed U64` (default `0`). Already-fused
-  inputs, non-detector tasks, empty `train` splits, and non-finite post-recalibration statistics fail closed before
-  writing `--output` (and without overwriting an input in place).
+  inputs, LUT-packed / int8-quantized files, non-detector tasks, empty `train` splits, and non-finite
+  post-recalibration statistics fail closed before writing `--output` (and without overwriting an input in place).
 - **Fusion & provenance.** Unfused inputs produce unfused `weights` files by default (ready for `folo val`,
   `folo predict`, `folo train --weights`, or LUT packing); pass `--fuse-bn` to fold Conv+BN pairs on export (`folo.fused
   = "true"`). Provenance (input file names, normalized weights, sources, flags, and `bn_recalibrate` summary when

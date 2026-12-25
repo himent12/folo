@@ -20,7 +20,7 @@ use crate::{Error, Result};
 #[cfg(test)]
 mod tests;
 
-/// Options for [`soup_files`].
+/// Options for [`soup_files`] and [`soup_to_bytes`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SoupOptions {
     /// Prefer each input's `ema.*` namespace when present (default: `true`).
@@ -43,7 +43,7 @@ impl Default for SoupOptions {
     }
 }
 
-/// Summary of a model soup written by [`soup_files`].
+/// Summary of a model soup produced by [`soup_files`] or [`soup_to_bytes`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct SoupSummary {
     /// Output `.folo` path written.

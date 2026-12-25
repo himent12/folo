@@ -533,7 +533,7 @@ pub struct WeightsSoupArgs {
     /// With `--recalibrate-data`: batch size for recalibration passes [>= 1] [default: 16].
     #[arg(long, value_name = "N", requires = "recalibrate_data")]
     pub batch: Option<u32>,
-    /// With `--recalibrate-data`: square input size in pixels [32..=8192, multiple of 32] [default: the souped model's imgsz].
+    /// With `--recalibrate-data`: square input size in pixels [64..=8192, multiple of 32] [default: the souped model's imgsz].
     #[arg(long, value_name = "PX", requires = "recalibrate_data")]
     pub imgsz: Option<u32>,
     /// With `--recalibrate-data`: device (`auto`, `cpu`, or `gpu:<n>`) [default: auto].
