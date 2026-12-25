@@ -286,6 +286,10 @@ pub struct TrainConfig {
     /// retain for SWA model soups (`0` disables, valid `0..=100`; omitted from JSON when `0`).
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub keep_last_epochs: u32,
+    /// Opt-in class-balanced Repeat-Factor Sampling threshold `t` in `0.0..=1.0` (Gupta et al. 2019;
+    /// `0.0` disables with zero overhead and is omitted from serialized JSON).
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub repeat_factor_t: f32,
 }
 
 /// `musgd.*` (docs/MODEL.md §8.2): Muon/SGD step weights, class-branch LR factor, orthogonalisation schedule,
@@ -406,6 +410,7 @@ impl Default for TrainConfig {
             multi_scale_interval: 1,
             save_every_steps: 0,
             keep_last_epochs: 0,
+            repeat_factor_t: 0.0,
         }
     }
 }
@@ -689,6 +694,11 @@ impl TrainConfig {
             self.keep_last_epochs <= 100,
             "keep_last_epochs must be in 0..=100, got {}",
             self.keep_last_epochs
+        );
+        check!(
+            self.repeat_factor_t.is_finite() && (0.0..=1.0).contains(&self.repeat_factor_t),
+            "repeat_factor_t must be a finite number in 0..=1, got {}",
+            self.repeat_factor_t
         );
         self.augment.validate().map_err(|e| Error::Config(format!("augment: {e}")))?;
         l.validate_params().map_err(Error::Config)?;

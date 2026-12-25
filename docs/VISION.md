@@ -292,8 +292,10 @@ Resuming requires the saved group size. Using the model as starting weights perm
 
 ### Training loop
 - **Data to step:** folo-data's `DataLoader` (seeded per epoch and sample, so batches do not depend on the worker
-  count; with opt-in `TrainConfig.multi_scale` in `[0, 0.5]` and `multi_scale_interval` dynamically jittering batch
-  resolution on stride-32 bounds while trimming GPU pool budgets and capping teacher `ForwardPlans` per scale) →
+  count; with opt-in `TrainConfig.repeat_factor_t` in `[0, 1]` for constant-length class-balanced Repeat-Factor
+  Sampling on the training split only, and opt-in `TrainConfig.multi_scale` in `[0, 0.5]` and `multi_scale_interval`
+  dynamically jittering batch resolution on stride-32 bounds while trimming GPU pool budgets and capping teacher
+  `ForwardPlans` per scale) →
   tensors → train-mode forward → loss → backward into a `GradAccumulator` (nominal batch 64) → schedule (warmup +
   linear / cosine / WSD / cosine_restarts / polynomial / one_cycle, in optimizer steps), global-norm clipping, SGD /
   AdamW / MuSGD (including opt-in **NorMuon** `musgd.normuon_beta2` and **Cautious MuSGD** `musgd.cautious`) with

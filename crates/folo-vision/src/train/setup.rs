@@ -489,16 +489,38 @@ impl Trainer {
             .transpose()?
             .flatten();
 
+        let loader = DataLoader::new(
+            data.train.clone(),
+            LoaderConfig {
+                batch_size: cfg.batch,
+                imgsz: cfg.imgsz,
+                workers: cfg.workers,
+                shuffle: true,
+                drop_last: false,
+                seed: cfg.seed,
+                augment: Some(cfg.augment),
+                epochs: cfg.epochs,
+                prefetch_batches: 2,
+                u8_images: folo_gpu::context_for(device).is_some(),
+                cache: opts.cache,
+                multi_scale: cfg.multi_scale,
+                multi_scale_interval: cfg.multi_scale_interval,
+                repeat_factor_t: cfg.repeat_factor_t,
+                vfm: vfm_store.clone(),
+                vfm_p4: cfg.distill.as_ref().is_some_and(|d| d.has_vfm_p4()),
+            },
+        )?;
+        let epoch_samples = loader.epoch_len();
         let (local, largest) = match &opts.swarm {
             Some(s) => {
-                let local = s.images(n_train);
+                let local = s.images(epoch_samples);
                 pending_logs.push((LogLevel::Info, format!(
-                    "swarm worker {} of {}: {local} of {n_train} training images per epoch, batch {} per GPU",
+                    "swarm worker {} of {}: {local} of {epoch_samples} training images per epoch, batch {} per GPU",
                     s.rank() + 1, s.size(), cfg.batch,
                 )));
-                (local, n_train.div_ceil(s.size()))
+                (local, epoch_samples.div_ceil(s.size()))
             }
-            None => (n_train, n_train),
+            None => (epoch_samples, epoch_samples),
         };
         let resolved = cfg.resolve_optimizer(largest, nc);
         let pre_tag = format!(
@@ -538,6 +560,7 @@ impl Trainer {
         model.train();
 
         let (accumulate, nb) = (cfg.accumulate(), local.div_ceil(cfg.batch));
+        debug_assert!(opts.swarm.is_some() || nb == loader.batches_per_epoch());
         let spe = largest.div_ceil(cfg.batch).div_ceil(accumulate) as u64;
         let ema = cfg.ema.then(|| build_ema(&cfg, &mconf, &model, &data.classes, device, spe)).transpose()?;
         let teacher = cfg
@@ -601,26 +624,6 @@ impl Trainer {
             aux_head.as_ref(),
         )?;
         let sched = build_schedule(&cfg, resolved, spe)?;
-        let loader = DataLoader::new(
-            data.train.clone(),
-            LoaderConfig {
-                batch_size: cfg.batch,
-                imgsz: cfg.imgsz,
-                workers: cfg.workers,
-                shuffle: true,
-                drop_last: false,
-                seed: cfg.seed,
-                augment: Some(cfg.augment),
-                epochs: cfg.epochs,
-                prefetch_batches: 2,
-                u8_images: folo_gpu::context_for(device).is_some(),
-                cache: opts.cache,
-                multi_scale: cfg.multi_scale,
-                multi_scale_interval: cfg.multi_scale_interval,
-                vfm: vfm_store,
-                vfm_p4: cfg.distill.as_ref().is_some_and(|d| d.has_vfm_p4()),
-            },
-        )?;
         let mut acc_params = model.parameters();
         if let Some(ad) = &distill_adapters {
             acc_params.extend(ad.parameters());

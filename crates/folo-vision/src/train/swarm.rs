@@ -135,12 +135,12 @@ pub fn check_resume(train: &serde_json::Value, size: usize) -> Result<()> {
 
 impl Trainer {
     pub(super) fn schedule_images(&self) -> usize {
-        self.data.train.len().div_ceil(self.swarm.as_ref().map_or(1, Swarm::size))
+        self.loader.epoch_len().div_ceil(self.swarm.as_ref().map_or(1, Swarm::size))
     }
 
     pub(super) fn intermediate_sync_due(&self, completed: usize) -> bool {
         let size = self.swarm.as_ref().expect("swarm").size;
-        intermediate_due(self.data.train.len(), size, self.cfg.batch, self.accumulate, completed)
+        intermediate_due(self.loader.epoch_len(), size, self.cfg.batch, self.accumulate, completed)
     }
 
     /// Reduce the live model and its BatchNorm buffers between accumulation windows.
@@ -185,7 +185,7 @@ impl Trainer {
             stats = Some(t.clone());
             tensors.push(("swarm.stats".into(), t));
         }
-        let images = self.data.train.len();
+        let images = self.loader.epoch_len();
         let mut block = Block { epoch: e + 1, batch, part: 0, layout: layout_hash(&tensors), images };
         let mut total = 0;
         // Batch device transfers and bound scratch space even on large detectors.
