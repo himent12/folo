@@ -27,8 +27,9 @@ use crate::output::{CliError, Out, record_path};
 
 use super::profile::{check_budget_ms, print_effective_human, print_profile_human};
 use super::{
-    check_fusion_iou, check_infer_args, check_iou_args, check_pos, check_unit, class_name, ensure_parent,
-    has_explicit, invalid_config, open_model, precision_of, write_atomic,
+    check_edge_max_area_frac, check_fusion_iou, check_infer_args, check_iou_args, check_pos, check_unit,
+    class_name, ensure_parent, has_explicit, invalid_config, load_rank_table, open_model, precision_of,
+    write_atomic,
 };
 
 fn check_save_dir(save: Option<&Path>) -> Result<(), CliError> {
@@ -429,6 +430,8 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
     let eng = |e| engine_error("predict", e);
     check_fusion_iou(args.fusion.fusion_iou.unwrap_or(folo_vision::fusion::FUSION_IOU))?;
     check_iou_args("predict", args.iou_alpha, args.iou_rank_blend)?;
+    check_edge_max_area_frac("predict", args.edge_max_area_frac)?;
+    let rank_table = load_rank_table("predict", args.rank_table.as_deref(), args.score, args.iou_alpha)?;
     check_infer_args(
         "predict",
         args.conf,
@@ -510,7 +513,9 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
         score: args.score.map(Into::into),
         iou_alpha: has_explicit(&args.explicit, "iou_alpha").then_some(args.iou_alpha),
         iou_rank_blend: has_explicit(&args.explicit, "iou_rank_blend").then_some(args.iou_rank_blend),
+        rank_table: rank_table.clone(),
         refine_edges: refine_edges_ov,
+        edge_max_area_frac: args.edge_max_area_frac,
         multi_view,
         ..PresetOverrides::default()
     };
@@ -744,6 +749,13 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
     }
     if args.iou_rank_blend > 0.0 {
         done_rec["iou_rank_blend"] = json!(args.iou_rank_blend);
+    }
+    if let (Some(path), Some(table)) = (args.rank_table.as_deref(), rank_table.as_deref()) {
+        done_rec["rank_table"] = json!(record_path(path));
+        done_rec["rank_table_features"] = json!(table.num_features());
+    }
+    if let Some(max_frac) = resolved.edge_max_area_frac {
+        done_rec["edge_max_area_frac"] = json!(max_frac);
     }
     if args.auto_size {
         super::report_auto_size(out, &mut done_rec, &canvases);

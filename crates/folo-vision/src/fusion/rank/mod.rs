@@ -4,39 +4,47 @@
 //! instance of the same shape and class can be supporting evidence. Read both
 //! from a frozen set of senders so that no box sees an already adjusted score.
 
-#[cfg(test)]
-use super::Members;
-use super::{Xyxy, branch_safe_sigmoid, overlap};
+use super::{Members, Xyxy, branch_safe_sigmoid, overlap};
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod fit;
+mod table;
 #[cfg(test)]
 mod tests;
 mod weights;
+
+pub use table::LoadedRankTable;
 
 const SENDERS: usize = 24;
 const FLOOR: f32 = 0.002;
 const FULL: f32 = 0.01;
 const BOUND: f32 = 1.5;
 const FEATURE_CEILING: f32 = 0.999999;
+const HIDDEN: usize = 12;
 const FEATURES: usize = 25;
 /// Feature width of an IoU-aware DFL-Rank table (`25` base features + `kept_iou_logit`, `cluster_mean_iou_logit`).
 pub(super) const IOU_FEATURES: usize = FEATURES + 2;
 
 /// Compressed 12-unit SiLU + linear-skip readout table for either standard (`25`) or IoU-aware (`27`) DFL-Rank.
-#[allow(dead_code)]
-pub(super) struct RankTable<const F: usize> {
+#[derive(Clone, Debug, PartialEq)]
+pub struct RankTable<const F: usize> {
+    /// Per-feature normalization centers (`(x - center) * gain`).
     pub center: [f32; F],
+    /// Per-feature normalization gains (non-zero finite scale factors).
     pub gain: [f32; F],
-    pub bias: [f32; 12],
-    pub output: [f32; 12],
+    /// Hidden-layer biases (`12` SiLU units).
+    pub bias: [f32; HIDDEN],
+    /// Hidden-to-output projection weights (`12` units).
+    pub output: [f32; HIDDEN],
+    /// Folded linear-skip weights (`F` features).
     pub linear: [f32; F],
+    /// Constant output logit offset.
     pub shift: f32,
-    pub input: [[f32; 12]; F],
+    /// Input-to-hidden weights (`F × 12`).
+    pub input: [[f32; HIDDEN]; F],
 }
 
 /// Append finite `(kept_iou_logit, cluster_mean_iou_logit)` to a 25-feature base vector for IoU-aware DFL-Rank.
-#[allow(dead_code)]
 #[inline]
 pub(super) fn append_iou_features(
     base: [f32; FEATURES],
@@ -54,7 +62,6 @@ pub(super) fn append_iou_features(
 }
 
 /// Evaluate a [`RankTable`] on an `F`-feature input vector (supports both `25`-feature and `27`-feature IoU tables).
-#[allow(dead_code)]
 pub(super) fn readout_with_table<const F: usize>(features: &[f32; F], table: &RankTable<F>) -> f32 {
     let mut hidden = table.bias;
     let mut correction = table.shift;
@@ -66,13 +73,22 @@ pub(super) fn readout_with_table<const F: usize>(features: &[f32; F], table: &Ra
         }
     }
     for (u, w) in hidden.into_iter().zip(table.output) {
-        correction += w * u / (1. + (-u).exp());
+        // Guard `(-u).exp()` overflow (`u < -88.72` in f32 where `silu(u) == 0`) so extreme
+        // `w * u` cannot form `inf / inf = NaN`.
+        let denom = 1. + (-u).exp();
+        if denom.is_finite() {
+            correction += w * u / denom;
+        }
     }
     let p = features[1];
+    if !correction.is_finite() {
+        return p;
+    }
     let fade = ((p - FLOOR) / (FULL - FLOOR)).min(1.);
     let delta = fade * correction.clamp(-BOUND, BOUND);
     let base = if p > FEATURE_CEILING { (p / (1. - p)).ln() } else { features[2] };
-    branch_safe_sigmoid(f64::from(base + delta)) as f32
+    let out = branch_safe_sigmoid(f64::from(base + delta)) as f32;
+    if out.is_finite() { out } else { p }
 }
 
 /// Precomputed per-kept-box exclusive cluster statistics gathered in the same pass as the DFL prior.
@@ -155,6 +171,32 @@ fn feature_logit(s: f32) -> f32 {
     (q / (1. - q)).ln()
 }
 
+/// Gather `(kept_iou_logit, cluster_mean_iou_logit)` per kept box using exclusive NMS ownership,
+/// matching `fit::export_image` (`FOLO_RANK_WITH_IOU=1`) bit-for-bit.
+pub(super) fn collect_cluster_iou_features<I: Fn(usize) -> f32>(
+    kept: &[usize],
+    members: &Members,
+    iou_logit: I,
+) -> Vec<[f32; 2]> {
+    kept.iter()
+        .enumerate()
+        .map(|(kp, &k)| {
+            let raw_k = iou_logit(k);
+            let kept_iou = if raw_k.is_finite() { raw_k } else { 0.0 };
+            let (mut sum, mut count) = (0.0f32, 0u32);
+            members.for_each(kp, k, |m| {
+                let v = iou_logit(m);
+                if v.is_finite() {
+                    sum += v;
+                    count += 1;
+                }
+            });
+            let cluster_mean_iou = if count > 0 { sum / count as f32 } else { kept_iou };
+            [kept_iou, cluster_mean_iou]
+        })
+        .collect()
+}
+
 /// Refine feedback probabilities using precomputed [`ClusterStats`] (zero extra cluster scan, zero vtable dispatch).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn refine_precomputed<E, S>(
@@ -166,17 +208,31 @@ pub(super) fn refine_precomputed<E, S>(
     stats: &[ClusterStats],
     entropy: E,
     stride: S,
+    table: Option<&LoadedRankTable>,
+    iou_features: Option<&[[f32; 2]]>,
     probabilities: &mut [f32],
 ) where
     E: Fn(usize) -> f32,
     S: Fn(usize) -> f32,
 {
+    if matches!(table, Some(LoadedRankTable::Iou(_))) && iou_features.is_none() {
+        return;
+    }
     let senders = Sources::select(fused, probabilities, kept, classes);
     for (i, p) in probabilities.iter_mut().enumerate() {
         if let Some(features) =
             build_features(i, *p, kept, boxes, fused, scores, classes, &stats[i], &entropy, &stride, &senders)
         {
-            *p = readout(features);
+            match table {
+                None => *p = readout(features),
+                Some(LoadedRankTable::Base(t)) => *p = readout_with_table(&features, t),
+                Some(LoadedRankTable::Iou(t)) => {
+                    let [kept_iou, cluster_iou] = iou_features.expect("checked above")[i];
+                    if let Some(f27) = append_iou_features(features, kept_iou, cluster_iou) {
+                        *p = readout_with_table(&f27, t);
+                    }
+                }
+            }
         }
     }
 }

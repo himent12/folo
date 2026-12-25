@@ -73,6 +73,26 @@ impl DetectorOutput {
                 nms.iou_rank_blend
             )));
         }
+        if let Some(table) = &nms.rank_table {
+            if nms.score != crate::fusion::ScoreRule::DflRank {
+                return Err(folo_nn::Error::Invalid(format!(
+                    "DetectorOutput::detections: rank_table requires ScoreRule::DflRank, got {}",
+                    nms.score.as_str()
+                )));
+            }
+            if table.is_iou_aware() {
+                if iou_alpha > 0.0 {
+                    return Err(folo_nn::Error::Invalid(format!(
+                        "DetectorOutput::detections: 27-feature IoU rank_table requires iou_alpha == 0.0, got iou_alpha = {iou_alpha}"
+                    )));
+                }
+                if self.iou_raw.is_none() {
+                    return Err(folo_nn::Error::Invalid(
+                        "DetectorOutput::detections: 27-feature IoU rank_table requires iou_raw from a model with iou_head".into(),
+                    ));
+                }
+            }
+        }
         if self.iou_raw.is_some() && (iou_alpha > 0.0 || nms.wants_iou_logits()) {
             self.as_v2_output().detections(nms, iou_alpha)
         } else {

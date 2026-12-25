@@ -62,6 +62,8 @@ pub struct ValConfig {
     /// flipped views (`2` views on single-scale, `2 × K` views on pyramid/paired schedules) and
     /// merge detections symmetrically (`false` by default; zero overhead when disabled).
     pub tta_hflip: bool,
+    /// Optional scale gate for RGB Box-Edges refinement (`(0.0, 1.0]`; `None` refines all eligible boxes).
+    pub edge_max_area_frac: Option<f32>,
 }
 
 impl ValConfig {
@@ -79,6 +81,7 @@ impl ValConfig {
             eval: EvalConfig::default(),
             iou_alpha: DEFAULT_IOU_FUSION_ALPHA,
             tta_hflip: false,
+            edge_max_area_frac: None,
         }
     }
 
@@ -91,6 +94,18 @@ impl ValConfig {
     /// Builder setting post-rescoring localization-quality logit blend `iou_rank_blend` in `[0, 1]`.
     pub fn with_iou_rank_blend(mut self, iou_rank_blend: f32) -> Self {
         self.nms.iou_rank_blend = iou_rank_blend;
+        self
+    }
+
+    /// Builder attaching a runtime DFL-Rank readout table ([`crate::fusion::LoadedRankTable`]).
+    pub fn with_rank_table(mut self, rank_table: Arc<crate::fusion::LoadedRankTable>) -> Self {
+        self.nms.rank_table = Some(rank_table);
+        self
+    }
+
+    /// Builder setting the optional Box-Edges area-fraction gate (`(0.0, 1.0]`).
+    pub fn with_edge_max_area_frac(mut self, edge_max_area_frac: f32) -> Self {
+        self.edge_max_area_frac = Some(edge_max_area_frac);
         self
     }
 
@@ -222,6 +237,12 @@ impl<'a> ValModel<'a> {
         match self {
             ValModel::V1(m) => m.config().head.as_str(),
             ValModel::V2(m) => m.config().head.as_str(),
+        }
+    }
+    fn has_iou_head(&self) -> bool {
+        match self {
+            ValModel::V1(_) => false,
+            ValModel::V2(m) => m.config().iou_head,
         }
     }
     fn forward_head(&self, x: &Tensor, mode: HeadMode) -> Result<DetectorOutput> {
@@ -741,6 +762,28 @@ fn check_config_inner(model: &ValModel<'_>, classes: usize, cfg: &ValConfig) -> 
             n.iou_rank_blend, cfg.iou_alpha
         )));
     }
+    if let Some(table) = &n.rank_table {
+        if n.score != crate::fusion::ScoreRule::DflRank {
+            return Err(Error::Config(format!(
+                "rank_table requires score == ScoreRule::DflRank, got {}",
+                n.score.as_str()
+            )));
+        }
+        if table.is_iou_aware() {
+            if cfg.iou_alpha > 0.0 {
+                return Err(Error::Config(format!(
+                    "27-feature IoU rank_table requires iou_alpha == 0.0, got iou_alpha = {}",
+                    cfg.iou_alpha
+                )));
+            }
+            if !model.has_iou_head() {
+                return Err(Error::Config(
+                    "27-feature IoU rank_table requires a FOLO v2 model with an iou_head".into(),
+                ));
+            }
+        }
+    }
+    crate::edges::validate_edge_max_area_frac(cfg.edge_max_area_frac)?;
     if let Some(map) = &n.per_class_conf {
         validate_per_class_conf(map)?;
     }

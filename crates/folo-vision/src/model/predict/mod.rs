@@ -244,6 +244,20 @@ impl HeadOutput {
     /// [`crate::nms::non_max_suppression`] (or [`crate::nms::topk_detections`]). All paths give the same
     /// detections up to the device's float rounding.
     pub fn detections(&self, nms: &NmsConfig) -> Result<Vec<Vec<Detection>>> {
+        if let Some(table) = &nms.rank_table {
+            if nms.score != crate::fusion::ScoreRule::DflRank {
+                return Err(folo_nn::Error::Invalid(format!(
+                    "HeadOutput::detections: rank_table requires ScoreRule::DflRank, got {}",
+                    nms.score.as_str()
+                )));
+            }
+            if table.is_iou_aware() {
+                return Err(folo_nn::Error::Invalid(
+                    "HeadOutput::detections: 27-feature IoU rank_table requires a model with an iou_head"
+                        .into(),
+                ));
+            }
+        }
         let _g = no_grad();
         if !nms.multi_label {
             let cands = if self.box_raw.device().is_cpu() {

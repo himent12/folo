@@ -263,14 +263,13 @@ impl<'a> Post<'a> {
                         let rw = (m.orig_size[0] as f32 * m.ratio[0]).round();
                         let mirrored_m =
                             folo_data::ImageMeta { pad: [width as f32 - rw - m.pad[0], m.pad[1]], ..*m };
-                        crate::edges::refine_planar(p, width, &mirrored_m, ds);
+                        crate::edges::refine_planar(p, width, &mirrored_m, ds, cfg.edge_max_area_frac);
                     },
                 );
             } else {
-                dets.par_iter_mut()
-                    .zip(&meta)
-                    .zip(pixels.par_chunks_exact(stride))
-                    .for_each(|((ds, m), p)| crate::edges::refine_planar(p, width, m, ds));
+                dets.par_iter_mut().zip(&meta).zip(pixels.par_chunks_exact(stride)).for_each(
+                    |((ds, m), p)| crate::edges::refine_planar(p, width, m, ds, cfg.edge_max_area_frac),
+                );
                 if let Some(pool) = &self.edge_recycler {
                     pool.recycle_u8(pixels);
                 }

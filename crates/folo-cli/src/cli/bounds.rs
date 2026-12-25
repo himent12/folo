@@ -285,6 +285,8 @@ pub const POSITIVE_FLOAT: NumericBounds = NumericBounds::float_min(0.0, false);
 pub const TILE_OVERLAP: NumericBounds = NumericBounds::float_range(0.0, true, 1.0, false);
 /// Half-open unit interval `[0, 1)` (FOLO v2 IoU-head score fusion exponent `--iou-alpha`).
 pub const IOU_ALPHA: NumericBounds = NumericBounds::float_range(0.0, true, 1.0, false);
+/// Half-open unit interval `(0, 1]` (scale-gated Box-Edges `--edge-max-area-frac`).
+pub const EDGE_MAX_AREA_FRAC: NumericBounds = NumericBounds::float_range(0.0, false, 1.0, true);
 /// Network stride divisor for square input sizes.
 pub const IMGSZ_STRIDE: u64 = 32;
 /// Maximum square input size for inference, ONNX export, quantization, and synthetic generation.
@@ -419,10 +421,12 @@ pub const ARG_BOUNDS: &[(&str, &str, NumericBounds)] = cmd_table! {
         ["batch", "max_det", "worst"]: POSITIVE_INT, ["imgsz"]: VAL_IMGSZ, ["paired_imgsz","pyramid_sizes"]: INFER_IMGSZ,
         ["conf", "iou", "fusion_iou", "iou_rank_blend", "diag_conf", "diag_tp_iou", "diag_bg_iou"]: UNIT_INTERVAL,
         ["iou_alpha"]: IOU_ALPHA,
+        ["edge_max_area_frac"]: EDGE_MAX_AREA_FRAC,
     },
     "folo predict" => {
         ["conf", "iou", "fusion_iou", "iou_rank_blend", "track_high_thresh", "track_low_thresh", "track_new_thresh", "track_match_iou"]: UNIT_INTERVAL,
         ["iou_alpha"]: IOU_ALPHA,
+        ["edge_max_area_frac"]: EDGE_MAX_AREA_FRAC,
         ["batch", "max_det", "tile", "tile_batch", "track_min_hits"]: POSITIVE_INT,
         ["imgsz", "paired_imgsz", "pyramid_sizes"]: INFER_IMGSZ, ["tile_overlap"]: TILE_OVERLAP,
         ["tta_scales", "budget_ms"]: POSITIVE_FLOAT,
@@ -544,9 +548,13 @@ pub fn for_arg(cmd_path: &str, arg_id: &str) -> Option<NumericBounds> {
 /// Peer arguments unconditionally required whenever an argument is supplied, keyed by `(command_path, arg_id)`.
 pub const ARG_REQUIRES: &[(&str, &str, &[&str])] = cmd_table! {
     "folo serve" => { ["tls_cert"]: &["tls_key"], ["tls_key"]: &["tls_cert"] },
-    "folo val" => { ["refine_pyramid", "adaptive_pyramid", "adaptive_pair"]: &["pyramid_sizes"] },
+    "folo val" => {
+        ["refine_pyramid", "adaptive_pyramid", "adaptive_pair"]: &["pyramid_sizes"],
+        ["edge_max_area_frac"]: &["refine_edges"],
+    },
     "folo predict" => {
         ["refine_pyramid", "adaptive_pyramid", "adaptive_pair"]: &["pyramid_sizes"],
+        ["edge_max_area_frac"]: &["refine_edges"],
         ["tile_overlap", "no_tile_full_image", "tile_batch", "tile_merge"]: &["tile"],
         ["tta_scales", "no_tta_hflip"]: &["tta"],
         ["track_high_thresh", "track_low_thresh", "track_new_thresh", "track_match_iou", "track_buffer", "track_min_hits", "track_class_agnostic"]: &["track"],

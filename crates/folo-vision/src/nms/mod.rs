@@ -202,6 +202,8 @@ fn finish(
             by_cand(dfl.precision, cs),
             by_cand(dfl.entropy, cs),
             by_cand(dfl.strides, cs),
+            cfg.rank_table.as_deref(),
+            by_cand(dfl.iou_logits, cs),
         );
         let dets = kept
             .iter()
@@ -292,13 +294,16 @@ fn finish(
                     by_cand(dfl.entropy, cs),
                     by_cand(dfl.strides, cs),
                     cfg.score,
+                    (cfg.score == ScoreRule::DflRank).then_some(cfg.rank_table.as_deref()).flatten(),
+                    (cfg.score == ScoreRule::DflRank).then(|| by_cand(dfl.iou_logits, cs)).flatten(),
                 )
             }
         });
         (dets, new_scores)
     };
     if let Some(mut new_scores) = new_scores {
-        if cfg.wants_iou_logits()
+        if cfg.iou_rank_blend.is_finite()
+            && cfg.iou_rank_blend > 0.0
             && let Some(iou_logits) = dfl.iou_logits
         {
             for (i, &k) in kept.iter().enumerate() {

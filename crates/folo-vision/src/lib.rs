@@ -70,6 +70,7 @@ pub use eval::{
     AssignSizeBucketDiag, ClassThreshold, DistSummary, ImageDiagnostics, OperatingPoint, PreNmsClassScores,
     SizeBucketReport, ThresholdCalibration, TinyClassReport, TinyEvalConfig, TinyEvalReport, TinyEvaluator,
 };
+pub use fusion::{LoadedRankTable, RankTable};
 pub use loss::{DistillConfig, ImageTargets, LossConfig, LossItems, LossOutput, detection_loss};
 pub use metrics::{EvalConfig, EvalReport, Evaluator, Truth};
 pub use model::v2::{FoloV2Config, FoloV2Model};

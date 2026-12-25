@@ -385,6 +385,7 @@ impl FoloModel {
         self.fused
             && !self.is_training()
             && !nms.multi_label
+            && !nms.has_iou_rank_table()
             && !super::lazy_gpu::is_dx12_software_adapter(device)
             && (!device.is_cpu() || self.dtype() == DType::F32)
     }

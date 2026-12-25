@@ -32,8 +32,8 @@ use folo_vision::val::{ValConfig, check_config_detector, val_metrics, validate_d
 use folo_vision::{Detector, Precision};
 use serde_json::json;
 
-use crate::bench::{rt_err, usage_err};
-use crate::cli::{InferRuntimeArgs, PrecisionArg, ValArgs, bounds};
+use crate::bench::{io_err, not_found_err, rt_err, usage_err};
+use crate::cli::{InferRuntimeArgs, PrecisionArg, ScoreArg, ValArgs, bounds};
 use crate::engine::{engine_error, open_dataset_splits};
 use crate::output::{CliError, ExitCode, Out, record_path};
 
@@ -283,6 +283,68 @@ pub(super) fn check_iou_args(command: &str, iou_alpha: f32, iou_rank_blend: f32)
     Ok(())
 }
 
+const MAX_RANK_TABLE_BYTES: u64 = 4 * 1024 * 1024;
+const RANK_TABLE_HINT: &str =
+    "pass a 25- or 27-feature DFL-Rank JSON table emitted by `bench/fusion/train_rank.py`";
+
+pub(super) fn check_edge_max_area_frac(command: &str, frac: Option<f32>) -> Result<(), CliError> {
+    if let Some(v) = frac
+        && !bounds::EDGE_MAX_AREA_FRAC.contains_f64(f64::from(v))
+    {
+        return Err(invalid_config(command, format!("--edge-max-area-frac must be in (0, 1], got {v}")));
+    }
+    Ok(())
+}
+
+pub(super) fn load_rank_table(
+    command: &str,
+    path: Option<&Path>,
+    explicit_score: Option<ScoreArg>,
+    iou_alpha: f32,
+) -> Result<Option<Arc<folo_vision::LoadedRankTable>>, CliError> {
+    let Some(path) = path else { return Ok(None) };
+    if let Some(score) = explicit_score
+        && score != ScoreArg::DflRank
+    {
+        return Err(invalid_config(
+            command,
+            format!(
+                "--rank-table requires --score dfl-rank, got --score {}",
+                folo_vision::fusion::ScoreRule::from(score).as_str()
+            ),
+        ));
+    }
+    if path.as_os_str().is_empty() {
+        return Err(usage_err("--rank-table file path must not be empty").hint(RANK_TABLE_HINT));
+    }
+    let shown = json::path(path);
+    let meta = std::fs::metadata(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => {
+            not_found_err("path_not_found", format!("--rank-table {shown} does not exist"))
+                .hint(RANK_TABLE_HINT)
+        }
+        _ => io_err(format!("cannot read {shown}: {e}")),
+    })?;
+    if !meta.is_file() {
+        return Err(usage_err(format!("--rank-table {shown} is not a file")).hint(RANK_TABLE_HINT));
+    }
+    if meta.len() > MAX_RANK_TABLE_BYTES {
+        return Err(invalid_config(
+            command,
+            format!("--rank-table {shown} is too large ({} bytes, max {MAX_RANK_TABLE_BYTES})", meta.len()),
+        ));
+    }
+    let table = folo_vision::LoadedRankTable::from_file(path)
+        .map_err(|e| invalid_config(command, format!("--rank-table {shown}: {e}")))?;
+    if table.is_iou_aware() && iou_alpha > 0.0 {
+        return Err(invalid_config(
+            command,
+            format!("27-feature IoU --rank-table requires --iou-alpha 0.0, got --iou-alpha {iou_alpha}"),
+        ));
+    }
+    Ok(Some(Arc::new(table)))
+}
+
 /// Validates `--conf`, `--iou`, `--max-det`, `--imgsz`, and optional `--batch` upfront.
 pub(super) fn check_infer_args(
     command: &str,
@@ -412,6 +474,8 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
     let eng = |e| engine_error("val", e);
     check_fusion_iou(args.fusion.fusion_iou.unwrap_or(folo_vision::fusion::FUSION_IOU))?;
     check_iou_args("val", args.iou_alpha, args.iou_rank_blend)?;
+    check_edge_max_area_frac("val", args.edge_max_area_frac)?;
+    let rank_table = load_rank_table("val", args.rank_table.as_deref(), args.score, args.iou_alpha)?;
     check_infer_args(
         "val",
         args.conf,
@@ -429,6 +493,7 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
     let diag_settings = diag::check_diag_args(&args)?;
     let (save_th, save_js) = (args.save_thresholds.as_deref(), args.save_json.as_deref());
     thresholds::check_save_thresholds_path(save_th, &args.model, save_js)?;
+    thresholds::check_rank_table_output_collisions(args.rank_table.as_deref(), save_th, save_js)?;
     let resolved_model = crate::weights::resolve(&args.model)?;
     if resolved_model != args.model {
         thresholds::check_save_thresholds_path(save_th, &resolved_model, save_js)?;
@@ -475,7 +540,9 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         score: args.score.map(Into::into),
         iou_alpha: has_explicit(&args.explicit, "iou_alpha").then_some(args.iou_alpha),
         iou_rank_blend: has_explicit(&args.explicit, "iou_rank_blend").then_some(args.iou_rank_blend),
+        rank_table: rank_table.clone(),
         refine_edges: refine_edges_ov,
+        edge_max_area_frac: args.edge_max_area_frac,
         multi_view,
         ..PresetOverrides::default()
     };
@@ -641,6 +708,13 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
     });
     if cfg.nms.iou_rank_blend > 0.0 {
         record["iou_rank_blend"] = json!(cfg.nms.iou_rank_blend);
+    }
+    if let (Some(path), Some(table)) = (args.rank_table.as_deref(), rank_table.as_deref()) {
+        record["rank_table"] = json!(record_path(path));
+        record["rank_table_features"] = json!(table.num_features());
+    }
+    if let Some(max_frac) = resolved.edge_max_area_frac {
+        record["edge_max_area_frac"] = json!(max_frac);
     }
     if let Some(counts) = canvases {
         record["imgsz"] = serde_json::Value::Null;

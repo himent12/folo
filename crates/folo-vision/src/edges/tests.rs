@@ -19,7 +19,7 @@ fn batch_rows_read_their_own_pixels_and_padding() {
     let lbs =
         imgs.each_ref().map(|img| Letterbox::compute(img.width, img.height, 96, 96, &Default::default()));
     let mut rows = [vec![candidate()], vec![candidate()]];
-    refine_batch(&imgs.each_ref(), &lbs, &mut rows);
+    refine_batch(&imgs.each_ref(), &lbs, &mut rows, None);
     assert_ne!(rows[0], rows[1]);
     for ((img, lb), result) in imgs.iter().zip(&lbs).zip(rows) {
         let mut one = [candidate()];
@@ -37,11 +37,11 @@ fn two_pixel_cutoff_precedes_unmapping() {
     let rounded = lb.map_xyxy(lb.unmap_xyxy(d.bbox.to_array()));
     assert!(good(d.bbox) && !good(Xyxy::from_array(rounded)));
     let mut host = [vec![d]];
-    refine_batch(&[&img], &[lb], &mut host);
+    refine_batch(&[&img], &[lb], &mut host, None);
     let meta = ImageMeta { index: 0, orig_size: lb.orig, ratio: lb.ratio, pad: lb.pad };
     let pixels = [20, 120, 52].into_iter().flat_map(|v| std::iter::repeat_n(v, 96 * 96)).collect::<Vec<_>>();
     let mut net = [d];
-    refine_planar(&pixels, 96, &meta, &mut net);
+    refine_planar(&pixels, 96, &meta, &mut net, None);
     assert_ne!(net[0], d);
     assert_eq!(host[0], net);
 }
@@ -122,7 +122,7 @@ fn rgb_matches_independent_reference_and_odd_padding_on_both_layouts() {
         let meta = ImageMeta { index: 0, orig_size: lb.orig, ratio: lb.ratio, pad: lb.pad };
         let canvas = lb.apply(&img, 255);
         let bytes = (0..3).flat_map(|k| canvas.data.iter().skip(k).step_by(3).copied()).collect::<Vec<_>>();
-        refine_planar(&bytes, w as usize, &meta, &mut net);
+        refine_planar(&bytes, w as usize, &meta, &mut net, None);
         assert_eq!(host, net);
     }
 }
@@ -150,8 +150,10 @@ fn bounded_cost_and_movement_even_on_tiny_boxes_and_at_image_edges() {
     for invalid in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
         let img = pattern();
         let c = Canvas::rgb(&img, [0.; 2]);
-        assert!(c.adjust(&Detection { score: invalid, ..candidate() }, 0).is_none());
-        assert!(c.adjust(&Detection { bbox: Xyxy::new(invalid, 1., 2., 3.), ..candidate() }, 0).is_none());
+        assert!(c.adjust(&Detection { score: invalid, ..candidate() }, 0, None).is_none());
+        assert!(
+            c.adjust(&Detection { bbox: Xyxy::new(invalid, 1., 2., 3.), ..candidate() }, 0, None).is_none()
+        );
     }
 }
 
@@ -206,7 +208,7 @@ fn planar_f32_rgb0_sparse_rows_and_parallel_b1_match_reference_bit_for_bit() {
         // Single small box triggers dirty-row sparse resize (< 70% of rows).
         let small =
             Detection { score: 0.8, class: 1, bbox: Xyxy::from_array(lb.map_xyxy([10., 8., 28., 20.])) };
-        let (selected, _) = collect_required_rows(&lb, &[small]);
+        let (selected, _) = collect_required_rows(&lb, &[small], None);
         assert!(
             !selected.is_empty() && selected.len() * 10 < rh as usize * 7,
             "w={w} h={h} sel={}",
@@ -214,13 +216,13 @@ fn planar_f32_rgb0_sparse_rows_and_parallel_b1_match_reference_bit_for_bit() {
         );
 
         let mut want_small = [small];
-        refine(&ref_canvas, &mut want_small, false);
+        refine(&ref_canvas, &mut want_small, false, None);
         let mut got_sparse = [small];
-        refine_image_inner(&img, &lb, &mut got_sparse, false);
+        refine_image_inner(&img, &lb, &mut got_sparse, false, None);
         let mut got_f32 = [vec![small]];
-        refine_batch_planar_f32(&planar_f32, h as usize, w as usize, &[lb], &mut got_f32);
+        refine_batch_planar_f32(&planar_f32, h as usize, w as usize, &[lb], &mut got_f32, None);
         let mut got_u32 = [vec![small]];
-        refine_batch_rgb0(&rgb0, h as usize, w as usize, &[lb], &mut got_u32);
+        refine_batch_rgb0(&rgb0, h as usize, w as usize, &[lb], &mut got_u32, None);
         assert_eq!(got_sparse, want_small);
         assert_eq!(got_f32[0].as_slice(), want_small.as_slice());
         assert_eq!(got_u32[0].as_slice(), want_small.as_slice());
@@ -238,15 +240,15 @@ fn planar_f32_rgb0_sparse_rows_and_parallel_b1_match_reference_bit_for_bit() {
             })
             .collect();
         let mut want_many = many.clone();
-        refine(&ref_canvas, &mut want_many, false);
+        refine(&ref_canvas, &mut want_many, false, None);
         let mut par_many = many.clone();
-        refine(&ref_canvas, &mut par_many, true);
+        refine(&ref_canvas, &mut par_many, true, None);
         let mut f32_many = [many.clone()];
-        refine_batch_planar_f32(&planar_f32, h as usize, w as usize, &[lb], &mut f32_many);
+        refine_batch_planar_f32(&planar_f32, h as usize, w as usize, &[lb], &mut f32_many, None);
         let mut u32_many = [many.clone()];
-        refine_batch_rgb0(&rgb0, h as usize, w as usize, &[lb], &mut u32_many);
+        refine_batch_rgb0(&rgb0, h as usize, w as usize, &[lb], &mut u32_many, None);
         let mut batch_many = [many];
-        refine_batch(&[&img], &[lb], &mut batch_many);
+        refine_batch(&[&img], &[lb], &mut batch_many, None);
         assert_eq!(par_many, want_many);
         assert_eq!(f32_many[0], want_many);
         assert_eq!(u32_many[0], want_many);
@@ -299,7 +301,7 @@ fn multi_image_planar_f32_and_rgb0_batches_match_reference_with_distinct_padding
         .collect();
 
     let mut want = init_dets.clone();
-    refine_batch(&imgs, &lbs, &mut want);
+    refine_batch(&imgs, &lbs, &mut want, None);
 
     let plane = w * h;
     let mut batch_f32 = vec![0f32; imgs.len() * 3 * plane];
@@ -310,13 +312,83 @@ fn multi_image_planar_f32_and_rgb0_batches_match_reference_with_distinct_padding
     }
 
     let mut got_f32 = init_dets.clone();
-    refine_batch_planar_f32(&batch_f32, h, w, &lbs, &mut got_f32);
+    refine_batch_planar_f32(&batch_f32, h, w, &lbs, &mut got_f32, None);
     let mut got_rgb0 = init_dets;
-    refine_batch_rgb0(&batch_rgb0, h, w, &lbs, &mut got_rgb0);
+    refine_batch_rgb0(&batch_rgb0, h, w, &lbs, &mut got_rgb0, None);
 
     assert_eq!(got_f32, want);
     assert_eq!(got_rgb0, want);
     // Ensure distinct images produced distinct refinements (no cross-image buffer aliasing).
     assert_ne!(got_f32[0][0].bbox, got_f32[1][0].bbox);
     assert_ne!(got_f32[1][0].bbox, got_f32[2][0].bbox);
+}
+
+#[test]
+fn edge_max_area_frac_preserves_large_boxes_refines_small_and_rejects_invalid() {
+    let img = pattern(); // 96 x 63 = 6048 px²
+    let large_orig = Detection { score: 0.85, class: 0, bbox: Xyxy::new(13., 5.125, 81., 50.5) }; // ~51% of image
+    let small_orig = Detection { score: 0.80, class: 1, bbox: Xyxy::new(10., 8., 28., 22.) }; // ~4.2% of image
+
+    for (w, h) in [(96u32, 63u32), (160, 160), (96, 64)] {
+        let lb = Letterbox::compute(img.width, img.height, w, h, &Default::default());
+        let large =
+            Detection { bbox: Xyxy::from_array(lb.map_xyxy(large_orig.bbox.to_array())), ..large_orig };
+        let small =
+            Detection { bbox: Xyxy::from_array(lb.map_xyxy(small_orig.bbox.to_array())), ..small_orig };
+        let init = [large, small];
+
+        let mut full = init;
+        refine_image_boxes(&img, &lb, &mut full);
+        assert_ne!(full[0].bbox, init[0].bbox, "large box should refine without gate");
+        assert_ne!(full[1].bbox, init[1].bbox, "small box should refine without gate");
+
+        let mut gated = init;
+        refine_image_boxes_with_max_area(&img, &lb, &mut gated, Some(0.20)).unwrap();
+        assert_eq!(gated[0].bbox.to_array().map(f32::to_bits), init[0].bbox.to_array().map(f32::to_bits));
+        assert_eq!(gated[1].bbox.to_array().map(f32::to_bits), full[1].bbox.to_array().map(f32::to_bits));
+
+        // Planar f32, rgb0, and planar u8 paths must match bit-for-bit under the same gate.
+        let mut planar_f32 = vec![0f32; 3 * w as usize * h as usize];
+        lb.apply_planar_f32(&img, 114, 1.0 / 255.0, &mut planar_f32);
+        let mut gated_f32 = init;
+        refine_planar_f32_boxes_with_max_area(
+            &planar_f32,
+            h as usize,
+            w as usize,
+            &lb,
+            &mut gated_f32,
+            Some(0.20),
+        )
+        .unwrap();
+        assert_eq!(gated_f32, gated);
+
+        let mut rgb0 = vec![0u32; w as usize * h as usize];
+        lb.apply_rgb0_u8(&img, 114, &mut rgb0);
+        let mut gated_rgb0 = [init.to_vec()];
+        refine_batch_rgb0(&rgb0, h as usize, w as usize, &[lb], &mut gated_rgb0, Some(0.20));
+        assert_eq!(gated_rgb0[0].as_slice(), gated.as_slice());
+
+        let meta = ImageMeta { index: 0, orig_size: lb.orig, ratio: lb.ratio, pad: lb.pad };
+        let canvas = lb.apply(&img, 114);
+        let planar_u8: Vec<u8> =
+            (0..3).flat_map(|k| canvas.data.iter().skip(k).step_by(3).copied()).collect();
+        let mut gated_u8 = init;
+        refine_planar(&planar_u8, w as usize, &meta, &mut gated_u8, Some(0.20));
+        assert_eq!(gated_u8, gated);
+
+        // `Some(1.0)` refines every box bit-identically to `None`.
+        let mut at_one = init;
+        refine_image_boxes_with_max_area(&img, &lb, &mut at_one, Some(1.0)).unwrap();
+        assert_eq!(at_one, full);
+    }
+
+    // Invalid fractions are rejected across edges, PredictConfig, and preset resolution.
+    let lb = Letterbox::identity(img.width, img.height);
+    let mut dets = [large_orig];
+    for bad in [0.0f32, -0.05, 1.01, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert!(validate_edge_max_area_frac(Some(bad)).is_err(), "bad={bad}");
+        assert!(refine_image_boxes_with_max_area(&img, &lb, &mut dets, Some(bad)).is_err());
+        let pcfg = crate::PredictConfig { edge_max_area_frac: Some(bad), ..Default::default() };
+        assert!(pcfg.validate().is_err());
+    }
 }

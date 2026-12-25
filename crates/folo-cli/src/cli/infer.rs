@@ -311,6 +311,10 @@ pub struct ValArgs {
     /// Disable RGB edge refinement even when `--preset accurate` would otherwise enable it.
     #[arg(long, conflicts_with = "refine_edges")]
     pub no_refine_edges: bool,
+    /// With `--refine-edges`: skip RGB edge refinement for detections whose area exceeds this fraction of the
+    /// image area `(0, 1]` (keeps large objects untouched while refining small and medium boxes).
+    #[arg(long, value_name = "FRAC", allow_negative_numbers = true, requires = "refine_edges")]
+    pub edge_max_area_frac: Option<f32>,
     /// Inference preset (`fast`, `balanced`, `accurate`); explicit flags override individual preset settings.
     #[arg(long, value_enum, default_value_t = PresetArg::Balanced)]
     pub preset: PresetArg,
@@ -343,6 +347,10 @@ pub struct ValArgs {
     /// (`sigmoid(logit(p_rank) + beta * (logit(p_iou) - logit(p_cls)))`; requires `--iou-alpha 0`; `0` disables).
     #[arg(long, default_value_t = 0.0)]
     pub iou_rank_blend: f32,
+    /// Runtime JSON DFL-Rank readout table (25-feature base or 27-feature IoU-aware from `bench/fusion/train_rank.py`);
+    /// requires `--score dfl-rank` (and `--iou-alpha 0` on an `iou_head` model for 27-feature tables).
+    #[arg(long, value_name = "FILE")]
+    pub rank_table: Option<PathBuf>,
     /// Head to evaluate [default: the model's: o2o, without NMS, for a model trained with --head o2o]; `o2m`
     /// evaluates such a model's one-to-many branch with NMS.
     #[arg(long, value_enum)]
@@ -436,6 +444,10 @@ pub struct PredictArgs {
     /// (`sigmoid(logit(p_rank) + beta * (logit(p_iou) - logit(p_cls)))`; requires `--iou-alpha 0`; `0` disables).
     #[arg(long, default_value_t = 0.0)]
     pub iou_rank_blend: f32,
+    /// Runtime JSON DFL-Rank readout table (25-feature base or 27-feature IoU-aware from `bench/fusion/train_rank.py`);
+    /// requires `--score dfl-rank` (and `--iou-alpha 0` on an `iou_head` model for 27-feature tables).
+    #[arg(long, value_name = "FILE")]
+    pub rank_table: Option<PathBuf>,
     /// Head to predict with [default: the model's: o2o, without NMS, for a model trained with --head o2o]; `o2m`
     /// uses such a model's one-to-many branch with NMS.
     #[arg(long, value_enum)]
@@ -484,6 +496,10 @@ pub struct PredictArgs {
     /// Disable RGB edge refinement even when `--preset accurate` would otherwise enable it.
     #[arg(long, conflicts_with = "refine_edges")]
     pub no_refine_edges: bool,
+    /// With `--refine-edges`: skip RGB edge refinement for detections whose area exceeds this fraction of the
+    /// image area `(0, 1]` (keeps large objects untouched while refining small and medium boxes).
+    #[arg(long, value_name = "FRAC", allow_negative_numbers = true, requires = "refine_edges")]
+    pub edge_max_area_frac: Option<f32>,
     /// Choose a rectangle using the image aspect ratio, then trim padding. Runs one
     /// detector pass with at most --imgsz squared pixels and long side at most 1.5× --imgsz.
     #[arg(long, conflicts_with_all = VIEW_ARGS.into_iter().chain(TILE_ARGS).chain(TTA_ARGS))]

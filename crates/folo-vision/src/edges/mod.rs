@@ -35,10 +35,44 @@ impl Predictor {
     }
 }
 
+/// Validate optional Box-Edges area-fraction gate (`(0.0, 1.0]`, finite).
+pub fn validate_edge_max_area_frac(frac: Option<f32>) -> Result<()> {
+    if let Some(v) = frac
+        && (!v.is_finite() || v <= 0.0 || v > 1.0)
+    {
+        return Err(crate::Error::Config(format!(
+            "edge_max_area_frac must be finite and in (0, 1], got {v}"
+        )));
+    }
+    Ok(())
+}
+
+#[inline]
+fn exceeds_max_area(bbox: Xyxy, bounds: [f32; 4], max_area_frac: Option<f32>) -> bool {
+    let Some(max_frac) = max_area_frac else {
+        return false;
+    };
+    let img_area = (bounds[2] - bounds[0]) * (bounds[3] - bounds[1]);
+    img_area > 0.0 && bbox.area() / img_area > max_frac
+}
+
 /// Refine up to 32 network-canvas detections in place using RGB edge contrast from `img` and `lb`.
 /// Keeps classes, scores, ordering, and detection count unchanged.
 pub fn refine_image_boxes(img: &Image, lb: &Letterbox, dets: &mut [Detection]) {
-    refine_image_inner(img, lb, dets, true);
+    refine_image_inner(img, lb, dets, true, None);
+}
+
+/// Like [`refine_image_boxes`], optionally skipping boxes whose clamped area exceeds
+/// `max_area_frac * image_area` (`max_area_frac` in `(0.0, 1.0]`).
+pub fn refine_image_boxes_with_max_area(
+    img: &Image,
+    lb: &Letterbox,
+    dets: &mut [Detection],
+    max_area_frac: Option<f32>,
+) -> Result<()> {
+    validate_edge_max_area_frac(max_area_frac)?;
+    refine_image_inner(img, lb, dets, true, max_area_frac);
+    Ok(())
 }
 
 /// Refine up to 32 network-canvas detections in place from a host `[3, H, W]` planar `f32` (`0..1`)
@@ -51,17 +85,38 @@ pub fn refine_planar_f32_boxes(
     dets: &mut [Detection],
 ) {
     assert_eq!(pixels.len(), 3 * height * width, "refine_planar_f32_boxes: pixel buffer length mismatch");
-    refine(&Canvas::planar_f32(pixels, height, width, lb), dets, true);
+    refine(&Canvas::planar_f32(pixels, height, width, lb), dets, true, None);
 }
 
-pub(super) fn refine_batch(imgs: &[&Image], boxes: &[Letterbox], dets: &mut [Vec<Detection>]) {
+/// Like [`refine_planar_f32_boxes`], optionally skipping boxes whose clamped area exceeds
+/// `max_area_frac * image_area` (`max_area_frac` in `(0.0, 1.0]`).
+pub fn refine_planar_f32_boxes_with_max_area(
+    pixels: &[f32],
+    height: usize,
+    width: usize,
+    lb: &Letterbox,
+    dets: &mut [Detection],
+    max_area_frac: Option<f32>,
+) -> Result<()> {
+    validate_edge_max_area_frac(max_area_frac)?;
+    assert_eq!(pixels.len(), 3 * height * width, "refine_planar_f32_boxes: pixel buffer length mismatch");
+    refine(&Canvas::planar_f32(pixels, height, width, lb), dets, true, max_area_frac);
+    Ok(())
+}
+
+pub(super) fn refine_batch(
+    imgs: &[&Image],
+    boxes: &[Letterbox],
+    dets: &mut [Vec<Detection>],
+    max_area_frac: Option<f32>,
+) {
     if let [img] = imgs {
-        refine_image_inner(img, &boxes[0], &mut dets[0], true);
+        refine_image_inner(img, &boxes[0], &mut dets[0], true, max_area_frac);
     } else {
         dets.par_iter_mut()
             .zip_eq(imgs)
             .zip_eq(boxes)
-            .for_each(|((ds, img), lb)| refine_image_inner(img, lb, ds, false));
+            .for_each(|((ds, img), lb)| refine_image_inner(img, lb, ds, false, max_area_frac));
     }
 }
 
@@ -73,16 +128,18 @@ pub(super) fn refine_batch_planar_f32(
     width: usize,
     boxes: &[Letterbox],
     dets: &mut [Vec<Detection>],
+    max_area_frac: Option<f32>,
 ) {
     let img_len = 3 * height * width;
     assert_eq!(pixels.len(), boxes.len() * img_len, "refine_batch_planar_f32: pixel buffer length mismatch");
     if let ([lb], [ds]) = (boxes, &mut *dets) {
-        refine(&Canvas::planar_f32(pixels, height, width, lb), ds, true);
+        refine(&Canvas::planar_f32(pixels, height, width, lb), ds, true, max_area_frac);
     } else {
-        dets.par_iter_mut()
-            .zip_eq(boxes)
-            .zip_eq(pixels.par_chunks_exact(img_len))
-            .for_each(|((ds, lb), img_px)| refine(&Canvas::planar_f32(img_px, height, width, lb), ds, false));
+        dets.par_iter_mut().zip_eq(boxes).zip_eq(pixels.par_chunks_exact(img_len)).for_each(
+            |((ds, lb), img_px)| {
+                refine(&Canvas::planar_f32(img_px, height, width, lb), ds, false, max_area_frac)
+            },
+        );
     }
 }
 
@@ -94,26 +151,31 @@ pub(super) fn refine_batch_rgb0(
     width: usize,
     boxes: &[Letterbox],
     dets: &mut [Vec<Detection>],
+    max_area_frac: Option<f32>,
 ) {
     let img_len = height * width;
     assert_eq!(words.len(), boxes.len() * img_len, "refine_batch_rgb0: word buffer length mismatch");
     if let ([lb], [ds]) = (boxes, &mut *dets) {
-        refine(&Canvas::rgb0(words, width, lb), ds, true);
+        refine(&Canvas::rgb0(words, width, lb), ds, true, max_area_frac);
     } else {
         dets.par_iter_mut()
             .zip_eq(boxes)
             .zip_eq(words.par_chunks_exact(img_len))
-            .for_each(|((ds, lb), img_w)| refine(&Canvas::rgb0(img_w, width, lb), ds, false));
+            .for_each(|((ds, lb), img_w)| refine(&Canvas::rgb0(img_w, width, lb), ds, false, max_area_frac));
     }
 }
 
 #[cfg(test)]
 fn refine_image(img: &Image, lb: &Letterbox, dets: &mut [Detection]) {
-    refine_image_inner(img, lb, dets, false);
+    refine_image_inner(img, lb, dets, false, None);
 }
 
 /// Collect the sorted unique resized-window row indices (`0..rh`) sampled by eligible detections in `dets[..LIMIT]`.
-fn collect_required_rows(lb: &Letterbox, dets: &[Detection]) -> (Vec<usize>, Vec<u32>) {
+fn collect_required_rows(
+    lb: &Letterbox,
+    dets: &[Detection],
+    max_area_frac: Option<f32>,
+) -> (Vec<usize>, Vec<u32>) {
     let [rw, rh] = lb.resized.map(|v| v as usize);
     let [pad_x, pad_y] = lb.pad;
     let pad_yi = pad_y as usize;
@@ -135,7 +197,8 @@ fn collect_required_rows(lb: &Letterbox, dets: &[Detection]) -> (Vec<usize>, Vec
         }
         let b = d.bbox.to_array();
         let x = std::array::from_fn(|i| b[i].clamp(bounds[i % 2], bounds[i % 2 + 2]));
-        if !good(Xyxy::from_array(x)) {
+        let clamped = Xyxy::from_array(x);
+        if !good(clamped) || exceeds_max_area(clamped, bounds, max_area_frac) {
             continue;
         }
         // Left & right edges (axis == 0) scan ALONG tangential positions on y (perp == 1).
@@ -166,14 +229,32 @@ fn collect_required_rows(lb: &Letterbox, dets: &[Detection]) -> (Vec<usize>, Vec
     (selected, row_map)
 }
 
-fn refine_image_inner(img: &Image, lb: &Letterbox, dets: &mut [Detection], parallel: bool) {
-    if !dets.iter().take(LIMIT).any(|d| (FLOOR..=1.).contains(&d.score) && good(d.bbox)) {
+fn refine_image_inner(
+    img: &Image,
+    lb: &Letterbox,
+    dets: &mut [Detection],
+    parallel: bool,
+    max_area_frac: Option<f32>,
+) {
+    let bounds = [lb.pad[0], lb.pad[1], lb.pad[0] + lb.resized[0] as f32, lb.pad[1] + lb.resized[1] as f32];
+    let has_eligible = dets.iter().take(LIMIT).any(|d| {
+        if !(FLOOR..=1.).contains(&d.score) || !good(d.bbox) {
+            return false;
+        }
+        if max_area_frac.is_none() {
+            return true;
+        }
+        let b = d.bbox.to_array();
+        let clamped = Xyxy::from_array(std::array::from_fn(|i| b[i].clamp(bounds[i % 2], bounds[i % 2 + 2])));
+        good(clamped) && !exceeds_max_area(clamped, bounds, max_area_frac)
+    });
+    if !has_eligible {
         return;
     }
     // Recreate only the visible pixels. Keep the original canvas coordinates
     // through the two-pixel cutoff, exactly as in validation.
     if lb.orig == lb.resized {
-        refine(&Canvas::rgb(img, lb.pad), dets, parallel);
+        refine(&Canvas::rgb(img, lb.pad), dets, parallel, max_area_frac);
         return;
     }
     let rh = lb.resized[1] as usize;
@@ -184,44 +265,65 @@ fn refine_image_inner(img: &Image, lb: &Letterbox, dets: &mut [Detection], paral
         && lb.pad[0].fract() == 0.0
         && lb.pad[1].fract() == 0.0;
     if integer_pad && rh > 0 {
-        let (selected, row_map) = collect_required_rows(lb, dets);
+        let (selected, row_map) = collect_required_rows(lb, dets, max_area_frac);
         if selected.is_empty() {
             return;
         }
         if selected.len() * 10 < rh * 7 {
             let compact = lb.apply_selected_rows(img, &selected);
-            refine(&Canvas::sparse_rgb(&compact, &row_map, lb), dets, parallel);
+            refine(&Canvas::sparse_rgb(&compact, &row_map, lb), dets, parallel, max_area_frac);
             return;
         }
     }
     let resized = Letterbox { out: lb.resized, pad: [0.; 2], ..*lb }.apply(img, 114);
-    refine(&Canvas::rgb(&resized, lb.pad), dets, parallel);
+    refine(&Canvas::rgb(&resized, lb.pad), dets, parallel, max_area_frac);
 }
 
 /// Validation still has the exact planar input. Keep its boxes in network
 /// coordinates so scoring, samples and COCO export use the same corners.
-pub(super) fn refine_planar(pixels: &[u8], width: usize, meta: &ImageMeta, dets: &mut [Detection]) {
-    refine(&Canvas::planar(pixels, width, meta), dets, false);
+pub(super) fn refine_planar(
+    pixels: &[u8],
+    width: usize,
+    meta: &ImageMeta,
+    dets: &mut [Detection],
+    max_area_frac: Option<f32>,
+) {
+    refine(&Canvas::planar(pixels, width, meta), dets, false, max_area_frac);
 }
 
-fn refine(canvas: &Canvas<'_>, dets: &mut [Detection], parallel: bool) {
+fn refine(canvas: &Canvas<'_>, dets: &mut [Detection], parallel: bool, max_area_frac: Option<f32>) {
     let limit = dets.len().min(LIMIT);
     let slice = &mut dets[..limit];
-    let eligible = slice.iter().filter(|d| (FLOOR..=1.).contains(&d.score) && good(d.bbox)).count();
+    let eligible = slice
+        .iter()
+        .filter(|d| {
+            if !(FLOOR..=1.).contains(&d.score) || !good(d.bbox) {
+                return false;
+            }
+            if max_area_frac.is_none() {
+                return true;
+            }
+            let b = d.bbox.to_array();
+            let clamped = Xyxy::from_array(std::array::from_fn(|i| {
+                b[i].clamp(canvas.bounds[i % 2], canvas.bounds[i % 2 + 2])
+            }));
+            good(clamped) && !exceeds_max_area(clamped, canvas.bounds, max_area_frac)
+        })
+        .count();
     if eligible == 0 {
         return;
     }
     if parallel && eligible >= 8 {
         folo_core::cpu::in_pool(|| {
             slice.par_iter_mut().enumerate().for_each(|(i, d)| {
-                if let Some(b) = canvas.adjust(d, i) {
+                if let Some(b) = canvas.adjust(d, i, max_area_frac) {
                     d.bbox = b;
                 }
             });
         });
     } else {
         for (i, d) in slice.iter_mut().enumerate() {
-            if let Some(b) = canvas.adjust(d, i) {
+            if let Some(b) = canvas.adjust(d, i, max_area_frac) {
                 d.bbox = b;
             }
         }
@@ -476,14 +578,14 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    fn adjust(&self, d: &Detection, rank: usize) -> Option<Xyxy> {
+    fn adjust(&self, d: &Detection, rank: usize, max_area_frac: Option<f32>) -> Option<Xyxy> {
         if !(FLOOR..=1.).contains(&d.score) || !good(d.bbox) {
             return None;
         }
         let b = d.bbox.to_array();
         let x = std::array::from_fn(|i| b[i].clamp(self.bounds[i % 2], self.bounds[i % 2 + 2]));
         let bbox = Xyxy::from_array(x);
-        if !good(bbox) {
+        if !good(bbox) || exceeds_max_area(bbox, self.bounds, max_area_frac) {
             return None;
         }
         let delta = shifts(self, &Detection { bbox, ..*d }, rank);

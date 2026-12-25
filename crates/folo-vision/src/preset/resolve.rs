@@ -4,11 +4,13 @@
 //! against a checkpoint's capabilities, task defaults (`predict` vs `val`), multi-view context, and
 //! explicit caller overrides.
 
+use std::sync::Arc;
+
 use folo_api::{EffectiveInference, InferencePreset, InferenceTask};
 use folo_nn::io::{Metadata, ModelFile};
 
 use crate::error::{Error, Result};
-use crate::fusion::{BoxFusion, FUSION_IOU, ScoreRule};
+use crate::fusion::{BoxFusion, FUSION_IOU, LoadedRankTable, ScoreRule};
 use crate::model::v2::DEFAULT_IOU_FUSION_ALPHA;
 use crate::model::{Detector, HeadMode};
 use crate::nms::{NmsConfig, NmsKind};
@@ -245,8 +247,12 @@ pub struct PresetOverrides {
     pub iou_alpha: Option<f32>,
     /// Explicit post-rank IoU logit calibration blend weight override (`0..=1`; requires `iou_alpha == 0.0`).
     pub iou_rank_blend: Option<f32>,
+    /// Explicit runtime DFL-Rank readout table override (requires `score == ScoreRule::DflRank`).
+    pub rank_table: Option<Arc<LoadedRankTable>>,
     /// Explicit RGB edge refinement override.
     pub refine_edges: Option<bool>,
+    /// Explicit Box-Edges area-fraction gate (`(0.0, 1.0]`; requires `refine_edges == true`).
+    pub edge_max_area_frac: Option<f32>,
     /// Multi-view inference context (`SinglePass` by default).
     pub multi_view: MultiViewMode,
 }
@@ -286,8 +292,12 @@ pub struct ResolvedInference {
     pub iou_alpha: f32,
     /// Effective post-rank IoU logit calibration blend weight (`0..=1`).
     pub iou_rank_blend: f32,
+    /// Optional runtime DFL-Rank readout table.
+    pub rank_table: Option<Arc<LoadedRankTable>>,
     /// Whether single-pass RGB edge refinement runs.
     pub refine_edges: bool,
+    /// Optional Box-Edges area-fraction gate (`(0.0, 1.0]`).
+    pub edge_max_area_frac: Option<f32>,
     /// Explicit override names applied on top of preset/task defaults.
     pub overrides: Vec<String>,
     /// Human-readable explanations of checkpoint-aware adaptations, skipped features, or caveats.
@@ -323,6 +333,8 @@ impl ResolvedInference {
             iou_alpha: self.iou_alpha,
             iou_rank_blend: self.iou_rank_blend,
             tta_hflip: false,
+            rank_table: self.rank_table.clone(),
+            edge_max_area_frac: self.edge_max_area_frac,
         }
     }
 
@@ -338,6 +350,7 @@ impl ResolvedInference {
             score: self.score,
             nms_kind: self.nms_kind,
             iou_rank_blend: self.iou_rank_blend,
+            rank_table: self.rank_table.clone(),
             ..NmsConfig::default()
         }
     }
@@ -355,6 +368,7 @@ impl ResolvedInference {
             nms: self.nms_config(),
             head: Some(self.head),
             iou_alpha: self.iou_alpha,
+            edge_max_area_frac: self.edge_max_area_frac,
             ..ValConfig::new(self.imgsz, batch)
         }
     }
@@ -400,7 +414,9 @@ impl ResolvedInference {
             && self.nms_kind == other.nms_kind
             && self.iou_alpha.to_bits() == other.iou_alpha.to_bits()
             && self.iou_rank_blend.to_bits() == other.iou_rank_blend.to_bits()
+            && self.rank_table == other.rank_table
             && self.refine_edges == other.refine_edges
+            && self.edge_max_area_frac.map(f32::to_bits) == other.edge_max_area_frac.map(f32::to_bits)
     }
 }
 
@@ -586,6 +602,18 @@ pub fn resolve_inference(
     } else {
         0.0
     };
+    let rank_table = if let Some(t) = &ov.rank_table {
+        overrides.push("rank_table".into());
+        Some(Arc::clone(t))
+    } else {
+        None
+    };
+    let edge_max_area_frac = if let Some(v) = ov.edge_max_area_frac {
+        overrides.push("edge_max_area_frac".into());
+        Some(v)
+    } else {
+        None
+    };
 
     if let Some(v) = ov.fusion {
         overrides.push("fusion".into());
@@ -677,6 +705,7 @@ pub fn resolve_inference(
     }
 
     validate_resolved(
+        profile,
         task,
         imgsz,
         conf,
@@ -684,6 +713,9 @@ pub fn resolve_inference(
         fusion_iou,
         iou_alpha,
         iou_rank_blend,
+        rank_table.as_deref(),
+        refine_edges,
+        edge_max_area_frac,
         max_det,
         nms_kind,
         score,
@@ -707,7 +739,9 @@ pub fn resolve_inference(
         nms_kind,
         iou_alpha,
         iou_rank_blend,
+        rank_table,
         refine_edges,
+        edge_max_area_frac,
         overrides,
         notes,
     })
@@ -715,6 +749,7 @@ pub fn resolve_inference(
 
 #[allow(clippy::too_many_arguments)]
 fn validate_resolved(
+    profile: &CheckpointProfile,
     task: InferenceTask,
     imgsz: u32,
     conf: f32,
@@ -722,6 +757,9 @@ fn validate_resolved(
     fusion_iou: f32,
     iou_alpha: f32,
     iou_rank_blend: f32,
+    rank_table: Option<&LoadedRankTable>,
+    refine_edges: bool,
+    edge_max_area_frac: Option<f32>,
     max_det: usize,
     nms_kind: NmsKind,
     score: ScoreRule,
@@ -756,6 +794,30 @@ fn validate_resolved(
         return Err(Error::Config(format!(
             "iou_rank_blend ({iou_rank_blend}) requires iou_alpha == 0.0, got iou_alpha = {iou_alpha}"
         )));
+    }
+    if let Some(table) = rank_table {
+        if score != ScoreRule::DflRank {
+            return Err(Error::Config(format!(
+                "rank_table requires score == ScoreRule::DflRank, got {}",
+                score.as_str()
+            )));
+        }
+        if table.is_iou_aware() {
+            if iou_alpha > 0.0 {
+                return Err(Error::Config(format!(
+                    "27-feature IoU rank_table requires iou_alpha == 0.0, got iou_alpha = {iou_alpha}"
+                )));
+            }
+            if !profile.has_iou_head {
+                return Err(Error::Config(
+                    "27-feature IoU rank_table requires a FOLO v2 model with an iou_head".into(),
+                ));
+            }
+        }
+    }
+    crate::edges::validate_edge_max_area_frac(edge_max_area_frac)?;
+    if edge_max_area_frac.is_some() && !refine_edges {
+        return Err(Error::Config("edge_max_area_frac requires refine_edges = true".into()));
     }
     if max_det == 0 {
         return Err(Error::Config("max_det must be at least 1".into()));
