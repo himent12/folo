@@ -97,3 +97,7 @@ harness = false
 [[bench]]
 name = "ws_repconv"
 harness = false
+
+[[bench]]
+name = "fdr_train"
+harness = false

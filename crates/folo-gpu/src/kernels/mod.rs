@@ -33,7 +33,8 @@
 //!   `optim.rs`: fused optimizer updates, clipping and unscaling; `muon.rs`: MuSGD's Muon step.
 //! - `vision.rs`: letterboxing, detection-head candidates, WebGPU-portable single-dispatch inference
 //!   kernels (`vision/adagn.rs`: fused `GroupNorm + AdaGN/FiLM + GELU/SiLU`; `vision/rope_norm.rs`: fused
-//!   `QK-RMSNorm + 2-D spatial RoPE`; `vision/fdr_mhc.rs`: FOLO v2 FDR/mHC fusions), and `vision/ws_repconv.rs`:
+//!   `QK-RMSNorm + 2-D spatial RoPE`; `vision/fdr_mhc.rs`: FOLO v2 FDR/mHC fusions; `vision/fdr_train.rs`:
+//!   differentiable `fdr_summary_bwd` and `fdr_film_silu` training kernels), and `vision/ws_repconv.rs`:
 //!   fused `WsQARepConv3x3` weight-space folding forward & backward; `peak_suppress.rs`: fused `3×3`
 //!   peak-preserving lateral suppression forward and atomic-free backward; `detect.rs`: the assigner and
 //!   detection loss; `detect_sites.rs`: candidate-first detection; `distill.rs`: fused class + DFL KL

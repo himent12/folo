@@ -207,6 +207,44 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
             r_ok && !(in_packed && (in_f16 || out_f16 || spec.is_f16()))
                 && (spec.is_f16() == (in_f16 || out_f16))
         }
+        "fdr_summary_bwd" => {
+            let r_ok = matches!(spec.get("R"), Some(SpecVal::U32(r)) if r == 0 || (2..=MAX_REG_MAX).contains(&(r as usize)));
+            let flags_ok =
+                ["IN_F16", "GRAD_F16"].iter().all(|f| matches!(spec.get(f), None | Some(SpecVal::Bool(_))));
+            r_ok && flags_ok
+                && !spec.is_subgroups()
+                && spec.is_f16() == (spec.get_bool("IN_F16") || spec.get_bool("GRAD_F16"))
+        }
+        "fdr_film_silu_fwd" => {
+            ["VEC4", "H_F16", "G_F16", "B_F16"]
+                .iter()
+                .all(|f| matches!(spec.get(f), None | Some(SpecVal::Bool(_))))
+                && !spec.is_subgroups()
+                && spec.is_f16()
+                    == (spec.get_bool("H_F16") || spec.get_bool("G_F16") || spec.get_bool("B_F16"))
+        }
+        "fdr_film_silu_bwd_dx_part" => {
+            let flags_ok = ["VEC4", "H_F16", "DY_F16", "G_F16", "B_F16", "NEED_DH", "NEED_PARAM"]
+                .iter()
+                .all(|f| matches!(spec.get(f), None | Some(SpecVal::Bool(_))));
+            let need_dh = spec.get_bool("NEED_DH");
+            let need_param = spec.get_bool("NEED_PARAM");
+            flags_ok
+                && (need_dh || need_param)
+                && !(spec.is_subgroups() && !need_param)
+                && spec.is_f16()
+                    == (spec.get_bool("H_F16")
+                        || spec.get_bool("DY_F16")
+                        || spec.get_bool("G_F16")
+                        || spec.get_bool("B_F16"))
+        }
+        "fdr_film_silu_bwd_reduce" => {
+            ["G_F16", "B_F16", "NEED_DG", "NEED_DB"]
+                .iter()
+                .all(|f| matches!(spec.get(f), None | Some(SpecVal::Bool(_))))
+                && (spec.get_bool("NEED_DG") || spec.get_bool("NEED_DB"))
+                && spec.is_f16() == (spec.get_bool("G_F16") || spec.get_bool("B_F16"))
+        }
         "conv1x1_sites_add" => {
             let packed = spec.get_bool("PACKED_HALF");
             matches!(spec.get("BASE_MODE"), Some(SpecVal::U32(0..=2))) && !(packed && spec.is_f16())
@@ -500,6 +538,45 @@ mod tests {
             ("channel_scale_f32_gate", sp!(PACKED_HALF = true)),
             ("fdr_summary", sp!(IN_PACKED_HALF = false, IN_F16 = true, OUT_F16 = true, R = 16, f16)),
             ("fdr_summary", sp!(IN_PACKED_HALF = true, IN_F16 = false, OUT_F16 = false, R = 0)),
+            ("fdr_summary_bwd", sp!(IN_F16 = true, GRAD_F16 = true, R = 16, f16)),
+            ("fdr_summary_bwd", sp!(IN_F16 = false, GRAD_F16 = false, R = 0)),
+            ("fdr_summary_bwd", sp!(IN_F16 = true, GRAD_F16 = false, R = 32, f16)),
+            ("fdr_film_silu_fwd", sp!(VEC4 = true, H_F16 = true, G_F16 = false, B_F16 = false, f16)),
+            ("fdr_film_silu_fwd", sp!(VEC4 = false, H_F16 = false, G_F16 = false, B_F16 = false)),
+            (
+                "fdr_film_silu_bwd_dx_part",
+                sp!(
+                    VEC4 = true,
+                    H_F16 = true,
+                    DY_F16 = true,
+                    G_F16 = false,
+                    B_F16 = false,
+                    NEED_DH = true,
+                    NEED_PARAM = true,
+                    f16,
+                    sg
+                ),
+            ),
+            (
+                "fdr_film_silu_bwd_dx_part",
+                sp!(
+                    VEC4 = false,
+                    H_F16 = false,
+                    DY_F16 = false,
+                    G_F16 = false,
+                    B_F16 = false,
+                    NEED_DH = true,
+                    NEED_PARAM = false
+                ),
+            ),
+            (
+                "fdr_film_silu_bwd_reduce",
+                sp!(G_F16 = false, B_F16 = false, NEED_DG = true, NEED_DB = true, sg),
+            ),
+            (
+                "fdr_film_silu_bwd_reduce",
+                sp!(G_F16 = true, B_F16 = false, NEED_DG = true, NEED_DB = false, f16),
+            ),
             ("conv1x1_sites_add", sp!(PACKED_HALF = false, BASE_MODE = 1, HAS_BIAS = true, f16)),
             ("conv1x1_sites_add", sp!(PACKED_HALF = true, BASE_MODE = 2, HAS_BIAS = false)),
             ("ws_repconv_fold_fwd", sp!(HAS_GAMMA_ID = true, f16)),
@@ -694,6 +771,24 @@ mod tests {
             ("fdr_summary", sp!(R = 33)),
             ("fdr_summary", sp!(IN_PACKED_HALF = true, IN_F16 = true, R = 16, f16)),
             ("fdr_summary", sp!(IN_F16 = true, OUT_F16 = false, R = 16)),
+            ("fdr_summary_bwd", sp!()),
+            ("fdr_summary_bwd", sp!(R = 1)),
+            ("fdr_summary_bwd", sp!(R = 33)),
+            ("fdr_summary_bwd", sp!(IN_F16 = true, GRAD_F16 = false, R = 16)),
+            ("fdr_summary_bwd", sp!(IN_F16 = false, GRAD_F16 = false, R = 16, f16)),
+            ("fdr_summary_bwd", sp!(IN_F16 = false, GRAD_F16 = false, R = 16, sg)),
+            ("fdr_film_silu_fwd", sp!(VEC4 = true, H_F16 = true)),
+            ("fdr_film_silu_fwd", sp!(VEC4 = true, f16)),
+            ("fdr_film_silu_fwd", sp!(VEC4 = true, sg)),
+            ("fdr_film_silu_fwd", sp!(VEC4 = 1)),
+            ("fdr_film_silu_bwd_dx_part", sp!(NEED_DH = false, NEED_PARAM = false)),
+            ("fdr_film_silu_bwd_dx_part", sp!(NEED_DH = true, NEED_PARAM = false, sg)),
+            ("fdr_film_silu_bwd_dx_part", sp!(H_F16 = true, NEED_DH = true, NEED_PARAM = true)),
+            ("fdr_film_silu_bwd_dx_part", sp!(NEED_DH = true, NEED_PARAM = true, f16)),
+            ("fdr_film_silu_bwd_reduce", sp!(NEED_DG = false, NEED_DB = false)),
+            ("fdr_film_silu_bwd_reduce", sp!(G_F16 = true, NEED_DG = true, NEED_DB = false)),
+            ("fdr_film_silu_bwd_reduce", sp!(NEED_DG = true, NEED_DB = true, f16)),
+            ("fdr_film_silu_bwd_reduce", sp!(NEED_DG = 1, NEED_DB = true)),
             ("conv1x1_sites_add", sp!()),
             ("conv1x1_sites_add", sp!(BASE_MODE = 3)),
             ("conv1x1_sites_add", sp!(PACKED_HALF = true, BASE_MODE = 1, f16)),
