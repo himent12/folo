@@ -226,6 +226,42 @@ def decode_fvfm_record(record: bytes, grid_h: int, grid_w: int, channels: int) -
     return q.astype(np.float32) * np.float32(scale)
 
 
+def _acquire_file_lock(fh: Any) -> None:
+    """Acquire a non-blocking exclusive OS-held lock on `fh` (auto-released by kernel on crash)."""
+    if os.name == "nt":
+        import msvcrt
+
+        fh.seek(0)
+        if os.fstat(fh.fileno()).st_size == 0:
+            fh.write(b"\x00")
+            fh.flush()
+            fh.seek(0)
+        try:
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError as exc:
+            raise BlockingIOError("file lock already held") from exc
+    else:
+        import fcntl
+
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _release_file_lock(fh: Any) -> None:
+    """Release an OS-held lock on `fh`."""
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+
+
 class FvfmWriter:
     """Streaming writer for FOLO `.fvfm` v1 directories (`meta.json` + `features.bin`)."""
 
@@ -256,17 +292,17 @@ class FvfmWriter:
         self.output_dir.mkdir(parents=True, exist_ok=True)
 
         self._lock_path = self.output_dir / ".fvfm.lock"
-        self._lock_owned = False
+        self._lock_fh: Any | None = None
+        lock_fh = self._lock_path.open("a+b")
         try:
-            lock_fd = os.open(str(self._lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError as exc:
+            _acquire_file_lock(lock_fh)
+        except (BlockingIOError, OSError) as exc:
+            lock_fh.close()
             raise FileExistsError(
                 f"Output bank {self.output_dir} is locked by another extraction ({self._lock_path})"
             ) from exc
-        self._lock_owned = True
+        self._lock_fh = lock_fh
         try:
-            with os.fdopen(lock_fd, "w", encoding="utf-8") as lock_fh:
-                lock_fh.write(f"pid={os.getpid()}\n")
             if not overwrite and (
                 (self.output_dir / "meta.json").exists()
                 or (self.output_dir / "features.bin").exists()
@@ -284,8 +320,14 @@ class FvfmWriter:
             raise
 
     def _release_lock(self) -> None:
-        if self._lock_owned:
-            self._lock_owned = False
+        if self._lock_fh is not None:
+            fh = self._lock_fh
+            self._lock_fh = None
+            _release_file_lock(fh)
+            try:
+                fh.close()
+            except OSError:
+                pass
             try:
                 self._lock_path.unlink(missing_ok=True)
             except OSError:

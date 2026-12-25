@@ -248,6 +248,23 @@ class ExtractVfmDinov2Tests(unittest.TestCase):
             self.assertFalse((abort_dir / ".fvfm.lock").exists())
             self.assertEqual(list(abort_dir.glob("*.tmp")), [])
 
+            # A stale unlocked .fvfm.lock left behind by a killed process must not block retries.
+            stale_dir = Path(tmp) / "stale_bank"
+            stale_dir.mkdir(parents=True, exist_ok=True)
+            (stale_dir / ".fvfm.lock").write_text("stale\n", encoding="utf-8")
+            w3 = vfm.FvfmWriter(
+                stale_dir,
+                model="test-model",
+                license_name="Apache-2.0",
+                grid_h=2,
+                grid_w=2,
+                channels=4,
+            )
+            w3.write("001.jpg", feat)
+            meta3 = w3.finish()
+            self.assertEqual(meta3["count"], 1)
+            self.assertFalse((stale_dir / ".fvfm.lock").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
