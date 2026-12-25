@@ -474,7 +474,12 @@ fn detect_aux_golsd_parity_fd_f16_extremes_and_edges() {
         let (stats, asg) = f.run_assign(dev);
         assert!(!f.positive_slots(&asg).is_empty(), "rm={rm}: expected positives");
         let combos: Vec<(DType, DType)> = if has_f16 {
-            vec![(DType::F32, DType::F32), (DType::F16, DType::F32), (DType::F16, DType::F16)]
+            vec![
+                (DType::F32, DType::F32),
+                (DType::F16, DType::F32),
+                (DType::F32, DType::F16),
+                (DType::F16, DType::F16),
+            ]
         } else {
             vec![(DType::F32, DType::F32)]
         };

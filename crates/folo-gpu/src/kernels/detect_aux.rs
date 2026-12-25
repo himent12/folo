@@ -115,6 +115,7 @@ fn gen_iou(spec: &Spec, backward: bool) -> String {
              \x20   let gi = s / K;\n\
              \x20   let b = gi / pu(2u);\n\
              \x20   let a = PICK[3u * s];\n\
+             \x20   if (a >= na) { return; }\n\
              \x20   let idx = b * na + a;\n\
              \x20   let w = bitcast<f32>(SLOT[2u * s]);\n\
              \x20   let z = IL(IOU[idx]);\n\
@@ -138,6 +139,7 @@ fn gen_iou(spec: &Spec, backward: bool) -> String {
              \x20   let gi = s / K;\n\
              \x20   let b = gi / pu(2u);\n\
              \x20   let a = PICK[3u * s];\n\
+             \x20   if (a >= na) { TERMS[s] = qnan_f(); return; }\n\
              \x20   let w = bitcast<f32>(SLOT[2u * s]);\n\
              \x20   let z = IL(IOU[b * na + a]);\n\
              \x20   let target_iou = decode_target_iou(b, gi, a, na, pu(3u));\n\
@@ -194,6 +196,7 @@ fn gen_golsd(spec: &Spec, backward: bool) -> String {
              \x20   let gi = s / K;\n\
              \x20   let b = gi / pu(2u);\n\
              \x20   let a = PICK[3u * s];\n\
+             \x20   if (a >= na) { return; }\n\
              \x20   let w = bitcast<f32>(SLOT[2u * s]);\n\
              \x20   let base = (b * 4u + side) * R * na + a;\n\
              \x20   let tss = STATS[7u];\n\
@@ -271,6 +274,7 @@ fn gen_golsd(spec: &Spec, backward: bool) -> String {
              \x20   let gi = s / K;\n\
              \x20   let b = gi / pu(2u);\n\
              \x20   let a = PICK[3u * s];\n\
+             \x20   if (a >= na) { TERMS[s] = qnan_f(); return; }\n\
              \x20   let w = bitcast<f32>(SLOT[2u * s]);\n\
              \x20   if (is_nan_f(w)) { TERMS[s] = qnan_f(); return; }\n\
              \x20   let inv_t = pf(3u);\n\

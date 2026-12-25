@@ -122,7 +122,9 @@ impl IouSaved {
 ///
 /// - `iou_raw`: `[B, 1, A]` (`F32` or `F16`, differentiable; computed in `F32`).
 /// - `box_raw`: `[B, 4·reg_max, A]` (`F32` or `F16`, strictly detached under `no_grad`).
-/// - `asg`: matching device [`Assignment`] from [`super::detection_loss_with_assignment`].
+/// - `asg`: matching TAL-unique device [`Assignment`] from [`super::detection_loss_with_assignment`] or
+///   [`super::assign`] (each active positive slot `SLOT[2*s + 1] == 1` owns a unique `(b, a)` with
+///   `a < A`, which makes backward's direct stores race-free).
 /// - `stats`: `[12]` `F32` [`super::DeviceLoss::stats`] tensor (`stats[7] = max(Σ t, 1.0)`).
 /// - `gain`: finite non-negative loss weight.
 ///
@@ -270,7 +272,9 @@ impl GolsdSaved {
 ///
 /// - `early_box_raw`: `[B, 4·reg_max, A]` (`F32` or `F16`, differentiable; computed in `F32`).
 /// - `final_box_raw`: `[B, 4·reg_max, A]` (`F32` or `F16`, strictly detached under `no_grad`).
-/// - `asg`: matching device [`Assignment`] from [`super::detection_loss_with_assignment`].
+/// - `asg`: matching TAL-unique device [`Assignment`] from [`super::detection_loss_with_assignment`] or
+///   [`super::assign`] (each active positive slot `SLOT[2*s + 1] == 1` owns a unique `(b, a)` with
+///   `a < A`, which makes backward's direct stores race-free).
 /// - `stats`: `[12]` `F32` [`super::DeviceLoss::stats`] tensor (`stats[7] = max(Σ t, 1.0)`).
 /// - `temp`: finite temperature `T ∈ (0, 1e6]` with finite `1 / T`.
 /// - `weight`: finite non-negative loss weight.
