@@ -1,5 +1,8 @@
 //! The frozen teacher of a distillation run (`TrainConfig.distill`, docs/MODEL.md §8.9).
 
+#[cfg(test)]
+mod tests;
+
 use std::path::{Path, PathBuf};
 
 use folo_core::{DType, Device, Tensor, no_grad};
@@ -25,7 +28,8 @@ pub fn resolve_teacher(teacher: &str) -> Result<PathBuf> {
 ///
 /// If the raw string names an existing file, it is treated as a single teacher path (even if its
 /// filename contains a comma). Otherwise a comma-separated list (`path1.folo,path2.folo` or
-/// published names) resolves each entry in order for equal-weight multi-teacher ensembling.
+/// published names) resolves each entry in order for multi-teacher ensembling (equal-weight by
+/// default, or weighted via `distill.teacher_weights`).
 pub fn resolve_teachers(teacher: &str) -> Result<Vec<PathBuf>> {
     resolve_teachers_in(teacher, &folo_api::weights::cache_dir())
 }
@@ -117,8 +121,51 @@ pub struct TeacherOutput {
     pub cls_raw: Tensor,
 }
 
+enum IouAcc {
+    Empty,
+    Single { prob: Tensor, weight: f32 },
+    Multi { weighted_sum: Tensor, weight_sum: f64 },
+}
+
+impl IouAcc {
+    fn push(self, prob: Tensor, weight: f32, weighted: bool) -> Result<Self> {
+        Ok(match self {
+            Self::Empty => Self::Single { prob, weight },
+            Self::Single { prob: p0, weight: w0 } => {
+                if weighted {
+                    Self::Multi {
+                        weighted_sum: p0.mul_scalar(w0)?.add(&prob.mul_scalar(weight)?)?,
+                        weight_sum: f64::from(w0) + f64::from(weight),
+                    }
+                } else {
+                    Self::Multi { weighted_sum: p0.add(&prob)?, weight_sum: 2.0 }
+                }
+            }
+            Self::Multi { weighted_sum, weight_sum } => {
+                if weighted {
+                    Self::Multi {
+                        weighted_sum: weighted_sum.add(&prob.mul_scalar(weight)?)?,
+                        weight_sum: weight_sum + f64::from(weight),
+                    }
+                } else {
+                    Self::Multi { weighted_sum: weighted_sum.add(&prob)?, weight_sum: weight_sum + 1.0 }
+                }
+            }
+        })
+    }
+
+    fn finish(self) -> Result<Option<Tensor>> {
+        Ok(match self {
+            Self::Empty => None,
+            Self::Single { prob, .. } => Some(prob),
+            Self::Multi { weighted_sum, weight_sum } => Some(weighted_sum.div_scalar(weight_sum as f32)?),
+        })
+    }
+}
+
 pub(super) struct Teacher {
     models: Vec<Detector>,
+    weights: Vec<f32>,
     dtype: DType,
     cfg: DistillConfig,
 }
@@ -137,6 +184,7 @@ impl Teacher {
         run_dir: Option<&Path>,
     ) -> Result<(Self, Vec<(folo_api::LogLevel, String)>)> {
         let paths = resolve_teachers(&cfg.teacher)?;
+        let weights = cfg.normalized_teacher_weights(paths.len())?;
         let per_teacher_plan_limit = (MAX_MULTISCALE_TEACHER_PLANS / paths.len()).max(1);
         let dtype = if amp && !device.is_cpu() { DType::F16 } else { DType::F32 };
         let mut models = Vec::with_capacity(paths.len());
@@ -246,8 +294,18 @@ impl Teacher {
             )
         } else {
             let total_params: usize = models.iter().map(Module::num_parameters).sum();
-            let desc: Vec<String> =
-                showns.iter().zip(&models).map(|(s, m)| format!("{s} ({})", m.arch())).collect();
+            let desc: Vec<String> = showns
+                .iter()
+                .zip(&models)
+                .zip(&weights)
+                .map(|((s, m), w)| {
+                    if cfg.teacher_weights.is_some() {
+                        format!("{s} ({}, w={w:.3})", m.arch())
+                    } else {
+                        format!("{s} ({})", m.arch())
+                    }
+                })
+                .collect();
             format!(
                 "distilling from {}-teacher ensemble [{}] ({total_params} total parameters, {dtype}): cls_gain {}, dfl_gain {}, temperature {}{cwd_note}{cross_note}{iou_note}",
                 models.len(),
@@ -278,13 +336,19 @@ impl Teacher {
             ));
         }
         logs.extend(class_warnings);
-        Ok((Self { models, dtype, cfg: cfg.clone() }, logs))
+        Ok((Self { models, weights, dtype, cfg: cfg.clone() }, logs))
     }
 
     /// Number of frozen teacher models in this teacher or ensemble (`>= 1`).
     #[cfg(test)]
     pub fn num_teachers(&self) -> usize {
         self.models.len()
+    }
+
+    /// Normalized per-teacher ensemble weights summing to `1.0`.
+    #[cfg(test)]
+    pub fn weights(&self) -> &[f32] {
+        &self.weights
     }
 
     /// Neck channel widths `[C_P3, C_P4, C_P5]` of primary teacher 0 (used for CWD adapters).
@@ -316,6 +380,7 @@ impl Teacher {
             };
             (det.head.box_raw, det.head.cls_raw, det.head.reg_max, pyr, iou_p)
         } else {
+            let weighted = self.cfg.teacher_weights.is_some();
             let (det0, pyr0) = if want_pyramid {
                 let (d, p) = self.models[0].forward_head_with_pyramid(&x_t, HeadMode::O2m)?;
                 (d, Some(p))
@@ -323,33 +388,46 @@ impl Teacher {
                 (self.models[0].forward_head(&x_t, HeadMode::O2m)?, None)
             };
             let reg_max = det0.head.reg_max;
-            let mut box_sum = det0.head.box_raw.to_dtype(DType::F32)?;
-            let mut cls_sum = det0.head.cls_raw.to_dtype(DType::F32)?;
-            let mut iou_sum = if want_iou {
-                det0.iou_raw.map(|ir| ir.to_dtype(DType::F32)?.sigmoid()).transpose()?
+            let (mut box_sum, mut cls_sum) = if weighted {
+                let w0 = self.weights[0];
+                (
+                    det0.head.box_raw.to_dtype(DType::F32)?.mul_scalar(w0)?,
+                    det0.head.cls_raw.to_dtype(DType::F32)?.mul_scalar(w0)?,
+                )
             } else {
-                None
+                (det0.head.box_raw.to_dtype(DType::F32)?, det0.head.cls_raw.to_dtype(DType::F32)?)
             };
-            let mut iou_count = usize::from(iou_sum.is_some());
-            for m in &self.models[1..] {
+            let mut iou_acc = if want_iou {
+                det0.iou_raw
+                    .map(|ir| Ok::<_, Error>((ir.to_dtype(DType::F32)?.sigmoid()?, self.weights[0])))
+                    .transpose()?
+                    .map_or(IouAcc::Empty, |(prob, weight)| IouAcc::Single { prob, weight })
+            } else {
+                IouAcc::Empty
+            };
+            for (m, &wk) in self.models[1..].iter().zip(&self.weights[1..]) {
                 let det = m.forward_head(&x_t, HeadMode::O2m)?;
-                box_sum = box_sum.add(&det.head.box_raw.to_dtype(DType::F32)?)?;
-                cls_sum = cls_sum.add(&det.head.cls_raw.to_dtype(DType::F32)?)?;
+                let b = det.head.box_raw.to_dtype(DType::F32)?;
+                let c = det.head.cls_raw.to_dtype(DType::F32)?;
+                if weighted {
+                    box_sum = box_sum.add(&b.mul_scalar(wk)?)?;
+                    cls_sum = cls_sum.add(&c.mul_scalar(wk)?)?;
+                } else {
+                    box_sum = box_sum.add(&b)?;
+                    cls_sum = cls_sum.add(&c)?;
+                }
                 if want_iou && let Some(ir) = det.iou_raw {
                     let p = ir.to_dtype(DType::F32)?.sigmoid()?;
-                    iou_sum = Some(match iou_sum {
-                        Some(acc) => acc.add(&p)?,
-                        None => p,
-                    });
-                    iou_count += 1;
+                    iou_acc = iou_acc.push(p, wk, weighted)?;
                 }
             }
-            let inv_n = 1.0 / self.models.len() as f32;
-            let iou_p = match iou_sum {
-                Some(sum) if iou_count > 1 => Some(sum.div_scalar(iou_count as f32)?),
-                other => other,
+            let (box_raw, cls_raw) = if weighted {
+                (box_sum, cls_sum)
+            } else {
+                let inv_n = 1.0 / self.models.len() as f32;
+                (box_sum.mul_scalar(inv_n)?, cls_sum.mul_scalar(inv_n)?)
             };
-            (box_sum.mul_scalar(inv_n)?, cls_sum.mul_scalar(inv_n)?, reg_max, pyr0, iou_p)
+            (box_raw, cls_raw, reg_max, pyr0, iou_acc.finish()?)
         };
         let (kind, iou_weights) = if fused_supported(&cls_raw, reg_max) {
             let w = if iou_prob.is_some() {
@@ -535,302 +613,5 @@ impl TeacherBatch {
         asg: Option<&DistillAssignment>,
     ) -> Result<DistillLoss> {
         self.eval_loss((&cross_out.box_raw, &cross_out.cls_raw), anchors, tss, cfg, asg, true)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::model::v2::{FoloV2Config, FoloV2Model};
-    use folo_core::rng::Rng;
-    use folo_test_support::TestDir;
-
-    #[test]
-    fn retired_teachers_resolve_only_from_the_original_cached_file() {
-        let cache = TestDir::new("teacher-cache");
-        for name in ["folo-s-coco", "folo-n-coco-v6-f16", "folo2-s-plus-coco"] {
-            assert!(folo_api::weights::find(name).is_none());
-            assert!(resolve_teacher_in(name, &cache).unwrap_err().to_string().contains("retired"));
-            let saved = cache.join(format!("{name}.folo"));
-            std::fs::write(&saved, []).unwrap();
-            assert_eq!(resolve_teacher_in(name, &cache).unwrap(), saved);
-        }
-        std::fs::write(cache.join("folo-n-coco-v7.folo"), []).unwrap();
-        assert!(resolve_teacher_in("folo-n-coco-v7", &cache).is_err());
-    }
-
-    #[test]
-    fn teacher_supports_cross_kd_and_cross_forward_grad_flow() {
-        use crate::loss::distill::DistillAdapters;
-        use crate::model::FoloModel;
-
-        let dir = TestDir::new("teacher-cross-kd");
-        let mut rng = Rng::seed(77);
-        let teacher_v2 = FoloV2Model::with_rng(FoloV2Config::new("s", 3).unwrap(), &mut rng).unwrap();
-        let t_path = dir.join("folo2-s.folo");
-        teacher_v2.save(&t_path).unwrap();
-
-        let student_v2 = FoloV2Model::with_rng(FoloV2Config::new("n", 3).unwrap(), &mut rng).unwrap();
-        let student_det =
-            Detector::from(FoloV2Model::with_rng(FoloV2Config::new("n", 3).unwrap(), &mut rng).unwrap());
-        let mut cfg = DistillConfig::new(t_path.to_string_lossy().as_ref());
-        cfg.cross_kd_gain = 0.5;
-        let (teacher, logs) = Teacher::load(&cfg, &student_det, Device::Cpu, false, false, None).unwrap();
-        assert!(logs.iter().any(|(_, m)| m.contains("cross_kd_gain 0.5") && !m.contains("1x1 adapted")));
-        assert!(teacher.supports_cross_kd(student_v2.head.c_box, student_v2.head.c_cls));
-        assert!(!teacher.supports_cross_kd(48, 96));
-
-        // Non-v2 student is still rejected when cross_kd_gain > 0.
-        let v1_det = Detector::from(
-            FoloModel::with_rng(folo_nn::io::ModelConfig::new("n", 3).unwrap(), &mut rng).unwrap(),
-        );
-        assert!(Teacher::load(&cfg, &v1_det, Device::Cpu, false, false, None).is_err());
-
-        // Zero-adapter fast path (`folo2-s` -> `folo2-n`, both c_box=32, c_cls=64).
-        let x = Tensor::rand_uniform([2, 3, 64, 64], 0.0, 1.0, &mut rng);
-        let t_batch = teacher.batch(&x).unwrap();
-        let (out, cross_feats) = student_v2.forward_with_cross_features(&x).unwrap();
-        let cross_out = teacher.cross_forward(&cross_feats).unwrap();
-        let loss = t_batch.cross_loss(&cross_out, &out.anchors, 4.0, &cfg, None).unwrap();
-        assert!(loss.is_finite() && (loss.cls > 0.0 || loss.dfl > 0.0));
-        let grads = loss.total.backward().unwrap();
-        assert!(grads.get(&student_v2.backbone.stem.conv.conv.weight).is_some());
-        for m in &teacher.models {
-            for p in m.parameters() {
-                assert!(grads.get(&p).is_none(), "teacher parameters must never accumulate grads");
-            }
-        }
-
-        // Cross-scale adapted CrossKD (`folo2-l` c_box=64, c_cls=128 -> `folo2-n` c_box=32, c_cls=64).
-        let mut teacher_l = FoloV2Model::with_rng(FoloV2Config::new("l", 3).unwrap(), &mut rng).unwrap();
-        teacher_l.fuse().unwrap();
-        let tl_path = dir.join("folo2-l.folo");
-        teacher_l.save(&tl_path).unwrap();
-        let mut l_cfg = DistillConfig::new(tl_path.to_string_lossy().as_ref());
-        l_cfg.cross_kd_gain = 0.5;
-        let (l_teacher, l_logs) =
-            Teacher::load(&l_cfg, &student_det, Device::Cpu, false, false, None).unwrap();
-        assert!(l_logs.iter().any(|(_, m)| m.contains("cross_kd_gain 0.5 (1x1 adapted)")));
-        let adapters = DistillAdapters::new(
-            None,
-            Some((
-                (student_v2.head.c_box, student_v2.head.c_cls),
-                l_teacher.primary_v2_head_widths().unwrap(),
-            )),
-            &mut rng,
-        )
-        .unwrap();
-        let l_batch = l_teacher.batch(&x).unwrap();
-        let (l_out, s_cross) = student_v2.forward_with_cross_features(&x).unwrap();
-        let adapted = adapters.project_cross_features(&s_cross).unwrap();
-        let l_cross_out = l_teacher.cross_forward(&adapted).unwrap();
-        let l_loss = l_batch.cross_loss(&l_cross_out, &l_out.anchors, 4.0, &l_cfg, None).unwrap();
-        assert!(l_loss.is_finite() && (l_loss.cls > 0.0 || l_loss.dfl > 0.0));
-        let l_grads = l_loss.total.backward().unwrap();
-        assert!(l_grads.get(&student_v2.backbone.stem.conv.conv.weight).is_some());
-        for p in adapters.parameters() {
-            assert!(l_grads.get(&p).is_some(), "CrossKD adapter param must receive gradients");
-        }
-        for m in &l_teacher.models {
-            for p in m.parameters() {
-                assert!(l_grads.get(&p).is_none(), "teacher parameters must never accumulate grads");
-            }
-        }
-    }
-
-    #[test]
-    fn multi_teacher_ensemble_resolves_and_averages_raw_logits_in_f32() {
-        let dir = TestDir::new("teacher-ensemble");
-        let mut rng = Rng::seed(99);
-        let t1 = FoloV2Model::with_rng(FoloV2Config::new("n", 3).unwrap(), &mut rng).unwrap();
-        let t2 = FoloV2Model::with_rng(FoloV2Config::new("s", 3).unwrap(), &mut rng).unwrap();
-        let p1 = dir.join("t1.folo");
-        let p2 = dir.join("t2.folo");
-        t1.save(&p1).unwrap();
-        t2.save(&p2).unwrap();
-
-        // Comma-separated parsing, whitespace trimming, empty-entry rejection, and literal comma file.
-        let list = format!("{}, {}", p1.display(), p2.display());
-        assert_eq!(resolve_teachers_in(&list, &dir).unwrap(), vec![p1.clone(), p2.clone()]);
-        assert!(resolve_teachers_in(&format!("{},", p1.display()), &dir).is_err());
-        assert!(resolve_teachers_in(&format!(",{}", p2.display()), &dir).is_err());
-        let comma_file = dir.join("a,b.folo");
-        t1.save(&comma_file).unwrap();
-        assert_eq!(
-            resolve_teachers_in(comma_file.to_string_lossy().as_ref(), &dir).unwrap(),
-            vec![comma_file]
-        );
-
-        let student_det =
-            Detector::from(FoloV2Model::with_rng(FoloV2Config::new("n", 3).unwrap(), &mut rng).unwrap());
-        let mut cfg = DistillConfig::new(format!("{},{}", p1.display(), p2.display()));
-        cfg.cwd_gain = 0.5;
-        let (ens, logs) = Teacher::load(&cfg, &student_det, Device::Cpu, false, false, None).unwrap();
-        assert_eq!(ens.num_teachers(), 2);
-        assert!(logs.iter().any(|(_, m)| m.contains("2-teacher ensemble")));
-        assert!(logs.iter().any(|(_, m)| m.contains("CWD target primary teacher 0")));
-
-        // Verify exact F32 raw logit averaging against manually averaged individual teachers.
-        let x = Tensor::rand_uniform([2, 3, 64, 64], 0.0, 1.0, &mut rng);
-        let batch = ens.batch(&x).unwrap();
-        let (o1, pyr1, o2) = {
-            let _g = no_grad();
-            let (o1, pyr1) = ens.models[0].forward_head_with_pyramid(&x, HeadMode::O2m).unwrap();
-            let o2 = ens.models[1].forward_head(&x, HeadMode::O2m).unwrap();
-            (o1, pyr1, o2)
-        };
-        let avg_box = o1.head.box_raw.add(&o2.head.box_raw).unwrap().mul_scalar(0.5).unwrap();
-        let avg_cls = o1.head.cls_raw.add(&o2.head.cls_raw).unwrap().mul_scalar(0.5).unwrap();
-        let want_targets = DistillTargets::new(
-            &TeacherView::new(&avg_box, &avg_cls, o1.head.reg_max, cfg.temperature).unwrap(),
-        )
-        .unwrap();
-
-        let (sb, sc) = (
-            Tensor::randn(o1.head.box_raw.shape().clone(), 0.0, 1.0, &mut rng),
-            Tensor::randn(o1.head.cls_raw.shape().clone(), 0.0, 1.0, &mut rng),
-        );
-        let got_loss = batch.loss(&sb, &sc, &o1.head.anchors, 4.0, &cfg, None).unwrap();
-        let want_loss = crate::loss::distill::distill_loss(&sb, &sc, &want_targets, 4.0, &cfg).unwrap();
-        assert!((got_loss.cls - want_loss.cls).abs() < 1e-6);
-        assert!((got_loss.dfl - want_loss.dfl).abs() < 1e-6);
-
-        // Pyramid targets primary teacher 0 identically.
-        let got_pyr = batch.pyramid().expect("CWD enabled returns primary teacher 0 pyramid");
-        for l in 0..3 {
-            assert_eq!(got_pyr[l].to_vec::<f32>().unwrap(), pyr1[l].to_vec::<f32>().unwrap());
-        }
-    }
-
-    #[test]
-    fn multi_scale_splits_teacher_plan_limit_across_ensemble() {
-        let dir = TestDir::new("teacher-ms-plan-limit");
-        let mut rng = Rng::seed(123);
-        let mut m = FoloV2Model::with_rng(FoloV2Config::new("n", 3).unwrap(), &mut rng).unwrap();
-        m.fuse().unwrap();
-        let p = dir.join("t.folo");
-        m.save(&p).unwrap();
-        let ps = p.to_string_lossy().into_owned();
-        let student =
-            Detector::from(FoloV2Model::with_rng(FoloV2Config::new("n", 3).unwrap(), &mut rng).unwrap());
-
-        // Fixed scale leaves plan limit unbounded (`None`).
-        let (fixed, _) =
-            Teacher::load(&DistillConfig::new(&ps), &student, Device::Cpu, false, false, None).unwrap();
-        assert_eq!(fixed.models[0].forward_plan_limit(), None);
-
-        // Multi-scale divides `MAX_MULTISCALE_TEACHER_PLANS` evenly across K teachers, floored at 1.
-        for (k, want) in [
-            (1usize, MAX_MULTISCALE_TEACHER_PLANS),
-            (2, (MAX_MULTISCALE_TEACHER_PLANS / 2).max(1)),
-            (3, (MAX_MULTISCALE_TEACHER_PLANS / 3).max(1)),
-            (MAX_MULTISCALE_TEACHER_PLANS + 2, 1),
-        ] {
-            let spec = vec![ps.as_str(); k].join(",");
-            let (t, _) =
-                Teacher::load(&DistillConfig::new(spec), &student, Device::Cpu, false, true, None).unwrap();
-            assert_eq!(t.num_teachers(), k);
-            for model in &t.models {
-                assert_eq!(model.forward_plan_limit(), Some(want), "K={k}");
-            }
-        }
-    }
-
-    #[test]
-    fn teacher_iou_distill_validation_and_multi_teacher_averaging() {
-        let dir = TestDir::new("teacher-iou-distill");
-        let mut rng = Rng::seed(141);
-        let t_iou1 =
-            FoloV2Model::with_rng(FoloV2Config::new("n", 3).unwrap().with_iou_head(true), &mut rng).unwrap();
-        let t_iou2 =
-            FoloV2Model::with_rng(FoloV2Config::new("s", 3).unwrap().with_iou_head(true), &mut rng).unwrap();
-        let t_no_iou =
-            FoloV2Model::with_rng(FoloV2Config::new("n", 3).unwrap().with_iou_head(false), &mut rng).unwrap();
-        let (p1, p2, p_no) = (dir.join("t_iou1.folo"), dir.join("t_iou2.folo"), dir.join("t_no_iou.folo"));
-        t_iou1.save(&p1).unwrap();
-        t_iou2.save(&p2).unwrap();
-        t_no_iou.save(&p_no).unwrap();
-
-        let s_iou = Detector::from(
-            FoloV2Model::with_rng(FoloV2Config::new("n", 3).unwrap().with_iou_head(true), &mut rng).unwrap(),
-        );
-        let s_no_iou = Detector::from(
-            FoloV2Model::with_rng(FoloV2Config::new("n", 3).unwrap().with_iou_head(false), &mut rng).unwrap(),
-        );
-
-        // Fail closed when student lacks iou_head or none of the teachers have iou_head.
-        let mut bad_s_cfg = DistillConfig::new(p1.to_string_lossy().as_ref());
-        bad_s_cfg.iou_gain = 1.0;
-        let err_s = Teacher::load(&bad_s_cfg, &s_no_iou, Device::Cpu, false, false, None)
-            .err()
-            .expect("student without iou_head must fail")
-            .to_string();
-        assert!(err_s.contains("distill.iou_gain") && err_s.contains("v2_iou_head"));
-
-        let mut bad_t_cfg = DistillConfig::new(p_no.to_string_lossy().as_ref());
-        bad_t_cfg.iou_gain = 1.0;
-        let err_t = Teacher::load(&bad_t_cfg, &s_iou, Device::Cpu, false, false, None)
-            .err()
-            .expect("teacher without iou_head must fail")
-            .to_string();
-        assert!(err_t.contains("distill.iou_gain") && err_t.contains("iou_head"));
-
-        // Zero gain skips iou batch computation even when both have iou_head.
-        let x = Tensor::rand_uniform([2, 3, 64, 64], 0.0, 1.0, &mut rng);
-        let s_iou_raw = Tensor::randn([2, 1, 84], 0.0, 1.0, &mut rng).requires_grad_();
-        let zero_cfg = DistillConfig::new(p1.to_string_lossy().as_ref());
-        let (t_zero, _) = Teacher::load(&zero_cfg, &s_iou, Device::Cpu, false, false, None).unwrap();
-        let b_zero = t_zero.batch(&x).unwrap();
-        assert!(b_zero.iou.is_none());
-        assert!(b_zero.iou_loss(&s_iou_raw, 4.0, &zero_cfg).unwrap().is_none());
-
-        // Multi-teacher ensemble (both with iou_head) averages sigmoid(iou_raw_t) in F32.
-        let mut ens_cfg = DistillConfig::new(format!("{},{}", p1.display(), p2.display()));
-        ens_cfg.iou_gain = 0.75;
-        let (ens, logs) = Teacher::load(&ens_cfg, &s_iou, Device::Cpu, false, false, None).unwrap();
-        assert!(logs.iter().any(|(_, m)| m.contains("iou_gain 0.75 (2/2 teachers)")));
-        let ens_batch = ens.batch(&x).unwrap();
-        let (o1, o2) = {
-            let _g = no_grad();
-            (
-                ens.models[0].forward_head(&x, HeadMode::O2m).unwrap(),
-                ens.models[1].forward_head(&x, HeadMode::O2m).unwrap(),
-            )
-        };
-        let want_p_iou = o1
-            .iou_raw
-            .as_ref()
-            .unwrap()
-            .sigmoid()
-            .unwrap()
-            .add(&o2.iou_raw.as_ref().unwrap().sigmoid().unwrap())
-            .unwrap()
-            .div_scalar(2.0)
-            .unwrap();
-        let avg_cls = o1.head.cls_raw.add(&o2.head.cls_raw).unwrap().mul_scalar(0.5).unwrap();
-        let want_w = avg_cls.sigmoid().unwrap().max(1, false).unwrap().reshape([2, 1, 84]).unwrap();
-        let got_l = ens_batch.iou_loss(&s_iou_raw, 4.0, &ens_cfg).unwrap().unwrap();
-        let want_l = iou_distill_loss(&s_iou_raw, &want_p_iou, &want_w, 4.0, ens_cfg.iou_gain).unwrap();
-        assert!((got_l.item::<f32>().unwrap() - want_l.item::<f32>().unwrap()).abs() < 1e-6);
-
-        // Mixed ensemble (1 teacher with iou_head + 1 without): averages only over teachers with iou_raw.
-        let mut mix_cfg = DistillConfig::new(format!("{},{}", p_no.display(), p1.display()));
-        mix_cfg.iou_gain = 1.0;
-        let (mix, mix_logs) = Teacher::load(&mix_cfg, &s_iou, Device::Cpu, false, false, None).unwrap();
-        assert!(mix_logs.iter().any(|(_, m)| m.contains("iou_gain 1 (1/2 teachers)")));
-        let mix_batch = mix.batch(&x).unwrap();
-        let (m0, m1) = {
-            let _g = no_grad();
-            (
-                mix.models[0].forward_head(&x, HeadMode::O2m).unwrap(),
-                mix.models[1].forward_head(&x, HeadMode::O2m).unwrap(),
-            )
-        };
-        let mix_p_iou = m1.iou_raw.as_ref().unwrap().sigmoid().unwrap();
-        let mix_cls = m0.head.cls_raw.add(&m1.head.cls_raw).unwrap().mul_scalar(0.5).unwrap();
-        let mix_w = mix_cls.sigmoid().unwrap().max(1, false).unwrap().reshape([2, 1, 84]).unwrap();
-        let got_mix = mix_batch.iou_loss(&s_iou_raw, 4.0, &mix_cfg).unwrap().unwrap();
-        let want_mix = iou_distill_loss(&s_iou_raw, &mix_p_iou, &mix_w, 4.0, mix_cfg.iou_gain).unwrap();
-        assert!((got_mix.item::<f32>().unwrap() - want_mix.item::<f32>().unwrap()).abs() < 1e-6);
     }
 }

@@ -129,6 +129,7 @@ pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfi
             musgd.entry("cautious").or_insert_with(|| json!(false));
         }
         if let Some(distill) = root.get_mut("distill").and_then(serde_json::Value::as_object_mut) {
+            distill.entry("teacher_weights").or_insert(serde_json::Value::Null);
             distill.entry("bckd_gamma").or_insert_with(|| json!(0.0));
             distill.entry("gt_verify").or_insert_with(|| json!(false));
             distill.entry("cross_kd_gain").or_insert_with(|| json!(0.0));
@@ -427,5 +428,50 @@ mod tests {
             let err = apply_sets(TrainConfig::for_arch("folo-n"), &[bad.into()]).unwrap_err();
             assert_eq!(err.code, "invalid_config", "{bad}");
         }
+    }
+
+    #[test]
+    fn apply_sets_supports_distill_teacher_weights() {
+        let with_teachers = || TrainConfig {
+            distill: Some(folo_vision::DistillConfig::new("t1.folo,t2.folo")),
+            ..TrainConfig::for_arch("folo2-n")
+        };
+        let base = with_teachers();
+        assert!(serde_json::to_value(&base).unwrap()["distill"].get("teacher_weights").is_none());
+
+        let cfg = apply_sets(base, &["distill.teacher_weights=[0.6,0.4]".into()]).unwrap();
+        let d = cfg.distill.as_ref().unwrap();
+        assert_eq!(d.teacher_weights.as_deref(), Some(&[0.6f32, 0.4][..]));
+        assert_eq!(
+            serde_json::to_value(&cfg).unwrap()["distill"]["teacher_weights"],
+            json!([0.6f32, 0.4f32])
+        );
+        cfg.validate().unwrap();
+
+        let cleared = apply_sets(cfg, &["distill.teacher_weights=null".into()]).unwrap();
+        assert_eq!(cleared.distill.as_ref().unwrap().teacher_weights, None);
+        assert!(serde_json::to_value(&cleared).unwrap()["distill"].get("teacher_weights").is_none());
+        cleared.validate().unwrap();
+
+        for bad in [
+            "distill.teacher_weights=[]",
+            "distill.teacher_weights=[0.0,1.0]",
+            "distill.teacher_weights=[-0.5,1.0]",
+        ] {
+            let out = apply_sets(with_teachers(), &[bad.into()]).unwrap();
+            assert_eq!(out.validate().unwrap_err().code(), "invalid_config", "{bad}");
+        }
+        for bad in [
+            "distill.teacher_weights=nope",
+            "distill.teacher_weights=0.5",
+            r#"distill.teacher_weights=[0.6,"bad"]"#,
+        ] {
+            let err = apply_sets(with_teachers(), &[bad.into()]).unwrap_err();
+            assert_eq!(err.code, "invalid_config", "{bad}");
+        }
+        let no_distill =
+            apply_sets(TrainConfig::for_arch("folo2-n"), &["distill.teacher_weights=[0.6,0.4]".into()])
+                .unwrap_err();
+        assert_eq!(no_distill.code, "invalid_config");
     }
 }

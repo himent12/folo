@@ -45,7 +45,7 @@ Conventions used throughout:
 | **Backbone LR / freeze** | `backbone_lr_scale` (`1.0`), `freeze_backbone_epochs` (`0`) | differential LR multiplier on `<group>.backbone` groups and initial backbone weight/BN freezing for transfer fine-tuning | §8.1 |
 | **OT-DFL** | `loss.dfl_ot_weight = 0.25` (default in `for_arch`; legacy `0.0`) | exact `O(R)` log-space 1-D optimal-transport cumulative tail barrier added to DFL (active when `reg_max > 2`) | §7.4, §11.5 |
 | **CRPS-DFL** | `loss.dfl_crps_weight > 0` (opt-in; default `0.0`) | closed-form `O(R)` 1-D excess CRPS / squared Energy Distance over dual-ended CDF masses `F_k` and `S_k` (`reg_max >= 2`, tails never cancel) | §7.4 |
-| **Distillation (CWD / CrossKD / VFM / multi-teacher)** | `distill.teacher` (single or comma-separated), `cwd_gain`, `cross_kd_gain`, `bckd_gamma`, `gt_verify`, `vfm_dir`, `vfm_gain`, `vfm_p4_gain` | frozen single-teacher or equal-weight multi-teacher F32 logit KD, Channel-Wise neck feature KD (`cwd_gain`), Box + Cls CrossKD (`cross_kd_gain`), and precomputed P5 / dual-scale P4+P5 VFM dense cosine KD with training-only `1×1` `DistillAdapters` | §8.9 |
+| **Distillation (CWD / CrossKD / VFM / multi-teacher)** | `distill.teacher` (single or comma-separated), `teacher_weights`, `cwd_gain`, `cross_kd_gain`, `bckd_gamma`, `gt_verify`, `vfm_dir`, `vfm_gain`, `vfm_p4_gain`, `iou_gain` | frozen single-teacher or equal/weighted multi-teacher F32 logit KD, Channel-Wise neck feature KD (`cwd_gain`), Box + Cls CrossKD (`cross_kd_gain`), teacher IoU-head KD (`iou_gain`), and precomputed P5 / dual-scale P4+P5 VFM dense cosine KD with training-only `1×1` `DistillAdapters` | §8.9 |
 | **PC-PEMA** | `ema_mode = power` (opt-in; default `legacy`) | Prior-Shifted LR-Phase-Coupled Power-Law EMA (`γ₀ = 6.94`, `ρ = 0.25`, `lf_min = 0.01`, prior shift `t₀`) | §8.5 |
 | **SEBF / W2 / DFL-CGR / DFL-Rank** | `--fusion sebf\|w2`, `--score dfl-cgr\|dfl-cgr-diou\|dfl-loop\|dfl-rank`, `--iou-alpha` (`0.5`), `--iou-rank-blend` | Student-t (`ν = 3`) IRLS exclusive-ownership fusion (`sebf`) or exact closed-form 2-Wasserstein Gaussian box barycenter (`w2`); confidence-gated repulsion (`dfl-cgr`/`dfl-cgr-diou`), 4-round neighbor message passing (`dfl-loop`), 12-unit learned readout (`dfl-rank`), and IoU quality score fusion (`iou_alpha` / `iou_rank_blend`) | §9.4, §11.4 |
 | **DIoU-NMS / Soft-NMS** | `NmsConfig.nms_kind` (`{"kind": "diou" \| "soft_linear" \| "soft_gaussian"}`; default `standard`) | center-distance-aware DIoU-NMS (`IoU − ρ²/c² > iou`) or score-decaying Linear / Gaussian Soft-NMS (`sigma = 0.5`) | §9.3 |
@@ -1376,7 +1376,8 @@ bit-exact `--resume`; never in `ema.*` or exported inference weights).
 
 | key | default | notes |
 |---|---|---|
-| `teacher` | `""` | a `.folo` file, a published name (`folo weights pull`), or a comma-separated list (`path1.folo,path2.folo`) for equal-weight F32 logit ensembling (a raw string that names an existing file is treated as a single path even if it contains a comma); every teacher needs the student's `nc`, `reg_max`, `dfl_margin` and strides; optional when `vfm_gain > 0` or `vfm_p4_gain > 0` |
+| `teacher` | `""` | a `.folo` file, a published name (`folo weights pull`), or a comma-separated list (`path1.folo,path2.folo`) for multi-teacher F32 logit ensembling (a raw string that names an existing file is treated as a single path even if it contains a comma); every teacher needs the student's `nc`, `reg_max`, `dfl_margin` and strides; optional when `vfm_gain > 0` or `vfm_p4_gain > 0` |
+| `teacher_weights` | none | opt-in per-teacher weights (non-empty JSON array of finite, strictly positive floats, e.g. `[0.5, 0.35, 0.15]`) matching the resolved teacher count in `teacher` (omitted from serde JSON when `None` = equal `1/K` weights); normalized in `f64` (failing fast if any weight underflows or length mismatches) before weighted `F32` averaging of `box_raw`, `cls_raw`, and subset-renormalized `iou_prob` |
 | `cls_gain` | 0.5 | `λc`, 0 to 1e6 |
 | `dfl_gain` | 1.5 | `λd`, 0 to 1e6 |
 | `temperature` | 4.0 | `T`, 0.05 to 100 (DFL term only; 4 beat 1 on the proxy, docs/notes/hill/r4-distill.md) |
@@ -1401,9 +1402,13 @@ anchors, §6.2, and channels, §6.3, so the raw outputs align element by element
 about: classes match by index. Any teacher that is the run's own `weights/last.folo` or `best.folo` (after resolving links
 and `..`) is refused, also as a resume override: every epoch overwrites them, so the next resume would load another
 teacher; a copy outside `weights/` is accepted. When `teacher` lists multiple comma-separated teachers, `Teacher::batch`
-runs every frozen teacher under `no_grad` and averages their raw `box_raw` and `cls_raw` logits with equal weight `1/K` in
-`F32` (zero extra student parameters); when `cwd_gain > 0` or `cross_kd_gain > 0` is combined with an ensemble, CWD neck
-features and the CrossKD head tail target primary teacher 0 (logged at startup).
+runs every frozen teacher under `no_grad` and combines their raw `box_raw` and `cls_raw` logits in `F32` (zero extra
+student parameters): when `teacher_weights` is `None` (default), logits are averaged with equal weight `1/K`; when
+`teacher_weights` is `Some(ws)`, the strictly positive weights are validated against the resolved teacher count before
+loading checkpoints, normalized in `f64` to sum to `1.0` (logged per teacher at startup as `w=...`), and combined as
+`Σ w_k · logits_k` in `F32` (a single teacher keeps the zero-extra-op fast path even when `teacher_weights` is `Some`).
+When `cwd_gain > 0` or `cross_kd_gain > 0` is combined with an ensemble, CWD neck features and the CrossKD head tail
+target primary teacher 0 (logged at startup).
 
 **Channel-Wise Knowledge Distillation (`cwd_gain > 0`) and Cross-Scale `DistillAdapters`.**
 When `cwd_gain > 0`, both the student and primary teacher 0 return their three pre-head neck feature maps `[P3, P4, P5]`
@@ -1479,7 +1484,9 @@ branch. For an `o2m` student `L` is the line above.
 When `iou_gain > 0`, `Trainer::new` (and `Trainer::resume`) validates that the student is a FOLO v2 detector with
 `v2_iou_head = true` and that at least one frozen teacher in `distill.teacher` has `iou_head = true` (failing closed
 otherwise). On each batch under `no_grad`, `Teacher::batch` computes `p_iou~ = sigmoid(iou_raw_T)` in `F32` (for
-multi-teacher ensembles, averaged equally across all teachers that emit `iou_raw`) and anchor weights
+multi-teacher ensembles, averaged across all teachers that emit `iou_raw` — equally when `teacher_weights` is `None`, or
+weighted by `w_k / Σ_{j ∈ I} w_j` over the IoU-head subset `I` when `teacher_weights` is `Some`, using `p_k` directly
+without rounding when `|I| = 1`) and anchor weights
 `w_a = max_c p~[b, c, a]` (`[B, 1, A]`), focusing distillation on object anchors. `iou_distill_loss` then adds the
 anchor-weighted Bernoulli KL in `F32` (matching `L_kc`'s exact KL convention, zero at `sigmoid(iou_raw_S) == p_iou~`):
 ```

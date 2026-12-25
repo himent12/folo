@@ -183,8 +183,11 @@ fn start(
     let suffix = arch.strip_prefix("folo-").unwrap_or(&arch);
     let name = explicit_name.unwrap_or_else(|| format!("{ds_name}-{suffix}"));
     let mut base = config_of(args, name.clone(), absolute(data_arg), arch, weights_head);
+    let mut teacher_count = None;
     if let Some(t) = &args.teacher {
-        base.distill = Some(folo_vision::DistillConfig::new(resolve_teacher_setting(t)?));
+        let (teacher, count) = resolve_teacher_setting_with_count(t)?;
+        teacher_count = Some(count);
+        base.distill = Some(folo_vision::DistillConfig::new(teacher));
     }
     if let Some(v) = &args.vfm_dir {
         let resolved = resolve_vfm_dir_setting(v)?;
@@ -203,12 +206,17 @@ fn start(
     let mut cfg = apply_sets(base, &args.set)?;
     if let Some(d) = cfg.distill.as_mut() {
         if d.has_teacher() && prev_teacher.as_deref() != Some(d.teacher.as_str()) {
-            d.teacher = resolve_teacher_setting(&d.teacher)?;
+            let (teacher, count) = resolve_teacher_setting_with_count(&d.teacher)?;
+            d.teacher = teacher;
+            teacher_count = Some(count);
         }
         if let Some(raw_vfm) = d.vfm_dir.clone()
             && !raw_vfm.trim().is_empty()
         {
             d.vfm_dir = Some(resolve_vfm_dir_setting(&raw_vfm)?);
+        }
+        if let Some(count) = teacher_count {
+            d.normalized_teacher_weights(count).map_err(|e| engine_error("train", e))?;
         }
     }
     if let Some(target) = args.auto_batch_target {
@@ -256,11 +264,16 @@ pub(super) fn teacher_setting(t: &str) -> String {
 
 /// Validates and normalizes `--teacher` for `distill.teacher`: a single `.folo` file (even with a
 /// comma in its filename), a single published name, or a comma-separated list of `.folo` files /
-/// published names for equal-weight multi-teacher ensembling.
+/// published names for multi-teacher ensembling.
+#[cfg(test)]
 pub(super) fn resolve_teacher_setting(t: &str) -> Result<String, CliError> {
+    resolve_teacher_setting_with_count(t).map(|(s, _)| s)
+}
+
+pub(super) fn resolve_teacher_setting_with_count(t: &str) -> Result<(String, usize), CliError> {
     if Path::new(t).is_file() {
         crate::weights::resolve(Path::new(t))?;
-        return Ok(absolute(t));
+        return Ok((absolute(t), 1));
     }
     if t.contains(',') {
         let mut out = Vec::new();
@@ -274,10 +287,11 @@ pub(super) fn resolve_teacher_setting(t: &str) -> Result<String, CliError> {
             crate::weights::resolve(Path::new(trimmed))?;
             out.push(teacher_setting(trimmed));
         }
-        return Ok(out.join(","));
+        let count = out.len();
+        return Ok((out.join(","), count));
     }
     crate::weights::resolve(Path::new(t))?;
-    Ok(teacher_setting(t))
+    Ok((teacher_setting(t), 1))
 }
 
 /// Validates and normalizes `--vfm-dir` (or `--set distill.vfm_dir=...`) into absolute directory paths.

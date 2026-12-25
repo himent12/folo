@@ -910,3 +910,64 @@ fn iou_distill_loss_properties_grad_check_stability_and_gpu_parity() {
         }
     }
 }
+
+#[test]
+fn teacher_weights_validation_normalization_and_serde() {
+    // 1. Default `None` is omitted from serialized JSON; `Some` round-trips cleanly.
+    let base = DistillConfig::new("t1.folo,t2.folo");
+    assert_eq!(base.teacher_weights, None);
+    let base_json = serde_json::to_string(&base).unwrap();
+    assert!(!base_json.contains("teacher_weights"), "None must be omitted from JSON: {base_json}");
+    assert_eq!(base.normalized_teacher_weights(1).unwrap(), vec![1.0]);
+    assert_eq!(base.normalized_teacher_weights(2).unwrap(), vec![0.5, 0.5]);
+    assert_eq!(base.normalized_teacher_weights(4).unwrap(), vec![0.25; 4]);
+    assert_eq!(base.normalized_teacher_weights(0).unwrap_err().code(), "invalid_config");
+
+    let weighted = DistillConfig { teacher_weights: Some(vec![2.0, 1.0]), ..base.clone() };
+    assert!(weighted.validate().is_ok());
+    let rt: DistillConfig = serde_json::from_str(&serde_json::to_string(&weighted).unwrap()).unwrap();
+    assert_eq!(rt, weighted);
+
+    // 2. Normalization in f64 handles unnormalized ratios, single weights, and large f32 sums cleanly.
+    let three_one = DistillConfig { teacher_weights: Some(vec![3.0, 1.0]), ..base.clone() };
+    assert_eq!(three_one.normalized_teacher_weights(2).unwrap(), vec![0.75, 0.25]);
+    let single = DistillConfig { teacher_weights: Some(vec![2.5]), ..DistillConfig::new("t1.folo") };
+    assert!(single.validate().is_ok());
+    assert_eq!(single.normalized_teacher_weights(1).unwrap(), vec![1.0]);
+    let huge = DistillConfig { teacher_weights: Some(vec![f32::MAX, f32::MAX]), ..base.clone() };
+    assert!(huge.validate().is_ok());
+    assert_eq!(huge.normalized_teacher_weights(2).unwrap(), vec![0.5, 0.5]);
+
+    // 3. Invalid weight lists rejected by both `validate()` and `normalized_teacher_weights()`.
+    for (label, ws) in [
+        ("empty", vec![]),
+        ("zero", vec![0.0, 1.0]),
+        ("negative", vec![-0.25, 1.0]),
+        ("nan", vec![f32::NAN, 1.0]),
+        ("inf", vec![f32::INFINITY, 1.0]),
+        ("neg_inf", vec![f32::NEG_INFINITY, 1.0]),
+        ("underflow_1e30", vec![1e30, 1e-30]),
+        ("underflow_1e38", vec![1e38, 1e-38]),
+    ] {
+        let c = DistillConfig { teacher_weights: Some(ws.clone()), ..base.clone() };
+        assert!(c.validate().is_err(), "{label}: validate() must reject {ws:?}");
+        let count = ws.len().max(1);
+        assert_eq!(
+            c.normalized_teacher_weights(count).unwrap_err().code(),
+            "invalid_config",
+            "{label}: normalized_teacher_weights({count}) must reject {ws:?}"
+        );
+    }
+
+    // 4. VFM-only without a detector teacher rejects `teacher_weights`.
+    let vfm_only =
+        DistillConfig { teacher_weights: Some(vec![1.0]), ..DistillConfig::new_vfm("/data/vfm", 1.0) };
+    let vfm_err = vfm_only.validate().unwrap_err();
+    assert!(vfm_err.contains("distill.teacher_weights") && vfm_err.contains("distill.teacher"), "{vfm_err}");
+
+    // 5. Length mismatch against resolved teacher count fails with expected vs got counts.
+    let mismatch = weighted.normalized_teacher_weights(3).unwrap_err();
+    assert_eq!(mismatch.code(), "invalid_config");
+    let msg = mismatch.to_string();
+    assert!(msg.contains("2 weight(s)") && msg.contains("expected 3"), "got: {msg}");
+}

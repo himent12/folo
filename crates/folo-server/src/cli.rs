@@ -337,6 +337,10 @@ pub fn with_distill(mut cmd: CliCommand, distill: Option<folo_vision::DistillCon
                 cmd.argv.extend(["--set".to_string(), format!("distill.{k}={v}")]);
             }
         }
+        if let Some(ws) = &d.teacher_weights {
+            let formatted = ws.iter().map(ToString::to_string).collect::<Vec<_>>().join(",");
+            cmd.argv.extend(["--set".to_string(), format!("distill.teacher_weights=[{formatted}]")]);
+        }
     }
     if let Some(vfm_dir) = &d.vfm_dir {
         cmd.argv.extend(["--vfm-dir".to_string(), vfm_dir.clone()]);
@@ -670,6 +674,12 @@ mod tests {
         assert_eq!(
             with_distill(base(&c), recorded_distill(&dir)).cli,
             "folo train --data D:/coco --format coco --teacher folo-s --set distill.temperature=2"
+        );
+        let mut weighted_d = folo_vision::DistillConfig::new("t1.folo,t2.folo");
+        weighted_d.teacher_weights = Some(vec![0.6, 0.4]);
+        assert_eq!(
+            with_distill(base(&c), Some(weighted_d)).cli,
+            "folo train --data D:/coco --format coco --teacher 't1.folo,t2.folo' --set 'distill.teacher_weights=[0.6,0.4]'"
         );
         assert_eq!(
             with_distill(base(&c), Some(folo_vision::DistillConfig::new_vfm("D:/vfm", 0.5))).cli,
