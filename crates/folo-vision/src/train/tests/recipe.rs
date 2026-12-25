@@ -408,6 +408,14 @@ fn trainer_transfer_match_classes_populates_live_ema_preserves_focal_prior_and_l
 
         assert!(
             tr.pending_logs.iter().any(|(_, msg)| {
+                msg.contains("partially transferred 8 classification output tensors by class name")
+                    && !msg.contains("keep their fresh initialisation")
+            }),
+            "expected non-contradictory transfer summary log line, got {:?}",
+            tr.pending_logs
+        );
+        assert!(
+            tr.pending_logs.iter().any(|(_, msg)| {
                 msg.contains("matched 3 of 4 classes by name across 8 classification output tensors")
             }),
             "expected class-match log line, got {:?}",

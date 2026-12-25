@@ -213,21 +213,27 @@ impl Trainer {
             if let Some(ema) = &mut t.ema {
                 ema.reset(&t.model)?;
             }
+            let sliced = class_report.map_or(0, |cr| cr.tensors_sliced);
             let total = t.model.named_tensors().len();
-            let kept = total.saturating_sub(report.loaded.len());
+            let kept = total.saturating_sub(report.loaded.len()).saturating_sub(sliced);
+            let unused = report.skipped.len().saturating_sub(sliced);
             let src_note = if report.source == Source::Ema { " (EMA)" } else { "" };
             let mut line = format!(
                 "transferred {} of {total} tensors{src_note} from {}",
                 report.loaded.len(),
                 folo_api::json::path(&w)
             );
+            if sliced > 0 {
+                line.push_str(&format!(
+                    "; partially transferred {sliced} classification output tensors by class name"
+                ));
+            }
             if kept > 0 {
                 line.push_str(&format!("; the other {kept} keep their fresh initialisation"));
-                if !report.skipped.is_empty() {
+                if unused > 0 {
                     line.push_str(&format!(
-                        " ({} of the file's tensors were not used: another shape, such as the class outputs of \
-                         another class list, or not part of this model)",
-                        report.skipped.len()
+                        " ({unused} of the file's tensors were not used: another shape, such as the class outputs of \
+                         another class list, or not part of this model)"
                     ));
                 }
             }

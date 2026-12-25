@@ -198,18 +198,20 @@ fn v2_365_to_80_objects365_coco_transfer_and_match_classes_off_unchanged() {
         (3, "Motorbike"),
         (4, "Aeroplane"),
         (10, "Dinning Table"),
+        (13, "Handbag/Satchel"),
         (20, "Moniter/TV"),
+        (26, "Bowl/Basin"),
         (30, "Hair Dryer"),
         (40, "Sofa"),
         (50, "pottedplant"),
         (60, "Cellphone"),
         (70, "Wineglass"),
-        (80, "Hand Bag"),
         (90, "Back_Pack"),
         (100, "Hotdog"),
+        (104, "Orange/Tangerine"),
         (110, "Doughnut"),
+        (119, "Skiboard"),
         (120, "Fridge"),
-        (130, "Ski"),
         (200, "Baseball"), // Must NOT match "sports ball"
     ];
     for (idx, name) in o365_variants {
@@ -223,19 +225,21 @@ fn v2_365_to_80_objects365_coco_transfer_and_match_classes_off_unchanged() {
         (2, "car", 2),
         (3, "motorcycle", 3),
         (4, "airplane", 4),
-        (60, "dining table", 10),
-        (62, "tv", 20),
-        (78, "hair drier", 30),
-        (57, "couch", 40),
-        (58, "potted plant", 50),
-        (67, "cell phone", 60),
-        (40, "wine glass", 70),
-        (26, "handbag", 80),
         (24, "backpack", 90),
+        (26, "handbag", 13),
+        (30, "skis", 119),
+        (40, "wine glass", 70),
+        (45, "bowl", 26),
+        (49, "orange", 104),
         (52, "hot dog", 100),
         (54, "donut", 110),
+        (57, "couch", 40),
+        (58, "potted plant", 50),
+        (60, "dining table", 10),
+        (62, "tv", 20),
+        (67, "cell phone", 60),
         (72, "refrigerator", 120),
-        (30, "skis", 130),
+        (78, "hair drier", 30),
     ];
     for (dst_i, name, _) in coco_targets {
         dst_classes[dst_i] = name.to_string();
@@ -258,7 +262,7 @@ fn v2_365_to_80_objects365_coco_transfer_and_match_classes_off_unchanged() {
     dst_on.set_classes(dst_classes.clone()).unwrap();
     let fresh_on = state_f32(&dst_on);
     let (_, cr) = dst_on.transfer_from_with_options(&file, false, true).unwrap();
-    assert_eq!(cr, Some(ClassTransferReport { matched_classes: 18, target_classes: 80, tensors_sliced: 8 }));
+    assert_eq!(cr, Some(ClassTransferReport { matched_classes: 20, target_classes: 80, tensors_sliced: 8 }));
     let got_on = state_f32(&dst_on);
     for (name, got_val) in &got_on {
         if is_class_output(name) {
@@ -392,5 +396,89 @@ fn same_nc_permuted_and_identical_class_lists_and_v1_transfer() {
         let b = format!("head.cls.{lv}.out.bias");
         assert_eq!(v1n_got[&w], v1n_fresh[&w], "{w}: mismatched c_cls must stay untouched");
         assert_rows_transferred(&b, &v1n_got[&b], &v1n_fresh[&b], &v1n_src_snap[&b], &[(12, 5)]);
+    }
+}
+
+#[test]
+fn f16_source_to_f32_target_and_same_nc_zero_match_restore() {
+    let dir = TestDir::new("class-transfer-f16-and-zero-match");
+
+    // 1. F16 unfused source weights transferred into an F32 model with VOC spelling variants.
+    let src_classes =
+        s(&["diningtable", "tvmonitor", "Bowl/Basin", "Orange/Tangerine", "Handbag/Satchel", "Skiboard"]);
+    let dst_classes = s(&["tv", "dining table", "bowl", "novel"]);
+    let pairs = [(0usize, 1usize), (1, 0), (2, 2)];
+
+    let mut src_f16 = v2_model(v2_full_cfg(src_classes.len(), HeadMode::O2m), Some(71));
+    src_f16.set_classes(src_classes).unwrap();
+    {
+        let _g = no_grad();
+        let mut cls_i = 0usize;
+        for nt in src_f16.named_tensors() {
+            if !is_class_output(&nt.name) {
+                continue;
+            }
+            let dims = nt.tensor.dims();
+            let nc = dims[0];
+            let row_len: usize = dims[1..].iter().product();
+            // Exact IEEE-754 f16 values (< 128, multiples of 0.125) so f32 -> f16 -> f32 is exact.
+            let mut vals = Vec::with_capacity(nc * row_len);
+            for c in 0..nc {
+                for j in 0..row_len {
+                    vals.push((cls_i as f32) * 8.0 + (c as f32) + ((j % 8) as f32) * 0.125);
+                }
+            }
+            let stamped = Tensor::from_vec(vals, nt.tensor.shape().clone()).unwrap();
+            init::copy_(&nt.tensor, &stamped).unwrap();
+            cls_i += 1;
+        }
+    }
+    let src_expected = state_f32(&src_f16);
+    src_f16.to_dtype(DType::F16).unwrap();
+    let f16_path = dir.join("src_f16.folo");
+    src_f16.save(&f16_path).unwrap();
+    let f16_file = ModelFile::open(&f16_path).unwrap();
+    assert_eq!(f16_file.metadata().dtype, folo_nn::io::FloatDType::F16);
+
+    let mut dst_f32 = v2_model(v2_full_cfg(dst_classes.len(), HeadMode::O2m), Some(72));
+    dst_f32.set_classes(dst_classes).unwrap();
+    assert_eq!(dst_f32.dtype(), DType::F32);
+    let fresh_f32 = state_f32(&dst_f32);
+    let (_, cr_f16) = dst_f32.transfer_from_with_options(&f16_file, false, true).unwrap();
+    assert_eq!(
+        cr_f16,
+        Some(ClassTransferReport { matched_classes: 3, target_classes: 4, tensors_sliced: 8 })
+    );
+    let got_f32 = state_f32(&dst_f32);
+    for (name, val) in &got_f32 {
+        if is_class_output(name) {
+            assert_rows_transferred(name, val, &fresh_f32[name], &src_expected[name], &pairs);
+        }
+    }
+
+    // 2. dst_nc == src_nc with ZERO matched classes exercises restore_class_outputs and preserves
+    //    fresh init on every class-output row while still transferring backbone/neck weights.
+    let mut src_zero = v2_model(v2_full_cfg(4, HeadMode::O2m), Some(81));
+    src_zero.set_classes(s(&["alpha", "beta", "gamma", "delta"])).unwrap();
+    stamp_class_outputs(&src_zero, 19.0);
+    let src_zero_snap = state_f32(&src_zero);
+    let zero_path = dir.join("src_zero.folo");
+    src_zero.save(&zero_path).unwrap();
+    let zero_file = ModelFile::open(&zero_path).unwrap();
+
+    let mut dst_zero = v2_model(v2_full_cfg(4, HeadMode::O2m), Some(82));
+    dst_zero.set_classes(s(&["one", "two", "three", "four"])).unwrap();
+    let fresh_zero = state_f32(&dst_zero);
+    let (_, cr_zero) = dst_zero.transfer_from_with_options(&zero_file, false, true).unwrap();
+    assert_eq!(
+        cr_zero,
+        Some(ClassTransferReport { matched_classes: 0, target_classes: 4, tensors_sliced: 0 })
+    );
+    let got_zero = state_f32(&dst_zero);
+    assert_eq!(got_zero["backbone.stem.conv.conv.weight"], src_zero_snap["backbone.stem.conv.conv.weight"]);
+    for (name, val) in &got_zero {
+        if is_class_output(name) {
+            assert_eq!(val, &fresh_zero[name], "{name}: zero-match same-nc must preserve fresh init");
+        }
     }
 }

@@ -55,8 +55,8 @@ pub fn normalize_class_name(name: &str) -> String {
 /// mapped; lossy category merges are never performed.
 pub fn canonical_class_name(normalized: &str) -> &str {
     match normalized {
-        "dinning table" => "dining table",
-        "moniter/tv" | "monitor/tv" | "television" => "tv",
+        "dinning table" | "diningtable" => "dining table",
+        "moniter/tv" | "monitor/tv" | "television" | "tvmonitor" => "tv",
         "hair dryer" => "hair drier",
         "sofa" => "couch",
         "pottedplant" => "potted plant",
@@ -64,12 +64,14 @@ pub fn canonical_class_name(normalized: &str) -> &str {
         "motorbike" => "motorcycle",
         "cellphone" | "mobile phone" => "cell phone",
         "wineglass" => "wine glass",
-        "hand bag" => "handbag",
+        "hand bag" | "handbag/satchel" => "handbag",
         "back pack" => "backpack",
         "hotdog" => "hot dog",
         "doughnut" => "donut",
         "fridge" => "refrigerator",
-        "ski" => "skis",
+        "ski" | "skiboard" => "skis",
+        "bowl/basin" => "bowl",
+        "orange/tangerine" => "orange",
         other => other,
     }
 }
@@ -319,9 +321,11 @@ mod tests {
     fn canonical_synonyms_cover_objects365_and_voc_without_lossy_merges() {
         let cases = [
             ("Dinning Table", "dining table"),
+            ("diningtable", "dining table"),
             ("Moniter/TV", "tv"),
             ("Monitor/TV", "tv"),
             ("Television", "tv"),
+            ("tvmonitor", "tv"),
             ("Hair Dryer", "hair drier"),
             ("Sofa", "couch"),
             ("pottedplant", "potted plant"),
@@ -331,11 +335,15 @@ mod tests {
             ("Mobile_Phone", "cell phone"),
             ("Wineglass", "wine glass"),
             ("Hand Bag", "handbag"),
+            ("Handbag/Satchel", "handbag"),
             ("Back_Pack", "backpack"),
             ("Hotdog", "hot dog"),
             ("Doughnut", "donut"),
             ("Fridge", "refrigerator"),
             ("Ski", "skis"),
+            ("Skiboard", "skis"),
+            ("Bowl/Basin", "bowl"),
+            ("Orange/Tangerine", "orange"),
         ];
         for (a, b) in cases {
             assert_eq!(
