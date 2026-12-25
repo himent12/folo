@@ -761,7 +761,47 @@ fn aux_head_namespace_checkpoint_resume_and_weights_rejection() {
     step(&m2, &a2, &mut o2, &mut s2, &mut e2, &mut acc2, &mut r2, 2);
     assert_snapshots_eq(&snap(&m2, &a2, &o2, &e2), &want, "aux_head strict resume");
 
-    // Weights files strictly forbid aux_head.* tensors.
+    // Weights files strictly forbid aux_head.* tensors, and resume_with_extras reports non-checkpoint kind first.
+    let clean_weights = tmp("clean-weights.folo");
+    save_weights(&clean_weights, &meta(FileKind::Weights, 3), &m1).unwrap();
+    let wf = ModelFile::open(&clean_weights).unwrap();
+    let err_kind = wf
+        .resume_with_extras(&m2, None, Some(&a2), &mut o2, Some(&mut e2), Some(classes(3)), false)
+        .unwrap_err()
+        .to_string();
+    assert!(err_kind.contains("not a checkpoint"), "unexpected error: {err_kind}");
+
+    // Reverse mismatch: a checkpoint saved without aux_head.* rejects resuming with aux_head = Some(...).
+    let no_aux_ckpt = tmp("no-aux-ckpt.folo");
+    let (m_na, _, mut o_na, mut s_na, mut e_na, _, r_na) = {
+        let m = net(3, &mut Rng::seed(31));
+        let e = ModelEma::new(net(3, &mut Rng::seed(131)), &m).unwrap();
+        let sg = StandardGroups::from_module(&m);
+        let o = MuSgd::new(sg.into_groups(0.01, 0.9, 5e-4)).unwrap();
+        let s = LrSchedule::new(DecayKind::Linear, 2, 2, 0.01, 0.0, 0.1, 0.8).unwrap();
+        (m, (), o, s, e, (), RngState { seed: 31, streams: Default::default() })
+    };
+    let parts_na = CheckpointParts {
+        model: &m_na,
+        ema: Some(&e_na),
+        optimizer: &o_na,
+        schedule: &s_na,
+        rng: &r_na,
+        epoch: 1,
+        best: BestState::default(),
+        train_config: &train_json,
+    };
+    let (map_na, tensors_na) =
+        checkpoint_contents_with_extras(&meta(FileKind::Checkpoint, 3), &parts_na, None, None).unwrap();
+    safetensors::write_file(&no_aux_ckpt, Some(&map_na), &tensors_na).unwrap();
+    let f_na = ModelFile::open(&no_aux_ckpt).unwrap();
+    let err_missing = f_na
+        .resume_with_extras(&m2, None, Some(&a2), &mut o2, Some(&mut e2), Some(classes(3)), false)
+        .unwrap_err()
+        .to_string();
+    assert!(err_missing.contains("aux_head mismatch on resume") && err_missing.contains("missing"));
+    let _ = (&mut o_na, &mut s_na, &mut e_na);
+
     let bad_weights = tmp("bad-aux-weights.folo");
     assert!(save_weights(&bad_weights, &meta(FileKind::Weights, 3), &a1).is_err());
     let raw_meta = meta(FileKind::Weights, 3).to_map();

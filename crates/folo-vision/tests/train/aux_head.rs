@@ -132,13 +132,24 @@ fn aux_head_trains_resumes_bit_exact_and_has_zero_inference_overhead() {
     assert!(
         ModelFile::open(dir_zero_a.join("weights/last.folo")).unwrap().names(Namespace::AuxHead).is_empty()
     );
-    // And `aux_head_gain = 0.3` actually changes the learned backbone weights relative to `aux_head_gain = 0.0`.
+    // And `aux_head_gain = 0.3` actually changes the learned backbone weights relative to `aux_head_gain = 0.0`
+    // under the exact same 1-epoch schedule, seed, and data.
+    let dir_aux_1 = dir.join("aux-1ep");
+    Trainer::new(tiny_v2_cfg(1, 0.3), data.clone(), train_opts(Some(&dir_aux_1)).0).unwrap().run().unwrap();
     let det_zero = Detector::open(dir_zero_a.join("weights/last.folo")).unwrap();
-    let det_aux = Detector::open(&last).unwrap();
+    let det_aux_1 = Detector::open(dir_aux_1.join("weights/last.folo")).unwrap();
     assert_ne!(
         module_bits(&det_zero),
-        module_bits(&det_aux),
-        "aux_head_gain=0.3 must change learned weights"
+        module_bits(&det_aux_1),
+        "aux_head_gain=0.3 must change learned weights over an equal 1-epoch baseline"
+    );
+    let backbone_bits = |d: &Detector| -> Vec<(String, Vec<u32>)> {
+        module_bits(d).into_iter().filter(|(n, _)| n.starts_with("backbone.")).collect()
+    };
+    assert_ne!(
+        backbone_bits(&det_zero),
+        backbone_bits(&det_aux_1),
+        "aux_head_gain=0.3 must change learned backbone weights over an equal 1-epoch baseline"
     );
 
     // 5. Transfer learning (`--weights`) with `aux_head_gain = 0.3` attaches fresh AuxBackboneHead cleanly.

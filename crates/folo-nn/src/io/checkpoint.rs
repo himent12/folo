@@ -587,6 +587,9 @@ impl FoloFile {
         classes: Option<Vec<String>>,
         allow_adapter_change: bool,
     ) -> Result<Resumed> {
+        let _ = self
+            .checkpoint()
+            .ok_or_else(|| Error::Load("not a checkpoint (folo.kind is `weights`)".into()))?;
         let file_aux: BTreeSet<&str> = self.names(Namespace::AuxHead).into_iter().collect();
         let live_aux = aux_head.map(Module::named_tensors).unwrap_or_default();
         let live_aux_names: BTreeSet<&str> = live_aux.iter().map(|t| t.name.as_str()).collect();
