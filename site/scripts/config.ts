@@ -32,6 +32,7 @@ export const NAV: NavGroup[] = [
     ['docs/WORLD.md', 'World models'], ['docs/OMNI.md', 'FOLO-Omni: Unified Vision + World'],
     ['docs/NN.md', 'NN: layers and optimizers'], ['docs/DATA.md', 'Data'], ['docs/METRICS.md', 'Metrics'],
     ['docs/CORE.md', 'Core: tensors and autograd'], ['docs/GPU.md', 'GPU'], ['docs/WASM.md', 'In the browser'],
+    ['docs/FFI.md', 'Native C ABI'],
   ]),
   group('Project', [
     ['docs/README.md', 'All docs by task'], ['docs/ARCHITECTURE.md', 'Architecture'], ['docs/BENCHMARKS.md', 'Detector benchmarks'],

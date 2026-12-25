@@ -39,9 +39,9 @@ table in [The crates](#the-crates) lists them all).
      │   │                 │
      │   │                 └──► folo-cloud ──► folo-client ──► folo-api
      │   └──► folo-bench
-     │            │                folo-wasm        folo-desktop (apps/desktop/, on folo-ui)
-     ▼            ▼                    │                 │
- folo-vision ◄────┴────────────────────┴─────────────────┘    folo-world (sibling to folo-vision)
+     │            │       folo-wasm    folo-ffi    folo-desktop (apps/desktop/, on folo-ui)
+     ▼            ▼           │           │            │
+ folo-vision ◄────┴───────────┴───────────┴────────────┘    folo-world (sibling to folo-vision)
      ▲                                                             ▲
      └─────────────────────── folo-omni ───────────────────────────┘
      │                                                             │
@@ -50,10 +50,10 @@ table in [The crates](#the-crates) lists them all).
      └──► folo-gpu ──┴──► folo-core ◄──────────────────────────────┘
 
  Among the edges not drawn: folo-api is a direct dependency of folo-cli, folo-mcp, folo-server, folo-cloud,
- folo-bench, folo-vision, folo-world, folo-omni, folo-wasm and folo-desktop; folo-server also uses folo-world
- and folo-omni (for `/api/world` and `/api/rl`); folo-omni also uses folo-nn,
- folo-gpu, folo-data and folo-core; folo-wasm and folo-desktop also use folo-nn,
- folo-gpu, folo-data and folo-core. folo-test-support is a dev-dependency only.
+ folo-bench, folo-vision, folo-world, folo-omni, folo-wasm, folo-ffi and folo-desktop; folo-server also uses
+ folo-world and folo-omni (for `/api/world` and `/api/rl`); folo-omni also uses folo-nn, folo-gpu, folo-data and
+ folo-core; folo-wasm, folo-ffi and folo-desktop also use folo-nn, folo-gpu, folo-data and folo-core.
+ folo-test-support is a dev-dependency only.
 ```
 
 The running processes. `┄` lines are not cargo dependencies: they are HTTP, SSE, stdio or spawned processes.
@@ -74,7 +74,7 @@ The running processes. `┄` lines are not cargo dependencies: they are HTTP, SS
 
 | path | what it is | read more |
 |---|---|---|
-| `crates/` | the cargo workspace of the engine and services: the 16 crates below | [The crates](#the-crates) |
+| `crates/` | the cargo workspace of the engine and services: the 17 crates below | [The crates](#the-crates) |
 | `web/` | FOLO Studio: TypeScript + Vite on fw, FOLO's own UI framework (`web/framework/`) | [web/README.md](../web/README.md) |
 | `apps/desktop/` | FOLO Desktop, its own cargo workspace: the app and `ui/` (folo-ui, its UI framework) | [apps/desktop/README.md](../apps/desktop/README.md) |
 | `design/` | the design system both apps share: `tokens.json` (with the built-in colour themes under `themes`), fonts, the logo, `UNIFIED.md` (screen by screen), `THEMES.md` (themes and the custom theme format, with examples in `themes/` and the shared cases in `theme-cases.json`), `contrast.mjs` (the colour checks) | [design/README.md](../design/README.md) |
@@ -101,6 +101,7 @@ The running processes. `┄` lines are not cargo dependencies: they are HTTP, SS
 | folo-omni | unified Vision + World models (`folo-omni-n/s/m`), bidirectional perception–dynamics bridges, single/batched rollout, tiled high-res, adaptive motion-crop & temporal detection engines (`engine/`), Object-Aware & Policy-Guided GPU MPC planner (`planner/`), native DreamerV3 / TD-MPC2 imagination Actor-Critic RL (`rl/`), `.folo` (`omni` / `omni-rl`) IO | api, core, data, gpu, nn, vision, world | `FoloOmniModel`, `LatentOmniModel`, `OmniModelConfig`, `OmniPerceptionContext`, `FuturePyramid`, `OmniRolloutEngine`, `TemporalDetectEngine`, `TemporalConfidenceFilter`, `BatchedOmniRolloutEngine`, `detect_image_tiled`, `AdaptiveCropProposer`, `AdaptiveCropRunner`, `OmniPlanner`, `ObjectAwareBranchScorer`, `OmniActorCritic`, `OmniRlTrainer`, `OmniWeightsMeta` | [OMNI.md](OMNI.md), [README](../crates/folo-omni/README.md) |
 | folo-bench | stress conditions, plans and scores of vision benchmarks, plus the 4-axis world-model and 6-axis unified Vision-World (`omni`) benchmark suites | api, core, data, vision | `Condition`, `plan`, `score`, `ENGINE_VERSION`, `world`, `WORLD_BENCH_ENGINE_VERSION`, `omni`, `OMNI_BENCH_ENGINE_VERSION` | [BENCH.md](BENCH.md), [README](../crates/folo-bench/README.md) |
 | folo-wasm | detectors, tracker, world models, and unified FOLO-Omni models in the browser (wasm-bindgen) | api, core, data, gpu, nn, omni, vision, world | `FoloDetector`, `FoloTracker`, `FoloWorld`, `FoloOmni` (JS), `detector::Detector`, `world::WorldRuntime`, `omni::OmniRuntime` | [WASM.md](WASM.md), [README](../crates/folo-wasm/README.md) |
+| folo-ffi | versioned, panic-safe C ABI shared library (`cdylib` + `rlib`, `include/folo.h`) for C/C++ and native bindings | api, core, data, gpu, nn, vision | `folo_abi_version`, `folo_devices_json`, `folo_detector_load`, `folo_detector_predict_*`, `folo_detector_profile_*`, `folo_tracker_*`, `folo_export` | [FFI.md](FFI.md), [README](../crates/folo-ffi/README.md) |
 | folo-api | the serde types of API.md and the error codes, shared by every service and Desktop | none | `TrainConfig`, `Run`, `RunEvent`, `codes::CODES` | [API.md](API.md), [README](../crates/folo-api/README.md) |
 | folo-server | the HTTP + SSE server, the `Store` trait and the services behind it | api, bench, client, cloud, core, data, gpu, nn, omni, vision, world | `Server`, `Store`, `RealStore`, `MockStore` | [SERVER.md](SERVER.md), [README](../crates/folo-server/README.md) |
 | folo-client | blocking HTTP client of API.md; transfers in parts | api | `Client`, `transfer` | [SERVER.md](SERVER.md), [README](../crates/folo-client/README.md) |
@@ -252,6 +253,7 @@ Paths are under `crates/` unless they start with `web/`, `apps/` or `site/`. Eac
 | add a Desktop screen | `Route` (with `parse` and `section`) in `apps/desktop/src/app/navigation.rs`, `FoloApp::page` in `app/render.rs`, the exhaustive `breadcrumbs` match in `app/chrome.rs`, a module in `apps/desktop/src/screens/` | a `--scenario` state in `apps/desktop/src/scenario.rs` and its screenshot (`apps/desktop/tools/shoot.ps1`) | [apps/desktop/README.md](../apps/desktop/README.md), `design/UNIFIED.md` |
 | add a theme | an entry in `themes` of `design/tokens.json` (id, name, mode, description, the colours it overrides); `node design/contrast.mjs` until every check passes; `npm run tokens` in `web/` (Studio's `tokens.css` / `tokens.ts`, and the data line of `web/index.html`'s first-paint script); Desktop picks it up through `apps/desktop/build.rs` at the next build | `design/contrast.mjs` checks it; the built-in id lists in `design/contrast.test.mjs`, `web/src/lib/libDom.test.ts`, `web/src/routes/settings/settings.test.tsx`, `web/src/routes/settings/unit.test.ts` and `apps/desktop/src/theme/mod.rs`; `npm run check` fails while the first-paint data is stale and `web/src/lib/design/design.test.ts` holds it to `tokens.ts`; the rest of Studio's (`web/src/lib/design/design.test.ts`, `web/scripts/scripts.test.mjs`) and Desktop's (`apps/desktop/src/theme/`, `app/theme_tests.rs`) theme tests run unchanged | `design/THEMES.md` (the table of built-in themes) |
 | add a docs page | `docs/<NAME>.md`, its entry in `NAV` (`site/scripts/config.ts`), the docs table of `README.md`, `docs/README.md`, `llms.txt` | `npm run check` in `site/` (links, anchors, images) | [site/README.md](../site/README.md) |
+| change the C ABI (`folo-ffi`) | `folo-ffi/include/folo.h` and `folo-ffi/src/` (`lib.rs`, `types.rs`, `error.rs`, `options.rs`, `detector.rs`, `tracker.rs`, `device.rs`, `export.rs`) | `folo-ffi/tests/ffi/` (`soundness.rs`, `predict.rs`, `tracker_export.rs`, `real_models.rs`) | [FFI.md](FFI.md), [folo-ffi README](../crates/folo-ffi/README.md) |
 
 ## The engine crates
 
@@ -439,6 +441,13 @@ RGBA→planar-`f32` letterboxing in `src/simd/` and candidate-first decode). `Fo
 optional shadow environment frames for Real vs Model split-screen), and `FoloOmni` adds browser temporal detection,
 rollouts, anticipation, and MPC planning, so Studio and web pages can run detection, world models, and Omni in the
 browser. `scripts/build-wasm.sh` builds it into `web/public/folo-wasm/`.
+
+### folo-ffi
+Versioned, panic-safe native C99/C++ ABI shared library ([FFI.md](FFI.md): `include/folo.h`, ownership rules, JSON
+schemas and C example). `crates/folo-ffi` compiles as `cdylib` + `rlib` with zero CPython or external ML framework
+linker dependencies, wrapping `folo_vision::Predictor`, `folo_vision::preset` profiling, `folo_vision::ByteTracker`,
+`folo_gpu` device discovery/registration, and `.folo`/ONNX export behind `catch_unwind` FFI guards, thread-local
+errors, and thread-safe opaque handle registries (`FoloDetector`, `FoloTracker`).
 
 ## The service crates
 How they fit together, with the server's internals: [SERVER.md](SERVER.md).

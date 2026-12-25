@@ -417,6 +417,7 @@ You can also [run the docs site locally](site/README.md).
 | [OMNI](docs/OMNI.md) | Unified Vision + World models (`folo-omni`), bidirectional bridges, Object-Aware MPC, benchmarks |
 | [DATA](docs/DATA.md) | Dataset formats, augmentation, curation, and the data loader |
 | [WASM](docs/WASM.md) | FOLO in the browser: build, JS API, WebGPU & SIMD128 performance |
+| [FFI](docs/FFI.md) | Native C99/C++ ABI shared library (`folo-ffi`): inference, profiling, ByteTrack, export |
 | [CORE](docs/CORE.md) | `folo-core` in depth: tensors, CPU/SIMD/INT8 kernels, autograd |
 | [GPU](docs/GPU.md) | The `wgpu` backend, buffer pool, and WGSL kernels |
 | [NN](docs/NN.md) | Layers, optimizers, LR schedules, EMA, and `.folo` IO |

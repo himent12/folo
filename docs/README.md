@@ -64,6 +64,7 @@ Read [ARCHITECTURE](ARCHITECTURE.md) first: it is the map the others hang from.
 | [FORMAT](FORMAT.md) | What is in a `.folo` weights or checkpoint file? |
 | [SERVER](SERVER.md) | How is folo-server built: the router, the Store and the services behind the API? |
 | [WASM](WASM.md) | How does folo-wasm run the detector in the browser: the build, the JS API, performance? |
+| [FFI](FFI.md) | How do I call FOLO from C, C++, or foreign language bindings over the native `folo-ffi` shared library? |
 
 ## Measure and compare
 
