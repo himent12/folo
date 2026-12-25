@@ -79,9 +79,11 @@ CLI's exit code; a test keeps the sources in line with it). Messages that wrap a
   (`features` as in `/api/system`, without its hardware probe, so a client asks here; absent from older servers)
 - `GET /api/system` → `{ "cpu": { "name", "threads", "util" }, "memory": { "used_bytes", "total_bytes" },
   "gpus": [{ "ordinal", "name", "backend": "vulkan|dx12|metal", "memory_bytes", "util" | null }],
+  "cpu_simd": { "avx2", "avx_vnni", "avx512_vnni", "neon", "int8_fast", "int8_kernel" },
   "data_dir"?: "/home/me/.folo", "features": ["export_onnx_switches", "queue_control", "weights_onnx"],
   "capabilities"?: Capabilities, "gpu_pool"?: { "device", "live_bytes", "cached_bytes", "peak_live_bytes" } }`
-  (`util` in `0..1`; CPU utilisation is measured since the previous reading, over at least sysinfo's minimum interval
+  (`util` in `0..1`; `cpu_simd` reports detected CPU SIMD ISAs and the active `folo_core::cpu::q8` int8 micro-kernel
+  tier; CPU utilisation is measured since the previous reading, over at least sysinfo's minimum interval
   (200 ms on Windows, Linux and macOS; 100 ms on FreeBSD): a call sooner than that interval after the last reading
   returns that reading's CPU numbers again, the first reading after the server started is measured over that interval,
   and memory is read fresh on every call. `data_dir` is the real server's
@@ -103,8 +105,8 @@ CLI's exit code; a test keeps the sources in line with it). Messages that wrap a
   `POST /api/label/jobs/{id}/dataset` and `POST /api/label/jobs/{id}/dataset/preview`), `uploads` (`/api/uploads`),
   `run_cursors` (`after_step` / `after_epoch` on `/metrics`, `after` and `total` on `/logs`, `Range` on `/weights`),
   `run_checkpoint` (`checkpoint` on `POST /api/runs`; these three are what a cloud worker needs, docs/CLOUD.md),
-  `cloud` (`/api/cloud`, `TrainConfig.compute`, `Run.cloud` and `cloud` events), `colab_swarm` (paid Colab detector groups via `compute.swarm_size`), `vision_bench` (the `/api/bench` endpoints, Vision benchmarks below), `bench_upload_safe` (client-chosen `?entry_id=` on `POST /api/bench/benchmarks/{id}/entries` and atomic conditional `?only_if_open=true[&delete=true]` on `POST .../stop`), `bench_generated_source` (`source: { "kind": "generated", ... }` on `POST /api/bench/benchmarks`), `train_auto_batch` (`batch: "auto"`, `auto_batch`, and `auto_batch_target` on `POST /api/runs`), `predict_options` (optional `tile` / `tta` fields on `POST /api/predict`), `val_diagnostics` (optional `diagnostics` / `worst` / `diag_*` fields on `POST /api/val`), `export_dynamic_axes` (optional independent `dynamic_batch` / `dynamic_hw` fields on `POST /api/models/{id}/export`), `folo2_arch` (`folo2-n..folo2-x` architectures on `POST /api/runs` and `POST /api/runs/estimate`), `threshold_calibration` (calibrated `thresholds` on `POST /api/val` and optional `per_class_conf` / `conf_inclusive` fields on `POST /api/predict`), `train_schedule_overrides` (optional `cos_lr`, `patience`, `lrf`, and `warmup_epochs` fields on `POST /api/runs`), `inference_presets` (optional `preset`, `rect`, `refine_edges`, `fusion`, `fusion_iou`, `score`, `nms_kind`, `iou_alpha`, `max_det` on `POST /api/val`, and returned `effective` settings on `POST /api/predict` and `POST /api/val`), `inference_profile` (`POST /api/models/{id}/profile`), `world_models` (the `/api/world` endpoints, World models below), `world_rl` (Omni RL Lab), `world_wasm` (Studio includes the in-browser world model runtime), and `rl` (`FEATURE_RL`, the `/api/rl` endpoints, Reinforcement learning & agent-generated environments below). `folo mcp --server` refuses the
-  export switches without `export_onnx_switches` (and split dynamic axes without `export_dynamic_axes`, validation diagnostics without `val_diagnostics`, `tile`/`tta` without `predict_options`, calibrated thresholds without `threshold_calibration`, inference presets/post-processing overrides without `inference_presets`, model preset profiling without `inference_profile`, auto-batch training without `train_auto_batch`, `folo2-*` architectures without `folo2_arch`, and generated benchmarks without `bench_generated_source`).) In real mode `gpus` comes from folo-gpu
+  `cloud` (`/api/cloud`, `TrainConfig.compute`, `Run.cloud` and `cloud` events), `colab_swarm` (paid Colab detector groups via `compute.swarm_size`), `cloud_spot_resume` (per-run `max_preempt_retries` on `POST /api/runs` and `cloud_preemption` status on `GET /api/runs/{id}`), `vision_bench` (the `/api/bench` endpoints, Vision benchmarks below), `bench_upload_safe` (client-chosen `?entry_id=` on `POST /api/bench/benchmarks/{id}/entries` and atomic conditional `?only_if_open=true[&delete=true]` on `POST .../stop`), `bench_generated_source` (`source: { "kind": "generated", ... }` on `POST /api/bench/benchmarks`), `train_auto_batch` (`batch: "auto"`, `auto_batch`, and `auto_batch_target` on `POST /api/runs`), `predict_options` (optional `tile` / `tta` fields on `POST /api/predict`), `val_diagnostics` (optional `diagnostics` / `worst` / `diag_*` fields on `POST /api/val`), `export_dynamic_axes` (optional independent `dynamic_batch` / `dynamic_hw` fields on `POST /api/models/{id}/export`), `folo2_arch` (`folo2-n..folo2-x` architectures on `POST /api/runs` and `POST /api/runs/estimate`), `threshold_calibration` (calibrated `thresholds` on `POST /api/val` and optional `per_class_conf` / `conf_inclusive` fields on `POST /api/predict`), `train_schedule_overrides` (optional `cos_lr`, `patience`, `lrf`, and `warmup_epochs` fields on `POST /api/runs`), `inference_presets` (optional `preset`, `rect`, `refine_edges`, `fusion`, `fusion_iou`, `score`, `nms_kind`, `iou_alpha`, `max_det` on `POST /api/val`, and returned `effective` settings on `POST /api/predict` and `POST /api/val`), `inference_profile` (`POST /api/models/{id}/profile`), `world_models` (the `/api/world` endpoints, World models below), `world_rl` (Omni RL Lab), `world_wasm` (Studio includes the in-browser world model runtime), and `rl` (`FEATURE_RL`, the `/api/rl` endpoints, Reinforcement learning & agent-generated environments below). `folo mcp --server` refuses the
+  export switches without `export_onnx_switches` (and split dynamic axes without `export_dynamic_axes`, validation diagnostics without `val_diagnostics`, `tile`/`tta` without `predict_options`, calibrated thresholds without `threshold_calibration`, inference presets/post-processing overrides without `inference_presets`, model preset profiling without `inference_profile`, auto-batch training without `train_auto_batch`, `folo2-*` architectures without `folo2_arch`, `max_preempt_retries` without `cloud_spot_resume`, and generated benchmarks without `bench_generated_source`).) In real mode `gpus` comes from folo-gpu
   (wgpu): every physical adapter once, through its preferred backend (software adapters are left out), best first,
   so ordinal 0 is the adapter `gpu:0` and `device: auto` use. `memory_bytes` is the adapter's largest device-local
   memory heap on Vulkan (an RTX 4080 SUPER reports 15.7 GiB), and `0` through DX12 or Metal, where wgpu cannot say; wgpu
@@ -457,15 +459,20 @@ CLI's exit code; a test keeps the sources in line with it). Messages that wrap a
     cache weights by ETag.
 
 ```jsonc
-// Model
-{ "id": "m_31aa", "name": "shapes-n-best", "arch": "folo-n|folo-s|folo-m|folo-l|folo-x", "imgsz": 640,
-  "classes": ["circle","square","triangle"], "params": 2630000, "flops_g": 6.6, "bytes": 5400000,
+// Model (`GET /api/models/{id}` also sets the `X-Folo-Arch` response header to `arch_name`)
+{ "id": "m_31aa", "name": "shapes-n-best", "arch": "folo-n|folo-s|folo-m|folo-l|folo-x",
+  "arch_name": "folo-n|...|folo2-n|...",                    // exact architecture family + scale (e.g. "folo2-s")
+  "imgsz": 640, "classes": ["circle","square","triangle"], "params": 2630000, "flops_g": 6.6, "bytes": 5400000,
   "created": "...", "run_id": "run_7d1e" | null,
-  "metrics": { "map50": 0.91, "map50_95": 0.74, "precision": 0.9, "recall": 0.86 } | null,
+  "metrics": { "map50": 0.91, "map50_95": 0.74, "precision": 0.9, "recall": 0.86,
+               "best_f1_conf": 0.312 | null } | null,       // additive: missing best_f1_conf = null
   "head": "o2m|o2o",                                        // additive: missing (older servers) = "o2m"
   "trained_with": { "amp": false, "imgsz": 640, "epochs": 100 } | null,  // additive: missing = null
   "precision"?: "f32|f16",                                  // additive: missing (older servers) = unknown
-  "fused"?: false }                                         // additive: missing (older servers) = unknown
+  "fused"?: false,                                          // additive: missing (older servers) = unknown
+  "source"?: "run|file|published",                          // additive: omitted by older servers
+  "about"?: "COCO-pretrained Nano detector",                // published weights summary; omitted otherwise
+  "path"?: "/home/me/.folo/runs/run_7d1e/weights/best.folo" } // file path on server (`/` separators); omitted in mock
 ```
 
 ## Training runs
@@ -509,7 +516,10 @@ CLI's exit code; a test keeps the sources in line with it). Messages that wrap a
   **Cloud runs** (feature `cloud`, docs/CLOUD.md): with `"compute": { "connection_id", "offer_id", "max_hours"? ,
   "disk_gb"?, "swarm_size"? }` the run trains on that cloud connection instead of this machine. It is checked like any run plus:
   `connection_not_found`, `offer_not_found`, `400 invalid_config` (`max_hours` outside `0.25..=720`, `disk_gb`
-  outside `10..=4096`), `422 cloud_auth_failed` / `502 cloud_unavailable` (the offer could not be read). `device`
+  outside `10..=4096`), `422 cloud_auth_failed` / `502 cloud_unavailable` (the offer could not be read). Top-level
+  `"max_preempt_retries"` (feature `cloud_spot_resume`, integer in `0..=20`, default `3` on cloud runs; `0` disables
+  automatic spot-preemption recovery; rejected on local runs with `400 invalid_config`; also mutable on cloud resume)
+  controls how many replacement workers FOLO may launch after mid-training preemption. `device`
   must be `auto` (the worker picks its GPU) or `hybrid` for the two-GPU configuration below. Each GPU checks `amp`. The run does not enter the training queue (`queue_position` stays `null`); `Run.cloud` and
   the `cloud` event say where it is. Resuming one (`resume_run_id`) launches a new instance and continues from the
   checkpoint copied to this machine, with a new `Run.cloud` (its `cost_usd` is the new instance's); `compute` may
@@ -529,7 +539,7 @@ CLI's exit code; a test keeps the sources in line with it). Messages that wrap a
   invalid targets with `400 invalid_config`. Provider refusals after creation surface on the run. A continuation
   keeps the saved width, so `compute: null` is only possible at width 1. Estimates use a single GPU as a reference.
   See [Colab GPU swarms](CLOUD.md#train-one-detector-on-a-colab-gpu-swarm).
-- `GET /api/runs/{id}` → `Run`
+- `GET /api/runs/{id}` → `Run` (with optional flattened `cloud_preemption`: `{ "retries", "max_retries", "recovering", "preempted_instances" }` for cloud runs when feature `cloud_spot_resume` is active)
 - `POST /api/runs/{id}/stop` → `Run` (status `stopping` → `stopped`; the last finished epoch's checkpoint is kept,
   none before the first epoch ends). `409 run_not_active` when the run already finished. A queued run stops at once
   (one that never started is better deleted: `DELETE /api/runs/{id}` below); a running one after its current batch (the epoch in
@@ -620,7 +630,7 @@ CLI's exit code; a test keeps the sources in line with it). Messages that wrap a
 ```jsonc
 // TrainConfig (only dataset_id is required; the rest shows the defaults)
 { "name": "", "dataset_id": "ds_8f2c", "arch": "folo-n", "epochs": 100, "batch": 16, "imgsz": 640,
-  "device": "auto",            // auto | cpu | gpu:<n>
+  "device": "auto",            // auto | cpu | gpu:<n> | hybrid (hybrid: local GPU 0 leader + 1 Colab GPU with swarm_size: 2)
   "optimizer": "auto",         // auto | sgd | adamw | musgd (rule 6: MuSGD at 0.012 on folo2-* from scratch, 0.01 otherwise; docs/MODEL.md §8.2 & §11.5)
   "lr0": 0.01, "weights": null, // or a model id to fine-tune from (a published name such as "folo-n" too);
                                // the run then trains the weights' architecture, whatever `arch` says
@@ -639,8 +649,9 @@ CLI's exit code; a test keeps the sources in line with it). Messages that wrap a
                                // and val pick the head from the model, no request field needed). Additive: missing
                                // means o2m
   "compute": null }            // or { "connection_id": "cc_1f2e", "offer_id": "NVIDIA GeForce RTX 4090@secure",
-                               // "max_hours": 12, "disk_gb": null }: train on a cloud connection (Cloud runs,
-                               // above). Left out of the object when null; missing means this machine
+                               // "max_hours": 12, "disk_gb": null, "swarm_size": 1 }: train on a cloud connection
+                               // (Cloud runs, above; swarm_size omitted when 1). Left out of the object when null;
+                               // missing means this machine
 // An empty name becomes "<dataset name>-<arch suffix>", e.g. "shapes-1k-n", the dataset name cut so the whole fits in
 // 64 characters. Limits: name at most 64 characters (as a dataset's; longer is `400 invalid_config` for a new run;
 // resuming a run named longer by an older version keeps its name), epochs 1..=10000,
@@ -681,7 +692,9 @@ CLI's exit code; a test keeps the sources in line with it). Messages that wrap a
   "error": null | "...",
   "queue_position": null | 2,   // 1-based place in the training queue while the run waits there (1 starts next)
   "resolved": null | ResolvedTrain,   // what the trainer resolved `config` to (below); null until it is built
-  "cloud"?: RunCloud }          // only for cloud runs (config.compute): where it executes and how far it is
+  "cloud"?: RunCloud,           // only for cloud runs (config.compute): where it executes and how far it is
+  "cloud_preemption"?: { "retries": 1, "max_retries": 3, "recovering": false,
+                         "preempted_instances": ["ci_7e1b"] } } // flattened on GET /api/runs/{id} for cloud runs
 // RunCloud (docs/CLOUD.md has the lifecycle). `device` of a cloud run is the worker's GPU once it trains.
 { "connection_id": "cc_1f2e", "provider": "runpod", "offer": CloudOffer,   // the offer as it was at the start
   "instance_id": "ci_8a2f" | null,  // GET /api/cloud/instances; null before the launch and for `remote`
@@ -745,7 +758,9 @@ CLI's exit code; a test keeps the sources in line with it). Messages that wrap a
   `accurate`), `conf` (0.25), `iou` (from `preset`, or 0.7), `max_det` (300), `rect` (true by default for predict),
   `fusion` (`none` | `vote` | `dfl` | `sebf` | `w2`), `fusion_iou` (0.75), `score` (`none` | `consensus` | `elc` |
   `dfl-consensus` | `dfl-repulse` | `dfl-cgr` | `dfl-cgr-diou` | `dfl-loop` | `dfl-rank`), `nms_kind` (`standard` |
-  `diou` | `soft_linear` | `soft_gaussian` | `matrix_linear` | `matrix_gaussian`), `iou_alpha` (0.5, for `folo2`
+  `diou` | `soft_linear` | `soft_gaussian` | `matrix_linear` | `matrix_gaussian`, or the tagged object form
+  `{"kind": "soft_gaussian", "sigma": 0.4}` / `{"kind": "matrix_gaussian", "sigma": 0.5}` to customize Gaussian
+  `sigma > 0`), `iou_alpha` (0.5, for `folo2`
   `iou_head` models), `refine_edges` (`true` / `false`), `tile` / `tta` (JSON strings), `per_class_conf` (JSON object
   mapping class id to threshold in `0..=1`), and `conf_inclusive` (`true` / `false`) (instead of `image`, the form may
   name `dataset_id` + `image_id`); or JSON `{ "model_id", "dataset_id", "image_id", "preset"?, "conf"?, "iou"?,
@@ -2001,6 +2016,10 @@ mostly shown) for the others.
   has there and its cursors) and `cloud.lock`, which the process that follows the run holds locked (the file
   stays). `cloud/.lock` is held across every change of `connections.json` and of a ledger record, so a server and
   `folo cloud` on one data dir never lose each other's changes.
+- `world/`: world-model state: `world/datasets.json` (world dataset registry), `world/datasets/` (synthetic and
+  uploaded episode datasets), `world/runs/<id>/` (world training runs, metrics, filmstrip samples, and checkpoints), and
+  `world/models/` (registered/exported `.folo` world models and spatial VAEs, plus cached `.eval/` reports and `.vae/` /
+  `vae_links.json` snapshots for latent-space models).
 - `rl/`: reinforcement learning state: `base_models.json` (manually registered base models), `envs/<id>.json`
   (persisted custom and agent-generated procedural environments), `runs/<id>/` (`run.json`, `metrics.json`, optional
   `omni_adapted.folo`, and `policy.folo`; runs left active by a prior process recover as `failed` on restart), and

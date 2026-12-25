@@ -22,13 +22,13 @@ left out).
 | [folo-vision](folo-vision/README.md) | The detector (folo-n/s/m/l/x), loss, assigner, NMS, mAP, trainer, predictor, ONNX export | core, nn, gpu, data, api |
 | [folo-world](folo-world/README.md) | Flow-matching world models (`folo-world-n/s/m`), ODE sampler, rollout engine, trainer, evaluator | core, nn, gpu, data, api |
 | [folo-omni](folo-omni/README.md) | Unified Vision + World models (`folo-omni-n/s/m`), rollout & temporal detection engines, Object-Aware GPU MPC planner, `.folo` (`omni`) IO | core, nn, gpu, data, vision, world, api |
-| [folo-bench](folo-bench/README.md) | Vision benchmarks (docs/BENCH.md): stress conditions, plans, the scores of an entry | core, data, vision, api |
+| [folo-bench](folo-bench/README.md) | Vision, world-model, and unified Vision-World benchmarks (docs/BENCH.md): stress conditions, plans, entry scores, world & omni suites | core, data, vision, api |
 | [folo-wasm](folo-wasm/README.md) | Detectors, ByteTrack, world models, and unified FOLO-Omni models in the browser (wasm-bindgen; WebGPU or the wasm CPU), docs/WASM.md | core, nn, gpu, data, vision, world, omni, api |
 | [folo-client](folo-client/README.md) | A blocking HTTP client of docs/API.md, for `folo mcp --server` and cloud workers | api |
-| [folo-cloud](folo-cloud/README.md) | Cloud compute providers behind one trait: RunPod and remote FOLO servers (docs/CLOUD.md) | client, api |
+| [folo-cloud](folo-cloud/README.md) | Cloud compute providers behind one trait: RunPod, Google Colab, GCP and remote FOLO servers (docs/CLOUD.md) | client, api |
 | [folo-server](folo-server/README.md) | `folo serve`: the axum HTTP + SSE API behind Studio and Desktop; serves the built Studio | core, nn, gpu, data, vision, world, omni, bench, cloud, client, api |
 | [folo-mcp](folo-mcp/README.md) | `folo mcp`: the MCP server (stdio) over folo-server's Store, in process or proxying `folo serve` | server, data, nn, world, omni, client, api |
-| [folo-cli](folo-cli/README.md) | The `folo` binary: every command, `--json` output, exit codes | server, mcp, vision, nn, gpu, data, client, api |
+| [folo-cli](folo-cli/README.md) | The `folo` binary: every command, `--json` output, exit codes | server, mcp, bench, vision, world, omni, nn, gpu, data, core, client, api |
 | [folo-test-support](folo-test-support/README.md) | Test helpers: `TestDir`, `TestFile`, `ChildGuard`, `FOLO_TEST_TMP` | none (a dev-dependency only) |
 
 FOLO Desktop (`apps/desktop/`) uses folo-api, folo-bench and the engine crates (folo-core, folo-data, folo-gpu,

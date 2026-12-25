@@ -21,7 +21,7 @@ it.
 | `src/runs/` | The real store's training runs: `mod.rs`, `queue.rs` (FIFO queue, worker thread), `train.rs` (one run on the trainer), `entry.rs` (a run's record and event sink), `history.rs` (typed incremental `metrics.jsonl` cache and line-by-line `/logs` disk reader), `registry.rs`, `resume.rs`, `tests.rs` |
 | `src/swarm/` | Private Colab worker protocol. `mod.rs` owns single-job assignments and HTTP routes, `mailbox.rs` holds a pending block on a follower, `reduce.rs` averages and broadcasts on the leader. |
 | `src/cloud/executor/swarm.rs` | Provisions a paid Colab group, assigns ranks and releases all its instances. `tests/cloud/swarm.rs` exercises the lifecycle over loopback. |
-| `src/cloud/` | The cloud control plane (docs/CLOUD.md): `Cloud` in `mod.rs`, `connections.rs`, `ledger.rs`, `reaper.rs`, `worker.rs`, `state.rs`, `files.rs`, `world.rs` (cloud GPU world training), and `executor/` (a cloud run's thread: `launch.rs`, `sync.rs`, `train.rs`, `mirror.rs`) |
+| `src/cloud/` | The cloud control plane (docs/CLOUD.md): `Cloud` in `mod.rs`, `connections.rs`, `ledger.rs`, `reaper.rs`, `worker.rs`, `state.rs`, `files.rs`, `world.rs` (cloud GPU world training), and `executor/` (a cloud run's thread: `mod.rs`, `launch.rs`, `sync.rs`, `train.rs`, `mirror.rs`, `swarm.rs`) |
 | `src/label/` | Agent labeling: `Labeler` in `mod.rs`, the `Agent` trait (`agent.rs`), `ask.rs` (one batch's calls: two at most, usage kept whatever the outcome), `faults.rs` (passing faults and limits in a CLI's failure), `claude.rs`, `codex/` (`mod.rs`, `catalog.rs`, `parse.rs`, `tests.rs`), `antigravity/` (`mod.rs`, `protocol.rs`, `process.rs`, `acp/`, `tests/`), `labeling.rs` (starting and stopping a run), `run.rs`, `prompt.rs`, `job.rs`, `images.rs`, `splits/` (`mod.rs`, `luma.rs`, `tests.rs`: leakage-safe 3-way temporal/clip splits, guard gaps, `dHash` + `64x36` local luminance video deduplication and split previews), `export.rs`, `dataset.rs`, `tree.rs`, `validate.rs` |
 | `src/bench/` | Vision benchmarks: `Benches` in `mod.rs`, `state.rs`, `benchmarks.rs`, `entries.rs`, `model.rs`, `agent.rs`, `external.rs`, `results.rs`, `images.rs` (single-flight rendered-variant and decoded-base-image LRU caches), `source.rs`, `design.rs`, `loops.rs` |
 | `src/world/` | World models (`/api/world/*`): `WorldStore` trait and `Worlds` in `mod.rs`, `envs.rs`, `rl/` (bounded in-memory Omni policy training, paired simulator evaluation and replay), `datasets.rs`, `runs/` (`mod.rs`, `queue.rs`, `exec.rs`: FIFO `WorldTrainer` queue + SSE), `models.rs` (eval, F16/F32 export, weights streaming, delete), `sessions.rs` (bounded interactive `RolloutEngine` pool + non-mutating counterfactual branching) |
@@ -49,7 +49,7 @@ Every folder's `mod.rs` starts with a doc comment that lists its files.
 3. `Store` (`src/store.rs`): what handlers can ask. `folo serve` picks `MockStore::new()` with `--mock`, else
    `RealStore::open(data_dir)` (crates/folo-cli/src/serve.rs).
 4. `RealStore::open_with_cloud` (`src/real/mod.rs`): opens the data dir and builds the services the real store uses
-   (`Runs`, `Models`, `Uploads`, `Cloud`, `Labeler`, `Benches`). Its module doc lists every file under the data dir
+   (`Runs`, `Models`, `Uploads`, `Cloud`, `Labeler`, `Benches`, `Worlds`, `RlService`). Its module doc lists every file under the data dir
    (`$FOLO_HOME`, else `~/.folo`, unless `--data-dir` names another).
 5. `src/runs/mod.rs`: the layout of a run folder and how live events reach SSE subscribers.
 
@@ -75,10 +75,12 @@ A cloud run takes the same first two steps, then `Runs::create_cloud` registers 
 
 ## Where other things hang off
 
-- **Cloud, labeling, benchmarks**: `RealStore` holds a `Cloud` (`src/cloud/`), a `Labeler` (`src/label/`) and
-  `Benches` (`src/bench/`). Handlers reach the last two through `Store::labeler` and `Store::benches`, and the cloud
-  through the cloud methods of `Store` (`cloud_providers`, `cloud_offers`, `terminate_instance`, ...). The mock
-  store simulates the cloud (`src/mock/cloud.rs`) and has no labeler and no benches (`501 not_implemented`).
+- **Cloud, labeling, benchmarks, worlds, RL**: `RealStore` holds a `Cloud` (`src/cloud/`), a `Labeler` (`src/label/`),
+  `Benches` (`src/bench/`), `Worlds` (`src/world/`) and `RlService` (`src/rl/`). Handlers reach the optional services
+  through `Store::labeler`, `Store::benches`, `Store::worlds` and `Store::rl`, and the cloud through the cloud methods
+  of `Store` (`cloud_providers`, `cloud_offers`, `terminate_instance`, ...). The mock store simulates the cloud
+  (`src/mock/cloud.rs`), world models (`src/mock/world/`) and RL (`src/mock/rl/`), and has no labeler and no benches
+  (`501 not_implemented`).
 - **The web app**: outside `/api` the router serves `WebSource::Dir` (`folo serve --web-dir`, else `web/dist` when
   it has an `index.html`) or `WebSource::Embedded` (built with the `embed-web` feature, `src/web.rs` and `build.rs`).
   A folder's file is kept for a year only under Vite's hashed name while the folder's `index.html` is a Vite page;
@@ -106,12 +108,12 @@ live next to the code (`src/**/tests.rs` and `mod tests` blocks). Each folder un
 
 | Binary | What it covers |
 |---|---|
-| `api` | Every endpoint in mock mode through `tower::ServiceExt::oneshot`, plus SSE, mock cloud, static files, CORS, compression, `--token`, and native TLS (`Server::serve_tls`) |
+| `api` | Every endpoint across mock and real stores through `tower::ServiceExt::oneshot` (`http.rs`, `runs.rs`, `datasets_models.rs`, `presets.rs`), plus SSE, mock cloud, static files, CORS, compression, `--token`, and native TLS (`Server::serve_tls`) |
 | `real` | The real store end to end on tiny synthetic datasets (CPU, 64 px): datasets, index cache and re-indexing, `/issues`, `/api/uploads`, `folo_client::transfer`, `/weights`, worker cursors/checkpoints, training runs, queue, CLI reproduction, published weights, and hardware/throughput (`queue_hw.rs` trains on a GPU and skips without one) |
-| `cloud` | The cloud control plane against in-process workers: `/api/cloud` routes, lifecycle, remote servers, failures, lost-instance watchdogs, and spot/preemption auto-resume |
-| `label`, `label_live` | Agent labeling with scripted agents (`label`); the real Claude Code, Codex and Antigravity CLIs (`label_live`) |
+| `cloud` | The cloud control plane against in-process workers (`lifecycle.rs`, `recovery.rs`, `swarm.rs`): `/api/cloud` routes, lifecycle, remote servers, failures, lost-instance watchdogs, spot/preemption auto-resume, and Colab swarms |
+| `label`, `label_live` | Agent labeling with scripted agents (`label`: `jobs.rs`, `runs.rs`, `video_splits.rs`, `video_holdout_guards.rs`); the real Claude Code, Codex and Antigravity CLIs (`label_live`) |
 | `bench` | Vision benchmarks end to end with tiny datasets, untrained models, external entries, loops and scripted agents |
-| `world` | World models end to end (`/api/world/*`) across both `MockStore` and `RealStore` (`TestDir`, CPU, 32 px): environments, datasets, episodes/frames, training runs + SSE, models/eval/export/weights, interactive sessions + non-mutating counterfactual rollouts, and restart recovery |
+| `world` | World models end to end (`/api/world/*`) across both `MockStore` and `RealStore` (`TestDir`, CPU, 32 px; `main.rs`, `regressions.rs`, `cloud_and_knobs.rs`, `cloud_sse_fallback.rs`, `latent_and_augment.rs`): environments, datasets, episodes/frames, local & cloud training runs + SSE/REST fallback, latent VAE & augmentation knobs, models/eval/export/weights, interactive sessions + non-mutating counterfactual rollouts, and restart recovery |
 | `rl` | Reinforcement learning and agent-generated RL environments end to end (`/api/rl/*`) across `MockStore` and `RealStore` (`TestDir`, CPU, 32 px): scripted Claude/Codex/Antigravity env generation + retry + failure handling, PNG previews, and real multi-env RL training from `omni`, `detect`, and `world` base models producing loadable `omni-rl` `.folo` policies |
 | `confined_diagnostics`, `real_system` | Isolated single-file binaries: failed dataset registration hints honouring the `folo mcp --confine` process-wide read guard; `/api/system` `capabilities` (checked before the shared GPU context exists) |
 

@@ -2,7 +2,7 @@
 
 folo-test-support holds the test helpers FOLO's crates share: scratch folders that remove themselves and a guard for
 spawned processes. It has no dependencies and is never published (`publish = false`). It is a dev-dependency of
-folo-nn, folo-gpu, folo-data, folo-vision, folo-wasm, folo-cloud, folo-server, folo-mcp and folo-cli, and of FOLO
+folo-nn, folo-gpu, folo-data, folo-vision, folo-world, folo-omni, folo-wasm, folo-client, folo-cloud, folo-server, folo-mcp and folo-cli, and of FOLO
 Desktop and folo-ui in `apps/desktop`.
 
 ## Where things are
