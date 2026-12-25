@@ -29,6 +29,7 @@ pub(super) fn check_save_video_path(
     model: &Path,
     thresholds: Option<&Path>,
     rank_table: Option<&Path>,
+    edge_table: Option<&Path>,
     save_dir: Option<&Path>,
     sources: &[PathBuf],
 ) -> Result<(), CliError> {
@@ -81,6 +82,9 @@ pub(super) fn check_save_video_path(
     }
     if let Some(r) = rank_table {
         check_not_same(r, "--rank-table")?;
+    }
+    if let Some(e) = edge_table {
+        check_not_same(e, "--edge-table")?;
     }
     if let Some(s) = save_dir {
         check_not_same(s, "--save")?;
@@ -372,12 +376,15 @@ mod tests {
         std::fs::write(&model, b"").unwrap();
         std::fs::write(&input, b"").unwrap();
 
-        assert!(check_save_video_path(None, &model, None, None, None, std::slice::from_ref(&input)).is_ok());
+        assert!(
+            check_save_video_path(None, &model, None, None, None, None, std::slice::from_ref(&input)).is_ok()
+        );
         for ext in ["out.mp4", "out.MKV", "out.webm"] {
             assert!(
                 check_save_video_path(
                     Some(&dir.join(ext)),
                     &model,
+                    None,
                     None,
                     None,
                     None,
@@ -399,9 +406,16 @@ mod tests {
             dir.join("no_ext"),
             input.clone(),
         ] {
-            let err =
-                check_save_video_path(Some(&bad), &model, None, None, None, std::slice::from_ref(&input))
-                    .unwrap_err();
+            let err = check_save_video_path(
+                Some(&bad),
+                &model,
+                None,
+                None,
+                None,
+                None,
+                std::slice::from_ref(&input),
+            )
+            .unwrap_err();
             assert_eq!((err.exit, err.code.as_str()), (ExitCode::Usage, "usage"), "{bad:?}");
             assert!(!err.message.contains("secretpw"), "secret leaked in usage error: {}", err.message);
         }

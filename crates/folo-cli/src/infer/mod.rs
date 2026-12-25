@@ -286,6 +286,9 @@ pub(super) fn check_iou_args(command: &str, iou_alpha: f32, iou_rank_blend: f32)
 const MAX_RANK_TABLE_BYTES: u64 = 4 * 1024 * 1024;
 const RANK_TABLE_HINT: &str =
     "pass a 25- or 27-feature DFL-Rank JSON table emitted by `bench/fusion/train_rank.py`";
+const MAX_EDGE_TABLE_BYTES: u64 = 1024 * 1024;
+const EDGE_TABLE_HINT: &str =
+    "pass a Box-Edges v1 JSON table emitted by `bench/fusion/train_edges.py --json`";
 
 pub(super) fn check_edge_max_area_frac(command: &str, frac: Option<f32>) -> Result<(), CliError> {
     if let Some(v) = frac
@@ -294,6 +297,40 @@ pub(super) fn check_edge_max_area_frac(command: &str, frac: Option<f32>) -> Resu
         return Err(invalid_config(command, format!("--edge-max-area-frac must be in (0, 1], got {v}")));
     }
     Ok(())
+}
+
+pub(super) fn load_edge_table(
+    command: &str,
+    path: Option<&Path>,
+    refine_edges: bool,
+) -> Result<Option<Arc<folo_vision::LoadedEdgeTable>>, CliError> {
+    let Some(path) = path else { return Ok(None) };
+    if !refine_edges {
+        return Err(invalid_config(command, "--edge-table requires --refine-edges"));
+    }
+    if path.as_os_str().is_empty() {
+        return Err(usage_err("--edge-table file path must not be empty").hint(EDGE_TABLE_HINT));
+    }
+    let shown = json::path(path);
+    let meta = std::fs::metadata(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => {
+            not_found_err("path_not_found", format!("--edge-table {shown} does not exist"))
+                .hint(EDGE_TABLE_HINT)
+        }
+        _ => io_err(format!("cannot read {shown}: {e}")),
+    })?;
+    if !meta.is_file() {
+        return Err(usage_err(format!("--edge-table {shown} is not a file")).hint(EDGE_TABLE_HINT));
+    }
+    if meta.len() > MAX_EDGE_TABLE_BYTES {
+        return Err(invalid_config(
+            command,
+            format!("--edge-table {shown} is too large ({} bytes, max {MAX_EDGE_TABLE_BYTES})", meta.len()),
+        ));
+    }
+    let table = folo_vision::LoadedEdgeTable::from_json_file(path)
+        .map_err(|e| invalid_config(command, format!("--edge-table {shown}: {e}")))?;
+    Ok(Some(Arc::new(table)))
 }
 
 pub(super) fn load_rank_table(
@@ -488,6 +525,7 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
     check_iou_args("val", args.iou_alpha, args.iou_rank_blend)?;
     check_edge_max_area_frac("val", args.edge_max_area_frac)?;
     let rank_table = load_rank_table("val", args.rank_table.as_deref(), args.score, args.iou_alpha)?;
+    let edge_table = load_edge_table("val", args.edge_table.as_deref(), args.refine_edges)?;
     check_infer_args(
         "val",
         args.conf,
@@ -505,7 +543,8 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
     let diag_settings = diag::check_diag_args(&args)?;
     let (save_th, save_js) = (args.save_thresholds.as_deref(), args.save_json.as_deref());
     thresholds::check_save_thresholds_path(save_th, &args.model, save_js)?;
-    thresholds::check_rank_table_output_collisions(args.rank_table.as_deref(), save_th, save_js)?;
+    thresholds::check_table_output_collisions("--rank-table", args.rank_table.as_deref(), save_th, save_js)?;
+    thresholds::check_table_output_collisions("--edge-table", args.edge_table.as_deref(), save_th, save_js)?;
     let resolved_model = crate::weights::resolve(&args.model)?;
     if resolved_model != args.model {
         thresholds::check_save_thresholds_path(save_th, &resolved_model, save_js)?;
@@ -555,6 +594,7 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         rank_table: rank_table.clone(),
         refine_edges: refine_edges_ov,
         edge_max_area_frac: args.edge_max_area_frac,
+        edge_table: edge_table.clone(),
         multi_view,
         ..PresetOverrides::default()
     };
@@ -727,6 +767,10 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
     }
     if let Some(max_frac) = resolved.edge_max_area_frac {
         record["edge_max_area_frac"] = json!(max_frac);
+    }
+    if let (Some(path), Some(table)) = (args.edge_table.as_deref(), edge_table.as_deref()) {
+        record["edge_table"] = json!(record_path(path));
+        record["edge_table_fingerprint"] = json!(table.fingerprint());
     }
     if let Some(counts) = canvases {
         record["imgsz"] = serde_json::Value::Null;

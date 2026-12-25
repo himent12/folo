@@ -31,7 +31,7 @@ tta.rs             Test-Time Augmentation (TtaConfig, PredictOptions, unflip_xyx
 tta/paired.rs      Reciprocal matching of a square view and a mirrored square view in original pixels
 tta/pyramid.rs     Four-view groups, scale-dependent scores and repeated localization
 tta/pyramid/readout/  Optional learned score and edge corrections, offline fit and tests
-edges/                Optional single-pass RGB box localization, training exporter and tests
+edges/                Optional single-pass RGB box localization, runtime `LoadedEdgeTable` JSON loader (`table.rs`), training exporter and tests
 track/             ByteTrack multi-object tracking (mod.rs: ByteTracker, TrackConfig, TrackedDetection, Predictor::predict_sequence; kalman.rs; assign.rs)
 export/onnx/       ONNX export: graph.rs, blocks.rs (v1), v2.rs / v2_frontier.rs (FOLO v2-Iso), decode.rs, proto.rs
 precompile.rs      GPU pipeline precompile for a run's kernels
@@ -486,6 +486,17 @@ and adjust up to 32 detections per image using [local contrast](notes/box-edges.
 Batch prediction preserves input order and shares elapsed adjustment time equally
 across the images. Use `val::validate_refined_edges_detector`
 to score the adjusted detections and return them in samples and saved results.
+
+Optional scale gating (`PredictConfig::edge_max_area_frac`, `ValConfig::with_edge_max_area_frac`,
+CLI `--edge-max-area-frac FRAC` in `(0, 1]`) leaves large detections untouched while refining
+smaller boxes. Custom per-model coefficient tables fitted with `bench/fusion/train_edges.py --json`
+load at runtime via `LoadedEdgeTable::from_json_file` / `from_json_str` (`edges/table.rs`,
+re-exported at the crate root) and attach through `EdgeRefineOptions`,
+`PredictConfig::with_edge_table`, `ValConfig::with_edge_table`, `PresetOverrides::edge_table`,
+and CLI `--edge-table FILE` (requiring `refine_edges = true` and borrowing `weights.rs` with zero
+extra allocations when `None`). The offline training row exporter `edges/fit.rs` honors
+`FOLO_EDGE_RANK_TABLE` (validating `FOLO_EDGE_IOU_ALPHA == 0.0` and `iou_head` for 27-feature
+tables) so per-model Box-Edges fits match the target model's DFL-Rank distribution.
 
 ### Paired views
 

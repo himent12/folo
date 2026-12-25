@@ -566,11 +566,11 @@ pub const ARG_REQUIRES: &[(&str, &str, &[&str])] = cmd_table! {
     "folo serve" => { ["tls_cert"]: &["tls_key"], ["tls_key"]: &["tls_cert"] },
     "folo val" => {
         ["refine_pyramid", "adaptive_pyramid", "adaptive_pair"]: &["pyramid_sizes"],
-        ["edge_max_area_frac"]: &["refine_edges"],
+        ["edge_max_area_frac", "edge_table"]: &["refine_edges"],
     },
     "folo predict" => {
         ["refine_pyramid", "adaptive_pyramid", "adaptive_pair"]: &["pyramid_sizes"],
-        ["edge_max_area_frac"]: &["refine_edges"],
+        ["edge_max_area_frac", "edge_table"]: &["refine_edges"],
         ["tile_overlap", "no_tile_full_image", "tile_batch", "tile_merge"]: &["tile"],
         ["tta_scales", "no_tta_hflip"]: &["tta"],
         ["track_high_thresh", "track_low_thresh", "track_new_thresh", "track_match_iou", "track_buffer", "track_min_hits", "track_class_agnostic"]: &["track"],

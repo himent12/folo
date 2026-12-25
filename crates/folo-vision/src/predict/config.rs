@@ -5,6 +5,7 @@ use std::sync::Arc;
 use folo_core::{DType, Device};
 use serde::{Deserialize, Serialize};
 
+use crate::edges::LoadedEdgeTable;
 use crate::error::{Error, Result};
 use crate::fusion::{BoxFusion, FUSION_IOU, LoadedRankTable, ScoreRule};
 use crate::model::HeadMode;
@@ -60,6 +61,9 @@ pub struct PredictConfig {
     /// Optional scale gate for RGB Box-Edges refinement (`(0.0, 1.0]`; `None` refines all eligible boxes).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edge_max_area_frac: Option<f32>,
+    /// Optional runtime JSON-loaded Box-Edges coefficient table (`None` uses built-in COCO weights).
+    #[serde(skip)]
+    pub edge_table: Option<Arc<LoadedEdgeTable>>,
 }
 
 impl Default for PredictConfig {
@@ -80,6 +84,7 @@ impl Default for PredictConfig {
             tta_hflip: false,
             rank_table: None,
             edge_max_area_frac: None,
+            edge_table: None,
         }
     }
 }
@@ -102,6 +107,12 @@ pub(crate) fn validate_nms_rules(nms_kind: NmsKind, score: ScoreRule, fusion: Bo
 }
 
 impl PredictConfig {
+    /// Builder attaching a runtime Box-Edges coefficient table ([`LoadedEdgeTable`]).
+    pub fn with_edge_table(mut self, edge_table: Arc<LoadedEdgeTable>) -> Self {
+        self.edge_table = Some(edge_table);
+        self
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
         if self.imgsz == 0 || !self.imgsz.is_multiple_of(32) || self.imgsz > 8192 {
             return Err(Error::Config(format!(
@@ -148,6 +159,9 @@ impl PredictConfig {
             }
         }
         crate::edges::validate_edge_max_area_frac(self.edge_max_area_frac)?;
+        if let Some(table) = &self.edge_table {
+            table.validate()?;
+        }
         if self.max_det == 0 {
             return Err(Error::Config("max_det must be at least 1".into()));
         }

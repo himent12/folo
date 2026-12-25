@@ -9,6 +9,7 @@ use std::sync::Arc;
 use folo_api::{EffectiveInference, InferencePreset, InferenceTask};
 use folo_nn::io::{Metadata, ModelFile};
 
+use crate::edges::LoadedEdgeTable;
 use crate::error::{Error, Result};
 use crate::fusion::{BoxFusion, FUSION_IOU, LoadedRankTable, ScoreRule};
 use crate::model::v2::DEFAULT_IOU_FUSION_ALPHA;
@@ -253,6 +254,8 @@ pub struct PresetOverrides {
     pub refine_edges: Option<bool>,
     /// Explicit Box-Edges area-fraction gate (`(0.0, 1.0]`; requires `refine_edges == true`).
     pub edge_max_area_frac: Option<f32>,
+    /// Explicit runtime Box-Edges coefficient table override (requires `refine_edges == true`).
+    pub edge_table: Option<Arc<LoadedEdgeTable>>,
     /// Multi-view inference context (`SinglePass` by default).
     pub multi_view: MultiViewMode,
 }
@@ -298,6 +301,8 @@ pub struct ResolvedInference {
     pub refine_edges: bool,
     /// Optional Box-Edges area-fraction gate (`(0.0, 1.0]`).
     pub edge_max_area_frac: Option<f32>,
+    /// Optional runtime Box-Edges coefficient table.
+    pub edge_table: Option<Arc<LoadedEdgeTable>>,
     /// Explicit override names applied on top of preset/task defaults.
     pub overrides: Vec<String>,
     /// Human-readable explanations of checkpoint-aware adaptations, skipped features, or caveats.
@@ -335,6 +340,7 @@ impl ResolvedInference {
             tta_hflip: false,
             rank_table: self.rank_table.clone(),
             edge_max_area_frac: self.edge_max_area_frac,
+            edge_table: self.edge_table.clone(),
         }
     }
 
@@ -369,6 +375,7 @@ impl ResolvedInference {
             head: Some(self.head),
             iou_alpha: self.iou_alpha,
             edge_max_area_frac: self.edge_max_area_frac,
+            edge_table: self.edge_table.clone(),
             ..ValConfig::new(self.imgsz, batch)
         }
     }
@@ -417,6 +424,7 @@ impl ResolvedInference {
             && self.rank_table == other.rank_table
             && self.refine_edges == other.refine_edges
             && self.edge_max_area_frac.map(f32::to_bits) == other.edge_max_area_frac.map(f32::to_bits)
+            && self.edge_table == other.edge_table
     }
 }
 
@@ -614,6 +622,12 @@ pub fn resolve_inference(
     } else {
         None
     };
+    let edge_table = if let Some(t) = &ov.edge_table {
+        overrides.push("edge_table".into());
+        Some(Arc::clone(t))
+    } else {
+        None
+    };
 
     if let Some(v) = ov.fusion {
         overrides.push("fusion".into());
@@ -681,7 +695,7 @@ pub fn resolve_inference(
                 profile.in_channels
             )));
         }
-        if tier != CheckpointTier::CocoO2m {
+        if tier != CheckpointTier::CocoO2m && edge_table.is_none() {
             notes.push(format!(
                 "explicit refine_edges enabled on {} checkpoint (fitted on COCO 640px o2m + SEBF + DFL-Rank; validate on your dataset)",
                 tier.as_str()
@@ -716,6 +730,7 @@ pub fn resolve_inference(
         rank_table.as_deref(),
         refine_edges,
         edge_max_area_frac,
+        edge_table.as_deref(),
         max_det,
         nms_kind,
         score,
@@ -742,6 +757,7 @@ pub fn resolve_inference(
         rank_table,
         refine_edges,
         edge_max_area_frac,
+        edge_table,
         overrides,
         notes,
     })
@@ -760,6 +776,7 @@ fn validate_resolved(
     rank_table: Option<&LoadedRankTable>,
     refine_edges: bool,
     edge_max_area_frac: Option<f32>,
+    edge_table: Option<&LoadedEdgeTable>,
     max_det: usize,
     nms_kind: NmsKind,
     score: ScoreRule,
@@ -818,6 +835,12 @@ fn validate_resolved(
     crate::edges::validate_edge_max_area_frac(edge_max_area_frac)?;
     if edge_max_area_frac.is_some() && !refine_edges {
         return Err(Error::Config("edge_max_area_frac requires refine_edges = true".into()));
+    }
+    if let Some(table) = edge_table {
+        table.validate()?;
+        if !refine_edges {
+            return Err(Error::Config("edge_table requires refine_edges = true".into()));
+        }
     }
     if max_det == 0 {
         return Err(Error::Config("max_det must be at least 1".into()));

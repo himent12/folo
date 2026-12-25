@@ -37,7 +37,8 @@ use super::profile::{check_budget_ms, print_profile_human};
 use super::thresholds::LoadedThresholds;
 use super::{
     check_edge_max_area_frac, check_fusion_iou, check_infer_args, check_iou_args, check_pos, class_name,
-    ensure_parent, has_explicit, invalid_config, load_rank_table, open_model, precision_of, write_atomic,
+    ensure_parent, has_explicit, invalid_config, load_edge_table, load_rank_table, open_model, precision_of,
+    write_atomic,
 };
 use images::{collect_images, run_images};
 use mjpeg::{HttpConnect, MjpegSource};
@@ -58,6 +59,7 @@ pub(super) struct PredictSession {
     pub(super) threshold_mismatch: Option<String>,
     pub(super) track_det_floor: Option<f32>,
     pub(super) rank_table: Option<Arc<folo_vision::LoadedRankTable>>,
+    pub(super) edge_table: Option<Arc<folo_vision::LoadedEdgeTable>>,
     pub(super) predict_opts: PredictOptions,
     pub(super) pyramid: Option<[u32; 4]>,
     pub(super) imgsz: u32,
@@ -384,6 +386,10 @@ pub(super) fn finalize_done_record(
     if let Some(max_frac) = session.resolved.edge_max_area_frac {
         done_rec["edge_max_area_frac"] = json!(max_frac);
     }
+    if let (Some(path), Some(table)) = (args.edge_table.as_deref(), session.edge_table.as_deref()) {
+        done_rec["edge_table"] = json!(record_path(path));
+        done_rec["edge_table_fingerprint"] = json!(table.fingerprint());
+    }
     if args.auto_size {
         super::report_auto_size(human, done_rec, canvases);
     } else if args.fit_area {
@@ -447,13 +453,18 @@ pub(super) fn finalize_done_record(
     }
 }
 
-fn validate_upfront(
-    args: &PredictArgs,
-) -> Result<(PredictInput, Option<Arc<folo_vision::LoadedRankTable>>), CliError> {
+#[derive(Default)]
+pub(super) struct LoadedTables {
+    rank: Option<Arc<folo_vision::LoadedRankTable>>,
+    edge: Option<Arc<folo_vision::LoadedEdgeTable>>,
+}
+
+fn validate_upfront(args: &PredictArgs) -> Result<(PredictInput, LoadedTables), CliError> {
     check_fusion_iou(args.fusion.fusion_iou.unwrap_or(folo_vision::fusion::FUSION_IOU))?;
     check_iou_args("predict", args.iou_alpha, args.iou_rank_blend)?;
     check_edge_max_area_frac("predict", args.edge_max_area_frac)?;
     let rank_table = load_rank_table("predict", args.rank_table.as_deref(), args.score, args.iou_alpha)?;
+    let edge_table = load_edge_table("predict", args.edge_table.as_deref(), args.refine_edges)?;
     check_infer_args(
         "predict",
         args.conf,
@@ -489,6 +500,7 @@ fn validate_upfront(
         &args.model,
         args.thresholds.as_deref(),
         args.rank_table.as_deref(),
+        args.edge_table.as_deref(),
         args.save.as_deref(),
         &args.sources,
     )?;
@@ -496,12 +508,12 @@ fn validate_upfront(
     if let PredictInput::Images(paths) = &input {
         check_save_outside(args.save.as_deref(), paths)?;
     }
-    Ok((input, rank_table))
+    Ok((input, LoadedTables { rank: rank_table, edge: edge_table }))
 }
 
 pub(super) fn setup_session(
     args: &PredictArgs,
-    rank_table: Option<Arc<folo_vision::LoadedRankTable>>,
+    tables: LoadedTables,
     probe: Option<folo_data::Image>,
     out: Out,
 ) -> Result<PredictSession, CliError> {
@@ -569,9 +581,10 @@ pub(super) fn setup_session(
         score: args.score.map(Into::into),
         iou_alpha: has_explicit(&args.explicit, "iou_alpha").then_some(args.iou_alpha),
         iou_rank_blend: has_explicit(&args.explicit, "iou_rank_blend").then_some(args.iou_rank_blend),
-        rank_table: rank_table.clone(),
+        rank_table: tables.rank.clone(),
         refine_edges: refine_edges_ov,
         edge_max_area_frac: args.edge_max_area_frac,
+        edge_table: tables.edge.clone(),
         multi_view,
         ..PresetOverrides::default()
     };
@@ -667,7 +680,8 @@ pub(super) fn setup_session(
         cal_gate,
         threshold_mismatch,
         track_det_floor,
-        rank_table,
+        rank_table: tables.rank,
+        edge_table: tables.edge,
         predict_opts,
         pyramid,
         imgsz,
@@ -678,18 +692,18 @@ pub(super) fn setup_session(
 }
 
 pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
-    let (input, rank_table) = validate_upfront(&args)?;
+    let (input, tables) = validate_upfront(&args)?;
     let ffmpeg_bin = resolve_ffmpeg_bin(args.ffmpeg.as_deref());
     match input {
         PredictInput::Images(paths) => {
-            let (session, images) = setup_images_session(&args, rank_table, &paths, out)?;
+            let (session, images) = setup_images_session(&args, tables, &paths, out)?;
             if args.save_video.is_some() {
                 probe_ffmpeg(&ffmpeg_bin)?;
             }
             run_images(session, images, &args, out)
         }
         PredictInput::StdinRgb24 { width, height, reset_tags } => {
-            let session = setup_session(&args, rank_table, None, out)?;
+            let session = setup_session(&args, tables, None, out)?;
             if args.save_video.is_some() {
                 probe_ffmpeg(&ffmpeg_bin)?;
             }
@@ -698,7 +712,7 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
             run_stream(session, vec![("stdin".into(), opener)], &args, out)
         }
         PredictInput::Streams(targets) => {
-            let session = setup_session(&args, rank_table, None, out)?;
+            let session = setup_session(&args, tables, None, out)?;
             for target in &targets {
                 if let StreamTarget::VideoFile(path) = target
                     && !path.exists()
@@ -759,12 +773,12 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
 /// before `collect_images` checks whether image paths exist, while `--budget-ms` probes the first readable image.
 fn setup_images_session(
     args: &PredictArgs,
-    rank_table: Option<Arc<folo_vision::LoadedRankTable>>,
+    tables: LoadedTables,
     paths: &[PathBuf],
     out: Out,
 ) -> Result<(PredictSession, Vec<(PathBuf, PathBuf)>), CliError> {
     if args.budget_ms.is_none() {
-        let session = setup_session(args, rank_table, None, out)?;
+        let session = setup_session(args, tables, None, out)?;
         let images = collect_images(paths)?;
         return Ok((session, images));
     }
@@ -775,7 +789,7 @@ fn setup_images_session(
     let _ = crate::weights::resolve(&args.model)?;
     let images = collect_images(paths)?;
     let probe = images.iter().find_map(|(p, _)| folo_data::read_image(p).ok());
-    let session = setup_session(args, rank_table, probe, out)?;
+    let session = setup_session(args, tables, probe, out)?;
     Ok((session, images))
 }
 
