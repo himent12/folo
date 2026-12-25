@@ -200,25 +200,17 @@ fn gen_fdr_summary_bwd(spec: &Spec) -> String {
                if (e > 0.0) {\n\
                  grad = (e * inv_z) * (gd * (f32(k) * inv_rm1 - dist_norm) + ge_s * (mean_u - v[k]));\n\
                }\n"
+        .to_string()
     } else {
         let u_expr = if cache_v { "v[k]" } else { "ld_box(BOX[base + k * hw]) - m" };
-        // Format dynamically below
-        if cache_v {
-            "      let u = v[k];\n\
+        format!(
+            "      let u = {u_expr};\n\
                    var grad = 0.0;\n\
-                   if (u > -103.0) {\n\
+                   if (u > -103.0) {{\n\
                      let e = fexp(u);\n\
-                     if (e > 0.0) { grad = (e * inv_z) * (gd * (f32(k) * inv_rm1 - dist_norm) + ge_s * (mean_u - u)); }\n\
-                   }\n"
-        } else {
-            let _ = u_expr;
-            "      let u = ld_box(BOX[base + k * hw]) - m;\n\
-                   var grad = 0.0;\n\
-                   if (u > -103.0) {\n\
-                     let e = fexp(u);\n\
-                     if (e > 0.0) { grad = (e * inv_z) * (gd * (f32(k) * inv_rm1 - dist_norm) + ge_s * (mean_u - u)); }\n\
-                   }\n"
-        }
+                     if (e > 0.0) {{ grad = (e * inv_z) * (gd * (f32(k) * inv_rm1 - dist_norm) + ge_s * (mean_u - u)); }}\n\
+                   }}\n"
+        )
     };
 
     format!(
@@ -650,7 +642,19 @@ pub fn fdr_film_silu_bwd(
     let part_bytes = (total_wgs as u64)
         .checked_mul(8)
         .ok_or_else(|| GpuError::Limit(format!("{OP}: partials buffer bytes overflow")))?;
+    let limit = ctx.caps().max_storage_buffer_binding_size;
+    if part_bytes > limit {
+        return Err(GpuError::Limit(format!(
+            "{OP}: partials buffer size {part_bytes} exceeds max_storage_buffer_binding_size {limit}"
+        )));
+    }
     let part = ctx.alloc(part_bytes.max(8))?;
+    if part.raw().size() > limit {
+        return Err(GpuError::Limit(format!(
+            "{OP}: partials buffer size {} exceeds max_storage_buffer_binding_size {limit}",
+            part.raw().size()
+        )));
+    }
 
     let spec_part = Spec::new()
         .bool("VEC4", vec4)

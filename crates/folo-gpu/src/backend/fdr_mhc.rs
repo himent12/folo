@@ -194,7 +194,7 @@ pub fn try_fdr_summary(box_logits: &Tensor, reg_max: usize, out_dtype: CoreDType
     if !track {
         let _p =
             profile::scope(|| format!("fdr_summary {b}x{reg_max}x{h}x{w} {work_in_dt:?}->{kernel_out_dt:?}"));
-        let (_, x_buf) = dense_gpu_tensor(&ctx, dev, box_logits, OP)?;
+        let (_x_dense, x_buf) = dense_gpu_tensor(&ctx, dev, box_logits, OP)?;
         let out = ctx.alloc(out_bytes).core()?;
         vision::fdr_summary(&ctx, &x_buf, out.raw(), [b, reg_max, h, w], kdt(work_in_dt), kdt(kernel_out_dt))
             .core()?;

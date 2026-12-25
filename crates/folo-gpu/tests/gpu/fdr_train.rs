@@ -139,6 +139,31 @@ fn fdr_summary_diff_parity_dtypes_reg_max_noncontig_and_nof16() {
         assert_close(&y_gpu, &y_ref, 2e-5, 2e-5, "fdr_summary noncontig fwd");
         let dx_got = g_gpu.get(&x_src).unwrap().transpose(2, 3).unwrap().narrow(0, 1, b).unwrap();
         assert_close(&dx_got, g_ref.get(&x_ref).unwrap(), 2e-5, 2e-5, "fdr_summary noncontig bwd");
+
+        // Regression: untracked (`no_grad`) non-contiguous / offset views where input and output
+        // share the exact same buffer-pool size class (must keep gathered input alive across dispatch).
+        with_no_grad(|| {
+            let cases: Vec<(usize, usize, usize, usize, DType, DType, f32)> = {
+                let mut v = vec![
+                    (1, 2, 2, 2, DType::F32, DType::F32, 2e-5), // 128B in == 128B out
+                    (1, 4, 2, 2, DType::F32, DType::F32, 2e-5), // 256B in, 128B out (same min pool class)
+                ];
+                if has_f16 {
+                    v.push((2, 4, 4, 4, DType::F16, DType::F32, 3e-3)); // 1024B in == 1024B out
+                }
+                v
+            };
+            for (cb, crm, ch, cw, cidt, codt, tol) in cases {
+                let xc = Tensor::rand_uniform([cb, 4 * crm, ch, cw], -3.0, 3.0, &mut rng);
+                let xpad = Tensor::cat(&[&Tensor::zeros([1, 4 * crm, ch, cw]), &xc], 0).unwrap();
+                let xsrc = to_dev(&xpad.transpose(2, 3).unwrap().contiguous().unwrap(), dev, cidt);
+                let xview = xsrc.transpose(2, 3).unwrap().narrow(0, 1, cb).unwrap();
+                let yg = try_fdr_summary(&xview, crm, codt).unwrap().unwrap();
+                let xr = if cidt == DType::F16 { quant_f16(&xc) } else { xc };
+                let yr = fdr_summary_ref(&xr, crm, DType::F32);
+                assert_close(&yg, &yr, tol, tol, &format!("no_grad noncontig rm={crm} {cidt}->{codt}"));
+            }
+        });
     }
 
     // 3. CPU returns Ok(None); `!shader_f16` device supports both F32 and F16 training (casting cleanly).
@@ -167,6 +192,16 @@ fn fdr_summary_diff_parity_dtypes_reg_max_noncontig_and_nof16() {
                 assert_close(&y_nf, &y_r, tol, tol, "!f16 fdr_summary fwd");
                 assert_close(dx_nf, g_r.get(&x_r).unwrap(), tol, tol, "!f16 fdr_summary bwd");
             }
+            // Also verify untracked packed-half non-contiguous view with identical pool size class (1024B in == 1024B out).
+            with_no_grad(|| {
+                let xc = Tensor::rand_uniform([2, 16, 4, 4], -3.0, 3.0, &mut rng);
+                let xpad = Tensor::cat(&[&Tensor::zeros([1, 16, 4, 4]), &xc], 0).unwrap();
+                let xsrc = to_dev(&xpad.transpose(2, 3).unwrap().contiguous().unwrap(), dev_nf, DType::F16);
+                let xview = xsrc.transpose(2, 3).unwrap().narrow(0, 1, 2).unwrap();
+                let yg = try_fdr_summary(&xview, 4, DType::F32).unwrap().unwrap();
+                let yr = fdr_summary_ref(&quant_f16(&xc), 4, DType::F32);
+                assert_close(&yg, &yr, 3e-3, 3e-3, "!f16 no_grad noncontig packed rm=4");
+            });
             ctx_nf.sync().unwrap();
             assert_registered(&ctx_nf, "fdr_summary !f16");
         }
@@ -446,9 +481,9 @@ fn fdr_train_extremes_nan_inf_partial_grad_scaler_inplace_and_poison() {
         );
     }
 
-    // 2. fdr_film_silu extreme values (h=±500, ±Inf, NaN; |g|=50, ±Inf, NaN; dy=NaN/±Inf).
+    // 2. fdr_film_silu extreme values (h=±500, ±Inf, NaN; g=±50, ±Inf, NaN; dy=NaN/±Inf).
     {
-        let (b, c, hh, ww) = (1usize, 7usize, 2usize, 2usize); // VEC4 = true (hw=4)
+        let (b, c, hh, ww) = (1usize, 9usize, 2usize, 2usize); // VEC4 = true (hw=4)
         let mut h_data = vec![0.5f32; b * c * 4];
         h_data[0] = 500.0; // ch 0: large positive u -> dsilu = 1.0
         h_data[1] = -500.0; // ch 0: large negative u -> dsilu = 0.0
@@ -457,8 +492,8 @@ fn fdr_train_extremes_nan_inf_partial_grad_scaler_inplace_and_poison() {
         h_data[4] = f32::NAN; // ch 1: NaN input
         h_data[8] = f32::INFINITY; // ch 2: +Inf input
         h_data[9] = f32::NEG_INFINITY; // ch 2: -Inf input
-        let g_data = vec![0.3f32, 0.2, 0.5, 50.0, -50.0, 0.4, f32::NAN];
-        let b_data = vec![0.1f32, -0.2, 0.0, 0.5, -0.5, 0.2, 0.1];
+        let g_data = vec![0.3f32, 0.2, 0.5, 50.0, -50.0, 0.4, f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+        let b_data = vec![0.1f32, -0.2, 0.0, 0.5, -0.5, 0.2, 0.1, 0.25, -0.35];
         let mut up_data = vec![1.25f32; b * c * 4];
         up_data[3 * 4 + 1] = f32::NAN; // ch 3: NaN upstream grad with |g|=50
         up_data[5 * 4] = f32::INFINITY; // ch 5: +Inf upstream grad with normal g=0.4
@@ -503,8 +538,8 @@ fn fdr_train_extremes_nan_inf_partial_grad_scaler_inplace_and_poison() {
             5e-5,
             "film extreme db",
         );
-        // Explicitly verify ch 0 (h = ±500, ±25) has finite grads and ch 4 (g = -50 -> scale = 0, sech^2 = 0)
-        // produces exact 0.0 for dh/dg and finite db without tanh overflow.
+        // Verify ch 0 (h = ±500, ±25), ch 4 (g = -50), ch 5 (up = +Inf), and ch 7/8 (g = ±Inf -> tanh_safe = ±1.0).
+        let yv = f32s(&yg);
         let dh = f32s(g_gpu.get(&hg).unwrap());
         let dg = f32s(g_gpu.get(&gg).unwrap());
         let db = f32s(g_gpu.get(&bg).unwrap());
@@ -515,6 +550,16 @@ fn fdr_train_extremes_nan_inf_partial_grad_scaler_inplace_and_poison() {
         assert!(db[4].is_finite());
         assert!(dg[5].is_infinite() && dg[5] > 0.0);
         assert!(db[5].is_infinite() && db[5] > 0.0);
+        // ch 7: g = +Inf -> tanh_safe(+Inf) = +1.0, scale = 2.0, sech^2 = 0.0
+        assert!(yv[28..32].iter().all(|v| v.is_finite()));
+        assert!(dh[28..32].iter().all(|v| v.is_finite() && *v > 0.0));
+        assert_eq!(dg[7], 0.0);
+        assert!(db[7].is_finite());
+        // ch 8: g = -Inf -> tanh_safe(-Inf) = -1.0, scale = 0.0, sech^2 = 0.0
+        assert!(yv[32..36].iter().all(|v| v.is_finite()));
+        assert_eq!(&dh[32..36], &[0.0; 4]);
+        assert_eq!(dg[8], 0.0);
+        assert!(db[8].is_finite());
     }
 
     // 3. Partial requires_grad subsets on try_fdr_film_silu + dispatch count check for only-h.
