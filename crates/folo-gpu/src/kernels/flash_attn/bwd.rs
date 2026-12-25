@@ -4,6 +4,7 @@ use std::fmt::Write as _;
 
 use super::{
     FlashAttnConfig, FlashAttnGradOut, TILED_MAX_HD, bwd_coop, bwd_scalar, scalar_x_prelude, validate_common,
+    vec4_x_prelude,
 };
 use crate::DType;
 use crate::context::GpuContext;
@@ -30,27 +31,38 @@ fn gen_bwd_d(spec: &Spec) -> String {
     let t = clamp_t(spec);
     let sg = spec.is_subgroups() && t <= 32;
     let x_f16 = spec.is_f16() && spec.get_bool("X_F16");
+    let vec4 = spec.get_bool("VEC4");
     let out_bnhd = spec.get_bool("OUT_BNHD");
     let items_per_wg = 256 / t;
 
     let mut s = String::with_capacity(1536);
-    s.push_str(&scalar_x_prelude(x_f16));
+    if vec4 {
+        s.push_str(vec4_x_prelude(x_f16));
+    } else {
+        s.push_str(&scalar_x_prelude(x_f16));
+    }
+    let elem_ty = if vec4 { "XV" } else { "XE" };
     let _ = writeln!(
         s,
-        "@group(0) @binding(1) var<storage, read> O: array<XE>;\n\
-         @group(0) @binding(2) var<storage, read> DO: array<XE>;\n\
+        "@group(0) @binding(1) var<storage, read> O: array<{elem_ty}>;\n\
+         @group(0) @binding(2) var<storage, read> DO: array<{elem_ty}>;\n\
          @group(0) @binding(3) var<storage, read_write> D: array<f32>;"
     );
     if !sg {
         let _ = writeln!(s, "var<workgroup> sh: array<f32, 256>;");
     }
-    let o_off = if out_bnhd { "((bi * n_q + qi) * heads + hi) * hd" } else { "row * hd" };
+    let o_off = if out_bnhd { "((bi * n_q + qi) * heads + hi) * stride" } else { "row * stride" };
+    let acc_expr = if vec4 {
+        "acc += dot(XVL(DO[base + j]), XVL(O[base + j]));"
+    } else {
+        "acc += XL(DO[base + j]) * XL(O[base + j]);"
+    };
     let _ = writeln!(
         s,
         "@compute @workgroup_size(256)\n\
          fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,\n\
          \x20       @builtin(local_invocation_index) lid: u32) {{\n\
-         \x20 let total = pu(0u); let heads = pu(1u); let n_q = pu(2u); let hd = pu(3u);\n\
+         \x20 let total = pu(0u); let heads = pu(1u); let n_q = pu(2u); let stride = pu(3u);\n\
          \x20 let grp = lid / {t}u; let lg = lid - grp * {t}u;\n\
          \x20 let row = (wid.y * nwg.x + wid.x) * {items_per_wg}u + grp;\n\
          \x20 let valid = row < total;\n\
@@ -59,7 +71,7 @@ fn gen_bwd_d(spec: &Spec) -> String {
          \x20 let base = {o_off};\n\
          \x20 var acc = 0.0;\n\
          \x20 if (valid) {{\n\
-         \x20   for (var j = lg; j < hd; j += {t}u) {{ acc += XL(DO[base + j]) * XL(O[base + j]); }}\n\
+         \x20   for (var j = lg; j < stride; j += {t}u) {{ {acc_expr} }}\n\
          \x20 }}"
     );
     if sg {
@@ -93,11 +105,13 @@ fn dispatch_bwd_d(
     cfg: FlashAttnConfig,
 ) -> Result<()> {
     let total = prod(&[cfg.b, cfg.heads, cfg.n_q])?;
-    let t = if cfg.head_dim <= 32 {
+    let vec4 = cfg.head_dim.is_multiple_of(4);
+    let stride = if vec4 { cfg.head_dim / 4 } else { cfg.head_dim };
+    let t = if stride <= 8 {
         8u32
-    } else if cfg.head_dim <= 64 {
+    } else if stride <= 16 {
         16u32
-    } else if cfg.head_dim <= 128 {
+    } else if stride <= 32 {
         32u32
     } else {
         256u32
@@ -106,12 +120,13 @@ fn dispatch_bwd_d(
     let x_f16 = cfg.dtype == DType::F16;
     let spec = Spec::new()
         .u32("GRP", t)
+        .bool("VEC4", vec4)
         .bool("X_F16", x_f16)
         .bool("OUT_BNHD", cfg.out_bnhd)
         .f16(x_f16)
         .subgroups(sg);
     let kern = ctx.kernel(&FLASH_BWD_D, spec)?;
-    let p = Params::new().uz(total)?.uz(cfg.heads)?.uz(cfg.n_q)?.uz(cfg.head_dim)?;
+    let p = Params::new().uz(total)?.uz(cfg.heads)?.uz(cfg.n_q)?.uz(stride)?;
     ctx.dispatch(&kern, &[o, grad_o, d_buf], &p, ctx.grid_1d(total as u64, 256 / t)?)
 }
 

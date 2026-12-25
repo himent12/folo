@@ -2,9 +2,10 @@
 //!
 //! - [`fwd_coop`] / [`bwd_coop`]: Tensor-Core (`coop_mat16x16<f16> -> f32`) fast path when
 //!   `ctx.tensor_cores() && dtype == F16 && hd ∈ {16, 32, ..., 128}` (`hd % 16 == 0`), with zero
-//!   shared-memory transposes and per-row dynamic `dS`/`P` scaling so `GradScaler(65536.0)`
-//!   never overflows or underflows `F16` (`bwd_coop` is selected for `max(N_q, N_kv) > 512`, while
-//!   `N <= 512` uses the faster subgroup-tiled `bwd_scalar` `F16` path with pure `F32` accumulators).
+//!   shared-memory transposes, register-resident `A` fragments and persistent `coop_mat16x16<f32, C>`
+//!   backward accumulators, coalesced `vec4<f16>` I/O, and subgroup-uniform finite-max `P^T`/`dS`
+//!   dynamic scaling so `GradScaler(65536.0)` and peaked softmaxes never overflow or underflow `F16`
+//!   across all sequence lengths `N`.
 //! - [`fwd_scalar`] / [`bwd_scalar`]: Workgroup-tiled `F32`/`F16` path (32-wide subgroup shuffle fast path
 //!   plus portable shared-memory fallback with zero subgroup/cooperative instructions, `<= 16 KiB` shared
 //!   memory on `hd <= 64`, running on DX12/Metal/WebGPU/`wasm32`), plus a general streaming fallback for
@@ -379,7 +380,10 @@ mod tests {
                     .u32("BR", 16)
                     .u32("BC", 16)
                     .u32("BQ", 16)
+                    .u32("OUTER", 64)
                     .u32("HD", 64)
+                    .bool("VEC4", true)
+                    .bool("DOUBLE_BUF", x_f16)
                     .bool("X_F16", x_f16)
                     .bool("CAUSAL", causal)
                     .bool("OUT_BNHD", true)
@@ -404,6 +408,15 @@ mod tests {
                         def.name
                     );
                 }
+            }
+            // Empty/default `Spec::new()` must stay total (valid WGSL even when `!NEED_DK && !NEED_DV`).
+            let empty_wgsl = gen_fn(&Spec::new());
+            assert!(empty_wgsl.contains("fn main("), "{} default Spec missing main", def.name);
+            if def.name == "flash_attn_bwd_dkv_coop" {
+                assert!(
+                    !empty_wgsl.contains("p_0 ="),
+                    "flash_attn_bwd_dkv_coop(&Spec::new()) must not reference undeclared p_0"
+                );
             }
         }
     }

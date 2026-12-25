@@ -198,9 +198,9 @@ fn area_attn_and_aifi_gpu_f16_amp_gradscaler_and_coop_dispatch() {
         let g_amp = scaled_loss.backward().unwrap();
         let bwd_ops = ctx.trace_end();
         assert!(
-            bwd_ops.iter().any(|op| op.name == "flash_attn_bwd_dq_scalar")
-                && bwd_ops.iter().any(|op| op.name == "flash_attn_bwd_dkv_scalar"),
-            "AreaAttention AMP bwd (N<=512) must dispatch flash_attn_bwd_*_scalar F16; ops={:?}",
+            bwd_ops.iter().any(|op| op.name == "flash_attn_bwd_dq_coop")
+                && bwd_ops.iter().any(|op| op.name == "flash_attn_bwd_dkv_coop"),
+            "AreaAttention AMP bwd must dispatch flash_attn_bwd_*_coop F16; ops={:?}",
             bwd_ops.iter().map(|o| o.name).collect::<Vec<_>>()
         );
         let inv_scale = scaler.inv_scale();
@@ -311,9 +311,9 @@ fn area_attn_and_aifi_gpu_f16_amp_gradscaler_and_coop_dispatch() {
         let g_amp = scaled_loss.backward().unwrap();
         let bwd_ops = ctx.trace_end();
         assert!(
-            bwd_ops.iter().any(|op| op.name == "flash_attn_bwd_dq_scalar")
-                && bwd_ops.iter().any(|op| op.name == "flash_attn_bwd_dkv_scalar"),
-            "AifiBlock AMP bwd (N<=512) must dispatch flash_attn_bwd_*_scalar F16"
+            bwd_ops.iter().any(|op| op.name == "flash_attn_bwd_dq_coop")
+                && bwd_ops.iter().any(|op| op.name == "flash_attn_bwd_dkv_coop"),
+            "AifiBlock AMP bwd must dispatch flash_attn_bwd_*_coop F16"
         );
         let inv_scale = scaler.inv_scale();
         for ((name, p_cpu), (_, p_gpu)) in
