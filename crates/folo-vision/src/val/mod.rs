@@ -64,6 +64,8 @@ pub struct ValConfig {
     pub tta_hflip: bool,
     /// Optional scale gate for RGB Box-Edges refinement (`(0.0, 1.0]`; `None` refines all eligible boxes).
     pub edge_max_area_frac: Option<f32>,
+    /// Optional runtime JSON-loaded Box-Edges coefficient table (`None` uses built-in COCO weights).
+    pub edge_table: Option<Arc<crate::edges::LoadedEdgeTable>>,
 }
 
 impl ValConfig {
@@ -82,6 +84,7 @@ impl ValConfig {
             iou_alpha: DEFAULT_IOU_FUSION_ALPHA,
             tta_hflip: false,
             edge_max_area_frac: None,
+            edge_table: None,
         }
     }
 
@@ -106,6 +109,12 @@ impl ValConfig {
     /// Builder setting the optional Box-Edges area-fraction gate (`(0.0, 1.0]`).
     pub fn with_edge_max_area_frac(mut self, edge_max_area_frac: f32) -> Self {
         self.edge_max_area_frac = Some(edge_max_area_frac);
+        self
+    }
+
+    /// Builder attaching a runtime Box-Edges coefficient table ([`crate::edges::LoadedEdgeTable`]).
+    pub fn with_edge_table(mut self, edge_table: Arc<crate::edges::LoadedEdgeTable>) -> Self {
+        self.edge_table = Some(edge_table);
         self
     }
 
@@ -399,6 +408,9 @@ fn validate_views(
     let t0 = Instant::now();
     check_config_inner(&model, ds.class_names().len(), cfg)?;
     let (views, edges, trim) = mode.settings();
+    if cfg.edge_table.is_some() && !edges {
+        return Err(Error::Config("edge_table requires refine_edges = true".into()));
+    }
     let hflip = cfg.tta_hflip;
     let final_nms = &cfg.nms;
     let view_cfg =
@@ -784,6 +796,9 @@ fn check_config_inner(model: &ValModel<'_>, classes: usize, cfg: &ValConfig) -> 
         }
     }
     crate::edges::validate_edge_max_area_frac(cfg.edge_max_area_frac)?;
+    if let Some(table) = &cfg.edge_table {
+        table.validate()?;
+    }
     if let Some(map) = &n.per_class_conf {
         validate_per_class_conf(map)?;
     }

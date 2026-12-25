@@ -64,6 +64,7 @@ pub mod val;
 pub use assign::{Assignment, TalConfig};
 pub use boxes::{Cxcywh, IouKind, Letterbox, Xyxy};
 pub use decode::Anchors;
+pub use edges::{EdgeRefineOptions, LoadedEdgeTable};
 pub use error::{Error, Result};
 pub use eval::{
     AssignClassDiag, AssignDiagAccumulator, AssignDiagConfig, AssignDiagReport, AssignGroupDiag,

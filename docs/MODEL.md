@@ -1829,6 +1829,9 @@ It runs on the host and is disabled by default. Optional scale gating via
 `edge_max_area_frac` (`--edge-max-area-frac FRAC` in `(0, 1]`) leaves any box
 whose clamped area exceeds `FRAC` of the active image area untouched so large
 objects are preserved while small and medium boxes receive edge refinement.
+Custom per-model Box-Edges v1 JSON tables exported by `bench/fusion/train_edges.py --json`
+can be loaded at runtime via `LoadedEdgeTable::from_json_file` / `--edge-table FILE`
+(`PredictConfig::edge_table`, `ValConfig::edge_table`; requires `--refine-edges`).
 
 **Four views.** With `--pyramid-sizes`, match all six pairs across
 four square passes. Merge the strongest reciprocal links first, skipping

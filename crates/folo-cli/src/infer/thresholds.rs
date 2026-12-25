@@ -35,22 +35,23 @@ pub(super) fn create_parent(path: &Path) -> Result<(), CliError> {
         .map_err(|e| io_err(format!("cannot create {}: {e}", json::path(parent.unwrap_or(path)))))
 }
 
-/// Rejects `--save-thresholds` or `--save-json` paths that resolve to the loaded `--rank-table` file.
-pub(super) fn check_rank_table_output_collisions(
-    rank_table: Option<&Path>,
+/// Rejects `--save-thresholds` or `--save-json` paths that resolve to a loaded input table file.
+pub(super) fn check_table_output_collisions(
+    flag: &str,
+    table_path: Option<&Path>,
     save_thresholds: Option<&Path>,
     save_json: Option<&Path>,
 ) -> Result<(), CliError> {
-    let Some(rt) = rank_table.filter(|p| !p.as_os_str().is_empty()) else {
+    let Some(tp) = table_path.filter(|p| !p.as_os_str().is_empty()) else {
         return Ok(());
     };
-    let rt_id = path_identity(rt);
-    if save_thresholds.is_some_and(|p| !p.as_os_str().is_empty() && path_identity(p) == rt_id) {
-        return Err(usage_err("--save-thresholds must differ from --rank-table")
+    let tp_id = path_identity(tp);
+    if save_thresholds.is_some_and(|p| !p.as_os_str().is_empty() && path_identity(p) == tp_id) {
+        return Err(usage_err(format!("--save-thresholds must differ from {flag}"))
             .hint("pass a separate JSON path, e.g. --save-thresholds thresholds.json"));
     }
-    if save_json.is_some_and(|p| !p.as_os_str().is_empty() && path_identity(p) == rt_id) {
-        return Err(usage_err("--save-json must differ from --rank-table")
+    if save_json.is_some_and(|p| !p.as_os_str().is_empty() && path_identity(p) == tp_id) {
+        return Err(usage_err(format!("--save-json must differ from {flag}"))
             .hint("pass a separate JSON path, e.g. --save-json detections.json"));
     }
     Ok(())
@@ -101,6 +102,8 @@ pub(super) struct ThresholdSettings {
     pub score: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rank_table: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge_table: Option<String>,
 }
 
 impl ThresholdSettings {
@@ -111,6 +114,7 @@ impl ThresholdSettings {
             fusion: resolved.fusion.as_str().into(),
             score: resolved.score.as_str().into(),
             rank_table: resolved.rank_table.as_deref().map(folo_vision::LoadedRankTable::fingerprint),
+            edge_table: resolved.edge_table.as_deref().map(folo_vision::LoadedEdgeTable::fingerprint),
         }
     }
 }
@@ -208,6 +212,8 @@ pub(super) fn threshold_mismatch_note(
                 (resolved.head.as_str(), resolved.fusion.as_str(), resolved.score.as_str());
             let cur_rank_table =
                 resolved.rank_table.as_deref().map(folo_vision::LoadedRankTable::fingerprint);
+            let cur_edge_table =
+                resolved.edge_table.as_deref().map(folo_vision::LoadedEdgeTable::fingerprint);
             if saved.score != cur_score || saved.head != cur_head || saved.fusion != cur_fusion {
                 Some(format!(
                     "thresholds were calibrated with head `{}`, fusion `{}`, score `{}` (active: head `{cur_head}`, \
@@ -221,6 +227,13 @@ pub(super) fn threshold_mismatch_note(
                 Some(format!(
                     "thresholds were calibrated with rank_table `{saved_tbl}` (active: `{cur_tbl}`); \
                      pass the matching `--rank-table` or re-run `folo val --save-thresholds`"
+                ))
+            } else if saved.edge_table != cur_edge_table {
+                let saved_tbl = saved.edge_table.as_deref().unwrap_or("built-in");
+                let cur_tbl = cur_edge_table.as_deref().unwrap_or("built-in");
+                Some(format!(
+                    "thresholds were calibrated with edge_table `{saved_tbl}` (active: `{cur_tbl}`); \
+                     pass the matching `--edge-table` or re-run `folo val --save-thresholds`"
                 ))
             } else {
                 None
@@ -344,6 +357,7 @@ mod tests {
             fusion: "sebf".into(),
             score: "dfl-rank".into(),
             rank_table: None,
+            edge_table: None,
         };
         save_thresholds(&path, &cal, &classes, &settings).unwrap();
         let loaded = load_thresholds(&path).unwrap();
@@ -430,9 +444,26 @@ mod tests {
 
         let rt = dir.join("rank.json");
         std::fs::write(&rt, b"{}").unwrap();
+        let et = dir.join("edges.json");
+        std::fs::write(&et, b"{}").unwrap();
         let other = dir.join("other.json");
-        check_rank_table_output_collisions(Some(&rt), Some(&other), None).unwrap();
-        assert_eq!(check_rank_table_output_collisions(Some(&rt), Some(&rt), None).unwrap_err().code, "usage");
-        assert_eq!(check_rank_table_output_collisions(Some(&rt), None, Some(&rt)).unwrap_err().code, "usage");
+        check_table_output_collisions("--rank-table", Some(&rt), Some(&other), None).unwrap();
+        assert_eq!(
+            check_table_output_collisions("--rank-table", Some(&rt), Some(&rt), None).unwrap_err().code,
+            "usage"
+        );
+        assert_eq!(
+            check_table_output_collisions("--rank-table", Some(&rt), None, Some(&rt)).unwrap_err().code,
+            "usage"
+        );
+        check_table_output_collisions("--edge-table", Some(&et), Some(&other), None).unwrap();
+        assert_eq!(
+            check_table_output_collisions("--edge-table", Some(&et), Some(&et), None).unwrap_err().code,
+            "usage"
+        );
+        assert_eq!(
+            check_table_output_collisions("--edge-table", Some(&et), None, Some(&et)).unwrap_err().code,
+            "usage"
+        );
     }
 }

@@ -511,15 +511,23 @@ fn iou_alpha_iou_rank_blend_and_predict_batch_reject_invalid_values() {
         let e = cmd_err(&[], flags, 2, "invalid_config");
         assert!(vs(&e["message"]).contains(needle), "{flags}: {e}");
     }
-    // `--edge-max-area-frac` without `--refine-edges` is rejected by clap (exit 2).
+    // `--edge-max-area-frac` and `--edge-table` without `--refine-edges` are rejected by clap (exit 2).
     for flags in [
         "val --model none.folo --data none --edge-max-area-frac 0.25",
         "predict --model none.folo a.jpg --edge-max-area-frac 0.25",
+        "val --model none.folo --data none --edge-table edges.json",
+        "predict --model none.folo a.jpg --edge-table edges.json",
     ] {
         let e = cmd_err(&[], flags, 2, "usage");
         assert!(vs(&e["message"]).contains("--refine-edges"), "{flags}: {e}");
     }
-    // Missing `--rank-table` file fails with `path_not_found` (exit 3), invalid JSON fails with `invalid_config` (exit 2).
+    // `folo describe` reports `--edge-table` requiring `--refine-edges` on both `val` and `predict`.
+    for cmd in ["val", "predict"] {
+        let doc = cmd_ok(&["describe", cmd], "");
+        let arg = varr(&doc["args"]).iter().find(|a| a["name"] == "edge_table").unwrap();
+        assert_eq!(arg["requires"], json!(["--refine-edges"]), "{cmd}: {arg}");
+    }
+    // Missing `--rank-table` / `--edge-table` file fails with `path_not_found` (exit 3), invalid JSON fails with `invalid_config` (exit 2).
     let dir = TestDir::new("cli-rank-table-args");
     let missing = dir.join("absent.json");
     let bad = dir.join("bad.json");
@@ -548,4 +556,49 @@ fn iou_alpha_iou_rank_blend_and_predict_batch_reject_invalid_values() {
         "invalid_config",
     );
     assert!(vs(&e_bad["message"]).contains("--rank-table"));
+
+    let e_edge_miss = cmd_err(
+        &["val", "--model", "none.folo", "--data", "none", "--refine-edges", "--edge-table", s(&missing)],
+        "",
+        3,
+        "path_not_found",
+    );
+    assert!(vs(&e_edge_miss["message"]).contains("--edge-table"));
+    let e_edge_dir = cmd_err(
+        &["predict", "--model", "none.folo", "a.jpg", "--refine-edges", "--edge-table", s(&dir)],
+        "",
+        2,
+        "usage",
+    );
+    assert!(vs(&e_edge_dir["message"]).contains("--edge-table"));
+    let e_edge_bad = cmd_err(
+        &["predict", "--model", "none.folo", "a.jpg", "--refine-edges", "--edge-table", s(&bad)],
+        "",
+        2,
+        "invalid_config",
+    );
+    assert!(vs(&e_edge_bad["message"]).contains("--edge-table"));
+    // `--save-json` and `--save-thresholds` cannot collide with `--edge-table`.
+    let valid_edge = dir.join("edges.json");
+    std::fs::write(&valid_edge, folo_vision::LoadedEdgeTable::builtin().to_json_string().unwrap()).unwrap();
+    for flag in ["--save-json", "--save-thresholds"] {
+        let e_col = cmd_err(
+            &[
+                "val",
+                "--model",
+                "none.folo",
+                "--data",
+                "none",
+                "--refine-edges",
+                "--edge-table",
+                s(&valid_edge),
+                flag,
+                s(&valid_edge),
+            ],
+            "",
+            2,
+            "usage",
+        );
+        assert!(vs(&e_col["message"]).contains("--edge-table"), "{flag}: {e_col}");
+    }
 }

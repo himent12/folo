@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use super::{Canvas, Detection, FLOOR, LIMIT, Xyxy, features, good, normal};
 use crate::boxes::box_iou;
-use crate::fusion::{BoxFusion, ScoreRule};
+use crate::fusion::{BoxFusion, LoadedRankTable, ScoreRule};
 use crate::model::Detector;
 use crate::nms::NmsConfig;
 use folo_core::{DType, Tensor};
@@ -92,6 +92,56 @@ fn export(
     Ok(())
 }
 
+fn load_edge_export_rank_table(
+    path: Option<&str>,
+    iou_alpha: f32,
+    has_iou_head: bool,
+) -> Result<Option<Arc<LoadedRankTable>>, Box<dyn std::error::Error>> {
+    let Some(path) = path.map(str::trim).filter(|p| !p.is_empty()) else {
+        return Ok(None);
+    };
+    let table = LoadedRankTable::from_file(path)?;
+    if table.is_iou_aware() {
+        if iou_alpha != 0.0 {
+            return Err(format!(
+                "FOLO_EDGE_RANK_TABLE `{path}` is a 27-feature IoU table and requires FOLO_EDGE_IOU_ALPHA == 0.0, got {iou_alpha}"
+            )
+            .into());
+        }
+        if !has_iou_head {
+            return Err(format!(
+                "FOLO_EDGE_RANK_TABLE `{path}` is a 27-feature IoU table and requires a FOLO v2 model with an iou_head"
+            )
+            .into());
+        }
+    }
+    Ok(Some(Arc::new(table)))
+}
+
+#[test]
+fn edge_export_rank_table_validates_27_feature_iou_alpha_and_head() {
+    let dir = folo_test_support::TestDir::new("edge-export-rank-table");
+    let table27 = LoadedRankTable::Iou(Box::new(crate::fusion::RankTable {
+        center: [0.0; 27],
+        gain: [1.0; 27],
+        bias: [0.0; 12],
+        output: [0.0; 12],
+        linear: [0.0; 27],
+        shift: 0.0,
+        input: [[0.0; 12]; 27],
+    }));
+    let path = dir.join("rank27.json");
+    std::fs::write(&path, table27.to_json_string().unwrap()).unwrap();
+    let p = path.to_str().unwrap();
+
+    assert!(load_edge_export_rank_table(None, 0.5, false).unwrap().is_none());
+    assert!(load_edge_export_rank_table(Some("   "), 0.5, false).unwrap().is_none());
+    assert!(load_edge_export_rank_table(Some(p), 0.5, true).is_err());
+    assert!(load_edge_export_rank_table(Some(p), 0.0, false).is_err());
+    let loaded = load_edge_export_rank_table(Some(p), 0.0, true).unwrap().unwrap();
+    assert_eq!(*loaded, table27);
+}
+
 #[test]
 #[ignore = "manual training export requires COCO train2017, a GPU and a detector"]
 fn export_rgb_edge_rows() -> Result<(), Box<dyn std::error::Error>> {
@@ -124,6 +174,8 @@ fn export_rgb_edge_rows() -> Result<(), Box<dyn std::error::Error>> {
         std::env::var("FOLO_EDGE_IOU_ALPHA").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
     let iou_rank_blend: f32 =
         std::env::var("FOLO_EDGE_IOU_RANK_BLEND").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+    let rank_table_env = std::env::var("FOLO_EDGE_RANK_TABLE").ok();
+    let rank_table = load_edge_export_rank_table(rank_table_env.as_deref(), iou_alpha, model.has_iou_head())?;
     let loader = DataLoader::new(
         Arc::new(part),
         LoaderConfig { workers: 2, u8_images: true, ..LoaderConfig::val(batch_size, 640) },
@@ -134,6 +186,7 @@ fn export_rgb_edge_rows() -> Result<(), Box<dyn std::error::Error>> {
         score: ScoreRule::DflRank,
         fusion: BoxFusion::Sebf,
         iou_rank_blend,
+        rank_table,
         ..NmsConfig::val()
     };
     let mut out = BufWriter::with_capacity(1 << 20, File::create_new(root.join("edges.f32"))?);

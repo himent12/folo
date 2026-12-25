@@ -80,8 +80,15 @@ fn compute_letterboxes(imgs: &[&Image], rect: bool, size: [u32; 2]) -> Result<Ve
 /// Both corrections operate in the exact canvas coordinates returned by NMS.
 #[derive(Clone, Copy)]
 enum ViewOutput<'a> {
-    Standard { mirror: bool },
-    Edges { imgs: &'a [&'a Image], mirror: bool, max_area_frac: Option<f32> },
+    Standard {
+        mirror: bool,
+    },
+    Edges {
+        imgs: &'a [&'a Image],
+        mirror: bool,
+        max_area_frac: Option<f32>,
+        table: Option<&'a crate::edges::LoadedEdgeTable>,
+    },
 }
 
 fn mirrored_letterboxes(letterboxes: &[Letterbox]) -> Vec<Letterbox> {
@@ -105,7 +112,7 @@ impl ViewOutput<'_> {
                     reflect_detections_h(dets, letterboxes);
                 }
             }
-            Self::Edges { imgs, mirror, max_area_frac } => {
+            Self::Edges { imgs, mirror, max_area_frac, table } => {
                 let mirrored_lbs = mirror.then(|| mirrored_letterboxes(letterboxes));
                 let edge_lbs = mirrored_lbs.as_deref().unwrap_or(letterboxes);
                 let mut refined = false;
@@ -123,6 +130,7 @@ impl ViewOutput<'_> {
                                 edge_lbs,
                                 dets,
                                 max_area_frac,
+                                table,
                             );
                         })
                         .is_ok()
@@ -134,9 +142,9 @@ impl ViewOutput<'_> {
                     if mirror {
                         let flipped: Vec<Image> = imgs.iter().map(|i| i.oriented(2)).collect();
                         let refs: Vec<&Image> = flipped.iter().collect();
-                        crate::edges::refine_batch(&refs, edge_lbs, dets, max_area_frac);
+                        crate::edges::refine_batch(&refs, edge_lbs, dets, max_area_frac, table);
                     } else {
-                        crate::edges::refine_batch(imgs, letterboxes, dets, max_area_frac);
+                        crate::edges::refine_batch(imgs, letterboxes, dets, max_area_frac, table);
                     }
                 }
                 if mirror {
@@ -160,13 +168,13 @@ impl ViewOutput<'_> {
                     reflect_detections_h(dets, letterboxes);
                 }
             }
-            Self::Edges { mirror, max_area_frac, .. } => {
+            Self::Edges { mirror, max_area_frac, table, .. } => {
                 if mirror {
                     let edge_lbs = mirrored_letterboxes(letterboxes);
-                    crate::edges::refine_batch_rgb0(rgb0, h, w, &edge_lbs, dets, max_area_frac);
+                    crate::edges::refine_batch_rgb0(rgb0, h, w, &edge_lbs, dets, max_area_frac, table);
                     reflect_detections_h(dets, letterboxes);
                 } else {
-                    crate::edges::refine_batch_rgb0(rgb0, h, w, letterboxes, dets, max_area_frac);
+                    crate::edges::refine_batch_rgb0(rgb0, h, w, letterboxes, dets, max_area_frac, table);
                 }
             }
         }
@@ -201,6 +209,24 @@ fn host_fallback_tensor(
 fn resolve_precision(device: Device, precision: Precision) -> (DType, Option<String>) {
     let fallback = (precision == Precision::F16).then(|| f16_unavailable(device)).flatten();
     (if fallback.is_some() { DType::F32 } else { precision.dtype() }, fallback)
+}
+
+fn validate_config_for_model(model: &Detector, cfg: &PredictConfig) -> Result<()> {
+    cfg.validate()?;
+    if cfg.rank_table.as_deref().is_some_and(crate::fusion::LoadedRankTable::is_iou_aware)
+        && !model.has_iou_head()
+    {
+        return Err(Error::Config(
+            "27-feature IoU rank_table requires a FOLO v2 model with an iou_head".into(),
+        ));
+    }
+    if cfg.edge_table.is_some() && model.in_channels() != 3 {
+        return Err(Error::Config(format!(
+            "edge_table requires a 3-channel RGB model, got in_channels = {}",
+            model.in_channels()
+        )));
+    }
+    Ok(())
 }
 
 impl Predictor {
@@ -243,14 +269,7 @@ impl Predictor {
 
     /// Wrap any [`Detector`] (`folo-*` or `folo2-*`), fusing it and enabling forward plans.
     pub fn from_detector(mut model: Detector, cfg: PredictConfig) -> Result<Self> {
-        cfg.validate()?;
-        if cfg.rank_table.as_deref().is_some_and(crate::fusion::LoadedRankTable::is_iou_aware)
-            && !model.has_iou_head()
-        {
-            return Err(Error::Config(
-                "27-feature IoU rank_table requires a FOLO v2 model with an iou_head".into(),
-            ));
-        }
+        validate_config_for_model(&model, &cfg)?;
         if let Some(h) = cfg.head {
             model.set_head_mode(h)?;
         }
@@ -363,14 +382,7 @@ impl Predictor {
 
     /// Change the settings. `head: None` keeps the current branch.
     pub fn set_config(&mut self, cfg: PredictConfig) -> Result<()> {
-        cfg.validate()?;
-        if cfg.rank_table.as_deref().is_some_and(crate::fusion::LoadedRankTable::is_iou_aware)
-            && !self.model.has_iou_head()
-        {
-            return Err(Error::Config(
-                "27-feature IoU rank_table requires a FOLO v2 model with an iou_head".into(),
-            ));
-        }
+        validate_config_for_model(&self.model, &cfg)?;
         if let Some(h) = cfg.head {
             self.model.set_head_mode(h)?;
         }
@@ -570,7 +582,15 @@ impl Predictor {
         self.predict_images(imgs, refine_edges)
     }
 
+    pub(super) fn check_edge_table(&self, edges: bool) -> Result<()> {
+        if !edges && self.cfg.edge_table.is_some() {
+            return Err(Error::Config("edge_table requires refine_edges = true".into()));
+        }
+        Ok(())
+    }
+
     pub(super) fn predict_images(&self, imgs: &[Image], edges: bool) -> Result<Vec<Prediction>> {
+        self.check_edge_table(edges)?;
         if imgs.is_empty() {
             return Ok(Vec::new());
         }
@@ -617,6 +637,7 @@ impl Predictor {
         mirrored: bool,
         edges: bool,
     ) -> Result<Vec<Prediction>> {
+        self.check_edge_table(edges)?;
         const CPU_BATCH_CHUNK: usize = 2;
         let run = |chunk: &[&Image]| {
             let output = if edges {
@@ -624,6 +645,7 @@ impl Predictor {
                     imgs: chunk,
                     mirror: mirrored,
                     max_area_frac: self.cfg.edge_max_area_frac,
+                    table: self.cfg.edge_table.as_deref(),
                 }
             } else {
                 ViewOutput::Standard { mirror: mirrored }
@@ -658,6 +680,7 @@ impl Predictor {
         nms_override: Option<&NmsOverride>,
         mirrored: bool,
     ) -> Result<Vec<Prediction>> {
+        self.check_edge_table(false)?;
         if dev_imgs.len() != imgs.len() {
             return Err(Error::Config(format!(
                 "run_uploaded_with_canvas: {} device images for {} host images",

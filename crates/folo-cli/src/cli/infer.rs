@@ -315,6 +315,15 @@ pub struct ValArgs {
     /// image area `(0, 1]` (keeps large objects untouched while refining small and medium boxes).
     #[arg(long, value_name = "FRAC", allow_negative_numbers = true, requires = "refine_edges")]
     pub edge_max_area_frac: Option<f32>,
+    /// With `--refine-edges`: runtime JSON Box-Edges coefficient table emitted by
+    /// `bench/fusion/train_edges.py --json` (replaces the built-in COCO table).
+    #[arg(
+        long,
+        value_name = "FILE",
+        requires = "refine_edges",
+        conflicts_with_all = VIEW_ARGS.into_iter().chain(["no_refine_edges"])
+    )]
+    pub edge_table: Option<PathBuf>,
     /// Inference preset (`fast`, `balanced`, `accurate`); explicit flags override individual preset settings.
     #[arg(long, value_enum, default_value_t = PresetArg::Balanced)]
     pub preset: PresetArg,
@@ -515,6 +524,15 @@ pub struct PredictArgs {
     /// image area `(0, 1]` (keeps large objects untouched while refining small and medium boxes).
     #[arg(long, value_name = "FRAC", allow_negative_numbers = true, requires = "refine_edges")]
     pub edge_max_area_frac: Option<f32>,
+    /// With `--refine-edges`: runtime JSON Box-Edges coefficient table emitted by
+    /// `bench/fusion/train_edges.py --json` (replaces the built-in COCO table).
+    #[arg(
+        long,
+        value_name = "FILE",
+        requires = "refine_edges",
+        conflicts_with_all = VIEW_ARGS.into_iter().chain(TILE_ARGS).chain(TTA_ARGS).chain(["no_refine_edges"])
+    )]
+    pub edge_table: Option<PathBuf>,
     /// Choose a rectangle using the image aspect ratio, then trim padding. Runs one
     /// detector pass with at most --imgsz squared pixels and long side at most 1.5× --imgsz.
     #[arg(long, conflicts_with_all = VIEW_ARGS.into_iter().chain(TILE_ARGS).chain(TTA_ARGS))]
@@ -776,6 +794,49 @@ mod tests {
         ] {
             let args = pred.into_iter().chain(bad.split_whitespace());
             assert!(Cli::try_parse_from(args).is_err(), "expected conflict for `{bad}`");
+        }
+    }
+
+    #[test]
+    fn edge_table_requires_refine_edges_and_enforces_multiview_conflicts() {
+        let val = ["folo", "val", "--model", "folo-n", "--data", "unused"];
+        let Command::Val(v) =
+            Cli::try_parse_from(val.into_iter().chain(["--refine-edges", "--edge-table", "e.json"]))
+                .unwrap()
+                .command
+        else {
+            unreachable!()
+        };
+        assert_eq!(v.edge_table.as_deref(), Some(std::path::Path::new("e.json")));
+        for bad in [
+            "--edge-table e.json",
+            "--refine-edges --edge-table e.json --paired-imgsz 640",
+            "--refine-edges --edge-table e.json --pyramid-sizes 576,640,832,1152",
+            "--no-refine-edges --edge-table e.json",
+        ] {
+            let args = val.into_iter().chain(bad.split_whitespace());
+            assert!(Cli::try_parse_from(args).is_err(), "val expected error for `{bad}`");
+        }
+
+        let pred = ["folo", "predict", "--model", "folo-n", "img.jpg"];
+        let Command::Predict(p) =
+            Cli::try_parse_from(pred.into_iter().chain(["--refine-edges", "--edge-table", "e.json"]))
+                .unwrap()
+                .command
+        else {
+            unreachable!()
+        };
+        assert_eq!(p.edge_table.as_deref(), Some(std::path::Path::new("e.json")));
+        for bad in [
+            "--edge-table e.json",
+            "--refine-edges --edge-table e.json --paired-imgsz 640",
+            "--refine-edges --edge-table e.json --pyramid-sizes 576,640,832,1152",
+            "--refine-edges --edge-table e.json --tile 512",
+            "--refine-edges --edge-table e.json --tta",
+            "--no-refine-edges --edge-table e.json",
+        ] {
+            let args = pred.into_iter().chain(bad.split_whitespace());
+            assert!(Cli::try_parse_from(args).is_err(), "predict expected error for `{bad}`");
         }
     }
 }

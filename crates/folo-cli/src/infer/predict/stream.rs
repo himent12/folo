@@ -747,7 +747,7 @@ mod tests {
         // 1. Interrupt while blocked in `next_frame` with `had_child() == true`: worker blocks until
         // `InterruptibleReader::drop` calls `cancel_slot.cancel()`, then returns a frame to verify `Drop`
         // drops `resp_rx` before `join.join()` (no deadlock).
-        let session = setup_session(&args, None, None, out).unwrap();
+        let session = setup_session(&args, super::super::LoadedTables::default(), None, out).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = stop.clone();
         let opener: StreamOpenFn = Box::new(move |cancel| {
@@ -766,7 +766,7 @@ mod tests {
         assert!(!dir.join("out/frame_000002.png").exists());
 
         // 2. Interrupt while blocked inside `open()` returns Ok(()) immediately without waiting for network timeout.
-        let session = setup_session(&args, None, None, out).unwrap();
+        let session = setup_session(&args, super::super::LoadedTables::default(), None, out).unwrap();
         let stop_open = Arc::new(AtomicBool::new(false));
         let stop_flag = stop_open.clone();
         let (open_rel_tx, open_rel_rx) = mpsc::channel::<()>();
@@ -780,7 +780,7 @@ mod tests {
         drop(open_rel_tx);
 
         // 3. A worker-thread panic surfaces as `internal` error instead of silent EOF.
-        let session = setup_session(&args, None, None, out).unwrap();
+        let session = setup_session(&args, super::super::LoadedTables::default(), None, out).unwrap();
         let src_panic = ScriptedSource {
             label: "panic".into(),
             remaining: 5,

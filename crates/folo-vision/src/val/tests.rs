@@ -91,7 +91,7 @@ fn refined_edges_reach_scoring_samples_and_kept_detections() {
     let pixels = vec![41; 3 * 64 * 64];
     let b = Xyxy::new(13., 18., 33., 35.);
     let mut expected = [Detection { bbox: b, score: 0.75, class: 0 }];
-    crate::edges::refine_planar(&pixels, 64, &meta, &mut expected, None);
+    crate::edges::refine_planar(&pixels, 64, &meta, &mut expected, None, None);
     assert_ne!(expected[0].bbox, b);
     let most = AtomicUsize::new(0);
     let mut post = Post::new(Evaluator::new(1), &most);

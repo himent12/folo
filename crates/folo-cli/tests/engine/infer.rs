@@ -531,3 +531,167 @@ fn val_and_predict_propagate_iou_alpha_iou_rank_blend_and_batch() {
     let mismatch_msg = vs(&p_mismatch.last().unwrap()["thresholds"]["mismatch"]);
     assert!(mismatch_msg.contains("rank_table"), "{mismatch_msg}");
 }
+
+#[test]
+fn val_and_predict_runtime_edge_table_end_to_end() {
+    use folo_core::{Tensor, no_grad};
+    use folo_vision::model::{FoloModel, ModelConfig};
+
+    let tiny = tiny_run();
+    let src_img = first_file(&tiny.data.join("images/val"));
+    let dir = TestDir::new("cli-runtime-edge-table");
+
+    // Raise class head biases so detections score well above `edges::FLOOR` (0.02) and actually
+    // exercise RGB Box-Edges coordinate refinement end to end.
+    let mut model = FoloModel::new(ModelConfig::new("n", 2).unwrap()).unwrap();
+    model.set_imgsz(64);
+    {
+        let _g = no_grad();
+        for lv in &model.head.levels {
+            if let Some(bias) = &lv.cls_branch.out.bias {
+                bias.copy_from(&Tensor::from_vec(vec![0.5f32, 0.25], [2]).unwrap()).unwrap();
+            }
+        }
+    }
+    let best = dir.join("folo-n-edges.folo");
+    model.save(&best).unwrap();
+
+    let builtin = folo_vision::LoadedEdgeTable::builtin();
+    let builtin_path = dir.join("edges-builtin.json");
+    std::fs::write(&builtin_path, builtin.to_json_string().unwrap()).unwrap();
+
+    let mut custom = folo_vision::LoadedEdgeTable::builtin();
+    for w in &mut custom.out {
+        *w = -(*w) * 1.5;
+    }
+    custom.offset += 1.25;
+    let custom_path = dir.join("edges-custom.json");
+    std::fs::write(&custom_path, custom.to_json_string().unwrap()).unwrap();
+
+    // 1. `folo val` with `--refine-edges --edge-table` records path, fingerprint, and threshold calibration metadata.
+    let saved_th = dir.join("edge-thresholds.json");
+    let v_custom = run_ok(
+        &[
+            "val",
+            "--device",
+            "cpu",
+            "--model",
+            s(&best),
+            "--data",
+            s(&tiny.data),
+            "--refine-edges",
+            "--edge-table",
+            s(&custom_path),
+            "--save-thresholds",
+            s(&saved_th),
+        ],
+        "--conf 0.001 --workers 1",
+    );
+    assert_eq!(v_custom[0]["refine_edges"], json!(true));
+    assert!(v_custom[0]["edge_table"].is_string());
+    assert_eq!(v_custom[0]["edge_table_fingerprint"], json!(custom.fingerprint()));
+    let th_doc: Value = serde_json::from_slice(&std::fs::read(&saved_th).unwrap()).unwrap();
+    assert_eq!(th_doc["calibration_settings"]["edge_table"], json!(custom.fingerprint()));
+
+    // Omitting `--edge-table` omits the `edge_table` / `edge_table_fingerprint` fields.
+    let v_plain = run_ok(
+        &["val", "--device", "cpu", "--model", s(&best), "--data", s(&tiny.data), "--refine-edges"],
+        "--conf 0.001 --workers 1",
+    );
+    assert!(v_plain[0].get("edge_table").is_none());
+    assert!(v_plain[0].get("edge_table_fingerprint").is_none());
+
+    // 2. `folo predict` with built-in JSON table matches omitted `--edge-table` bit-for-bit;
+    //    custom table shifts box coordinates while preserving classes & scores.
+    let p_default = run_ok(
+        &["predict", "--device", "cpu", "--model", s(&best), "--refine-edges", s(&src_img)],
+        "--conf 0.0 --max-det 10",
+    );
+    assert!(p_default.last().unwrap().get("edge_table").is_none());
+    assert!(p_default.last().unwrap().get("edge_table_fingerprint").is_none());
+
+    let p_builtin = run_ok(
+        &[
+            "predict",
+            "--device",
+            "cpu",
+            "--model",
+            s(&best),
+            "--refine-edges",
+            "--edge-table",
+            s(&builtin_path),
+            s(&src_img),
+        ],
+        "--conf 0.0 --max-det 10",
+    );
+    assert_eq!(p_builtin[0]["boxes"], p_default[0]["boxes"]);
+    assert_eq!(p_builtin.last().unwrap()["edge_table_fingerprint"], json!(builtin.fingerprint()));
+
+    let p_custom = run_ok(
+        &[
+            "predict",
+            "--device",
+            "cpu",
+            "--model",
+            s(&best),
+            "--refine-edges",
+            "--edge-table",
+            s(&custom_path),
+            "--thresholds",
+            s(&saved_th),
+            s(&src_img),
+        ],
+        "--max-det 10",
+    );
+    let done_custom = p_custom.last().unwrap();
+    assert!(done_custom["edge_table"].is_string());
+    assert_eq!(done_custom["edge_table_fingerprint"], json!(custom.fingerprint()));
+    assert!(
+        done_custom["thresholds"].get("mismatch").is_none(),
+        "same edge table should not warn: {done_custom}"
+    );
+
+    let p_custom_all = run_ok(
+        &[
+            "predict",
+            "--device",
+            "cpu",
+            "--model",
+            s(&best),
+            "--refine-edges",
+            "--edge-table",
+            s(&custom_path),
+            s(&src_img),
+        ],
+        "--conf 0.0 --max-det 10",
+    );
+    let def_boxes = varr(&p_default[0]["boxes"]);
+    let cus_boxes = varr(&p_custom_all[0]["boxes"]);
+    assert!(!def_boxes.is_empty() && def_boxes.len() == cus_boxes.len());
+    assert!(
+        def_boxes.iter().zip(cus_boxes).any(|(a, b)| {
+            a["class"] == b["class"]
+                && a["score"] == b["score"]
+                && (a["x1"] != b["x1"] || a["y1"] != b["y1"] || a["x2"] != b["x2"] || a["y2"] != b["y2"])
+        }),
+        "custom --edge-table must shift refined boxes cleanly"
+    );
+
+    // Thresholds calibrated with custom `--edge-table` warn when predicted with built-in table.
+    let p_mismatch = run_ok(
+        &[
+            "predict",
+            "--device",
+            "cpu",
+            "--model",
+            s(&best),
+            "--refine-edges",
+            "--thresholds",
+            s(&saved_th),
+            s(&src_img),
+        ],
+        "--max-det 10",
+    );
+    let mismatch_msg = vs(&p_mismatch.last().unwrap()["thresholds"]["mismatch"]);
+    assert!(mismatch_msg.contains("edge_table"), "{mismatch_msg}");
+}

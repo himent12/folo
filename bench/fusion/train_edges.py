@@ -224,10 +224,58 @@ def fit(
     save(outname)
 
 
-def emit(model, output):
+def quantize_model(model):
+    """Load an edge.npz checkpoint and symmetrically int8-quantize SIDE and BOX weights."""
     state = np.load(model)
     W, b, U, c, P, f = [state[f"arr_{i}"].astype("<f4") for i in range(6)]
-    assert (W.shape, U.shape, P.shape) == ((136, 48), (144, 24), (24, 4))
+    center = state["center"].astype("<f4")
+    gain = state["gain"].astype("<f4")
+    if center.shape != (136,) or gain.shape != (136,):
+        raise ValueError(f"Expected center/gain shape (136,), got {center.shape} and {gain.shape}")
+    if (W.shape, b.shape, U.shape, c.shape, P.shape) != ((136, 48), (48,), (144, 24), (24,), (24, 4)):
+        raise ValueError(f"Unexpected edge network shapes: {(W.shape, b.shape, U.shape, c.shape, P.shape)}")
+    if f.ndim != 1 or len(f) < 1:
+        raise ValueError(f"Expected 1-D offset vector, got shape {f.shape}")
+    for name, arr in [
+        ("center", center),
+        ("gain", gain),
+        ("W", W),
+        ("b", b),
+        ("U", U),
+        ("c", c),
+        ("P", P),
+        ("f", f),
+    ]:
+        if not np.isfinite(arr).all():
+            raise ValueError(f"Non-finite values in `{name}`")
+    if not np.all(gain != 0):
+        raise ValueError("`gain` entries must all be non-zero")
+
+    def quantize(name, weight):
+        s = np.max(np.abs(weight), axis=0) / np.float32(127)
+        if s.dtype != np.float32 or not np.isfinite(s).all() or not np.all(s > 0):
+            raise ValueError(f"Quantization scale for `{name}` must be finite float32 > 0")
+        code = np.rint(weight / s).clip(-127, 127).astype(np.int8)
+        return code, s
+
+    side, side_scale = quantize("side", W)
+    box, box_scale = quantize("box", U)
+    return {
+        "center": center,
+        "gain": gain,
+        "side": side,
+        "side_scale": side_scale,
+        "side_bias": b,
+        "box": box,
+        "box_scale": box_scale,
+        "box_bias": c,
+        "out": P[:, 0].astype("<f4"),
+        "offset": f[:1].astype("<f4"),
+    }
+
+
+def emit(model, output):
+    q = quantize_model(model)
     lines = ["//! Fitted RGB box-edge coefficients. Regenerate via the training script.", ""]
     n = 0
     byte_count = 0
@@ -251,23 +299,20 @@ def emit(model, output):
                 lines.append("    " + ", ".join(map(str, x[i : i + 6])) + ",")
         lines.extend(["];", ""])
 
-    a("CENTER", state["center"])
-    a("GAIN", state["gain"])
-
-    def weight(tag, weight, bias):
-        s = np.max(np.abs(weight), axis=0) / np.float32(127)
-        assert np.all(s > 0) and s.dtype == np.float32
-        code = np.rint(weight / s).clip(-127, 127).astype(np.int8)
-        a(tag, code)
-        a(tag + "_SCALE", s)
-        a(tag + "_BIAS", bias)
-
-    weight("SIDE", W, b)
-    weight("BOX", U, c)
-    a("OUT", P[:, 0])
-    a("OFFSET", f[:1])
+    a("CENTER", q["center"])
+    a("GAIN", q["gain"])
+    a("SIDE", q["side"])
+    a("SIDE_SCALE", q["side_scale"])
+    a("SIDE_BIAS", q["side_bias"])
+    a("BOX", q["box"])
+    a("BOX_SCALE", q["box_scale"])
+    a("BOX_BIAS", q["box_bias"])
+    a("OUT", q["out"])
+    a("OFFSET", q["offset"])
     buf = "\n".join(lines).encode()
-    Path(output).write_bytes(buf)
+    out_path = Path(output)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(buf)
     print(
         "parameters",
         n,
@@ -279,6 +324,42 @@ def emit(model, output):
         hashlib.sha256(buf).hexdigest(),
         flush=True,
     )
+
+
+def emit_json(model, output):
+    """Export an edge.npz checkpoint to the runtime Box-Edges v1 JSON schema (`LoadedEdgeTable`)."""
+    q = quantize_model(model)
+    doc = {
+        "version": 1,
+        "center": [float(v) for v in q["center"]],
+        "gain": [float(v) for v in q["gain"]],
+        "side": [[int(v) for v in row] for row in q["side"]],
+        "side_scale": [float(v) for v in q["side_scale"]],
+        "side_bias": [float(v) for v in q["side_bias"]],
+        "box": [[int(v) for v in row] for row in q["box"]],
+        "box_scale": [float(v) for v in q["box_scale"]],
+        "box_bias": [float(v) for v in q["box_bias"]],
+        "out": [float(v) for v in q["out"]],
+        "offset": float(q["offset"][0]),
+    }
+    buf = (json.dumps(doc, separators=(",", ":")) + "\n").encode("utf-8")
+    out_path = Path(output)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(buf)
+    n = sum(arr.size for arr in q.values())
+    byte_count = sum(arr.nbytes for arr in q.values())
+    print(
+        "parameters",
+        n,
+        "stored bytes",
+        byte_count,
+        "json bytes",
+        len(buf),
+        "digest",
+        hashlib.sha256(buf).hexdigest(),
+        flush=True,
+    )
+    return doc
 
 
 def main():
@@ -307,6 +388,19 @@ def main():
     f.add_argument("--batch", type=int, default=1536, help="mini-batch row count, multiple of 4 (default: 1536)")
     f.add_argument("--seed", type=int, default=2316, help="RNG seed (default: 2316)")
     e = cmd.add_parser("export")
+    for c in (f, e):
+        c.add_argument(
+            "--json",
+            action="store_true",
+            help="emit runtime Box-Edges v1 JSON (`LoadedEdgeTable::from_json_file`) instead of `weights.rs`",
+        )
+        c.add_argument(
+            "-o",
+            "--output",
+            type=Path,
+            default=None,
+            help="destination file path (default: `<directory>/weights.rs`, or `<directory>/edges.json` with `--json`; `.json` suffix also selects JSON)",
+        )
     for c in (s, f, e):
         c.add_argument("directory", type=Path)
     a = p.parse_args()
@@ -333,7 +427,17 @@ def main():
             max_box_side=a.max_box_side,
             imgsz=a.imgsz,
         )
-    emit(root / "edge.npz", root / "weights.rs")
+    use_json = a.json or (a.output is not None and a.output.suffix.lower() == ".json")
+    if a.output is not None:
+        dest = a.output
+    elif use_json:
+        dest = root / "edges.json"
+    else:
+        dest = root / "weights.rs"
+    if use_json:
+        emit_json(root / "edge.npz", dest)
+    else:
+        emit(root / "edge.npz", dest)
 
 
 if __name__ == "__main__":

@@ -94,6 +94,7 @@ impl Predictor {
         target: [u32; 2],
         edges: bool,
     ) -> Result<Vec<Prediction>> {
+        self.check_edge_table(edges)?;
         if imgs.is_empty() {
             return Ok(Vec::new());
         }
@@ -144,6 +145,7 @@ impl Predictor {
     }
 
     fn predict_views(&self, imgs: &[Image], views: ViewSet) -> Result<(Vec<Prediction>, Vec<Option<usize>>)> {
+        self.check_edge_table(false)?;
         if self.cfg.tta_hflip {
             return self.predict_views_hflip(imgs, views);
         }
