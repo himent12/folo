@@ -12,9 +12,10 @@ use folo_nn::io::ModelFile;
 use crate::error::{Error, Result};
 use crate::loss::DistillAssignment;
 use crate::loss::distill::{
-    DistillConfig, DistillLoss, DistillTargets, TeacherView, cross_kd_loss_fused_with_context,
-    cross_kd_loss_with_context, distill_loss_fused_with_context, distill_loss_with_context, fused_supported,
-    gt_verify_weights_cpu, iou_distill_loss,
+    DistillConfig, DistillLoss, DistillTargets, TeacherView, cross_kd_loss_fused_device,
+    cross_kd_loss_fused_with_context, cross_kd_loss_with_context, distill_loss_fused_device,
+    distill_loss_fused_with_context, distill_loss_with_context, fused_supported, gt_verify_weights_cpu,
+    iou_distill_loss, iou_distill_loss_with_inv_normaliser,
 };
 use crate::model::v2::CrossKdFeatures;
 use crate::model::{Detector, HeadMode};
@@ -533,6 +534,70 @@ impl TeacherBatch {
             return Ok(None);
         }
         Ok(Some(iou_distill_loss(student_iou_raw, iou_prob, anchor_w, tss, cfg.iou_gain)?))
+    }
+
+    pub(super) fn iou_loss_device(
+        &self,
+        student_iou_raw: &Tensor,
+        inv_tss: &Tensor,
+        cfg: &DistillConfig,
+    ) -> Result<Option<Tensor>> {
+        let Some((iou_prob, anchor_w)) = &self.iou else {
+            return Ok(None);
+        };
+        if cfg.iou_gain == 0.0 {
+            return Ok(None);
+        }
+        Ok(Some(iou_distill_loss_with_inv_normaliser(
+            student_iou_raw,
+            iou_prob,
+            anchor_w,
+            inv_tss,
+            cfg.iou_gain,
+        )?))
+    }
+
+    fn eval_loss_device(
+        &self,
+        (bx, cx): (&Tensor, &Tensor),
+        inv_tss: &Tensor,
+        cfg: &DistillConfig,
+        asg: Option<&folo_gpu::detect::Assignment>,
+        cross: bool,
+    ) -> Result<(Tensor, Tensor)> {
+        let want_verify = cfg.gt_verify && (!cross || cfg.cross_kd_gain > 0.0);
+        let TeacherBatchKind::Raw { box_raw: tb, cls_raw: tc, .. } = &self.kind else {
+            return Err(Error::Config("internal: device distillation called on host teacher targets".into()));
+        };
+        if want_verify && asg.is_none() {
+            return Err(Error::Config("distill.gt_verify requires the supervised assignment".into()));
+        }
+        if cross {
+            Ok(cross_kd_loss_fused_device(bx, cx, tb, tc, inv_tss, cfg, asg)?)
+        } else {
+            Ok(distill_loss_fused_device(bx, cx, tb, tc, inv_tss, cfg, asg)?)
+        }
+    }
+
+    pub(super) fn loss_device(
+        &self,
+        bx: &Tensor,
+        cx: &Tensor,
+        inv_tss: &Tensor,
+        cfg: &DistillConfig,
+        asg: Option<&folo_gpu::detect::Assignment>,
+    ) -> Result<(Tensor, Tensor)> {
+        self.eval_loss_device((bx, cx), inv_tss, cfg, asg, false)
+    }
+
+    pub(super) fn cross_loss_device(
+        &self,
+        cross_out: &TeacherOutput,
+        inv_tss: &Tensor,
+        cfg: &DistillConfig,
+        asg: Option<&folo_gpu::detect::Assignment>,
+    ) -> Result<(Tensor, Tensor)> {
+        self.eval_loss_device((&cross_out.box_raw, &cross_out.cls_raw), inv_tss, cfg, asg, true)
     }
 
     fn eval_loss(

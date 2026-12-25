@@ -141,7 +141,7 @@ pub(crate) fn decode_device_loss_values(st: &[f32]) -> (f32, LossItems, usize, f
 
 /// Unpack pre-downloaded GPU assignment buffers (`picks`, `slots`) into a host [`BatchAssignment`].
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn assignment_from_device_slices(
+fn assignment_from_device_slices(
     batch: usize,
     num_anchors: usize,
     num_classes: usize,

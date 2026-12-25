@@ -37,7 +37,8 @@
 //!   differentiable `fdr_summary_bwd` and `fdr_film_silu` training kernels), and `vision/ws_repconv.rs`:
 //!   fused `WsQARepConv3x3` weight-space folding forward & backward; `peak_suppress.rs`: fused `3×3`
 //!   peak-preserving lateral suppression forward and atomic-free backward; `detect.rs`: the assigner and
-//!   detection loss; `detect_sites.rs`: candidate-first detection; `distill.rs`: fused class + DFL KL
+//!   detection loss; `detect_aux.rs`: fused IoU-quality and GO-LSD losses on device `Assignment`;
+//!   `detect_sites.rs`: candidate-first detection; `distill.rs`: fused class + DFL KL
 //!   distillation; `distill_feat.rs`: fused CWD neck feature KL and masked VFM cosine distillation.
 //!
 //! Modules only the tensor wrapper (and the benches) call: `elementwise.rs` (unary, broadcasting binary and bias +
@@ -50,6 +51,7 @@ pub mod cast_many;
 pub mod conv;
 pub mod coop;
 pub mod detect;
+pub mod detect_aux;
 pub mod detect_sites;
 pub mod distill;
 pub mod distill_feat;
@@ -105,6 +107,7 @@ pub(crate) fn all_defs() -> impl Iterator<Item = &'static KernelDef> {
         conv::DEFS,
         coop::DEFS,
         detect::DEFS,
+        detect_aux::DEFS,
         detect_sites::DEFS,
         distill::DEFS,
         distill_feat::DEFS,

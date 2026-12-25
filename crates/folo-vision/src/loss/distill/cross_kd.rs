@@ -7,8 +7,8 @@
 use folo_core::{DType, Error, Result, Tensor};
 
 use super::{
-    DistillConfig, DistillLoss, DistillTargets, MAX_GAIN, distill_loss_fused_with_context,
-    distill_loss_with_context,
+    DistillConfig, DistillLoss, DistillTargets, MAX_GAIN, distill_loss_fused_device,
+    distill_loss_fused_with_context, distill_loss_with_context,
 };
 use crate::loss::invalid;
 
@@ -158,4 +158,62 @@ pub fn cross_kd_loss_fused_with_context(
             distill_loss_fused_with_context(bx, cx, teacher_box, teacher_cls, target_score_sum, eff, gt_asg)
         },
     )
+}
+
+/// Zero-sync device-normalised variant of [`cross_kd_loss_fused_with_context`], scaling `total` on
+/// device by `inv_normaliser` and returning `(scaled_total, raw_stats)`.
+pub fn cross_kd_loss_fused_device(
+    student_cross_box: &Tensor,
+    student_cross_cls: &Tensor,
+    teacher_box: &Tensor,
+    teacher_cls: &Tensor,
+    inv_normaliser: &Tensor,
+    cfg: &DistillConfig,
+    gt_asg: Option<&folo_gpu::detect::Assignment>,
+) -> Result<(Tensor, Tensor)> {
+    const OP: &str = "cross_kd_loss_fused_device";
+    if !(0.0..=MAX_GAIN).contains(&cfg.cross_kd_gain) {
+        return Err(invalid(format!(
+            "cross_kd_loss: cross_kd_gain must be in 0..={MAX_GAIN}, got {}",
+            cfg.cross_kd_gain
+        )));
+    }
+    let (bx, cx) = (as_f32_student(student_cross_box)?, as_f32_student(student_cross_cls)?);
+    if cfg.cross_kd_gain == 0.0 {
+        let dev = bx.device();
+        if inv_normaliser.device() != dev {
+            return Err(Error::DeviceMismatch { op: OP, lhs: dev, rhs: inv_normaliser.device() });
+        }
+        if inv_normaliser.dtype() != DType::F32 {
+            return Err(Error::DTypeMismatch { op: OP, expected: DType::F32, got: inv_normaliser.dtype() });
+        }
+        if !inv_normaliser.dims().is_empty() {
+            return Err(invalid(format!(
+                "{OP}: inv_normaliser {:?} must be a rank-0 scalar",
+                inv_normaliser.dims()
+            )));
+        }
+        let ((b, nc, a), (b2, ch, a2)) = (cx.dims3()?, bx.dims3()?);
+        if (b2, a2) != (b, a)
+            || ch == 0
+            || !ch.is_multiple_of(4)
+            || teacher_box.dims() != [b, ch, a]
+            || teacher_cls.dims() != [b, nc, a]
+        {
+            return Err(invalid(format!(
+                "{OP}: student box {} / cls {} do not match teacher {} / {}",
+                bx.shape(),
+                cx.shape(),
+                teacher_box.shape(),
+                teacher_cls.shape()
+            )));
+        }
+        return Ok((zero_cross_loss(&bx, &cx)?.total, Tensor::zeros_with([4], DType::F32, dev)?));
+    }
+    let eff = DistillConfig {
+        cls_gain: cfg.cls_gain * cfg.cross_kd_gain,
+        dfl_gain: cfg.dfl_gain * cfg.cross_kd_gain,
+        ..cfg.clone()
+    };
+    distill_loss_fused_device(&bx, &cx, teacher_box, teacher_cls, inv_normaliser, &eff, gt_asg)
 }

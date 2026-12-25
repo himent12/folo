@@ -18,11 +18,14 @@ use super::terms::sum_fixed_order;
 
 pub use adapters::DistillAdapters;
 pub use cross_kd::{
-    cross_kd_loss, cross_kd_loss_fused, cross_kd_loss_fused_with_context, cross_kd_loss_with_context,
+    cross_kd_loss, cross_kd_loss_fused, cross_kd_loss_fused_device, cross_kd_loss_fused_with_context,
+    cross_kd_loss_with_context,
 };
 pub use cwd::cwd_loss;
-pub use fused::{distill_loss_fused, distill_loss_fused_with_context, fused_supported};
-pub use iou::iou_distill_loss;
+pub use fused::{
+    distill_loss_fused, distill_loss_fused_device, distill_loss_fused_with_context, fused_supported,
+};
+pub use iou::{iou_distill_loss, iou_distill_loss_with_inv_normaliser};
 pub use vfm::{vfm_cosine_loss, vfm_p4_cosine_loss, vfm_p5_cosine_loss};
 
 /// Default CWD spatial softmax temperature (`4.0`).

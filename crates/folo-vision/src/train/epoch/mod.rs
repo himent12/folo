@@ -1,6 +1,8 @@
 //! One training epoch (docs/MODEL.md §8.3): batches, forward, loss, backward, optimizer step, events, and ETA.
 
 mod step;
+#[cfg(test)]
+mod tests;
 
 use std::time::Instant;
 
@@ -217,11 +219,13 @@ impl Trainer {
                 .map(|(ab, ac)| Ok::<_, Error>((ab.to_dtype(DType::F32)?, ac.to_dtype(DType::F32)?)))
                 .transpose()?;
             let can_pipe = ctx.is_some()
-                && teacher_batch.is_none()
-                && !vfm_preds.has_any()
-                && !(loss_cfg.golsd_weight > 0.0 && !det_out.aux_box_raw.is_empty())
+                && teacher_batch.as_ref().is_none_or(|t| !t.is_host_targets())
+                && cross_out.as_ref().is_none_or(|co| {
+                    co.box_raw.device() == self.device && co.cls_raw.device() == self.device
+                })
                 && box_raw.device() == self.device
                 && det_out.iou_raw.as_ref().is_none_or(|t| t.device() == self.device)
+                && det_out.aux_box_raw.iter().all(|t| t.device() == self.device)
                 && device_loss_supported(&box_raw, &loss_cfg)
                 && aux_head_out
                     .as_ref()
@@ -245,15 +249,24 @@ impl Trainer {
                 o2o_cfg: &o2o_cfg,
                 snapshot: &snapshot,
             };
+            let vfm_inputs = VfmStepInputs::zip(vfm_preds, vfm_batch);
             let step = if can_pipe {
-                self.run_pipelined_step(ctx.as_ref().expect("checked"), inp)?
+                self.run_pipelined_step(
+                    ctx.as_ref().expect("checked"),
+                    inp,
+                    teacher_batch,
+                    student_pyramid,
+                    vfm_inputs,
+                    cross_out,
+                    need_kd_asg,
+                )?
             } else {
                 self.run_standard_step(
                     ctx.as_ref(),
                     inp,
                     teacher_batch,
                     student_pyramid,
-                    VfmStepInputs::zip(vfm_preds, vfm_batch),
+                    vfm_inputs,
                     cross_out,
                     need_kd_asg,
                 )?

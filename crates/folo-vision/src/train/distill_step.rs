@@ -64,10 +64,6 @@ impl VfmStepPreds {
     pub(super) fn none() -> Self {
         Self { p5: None, p4: None }
     }
-
-    pub(super) fn has_any(&self) -> bool {
-        self.p5.is_some() || self.p4.is_some()
-    }
 }
 
 /// Paired projected student features and detached VFM `(target, mask)` tensors for P5 and/or P4.
