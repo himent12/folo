@@ -62,14 +62,17 @@ for (var idx = lid; idx < 324u; idx += 256u) {\n\
   let ly = idx / 18u; let lx = idx - ly * 18u;\n\
   let sy = i32(ty0 + ly) - 1; let sx = i32(tx0 + lx) - 1;\n\
   if (sy >= 0 && sy < i32(h) && sx >= 0 && sx < i32(w)) { sh_z[idx] = CL(CLS[base + u32(sy) * w + u32(sx)]); }\n\
-  else { sh_z[idx] = bitcast<f32>(0xff800000u); }\n\
+  else { sh_z[idx] = 0.0; }\n\
 }\n";
 
 const MAX3X3_SH_Z18: &str = "\
-let r0 = ly * 18u + lx; var best = bitcast<f32>(0xff800000u);\n\
-for (var dy = 0u; dy < 3u; dy++) {\n\
+let z = sh_z[(ly + 1u) * 18u + (lx + 1u)]; var best = z;\n\
+let y0 = select(0u, 1u, iy == 0u); let y1 = select(3u, 2u, iy + 1u >= h);\n\
+let x0 = select(0u, 1u, ix == 0u); let x1 = select(3u, 2u, ix + 1u >= w);\n\
+let r0 = ly * 18u + lx;\n\
+for (var dy = y0; dy < y1; dy++) {\n\
   let row = r0 + dy * 18u;\n\
-  for (var dx = 0u; dx < 3u; dx++) {\n\
+  for (var dx = x0; dx < x1; dx++) {\n\
     let v = sh_z[row + dx]; if (v > best || (isnan1(v) && !isnan1(best))) { best = v; }\n\
   }\n\
 }\n";
@@ -109,7 +112,7 @@ fn gen_fwd(spec: &Spec) -> String {
            {TILE_HDR}if (valid) {{ {LOAD_SH_Z18} }} workgroupBarrier(); if (!valid) {{ return; }}\n\
            let lx = lid & 15u; let ly = lid >> 4u; let iy = ty0 + ly; let ix = tx0 + lx;\n\
            if (iy < h && ix < w) {{\n\
-             {MAX3X3_SH_Z18}let z = sh_z[(ly + 1u) * 18u + (lx + 1u)];\n\
+             {MAX3X3_SH_Z18}\
              let g = sigmoid_f(GL(GATE[(b_idx * h + iy) * w + ix]));\n\
              let a = softplus_safe(AL(ALPHA[c_idx]));\n\
              OUT[base + iy * w + ix] = COUT(z - ((best - z) * g) * a);\n\
@@ -165,7 +168,7 @@ fn gen_bwd_cls_impl(spec: &Spec, write_alpha: bool) -> String {
                let ly = idx / 18u; let lx = idx - ly * 18u; let py = i32(ty0 + ly) - 1; let px = i32(tx0 + lx) - 1;\n\
                if (py < 0 || py >= i32(h) || px < 0 || px >= i32(w)) {{ sh_idx[idx] = 0xffffffffu; }}\n\
                else {{\n\
-                 var best = bitcast<f32>(0xff800000u); var bi = 0xffffffffu;\n\
+                 var best = 0.0; var bi = 0xffffffffu;\n\
                  for (var ky = 0u; ky < 3u; ky++) {{\n\
                    let ny = py + i32(ky) - 1; if (ny < 0 || ny >= i32(h)) {{ continue; }}\n\
                    let zrow = (ly + ky) * 20u + lx;\n\
@@ -210,7 +213,7 @@ fn gen_bwd_alpha_part(spec: &Spec) -> String {
            {TILE_HDR}if (valid) {{ {LOAD_SH_Z18} }} workgroupBarrier();\n\
            let lx = lid & 15u; let ly = lid >> 4u; let iy = ty0 + ly; let ix = tx0 + lx; var alpha_term = 0.0;\n\
            if (valid && iy < h && ix < w) {{\n\
-             {MAX3X3_SH_Z18}let z = sh_z[(ly + 1u) * 18u + (lx + 1u)]; let off = iy * w + ix;\n\
+             {MAX3X3_SH_Z18}let off = iy * w + ix;\n\
              alpha_term = -(DYL(GRAD[base + off]) * sigmoid_f(GL(GATE[b_idx * hw + off]))) * (best - z);\n\
            }}\n\
            {ALPHA_FINISH}\
@@ -258,7 +261,7 @@ fn gen_bwd_gate(spec: &Spec) -> String {
              let base = (b_idx * c_dim + c_idx) * hw;\n\
              if (valid) {{ {LOAD_SH_Z18} }} workgroupBarrier();\n\
              if (in_px) {{\n\
-               {MAX3X3_SH_Z18}let z = sh_z[(ly + 1u) * 18u + (lx + 1u)];\n\
+               {MAX3X3_SH_Z18}\
                acc -= (DYL(GRAD[base + iy * w + ix]) * softplus_safe(AL(ALPHA[c_idx]))) * (best - z);\n\
              }}\n\
              workgroupBarrier();\n\
@@ -619,5 +622,29 @@ mod tests {
         // 65535 * 65537 == 2^32 - 1 == u32::MAX (collides with `0xffffffffu` sentinel in `sh_idx`).
         assert!(matches!(validate_cfg(&ctx, mk(65_535, 65_537), "peak_suppress"), Err(GpuError::Limit(_))));
         assert!(validate_cfg(&ctx, mk(65_535, 65_536), "peak_suppress").is_ok());
+    }
+
+    #[test]
+    fn peak_suppress_wgsl_avoids_const_nonfinite_bitcasts() {
+        let spec = Spec::new()
+            .f16(false)
+            .bool("C_F16", false)
+            .bool("A_F16", false)
+            .bool("G_F16", false)
+            .bool("DY_F16", false);
+        for wgsl in [
+            gen_fwd(&spec),
+            gen_bwd_cls_impl(&spec, false),
+            gen_bwd_cls_impl(&spec, true),
+            gen_bwd_alpha_part(&spec),
+            gen_bwd_alpha_reduce(&spec),
+            gen_bwd_gate(&spec),
+        ] {
+            assert!(!wgsl.contains("bitcast<f32>(0xff800000u)"), "const-eval -Inf forbidden by Tint");
+            assert!(!wgsl.contains("bitcast<f32>(0x7f800000u)"), "const-eval +Inf forbidden by Tint");
+            assert!(!wgsl.contains("bitcast<f32>(0x7fc00000u)"), "const-eval NaN forbidden by Tint");
+            assert!(!wgsl.contains("0xff800000u"), "PeakSuppress should not rely on -Inf sentinels");
+            assert!(!wgsl.contains("neg_inf"), "PeakSuppress should not materialize runtime -Inf");
+        }
     }
 }

@@ -134,8 +134,7 @@ fn gen_fwd_coop(spec: &Spec, save_lse: bool) -> String {
          \x20 let r_loc = lane >> 1u; let half = lane & 1u;\n\
          \x20 let q_row = q0 + sg * 16u + r_loc;\n\
          \x20 let q_base_g = bh * n_q * {hd}u; let kv_base_g = bh * n_kv * {hd}u;\n\
-         \x20 let s_base = sg * 512u; let p_base = sg * {}u;\n\
-         \x20 let neg_inf = bitcast<f32>(0xff800000u); let qnan = bitcast<f32>(0x7fc00000u);",
+         \x20 let s_base = sg * 512u; let p_base = sg * {}u;",
         n_sg - 1,
         16 * STRIDE_C
     );
@@ -153,7 +152,10 @@ fn gen_fwd_coop(spec: &Spec, save_lse: bool) -> String {
 
     // Per-lane F32 online softmax state and O accumulator (HD / 2 floats per lane).
     let acc_len = hd / 2;
-    let _ = writeln!(s, "  var m_i = neg_inf; var l_i = 0.0;\n  var o_acc: array<f32, {acc_len}>;");
+    let _ = writeln!(
+        s,
+        "  var has_m = false; var m_i = 0.0; var l_i = 0.0;\n  var o_acc: array<f32, {acc_len}>;"
+    );
     for i in 0..acc_len {
         let _ = writeln!(s, "  o_acc[{i}] = 0.0;");
     }
@@ -203,22 +205,25 @@ fn gen_fwd_coop(spec: &Spec, save_lse: bool) -> String {
     let causal_cond = if causal { " && (k_col <= past + q_row)" } else { "" };
     let _ = writeln!(
         s,
-        "    var sc: array<f32, 16>; var m_loc = neg_inf; var any_nan = 0u;\n\
+        "    var sc: array<f32, 16>; var has_loc = 0u; var m_loc = 0.0; var any_nan = 0u;\n\
          \x20   let s_row = s_base + r_loc * 32u + half * 16u;\n\
          \x20   for (var c = 0u; c < 16u; c += 1u) {{\n\
          \x20     let k_col = k0 + half * 16u + c;\n\
          \x20     let ok = (k_col < n_kv){causal_cond};\n\
          \x20     let sv = Ss[s_row + c] * scale;\n\
-         \x20     sc[c] = select(neg_inf, sv, ok);\n\
-         \x20     if (ok) {{ if (isnan1(sv)) {{ any_nan = 1u; }} else {{ m_loc = max(m_loc, sv); }} }}\n\
+         \x20     sc[c] = select(0.0, sv, ok);\n\
+         \x20     if (ok) {{ if (isnan1(sv)) {{ any_nan = 1u; has_loc = 1u; }} else if (has_loc == 0u) {{ m_loc = sv; has_loc = 1u; }} else {{ m_loc = max(m_loc, sv); }} }}\n\
          \x20   }}\n\
-         \x20   let m_pair = max(m_loc, subgroupShuffleXor(m_loc, 1u));\n\
+         \x20   let other_has = subgroupShuffleXor(has_loc, 1u);\n\
+         \x20   let other_m = subgroupShuffleXor(m_loc, 1u);\n\
+         \x20   let has_blk = (has_loc | other_has) != 0u;\n\
+         \x20   let m_pair = select(select(0.0, other_m, other_has != 0u), select(m_loc, max(m_loc, other_m), other_has != 0u), has_loc != 0u);\n\
          \x20   let blk_nan = (any_nan | subgroupShuffleXor(any_nan, 1u)) != 0u;\n\
-         \x20   let m_blk = select(m_pair, qnan, blk_nan);\n\
-         \x20   let has_blk = blk_nan || (bitcast<u32>(m_blk) != 0xff800000u);\n\
-         \x20   let m_new = select(m_i, max_nan(m_i, m_blk), has_blk);\n\
-         \x20   let m_i_neginf = bitcast<u32>(m_i) == 0xff800000u;\n\
-         \x20   let alpha = select(1.0, select(exp(m_i - m_new), 0.0, m_i_neginf), has_blk);\n\
+         \x20   var m_blk = m_pair;\n\
+         \x20   if (blk_nan) {{ m_blk = qnan_f(); }}\n\
+         \x20   let m_new = select(m_i, select(m_blk, max_nan(m_i, m_blk), has_m), has_blk);\n\
+         \x20   let m_i_neginf = !has_m || (bitcast<u32>(m_i) == 0xff800000u);\n\
+         \x20   let alpha = select(1.0, select(exp(select(m_new, m_i, !m_i_neginf) - m_new), 0.0, m_i_neginf), has_blk);\n\
          \x20   let m_new_nan = isnan1(m_new);\n\
          \x20   var l_loc = 0.0;\n\
          \x20   let p_row = p_base + r_loc * {STRIDE_C}u + half * 16u;\n\
@@ -226,11 +231,11 @@ fn gen_fwd_coop(spec: &Spec, save_lse: bool) -> String {
          \x20     let k_col = k0 + half * 16u + c;\n\
          \x20     let ok = (k_col < n_kv){causal_cond};\n\
          \x20     let valid_p = has_blk && ok && (m_new_nan || bitcast<u32>(sc[c]) != 0xff800000u);\n\
-         \x20     let p = select(0.0, exp(sc[c] - m_new), valid_p);\n\
+         \x20     let p = select(0.0, exp(select(m_new, sc[c], valid_p) - m_new), valid_p);\n\
          \x20     l_loc += p; Ps[p_row + c] = f16(p);\n\
          \x20   }}\n\
          \x20   let l_blk = l_loc + subgroupShuffleXor(l_loc, 1u);\n\
-         \x20   l_i = l_i * alpha + l_blk; m_i = m_new;"
+         \x20   l_i = l_i * alpha + l_blk; m_i = m_new; has_m = has_m || has_blk;"
     );
     for i in 0..acc_len {
         let _ = writeln!(s, "    o_acc[{i}] *= alpha;");
@@ -323,7 +328,7 @@ fn gen_fwd_coop(spec: &Spec, save_lse: bool) -> String {
     if save_lse {
         let _ = writeln!(
             s,
-            "    if (half == 0u) {{ LSE[bh * n_q + q_row] = select(m_i + log(l_i), neg_inf, empty); }}"
+            "    if (half == 0u) {{ if (empty) {{ LSE[bh * n_q + q_row] = neg_inf_f(); }} else {{ LSE[bh * n_q + q_row] = m_i + log(l_i); }} }}"
         );
     }
     let _ = writeln!(s, "  }}\n}}");

@@ -3,12 +3,15 @@
 //! `iou_head`, `o2o`), quantized `int8`, `perClassConf` / `confInclusive`, `f16`, concurrent futures,
 //! and invalid input / JSON options rejection.
 
+mod presets;
+
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::pin;
 use std::sync::OnceLock;
 use std::task::{Context, Poll, Waker};
 
+use folo_api::InferencePreset;
 use folo_core::{Tensor, no_grad, rng::Rng};
 use folo_data::{Image, Letterbox, LetterboxOptions, PAD_VALUE};
 use folo_nn::Module;
@@ -116,7 +119,13 @@ fn rgba(w: u32, h: u32) -> Vec<u8> {
 }
 
 fn default_opts() -> DetectOptions {
-    DetectOptions { conf: 0.3, iou: 0.7, max_det: 40, ..Default::default() }
+    DetectOptions {
+        conf: 0.3,
+        iou: 0.7,
+        max_det: 40,
+        preset: Some(InferencePreset::Fast),
+        ..Default::default()
+    }
 }
 
 fn load_det(
@@ -167,6 +176,7 @@ fn tile_opts(opts: &DetectOptions, tile_size: u32) -> TileDetectOptions {
         max_det: opts.max_det,
         per_class_conf: opts.per_class_conf.clone(),
         conf_inclusive: opts.conf_inclusive,
+        preset: opts.preset,
         tile_size: Some(tile_size),
         overlap: Some(0.25),
         full_image: true,
@@ -182,6 +192,7 @@ fn tta_opts(opts: &DetectOptions, scales: Vec<f32>) -> TtaDetectOptions {
         max_det: opts.max_det,
         per_class_conf: opts.per_class_conf.clone(),
         conf_inclusive: opts.conf_inclusive,
+        preset: opts.preset,
         hflip: true,
         scales,
         ..Default::default()
@@ -274,7 +285,7 @@ fn cpu_v1_single_tiled_tta_json_and_scratch_reuse() {
     let v = serde_json::to_value(&res).unwrap();
     let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
     keys.sort_unstable();
-    assert_eq!(keys, ["backend", "boxes", "device", "image", "model_id", "timing"]);
+    assert_eq!(keys, ["backend", "boxes", "device", "effective", "image", "model_id", "timing"]);
     let info = det.info();
     assert_eq!(
         (
@@ -383,7 +394,13 @@ fn check_folo2_and_thresholds(backend: BackendChoice) {
             &img,
             w,
             h,
-            DetectOptions { conf: 0.1, iou: 0.7, max_det: 60, ..Default::default() },
+            DetectOptions {
+                conf: 0.1,
+                iou: 0.7,
+                max_det: 60,
+                preset: Some(InferencePreset::Fast),
+                ..Default::default()
+            },
         ))
         .unwrap()
         .response
@@ -402,6 +419,7 @@ fn check_folo2_and_thresholds(backend: BackendChoice) {
                 max_det: 40,
                 per_class_conf: Some(pc.clone()),
                 conf_inclusive,
+                preset: Some(InferencePreset::Fast),
                 ..Default::default()
             };
             let p = make_predictor(bytes.clone(), is_gpu, false, 128, &co);
@@ -424,15 +442,27 @@ fn check_folo2_and_thresholds(backend: BackendChoice) {
         }
         assert!(!has_box_exact(&pair[0], boundary) && has_box_exact(&pair[1], boundary), "{label}: boundary");
 
-        let zero =
-            DetectOptions { conf: 0.0, iou: 0.7, max_det: 15, conf_inclusive: true, ..Default::default() };
+        let zero = DetectOptions {
+            conf: 0.0,
+            iou: 0.7,
+            max_det: 15,
+            conf_inclusive: true,
+            preset: Some(InferencePreset::Fast),
+            ..Default::default()
+        };
         let pz = make_predictor(bytes, is_gpu, false, 128, &zero);
         assert_eq!(
             pollster::block_on(det.detect(&img, w, h, zero)).unwrap().response.boxes,
             pz.predict(&rgb).unwrap().scored_boxes(pz.classes())
         );
 
-        let base = DetectOptions { conf: 0.55, iou: 0.7, max_det: 40, ..Default::default() };
+        let base = DetectOptions {
+            conf: 0.55,
+            iou: 0.7,
+            max_det: 40,
+            preset: Some(InferencePreset::Fast),
+            ..Default::default()
+        };
         assert_eq!(
             pollster::block_on(det.detect(
                 &img,
@@ -599,7 +629,13 @@ fn gpu_parity_f16_tiled_tta_and_folo2() {
     }
     let gpu = load_det(bytes.clone(), BackendChoice::Webgpu, Some(Precision::F32), 256).unwrap();
     let cpu = load_det(bytes.clone(), BackendChoice::Cpu, Some(Precision::F32), 256).unwrap();
-    let overflow = DetectOptions { conf: 0.0, iou: 0.7, max_det: 50, ..Default::default() };
+    let overflow = DetectOptions {
+        conf: 0.0,
+        iou: 0.7,
+        max_det: 50,
+        preset: Some(InferencePreset::Fast),
+        ..Default::default()
+    };
     for (lbl, w, h, o) in [("single", 160, 224, default_opts()), ("overflow", 256, 256, overflow)] {
         let img = rgba(w, h);
         let g = pollster::block_on(gpu.detect(&img, w, h, o.clone())).unwrap();

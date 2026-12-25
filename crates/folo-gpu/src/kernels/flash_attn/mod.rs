@@ -68,9 +68,12 @@ pub struct FlashAttnGradOut<'a> {
 }
 
 /// Fast-math-safe WGSL helpers for NaN propagation and valid-LSE checks in FlashAttention kernels.
+/// Runtime `let bits` avoids WGSL const-evaluation rejection of non-finite `bitcast<f32>` in Chrome Dawn/Tint.
 pub(super) const WGSL_FLASH_HELPERS: &str = "\
 fn isnan1(v: f32) -> bool { return (bitcast<u32>(v) & 0x7fffffffu) > 0x7f800000u; }\n\
-fn max_nan(a: f32, b: f32) -> f32 { return select(max(a, b), bitcast<f32>(0x7fc00000u), isnan1(a) || isnan1(b)); }\n\
+fn neg_inf_f() -> f32 { let bits = 0xff800000u; return bitcast<f32>(bits); }\n\
+fn qnan_f() -> f32 { let bits = 0x7fc00000u; return bitcast<f32>(bits); }\n\
+fn max_nan(a: f32, b: f32) -> f32 { if (isnan1(a) || isnan1(b)) { return qnan_f(); } return max(a, b); }\n\
 fn lse_valid(l: f32) -> bool { return isnan1(l) || !(l <= -1e37); }\n";
 
 /// All fixed kernel definitions in this module, registered in `kernels::all_defs`.
@@ -358,6 +361,49 @@ mod tests {
                 FlashAttnConfig { n_q: 4, n_kv: 4, causal, past_len: usize::MAX, ..cfg_empty_kv };
             let (norm_cfg, _, _) = validate_common(&ctx, cfg_huge_past, "test").unwrap();
             assert!(!norm_cfg.causal && norm_cfg.past_len == 0);
+        }
+    }
+
+    #[test]
+    fn flash_attn_wgsl_avoids_const_nonfinite_bitcasts() {
+        use crate::pipeline::{Source, Spec};
+
+        let forbidden =
+            ["bitcast<f32>(0xff800000u)", "bitcast<f32>(0x7f800000u)", "bitcast<f32>(0x7fc00000u)"];
+        for def in DEFS {
+            let Source::Generated(gen_fn) = def.source else { continue };
+            for (sg, causal, x_f16) in [(false, false, false), (true, true, false), (true, false, true)] {
+                let spec = Spec::new()
+                    .u32("REGS", 4)
+                    .u32("BR", 16)
+                    .u32("BC", 16)
+                    .u32("BQ", 16)
+                    .u32("HD", 64)
+                    .bool("X_F16", x_f16)
+                    .bool("CAUSAL", causal)
+                    .bool("OUT_BNHD", true)
+                    .bool("NEED_DK", true)
+                    .bool("NEED_DV", true)
+                    .f16(x_f16)
+                    .subgroups(sg);
+                let wgsl = gen_fn(&spec);
+                for pat in forbidden {
+                    assert!(
+                        !wgsl.contains(pat),
+                        "{} (sg={sg}, causal={causal}, f16={x_f16}) contains const-eval non-finite {pat}",
+                        def.name
+                    );
+                }
+                if matches!(def.name, "flash_attn_fwd_scalar" | "flash_attn_fwd_gen" | "flash_attn_fwd_coop")
+                {
+                    let main_body = wgsl.split("fn main(").nth(1).expect("main entry");
+                    assert!(
+                        !main_body.contains("neg_inf_f()"),
+                        "{} inference shader should not materialize -Inf",
+                        def.name
+                    );
+                }
+            }
         }
     }
 }

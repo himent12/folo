@@ -315,12 +315,35 @@ fn check_nonneg_f32_keys(map: &Map<String, Value>, keys: &[&str]) -> Result<(), 
 }
 
 pub(crate) fn validate_option_f64_ranges(map: &Map<String, Value>) -> Result<(), String> {
-    for key in ["conf", "iou", "mergeThreshold", "mergeIou"] {
+    for key in ["conf", "iou", "fusionIou", "iouRankBlend", "mergeThreshold", "mergeIou"] {
         check_f64_unit_closed(map, key)?;
     }
-    for key in ["overlap", "overlapX", "overlapY"] {
+    for key in ["overlap", "overlapX", "overlapY", "iouAlpha"] {
         check_f64_half_open(map, key)?;
     }
+    if let Some(sigma) =
+        map.get("nmsKind").and_then(Value::as_object).and_then(|o| o.get("sigma")).and_then(Value::as_f64)
+        && (!sigma.is_finite() || sigma <= 0.0 || (sigma as f32) <= 0.0 || !(sigma as f32).is_finite())
+    {
+        return Err(format!("invalid options: nmsKind.sigma must be finite and > 0, got {sigma}"));
+    }
+    if let Some(f) = map_f64(map, "budgetMs")
+        && (!f.is_finite() || f <= 0.0)
+    {
+        return Err(format!("invalid options: budgetMs must be finite and > 0, got {f}"));
+    }
+    if let Some(f) = map_f64(map, "warmup")
+        && (!f.is_finite()
+            || f < 0.0
+            || f > folo_vision::preset::MAX_PROFILE_WARMUP as f64
+            || f.fract() != 0.0)
+    {
+        return Err(format!(
+            "invalid options: warmup must be an integer in 0..={}, got {f}",
+            folo_vision::preset::MAX_PROFILE_WARMUP
+        ));
+    }
+    check_bounded_int(map, "repeats", folo_vision::preset::MAX_PROFILE_REPEATS)?;
     if let Some(Value::Array(scales)) = map.get("scales") {
         for (i, item) in scales.iter().enumerate() {
             if let Some(f) = item.as_f64()
@@ -817,6 +840,11 @@ mod tests {
                     r#"{"perClassConf":{"0":-1e-12}}"#,
                     r#"{"perClassConf":{"0":"0.5"}}"#,
                     r#"{"perClassConf":{"0":null}}"#,
+                    r#"{"iouRankBlend":1.00000001}"#,
+                    r#"{"iouRankBlend":-1e-12}"#,
+                    r#"{"nmsKind":{"kind":"soft_gaussian","sigma":0}}"#,
+                    r#"{"nmsKind":{"kind":"soft_gaussian","sigma":1e-300}}"#,
+                    r#"{"nmsKind":{"kind":"matrix_gaussian","sigma":1e300}}"#,
                 ],
             ),
             (

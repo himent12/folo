@@ -5,6 +5,8 @@ const DET_NONE: u32 = 0xffffffffu;
 
 fn is_finite_f(x: f32) -> bool { return (bitcast<u32>(x) & 0x7f800000u) != 0x7f800000u; }
 fn is_nan_f(x: f32) -> bool { return (bitcast<u32>(x) & 0x7fffffffu) > 0x7f800000u; }
+// Materialize quiet NaN at runtime (`let` avoids WGSL const-eval rejection of `NaN` in Chrome Dawn/Tint).
+fn qnan_f() -> f32 { let bits = 0x7fc00000u; return bitcast<f32>(bits); }
 
 fn fexp(x: f32) -> f32 {
     let xc = clamp(x, -104.0, 89.0);

@@ -117,8 +117,19 @@ fn gen_fdr_summary(spec: &Spec) -> String {
     } else {
         ("f32", "fn load_box(idx: u32) -> f32 { return BOX[idx]; }\n".to_string())
     };
-    let out_io = scalar_io("YO", "load_yo", Some("store_yo"), out_f16);
-    let binds = emit_binds(&[("BOX", x_ty)], &[("OUT", "YO")]);
+    let (out_io, binds, nan_store_expr) = if out_f16 {
+        (
+            scalar_io("YO", "load_yo", Some("store_yo"), true),
+            emit_binds(&[("BOX", x_ty)], &[("OUT", "YO")]),
+            "store_yo(qnan_f())",
+        )
+    } else {
+        (
+            "fn store_yo(x: f32) -> u32 { return bitcast<u32>(x); }\n".to_string(),
+            emit_binds(&[("BOX", x_ty)], &[("OUT", "u32")]),
+            "0x7fc00000u",
+        )
+    };
     let common = common_prelude("");
 
     let side_loop = if r_cap >= 2 {
@@ -135,8 +146,8 @@ fn gen_fdr_summary(spec: &Spec) -> String {
                    m = max(m, x);\n\
                  }}\n\
                  if (has_nan || !is_finite_f(m)) {{\n\
-                   OUT[(b * 8u + side) * hw + p] = store_yo(nan_f);\n\
-                   OUT[(b * 8u + 4u + side) * hw + p] = store_yo(nan_f);\n\
+                   OUT[(b * 8u + side) * hw + p] = {nan_store_expr};\n\
+                   OUT[(b * 8u + 4u + side) * hw + p] = {nan_store_expr};\n\
                    continue;\n\
                  }}\n\
                  var z = 0.0; var dist = 0.0; var su = 0.0;\n\
@@ -151,31 +162,32 @@ fn gen_fdr_summary(spec: &Spec) -> String {
                  }}\n"
         )
     } else {
-        "    let rm = pu(2u);\n\
-             let base = (b * 4u + side) * rm * hw + p;\n\
-             var m = load_box(base);\n\
-             var has_nan = is_nan_f(m);\n\
-             for (var k = 1u; k < rm; k++) {\n\
-               let x = load_box(base + k * hw);\n\
-               has_nan = has_nan || is_nan_f(x);\n\
-               m = max(m, x);\n\
-             }\n\
-             if (has_nan || !is_finite_f(m)) {\n\
-               OUT[(b * 8u + side) * hw + p] = store_yo(nan_f);\n\
-               OUT[(b * 8u + 4u + side) * hw + p] = store_yo(nan_f);\n\
-               continue;\n\
-             }\n\
-             var z = 0.0; var dist = 0.0; var su = 0.0;\n\
-             for (var k = 0u; k < rm; k++) {\n\
-               let u = load_box(base + k * hw) - m;\n\
-               if (u > -103.0) {\n\
-                 let e = fexp(u);\n\
-                 z += e;\n\
-                 dist = fma(e, f32(k), dist);\n\
-                 if (e > 0.0) { su = fma(e, u, su); }\n\
-               }\n\
-             }\n"
-        .to_string()
+        format!(
+            "    let rm = pu(2u);\n\
+                 let base = (b * 4u + side) * rm * hw + p;\n\
+                 var m = load_box(base);\n\
+                 var has_nan = is_nan_f(m);\n\
+                 for (var k = 1u; k < rm; k++) {{\n\
+                   let x = load_box(base + k * hw);\n\
+                   has_nan = has_nan || is_nan_f(x);\n\
+                   m = max(m, x);\n\
+                 }}\n\
+                 if (has_nan || !is_finite_f(m)) {{\n\
+                   OUT[(b * 8u + side) * hw + p] = {nan_store_expr};\n\
+                   OUT[(b * 8u + 4u + side) * hw + p] = {nan_store_expr};\n\
+                   continue;\n\
+                 }}\n\
+                 var z = 0.0; var dist = 0.0; var su = 0.0;\n\
+                 for (var k = 0u; k < rm; k++) {{\n\
+                   let u = load_box(base + k * hw) - m;\n\
+                   if (u > -103.0) {{\n\
+                     let e = fexp(u);\n\
+                     z += e;\n\
+                     dist = fma(e, f32(k), dist);\n\
+                     if (e > 0.0) {{ su = fma(e, u, su); }}\n\
+                   }}\n\
+                 }}\n"
+        )
     };
 
     format!(
@@ -187,15 +199,17 @@ fn gen_fdr_summary(spec: &Spec) -> String {
            let p = i % hw;\n\
            let inv_rm1 = pf(3u);\n\
            let inv_log_r = pf(4u);\n\
-           let nan_f = bitcast<f32>(0x7fc00000u);\n\
            for (var side = 0u; side < 4u; side++) {{\n\
          {side_loop}\
              let inv_z = 1.0 / z;\n\
              let dist_norm = (dist * inv_z) * inv_rm1;\n\
              let ent_raw = log_ge1(z) - su * inv_z;\n\
-             let ent_norm = select(nan_f, max(ent_raw, 0.0) * inv_log_r, is_finite_f(ent_raw));\n\
              OUT[(b * 8u + side) * hw + p] = store_yo(dist_norm);\n\
-             OUT[(b * 8u + 4u + side) * hw + p] = store_yo(ent_norm);\n\
+             if (is_finite_f(ent_raw)) {{\n\
+               OUT[(b * 8u + 4u + side) * hw + p] = store_yo(max(ent_raw, 0.0) * inv_log_r);\n\
+             }} else {{\n\
+               OUT[(b * 8u + 4u + side) * hw + p] = {nan_store_expr};\n\
+             }}\n\
            }}\n\
          }}\n"
     )
@@ -810,6 +824,46 @@ mod tests {
                 DType::F32,
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn detection_wgsl_avoids_const_eval_nan_bitcast() {
+        // Chrome Dawn/Tint rejects const-evaluated non-finite `bitcast<f32>(...)` per WGSL §15.7;
+        // `f32`/`u32` detection and DFL-stats shaders store raw `0x7fc00000u` sentinels directly while
+        // `f16` `fdr_summary` materializes quiet NaN at runtime via `qnan_f()` under non-finite guards.
+        let forbidden =
+            ["bitcast<f32>(0x7fc00000u)", "bitcast<f32>(0x7f800000u)", "bitcast<f32>(0xff800000u)"];
+        let common = include_str!("../../shaders/detect_common.wgsl");
+        assert!(common.contains("fn qnan_f()"), "detect_common.wgsl must define qnan_f()");
+        for pat in forbidden {
+            assert!(!common.contains(pat), "detect_common.wgsl must not const-eval non-finite {pat}");
+        }
+        for (name, src) in [
+            ("detect.wgsl", include_str!("../../shaders/detect.wgsl")),
+            ("sites_decode.wgsl", include_str!("../../shaders/sites_decode.wgsl")),
+            ("dfl_stats.wgsl", include_str!("../../shaders/dfl_stats.wgsl")),
+        ] {
+            for pat in forbidden {
+                assert!(!src.contains(pat), "{name} contains const-evaluated non-finite {pat}");
+            }
+            assert!(src.contains("0x7fc00000u"), "{name} should store raw u32 NaN sentinel");
+            assert!(!src.contains("qnan_f()"), "{name} should avoid NaN float arithmetic");
+        }
+        let fdr_f32 = gen_fdr_summary(&Spec::new().u32("R", 16));
+        for pat in forbidden {
+            assert!(!fdr_f32.contains(pat), "fdr_summary(f32) contains const-evaluated non-finite {pat}");
+        }
+        let fdr_f32_main = fdr_f32.split("fn main(").nth(1).expect("fdr_summary(f32) main");
+        assert!(fdr_f32_main.contains("0x7fc00000u"), "fdr_summary(f32) should store raw u32 NaN sentinel");
+        assert!(!fdr_f32_main.contains("qnan_f()"), "fdr_summary(f32) should avoid NaN float arithmetic");
+        let fdr_f16 = gen_fdr_summary(&Spec::new().f16(true).bool("OUT_F16", true).u32("R", 16));
+        for pat in forbidden {
+            assert!(!fdr_f16.contains(pat), "fdr_summary(f16) contains const-evaluated non-finite {pat}");
+        }
+        assert!(
+            !fdr_f16.contains("let nan_f ="),
+            "fdr_summary(f16) must guard qnan_f() behind non-finite checks"
         );
     }
 }

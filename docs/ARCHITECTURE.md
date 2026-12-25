@@ -170,13 +170,16 @@ Each step names the file and the function or type that does it. Paths are under 
    (`GET /api/models/{id}/weights?format=f16`).
 3. `FoloDetector.load` (`folo-wasm/src/lib.rs`) → `Detector::load` (`detector/mod.rs`): parse the `.folo` file, build
    the fused eval-mode model, place it on WebGPU or the CPU (`auto` checks WebGPU with one small forward pass).
-4. `FoloDetector.detect` / `detectTiled` / `detectTta` → `Detector` (`detector/mod.rs`, `tiled.rs`, `tta.rs`): on
-   WebGPU, strips RGBA into a reusable RGB scratch buffer, runs `Predictor::prepare` (batched for tiles and TTA
-   views, with OOM half-splitting) + forward + `Tensor::detect_candidates`, and awaits the compact candidate readback
-   (`folo_gpu::download_async`: ~28 KiB/image initial readback for the count plus up to 1,024 candidate slots, a
-   second compact readback on overflow, or dense decode fallback); on the CPU, crops/flips/letterboxes RGBA directly
-   into planar `f32` (`folo-wasm/src/simd/`, WASM SIMD128 with reusable `RgbaScratch`) and runs candidate-first /
-   sparse decode. The result is `/api/predict`'s response shape plus `backend`.
+4. `FoloDetector.detect` / `detectTiled` / `detectTta` / `profile` → `Detector` (`detector/mod.rs`, `gpu.rs`,
+   `profile.rs`, `tiled.rs`, `tta.rs`): resolves `fast` / `balanced` / `accurate` presets via
+   `folo_vision::preset::resolve_inference`; on WebGPU, strips RGBA into a reusable RGB scratch buffer, runs
+   `Predictor::prepare` (batched for tiles and TTA views, with OOM half-splitting) + forward +
+   `folo_gpu::detect_candidates_with_stats` / `Tensor::detect_candidates_with_iou`, awaits the compact candidate
+   readback (with inline DFL moments/entropy when SEBF / DFL-Loop / DFL-Rank is active, or dense fallback with
+   `folo_gpu::detect::dfl_stats`), and applies optional single-pass RGB edge refinement; on the CPU,
+   crops/flips/letterboxes RGBA directly into planar `f32` (`folo-wasm/src/simd/`, WASM SIMD128 with reusable
+   `RgbaScratch`), runs candidate-first / sparse decode, and applies optional planar-`f32` edge refinement. Results
+   match `/api/predict` (including `effective`) and `/api/models/{id}/profile`, plus `backend`.
 
 ### A cloud run
 1. `POST /api/runs` with `compute` → `RealStore::start_run` → `run_settings`: `cloud::check_device` and
@@ -216,7 +219,7 @@ Paths are under `crates/` unless they start with `web/`, `apps/` or `site/`. Eac
 | select one detector size from RGB | `folo-vision/src/predict/auto_size/`, `src/val/views.rs`, `folo-data/src/loader/canvas.rs`, `bench/sizing/fit.py` | `predict/auto_size/mod.rs`, `folo-data/tests/loader.rs`, `folo-cli/tests/engine/score.rs` | [Single-pass sizing](notes/auto-size.md) |
 | change paired image inference | `folo-vision/src/tta/paired.rs` (matching and scoring), `predict/paired.rs`, `val/paired.rs`, `folo-cli/src/infer/` | `folo-vision/tests/detect/tile_tta.rs`, `folo-cli/tests/engine/score.rs` | [Paired views](notes/paired-views.md) |
 | adjust box edges after one detector pass | `folo-vision/src/edges/`, `src/val/`, `folo-cli/src/infer/`, `bench/fusion/train_edges.py` | `folo-vision/src/edges/tests.rs`, `src/val/tests.rs`, `folo-cli/tests/engine/score.rs` | [RGB box edges](notes/box-edges.md) |
-| change inference presets or device profiling | `folo-api/src/{presets,inference,validation}.rs`, `folo-vision/src/preset/` (`coco.rs`, `resolve.rs`, `profile.rs`, `mod.rs`), `folo-cli/src/cli/infer.rs`, `folo-cli/src/infer/` (`mod.rs`, `predict.rs`, `profile.rs`), `folo-server/src/{store.rs,store_diag.rs,routes/infer.rs,models/profile.rs,models/eval.rs,models/export.rs,models/weights.rs,real/store.rs,mock/models.rs}`, `folo-mcp/src/{types.rs,proxy.rs,tools/models.rs}` | `folo-api/src/tests.rs`, `folo-vision/tests/detect/presets/` (`mod.rs`, `profile.rs`), `folo-cli/tests/engine/presets.rs`, `folo-server/tests/api/presets.rs`, `folo-cli/tests/mcp/presets.rs` | [VISION.md](VISION.md#inference-presets-and-device-profiling-preset), [CLI.md](CLI.md), [API.md](API.md), [MCP.md](MCP.md) |
+| change inference presets or device profiling | `folo-api/src/{presets,inference,validation}.rs`, `folo-vision/src/preset/` (`coco.rs`, `resolve.rs`, `profile.rs`, `mod.rs`), `folo-cli/src/cli/infer.rs`, `folo-cli/src/infer/` (`mod.rs`, `predict.rs`, `profile.rs`), `folo-server/src/{store.rs,store_diag.rs,routes/infer.rs,models/profile.rs,models/eval.rs,models/export.rs,models/weights.rs,real/store.rs,mock/models.rs}`, `folo-mcp/src/{types.rs,proxy.rs,tools/models.rs}`, `folo-wasm/src/{lib.rs,ts_types.rs,detector/{mod,gpu,options,profile,tiled,tta}.rs}` | `folo-api/src/tests.rs`, `folo-vision/tests/detect/presets/` (`mod.rs`, `profile.rs`), `folo-cli/tests/engine/presets.rs`, `folo-server/tests/api/presets.rs`, `folo-cli/tests/mcp/presets.rs`, `folo-wasm/tests/detector/presets.rs`, `folo-wasm/demo/api-check.ts` | [VISION.md](VISION.md#inference-presets-and-device-profiling-preset), [CLI.md](CLI.md), [API.md](API.md), [MCP.md](MCP.md), [WASM.md](WASM.md) |
 | change four-view image inference | `folo-vision/src/tta/pyramid.rs` (grouping, scoring and refinement), `tta/pyramid/readout/` (optional score and edge corrections), `tta/paired.rs` (matching and fourth-view decision), `predict/paired.rs`, `val/paired.rs`, `folo-cli/src/infer/` | `folo-vision/tests/detect/tile_tta.rs`, `folo-cli/tests/engine/score.rs` | [Four image views](notes/pyramid-views.md), [learning from four views](notes/pyramid-readout.md), [selective fourth view](notes/pyramid-readout.md#selective-fourth-view), [adaptive pair](notes/pyramid-readout.md#choosing-the-second-view) |
 | change World and Omni point forecasts | `folo-world/src/sampler/endpoint.rs`, `folo-omni/src/engine/sampler.rs`, `folo-omni/src/model/dynamics/ode_hoist.rs`, `folo-gpu/src/kernels/vision.rs`, `bench/forecast_controls.py` | `folo-world/tests/model_and_sampler/forecast.rs`, `folo-omni/tests/engine_and_planner/sampler_and_hoist.rs`, `folo-omni/tests/engine_and_planner/twolane_looped_kalman.rs`, `folo-cli/tests/{world,omni}.rs`, `folo-world/benches/endpoint.rs`, `folo-omni/benches/twolane_bench.rs` | [Opposite-noise forecasts](notes/opposite-noise.md) |
 | change the learned RGB feedback loop | `folo-world/src/sampler/motion/`, `folo-gpu/src/kernels/vision/`, `folo-gpu/src/shaders/motion_feedback.wgsl` | `folo-world/tests/gpu.rs`, `folo-omni/tests/engine_and_planner/rollout_and_temporal.rs` | [Motion feedback](notes/motion-feedback.md) |
