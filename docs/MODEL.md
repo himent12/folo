@@ -1365,6 +1365,7 @@ bit-exact `--resume`; never in `ema.*` or exported inference weights).
 | `cwd_temperature` | 4.0 | spatial softmax temperature `T_cwd ∈ [0.05, 100]` for `cwd_loss` (omitted from serde JSON at the default `4.0`) |
 | `vfm_dir` | none | optional `.fvfm` v1 precomputed VFM feature-bank directory, or comma-separated list of directories with identical `(grid_h, grid_w, channels)` (docs/DATA.md, `VfmStore`; required when `vfm_gain > 0`) |
 | `vfm_gain` | 0.0 | opt-in P5 dense VFM cosine distillation gain (`0` to `1e6`; `folo train --vfm-dir` defaults it to `1.0` unless overridden by `--set distill.vfm_gain=...`) |
+| `iou_gain` | 0.0 | opt-in teacher localization-quality IoU-head distillation gain (`0` to `1e6`, omitted from serde JSON at `0.0`); requires a `folo2-*` student with `v2_iou_head = true` and at least one teacher with `iou_head = true` (zero extra inference parameters or latency) |
 
 **Teacher (and multi-teacher ensembles).** Loaded once when the trainer is built (a new run and a resume alike; a missing
 file fails the run with an error naming `distill.teacher`; a resume may also turn distillation on or change it,
@@ -1446,8 +1447,21 @@ of the one-to-many loss: `L = w_m · (L_o2m + B · (λc · L_kc + λd · L_kd)) 
 inside `L_o2m` as above), so the teacher never outweighs the schedule that moves the emphasis to the one-to-one
 branch. For an `o2m` student `L` is the line above.
 
-**Reported.** `λc · L_kc`, `λd · L_kd`, `L_cwd / B` (when `cwd_gain > 0`), and `L_vfm / B` (when `vfm_gain > 0`, without `B`, like §7.4's items) are read
-back once per batch; the epoch logs one line (`epoch E: distillation cls … dfl … [cwd … ][vfm … ]over n batches …` with a detector teacher, or `epoch E: distillation vfm … over n batches …` for standalone VFM),
+**IoU-head localization-quality distillation (`iou_gain > 0`).**
+When `iou_gain > 0`, `Trainer::new` (and `Trainer::resume`) validates that the student is a FOLO v2 detector with
+`v2_iou_head = true` and that at least one frozen teacher in `distill.teacher` has `iou_head = true` (failing closed
+otherwise). On each batch under `no_grad`, `Teacher::batch` computes `p_iou~ = sigmoid(iou_raw_T)` in `F32` (for
+multi-teacher ensembles, averaged equally across all teachers that emit `iou_raw`) and anchor weights
+`w_a = max_c p~[b, c, a]` (`[B, 1, A]`), focusing distillation on object anchors. `iou_distill_loss` then adds the
+anchor-weighted Bernoulli KL in `F32` (matching `L_kc`'s exact KL convention, zero at `sigmoid(iou_raw_S) == p_iou~`):
+```
+L_kiou = (1 / N) · Σ_{b,a} w_a · [ softplus(iou_raw_S) − iou_raw_S · p_iou~ − H(p_iou~) ]
+total  += B · iou_gain · L_kiou,   N = max(tss, 1)
+```
+with gradient `B · iou_gain · w_a · (sigmoid(iou_raw_S) − p_iou~) / N` and zero overhead when `iou_gain == 0`.
+
+**Reported.** `λc · L_kc`, `λd · L_kd`, `L_cwd / B` (when `cwd_gain > 0`), `L_vfm / B` (when `vfm_gain > 0`), and `iou_gain · L_kiou` (when `iou_gain > 0`, without `B`, like §7.4's items) are read
+back once per batch; the epoch logs one line (`epoch E: distillation cls … dfl … [cwd … ][vfm … ][iou … ]over n batches …` with a detector teacher, or `epoch E: distillation vfm … over n batches …` for standalone VFM),
 the means over its finite batches and over their first and last quarter; for an `o2o` student `cls`/`dfl` are not weighted by `w_m`. `LossItems`, the `step` and `epoch` events and the API's
 loss object do not change. A batch whose distillation terms are not finite is a non-finite batch (§8.3).
 

@@ -5,6 +5,7 @@ mod adapters;
 mod cross_kd;
 mod cwd;
 mod fused;
+mod iou;
 #[cfg(test)]
 mod tests;
 mod vfm;
@@ -21,6 +22,7 @@ pub use cross_kd::{
 };
 pub use cwd::cwd_loss;
 pub use fused::{distill_loss_fused, distill_loss_fused_with_context, fused_supported};
+pub use iou::iou_distill_loss;
 pub use vfm::{vfm_cosine_loss, vfm_p5_cosine_loss};
 
 /// Default CWD spatial softmax temperature (`4.0`).
@@ -75,6 +77,10 @@ pub struct DistillConfig {
     /// Precomputed VFM P5 cosine feature distillation gain (`0.0` = disabled; `0.0..=MAX_GAIN`).
     #[serde(skip_serializing_if = "is_zero_f32")]
     pub vfm_gain: f32,
+    /// Opt-in localization-quality IoU-head distillation gain (`0.0` = disabled; requires a FOLO v2
+    /// student with `iou_head = true` and at least one teacher with `iou_head = true`; docs/MODEL.md §8.9).
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub iou_gain: f32,
 }
 
 impl Default for DistillConfig {
@@ -91,6 +97,7 @@ impl Default for DistillConfig {
             cwd_temperature: DEFAULT_CWD_TEMPERATURE,
             vfm_dir: None,
             vfm_gain: 0.0,
+            iou_gain: 0.0,
         }
     }
 }
@@ -129,6 +136,7 @@ impl DistillConfig {
             ("distill.cross_kd_gain", self.cross_kd_gain, 0.0, MAX_GAIN, None),
             ("distill.cwd_gain", self.cwd_gain, 0.0, MAX_GAIN, None),
             ("distill.vfm_gain", self.vfm_gain, 0.0, MAX_GAIN, None),
+            ("distill.iou_gain", self.iou_gain, 0.0, MAX_GAIN, None),
             ("distill.temperature", self.temperature, *TEMPERATURE.start(), *TEMPERATURE.end(), None),
             ("distill.cwd_temperature", self.cwd_temperature, *TEMPERATURE.start(), *TEMPERATURE.end(), None),
             ("distill.bckd_gamma", self.bckd_gamma, 0.0, 5.0, Some("in 0..=5")),
@@ -160,6 +168,9 @@ impl DistillConfig {
             }
             if self.cross_kd_gain > 0.0 {
                 return Err("distill.cross_kd_gain > 0 requires distill.teacher to be set".into());
+            }
+            if self.iou_gain > 0.0 {
+                return Err("distill.iou_gain > 0 requires distill.teacher to be set".into());
             }
         }
         Ok(())

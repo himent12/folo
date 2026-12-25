@@ -1,22 +1,18 @@
 //! One training epoch (docs/MODEL.md §8.3): batches, forward, loss, backward, optimizer step, events, and ETA.
 
+mod step;
+
 use std::time::Instant;
 
 use folo_api::{LogLevel, RunEvent};
-use folo_core::{DType, Grads, Tensor};
-use folo_nn::{BatchNorm2d, GradScaler, LiveFiniteCheck, Module, RunningStats, ScaleUpdate};
+use folo_core::{DType, Tensor};
+use folo_nn::{BatchNorm2d, GradScaler, Module, RunningStats, ScaleUpdate};
 
+use self::step::StepInputs;
 use super::feed;
-use super::teacher::TeacherBatch;
 use super::{BatchSource, MAX_AMP_SKIPS, MAX_NONFINITE_BATCHES, Trainer};
 use crate::error::{Error, Result};
-use crate::loss::{
-    BoxLossKind, DistillAssignment, ImageTargets, LossConfig, LossItems, assignment_from_device_slices,
-    decode_device_loss_values, detection_loss_for_distill_with_wiou_mean, detection_loss_with_wiou_mean,
-    device_loss_supported, encode_detection_loss_device, go_lsd_loss_for_assignment, o2m_weight, step_loss,
-    targets_from_normalized,
-};
-use crate::model::HeadOutput;
+use crate::loss::{BoxLossKind, LossConfig, device_loss_supported, targets_from_normalized};
 
 struct RestoreGrad(Vec<(Tensor, bool)>);
 impl Drop for RestoreGrad {
@@ -27,36 +23,24 @@ impl Drop for RestoreGrad {
     }
 }
 
-struct StepInputs<'a> {
-    e: u32,
-    n: usize,
-    box_raw: Tensor,
-    cls_raw: Tensor,
-    iou_raw: Option<Tensor>,
-    aux_box_raw: Vec<Tensor>,
-    out: HeadOutput,
-    targets: &'a [ImageTargets],
-    loss_cfg: &'a LossConfig,
-    o2o_cfg: &'a LossConfig,
-    snapshot: &'a RunningStats,
-}
-
 #[derive(Clone, Copy, Debug)]
 pub(super) struct KdReport {
     pub(super) detector: Option<(f32, f32)>,
     pub(super) cwd: Option<f32>,
     pub(super) vfm: Option<f32>,
+    pub(super) iou: Option<f32>,
 }
 
 impl KdReport {
-    fn is_finite(self) -> bool {
+    pub(super) fn is_finite(self) -> bool {
         self.detector.is_none_or(|(c, d)| c.is_finite() && d.is_finite())
             && self.cwd.is_none_or(f32::is_finite)
             && self.vfm.is_none_or(f32::is_finite)
+            && self.iou.is_none_or(f32::is_finite)
     }
 
     fn note(self) -> String {
-        let mut p = Vec::with_capacity(4);
+        let mut p = Vec::with_capacity(5);
         if let Some((c, d)) = self.detector {
             p.push(format!("cls {c}"));
             p.push(format!("dfl {d}"));
@@ -67,87 +51,11 @@ impl KdReport {
         if let Some(v) = self.vfm {
             p.push(format!("vfm {v}"));
         }
+        if let Some(i) = self.iou {
+            p.push(format!("iou {i}"));
+        }
         format!(" (distillation {})", p.join(", "))
     }
-}
-
-struct StepOutcome {
-    finite: bool,
-    items: LossItems,
-    kd: Option<KdReport>,
-    wiou_means: (Option<f32>, Option<f32>),
-    grads: Option<Grads>,
-}
-
-impl StepOutcome {
-    fn pipelined(finite: bool, items: LossItems, grads: Option<Grads>) -> Self {
-        Self { finite, items, kd: None, wiou_means: (None, None), grads }
-    }
-}
-
-fn backward_with_scaler(total: &Tensor, scaler: Option<&GradScaler>) -> folo_core::Result<Grads> {
-    match scaler {
-        Some(sc) => total.mul_scalar(sc.scale() as f32).and_then(|t| t.backward()),
-        None => total.backward(),
-    }
-}
-
-fn mix_device_loss_stats(o2m_st: &[f32], o2o_st: Option<&[f32]>, w_m: f32) -> (f32, LossItems, bool) {
-    let (mut total, mut items, _, _, o2m_ok) = decode_device_loss_values(o2m_st);
-    let mut o2o_ok = true;
-    if let Some(st) = o2o_st {
-        let (o_val, o_items, _, _, ok) = decode_device_loss_values(st);
-        o2o_ok = ok;
-        let mix = |a: f32, b: f32| w_m * a + (1.0 - w_m) * b;
-        total = mix(total, o_val);
-        items = LossItems {
-            box_: mix(items.box_, o_items.box_),
-            cls: mix(items.cls, o_items.cls),
-            dfl: mix(items.dfl, o_items.dfl),
-        };
-    }
-    (total, items, o2m_ok && o2o_ok)
-}
-
-fn unpack_loss_stats(
-    dls: &mut impl Iterator<Item = Tensor>,
-    has_o2o: bool,
-    w_m: f32,
-) -> Result<(f32, LossItems, bool)> {
-    let o2m_st = dls.next().expect("o2m stats").to_vec::<f32>()?;
-    let o2o_st = has_o2o.then(|| dls.next().expect("o2o stats").to_vec::<f32>()).transpose()?;
-    Ok(mix_device_loss_stats(&o2m_st, o2o_st.as_deref(), w_m))
-}
-
-/// Submit deferred downloads (`probes` + optional batched BN scalar), run speculative backward, drop caller
-/// handles via `cleanup`, flush the GPU queue, and return `(pending_probes, bn_finite, grads_res)`.
-fn submit_pipelined_backward(
-    c: &folo_gpu::GpuContext,
-    device: folo_core::Device,
-    total: &Tensor,
-    scaler: Option<&GradScaler>,
-    snapshot: &RunningStats,
-    probes: &[&Tensor],
-    cleanup: impl FnOnce(),
-) -> Result<(Vec<folo_gpu::DeferredDownload>, bool, folo_core::Result<Grads>)> {
-    let bn_probe = snapshot.prepare_live_finite_check()?;
-    let bn_batched = matches!(&bn_probe, LiveFiniteCheck::DeviceScalar(s) if s.device() == device);
-    let mut dl_tensors = probes.to_vec();
-    if bn_batched && let LiveFiniteCheck::DeviceScalar(ref s) = bn_probe {
-        dl_tensors.push(s);
-    }
-    let mut pending = folo_gpu::download_many_deferred(c, &dl_tensors)?;
-    let grads_res = backward_with_scaler(total, scaler);
-    cleanup();
-    c.flush();
-    let bn_finite = match bn_probe {
-        LiveFiniteCheck::Ready(ok) => ok,
-        LiveFiniteCheck::DeviceScalar(_) if bn_batched => {
-            pending.pop().expect("bn").finish()?.item::<f32>()?.is_finite()
-        }
-        LiveFiniteCheck::DeviceScalar(s) => s.item::<f32>()?.is_finite(),
-    };
-    Ok((pending, bn_finite, grads_res))
 }
 
 impl Trainer {
@@ -484,313 +392,6 @@ impl Trainer {
         Ok(Some(folo_api::Loss { box_: b, cls: c, dfl: d, total: b + c + d }))
     }
 
-    fn run_pipelined_step(&self, c: &folo_gpu::GpuContext, inp: StepInputs<'_>) -> Result<StepOutcome> {
-        let (o2m_dev, o2m_asg) = encode_detection_loss_device(
-            &inp.box_raw,
-            &inp.cls_raw,
-            &inp.out.anchors,
-            inp.targets,
-            inp.loss_cfg,
-        )?;
-        drop(inp.cls_raw);
-        let o2o_dev = inp
-            .out
-            .o2o
-            .as_ref()
-            .map(|(b, cl)| -> Result<_> {
-                Ok(encode_detection_loss_device(
-                    &b.to_dtype(DType::F32)?,
-                    &cl.to_dtype(DType::F32)?,
-                    &inp.out.anchors,
-                    inp.targets,
-                    inp.o2o_cfg,
-                )?
-                .0)
-            })
-            .transpose()?;
-        let (w_m, has_o2o) = (o2m_weight(inp.e, self.cfg.epochs), o2o_dev.is_some());
-        let mut total = match &o2o_dev {
-            Some(o) => o2m_dev.total.mul_scalar(w_m)?.add(&o.total.mul_scalar(1.0 - w_m)?)?,
-            None => o2m_dev.total.clone(),
-        };
-        let mut probes: Vec<&Tensor> = vec![&o2m_dev.stats];
-        o2o_dev.as_ref().inspect(|o| probes.push(&o.stats));
-        let (items, finite, grads_res) = if let Some(iou_t) = inp.iou_raw {
-            probes.extend([&o2m_asg.picks, &o2m_asg.slots]);
-            let mut dls = folo_gpu::download_many(c, &probes)?.into_iter();
-            let (total_val, items, ok) = unpack_loss_stats(&mut dls, has_o2o, w_m)?;
-            let (picks, slots) =
-                (dls.next().expect("picks").to_vec::<u32>()?, dls.next().expect("slots").to_vec::<u32>()?);
-            if !(ok && items.is_finite() && total_val.is_finite()) {
-                return Ok(StepOutcome::pipelined(false, items, None));
-            }
-            let host_asg = assignment_from_device_slices(
-                inp.n,
-                inp.out.num_anchors(),
-                inp.out.num_classes,
-                inp.targets,
-                o2m_asg.desc.g,
-                o2m_asg.desc.k,
-                &picks,
-                &slots,
-            );
-            let l_iou = crate::model::v2::iou_quality_loss(
-                &iou_t.to_dtype(DType::F32)?,
-                &inp.box_raw,
-                &inp.out.anchors,
-                &host_asg,
-                inp.out.reg_max,
-                self.cfg.iou_loss_gain,
-            )?;
-            drop((inp.box_raw, iou_t, o2m_asg));
-            total = total.add(&l_iou)?;
-            let mut cleanup = Some((l_iou, o2m_dev, o2o_dev, inp.out));
-            let (mut pending, bn_ok, gr) = submit_pipelined_backward(
-                c,
-                self.device,
-                &total,
-                self.scaler.as_ref(),
-                inp.snapshot,
-                &[&total],
-                || drop(cleanup.take()),
-            )?;
-            drop(total);
-            (items, pending.remove(0).finish()?.item::<f32>()?.is_finite() && bn_ok, gr)
-        } else {
-            drop((inp.box_raw, o2m_asg));
-            let mut cleanup = Some(inp.out);
-            let (pending, bn_ok, gr) = submit_pipelined_backward(
-                c,
-                self.device,
-                &total,
-                self.scaler.as_ref(),
-                inp.snapshot,
-                &probes,
-                || drop(cleanup.take()),
-            )?;
-            drop((total, o2m_dev, o2o_dev));
-            let mut dls =
-                pending.into_iter().map(|d| d.finish()).collect::<folo_core::Result<Vec<_>>>()?.into_iter();
-            let (tv, items, _) = unpack_loss_stats(&mut dls, has_o2o, w_m)?;
-            (items, items.is_finite() && tv.is_finite() && bn_ok, gr)
-        };
-        Ok(StepOutcome::pipelined(finite, items, finite.then_some(grads_res).transpose()?))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn run_standard_step(
-        &self,
-        ctx: Option<&folo_gpu::GpuContext>,
-        inp: StepInputs<'_>,
-        teacher_batch: Option<TeacherBatch>,
-        student_pyramid: Option<[Tensor; 3]>,
-        vfm_inputs: Option<(Tensor, (Tensor, Tensor))>,
-        cross_out: Option<super::teacher::TeacherOutput>,
-        need_kd_asg: bool,
-    ) -> Result<StepOutcome> {
-        let need_golsd = inp.loss_cfg.golsd_weight > 0.0 && !inp.aux_box_raw.is_empty();
-        let (mut loss, mut kd_asg) = detection_loss_for_distill_with_wiou_mean(
-            &inp.box_raw,
-            &inp.cls_raw,
-            &inp.out.anchors,
-            inp.targets,
-            inp.loss_cfg,
-            need_kd_asg || inp.iou_raw.is_some() || need_golsd,
-            self.wiou_iou_mean,
-        )?;
-        let to_host_asg = |asg: &mut Option<DistillAssignment>| -> Result<()> {
-            if let Some(a @ DistillAssignment::Device(_)) = asg.as_ref() {
-                let h =
-                    a.as_host(inp.n, inp.out.num_anchors(), inp.out.num_classes, inp.targets)?.into_owned();
-                *asg = Some(DistillAssignment::Host(h));
-            }
-            Ok(())
-        };
-        let mut aux_loss: Option<Tensor> = None;
-        if (inp.iou_raw.is_some() || need_golsd) && loss.is_finite() && kd_asg.is_some() {
-            let need_host = need_kd_asg && teacher_batch.as_ref().is_some_and(TeacherBatch::is_host_targets);
-            if need_host {
-                to_host_asg(&mut kd_asg)?;
-            }
-            let host = kd_asg.as_ref().unwrap().as_host(
-                inp.n,
-                inp.out.num_anchors(),
-                inp.out.num_classes,
-                inp.targets,
-            )?;
-            if let Some(iou_t) = &inp.iou_raw {
-                aux_loss = Some(crate::model::v2::iou_quality_loss(
-                    &iou_t.to_dtype(DType::F32)?,
-                    &inp.box_raw,
-                    &inp.out.anchors,
-                    host.as_ref(),
-                    inp.out.reg_max,
-                    self.cfg.iou_loss_gain,
-                )?);
-            }
-            if need_golsd {
-                let per_w = inp.loss_cfg.golsd_weight / inp.aux_box_raw.len() as f32;
-                for early in &inp.aux_box_raw {
-                    let lg = go_lsd_loss_for_assignment(
-                        early,
-                        &inp.box_raw,
-                        host.as_ref(),
-                        inp.out.reg_max,
-                        inp.loss_cfg.golsd_temp,
-                        per_w,
-                    )?;
-                    aux_loss = Some(match aux_loss {
-                        Some(prev) => prev.add(&lg)?,
-                        None => lg,
-                    });
-                }
-            }
-        }
-        let iou_loss = aux_loss;
-        let (kd, cwd_loss_t) = match (&teacher_batch, &self.cfg.distill) {
-            (Some(t), Some(d)) if loss.is_finite() => {
-                if need_kd_asg && t.is_host_targets() {
-                    to_host_asg(&mut kd_asg)?;
-                }
-                let mut dl = t.loss(
-                    &inp.box_raw,
-                    &inp.cls_raw,
-                    &inp.out.anchors,
-                    loss.target_score_sum,
-                    d,
-                    need_kd_asg.then_some(kd_asg.as_ref()).flatten(),
-                )?;
-                if let Some(co) = &cross_out {
-                    let xdl = t.cross_loss(
-                        co,
-                        &inp.out.anchors,
-                        loss.target_score_sum,
-                        d,
-                        need_kd_asg.then_some(kd_asg.as_ref()).flatten(),
-                    )?;
-                    dl.total = dl.total.add(&xdl.total)?;
-                    dl.cls += xdl.cls;
-                    dl.dfl += xdl.dfl;
-                }
-                let cwd_l = match (&student_pyramid, t.pyramid()) {
-                    (Some(sp), Some(tp)) if d.cwd_gain > 0.0 => {
-                        Some(crate::loss::distill::cwd_loss(sp, tp, d.cwd_temperature, d.cwd_gain)?)
-                    }
-                    _ => None,
-                };
-                (Some(dl), cwd_l)
-            }
-            _ => (None, None),
-        };
-        let vfm_loss_t = match (&vfm_inputs, &self.cfg.distill) {
-            (Some((pred, (vt, vm))), Some(d)) if loss.is_finite() && d.vfm_gain > 0.0 => {
-                Some(crate::loss::distill::vfm_cosine_loss(pred, vt, vm, d.vfm_gain)?)
-            }
-            _ => None,
-        };
-        drop((
-            kd_asg,
-            teacher_batch,
-            student_pyramid,
-            vfm_inputs,
-            cross_out,
-            inp.iou_raw,
-            inp.aux_box_raw,
-            inp.box_raw,
-            inp.cls_raw,
-        ));
-        let o2o = inp
-            .out
-            .o2o
-            .as_ref()
-            .map(|(b, c)| {
-                detection_loss_with_wiou_mean(
-                    &b.to_dtype(DType::F32)?,
-                    &c.to_dtype(DType::F32)?,
-                    &inp.out.anchors,
-                    inp.targets,
-                    inp.o2o_cfg,
-                    self.wiou_iou_mean_o2o,
-                )
-            })
-            .transpose()?;
-        loss = step_loss(
-            loss,
-            kd.as_ref(),
-            o2o.as_ref().map(|o| (o, o2m_weight(inp.e, self.cfg.epochs))),
-            inp.n,
-        )?;
-        let bn_probe = inp.snapshot.prepare_live_finite_check()?;
-        let (iou_val, cwd_val, vfm_val, bn_finite) = {
-            let bn_dev = match &bn_probe {
-                LiveFiniteCheck::DeviceScalar(s) if s.device() == self.device => Some(s),
-                _ => None,
-            };
-            let mut batch_dl: Vec<&Tensor> = Vec::with_capacity(4);
-            let (mut iou_idx, mut cwd_idx, mut vfm_idx, mut bn_idx) = (None, None, None, None);
-            if ctx.is_some() {
-                for (slot, term) in
-                    [(&mut iou_idx, &iou_loss), (&mut cwd_idx, &cwd_loss_t), (&mut vfm_idx, &vfm_loss_t)]
-                {
-                    if let Some(l) = term
-                        && l.device() == self.device
-                    {
-                        *slot = Some(batch_dl.len());
-                        batch_dl.push(l);
-                    }
-                }
-                if let Some(s) = bn_dev
-                    && !batch_dl.is_empty()
-                {
-                    bn_idx = Some(batch_dl.len());
-                    batch_dl.push(s);
-                }
-            }
-            let host = if let (Some(c), true) = (ctx, !batch_dl.is_empty()) {
-                folo_gpu::download_many(c, &batch_dl)?
-            } else {
-                Vec::new()
-            };
-            let read = |idx: Option<usize>, term: &Option<Tensor>| -> Result<Option<f32>> {
-                Ok(match (idx, term) {
-                    (Some(i), _) => Some(host[i].item::<f32>()?),
-                    (None, Some(l)) => Some(l.item::<f32>()?),
-                    (None, None) => None,
-                })
-            };
-            let bn_ok = match (bn_idx, bn_probe) {
-                (Some(i), _) => host[i].item::<f32>()?.is_finite(),
-                (None, LiveFiniteCheck::Ready(ok)) => ok,
-                (None, LiveFiniteCheck::DeviceScalar(s)) => s.item::<f32>()?.is_finite(),
-            };
-            (read(iou_idx, &iou_loss)?, read(cwd_idx, &cwd_loss_t)?, read(vfm_idx, &vfm_loss_t)?, bn_ok)
-        };
-        let mut extra_ok = true;
-        for (term, val) in [(iou_loss, iou_val), (cwd_loss_t, cwd_val), (vfm_loss_t, vfm_val)] {
-            match (term, val) {
-                (Some(t), Some(v)) if v.is_finite() => {
-                    loss.total = loss.total.add(&t)?;
-                    loss.total_value += v;
-                }
-                (Some(_), _) => extra_ok = false,
-                (None, _) => {}
-            }
-        }
-        let inv_n = 1.0 / inp.n.max(1) as f32;
-        let cwd_item = cwd_val.map(|v| v * inv_n);
-        let vfm_item = vfm_val.map(|v| v * inv_n);
-        let kd = (kd.is_some() || cwd_item.is_some() || vfm_item.is_some()).then(|| KdReport {
-            detector: kd.map(|k| (k.cls, k.dfl)),
-            cwd: cwd_item,
-            vfm: vfm_item,
-        });
-        let finite = loss.is_finite() && kd.is_none_or(KdReport::is_finite) && extra_ok && bn_finite;
-        let grads = finite.then(|| backward_with_scaler(&loss.total, self.scaler.as_ref())).transpose()?;
-        let (items, wiou_means) = (loss.items, (loss.mean_iou_loss, loss.mean_iou_loss_o2o));
-        drop((loss, inp.out));
-        Ok(StepOutcome { finite, items, kd, wiou_means, grads })
-    }
-
     fn start_epoch(&self, e: u32) -> Result<BatchSource> {
         let iter = match &self.swarm {
             Some(s) => self.loader.epoch_shard(e, s.rank(), s.size())?,
@@ -904,18 +505,20 @@ pub(super) fn distill_line(e: u32, items: &[KdReport]) -> String {
     let has_det = items.iter().any(|r| r.detector.is_some());
     let has_cwd = items.iter().any(|r| r.cwd.is_some());
     let has_vfm = items.iter().any(|r| r.vfm.is_some());
+    let has_iou = items.iter().any(|r| r.iou.is_some());
     let mean = |s: &[KdReport]| {
         let n = s.len().max(1) as f64;
-        let sum = s.iter().fold([0f64; 4], |a, r| {
+        let sum = s.iter().fold([0f64; 5], |a, r| {
             let (c, d) = r.detector.unwrap_or((0.0, 0.0));
             [
                 a[0] + c as f64,
                 a[1] + d as f64,
                 a[2] + r.cwd.unwrap_or(0.0) as f64,
                 a[3] + r.vfm.unwrap_or(0.0) as f64,
+                a[4] + r.iou.unwrap_or(0.0) as f64,
             ]
         });
-        let mut parts = Vec::with_capacity(3);
+        let mut parts = Vec::with_capacity(4);
         if has_det {
             parts.push(format!("cls {:.5} dfl {:.5}", sum[0] / n, sum[1] / n));
         }
@@ -924,6 +527,9 @@ pub(super) fn distill_line(e: u32, items: &[KdReport]) -> String {
         }
         if has_vfm {
             parts.push(format!("vfm {:.5}", sum[3] / n));
+        }
+        if has_iou {
+            parts.push(format!("iou {:.5}", sum[4] / n));
         }
         parts.join(" ")
     };
