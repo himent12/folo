@@ -211,6 +211,9 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
             let packed = spec.get_bool("PACKED_HALF");
             matches!(spec.get("BASE_MODE"), Some(SpecVal::U32(0..=2))) && !(packed && spec.is_f16())
         }
+        "ws_repconv_fold_fwd" | "ws_repconv_fold_bwd" => {
+            matches!(spec.get("HAS_GAMMA_ID"), None | Some(SpecVal::Bool(_)))
+        }
         "cwd_fwd" | "cwd_bwd" => {
             let cache_ok = match spec.get("CACHE_N") {
                 None => true,
@@ -499,6 +502,10 @@ mod tests {
             ("fdr_summary", sp!(IN_PACKED_HALF = true, IN_F16 = false, OUT_F16 = false, R = 0)),
             ("conv1x1_sites_add", sp!(PACKED_HALF = false, BASE_MODE = 1, HAS_BIAS = true, f16)),
             ("conv1x1_sites_add", sp!(PACKED_HALF = true, BASE_MODE = 2, HAS_BIAS = false)),
+            ("ws_repconv_fold_fwd", sp!(HAS_GAMMA_ID = true, f16)),
+            ("ws_repconv_fold_fwd", sp!(HAS_GAMMA_ID = false)),
+            ("ws_repconv_fold_bwd", sp!(HAS_GAMMA_ID = true, f16)),
+            ("ws_repconv_fold_bwd", sp!(HAS_GAMMA_ID = false)),
             ("cwd_fwd", sp!(S_F16 = true, T_F16 = true, VEC4 = true, CACHE_N = 4, f16, sg)),
             ("cwd_bwd", sp!(S_F16 = false, T_F16 = true, VEC4 = false, CACHE_N = 0, f16, nosg)),
             ("cwd_combine", sp!(sg)),
@@ -690,6 +697,8 @@ mod tests {
             ("conv1x1_sites_add", sp!()),
             ("conv1x1_sites_add", sp!(BASE_MODE = 3)),
             ("conv1x1_sites_add", sp!(PACKED_HALF = true, BASE_MODE = 1, f16)),
+            ("ws_repconv_fold_fwd", sp!(HAS_GAMMA_ID = 1)),
+            ("ws_repconv_fold_bwd", sp!(HAS_GAMMA_ID = 1)),
             ("cwd_fwd", sp!(CACHE_N = 3)),
             ("cwd_fwd", sp!(S_F16 = true, T_F16 = false, CACHE_N = 1)),
             ("cwd_bwd", sp!(CACHE_N = 8, f16, S_F16 = true)),

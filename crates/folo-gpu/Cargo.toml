@@ -93,3 +93,7 @@ harness = false
 [[bench]]
 name = "distill_feat"
 harness = false
+
+[[bench]]
+name = "ws_repconv"
+harness = false

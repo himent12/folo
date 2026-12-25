@@ -12,6 +12,7 @@ mod plan;
 mod sites;
 mod storage;
 mod vision;
+mod ws_repconv;
 pub use storage::poison_uninit;
 
 use std::cell::RefCell;
@@ -37,6 +38,7 @@ pub use self::vision::{
     motion_feedback, qk_rmsnorm_rope2d, set_storage_preflight_cap, storage_fits_limit, try_forecast_midpoint,
     try_project_upcat2x, try_sppf_maxpool3,
 };
+pub use self::ws_repconv::{try_ws_repconv_fold, ws_repconv_fold};
 use crate::context::GpuContext;
 use crate::error::GpuError;
 use crate::kernels::strided;

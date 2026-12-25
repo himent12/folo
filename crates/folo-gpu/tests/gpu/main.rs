@@ -17,6 +17,7 @@ mod inline_dfl_sppf_upcat;
 mod peak_suppress;
 mod pool_plan_vram;
 mod qkv_rope;
+mod ws_repconv;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockWriteGuard};

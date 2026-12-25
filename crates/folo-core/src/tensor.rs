@@ -482,6 +482,41 @@ impl Tensor {
         Ok(out.track_saved_cells(name, inputs, saved, move |g: &Tensor| Ok(SmallVec::from_vec(backward(g)?))))
     }
 
+    /// Like [`Tensor::custom_op`], for ops whose backward closure reads no saved input or output
+    /// storages (for example, strictly linear ops whose backward depends only on the upstream
+    /// gradient), pinning zero [`StorageCell`]s on the autograd tape.
+    ///
+    /// ```
+    /// use folo_core::{no_grad, Result, Tensor};
+    /// fn fused_add(x: &Tensor, y: &Tensor) -> Result<Tensor> {
+    ///     let out = { let _g = no_grad(); x.add(y)? };
+    ///     Tensor::custom_op_no_saved("fused_add", &[x, y], out, |g| Ok(vec![Some(g.clone()), Some(g.clone())]))
+    /// }
+    /// let x = Tensor::from_slice(&[2.0f32], [1])?.requires_grad_();
+    /// let y = Tensor::from_slice(&[3.0f32], [1])?.requires_grad_();
+    /// let gs = fused_add(&x, &y)?.sum_all()?.backward()?;
+    /// assert_eq!(gs.get(&x).unwrap().to_vec::<f32>()?, vec![1.0]);
+    /// assert_eq!(gs.get(&y).unwrap().to_vec::<f32>()?, vec![1.0]);
+    /// # Ok::<(), folo_core::Error>(())
+    /// ```
+    pub fn custom_op_no_saved<F>(
+        name: &'static str,
+        inputs: &[&Tensor],
+        output: Tensor,
+        backward: F,
+    ) -> Result<Tensor>
+    where
+        F: Fn(&Tensor) -> Result<Vec<Option<Tensor>>> + Send + Sync + 'static,
+    {
+        let out = output.detach();
+        if !Self::needs_track(inputs) {
+            return Ok(out);
+        }
+        Ok(out.track_only_saved(name, inputs, smallvec::SmallVec::new(), move |g: &Tensor| {
+            Ok(SmallVec::from_vec(backward(g)?))
+        }))
+    }
+
     /// Attach a backward node that version-checks all `inputs` plus any additional `saved` cells.
     pub(crate) fn track_saved_cells<F>(
         self,

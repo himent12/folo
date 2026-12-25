@@ -1090,7 +1090,9 @@ through a graph that saved the old values fails with `Error::ModifiedInPlace` in
 ## Custom and fused ops
 - `Tensor::custom_op(name, inputs, output, backward)` lets downstream crates record fused kernels (Conv+BN+SiLU,
   BatchNorm, DFL / CIoU losses) with a hand-written backward; inputs and output are version-checked like built-in ops
-  and a wrong gradient count or shape is an error at `backward()`.
+  and a wrong gradient count or shape is an error at `backward()`. `Tensor::custom_op_no_saved` is the zero-saved-storage
+  counterpart for strictly linear / stateless ops whose backward depends only on the upstream gradient (pinning zero
+  `StorageCell`s on the autograd tape).
 - Fused ops with composite fallbacks (`ops/fused.rs`, `ops/conv_up2x.rs`, `ops/rope.rs`, `ops/flash_attn.rs`):
   `Tensor::conv2d_act` (conv + bias + activation), `Tensor::conv2d_act_cat` (the same over a channel concatenation,
   without writing it — inference and differentiable GPU training), `Tensor::conv2d_up2x` (algebraically exact
