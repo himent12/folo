@@ -320,7 +320,7 @@ pub(super) fn run_stream_with_stop(
             }
         };
         if let (Some(writer), Some(fps)) = (video_writer.as_mut(), reader.source_fps()) {
-            writer.set_fps(fps / vid_stride as f64);
+            writer.set_fps(fps / vid_stride as f64)?;
         }
         let mut local_source_frame = 0usize;
         let mut pending_reset = src_idx > 0;

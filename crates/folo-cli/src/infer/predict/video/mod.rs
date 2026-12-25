@@ -24,6 +24,9 @@ pub(super) const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mkv", "mov", "webm", "avi
 const DEFAULT_FPS: f64 = 30.0;
 const PROBE_TIMEOUT_ENV: &str = "FOLO_STREAM_TIMEOUT_MS";
 const DEFAULT_PROBE_TIMEOUT_MS: u64 = 15_000;
+const MAX_VIDEO_FRAME_BYTES_ENV: &str = "FOLO_VIDEO_MAX_FRAME_BYTES";
+/// Default decoded RGB24 frame-size cap (64 MiB — fits 4K/5K/6K frames while rejecting pathological probes).
+const DEFAULT_MAX_VIDEO_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
 /// Returns true when `path` has a recognized video container extension (case-insensitive).
 pub(super) fn is_video_path(path: &Path) -> bool {
@@ -324,6 +327,37 @@ fn probe_timeout() -> Duration {
     Duration::from_millis(ms)
 }
 
+fn max_video_frame_bytes() -> usize {
+    std::env::var(MAX_VIDEO_FRAME_BYTES_ENV)
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(DEFAULT_MAX_VIDEO_FRAME_BYTES)
+}
+
+/// Resolves an existing file or folder through the filesystem (`canonicalize`, stripping Windows `\\?\`
+/// verbatim prefixes so `ffmpeg` accepts the path cleanly) so symlink + `..` components resolve identically
+/// to the OS instead of lexically opening a different file.
+pub(super) fn resolve_existing_path(path: &Path) -> PathBuf {
+    let Ok(canon) = std::fs::canonicalize(path) else {
+        return folo_data::paths::normalize(path);
+    };
+    #[cfg(windows)]
+    {
+        if let Some(s) = canon.to_str() {
+            if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+                return PathBuf::from(format!(r"\\{unc}"));
+            }
+            if let Some(rest) = s.strip_prefix(r"\\?\")
+                && rest.as_bytes().get(1) == Some(&b':')
+            {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    canon
+}
+
 fn probe_video(
     ffmpeg_bin: &Path,
     input_arg: &std::ffi::OsStr,
@@ -483,9 +517,9 @@ impl FfmpegVideoSource {
                 format!("{} is a directory, not a video file", json::path(path)),
             ));
         }
-        let norm = folo_data::paths::normalize(path);
+        let resolved = resolve_existing_path(path);
         let safe_label = record_path(path);
-        Self::open_inner(norm.as_os_str(), None, safe_label, ffmpeg_bin, false, false, true, cancel_slot)
+        Self::open_inner(resolved.as_os_str(), None, safe_label, ffmpeg_bin, false, false, true, cancel_slot)
     }
 
     pub(super) fn open_url(
@@ -527,18 +561,29 @@ impl FfmpegVideoSource {
             is_local_file,
             cancel_slot.clone(),
         )?;
+        let max_bytes = max_video_frame_bytes();
         let frame_bytes = (probe.width as usize)
             .checked_mul(probe.height as usize)
             .and_then(|n| n.checked_mul(3))
             .ok_or_else(|| {
                 rt_err(
-                    "stream_error",
+                    "payload_too_large",
                     format!(
-                        "video {safe_label} dimensions {}x{} overflow RGB24 buffer",
+                        "video {safe_label} dimensions {}x{} overflow RGB24 frame size limit ({max_bytes} bytes)",
                         probe.width, probe.height
                     ),
                 )
             })?;
+        if frame_bytes > max_bytes {
+            return Err(rt_err(
+                "payload_too_large",
+                format!(
+                    "video {safe_label} frame ({}x{}, {frame_bytes} bytes) exceeds the {max_bytes} byte limit",
+                    probe.width, probe.height
+                ),
+            )
+            .hint("set `FOLO_VIDEO_MAX_FRAME_BYTES` to raise the decoded RGB24 frame size limit"));
+        }
 
         if is_missing_windows_batch(ffmpeg_bin) {
             return Err(ffmpeg_not_found_err(ffmpeg_bin));
@@ -781,5 +826,23 @@ Input #0, mov,mp4, from 'phone.mov':
         }
         assert!(cleaned.contains("rtsp://***@10.0.0.5:554/stream?token=***"), "{cleaned}");
         assert!(cleaned.contains("https://***@cdn.example/seg.ts?api_key=***"), "{cleaned}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_existing_path_follows_symlinks_before_parent_traversal() {
+        let dir = folo_test_support::TestDir::new("predict-video-symlink-parent");
+        let media = dir.join("media");
+        let session = media.join("session");
+        std::fs::create_dir_all(&session).unwrap();
+        let real_clip = media.join("clip.mp4");
+        let decoy_clip = dir.join("clip.mp4");
+        std::fs::write(&real_clip, b"real").unwrap();
+        std::fs::write(&decoy_clip, b"decoy").unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&session, &link).unwrap();
+        // `link/../clip.mp4` resolves through `link -> media/session` to `media/clip.mp4`, not `dir/clip.mp4`.
+        let resolved = resolve_existing_path(&link.join("../clip.mp4"));
+        assert_eq!(resolved, std::fs::canonicalize(&real_clip).unwrap());
     }
 }

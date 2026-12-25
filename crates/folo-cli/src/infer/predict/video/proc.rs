@@ -1,13 +1,16 @@
-//! Process-group isolation, cancellation, bounded stderr draining, and RAII cleanup for `ffmpeg`/`ffprobe`.
+//! Process-group isolation, cancellation, bounded pipe draining, and RAII cleanup for `ffmpeg`/`ffprobe`.
 
 use std::io::{ErrorKind, Read};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const MAX_STDERR_BYTES: usize = 64 * 1024;
 const MAX_PROBE_STDOUT_BYTES: usize = 1024 * 1024;
+const POST_EXIT_STDERR_GRACE: Duration = Duration::from_millis(500);
+const POST_KILL_STDERR_GRACE: Duration = Duration::from_millis(150);
+const CANCEL_POLL_STEP: Duration = Duration::from_millis(25);
 
 /// Isolates a child subprocess in its own process group (Unix) or console group with no window (Windows).
 ///
@@ -95,7 +98,12 @@ impl CancelSlot {
         let child = cmd.spawn()?;
         g.had_child = true;
         g.active_pid = Some(child.id());
+        self.inner.1.notify_all();
         Ok(child)
+    }
+
+    pub(in super::super) fn is_cancelled(&self) -> bool {
+        self.inner.0.lock().unwrap_or_else(|e| e.into_inner()).cancelled
     }
 
     pub(in super::super) fn had_child(&self) -> bool {
@@ -113,6 +121,14 @@ impl CancelSlot {
         let (g, _) =
             self.inner.1.wait_timeout_while(g, timeout, |s| !s.cancelled).unwrap_or_else(|e| e.into_inner());
         g.cancelled
+    }
+
+    #[cfg(all(test, unix))]
+    fn wait_child_spawned(&self, timeout: Duration) -> bool {
+        let g = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
+        let (g, _) =
+            self.inner.1.wait_timeout_while(g, timeout, |s| !s.had_child).unwrap_or_else(|e| e.into_inner());
+        g.had_child
     }
 
     /// Marks the slot cancelled and forcefully terminates any active subprocess tree while still unreaped.
@@ -190,20 +206,23 @@ impl CancelSlot {
         }
     }
 
-    /// Clears `active_pid` atomically before killing and reaping `child`, guaranteeing `cancel()` can never
-    /// race with reaping or signal a recycled PID.
+    /// Terminates the still-unreaped process group/tree (even if a direct wrapper child already exited to
+    /// zombie while a background helper survives), clears `active_pid` atomically, and reaps `child`.
     fn kill_and_reap_child(&self, child: &mut Child, pid: u32) {
-        {
+        let need_kill = {
             let mut g = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
             if g.active_pid == Some(pid) {
                 g.active_pid = None;
+                true
+            } else {
+                false
             }
-        }
-        if !matches!(child.try_wait(), Ok(Some(_))) {
+        };
+        if need_kill {
             terminate_pid_tree(pid);
-            let _ = child.kill();
-            let _ = child.wait();
         }
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 
@@ -224,8 +243,10 @@ fn wait_plain_until(child: &mut Child, pid: u32, deadline: Instant) -> std::io::
     }
 }
 
-/// Spawns a bounded background stderr drainer so child processes never deadlock on full OS stderr pipes.
-pub(super) fn spawn_stderr_drain(mut stderr: impl Read + Send + 'static) -> JoinHandle<Vec<u8>> {
+/// Spawns a bounded background stderr drainer returning a channel receiver so callers can always collect
+/// with a deadline instead of blocking forever if a detached grandchild inherits the pipe.
+pub(super) fn spawn_stderr_drain(mut stderr: impl Read + Send + 'static) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
         let mut out = Vec::new();
         let mut chunk = [0u8; 4096];
@@ -248,15 +269,61 @@ pub(super) fn spawn_stderr_drain(mut stderr: impl Read + Send + 'static) -> Join
                 Err(_) => break,
             }
         }
-        out
-    })
+        let _ = tx.send(out);
+    });
+    rx
 }
 
-/// RAII process guard that drains stderr and always kills/reaps its child tree on Drop if not already awaited.
+fn spawn_capped_stdout_drain(mut stdout: impl Read + Send + 'static) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match stdout.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let room = MAX_PROBE_STDOUT_BYTES.saturating_sub(buf.len());
+                    if room > 0 {
+                        buf.extend_from_slice(&chunk[..n.min(room)]);
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        let _ = tx.send(buf);
+    });
+    rx
+}
+
+fn recv_pipe_until(
+    rx: &mpsc::Receiver<Vec<u8>>,
+    deadline: Instant,
+    cancel_slot: Option<&CancelSlot>,
+) -> std::io::Result<Vec<u8>> {
+    loop {
+        if cancel_slot.is_some_and(CancelSlot::is_cancelled) {
+            return Err(std::io::Error::new(ErrorKind::Interrupted, "video process cancelled"));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(std::io::Error::new(ErrorKind::TimedOut, "video probe timed out"));
+        }
+        let step = (deadline - now).min(CANCEL_POLL_STEP);
+        match rx.recv_timeout(step) {
+            Ok(bytes) => return Ok(bytes),
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(Vec::new()),
+        }
+    }
+}
+
+/// RAII process guard that drains stderr with bounded waits and always kills/reaps its child tree on Drop.
 pub(in super::super) struct ChildProcessGuard {
     child: Option<Child>,
     pid: u32,
-    stderr_join: Option<JoinHandle<Vec<u8>>>,
+    stderr_rx: Option<mpsc::Receiver<Vec<u8>>>,
     cancel_slot: Option<CancelSlot>,
 }
 
@@ -264,18 +331,19 @@ impl ChildProcessGuard {
     /// Wraps a child already atomically spawned and registered in `cancel_slot`.
     pub(super) fn from_registered(mut child: Child, cancel_slot: CancelSlot) -> Self {
         let pid = child.id();
-        let stderr_join = child.stderr.take().map(spawn_stderr_drain);
-        Self { child: Some(child), pid, stderr_join, cancel_slot: Some(cancel_slot) }
+        let stderr_rx = child.stderr.take().map(spawn_stderr_drain);
+        Self { child: Some(child), pid, stderr_rx, cancel_slot: Some(cancel_slot) }
     }
 
     /// Wraps a child not attached to a `CancelSlot` (e.g., `VideoWriter`'s isolated encoder).
     pub(in super::super) fn from_untracked(mut child: Child) -> Self {
         let pid = child.id();
-        let stderr_join = child.stderr.take().map(spawn_stderr_drain);
-        Self { child: Some(child), pid, stderr_join, cancel_slot: None }
+        let stderr_rx = child.stderr.take().map(spawn_stderr_drain);
+        Self { child: Some(child), pid, stderr_rx, cancel_slot: None }
     }
 
-    /// Reaps the child safely (while stderr drains asynchronously), then collects buffered stderr.
+    /// Reaps the child safely (while stderr drains asynchronously), then collects buffered stderr with a
+    /// bounded grace wait so an exited wrapper whose detached helper holds stderr open cannot hang forever.
     pub(in super::super) fn wait_and_collect(&mut self) -> std::io::Result<(ExitStatus, String)> {
         let mut child =
             self.child.take().ok_or_else(|| std::io::Error::other("child process already waited"))?;
@@ -283,42 +351,71 @@ impl ChildProcessGuard {
             Some(slot) => slot.wait_child_until(&mut child, self.pid, None),
             None => child.wait(),
         };
-        let stderr_bytes = self.stderr_join.take().and_then(|h| h.join().ok()).unwrap_or_default();
+        let stderr_bytes = self
+            .stderr_rx
+            .take()
+            .and_then(|rx| {
+                recv_pipe_until(&rx, Instant::now() + POST_EXIT_STDERR_GRACE, self.cancel_slot.as_ref()).ok()
+            })
+            .unwrap_or_default();
         let status = status_res?;
         let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
         Ok((status, stderr))
     }
 
-    /// Waits for the child to exit up to `deadline` (while stderr drains asynchronously), killing and reaping
-    /// the tree immediately on timeout or cancellation.
-    pub(super) fn wait_and_collect_with_deadline(
+    /// Waits for `stdout` and `stderr` pipes to close *before* reaping `child` (keeping an exited wrapper
+    /// unreaped as a zombie in `CancelSlot` so Ctrl+C or `deadline` kills any lingering background helpers
+    /// in the same process group without PID-reuse hazards), then reaps `child` within the same `deadline`.
+    fn wait_pipes_and_reap(
         &mut self,
+        stdout_rx: Option<mpsc::Receiver<Vec<u8>>>,
         deadline: Instant,
-    ) -> std::io::Result<(ExitStatus, String)> {
+    ) -> std::io::Result<(ExitStatus, Vec<u8>, String)> {
+        let cancel_ref = self.cancel_slot.as_ref();
+        let stdout_res = match stdout_rx {
+            Some(ref rx) => recv_pipe_until(rx, deadline, cancel_ref),
+            None => Ok(Vec::new()),
+        };
+        let stderr_res = match (&stdout_res, &self.stderr_rx) {
+            (Ok(_), Some(rx)) => recv_pipe_until(rx, deadline, cancel_ref),
+            (Ok(_), None) => Ok(Vec::new()),
+            (Err(e), _) => Err(std::io::Error::new(e.kind(), e.to_string())),
+        };
+        if let Err(err) = stdout_res.as_ref().and(stderr_res.as_ref()) {
+            // Child is STILL unreaped (even if a wrapper already exited to zombie), so `kill_and_reap`
+            // safely kills its isolated process group / tree (including lingering pipe-holding helpers)
+            // before reaping!
+            let kind = err.kind();
+            let msg = err.to_string();
+            self.kill_and_reap();
+            return Err(std::io::Error::new(kind, msg));
+        }
+
+        let stdout_bytes = stdout_res.unwrap();
+        let stderr_bytes = stderr_res.unwrap();
+        self.stderr_rx = None;
         let mut child =
             self.child.take().ok_or_else(|| std::io::Error::other("child process already waited"))?;
-        let status_res = match &self.cancel_slot {
-            Some(slot) => slot.wait_child_until(&mut child, self.pid, Some(deadline)),
-            None => wait_plain_until(&mut child, self.pid, deadline),
+        let status = match &self.cancel_slot {
+            Some(slot) => slot.wait_child_until(&mut child, self.pid, Some(deadline))?,
+            None => wait_plain_until(&mut child, self.pid, deadline)?,
         };
-        let stderr_bytes = self.stderr_join.take().and_then(|h| h.join().ok()).unwrap_or_default();
-        let status = status_res?;
         let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
-        Ok((status, stderr))
+        Ok((status, stdout_bytes, stderr))
     }
 
     pub(in super::super) fn kill_and_reap(&mut self) {
         if let Some(mut child) = self.child.take() {
             if let Some(slot) = &self.cancel_slot {
                 slot.kill_and_reap_child(&mut child, self.pid);
-            } else if !matches!(child.try_wait(), Ok(Some(_))) {
+            } else {
                 terminate_pid_tree(self.pid);
                 let _ = child.kill();
                 let _ = child.wait();
             }
         }
-        if let Some(h) = self.stderr_join.take() {
-            let _ = h.join();
+        if let Some(rx) = self.stderr_rx.take() {
+            let _ = rx.recv_timeout(POST_KILL_STDERR_GRACE);
         }
     }
 }
@@ -342,33 +439,67 @@ pub(super) fn run_command_with_cancel(
         Some(slot) => slot.spawn(&mut cmd)?,
         None => cmd.spawn()?,
     };
-    let mut stdout = child.stdout.take();
-    let stdout_join = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut r) = stdout {
-            let mut chunk = [0u8; 4096];
-            loop {
-                match r.read(&mut chunk) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        let room = MAX_PROBE_STDOUT_BYTES.saturating_sub(buf.len());
-                        if room > 0 {
-                            buf.extend_from_slice(&chunk[..n.min(room)]);
-                        }
-                    }
-                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                    Err(_) => break,
-                }
-            }
-        }
-        buf
-    });
+    let stdout_rx = child.stdout.take().map(spawn_capped_stdout_drain);
     let mut guard = match cancel_slot {
         Some(slot) => ChildProcessGuard::from_registered(child, slot),
         None => ChildProcessGuard::from_untracked(child),
     };
-    let res = guard.wait_and_collect_with_deadline(Instant::now() + timeout);
-    let stdout_bytes = stdout_join.join().unwrap_or_default();
-    let (status, stderr) = res?;
-    Ok((status, stdout_bytes, stderr))
+    guard.wait_pipes_and_reap(stdout_rx, Instant::now() + timeout)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use folo_test_support::TestDir;
+
+    use super::*;
+
+    fn pid_alive(pid: u32) -> bool {
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    #[test]
+    fn exited_wrapper_with_lingering_pipe_helper_respects_timeout_and_cancel() {
+        let dir = TestDir::new("predict-proc-wrapper-helper");
+        let pid1_file = dir.join("helper1.pid");
+        // Wrapper spawns a 30s background helper inheriting stdout/stderr and exits immediately.
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", &format!("sleep 30 & echo $! > '{}'; exit 0", pid1_file.display())]);
+        let t0 = Instant::now();
+        let err = run_command_with_cancel(cmd, Some(CancelSlot::default()), Duration::from_millis(200))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::TimedOut);
+        assert!(t0.elapsed() < Duration::from_secs(5), "hung waiting on wrapper helper: {:?}", t0.elapsed());
+        if let Ok(txt) = std::fs::read_to_string(&pid1_file)
+            && let Ok(helper_pid) = txt.trim().parse::<u32>()
+        {
+            assert!(!pid_alive(helper_pid), "background helper {helper_pid} survived timeout");
+        }
+
+        // Same exited wrapper cancelled via `CancelSlot::cancel()` unblocks immediately and kills the group.
+        let pid2_file = dir.join("helper2.pid");
+        let slot = CancelSlot::default();
+        let killer = slot.clone();
+        let cancel_thread = std::thread::spawn(move || {
+            assert!(killer.wait_child_spawned(Duration::from_secs(5)));
+            killer.cancel();
+        });
+        let mut cmd2 = Command::new("sh");
+        cmd2.args(["-c", &format!("sleep 30 & echo $! > '{}'; exit 0", pid2_file.display())]);
+        let t1 = Instant::now();
+        let err2 = run_command_with_cancel(cmd2, Some(slot), Duration::from_secs(10)).unwrap_err();
+        cancel_thread.join().unwrap();
+        assert_eq!(err2.kind(), ErrorKind::Interrupted);
+        assert!(t1.elapsed() < Duration::from_secs(5), "cancel hung on wrapper helper: {:?}", t1.elapsed());
+        if let Ok(txt) = std::fs::read_to_string(&pid2_file)
+            && let Ok(helper_pid) = txt.trim().parse::<u32>()
+        {
+            assert!(!pid_alive(helper_pid), "background helper {helper_pid} survived cancel");
+        }
+    }
 }

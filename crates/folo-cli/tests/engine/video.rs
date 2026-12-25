@@ -36,7 +36,7 @@ impl FakeFfmpeg {
 #[cfg(windows)]
 fn write_fake_ffprobe(dir: &Path) {
     let probe = dir.join("fake_ffprobe.cmd");
-    let script = "@echo off\r\nif not \"%FAKE_FFPROBE_FAIL%\"==\"\" (\r\n  >&2 echo %FAKE_FFPROBE_FAIL%\r\n  exit /b 1\r\n)\r\necho %FAKE_FFPROBE_JSON%\r\nexit /b 0\r\n";
+    let script = "@echo off\r\nif not \"%FAKE_FFPROBE_FAIL%\"==\"\" (\r\n  >&2 echo %FAKE_FFPROBE_FAIL%\r\n  exit /b 1\r\n)\r\nif not \"%FAKE_FFPROBE_JSON_2%\"==\"\" (\r\n  echo %* | findstr /I \"clip2.mp4\" >nul\r\n  if not errorlevel 1 (\r\n    echo %FAKE_FFPROBE_JSON_2%\r\n    exit /b 0\r\n  )\r\n)\r\necho %FAKE_FFPROBE_JSON%\r\nexit /b 0\r\n";
     std::fs::write(probe, script).unwrap();
 }
 
@@ -133,7 +133,7 @@ fn make_exec(path: &Path) {
 #[cfg(unix)]
 fn write_fake_ffprobe(dir: &Path) {
     let probe = dir.join("fake_ffprobe.sh");
-    let script = "#!/bin/sh\nif [ -n \"$FAKE_FFPROBE_FAIL\" ]; then\n  printf '%s\\n' \"$FAKE_FFPROBE_FAIL\" >&2\n  exit 1\nfi\nprintf '%s\\n' \"$FAKE_FFPROBE_JSON\"\nexit 0\n";
+    let script = "#!/bin/sh\nif [ -n \"$FAKE_FFPROBE_FAIL\" ]; then\n  printf '%s\\n' \"$FAKE_FFPROBE_FAIL\" >&2\n  exit 1\nfi\nif [ -n \"$FAKE_FFPROBE_JSON_2\" ]; then\n  case \"$*\" in\n    *clip2.mp4*) printf '%s\\n' \"$FAKE_FFPROBE_JSON_2\"; exit 0 ;;\n  esac\nfi\nprintf '%s\\n' \"$FAKE_FFPROBE_JSON\"\nexit 0\n";
     std::fs::write(&probe, script).unwrap();
     make_exec(&probe);
 }
@@ -556,6 +556,89 @@ fn predict_video_errors_cleanup_and_zero_orphan_processes() {
         "ffmpeg_not_found",
     );
     assert!(vs(&e_ff["hint"]).contains("--ffmpeg") && vs(&e_ff["hint"]).contains("FOLO_FFMPEG"), "{e_ff}");
+
+    // Oversized probed dimensions (e.g. 16384x16384 = 768 MiB RGB24) fail with `payload_too_large` before alloc.
+    let mut cmd_huge = folo_cmd();
+    cmd_huge
+        .args([
+            "predict",
+            "--json",
+            "--model",
+            s(&best),
+            "--device",
+            "cpu",
+            s(&clip),
+            "--ffmpeg",
+            s(&fake.ffmpeg),
+        ])
+        .env("FAKE_FFPROBE_JSON", r#"{"streams":[{"width":16384,"height":16384,"avg_frame_rate":"30/1"}]}"#);
+    let (code_huge, lines_huge, _) = run_cmd_json(&mut cmd_huge);
+    assert_eq!(
+        (code_huge, lines_huge.last().unwrap()["error"]["code"].as_str()),
+        (1, Some("payload_too_large"))
+    );
+
+    // Mixed source frame rates (30 fps + 60 fps) with `--save-video` fail explicitly instead of silently playing
+    // later clips at the wrong speed, and leave no partial video or private staging directory behind.
+    let clip2 = root.join("clip2.mp4");
+    std::fs::write(&clip2, b"fake2").unwrap();
+    let one_frame_mix = root.join("one-mix.rgb24");
+    std::fs::write(&one_frame_mix, &img0.data).unwrap();
+    let mix_vid = root.join("mixed-fps.mp4");
+    let mut cmd_mix = folo_cmd();
+    cmd_mix
+        .args([
+            "predict",
+            "--json",
+            "--model",
+            s(&best),
+            "--device",
+            "cpu",
+            s(&clip),
+            s(&clip2),
+            "--ffmpeg",
+            s(&fake.ffmpeg),
+            "--save-video",
+            s(&mix_vid),
+        ])
+        .env("FAKE_FFPROBE_JSON", r#"{"streams":[{"width":64,"height":64,"avg_frame_rate":"30/1"}]}"#)
+        .env("FAKE_FFPROBE_JSON_2", r#"{"streams":[{"width":64,"height":64,"avg_frame_rate":"60/1"}]}"#)
+        .env("FAKE_FFMPEG_FRAMES", &one_frame_mix);
+    let (code_mix, lines_mix, _) = run_cmd_json(&mut cmd_mix);
+    assert_eq!((code_mix, lines_mix.last().unwrap()["error"]["code"].as_str()), (1, Some("stream_error")));
+    assert!(!mix_vid.exists(), "mixed-fps run must not publish partial video");
+    assert_no_temp_files(root.path());
+
+    // Low effective frame rates (30 fps / stride 600 = 0.05 fps) are preserved without clamping, and `-n` is used.
+    let slow_vid = root.join("slow.mp4");
+    let slow_log = root.join("slow.log");
+    let mut cmd_slow = folo_cmd();
+    cmd_slow
+        .args([
+            "predict",
+            "--json",
+            "--model",
+            s(&best),
+            "--device",
+            "cpu",
+            s(&clip),
+            "--ffmpeg",
+            s(&fake.ffmpeg),
+            "--vid-stride",
+            "600",
+            "--save-video",
+            s(&slow_vid),
+        ])
+        .env("FAKE_FFPROBE_JSON", r#"{"streams":[{"width":64,"height":64,"avg_frame_rate":"30/1"}]}"#)
+        .env("FAKE_FFMPEG_FRAMES", &one_frame_mix)
+        .env("FAKE_FFMPEG_LOG", &slow_log);
+    let (code_s, _, stderr_s) = run_cmd_json(&mut cmd_slow);
+    assert_eq!(code_s, 0, "{stderr_s}");
+    assert!(slow_vid.is_file());
+    let slow_args = std::fs::read_to_string(&slow_log).unwrap();
+    assert!(slow_args.contains("-r 0.050000"), "expected unclamped 0.05 fps: {slow_args}");
+    assert!(slow_args.contains(" -n "), "expected -n (never overwrite) on private temp slot: {slow_args}");
+    assert_no_temp_files(root.path());
 
     // 3. Mid-stream disconnect (truncated frame before EOF) fails with `stream_error` and leaves no partial video.
     let trunc_frames = root.join("trunc.rgb24");
