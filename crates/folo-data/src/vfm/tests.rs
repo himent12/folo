@@ -168,6 +168,20 @@ fn lookup_handles_deep_recursive_paths_leading_dot_slash_and_basename_collisions
     // Unique basename still resolves cleanly from any path.
     assert_eq!(store.lookup_path(Path::new("/anywhere/else/solo.jpg")), Some(VfmLoc { bank: 0, slot: 1 }));
     assert_eq!(store.lookup_name(r".\unique\dir\solo.jpg"), Some(VfmLoc { bank: 0, slot: 1 }));
+
+    // Duplicate relative names across banks (e.g. `cam/frame.jpg` in both) must mask as ambiguous (`None`),
+    // while a longer unique suffix (`site_a/cam/frame.jpg`) still disambiguates cleanly.
+    let c1 = root.join("c1");
+    let c2 = root.join("c2");
+    write_bank(&c1, gh, gw, c, &[("cam/frame.jpg", 0.1, q(6)), ("site_a/cam/frame.jpg", 0.1, q(7))]);
+    write_bank(&c2, gh, gw, c, &[("./cam/frame.jpg", 0.1, q(8))]);
+    let dup_store = VfmStore::open_dirs(&[&c1, &c2]).unwrap();
+    assert_eq!(dup_store.lookup_name("cam/frame.jpg"), None);
+    assert_eq!(dup_store.lookup_path(Path::new("/data/b/cam/frame.jpg")), None);
+    assert_eq!(
+        dup_store.lookup_path(Path::new("/mnt/site_a/cam/frame.jpg")),
+        Some(VfmLoc { bank: 0, slot: 1 })
+    );
 }
 
 #[test]

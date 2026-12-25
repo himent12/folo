@@ -246,7 +246,8 @@ pub struct VfmStore {
     channels: usize,
     record_bytes: usize,
     total_count: usize,
-    exact_map: HashMap<String, VfmLoc>,
+    /// Normalized entry name -> `Some(loc)` when unique across all indexed entries, or `None` when ambiguous.
+    exact_map: HashMap<String, Option<VfmLoc>>,
     /// Basename -> `Some(loc)` when unique across all indexed entries, or `None` when ambiguous.
     basename_map: HashMap<String, Option<VfmLoc>>,
 }
@@ -379,13 +380,20 @@ impl VfmStore {
             let m = &banks[0].meta;
             (m.grid_h, m.grid_w, m.channels, m.record_bytes)
         };
-        let mut exact_map = HashMap::with_capacity(total_count);
+        let mut exact_map: HashMap<String, Option<VfmLoc>> = HashMap::with_capacity(total_count);
         let mut basename_map: HashMap<String, Option<VfmLoc>> = HashMap::with_capacity(total_count);
         for (bank_idx, bank) in banks.iter().enumerate() {
             for (slot, raw) in bank.meta.files.iter().enumerate() {
                 let loc = VfmLoc { bank: bank_idx, slot };
                 let norm = normalize_slashes(raw);
-                exact_map.entry(norm.clone()).or_insert(loc);
+                exact_map
+                    .entry(norm.clone())
+                    .and_modify(|existing| {
+                        if *existing != Some(loc) {
+                            *existing = None;
+                        }
+                    })
+                    .or_insert(Some(loc));
                 if let Some(fname) = basename_of(&norm) {
                     basename_map
                         .entry(fname.to_string())
@@ -447,16 +455,16 @@ impl VfmStore {
     }
 
     fn lookup_normalized(&self, norm: &str) -> Option<VfmLoc> {
-        if let Some(&loc) = self.exact_map.get(norm) {
-            return Some(loc);
+        if let Some(&entry) = self.exact_map.get(norm) {
+            return entry;
         }
         // Scan all multi-segment relative suffixes from longest to shortest before falling back to basename
         // so arbitrarily deep recursive trees disambiguate colliding basenames cleanly without bypassing
-        // `basename_map`'s ambiguity check when a bare filename collides with a subdirectory entry.
+        // `exact_map`/`basename_map` ambiguity masking.
         if let Some(last_slash) = norm.rfind('/') {
             for (i, _) in norm[..last_slash].match_indices('/') {
-                if let Some(&loc) = self.exact_map.get(&norm[i + 1..]) {
-                    return Some(loc);
+                if let Some(&entry) = self.exact_map.get(&norm[i + 1..]) {
+                    return entry;
                 }
             }
         }
