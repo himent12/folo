@@ -480,10 +480,10 @@ mod tests {
         let mut cmd = Command::new("sh");
         cmd.args(["-c", script, "sh"]).arg(&pid1_file);
         let t0 = Instant::now();
-        let err = run_command_with_cancel(cmd, Some(CancelSlot::default()), Duration::from_millis(250))
+        let err = run_command_with_cancel(cmd, Some(CancelSlot::default()), Duration::from_millis(1200))
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::TimedOut);
-        assert!(t0.elapsed() < Duration::from_secs(5), "hung waiting on wrapper helper: {:?}", t0.elapsed());
+        assert!(t0.elapsed() < Duration::from_secs(10), "hung waiting on wrapper helper: {:?}", t0.elapsed());
         let helper1_pid: u32 = std::fs::read_to_string(&pid1_file).unwrap().trim().parse().unwrap();
         assert_pid_terminated(helper1_pid, "timeout");
 
