@@ -163,8 +163,13 @@ class TestRealPublishedModels(unittest.TestCase):
 
                     prof = gdet.profile(img_path, budget_ms=50.0, warmup=1, repeats=3)
                     self.assertEqual(prof.device, "gpu:0")
+                    self.assertEqual(prof.checkpoint_profile, "coco_o2m")
+                    self.assertEqual((prof.probe_width, prof.probe_height), (640, 426))
                     self.assertEqual(len(prof.presets), 3)
                     self.assertIn(prof.recommended, ("fast", "balanced", "accurate"))
+                    for entry in prof.presets:
+                        self.assertGreater(entry.fps, 0.0)
+                        self.assertGreater(entry.mean_detections, 0.0)
 
     def test_real_export_preserves_coco_fit_and_200_call_soak(self) -> None:
         assets = self._require_assets()

@@ -47,6 +47,8 @@ with folo.Detector("folo-n.folo", device="auto", precision="f32") as det:
 ## Running the test suite
 
 ```sh
-cargo build -p folo-ffi
+cargo build -p folo-ffi -p folo-cli
 PYTHONPATH=python python -m unittest discover -s python/tests -p "test_*.py" -v
 ```
+
+Pass `FOLO_LIB` (and optionally `FOLO_CLI`) if you want to pin a specific `debug/` or `release/` build directory.

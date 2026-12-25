@@ -146,9 +146,11 @@ Supported formats: `"folo"` (fused `f32`), `"folo-f16"` (fused `f16`), `"weights
 ## Testing
 
 ```sh
-cargo build -p folo-ffi
+cargo build -p folo-ffi -p folo-cli
 PYTHONPATH=python python -m unittest discover -s python/tests -p "test_*.py" -v
 ```
 
-Set `FOLO_REAL_CHECKPOINTS_DIR` to a folder containing `folo-n.folo`, `folo-s.folo`, and `coco_139_rgb.png` to run
-the published `models-v2` CPU + GPU exact parity, tracking, `folo.coco_fit` export, and 200-call soak tests too.
+If you also have a `target/release/` build alongside a newer `target/debug/` build, pass `FOLO_LIB` (and optionally
+`FOLO_CLI`) explicitly so discovery pins the intended binary. Set `FOLO_REAL_CHECKPOINTS_DIR` to a folder containing
+`folo-n.folo`, `folo-s.folo`, and `coco_139_rgb.png` to run the published `models-v2` CPU + GPU exact parity,
+tracking, `folo.coco_fit` export, and 200-call soak tests too.

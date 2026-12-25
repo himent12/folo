@@ -9,7 +9,7 @@ import threading
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 from ._ffi import CFoloDetection, CFoloTrackList, FoloLib, encode_options_json, get_lib
-from .errors import FoloInvalidConfigError, FoloInvalidHandleError, FoloStatus
+from .errors import FoloInternalError, FoloInvalidConfigError, FoloInvalidHandleError, FoloStatus
 from .types import DetectionBox, PredictionResult, TrackResult
 
 PathLike = Union[str, os.PathLike[str]]
@@ -20,71 +20,69 @@ DetectionInput = Union[
 ]
 
 
+_MAX_U32 = 0xFFFFFFFF
+
+
+def _validate_class_id(raw_cls: Any) -> int:
+    if isinstance(raw_cls, bool) or not isinstance(raw_cls, int) or raw_cls < 0 or raw_cls > _MAX_U32:
+        raise FoloInvalidConfigError(
+            f"detection class_id must be an integer in 0..={_MAX_U32}, got {raw_cls!r}",
+            status=FoloStatus.INVALID_CONFIG,
+            code="invalid_config",
+        )
+    return raw_cls
+
+
+def _coerce_float_fields(x1: Any, y1: Any, x2: Any, y2: Any, score: Any) -> Tuple[float, float, float, float, float]:
+    try:
+        return (float(x1), float(y1), float(x2), float(y2), float(score))
+    except (TypeError, ValueError) as exc:
+        raise FoloInvalidConfigError(
+            f"detection coordinates and score must be numeric: {exc}",
+            status=FoloStatus.INVALID_CONFIG,
+            code="invalid_config",
+        ) from exc
+
+
 def _coerce_detection(item: Any) -> Tuple[CFoloDetection, Optional[Tuple[int, str]]]:
     if isinstance(item, DetectionBox):
-        if item.class_id < 0:
-            raise FoloInvalidConfigError(
-                f"detection class_id must be >= 0, got {item.class_id}",
-                status=FoloStatus.INVALID_CONFIG,
-                code="invalid_config",
-            )
-        name_hint = (item.class_id, item.class_name) if item.class_name else None
+        cid = _validate_class_id(item.class_id)
+        x1, y1, x2, y2, score = _coerce_float_fields(item.x1, item.y1, item.x2, item.y2, item.conf)
+        name_hint = (cid, item.class_name) if item.class_name else None
         return (
-            CFoloDetection(
-                x1=float(item.x1),
-                y1=float(item.y1),
-                x2=float(item.x2),
-                y2=float(item.y2),
-                score=float(item.conf),
-                class_id=int(item.class_id),
-            ),
+            CFoloDetection(x1=x1, y1=y1, x2=x2, y2=y2, score=score, class_id=cid),
             name_hint,
         )
 
     if isinstance(item, Mapping):
         try:
-            x1 = float(item["x1"])
-            y1 = float(item["y1"])
-            x2 = float(item["x2"])
-            y2 = float(item["y2"])
-            score = float(item["score"] if "score" in item else item["conf"])
+            raw_x1 = item["x1"]
+            raw_y1 = item["y1"]
+            raw_x2 = item["x2"]
+            raw_y2 = item["y2"]
+            raw_score = item["score"] if "score" in item else item["conf"]
             raw_cls = item["class_id"] if "class_id" in item else item["class"]
-        except (KeyError, TypeError, ValueError) as exc:
+        except (KeyError, TypeError) as exc:
             raise FoloInvalidConfigError(
                 f"invalid detection mapping: {exc}",
                 status=FoloStatus.INVALID_CONFIG,
                 code="invalid_config",
             ) from exc
-        if isinstance(raw_cls, bool) or not isinstance(raw_cls, int) or raw_cls < 0:
-            raise FoloInvalidConfigError(
-                f"detection class_id must be a non-negative integer, got {raw_cls!r}",
-                status=FoloStatus.INVALID_CONFIG,
-                code="invalid_config",
-            )
+        cid = _validate_class_id(raw_cls)
+        x1, y1, x2, y2, score = _coerce_float_fields(raw_x1, raw_y1, raw_x2, raw_y2, raw_score)
         cname = str(item.get("class_name") or item.get("name") or "")
-        name_hint = (raw_cls, cname) if cname else None
+        name_hint = (cid, cname) if cname else None
         return (
-            CFoloDetection(x1=x1, y1=y1, x2=x2, y2=y2, score=score, class_id=raw_cls),
+            CFoloDetection(x1=x1, y1=y1, x2=x2, y2=y2, score=score, class_id=cid),
             name_hint,
         )
 
     if isinstance(item, (tuple, list)) and len(item) == 6:
-        x1, y1, x2, y2, score, raw_cls = item
-        if isinstance(raw_cls, bool) or not isinstance(raw_cls, int) or raw_cls < 0:
-            raise FoloInvalidConfigError(
-                f"detection class_id must be a non-negative integer, got {raw_cls!r}",
-                status=FoloStatus.INVALID_CONFIG,
-                code="invalid_config",
-            )
+        raw_x1, raw_y1, raw_x2, raw_y2, raw_score, raw_cls = item
+        cid = _validate_class_id(raw_cls)
+        x1, y1, x2, y2, score = _coerce_float_fields(raw_x1, raw_y1, raw_x2, raw_y2, raw_score)
         return (
-            CFoloDetection(
-                x1=float(x1),
-                y1=float(y1),
-                x2=float(x2),
-                y2=float(y2),
-                score=float(score),
-                class_id=raw_cls,
-            ),
+            CFoloDetection(x1=x1, y1=y1, x2=x2, y2=y2, score=score, class_id=cid),
             None,
         )
 
@@ -202,6 +200,12 @@ class Tracker:
                 status=FoloStatus.INVALID_CONFIG,
                 code="invalid_config",
             )
+        if class_names is not None and isinstance(class_names, (str, bytes, bytearray)):
+            raise FoloInvalidConfigError(
+                "class_names must be a sequence of names or a {class_id: name} mapping, not a str/bytes",
+                status=FoloStatus.INVALID_CONFIG,
+                code="invalid_config",
+            )
         items: Iterable[Any] = detections.boxes if isinstance(detections, PredictionResult) else detections
         c_dets: List[CFoloDetection] = []
         frame_names: Dict[int, str] = {}
@@ -223,6 +227,12 @@ class Tracker:
                 rc = self._lib.folo_tracker_update(handle, arr, count, ctypes.byref(tracks_ptr))
             try:
                 self._lib.check(rc)
+                if not tracks_ptr:
+                    raise FoloInternalError(
+                        "native tracker update returned NULL pointer",
+                        status=FoloStatus.INTERNAL,
+                        code="internal",
+                    )
                 tl = tracks_ptr.contents
                 raw_json_bytes = tl.json
                 parsed: Dict[str, Any] = (

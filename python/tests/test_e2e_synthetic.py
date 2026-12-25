@@ -31,6 +31,7 @@ class TestSyntheticEndToEnd(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls._tmp_dir = _helpers.make_temp_dir("e2e-synth")
+        cls.addClassCleanup(_helpers.remove_temp_dir, cls._tmp_dir)
         cls._img_a_rgb = _helpers.synthetic_rgb_bytes(96, 64)
         cls._img_b_rgb = _helpers.synthetic_rgb_bytes(64, 96)
         cls._img_a_path = cls._tmp_dir / "a.png"
@@ -175,11 +176,13 @@ class TestSyntheticEndToEnd(unittest.TestCase):
             self.assertEqual((batch_mixed[0].width, batch_mixed[1].width), (96, 64))
             self.assertEqual(det.predict_batch([], preset="fast"), [])
 
-            # Guard against passing a single string to predict_batch
+            # Guard against passing a single string to predict_batch or duplicate per_class_conf keys
             with self.assertRaises(FoloInvalidConfigError):
                 det.predict_batch(str(self._img_a_path))
             with self.assertRaises(FoloInvalidConfigError):
                 det.predict_batch([], preset="turbo")
+            with self.assertRaises(FoloInvalidConfigError):
+                det.predict(self._img_a_path, per_class_conf={0: 0.2, "0": 0.9})
 
             # Exact CLI parity if folo binary is present
             if self._cli_path is not None:
@@ -224,20 +227,43 @@ class TestSyntheticEndToEnd(unittest.TestCase):
         assert self._tmp_dir is not None and self._img_a_path is not None
 
         with folo.Detector(model, device="cpu", precision="f32") as det:
-            # Synthetic probe profile
+            # Synthetic probe profile — verify real non-zero schema fields
             rep = det.profile(budget_ms=500.0, warmup=0, repeats=1, imgsz=64)
             self.assertEqual(rep.probe_source, "synthetic")
+            self.assertTrue(rep.arch)
+            self.assertTrue(rep.checkpoint_profile)
+            self.assertGreater(rep.probe_width, 0)
+            self.assertGreater(rep.probe_height, 0)
             self.assertEqual(len(rep.presets), 3)
             self.assertIn(rep.recommended, ("fast", "balanced", "accurate"))
+            for entry in rep.presets:
+                self.assertGreater(entry.median_ms, 0.0)
+                self.assertGreater(entry.p95_ms, 0.0)
+                self.assertGreater(entry.fps, 0.0)
+                self.assertGreaterEqual(entry.preprocess_ms, 0.0)
+                self.assertGreater(entry.inference_ms, 0.0)
+                self.assertGreaterEqual(entry.postprocess_ms, 0.0)
+                self.assertIsNotNone(entry.meets_budget)
 
-            # Image-file and raw-RGB probe profiles
+            # Image-file, raw-RGB, and tight-stride-with-trailing-bytes probe profiles
             rep_file = det.profile(self._img_a_path, override_preset="fast", warmup=0, repeats=1, imgsz=64)
             self.assertEqual(rep_file.probe_source, "image")
+            self.assertEqual((rep_file.probe_width, rep_file.probe_height), (96, 64))
             self.assertEqual(rep_file.selected, "fast")
             self.assertTrue(rep_file.overridden)
 
             rep_rgb = det.profile((self._img_a_rgb, 96, 64, 3), override_preset="fast", warmup=0, repeats=1, imgsz=64)
             self.assertEqual(rep_rgb.probe_source, "image")
+            self.assertEqual((rep_rgb.probe_width, rep_rgb.probe_height), (96, 64))
+
+            rep_trailing = det.profile(
+                folo.ImageInput(self._img_a_rgb + b"\x00" * 32, 96, 64, 3, stride_bytes=96 * 3),
+                override_preset="fast",
+                warmup=0,
+                repeats=1,
+                imgsz=64,
+            )
+            self.assertEqual((rep_trailing.probe_width, rep_trailing.probe_height), (96, 64))
 
             # Optional NumPy interop (runs when numpy is installed; skipped gracefully otherwise)
             try:
@@ -276,6 +302,12 @@ class TestSyntheticEndToEnd(unittest.TestCase):
                     det.predict(pil_img.convert("RGBA"), preset="fast", conf=0.01, max_det=10).boxes,
                     ref.boxes,
                 )
+                # Real Pillow non-RGB modes must convert cleanly (not bypass via __array_interface__)!
+                for mode in ("L", "P", "CMYK", "YCbCr", "HSV"):
+                    conv = pil_img.convert(mode)
+                    got = det.predict(conv, preset="fast", conf=0.01, max_det=10)
+                    want = det.predict(conv.convert("RGB"), preset="fast", conf=0.01, max_det=10)
+                    self.assertEqual(got.boxes, want.boxes, f"Pillow mode {mode} mismatch")
 
             # Unquantized int8 request fails cleanly with FoloInvalidWeightsError
             with self.assertRaises(FoloInvalidWeightsError):

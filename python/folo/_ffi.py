@@ -14,6 +14,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 from .errors import (
     FoloAbiMismatchError,
     FoloInvalidConfigError,
+    FoloInvalidUtf8Error,
     FoloLibraryNotFoundError,
     FoloStatus,
     error_for_status,
@@ -133,7 +134,14 @@ def encode_cstr(value: Optional[str], *, name: str = "string") -> Optional[bytes
             status=FoloStatus.INVALID_CONFIG,
             code="invalid_config",
         )
-    return value.encode("utf-8")
+    try:
+        return value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise FoloInvalidUtf8Error(
+            f"{name} is not valid UTF-8: {exc}",
+            status=FoloStatus.INVALID_UTF8,
+            code="invalid_utf8",
+        ) from exc
 
 
 def encode_options_json(options: Optional[Dict[str, Any]]) -> Optional[bytes]:

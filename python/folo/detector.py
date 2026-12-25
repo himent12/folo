@@ -23,7 +23,13 @@ from ._images import (
     normalize_optional_profile_source,
     normalize_source,
 )
-from .errors import FoloInvalidConfigError, FoloInvalidHandleError, FoloStatus
+from .errors import (
+    FoloInternalError,
+    FoloInvalidConfigError,
+    FoloInvalidHandleError,
+    FoloInvalidUtf8Error,
+    FoloStatus,
+)
 from .types import (
     DetectionBox,
     DetectorInfo,
@@ -38,6 +44,16 @@ from .types import (
 PathLike = Union[str, os.PathLike[str]]
 
 
+def _require_bool(val: Any, *, name: str) -> bool:
+    if not isinstance(val, bool):
+        raise FoloInvalidConfigError(
+            f"{name} must be a bool, got {type(val).__name__}",
+            status=FoloStatus.INVALID_CONFIG,
+            code="invalid_config",
+        )
+    return val
+
+
 def _fspath_str(path: PathLike, *, name: str) -> str:
     if not isinstance(path, (str, os.PathLike)):
         raise FoloInvalidConfigError(
@@ -50,7 +66,7 @@ def _fspath_str(path: PathLike, *, name: str) -> str:
         try:
             return raw.decode("utf-8")
         except UnicodeDecodeError as exc:
-            raise FoloInvalidConfigError(
+            raise FoloInvalidUtf8Error(
                 f"{name} bytes are not valid UTF-8: {exc}",
                 status=FoloStatus.INVALID_UTF8,
                 code="invalid_utf8",
@@ -122,17 +138,24 @@ def _build_predict_options(
             )
         norm_pcc: Dict[str, Any] = {}
         for k, v in per_class_conf.items():
-            if isinstance(k, bool):
+            if isinstance(k, bool) or not isinstance(k, (int, str)):
                 raise FoloInvalidConfigError(
-                    "per_class_conf key must be an integer or string class ID, not bool",
+                    f"per_class_conf key must be an int or str class ID, got {type(k).__name__}",
                     status=FoloStatus.INVALID_CONFIG,
                     code="invalid_config",
                 )
-            norm_pcc[str(k)] = v
+            key_str = str(k)
+            if key_str in norm_pcc:
+                raise FoloInvalidConfigError(
+                    f"duplicate per_class_conf key for class ID {key_str!r}",
+                    status=FoloStatus.INVALID_CONFIG,
+                    code="invalid_config",
+                )
+            norm_pcc[key_str] = v
         opts["per_class_conf"] = norm_pcc
-    if conf_inclusive:
+    if _require_bool(conf_inclusive, name="conf_inclusive"):
         opts["conf_inclusive"] = True
-    if detailed_timing:
+    if _require_bool(detailed_timing, name="detailed_timing"):
         opts["detailed_timing"] = True
     return encode_options_json(opts)
 
@@ -219,7 +242,7 @@ class Detector:
         load_opts: Dict[str, Any] = {"device": device, "precision": precision}
         if imgsz is not None:
             load_opts["imgsz"] = imgsz
-        if tensor_cores:
+        if _require_bool(tensor_cores, name="tensor_cores"):
             load_opts["tensor_cores"] = True
         opts_bytes = encode_options_json(load_opts)
 
@@ -229,7 +252,7 @@ class Detector:
         self._handle = handle
         try:
             self._info: DetectorInfo = self._fetch_info_unlocked()
-        except Exception:
+        except BaseException:
             self.close()
             raise
 
@@ -344,6 +367,7 @@ class Detector:
             conf_inclusive=conf_inclusive,
             detailed_timing=detailed_timing,
         )
+        _require_bool(bgr, name="bgr")
         normalized = normalize_source(source, bgr=bgr)
         with self._lock:
             handle = self._require_handle_unlocked()
@@ -382,7 +406,7 @@ class Detector:
             try:
                 self._lib.check(rc)
                 if not pred_ptr:
-                    raise FoloInvalidHandleError(
+                    raise FoloInternalError(
                         "native prediction returned NULL pointer",
                         status=FoloStatus.INTERNAL,
                         code="internal",
@@ -409,6 +433,12 @@ class Detector:
         )
         try:
             self._lib.check(rc)
+            if not batch_ptr:
+                raise FoloInternalError(
+                    "native batch prediction returned NULL pointer",
+                    status=FoloStatus.INTERNAL,
+                    code="internal",
+                )
             batch = batch_ptr.contents
             return [_prediction_from_c(batch.items[i], classes) for i in range(int(batch.count))]
         finally:
@@ -436,6 +466,12 @@ class Detector:
             )
         try:
             self._lib.check(rc)
+            if not batch_ptr:
+                raise FoloInternalError(
+                    "native batch prediction returned NULL pointer",
+                    status=FoloStatus.INTERNAL,
+                    code="internal",
+                )
             batch = batch_ptr.contents
             return [_prediction_from_c(batch.items[i], classes) for i in range(int(batch.count))]
         finally:
@@ -471,8 +507,11 @@ class Detector:
 
         Homogeneous path batches execute as a single native ``folo_detector_predict_batch_files`` call,
         homogeneous in-memory batches (NumPy, PIL, ``ImageInput``) execute as a single native
-        ``folo_detector_predict_batch_rgb`` call, and mixed path/buffer batches preserve input order.
+        ``folo_detector_predict_batch_rgb`` call, and mixed path/buffer batches preserve input order
+        by grouping contiguous file/memory runs (so ``rect=True`` shared-canvas sizing applies per
+        contiguous run when mixing paths and in-memory buffers).
         """
+        _require_bool(bgr, name="bgr")
         if isinstance(sources, (str, bytes, bytearray, memoryview, os.PathLike)):
             raise FoloInvalidConfigError(
                 "predict_batch expects an iterable of image sources, not a single path or bytes buffer; "
@@ -578,6 +617,7 @@ class Detector:
             opts["warmup"] = warmup
         if repeats is not None:
             opts["repeats"] = repeats
+        _require_bool(bgr, name="bgr")
         opts_bytes = encode_options_json(opts)
         normalized = normalize_optional_profile_source(source, bgr=bgr)
 
@@ -642,17 +682,17 @@ def export(
         opts["imgsz"] = imgsz
     if batch is not None:
         opts["batch"] = batch
-    if dynamic:
+    if _require_bool(dynamic, name="dynamic"):
         opts["dynamic"] = True
-    if dynamic_batch:
+    if _require_bool(dynamic_batch, name="dynamic_batch"):
         opts["dynamic_batch"] = True
-    if dynamic_hw:
+    if _require_bool(dynamic_hw, name="dynamic_hw"):
         opts["dynamic_hw"] = True
-    if half:
+    if _require_bool(half, name="half"):
         opts["half"] = True
-    if project_neck:
+    if _require_bool(project_neck, name="project_neck"):
         opts["project_neck"] = True
-    if decode:
+    if _require_bool(decode, name="decode"):
         opts["decode"] = True
     if max_det is not None:
         opts["max_det"] = max_det

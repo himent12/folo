@@ -44,9 +44,10 @@ class MemoryImageSource:
     def to_tight_rgb_bytes(self) -> Tuple[bytes, int, int]:
         """Returns tightly packed RGB ``bytes`` (stripping alpha or padding if needed)."""
         row_rgb = self.width * 3
+        tight_len = self.height * row_rgb
         raw = ctypes.string_at(self.ptr, self.data_len)
         if self.channels == 3 and (self.stride_bytes == 0 or self.stride_bytes == row_rgb):
-            return (raw, self.width, self.height)
+            return (raw[:tight_len], self.width, self.height)
 
         stride = self.stride_bytes if self.stride_bytes > 0 else self.width * self.channels
         out = bytearray(self.width * self.height * 3)
@@ -73,11 +74,22 @@ def _invalid_image(msg: str) -> FoloInvalidImageError:
     return FoloInvalidImageError(msg, status=FoloStatus.INVALID_IMAGE, code="invalid_image")
 
 
-def _validate_dims(width: int, height: int, channels: int, stride_bytes: int) -> Tuple[int, int, int, int]:
-    if isinstance(width, bool) or isinstance(height, bool) or isinstance(channels, bool) or isinstance(stride_bytes, bool):
-        raise _invalid_image("image dimensions, channels, and stride_bytes must be integers, not bool")
+_MAX_U32 = 0xFFFFFFFF
+
+
+def _validate_dims(width: Any, height: Any, channels: Any, stride_bytes: Any) -> Tuple[int, int, int, int]:
+    for label, val in (
+        ("width", width),
+        ("height", height),
+        ("channels", channels),
+        ("stride_bytes", stride_bytes),
+    ):
+        if isinstance(val, bool) or not isinstance(val, int):
+            raise _invalid_image(f"image {label} must be an int, got {type(val).__name__}")
     if width <= 0 or height <= 0:
         raise _invalid_image(f"image dimensions must be positive, got {width}x{height}")
+    if width > _MAX_U32 or height > _MAX_U32:
+        raise _invalid_image(f"image dimensions exceed uint32 max: {width}x{height}")
     if channels not in (3, 4):
         raise _invalid_image(f"image channels must be 3 (RGB) or 4 (RGBA), got {channels}")
     if stride_bytes < 0:
@@ -87,7 +99,7 @@ def _validate_dims(width: int, height: int, channels: int, stride_bytes: int) ->
         raise _invalid_image(
             f"stride_bytes ({stride_bytes}) is smaller than width * channels ({row_bytes})"
         )
-    return (int(width), int(height), int(channels), int(stride_bytes))
+    return (width, height, channels, stride_bytes)
 
 
 def _swap_bgr_bytes(
@@ -101,7 +113,13 @@ def _swap_bgr_bytes(
     row_bytes = width * channels
     stride = stride_bytes if stride_bytes > 0 else row_bytes
     required = (height - 1) * stride + row_bytes
+    if isinstance(raw, memoryview) and not raw.c_contiguous:
+        raw = raw.tobytes()
     mv = memoryview(raw).cast("B")
+    if stride_bytes == 0 and len(mv) != height * row_bytes:
+        raise _invalid_image(
+            f"tight image buffer length mismatch: expected {height * row_bytes} bytes, got {len(mv)}"
+        )
     if len(mv) < required:
         raise _invalid_image(
             f"image buffer length ({len(mv)}) is smaller than required ({required} bytes)"
@@ -253,39 +271,57 @@ def _normalize_array_interface(source: Any, *, bgr: bool) -> MemoryImageSource:
     width, height, channels, _ = _validate_dims(width, height, channels, 0)
     strides = iface.get("strides")
     data_info = iface.get("data")
+    offset = iface.get("offset", 0)
     row_bytes = width * channels
 
-    if not bgr and isinstance(data_info, tuple) and data_info and isinstance(data_info[0], int) and data_info[0] != 0:
-        ptr = data_info[0]
+    valid_ptr: Optional[int] = None
+    if (
+        isinstance(data_info, tuple)
+        and data_info
+        and isinstance(data_info[0], int)
+        and not isinstance(data_info[0], bool)
+        and data_info[0] > 0
+        and isinstance(offset, int)
+        and not isinstance(offset, bool)
+        and offset >= 0
+    ):
+        valid_ptr = data_info[0] + offset
+
+    if valid_ptr is not None:
         if strides is None:
-            return MemoryImageSource(
-                ptr=ptr,
-                data_len=height * row_bytes,
-                width=width,
-                height=height,
-                channels=channels,
-                stride_bytes=0,
-                keepalive=source,
-            )
-        if (
+            data_len = height * row_bytes
+            if not bgr:
+                return MemoryImageSource(
+                    ptr=valid_ptr,
+                    data_len=data_len,
+                    width=width,
+                    height=height,
+                    channels=channels,
+                    stride_bytes=0,
+                    keepalive=(source, iface),
+                )
+        elif (
             isinstance(strides, tuple)
             and len(strides) == 3
             and strides[2] == 1
             and strides[1] == channels
+            and isinstance(strides[0], int)
+            and not isinstance(strides[0], bool)
             and strides[0] >= row_bytes
         ):
-            row_stride = int(strides[0])
+            row_stride = strides[0]
             stride_arg = 0 if row_stride == row_bytes else row_stride
             data_len = (height - 1) * row_stride + row_bytes
-            return MemoryImageSource(
-                ptr=ptr,
-                data_len=data_len,
-                width=width,
-                height=height,
-                channels=channels,
-                stride_bytes=stride_arg,
-                keepalive=source,
-            )
+            if not bgr:
+                return MemoryImageSource(
+                    ptr=valid_ptr,
+                    data_len=data_len,
+                    width=width,
+                    height=height,
+                    channels=channels,
+                    stride_bytes=stride_arg,
+                    keepalive=(source, iface),
+                )
 
     # Non-contiguous or BGR array: materialize C-order bytes cleanly without importing numpy.
     if bgr:
@@ -299,7 +335,38 @@ def _normalize_array_interface(source: Any, *, bgr: bool) -> MemoryImageSource:
     if hasattr(source, "tobytes"):
         raw = source.tobytes()
         return _buffer_to_memory_source(raw, width, height, channels, 0, bgr=bgr)
+    if bgr and valid_ptr is not None:
+        if strides is None:
+            raw = ctypes.string_at(valid_ptr, height * row_bytes)
+            return _buffer_to_memory_source(raw, width, height, channels, 0, bgr=True)
+        if (
+            isinstance(strides, tuple)
+            and len(strides) == 3
+            and strides[2] == 1
+            and strides[1] == channels
+            and isinstance(strides[0], int)
+            and not isinstance(strides[0], bool)
+            and strides[0] >= row_bytes
+        ):
+            row_stride = strides[0]
+            stride_arg = 0 if row_stride == row_bytes else row_stride
+            data_len = (height - 1) * row_stride + row_bytes
+            raw = ctypes.string_at(valid_ptr, data_len)
+            return _buffer_to_memory_source(raw, width, height, channels, stride_arg, bgr=True)
     raise _invalid_image("non-contiguous array does not support tobytes()")
+
+
+def _is_pil_image(source: Any) -> bool:
+    """Detects ``PIL.Image.Image`` (or compatible duck-typed image) without importing Pillow."""
+    mode = getattr(source, "mode", None)
+    size = getattr(source, "size", None)
+    return (
+        isinstance(mode, str)
+        and isinstance(size, tuple)
+        and len(size) == 2
+        and callable(getattr(source, "convert", None))
+        and callable(getattr(source, "tobytes", None))
+    )
 
 
 def _normalize_pil_image(source: Any, *, bgr: bool) -> MemoryImageSource:
@@ -312,13 +379,12 @@ def _normalize_pil_image(source: Any, *, bgr: bool) -> MemoryImageSource:
         img = source
         channels = 4
     else:
-        target_mode = "RGBA" if "A" in mode else "RGB"
-        img = source.convert(target_mode)
-        channels = 4 if target_mode == "RGBA" else 3
+        img = source.convert("RGB")
+        channels = 3
 
     width, height = img.size
     raw = img.tobytes()
-    return _buffer_to_memory_source(raw, int(width), int(height), channels, 0, bgr=bgr)
+    return _buffer_to_memory_source(raw, width, height, channels, 0, bgr=bgr)
 
 
 def normalize_source(source: Any, *, bgr: bool = False) -> NormalizedSource:
@@ -328,8 +394,8 @@ def normalize_source(source: Any, *, bgr: bool = False) -> NormalizedSource:
     - ``str | os.PathLike``: path to an image file on disk.
     - :class:`folo.ImageInput`: raw HWC ``uint8`` buffer with explicit dimensions.
     - ``(buffer, width, height[, channels[, stride_bytes]])`` tuple shorthand.
-    - ``numpy.ndarray`` (or any object exposing ``__array_interface__``): HWC ``uint8`` RGB/RGBA (zero-copy when C-contiguous or row-strided).
     - ``PIL.Image.Image`` (or any duck-typed object with ``.size``, ``.mode``, ``.convert``, ``.tobytes``).
+    - ``numpy.ndarray`` (or any object exposing ``__array_interface__``): HWC ``uint8`` RGB/RGBA (zero-copy when C-contiguous or row-strided).
     """
     if isinstance(source, (str, os.PathLike)):
         if bgr:
@@ -343,6 +409,8 @@ def normalize_source(source: Any, *, bgr: bool = False) -> NormalizedSource:
         return FileImageSource(path=path)
 
     if isinstance(source, ImageInput):
+        if not isinstance(source.bgr, bool):
+            raise _invalid_image(f"ImageInput.bgr must be a bool, got {type(source.bgr).__name__}")
         return _buffer_to_memory_source(
             source.data,
             source.width,
@@ -360,16 +428,13 @@ def normalize_source(source: Any, *, bgr: bool = False) -> NormalizedSource:
         stride_bytes = source[4] if len(source) == 5 else 0
         return _buffer_to_memory_source(buf, width, height, channels, stride_bytes, bgr=bgr)
 
+    # Check Pillow images BEFORE __array_interface__: real PIL.Image.Image exposes
+    # __array_interface__ and would otherwise fail on L/P/1/LA modes or pass CMYK/HSV/YCbCr raw.
+    if _is_pil_image(source):
+        return _normalize_pil_image(source, bgr=bgr)
+
     if hasattr(source, "__array_interface__"):
         return _normalize_array_interface(source, bgr=bgr)
-
-    if (
-        hasattr(source, "tobytes")
-        and hasattr(source, "size")
-        and hasattr(source, "mode")
-        and hasattr(source, "convert")
-    ):
-        return _normalize_pil_image(source, bgr=bgr)
 
     if isinstance(source, (bytes, bytearray, memoryview)):
         raise _invalid_image(

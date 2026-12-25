@@ -7,7 +7,7 @@ name = "folo"
 version = "0.1.0"
 description = "Native Python SDK for FOLO real-time object detection, preset profiling, ByteTrack tracking, and export"
 readme = "README.md"
-license = "MIT OR Apache-2.0"
+license = { text = "MIT OR Apache-2.0" }
 requires-python = ">=3.9"
 authors = [{ name = "FOLO contributors" }]
 keywords = ["folo", "object-detection", "yolo", "computer-vision", "bytetrack", "onnx", "wgpu", "rust"]

@@ -107,6 +107,7 @@ class EffectiveInference:
     fusion_iou: float
     score: str
     nms_kind: str
+    nms_sigma: Optional[float]
     iou_alpha: float
     refine_edges: bool
     overrides: Tuple[str, ...] = ()
@@ -114,6 +115,7 @@ class EffectiveInference:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> EffectiveInference:
+        raw_sigma = data.get("nms_sigma")
         return cls(
             preset=data.get("preset"),
             task=str(data.get("task", "predict")),
@@ -129,6 +131,7 @@ class EffectiveInference:
             fusion_iou=float(data.get("fusion_iou", 0.0)),
             score=str(data.get("score", "")),
             nms_kind=str(data.get("nms_kind", "")),
+            nms_sigma=float(raw_sigma) if raw_sigma is not None else None,
             iou_alpha=float(data.get("iou_alpha", 0.0)),
             refine_edges=bool(data.get("refine_edges", False)),
             overrides=tuple(str(x) for x in data.get("overrides", ())),
@@ -304,15 +307,20 @@ class PresetProfileEntry:
     preset: str
     median_ms: float
     p90_ms: float
+    p95_ms: float
     min_ms: float
     max_ms: float
-    mean_ms: float
-    preprocess_median_ms: float
-    inference_median_ms: float
-    postprocess_median_ms: float
-    fps: float
-    boxes: int
+    preprocess_ms: float
+    inference_ms: float
+    postprocess_ms: float
+    mean_detections: float
+    meets_budget: Optional[bool]
     effective: EffectiveInference
+
+    @property
+    def fps(self) -> float:
+        """Throughput derived from :attr:`median_ms` (``1000.0 / median_ms``), or ``0.0`` if non-positive."""
+        return 1000.0 / self.median_ms if self.median_ms > 0.0 else 0.0
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> PresetProfileEntry:
@@ -320,15 +328,15 @@ class PresetProfileEntry:
             preset=str(data.get("preset", "")),
             median_ms=float(data.get("median_ms", 0.0)),
             p90_ms=float(data.get("p90_ms", 0.0)),
+            p95_ms=float(data.get("p95_ms", 0.0)),
             min_ms=float(data.get("min_ms", 0.0)),
             max_ms=float(data.get("max_ms", 0.0)),
-            mean_ms=float(data.get("mean_ms", 0.0)),
-            preprocess_median_ms=float(data.get("preprocess_median_ms", 0.0)),
-            inference_median_ms=float(data.get("inference_median_ms", 0.0)),
-            postprocess_median_ms=float(data.get("postprocess_median_ms", 0.0)),
-            fps=float(data.get("fps", 0.0)),
-            boxes=int(data.get("boxes", 0)),
-            effective=EffectiveInference.from_dict(data.get("effective", {})),
+            preprocess_ms=float(data.get("preprocess_ms", 0.0)),
+            inference_ms=float(data.get("inference_ms", 0.0)),
+            postprocess_ms=float(data.get("postprocess_ms", 0.0)),
+            mean_detections=float(data.get("mean_detections", 0.0)),
+            meets_budget=data.get("meets_budget"),
+            effective=EffectiveInference.from_dict(data.get("effective") or {}),
         )
 
 
@@ -336,6 +344,8 @@ class PresetProfileEntry:
 class ProfileReport:
     """Hardware latency-budget preset profile returned by :meth:`folo.Detector.profile`."""
 
+    arch: str
+    model_id: Optional[str]
     device: str
     precision: str
     task: str
@@ -356,12 +366,16 @@ class ProfileReport:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> ProfileReport:
-        probe = data.get("probe_image") or {}
+        probe = data.get("probe_size") or {}
+        presets = tuple(PresetProfileEntry.from_dict(p) for p in data.get("presets", ()))
+        cp = str(data.get("checkpoint_profile") or (presets[0].effective.checkpoint_profile if presets else ""))
         return cls(
+            arch=str(data.get("arch", "")),
+            model_id=data.get("model_id"),
             device=str(data.get("device", "")),
             precision=str(data.get("precision", "")),
             task=str(data.get("task", "predict")),
-            checkpoint_profile=str(data.get("checkpoint_profile", "")),
+            checkpoint_profile=cp,
             probe_source=str(data.get("probe_source", "")),
             probe_width=int(probe.get("width", 0)),
             probe_height=int(probe.get("height", 0)),
@@ -373,7 +387,7 @@ class ProfileReport:
             meets_budget=data.get("meets_budget"),
             budget_ms=data.get("budget_ms"),
             reason=str(data.get("reason", "")),
-            presets=tuple(PresetProfileEntry.from_dict(p) for p in data.get("presets", ())),
+            presets=presets,
             raw_json=data,
         )
 

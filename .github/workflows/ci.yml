@@ -157,4 +157,7 @@ jobs:
         shell: bash
         run: |
           cargo build -p folo-ffi -p folo-cli
+          target_dir="${CARGO_TARGET_DIR:-target}"
+          FOLO_LIB="$target_dir/debug/libfolo_ffi.so" \
+          FOLO_CLI="$target_dir/debug/folo" \
           PYTHONPATH=python bash tools/test-tmp.sh python -m unittest discover -s python/tests -p "test_*.py" -v

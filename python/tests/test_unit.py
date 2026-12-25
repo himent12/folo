@@ -34,7 +34,14 @@ from folo.errors import (
 class _FakeArray:
     """Minimal duck-typed object implementing ``__array_interface__`` without importing NumPy."""
 
-    def __init__(self, buf: bytearray, shape: tuple[int, ...], typestr: str = "|u1", strides=None) -> None:
+    def __init__(
+        self,
+        buf: bytearray,
+        shape: tuple[int, ...],
+        typestr: str = "|u1",
+        strides=None,
+        offset: int = 0,
+    ) -> None:
         self._buf = buf
         self._arr = (ctypes.c_uint8 * len(buf)).from_buffer(buf)
         self.__array_interface__ = {
@@ -43,16 +50,22 @@ class _FakeArray:
             "typestr": typestr,
             "data": (ctypes.addressof(self._arr), False),
             "strides": strides,
+            "offset": offset,
         }
 
 
 class _FakePilImage:
-    """Minimal duck-typed PIL.Image.Image without importing Pillow."""
+    """Minimal duck-typed PIL.Image.Image exposing ``__array_interface__`` like real Pillow."""
 
     def __init__(self, width: int, height: int, mode: str, raw: bytes) -> None:
         self.size = (width, height)
         self.mode = mode
         self._raw = raw
+
+    @property
+    def __array_interface__(self) -> dict[str, object]:
+        shape: tuple[int, ...] = (self.size[1], self.size[0]) if self.mode == "L" else (self.size[1], self.size[0], 4)
+        return {"version": 3, "shape": shape, "typestr": "|u1", "data": self._raw}
 
     def tobytes(self) -> bytes:
         return self._raw
@@ -61,6 +74,12 @@ class _FakePilImage:
         if target == "RGB" and self.mode == "L":
             rgb = bytes(v for p in self._raw for v in (p, p, p))
             return _FakePilImage(self.size[0], self.size[1], "RGB", rgb)
+        if target == "RGB" and self.mode == "CMYK":
+            out = bytearray()
+            for i in range(0, len(self._raw), 4):
+                c, m, y, k = self._raw[i : i + 4]
+                out.extend((255 - min(255, c + k), 255 - min(255, m + k), 255 - min(255, y + k)))
+            return _FakePilImage(self.size[0], self.size[1], "RGB", bytes(out))
         raise ValueError(f"unsupported fake conversion {self.mode} -> {target}")
 
 
@@ -138,12 +157,34 @@ class TestImageNormalization(unittest.TestCase):
             bytes([3, 2, 1, 255, 6, 5, 4, 128]),
         )
 
-        # Duck-typed __array_interface__ zero-copy (contiguous & row-strided)
+        # Duck-typed __array_interface__ zero-copy (contiguous, offset, row-strided, and bgr=True without tobytes)
         buf = bytearray(rgb)
         fake_arr = _FakeArray(buf, (2, 2, 3), "|u1", strides=None)
         norm_arr = normalize_source(fake_arr)
         assert isinstance(norm_arr, MemoryImageSource)
         self.assertEqual(norm_arr.ptr, fake_arr.__array_interface__["data"][0])
+
+        # Offset support in __array_interface__
+        offset_buf = bytearray(b"\xAA\xBB\xCC" + rgb)
+        offset_arr = _FakeArray(offset_buf, (2, 2, 3), "|u1", strides=None, offset=3)
+        norm_off = normalize_source(offset_arr)
+        assert isinstance(norm_off, MemoryImageSource)
+        self.assertEqual(ctypes.string_at(norm_off.ptr, norm_off.data_len), rgb)
+
+        # Duck-typed __array_interface__ without tobytes() still works with bgr=True
+        fake_bgr = _FakeArray(bytearray([10, 20, 30, 40, 50, 60]), (1, 2, 3), "|u1", strides=None)
+        norm_fake_bgr = normalize_source(fake_bgr, bgr=True)
+        assert isinstance(norm_fake_bgr, MemoryImageSource)
+        self.assertEqual(
+            ctypes.string_at(norm_fake_bgr.ptr, norm_fake_bgr.data_len),
+            bytes([30, 20, 10, 60, 50, 40]),
+        )
+
+        # Non-contiguous stepped memoryview with bgr=True succeeds cleanly
+        stepped_mv = memoryview(bytearray([10, 0, 20, 0, 30, 0]))[::2]
+        norm_stepped = normalize_source(folo.ImageInput(stepped_mv, 1, 1, 3, bgr=True))
+        assert isinstance(norm_stepped, MemoryImageSource)
+        self.assertEqual(ctypes.string_at(norm_stepped.ptr, norm_stepped.data_len), bytes([30, 20, 10]))
 
         # Row-strided duck array (row stride 10 > 6) stays zero-copy!
         padded = bytearray(20)
@@ -157,18 +198,33 @@ class TestImageNormalization(unittest.TestCase):
         tight_bytes, w, h = norm_strided.to_tight_rgb_bytes()
         self.assertEqual((tight_bytes, w, h), (rgb, 2, 2))
 
-        # Duck-typed PIL image (grayscale auto-converts to RGB)
+        # Explicit tight stride with trailing bytes trims cleanly in to_tight_rgb_bytes()
+        norm_trailing = normalize_source(folo.ImageInput(rgb + b"\x99\x88\x77\x66", 2, 2, 3, stride_bytes=6))
+        assert isinstance(norm_trailing, MemoryImageSource)
+        self.assertEqual(norm_trailing.to_tight_rgb_bytes(), (rgb, 2, 2))
+
+        # Duck-typed PIL image WITH __array_interface__ still dispatches to PIL adapter (L and CMYK)!
         fake_pil = _FakePilImage(2, 1, "L", bytes([10, 200]))
         norm_pil = normalize_source(fake_pil)
         assert isinstance(norm_pil, MemoryImageSource)
         self.assertEqual(ctypes.string_at(norm_pil.ptr, norm_pil.data_len), bytes([10, 10, 10, 200, 200, 200]))
 
+        fake_cmyk = _FakePilImage(1, 1, "CMYK", bytes([0, 255, 255, 0]))
+        norm_cmyk = normalize_source(fake_cmyk)
+        assert isinstance(norm_cmyk, MemoryImageSource)
+        self.assertEqual((norm_cmyk.channels, ctypes.string_at(norm_cmyk.ptr, norm_cmyk.data_len)), (3, bytes([255, 0, 0])))
+
     def test_invalid_image_inputs_rejected(self) -> None:
         for bad in (
             b"123456",  # raw bytes without dimensions
             (b"123", 0, 2, 3),  # zero width
+            (b"123", 1.9, 1, 3),  # float dimension
+            (b"123", "1", 1, 3),  # string dimension
+            (b"123", True, 1, 3),  # bool dimension
+            (b"123", 2**32, 1, 3),  # uint32 overflow
             (b"123456", 2, 1, 2),  # bad channels
             (b"12345", 2, 1, 3),  # wrong tight length
+            folo.ImageInput(b"1234", 1, 1, 3, bgr=True),  # excess tight length with bgr=True
             (b"123456", 2, 1, 3, 4),  # stride < row_bytes
             _FakeArray(bytearray(8), (2, 2, 2), "|u1"),  # 2 channels
             _FakeArray(bytearray(12), (2, 2, 3), "<f4"),  # float32 instead of uint8
@@ -203,12 +259,21 @@ class TestTrackerAndLoadErrors(unittest.TestCase):
                 self.assertEqual(box.hits, step + 1)
                 self.assertEqual(box.class_name, "person")
 
-            # Empty frame coasts the track
+            # Empty frame coasts the track; reacquisition preserves track_id AND cached class_name
             coasting = trk.update([])
             self.assertEqual(len(coasting), 0)
             self.assertEqual(coasting.lost_count, 1)
+            reacq = trk.update([(72.0, 50.0, 112.0, 110.0, 0.90, 0)])
+            self.assertEqual(len(reacq), 1)
+            self.assertEqual(reacq[0].track_id, first_id)
+            self.assertEqual(reacq[0].class_name, "person")
 
-            # Reset clears state and restarts IDs at 1
+            # Reset clears state, restarts IDs at 1, and clears cached class names
+            trk.reset()
+            after_reset_unnamed = trk.update([(10.0, 10.0, 60.0, 60.0, 0.95, 0)])
+            self.assertEqual(after_reset_unnamed.frame_id, 1)
+            self.assertEqual(after_reset_unnamed[0].track_id, 1)
+            self.assertEqual(after_reset_unnamed[0].class_name, "")
             trk.reset()
             after = trk.update([(10.0, 10.0, 60.0, 60.0, 0.95, 2)], class_names=["a", "b", "bicycle"])
             self.assertEqual(after.frame_id, 1)
@@ -241,6 +306,88 @@ class TestTrackerAndLoadErrors(unittest.TestCase):
             self.assertEqual(r2[0].hits, 2)
             with self.assertRaises(FoloInvalidConfigError):
                 trk.update("not-a-list")  # type: ignore[arg-type]
+            with self.assertRaises(FoloInvalidConfigError):
+                trk.update([(0.0, 0.0, 10.0, 10.0, 0.9, 2**32)])
+            with self.assertRaises(FoloInvalidConfigError):
+                trk.update([(0.0, 0.0, 10.0, 10.0, "bad", 0)])  # type: ignore[list-item]
+            with self.assertRaises(FoloInvalidConfigError):
+                trk.update([folo.DetectionBox(0.0, 0.0, 10.0, 10.0, 0.9, True)])  # type: ignore[arg-type]
+            with self.assertRaises(FoloInvalidConfigError):
+                trk.update([folo.DetectionBox(0.0, 0.0, 10.0, 10.0, 0.9, 1.5)])  # type: ignore[arg-type]
+            with self.assertRaises(FoloInvalidConfigError):
+                trk.update([(0.0, 0.0, 10.0, 10.0, 0.9, 0)], class_names="person")  # type: ignore[arg-type]
+
+    def test_profile_report_schema_and_strict_bool_options(self) -> None:
+        raw = {
+            "arch": "folo-n",
+            "device": "cpu",
+            "precision": "f32",
+            "task": "predict",
+            "probe_size": {"width": 640, "height": 426},
+            "probe_source": "image",
+            "warmup": 1,
+            "repeats": 3,
+            "budget_ms": 50.0,
+            "recommended": "balanced",
+            "selected": "balanced",
+            "overridden": False,
+            "meets_budget": True,
+            "reason": "fits budget",
+            "presets": [
+                {
+                    "preset": "balanced",
+                    "median_ms": 20.0,
+                    "p90_ms": 22.0,
+                    "p95_ms": 23.0,
+                    "min_ms": 19.0,
+                    "max_ms": 24.0,
+                    "preprocess_ms": 1.0,
+                    "inference_ms": 18.0,
+                    "postprocess_ms": 1.0,
+                    "mean_detections": 18.0,
+                    "meets_budget": True,
+                    "effective": {
+                        "preset": "balanced",
+                        "task": "predict",
+                        "checkpoint_profile": "coco_o2m",
+                        "imgsz": 640,
+                        "rect": True,
+                        "conf": 0.25,
+                        "iou": 0.78,
+                        "max_det": 300,
+                        "multi_label": False,
+                        "head": "o2m",
+                        "fusion": "sebf",
+                        "fusion_iou": 0.78,
+                        "score": "dfl-rank",
+                        "nms_kind": "soft_gaussian",
+                        "nms_sigma": 0.5,
+                        "iou_alpha": 0.0,
+                        "refine_edges": False,
+                    },
+                }
+            ],
+        }
+        rep = folo.ProfileReport.from_dict(raw)
+        self.assertEqual(rep.arch, "folo-n")
+        self.assertEqual((rep.probe_width, rep.probe_height), (640, 426))
+        self.assertEqual(rep.checkpoint_profile, "coco_o2m")
+        self.assertEqual(len(rep.presets), 1)
+        e = rep.presets[0]
+        self.assertAlmostEqual(e.fps, 50.0)
+        self.assertAlmostEqual(e.p95_ms, 23.0)
+        self.assertAlmostEqual(e.preprocess_ms, 1.0)
+        self.assertAlmostEqual(e.inference_ms, 18.0)
+        self.assertAlmostEqual(e.postprocess_ms, 1.0)
+        self.assertAlmostEqual(e.mean_detections, 18.0)
+        self.assertTrue(e.meets_budget)
+        self.assertAlmostEqual(e.effective.nms_sigma or 0.0, 0.5)
+
+        # Non-bool flags and duplicate per_class_conf keys are rejected cleanly
+        with self.assertRaises(FoloInvalidConfigError):
+            folo.export("a.folo", "onnx", "b.onnx", half="false")  # type: ignore[arg-type]
+        with self.assertRaises(FoloInvalidConfigError):
+            folo.Detector("a.folo", device="cpu", tensor_cores="yes")  # type: ignore[arg-type]
 
     def test_detector_load_error_mapping(self) -> None:
         with self.assertRaises(FoloInvalidConfigError) as ctx:
