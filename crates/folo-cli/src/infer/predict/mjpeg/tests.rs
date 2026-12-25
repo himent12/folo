@@ -7,7 +7,10 @@ use folo_data::{Image, ImageFormat};
 use crate::output::ExitCode;
 
 use super::parser::MjpegParser;
-use super::{HttpStreamKind, MjpegSource, parse_content_type, redact_url};
+use super::{
+    HttpStreamKind, MjpegSource, extract_url_secrets, parse_content_type, redact_url, redact_urls_in_text,
+    url_has_video_ext,
+};
 
 struct SlowReader {
     data: Vec<u8>,
@@ -46,6 +49,24 @@ fn redact_url_strips_userinfo_and_sensitive_query_tokens() {
     let err = MjpegSource::connect("http://admin:topsecret@/live").err().unwrap();
     assert_eq!((err.exit, err.code.as_str()), (ExitCode::Runtime, "stream_error"));
     assert!(!err.message.contains("topsecret"), "credentials leaked: {}", err.message);
+
+    // Multi-line stderr and standalone `key=value` tokens must both be redacted cleanly.
+    let multi = "https://a.example/p.m3u8?v=1\nhttps://u2:pw2@b.example/seg.ts?token=tok2: Connection refused\nauth failed password=pw3";
+    let clean = redact_urls_in_text(multi);
+    for secret in ["pw2", "tok2", "pw3"] {
+        assert!(!clean.contains(secret), "leaked `{secret}` in: {clean}");
+    }
+    assert!(clean.contains("https://***@b.example/seg.ts?token=***: Connection refused"), "{clean}");
+    assert!(clean.contains("password=***"), "{clean}");
+
+    let secrets = extract_url_secrets("rtsp://cam:s3cr%40t@10.0.0.1/live?token=tok_xyz&fps=30");
+    assert!(secrets.iter().any(|s| s == "s3cr%40t") && secrets.iter().any(|s| s == "s3cr@t"));
+    assert!(secrets.iter().any(|s| s == "tok_xyz") && !secrets.iter().any(|s| s == "30"));
+
+    // Hostname TLDs like `.mov` must not be mistaken for video file extensions.
+    assert!(!url_has_video_ext("https://example.mov"));
+    assert!(!url_has_video_ext("https://example.mov?id=1"));
+    assert!(url_has_video_ext("https://cdn.example.com/clips/game.mp4?sig=abc"));
 }
 
 #[test]
@@ -62,7 +83,10 @@ fn parse_content_type_handles_quoted_prefixed_and_invalid_headers() {
         HttpStreamKind::Multipart { boundary: "--my;bound".into() }
     );
     assert_eq!(parse_content_type("image/jpeg").unwrap(), HttpStreamKind::SingleImage);
+    assert_eq!(parse_content_type("video/mp4").unwrap(), HttpStreamKind::Video);
+    assert_eq!(parse_content_type("application/vnd.apple.mpegurl").unwrap(), HttpStreamKind::Video);
     assert!(parse_content_type("image/").is_err());
+    assert!(parse_content_type("video/").is_err());
     assert!(parse_content_type("multipart/x-mixed-replace; boundary=\"unterminated").is_err());
     assert!(parse_content_type("multipart/x-mixed-replace").is_err());
     assert!(parse_content_type("text/html; charset=utf-8").is_err());

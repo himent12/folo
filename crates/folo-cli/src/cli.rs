@@ -70,7 +70,7 @@ pub enum Command {
     Stop(StopArgs),
     /// Evaluate weights on a dataset split (mAP, precision, recall).
     Val(ValArgs),
-    /// Run inference on images, folders, or live streams (stdin RGB24 / HTTP MJPEG).
+    /// Run inference on images, folders, video files, or live streams (stdin RGB24 / HTTP MJPEG / RTSP).
     Predict(PredictArgs),
     /// Profile `fast`, `balanced`, and `accurate` presets on this device and checkpoint to recommend the best preset for a latency budget.
     Profile(ProfileArgs),
