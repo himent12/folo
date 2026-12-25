@@ -445,6 +445,9 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
     } else if let Some(sides) = pyramid {
         shape.push_str(&format!(" pyramid {sides:?}"));
     }
+    if args.tta_hflip {
+        shape.push_str(" tta-hflip");
+    }
     let model = open_model("val", &resolved_model, &args.runtime, &shape)?;
     let multi_view = if pyramid.is_some() {
         MultiViewMode::Pyramid
@@ -513,6 +516,7 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         samples: 0,
         workers: args.workers.unwrap_or_else(folo_vision::train::default_workers),
         keep_detections: args.coco || save_js.is_some() || diag_settings.is_some(),
+        tta_hflip: args.tta_hflip,
         ..resolved.val_config(args.batch as usize)
     };
     check_config_detector(&model, part.class_names().len(), &cfg).map_err(eng)?;
@@ -656,6 +660,17 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         out.human(format!("paired square views at {imgsz}px and {side}px mirrored"));
     } else if let Some(sides) = pyramid {
         report_pyramid(out, &mut record, sides, args.refine_pyramid, fourth, chosen);
+    }
+    if args.tta_hflip {
+        record["tta_hflip"] = json!(true);
+        let note = if pyramid.is_some() {
+            "horizontal-flip TTA enabled (8 views: 4 scales × 2 flips)"
+        } else if args.paired_imgsz.is_some() {
+            "horizontal-flip TTA enabled (4 views: 2 scales × 2 flips)"
+        } else {
+            "horizontal-flip TTA enabled (2 views: original + mirrored)"
+        };
+        out.human(note);
     }
     if let Some(path) = save_th {
         record["thresholds_saved"] = json!(record_path(path));

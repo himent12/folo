@@ -298,6 +298,11 @@ pub struct ValArgs {
     /// Includes --refine-pyramid. Tuned for 576,640,832,1152 on FOLO-n COCO v6.
     #[arg(long,requires="pyramid_sizes",conflicts_with_all=["imgsz","paired_imgsz","adaptive_pyramid"])]
     pub adaptive_pair: bool,
+    /// Horizontal-flip Test-Time Augmentation: evaluate both original and horizontally flipped
+    /// views (2 views on single-scale, 2 × K views with --pyramid-sizes / --paired-imgsz) and
+    /// merge detections symmetrically.
+    #[arg(long)]
+    pub tta_hflip: bool,
     /// Refine up to 32 boxes after one detector pass using RGB contrast near their edges.
     /// Keeps scores and classes unchanged. Fitted on COCO with Nano at 640 px, SEBF and DFL-Rank.
     /// Overrides --preset when given.
@@ -466,6 +471,11 @@ pub struct PredictArgs {
     /// Includes --refine-pyramid. Tuned for 576,640,832,1152 on FOLO-n COCO v6.
     #[arg(long,requires="pyramid_sizes",conflicts_with_all=["imgsz","paired_imgsz","adaptive_pyramid"].into_iter().chain(TILE_ARGS).chain(TTA_ARGS))]
     pub adaptive_pair: bool,
+    /// Horizontal-flip Test-Time Augmentation: evaluate both original and horizontally flipped
+    /// views (2 views on single-scale, 2 × K views with --pyramid-sizes / --paired-imgsz) and
+    /// merge detections symmetrically. Conflicts with --tile, --tta, and --budget-ms.
+    #[arg(long, conflicts_with_all = TILE_ARGS.into_iter().chain(TTA_ARGS).chain(["budget_ms"]))]
+    pub tta_hflip: bool,
     /// Refine up to 32 boxes after one detector pass using RGB contrast near their edges.
     /// Keeps scores and classes unchanged. Fitted on COCO with Nano at 640 px, SEBF and DFL-Rank.
     /// Overrides --preset when given.
@@ -688,6 +698,45 @@ mod tests {
             let args = val.into_iter().chain(options.split_whitespace());
             let Command::Val(v) = Cli::try_parse_from(args).unwrap().command else { unreachable!() };
             assert_eq!(v.batch, batch);
+        }
+    }
+
+    #[test]
+    fn tta_hflip_parses_and_enforces_conflicts_on_val_and_predict() {
+        let val = ["folo", "val", "--model", "folo-n", "--data", "unused"];
+        let Command::Val(v0) = Cli::try_parse_from(val).unwrap().command else { unreachable!() };
+        assert!(!v0.tta_hflip);
+        for extra in [
+            "--tta-hflip",
+            "--tta-hflip --refine-edges",
+            "--pyramid-sizes 576,640,832,1152 --tta-hflip --refine-pyramid",
+        ] {
+            let args = val.into_iter().chain(extra.split_whitespace());
+            let Command::Val(v) = Cli::try_parse_from(args).unwrap().command else { unreachable!() };
+            assert!(v.tta_hflip, "val {extra}");
+        }
+
+        let pred = ["folo", "predict", "--model", "folo-n", "img.jpg"];
+        let Command::Predict(p0) = Cli::try_parse_from(pred).unwrap().command else { unreachable!() };
+        assert!(!p0.tta_hflip);
+        for extra in [
+            "--tta-hflip",
+            "--tta-hflip --refine-edges",
+            "--pyramid-sizes 576,640,832,1152 --tta-hflip --refine-pyramid",
+        ] {
+            let args = pred.into_iter().chain(extra.split_whitespace());
+            let Command::Predict(p) = Cli::try_parse_from(args).unwrap().command else { unreachable!() };
+            assert!(p.tta_hflip, "predict {extra}");
+        }
+        for bad in [
+            "--tta-hflip --tta",
+            "--tta-hflip --no-tta-hflip",
+            "--tta-hflip --tta-scales 1.0",
+            "--tta-hflip --tile 512",
+            "--tta-hflip --budget-ms 10",
+        ] {
+            let args = pred.into_iter().chain(bad.split_whitespace());
+            assert!(Cli::try_parse_from(args).is_err(), "expected conflict for `{bad}`");
         }
     }
 }

@@ -269,10 +269,43 @@ impl<'a> ScaledViews<'a> {
                 .as_mut()
                 .map(|all| ids.iter().map(|&i| all[i].take().expect("one extra pass")).collect());
             let mut pass = ScaledViews { model: self.model, images: &images, uploaded };
-            let rows = pass.run_releasing(false, size, nms, mirror, || pending = None)?;
+            let rows = pass.run_releasing(false, [size; 2], nms, mirror.is_some(), || pending = None)?;
             assert_eq!(ids.len(), rows.len());
             for (i, row) in ids.into_iter().zip(rows) {
                 out[i] = Some(row);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Run both unflipped and horizontally mirrored passes for every image's selected extra slot.
+    pub(crate) fn finish_selected_hflip(
+        self,
+        choices: &[Option<usize>],
+        views: paired::ViewSet,
+        nms: &NmsOverride,
+    ) -> Result<Vec<Option<(Prediction, Prediction)>>> {
+        assert_eq!(self.images.len(), choices.len());
+        let mut pending = self.uploaded.map(|all| {
+            all.into_iter().zip(choices).map(|(t, slot)| slot.is_some().then_some(t)).collect::<Vec<_>>()
+        });
+        let mut out: Vec<_> = (0..choices.len()).map(|_| None).collect();
+        for (slot, (size, _)) in views.iter().enumerate().skip(views.fixed_count()) {
+            let ids: Vec<_> =
+                choices.iter().enumerate().filter_map(|(i, &s)| (s == Some(slot)).then_some(i)).collect();
+            if ids.is_empty() {
+                continue;
+            }
+            let images: Vec<_> = ids.iter().map(|&i| self.images[i]).collect();
+            let uploaded = pending
+                .as_mut()
+                .map(|all| ids.iter().map(|&i| all[i].take().expect("one extra pass")).collect());
+            let mut pass = ScaledViews { model: self.model, images: &images, uploaded };
+            let orig = pass.run_releasing(false, [size; 2], nms, false, || pending = None)?;
+            let flip = pass.run_releasing(false, [size; 2], nms, true, || pending = None)?;
+            assert_eq!((ids.len(), orig.len()), (flip.len(), ids.len()));
+            for ((i, a), b) in ids.into_iter().zip(orig).zip(flip) {
+                out[i] = Some((a, b));
             }
         }
         Ok(out)
@@ -283,17 +316,27 @@ impl<'a> ScaledViews<'a> {
         rect: bool,
         size: u32,
         nms: &NmsOverride,
-        mirror: Option<paired::ViewPair>,
+        mirror: bool,
     ) -> Result<Vec<Prediction>> {
-        self.run_releasing(rect, size, nms, mirror, || {})
+        self.run_canvas(rect, [size; 2], nms, mirror)
+    }
+
+    pub(crate) fn run_canvas(
+        &mut self,
+        rect: bool,
+        target: [u32; 2],
+        nms: &NmsOverride,
+        mirror: bool,
+    ) -> Result<Vec<Prediction>> {
+        self.run_releasing(rect, target, nms, mirror, || {})
     }
 
     fn run_releasing(
         &mut self,
         rect: bool,
-        size: u32,
+        target: [u32; 2],
         nms: &NmsOverride,
-        mirror: Option<paired::ViewPair>,
+        mirror: bool,
         mut release_other: impl FnMut(),
     ) -> Result<Vec<Prediction>> {
         let model = self.model;
@@ -302,7 +345,14 @@ impl<'a> ScaledViews<'a> {
             &mut self.uploaded,
             |dev| {
                 run_range_with_oom_fallback(0..images.len(), &mut |r| {
-                    model.run_uploaded_with_imgsz(&dev[r.clone()], &images[r], rect, size, Some(nms), mirror)
+                    model.run_uploaded_with_canvas(
+                        &dev[r.clone()],
+                        &images[r],
+                        rect,
+                        target,
+                        Some(nms),
+                        mirror,
+                    )
                 })
             },
             || {
@@ -311,7 +361,7 @@ impl<'a> ScaledViews<'a> {
             },
             || {
                 run_views_with_oom_fallback(images, &mut |chunk| {
-                    model.run_view(chunk, rect, size, Some(nms), mirror)
+                    model.run_chunks(chunk, rect, target, Some(nms), mirror, false)
                 })
             },
         )
@@ -396,7 +446,7 @@ impl Predictor {
         for &imgsz in &imgszs {
             let rect = self.config().rect && one_canvas(imgs, imgsz);
             let t_scale = Instant::now();
-            let preds = batch.run(rect, imgsz, &ov, None)?;
+            let preds = batch.run(rect, imgsz, &ov, false)?;
             add_preds_timing(&mut timing, &preds, ms(t_scale) * inv_n);
 
             let t_collect = Instant::now();

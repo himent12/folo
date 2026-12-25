@@ -21,7 +21,7 @@ use crate::model::v2::{DEFAULT_IOU_FUSION_ALPHA, FoloV2Model};
 use crate::model::{Detector, DetectorOutput, DflAux, DflAuxOutputs, FoloModel, HeadMode};
 use crate::nms::{Detection, NmsConfig};
 
-use crate::tta::paired::{ViewPair, ViewSet};
+use crate::tta::paired::{ViewPair, ViewSet, reflect_tensor_h};
 use paired::Predicted;
 
 mod paired;
@@ -31,7 +31,7 @@ mod views;
 
 #[cfg(test)]
 use post::MIN_PAIRS;
-use post::{Decoded, Outputs, PairsOverflow, Post, pair_capacity, pairs_apply};
+use post::{Decoded, Outputs, PairsOverflow, Post, PostMerge, pair_capacity, pairs_apply};
 use views::Views;
 pub use views::{CanvasCounts, validate_auto_size_detector};
 
@@ -58,6 +58,10 @@ pub struct ValConfig {
     pub eval: EvalConfig,
     /// FOLO v2 localization-quality fusion exponent `alpha` in `[0, 1)` (`p_cls^(1 - alpha) * p_iou^alpha`, default `0.5`).
     pub iou_alpha: f32,
+    /// Opt-in horizontal-flip Test-Time Augmentation: evaluate both original and horizontally
+    /// flipped views (`2` views on single-scale, `2 × K` views on pyramid/paired schedules) and
+    /// merge detections symmetrically (`false` by default; zero overhead when disabled).
+    pub tta_hflip: bool,
 }
 
 impl ValConfig {
@@ -74,6 +78,7 @@ impl ValConfig {
             head: None,
             eval: EvalConfig::default(),
             iou_alpha: DEFAULT_IOU_FUSION_ALPHA,
+            tta_hflip: false,
         }
     }
 
@@ -92,6 +97,12 @@ impl ValConfig {
     /// Builder setting the NMS suppression rule (`self.nms.nms_kind`).
     pub fn with_nms_kind(mut self, nms_kind: crate::nms::NmsKind) -> Self {
         self.nms.nms_kind = nms_kind;
+        self
+    }
+
+    /// Builder enabling or disabling opt-in horizontal-flip Test-Time Augmentation (`self.tta_hflip`).
+    pub fn with_tta_hflip(mut self, tta_hflip: bool) -> Self {
+        self.tta_hflip = tta_hflip;
         self
     }
 }
@@ -367,8 +378,10 @@ fn validate_views(
     let t0 = Instant::now();
     check_config_inner(&model, ds.class_names().len(), cfg)?;
     let (views, edges, trim) = mode.settings();
+    let hflip = cfg.tta_hflip;
     let final_nms = &cfg.nms;
-    let view_cfg = views.map(|_| ValConfig { nms: ViewPair::view_nms(final_nms), ..cfg.clone() });
+    let view_cfg =
+        (views.is_some() || hflip).then(|| ValConfig { nms: ViewPair::view_nms(final_nms), ..cfg.clone() });
     let cfg = view_cfg.as_ref().unwrap_or(cfg);
     let (head, nc) = (cfg.head.unwrap_or(model.head_mode()), model.num_classes());
     let ev = Evaluator::with_config(nc, cfg.eval.clone());
@@ -416,11 +429,22 @@ fn validate_views(
             let choices = choices;
             let mut post = Post::new(ev, &most);
             post.edge_recycler = edge_recycler;
-            post.views = views.map(|p| (p, final_nms));
+            post.merge = match views {
+                Some(p) => PostMerge::Multi { views: p, nms: final_nms, hflip },
+                None if hflip => PostMerge::HflipSingle(final_nms),
+                None => PostMerge::None,
+            };
             for d in rx {
                 post.add(d, &*ds, cfg)?;
-                if let Some(views) = views.filter(|v| v.decide_after() == Some(post.waiting.len())) {
-                    post.selected = Predicted::select(&post.waiting, views)?;
+                if let Some(views) = views.filter(|v| {
+                    v.decide_after().map(|depth| if hflip { depth * 2 } else { depth })
+                        == Some(post.waiting.len())
+                }) {
+                    post.selected = if hflip {
+                        Predicted::select_hflip(&post.waiting, views)?
+                    } else {
+                        Predicted::select(&post.waiting, views)?
+                    };
                     for &slot in post.selected.iter().flatten() {
                         post.used[slot - 1] += 1;
                     }
@@ -450,53 +474,16 @@ fn validate_views(
                 crate::train::feed::batch_source(loader.epoch(0), stage_on).map(|source| (source, mirror))
             })
             .collect::<Result<Vec<_>>>()?;
-        let send = |mut batch: Batch,
-                    staged: Option<folo_gpu::Staged>,
-                    reflection: Option<ViewPair>,
-                    first: bool,
-                    mask: Option<&[bool]>|
+        let send_tensor = |x: &Tensor,
+                           edge_pixels: Option<([usize; 2], Vec<u8>)>,
+                           truths: Vec<Vec<Truth>>,
+                           meta: Vec<folo_data::ImageMeta>,
+                           mirrored_width: Option<usize>|
          -> Result<bool> {
-            let truths = if first { batch_truths(&batch) } else { Vec::new() };
-            if let Some(selection) = mask {
-                if selection.len() != batch.meta.len() || selection.len() != batch.len() {
-                    return Err(Error::Dataset("adaptive view batch length mismatch".into()));
-                }
-                if !selection.iter().any(|&keep| keep) {
-                    return Ok(tx
-                        .send(Decoded {
-                            images: Outputs::Host(Vec::new()),
-                            edge_pixels: None,
-                            aux: DflAuxOutputs::Host(DflAux::default()),
-                            nc,
-                            mode: head,
-                            truths,
-                            meta: batch.meta,
-                        })
-                        .is_ok());
-                }
-                debug_assert!(staged.is_none());
-                paired::select_pixels(&mut batch, selection)?;
-            }
-            let edge_pixels = edges.then(|| {
-                let bytes = std::mem::take(&mut batch.images_u8);
-                if staged.is_none() {
-                    // Same division as the loader's F32 path. GPU batches
-                    // already have an independent staged input.
-                    batch.images = bytes.par_iter().map(|&v| f32::from(v) / 255.).collect();
-                }
-                ([batch.shape[3], batch.shape[2]], bytes)
-            });
-            let x =
-                crate::train::feed::load_batch_tensor(gpu_ctx.as_ref(), device, &mut batch, staged, dtype)?;
-            let x = match reflection {
-                Some(p) => p.reflect_input(x)?,
-                None => x,
-            };
             let det_out = {
                 let _g = folo_core::no_grad();
-                model.forward_head(&x, head)?
+                model.forward_head(x, head)?
             };
-            drop(x);
             let output = &det_out.head;
             let (nc, mode, a) = (output.num_classes, output.mode, output.num_anchors());
             let cap = pair_capacity(most.load(Ordering::Relaxed), a, nc);
@@ -581,7 +568,93 @@ fn validate_views(
                 Outputs::Device(output.decoded_on_device()?, a)
             };
             drop(det_out);
-            Ok(tx.send(Decoded { images, edge_pixels, aux, nc, mode, truths, meta: batch.meta }).is_ok())
+            Ok(tx.send(Decoded { images, edge_pixels, aux, nc, mode, truths, meta, mirrored_width }).is_ok())
+        };
+        let send = |mut batch: Batch,
+                    staged: Option<folo_gpu::Staged>,
+                    reflection: Option<ViewPair>,
+                    first: bool,
+                    mask: Option<&[bool]>|
+         -> Result<bool> {
+            let truths = if first { batch_truths(&batch) } else { Vec::new() };
+            if let Some(selection) = mask {
+                if selection.len() != batch.meta.len() || selection.len() != batch.len() {
+                    return Err(Error::Dataset("adaptive view batch length mismatch".into()));
+                }
+                if !selection.iter().any(|&keep| keep) {
+                    let canvas_w = batch.shape[3];
+                    if hflip {
+                        let meta_flip = batch.meta.clone();
+                        if tx
+                            .send(Decoded {
+                                images: Outputs::Host(Vec::new()),
+                                edge_pixels: None,
+                                aux: DflAuxOutputs::Host(DflAux::default()),
+                                nc,
+                                mode: head,
+                                truths,
+                                meta: batch.meta,
+                                mirrored_width: None,
+                            })
+                            .is_err()
+                        {
+                            return Ok(false);
+                        }
+                        return Ok(tx
+                            .send(Decoded {
+                                images: Outputs::Host(Vec::new()),
+                                edge_pixels: None,
+                                aux: DflAuxOutputs::Host(DflAux::default()),
+                                nc,
+                                mode: head,
+                                truths: Vec::new(),
+                                meta: meta_flip,
+                                mirrored_width: Some(canvas_w),
+                            })
+                            .is_ok());
+                    }
+                    return Ok(tx
+                        .send(Decoded {
+                            images: Outputs::Host(Vec::new()),
+                            edge_pixels: None,
+                            aux: DflAuxOutputs::Host(DflAux::default()),
+                            nc,
+                            mode: head,
+                            truths,
+                            meta: batch.meta,
+                            mirrored_width: reflection.map(|_| canvas_w),
+                        })
+                        .is_ok());
+                }
+                debug_assert!(staged.is_none());
+                paired::select_pixels(&mut batch, selection)?;
+            }
+            let edge_pixels = edges.then(|| {
+                let bytes = std::mem::take(&mut batch.images_u8);
+                if staged.is_none() {
+                    // Same division as the loader's F32 path. GPU batches
+                    // already have an independent staged input.
+                    batch.images = bytes.par_iter().map(|&v| f32::from(v) / 255.).collect();
+                }
+                ([batch.shape[3], batch.shape[2]], bytes)
+            });
+            let x =
+                crate::train::feed::load_batch_tensor(gpu_ctx.as_ref(), device, &mut batch, staged, dtype)?;
+            let canvas_w = x.dims()[3];
+            if hflip {
+                let meta_flip = batch.meta.clone();
+                let edge_flip = edge_pixels.clone();
+                if !send_tensor(&x, edge_pixels, truths, batch.meta, None)? {
+                    return Ok(false);
+                }
+                let x_flip = reflect_tensor_h(x)?;
+                return send_tensor(&x_flip, edge_flip, Vec::new(), meta_flip, Some(canvas_w));
+            }
+            let x = match reflection {
+                Some(p) => p.reflect_input(x)?,
+                None => x,
+            };
+            send_tensor(&x, edge_pixels, truths, batch.meta, reflection.map(|_| canvas_w))
         };
         'batches: loop {
             let Some(item) = source.next() else {

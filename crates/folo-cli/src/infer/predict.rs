@@ -468,6 +468,9 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
     } else if let Some(sides) = pyramid {
         shape.push_str(&format!(" pyramid {sides:?}"));
     }
+    if args.tta_hflip {
+        shape.push_str(" tta-hflip");
+    }
     let model = open_model("predict", &args.model, &args.runtime, &shape)?;
     if let Some((path, loaded)) = &cal {
         super::thresholds::check_thresholds_for_model(path, &loaded.calibration, model.classes().len())?;
@@ -545,6 +548,11 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
         (resolved, predictor)
     };
     let imgsz = predictor.config().imgsz;
+    if args.tta_hflip {
+        let mut pcfg = predictor.config().clone();
+        pcfg.tta_hflip = true;
+        predictor.set_config(pcfg).map_err(eng)?;
+    }
     predict_opts.validate(imgsz).map_err(eng)?;
     let (score_rule, head_mode) = (resolved.score, resolved.head);
     if let Some((_, loaded)) = &cal {
@@ -758,6 +766,17 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
             args.adaptive_pyramid.then_some(fourth),
             args.adaptive_pair.then_some(chosen),
         );
+    }
+    if args.tta_hflip {
+        done_rec["tta_hflip"] = json!(true);
+        let note = if pyramid.is_some() {
+            "horizontal-flip TTA enabled (8 views: 4 scales × 2 flips)"
+        } else if args.paired_imgsz.is_some() {
+            "horizontal-flip TTA enabled (4 views: 2 scales × 2 flips)"
+        } else {
+            "horizontal-flip TTA enabled (2 views: original + mirrored)"
+        };
+        out.human(note);
     }
     if tracker.is_some() {
         done_rec["tracked"] = json!(true);

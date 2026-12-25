@@ -33,7 +33,7 @@ use crate::eval::{ThresholdCalibration, validate_per_class_conf};
 use crate::model::v2::FoloV2Model;
 use crate::model::{Detector, DetectorOutput, FoloModel, HeadOutput};
 use crate::nms::{Detection, NmsConfig, postprocess};
-use crate::tta::paired::ViewPair;
+use crate::tta::paired::{reflect_detections_h, reflect_tensor_h};
 
 pub(crate) struct ConfOverride {
     pub conf: f32,
@@ -80,16 +80,35 @@ fn compute_letterboxes(imgs: &[&Image], rect: bool, size: [u32; 2]) -> Result<Ve
 /// Both corrections operate in the exact canvas coordinates returned by NMS.
 #[derive(Clone, Copy)]
 enum ViewOutput<'a> {
-    Standard(Option<ViewPair>),
-    Edges(&'a [&'a Image]),
+    Standard { mirror: bool },
+    Edges { imgs: &'a [&'a Image], mirror: bool },
+}
+
+fn mirrored_letterboxes(letterboxes: &[Letterbox]) -> Vec<Letterbox> {
+    letterboxes
+        .iter()
+        .map(|lb| Letterbox { pad: [lb.out[0] as f32 - lb.resized[0] as f32 - lb.pad[0], lb.pad[1]], ..*lb })
+        .collect()
 }
 
 impl ViewOutput<'_> {
+    fn is_mirrored(self) -> bool {
+        match self {
+            Self::Standard { mirror } | Self::Edges { mirror, .. } => mirror,
+        }
+    }
+
     fn adjust_with_tensor(self, dets: &mut [Vec<Detection>], letterboxes: &[Letterbox], input: &Tensor) {
         match self {
-            Self::Standard(Some(pair)) => pair.reflect_detections(dets),
-            Self::Standard(None) => {}
-            Self::Edges(imgs) => {
+            Self::Standard { mirror } => {
+                if mirror {
+                    reflect_detections_h(dets, letterboxes);
+                }
+            }
+            Self::Edges { imgs, mirror } => {
+                let mirrored_lbs = mirror.then(|| mirrored_letterboxes(letterboxes));
+                let edge_lbs = mirrored_lbs.as_deref().unwrap_or(letterboxes);
+                let mut refined = false;
                 if input.device().is_cpu()
                     && input.dtype() == DType::F32
                     && let [_, 3, h, w] = input.dims()
@@ -97,14 +116,25 @@ impl ViewOutput<'_> {
                     let (h, w) = (*h, *w);
                     if input
                         .with_f32_slice(|pixels| {
-                            crate::edges::refine_batch_planar_f32(pixels, h, w, letterboxes, dets);
+                            crate::edges::refine_batch_planar_f32(pixels, h, w, edge_lbs, dets);
                         })
                         .is_ok()
                     {
-                        return;
+                        refined = true;
                     }
                 }
-                crate::edges::refine_batch(imgs, letterboxes, dets);
+                if !refined {
+                    if mirror {
+                        let flipped: Vec<Image> = imgs.iter().map(|i| i.oriented(2)).collect();
+                        let refs: Vec<&Image> = flipped.iter().collect();
+                        crate::edges::refine_batch(&refs, edge_lbs, dets);
+                    } else {
+                        crate::edges::refine_batch(imgs, letterboxes, dets);
+                    }
+                }
+                if mirror {
+                    reflect_detections_h(dets, letterboxes);
+                }
             }
         }
     }
@@ -118,9 +148,20 @@ impl ViewOutput<'_> {
         w: usize,
     ) {
         match self {
-            Self::Standard(Some(pair)) => pair.reflect_detections(dets),
-            Self::Standard(None) => {}
-            Self::Edges(_) => crate::edges::refine_batch_rgb0(rgb0, h, w, letterboxes, dets),
+            Self::Standard { mirror } => {
+                if mirror {
+                    reflect_detections_h(dets, letterboxes);
+                }
+            }
+            Self::Edges { mirror, .. } => {
+                if mirror {
+                    let edge_lbs = mirrored_letterboxes(letterboxes);
+                    crate::edges::refine_batch_rgb0(rgb0, h, w, &edge_lbs, dets);
+                    reflect_detections_h(dets, letterboxes);
+                } else {
+                    crate::edges::refine_batch_rgb0(rgb0, h, w, letterboxes, dets);
+                }
+            }
         }
     }
 }
@@ -486,7 +527,9 @@ impl Predictor {
     /// Predict one image, explicitly choosing whether single-pass RGB edge refinement
     /// ([`Self::predict_refined_edges`]) runs.
     pub fn predict_with_edges(&self, img: &Image, refine_edges: bool) -> Result<Prediction> {
-        if refine_edges {
+        if self.cfg.tta_hflip {
+            Ok(self.predict_images(std::slice::from_ref(img), refine_edges)?.pop().expect("one image"))
+        } else if refine_edges {
             self.predict_refined_edges(img)
         } else {
             Ok(self
@@ -512,7 +555,11 @@ impl Predictor {
         }
         let refs: Vec<&Image> = imgs.iter().collect();
         let rect = self.cfg.rect && one_canvas(imgs, self.cfg.imgsz);
-        self.run_chunks(&refs, rect, [self.cfg.imgsz; 2], None, None, edges)
+        if self.cfg.tta_hflip {
+            self.run_chunks_hflip(&refs, rect, [self.cfg.imgsz; 2], edges)
+        } else {
+            self.run_chunks(&refs, rect, [self.cfg.imgsz; 2], None, false, edges)
+        }
     }
 
     pub(crate) fn run_with_imgsz(&self, imgs: &[&Image], rect: bool, imgsz: u32) -> Result<Vec<Prediction>> {
@@ -526,7 +573,7 @@ impl Predictor {
         imgsz: u32,
         nms_override: Option<&NmsOverride>,
     ) -> Result<Vec<Prediction>> {
-        self.run_view(imgs, rect, imgsz, nms_override, None)
+        self.run_view(imgs, rect, imgsz, nms_override, false)
     }
 
     pub(crate) fn run_view(
@@ -535,23 +582,27 @@ impl Predictor {
         rect: bool,
         imgsz: u32,
         nms_override: Option<&NmsOverride>,
-        mirrored: Option<ViewPair>,
+        mirrored: bool,
     ) -> Result<Vec<Prediction>> {
         self.run_chunks(imgs, rect, [imgsz; 2], nms_override, mirrored, false)
     }
 
-    fn run_chunks(
+    pub(crate) fn run_chunks(
         &self,
         imgs: &[&Image],
         rect: bool,
         target: [u32; 2],
         nms_override: Option<&NmsOverride>,
-        mirrored: Option<ViewPair>,
+        mirrored: bool,
         edges: bool,
     ) -> Result<Vec<Prediction>> {
         const CPU_BATCH_CHUNK: usize = 2;
         let run = |chunk: &[&Image]| {
-            let output = if edges { ViewOutput::Edges(chunk) } else { ViewOutput::Standard(mirrored) };
+            let output = if edges {
+                ViewOutput::Edges { imgs: chunk, mirror: mirrored }
+            } else {
+                ViewOutput::Standard { mirror: mirrored }
+            };
             if self.model.has_int8_u8_stem() {
                 return self.run_here_rgb0_u8(chunk, rect, target, nms_override, output);
             }
@@ -573,29 +624,28 @@ impl Predictor {
         }
     }
 
-    pub(crate) fn run_uploaded_with_imgsz(
+    pub(crate) fn run_uploaded_with_canvas(
         &self,
         dev_imgs: &[Tensor],
         imgs: &[&Image],
         rect: bool,
-        imgsz: u32,
+        target: [u32; 2],
         nms_override: Option<&NmsOverride>,
-        mirrored: Option<ViewPair>,
+        mirrored: bool,
     ) -> Result<Vec<Prediction>> {
         if dev_imgs.len() != imgs.len() {
             return Err(Error::Config(format!(
-                "run_uploaded_with_imgsz: {} device images for {} host images",
+                "run_uploaded_with_canvas: {} device images for {} host images",
                 dev_imgs.len(),
                 imgs.len()
             )));
         }
         let t0 = Instant::now();
-        let letterboxes = compute_letterboxes(imgs, rect, [imgsz; 2])?;
+        let letterboxes = compute_letterboxes(imgs, rect, target)?;
         let (device, dtype) = (self.model.device(), self.model.dtype());
-        let input =
-            letterbox::sample_uploaded(dev_imgs, imgs, &letterboxes, device, dtype, mirrored.is_some())?;
+        let input = letterbox::sample_uploaded(dev_imgs, imgs, &letterboxes, device, dtype, mirrored)?;
         let sizes = imgs.iter().map(|i| [i.width, i.height]).collect();
-        let output = ViewOutput::Standard(mirrored);
+        let output = ViewOutput::Standard { mirror: mirrored };
         if let Some(input) = input {
             self.run_oriented(PreparedBatch { input, letterboxes, sizes }, t0, nms_override, output)
         } else {
@@ -611,8 +661,8 @@ impl Predictor {
         nms_override: Option<&NmsOverride>,
         output: ViewOutput<'_>,
     ) -> Result<Vec<Prediction>> {
-        if let ViewOutput::Standard(Some(pair)) = output {
-            batch.input = pair.reflect_input(batch.input)?;
+        if output.is_mirrored() {
+            batch.input = reflect_tensor_h(batch.input)?;
         }
         self.run_oriented(batch, start, nms_override, output)
     }
@@ -681,7 +731,7 @@ impl Predictor {
             let batch = self.prepare_for_canvas(imgs, rect, target)?;
             return self.run_prepared(batch, t0, nms_override, output);
         };
-        if matches!(output, ViewOutput::Standard(Some(_))) {
+        if output.is_mirrored() {
             // The direct int8 stem consumes one packed u32 per pixel.
             rgb0[..imgs.len() * h * w].chunks_exact_mut(w).for_each(<[_]>::reverse);
         }
@@ -866,97 +916,4 @@ pub(crate) fn ms(t: Instant) -> f64 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::model::ModelConfig;
-
-    #[test]
-    fn detailed_timing_defaults_false_and_toggles() {
-        let model = FoloModel::new(ModelConfig::new("n", 3).unwrap()).unwrap();
-        let mut pred =
-            Predictor::new(model, PredictConfig { imgsz: 64, ..PredictConfig::default() }).unwrap();
-        assert!(!pred.detailed_timing());
-        let img = Image::new(64, 48, [120, 80, 40]);
-        let p0 = pred.predict(&img).unwrap();
-        pred.set_detailed_timing(true);
-        assert!(pred.detailed_timing());
-        let p1 = pred.predict(&img).unwrap();
-        let pred2 = pred.with_detailed_timing(false);
-        assert!(!pred2.detailed_timing() && p0.detections == p1.detections);
-        assert!(p0.timing.total_ms >= 0.0 && p1.timing.total_ms >= 0.0);
-    }
-
-    #[test]
-    fn predict_config_validates_iou_alpha_and_nms_kind_and_runs_v2_iou_head() {
-        use crate::fusion::{BoxFusion, ScoreRule};
-        use crate::model::v2::{DEFAULT_IOU_FUSION_ALPHA, FoloV2Config};
-        use crate::nms::NmsKind;
-
-        let def = PredictConfig::default();
-        assert_eq!((def.iou_alpha, def.nms_kind), (DEFAULT_IOU_FUSION_ALPHA, NmsKind::Standard));
-        let back: PredictConfig = serde_json::from_str("{}").unwrap();
-        assert_eq!(back, def);
-
-        for bad_alpha in [-0.01, 1.0, 1.01, f32::NAN, f32::INFINITY] {
-            let cfg = PredictConfig { iou_alpha: bad_alpha, ..def.clone() };
-            assert!(matches!(cfg.validate(), Err(Error::Config(_))), "alpha={bad_alpha}");
-        }
-        for bad_sigma in [0.0, -0.5, f32::NAN, f32::INFINITY] {
-            for nms_kind in
-                [NmsKind::SoftGaussian { sigma: bad_sigma }, NmsKind::MatrixGaussian { sigma: bad_sigma }]
-            {
-                let cfg = PredictConfig { nms_kind, ..def.clone() };
-                assert!(matches!(cfg.validate(), Err(Error::Config(_))));
-            }
-        }
-        for nms_kind in [NmsKind::SoftLinear, NmsKind::MatrixLinear] {
-            assert!(matches!(
-                (PredictConfig { nms_kind, score: ScoreRule::DflCgr, ..def.clone() }).validate(),
-                Err(Error::Config(_))
-            ));
-            assert!(matches!(
-                (PredictConfig { nms_kind, fusion: BoxFusion::Sebf, ..def.clone() }).validate(),
-                Err(Error::Config(_))
-            ));
-        }
-
-        // FOLO v2 with `iou_head = true`: `iou_alpha` controls fusion between class and IoU logits.
-        let mut v2_cfg = FoloV2Config::new("n", 2).unwrap();
-        v2_cfg.iou_head = true;
-        let model = FoloV2Model::new(v2_cfg).unwrap();
-        // Bias `iou_out` strongly positive so `sigmoid(iou_raw) ~= 0.98`, cleanly separating alpha 0 / 0.5 / 1.0.
-        {
-            let _g = no_grad();
-            for lv in &model.head.levels {
-                if let Some(iou_out) = &lv.box_branch.iou_out
-                    && let Some(bias) = &iou_out.bias
-                {
-                    bias.copy_from(&Tensor::from_vec(vec![4.0f32], [1]).unwrap()).unwrap();
-                }
-            }
-        }
-        let opts = |alpha: f32, nms_kind| PredictConfig {
-            imgsz: 64,
-            conf: 0.0,
-            max_det: 5,
-            iou_alpha: alpha,
-            nms_kind,
-            ..def.clone()
-        };
-        let img = Image::new(64, 64, [110, 90, 70]);
-        let mut pred = Predictor::new_v2(model, opts(0.0, NmsKind::Standard)).unwrap();
-        let d0 = pred.predict(&img).unwrap().detections;
-        pred.set_config(opts(0.5, NmsKind::Diou)).unwrap();
-        let d5 = pred.predict(&img).unwrap().detections;
-        pred.set_config(opts(0.9, NmsKind::SoftLinear)).unwrap();
-        let d9 = pred.predict(&img).unwrap().detections;
-        assert!(!d0.is_empty() && !d5.is_empty() && !d9.is_empty());
-        assert!(
-            d0[0].score < d5[0].score && d5[0].score < d9[0].score,
-            "expected monotonic score increase with positive iou bias: a0={} a0.5={} a0.9={}",
-            d0[0].score,
-            d5[0].score,
-            d9[0].score
-        );
-    }
-}
+mod tests;

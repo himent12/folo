@@ -35,7 +35,12 @@ impl Predictor {
     /// the same RGB refinement as [`Self::predict_refined_edges`].
     pub fn predict_fit_area(&self, img: &Image, refine_edges: bool) -> Result<Prediction> {
         let target = area_canvas(img.width, img.height, self.cfg.imgsz);
-        Ok(self.run_chunks(&[img], true, target, None, None, refine_edges)?.pop().expect("one prediction"))
+        let mut out = if self.cfg.tta_hflip {
+            self.run_chunks_hflip(&[img], true, target, refine_edges)?
+        } else {
+            self.run_chunks(&[img], true, target, None, false, refine_edges)?
+        };
+        Ok(out.pop().expect("one prediction"))
     }
 
     /// Batch version of [`Self::predict_fit_area`]. Different requested targets in one
@@ -47,7 +52,11 @@ impl Predictor {
         let target = if rest.iter().all(|img| canvas(img) == target) { target } else { [self.cfg.imgsz; 2] };
         let rect = one_canvas_iter(imgs.iter(), target);
         let refs: Vec<_> = imgs.iter().collect();
-        self.run_chunks(&refs, rect, target, None, None, refine_edges)
+        if self.cfg.tta_hflip {
+            self.run_chunks_hflip(&refs, rect, target, refine_edges)
+        } else {
+            self.run_chunks(&refs, rect, target, None, false, refine_edges)
+        }
     }
 }
 

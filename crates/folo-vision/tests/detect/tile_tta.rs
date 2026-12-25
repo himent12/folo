@@ -472,3 +472,122 @@ fn refined_pyramid_uses_only_evidence_from_the_same_image() {
         }
     }
 }
+
+#[test]
+fn tta_hflip_predictor_and_val_parity_single_and_pyramid() {
+    use folo_data::{Dataset, Format, ImageFormat, Split};
+    use folo_vision::model::Detector;
+    use folo_vision::val::{
+        ValConfig, validate_detector, validate_pyramid_detector, validate_refined_edges_detector,
+        validate_refined_pyramid_detector,
+    };
+    use std::sync::Arc;
+
+    let dir = TestDir::new("tta-hflip-val");
+    let img_dir = dir.join("images/val");
+    let lbl_dir = dir.join("labels/val");
+    std::fs::create_dir_all(&img_dir).unwrap();
+    std::fs::create_dir_all(&lbl_dir).unwrap();
+    std::fs::write(
+        dir.join("data.yaml"),
+        "path: .\ntrain: images/val\nval: images/val\nnames: [circle, square]\n",
+    )
+    .unwrap();
+
+    let imgs = [rect_pattern_image(96, 64), rect_pattern_image(64, 64), rect_pattern_image(80, 96)];
+    for (i, im) in imgs.iter().enumerate() {
+        folo_data::write_image(im, &img_dir.join(format!("im{i}.png")), ImageFormat::Png).unwrap();
+        std::fs::write(lbl_dir.join(format!("im{i}.txt")), "0 0.35 0.45 0.25 0.30\n").unwrap();
+    }
+
+    let opts = folo_data::OpenOptions { format: Format::Yolo, ..Default::default() };
+    let loaded = folo_data::open_splits(dir.path(), &opts, &[Split::Val]).unwrap();
+    let ds: Arc<dyn Dataset> = Arc::new(loaded.split(Split::Val).clone());
+    let base = fused_v1("n", 2, HeadMode::O2m, 59, false);
+    let model = Detector::from(base.fused_eval_clone().unwrap());
+
+    let assert_multiset_close = |got: &[Detection], want: &[Detection], what: &str| {
+        assert_eq!(got.len(), want.len(), "{what}: det count");
+        let mut matched = vec![false; want.len()];
+        for (i, a) in got.iter().enumerate() {
+            let pos = want.iter().enumerate().position(|(j, b)| {
+                !matched[j]
+                    && a.class == b.class
+                    && (a.score - b.score).abs() < 1e-4
+                    && a.bbox.to_array().into_iter().zip(b.bbox.to_array()).all(|(u, v)| (u - v).abs() < 1e-3)
+            });
+            let Some(j) = pos else {
+                panic!("{what}[{i}]: no close match for {a:?} in {want:?}");
+            };
+            matched[j] = true;
+        }
+    };
+
+    let make_pred = |tta_hflip| {
+        let cfg = PredictConfig {
+            imgsz: 64,
+            conf: 0.001,
+            iou: 0.78,
+            max_det: 16,
+            rect: false,
+            fusion: BoxFusion::Sebf,
+            score: ScoreRule::DflRank,
+            tta_hflip,
+            ..Default::default()
+        };
+        let mut p = Predictor::new(base.fused_eval_clone().unwrap(), cfg).unwrap();
+        p.set_multi_label(true);
+        p
+    };
+    let make_val = |tta_hflip, workers| {
+        let mut vc = ValConfig { samples: 2, keep_detections: true, workers, ..ValConfig::new(64, 2) }
+            .with_tta_hflip(tta_hflip);
+        vc.nms.conf = 0.001;
+        vc.nms.iou = 0.78;
+        vc.nms.max_det = 16;
+        vc.nms.fusion = BoxFusion::Sebf;
+        vc.nms.score = ScoreRule::DflRank;
+        vc
+    };
+
+    let (pred_off, pred_on) = (make_pred(false), make_pred(true));
+
+    // 1. tta_hflip=false bit-exact parity (single-scale + 4-view pyramid).
+    let val_off = validate_detector(&model, ds.clone(), &make_val(false, 0)).unwrap();
+    let pr_off = pred_off.predict_batch(&imgs).unwrap();
+    for ((_, vd), pd) in val_off.detections.iter().zip(&pr_off) {
+        assert_multiset_close(vd, &pd.detections, "single tta_hflip=false");
+    }
+
+    // 2. Single-scale 2-view tta_hflip=true parity between Predictor and val (including refine_edges).
+    let val_on = validate_detector(&model, ds.clone(), &make_val(true, 0)).unwrap();
+    let pr_on = pred_on.predict_batch(&imgs).unwrap();
+    assert_eq!(val_on.detections.len(), imgs.len());
+    for ((_, vd), pd) in val_on.detections.iter().zip(&pr_on) {
+        assert!(!vd.is_empty() && vd.len() <= 16);
+        assert_multiset_close(vd, &pd.detections, "single tta_hflip=true");
+    }
+    let val_edges = validate_refined_edges_detector(&model, ds.clone(), &make_val(true, 0)).unwrap();
+    let pr_edges = pred_on.predict_batch_refined_edges(&imgs).unwrap();
+    for ((_, vd), pd) in val_edges.detections.iter().zip(&pr_edges) {
+        assert_multiset_close(vd, &pd.detections, "refine_edges tta_hflip=true");
+    }
+
+    // 3. Multi-scale 8-view pyramid (4 scales x 2 flips) parity + worker-count determinism.
+    let sides = [64, 96, 64, 96];
+    let val_pyr = validate_pyramid_detector(&model, ds.clone(), &make_val(true, 0), sides).unwrap();
+    let pr_pyr = pred_on.predict_batch_pyramid(&imgs, sides).unwrap();
+    for ((_, vd), pd) in val_pyr.detections.iter().zip(&pr_pyr) {
+        assert!(!vd.is_empty() && vd.len() <= 16);
+        assert_multiset_close(vd, &pd.detections, "pyramid 8-view");
+    }
+    let val_rpyr0 = validate_refined_pyramid_detector(&model, ds.clone(), &make_val(true, 0), sides).unwrap();
+    let val_rpyr2 = validate_refined_pyramid_detector(&model, ds.clone(), &make_val(true, 2), sides).unwrap();
+    assert_eq!(val_rpyr0.detections, val_rpyr2.detections);
+    let pr_rpyr = pred_on.predict_batch_refined_pyramid(&imgs, sides).unwrap();
+    for ((_, vd), pd) in val_rpyr0.detections.iter().zip(&pr_rpyr) {
+        assert_multiset_close(vd, &pd.detections, "refined-pyramid 8-view");
+    }
+    let val_rpyr_off = validate_refined_pyramid_detector(&model, ds, &make_val(false, 0), sides).unwrap();
+    assert_ne!(val_rpyr0.detections, val_rpyr_off.detections);
+}

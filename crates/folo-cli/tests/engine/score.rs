@@ -328,3 +328,33 @@ fn adaptive_pair_reports_one_choice_per_image_and_requires_ordered_sizes() {
     }
     super::run_err(&pred, "--adaptive-pair --no-tta-hflip", 2, "usage");
 }
+
+#[test]
+fn tta_hflip_on_val_and_predict_single_and_pyramid() {
+    let tiny = tiny_run();
+    let (data, best) = (&tiny.data, tiny.run.join("weights/best.folo"));
+    let images = data.join("images/val");
+    let val = ["val", "--model", s(&best), "--data", s(data)];
+    let pred = ["predict", "--model", s(&best), s(&images)];
+
+    // Single-scale --tta-hflip on val and predict.
+    let v_single = run_ok(&val, "--workers 1 --batch 2 --imgsz 64 --max-det 8 --tta-hflip");
+    assert_eq!(v_single[0]["tta_hflip"], true);
+    let p_single = run_ok(&pred, "--conf 0.001 --imgsz 64 --max-det 8 --tta-hflip");
+    assert_eq!(p_single.last().unwrap()["tta_hflip"], true);
+    assert_eq!(p_single.last().unwrap()["failed"], 0);
+
+    // 8-view pyramid (--pyramid-sizes ... --tta-hflip --refine-pyramid) on val and predict.
+    let opts =
+        "--pyramid-sizes 64,96,64,96 --tta-hflip --refine-pyramid --max-det 8 --fusion sebf --score dfl-rank";
+    let v_pyr = run_ok(&val, &format!("--workers 1 --batch 2 {opts}"));
+    let p_pyr = run_ok(&pred, &format!("--conf 0.001 {opts}"));
+    for rec in [&v_pyr[0], p_pyr.last().unwrap()] {
+        assert_eq!(rec["tta_hflip"], true);
+        assert_eq!(rec["refine_pyramid"], true);
+        assert_eq!(rec["pyramid_sizes"], serde_json::json!([64, 96, 64, 96]));
+    }
+    for conflict in ["--tta", "--no-tta-hflip", "--tile 64", "--budget-ms 10"] {
+        super::run_err(&pred, &format!("--tta-hflip {conflict}"), 2, "usage");
+    }
+}

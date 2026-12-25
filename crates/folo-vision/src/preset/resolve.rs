@@ -322,6 +322,7 @@ impl ResolvedInference {
             nms_kind: self.nms_kind,
             iou_alpha: self.iou_alpha,
             iou_rank_blend: self.iou_rank_blend,
+            tta_hflip: false,
         }
     }
 

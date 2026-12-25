@@ -8,7 +8,7 @@ use super::unmap_box;
 use crate::error::{Error, Result};
 use crate::metrics::Truth;
 use crate::nms::{Detection, NmsConfig};
-use crate::tta::paired::{LIMIT, ViewPair, ViewSet};
+use crate::tta::paired::{LIMIT, ViewPair, ViewSet, merge_hflip, reflect_box_h};
 
 // Only the pixel tensor is compacted. The join needs every metadata row
 // to check image identity and scatter the detections back to source order.
@@ -42,14 +42,16 @@ pub(super) struct Predicted {
     pub(super) dets: Vec<Vec<Detection>>,
     pub(super) meta: Vec<ImageMeta>,
     pub(super) truths: Vec<Vec<Truth>>,
+    pub(super) mirrored_width: Option<usize>,
 }
 
 impl Predicted {
     fn unmap(&mut self, reflection: Option<ViewPair>) {
+        let width = self.mirrored_width.map(|w| w as f32).or_else(|| reflection.map(|r| r.mirrored as f32));
         self.dets.par_iter_mut().zip(&self.meta).for_each(|(dets, meta)| {
             for d in dets {
-                if let Some(r) = reflection {
-                    d.bbox = r.reflect_box(d.bbox);
+                if let Some(w) = width {
+                    d.bbox = reflect_box_h(d.bbox, w);
                 }
                 d.bbox = unmap_box(meta, &d.bbox);
             }
@@ -67,14 +69,152 @@ impl Predicted {
         Ok((0..n)
             .map(|i| {
                 let candidates = prefix.iter().zip(views.iter()).flat_map(|(p, (_, reflection))| {
+                    let width =
+                        p.mirrored_width.map(|w| w as f32).or_else(|| reflection.map(|r| r.mirrored as f32));
                     p.dets[i].iter().take(LIMIT).map(move |d| {
-                        let b = reflection.map_or(d.bbox, |r| r.reflect_box(d.bbox));
+                        let b = width.map_or(d.bbox, |w| reflect_box_h(d.bbox, w));
                         Detection { bbox: unmap_box(&p.meta[i], &b), ..*d }
                     })
                 });
                 views.select(candidates, prefix[0].meta[i].orig_size)
             })
             .collect())
+    }
+
+    /// Flip-symmetric adaptive slot selection over doubled prefix `[orig_0, flip_0, orig_1, flip_1, ...]`.
+    pub(super) fn select_hflip(prefix: &[Self], views: ViewSet) -> Result<Vec<Option<usize>>> {
+        let depth = views.decide_after().expect("adaptive views have decide_after");
+        debug_assert_eq!(prefix.len(), depth * 2);
+        let n = prefix[0].meta.len();
+        if prefix.iter().any(|p| p.dets.len() != n || p.meta.len() != n) {
+            return Err(Error::Dataset("adaptive views have different lengths".into()));
+        }
+        Ok((0..n)
+            .map(|i| {
+                let size = prefix[0].meta[i].orig_size;
+                let pick_prefix = |flip_orient: bool| {
+                    (0..depth).flat_map(move |slot| {
+                        let p = &prefix[2 * slot + usize::from((slot % 2 == 1) ^ flip_orient)];
+                        let width = p.mirrored_width.map(|w| w as f32);
+                        p.dets[i].iter().take(LIMIT).map(move |d| {
+                            let b = width.map_or(d.bbox, |w| reflect_box_h(d.bbox, w));
+                            Detection { bbox: unmap_box(&p.meta[i], &b), ..*d }
+                        })
+                    })
+                };
+                views.select(pick_prefix(false), size).max(views.select(pick_prefix(true), size))
+            })
+            .collect())
+    }
+
+    /// Merge one unflipped batch and its horizontally reflected twin into original-image coordinates.
+    pub(super) fn join_hflip_single(mut self, mut flipped: Self, nms: &NmsConfig) -> Result<Self> {
+        let n = self.meta.len();
+        if self.dets.len() != n
+            || self.truths.len() != n
+            || flipped.dets.len() != n
+            || flipped.meta.len() != n
+            || self
+                .meta
+                .iter()
+                .zip(&flipped.meta)
+                .any(|(a, b)| a.index != b.index || a.orig_size != b.orig_size)
+        {
+            return Err(Error::Dataset("validation views received different images".into()));
+        }
+        self.unmap(None);
+        flipped.unmap(None);
+        self.dets
+            .par_iter_mut()
+            .enumerate()
+            .zip(self.meta.par_iter_mut())
+            .zip(self.truths.par_iter_mut())
+            .for_each(|(((i, dets), meta), truths)| {
+                *dets = merge_hflip(dets, &flipped.dets[i], meta.orig_size, nms);
+                for t in truths {
+                    t.bbox = unmap_box(meta, &t.bbox);
+                }
+                meta.ratio = [1., 1.];
+                meta.pad = [0., 0.];
+            });
+        Ok(self)
+    }
+
+    /// Merge `2 * views.count()` views (`[orig_0, flip_0, orig_1, flip_1, ...]`) by running the
+    /// multi-view schedule in both mirror orientations and combining them symmetrically.
+    pub(super) fn join_hflip_multi(
+        mut all: Vec<Self>,
+        views: ViewSet,
+        nms: &NmsConfig,
+        selected: &[Option<usize>],
+    ) -> Result<Self> {
+        let expected = views.count() * 2;
+        if all.len() != expected {
+            return Err(Error::Dataset("validation views received different images".into()));
+        }
+        let n = all[0].meta.len();
+        let fixed = views.fixed_count();
+        for slot in fixed..views.count() {
+            let chosen = Some(slot);
+            let want = selected.iter().filter(|&&s| s == chosen).count();
+            for offset in 0..2 {
+                let p = &mut all[2 * slot + offset];
+                if selected.len() != n || p.dets.len() != want {
+                    return Err(Error::Dataset("adaptive view output length mismatch".into()));
+                }
+                let mut compact = std::mem::take(&mut p.dets).into_iter();
+                p.dets = selected
+                    .iter()
+                    .map(|&s| if s == chosen { compact.next().unwrap() } else { Vec::new() })
+                    .collect();
+            }
+        }
+        if all[0].dets.len() != n
+            || all[0].truths.len() != n
+            || all[1..].iter().any(|v| {
+                v.dets.len() != n
+                    || v.meta.len() != n
+                    || all[0]
+                        .meta
+                        .iter()
+                        .zip(&v.meta)
+                        .any(|(a, b)| a.index != b.index || a.orig_size != b.orig_size)
+            })
+        {
+            return Err(Error::Dataset("validation views received different images".into()));
+        }
+        for v in &mut all {
+            v.unmap(None);
+        }
+        let view_nms = ViewPair::view_nms(nms);
+        let mut meta = std::mem::take(&mut all[0].meta);
+        let mut truths = std::mem::take(&mut all[0].truths);
+        let dets: Vec<Vec<Detection>> = (0..n)
+            .into_par_iter()
+            .map(|i| {
+                let size = meta[i].orig_size;
+                let pick = |slot: usize, flip_orient: bool| -> Option<&[Detection]> {
+                    if slot >= fixed && selected[i] != Some(slot) {
+                        return None;
+                    }
+                    let idx = 2 * slot + usize::from((slot % 2 == 1) ^ flip_orient);
+                    Some(all[idx].dets[i].as_slice())
+                };
+                let dets_a =
+                    views.merge(pick(0, false).expect("first view"), |k| pick(k, false), size, &view_nms);
+                let dets_b =
+                    views.merge(pick(0, true).expect("first view"), |k| pick(k, true), size, &view_nms);
+                merge_hflip(&dets_a, &dets_b, size, nms)
+            })
+            .collect();
+        meta.par_iter_mut().zip(truths.par_iter_mut()).for_each(|(m, ts)| {
+            for t in ts {
+                t.bbox = unmap_box(m, &t.bbox);
+            }
+            m.ratio = [1., 1.];
+            m.pad = [0., 0.];
+        });
+        Ok(Predicted { dets, meta, truths, mirrored_width: None })
     }
 
     pub(super) fn join(
@@ -150,6 +290,7 @@ mod tests {
             meta: vec![ImageMeta { index, orig_size: [3, 7], ratio, pad: [pad, 0.] }],
             dets: vec![vec![Detection { bbox, score: 0.8, class: 3 }]],
             truths: vec![vec![Truth { bbox, class: 3 }]],
+            mirrored_width: None,
         };
         let first = || make(8, [14. / 3., 32. / 7.], 9., Xyxy::new(9. + 14. / 3., 0., 9. + 28. / 3., 32.));
         // Scaled width 27 leaves 18 px on the left and 19 on the right.
@@ -217,7 +358,7 @@ mod tests {
                     vec![Detection { bbox, score: 0.81, class: i as u32 }]
                 })
                 .collect();
-            Predicted { meta, dets, truths: vec![Vec::new(); 3] }
+            Predicted { meta, dets, truths: vec![Vec::new(); 3], mirrored_width: None }
         };
         let selected = Predicted::select(&[make(0), make(1)], views).unwrap();
         assert_eq!(selected, [Some(3), None, Some(3)]);
