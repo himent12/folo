@@ -360,7 +360,7 @@ impl MockBackend {
     pub fn with_cloud_runs(live_step: u32, frozen: bool) -> Self {
         Self::build(live_step, frozen, true)
     }
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn without_bench(mut self) -> Self {
         self.benches = Arc::new(super::mock_bench::MockBench::disabled(self.frozen, self.started));
         self

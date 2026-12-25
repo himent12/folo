@@ -562,10 +562,10 @@ As [design/THEMES.md](../../design/THEMES.md) says, with Desktop's parts:
   127 levels, are what `design/json-scan.mjs` makes the JS readers refuse too; serde_json's `float_roundtrip`
   feature rounds numbers as JavaScript does, so the range limit and every value agree)
   validates them with the messages of `design/theme-cases.json`, which its tests replay through the folder reader
-  (`catalog::read_theme`), so Studio, `design/contrast.mjs` and Desktop agree; a name with a control or invisible
+  (`theme::read_theme`), so Studio, `design/contrast.mjs` and Desktop agree; a name with a control or invisible
   character, or with nothing visible, is refused as in Studio (design/THEMES.md). Under the Custom themes row, as Studio lists its imports, come the themes
   loaded (name; mode · based on its base · file name) and then each file that failed with its first error; the
-  folder shows in the platform's form (`catalog::display_path`). There is no Remove: deleting the file and Reload
+  folder shows in the platform's form (`theme::display_path`). There is no Remove: deleting the file and Reload
   does it. The app never opens a file picker or Explorer for them.
 - **Stored** in `desktop.json`: `theme` is the mode (`dark`, `light`, `system`; older files read the same),
   `dark_theme` and `light_theme` the ids. An id no theme has (a removed custom theme) shows the mode's default and

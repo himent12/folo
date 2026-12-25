@@ -64,7 +64,6 @@ macro_rules! builder_setters {
     };
 }
 
-#[allow(unused_imports)]
 pub(crate) use {bail_omni, builder_setters, ensure_omni};
 
 /// Convert an [`OmniError`] into a [`folo_world::WorldError`] for [`folo_world::WorldModel`] impls.

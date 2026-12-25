@@ -68,13 +68,8 @@ pub type ApiResult<T> = Result<T, ApiError>;
 
 /// Image pixels delivered by a backend: encoded bytes from HTTP, raw RGBA from the mock.
 pub enum ImageData {
-    #[allow(dead_code)]
     Encoded(Vec<u8>),
-    Rgba {
-        width: u32,
-        height: u32,
-        pixels: Vec<u8>,
-    },
+    Rgba { width: u32, height: u32, pixels: Vec<u8> },
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

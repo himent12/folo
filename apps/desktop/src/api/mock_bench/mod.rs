@@ -484,6 +484,7 @@ impl MockBench {
             variant_cache: Mutex::new(HashMap::new()),
         }
     }
+    #[cfg(test)]
     pub fn disabled(frozen: bool, started: Instant) -> Self {
         Self { enabled: false, ..Self::new(frozen, started) }
     }

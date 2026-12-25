@@ -17,11 +17,6 @@ pub mod tokens {
 
 pub use tokens::{Colors, TypeStep, layout, radius, size, space, ty};
 
-/// Compatibility re-exports for `crate::theme::catalog::*`.
-pub mod catalog {
-    pub use super::{custom_folder, display_path};
-}
-
 pub const SANS: &str = "Geist";
 pub const MONO: &str = "Geist Mono";
 const MAX_FILE: u64 = 1 << 20;

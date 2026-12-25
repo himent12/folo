@@ -1,7 +1,7 @@
 //! [`distill_loss`](super::distill_loss) on a folo-gpu device from the teacher's raw outputs, with the class and
 //! DFL terms fused ([`folo_gpu::distill::distill_loss`]: no teacher probability tensors for them; the values
 //! read each head once and the teacher's class head twice, for the class term and the DFL weight, and so do the
-//! gradients). Values agree with the tensor path to float rounding (tests/gpu_distill.rs), not bit for bit.
+//! gradients). Values agree with the tensor path to float rounding (tests/gpu/distill.rs), not bit for bit.
 
 use folo_core::{Result, Tensor};
 

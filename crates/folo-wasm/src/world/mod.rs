@@ -219,8 +219,10 @@ impl WorldRuntime {
         Ok(())
     }
 
-    /// Reset the context window from a built-in pure-Rust environment (`"arena"`, `"breakout"`, or `"drive"`),
-    /// retaining a shadow [`Environment`] for optional zero-server Real vs Model stepping.
+    /// Reset the context window from any built-in pure-Rust environment in [`folo_data::world::ALL_ENV_NAMES`]
+    /// (`"arena"`, `"breakout"`, `"drive"`, `"pong"`, `"snake"`, `"shooter"`, `"pacman"`, `"fps3d"`,
+    /// `"flight3d"`, or `"racer3d"`), retaining a shadow [`Environment`] for optional zero-server Real vs Model
+    /// stepping.
     pub fn reset_env(&self, env_id: &str, seed: u64) -> Result<Vec<u8>, String> {
         let (target_size, model_action) = {
             let inner = self.inner.borrow();
