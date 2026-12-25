@@ -85,3 +85,7 @@ harness = false
 [[bench]]
 name = "fused_world_ops"
 harness = false
+
+[[bench]]
+name = "flash_attn"
+harness = false

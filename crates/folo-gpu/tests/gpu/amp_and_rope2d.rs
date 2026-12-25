@@ -166,8 +166,8 @@ fn mha_qk_norm_rope2d_f16_parity_tc_dispatch_and_forward_plans() {
     }
     if ctx.tensor_cores() {
         assert_eq!(bwd_ops.iter().filter(|o| o.name == "gemm").count(), 0);
-        assert!(bwd_ops.iter().any(|o| o.name == "flash_attn_bwd_dq_scalar"));
-        assert!(bwd_ops.iter().any(|o| o.name == "flash_attn_bwd_dkv_scalar"));
+        assert!(bwd_ops.iter().any(|o| o.name == "flash_attn_bwd_dq_coop"));
+        assert!(bwd_ops.iter().any(|o| o.name == "flash_attn_bwd_dkv_coop"));
     }
 
     // 2. Pure-F16 inference + ForwardPlans.
