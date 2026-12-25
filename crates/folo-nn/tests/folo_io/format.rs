@@ -274,9 +274,7 @@ fn weights_file_accepts_optional_unfused_ema_and_validates_strictly() {
     let map = md.to_map();
     let mut tensors: Vec<(String, Tensor)> =
         model.named_tensors().into_iter().map(|t| (t.name, t.tensor)).collect();
-    let ema_tensors: Vec<(String, Tensor)> =
-        ema_model.named_tensors().into_iter().map(|t| (format!("ema.{}", t.name), t.tensor)).collect();
-    tensors.extend(ema_tensors.clone());
+    tensors.extend(ema_model.named_tensors().into_iter().map(|t| (format!("ema.{}", t.name), t.tensor)));
 
     let path = dir.join("step.folo");
     safetensors::write_file(&path, Some(&map), &tensors).unwrap();
@@ -299,13 +297,16 @@ fn weights_file_accepts_optional_unfused_ema_and_validates_strictly() {
         assert_eq!(bits(&a.tensor), bits(&b.tensor), "model {}", a.name);
     }
 
-    // Export strips ema.* and produces a clean fused weights file.
+    // Export strips ema.* and snapshot/checkpoint keys (`folo.epoch`, `folo.step`) and produces a clean fused weights file.
     let exported = dir.join("exported.folo");
     file.export(&exported, FloatDType::F32).unwrap();
     let ef = ModelFile::open(&exported).unwrap();
     assert!(!ef.has_ema() && ef.metadata().fused);
+    assert!(
+        !ef.metadata().extra.contains_key("folo.epoch") && !ef.metadata().extra.contains_key("folo.step")
+    );
 
-    // Reject fused weights with ema.*, ema.__updates, partial ema.*, and shape mismatches.
+    // Reject fused weights with ema.*, ema.__updates, partial ema.*, shape mismatches, and dtype mismatches.
     let mut fused_map = map.clone();
     fused_map.insert("folo.fused".into(), "true".into());
     let bad = |m: &std::collections::BTreeMap<String, String>, ts: &[(String, Tensor)]| {
@@ -327,4 +328,14 @@ fn weights_file_accepts_optional_unfused_ema_and_validates_strictly() {
     let last = bad_shape.len() - 1;
     bad_shape[last].1 = Tensor::zeros([1]);
     assert!(bad(&map, &bad_shape));
+
+    let mut bad_float_dtype = tensors.clone();
+    bad_float_dtype[last].1 = bad_float_dtype[last].1.to_dtype(folo_core::DType::F16).unwrap();
+    assert!(bad(&map, &bad_float_dtype));
+
+    let mut bad_nonfloat_dtype = tensors.clone();
+    let n = bad_nonfloat_dtype[last].1.numel();
+    let shape = bad_nonfloat_dtype[last].1.dims().to_vec();
+    bad_nonfloat_dtype[last].1 = Tensor::from_vec(vec![0u8; n], shape).unwrap();
+    assert!(bad(&map, &bad_nonfloat_dtype));
 }

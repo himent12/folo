@@ -348,7 +348,7 @@ models without BatchNorm; passing `fuse = true` on an unfused custom-task model 
 `<prefix>.conv.weight` + `<prefix>.bn.{weight,bias,running_mean,running_var}` Conv+BN pair and honours optional
 positive `f32`-finite `folo.config.bn_eps`, defaulting to `1e-3`). Every
 weights export drops the checkpoint-only metadata keys listed above (`folo.train`, `folo.optim`, `folo.sched`,
-`folo.ema`, `folo.rng`, `folo.epoch`, `folo.best`, `folo.amp`), preserves `folo.metrics`, `folo.created` and unknown
+`folo.ema`, `folo.rng`, `folo.epoch`, `folo.step`, `folo.best`, `folo.amp`), preserves `folo.metrics`, `folo.created` and unknown
 `folo.*` keys, and stamps `folo.version` with the exporter's version.
 
 ## Implementation notes

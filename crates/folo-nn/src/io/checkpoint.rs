@@ -119,7 +119,7 @@ pub struct CheckpointMeta {
     pub best: BestState,
 }
 
-pub(crate) fn validate_ema_coverage(file: &FoloFile) -> Result<BTreeSet<&str>> {
+pub(crate) fn validate_ema_coverage(file: &FoloFile) -> Result<()> {
     let model: BTreeSet<&str> = file.names(Namespace::Model).into_iter().collect();
     let ema_names: BTreeSet<&str> = file
         .names(Namespace::Ema)
@@ -130,7 +130,7 @@ pub(crate) fn validate_ema_coverage(file: &FoloFile) -> Result<BTreeSet<&str>> {
     // ModelEma tracks every floating model tensor (parameters and floating buffers);
     // non-floating buffers (e.g. U32/I64 index buffers) stay in the model namespace only,
     // though legacy custom EmaState checkpoints that also snapshot non-floating model buffers
-    // remain valid as long as every `ema.*` tensor matches a model tensor of identical shape.
+    // remain valid as long as every `ema.*` tensor matches a model tensor of identical shape and dtype.
     let tracked: BTreeSet<&str> = model
         .iter()
         .copied()
@@ -152,8 +152,15 @@ pub(crate) fn validate_ema_coverage(file: &FoloFile) -> Result<BTreeSet<&str>> {
             b.shape,
             a.shape
         );
+        ensure_err!(
+            a.dtype == b.dtype,
+            Metadata,
+            "`ema.{n}` is {}, the model tensor is {}",
+            b.dtype.as_str(),
+            a.dtype.as_str()
+        );
     }
-    Ok(ema_names)
+    Ok(())
 }
 
 pub(crate) fn validate(file: &FoloFile) -> Result<CheckpointMeta> {

@@ -656,3 +656,26 @@ fn lr_schedule_flag_and_train_recipe_set_keys() {
     assert!(chk("wsd").is_ok());
     assert_eq!(chk("cosine").unwrap_err().code, "invalid_config");
 }
+
+#[test]
+fn discard_if_empty_preserves_step_and_last_snapshots_only() {
+    let root = TestDir::new("discard-if-empty");
+
+    let empty = root.join("empty-run");
+    std::fs::create_dir_all(empty.join("weights")).unwrap();
+    wr(empty.join("metrics.jsonl"), STEP);
+    super::discard_if_empty(&empty, Out { json: true });
+    assert!(!empty.exists(), "empty run dir should be removed");
+
+    let with_step = root.join("step-run");
+    std::fs::create_dir_all(with_step.join("weights")).unwrap();
+    wr(with_step.join("weights/step.folo"), b"snapshot");
+    super::discard_if_empty(&with_step, Out { json: true });
+    assert!(with_step.join("weights/step.folo").is_file(), "weights/step.folo must be preserved");
+
+    let with_last = root.join("last-run");
+    std::fs::create_dir_all(with_last.join("weights")).unwrap();
+    wr(with_last.join("weights/last.folo"), b"checkpoint");
+    super::discard_if_empty(&with_last, Out { json: true });
+    assert!(with_last.join("weights/last.folo").is_file(), "weights/last.folo must be preserved");
+}

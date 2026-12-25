@@ -101,7 +101,7 @@ impl Trainer {
             tensors.extend(ema.ema_tensors().into_iter().map(|(n, t)| (format!("ema.{n}"), t)));
         }
         download_all(&mut tensors)?;
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
         }
         Ok(folo_nn::io::safetensors::write_file(path, Some(&map), &tensors)?)

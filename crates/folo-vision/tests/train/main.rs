@@ -769,7 +769,7 @@ fn mid_epoch_step_checkpointing_and_determinism() {
     // With EMA disabled, step.folo holds only model weights and still loads cleanly.
     let dir_no_ema = run_dir("step-ckpt-no-ema");
     let mut tr_no_ema = Trainer::new(
-        TrainConfig { ema: false, save_every_steps: 2, ..base_cfg },
+        TrainConfig { ema: false, save_every_steps: 2, ..base_cfg.clone() },
         data(&ds),
         train_opts(Some(&dir_no_ema)).0,
     )
@@ -779,4 +779,26 @@ fn mid_epoch_step_checkpointing_and_determinism() {
     assert_eq!(nf.metadata().kind, FileKind::Weights);
     assert!(!nf.has_ema());
     Detector::open(dir_no_ema.join("weights/step.folo")).unwrap();
+
+    // Without run_dir (opts_dir: None), progress log still fires without a `; saved weights/step.folo` suffix.
+    let (opts_nodir, log_nodir) = train_opts(None);
+    let mut tr_nodir =
+        Trainer::new(TrainConfig { save_every_steps: 2, ..base_cfg }, data(&ds), opts_nodir).unwrap();
+    tr_nodir.run().unwrap();
+    let nodir_logs: Vec<String> = log_nodir
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|e| match e {
+            RunEvent::Log(l) if l.level == LogLevel::Info && l.message.contains("step 2:") => {
+                Some(l.message.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(nodir_logs.len(), 1, "logs: {:?}", log_messages(&log_nodir));
+    assert!(
+        nodir_logs[0].contains("epoch 1 batch 4/6 step 2:")
+            && !nodir_logs[0].contains("saved weights/step.folo")
+    );
 }
