@@ -8,7 +8,7 @@ code's own map is [crates/README.md](../crates/README.md) and the README in each
 
 | doc | what it answers |
 |---|---|
-| [QUICKSTART](QUICKSTART.md) | How do I install FOLO, train on my own YOLO or COCO folder, fine-tune, evaluate, export and run in the browser? |
+| [QUICKSTART](QUICKSTART.md) | How do I install FOLO, train on my own YOLO, COCO or Pascal VOC folder, fine-tune, evaluate, export and run in the browser? |
 | [CLI](CLI.md) | What does each `folo` command do, with which flags, `--json` records and exit codes? |
 | [LABELING](LABELING.md) | How do I turn unlabeled images into a dataset with Claude Code, Codex or Antigravity, and what does it cost? |
 | [CLOUD](CLOUD.md) | How do I train on RunPod, Google Colab (compute units), Google Cloud (Compute Engine GPU VMs), or another FOLO server, and how are instances never left behind? |
@@ -19,7 +19,7 @@ The examples are worked runs: [shapes](https://github.com/himent12/folo-examples
 [omni-arena](https://github.com/himent12/folo-examples/blob/main/omni-arena/README.md) (6-axis Vision + World head-to-head showdown),
 [omni-dashcam](https://github.com/himent12/folo-examples/blob/main/omni-dashcam/README.md) (real-world urban dashcam perception, 2.0 s imagination, blackout recovery, and TD(λ) RL+MPC HUD),
 [omni-poe2](https://github.com/himent12/folo-examples/blob/main/omni-poe2/README.md) (Path of Exile 2 ARPG perception, imagination, DreamerV3/TD-MPC2 RL & GPU MPC bot, pure-Rust boss simulator, and Tactical Brain HUD video),
-[world-game-player](https://github.com/himent12/folo-examples/blob/main/world-game-player/README.md) (2D & 3D game-playing world model runner with GPU MPC and HTML5 viewers), and
+[world-game-player](https://github.com/himent12/folo-examples/blob/main/world-game-player/README.md) (2D & 3D game-playing world model runner with GPU MPC and HTML5 viewers),
 [coco](https://github.com/himent12/folo-examples/blob/main/coco/README.md) (pretraining on COCO 2017), and
 [colab](https://github.com/himent12/folo-examples/blob/main/colab/README.md) (one-click Google Colab GPU worker notebook).
 
@@ -50,7 +50,7 @@ Read [ARCHITECTURE](ARCHITECTURE.md) first: it is the map the others hang from.
 | [CORE](CORE.md) | How do folo-core's tensors, CPU kernels and autograd work? |
 | [GPU](GPU.md) | How does the wgpu backend work: the buffer pool, the WGSL kernels, adapter selection, testing? |
 | [NN](NN.md) | What do folo-nn's layers, init, optimizers, LR schedules, EMA and `.folo` IO do? |
-| [DATA](DATA.md) | How are YOLO and COCO datasets read, checked, converted, augmented and loaded? |
+| [DATA](DATA.md) | How are YOLO, COCO and Pascal VOC datasets read, checked, converted, augmented and loaded? |
 | [VISION](VISION.md) | Where in folo-vision do the model, loss, assigner, trainer and predictor live, and how do they fit? |
 | [Single-pass box edges](notes/box-edges.md) | Can local RGB contrast improve box coordinates after one pass? |
 | [Single-pass sizing](notes/auto-size.md) | Can I spend more input pixels on images that benefit from them? |
@@ -89,8 +89,8 @@ to grade models on your own images.
 
 ## The engineering notebooks
 
-[notes/](notes/README.md) holds the maintainers' agent process, the optimisation notebooks behind the benchmark
-numbers, negative results and the dogfooding reports. They are not needed to use FOLO.
+[notes/](notes/README.md) holds the maintainers' agent process, active technical notes, and the optimisation notebooks
+behind the benchmark numbers, negative results included. They are not needed to use FOLO.
 
 ## A reading order for a new contributor
 

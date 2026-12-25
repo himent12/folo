@@ -109,8 +109,10 @@ vite.config.ts        runs the generator; .gen/ is Vite's root, dist/ the output
 ```
 `.gen/`, `dist/` and `shots/` are generated and ignored by git.
 
-CI's `site` workflow (`.github/workflows/site.yml`, docs/CI.md) runs `npm ci && npm run check && npm run build`
-when the site or a Markdown file changes.
+CI's `site` workflow (`.github/workflows/site.yml`, docs/CI.md) runs on every pull request and push to `main` (with no
+`paths` filter): it runs `bash tools/file-size.sh`, `node tools/charts/render.mjs --check`, `npm ci && npm run check &&
+npm run build`, `npm run check:charts`, and `npm run check:detectors`, and uploads `site/dist/folo-detectors.html` as
+the `folo-detectors` artifact on pushes to `main`.
 
 ## Adding a page
 1. Write the Markdown file under `docs/`. Its H1 is the page title and its first

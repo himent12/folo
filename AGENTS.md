@@ -14,8 +14,9 @@ request. These rules apply to every contributor, agent or human. Read this file,
 - [docs/README.md](docs/README.md): every doc, grouped by what you want to do, with a reading order for newcomers.
 
 ## What FOLO is
-A from-scratch, real-time vision framework in Rust (a YOLO-style object detector with its own tensors, autograd, CPU
-and WGSL GPU kernels, training, evaluation, benchmarking, and export) with two front ends sharing one design language:
+A from-scratch, real-time vision and world-model framework in Rust (YOLO-style object detectors, action-conditioned
+Rectified Flow world models, and unified FOLO-Omni Vision + World + RL models, with its own tensors, autograd, CPU and
+WGSL GPU kernels, training, evaluation, benchmarking, and export) with two front ends sharing one design language:
 **FOLO Studio**, a web app (`web/`), and **FOLO Desktop**, a native app on its own UI framework, `folo-ui`
 (`apps/desktop/`). It is built to be pleasant for people and effortless for agents to drive (`--json` everywhere,
 `folo mcp`, stable exit codes).
@@ -120,19 +121,26 @@ crates/              the root cargo workspace (members = crates/*), engine at th
 crates/folo-core     tensors, dtypes, shapes, CPU kernels, autograd tape, the Backend trait
 crates/folo-gpu      wgpu device, buffer pool, WGSL kernels; implements the core Backend trait
 crates/folo-nn       modules (Conv2d, BatchNorm2d, ...), init, optimizers, LR schedules, .folo weight files
-crates/folo-data     image IO, YOLO/COCO dataset formats, augmentation, batching data loader, synthetic datasets
-crates/folo-vision   FOLO detector (n/s/m/l/x), loss, task-aligned assigner, box ops, NMS, mAP, trainer, predictor,
-                     val, ONNX export
+crates/folo-data     image IO, YOLO/COCO/Pascal VOC dataset formats, augmentation, batching data loader, synthetic
+                     datasets, `.fep` world episodes, and procedural RL environments
+crates/folo-vision   FOLO v1/v2 detectors (`folo-n/s/m/l/x`, `folo2-n/s/m/l/x`), loss, task-aligned assigner, box ops,
+                     NMS/fusion, inference presets & device profiling, mAP, trainer, predictor, val, ONNX export
+crates/folo-world    action-conditioned flow-matching world models (`folo-world-n/s/m`, `DiTWorldModel`), `WorldVae`,
+                     ODE rollout engines, GPU MPC planners, trainer, evaluator; docs/WORLD.md
+crates/folo-omni     unified Vision + World models (`folo-omni-tiny/n/s/m`), temporal/adaptive detection, Object-Aware
+                     GPU MPC, imagination Actor-Critic RL, trainer; docs/OMNI.md
 crates/folo-api      serde types of docs/API.md, shared by folo-vision, the service crates, the CLI and FOLO Desktop
 crates/folo-server   axum HTTP + SSE API used by Studio and by agents: the Store, the run queue, labeling, cloud
-                     runs, benchmarks; serves the built web app; docs/SERVER.md
+                     runs, benchmarks, world models, RL; serves the built web app; docs/SERVER.md
 crates/folo-client   blocking HTTP client of docs/API.md: `folo mcp --server`, cloud workers; transfers in parts
-crates/folo-cloud    cloud compute providers behind one trait (RunPod, a remote FOLO server), docs/CLOUD.md
+crates/folo-cloud    cloud compute providers behind one trait (RunPod, Google Colab, GCP Compute Engine, remote FOLO
+                     servers), docs/CLOUD.md
 crates/folo-bench    vision benchmarks, docs/BENCH.md: stress conditions, plans, every number of an entry's score
 crates/folo-mcp      `folo mcp`: the MCP server (rmcp, stdio) over the server's Store, embedded or proxying folo serve
-crates/folo-cli      the `folo` binary (serve / describe / doctor / train / stop / val / predict / export / bench /
-                     dataset / weights / cloud / mcp), docs/CLI.md
-crates/folo-wasm     FOLO detectors in the browser (wasm-bindgen; WebGPU or the wasm CPU), docs/WASM.md
+crates/folo-cli      the `folo` binary (serve / describe / doctor / train / stop / val / predict / profile / export /
+                     quantize / bench / dataset / weights / cloud / label / world / omni / rl / mcp), docs/CLI.md
+crates/folo-wasm     FOLO detectors, world models, and FOLO-Omni in the browser (wasm-bindgen; WebGPU or wasm CPU),
+                     docs/WASM.md
 crates/folo-test-support  test-only helpers (a dev-dependency): TestDir / TestFile / ChildGuard, FOLO_TEST_TMP
 web/                 FOLO Studio (TypeScript + Vite on fw, our own UI framework in web/framework; custom design system, no UI kit)
 apps/desktop/        FOLO Desktop (Rust, its own cargo workspace: the app and ui/ = folo-ui, its UI framework;
@@ -144,7 +152,7 @@ bench/               Python harnesses outside cargo; bench/README.md says what e
 bench/baselines/     incumbent (Ultralytics) benchmark scripts + raw results; numbers and FOLO targets in docs/BENCHMARKS.md
 bench/finetune/      fine-tuning accuracy: folo-n vs yolo26n and folo-s vs yolo26s on small public datasets, one
                      pycocotools scorer
-bench/...            fusion/, learn/, parity/, refine/, trainer/
+bench/...            distill/, fusion/, learn/, lut/, motion/, parity/, sizing/, trainer/
 tools/               CI and development helpers; tools/charts draws the charts of the README and docs
 scripts/             build-wasm.sh / build-wasm.ps1 (the browser module), install.sh / install.ps1 (the release installers)
 site/                the docs website, generated from docs/ and README.md

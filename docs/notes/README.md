@@ -1,6 +1,6 @@
 # Engineering notes
 
-The working record of how FOLO was built: process, lab notebooks and test-drive reports, kept as they were written.
+The working record of how FOLO was built: process and lab notebooks, kept as they were written.
 They are not user documentation (that is one folder up, starting at [QUICKSTART](../QUICKSTART.md)), and nothing here
 is needed to use FOLO. They are published because the numbers in [BENCHMARKS](../BENCHMARKS.md) and the choices in
 [MODEL](../MODEL.md) cite them, negative results included.
@@ -26,15 +26,18 @@ states what was true on its date; where a later one disagrees, the later one and
 | [Opposite-noise forecasts](opposite-noise.md) | How World and Omni average recurrent predictions and how they compare with equal-cost controls |
 | [DFL-Rank](rank-decoder.md) | Training, compressing and evaluating a localization-aware readout of the feedback loop |
 | [Loop decoder](loop-decoder.md) | Four rounds of same-class feedback for image detections, with COCO measurements and a depth comparison |
+| [Single-pass sizing](auto-size.md) | Choosing one detector input size per image from RGB features and measuring accuracy against compute |
+| [Compact Nano](compact-nano.md) | Trimming the Nano box head to 2.36M fused parameters while keeping 16 DFL bins per edge |
+| [Learned RGB feedback](motion-feedback.md) | Mixing eight local motion and edge corrections between forecast steps in World and Omni |
 | [BOAT](BOAT.md) | The CPU sandboxes those agents may offload work to |
-| [DOGFOOD-1](DOGFOOD-1.md), [-2](DOGFOOD-2.md), [-3](DOGFOOD-3.md) | Reports from agents that used FOLO as a newcomer would (CLI, MCP, Studio, Desktop, the docs), with what got in their way; the fixes are in the [changelog](../../CHANGELOG.md) |
-| [DOGFOOD-4](DOGFOOD-4.md) | The stress round of Studio and Desktop (2026-11-14 and 15): 16 agents each used one area as a hard user would and fixed what broke; the lane reports are indexed in [stress/](stress/README.md) |
 
 ## Optimisation notebooks
 
-Two rounds ("hill-climbs") in which several agents each took one area, measured against the build before, and wrote
+Six rounds ("hill-climbs") in which agents each took one area, measured against the build before, and wrote
 down their method, commands, A/B tables and what did not work. BENCHMARKS has the merged results
-([Hill-climb](../BENCHMARKS.md#hill-climb-2026-11-09), [Hill-climb 2](../BENCHMARKS.md#hill-climb-2-2026-11-12)).
+([Hill-climb](../BENCHMARKS.md#hill-climb-2026-11-09), [Hill-climb 2](../BENCHMARKS.md#hill-climb-2-2026-11-12),
+[Hill-climb 3](../BENCHMARKS.md#hill-climb-3-2026-11-13), [Hill-climb 4](../BENCHMARKS.md#hill-climb-4-2026-11-15-accuracy),
+[Hill-climb 5](../BENCHMARKS.md#hill-climb-5-2026-11-17)).
 
 | round 1 (2026-11-09) | round 2 (2026-11-12) |
 |---|---|
@@ -44,6 +47,14 @@ down their method, commands, A/B tables and what did not work. BENCHMARKS has th
 | [Trainer data pipeline, host loop and validation](hill/trainer-data.md) | [Trainer start-up, validation and loader caches](hill/r2-trainer.md) |
 | [Learning: accuracy per epoch, the `auto` optimizer rule](hill/learn.md) | [Learning: `auto` rules 4 and 5](hill/r2-learn.md) |
 | | [Fold-in: the merged build measured again](hill/r2-fold-in.md) |
+
+Round 3 (2026-11-13; round summary in [BENCHMARKS, Hill-climb 3](../BENCHMARKS.md#hill-climb-3-2026-11-13)):
+- [Candidate-first prediction (lazy box head)](hill/r3-lazy-head.md)
+- [GPU forward plans](hill/r3-plan.md)
+- [DFL evidence fusion, post-processing ladder, landing folo-n v2](hill/r3-fusion.md)
+- [Learned box refiner (negative result)](hill/r3-refine.md)
+- [Fold-in: the merged build measured again](hill/r3-fold-in.md)
+- [CPU findings and crash investigation](hill/r3-cpufix.md)
 
 Round 4 (2026-11-14): [Dense output distillation from a frozen teacher, on the proxy](hill/r4-distill.md).
 
@@ -59,19 +70,9 @@ Wave 6 (2026-11-20):
 - [The data loader: faster training samples with the same bytes](hill/r6-loader.md)
 - [Fine-tuning defaults on small datasets: the EMA of short runs, the benchmark's selection, starting
   weights](hill/r6-finetune.md) (no default changed)
-- [folo-s continued on full COCO for 48 epochs: val2017 AP 0.4162 to 0.4224, and a mixed fine-tuning
-  guard](hill/r6-long-s.md) (weights not published)
 - [A consensus score at decode: the gate on folo-n v5 and folo-s, shipped as an opt-in](hill/r6-consensus.md)
-- [Feature imitation and foreground-gated distillation at the fork gate](hill/r6-distill.md) (no arm passed, no code
-  shipped)
-- [Why a continued model first gets worse: the warm-up and EMA arms on the proxy and on full
-  COCO](hill/r6-continue.md) (no arm passed, no code shipped)
-- [Four trainer findings from a research report: one fixed, the rest match the reference or lost the
-  gate](hill/r6-trainfix.md) (no default changed)
 
-## Design review logs
+## Design review rubrics
 
-The two apps were refined in rounds too: screenshots of every screen, two independent design reviews against a fixed
-rubric, fixes, repeat. Their logs live with the apps: [Studio](../../web/notes/HILLCLIMB.md)
-([rubric](../../web/notes/REVIEW_RUBRIC.md)) and [Desktop](../../apps/desktop/notes/HILLCLIMB.md)
-([rubric](../../apps/desktop/notes/REVIEW_RUBRIC.md)).
+The two apps were refined in rounds of screenshots and independent design reviews against fixed rubrics. Those rubrics
+live with the apps: [Studio](../../web/notes/REVIEW_RUBRIC.md) and [Desktop](../../apps/desktop/notes/REVIEW_RUBRIC.md).

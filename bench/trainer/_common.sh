@@ -1,4 +1,4 @@
-# Shared helpers for bench/trainer/*.sh (cold_start, warm_start, first_epoch, slow_write).
+# Shared helpers for bench/trainer/*.sh (cold_start, warm_start, first_epoch).
 ROW10_TRAIN=(train --data D:/folo-bench/data --model folo-n --batch 16 --imgsz 640 --workers 8 --close-mosaic 0 --device gpu:0)
 
 parse_compile_text() { # text [metrics_jsonl] -> sets trace, first, dur

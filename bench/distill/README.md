@@ -1,11 +1,17 @@
-# distill: what a folo-s teacher can give folo-n
+# distill: WBF pseudo-labeling pipeline and teacher diagnostics
 
-Two CPU-only measurements that motivated the dense distillation of hill-climb 4
-([docs/notes/hill/r4-distill.md](../../docs/notes/hill/r4-distill.md)). Both read hill-climb 3's candidate dumps of
-val2017 (`cargo run -p folo-vision --example candidate_dump`, see [`../fusion/`](../fusion/)): the landed folo-n
-(`D:/folo-data/runs-hill3/fusion/dumps/land-val`, = folo-n-coco-v3) and folo-s-coco
-(`D:/folo-data/runs-hill3/fusion/dumps/s-val`), both at 640 px. The paths are constants at the top of each script;
-they import `coco.py`, `dump.py` and `post.py` from `../fusion/`. Packages: numpy, pycocotools.
+Distillation and pseudo-labeling scripts under `bench/distill/`:
+
+- **Multi-model WBF pseudo-labeling pipeline** (`pseudo_label.py`, `wbf_ensemble.py`, `make_pseudo_dataset.py`, plus
+  unit tests): generates high-precision pseudo-labels for unlabeled images (such as COCO `unlabeled2017`) from one or
+  more teacher checkpoints, fuses multi-teacher predictions via Weighted Boxes Fusion with fail-closed `val2017`
+  leakage checks, and exports merged YOLO or COCO training splits.
+- **Legacy teacher-swap diagnostics** (`swap.py`, `nvs.py`): two CPU-only measurements that motivated the dense
+  distillation of hill-climb 4 ([docs/notes/hill/r4-distill.md](../../docs/notes/hill/r4-distill.md)). Both read
+  hill-climb 3's candidate dumps of val2017 (`cargo run -p folo-vision --example candidate_dump`, see
+  [`../fusion/`](../fusion/)): the landed folo-n (`D:/folo-data/runs-hill3/fusion/dumps/land-val`, = folo-n-coco-v3)
+  and folo-s-coco (`D:/folo-data/runs-hill3/fusion/dumps/s-val`), both at 640 px. The paths are constants at the top of
+  each script; they import `coco.py`, `dump.py` and `post.py` from `../fusion/`. Packages: numpy, pycocotools.
 
 | script | what it measures | output |
 |---|---|---|

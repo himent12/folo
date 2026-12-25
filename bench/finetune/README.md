@@ -65,8 +65,8 @@ it differently). Nothing but the code and `datasets.json` is committed.
   times.
 - **No early stopping** for either: both default to `patience: 100`, which cannot stop a 100-epoch run (FOLO's is
   not settable through the API; `run_ultralytics.py` passes `patience=max(100, epochs)`).
-- **FOLO**: `POST /api/runs` with `weights: "folo-n-coco-v2"` (COCO AP 0.317, epoch 62 of a paused 300-epoch
-  run; these are the weights of this comparison), `arch`, `epochs`, `batch`, `imgsz`, `seed`, everything else
+- **FOLO**: `POST /api/runs` with `weights` (`"folo-n-coco-v2"`, COCO AP 0.317, epoch 62 of a paused 300-epoch
+  run, was the historical protocol baseline for the 2026-11-11 matrix; current runs default to `"folo-n"`), `arch`, `epochs`, `batch`, `imgsz`, `seed`, everything else
   FOLO's default (`optimizer: auto`, f32, its augmentation). What `auto` resolved to is in each result's `versions.resolved`.
 - **Ultralytics 8.4.198**: `YOLO("yolo26n.pt").train(data=..., epochs=100, imgsz=640, batch=16, seed=s,
   deterministic=True)` with its defaults (`optimizer: auto`, AMP on, its augmentation); `plots=False` changes no

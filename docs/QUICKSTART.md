@@ -24,8 +24,9 @@ command below works as `cargo folo` from the checkout. You can also put the buil
 (Vulkan)`). To choose a different one, set `FOLO_GPU_ADAPTER=<index or name substring>`, or limit the backends with
 `FOLO_GPU_BACKEND=vulkan,dx12,metal` ([GPU.md](GPU.md)).
 
-Or skip the build: releases ship `folo` for x86_64 Windows and Linux with Studio embedded (and FOLO Desktop for
-Windows). On Linux:
+Once a tagged binary release is published as `latest` on Releases ([RELEASE.md](RELEASE.md)), prebuilt `x86_64`
+installers will also ship `folo` for Windows and Linux with Studio embedded (and FOLO Desktop for Windows); until then,
+build from source above. On Linux:
 `curl -fsSL https://github.com/himent12/folo/releases/latest/download/install.sh | sh`. In PowerShell on Windows:
 `irm https://github.com/himent12/folo/releases/latest/download/install.ps1 | iex`. For FOLO Desktop too, download
 `install.ps1` and run `powershell -ExecutionPolicy Bypass -File install.ps1 -Desktop`. The commands below then work
@@ -71,8 +72,12 @@ folo val --model runs/shapes-n/weights/best.folo --data datasets/shapes
 ```
 
 `predict` takes images or folders (it searches folders recursively) and prints the boxes for each image.
-`--save DIR` writes copies of the images with the boxes drawn on them. The defaults are `--conf 0.25 --iou 0.7
---max-det 300`. On the 200 val images above, the mean was 9.2 ms per image end to end.
+`--save DIR` writes copies of the images with the boxes drawn on them. Both `predict` and `val` default to
+`--preset balanced` ([VISION.md](VISION.md#inference-presets-and-device-profiling-preset)): SEBF + DFL-Rank at IoU
+`0.78` on published COCO `o2m` models, SEBF at IoU `0.70` on custom `o2m` checkpoints (and plain top-k on `o2o`
+models), with `predict` defaults `--conf 0.25 --max-det 300` (`val` uses `--conf 0.001`). Pass `--preset fast` for
+plain NMS at IoU `0.70` or `--preset accurate` for higher accuracy (`folo profile` recommends a preset for your device
+and latency budget). On the 200 val images above, the mean was 9.2 ms per image end to end.
 
 `val` reports mAP50, mAP50-95, precision and recall, overall and per class, computed as pycocotools does
 ([METRICS.md](METRICS.md)). Add `--split test` to evaluate on a test split. On a COCO dataset, `--coco` adds the
@@ -82,9 +87,9 @@ and `predict` run with `--precision int8` ([MODEL.md](MODEL.md) §9.6).
 
 ## 4. Train on your own data
 
-FOLO reads YOLO and COCO datasets as they are, including Roboflow exports. You can pass a folder, a `data.yaml` or a
-COCO instances `.json` ([DATA.md](DATA.md) has the detection rules). Images but no labels yet? Studio can have
-Claude Code, Codex or Antigravity draw the boxes for you to review ([LABELING.md](LABELING.md)).
+FOLO reads YOLO, COCO, and Pascal VOC datasets as they are, including Roboflow exports. You can pass a folder, a
+`data.yaml`, or a COCO instances `.json` ([DATA.md](DATA.md) has the detection rules). Images but no labels yet? Studio
+can have Claude Code, Codex or Antigravity draw the boxes for you to review ([LABELING.md](LABELING.md)).
 
 **YOLO**: images, plus one `.txt` per image holding `class cx cy w h` lines (normalised to 0–1):
 
@@ -109,7 +114,7 @@ Check the data before you spend GPU time on it:
 ```sh
 folo dataset check my-data --fix-dry-run   # every broken label, corrupt image, duplicate, out-of-range box; exit 1 if any
 folo dataset stats my-data                 # class balance, box sizes, boxes per image
-folo dataset convert my-coco my-yolo --to yolo   # convert between YOLO and COCO (images are copied unchanged)
+folo dataset convert my-coco my-yolo --to yolo   # convert between YOLO, COCO, and Pascal VOC (images copied unchanged)
 ```
 
 Then train. The defaults follow [MODEL.md](MODEL.md) §8: 100 epochs, batch 16, 640 px, `--optimizer auto`, mosaic
@@ -121,8 +126,9 @@ folo train --data my-data --model folo-s --epochs 100 --imgsz 640
 ```
 
 Things to know:
-- **Training from scratch** supports `folo-n`, `folo-s`, `folo-m`, `folo-l` and `folo-x`.
-  The standard Nano has 2.6 M parameters and 6.5 GFLOPs at 640, and Small has 9.5 M
+- **Training from scratch** supports both detector families: FOLO v1 (`folo-n`, `folo-s`, `folo-m`, `folo-l`, `folo-x`)
+  and FOLO v2-Iso (`folo2-n`, `folo2-s`, `folo2-m`, `folo2-l`, `folo2-x`).
+  The standard v1 Nano has 2.6 M parameters and 6.5 GFLOPs at 640, and Small has 9.5 M
   and 21.6 GFLOPs. The [pretrained downloads](CLI.md#weights) use different heads
   or backbones. Use `--weights` to inherit the downloaded architecture.
 - **Small objects**: use a larger `--imgsz` (a multiple of 32) when targets are only a few pixels across at 640 px.
@@ -226,8 +232,8 @@ folo serve                      # http://127.0.0.1:7878
   for labeled shapes. The bolt, nut and washer illustrate how boxes work. Switch **Show boxes** off to see the
   original image. Studio and Desktop both keep this example local and separate from your training data.
 - **Server folders.** In Studio or Desktop, enter the path as the server sees it. Desktop’s **Browse**
-  fills in a folder on this computer. Choose **Auto**, **YOLO** or **COCO** and optionally give the dataset
-  a name. A rejected path stays in the form so you can correct it.
+  fills in a folder on this computer. Choose **Auto** (which detects YOLO, COCO, and Pascal VOC folders), **YOLO**, or
+  **COCO**, and optionally give the dataset a name. A rejected path stays in the form so you can correct it.
 - **Train and inspect.** Open a dataset and choose **Train on this dataset**. Follow validation scores on Overview.
   **So far** focuses on measured epochs. **All** shows the planned run. Open the run for validation samples,
   per-class mAP and logs, then try a saved model on a new image in the Playground.
@@ -385,6 +391,8 @@ out server addresses, paths, device names, credentials and raw error messages.
 | goal | where to read |
 |---|---|
 | Tune architecture, loss, optimizer, EMA, or AMP | [MODEL.md](MODEL.md) |
+| Train and roll out flow-matching world models | [WORLD.md](WORLD.md) |
+| Unified Vision + World models, temporal detection, MPC, and RL | [OMNI.md](OMNI.md) |
 | Dataset formats, checks, and augmentation knobs | [DATA.md](DATA.md) |
 | Label raw images with Claude Code, Codex, or Antigravity | [LABELING.md](LABELING.md) |
 | Stress-test and compare detectors on vision benchmarks | [BENCH.md](BENCH.md), [BENCHMARKS.md](BENCHMARKS.md) |

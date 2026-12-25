@@ -22,8 +22,10 @@ FOLO is a local tool first, and its defaults assume that:
   the port as access to that account's files.
 - **`folo mcp` acts for the agent that drives it.** `--read-only` leaves out every tool that changes state and
   `--confine` keeps file reads inside the data dir ([docs/MCP.md](docs/MCP.md)).
-- **Agent labeling and agent benchmark entries start `claude` or `codex` on the server's machine**, with tools,
-  configuration files and sessions switched off, and send them your images ([docs/LABELING.md](docs/LABELING.md)).
+- **Agent labeling, agent benchmark entries, and agent RL environment generation (`folo rl generate` / `/api/rl`) start
+  `claude`, `codex`, or `agy` (Antigravity) on the server's machine**, with tools, configuration files and sessions
+  switched off, and send them your images or task prompts ([docs/LABELING.md](docs/LABELING.md),
+  [docs/OMNI.md](docs/OMNI.md)).
 - **Cloud runs spend money** on the provider account whose key you connect. The key is stored in the data dir and
   is never returned by the API ([docs/CLOUD.md](docs/CLOUD.md)). Credential files use owner-only permissions on
   Unix. On Windows they inherit the data dir's permissions: the default `~/.folo` is inside your profile; for any

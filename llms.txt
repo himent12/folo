@@ -1,7 +1,8 @@
 # FOLO
 > Forecast Outcomes, Look Once: a from-scratch Rust vision and world-model framework. It has its own tensors, autograd,
 > CPU kernels and wgpu/WGSL GPU kernels, YOLO-style object detectors (`folo-n/s/m/l/x`, `folo2-n/s/m/l/x`),
-> action-conditioned Rectified Flow world models (`folo-world-n/s/m`), and training, evaluation and export. It ships one
+> action-conditioned Rectified Flow world models (`folo-world-n/s/m`), unified Vision + World + RL models (`folo-omni-tiny/n/s/m`),
+> and training, evaluation and export. It ships one
 > `folo` CLI (every command supports `--json`, with stable exit codes), an HTTP + SSE API (`folo serve`), an MCP
 > server for agents (`folo mcp`), the FOLO Studio web app, the FOLO Desktop native app, and in-browser inference and
 > world rollouts (wasm + WebGPU). Status: v0.1, early. Download COCO detectors with `folo weights pull folo-n` or
@@ -50,8 +51,8 @@ Fastest path for an agent:
   their JSON Schemas, the `folo://` resources (dataset images, subscribable runs and metrics, sample grids, docs),
   the prompts train_on_folder, label_folder and diagnose_run, and the errors: `isError` results whose text is
   `{code, message, hint}`
-- [CLI](docs/CLI.md): every `folo` command (serve, describe, doctor, train, stop, val, predict, export, quantize,
-  bench, dataset synth|stats|check|convert|split|merge|filter, weights, cloud, label, world, omni, mcp), its flags and its --json records, plus the
+- [CLI](docs/CLI.md): every `folo` command (serve, describe, doctor, train, stop, val, predict, profile, export, quantize,
+  bench, dataset synth|stats|check|convert|split|merge|filter|export, weights, cloud, label, world, omni, rl, mcp), its flags and its --json records, plus the
   error and exit-code conventions
 
 ## Reference
@@ -157,16 +158,15 @@ Fastest path for an agent:
   testing it, platforms, developer switches and the design record (`DESIGN.md`)
 - [Design system](design/README.md): the shared design tokens (`design/tokens.json`) both apps generate their
   themes from
-- Design direction and review logs, for UI work only:
-  - Studio: [direction](web/DESIGN_DIRECTION.md), [rubric](web/notes/REVIEW_RUBRIC.md), [log](web/notes/HILLCLIMB.md)
-  - Desktop: [direction](apps/desktop/DIRECTION.md), [rubric](apps/desktop/notes/REVIEW_RUBRIC.md),
-    [log](apps/desktop/notes/HILLCLIMB.md), [review brief](apps/desktop/tools/review-brief.md)
+- Design direction and review rubrics, for UI work only:
+  - Studio: [direction](web/DESIGN_DIRECTION.md), [rubric](web/notes/REVIEW_RUBRIC.md)
+  - Desktop: [direction](apps/desktop/DIRECTION.md), [rubric](apps/desktop/notes/REVIEW_RUBRIC.md)
 
 ## Project
 - [CLAUDE.md](CLAUDE.md): the entry point for Claude Code; points at AGENTS.md, docs/ARCHITECTURE.md,
   docs/notes/PROCESS.md, and the crate READMEs
-- [Agent rules](AGENTS.md): where to find your way, the four-role agentic subagent roster (orchestrator, implementer,
-  play-tester/reviewer, writer), ground rules for contributors, the pull request workflow, and the repo layout
+- [Agent rules](AGENTS.md): where to find your way, the five-role agentic subagent roster (main orchestrator,
+  implementer, app play-tester, PR reviewers, writer), ground rules for contributors, the pull request workflow, and the repo layout
 - [Contributing](CONTRIBUTING.md): a map of the repository, building, the checks a pull request must pass,
   conventions, licence;
   [Security](SECURITY.md): reporting a vulnerability, and what to keep in mind when exposing `folo serve`
@@ -178,6 +178,7 @@ Fastest path for an agent:
 - [Docs site](site/README.md): the static site generated from these docs (`cd site && npm run build`), with search,
   link checking, and this file plus llms-full.txt (every page's Markdown in one file)
 - [Engineering notes](docs/notes/README.md): not needed to use FOLO. The maintainers' agent process
-  ([PROCESS](docs/notes/PROCESS.md)), the optimisation notebooks behind docs/BENCHMARKS.md (`docs/notes/hill/`), and
-  three reports from agents that used FOLO as a newcomer would ([1](docs/notes/DOGFOOD-1.md),
-  [2](docs/notes/DOGFOOD-2.md), [3](docs/notes/DOGFOOD-3.md))
+  ([PROCESS](docs/notes/PROCESS.md)), active technical notes ([coco-superkd-campaign](docs/notes/coco-superkd-campaign.md),
+  [frontier-nano](docs/notes/frontier-nano.md), [tiny-object-diagnostics](docs/notes/tiny-object-diagnostics.md),
+  [opposite-noise](docs/notes/opposite-noise.md), [motion-feedback](docs/notes/motion-feedback.md)), and the optimisation
+  notebooks behind docs/BENCHMARKS.md (`docs/notes/hill/`)
