@@ -270,7 +270,7 @@ impl LoopedFdrHead {
                 let c = self.c_box;
                 let scale = g_f32.tanh()?.add_scalar(1.0)?;
                 let w_scaled = w_f32.mul(&scale.reshape([c, 1, 1, 1])?)?;
-                let b_src_f32 = self.dw_conv.bias.as_ref().map(&to_dev_f32).transpose()?;
+                let b_src_f32 = self.dw_conv.bias.as_ref().map(to_dev_f32).transpose()?;
                 let b_scaled = match &b_src_f32 {
                     Some(b) => b.mul(&scale)?.add(&s_f32)?,
                     None => s_f32.clone(),
@@ -293,7 +293,7 @@ impl LoopedFdrHead {
                         return Ok(None);
                     }
                     let (ss, bf) = (host_f32(&s_f32)?, host_f32(&b_scaled)?);
-                    let bs = b_src_f32.as_ref().map(&host_f32).transpose()?;
+                    let bs = b_src_f32.as_ref().map(host_f32).transpose()?;
                     let b_over = bf.iter().enumerate().any(|(i, &f)| {
                         let src_fin = ss[i].is_finite() && bs.as_ref().is_none_or(|v| v[i].is_finite());
                         src_fin && (!f.is_finite() || f.abs() > F16_MAX)

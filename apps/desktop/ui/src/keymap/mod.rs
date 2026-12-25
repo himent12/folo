@@ -38,10 +38,17 @@ impl KeyContext {
     }
 }
 
+impl std::str::FromStr for KeyContext {
+    type Err = anyhow::Error;
+    fn from_str(value: &str) -> anyhow::Result<Self> {
+        Self::parse(value)
+    }
+}
+
 impl TryFrom<&str> for KeyContext {
     type Error = anyhow::Error;
     fn try_from(value: &str) -> anyhow::Result<Self> {
-        Self::parse(value)
+        value.parse()
     }
 }
 
@@ -209,5 +216,7 @@ mod tests {
         assert_eq!(p.depth_of(&[ctx("TextInput"), ctx("FoloApp")]), Some(1));
         assert_eq!(p.depth_of(&[ctx("FoloApp")]), None);
         assert!(ctx("a b").contains("b") && KeyContext::parse("9x").is_err());
+        assert_eq!("a b".parse::<KeyContext>().unwrap(), ctx("a b"));
+        assert_eq!(KeyContext::try_from("a b").unwrap(), ctx("a b"));
     }
 }

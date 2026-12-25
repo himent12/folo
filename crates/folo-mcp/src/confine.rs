@@ -521,10 +521,10 @@ impl Confinement {
         }
         let wrap = |e: Error| in_dataset(e, id);
         let root = PathBuf::from(&d.path);
-        self.policy.check_existing_inside(&root).map_err(&wrap)?;
+        self.policy.check_existing_inside(&root).map_err(wrap)?;
         let (base, watched) = match store.dataset_root(id)? {
             Some(r) => {
-                self.policy.check_existing_inside(&r).map_err(&wrap)?;
+                self.policy.check_existing_inside(&r).map_err(wrap)?;
                 (r, None)
             }
             None => {
@@ -545,7 +545,7 @@ impl Confinement {
                 if let Some(labels) = &yolo_labels {
                     self.check_yolo_label(labels, &img, &wrap)?;
                 }
-                self.policy.check_path_if_present(&img).map_err(&wrap)?;
+                self.policy.check_path_if_present(&img).map_err(wrap)?;
             }
             Ok((page.images.len() as u64, page.total))
         })?;
@@ -561,7 +561,7 @@ impl Confinement {
                     )));
                 }
                 if !i.file.is_empty() {
-                    self.policy.check_path_if_present(&resolve_under(&base, &i.file)).map_err(&wrap)?;
+                    self.policy.check_path_if_present(&resolve_under(&base, &i.file)).map_err(wrap)?;
                 }
             }
             Ok((page.issues.len() as u64, page.total))

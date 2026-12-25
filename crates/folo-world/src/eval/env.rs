@@ -126,8 +126,8 @@ pub(super) fn evaluate_env<W: WorldModel>(
     Ok(WorldEvalResult {
         report,
         episodes_evaluated: cfg.max_episodes,
-        mean_centroid_err_px: (ent_err_n > 0).then(|| (ent_err_sum / ent_err_n as f64) as f32),
-        entity_presence_recall: (ent_vis_n > 0).then(|| (ent_vis_sum / ent_vis_n as f64) as f32),
+        mean_centroid_err_px: (ent_err_n > 0).then_some((ent_err_sum / ent_err_n as f64) as f32),
+        entity_presence_recall: (ent_vis_n > 0).then_some((ent_vis_sum / ent_vis_n as f64) as f32),
         mean_motion_delta_error: acc.mean_motion_delta_error() as f32,
     })
 }

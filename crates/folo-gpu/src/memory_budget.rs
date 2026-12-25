@@ -342,7 +342,7 @@ impl MemoryBudget {
     /// Fraction of dedicated VRAM reached at the buffer pool's live peak.
     pub fn peak_utilization(&self) -> Option<f64> {
         let total = self.limits.dedicated_bytes?;
-        (total > 0).then(|| self.usage.pool.peak_live_bytes as f64 / total as f64)
+        (total > 0).then_some(self.usage.pool.peak_live_bytes as f64 / total as f64)
     }
 
     /// Aligned allocation size `GpuContext` uses for `requested_bytes` under `kind`, or `None` if over limit.
