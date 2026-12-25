@@ -160,9 +160,17 @@ def _buffer_to_memory_source(
 
     if isinstance(buf, memoryview) and not buf.c_contiguous:
         raw_bytes = buf.tobytes()
-        # Packing a multi-dimensional view (e.g. memoryview(frame[::2])) removes inter-row gaps,
-        # so its packed bytes are tightly laid out (stride_bytes = 0) for both RGB and BGR paths.
-        next_stride = 0 if buf.ndim > 1 else stride_bytes
+        # Packing a multi-dimensional view removes inter-row gaps while preserving any per-row
+        # padding columns in the view's trailing dimensions, so derive the packed row stride from
+        # the copied byte width when an explicit stride was supplied.
+        next_stride = stride_bytes
+        if stride_bytes > 0 and buf.ndim >= 2 and buf.shape[0] == height and len(raw_bytes) % height == 0:
+            row_bytes = width * channels
+            packed_row_bytes = len(raw_bytes) // height
+            if packed_row_bytes == row_bytes:
+                next_stride = 0
+            elif packed_row_bytes > row_bytes:
+                next_stride = packed_row_bytes
         return _buffer_to_memory_source(raw_bytes, width, height, channels, next_stride, bgr=bgr)
 
     if bgr:

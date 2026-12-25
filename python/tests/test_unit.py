@@ -226,6 +226,29 @@ class TestImageNormalization(unittest.TestCase):
         expected_bgr[0::3], expected_bgr[2::3] = expected_rgb[2::3], expected_rgb[0::3]
         self.assertEqual(ctypes.string_at(norm_mv3d_bgr.ptr, norm_mv3d_bgr.data_len), bytes(expected_bgr))
 
+        # Non-contiguous 2-D padded byte memoryview preserves per-row padding width when packed
+        rows4_pad = bytearray(4 * 8)
+        for r in range(4):
+            rows4_pad[r * 8 : r * 8 + 6] = rows4[r * 6 : r * 6 + 6]
+            rows4_pad[r * 8 + 6 : r * 8 + 8] = bytes([0xAA, 0xBB])
+        mv_2d_pad = memoryview(rows4_pad).cast("B", shape=(4, 8))[::2]
+        self.assertFalse(mv_2d_pad.c_contiguous)
+        for declared_stride in (8, 16):
+            norm_pad_rgb = normalize_source(folo.ImageInput(mv_2d_pad, 2, 2, 3, stride_bytes=declared_stride))
+            assert isinstance(norm_pad_rgb, MemoryImageSource)
+            self.assertEqual(norm_pad_rgb.stride_bytes, 8)
+            self.assertEqual(norm_pad_rgb.to_tight_rgb_bytes(), (expected_rgb, 2, 2))
+
+            norm_pad_bgr = normalize_source(
+                folo.ImageInput(mv_2d_pad, 2, 2, 3, stride_bytes=declared_stride, bgr=True)
+            )
+            assert isinstance(norm_pad_bgr, MemoryImageSource)
+            self.assertEqual(norm_pad_bgr.stride_bytes, 0)
+            self.assertEqual(ctypes.string_at(norm_pad_bgr.ptr, norm_pad_bgr.data_len), bytes(expected_bgr))
+        # Explicit tight (stride_bytes=0) still rejects a padded 2-D view cleanly
+        with self.assertRaises(FoloInvalidImageError):
+            normalize_source(folo.ImageInput(mv_2d_pad, 2, 2, 3, stride_bytes=0))
+
         # Row-strided duck array (row stride 10 > 6) stays zero-copy!
         padded = bytearray(20)
         padded[0:6] = rgb[0:6]
