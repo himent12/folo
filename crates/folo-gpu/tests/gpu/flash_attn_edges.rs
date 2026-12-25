@@ -489,9 +489,18 @@ fn flash_attn_fwd_coop_large_equal_logits_exact_o_and_lse() {
         if save_lse {
             let lse_got =
                 Tensor::from_storage(ls.unwrap(), Shape::new(&[1, 1, n])).unwrap().to_vec::<f32>().unwrap();
+            let to_ord = |x: f32| {
+                let b = x.to_bits();
+                if b & 0x8000_0000 != 0 { !b } else { b ^ 0x8000_0000 }
+            };
             for (qi, (&g, &w)) in lse_got.iter().zip(&lse_want).enumerate() {
-                let err = (g - w).abs();
-                assert!(err <= 1e-3 + 1e-5 * w.abs(), "{label} LSE[{qi}]: got {g}, want {w} (err {err})");
+                let ulps = to_ord(g).abs_diff(to_ord(w));
+                assert!(
+                    g.is_finite() && w.is_finite() && ulps <= 4,
+                    "{label} LSE[{qi}]: got {g} ({:#010x}), want {w} ({:#010x}), diff {ulps} ULPs",
+                    g.to_bits(),
+                    w.to_bits()
+                );
             }
         } else {
             assert!(ls.is_none(), "{label}: save_lse=false should not return LSE");
@@ -515,10 +524,10 @@ fn flash_attn_fwd_coop_ragged_dims_causal_past_and_edges() {
     let cases = [
         (1usize, 2usize, 19usize, 37usize, 16usize, false, 0usize, true, true),
         (1, 2, 37, 71, 32, false, 0, true, false), // BC=64, ragged, out_bnhd, !save_lse
-        (8, 4, 65, 131, 32, true, 19, true, true), // BR=64, BC=64, causal + past > 0
+        (16, 4, 65, 131, 32, true, 19, true, true), // BR=64, BC=64, causal + past > 0
         (1, 2, 37, 71, 48, true, 11, false, true), // hd=48, ragged causal + past
-        (8, 4, 65, 71, 64, true, 6, true, true),   // BR=64, BC=32, causal + past + out_bnhd
-        (4, 4, 35, 67, 96, false, 0, true, false), // hd=96, BR=32, ragged, !save_lse
+        (16, 4, 65, 71, 64, true, 6, true, true),  // BR=64, BC=32, causal + past + out_bnhd
+        (8, 4, 35, 67, 96, false, 0, true, false), // hd=96, BR=32, ragged, !save_lse
         (2, 4, 37, 69, 128, true, 13, true, true), // hd=128, ragged causal + past + out_bnhd
     ];
     for &(b, h, nq, nkv, hd, causal, past_len, out_bnhd, save_lse) in &cases {
@@ -561,9 +570,10 @@ fn flash_attn_fwd_coop_ragged_dims_causal_past_and_edges() {
         }
     }
 
-    // 2. All -Inf logits row (O == 0, LSE == -Inf), NaN row isolation, and mixed -Inf + finite keys
-    //    exercised on both BC=64 (hd=32, n=70) and BC=32 (hd=64, n=40).
-    for &(hd, n) in &[(32usize, 70usize), (64, 40)] {
+    // 2. All -Inf logits row (O == 0, LSE == -Inf), NaN row isolation, carried -Inf m_i into full finite tiles,
+    //    and interior full all-`-Inf` tiles on both BC=64 (hd=32, n=198=3*64+6) and BC=32 (hd=64, n=102=3*32+6).
+    for &(hd, bc) in &[(32usize, 64usize), (64, 32)] {
+        let n = 3 * bc + 6;
         let scale = (hd as f32).powf(-0.5);
         let mut q_v = Tensor::randn([1, 1, n, hd], 0.0, 0.5, &mut rng).to_vec::<f32>().unwrap();
         let k_v: Vec<f32> = (0..n * hd).map(|i| 0.25 + ((i * 7) % 11) as f32 * 0.05).collect();
@@ -614,35 +624,44 @@ fn flash_attn_fwd_coop_ragged_dims_causal_past_and_edges() {
             }
         }
 
-        // Mixed -Inf + finite keys across tile boundaries (tile 0 all -Inf -> m_i == -Inf, tile 1 finite,
-        // plus one -Inf key inside tile 1).
+        // Mixed -Inf + finite keys across 3 full tiles (all_ok == true) + partial tail (all_ok == false):
+        //   (a) tile 0 all -Inf -> full finite tile 1 (carried -Inf m_i) -> full tile 2 w/ one -Inf -> partial tail
+        //   (b) full finite tile 0 -> full interior all -Inf tile 1 (has_m == true) -> full finite tile 2 -> tail
         let q_pos: Vec<f32> = (0..16 * hd).map(|i| 0.25 + ((i * 5) % 9) as f32 * 0.05).collect();
-        let mut k_mix: Vec<f32> = (0..n * hd).map(|i| 0.2 + ((i * 3) % 7) as f32 * 0.05).collect();
-        let tile0_end = if hd == 32 { 64 } else { 32 };
-        k_mix[..tile0_end * hd].fill(f32::NEG_INFINITY);
-        k_mix[(tile0_end + 1) * hd..(tile0_end + 2) * hd].fill(f32::NEG_INFINITY);
-        let (o_mw, lse_mw) = cpu_flash_ref(&q_pos, &k_mix, &v_v, 1, 1, 16, n, hd, scale, false, 0, false);
-        let (qmg, kmg) = (
-            to_dev(&Tensor::from_vec(q_pos, [1, 1, 16, hd]).unwrap(), dev, DType::F16),
-            to_dev(&Tensor::from_vec(k_mix, [1, 1, n, hd]).unwrap(), dev, DType::F16),
-        );
-        let (osm, lsm) = qmg
-            .with_view(|qv| kmg.with_view(|kv| vg.with_view(|vv| be.flash_attn(qv, kv, vv, &fp))))
-            .unwrap();
-        assert_close(
-            &Tensor::from_storage(osm, Shape::new(&[1, 1, 16, hd])).unwrap(),
-            &Tensor::from_vec(o_mw, [1, 1, 16, hd]).unwrap(),
-            1e-2,
-            1e-2,
-            &format!("mixed -Inf hd={hd} n={n} O"),
-        );
-        assert_close(
-            &Tensor::from_storage(lsm.unwrap(), Shape::new(&[1, 1, 16])).unwrap(),
-            &Tensor::from_vec(lse_mw, [1, 1, 16]).unwrap(),
-            2e-2,
-            2e-2,
-            &format!("mixed -Inf hd={hd} n={n} LSE"),
-        );
+        let k_base: Vec<f32> = (0..n * hd).map(|i| 0.2 + ((i * 3) % 7) as f32 * 0.05).collect();
+        let qmg = to_dev(&Tensor::from_vec(q_pos.clone(), [1, 1, 16, hd]).unwrap(), dev, DType::F16);
+
+        let mut k_carried = k_base.clone();
+        k_carried[..bc * hd].fill(f32::NEG_INFINITY);
+        k_carried[(2 * bc + 1) * hd..(2 * bc + 2) * hd].fill(f32::NEG_INFINITY);
+
+        let mut k_interior = k_base;
+        k_interior[bc * hd..2 * bc * hd].fill(f32::NEG_INFINITY);
+
+        for (kind, k_mix) in [("carried_neginf", k_carried), ("interior_neginf", k_interior)] {
+            let (o_mw, lse_mw) = cpu_flash_ref(&q_pos, &k_mix, &v_v, 1, 1, 16, n, hd, scale, false, 0, false);
+            let kmg = to_dev(&Tensor::from_vec(k_mix, [1, 1, n, hd]).unwrap(), dev, DType::F16);
+            let ((osm, lsm), ops) = trace_ops(ctx, || {
+                qmg.with_view(|qv| kmg.with_view(|kv| vg.with_view(|vv| be.flash_attn(qv, kv, vv, &fp))))
+                    .unwrap()
+            });
+            assert_eq!(ops.len(), 1, "{kind} hd={hd} n={n}: expected 1 dispatch");
+            assert_eq!(ops[0].name, "flash_attn_fwd_coop_lse", "{kind} hd={hd} n={n}");
+            assert_close(
+                &Tensor::from_storage(osm, Shape::new(&[1, 1, 16, hd])).unwrap(),
+                &Tensor::from_vec(o_mw, [1, 1, 16, hd]).unwrap(),
+                1e-2,
+                1e-2,
+                &format!("{kind} hd={hd} n={n} O"),
+            );
+            assert_close(
+                &Tensor::from_storage(lsm.unwrap(), Shape::new(&[1, 1, 16])).unwrap(),
+                &Tensor::from_vec(lse_mw, [1, 1, 16]).unwrap(),
+                2e-2,
+                2e-2,
+                &format!("{kind} hd={hd} n={n} LSE"),
+            );
+        }
     }
 
     // 3. Peaked softmax forward accuracy (logit gap 20 -> P[1..] = exp(-20) ≈ 2.06e-9, V[0] = 0, V[1..] = 1000):

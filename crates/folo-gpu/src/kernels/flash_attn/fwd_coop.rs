@@ -19,9 +19,7 @@
 
 use std::fmt::Write as _;
 
-use super::{
-    FlashAttnConfig, TILED_MAX_HD, WGSL_FLASH_HELPERS, check_grid_2d, scalar_x_prelude, vec4_x_prelude,
-};
+use super::{FlashAttnConfig, TILED_MAX_HD, WGSL_FLASH_HELPERS, check_grid_2d, vec4_x_prelude};
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::Result;
@@ -204,7 +202,6 @@ fn gen_fwd_coop(spec: &Spec, save_lse: bool) -> String {
     );
 
     let mut s = String::with_capacity(12288);
-    s.push_str(&scalar_x_prelude(true));
     s.push_str(vec4_x_prelude(true));
     s.push_str(WGSL_FLASH_HELPERS);
     let _ = writeln!(
