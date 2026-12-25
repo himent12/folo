@@ -912,6 +912,7 @@ Implementation: `folo_vision::loss` (`detection_loss`, `LossConfig` with these w
 | `dfl_margin` | 0 or inherited | allow negative side distances by up to 0–4 whole input pixels (§6.4) |
 | `transfer_bias_lr_cap` | none | optional upper clamp on `warmup_bias_lr` during `--weights` transfer runs |
 | `ema_bn_recalibrate_batches` | 0 | opt-in number of clean (non-mosaic) batches used to recalibrate EMA BatchNorm running stats at the close-mosaic transition and final epoch |
+| `save_every_steps` | 0 | opt-in mid-epoch snapshot & progress log cadence in global optimizer steps (`0` disables, omitted from serialized config); when `> 0`, emits a `log` progress line and atomically writes `weights/step.folo` (live + optional `ema.*` weights, `folo.kind = "weights"`, `folo.epoch`, `folo.step`) at multiples of `save_every_steps` before the last batch of an epoch (§8.3) |
 
 ### 8.2 Optimizer and parameter groups
 Three base groups, assigned by tensor name (when `backbone_lr_scale != 1.0`, each group that contains `backbone.*`
@@ -1136,6 +1137,8 @@ bit-identical across devices. If the GPU is lost mid-run (a driver reset / TDR),
 and a message naming the lost device and the `--resume` command (the run's log line keeps it whole, cutting only the
 driver's report; a status message too short for it says the command is in the log): checkpoints are written only at epoch boundaries, so
 `weights/last.folo` still holds the last finished epoch.
+
+**Mid-epoch step snapshots (`save_every_steps`, default `0`).** When `save_every_steps > 0`, after any non-final batch of an epoch (`k + 1 < nb`) that executes an optimizer step whose global counter `t = sched.step()` is a positive multiple of `save_every_steps`, the trainer atomically writes `<run_dir>/weights/step.folo` (on the leader when `run_dir` is set) and emits an info-level `log` event reporting epoch, batch `(k + 1)/nb`, optimizer step `t`, running mean `(box, cls, dfl)` loss so far in the epoch, current `lr`, and throughput (`img/s`). `weights/step.folo` is a standard unfused `.folo` weights file (`folo.kind = "weights"`, carrying live model weights, optional `ema.*` weights, `folo.classes`, `folo.config`, 1-based `folo.epoch`, and `folo.step`), so it works directly with `folo val`, `folo predict`, and `--weights weights/step.folo --set transfer_load_ema=true`, while leaving `weights/last.folo`, `--resume` epoch-boundary semantics, RNG, EMA, and optimizer state completely untouched (bit-identical to `save_every_steps = 0`).
 
 **Progress reporting (API `Run` / `Step`).** `Run.step` and `Step.step` count training **batches** completed in the
 run (`e · nb + k + 1`), and `Run.steps_per_epoch = nb`. The optimizer iteration `t` is internal (checkpoints only).

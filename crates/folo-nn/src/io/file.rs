@@ -278,7 +278,30 @@ impl FoloFile {
                         meta.dtype().as_str()
                     );
                 }
-                Namespace::Ema | Namespace::Optim | Namespace::Sched => {
+                Namespace::Ema => {
+                    ensure_err!(
+                        t.name.contains('.') && valid_segments(&t.name),
+                        Metadata,
+                        "invalid tensor name `{}`",
+                        t.name
+                    );
+                    if meta.kind() == FileKind::Weights {
+                        if meta.fused() || t.name.starts_with("ema.__") {
+                            non_model.push(t.name.as_str());
+                        } else {
+                            ensure_err!(
+                                !t.dtype.to_core().is_some_and(DType::is_float)
+                                    || t.dtype.to_core() == Some(meta.dtype().core()),
+                                Metadata,
+                                "tensor `{}` is {}, but folo.dtype is {}",
+                                t.name,
+                                t.dtype.as_str(),
+                                meta.dtype().as_str()
+                            );
+                        }
+                    }
+                }
+                Namespace::Optim | Namespace::Sched => {
                     ensure_err!(t.name.contains('.'), Metadata, "invalid tensor name `{}`", t.name);
                     if meta.kind() == FileKind::Weights {
                         non_model.push(t.name.as_str());
@@ -308,12 +331,14 @@ impl FoloFile {
         ensure_err!(
             non_model.is_empty(),
             Metadata,
-            "a weights file holds only the model namespace, but it has {}",
+            "a weights file holds only the model namespace (and optional unfused ema. weights), but it has {}",
             non_model.join(", ")
         );
         let mut file = Self { bytes, container, packed, meta, index, warnings, checkpoint: None };
         if file.meta.kind() == FileKind::Checkpoint {
             file.checkpoint = Some(checkpoint::validate(&file)?);
+        } else if file.has_ema() {
+            checkpoint::validate_ema_coverage(&file)?;
         }
         Ok(file)
     }

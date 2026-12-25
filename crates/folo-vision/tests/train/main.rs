@@ -639,3 +639,144 @@ fn ema_window_resume_and_pc_pema_bit_exact_resume() {
     let back = folo_vision::train::ResolvedOptim::from_run_config(&serde_json::json!({ "resolved": pema_cfg.resolved_train(4, 1), "train": serde_json::to_value(&pema_cfg).unwrap() })).unwrap();
     assert_eq!((back.ema_decay, back.ema_tau), (None, None));
 }
+
+#[test]
+fn mid_epoch_step_checkpointing_and_determinism() {
+    use folo_nn::io::{FileKind, LoadOptions, Purpose, Source};
+    use folo_vision::model::Detector;
+
+    // 12 train images, batch 2, nbs 4 -> nb = 6 batches/epoch, accumulate = 2 -> 3 optimizer steps/epoch
+    // (at batches 2, 4, 6). With save_every_steps = 2, only optimizer step 2 (batch 4/6) triggers.
+    let ds = shapes(12, 2, 64);
+    let base_cfg = TrainConfig {
+        batch: 2,
+        nbs: 4,
+        warmup_epochs: 0.0,
+        augment: AugmentConfig::none(),
+        ..micro_config(1)
+    };
+    let dir_on = run_dir("step-ckpt-on");
+    let dir_off = run_dir("step-ckpt-off");
+
+    let (opts_on, log_on) = train_opts(Some(&dir_on));
+    let mut tr_on =
+        Trainer::new(TrainConfig { save_every_steps: 2, ..base_cfg.clone() }, data(&ds), opts_on).unwrap();
+    assert_eq!((tr_on.batches_per_epoch(), tr_on.accumulate()), (6, 2));
+    let sum_on = tr_on.run().unwrap();
+    assert_eq!(
+        (sum_on.status, sum_on.epochs_completed, tr_on.schedule().step()),
+        (RunStatus::Completed, 1, 3)
+    );
+
+    let (opts_off, log_off) = train_opts(Some(&dir_off));
+    let mut tr_off = Trainer::new(base_cfg.clone(), data(&ds), opts_off).unwrap();
+    let sum_off = tr_off.run().unwrap();
+    assert_eq!(sum_off.status, RunStatus::Completed);
+
+    // save_every_steps = 0 writes no step.folo and emits no mid-epoch progress log.
+    assert!(!dir_off.join("weights/step.folo").exists());
+    assert!(!log_messages(&log_off).iter().any(|m| m.contains("saved weights/step.folo")));
+
+    // Exactly one mid-epoch progress log at optimizer step 2 (batch 4/6), not raw micro-batch 2/6 or last batch 6/6.
+    let step_logs: Vec<String> = log_on
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|e| match e {
+            RunEvent::Log(l) if l.level == LogLevel::Info && l.message.contains("step 2:") => {
+                Some(l.message.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(step_logs.len(), 1, "logs: {:?}", log_messages(&log_on));
+    for needle in [
+        "epoch 1 batch 4/6 step 2:",
+        "loss box ",
+        " cls ",
+        " dfl ",
+        "lr ",
+        "img/s",
+        "saved weights/step.folo",
+    ] {
+        assert!(step_logs[0].contains(needle), "missing `{needle}` in `{}`", step_logs[0]);
+    }
+
+    // weights/step.folo is a valid weights file with both live and ema.* tensors + metadata.
+    let step_path = dir_on.join("weights/step.folo");
+    assert!(step_path.is_file());
+    let sf = ModelFile::open(&step_path).unwrap();
+    assert_eq!(sf.metadata().kind, FileKind::Weights);
+    assert!(sf.checkpoint().is_none() && sf.has_ema());
+    assert!(sf.names(Namespace::Optim).is_empty() && sf.names(Namespace::Sched).is_empty());
+    assert_eq!(
+        (
+            sf.metadata().extra.get("folo.epoch").map(String::as_str),
+            sf.metadata().extra.get(folo_vision::train::STEP_KEY).map(String::as_str),
+            sf.metadata().classes.as_slice(),
+        ),
+        (Some("1"), Some("2"), ["circle".to_string(), "square".to_string()].as_slice())
+    );
+    let det_open = Detector::open(&step_path).unwrap();
+    assert_eq!(det_open.classes(), &["circle", "square"]);
+    let (_, rep_inf) = Detector::from_file(&sf, Purpose::Inference).unwrap();
+    let (det_tr, rep_tr) = Detector::from_file(&sf, Purpose::Training).unwrap();
+    assert_eq!((rep_inf.source, rep_tr.source), (Source::Ema, Source::Model));
+    det_tr.as_v1().unwrap().load(&sf, LoadOptions::strict(Purpose::Inference)).unwrap();
+
+    // Transfer learning with `--weights weights/step.folo --set transfer_load_ema=true` loads EMA weights.
+    let (xfer_opts, xfer_log) = train_opts(None);
+    let xfer = Trainer::new(
+        TrainConfig { transfer_load_ema: true, ..base_cfg.clone() },
+        data(&ds),
+        TrainOptions { weights: Some(step_path.clone()), ..xfer_opts },
+    )
+    .unwrap();
+    drop(xfer);
+    let _ = xfer_log;
+    let xfer_det = Detector::new(&sf.metadata().config).unwrap();
+    let xfer_rep = xfer_det.transfer_from_with_ema(&sf, true).unwrap();
+    assert_eq!(xfer_rep.source, Source::Ema);
+
+    // `--resume` refuses weights/step.folo while weights/last.folo stays a clean epoch-boundary checkpoint.
+    assert_eq!(
+        Trainer::resume(&step_path, data(&ds), TrainOptions::default(), ResumeOverrides::default())
+            .err()
+            .unwrap()
+            .code(),
+        "invalid_config"
+    );
+    let last_on = dir_on.join("weights/last.folo");
+    let last_off = dir_off.join("weights/last.folo");
+    assert_eq!(ModelFile::open(&last_on).unwrap().checkpoint().unwrap().sched.step, 3);
+
+    // Bit-identical final metrics and weights/optimizer/EMA tensors vs save_every_steps = 0.
+    let (ep_on, ep_off) = (&epochs_of(&log_on)[0], &epochs_of(&log_off)[0]);
+    assert_eq!((ep_on.train_loss, &ep_on.val), (ep_off.train_loss, &ep_off.val));
+    assert_eq!(ckpt_tensors(&last_on), ckpt_tensors(&last_off));
+
+    // When save_every_steps lands only on the last batch of an epoch (step 3 == spe), step.folo is skipped.
+    let dir_last = run_dir("step-ckpt-last-batch");
+    let mut tr_last = Trainer::new(
+        TrainConfig { save_every_steps: 3, ..base_cfg.clone() },
+        data(&ds),
+        train_opts(Some(&dir_last)).0,
+    )
+    .unwrap();
+    tr_last.run().unwrap();
+    assert!(!dir_last.join("weights/step.folo").exists());
+
+    // With EMA disabled, step.folo holds only model weights and still loads cleanly.
+    let dir_no_ema = run_dir("step-ckpt-no-ema");
+    let mut tr_no_ema = Trainer::new(
+        TrainConfig { ema: false, save_every_steps: 2, ..base_cfg },
+        data(&ds),
+        train_opts(Some(&dir_no_ema)).0,
+    )
+    .unwrap();
+    tr_no_ema.run().unwrap();
+    let nf = ModelFile::open(dir_no_ema.join("weights/step.folo")).unwrap();
+    assert_eq!(nf.metadata().kind, FileKind::Weights);
+    assert!(!nf.has_ema());
+    Detector::open(dir_no_ema.join("weights/step.folo")).unwrap();
+}

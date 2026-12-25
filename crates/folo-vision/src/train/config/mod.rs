@@ -270,6 +270,9 @@ pub struct TrainConfig {
     /// Number of consecutive batches to hold each sampled multi-scale resolution (`>= 1`, default `1`).
     #[serde(default = "default_one")]
     pub multi_scale_interval: usize,
+    /// Opt-in mid-epoch snapshot & progress log interval in global optimizer steps (`0` disables).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub save_every_steps: u64,
 }
 
 /// `musgd.*` (docs/MODEL.md §8.2): Muon/SGD step weights, class-branch LR factor, orthogonalisation schedule,
@@ -386,6 +389,7 @@ impl Default for TrainConfig {
             ema_bn_recalibrate_batches: 0,
             multi_scale: 0.0,
             multi_scale_interval: 1,
+            save_every_steps: 0,
         }
     }
 }
@@ -412,6 +416,9 @@ fn default_one() -> usize {
 }
 fn is_false(b: &bool) -> bool {
     !*b
+}
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
 }
 
 /// `min(available cores, 16)`.
