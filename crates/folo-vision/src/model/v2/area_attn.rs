@@ -2,30 +2,20 @@
 //!
 //! Splits an `NCHW` feature map `[B, C, H, W]` into `areas` contiguous row-major spatial strips (default `4`,
 //! giving `4 × 400` tokens on `40×40` P4 at 640 px — `O(N · N / 4)` attention cost, comparable to P5), runs
-//! multi-head scaled dot-product attention in `F32` via fused online-softmax `flash_attn`, injects local
-//! spatial position via `DWConv7×7(V)` (zero extra attention FLOPs), projects back to `C`, and wraps both
-//! attention and the `2×` SiLU MLP FFN with zero-initialized 1-D per-channel LayerScale (`gamma1`, `gamma2`)
-//! so step 0 is exact identity for smooth checkpoint transfer and AMP stability.
+//! multi-head scaled dot-product attention via fused online-softmax `flash_attn` (in `F16` Tensor Cores under
+//! AMP or `F16` inference with `F32` online softmax/LSE, `F32` otherwise), injects local spatial position via
+//! `DWConv7×7(V)` (zero extra attention FLOPs), projects back to `C`, and wraps both attention and the `2×`
+//! SiLU MLP FFN with zero-initialized 1-D per-channel LayerScale (`gamma1`, `gamma2`) in `F32` so step 0 is
+//! exact identity for smooth checkpoint transfer and AMP stability.
 
 use folo_core::{DType, Tensor};
 use folo_nn::{Activation, ConvBnAct, Error, Forward, Module, Result, TensorKind};
 
+use super::{active_attn_dtype, cast_if_no_autocast, to_dtype_if_needed, to_f32};
 use crate::model::blocks::{Init, impl_fuse};
 
 /// Default number of spatial strips for P4 Area Self-Attention (`40×40 → 4 × 400` tokens at 640 px).
 pub const DEFAULT_AREA_ATTN_AREAS: usize = 4;
-
-fn to_f32(t: Tensor) -> folo_core::Result<Tensor> {
-    if t.dtype() == DType::F32 { Ok(t) } else { t.to_dtype(DType::F32) }
-}
-
-fn cast_if_no_autocast(t: &Tensor, target: DType) -> folo_core::Result<Tensor> {
-    if t.dtype() != target && folo_core::autocast_dtype().is_none() {
-        t.to_dtype(target)
-    } else {
-        Ok(t.clone())
-    }
-}
 
 fn add_layerscale_residual(x: &Tensor, delta: &Tensor, gamma: &Tensor, out_dtype: DType) -> Result<Tensor> {
     let c = x.dims4()?.1;
@@ -148,6 +138,7 @@ impl Forward for AreaAttentionBlock {
             )));
         }
         let out_dtype = x.dtype();
+        let attn_dt = active_attn_dtype(x.device(), out_dtype);
         let a = effective_areas(h, w, self.areas);
         let l = (h * w) / a;
         let hd = self.head_dim();
@@ -156,26 +147,29 @@ impl Forward for AreaAttentionBlock {
         let qkv = self.qkv.forward(x)?;
         let v_sp = qkv.narrow(1, 2 * c, c)?;
 
-        // Run scaled dot-product attention in F32 (AMP-safe) via fused FlashAttention (zero L×L allocation).
+        // Run scaled dot-product attention in `attn_dt` (`F16` under AMP / F16 inference for
+        // Tensor-Core `coop_f16` FlashAttention with online `F32` softmax, `F32` otherwise) using a
+        // single rank-5 permute + contiguous copy per Q/K/V and a single output permute.
         let attn = folo_core::with_autocast(false, || -> folo_core::Result<Tensor> {
             let prep = |sp: Tensor| -> folo_core::Result<Tensor> {
-                to_f32(sp)?
-                    .reshape([b, c, a, l])?
-                    .transpose(1, 2)?
+                to_dtype_if_needed(sp, attn_dt)?
+                    .reshape([b, self.heads, hd, a, l])?
+                    .permute([0, 3, 1, 4, 2])?
                     .contiguous()?
-                    .reshape([b * a, self.heads, hd, l])?
-                    .transpose(2, 3)?
-                    .contiguous()
+                    .reshape([b * a, self.heads, l, hd])
             };
             let q = prep(qkv.narrow(1, 0, c)?)?;
             let k = prep(qkv.narrow(1, c, c)?)?;
             let v = prep(v_sp.clone())?;
             let o = Tensor::flash_attn_with(&q, &k, &v, scale, false, 0, true)?;
-            o.reshape([b, a, l, c])?.transpose(2, 3)?.transpose(1, 2)?.contiguous()?.reshape([b, c, h, w])
+            o.reshape([b, a, l, c])?.permute([0, 3, 1, 2])?.contiguous()?.reshape([b, c, h, w])
         })?;
 
-        let pe = to_f32(self.pe.forward(&cast_if_no_autocast(&v_sp, self.pe.conv.weight.dtype())?)?)?;
-        let combined = attn.add(&pe)?;
+        let pe = to_dtype_if_needed(
+            self.pe.forward(&cast_if_no_autocast(&v_sp, self.pe.conv.weight.dtype())?)?,
+            attn_dt,
+        )?;
+        let combined = folo_core::with_autocast(false, || attn.add(&pe))?;
         let proj = self.proj.forward(&cast_if_no_autocast(&combined, self.proj.conv.weight.dtype())?)?;
         let mid = add_layerscale_residual(x, &proj, &self.gamma1, out_dtype)?;
 

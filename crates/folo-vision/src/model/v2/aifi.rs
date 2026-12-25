@@ -2,30 +2,20 @@
 //!
 //! Operates on P5 (`20×20 = 400` tokens at 640 px) after `HyperContext` with:
 //! - deterministic analytical 2-D sinusoidal positional encoding (zero extra parameters, computed on the fly
-//!   for any `(H, W)` and cached per `(Device, H, W)`, added to `Q` and `K`),
-//! - Pre-Norm `LayerNorm` + multi-head scaled dot-product self-attention in `F32` (via fused `flash_attn`),
-//! - Pre-Norm `LayerNorm` + `2×` SiLU MLP FFN (`Linear(c → 2·c) → SiLU → Linear(2·c → c)`),
-//! - zero-initialized 1-D LayerScale residuals (`gamma1`, `gamma2`, excluded from WD/Muon via `StandardGroups`)
-//!   so step 0 is exact identity for smooth checkpoint transfer and AMP stability.
+//!   for any `(H, W)` and cached per `(Device, DType, H, W)`, added to `Q` and `K`),
+//! - Pre-Norm `LayerNorm` in `F32` + multi-head scaled dot-product self-attention via fused `flash_attn`
+//!   (`F16` Tensor Cores under AMP or `F16` inference with `F32` online softmax/LSE, `F32` otherwise),
+//! - Pre-Norm `LayerNorm` in `F32` + `2×` SiLU MLP FFN (`Linear(c → 2·c) → SiLU → Linear(2·c → c)`),
+//! - zero-initialized 1-D LayerScale residuals in `F32` (`gamma1`, `gamma2`, excluded from WD/Muon via
+//!   `StandardGroups`) so step 0 is exact identity for smooth checkpoint transfer and AMP stability.
 
 use std::sync::RwLock;
 
 use folo_core::{DType, Device, Tensor};
 use folo_nn::{Error, Forward, LayerNorm, Linear, Module, Result, TensorKind};
 
+use super::{active_attn_dtype, cast_if_no_autocast, to_dtype_if_needed, to_f32};
 use crate::model::blocks::{Fuse, Init};
-
-fn to_f32(t: Tensor) -> folo_core::Result<Tensor> {
-    if t.dtype() == DType::F32 { Ok(t) } else { t.to_dtype(DType::F32) }
-}
-
-fn cast_if_no_autocast(t: &Tensor, target: DType) -> folo_core::Result<Tensor> {
-    if t.dtype() != target && folo_core::autocast_dtype().is_none() {
-        t.to_dtype(target)
-    } else {
-        Ok(t.clone())
-    }
-}
 
 fn layer_norm_f32(norm: &LayerNorm, x: &Tensor) -> Result<Tensor> {
     let w = norm.weight.as_ref().map(|t| to_f32(t.clone())).transpose()?;
@@ -74,7 +64,7 @@ pub fn build_2d_sincos_pe_vec(h: usize, w: usize, c: usize) -> Vec<f32> {
     out
 }
 
-type PeCacheEntry = ((Device, usize, usize), Tensor);
+type PeCacheEntry = ((Device, DType, usize, usize), Tensor);
 
 /// Bounded LRU cache capacity for [`AifiBlock`] 2-D sinusoidal PE tensors: large enough for multi-shape
 /// inference (`--rect`, TTA, 4-view pyramids) without invalidating GPU `ForwardPlans`, while preventing
@@ -105,7 +95,7 @@ pub struct AifiBlock {
     pub channels: usize,
     /// Number of attention heads (`channels % heads == 0`).
     pub heads: usize,
-    /// Bounded LRU cache of analytical 2-D sinusoidal PE `[1, H·W, C]` in `F32` keyed by `(Device, H, W)`.
+    /// Bounded LRU cache of analytical 2-D sinusoidal PE `[1, H·W, C]` keyed by `(Device, DType, H, W)`.
     pe_cache: RwLock<Vec<PeCacheEntry>>,
 }
 
@@ -137,9 +127,9 @@ impl AifiBlock {
         self.channels / self.heads
     }
 
-    /// Return the cached analytical 2-D sinusoidal PE `[1, H·W, C]` in `F32` on `dev`.
-    pub(crate) fn cached_pe(&self, dev: Device, h: usize, w: usize) -> Result<Tensor> {
-        let key = (dev, h, w);
+    /// Return the cached analytical 2-D sinusoidal PE `[1, H·W, C]` in `dt` on `dev`.
+    pub(crate) fn cached_pe(&self, dev: Device, dt: DType, h: usize, w: usize) -> Result<Tensor> {
+        let key = (dev, dt, h, w);
         {
             let cache = self.pe_cache.read().expect("pe_cache poisoned");
             if let Some(pos) = cache.iter().rposition(|(k, _)| *k == key) {
@@ -161,7 +151,8 @@ impl AifiBlock {
         let pe = {
             let _g = folo_core::no_grad();
             let data = build_2d_sincos_pe_vec(h, w, self.channels);
-            Tensor::from_vec(data, [1, h * w, self.channels])?.to_device(dev)?
+            let t = to_dtype_if_needed(Tensor::from_vec(data, [1, h * w, self.channels])?, dt)?;
+            t.to_device(dev)?
         };
         let mut cache = self.pe_cache.write().expect("pe_cache poisoned");
         if let Some(pos) = cache.iter().rposition(|(k, _)| *k == key) {
@@ -208,18 +199,23 @@ impl Forward for AifiBlock {
             return Err(Error::Invalid(format!("AifiBlock: expected {} channels, got {c}", self.channels)));
         }
         let (n, out_dtype) = (h * w, x.dtype());
+        let attn_dt = active_attn_dtype(x.device(), out_dtype);
         let hd = self.head_dim();
         let scale = (hd as f64).powf(-0.5) as f32;
 
-        // Flatten [B, C, H, W] → tokens [B, N, C] in F32.
+        // Flatten [B, C, H, W] → tokens [B, N, C] in F32 (Pre-Norm and LayerScale residuals stay F32).
         let t0 = to_f32(x.reshape([b, c, n])?.transpose(1, 2)?.contiguous()?)?;
 
-        // Pre-Norm 1 + QKV projection.
+        // Pre-Norm 1 + QKV projection in `attn_dt`.
         let h1 = layer_norm_f32(&self.norm1, &t0)?;
-        let qkv = to_f32(self.qkv.forward(&cast_if_no_autocast(&h1, self.qkv.weight.dtype())?)?)?;
+        let qkv = to_dtype_if_needed(
+            self.qkv.forward(&cast_if_no_autocast(&h1, self.qkv.weight.dtype())?)?,
+            attn_dt,
+        )?;
 
-        // Add deterministic 2-D sinusoidal PE to Q and K (not V) and run F32 FlashAttention.
-        let pe = self.cached_pe(x.device(), h, w)?;
+        // Add deterministic 2-D sinusoidal PE to Q and K (not V) and run FlashAttention in `attn_dt`
+        // (`F16` under AMP / F16 inference for Tensor-Core `coop_f16` with online `F32` softmax).
+        let pe = self.cached_pe(x.device(), attn_dt, h, w)?;
         let attn = folo_core::with_autocast(false, || -> folo_core::Result<Tensor> {
             let q = qkv
                 .narrow(2, 0, c)?
@@ -244,17 +240,20 @@ impl Forward for AifiBlock {
             t0.add(&o.mul(&g1)?)
         })?;
 
-        // Pre-Norm 2 + 2× SiLU MLP + LayerScale residual.
+        // Pre-Norm 2 + 2× SiLU MLP (in native `attn_dt`) + F32 LayerScale residual.
         let h2 = layer_norm_f32(&self.norm2, &t1)?;
-        let f1 = to_f32(self.ffn1.forward(&cast_if_no_autocast(&h2, self.ffn1.weight.dtype())?)?)?.silu()?;
+        let f1 = to_dtype_if_needed(
+            self.ffn1.forward(&cast_if_no_autocast(&h2, self.ffn1.weight.dtype())?)?,
+            attn_dt,
+        )?
+        .silu()?;
         let f2 = to_f32(self.ffn2.forward(&cast_if_no_autocast(&f1, self.ffn2.weight.dtype())?)?)?;
         let t2 = folo_core::with_autocast(false, || -> folo_core::Result<Tensor> {
             let g2 = to_f32(self.gamma2.clone())?.reshape([1, 1, c])?;
             t1.add(&f2.mul(&g2)?)
         })?;
 
-        let y = t2.transpose(1, 2)?.contiguous()?.reshape([b, c, h, w])?;
-        Ok(if y.dtype() == out_dtype { y } else { y.to_dtype(out_dtype)? })
+        Ok(to_dtype_if_needed(t2, out_dtype)?.transpose(1, 2)?.contiguous()?.reshape([b, c, h, w])?)
     }
 }
 
@@ -327,23 +326,39 @@ mod tests {
         let y_amp = folo_core::with_autocast(true, || blk.forward(&x_g)).unwrap();
         assert!(y_amp.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap().iter().all(|v| v.is_finite()));
 
+        // On non-F16 backends (CPU), F16 input with F32 weights falls back to F32 internally without DTypeMismatch.
+        let x_f16 = x_g.to_dtype(DType::F16).unwrap();
+        for autocast in [false, true] {
+            let y_f16 = folo_core::with_autocast(autocast, || blk.forward(&x_f16)).unwrap();
+            assert_eq!(y_f16.dtype(), DType::F16);
+            assert!(
+                y_f16.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap().iter().all(|v| v.is_finite()),
+                "CPU F16 input fallback non-finite (autocast={autocast})"
+            );
+        }
+
         // Channels must be a positive multiple of 4 (matching exact 4-part 2-D sincos PE).
         assert!(AifiBlock::new(6, 2, &mut Init::new(&mut rng)).is_err());
         assert!(AifiBlock::new(0, 1, &mut Init::new(&mut rng)).is_err());
 
-        // Bounded LRU pe_cache preserves stable TensorIds across alternating (H, W) shapes without eviction.
+        // Bounded LRU pe_cache preserves stable TensorIds across alternating (DType, H, W) keys without eviction.
         let blk2 = AifiBlock::new(8, 2, &mut Init::new(&mut rng)).unwrap();
-        let a1 = blk2.cached_pe(Device::Cpu, 2, 3).unwrap();
-        let b1 = blk2.cached_pe(Device::Cpu, 3, 2).unwrap();
-        let a2 = blk2.cached_pe(Device::Cpu, 2, 3).unwrap();
-        let b2 = blk2.cached_pe(Device::Cpu, 3, 2).unwrap();
+        let a1 = blk2.cached_pe(Device::Cpu, DType::F32, 2, 3).unwrap();
+        let b1 = blk2.cached_pe(Device::Cpu, DType::F32, 3, 2).unwrap();
+        let h1 = blk2.cached_pe(Device::Cpu, DType::F16, 2, 3).unwrap();
+        let a2 = blk2.cached_pe(Device::Cpu, DType::F32, 2, 3).unwrap();
+        let b2 = blk2.cached_pe(Device::Cpu, DType::F32, 3, 2).unwrap();
+        let h2 = blk2.cached_pe(Device::Cpu, DType::F16, 2, 3).unwrap();
         assert_eq!(a1.id(), a2.id());
         assert_eq!(b1.id(), b2.id());
+        assert_eq!(h1.id(), h2.id());
         assert_ne!(a1.id(), b1.id());
-        assert!(!a1.requires_grad() && !b1.requires_grad());
+        assert_ne!(a1.id(), h1.id());
+        assert_eq!(h1.dtype(), DType::F16);
+        assert!(!a1.requires_grad() && !b1.requires_grad() && !h1.requires_grad());
         // Fill beyond capacity and verify LRU stays bounded at PE_CACHE_CAPACITY while keeping MRU entries.
         for s in 1..=PE_CACHE_CAPACITY + 4 {
-            let _ = blk2.cached_pe(Device::Cpu, s, s + 1).unwrap();
+            let _ = blk2.cached_pe(Device::Cpu, DType::F32, s, s + 1).unwrap();
         }
         assert_eq!(blk2.pe_cache.read().unwrap().len(), PE_CACHE_CAPACITY);
     }

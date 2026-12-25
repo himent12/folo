@@ -2110,18 +2110,20 @@ adapters in `DistillAdapters`, §8.9). Every
   `model/v2/area_attn.rs`):** YOLO12-style P4 Area Self-Attention (`A2`) applied right after `backbone.stage4`
   (`40×40` at 640 px, `areas = 4` → 4 horizontal strips of 400 tokens, falling back to the largest divisor of `H·W`
   `≤ areas` for arbitrary spatial sizes; `heads` targets `head_dim = 32` with `head_dim % 16 == 0`). Computes
-  `qkv: Conv(c → 3·c, 1×1, none)` → multi-head `F32` FlashAttention (`O(N)` memory) → residual
+  `qkv: Conv(c → 3·c, 1×1, none)` → single-permute multi-head FlashAttention (`O(N)` memory; runs in `F16` Tensor
+  Cores under AMP or `F16` inference with online `F32` softmax/LSE, `F32` otherwise) → residual
   `pe: DWConv7×7(c, none)` on spatial `V` → `proj: Conv(c → c, 1×1, none)` → zero-initialized 1-D LayerScale `gamma1`
-  (`x + gamma1 · attn`), followed by `ffn: Conv(c → 2·c, 1×1, SiLU) → Conv(2·c → c, 1×1, none)` with zero-initialized
-  1-D LayerScale `gamma2`. Both `gamma1` and `gamma2` are excluded from weight decay and Muon (`StandardGroups::bn`),
-  making step 0 exact identity.
+  in `F32` (`x + gamma1 · attn`), followed by `ffn: Conv(c → 2·c, 1×1, SiLU) → Conv(2·c → c, 1×1, none)` with
+  zero-initialized 1-D LayerScale `gamma2` in `F32`. Both `gamma1` and `gamma2` are excluded from weight decay and
+  Muon (`StandardGroups::bn`), making step 0 exact identity.
 - **Opt-in `AifiBlock(c, heads)` (`backbone.aifi0..aifi{k-1}.*`, when `aifi_layers ∈ 1..=4`, `model/v2/aifi.rs`):**
   RT-DETR / D-FINE style 2-D sinusoidal-PE Transformer Encoder stack applied to P5 (`20×20 = 400` tokens) right after
   `backbone.hyper`. Uses deterministic analytical 2-D sinusoidal positional encoding (temperature `10000`, zero extra
-  parameters, cached per `(Device, H, W)` and emitted dynamically in ONNX opset 17, added to `Q` and `K`), Pre-Norm
-  `LayerNorm` in `F32`, multi-head `F32` FlashAttention (`heads` targeting `head_dim = 64` with `head_dim % 16 == 0`),
+  parameters, cached per `(Device, DType, H, W)` and emitted dynamically in ONNX opset 17, added to `Q` and `K`),
+  Pre-Norm `LayerNorm` in `F32`, multi-head FlashAttention (`heads` targeting `head_dim = 64` with `head_dim % 16 == 0`;
+  runs in `F16` Tensor Cores under AMP or `F16` inference with online `F32` softmax/LSE, `F32` otherwise),
   `2×` SiLU MLP FFN (`Linear(c → 2·c) → SiLU → Linear(2·c → c)`), and zero-initialized 1-D LayerScale `gamma1`/`gamma2`
-  (step-0 exact identity, excluded from weight decay and Muon).
+  in `F32` (step-0 exact identity, excluded from weight decay and Muon).
 - **`FullPadGate(c_g → c_tgt)`:** residual FiLM gate `feat * (1 + tanh(proj(g_scene)))` with `proj: Linear(c_g → c_tgt)`
   zero-initialised (weight and bias `0.0`), making step 0 exact identity. Computes the `tanh` gate and multiplication in
   `F32` before casting back to `feat.dtype()` so small gate updates are not rounded away under `F16` AMP or half-precision

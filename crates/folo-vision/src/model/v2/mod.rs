@@ -52,6 +52,32 @@ pub use mhc::{BirkhoffNeckMix, SINKHORN_STEPS, sinkhorn_knopp_3x3};
 pub use output::HeadOutputV2;
 pub use stage2::Stage2V2;
 
+pub(super) fn to_dtype_if_needed(t: Tensor, dt: DType) -> folo_core::Result<Tensor> {
+    if t.dtype() == dt { Ok(t) } else { t.to_dtype(dt) }
+}
+
+pub(super) fn to_f32(t: Tensor) -> folo_core::Result<Tensor> {
+    to_dtype_if_needed(t, DType::F32)
+}
+
+pub(super) fn cast_if_no_autocast(t: &Tensor, target: DType) -> folo_core::Result<Tensor> {
+    if t.dtype() != target && folo_core::autocast_dtype().is_none() {
+        t.to_dtype(target)
+    } else {
+        Ok(t.clone())
+    }
+}
+
+/// Active compute dtype for `AreaAttentionBlock` and `AifiBlock`: uses autocast or `out_dtype` on
+/// `F16`-capable backends, and falls back to `F32` on backends where `computes_f16(dev)` is false.
+pub(super) fn active_attn_dtype(dev: Device, out_dtype: DType) -> DType {
+    if folo_core::backend::computes_f16(dev) {
+        folo_core::autocast_dtype().unwrap_or(out_dtype)
+    } else {
+        DType::F32
+    }
+}
+
 /// FOLO v2 backbone: `StemV2`, `stage2` (P2 tap), `FoloBlock` stages 3–5 (P3–P4 taps), `SPPF`, and
 /// `HyperContext` (`HyperACE-Lite` at P5).
 pub struct BackboneV2 {
@@ -569,8 +595,9 @@ impl FoloV2Model {
             return Ok(Vec::new());
         }
         let mut extra = Vec::new();
+        let pe_dt = active_attn_dtype(dev, dt);
         for blk in self.backbone.aifi.items() {
-            extra.push(blk.cached_pe(dev, h / 32, w / 32)?);
+            extra.push(blk.cached_pe(dev, pe_dt, h / 32, w / 32)?);
         }
         if let Some(mhc) = &self.neck.mhc_mix {
             extra.push(mhc.cached_mixing_matrix()?);

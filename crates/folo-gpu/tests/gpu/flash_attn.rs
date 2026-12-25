@@ -103,10 +103,17 @@ fn flash_attn_gpu_parity_f32_f16_tc_nontc_and_grad_check() {
                 og.mul(&gog).unwrap().to_dtype(DType::F32).unwrap().sum_all().unwrap().backward().unwrap()
             });
             if is_tc {
-                assert!(
-                    bops.iter().any(|o| o.name == "flash_attn_bwd_dq_coop")
-                        && bops.iter().any(|o| o.name == "flash_attn_bwd_dkv_coop")
-                );
+                if nq.max(nkv) > 512 {
+                    assert!(
+                        bops.iter().any(|o| o.name == "flash_attn_bwd_dq_coop")
+                            && bops.iter().any(|o| o.name == "flash_attn_bwd_dkv_coop")
+                    );
+                } else {
+                    assert!(
+                        bops.iter().any(|o| o.name == "flash_attn_bwd_dq_scalar")
+                            && bops.iter().any(|o| o.name == "flash_attn_bwd_dkv_scalar")
+                    );
+                }
             }
             assert_close(gg.get(&qg).unwrap(), gr.get(&q_c).unwrap(), bt, bt, &format!("{tag} dQ"));
             assert_close(gg.get(&kg).unwrap(), gr.get(&k_c).unwrap(), bt, bt, &format!("{tag} dK"));
@@ -114,46 +121,54 @@ fn flash_attn_gpu_parity_f32_f16_tc_nontc_and_grad_check() {
         }
     }
 
-    // 4. GradScaler(65536.0) AMP overflow safety on F16 TC backward.
+    // 4. GradScaler(65536.0) AMP overflow safety on both F16 bwd_scalar (N <= 512) and F16 bwd_coop (N > 512).
     if tc.has_tc() {
-        let (b, h, n, hd) = (2usize, 4usize, 64usize, 48usize);
-        let scale = (hd as f32).powf(-0.5);
-        let (q_c, k_c, v_c) = (
-            Tensor::randn([b, h, n, hd], 0.0, 0.8, &mut rng).requires_grad_(),
-            Tensor::randn([b, h, n, hd], 0.0, 0.8, &mut rng).requires_grad_(),
-            Tensor::randn([b, h, n, hd], 0.0, 0.8, &mut rng).requires_grad_(),
-        );
-        let go_c = Tensor::randn([b, h, n, hd], 0.0, 0.05, &mut rng);
-        let gr = unfused_attn_ref(&q_c, &k_c, &v_c, scale, false, 0, false)
-            .mul(&go_c)
-            .unwrap()
-            .sum_all()
-            .unwrap()
-            .backward()
-            .unwrap();
-
-        let (q16, k16, v16) = (
-            leaf(&q_c, tc.dev_tc, DType::F16),
-            leaf(&k_c, tc.dev_tc, DType::F16),
-            leaf(&v_c, tc.dev_tc, DType::F16),
-        );
-        let loss_scale = 65536.0f32;
-        let gs = Tensor::flash_attn(&q16, &k16, &v16, scale, false)
-            .unwrap()
-            .backward_with(&to_dev(&go_c.mul_scalar(loss_scale).unwrap(), tc.dev_tc, DType::F16))
-            .unwrap();
-        for (name, got, want) in [
-            ("dQ", gs.get(&q16).unwrap(), gr.get(&q_c).unwrap()),
-            ("dK", gs.get(&k16).unwrap(), gr.get(&k_c).unwrap()),
-            ("dV", gs.get(&v16).unwrap(), gr.get(&v_c).unwrap()),
-        ] {
-            assert_close(
-                &got.to_dtype(DType::F32).unwrap().mul_scalar(1.0 / loss_scale).unwrap(),
-                want,
-                3e-2,
-                3e-2,
-                &format!("GradScaler F16 TC {name}"),
+        for &(b, h, n, hd) in &[(2usize, 4usize, 64usize, 48usize), (1, 1, 520, 48)] {
+            let scale = (hd as f32).powf(-0.5);
+            let (q_c, k_c, v_c) = (
+                Tensor::randn([b, h, n, hd], 0.0, 0.8, &mut rng).requires_grad_(),
+                Tensor::randn([b, h, n, hd], 0.0, 0.8, &mut rng).requires_grad_(),
+                Tensor::randn([b, h, n, hd], 0.0, 0.8, &mut rng).requires_grad_(),
             );
+            let go_c = Tensor::randn([b, h, n, hd], 0.0, 0.05, &mut rng);
+            let gr = unfused_attn_ref(&q_c, &k_c, &v_c, scale, false, 0, false)
+                .mul(&go_c)
+                .unwrap()
+                .sum_all()
+                .unwrap()
+                .backward()
+                .unwrap();
+
+            let (q16, k16, v16) = (
+                leaf(&q_c, tc.dev_tc, DType::F16),
+                leaf(&k_c, tc.dev_tc, DType::F16),
+                leaf(&v_c, tc.dev_tc, DType::F16),
+            );
+            let loss_scale = 65536.0f32;
+            let o16 = Tensor::flash_attn(&q16, &k16, &v16, scale, false).unwrap();
+            let (gs, bops) = trace_ops(&tc.ctx_tc, || {
+                o16.backward_with(&to_dev(&go_c.mul_scalar(loss_scale).unwrap(), tc.dev_tc, DType::F16))
+                    .unwrap()
+            });
+            if n > 512 {
+                assert!(
+                    bops.iter().any(|o| o.name == "flash_attn_bwd_dq_coop")
+                        && bops.iter().any(|o| o.name == "flash_attn_bwd_dkv_coop")
+                );
+            }
+            for (name, got, want) in [
+                ("dQ", gs.get(&q16).unwrap(), gr.get(&q_c).unwrap()),
+                ("dK", gs.get(&k16).unwrap(), gr.get(&k_c).unwrap()),
+                ("dV", gs.get(&v16).unwrap(), gr.get(&v_c).unwrap()),
+            ] {
+                assert_close(
+                    &got.to_dtype(DType::F32).unwrap().mul_scalar(1.0 / loss_scale).unwrap(),
+                    want,
+                    3e-2,
+                    3e-2,
+                    &format!("GradScaler F16 TC n={n} {name}"),
+                );
+            }
         }
     }
 

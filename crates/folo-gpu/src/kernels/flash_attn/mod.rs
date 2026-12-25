@@ -3,7 +3,8 @@
 //! - [`fwd_coop`] / [`bwd_coop`]: Tensor-Core (`coop_mat16x16<f16> -> f32`) fast path when
 //!   `ctx.tensor_cores() && dtype == F16 && hd ∈ {16, 32, ..., 128}` (`hd % 16 == 0`), with zero
 //!   shared-memory transposes and per-row dynamic `dS`/`P` scaling so `GradScaler(65536.0)`
-//!   never overflows or underflows `F16`.
+//!   never overflows or underflows `F16` (`bwd_coop` is selected for `max(N_q, N_kv) > 512`, while
+//!   `N <= 512` uses the faster subgroup-tiled `bwd_scalar` `F16` path with pure `F32` accumulators).
 //! - [`fwd_scalar`] / [`bwd_scalar`]: Workgroup-tiled `F32`/`F16` path (32-wide subgroup shuffle fast path
 //!   plus portable shared-memory fallback with zero subgroup/cooperative instructions, `<= 16 KiB` shared
 //!   memory on `hd <= 64`, running on DX12/Metal/WebGPU/`wasm32`), plus a general streaming fallback for
