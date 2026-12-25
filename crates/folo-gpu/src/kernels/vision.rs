@@ -7,12 +7,14 @@ mod project;
 mod readout;
 pub mod rope_norm;
 mod weights;
+pub mod ws_repconv;
 
 pub use adagn::{AdagnAct, AdagnActConfig, AdagnFilmBuf, group_norm_film_act};
 pub use fdr_mhc::{SitesBaseMode, channel_scale_f32_gate, conv1x1_sites_add, fdr_summary};
 pub(crate) use project::Projection;
 pub use readout::motion_gains;
 pub use rope_norm::{QkRmsNormRope2dConfig, qk_rmsnorm_rope2d};
+pub use ws_repconv::{ws_repconv_fold_bwd, ws_repconv_fold_fwd};
 
 use super::detect::{MAX_REG_MAX, common_prelude};
 use super::{WGSL_MAIN_1D, check_buf, check_storage_slots, emit_binds, prod};
@@ -696,6 +698,8 @@ pub(crate) static DEFS: &[&KernelDef] = &[
     &fdr_mhc::CHANNEL_SCALE_F32_GATE,
     &fdr_mhc::FDR_SUMMARY,
     &fdr_mhc::CONV1X1_SITES_ADD,
+    &ws_repconv::WS_REPCONV_FOLD_FWD,
+    &ws_repconv::WS_REPCONV_FOLD_BWD,
 ];
 
 #[cfg(test)]

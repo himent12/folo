@@ -201,6 +201,12 @@ impl WsQARepConv3x3 {
             .branches
             .as_ref()
             .ok_or_else(|| Error::Invalid("WsQARepConv3x3: missing branches and fused conv".into()))?;
+        if b.w3x3.device().is_gpu()
+            && let Some(w) =
+                folo_gpu::try_ws_repconv_fold(&b.w3x3, &b.w1x3, &b.w3x1, &b.w1x1, b.gamma_id.as_ref())?
+        {
+            return Ok(w);
+        }
         let mut w = b.w3x3.clone();
         w = w.add(&b.w1x3.pad(&[(1, 1), (0, 0)], 0.0)?)?;
         w = w.add(&b.w3x1.pad(&[(0, 0), (1, 1)], 0.0)?)?;
