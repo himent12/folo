@@ -25,10 +25,32 @@ pub fn open_dataset_splits(
     format: folo_data::Format,
     splits: &[folo_data::Split],
 ) -> Result<(folo_data::LoadedDataset, String), CliError> {
-    let path = Path::new(arg);
+    open_dataset_splits_inner(Path::new(arg), arg, format, splits)
+}
+
+/// [`open_dataset_splits`] accepting a filesystem [`Path`] directly.
+pub fn open_dataset_splits_path(
+    path: &Path,
+    format: folo_data::Format,
+    splits: &[folo_data::Split],
+) -> Result<(folo_data::LoadedDataset, String), CliError> {
+    let display = folo_api::json::path(path);
+    open_dataset_splits_inner(path, &display, format, splits)
+}
+
+fn open_dataset_splits_inner(
+    path: &Path,
+    display: &str,
+    format: folo_data::Format,
+    splits: &[folo_data::Split],
+) -> Result<(folo_data::LoadedDataset, String), CliError> {
     if !path.exists() {
-        return Err(CliError::new(ExitCode::NotFound, "dataset_not_found", format!("{arg} does not exist"))
-            .hint("pass a YOLO, COCO or Pascal VOC dataset folder, data.yaml, COCO .json or VOC .xml"));
+        return Err(CliError::new(
+            ExitCode::NotFound,
+            "dataset_not_found",
+            format!("{display} does not exist"),
+        )
+        .hint("pass a YOLO, COCO or Pascal VOC dataset folder, data.yaml, COCO .json or VOC .xml"));
     }
     let opts = folo_data::OpenOptions { format, ..folo_data::OpenOptions::default() };
     let ds = folo_data::open_splits(path, &opts, splits).map_err(|e| match e {

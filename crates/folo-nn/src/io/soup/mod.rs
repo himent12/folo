@@ -3,7 +3,7 @@
 //! Averages compatible `.folo` models in weight space using exact `f64` accumulation and writes a clean
 //! `weights` `.folo` file atomically.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use folo_core::{DType, Tensor, f16};
@@ -20,7 +20,7 @@ use crate::{Error, Result};
 #[cfg(test)]
 mod tests;
 
-/// Options for [`soup_files`].
+/// Options for [`soup_files`] and [`soup_to_bytes`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SoupOptions {
     /// Prefer each input's `ema.*` namespace when present (default: `true`).
@@ -43,7 +43,7 @@ impl Default for SoupOptions {
     }
 }
 
-/// Summary of a model soup written by [`soup_files`].
+/// Summary of a model soup produced by [`soup_files`] or [`soup_to_bytes`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct SoupSummary {
     /// Output `.folo` path written.
@@ -285,28 +285,19 @@ fn combine_int_tensor(
     }
 }
 
-/// Compute a weighted linear average ("model soup") of two or more compatible `.folo` files and write the
-/// resulting `weights` file atomically to `output`.
-///
-/// # Validation
-/// - Requires at least 2 inputs; every weight must be finite and strictly positive (weights are normalized to
-///   sum to `1.0`).
-/// - Rejects LUT-packed (`folo.packing`) and int8-quantized (`folo.quant`) files as well as quantized tensor
-///   dtypes (`I8`, `F8_E5M2`, `F8_E4M3`).
-/// - Requires matching task, architecture, `folo.config`, `folo.classes` (for detection), fusion status, and
-///   identical logical tensor keys, shapes, and dtype categories across all inputs.
-/// - Rejects non-finite (`NaN`/`Inf`) floating-point input elements, `F64 -> F32` overflow, and non-finite
-///   post-fusion outputs (such as corrupted negative `running_var`).
-///
-/// # Precision & buffers
-/// - Floating-point tensors (`F32`, `F16`, `BF16`, `F64`) are accumulated in `f64` and written as `F32`.
-/// - Non-floating integer tensors (`I64`, `U32`, `U8`, e.g. `num_batches_tracked` or index buffers) take the
-///   element-wise maximum across inputs (preserving identical buffers verbatim).
-/// - `folo.coco_fit` is preserved on detection outputs only when every input carries `folo.coco_fit = "true"`
-///   (order-independent).
-/// - All input handles are dropped before `output` (and any missing parent directories) are created and
-///   written atomically, so replacing an input path in place is safe on Windows as well as Unix.
-pub fn soup_files(inputs: &[(PathBuf, f32)], output: &Path, opts: &SoupOptions) -> Result<SoupSummary> {
+struct PreparedSoup {
+    meta_map: BTreeMap<String, String>,
+    tensors: Vec<(String, Tensor)>,
+    arch: String,
+    task: TaskKind,
+    weights: Vec<f64>,
+    sources: Vec<Source>,
+    float_tensors: usize,
+    non_float_tensors: usize,
+    fused: bool,
+}
+
+fn prepare_soup(inputs: &[(PathBuf, f32)], opts: &SoupOptions) -> Result<PreparedSoup> {
     ensure_err!(
         inputs.len() >= 2,
         Invalid,
@@ -484,7 +475,7 @@ pub fn soup_files(inputs: &[(PathBuf, f32)], output: &Path, opts: &SoupOptions) 
     let was_fused = out_meta.fused();
     let final_fused = was_fused || opts.fuse_bn;
 
-    // Release all mapped input files before writing `output` (safe if `output` overwrites an input on Windows).
+    // Release all mapped input files before returning (safe if the caller overwrites an input on Windows).
     drop(files);
 
     let (meta_map, final_tensors) = export_contents_any(&out_meta, averaged, FloatDType::F32, opts.fuse_bn)?;
@@ -500,24 +491,91 @@ pub fn soup_files(inputs: &[(PathBuf, f32)], output: &Path, opts: &SoupOptions) 
             }
         }
     }
-    let tensors_written = final_tensors.len();
 
-    if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
-    }
-    safetensors::write_file(output, Some(&meta_map), &final_tensors)?;
-    let bytes = std::fs::metadata(output).map_err(|e| Error::io(output, e))?.len();
-
-    Ok(SoupSummary {
-        output: output.to_path_buf(),
+    Ok(PreparedSoup {
+        meta_map,
+        tensors: final_tensors,
         arch,
         task,
         weights: weights_norm,
         sources,
-        tensors_written,
         float_tensors,
         non_float_tensors,
         fused: final_fused,
+    })
+}
+
+/// Compute a weighted linear average ("model soup") of two or more compatible `.folo` files and write the
+/// resulting `weights` file atomically to `output`.
+///
+/// # Validation
+/// - Requires at least 2 inputs; every weight must be finite and strictly positive (weights are normalized to
+///   sum to `1.0`).
+/// - Rejects LUT-packed (`folo.packing`) and int8-quantized (`folo.quant`) files as well as quantized tensor
+///   dtypes (`I8`, `F8_E5M2`, `F8_E4M3`).
+/// - Requires matching task, architecture, `folo.config`, `folo.classes` (for detection), fusion status, and
+///   identical logical tensor keys, shapes, and dtype categories across all inputs.
+/// - Rejects non-finite (`NaN`/`Inf`) floating-point input elements, `F64 -> F32` overflow, and non-finite
+///   post-fusion outputs (such as corrupted negative `running_var`).
+///
+/// # Precision & buffers
+/// - Floating-point tensors (`F32`, `F16`, `BF16`, `F64`) are accumulated in `f64` and written as `F32`.
+/// - Non-floating integer tensors (`I64`, `U32`, `U8`, e.g. `num_batches_tracked` or index buffers) take the
+///   element-wise maximum across inputs (preserving identical buffers verbatim).
+/// - `folo.coco_fit` is preserved on detection outputs only when every input carries `folo.coco_fit = "true"`
+///   (order-independent).
+/// - All input handles are dropped before `output` (and any missing parent directories) are created and
+///   written atomically, so replacing an input path in place is safe on Windows as well as Unix.
+pub fn soup_files(inputs: &[(PathBuf, f32)], output: &Path, opts: &SoupOptions) -> Result<SoupSummary> {
+    let prepared = prepare_soup(inputs, opts)?;
+    let tensors_written = prepared.tensors.len();
+
+    if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
+    }
+    safetensors::write_file(output, Some(&prepared.meta_map), &prepared.tensors)?;
+    let bytes = std::fs::metadata(output).map_err(|e| Error::io(output, e))?.len();
+
+    Ok(SoupSummary {
+        output: output.to_path_buf(),
+        arch: prepared.arch,
+        task: prepared.task,
+        weights: prepared.weights,
+        sources: prepared.sources,
+        tensors_written,
+        float_tensors: prepared.float_tensors,
+        non_float_tensors: prepared.non_float_tensors,
+        fused: prepared.fused,
         bytes,
     })
+}
+
+/// Compute a weighted linear average ("model soup") of two or more compatible `.folo` files into an in-memory
+/// `.folo` container (avoiding any temporary files on disk when the caller needs post-processing such as
+/// BatchNorm recalibration before writing the final output).
+///
+/// Follows the exact validation, precision, and provenance rules of [`soup_files`]; [`SoupSummary::output`]
+/// is empty because nothing is written to disk.
+pub fn soup_to_bytes(inputs: &[(PathBuf, f32)], opts: &SoupOptions) -> Result<(Vec<u8>, SoupSummary)> {
+    let prepared = prepare_soup(inputs, opts)?;
+    let tensors_written = prepared.tensors.len();
+    let mut bytes = Vec::new();
+    safetensors::write(&mut bytes, Some(&prepared.meta_map), &prepared.tensors)?;
+    let byte_len = bytes.len() as u64;
+
+    Ok((
+        bytes,
+        SoupSummary {
+            output: PathBuf::new(),
+            arch: prepared.arch,
+            task: prepared.task,
+            weights: prepared.weights,
+            sources: prepared.sources,
+            tensors_written,
+            float_tensors: prepared.float_tensors,
+            non_float_tensors: prepared.non_float_tensors,
+            fused: prepared.fused,
+            bytes: byte_len,
+        },
+    ))
 }
