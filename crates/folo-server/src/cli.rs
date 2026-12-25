@@ -158,7 +158,10 @@ pub(crate) fn with_swarm_options(
         ));
     }
     if let Some(flag) = cmd.argv.iter().find(|a| {
-        matches!(a.as_str(), "--lrf" | "--warmup-epochs" | "--patience" | "--cos-lr" | "--teacher" | "--set")
+        matches!(
+            a.as_str(),
+            "--lrf" | "--warmup-epochs" | "--patience" | "--cos-lr" | "--teacher" | "--vfm-dir" | "--set"
+        )
     }) {
         return Err(crate::error::Error::new(
             axum::http::StatusCode::BAD_REQUEST,
@@ -316,19 +319,29 @@ pub fn recorded_distill(run_dir: &std::path::Path) -> Option<folo_vision::Distil
     serde_json::from_value(recorded_train(run_dir)?.get("distill")?.clone()).ok()
 }
 
-/// `cmd` with `--teacher` and `--set distill.<key>=<value>` for each non-default setting.
+/// `cmd` with `--teacher`, `--vfm-dir`, and `--set distill.<key>=<value>` for each non-default setting.
 pub fn with_distill(mut cmd: CliCommand, distill: Option<folo_vision::DistillConfig>) -> CliCommand {
     let Some(d) = distill else { return cmd };
-    let start = folo_vision::DistillConfig::new(d.teacher.clone());
-    cmd.argv.extend(["--teacher".to_string(), d.teacher.clone()]);
-    for (k, v, s) in [
-        ("cls_gain", d.cls_gain, start.cls_gain),
-        ("dfl_gain", d.dfl_gain, start.dfl_gain),
-        ("temperature", d.temperature, start.temperature),
-        ("cross_kd_gain", d.cross_kd_gain, start.cross_kd_gain),
-    ] {
-        if v != s {
-            cmd.argv.extend(["--set".to_string(), format!("distill.{k}={v}")]);
+    let start = folo_vision::DistillConfig::default();
+    if d.has_teacher() {
+        cmd.argv.extend(["--teacher".to_string(), d.teacher.clone()]);
+        for (k, v, s) in [
+            ("cls_gain", d.cls_gain, start.cls_gain),
+            ("dfl_gain", d.dfl_gain, start.dfl_gain),
+            ("temperature", d.temperature, start.temperature),
+            ("cross_kd_gain", d.cross_kd_gain, start.cross_kd_gain),
+            ("cwd_gain", d.cwd_gain, start.cwd_gain),
+            ("cwd_temperature", d.cwd_temperature, start.cwd_temperature),
+        ] {
+            if v != s {
+                cmd.argv.extend(["--set".to_string(), format!("distill.{k}={v}")]);
+            }
+        }
+    }
+    if let Some(vfm_dir) = &d.vfm_dir {
+        cmd.argv.extend(["--vfm-dir".to_string(), vfm_dir.clone()]);
+        if d.vfm_gain != folo_vision::loss::DEFAULT_VFM_GAIN {
+            cmd.argv.extend(["--set".to_string(), format!("distill.vfm_gain={}", d.vfm_gain)]);
         }
     }
     cmd.cli = shell_join(&cmd.argv);
@@ -647,6 +660,10 @@ mod tests {
         assert_eq!(
             with_distill(base(&c), recorded_distill(&dir)).cli,
             "folo train --data D:/coco --format coco --teacher folo-s --set distill.temperature=2"
+        );
+        assert_eq!(
+            with_distill(base(&c), Some(folo_vision::DistillConfig::new_vfm("D:/vfm", 0.5))).cli,
+            "folo train --data D:/coco --format coco --vfm-dir D:/vfm --set distill.vfm_gain=0.5"
         );
 
         // Auto rule, warmup floor, EMA window, and auto-batch pinning.

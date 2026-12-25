@@ -153,6 +153,30 @@ pub(super) fn estimate_footprint_details(req: &AutoBatchRequest) -> Result<Footp
             max_fixed = max_fixed.max(mul(ad_max_w, 4));
         }
     }
+    if let Some(c_vfm) = req.distill_vfm_channels {
+        let (cs, h, s_elem) = (st.neck_channels[2], imgsz / 32, st.elem());
+        let w = mul(cs as u64, c_vfm as u64);
+        let b = c_vfm as u64;
+        let ad_params = add(w, b);
+        let ad_params_b = mul(ad_params, 4);
+        let ad_opt_b = match req.optimizer {
+            OptimKind::Sgd => ad_params_b,
+            OptimKind::MuSgd => mul(add(ad_params, w), 4),
+            OptimKind::AdamW => mul(ad_params_b, 2),
+        };
+        fixed = add(fixed, add(mul(ad_params_b, 2), ad_opt_b));
+        max_fixed = max_fixed.max(mul(w.max(b), 4));
+        st.push_conv(cs, c_vfm, 1, 1, h);
+
+        let elems_s = mul3(cs as u64, h as u64, h as u64);
+        let elems_v = mul3(c_vfm as u64, h as u64, h as u64);
+        let elems_m = mul(h as u64, h as u64);
+        // Retained student P5 + adapter output/grad + target/mask + F32 cosine normalization intermediates.
+        let act_b = add(mul(elems_s, s_elem), mul3(elems_v, s_elem, 2));
+        let cos_f32_b = add(mul3(elems_v, 6, 4), mul3(elems_m, 4, 4));
+        per_sample = add(per_sample, add(act_b, cos_f32_b));
+        max_single = max_single.max(mul(elems_v, 4));
+    }
     let (fixed_bytes, eval) =
         (add(pool_round(fixed), FIXED_WORKSPACE_BYTES), analyze_model(&mconf, imgsz, false, false)?);
     Ok(FootprintDetails {

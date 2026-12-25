@@ -40,13 +40,25 @@ pub(crate) fn mosaic_affine_rect(
 /// [`mosaic4`] as its canvas's tiles on a `2*out_w x 2*out_h` grey plane, its clamped boxes, and pre-clip areas.
 pub(crate) fn mosaic_plane_rect<'a>(
     parts: [&'a Sample; 4],
-    [out_w, out_h]: [u32; 2],
+    out: [u32; 2],
     rng: &mut Rng,
 ) -> (Plane<'a>, Vec<BBox>, Vec<f32>) {
+    let (plane, boxes, orig_areas, _) = mosaic_plane_rect_parts(parts, out, rng);
+    (plane, boxes, orig_areas)
+}
+
+/// [`mosaic_plane_rect`] plus the `0..4` donor index corresponding to each tile pushed into `plane.tiles`.
+pub(crate) fn mosaic_plane_rect_parts<'a>(
+    parts: [&'a Sample; 4],
+    [out_w, out_h]: [u32; 2],
+    rng: &mut Rng,
+) -> (Plane<'a>, Vec<BBox>, Vec<f32>, [u8; 4]) {
     let (cw, ch) = (2 * out_w as i64, 2 * out_h as i64);
     let xc = rng.uniform(out_w as f32 * 0.5, out_w as f32 * 1.5) as i64;
     let yc = rng.uniform(out_h as f32 * 0.5, out_h as f32 * 1.5) as i64;
     let mut tiles = PlaneTiles::new();
+    let mut tile_parts = [0u8; 4];
+    let mut tile_count = 0usize;
     let total_boxes: usize = parts.iter().map(|p| p.boxes.len()).sum();
     let (mut boxes, mut orig_areas) = (Vec::with_capacity(total_boxes), Vec::with_capacity(total_boxes));
     for (i, part) in parts.into_iter().enumerate() {
@@ -59,6 +71,8 @@ pub(crate) fn mosaic_plane_rect<'a>(
         let x1b = if i % 2 == 0 { w - (x2a - x1a) } else { 0 };
         let y1b = if i < 2 { h - (y2a - y1a) } else { 0 };
         tiles.push(Tile { img: &part.image, dst: [x1a, y1a, x2a, y2a], src: [x1b, y1b] });
+        tile_parts[tile_count] = i as u8;
+        tile_count += 1;
         let (padw, padh) = ((x1a - x1b) as f32, (y1a - y1b) as f32);
         let (tx0, ty0, tx1, ty1) = (x1a as f32, y1a as f32, x2a as f32, y2a as f32);
         let (img_w, img_h) = (part.image.width as f32, part.image.height as f32);
@@ -78,7 +92,12 @@ pub(crate) fn mosaic_plane_rect<'a>(
             }
         }
     }
-    (Plane { width: cw as u32, height: ch as u32, fill: [PAD_VALUE; 3], tiles }, boxes, orig_areas)
+    (
+        Plane { width: cw as u32, height: ch as u32, fill: [PAD_VALUE; 3], tiles },
+        boxes,
+        orig_areas,
+        tile_parts,
+    )
 }
 
 /// Draws the 8-bit fixed-point blend weight `wa ∈ 0..=256` for [`mixup`] (shared with the fused planar path).

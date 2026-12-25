@@ -14,9 +14,14 @@ pub(super) enum Canvases {
 }
 
 pub(super) fn check_config(cfg: &LoaderConfig) -> Result<()> {
-    if cfg.shuffle || cfg.augment.is_some() || cfg.cache != CacheMode::None || cfg.multi_scale != 0.0 {
+    if cfg.shuffle
+        || cfg.augment.is_some()
+        || cfg.cache != CacheMode::None
+        || cfg.multi_scale != 0.0
+        || cfg.vfm.is_some()
+    {
         return Err(DataError::Config(
-            "validation canvases require unshuffled data without augmentation, RAM cache or multi-scale"
+            "validation canvases require unshuffled data without augmentation, RAM cache, multi-scale or VFM"
                 .into(),
         ));
     }
@@ -61,7 +66,7 @@ impl Shared {
             }
             let alloc = BatchAlloc::new(1, size, self.cfg.u8_images, self.batch_pool.clone());
             let mut slot = Slot::new(Arc::new(alloc), 0);
-            let meta = sample.letterbox_into(size, &mut slot.planar_dst());
+            let meta = sample.letterbox_into(size, &mut slot.planar_dst(), None)?;
             Ok(DoneSample { meta, slot })
         };
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))

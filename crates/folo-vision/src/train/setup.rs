@@ -6,7 +6,7 @@ use std::path::Path;
 use folo_api::LogLevel;
 use folo_core::Device;
 use folo_core::rng::Rng;
-use folo_data::{DataLoader, Letterbox, LetterboxOptions, LoaderConfig};
+use folo_data::{DataLoader, Letterbox, LetterboxOptions, LoaderConfig, VfmStore};
 use folo_nn::io::{BestState, ModelConfig, ModelFile, Source};
 use folo_nn::optim::{AdamW, GradAccumulator, MuSgd, OptimKind, Optimizer, ParamGroup, Sgd, StandardGroups};
 use folo_nn::{
@@ -404,8 +404,48 @@ impl Trainer {
             mconf.dfl_margin = cfg.dfl_margin.unwrap_or_default();
             mconf.compact_box = cfg.compact_box.unwrap_or_default();
         }
+        let vfm_store = cfg
+            .distill
+            .as_ref()
+            .filter(|d| d.has_vfm())
+            .map(|d| -> Result<_> {
+                let spec = d.vfm_dir.as_deref().expect("validated vfm_dir");
+                let store = std::sync::Arc::new(VfmStore::open_spec(spec)?);
+                let matched = (0..n_train)
+                    .filter(|&i| data.train.image_path(i).and_then(|p| store.lookup_path(p)).is_some())
+                    .count();
+                pending_logs.push((
+                    LogLevel::Info,
+                    format!(
+                        "VFM dense feature distillation: {spec} ({}x{}x{}, {} records, matched {matched}/{n_train} training images), vfm_gain {}",
+                        store.grid_h(),
+                        store.grid_w(),
+                        store.channels(),
+                        store.len(),
+                        d.vfm_gain
+                    ),
+                ));
+                if matched == 0 {
+                    pending_logs.push((
+                        LogLevel::Warn,
+                        "VFM store matched 0 training images; VFM distillation loss will stay 0 (check filenames in meta.json)".into(),
+                    ));
+                }
+                Ok(store)
+            })
+            .transpose()?;
         let auto_batch_plan = (!is_resume && cfg.auto_batch)
-            .then(|| apply_auto_batch(&mut cfg, &mconf, device, n_train, nc, &mut pending_logs))
+            .then(|| {
+                apply_auto_batch(
+                    &mut cfg,
+                    &mconf,
+                    device,
+                    n_train,
+                    nc,
+                    vfm_store.as_ref().map(|s| s.channels()),
+                    &mut pending_logs,
+                )
+            })
             .transpose()?
             .flatten();
 
@@ -463,6 +503,7 @@ impl Trainer {
         let teacher = cfg
             .distill
             .as_ref()
+            .filter(|d| d.has_teacher())
             .map(|d| {
                 Teacher::load(d, &model, device, cfg.amp, cfg.multi_scale > 0.0, opts.run_dir.as_deref())
             })
@@ -471,20 +512,23 @@ impl Trainer {
                 pending_logs.extend(logs);
                 t
             });
-        let mut distill_adapters = match (&teacher, &cfg.distill) {
-            (Some(t), Some(d)) => {
-                let cwd_ch = (d.cwd_gain > 0.0).then(|| (model.neck_channels(), t.primary_neck_channels()));
-                let cross_ch = if d.cross_kd_gain > 0.0 {
-                    match (model.as_v2(), t.primary_v2_head_widths()) {
+        let mut distill_adapters = match &cfg.distill {
+            Some(d) => {
+                let cwd_ch = match &teacher {
+                    Some(t) if d.cwd_gain > 0.0 => Some((model.neck_channels(), t.primary_neck_channels())),
+                    _ => None,
+                };
+                let cross_ch = match &teacher {
+                    Some(t) if d.cross_kd_gain > 0.0 => match (model.as_v2(), t.primary_v2_head_widths()) {
                         (Some(sv2), Some(tw)) => Some(((sv2.head.c_box, sv2.head.c_cls), tw)),
                         _ => None,
-                    }
-                } else {
-                    None
+                    },
+                    _ => None,
                 };
-                crate::loss::distill::DistillAdapters::from_seed(cwd_ch, cross_ch, cfg.seed)?
+                let vfm_ch = vfm_store.as_ref().map(|s| (model.neck_channels()[2], s.channels()));
+                crate::loss::distill::DistillAdapters::from_seed_with_vfm(cwd_ch, cross_ch, vfm_ch, cfg.seed)?
             }
-            _ => None,
+            None => None,
         };
         if let Some(ad) = &mut distill_adapters {
             ad.to_device(device)?;
@@ -507,6 +551,7 @@ impl Trainer {
                 cache: opts.cache,
                 multi_scale: cfg.multi_scale,
                 multi_scale_interval: cfg.multi_scale_interval,
+                vfm: vfm_store,
             },
         )?;
         let mut acc_params = model.parameters();
@@ -641,6 +686,7 @@ fn apply_auto_batch(
     device: Device,
     n_train: usize,
     nc: usize,
+    vfm_channels: Option<usize>,
     pending_logs: &mut Vec<(LogLevel, String)>,
 ) -> Result<Option<AutoBatchPlan>> {
     let Some(ctx) = folo_gpu::context_for(device) else {
@@ -654,7 +700,7 @@ fn apply_auto_batch(
         return Ok(None);
     };
     let (t_arch, t_head, t_params, t_cfg) = match &cfg.distill {
-        Some(d) => {
+        Some(d) if d.has_teacher() => {
             let paths = super::resolve_teachers(&d.teacher)?;
             let mut best: Option<(usize, ModelConfig)> = None;
             let mut total_params = 0usize;
@@ -677,11 +723,12 @@ fn apply_auto_batch(
             let extra_params = (paths.len() > 1).then_some(total_params);
             (Some(format!("{}-{}", tc.family, tc.scale)), Some(head), extra_params, Some(tc))
         }
-        None => (None, None, None, None),
+        _ => (None, None, None, None),
     };
     let orig_wd = cfg.resolved_wd_mode(cfg.resolve_optimizer(n_train, nc).kind, cfg.accumulate()).2;
     let mut req = super::AutoBatchRequest::from_train_config(cfg, nc, n_train, t_arch, t_head, t_params)?
-        .with_model_config(mconf.clone());
+        .with_model_config(mconf.clone())
+        .with_distill_vfm_channels(vfm_channels);
     if let Some(tc) = t_cfg {
         req = req.with_teacher_config(tc);
     }

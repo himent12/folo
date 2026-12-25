@@ -186,7 +186,31 @@ fn start(
     if let Some(t) = &args.teacher {
         base.distill = Some(folo_vision::DistillConfig::new(resolve_teacher_setting(t)?));
     }
+    if let Some(v) = &args.vfm_dir {
+        let resolved = resolve_vfm_dir_setting(v)?;
+        base.distill = Some(match base.distill.take() {
+            Some(mut d) => {
+                d.vfm_dir = Some(resolved);
+                if d.vfm_gain == 0.0 {
+                    d.vfm_gain = folo_vision::loss::DEFAULT_VFM_GAIN;
+                }
+                d
+            }
+            None => folo_vision::DistillConfig::new_vfm(resolved, folo_vision::loss::DEFAULT_VFM_GAIN),
+        });
+    }
+    let prev_teacher = base.distill.as_ref().map(|d| d.teacher.clone());
     let mut cfg = apply_sets(base, &args.set)?;
+    if let Some(d) = cfg.distill.as_mut() {
+        if d.has_teacher() && prev_teacher.as_deref() != Some(d.teacher.as_str()) {
+            d.teacher = resolve_teacher_setting(&d.teacher)?;
+        }
+        if let Some(raw_vfm) = d.vfm_dir.clone()
+            && !raw_vfm.trim().is_empty()
+        {
+            d.vfm_dir = Some(resolve_vfm_dir_setting(&raw_vfm)?);
+        }
+    }
     if let Some(target) = args.auto_batch_target {
         check_auto_batch_target(target)?;
         if !cfg.auto_batch {
@@ -254,6 +278,24 @@ pub(super) fn resolve_teacher_setting(t: &str) -> Result<String, CliError> {
     }
     crate::weights::resolve(Path::new(t))?;
     Ok(teacher_setting(t))
+}
+
+/// Validates and normalizes `--vfm-dir` (or `--set distill.vfm_dir=...`) into absolute directory paths.
+pub(super) fn resolve_vfm_dir_setting(spec: &str) -> Result<String, CliError> {
+    let dirs =
+        folo_data::VfmStore::parse_spec(spec).map_err(|e| invalid_config(format!("--vfm-dir: {e}")))?;
+    let mut out = Vec::with_capacity(dirs.len());
+    for dir in dirs {
+        if !dir.is_dir() {
+            return Err(invalid_config(format!(
+                "--vfm-dir {} does not exist or is not a directory",
+                json::path(&dir)
+            ))
+            .hint("pass a .fvfm directory containing meta.json and features.bin (or a comma-separated list of directories)"));
+        }
+        out.push(absolute(&dir.to_string_lossy()));
+    }
+    Ok(folo_data::VfmStore::format_spec(&out))
 }
 
 fn train_data(ds: &folo_data::LoadedDataset) -> Result<TrainData, CliError> {

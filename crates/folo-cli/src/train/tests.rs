@@ -262,6 +262,105 @@ fn resume_overrides_the_teacher() {
 }
 
 #[test]
+fn vfm_flag_standalone_combined_and_resume_overrides() {
+    let dir = TestDir::new("vfm-cli");
+    let v1 = dir.join("vfm_train");
+    let v2 = dir.join("vfm_unlabeled");
+    std::fs::create_dir_all(&v1).unwrap();
+    std::fs::create_dir_all(&v2).unwrap();
+    let v1_s = folo_api::json::path(&v1);
+    let v2_s = folo_api::json::path(&v2);
+    wr(dir.join("t.folo"), b"x");
+    let t_s = folo_api::json::path(dir.join("t.folo"));
+
+    // 1. Flag parsing and multi-dir resolution.
+    let parsed = parse_train(&["folo", "train", "--data", "d", "--vfm-dir", &format!("{v1_s},{v2_s}")]);
+    assert_eq!(parsed.vfm_dir.as_deref(), Some(format!("{v1_s},{v2_s}").as_str()));
+    assert_eq!(super::resolve_vfm_dir_setting(&v1_s).unwrap(), v1_s);
+    assert_eq!(super::resolve_vfm_dir_setting(&format!("{v1_s}, {v2_s}")).unwrap(), format!("{v1_s},{v2_s}"));
+    assert_eq!(super::resolve_vfm_dir_setting(&format!("{v1_s},")).unwrap_err().code, "invalid_config");
+    assert_eq!(
+        super::resolve_vfm_dir_setting(&folo_api::json::path(dir.join("missing"))).unwrap_err().code,
+        "invalid_config"
+    );
+    // `--vfm-dir` conflicts with `--cloud`.
+    assert!(
+        Cli::try_parse_from(["folo", "train", "--data", "d", "--cloud", "cc_1", "--vfm-dir", &v1_s]).is_err()
+    );
+
+    // 2. `--set distill.vfm_dir=... --set distill.vfm_gain=...` works standalone without `--teacher`.
+    let standalone =
+        apply(TrainConfig::default(), &[&format!("distill.vfm_dir={v1_s}"), "distill.vfm_gain=0.75"])
+            .unwrap();
+    let d = standalone.distill.as_ref().unwrap();
+    assert!(!d.has_teacher() && d.has_vfm());
+    assert_eq!((d.vfm_dir.as_deref(), d.vfm_gain), (Some(v1_s.as_str()), 0.75));
+    assert!(standalone.validate().is_ok());
+
+    // Without `distill.vfm_dir`, bare `--set distill.vfm_gain=1` or `--set 'distill={"teacher":"..."}'` still fails.
+    assert_eq!(apply(TrainConfig::default(), &["distill.vfm_gain=1"]).unwrap_err().code, "invalid_config");
+    assert_eq!(
+        apply(TrainConfig::default(), &[r#"distill={"teacher":"rel/t.folo"}"#]).unwrap_err().code,
+        "invalid_config"
+    );
+
+    // `--set distill.teacher=...` on resume must still resolve/validate through `resolve_teacher_setting`.
+    let args = |extra: &[&str]| {
+        parse_train(&[&["folo", "train", "--resume", "r/weights/last.folo"][..], extra].concat())
+    };
+    let plain = TrainConfig::default();
+    assert!(
+        resume_distill(
+            &args(&["--vfm-dir", &v1_s, "--set", "distill.teacher=no/such/teacher.folo"]),
+            &plain,
+        )
+        .is_err()
+    );
+    let d_set_t =
+        resume_distill(&args(&["--vfm-dir", &v1_s, "--set", &format!("distill.teacher={t_s}")]), &plain)
+            .unwrap()
+            .unwrap();
+    assert_eq!((d_set_t.teacher.as_str(), d_set_t.vfm_dir.as_deref()), (t_s.as_str(), Some(v1_s.as_str())));
+
+    // 3. Resume overrides: standalone VFM on plain run, adding VFM to teacher run, and `--set` override.
+    let a_vfm = args(&["--vfm-dir", &format!("{v1_s},{v2_s}")]);
+    assert!(check_resume_flags(&a_vfm, &plain).is_ok());
+    let d_vfm = resume_distill(&a_vfm, &plain).unwrap().unwrap();
+    assert!(!d_vfm.has_teacher() && d_vfm.has_vfm());
+    assert_eq!(
+        (d_vfm.vfm_dir.as_deref(), d_vfm.vfm_gain),
+        (Some(format!("{v1_s},{v2_s}").as_str()), folo_vision::loss::DEFAULT_VFM_GAIN)
+    );
+
+    // Combined `--teacher` + `--vfm-dir` + custom `--set distill.vfm_gain`.
+    let a_both = args(&["--teacher", &t_s, "--vfm-dir", &v1_s, "--set", "distill.vfm_gain=0.5"]);
+    let d_both = resume_distill(&a_both, &plain).unwrap().unwrap();
+    assert!(d_both.has_teacher() && d_both.has_vfm());
+    assert_eq!(
+        (d_both.teacher.as_str(), d_both.vfm_dir.as_deref(), d_both.vfm_gain),
+        (t_s.as_str(), Some(v1_s.as_str()), 0.5)
+    );
+
+    // Enabling standalone VFM via `--set distill.vfm_dir=... --set distill.vfm_gain=...` on resume.
+    let d_set = resume_distill(
+        &args(&["--set", &format!("distill.vfm_dir={v1_s}"), "--set", "distill.vfm_gain=1.25"]),
+        &plain,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(!d_set.has_teacher() && d_set.has_vfm());
+    assert_eq!((d_set.vfm_dir.as_deref(), d_set.vfm_gain), (Some(v1_s.as_str()), 1.25));
+
+    // Tuning `vfm_gain` on an already-VFM checkpoint without repeating `--vfm-dir`.
+    let vfm_stored = TrainConfig {
+        distill: Some(folo_vision::DistillConfig::new_vfm(v1_s.clone(), 1.0)),
+        ..Default::default()
+    };
+    let d_tuned = resume_distill(&args(&["--set", "distill.vfm_gain=0.25"]), &vfm_stored).unwrap().unwrap();
+    assert_eq!((d_tuned.vfm_dir.as_deref(), d_tuned.vfm_gain), (Some(v1_s.as_str()), 0.25));
+}
+
+#[test]
 fn concurrent_runs_reserve_distinct_folders() {
     let project = TestDir::new("reserve");
     let mut dirs: Vec<_> = (0..8)

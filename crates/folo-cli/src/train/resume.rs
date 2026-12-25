@@ -16,7 +16,9 @@ use crate::output::{CliError, Out};
 
 use super::progress::progress_sink;
 use super::stop::RunClaim;
-use super::{check_auto_batch_target, invalid_config, resolve_teacher_setting, train_data};
+use super::{
+    check_auto_batch_target, invalid_config, resolve_teacher_setting, resolve_vfm_dir_setting, train_data,
+};
 
 pub(super) fn resume(
     args: &TrainArgs,
@@ -120,12 +122,12 @@ pub(super) fn resume(
     Ok((Trainer::resume(ckpt, data, opts, overrides).map_err(|e| engine_error("train", e))?, run_dir, claim))
 }
 
-/// Computes the resume distillation override (`None` when neither `--teacher` nor `--set` is passed).
+/// Computes the resume distillation override (`None` when neither `--teacher`, `--vfm-dir`, nor `--set` is passed).
 pub(super) fn resume_distill(
     args: &TrainArgs,
     stored: &TrainConfig,
 ) -> Result<Option<folo_vision::DistillConfig>, CliError> {
-    if args.teacher.is_none() && args.set.is_empty() {
+    if args.teacher.is_none() && args.vfm_dir.is_none() && args.set.is_empty() {
         return Ok(None);
     }
     let mut base = TrainConfig { distill: stored.distill.clone(), ..TrainConfig::default() };
@@ -135,18 +137,63 @@ pub(super) fn resume_distill(
             Some(d) => folo_vision::DistillConfig { teacher, ..d },
             None => folo_vision::DistillConfig::new(teacher),
         });
-    } else if base.distill.is_none() {
-        return Err(invalid_config("--set distill.* on a resumed run that does not distil needs --teacher")
-            .hint("add --teacher <weights> to distil from the resumed epoch on"));
     }
-    let d = super::config::apply_sets(base, &args.set)?.distill.expect("distill is set");
+    if let Some(v) = &args.vfm_dir {
+        let resolved = resolve_vfm_dir_setting(v)?;
+        base.distill = Some(match base.distill.take() {
+            Some(mut d) => {
+                d.vfm_dir = Some(resolved);
+                if d.vfm_gain == 0.0 {
+                    d.vfm_gain = folo_vision::loss::DEFAULT_VFM_GAIN;
+                }
+                d
+            }
+            None => folo_vision::DistillConfig::new_vfm(resolved, folo_vision::loss::DEFAULT_VFM_GAIN),
+        });
+    }
+    let sets_vfm = args.set.iter().any(|s| {
+        s.split_once('=').is_some_and(|(k, raw)| match k.trim() {
+            "distill.vfm_dir" => true,
+            "distill" => serde_json::from_str::<serde_json::Value>(raw.trim())
+                .ok()
+                .and_then(|val| val.as_object().map(|obj| obj.contains_key("vfm_dir")))
+                .unwrap_or(false),
+            _ => false,
+        })
+    });
+    if base.distill.is_none() && !sets_vfm {
+        return Err(invalid_config(
+            "--set distill.* on a resumed run that does not distil needs --teacher or --vfm-dir",
+        )
+        .hint("add --teacher <weights> or --vfm-dir <dir> to distil from the resumed epoch on"));
+    }
+    let prev_teacher = base.distill.as_ref().map(|d| d.teacher.clone());
+    let mut d = super::config::apply_sets(base, &args.set)?.distill.expect("distill is set");
+    if d.has_teacher() && prev_teacher.as_deref() != Some(d.teacher.as_str()) {
+        d.teacher = resolve_teacher_setting(&d.teacher)?;
+    }
+    if let Some(raw_vfm) = d.vfm_dir.clone()
+        && !raw_vfm.trim().is_empty()
+    {
+        d.vfm_dir = Some(resolve_vfm_dir_setting(&raw_vfm)?);
+    }
     d.validate().map_err(invalid_config)?;
     Ok(Some(d))
 }
 
 /// Flags a resume may change.
-const RESUME_MAY_CHANGE: &[&str] =
-    &["resume", "data", "format", "workers", "device", "json_events", "project", "cache", "teacher"];
+const RESUME_MAY_CHANGE: &[&str] = &[
+    "resume",
+    "data",
+    "format",
+    "workers",
+    "device",
+    "json_events",
+    "project",
+    "cache",
+    "teacher",
+    "vfm_dir",
+];
 
 /// Verifies every explicit non-changeable flag repeats the run's stored setting.
 pub(super) fn check_resume_flags(args: &TrainArgs, stored: &TrainConfig) -> Result<(), CliError> {

@@ -74,6 +74,9 @@ pub struct AutoBatchRequest {
     /// Whether Channel-Wise Knowledge Distillation (`distill.cwd_gain > 0`) is enabled on `[P3, P4, P5]`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub distill_cwd: bool,
+    /// Optional precomputed VFM P5 dense feature channel width (`C_vfm`) when `distill.vfm_gain > 0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distill_vfm_channels: Option<usize>,
 }
 
 impl AutoBatchRequest {
@@ -116,7 +119,8 @@ impl AutoBatchRequest {
                 None
             },
             teacher_config: None,
-            distill_cwd: cfg.distill.as_ref().is_some_and(|d| d.cwd_gain > 0.0),
+            distill_cwd: cfg.distill.as_ref().is_some_and(|d| d.has_teacher() && d.cwd_gain > 0.0),
+            distill_vfm_channels: None,
         };
         req.validate()?;
         Ok(req)
@@ -140,6 +144,12 @@ impl AutoBatchRequest {
         self
     }
 
+    /// Attach precomputed VFM P5 channel count (`C_vfm`) for adapter and cosine-loss memory accounting.
+    pub fn with_distill_vfm_channels(mut self, channels: Option<usize>) -> Self {
+        self.distill_vfm_channels = channels;
+        self
+    }
+
     /// Validate every request field before estimating memory or planning batch sizes.
     pub fn validate(&self) -> Result<()> {
         parse_scale(&self.arch)?;
@@ -157,6 +167,7 @@ impl AutoBatchRequest {
                 "target_utilization out of range",
             ),
             (self.max_batch != Some(0), "max_batch must be at least 1 when set"),
+            (self.distill_vfm_channels != Some(0), "distill_vfm_channels must be at least 1 when set"),
             (self.val_batch <= MAX_VAL_BATCH, "val_batch out of range"),
         ] {
             if !ok {

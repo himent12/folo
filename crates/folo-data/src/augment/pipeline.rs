@@ -1,17 +1,17 @@
 //! The training transform: mosaic → affine → copy-paste → mixup → HSV → flips → photometric jitter, ending at
 //! `imgsz x imgsz`.
 
-use super::copy_paste::copy_paste;
+use super::copy_paste::copy_paste_recording;
 use super::geometry::{
     fit_rect_dims, flip_lr_image, flip_ud_image, random_affine_matrix, transform_boxes_in_place,
 };
 use super::hsv::{HsvTables, apply_hsv_tables, random_hsv_tables};
-use super::mosaic::{mixup_weight, mosaic_affine_rect, mosaic_plane_rect};
+use super::mosaic::{mixup_weight, mosaic_plane_rect_parts};
 use super::photometric::{
     apply_erasing_image, apply_erasing_planar, box_blur_3x3, filter_erased_boxes, plan_erasing,
     random_erasing, to_grayscale,
 };
-use super::{AugmentConfig, flip_lr, flip_ud, mixup, random_hsv};
+use super::{AugmentConfig, flip_lr, flip_ud, random_hsv};
 use crate::bbox::BBox;
 use crate::buffers::{self, scratch_u8};
 use crate::dataset::Dataset;
@@ -21,9 +21,13 @@ use crate::letterbox::{Letterbox, LetterboxOptions, PAD_VALUE, letterbox};
 use crate::ram_cache::Entry as RamEntry;
 use crate::rng::Rng;
 use crate::simd::hsv::rgb_row_to_planar_fused;
-use crate::simd::planar::mixup_blend_u8_into;
+use crate::simd::planar::{mixup_blend_u8, mixup_blend_u8_into};
 use crate::simd::{PlanarDst, for_planar_bands};
-use crate::warp::{Plane, PlaneTiles, Tile, warp_plane, warp_plane_fused};
+use crate::vfm::{
+    PasteOp, VfmContext, VfmSample, VfmStore, VfmTile, apply_copy_paste_vfm, blend_mixup_vfm,
+    flip_vfm_in_place, warp_vfm_from_tiles,
+};
+use crate::warp::{Affine, Plane, PlaneTiles, Tile, warp_plane, warp_plane_fused};
 
 /// A sample as the transform's `fetch` delivers it.
 #[derive(Clone, Debug)]
@@ -73,14 +77,25 @@ impl FetchedSample {
         &self.sample().image
     }
 
-    pub(crate) fn letterbox_into(self, size: [u32; 2], dst: &mut PlanarDst<'_>) -> ProducedMeta {
+    pub(crate) fn letterbox_into(
+        self,
+        size: [u32; 2],
+        dst: &mut PlanarDst<'_>,
+        vfm: Option<&VfmContext<'_>>,
+    ) -> Result<ProducedMeta> {
         let (opts, src) = (LetterboxOptions::default(), self.sample());
         let lb = Letterbox::compute(src.image.width, src.image.height, size[0], size[1], &opts);
         lb.apply_planar_dst(&src.image, PAD_VALUE, dst);
         let (orig_size, index) = (self.orig_size(), self.index());
         let (boxes, letterbox) = map_letterbox_boxes(src, orig_size, lb, size, &opts);
+        let vfm_out = vfm
+            .map(|ctx| {
+                let tile = letterbox_vfm_tile(index, lb);
+                warp_vfm_from_tiles(ctx, &[tile], &Affine::IDENTITY, size, false, false)
+            })
+            .transpose()?;
         self.recycle();
-        ProducedMeta { index, orig_size, letterbox, boxes }
+        Ok(ProducedMeta { index, orig_size, letterbox, boxes, vfm: vfm_out })
     }
 
     fn orig_size(&self) -> [u32; 2] {
@@ -152,13 +167,42 @@ struct PrimaryMeta {
 }
 
 impl PrimaryMeta {
-    fn into_produced(self, boxes: Vec<BBox>) -> ProducedMeta {
-        ProducedMeta { index: self.index, orig_size: self.orig_size, letterbox: self.letterbox, boxes }
+    fn into_produced(self, boxes: Vec<BBox>, vfm: Option<VfmSample>) -> ProducedMeta {
+        ProducedMeta { index: self.index, orig_size: self.orig_size, letterbox: self.letterbox, boxes, vfm }
     }
 
     fn into_transformed(self, sample: Sample) -> Transformed {
         Transformed { index: self.index, sample, orig_size: self.orig_size, letterbox: self.letterbox }
     }
+}
+
+fn letterbox_vfm_tile(dataset_index: usize, lb: Letterbox) -> VfmTile {
+    let ([rw, rh], [left, top]) = (lb.resized, lb.pad.map(|v| v as i64));
+    VfmTile {
+        dataset_index,
+        dst: [left, top, left + rw as i64, top + rh as i64],
+        src: [0, 0],
+        img_size: [rw, rh],
+    }
+}
+
+fn mosaic_vfm_tiles(
+    plane: &Plane<'_>,
+    parts: &[FetchedSample; 4],
+    tile_parts: [u8; 4],
+) -> ([VfmTile; 4], usize) {
+    let mut out = [VfmTile { dataset_index: 0, dst: [0; 4], src: [0; 2], img_size: [0; 2] }; 4];
+    let mut n = 0;
+    for (ti, t) in plane.tiles.iter().enumerate() {
+        out[n] = VfmTile {
+            dataset_index: parts[tile_parts[ti] as usize].index(),
+            dst: t.dst,
+            src: t.src,
+            img_size: [t.img.width, t.img.height],
+        };
+        n += 1;
+    }
+    (out, n)
 }
 
 struct LetterboxTile {
@@ -188,6 +232,18 @@ impl LetterboxTile {
             height: oh,
             fill: [PAD_VALUE; 3],
             tiles: PlaneTiles::single(Tile { img, dst: self.dst_rect, src: [0, 0] }),
+        }
+    }
+
+    fn vfm_tile(&self) -> VfmTile {
+        VfmTile {
+            dataset_index: self.meta.index,
+            dst: self.dst_rect,
+            src: [0, 0],
+            img_size: [
+                (self.dst_rect[2] - self.dst_rect[0]) as u32,
+                (self.dst_rect[3] - self.dst_rect[1]) as u32,
+            ],
         }
     }
 
@@ -241,6 +297,7 @@ pub(crate) struct ProducedMeta {
     pub orig_size: [u32; 2],
     pub letterbox: Letterbox,
     pub boxes: Vec<BBox>,
+    pub vfm: Option<VfmSample>,
 }
 
 fn mixup_to_planar_fused(
@@ -353,9 +410,9 @@ impl PostOps {
 }
 
 enum PlaneOutcome {
-    Fused,
-    NeedsCopyPaste(Image),
-    NeedsMixup(Image),
+    Fused(Option<VfmSample>),
+    NeedsCopyPaste(Image, Option<VfmSample>),
+    NeedsMixup(Image, Option<VfmSample>),
 }
 
 /// A transformed sample plus the letterbox geometry of its primary image.
@@ -420,6 +477,28 @@ impl TrainTransform {
         self.apply_rect([self.imgsz, self.imgsz], index, len, fetch, rng)
     }
 
+    /// Produces the transformed sample for `index` of `ds` together with its augmentation-aligned P5 VFM target.
+    pub fn apply_dataset_with_vfm(
+        &self,
+        size: [u32; 2],
+        ds: &dyn Dataset,
+        index: usize,
+        store: &VfmStore,
+        rng: &mut Rng,
+    ) -> Result<(Transformed, VfmSample)> {
+        let lookup = |i: usize| ds.image_path(i).and_then(|p| store.lookup_path(p));
+        let vfm_ctx = VfmContext { store, lookup: &lookup };
+        let (tr, vfm) = self.apply_rect_inner(
+            size,
+            index,
+            ds.len(),
+            &|i| ds.get(i).map(|s| Fetched::decoded(i, s)),
+            rng,
+            Some(&vfm_ctx),
+        )?;
+        Ok((tr, vfm.expect("vfm context always produces VfmSample")))
+    }
+
     /// Produces the transformed sample for dataset `index` at rectangular output `size = [width, height]`.
     pub fn apply_rect<F: Fn(usize) -> Result<Fetched>>(
         &self,
@@ -429,6 +508,18 @@ impl TrainTransform {
         fetch: &F,
         rng: &mut Rng,
     ) -> Result<Transformed> {
+        self.apply_rect_inner(size, index, len, fetch, rng, None).map(|(t, _)| t)
+    }
+
+    fn apply_rect_inner<F: Fn(usize) -> Result<Fetched>>(
+        &self,
+        size: [u32; 2],
+        index: usize,
+        len: usize,
+        fetch: &F,
+        rng: &mut Rng,
+        vfm: Option<&VfmContext<'_>>,
+    ) -> Result<(Transformed, Option<VfmSample>)> {
         check_output_size(size)?;
         let fetch_owned = |i| fetch(i).map(FetchedSample::Owned);
         let Some(cfg) = &self.augment else {
@@ -437,31 +528,50 @@ impl TrainTransform {
             let (image, lb_img) = letterbox(&f.sample().image, size[0], size[1], &opts);
             let (boxes, letterbox) = map_letterbox_boxes(f.sample(), f.orig_size(), lb_img, size, &opts);
             let (out_index, orig_size) = (f.index(), f.orig_size());
+            let vfm_out = vfm
+                .map(|ctx| {
+                    let tile = letterbox_vfm_tile(out_index, lb_img);
+                    warp_vfm_from_tiles(ctx, &[tile], &Affine::IDENTITY, size, false, false)
+                })
+                .transpose()?;
             f.recycle();
-            return Ok(Transformed {
-                index: out_index,
-                sample: Sample { image, boxes },
-                orig_size,
-                letterbox,
-            });
+            return Ok((
+                Transformed { index: out_index, sample: Sample { image, boxes }, orig_size, letterbox },
+                vfm_out,
+            ));
         };
-        let mut out = self.one(cfg, size, index, len, &fetch_owned, rng)?;
+        let (mut out, mut vfm_out) = self.one(cfg, size, index, len, &fetch_owned, rng, vfm)?;
         if self.mosaic && rng.chance(cfg.copy_paste) {
             let donor = fetch_owned(rng.below(len))?.into_fit_rect(size);
-            copy_paste(&mut out.sample, donor.sample(), &cfg.box_filter(), rng);
+            let (donor_idx, donor_sz) = (donor.index(), [donor.image().width, donor.image().height]);
+            let mut ops = vfm.is_some().then(Vec::new);
+            copy_paste_recording(&mut out.sample, donor.sample(), &cfg.box_filter(), rng, ops.as_mut());
             donor.recycle();
+            if let (Some(ctx), Some(v), Some(p)) = (vfm, vfm_out.as_mut(), ops.as_deref()) {
+                apply_copy_paste_vfm(ctx, v, donor_idx, donor_sz, p)?;
+            }
         }
         if self.mosaic && rng.chance(cfg.mixup) {
-            let other = self.one(cfg, size, rng.below(len), len, &fetch_owned, rng)?;
-            mixup(&mut out.sample, &other.sample, rng);
+            let (other, other_vfm) = self.one(cfg, size, rng.below(len), len, &fetch_owned, rng, vfm)?;
+            let wa = mixup_weight(rng);
+            let n = out.sample.image.data.len().min(other.sample.image.data.len());
+            mixup_blend_u8(&mut out.sample.image.data[..n], &other.sample.image.data[..n], wa);
+            out.sample.boxes.extend_from_slice(&other.sample.boxes);
             buffers::recycle(other.sample.image.data);
+            if let (Some(v), Some(ov)) = (vfm_out.as_mut(), other_vfm.as_ref()) {
+                blend_mixup_vfm(v, ov, wa);
+            }
         }
         random_hsv(&mut out.sample.image, cfg.hsv, rng);
-        if rng.chance(cfg.flipud) {
+        let (ud, lr) = (rng.chance(cfg.flipud), rng.chance(cfg.fliplr));
+        if ud {
             flip_ud(&mut out.sample);
         }
-        if rng.chance(cfg.fliplr) {
+        if lr {
             flip_lr(&mut out.sample);
+        }
+        if let Some(v) = vfm_out.as_mut() {
+            flip_vfm_in_place(v, ud, lr);
         }
         if rng.chance(cfg.blur_prob) {
             box_blur_3x3(&mut out.sample.image);
@@ -472,20 +582,22 @@ impl TrainTransform {
         if rng.chance(cfg.erasing_prob) {
             random_erasing(&mut out.sample, rng);
         }
-        Ok(out)
+        Ok((out, vfm_out))
     }
 
     #[allow(clippy::too_many_arguments)]
     fn warp_or_fuse_plane(
         &self,
         plane: &Plane,
+        vfm_tiles: &[VfmTile],
         [ow, oh]: [u32; 2],
         boxes: &mut Vec<BBox>,
         orig_areas: Option<&[f32]>,
         cfg: &AugmentConfig,
         rng: &mut Rng,
         dst: &mut PlanarDst<'_>,
-    ) -> PlaneOutcome {
+        vfm: Option<&VfmContext<'_>>,
+    ) -> Result<PlaneOutcome> {
         let m = random_affine_matrix(plane.width, plane.height, ow, oh, cfg, rng);
         let is_id = m.is_identity() && (plane.width, plane.height) == (ow, oh);
         if !is_id {
@@ -502,24 +614,31 @@ impl TrainTransform {
         }
         let render_or_warp = || if is_id { plane.render() } else { warp_plane(plane, &m, ow, oh) };
         if self.mosaic && rng.chance(cfg.copy_paste) {
-            return PlaneOutcome::NeedsCopyPaste(render_or_warp());
+            let vfm_out =
+                vfm.map(|c| warp_vfm_from_tiles(c, vfm_tiles, &m, [ow, oh], false, false)).transpose()?;
+            return Ok(PlaneOutcome::NeedsCopyPaste(render_or_warp(), vfm_out));
         }
         if self.mosaic && rng.chance(cfg.mixup) {
-            return PlaneOutcome::NeedsMixup(render_or_warp());
+            let vfm_out =
+                vfm.map(|c| warp_vfm_from_tiles(c, vfm_tiles, &m, [ow, oh], false, false)).transpose()?;
+            return Ok(PlaneOutcome::NeedsMixup(render_or_warp(), vfm_out));
         }
         let ops = PostOps::sample(cfg, boxes, rng);
+        let vfm_out =
+            vfm.map(|c| warp_vfm_from_tiles(c, vfm_tiles, &m, [ow, oh], ops.ud, ops.lr)).transpose()?;
         if ops.blur || ops.gray {
             let mut img = render_or_warp();
             ops.finish_image(&mut img, boxes, rng, dst);
             buffers::recycle(img.data);
-            return PlaneOutcome::Fused;
+            return Ok(PlaneOutcome::Fused(vfm_out));
         }
         warp_plane_fused(plane, &m, ow, oh, ops.hsv.as_ref(), ops.ud, ops.lr, dst);
         ops.erase_planar(dst, boxes, ow, oh, rng);
-        PlaneOutcome::Fused
+        Ok(PlaneOutcome::Fused(vfm_out))
     }
 
     /// Write directly into planar `dst` for `[width, height]`, matching [`Self::apply_rect`].
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn apply_into_planar<F: Fn(usize) -> Result<FetchedSample>>(
         &self,
         size: [u32; 2],
@@ -528,37 +647,64 @@ impl TrainTransform {
         fetch: &F,
         rng: &mut Rng,
         dst: &mut PlanarDst<'_>,
+        vfm: Option<&VfmContext<'_>>,
     ) -> Result<ProducedMeta> {
         check_output_size(size)?;
         let Some(cfg) = &self.augment else {
-            return Ok(fetch(index)?.letterbox_into(size, dst));
+            return fetch(index)?.letterbox_into(size, dst, vfm);
         };
 
         let (meta, boxes, outcome) = if self.mosaic && rng.chance(cfg.mosaic) {
             let (parts, meta) = fetch_mosaic_parts(index, len, size, fetch, rng)?;
-            let (plane, mut boxes, orig_areas) = mosaic_plane_rect(
+            let (plane, mut boxes, orig_areas, tile_parts) = mosaic_plane_rect_parts(
                 [parts[0].sample(), parts[1].sample(), parts[2].sample(), parts[3].sample()],
                 size,
                 rng,
             );
-            let outcome = self.warp_or_fuse_plane(&plane, size, &mut boxes, Some(&orig_areas), cfg, rng, dst);
+            let (v_tiles, vn) = if vfm.is_some() {
+                mosaic_vfm_tiles(&plane, &parts, tile_parts)
+            } else {
+                ([VfmTile { dataset_index: 0, dst: [0; 4], src: [0; 2], img_size: [0; 2] }; 4], 0)
+            };
+            let outcome = self.warp_or_fuse_plane(
+                &plane,
+                &v_tiles[..vn],
+                size,
+                &mut boxes,
+                Some(&orig_areas),
+                cfg,
+                rng,
+                dst,
+                vfm,
+            );
             parts.into_iter().for_each(FetchedSample::recycle);
-            (meta, boxes, outcome)
+            (meta, boxes, outcome?)
         } else {
             let mut tile = LetterboxTile::prepare(fetch(index)?, size);
             let (meta, mut boxes) = (tile.meta, std::mem::take(&mut tile.boxes));
-            let outcome = self.warp_or_fuse_plane(&tile.plane(size), size, &mut boxes, None, cfg, rng, dst);
+            let v_tile = [tile.vfm_tile()];
+            let outcome = self.warp_or_fuse_plane(
+                &tile.plane(size),
+                &v_tile,
+                size,
+                &mut boxes,
+                None,
+                cfg,
+                rng,
+                dst,
+                vfm,
+            );
             tile.recycle();
-            (meta, boxes, outcome)
+            (meta, boxes, outcome?)
         };
 
         match outcome {
-            PlaneOutcome::Fused => Ok(meta.into_produced(boxes)),
-            PlaneOutcome::NeedsCopyPaste(img) => {
-                self.finish_copy_paste_into_planar(cfg, size, meta, img, boxes, len, fetch, rng, dst)
-            }
-            PlaneOutcome::NeedsMixup(img) => {
-                self.finish_mixup_into_planar(cfg, size, meta, img, boxes, len, fetch, rng, dst)
+            PlaneOutcome::Fused(vfm_out) => Ok(meta.into_produced(boxes, vfm_out)),
+            PlaneOutcome::NeedsCopyPaste(img, vfm_out) => self.finish_copy_paste_into_planar(
+                cfg, size, meta, img, boxes, vfm_out, len, fetch, rng, dst, vfm,
+            ),
+            PlaneOutcome::NeedsMixup(img, vfm_out) => {
+                self.finish_mixup_into_planar(cfg, size, meta, img, boxes, vfm_out, len, fetch, rng, dst, vfm)
             }
         }
     }
@@ -571,10 +717,12 @@ impl TrainTransform {
         meta: PrimaryMeta,
         img: Image,
         boxes: Vec<BBox>,
+        mut vfm_out: Option<VfmSample>,
         len: usize,
         fetch: &F,
         rng: &mut Rng,
         dst: &mut PlanarDst<'_>,
+        vfm: Option<&VfmContext<'_>>,
     ) -> Result<ProducedMeta> {
         let donor = match fetch(rng.below(len)) {
             Ok(d) => d.into_fit_rect(size),
@@ -583,16 +731,29 @@ impl TrainTransform {
                 return Err(e);
             }
         };
+        let (donor_idx, donor_sz) = (donor.index(), [donor.image().width, donor.image().height]);
         let mut sample = Sample { image: img, boxes };
-        copy_paste(&mut sample, donor.sample(), &cfg.box_filter(), rng);
+        let mut paste_ops: Option<Vec<PasteOp>> = vfm.is_some().then(Vec::new);
+        copy_paste_recording(&mut sample, donor.sample(), &cfg.box_filter(), rng, paste_ops.as_mut());
         donor.recycle();
         let Sample { mut image, mut boxes } = sample;
-        if self.mosaic && rng.chance(cfg.mixup) {
-            return self.finish_mixup_into_planar(cfg, size, meta, image, boxes, len, fetch, rng, dst);
+        if let (Some(ctx), Some(v), Some(p)) = (vfm, vfm_out.as_mut(), paste_ops.as_deref())
+            && let Err(e) = apply_copy_paste_vfm(ctx, v, donor_idx, donor_sz, p)
+        {
+            buffers::recycle(image.data);
+            return Err(e);
         }
-        PostOps::sample(cfg, &mut boxes, rng).finish_image(&mut image, &mut boxes, rng, dst);
+        if self.mosaic && rng.chance(cfg.mixup) {
+            return self
+                .finish_mixup_into_planar(cfg, size, meta, image, boxes, vfm_out, len, fetch, rng, dst, vfm);
+        }
+        let ops = PostOps::sample(cfg, &mut boxes, rng);
+        ops.finish_image(&mut image, &mut boxes, rng, dst);
         buffers::recycle(image.data);
-        Ok(meta.into_produced(boxes))
+        if let Some(v) = vfm_out.as_mut() {
+            flip_vfm_in_place(v, ops.ud, ops.lr);
+        }
+        Ok(meta.into_produced(boxes, vfm_out))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -603,12 +764,14 @@ impl TrainTransform {
         meta: PrimaryMeta,
         mut img: Image,
         mut boxes: Vec<BBox>,
+        mut vfm_out: Option<VfmSample>,
         len: usize,
         fetch: &F,
         rng: &mut Rng,
         dst: &mut PlanarDst<'_>,
+        vfm: Option<&VfmContext<'_>>,
     ) -> Result<ProducedMeta> {
-        let other = match self.one(cfg, size, rng.below(len), len, fetch, rng) {
+        let (other, other_vfm) = match self.one(cfg, size, rng.below(len), len, fetch, rng, vfm) {
             Ok(o) => o,
             Err(e) => {
                 buffers::recycle(img.data);
@@ -617,10 +780,13 @@ impl TrainTransform {
         };
         let wa = mixup_weight(rng);
         boxes.extend_from_slice(&other.sample.boxes);
+        if let (Some(v), Some(ov)) = (vfm_out.as_mut(), other_vfm.as_ref()) {
+            blend_mixup_vfm(v, ov, wa);
+        }
         let ops = PostOps::sample(cfg, &mut boxes, rng);
         if ops.blur || ops.gray {
             let n = img.data.len().min(other.sample.image.data.len());
-            crate::simd::planar::mixup_blend_u8(&mut img.data[..n], &other.sample.image.data[..n], wa);
+            mixup_blend_u8(&mut img.data[..n], &other.sample.image.data[..n], wa);
             buffers::recycle(other.sample.image.data);
             ops.finish_image(&mut img, &mut boxes, rng, dst);
             buffers::recycle(img.data);
@@ -630,9 +796,13 @@ impl TrainTransform {
             buffers::recycle(img.data);
             ops.erase_planar(dst, &mut boxes, size[0], size[1], rng);
         }
-        Ok(meta.into_produced(boxes))
+        if let Some(v) = vfm_out.as_mut() {
+            flip_vfm_in_place(v, ops.ud, ops.lr);
+        }
+        Ok(meta.into_produced(boxes, vfm_out))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn one<F: Fn(usize) -> Result<FetchedSample>>(
         &self,
         cfg: &AugmentConfig,
@@ -641,18 +811,48 @@ impl TrainTransform {
         len: usize,
         fetch: &F,
         rng: &mut Rng,
-    ) -> Result<Transformed> {
+        vfm: Option<&VfmContext<'_>>,
+    ) -> Result<(Transformed, Option<VfmSample>)> {
         let [ow, oh] = out;
         if self.mosaic && rng.chance(cfg.mosaic) {
             let (parts, meta) = fetch_mosaic_parts(index, len, out, fetch, rng)?;
-            let sample = mosaic_affine_rect(
+            let (plane, mut boxes, orig_areas, tile_parts) = mosaic_plane_rect_parts(
                 [parts[0].sample(), parts[1].sample(), parts[2].sample(), parts[3].sample()],
                 out,
-                cfg,
                 rng,
             );
+            let m = random_affine_matrix(plane.width, plane.height, ow, oh, cfg, rng);
+            let is_id = m.is_identity() && (plane.width, plane.height) == (ow, oh);
+            let image = if is_id {
+                plane.render()
+            } else {
+                transform_boxes_in_place(
+                    &mut boxes,
+                    Some(&orig_areas),
+                    plane.width,
+                    plane.height,
+                    &m,
+                    ow,
+                    oh,
+                    &cfg.box_filter(),
+                );
+                warp_plane(&plane, &m, ow, oh)
+            };
+            let vfm_out = vfm
+                .map(|ctx| {
+                    let (v_tiles, vn) = mosaic_vfm_tiles(&plane, &parts, tile_parts);
+                    warp_vfm_from_tiles(ctx, &v_tiles[..vn], &m, out, false, false)
+                })
+                .transpose();
             parts.into_iter().for_each(FetchedSample::recycle);
-            Ok(meta.into_transformed(sample))
+            let vfm_out = match vfm_out {
+                Ok(v) => v,
+                Err(e) => {
+                    buffers::recycle(image.data);
+                    return Err(e);
+                }
+            };
+            Ok((meta.into_transformed(Sample { image, boxes }), vfm_out))
         } else {
             let mut tile = LetterboxTile::prepare(fetch(index)?, out);
             let (meta, mut boxes) = (tile.meta, std::mem::take(&mut tile.boxes));
@@ -664,148 +864,22 @@ impl TrainTransform {
                 transform_boxes_in_place(&mut boxes, None, ow, oh, &m, ow, oh, &cfg.box_filter());
                 warp_plane(&plane, &m, ow, oh)
             };
+            let vfm_out = vfm
+                .map(|ctx| warp_vfm_from_tiles(ctx, &[tile.vfm_tile()], &m, out, false, false))
+                .transpose();
             tile.recycle();
-            Ok(meta.into_transformed(Sample { image, boxes }))
+            let vfm_out = match vfm_out {
+                Ok(v) => v,
+                Err(e) => {
+                    buffers::recycle(image.data);
+                    return Err(e);
+                }
+            };
+            Ok((meta.into_transformed(Sample { image, boxes }), vfm_out))
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::augment::mosaic_affine;
-    use crate::dataset::{InMemoryDataset, Split};
-
-    #[test]
-    fn mosaic_drops_outer_edge_sliver_and_planar_matches_apply_bit_exact() {
-        let s = 400u32;
-        let cfg = AugmentConfig {
-            mosaic: 1.0,
-            mixup: 0.0,
-            hsv: [0.0; 3],
-            fliplr: 0.0,
-            flipud: 0.0,
-            scale: 0.5,
-            translate: 0.0,
-            degrees: 0.0,
-            shear: 0.0,
-            ..AugmentConfig::default()
-        };
-        let sliver_samples = |xc: i64, yc: i64| {
-            let (x1b, y1b) = ((s as i64 - xc) as f32, (s as i64 - yc) as f32);
-            let empty = |c: [u8; 3]| Sample { image: Image::new(s, s, c), boxes: vec![] };
-            [
-                Sample {
-                    image: Image::new(s, s, [200, 40, 40]),
-                    boxes: vec![
-                        BBox::from_pixel_xyxy(0, [0.0, y1b + 20.0, x1b + 6.0, y1b + 160.0], s, s),
-                        BBox::from_pixel_xyxy(1, [x1b + 40.0, y1b + 40.0, x1b + 140.0, y1b + 140.0], s, s),
-                    ],
-                },
-                empty([40, 200, 40]),
-                empty([40, 40, 200]),
-                empty([180, 180, 40]),
-            ]
-        };
-        let find_seed = |skip_tt: bool| {
-            (0u64..10_000)
-                .find_map(|seed| {
-                    let mut r = Rng::new(seed);
-                    if skip_tt {
-                        let _ = (r.chance(cfg.mosaic), r.below(4), r.below(4), r.below(4));
-                    }
-                    let (xc, yc) = (
-                        r.uniform(s as f32 * 0.5, s as f32 * 1.5) as i64,
-                        r.uniform(s as f32 * 0.5, s as f32 * 1.5) as i64,
-                    );
-                    let _ = r.uniform(-cfg.degrees, cfg.degrees);
-                    let scale = r.uniform(1.0 - cfg.scale, 1.0 + cfg.scale);
-                    (xc <= 240 && yc <= 240 && scale <= 0.55).then_some((seed, xc, yc))
-                })
-                .expect("seed with outer crop and scale <= 0.55")
-        };
-
-        let (seed, xc, yc) = find_seed(false);
-        let parts = sliver_samples(xc, yc);
-        let direct =
-            mosaic_affine([&parts[0], &parts[1], &parts[2], &parts[3]], s, &cfg, &mut Rng::new(seed));
-        assert_eq!((direct.boxes.len(), direct.boxes[0].class), (1, 1));
-
-        let (tt_seed, mxc, myc) = find_seed(true);
-        let make_ds = |samples: [Sample; 4]| InMemoryDataset {
-            samples: samples.to_vec(),
-            classes: vec!["sliver".into(), "normal".into()],
-            split: Split::Train,
-        };
-        let applied = TrainTransform::train(s, cfg, 0, 0)
-            .apply_dataset(&make_ds(sliver_samples(mxc, myc)), 0, &mut Rng::new(tt_seed))
-            .unwrap();
-        assert!(
-            applied.sample.boxes.iter().all(|b| b.class != 0)
-                && applied.sample.boxes.iter().any(|b| b.class == 1)
-        );
-
-        let ds = make_ds(parts);
-        for aug in [
-            cfg,
-            AugmentConfig { degrees: 12.0, shear: 4.0, fliplr: 0.5, flipud: 0.5, ..cfg },
-            AugmentConfig { mixup: 1.0, degrees: 8.0, fliplr: 0.5, ..cfg },
-            AugmentConfig { mosaic: 0.0, degrees: 10.0, shear: 3.0, ..cfg },
-            AugmentConfig { copy_paste: 1.0, degrees: 8.0, fliplr: 0.5, flipud: 0.5, ..cfg },
-            AugmentConfig { copy_paste: 1.0, mixup: 1.0, fliplr: 0.5, ..cfg },
-            AugmentConfig { blur_prob: 1.0, fliplr: 0.5, flipud: 0.5, ..cfg },
-            AugmentConfig { gray_prob: 1.0, hsv: [0.015, 0.7, 0.4], fliplr: 0.5, ..cfg },
-            AugmentConfig { erasing_prob: 1.0, fliplr: 0.5, flipud: 0.5, ..cfg },
-            AugmentConfig {
-                copy_paste: 1.0,
-                mixup: 1.0,
-                blur_prob: 1.0,
-                gray_prob: 1.0,
-                erasing_prob: 1.0,
-                hsv: [0.015, 0.7, 0.4],
-                degrees: 6.0,
-                fliplr: 0.5,
-                flipud: 0.5,
-                ..cfg
-            },
-        ] {
-            let tf = TrainTransform::train(s, aug, 0, 0);
-            for size in [[s, s], [s, s / 2], [s / 2, s]] {
-                let plane = (size[0] * size[1]) as usize;
-                let mut rng_apply = Rng::new(42);
-                let want = if size == [s, s] {
-                    tf.apply_dataset(&ds, 0, &mut rng_apply)
-                } else {
-                    tf.apply_dataset_rect(size, &ds, 0, &mut rng_apply)
-                }
-                .unwrap();
-                let (mut r, mut g, mut b) = (vec![0u8; plane], vec![0u8; plane], vec![0u8; plane]);
-                let mut rng_planar = Rng::new(42);
-                let meta = tf
-                    .apply_into_planar(
-                        size,
-                        0,
-                        ds.len(),
-                        &|i| ds.get(i).map(|sm| FetchedSample::decoded(i, sm)),
-                        &mut rng_planar,
-                        &mut PlanarDst::U8 { r: &mut r, g: &mut g, b: &mut b },
-                    )
-                    .unwrap();
-                assert_eq!(rng_apply.next_u64(), rng_planar.next_u64(), "rng stream diverged for {aug:?}");
-                assert_eq!(meta.boxes.len(), want.sample.boxes.len());
-                for (gb, wb) in meta.boxes.iter().zip(&want.sample.boxes) {
-                    assert_eq!(gb.class, wb.class);
-                    assert_eq!(
-                        [gb.cx.to_bits(), gb.cy.to_bits(), gb.w.to_bits(), gb.h.to_bits()],
-                        [wb.cx.to_bits(), wb.cy.to_bits(), wb.w.to_bits(), wb.h.to_bits()],
-                    );
-                }
-                let pixels = want.sample.image.data.as_chunks::<3>().0;
-                assert_eq!(pixels.len(), plane);
-                for (i, px) in pixels.iter().enumerate() {
-                    assert_eq!([r[i], g[i], b[i]], *px, "{size:?} at pixel {i} for {aug:?}");
-                }
-            }
-        }
-    }
-}
+#[path = "pipeline_tests.rs"]
+mod tests;

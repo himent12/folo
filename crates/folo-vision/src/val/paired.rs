@@ -324,6 +324,9 @@ mod tests {
                     .map(|index| ImageMeta { index, orig_size: [2, 1], ratio: [1.; 2], pad: [0.; 2] })
                     .collect(),
                 targets: vec![],
+                vfm_target: None,
+                vfm_mask: None,
+                vfm_shape: None,
             };
             select_pixels(&mut batch, &[false, true, true, false, true]).unwrap();
             assert_eq!(batch.shape, [3, 3, 1, 2]);

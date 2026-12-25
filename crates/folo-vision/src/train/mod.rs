@@ -254,8 +254,8 @@ impl Trainer {
     pub fn param_groups(&self) -> &[folo_nn::optim::ParamGroup] {
         self.opt.groups()
     }
-    /// Training-only distillation projection adapters (`distill_adapter.*`), if CWD or cross-scale
-    /// CrossKD adapters are active.
+    /// Training-only distillation projection adapters (`distill_adapter.*`), if CWD, cross-scale
+    /// CrossKD, or VFM P5 adapters are active.
     pub fn distill_adapters(&self) -> Option<&crate::loss::distill::DistillAdapters> {
         self.distill_adapters.as_ref()
     }

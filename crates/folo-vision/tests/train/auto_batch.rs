@@ -108,6 +108,15 @@ fn analytic_footprint_auto_batch_plans_limits_and_validation() {
             .distill_cwd
     );
 
+    // Standalone VFM P5 distillation adds adapter fixed bytes and P5 cosine working memory without a teacher.
+    let no_vfm = estimate_training_footprint(&req_with("folo2-l", |r| r.amp = true)).unwrap();
+    let with_vfm = estimate_training_footprint(&req_with("folo2-l", |r| {
+        r.amp = true;
+        r.distill_vfm_channels = Some(384);
+    }))
+    .unwrap();
+    assert!(with_vfm.fixed_bytes > no_vfm.fixed_bytes && with_vfm.per_sample_bytes > no_vfm.per_sample_bytes);
+
     // Table-driven plan cases: VRAM, storage binding, max buffer, unbounded, max_batch cap, OOM, reclaim, AMP high-res, non-divisible nbs
     let req = base_auto_batch_req("folo-n");
     let nfp = estimate_training_footprint(&req).unwrap();

@@ -83,6 +83,7 @@ pub mod split;
 mod stats;
 pub mod synthetic;
 pub mod unfinished;
+pub mod vfm;
 pub mod warp;
 pub mod world;
 
@@ -127,3 +128,4 @@ pub use split::{
     write_split,
 };
 pub use stats::{BOX_SIZE_EDGES, BOXES_PER_IMAGE_EDGES, DatasetStats, Histogram};
+pub use vfm::{VFM_P5_STRIDE, VfmLoc, VfmMeta, VfmSample, VfmStore};

@@ -76,6 +76,16 @@ pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfi
     let prev_optimizer = cfg.optimizer;
     let mut explicit_keys = std::collections::HashSet::new();
     let mut v = serde_json::to_value(&cfg).expect("configs serialize");
+    let sets_vfm_dir = sets.iter().any(|s| {
+        s.split_once('=').is_some_and(|(k, raw)| match k.trim() {
+            "distill.vfm_dir" => true,
+            "distill" => serde_json::from_str::<serde_json::Value>(raw.trim())
+                .ok()
+                .and_then(|val| val.as_object().map(|obj| obj.contains_key("vfm_dir")))
+                .unwrap_or(false),
+            _ => false,
+        })
+    });
     // Seed skip-if-none keys so `--set` can address them while keeping default checkpoint JSON clean.
     if let Some(root) = v.as_object_mut() {
         for key in [
@@ -97,6 +107,11 @@ pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfi
             root.entry(key).or_insert(serde_json::Value::Null);
         }
         root.entry("save_every_steps").or_insert_with(|| json!(0u64));
+        if sets_vfm_dir {
+            root.entry("distill").or_insert_with(|| {
+                serde_json::to_value(folo_vision::DistillConfig::default()).expect("distill serializes")
+            });
+        }
         if let Some(loss) = root.get_mut("loss").and_then(serde_json::Value::as_object_mut) {
             loss.entry("golsd_weight").or_insert_with(|| json!(0.0));
             loss.entry("golsd_temp").or_insert_with(|| json!(2.0));
@@ -116,6 +131,8 @@ pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfi
             distill
                 .entry("cwd_temperature")
                 .or_insert_with(|| json!(folo_vision::loss::distill::DEFAULT_CWD_TEMPERATURE));
+            distill.entry("vfm_dir").or_insert(serde_json::Value::Null);
+            distill.entry("vfm_gain").or_insert_with(|| json!(0.0));
         }
     }
     for s in sets {

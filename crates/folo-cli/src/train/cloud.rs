@@ -37,6 +37,7 @@ const LOCAL_ONLY_FLAGS: &[&str] = &[
     "workers",
     "cache",
     "teacher",
+    "vfm_dir",
     "set",
     "device",
     "lrf",

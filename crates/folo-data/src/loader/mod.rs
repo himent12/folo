@@ -8,6 +8,8 @@
 
 mod canvas;
 mod pool;
+#[cfg(test)]
+mod tests;
 
 use canvas::Canvases;
 pub use pool::BatchRecycler;
@@ -20,6 +22,7 @@ use crate::par;
 use crate::ram_cache::{CacheMode, RamCache};
 use crate::rng::Rng;
 use crate::simd::PlanarDst;
+use crate::vfm::{VfmContext, VfmLoc, VfmStore, check_vfm_output_size, collate_vfm};
 use crossbeam_channel::{Receiver, bounded, unbounded};
 use pool::{BatchAlloc, BatchBufPool, Slot};
 use std::collections::BTreeMap;
@@ -63,6 +66,9 @@ pub struct LoaderConfig {
     /// Number of consecutive batches to hold each sampled multi-scale resolution (default `1`, resample
     /// every batch; must be `>= 1`). Ignored when `multi_scale == 0.0`.
     pub multi_scale_interval: usize,
+    /// Optional precomputed VFM feature bank for exact augmentation-aligned stride-32 (`P5`) feature targets.
+    /// `None` (default) incurs zero overhead and leaves [`Batch::vfm_target`] / [`Batch::vfm_mask`] `None`.
+    pub vfm: Option<Arc<VfmStore>>,
 }
 
 impl Default for LoaderConfig {
@@ -81,6 +87,7 @@ impl Default for LoaderConfig {
             cache: CacheMode::None,
             multi_scale: 0.0,
             multi_scale_interval: 1,
+            vfm: None,
         }
     }
 }
@@ -181,6 +188,15 @@ pub struct Batch {
     pub targets: Vec<[f32; 6]>,
     /// Per image: dataset index, original size, letterbox ratio and pad.
     pub meta: Vec<ImageMeta>,
+    /// Optional aligned stride-32 P5 VFM target features (`[B, C_vfm, H/32, W/32]` contiguous `f32`, NCHW)
+    /// when [`LoaderConfig::vfm`] is set; `None` otherwise.
+    pub vfm_target: Option<Vec<f32>>,
+    /// Optional aligned stride-32 P5 VFM valid mask (`[B, 1, H/32, W/32]` contiguous `f32`, `1.0` valid / `0.0` pad
+    /// or missing image) when [`LoaderConfig::vfm`] is set; `None` otherwise.
+    pub vfm_mask: Option<Vec<f32>>,
+    /// Shape `[B, C_vfm, H/32, W/32]` of [`Batch::vfm_target`] (and `[B, 1, H/32, W/32]` of [`Batch::vfm_mask`]),
+    /// `None` when [`LoaderConfig::vfm`] is unset.
+    pub vfm_shape: Option<[usize; 4]>,
 }
 
 impl Batch {
@@ -219,6 +235,8 @@ struct Shared {
     ram: Option<RamCache>,
     /// Reusable batch pixel buffers shared across batches and epochs of this loader.
     batch_pool: Arc<BatchBufPool>,
+    /// Pre-resolved `dataset_index -> Option<VfmLoc>` lookup table when `cfg.vfm` is `Some`.
+    vfm_slots: Option<Box<[Option<VfmLoc>]>>,
 }
 
 /// Maximum consecutive substitutes tried for an unreadable image.
@@ -284,8 +302,19 @@ impl Shared {
         dst: &mut PlanarDst<'_>,
     ) -> Result<ProducedMeta> {
         let mut rng = Rng::derive(&[self.cfg.seed, epoch as u64, pos as u64]);
-        let run =
-            || transform.apply_into_planar(size, index, self.ds.len(), &|i| self.fetch(i), &mut rng, dst);
+        let lookup = |i: usize| self.vfm_slots.as_deref().and_then(|s| s.get(i).copied().flatten());
+        let vfm_ctx = self.cfg.vfm.as_deref().map(|store| VfmContext { store, lookup: &lookup });
+        let run = || {
+            transform.apply_into_planar(
+                size,
+                index,
+                self.ds.len(),
+                &|i| self.fetch(i),
+                &mut rng,
+                dst,
+                vfm_ctx.as_ref(),
+            )
+        };
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or_else(|p| {
             let msg = p
                 .downcast_ref::<&str>()
@@ -377,6 +406,15 @@ impl DataLoader {
         if ds.is_empty() {
             return Err(DataError::Config("dataset is empty".into()));
         }
+        if cfg.vfm.is_some() {
+            check_vfm_output_size(output_size)?;
+        }
+        let vfm_slots = cfg.vfm.as_deref().map(|store| {
+            (0..ds.len())
+                .map(|i| ds.image_path(i).and_then(|p| store.lookup_path(p)))
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        });
         let [max_w, max_h] = if ow == oh && cfg.multi_scale > 0.0 {
             let s = multi_scale_bounds(cfg.imgsz, cfg.multi_scale).1.max(cfg.imgsz);
             [s, s]
@@ -421,6 +459,7 @@ impl DataLoader {
                 failures: Mutex::new(BTreeMap::new()),
                 ram,
                 batch_pool: Arc::new(BatchBufPool::new(reserve_cap)),
+                vfm_slots,
             }),
         })
     }
@@ -784,9 +823,11 @@ fn finish_batch(items: &mut Vec<DoneSample>) -> Batch {
     let total_boxes: usize = items.iter().map(|item| item.meta.boxes.len()).sum();
     let mut targets = Vec::with_capacity(total_boxes);
     let mut meta = Vec::with_capacity(n);
+    let mut vfm_samples = Vec::with_capacity(n);
     let mut last_alloc: Option<Arc<BatchAlloc>> = None;
-    for (k, item) in items.drain(..).enumerate() {
+    for (k, mut item) in items.drain(..).enumerate() {
         push_sample_meta(&mut targets, &mut meta, k, &item.meta);
+        vfm_samples.push(item.meta.vfm.take());
         last_alloc = Some(item.slot.into_alloc());
     }
     let alloc = Arc::into_inner(last_alloc.expect("non-empty batch"))
@@ -795,7 +836,8 @@ fn finish_batch(items: &mut Vec<DoneSample>) -> Batch {
     let (w, h) = (w_u32 as usize, h_u32 as usize);
     let (images, images_u8) = alloc.into_vecs();
     debug_assert_eq!(images.len().max(images_u8.len()), n * 3 * h * w);
-    Batch { images, images_u8, shape: [n, 3, h, w], targets, meta }
+    let (vfm_target, vfm_mask, vfm_shape) = collate_vfm(&vfm_samples);
+    Batch { images, images_u8, shape: [n, 3, h, w], targets, meta, vfm_target, vfm_mask, vfm_shape }
 }
 
 /// Iterator over one epoch's batches. Dropping it stops the workers and joins them.
@@ -855,6 +897,7 @@ impl Iterator for EpochIter {
                 };
                 let mut targets = Vec::new();
                 let mut meta = Vec::with_capacity(n);
+                let mut vfm_samples = Vec::with_capacity(n);
                 let mut err = None;
                 for (k, p) in (lo..hi).enumerate() {
                     let mut dst = if shared.cfg.u8_images {
@@ -863,7 +906,10 @@ impl Iterator for EpochIter {
                         PlanarDst::from_f32_div255(&mut images[k * 3 * plane..(k + 1) * 3 * plane], plane)
                     };
                     match shared.produce_into(transform, size, *epoch, *offset + p, order[p], &mut dst) {
-                        Ok(m) => push_sample_meta(&mut targets, &mut meta, k, &m),
+                        Ok(mut m) => {
+                            push_sample_meta(&mut targets, &mut meta, k, &m);
+                            vfm_samples.push(m.vfm.take());
+                        }
                         Err(e) if err.is_none() => err = Some(e),
                         Err(_) => {}
                     }
@@ -873,7 +919,19 @@ impl Iterator for EpochIter {
                         shared.batch_pool.put_vecs(images, images_u8);
                         Err(e)
                     }
-                    None => Ok(Batch { images, images_u8, shape: [n, 3, h, w], targets, meta }),
+                    None => {
+                        let (vfm_target, vfm_mask, vfm_shape) = collate_vfm(&vfm_samples);
+                        Ok(Batch {
+                            images,
+                            images_u8,
+                            shape: [n, 3, h, w],
+                            targets,
+                            meta,
+                            vfm_target,
+                            vfm_mask,
+                            vfm_shape,
+                        })
+                    }
                 }
             }
             Inner::Threads { rx, .. } => match rx.as_ref()?.recv() {
@@ -906,69 +964,6 @@ impl Drop for EpochIter {
             for t in threads.drain(..) {
                 let _ = t.join();
             }
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::dataset::{InMemoryDataset, Split};
-    use crate::image::{Image, Sample};
-
-    fn tiny_ds(n: usize) -> Arc<dyn Dataset> {
-        let samples = (0..n)
-            .map(|k| Sample {
-                image: Image { width: 32, height: 32, data: vec![(k * 17) as u8; 32 * 32 * 3] },
-                boxes: Vec::new(),
-            })
-            .collect();
-        Arc::new(InMemoryDataset { samples, classes: vec!["obj".into()], split: Split::Train })
-    }
-
-    #[test]
-    fn multi_scale_interval_holds_constant_and_is_worker_deterministic() {
-        for b in 0..16 {
-            assert_eq!(multi_scale_imgsz_at(640, 0.25, 1, 7, 0, b), multi_scale_imgsz(640, 0.25, 7, 0, b));
-            assert_eq!(
-                multi_scale_imgsz_at(640, 0.25, 4, 7, 0, b),
-                multi_scale_imgsz(640, 0.25, 7, 0, b / 4)
-            );
-        }
-        let ds = tiny_ds(24);
-        assert!(
-            DataLoader::new(ds.clone(), LoaderConfig { multi_scale_interval: 0, ..Default::default() })
-                .is_err()
-        );
-        let base = LoaderConfig {
-            batch_size: 2,
-            imgsz: 128,
-            workers: 0,
-            seed: 42,
-            multi_scale: 0.5,
-            multi_scale_interval: 4,
-            augment: None,
-            ..Default::default()
-        };
-        let sync_batches: Vec<Batch> =
-            DataLoader::new(ds.clone(), base.clone()).unwrap().epoch(0).map(Result::unwrap).collect();
-        assert_eq!(sync_batches.len(), 12);
-        for (b_idx, batch) in sync_batches.iter().enumerate() {
-            let want = multi_scale_imgsz_at(128, 0.5, 4, 42, 0, b_idx) as usize;
-            assert_eq!(batch.shape, [2, 3, want, want]);
-        }
-        for block in sync_batches.as_chunks::<4>().0 {
-            assert!(block.iter().all(|b| b.shape[2..] == block[0].shape[2..]));
-        }
-        let distinct: std::collections::BTreeSet<_> = sync_batches.iter().map(|b| b.shape[2]).collect();
-        assert!(distinct.len() >= 2, "expected multiple scale buckets across blocks, got {distinct:?}");
-        for workers in [1, 2, 4] {
-            let got: Vec<Batch> = DataLoader::new(ds.clone(), LoaderConfig { workers, ..base.clone() })
-                .unwrap()
-                .epoch(0)
-                .map(Result::unwrap)
-                .collect();
-            assert_eq!(got, sync_batches, "workers={workers}");
         }
     }
 }

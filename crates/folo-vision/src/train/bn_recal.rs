@@ -126,6 +126,7 @@ pub fn recalibrate_bn_stats(
             cache: folo_data::CacheMode::None,
             multi_scale: 0.0,
             multi_scale_interval: 1,
+            vfm: None,
         },
     )?;
 
