@@ -304,9 +304,12 @@ Resuming requires the saved group size. Using the model as starting weights perm
   `TrainConfig.ema_bn_recalibrate_batches`).
 - **Floor Conv+BN Gauge Normalization (`train/gauge.rs`):** opt-in (`TrainConfig.gauge_norm`), applied once at setup
   when a new run starts from transferred weights (skipped on checkpoint resume) via `apply_floor_gauge_norm`. For every
-  unfused, bias-free `F32` `ConvBnAct` output channel with `1e-4 < ‖W_c‖₂ < √2`, it rescales `W_c` and `running_mean`
-  by `α_c = clamp(√2 / ‖W_c‖₂, 1.0, 4.0)` and sets `running_var` to `α_c² · (v_c + ε) − ε` without altering `γ` or `β`,
-  preserving eval-mode forward outputs while undoing coupled weight-decay filter shrinkage.
+  unfused, bias-free `F32` `ConvBnAct` layer and every unfused `F32` FOLO v2 `WsQARepConv3x3` block (using each output
+  channel's equivalent folded `3×3` filter norm `‖W_eff[c]‖₂` across `w3x3`, padded `w1x3`/`w3x1`/`w1x1`, and optional
+  diagonal `gamma_id`), any live channel with `1e-4 < ‖W_c‖₂ < √2` scales all active linear branches (including
+  `gamma_id[c]`) and `running_mean` by `α_c = clamp(√2 / ‖W_c‖₂, 1.0, 4.0)` and sets `running_var` to
+  `α_c² · (v_c + ε) − ε` without altering `γ` or `β`, preserving eval-mode forward outputs and fused weights while
+  undoing coupled weight-decay filter shrinkage (batched via `folo_gpu::download_many` on GPU).
 - **Differential backbone LR & backbone freeze (`train/setup.rs`, `train/epoch.rs`):** opt-in
   `TrainConfig.backbone_lr_scale` (default `1.0`, must be finite and `> 0`) splits `backbone.*` parameters into
   `<group>.backbone` groups at `base_lr * backbone_lr_scale` (also scaling `bias.backbone`'s warmup start from

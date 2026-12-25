@@ -4,8 +4,9 @@
 use std::sync::Arc;
 
 use crate::common::{
-    assert_close_scale, cpu_tiny_train_cfg, f32s, gpu_dev, gpu_lock, on_dev, save_v1_weights, shapes_cfg,
-    synth_train_data,
+    assert_ckpts_eq, assert_close_scale, cpu_tiny_train_cfg, f32s, frontier_v2_gauge_fixture,
+    gauge_channel_norms, gpu_dev, gpu_lock, log_messages, max_abs_diff, on_dev, save_v1_weights, shapes_cfg,
+    synth_train_data, train_opts,
 };
 use crate::resume;
 use folo_core::rng::Rng;
@@ -26,8 +27,9 @@ use folo_vision::loss::{
     DistillAssignment, ImageTargets, LossConfig, assign_batch, assign_batch_device, detection_loss,
     detection_loss_for_distill, detection_loss_host, loss_with_assignment,
 };
-use folo_vision::model::FoloModel;
-use folo_vision::train::{GAUGE_TARGET_NORM, OptimizerChoice, apply_floor_gauge_norm};
+use folo_vision::model::v2::{FoloV2Config, FoloV2Model};
+use folo_vision::model::{FoloModel, HeadMode};
+use folo_vision::train::{GAUGE_TARGET_NORM, GaugeNormReport, OptimizerChoice, apply_floor_gauge_norm};
 use folo_vision::{TrainConfig, TrainData, TrainOptions, Trainer};
 
 struct MapGrads(Vec<(folo_core::TensorId, Tensor)>);
@@ -218,6 +220,7 @@ fn wave7_math_mal_nwd_bckd_eps_free_and_floor_gauge_norm() {
     let (before, before_n) = (model.forward(&gx).unwrap(), conv_bn_channel_norms(&model));
     let report = apply_floor_gauge_norm(&model).unwrap();
     assert!(report.layers_visited >= 70 && report.channels_rescaled > 100);
+    assert_eq!((report.rep_layers_visited, report.rep_layers_rescaled), (0, 0));
     let (after, after_n) = (model.forward(&gx).unwrap(), conv_bn_channel_norms(&model));
     assert_close_scale(&f32s(&after.box_raw), &f32s(&before.box_raw), 1e-4, 1e-4, "gauge box");
     assert_close_scale(&f32s(&after.cls_raw), &f32s(&before.cls_raw), 1e-4, 1e-4, "gauge cls");
@@ -568,4 +571,162 @@ fn wave7_safety_validation_resume_and_gpu_distill_regressions() {
     );
     run_nf("gpu:0");
     let _ = detection_loss(&bx, &cl, &anchors, &targets, &cfg).unwrap();
+}
+
+#[test]
+fn floor_gauge_norm_folo2_frontier_cpu_fuse_legacy_and_trainer_determinism() {
+    // 1. Full Frontier FoloV2Model (wide_p5, spatial_pe, area_attn, aifi=1, fdr_loops=2, fdr_cls_ctx,
+    //    mhc_neck, iou_head, o2o): eval() parity < 1e-5, W_eff norm lift, and fuse() parity < 1e-5.
+    let mut model = frontier_v2_gauge_fixture(401);
+    let fused_before = model.fused_eval_clone().unwrap();
+    let x = Tensor::randn([1, 3, 64, 64], 0.0, 1.0, &mut Rng::seed(402));
+    let (o2m_before, o2o_before, (cba_before, rep_before)) = {
+        let _g = folo_core::no_grad();
+        (
+            model.forward_head(&x, HeadMode::O2m).unwrap(),
+            model.forward_head(&x, HeadMode::O2o).unwrap(),
+            gauge_channel_norms(&model),
+        )
+    };
+    let report = apply_floor_gauge_norm(&model).unwrap();
+    assert!(
+        report.rep_layers_visited >= 22
+            && report.rep_layers_rescaled == report.rep_layers_visited
+            && report.layers_visited > report.rep_layers_visited + 25
+            && report.channels_rescaled > 500,
+        "unexpected report: {report:?}"
+    );
+    let (o2m_after, o2o_after, (cba_after, rep_after)) = {
+        let _g = folo_core::no_grad();
+        (
+            model.forward_head(&x, HeadMode::O2m).unwrap(),
+            model.forward_head(&x, HeadMode::O2o).unwrap(),
+            gauge_channel_norms(&model),
+        )
+    };
+    for (tag, a, b) in [
+        ("o2m box", &o2m_after.box_raw, &o2m_before.box_raw),
+        ("o2m cls", &o2m_after.cls_raw, &o2m_before.cls_raw),
+        ("o2m iou", o2m_after.iou_raw.as_ref().unwrap(), o2m_before.iou_raw.as_ref().unwrap()),
+        ("o2o cls", &o2o_after.cls_raw, &o2o_before.cls_raw),
+    ] {
+        let diff = max_abs_diff(a, b);
+        assert!(diff < 1e-5, "Frontier FoloV2Model {tag} eval diff {diff:.3e} >= 1e-5");
+    }
+    for (tag, before, after) in
+        [("ConvBnAct", &cba_before, &cba_after), ("WsQARepConv3x3", &rep_before, &rep_after)]
+    {
+        assert!(!before.is_empty());
+        for (i, (&b, &a)) in before.iter().zip(after).enumerate() {
+            let want = if b <= 1e-4 || b >= GAUGE_TARGET_NORM { b } else { (b * 4.0).min(GAUGE_TARGET_NORM) };
+            assert!(
+                (a - want).abs() <= 1e-4 * want.max(1.0),
+                "{tag}[{i}]: before={b}, after={a}, want={want}"
+            );
+        }
+    }
+    model.fuse().unwrap();
+    for (before_t, after_t) in fused_before.named_tensors().iter().zip(model.named_tensors()) {
+        assert_eq!(before_t.name, after_t.name);
+        let diff = max_abs_diff(&before_t.tensor, &after_t.tensor);
+        assert!(diff < 1e-5, "fused tensor `{}` diff {diff:.3e} >= 1e-5", before_t.name);
+    }
+    assert_eq!(apply_floor_gauge_norm(&model).unwrap(), GaugeNormReport::default());
+
+    // 2. Legacy spec: 2 (`Stage2V2::RepList`) visits stage2 WsQARepConv3x3 layers and preserves eval().
+    let legacy =
+        FoloV2Model::with_rng(FoloV2Config::new("n", 3).unwrap().with_spec(2), &mut Rng::seed(403)).unwrap();
+    legacy.eval();
+    {
+        let _g = folo_core::no_grad();
+        for rep in legacy.backbone.stage2.reps() {
+            let b = rep.branches.as_ref().unwrap();
+            for w in [&b.w3x3, &b.w1x3, &b.w3x1, &b.w1x1] {
+                w.copy_from(&w.mul_scalar(0.35).unwrap()).unwrap();
+            }
+            if let Some(g) = &b.gamma_id {
+                g.copy_from(&g.mul_scalar(0.35).unwrap()).unwrap();
+            }
+        }
+    }
+    let y0 = {
+        let _g = folo_core::no_grad();
+        legacy.forward(&x).unwrap()
+    };
+    let legacy_rep = apply_floor_gauge_norm(&legacy).unwrap();
+    assert!(legacy_rep.rep_layers_visited >= 20 && legacy_rep.rep_layers_rescaled > 0);
+    let y1 = {
+        let _g = folo_core::no_grad();
+        legacy.forward(&x).unwrap()
+    };
+    assert!(max_abs_diff(&y1.box_raw, &y0.box_raw) < 1e-5);
+    assert!(max_abs_diff(&y1.cls_raw, &y0.cls_raw) < 1e-5);
+
+    // 3. Trainer with `--weights` + `gauge_norm = true` on `folo2-n` rescales `WsQARepConv3x3` layers
+    //    and stays bit-exact deterministic across repeated runs with the same seed.
+    let src_file = TestFile::new("gauge-v2-xfer", "src_v2.folo");
+    let mut src_model =
+        FoloV2Model::with_rng(FoloV2Config::new("n", 2).unwrap(), &mut Rng::seed(404)).unwrap();
+    src_model.set_classes(vec!["circle".into(), "square".into()]).unwrap();
+    {
+        let _g = folo_core::no_grad();
+        src_model.for_each_module(&mut |_, m| {
+            if let Some(rep) =
+                (m as &dyn std::any::Any).downcast_ref::<folo_vision::model::v2::WsQARepConv3x3>()
+                && let Some(b) = &rep.branches
+            {
+                for w in [&b.w3x3, &b.w1x3, &b.w3x1, &b.w1x1] {
+                    w.copy_from(&w.mul_scalar(0.4).unwrap()).unwrap();
+                }
+                if let Some(g) = &b.gamma_id {
+                    g.copy_from(&g.mul_scalar(0.4).unwrap()).unwrap();
+                }
+            }
+        });
+    }
+    let (_, src_rep_norms) = gauge_channel_norms(&src_model);
+    assert!(src_rep_norms.iter().all(|&n| n < GAUGE_TARGET_NORM));
+    src_model.save(&src_file).unwrap();
+
+    let mut s = shapes_cfg(4, 2, 64, 19, &["circle", "square"]);
+    s.max_objects = 2;
+    let td = synth_train_data(&s);
+    let cfg = TrainConfig {
+        arch: "folo2-n".into(),
+        epochs: 1,
+        gauge_norm: true,
+        seed: 42,
+        ..cpu_tiny_train_cfg(1)
+    };
+    let dir1 = TestDir::new("gauge-v2-det1");
+    let dir2 = TestDir::new("gauge-v2-det2");
+    let (opts1, log1) = train_opts(Some(dir1.path()));
+    let (opts2, _) = train_opts(Some(dir2.path()));
+    let mut tr1 = Trainer::new(
+        cfg.clone(),
+        td.clone(),
+        TrainOptions { weights: Some(src_file.path().to_path_buf()), ..opts1 },
+    )
+    .unwrap();
+    let (_, post_setup_rep_norms) = gauge_channel_norms(tr1.detector());
+    assert_eq!(post_setup_rep_norms.len(), src_rep_norms.len());
+    for (&b, &a) in src_rep_norms.iter().zip(&post_setup_rep_norms) {
+        if b > 1e-4 {
+            let want = (b * 4.0).min(GAUGE_TARGET_NORM);
+            assert!((a - want).abs() <= 1e-4 * want.max(1.0), "setup rep norm: {b} -> {a} (want {want})");
+        }
+    }
+    let sum1 = tr1.run().unwrap();
+    assert!(sum1.epochs_completed == 1 && sum1.epochs[0].train_loss.total.is_finite());
+    let logs = log_messages(&log1);
+    assert!(
+        logs.iter().any(|m| m.contains("floor gauge norm:") && m.contains("WS-QARepConv3x3")),
+        "expected WS-QARepConv3x3 in gauge norm log, got: {logs:?}"
+    );
+
+    let mut tr2 =
+        Trainer::new(cfg, td, TrainOptions { weights: Some(src_file.path().to_path_buf()), ..opts2 })
+            .unwrap();
+    tr2.run().unwrap();
+    assert_ckpts_eq(&dir1.join("weights/last.folo"), &dir2.join("weights/last.folo"), "folo2 gauge_norm det");
 }

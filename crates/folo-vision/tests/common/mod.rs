@@ -102,6 +102,7 @@ pub fn assert_close_scale(got: &[f32], want: &[f32], atol: f32, rtol: f32, what:
 pub fn max_abs_diff(a: &Tensor, b: &Tensor) -> f32 {
     let (av, bv) = (f32s(a), f32s(b));
     assert_eq!(av.len(), bv.len());
+    assert!(av.iter().chain(&bv).all(|v| v.is_finite()), "non-finite value in parity comparison");
     av.iter().zip(&bv).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
 }
 
@@ -589,4 +590,165 @@ pub fn sorted_json_paths(dir: &Path) -> Vec<PathBuf> {
         .collect();
     paths.sort();
     paths
+}
+
+/// Build a full Frontier `folo2-n` model (`wide_p5`, `spatial_pe`, `area_attn`, `aifi_layers=1`,
+/// `fdr_loops=2`, `fdr_cls_ctx`, `mhc_neck`, `iou_head`, `o2o`) with active zero-init gates,
+/// shrunken `ConvBnAct` & `WsQARepConv3x3` filters (covering dead, capped, lifted, and healthy
+/// channels), and randomized BN parameters/running stats for Floor Gauge Normalization tests.
+pub fn frontier_v2_gauge_fixture(seed: u64) -> FoloV2Model {
+    let mut rng = CoreRng::seed(seed);
+    let cfg = FoloV2Config::new("n", 4)
+        .unwrap()
+        .with_head(HeadMode::O2o)
+        .with_wide_p5(true)
+        .with_spatial_pe(true)
+        .with_area_attn(true)
+        .with_aifi_layers(1)
+        .with_fdr_loops(2)
+        .with_fdr_cls_ctx(true)
+        .with_mhc_neck(true)
+        .with_iou_head(true);
+    let model = FoloV2Model::with_rng(cfg, &mut rng).unwrap();
+    let mut unif = |shape: folo_core::Shape, lim: f32| Tensor::rand_uniform(shape, -lim, lim, &mut rng);
+    {
+        let _g = no_grad();
+        if let Some(aa) = &model.backbone.area_attn {
+            init::copy_(&aa.gamma1, &unif(aa.gamma1.shape().clone(), 0.2)).unwrap();
+            init::copy_(&aa.gamma2, &unif(aa.gamma2.shape().clone(), 0.2)).unwrap();
+        }
+        for blk in model.backbone.aifi.items() {
+            init::copy_(&blk.gamma1, &unif(blk.gamma1.shape().clone(), 0.2)).unwrap();
+            init::copy_(&blk.gamma2, &unif(blk.gamma2.shape().clone(), 0.2)).unwrap();
+        }
+        for pad in [&model.neck.pad_p3, &model.neck.pad_p4].into_iter().flatten() {
+            init::copy_(&pad.proj.weight, &unif(pad.proj.weight.shape().clone(), 0.1)).unwrap();
+        }
+        if let Some(mhc) = &model.neck.mhc_mix {
+            init::copy_(&mhc.mix_logits, &unif(mhc.mix_logits.shape().clone(), 1.0)).unwrap();
+            for lin in &mhc.proj_out {
+                init::copy_(&lin.weight, &unif(lin.weight.shape().clone(), 0.1)).unwrap();
+                if let Some(b) = &lin.bias {
+                    init::copy_(b, &unif(b.shape().clone(), 0.1)).unwrap();
+                }
+            }
+        }
+        if let Some(fdr) = &model.head.fdr {
+            if let Some(cp) = &fdr.cls_proj {
+                init::copy_(&cp.weight, &unif(cp.weight.shape().clone(), 0.15)).unwrap();
+            }
+            for t in [
+                &fdr.box_delta.weight,
+                fdr.box_delta.bias.as_ref().unwrap(),
+                &fdr.cls_delta.weight,
+                fdr.cls_delta.bias.as_ref().unwrap(),
+            ] {
+                init::copy_(t, &unif(t.shape().clone(), 0.1)).unwrap();
+            }
+            if let Some(iou_d) = &fdr.iou_delta {
+                init::copy_(&iou_d.weight, &unif(iou_d.weight.shape().clone(), 0.1)).unwrap();
+                init::copy_(
+                    iou_d.bias.as_ref().unwrap(),
+                    &unif(iou_d.bias.as_ref().unwrap().shape().clone(), 0.1),
+                )
+                .unwrap();
+            }
+            for s in fdr.steps.items() {
+                init::copy_(&s.step_gamma, &unif(s.step_gamma.shape().clone(), 0.2)).unwrap();
+                init::copy_(&s.bias, &unif(s.bias.shape().clone(), 0.1)).unwrap();
+            }
+        }
+        model.for_each_module(&mut |name, m| {
+            let any = m as &dyn std::any::Any;
+            if let Some(block) = any.downcast_ref::<folo_nn::ConvBnAct>()
+                && !name.contains("stem")
+                && let Some(bn) = &block.bn
+            {
+                block.conv.weight.copy_from(&block.conv.weight.mul_scalar(0.4).unwrap()).unwrap();
+                bn.weight
+                    .copy_from(&Tensor::rand_uniform(bn.weight.shape().clone(), 0.5, 1.5, &mut rng))
+                    .unwrap();
+                bn.bias
+                    .copy_from(&Tensor::rand_uniform(bn.bias.shape().clone(), -0.3, 0.3, &mut rng))
+                    .unwrap();
+                bn.running_mean
+                    .copy_from(&Tensor::rand_uniform(bn.running_mean.shape().clone(), -0.4, 0.4, &mut rng))
+                    .unwrap();
+                bn.running_var
+                    .copy_from(&Tensor::rand_uniform(bn.running_var.shape().clone(), 0.15, 1.25, &mut rng))
+                    .unwrap();
+            } else if let Some(rep) = any.downcast_ref::<folo_vision::model::v2::WsQARepConv3x3>()
+                && let (Some(b), Some(bn)) = (&rep.branches, &rep.bn)
+            {
+                let c_out = rep.out_channels;
+                for w in [&b.w3x3, &b.w1x3, &b.w3x1, &b.w1x1] {
+                    let mut vals = f32s(w);
+                    let fan = vals.len() / c_out;
+                    for c in 0..c_out {
+                        let scale = match c % 8 {
+                            0 => 0.0,
+                            1 => 0.12,
+                            2 => 1.9,
+                            _ => 0.38,
+                        };
+                        vals[c * fan..(c + 1) * fan].iter_mut().for_each(|v| *v *= scale);
+                    }
+                    w.copy_from(&Tensor::from_vec(vals, w.shape()).unwrap()).unwrap();
+                }
+                if let Some(g) = &b.gamma_id {
+                    let g_vals: Vec<f32> = (0..c_out)
+                        .map(|c| match c % 8 {
+                            0 => 0.0,
+                            1 => 0.12,
+                            2 => 1.8,
+                            3 => -0.35,
+                            _ => 0.32,
+                        })
+                        .collect();
+                    g.copy_from(&Tensor::from_vec(g_vals, [c_out]).unwrap()).unwrap();
+                }
+                bn.weight.copy_from(&Tensor::rand_uniform([c_out], 0.5, 1.5, &mut rng)).unwrap();
+                bn.bias.copy_from(&Tensor::rand_uniform([c_out], -0.3, 0.3, &mut rng)).unwrap();
+                bn.running_mean.copy_from(&Tensor::rand_uniform([c_out], -0.4, 0.4, &mut rng)).unwrap();
+                bn.running_var.copy_from(&Tensor::rand_uniform([c_out], 0.15, 1.25, &mut rng)).unwrap();
+            }
+        });
+    }
+    model.eval();
+    model
+}
+
+/// Collect per-output-channel L2 norms for every unfused bias-free `ConvBnAct` and `WsQARepConv3x3`
+/// (`effective_weight`) inside `model`.
+pub fn gauge_channel_norms(model: &dyn Module) -> (Vec<f32>, Vec<f32>) {
+    let (mut cba, mut rep) = (Vec::new(), Vec::new());
+    let mut visit = |m: &dyn Module| {
+        let any = m as &dyn std::any::Any;
+        if let Some(block) = any.downcast_ref::<folo_nn::ConvBnAct>()
+            && block.conv.bias.is_none()
+            && block.bn.is_some()
+        {
+            let (w, c_out) = (f32s(&block.conv.weight), block.conv.weight.dims()[0]);
+            let fan = w.len() / c_out;
+            cba.extend((0..c_out).map(|c| {
+                w[c * fan..(c + 1) * fan].iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>().sqrt()
+                    as f32
+            }));
+        } else if let Some(block) = any.downcast_ref::<folo_vision::model::v2::WsQARepConv3x3>()
+            && !block.is_fused()
+            && block.branches.is_some()
+            && block.bn.is_some()
+        {
+            let w_eff = block.effective_weight().unwrap();
+            let (w, c_out) = (f32s(&w_eff), block.out_channels);
+            let fan = w.len() / c_out;
+            rep.extend((0..c_out).map(|c| {
+                w[c * fan..(c + 1) * fan].iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>().sqrt()
+                    as f32
+            }));
+        }
+    };
+    visit(model);
+    model.for_each_module(&mut |_, m| visit(m));
+    (cba, rep)
 }
