@@ -1,6 +1,6 @@
 //! Streaming frame inference loop for `folo predict` (`--stdin-rgb24`, HTTP/HTTPS MJPEG, etc.).
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -167,6 +167,34 @@ pub(super) fn run_stream(
     run_stream_with_stop(session, sources, args, out, stop)
 }
 
+/// Bounded unique-track counter for long-running live streams: retains only track IDs seen within the active
+/// `ByteTracker` recovery window (`track_buffer + 1` frames) and clears on clip resets, keeping memory O(live).
+#[derive(Default)]
+struct BoundedTrackCounter {
+    live_in_clip: BTreeMap<u64, u64>,
+    total: usize,
+}
+
+impl BoundedTrackCounter {
+    fn reset_clip(&mut self) {
+        self.live_in_clip.clear();
+    }
+
+    fn record(&mut self, frame_id: u64, track_buffer: u32, active: &[folo_vision::TrackedDetection]) {
+        for tr in active {
+            if self.live_in_clip.insert(tr.track_id, frame_id).is_none() {
+                self.total += 1;
+            }
+        }
+        let retain_after = frame_id.saturating_sub(u64::from(track_buffer).saturating_add(1));
+        self.live_in_clip.retain(|_, &mut seen_at| seen_at >= retain_after);
+    }
+
+    fn total(&self) -> usize {
+        self.total
+    }
+}
+
 struct FrameMeta {
     decode_ms: f64,
     source_frame: usize,
@@ -203,7 +231,7 @@ pub(super) fn run_stream_with_stop(
     let mut fourth = 0usize;
     let mut chosen = [0usize; 3];
     let mut canvases = folo_vision::val::CanvasCounts::new();
-    let mut unique_tracks: BTreeSet<(u64, u64)> = BTreeSet::new();
+    let mut track_counter = BoundedTrackCounter::default();
     let (mut first, mut sum, t_all) = (None::<[f64; 4]>, [0f64; 4], Instant::now());
     let mut stop_reason = "eof";
     let mut stopped_early = false;
@@ -228,14 +256,8 @@ pub(super) fn run_stream_with_stop(
                 break 'sources;
             }
         };
-        if src_idx > 0 && frames_processed > 0 {
-            if let Some(trk) = session.tracker.as_mut() {
-                trk.reset();
-            }
-            clip_index += 1;
-        }
         let mut local_source_frame = 0usize;
-        let mut pending_reset = false;
+        let mut pending_reset = src_idx > 0;
         let mut imgs: Vec<Image> = Vec::with_capacity(batch_size);
         let mut metas: Vec<FrameMeta> = Vec::with_capacity(batch_size);
         let mut carry_over: Option<(Image, FrameMeta)> = None;
@@ -377,6 +399,7 @@ pub(super) fn run_stream_with_stop(
                     if let Some(trk) = session.tracker.as_mut() {
                         trk.reset();
                     }
+                    track_counter.reset_clip();
                     clip_index += 1;
                 }
                 p.timing.preprocess_ms += meta.decode_ms;
@@ -388,9 +411,7 @@ pub(super) fn run_stream_with_stop(
                     let trk_ms = t_trk.elapsed().as_secs_f64() * 1e3;
                     p.timing.postprocess_ms += trk_ms;
                     p.timing.total_ms += trk_ms;
-                    for tr in &active {
-                        unique_tracks.insert((clip_index, tr.track_id));
-                    }
+                    track_counter.record(trk.frame_id(), trk.config().track_buffer, &active);
                     active
                 });
 
@@ -503,7 +524,7 @@ pub(super) fn run_stream_with_stop(
         "failed": failed,
         "boxes": boxes,
         "fps": fps,
-        "tracks": unique_tracks.len(),
+        "tracks": track_counter.total(),
         "stopped_early": stopped_early,
         "stop_reason": stop_reason,
         "vid_stride": vid_stride,
@@ -529,13 +550,13 @@ pub(super) fn run_stream_with_stop(
         &canvases,
         fourth,
         chosen,
-        unique_tracks.len(),
+        track_counter.total(),
     );
     emit(&done_rec)?;
     if !out.json {
         print_effective_human(out, &session.effective);
         let track_note = if session.tracker.is_some() {
-            format!(", {} unique track(s)", unique_tracks.len())
+            format!(", {} unique track(s)", track_counter.total())
         } else {
             String::new()
         };
@@ -694,5 +715,37 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code.as_str(), "internal", "{err:?}");
+    }
+
+    #[test]
+    fn bounded_track_counter_prunes_retired_ids_and_counts_across_resets() {
+        let mk = |track_id: u64| folo_vision::TrackedDetection {
+            track_id,
+            age: 1,
+            hits: 1,
+            class_id: 0,
+            score: 0.9,
+            bbox: folo_vision::Xyxy::new(0.0, 0.0, 10.0, 10.0),
+        };
+        let mut c = BoundedTrackCounter::default();
+        c.record(1, 2, &[mk(1), mk(2)]);
+        c.record(2, 2, &[mk(1)]);
+        // By frame 5 with track_buffer = 2, track 2 (seen at frame 1) is pruned (`5 - 3 = 2 > 1`),
+        // while track 1 (seen at frame 2) is kept for its last possible recovery step and pruned on frame 6.
+        c.record(5, 2, &[mk(3)]);
+        assert_eq!(c.total(), 3);
+        assert!(
+            !c.live_in_clip.contains_key(&2)
+                && c.live_in_clip.contains_key(&1)
+                && c.live_in_clip.contains_key(&3)
+        );
+        c.record(6, 2, &[]);
+        assert_eq!(c.live_in_clip.len(), 1);
+        assert!(c.live_in_clip.contains_key(&3));
+        // Resetting clip clears live IDs and counts fresh ID 1 as a new clip track.
+        c.reset_clip();
+        assert!(c.live_in_clip.is_empty());
+        c.record(1, 2, &[mk(1)]);
+        assert_eq!(c.total(), 4);
     }
 }

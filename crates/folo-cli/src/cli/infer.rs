@@ -400,7 +400,7 @@ pub struct PredictArgs {
     #[arg(long)]
     pub model: PathBuf,
     /// Images, folders (searched recursively), or HTTP/HTTPS MJPEG stream URLs.
-    pub sources: Vec<String>,
+    pub sources: Vec<PathBuf>,
     /// Read tightly packed RGB24 frames from stdin until EOF (1..=8192 per side).
     /// With `--json`, flushes one frame record per processed frame immediately (when `--batch 1`;
     /// larger `--batch` values flush after each completed micro-batch or clip reset).

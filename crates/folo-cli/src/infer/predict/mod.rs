@@ -109,18 +109,20 @@ fn classify_input(args: &PredictArgs) -> Result<PredictInput, CliError> {
     }
     let (mut paths, mut urls) = (Vec::new(), Vec::new());
     for raw in &args.sources {
-        if raw.trim().is_empty() {
+        if raw.as_os_str().is_empty() || raw.to_str().is_some_and(|s| s.trim().is_empty()) {
             return Err(usage_err("prediction source must not be empty"));
         }
-        if let Some(scheme) = url_scheme(raw) {
+        if let Some(text) = raw.to_str()
+            && let Some(scheme) = url_scheme(text)
+        {
             if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
-                urls.push(raw.clone());
+                urls.push(text.to_string());
             } else {
                 return Err(usage_err(format!("unsupported URL scheme `{scheme}://` in source"))
                     .hint("pass image paths/folders, HTTP/HTTPS MJPEG URLs, or `--stdin-rgb24 WxH`"));
             }
         } else {
-            paths.push(PathBuf::from(raw));
+            paths.push(raw.clone());
         }
     }
     if !paths.is_empty() && !urls.is_empty() {

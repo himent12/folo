@@ -38,6 +38,10 @@ fn redact_url_strips_userinfo_and_sensitive_query_tokens() {
         redact_url("http://admin:s3cr@t@192.168.1.5:8080/video?fps=30&pwd=secret&token=tok_1#frag"),
         "http://***@192.168.1.5:8080/video?fps=30&pwd=***&token=***#frag"
     );
+    assert_eq!(
+        redact_url("http://192.168.1.5/live?access%5Ftoken=tok1&%70%77%64=pw2&fps=15"),
+        "http://192.168.1.5/live?access%5Ftoken=***&%70%77%64=***&fps=15"
+    );
     assert_eq!(redact_url("https://user@example.com/live"), "https://***@example.com/live");
     let err = MjpegSource::connect("http://admin:topsecret@/live").err().unwrap();
     assert_eq!((err.exit, err.code.as_str()), (ExitCode::Runtime, "stream_error"));

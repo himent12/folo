@@ -69,11 +69,13 @@ pub(super) fn collect_images(sources: &[PathBuf]) -> Result<Vec<(PathBuf, PathBu
 /// Computes `--save` destinations (`_2`, `_3`, … on case-insensitive collisions), refusing to overwrite inputs.
 pub(super) fn save_paths(
     dir: &Path,
-    images: &[(PathBuf, PathBuf)],
+    selected: &[(PathBuf, PathBuf)],
+    all_inputs: &[(PathBuf, PathBuf)],
 ) -> Result<Vec<(PathBuf, ImageFormat)>, CliError> {
-    let inputs: HashSet<PathBuf> = images.iter().filter_map(|(p, _)| std::fs::canonicalize(p).ok()).collect();
-    let (mut used, mut out) = (HashSet::new(), Vec::with_capacity(images.len()));
-    for (path, rel) in images {
+    let inputs: HashSet<PathBuf> =
+        all_inputs.iter().filter_map(|(p, _)| std::fs::canonicalize(p).ok()).collect();
+    let (mut used, mut out) = (HashSet::new(), Vec::with_capacity(selected.len()));
+    for (path, rel) in selected {
         let (fmt, ext) = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) {
             (ImageFormat::Png, "png")
         } else {
@@ -127,12 +129,16 @@ pub(super) fn run_images(
     out: Out,
 ) -> Result<(), CliError> {
     let eng = |e| crate::engine::engine_error("predict", e);
-    let mut images =
-        if args.vid_stride > 1 { images.into_iter().step_by(args.vid_stride).collect() } else { images };
-    if let Some(limit) = args.max_frames {
-        images.truncate(limit);
-    }
-    let dests = args.save.as_deref().map(|dir| save_paths(dir, &images)).transpose()?;
+    let selected: Vec<(PathBuf, PathBuf)> = {
+        let iter = images.iter().step_by(args.vid_stride.max(1));
+        match args.max_frames {
+            Some(limit) => iter.take(limit).cloned().collect(),
+            None => iter.cloned().collect(),
+        }
+    };
+    let dests = args.save.as_deref().map(|dir| save_paths(dir, &selected, &images)).transpose()?;
+    drop(images);
+    let images = selected;
     let (mut boxes, mut failed, mut frame_index) = (0usize, 0usize, 0usize);
     let mut fourth = 0usize;
     let mut chosen = [0usize; 3];
@@ -275,4 +281,27 @@ pub(super) fn run_images(
         return Err(rt_err("image_decode_failed", "no image could be decoded"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use folo_test_support::TestDir;
+
+    use crate::output::ExitCode;
+
+    use super::*;
+
+    #[test]
+    fn save_paths_refuses_to_overwrite_skipped_input_files() {
+        let dir = TestDir::new("predict-save-paths-skipped");
+        let a_jpeg = dir.join("a.jpeg");
+        let a_jpg = dir.join("a.jpg");
+        std::fs::write(&a_jpeg, b"jpeg").unwrap();
+        std::fs::write(&a_jpg, b"jpg").unwrap();
+        let all = vec![(a_jpeg.clone(), PathBuf::from("a.jpeg")), (a_jpg.clone(), PathBuf::from("a.jpg"))];
+        // Even if only `a.jpeg` is selected (e.g. `--max-frames 1`), writing `a.jpg` into `dir` would overwrite
+        // the skipped original `a.jpg`, so `save_paths` must reject it.
+        let err = save_paths(dir.path(), &all[..1], &all).unwrap_err();
+        assert_eq!((err.exit, err.code.as_str()), (ExitCode::Usage, "usage"));
+    }
 }
