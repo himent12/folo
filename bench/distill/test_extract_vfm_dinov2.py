@@ -197,6 +197,57 @@ class ExtractVfmDinov2Tests(unittest.TestCase):
             png_arr = vfm._load_resized_rgb(png_path, input_size=4)
             self.assertGreater(int(png_arr[0, 0, 0]), int(png_arr[-1, -1, 0]))
 
+    def test_fvfm_writer_claims_output_exclusively(self) -> None:
+        feat = np.ones((2, 2, 4), dtype=np.float32)
+        with _make_temp_dir() as tmp:
+            out_dir = Path(tmp) / "bank"
+            w1 = vfm.FvfmWriter(
+                out_dir,
+                model="test-model",
+                license_name="Apache-2.0",
+                grid_h=2,
+                grid_w=2,
+                channels=4,
+            )
+            try:
+                w1.write("001.jpg", feat)
+                # Concurrent second writer targeting the same output must fail without disturbing w1.
+                with self.assertRaises(FileExistsError):
+                    vfm.FvfmWriter(
+                        out_dir,
+                        model="test-model",
+                        license_name="Apache-2.0",
+                        grid_h=2,
+                        grid_w=2,
+                        channels=4,
+                        overwrite=True,
+                    )
+                w1.write("002.jpg", feat)
+                meta = w1.finish()
+            except BaseException:
+                w1.abort()
+                raise
+
+            self.assertEqual(meta["count"], 2)
+            self.assertFalse((out_dir / ".fvfm.lock").exists())
+            self.assertTrue((out_dir / "features.bin").is_file())
+            self.assertTrue((out_dir / "meta.json").is_file())
+
+            # Aborting releases the lock and cleans up per-writer temp files.
+            abort_dir = Path(tmp) / "abort_bank"
+            w2 = vfm.FvfmWriter(
+                abort_dir,
+                model="test-model",
+                license_name="Apache-2.0",
+                grid_h=2,
+                grid_w=2,
+                channels=4,
+            )
+            w2.write("001.jpg", feat)
+            w2.abort()
+            self.assertFalse((abort_dir / ".fvfm.lock").exists())
+            self.assertEqual(list(abort_dir.glob("*.tmp")), [])
+
 
 if __name__ == "__main__":
     unittest.main()

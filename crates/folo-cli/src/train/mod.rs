@@ -295,7 +295,7 @@ pub(super) fn resolve_vfm_dir_setting(spec: &str) -> Result<String, CliError> {
         }
         out.push(absolute(&dir.to_string_lossy()));
     }
-    Ok(out.join(","))
+    Ok(folo_data::VfmStore::format_spec(&out))
 }
 
 fn train_data(ds: &folo_data::LoadedDataset) -> Result<TrainData, CliError> {

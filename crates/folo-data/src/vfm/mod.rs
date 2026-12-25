@@ -275,10 +275,12 @@ impl PartialEq for VfmStore {
 }
 
 impl VfmStore {
-    /// Parse a single directory path or comma-separated directory list into paths.
+    /// Parse a single directory path, comma-separated directory list, or JSON string array into paths.
     ///
     /// If the raw trimmed string names an existing directory (even one whose name contains a comma),
-    /// it is treated as a single path. Otherwise commas split multiple directories, rejecting empty items.
+    /// it is treated as a single path. A valid JSON array of non-empty directory strings preserves
+    /// paths containing commas across serialization. Otherwise commas split multiple directories,
+    /// rejecting empty items.
     pub fn parse_spec(spec: &str) -> Result<Vec<PathBuf>> {
         let trimmed = spec.trim();
         if trimmed.is_empty() {
@@ -286,6 +288,24 @@ impl VfmStore {
         }
         if Path::new(trimmed).is_dir() {
             return Ok(vec![PathBuf::from(trimmed)]);
+        }
+        if trimmed.starts_with('[')
+            && let Ok(items) = serde_json::from_str::<Vec<String>>(trimmed)
+        {
+            if items.is_empty() {
+                return Err(DataError::Config("vfm_dir must not be empty".into()));
+            }
+            let mut dirs = Vec::with_capacity(items.len());
+            for item in items {
+                let p = item.trim();
+                if p.is_empty() {
+                    return Err(DataError::Config(format!(
+                        "vfm_dir `{spec}` contains an empty entry in its directory list"
+                    )));
+                }
+                dirs.push(PathBuf::from(p));
+            }
+            return Ok(dirs);
         }
         if trimmed.contains(',') {
             let mut dirs = Vec::new();
@@ -301,6 +321,19 @@ impl VfmStore {
             return Ok(dirs);
         }
         Ok(vec![PathBuf::from(trimmed)])
+    }
+
+    /// Formats one or more `.fvfm` directory paths back into a lossless [`Self::parse_spec`] string.
+    ///
+    /// Uses plain comma separation when safe, falling back to a JSON string array when multiple
+    /// paths include a comma or leading `[` so re-parsing never splits inside a path component.
+    pub fn format_spec<P: AsRef<Path>>(dirs: &[P]) -> String {
+        let strs: Vec<String> = dirs.iter().map(|p| p.as_ref().to_string_lossy().into_owned()).collect();
+        if strs.len() > 1 && strs.iter().any(|s| s.contains(',') || s.trim_start().starts_with('[')) {
+            serde_json::to_string(&strs).expect("Vec<String> serializes")
+        } else {
+            strs.join(",")
+        }
     }
 
     /// Open a single `.fvfm` directory.

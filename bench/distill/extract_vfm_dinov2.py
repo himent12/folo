@@ -25,6 +25,7 @@ from pathlib import Path
 import struct
 import sys
 import time
+import uuid
 from typing import Any, Iterable
 
 import numpy as np
@@ -250,9 +251,22 @@ class FvfmWriter:
         self.record_bytes = 4 + self.grid_h * self.grid_w * self.channels
         self.files: list[str] = []
 
-        if self.output_dir.exists():
-            if not self.output_dir.is_dir():
-                raise ValueError(f"--output exists and is not a directory: {self.output_dir}")
+        if self.output_dir.exists() and not self.output_dir.is_dir():
+            raise ValueError(f"--output exists and is not a directory: {self.output_dir}")
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+
+        self._lock_path = self.output_dir / ".fvfm.lock"
+        self._lock_owned = False
+        try:
+            lock_fd = os.open(str(self._lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError as exc:
+            raise FileExistsError(
+                f"Output bank {self.output_dir} is locked by another extraction ({self._lock_path})"
+            ) from exc
+        self._lock_owned = True
+        try:
+            with os.fdopen(lock_fd, "w", encoding="utf-8") as lock_fh:
+                lock_fh.write(f"pid={os.getpid()}\n")
             if not overwrite and (
                 (self.output_dir / "meta.json").exists()
                 or (self.output_dir / "features.bin").exists()
@@ -260,11 +274,22 @@ class FvfmWriter:
                 raise FileExistsError(
                     f"Output bank already exists in {self.output_dir}; pass --overwrite to replace it"
                 )
-        self.output_dir.mkdir(parents=True, exist_ok=True)
-        self._bin_tmp = self.output_dir / ".features.bin.tmp"
-        self._meta_tmp = self.output_dir / ".meta.json.tmp"
-        self._fh = self._bin_tmp.open("wb")
-        self._closed = False
+            token = f"{os.getpid()}.{uuid.uuid4().hex[:8]}"
+            self._bin_tmp = self.output_dir / f".features.bin.{token}.tmp"
+            self._meta_tmp = self.output_dir / f".meta.json.{token}.tmp"
+            self._fh = self._bin_tmp.open("wb")
+            self._closed = False
+        except BaseException:
+            self._release_lock()
+            raise
+
+    def _release_lock(self) -> None:
+        if self._lock_owned:
+            self._lock_owned = False
+            try:
+                self._lock_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def write(self, entry_name: str, feat_hwc: np.ndarray, *, normalize_tokens: bool = True) -> None:
         if self._closed:
@@ -299,8 +324,11 @@ class FvfmWriter:
             "files": self.files,
         }
         self._meta_tmp.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8", newline="\n")
-        os.replace(self._bin_tmp, self.output_dir / "features.bin")
-        os.replace(self._meta_tmp, self.output_dir / "meta.json")
+        try:
+            os.replace(self._bin_tmp, self.output_dir / "features.bin")
+            os.replace(self._meta_tmp, self.output_dir / "meta.json")
+        finally:
+            self._release_lock()
         return meta
 
     def abort(self) -> None:
@@ -313,6 +341,7 @@ class FvfmWriter:
                     p.unlink()
             except OSError:
                 pass
+        self._release_lock()
 
 
 def read_fvfm_record(bank_dir: Path, slot: int) -> np.ndarray:

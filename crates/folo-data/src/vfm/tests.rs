@@ -169,3 +169,27 @@ fn lookup_handles_deep_recursive_paths_leading_dot_slash_and_basename_collisions
     assert_eq!(store.lookup_path(Path::new("/anywhere/else/solo.jpg")), Some(VfmLoc { bank: 0, slot: 1 }));
     assert_eq!(store.lookup_name(r".\unique\dir\solo.jpg"), Some(VfmLoc { bank: 0, slot: 1 }));
 }
+
+#[test]
+fn format_and_parse_spec_preserve_commas_in_multi_bank_paths() {
+    let dir = TestDir::new("vfm-spec-comma");
+    let comma_parent = dir.path().join("run,1");
+    let bank_a = comma_parent.join("bank_a");
+    let bank_b = comma_parent.join("bank_b");
+    write_bank(&bank_a, 2, 2, 4, &[("a.jpg", 1.0, vec![1i8; 16])]);
+    write_bank(&bank_b, 2, 2, 4, &[("b.jpg", 1.0, vec![2i8; 16])]);
+
+    // Normal comma-free paths stay human-readable comma-separated.
+    let plain = VfmStore::format_spec(&[Path::new("bank_a"), Path::new("bank_b")]);
+    assert_eq!(plain, "bank_a,bank_b");
+    assert_eq!(VfmStore::parse_spec(&plain).unwrap(), vec![PathBuf::from("bank_a"), PathBuf::from("bank_b")]);
+
+    // Multi-bank paths containing commas round-trip losslessly via JSON array format.
+    let encoded = VfmStore::format_spec(&[bank_a.clone(), bank_b.clone()]);
+    assert!(encoded.starts_with('['), "expected JSON array encoding, got {encoded}");
+    assert_eq!(VfmStore::parse_spec(&encoded).unwrap(), vec![bank_a.clone(), bank_b.clone()]);
+    let store = VfmStore::open_spec(&encoded).unwrap();
+    assert_eq!(store.len(), 2);
+    assert!(store.lookup_name("a.jpg").is_some());
+    assert!(store.lookup_name("b.jpg").is_some());
+}
