@@ -73,6 +73,7 @@ mod tests {
             images_u8: Vec::new(),
             shape: [sizes.len(), 3, 96, 96],
             targets: Vec::new(),
+            target_weights: None,
             meta: Vec::new(),
             vfm_target: None,
             vfm_mask: None,

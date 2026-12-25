@@ -324,6 +324,7 @@ mod tests {
                     .map(|index| ImageMeta { index, orig_size: [2, 1], ratio: [1.; 2], pad: [0.; 2] })
                     .collect(),
                 targets: vec![],
+                target_weights: None,
                 vfm_target: None,
                 vfm_mask: None,
                 vfm_shape: None,

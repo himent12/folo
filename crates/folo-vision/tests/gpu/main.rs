@@ -8,6 +8,7 @@ mod lazy_head;
 mod loss;
 mod loss_math;
 mod plan;
+mod soft_weights;
 mod train_amp;
 
 use common::gpu::{
@@ -98,8 +99,9 @@ fn gpu_eval_train_open_letterbox_and_in_place_concat_match_cpu() {
         ImageTargets {
             boxes: vec![Xyxy::new(4., 6., 30., 40.), Xyxy::new(20., 20., 60., 50.)],
             labels: vec![0, 2],
+            weights: None,
         },
-        ImageTargets { boxes: vec![Xyxy::new(10., 12., 44., 58.)], labels: vec![1] },
+        ImageTargets { boxes: vec![Xyxy::new(10., 12., 44., 58.)], labels: vec![1], weights: None },
     ];
     let run = |m: &FoloModel, x: &Tensor| {
         let out = m.forward(x).unwrap();

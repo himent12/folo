@@ -155,27 +155,51 @@ fn rect_area(r: [f32; 4]) -> f32 {
     (r[2] - r[0]).max(0.0) * (r[3] - r[1]).max(0.0)
 }
 
-/// Drops any box whose remaining visible area after masking `plan`'s cutout rectangles is `< 20%` of its area.
-pub(crate) fn filter_erased_boxes(boxes: &mut Vec<BBox>, w: u32, h: u32, plan: &ErasePlan) {
+/// Drops any box (and aligned weight) whose remaining visible area after masking `plan`'s cutout rectangles is `< 20%` of its area.
+pub(crate) fn filter_erased_boxes(
+    boxes: &mut Vec<BBox>,
+    mut weights: Option<&mut Vec<f32>>,
+    w: u32,
+    h: u32,
+    plan: &ErasePlan,
+) {
+    if let Some(ws) = weights.as_deref() {
+        assert_eq!(ws.len(), boxes.len(), "erasing weights length must match boxes length");
+    }
     let rects = plan.rects();
     if rects.is_empty() || boxes.is_empty() || w == 0 || h == 0 {
         return;
     }
     let rf = |r: [u32; 4]| r.map(|v| v as f32);
     let (r0, r1) = (rf(rects[0]), (rects.len() == 2).then(|| rf(rects[1])));
-    boxes.retain(|b| {
-        let bx = b.pixel_xyxy(w, h);
+    let mut write = 0usize;
+    for read in 0..boxes.len() {
+        let bx = boxes[read].pixel_xyxy(w, h);
         let area = rect_area(bx);
-        if !(area.is_finite() && area > 0.0) {
-            return false;
-        }
-        let b0 = intersect_rect(bx, r0);
-        let occluded = match r1 {
-            None => rect_area(b0),
-            Some(r1) => rect_area(b0) + rect_area(intersect_rect(bx, r1)) - rect_area(intersect_rect(b0, r1)),
+        let keep = if !(area.is_finite() && area > 0.0) {
+            false
+        } else {
+            let b0 = intersect_rect(bx, r0);
+            let occluded = match r1 {
+                None => rect_area(b0),
+                Some(r1) => {
+                    rect_area(b0) + rect_area(intersect_rect(bx, r1)) - rect_area(intersect_rect(b0, r1))
+                }
+            };
+            (area - occluded).max(0.0) >= MIN_VISIBLE_AREA_RATIO * area
         };
-        (area - occluded).max(0.0) >= MIN_VISIBLE_AREA_RATIO * area
-    });
+        if keep {
+            boxes[write] = boxes[read];
+            if let Some(ws) = weights.as_deref_mut() {
+                ws[write] = ws[read];
+            }
+            write += 1;
+        }
+    }
+    boxes.truncate(write);
+    if let Some(ws) = weights {
+        ws.truncate(write);
+    }
 }
 
 /// Paints `plan`'s gray-114 cutout rectangles onto an interleaved `Image`.
@@ -203,7 +227,7 @@ pub fn random_erasing(sample: &mut Sample, rng: &mut Rng) {
     let (w, h) = (sample.image.width, sample.image.height);
     let plan = plan_erasing(w, h, rng);
     apply_erasing_image(&mut sample.image, &plan);
-    filter_erased_boxes(&mut sample.boxes, w, h, &plan);
+    filter_erased_boxes(&mut sample.boxes, sample.weights.as_mut(), w, h, &plan);
 }
 
 #[cfg(test)]
@@ -273,14 +297,14 @@ mod tests {
             BBox::from_pixel_xyxy(1, [85.0, 0.0, 100.0, 100.0], 200, 100),
             BBox::from_pixel_xyxy(2, [0.0, 0.0, 200.0, 100.0], 200, 100),
         ];
-        filter_erased_boxes(&mut boxes, 200, 100, &plan);
+        filter_erased_boxes(&mut boxes, None, 200, 100, &plan);
         assert_eq!(boxes.len(), 1);
         assert_eq!(boxes[0].class, 2);
 
         // Two overlapping rectangles covering 40% each with 20% overlap = 60% occluded -> 40% visible -> kept!
         let overlap_plan = ErasePlan { rects: [[0, 0, 40, 100], [20, 0, 60, 100]], len: 2 };
         let mut b2 = vec![BBox::from_pixel_xyxy(5, [0.0, 0.0, 100.0, 100.0], 100, 100)];
-        filter_erased_boxes(&mut b2, 100, 100, &overlap_plan);
+        filter_erased_boxes(&mut b2, None, 100, 100, &overlap_plan);
         assert_eq!(b2.len(), 1);
     }
 }

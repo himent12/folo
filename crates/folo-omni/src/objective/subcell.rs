@@ -116,7 +116,8 @@ mod tests {
         let level = AnchorLevel { width: 8, height: 4, stride: 8, start: 0 };
         let small = Xyxy::new(6., 6., 10., 10.);
         let large = Xyxy::new(4., 3., 12., 5.);
-        let targets = [ImageTargets { labels: vec![0, 1, 1], boxes: vec![small, small, large] }];
+        let targets =
+            [ImageTargets { labels: vec![0, 1, 1], boxes: vec![small, small, large], weights: None }];
         let x = Tensor::zeros([1, 2, 32]);
         let loss = |x: &Tensor| location_loss(x, &level, &targets).unwrap().unwrap();
         // A target uniform on four cells against a uniform prediction on 32:

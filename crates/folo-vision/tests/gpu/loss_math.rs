@@ -117,6 +117,7 @@ fn new_math_formulas_and_extreme_edge_cases_match_host() {
     let tgts3 = vec![ImageTargets {
         boxes: vec![Xyxy::new(4., 4., 20., 20.), Xyxy::new(36., 4., 52., 20.), Xyxy::new(4., 36., 20., 52.)],
         labels: vec![0, 0, 0],
+        weights: None,
     }];
     let r3 = run_parity(dev, &a64, &Tensor::zeros([1, 12, n64]), &z_cls, &tgts3, &ot_only(3, 1.5, 3e38));
     let ref3 = (1.5f64 * 3e38 * 1.5f64.ln()) as f32;
@@ -247,7 +248,8 @@ fn new_math_formulas_and_extreme_edge_cases_match_host() {
 
     let (anc_f, l1) = (single_anchor([0.5, 0.5], 1.0), (1.0f32 / 7.0).ln());
     let row = [0., l1, 0., l1, 0., l1, 0., l1];
-    let gt_f = ImageTargets { boxes: vec![Xyxy::new(0.25, 0.25, 0.75, 0.75)], labels: vec![0] };
+    let gt_f =
+        ImageTargets { boxes: vec![Xyxy::new(0.25, 0.25, 0.75, 0.75)], labels: vec![0], weights: None };
     for (tag, b, tgts) in
         [("b1_focal", 1, vec![gt_f.clone()]), ("b2_one_pos", 2, vec![gt_f, ImageTargets::default()])]
     {

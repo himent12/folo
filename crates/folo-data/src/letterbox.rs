@@ -379,7 +379,7 @@ pub fn letterbox_sample(
 ) -> (Sample, Letterbox) {
     let (image, lb) = letterbox(&s.image, target_w, target_h, opts);
     let boxes = s.boxes.iter().map(|b| lb.map_box(b)).collect();
-    (Sample { image, boxes }, lb)
+    (Sample { image, boxes, weights: s.weights.clone() }, lb)
 }
 
 #[cfg(test)]
@@ -441,6 +441,7 @@ mod tests {
         let s = Sample {
             image: img,
             boxes: vec![BBox::from_pixel_xyxy(0, [60.0, 40.0, 150.0, 120.0], 300, 200)],
+            weights: None,
         };
         let (out, _) = letterbox_sample(&s, 256, 256, &LetterboxOptions::default());
         assert_eq!(out.image.pixel(0, 0), [114; 3]);

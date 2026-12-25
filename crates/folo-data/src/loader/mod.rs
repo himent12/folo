@@ -623,10 +623,19 @@ fn spawn(
 
 fn push_sample_meta(
     targets: &mut Vec<[f32; 6]>,
+    target_weights: &mut Option<Vec<f32>>,
     meta: &mut Vec<ImageMeta>,
     batch_idx: usize,
     m: &ProducedMeta,
 ) {
+    if let Some(sw) = m.weights.as_deref() {
+        assert_eq!(sw.len(), m.boxes.len(), "sample weights length must match boxes length");
+        if !sw.is_empty() {
+            target_weights.get_or_insert_with(|| vec![1.0; targets.len()]).extend_from_slice(sw);
+        }
+    } else if let Some(dw) = target_weights.as_mut() {
+        dw.extend(std::iter::repeat_n(1.0, m.boxes.len()));
+    }
     for b in &m.boxes {
         targets.push([batch_idx as f32, b.class as f32, b.cx, b.cy, b.w, b.h]);
     }
@@ -642,12 +651,11 @@ fn push_sample_meta(
 fn finish_batch(items: &mut Vec<DoneSample>) -> Batch {
     let n = items.len();
     let total_boxes: usize = items.iter().map(|item| item.meta.boxes.len()).sum();
-    let mut targets = Vec::with_capacity(total_boxes);
-    let mut meta = Vec::with_capacity(n);
-    let mut vfm_samples = Vec::with_capacity(n);
+    let (mut targets, mut target_weights, mut meta, mut vfm_samples) =
+        (Vec::with_capacity(total_boxes), None, Vec::with_capacity(n), Vec::with_capacity(n));
     let mut last_alloc: Option<Arc<BatchAlloc>> = None;
     for (k, mut item) in items.drain(..).enumerate() {
-        push_sample_meta(&mut targets, &mut meta, k, &item.meta);
+        push_sample_meta(&mut targets, &mut target_weights, &mut meta, k, &item.meta);
         vfm_samples.push(item.meta.vfm.take());
         last_alloc = Some(item.slot.into_alloc());
     }
@@ -664,6 +672,7 @@ fn finish_batch(items: &mut Vec<DoneSample>) -> Batch {
         images_u8,
         shape: [n, 3, h, w],
         targets,
+        target_weights,
         meta,
         vfm_target,
         vfm_mask,
@@ -729,10 +738,8 @@ impl Iterator for EpochIter {
                 } else {
                     (shared.batch_pool.take_f32(n * 3 * plane), Vec::new())
                 };
-                let mut targets = Vec::new();
-                let mut meta = Vec::with_capacity(n);
-                let mut vfm_samples = Vec::with_capacity(n);
-                let mut err = None;
+                let (mut targets, mut target_weights, mut meta, mut vfm_samples, mut err) =
+                    (Vec::new(), None, Vec::with_capacity(n), Vec::with_capacity(n), None);
                 for (k, p) in (lo..hi).enumerate() {
                     let mut dst = if shared.cfg.u8_images {
                         PlanarDst::from_u8(&mut images_u8[k * 3 * plane..(k + 1) * 3 * plane], plane)
@@ -741,7 +748,7 @@ impl Iterator for EpochIter {
                     };
                     match shared.produce_into(transform, size, *epoch, *offset + p, order[p], &mut dst) {
                         Ok(mut m) => {
-                            push_sample_meta(&mut targets, &mut meta, k, &m);
+                            push_sample_meta(&mut targets, &mut target_weights, &mut meta, k, &m);
                             vfm_samples.push(m.vfm.take());
                         }
                         Err(e) if err.is_none() => err = Some(e),
@@ -761,6 +768,7 @@ impl Iterator for EpochIter {
                             images_u8,
                             shape: [n, 3, h, w],
                             targets,
+                            target_weights,
                             meta,
                             vfm_target,
                             vfm_mask,

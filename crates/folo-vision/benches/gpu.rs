@@ -191,6 +191,7 @@ fn bench_train(scale: &str, dev: Device, ctx: &GpuContext, amp: bool) {
                 })
                 .collect(),
             labels: (0..8).map(|_| (rng.uniform(0.0, 80.0) as u32).min(79)).collect(),
+            weights: None,
         })
         .collect();
     let lcfg = LossConfig::default();

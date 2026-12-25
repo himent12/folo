@@ -3,6 +3,7 @@
 pub(crate) mod cache;
 mod coco;
 pub(crate) mod labels;
+pub(crate) mod soft_scores;
 pub(crate) mod voc;
 pub(crate) mod yolo;
 
@@ -83,6 +84,10 @@ pub trait Dataset: Send + Sync {
     fn get(&self, index: usize) -> Result<Sample>;
     /// Boxes of sample `index` without decoding the image.
     fn boxes(&self, index: usize) -> &[BBox];
+    /// Optional per-box soft weights of sample `index` without decoding the image (`None` = all `1.0`).
+    fn weights(&self, _index: usize) -> Option<&[f32]> {
+        None
+    }
     /// Class names; box `class` ids index into this.
     fn class_names(&self) -> &[String];
     /// Which split this is.
@@ -112,6 +117,8 @@ pub struct ImageEntry {
     pub size: Option<(u32, u32)>,
     /// Boxes in normalised `cx, cy, w, h`.
     pub boxes: Vec<BBox>,
+    /// Optional per-box soft confidence scores in `(0.0, 1.0]`, aligned 1:1 with `boxes` (`None` = all `1.0`).
+    pub weights: Option<Vec<f32>>,
 }
 
 /// A split of an on-disk dataset (YOLO, COCO, or Pascal VOC).
@@ -139,10 +146,13 @@ impl Dataset for FileDataset {
     }
     fn get(&self, index: usize) -> Result<Sample> {
         let e = self.entries.get(index).ok_or(DataError::OutOfRange { index, len: self.entries.len() })?;
-        Ok(Sample { image: read_image(&e.image)?, boxes: e.boxes.clone() })
+        Ok(Sample { image: read_image(&e.image)?, boxes: e.boxes.clone(), weights: e.weights.clone() })
     }
     fn boxes(&self, index: usize) -> &[BBox] {
         &self.entries[index].boxes
+    }
+    fn weights(&self, index: usize) -> Option<&[f32]> {
+        self.entries[index].weights.as_deref()
     }
     fn class_names(&self) -> &[String] {
         &self.classes
@@ -178,6 +188,9 @@ impl Dataset for InMemoryDataset {
     }
     fn boxes(&self, index: usize) -> &[BBox] {
         &self.samples[index].boxes
+    }
+    fn weights(&self, index: usize) -> Option<&[f32]> {
+        self.samples[index].weights.as_deref()
     }
     fn class_names(&self) -> &[String] {
         &self.classes
@@ -525,6 +538,7 @@ pub(crate) enum LabelSource {
     Yolo(PathBuf),
     PixelBoxes {
         boxes: Vec<(u32, [f32; 4])>,
+        weights: Option<Vec<f32>>,
         declared: Option<(u32, u32)>,
         broken: Option<(PathBuf, String)>,
         label: Option<PathBuf>,
@@ -541,8 +555,9 @@ pub(crate) fn build_entries(
     candidates: Vec<Candidate>,
     num_classes: Option<usize>,
     opts: &OpenOptions,
+    soft_scores: Option<(&Path, &soft_scores::SoftScoresSidecar)>,
     report: &mut LoadReport,
-) -> Vec<ImageEntry> {
+) -> Result<Vec<ImageEntry>> {
     let files = candidates.iter().flat_map(|c| {
         let label = match &c.labels {
             LabelSource::Yolo(l) => Some(l.as_path()),
@@ -551,8 +566,11 @@ pub(crate) fn build_entries(
         std::iter::once(c.image.as_path()).chain(label)
     });
     let probes = cache::probe::Probes::new(files, cache::Settings::current());
-    let results: Vec<Checked> =
-        candidates.into_par_iter().map(|c| check_candidate(c, num_classes, opts, &probes)).collect();
+    let results: Result<Vec<Checked>> = candidates
+        .into_par_iter()
+        .map(|c| check_candidate(c, num_classes, opts, soft_scores, &probes))
+        .collect();
+    let results = results?;
     let (mut entries, mut fresh) = (Vec::with_capacity(results.len()), Vec::new());
     for (e, issues, learnt) in results {
         if e.is_none() && issues.iter().any(|i| i.kind == IssueKind::BrokenLabel) {
@@ -563,7 +581,7 @@ pub(crate) fn build_entries(
         fresh.extend(learnt);
     }
     probes.save(fresh);
-    entries
+    Ok(entries)
 }
 
 type Checked = (Option<ImageEntry>, Vec<Issue>, Vec<cache::probe::Fresh>);
@@ -597,75 +615,146 @@ fn probe_image(
     })
 }
 
+type ParsedYoloResult = std::result::Result<(Vec<BBox>, Option<Vec<f32>>, Vec<String>), String>;
+
 fn parse_label(
+    image: &Path,
     label: &Path,
     stamp: Option<cache::Stamp>,
     num_classes: Option<usize>,
+    soft_scores: Option<(&Path, &soft_scores::SoftScoresSidecar)>,
     probes: &cache::probe::Probes,
     fresh: &mut Vec<cache::probe::Fresh>,
-) -> std::result::Result<(Vec<BBox>, Vec<String>), String> {
+) -> Result<ParsedYoloResult> {
     use cache::probe::{Fresh, LabelParse};
     if let Some(p) = stamp.and_then(|s| probes.label(label, s, num_classes)) {
         return match p {
-            LabelParse::Parsed { boxes, warnings } => Ok((boxes.clone(), warnings.clone())),
-            LabelParse::Broken(m) => Err(m.clone()),
+            LabelParse::Parsed { boxes, warnings, raw_lines, dropped_indices } => {
+                let weights = match soft_scores {
+                    Some((root, sc)) => sc.align_yolo(
+                        image,
+                        root,
+                        label,
+                        *raw_lines as usize,
+                        dropped_indices.iter().map(|&i| i as usize),
+                    )?,
+                    None => None,
+                };
+                Ok(Ok((boxes.clone(), weights, warnings.clone())))
+            }
+            LabelParse::Broken(m) => Ok(Err(m.clone())),
         };
     }
-    let bytes = crate::guard::check(label).and_then(|_| std::fs::read(label)).map_err(|e| e.to_string())?;
-    let parsed = match std::str::from_utf8(&bytes) {
-        Ok(text) => labels::parse_yolo(text, num_classes)
-            .map(|p| (p.boxes, p.warnings))
-            .map_err(|(line, msg)| format!("line {line}: {msg}")),
+    let bytes = match crate::guard::check(label).and_then(|_| std::fs::read(label)) {
+        Ok(b) => b,
+        Err(e) => return Ok(Err(e.to_string())),
+    };
+    let raw_parsed = match std::str::from_utf8(&bytes) {
+        Ok(text) => {
+            labels::parse_yolo(text, num_classes).map_err(|(line, msg)| format!("line {line}: {msg}"))
+        }
         Err(_) => Err("label file is not UTF-8 text".to_string()),
     };
     if let Some(s) = probes.cacheable(label, stamp) {
-        let p = match &parsed {
-            Ok((boxes, warnings)) => LabelParse::Parsed { boxes: boxes.clone(), warnings: warnings.clone() },
-            Err(m) => LabelParse::Broken(m.clone()),
-        };
-        fresh.push(Fresh::Label(label.to_path_buf(), s, num_classes, p));
+        match &raw_parsed {
+            Ok(p) => {
+                if let Ok(raw_lines) = u32::try_from(p.raw_lines)
+                    && let Ok(dropped_indices) = p
+                        .dropped_indices
+                        .iter()
+                        .map(|&i| u32::try_from(i))
+                        .collect::<std::result::Result<Vec<_>, _>>()
+                {
+                    fresh.push(Fresh::Label(
+                        label.to_path_buf(),
+                        s,
+                        num_classes,
+                        LabelParse::Parsed {
+                            boxes: p.boxes.clone(),
+                            warnings: p.warnings.clone(),
+                            raw_lines,
+                            dropped_indices,
+                        },
+                    ));
+                }
+            }
+            Err(m) => {
+                fresh.push(Fresh::Label(label.to_path_buf(), s, num_classes, LabelParse::Broken(m.clone())));
+            }
+        }
     }
-    parsed
+    match raw_parsed {
+        Ok(p) => {
+            let weights = match soft_scores {
+                Some((root, sc)) => {
+                    sc.align_yolo(image, root, label, p.raw_lines, p.dropped_indices.iter().copied())?
+                }
+                None => None,
+            };
+            Ok(Ok((p.boxes, weights, p.warnings)))
+        }
+        Err(m) => Ok(Err(m)),
+    }
 }
 
 fn check_candidate(
     c: Candidate,
     num_classes: Option<usize>,
     opts: &OpenOptions,
+    soft_scores: Option<(&Path, &soft_scores::SoftScoresSidecar)>,
     probes: &cache::probe::Probes,
-) -> Checked {
+) -> Result<Checked> {
     let (mut issues, mut fresh) = (Vec::new(), Vec::new());
-    let run = (|| -> std::result::Result<ImageEntry, Issue> {
+    let run = (|| -> Result<std::result::Result<ImageEntry, Issue>> {
         let err = |kind, path: &Path, message: String| Issue { kind, path: path.to_path_buf(), message };
         if let Err(e) = crate::guard::check(&c.image) {
-            return Err(err(IssueKind::CorruptImage, &c.image, DataError::io(&c.image, e).to_string()));
+            return Ok(Err(err(IssueKind::CorruptImage, &c.image, DataError::io(&c.image, e).to_string())));
         }
-        let image = probes
-            .stat(&c.image)
-            .filter(|e| e.is_file)
-            .ok_or_else(|| err(IssueKind::MissingImage, &c.image, "image file not found".into()))?;
+        let Some(image) = probes.stat(&c.image).filter(|e| e.is_file) else {
+            return Ok(Err(err(IssueKind::MissingImage, &c.image, "image file not found".into())));
+        };
         let need_size =
             opts.verify_images || matches!(&c.labels, LabelSource::PixelBoxes { declared: None, .. });
-        let size = need_size
-            .then(|| probe_image(&c.image, image.stamp, probes, &mut fresh))
-            .transpose()
-            .map_err(|(k, m)| err(k, &c.image, m))?;
+        let size = match need_size.then(|| probe_image(&c.image, image.stamp, probes, &mut fresh)).transpose()
+        {
+            Ok(s) => s,
+            Err((k, m)) => return Ok(Err(err(k, &c.image, m))),
+        };
         match c.labels {
             LabelSource::Yolo(label) => {
-                let (boxes, label) = match probes.stat(&label).filter(|e| e.is_file) {
-                    Some(l) => {
-                        let (boxes, warnings) = parse_label(&label, l.stamp, num_classes, probes, &mut fresh)
-                            .map_err(|m| err(IssueKind::BrokenLabel, &label, m))?;
-                        issues.extend(warnings.into_iter().map(|w| err(IssueKind::LabelWarning, &label, w)));
-                        (boxes, Some(label))
+                let (boxes, weights, label) = match probes.stat(&label).filter(|e| e.is_file) {
+                    Some(l) => match parse_label(
+                        &c.image,
+                        &label,
+                        l.stamp,
+                        num_classes,
+                        soft_scores,
+                        probes,
+                        &mut fresh,
+                    )? {
+                        Ok((boxes, weights, warnings)) => {
+                            issues.extend(
+                                warnings.into_iter().map(|w| err(IssueKind::LabelWarning, &label, w)),
+                            );
+                            (boxes, weights, Some(label))
+                        }
+                        Err(m) => return Ok(Err(err(IssueKind::BrokenLabel, &label, m))),
+                    },
+                    None => {
+                        let weights = match soft_scores {
+                            Some((root, sc)) => {
+                                sc.align_yolo(&c.image, root, &label, 0, std::iter::empty())?
+                            }
+                            None => None,
+                        };
+                        (Vec::new(), weights, None)
                     }
-                    None => (Vec::new(), None),
                 };
-                Ok(ImageEntry { image: c.image, label, size, boxes })
+                Ok(Ok(ImageEntry { image: c.image, label, size, boxes, weights }))
             }
-            LabelSource::PixelBoxes { boxes, declared, broken, label, source_kind } => {
+            LabelSource::PixelBoxes { boxes, weights, declared, broken, label, source_kind } => {
                 if let Some((report_path, msg)) = broken {
-                    return Err(err(IssueKind::BrokenLabel, &report_path, msg));
+                    return Ok(Err(err(IssueKind::BrokenLabel, &report_path, msg)));
                 }
                 if let (Some(d), Some(s)) = (declared, size)
                     && d != s
@@ -679,17 +768,24 @@ fn check_candidate(
                         ),
                     ));
                 }
-                let (w, h) = size
-                    .or(declared)
-                    .ok_or_else(|| err(IssueKind::CorruptImage, &c.image, "unknown image size".into()))?;
+                let Some((w, h)) = size.or(declared) else {
+                    return Ok(Err(err(IssueKind::CorruptImage, &c.image, "unknown image size".into())));
+                };
                 let (fw, fh) = (w as f32, h as f32);
-                let (mut out, mut dropped) = (Vec::with_capacity(boxes.len()), 0usize);
-                for (class, [x1, y1, x2, y2]) in boxes {
+                let (mut out, mut out_weights, mut dropped) = (
+                    Vec::with_capacity(boxes.len()),
+                    weights.as_ref().map(|ws| Vec::with_capacity(ws.len())),
+                    0usize,
+                );
+                for (idx, (class, [x1, y1, x2, y2])) in boxes.into_iter().enumerate() {
                     let b = [x1.clamp(0.0, fw), y1.clamp(0.0, fh), x2.clamp(0.0, fw), y2.clamp(0.0, fh)];
                     if b[2] - b[0] <= 0.0 || b[3] - b[1] <= 0.0 {
                         dropped += 1;
                     } else {
                         out.push(BBox::from_pixel_xyxy(class, b, w, h));
+                        if let (Some(dst_w), Some(src_w)) = (out_weights.as_mut(), weights.as_deref()) {
+                            dst_w.push(src_w[idx]);
+                        }
                     }
                 }
                 if dropped > 0 {
@@ -699,17 +795,23 @@ fn check_candidate(
                         format!("{dropped} zero-size box(es) dropped"),
                     ));
                 }
-                Ok(ImageEntry { image: c.image, label, size: Some((w, h)), boxes: out })
+                Ok(Ok(ImageEntry {
+                    image: c.image,
+                    label,
+                    size: Some((w, h)),
+                    boxes: out,
+                    weights: out_weights.filter(|w| !w.is_empty()),
+                }))
             }
         }
-    })();
-    match run {
+    })()?;
+    Ok(match run {
         Ok(entry) => (Some(entry), issues, fresh),
         Err(fatal) => {
             issues.push(fatal);
             (None, issues, fresh)
         }
-    }
+    })
 }
 
 pub(crate) fn default_names(n: usize) -> Vec<String> {

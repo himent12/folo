@@ -5,11 +5,11 @@ use folo_core::cpu::fast_exp;
 use folo_core::{Result, Tensor};
 use rayon::prelude::*;
 
-use super::{BatchAssignment, ImageTargets, LossConfig, check_inputs, host_f32, invalid};
+use super::{BatchAssignment, ImageTargets, LossConfig, check_inputs, check_targets, host_f32};
 use crate::assign::{
     GridLevel, Pick, PowOp, TalConfig, apply_stal_fallback, candidate_box, candidate_metric_stal,
     is_stal_small, keep_topk, level_candidate_rect, nearest_anchors_grid, nearest_anchors_to_center,
-    nwd_lambda, resolve_flat_picks, stal_min_matches, stal_nwd_scale, validate_grid,
+    nwd_lambda, pseudo_gt_weight, resolve_flat_picks, stal_min_matches, stal_nwd_scale, validate_grid,
 };
 use crate::boxes::Xyxy;
 use crate::decode::{Anchors, dist2bbox, sigmoid};
@@ -131,6 +131,7 @@ fn score_and_collect_fg(
     reg_max: usize,
     gt: &ImageTargets,
     tal: &TalConfig,
+    pseudo_weight_gamma: f32,
     cand_mask: &[u8],
     min_a: usize,
     max_a: usize,
@@ -219,10 +220,14 @@ fn score_and_collect_fg(
         score: Vec::with_capacity(n),
         target: Vec::with_capacity(n),
     };
+    let active_ws = if pseudo_weight_gamma > 0.0 { gt.weights.as_deref() } else { None };
     for p in resolved {
         fg.anchor.push(p.anchor);
         fg.label.push(gt.labels[p.gt]);
-        fg.score.push(p.score);
+        fg.score.push(match active_ws {
+            Some(ws) => p.score * pseudo_gt_weight(ws[p.gt], pseudo_weight_gamma),
+            None => p.score,
+        });
         fg.target.push(gt.boxes[p.gt]);
     }
     fg
@@ -259,6 +264,7 @@ fn mark_stal_nearest(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn assign_image_grid(
     reg: &[f32],
     logits: &[f32],
@@ -267,6 +273,7 @@ fn assign_image_grid(
     reg_max: usize,
     gt: &ImageTargets,
     tal: &TalConfig,
+    pseudo_weight_gamma: f32,
 ) -> ImageFg {
     let (n_a, n_l) = (anchors.len(), grid.len());
     let (mut rects, mut mask, mut min_a, mut max_a) =
@@ -296,6 +303,7 @@ fn assign_image_grid(
         reg_max,
         gt,
         tal,
+        pseudo_weight_gamma,
         &mask,
         min_a,
         max_a,
@@ -318,6 +326,7 @@ fn assign_image_general(
     reg_max: usize,
     gt: &ImageTargets,
     tal: &TalConfig,
+    pseudo_weight_gamma: f32,
 ) -> ImageFg {
     let (n_a, pts) = (anchors.len(), anchors.points_px());
     let (mut per_gt, mut mask, mut min_a, mut max_a) =
@@ -343,6 +352,7 @@ fn assign_image_general(
         reg_max,
         gt,
         tal,
+        pseudo_weight_gamma,
         &mask,
         min_a,
         max_a,
@@ -368,17 +378,7 @@ pub fn assign_batch(
     cfg: &LossConfig,
 ) -> Result<BatchAssignment> {
     let (b, nc, n_a) = check_inputs(box_raw, cls_raw, anchors, cfg)?;
-    if targets.len() != b {
-        return Err(invalid(format!("{} target images for a batch of {b}", targets.len())));
-    }
-    for (i, t) in targets.iter().enumerate() {
-        if t.labels.len() != t.boxes.len() {
-            return Err(invalid(format!("image {i}: {} boxes but {} labels", t.boxes.len(), t.labels.len())));
-        }
-        if let Some(&l) = t.labels.iter().find(|&&l| l as usize >= nc) {
-            return Err(invalid(format!("image {i}: class {l} >= nc {nc}")));
-        }
-    }
+    check_targets(targets, b, nc)?;
     let (r, grid, tal_fin, box_len, cls_len) = (
         cfg.reg_max,
         validate_grid(anchors),
@@ -405,10 +405,25 @@ pub fn assign_batch(
                             box_is_finite(bx) && box_is_finite(&candidate_box(bx, cfg.tal.min_box_size))
                         });
                     let fg = match &grid {
-                        Some(lvls) if ok_grid => {
-                            assign_image_grid(reg, logits, anchors, lvls, r, gt, &cfg.tal)
-                        }
-                        _ => assign_image_general(reg, logits, anchors, r, gt, &cfg.tal),
+                        Some(lvls) if ok_grid => assign_image_grid(
+                            reg,
+                            logits,
+                            anchors,
+                            lvls,
+                            r,
+                            gt,
+                            &cfg.tal,
+                            cfg.pseudo_weight_gamma,
+                        ),
+                        _ => assign_image_general(
+                            reg,
+                            logits,
+                            anchors,
+                            r,
+                            gt,
+                            &cfg.tal,
+                            cfg.pseudo_weight_gamma,
+                        ),
                     };
                     (true, fg)
                 })
@@ -601,6 +616,7 @@ mod tests {
         let img = |pairs: &[([f32; 4], u32)]| ImageTargets {
             boxes: pairs.iter().map(|&(b, _)| Xyxy::new(b[0], b[1], b[2], b[3])).collect(),
             labels: pairs.iter().map(|&(_, l)| l).collect(),
+            weights: None,
         };
         let targets = vec![
             ImageTargets::default(),

@@ -1,7 +1,7 @@
 //! The scan cache tests.
 
 use super::*;
-use crate::dataset::{LoadedDataset, OpenOptions, Split, open_with};
+use crate::dataset::{Dataset, LoadedDataset, OpenOptions, Split, open_with};
 use folo_test_support::TestDir;
 use std::time::Duration;
 
@@ -332,4 +332,127 @@ fn coco_cache_codec_corrupt_fallback_and_skipped_label_images() {
         }),
         (0, 4, 2),
     );
+}
+
+#[test]
+fn soft_scores_cache_roundtrip_and_invalidation() {
+    // 1. YOLO soft_scores.jsonl participates in cache key & invalidation (edit size, edit mtime, delete).
+    let e = Env::new("yolo-soft", |root| {
+        yolo(root);
+        write(
+            &root.join("soft_scores.jsonl"),
+            "{\"file\":\"0.png\",\"is_pseudo\":true,\"scores\":[0.42]}\n\
+             {\"file\":\"images/train/1.png\",\"is_pseudo\":false,\"scores\":[1.0]}\n\
+             {\"file\":\"train/warned.png\",\"is_pseudo\":true,\"scores\":[0.75,0.25]}\n",
+        );
+    });
+    let plain = e.plain();
+    assert_eq!(e.cached(), plain);
+    assert_eq!(e.cached(), plain);
+    let ds = with_settings(e.settings(), || open_with(&*e.data, &OpenOptions::default()).unwrap());
+    let w_by_name = |name: &str| {
+        ds.train.entries().iter().find(|en| en.image.file_name().unwrap() == name).unwrap().weights.clone()
+    };
+    assert_eq!(w_by_name("0.png"), Some(vec![0.42]));
+    assert_eq!(w_by_name("1.png"), Some(vec![1.0]));
+    assert_eq!(w_by_name("warned.png"), Some(vec![0.75]));
+    assert_eq!(w_by_name("2.png"), None);
+
+    // Modifying soft_scores.jsonl with a new mtime invalidates the cached YOLO parses.
+    let sidecar = e.data.join("soft_scores.jsonl");
+    let old_mt = std::fs::metadata(&sidecar).unwrap().modified().unwrap();
+    std::fs::write(
+        &sidecar,
+        "{\"file\":\"0.png\",\"is_pseudo\":true,\"scores\":[0.88]}\n\
+         {\"file\":\"images/train/1.png\",\"is_pseudo\":false,\"scores\":[1.0]}\n\
+         {\"file\":\"train/warned.png\",\"is_pseudo\":true,\"scores\":[0.75,0.25]}\n",
+    )
+    .unwrap();
+    set_mtime(&sidecar, old_mt + Duration::from_secs(10));
+    let updated = e.plain();
+    assert_ne!(updated, plain);
+    assert_eq!(e.cached(), updated);
+
+    // Changing only length with same mtime also invalidates.
+    let mt2 = std::fs::metadata(&sidecar).unwrap().modified().unwrap();
+    std::fs::write(
+        &sidecar,
+        "{\"file\":\"0.png\",\"is_pseudo\":true,\"scores\":[0.625]}\n\
+         {\"file\":\"images/train/1.png\",\"is_pseudo\":false,\"scores\":[1.0]}\n\
+         {\"file\":\"train/warned.png\",\"is_pseudo\":true,\"scores\":[0.75,0.25]}\n",
+    )
+    .unwrap();
+    set_mtime(&sidecar, mt2);
+    let resized = e.plain();
+    assert_ne!(resized, updated);
+    assert_eq!(e.cached(), resized);
+
+    // Same-length, same-mtime rewrite of soft_scores.jsonl still takes effect immediately on warm cache
+    // because sidecar alignment runs post-cache (no stamp-staleness window).
+    let mt3 = std::fs::metadata(&sidecar).unwrap().modified().unwrap();
+    std::fs::write(
+        &sidecar,
+        "{\"file\":\"0.png\",\"is_pseudo\":true,\"scores\":[0.375]}\n\
+         {\"file\":\"images/train/1.png\",\"is_pseudo\":false,\"scores\":[1.0]}\n\
+         {\"file\":\"train/warned.png\",\"is_pseudo\":true,\"scores\":[0.75,0.25]}\n",
+    )
+    .unwrap();
+    set_mtime(&sidecar, mt3);
+    let same_stamp = e.plain();
+    assert_ne!(same_stamp, resized);
+    assert_eq!(e.cached(), same_stamp);
+
+    // Deleting soft_scores.jsonl immediately returns unweighted None on warm cache.
+    std::fs::remove_file(&sidecar).unwrap();
+    let removed = e.plain();
+    assert_ne!(removed, same_stamp);
+    assert_eq!(e.cached(), removed);
+    let ds_removed = with_settings(e.settings(), || open_with(&*e.data, &OpenOptions::default()).unwrap());
+    assert!(ds_removed.train.entries().iter().all(|en| en.weights.is_none()));
+
+    // 2. Sibling images sharing a label stem (`a.jpg` + `a.png` -> `labels/train/a.txt`) must keep
+    //    distinct sidecar scores across cold and warm cache opens (no cache score poisoning).
+    let es = Env::new("yolo-shared-stem", |root| {
+        for d in ["images/train", "labels/train"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        write(&root.join("data.yaml"), "path: .\ntrain: images/train\nnames: [cat]\n");
+        png(&root.join("images/train/a.png"), 16, 16);
+        image::RgbImage::from_pixel(16, 16, image::Rgb([40, 80, 120]))
+            .save(root.join("images/train/a.jpg"))
+            .unwrap();
+        age(&root.join("images/train/a.jpg"));
+        write(&root.join("labels/train/a.txt"), "0 0.5 0.5 0.2 0.2\n0 0.5 0.5 0.2 0.2\n");
+        write(
+            &root.join("soft_scores.jsonl"),
+            "{\"file\":\"images/train/a.jpg\",\"is_pseudo\":true,\"scores\":[0.35,0.11]}\n\
+             {\"file\":\"images/train/a.png\",\"is_pseudo\":true,\"scores\":[0.85,0.22]}\n",
+        );
+    });
+    let sp = es.plain();
+    assert_eq!(es.cached(), sp);
+    assert_eq!(es.cached(), sp);
+    let dss = with_settings(es.settings(), || open_with(&*es.data, &OpenOptions::default()).unwrap());
+    let sw = |name: &str| {
+        dss.train.entries().iter().find(|en| en.image.file_name().unwrap() == name).unwrap().weights.clone()
+    };
+    assert_eq!(sw("a.jpg"), Some(vec![0.35]));
+    assert_eq!(sw("a.png"), Some(vec![0.85]));
+
+    // 3. COCO cache round-trip preserves annotation soft scores and invalidates on JSON edit.
+    let ec = Env::new("coco-soft", |root| {
+        coco(root);
+        let p = root.join("annotations/instances_train2017.json");
+        let patched = std::fs::read_to_string(&p).unwrap().replace(
+            r#"{"image_id":1,"category_id":1,"bbox":[1.25,2,10.1,5]}"#,
+            r#"{"image_id":1,"category_id":1,"bbox":[1.25,2,10.1,5],"score":0.65}"#,
+        );
+        write(&p, &patched);
+    });
+    let cp = ec.plain();
+    assert_eq!(ec.cached(), cp);
+    assert_eq!(ec.cached(), cp);
+    let dsc = with_settings(ec.settings(), || open_with(&*ec.data, &OpenOptions::default()).unwrap());
+    assert_eq!(dsc.train.weights(0), Some([0.65, 1.0].as_slice()));
+    assert_eq!(dsc.val.weights(0), None);
 }

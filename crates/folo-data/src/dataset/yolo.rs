@@ -8,7 +8,7 @@ use super::{
 use crate::error::{DataError, Result};
 use crate::image::is_image_path;
 use serde_yaml::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 
@@ -203,6 +203,27 @@ pub(crate) fn scan_dir(root: &Path) -> YoloScan {
 
 pub(crate) fn finish(scan: YoloScan, opts: &OpenOptions, wanted: &[Split]) -> Result<LoadedDataset> {
     let YoloScan { root, names, mut splits, mut report, sources } = scan;
+    let mut sidecar = super::soft_scores::SoftScoresSidecar::load(&root)?;
+    if let Some(sc) = sidecar.as_mut() {
+        // Compute ambiguous basenames across ALL scanned splits before filtering to `wanted`,
+        // so `open_splits(&[Split::Val])` still catches cross-split basename collisions.
+        let (mut seen, mut ambiguous) = (HashMap::<String, PathBuf>::new(), HashSet::<String>::new());
+        for image in splits.values().flatten() {
+            if let Some(name) = image.file_name().and_then(|n| n.to_str()) {
+                let lex = crate::paths::lexical(image);
+                match seen.entry(name.to_string()) {
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert(lex);
+                    }
+                    std::collections::hash_map::Entry::Occupied(e) if *e.get() != lex => {
+                        ambiguous.insert(name.to_string());
+                    }
+                    std::collections::hash_map::Entry::Occupied(_) => {}
+                }
+            }
+        }
+        sc.set_ambiguous_names(ambiguous);
+    }
     if names.is_some() {
         splits.retain(|s, _| wanted.contains(s));
     }
@@ -210,6 +231,10 @@ pub(crate) fn finish(scan: YoloScan, opts: &OpenOptions, wanted: &[Split]) -> Re
     let mut deps: BTreeSet<PathBuf> = sources.into_iter().collect();
     let labels = LabelPaths::new(&root);
     deps.extend(labels.mirror.clone());
+    if let Some(sc) = &sidecar {
+        deps.insert(sc.path().to_path_buf());
+    }
+    let soft_ctx = sidecar.as_ref().map(|sc| (root.as_path(), sc));
     let mut built: BTreeMap<Split, Vec<super::ImageEntry>> = BTreeMap::new();
     for (split, images) in splits {
         let mut candidates = Vec::with_capacity(images.len());
@@ -222,7 +247,7 @@ pub(crate) fn finish(scan: YoloScan, opts: &OpenOptions, wanted: &[Split]) -> Re
             }
             candidates.push(Candidate { image, labels: LabelSource::Yolo(label) });
         }
-        built.insert(split, build_entries(candidates, nc, opts, &mut report));
+        built.insert(split, build_entries(candidates, nc, opts, soft_ctx, &mut report)?);
     }
     let classes = names.unwrap_or_else(|| {
         default_names(

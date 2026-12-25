@@ -317,7 +317,11 @@ fn rectangular_vision_train_val_and_resume() {
         let mk = |w: u32, h: u32, r: [u32; 4], cls: u32| {
             let mut img = Image::new(w, h, [20, 25, 30]);
             img.fill_rect(r[0] as i64, r[1] as i64, r[2] as i64, r[3] as i64, [230, 60, 40]);
-            Sample { image: img, boxes: vec![BBox::from_pixel_xyxy(cls, r.map(|v| v as f32), w, h)] }
+            Sample {
+                image: img,
+                boxes: vec![BBox::from_pixel_xyxy(cls, r.map(|v| v as f32), w, h)],
+                weights: None,
+            }
         };
         Arc::new(InMemoryDataset {
             samples: vec![
@@ -394,8 +398,8 @@ fn rectangular_joint_with_auxiliary_vision() {
     a_img.fill_rect(20, 10, 60, 50, [220, 40, 40]);
     let aux_v: Arc<dyn Dataset> = Arc::new(InMemoryDataset {
         samples: vec![
-            Sample { image: a_img.clone(), boxes: vec![BBox::new(0, 0.25, 0.33, 0.25, 0.44)] },
-            Sample { image: a_img, boxes: vec![BBox::new(0, 0.5, 0.5, 0.2, 0.3)] },
+            Sample { image: a_img.clone(), boxes: vec![BBox::new(0, 0.25, 0.33, 0.25, 0.44)], weights: None },
+            Sample { image: a_img, boxes: vec![BBox::new(0, 0.5, 0.5, 0.2, 0.3)], weights: None },
         ],
         classes: a_cls.clone(),
         split: Split::Train,

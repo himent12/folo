@@ -106,6 +106,8 @@ struct CocoAnnotationEntry {
     bbox: [f64; 4],
     area: f64,
     iscrowd: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    score: Option<f32>,
 }
 
 #[derive(Serialize)]
@@ -168,7 +170,7 @@ pub fn export_coco(ds: &LoadedDataset, out: &Path, opts: &CocoExportOptions) -> 
             let image_id = (i + 1) as u64;
             images.push(CocoImageEntry { id: image_id, file_name, width: w, height: h });
             let (wf, hf) = (w as f64, h as f64);
-            for b in &e.boxes {
+            for (bi, b) in e.boxes.iter().enumerate() {
                 let [rx1, ry1, rx2, ry2] = b.pixel_xyxy(w, h);
                 let (x1, y1) = ((rx1 as f64).clamp(0.0, wf), (ry1 as f64).clamp(0.0, hf));
                 let (x2, y2) = ((rx2 as f64).clamp(x1, wf), (ry2 as f64).clamp(y1, hf));
@@ -180,6 +182,7 @@ pub fn export_coco(ds: &LoadedDataset, out: &Path, opts: &CocoExportOptions) -> 
                     bbox: [x1, y1, bw, bh],
                     area: bw * bh,
                     iscrowd: 0,
+                    score: e.weights.as_deref().map(|ws| ws[bi]),
                 });
             }
         }

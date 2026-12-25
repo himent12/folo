@@ -435,6 +435,7 @@ fn single_slot_desc(box_kind: u32, nwd: f32, ot: f32, crps: f32, box_gain: f32, 
         dfl_crps_weight: crps,
         box_gain,
         dfl_gain,
+        has_gt_weights: false,
     }
 }
 
@@ -464,7 +465,8 @@ fn det_box_all_variants_parity_vs_cpu_f64() {
         (vec![], vec![]),
         (vec![[4.0, 4.0, 56.0, 52.0], [28.0, 28.0, 36.0, 38.0]], vec![2, 1]),
     ];
-    let gts: Vec<ImageGt<'_>> = gt_data.iter().map(|(bx, lb)| ImageGt { boxes: bx, labels: lb }).collect();
+    let gts: Vec<ImageGt<'_>> =
+        gt_data.iter().map(|(bx, lb)| ImageGt { boxes: bx, labels: lb, weights: None }).collect();
     let gt_refs: Vec<(&[[f32; 4]], &[u32])> =
         gt_data.iter().map(|(bx, lb)| (bx.as_slice(), lb.as_slice())).collect();
     let anchors = AnchorTable { points: &pts, strides: &strides };
@@ -528,7 +530,7 @@ fn det_box_extreme_logits_and_scales_parity() {
     let (pts, strides) = (vec![[3.5f32, 3.5]], vec![8.0f32]);
     let anchors = AnchorTable { points: &pts, strides: &strides };
     let (gt_boxes, gt_labels) = (vec![[16.0f32, 16.0, 40.0, 40.0]], vec![0u32]);
-    let gts = [ImageGt { boxes: &gt_boxes, labels: &gt_labels }];
+    let gts = [ImageGt { boxes: &gt_boxes, labels: &gt_labels, weights: None }];
     let gt_refs = [(&gt_boxes[..], &gt_labels[..])];
 
     let ext_cfg = |r, box_loss, gains, nwd, ot, crps| {

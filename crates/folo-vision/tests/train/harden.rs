@@ -65,8 +65,8 @@ fn train_resume_m4_zero_gt_and_single_class_e2e() {
     let classes = vec!["obj".into(), "other".into()];
     let empty_val = Arc::new(InMemoryDataset {
         samples: vec![
-            Sample { image: Image::new(64, 64, [32, 64, 96]), boxes: vec![] },
-            Sample { image: Image::new(64, 48, [120, 80, 40]), boxes: vec![] },
+            Sample { image: Image::new(64, 64, [32, 64, 96]), boxes: vec![], weights: None },
+            Sample { image: Image::new(64, 48, [120, 80, 40]), boxes: vec![], weights: None },
         ],
         classes: classes.clone(),
         split: Split::Val,
@@ -87,10 +87,15 @@ fn train_resume_m4_zero_gt_and_single_class_e2e() {
     assert!(ce.compute().ap.is_finite());
     let train_ds = Arc::new(InMemoryDataset {
         samples: vec![
-            Sample { image: Image::new(64, 64, [10, 20, 30]), boxes: vec![BBox::new(0, 0.5, 0.5, 0.3, 0.3)] },
+            Sample {
+                image: Image::new(64, 64, [10, 20, 30]),
+                boxes: vec![BBox::new(0, 0.5, 0.5, 0.3, 0.3)],
+                weights: None,
+            },
             Sample {
                 image: Image::new(64, 64, [40, 50, 60]),
                 boxes: vec![BBox::new(1, 0.4, 0.6, 0.25, 0.25)],
+                weights: None,
             },
         ],
         classes: classes.clone(),

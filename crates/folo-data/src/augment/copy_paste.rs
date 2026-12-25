@@ -132,6 +132,12 @@ pub(crate) fn copy_paste_recording(
     rng: &mut Rng,
     mut ops: Option<&mut Vec<PasteOp>>,
 ) {
+    if let Some(dw) = &dst.weights {
+        assert_eq!(dw.len(), dst.boxes.len(), "copy_paste dst weights length must match boxes length");
+    }
+    if let Some(sw) = &donor.weights {
+        assert_eq!(sw.len(), donor.boxes.len(), "copy_paste donor weights length must match boxes length");
+    }
     let (dw, dh) = (dst.image.width, dst.image.height);
     let (sw, sh) = (donor.image.width, donor.image.height);
     if dw == 0 || dh == 0 || sw == 0 || sh == 0 || donor.boxes.is_empty() {
@@ -193,6 +199,13 @@ pub(crate) fn copy_paste_recording(
         if let Some(out) = ops.as_deref_mut() {
             out.push(PasteOp { src: crop, dst: [dx0, dy0, dx0 + tw, dy0 + th] });
         }
+        let donor_w = donor.weights.as_ref().map(|ws| ws[idx]);
+        if donor_w.is_some() && dst.weights.is_none() {
+            dst.weights = Some(vec![1.0; dst.boxes.len()]);
+        }
+        if let Some(dst_w) = dst.weights.as_mut() {
+            dst_w.push(donor_w.unwrap_or(1.0));
+        }
         dst.boxes.push(cand);
     }
 }
@@ -218,11 +231,13 @@ mod tests {
         let mut dst = Sample {
             image: Image::new(64, 64, [10, 10, 10]),
             boxes: vec![BBox::from_pixel_xyxy(0, [0.0, 0.0, 64.0, 64.0], 64, 64)],
+            weights: None,
         };
         // Donor has a huge box covering 100% of the canvas -> every placement has IoA > 0.5 and must be skipped.
         let donor = Sample {
             image: Image::new(64, 64, [240, 20, 20]),
             boxes: vec![BBox::from_pixel_xyxy(1, [0.0, 0.0, 64.0, 64.0], 64, 64)],
+            weights: None,
         };
         let mut rng = Rng::new(7);
         copy_paste(&mut dst, &donor, &BoxFilter::default(), &mut rng);
@@ -230,8 +245,8 @@ mod tests {
         assert_eq!(dst.image.pixel(32, 32), [10, 10, 10]);
 
         // Small donor box onto an empty canvas pastes cleanly inside bounds with exact pixels.
-        let mut empty_dst = Sample { image: Image::new(100, 100, [5, 5, 5]), boxes: vec![] };
-        let mut small_donor = Sample { image: Image::new(100, 100, [0, 0, 0]), boxes: vec![] };
+        let mut empty_dst = Sample { image: Image::new(100, 100, [5, 5, 5]), boxes: vec![], weights: None };
+        let mut small_donor = Sample { image: Image::new(100, 100, [0, 0, 0]), boxes: vec![], weights: None };
         small_donor.image.fill_rect(10, 10, 30, 30, [200, 50, 10]);
         small_donor.boxes.push(BBox::from_pixel_xyxy(3, [10.0, 10.0, 30.0, 30.0], 100, 100));
         copy_paste(&mut empty_dst, &small_donor, &BoxFilter::default(), &mut Rng::new(19));

@@ -117,6 +117,7 @@ pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfi
         if let Some(loss) = root.get_mut("loss").and_then(serde_json::Value::as_object_mut) {
             loss.entry("golsd_weight").or_insert_with(|| json!(0.0));
             loss.entry("golsd_temp").or_insert_with(|| json!(2.0));
+            loss.entry("pseudo_weight_gamma").or_insert_with(|| json!(0.0));
             if let Some(tal) = loss.get_mut("tal").and_then(serde_json::Value::as_object_mut) {
                 tal.entry("stal_min_px").or_insert_with(|| json!(0.0));
             }
@@ -336,5 +337,36 @@ mod tests {
 
         let v1_bad = apply_sets(TrainConfig::for_arch("folo-n"), &["aux_head_gain=0.3".into()]).unwrap();
         assert!(v1_bad.validate().is_err());
+    }
+
+    #[test]
+    fn apply_sets_supports_pseudo_weight_gamma() {
+        let base = TrainConfig::for_arch("folo-n");
+        assert!(serde_json::to_value(&base).unwrap()["loss"].get("pseudo_weight_gamma").is_none());
+
+        let cfg = apply_sets(base, &["loss.pseudo_weight_gamma=1.0".into()]).unwrap();
+        assert_eq!(cfg.loss.pseudo_weight_gamma, 1.0);
+        assert_eq!(serde_json::to_value(&cfg).unwrap()["loss"]["pseudo_weight_gamma"], json!(1.0));
+        cfg.validate().unwrap();
+
+        let max_cfg = apply_sets(cfg.clone(), &["loss.pseudo_weight_gamma=10.0".into()]).unwrap();
+        assert_eq!(max_cfg.loss.pseudo_weight_gamma, 10.0);
+        max_cfg.validate().unwrap();
+
+        let disabled = apply_sets(cfg, &["loss.pseudo_weight_gamma=0.0".into()]).unwrap();
+        assert_eq!(disabled.loss.pseudo_weight_gamma, 0.0);
+        assert!(serde_json::to_value(&disabled).unwrap()["loss"].get("pseudo_weight_gamma").is_none());
+        disabled.validate().unwrap();
+
+        for bad in ["loss.pseudo_weight_gamma=-0.1", "loss.pseudo_weight_gamma=10.1"] {
+            let out = apply_sets(TrainConfig::for_arch("folo-n"), &[bad.into()]).unwrap();
+            assert!(out.validate().is_err(), "{bad}");
+        }
+        for bad in
+            ["loss.pseudo_weight_gamma=NaN", "loss.pseudo_weight_gamma=nope", "loss.pseudo_weight_gamma=null"]
+        {
+            let err = apply_sets(TrainConfig::for_arch("folo-n"), &[bad.into()]).unwrap_err();
+            assert_eq!(err.code, "invalid_config", "{bad}");
+        }
     }
 }

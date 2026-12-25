@@ -7,19 +7,38 @@ use folo_core::{Result, Tensor};
 
 use super::{
     BatchAssignment, BoxLossKind, ClsLossKind, ImageTargets, LossConfig, LossItems, LossOutput, check_inputs,
-    nan_loss,
+    check_targets, nan_loss,
 };
+use crate::assign::pseudo_gt_weight;
 use crate::boxes::Xyxy;
 use crate::decode::Anchors;
 
-fn gpu_targets(targets: &[ImageTargets]) -> Vec<(Vec<[f32; 4]>, &[u32])> {
+type GpuTargetTable<'a> = (Vec<[f32; 4]>, &'a [u32], Option<Vec<f32>>);
+
+fn gpu_targets(targets: &[ImageTargets], pseudo_weight_gamma: f32) -> Vec<GpuTargetTable<'_>> {
+    let active = pseudo_weight_gamma > 0.0 && targets.iter().any(|t| t.weights.is_some());
     targets
         .iter()
-        .map(|t| (t.boxes.iter().map(|b| [b.x1, b.y1, b.x2, b.y2]).collect(), &t.labels[..]))
+        .map(|t| {
+            let boxes = t.boxes.iter().map(|b| [b.x1, b.y1, b.x2, b.y2]).collect();
+            let weights = active.then(|| {
+                t.weights
+                    .as_ref()
+                    .map(|ws| ws.iter().map(|&s| pseudo_gt_weight(s, pseudo_weight_gamma)).collect())
+            });
+            (boxes, &t.labels[..], weights.flatten())
+        })
         .collect()
 }
-fn image_gts<'a>(tables: &'a [(Vec<[f32; 4]>, &'a [u32])]) -> Vec<folo_gpu::detect::ImageGt<'a>> {
-    tables.iter().map(|(boxes, labels)| folo_gpu::detect::ImageGt { boxes, labels }).collect()
+fn image_gts<'a>(tables: &'a [GpuTargetTable<'a>]) -> Vec<folo_gpu::detect::ImageGt<'a>> {
+    tables
+        .iter()
+        .map(|(boxes, labels, weights)| folo_gpu::detect::ImageGt {
+            boxes,
+            labels,
+            weights: weights.as_deref(),
+        })
+        .collect()
 }
 fn anchor_table(anchors: &Anchors) -> folo_gpu::detect::AnchorTable<'_> {
     folo_gpu::detect::AnchorTable { points: &anchors.points, strides: &anchors.strides }
@@ -73,8 +92,9 @@ pub(crate) fn encode_detection_loss_device(
     targets: &[ImageTargets],
     cfg: &LossConfig,
 ) -> Result<(folo_gpu::detect::DeviceLoss, folo_gpu::detect::Assignment)> {
-    check_inputs(box_raw, cls_raw, anchors, cfg)?;
-    let tables = gpu_targets(targets);
+    let (b, nc, _) = check_inputs(box_raw, cls_raw, anchors, cfg)?;
+    check_targets(targets, b, nc)?;
+    let tables = gpu_targets(targets, cfg.pseudo_weight_gamma);
     let s = folo_gpu::detect::LossSettings {
         reg_max: cfg.reg_max,
         gains: [cfg.box_gain, cfg.cls_gain, cfg.dfl_gain],
@@ -204,7 +224,8 @@ pub fn assign_batch_device(
     cfg: &LossConfig,
 ) -> Result<BatchAssignment> {
     let (b, nc, n_a) = check_inputs(box_raw, cls_raw, anchors, cfg)?;
-    let tables = gpu_targets(targets);
+    check_targets(targets, b, nc)?;
+    let tables = gpu_targets(targets, cfg.pseudo_weight_gamma);
     let asg = folo_gpu::detect::assign(
         box_raw,
         cls_raw,

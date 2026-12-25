@@ -74,6 +74,7 @@ fn refused_reads_are_reported_and_not_descended() {
         label: None,
         size: Some((16, 12)),
         boxes: vec![],
+        weights: None,
     };
     let forbidden_ds = LoadedDataset {
         format: Format::Yolo,

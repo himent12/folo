@@ -7,6 +7,7 @@ fn tiny_ds(n: usize) -> Arc<dyn Dataset> {
         .map(|k| Sample {
             image: Image { width: 32, height: 32, data: vec![(k * 17) as u8; 32 * 32 * 3] },
             boxes: Vec::new(),
+            weights: None,
         })
         .collect();
     Arc::new(InMemoryDataset { samples, classes: vec!["obj".into()], split: Split::Train })

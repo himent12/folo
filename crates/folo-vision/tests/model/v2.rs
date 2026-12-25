@@ -430,10 +430,11 @@ fn lazyalign_iou_quality_loss_grad_check_and_score_fusion() {
     let out = model.forward(&Tensor::rand_uniform([2, 3, 64, 64], 0.0, 1.0, &mut rng)).unwrap();
     let iou_raw = out.iou_raw.expect("iou_raw");
     let targets = [
-        ImageTargets { boxes: vec![Xyxy::new(8., 8., 40., 40.)], labels: vec![0] },
+        ImageTargets { boxes: vec![Xyxy::new(8., 8., 40., 40.)], labels: vec![0], weights: None },
         ImageTargets {
             boxes: vec![Xyxy::new(16., 12., 52., 56.), Xyxy::new(4., 20., 28., 48.)],
             labels: vec![1, 2],
+            weights: None,
         },
     ];
     let lcfg = LossConfig::default();

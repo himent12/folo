@@ -101,13 +101,16 @@ pub struct AnchorTable<'a> {
     pub strides: &'a [f32],
 }
 
-/// Ground truth of one image: `xyxy` boxes in input pixels and class labels.
+/// Ground truth of one image: `xyxy` boxes in input pixels, class labels, and optional per-box weights.
 #[derive(Clone, Copy, Debug)]
 pub struct ImageGt<'a> {
     /// Boxes.
     pub boxes: &'a [[f32; 4]],
     /// Class of each box.
     pub labels: &'a [u32],
+    /// Optional per-box supervision weight in `[0, 1]` scaling each matched anchor's TAL target score.
+    /// `None` means all boxes have weight `1.0` (zero-overhead fast path when every image is `None`).
+    pub weights: Option<&'a [f32]>,
 }
 
 /// Assigner result on the device.
@@ -247,6 +250,14 @@ fn check(
         if let Some(&l) = g.labels.iter().find(|&&l| l as usize >= nc) {
             return Err(err(format!("image {i}: class {l} >= nc {nc}")));
         }
+        if let Some(ws) = g.weights {
+            if ws.len() != g.boxes.len() {
+                return Err(err(format!("image {i}: {} boxes but {} weights", g.boxes.len(), ws.len())));
+            }
+            if let Some(&w) = ws.iter().find(|&&w| !(w.is_finite() && (0.0..=1.0).contains(&w))) {
+                return Err(err(format!("image {i}: weight {w} must be finite and in [0, 1]")));
+            }
+        }
     }
     if tal.topk == 0 || tal.topk > MAX_TOPK {
         return Err(err(format!("topk {} must be in 1..={MAX_TOPK}", tal.topk)));
@@ -266,6 +277,7 @@ fn check(
         min_box_size: tal.min_box_size,
         eps_free: tal.eps_free,
         tal_nwd_weight: tal.nwd_weight,
+        has_gt_weights: gts.iter().any(|g| g.weights.is_some()),
         ..DetectDesc::base(b, a, nc)
     })
 }
@@ -274,6 +286,10 @@ fn gt_tail_words(d: &DetectDesc, gts: &[ImageGt<'_>]) -> Vec<u32> {
     let base = d.gt_box_offset();
     let mut tail = vec![0u32; d.meta_words() - base];
     let (label_off, count_off) = (d.gt_label_offset() - base, d.gt_count_offset() - base);
+    let weight_off = d.has_gt_weights.then(|| d.gt_weight_offset() - base);
+    if let Some(wo) = weight_off {
+        tail[wo..].fill(1.0f32.to_bits());
+    }
     for (i, g) in gts.iter().enumerate() {
         for (j, (bx, &l)) in g.boxes.iter().zip(g.labels).enumerate() {
             let slot = i * d.g + j;
@@ -281,6 +297,11 @@ fn gt_tail_words(d: &DetectDesc, gts: &[ImageGt<'_>]) -> Vec<u32> {
                 tail[4 * slot + c] = v.to_bits();
             }
             tail[label_off + slot] = l;
+        }
+        if let (Some(wo), Some(ws)) = (weight_off, g.weights) {
+            for (j, &w) in ws.iter().enumerate() {
+                tail[wo + i * d.g + j] = w.to_bits();
+            }
         }
         tail[count_off + i] = g.boxes.len() as u32;
     }
@@ -636,7 +657,7 @@ mod tests {
             AnchorTable { points: &self.pts, strides: &self.strides }
         }
         fn gts(&self) -> [ImageGt<'_>; 1] {
-            [ImageGt { boxes: &self.gt_boxes, labels: &self.gt_labels }]
+            [ImageGt { boxes: &self.gt_boxes, labels: &self.gt_labels, weights: None }]
         }
         fn leaves(&self) -> (Tensor, Tensor) {
             (self.bx.detach().requires_grad_(), self.cx.detach().requires_grad_())
@@ -707,7 +728,7 @@ mod tests {
             ([[2.5f32, 2.5]], [8.0f32], [[2.0f32, 2.0, 38.0, 38.0]], [0u32]);
         let (anchors, gts) = (
             AnchorTable { points: &pts, strides: &strides },
-            [ImageGt { boxes: &gt_boxes, labels: &gt_labels }],
+            [ImageGt { boxes: &gt_boxes, labels: &gt_labels, weights: None }],
         );
         let mut bx_data = vec![-100.0f32; 4 * reg_max];
         (0..4).for_each(|s| (bx_data[s * reg_max + 2], bx_data[s * reg_max + 3]) = (30.0, 0.0));

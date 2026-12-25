@@ -198,7 +198,7 @@ pub fn rect_sample(w: u32, h: u32, rects: &[(u32, [i64; 4])]) -> Sample {
         image.fill_rect(x1, y1, x2, y2, CLASS_COLORS[class as usize]);
         boxes.push(BBox::from_pixel_xyxy(class, [x1 as f32, y1 as f32, x2 as f32, y2 as f32], w, h));
     }
-    Sample { image, boxes }
+    Sample { image, boxes, weights: None }
 }
 
 /// A deterministic random rect sample (`seed` picks sizes, positions and classes; rects do not overlap).

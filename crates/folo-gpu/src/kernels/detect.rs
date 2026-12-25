@@ -101,10 +101,34 @@ macro_rules! detect_kernel {
     };
 }
 
+fn gen_targets(spec: &Spec) -> String {
+    let has_weights = spec.get_bool("HAS_WEIGHTS");
+    let tmpl = include_str!("../shaders/tal_targets.wgsl");
+    let mut out = common_prelude("");
+    out.reserve(tmpl.len());
+    let mut active = true;
+    for line in tmpl.lines() {
+        let trim = line.trim();
+        if trim == "// @if HAS_WEIGHTS" {
+            active = has_weights;
+        } else if trim == "// @endif" {
+            active = true;
+        } else if active {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
 detect_kernel!(DECODE, "tal_decode", "tal_decode.wgsl", [Read, Read, ReadWrite, ReadWrite]);
 detect_kernel!(TOPK, "tal_topk", "tal_topk.wgsl", [Read, Read, Read, ReadWrite]);
 detect_kernel!(OWNER, "tal_owner", "tal_owner.wgsl", [Read, ReadWrite]);
-detect_kernel!(TARGETS, "tal_targets", "tal_targets.wgsl", [Read, Read, Read, ReadWrite, ReadWrite]);
+static TARGETS: KernelDef = KernelDef {
+    name: "tal_targets",
+    storage: &[Access::Read, Access::Read, Access::Read, Access::ReadWrite, Access::ReadWrite],
+    source: Source::Generated(gen_targets),
+};
 static BCE_FWD: KernelDef = KernelDef {
     name: "det_bce_fwd",
     storage: &[Access::Read, Access::Read, Access::ReadWrite, Access::ReadWrite],
@@ -282,6 +306,8 @@ pub struct DetectDesc {
     pub box_gain: f32,
     /// DFL loss gain (for exponent-split OT-DFL backward scaling).
     pub dfl_gain: f32,
+    /// Whether `meta` carries a trailing `[B, G]` f32 per-GT weight table after the GT counts.
+    pub has_gt_weights: bool,
 }
 
 impl DetectDesc {
@@ -313,6 +339,7 @@ impl DetectDesc {
             dfl_crps_weight: 0.0,
             box_gain: 0.0,
             dfl_gain: 0.0,
+            has_gt_weights: false,
         }
     }
 
@@ -328,9 +355,13 @@ impl DetectDesc {
     pub fn gt_count_offset(&self) -> usize {
         self.gt_label_offset() + self.b * self.g
     }
+    /// Word offset of the optional per-gt weights in `meta` (present only when `has_gt_weights` is set).
+    pub fn gt_weight_offset(&self) -> usize {
+        self.gt_count_offset() + self.b
+    }
     /// Words of `meta`.
     pub fn meta_words(&self) -> usize {
-        self.gt_count_offset() + self.b
+        self.gt_weight_offset() + if self.has_gt_weights { self.b * self.g } else { 0 }
     }
     /// Pick slots, `B · G · K`.
     pub fn slots(&self) -> usize {
@@ -358,8 +389,9 @@ impl DetectDesc {
             )));
         }
         let bg = mul(&[self.b, self.g])?;
+        let per_gt = if self.has_gt_weights { 6 } else { 5 };
         let meta = mul(&[self.a, 3])?
-            .checked_add(mul(&[bg, 5])?)
+            .checked_add(mul(&[bg, per_gt])?)
             .and_then(|v| v.checked_add(self.b))
             .ok_or_else(ov)?;
         let words =
@@ -454,8 +486,14 @@ pub fn assign(
         let k = ctx.kernel(&OWNER, Spec::new().u32("MODE", mode).u32("K", d.k as u32))?;
         ctx.dispatch(&k, &[pick, own], &p, sgrid)?;
     }
-    let k = ctx.kernel(&TARGETS, Spec::new().u32("K", d.k as u32).u32("K2", d.k2 as u32))?;
-    let p = push_uz(Params::new(), &[d.a, d.g, ba, d.gt_label_offset()])?.f(d.eps).u(u32::from(d.eps_free));
+    let mut tspec = Spec::new().u32("K", d.k as u32).u32("K2", d.k2 as u32);
+    let mut p =
+        push_uz(Params::new(), &[d.a, d.g, ba, d.gt_label_offset()])?.f(d.eps).u(u32::from(d.eps_free));
+    if d.has_gt_weights {
+        tspec = tspec.bool("HAS_WEIGHTS", true);
+        p = p.uz(d.gt_weight_offset())?;
+    }
+    let k = ctx.kernel(&TARGETS, tspec)?;
     ctx.dispatch(&k, &[pick, own, meta, slot, dense], &p, [d.g as u32, d.b as u32, 1])
 }
 
@@ -766,5 +804,26 @@ mod tests {
         }
         let legacy = gen_box(&Spec::new().u32("R", 16).u32("K", 10).u32("MODE", 0));
         assert!(legacy.contains("fn main(") && no_dirs(&legacy));
+    }
+
+    #[test]
+    fn tal_targets_meta_words_and_wgsl_specialization() {
+        let base = DetectDesc { g: 4, k: 10, ..DetectDesc::base(2, 100, 3) };
+        assert!(!base.has_gt_weights);
+        assert_eq!(base.meta_words(), base.gt_count_offset() + base.b);
+        let weighted = DetectDesc { has_gt_weights: true, ..base };
+        assert_eq!(weighted.meta_words(), base.meta_words() + base.b * base.g);
+        assert_eq!(weighted.gt_weight_offset(), base.meta_words());
+
+        let src_plain = gen_targets(&Spec::new().u32("K", 10).u32("K2", 0));
+        assert!(
+            !src_plain.contains("// @if")
+                && !src_plain.contains("// @endif")
+                && !src_plain.contains("pu(6u)")
+        );
+        let src_w = gen_targets(&Spec::new().u32("K", 10).u32("K2", 1).bool("HAS_WEIGHTS", true));
+        assert!(
+            !src_w.contains("// @if") && !src_w.contains("// @endif") && src_w.contains("META[pu(6u) + gi]")
+        );
     }
 }

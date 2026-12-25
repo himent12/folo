@@ -664,6 +664,29 @@ pub(crate) fn resolve_flat_picks(
         .collect()
 }
 
+/// Per-GT supervision weight `score.clamp(0.0, 1.0)^gamma` for soft-weighted pseudo-label training.
+///
+/// Returns exact `1.0` when `gamma <= 0.0` or `score >= 1.0`, and exact `0.0` when `score <= 0.0` and
+/// `gamma > 0.0`.
+#[inline]
+pub fn pseudo_gt_weight(score: f32, gamma: f32) -> f32 {
+    if gamma <= 0.0 {
+        return 1.0;
+    }
+    let s = score.clamp(0.0, 1.0);
+    if s >= 1.0 {
+        1.0
+    } else if s <= 0.0 {
+        0.0
+    } else if gamma == 1.0 {
+        s
+    } else if gamma == 2.0 {
+        s * s
+    } else {
+        s.powf(gamma)
+    }
+}
+
 /// Run the task-aligned assigner for one image (all coordinates in input pixels).
 ///
 /// # Panics
@@ -677,10 +700,35 @@ pub fn assign(
     gt_labels: &[u32],
     cfg: &TalConfig,
 ) -> Assignment {
+    assign_weighted(pd_scores, num_classes, pd_bboxes, anchor_points, gt_bboxes, gt_labels, None, 0.0, cfg)
+}
+
+/// Run the task-aligned assigner for one image with optional per-GT soft weights
+/// (`w_g = score_g.clamp(0.0, 1.0)^gamma`; `gamma <= 0.0` or `gt_weights.is_none()` executes the exact
+/// unweighted fast path).
+///
+/// # Panics
+/// On shape mismatches, a gt label `>= num_classes`, or a non-finite weight.
+#[allow(clippy::too_many_arguments)]
+pub fn assign_weighted(
+    pd_scores: &[f32],
+    num_classes: usize,
+    pd_bboxes: &[Xyxy],
+    anchor_points: &[[f32; 2]],
+    gt_bboxes: &[Xyxy],
+    gt_labels: &[u32],
+    gt_weights: Option<&[f32]>,
+    gamma: f32,
+    cfg: &TalConfig,
+) -> Assignment {
     let (n_a, n_g) = (pd_bboxes.len(), gt_bboxes.len());
     assert_eq!(pd_scores.len(), n_a * num_classes, "assign: pd_scores must be [A, num_classes]");
     assert_eq!(anchor_points.len(), n_a, "assign: anchor_points must be [A, 2]");
     assert_eq!(gt_labels.len(), n_g, "assign: gt_labels must be [G]");
+    if let Some(ws) = gt_weights {
+        assert_eq!(ws.len(), n_g, "assign: gt_weights must be [G]");
+        assert!(ws.iter().all(|w| w.is_finite()), "assign: gt_weights must be finite");
+    }
     for &l in gt_labels {
         assert!((l as usize) < num_classes, "assign: gt label {l} >= num_classes {num_classes}");
     }
@@ -765,13 +813,17 @@ pub fn assign(
             cfg,
         );
     }
+    let active_ws = if gamma > 0.0 { gt_weights } else { None };
     for pos in resolved {
         let a = pos.anchor as usize;
         out.fg_mask[a] = true;
         out.target_gt[a] = pos.gt;
         out.target_labels[a] = gt_labels[pos.gt];
         out.target_bboxes[a] = gt_bboxes[pos.gt];
-        out.target_scores[a] = pos.score;
+        out.target_scores[a] = match active_ws {
+            Some(ws) => pos.score * pseudo_gt_weight(ws[pos.gt], gamma),
+            None => pos.score,
+        };
         out.num_fg += 1;
     }
     out

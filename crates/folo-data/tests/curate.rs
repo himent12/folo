@@ -317,6 +317,7 @@ fn merge_remap_filter_and_curation_edge_cases() {
         label: None,
         size: None,
         boxes: vec![BBox::new(1, 0.5, 0.5, 0.4, 0.4)],
+        weights: None,
     };
     let mut nd = dst.clone();
     nd.classes = vec!["dot".into(), "ignored".into()];

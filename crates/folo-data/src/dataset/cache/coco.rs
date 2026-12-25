@@ -95,6 +95,13 @@ pub(crate) fn encode(a: &Annotations, stamps: &[Stamp]) -> Option<Vec<u8>> {
                 e.u32(class);
                 e.f32s(b);
             });
+            match &im.weights {
+                Some(ws) => {
+                    e.u8(1);
+                    e.slice(ws, |e, &w| e.u32(w.to_bits()));
+                }
+                None => e.u8(0),
+            }
             e.opt_str(im.broken.as_deref());
         });
         Some(())
@@ -120,7 +127,7 @@ pub(crate) fn decode(bytes: &[u8], stamps: &[Stamp]) -> Option<Annotations> {
         let path = PathBuf::from(d.str()?);
         let files = d.vec(8, |d| Some(d.str()?.to_string()))?;
         let n_files = files.len();
-        let images = d.vec(18, |d| {
+        let images = d.vec(19, |d| {
             let row = usize::try_from(d.u64()?).ok().filter(|&r| r < n_files)?;
             let declared = match d.u8()? {
                 0 => None,
@@ -128,7 +135,19 @@ pub(crate) fn decode(bytes: &[u8], stamps: &[Stamp]) -> Option<Annotations> {
                 _ => return None,
             };
             let boxes = d.vec(20, |d| Some((d.u32()?, d.f32s()?)))?;
-            Some(ImageAnnotations { row, declared, boxes, broken: d.opt_str()?.map(str::to_string) })
+            let weights = match d.u8()? {
+                0 => None,
+                1 => {
+                    let ws = d.vec(4, |d| Some(f32::from_bits(d.u32()?)))?;
+                    if ws.len() != boxes.len() || ws.iter().any(|w| !(w.is_finite() && *w > 0.0 && *w <= 1.0))
+                    {
+                        return None;
+                    }
+                    Some(ws)
+                }
+                _ => return None,
+            };
+            Some(ImageAnnotations { row, declared, boxes, weights, broken: d.opt_str()?.map(str::to_string) })
         })?;
         Some(SplitAnnotations { split, path, files, images })
     })?;

@@ -562,7 +562,8 @@ fn corruption_knockout_eps_free_small_box_and_config_validation() {
     let m64 = new_model(tiny_disc_cfg([64, 64], 3, 2, 4).with_predictive_fusion(true), 91);
     let (head, _, _) =
         m64.forward_vision(&Tensor::randn([1, 3, 64, 64], 0.0, 0.3, &mut Rng::seed(92))).unwrap();
-    let tiny_gt = vec![ImageTargets { boxes: vec![Xyxy::new(30.0, 30.0, 34.0, 34.0)], labels: vec![0] }];
+    let tiny_gt =
+        vec![ImageTargets { boxes: vec![Xyxy::new(30.0, 30.0, 34.0, 34.0)], labels: vec![0], weights: None }];
     assert!(
         assign_batch(&head.box_raw, &head.cls_raw, &head.anchors, &tiny_gt, &LossConfig::default())
             .unwrap()

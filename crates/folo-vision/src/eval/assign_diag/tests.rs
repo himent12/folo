@@ -16,10 +16,12 @@ fn bit_exact_positive_count_and_tss_parity_with_assign_batch() {
         ImageTargets {
             boxes: vec![Xyxy::new(40.0, 30.0, 50.0, 52.0), Xyxy::new(47.0, 39.0, 50.0, 42.6)],
             labels: vec![0, 1],
+            weights: None,
         },
         ImageTargets {
             boxes: vec![Xyxy::new(100.0, 20.0, 112.0, 44.0), Xyxy::new(200.5, 48.2, 203.5, 51.8)],
             labels: vec![0, 1],
+            weights: None,
         },
         ImageTargets::default(),
     ];
@@ -70,8 +72,11 @@ fn dfl_ceiling_conflict_stealing_stal_rescue_and_iou_suppression() {
     let a = anchors.len();
     let rm = 16usize;
     // Player covers [0, 0, 24, 24]; ball [6.5, 6.2, 9.5, 9.8] shares same candidates.
-    let targets =
-        vec![ImageTargets { boxes: vec![Xyxy::new(0.0, 0.0, 24.0, 24.0), ball], labels: vec![0, 1] }];
+    let targets = vec![ImageTargets {
+        boxes: vec![Xyxy::new(0.0, 0.0, 24.0, 24.0), ball],
+        labels: vec![0, 1],
+        weights: None,
+    }];
     // Set box logits so every anchor predicts closely around the player `[0, 0, 24, 24]`
     // (high `u_player ~ 1.0 >> u_ball`), causing the player to steal all shared candidate anchors.
     let mut box_v = vec![-10.0f32; 4 * rm * a];
@@ -171,8 +176,8 @@ fn dfl_margin_batch_parity_nonfinite_contract_and_edge_guards() {
     let box_raw = Tensor::rand_uniform([b, 4 * rm, a], -1.5, 1.5, &mut rng);
     let cls_raw = Tensor::rand_uniform([b, nc, a], -4.0, 1.0, &mut rng);
     let raw_targets = vec![
-        ImageTargets { boxes: vec![Xyxy::new(5.0, 5.0, 7.0, 7.0)], labels: vec![1] }, // 2x2 tiny, no inside anchor
-        ImageTargets { boxes: vec![Xyxy::new(20.0, 20.0, 40.0, 40.0)], labels: vec![0] }, // 20x20 normal
+        ImageTargets { boxes: vec![Xyxy::new(5.0, 5.0, 7.0, 7.0)], labels: vec![1], weights: None }, // 2x2 tiny, no inside anchor
+        ImageTargets { boxes: vec![Xyxy::new(20.0, 20.0, 40.0, 40.0)], labels: vec![0], weights: None }, // 20x20 normal
     ];
     let exp_targets: Vec<ImageTargets> = raw_targets
         .iter()
@@ -183,6 +188,7 @@ fn dfl_margin_batch_parity_nonfinite_contract_and_edge_guards() {
                 .map(|b| Xyxy::new(b.x1 - 4.0, b.y1 - 4.0, b.x2 + 4.0, b.y2 + 4.0))
                 .collect(),
             labels: t.labels.clone(),
+            weights: t.weights.clone(),
         })
         .collect();
     let tal = TalConfig { eps_free: true, nwd_weight: 0.5, ..TalConfig::default() };

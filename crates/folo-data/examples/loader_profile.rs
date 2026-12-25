@@ -123,7 +123,11 @@ fn main() -> ExitCode {
                 let bytes = acc[0].record(|| std::fs::read(train.image_path(i).unwrap()).unwrap());
                 let image = acc[1].record(|| decode(&bytes).unwrap());
                 pixels += image.width as u64 * image.height as u64;
-                let sample = Sample { image, boxes: train.boxes(i).to_vec() };
+                let sample = Sample {
+                    image,
+                    boxes: train.boxes(i).to_vec(),
+                    weights: train.weights(i).map(|w| w.to_vec()),
+                };
                 parts.push(acc[2].record(|| resize_long_side(sample, s)));
             }
             let mut out = acc[3]

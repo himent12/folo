@@ -379,7 +379,7 @@ fn render_into(scene: &Scene, grain: f32, canvas: &mut Canvas) -> Sample {
         };
         canvas.draw(&o.prims, &paint);
     }
-    Sample { image: canvas.to_image(grain, scene.grain_seed), boxes: scene.boxes.clone() }
+    Sample { image: canvas.to_image(grain, scene.grain_seed), boxes: scene.boxes.clone(), weights: None }
 }
 
 fn render(scene: &Scene, grain: f32) -> Sample {

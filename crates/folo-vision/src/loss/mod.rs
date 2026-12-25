@@ -121,6 +121,9 @@ pub struct LossConfig {
     /// Distillation temperature `T` in `(0, GOLSD_MAX_TEMP]` for GO-LSD KL divergence (default `2.0`).
     #[serde(default = "default_golsd_temp", skip_serializing_if = "is_default_golsd_temp")]
     pub golsd_temp: f32,
+    /// Exponent `γ` in `[0, 10]` for soft-weighted pseudo-label training (`w_g = score_g^γ`; `0.0` = disabled).
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub pseudo_weight_gamma: f32,
 }
 
 fn is_zero_f32(v: &f32) -> bool {
@@ -161,6 +164,7 @@ impl Default for LossConfig {
             dfl_crps_weight: 0.0,
             golsd_weight: 0.0,
             golsd_temp: 2.0,
+            pseudo_weight_gamma: 0.0,
         }
     }
 }
@@ -212,6 +216,11 @@ impl LossConfig {
             ("tal.stal_min_px", self.tal.stal_min_px, self.tal.stal_min_px >= 0.0),
             ("golsd_weight", self.golsd_weight, self.golsd_weight >= 0.0),
             ("golsd_temp", self.golsd_temp, terms::is_valid_golsd_temp(self.golsd_temp)),
+            (
+                "pseudo_weight_gamma",
+                self.pseudo_weight_gamma,
+                (0.0..=10.0).contains(&self.pseudo_weight_gamma),
+            ),
         ];
         for (name, v, ok) in checks {
             if !(v.is_finite() && ok) {
@@ -261,13 +270,16 @@ pub fn step_loss(
     }
 }
 
-/// The ground truth of one image: boxes in input pixels and their class ids.
+/// The ground truth of one image: boxes in input pixels, their class ids, and optional per-box weights.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ImageTargets {
     /// `xyxy` boxes in input pixels.
     pub boxes: Vec<Xyxy>,
     /// Class id of each box.
     pub labels: Vec<u32>,
+    /// Optional per-box supervision confidence in `[0, 1]` (real GT = `1.0`, pseudo boxes = teacher score).
+    /// `None` keeps every box unweighted at exact `1.0` with zero overhead.
+    pub weights: Option<Vec<f32>>,
 }
 
 impl ImageTargets {
@@ -289,6 +301,23 @@ pub fn targets_from_normalized(
     height: u32,
     width: u32,
 ) -> Result<Vec<ImageTargets>> {
+    targets_from_normalized_with_weights(rows, None, batch, height, width)
+}
+
+/// Group folo-data's target rows `[batch_idx, class, cx, cy, w, h]` and optional aligned per-box weights
+/// by image, converting boxes to `xyxy` input pixels.
+pub fn targets_from_normalized_with_weights(
+    rows: &[[f32; 6]],
+    weights: Option<&[f32]>,
+    batch: usize,
+    height: u32,
+    width: u32,
+) -> Result<Vec<ImageTargets>> {
+    if let Some(ws) = weights
+        && ws.len() != rows.len()
+    {
+        return Err(invalid(format!("{} target rows but {} target weights", rows.len(), ws.len())));
+    }
     let (fw, fh) = (width as f32, height as f32);
     let mut out = vec![ImageTargets::default(); batch];
     let is_index = |v: f32| v >= 0.0 && v.fract() == 0.0 && v < u32::MAX as f32;
@@ -304,11 +333,42 @@ pub fn targets_from_normalized(
         if ![cx, cy, w, h].iter().all(|v| v.is_finite()) || w <= 0.0 || h <= 0.0 {
             return Err(invalid(format!("target row {r}: degenerate box cx {cx} cy {cy} w {w} h {h}")));
         }
+        let img = &mut out[bi as usize];
         let (cx, cy, hw, hh) = (cx * fw, cy * fh, w * fw * 0.5, h * fh * 0.5);
-        out[bi as usize].boxes.push(Xyxy::new(cx - hw, cy - hh, cx + hw, cy + hh));
-        out[bi as usize].labels.push(cls as u32);
+        img.boxes.push(Xyxy::new(cx - hw, cy - hh, cx + hw, cy + hh));
+        img.labels.push(cls as u32);
+        if let Some(ws) = weights {
+            let wt = ws[r];
+            if !wt.is_finite() {
+                return Err(invalid(format!("target row {r}: non-finite target weight {wt}")));
+            }
+            img.weights.get_or_insert_with(Vec::new).push(wt);
+        }
     }
     Ok(out)
+}
+
+pub(crate) fn check_targets(targets: &[ImageTargets], batch: usize, nc: usize) -> Result<()> {
+    if targets.len() != batch {
+        return Err(invalid(format!("{} target images for a batch of {batch}", targets.len())));
+    }
+    for (i, t) in targets.iter().enumerate() {
+        if t.labels.len() != t.boxes.len() {
+            return Err(invalid(format!("image {i}: {} boxes but {} labels", t.boxes.len(), t.labels.len())));
+        }
+        if let Some(&l) = t.labels.iter().find(|&&l| l as usize >= nc) {
+            return Err(invalid(format!("image {i}: class {l} >= nc {nc}")));
+        }
+        if let Some(ws) = &t.weights {
+            if ws.len() != t.boxes.len() {
+                return Err(invalid(format!("image {i}: {} boxes but {} weights", t.boxes.len(), ws.len())));
+            }
+            if let Some(&w) = ws.iter().find(|&&w| !w.is_finite()) {
+                return Err(invalid(format!("image {i}: non-finite target weight {w}")));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Foreground anchors of a batch with their targets, in order of image then anchor (constant for autograd).

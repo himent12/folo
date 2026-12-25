@@ -309,7 +309,8 @@ fn warp_plane_fused_matches_unfused_pipeline_bit_exact() {
             .flatten();
         let (do_ud, do_lr) = (case % 2 == 1, (case / 2) % 2 == 1);
 
-        let mut ref_sample = Sample { image: warp_plane(&plane, &m, ow, oh), boxes: Vec::new() };
+        let mut ref_sample =
+            Sample { image: warp_plane(&plane, &m, ow, oh), boxes: Vec::new(), weights: None };
         if let Some(t) = &hsv {
             hsv_row_inplace_scalar(&mut ref_sample.image.data, t);
         }

@@ -125,6 +125,7 @@ fn ram_cache_bytes_inner(ds: &dyn Dataset, resize: CacheResize, fallback: [u32; 
             rw.saturating_mul(rh)
                 .saturating_mul(3)
                 .saturating_add(size_of_val(ds.boxes(i)) as u64)
+                .saturating_add(ds.weights(i).map_or(0, |w| size_of_val(w) as u64))
                 .saturating_add(ENTRY_OVERHEAD)
         })
         .fold(0u64, u64::saturating_add)
@@ -412,6 +413,7 @@ mod tests {
         Sample {
             image: Image { width: w, height: h, data: (0..w * h * 3).map(|k| (k * 7 % 251) as u8).collect() },
             boxes: vec![BBox::new(0, 0.5, 0.5, 0.2, 0.3)],
+            weights: None,
         }
     }
 

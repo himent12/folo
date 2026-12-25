@@ -78,7 +78,8 @@ fn saeiou_extreme_and_degenerate_edge_cases() {
     }
 
     let anchors = make_anchors(64, 64, &[8, 16], 0.5);
-    let targets = vec![ImageTargets { boxes: vec![Xyxy::new(10.0, 12.0, 44.0, 48.0)], labels: vec![0] }];
+    let targets =
+        vec![ImageTargets { boxes: vec![Xyxy::new(10.0, 12.0, 44.0, 48.0)], labels: vec![0], weights: None }];
     for reg_max in [2usize, 16] {
         for nwd_weight in [0.0f32, 0.5] {
             let mut rng = folo_core::rng::Rng::seed(101 + reg_max as u64);

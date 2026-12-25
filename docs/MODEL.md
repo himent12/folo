@@ -752,6 +752,17 @@ to `k_min` from unassigned anchors or donors above their minimum match count (wi
 breaking ties by nearest anchor, and flooring `t[a] >= 0.1` on rescued anchors). When `stal_min_px > 0`, `detection_loss`
 routes through the host assigner (`assign_batch`) so grid-indexed and general assignment match bit-for-bit.
 
+**Soft-weighted pseudo-label training (opt-in `loss.pseudo_weight_gamma > 0`, default `0.0`, validated in `[0, 10]`).**
+When a dataset carries per-box confidence scores (COCO `ann["score"]` or YOLO `soft_scores.jsonl`, `docs/DATA.md`) and
+`loss.pseudo_weight_gamma > 0`, each ground-truth box `g` gets supervision weight `w_g = clamp(score_g, 0, 1)^γ`
+(`pseudo_gt_weight`; real ground-truth boxes with score `1.0` stay at exact `1.0^γ = 1.0`). Candidate selection, top-k
+ranking, and multi-GT conflict resolution stay geometrically identical to unweighted TAL; after step 5 normalises `t[a]`,
+each positive anchor's soft target is scaled by its matched GT's weight (`t[a] *= w_{gt[a]}` on both CPU and GPU, and on
+both `o2m` and `o2o` branches in dual-head runs). Because `t[a]` drives classification targets, `tss = max(Σ t, 1)`, box
+regression, DFL/OT-DFL/CRPS-DFL, `v2_iou_head` quality loss, and `GO-LSD`, every positive supervision term scales cleanly
+with `w_g`. When `loss.pseudo_weight_gamma == 0.0` or no box in the batch carries soft weights, both CPU and GPU execute
+the unchanged bit-identical unweighted path with zero extra buffer upload or kernel overhead.
+
 ### 7.4 Terms
 Over the whole batch (all images, all anchors, all classes):
 ```
@@ -901,6 +912,7 @@ Implementation: `folo_vision::loss` (`detection_loss`, `LossConfig` with these w
 | `loss.dfl_crps_weight` | 0.0 | opt-in weight `λ_crps >= 0` of the closed-form 1-D excess CRPS / squared Energy Distance term added to DFL (§7.4; any `reg_max >= 2`) |
 | `loss.golsd_weight` | 0.0 | opt-in weight `>= 0` of Global Optimal Localization Self-Distillation (GO-LSD, §7.4) on `FoloV2Model` `aux_box_raw` when `v2_fdr_loops >= 1` |
 | `loss.golsd_temp` | 2.0 | softmax distillation temperature `T > 0` for GO-LSD (§7.4) |
+| `loss.pseudo_weight_gamma` | 0.0 | opt-in exponent `γ ∈ [0, 10]` for soft-weighted pseudo-label training (`w_g = score_g^γ` scaling TAL `target_scores` on CPU and GPU, §7.3; `0` disables with zero overhead and is omitted on serialization) |
 | `backbone_lr_scale` | 1.0 | opt-in differential LR multiplier (`> 0`) on `backbone.*` parameters (splits any optimizer group containing `backbone.*` parameters into `<group>.backbone` — leaving head-only `.cls` groups intact — and scales `bias.backbone`'s warmup start; default `1.0` keeps standard groups unchanged) |
 | `freeze_backbone_epochs` | 0 | opt-in count of initial epochs (`0..freeze_backbone_epochs`) during which `backbone.*` parameters have `requires_grad = false` and backbone BatchNorms stay in eval mode |
 | `v2_plus`, `v2_iou_head`, `v2_spd_stem`, `v2_fullpad`, `v2_mhc_neck`, `v2_wide_p5`, `v2_spatial_pe`, `v2_area_attn`, `v2_fdr_cls_ctx` | none | `folo2-*` only: optional `bool` overrides on `FoloV2Config` (§11.1; rejected on `folo-*`) |
