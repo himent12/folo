@@ -259,6 +259,10 @@ pub struct TrainConfig {
     pub iou_loss_gain: f32,
     /// When starting from `--weights`, load `ema.*` weights (if present) instead of raw live weights.
     pub transfer_load_ema: bool,
+    /// When starting from `--weights`, partially copy classification output rows whose class names
+    /// match between the source checkpoint and target dataset (default `false`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub transfer_match_classes: bool,
     /// On a transfer run (`--weights`), clamp `warmup_bias_lr` to at most this value when `Some`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transfer_bias_lr_cap: Option<f32>,
@@ -385,6 +389,7 @@ impl Default for TrainConfig {
             v2_fdr_cls_ctx: None,
             iou_loss_gain: 1.0,
             transfer_load_ema: false,
+            transfer_match_classes: false,
             transfer_bias_lr_cap: None,
             ema_bn_recalibrate_batches: 0,
             multi_scale: 0.0,

@@ -262,15 +262,38 @@ fn lr_schedule_v2_overrides_and_transfer_caps_validate_and_round_trip() {
             def.restarts_cycles,
             def.iou_loss_gain,
             def.transfer_load_ema,
+            def.transfer_match_classes,
             def.transfer_bias_lr_cap,
             def.ema_bn_recalibrate_batches,
         ),
-        (LrScheduleKind::Linear, LrScheduleKind::Linear, 0.2, WsdTailKind::Cosine, 2, 1.0, false, None, 0)
+        (
+            LrScheduleKind::Linear,
+            LrScheduleKind::Linear,
+            0.2,
+            WsdTailKind::Cosine,
+            2,
+            1.0,
+            false,
+            false,
+            None,
+            0
+        )
     );
     let raw = serde_json::to_value(&def).unwrap();
-    for opt_k in ["v2_plus", "v2_iou_head", "v2_spd_stem", "v2_fullpad", "transfer_bias_lr_cap"] {
-        assert!(raw.get(opt_k).is_none(), "default JSON should omit None key {opt_k}");
+    for opt_k in [
+        "v2_plus",
+        "v2_iou_head",
+        "v2_spd_stem",
+        "v2_fullpad",
+        "transfer_match_classes",
+        "transfer_bias_lr_cap",
+    ] {
+        assert!(raw.get(opt_k).is_none(), "default JSON should omit default/None key {opt_k}");
     }
+    assert!(!without_keys(&def, &["transfer_match_classes"]).transfer_match_classes);
+    let mc_on = TrainConfig { transfer_match_classes: true, ..def.clone() };
+    let mc_rt: TrainConfig = serde_json::from_value(serde_json::to_value(&mc_on).unwrap()).unwrap();
+    assert!(mc_rt.transfer_match_classes);
 
     // Legacy `cos_lr = true` with omitted `lr_schedule` preserves Cosine.
     let legacy_cos = without_keys(&TrainConfig { cos_lr: true, ..def.clone() }, &["lr_schedule"]);

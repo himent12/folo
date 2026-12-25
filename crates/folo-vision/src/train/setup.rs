@@ -195,7 +195,11 @@ impl Trainer {
         let mut t = Self::build(cfg, data, opts, false, v2_mc.as_ref())?;
         t.warnings = schedule_warnings(&t.cfg, &t.sched, t.schedule_images(), weights.is_none());
         if let Some((w, file)) = opened {
-            let report = t.model.transfer_from_with_ema(&file, t.cfg.transfer_load_ema)?;
+            let (report, class_report) = t.model.transfer_from_with_options(
+                &file,
+                t.cfg.transfer_load_ema,
+                t.cfg.transfer_match_classes,
+            )?;
             if t.cfg.gauge_norm {
                 let gn = super::gauge::apply_floor_gauge_norm(&t.model)?;
                 t.pending_logs.push((
@@ -228,6 +232,25 @@ impl Trainer {
                 }
             }
             t.pending_logs.push((LogLevel::Info, line));
+            if let Some(cr) = class_report {
+                if cr.tensors_sliced > 0 {
+                    t.pending_logs.push((
+                        LogLevel::Info,
+                        format!(
+                            "matched {} of {} classes by name across {} classification output tensors",
+                            cr.matched_classes, cr.target_classes, cr.tensors_sliced
+                        ),
+                    ));
+                } else if file.metadata().classes != t.model.classes() {
+                    t.pending_logs.push((
+                        LogLevel::Info,
+                        format!(
+                            "matched {} of {} classes by name; classification output tensors keep their fresh initialisation",
+                            cr.matched_classes, cr.target_classes
+                        ),
+                    ));
+                }
+            }
         }
         Ok(t)
     }
