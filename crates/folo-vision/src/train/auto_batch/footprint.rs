@@ -98,6 +98,36 @@ pub(super) fn estimate_footprint_details(req: &AutoBatchRequest) -> Result<Footp
     let (mut per_sample, mut max_single, mut max_fixed) =
         (st.per_sample_bytes, st.max_single_tensor, mul(st.max_weight_elems, 4));
 
+    if req.aux_head && mconf.is_v2() {
+        let v2_cfg = FoloV2Config::from_model_config(&mconf)?;
+        let s = ScalingV2::of(&v2_cfg);
+        let mut aux_st = ModelStats::new(req.amp, true);
+        let bb_levels = [(s.ch(512), imgsz / 8), (s.ch(512), imgsz / 16), (s.ch(1024), imgsz / 32)];
+        for (cin, h) in bb_levels {
+            let tap_b = aux_st.sq_bytes(cin, h);
+            aux_st.add_act(tap_b, 0, tap_b);
+            aux_st.conv(cin, s.c_box, 3, 1, h);
+            aux_st.conv2d_bias(s.c_box, 4 * v2_cfg.reg_max, 1, h);
+            aux_st.conv(cin, s.c_cls, 3, 1, h);
+            aux_st.conv2d_bias(s.c_cls, v2_cfg.num_classes, 1, h);
+        }
+        let anchors = total_anchors(imgsz);
+        let (box_b, cls_b) =
+            (mul3(mul(4, v2_cfg.reg_max as u64), anchors, 4), mul3(v2_cfg.num_classes as u64, anchors, 4));
+        let loss_work = add(mul(add(box_b, cls_b), 3), mul(anchors, 32));
+        let (aux_p_b, aux_buf_b) = (mul(aux_st.params, 4), mul(aux_st.bn_buffers, 4));
+        let aux_opt_b = match req.optimizer {
+            OptimKind::Sgd => aux_p_b,
+            OptimKind::MuSgd => mul(add(aux_st.params, aux_st.conv_weight_params), 4),
+            OptimKind::AdamW => mul(aux_p_b, 2),
+        };
+        fixed = add(fixed, add(add(mul(aux_p_b, 2), aux_opt_b), aux_buf_b));
+        per_sample = add(per_sample, add(aux_st.per_sample_bytes, loss_work));
+        max_single = max_single.max(aux_st.max_single_tensor).max(box_b).max(cls_b);
+        max_fixed = max_fixed.max(mul(aux_st.max_weight_elems, 4));
+        st.convs.extend(aux_st.convs);
+    }
+
     if req.teacher_arch.is_some() || req.teacher_params.is_some() || req.teacher_config.is_some() {
         let t_elem = if req.amp { 2 } else { 4 };
         let t_stats = match (&req.teacher_config, &req.teacher_arch) {

@@ -21,6 +21,7 @@ pub(super) struct StepInputs<'a> {
     pub(super) cls_raw: Tensor,
     pub(super) iou_raw: Option<Tensor>,
     pub(super) aux_box_raw: Vec<Tensor>,
+    pub(super) aux_head_out: Option<(Tensor, Tensor)>,
     pub(super) out: HeadOutput,
     pub(super) targets: &'a [ImageTargets],
     pub(super) loss_cfg: &'a LossConfig,
@@ -69,11 +70,18 @@ fn mix_device_loss_stats(o2m_st: &[f32], o2o_st: Option<&[f32]>, w_m: f32) -> (f
 fn unpack_loss_stats(
     dls: &mut impl Iterator<Item = Tensor>,
     has_o2o: bool,
+    has_aux: bool,
     w_m: f32,
 ) -> Result<(f32, LossItems, bool)> {
     let o2m_st = dls.next().expect("o2m stats").to_vec::<f32>()?;
     let o2o_st = has_o2o.then(|| dls.next().expect("o2o stats").to_vec::<f32>()).transpose()?;
-    Ok(mix_device_loss_stats(&o2m_st, o2o_st.as_deref(), w_m))
+    let aux_ok = if has_aux {
+        super::super::aux_head::aux_device_stats_finite(&dls.next().expect("aux stats").to_vec::<f32>()?)
+    } else {
+        true
+    };
+    let (total, items, ok) = mix_device_loss_stats(&o2m_st, o2o_st.as_deref(), w_m);
+    Ok((total, items, ok && aux_ok))
 }
 
 /// Submit deferred downloads (`probes` + optional batched BN scalar), run speculative backward, drop caller
@@ -136,17 +144,28 @@ impl Trainer {
                 .0)
             })
             .transpose()?;
-        let (w_m, has_o2o) = (o2m_weight(inp.e, self.cfg.epochs), o2o_dev.is_some());
+        let aux_dev = super::super::aux_head::encode_aux_device_loss(
+            inp.aux_head_out,
+            &inp.out.anchors,
+            inp.targets,
+            inp.loss_cfg,
+        )?;
+        let (w_m, has_o2o, has_aux) =
+            (o2m_weight(inp.e, self.cfg.epochs), o2o_dev.is_some(), aux_dev.is_some());
         let mut total = match &o2o_dev {
             Some(o) => o2m_dev.total.mul_scalar(w_m)?.add(&o.total.mul_scalar(1.0 - w_m)?)?,
             None => o2m_dev.total.clone(),
         };
+        if let Some(a) = &aux_dev {
+            total = total.add(&a.total.mul_scalar(self.cfg.aux_head_gain)?)?;
+        }
         let mut probes: Vec<&Tensor> = vec![&o2m_dev.stats];
         o2o_dev.as_ref().inspect(|o| probes.push(&o.stats));
+        aux_dev.as_ref().inspect(|a| probes.push(&a.stats));
         let (items, finite, grads_res) = if let Some(iou_t) = inp.iou_raw {
             probes.extend([&o2m_asg.picks, &o2m_asg.slots]);
             let mut dls = folo_gpu::download_many(c, &probes)?.into_iter();
-            let (total_val, items, ok) = unpack_loss_stats(&mut dls, has_o2o, w_m)?;
+            let (total_val, items, ok) = unpack_loss_stats(&mut dls, has_o2o, has_aux, w_m)?;
             let (picks, slots) =
                 (dls.next().expect("picks").to_vec::<u32>()?, dls.next().expect("slots").to_vec::<u32>()?);
             if !(ok && items.is_finite() && total_val.is_finite()) {
@@ -172,7 +191,7 @@ impl Trainer {
             )?;
             drop((inp.box_raw, iou_t, o2m_asg));
             total = total.add(&l_iou)?;
-            let mut cleanup = Some((l_iou, o2m_dev, o2o_dev, inp.out));
+            let mut cleanup = Some((l_iou, o2m_dev, o2o_dev, aux_dev, inp.out));
             let (mut pending, bn_ok, gr) = submit_pipelined_backward(
                 c,
                 self.device,
@@ -196,11 +215,11 @@ impl Trainer {
                 &probes,
                 || drop(cleanup.take()),
             )?;
-            drop((total, o2m_dev, o2o_dev));
+            drop((total, o2m_dev, o2o_dev, aux_dev));
             let mut dls =
                 pending.into_iter().map(|d| d.finish()).collect::<folo_core::Result<Vec<_>>>()?.into_iter();
-            let (tv, items, _) = unpack_loss_stats(&mut dls, has_o2o, w_m)?;
-            (items, items.is_finite() && tv.is_finite() && bn_ok, gr)
+            let (tv, items, ok) = unpack_loss_stats(&mut dls, has_o2o, has_aux, w_m)?;
+            (items, ok && items.is_finite() && tv.is_finite() && bn_ok, gr)
         };
         Ok(StepOutcome::pipelined(finite, items, finite.then_some(grads_res).transpose()?))
     }
@@ -331,6 +350,19 @@ impl Trainer {
             inp.box_raw,
             inp.cls_raw,
         ));
+        let aux_head_loss = inp
+            .aux_head_out
+            .map(|(ab, ac)| {
+                detection_loss_with_wiou_mean(
+                    &ab,
+                    &ac,
+                    &inp.out.anchors,
+                    inp.targets,
+                    inp.loss_cfg,
+                    self.wiou_iou_mean,
+                )
+            })
+            .transpose()?;
         let o2o = inp
             .out
             .o2o
@@ -352,6 +384,15 @@ impl Trainer {
             o2o.as_ref().map(|o| (o, o2m_weight(inp.e, self.cfg.epochs))),
             inp.n,
         )?;
+        let aux_ok = match aux_head_loss {
+            Some(al) if al.is_finite() => {
+                loss.total = loss.total.add(&al.total.mul_scalar(self.cfg.aux_head_gain)?)?;
+                loss.total_value += self.cfg.aux_head_gain * al.total_value;
+                true
+            }
+            Some(_) => false,
+            None => true,
+        };
         let bn_probe = inp.snapshot.prepare_live_finite_check()?;
         let (iou_val, cwd_val, vfm_val, iou_kd_val, bn_finite) = {
             let bn_dev = match &bn_probe {
@@ -425,7 +466,8 @@ impl Trainer {
             (kd.is_some() || cwd_item.is_some() || vfm_item.is_some() || iou_item.is_some()).then(|| {
                 KdReport { detector: kd.map(|k| (k.cls, k.dfl)), cwd: cwd_item, vfm: vfm_item, iou: iou_item }
             });
-        let finite = loss.is_finite() && kd.is_none_or(KdReport::is_finite) && extra_ok && bn_finite;
+        let finite =
+            loss.is_finite() && kd.is_none_or(KdReport::is_finite) && extra_ok && aux_ok && bn_finite;
         let grads = finite.then(|| backward_with_scaler(&loss.total, self.scaler.as_ref())).transpose()?;
         let (items, wiou_means) = (loss.items, (loss.mean_iou_loss, loss.mean_iou_loss_o2o));
         drop((loss, inp.out));

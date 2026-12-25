@@ -27,6 +27,8 @@ pub enum Namespace {
     Sched,
     /// `distill_adapter.*`: training-only distillation adapter parameters (checkpoints only).
     DistillAdapter,
+    /// `aux_head.*`: training-only auxiliary backbone supervision head parameters and buffers (checkpoints only).
+    AuxHead,
     /// Top-level `__*`, reserved (ignored with a warning).
     Reserved,
 }
@@ -40,6 +42,7 @@ impl Namespace {
             "optim" => Self::Optim,
             "sched" => Self::Sched,
             "distill_adapter" => Self::DistillAdapter,
+            "aux_head" => Self::AuxHead,
             _ => Self::Model,
         }
     }
@@ -200,7 +203,7 @@ pub(crate) fn validate_model_tensor_name(name: &str) -> Result<()> {
     ensure_err!(
         Namespace::of(name) == Namespace::Model && valid_segments(name),
         Invalid,
-        "invalid model tensor name `{name}` (must not be empty, have empty segments, or use reserved prefix `ema.`, `optim.`, `sched.`, `distill_adapter.`, or `__`)"
+        "invalid model tensor name `{name}` (must not be empty, have empty segments, or use reserved prefix `ema.`, `optim.`, `sched.`, `distill_adapter.`, `aux_head.`, or `__`)"
     );
     Ok(())
 }
@@ -307,17 +310,22 @@ impl FoloFile {
                         non_model.push(t.name.as_str());
                     }
                 }
-                Namespace::DistillAdapter => {
+                Namespace::DistillAdapter | Namespace::AuxHead => {
                     ensure_err!(
                         t.name.contains('.') && valid_segments(&t.name),
                         Metadata,
                         "invalid tensor name `{}`",
                         t.name
                     );
+                    let ns_label = if Namespace::of(&t.name) == Namespace::AuxHead {
+                        "aux_head"
+                    } else {
+                        "distill_adapter"
+                    };
                     ensure_err!(
                         t.dtype.to_core() == Some(DType::F32),
                         Metadata,
-                        "distill_adapter tensor `{}` is {}, expected F32",
+                        "{ns_label} tensor `{}` is {}, expected F32",
                         t.name,
                         t.dtype.as_str()
                     );
@@ -679,6 +687,7 @@ mod tests {
             ("optim.__step", Namespace::Optim),
             ("sched.__step", Namespace::Sched),
             ("distill_adapter.cwd.p3.weight", Namespace::DistillAdapter),
+            ("aux_head.box.p3.conv0.conv.weight", Namespace::AuxHead),
             ("__future", Namespace::Reserved),
             ("emax.w", Namespace::Model),
         ] {

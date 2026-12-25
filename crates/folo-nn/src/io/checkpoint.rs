@@ -197,15 +197,16 @@ pub(crate) fn validate(file: &FoloFile) -> Result<CheckpointMeta> {
 
     let model: BTreeSet<&str> = file.names(Namespace::Model).into_iter().collect();
     let adapters: BTreeSet<&str> = file.names(Namespace::DistillAdapter).into_iter().collect();
+    let aux_head: BTreeSet<&str> = file.names(Namespace::AuxHead).into_iter().collect();
     let (mut seen, mut muon_params) = (BTreeSet::new(), BTreeSet::new());
     for g in &optim.groups {
         let is_muon = crate::optim::is_muon_group(&g.name);
         for p in &g.params {
             ensure_err!(seen.insert(p.as_str()), Metadata, "folo.optim: `{p}` is in more than one group");
             ensure_err!(
-                model.contains(p.as_str()) || adapters.contains(p.as_str()),
+                model.contains(p.as_str()) || adapters.contains(p.as_str()) || aux_head.contains(p.as_str()),
                 Metadata,
-                "folo.optim: group `{}` lists `{p}`, which is not a model or distill_adapter tensor",
+                "folo.optim: group `{}` lists `{p}`, which is not a model, distill_adapter, or aux_head tensor",
                 g.name
             );
             if is_muon {
@@ -218,6 +219,16 @@ pub(crate) fn validate(file: &FoloFile) -> Result<CheckpointMeta> {
         ungrouped_adapters.is_empty(),
         Metadata,
         "folo.optim: distill_adapter tensors not in any optimizer group: {ungrouped_adapters:?}"
+    );
+    let ungrouped_aux: Vec<&str> = aux_head
+        .iter()
+        .copied()
+        .filter(|n| !n.ends_with(".running_mean") && !n.ends_with(".running_var") && !seen.contains(n))
+        .collect();
+    ensure_err!(
+        ungrouped_aux.is_empty(),
+        Metadata,
+        "folo.optim: aux_head parameters not in any optimizer group: {ungrouped_aux:?}"
     );
     let mut dw_seen = BTreeSet::new();
     for p in &optim.muon_depthwise {
@@ -320,12 +331,25 @@ pub fn checkpoint_contents_with_adapters(
     p: &CheckpointParts<'_>,
     adapters: Option<&dyn Module>,
 ) -> Result<FileContents> {
-    checkpoint_contents_any_with_adapters(&FileMetadata::Detect(meta.clone()), p, adapters)
+    checkpoint_contents_with_extras(meta, p, adapters, None)
+}
+
+/// [`checkpoint_contents`] with optional training-only modules (`distill_adapter.*` and `aux_head.*`).
+///
+/// Both namespaces are checkpoint-only (excluded from `ema.*` and exported inference weights); all
+/// parameters in either module must be grouped in `p.optimizer`.
+pub fn checkpoint_contents_with_extras(
+    meta: &Metadata,
+    p: &CheckpointParts<'_>,
+    adapters: Option<&dyn Module>,
+    aux_head: Option<&dyn Module>,
+) -> Result<FileContents> {
+    checkpoint_contents_any_with_extras(&FileMetadata::Detect(meta.clone()), p, adapters, aux_head)
 }
 
 /// Tensors and metadata map of a checkpoint for any task (what [`save_checkpoint_any`] writes).
 pub fn checkpoint_contents_any(meta: &FileMetadata, p: &CheckpointParts<'_>) -> Result<FileContents> {
-    checkpoint_contents_any_with_adapters(meta, p, None)
+    checkpoint_contents_any_with_extras(meta, p, None, None)
 }
 
 /// [`checkpoint_contents_any`] with optional training-only distillation adapters (`distill_adapter.*`).
@@ -333,6 +357,16 @@ pub fn checkpoint_contents_any_with_adapters(
     meta: &FileMetadata,
     p: &CheckpointParts<'_>,
     adapters: Option<&dyn Module>,
+) -> Result<FileContents> {
+    checkpoint_contents_any_with_extras(meta, p, adapters, None)
+}
+
+/// [`checkpoint_contents_any`] with optional training-only modules (`distill_adapter.*` and `aux_head.*`).
+pub fn checkpoint_contents_any_with_extras(
+    meta: &FileMetadata,
+    p: &CheckpointParts<'_>,
+    adapters: Option<&dyn Module>,
+    aux_head: Option<&dyn Module>,
 ) -> Result<FileContents> {
     meta.validate()?;
     ensure_err!(!meta.fused(), Invalid, "a checkpoint cannot be fused");
@@ -362,9 +396,20 @@ pub fn checkpoint_contents_any_with_adapters(
             t.name
         );
     }
+    let aux_tensors = aux_head.map(Module::named_tensors).unwrap_or_default();
+    for t in &aux_tensors {
+        ensure_err!(
+            Namespace::of(&t.name) == Namespace::AuxHead && super::file::valid_segments(&t.name),
+            Invalid,
+            "invalid aux_head tensor name `{}` (must start with `aux_head.`)",
+            t.name
+        );
+        ensure_err!(t.tensor.dtype() == DType::F32, Invalid, "aux_head tensor `{}` must be F32", t.name);
+    }
     let params: BTreeSet<&str> = model
         .iter()
         .chain(&adapter_tensors)
+        .chain(&aux_tensors)
         .filter(|t| t.kind == crate::TensorKind::Parameter)
         .map(|t| t.name.as_str())
         .collect();
@@ -374,7 +419,7 @@ pub fn checkpoint_contents_any_with_adapters(
         let (missing, extra): (Vec<_>, Vec<_>) =
             (params.difference(&grouped).collect(), grouped.difference(&params).collect());
         return Err(Error::Invalid(format!(
-            "every model and distill_adapter parameter must be in exactly one optimizer group; ungrouped {missing:?}, not in the model {extra:?}"
+            "every model, distill_adapter, and aux_head parameter must be in exactly one optimizer group; ungrouped {missing:?}, not in the model {extra:?}"
         )));
     }
 
@@ -393,6 +438,7 @@ pub fn checkpoint_contents_any_with_adapters(
 
     let mut tensors: Vec<(String, Tensor)> = model.into_iter().map(|t| (t.name, t.tensor)).collect();
     tensors.extend(adapter_tensors.into_iter().map(|t| (t.name, t.tensor)));
+    tensors.extend(aux_tensors.into_iter().map(|t| (t.name, t.tensor)));
     if let Some(ema) = p.ema {
         map.insert("folo.ema".into(), to_json(&ema.contract()));
         tensors.extend(ema.ema_tensors().into_iter().map(|(n, t)| (format!("ema.{n}"), t)));
@@ -530,15 +576,50 @@ impl FoloFile {
         ema.restore(&t, c.ema_updates.expect("validated with folo.ema"), contract)
     }
 
-    pub(super) fn resume_with_distill_adapters_inner(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn resume_with_extras_inner(
         &self,
         model: &dyn Module,
         adapters: Option<&dyn Module>,
+        aux_head: Option<&dyn Module>,
         optimizer: &mut dyn Optimizer,
         ema: Option<&mut dyn EmaState>,
         classes: Option<Vec<String>>,
         allow_adapter_change: bool,
     ) -> Result<Resumed> {
+        let _ = self
+            .checkpoint()
+            .ok_or_else(|| Error::Load("not a checkpoint (folo.kind is `weights`)".into()))?;
+        let file_aux: BTreeSet<&str> = self.names(Namespace::AuxHead).into_iter().collect();
+        let live_aux = aux_head.map(Module::named_tensors).unwrap_or_default();
+        let live_aux_names: BTreeSet<&str> = live_aux.iter().map(|t| t.name.as_str()).collect();
+        let aux_shapes_match = live_aux.iter().all(|t| {
+            self.info(&t.name)
+                .is_some_and(|i| i.shape == t.tensor.dims() && i.dtype.to_core() == Some(DType::F32))
+        });
+        if file_aux != live_aux_names || !aux_shapes_match {
+            let mut problems = Vec::new();
+            for n in live_aux_names.difference(&file_aux) {
+                problems.push(format!("missing `{n}`"));
+            }
+            for n in file_aux.difference(&live_aux_names) {
+                problems.push(format!("unexpected `{n}`"));
+            }
+            for t in &live_aux {
+                if let Some(i) = self.info(&t.name)
+                    && i.shape != t.tensor.dims()
+                {
+                    problems.push(format!(
+                        "`{}` has shape {:?} in the checkpoint, {:?} in the run",
+                        t.name,
+                        i.shape,
+                        t.tensor.dims()
+                    ));
+                }
+            }
+            return Err(Error::Load(format!("aux_head mismatch on resume: {}", problems.join("; "))));
+        }
+
         let file_adapters: BTreeSet<&str> = self.names(Namespace::DistillAdapter).into_iter().collect();
         let live_adapters = adapters.map(Module::named_tensors).unwrap_or_default();
         let live_names: BTreeSet<&str> = live_adapters.iter().map(|t| t.name.as_str()).collect();
@@ -549,7 +630,7 @@ impl FoloFile {
         if file_adapters == live_names && shapes_match {
             let resumed = self.resume_inner(model, optimizer, ema, classes)?;
             let _g = folo_core::no_grad();
-            for t in &live_adapters {
+            for t in live_adapters.iter().chain(&live_aux) {
                 let src = self.tensor(&t.name)?.to_dtype(t.tensor.dtype())?.to_device(t.tensor.device())?;
                 t.tensor.copy_from(&src)?;
             }
@@ -591,6 +672,10 @@ impl FoloFile {
         let mut reused_adapters = BTreeSet::new();
         {
             let _g = folo_core::no_grad();
+            for t in &live_aux {
+                let src = self.tensor(&t.name)?.to_dtype(t.tensor.dtype())?.to_device(t.tensor.device())?;
+                t.tensor.copy_from(&src)?;
+            }
             for t in &live_adapters {
                 if let Some(info) = self.info(&t.name)
                     && info.shape == t.tensor.dims()
@@ -743,9 +828,29 @@ impl ModelFile {
         classes: Option<Vec<String>>,
         allow_adapter_change: bool,
     ) -> Result<Resumed> {
-        self.0.resume_with_distill_adapters_inner(
+        self.resume_with_extras(model, adapters, None, optimizer, ema, classes, allow_adapter_change)
+    }
+
+    /// Resume training with optional training-only modules (`distill_adapter.*` and `aux_head.*`).
+    ///
+    /// `aux_head.*` tensors always require a strict match on resume. `distill_adapter.*` tensors require
+    /// a strict match when `allow_adapter_change` is `false`, and allow fresh/dropped adapters when
+    /// `allow_adapter_change` is `true`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resume_with_extras(
+        &self,
+        model: &dyn Module,
+        adapters: Option<&dyn Module>,
+        aux_head: Option<&dyn Module>,
+        optimizer: &mut dyn Optimizer,
+        ema: Option<&mut dyn EmaState>,
+        classes: Option<Vec<String>>,
+        allow_adapter_change: bool,
+    ) -> Result<Resumed> {
+        self.0.resume_with_extras_inner(
             model,
             adapters,
+            aux_head,
             optimizer,
             ema,
             classes,

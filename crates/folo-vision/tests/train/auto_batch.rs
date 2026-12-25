@@ -117,6 +117,20 @@ fn analytic_footprint_auto_batch_plans_limits_and_validation() {
     .unwrap();
     assert!(with_vfm.fixed_bytes > no_vfm.fixed_bytes && with_vfm.per_sample_bytes > no_vfm.per_sample_bytes);
 
+    // AuxBackboneHead adds training-only fixed + per-sample memory without changing model_params.
+    let no_aux = estimate_training_footprint(&req_with("folo2-n", |r| r.amp = true)).unwrap();
+    let with_aux = estimate_training_footprint(&req_with("folo2-n", |r| {
+        r.amp = true;
+        r.aux_head = true;
+    }))
+    .unwrap();
+    assert_eq!(with_aux.model_params, no_aux.model_params);
+    assert!(with_aux.fixed_bytes > no_aux.fixed_bytes && with_aux.per_sample_bytes > no_aux.per_sample_bytes);
+    let mut aux_tcfg = TrainConfig::for_arch("folo2-n");
+    assert!(!AutoBatchRequest::from_train_config(&aux_tcfg, 80, 1000, None, None, None).unwrap().aux_head);
+    aux_tcfg.aux_head_gain = 0.3;
+    assert!(AutoBatchRequest::from_train_config(&aux_tcfg, 80, 1000, None, None, None).unwrap().aux_head);
+
     // Table-driven plan cases: VRAM, storage binding, max buffer, unbounded, max_batch cap, OOM, reclaim, AMP high-res, non-divisible nbs
     let req = base_auto_batch_req("folo-n");
     let nfp = estimate_training_footprint(&req).unwrap();

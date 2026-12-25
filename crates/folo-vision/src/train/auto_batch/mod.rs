@@ -77,6 +77,9 @@ pub struct AutoBatchRequest {
     /// Optional precomputed VFM P5 dense feature channel width (`C_vfm`) when `distill.vfm_gain > 0`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub distill_vfm_channels: Option<usize>,
+    /// FOLO v2 only: whether training-only auxiliary backbone supervision (`aux_head_gain > 0`) is enabled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub aux_head: bool,
 }
 
 impl AutoBatchRequest {
@@ -121,6 +124,7 @@ impl AutoBatchRequest {
             teacher_config: None,
             distill_cwd: cfg.distill.as_ref().is_some_and(|d| d.has_teacher() && d.cwd_gain > 0.0),
             distill_vfm_channels: None,
+            aux_head: cfg.aux_head_gain > 0.0,
         };
         req.validate()?;
         Ok(req)
@@ -147,6 +151,12 @@ impl AutoBatchRequest {
     /// Attach precomputed VFM P5 channel count (`C_vfm`) for adapter and cosine-loss memory accounting.
     pub fn with_distill_vfm_channels(mut self, channels: Option<usize>) -> Self {
         self.distill_vfm_channels = channels;
+        self
+    }
+
+    /// Enable or disable training-only auxiliary backbone supervision head accounting (`aux_head_gain > 0`).
+    pub fn with_aux_head(mut self, enabled: bool) -> Self {
+        self.aux_head = enabled;
         self
     }
 

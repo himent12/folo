@@ -235,15 +235,14 @@ Every tensor name falls into exactly one namespace, decided by its first dotted 
 | namespace | contents |
 |---|---|
 | *(model)* | anything not starting with a reserved prefix: parameters and buffers from `Module::named_parameters()` / named buffers, e.g. `backbone.stage2.block0.cv1.conv.weight`, `...bn.running_mean`, `...bn.running_var`. BatchNorm `num_batches_tracked` is not stored |
-| `ema.` | `ema.<model name>` for **every** model parameter and floating buffer (complete coverage), plus the scalar `ema.__updates: I64` (never includes `distill_adapter.*`) |
+| `ema.` | `ema.<model name>` for **every** model parameter and floating buffer (complete coverage), plus the scalar `ema.__updates: I64` (never includes `distill_adapter.*` or `aux_head.*`) |
 | `distill_adapter.` | checkpoint-only training projection adapters for CWD neck feature distillation and cross-scale FOLO v2 CrossKD (`distill_adapter.{cwd,cross_box,cross_cls}.{p3,p4,p5}.{weight,bias}`, `F32`; docs/MODEL.md §8.9); persisted for bit-exact resume, forbidden in `weights` files, and excluded from `ema.` and inference exports |
-| `optim.` | `optim.<param name>.<state>` for every model and `distill_adapter.` parameter (`momentum_buffer` for SGD; `exp_avg`, `exp_avg_sq` for AdamW; `momentum_buffer` and, on the 2-D/4-D weights of the `decay` groups, `muon_buffer` plus optional `normuon_v` when NorMuon is enabled for MuSGD), plus `optim.__step: I64` |
+| `aux_head.` | checkpoint-only training auxiliary backbone supervision head for FOLO v2 (`aux_head.{box,cls}.{p3,p4,p5}.{conv0.{conv.weight,bn.*},out.{weight,bias}}`, `F32`; docs/MODEL.md §11.6); persisted for bit-exact resume, forbidden in `weights` files, and excluded from `ema.` and inference exports |
+| `optim.` | `optim.<param name>.<state>` for every model, `distill_adapter.`, and `aux_head.` parameter (`momentum_buffer` for SGD; `exp_avg`, `exp_avg_sq` for AdamW; `momentum_buffer` and, on the 2-D/4-D weights of the `decay` groups, `muon_buffer` plus optional `normuon_v` when NorMuon is enabled for MuSGD), plus `optim.__step: I64` |
 | `sched.` | scheduler scalars, e.g. `sched.__step: I64` |
 | `__` (top level) | reserved for future use. Readers ignore unknown `__*` tensors with a warning |
 
-A `weights` file normally contains only the model namespace; an unfused, non-packed `weights` file (such as a mid-epoch `weights/step.folo` snapshot) may also include a complete `ema.` tensor set (matching every floating model tensor in shape and dtype, with no `ema.__*` counters). Fused weights files and LUT-packed weights files forbid `ema.`, and every `weights` file forbids `optim.`, `sched.`, and `distill_adapter.`. A `checkpoint` contains the model namespace (the live training
-weights), optional `distill_adapter.` tensors when training-only distillation adapters are active, a complete `ema.` set
-when EMA is enabled, and `optim.` / `sched.`.
+A `weights` file normally contains only the model namespace; an unfused, non-packed `weights` file (such as a mid-epoch `weights/step.folo` snapshot) may also include a complete `ema.` tensor set (matching every floating model tensor in shape and dtype, with no `ema.__*` counters). Fused weights files and LUT-packed weights files forbid `ema.`, and every `weights` file forbids `optim.`, `sched.`, `distill_adapter.`, and `aux_head.`. A `checkpoint` contains the model namespace (the live training weights), optional `distill_adapter.` / `aux_head.` tensors when training-only distillation adapters or auxiliary backbone supervision are active, a complete `ema.` set when EMA is enabled, and `optim.` / `sched.`.
 
 ### EMA
 The EMA tracks parameters and the floating buffers (such as BatchNorm `running_mean` and `running_var`), as Ultralytics does; non-floating buffers (such as `U32` / `I64` index buffers on custom-task models) stay in the model namespace only.
@@ -348,7 +347,7 @@ Given this object and the optimizer groups, the LR and momentum of every group a
 ## Export (`folo export`)
 Take the EMA state (or the model namespace), fuse Conv+BN in **F32**, then optionally convert every floating tensor to
 `F16`. Write a `weights` file with `folo.fused = "true"` and `folo.dtype` set accordingly. No `ema.`, `distill_adapter.`,
-`optim.` or `sched.` tensors. Unfused export writes the same source weights (EMA or model namespace) without fusing (`folo.fused`
+`aux_head.`, `optim.` or `sched.` tensors. Unfused export writes the same source weights (EMA or model namespace) without fusing (`folo.fused`
 preserved from the source metadata, i.e. unset for unfused files): `folo export --format weights` always writes `F32`,
 while the Rust `export_tensors_any` / `FoloFile::export` APIs with `fuse = false` support both `F32` and `F16` (for
 models without BatchNorm; passing `fuse = true` on an unfused custom-task model requires at least one

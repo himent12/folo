@@ -409,3 +409,31 @@ fn save_every_steps_defaults_omission_and_round_trip() {
     let round_trip: TrainConfig = serde_json::from_value(val).unwrap();
     assert_eq!(round_trip.save_every_steps, 250);
 }
+
+#[test]
+fn aux_head_gain_serde_defaults_and_validation() {
+    let def = TrainConfig::default();
+    assert_eq!(def.aux_head_gain, 0.0);
+    let raw = serde_json::to_value(&def).unwrap();
+    assert!(raw.get("aux_head_gain").is_none(), "default 0.0 must be omitted from JSON");
+    assert_eq!(without_keys(&def, &["aux_head_gain"]).aux_head_gain, 0.0);
+
+    for bad in [-0.1_f32, -1e-6, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 10.01] {
+        let mut c = TrainConfig::for_arch("folo2-n");
+        c.aux_head_gain = bad;
+        assert!(c.validate().is_err(), "expected invalid aux_head_gain={bad}");
+    }
+    let v1_err = TrainConfig { aux_head_gain: 0.3, ..TrainConfig::for_arch("folo-n") }
+        .validate()
+        .unwrap_err()
+        .to_string();
+    assert!(v1_err.contains("folo2-*"), "{v1_err}");
+
+    for scale in ["n", "s", "m", "l", "x"] {
+        let mut c = TrainConfig::for_arch(format!("folo2-{scale}"));
+        c.aux_head_gain = 0.3;
+        c.validate().unwrap();
+        let rt: TrainConfig = serde_json::from_value(serde_json::to_value(&c).unwrap()).unwrap();
+        assert_eq!(rt.aux_head_gain, 0.3);
+    }
+}

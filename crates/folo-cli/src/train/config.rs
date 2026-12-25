@@ -108,6 +108,7 @@ pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfi
         }
         root.entry("save_every_steps").or_insert_with(|| json!(0u64));
         root.entry("transfer_match_classes").or_insert_with(|| json!(false));
+        root.entry("aux_head_gain").or_insert_with(|| json!(0.0));
         if sets_vfm_dir {
             root.entry("distill").or_insert_with(|| {
                 serde_json::to_value(folo_vision::DistillConfig::default()).expect("distill serializes")
@@ -318,5 +319,21 @@ mod tests {
         let disabled = apply_sets(enabled, &["transfer_match_classes=false".into()]).unwrap();
         assert!(!disabled.transfer_match_classes);
         assert!(serde_json::to_value(&disabled).unwrap().get("transfer_match_classes").is_none());
+    }
+
+    #[test]
+    fn apply_sets_supports_aux_head_gain() {
+        let base = TrainConfig::for_arch("folo2-n");
+        assert!(serde_json::to_value(&base).unwrap().get("aux_head_gain").is_none());
+        let cfg = apply_sets(base, &["aux_head_gain=0.3".into()]).unwrap();
+        assert!((cfg.aux_head_gain - 0.3).abs() < 1e-6);
+        cfg.validate().unwrap();
+
+        let cleared = apply_sets(cfg, &["aux_head_gain=0.0".into()]).unwrap();
+        assert_eq!(cleared.aux_head_gain, 0.0);
+        assert!(serde_json::to_value(&cleared).unwrap().get("aux_head_gain").is_none());
+
+        let v1_bad = apply_sets(TrainConfig::for_arch("folo-n"), &["aux_head_gain=0.3".into()]).unwrap();
+        assert!(v1_bad.validate().is_err());
     }
 }

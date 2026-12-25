@@ -2,6 +2,7 @@
 
 mod assign_loss;
 mod auto_batch;
+mod aux_head;
 #[path = "../common/mod.rs"]
 mod common;
 mod distill;

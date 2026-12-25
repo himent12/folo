@@ -4,6 +4,7 @@
 //! distillation, validation, and atomic epoch-boundary checkpoints.
 
 pub mod auto_batch;
+pub mod aux_head;
 pub mod bn_recal;
 mod checkpoint;
 mod config;
@@ -25,6 +26,7 @@ pub use auto_batch::{
     MAX_AUTO_BATCH, MAX_AUTO_BATCH_CLASSES, MAX_AUTO_BATCH_UTILIZATION, MIN_AUTO_BATCH_UTILIZATION,
     MemoryFootprint, auto_batch_plan, estimate_training_footprint, probe_batch_size,
 };
+pub use aux_head::{AuxBackboneHead, AuxBackboneLevel, AuxBranch};
 pub use bn_recal::{BnRecalReport, recalibrate_bn_stats};
 pub use config::{
     DEFAULT_DFL_OT_WEIGHT, FOLO2_CAUTIOUS_WEIGHT_DECAY, FOLO2_RPIOU_BOX_GAIN, LrScheduleKind, MuSgdConfig,
@@ -180,6 +182,7 @@ pub struct Trainer {
     ema: Option<ModelEma<Detector>>,
     teacher: Option<teacher::Teacher>,
     distill_adapters: Option<crate::loss::distill::DistillAdapters>,
+    aux_head: Option<AuxBackboneHead>,
     opt: Box<dyn Optimizer>,
     sched: LrSchedule,
     acc: GradAccumulator,
@@ -258,6 +261,10 @@ impl Trainer {
     /// CrossKD, or VFM P5 adapters are active.
     pub fn distill_adapters(&self) -> Option<&crate::loss::distill::DistillAdapters> {
         self.distill_adapters.as_ref()
+    }
+    /// Training-only auxiliary backbone supervision head (`aux_head.*`), if `aux_head_gain > 0`.
+    pub fn aux_head(&self) -> Option<&AuxBackboneHead> {
+        self.aux_head.as_ref()
     }
     /// Training batches per epoch, `nb`.
     pub fn batches_per_epoch(&self) -> usize {

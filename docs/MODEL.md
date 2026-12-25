@@ -2296,3 +2296,27 @@ checkpoints keep their stored config via `TrainConfig::default()`, and every key
 | `folo2-s` COCO `mini320` (seed 0, 20 ep) | 0.16022 | **0.16827** | **+0.00805** | 0.26011 → **0.27222** | 0.16357 → **0.17522** |
 | `folo2-n --head o2o` COCO `mini320` (seed 0, 20 ep) | 0.10016 | **0.10340** | **+0.00324** | 0.16906 → **0.17693** | 0.10358 → **0.10463** |
 | `folo2-n` BCCD fine-tune (640 px, 100 ep, transfer `lr0 = 0.01`, test best / last) | 0.61738 / 0.61644 | **0.62036 / 0.62036** | **+0.00298 / +0.00392** | 0.89645 → **0.89873** | 0.72026 → 0.68638 |
+
+### 11.6 Training-Only Auxiliary Backbone Deep Supervision (`aux_head_gain`)
+
+Opt-in (`TrainConfig::aux_head_gain`, default `0.0` = disabled, valid `0.0..=10.0`; FOLO v2 `folo2-*` only, rejected on
+v1 `folo-*`). Inspired by YOLOv9 PGI and RT-DETRv3, setting `aux_head_gain > 0` (e.g. `0.25`–`0.3`) attaches a
+training-only [`AuxBackboneHead`](../crates/folo-vision/src/train/aux_head.rs) directly to the backbone's `[P3, P4, P5]`
+feature taps (`stage3`, `stage4` + optional `area_attn`, and `stage5` + `sppf` + `hyper` + optional `aifi`) via
+`FoloV2Model::forward_training_taps`:
+
+- **Architecture:** at each level `l ∈ {p3, p4, p5}` (input channels `[ch(512), ch(512), ch(1024)]`), a lightweight
+  decoupled 2-conv box branch (`Conv3×3+BN+SiLU(C_l → c_box) → Conv1×1(c_box → 4·reg_max)`, bias `BOX_BIAS_PRIOR = 2.0`)
+  and classification branch (`Conv3×3+BN+SiLU(C_l → c_cls) → Conv1×1(c_cls → nc)`, bias `MAL_CLS_BIAS_PRIOR` when using
+  focal classification losses else per-level `cls_bias_prior`) produce `(aux_box_raw, aux_cls_raw)` over the exact same
+  anchor grid as the main head.
+- **Loss & optimization:** scored with the exact same `detection_loss` (`loss_cfg`, independent TAL assignment; runs on
+  the pipelined GPU `encode_detection_loss_device` fast path when supported) and added to the training total loss as
+  `aux_head_gain · L_aux` (reported `box`/`cls`/`dfl` metrics continue to track the main head). Parameters join the
+  trainer's standard optimizer groups (with `aux_head.cls.*` receiving MuSGD's `.cls` LR boost) and `GradAccumulator`;
+  BatchNorm running stats participate in non-finite batch rollback (`RunningStats`) and `bn_freeze_close_mosaic`.
+- **Zero inference cost:** `AuxBackboneHead` lives strictly inside `Trainer` (never inside `FoloV2Model`, `ModelEma`,
+  `fuse()`, ONNX export, or LUT1). Its tensors are stored in checkpoints under the `aux_head.*` namespace (docs/FORMAT.md)
+  for bit-exact `--resume` and are forbidden in `weights` files, guaranteeing **zero extra inference parameters, zero
+  extra FLOPs, zero extra latency, and zero extra LUT1 bytes**. Leaving `aux_head_gain = 0.0` (omitted from serialized
+  configs) keeps the forward pass and training outputs bit-identical to baseline runs.

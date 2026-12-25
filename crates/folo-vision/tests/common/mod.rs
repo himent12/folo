@@ -553,6 +553,7 @@ pub fn base_auto_batch_req(arch: &str) -> AutoBatchRequest {
         teacher_config: None,
         distill_cwd: false,
         distill_vfm_channels: None,
+        aux_head: false,
     }
 }
 
