@@ -108,6 +108,7 @@ pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfi
         }
         root.entry("save_every_steps").or_insert_with(|| json!(0u64));
         root.entry("keep_last_epochs").or_insert_with(|| json!(0u32));
+        root.entry("repeat_factor_t").or_insert_with(|| json!(0.0f32));
         root.entry("transfer_match_classes").or_insert_with(|| json!(false));
         root.entry("aux_head_gain").or_insert_with(|| json!(0.0));
         if sets_vfm_dir {
@@ -398,5 +399,33 @@ mod tests {
 
         let over = apply_sets(TrainConfig::for_arch("folo-n"), &["keep_last_epochs=101".into()]).unwrap();
         assert_eq!(over.validate().unwrap_err().code(), "invalid_config");
+    }
+
+    #[test]
+    fn apply_sets_supports_repeat_factor_t() {
+        let base = TrainConfig::for_arch("folo-n");
+        assert_eq!(base.repeat_factor_t, 0.0);
+        assert!(serde_json::to_value(&base).unwrap().get("repeat_factor_t").is_none());
+
+        let cfg = apply_sets(base, &["repeat_factor_t=0.005".into()]).unwrap();
+        assert!((cfg.repeat_factor_t - 0.005).abs() < 1e-7);
+        cfg.validate().unwrap();
+
+        let one = apply_sets(cfg.clone(), &["repeat_factor_t=1.0".into()]).unwrap();
+        assert_eq!(one.repeat_factor_t, 1.0);
+        one.validate().unwrap();
+
+        let disabled = apply_sets(one, &["repeat_factor_t=0.0".into()]).unwrap();
+        assert_eq!(disabled.repeat_factor_t, 0.0);
+        assert!(serde_json::to_value(&disabled).unwrap().get("repeat_factor_t").is_none());
+
+        for bad in ["repeat_factor_t=-0.1", "repeat_factor_t=1.5"] {
+            let out = apply_sets(TrainConfig::for_arch("folo-n"), &[bad.into()]).unwrap();
+            assert_eq!(out.validate().unwrap_err().code(), "invalid_config", "{bad}");
+        }
+        for bad in ["repeat_factor_t=NaN", "repeat_factor_t=nope", "repeat_factor_t=null"] {
+            let err = apply_sets(TrainConfig::for_arch("folo-n"), &[bad.into()]).unwrap_err();
+            assert_eq!(err.code, "invalid_config", "{bad}");
+        }
     }
 }

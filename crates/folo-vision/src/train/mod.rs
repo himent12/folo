@@ -357,7 +357,7 @@ impl Trainer {
             map.insert("auto_batch".into(), serde_json::json!(plan));
         }
         if let Some(s) = &self.swarm {
-            obj["swarm"] = serde_json::json!({"rank": s.rank(), "size": s.size(), "local_images": s.images(self.data.train.len())});
+            obj["swarm"] = serde_json::json!({"rank": s.rank(), "size": s.size(), "local_images": s.images(self.loader.epoch_len())});
         }
         obj
     }

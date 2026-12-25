@@ -468,3 +468,34 @@ fn keep_last_epochs_defaults_omission_bounds_and_round_trip() {
         assert!(err.contains("keep_last_epochs"), "expected keep_last_epochs in `{err}`");
     }
 }
+
+#[test]
+fn repeat_factor_t_defaults_omission_bounds_and_round_trip() {
+    let def = TrainConfig::default();
+    assert_eq!(def.repeat_factor_t, 0.0);
+    let raw = serde_json::to_value(&def).unwrap();
+    assert!(raw.get("repeat_factor_t").is_none(), "default 0.0 must be omitted from JSON");
+
+    // Older configs without `repeat_factor_t` deserialize cleanly to 0.0.
+    let legacy = without_keys(&def, &["repeat_factor_t"]);
+    assert_eq!(legacy.repeat_factor_t, 0.0);
+    legacy.validate().unwrap();
+
+    for ok in [0.0_f32, 0.001, 0.05, 1.0] {
+        let cfg = TrainConfig { repeat_factor_t: ok, ..def.clone() };
+        cfg.validate().unwrap();
+        let val = serde_json::to_value(&cfg).unwrap();
+        if ok == 0.0 {
+            assert!(val.get("repeat_factor_t").is_none(), "0.0 must be omitted from JSON");
+        } else {
+            assert!(val.get("repeat_factor_t").is_some());
+        }
+        let rt: TrainConfig = serde_json::from_value(val).unwrap();
+        assert_eq!(rt.repeat_factor_t, ok);
+    }
+
+    for bad in [-0.001_f32, -1.0, 1.001, 2.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let err = TrainConfig { repeat_factor_t: bad, ..def.clone() }.validate().unwrap_err().to_string();
+        assert!(err.contains("repeat_factor_t"), "expected repeat_factor_t in `{err}`");
+    }
+}

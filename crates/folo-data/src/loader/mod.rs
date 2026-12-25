@@ -9,6 +9,7 @@
 mod canvas;
 mod config;
 mod pool;
+mod rfs;
 #[cfg(test)]
 mod tests;
 
@@ -17,6 +18,7 @@ pub use config::{
     Batch, ImageMeta, LoaderConfig, Throughput, multi_scale_bounds, multi_scale_imgsz, multi_scale_imgsz_at,
 };
 pub use pool::BatchRecycler;
+use rfs::RepeatFactorSampler;
 
 use crate::augment::{FetchedSample, ProducedMeta, TrainTransform};
 use crate::buffers;
@@ -49,6 +51,8 @@ struct Shared {
     batch_pool: Arc<BatchBufPool>,
     /// Pre-resolved `dataset_index -> Option<VfmLoc>` lookup table when `cfg.vfm` is `Some`.
     vfm_slots: Option<Box<[Option<VfmLoc>]>>,
+    /// Precomputed Repeat-Factor Sampling schedule when `cfg.repeat_factor_t > 0.0`.
+    rfs: Option<RepeatFactorSampler>,
 }
 
 /// Maximum consecutive substitutes tried for an unreadable image.
@@ -210,6 +214,12 @@ impl DataLoader {
         if cfg.multi_scale_interval == 0 {
             return Err(DataError::Config("multi_scale_interval must be at least 1".into()));
         }
+        if !(cfg.repeat_factor_t.is_finite() && (0.0..=1.0).contains(&cfg.repeat_factor_t)) {
+            return Err(DataError::Config(format!(
+                "repeat_factor_t must be finite and in [0, 1], got {}",
+                cfg.repeat_factor_t
+            )));
+        }
         if ow != oh && cfg.multi_scale > 0.0 {
             return Err(DataError::Config(format!("multi_scale requires a square output, got {ow}x{oh}")));
         }
@@ -260,8 +270,12 @@ impl DataLoader {
             };
             return Err(DataError::Config(msg));
         }
+        let rfs = (cfg.repeat_factor_t > 0.0)
+            .then(|| RepeatFactorSampler::new(&*ds, cfg.repeat_factor_t))
+            .transpose()?;
+        let raw_epoch_len = rfs.as_ref().map_or(ds.len(), RepeatFactorSampler::epoch_len);
         let reserve_cap = if cfg.multi_scale > 0.0 {
-            cfg.batch_size.min(ds.len()) * 3 * (max_w as usize) * (max_h as usize)
+            cfg.batch_size.min(raw_epoch_len) * 3 * (max_w as usize) * (max_h as usize)
         } else {
             0
         };
@@ -281,6 +295,7 @@ impl DataLoader {
                 ram,
                 batch_pool: Arc::new(BatchBufPool::new(reserve_cap)),
                 vfm_slots,
+                rfs,
             }),
         })
     }
@@ -300,9 +315,27 @@ impl DataLoader {
         &self.shared.ds
     }
 
+    fn raw_epoch_len(&self) -> usize {
+        self.shared.rfs.as_ref().map_or(self.shared.ds.len(), RepeatFactorSampler::epoch_len)
+    }
+
+    /// Exact number of samples delivered per epoch (constant across all epochs).
+    ///
+    /// Equals `dataset().len()` when `repeat_factor_t == 0.0` (or the constant Repeat-Factor Sampling
+    /// epoch size when `repeat_factor_t > 0.0`), rounded down to a multiple of `batch_size` when
+    /// `drop_last` is enabled.
+    pub fn epoch_len(&self) -> usize {
+        let n = self.raw_epoch_len();
+        if self.shared.cfg.drop_last {
+            (n / self.shared.cfg.batch_size) * self.shared.cfg.batch_size
+        } else {
+            n
+        }
+    }
+
     /// Batches per epoch.
     pub fn batches_per_epoch(&self) -> usize {
-        let (n, b) = (self.shared.ds.len(), self.shared.cfg.batch_size);
+        let (n, b) = (self.raw_epoch_len(), self.shared.cfg.batch_size);
         if self.shared.cfg.drop_last { n / b } else { n.div_ceil(b) }
     }
 
@@ -325,13 +358,16 @@ impl DataLoader {
 
     /// The sample order of `epoch`.
     pub fn order(&self, epoch: u32) -> Vec<usize> {
-        let n = self.shared.ds.len();
-        let mut order: Vec<usize> = (0..n).collect();
+        let mut order: Vec<usize> = match &self.shared.rfs {
+            Some(rfs) => rfs.sample_epoch_indices(self.shared.cfg.seed, epoch),
+            None => (0..self.shared.ds.len()).collect(),
+        };
         if self.shared.cfg.shuffle {
             Rng::derive(&[self.shared.cfg.seed, epoch as u64, u64::MAX]).shuffle(&mut order);
         }
         let keep = self.batches_per_epoch() * self.shared.cfg.batch_size;
-        order.truncate(keep.min(n));
+        let len = order.len();
+        order.truncate(keep.min(len));
         order
     }
 

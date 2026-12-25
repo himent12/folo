@@ -40,6 +40,10 @@ pub struct LoaderConfig {
     /// Number of consecutive batches to hold each sampled multi-scale resolution (default `1`, resample
     /// every batch; must be `>= 1`). Ignored when `multi_scale == 0.0`.
     pub multi_scale_interval: usize,
+    /// Opt-in class-balanced Repeat-Factor Sampling threshold `t` in `[0.0, 1.0]` (Gupta et al. 2019;
+    /// default `0.0`, disabled with zero overhead). When `> 0.0`, rare-class images are oversampled
+    /// deterministically with constant [`DataLoader::epoch_len`](crate::DataLoader::epoch_len) across epochs.
+    pub repeat_factor_t: f32,
     /// Optional precomputed VFM feature bank for exact augmentation-aligned stride-32 (`P5`) feature targets.
     /// `None` (default) incurs zero overhead and leaves [`Batch::vfm_target`] / [`Batch::vfm_mask`] `None`.
     pub vfm: Option<Arc<VfmStore>>,
@@ -65,6 +69,7 @@ impl Default for LoaderConfig {
             cache: CacheMode::None,
             multi_scale: 0.0,
             multi_scale_interval: 1,
+            repeat_factor_t: 0.0,
             vfm: None,
             vfm_p4: false,
         }

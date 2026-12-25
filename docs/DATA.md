@@ -369,13 +369,25 @@ sample per rank. All workers keep the full dataset for augmentations that draw o
   maps a prediction back to the original image. The RAM cache stores the fitted image before padding.
   Estimate its footprint with `ram_cache_bytes_rect`.
 - `LoaderConfig { batch_size, imgsz, workers, shuffle, drop_last, seed, augment, epochs, prefetch_batches,
-  u8_images, cache, multi_scale, multi_scale_interval, vfm, vfm_p4 }`. `workers` defaults to the logical CPU count, at most 16.
+  u8_images, cache, multi_scale, multi_scale_interval, repeat_factor_t, vfm, vfm_p4 }`. `workers` defaults to the logical CPU count, at most 16.
   When `multi_scale` is in `(0.0, 0.5]`, each block of `multi_scale_interval` consecutive batches (default `1`,
   must be `>= 1`) deterministically samples a square multiple-of-32 resolution in
   `[round_to_32(imgsz * (1 - multi_scale)), round_to_32(imgsz * (1 + multi_scale))]` (clamped `>= 64`), seeded by
   `(seed, epoch, batch_idx / multi_scale_interval)`, and the batch buffer pool pre-reserves up to the maximum scale
   so variable-resolution batches reuse buffers without reallocations (`multi_scale == 0.0` is bit-identical to fixed
   `imgsz`).
+- **Repeat-Factor Sampling (`src/loader/rfs.rs`, opt-in `LoaderConfig::repeat_factor_t` in `[0.0, 1.0]`, default `0.0`):**
+  class-balanced oversampling for long-tail detection datasets (Gupta et al. 2019). When `repeat_factor_t == 0.0`,
+  `DataLoader` executes the exact unweighted permutation path with zero overhead. When `repeat_factor_t > 0.0`
+  (rejected on validation canvas loaders `new_val_canvases` / `new_val_by_image`, which remain 1:1 with dataset order),
+  `DataLoader` scans `Dataset::boxes(i)` once at construction without decoding any images, counts each distinct class
+  once per image (`f_c = img_count[c] / N`), computes `r_c = max(1.0, sqrt(t / f_c))` and `r_i = max_{c in i} r_c`
+  (`1.0` for background images), and decomposes `r_i = floor(r_i) + frac_i` into a constant epoch sample count
+  `DataLoader::epoch_len() = sum_i floor(r_i) + floor(sum_i frac_i)` (rounded down to a multiple of `batch_size` when
+  `drop_last` is set). Each epoch draws `floor(sum_i frac_i)` extra fractional copies in one `O(N)` systematic pass
+  seeded with a domain-separated tag (`(seed, epoch, RFS_TAG)`), shuffles if `shuffle` is true, and assigns each epoch
+  position `pos` its own augmentation RNG stream `(seed, epoch, pos)` so repeated copies of rare-class images receive
+  distinct mosaics, crops, and flips while remaining bit-identical across worker counts and `epoch_shard`.
 - **Precomputed VFM feature banks (`.fvfm` v1, `src/vfm/`)**: when `LoaderConfig::vfm` is `Some(Arc<VfmStore>)`
   (default `None`, zero overhead and zero RNG stream perturbation when unset), `DataLoader` requires output dimensions
   divisible by `VFM_P5_STRIDE` (`32`) and attaches `Batch::vfm_target: Option<Vec<f32>>` (`[B, C_vfm, H/32, W/32]`

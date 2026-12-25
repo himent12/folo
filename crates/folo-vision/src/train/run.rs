@@ -100,6 +100,18 @@ impl Trainer {
                 self.nb, c.steps_per_epoch, c.warmup_iters,
             ),
         );
+        if self.cfg.repeat_factor_t > 0.0 {
+            let (n_raw, n_epoch) = (self.data.train.len(), self.loader.epoch_len());
+            let factor = n_epoch as f64 / n_raw.max(1) as f64;
+            self.emitter.log(
+                LogLevel::Info,
+                format!(
+                    "repeat-factor sampling: t={}, epoch samples {n_raw} -> {n_epoch} ({factor:.2}×, {} batches/epoch)",
+                    self.cfg.repeat_factor_t,
+                    self.loader.batches_per_epoch(),
+                ),
+            );
+        }
         if self.model.has_o2o() {
             self.emitter.log(
                 LogLevel::Info,
@@ -219,9 +231,10 @@ impl Trainer {
             let files = self.epoch_files(e, improved, &metrics, &val.samples)?;
             let duration_s = t0.elapsed().as_secs_f64();
             if let Some(s) = &self.swarm {
+                let epoch_images = self.loader.epoch_len();
                 self.emitter.log(LogLevel::Info, format!(
-                    "swarm epoch {} on {} GPUs processed {} images at {:.1} images/s including averaging and validation. Step rates are for the leader alone.",
-                    e + 1, s.size(), self.data.train.len(), self.data.train.len() as f64 / duration_s.max(1e-9)
+                    "swarm epoch {} on {} GPUs processed {epoch_images} images at {:.1} images/s including averaging and validation. Step rates are for the leader alone.",
+                    e + 1, s.size(), epoch_images as f64 / duration_s.max(1e-9)
                 ));
             }
             clock.ended_epoch(
