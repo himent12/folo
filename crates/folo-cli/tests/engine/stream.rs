@@ -599,7 +599,7 @@ fn predict_http_mjpeg_loopback_stream_stride_track_thresholds_and_errors() {
                 let _ = stop_srv_rx.recv_timeout(Duration::from_secs(10));
             }
         });
-        let mut pipe = PredictPipe::start(&best, &[&slow_url, "--conf", "0.01"]);
+        let pipe = PredictPipe::start(&best, &[&slow_url, "--conf", "0.01"]);
         let first = pipe.next();
         assert_match(&first, json!({"event": "prediction", "frame": 0}));
         let pid = pipe.child.id().to_string();
