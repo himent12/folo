@@ -1,5 +1,5 @@
 //! The confusion matrix's one luminance ramp and its rankings, as Studio draws them
-//! (`web/src/lib/charts/confusionInk.ts`, `web/src/routes/model/confusion.ts`).
+//! (`web/src/lib/charts/confusionInk.ts`, `web/src/routes/model/ConfusionPanel.tsx`, `web/src/routes/model/helpers.ts`).
 //!
 //! A cell is shaded by its share of the row: ink (`text.primary`) mixed into the panel in oklab, so
 //! the steps are perceptually even. Small shares are where a matrix's story is, so the ramp's floor is

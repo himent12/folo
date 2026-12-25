@@ -51,7 +51,7 @@ impl FoloApp {
             rows.push(settings_row(&t, title, help_rich(&t, what), select));
         }
 
-        let folder = self.themes.folder.clone().unwrap_or_else(crate::theme::catalog::custom_folder);
+        let folder = self.themes.folder.clone().unwrap_or_else(crate::theme::custom_folder);
         let failed = &self.themes.failed;
         let customs: Vec<_> = self.themes.custom().collect();
         let what = if customs.is_empty() && failed.is_empty() {
@@ -61,7 +61,7 @@ impl FoloApp {
         };
         let custom_help = vstack(2.)
             .child(
-                sm(t.text_secondary, crate::theme::catalog::display_path(&folder))
+                sm(t.text_secondary, crate::theme::display_path(&folder))
                     .font_family(crate::theme::MONO)
                     .text_left(),
             )

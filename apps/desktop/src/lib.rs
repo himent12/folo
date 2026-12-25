@@ -213,7 +213,7 @@ pub fn run() {
         }
         return;
     }
-    let themes = Catalog::load(&theme::catalog::custom_folder());
+    let themes = Catalog::load(&theme::custom_folder());
     let (warnings, headless_errors) = check_args(&args, Some(&themes));
     for warning in &warnings {
         eprintln!("folo-desktop: {warning}");

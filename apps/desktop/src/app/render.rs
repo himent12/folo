@@ -268,7 +268,7 @@ impl FoloApp {
         if self.themes_loading {
             return;
         }
-        let folder = self.themes.folder.clone().unwrap_or_else(crate::theme::catalog::custom_folder);
+        let folder = self.themes.folder.clone().unwrap_or_else(crate::theme::custom_folder);
         self.themes_loading = true;
         cx.notify();
         self.spawn_bg(

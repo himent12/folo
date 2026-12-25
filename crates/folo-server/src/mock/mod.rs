@@ -7,7 +7,9 @@
 //! Files: `mod.rs` (`MockStore`, [`MockTensorCores`], and [`Store`] impl), `seed` (catalog seeding, throughput
 //! table, benchmark probe, and run estimates), `datasets` (procedural scenes and disk datasets), `models` (fake
 //! detections, evaluation, validation, and generated `.folo` weights), `cloud` ([`MockCloud`] and [`SimCloud`]),
-//! `runs` (simulated run lifecycle, clock, queue, and SSE ticker), and `curve` (metric curves and run unit tests).
+//! `runs` (simulated run lifecycle, clock, queue, and SSE ticker), `curve` (metric curves and run unit tests),
+//! `rl` (mock RL store, procedural environments, and simulated RL runs), and `world` (mock world-model store,
+//! simulated runs, and interactive sessions).
 
 mod cloud;
 mod curve;

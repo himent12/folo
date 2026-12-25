@@ -148,7 +148,7 @@ impl Route {
     }
 
     /// Canonical URL path for this route.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn path(&self) -> String {
         match self {
             Route::Overview => "/".into(),

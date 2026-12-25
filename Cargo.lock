@@ -807,7 +807,6 @@ dependencies = [
  "http",
  "ring",
  "rustls",
- "rustls-pki-types",
  "serde",
  "serde_json",
  "ureq",

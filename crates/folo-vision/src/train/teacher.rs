@@ -257,7 +257,7 @@ impl Teacher {
     }
 
     /// Number of frozen teacher models in this teacher or ensemble (`>= 1`).
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn num_teachers(&self) -> usize {
         self.models.len()
     }
@@ -314,7 +314,7 @@ impl Teacher {
 
     /// True when primary teacher 0 is a FOLO v2 model whose `LazyAlignHead` matches the student's
     /// `(c_box, c_cls)` widths for zero-adapter Box + Cls CrossKD (`docs/MODEL.md` §11.1).
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn supports_cross_kd(&self, student_c_box: usize, student_c_cls: usize) -> bool {
         self.models[0]
             .as_v2()

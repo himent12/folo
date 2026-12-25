@@ -2,8 +2,8 @@
 //! the real clap parser (tests/studio_cli.rs, tests/cli_values.rs) share it.
 //!
 //! Only the parts those tests need live here: [`cli`] (the clap definitions, which `folo describe` serialises),
-//! [`VERSION`] and [`WEIGHTS_REPO`]. Every command's implementation is a private module of the binary; its
-//! `src/main.rs` doc lists them, and `crates/folo-cli/README.md` maps each subcommand to its file.
+//! [`VERSION`] and [`WEIGHTS_REPO`]. Every command's implementation is a private module of the binary;
+//! `crates/folo-cli/README.md` maps each subcommand to its file.
 
 pub mod cli;
 

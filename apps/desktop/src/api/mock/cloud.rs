@@ -1,4 +1,4 @@
-//! Simulated cloud lifecycle, RunPod providers/offers, compute validation, and live run event streams.
+//! Simulated cloud lifecycle, RunPod, Colab, GCP, and Remote providers/offers, compute validation, and live run event streams.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

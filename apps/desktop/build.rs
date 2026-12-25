@@ -1,5 +1,5 @@
 //! Generates the theme's token tables from `design/tokens.json`, the design system shared with FOLO
-//! Studio. Output: `$OUT_DIR/tokens.rs`, included by `src/theme.rs`.
+//! Studio. Output: `$OUT_DIR/tokens.rs`, included by `src/theme/mod.rs`.
 //!
 //! Colours become `Hsla` fields of a `Colors` struct: one constructor per built-in theme of `themes`
 //! (its mode's base palette, `color.dark` or `color.light`, with its overrides merged over it), a
