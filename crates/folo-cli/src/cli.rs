@@ -516,8 +516,35 @@ pub struct WeightsSoupArgs {
     #[arg(long)]
     pub no_ema: bool,
     /// Fuse Conv+BN layers into inference form on export (otherwise preserves unfused weights).
+    /// With `--recalibrate-data`, fusion runs after BatchNorm recalibration (supporting both `folo-*` and `folo2-*`).
     #[arg(long)]
     pub fuse_bn: bool,
+    /// Opt-in SWA BatchNorm recalibration dataset: recompute exact cumulative `running_mean` / `running_var`
+    /// on clean (non-mosaic) `train` split images (YOLO, COCO or Pascal VOC folder, data.yaml, COCO .json or
+    /// VOC .xml) right before optional `--fuse-bn`.
+    #[arg(long = "recalibrate-data", value_name = "DIR")]
+    pub recalibrate_data: Option<PathBuf>,
+    /// With `--recalibrate-data`: format of the dataset (`auto`, `yolo`, `coco`, or `voc`) [default: auto].
+    #[arg(long, value_enum, requires = "recalibrate_data")]
+    pub format: Option<FormatArg>,
+    /// With `--recalibrate-data`: maximum clean training batches to accumulate [>= 1] [default: 64].
+    #[arg(long = "recalibrate-batches", value_name = "N", requires = "recalibrate_data")]
+    pub recalibrate_batches: Option<usize>,
+    /// With `--recalibrate-data`: batch size for recalibration passes [>= 1] [default: 16].
+    #[arg(long, value_name = "N", requires = "recalibrate_data")]
+    pub batch: Option<u32>,
+    /// With `--recalibrate-data`: square input size in pixels [32..=8192, multiple of 32] [default: the souped model's imgsz].
+    #[arg(long, value_name = "PX", requires = "recalibrate_data")]
+    pub imgsz: Option<u32>,
+    /// With `--recalibrate-data`: device (`auto`, `cpu`, or `gpu:<n>`) [default: auto].
+    #[arg(long, requires = "recalibrate_data")]
+    pub device: Option<String>,
+    /// With `--recalibrate-data`: data loader worker threads [default: min(cores, 16)].
+    #[arg(long, value_name = "N", requires = "recalibrate_data")]
+    pub workers: Option<usize>,
+    /// With `--recalibrate-data`: deterministic RNG seed for shuffling recalibration batches [default: 0].
+    #[arg(long, value_name = "U64", requires = "recalibrate_data")]
+    pub seed: Option<u64>,
 }
 
 /// `folo cloud`.

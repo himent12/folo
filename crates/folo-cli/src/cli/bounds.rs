@@ -448,6 +448,10 @@ pub const ARG_BOUNDS: &[(&str, &str, NumericBounds)] = cmd_table! {
         ["images", "batch"]: POSITIVE_INT, ["tail"]: QUANTIZE_TAIL, ["imgsz"]: INFER_IMGSZ,
         ["max_f32_macs"]: UNIT_INTERVAL,
     },
+    "folo weights soup" => {
+        ["recalibrate_batches", "batch"]: POSITIVE_INT,
+        ["imgsz"]: INFER_IMGSZ,
+    },
     "folo dataset check" => { ["dhash_threshold"]: DHASH_THRESHOLD },
     "folo dataset synth" => { ["images"]: SYNTH_IMAGES, ["imgsz"]: SYNTH_IMGSZ, ["val_frac"]: UNIT_INTERVAL },
     "folo dataset split" => { ["val", "test"]: UNIT_INTERVAL },
@@ -571,6 +575,9 @@ pub const ARG_REQUIRES: &[(&str, &str, &[&str])] = cmd_table! {
     "folo bench create" => { ["images", "classes", "imgsz", "vary_aspect"]: &["generated"] },
     "folo bench compare" => { ["min_delta"]: &["fail_on_regression"] },
     "folo train" => { ["offer", "max_hours", "disk_gb", "swarm_size", "hybrid", "max_preempt_retries"]: &["cloud"] },
+    "folo weights soup" => {
+        ["format", "recalibrate_batches", "batch", "imgsz", "device", "workers", "seed"]: &["recalibrate_data"],
+    },
     "folo world import" => { ["chunk_overlap"]: &["episode_len"] },
     "folo world eval" => { ["split"]: &["data"] },
     "folo world rollout" => { ["split", "episode"]: &["data"], ["policy"]: &["env"] },
@@ -593,6 +600,9 @@ pub const ARG_CLI_REQUIRES: &[(&str, &str, &[&str])] = cmd_table! {
 /// Effective defaults for conditional `Option<T>` arguments that cannot carry clap `default_value_t`.
 pub const ARG_EFFECTIVE_DEFAULTS: &[(&str, &str, &str)] = cmd_table! {
     "folo train" => { ["auto_batch_target"]: "0.80", ["max_hours"]: "12", ["swarm_size"]: "1", ["max_preempt_retries"]: "3" },
+    "folo weights soup" => {
+        ["format"]: "auto", ["recalibrate_batches"]: "64", ["batch"]: "16", ["device"]: "auto", ["seed"]: "0",
+    },
     "folo val" => { ["fusion_iou"]: "0.75" },
     "folo predict" => { ["fusion_iou"]: "0.75" },
     "folo profile" => { ["max_det"]: "300" },

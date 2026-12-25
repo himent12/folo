@@ -473,3 +473,29 @@ fn rejects_invalid_inputs_weights_metadata_shapes_quant_and_lut() {
     assert!(err.to_string().contains("LUT-packed"), "{err}");
     assert!(!out.exists(), "failed soup must not write output");
 }
+
+#[test]
+fn soup_to_bytes_matches_soup_files_byte_for_byte() {
+    let dir = TestDir::new("soup-to-bytes");
+    let meta = detect_meta("n", &["cat", "dog"]);
+    let a_path = dir.join("a.folo");
+    let b_path = dir.join("b.folo");
+    save_weights(&a_path, &meta, &SimpleNet::new(vec![1.0, 2.0, 3.0, 4.0], vec![10.0, -2.0], 10)).unwrap();
+    save_weights(&b_path, &meta, &SimpleNet::new(vec![5.0, 6.0, 7.0, 8.0], vec![20.0, 6.0], 25)).unwrap();
+
+    let out = dir.join("disk.folo");
+    let inputs = [(a_path, 3.0), (b_path, 1.0)];
+    let opts = SoupOptions { use_ema: true, fuse_bn: false };
+    let disk_summary = soup_files(&inputs, &out, &opts).unwrap();
+    let (mem_bytes, mem_summary) = soup_to_bytes(&inputs, &opts).unwrap();
+
+    assert_eq!(mem_bytes, std::fs::read(&out).unwrap());
+    assert_eq!(mem_summary.bytes, disk_summary.bytes);
+    assert_eq!(mem_summary.weights, disk_summary.weights);
+    assert_eq!(mem_summary.sources, disk_summary.sources);
+    assert_eq!(mem_summary.tensors_written, disk_summary.tensors_written);
+    assert_eq!(mem_summary.arch, disk_summary.arch);
+    assert_eq!(mem_summary.task, disk_summary.task);
+    assert!(!mem_summary.fused);
+    assert!(mem_summary.output.as_os_str().is_empty());
+}
