@@ -23,7 +23,7 @@ pub use cross_kd::{
 pub use cwd::cwd_loss;
 pub use fused::{distill_loss_fused, distill_loss_fused_with_context, fused_supported};
 pub use iou::iou_distill_loss;
-pub use vfm::{vfm_cosine_loss, vfm_p5_cosine_loss};
+pub use vfm::{vfm_cosine_loss, vfm_p4_cosine_loss, vfm_p5_cosine_loss};
 
 /// Default CWD spatial softmax temperature (`4.0`).
 pub const DEFAULT_CWD_TEMPERATURE: f32 = 4.0;
@@ -74,9 +74,12 @@ pub struct DistillConfig {
     /// with a detector teacher.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vfm_dir: Option<String>,
-    /// Precomputed VFM P5 cosine feature distillation gain (`0.0` = disabled; `0.0..=MAX_GAIN`).
+    /// Precomputed VFM P5 (stride-32) cosine feature distillation gain (`0.0` = disabled; `0.0..=MAX_GAIN`).
     #[serde(skip_serializing_if = "is_zero_f32")]
     pub vfm_gain: f32,
+    /// Opt-in precomputed VFM P4 (stride-16) cosine feature distillation gain (`0.0` = disabled; `0.0..=MAX_GAIN`).
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub vfm_p4_gain: f32,
     /// Opt-in localization-quality IoU-head distillation gain (`0.0` = disabled; requires a FOLO v2
     /// student with `iou_head = true` and at least one teacher with `iou_head = true`; docs/MODEL.md §8.9).
     #[serde(default, skip_serializing_if = "is_zero_f32")]
@@ -97,6 +100,7 @@ impl Default for DistillConfig {
             cwd_temperature: DEFAULT_CWD_TEMPERATURE,
             vfm_dir: None,
             vfm_gain: 0.0,
+            vfm_p4_gain: 0.0,
             iou_gain: 0.0,
         }
     }
@@ -113,9 +117,14 @@ impl DistillConfig {
         Self { teacher: teacher.into(), ..Self::default() }
     }
 
-    /// Standalone VFM dense feature distillation settings (no detector teacher).
+    /// Standalone VFM P5 dense feature distillation settings (no detector teacher).
     pub fn new_vfm(vfm_dir: impl Into<String>, vfm_gain: f32) -> Self {
         Self { vfm_dir: Some(vfm_dir.into()), vfm_gain, ..Self::default() }
+    }
+
+    /// Standalone dual-scale P5 + P4 (or P4-only) VFM dense feature distillation settings (no detector teacher).
+    pub fn new_vfm_dual(vfm_dir: impl Into<String>, vfm_gain: f32, vfm_p4_gain: f32) -> Self {
+        Self { vfm_dir: Some(vfm_dir.into()), vfm_gain, vfm_p4_gain, ..Self::default() }
     }
 
     /// Whether a frozen detector teacher (or multi-teacher ensemble) is configured.
@@ -123,9 +132,29 @@ impl DistillConfig {
         !self.teacher.trim().is_empty()
     }
 
-    /// Whether precomputed VFM P5 dense feature distillation is active.
+    /// Whether a non-empty VFM `.fvfm` bank directory spec is configured.
+    pub fn has_vfm_dir(&self) -> bool {
+        self.vfm_dir.as_deref().is_some_and(|s| !s.trim().is_empty())
+    }
+
+    /// Whether precomputed VFM P5 (stride-32) dense feature distillation is active.
+    pub fn has_vfm_p5(&self) -> bool {
+        self.vfm_gain > 0.0 && self.has_vfm_dir()
+    }
+
+    /// Whether precomputed VFM P4 (stride-16) dense feature distillation is active.
+    pub fn has_vfm_p4(&self) -> bool {
+        self.vfm_p4_gain > 0.0 && self.has_vfm_dir()
+    }
+
+    /// Whether any precomputed VFM dense feature distillation (P5 and/or P4) is active.
     pub fn has_vfm(&self) -> bool {
-        self.vfm_gain > 0.0 && self.vfm_dir.as_deref().is_some_and(|s| !s.trim().is_empty())
+        (self.vfm_gain > 0.0 || self.vfm_p4_gain > 0.0) && self.has_vfm_dir()
+    }
+
+    /// Whether at least one distillation term (detector teacher or VFM P5/P4) is active.
+    pub fn has_any_active_term(&self) -> bool {
+        self.has_teacher() || self.has_vfm()
     }
 
     /// Validate distillation settings.
@@ -136,6 +165,7 @@ impl DistillConfig {
             ("distill.cross_kd_gain", self.cross_kd_gain, 0.0, MAX_GAIN, None),
             ("distill.cwd_gain", self.cwd_gain, 0.0, MAX_GAIN, None),
             ("distill.vfm_gain", self.vfm_gain, 0.0, MAX_GAIN, None),
+            ("distill.vfm_p4_gain", self.vfm_p4_gain, 0.0, MAX_GAIN, None),
             ("distill.iou_gain", self.iou_gain, 0.0, MAX_GAIN, None),
             ("distill.temperature", self.temperature, *TEMPERATURE.start(), *TEMPERATURE.end(), None),
             ("distill.cwd_temperature", self.cwd_temperature, *TEMPERATURE.start(), *TEMPERATURE.end(), None),
@@ -153,16 +183,19 @@ impl DistillConfig {
         {
             return Err("distill.vfm_dir must not be empty".into());
         }
-        if self.vfm_gain > 0.0 && self.vfm_dir.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        if self.vfm_gain > 0.0 && !self.has_vfm_dir() {
             return Err("distill.vfm_gain > 0 requires distill.vfm_dir to be set".into());
         }
+        if self.vfm_p4_gain > 0.0 && !self.has_vfm_dir() {
+            return Err("distill.vfm_p4_gain > 0 requires distill.vfm_dir to be set".into());
+        }
+        if !self.has_any_active_term() {
+            return Err(
+                "distill.teacher must name a .folo weights file or published weights (or set distill.vfm_dir with distill.vfm_gain > 0 or distill.vfm_p4_gain > 0)"
+                    .into(),
+            );
+        }
         if !self.has_teacher() {
-            if !self.has_vfm() {
-                return Err(
-                    "distill.teacher must name a .folo weights file or published weights (or set distill.vfm_dir and distill.vfm_gain > 0)"
-                        .into(),
-                );
-            }
             if self.cwd_gain > 0.0 {
                 return Err("distill.cwd_gain > 0 requires distill.teacher to be set".into());
             }

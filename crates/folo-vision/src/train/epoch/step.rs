@@ -3,7 +3,7 @@
 use folo_core::{DType, Grads, Tensor};
 use folo_nn::{GradScaler, LiveFiniteCheck, RunningStats};
 
-use super::KdReport;
+use super::super::distill_step::{KdReport, VfmStepInputs};
 use crate::error::Result;
 use crate::loss::{
     DistillAssignment, ImageTargets, LossConfig, LossItems, assignment_from_device_slices,
@@ -231,7 +231,7 @@ impl Trainer {
         inp: StepInputs<'_>,
         teacher_batch: Option<TeacherBatch>,
         student_pyramid: Option<[Tensor; 3]>,
-        vfm_inputs: Option<(Tensor, (Tensor, Tensor))>,
+        vfm_inputs: VfmStepInputs,
         cross_out: Option<TeacherOutput>,
         need_kd_asg: bool,
     ) -> Result<StepOutcome> {
@@ -333,12 +333,8 @@ impl Trainer {
             }
             _ => (None, None, None),
         };
-        let vfm_loss_t = match (&vfm_inputs, &self.cfg.distill) {
-            (Some((pred, (vt, vm))), Some(d)) if loss.is_finite() && d.vfm_gain > 0.0 => {
-                Some(crate::loss::distill::vfm_cosine_loss(pred, vt, vm, d.vfm_gain)?)
-            }
-            _ => None,
-        };
+        let (vfm_loss_t, vfm_p4_loss_t) =
+            vfm_inputs.eval_losses(self.cfg.distill.as_ref(), loss.is_finite())?;
         drop((
             kd_asg,
             teacher_batch,
@@ -394,15 +390,20 @@ impl Trainer {
             None => true,
         };
         let bn_probe = inp.snapshot.prepare_live_finite_check()?;
-        let (iou_val, cwd_val, vfm_val, iou_kd_val, bn_finite) = {
+        let (iou_val, cwd_val, vfm_val, vfm_p4_val, iou_kd_val, bn_finite) = {
             let bn_dev = match &bn_probe {
                 LiveFiniteCheck::DeviceScalar(s) if s.device() == self.device => Some(s),
                 _ => None,
             };
-            let aux_opts =
-                [iou_loss.as_ref(), cwd_loss_t.as_ref(), vfm_loss_t.as_ref(), iou_kd_loss_t.as_ref()];
-            let mut batch_dl: Vec<&Tensor> = Vec::with_capacity(5);
-            let mut aux_idx = [None; 4];
+            let aux_opts = [
+                iou_loss.as_ref(),
+                cwd_loss_t.as_ref(),
+                vfm_loss_t.as_ref(),
+                vfm_p4_loss_t.as_ref(),
+                iou_kd_loss_t.as_ref(),
+            ];
+            let mut batch_dl: Vec<&Tensor> = Vec::with_capacity(6);
+            let mut aux_idx = [None; 5];
             let mut bn_idx = None;
             if ctx.is_some() {
                 for (slot, opt) in aux_idx.iter_mut().zip(aux_opts) {
@@ -442,13 +443,18 @@ impl Trainer {
                 read_aux(aux_idx[1], aux_opts[1])?,
                 read_aux(aux_idx[2], aux_opts[2])?,
                 read_aux(aux_idx[3], aux_opts[3])?,
+                read_aux(aux_idx[4], aux_opts[4])?,
                 bn_ok,
             )
         };
         let mut extra_ok = true;
-        for (term, val) in
-            [(iou_loss, iou_val), (cwd_loss_t, cwd_val), (vfm_loss_t, vfm_val), (iou_kd_loss_t, iou_kd_val)]
-        {
+        for (term, val) in [
+            (iou_loss, iou_val),
+            (cwd_loss_t, cwd_val),
+            (vfm_loss_t, vfm_val),
+            (vfm_p4_loss_t, vfm_p4_val),
+            (iou_kd_loss_t, iou_kd_val),
+        ] {
             match (term, val) {
                 (Some(t), Some(v)) if v.is_finite() => {
                     loss.total = loss.total.add(&t)?;
@@ -461,11 +467,20 @@ impl Trainer {
         let inv_n = 1.0 / inp.n.max(1) as f32;
         let cwd_item = cwd_val.map(|v| v * inv_n);
         let vfm_item = vfm_val.map(|v| v * inv_n);
+        let vfm_p4_item = vfm_p4_val.map(|v| v * inv_n);
         let iou_item = iou_kd_val.map(|v| v * inv_n);
-        let kd =
-            (kd.is_some() || cwd_item.is_some() || vfm_item.is_some() || iou_item.is_some()).then(|| {
-                KdReport { detector: kd.map(|k| (k.cls, k.dfl)), cwd: cwd_item, vfm: vfm_item, iou: iou_item }
-            });
+        let kd = (kd.is_some()
+            || cwd_item.is_some()
+            || vfm_item.is_some()
+            || vfm_p4_item.is_some()
+            || iou_item.is_some())
+        .then(|| KdReport {
+            detector: kd.map(|k| (k.cls, k.dfl)),
+            cwd: cwd_item,
+            vfm: vfm_item,
+            vfm_p4: vfm_p4_item,
+            iou: iou_item,
+        });
         let finite =
             loss.is_finite() && kd.is_none_or(KdReport::is_finite) && extra_ok && aux_ok && bn_finite;
         let grads = finite.then(|| backward_with_scaler(&loss.total, self.scaler.as_ref())).transpose()?;

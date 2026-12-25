@@ -347,7 +347,7 @@ sample per rank. All workers keep the full dataset for augmentations that draw o
   maps a prediction back to the original image. The RAM cache stores the fitted image before padding.
   Estimate its footprint with `ram_cache_bytes_rect`.
 - `LoaderConfig { batch_size, imgsz, workers, shuffle, drop_last, seed, augment, epochs, prefetch_batches,
-  u8_images, cache, multi_scale, multi_scale_interval, vfm }`. `workers` defaults to the logical CPU count, at most 16.
+  u8_images, cache, multi_scale, multi_scale_interval, vfm, vfm_p4 }`. `workers` defaults to the logical CPU count, at most 16.
   When `multi_scale` is in `(0.0, 0.5]`, each block of `multi_scale_interval` consecutive batches (default `1`,
   must be `>= 1`) deterministically samples a square multiple-of-32 resolution in
   `[round_to_32(imgsz * (1 - multi_scale)), round_to_32(imgsz * (1 + multi_scale))]` (clamped `>= 64`), seeded by
@@ -358,6 +358,11 @@ sample per rank. All workers keep the full dataset for augmentations that draw o
   (default `None`, zero overhead and zero RNG stream perturbation when unset), `DataLoader` requires output dimensions
   divisible by `VFM_P5_STRIDE` (`32`) and attaches `Batch::vfm_target: Option<Vec<f32>>` (`[B, C_vfm, H/32, W/32]`
   NCHW), `Batch::vfm_mask: Option<Vec<f32>>` (`[B, 1, H/32, W/32]`), and `Batch::vfm_shape: Option<[usize; 4]>`.
+  When `LoaderConfig::vfm_p4` is `true` (default `false`; requires `vfm.is_some()`), `TrainTransform` reuses each
+  already-read donor `.fvfm` record buffer (zero extra positional file reads) through the exact same geometric core to
+  also bilinearly sample the stride-16 P4 grid (`VFM_P4_STRIDE = 16`, cell centers `((gx + 0.5)·16, (gy + 0.5)·16)`),
+  attaching `Batch::vfm_p4_target` (`[B, C_vfm, H/16, W/16]`), `Batch::vfm_p4_mask` (`[B, 1, H/16, W/16]`), and
+  `Batch::vfm_p4_shape` (`vfm_p4 = false` leaves all three `None` with zero overhead).
   Each `.fvfm` directory holds `meta.json` (`version = 1`, `model`, `license`, `grid_h`, `grid_w`, `channels`,
   `dtype = "i8"`, `layout = "hwc"`, `count == files.len()`, `record_bytes == 4 + grid_h * grid_w * channels`) and
   `features.bin` (`count * record_bytes` bytes; each record starts with a positive finite little-endian `f32` `scale`
@@ -367,7 +372,7 @@ sample per rank. All workers keep the full dataset for augmentations that draw o
   suffixes, and unambiguous basename (`Path::file_name`, masking colliding entry names and basenames), and
   reads records concurrently across worker threads with positional file I/O (`pread` / `seek_read`, zero mmap crate).
   For every training sample, `TrainTransform` tracks the exact geometric path — letterbox padding, 4-donor mosaic4 +
-  `mosaic_affine` (mapping each output P5 cell center `((gx + 0.5)·32, (gy + 0.5)·32)` through the inverted `2×3`
+  `mosaic_affine` (mapping each output cell center `((gx + 0.5)·stride, (gy + 0.5)·stride)` through the inverted `2×3`
   affine matrix into the matching donor quadrant's normalized `(u, v) ∈ [0, 1]²`), non-mosaic random affine,
   `copy_paste`, `mixup` (valid-aware `lam·f1 + (1 − lam)·f2` blending), `flipud` / `fliplr`, and `multi_scale` —
   bilinearly samples the donor HWC `i8·scale` grid, and L2-normalizes every valid token vector. Padding, out-of-bounds

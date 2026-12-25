@@ -128,4 +128,4 @@ pub use split::{
     write_split,
 };
 pub use stats::{BOX_SIZE_EDGES, BOXES_PER_IMAGE_EDGES, DatasetStats, Histogram};
-pub use vfm::{VFM_P5_STRIDE, VfmLoc, VfmMeta, VfmSample, VfmStore};
+pub use vfm::{VFM_P4_STRIDE, VFM_P5_STRIDE, VfmLoc, VfmMeta, VfmSample, VfmStore};

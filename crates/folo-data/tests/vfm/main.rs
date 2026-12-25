@@ -1,6 +1,8 @@
 //! Integration tests for `.fvfm` feature banks and exact augmentation-aligned bilinear VFM warping.
 
+#[path = "../common/mod.rs"]
 mod common;
+mod dual_scale;
 
 use std::path::Path;
 use std::sync::Arc;

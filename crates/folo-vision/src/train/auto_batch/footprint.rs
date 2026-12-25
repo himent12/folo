@@ -183,8 +183,12 @@ pub(super) fn estimate_footprint_details(req: &AutoBatchRequest) -> Result<Footp
             max_fixed = max_fixed.max(mul(ad_max_w, 4));
         }
     }
-    if let Some(c_vfm) = req.distill_vfm_channels {
-        let (cs, h, s_elem) = (st.neck_channels[2], imgsz / 32, st.elem());
+    for (cs, h, opt_c_vfm) in [
+        (st.neck_channels[2], imgsz / 32, req.distill_vfm_channels),
+        (st.neck_channels[1], imgsz / 16, req.distill_vfm_p4_channels),
+    ] {
+        let Some(c_vfm) = opt_c_vfm else { continue };
+        let s_elem = st.elem();
         let w = mul(cs as u64, c_vfm as u64);
         let b = c_vfm as u64;
         let ad_params = add(w, b);
@@ -201,7 +205,7 @@ pub(super) fn estimate_footprint_details(req: &AutoBatchRequest) -> Result<Footp
         let elems_s = mul3(cs as u64, h as u64, h as u64);
         let elems_v = mul3(c_vfm as u64, h as u64, h as u64);
         let elems_m = mul(h as u64, h as u64);
-        // Retained student P5 + adapter output/grad + target/mask + F32 cosine normalization intermediates.
+        // Retained student neck feature + adapter output/grad + target/mask + F32 cosine normalization intermediates.
         let act_b = add(mul(elems_s, s_elem), mul3(elems_v, s_elem, 2));
         let cos_f32_b = add(mul3(elems_v, 6, 4), mul3(elems_m, 4, 4));
         per_sample = add(per_sample, add(act_b, cos_f32_b));

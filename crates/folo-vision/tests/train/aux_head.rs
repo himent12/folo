@@ -173,3 +173,73 @@ fn aux_head_trains_resumes_bit_exact_and_has_zero_inference_overhead() {
         assert_eq!(gpu_trainer.run().unwrap().epochs_completed, 1);
     }
 }
+
+#[test]
+fn aux_head_composes_with_dual_scale_vfm_p4_p5() {
+    use folo_data::{Dataset, ImageFormat, Split};
+    use folo_vision::loss::DistillConfig;
+
+    let dir = TestDir::new("v2-aux-head-vfm-p4-p5");
+    let ds_dir = dir.join("ds");
+    folo_data::synthetic::write_yolo(
+        &shapes_cfg(2, 1, 64, 19, &["circle", "square"]),
+        &ds_dir,
+        ImageFormat::Png,
+    )
+    .unwrap();
+    let loaded = folo_data::open(&ds_dir).unwrap();
+    let train_split = std::sync::Arc::new(loaded.split(Split::Train).clone());
+    let val_split = std::sync::Arc::new(loaded.split(Split::Val).clone());
+    let data = TrainData { train: train_split.clone(), val: val_split, classes: loaded.classes.clone() };
+
+    let vfm_dir = dir.join("vfm");
+    std::fs::create_dir_all(&vfm_dir).unwrap();
+    let files: Vec<String> = (0..train_split.len())
+        .map(|i| train_split.image_path(i).unwrap().file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    let (gh, gw, ch, scale) = (4usize, 4usize, 8usize, 1.0f32 / 64.0);
+    let rec_bytes = 4 + gh * gw * ch;
+    let mut bin = Vec::with_capacity(files.len() * rec_bytes);
+    for (slot, _) in files.iter().enumerate() {
+        bin.extend_from_slice(&scale.to_le_bytes());
+        for i in 0..gh * gw * ch {
+            let v = (((slot + 1) * 7 + i * 13) % 97) as f32 / 96.0 - 0.5;
+            bin.push(((v / scale).round().clamp(-127.0, 127.0) as i8) as u8);
+        }
+    }
+    let meta = serde_json::json!({
+        "version": 1, "model": "dinov2-test", "license": "Apache-2.0",
+        "grid_h": gh, "grid_w": gw, "channels": ch, "dtype": "i8", "layout": "hwc",
+        "count": files.len(), "record_bytes": rec_bytes, "files": files,
+    });
+    std::fs::write(vfm_dir.join("meta.json"), serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
+    std::fs::write(vfm_dir.join("features.bin"), bin).unwrap();
+
+    let mut cfg = tiny_v2_cfg(1, 0.3);
+    cfg.distill = Some(DistillConfig::new_vfm_dual(vfm_dir.to_string_lossy(), 1.0, 0.5));
+    let (opts, log) = train_opts(None);
+    let mut trainer = Trainer::new(cfg, data, opts).unwrap();
+    let before_aux = module_bits(trainer.aux_head().expect("aux_head attached"));
+    let before_p5 = module_bits(trainer.distill_adapters().unwrap().vfm_p5.as_ref().unwrap());
+    let before_p4 = module_bits(trainer.distill_adapters().unwrap().vfm_p4.as_ref().unwrap());
+    let sum = trainer.run().unwrap();
+    assert_eq!(sum.epochs_completed, 1);
+    assert_ne!(module_bits(trainer.aux_head().unwrap()), before_aux, "aux_head must update");
+    assert_ne!(
+        module_bits(trainer.distill_adapters().unwrap().vfm_p5.as_ref().unwrap()),
+        before_p5,
+        "vfm_p5 must update under aux_head branch"
+    );
+    assert_ne!(
+        module_bits(trainer.distill_adapters().unwrap().vfm_p4.as_ref().unwrap()),
+        before_p4,
+        "vfm_p4 must update under aux_head branch"
+    );
+    assert!(
+        log_messages(&log)
+            .iter()
+            .any(|l| l.starts_with("epoch 1: distillation vfm ") && l.contains(" vfm_p4 ")),
+        "logs={:?}",
+        log_messages(&log)
+    );
+}

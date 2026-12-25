@@ -1,8 +1,9 @@
-//! Precomputed Vision Foundation Model (VFM) dense P5 cosine feature distillation (`docs/MODEL.md` §8.9).
+//! Precomputed Vision Foundation Model (VFM) dense P5 / P4 cosine feature distillation (`docs/MODEL.md` §8.9).
 //!
-//! Student P5 features (`[B, C_s, H, W]`) are projected through a training-only `1×1` Conv2d
-//! adapter (`distill_adapter.vfm_p5`) to `[B, C_vfm, H, W]`, cast to `F32` (AMP-safe), and
-//! aligned per spatial cell against augmentation-warped, L2-normalized VFM target features:
+//! Student P5 (`stride 32`) and/or P4 (`stride 16`) features (`[B, C_s, H, W]`) are projected through
+//! training-only `1×1` Conv2d adapters (`distill_adapter.vfm_p5`, `distill_adapter.vfm_p4`) to
+//! `[B, C_vfm, H, W]`, cast to `F32` (AMP-safe), and aligned per spatial cell against
+//! augmentation-warped, L2-normalized VFM target features:
 //! ```text
 //! pred_hat   = pred / sqrt(Σ_c pred² + 1e-12)
 //! target_hat = target / sqrt(Σ_c target² + 1e-12)
@@ -121,6 +122,21 @@ pub fn vfm_cosine_loss(pred: &Tensor, target: &Tensor, mask: &Tensor, gain: f32)
     sum_fixed_order(&cell_loss)?.div(&denom)?.mul_scalar(gain * b as f32)
 }
 
+fn vfm_projected_cosine_loss(
+    op: &str,
+    student_feat: &Tensor,
+    adapter: &Conv2d,
+    target: &Tensor,
+    mask: &Tensor,
+    gain: f32,
+) -> Result<Tensor> {
+    let pred = forward_adapter_conv(adapter, student_feat).map_err(|e| match e {
+        folo_nn::Error::Core(ce) => ce,
+        other => invalid(format!("{op}: adapter forward failed: {other}")),
+    })?;
+    vfm_cosine_loss(&pred, target, mask, gain)
+}
+
 /// Apply the training-only `1×1` P5 projection `adapter` to `student_p5` and evaluate [`vfm_cosine_loss`].
 pub fn vfm_p5_cosine_loss(
     student_p5: &Tensor,
@@ -129,9 +145,16 @@ pub fn vfm_p5_cosine_loss(
     mask: &Tensor,
     gain: f32,
 ) -> Result<Tensor> {
-    let pred = forward_adapter_conv(adapter, student_p5).map_err(|e| match e {
-        folo_nn::Error::Core(ce) => ce,
-        other => invalid(format!("vfm_p5_cosine_loss: adapter forward failed: {other}")),
-    })?;
-    vfm_cosine_loss(&pred, target, mask, gain)
+    vfm_projected_cosine_loss("vfm_p5_cosine_loss", student_p5, adapter, target, mask, gain)
+}
+
+/// Apply the training-only `1×1` P4 projection `adapter` to `student_p4` and evaluate [`vfm_cosine_loss`].
+pub fn vfm_p4_cosine_loss(
+    student_p4: &Tensor,
+    adapter: &Conv2d,
+    target: &Tensor,
+    mask: &Tensor,
+    gain: f32,
+) -> Result<Tensor> {
+    vfm_projected_cosine_loss("vfm_p4_cosine_loss", student_p4, adapter, target, mask, gain)
 }

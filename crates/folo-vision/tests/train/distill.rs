@@ -724,3 +724,260 @@ fn folo2_iou_head_distillation_validation_training_and_multi_teacher() {
     assert_ne!(h_mix, h_zero);
     assert!(log_mix.iter().any(|l| l.contains("iou_gain 0.5 (1/2 teachers)")));
 }
+
+#[test]
+fn dual_scale_vfm_p4_p5_v1_and_v2_resume_adapter_lifecycle_and_zero_export_cost() {
+    use folo_data::{Dataset, ImageFormat, Split};
+    use folo_nn::Module;
+    use folo_nn::io::{FloatDType, FoloFile, ModelFile};
+
+    let dir = TestDir::new("distill-vfm-p4-p5");
+    let ds_dir = dir.join("yolo-ds");
+    folo_data::synthetic::write_yolo(
+        &shapes_cfg(4, 2, 64, 41, &["circle", "square"]),
+        &ds_dir,
+        ImageFormat::Png,
+    )
+    .unwrap();
+    let loaded = folo_data::open(&ds_dir).unwrap();
+    let train_split = std::sync::Arc::new(loaded.split(Split::Train).clone());
+    let val_split = std::sync::Arc::new(loaded.split(Split::Val).clone());
+    let disk_data = TrainData { train: train_split.clone(), val: val_split, classes: loaded.classes.clone() };
+
+    let train_names: Vec<String> = (0..train_split.len())
+        .map(|i| train_split.image_path(i).unwrap().file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    let vfm_c8 = dir.join("vfm_c8");
+    let vfm_c12 = dir.join("vfm_c12");
+    write_tiny_vfm_bank(&vfm_c8, 4, 4, 8, &train_names[..3]);
+    write_tiny_vfm_bank(&vfm_c12, 4, 4, 12, &train_names[..3]);
+    let spec_c8 = vfm_c8.to_string_lossy().into_owned();
+    let spec_c12 = vfm_c12.to_string_lossy().into_owned();
+
+    // 1. Both FoloModel (v1 `folo-n`) and FoloV2Model (v2 `folo2-n`):
+    //    dual-scale P4+P5 bit-exact resume, adapter updates, zero-inference-overhead export,
+    //    and standalone P4 (`vfm_gain == 0.0, vfm_p4_gain > 0.0`).
+    for (tag, base_cfg, is_v2) in [("v1", micro(2), false), ("v2", micro_v2(2), true)] {
+        let base_params = if is_v2 {
+            let m = FoloV2Model::new(FoloV2Config::new("n", 2).unwrap()).unwrap();
+            let mut mf = FoloV2Model::new(FoloV2Config::new("n", 2).unwrap()).unwrap();
+            mf.fuse().unwrap();
+            (m.num_parameters(), mf.num_parameters())
+        } else {
+            let m = folo_vision::FoloModel::new(folo_nn::io::ModelConfig::new("n", 2).unwrap()).unwrap();
+            let mut mf = folo_vision::FoloModel::new(folo_nn::io::ModelConfig::new("n", 2).unwrap()).unwrap();
+            mf.fuse().unwrap();
+            (m.num_parameters(), mf.num_parameters())
+        };
+
+        let dual_cfg = TrainConfig {
+            batch: 2,
+            nbs: 2,
+            workers: 2,
+            save_every_steps: 1,
+            distill: Some(DistillConfig::new_vfm_dual(spec_c8.clone(), 1.0, 0.5)),
+            ..base_cfg.clone()
+        };
+        let init_ad = std::cell::RefCell::new(Vec::new());
+        let (dir_a, dir_b) = (dir.join(format!("{tag}-dual-a")), dir.join(format!("{tag}-dual-b")));
+        let (log_a, log_b2) = run_and_assert_resume_bit_exact_with(
+            dual_cfg,
+            &disk_data,
+            &dir_a,
+            &dir_b,
+            &format!("{tag} dual-scale VFM P4+P5"),
+            |t| {
+                let ad = t.distill_adapters().expect("vfm_p5 + vfm_p4 adapters attached");
+                assert!(ad.has_vfm_p5() && ad.has_vfm_p4() && !ad.has_cwd() && !ad.has_cross_kd());
+                let opt_names: Vec<&str> =
+                    t.param_groups().iter().flat_map(|g| g.params.iter().map(|(n, _)| n.as_str())).collect();
+                for (name, _) in ad.named_parameters() {
+                    assert!(opt_names.contains(&name.as_str()), "{tag}: missing {name} in optimizer");
+                }
+                if let Some(ema) = t.ema_detector() {
+                    assert!(!ema.named_tensors().iter().any(|nt| nt.name.starts_with("distill_adapter.")));
+                }
+                *init_ad.borrow_mut() = module_bits(ad);
+            },
+            |resumed| {
+                let ad = resumed.distill_adapters().expect("resumed keeps vfm_p5 + vfm_p4");
+                assert!(ad.has_vfm_p5() && ad.has_vfm_p4());
+                assert_ne!(module_bits(ad), *init_ad.borrow(), "{tag}: adapters must update");
+            },
+        );
+        let msgs_a = log_messages(&log_a);
+        assert!(msgs_a.iter().any(|l| l.contains("vfm_gain 1, vfm_p4_gain 0.5")), "{tag}: {msgs_a:?}");
+        assert!(
+            msgs_a.iter().any(|l| l.starts_with("epoch 1: distillation vfm ") && l.contains(" vfm_p4 ")),
+            "{tag}: {msgs_a:?}"
+        );
+        assert!(
+            log_messages(&log_b2)
+                .iter()
+                .any(|l| l.starts_with("epoch 2: distillation vfm ") && l.contains(" vfm_p4 "))
+        );
+
+        // Verify checkpoint namespaces, `step.folo` weights, and fused/unfused exports from `best.folo`.
+        let best = dir_a.join("weights/best.folo");
+        let step_w = dir_a.join("weights/step.folo");
+        let best_file = ModelFile::open(&best).unwrap();
+        let best_names: Vec<&str> = best_file.tensor_infos().iter().map(|i| i.name.as_str()).collect();
+        assert!(best_names.contains(&"distill_adapter.vfm_p5.weight"));
+        assert!(best_names.contains(&"distill_adapter.vfm_p4.weight"));
+        assert!(best_names.contains(&"distill_adapter.vfm_p4.bias"));
+        assert!(!best_names.iter().any(|n| n.starts_with("ema.distill_adapter.")));
+        assert!(
+            !ModelFile::open(&step_w)
+                .unwrap()
+                .tensor_infos()
+                .iter()
+                .any(|i| i.name.contains("distill_adapter")),
+            "{tag}: step.folo must have zero distill_adapter tensors"
+        );
+
+        let det = folo_vision::model::Detector::open(&best).unwrap();
+        assert_eq!(det.num_parameters(), base_params.0, "{tag}: Detector::open(best.folo) param count");
+        let probe = folo_core::Tensor::randn([1, 3, 64, 64], 0.0, 1.0, &mut folo_core::rng::Rng::seed(77));
+        det.set_training(false);
+        let ref_cls = det.forward(&probe).unwrap().head.cls_raw.to_vec::<f32>().unwrap();
+
+        let fused_out = dir.join(format!("{tag}-best-fused.folo"));
+        let unfused_out = dir.join(format!("{tag}-best-unfused.folo"));
+        FoloFile::open(&best).unwrap().export(&unfused_out, FloatDType::F32, false).unwrap();
+        match &det {
+            folo_vision::model::Detector::V1(m) => m.export(&fused_out, FloatDType::F32).unwrap(),
+            folo_vision::model::Detector::V2(m) => m.export(&fused_out, FloatDType::F32).unwrap(),
+        }
+        for (label, path, want_p) in
+            [("fused", &fused_out, base_params.1), ("unfused", &unfused_out, base_params.0)]
+        {
+            let ef = ModelFile::open(path).unwrap();
+            assert!(
+                !ef.tensor_infos().iter().any(|i| i.name.contains("distill_adapter")),
+                "{tag} {label}: exported best.folo must have zero distill_adapter tensors"
+            );
+            let loaded_det = folo_vision::model::Detector::open(path).unwrap();
+            assert_eq!(loaded_det.num_parameters(), want_p, "{tag} {label} param count");
+            loaded_det.set_training(false);
+            let got_cls = loaded_det.forward(&probe).unwrap().head.cls_raw.to_vec::<f32>().unwrap();
+            let diff = ref_cls.iter().zip(&got_cls).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(diff < 1e-4, "{tag} {label}: inference output diverged ({diff})");
+        }
+
+        // Standalone P4-only (`vfm_gain == 0.0, vfm_p4_gain == 0.75`, no teacher).
+        let p4_only_cfg = TrainConfig {
+            batch: 2,
+            nbs: 2,
+            workers: 0,
+            epochs: 1,
+            distill: Some(DistillConfig::new_vfm_dual(spec_c8.clone(), 0.0, 0.75)),
+            ..base_cfg.clone()
+        };
+        let plain_cfg = TrainConfig { batch: 2, nbs: 2, workers: 0, epochs: 1, ..base_cfg };
+        let mut t_plain = Trainer::new(plain_cfg, disk_data.clone(), TrainOptions::default()).unwrap();
+        t_plain.run().unwrap();
+        let (opts_p4, log_p4) = train_opts(None);
+        let mut t_p4 = Trainer::new(p4_only_cfg, disk_data.clone(), opts_p4).unwrap();
+        let ad = t_p4.distill_adapters().expect("p4-only adapter attached");
+        assert!(!ad.has_vfm_p5() && ad.has_vfm_p4(), "{tag}: expected only vfm_p4 adapter");
+        t_p4.run().unwrap();
+        assert_ne!(weights_hash(&t_plain), weights_hash(&t_p4), "{tag}: standalone P4 must update student");
+        let p4_msgs = log_messages(&log_p4);
+        assert!(
+            p4_msgs.iter().any(|l| l.starts_with("epoch 1: distillation vfm_p4 ") && !l.contains(" vfm ")),
+            "{tag}: {p4_msgs:?}"
+        );
+    }
+
+    // 2. Resume adapter lifecycle: add `vfm_p4` to P5-only, replace with new C_vfm=12, then drop `vfm_p4`.
+    let lc_dir = dir.join("vfm-p4-lifecycle");
+    let mut t1 = Trainer::new(
+        TrainConfig {
+            batch: 2,
+            nbs: 2,
+            workers: 0,
+            epochs: 4,
+            distill: Some(DistillConfig::new_vfm(spec_c8.clone(), 1.0)),
+            ..micro_v2(4)
+        },
+        disk_data.clone(),
+        TrainOptions { after_epoch: Some(Box::new(StopAfter(1))), ..train_opts(Some(&lc_dir)).0 },
+    )
+    .unwrap();
+    t1.run().unwrap();
+    let ckpt = lc_dir.join("weights/last.folo");
+    let p5_after_ep1 = module_bits(t1.distill_adapters().unwrap().vfm_p5.as_ref().unwrap());
+
+    // 2a. Add `vfm_p4` on resume: `vfm_p5` weights preserved bit-exact while `vfm_p4` attaches fresh.
+    let (mut opts_add, log_add) = train_opts(Some(&lc_dir));
+    opts_add.after_epoch = Some(Box::new(StopAfter(2)));
+    let mut t_add = Trainer::resume(
+        &ckpt,
+        disk_data.clone(),
+        opts_add,
+        ResumeOverrides {
+            distill: Some(DistillConfig::new_vfm_dual(spec_c8.clone(), 1.0, 0.5)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ad_add = t_add.distill_adapters().unwrap();
+    assert!(ad_add.has_vfm_p5() && ad_add.has_vfm_p4());
+    assert_eq!(
+        module_bits(ad_add.vfm_p5.as_ref().unwrap()),
+        p5_after_ep1,
+        "vfm_p5 preserved when adding vfm_p4"
+    );
+    t_add.run().unwrap();
+    assert!(
+        log_messages(&log_add)
+            .iter()
+            .any(|l| l.starts_with("epoch 2: distillation vfm ") && l.contains(" vfm_p4 "))
+    );
+
+    // 2b. Replace with C_vfm=12 bank on resume: adapters re-shaped cleanly to [12, C_s, 1, 1].
+    let (mut opts_rep, _) = train_opts(Some(&lc_dir));
+    opts_rep.after_epoch = Some(Box::new(StopAfter(3)));
+    let mut t_rep = Trainer::resume(
+        &ckpt,
+        disk_data.clone(),
+        opts_rep,
+        ResumeOverrides {
+            distill: Some(DistillConfig::new_vfm_dual(spec_c12, 1.0, 0.5)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ad_rep = t_rep.distill_adapters().unwrap();
+    assert_eq!(ad_rep.vfm_p5.as_ref().unwrap().weight.dims()[0], 12);
+    assert_eq!(ad_rep.vfm_p4.as_ref().unwrap().weight.dims()[0], 12);
+    t_rep.run().unwrap();
+    let p5_after_ep3 = module_bits(t_rep.distill_adapters().unwrap().vfm_p5.as_ref().unwrap());
+
+    // 2c. Drop `vfm_p4` on resume (`vfm_p4_gain = 0.0`): keeps `vfm_p5` bit-exact and drops `vfm_p4`.
+    let (opts_drop, log_drop) = train_opts(Some(&lc_dir));
+    let mut t_drop = Trainer::resume(
+        &ckpt,
+        disk_data,
+        opts_drop,
+        ResumeOverrides {
+            distill: Some(DistillConfig::new_vfm(dir.join("vfm_c12").to_string_lossy(), 1.0)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ad_drop = t_drop.distill_adapters().unwrap();
+    assert!(ad_drop.has_vfm_p5() && !ad_drop.has_vfm_p4());
+    assert_eq!(
+        module_bits(ad_drop.vfm_p5.as_ref().unwrap()),
+        p5_after_ep3,
+        "vfm_p5 preserved when dropping vfm_p4"
+    );
+    let sum = t_drop.run().unwrap();
+    assert_eq!(sum.epochs_completed, 4);
+    assert!(
+        log_messages(&log_drop)
+            .iter()
+            .any(|l| l.starts_with("epoch 4: distillation vfm ") && !l.contains("vfm_p4"))
+    );
+}

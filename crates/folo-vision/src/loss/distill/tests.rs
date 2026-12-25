@@ -498,7 +498,13 @@ fn distill_adapters_init_projection_groups_and_namespaces() {
 
     // Standalone VFM P5 adapter (`distill_adapter.vfm_p5.{weight,bias}`) + StandardGroups + projection.
     let vfm_only = DistillAdapters::from_seed_with_vfm(None, None, Some((8, 12)), 7).unwrap().unwrap();
-    assert!(!vfm_only.has_cwd() && !vfm_only.has_cross_kd() && vfm_only.has_vfm());
+    assert!(
+        !vfm_only.has_cwd()
+            && !vfm_only.has_cross_kd()
+            && vfm_only.has_vfm()
+            && vfm_only.has_vfm_p5()
+            && !vfm_only.has_vfm_p4()
+    );
     let vfm_names: Vec<String> = vfm_only.named_tensors().into_iter().map(|nt| nt.name).collect();
     assert_eq!(vfm_names, vec!["distill_adapter.vfm_p5.weight", "distill_adapter.vfm_p5.bias"]);
     let vfm_sg = StandardGroups::from_module(&vfm_only);
@@ -506,24 +512,78 @@ fn distill_adapters_init_projection_groups_and_namespaces() {
     let p5_in = pyr[2].detach().requires_grad_();
     let p5_proj = vfm_only.project_vfm_p5(&p5_in).unwrap();
     assert_eq!(p5_proj.dims(), &[2, 12, 2, 2]);
+    assert!(vfm_only.project_vfm_p4(&pyr[1]).is_err());
     let gv = p5_proj.square().unwrap().mean_all().unwrap().backward().unwrap();
     for p in vfm_only.parameters() {
         assert!(gv.get(&p).is_some(), "vfm_p5 adapter param must receive gradients");
     }
     assert!(gv.get(&p5_in).is_some(), "P5 input must receive gradients");
+
+    // Dual-scale VFM P5 + P4 adapters: preserves bit-identical `vfm_p5` init and attaches `distill_adapter.vfm_p4.*`.
+    let vfm_dual = DistillAdapters::from_seed_with_vfm_scales(None, None, Some((8, 12)), Some((6, 12)), 7)
+        .unwrap()
+        .unwrap();
+    assert!(vfm_dual.has_vfm() && vfm_dual.has_vfm_p5() && vfm_dual.has_vfm_p4());
+    let dual_names: Vec<String> = vfm_dual.named_tensors().into_iter().map(|nt| nt.name).collect();
+    assert_eq!(
+        dual_names,
+        vec![
+            "distill_adapter.vfm_p5.weight",
+            "distill_adapter.vfm_p5.bias",
+            "distill_adapter.vfm_p4.weight",
+            "distill_adapter.vfm_p4.bias",
+        ]
+    );
+    assert_eq!(
+        f32v(&vfm_dual.vfm_p5.as_ref().unwrap().weight),
+        f32v(&vfm_only.vfm_p5.as_ref().unwrap().weight),
+        "attaching vfm_p4 must not perturb vfm_p5 init"
+    );
+    let dual_sg = StandardGroups::from_module(&vfm_dual);
+    assert_eq!((dual_sg.decay.len(), dual_sg.bn.len(), dual_sg.bias.len()), (2, 0, 2));
+    let p4_in = pyr[1].detach().requires_grad_();
+    let p4_proj = vfm_dual.project_vfm_p4(&p4_in).unwrap();
+    assert_eq!(p4_proj.dims(), &[2, 12, 3, 3]);
+    let gp4 = p4_proj.square().unwrap().mean_all().unwrap().backward().unwrap();
+    assert!(gp4.get(&vfm_dual.vfm_p4.as_ref().unwrap().weight).is_some());
+    assert!(gp4.get(&p4_in).is_some());
+
+    // Standalone VFM P4-only adapter.
+    let vfm_p4_only =
+        DistillAdapters::from_seed_with_vfm_scales(None, None, None, Some((6, 12)), 7).unwrap().unwrap();
+    assert!(vfm_p4_only.has_vfm() && !vfm_p4_only.has_vfm_p5() && vfm_p4_only.has_vfm_p4());
+    assert!(vfm_p4_only.project_vfm_p5(&pyr[2]).is_err());
+    assert_eq!(vfm_p4_only.project_vfm_p4(&pyr[1]).unwrap().dims(), &[2, 12, 3, 3]);
 }
 
 #[test]
 fn vfm_config_validation_and_serde() {
-    // Standalone VFM without detector teacher is valid.
+    // Standalone VFM P5 without detector teacher is valid.
     let standalone = DistillConfig::new_vfm("/data/vfm_train,/data/vfm_unlabeled", 1.0);
-    assert!(!standalone.has_teacher() && standalone.has_vfm());
+    assert!(
+        !standalone.has_teacher()
+            && standalone.has_vfm()
+            && standalone.has_vfm_p5()
+            && !standalone.has_vfm_p4()
+    );
+    assert!(standalone.has_any_active_term());
     assert!(standalone.validate().is_ok());
 
-    // Default teacher config omits vfm_dir and vfm_gain from JSON.
+    // Standalone VFM P4 (`vfm_gain == 0.0, vfm_p4_gain > 0.0`) and dual-scale P4+P5 are both valid.
+    let p4_only = DistillConfig::new_vfm_dual("/data/vfm", 0.0, 0.5);
+    assert!(!p4_only.has_teacher() && p4_only.has_vfm() && !p4_only.has_vfm_p5() && p4_only.has_vfm_p4());
+    assert!(p4_only.has_any_active_term() && p4_only.validate().is_ok());
+    let dual = DistillConfig::new_vfm_dual("/data/vfm", 1.0, 0.5);
+    assert!(dual.has_vfm() && dual.has_vfm_p5() && dual.has_vfm_p4() && dual.validate().is_ok());
+    assert_eq!(serde_json::from_str::<DistillConfig>(&serde_json::to_string(&dual).unwrap()).unwrap(), dual);
+
+    // Default teacher config omits vfm_dir, vfm_gain, and vfm_p4_gain from JSON.
     let teacher_only = DistillConfig::new("folo-s");
     let json = serde_json::to_string(&teacher_only).unwrap();
-    assert!(!json.contains("vfm_dir") && !json.contains("vfm_gain"), "{json}");
+    assert!(
+        !json.contains("vfm_dir") && !json.contains("vfm_gain") && !json.contains("vfm_p4_gain"),
+        "{json}"
+    );
 
     // Round-trip standalone & combined configs.
     let rt: DistillConfig = serde_json::from_str(&serde_json::to_string(&standalone).unwrap()).unwrap();
@@ -531,22 +591,40 @@ fn vfm_config_validation_and_serde() {
     let combined = DistillConfig {
         vfm_dir: Some("/data/vfm".into()),
         vfm_gain: 0.75,
+        vfm_p4_gain: 0.5,
         cwd_gain: 0.5,
         ..DistillConfig::new("folo-s")
     };
-    assert!(combined.has_teacher() && combined.has_vfm());
+    assert!(combined.has_teacher() && combined.has_vfm() && combined.has_vfm_p4());
     assert!(combined.validate().is_ok());
 
     // Invalid combinations rejected.
     for bad in [
         DistillConfig { vfm_gain: 1.0, ..DistillConfig::new("folo-s") }, // vfm_gain > 0 without vfm_dir
+        DistillConfig { vfm_p4_gain: 0.5, ..DistillConfig::new("folo-s") }, // vfm_p4_gain > 0 without vfm_dir
+        DistillConfig { vfm_p4_gain: 0.5, ..DistillConfig::default() }, // vfm_p4_gain > 0 without vfm_dir or teacher
         DistillConfig { vfm_dir: Some("  ".into()), vfm_gain: 1.0, ..DistillConfig::default() },
+        DistillConfig { vfm_dir: Some("  ".into()), vfm_p4_gain: 0.5, ..DistillConfig::default() },
         DistillConfig { vfm_dir: Some("/data/vfm".into()), vfm_gain: 0.0, ..DistillConfig::default() },
         DistillConfig { vfm_dir: Some("/data/vfm".into()), vfm_gain: -0.1, ..DistillConfig::default() },
+        DistillConfig { vfm_dir: Some("/data/vfm".into()), vfm_p4_gain: -0.1, ..DistillConfig::default() },
         DistillConfig { vfm_dir: Some("/data/vfm".into()), vfm_gain: f32::NAN, ..DistillConfig::default() },
+        DistillConfig {
+            vfm_dir: Some("/data/vfm".into()),
+            vfm_p4_gain: f32::NAN,
+            ..DistillConfig::default()
+        },
+        DistillConfig {
+            vfm_dir: Some("/data/vfm".into()),
+            vfm_p4_gain: f32::INFINITY,
+            ..DistillConfig::default()
+        },
         DistillConfig { vfm_dir: Some("/data/vfm".into()), vfm_gain: 1.1e6, ..DistillConfig::default() },
+        DistillConfig { vfm_dir: Some("/data/vfm".into()), vfm_p4_gain: 1.1e6, ..DistillConfig::default() },
         DistillConfig { cwd_gain: 0.5, ..standalone.clone() }, // cwd without teacher
         DistillConfig { cross_kd_gain: 0.5, ..standalone },    // cross_kd without teacher
+        DistillConfig { cwd_gain: 0.5, ..p4_only.clone() },    // cwd without teacher (P4-only)
+        DistillConfig { cross_kd_gain: 0.5, ..p4_only },       // cross_kd without teacher (P4-only)
     ] {
         assert!(bad.validate().is_err(), "{bad:?}");
     }
@@ -574,9 +652,17 @@ fn vfm_cosine_loss_grad_check_properties_edge_cases_and_gpu_parity() {
             .unwrap();
     }
     let p5 = Tensor::randn([b, c_s, h, w], 0.0, 1.0, &mut rng);
-    let ad = DistillAdapters::from_seed_with_vfm(None, None, Some((c_s, c_v)), 72).unwrap().unwrap();
+    let ad = DistillAdapters::from_seed_with_vfm_scales(None, None, Some((c_s, c_v)), Some((c_s, c_v)), 72)
+        .unwrap()
+        .unwrap();
     grad_check_with(
         |v| vfm_p5_cosine_loss(&v[0], ad.vfm_p5.as_ref().unwrap(), &target, &part_mask, 0.75),
+        std::slice::from_ref(&p5),
+        &opts,
+    )
+    .unwrap();
+    grad_check_with(
+        |v| vfm_p4_cosine_loss(&v[0], ad.vfm_p4.as_ref().unwrap(), &target, &part_mask, 0.5),
         std::slice::from_ref(&p5),
         &opts,
     )

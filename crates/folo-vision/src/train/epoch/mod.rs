@@ -9,6 +9,9 @@ use folo_core::{DType, Tensor};
 use folo_nn::{BatchNorm2d, GradScaler, Module, RunningStats, ScaleUpdate};
 
 use self::step::StepInputs;
+use super::distill_step::{
+    KdReport, VfmStepInputs, VfmStepPreds, distill_line, load_vfm_batch_targets, project_vfm_scales,
+};
 use super::feed;
 use super::{BatchSource, MAX_AMP_SKIPS, MAX_NONFINITE_BATCHES, Trainer};
 use crate::error::{Error, Result};
@@ -20,41 +23,6 @@ impl Drop for RestoreGrad {
         for (p, prev) in &self.0 {
             p.set_requires_grad(*prev);
         }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(super) struct KdReport {
-    pub(super) detector: Option<(f32, f32)>,
-    pub(super) cwd: Option<f32>,
-    pub(super) vfm: Option<f32>,
-    pub(super) iou: Option<f32>,
-}
-
-impl KdReport {
-    pub(super) fn is_finite(self) -> bool {
-        self.detector.is_none_or(|(c, d)| c.is_finite() && d.is_finite())
-            && self.cwd.is_none_or(f32::is_finite)
-            && self.vfm.is_none_or(f32::is_finite)
-            && self.iou.is_none_or(f32::is_finite)
-    }
-
-    fn note(self) -> String {
-        let mut p = Vec::with_capacity(5);
-        if let Some((c, d)) = self.detector {
-            p.push(format!("cls {c}"));
-            p.push(format!("dfl {d}"));
-        }
-        if let Some(w) = self.cwd {
-            p.push(format!("cwd {w}"));
-        }
-        if let Some(v) = self.vfm {
-            p.push(format!("vfm {v}"));
-        }
-        if let Some(i) = self.iou {
-            p.push(format!("iou {i}"));
-        }
-        format!(" (distillation {})", p.join(", "))
     }
 }
 
@@ -155,24 +123,10 @@ impl Trainer {
                 }
             }
             let x = feed::load_batch_tensor(ctx.as_ref(), self.device, &mut batch, staged, in_dt)?;
-            let want_vfm = self.cfg.distill.as_ref().is_some_and(|d| d.has_vfm());
-            let vfm_batch = if want_vfm {
-                let _g = folo_core::no_grad();
-                let vt = batch
-                    .vfm_target
-                    .take()
-                    .ok_or_else(|| Error::Failed("missing vfm_target in batch".into()))?;
-                let vm =
-                    batch.vfm_mask.take().ok_or_else(|| Error::Failed("missing vfm_mask in batch".into()))?;
-                let [vb, vc, vh, vw] =
-                    batch.vfm_shape.ok_or_else(|| Error::Failed("missing vfm_shape in batch".into()))?;
-                Some((
-                    Tensor::from_vec(vt, [vb, vc, vh, vw])?.to_device(self.device)?,
-                    Tensor::from_vec(vm, [vb, 1, vh, vw])?.to_device(self.device)?,
-                ))
-            } else {
-                None
-            };
+            let want_vfm_p5 = self.cfg.distill.as_ref().is_some_and(|d| d.has_vfm_p5());
+            let want_vfm_p4 = self.cfg.distill.as_ref().is_some_and(|d| d.has_vfm_p4());
+            let want_vfm = want_vfm_p5 || want_vfm_p4;
+            let vfm_batch = load_vfm_batch_targets(&mut batch, self.cfg.distill.as_ref(), self.device)?;
             let lr = self.sched.lr_at(self.sched.step(), &self.opt.groups()[decay]);
             if snapshot_dirty {
                 snapshot.recapture()?;
@@ -183,7 +137,7 @@ impl Trainer {
                 self.teacher.is_some() && self.cfg.distill.as_ref().is_some_and(|d| d.cwd_gain > 0.0);
             let want_cross_kd =
                 self.teacher.is_some() && self.cfg.distill.as_ref().is_some_and(|d| d.cross_kd_gain > 0.0);
-            let (det_out, student_pyramid, vfm_pred, cross_out, aux_head_raw) = if let Some(aux_head) =
+            let (det_out, student_pyramid, vfm_preds, cross_out, aux_head_raw) = if let Some(aux_head) =
                 &self.aux_head
             {
                 let v2 = self.model.as_v2().expect("aux_head requires folo2-*");
@@ -205,14 +159,12 @@ impl Trainer {
                                 .project_pyramid(&taps.neck_pyramid)
                         })
                         .transpose()?;
-                    let vp = want_vfm
-                        .then(|| {
-                            self.distill_adapters
-                                .as_ref()
-                                .expect("vfm adapter")
-                                .project_vfm_p5(&taps.neck_pyramid[2])
-                        })
-                        .transpose()?;
+                    let vp = project_vfm_scales(
+                        self.distill_adapters.as_ref(),
+                        &taps.neck_pyramid,
+                        want_vfm_p5,
+                        want_vfm_p4,
+                    )?;
                     (taps.output, s_pyr, vp, cross_in, aux_raw)
                 };
                 let co = match (&self.teacher, cross_in) {
@@ -231,9 +183,8 @@ impl Trainer {
                     let s_pyr = want_cwd
                         .then(|| self.distill_adapters.as_ref().expect("cwd adapters").project_pyramid(&pyr))
                         .transpose()?;
-                    let vp = want_vfm
-                        .then(|| self.distill_adapters.as_ref().expect("vfm adapter").project_vfm_p5(&pyr[2]))
-                        .transpose()?;
+                    let vp =
+                        project_vfm_scales(self.distill_adapters.as_ref(), &pyr, want_vfm_p5, want_vfm_p4)?;
                     (v2_out, s_pyr, vp, cross_in)
                 };
                 let co = t.cross_forward(&cross_in)?;
@@ -242,9 +193,11 @@ impl Trainer {
                 let (out, s_pyr, vp) = {
                     let _amp = self.scaler.is_some().then(folo_core::autocast);
                     let (out, pyr) = self.model.forward_with_pyramid(&x)?;
-                    let ad = self.distill_adapters.as_ref().expect("distill adapters");
-                    let s_pyr = want_cwd.then(|| ad.project_pyramid(&pyr)).transpose()?;
-                    let vp = want_vfm.then(|| ad.project_vfm_p5(&pyr[2])).transpose()?;
+                    let s_pyr = want_cwd
+                        .then(|| self.distill_adapters.as_ref().expect("cwd adapters").project_pyramid(&pyr))
+                        .transpose()?;
+                    let vp =
+                        project_vfm_scales(self.distill_adapters.as_ref(), &pyr, want_vfm_p5, want_vfm_p4)?;
                     (out, s_pyr, vp)
                 };
                 (out, s_pyr, vp, None, None)
@@ -253,7 +206,7 @@ impl Trainer {
                     let _amp = self.scaler.is_some().then(folo_core::autocast);
                     self.model.forward(&x)?
                 };
-                (out, None, None, None, None)
+                (out, None, VfmStepPreds::none(), None, None)
             };
             drop(x);
             let (box_raw, cls_raw) =
@@ -263,7 +216,7 @@ impl Trainer {
                 .transpose()?;
             let can_pipe = ctx.is_some()
                 && teacher_batch.is_none()
-                && vfm_pred.is_none()
+                && !vfm_preds.has_any()
                 && !(loss_cfg.golsd_weight > 0.0 && !det_out.aux_box_raw.is_empty())
                 && box_raw.device() == self.device
                 && det_out.iou_raw.as_ref().is_none_or(|t| t.device() == self.device)
@@ -298,7 +251,7 @@ impl Trainer {
                     inp,
                     teacher_batch,
                     student_pyramid,
-                    vfm_pred.zip(vfm_batch),
+                    VfmStepInputs::zip(vfm_preds, vfm_batch),
                     cross_out,
                     need_kd_asg,
                 )?
@@ -555,49 +508,6 @@ impl Trainer {
         let a = &self.cfg.augment;
         usize::from(!(a.mosaic > 0.0 && a.mosaic_active(e, self.cfg.epochs)))
     }
-}
-
-pub(super) fn distill_line(e: u32, items: &[KdReport]) -> String {
-    let has_det = items.iter().any(|r| r.detector.is_some());
-    let has_cwd = items.iter().any(|r| r.cwd.is_some());
-    let has_vfm = items.iter().any(|r| r.vfm.is_some());
-    let has_iou = items.iter().any(|r| r.iou.is_some());
-    let mean = |s: &[KdReport]| {
-        let n = s.len().max(1) as f64;
-        let sum = s.iter().fold([0f64; 5], |a, r| {
-            let (c, d) = r.detector.unwrap_or((0.0, 0.0));
-            [
-                a[0] + c as f64,
-                a[1] + d as f64,
-                a[2] + r.cwd.unwrap_or(0.0) as f64,
-                a[3] + r.vfm.unwrap_or(0.0) as f64,
-                a[4] + r.iou.unwrap_or(0.0) as f64,
-            ]
-        });
-        let mut parts = Vec::with_capacity(4);
-        if has_det {
-            parts.push(format!("cls {:.5} dfl {:.5}", sum[0] / n, sum[1] / n));
-        }
-        if has_cwd {
-            parts.push(format!("cwd {:.5}", sum[2] / n));
-        }
-        if has_vfm {
-            parts.push(format!("vfm {:.5}", sum[3] / n));
-        }
-        if has_iou {
-            parts.push(format!("iou {:.5}", sum[4] / n));
-        }
-        parts.join(" ")
-    };
-    let q = items.len().div_ceil(4);
-    format!(
-        "epoch {}: distillation {} over {} batches (first quarter {}, last quarter {})",
-        e + 1,
-        mean(items),
-        items.len(),
-        mean(&items[..q]),
-        mean(&items[items.len() - q..])
-    )
 }
 
 #[derive(Default)]
