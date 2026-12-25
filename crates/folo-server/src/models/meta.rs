@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use axum::http::StatusCode;
-use folo_api::{Arch, Head, Model, ModelMetrics, ModelPrecision, ModelSource, TrainedWith};
+use folo_api::{Arch, Head, Model, ModelMetrics, ModelPrecision, ModelSource, ModelV2Config, TrainedWith};
 use folo_nn::io::safetensors::Container;
 use folo_nn::io::{Metadata, Namespace};
 use serde::Deserialize;
@@ -23,6 +23,8 @@ pub struct FileMeta {
     pub compact_box: bool,
     /// The deeper FOLO2 backbone and neck.
     pub plus: bool,
+    /// Full structural FOLO v2 recipe from `folo.config` (`None` for v1 models).
+    pub v2: Option<ModelV2Config>,
     pub imgsz: u32,
     pub classes: Vec<String>,
     pub params: u64,
@@ -148,12 +150,28 @@ fn read_meta_from_file(file: std::fs::File, path: &Path) -> Result<FileMeta> {
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0.0, |d| d.as_secs_f64());
     let prefix = if m.config.is_v2() { "folo2" } else { "folo" };
+    let v2 = m.config.is_v2().then(|| ModelV2Config {
+        spec: m.config.spec,
+        plus: m.config.plus.unwrap_or(false),
+        iou_head: m.config.iou_head.unwrap_or(false),
+        spd_stem: m.config.spd_stem.unwrap_or(true),
+        fullpad: m.config.fullpad.unwrap_or(true),
+        mal_bias_prior: m.config.mal_bias_prior.unwrap_or(false),
+        fdr_loops: m.config.fdr_loops.unwrap_or(0),
+        mhc_neck: m.config.mhc_neck.unwrap_or(false),
+        wide_p5: m.config.wide_p5.unwrap_or(false),
+        spatial_pe: m.config.spatial_pe.unwrap_or(false),
+        area_attn: m.config.area_attn.unwrap_or(false),
+        aifi_layers: m.config.aifi_layers.unwrap_or(0),
+        fdr_cls_ctx: m.config.fdr_cls_ctx.unwrap_or(false),
+    });
     Ok(FileMeta {
         arch: Arch::parse(&format!("folo-{}", m.config.scale)).unwrap_or_default(),
         arch_name: format!("{prefix}-{}", m.config.scale),
         spec: m.config.spec,
         compact_box: m.config.compact_box,
         plus: m.config.plus.unwrap_or(false),
+        v2,
         imgsz: m.imgsz,
         classes: m.classes.clone(),
         params,
@@ -232,6 +250,7 @@ pub fn model_of(
         trained_with: meta.trained_with,
         precision: meta.precision,
         fused: meta.fused,
+        v2: meta.v2,
     }
 }
 

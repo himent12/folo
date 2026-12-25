@@ -114,6 +114,10 @@ defaults! {
     pub(crate) fn default_one_f32() -> f32 = 1.0;
 }
 
+pub(crate) fn is_zero_u32(n: &u32) -> bool {
+    *n == 0
+}
+
 pub(crate) fn is_zero_u64(n: &u64) -> bool {
     *n == 0
 }

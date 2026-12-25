@@ -39,10 +39,16 @@ export type ArchScale = 'n' | 's' | 'm' | 'l' | 'x';
 export type Arch = 'folo-n' | 'folo-s' | 'folo-m' | 'folo-l' | 'folo-x' | 'folo2-n' | 'folo2-s' | 'folo2-m' | 'folo2-l' | 'folo2-x';
 export interface ModelMetrics { map50: number; map50_95: number; precision: number; recall: number; best_f1_conf?: number | null; }
 export interface TrainedWith { amp: boolean; imgsz: number; epochs: number; }
+export interface ModelV2Config {
+  spec: number; plus: boolean; iou_head: boolean; spd_stem: boolean; fullpad: boolean;
+  mal_bias_prior?: boolean; fdr_loops?: number; mhc_neck?: boolean; wide_p5?: boolean;
+  spatial_pe?: boolean; area_attn?: boolean; aifi_layers?: number; fdr_cls_ctx?: boolean;
+}
 export interface Model {
   id: string; name: string; arch: Arch; imgsz: number; classes: string[]; params: number; flops_g: number; bytes: number;
   created: Time; run_id: string | null; metrics: ModelMetrics | null; head?: 'o2m' | 'o2o';
   trained_with?: TrainedWith | null; precision?: 'f32' | 'f16'; fused?: boolean; path?: string; source?: 'run' | 'file' | 'published'; about?: string;
+  v2?: ModelV2Config;
 }
 export type ExportFormat = 'folo-f16' | 'onnx';
 export interface OnnxSwitches { decode?: boolean; dynamic?: boolean; dynamic_batch?: boolean; dynamic_hw?: boolean; half?: boolean; }

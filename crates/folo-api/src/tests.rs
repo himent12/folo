@@ -28,13 +28,37 @@ fn unknown_enums_additive_fields_and_events() {
     );
 
     let m: Model = serde_json::from_str(OLD_MODEL).unwrap();
-    assert_eq!((m.head, m.trained_with, m.precision, m.fused), (Head::O2m, None, None, None));
+    assert_eq!((m.head, m.trained_with, m.precision, m.fused, m.v2), (Head::O2m, None, None, None, None));
     let mv = serde_json::to_value(&m).unwrap();
     assert!(
         mv["head"] == "o2m"
             && mv["trained_with"].is_null()
             && mv.get("precision").is_none()
             && mv.get("fused").is_none()
+            && mv.get("v2").is_none()
+    );
+    let compact_v2 = ModelV2Config::compact_default();
+    let cv2 = serde_json::to_value(compact_v2).unwrap();
+    assert_eq!(
+        cv2,
+        json!({ "spec": 3, "plus": false, "iou_head": false, "spd_stem": true, "fullpad": true })
+    );
+    let frontier_v2 = ModelV2Config {
+        plus: true,
+        fdr_loops: 1,
+        mhc_neck: true,
+        wide_p5: true,
+        spatial_pe: true,
+        area_attn: true,
+        aifi_layers: 2,
+        fdr_cls_ctx: true,
+        ..compact_v2
+    };
+    let fv2 = serde_json::to_value(frontier_v2).unwrap();
+    assert_eq!(serde_json::from_value::<ModelV2Config>(fv2.clone()).unwrap(), frontier_v2);
+    assert_eq!(
+        (&fv2["fdr_loops"], &fv2["mhc_neck"], &fv2["aifi_layers"]),
+        (&json!(1), &json!(true), &json!(2))
     );
     for p in [r#""bf16""#, r#""F16""#, "null", "16"] {
         let j = OLD_MODEL.replace(r#""metrics":null"#, &format!(r#""metrics":null,"precision":{p}"#));
@@ -232,4 +256,8 @@ fn schema_leaves_unknown_out() {
     );
     let prof_s = serde_json::to_value(schemars::schema_for!(InferenceProfileReport)).unwrap().to_string();
     assert!(prof_s.contains("recommended") && prof_s.contains("meets_budget"), "{prof_s}");
+    let v2_s = serde_json::to_value(schemars::schema_for!(ModelV2Config)).unwrap().to_string();
+    for k in ["fdr_loops", "mhc_neck", "wide_p5", "spatial_pe", "area_attn", "aifi_layers", "fdr_cls_ctx"] {
+        assert!(v2_s.contains(k), "ModelV2Config schema missing `{k}`: {v2_s}");
+    }
 }

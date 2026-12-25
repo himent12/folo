@@ -14,11 +14,12 @@ use folo_api::{
     PrCurve, PredictResponse, ScoredBox, Split, ValMetrics, ValReport, ValRequest, ValTiming,
 };
 use folo_nn::io::{FloatDType, ModelConfig, ModelFile, write_weights};
-use folo_vision::FoloModel;
+use folo_vision::model::HeadMode;
 use folo_vision::preset::{
     DEFAULT_GPU_REPEATS, DEFAULT_GPU_WARMUP, DEFAULT_PROBE_SIZE, MultiViewMode, PresetOverrides,
     PresetTimingSamples, ProfileMeta, recommend_profile, resolve_all_presets, resolve_inference,
 };
+use folo_vision::{FoloModel, FoloV2Config, FoloV2Model};
 
 use crate::engine::engine_error;
 use crate::error::{Error, Result};
@@ -32,7 +33,7 @@ use crate::store::{
 };
 use crate::util::{Rng, fnv1a, noise};
 
-use super::curve::{arch_spec, r3, r4};
+use super::curve::{arch_spec_name, r3, r4};
 use super::datasets::DatasetEntry;
 use super::runs::SimRun;
 use super::{MockStore, model_bytes, quality_of, r2};
@@ -319,7 +320,8 @@ pub(super) fn val_with_spec(
         per_class,
     };
     let post_delta = mock_postproc_overhead_ms(&resolved);
-    let per_image_ms = r2(arch_spec(model.arch).3 * (imgsz as f64 / 640.0).powi(2) + 1.1 + post_delta);
+    let per_image_ms =
+        r2(arch_spec_name(&arch_name, model.arch).3 * (imgsz as f64 / 640.0).powi(2) + 1.1 + post_delta);
     let report = ValReport {
         model_id: model.id,
         dataset_id: meta.id.clone(),
@@ -455,7 +457,7 @@ fn mock_diagnostics(report: &ValReport, seed: u64, cfg: ValDiagConfig) -> ValDia
 
 // --- Generated mock weights (`GET /api/models/{id}/weights`) ---
 
-type WeightsKey = (Vec<String>, u32, Head, WeightsFormat);
+type WeightsKey = (bool, Vec<String>, u32, Head, WeightsFormat);
 
 pub(super) struct MockWeights {
     born: SystemTime,
@@ -467,12 +469,13 @@ impl MockWeights {
         MockWeights { born: SystemTime::now(), files: Mutex::default() }
     }
 
-    pub(super) fn get(&self, model: &Model, format: WeightsFormat) -> Result<Weights> {
+    pub(super) fn get(&self, model: &Model, arch_name: &str, format: WeightsFormat) -> Result<Weights> {
         let file = match format {
             WeightsFormat::Stored if model.precision == Some(ModelPrecision::F16) => WeightsFormat::F16,
             f => f,
         };
-        let (bytes, etag) = self.file(&model.classes, model.imgsz, model.head, file)?;
+        let is_v2 = arch_name.starts_with("folo2-");
+        let (bytes, etag) = self.file(is_v2, &model.classes, model.imgsz, model.head, file)?;
         Ok(Weights {
             len: bytes.len() as u64,
             body: WeightsBody::Bytes(bytes),
@@ -484,33 +487,43 @@ impl MockWeights {
 
     fn file(
         &self,
+        is_v2: bool,
         classes: &[String],
         imgsz: u32,
         head: Head,
         format: WeightsFormat,
     ) -> Result<(Bytes, String)> {
-        let key = (classes.to_vec(), imgsz, head, format);
+        let key = (is_v2, classes.to_vec(), imgsz, head, format);
         if let Some(f) = self.files.lock().unwrap().get(&key) {
             return Ok(f.clone());
         }
         let internal = |e: folo_nn::Error| Error::internal(format!("generating mock weights: {e}"));
         let load_base = || -> Result<ModelFile> {
-            let (f32_bytes, _) = self.file(classes, imgsz, head, WeightsFormat::Stored)?;
+            let (f32_bytes, _) = self.file(is_v2, classes, imgsz, head, WeightsFormat::Stored)?;
             ModelFile::from_bytes(f32_bytes.to_vec()).map_err(internal)
         };
         let bytes = match format {
             WeightsFormat::Stored => {
-                let mut config = ModelConfig::new("n", classes.len()).map_err(internal)?;
-                config.head = head.as_str().into();
-                let mut model = FoloModel::with_rng(
-                    config,
-                    &mut folo_core::rng::Rng::seed(fnv1a(classes.join("\n").as_bytes())),
-                )
-                .map_err(internal)?;
-                model.set_classes(classes.to_vec()).map_err(internal)?;
-                model.set_imgsz(imgsz);
+                let mut rng = folo_core::rng::Rng::seed(fnv1a(classes.join("\n").as_bytes()));
                 let mut out = Vec::new();
-                write_weights(&mut out, &model.metadata().map_err(internal)?, &model).map_err(internal)?;
+                if is_v2 {
+                    let head_mode = if head == Head::O2o { HeadMode::O2o } else { HeadMode::O2m };
+                    let config =
+                        FoloV2Config::new("n", classes.len()).map_err(internal)?.with_head(head_mode);
+                    let mut model = FoloV2Model::with_rng(config, &mut rng).map_err(internal)?;
+                    model.set_classes(classes.to_vec()).map_err(internal)?;
+                    model.set_imgsz(imgsz);
+                    write_weights(&mut out, &model.metadata().map_err(internal)?, &model)
+                        .map_err(internal)?;
+                } else {
+                    let mut config = ModelConfig::new("n", classes.len()).map_err(internal)?;
+                    config.head = head.as_str().into();
+                    let mut model = FoloModel::with_rng(config, &mut rng).map_err(internal)?;
+                    model.set_classes(classes.to_vec()).map_err(internal)?;
+                    model.set_imgsz(imgsz);
+                    write_weights(&mut out, &model.metadata().map_err(internal)?, &model)
+                        .map_err(internal)?;
+                }
                 out
             }
             WeightsFormat::F16 => {
@@ -676,7 +689,7 @@ impl MockStore {
         let mut r = Rng::new(seed ^ 0x7131);
         let mp = w as f64 * h as f64 / 1e6;
         let pre = r2(0.35 + 0.28 * mp + 0.1 * r.f32() as f64);
-        let inf = r2(arch_spec(model.arch).3
+        let inf = r2(arch_spec_name(&arch_name, model.arch).3
             * (resolved.imgsz as f64 / 640.0).powi(2)
             * (0.94 + 0.12 * r.f32() as f64));
         let post = r2(0.12
@@ -756,7 +769,7 @@ impl MockStore {
                 continue;
             }
             let r = &resolved[idx];
-            let base_inf = arch_spec(model.arch).3 * (r.imgsz as f64 / 640.0).powi(2);
+            let base_inf = arch_spec_name(&arch_name, model.arch).3 * (r.imgsz as f64 / 640.0).powi(2);
             let rect_scale = if r.rect { 0.85 } else { 1.0 };
             let post_base = 0.16 + mock_postproc_overhead_ms(r);
             let mut rng = Rng::new(seed ^ ((idx as u64 + 1) * 0x9e37));

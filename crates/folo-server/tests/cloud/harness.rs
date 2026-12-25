@@ -66,6 +66,7 @@ pub(super) struct Gates {
     pub(super) uploads: AtomicBool,
     pub(super) uploads_held: AtomicU32,
     pub(super) old: AtomicBool,
+    pub(super) no_folo2: AtomicBool,
     pub(super) down: AtomicBool,
     pub(super) cut_after_weights: AtomicBool,
     pub(super) cut: AtomicBool,
@@ -126,7 +127,19 @@ async fn proxy_gate(
                           "features": ["queue_control"] });
         return axum::Json(sys).into_response();
     }
-    next.run(req).await
+    let res = next.run(req).await;
+    if (path == "/api/system" || path == "/api/health") && g.no_folo2.load(Ordering::SeqCst) {
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        if let Ok(mut v) = serde_json::from_slice::<Value>(&bytes) {
+            if let Some(arr) = v.get_mut("features").and_then(Value::as_array_mut) {
+                arr.retain(|f| f != folo_server::store::FEATURE_FOLO2_ARCH);
+            }
+            return (status, axum::Json(v)).into_response();
+        }
+        return (status, bytes).into_response();
+    }
+    res
 }
 
 struct Instance {

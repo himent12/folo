@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(doc)]
 use crate::weights;
-use crate::{ClassMetrics, Head, Split};
+use crate::{ClassMetrics, Head, Split, is_zero_u32};
 
 api_enums! {
     /// [`Model::source`].
@@ -81,6 +81,33 @@ api_structs! {
             "What published weights are (the line `folo weights list` prints); absent for other models.",
         #[serde(default, skip_serializing_if = "Option::is_none")] pub path: Option<String> =>
             "The weights file on the server's machine (`/` separators): what `folo train --weights`, `val --model` and `export --model` take there. Left out by the mock server and older servers.",
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub v2: Option<ModelV2Config> =>
+            "Structural FOLO v2 recipe from the file's `folo.config` (docs/MODEL.md §11): spec, depth tier, stem/head flags, and active frontier modules (`fdr_loops`, `mhc_neck`, `wide_p5`, `spatial_pe`, `area_attn`, `aifi_layers`, `fdr_cls_ctx`). Present for `folo2-*` models; omitted for v1 models and older servers.",
+    }
+    /// [`Model::v2`]: structural FOLO v2 recipe extracted from `folo.config` (docs/MODEL.md §11).
+    [Copy, Eq]
+    ModelV2Config {
+        pub spec: u32 => "FOLO v2 architecture spec (`2` legacy or `3` compact).",
+        #[serde(default)] pub plus: bool => "High-capacity `v2-Plus` depth tier.",
+        #[serde(default)] pub iou_head: bool => "Separate localization-quality (`iou_out`) branch.",
+        #[serde(default)] pub spd_stem: bool => "Lossless `SPD(2x2) + Conv1x1` stem.",
+        #[serde(default)] pub fullpad: bool => "Relocated `FullPAD-Lite` FiLM gates on P3/P4 head inputs.",
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub mal_bias_prior: bool => "MAL focal bias prior on `cls.out.bias`.",
+        #[serde(default, skip_serializing_if = "is_zero_u32")]
+        pub fdr_loops: u32 => "Weight-shared Looped-FDR refinement iterations (`0` when disabled).",
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub mhc_neck: bool => "Birkhoff doubly-stochastic cross-scale neck context mixing.",
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub wide_p5: bool => "Spec-3 channel reallocation with wider P5 channels.",
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub spatial_pe: bool => "Depthwise 5x5 spatial positional encoding inside HyperContext.",
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub area_attn: bool => "P4 Area Self-Attention (A2) with DWConv7x7 positional encoding.",
+        #[serde(default, skip_serializing_if = "is_zero_u32")]
+        pub aifi_layers: u32 => "P5 AIFI 2-D sinusoidal-PE transformer encoder layers (`0` when disabled).",
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub fdr_cls_ctx: bool => "Inject classification branch feature context into Looped-FDR refinement.",
     }
     /// [`Model::trained_with`]: the few training settings a front end shows next to a model.
     [Copy, Eq]
@@ -184,6 +211,27 @@ impl OnnxSwitches {
             (false, true) => "-f16",
             (true, false) => "-decoded",
             (false, false) => "",
+        }
+    }
+}
+
+impl ModelV2Config {
+    /// Default compact `FOLO v2-Iso` structural recipe (`spec = 3`, `spd_stem = true`, `fullpad = true`).
+    pub const fn compact_default() -> Self {
+        Self {
+            spec: 3,
+            plus: false,
+            iou_head: false,
+            spd_stem: true,
+            fullpad: true,
+            mal_bias_prior: false,
+            fdr_loops: 0,
+            mhc_neck: false,
+            wide_p5: false,
+            spatial_pe: false,
+            area_attn: false,
+            aifi_layers: 0,
+            fdr_cls_ctx: false,
         }
     }
 }

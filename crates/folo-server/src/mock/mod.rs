@@ -131,6 +131,14 @@ impl MockTensorCores {
     }
 }
 
+struct PreparedRun {
+    config: TrainConfig,
+    options: RunOptions,
+    ds: Arc<DatasetEntry>,
+    offer: Option<CloudOffer>,
+    weights_v2: Option<folo_api::ModelV2Config>,
+}
+
 pub(super) fn mock_weights(id: &str) -> String {
     if folo_api::weights::find(id).is_some() { id.into() } else { format!("~/.folo/models/{id}.folo") }
 }
@@ -293,7 +301,7 @@ impl MockStore {
         mut config: TrainConfig,
         mut options: RunOptions,
         for_create: bool,
-    ) -> Result<(TrainConfig, RunOptions, Arc<DatasetEntry>, Option<CloudOffer>)> {
+    ) -> Result<PreparedRun> {
         st::check_auto_batch_options(&options.auto_batch)?;
         if let Some(parsed) = st::check_arch_override(options.arch.as_deref())? {
             config.arch = parsed;
@@ -311,10 +319,12 @@ impl MockStore {
             st::check_run_name(&config.name)?;
         }
         self.validate(&config)?;
+        let mut weights_v2 = None;
         if let Some(w) = &config.weights {
             let (m, w_arch) = self.model_with_arch(w)?;
             config.arch = m.arch;
             options.arch = w_arch.starts_with("folo2-").then_some(w_arch);
+            weights_v2 = m.v2;
         }
         let check_nonempty = || {
             let m = ds.meta();
@@ -334,11 +344,12 @@ impl MockStore {
         if for_create {
             check_nonempty()?;
         }
-        Ok((config, options, ds, offer))
+        Ok(PreparedRun { config, options, ds, offer, weights_v2 })
     }
 
     fn create_run_inner(&self, config: TrainConfig, options: RunOptions) -> Result<Run> {
-        let (mut config, options, ds, offer) = self.prepare_run(config, options, true)?;
+        let PreparedRun { mut config, options, ds, offer, weights_v2 } =
+            self.prepare_run(config, options, true)?;
         let meta = ds.meta();
         if config.name.trim().is_empty() {
             config.name = st::default_run_name_for_arch(
@@ -369,15 +380,18 @@ impl MockStore {
         });
         let local = cloud.is_none();
         let seed = fnv1a(id.as_bytes());
-        let run = Arc::new(SimRun::for_dataset(
-            id,
-            config,
-            meta,
-            (seed, quality),
-            device,
-            Some(model_id),
-            (true, Timeline::Live(Mutex::new(clock)), options, cloud),
-        ));
+        let run = Arc::new(
+            SimRun::for_dataset(
+                id,
+                config,
+                meta,
+                (seed, quality),
+                device,
+                Some(model_id),
+                (true, Timeline::Live(Mutex::new(clock)), options, cloud),
+            )
+            .with_v2(weights_v2),
+        );
         runs.push((Arc::clone(&run), Arc::clone(&ds)));
         drop(runs);
         if local {
@@ -491,7 +505,8 @@ impl Store for MockStore {
         self.export_model_impl(id, spec, axes)
     }
     fn model_weights(&self, id: &str, format: WeightsFormat) -> Result<Weights> {
-        self.weights.get(&self.get_model(id)?, format)
+        let (model, arch_name) = self.model_with_arch(id)?;
+        self.weights.get(&model, &arch_name, format)
     }
     fn list_runs(&self) -> Result<Vec<Run>> {
         let mut runs: Vec<Run> = self.all_runs().into_iter().map(|r| r.to_api()).collect();

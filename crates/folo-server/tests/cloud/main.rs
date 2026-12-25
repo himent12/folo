@@ -2,6 +2,7 @@
 
 #[path = "../common/mod.rs"]
 mod common;
+mod folo2;
 mod harness;
 mod lifecycle;
 mod recovery;

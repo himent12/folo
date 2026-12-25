@@ -309,6 +309,8 @@ CLI's exit code; a test keeps the sources in line with it). Messages that wrap a
   separators, what `folo train --weights`, `val --model` and `export --model` take there (left out by the mock).
   `arch_name` (additive): exact architecture string from the weights header (`"folo-n"`..`"folo-x"` or
   `"folo2-n"`..`"folo2-x"`), preserving the v2-Iso family alongside the legacy scale enum `arch`.
+  `v2` (additive, present only for `folo2-*` models; omitted for v1 models and older servers): structural FOLO v2 recipe
+  extracted from `folo.config` (`{ "spec", "plus", "iou_head", "spd_stem", "fullpad", "mal_bias_prior"?, "fdr_loops"?, "mhc_neck"?, "wide_p5"?, "spatial_pe"?, "area_attn"?, "aifi_layers"?, "fdr_cls_ctx"? }`; optional frontier fields are omitted when disabled / `0`).
 - `GET /api/models/{id}` → `Model` (plus `arch_name` in the JSON body and the matching `x-folo-arch` response header). The weights of a run in progress are not listed, but its `m_<run suffix>-last`
   (and `m_<run suffix>`, once it has a `best.folo`) answer here and on `/weights` as soon as the file exists: how a
   cloud control plane copies a worker run's checkpoint while it trains (docs/CLOUD.md).

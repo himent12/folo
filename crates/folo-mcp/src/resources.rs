@@ -4,7 +4,7 @@ use std::fmt;
 
 use folo_client::encode;
 use folo_server::Store;
-use folo_server::store::MetricsQuery;
+use folo_server::store::{MetricsQuery, RunOptions, parse_arch_override};
 use rmcp::model::{Resource, ResourceTemplate};
 use serde_json::{Value, json};
 
@@ -371,14 +371,24 @@ pub fn templates() -> Vec<ResourceTemplate> {
     .collect()
 }
 
-/// Builds a `TrainConfig` from `folo://estimate/{dataset_id}?...` query pairs.
+/// Builds a `(TrainConfig, RunOptions)` pair from `folo://estimate/{dataset_id}?...` query pairs,
+/// preserving `folo2-*` architecture overrides in [`RunOptions::arch`].
 pub fn estimate_config(
     dataset_id: &str,
     fields: &[(String, String)],
-) -> Result<folo_api::TrainConfig, Error> {
+) -> Result<(folo_api::TrainConfig, RunOptions), Error> {
     let mut o = serde_json::Map::new();
+    let mut arch_override = None;
     o.insert("dataset_id".into(), json!(dataset_id));
     for (k, v) in fields {
+        if k == "arch" {
+            let (api_arch, ov) = parse_arch_override(v).map_err(|e| {
+                crate::errors::invalid_arguments(format!("invalid estimate query: {}", e.body.message))
+            })?;
+            o.insert(k.clone(), json!(api_arch.as_str()));
+            arch_override = ov;
+            continue;
+        }
         let value = match k.as_str() {
             "epochs" | "batch" | "imgsz" => v.parse::<u32>().map(|n| json!(n)).ok(),
             "amp" => v.parse::<bool>().map(|b| json!(b)).ok(),
@@ -387,8 +397,9 @@ pub fn estimate_config(
         .ok_or_else(|| crate::errors::invalid_arguments(format!("{k}: `{v}` is not a valid value")))?;
         o.insert(k.clone(), value);
     }
-    serde_json::from_value(Value::Object(o))
-        .map_err(|e| crate::errors::invalid_arguments(format!("invalid estimate query: {e}")))
+    let cfg = serde_json::from_value(Value::Object(o))
+        .map_err(|e| crate::errors::invalid_arguments(format!("invalid estimate query: {e}")))?;
+    Ok((cfg, RunOptions { arch: arch_override, ..Default::default() }))
 }
 
 /// `{ run, last_step, last_epoch }` of `folo://runs/{id}` (caller adds `revision`).
@@ -474,11 +485,16 @@ mod tests {
             assert_eq!(FoloUri::parse(bad), None, "{bad}");
         }
 
-        let c =
+        let (c, opts) =
             estimate_config("ds_1", &[("epochs".into(), "5".into()), ("amp".into(), "true".into())]).unwrap();
-        assert_eq!((c.dataset_id.as_str(), c.epochs, c.amp, c.batch), ("ds_1", 5, true, 16));
+        assert_eq!((c.dataset_id.as_str(), c.epochs, c.amp, c.batch, opts.arch), ("ds_1", 5, true, 16, None));
+        let (c2, opts2) =
+            estimate_config("ds_1", &[("arch".into(), "folo2-s".into()), ("epochs".into(), "2".into())])
+                .unwrap();
+        assert_eq!((c2.arch, c2.epochs, opts2.arch.as_deref()), (folo_api::Arch::S, 2, Some("folo2-s")));
         assert!(estimate_config("ds_1", &[("epochs".into(), "many".into())]).is_err());
         assert!(estimate_config("ds_1", &[("arch".into(), "folo-q".into())]).is_err());
+        assert!(estimate_config("ds_1", &[("arch".into(), "folo2-q".into())]).is_err());
 
         let desc = templates()
             .into_iter()
