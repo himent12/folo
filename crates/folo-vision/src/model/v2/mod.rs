@@ -570,7 +570,7 @@ impl FoloV2Model {
         }
         let mut extra = Vec::new();
         for blk in self.backbone.aifi.items() {
-            extra.push(blk.cached_pe(dev, h / 32, w / 32)?);
+            extra.push(blk.cached_pe(dev, dt, h / 32, w / 32)?);
         }
         if let Some(mhc) = &self.neck.mhc_mix {
             extra.push(mhc.cached_mixing_matrix()?);
