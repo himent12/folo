@@ -363,7 +363,8 @@ sample per rank. All workers keep the full dataset for augmentations that draw o
   `features.bin` (`count * record_bytes` bytes; each record starts with a positive finite little-endian `f32` `scale`
   followed by `i8` HWC quantized values where `val_f32 = (q as f32) * scale`). `VfmStore::open_spec` accepts one or more
   comma-separated bank directories (validating identical `(grid_h, grid_w, channels)` across all banks, e.g. combining
-  `train2017` and `unlabeled2017`), matches dataset paths by both exact entry name and basename (`Path::file_name`), and
+  `train2017` and `unlabeled2017`), matches dataset paths by exact normalized entry name, multi-segment relative
+  suffixes, and unambiguous basename (`Path::file_name`, masking colliding basenames), and
   reads records concurrently across worker threads with positional file I/O (`pread` / `seek_read`, zero mmap crate).
   For every training sample, `TrainTransform` tracks the exact geometric path — letterbox padding, 4-donor mosaic4 +
   `mosaic_affine` (mapping each output P5 cell center `((gx + 0.5)·32, (gy + 0.5)·32)` through the inverted `2×3`

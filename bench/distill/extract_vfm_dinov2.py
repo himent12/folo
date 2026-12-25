@@ -342,16 +342,26 @@ class _ImageDataset:
 
     def __getitem__(self, idx: int) -> tuple[str, Any]:
         import torch
-        from PIL import Image, ImageOps
 
         rel, path = self.entries[idx]
-        with Image.open(path) as im:
-            im = ImageOps.exif_transpose(im).convert("RGB")
-            # Direct full-frame resize (no center crop, no letterbox) to match folo-data `(u, v)` alignment.
-            im = im.resize((self.input_size, self.input_size), Image.BICUBIC)
-            arr = np.asarray(im, dtype=np.uint8)
-        tensor = torch.from_numpy(np.ascontiguousarray(arr)).permute(2, 0, 1)
+        arr = _load_resized_rgb(path, self.input_size)
+        tensor = torch.from_numpy(arr).permute(2, 0, 1)
         return rel, tensor
+
+
+def _load_resized_rgb(path: Path, input_size: int) -> np.ndarray:
+    """Decode and direct-resize an image matching `folo-data::decode_with_path` EXIF semantics."""
+    from PIL import Image, ImageOps
+
+    with Image.open(path) as im:
+        # Match `folo-data::decode_with_path`, which applies EXIF orientation to JPEGs only.
+        if im.format == "JPEG":
+            im = ImageOps.exif_transpose(im)
+        im = im.convert("RGB")
+        # Direct full-frame resize (no center crop, no letterbox) to match folo-data `(u, v)` alignment.
+        im = im.resize((input_size, input_size), Image.BICUBIC)
+        arr = np.array(im, dtype=np.uint8, copy=True)
+    return np.ascontiguousarray(arr)
 
 
 def validate_extract_args(args: argparse.Namespace) -> None:

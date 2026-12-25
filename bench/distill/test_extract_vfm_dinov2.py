@@ -168,6 +168,35 @@ class ExtractVfmDinov2Tests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     vfm.validate_extract_args(vfm.parse_args(base + bad_flags))
 
+    def test_exif_orientation_applied_to_jpeg_only(self) -> None:
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow not installed")
+
+        # 4x2 asymmetric image: top-left pixel red (255, 0, 0), rest blue (0, 0, 255).
+        # EXIF orientation 3 = 180 deg rotation -> moves red corner to bottom-right.
+        pixels = np.zeros((2, 4, 3), dtype=np.uint8)
+        pixels[:, :, 2] = 255
+        pixels[0, 0] = [255, 0, 0]
+        src = Image.fromarray(pixels, mode="RGB")
+        exif = src.getexif()
+        exif[274] = 3  # Orientation = Rotate 180
+
+        with _make_temp_dir() as tmp:
+            jpg_path = Path(tmp) / "rot180.jpg"
+            png_path = Path(tmp) / "rot180.png"
+            src.save(jpg_path, format="JPEG", quality=100, subsampling=0, exif=exif.tobytes())
+            src.save(png_path, format="PNG", exif=exif.tobytes())
+
+            # JPEG must be rotated 180 deg (red moves from top-left to bottom-right).
+            jpg_arr = vfm._load_resized_rgb(jpg_path, input_size=4)
+            self.assertGreater(int(jpg_arr[-1, -1, 0]), int(jpg_arr[0, 0, 0]))
+
+            # PNG must NOT be EXIF-transposed (matches folo-data::decode_with_path: red stays top-left).
+            png_arr = vfm._load_resized_rgb(png_path, input_size=4)
+            self.assertGreater(int(png_arr[0, 0, 0]), int(png_arr[-1, -1, 0]))
+
 
 if __name__ == "__main__":
     unittest.main()
