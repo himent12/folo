@@ -66,6 +66,8 @@ pub fn batch_detections_json(
     struct BatchExport<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         inference: Option<super::inference::Enhancement>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        effective: Option<&'a crate::api::EffectiveInference>,
         mode: &'static str,
         model: &'a str,
         model_id: &'a str,
@@ -98,9 +100,11 @@ pub fn batch_detections_json(
         })
         .collect();
     let truncated = entries.iter().filter(|e| e.truncated).count();
+    let effective = entries.first().and_then(|e| e.pred.effective.as_deref());
     Ok(serde_json::to_string_pretty(&BatchExport {
         truncated_images: (truncated > 0).then_some(truncated),
         inference,
+        effective,
         mode: "batch",
         model,
         model_id,
@@ -218,7 +222,7 @@ impl FoloApp {
             .filter_map(|item| match &item.status {
                 BatchItemStatus::Done(res) if self.play_res_is_fresh(res, e2e) => Some((
                     batch_tile_label(item.name.as_ref()).to_string(),
-                    res,
+                    res.as_ref(),
                     self.play_filter_a(&res.pred.boxes, eff_class),
                 )),
                 _ => None,
@@ -271,7 +275,12 @@ impl FoloApp {
                     model_id,
                     self.play_conf,
                     Some(&self.play_thresholds.per_class),
-                    (!e2e).then_some(self.play_iou),
+                    (!e2e).then(|| {
+                        entries
+                            .first()
+                            .and_then(|e| e.pred.effective.as_ref())
+                            .map_or(self.play_iou, |e| e.iou)
+                    }),
                     self.play_batch.effective_class(self.play_class),
                     self.play_batch.items.len(),
                     entries,

@@ -7,11 +7,15 @@ use std::time::Instant;
 
 use folo_core::{DType, Device};
 use folo_nn::io::ModelFile;
+use folo_vision::preset::{
+    CheckpointProfile, MultiViewMode, PresetOverrides, ProfileConfig, profile_predictor_while,
+    resolve_inference,
+};
 use folo_vision::{Detector, PredictConfig, Predictor};
 
 use crate::api::{
-    ApiError, ApiResult, Backend, ImageData, ImageSize, PredictInput, PredictRequest, PredictResponse,
-    Weights,
+    ApiError, ApiResult, Backend, ImageData, ImageSize, InferenceProfileReport, InferenceProfileRequest,
+    InferenceTask, PredictInput, PredictRequest, PredictResponse, Weights,
 };
 
 pub mod arch {
@@ -261,12 +265,12 @@ impl Ticket {
         Ticket { line: line.clone(), n: line.fetch_add(1, Ordering::SeqCst) + 1 }
     }
 
+    fn superseded() -> ApiError {
+        ApiError::new("superseded", "A newer request replaced this one")
+    }
+
     fn check(&self) -> ApiResult<()> {
-        if self.line.load(Ordering::SeqCst) == self.n {
-            Ok(())
-        } else {
-            Err(ApiError::new("superseded", "A newer prediction replaced this one"))
-        }
+        if self.line.load(Ordering::SeqCst) == self.n { Ok(()) } else { Err(Self::superseded()) }
     }
 }
 
@@ -403,6 +407,61 @@ pub fn predict(
     run(&pred, bytes, req, &name, ticket)
 }
 
+/// Profile `fast`, `balanced`, and `accurate` presets locally on GPU or CPU (`device` reported as `"local:<name>"`).
+pub fn profile(
+    api: &dyn Backend,
+    model_id: &str,
+    probe: Option<&PredictInput>,
+    req: &InferenceProfileRequest,
+    target: Target,
+    generation: Generation,
+    ticket: &Ticket,
+) -> ApiResult<InferenceProfileReport> {
+    ticket.check()?;
+    let (_, name) = device(target)?;
+    let probe_img =
+        match probe {
+            Some(PredictInput::File { bytes, .. }) => Some(folo_data::decode(bytes).map_err(|e| {
+                ApiError::new("image_decode_failed", format!("Could not read the image: {e}"))
+            })?),
+            Some(PredictInput::Dataset { dataset_id, image_id }) => {
+                match api.image(dataset_id, image_id, None)? {
+                    ImageData::Encoded(bytes) => Some(folo_data::decode(&bytes).map_err(|e| {
+                        ApiError::new("image_decode_failed", format!("Could not read the image: {e}"))
+                    })?),
+                    ImageData::Rgba { .. } => None,
+                }
+            }
+            None => None,
+        };
+    let pred = predictor_with(&api.describe(), model_id, target, generation, |etag| {
+        ticket.check()?;
+        api.model_weights(model_id, etag)
+    })?;
+    let mut p = lock(&pred);
+    ticket.check()?;
+    let cfg = ProfileConfig {
+        budget_ms: req.budget_ms,
+        override_preset: req.override_preset,
+        task: req.task.unwrap_or(InferenceTask::Predict),
+        overrides: PresetOverrides {
+            imgsz: req.imgsz,
+            rect: req.rect,
+            conf: req.conf,
+            max_det: req.max_det.map(|m| m as usize),
+            ..PresetOverrides::default()
+        },
+        warmup: req.warmup.map(|w| w as usize),
+        repeats: req.repeats.map(|r| r as usize),
+        model_id: Some(model_id.to_string()),
+        device_label: Some(format!("local:{name}")),
+    };
+    let imgs = probe_img.map(|im| [im]);
+    profile_predictor_while(&mut p, imgs.as_ref().map(|a| &a[..]), &cfg, || ticket.check().is_ok())
+        .map_err(engine_error)?
+        .ok_or_else(Ticket::superseded)
+}
+
 fn run(
     predictor: &Mutex<Predictor>,
     bytes: &[u8],
@@ -416,22 +475,54 @@ fn run(
     let img = folo_data::decode(bytes)
         .map_err(|e| ApiError::new("image_decode_failed", format!("Could not read the image: {e}")))?;
     let decode_ms = t.elapsed().as_secs_f64() * 1000.;
-    let cfg = PredictConfig {
-        conf: req.conf,
-        iou: req.iou,
-        max_det: req.max_det.max(1) as usize,
-        ..p.config().clone()
+    let multi_view = if req.options.tile.is_some() {
+        MultiViewMode::Tile
+    } else if req.options.tta.is_some() {
+        MultiViewMode::Tta
+    } else {
+        MultiViewMode::SinglePass
     };
-    p.set_config(cfg).map_err(engine_error)?;
+    let profile = CheckpointProfile::from_detector(p.detector());
+    let overrides = PresetOverrides {
+        conf: Some(req.conf),
+        iou: (req.iou_override || req.preset.is_none()).then_some(req.iou),
+        max_det: Some(req.max_det.max(1) as usize),
+        multi_view,
+        ..PresetOverrides::default()
+    };
+    let resolved =
+        resolve_inference(&profile, req.preset, InferenceTask::Predict, &overrides).map_err(engine_error)?;
+    let mut options = req.options.clone();
+    if let Some(tile) = &mut options.tile {
+        tile.max_det = tile.max_det.min(resolved.max_det);
+    }
+    if let Some(tta) = &mut options.tta {
+        tta.max_det = Some(tta.max_det.map_or(resolved.max_det, |n| n.min(resolved.max_det)));
+    }
+    let final_max_det = if let Some(tile) = &options.tile {
+        tile.max_det
+    } else if let Some(tta) = &options.tta {
+        tta.max_det.unwrap_or(resolved.max_det)
+    } else {
+        resolved.max_det
+    };
+    p.apply_resolved(&resolved).map_err(engine_error)?;
     p.set_per_class_conf(req.per_class_conf.as_ref().filter(|m| !m.is_empty()).cloned())
         .map_err(engine_error)?;
     p.set_conf_inclusive(req.conf_inclusive);
-    let out = p.predict_with_options(&img, &req.options).map_err(engine_error)?;
+    let mut out = if multi_view == MultiViewMode::SinglePass {
+        p.predict(&img).map_err(engine_error)?
+    } else {
+        p.predict_with_options(&img, &options).map_err(engine_error)?
+    };
+    out.detections.truncate(final_max_det);
     let timing = folo_vision::Timing::new(
         out.timing.preprocess_ms + decode_ms,
         out.timing.inference_ms,
         out.timing.postprocess_ms,
     );
+    let mut effective = resolved.to_api();
+    effective.max_det = final_max_det as u32;
     Ok(PredictResponse {
         model_id: req.model_id.clone(),
         image: ImageSize { width: out.width, height: out.height },
@@ -439,7 +530,7 @@ fn run(
         timing: timing.to_api(),
         device: format!("local:{name}"),
         cold: false,
-        effective: None,
+        effective: Some(Box::new(effective)),
     })
 }
 
@@ -475,8 +566,10 @@ mod tests {
         PredictRequest {
             model_id: model_id.into(),
             input: PredictInput::File { name: "x.png".into(), bytes: Arc::new(bytes) },
+            preset: Some(crate::api::InferencePreset::Balanced),
             conf: 0.05,
             iou: 0.7,
+            iou_override: false,
             max_det: 300,
             per_class_conf: None,
             conf_inclusive: false,
@@ -500,6 +593,48 @@ mod tests {
         let img = png(64, 48);
         let r = run(&p, &img, &test_req("m_v2", img.clone()), "CPU", &Ticket::take(&Arc::default())).unwrap();
         assert_eq!((r.image.width, r.image.height, r.device.as_str()), (64, 48, "local:CPU"));
+        let eff = r.effective.as_ref().expect("effective settings");
+        assert_eq!(
+            (eff.preset, eff.nms_sigma, eff.multi_label),
+            (Some(crate::api::InferencePreset::Balanced), None, false)
+        );
+
+        // Supersede during warmup, then during the interleaved timed rounds.
+        for warmup in [2, 0] {
+            let line = Arc::default();
+            let ticket = Ticket::take(&line);
+            let mut passes = 0;
+            let cfg = ProfileConfig { warmup: Some(warmup), repeats: Some(3), ..Default::default() };
+            let mut predictor = lock(&p);
+            let original = predictor.config().clone();
+            let report = profile_predictor_while(&mut predictor, None, &cfg, || {
+                passes += 1;
+                if passes == 2 {
+                    Ticket::take(&line);
+                }
+                ticket.check().is_ok()
+            })
+            .unwrap();
+            assert_eq!(passes, 2);
+            assert!(report.is_none());
+            assert_eq!(predictor.config(), &original);
+        }
+
+        // Tile and TTA cap effective.max_det consistently with resolved.max_det.
+        let mut tile_req = test_req("m_v2", img.clone());
+        tile_req.max_det = 120;
+        let mut tile = folo_vision::TileConfig::new(64);
+        tile.max_det = 40;
+        tile_req.options = folo_vision::PredictOptions::with_tile(tile);
+        let tile_res = run(&p, &img, &tile_req, "CPU", &Ticket::take(&Arc::default())).unwrap();
+        assert_eq!(tile_res.effective.as_ref().unwrap().max_det, 40);
+
+        let mut tta_req = test_req("m_v2", img.clone());
+        tta_req.max_det = 50;
+        let tta = folo_vision::TtaConfig { max_det: Some(200), ..Default::default() };
+        tta_req.options = folo_vision::PredictOptions::with_tta(tta);
+        let tta_res = run(&p, &img, &tta_req, "CPU", &Ticket::take(&Arc::default())).unwrap();
+        assert_eq!(tta_res.effective.as_ref().unwrap().max_det, 50);
     }
 
     #[test]
@@ -672,8 +807,10 @@ mod tests {
         let req = PredictRequest {
             model_id: model.id,
             input: PredictInput::Dataset { dataset_id: ds.id, image_id: image.id },
+            preset: Some(crate::api::InferencePreset::Balanced),
             conf: 0.05,
             iou: 0.7,
+            iou_override: false,
             max_det: 300,
             per_class_conf: None,
             conf_inclusive: false,

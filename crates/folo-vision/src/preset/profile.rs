@@ -582,6 +582,18 @@ pub fn profile_predictor(
     probe_images: Option<&[Image]>,
     cfg: &ProfileConfig,
 ) -> Result<InferenceProfileReport> {
+    Ok(profile_predictor_while(predictor, probe_images, cfg, || true)?
+        .expect("an unconditional profile always runs to completion"))
+}
+
+/// Like [`profile_predictor`], checking `keep_running` before each warmup and timed pass.
+/// Cancellation returns `Ok(None)` after restoring the predictor, discarding partial measurements.
+pub fn profile_predictor_while(
+    predictor: &mut Predictor,
+    probe_images: Option<&[Image]>,
+    cfg: &ProfileConfig,
+    mut keep_running: impl FnMut() -> bool,
+) -> Result<Option<InferenceProfileReport>> {
     cfg.validate()?;
     if let Some(imgs) = probe_images {
         if imgs.is_empty() {
@@ -649,6 +661,9 @@ pub fn profile_predictor(
         for &idx in &distinct {
             predictor.apply_resolved(&resolved[idx])?;
             for w in 0..warmup {
+                if !keep_running() {
+                    return Ok(None);
+                }
                 let img = &images[w % images.len()];
                 let _ = predictor.predict(img)?;
             }
@@ -664,6 +679,9 @@ pub fn profile_predictor(
         for round in 0..repeats {
             let img = &images[round % images.len()];
             for offset in 0..n_distinct {
+                if !keep_running() {
+                    return Ok(None);
+                }
                 let idx = distinct[(round + offset) % n_distinct];
                 predictor.apply_resolved(&resolved[idx])?;
                 let t0 = Instant::now();
@@ -705,7 +723,7 @@ pub fn profile_predictor(
         warmup,
         repeats,
     };
-    recommend_profile(meta, &resolved, &samples, cfg.budget_ms, cfg.override_preset)
+    recommend_profile(meta, &resolved, &samples, cfg.budget_ms, cfg.override_preset).map(Some)
 }
 
 /// Convenience wrapper that builds a [`Predictor`] from `detector` at `precision` and runs [`profile_predictor`].

@@ -431,6 +431,24 @@ describe('Playground: Local Video Frame Scrubber, Live Webcam & ByteTrack', () =
     expect([(sCmp.target.querySelector('#pg-panel .placeholder')?.textContent ?? '').includes('Detect frame'), errFacts.includes('Video unavailable'), errFacts.includes('Waiting for a model')]).toEqual([false, true, false]);
   });
 
+  it('tracks both engine-kept boxes and re-evaluates a paused frame on preset and mode changes', async () => {
+    const wasm = makeFakeWasm({ withTracker: true, trackerMode: 'passthrough' });
+    const { ctrl, pred } = mountTracker(wasm.makeEngine(), { frameKey: signal<string | null>('still'), iou: signal(0.7) });
+    ctrl.setEnabled(true);
+    const boxes = [makeBox(0, 'circle', 0.9, 0, 0, 100, 100), makeBox(0, 'circle', 0.8, 15, 0, 115, 100)];
+    const balanced = makePred(boxes, { effective: {
+      preset: 'balanced', task: 'predict', imgsz: 640, rect: true, conf: 0.01, iou: 0.78, max_det: 1000,
+      multi_label: false, head: 'o2m', fusion: 'sebf', fusion_iou: 0.75, score: 'dfl-rank', nms_kind: 'standard',
+      iou_alpha: 0.5, refine_edges: false, checkpoint_profile: 'coco_o2m',
+    } });
+    pred.set(balanced); flushSync();
+    await vi.waitFor(() => expect(wasm.spy.updates[0]).toHaveLength(2));
+    const accurate = { ...balanced, effective: { ...balanced.effective!, preset: 'accurate' as const } };
+    pred.set(accurate); flushSync();
+    pred.set({ ...accurate, inference: { mode: 'tta', hflip: true, scales: [1] } }); flushSync();
+    expect(wasm.spy.updates).toHaveLength(3);
+  });
+
   it('bridges FoloTracker lifecycle/trails/badges, guards duplicate frames, keeps toggle focus, and exports bounded CSV/JSON trajectories', async () => {
     const withT = makeFakeWasm({ withTracker: true }), e1 = withT.makeEngine(), opts = trackerOptionsForConf(0.25);
     expect(opts.classes).toBeUndefined();

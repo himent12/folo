@@ -109,7 +109,7 @@ fn playground_batch_filmstrip_folder_pick_cancellation_staleness_and_exports() {
         assert_eq!(st_of(t, 1), "pending");
 
         let gen0 = start_run(t);
-        t.play_batch.items[0].status = BatchItemStatus::Done(bogus.clone());
+        t.play_batch.items[0].status = BatchItemStatus::Done(Box::new(bogus.clone()));
         t.pick_play_model(model_b, cx);
         assert!(!t.play_batch.running && t.play_batch.run_gen > gen0 && st_of(t, 0) == "pending");
         t.play_batch_step_answered(gen0, 0, &model_a, Ok(bogus), cx);
@@ -176,7 +176,7 @@ fn playground_batch_corrupt_basename_iou_hash_and_playtest_r13_compare_guards() 
         let meta = PlayPredMeta {
             image_gen: t.play_image_gen,
             model_id: model_id.clone(),
-            iou_bits: t.play_iou.to_bits(),
+            iou: t.play_iou_setting(),
             target: t.play_target,
             floor: PLAY_CONF_FLOOR,
             candidate_cutoff: None,
@@ -202,7 +202,7 @@ fn playground_batch_corrupt_basename_iou_hash_and_playtest_r13_compare_guards() 
 
         t.play_batch.running = true;
         t.play_batch.items[0].status =
-            BatchItemStatus::Done(fake_batch_result(&model_id, t.play_iou, PLAY_CONF_FLOOR, 2));
+            BatchItemStatus::Done(Box::new(fake_batch_result(&model_id, t.play_iou, PLAY_CONF_FLOOR, 2)));
         t.set_play_target(Some(crate::local::Target::Cpu), cx);
         assert!(!t.play_batch.running && st_of(t, 0) == "pending");
         t.set_play_target(None, cx);
@@ -285,7 +285,7 @@ fn playground_batch_corrupt_basename_iou_hash_and_playtest_r13_compare_guards() 
         let e2e = t.play_shown_model().is_some_and(|m| t.model_e2e(m));
         let s = t.play_batch.summary(
             Some(&mid),
-            t.play_iou,
+            t.play_iou_setting(),
             t.play_target,
             t.play_conf,
             &t.play_thresholds.per_class,
@@ -568,7 +568,18 @@ fn playground_batch_qa_filters_byclass_sync_and_per_class_thresholds() {
         (BatchQaFilter::ByClass(1), vec![0]),
     ] {
         batch.qa_filter = filter;
-        assert_eq!(batch.filtered_indices(Some("m_44c0"), 0.70, None, 0.40, &per_class, None, true), want);
+        assert_eq!(
+            batch.filtered_indices(
+                Some("m_44c0"),
+                crate::screens::playground::PlayIou::new(0.70, false),
+                None,
+                0.40,
+                &per_class,
+                None,
+                true
+            ),
+            want
+        );
     }
 
     h.act(|t, cx| {

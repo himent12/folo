@@ -1,19 +1,20 @@
 // Browser WASM inference via folo-wasm (WebGPU or wasm CPU).
 import { ApiError } from '$lib/api/client';
-import type { Prediction, SystemInfo } from '$lib/api/types';
+import type { InferenceProfileReport, Prediction, SystemInfo } from '$lib/api/types';
 import { signal } from 'fw';
 import {
   inferenceMetaOf, normalizeBrowserPrecision, toWasmDetectOptions, toWasmTileOptions, toWasmTtaOptions,
-  type BaseDetectOptions, type BrowserPrecision, type InferenceConfig, type WasmDetectOptions, type WasmPrecision, type WasmTileDetectOptions, type WasmTtaDetectOptions,
+  type BaseDetectOptions, type BrowserPrecision, type InferenceConfig, type WasmDetectOptions, type WasmPrecision,
+  type WasmProfileOptions, type WasmTileDetectOptions, type WasmTtaDetectOptions,
 } from './options';
 
 export * from './options';
 export type Backend = 'webgpu' | 'cpu';
 export type Phase = 'idle' | 'runtime' | 'weights' | 'compile' | 'ready';
-export interface BrowserCapabilities { tiled: boolean | null; tta: boolean | null; tracker: boolean | null }
+export interface BrowserCapabilities { tiled: boolean | null; tta: boolean | null; tracker: boolean | null; profile: boolean | null }
 export interface DetectorInfo {
   backend: Backend; device: string; adapter: string | null; fallback: string | null; arch: string; imgsz: number; classes: string[];
-  family?: 'folo' | 'folo2'; headMode?: 'o2m' | 'o2o'; hasO2o?: boolean; hasIouHead?: boolean;
+  family?: 'folo' | 'folo2'; headMode?: 'o2m' | 'o2o'; hasO2o?: boolean; hasIouHead?: boolean; checkpointProfile?: string;
   precision?: WasmPrecision; precisionFallback?: string | null; simd128?: boolean; threads?: number; modelId?: string;
 }
 export interface FoloTrackConfig { highThresh: number; lowThresh: number; newTrackThresh: number; matchIou: number; secondMatchIou: number; tentativeMatchIou: number; trackBuffer: number; minHits: number; classAware: boolean }
@@ -28,11 +29,12 @@ export interface Detector {
   detect(image: ImageData, width?: number, height?: number, options?: WasmDetectOptions): Promise<Prediction>;
   detectTiled?(image: ImageData, width?: number, height?: number, options?: WasmTileDetectOptions): Promise<Prediction>;
   detectTta?(image: ImageData, width?: number, height?: number, options?: WasmTtaDetectOptions): Promise<Prediction>;
+  profile?(imageOrOptions?: ImageData | WasmProfileOptions | null, width?: number, height?: number, options?: WasmProfileOptions): Promise<InferenceProfileReport>;
   free(): void;
 }
 export interface WasmModule {
   default(): Promise<unknown>;
-  FoloDetector: { load(bytes: Uint8Array, options: { backend: Backend; modelId: string; precision?: WasmPrecision }): Promise<Detector>; prototype?: Partial<Pick<Detector, 'detectTiled' | 'detectTta'>> };
+  FoloDetector: { load(bytes: Uint8Array, options: { backend: Backend; modelId: string; precision?: WasmPrecision }): Promise<Detector>; prototype?: Partial<Pick<Detector, 'detectTiled' | 'detectTta' | 'profile'>> };
   FoloTracker?: FoloTrackerConstructor;
 }
 
@@ -108,18 +110,20 @@ interface DetectorRequest {
   weightsFormat?: 'f16' | 'stored'; backend: Backend; precision?: BrowserPrecision; signal?: AbortSignal;
 }
 interface PredictRequest extends DetectorRequest { image: () => Promise<Blob>; imageKey?: string; options: BaseDetectOptions; inference?: InferenceConfig }
+interface ProfileRequest extends DetectorRequest { image?: () => Promise<Blob>; imageKey?: string; options?: WasmProfileOptions }
 interface DownloadSlot { key: string | null; bytes: Promise<ArrayBuffer>; readers: number }
 interface Entry { detector: Promise<Detector>; users: number; evicted: boolean; phase: Phase; latestSeq: number; latestSignal?: AbortSignal }
 
 const unsupportedWasm = (code: string, feature: string, method: string) =>
   new ApiError(501, code, `This browser runtime build does not support ${feature}.`, `Rebuild folo-wasm with ${BUILD_WASM_HINT} to enable ${method}.`);
-const detCaps = (obj: Partial<Pick<Detector, 'detectTiled' | 'detectTta'>> | undefined): Partial<BrowserCapabilities> =>
-  obj ? { tiled: typeof obj.detectTiled === 'function', tta: typeof obj.detectTta === 'function' } : {};
+const detCaps = (obj: Partial<Pick<Detector, 'detectTiled' | 'detectTta' | 'profile'>> | undefined): Partial<BrowserCapabilities> =>
+  obj ? { tiled: typeof obj.detectTiled === 'function', tta: typeof obj.detectTta === 'function', profile: typeof obj.profile === 'function' } : {};
 
 export class BrowserEngine {
+  #profiling = signal(false);
   #phase = signal<Phase>('idle');
   #info = signal<DetectorInfo | null>(null);
-  #capabilities = signal<BrowserCapabilities>({ tiled: null, tta: null, tracker: null });
+  #capabilities = signal<BrowserCapabilities>({ tiled: null, tta: null, tracker: null, profile: null });
   #detectors = new Map<string, Entry>();
   #inFlightDownload: DownloadSlot | null = null;
   #lastImage: { key: string; data: ImageData } | null = null;
@@ -130,6 +134,8 @@ export class BrowserEngine {
   set phase(v: Phase) { this.#phase.set(v); }
   get info(): DetectorInfo | null { return this.#info.get(); }
   set info(v: DetectorInfo | null) { this.#info.set(v); }
+  /** WASM profiling cannot be interrupted once submitted, even when its caller aborts. */
+  get profiling(): boolean { return this.#profiling.get(); }
   get capabilities(): BrowserCapabilities { return this.#capabilities.get(); }
 
   infoFor(pred: Prediction | null | undefined): DetectorInfo | null { return readMeta(pred)?.info ?? null; }
@@ -162,15 +168,18 @@ export class BrowserEngine {
       this.#setPhase('ready', reqSeq, req.signal);
       const pixels = await this.#pixels(req, superseded);
       superseded();
+      // Presets and profile shipped together. The first request can precede capability discovery.
+      const options = typeof det.profile !== 'function' && req.options.preset
+        ? { ...req.options, preset: undefined, iou: 1 } : req.options;
       const mode = req.inference?.mode ?? 'standard';
       let p: Prediction;
       if (mode === 'sahi' && req.inference) {
         if (typeof det.detectTiled !== 'function') throw unsupportedWasm('wasm_sahi_unsupported', 'SAHI tiled inference', 'detectTiled');
-        p = await det.detectTiled(pixels, undefined, undefined, toWasmTileOptions(req.options, req.inference.tile));
+        p = await det.detectTiled(pixels, undefined, undefined, toWasmTileOptions(options, req.inference.tile));
       } else if (mode === 'tta' && req.inference) {
         if (typeof det.detectTta !== 'function') throw unsupportedWasm('wasm_tta_unsupported', 'Test-Time Augmentation', 'detectTta');
-        p = await det.detectTta(pixels, undefined, undefined, toWasmTtaOptions(req.options, req.inference.tta));
-      } else p = await det.detect(pixels, undefined, undefined, toWasmDetectOptions(req.options));
+        p = await det.detectTta(pixels, undefined, undefined, toWasmTtaOptions(options, req.inference.tta));
+      } else p = await det.detect(pixels, undefined, undefined, toWasmDetectOptions(options));
       superseded();
       const detInfo = det.info();
       if (reqSeq === this.#requestSeq) this.info = detInfo;
@@ -179,6 +188,39 @@ export class BrowserEngine {
       predInfoVersion.set((v) => v + 1);
       return out;
     } finally { entry.users--; this.#release(entry); }
+  }
+
+  async profile(req: ProfileRequest): Promise<InferenceProfileReport> {
+    if (this.#profiling.peek()) throw new ApiError(409, 'profile_busy', 'A browser profile is still running.');
+    const reqSeq = ++this.#requestSeq, entry = this.#detector(req, reqSeq);
+    this.#profiling.set(true);
+    entry.users++;
+    const superseded = () => { if (req.signal?.aborted) throw new DOMException('Superseded', 'AbortError'); };
+    try {
+      let det: Detector;
+      try { det = await entry.detector; }
+      catch (err) { if (typeof err === 'object' && err !== null) detectorLoadErrors.add(err); throw err; }
+      superseded();
+      this.#setCapabilities(detCaps(det));
+      if (typeof det.profile !== 'function') throw unsupportedWasm('wasm_profile_unsupported', 'preset profiling', 'profile');
+      this.#setPhase('ready', reqSeq, req.signal);
+      let report: InferenceProfileReport;
+      if (req.image) {
+        const pixels = await this.#pixels({ image: req.image, imageKey: req.imageKey }, superseded);
+        superseded();
+        report = await det.profile(pixels, undefined, undefined, req.options);
+      } else {
+        report = await det.profile(req.options);
+      }
+      superseded();
+      const detInfo = det.info();
+      if (reqSeq === this.#requestSeq) this.info = detInfo;
+      return { ...report, backend: detInfo.backend };
+    } finally {
+      this.#profiling.set(false);
+      entry.users--;
+      this.#release(entry);
+    }
   }
 
   async createTracker(options?: FoloTrackOptions): Promise<Tracker | null> {
@@ -190,8 +232,11 @@ export class BrowserEngine {
 
   #setCapabilities(patch: Partial<BrowserCapabilities>) {
     const cur = this.#capabilities.peek();
-    const next: BrowserCapabilities = { tiled: patch.tiled ?? cur.tiled, tta: patch.tta ?? cur.tta, tracker: patch.tracker ?? cur.tracker };
-    if (cur.tiled !== next.tiled || cur.tta !== next.tta || cur.tracker !== next.tracker) this.#capabilities.set(next);
+    const next: BrowserCapabilities = {
+      tiled: patch.tiled ?? cur.tiled, tta: patch.tta ?? cur.tta,
+      tracker: patch.tracker ?? cur.tracker, profile: patch.profile ?? cur.profile,
+    };
+    if (cur.tiled !== next.tiled || cur.tta !== next.tta || cur.tracker !== next.tracker || cur.profile !== next.profile) this.#capabilities.set(next);
   }
   #recordModuleCaps(m: WasmModule) { this.#setCapabilities({ ...detCaps(m.FoloDetector?.prototype), tracker: typeof m.FoloTracker === 'function' }); }
 

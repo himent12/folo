@@ -40,7 +40,8 @@ import {
   usePlaygroundSelection, usePlaygroundSheet, usePlaygroundSource, useWasmAvailability, visibleClasses,
   visibleRows, whereLabel,
 } from './playground/playgroundState';
-import { DEFAULTS, sourceImageKey, useSinglePredict, type Det, type RunOn } from './playground/predict';
+import { DEFAULTS, filterIouFor, playgroundEffective, sourceImageKey, useSinglePredict, type Det, type RunOn } from './playground/predict';
+import { usePresetProfiler } from './playground/PresetProfile';
 import Rail, { DisplayToggles, ModelPickers, MoreBody, PhoneDetails, RailThresholds, SecondarySliders, SidePanels } from './playground/Rail';
 import ResultsPanel, { ClassList } from './playground/ResultsPanel';
 import { keepSession, playgroundPath } from './playground/session';
@@ -61,7 +62,7 @@ export default function Playground() {
 
   const engine = new BrowserEngine();
   onCleanup(() => engine.dispose());
-  const { system, webgpu, browserOff, trackerBrowserOff, runOnNote, serverPredictOptions, hasWorldModels } = useWasmAvailability(runOn, () => mediaActive.get());
+  const { system, webgpu, browserOff, trackerBrowserOff, runOnNote, serverPredictOptions, serverPresets, serverProfile, hasWorldModels } = useWasmAvailability(runOn, () => mediaActive.get());
   const canSendVideoToReview = computed(() =>
     !labelUnavailable(system.data) && videoFeatureState(system.data, hub.features) === 'confirmed',
   );
@@ -77,19 +78,22 @@ export default function Playground() {
 
   const inf = useInferenceOptions({
     runOn, compareRunOn: () => late.compareRunOn(), activePredictions: () => [pred.get(), late.comparePredB()],
-    engine, browserOff: () => browserOff.get(), serverPredictOptions: () => serverPredictOptions.get(),
+    engine, browserOff: () => browserOff.get(), serverPredictOptions: () => serverPredictOptions.get(), serverPresets: () => serverPresets.get(),
   });
 
   const where = computed(() => whereLabel(pred.get()));
   const predicting = signal(false), error = signal<unknown>(null), retryTick = signal(0);
-  const conf = signal(DEFAULTS.conf), iou = signal(DEFAULTS.iou), maxDet = signal(DEFAULTS.maxDet), perClassConf = signal<PerClassConfMap>({});
+  const conf = signal(DEFAULTS.conf), iou = signal(DEFAULTS.iou), iouOverridden = signal(false), maxDet = signal(DEFAULTS.maxDet), perClassConf = signal<PerClassConfMap>({});
+  const iouOverride = computed<number | null>(() => (iouOverridden.get() ? iou.get() : null));
+  const editIou = () => iouOverridden.set(true);
+  const resetIou = () => { iou.set(DEFAULTS.iou); iouOverridden.set(false); };
   const labels = signal(true), scores = signal(true), truth = signal(false), hidden = signal<Set<number>>(new Set());
   const hover = signal<Det | null>(null), picked = signal<Det | null>(null), tbody = signal<HTMLTableSectionElement>();
   const tab = signal<'detections' | 'classes' | 'json'>('detections');
 
   const { models, noDatasets, choices, ranked, queryModel, pickedModel, model, modelId, o2o, pickedMeta, chooseModel } = useModelCatalog((id) => {
     if (late.syncModelUrl) late.syncModelUrl(id);
-    else router.go(playgroundPath({ model: id, source: source.peek(), conf: conf.peek(), iou: iou.peek(), maxDet: maxDet.peek() }), { replace: true });
+    else router.go(playgroundPath({ model: id, source: source.peek(), conf: conf.peek(), iou: iou.peek(), iouOverridden: iouOverridden.peek(), maxDet: maxDet.peek(), preset: inf.preset.peek() }), { replace: true });
   });
 
   const resetFrame = (nextPred: Prediction | null, nextKey: string | null, resetHidden: boolean) => {
@@ -118,7 +122,7 @@ export default function Playground() {
     const p = pred.get();
     if (!p) return null;
     const t0 = performance.now(), tracked = late.tracking?.boxesFor(p) ?? null;
-    const f = { conf: conf.get(), iou: o2o.get() ? 1 : iou.get(), maxDet: maxDet.get(), perClassConf: perClassConf.get() };
+    const f = { conf: conf.get(), iou: filterIouFor(p, iou.get(), o2o.get()), maxDet: maxDet.get(), perClassConf: perClassConf.get() };
     const boxes = tracked ? filterDetections(tracked, { conf: 0, iou: f.iou, maxDet: f.maxDet }) : filterDetections(p.boxes, f);
     return { boxes, ms: performance.now() - t0 };
   });
@@ -132,7 +136,7 @@ export default function Playground() {
     resultA: () => result.get(), rowsA: () => rows.get(), o2oA: () => o2o.get(), source, conf, iou, maxDet, perClassConf,
     hidden, classesA: () => classes.get(), browserOff: () => browserOff.get(), localWeights,
     dropLocalB: (id, f, e) => dropLocal(id, f, e, badFileB), badFileB, engine,
-    inferenceFor: inf.effectiveFor, precisionFor: inf.precisionFor, isLiveStream: () => late.liveStream(), isUnsyncedVideoPreview: () => late.unsyncedVideo(),
+    inferenceFor: inf.effectiveFor, precisionFor: inf.precisionFor, iouOverride: () => iouOverride.get(), serverPresets: () => serverPresets.get(), isLiveStream: () => late.liveStream(), isUnsyncedVideoPreview: () => late.unsyncedVideo(),
   });
   Object.assign(late, {
     clearCompare: cmp.clearResults, modelBId: () => cmp.modelBId.peek(),
@@ -171,7 +175,7 @@ export default function Playground() {
   let lastModelId: string | null = null, lastModelClasses: string[] = [];
   const restored = keepSession({
     source, pred, predMatchesSource: () => late.predMatchesSource(), runOn: runOn as Signal<string>,
-    inference: { config: () => inf.config.get(), restore: inf.restore }, conf, iou, maxDet, perClassConf, classes: () => classes.get(),
+    inference: { config: () => inf.config.get(), restore: inf.restore, preset: inf.preset }, conf, iou, iouOverridden, maxDet, perClassConf, classes: () => classes.get(),
     onRestorePerClassOrigin: (origin) => { if (origin.modelId) { lastModelId = origin.modelId; lastModelClasses = origin.classes; } },
     labels, scores, truth, hidden, compare: cmp.compare, modelB: () => cmp.modelBId.get() ?? cmp.pickedModelB.get(),
     pickModelB: (id) => cmp.pickedModelB.set(id), compareView: cmp.compareView, setSource, setFiles, choose,
@@ -192,8 +196,26 @@ export default function Playground() {
     if (id !== null) { lastModelId = id; lastModelClasses = curClasses; }
   });
 
+  const profiler = usePresetProfiler({
+    modelId: () => modelId.get(), source: () => source.get(), runOn: () => runOn.get(),
+    compareRunOn: () => late.compareRunOn(), localWeights: () => localWeights.get(), precision: () => inf.precision.get(),
+    setPreset: (p) => { resetIou(); inf.setPreset(p); }, engine,
+    iouOverride: () => iouOverride.get(),
+    resetIou: () => {
+      resetIou();
+      (document.getElementById('pg-iou-quick')
+        ?? document.getElementById('pg-iou')
+        ?? document.querySelector<HTMLElement>('[aria-label="Inference preset"] button[aria-pressed="true"]'))?.focus();
+    },
+    sliderIou: () => iou.get(), enhanced: () => inf.displayMode.get() !== 'standard',
+    streaming: () => mediaSession.liveStreaming.get(),
+    serverPresets: () => serverPresets.get(), serverProfile: () => serverProfile.get(),
+    browserOff: () => browserOff.get(),
+  });
+
   const batch = useBatchSession({
     engine, model: () => model.peek(), modelId: () => modelId.get(), runOn, inference: () => inf.effective.get(), precision: () => inf.precision.get(),
+    iouOverride: () => iouOverride.get(), serverPresets: () => serverPresets.get(),
     localWeights, compare: cmp.compare, o2o: () => o2o.get(), conf, iou, maxDet, perClassConf, hidden, classes: () => classes.get(),
     source, pred, predSourceKey, predicting, error, weightsMissing, hover, picked, choose, cancelSinglePredict: () => late.cancelSinglePredict(),
     onSingleFile: (s) => setSource(s), onActivateFrame: (s, cached, bump) => setBatchFrame(s, cached, bump),
@@ -204,7 +226,8 @@ export default function Playground() {
   const cut = useSinglePredict({
     modelId: () => modelId.get(), source, runOn, localWeights, retryTick, restored, consumeReuse: cmp.consumeReuseA,
     pred, predSourceKey, predicting, error, weightsMissing, hidden, hover, picked, conf, perClassConf, engine,
-    inference: () => inf.effective.get(), precision: () => inf.precision.get(), dropLocal: (id, f, e) => dropLocal(id, f, e, badFile),
+    inference: () => inf.effective.get(), precision: () => inf.precision.get(), iouOverride: () => iouOverride.get(),
+    serverPresets: () => serverPresets.get(), dropLocal: (id, f, e) => dropLocal(id, f, e, badFile),
     isLiveStream: () => mediaSession.liveStreaming.get(), isBatchRunningAll: () => batch.runningAll.get(),
     getCachedBatchPred: batch.getCachedPred, wasBatchStopped: batch.wasStoppedFor, onBatchResult: batch.recordSingleResult,
     onBatchBusy: batch.recordSingleBusy, onRegisterAbort: (fn) => (late.cancelSinglePredict = fn),
@@ -265,8 +288,8 @@ export default function Playground() {
     idxA >= 0 ? toggleClass(idxA) : cmp.toggleHiddenBName(nameB);
   };
   const clearAllHidden = () => { hidden.set(new Set()); cmp.hiddenBNames.set(new Set()); };
-  const resetThresholds = () => { conf.set(DEFAULTS.conf); iou.set(DEFAULTS.iou); maxDet.set(DEFAULTS.maxDet); perClassConf.set({}); };
-  const isDefault = computed(() => areDefaultThresholds(conf.get(), iou.get(), maxDet.get(), effectiveO2o.get(), perClassConf.get()));
+  const resetThresholds = () => { conf.set(DEFAULTS.conf); resetIou(); maxDet.set(DEFAULTS.maxDet); perClassConf.set({}); };
+  const isDefault = computed(() => areDefaultThresholds(conf.get(), iou.get(), maxDet.get(), effectiveO2o.get(), perClassConf.get()) && !iouOverridden.get());
   const setClassConf = (classId: number, value: number) => perClassConf.set((cur) => normalizePerClassConf({ ...cur, [classId]: value }));
   const clearClassConf = (classId: number) => perClassConf.set((cur) => { if (!Object.prototype.hasOwnProperty.call(cur, classId)) return cur; const next = { ...cur }; delete next[classId]; return next; });
 
@@ -280,13 +303,13 @@ export default function Playground() {
     !late.unsyncedVideo() ? null : mediaSession.videoErr.get() ? 'error' : mediaSession.videoReady.get() && !mediaSession.seeking.get() ? 'ready' : 'loading';
 
   const displayToggles = () => <DisplayToggles bind:labels={labels} bind:scores={scores} bind:truth={truth} dataset={source.get()?.kind === 'dataset'} />;
-  const inferenceOpts = (inline: boolean) => <InferenceOptions ctrl={inf} inline={inline} />;
+  const inferenceOpts = (inline: boolean) => <InferenceOptions ctrl={inf} inline={inline} profiler={profiler} effective={playgroundEffective(sidePred(), iou.get(), side(() => o2o.get(), () => cmp.o2oB.get()))} profileDisabled={!modelId.get()} />;
   const perClassThresholds = (inline: boolean) => (
     <PerClassThresholds classes={classes.get()} globalConf={conf.get()} perClassConf={perClassConf.get()} modelId={modelId.get()} modelName={model.get()?.name ?? null} inline={inline} onSetClassConf={setClassConf} onClearClassConf={clearClassConf} onResetAll={() => perClassConf.set({})} onImport={({ globalConf, perClassConf: next }) => { if (globalConf !== null) conf.set(globalConf); perClassConf.set(normalizePerClassConf(next)); }} />
   );
-  const secondarySliders = (inline: boolean) => <SecondarySliders inline={inline} o2o={effectiveO2o.get()} bind:iou={iou} bind:maxDet={maxDet} />;
-  const railThresholds = () => <RailThresholds bind:conf={conf} bind:iou={iou} bind:maxDet={maxDet} o2o={effectiveO2o.get()} perClassThresholds={() => perClassThresholds(false)} />;
-  const moreBody = () => <MoreBody tablet={tablet.get()} o2o={effectiveO2o.get()} bind:conf={conf} bind:iou={iou} bind:maxDet={maxDet} toggles={displayToggles} perClassThresholds={() => perClassThresholds(true)} inferenceOptions={() => inferenceOpts(true)} />;
+  const secondarySliders = (inline: boolean) => <SecondarySliders inline={inline} o2o={effectiveO2o.get()} bind:iou={iou} onIouEdit={editIou} bind:maxDet={maxDet} />;
+  const railThresholds = () => <RailThresholds bind:conf={conf} bind:iou={iou} onIouEdit={editIou} bind:maxDet={maxDet} o2o={effectiveO2o.get()} perClassThresholds={() => perClassThresholds(false)} />;
+  const moreBody = () => <MoreBody tablet={tablet.get()} o2o={effectiveO2o.get()} bind:conf={conf} bind:iou={iou} onIouEdit={editIou} bind:maxDet={maxDet} toggles={displayToggles} perClassThresholds={() => perClassThresholds(true)} inferenceOptions={() => inferenceOpts(true)} />;
   const resetButton = () => <Button size="sm" variant="ghost" icon={RotateCcw} disabled={isDefault.get()} onclick={resetThresholds}>Reset</Button>;
   const showAllButton = () => <>{hidden.get().size || (cmp.compare.get() && cmp.hiddenBNames.get().size) ? <Button size="sm" variant="ghost" onclick={clearAllHidden}>Show all</Button> : null}</>;
   const classList = () => (
@@ -310,7 +333,7 @@ export default function Playground() {
   );
 
   const timingBody = () => (
-    <PlaygroundTiming compare={cmp.compare.get()} narrow={narrow.current} modelA={model.get()} modelB={cmp.modelB.get()} predA={late.unsyncedVideo() ? null : pred.get()} predB={late.unsyncedVideo() ? null : cmp.predB.get()} predictingA={predicting.get()} predictingB={cmp.predictingB.get()} resultMsA={late.unsyncedVideo() ? null : (result.get()?.ms ?? null)} adapter={engine.info?.adapter} engine={engine} engineInfo={engine.info} />
+    <PlaygroundTiming sliderIou={iou.get()} compare={cmp.compare.get()} narrow={narrow.current} modelA={model.get()} modelB={cmp.modelB.get()} predA={late.unsyncedVideo() ? null : pred.get()} predB={late.unsyncedVideo() ? null : cmp.predB.get()} predictingA={predicting.get()} predictingB={cmp.predictingB.get()} resultMsA={late.unsyncedVideo() ? null : (result.get()?.ms ?? null)} adapter={engine.info?.adapter} engine={engine} engineInfo={engine.info} />
   );
 
   const useLiveCanvas = computed(() => {
@@ -428,7 +451,7 @@ export default function Playground() {
                 truthBoxes={truthBoxes.get()} truthOnly={truthOnly.get()} classes={classes.get()} labels={labels.get()} scores={scores.get()}
                 only={only.get()} activeIdx={activeIdx.get()} selectedIdx={selectedIdx.get()} bind:hover={hover} pickFromImage={pickFromImage}
                 predicting={predicting.get()} unsyncedPreview={unsyncedPreviewState()} engine={engine} sheetShown={sheetShown.get()}
-                tablet={tablet.get()} o2o={effectiveO2o.get()} rail={!narrow.current} bind:conf={conf} bind:iou={iou}
+                tablet={tablet.get()} o2o={effectiveO2o.get()} rail={!narrow.current} bind:conf={conf} bind:iou={iou} onIouEdit={editIou}
                 result={late.unsyncedVideo() ? null : result.get()} rows={late.unsyncedVideo() ? [] : rows.get()} hidden={hidden.get()}
                 maxDet={maxDet.get()} weightsMissing={weightsMissing.get()} bind:moreBtn={moreBtn} closeSheet={closeSheet}
                 bind:moreOpen={moreOpen} sheetTitle={sheetTitle.get()} bind:sheetEl={sheetEl} resetButton={resetButton} moreBody={moreBody}

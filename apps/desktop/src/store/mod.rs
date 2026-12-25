@@ -208,6 +208,26 @@ impl Store {
         self.has_feature(FEATURE_THRESHOLD_CALIBRATION)
     }
 
+    /// Server accepts `preset` / `refine_edges` and returns `effective` settings on `/api/predict` & `/api/val`.
+    pub fn supports_inference_presets(&self) -> bool {
+        self.has_feature(FEATURE_INFERENCE_PRESETS)
+            || (self.system.ready().is_none()
+                && self
+                    .health
+                    .ready()
+                    .is_some_and(|h| h.features.iter().any(|f| f == FEATURE_INFERENCE_PRESETS)))
+    }
+
+    /// Server exposes `POST /api/models/{id}/profile` for latency-budget preset profiling.
+    pub fn supports_inference_profile(&self) -> bool {
+        self.has_feature(FEATURE_INFERENCE_PROFILE)
+            || (self.system.ready().is_none()
+                && self
+                    .health
+                    .ready()
+                    .is_some_and(|h| h.features.iter().any(|f| f == FEATURE_INFERENCE_PROFILE)))
+    }
+
     /// Pull canonical `folo2-*` run/model architectures known to the backend into the store cache.
     pub fn sync_known_archs(&mut self) {
         let (runs, models) = self.api.known_archs();

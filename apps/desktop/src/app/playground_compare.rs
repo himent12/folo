@@ -51,7 +51,7 @@ impl FoloApp {
         meta.matches_current(
             self.play_image_gen,
             id,
-            self.play_iou,
+            self.play_iou_setting(),
             self.play_target,
             self.play_conf,
             per_class,
@@ -163,6 +163,7 @@ impl FoloApp {
         if self.play_model == self.play_compare.model_b {
             return;
         }
+        self.play_profile.clear();
         self.invalidate_play_batch();
         self.play_pred_seq += 1;
         self.play_compare.pred_b_seq += 1;
@@ -310,7 +311,7 @@ impl FoloApp {
             truncated: self.prediction_truncated(is_b),
             model,
             model_id: model_id.unwrap_or(""),
-            iou: (!e2e).then_some(self.play_iou),
+            iou: (!e2e).then(|| pred.effective.as_ref().map_or(self.play_iou, |e| e.iou)),
             per_class_conf: (!per_class.is_empty()).then_some(per_class),
             pred,
             boxes,
@@ -327,15 +328,17 @@ impl FoloApp {
             (img.name.as_ref(), self.play_model_name(false), self.play_a_e2e(), self.play_effective_class());
         let pred_a = self.fresh_pred(false);
         if !self.play_compare.enabled {
-            let vis = self.filter_boxes_a(&pred_a?.boxes);
+            let pred_a = pred_a?;
+            let vis = self.filter_boxes_a(&pred_a.boxes);
             let json = crate::screens::playground::detections_json(
                 self.play_inference.active(),
+                pred_a.effective.as_deref(),
                 self.prediction_truncated(false),
                 model_a_name,
                 image_name,
                 self.play_conf,
                 Some(&self.play_thresholds.per_class),
-                (!e2e_a).then_some(self.play_iou),
+                (!e2e_a).then(|| pred_a.effective.as_ref().map_or(self.play_iou, |e| e.iou)),
                 eff_class,
                 &vis,
             );
@@ -370,7 +373,7 @@ impl FoloApp {
             (img.width, img.height),
             self.play_conf,
             Some(&self.play_thresholds.per_class),
-            (!(e2e_a && e2e_b)).then_some(self.play_iou),
+            side_a.as_ref().and_then(|s| s.iou).or_else(|| side_b.as_ref().and_then(|s| s.iou)),
             eff_class,
             &cmp,
             side_a.as_ref(),

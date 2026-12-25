@@ -23,8 +23,8 @@ pub use coco::{
 pub use profile::{
     DEFAULT_CPU_REPEATS, DEFAULT_CPU_WARMUP, DEFAULT_GPU_REPEATS, DEFAULT_GPU_WARMUP, DEFAULT_PROBE_SIZE,
     MAX_PROFILE_REPEATS, MAX_PROFILE_WARMUP, PresetTimingSamples, ProfileConfig, ProfileMeta, percentile,
-    profile_detector, profile_predictor, recommend_profile, resolve_all_presets, summarize_samples,
-    synthetic_probe_image,
+    profile_detector, profile_predictor, profile_predictor_while, recommend_profile, resolve_all_presets,
+    summarize_samples, synthetic_probe_image,
 };
 pub use resolve::{
     CheckpointProfile, CheckpointTier, DEFAULT_MAX_DET, FAST_IOU, MultiViewMode, PREDICT_CONF,

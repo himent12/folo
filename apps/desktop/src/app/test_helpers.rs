@@ -138,11 +138,11 @@ fwd_fns! {
         boxes: Vec<ScoredBox>,
     ) -> BatchItemResult => BatchItemResult {
         pred: mk_pred(model_id, width, height, boxes), width, height, model_id: model_id.into(),
-        iou_bits: iou.to_bits(), target: None, floor, candidate_cutoff: None, per_class_conf, content_hash: None,
+        iou: crate::screens::playground::PlayIou::new(iou, false), target: None, floor, candidate_cutoff: None, per_class_conf, content_hash: None,
     };
     fn mk_batch_done(
         m: &str, w: u32, h: u32, floor: f32, pcc: BTreeMap<u32, f32>, boxes: Vec<ScoredBox>,
-    ) -> BatchItemStatus => BatchItemStatus::Done(mk_batch_res(m, w, h, 0.7, floor, pcc, boxes));
+    ) -> BatchItemStatus => BatchItemStatus::Done(Box::new(mk_batch_res(m, w, h, 0.7, floor, pcc, boxes)));
     fn mk_batch_ds(name: &str, ds: &str, img: &str, status: BatchItemStatus) -> PlayBatchItem => PlayBatchItem {
         name: name.to_string().into(), source: PlayBatchSource::Dataset { dataset_id: ds.into(), image_id: img.into() }, status,
     };

@@ -1,10 +1,11 @@
 // Prediction timing breakdown (`TimingBar`) and Playground timing section (`PlaygroundTiming`).
 import { computed, css, For } from 'fw';
-import type { Model, Prediction, Timing } from '$lib/api/types';
+import type { EffectiveInference, Model, Prediction, Timing } from '$lib/api/types';
 import { ms, num } from '$lib/format';
-import { detectorInfoBadge, inferenceMetaLabel, type BrowserEngine, type DetectorInfo, type WasmPrecision } from '$lib/inference/browser';
+import { detectorInfoBadge, effectiveSummary, inferenceMetaLabel, type BrowserEngine, type DetectorInfo, type WasmPrecision } from '$lib/inference/browser';
 import Skeleton from '$lib/ui/Skeleton';
 import { deviceLabel } from './playgroundState';
+import { playgroundEffective } from './predict';
 
 const matchedEngineInfo = (pred: Prediction | null, engine: BrowserEngine | null | undefined, fallback: DetectorInfo | null | undefined): DetectorInfo | null =>
   !pred?.backend ? null : (engine?.infoFor(pred) ?? (fallback && fallback.backend === pred.backend && (!fallback.modelId || fallback.modelId === pred.model_id) ? fallback : null));
@@ -13,9 +14,10 @@ const browserBadgeFor = (pred: Prediction | null, info: DetectorInfo | null, mod
   !pred?.backend ? null : info ? detectorInfoBadge(info) : model ? [model.arch, ...(model.arch.startsWith('folo2-') ? ['FOLO v2'] : []), ...(model.head ? [model.head] : [])].join(' · ') : null;
 
 export default function TimingBar(props: {
-  timing: Timing; device: string; cold?: boolean; mode?: string | null; engineBadge?: string | null;
-  precision?: WasmPrecision | null; precisionFallback?: string | null;
+  timing: Timing; device: string; cold?: boolean; mode?: string | null; effective?: EffectiveInference | null;
+  engineBadge?: string | null; precision?: WasmPrecision | null; precisionFallback?: string | null;
 }) {
+  const effLine = computed(() => effectiveSummary(props.effective));
   const displayEngineBadge = computed(() => (!props.engineBadge ? null : props.precision === 'int8' ? props.engineBadge.replace(/\s*·\s*INT8$/, '') : props.engineBadge));
   const parts = computed(() => [
     { key: 'pre', label: 'Preprocess', what: 'decode, resize', v: props.timing.preprocess_ms, color: 'var(--text-tertiary)' },
@@ -57,18 +59,19 @@ export default function TimingBar(props: {
       ) : null}
       {props.precisionFallback ? <p class="prec-fallback" data-precision-fallback>{props.precisionFallback}</p> : null}
       {props.mode ? <p class="device mode"><span class="faint">Mode</span> <span class="mono">{props.mode}</span></p> : null}
+      {effLine.get() ? <p class="device eff" data-timing-effective><span class="faint">Preset</span> <span class="mono">{effLine.get()}</span></p> : null}
     </div>
   );
 }
 
 export function PlaygroundTiming(props: {
-  compare: boolean; narrow: boolean; modelA: Model | null; modelB: Model | null; predA: Prediction | null; predB: Prediction | null;
+  compare: boolean; narrow: boolean; sliderIou?: number; modelA: Model | null; modelB: Model | null; predA: Prediction | null; predB: Prediction | null;
   predictingA: boolean; predictingB: boolean; resultMsA: number | null; adapter?: string | null; engine?: BrowserEngine | null; engineInfo?: DetectorInfo | null;
 }) {
   const infoA = () => matchedEngineInfo(props.predA, props.engine, props.engineInfo);
   const infoB = () => matchedEngineInfo(props.predB, props.engine, props.engineInfo);
   const bar = (pred: () => Prediction, model: () => Model | null, info: () => DetectorInfo | null) => (
-    <TimingBar timing={pred().timing} device={deviceLabel(pred(), info()?.adapter ?? props.adapter)} cold={pred().cold} engineBadge={browserBadgeFor(pred(), info(), model())} precision={info()?.precision ?? null} precisionFallback={info()?.precisionFallback ?? null} mode={inferenceMetaLabel(pred().inference)} />
+    <TimingBar timing={pred().timing} device={deviceLabel(pred(), info()?.adapter ?? props.adapter)} cold={pred().cold} effective={playgroundEffective(pred(), props.sliderIou, model()?.head === 'o2o')} engineBadge={browserBadgeFor(pred(), info(), model())} precision={info()?.precision ?? null} precisionFallback={info()?.precisionFallback ?? null} mode={inferenceMetaLabel(pred().inference)} />
   );
   const abBlock = (side: 'A' | 'B') => {
     const isB = side === 'B', pred = () => (isB ? props.predB : props.predA), model = () => (isB ? props.modelB : props.modelA);

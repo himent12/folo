@@ -807,8 +807,10 @@ fn prediction_options_match_between_dataset_and_file_requests() {
         let req = PredictRequest {
             model_id: "m".into(),
             input: PredictInput::Dataset { dataset_id: "d".into(), image_id: "i".into() },
+            preset: Some(InferencePreset::Balanced),
             conf: 0.2,
             iou: 0.7,
+            iou_override: false,
             max_det: 300,
             conf_inclusive: true,
             per_class_conf: Some([(3, 0.4)].into()),
@@ -819,6 +821,8 @@ fn prediction_options_match_between_dataset_and_file_requests() {
         assert!(request.starts_with("POST /api/predict "));
         let body: serde_json::Value =
             serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body.get("preset").and_then(|v| v.as_str()), Some("balanced"));
+        assert!(body.get("iou").is_none(), "preset default should omit iou override");
         api.predict(&PredictRequest {
             input: PredictInput::File { name: "image.jpg".into(), bytes: std::sync::Arc::new(vec![1, 2]) },
             ..req.clone()
@@ -826,6 +830,8 @@ fn prediction_options_match_between_dataset_and_file_requests() {
         .unwrap();
         let multipart = requests.recv().unwrap();
         assert!(multipart.starts_with("POST /api/predict "));
+        assert!(multipart.contains("name=\"preset\"\r\n\r\nbalanced\r\n"));
+        assert!(!multipart.contains("name=\"iou\"\r\n\r\n"));
         for (key, present) in [
             ("tile", req.options.tile.is_some()),
             ("tta", req.options.tta.is_some()),
@@ -839,4 +845,35 @@ fn prediction_options_match_between_dataset_and_file_requests() {
             assert_eq!(field.as_ref(), body.get(key), "{key}");
         }
     }
+}
+
+#[test]
+fn profile_model_posts_budget_and_override_to_profile_route() {
+    let report = r#"{
+        "model_id":"m_1","arch":"folo-n","device":"gpu:0","precision":"f32","task":"predict",
+        "probe_size":{"width":640,"height":480},"probe_source":"synthetic","warmup":5,"repeats":20,
+        "budget_ms":16.7,"presets":[],"recommended":"balanced","selected":"fast","overridden":true,
+        "meets_budget":true,"reason":"balanced meets budget"
+    }"#;
+    let (url, requests) = canned_server(vec![json("200 OK", report)]);
+    let api = HttpBackend::new(&url);
+    let res = api
+        .profile_model(
+            "m_1",
+            &InferenceProfileRequest {
+                budget_ms: Some(16.7),
+                override_preset: Some(InferencePreset::Fast),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let req = requests.recv().unwrap();
+    assert!(req.starts_with("POST /api/models/m_1/profile "));
+    let body: serde_json::Value = serde_json::from_str(req.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body["budget_ms"], 16.7);
+    assert_eq!(body["override_preset"], "fast");
+    assert_eq!(
+        (res.recommended, res.selected, res.overridden),
+        (InferencePreset::Balanced, InferencePreset::Fast, true)
+    );
 }

@@ -3,7 +3,7 @@ import { computed, effect, onCleanup, onWindow, signal, untrack, type Signal } f
 import type { Model, Prediction } from '$lib/api/types';
 import { filterDetections } from '$lib/detect/nms';
 import {
-  DEFAULT_INFERENCE_CONFIG, inferenceConfigKey, inferenceMetaOf, isDetectorLoadError,
+  DEFAULT_INFERENCE_CONFIG, DEFAULT_INFERENCE_PRESET, inferenceConfigKey, inferenceMetaOf, isDetectorLoadError,
   type BrowserEngine, type BrowserPrecision, type InferenceConfig, type InferenceMeta,
 } from '$lib/inference/browser';
 import { isOom } from '$lib/oom';
@@ -12,8 +12,8 @@ import { toast } from '$lib/ui/toast';
 import { perClassConfKey, type PerClassConfMap } from './perClassConf';
 import { exportFilterJson, takeImage } from './playgroundState';
 import {
-  activeLocalWeightsFile, askWithFloors, classifyPredictError, hasCompletionFailed, isPredictionCutAt,
-  markCompletionFailed, needsCandidateRefresh, needsPerClassFloorRefresh, noServerWeights, refreshCandidates,
+  activeLocalWeightsFile, askWithFloors, classifyPredictError, filterIouFor, isEngineSuppressed, hasCompletionFailed, isPredictionCutAt,
+  markCompletionFailed, needsCandidateRefresh, needsPerClassFloorRefresh, noServerWeights, playgroundEffective, predPresetKey, presetPlan, refreshCandidates,
   sourceImageKey, type Det, type RunOn, type Source,
 } from './predict';
 
@@ -36,9 +36,10 @@ const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? o
 const errorText = (e: unknown) => (e instanceof Error && e.message ? e.message : 'Prediction failed');
 let nextBatchId = 0;
 
-export const batchPredKey = (modelId: string, runOn: RunOn, inferenceKey = 'standard', precision?: BrowserPrecision): string => {
+export const batchPredKey = (modelId: string, runOn: RunOn, inferenceKey = 'standard', precision?: BrowserPrecision, presetKey?: string): string => {
   const base = inferenceKey === 'standard' ? `${modelId}|${runOn}` : `${modelId}|${runOn}|${inferenceKey}`;
-  return runOn !== 'server' && precision && precision !== 'auto' ? `${base}|prec:${precision}` : base;
+  const withPrec = runOn !== 'server' && precision && precision !== 'auto' ? `${base}|prec:${precision}` : base;
+  return presetKey && presetKey !== DEFAULT_INFERENCE_PRESET ? `${withPrec}|preset:${presetKey}` : withPrec;
 };
 const batchItemSource = (item: BatchItem): Extract<Source, { kind: 'file' }> => ({
   kind: 'file', file: item.file, name: item.name, url: item.url, width: item.width, height: item.height, sharedUrl: true,
@@ -46,7 +47,7 @@ const batchItemSource = (item: BatchItem): Extract<Source, { kind: 'file' }> => 
 
 export function filterBatchBoxes(pred: Prediction | null, filter: BatchFilter, hidden: ReadonlySet<number>): Det[] {
   if (!pred) return [];
-  const kept = filterDetections(pred.boxes, { conf: filter.conf, iou: filter.o2o ? 1 : filter.iou, maxDet: filter.maxDet, perClassConf: filter.perClassConf });
+  const kept = filterDetections(pred.boxes, { conf: filter.conf, iou: filterIouFor(pred, filter.iou, filter.o2o), maxDet: filter.maxDet, perClassConf: filter.perClassConf });
   return hidden.size ? kept.filter((b) => !hidden.has(b.class)) : kept;
 }
 
@@ -99,13 +100,14 @@ const batchFilenameBase = (input: BatchExportInput, suffix = '') => {
 
 export function buildBatchJson(input: BatchExportInput) {
   const summary = summarizeBatch(input.items, input.filter, input.hidden);
+  const pred = input.items.find((item) => item.status === 'done')?.pred;
   const hiddenClasses = input.hidden.size ? [...input.hidden].sort((a, b) => a - b).map((c) => input.classes[c] ?? `class ${c}`) : undefined;
   const qa = input.qaFilter && input.qaFilter.kind !== 'all'
     ? { ...(input.qaFilter.kind === 'class' ? { kind: 'class' as const, class: input.qaFilter.classId, name: input.classes[input.qaFilter.classId] ?? `class ${input.qaFilter.classId}` } : { kind: input.qaFilter.kind }), ...(input.provisionalFilter ? { provisional: true } : {}) }
     : undefined;
   return {
     model_id: input.modelId, model_name: input.modelName, backend: input.runOn, ...(input.inference ? { inference: input.inference } : {}),
-    filter: exportFilterJson({ ...input.filter, hiddenClasses }), ...(qa ? { qa_filter: qa } : {}),
+    filter: exportFilterJson({ ...input.filter, iou: isEngineSuppressed(pred) ? pred!.effective!.iou : input.filter.iou, hiddenClasses }), ...(qa ? { qa_filter: qa } : {}),
     summary: { total_images: summary.total, completed_images: summary.done, failed_images: summary.failed, total_detections: summary.totalDetections, ...(summary.truncated > 0 ? { truncated_images: summary.truncated } : {}) },
     images: input.items.map((item) => {
       const boxes = item.status === 'done' ? filterBatchBoxes(item.pred, input.filter, input.hidden) : [];
@@ -113,6 +115,7 @@ export function buildBatchJson(input: BatchExportInput) {
       return {
         filename: item.name, width: item.pred?.image.width ?? item.width, height: item.pred?.image.height ?? item.height, status: item.status,
         ...(truncated ? { truncated: true } : {}), ...(item.error ? { error: item.error } : {}), timing: item.pred?.timing ?? null,
+        ...(item.pred?.effective ? { effective: playgroundEffective(item.pred, input.filter.iou, input.filter.o2o) } : {}),
         boxes: boxes.map((b) => ({ class: b.class, name: b.name, confidence: b.score, x1: b.x1, y1: b.y1, x2: b.x2, y2: b.y2 })),
       };
     }),
@@ -172,7 +175,8 @@ export function exportBatchSummaryCsv(input: BatchExportInput): boolean {
 
 export interface UseBatchSessionInput {
   engine: BrowserEngine; model: () => Model | null; modelId: () => string | null; runOn: Signal<RunOn>;
-  inference?: () => InferenceConfig; precision?: () => BrowserPrecision; localWeights: Signal<Map<string, File>>;
+  inference?: () => InferenceConfig; precision?: () => BrowserPrecision; iouOverride?: () => number | null;
+  serverPresets?: () => boolean; localWeights: Signal<Map<string, File>>;
   compare: Signal<boolean>; o2o: () => boolean; conf: Signal<number>; iou: Signal<number>; maxDet: Signal<number>;
   perClassConf?: Signal<PerClassConfMap>; hidden: Signal<Set<number>>; classes: () => string[];
   source: Signal<Source | null>; pred: Signal<Prediction | null>; predSourceKey: Signal<string | null>;
@@ -189,6 +193,11 @@ export function useBatchSession(o: UseBatchSessionInput) {
 
   const currentInference = (): InferenceConfig => (o.inference ? o.inference() : DEFAULT_INFERENCE_CONFIG);
   const currentPrecision = (on: RunOn): BrowserPrecision => (on !== 'server' && o.precision ? untrack(() => o.precision!()) : 'auto');
+  const currentPresetKey = (on: RunOn, inf: InferenceConfig, track: boolean): string => {
+    const serverPresets = o.serverPresets ? (track ? o.serverPresets() : untrack(() => o.serverPresets!())) : true;
+    const key = () => presetPlan(on, inf, serverPresets, o.engine, o.iouOverride).pKey;
+    return track ? key() : untrack(key);
+  };
   const activeLocalFile = activeLocalWeightsFile(() => o.runOn.get(), o.modelId, o.localWeights);
 
   const active = computed(() => items.get().length >= 2);
@@ -214,8 +223,8 @@ export function useBatchSession(o: UseBatchSessionInput) {
     if (s.done < s.total) return true;
     const id = o.modelId();
     if (!id) return false;
-    const on = o.runOn.get(), f = filter.get();
-    const key = batchPredKey(id, on, inferenceConfigKey(currentInference()), on !== 'server' && o.precision ? o.precision() : 'auto');
+    const on = o.runOn.get(), f = filter.get(), inf = currentInference();
+    const key = batchPredKey(id, on, inferenceConfigKey(inf), on !== 'server' && o.precision ? o.precision() : 'auto', currentPresetKey(on, inf, true));
     return items.get().some((it) => itemNeedsWork(it, key, f.conf, f.perClassConf, on));
   });
   const canExport = computed(() => exportableCount.get() > 0 || (qaFilter.get().kind !== 'all' && hasRefreshable.get()));
@@ -244,7 +253,10 @@ export function useBatchSession(o: UseBatchSessionInput) {
     items.set((cur) => (cur.length ? cur.map((it) => ({ ...it, pred: null, predKey: null, status: 'idle', error: null })) : cur));
   }
 
-  const currentKey = () => { const id = o.modelId(), on = o.runOn.peek(); return id ? batchPredKey(id, on, inferenceConfigKey(untrack(currentInference)), currentPrecision(on)) : null; };
+  const currentKey = () => {
+    const id = o.modelId(), on = o.runOn.peek(), inf = untrack(currentInference);
+    return id ? batchPredKey(id, on, inferenceConfigKey(inf), currentPrecision(on), currentPresetKey(on, inf, false)) : null;
+  };
 
   function selectIndex(index: number) {
     const list = items.peek();
@@ -300,12 +312,12 @@ export function useBatchSession(o: UseBatchSessionInput) {
     o.onActivateFrame(batchItemSource(decoded[0]!), null, false);
   }
 
-  interface RunCtx { id: string; on: RunOn; localFile: File | null; inf: InferenceConfig; prec: BrowserPrecision; conf: number; pcc: PerClassConfMap | undefined }
+  interface RunCtx { id: string; on: RunOn; localFile: File | null; inf: InferenceConfig; prec: BrowserPrecision; iouOverride: number | null; serverPresets: boolean; conf: number; pcc: PerClassConfMap | undefined }
 
   async function completeIfCut(itemSource: Extract<Source, { kind: 'file' }>, p: Prediction, ctx: RunCtx, sig: AbortSignal): Promise<{ pred: Prediction; haltError?: unknown }> {
     const plan = needsCandidateRefresh(p, ctx.conf, ctx.pcc, ctx.on);
     if (!plan) return { pred: p };
-    try { return { pred: await refreshCandidates({ pred: p, plan, engine: o.engine, model: ctx.id, source: itemSource, on: ctx.on, file: ctx.localFile, precision: ctx.prec, inference: ctx.inf, signal: sig }) }; }
+    try { return { pred: await refreshCandidates({ pred: p, plan, engine: o.engine, model: ctx.id, source: itemSource, on: ctx.on, file: ctx.localFile, precision: ctx.prec, inference: ctx.inf, iouOverride: ctx.iouOverride, serverPresets: ctx.serverPresets, signal: sig }) }; }
     catch (e: unknown) {
       if (sig.aborted) return { pred: p };
       markCompletionFailed(p);
@@ -318,8 +330,10 @@ export function useBatchSession(o: UseBatchSessionInput) {
     const id = o.modelId(), list = items.peek();
     if (!id || list.length < 2 || runningAll.peek()) return;
     const on = o.runOn.peek(), inf = untrack(currentInference), prec = currentPrecision(on);
-    const ctx: RunCtx = { id, on, localFile: on === 'server' ? null : (o.localWeights.peek().get(id) ?? null), inf, prec, conf: o.conf.peek(), pcc: o.perClassConf?.peek() };
-    const key = batchPredKey(id, on, inferenceConfigKey(inf), prec);
+    const serverPresets = o.serverPresets ? untrack(() => o.serverPresets!()) : true;
+    const iouOverride = o.iouOverride ? untrack(() => o.iouOverride!()) : null;
+    const ctx: RunCtx = { id, on, localFile: on === 'server' ? null : (o.localWeights.peek().get(id) ?? null), inf, prec, iouOverride, serverPresets, conf: o.conf.peek(), pcc: o.perClassConf?.peek() };
+    let key = batchPredKey(id, on, inferenceConfigKey(inf), prec, currentPresetKey(on, inf, false));
     if (list.every((it) => !itemNeedsWork(it, key, ctx.conf, ctx.pcc, on))) return;
 
     o.cancelSinglePredict(); exportCtrl?.abort(); exportCtrl = null; clearRunningItems();
@@ -343,10 +357,12 @@ export function useBatchSession(o: UseBatchSessionInput) {
         try {
           const basePred = item.status === 'done' && item.pred && item.predKey === key
             ? item.pred
-            : await askWithFloors({ engine: o.engine, model: id, source: itemSource, on, file: ctx.localFile, conf: ctx.conf, perClassConf: ctx.pcc, precision: prec, inference: inf, signal: ctrl.signal });
+            : await askWithFloors({ engine: o.engine, model: id, source: itemSource, on, file: ctx.localFile, conf: ctx.conf, perClassConf: ctx.pcc, precision: prec, inference: inf, iouOverride: ctx.iouOverride, serverPresets: ctx.serverPresets, signal: ctrl.signal });
           if (aborted()) break;
           const { pred: p, haltError } = await completeIfCut(itemSource, basePred, ctx, ctrl.signal);
           if (aborted()) break;
+          // The first detector load can discover a legacy runtime and fall back to Fast.
+          key = batchPredKey(id, on, inferenceConfigKey(inf), prec, predPresetKey(p));
           updateItem(i, { pred: p, predKey: key, status: 'done', error: null });
           if (i === activeIndex.peek()) {
             o.pred.set(p); o.predSourceKey.set(frameKey); o.hover.set(null); o.picked.set(null);
@@ -398,7 +414,7 @@ export function useBatchSession(o: UseBatchSessionInput) {
     const prec = currentPrecision(runOn), inf = untrack(currentInference);
     const fSnap = { ...curFilter, ...(curFilter.perClassConf ? { perClassConf: { ...curFilter.perClassConf } } : {}) };
     const hidden = new Set(o.hidden.peek()), classes = [...untrack(o.classes)], qa = qaFilter.peek();
-    const key = modelId ? batchPredKey(modelId, runOn, inferenceConfigKey(inf), prec) : null;
+    const key = modelId ? batchPredKey(modelId, runOn, inferenceConfigKey(inf), prec, currentPresetKey(runOn, inf, false)) : null;
 
     const doExport = () => {
       const all = items.peek(), exportItems = qa.kind === 'all' ? all : filterBatchItems(all, qa, fSnap, hidden).map((e) => e.item);
@@ -411,7 +427,7 @@ export function useBatchSession(o: UseBatchSessionInput) {
 
     const cutIndices = items.peek().map((it, idx) => (it.status === 'done' && needsCandidateRefresh(it.pred, fSnap.conf, fSnap.perClassConf, runOn) ? idx : -1)).filter((i) => i >= 0);
     if (!cutIndices.length || !modelId || !key) return void doExport();
-    const ctx: RunCtx = { id: modelId, on: runOn, localFile: runOn !== 'server' ? (o.localWeights.peek().get(modelId) ?? null) : null, inf, prec, conf: fSnap.conf, pcc: fSnap.perClassConf };
+    const ctx: RunCtx = { id: modelId, on: runOn, localFile: runOn !== 'server' ? (o.localWeights.peek().get(modelId) ?? null) : null, inf, prec, iouOverride: o.iouOverride ? untrack(() => o.iouOverride!()) : null, serverPresets: o.serverPresets ? untrack(() => o.serverPresets!()) : true, conf: fSnap.conf, pcc: fSnap.perClassConf };
     const ctrl = (exportCtrl = new AbortController());
     void (async () => {
       for (const idx of cutIndices) {
@@ -430,8 +446,8 @@ export function useBatchSession(o: UseBatchSessionInput) {
 
   let lastModelKey: string | null = null, lastLocalFile: File | null = null, lastThreshKey: string | null = null, lastCompare: boolean | null = null;
   effect(() => {
-    const id = o.modelId(), on = o.runOn.get(), f = activeLocalFile.get();
-    const nextKey = id ? batchPredKey(id, on, inferenceConfigKey(currentInference()), on !== 'server' && o.precision ? o.precision() : 'auto') : null;
+    const id = o.modelId(), on = o.runOn.get(), f = activeLocalFile.get(), inf = currentInference();
+    const nextKey = id ? batchPredKey(id, on, inferenceConfigKey(inf), on !== 'server' && o.precision ? o.precision() : 'auto', currentPresetKey(on, inf, true)) : null;
     if (lastModelKey !== null && (nextKey !== lastModelKey || f !== lastLocalFile)) untrack(() => { if (items.peek().length) invalidatePredictions(); });
     lastModelKey = nextKey; lastLocalFile = f;
   });
@@ -455,14 +471,14 @@ export function useBatchSession(o: UseBatchSessionInput) {
     exportableCount, summaryExportableCount, canRunAll, canExport, canExportSummary, classes: o.classes,
     loadFiles, selectIndex, setQaFilter, step, runAll, stopRunAll, clear,
     wasStoppedFor: (s: Source) => stoppedKey !== null && stoppedKey === sourceImageKey(s),
-    getCachedPred: (modelId: string, s: Source, runOn: RunOn, inferenceKey = 'standard'): Prediction | null => {
+    getCachedPred: (modelId: string, s: Source, runOn: RunOn, inferenceKey = 'standard', presetKey?: string): Prediction | null => {
       const item = items.peek()[findItemIndex(s)];
-      return item?.pred && item.predKey === batchPredKey(modelId, runOn, inferenceKey, currentPrecision(runOn)) ? item.pred : null;
+      return item?.pred && item.predKey === batchPredKey(modelId, runOn, inferenceKey, currentPrecision(runOn), presetKey) ? item.pred : null;
     },
-    recordSingleResult: (s: Source, modelId: string, runOn: RunOn, pred: Prediction | null, err: unknown, inferenceKey = 'standard') => {
+    recordSingleResult: (s: Source, modelId: string, runOn: RunOn, pred: Prediction | null, err: unknown, inferenceKey = 'standard', presetKey?: string) => {
       const idx = findItemIndex(s);
       if (idx < 0) return;
-      if (pred) updateItem(idx, { pred, predKey: batchPredKey(modelId, runOn, inferenceKey, currentPrecision(runOn)), status: 'done', error: null });
+      if (pred) updateItem(idx, { pred, predKey: batchPredKey(modelId, runOn, inferenceKey, currentPrecision(runOn), presetKey), status: 'done', error: null });
       else if (err) updateItem(idx, { pred: null, predKey: null, status: 'error', error: errorText(err) });
     },
     recordSingleBusy: (s: Source, busy: boolean) => {

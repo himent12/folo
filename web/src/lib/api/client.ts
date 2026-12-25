@@ -5,7 +5,8 @@ import type {
   BenchResult, Box, CliCommand, CloudConnection, CloudInstance, CloudOfferList, CloudProvider, ConnectCloud,
   CreateBench, CreateDataset, CreateLabelJob, CreateRlEnvRequest, CreateRunOptions, CreateSyntheticDataset, CreateWorldRun,
   CreateWorldSession, Dataset, DatasetImages, DatasetImagesQuery, DatasetIssues, DatasetIssuesQuery, DesignBench,
-  ExportFormat, ExportResult, GenerateRlEnvsRequest, GenerateRlEnvsResponse, Health, LabelAgent, LabelDatasetRequest,
+  ExportFormat, ExportResult, GenerateRlEnvsRequest, GenerateRlEnvsResponse, Health, InferenceProfileReport, InferenceProfileRequest,
+  LabelAgent, LabelDatasetRequest,
   LabelEventMap, LabelImage, LabelImagePage, LabelImagesAdded, LabelImagesQuery, LabelJob, LabelSplitSummary, LogLine, Model, ModelEval,
   OnnxSwitches, PredictInput, PredictOptions, Prediction, QueueRequest, RegisterRlBaseModel, RegisterWorldDataset,
   RlBaseModel, RlEnv, RlEnvsQuery, RlEventMap, RlPolicy, RlRun, RlRunConfig, RlRunMetrics, Run, RunEstimate, RunEventMap,
@@ -208,6 +209,7 @@ export interface Api {
   models(signal?: AbortSignal): Promise<Model[]>;
   model(id: string, signal?: AbortSignal): Promise<Model>;
   modelEval(id: string, signal?: AbortSignal): Promise<ModelEval>;
+  profileModel?(id: string, body?: InferenceProfileRequest, signal?: AbortSignal): Promise<InferenceProfileReport>;
   valModel?(body: ValRequest, signal?: AbortSignal): Promise<ValReport>;
   exportModel(id: string, format: ExportFormat, switches?: OnnxSwitches): Promise<ExportResult>;
   onnxFile(id: string, switches: OnnxSwitches, signal?: AbortSignal): Promise<File>;
@@ -461,6 +463,7 @@ export class HttpApi implements Api {
     return this.#archs.recordModelProbe(m, isArch(headerArch) ? headerArch : null);
   }
   modelEval = (id: string, signal?: AbortSignal) => this.#get<ModelEval>(this.#p('/models', id, '/eval'), signal);
+  profileModel = (id: string, body: InferenceProfileRequest = {}, signal?: AbortSignal) => this.#post<InferenceProfileReport>(this.#p('/models', id, '/profile'), body, signal);
   valModel = (body: ValRequest, signal?: AbortSignal) => this.#post<ValReport>('/val', body, signal);
   exportModel = (id: string, format: ExportFormat, switches?: OnnxSwitches) => this.#post<ExportResult>(this.#p('/models', id, '/export'), format === 'onnx' && switches ? { format, ...switches } : { format });
   modelWeights = (id: string, signal?: AbortSignal, format: WeightsFormat = 'f16') => this.#fetchBinary(this.#p('/models', id, `/weights${format === 'stored' ? '' : '?format=f16'}`), 'the model', (r) => r.arrayBuffer(), signal);
@@ -501,14 +504,17 @@ export class HttpApi implements Api {
     if (input.kind === 'file') {
       const fd = new FormData();
       fd.set('image', input.file); fd.set('model_id', opts.model_id);
-      for (const k of ['conf', 'iou', 'max_det'] as const) if (opts[k] !== undefined) fd.set(k, String(opts[k]));
+      for (const k of ['preset', 'conf', 'iou', 'max_det', 'rect', 'fusion', 'fusion_iou', 'score', 'nms_kind', 'iou_alpha', 'refine_edges'] as const) {
+        if (opts[k] !== undefined) fd.set(k, String(opts[k]));
+      }
       for (const k of ['tile', 'tta'] as const) if (opts[k] !== undefined) fd.set(k, JSON.stringify(opts[k]));
       return this.#post<Prediction>('/predict', fd, signal);
     }
-    return this.#post<Prediction>('/predict', {
-      model_id: opts.model_id, dataset_id: input.dataset_id, image_id: input.image_id, conf: opts.conf, iou: opts.iou, max_det: opts.max_det,
-      ...(opts.tile !== undefined ? { tile: opts.tile } : {}), ...(opts.tta !== undefined ? { tta: opts.tta } : {}),
-    }, signal);
+    const body: Record<string, unknown> = { model_id: opts.model_id, dataset_id: input.dataset_id, image_id: input.image_id };
+    for (const k of ['preset', 'conf', 'iou', 'max_det', 'rect', 'fusion', 'fusion_iou', 'score', 'nms_kind', 'iou_alpha', 'refine_edges', 'tile', 'tta'] as const) {
+      if (opts[k] !== undefined) body[k] = opts[k];
+    }
+    return this.#post<Prediction>('/predict', body, signal);
   }
 
   // ---------- Cloud compute ----------

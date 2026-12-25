@@ -75,7 +75,10 @@ fn play_timing_panel(
                     col(2.)
                         .grow_min0()
                         .child(label_med(t, if simulated { "Simulated latency" } else { "Latency" }))
-                        .child(muted_wrap(t, subtitle).tnum()),
+                        .child(muted_wrap(t, subtitle).tnum())
+                        .when_some(p.effective.as_deref(), |d, eff| {
+                            d.child(muted_wrap(t, super::format_effective_summary(eff)).tnum())
+                        }),
                 )
                 .child(metric(t, format!("{:.1}", p.timing.total_ms), "ms", ty::LG, ty::SM)),
         )
@@ -263,7 +266,8 @@ impl FoloApp {
             window,
             cx,
         );
-        let tight = window.viewport_size().height < px(700.);
+        // Leave the first detection rows visible below the effective settings on laptop screens.
+        let tight = window.viewport_size().height < px(900.);
         let field = |label: &str, value: String, control: AnyElement, help: AnyElement| {
             row(10.)
                 .child(row(4.).w_fix(92.).child(label_med(&t, label.to_string())).child(help))
@@ -284,10 +288,10 @@ impl FoloApp {
         let per_class_toggle = (!no_models).then(|| self.play_per_class_toggle(&t, window, cx));
         let per_class_drawer = if !no_models { self.play_per_class_drawer(&t, window, cx) } else { None };
         let run_on = self.run_on(window, cx);
-        let controls = col(if tight { 8. } else { 12. })
+        let controls = col(if tight { 4. } else { 8. })
             .pad_xy(16., if tight { 10. } else { 16. })
             .child(
-                col(8.)
+                col(if tight { 4. } else { 8. })
                     .child(
                         row(6.)
                             .when(compare_on, |d| d.child(badge(&t, "A", Tone::Accent)))
@@ -343,7 +347,35 @@ impl FoloApp {
                 } else {
                     field("NMS IoU", format!("{:.2}", self.play_iou), iou.into_any_element(), iou_help)
                 };
+                let iou_note = (!e2e_controls)
+                    .then(|| {
+                        if self.play_iou_override {
+                            Some(
+                                between(6.)
+                                    .h(px(20.))
+                                    .child(text(ty::XS, t.text_tertiary).child("Manual IoU override"))
+                                    .child(self.play_ctx(window, cx).link(
+                                        &t,
+                                        "play-iou-reset",
+                                        "Reset to preset",
+                                        -4.,
+                                        |this, w, cx| {
+                                            this.reset_play_iou_override(cx);
+                                            this.focus_key("play-iou", w, cx);
+                                        },
+                                    ))
+                                    .into_any_element(),
+                            )
+                        } else {
+                            self.play_iou_hint().map(|hint| {
+                                text(ty::XS, t.text_tertiary).tnum().child(hint).into_any_element()
+                            })
+                        }
+                    })
+                    .flatten();
+                let preset_controls = self.play_preset_controls(window, cx);
                 d.child(run_on)
+                    .child(preset_controls)
                     .child(self.play_inference_controls(window, cx))
                     .when(
                         self.prediction_truncated(false)
@@ -359,6 +391,7 @@ impl FoloApp {
                     .child(between(6.).h(px(22.)).children(per_class_toggle).children(best_el))
                     .children(per_class_drawer)
                     .child(nms_row)
+                    .children(iou_note)
             });
 
         let active = self.play_active(window, cx);

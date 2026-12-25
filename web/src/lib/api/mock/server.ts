@@ -1,12 +1,15 @@
 // Mock server base: scenarios, throughput table, shared state, scheduler, and System / Datasets / Models / Cloud endpoints.
 
 import { ApiError, f16FileName, onnxFileName } from '../client';
-import type {
-  Arch, BenchmarkReport, BenchmarkRequest, Capabilities, CloudConnection, CloudInstance, CloudOffer, CloudOfferList,
-  CloudProvider, Confidence, ConnectCloud, CreateDataset, CreateSyntheticDataset, Dataset, DatasetImages,
-  DatasetImagesQuery, DatasetIssues, DatasetIssuesQuery, EstimatePhase, ExportFormat, ExportResult, GpuPool, Health,
-  InferThroughput, IssueCounts, Model, ModelEval, OnnxSwitches, Rate, RunEstimate, Split, SystemInfo, ThroughputSource,
-  ThroughputTable, TrainConfig, TrainThroughput, ValReport, ValRequest,
+import {
+  FEATURE_INFERENCE_PRESETS, FEATURE_INFERENCE_PROFILE,
+  type Arch, type BenchmarkReport, type BenchmarkRequest, type Capabilities, type CloudConnection, type CloudInstance,
+  type CloudOffer, type CloudOfferList, type CloudProvider, type Confidence, type ConnectCloud, type CreateDataset,
+  type CreateSyntheticDataset, type Dataset, type DatasetImages, type DatasetImagesQuery, type DatasetIssues,
+  type DatasetIssuesQuery, type EffectiveInference, type EstimatePhase, type ExportFormat, type ExportResult,
+  type GpuPool, type Health, type InferencePreset, type InferenceTask, type InferThroughput, type IssueCounts,
+  type Model, type ModelEval, type OnnxSwitches, type Rate, type RunEstimate, type Split, type SystemInfo,
+  type ThroughputSource, type ThroughputTable, type TrainConfig, type TrainThroughput, type ValReport, type ValRequest,
 } from '../types';
 import { FOLO2_FEATURE } from '../../arch';
 import { BENCH_FEATURE, BENCH_GENERATED_FEATURE } from '../../bench/rules';
@@ -238,6 +241,68 @@ interface MockState {
   connections: CloudConnection[]; cloudOn: boolean; unplugged: boolean; ampRefused: boolean;
 }
 
+export function mockEffectiveInference(
+  m: Model,
+  task: InferenceTask,
+  opts: {
+    preset?: InferencePreset | null; conf?: number; iou?: number; max_det?: number; imgsz?: number; rect?: boolean;
+    fusion?: string; fusion_iou?: number; score?: string; nms_kind?: string; nms_sigma?: number | null;
+    iou_alpha?: number; refine_edges?: boolean; multi_view?: 'sahi' | 'tta' | null;
+  } = {},
+): EffectiveInference {
+  const hasLegacyPostproc = opts.iou !== undefined || opts.fusion !== undefined || opts.fusion_iou !== undefined
+    || opts.score !== undefined || opts.nms_kind !== undefined || opts.iou_alpha !== undefined || opts.refine_edges !== undefined;
+  const rawLegacy = opts.preset == null && hasLegacyPostproc;
+  const preset: InferencePreset | undefined = rawLegacy ? undefined : (opts.preset ?? 'balanced');
+  const isCoco = m.classes.length === 80 && m.classes[0] === 'person' && m.classes[79] === 'toothbrush' && m.source === 'published';
+  const isO2o = m.head === 'o2o';
+  const iouHead = m.arch.startsWith('folo2-');
+  const tier = isO2o ? 'o2o' : iouHead ? 'iou_head' : isCoco ? 'coco_o2m' : 'custom_o2m';
+  const defaultIou = tier === 'coco_o2m' && preset === 'balanced' || (tier === 'coco_o2m' || tier === 'custom_o2m') && preset === 'accurate' ? 0.78 : 0.7;
+  const defaultFusion = rawLegacy || isO2o || preset === 'fast' ? 'none' : 'sebf';
+  const defaultScore = rawLegacy || isO2o || iouHead || preset === 'fast' ? 'none' : isCoco ? 'dfl-rank' : preset === 'accurate' ? 'dfl-loop' : 'none';
+  const fusion = opts.fusion ?? defaultFusion;
+  const fusionIou = opts.fusion_iou ?? 0.75;
+  const score = opts.score ?? defaultScore;
+  const nmsKind = opts.nms_kind ?? 'standard';
+  const nmsSigma = nmsKind === 'soft_gaussian' || nmsKind === 'matrix_gaussian' ? (opts.nms_sigma ?? 0.5) : undefined;
+  const iouAlpha = opts.iou_alpha ?? 0.5;
+  const notes: string[] = [];
+  let refineEdges = opts.refine_edges ?? (tier === 'coco_o2m' && preset === 'accurate');
+  if (refineEdges && opts.multi_view) {
+    refineEdges = false;
+    notes.push(`edge refinement skipped for ${opts.multi_view === 'sahi' ? 'tiled' : 'tta'} inference`);
+  }
+  if (!rawLegacy) {
+    if (tier === 'iou_head' && preset !== 'fast') notes.push('SEBF preserves native iou_head scoring');
+    else if (tier === 'custom_o2m' && preset === 'balanced') notes.push('custom checkpoint uses model-free SEBF without COCO score calibration');
+    else if (tier === 'custom_o2m' && preset === 'accurate') notes.push('custom checkpoint uses analytical DFL-Loop without COCO edge refinement');
+    else if (isO2o && preset !== 'fast') notes.push('end-to-end o2o head uses NMS-free top-k selection');
+  }
+  const overrides: string[] = [];
+  const defaultConf = task === 'val' ? 0.001 : 0.25;
+  const conf = opts.conf ?? defaultConf;
+  const iou = opts.iou ?? defaultIou;
+  const maxDet = opts.max_det ?? 300;
+  const rect = opts.rect ?? (task === 'predict');
+  if (opts.conf !== undefined && Math.abs(opts.conf - defaultConf) > 1e-6) overrides.push('conf');
+  if (opts.iou !== undefined && Math.abs(opts.iou - defaultIou) > 1e-6) overrides.push('iou');
+  if (opts.max_det !== undefined && opts.max_det !== 300) overrides.push('max_det');
+  if (opts.rect !== undefined && opts.rect !== (task === 'predict')) overrides.push('rect');
+  if (opts.fusion !== undefined && opts.fusion !== defaultFusion) overrides.push('fusion');
+  if (opts.score !== undefined && opts.score !== defaultScore) overrides.push('score');
+  if (opts.nms_kind !== undefined && opts.nms_kind !== 'standard') overrides.push('nms_kind');
+  if (opts.refine_edges !== undefined) overrides.push('refine_edges');
+  return {
+    ...(preset !== undefined ? { preset } : {}),
+    task, imgsz: opts.imgsz ?? m.imgsz, rect, conf, iou, max_det: maxDet,
+    multi_label: task === 'val', head: isO2o ? 'o2o' : 'o2m', fusion, fusion_iou: fusionIou,
+    score, nms_kind: nmsKind, ...(nmsSigma !== undefined ? { nms_sigma: nmsSigma } : {}), iou_alpha: iouAlpha,
+    refine_edges: refineEdges, checkpoint_profile: tier,
+    ...(overrides.length ? { overrides } : {}), ...(notes.length ? { notes } : {}),
+  };
+}
+
 export class MockServer {
   readonly mock = true;
   protected readonly state: MockState;
@@ -342,7 +407,7 @@ export class MockServer {
         features: [
           ...(this.scenario === 'no-throughput'
             ? ['export_onnx_switches', 'queue_control', 'weights_onnx']
-            : ['export_onnx_switches', 'export_dynamic_axes', 'queue_control', 'weights_onnx', 'throughput', 'run_estimate', 'benchmark', 'run_cli', 'threshold_calibration', FOLO2_FEATURE]),
+            : ['export_onnx_switches', 'export_dynamic_axes', 'queue_control', 'weights_onnx', 'throughput', 'run_estimate', 'benchmark', 'run_cli', 'threshold_calibration', FEATURE_INFERENCE_PRESETS, FEATURE_INFERENCE_PROFILE, FOLO2_FEATURE]),
           ...(this.scenario === 'no-wasm' ? [] : ['web_wasm']),
           ...(this.labeling() ? [LABEL_FEATURE, 'label_job_expect', 'label_provenance', 'label_video_splits', 'label_random_holdout_guard'] : []),
           ...(this.benching() ? [BENCH_FEATURE, BENCH_GENERATED_FEATURE] : []),
@@ -572,7 +637,14 @@ export class MockServer {
         timing: { total_s: r3(images * 0.012), per_image_ms: 12 },
         ...(this.scenario === 'no-throughput'
           ? {}
-          : { thresholds: { global: { best_conf: globalConf, best_f1: gF1, precision: gP, recall: gR }, macro_f1: r4(Math.max(gF1, mean(perClassCal.map((c) => c.best_f1)))), per_class: perClassCal } }),
+          : {
+              effective: mockEffectiveInference(m, 'val', {
+                preset: body.preset, conf: body.conf, iou: body.iou, max_det: body.max_det, imgsz: body.imgsz ?? undefined, rect: body.rect,
+                fusion: body.fusion, fusion_iou: body.fusion_iou, score: body.score, nms_kind: body.nms_kind,
+                iou_alpha: body.iou_alpha, refine_edges: body.refine_edges,
+              }),
+              thresholds: { global: { best_conf: globalConf, best_f1: gF1, precision: gP, recall: gR }, macro_f1: r4(Math.max(gF1, mean(perClassCal.map((c) => c.best_f1)))), per_class: perClassCal },
+            }),
       };
     }, 180);
   }
