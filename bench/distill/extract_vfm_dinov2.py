@@ -363,6 +363,9 @@ class FvfmWriter:
         }
         self._meta_tmp.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8", newline="\n")
         try:
+            # Remove any existing meta.json before replacing features.bin so an interruption
+            # mid-overwrite cannot leave new features paired with an old file list.
+            (self.output_dir / "meta.json").unlink(missing_ok=True)
             os.replace(self._bin_tmp, self.output_dir / "features.bin")
             os.replace(self._meta_tmp, self.output_dir / "meta.json")
         finally:
