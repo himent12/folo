@@ -89,8 +89,8 @@ to grade models on your own images.
 
 ## The engineering notebooks
 
-[notes/](notes/README.md) holds the maintainers' agent process, the optimisation notebooks behind the benchmark
-numbers, negative results and the dogfooding reports. They are not needed to use FOLO.
+[notes/](notes/README.md) holds the maintainers' agent process, active technical notes, and the optimisation notebooks
+behind the benchmark numbers, negative results included. They are not needed to use FOLO.
 
 ## A reading order for a new contributor
 

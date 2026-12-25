@@ -114,7 +114,7 @@ Check the data before you spend GPU time on it:
 ```sh
 folo dataset check my-data --fix-dry-run   # every broken label, corrupt image, duplicate, out-of-range box; exit 1 if any
 folo dataset stats my-data                 # class balance, box sizes, boxes per image
-folo dataset convert my-coco my-yolo --to yolo   # convert YOLO, COCO, or Pascal VOC to YOLO or COCO (images copied unchanged)
+folo dataset convert my-coco my-yolo --to yolo   # convert between YOLO, COCO, and Pascal VOC (images copied unchanged)
 ```
 
 Then train. The defaults follow [MODEL.md](MODEL.md) §8: 100 epochs, batch 16, 640 px, `--optimizer auto`, mosaic
@@ -232,8 +232,8 @@ folo serve                      # http://127.0.0.1:7878
   for labeled shapes. The bolt, nut and washer illustrate how boxes work. Switch **Show boxes** off to see the
   original image. Studio and Desktop both keep this example local and separate from your training data.
 - **Server folders.** In Studio or Desktop, enter the path as the server sees it. Desktop’s **Browse**
-  fills in a folder on this computer. Choose **Auto**, **YOLO**, **COCO** or **VOC** and optionally give the dataset
-  a name. A rejected path stays in the form so you can correct it.
+  fills in a folder on this computer. Choose **Auto** (which detects YOLO, COCO, and Pascal VOC folders), **YOLO**, or
+  **COCO**, and optionally give the dataset a name. A rejected path stays in the form so you can correct it.
 - **Train and inspect.** Open a dataset and choose **Train on this dataset**. Follow validation scores on Overview.
   **So far** focuses on measured epochs. **All** shows the planned run. Open the run for validation samples,
   per-class mAP and logs, then try a saved model on a new image in the Playground.

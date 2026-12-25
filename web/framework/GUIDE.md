@@ -37,10 +37,10 @@ property read (`props.x`, `obj.y`).
   `import { signal, computed, effect, For, Show, css, ... } from 'fw'`.
 
 **Case sensitivity.** Windows and macOS disks ignore case, and module resolution tries `.ts` before `.tsx`:
-`$lib/ui/Field` would load `field.ts` there (and `Field.tsx` on Linux). Whenever a component has a lowercase `.ts` twin
-in the same folder, import it with its `.tsx` extension: `import Field from '$lib/ui/Field.tsx'` (`tsconfig.json`
-allows `.tsx` imports). The fw Vite plugin makes a case-mismatched import a build error with the fix in the message, so
-the wrong module is never picked silently.
+if a folder had both `Field.tsx` and `field.ts`, importing `$lib/ui/Field` would load `field.ts` there (and `Field.tsx`
+on Linux). Whenever a component has a lowercase `.ts` twin in the same folder, import it with its `.tsx` extension:
+`import Field from '$lib/ui/Field.tsx'` (`tsconfig.json` allows `.tsx` imports). The fw Vite plugin makes a
+case-mismatched import a build error with the fix in the message, so the wrong module is never picked silently.
 
 ## 2. State, computed values, and effects
 
@@ -405,7 +405,7 @@ unmount();
 - To test reactive prop updates, read a signal inside the JSX passed to `render`:
   `const v = signal('a'); render(() => <X value={v.get()} />); v.set('b'); flush();`
 - To build snippet fixtures from raw HTML strings, use `fromHTML`: `() => fromHTML('<b>x</b>')`, or with an accessor
-  argument `(why: () => string) => fromHTML(\`<i>\${why()}</i>\`)`.
+  argument ``(why: () => string) => fromHTML(`<i>${why()}</i>`)``.
 
 ## 11. Pitfalls checklist
 
