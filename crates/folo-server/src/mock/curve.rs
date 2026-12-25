@@ -49,7 +49,14 @@ pub(super) struct Curve {
 }
 
 impl Curve {
-    pub(super) fn new(seed: u64, quality: f32, nc: usize, config: &TrainConfig, spe: u64) -> Curve {
+    pub(super) fn new(
+        seed: u64,
+        quality: f32,
+        nc: usize,
+        config: &TrainConfig,
+        arch_name: &str,
+        spe: u64,
+    ) -> Curve {
         let scale = (640.0 / config.imgsz.max(32) as f32).powi(2);
         Curve {
             seed,
@@ -58,7 +65,7 @@ impl Curve {
             epochs: config.epochs,
             spe,
             lr0: config.lr0,
-            ips: arch_spec(config.arch).2 * scale,
+            ips: arch_spec_name(arch_name, config.arch).2 * scale,
             batch: config.batch,
             close_mosaic: config.augment.close_mosaic,
         }
@@ -243,7 +250,7 @@ mod tests {
 
     #[test]
     fn curves_are_plausible() {
-        let c = Curve::new(1, 0.7, 3, &config(100), 50);
+        let c = Curve::new(1, 0.7, 3, &config(100), "folo-n", 50);
         assert!(c.lr(1) < c.lr(100) && (c.lr(150) - 0.01).abs() < 1e-4 && c.lr(5000) < 0.0002);
         let (e1, e100) = (c.epoch(1, 1.0), c.epoch(100, 1.0));
         let l = &e100.train_loss;
@@ -258,7 +265,7 @@ mod tests {
 
     #[test]
     fn live_clock_phases_and_stop() {
-        let curve = Curve::new(2, 0.5, 1, &config(10), 10);
+        let curve = Curve::new(2, 0.5, 1, &config(10), "folo-n", 10);
         let mut clock = LiveClock::new(1.0, 2.0, 3.0, true, 0.0);
         let t0 = clock.origin;
         let at = |c: &mut LiveClock, s: f64| c.snap(&curve, t0 + Duration::from_secs_f64(s));
@@ -276,7 +283,7 @@ mod tests {
 
     #[test]
     fn stop_sequence() {
-        let curve = Curve::new(2, 0.5, 1, &config(10), 10);
+        let curve = Curve::new(2, 0.5, 1, &config(10), "folo-n", 10);
         let mut clock = LiveClock::new(1.0, 0.0, 100.0, false, 0.0);
         let t0 = clock.origin;
         clock.stop_at = Some(5.0);

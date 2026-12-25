@@ -247,7 +247,8 @@ impl MockStore {
     }
 
     pub(super) fn estimate_run_impl(&self, config: TrainConfig, options: RunOptions) -> Result<RunEstimate> {
-        let (config, options, ds, offer) = self.prepare_run(config, options, false)?;
+        let super::PreparedRun { config, options, ds, offer, .. } =
+            self.prepare_run(config, options, false)?;
         let (meta, splits) = (ds.meta(), ds.meta().splits);
         let aug =
             folo_data::AugmentConfig { close_mosaic: config.augment.close_mosaic, ..Default::default() };

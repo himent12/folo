@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 use folo_api::{
     Arch, BBox, BestEpoch, Capabilities, DatasetFormat, DatasetIssue, EffectiveInference, Epoch,
     ExportFormat, GpuInfo, Head, InferencePreset, InferenceTask, IssueCounts, IssueSeverity, LogLine, Loss,
-    ModelMetrics, ModelPrecision, ModelSource, Run, RunStatus, Split, Splits, Step, TrainConfig, TrainedWith,
-    ValMetrics,
+    ModelMetrics, ModelPrecision, ModelSource, ModelV2Config, Run, RunStatus, Split, Splits, Step,
+    TrainConfig, TrainedWith, ValMetrics,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -419,6 +419,7 @@ dto_structs! {
         #[serde(skip_serializing_if = "Option::is_none")] pub fused: Option<bool>,
         #[serde(skip_serializing_if = "Option::is_none")] pub source: Option<ModelSource>,
         #[serde(skip_serializing_if = "Option::is_none")] pub about: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")] pub v2: Option<ModelV2Config>,
     }
     /// CPU SIMD capabilities and active INT8 Q8 kernel tier.
     CpuSimdInfo {

@@ -608,3 +608,116 @@ fn legacy_predict_and_val_forward_without_capability_probe() {
             .unwrap_err(),
     );
 }
+
+#[test]
+fn folo2_cloud_train_list_models_v2_metadata_and_estimate_resource() {
+    let seen_runs = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let seen_est = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let (runs_c, est_c) = (Arc::clone(&seen_runs), Arc::clone(&seen_est));
+    let mut m_v2 = model_json("folo-s", "folo-s", Some("folo2-s"), 1024);
+    m_v2["v2"] = json!({
+        "spec": 3, "plus": true, "iou_head": false, "spd_stem": true, "fullpad": true,
+        "fdr_loops": 1, "mhc_neck": true
+    });
+    let m_v2_list = m_v2.clone();
+    let srv = MockApi::raw(move |req, body, _| match req {
+        "GET /api/health" => Reply::json(
+            "200 OK",
+            health_json(false, &[FEATURE_FOLO2_ARCH, folo_api::FEATURE_CLOUD, folo_api::FEATURE_COLAB_SWARM]),
+        ),
+        "GET /api/datasets/ds_1" => Reply::json(
+            "200 OK",
+            json!({
+                "id": "ds_1", "name": "t", "path": "/tmp/t", "format": "yolo", "classes": ["c"],
+                "splits": { "train": 4, "val": 2, "test": 0 }, "total_images": 6, "total_boxes": 6,
+                "size_bytes": 100, "created": "2026-11-27T00:00:00Z"
+            })
+            .to_string(),
+        ),
+        "GET /api/models" => Reply::json("200 OK", json!({ "models": [m_v2_list] }).to_string()),
+        "GET /api/models/folo-s" => Reply::json("200 OK", m_v2.to_string()).header("x-folo-arch: folo2-s"),
+        "POST /api/runs" => {
+            let v: Value = serde_json::from_str(body).unwrap();
+            runs_c.lock().unwrap().push(v.clone());
+            Reply::json(
+                "201 Created",
+                run_json(
+                    "run_v2c",
+                    "queued",
+                    json!({ "dataset_id": "ds_1", "arch": "folo-s", "weights": "folo-s", "compute": v["compute"] }),
+                    None,
+                ),
+            )
+        }
+        "POST /api/runs/estimate" => {
+            let v: Value = serde_json::from_str(body).unwrap();
+            est_c.lock().unwrap().push(v);
+            Reply::json(
+                "200 OK",
+                json!({
+                    "device": "cpu", "device_name": "CPU",
+                    "train_images": 10, "val_images": 2, "batches_per_epoch": 5, "epochs": 1,
+                    "phases": [], "val_imgs_per_s": 10.0, "startup_s": 0.1,
+                    "est_epoch_s": 1.0, "est_total_s": 1.1,
+                    "est_total_s_low": 0.8, "est_total_s_high": 1.4,
+                    "source": "reference", "confidence": "low",
+                    "basis": {
+                        "source": "reference", "arch": "folo-s", "imgsz": 640, "batch": 16, "amp": false,
+                        "measured_on": "CPU", "samples": 0, "updated": null, "exact": false, "note": "ref"
+                    },
+                    "val_source": "reference", "est_peak_vram_bytes": null, "vram_source": null
+                })
+                .to_string(),
+            )
+        }
+        other => panic!("unexpected: {other}"),
+    });
+
+    let p = Arc::new(HttpStore::new(&srv.base, None));
+    let home = folo_test_support::TestDir::new("mcp-folo2-cloud");
+    let mcp = crate::server::FoloMcp::new(
+        p.clone(),
+        Some(p),
+        crate::Options {
+            data_dir: home.to_path_buf(),
+            read_only: false,
+            confine: false,
+            device: "cpu".into(),
+            published_weights: None,
+        },
+    );
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+
+    // 1. list_models surfaces full v2 structural metadata over proxy.
+    let listed = rt.block_on(mcp.inner.list_models(crate::types::PageArgs::default())).unwrap();
+    let item = &listed.value["items"][0];
+    assert_eq!(
+        (&item["arch_name"], &item["v2"]["plus"], &item["v2"]["fdr_loops"], &item["v2"]["mhc_neck"]),
+        (&json!("folo2-s"), &json!(true), &json!(1), &json!(true))
+    );
+
+    // 2. Cloud train from published folo-s (folo2-s, fdr_loops=1, mhc_neck=true) forwards arch: folo2-s + compute.
+    let res = rt
+        .block_on(mcp.inner.train(obj(json!({
+            "dataset_id": "ds_1",
+            "weights": "folo-s",
+            "epochs": 2,
+            "compute": { "connection_id": "cc_1", "offer_id": "cpu", "swarm_size": 2 }
+        }))))
+        .unwrap();
+    assert!(res.summary.contains("folo2-s"), "{}", res.summary);
+    let sent = &seen_runs.lock().unwrap()[0];
+    assert_eq!(
+        (&sent["arch"], &sent["weights"], &sent["compute"]["swarm_size"]),
+        (&json!("folo2-s"), &json!("folo-s"), &json!(2))
+    );
+
+    // 3. folo://estimate/{ds}?arch=folo2-s forwards arch: folo2-s via estimate_run_with_options,
+    //    and gates cleanly on FEATURE_FOLO2_ARCH for older servers.
+    let (cfg, opts) =
+        crate::resources::estimate_config("ds_1", &[("arch".into(), "folo2-s".into())]).unwrap();
+    let store_ref = HttpStore::new(&srv.base, None);
+    store_ref.estimate_run_with_options(cfg.clone(), opts.clone()).unwrap();
+    assert_eq!(seen_est.lock().unwrap()[0]["arch"], json!("folo2-s"));
+    assert_not_impl(old_proxy().estimate_run_with_options(cfg, opts).unwrap_err());
+}

@@ -58,6 +58,13 @@ impl Runs {
                         _ => {}
                     }
                 }
+                if file.arch_override.is_none()
+                    && let Some(arch) = crate::cli::recorded_arch(&d)
+                    && arch.starts_with("folo2-")
+                    && crate::store::check_arch_override(Some(&arch)).is_ok()
+                {
+                    file.arch_override = Some(arch);
+                }
                 file.run.queue_position = None;
                 let e = RunEntry::new(file.run.id.clone(), d, file);
                 {
@@ -292,5 +299,27 @@ mod tests {
         runs.enqueue(&e, attempt2).unwrap();
         assert!(runs.queue.lock().unwrap().runs.is_empty() && !e.claim(attempt2));
         runs.shutdown(None);
+    }
+
+    #[test]
+    fn open_backfills_missing_folo2_arch_override_from_recorded_config() {
+        let (dir, runs) = test_runs("runs-open-v2-backfill");
+        let e = sample_run(&runs, "legacy-v2");
+        let id = e.id().to_string();
+        let run_dir = e.dir.clone();
+        runs.stop(&id).unwrap();
+        runs.shutdown(None);
+        // Simulate an older run.json lacking `arch_override` paired with a folo2 config.json.
+        std::fs::write(
+            run_dir.join("config.json"),
+            serde_json::json!({ "train": { "arch": "folo2-s" } }).to_string(),
+        )
+        .unwrap();
+        let reopened = Runs::open(
+            dir.to_path_buf(),
+            Arc::new(crate::throughput::Throughput::in_memory(Default::default())),
+        );
+        assert_eq!(reopened.get(&id).unwrap().arch_override().as_deref(), Some("folo2-s"));
+        reopened.shutdown(None);
     }
 }

@@ -466,8 +466,26 @@ async fn folo2_capability_estimate_cli_and_cloud_support_on_mock() {
     let mid = done.model_id.expect("mock folo2 model_id");
     let mj = assert_arch(&c, &mid, "folo2-n").await;
     assert_eq!(
-        (&mj["arch_name"], &mj["params"], &mj["flops_g"]),
-        (&json!("folo2-n"), &json!(1_980_992), &json!(5.43))
+        (&mj["arch_name"], &mj["params"], &mj["flops_g"], &mj["v2"]["spec"], &mj["v2"]["spd_stem"]),
+        (&json!("folo2-n"), &json!(1_980_992), &json!(5.43), &json!(3), &json!(true))
+    );
+    let (_, mock_w) = c.bytes(&format!("/api/models/{mid}/weights")).await;
+    let mock_wf = folo_nn::io::ModelFile::from_bytes(mock_w).unwrap();
+    assert!(mock_wf.metadata().config.is_v2(), "mock folo2 weights must be v2");
+    let (_, mock_f16) = c.bytes(&format!("/api/models/{mid}/weights?format=f16")).await;
+    let mock_f16_wf = folo_nn::io::ModelFile::from_bytes(mock_f16).unwrap();
+    assert!(
+        mock_f16_wf.metadata().config.is_v2()
+            && mock_f16_wf.metadata().dtype == folo_nn::io::FloatDType::F16
+            && mock_f16_wf.metadata().fused,
+        "mock folo2 ?format=f16 must return fused f16 v2 weights"
+    );
+    assert!(
+        c.get::<RunLogs>(&format!("/api/runs/{}/logs", run.id))
+            .await
+            .lines
+            .iter()
+            .any(|l| l.message.contains("training folo2-n"))
     );
     assert_eq!(
         c.get::<Value>("/api/models").await["models"]

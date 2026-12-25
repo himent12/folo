@@ -126,6 +126,58 @@ fn small_plus_catalog_uses_the_deeper_network_cost() {
     assert_eq!(cost(&meta), 5.11);
     meta.plus = false;
     assert_eq!(cost(&meta), 4.55);
+
+    // Frontier v2 structural config round-trips through FileMeta -> Model.v2 and profile_for_model.
+    let frontier_file = dir.join("frontier-v2.folo");
+    let mut fcfg = ModelConfig::new_v2("s", 2).unwrap();
+    (fcfg.plus, fcfg.iou_head, fcfg.spd_stem, fcfg.fullpad, fcfg.mal_bias_prior) =
+        (Some(true), Some(false), Some(true), Some(true), Some(true));
+    (
+        fcfg.fdr_loops,
+        fcfg.mhc_neck,
+        fcfg.wide_p5,
+        fcfg.spatial_pe,
+        fcfg.area_attn,
+        fcfg.aifi_layers,
+        fcfg.fdr_cls_ctx,
+    ) = (Some(1), Some(true), Some(true), Some(true), Some(true), Some(2), Some(true));
+    fcfg.max_channels = folo_nn::io::scale_row_v2_spec_wide("s", fcfg.spec, true).unwrap().2;
+    let fheader = Metadata::new(FileKind::Weights, fcfg, vec!["a".into(), "b".into()], 640).unwrap();
+    safetensors::write_file(
+        &frontier_file,
+        Some(&fheader.to_map()),
+        &[("layer.weight".into(), folo_core::Tensor::zeros([1]))],
+    )
+    .unwrap();
+    let fmeta = read_meta(&frontier_file).unwrap();
+    let fmodel = model_of("m_front".into(), "frontier".into(), &fmeta, None, None);
+    let v2 = fmodel.v2.expect("folo2 model carries v2 structural metadata");
+    assert_eq!(
+        v2,
+        folo_api::ModelV2Config {
+            spec: folo_nn::io::FOLO2_SPEC,
+            plus: true,
+            iou_head: false,
+            spd_stem: true,
+            fullpad: true,
+            mal_bias_prior: true,
+            fdr_loops: 1,
+            mhc_neck: true,
+            wide_p5: true,
+            spatial_pe: true,
+            area_attn: true,
+            aifi_layers: 2,
+            fdr_cls_ctx: true,
+        }
+    );
+    assert!(!checkpoint_profile_for_model(&fmodel, &fmeta.arch_name).has_iou_head);
+    let mut no_v2 = fmodel.clone();
+    no_v2.v2 = None;
+    assert!(!checkpoint_profile_for_model(&no_v2, &fmeta.arch_name).has_iou_head);
+    let mut with_iou = fmodel;
+    with_iou.v2.as_mut().unwrap().iou_head = true;
+    assert!(checkpoint_profile_for_model(&with_iou, &fmeta.arch_name).has_iou_head);
+    assert!(!checkpoint_profile_for_model(&with_iou, "folo-s").has_iou_head);
 }
 
 #[test]

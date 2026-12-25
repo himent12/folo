@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use folo_api::{
     CloudInstance, CloudPhase, Dataset, Epoch, LogLevel, LogLine, Model, ModelMetrics, ModelPrecision,
-    ModelSource, QueueEvent, ResolvedTrain, Run, RunCloud, RunEvent, RunMetrics, RunStatus, StatusEvent,
-    TrainConfig, TrainedWith,
+    ModelSource, ModelV2Config, QueueEvent, ResolvedTrain, Run, RunCloud, RunEvent, RunMetrics, RunStatus,
+    StatusEvent, TrainConfig, TrainedWith,
 };
 use tokio::sync::broadcast;
 
@@ -233,6 +233,7 @@ pub(super) struct SimRun {
     cloud: Option<SimCloud>,
     pub(super) auto_batch: AutoBatchOptions,
     pub(super) arch_override: Option<String>,
+    pub(super) v2: Option<ModelV2Config>,
 }
 
 impl SimRun {
@@ -246,11 +247,17 @@ impl SimRun {
         (user, timeline, options, cloud): (bool, Timeline, RunOptions, Option<SimCloud>),
     ) -> Self {
         let spe = steps_per_epoch(meta.splits.train, config.batch);
-        let curve = Curve::new(seed, quality, meta.classes.len(), &config, spe);
+        let eff_arch = options.arch.as_deref().unwrap_or(config.arch.as_str());
+        let curve = Curve::new(seed, quality, meta.classes.len(), &config, eff_arch, spe);
         let mut cfg = crate::engine::train_config_from_api(&config, options.arch.as_deref())
             .expect("mock configs are known");
         cfg.transfer = config.weights.is_some();
         let resolved = Some(cfg.resolved_train(meta.splits.train as usize, meta.classes.len()));
+        let v2 = options
+            .arch
+            .as_deref()
+            .is_some_and(|a| a.starts_with("folo2-"))
+            .then(ModelV2Config::compact_default);
         Self {
             id,
             config,
@@ -268,7 +275,15 @@ impl SimRun {
             cloud,
             auto_batch: options.auto_batch,
             arch_override: options.arch,
+            v2,
         }
+    }
+
+    pub(super) fn with_v2(mut self, v2: Option<ModelV2Config>) -> Self {
+        if v2.is_some() {
+            self.v2 = v2;
+        }
+        self
     }
 
     pub(super) fn cloud(&self) -> Option<&SimCloud> {
@@ -414,6 +429,7 @@ impl SimRun {
             source: Some(ModelSource::Run),
             about: None,
             path: None,
+            v2: self.v2,
         };
         (model, arch_name)
     }
@@ -533,14 +549,10 @@ impl SimRun {
 
     fn msg_start(&self) -> (LogLevel, String) {
         let c = &self.config;
+        let arch = self.arch_override.as_deref().unwrap_or(c.arch.as_str());
         let m = format!(
             "training {} on {}: {} epochs, batch {}, imgsz {}, {} steps/epoch",
-            c.arch.as_str(),
-            self.device,
-            c.epochs,
-            c.batch,
-            c.imgsz,
-            self.spe
+            arch, self.device, c.epochs, c.batch, c.imgsz, self.spe
         );
         (LogLevel::Info, m)
     }

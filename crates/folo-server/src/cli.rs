@@ -465,6 +465,13 @@ pub fn with_recorded_v2_recipe(
     pin!(opt "v2_iou_head", r.v2_iou_head, d.v2_iou_head);
     pin!(opt "v2_spd_stem", r.v2_spd_stem, d.v2_spd_stem);
     pin!(opt "v2_fullpad", r.v2_fullpad, d.v2_fullpad);
+    pin!(opt "v2_fdr_loops", r.v2_fdr_loops, d.v2_fdr_loops);
+    pin!(opt "v2_mhc_neck", r.v2_mhc_neck, d.v2_mhc_neck);
+    pin!(opt "v2_wide_p5", r.v2_wide_p5, d.v2_wide_p5);
+    pin!(opt "v2_spatial_pe", r.v2_spatial_pe, d.v2_spatial_pe);
+    pin!(opt "v2_area_attn", r.v2_area_attn, d.v2_area_attn);
+    pin!(opt "v2_aifi_layers", r.v2_aifi_layers, d.v2_aifi_layers);
+    pin!(opt "v2_fdr_cls_ctx", r.v2_fdr_cls_ctx, d.v2_fdr_cls_ctx);
     cmd.cli = shell_join(&cmd.argv);
     cmd
 }
@@ -763,5 +770,30 @@ mod tests {
         assert_eq!(r5_v2_t.argv.iter().filter(|a| a.starts_with("auto_rule=")).count(), 1);
         assert!(r5_v2_t.cli.ends_with("--set auto_rule=4"), "{}", r5_v2_t.cli);
         assert_eq!(with_auto_rule(v1_base.clone(), &c, Some(5)).cli, v1_base.cli);
+
+        let mut frontier = folo_vision::TrainConfig::for_arch("folo2-s");
+        frontier.v2_plus = Some(true);
+        frontier.v2_fdr_loops = Some(1);
+        frontier.v2_mhc_neck = Some(true);
+        frontier.v2_wide_p5 = Some(true);
+        frontier.v2_spatial_pe = Some(true);
+        frontier.v2_area_attn = Some(true);
+        frontier.v2_aifi_layers = Some(2);
+        frontier.v2_fdr_cls_ctx = Some(true);
+        write_cfg(&dir, serde_json::to_value(frontier).unwrap());
+        let s_base = with_arch(train_command(&c, "D:/coco", DatasetFormat::Coco, None), Some("folo2-s"));
+        let fcmd = with_recorded_v2_recipe(s_base, &c, Some("folo2-s"), &dir);
+        for needle in [
+            "v2_plus=true",
+            "v2_fdr_loops=1",
+            "v2_mhc_neck=true",
+            "v2_wide_p5=true",
+            "v2_spatial_pe=true",
+            "v2_area_attn=true",
+            "v2_aifi_layers=2",
+            "v2_fdr_cls_ctx=true",
+        ] {
+            assert!(fcmd.cli.contains(needle), "missing {needle} in: {}", fcmd.cli);
+        }
     }
 }

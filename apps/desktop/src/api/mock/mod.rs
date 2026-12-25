@@ -450,6 +450,7 @@ impl MockBackend {
                 source: Some(ModelSource::Run),
                 about: None,
                 path: None,
+                v2: None,
             }
         })
         .collect();

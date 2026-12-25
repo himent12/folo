@@ -65,7 +65,7 @@ macro_rules! predict_common {
 }
 
 impl Inner {
-    pub(super) async fn list_models(&self, a: PageArgs) -> Result<Output, Error> {
+    pub(crate) async fn list_models(&self, a: PageArgs) -> Result<Output, Error> {
         let (offset, limit) = page_window(a.cursor.as_deref(), a.limit)?;
         let all = self.blocking(|s| s.list_models_with_arch()).await?;
         let items: Vec<ModelSummary> = all
@@ -85,6 +85,7 @@ impl Inner {
                 fused: m.fused,
                 source: m.source,
                 about: m.about,
+                v2: m.v2,
             })
             .collect();
         let page = page_of_window(items, offset, limit);

@@ -588,7 +588,8 @@ impl ServerHandler for FoloMcp {
             FoloUri::Estimate(id, fields) => {
                 let est = self
                     .read_confined_ds(&uri, id, move |s, id| {
-                        s.estimate_run(resources::estimate_config(id, &fields)?)
+                        let (cfg, opts) = resources::estimate_config(id, &fields)?;
+                        s.estimate_run_with_options(cfg, opts)
                     })
                     .await?;
                 json_resource(uri, serde_json::to_value(est).unwrap_or_default())
