@@ -2,6 +2,7 @@
 
 import json
 import math
+import os
 import subprocess
 import sys
 import tempfile
@@ -49,7 +50,10 @@ class TrainRankJsonTest(unittest.TestCase):
 
     def test_cli_json_flag_and_extension_export_25_and_27_tables(self) -> None:
         rng = np.random.default_rng(23)
-        with tempfile.TemporaryDirectory(prefix="folo-train-rank-") as tmp:
+        tmp_root = os.environ.get("FOLO_TEST_TMP") or None
+        if tmp_root:
+            Path(tmp_root).mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="folo-train-rank-", dir=tmp_root) as tmp:
             root = Path(tmp)
             for with_iou, expected_features, extra_flags, out_name in [
                 (False, 25, [], "table25.json"),
