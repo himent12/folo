@@ -394,7 +394,7 @@ pub struct ValArgs {
 
 /// `folo predict`.
 #[derive(Debug, Args)]
-#[command(group(clap::ArgGroup::new("input").required(true).multiple(true).args(["sources", "stdin_rgb24"])))]
+#[command(group(clap::ArgGroup::new("input").required(true).args(["sources", "stdin_rgb24"])))]
 pub struct PredictArgs {
     /// Weights (.folo for `folo-*` or `folo2-*`, or a published name such as folo-n; EMA weights when the file has them).
     #[arg(long)]
@@ -402,7 +402,8 @@ pub struct PredictArgs {
     /// Images, folders (searched recursively), or HTTP/HTTPS MJPEG stream URLs.
     pub sources: Vec<String>,
     /// Read tightly packed RGB24 frames from stdin until EOF (1..=8192 per side).
-    /// With `--json`, flushes one frame record per processed frame immediately.
+    /// With `--json`, flushes one frame record per processed frame immediately (when `--batch 1`;
+    /// larger `--batch` values flush after each completed micro-batch or clip reset).
     #[arg(long, value_name = "WxH", value_parser = super::bounds::rgb24_size, conflicts_with = "sources")]
     pub stdin_rgb24: Option<[u32; 2]>,
     /// With `--stdin-rgb24`: prefix each frame with a byte (`0` = continue, `1` = reset ByteTrack before this frame).
@@ -550,8 +551,8 @@ pub struct PredictArgs {
     /// With --tta: disable the horizontally flipped view at each scale.
     #[arg(long, requires = "tta", conflicts_with_all = TILE_ARGS)]
     pub no_tta_hflip: bool,
-    /// Enable ByteTrack multi-object tracking across ordered image / directory inputs; each emitted box includes
-    /// persistent `track_id`, `age`, and `hits`.
+    /// Enable ByteTrack multi-object tracking across ordered image, directory, or stream inputs; each emitted box
+    /// includes persistent `track_id`, `age`, and `hits`.
     #[arg(long)]
     pub track: bool,
     /// With --track: stage-1 high-confidence detection threshold [0..=1] [default: 0.5].

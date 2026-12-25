@@ -185,8 +185,9 @@ is `invalid_config`).
   (or single-frame `image/*`) directly as `SOURCES`. The built-in pure-Rust parser handles both `Content-Length`-framed
   and boundary-delimited parts, enforces a bounded frame-size limit (default 32 MiB, override via
   `FOLO_MJPEG_MAX_FRAME_BYTES`, failing with `payload_too_large` if exceeded), enforces connect/read timeouts
-  (default 15 s, override via `FOLO_STREAM_TIMEOUT_MS`), redacts embedded URL credentials (`user:pass@` → `***@`),
-  and reports transport, HTTP status, timeout, or framing errors with `stream_error` (exit 1).
+  (default 15 s, override via `FOLO_STREAM_TIMEOUT_MS`), redacts embedded URL credentials (`user:pass@` → `***@` and
+  sensitive query tokens such as `pwd`/`token`/`api_key`), and reports transport, HTTP status, timeout, or framing
+  errors with `stream_error` (exit 1).
 
 Both modes support `--vid-stride N` (process every `N`th source frame, skipping decoding on dropped frames),
 `--max-frames N` (stop cleanly after emitting `N` processed frames without waiting for EOF), `--preset`, `--track`

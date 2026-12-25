@@ -340,7 +340,7 @@ pub(super) fn image_line(path: &str, boxes: usize, shown: &[String], ms: f64) ->
 pub(super) fn finalize_done_record(
     session: &PredictSession,
     args: &PredictArgs,
-    out: Out,
+    human: Option<Out>,
     done_rec: &mut Value,
     canvases: &folo_vision::val::CanvasCounts,
     fourth: usize,
@@ -361,20 +361,29 @@ pub(super) fn finalize_done_record(
         done_rec["edge_max_area_frac"] = json!(max_frac);
     }
     if args.auto_size {
-        super::report_auto_size(out, done_rec, canvases);
+        super::report_auto_size(human, done_rec, canvases);
     } else if args.fit_area {
         done_rec["fit_area"] = json!(true);
-        out.human(format!("fit one view to a {}×{} pixel budget per image", session.imgsz, session.imgsz));
+        if let Some(out) = human {
+            out.human(format!(
+                "fit one view to a {}×{} pixel budget per image",
+                session.imgsz, session.imgsz
+            ));
+        }
     }
     if session.resolved.refine_edges {
         done_rec["refine_edges"] = json!(true);
-        out.human("refined box edges from RGB pixels");
+        if let Some(out) = human {
+            out.human("refined box edges from RGB pixels");
+        }
     } else if let Some(side) = args.paired_imgsz {
         done_rec["paired_imgsz"] = json!(side);
-        out.human(format!("paired square views at {}px and {side}px mirrored", session.imgsz));
+        if let Some(out) = human {
+            out.human(format!("paired square views at {}px and {side}px mirrored", session.imgsz));
+        }
     } else if let Some(sides) = session.pyramid {
         super::report_pyramid(
-            out,
+            human,
             done_rec,
             sides,
             args.refine_pyramid,
@@ -397,7 +406,9 @@ pub(super) fn finalize_done_record(
         } else {
             "horizontal-flip TTA enabled (2 views: original + mirrored)"
         };
-        out.human(note);
+        if let Some(out) = human {
+            out.human(note);
+        }
     }
     if session.tracker.is_some() {
         done_rec["tracked"] = json!(true);
@@ -637,7 +648,7 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
         }
         PredictInput::StdinRgb24 { width, height, reset_tags } => {
             let session = setup_session(&args, rank_table, None, out)?;
-            let opener: Box<dyn FnOnce() -> Result<Box<dyn FrameSource>, CliError>> =
+            let opener: Box<dyn FnOnce() -> Result<Box<dyn FrameSource>, CliError> + Send> =
                 Box::new(move || Ok(Box::new(Rgb24StdinSource::new(width, height, reset_tags))));
             run_stream(session, vec![("stdin".into(), opener)], &args, out)
         }
@@ -647,7 +658,7 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
                 .into_iter()
                 .map(|url| {
                     let label = mjpeg::redact_url(&url);
-                    let open: Box<dyn FnOnce() -> Result<Box<dyn FrameSource>, CliError>> =
+                    let open: Box<dyn FnOnce() -> Result<Box<dyn FrameSource>, CliError> + Send> =
                         Box::new(move || Ok(Box::new(MjpegSource::connect(&url)?)));
                     (label, open)
                 })

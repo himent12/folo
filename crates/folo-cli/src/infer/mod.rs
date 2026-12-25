@@ -405,7 +405,7 @@ fn pyramid_sizes(
 }
 
 fn report_pyramid(
-    out: Out,
+    out: Option<Out>,
     record: &mut serde_json::Value,
     sides: [u32; 4],
     refined: bool,
@@ -419,20 +419,26 @@ fn report_pyramid(
     if let Some(counts) = chosen {
         record["adaptive_pair"] = json!(true);
         record["second_view_images"] = json!(counts);
-        out.human(format!("adaptive pair from {} px, second views at {:?} px on {counts:?} images respectively, scores and edges refined",sides[0],&sides[1..]));
+        if let Some(out) = out {
+            out.human(format!("adaptive pair from {} px, second views at {:?} px on {counts:?} images respectively, scores and edges refined",sides[0],&sides[1..]));
+        }
         return;
     }
     if let Some(n) = fourth {
         record["adaptive_pyramid"] = json!(true);
         record["fourth_view_images"] = json!(n);
         let unit = if n == 1 { "image" } else { "images" };
-        out.human(format!(
-            "adaptive pyramid at {sides:?} px, fourth view on {n} {unit}, scores and edges refined"
-        ));
+        if let Some(out) = out {
+            out.human(format!(
+                "adaptive pyramid at {sides:?} px, fourth view on {n} {unit}, scores and edges refined"
+            ));
+        }
         return;
     }
     let mode = if refined { ", scores and edges refined" } else { "" };
-    out.human(format!("four square views at {sides:?} px, second and fourth mirrored{mode}"));
+    if let Some(out) = out {
+        out.human(format!("four square views at {sides:?} px, second and fourth mirrored{mode}"));
+    }
 }
 
 fn check_paired_size(command: &str, base: Option<u32>, mirror: Option<u32>) -> Result<(), CliError> {
@@ -451,7 +457,11 @@ fn check_paired_size(command: &str, base: Option<u32>, mirror: Option<u32>) -> R
     Ok(())
 }
 
-fn report_auto_size(out: Out, record: &mut serde_json::Value, counts: &folo_vision::val::CanvasCounts) {
+fn report_auto_size(
+    out: Option<Out>,
+    record: &mut serde_json::Value,
+    counts: &folo_vision::val::CanvasCounts,
+) {
     let images: usize = counts.values().sum();
     let pixels: f64 = counts.iter().map(|(&[w, h], &n)| f64::from(w * h) * n as f64).sum();
     let mean = pixels / images.max(1) as f64;
@@ -463,7 +473,9 @@ fn report_auto_size(out: Out, record: &mut serde_json::Value, counts: &folo_visi
             .map(|(&[w, h], &n)| { json!({ "width": w, "height": h, "images": n }) })
             .collect::<Vec<_>>()
     );
-    out.human(format!("one RGB-selected canvas per image, {mean:.0} input pixels on average"));
+    if let Some(out) = out {
+        out.human(format!("one RGB-selected canvas per image, {mean:.0} input pixels on average"));
+    }
 }
 
 pub(super) fn has_explicit(explicit: &[String], id: &str) -> bool {
@@ -718,7 +730,7 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
     }
     if let Some(counts) = canvases {
         record["imgsz"] = serde_json::Value::Null;
-        report_auto_size(out, &mut record, &counts);
+        report_auto_size(Some(out), &mut record, &counts);
     } else if args.fit_area {
         record["fit_area"] = json!(true);
         out.human(format!("fit one view to a {imgsz}×{imgsz} pixel budget per image"));
@@ -733,7 +745,7 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         record["paired_imgsz"] = json!(side);
         out.human(format!("paired square views at {imgsz}px and {side}px mirrored"));
     } else if let Some(sides) = pyramid {
-        report_pyramid(out, &mut record, sides, args.refine_pyramid, fourth, chosen);
+        report_pyramid(Some(out), &mut record, sides, args.refine_pyramid, fourth, chosen);
     }
     if args.tta_hflip {
         record["tta_hflip"] = json!(true);

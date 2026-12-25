@@ -246,7 +246,16 @@ pub(super) fn run_images(
         "mean_timing": timing_obj(sum.map(|v| v / n)), "first_timing": first.map(timing_obj),
         "seconds": t_all.elapsed().as_secs_f64(), "saved_to": args.save.as_ref().map(record_path),
     });
-    finalize_done_record(&session, args, out, &mut done_rec, &canvases, fourth, chosen, unique_tracks.len());
+    finalize_done_record(
+        &session,
+        args,
+        Some(out),
+        &mut done_rec,
+        &canvases,
+        fourth,
+        chosen,
+        unique_tracks.len(),
+    );
     out.record(&done_rec);
     print_effective_human(out, &session.effective);
     let track_note = if session.tracker.is_some() {

@@ -15,6 +15,7 @@ use crate::cli::PredictArgs;
 use crate::output::{CliError, Out, record_path};
 
 use super::super::profile::print_effective_human;
+use super::mjpeg::is_truncated_jpeg;
 use super::track::step_tracker;
 use super::{
     PredictSession, finalize_done_record, format_boxes_json, image_line, run_batch, save_annotated,
@@ -54,27 +55,73 @@ enum NextOutcome {
     Interrupted,
 }
 
-/// Request-driven background reader so Ctrl+C unblocks immediately even while waiting on stdin or a live socket,
-/// while never reading ahead past `--max-frames`.
+enum OpenOutcome {
+    Ready(InterruptibleReader),
+    Interrupted,
+}
+
+/// Request-driven background reader so Ctrl+C unblocks immediately even while opening a stream or waiting on
+/// stdin / a live socket, while never reading ahead past `--max-frames`.
 struct InterruptibleReader {
     req_tx: mpsc::SyncSender<bool>,
     resp_rx: mpsc::Receiver<Result<Option<RawFrame>, CliError>>,
 }
 
 impl InterruptibleReader {
-    fn spawn(mut source: Box<dyn FrameSource>) -> Self {
+    fn open(
+        open: Box<dyn FnOnce() -> Result<Box<dyn FrameSource>, CliError> + Send>,
+        stop: &AtomicBool,
+    ) -> Result<OpenOutcome, CliError> {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(OpenOutcome::Interrupted);
+        }
+        let (open_tx, open_rx) = mpsc::sync_channel::<Result<(), CliError>>(1);
         let (req_tx, req_rx) = mpsc::sync_channel::<bool>(0);
         let (resp_tx, resp_rx) = mpsc::sync_channel::<Result<Option<RawFrame>, CliError>>(0);
         std::thread::spawn(move || {
+            let mut source = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(open)) {
+                Ok(Ok(src)) => {
+                    if open_tx.send(Ok(())).is_err() {
+                        return;
+                    }
+                    src
+                }
+                Ok(Err(e)) => {
+                    let _ = open_tx.send(Err(e));
+                    return;
+                }
+                Err(_) => {
+                    let _ = open_tx.send(Err(rt_err("internal", "stream opener panicked")));
+                    return;
+                }
+            };
             while let Ok(skip) = req_rx.recv() {
-                let res = source.next_frame(skip);
+                let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    source.next_frame(skip)
+                })) {
+                    Ok(r) => r,
+                    Err(_) => Err(rt_err("internal", "stream reader thread panicked")),
+                };
                 let stop_after = matches!(res, Ok(None) | Err(_));
                 if resp_tx.send(res).is_err() || stop_after {
                     break;
                 }
             }
         });
-        Self { req_tx, resp_rx }
+        loop {
+            match open_rx.recv_timeout(INTERRUPT_POLL) {
+                Ok(Ok(())) => return Ok(OpenOutcome::Ready(Self { req_tx, resp_rx })),
+                Ok(Err(e)) => return Err(e),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if stop.load(Ordering::Relaxed) {
+                        return Ok(OpenOutcome::Interrupted);
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(rt_err("internal", "stream opener terminated unexpectedly"));
+                }
+            }
+        }
     }
 
     fn next(&self, skip: bool, stop: &AtomicBool) -> Result<NextOutcome, CliError> {
@@ -82,7 +129,7 @@ impl InterruptibleReader {
             return Ok(NextOutcome::Interrupted);
         }
         if self.req_tx.send(skip).is_err() {
-            return Ok(NextOutcome::Eof);
+            return Err(rt_err("internal", "stream reader thread terminated unexpectedly"));
         }
         loop {
             match self.resp_rx.recv_timeout(INTERRUPT_POLL) {
@@ -94,14 +141,16 @@ impl InterruptibleReader {
                         return Ok(NextOutcome::Interrupted);
                     }
                 }
-                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(NextOutcome::Eof),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(rt_err("internal", "stream reader thread terminated unexpectedly"));
+                }
             }
         }
     }
 }
 
 /// Lazy stream source opener paired with its redacted display label.
-pub(super) type StreamOpener = (String, Box<dyn FnOnce() -> Result<Box<dyn FrameSource>, CliError>>);
+pub(super) type StreamOpener = (String, Box<dyn FnOnce() -> Result<Box<dyn FrameSource>, CliError> + Send>);
 
 /// Runs streaming inference with Ctrl+C graceful stop handling.
 pub(super) fn run_stream(
@@ -171,19 +220,27 @@ pub(super) fn run_stream_with_stop(
             stop_reason = "interrupted";
             break 'sources;
         }
-        let source = open()?;
-        if src_idx > 0 {
+        let reader = match InterruptibleReader::open(open, &stop)? {
+            OpenOutcome::Ready(r) => r,
+            OpenOutcome::Interrupted => {
+                stopped_early = true;
+                stop_reason = "interrupted";
+                break 'sources;
+            }
+        };
+        if src_idx > 0 && frames_processed > 0 {
             if let Some(trk) = session.tracker.as_mut() {
                 trk.reset();
             }
             clip_index += 1;
         }
-        let reader = InterruptibleReader::spawn(source);
         let mut local_source_frame = 0usize;
         let mut pending_reset = false;
         let mut imgs: Vec<Image> = Vec::with_capacity(batch_size);
         let mut metas: Vec<FrameMeta> = Vec::with_capacity(batch_size);
         let mut carry_over: Option<(Image, FrameMeta)> = None;
+        let mut pending_decode_err: Option<(String, usize, String)> = None;
+        let mut pending_fatal_err: Option<CliError> = None;
 
         let mut source_eof = false;
         loop {
@@ -201,15 +258,22 @@ pub(super) fn run_stream_with_stop(
                     break;
                 }
                 let skip = !local_source_frame.is_multiple_of(vid_stride);
-                let raw = match reader.next(skip, &stop)? {
-                    NextOutcome::Frame(f) => f,
-                    NextOutcome::Eof => {
+                let raw = match reader.next(skip, &stop) {
+                    Ok(NextOutcome::Frame(f)) => f,
+                    Ok(NextOutcome::Eof) => {
                         source_eof = true;
                         break;
                     }
-                    NextOutcome::Interrupted => {
+                    Ok(NextOutcome::Interrupted) => {
                         stopped_early = true;
                         stop_reason = "interrupted";
+                        break;
+                    }
+                    Err(e) => {
+                        if imgs.is_empty() {
+                            return Err(e);
+                        }
+                        pending_fatal_err = Some(e);
                         break;
                     }
                 };
@@ -225,7 +289,7 @@ pub(super) fn run_stream_with_stop(
                 let decoded: Result<Image, String> = match raw.data {
                     RawFrameData::Image(img) => Ok(img),
                     RawFrameData::Encoded(bytes) => {
-                        if folo_data::jpeg_truncated(&bytes) {
+                        if is_truncated_jpeg(&bytes) {
                             Err("truncated JPEG frame".into())
                         } else {
                             folo_data::decode(&bytes).map_err(|e| e.to_string())
@@ -254,6 +318,11 @@ pub(super) fn run_stream_with_stop(
                         metas.push(meta);
                     }
                     Err(msg) => {
+                        if !imgs.is_empty() {
+                            // Flush earlier valid frames in this micro-batch before reporting this frame's error.
+                            pending_decode_err = Some((raw.source, raw.source_frame, msg));
+                            break;
+                        }
                         failed += 1;
                         emit(&json!({
                             "event": "error",
@@ -383,6 +452,22 @@ pub(super) fn run_stream_with_stop(
                 }
             }
 
+            if let Some((err_src, err_frame, msg)) = pending_decode_err.take() {
+                failed += 1;
+                emit(&json!({
+                    "event": "error",
+                    "source": err_src,
+                    "source_frame": err_frame,
+                    "error": { "code": "image_decode_failed", "message": msg },
+                }))?;
+                if !out.json {
+                    out.human(format!("{err_src}#{err_frame}: {msg}"));
+                }
+            }
+            if let Some(err) = pending_fatal_err.take() {
+                return Err(err);
+            }
+
             if stopped_early {
                 break 'sources;
             }
@@ -436,7 +521,16 @@ pub(super) fn run_stream_with_stop(
     if let Some(limit) = max_frames {
         done_rec["max_frames"] = json!(limit);
     }
-    finalize_done_record(&session, args, out, &mut done_rec, &canvases, fourth, chosen, unique_tracks.len());
+    finalize_done_record(
+        &session,
+        args,
+        (!out.json).then_some(out),
+        &mut done_rec,
+        &canvases,
+        fourth,
+        chosen,
+        unique_tracks.len(),
+    );
     emit(&done_rec)?;
     if !out.json {
         print_effective_human(out, &session.effective);
@@ -479,17 +573,20 @@ mod tests {
         label: String,
         remaining: usize,
         idx: usize,
-        stop_after: Option<(usize, Arc<AtomicBool>)>,
+        stop_after: Option<(usize, Arc<AtomicBool>, mpsc::Receiver<()>)>,
+        panic_at: Option<usize>,
     }
 
     impl FrameSource for ScriptedSource {
         fn next_frame(&mut self, skip: bool) -> Result<Option<RawFrame>, CliError> {
-            if let Some((at, flag)) = &self.stop_after
+            if self.panic_at == Some(self.idx) {
+                panic!("simulated reader panic");
+            }
+            if let Some((at, flag, release_rx)) = &self.stop_after
                 && self.idx == *at
             {
                 flag.store(true, Ordering::Relaxed);
-                // Block slightly to verify the interrupt poll wakes up and exits gracefully.
-                std::thread::sleep(Duration::from_millis(80));
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
             }
             if self.idx >= self.remaining {
                 return Ok(None);
@@ -511,16 +608,14 @@ mod tests {
         }
     }
 
-    #[test]
-    fn graceful_stop_finishes_cleanly_without_error() {
-        let dir = TestDir::new("predict-stream-stop");
+    fn tiny_predict_fixture(name: &str) -> (TestDir, PredictArgs) {
+        let dir = TestDir::new(name);
         let model_path = dir.join("tiny.folo");
         let cfg = folo_nn::io::ModelConfig::new("n", 2).unwrap();
         let mut m = folo_vision::FoloModel::with_rng(cfg, &mut folo_core::rng::Rng::seed(1)).unwrap();
         m.set_classes(vec!["a".into(), "b".into()]).unwrap();
         m.set_imgsz(32);
         m.save(&model_path).unwrap();
-
         let Command::Predict(args) = Cli::try_parse_from([
             "folo",
             "predict",
@@ -538,21 +633,66 @@ mod tests {
         else {
             unreachable!()
         };
+        (dir, args)
+    }
 
+    #[test]
+    fn graceful_stop_during_read_and_open_and_reader_panic_is_surfaced() {
+        let (dir, args) = tiny_predict_fixture("predict-stream-stop");
         let out = Out { json: false };
+        // 1. Interrupt while blocked in `next_frame` stops deterministically without sleep or error.
         let session = setup_session(&args, None, None, out).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
+        let (release_tx, release_rx) = mpsc::channel::<()>();
         let src = ScriptedSource {
             label: "scripted".into(),
             remaining: 10,
             idx: 0,
-            stop_after: Some((2, stop.clone())),
+            stop_after: Some((2, stop.clone(), release_rx)),
+            panic_at: None,
         };
-        let opener: Box<dyn FnOnce() -> Result<Box<dyn FrameSource>, CliError>> =
+        let opener: Box<dyn FnOnce() -> Result<Box<dyn FrameSource>, CliError> + Send> =
             Box::new(move || Ok(Box::new(src)));
         run_stream_with_stop(session, vec![("scripted".into(), opener)], &args, out, stop).unwrap();
+        drop(release_tx);
         assert!(dir.join("out/frame_000000.png").is_file());
         assert!(dir.join("out/frame_000001.png").is_file());
         assert!(!dir.join("out/frame_000002.png").exists());
+
+        // 2. Interrupt while blocked inside `open()` returns Ok(()) immediately without waiting for network timeout.
+        let session = setup_session(&args, None, None, out).unwrap();
+        let stop_open = Arc::new(AtomicBool::new(false));
+        let stop_flag = stop_open.clone();
+        let (open_rel_tx, open_rel_rx) = mpsc::channel::<()>();
+        let blocking_opener: Box<dyn FnOnce() -> Result<Box<dyn FrameSource>, CliError> + Send> =
+            Box::new(move || {
+                stop_flag.store(true, Ordering::Relaxed);
+                let _ = open_rel_rx.recv_timeout(Duration::from_secs(5));
+                Err(rt_err("stream_error", "should not reach caller"))
+            });
+        run_stream_with_stop(session, vec![("slow-open".into(), blocking_opener)], &args, out, stop_open)
+            .unwrap();
+        drop(open_rel_tx);
+
+        // 3. A worker-thread panic surfaces as `internal` error instead of silent EOF.
+        let session = setup_session(&args, None, None, out).unwrap();
+        let src_panic = ScriptedSource {
+            label: "panic".into(),
+            remaining: 5,
+            idx: 0,
+            stop_after: None,
+            panic_at: Some(1),
+        };
+        let panic_opener: Box<dyn FnOnce() -> Result<Box<dyn FrameSource>, CliError> + Send> =
+            Box::new(move || Ok(Box::new(src_panic)));
+        let err = run_stream_with_stop(
+            session,
+            vec![("panic".into(), panic_opener)],
+            &args,
+            out,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap_err();
+        assert_eq!(err.code.as_str(), "internal", "{err:?}");
     }
 }

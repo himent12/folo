@@ -137,7 +137,7 @@ Each step names the file and the function or type that does it. Paths are under 
 4. Static images/folders (`predict/images.rs`): `folo_data::read_image` → `run_batch` → optional `annotate` and
    `write_atomic` → a `prediction` record; a `done` record at the end.
 5. Streaming inputs (`predict/stream.rs`, `--stdin-rgb24` in `predict/rgb24.rs`, pure-Rust HTTP/HTTPS MJPEG in
-   `predict/mjpeg.rs`): reads frames with `--vid-stride` / `--max-frames` and Ctrl+C graceful stop, flushes one compact
+   `predict/mjpeg/`): reads frames with `--vid-stride` / `--max-frames` and Ctrl+C graceful stop, flushes one compact
    JSON `prediction` line per processed frame immediately, writes optional per-frame annotated PNGs (`--save`), and
    ends with a streaming `done` summary (`frames`, `fps`, `tracks`, `stopped_early`).
 
