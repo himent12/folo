@@ -197,10 +197,21 @@ impl Trainer {
             let follower = self.swarm.as_ref().is_some_and(|s| s.rank() != 0);
             if self.cfg.ema_bn_recalibrate_batches > 0
                 && self.ema.is_some()
-                && (!follower || e + 1 < epochs)
                 && (e + 1 == epochs || mosaic_just_closed)
             {
-                self.recalibrate_ema_bn(e)?;
+                if self.cfg.bn_freeze_close_mosaic && self.is_mosaic_closed(e) {
+                    if !follower {
+                        self.emitter.log(
+                            LogLevel::Info,
+                            format!(
+                                "epoch {}: skipped EMA BatchNorm recalibration because bn_freeze_close_mosaic froze BatchNorm running statistics",
+                                e + 1
+                            ),
+                        );
+                    }
+                } else if !follower || e + 1 < epochs {
+                    self.recalibrate_ema_bn(e)?;
+                }
             }
             // Only the leader validates and publishes a checkpoint. Followers wait for its
             // early-stop decision and counters before entering the next shuffled epoch.
@@ -298,15 +309,19 @@ impl Trainer {
 
     fn recalibrate_ema_bn(&mut self, e: u32) -> Result<()> {
         let Some(ema) = &self.ema else { return Ok(()) };
+        let freeze_backbone = e < self.cfg.freeze_backbone_epochs;
         let seed = self.cfg.seed.wrapping_add(0x424e_5245).wrapping_add(e as u64);
-        let report = super::bn_recal::recalibrate_bn_stats(
+        let report = super::bn_recal::recalibrate_bn_stats_with_options(
             ema.module(),
             self.data.train.clone(),
-            self.cfg.imgsz,
-            self.cfg.batch,
-            self.cfg.workers,
-            seed,
-            self.cfg.ema_bn_recalibrate_batches,
+            super::bn_recal::BnRecalOptions {
+                imgsz: self.cfg.imgsz,
+                batch_size: self.cfg.batch,
+                workers: self.cfg.workers,
+                seed,
+                max_batches: self.cfg.ema_bn_recalibrate_batches,
+                freeze_backbone,
+            },
         )?;
         if report.restored_on_nonfinite {
             self.emitter.log(
@@ -318,10 +333,15 @@ impl Trainer {
                 ),
             );
         } else if report.batches > 0 {
+            let (scope, note) = if freeze_backbone {
+                ("non-backbone EMA BatchNorm", "; backbone frozen by freeze_backbone_epochs")
+            } else {
+                ("EMA BatchNorm", "")
+            };
             self.emitter.log(
                 LogLevel::Info,
                 format!(
-                    "epoch {}: recalibrated {} EMA BatchNorm layers over {} clean batches ({} images)",
+                    "epoch {}: recalibrated {} {scope} layers over {} clean batches ({} images{note})",
                     e + 1,
                     report.layers,
                     report.batches,

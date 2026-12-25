@@ -310,8 +310,10 @@ Resuming requires the saved group size. Using the model as starting weights perm
   ramp by default, or opt-in `EmaMode::Power` `PC-PEMA` with prior shift `t_0 = 0.0` from scratch or `warmup_iters` /
   `max(round(0.03 * total), 1)` on `--weights` transfer, stepped via `ema.update_with_lf(&self.model, lf)`), and opt-in
   clean-batch EMA BatchNorm recalibration (`train/bn_recal.rs`, `recalibrate_bn_stats` controlled by
-  `TrainConfig.ema_bn_recalibrate_batches`; also reused by `folo weights soup --recalibrate-data` and validation-guided
-  Greedy Model Soup `folo weights soup --greedy-data` alongside `val::validate_detector`).
+  `TrainConfig.ema_bn_recalibrate_batches`, automatically skipped with an info log on closed-mosaic epochs when
+  `bn_freeze_close_mosaic = true` so EMA stats stay aligned with frozen affine transforms, and keeping `backbone.*`
+  frozen in eval mode while `epoch < freeze_backbone_epochs`; also reused by `folo weights soup --recalibrate-data` and
+  validation-guided Greedy Model Soup `folo weights soup --greedy-data` alongside `val::validate_detector`).
 - **Floor Conv+BN Gauge Normalization (`train/gauge.rs`):** opt-in (`TrainConfig.gauge_norm`), applied once at setup
   when a new run starts from transferred weights (skipped on checkpoint resume) via `apply_floor_gauge_norm`. For every
   unfused, bias-free `F32` `ConvBnAct` layer and every unfused `F32` FOLO v2 `WsQARepConv3x3` block (using each output
@@ -325,7 +327,7 @@ Resuming requires the saved group size. Using the model as starting weights perm
   `<group>.backbone` groups at `base_lr * backbone_lr_scale` (also scaling `bias.backbone`'s warmup start from
   `warmup_bias_lr`); `TrainConfig.freeze_backbone_epochs` (default `0`) sets `model.backbone` to eval mode and disables
   `requires_grad` on backbone parameters for epochs `0..freeze_backbone_epochs` (restored via RAII `RestoreGrad` on
-  epoch exit).
+  epoch exit; EMA BatchNorm recalibration also keeps `backbone.*` frozen in eval mode during those epochs).
 - **Non-finite batches:** batches with a non-finite loss or BatchNorm statistic are skipped and their running
   statistics restored. At epoch entry, `RunningStats::all_finite_eval` validates any frozen eval-mode BN buffers once
   and `RunningStats::capture_training` allocates snapshot buffers once for active train-mode BNs, refreshing them in

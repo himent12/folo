@@ -6,6 +6,14 @@
 //! over clean letterboxed training batches updates ONLY `running_mean` and `running_var` (leaving all
 //! weights, γ, and β untouched), works on both CPU and GPU (including AMP-trained models in `f32` eval),
 //! and restores the pre-recalibration snapshot if any statistic becomes non-finite.
+//!
+//! Interaction with BatchNorm-freezing schedules in [`super::Trainer`]:
+//! - When `bn_freeze_close_mosaic` freezes every BatchNorm layer during closed-mosaic epochs, the
+//!   trainer skips EMA BatchNorm recalibration on those epochs so EMA stats stay aligned with the
+//!   frozen affine transforms the weights co-adapted to.
+//! - While `epoch < freeze_backbone_epochs`, the trainer invokes `recalibrate_bn_stats_with_options`
+//!   with `freeze_backbone = true`, keeping `backbone.*` in eval mode so frozen backbone BatchNorm stats
+//!   remain untouched and only non-backbone (`neck.*` / `head.*`) BatchNorm layers are recalibrated.
 
 use std::sync::Arc;
 
@@ -47,6 +55,17 @@ impl Drop for RestoreEval<'_> {
     }
 }
 
+/// Options for [`recalibrate_bn_stats_with_options`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct BnRecalOptions {
+    pub(super) imgsz: u32,
+    pub(super) batch_size: usize,
+    pub(super) workers: usize,
+    pub(super) seed: u64,
+    pub(super) max_batches: usize,
+    pub(super) freeze_backbone: bool,
+}
+
 /// Recalibrate every [`BatchNorm2d`] layer's `running_mean` and `running_var` inside `model` using an
 /// exact cumulative moving average over up to `max_batches` clean (non-mosaic, letterboxed) batches from
 /// `dataset`.
@@ -63,11 +82,37 @@ pub fn recalibrate_bn_stats(
     seed: u64,
     max_batches: usize,
 ) -> Result<BnRecalReport> {
-    if max_batches == 0 || dataset.is_empty() {
+    recalibrate_bn_stats_with_options(
+        model,
+        dataset,
+        BnRecalOptions { imgsz, batch_size, workers, seed, max_batches, freeze_backbone: false },
+    )
+}
+
+/// Like [`recalibrate_bn_stats`], optionally keeping `backbone.*` in eval mode
+/// (`opts.freeze_backbone = true`) so frozen backbone BatchNorm running statistics remain untouched and
+/// only non-backbone (`neck.*` and `head.*`) BatchNorm layers are recalibrated against eval-mode
+/// backbone features.
+pub(super) fn recalibrate_bn_stats_with_options(
+    model: &Detector,
+    dataset: Arc<dyn Dataset>,
+    opts: BnRecalOptions,
+) -> Result<BnRecalReport> {
+    if opts.max_batches == 0 || dataset.is_empty() {
         return Ok(BnRecalReport { layers: 0, batches: 0, images: 0, restored_on_nonfinite: false });
     }
     if model.is_fused() {
         return Err(Error::Config("cannot recalibrate BatchNorm statistics on a fused model".into()));
+    }
+
+    let _eval_guard = RestoreEval(model);
+    // Switch to training mode so active BatchNorm2d layers compute batch mean / unbiased variance (and
+    // both o2m and o2o head branches execute when present). When `opts.freeze_backbone` is true, keep
+    // `backbone.*` in eval mode so frozen backbone BN running stats stay untouched and downstream
+    // neck/head layers observe eval-mode backbone features. `_eval_guard` restores eval mode unconditionally.
+    model.train();
+    if opts.freeze_backbone {
+        model.eval_backbone();
     }
 
     let mut slots = Vec::new();
@@ -79,7 +124,7 @@ pub fn recalibrate_bn_stats(
         let Some(bn) = (m as &dyn std::any::Any).downcast_ref::<BatchNorm2d>() else {
             return;
         };
-        if !(bn.momentum.is_finite() && bn.momentum > 0.0) {
+        if !bn.is_training() || !(bn.momentum.is_finite() && bn.momentum > 0.0) {
             return;
         }
         let make = || -> Result<BnSlot> {
@@ -105,20 +150,19 @@ pub fn recalibrate_bn_stats(
         return Ok(BnRecalReport { layers: 0, batches: 0, images: 0, restored_on_nonfinite: false });
     }
 
-    let snapshot = RunningStats::capture(model)?;
-    let _eval_guard = RestoreEval(model);
+    let snapshot = RunningStats::capture_training(model)?;
 
     let device = model.device();
     let ctx = folo_gpu::context_for(device);
     let loader = DataLoader::new(
         dataset,
         LoaderConfig {
-            batch_size: batch_size.max(1),
-            imgsz,
-            workers,
+            batch_size: opts.batch_size.max(1),
+            imgsz: opts.imgsz,
+            workers: opts.workers,
             shuffle: true,
             drop_last: false,
-            seed,
+            seed: opts.seed,
             augment: None,
             epochs: 1,
             prefetch_batches: 2,
@@ -132,15 +176,12 @@ pub fn recalibrate_bn_stats(
         },
     )?;
 
-    // Switch to training mode so every BatchNorm2d computes batch mean / unbiased variance (and both o2m
-    // and o2o head branches execute when present). `_eval_guard` restores eval mode unconditionally.
-    model.train();
     let _no_grad = no_grad();
 
     let run_res = (|| -> Result<(usize, usize)> {
         let mut source = feed::batch_source(loader.epoch(0), device)?;
         let (mut batches, mut images) = (0usize, 0usize);
-        for item in source.by_ref().take(max_batches) {
+        for item in source.by_ref().take(opts.max_batches) {
             let (mut batch, staged) = item?;
             let n = batch.len();
             if n == 0 {
@@ -176,7 +217,7 @@ pub fn recalibrate_bn_stats(
     })();
 
     let (batches, images, finite) =
-        match run_res.and_then(|(b, i)| Ok((b, i, i > 0 && RunningStats::all_finite(model)?))) {
+        match run_res.and_then(|(b, i)| Ok((b, i, i > 0 && snapshot.all_finite_live()?))) {
             Ok(v) => v,
             Err(e) => {
                 snapshot.restore()?;

@@ -210,13 +210,16 @@ pub struct TrainConfig {
     pub wd_eff: Option<f64>,
     /// Apply exact function-preserving Floor Conv+BN Gauge Normalization on `--weights` load.
     pub gauge_norm: bool,
-    /// Freeze BatchNorm running stats during closed-mosaic epochs.
+    /// Freeze BatchNorm running stats during closed-mosaic epochs (automatically skips
+    /// [`TrainConfig::ema_bn_recalibrate_batches`] on those epochs so EMA stats stay aligned).
     pub bn_freeze_close_mosaic: bool,
     /// Multiplier applied to `.cls` parameter groups' LR during closed-mosaic epochs.
     pub cls_lr_close_scale: f64,
     /// Differential learning-rate multiplier applied to `backbone.*` parameter groups.
     pub backbone_lr_scale: f64,
-    /// Number of initial epochs during which `backbone.*` weights and BN running stats stay frozen.
+    /// Number of initial epochs during which `backbone.*` weights and BN running stats stay frozen
+    /// ([`TrainConfig::ema_bn_recalibrate_batches`] also keeps `backbone.*` BN layers frozen in eval
+    /// mode during these epochs).
     pub freeze_backbone_epochs: u32,
     /// Opt-in GPU auto-batch sizing before placing the model on a GPU in [`super::Trainer::new`].
     pub auto_batch: bool,
@@ -271,7 +274,10 @@ pub struct TrainConfig {
     /// On a transfer run (`--weights`), clamp `warmup_bias_lr` to at most this value when `Some`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transfer_bias_lr_cap: Option<f32>,
-    /// Number of clean (non-mosaic) batches used to recalibrate EMA BatchNorm running stats (`0` disables).
+    /// Number of clean (non-mosaic) batches used to recalibrate EMA BatchNorm running stats at the
+    /// close-mosaic transition and final epoch (`0` disables). Automatically skipped on closed-mosaic
+    /// epochs when [`TrainConfig::bn_freeze_close_mosaic`] freezes BatchNorm layers, and keeps
+    /// `backbone.*` BatchNorm layers frozen while `epoch < freeze_backbone_epochs`.
     pub ema_bn_recalibrate_batches: usize,
     /// Multi-scale training fraction in `0.0..=0.5` (`0.0` keeps fixed `imgsz`; e.g. `0.25` samples per-batch
     /// square sizes in multiples of 32 from `[0.75 * imgsz, 1.25 * imgsz]`).
