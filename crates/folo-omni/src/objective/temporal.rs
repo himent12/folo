@@ -554,7 +554,7 @@ pub(super) fn compute_causal_high_t_future_pyramid(
     let ctx_hi = pick(ctx_noisy)?;
     let tau_hi = pick(tau_dev)?;
     let act_hi = pick(action_in)?;
-    let mem_hi = memory.map(&pick).transpose()?;
+    let mem_hi = memory.map(pick).transpose()?;
     let pctx_hi = match (perception_ctx, &idx_dev) {
         (Some(p), Some(idx)) => Some(select_perception_ctx(p, idx, k, batch)?),
         (Some(p), None) => Some(p.clone()),

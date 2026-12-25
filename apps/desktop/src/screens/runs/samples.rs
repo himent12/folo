@@ -139,7 +139,7 @@ pub fn analyze_sample(sample: &Sample, min_conf: f32) -> SampleErrorStats {
         tp,
         fp: (kept.len() as u32).saturating_sub(tp),
         fn_count: valid_gt.saturating_sub(tp),
-        mean_iou: (tp > 0).then(|| (iou_sum / tp as f64) as f32),
+        mean_iou: if tp > 0 { Some((iou_sum / tp as f64) as f32) } else { None },
     }
 }
 

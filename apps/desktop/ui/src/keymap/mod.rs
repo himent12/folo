@@ -38,6 +38,13 @@ impl KeyContext {
     }
 }
 
+impl std::str::FromStr for KeyContext {
+    type Err = anyhow::Error;
+    fn from_str(value: &str) -> anyhow::Result<Self> {
+        Self::parse(value)
+    }
+}
+
 impl TryFrom<&str> for KeyContext {
     type Error = anyhow::Error;
     fn try_from(value: &str) -> anyhow::Result<Self> {

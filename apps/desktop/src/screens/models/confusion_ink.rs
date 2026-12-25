@@ -175,7 +175,7 @@ pub fn missed_overall(conf: &[Vec<u32>]) -> Option<f32> {
         total += row.iter().map(|&v| v as u64).sum::<u64>();
         miss += row.get(k).copied().unwrap_or(0) as u64;
     }
-    (total > 0).then(|| miss as f32 / total as f32)
+    if total > 0 { Some(miss as f32 / total as f32) } else { None }
 }
 
 #[cfg(test)]

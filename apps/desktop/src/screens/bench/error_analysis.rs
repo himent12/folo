@@ -194,7 +194,7 @@ pub fn analyze_entry_image(im: &BenchEntryImage) -> ImageErrorStats {
         tp,
         fp: (n_det as u32).saturating_sub(tp),
         fn_count: valid_gt.saturating_sub(tp),
-        mean_iou: (tp > 0).then(|| (iou_sum / tp as f64) as f32),
+        mean_iou: if tp > 0 { Some((iou_sum / tp as f64) as f32) } else { None },
         det_matches,
         gt_matched,
     }

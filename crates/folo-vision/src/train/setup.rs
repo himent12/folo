@@ -97,7 +97,7 @@ fn tiny_box_area(train: &dyn folo_data::Dataset, imgsz: u32, stride: u32) -> Opt
             }
         }
     }
-    (count > 0 && sum <= count as f64).then(|| sum / count as f64)
+    if count > 0 && sum <= count as f64 { Some(sum / count as f64) } else { None }
 }
 
 // A cell center offset uniform on [-1/2, 1/2] adds 1/12 to the mean

@@ -34,7 +34,7 @@ impl Measure {
             key: self.key.clone(),
             phase: if mosaic { PhaseKind::Mosaic } else { PhaseKind::CloseMosaic },
             train_imgs_per_s: Some(ips),
-            val_imgs_per_s: (val_s > 0.01).then(|| self.val_images as f64 / val_s),
+            val_imgs_per_s: if val_s > 0.01 { Some(self.val_images as f64 / val_s) } else { None },
             startup_s: (first + 1 == e.epoch && mosaic == self.mosaic_in(first))
                 .then_some(first_s - e.duration_s),
             peak_vram_bytes: folo_gpu::context_for(self.device).map(|c| c.pool_stats().peak_live_bytes),

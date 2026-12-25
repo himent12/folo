@@ -250,7 +250,7 @@ pub fn mean_tracking_error(tracks: &[EntityTrack]) -> Option<f32> {
         .iter()
         .filter_map(|t| t.centroid_error_px)
         .fold((0.0f64, 0usize), |(s, n), e| (s + e as f64, n + 1));
-    (n > 0).then(|| (sum / n as f64) as f32)
+    if n > 0 { Some((sum / n as f64) as f32) } else { None }
 }
 
 /// Fraction of active tracked entities detected as visible (`1.0` if `tracks` is empty).
