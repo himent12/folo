@@ -144,6 +144,8 @@ crates/folo-wasm     FOLO detectors, world models, and FOLO-Omni in the browser 
 crates/folo-ffi      versioned, panic-safe C ABI shared library (`cdylib` + `rlib`, `include/folo.h`) for C/C++ and
                      native language bindings; docs/FFI.md
 crates/folo-test-support  test-only helpers (a dev-dependency): TestDir / TestFile / ChildGuard, FOLO_TEST_TMP
+python/              native Python 3.9–3.13 SDK (`folo`) over `folo-ffi` (`ctypes`, zero required deps, optional zero-copy
+                     NumPy & Pillow interop); docs/PYTHON.md
 web/                 FOLO Studio (TypeScript + Vite on fw, our own UI framework in web/framework; custom design system, no UI kit)
 apps/desktop/        FOLO Desktop (Rust, its own cargo workspace: the app and ui/ = folo-ui, its UI framework;
                      talks to folo-server over docs/API.md)

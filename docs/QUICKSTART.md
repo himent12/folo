@@ -352,7 +352,22 @@ or, without WebGPU, on the wasm CPU (single-threaded, about 0.5 s) ([WASM.md](WA
   `test.mjs` serves the wasm module that `sh scripts/build-wasm.sh` builds and uses `playwright-core` from
   `web/node_modules`, so run both (the script, then `npm ci` in `web/`) first.
 
-## 9. From an agent
+## 9. From Python or C/C++
+
+Build the native C-ABI shared library (`cargo build --release -p folo-ffi`) to drive FOLO directly from Python
+([PYTHON.md](PYTHON.md)) or C/C++ ([FFI.md](FFI.md)) without PyTorch, ONNX Runtime, or CUDA:
+
+```python
+import folo
+
+with folo.Detector("runs/shapes-n/weights/best.folo", device="auto") as det:
+    res = det.predict("photo.jpg", preset="balanced")
+    for box in res:
+        print(box.class_name, f"{box.conf:.3f}", box.xyxy)
+    print(det.profile(budget_ms=15.0).recommended)
+```
+
+## 10. From an agent
 
 Everything above is also available to agents in two ways:
 - **MCP**: `folo mcp`, with 57 tools, `folo://` resources and prompts. It keeps its datasets and runs in the same
@@ -398,5 +413,6 @@ out server addresses, paths, device names, credentials and raw error messages.
 | Stress-test and compare detectors on vision benchmarks | [BENCH.md](BENCH.md), [BENCHMARKS.md](BENCHMARKS.md) |
 | Train on a rented cloud GPU or remote FOLO server | [CLOUD.md](CLOUD.md) |
 | Run models in the browser (WebGPU / wasm CPU) | [WASM.md](WASM.md) |
+| Call FOLO from Python or C/C++ (`folo-ffi`) | [PYTHON.md](PYTHON.md), [FFI.md](FFI.md) |
 | Drive FOLO from an agent (MCP tools & `--json` CLI recipes) | [MCP.md](MCP.md), [AGENT_COOKBOOK.md](AGENT_COOKBOOK.md) |
 | Full CLI flags, HTTP/SSE contract, or repo architecture | [CLI.md](CLI.md), [API.md](API.md), [ARCHITECTURE.md](ARCHITECTURE.md) |

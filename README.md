@@ -346,7 +346,7 @@ its source files. The [crate map](crates/README.md) shows the dependencies.
 
 | Layer | Where to start |
 |---|---|
-| Interfaces | [CLI](docs/CLI.md), [MCP](docs/MCP.md), [Studio](web/README.md) and [Desktop](apps/desktop/README.md) |
+| Interfaces | [CLI](docs/CLI.md), [Python SDK](docs/PYTHON.md), [C ABI](docs/FFI.md), [MCP](docs/MCP.md), [Studio](web/README.md) and [Desktop](apps/desktop/README.md) |
 | Services | [HTTP and SSE](docs/API.md), [run queue](docs/SERVER.md), [cloud](docs/CLOUD.md) and [benchmarks](docs/BENCH.md) |
 | Models | [Detection](docs/VISION.md), [world simulation](docs/WORLD.md) and [Omni](docs/OMNI.md) |
 | Engine | [Tensors and autograd](docs/CORE.md), [GPU kernels](docs/GPU.md), [layers](docs/NN.md) and [data](docs/DATA.md) |
@@ -357,6 +357,7 @@ its source files. The [crate map](crates/README.md) shows the dependencies.
 | folder | what is there |
 |---|---|
 | [crates/](crates/README.md) | Root cargo workspace: engine and services, with a README per crate |
+| [python/](python/README.md) | Native Python 3.9–3.13 SDK (`folo`) over `folo-ffi` (`ctypes`, zero required deps, optional zero-copy NumPy & Pillow) |
 | [web/](web/README.md) | FOLO Studio (TypeScript + Vite) and `web/framework/` (`fw`, custom UI framework) |
 | [apps/desktop/](apps/desktop/README.md) | FOLO Desktop and `folo-ui` (`ui/`), custom native CPU-rendered UI framework |
 | [design/](design/README.md) | Shared design tokens, fonts, themes, contrast checks, and logos |
@@ -418,6 +419,7 @@ You can also [run the docs site locally](site/README.md).
 | [DATA](docs/DATA.md) | Dataset formats, augmentation, curation, and the data loader |
 | [WASM](docs/WASM.md) | FOLO in the browser: build, JS API, WebGPU & SIMD128 performance |
 | [FFI](docs/FFI.md) | Native C99/C++ ABI shared library (`folo-ffi`): inference, profiling, ByteTrack, export |
+| [PYTHON](docs/PYTHON.md) | Native Python SDK (`python/folo`): zero-dep `ctypes` binding over `folo-ffi`, optional NumPy/Pillow interop |
 | [CORE](docs/CORE.md) | `folo-core` in depth: tensors, CPU/SIMD/INT8 kernels, autograd |
 | [GPU](docs/GPU.md) | The `wgpu` backend, buffer pool, and WGSL kernels |
 | [NN](docs/NN.md) | Layers, optimizers, LR schedules, EMA, and `.folo` IO |

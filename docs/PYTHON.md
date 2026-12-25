@@ -1,0 +1,154 @@
+# Python SDK (`folo`)
+
+The native FOLO Python SDK (`python/folo/`) gives Python 3.9–3.13 applications direct, typed access to FOLO's Rust
+object detection, hardware preset profiling, ByteTrack multi-object tracking, and `.folo`/ONNX export engine over
+[`folo-ffi`](FFI.md) (`ctypes`).
+
+- **Zero required dependencies**: installs and runs on Python 3.9–3.13 stdlib alone — no PyTorch, ONNX Runtime,
+  CUDA, or CPython C-extension build toolchain (`python3-dev` / `maturin`).
+- **Optional zero-copy NumPy & Pillow interop**: pass C-contiguous or row-strided HWC `uint8` `numpy.ndarray`
+  buffers directly to Rust with zero extra buffer copy, or pass `PIL.Image.Image`, file paths, or raw byte buffers.
+- **Exact parity with `folo predict`**: shares the same `folo-vision` engine, `fast` / `balanced` / `accurate`
+  presets, `folo.coco_fit` metadata rules, and `folo profile` hardware benchmarking.
+
+## Setup from a checkout
+
+```sh
+# 1. Build the native C-ABI shared library
+cargo build --release -p folo-ffi
+
+# 2. Install the Python package (editable), or set PYTHONPATH=python
+pip install -e python
+```
+
+Optional runtime extras:
+
+```sh
+pip install -e "python[numpy]"   # optional NumPy interop
+pip install -e "python[pillow]"  # optional Pillow interop
+pip install -e "python[all]"     # both
+```
+
+### Native library discovery order
+
+`folo` locates `folo_ffi.dll` (Windows), `libfolo_ffi.so` (Linux), or `libfolo_ffi.dylib` (macOS) automatically in
+this order and verifies `folo_abi_version() == 1` on load:
+
+1. Explicit `lib="/path/to/libfolo_ffi.so"` keyword argument on `Detector`, `Tracker`, `devices`, or `export`.
+2. `FOLO_LIB` environment variable (exact file path or directory containing the library).
+3. Bundled wheel locations (`folo/_libs/` or `folo/`).
+4. `CARGO_TARGET_DIR/{release,fast,debug}/` and repository `target/{release,fast,debug}/`.
+5. Platform system library search path.
+
+## Quick start
+
+```python
+import folo
+
+# Inspect available CPU / GPU devices
+report = folo.devices()
+print("default:", report.default_device)
+for dev in report.devices:
+    print(f"  {dev.id}: {dev.name} ({dev.backend}, f16={dev.shader_f16})")
+
+# Load a v1 (folo-n) or v2 (folo-s / folo2-*) .folo checkpoint
+with folo.Detector("folo-n.folo", device="auto", precision="f32") as det:
+    print(det.info.family, det.info.checkpoint_profile, len(det.classes))
+
+    # Single-image prediction (defaults to preset="balanced")
+    res = det.predict("photo.jpg", preset="balanced", conf=0.25)
+    print(f"{len(res)} detections in {res.timing.total_ms:.2f} ms")
+    for box in res:
+        print(f"  {box.class_name} ({box.class_id}): {box.conf:.3f} xyxy={box.xyxy} xywh={box.xywh}")
+
+    # Shorthand call syntax
+    fast_res = det("photo.jpg", preset="fast")
+
+    # Batched prediction (homogeneous path or buffer batches run as one native batch call)
+    batch = det.predict_batch(["a.jpg", "b.jpg"], preset="balanced")
+```
+
+## Accepted image sources (`source`)
+
+`Detector.predict`, `Detector.predict_batch`, and `Detector.profile` accept any of:
+
+| Source type | Notes |
+|---|---|
+| `str` / `pathlib.Path` | Image file decoded natively by `folo-data` (JPEG, PNG, BMP, WebP). |
+| `numpy.ndarray` | HWC `uint8` RGB (`C=3`) or RGBA (`C=4`). C-contiguous and row-strided slices (such as `img[y1:y2, x1:x2]`) pass a borrowed pointer to Rust with **zero extra copy**. Pass `bgr=True` for OpenCV BGR/BGRA frames (or pass `frame[:, :, ::-1]`). |
+| `PIL.Image.Image` | Uses `RGB` / `RGBA` directly; other modes (e.g. `L`, `P`) convert automatically. |
+| `folo.ImageInput(data, width, height, channels=3, stride_bytes=0, bgr=False)` | Raw `bytes`, `bytearray`, or `memoryview` buffer with explicit geometry and optional row stride. |
+| `(buffer, width, height[, channels[, stride_bytes]])` | Compact tuple shorthand for `ImageInput`. |
+
+## Hardware latency-budget profiling
+
+`Detector.profile(...)` mirrors [`folo profile`](CLI.md) — measuring `fast`, `balanced`, and `accurate` on the
+detector's live CPU or GPU and recommending the highest-accuracy preset that fits `budget_ms`:
+
+```python
+with folo.Detector("folo-s.folo", device="auto") as det:
+    prof = det.profile(budget_ms=15.0)  # source=None uses FOLO's deterministic synthetic probe
+    print(f"recommended={prof.recommended} meets_budget={prof.meets_budget}: {prof.reason}")
+    for entry in prof.presets:
+        print(f"  {entry.preset:8s} median={entry.median_ms:.2f} ms ({entry.fps:.1f} FPS)")
+```
+
+## ByteTrack multi-object tracking
+
+Feed `PredictionResult` objects directly into `folo.Tracker`:
+
+```python
+with folo.Detector("folo-n.folo") as det, folo.Tracker(track_buffer=30, min_hits=1) as trk:
+    for frame in frames:  # paths, NumPy arrays, or PIL images
+        pred = det.predict(frame, preset="fast")
+        tracked = trk.update(pred)
+        for obj in tracked:
+            print(f"id={obj.track_id} {obj.class_name} hits={obj.hits} box={obj.xyxy}")
+    trk.reset()
+```
+
+`Tracker.update` also accepts lists of `DetectionBox`, 6-tuples `(x1, y1, x2, y2, score, class_id)`, or dicts with
+`x1/y1/x2/y2/score|conf/class_id|class`.
+
+## Model export (`folo.coco_fit` preserved)
+
+```python
+import folo
+
+# Fused FP16 .folo checkpoint (preserves folo.coco_fit metadata)
+exp = folo.export("folo-n.folo", "folo-f16", "folo-n-f16.folo")
+print(exp.bytes, exp.coco_fit)
+
+# ONNX opset 17 with dynamic batch axis
+onnx_exp = folo.export("folo-s.folo", "onnx", "folo-s.onnx", imgsz=640, dynamic_batch=True)
+print(onnx_exp.opset, onnx_exp.bytes)
+```
+
+Supported formats: `"folo"` (fused `f32`), `"folo-f16"` (fused `f16`), `"weights"` (unfused `f32`), and `"onnx"`
+(opset 17, with optional `imgsz`, `batch`, `dynamic`, `dynamic_batch`, `dynamic_hw`, `half`, `project_neck`,
+`decode`, `max_det`, and `head`).
+
+## Resource management, types, and errors
+
+- **Deterministic cleanup**: use `with folo.Detector(...) as det:` and `with folo.Tracker(...) as trk:`, or call
+  `.close()` explicitly (idempotent). Finalizers (`__del__`) also release native handles on GC, and every per-call
+  native prediction/JSON buffer is freed immediately in `finally:` blocks.
+- **Typed results** (`folo/py.typed`): `DetectionBox` (`.xyxy`, `.xywh`, `.tlwh`, `.area`, `.conf`/`.score`,
+  `.class_id`, `.class_name`, `.track_id`, `.age`, `.hits`), `Timing`, `EffectiveInference`, `PredictionResult`,
+  `TrackResult`, `DeviceInfo`, `DevicesReport`, `DetectorInfo`, `PresetProfileEntry`, `ProfileReport`,
+  `ExportResult`.
+- **Exception hierarchy**: every native error raises a typed subclass of `folo.FoloError` carrying `.status`
+  (`FoloStatus`) and `.code` (snake_case): `FoloLibraryNotFoundError`, `FoloAbiMismatchError`,
+  `FoloNullPointerError`, `FoloInvalidUtf8Error`, `FoloInvalidConfigError`, `FoloInvalidHandleError`,
+  `FoloInvalidImageError`, `FoloInvalidWeightsError`, `FoloIoError`, `FoloDeviceNotFoundError`,
+  `FoloGpuOomError`, `FoloNotSupportedError`, `FoloInternalError`, and `FoloPanicError`.
+
+## Testing
+
+```sh
+cargo build -p folo-ffi
+PYTHONPATH=python python -m unittest discover -s python/tests -p "test_*.py" -v
+```
+
+Set `FOLO_REAL_CHECKPOINTS_DIR` to a folder containing `folo-n.folo`, `folo-s.folo`, and `coco_139_rgb.png` to run
+the published `models-v2` CPU + GPU exact parity, tracking, `folo.coco_fit` export, and 200-call soak tests too.
