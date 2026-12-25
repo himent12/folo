@@ -493,6 +493,7 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
     let diag_settings = diag::check_diag_args(&args)?;
     let (save_th, save_js) = (args.save_thresholds.as_deref(), args.save_json.as_deref());
     thresholds::check_save_thresholds_path(save_th, &args.model, save_js)?;
+    thresholds::check_rank_table_output_collisions(args.rank_table.as_deref(), save_th, save_js)?;
     let resolved_model = crate::weights::resolve(&args.model)?;
     if resolved_model != args.model {
         thresholds::check_save_thresholds_path(save_th, &resolved_model, save_js)?;

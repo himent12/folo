@@ -35,6 +35,27 @@ pub(super) fn create_parent(path: &Path) -> Result<(), CliError> {
         .map_err(|e| io_err(format!("cannot create {}: {e}", json::path(parent.unwrap_or(path)))))
 }
 
+/// Rejects `--save-thresholds` or `--save-json` paths that resolve to the loaded `--rank-table` file.
+pub(super) fn check_rank_table_output_collisions(
+    rank_table: Option<&Path>,
+    save_thresholds: Option<&Path>,
+    save_json: Option<&Path>,
+) -> Result<(), CliError> {
+    let Some(rt) = rank_table.filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+    let rt_id = path_identity(rt);
+    if save_thresholds.is_some_and(|p| !p.as_os_str().is_empty() && path_identity(p) == rt_id) {
+        return Err(usage_err("--save-thresholds must differ from --rank-table")
+            .hint("pass a separate JSON path, e.g. --save-thresholds thresholds.json"));
+    }
+    if save_json.is_some_and(|p| !p.as_os_str().is_empty() && path_identity(p) == rt_id) {
+        return Err(usage_err("--save-json must differ from --rank-table")
+            .hint("pass a separate JSON path, e.g. --save-json detections.json"));
+    }
+    Ok(())
+}
+
 /// Checks `--save-thresholds <FILE>` upfront, rejecting collisions with `--model` or `--save-json`.
 pub(super) fn check_save_thresholds_path(
     path: Option<&Path>,
@@ -406,5 +427,12 @@ mod tests {
         let oob = check_thresholds_for_model(&bad_json, &cal, 1).unwrap_err();
         assert_eq!((oob.exit, oob.code.as_str()), (ExitCode::Usage, "invalid_config"));
         assert!(oob.message.contains("class 1"), "{}", oob.message);
+
+        let rt = dir.join("rank.json");
+        std::fs::write(&rt, b"{}").unwrap();
+        let other = dir.join("other.json");
+        check_rank_table_output_collisions(Some(&rt), Some(&other), None).unwrap();
+        assert_eq!(check_rank_table_output_collisions(Some(&rt), Some(&rt), None).unwrap_err().code, "usage");
+        assert_eq!(check_rank_table_output_collisions(Some(&rt), None, Some(&rt)).unwrap_err().code, "usage");
     }
 }
