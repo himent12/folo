@@ -17,6 +17,7 @@ from folo._ffi import (
     CFoloTiming,
     CFoloTrackedDetection,
     CFoloTrackList,
+    _candidate_paths,
     encode_cstr,
 )
 from folo._images import FileImageSource, MemoryImageSource, normalize_source
@@ -110,6 +111,24 @@ class TestAbiAndDevices(unittest.TestCase):
         with self.assertRaises(FoloInvalidConfigError):
             encode_cstr("abc\x00def", name="test")
 
+    def test_library_discovery_ignores_untrusted_cwd_checkout(self) -> None:
+        import os
+
+        tmp = _helpers.make_temp_dir("cwd-sec")
+        self.addCleanup(_helpers.remove_temp_dir, tmp)
+        (tmp / "Cargo.toml").write_text("[workspace]\n", encoding="utf-8")
+        (tmp / "crates" / "folo-ffi").mkdir(parents=True)
+        (tmp / "target" / "release").mkdir(parents=True)
+        prev_cwd = os.getcwd()
+        try:
+            os.chdir(tmp)
+            candidates = _candidate_paths()
+        finally:
+            os.chdir(prev_cwd)
+        resolved_tmp = tmp.resolve()
+        for cand in candidates:
+            self.assertNotIn(resolved_tmp, cand.resolve().parents)
+
     def test_detection_box_geometry_properties(self) -> None:
         box = folo.DetectionBox(x1=10.0, y1=20.0, x2=50.0, y2=80.0, conf=0.875, class_id=2, class_name="car")
         self.assertEqual(box.score, 0.875)
@@ -185,6 +204,27 @@ class TestImageNormalization(unittest.TestCase):
         norm_stepped = normalize_source(folo.ImageInput(stepped_mv, 1, 1, 3, bgr=True))
         assert isinstance(norm_stepped, MemoryImageSource)
         self.assertEqual(ctypes.string_at(norm_stepped.ptr, norm_stepped.data_len), bytes([30, 20, 10]))
+
+        # Non-contiguous 3-D strided memoryview (e.g. memoryview(frame[::2])) resets stride when packed
+        rows4 = bytearray(4 * 2 * 3)
+        for r in range(4):
+            for c in range(2):
+                off = (r * 2 + c) * 3
+                rows4[off : off + 3] = bytes([r * 10 + c, r * 10 + c + 1, r * 10 + c + 2])
+        mv_3d = memoryview(rows4).cast("B", shape=(4, 2, 3))[::2]
+        self.assertFalse(mv_3d.c_contiguous)
+        expected_rgb = bytes(rows4[0:6] + rows4[12:18])
+        norm_mv3d_rgb = normalize_source(folo.ImageInput(mv_3d, 2, 2, 3, stride_bytes=12, bgr=False))
+        assert isinstance(norm_mv3d_rgb, MemoryImageSource)
+        self.assertEqual(norm_mv3d_rgb.stride_bytes, 0)
+        self.assertEqual(ctypes.string_at(norm_mv3d_rgb.ptr, norm_mv3d_rgb.data_len), expected_rgb)
+
+        norm_mv3d_bgr = normalize_source(folo.ImageInput(mv_3d, 2, 2, 3, stride_bytes=12, bgr=True))
+        assert isinstance(norm_mv3d_bgr, MemoryImageSource)
+        self.assertEqual(norm_mv3d_bgr.stride_bytes, 0)
+        expected_bgr = bytearray(expected_rgb)
+        expected_bgr[0::3], expected_bgr[2::3] = expected_rgb[2::3], expected_rgb[0::3]
+        self.assertEqual(ctypes.string_at(norm_mv3d_bgr.ptr, norm_mv3d_bgr.data_len), bytes(expected_bgr))
 
         # Row-strided duck array (row stride 10 > 6) stays zero-copy!
         padded = bytearray(20)

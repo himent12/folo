@@ -158,6 +158,13 @@ def _buffer_to_memory_source(
             f"raw image buffer must be bytes, bytearray, or memoryview, got {type(buf).__name__}"
         )
 
+    if isinstance(buf, memoryview) and not buf.c_contiguous:
+        raw_bytes = buf.tobytes()
+        # Packing a multi-dimensional view (e.g. memoryview(frame[::2])) removes inter-row gaps,
+        # so its packed bytes are tightly laid out (stride_bytes = 0) for both RGB and BGR paths.
+        next_stride = 0 if buf.ndim > 1 else stride_bytes
+        return _buffer_to_memory_source(raw_bytes, width, height, channels, next_stride, bgr=bgr)
+
     if bgr:
         swapped = _swap_bgr_bytes(buf, width, height, channels, stride_bytes)
         ptr = ctypes.cast(swapped, ctypes.c_void_p).value
@@ -215,10 +222,7 @@ def _buffer_to_memory_source(
             keepalive=(buf, arr),
         )
 
-    # memoryview
-    if not buf.c_contiguous:
-        raw_bytes = buf.tobytes()
-        return _buffer_to_memory_source(raw_bytes, width, height, channels, stride_bytes, bgr=False)
+    # Contiguous memoryview (non-contiguous views were packed above)
     mv_b = buf.cast("B")
     actual_len = len(mv_b)
     if stride_bytes == 0 and actual_len != height * row_bytes:

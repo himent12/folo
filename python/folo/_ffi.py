@@ -176,17 +176,13 @@ def _candidate_paths() -> List[Path]:
         for profile in ("release", "fast", "debug"):
             candidates.append(ct / profile / lib_name)
 
-    # 3. Repository checkout target/ directories relative to package or CWD
-    roots: List[Path] = []
-    for start in (pkg_dir, Path.cwd()):
-        for parent in (start, *start.parents):
-            if (parent / "Cargo.toml").is_file() and (parent / "crates" / "folo-ffi").is_dir():
-                if parent not in roots:
-                    roots.append(parent)
-                break
-    for root in roots:
-        for profile in ("release", "fast", "debug"):
-            candidates.append(root / "target" / profile / lib_name)
+    # 3. Repository checkout target/ directories relative to this package's own checkout
+    # (never search Path.cwd() ancestors, so an installed package cannot load untrusted native code from CWD)
+    for parent in (pkg_dir, *pkg_dir.parents):
+        if (parent / "Cargo.toml").is_file() and (parent / "crates" / "folo-ffi").is_dir():
+            for profile in ("release", "fast", "debug"):
+                candidates.append(parent / "target" / profile / lib_name)
+            break
 
     # Deduplicate preserving order
     seen: set[Path] = set()
