@@ -13,7 +13,7 @@ API.
 |---|---|
 | `src/lib.rs` | Crate doc with a runnable example, the module map and the re-exports. |
 | `src/tensor.rs` | `Tensor`: construction, inspection, data access; `Tensor::track` / `track_saved` (attach a backward node to an op's result) and the public `Tensor::custom_op`. |
-| `src/ops/` | Every tensor op, as `Tensor` methods: `elementwise.rs` (including `gelu`), `reduce.rs` (including `reduce_sum_as`), `norm/` (`mod.rs`: `layer_norm`, `rms_norm`, `group_norm`; `adaln.rs`: fused `layer_norm_adaln`; `group_film.rs`: fused `group_norm_act` / `group_norm_film_act`; `tests.rs`), `swiglu.rs` (fused `swiglu` / `swiglu_split`), `rope.rs` (fused `rope2d`, `qkv_qk_norm_rope2d`), `flash_attn.rs` (fused `flash_attn`, `flash_attn_with`, `fused_qkv_flash_attn`), `nn.rs` (matmul / `matmul_as` / `matmul_scaled_as`, conv, pooling, upsampling), `conv_up2x.rs` (algebraically exact 4-quadrant `conv2d_up2x` and fused residual epilogue `conv2d_add`), `view.rs` (including `pixel_shuffle`, `pixel_unshuffle`), `copy.rs`, `inplace.rs`, `overload.rs` (`+ - * /`), `fused.rs` (including differentiable `conv2d_act_cat`), `muon.rs`, `vision.rs` (`u8_to_float_scale`, `letterbox_rgb8`, `detect_candidates` / `detect_candidates_with_iou`, `detect_class_sites`, `detect_decode_sites`, `peak_suppress`). `ops/mod.rs` lists them. |
+| `src/ops/` | Every tensor op, as `Tensor` methods: `elementwise.rs` (including `gelu`), `reduce.rs` (including `reduce_sum_as`), `norm/` (`mod.rs`: `layer_norm`, `rms_norm`, `group_norm`; `adaln.rs`: fused `layer_norm_adaln`; `group_film.rs`: fused `group_norm_act` / `group_norm_film_act`; `tests.rs`), `swiglu.rs` (fused `swiglu` / `swiglu_split`), `rope.rs` (fused `rope2d`, `qkv_qk_norm_rope2d`), `flash_attn.rs` (fused `flash_attn`, `flash_attn_with`, `fused_qkv_flash_attn`), `nn.rs` (matmul / `matmul_as` / `matmul_scaled_as`, conv, pooling, upsampling), `conv_up2x.rs` (algebraically exact 4-quadrant `conv2d_up2x` and fused residual epilogue `conv2d_add`), `view.rs` (including `pixel_shuffle`, `pixel_unshuffle`, `space_to_depth_2x2`), `copy.rs`, `inplace.rs`, `overload.rs` (`+ - * /`), `fused.rs` (including differentiable `conv2d_act_cat`), `muon.rs`, `vision.rs` (`u8_to_float_scale`, `letterbox_rgb8`, `detect_candidates` / `detect_candidates_with_iou`, `detect_class_sites`, `detect_decode_sites`, `peak_suppress`). `ops/mod.rs` lists them. |
 | `src/autograd.rs` | Grad mode (`no_grad`, `enable_grad`, `with_no_grad`, `with_grad`, `is_grad_enabled`), `Grads`, storage-free `GraphEdge`, and both non-destructive `backward` and progressive `backward_consuming` walks. |
 | `src/autocast.rs` | Mixed precision for the forward pass (`autocast`, `with_autocast`, like `torch.autocast`). |
 | `src/checkpoint.rs` | Activation / gradient checkpointing (`checkpoint`): recomputes forward segments on backward with version, autocast, and unlisted-leaf checks. |
@@ -39,6 +39,9 @@ API.
 | `tests/autograd.rs` | Autograd semantics (leaves, repeated backward, `no_grad`, version checks) and the backend registry contract. |
 | `tests/autograd_memory/` | `main.rs` (storage-free `GraphEdge` retention, dead-capture stripping, bit-exact `backward_consuming` parity, peak live-byte reduction) and `soundness.rs` (`ModifiedInPlace`, live leaf toggles and dtype/device checks, panic recovery, dead-branch and partial-consumption safety). |
 | `tests/custom_op.rs` | `Tensor::custom_op` used the way a downstream crate would. |
+| `tests/derived.rs` | `Tensor::derived_f32`: per-key, per-layout cached values invalidated on writes. |
+| `tests/avx512_ops.rs` | 16-wide AVX-512F activations, binary ops, and conditioned GroupNorm+FiLM+GELU: odd lengths, extremes, thread determinism, and bit-exact parity against `FOLO_NO_AVX512=1`. |
+| `tests/q8_fast/` | CPU int8 kernel tests: fast SiLU, direct `u8` stem, per-channel C4 grids, and decoupled multi-part convs. |
 | `tests/in_pool.rs` | `cpu::in_pool`: grad mode and autocast travel with the closure. |
 | `benches/` | `attention.rs`, `avx512_ops.rs`, `conditioned.rs`, `up2x.rs`, `gemm.rs`, `conv.rs`, `conv_infer.rs`, `q8_infer.rs` (int8 against `f32` per folo-n conv), `conv_wgrad.rs`, `index.rs`, `elementwise.rs`, `pool.rs`, `norm_softmax_q8.rs` (plain `harness = false` binaries). |
 
@@ -73,7 +76,7 @@ method. `src/autograd.rs` only walks the graph.
 
 ```text
 cargo test -p folo-core                       # unit tests in src/, tests/*.rs and the doctests; no GPU needed
-cargo bench -p folo-core --bench gemm         # also: conv, conv_infer, conv_wgrad, index, q8_infer, elementwise, pool
+cargo bench -p folo-core --bench gemm         # also: attention, avx512_ops, conditioned, conv, conv_infer, conv_wgrad, elementwise, index, norm_softmax_q8, pool, q8_infer, up2x
 cargo bench -p folo-core --bench conv_infer -- small  # six 3×3 stride-two convolutions at 640 px
 ```
 

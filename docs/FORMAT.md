@@ -56,10 +56,10 @@ All values are strings; structured values are JSON encoded into a string.
 | key | required | value |
 |---|---|---|
 | `folo.format` | yes | `"1"`. Readers refuse any other major version with a clear message |
-| `folo.task` | non-detect | Lowercase task identifier matching `[a-z][a-z0-9_-]*` (e.g. `"world"`, `"world-vae"`, `"world-value"`, `"omni"`). Detection files (`folo`, `folo2`) omit `folo.task` on write so v1 detection files stay byte-for-byte identical; readers accept absent or `"detect"` as detection (`TaskKind::Detect`). Non-detection files require `folo.task` (never `"detect"`) and are opened with `FoloFile` (`ModelFile::open` rejects non-detection tasks with `Error::Metadata`) |
+| `folo.task` | non-detect | Lowercase task identifier matching `[a-z][a-z0-9_-]*` (e.g. `"world"`, `"world-vae"`, `"world-value"`, `"omni"`, `"omni-rl"`). Detection files (`folo`, `folo2`) omit `folo.task` on write so v1 detection files stay byte-for-byte identical; readers accept absent or `"detect"` as detection (`TaskKind::Detect`). Non-detection files require `folo.task` (never `"detect"`) and are opened with `FoloFile` (`ModelFile::open` rejects non-detection tasks with `Error::Metadata`) |
 | `folo.kind` | yes | `"weights"` (inference / transfer) or `"checkpoint"` (resumable training state) |
 | `folo.arch` | yes | family and scale, e.g. `"folo-n"`, `"folo2-n"`, or a custom task architecture such as `"folo-world-n"` or `"folo-omni-n"`. Informational; `folo.config` is authoritative |
-| `folo.config` | yes | JSON: for detection (`folo.task` absent or `"detect"`), the full model config as specified in docs/MODEL.md (`family` `"folo"` with `spec: 1` or `"folo2"` with `spec: 3` — legacy pre-compaction `"folo2"` files with `spec: 2` remain supported for loading and resuming — `scale`, multipliers, `num_classes`, `reg_max`, head type `"o2m"` or `"o2o"` — the latter adds the `head.o2o.*` tensors of the NMS-free branch, MODEL.md §6.6; every earlier file is `"o2m"` and loads unchanged — plus optional `folo2`-only flags `iou_head`, `spd_stem`, `plus`, `fullpad`, `mal_bias_prior` omitted on `folo` files so v1 JSON stays byte-identical). Readers validate it against the schema of that version, and `num_classes` must equal `len(folo.classes)`. For non-detection tasks (`folo.task != "detect"`), a JSON object with a non-empty `"family"` without surrounding whitespace (never `"folo"` or `"folo2"`) and an integer `"spec"` in `1..=u32::MAX`, plus any task-specific configuration fields |
+| `folo.config` | yes | JSON: for detection (`folo.task` absent or `"detect"`), the full model config as specified in docs/MODEL.md (`family` `"folo"` with `spec: 1` or `"folo2"` with `spec: 3` — legacy pre-compaction `"folo2"` files with `spec: 2` remain supported for loading and resuming — `scale`, multipliers, `num_classes`, `reg_max`, head type `"o2m"` or `"o2o"` — the latter adds the `head.o2o.*` tensors of the NMS-free branch, MODEL.md §6.6; every earlier file is `"o2m"` and loads unchanged — plus optional `folo2`-only flags `iou_head`, `spd_stem`, `plus`, `fullpad`, `mal_bias_prior`, `fdr_loops`, `mhc_neck`, `wide_p5`, `spatial_pe`, `area_attn`, `aifi_layers`, `fdr_cls_ctx` omitted on `folo` files so v1 JSON stays byte-identical). Readers validate it against the schema of that version, and `num_classes` must equal `len(folo.classes)`. For non-detection tasks (`folo.task != "detect"`), a JSON object with a non-empty `"family"` without surrounding whitespace (never `"folo"` or `"folo2"`) and an integer `"spec"` in `1..=u32::MAX`, plus any task-specific configuration fields |
 | `folo.classes` | detect | JSON array of class names, where the index is the class id. Omitted and forbidden on non-detection files |
 | `folo.imgsz` | detect | training image size, e.g. `"640"`. Omitted and forbidden on non-detection files |
 | `folo.fused` | no | `"true"` if Conv+BN are fused (an inference-only tensor set) |
@@ -73,8 +73,12 @@ All values are strings; structured values are JSON encoded into a string.
 | `folo.metrics` | no | JSON object: for detection, best validation metrics `{ "map50", "map50_95", "precision", "recall", "best_f1_conf"? }` (`best_f1_conf`: the confidence precision and recall are taken at, docs/METRICS.md; absent in files written before it); for non-detection tasks, any JSON object (non-object JSON values are rejected) |
 | `folo.amp` | checkpoint, if `folo.train` has `"amp": true` | JSON: the loss scaler of a mixed-precision run (docs/MODEL.md §8.8), `{ "scale": 16384.0, "growth_factor": 2.0, "backoff_factor": 0.5, "growth_interval": 2000, "growth_tracker": <finite steps since the last growth or backoff, below growth_interval>, "skipped_steps": <steps skipped for overflow in the run>, "skip_streak": <steps skipped in a row up to now, at most skipped_steps> }`. `scale` lies in `[2^-126, 2^126]` (it and its inverse are normal f32 values). Every scale the default factors reach from `2^16` is a power of two, so the number round-trips exactly and a resume continues bit-exactly, including a run of skipped steps that spans the checkpoint (it still fails at the trainer's limit). A mixed-precision checkpoint without it does not resume |
 | `folo.best` | checkpoint | JSON: early-stopping state `{ "epoch": <best epoch, -1 if none>, "fitness": <best fitness, null if none> }`, see docs/MODEL.md (validation schedule) |
+| `folo.coco_fit` | no | `"true"` on COCO-fitted detection checkpoints/weights (used by preset resolution to gate COCO-calibrated `DFL-Rank` rules; preserved by `folo weights soup` only when every input carries `folo.coco_fit = "true"`) |
+| `folo.wiou_iou_mean` | checkpoint, if `wiou_v3` | Decimal `f32` string holding the WIoU v3 running EMA `L_IoU_bar` for the one-to-many head |
+| `folo.wiou_iou_mean_o2o` | checkpoint, if `wiou_v3` + `o2o` | Decimal `f32` string holding the WIoU v3 running EMA `L_IoU_bar` for the one-to-one head |
+| `folo.nonfinite_streak` | checkpoint | Consecutive non-finite batch count at the end of the checkpoint's epoch (carried across resumes toward `MAX_NONFINITE_BATCHES = 10`) |
 | `folo.packing` | no | `lut1` or `lut1-init` for [packed detector weights](#packed-detector-weights). Omit for ordinary files |
-| `folo.soup` | no | JSON provenance written by `folo weights soup` (`soup_files`): `{ "inputs": ["a.folo", ...], "weights": [0.5, ...], "sources": ["ema" \| "model", ...], "use_ema": true \| false, "fuse_bn": true \| false }` |
+| `folo.soup` | no | JSON provenance written by `folo weights soup` (`folo_nn::io::soup::soup_files`): `{ "inputs": ["a.folo", ...], "weights": [0.5, ...], "sources": ["ema" \| "model", ...], "use_ema": true \| false, "fuse_bn": true \| false }` |
 | `folo.quant` | no | JSON: the int8 calibration `folo quantize` stores in a fused `f32` weights file (docs/MODEL.md §9.6): `{ "version": 2, "method": { "kind": "percentile", "p": 0.0001 } \| { "kind": "min_max" } \| { "kind": "mse" }, "images": <calibration images>, "ranges": { "<boundary>": [lo, hi], ... }, "channel_ranges": { "<boundary>": [[lo, hi], ...], ... }?, "u8_stem": true, "f32_convs": ["<conv>", ...], "weights": "<fingerprint>"? }`. `version` defaults to `1` when absent; `folo quantize` / `Calibrator::finish` writes `version: 2`, and readers accept `1..=2` and reject any version outside that range (including `0` and unsupported future versions). `channel_ranges` (omitted when empty) and `u8_stem` (default `false` when absent; `true` from `Calibrator::finish`) are honoured whenever present in either version (missing `channel_ranges` entries fall back to per-tensor `ranges`); only per-part concat scale decoupling is gated on `version >= 2`. A boundary is named by its layer's tensor prefix (`backbone.stem`, `backbone.stage2.cv1`, `neck.out4.cv2`, `backbone.psa.block0.attn.proj.in`, ...); `min_max` is the CLI's `--method minmax`; `f32_convs` (default `[]` when absent) lists convs kept in `f32` (`folo quantize` / `calibrate_sample` selects them via `Calibration::with_sensitivity_f32` and `SensitivityPolicy::default()`, while `calibrate` / `Calibrator::finish` leave it empty); `weights` is a 64-bit FNV-1a hex fingerprint of the fused tensors (names, shapes, dtypes, `f32` bits) the ranges were measured on, and a reader refuses the calibration for other tensors. Rewrites keep it like any unknown key, so a file whose weights a tool changes must be quantised again |
 | `folo.created` | no | RFC 3339 timestamp |
 | `folo.version` | no | FOLO version that wrote the file |
@@ -101,14 +105,20 @@ Unified FOLO-Omni (`FoloOmniModel`, [OMNI.md](OMNI.md)) weights and checkpoints 
 - `folo.config`: JSON object of `OmniWeightsMeta` (`crates/folo-omni/src/io.rs`):
   - `"family": "folo-omni"` (`OMNI_FAMILY`) and `"spec": 1` (`OMNI_FORMAT_SPEC`).
   - `"model"`: complete `OmniModelConfig` (`scale`, `image_size`, `num_classes`, optional `class_names`, `context_len`,
-    `action`, optional `memory_channels`, `predict_reward_done`, `reg_max`, `iou_head`, optional `o2o_head`,
-    `object_prior`, `predictive_fusion`, optional `bridge_loops` (omitted when `== 1`), optional `latent_channels` / `latent_space` / `latent_downsample`,
-    `max_context_noise`, `max_grid_hw`, `grad_checkpoint`).
-  - `"default_solver"` (`OdeSolver`), `"default_denoise_steps"` (`>= 1`, default `4`), and optional `"action_space"`
-    (validated against `model.action`).
+    `action`, optional `memory_channels` / `memory_horizon_steps` / `memory_object_gating`, `predict_reward_done`,
+    `reg_max`, optional `dfl_margin`, `iou_head`, optional `o2o_head`, optional `p2_head`, `object_prior`, optional
+    `normalize_scene_prior`, `predictive_fusion`, optional `bridge_loops` (omitted when `== 1`), optional
+    `bridge_step_mod`, optional `diff_attn`, optional `action_prior_head`, optional `latent_channels` / `latent_space` /
+    `latent_downsample`, optional `spd_stem`, optional `attn_window`, optional `pixel_perception`, `max_context_noise`,
+    `max_grid_hw`, `grad_checkpoint`).
+  - `"default_solver"` (`OdeSolver`), `"default_denoise_steps"` (`>= 1`, default `4`), optional `"action_space"`
+    (validated against `model.action`), and optional `"calibration"` (`OmniCalibration` post-hoc temperature,
+    horizon-decay, conformal, and OOD calibration parameters).
 - `folo.omni.best_from_val` *(checkpoint only)*: `"true"` or `"false"`, recording whether `folo.best.fitness` came from
   validation (`val_psnr_1step`, `val_map50`, or `JointComposite` in `Joint`/`WorldSelfSupervised`, or `-val_det_loss` /
   `val_map50` in `VisionOnly`) rather than negative training loss (`crates/folo-omni/src/train/checkpoint/mod.rs`).
+- `folo.omni.objective_rev` *(checkpoint only)*: integer revision string of `OmniObjective` calibration (`1` when absent
+  on legacy checkpoints).
 - `folo.omni.best_step` / `folo.omni.best_hash` *(checkpoint only, optional)*: optimizer step count at `folo.best.epoch`
   and 128-bit hex content digest of the paired `weights/best.folo` artifact, used during resume for two-phase crash
   recovery (`best.staging.folo` promotion), stale-artifact rejection, and exact-peak standalone recovery.
@@ -120,10 +130,20 @@ Unified FOLO-Omni (`FoloOmniModel`, [OMNI.md](OMNI.md)) weights and checkpoints 
   interleaved Vision + World co-training state (`used_aux_vision`, `epoch_cursor`, `batches_drawn_in_epoch`,
   `world_steps_since_aux`, and `augment`), enforced on resume so reattaching the auxiliary dataset reproduces the exact
   batch cursor, cadence, and augmentation configuration.
-- Loading validates six sentinel tensor shapes (`encoder.stem_conv.conv.weight`, `encoder.p5_rope.cos_h`,
-  `detect_head.cls.p3.out.weight`, `detect_head.box.p3.out.weight`, `dynamics.in_conv.weight`, `dynamics.out_conv.weight`,
-  preferring `ema.*` when present) before allocating model weights. Because `FoloOmniModel` uses `GroupNorm` throughout
-  (zero `BatchNorm`), F16 exports (`export_omni_f16`) are always unfused (`fuse = false`, `folo.fused` omitted).
+- `folo.omni.task_balance_state` *(checkpoint only, optional)*: JSON object persisting adaptive flow-vs-detection task
+  balance state across resumes.
+- `folo.omni.teacher_fingerprint` *(checkpoint only, optional)*: 64-bit decimal `u64` fingerprint of the frozen vision
+  teacher when `vision_teacher.enabled = true` (verified on resume so teacher presence and identity match).
+- Loading validates six core sentinel tensor shapes (`encoder.stem_spd.conv.weight` when `spd_stem = true`, else
+  `encoder.stem_conv.conv.weight`; `encoder.p5_rope.cos_h`, `detect_head.cls.p3.out.weight`,
+  `detect_head.box.p3.out.weight`, `dynamics.in_conv.weight`, `dynamics.out_conv.weight`, preferring `ema.*` when
+  present) plus conditional sentinels for `p2_head` (`neck.out2_proj.conv.weight`, `detect_head.cls.p2.out.weight`,
+  `detect_head.box.p2.out.weight`, and `detect_head.o2o.p2.cls.out.weight` when `o2o_head = true`), `bridge_step_mod`
+  (`bridge_step_mod.n3.step_embed.weight`, `bridge_step_mod.n3.proj.weight`), `diff_attn` (`dynamics.mid.rope2d.cos_h`,
+  `dynamics.mid.attn.0.attn.lambda_q1`), and `action_prior_head` (`action_prior.fc1.weight` plus
+  `action_prior.logits_out.weight` for discrete or `action_prior.mean_out.weight` for continuous actions) before
+  allocating model weights. Because `FoloOmniModel` uses `GroupNorm` throughout (zero `BatchNorm`), F16 exports
+  (`export_omni_f16`) are always unfused (`fuse = false`, `folo.fused` omitted).
 
 ## Packed detector weights
 
@@ -273,17 +293,25 @@ omit state tensors (they are initialised to zero).
 
 ### Scheduler contract (`folo.sched`)
 ```jsonc
-{ "type": "cosine" | "linear",        // decay shape after warmup
+{ "type": "linear" | "cosine" | "wsd" | "cosine_restarts" | "polynomial" | "one_cycle",
   "unit": "iteration",                // the schedule advances once per optimizer.step()
   "epochs": 100, "steps_per_epoch": 250, // total length = epochs × steps_per_epoch iterations
-  "lrf": 0.01,                        // final LR = base lr × lrf
-  "warmup_iters": 750,                // linear warmup length in iterations (0 = none)
+  "lrf": 0.01,                        // final LR = base lr × lrf (in 0..=1 for one_cycle)
+  "warmup_iters": 750,                // linear warmup length in iterations (0 = none; must be 0 for one_cycle)
   "warmup_bias_lr": 0.1,              // bias-group LR at iteration 0, ramping to its scheduled value
-  "warmup_momentum": 0.8,             // momentum (SGD) / beta1 (AdamW) at iteration 0, ramping to the group value
-  "step": 1234 }                      // completed iterations; equals sched.__step
+  "warmup_momentum": 0.8,             // momentum (SGD) / beta1 (AdamW) at iteration 0 (or min momentum for one_cycle)
+  "step": 1234,                       // completed iterations; equals sched.__step
+  // Optional type-specific fields (omitted when None; rejected on mismatched `type`):
+  "decay_fraction": 0.2,              // `wsd`: decay-phase fraction in (0, 1]
+  "wsd_tail": "linear" | "cosine" | "sqrt", // `wsd`: tail decay shape
+  "restart_period": 8000,             // `cosine_restarts`: first post-warmup cycle length T_0 >= 1
+  "restart_mult": 1,                  // `cosine_restarts`: cycle-length multiplier T_mult >= 1
+  "poly_power": 1.0,                  // `polynomial`: decay exponent p > 0
+  "one_cycle_pct_start": 0.3,         // `one_cycle`: rising-phase fraction in (0, 1)
+  "one_cycle_div_factor": 25.0 }      // `one_cycle`: initial LR divisor >= 1
 ```
-The exact formulas (cosine shape, warmup interpolation) are defined in docs/MODEL.md (training recipe). Given this
-object and the optimizer groups, the LR and momentum of every group at any iteration are fully determined.
+The exact formulas for all six decay shapes and warmup/momentum interpolation are defined in docs/MODEL.md §8.4.
+Given this object and the optimizer groups, the LR and momentum of every group at any iteration are fully determined.
 
 ## Loading rules
 1. Parse and validate the header (acceptance rules above). Partition tensors by namespace.

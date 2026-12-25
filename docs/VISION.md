@@ -15,13 +15,14 @@ model/             FoloModel & Detector: detector.rs (unified v1/v2 dispatch), b
                    v2/ (FOLO v2-Iso model family + area_attn.rs P4 A2, aifi.rs P5 AIFI, fdr/ Looped-FDR, mhc.rs Birkhoff neck mix, io.rs `.folo` weights/export/transfer, lazy.rs / lazy_gpu.rs)
 loss/              the detection loss: assignment.rs (host assigner), terms/ (BCE/MAL/VFL/QFL,
                    CIoU/R-PIoU/S-AEIoU/Inner-CIoU/WIoU v3/NWD, DFL/OT-DFL/CRPS-DFL, golsd.rs GO-LSD), device.rs (GPU),
-                   distill/ (dense/BCKD/GT-verified distillation, §8.9)
+                   distill/ (dense/BCKD/GT-verified KD, cwd.rs CWD neck KD, cross_kd.rs CrossKD, adapters.rs DistillAdapters, §8.9)
 assign.rs          the task-aligned assigner (including eps-free TAL, NWD-IoU & STAL small-target fallback) and DFL target encoding
 boxes.rs, decode.rs, nms/{mod.rs, kernel.rs, topk.rs}, fusion/{mod.rs, wasserstein.rs, feedback.rs, prefilter.rs, rank/, tests.rs}   boxes and IoU, anchors and DFL decode, NMS (standard/AVX2, DIoU-NMS, Soft-NMS) / o2o top-k, cluster fusion (vote/DFL/SEBF/W2) & ELC/DFL-consensus/DFL-repulse/DFL-CGR/DFL-CGR-DIoU/DFL-Loop/DFL-Rank
 metrics.rs, eval/, cocoeval.rs           Evaluator (mAP, PR curves, confusion matrix, opt-in per-image ImageDiagnostics), the full COCOeval
 train/             Trainer: config/, setup (new / resume), auto_batch (GPU VRAM-budget prober), run (epochs), epoch,
-                   feed (GPU staging), device, teacher (distillation), gauge (Floor Conv+BN Gauge Normalization),
-                   checkpoint, events, writer/
+                   feed (GPU staging), device, teacher (single & multi-teacher ensemble distillation),
+                   gauge (Floor Conv+BN Gauge Normalization), bn_recal (EMA BatchNorm recalibration),
+                   swarm (synchronous local SGD), checkpoint, events, writer/
 val/               mod.rs (`validate`, `validate_v2`, `validate_detector`, `ValConfig::eval`), rect.rs (trim whole strides before staging), paired.rs (paired validation), tests.rs
 predict/           mod.rs (`Predictor` for `folo-*` and `folo2-*`), letterbox.rs (host/device letterbox batching), paired.rs (paired prediction)
 preset/            coco.rs (canonical 80-class COCO check), resolve.rs (centralized fast/balanced/accurate preset resolution), profile.rs (automatic device & model latency-budget profiler)
@@ -104,8 +105,8 @@ CPU int8 inference is also supported in `model::quant`):
     YOLO26n's `2,408,932`). During inference (`!is_grad_enabled()`), the constant `[3, 3]` `F32` Sinkhorn matrix `H` is
     cached keyed by `mix_logits` `(device, dtype, id, storage_version)`, and `FullPadGate × BirkhoffNeckMix` fuses via
     linearity of spatial mean (`mean(g_pad · x) = g_pad · mean(x)`) into one channel-scale pass per level (GPU
-    `folo_gpu::try_channel_scale_f32_gate`, CPU AVX2, and CPU INT8 C4 dequantisation folding). Both export cleanly to
-    ONNX opset-17 (`export/onnx/v2.rs`).
+    `folo_gpu::try_channel_scale_f32_gate`, CPU AVX2, and CPU INT8 C4 dequantisation folding). Both (and all v2
+    frontier extensions) export cleanly to ONNX opset-17 (`export/onnx/v2.rs`, `export/onnx/v2_frontier.rs`).
 - **Small inference fusions (`blocks.rs`, `v2/blocks.rs`):** `HyperContext::out_proj` and v1 `PsaBlock` fuse residual
   projections via `conv2d_add`, and CPU `Sppf` runs an L1-hot single-pass separable 3-stage `sppf_max_pool_f32`
   bit-exact with three chained `max_pool2d(k, 1, k/2)` passes.
@@ -122,7 +123,8 @@ CPU int8 inference is also supported in `model::quant`):
   `predict_tiled`, and TTA).
 
 ### int8 inference (`model/quant/`)
-Post-training CPU int8 quantisation of the v1 backbone and neck (layers 0–22; the head stays `f32`, MODEL.md §9.6).
+Post-training CPU int8 quantisation of the backbone and neck for both FOLO v1 (`folo-*`, layers 0–22, `walk/mod.rs`,
+`exec/mod.rs`) and FOLO v2 (`folo2-*`, `walk/v2.rs`, `exec/v2.rs`; the head stays `f32`, MODEL.md §9.6).
 A shared zero-allocation graph walk (`walk/`) drives calibration, sensitivity analysis, execution, and reference:
 - **Calibration & sensitivity (`calib.rs`, `sensitivity.rs`):** `Calibrator` runs two `f32` passes over sample images
   (min/max, then 2048-bin per-tensor and 256-bin per-channel histograms) and `Calibrator::finish` returns a `VERSION_V2`
@@ -133,7 +135,8 @@ A shared zero-allocation graph walk (`walk/`) drives calibration, sensitivity an
   `default_sensitivity_f32_convs` remain available for explicit P5-tail selection). `Calibration::store` serializes
   `folo.quant` (used by `folo quantize`), and loading remains backward-compatible with `VERSION_V1` per-tensor files.
 - **Execution (`exec/{mod.rs, act.rs, plan.rs, v2.rs}`, `pool.rs`, `cache.rs`):** `Int8Plan` executes on `folo_core::cpu::q8` C4 buffers and `QConv`
-  kernels (AVX-VNNI when available, else portable scalar fallback; with per-part concat scale decoupling, packed weights
+  kernels (512-bit AVX-512 VNNI, 256-bit AVX-VNNI / AVX-512 VNNI VL, exact AVX2 `vpmaddwd`, Wasm SIMD128, or portable
+  scalar fallback; with per-part concat scale decoupling, packed weights
   cached on each weight tensor via `Tensor::derived_f32`, bias fingerprints cached on each bias tensor, a single FNV-1a
   boundary table with precomputed half-split hashes and per-part max scales, and cached uniform grids for `VERSION_V1`
   checkpoints). Each forward checks out a warm `ScratchPool` from `Int8Plan` that reuses C4 `Vec<u32>` activation
@@ -205,10 +208,15 @@ A shared zero-allocation graph walk (`walk/`) drives calibration, sensitivity an
     iterations on foreground anchors when `fdr_loops >= 1`). `InnerCiou` and `WiouV3` run through the host-assigner + `loss_with_assignment`
     path (device-generic tensor composites with foreground host `atan` / focusing-gain readback; `Vfl` and `Qfl` only
     fall back there when paired with a host-only box loss or out-of-range `topk`/`reg_max`).
-  - *Distillation (`loss/distill/`):* dense teacher output KD (MODEL.md §8.9, fused GPU path in `distill/fused.rs`),
-    plus `DistillConfig.bckd_gamma > 0` (BCKD focal disagreement weighting `sg(|p_S − p_T|^γ)` with positive teacher
-    clamping) and `DistillConfig.gt_verify` (positive-only GT-verified DFL KD gating where `IoU(b_T, g) > IoU(b_S, g) +
-    0.02` and `IoU(b_T, g) > 0.50`, weighted by `IoU_T − IoU_S`).
+  - *Distillation (`loss/distill/`, `train/teacher.rs`):* dense teacher output KD (MODEL.md §8.9, fused GPU path in
+    `distill/fused.rs`), multi-teacher equal-weight `F32` logit ensembles (`train/teacher.rs` via comma-separated
+    `distill.teacher`), `DistillConfig.bckd_gamma > 0` (BCKD focal disagreement weighting `sg(|p_S − p_T|^γ)` with
+    positive teacher clamping), `DistillConfig.gt_verify` (positive-only GT-verified DFL KD gating where
+    `IoU(b_T, g) > IoU(b_S, g) + 0.02` and `IoU(b_T, g) > 0.50`, weighted by `IoU_T − IoU_S`), Channel-Wise Knowledge
+    Distillation on `[P3, P4, P5]` neck features (`distill/cwd.rs` `cwd_loss`, `distill.cwd_gain` / `cwd_temperature`),
+    and Box + Cls CrossKD (`distill/cross_kd.rs`, `distill.cross_kd_gain`) using the zero-adapter fast path when
+    `(c_box, c_cls)` match or training-only `1×1` `DistillAdapters` (`distill/adapters.rs`, persisted under
+    `distill_adapter.*` in checkpoints only) across mismatched `folo2` scales.
 
 ## Box ops, NMS and metrics
 They work on plain slices so they are reusable everywhere: IoU / GIoU / DIoU / CIoU (`boxes::iou` computes enclosing
@@ -284,11 +292,16 @@ Resuming requires the saved group size. Using the model as starting weights perm
 
 ### Training loop
 - **Data to step:** folo-data's `DataLoader` (seeded per epoch and sample, so batches do not depend on the worker
-  count) → tensors → train-mode forward → loss → backward into a `GradAccumulator` (nominal batch 64) → schedule
-  (warmup + linear / cosine, in optimizer steps), global-norm clipping, SGD / AdamW / MuSGD with `decay` / `bn` /
-  `bias` groups (`auto` picks per §8.2), EMA (`TrainConfig.ema_mode`: `EmaMode::Legacy` exponential ramp by default, or
-  opt-in `EmaMode::Power` `PC-PEMA` with prior shift `t_0 = 0.0` from scratch or `warmup_iters` /
-  `max(round(0.03 * total), 1)` on `--weights` transfer, stepped via `ema.update_with_lf(&self.model, lf)`).
+  count; with opt-in `TrainConfig.multi_scale` in `[0, 0.5]` and `multi_scale_interval` dynamically jittering batch
+  resolution on stride-32 bounds while trimming GPU pool budgets and capping teacher `ForwardPlans` per scale) →
+  tensors → train-mode forward → loss → backward into a `GradAccumulator` (nominal batch 64) → schedule (warmup +
+  linear / cosine / WSD / cosine_restarts / polynomial / one_cycle, in optimizer steps), global-norm clipping, SGD /
+  AdamW / MuSGD (including opt-in **NorMuon** `musgd.normuon_beta2` and **Cautious MuSGD** `musgd.cautious`) with
+  `decay` / `bn` / `bias` groups (`auto` picks per §8.2), EMA (`TrainConfig.ema_mode`: `EmaMode::Legacy` exponential
+  ramp by default, or opt-in `EmaMode::Power` `PC-PEMA` with prior shift `t_0 = 0.0` from scratch or `warmup_iters` /
+  `max(round(0.03 * total), 1)` on `--weights` transfer, stepped via `ema.update_with_lf(&self.model, lf)`), and opt-in
+  clean-batch EMA BatchNorm recalibration (`train/bn_recal.rs`, `recalibrate_bn_stats` controlled by
+  `TrainConfig.ema_bn_recalibrate_batches`).
 - **Floor Conv+BN Gauge Normalization (`train/gauge.rs`):** opt-in (`TrainConfig.gauge_norm`), applied once at setup
   when a new run starts from transferred weights (skipped on checkpoint resume) via `apply_floor_gauge_norm`. For every
   unfused, bias-free `F32` `ConvBnAct` output channel with `1e-4 < ‖W_c‖₂ < √2`, it rescales `W_c` and `running_mean`
@@ -419,10 +432,13 @@ measurements and the calibration procedure.
   fixed-capacity site lists, `conv0` on the listed windows (scattered back into a map), `conv1` and `out` at the
   candidates, then one decode of every level and one readback of the records. The dispatches do not depend on the
   candidates, and an image whose candidates overflow a list takes the dense head on the same features.
-- With DFL box fusion / DFL scoring, `dfl_stats_with` (`model/predict/dfl_aux.rs`) dispatches the fused single-pass GPU kernel
-  `folo_gpu::detect::dfl_stats` (`det_dfl_stats` / `dfl_stats.wgsl`, `reg_max <= 32`) on the candidates' box-logit
-  columns (all site lists are packed with the records into one `u32` buffer, so the whole readback is at most two
-  transfers: one `u32` buffer and one combined `f32` stats buffer).
+- With DFL box fusion / DFL scoring, the single-pass site decode packs requested DFL side moments and/or Shannon
+  entropy inline into **one** candidate record buffer (`folo_gpu::detect_decode_sites_with_stats` /
+  `folo_gpu::detect_decode_sites_with_iou_stats`), requiring zero extra `cat` or `dfl_stats` dispatches and a single
+  GPU readback. Only when the wider inline buffer exceeds the adapter's storage-buffer binding limit or inline stats
+  are unavailable (e.g. `fdr_loops == 1` with `iou_head`) does `pack_site_records` fall back to `dfl_stats_with`
+  (`model/predict/dfl_aux.rs`, dispatching `folo_gpu::detect::dfl_stats` / `det_dfl_stats` per level in storage-bounded
+  batch chunks).
 
 ### On the CPU
 - The whole prediction runs inside the rayon pool (`cpu::in_pool`).
@@ -693,7 +709,8 @@ default.
 
 ## Tests
 The integration tests in `crates/folo-vision/tests/` are grouped into four binaries by topic: `model/` (`main.rs`,
-`v1.rs`, `v2.rs`, `v2_e2e.rs`, `o2o.rs`, `onnx.rs`), `train/` (`main.rs`, `assign_loss.rs`, `distill.rs`, `wave7.rs`,
-`auto_batch.rs`, `harden.rs`), `detect/` (`main.rs`, `int8.rs`, `int8_v2.rs`, `nms_fusion.rs`, `elc.rs`,
-`metrics_coco.rs`, `presets/` (`mod.rs`, `profile.rs`), `tile_tta.rs`, `track_thresholds.rs`), and `gpu/` (`main.rs`, `plan.rs`, `lazy_head.rs`, `loss.rs`,
-`loss_math.rs`, `distill.rs`, `train_amp.rs`).
+`v1.rs`, `v2.rs`, `v2_e2e.rs`, `v2_fdr_mhc.rs`, `v2_frontier.rs`, `o2o.rs`, `onnx.rs`), `train/` (`main.rs`,
+`assign_loss.rs`, `distill.rs`, `wave7.rs`, `auto_batch.rs`, `harden.rs`, `normuon_frontier.rs`), `detect/`
+(`main.rs`, `int8.rs`, `int8_v2.rs`, `nms_fusion.rs`, `elc.rs`, `metrics_coco.rs`, `presets/` (`mod.rs`, `profile.rs`),
+`tile_tta.rs`, `track_thresholds.rs`), and `gpu/` (`main.rs`, `plan.rs`, `lazy_head.rs`, `loss.rs`, `loss_math.rs`,
+`distill.rs`, `train_amp.rs`).

@@ -278,3 +278,42 @@ parity to `assign_batch` and reports:
   `1e-7` denominator epsilon and supervises the shared quality head on O2M positives), `pos_nwd`,
   `pos_tal_u`, `pos_soft_target`, `pos_p_cls`, `pos_p_iou`, and fused scores, plus global and GT-local
   pre-NMS `p_cls` vs fused score pass rates at `conf_thresh`.
+
+## Per-image error diagnosis
+
+Implementation: `crates/folo-vision/src/eval/mod.rs` (`ImageDiagnostics`, `diagnose_image`, `worst_images`) wired into
+`Evaluator` via `EvalConfig`. Opt-in with zero overhead when off (`EvalConfig::with_diagnostics()` sets
+`record_diagnostics: true`; thresholds default to `diag_conf = 0.25`, `diag_tp_iou = 0.50`, `diag_bg_iou = 0.10`).
+
+- **Conservation-preserving error buckets:** for each evaluated image, `diagnose_image` filters finite predictions with
+  `score >= diag_conf`, sorts in descending score order, matches each prediction greedily to the highest-IoU unmatched
+  same-class ground truth at `IoU >= diag_tp_iou` (applying COCO area ignores when `coco_compatible` is set), and
+  partitions every remaining false positive into exactly one mutually exclusive bucket:
+  - `duplicate_errors`: overlaps an already-matched same-class ground truth at `IoU >= diag_tp_iou`.
+  - `class_confusions`: overlaps a different-class ground truth (checked at `>= diag_tp_iou`, then `>= diag_bg_iou`
+    after same-class localization).
+  - `localization_errors`: overlaps a same-class ground truth with `diag_bg_iou <= IoU < diag_tp_iou`.
+  - `background_fp`: overlaps no ground truth at `IoU >= diag_bg_iou`.
+  Every record satisfies `num_truths == tp + fn_count`, `num_preds == tp + fp`, and
+  `fp == localization_errors + class_confusions + duplicate_errors + background_fp`, along with per-image `f1`,
+  `mean_tp_iou`, `precision()`, `recall()`, and `total_errors()` (`fp + fn_count`).
+- **Worst-first ranking:** `worst_images(&diags, top_k)` (and `Evaluator::worst_images` / `EvalReport::worst_images`)
+  returns up to `top_k` failing images (`total_errors() > 0`) ranked by descending `total_errors()`, ascending `f1`,
+  descending `fn_count`, descending `fp`, ascending `mean_tp_iou`, and ascending `image_index`.
+
+## Global and per-class F1 confidence threshold calibration
+
+Implementation: `crates/folo-vision/src/eval/thresholds.rs` (`ThresholdCalibration`, `OperatingPoint`,
+`ClassThreshold`, `validate_per_class_conf`), surfaced on validation outputs via `ValResult::thresholds()` and
+`ValResult::per_class_conf()`.
+
+- **Global operating point (`OperatingPoint`):** `ThresholdCalibration.global` records `{ best_conf, best_f1,
+  precision, recall }` at IoU `0.50` on the evaluator's `0.001` confidence grid (maximising class-mean F1 across
+  evaluated classes, choosing the highest `best_conf` on ties).
+- **Per-class thresholds (`ClassThreshold`):** `ThresholdCalibration.per_class` lists one F1-optimal operating point
+  `{ class, best_conf, best_f1, precision, recall, truths, preds }` in ascending class-index order for every class with
+  `truths > 0`, together with `macro_f1` (the mean of each class's own `best_f1`).
+- **Lookup and validation:** `ThresholdCalibration::per_class_map()` (and `ValResult::per_class_conf()`) builds a
+  `BTreeMap<u32, f32>` ready for `NmsConfig::with_per_class_conf`, `threshold_for(class)` falls back to
+  `global.best_conf` for uncalibrated classes, and `ThresholdCalibration::validate()` / `validate_per_class_conf(&map)`
+  reject non-finite values, thresholds outside `0.0..=1.0`, or duplicate class entries.

@@ -13,13 +13,15 @@ ops/                             the Tensor ops: view (incl. pixel_shuffle/unshu
                                  reduce (incl. reduce_sum_as), norm (layer_norm, rms_norm, group_norm),
                                  swiglu, rope (rope2d, qkv_qk_norm_rope2d), flash_attn (flash_attn, flash_attn_with,
                                  fused_qkv_flash_attn), nn (matmul / matmul_as / matmul_scaled_as, conv, pooling),
-                                 fused, vision (detector hooks), inplace, muon, overload (+ - * /)
+                                 conv_up2x, fused, vision (detector hooks), inplace, muon, overload (+ - * /)
 backend/                         the Backend trait and the device registry
-cpu/                             the CPU backend: gemm/, conv/ (direct, depthwise, Winograd F(2x2)/F(4x4)),
-                                 elementwise/ (AVX2 & Wasm SIMD128 transcendentals, 8x8 transpose),
-                                 softmax/ (cache-tiled online softmax & fused backward), reduce, cast (F16C), index,
-                                 pool/ (pooling, 2x2 upsampling, and AVX2 space_to_depth_2x2), q8/ (int8 convs),
-                                 pool_alloc/ (two-level TLS + shared buffer cache)
+cpu/                             the CPU backend: gemm/, conv/ (direct, depthwise, Winograd F(2x2)/F(4x4),
+                                 polyphase/, stem_spd.rs, up2x.rs), norm/ (layer_norm, rms.rs, conditioned.rs),
+                                 swiglu.rs, attention.rs, pyramid.rs, snapshot.rs,
+                                 elementwise/ (AVX-512F avx512_ops.rs, AVX2 & Wasm SIMD128 wasm_ops.rs / wasm_simd.rs, 8x8 transpose),
+                                 softmax/ (cache-tiled online softmax & fused backward), reduce/, cast/ (F16C & Wasm SIMD128),
+                                 index/ (AVX2 & Wasm SIMD128), pool/ (pooling, 2x2 upsampling, AVX2 space_to_depth_2x2),
+                                 q8/ (int8 convs), pool_alloc/ (two-level TLS + shared buffer cache)
 autograd.rs, autocast.rs         the tape (Grads, no_grad, enable_grad) and mixed precision (autocast, with_autocast)
 checkpoint.rs                    gradient checkpointing (recompute forward segments on backward)
 rng/, testing.rs                 Rng (xoshiro256++) + Philox-4x32-10 PRNG, grad_check
@@ -728,34 +730,47 @@ for timings and numerical drift on trained models.
   (forward writes both output rows per input row in one pass via `unpacklo/hi` + `permute2f128`, 8 → 16 floats per
   step).
 
-### Elementwise, softmax, reductions, transpose and casts
-- **AVX2 & Wasm SIMD128 transcendentals (`cpu/elementwise/simd.rs`, `simd_log_tanh.rs`, `wasm_simd.rs`):** standalone
-  `Exp`, `Sigmoid`, `Silu`, `Gelu` (tanh approximation with `|x| >= 10` saturation guard), `Log`, `Tanh`, `Softplus`, and their backward kernels use 8-lane non-FMA division-free AVX2
-  implementations on `x86_64` and 4-lane non-FMA Wasm SIMD128 implementations (plus 4-lane binary ops) on
-  `wasm32 +simd128` (except `log_bwd`, which runs exact IEEE-754 `g / x`), paired with bit-exact scalar twins for all
-  non-NaN inputs (and preserving NaN payloads on single-operand ops). `ln_scalar` / AVX2 `ln8` (`simd_log_tanh.rs`) and
-  Wasm SIMD128 `ln4` (`wasm_simd.rs`) evaluate the degree-10 `ln(1 + f)` polynomial (`LN_C2..LN_C10`) with a
-  depth-reduced Estrin tree (`f4 = f2 * f2`, parallel degree-1 pairs `q0..q3`, then `r0`, `t3`, `r1`) instead of a
-  serial Horner chain, reducing multiply-add dependency depth while preserving exact scalar/AVX2/Wasm-SIMD128 bit
-  parity. Omitting FMA guarantees identical bits across
-  contiguous/strided paths, slice boundaries, thread counts, and `avx2`-only callers such as `folo-nn`'s `BatchNorm2d`.
-  The fused conv/GEMM epilogue (`silu8` / `silu_bias_inplace`) keeps its FMA formulation.
-- **Unit-stride fast paths & 8×8 AVX2 transpose (`cpu/elementwise/mod.rs`, `transpose.rs`):** `strided_update` and
-  `where3` take unit-stride fast paths when operands are contiguous along the inner axis, and 2-D `f32` transposes run
-  through a cache-blocked (`32×32` L1 tile) 8×8 AVX2 kernel (`transpose_f32_2d`).
+### Elementwise, normalisation, softmax, reductions, transpose and casts
+- **AVX-512F, AVX2 & Wasm SIMD128 elementwise (`cpu/elementwise/{avx512_ops.rs, simd.rs, simd_log_tanh.rs, inplace_simd.rs, wasm_simd.rs, wasm_ops.rs}`):**
+  16-wide pure-`avx512f` kernels (runtime-dispatched when `avx512f` is detected and `FOLO_NO_AVX512` is unset) cover
+  forward standalone `Exp`, `Sigmoid`, `Silu`, `Gelu` (tanh approximation with `|x| >= 10` saturation guard), `Log`,
+  `Tanh`, `Softplus`, arithmetic/math unary ops, transcendental backward kernels (except `log_bwd`, which runs exact
+  IEEE-754 `g / x`), binary arithmetic/min/max/comparisons (except `Pow` and `Atan2`), and in-place ops. `where_cond`,
+  arithmetic/math `unary_backward`, and non-AVX-512F CPUs dispatch to 8-lane non-FMA division-free AVX2 kernels on
+  `x86_64` or 4-lane non-FMA Wasm SIMD128 kernels (`wasm_simd.rs`, `wasm_ops.rs`) on `wasm32 +simd128`, paired with
+  bit-exact scalar twins for all non-NaN inputs (and preserving NaN payloads on single-operand ops). `ln_scalar` / AVX2 `ln8`
+  (`simd_log_tanh.rs`) and Wasm SIMD128 `ln4` (`wasm_simd.rs`) evaluate the degree-10 `ln(1 + f)` polynomial
+  (`LN_C2..LN_C10`) with a depth-reduced Estrin tree (`f4 = f2 * f2`, parallel degree-1 pairs `q0..q3`, then `r0`, `t3`,
+  `r1`) instead of a serial Horner chain, reducing multiply-add dependency depth while preserving exact
+  scalar/AVX2/AVX-512F/Wasm-SIMD128 bit parity. Omitting FMA guarantees identical bits across contiguous/strided paths,
+  slice boundaries, thread counts, and `avx2`-only callers such as `folo-nn`'s `BatchNorm2d`. The fused conv/GEMM
+  epilogue (`silu8` / `silu_bias_inplace`) keeps its FMA formulation.
+- **LayerNorm & RMSNorm (`cpu/norm/{mod.rs, rms.rs, wasm_simd.rs, conditioned.rs}`):** fused forward and backward CPU
+  kernels with fixed `REDUCE_BLOCK` pairwise tree reductions for thread-count-invariant bits. `layer_norm` dispatches
+  16-wide AVX-512F row stats and apply loops (respecting `FOLO_NO_AVX512`, with an 8-lane masked step matching AVX2 on
+  8..15 tails bit-for-bit), falling back to AVX2+FMA, 4-lane Wasm SIMD128 (`norm/wasm_simd.rs`), or scalar; `rms_norm`
+  (`cpu/norm/rms.rs`) shares the same forward/backward apply loops with an `f64` cold-path guard against overflow or
+  underflow near `eps == 0`.
+- **Unit-stride fast paths & 8×8 AVX2 transpose (`cpu/elementwise/mod.rs`, `transpose.rs`, `transpose_wasm.rs`):**
+  `strided_update` and `where3` take unit-stride fast paths when operands are contiguous along the inner axis, and 2-D
+  `f32` transposes run through a cache-blocked (`32×32` L1 tile) 8×8 AVX2 kernel (`transpose_f32_2d`, with Wasm SIMD128
+  transposes in `transpose_wasm.rs`).
 - **Cache-tiled online softmax and fused backward (`cpu/softmax/`):** contiguous last-dim (`inner == 1`) rows up to
   `4096` floats (`ROW_TILE`) stay in L1 (`log_softmax` accumulates `sum(fast_exp(v − m))` in registers; `softmax`
-  fuses `exp` + sum), using 8-wide AVX2 `fast_exp8` and the 16-lane sum order of `sum_slice`; longer rows run an
-  online `(m, s)` pass over `2048`-float L1 tiles (`ONLINE_TILE`) to avoid an extra DRAM pass. Non-last-dim
-  (`inner > 1`) softmax tiles columns in stack-allocated `256`-float strips (`COL_TILE`, zero heap allocations).
-  `Backend::softmax_backward` (`cpu/softmax/backward.rs`) is a fused single-allocation kernel eliminating 3
-  intermediate tensors and 2 full-tensor memory passes compared to the composite autograd path.
-- **AVX2 max/min reductions & bounded-k `topk` (`cpu/reduce/`):** `Max` and `Min` reductions run 8-wide AVX2 loops
-  preserving exact scalar NaN and signed-zero semantics. `topk` uses a zero-allocation linear scan for `k == 1`, a
-  bounded `k`-element binary heap when `1 < k <= 1024` and `4·k < d`, and `select_nth_unstable_by` otherwise.
-- **F16C casts (`cpu/cast/`):** CPU `f32 ↔ f16` conversions borrow contiguous inputs without copying, parallelise
-  above `PAR_MIN`, and use hardware `F16C` (`VCVTPS2PH` / `VCVTPH2PS`, round-to-nearest-even) on `x86_64` CPUs with
-  `avx + f16c`.
+  fuses `exp` + sum), using 8-wide AVX2 `fast_exp8` (or 4-lane Wasm SIMD128 `softmax/wasm_simd.rs`) and the 16-lane sum
+  order of `sum_slice`; longer rows run an online `(m, s)` pass over `2048`-float L1 tiles (`ONLINE_TILE`) to avoid an
+  extra DRAM pass. Non-last-dim (`inner > 1`) softmax tiles columns in stack-allocated `256`-float strips (`COL_TILE`,
+  zero heap allocations). `Backend::softmax_backward` (`cpu/softmax/backward.rs`) is a fused single-allocation kernel
+  eliminating 3 intermediate tensors and 2 full-tensor memory passes compared to the composite autograd path.
+- **AVX2 & Wasm SIMD128 reductions, pooling, casts & indexing (`cpu/{reduce/, pool/, cast/, index/}`):** `Sum`, `Max`,
+  `Min`, `reduce_var`, and `ArgMax`/`ArgMin` reductions run 8-wide AVX2 or 4-lane Wasm SIMD128 (`reduce/wasm_simd.rs`)
+  preserving exact scalar NaN and signed-zero semantics; `topk` uses a zero-allocation linear scan for `k == 1`, a
+  bounded `k`-element binary heap when `1 < k <= 1024` and `4·k < d`, and `select_nth_unstable_by` otherwise. Pooling
+  and `2×2` nearest upsampling provide Wasm SIMD128 primitives (`pool/wasm_simd.rs`). CPU `cast` (`cpu/cast/`) borrows
+  contiguous inputs without copying, parallelises above `PAR_MIN`, uses 32-wide hardware `F16C` (`VCVTPS2PH` /
+  `VCVTPH2PS`, round-to-nearest-even) on `x86_64` with `avx + f16c`, and uses branchless Wasm SIMD128 conversions for
+  `f32 ↔ f16` / `u8` / `u32`. Index ops (`cpu/index/simd.rs`) use AVX2 and Wasm SIMD128 helpers for index validation,
+  `index_select`, `gather`, and `scatter_add`.
 
 ### BatchNorm statistics
 folo-nn's train-mode BatchNorm on the CPU (`crates/folo-nn/src/layers/batchnorm/`, [NN.md](NN.md)) is built on
@@ -1084,8 +1099,10 @@ through a graph that saved the old values fails with `Error::ModifiedInPlace` in
   in place), `Tensor::qkv_qk_norm_rope2d` (fused QKV split + optional QK-RMSNorm + optional 2-D spatial RoPE),
   `Tensor::flash_attn` / `Tensor::flash_attn_with` (online-softmax FlashAttention saving only `[B, H, N]` `LSE`),
   `Tensor::fused_qkv_flash_attn` (combining both into two GPU dispatches), and `Tensor::optimizer_step_` (in-place
-  SGD / AdamW / EMA update) call optional `Backend` hooks. folo-gpu implements them, the CPU backend implements
-  `conv2d_act` and `conv2d_act_cat`, and other backends fall back to reference / composite implementations.
+  SGD / AdamW / EMA update) call optional `Backend` hooks. folo-gpu implements them; `CpuBackend` implements
+  `conv2d_act`, `conv2d_act_at`, `conv2d_act_at_tiles`, `conv2d_act_cat`, `reduce_var`, `softmax_backward`,
+  `layer_norm` / `layer_norm_backward`, `rms_norm` / `rms_norm_backward`, `space_to_depth_2x2`, and Philox PRNG
+  (`rand_uniform_philox` / `rand_normal_philox`), while other hooks fall back to reference / composite implementations.
 
 ## Detector pre- and post-processing hooks
 `ops/vision.rs` holds six hooks (four returning `Ok(None)` without a kernel so callers keep their host code,
@@ -1141,24 +1158,28 @@ This is the contract for folo-gpu and any other device.
   identical, already broadcast batch dims.
 - **Required methods:** `name`, `full`, `upload`, `download` (to host, logical order), `copy_strided`, `copy_into`
   (strided write used by `cat`, `pad`, view gradients and `copy_from`), `cast`. Optional `alloc_uninit` (default
-  `full(..., 0.0)`) allocates an uninitialised buffer for callers such as `cat` that overwrite every element.
-- **Compute methods** (unary + `unary_backward`, binary, `where_cond`, `reduce`, `softmax`, `matmul`, conv2d forward /
-  backward-input / backward-weight, pooling and upsampling with their backwards,
-  `index_select`/`index_add`/`gather`/`scatter_add`, `topk`) default to `Error::NotSupported { op, backend }`, so a
+  `full(..., 0.0)`) allocates an uninitialised buffer for callers such as `cat` that overwrite every element, and
+  `cast_many_f32_to_f16` batches `F32 → F16` casts (defaulting to per-view `cast`).
+- **Compute methods** (unary + `unary_backward`, binary, `where_cond`, `reduce`, `reduce_var`, `softmax` +
+  `softmax_backward`, `layer_norm` / `rms_norm` / `group_norm` with their backwards, `matmul`, conv2d forward /
+  backward-input / backward-weight, pooling (`max_pool2d`, `max_pool2d_values`, `avg_pool2d`, `adaptive_avg_pool2d`) and
+  upsampling with their backwards, `space_to_depth_2x2`, `index_select`/`index_add`/`gather`/`scatter_add`, `topk`)
+  default to `Error::NotSupported { op, backend }` (except `max_pool2d_values`, which defaults to `max_pool2d`), so a
   backend can grow op by op. Gradients are composed from the same methods, so an op is trainable on a device once its
   forward and `*_backward` methods exist.
 - **Gradient fast paths** with composing defaults: `index_select_backward` and `gather_backward` (default `full`
   zeros then `index_add` / `scatter_add`), plus mixed-dtype `reduce_as` (`Tensor::reduce_sum_as`; `ArgMax`/`ArgMin`
-  require `I64` output) and `matmul_as` (`Tensor::matmul_as` / `Tensor::matmul_scaled_as`, defaulting to widening
-  `F16 -> F32` or casting the result).
+  require `I64` output), `matmul_as` (`Tensor::matmul_as` / `Tensor::matmul_scaled_as`, defaulting to widening
+  `F16 -> F32` or casting the result), and `conv2d_backward_weight_as`.
 - `max_pool2d_backward` also receives the pooling window (`Pool2dParams`), so a backend can compute the gradient as a
   gather (each input element visits only the windows that cover it) instead of a scatter with float atomics; the CPU
   backend ignores it.
 - **Fused hooks** (`conv2d_act`, `conv2d_act_cat`, `conv2d_add`, `conv2d_up2x`, `conv2d_up2x_backward_input`,
-  `conv2d_up2x_backward_weight_as`, `batch_norm_act`, `batch_norm_act_backward`, `rope2d`,
-  `qkv_qk_norm_rope2d`, `qkv_qk_norm_rope2d_backward`, `flash_attn`, `flash_attn_backward`,
-  `optimizer_step`, `letterbox_rgb8`, `detect_candidates` / `detect_candidates_with_iou`, `peak_suppress`,
-  `peak_suppress_backward`) default to `NotSupported`; folo-core's fused entry points then
+  `conv2d_up2x_backward_weight_as`, `batch_norm_act`, `batch_norm_act_backward`, `group_norm_film_act` + backward,
+  `layer_norm_adaln` + backward, `swiglu` + backward, `swiglu_split` + backward, `rope2d`, `qkv_qk_norm_rope2d`,
+  `qkv_qk_norm_rope2d_backward`, `flash_attn`, `flash_attn_backward`, `optimizer_step`, `u8_to_float_scale`,
+  `letterbox_rgb8`, `detect_candidates` / `detect_candidates_with_iou`, `peak_suppress`, `peak_suppress_backward`)
+  default to `NotSupported`; folo-core's fused entry points then
   compose ordinary ops (or report "not available" so folo-nn uses its own path). `Tensor::rope2d` (`Backend::rope2d`)
   applies 2-D spatial rotary embeddings over `[B, H, h * w, 4 * q]` with independent `F32`/`F16` trig tables (`F32`
   trig arithmetic, `-sin` inverse in backward); `Tensor::qkv_qk_norm_rope2d` (`Backend::qkv_qk_norm_rope2d`) fuses QKV
@@ -1167,8 +1188,11 @@ This is the contract for folo-gpu and any other device.
   materialising `[B, H, N_q, N_kv]`. `batch_norm_act` and `optimizer_step` write
   into `&mut Storage` arguments (running statistics, parameters, optimizer state) that folo-core has write-locked,
   checked to be contiguous and distinct. The trait has further optional hooks with the same `NotSupported` default
-  (`conv2d_act_at`, `conv2d_act_sites`, the multi-tensor `*_many` updates, `unscale_check`, `detect_class_sites`,
-  `detect_decode_sites`, `rand_uniform_philox`, `rand_normal_philox`); each one's doc comment in `backend/mod.rs` names the `Tensor` method that reaches it.
+  (`conv2d_act_at`, `conv2d_act_sites`, the multi-tensor `optimizer_step_many` /
+  `unscale_check_many` / `norm_partials_many` / `scale_many` / `muon_step_many` updates, `unscale_check`,
+  `detect_class_sites`, `detect_decode_sites`, `rand_uniform_philox`, `rand_normal_philox`), plus composing defaults
+  such as `conv2d_act_at_tiles` (delegates to `conv2d_act_at`); each one's doc comment in
+  `backend/mod.rs` names the `Tensor` method that reaches it.
 - **Synchronisation.** `synchronize` (default no-op) waits for queued device work and reports asynchronous errors;
   `folo_core::backend::synchronize(device)` calls it. Backends may queue work lazily: only `download` (`to_vec`,
   `to_device(Cpu)`, `item`) and `synchronize` have to wait.
