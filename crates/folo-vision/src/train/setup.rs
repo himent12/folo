@@ -202,10 +202,15 @@ impl Trainer {
             )?;
             if t.cfg.gauge_norm {
                 let gn = super::gauge::apply_floor_gauge_norm(&t.model)?;
+                let rep_note = if gn.rep_layers_visited > 0 {
+                    format!(" ({}/{} WS-QARepConv3x3)", gn.rep_layers_rescaled, gn.rep_layers_visited)
+                } else {
+                    String::new()
+                };
                 t.pending_logs.push((
                     LogLevel::Info,
                     format!(
-                        "floor gauge norm: rescaled {}/{} channels across {}/{} Conv+BN layers",
+                        "floor gauge norm: rescaled {}/{} channels across {}/{} Conv+BN layers{rep_note}",
                         gn.channels_rescaled, gn.total_channels, gn.layers_rescaled, gn.layers_visited
                     ),
                 ));
