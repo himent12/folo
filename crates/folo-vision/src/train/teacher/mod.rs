@@ -121,51 +121,11 @@ pub struct TeacherOutput {
     pub cls_raw: Tensor,
 }
 
-enum IouAcc {
-    Empty,
-    Single { prob: Tensor, weight: f32 },
-    Multi { weighted_sum: Tensor, weight_sum: f64 },
-}
-
-impl IouAcc {
-    fn push(self, prob: Tensor, weight: f32, weighted: bool) -> Result<Self> {
-        Ok(match self {
-            Self::Empty => Self::Single { prob, weight },
-            Self::Single { prob: p0, weight: w0 } => {
-                if weighted {
-                    Self::Multi {
-                        weighted_sum: p0.mul_scalar(w0)?.add(&prob.mul_scalar(weight)?)?,
-                        weight_sum: f64::from(w0) + f64::from(weight),
-                    }
-                } else {
-                    Self::Multi { weighted_sum: p0.add(&prob)?, weight_sum: 2.0 }
-                }
-            }
-            Self::Multi { weighted_sum, weight_sum } => {
-                if weighted {
-                    Self::Multi {
-                        weighted_sum: weighted_sum.add(&prob.mul_scalar(weight)?)?,
-                        weight_sum: weight_sum + f64::from(weight),
-                    }
-                } else {
-                    Self::Multi { weighted_sum: weighted_sum.add(&prob)?, weight_sum: weight_sum + 1.0 }
-                }
-            }
-        })
-    }
-
-    fn finish(self) -> Result<Option<Tensor>> {
-        Ok(match self {
-            Self::Empty => None,
-            Self::Single { prob, .. } => Some(prob),
-            Self::Multi { weighted_sum, weight_sum } => Some(weighted_sum.div_scalar(weight_sum as f32)?),
-        })
-    }
-}
-
 pub(super) struct Teacher {
     models: Vec<Detector>,
     weights: Vec<f32>,
+    iou_weights: Vec<Option<f32>>,
+    iou_teachers: usize,
     dtype: DType,
     cfg: DistillConfig,
 }
@@ -259,6 +219,34 @@ impl Teacher {
                 )));
             }
         }
+        let iou_weights = if cfg.iou_gain > 0.0
+            && let Some(raw_ws) = &cfg.teacher_weights
+        {
+            let iou_sum: f64 = models
+                .iter()
+                .zip(raw_ws)
+                .filter_map(|(m, &w)| m.has_iou_head().then_some(f64::from(w)))
+                .sum();
+            models
+                .iter()
+                .zip(raw_ws)
+                .enumerate()
+                .map(|(i, (m, &w))| {
+                    if !m.has_iou_head() {
+                        return Ok(None);
+                    }
+                    let norm = (f64::from(w) / iou_sum) as f32;
+                    if !(norm.is_normal() && norm > 0.0) {
+                        return Err(Error::Config(format!(
+                            "distill.teacher_weights[{i}] ({w}) underflows after IoU-subset normalization (sum {iou_sum})"
+                        )));
+                    }
+                    Ok(Some(norm))
+                })
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            vec![None; models.len()]
+        };
         let cwd_note = if cfg.cwd_gain > 0.0 {
             format!(", cwd_gain {} (T={})", cfg.cwd_gain, cfg.cwd_temperature)
         } else {
@@ -336,7 +324,7 @@ impl Teacher {
             ));
         }
         logs.extend(class_warnings);
-        Ok((Self { models, weights, dtype, cfg: cfg.clone() }, logs))
+        Ok((Self { models, weights, iou_weights, iou_teachers, dtype, cfg: cfg.clone() }, logs))
     }
 
     /// Number of frozen teacher models in this teacher or ensemble (`>= 1`).
@@ -349,6 +337,12 @@ impl Teacher {
     #[cfg(test)]
     pub fn weights(&self) -> &[f32] {
         &self.weights
+    }
+
+    /// Pre-normalized per-teacher IoU-head subset weights (`None` for teachers without `iou_head`).
+    #[cfg(test)]
+    pub fn iou_weights(&self) -> &[Option<f32>] {
+        &self.iou_weights
     }
 
     /// Neck channel widths `[C_P3, C_P4, C_P5]` of primary teacher 0 (used for CWD adapters).
@@ -397,15 +391,29 @@ impl Teacher {
             } else {
                 (det0.head.box_raw.to_dtype(DType::F32)?, det0.head.cls_raw.to_dtype(DType::F32)?)
             };
-            let mut iou_acc = if want_iou {
-                det0.iou_raw
-                    .map(|ir| Ok::<_, Error>((ir.to_dtype(DType::F32)?.sigmoid()?, self.weights[0])))
-                    .transpose()?
-                    .map_or(IouAcc::Empty, |(prob, weight)| IouAcc::Single { prob, weight })
-            } else {
-                IouAcc::Empty
+            let mut iou_sum: Option<Tensor> = None;
+            let mut iou_count = 0usize;
+            let mut push_iou = |idx: usize, ir: Tensor| -> Result<()> {
+                let p = ir.to_dtype(DType::F32)?.sigmoid()?;
+                let term = if weighted && self.iou_teachers > 1 {
+                    let wi = self.iou_weights[idx].ok_or_else(|| {
+                        Error::Config(format!("internal: missing IoU subset weight for teacher {idx}"))
+                    })?;
+                    p.mul_scalar(wi)?
+                } else {
+                    p
+                };
+                iou_sum = Some(match iou_sum.take() {
+                    Some(acc) => acc.add(&term)?,
+                    None => term,
+                });
+                iou_count += 1;
+                Ok(())
             };
-            for (m, &wk) in self.models[1..].iter().zip(&self.weights[1..]) {
+            if want_iou && let Some(ir) = det0.iou_raw {
+                push_iou(0, ir)?;
+            }
+            for (idx, (m, &wk)) in self.models[1..].iter().zip(&self.weights[1..]).enumerate() {
                 let det = m.forward_head(&x_t, HeadMode::O2m)?;
                 let b = det.head.box_raw.to_dtype(DType::F32)?;
                 let c = det.head.cls_raw.to_dtype(DType::F32)?;
@@ -417,8 +425,7 @@ impl Teacher {
                     cls_sum = cls_sum.add(&c)?;
                 }
                 if want_iou && let Some(ir) = det.iou_raw {
-                    let p = ir.to_dtype(DType::F32)?.sigmoid()?;
-                    iou_acc = iou_acc.push(p, wk, weighted)?;
+                    push_iou(idx + 1, ir)?;
                 }
             }
             let (box_raw, cls_raw) = if weighted {
@@ -427,7 +434,11 @@ impl Teacher {
                 let inv_n = 1.0 / self.models.len() as f32;
                 (box_sum.mul_scalar(inv_n)?, cls_sum.mul_scalar(inv_n)?)
             };
-            (box_raw, cls_raw, reg_max, pyr0, iou_acc.finish()?)
+            let iou_p = match iou_sum {
+                Some(sum) if !weighted && iou_count > 1 => Some(sum.div_scalar(iou_count as f32)?),
+                other => other,
+            };
+            (box_raw, cls_raw, reg_max, pyr0, iou_p)
         };
         let (kind, iou_weights) = if fused_supported(&cls_raw, reg_max) {
             let w = if iou_prob.is_some() {

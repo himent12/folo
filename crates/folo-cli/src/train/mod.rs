@@ -215,7 +215,9 @@ fn start(
         {
             d.vfm_dir = Some(resolve_vfm_dir_setting(&raw_vfm)?);
         }
-        if let Some(count) = teacher_count {
+        if d.has_teacher()
+            && let Some(count) = teacher_count
+        {
             d.normalized_teacher_weights(count).map_err(|e| engine_error("train", e))?;
         }
     }

@@ -183,7 +183,9 @@ pub(super) fn resume_distill(
         d.vfm_dir = Some(resolve_vfm_dir_setting(&raw_vfm)?);
     }
     d.validate().map_err(invalid_config)?;
-    if let Some(count) = teacher_count {
+    if d.has_teacher()
+        && let Some(count) = teacher_count
+    {
         d.normalized_teacher_weights(count).map_err(|e| engine_error("train", e))?;
     }
     Ok(Some(d))

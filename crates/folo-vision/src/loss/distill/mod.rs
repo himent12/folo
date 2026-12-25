@@ -224,7 +224,7 @@ impl DistillConfig {
     /// Resolve normalized per-teacher ensemble weights summing to `1.0` for `count >= 1` teachers.
     ///
     /// Returns uniform `1.0 / count` weights when `teacher_weights` is `None`. When `Some`, verifies
-    /// non-empty weights matching `count`, finite strictly positive entries, and non-underflowing
+    /// non-empty weights matching `count`, finite strictly positive entries, and normal (`>= f32::MIN_POSITIVE`)
     /// `f64`-normalized `f32` weights.
     pub fn normalized_teacher_weights(&self, count: usize) -> crate::error::Result<Vec<f32>> {
         if count == 0 {
@@ -265,7 +265,7 @@ fn normalize_weights(ws: &[f32]) -> std::result::Result<Vec<f32>, String> {
     let mut out = Vec::with_capacity(ws.len());
     for (i, &w) in ws.iter().enumerate() {
         let norm = (f64::from(w) / sum) as f32;
-        if !(norm.is_finite() && norm > 0.0) {
+        if !(norm.is_normal() && norm > 0.0) {
             return Err(format!(
                 "distill.teacher_weights[{i}] ({w}) underflows after normalization (sum {sum}); reduce the ratio between teacher weights"
             ));

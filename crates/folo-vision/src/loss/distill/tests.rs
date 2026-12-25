@@ -942,12 +942,15 @@ fn teacher_weights_validation_normalization_and_serde() {
     for (label, ws) in [
         ("empty", vec![]),
         ("zero", vec![0.0, 1.0]),
+        ("neg_zero", vec![-0.0, 1.0]),
         ("negative", vec![-0.25, 1.0]),
         ("nan", vec![f32::NAN, 1.0]),
         ("inf", vec![f32::INFINITY, 1.0]),
         ("neg_inf", vec![f32::NEG_INFINITY, 1.0]),
         ("underflow_1e30", vec![1e30, 1e-30]),
         ("underflow_1e38", vec![1e38, 1e-38]),
+        ("subnormal_1e40", vec![1.0, 1e-40, 1e-40]),
+        ("subnormal_1e45", vec![1.0, 1e-45, 1e-45]),
     ] {
         let c = DistillConfig { teacher_weights: Some(ws.clone()), ..base.clone() };
         assert!(c.validate().is_err(), "{label}: validate() must reject {ws:?}");

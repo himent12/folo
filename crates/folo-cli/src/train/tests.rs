@@ -283,6 +283,7 @@ fn resume_overrides_the_teacher() {
             &plain,
             "expected 2",
         ),
+        (&["--teacher", &file], &weighted_stored, "expected 1"),
         (&["--vfm-dir", &vfm_s, "--set", "distill.teacher_weights=[1.0]"], &plain, "distill.teacher_weights"),
     ] {
         let msg = resume_distill(&args(extra), cfg).unwrap_err().message;

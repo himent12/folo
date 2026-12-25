@@ -476,4 +476,39 @@ fn weighted_multi_teacher_ensemble_parity_mixed_iou_single_teacher_and_fast_fail
         single_iou.models[1].forward_head(&x, HeadMode::O2m).unwrap().iou_raw.unwrap().sigmoid().unwrap()
     };
     assert_eq!(f32_bits(&single_iou_batch.iou.as_ref().unwrap().0), f32_bits(&exact_p_iou));
+
+    // 6. Reject subnormal normalized weights and `-0.0` upfront, while extreme-but-normal mixed-IoU
+    //    weights `[1.0, 1e-30, 1e-30]` pre-normalize the IoU subset in f64 to `[None, Some(0.5), Some(0.5)]`
+    //    so `iou_prob` equals `0.5 * p1 + 0.5 * p2` with zero underflow.
+    let mix3_spec = format!("{},{},{}", p_no.display(), p1.display(), p2.display());
+    for bad_ws in [vec![1.0, 1e-45, 1e-45], vec![1.0, 1e-40, 1e-40], vec![-0.0, 1.0, 1.0]] {
+        let mut bad_cfg = DistillConfig::new(&mix3_spec);
+        bad_cfg.teacher_weights = Some(bad_ws.clone());
+        bad_cfg.iou_gain = 1.0;
+        assert!(bad_cfg.validate().is_err(), "validate must reject {bad_ws:?}");
+        assert_eq!(
+            Teacher::load(&bad_cfg, &student, Device::Cpu, false, false, None).err().unwrap().code(),
+            "invalid_config",
+            "Teacher::load must reject {bad_ws:?}"
+        );
+    }
+
+    let mut tiny_iou_cfg = DistillConfig::new(&mix3_spec);
+    tiny_iou_cfg.teacher_weights = Some(vec![1.0, 1e-30, 1e-30]);
+    tiny_iou_cfg.iou_gain = 1.0;
+    assert!(tiny_iou_cfg.validate().is_ok());
+    let (tiny_iou, _) = Teacher::load(&tiny_iou_cfg, &student, Device::Cpu, false, false, None).unwrap();
+    assert_eq!(tiny_iou.iou_weights(), &[None, Some(0.5), Some(0.5)]);
+    let tiny_batch = tiny_iou.batch(&x).unwrap();
+    let (p1_iou, p2_iou) = {
+        let _g = no_grad();
+        (
+            tiny_iou.models[1].forward_head(&x, HeadMode::O2m).unwrap().iou_raw.unwrap().sigmoid().unwrap(),
+            tiny_iou.models[2].forward_head(&x, HeadMode::O2m).unwrap().iou_raw.unwrap().sigmoid().unwrap(),
+        )
+    };
+    let want_tiny_iou = p1_iou.mul_scalar(0.5).unwrap().add(&p2_iou.mul_scalar(0.5).unwrap()).unwrap();
+    let got_tiny_iou = &tiny_batch.iou.as_ref().unwrap().0;
+    assert!(got_tiny_iou.to_vec::<f32>().unwrap().iter().all(|v| v.is_finite() && *v > 0.0));
+    assert!(max_abs_diff(got_tiny_iou, &want_tiny_iou) < 1e-6);
 }
