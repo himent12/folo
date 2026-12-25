@@ -134,6 +134,7 @@ fn every_error_code_is_in_the_shared_vocabulary() {
         "device_not_found",
         "training_failed",
         "gpu_out_of_memory",
+        "stream_error",
     ] {
         assert!(folo_api::codes::find(code).is_some(), "{code}");
     }

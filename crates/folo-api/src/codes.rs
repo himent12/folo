@@ -142,6 +142,7 @@ pub const CODES: &[Code] = codes! {
     "bench_entry_failed" 500 1 => "`folo bench run` or `folo bench status --wait` waited for a benchmark entry that ended failed (CLI)";
     "label_run_failed" 502 1 => "`folo label start` waited for an agent run that ended failed (the agent CLI's message; CLI)";
     "download_failed" 502 1 => "`folo weights pull`: the HTTPS download failed (no network, a timeout, a server error, a cut body); nothing was installed (CLI)";
+    "stream_error" 502 1 => "`folo predict`: a live HTTP/MJPEG or RTSP stream failed to connect, timed out, or returned an invalid stream (CLI)";
     "gh_failed" 502 1 => "`folo weights pull`: the release is not public, and the GitHub CLI fallback is missing or failed (CLI)";
     "checksum_missing" 502 1 => "`folo weights pull`: the release's SHA256SUMS does not list the file (CLI)";
     "checksum_mismatch" 502 1 => "`folo weights pull`: the download's SHA-256 differs from SHA256SUMS; nothing was installed (CLI)";

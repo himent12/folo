@@ -16,6 +16,8 @@ mod s14_folo2;
 mod s15_thresholds;
 #[path = "engine/score.rs"]
 mod score;
+#[path = "engine/stream.rs"]
+mod stream;
 #[path = "engine/weights.rs"]
 mod weights;
 
