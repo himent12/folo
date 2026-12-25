@@ -3,6 +3,7 @@
 
 pub mod adagn;
 pub mod fdr_mhc;
+pub mod fdr_train;
 mod project;
 mod readout;
 pub mod rope_norm;
@@ -11,6 +12,8 @@ pub mod ws_repconv;
 
 pub use adagn::{AdagnAct, AdagnActConfig, AdagnFilmBuf, group_norm_film_act};
 pub use fdr_mhc::{SitesBaseMode, channel_scale_f32_gate, conv1x1_sites_add, fdr_summary};
+pub(crate) use fdr_train::film_bwd_tiles;
+pub use fdr_train::{fdr_film_silu_bwd, fdr_film_silu_fwd, fdr_summary_bwd};
 pub(crate) use project::Projection;
 pub use readout::motion_gains;
 pub use rope_norm::{QkRmsNormRope2dConfig, qk_rmsnorm_rope2d};
@@ -698,6 +701,10 @@ pub(crate) static DEFS: &[&KernelDef] = &[
     &fdr_mhc::CHANNEL_SCALE_F32_GATE,
     &fdr_mhc::FDR_SUMMARY,
     &fdr_mhc::CONV1X1_SITES_ADD,
+    &fdr_train::FDR_SUMMARY_BWD,
+    &fdr_train::FDR_FILM_SILU_FWD,
+    &fdr_train::FDR_FILM_SILU_BWD_DX_PART,
+    &fdr_train::FDR_FILM_SILU_BWD_REDUCE,
     &ws_repconv::WS_REPCONV_FOLD_FWD,
     &ws_repconv::WS_REPCONV_FOLD_BWD,
 ];

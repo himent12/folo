@@ -51,6 +51,13 @@ impl FdrStepFilm {
 
     /// Apply `silu(h * (1 + tanh(step_gamma)) + bias)` with `F32` modulation for AMP/`F16` stability.
     pub fn apply(&self, h: &Tensor) -> Result<Tensor> {
+        if let Some(out) = folo_gpu::try_fdr_film_silu(h, &self.step_gamma, &self.bias)? {
+            return Ok(out);
+        }
+        self.apply_ref(h)
+    }
+
+    pub(crate) fn apply_ref(&self, h: &Tensor) -> Result<Tensor> {
         let dt = h.dtype();
         let c = self.step_gamma.numel();
         let h_f32 = if dt == DType::F32 { h.clone() } else { h.to_dtype(DType::F32)? };
@@ -376,10 +383,13 @@ impl LoopedFdrHead {
             let h = self.dw_conv.forward(&h)?;
             return self.steps.items()[k].apply(&h);
         }
-        let bins = self.bins_on(box_logits.device())?;
-        let summary_f32 = fdr_summary_ref(box_logits, self.reg_max, &bins)?;
-        let summary =
-            if summary_f32.dtype() == feat_dt { summary_f32 } else { summary_f32.to_dtype(feat_dt)? };
+        let summary = if let Some(s) = fdr_summary_canonical(box_logits, self.reg_max, feat_dt)? {
+            s
+        } else {
+            let bins = self.bins_on(box_logits.device())?;
+            let summary_f32 = fdr_summary_ref(box_logits, self.reg_max, &bins)?;
+            if summary_f32.dtype() == feat_dt { summary_f32 } else { summary_f32.to_dtype(feat_dt)? }
+        };
         let inp = Tensor::cat(&[feat_box, &summary], 1)?;
         let h = add_cls_silu(self.in_proj.forward(&inp)?)?;
         let h = self.dw_conv.forward(&h)?;

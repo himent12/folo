@@ -91,7 +91,10 @@ CPU int8 inference is also supported in `model::quant`):
   - `LoopedFdrHead` (`fdr_loops >= 1`, `<= 8`): runs weight-shared residual refinement across loop steps and pyramid
     levels (`+6,448` fused params on `folo2-n` `nc = 80`), extracting an 8-channel scale-invariant localization summary
     `[4 expected edge distances, 4 Shannon entropies]` from `softmax(L^{(k)})`, modulating with per-step learned FiLM,
-    and emitting training-mode `aux_box_raw` for GO-LSD self-distillation. During inference (`!is_grad_enabled()`),
+    and emitting training-mode `aux_box_raw` for GO-LSD self-distillation. During GPU training (`is_grad_enabled()`),
+    `fdr_summary` and `FdrStepFilm` execute in fused differentiable GPU kernels (`folo_gpu::try_fdr_summary`,
+    `folo_gpu::try_fdr_film_silu`) saving only native-dtype inputs on the autograd tape with zero `[B, C, H, W]` `F32`
+    intermediates. During inference (`!is_grad_enabled()`),
     `fdr_summary` executes in a single pass on CPU (AVX2+FMA/scalar) or GPU (`folo_gpu::try_fdr_summary`), `in_proj`
     uses `conv2d_act_cat` to skip materialising `cat(feat_box, summary)`, `FdrStepFilm` folds into `dw_conv` (cached
     per step keyed by tensor IDs and storage versions so `.folo`/ONNX weights stay untouched) for a single fused

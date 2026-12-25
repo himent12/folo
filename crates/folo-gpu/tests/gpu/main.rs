@@ -9,6 +9,7 @@ mod coop_small_n;
 mod det_box_spec;
 mod detect_iou;
 mod distill_feat;
+mod fdr_train;
 mod flash_attn;
 mod flash_attn_edges;
 mod fused_world_ops;
