@@ -107,6 +107,7 @@ pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfi
             root.entry(key).or_insert(serde_json::Value::Null);
         }
         root.entry("save_every_steps").or_insert_with(|| json!(0u64));
+        root.entry("keep_last_epochs").or_insert_with(|| json!(0u32));
         root.entry("transfer_match_classes").or_insert_with(|| json!(false));
         root.entry("aux_head_gain").or_insert_with(|| json!(0.0));
         if sets_vfm_dir {
@@ -368,5 +369,34 @@ mod tests {
             let err = apply_sets(TrainConfig::for_arch("folo-n"), &[bad.into()]).unwrap_err();
             assert_eq!(err.code, "invalid_config", "{bad}");
         }
+    }
+
+    #[test]
+    fn apply_sets_supports_keep_last_epochs() {
+        let base = TrainConfig::for_arch("folo-n");
+        assert_eq!(base.keep_last_epochs, 0);
+        assert!(serde_json::to_value(&base).unwrap().get("keep_last_epochs").is_none());
+
+        let cfg = apply_sets(base, &["keep_last_epochs=5".into()]).unwrap();
+        assert_eq!(cfg.keep_last_epochs, 5);
+        cfg.validate().unwrap();
+
+        let max = apply_sets(cfg.clone(), &["keep_last_epochs=100".into()]).unwrap();
+        assert_eq!(max.keep_last_epochs, 100);
+        max.validate().unwrap();
+
+        let disabled = apply_sets(max, &["keep_last_epochs=0".into()]).unwrap();
+        assert_eq!(disabled.keep_last_epochs, 0);
+        assert!(serde_json::to_value(&disabled).unwrap().get("keep_last_epochs").is_none());
+
+        for bad in
+            ["keep_last_epochs=-1", "keep_last_epochs=1.5", "keep_last_epochs=nope", "keep_last_epochs=null"]
+        {
+            let err = apply_sets(TrainConfig::for_arch("folo-n"), &[bad.into()]).unwrap_err();
+            assert_eq!(err.code, "invalid_config", "{bad}");
+        }
+
+        let over = apply_sets(TrainConfig::for_arch("folo-n"), &["keep_last_epochs=101".into()]).unwrap();
+        assert_eq!(over.validate().unwrap_err().code(), "invalid_config");
     }
 }

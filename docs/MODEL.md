@@ -926,6 +926,7 @@ Implementation: `folo_vision::loss` (`detection_loss`, `LossConfig` with these w
 | `transfer_bias_lr_cap` | none | optional upper clamp on `warmup_bias_lr` during `--weights` transfer runs |
 | `ema_bn_recalibrate_batches` | 0 | opt-in number of clean (non-mosaic) batches used to recalibrate EMA BatchNorm running stats at the close-mosaic transition and final epoch |
 | `save_every_steps` | 0 | opt-in mid-epoch snapshot & progress log cadence in global optimizer steps (`0` disables, omitted from serialized config); when `> 0`, emits a `log` progress line and atomically writes `weights/step.folo` (live + optional `ema.*` weights, `folo.kind = "weights"`, `folo.epoch`, `folo.step`) at multiples of `save_every_steps` before the last batch of an epoch (§8.3) |
+| `keep_last_epochs` | 0 | opt-in rolling retention count in `0..=100` (`0` disables, omitted from serialized config); when `> 0`, writes unfused `weights/epoch_NNN.folo` snapshots (`folo.kind = "weights"`, `folo.fused = "false"`, 1-based `folo.epoch`, epoch `folo.metrics`, live + optional `ema.*` weights, excluding `ema.__*` / `optim.*` / `sched.*` / `distill_adapter.*` / `aux_head.*`) off the training thread from the already-downloaded host checkpoint tensors and prunes older `epoch_<digits>.folo` snapshots for SWA model soups (§8.7) |
 
 ### 8.2 Optimizer and parameter groups
 Three base groups, assigned by tensor name (when `backbone_lr_scale != 1.0`, each group that contains `backbone.*`
@@ -1324,6 +1325,14 @@ augmentation: resize as above and pad to a square `s × s` (§9.2) only.
   not one wait per tensor). Stop after epoch `e` when
   `e − best_epoch >= patience`. Checkpoints persist `{ "epoch": best_epoch, "fitness": best_fitness }` as
   `folo.best` (FORMAT.md; `fitness` is `null` while it is −∞), so a resume continues the same patience count.
+- Rolling epoch weight snapshots (`keep_last_epochs`, default `0`, valid `0..=100`): when `keep_last_epochs > 0` on
+  the leader with a run directory, the background checkpoint writer also atomically writes an unfused `weights`
+  snapshot `weights/epoch_{:03}.folo` (1-based epoch, e.g. `epoch_001.folo`..`epoch_999.folo`, `epoch_1000.folo`)
+  filtered directly from the already-downloaded host checkpoint tensors (model namespace + optional complete `ema.*`,
+  excluding `ema.__*`, `optim.*`, `sched.*`, `distill_adapter.*`, `aux_head.*`, with zero extra GPU downloads) and
+  prunes older `epoch_<digits>.folo` files to retain the `keep_last_epochs` most recent snapshots (continuing
+  seamlessly across `--resume`). Each snapshot passes `FoloFile::open` and `folo weights soup --recalibrate-data`
+  directly.
 - v1 reports training losses only (API `Epoch.train_loss`). Validation loss is not computed.
 
 ### 8.8 Mixed precision (`amp`)

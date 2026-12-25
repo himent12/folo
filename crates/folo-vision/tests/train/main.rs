@@ -6,6 +6,7 @@ mod aux_head;
 #[path = "../common/mod.rs"]
 mod common;
 mod distill;
+mod epoch_snapshots;
 mod harden;
 mod normuon_frontier;
 mod soft_weights;

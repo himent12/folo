@@ -6,7 +6,7 @@ use std::path::Path;
 use folo_api::LogLevel;
 use folo_core::Device;
 use folo_core::rng::Rng;
-use folo_nn::io::{CheckpointParts, FileContents, FileKind, Metrics, RngState};
+use folo_nn::io::{CheckpointParts, FileContents, FileKind, Metrics, Namespace, RngState};
 use folo_nn::{EmaState, Module};
 
 use super::{
@@ -86,6 +86,39 @@ impl Trainer {
         Ok((map, tensors))
     }
 
+    /// Build metadata for an unfused `weights/epoch_NNN.folo` snapshot (`folo.kind = "weights"`,
+    /// `folo.fused = "false"`, 1-based `folo.epoch`, and epoch validation metrics).
+    pub(super) fn epoch_weights_metadata(
+        &self,
+        epoch: u32,
+        metrics: &folo_api::ValMetrics,
+    ) -> Result<BTreeMap<String, String>> {
+        let mut meta = self.model.metadata()?;
+        meta.kind = FileKind::Weights;
+        meta.fused = false;
+        if metrics.map50.is_finite()
+            && metrics.map50_95.is_finite()
+            && metrics.precision.is_finite()
+            && metrics.recall.is_finite()
+        {
+            meta.metrics = Some(Metrics {
+                map50: metrics.map50 as f64,
+                map50_95: metrics.map50_95 as f64,
+                precision: metrics.precision as f64,
+                recall: metrics.recall as f64,
+                best_f1_conf: metrics.best_f1_conf.filter(|c| c.is_finite()).map(f32_decimal),
+            });
+        }
+        meta.created = Some(rfc3339_now());
+        if self.extra_meta.get(crate::preset::COCO_FIT_META_KEY).is_some_and(|v| v.trim() == "true") {
+            meta.extra.insert(crate::preset::COCO_FIT_META_KEY.into(), "true".into());
+        }
+        meta.extra.insert("folo.epoch".into(), (epoch + 1).to_string());
+        let mut map = meta.to_map();
+        map.insert("folo.fused".into(), "false".into());
+        Ok(map)
+    }
+
     /// Atomically write a clean mid-epoch weights snapshot (`folo.kind = "weights"`) to `path`,
     /// containing live model weights, optional `ema.*` weights, and `folo.epoch` / `folo.step` metadata.
     pub(super) fn save_step_weights(&self, path: &Path, epoch: u32, step: u64) -> Result<()> {
@@ -146,6 +179,26 @@ pub(super) struct StepLogContext {
     pub(super) lr: f64,
     pub(super) mean_loss: [f64; 3],
     pub(super) imgs_per_s: f64,
+}
+
+/// Filter an already-downloaded checkpoint tensor list down to unfused weights tensors
+/// (`Namespace::Model` plus optional complete `ema.*`, excluding `ema.__*` counters and all
+/// training-only namespaces) without cloning tensor storage or triggering device transfers.
+pub(super) fn filter_weights_snapshot_tensors(
+    tensors: Vec<(String, folo_core::Tensor)>,
+) -> Vec<(String, folo_core::Tensor)> {
+    tensors
+        .into_iter()
+        .filter(|(name, _)| match Namespace::of(name) {
+            Namespace::Model => true,
+            Namespace::Ema => !name.starts_with("ema.__"),
+            Namespace::Optim
+            | Namespace::Sched
+            | Namespace::DistillAdapter
+            | Namespace::AuxHead
+            | Namespace::Reserved => false,
+        })
+        .collect()
 }
 
 pub(super) const DOWNLOAD_CHUNK: u64 = 128 << 20;

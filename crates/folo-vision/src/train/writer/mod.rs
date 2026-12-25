@@ -1,5 +1,7 @@
-//! The epoch's files written off the training thread: `weights/last.folo`, `best.folo`, and validation samples.
+//! The epoch's files written off the training thread: `weights/last.folo`, `best.folo`,
+//! optional rolling `epoch_NNN.folo` weight snapshots, and validation samples.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
 
@@ -13,9 +15,16 @@ use crate::val::ValSample;
 #[cfg(test)]
 mod tests;
 
+struct EpochSnapshot {
+    path: PathBuf,
+    meta: BTreeMap<String, String>,
+    keep_last_epochs: u32,
+}
+
 pub(super) struct EpochFiles {
     last: PathBuf,
     best: Option<PathBuf>,
+    snapshot: Option<EpochSnapshot>,
     contents: FileContents,
     samples: (PathBuf, String),
     #[cfg(test)]
@@ -69,6 +78,11 @@ impl EpochFiles {
         if let Some(best) = &self.best {
             promote_best(&self.last, best)?;
         }
+        if let Some(snap) = self.snapshot {
+            let tensors = super::checkpoint::filter_weights_snapshot_tensors(self.contents.1);
+            folo_nn::io::safetensors::write_file(&snap.path, Some(&snap.meta), &tensors)?;
+            prune_epoch_snapshots(&snap.path, snap.keep_last_epochs)?;
+        }
         let (p, text) = &self.samples;
         if let Some(sdir) = p.parent() {
             std::fs::create_dir_all(sdir).map_err(|err| Error::io(sdir, err))?;
@@ -121,11 +135,58 @@ fn write_atomic(path: &Path, fill: impl FnOnce(&mut std::fs::File) -> std::io::R
     })
 }
 
+fn parse_epoch_snapshot_name(name: &str) -> Option<u32> {
+    let digits = name.strip_prefix("epoch_")?.strip_suffix(".folo")?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u32>().ok()
+}
+
+fn prune_epoch_snapshots(written_path: &Path, keep_last_epochs: u32) -> Result<()> {
+    let keep = keep_last_epochs as usize;
+    if keep == 0 {
+        return Ok(());
+    }
+    let Some(dir) = written_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+    let written_name = written_path.file_name();
+    let mut entries: Vec<(u32, PathBuf)> = Vec::new();
+    for entry in std::fs::read_dir(dir).map_err(|e| Error::io(dir, e))? {
+        let entry = entry.map_err(|e| Error::io(dir, e))?;
+        if !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let name = entry.file_name();
+        if let Some(ep) = name.to_str().and_then(parse_epoch_snapshot_name) {
+            entries.push((ep, entry.path()));
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut remaining = entries.len();
+    for (_, path) in entries {
+        if remaining <= keep {
+            break;
+        }
+        if path.file_name() == written_name {
+            continue;
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => remaining -= 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => remaining -= 1,
+            Err(e) => return Err(Error::io(&path, e)),
+        }
+    }
+    Ok(())
+}
+
 impl Trainer {
     pub(super) fn epoch_files(
         &mut self,
         e: u32,
         improved: bool,
+        metrics: &folo_api::ValMetrics,
         samples: &[ValSample],
     ) -> Result<Option<EpochFiles>> {
         self.settle_write()?;
@@ -139,11 +200,21 @@ impl Trainer {
             serde_json::to_string(&body).expect("samples"),
         );
         let last = weights.join("last.folo");
+        let snapshot = if self.cfg.keep_last_epochs > 0 {
+            Some(EpochSnapshot {
+                path: weights.join(format!("epoch_{:03}.folo", e + 1)),
+                meta: self.epoch_weights_metadata(e, metrics)?,
+                keep_last_epochs: self.cfg.keep_last_epochs,
+            })
+        } else {
+            None
+        };
         #[cfg(test)]
         let (inline, gate) = tests::knobs(&last, e + 1);
         Ok(Some(EpochFiles {
             last,
             best: improved.then(|| weights.join("best.folo")),
+            snapshot,
             contents: self.checkpoint_snapshot()?,
             samples,
             #[cfg(test)]
