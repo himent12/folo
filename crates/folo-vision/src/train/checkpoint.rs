@@ -70,10 +70,11 @@ impl Trainer {
             best: self.best,
             train_config: &train,
         };
-        let (map, mut tensors) = folo_nn::io::checkpoint_contents_with_adapters(
+        let (map, mut tensors) = folo_nn::io::checkpoint_contents_with_extras(
             &meta,
             &parts,
             self.distill_adapters.as_ref().map(|a| a as &dyn folo_nn::Module),
+            self.aux_head.as_ref().map(|a| a as &dyn folo_nn::Module),
         )?;
         for (_, t) in tensors.iter_mut().filter(|(_, t)| t.device().is_cpu()) {
             *t = folo_core::Tensor::from_storage(

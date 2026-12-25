@@ -106,6 +106,16 @@ impl Trainer {
                 "head o2o: dual assignment (one-to-many + one-to-one losses, weights 0.8 / 0.2 → 0.1 / 0.9 over the run); validation uses the one-to-one head without NMS",
             );
         }
+        if let Some(aux) = &self.aux_head {
+            self.emitter.log(
+                LogLevel::Info,
+                format!(
+                    "aux backbone head: training-only P3/P4/P5 deep supervision (aux_head_gain {}, {} training-only params, 0 inference params)",
+                    self.cfg.aux_head_gain,
+                    aux.num_parameters()
+                ),
+            );
+        }
         self.warnings.iter().for_each(|w| self.emitter.log(LogLevel::Warn, w.clone()));
         if let Some(s) = &self.scaler {
             self.emitter.log(

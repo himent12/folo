@@ -257,6 +257,11 @@ pub struct TrainConfig {
     pub v2_fdr_cls_ctx: Option<bool>,
     /// Loss gain for FOLO v2's opt-in `iou_head` localization-quality branch (default `1.0`).
     pub iou_loss_gain: f32,
+    /// FOLO v2 only: loss weight for the opt-in training-only auxiliary backbone supervision head
+    /// (`AuxBackboneHead` on backbone `[P3, P4, P5]`, `0.0` = disabled, valid `0.0..=10.0`; zero extra
+    /// inference parameters or FLOPs).
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub aux_head_gain: f32,
     /// When starting from `--weights`, load `ema.*` weights (if present) instead of raw live weights.
     pub transfer_load_ema: bool,
     /// When starting from `--weights`, partially copy classification output rows whose class names
@@ -388,6 +393,7 @@ impl Default for TrainConfig {
             v2_aifi_layers: None,
             v2_fdr_cls_ctx: None,
             iou_loss_gain: 1.0,
+            aux_head_gain: 0.0,
             transfer_load_ema: false,
             transfer_match_classes: false,
             transfer_bias_lr_cap: None,
@@ -424,6 +430,9 @@ fn is_false(b: &bool) -> bool {
 }
 fn is_zero_u64(v: &u64) -> bool {
     *v == 0
+}
+fn is_zero_f32(v: &f32) -> bool {
+    *v == 0.0
 }
 
 /// `min(available cores, 16)`.
@@ -610,6 +619,16 @@ impl TrainConfig {
         if let Some(layers) = self.v2_aifi_layers {
             check!(layers <= 4, "v2_aifi_layers must be in 0..=4, got {layers}");
         }
+        check!(
+            self.aux_head_gain.is_finite() && (0.0..=10.0).contains(&self.aux_head_gain),
+            "aux_head_gain must be a finite number in 0..=10, got {}",
+            self.aux_head_gain
+        );
+        check!(
+            self.aux_head_gain == 0.0 || self.is_v2(),
+            "aux_head_gain ({}) applies only to folo2-* models",
+            self.aux_head_gain
+        );
         if let Some(beta2) = m.normuon_beta2 {
             folo_nn::optim::NorMuonConfig::new(beta2)
                 .validate()

@@ -143,6 +143,18 @@ pub struct NeckV2 {
 impl_module_children!(NeckV2 => td4, p2_proj, out3, down3, out4, down4, out5, (opt "pad_p3": pad_p3), (opt "pad_p4": pad_p4), (opt "mhc_mix": mhc_mix));
 impl_fuse!(NeckV2 => td4, p2_proj, out3, down3, out4, down4, out5);
 
+/// Combined training-mode forward outputs returned by [`FoloV2Model::forward_training_taps`].
+pub struct TrainingTapsV2 {
+    /// Main head outputs (`o2m`, optional `o2o`, optional `iou_raw`, optional FDR `aux_box_raw`).
+    pub output: HeadOutputV2,
+    /// Neck feature pyramid `[P3_head, P4_head, P5_head]` entering the main head.
+    pub neck_pyramid: [Tensor; 3],
+    /// Backbone feature taps `[P3, P4, P5]` (`stage3`, `stage4`/`area_attn`, `stage5`/`sppf`/`hyper`/`aifi`).
+    pub backbone_taps: [Tensor; 3],
+    /// Optional intermediate `LazyAlignHead` features for CrossKD.
+    pub cross_features: Option<CrossKdFeatures>,
+}
+
 /// A FOLO v2 detector (`folo2-<scale>`).
 pub struct FoloV2Model {
     config: FoloV2Config,
@@ -285,6 +297,13 @@ impl FoloV2Model {
         [s.ch(256), s.ch(512), s.ch(1024)]
     }
 
+    /// Channel widths `[C_P3, C_P4, C_P5]` of the three backbone feature maps (`stage3`,
+    /// `stage4`/`area_attn`, `stage5`/`sppf`/`hyper`/`aifi`) entering the neck.
+    pub fn backbone_channels(&self) -> [usize; 3] {
+        let s = ScalingV2::of(&self.config);
+        [s.ch(512), s.ch(512), s.ch(1024)]
+    }
+
     /// Whether the model has the one-to-one (`PeakSuppress`) head branch.
     pub fn has_o2o(&self) -> bool {
         self.head.o2o_cls.is_some()
@@ -378,12 +397,21 @@ impl FoloV2Model {
     /// `FullPAD-Lite` FiLM gates modulate `P3_head`/`P4_head`, keeping the bottom-up neck free of
     /// float barriers in CPU int8 mode.
     pub fn forward_features(&self, x: &Tensor) -> Result<[Tensor; 3]> {
+        Ok(self.forward_features_inner(x, false)?.0)
+    }
+
+    fn forward_features_inner(
+        &self,
+        x: &Tensor,
+        keep_backbone: bool,
+    ) -> Result<([Tensor; 3], Option<[Tensor; 3]>)> {
         self.check_input(x)?;
-        if x.device().is_cpu()
+        if !keep_backbone
+            && x.device().is_cpu()
             && !self.is_training()
             && let Some(plan) = self.active_int8()
         {
-            return quant::exec::features_v2(self, plan, x);
+            return Ok((quant::exec::features_v2(self, plan, x)?, None));
         }
         let b = &self.backbone;
         let n = &self.neck;
@@ -406,6 +434,7 @@ impl FoloV2Model {
         for blk in b.aifi.items() {
             p5 = blk.forward(&p5)?;
         }
+        let bb_taps = keep_backbone.then(|| [p3.clone(), p4.clone(), p5.clone()]);
 
         let reuse = self.fused
             && ((self.config.scale == "s"
@@ -440,12 +469,12 @@ impl FoloV2Model {
         let out5 = n.out5.forward_cat(&[&nd4, &p5])?;
         drop(p5);
 
-        match &n.mhc_mix {
+        let neck_out = match &n.mhc_mix {
             Some(mix) => mix.forward_with_fullpad(
                 [out3_raw, out4_raw, out5],
                 [n.pad_p3.as_ref(), n.pad_p4.as_ref()],
                 &g_scene,
-            ),
+            )?,
             None => {
                 let p3_head = match &n.pad_p3 {
                     Some(gate) => gate.forward(&out3_raw, &g_scene)?,
@@ -455,9 +484,10 @@ impl FoloV2Model {
                     Some(gate) => gate.forward(&out4_raw, &g_scene)?,
                     None => out4_raw,
                 };
-                Ok([p3_head, p4_head, out5])
+                [p3_head, p4_head, out5]
             }
-        }
+        };
+        Ok((neck_out, bb_taps))
     }
 
     /// Run the full detector forward pass on `[B, in_channels, H, W]` (`H, W` positive multiples of 32).
@@ -477,6 +507,41 @@ impl FoloV2Model {
         Ok((out, cross))
     }
 
+    fn cross_head_from_features(
+        &self,
+        feats: [&Tensor; 3],
+        h: usize,
+        w: usize,
+    ) -> Result<(HeadOutputV2, CrossKdFeatures)> {
+        let (b_raw, c_raw, i_raw, aux_box_raw, cross) =
+            self.head.forward_with_cross_features_and_aux(feats, self.is_training())?;
+        let (active_mode, box_raw, cls_raw, iou_raw, o2o) = if self.is_training() {
+            let o2o = self.head.forward_o2o(feats, Some(&b_raw))?.map(|(b, c, _)| (b, c));
+            (HeadMode::O2m, b_raw, c_raw, i_raw, o2o)
+        } else if self.head_mode == HeadMode::O2o {
+            let shared = (!self.head.fdr.as_ref().is_some_and(|f| f.cls_proj.is_some())).then_some(&b_raw);
+            if let Some((ob, oc, oi)) = self.head.forward_o2o(feats, shared)? {
+                (HeadMode::O2o, ob, oc, oi.or(i_raw), None)
+            } else {
+                (HeadMode::O2m, b_raw, c_raw, i_raw, None)
+            }
+        } else {
+            (HeadMode::O2m, b_raw, c_raw, i_raw, None)
+        };
+        Ok((
+            self.make_head_output_with_aux(
+                box_raw,
+                cls_raw,
+                iou_raw,
+                aux_box_raw,
+                active_mode,
+                o2o,
+                self.anchors(h, w),
+            ),
+            cross,
+        ))
+    }
+
     /// Run the detector forward pass once, returning `(output, [P3, P4, P5], CrossKdFeatures)` with
     /// zero redundant compute when combining CWD neck feature distillation and CrossKD.
     pub fn forward_with_pyramid_and_cross_features(
@@ -486,36 +551,29 @@ impl FoloV2Model {
         let run = || -> Result<(HeadOutputV2, [Tensor; 3], CrossKdFeatures)> {
             let (h, w) = self.check_input(x)?;
             let pyramid = self.forward_features(x)?;
-            let feats = [&pyramid[0], &pyramid[1], &pyramid[2]];
-            let (b_raw, c_raw, i_raw, aux_box_raw, cross) =
-                self.head.forward_with_cross_features_and_aux(feats, self.is_training())?;
-            let (active_mode, box_raw, cls_raw, iou_raw, o2o) = if self.is_training() {
-                let o2o = self.head.forward_o2o(feats, Some(&b_raw))?.map(|(b, c, _)| (b, c));
-                (HeadMode::O2m, b_raw, c_raw, i_raw, o2o)
-            } else if self.head_mode == HeadMode::O2o {
-                let shared =
-                    (!self.head.fdr.as_ref().is_some_and(|f| f.cls_proj.is_some())).then_some(&b_raw);
-                if let Some((ob, oc, oi)) = self.head.forward_o2o(feats, shared)? {
-                    (HeadMode::O2o, ob, oc, oi.or(i_raw), None)
-                } else {
-                    (HeadMode::O2m, b_raw, c_raw, i_raw, None)
-                }
+            let (out, cross) =
+                self.cross_head_from_features([&pyramid[0], &pyramid[1], &pyramid[2]], h, w)?;
+            Ok((out, pyramid, cross))
+        };
+        if x.device().is_cpu() { folo_core::cpu::in_pool(run) } else { run() }
+    }
+
+    /// Run the detector forward pass in one pass, returning [`TrainingTapsV2`] with backbone `[P3, P4, P5]`
+    /// taps (`stage3`, `stage4`/`area_attn`, `stage5`/`sppf`/`hyper`/`aifi`) for training-only auxiliary
+    /// backbone supervision, plus the `[P3, P4, P5]` neck pyramid and optional [`CrossKdFeatures`].
+    pub fn forward_training_taps(&self, x: &Tensor, want_cross_features: bool) -> Result<TrainingTapsV2> {
+        let run = || -> Result<TrainingTapsV2> {
+            let (h, w) = self.check_input(x)?;
+            let (neck_pyramid, bb) = self.forward_features_inner(x, true)?;
+            let backbone_taps = bb.expect("keep_backbone = true");
+            let feats = [&neck_pyramid[0], &neck_pyramid[1], &neck_pyramid[2]];
+            if want_cross_features {
+                let (output, cross) = self.cross_head_from_features(feats, h, w)?;
+                Ok(TrainingTapsV2 { output, neck_pyramid, backbone_taps, cross_features: Some(cross) })
             } else {
-                (HeadMode::O2m, b_raw, c_raw, i_raw, None)
-            };
-            Ok((
-                self.make_head_output_with_aux(
-                    box_raw,
-                    cls_raw,
-                    iou_raw,
-                    aux_box_raw,
-                    active_mode,
-                    o2o,
-                    self.anchors(h, w),
-                ),
-                pyramid,
-                cross,
-            ))
+                let output = self.head_from_features(feats, h, w, self.head_mode)?;
+                Ok(TrainingTapsV2 { output, neck_pyramid, backbone_taps, cross_features: None })
+            }
         };
         if x.device().is_cpu() { folo_core::cpu::in_pool(run) } else { run() }
     }

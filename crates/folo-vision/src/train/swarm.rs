@@ -164,6 +164,14 @@ impl Trainer {
                     .map(|nt| (nt.name, nt.tensor)),
             );
         }
+        if let Some(aux) = &self.aux_head {
+            tensors.extend(
+                aux.named_tensors()
+                    .into_iter()
+                    .filter(|nt| nt.tensor.dtype().is_float())
+                    .map(|nt| (nt.name, nt.tensor)),
+            );
+        }
         let mut stats = None;
         if let Some(l) = &loss {
             if let Some(ema) = &self.ema {

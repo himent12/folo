@@ -43,6 +43,16 @@ impl RunningStats {
         Self::capture_filtered(model, BufferFilter::TrainingOnly)
     }
 
+    /// Append every floating buffer belonging to training-mode modules of `model`.
+    pub fn extend_training<M: Module + ?Sized>(&mut self, model: &M) -> Result<()> {
+        let _g = no_grad();
+        for b in collect_float_buffers(model, BufferFilter::TrainingOnly) {
+            let copy = allocate_copy(&b)?;
+            self.saved.push((b, copy));
+        }
+        Ok(())
+    }
+
     fn capture_filtered<M: Module + ?Sized>(model: &M, filter: BufferFilter) -> Result<Self> {
         let _g = no_grad();
         let saved = collect_float_buffers(model, filter)

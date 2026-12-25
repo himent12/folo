@@ -62,6 +62,9 @@ impl Trainer {
     /// One epoch of §8.3. Returns mean reported loss over finite batches, or `None` if stopped.
     pub(super) fn train_epoch(&mut self, e: u32, clock: &mut Clock) -> Result<Option<folo_api::Loss>> {
         self.model.train();
+        if let Some(aux) = &self.aux_head {
+            aux.train();
+        }
         let _bb_guard = (e < self.cfg.freeze_backbone_epochs).then(|| {
             self.model.eval_backbone();
             RestoreGrad(
@@ -77,11 +80,17 @@ impl Trainer {
             )
         });
         if self.cfg.bn_freeze_close_mosaic && self.is_mosaic_closed(e) {
-            self.model.for_each_module(&mut |_, m| {
-                if let Some(bn) = (m as &dyn std::any::Any).downcast_ref::<BatchNorm2d>() {
-                    bn.eval();
-                }
-            });
+            let freeze_bn = |m: &dyn Module| {
+                m.for_each_module(&mut |_, sub| {
+                    if let Some(bn) = (sub as &dyn std::any::Any).downcast_ref::<BatchNorm2d>() {
+                        bn.eval();
+                    }
+                });
+            };
+            freeze_bn(&self.model);
+            if let Some(aux) = &self.aux_head {
+                freeze_bn(aux);
+            }
         }
         let loss_cfg = self.epoch_loss_cfg(e);
         let o2o_cfg = loss_cfg.o2o_branch(self.cfg.o2o_keeps_tal);
@@ -101,13 +110,18 @@ impl Trainer {
             _ => self.start_epoch(e)?,
         };
         let phase = self.mosaic_phase(e);
-        if !RunningStats::all_finite_eval(&self.model)? {
+        let aux_eval_ok = self.aux_head.as_ref().map_or(Ok(true), RunningStats::all_finite_eval)?;
+        if !RunningStats::all_finite_eval(&self.model)? || !aux_eval_ok {
             return Err(Error::Failed(format!(
                 "epoch {}: frozen BatchNorm running statistics contain non-finite values; check loaded weights or checkpoint",
                 e + 1
             )));
         }
-        let (mut snapshot, mut snapshot_dirty) = (RunningStats::capture_training(&self.model)?, false);
+        let mut snapshot = RunningStats::capture_training(&self.model)?;
+        if let Some(aux) = &self.aux_head {
+            snapshot.extend_training(aux)?;
+        }
+        let mut snapshot_dirty = false;
         let (mut k, mut batch_start) = (0usize, Instant::now());
         let in_dt = if self.scaler.is_some() && folo_core::backend::computes_f16(self.device) {
             DType::F16
@@ -169,46 +183,91 @@ impl Trainer {
                 self.teacher.is_some() && self.cfg.distill.as_ref().is_some_and(|d| d.cwd_gain > 0.0);
             let want_cross_kd =
                 self.teacher.is_some() && self.cfg.distill.as_ref().is_some_and(|d| d.cross_kd_gain > 0.0);
-            let (det_out, student_pyramid, vfm_pred, cross_out) = if want_cross_kd
-                && let (Some(t), Some(v2)) = (&self.teacher, self.model.as_v2())
-            {
-                let (v2_out, s_pyr, vp, cross_in) = {
-                    let _amp = self.scaler.is_some().then(folo_core::autocast);
-                    let (v2_out, pyr, cross_feats) = v2.forward_with_pyramid_and_cross_features(&x)?;
-                    let cross_in = match &self.distill_adapters {
-                        Some(ad) if ad.has_cross_kd() => ad.project_cross_features(&cross_feats)?,
-                        _ => cross_feats,
+            let (det_out, student_pyramid, vfm_pred, cross_out, aux_head_raw) =
+                if let Some(aux_head) = &self.aux_head {
+                    let v2 = self.model.as_v2().expect("aux_head requires folo2-*");
+                    let (v2_out, s_pyr, vp, cross_in, aux_raw) = {
+                        let _amp = self.scaler.is_some().then(folo_core::autocast);
+                        let taps = v2.forward_training_taps(&x, want_cross_kd)?;
+                        let bb_taps = taps.backbone_taps;
+                        let aux_raw = aux_head.forward([&bb_taps[0], &bb_taps[1], &bb_taps[2]])?;
+                        drop(bb_taps);
+                        let cross_in = match (taps.cross_features, &self.distill_adapters) {
+                            (Some(cf), Some(ad)) if ad.has_cross_kd() => {
+                                Some(ad.project_cross_features(&cf)?)
+                            }
+                            (cf, _) => cf,
+                        };
+                        let s_pyr = want_cwd
+                            .then(|| {
+                                self.distill_adapters
+                                    .as_ref()
+                                    .expect("cwd adapters")
+                                    .project_pyramid(&taps.neck_pyramid)
+                            })
+                            .transpose()?;
+                        let vp = want_vfm
+                            .then(|| {
+                                self.distill_adapters
+                                    .as_ref()
+                                    .expect("vfm adapter")
+                                    .project_vfm_p5(&taps.neck_pyramid[2])
+                            })
+                            .transpose()?;
+                        (taps.output, s_pyr, vp, cross_in, aux_raw)
                     };
-                    let s_pyr = want_cwd
-                        .then(|| self.distill_adapters.as_ref().expect("cwd adapters").project_pyramid(&pyr))
-                        .transpose()?;
-                    let vp = want_vfm
-                        .then(|| self.distill_adapters.as_ref().expect("vfm adapter").project_vfm_p5(&pyr[2]))
-                        .transpose()?;
-                    (v2_out, s_pyr, vp, cross_in)
+                    let co = match (&self.teacher, cross_in) {
+                        (Some(t), Some(ci)) => Some(t.cross_forward(&ci)?),
+                        _ => None,
+                    };
+                    (crate::model::DetectorOutput::from_v2(v2_out), s_pyr, vp, co, Some(aux_raw))
+                } else if want_cross_kd
+                    && let (Some(t), Some(v2)) = (&self.teacher, self.model.as_v2())
+                {
+                    let (v2_out, s_pyr, vp, cross_in) = {
+                        let _amp = self.scaler.is_some().then(folo_core::autocast);
+                        let (v2_out, pyr, cross_feats) = v2.forward_with_pyramid_and_cross_features(&x)?;
+                        let cross_in = match &self.distill_adapters {
+                            Some(ad) if ad.has_cross_kd() => ad.project_cross_features(&cross_feats)?,
+                            _ => cross_feats,
+                        };
+                        let s_pyr = want_cwd
+                            .then(|| {
+                                self.distill_adapters.as_ref().expect("cwd adapters").project_pyramid(&pyr)
+                            })
+                            .transpose()?;
+                        let vp = want_vfm
+                            .then(|| {
+                                self.distill_adapters.as_ref().expect("vfm adapter").project_vfm_p5(&pyr[2])
+                            })
+                            .transpose()?;
+                        (v2_out, s_pyr, vp, cross_in)
+                    };
+                    let co = t.cross_forward(&cross_in)?;
+                    (crate::model::DetectorOutput::from_v2(v2_out), s_pyr, vp, Some(co), None)
+                } else if want_cwd || want_vfm {
+                    let (out, s_pyr, vp) = {
+                        let _amp = self.scaler.is_some().then(folo_core::autocast);
+                        let (out, pyr) = self.model.forward_with_pyramid(&x)?;
+                        let ad = self.distill_adapters.as_ref().expect("distill adapters");
+                        let s_pyr = want_cwd.then(|| ad.project_pyramid(&pyr)).transpose()?;
+                        let vp = want_vfm.then(|| ad.project_vfm_p5(&pyr[2])).transpose()?;
+                        (out, s_pyr, vp)
+                    };
+                    (out, s_pyr, vp, None, None)
+                } else {
+                    let out = {
+                        let _amp = self.scaler.is_some().then(folo_core::autocast);
+                        self.model.forward(&x)?
+                    };
+                    (out, None, None, None, None)
                 };
-                let co = t.cross_forward(&cross_in)?;
-                (crate::model::DetectorOutput::from_v2(v2_out), s_pyr, vp, Some(co))
-            } else if want_cwd || want_vfm {
-                let (out, s_pyr, vp) = {
-                    let _amp = self.scaler.is_some().then(folo_core::autocast);
-                    let (out, pyr) = self.model.forward_with_pyramid(&x)?;
-                    let ad = self.distill_adapters.as_ref().expect("distill adapters");
-                    let s_pyr = want_cwd.then(|| ad.project_pyramid(&pyr)).transpose()?;
-                    let vp = want_vfm.then(|| ad.project_vfm_p5(&pyr[2])).transpose()?;
-                    (out, s_pyr, vp)
-                };
-                (out, s_pyr, vp, None)
-            } else {
-                let out = {
-                    let _amp = self.scaler.is_some().then(folo_core::autocast);
-                    self.model.forward(&x)?
-                };
-                (out, None, None, None)
-            };
             drop(x);
             let (box_raw, cls_raw) =
                 (det_out.head.box_raw.to_dtype(DType::F32)?, det_out.head.cls_raw.to_dtype(DType::F32)?);
+            let aux_head_out = aux_head_raw
+                .map(|(ab, ac)| Ok::<_, Error>((ab.to_dtype(DType::F32)?, ac.to_dtype(DType::F32)?)))
+                .transpose()?;
             let can_pipe = ctx.is_some()
                 && teacher_batch.is_none()
                 && vfm_pred.is_none()
@@ -216,6 +275,9 @@ impl Trainer {
                 && box_raw.device() == self.device
                 && det_out.iou_raw.as_ref().is_none_or(|t| t.device() == self.device)
                 && device_loss_supported(&box_raw, &loss_cfg)
+                && aux_head_out
+                    .as_ref()
+                    .is_none_or(|(ab, _)| ab.device() == self.device && device_loss_supported(ab, &loss_cfg))
                 && det_out
                     .head
                     .o2o
@@ -228,6 +290,7 @@ impl Trainer {
                 cls_raw,
                 iou_raw: det_out.iou_raw,
                 aux_box_raw: det_out.aux_box_raw,
+                aux_head_out,
                 out: det_out.head,
                 targets: &targets,
                 loss_cfg: &loss_cfg,

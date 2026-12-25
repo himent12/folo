@@ -300,9 +300,10 @@ impl Trainer {
         validate_setup(&cfg, &data, &opts)?;
         let mut t = Self::build(cfg, data, opts, true, Some(&file.metadata().config))?;
         let ema = t.ema.as_mut().map(|e| e as &mut dyn EmaState);
-        let r = file.resume_with_distill_adapters(
+        let r = file.resume_with_extras(
             &t.model,
             t.distill_adapters.as_ref().map(|a| a as &dyn Module),
+            t.aux_head.as_ref().map(|a| a as &dyn Module),
             t.opt.as_mut(),
             ema,
             Some(t.data.classes.clone()),
@@ -562,7 +563,27 @@ impl Trainer {
         if let Some(ad) = &mut distill_adapters {
             ad.to_device(device)?;
         }
-        let opt = build_optimizer(&cfg, resolved, accumulate, &model, distill_adapters.as_ref())?;
+        let mut aux_head = if cfg.aux_head_gain > 0.0 {
+            let v2 = model.as_v2().ok_or_else(|| {
+                Error::Config(format!("aux_head_gain ({}) applies only to folo2-* models", cfg.aux_head_gain))
+            })?;
+            let mal = v2.config().mal_bias_prior || cfg.loss.uses_focal_bias_prior();
+            Some(super::AuxBackboneHead::from_seed(v2.config(), mal, cfg.seed)?)
+        } else {
+            None
+        };
+        if let Some(aux) = &mut aux_head {
+            aux.to_device(device)?;
+            aux.train();
+        }
+        let opt = build_optimizer(
+            &cfg,
+            resolved,
+            accumulate,
+            &model,
+            distill_adapters.as_ref(),
+            aux_head.as_ref(),
+        )?;
         let sched = build_schedule(&cfg, resolved, spe)?;
         let loader = DataLoader::new(
             data.train.clone(),
@@ -586,6 +607,9 @@ impl Trainer {
         let mut acc_params = model.parameters();
         if let Some(ad) = &distill_adapters {
             acc_params.extend(ad.parameters());
+        }
+        if let Some(aux) = &aux_head {
+            acc_params.extend(aux.parameters());
         }
         let acc = GradAccumulator::new(&acc_params);
         let loss_cfg = LossConfig { reg_max: model.reg_max(), ..cfg.loss };
@@ -615,6 +639,7 @@ impl Trainer {
             ema,
             teacher,
             distill_adapters,
+            aux_head,
             opt,
             sched,
             acc,
@@ -817,6 +842,7 @@ fn build_optimizer(
     accumulate: usize,
     model: &Detector,
     adapters: Option<&crate::loss::distill::DistillAdapters>,
+    aux_head: Option<&super::AuxBackboneHead>,
 ) -> Result<Box<dyn Optimizer>> {
     let (decoupled, cautious, wd) = cfg.resolved_wd_mode(resolved.kind, accumulate);
     if resolved.kind == OptimKind::AdamW && cautious {
@@ -834,6 +860,13 @@ fn build_optimizer(
         sg.bn.extend(ad_sg.bn);
         sg.bias.extend(ad_sg.bias);
         sg.depthwise.extend(ad_sg.depthwise);
+    }
+    if let Some(aux) = aux_head {
+        let aux_sg = StandardGroups::from_module(aux);
+        sg.decay.extend(aux_sg.decay);
+        sg.bn.extend(aux_sg.bn);
+        sg.bias.extend(aux_sg.bias);
+        sg.depthwise.extend(aux_sg.depthwise);
     }
     let mut groups = match resolved.kind {
         OptimKind::MuSgd => {
@@ -867,6 +900,7 @@ fn is_cls_head_param(name: &str) -> bool {
     name.starts_with("head.cls.")
         || name.starts_with("head.o2o.cls.")
         || (name.starts_with("head.o2o.") && name.contains(".cls."))
+        || name.starts_with("aux_head.cls.")
 }
 
 fn split_backbone_groups(groups: Vec<ParamGroup>, scale: f64) -> Vec<ParamGroup> {
