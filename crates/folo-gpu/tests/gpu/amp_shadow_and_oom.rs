@@ -9,10 +9,13 @@ use folo_nn::optim::{AdamW, MuSgd, Optimizer, Sgd, StandardGroups};
 use folo_nn::{Conv2d, Conv2dConfig, Forward, Linear, Module, TensorKind};
 use half::f16;
 
-use super::{TEST_LOCK, assert_registered, f16_bits, private_dev, private_no_f16_dev, to_dev, trace_ops};
+use super::{
+    TEST_LOCK, assert_registered, dev_randn, f16_bits, f32s, full_on, gpu_vec, private_dev,
+    private_no_f16_dev, to_dev, trace_ops,
+};
 
 fn edge_f32_values(len: usize, rng: &mut Rng) -> Vec<f32> {
-    let specials: &[f32] = &[
+    let specials = [
         0.0,
         -0.0,
         1.0,
@@ -59,13 +62,13 @@ fn cast_many_bit_exact_aligned_odd_edges_and_webgpu_cap() {
     let Some((dev, ctx)) = private_dev() else { return };
     let mut rng = Rng::seed(2026);
     let sizes = [0, 1, 2, 3, 4, 5, 7, 8, 13, 16, 31, 64, 255, 256, 257, 513, 1023, 1024, 4096];
-    let srcs_cpu: Vec<Vec<f32>> = sizes.iter().map(|&n| edge_f32_values(n, &mut rng)).collect();
+    let srcs_cpu: Vec<_> = sizes.iter().map(|&n| edge_f32_values(n, &mut rng)).collect();
     let src_bufs: Vec<_> = srcs_cpu.iter().map(|v| ctx.upload(bytemuck::cast_slice(v)).unwrap()).collect();
 
     for &cap in &[4usize, MAX_PAIRS] {
         let dst_bufs: Vec<_> =
             sizes.iter().map(|&n| ctx.alloc((n * 2).next_multiple_of(4).max(4) as u64).unwrap()).collect();
-        let pairs: Vec<CastPair<'_>> = src_bufs
+        let pairs: Vec<_> = src_bufs
             .iter()
             .zip(&dst_bufs)
             .zip(&sizes)
@@ -90,18 +93,17 @@ fn cast_many_bit_exact_aligned_odd_edges_and_webgpu_cap() {
             }
             let raw = ctx.read(dst.raw(), 0, (n * 2).next_multiple_of(4) as u64).unwrap();
             let got: &[u16] = bytemuck::cast_slice(&raw);
-            let ref_bits = f16_bits(&to_dev(&Tensor::from_vec(vals.clone(), [n]).unwrap(), dev, DType::F16));
+            let ref_bits = f16_bits(&gpu_vec(vals.clone(), [n], dev, DType::F16));
             for (i, &f) in vals.iter().enumerate() {
                 assert_eq!(got[i], f16::from_f32(f).to_bits(), "cap={cap} size={n} idx={i}");
                 assert_eq!(got[i], ref_bits[i], "cap={cap} size={n} idx={i}: mismatch vs strided::cast");
             }
             if n % 2 == 1 {
-                assert_eq!(got[n], 0, "cap={cap} size={n}: trailing halfword padding must be zero");
+                assert_eq!(got[n], 0);
             }
         }
     }
 
-    // Aliasing rejection before any dispatch.
     let b: Vec<_> = (0..5).map(|_| ctx.alloc(64).unwrap()).collect();
     let p = |s: usize, d: usize, n: usize| CastPair { src: b[s].raw(), dst: b[d].raw(), n };
     for (label, pairs, cap) in [
@@ -114,8 +116,7 @@ fn cast_many_bit_exact_aligned_odd_edges_and_webgpu_cap() {
         ("cross-chunk dst==src", vec![p(0, 1, 8), p(2, 3, 8), p(1, 4, 8)], 2),
     ] {
         let (res, ops) = trace_ops(&ctx, || cast_many_f32_to_f16_capped(&ctx, &pairs, cap));
-        assert!(matches!(res, Err(GpuError::Shape(_))), "{label}: expected Shape error");
-        assert!(ops.is_empty(), "{label}: expected 0 dispatches before alias rejection");
+        assert!(matches!(res, Err(GpuError::Shape(_))) && ops.is_empty(), "{label}");
     }
     assert_registered(&ctx, "cast_many");
 }
@@ -128,17 +129,8 @@ fn prewarm_f16_caches_batches_dispatches_and_invalidates_on_write() {
         return;
     }
     let mut rng = Rng::seed(2027);
-    let params: Vec<Tensor> = (0..32)
-        .map(|i| {
-            let sh: &[usize] = match i % 4 {
-                0 => &[16, 8, 3, 3],
-                1 => &[32, 16],
-                2 => &[17],
-                _ => &[3, 5, 3],
-            };
-            Tensor::randn(sh, 0.0, 1.0, &mut rng).to_device(dev).unwrap()
-        })
-        .collect();
+    let shapes: [&[usize]; 4] = [&[16, 8, 3, 3], &[32, 16], &[17], &[3, 5, 3]];
+    let params: Vec<_> = (0..32).map(|i| dev_randn(shapes[i % 4], 1.0, dev, DType::F32, &mut rng)).collect();
 
     let (lazy_f16s, lazy_ops) =
         trace_ops(&ctx, || params.iter().map(|p| p.to_f16_cached().unwrap()).collect::<Vec<_>>());
@@ -152,16 +144,20 @@ fn prewarm_f16_caches_batches_dispatches_and_invalidates_on_write() {
             assert!(!p.has_f16_cache());
         }
     }
-    let cpu_t = Tensor::randn([8], 0.0, 1.0, &mut rng);
-    let f16_t = params[0].to_dtype(DType::F16).unwrap();
-    let sub_t = params[1].narrow(0, 1, 4).unwrap();
+    let (cpu_t, f16_t, sub_t) = (
+        Tensor::randn([8], 0.0, 1.0, &mut rng),
+        params[0].to_dtype(DType::F16).unwrap(),
+        params[1].narrow(0, 1, 4).unwrap(),
+    );
     let mut prewarm_list: Vec<&Tensor> = params.iter().collect();
     prewarm_list.extend([&params[0], &cpu_t, &f16_t, &sub_t]);
 
     let (populated, batch_ops) = trace_ops(&ctx, || Tensor::prewarm_f16_caches(&prewarm_list).unwrap());
-    assert_eq!(populated, params.len());
-    assert!(batch_ops.len() * 4 <= lazy_casts);
-    assert!(batch_ops.iter().all(|o| o.name == "cast_many_f32_to_f16"));
+    assert!(
+        populated == params.len()
+            && batch_ops.len() * 4 <= lazy_casts
+            && batch_ops.iter().all(|o| o.name == "cast_many_f32_to_f16")
+    );
 
     let (hits, hit_ops) = trace_ops(&ctx, || {
         assert_eq!(Tensor::prewarm_f16_caches(&prewarm_list).unwrap(), 0);
@@ -170,31 +166,26 @@ fn prewarm_f16_caches_batches_dispatches_and_invalidates_on_write() {
             params.iter().map(|p| p.to_f16_cached().unwrap()).collect::<Vec<_>>(),
         )
     });
-    assert!(hit_ops.is_empty());
-    assert!(hits.0.same_storage(&hits.1[1]));
+    assert!(hit_ops.is_empty() && hits.0.same_storage(&hits.1[1]));
     for (p, h) in params.iter().zip(&hits.1) {
-        assert!(p.has_f16_cache());
-        assert_eq!(f16_bits(h), f16_bits(&p.to_dtype(DType::F16).unwrap()));
-        assert!(!h.same_storage(&lazy_f16s[0]));
+        assert!(
+            p.has_f16_cache()
+                && f16_bits(h) == f16_bits(&p.to_dtype(DType::F16).unwrap())
+                && !h.same_storage(&lazy_f16s[0])
+        );
     }
 
-    let replacement = Tensor::full([16, 8, 3, 3], 3.5).to_device(dev).unwrap();
+    let replacement = full_on([16, 8, 3, 3], 3.5, DType::F32, dev);
     {
         let _g = no_grad();
         params[0].copy_from(&replacement).unwrap();
         params[2].fill_assign(-2.25).unwrap();
     }
     assert!(!params[0].has_f16_cache() && params[1].has_f16_cache() && !params[2].has_f16_cache());
-    let (h0, h1, h2) = (
-        params[0].to_f16_cached().unwrap(),
-        params[1].to_f16_cached().unwrap(),
-        params[2].to_f16_cached().unwrap(),
-    );
+    let [h0, h1, h2] = [0, 1, 2].map(|i| params[i].to_f16_cached().unwrap());
     assert!(!h0.same_storage(&hits.1[0]) && h1.same_storage(&hits.1[1]) && !h2.same_storage(&hits.1[2]));
-    assert!(h0.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap().iter().all(|&v| v == 3.5));
-    assert!(h2.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap().iter().all(|&v| v == -2.25));
+    assert!(f32s(&h0).iter().all(|&v| v == 3.5) && f32s(&h2).iter().all(|&v| v == -2.25));
 
-    // Prefix subview before full tensor must not block prewarming full tensor.
     {
         let _g = no_grad();
         params[0].mul_scalar_assign(1.0).unwrap();
@@ -204,10 +195,9 @@ fn prewarm_f16_caches_batches_dispatches_and_invalidates_on_write() {
     assert_eq!(Tensor::prewarm_f16_caches(&[&prefix_sub, &params[0]]).unwrap(), 1);
     assert!(params[0].has_f16_cache());
 
-    // `!shader_f16` context: strict no-op.
     if let Some((dev_no16, ctx_no16)) = private_no_f16_dev() {
         assert!(!ctx_no16.caps().shader_f16);
-        let t = Tensor::randn([16, 16], 0.0, 1.0, &mut rng).to_device(dev_no16).unwrap();
+        let t = dev_randn([16, 16], 1.0, dev_no16, DType::F32, &mut rng);
         let (n, ops) = trace_ops(&ctx_no16, || Tensor::prewarm_f16_caches(&[&t]).unwrap());
         assert_eq!((n, ops.len(), t.has_f16_cache()), (0, 0, false));
     }
@@ -218,51 +208,30 @@ struct TinyNet {
     fcs: [Linear; 4],
     unused: Tensor,
 }
-
 impl TinyNet {
     fn new(seed: u64) -> Self {
         let mut rng = Rng::seed(seed);
         Self {
-            convs: [
-                Conv2d::new(Conv2dConfig::new(4, 16, 3).padding(1), &mut rng),
-                Conv2d::new(Conv2dConfig::new(16, 16, 3).padding(1), &mut rng),
-                Conv2d::new(Conv2dConfig::new(16, 17, 1), &mut rng),
-                Conv2d::new(Conv2dConfig::new(17, 16, 1), &mut rng),
-            ],
-            fcs: [
-                Linear::new(16, 16, true, &mut rng),
-                Linear::new(16, 17, true, &mut rng),
-                Linear::new(17, 16, true, &mut rng),
-                Linear::new(16, 8, true, &mut rng),
-            ],
+            convs: [(4, 16, 3, 1), (16, 16, 3, 1), (16, 17, 1, 0), (17, 16, 1, 0)]
+                .map(|(ci, co, k, p)| Conv2d::new(Conv2dConfig::new(ci, co, k).padding(p), &mut rng)),
+            fcs: [(16, 16), (16, 17), (17, 16), (16, 8)].map(|(i, o)| Linear::new(i, o, true, &mut rng)),
             unused: Tensor::randn([8, 8], 0.0, 1.0, &mut rng).requires_grad_(),
         }
     }
-
     fn forward_net(&self, x: &Tensor) -> Tensor {
-        let mut y = x.clone();
-        for c in &self.convs {
-            y = c.forward(&y).unwrap().silu().unwrap();
-        }
-        y = y.sum(3, false).unwrap().sum(2, false).unwrap().mul_scalar(1.0 / 64.0).unwrap();
-        for fc in &self.fcs[..3] {
-            y = fc.forward(&y).unwrap().silu().unwrap();
-        }
+        let y = self.convs.iter().fold(x.clone(), |y, c| c.forward(&y).unwrap().silu().unwrap());
+        let y = y.sum(3, false).unwrap().sum(2, false).unwrap().mul_scalar(1.0 / 64.0).unwrap();
+        let y = self.fcs[..3].iter().fold(y, |y, fc| fc.forward(&y).unwrap().silu().unwrap());
         self.fcs[3].forward(&y).unwrap()
     }
 }
-
 impl Module for TinyNet {
     fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) {
         f("unused", &self.unused, TensorKind::Parameter);
     }
     fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        for (i, c) in self.convs.iter().enumerate() {
-            f(&format!("c{}", i + 1), c);
-        }
-        for (i, fc) in self.fcs.iter().enumerate() {
-            f(&format!("fc{}", i + 1), fc);
-        }
+        self.convs.iter().enumerate().for_each(|(i, c)| f(&format!("c{}", i + 1), c));
+        self.fcs.iter().enumerate().for_each(|(i, fc)| f(&format!("fc{}", i + 1), fc));
     }
 }
 
@@ -319,7 +288,6 @@ fn optimizers_auto_refresh_f16_shadows_with_zero_forward_weight_casts_and_parity
         let loss2 = loss_of(&out2);
         opt_gpu.step(&loss2.backward().unwrap()).unwrap();
 
-        // Bit-for-bit parity vs invalidated lazy path.
         let lazy_g1 = {
             let _ac = autocast();
             loss_of(&net_lazy.forward_net(&x_gpu_f16))
@@ -348,7 +316,6 @@ fn optimizers_auto_refresh_f16_shadows_with_zero_forward_weight_casts_and_parity
             assert_eq!(pg.to_vec::<f32>().unwrap(), pl.to_vec::<f32>().unwrap(), "{kind}: {name} mismatch");
         }
 
-        // Loss parity vs pure F32 CPU reference.
         let mut cpu_loss2 = 0.0f32;
         for step in 0..2 {
             let lr = loss_of(&net_cpu.forward_net(&x_cpu));
@@ -359,7 +326,6 @@ fn optimizers_auto_refresh_f16_shadows_with_zero_forward_weight_casts_and_parity
         }
         assert!((loss2.item::<f32>().unwrap() - cpu_loss2).abs() < 1e-2, "{kind}: loss drift");
 
-        // Non-AMP F32 step must never dispatch `cast_many_f32_to_f16`.
         let mut net_f32 = TinyNet::new(902);
         net_f32.to_device(dev).unwrap();
         let mut opt_f32 = make_opt(&net_f32);
@@ -392,12 +358,14 @@ fn vram_limits_soft_trim_and_forward_plan_safety() {
     assert!(!fill_ran && ctx.vram_stats().live_bytes == v0.live_bytes);
 
     let mut rng = Rng::seed(3030);
-    let mut c1 = Conv2d::new(Conv2dConfig::new(4, 16, 3).padding(1), &mut rng);
-    let mut c2 = Conv2d::new(Conv2dConfig::new(16, 8, 3).padding(1), &mut rng);
+    let (mut c1, mut c2) = (
+        Conv2d::new(Conv2dConfig::new(4, 16, 3).padding(1), &mut rng),
+        Conv2d::new(Conv2dConfig::new(16, 8, 3).padding(1), &mut rng),
+    );
     c1.to_device(dev).unwrap();
     c2.to_device(dev).unwrap();
-    let x = Tensor::randn([2, 4, 16, 16], 0.0, 1.0, &mut rng).to_device(dev).unwrap();
-    let state: Vec<Tensor> = c1.parameters().into_iter().chain(c2.parameters()).collect();
+    let x = dev_randn([2, 4, 16, 16], 1.0, dev, DType::F32, &mut rng);
+    let state: Vec<_> = c1.parameters().into_iter().chain(c2.parameters()).collect();
     let plans = ForwardPlans::with_enabled(true);
     let run_plan = || -> Tensor {
         let _g = no_grad();
@@ -414,7 +382,7 @@ fn vram_limits_soft_trim_and_forward_plan_safety() {
     assert!(ctx.plan_stats().0 >= 1 && plans.replays() >= 1);
 
     let sentinel_vals: Vec<f32> = (0..65_536).map(|i| (i as f32) * 0.01 - 100.0).collect();
-    let sentinel = Tensor::from_vec(sentinel_vals.clone(), [65_536]).unwrap().to_device(dev).unwrap();
+    let sentinel = gpu_vec(sentinel_vals.clone(), [65_536], dev, DType::F32);
     ctx.set_vram_soft_limit(Some(0));
     {
         let temps = [8, 10, 12, 14].map(|m| ctx.alloc(m * MIB).unwrap());
@@ -433,8 +401,11 @@ fn vram_limits_soft_trim_and_forward_plan_safety() {
 
     let fresh = ctx.alloc(16 * MIB).unwrap();
     let after = ctx.vram_stats();
-    assert!(after.pressure_trims > before.pressure_trims && after.pooled_bytes < before.pooled_bytes);
-    assert!(after.live_bytes + after.pooled_bytes <= soft_limit);
+    assert!(
+        after.pressure_trims > before.pressure_trims
+            && after.pooled_bytes < before.pooled_bytes
+            && after.live_bytes + after.pooled_bytes <= soft_limit
+    );
 
     assert_eq!(sentinel.to_vec::<f32>().unwrap(), sentinel_vals);
     assert!(ctx.plan_stats().0 >= 1);
@@ -445,9 +416,7 @@ fn vram_limits_soft_trim_and_forward_plan_safety() {
     drop(fresh);
     ctx.set_vram_soft_limit(None);
     if ctx.summary().memory_bytes > 0 {
-        assert!(
-            ctx.vram_stats().soft_limit_bytes > 0
-                && ctx.vram_stats().soft_limit_bytes < ctx.summary().memory_bytes
-        );
+        let sl = ctx.vram_stats().soft_limit_bytes;
+        assert!(sl > 0 && sl < ctx.summary().memory_bytes);
     }
 }

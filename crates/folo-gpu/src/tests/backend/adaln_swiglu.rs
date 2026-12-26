@@ -4,10 +4,11 @@
 use folo_core::{DType, Tensor};
 
 use super::fixtures::{
-    assert_close_t, check, check_plans_replay_many, check_selective_grads, dev, f16_dtypes, f16_round,
+    assert_close_t, assert_registered, assert_traced_ops, check, check_modulated_norm,
+    check_plans_replay_many, check_selective_grads, dev, f16_dtypes, f16_round, f32_t, f32_v,
     force_no_subgroups, lift, randn, to_dev,
 };
-use crate::tests::{alloc_private_dev, f32_v, trace_with};
+use crate::tests::{alloc_private_dev, trace_with};
 
 #[test]
 fn layer_norm_adaln_matches_cpu_all_paths() {
@@ -148,8 +149,7 @@ fn adaln_and_swiglu_selective_grads_f16_traces_and_plans() {
             v[0].layer_norm_adaln(Some(&v[1]), Some(&v[2]), Some(&v[3]), Some(&v[4]), 1e-5)
         });
     }
-    let sw_ins = [randn(&[2, 8, 16], 5410), randn(&[2, 8, 16], 5411)];
-    let sw_go = randn(&[2, 8, 16], 5412);
+    let (sw_ins, sw_go) = ([randn(&[2, 8, 16], 5410), randn(&[2, 8, 16], 5411)], randn(&[2, 8, 16], 5412));
     for need in [[true, false], [false, true], [true, true]] {
         check_selective_grads(
             dev,
@@ -164,7 +164,7 @@ fn adaln_and_swiglu_selective_grads_f16_traces_and_plans() {
     }
 
     // 2. Empty batch B=0 and empty seq S=0 / H=0 (F32 & F16).
-    for dt in f16_dtypes(dev) {
+    for &dt in f16_dtypes(dev) {
         for (xs, ms) in [([0, 4, 8], [0, 8]), ([2, 0, 8], [2, 8])] {
             let (xe, we, be, sce, she) = (
                 lift(&Tensor::zeros(xs), dev, dt),
@@ -177,15 +177,11 @@ fn adaln_and_swiglu_selective_grads_f16_traces_and_plans() {
             assert_eq!((y.dims(), y.dtype()), (&xs[..], dt));
             let gr = y.backward_with(&to_dev(&Tensor::zeros(xs), dev, dt)).unwrap();
             assert_eq!(
-                (
-                    gr.get(&xe).unwrap().dims(),
-                    gr.get(&we).unwrap().to_vec::<f32>().unwrap(),
-                    gr.get(&be).unwrap().to_vec::<f32>().unwrap()
-                ),
+                (gr.get(&xe).unwrap().dims(), f32_v(gr.get(&we).unwrap()), f32_v(gr.get(&be).unwrap())),
                 (&xs[..], vec![0.0; 8], vec![0.0; 8])
             );
             assert_eq!(
-                (f32_v(gr.get(&sce).unwrap()), gr.get(&she).unwrap().to_vec::<f32>().unwrap()),
+                (f32_v(gr.get(&sce).unwrap()), f32_v(gr.get(&she).unwrap())),
                 (vec![0.0; ms[0] * 8], vec![0.0; ms[0] * 8])
             );
         }
@@ -209,16 +205,14 @@ fn adaln_and_swiglu_selective_grads_f16_traces_and_plans() {
             f16_round(&randn(&[2, 16, 32], 5506)),
         );
         for pdt in [DType::F32, DType::F16] {
-            super::fixtures::check_modulated_norm(
+            check_modulated_norm(
                 dev,
                 [&xr, &wr, &br, &scr, &shr],
                 &gor,
                 pdt,
                 "f16 adaln",
                 ["dsc", "dsh"],
-                |[x, w, b, scale, shift]| {
-                    x.layer_norm_adaln(Some(w), Some(b), Some(scale), Some(shift), 1e-5)
-                },
+                |[x, w, b, sc, sh]| x.layer_norm_adaln(Some(w), Some(b), Some(sc), Some(sh), 1e-5),
             );
         }
 
@@ -226,15 +220,9 @@ fn adaln_and_swiglu_selective_grads_f16_traces_and_plans() {
         let (pc, pg) = (pr.detach().requires_grad_(), lift(&pr, dev, DType::F16));
         let (yc_sw, yg_sw) = (pc.swiglu_split().unwrap(), pg.swiglu_split().unwrap());
         assert_eq!(yg_sw.dtype(), DType::F16);
-        assert_close_t(&yg_sw.to_dtype(DType::F32).unwrap(), &yc_sw, 2e-2, 2e-2, "f16 swiglu_split fwd");
+        assert_close_t(&f32_t(&yg_sw), &yc_sw, 2e-2, 2e-2, "f16 swiglu_split fwd");
         assert_close_t(
-            &yg_sw
-                .backward_with(&to_dev(&gor, dev, DType::F16))
-                .unwrap()
-                .get(&pg)
-                .unwrap()
-                .to_dtype(DType::F32)
-                .unwrap(),
+            &f32_t(yg_sw.backward_with(&to_dev(&gor, dev, DType::F16)).unwrap().get(&pg).unwrap()),
             yc_sw.backward_with(&gor).unwrap().get(&pc).unwrap(),
             4e-2,
             3e-2,
@@ -246,32 +234,25 @@ fn adaln_and_swiglu_selective_grads_f16_traces_and_plans() {
             lift(&Tensor::zeros([2, 8]), dev, DType::F32),
         );
         assert!(
-            x_s.layer_norm_adaln(None, None, None, Some(&sh_s), 1e-5)
-                .unwrap()
-                .backward_with(&Tensor::full([2, 4, 8], 70_000.0f32).to_device(dev).unwrap())
-                .unwrap()
-                .get(&sh_s)
-                .unwrap()
-                .to_vec::<f32>()
-                .unwrap()
-                .iter()
-                .all(|v| (v - 280_000.0).abs() < 1e2)
+            f32_v(
+                x_s.layer_norm_adaln(None, None, None, Some(&sh_s), 1e-5)
+                    .unwrap()
+                    .backward_with(&Tensor::full([2, 4, 8], 70_000.0f32).to_device(dev).unwrap())
+                    .unwrap()
+                    .get(&sh_s)
+                    .unwrap()
+            )
+            .iter()
+            .all(|v| (v - 280_000.0).abs() < 1e2)
         );
 
+        let sh_ov = Tensor::from_slice(&[65_520.0f32, 65_519.0, f32::NAN, 1.0], [1, 4])
+            .unwrap()
+            .to_device(dev)
+            .unwrap();
         let y_ov = f32_v(
             &to_dev(&Tensor::ones([1, 2, 4]), dev, DType::F16)
-                .layer_norm_adaln(
-                    None,
-                    None,
-                    None,
-                    Some(
-                        &Tensor::from_slice(&[65_520.0f32, 65_519.0, f32::NAN, 1.0], [1, 4])
-                            .unwrap()
-                            .to_device(dev)
-                            .unwrap(),
-                    ),
-                    1.0,
-                )
+                .layer_norm_adaln(None, None, None, Some(&sh_ov), 1.0)
                 .unwrap(),
         );
         assert!(
@@ -304,57 +285,40 @@ fn adaln_and_swiglu_selective_grads_f16_traces_and_plans() {
             lift(&pr, dev, DType::F16),
         );
         let g_tr = x_tr.detach();
-        assert_eq!(
-            trace_with(&ctx, || x_tr
-                .detach()
-                .layer_norm_adaln(
-                    None,
-                    None,
-                    Some(&proj6_f16.narrow(1, 32, 32).unwrap().reshape([2, 1, 32]).unwrap()),
-                    Some(&proj6_f16.narrow(1, 0, 32).unwrap().reshape([2, 1, 32]).unwrap()),
-                    1e-5
-                )
-                .unwrap())
-            .1,
-            vec!["norm_adaln_fwd"]
-        );
-        let (_, adaln_bwd_ops) = trace_with(&ctx, || {
-            x_tr.layer_norm_adaln(
-                None,
-                None,
-                Some(&proj6_f32.narrow(1, 32, 32).unwrap().reshape([2, 1, 32]).unwrap()),
-                Some(&proj6_f32.narrow(1, 0, 32).unwrap().reshape([2, 1, 32]).unwrap()),
-                1e-5,
-            )
-            .unwrap()
-            .backward_with(&g_tr)
-            .unwrap()
+        let sl = |p: &Tensor, off| p.narrow(1, off, 32).unwrap().reshape([2, 1, 32]).unwrap();
+        assert_traced_ops(&ctx, &["norm_adaln_fwd"], || {
+            x_tr.detach()
+                .layer_norm_adaln(None, None, Some(&sl(&proj6_f16, 32)), Some(&sl(&proj6_f16, 0)), 1e-5)
+                .unwrap()
+        });
+        let (_, ops) = trace_with(&ctx, || {
+            x_tr.layer_norm_adaln(None, None, Some(&sl(&proj6_f32, 32)), Some(&sl(&proj6_f32, 0)), 1e-5)
+                .unwrap()
+                .backward_with(&g_tr)
+                .unwrap()
         });
         assert!(
-            adaln_bwd_ops[..3] == ["norm_adaln_fwd", "norm_adaln_bwd_dx", "norm_adaln_bwd_ac"]
-                && adaln_bwd_ops.iter().all(|op| !op.starts_with("cast"))
+            ops[..3] == ["norm_adaln_fwd", "norm_adaln_bwd_dx", "norm_adaln_bwd_ac"]
+                && ops.iter().all(|op| !op.starts_with("cast"))
         );
-        assert_eq!(
-            trace_with(&ctx, || sw_proj.swiglu_split().unwrap().backward_with(&g_tr).unwrap()).1,
-            vec!["swiglu_split_fwd", "swiglu_split_bwd"]
-        );
-        assert_eq!(
-            trace_with(&ctx, || sw_proj
+        assert_traced_ops(&ctx, &["swiglu_split_fwd", "swiglu_split_bwd"], || {
+            sw_proj.swiglu_split().unwrap().backward_with(&g_tr).unwrap()
+        });
+        assert_traced_ops(&ctx, &["swiglu_fwd"], || {
+            sw_proj
                 .detach()
                 .narrow(2, 0, 32)
                 .unwrap()
                 .swiglu(&sw_proj.detach().narrow(2, 32, 32).unwrap())
-                .unwrap())
-            .1,
-            vec!["swiglu_fwd"]
-        );
+                .unwrap()
+        });
     }
 
     // 4. ForwardPlans::run_many replay with strided AdaLNZero slices + SwiGLU-split.
     let (x_p, proj6_p, gate_up_p) = (
-        randn(&[2, 16, 32], 5601).to_device(dev).unwrap(),
-        randn(&[2, 192], 5602).to_device(dev).unwrap(),
-        randn(&[2, 16, 64], 5603).to_device(dev).unwrap(),
+        to_dev(&randn(&[2, 16, 32], 5601), dev, DType::F32),
+        to_dev(&randn(&[2, 192], 5602), dev, DType::F32),
+        to_dev(&randn(&[2, 16, 64], 5603), dev, DType::F32),
     );
     check_plans_replay_many(
         1,
@@ -374,5 +338,5 @@ fn adaln_and_swiglu_selective_grads_f16_traces_and_plans() {
         },
         "adaln+swiglu ForwardPlans",
     );
-    assert!(ctx.kernels_without_registry().is_empty(), "{:?}", ctx.kernels_without_registry());
+    assert_registered(&ctx);
 }

@@ -7,13 +7,14 @@ use crate::tests::{on_dev, read_pod, upload_pod};
 
 #[test]
 fn index_ops() {
-    let dev = dev!();
-    let x = randn(&[4, 5, 3], 80);
-    let idx = Tensor::from_slice(&[4i64, 0, 2, 2, 1], [5]).unwrap();
-    let idx32 = Tensor::from_slice(&[3u32, 3, 0], [3]).unwrap();
+    let (dev, x) = (dev!(), randn(&[4, 5, 3], 80));
+    let (idx, idx32) = (
+        Tensor::from_slice(&[4i64, 0, 2, 2, 1], [5]).unwrap(),
+        Tensor::from_slice(&[3u32, 3, 0], [3]).unwrap(),
+    );
     check(dev, &[x.clone(), idx.clone()], 0.0, 1e-6, "index_select dim 1", |v| v[0].index_select(1, &v[1]));
     check(dev, &[x.clone(), idx32], 0.0, 1e-6, "index_select u32 dim 0", |v| v[0].index_select(0, &v[1]));
-    check(dev, &[x.clone(), idx, randn(&[4, 5, 3], 81)], 1e-6, 1e-5, "index_add duplicates", |v| {
+    check(dev, &[x.clone(), idx, randn(&[4, 5, 3], 81)], 1e-6, 1e-5, "index_add dup", |v| {
         v[0].index_add(1, &v[1], &v[2])
     });
     let gi = Tensor::from_slice(&[0i64, 2, 1, 1, 0, 2, 2, 2, 1, 0, 0, 1], [4, 1, 3]).unwrap();
@@ -27,11 +28,10 @@ fn index_ops() {
         .unwrap()
         .contiguous()
         .unwrap();
-    check(dev, &[x, gi2, randn(&[4, 2, 3], 83)], 1e-6, 1e-5, "scatter_add collisions", |v| {
+    check(dev, &[x, gi2, randn(&[4, 2, 3], 83)], 1e-6, 1e-5, "scatter_add coll", |v| {
         v[0].scatter_add(1, &v[1], &v[2])
     });
 
-    // Integer data through index_select and gather.
     let ints = Tensor::arange_i64(0, 20).reshape([4, 5]).unwrap();
     let ii = Tensor::from_slice(&[1i64, 1, 3], [3]).unwrap();
     assert_same(
@@ -39,8 +39,10 @@ fn index_ops() {
         &ints.index_select(1, &ii).unwrap(),
         "index_select i64",
     );
-    let bytes = ints.to_dtype(DType::U8).unwrap();
-    let g3 = Tensor::from_slice(&[4i64, 0, 3, 1, 2, 2, 0, 0], [4, 2]).unwrap();
+    let (bytes, g3) = (
+        ints.to_dtype(DType::U8).unwrap(),
+        Tensor::from_slice(&[4i64, 0, 3, 1, 2, 2, 0, 0], [4, 2]).unwrap(),
+    );
     assert_same(
         &on_dev(bytes.clone(), dev).gather(1, &on_dev(g3.clone(), dev)).unwrap(),
         &bytes.gather(1, &g3).unwrap(),
@@ -51,8 +53,8 @@ fn index_ops() {
     for (k, largest) in [(2usize, true), (3, false), (4, true)] {
         let ((cv, ci), (gv, gi)) =
             (t.topk(k, largest).unwrap(), on_dev(t.clone(), dev).topk(k, largest).unwrap());
-        assert_same(&gv, &cv, &format!("topk values k={k} {largest}"));
-        assert_same(&gi, &ci, &format!("topk indices k={k} {largest}"));
+        assert_same(&gv, &cv, "topk vals");
+        assert_same(&gi, &ci, "topk idx");
     }
     check_one(dev, &randn(&[6, 300], 84), 0.0, 0.0, "topk grad", |t| Ok(t.topk(10, true)?.0));
 }
@@ -65,10 +67,10 @@ fn gather_index_add_vec4_and_direct_backwards_match_cpu() {
 
     let dev = dev!();
     for &(outer, d, inner, label) in &[
-        (3usize, 7usize, 4usize, "inner=4 vec4"),
-        (2, 9, 16, "inner=16 vec4"),
-        (2, 5, 3, "inner=3 scalar"),
-        (4, 6, 1, "inner=1 scalar"),
+        (3usize, 7usize, 4usize, "inner=4"),
+        (2, 9, 16, "inner=16"),
+        (2, 5, 3, "inner=3"),
+        (4, 6, 1, "inner=1"),
     ] {
         let x = randn(&[outer, d, inner], 900 + inner as u64);
         let idx_i64 = Tensor::from_slice(&[0i64, (d - 1) as i64, 2, 2, 0], [5]).unwrap();
@@ -94,30 +96,23 @@ fn gather_index_add_vec4_and_direct_backwards_match_cpu() {
         check(dev, &[x, gu32], 0.0, 1e-5, &format!("gather u32 {label}"), |v| v[0].gather(1, &v[1]));
     }
 
-    // Dispatch trace check on a fresh context.
     let f = FreshCtx::new(dev);
-    let (xs, lx, x_buf) = f.full(&[2, 8, 16], DType::F32, 1.0);
-    let (_, lg, g_buf) = f.full(&[2, 4, 16], DType::F32, 0.5);
-    let (_, l1, i_1d) = f.full(&[4], DType::U32, 2.0);
-    let (_, _, i_3d) = f.full(&[2, 4, 16], DType::U32, 3.0);
-    assert_eq!(
-        f.ops(|| f.backend.gather(View::new(&x_buf, &lx), 1, View::new(&i_3d, &lg)).unwrap()).1,
-        ["gather_vec4"]
+    let ((xs, lx, x_buf), (_, lg, g_buf), (_, l1, i_1d), (_, _, i_3d)) = (
+        f.full(&[2, 8, 16], DType::F32, 1.0),
+        f.full(&[2, 4, 16], DType::F32, 0.5),
+        f.full(&[4], DType::U32, 2.0),
+        f.full(&[2, 4, 16], DType::U32, 3.0),
     );
-    assert_eq!(
-        f.ops(|| f
-            .backend
-            .index_select_backward(View::new(&g_buf, &lg), 1, View::new(&i_1d, &l1), &xs)
-            .unwrap())
-            .1,
-        ["clear", "index_add_vec4"]
-    );
-    assert_eq!(
-        f.ops(|| f.backend.gather_backward(View::new(&g_buf, &lg), 1, View::new(&i_3d, &lg), &xs).unwrap()).1,
-        ["clear", "scatter_add_vec4"]
-    );
+    f.assert_ops(&["gather_vec4"], || {
+        f.backend.gather(View::new(&x_buf, &lx), 1, View::new(&i_3d, &lg)).unwrap()
+    });
+    f.assert_ops(&["clear", "index_add_vec4"], || {
+        f.backend.index_select_backward(View::new(&g_buf, &lg), 1, View::new(&i_1d, &l1), &xs).unwrap()
+    });
+    f.assert_ops(&["clear", "scatter_add_vec4"], || {
+        f.backend.gather_backward(View::new(&g_buf, &lg), 1, View::new(&i_3d, &lg), &xs).unwrap()
+    });
 
-    // Direct kernel tests for out-of-range / negative I64 and U32 indices on vec4 paths (`inner = 4`).
     let x_raw = upload_pod(&f.ctx, &(1..=32).map(|v| v as f32).collect::<Vec<_>>());
     let bad_i64 = upload_pod(&f.ctx, &[0i64, -1, i64::MIN, 1i64 << 33, 4, 3, 2, -5]);
     let bad_u32 = upload_pod(&f.ctx, &[1u32, 4, u32::MAX, 2]);
@@ -152,8 +147,10 @@ fn gather_index_add_vec4_and_direct_backwards_match_cpu() {
         [1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     );
 
-    let sa_src = upload_pod(&f.ctx, &[1.0f32, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0]);
-    let sa_idx = upload_pod(&f.ctx, &[0i64, -1, 2, 1i64 << 33, 0, 3, 2, 4]);
+    let (sa_src, sa_idx) = (
+        upload_pod(&f.ctx, &[1.0f32, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0]),
+        upload_pod(&f.ctx, &[0i64, -1, 2, 1i64 << 33, 0, 3, 2, 4]),
+    );
     for (idx, di, want) in [
         (
             Indices { buf: sa_idx.raw(), i64: true, len: 8 },
@@ -171,7 +168,6 @@ fn gather_index_add_vec4_and_direct_backwards_match_cpu() {
         assert_eq!(read_pod::<f32>(&f.ctx, out.raw(), 16), want);
     }
 
-    // Backend validation on direct backward hooks.
     let (u32_s, f32_s) = (
         f.backend.full(dev, DType::U32, 128, 1.0).unwrap(),
         f.backend.full(dev, DType::F32, 128, 1.0).unwrap(),
@@ -181,22 +177,26 @@ fn gather_index_add_vec4_and_direct_backwards_match_cpu() {
         Layout::contiguous(Shape::new(&[0, 4, 16])),
         Shape::new(&[0, 8, 16]),
     );
-    for err in [
-        f.backend.index_select_backward(View::new(&u32_s, &lg), 1, View::new(&u32_s, &l1), &xs).is_err(),
-        f.backend
-            .index_select_backward(View::new(&f32_s, &l_bad_grad), 1, View::new(&u32_s, &l1), &xs)
-            .is_err(),
-        f.backend
-            .index_select_backward(View::new(&f32_s, &l_empty), 1, View::new(&f32_s, &l1), &empty_xs)
-            .is_err(),
-        f.backend.gather_backward(View::new(&f32_s, &lg), 1, View::new(&u32_s, &l1), &xs).is_err(),
-        f.backend.gather_backward(View::new(&u32_s, &lg), 1, View::new(&u32_s, &lg), &xs).is_err(),
-        f.backend.gather_backward(View::new(&f32_s, &l_bad_grad), 1, View::new(&u32_s, &lg), &xs).is_err(),
-        f.backend
-            .gather_backward(View::new(&f32_s, &l_empty), 1, View::new(&f32_s, &l_empty), &empty_xs)
-            .is_err(),
-    ] {
-        assert!(err);
-    }
+    assert!(
+        [
+            f.backend.index_select_backward(View::new(&u32_s, &lg), 1, View::new(&u32_s, &l1), &xs).is_err(),
+            f.backend
+                .index_select_backward(View::new(&f32_s, &l_bad_grad), 1, View::new(&u32_s, &l1), &xs)
+                .is_err(),
+            f.backend
+                .index_select_backward(View::new(&f32_s, &l_empty), 1, View::new(&f32_s, &l1), &empty_xs)
+                .is_err(),
+            f.backend.gather_backward(View::new(&f32_s, &lg), 1, View::new(&u32_s, &l1), &xs).is_err(),
+            f.backend.gather_backward(View::new(&u32_s, &lg), 1, View::new(&u32_s, &lg), &xs).is_err(),
+            f.backend
+                .gather_backward(View::new(&f32_s, &l_bad_grad), 1, View::new(&u32_s, &lg), &xs)
+                .is_err(),
+            f.backend
+                .gather_backward(View::new(&f32_s, &l_empty), 1, View::new(&f32_s, &l_empty), &empty_xs)
+                .is_err(),
+        ]
+        .into_iter()
+        .all(|e| e)
+    );
     f.assert_registered();
 }

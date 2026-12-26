@@ -285,8 +285,10 @@ fn coop_conv_pointwise_split_k_weight_grad() {
     ctx.set_tensor_cores(true);
     let ((gg, _, gx), dw) = (zero_bwd(&ctx, &d), empty(&ctx, 64 * 48, DType::F32));
     let run = || conv::conv2d_backward_weight_as(&ctx, &d, gx.raw(), gg.raw(), dw.raw(), DType::F32).unwrap();
-    assert!(trace_names(&ctx, run) == ["coop_gemm", "conv2d_wgrad_reduce"]);
-    assert!(ctx.kernels_without_registry().is_empty());
+    assert!(
+        trace_names(&ctx, run) == ["coop_gemm", "conv2d_wgrad_reduce"]
+            && ctx.kernels_without_registry().is_empty()
+    );
 }
 
 #[test]
