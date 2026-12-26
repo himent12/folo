@@ -17,7 +17,7 @@ import StatusBadge from '$lib/ui/StatusBadge';
 import { toast } from '$lib/ui/toast';
 import Callout from '../run/Callout';
 import { ContinuePolicy, DownloadPolicy } from './Controls';
-import { BASE_KIND_LABEL, isRlTerminal, mapRlEventStatus, mergeRlIterations, PHASE_LABEL, PHASE_ORDER, rlRunBadgeState } from './state';
+import { BASE_KIND_LABEL, isRlTerminal, mapRlEventStatus, mergeRlIterations, PHASE_LABEL, PHASE_ORDER, rlPhaseTier, rlRunBadgeState, rlStatusRank } from './state';
 
 function sparkCard(title: string, values: ReadSignal<number[]>, value: () => string, color: string) {
   return (
@@ -52,9 +52,12 @@ export default function LiveRunMonitor(props: {
 
   let closeStream: (() => void) | null = null;
   let loadSeq = 0;
+  let activeSession: { id: string; lastInitial: RlRun | null; applyExternal: (r: RlRun) => void } | null = null;
+
+  const runId = computed(() => props.run.id);
 
   effect(() => {
-    const id = props.run.id;
+    const id = runId.get();
     const initial = untrack(() => props.run);
     const seq = ++loadSeq;
     closeStream?.();
@@ -73,8 +76,10 @@ export default function LiveRunMonitor(props: {
     stopping.set(false);
 
     const ac = new AbortController();
+    const seenPhases = new Set<RlRunPhase>([initial.phase]);
     let terminalClosed = false;
-    let terminalNotified = false;
+    let terminalNotified = isRlTerminal(initial.status);
+    const currentIteration = () => Math.max(runIteration.peek(), iterations.peek().at(-1)?.iteration ?? 0);
     const stopStream = () => {
       terminalClosed = true;
       closeStream?.();
@@ -85,28 +90,94 @@ export default function LiveRunMonitor(props: {
       terminalNotified = true;
       props.onRefresh();
     };
-    const applyResults = (result: RlRun | RlRunDone) => {
-      if (result.mean_return != null) meanReturn.set(result.mean_return);
-      if (result.best_return != null) bestReturn.set(result.best_return);
-      if (result.policy_id) policyId.set(result.policy_id);
+    const applyMetricsSnapshot = (m: RlRunMetrics, allowReturnFill = false) => {
+      const prevIter = currentIteration();
+      const metricsIter = m.iterations.at(-1)?.iteration ?? 0;
+      iterations.set((prev) => mergeRlIterations(prev, m.iterations));
+      if (m.env_scores.length && (scores.peek().length === 0 || metricsIter >= prevIter)) {
+        scores.set(m.env_scores);
+      }
+      if (allowReturnFill) {
+        const last = m.iterations.at(-1);
+        if (last && meanReturn.peek() === null) meanReturn.set(last.mean_return);
+        if (m.iterations.length) {
+          const maxRet = Math.max(...m.iterations.map((x) => x.mean_return));
+          bestReturn.set((prev) => (prev === null ? maxRet : Math.max(prev, maxRet)));
+        }
+      }
     };
     const applyRunSnapshot = (r: RlRun) => {
-      const lockedTerminal = isRlTerminal(status.peek()) && !isRlTerminal(r.status);
-      if (!lockedTerminal) {
-        status.set(r.status);
-        phase.set(r.phase);
-        phaseDetail.set(r.phase_detail ?? null);
-      }
+      const curStatus = status.peek();
+      const curPhase = phase.peek();
+      const curIter = currentIteration();
+      const curTerminal = isRlTerminal(curStatus);
+      const incTerminal = isRlTerminal(r.status);
+      const nextPhase: RlRunPhase = isRlTerminal(r.status) ? r.status : r.phase;
+      const curRank = rlStatusRank(curStatus);
+      const incRank = rlStatusRank(r.status);
+
+      const lockedTerminal = curTerminal && (!incTerminal || r.status !== curStatus);
+      const statusRegressed = incRank < curRank;
+      const statusAdvanced = !lockedTerminal && incRank > curRank;
+
+      const curTier = rlPhaseTier(curPhase);
+      const incTier = rlPhaseTier(nextPhase);
+      const phaseRegressed =
+        !statusAdvanced &&
+        !incTerminal &&
+        (incTier < curTier || (incTier === curTier && nextPhase !== curPhase && seenPhases.has(nextPhase)));
+      const phaseAdvanced =
+        !lockedTerminal &&
+        !statusRegressed &&
+        (incTier > curTier || (incTier === curTier && nextPhase !== curPhase && !seenPhases.has(nextPhase)));
+
+      const iterRegressed = r.iteration < curIter;
+      const iterAdvanced = r.iteration > curIter;
+      const transferRegressed = transfer.peek() !== null && !r.transfer;
+
       runIteration.set((prev) => Math.max(prev, r.iteration));
       if (r.transfer) transfer.set(r.transfer);
-      if (r.env_scores.length) scores.set(r.env_scores);
-      applyResults(r);
-      if (r.error != null) errorMsg.set(r.error);
-      else if (!lockedTerminal && r.error === null) errorMsg.set(null);
-    };
-    const mergeMetrics = (metrics: RlRunMetrics) => {
-      iterations.set((prev) => mergeRlIterations(prev, metrics.iterations));
-      if (metrics.env_scores.length) scores.set(metrics.env_scores);
+      if (r.policy_id) policyId.set(r.policy_id);
+      if (r.best_return !== undefined && r.best_return !== null) {
+        bestReturn.set((prev) => (prev === null ? r.best_return! : Math.max(prev, r.best_return!)));
+      }
+
+      if (lockedTerminal || statusRegressed) {
+        if (r.mean_return !== undefined && r.mean_return !== null && meanReturn.peek() === null) {
+          meanReturn.set(r.mean_return);
+        }
+        if (r.env_scores.length && scores.peek().length === 0) scores.set(r.env_scores);
+        if (r.error !== undefined && r.error !== null && errorMsg.peek() === null) errorMsg.set(r.error);
+        return;
+      }
+
+      const staleProgress = !statusAdvanced && (phaseRegressed || iterRegressed);
+
+      if (statusAdvanced || !staleProgress) {
+        status.set(r.status);
+        if (statusAdvanced || phaseAdvanced) {
+          phase.set(nextPhase);
+          seenPhases.add(nextPhase);
+          phaseDetail.set(incTerminal && r.phase !== r.status ? null : (r.phase_detail ?? null));
+        } else if (incTerminal) {
+          phase.set(nextPhase);
+          seenPhases.add(nextPhase);
+          if (r.phase === r.status && r.phase_detail !== undefined) phaseDetail.set(r.phase_detail ?? null);
+        } else if (!transferRegressed) {
+          if (iterAdvanced) phaseDetail.set(r.phase_detail ?? null);
+          else if (r.phase_detail) phaseDetail.set(r.phase_detail);
+        }
+      }
+
+      const behindLive = staleProgress || iterRegressed;
+      if (r.env_scores.length && (!behindLive || scores.peek().length === 0)) {
+        scores.set(r.env_scores);
+      }
+      if (r.mean_return !== undefined && r.mean_return !== null && (!behindLive || meanReturn.peek() === null)) {
+        meanReturn.set(r.mean_return);
+      }
+      if (r.error !== undefined && r.error !== null) errorMsg.set(r.error);
+      else if (r.error === null && r.status !== 'failed' && !staleProgress) errorMsg.set(null);
     };
     const reconcile = (notifyOnTerminal: boolean) => {
       void Promise.all([
@@ -114,15 +185,7 @@ export default function LiveRunMonitor(props: {
         hub.api.rlRunMetrics(id, ac.signal).catch(() => null),
       ]).then(([runSnap, metricsSnap]) => {
         if (seq !== loadSeq || ac.signal.aborted) return;
-        if (metricsSnap) {
-          mergeMetrics(metricsSnap);
-          const last = metricsSnap.iterations.at(-1);
-          if (last && meanReturn.peek() === null) meanReturn.set(last.mean_return);
-          if (metricsSnap.iterations.length) {
-            const maxRet = Math.max(...metricsSnap.iterations.map((x) => x.mean_return));
-            bestReturn.set((prev) => (prev === null ? maxRet : Math.max(prev, maxRet)));
-          }
-        }
+        if (metricsSnap) applyMetricsSnapshot(metricsSnap, true);
         if (runSnap) {
           applyRunSnapshot(runSnap);
           if (isRlTerminal(runSnap.status)) {
@@ -132,10 +195,29 @@ export default function LiveRunMonitor(props: {
         }
       });
     };
+    const applyExternal = (incoming: RlRun) => {
+      if (seq !== loadSeq || ac.signal.aborted) return;
+      const wasTerminal = isRlTerminal(status.peek());
+      applyRunSnapshot(incoming);
+      if (isRlTerminal(incoming.status)) {
+        stopStream();
+        terminalNotified = true;
+        stopping.set(false);
+        const latestIter = iterations.peek().at(-1)?.iteration ?? 0;
+        if (!wasTerminal && incoming.iteration > latestIter) {
+          void hub.api.rlRunMetrics(id, ac.signal).then((m) => {
+            if (seq !== loadSeq || ac.signal.aborted) return;
+            applyMetricsSnapshot(m, true);
+          }).catch(() => {});
+        }
+      }
+    };
+    const session = { id, lastInitial: initial as RlRun | null, applyExternal };
+    activeSession = session;
 
     void hub.api.rlRunMetrics(id, ac.signal).then((m) => {
       if (seq !== loadSeq || ac.signal.aborted) return;
-      mergeMetrics(m);
+      applyMetricsSnapshot(m);
     }).catch(() => {});
 
     if (!isRlTerminal(initial.status)) {
@@ -151,13 +233,15 @@ export default function LiveRunMonitor(props: {
       };
       const unsub = hub.api.rlRunEvents(id, {
         status: (ev) => {
-          if (seq !== loadSeq) return;
+          if (seq !== loadSeq || terminalClosed) return;
           const next = mapRlEventStatus(ev.status);
-          if (isRlTerminal(status.peek()) && !isRlTerminal(next)) return;
+          if (rlStatusRank(next) < rlStatusRank(status.peek())) return;
+          if (isRlTerminal(status.peek()) && next !== status.peek()) return;
           status.set(next);
           if (ev.error != null) errorMsg.set(ev.error);
           if (isRlTerminal(next)) {
             phase.set(next);
+            seenPhases.add(next);
             phaseDetail.set(null);
             stopStream();
             reconcile(false);
@@ -165,29 +249,38 @@ export default function LiveRunMonitor(props: {
           }
         },
         phase: (ev) => {
-          if (seq !== loadSeq) return;
+          if (seq !== loadSeq || terminalClosed) return;
           if (status.peek() === 'queued' && ev.phase !== 'queued' && !isRlTerminal(ev.phase)) {
             status.set('running');
           }
           phase.set(ev.phase);
+          seenPhases.add(ev.phase);
           if (ev.detail !== undefined) phaseDetail.set(ev.detail ?? null);
           if (ev.transfer) transfer.set(ev.transfer);
         },
         iteration: (it) => {
-          if (seq !== loadSeq) return;
+          if (seq !== loadSeq || terminalClosed) return;
+          const prevIter = currentIteration();
           iterations.set((prev) => mergeRlIterations(prev, [it]));
-          meanReturn.set(it.mean_return);
+          runIteration.set((prev) => Math.max(prev, it.iteration));
+          if (it.iteration >= prevIter) meanReturn.set(it.mean_return);
           bestReturn.set((prev) => (prev === null ? it.mean_return : Math.max(prev, it.mean_return)));
         },
         env_eval: (ev) => {
-          if (seq !== loadSeq) return;
+          if (seq !== loadSeq || terminalClosed) return;
           scores.set(ev.scores);
         },
-        done: (ev) => finish('done', () => applyResults(ev)),
+        done: (ev: RlRunDone) => finish('done', () => {
+          if (ev.mean_return !== null) meanReturn.set(ev.mean_return);
+          if (ev.best_return !== null) {
+            bestReturn.set((prev) => (prev === null ? ev.best_return! : Math.max(prev, ev.best_return!)));
+          }
+          if (ev.policy_id) policyId.set(ev.policy_id);
+        }),
         failed: (ev) => finish('failed', () => errorMsg.set(ev.error)),
         stopped: () => finish('stopped'),
         reconnect: () => {
-          if (seq !== loadSeq) return;
+          if (seq !== loadSeq || terminalClosed) return;
           reconcile(true);
         },
       });
@@ -197,9 +290,21 @@ export default function LiveRunMonitor(props: {
 
     return () => {
       ac.abort();
-      closeStream?.();
-      closeStream = null;
+      stopStream();
+      if (activeSession === session) activeSession = null;
     };
+  });
+
+  effect(() => {
+    const incoming = props.run;
+    untrack(() => {
+      if (!activeSession || activeSession.id !== incoming.id) return;
+      if (activeSession.lastInitial === incoming) {
+        activeSession.lastInitial = null;
+        return;
+      }
+      activeSession.applyExternal(incoming);
+    });
   });
 
   onCleanup(() => { closeStream?.(); closeStream = null; });
@@ -222,11 +327,14 @@ export default function LiveRunMonitor(props: {
 
   async function stopRun() {
     if (stopping.peek()) return;
+    const id = props.run.id;
+    const name = props.run.name;
     stopping.set(true);
     try {
-      await hub.api.stopRlRun(props.run.id);
+      const updated = await hub.api.stopRlRun(id);
+      if (updated && activeSession?.id === updated.id) activeSession.applyExternal(updated);
       props.onRefresh();
-      toast.info(`Stopping ${props.run.name}…`);
+      toast.info(`Stopping ${name}…`);
     } catch (err) {
       toast.error(err, 'Could not stop RL run');
     } finally {
