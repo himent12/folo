@@ -39,11 +39,16 @@
 //!   trainer streaming `folo_api::WorldEvent`.
 //! - [`WorldEvaluator`]: horizon, counterfactual ACS, entity-tracking, and reward/done evaluation.
 
+#[cold]
+fn invalid_message(message: std::fmt::Arguments<'_>) -> WorldError {
+    WorldError::Invalid(std::fmt::format(message))
+}
+
 // Preserve the failure predicate and evaluate diagnostic arguments only on the error path.
 macro_rules! invalid_if {
     ($condition:expr, $($message:tt)+) => {
         if $condition {
-            return Err($crate::WorldError::Invalid(format!($($message)+)));
+            return Err($crate::invalid_message(format_args!($($message)+)));
         }
     };
 }
