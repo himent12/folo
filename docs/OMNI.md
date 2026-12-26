@@ -2092,6 +2092,9 @@ pipeline in `folo-server` (`/api/rl`, [API.md](API.md#reinforcement-learning--ag
   model's dataset) to design progressively challenging batches (`easy`, `medium`, `hard`, `adversarial`) matched to the
   target base model's semantic classes, resolution, and action space. Every candidate is normalized, validated,
   smoke-tested, and saved with deterministic PNG previews (`GET /api/rl/envs/{id}/preview`).
+  In RL Studio, generated environments join your training selection automatically. If you switch base models,
+  change the selection, or leave the Studio tab while generation is running, you can pick the new environments
+  from the gallery when they are ready.
 - **Universal base-model RL (`POST /api/rl/runs`):** trains `OmniActorCritic` policies across any selection of built-in,
   custom, or agent-generated environments sharing an action space, seeded from **any** FOLO base train
   (`GET /api/rl/base-models`):

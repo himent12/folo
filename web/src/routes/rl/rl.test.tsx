@@ -3,10 +3,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { RlEventHandlers } from '$lib/api/client';
 import { MockApi } from '$lib/api/mock';
-import { RL_FEATURE, type RlRun, type RlRunIteration, type RlRunMetrics } from '$lib/api/types';
+import { RL_FEATURE, type GenerateRlEnvsResponse, type RlBaseModel, type RlRun, type RlRunIteration, type RlRunMetrics } from '$lib/api/types';
+import { toast } from '$lib/ui/toast';
 import Model from '../Model';
 import Rl from '../Rl';
-import { btn, click, fireKey, openRoute, q, qa, teardownRoute, textOf, typeIn, until } from '../routeTestHarness.testing';
+import { btn, click, deferred, fireKey, flushMicro, openRoute, q, qa, teardownRoute, textOf, typeIn, until } from '../routeTestHarness.testing';
 import World from '../World';
 import LiveRunMonitor from './LiveRunMonitor';
 
@@ -140,6 +141,90 @@ describe('FOLO Studio RL (#/rl)', () => {
     expect(src0).toContain('data:image/svg+xml');
     click(btn(firstCard, 'Re-seed'));
     await until(() => q<HTMLImageElement>('img', firstCard)!.src !== src0, 'preview re-seeded');
+  });
+
+  it.each(['change base', 'edit selection', 'leave and return'] as const)(
+    'keeps late environments in the gallery without changing the training selection (%s)',
+    async (action) => {
+      const api = new MockApi('normal', 0);
+      const held = deferred(), generate = api.generateRlEnvs.bind(api);
+      const submitted = vi.spyOn(api, 'generateRlEnvs').mockImplementation(async (req) => {
+        await held.promise;
+        return generate(req);
+      });
+      const launch = vi.spyOn(api, 'createRlRun');
+      const target = await openRl(api, 'base models ready');
+      const cards = () => qa('[data-rl-env-id]', target);
+      const pick = await until(() => q<HTMLButtonElement>('[data-rl-env-id="rlenv_seed_occl"] [role="checkbox"]', target), 'environment ready');
+      const initialCount = cards().length;
+      if (action !== 'edit selection') click(pick);
+      typeIn(q<HTMLInputElement>('#rl-env-count', target)!, '2');
+      click(btn(target, 'Generate 2 environments'));
+      expect(submitted).toHaveBeenCalledOnce();
+
+      if (action === 'change base') click(q<HTMLButtonElement>('[data-base-model="detect:m_fast_n"]', target)!);
+      else if (action === 'edit selection') click(pick);
+      else {
+        click(btn(target, /^Policies/));
+        await until(() => q('[data-rl-tab="policies"]', target), 'policies');
+        click(btn(target, 'Studio'));
+        await until(() => q('[data-rl-tab="studio"]', target), 'back in Studio');
+      }
+      held.resolve();
+      await until(() => cards().length === initialCount + 2, 'saved environments appear');
+      expect(qa('[data-rl-env-id].selected', target).map((el) => el.getAttribute('data-rl-env-id'))).toEqual(['rlenv_seed_occl']);
+      expect(toast.items.some((t) => String(t.detail).includes('Selected automatically'))).toBe(false);
+      if (action !== 'edit selection') expect(q('[data-rl-suite-summary]', target)).toBeNull();
+      click(btn(target, 'Start RL training'));
+      expect(launch.mock.calls[0]![0].env_ids).toEqual(['rlenv_seed_occl']);
+    },
+  );
+
+  it('keeps the launch selection when checkpoint registration and generation finish in the same turn', async () => {
+    const api = new MockApi('normal', 0);
+    const register = api.registerRlBaseModel.bind(api), generate = api.generateRlEnvs.bind(api);
+    const checkpoint = deferred<RlBaseModel>(), batch = deferred<GenerateRlEnvsResponse>();
+    const registration = vi.spyOn(api, 'registerRlBaseModel').mockReturnValueOnce(checkpoint.promise);
+    const generation = vi.spyOn(api, 'generateRlEnvs').mockReturnValueOnce(batch.promise);
+    const launch = vi.spyOn(api, 'createRlRun');
+    const target = await openRl(api, 'base models ready');
+    click(await until(() => q<HTMLButtonElement>('[data-rl-env-id="builtin_arena_chase"] [role="checkbox"]', target), 'arena ready'));
+    click(btn(target, 'Generate 4 environments'));
+    click(btn(target, 'Register .folo checkpoint'));
+    typeIn(q<HTMLInputElement>('#rl-reg-path', target)!, 'replacement.folo');
+    click(btn(target, 'Register checkpoint'));
+
+    const suite = await generate(generation.mock.calls[0]![0]);
+    const model = await register(registration.mock.calls[0]![0]);
+    // Queue both continuations before registration can schedule the form's cleanup.
+    checkpoint.resolve(model);
+    batch.resolve(suite);
+    await until(() => q(`[data-base-model="${model.id}"][aria-checked="true"]`, target), 'registered checkpoint selected');
+    await until(() => q(`[data-rl-env-id="${suite.envs[0]!.id}"]`, target), 'old batch in gallery');
+    click(btn(target, 'Start RL training'));
+    expect(launch.mock.calls[0]![0]).toMatchObject({ base_model_id: model.id, env_ids: ['builtin_arena_chase'] });
+    expect(toast.items.some((t) => String(t.detail).includes('Selected automatically'))).toBe(false);
+  });
+
+  it('ignores a late failure while generating for a newly selected model', async () => {
+    const api = new MockApi('normal', 0);
+    const first = deferred(), second = deferred(), generate = api.generateRlEnvs.bind(api);
+    const spy = vi.spyOn(api, 'generateRlEnvs')
+      .mockImplementationOnce(async () => { await first.promise; throw new Error('Old suite failed'); })
+      .mockImplementationOnce(async (req) => { await second.promise; return generate(req); });
+    const target = await openRl(api, 'base models ready');
+    const submit = () => btn(target, 'Generate 4 environments');
+    click(submit());
+    click(q<HTMLButtonElement>('[data-base-model="detect:m_fast_n"]', target)!);
+    click(submit());
+    expect(spy).toHaveBeenCalledTimes(2);
+    first.resolve();
+    await flushMicro();
+    expect(textOf(target)).not.toContain('Old suite failed');
+    expect(submit().disabled).toBe(true);
+    second.resolve();
+    await until(() => qa('[data-rl-env-id].selected', target).length === 4, 'new batch selected');
+    expect(submit().disabled).toBe(false);
   });
 
   it('launches multi-env RL training, streams live SSE phase/iteration/eval/done progress, and creates a reusable RL policy', async () => {
