@@ -5,7 +5,7 @@
 
 use super::{
     Target,
-    blend::{ONE, Src, Tint, rgba, sat},
+    blend::{ONE, Src, Tint, fill_span, rgba, sat},
     items::IRect,
     quad::pick_corner_radius,
 };
@@ -317,6 +317,13 @@ impl ShadowShape {
     }
 }
 
+/// Exact division `((m * alpha + 32767) / 65535).min(ONE)` without a hardware divide.
+#[inline(always)]
+pub(crate) fn shadow_alpha(m: u16, alpha: u32) -> u32 {
+    let t = m as u64 * alpha as u64 + 32767;
+    (((t + 1 + (t >> 16)) >> 16) as u32).min(ONE)
+}
+
 /// Draws `mask` (placed at `origin`) inside `r` in `tint` at `alpha`.
 pub(crate) fn draw_shadow(
     t: &mut Target,
@@ -326,15 +333,132 @@ pub(crate) fn draw_shadow(
     alpha: u32,
     r: IRect,
 ) {
+    if alpha == 0 {
+        return;
+    }
     let (x0, n) = ((r.x0 - origin.0) as usize, (r.x1 - r.x0) as usize);
+    let mut cached: Option<(u16, Src)> = None;
+    let mut src_for = |m: u16| -> Src {
+        if let Some((cm, cs)) = cached
+            && cm == m
+        {
+            return cs;
+        }
+        let s = Src::from_tint_alpha(tint, shadow_alpha(m, alpha));
+        cached = Some((m, s));
+        s
+    };
     for y in r.y0..r.y1 {
         let src = &mask.row((y - origin.1) as usize)[x0..x0 + n];
-        for (p, &m) in t.row(y, r.x0, r.x1).iter_mut().zip(src) {
-            if m != 0 {
-                let a = (m as u32 * alpha + 32767) / 65535;
-                if a != 0 {
-                    *p = tint.over(*p, a.min(ONE));
+        let row = t.row(y, r.x0, r.x1);
+        let mut i = 0;
+        while i + 4 <= n {
+            let (m0, m1, m2, m3) = (src[i], src[i + 1], src[i + 2], src[i + 3]);
+            if (m0 | m1 | m2 | m3) == 0 {
+                i += 4;
+                continue;
+            }
+            if m0 == m1 && m0 == m2 && m0 == m3 {
+                let mut end = i + 4;
+                while end < n && src[end] == m0 {
+                    end += 1;
                 }
+                let s = src_for(m0);
+                fill_span(&mut row[i..end], &s);
+                i = end;
+                continue;
+            }
+            let a = [
+                shadow_alpha(m0, alpha),
+                shadow_alpha(m1, alpha),
+                shadow_alpha(m2, alpha),
+                shadow_alpha(m3, alpha),
+            ];
+            #[cfg(target_arch = "x86_64")]
+            {
+                let chunk: &mut [u32; 4] = (&mut row[i..i + 4]).try_into().expect("4 pixels");
+                super::blend::blend_tint4(chunk, tint, a);
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            for k in 0..4 {
+                if a[k] != 0 {
+                    row[i + k] = tint.over(row[i + k], a[k]);
+                }
+            }
+            i += 4;
+        }
+        while i < n {
+            let m = src[i];
+            if m != 0 {
+                let a = shadow_alpha(m, alpha);
+                if a != 0 {
+                    row[i] = tint.over(row[i], a);
+                }
+            }
+            i += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::raster::FrameMut;
+
+    #[test]
+    fn shadow_alpha_matches_exact_division() {
+        for alpha in [0u32, 1, 2, 127, 255, 256, 32767, 32768, 65535, ONE] {
+            for m in (0..=u16::MAX).step_by(257).chain([0, 1, 2, 32767, 32768, 65534, 65535]) {
+                let want = ((m as u64 * alpha as u64 + 32767) / 65535).min(ONE as u64) as u32;
+                assert_eq!(shadow_alpha(m, alpha), want, "m={m} alpha={alpha}");
+            }
+        }
+    }
+
+    #[test]
+    fn draw_shadow_fast_paths_match_scalar_bit_for_bit() {
+        // Exercises zero runs, constant plateaus, varying blur edges, and 1..3-pixel tails.
+        let row_data: Vec<u16> = vec![
+            0, 0, 0, 0, 0, 0, 0, 0, 12, 950, 8192, 24000, 40000, 40000, 40000, 40000, 40000, 40000, 40000,
+            32000, 16000, 4000, 500, 0, 65535, 65535, 65535, 65535, 1, 32768, 65535,
+        ];
+        let w = row_data.len();
+        let mask = ShadowMask { w, rows: row_data.clone(), row_of: vec![0, 0] };
+        let tint = Tint::new([0.08, 0.12, 0.18, 1.]);
+
+        for alpha in [0u32, 1, 4096, 32768, 65535, ONE] {
+            for end in 0..=w {
+                let init: Vec<u32> =
+                    (0..w * 2).map(|i| ((i as u32 * 0x0011_2345) ^ 0x003c_7e91) & 0x00ff_ffff).collect();
+                let (mut got, mut want) = (init.clone(), init);
+                let r = IRect::new(0, 0, end as i32, 2);
+                if !r.is_empty() {
+                    let fm = FrameMut::new(&mut got, w as u32);
+                    // SAFETY: sole target covering the frame.
+                    draw_shadow(
+                        &mut unsafe { fm.target(IRect::new(0, 0, w as i32, 2)) },
+                        &mask,
+                        (0, 0),
+                        &tint,
+                        alpha,
+                        r,
+                    );
+                    if alpha != 0 {
+                        for y in 0..2 {
+                            for (x, &m) in row_data[..end].iter().enumerate() {
+                                if m != 0 {
+                                    let a =
+                                        ((m as u64 * alpha as u64 + 32767) / 65535).min(ONE as u64) as u32;
+                                    if a != 0 {
+                                        let idx = y * w + x;
+                                        want[idx] = tint.over(want[idx], a);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                assert_eq!(got, want, "alpha={alpha} end={end}");
             }
         }
     }

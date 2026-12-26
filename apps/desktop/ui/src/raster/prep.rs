@@ -10,6 +10,7 @@ use super::{
     path::{PathMask, PathPaint, draw as draw_path, draw_underline},
     quad::{QuadPrep, QuadShader, is_plain_quad},
     sprite::{AlphaLut, Axis, draw_color, draw_glyph, draw_svg},
+    tiles::Pool,
 };
 use crate::{
     Background, BackgroundTag, GlyphBlend, Hsla, Image, Path, PathData, Primitive, RenderImage, Shadow,
@@ -121,8 +122,9 @@ impl GlyphTables {
                     blend.grayscale_enhanced_contrast.to_bits(),
                     blend.apply as u32,
                 ];
-                let lut =
-                    caches.luts.get_or_insert_with(&key, || (Arc::new(AlphaLut::glyph(c, blend)), 1088));
+                let lut = caches.luts.get_or_insert_with(&key, || {
+                    (Arc::new(AlphaLut::glyph(c, blend)), std::mem::size_of::<AlphaLut>() + 64)
+                });
                 self.tables.push((lut, Tint::new(c)));
                 self.colors.push(color);
                 self.tables.len() as u32 - 1
@@ -167,12 +169,23 @@ pub(crate) enum Made {
 }
 
 impl Job {
+    pub fn image_pixels(&self) -> u64 {
+        match self {
+            Self::Image(key, ..) => key.w.max(0) as u64 * key.h.max(0) as u64,
+            _ => 0,
+        }
+    }
+
     pub fn run(&self) -> Made {
+        self.run_with_pool(None)
+    }
+
+    pub fn run_with_pool(&self, pool: Option<&Pool>) -> Made {
         match self {
             Self::Shadow(_, shape, _) => Made::Shadow(Arc::new(shape.render())),
-            Self::Image(key, image, frame, grayscale, dst, _) => {
-                Made::Image(Arc::new(ImageCopy::new(image, *frame, *grayscale, key.w, key.h, *dst)))
-            }
+            Self::Image(key, image, frame, grayscale, dst, _) => Made::Image(Arc::new(
+                ImageCopy::new_with_pool(image, *frame, *grayscale, key.w, key.h, *dst, pool),
+            )),
             Self::Path(key, path, clip) => Made::Path(Arc::new(PathMask::new(path, key.1, *clip))),
         }
     }
@@ -223,7 +236,8 @@ fn image_key(m: &Image, frame: IRect) -> ((i32, i32), ImageKey, [f32; 4]) {
     let b = &m.bounds;
     let full = bounds_rect(b);
     let area = full.width().max(0) as u64 * full.height().max(0) as u64;
-    let c = if area <= MAX_FULL_COPY { full } else { full.intersect(&frame) };
+    let c =
+        if area <= MAX_FULL_COPY { full } else { full.intersect(&bounds_rect(&m.clip)).intersect(&frame) };
     let dst = [b.origin.x.0 - c.x0 as f32, b.origin.y.0 - c.y0 as f32, b.size.width.0, b.size.height.0];
     let key = ImageKey {
         id: m.image.id.0,
@@ -243,7 +257,8 @@ fn path_prep(p: &Path, mask: Arc<PathMask>, caches: &mut Caches) -> Prep {
         PathPaint::Gradient(caches.gradient(&p.paint, &paint))
     } else {
         let c = rgba(p.paint.solid);
-        PathPaint::Solid(Box::new(super::path::sample_lut(c[3])), Tint::new(c))
+        let tint = Tint::new(c);
+        PathPaint::Solid(Box::new(super::path::sample_lut(c[3], &tint)), tint)
     };
     Prep::Path { mask, paint: Box::new(paint) }
 }

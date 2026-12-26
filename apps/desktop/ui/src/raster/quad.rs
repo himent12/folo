@@ -9,11 +9,9 @@ use super::{
     items::{IRect, raster_span},
 };
 use crate::{BackgroundTag, BorderStyle, Quad};
-use std::sync::OnceLock;
 
 const M_PI_F: f32 = std::f32::consts::PI;
 const AA: f32 = 0.5;
-const MAX_BAND: i32 = 1024;
 const EPS: f32 = 1e-2;
 
 // ── Quad fragment shader ────────────────────────────────────────────────────────────────────────────
@@ -255,20 +253,23 @@ pub(crate) struct QuadPrep {
     pub mode: QuadMode,
     fx0: i32,
     fx1: i32,
+    bx0: i32,
+    bx1: i32,
     split_x: i32,
     fy0: i32,
     fy1: i32,
+    by0: i32,
+    by1: i32,
     split_y: i32,
     bg: Src,
+    blended_src: Src,
+    half: [f32; 2],
+    blended: [f32; 4],
+    unrounded: bool,
+    unbordered: bool,
+    no_border_blend: bool,
     inside2: [f32; 4],
     outside2: [f32; 4],
-    span: [i32; 4],
-    edges: OnceLock<Option<Edges>>,
-}
-
-struct Edges {
-    cols: [Vec<Src>; 2],
-    rows: Vec<[Src; 2]>,
 }
 
 #[inline]
@@ -324,104 +325,166 @@ fn free_range(origin: f32, size: f32, t_low: f32, t_high: f32) -> (i32, i32, i32
     if f0 == split && f1 == split { (split, split, split) } else { (f0, f1, split) }
 }
 
+fn border_free_range(origin: f32, size: f32, split: i32, w_low: f32, w_high: f32) -> (i32, i32) {
+    let (lo, hi) = raster_span(origin, origin + size);
+    let (red_low, red_high) =
+        (if w_low == 0. { -AA } else { w_low }, if w_high == 0. { -AA } else { w_high });
+    let (t_low, t_high) = ((red_low + AA).max(AA), (red_high + AA).max(AA));
+    let free = |i: i32| {
+        let (c, low) = ctp(i, origin, size);
+        c + (if low { red_low } else { red_high }) < -AA
+    };
+    let b0 = snap_edge(((origin + t_low - 0.5).floor() as i32).saturating_add(1), lo, split, |i| !free(i));
+    let b1 = snap_edge((origin + size - t_high - 0.5).ceil() as i32, split, hi, free);
+    if b0 == split && b1 == split { (split, split) } else { (b0, b1) }
+}
+
 impl QuadPrep {
     pub fn new(sh: QuadShader, grad: Option<GradientSpan>) -> Self {
         let [w_t, w_r, w_b, w_l] = sh.widths;
         let [in_l, in_r, in_t, in_b] = quad_insets(sh.radii, sh.widths);
         let (fx0, fx1, split_x) = free_range(sh.origin[0], sh.size[0], in_l, in_r);
         let (fy0, fy1, split_y) = free_range(sh.origin[1], sh.size[1], in_t, in_b);
+        let (bx0, bx1) = border_free_range(sh.origin[0], sh.size[0], split_x, w_l, w_r);
+        let (by0, by1) = border_free_range(sh.origin[1], sh.size[1], split_y, w_t, w_b);
+        let finite_geom = sh.origin.iter().all(|v| v.is_finite())
+            && sh.size.iter().all(|v| v.is_finite() && *v >= 0.)
+            && sh.radii.iter().all(|v| v.is_finite() && *v >= 0.)
+            && sh.widths.iter().all(|v| v.is_finite() && *v >= 0.);
+        let unrounded = sh.unrounded();
+        let unbordered = sh.unbordered();
         let mode = match grad {
-            _ if sh.dashed || !(sh.paint.is_solid() || sh.paint.is_gradient()) => QuadMode::PerPixel,
-            Some(g) if sh.unrounded() && sh.unbordered() => QuadMode::GradientFill(g),
+            _ if sh.dashed || !finite_geom || !(sh.paint.is_solid() || sh.paint.is_gradient()) => {
+                QuadMode::PerPixel
+            }
+            Some(g) if unrounded && unbordered => QuadMode::GradientFill(g),
             Some(g) => QuadMode::GradientBands(g),
             None => QuadMode::Bands,
         };
         let bg = Src::new(sh.paint.solid);
+        let blended = if sh.dashed { [0.; 4] } else { over(sh.paint.solid, sh.border) };
+        let blended_src = if sh.dashed { Src::NOOP } else { Src::new(blended) };
+        let no_border_blend = !sh.dashed && blended == sh.paint.solid;
         let reduced = |w: f32| if w == 0. { -AA } else { w };
         let (mut inside2, mut outside2) = ([-1.; 4], [f32::INFINITY; 4]);
         for (k, &(bx, by)) in [(w_l, w_t), (w_r, w_t), (w_r, w_b), (w_l, w_b)].iter().enumerate() {
             let r = sh.radii[k];
-            if r <= 0. {
+            if r <= 0. || !r.is_finite() {
                 continue;
             }
             outside2[k] = (r + AA + EPS) * (r + AA + EPS);
             let (rx, ry) = (reduced(bx), reduced(by));
-            let inner = r - rx.max(0.) - AA - EPS;
-            if rx == ry && inner > 0. {
+            let inner = r - rx.max(ry).max(0.) - AA - EPS;
+            if inner > 0. {
                 inside2[k] = inner * inner;
             }
         }
-        let (x0, x1) = raster_span(sh.origin[0], sh.origin[0] + sh.size[0]);
-        let (y0, y1) = raster_span(sh.origin[1], sh.origin[1] + sh.size[1]);
+        let half = [sh.size[0] / 2., sh.size[1] / 2.];
         Self {
             sh,
             mode,
             fx0,
             fx1,
+            bx0,
+            bx1,
             split_x,
             fy0,
             fy1,
+            by0,
+            by1,
             split_y,
             bg,
+            blended_src,
+            half,
+            blended,
+            unrounded,
+            unbordered,
+            no_border_blend,
             inside2,
             outside2,
-            span: [x0, y0, x1, y1],
-            edges: OnceLock::new(),
         }
     }
 
+    #[inline]
     fn rep_row(&self, half: usize) -> i32 {
         if half == 0 { self.fy0 } else { self.fy1 - 1 }
     }
 
-    fn edges(&self) -> Option<&Edges> {
-        self.edges
-            .get_or_init(|| {
-                let [x0, y0, x1, y1] = self.span;
-                if [self.fx0 - x0, x1 - self.fx1, self.fy0 - y0, y1 - self.fy1].iter().any(|&b| b > MAX_BAND)
-                {
-                    return None;
-                }
-                let has_rows = [self.fy0 < self.fy1.min(self.split_y), self.fy0.max(self.split_y) < self.fy1];
-                let cols = [0, 1].map(|half| {
-                    if !has_rows[half] {
-                        return Vec::new();
-                    }
-                    let rep = self.rep_row(half);
-                    (x0..self.fx0).chain(self.fx1..x1).map(|x| self.eval(x, rep)).collect()
-                });
-                let (left, right) = (self.fx0 < self.split_x, self.split_x < self.fx1);
-                let rows = (y0..self.fy0)
-                    .chain(self.fy1..y1)
-                    .map(|y| {
-                        [
-                            if left { self.eval(self.fx0, y) } else { Src::NOOP },
-                            if right { self.eval(self.fx1 - 1, y) } else { Src::NOOP },
-                        ]
-                    })
-                    .collect();
-                Some(Edges { cols, rows })
-            })
-            .as_ref()
+    #[inline]
+    fn eval_bands_px(&self, x: i32, y: i32) -> Src {
+        if self.unbordered && self.unrounded {
+            return self.bg;
+        }
+        let sh = &self.sh;
+        let half = self.half;
+        let the_point = [x as f32 + 0.5 - sh.origin[0], y as f32 + 0.5 - sh.origin[1]];
+        let c2p = [the_point[0] - half[0], the_point[1] - half[1]];
+        let k = corner_index(c2p);
+        let r = sh.radii[k];
+        let ctp = [c2p[0].abs() - half[0], c2p[1].abs() - half[1]];
+        let cctp = [ctp[0] + r, ctp[1] + r];
+        let near_rounded = cctp[0] >= 0. && cctp[1] >= 0.;
+        if r > 0. && near_rounded {
+            let d2 = cctp[0] * cctp[0] + cctp[1] * cctp[1];
+            if d2 >= self.outside2[k] {
+                return Src::NOOP;
+            }
+            if d2 <= self.inside2[k] {
+                return self.bg;
+            }
+        }
+        let [w_t, w_r, w_b, w_l] = sh.widths;
+        let border = [if c2p[0] < 0. { w_l } else { w_r }, if c2p[1] < 0. { w_t } else { w_b }];
+        let reduced = border.map(|w| if w == 0. { -AA } else { w });
+        let sbic = [ctp[0] + reduced[0], ctp[1] + reduced[1]];
+        if sbic[0] < -AA && sbic[1] < -AA && !near_rounded {
+            return self.bg;
+        }
+        let outer = quad_sdf_impl(cctp, r);
+        if outer >= AA {
+            return Src::NOOP;
+        }
+        let bg = sh.paint.solid;
+        if self.no_border_blend {
+            if bg[3] <= 0. {
+                return Src::NOOP;
+            }
+            if outer <= -AA {
+                return self.bg;
+            }
+            let mut color = bg;
+            color[3] *= sat(AA - outer);
+            return Src::new(color);
+        }
+        let inner = if cctp[0] <= 0. || cctp[1] <= 0. {
+            -sbic[0].max(sbic[1])
+        } else if sbic[0] > 0. || sbic[1] > 0. {
+            -1.0
+        } else if reduced[0] == reduced[1] {
+            -(outer + reduced[0])
+        } else {
+            quarter_ellipse_sdf(cctp, [(r - reduced[0]).max(0.), (r - reduced[1]).max(0.)])
+        };
+        if outer <= -AA {
+            if inner >= AA {
+                return self.bg;
+            }
+            if inner <= -AA {
+                return self.blended_src;
+            }
+        }
+        let mut color = bg;
+        if inner.max(outer) < AA {
+            let f = sat(AA - inner);
+            color = std::array::from_fn(|i| bg[i] + (self.blended[i] - bg[i]) * f);
+        }
+        color[3] *= sat(AA - outer);
+        Src::new(color)
     }
 
     fn eval(&self, x: i32, y: i32) -> Src {
         if matches!(self.mode, QuadMode::Bands) {
-            let sh = &self.sh;
-            let half = [sh.size[0] / 2., sh.size[1] / 2.];
-            let c2p = [x as f32 + 0.5 - sh.origin[0] - half[0], y as f32 + 0.5 - sh.origin[1] - half[1]];
-            let k = corner_index(c2p);
-            let r = sh.radii[k];
-            let (cx, cy) = (c2p[0].abs() - half[0] + r, c2p[1].abs() - half[1] + r);
-            if r > 0. && cx >= 0. && cy >= 0. {
-                let d2 = cx * cx + cy * cy;
-                if d2 >= self.outside2[k] {
-                    return Src::NOOP;
-                }
-                if d2 <= self.inside2[k] {
-                    return self.bg;
-                }
-            }
+            return self.eval_bands_px(x, y);
         }
         Src::new(self.sh.eval(x, y))
     }
@@ -431,7 +494,10 @@ impl QuadPrep {
             QuadMode::PerPixel => {
                 for y in r.y0..r.y1 {
                     for (x, p) in (r.x0..r.x1).zip(t.row(y, r.x0, r.x1).iter_mut()) {
-                        *p = self.eval(x, y).over(*p);
+                        let s = self.eval(x, y);
+                        if !s.is_noop() {
+                            *p = s.over(*p);
+                        }
                     }
                 }
             }
@@ -450,40 +516,201 @@ impl QuadPrep {
         (a, self.fx1.clamp(a, r.x1))
     }
 
+    fn border_cols(&self, r: &IRect) -> (i32, i32) {
+        let a = self.bx0.clamp(r.x0, r.x1);
+        (a, self.bx1.clamp(a, r.x1))
+    }
+
+    #[inline(always)]
+    fn blend_range(&self, row: &mut [u32], rx0: i32, x0: i32, x1: i32, y: i32) {
+        for x in x0..x1 {
+            let s = self.eval_bands_px(x, y);
+            if !s.is_noop() {
+                let p = &mut row[(x - rx0) as usize];
+                *p = s.over(*p);
+            }
+        }
+    }
+
+    #[inline]
+    fn draw_corner(&self, row: &mut [u32], rx0: i32, x_lo: i32, x_hi: i32, y: i32, k: usize, left: bool) {
+        if x_lo >= x_hi {
+            return;
+        }
+        let sh = &self.sh;
+        let r = sh.radii[k];
+        if r > 0. {
+            let half = self.half;
+            let cy = ((y as f32 + 0.5 - sh.origin[1]) - half[1]).abs() - half[1] + r;
+            if cy >= 0. {
+                if x_hi - x_lo <= 4 {
+                    self.blend_range(row, rx0, x_lo, x_hi, y);
+                    return;
+                }
+                let cy2 = cy * cy;
+                let cx_of = |x: i32| ((x as f32 + 0.5 - sh.origin[0]) - half[0]).abs() - half[0] + r;
+                let (out2, in2) = (self.outside2[k], self.inside2[k]);
+                if left {
+                    let edge_x = sh.origin[0] + r - 0.5;
+                    let cx_end = snap_edge(edge_x.floor() as i32 + 1, x_lo, x_hi, |x| cx_of(x) >= 0.);
+                    let arc_start = if cy2 >= out2 {
+                        cx_end
+                    } else {
+                        let g = (edge_x - (out2 - cy2).sqrt()).floor() as i32;
+                        snap_edge(g, x_lo, cx_end, |x| {
+                            let cx = cx_of(x);
+                            cx * cx + cy2 >= out2
+                        })
+                    };
+                    let arc_end = if in2 >= 0. && cy2 <= in2 {
+                        let g = (edge_x - (in2 - cy2).sqrt()).ceil() as i32;
+                        snap_edge(g, arc_start, cx_end, |x| {
+                            let cx = cx_of(x);
+                            cx * cx + cy2 > in2
+                        })
+                    } else {
+                        cx_end
+                    };
+                    self.blend_range(row, rx0, arc_start, arc_end, y);
+                    if arc_end < cx_end {
+                        fill_span(&mut row[(arc_end - rx0) as usize..(cx_end - rx0) as usize], &self.bg);
+                    }
+                    self.blend_range(row, rx0, cx_end, x_hi, y);
+                } else {
+                    let edge_x = sh.origin[0] + sh.size[0] - r - 0.5;
+                    let cx_start = snap_edge(edge_x.ceil() as i32, x_lo, x_hi, |x| cx_of(x) < 0.);
+                    self.blend_range(row, rx0, x_lo, cx_start, y);
+                    let arc_end = if cy2 >= out2 {
+                        cx_start
+                    } else {
+                        let g = (edge_x + (out2 - cy2).sqrt()).ceil() as i32;
+                        snap_edge(g, cx_start, x_hi, |x| {
+                            let cx = cx_of(x);
+                            cx * cx + cy2 < out2
+                        })
+                    };
+                    let arc_start = if in2 >= 0. && cy2 <= in2 {
+                        let g = (edge_x + (in2 - cy2).sqrt()).floor() as i32 + 1;
+                        snap_edge(g, cx_start, arc_end, |x| {
+                            let cx = cx_of(x);
+                            cx * cx + cy2 <= in2
+                        })
+                    } else {
+                        cx_start
+                    };
+                    if cx_start < arc_start {
+                        fill_span(&mut row[(cx_start - rx0) as usize..(arc_start - rx0) as usize], &self.bg);
+                    }
+                    self.blend_range(row, rx0, arc_start, arc_end, y);
+                }
+                return;
+            }
+        }
+        if y >= self.by0 && y < self.by1 {
+            if left {
+                let ba = self.bx0.clamp(x_lo, x_hi);
+                self.blend_range(row, rx0, x_lo, ba, y);
+                fill_span(&mut row[(ba - rx0) as usize..(x_hi - rx0) as usize], &self.bg);
+            } else {
+                let bb = self.bx1.clamp(x_lo, x_hi);
+                fill_span(&mut row[(x_lo - rx0) as usize..(bb - rx0) as usize], &self.bg);
+                self.blend_range(row, rx0, bb, x_hi, y);
+            }
+            return;
+        }
+        self.blend_range(row, rx0, x_lo, x_hi, y);
+    }
+
     fn draw_bands(&self, t: &mut Target, r: IRect) {
         let (a, b) = self.free_cols(&r);
-        let edges = self.edges();
-        let [x0, y0, ..] = self.span;
-        let col = |x: i32| (if x < self.fx0 { x - x0 } else { self.fx0 - x0 + x - self.fx1 }) as usize;
-        let row_of = |y: i32| (if y < self.fy0 { y - y0 } else { self.fy0 - y0 + y - self.fy1 }) as usize;
-        for y in r.y0..r.y1 {
-            let row = t.row(y, r.x0, r.x1);
-            if y >= self.fy0 && y < self.fy1 {
-                let half = (y >= self.split_y) as usize;
-                for x in (r.x0..a).chain(b..r.x1) {
-                    let s = match edges {
-                        Some(e) => e.cols[half][col(x)],
-                        None => self.eval(x, self.rep_row(half)),
-                    };
-                    let p = &mut row[(x - r.x0) as usize];
-                    *p = s.over(*p);
+        let (ba, bb) = self.border_cols(&r);
+        let mid_y0 = self.fy0.clamp(r.y0, r.y1);
+        let mid_y1 = self.fy1.clamp(mid_y0, r.y1);
+
+        for y in r.y0..mid_y0 {
+            self.draw_cap_row(t, r, y, a, b, 0, 1);
+        }
+
+        if mid_y0 < mid_y1 {
+            let (ia, ib) = ((ba - r.x0) as usize, (bb - r.x0) as usize);
+            let (left_len, right_len) = (ia, (r.x1 - bb) as usize);
+            if left_len == 0 && right_len == 0 {
+                if !self.bg.is_noop() {
+                    for y in mid_y0..mid_y1 {
+                        fill_span(t.row(y, r.x0, r.x1), &self.bg);
+                    }
                 }
-                fill_span(&mut row[(a - r.x0) as usize..(b - r.x0) as usize], &self.bg);
             } else {
-                for x in (r.x0..a).chain(b..r.x1) {
-                    let p = &mut row[(x - r.x0) as usize];
-                    *p = self.eval(x, y).over(*p);
+                let split = self.split_y.clamp(mid_y0, mid_y1);
+                let mut left_buf = [Src::NOOP; 8];
+                let mut right_buf = [Src::NOOP; 8];
+                for (half, y0, y1) in [(0usize, mid_y0, split), (1usize, split, mid_y1)] {
+                    if y0 >= y1 {
+                        continue;
+                    }
+                    let rep = self.rep_row(half);
+                    if left_len <= left_buf.len() && right_len <= right_buf.len() {
+                        for (i, slot) in left_buf[..left_len].iter_mut().enumerate() {
+                            *slot = self.eval_bands_px(r.x0 + i as i32, rep);
+                        }
+                        for (i, slot) in right_buf[..right_len].iter_mut().enumerate() {
+                            *slot = self.eval_bands_px(bb + i as i32, rep);
+                        }
+                        let (lb, rb) = (&left_buf[..left_len], &right_buf[..right_len]);
+                        let draw_bg = !self.bg.is_noop() && ia < ib;
+                        for y in y0..y1 {
+                            let row = t.row(y, r.x0, r.x1);
+                            for (p, s) in row[..ia].iter_mut().zip(lb) {
+                                if !s.is_noop() {
+                                    *p = s.over(*p);
+                                }
+                            }
+                            if draw_bg {
+                                fill_span(&mut row[ia..ib], &self.bg);
+                            }
+                            for (p, s) in row[ib..].iter_mut().zip(rb) {
+                                if !s.is_noop() {
+                                    *p = s.over(*p);
+                                }
+                            }
+                        }
+                    } else {
+                        for y in y0..y1 {
+                            let row = t.row(y, r.x0, r.x1);
+                            self.blend_range(row, r.x0, r.x0, ba, rep);
+                            fill_span(&mut row[ia..ib], &self.bg);
+                            self.blend_range(row, r.x0, bb, r.x1, rep);
+                        }
+                    }
                 }
+            }
+        }
+
+        for y in mid_y1..r.y1 {
+            self.draw_cap_row(t, r, y, a, b, 3, 2);
+        }
+    }
+
+    #[inline]
+    fn draw_cap_row(&self, t: &mut Target, r: IRect, y: i32, a: i32, b: i32, kl: usize, kr: usize) {
+        let row = t.row(y, r.x0, r.x1);
+        self.draw_corner(row, r.x0, r.x0, a, y, kl, true);
+        self.draw_corner(row, r.x0, b, r.x1, y, kr, false);
+        if a < b {
+            let (ia, ib) = ((a - r.x0) as usize, (b - r.x0) as usize);
+            if y >= self.by0 && y < self.by1 {
+                fill_span(&mut row[ia..ib], &self.bg);
+            } else {
                 let m = self.split_x.clamp(a, b);
-                let colours = match edges {
-                    Some(e) => e.rows[row_of(y)],
-                    None => [
-                        if a < m { self.eval(self.fx0, y) } else { Src::NOOP },
-                        if m < b { self.eval(self.fx1 - 1, y) } else { Src::NOOP },
-                    ],
-                };
-                fill_span(&mut row[(a - r.x0) as usize..(m - r.x0) as usize], &colours[0]);
-                fill_span(&mut row[(m - r.x0) as usize..(b - r.x0) as usize], &colours[1]);
+                let im = (m - r.x0) as usize;
+                let c0 = if a < m { self.eval_bands_px(self.fx0, y) } else { Src::NOOP };
+                let c1 = if m < b { self.eval_bands_px(self.fx1 - 1, y) } else { Src::NOOP };
+                if a < m && m < b && c0 == c1 {
+                    fill_span(&mut row[ia..ib], &c0);
+                } else {
+                    fill_span(&mut row[ia..im], &c0);
+                    fill_span(&mut row[im..ib], &c1);
+                }
             }
         }
     }

@@ -5,12 +5,14 @@
 
 use super::{
     Target,
-    blend::{ONE, alpha16, copy_rgb_span, over_pm8, sat},
+    blend::{ONE, alpha16, blend_pm8_opaque_span, copy_rgb_span, over_pm8, sat},
     items::{IRect, ceil_i32, floor_i32},
     quad::quad_sdf,
     sprite::Axis,
+    tiles::{Pool, for_each},
 };
 use crate::RenderImage;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct ImageKey {
@@ -29,12 +31,27 @@ pub(crate) struct ImageCopy {
     pub opaque: bool,
 }
 
+const PARALLEL_IMAGE_PIXELS: usize = 32_768;
+
 impl ImageCopy {
     pub fn bytes(&self) -> usize {
         self.px.len() * 4 + 64
     }
 
+    #[cfg(test)]
     pub fn new(image: &RenderImage, frame: usize, grayscale: bool, w: i32, h: i32, dst: [f32; 4]) -> Self {
+        Self::new_with_pool(image, frame, grayscale, w, h, dst, None)
+    }
+
+    pub fn new_with_pool(
+        image: &RenderImage,
+        frame: usize,
+        grayscale: bool,
+        w: i32,
+        h: i32,
+        dst: [f32; 4],
+        pool: Option<&Pool>,
+    ) -> Self {
         let (w, h) = (w.max(0) as usize, h.max(0) as usize);
         let Some(bytes) = image.as_bytes(frame) else {
             return Self { w, px: vec![0; w * h], opaque: false };
@@ -53,44 +70,61 @@ impl ImageCopy {
         {
             return Self::copy_one_to_one(bytes, w, h);
         }
+        if w == 0 || h == 0 {
+            return Self { w, px: Vec::new(), opaque: true };
+        }
         let ax = Axis::new(dst[0], dst[2], iw as i32);
         let ay = Axis::new(dst[1], dst[3], ih as i32);
         let cols: Vec<_> = (0..w as i32).map(|i| atlas_texels(&ax, i, iw)).collect();
+        if grayscale {
+            return Self::resample_grayscale(bytes, iw, ih, w, h, &ay, &cols);
+        }
+        let (vx0, vx1) = valid_col_span(&cols);
+        let vcols: Vec<(u32, u32, u16)> = cols[vx0..vx1]
+            .iter()
+            .map(|&(x0, x1, fx)| (x0.unwrap() as u32 * 4, x1.unwrap() as u32 * 4, fx as u16))
+            .collect();
+        let mut px = vec![0u32; w * h];
+        let opaque = if let Some(pool) = pool
+            && w * h >= PARALLEL_IMAGE_PIXELS
+            && h >= 16
+        {
+            let stripes = (pool.threads() * 2).min(h / 8).max(1);
+            let rows_per = h.div_ceil(stripes);
+            let all_opaque = AtomicBool::new(true);
+            let tasks: Vec<(usize, &mut [u32])> =
+                px.chunks_mut(rows_per * w).enumerate().map(|(k, slice)| (k * rows_per, slice)).collect();
+            for_each(Some(pool), tasks, &|(y_start, dst_slice)| {
+                let stripe_opaque =
+                    resample_color_stripe(bytes, iw, ih, w, &ay, &cols, vx0, vx1, &vcols, y_start, dst_slice);
+                if !stripe_opaque {
+                    all_opaque.store(false, Ordering::Relaxed);
+                }
+            });
+            all_opaque.load(Ordering::Relaxed)
+        } else {
+            resample_color_stripe(bytes, iw, ih, w, &ay, &cols, vx0, vx1, &vcols, 0, &mut px)
+        };
+        Self { w, px, opaque }
+    }
+
+    fn resample_grayscale(
+        bytes: &[u8],
+        iw: usize,
+        ih: usize,
+        w: usize,
+        h: usize,
+        ay: &Axis,
+        cols: &[(Option<usize>, Option<usize>, u32)],
+    ) -> Self {
         let mut px = Vec::with_capacity(w * h);
         let mut opaque = true;
         let row = |y: Option<usize>| y.map(|y| &bytes[y * iw * 4..(y + 1) * iw * 4]);
         for j in 0..h as i32 {
-            let (y0, y1, fy) = atlas_texels(&ay, j, ih);
+            let (y0, y1, fy) = atlas_texels(ay, j, ih);
             let (r0, r1) = (row(y0), row(y1));
-            let inv_fy = 256 - fy;
-            if !grayscale && let (Some(r0), Some(r1)) = (r0, r1) {
-                for &(x0, x1, fx) in &cols {
-                    if let (Some(x0), Some(x1)) = (x0, x1) {
-                        let (p00, p01) = (&r0[x0 * 4..x0 * 4 + 4], &r0[x1 * 4..x1 * 4 + 4]);
-                        let (p10, p11) = (&r1[x0 * 4..x0 * 4 + 4], &r1[x1 * 4..x1 * 4 + 4]);
-                        if (p00[3] & p01[3] & p10[3] & p11[3]) == 255 {
-                            let inv_fx = 256 - fx;
-                            let (w00, w01, w10, w11) = (inv_fx * inv_fy, fx * inv_fy, inv_fx * fy, fx * fy);
-                            let ch = |c: usize| {
-                                (p00[c] as u32 * w00
-                                    + p01[c] as u32 * w01
-                                    + p10[c] as u32 * w10
-                                    + p11[c] as u32 * w11
-                                    + 32768)
-                                    >> 16
-                            };
-                            px.push(0xff00_0000 | ch(2) << 16 | ch(1) << 8 | ch(0));
-                            continue;
-                        }
-                    }
-                    let (pixel, is_opaque) = sample_general_opt(Some(r0), Some(r1), x0, x1, fx, fy, false);
-                    opaque &= is_opaque;
-                    px.push(pixel);
-                }
-                continue;
-            }
-            for &(x0, x1, fx) in &cols {
-                let (pixel, is_opaque) = sample_general_opt(r0, r1, x0, x1, fx, fy, grayscale);
+            for &(x0, x1, fx) in cols {
+                let (pixel, is_opaque) = sample_general_opt(r0, r1, x0, x1, fx, fy, true);
                 opaque &= is_opaque;
                 px.push(pixel);
             }
@@ -117,6 +151,337 @@ impl ImageCopy {
         }
         Self { w, px, opaque }
     }
+}
+
+fn valid_col_span(cols: &[(Option<usize>, Option<usize>, u32)]) -> (usize, usize) {
+    let Some(start) = cols.iter().position(|&(x0, x1, _)| x0.is_some() && x1.is_some()) else {
+        return (0, 0);
+    };
+    let mut end = start;
+    while end < cols.len() && cols[end].0.is_some() && cols[end].1.is_some() {
+        end += 1;
+    }
+    (start, end)
+}
+
+#[inline]
+fn row_is_opaque(row: &[u8]) -> bool {
+    let (chunks, tail) = row.as_chunks::<16>();
+    #[cfg(target_arch = "x86_64")]
+    if !chunks.is_empty() {
+        // SAFETY: SSE2 is baseline on x86_64.
+        if !unsafe { row_is_opaque_sse2(chunks) } {
+            return false;
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    for c in chunks {
+        if (c[3] & c[7] & c[11] & c[15]) != 255 {
+            return false;
+        }
+    }
+    tail.as_chunks::<4>().0.iter().all(|p| p[3] == 255)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn row_is_opaque_sse2(chunks: &[[u8; 16]]) -> bool {
+    use std::arch::x86_64::*;
+    let mut acc = _mm_set1_epi8(-1);
+    for c in chunks {
+        // SAFETY: `c` is a 16-byte array valid for unaligned 128-bit load.
+        let v = unsafe { _mm_loadu_si128(c.as_ptr().cast::<__m128i>()) };
+        acc = _mm_and_si128(acc, v);
+    }
+    let alpha_mask = _mm_set1_epi32(0xff00_0000u32 as i32);
+    let alphas = _mm_and_si128(acc, alpha_mask);
+    _mm_movemask_epi8(_mm_cmpeq_epi32(alphas, alpha_mask)) == 0xffff
+}
+
+#[inline]
+fn horiz_filter_opaque(row: &[u8], vcols: &[(u32, u32, u16)], out: &mut [u16]) {
+    debug_assert_eq!(out.len(), vcols.len() * 4);
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: SSE2 is baseline on x86_64; every `o0, o1` in `vcols` is `< iw * 4` so `+ 4 <= row.len()`.
+        unsafe { horiz_filter_opaque_sse2(row, vcols, out) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    for (&(o0, o1, fx), slot) in vcols.iter().zip(out.chunks_exact_mut(4)) {
+        let (o0, o1, fx) = (o0 as usize, o1 as usize, fx as u32);
+        let inv = 256 - fx;
+        let (p0, p1) = (&row[o0..o0 + 4], &row[o1..o1 + 4]);
+        slot[0] = (p0[0] as u32 * inv + p1[0] as u32 * fx) as u16;
+        slot[1] = (p0[1] as u32 * inv + p1[1] as u32 * fx) as u16;
+        slot[2] = (p0[2] as u32 * inv + p1[2] as u32 * fx) as u16;
+        slot[3] = 0;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn horiz_filter_opaque_sse2(row: &[u8], vcols: &[(u32, u32, u16)], out: &mut [u16]) {
+    use std::arch::x86_64::*;
+
+    let zero = _mm_setzero_si128();
+    let base = row.as_ptr();
+    let limit = row.len();
+    let mut dst = out.as_mut_ptr();
+    for &(o0, o1, fx) in vcols {
+        let (o0, o1) = (o0 as usize, o1 as usize);
+        debug_assert!(o0 + 4 <= limit && o1 + 4 <= limit);
+        let inv = 256i16 - fx as i16;
+        // SAFETY: `o0 + 4 <= row.len()` and `o1 + 4 <= row.len()` (source row has `iw * 4` bytes).
+        let p0 = unsafe { std::ptr::read_unaligned(base.add(o0).cast::<i32>()) };
+        let p1 = unsafe { std::ptr::read_unaligned(base.add(o1).cast::<i32>()) };
+        let v0 = _mm_unpacklo_epi8(_mm_cvtsi32_si128(p0), zero);
+        let v1 = _mm_unpacklo_epi8(_mm_cvtsi32_si128(p1), zero);
+        let w0 = _mm_shufflelo_epi16::<0>(_mm_cvtsi32_si128(inv as i32));
+        let w1 = _mm_shufflelo_epi16::<0>(_mm_cvtsi32_si128(fx as i32));
+        let sum = _mm_add_epi16(_mm_mullo_epi16(v0, w0), _mm_mullo_epi16(v1, w1));
+        // SAFETY: `out` has `vcols.len() * 4` `u16` elements (8 bytes per column).
+        unsafe { _mm_storel_epi64(dst.cast::<__m128i>(), sum) };
+        dst = unsafe { dst.add(4) };
+    }
+}
+
+#[inline]
+fn vert_blend_opaque_row(dst: &mut [u32], top: &[u16], bot: &[u16], fy: u32) {
+    debug_assert_eq!(top.len(), dst.len() * 4);
+    debug_assert_eq!(bot.len(), dst.len() * 4);
+    let (chunks, tail) = dst.as_chunks_mut::<4>();
+    let n_vec = chunks.len() * 4;
+    #[cfg(target_arch = "x86_64")]
+    if !chunks.is_empty() {
+        // SAFETY: SSE2 is baseline on x86_64; `top` and `bot` have `>= chunks.len() * 16` `u16`s.
+        unsafe { vert_blend_opaque_sse2(chunks, top, bot, fy) };
+    }
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if !chunks.is_empty() {
+        // SAFETY: NEON is baseline on little-endian aarch64; `top` and `bot` have `>= chunks.len() * 16` `u16`s.
+        unsafe { vert_blend_opaque_neon(chunks, top, bot, fy) };
+    }
+    #[cfg(not(any(target_arch = "x86_64", all(target_arch = "aarch64", target_endian = "little"))))]
+    let start = 0;
+    #[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", target_endian = "little")))]
+    let start = n_vec;
+    let inv_fy = 256 - fy;
+    let rem = if start == 0 { dst } else { tail };
+    for (k, p) in rem.iter_mut().enumerate() {
+        let o = (start + k) * 4;
+        let ch = |c: usize| (top[o + c] as u32 * inv_fy + bot[o + c] as u32 * fy + 32768) >> 16;
+        *p = 0xff00_0000 | ch(2) << 16 | ch(1) << 8 | ch(0);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn vert_blend_opaque_sse2(dst: &mut [[u32; 4]], top: &[u16], bot: &[u16], fy: u32) {
+    use std::arch::x86_64::*;
+
+    let inv_fy = 256 - fy;
+    let weights = _mm_set1_epi32(((fy as i32) << 16) | inv_fy as i32);
+    let sign_bit = _mm_set1_epi16(i16::MIN);
+    let bias = _mm_set1_epi32(32768 * 256 + 32768);
+    let alpha_ff = _mm_set1_epi32(0xff00_0000u32 as i32);
+
+    let mut t_ptr = top.as_ptr().cast::<__m128i>();
+    let mut b_ptr = bot.as_ptr().cast::<__m128i>();
+
+    let blend2 = |t: __m128i, b: __m128i| {
+        let ts = _mm_xor_si128(t, sign_bit);
+        let bs = _mm_xor_si128(b, sign_bit);
+        let p0 =
+            _mm_srli_epi32::<16>(_mm_add_epi32(_mm_madd_epi16(_mm_unpacklo_epi16(ts, bs), weights), bias));
+        let p1 =
+            _mm_srli_epi32::<16>(_mm_add_epi32(_mm_madd_epi16(_mm_unpackhi_epi16(ts, bs), weights), bias));
+        _mm_packs_epi32(p0, p1)
+    };
+
+    for chunk in dst {
+        // SAFETY: caller ensures `top` and `bot` hold `dst.len() * 16` `u16` values (2 `__m128i` per chunk).
+        let (t0, b0) = unsafe { (_mm_loadu_si128(t_ptr), _mm_loadu_si128(b_ptr)) };
+        let (t1, b1) = unsafe { (_mm_loadu_si128(t_ptr.add(1)), _mm_loadu_si128(b_ptr.add(1))) };
+        t_ptr = unsafe { t_ptr.add(2) };
+        b_ptr = unsafe { b_ptr.add(2) };
+        let packed = _mm_or_si128(_mm_packus_epi16(blend2(t0, b0), blend2(t1, b1)), alpha_ff);
+        // SAFETY: `chunk` is 16 writable bytes.
+        unsafe { _mm_storeu_si128(chunk.as_mut_ptr().cast::<__m128i>(), packed) };
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[target_feature(enable = "neon")]
+unsafe fn vert_blend_opaque_neon(dst: &mut [[u32; 4]], top: &[u16], bot: &[u16], fy: u32) {
+    use std::arch::aarch64::*;
+
+    let inv_fy = vdup_n_u16((256 - fy) as u16);
+    let fy16 = vdup_n_u16(fy as u16);
+    let round = vdupq_n_u32(32768);
+    let alpha_ff = vdupq_n_u32(0xff00_0000);
+
+    let mut t_ptr = top.as_ptr();
+    let mut b_ptr = bot.as_ptr();
+    let blend2 = |t: uint16x8_t, b: uint16x8_t| {
+        let p0 =
+            vshrn_n_u32::<16>(vmlal_u16(vmlal_u16(round, vget_low_u16(t), inv_fy), vget_low_u16(b), fy16));
+        let p1 =
+            vshrn_n_u32::<16>(vmlal_u16(vmlal_u16(round, vget_high_u16(t), inv_fy), vget_high_u16(b), fy16));
+        vcombine_u16(p0, p1)
+    };
+
+    for chunk in dst {
+        // SAFETY: caller ensures `top` and `bot` hold `dst.len() * 16` `u16` values.
+        let (t0, b0) = unsafe { (vld1q_u16(t_ptr), vld1q_u16(b_ptr)) };
+        let (t1, b1) = unsafe { (vld1q_u16(t_ptr.add(8)), vld1q_u16(b_ptr.add(8))) };
+        t_ptr = unsafe { t_ptr.add(16) };
+        b_ptr = unsafe { b_ptr.add(16) };
+        let out = vorrq_u32(
+            vreinterpretq_u32_u8(vcombine_u8(vmovn_u16(blend2(t0, b0)), vmovn_u16(blend2(t1, b1)))),
+            alpha_ff,
+        );
+        // SAFETY: `chunk` is 16 writable bytes.
+        unsafe { vst1q_u32(chunk.as_mut_ptr(), out) };
+    }
+}
+
+struct HSlot {
+    sy: usize,
+    opaque: bool,
+    buf: Vec<u16>,
+}
+
+impl HSlot {
+    fn new() -> Self {
+        Self { sy: usize::MAX, opaque: false, buf: Vec::new() }
+    }
+
+    fn load(&mut self, sy: usize, bytes: &[u8], iw: usize, vcols: &[(u32, u32, u16)]) {
+        if self.sy == sy {
+            return;
+        }
+        let row = &bytes[sy * iw * 4..(sy + 1) * iw * 4];
+        self.sy = sy;
+        self.opaque = row_is_opaque(row);
+        if self.opaque {
+            let need = vcols.len() * 4;
+            if self.buf.len() != need {
+                self.buf.resize(need, 0);
+            }
+            horiz_filter_opaque(row, vcols, &mut self.buf);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resample_color_stripe(
+    bytes: &[u8],
+    iw: usize,
+    ih: usize,
+    w: usize,
+    ay: &Axis,
+    cols: &[(Option<usize>, Option<usize>, u32)],
+    vx0: usize,
+    vx1: usize,
+    vcols: &[(u32, u32, u16)],
+    y_start: usize,
+    dst_slice: &mut [u32],
+) -> bool {
+    let mut opaque = true;
+    let mut s0 = HSlot::new();
+    let mut s1 = HSlot::new();
+    let row_of = |y: Option<usize>| y.map(|y| &bytes[y * iw * 4..(y + 1) * iw * 4]);
+
+    for (dj, dst_row) in dst_slice.chunks_exact_mut(w).enumerate() {
+        let j = (y_start + dj) as i32;
+        let (y0, y1, fy) = atlas_texels(ay, j, ih);
+        if let (Some(sy0), Some(sy1)) = (y0, y1) {
+            if vx0 < vx1 {
+                let (h0, h1, both_opaque) = if sy0 == sy1 {
+                    if s1.sy == sy0 {
+                        (s1.buf.as_slice(), s1.buf.as_slice(), s1.opaque)
+                    } else {
+                        s0.load(sy0, bytes, iw, vcols);
+                        (s0.buf.as_slice(), s0.buf.as_slice(), s0.opaque)
+                    }
+                } else {
+                    let swapped = if s0.sy == sy0 {
+                        s1.load(sy1, bytes, iw, vcols);
+                        false
+                    } else if s1.sy == sy0 {
+                        s0.load(sy1, bytes, iw, vcols);
+                        true
+                    } else if s0.sy == sy1 {
+                        s1.load(sy0, bytes, iw, vcols);
+                        true
+                    } else if s1.sy == sy1 {
+                        s0.load(sy0, bytes, iw, vcols);
+                        false
+                    } else {
+                        s0.load(sy0, bytes, iw, vcols);
+                        s1.load(sy1, bytes, iw, vcols);
+                        false
+                    };
+                    if swapped {
+                        (s1.buf.as_slice(), s0.buf.as_slice(), s0.opaque && s1.opaque)
+                    } else {
+                        (s0.buf.as_slice(), s1.buf.as_slice(), s0.opaque && s1.opaque)
+                    }
+                };
+                if both_opaque {
+                    let (r0, r1) = (row_of(y0), row_of(y1));
+                    for x in 0..vx0 {
+                        let (x0, x1, fx) = cols[x];
+                        let (pixel, is_opaque) = sample_general_opt(r0, r1, x0, x1, fx, fy, false);
+                        opaque &= is_opaque;
+                        dst_row[x] = pixel;
+                    }
+                    vert_blend_opaque_row(&mut dst_row[vx0..vx1], h0, h1, fy);
+                    for x in vx1..w {
+                        let (x0, x1, fx) = cols[x];
+                        let (pixel, is_opaque) = sample_general_opt(r0, r1, x0, x1, fx, fy, false);
+                        opaque &= is_opaque;
+                        dst_row[x] = pixel;
+                    }
+                    continue;
+                }
+            }
+            let (r0, r1) =
+                (&bytes[sy0 * iw * 4..(sy0 + 1) * iw * 4], &bytes[sy1 * iw * 4..(sy1 + 1) * iw * 4]);
+            let inv_fy = 256 - fy;
+            for (dst_px, &(x0, x1, fx)) in dst_row.iter_mut().zip(cols) {
+                if let (Some(x0), Some(x1)) = (x0, x1) {
+                    let (p00, p01) = (&r0[x0 * 4..x0 * 4 + 4], &r0[x1 * 4..x1 * 4 + 4]);
+                    let (p10, p11) = (&r1[x0 * 4..x0 * 4 + 4], &r1[x1 * 4..x1 * 4 + 4]);
+                    if (p00[3] & p01[3] & p10[3] & p11[3]) == 255 {
+                        let inv_fx = 256 - fx;
+                        let (w00, w01, w10, w11) = (inv_fx * inv_fy, fx * inv_fy, inv_fx * fy, fx * fy);
+                        let ch = |c: usize| {
+                            (p00[c] as u32 * w00
+                                + p01[c] as u32 * w01
+                                + p10[c] as u32 * w10
+                                + p11[c] as u32 * w11
+                                + 32768)
+                                >> 16
+                        };
+                        *dst_px = 0xff00_0000 | ch(2) << 16 | ch(1) << 8 | ch(0);
+                        continue;
+                    }
+                }
+                let (pixel, is_opaque) = sample_general_opt(Some(r0), Some(r1), x0, x1, fx, fy, false);
+                opaque &= is_opaque;
+                *dst_px = pixel;
+            }
+            continue;
+        }
+        let (r0, r1) = (row_of(y0), row_of(y1));
+        for (dst_px, &(x0, x1, fx)) in dst_row.iter_mut().zip(cols) {
+            let (pixel, is_opaque) = sample_general_opt(r0, r1, x0, x1, fx, fy, false);
+            opaque &= is_opaque;
+            *dst_px = pixel;
+        }
+    }
+    opaque
 }
 
 const GRAY: [f32; 3] = [0.2126, 0.7152, 0.0722];
@@ -215,6 +580,8 @@ impl ImageDraw {
             let (ia, ib) = ((a - r.x0) as usize, (b - r.x0) as usize);
             if copy {
                 copy_rgb_span(&mut row[ia..ib], &src[ia..ib]);
+            } else if self.opacity >= ONE {
+                blend_pm8_opaque_span(&mut row[ia..ib], &src[ia..ib]);
             } else {
                 for (p, &s) in row[ia..ib].iter_mut().zip(&src[ia..ib]) {
                     if (s >> 24) != 0 {
@@ -335,6 +702,41 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_image_copy_matches_single_threaded_bit_for_bit() {
+        let mut buf = ::image::RgbaImage::from_fn(97, 73, |x, y| {
+            ::image::Rgba([
+                ((x * 19 + y * 31) % 256) as u8,
+                ((x * 43 + y * 13) % 256) as u8,
+                ((x * 7 + y * 53) % 256) as u8,
+                255,
+            ])
+        });
+        let opaque_img = RenderImage::new([::image::Frame::new(buf.clone())]);
+        // Flip a few pixels in the middle rows to non-opaque so mixed-alpha stripes are also exercised.
+        for y in [0u32, 31, 32, 72] {
+            for x in (0..97u32).step_by(11) {
+                buf.get_pixel_mut(x, y).0[3] = ((x * 29 + y * 17) % 255) as u8;
+            }
+        }
+        let mixed_img = RenderImage::new([::image::Frame::new(buf)]);
+        let pool = Pool::new(3);
+
+        for img in [&opaque_img, &mixed_img] {
+            for (w, h, dst) in [
+                (256, 160, [0., 0., 256., 160.]),
+                (211, 173, [-24.5, -18.25, 310., 240.]),
+                (192, 192, [0., 0., 192., 192.]),
+            ] {
+                let single = ImageCopy::new_with_pool(img, 0, false, w, h, dst, None);
+                let parallel = ImageCopy::new_with_pool(img, 0, false, w, h, dst, Some(&pool));
+                assert_eq!(parallel.opaque, single.opaque);
+                assert_eq!(parallel.w, single.w);
+                assert_eq!(parallel.px, single.px);
             }
         }
     }

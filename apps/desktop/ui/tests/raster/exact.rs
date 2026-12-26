@@ -258,13 +258,31 @@ fn blending_gradients_glyphs_svg_and_images() {
         }
     }
 
-    let s = scene_of([img_prim(
-        rect(-80_000., -80_000., 160_000., 160_000.),
-        image(&mut rng, 16, 16, false),
-        0.,
-        1.,
-    )]);
+    let big_img = image(&mut rng, 16, 16, false);
+    let s = scene_of([img_prim(rect(-80_000., -80_000., 160_000., 160_000.), big_img.clone(), 0., 1.)]);
     let (mut rr, mut fb) = (Renderer::with_threads(1), Framebuffer::new(W, H));
     rr.render(&s, GlyphBlend::IDENTITY, &mut fb);
     assert!(rr.cache_bytes() < (W * H * 4 + 4096) as usize && fb.pixels.iter().any(|&p| p != 0));
+
+    // Oversized image cropped to its clip rectangle matches the unclipped viewport inside the clip
+    // and caches only the clipped area.
+    let sub_clip = rect(18., 22., 48., 36.);
+    let clipped = scene_of([Primitive::Image(Image {
+        bounds: rect(-80_000., -80_000., 160_000., 160_000.),
+        clip: sub_clip,
+        corner_radii: Corners::default(),
+        image: big_img,
+        frame: 0,
+        grayscale: false,
+        opacity: 1.,
+    })]);
+    let (mut rc, mut fbc) = (Renderer::with_threads(1), Framebuffer::new(W, H));
+    rc.render(&clipped, GlyphBlend::IDENTITY, &mut fbc);
+    assert!(rc.cache_bytes() < (48 * 36 * 4 + 4096) as usize);
+    for y in 0..H {
+        for x in 0..W {
+            let inside = (18..66).contains(&x) && (22..58).contains(&y);
+            assert_eq!(fbc.pixel(x, y), if inside { fb.pixel(x, y) } else { 0 }, "({x},{y})");
+        }
+    }
 }

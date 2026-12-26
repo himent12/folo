@@ -37,12 +37,113 @@ pub(crate) fn glyph_alpha_f32(m: u8, c: [f32; 4], blend: &GlyphBlend) -> f32 {
     sat(c[3] * a)
 }
 
-/// Alpha (`0..=ONE`) for each mask byte.
-pub(crate) struct AlphaLut(pub [u32; 256]);
+/// Precomputed SSE2 blend parameters for one mask level `m`.
+#[cfg(target_arch = "x86_64")]
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct MaskEntry {
+    /// `[b_lo, g_lo, r_lo, inv]` as `i16` (`inv = ONE - a` when `a > 0`, else `0`).
+    lo_inv: [i16; 4],
+    /// `[b_hi, g_hi, r_hi, nz]` as `i16` (`nz = -1` when `a > 0`, else `0`).
+    hi_nz: [i16; 4],
+}
+
+#[cfg(target_arch = "x86_64")]
+impl MaskEntry {
+    #[inline]
+    fn new(tint: &Tint, a: u32) -> Self {
+        if a == 0 {
+            return Self { lo_inv: [0; 4], hi_nz: [0; 4] };
+        }
+        let h = ONE / 2;
+        let (rb, gb, bb) = (((tint.r * a) >> 8) + h, ((tint.g * a) >> 8) + h, ((tint.b * a) >> 8) + h);
+        Self {
+            lo_inv: [bb as i16, gb as i16, rb as i16, (ONE - a) as i16],
+            hi_nz: [(bb >> 16) as i16, (gb >> 16) as i16, (rb >> 16) as i16, -1],
+        }
+    }
+}
+
+/// Alpha (`0..=ONE`) for each mask byte, paired with precomputed SIMD blend entries for its `Tint`.
+pub(crate) struct AlphaLut {
+    pub alphas: [u32; 256],
+    #[cfg(target_arch = "x86_64")]
+    simd: [MaskEntry; 256],
+    full_opaque: bool,
+    #[cfg(debug_assertions)]
+    tint: Tint,
+}
 
 impl AlphaLut {
+    pub fn from_alphas(alphas: [u32; 256], tint: &Tint) -> Self {
+        Self {
+            #[cfg(target_arch = "x86_64")]
+            simd: std::array::from_fn(|m| MaskEntry::new(tint, alphas[m])),
+            full_opaque: alphas[255] == ONE,
+            alphas,
+            #[cfg(debug_assertions)]
+            tint: *tint,
+        }
+    }
+
     pub fn glyph(c: [f32; 4], blend: &GlyphBlend) -> Self {
-        Self(std::array::from_fn(|m| alpha16(glyph_alpha_f32(m as u8, c, blend))))
+        let tint = Tint::new(c);
+        let alphas = std::array::from_fn(|m| alpha16(glyph_alpha_f32(m as u8, c, blend)));
+        Self::from_alphas(alphas, &tint)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn draw_mask_chunks_sse2(
+    dst: &mut [[u32; 4]],
+    src: &[[u8; 4]],
+    table: &[MaskEntry; 256],
+    packed: u32,
+    full_opaque: bool,
+) {
+    use std::arch::x86_64::*;
+
+    let zero = _mm_setzero_si128();
+    let sign_bit = _mm_set1_epi16(i16::MIN);
+    let rgb_lanes = _mm_setr_epi16(-1, -1, -1, 0, -1, -1, -1, 0);
+    let rgb_mask = _mm_set1_epi32(0x00ff_ffff);
+    let opaque_px = _mm_set1_epi32(packed as i32);
+    let tbl_ptr = table.as_ptr();
+
+    let blend_pair = |d: __m128i, m0: usize, m1: usize| {
+        // SAFETY: `m0, m1 <= 255` and `table` is 16-byte aligned with 256 `MaskEntry` elements.
+        let e0 = unsafe { _mm_load_si128(tbl_ptr.add(m0).cast::<__m128i>()) };
+        let e1 = unsafe { _mm_load_si128(tbl_ptr.add(m1).cast::<__m128i>()) };
+        let src_lo = _mm_unpacklo_epi64(e0, e1);
+        let src_hi = _mm_unpackhi_epi64(e0, e1);
+        let inv16 = _mm_shufflehi_epi16::<0xff>(_mm_shufflelo_epi16::<0xff>(src_lo));
+        let nz = _mm_and_si128(_mm_shufflehi_epi16::<0xff>(_mm_shufflelo_epi16::<0xff>(src_hi)), rgb_lanes);
+        let sum = _mm_add_epi16(_mm_mullo_epi16(d, inv16), src_lo);
+        let carry = _mm_cmplt_epi16(_mm_xor_si128(sum, sign_bit), _mm_xor_si128(src_lo, sign_bit));
+        let res = _mm_sub_epi16(_mm_add_epi16(_mm_mulhi_epu16(d, inv16), src_hi), carry);
+        _mm_or_si128(_mm_and_si128(res, nz), _mm_andnot_si128(nz, d))
+    };
+
+    for (dst_chunk, m_chunk) in dst.iter_mut().zip(src) {
+        let m4 = u32::from_ne_bytes(*m_chunk);
+        if m4 == 0 {
+            continue;
+        }
+        let ptr = dst_chunk.as_mut_ptr().cast::<__m128i>();
+        if m4 == 0xffff_ffff && full_opaque {
+            // SAFETY: `dst_chunk` is 16 writable bytes.
+            unsafe { _mm_storeu_si128(ptr, opaque_px) };
+            continue;
+        }
+        // SAFETY: `dst_chunk` is 16 bytes valid for unaligned 128-bit load/store.
+        let px = _mm_and_si128(unsafe { _mm_loadu_si128(ptr) }, rgb_mask);
+        let out = _mm_packus_epi16(
+            blend_pair(_mm_unpacklo_epi8(px, zero), m_chunk[0] as usize, m_chunk[1] as usize),
+            blend_pair(_mm_unpackhi_epi8(px, zero), m_chunk[2] as usize, m_chunk[3] as usize),
+        );
+        // SAFETY: `ptr` points to 16 writable bytes of `dst_chunk`.
+        unsafe { _mm_storeu_si128(ptr, out) };
     }
 }
 
@@ -56,12 +157,47 @@ pub(crate) fn draw_mask(
     tint: &Tint,
     r: IRect,
 ) {
+    #[cfg(debug_assertions)]
+    debug_assert_eq!(lut.tint, *tint);
     let (x0, n) = ((r.x0 - origin.0) as usize, (r.x1 - r.x0) as usize);
     for y in r.y0..r.y1 {
         let start = (y - origin.1) as usize * mask_w + x0;
-        for (p, &m) in t.row(y, r.x0, r.x1).iter_mut().zip(&mask[start..start + n]) {
+        let src = &mask[start..start + n];
+        let row = t.row(y, r.x0, r.x1);
+        #[cfg(target_arch = "x86_64")]
+        if n >= 4 {
+            let (dst_chunks, dst_tail) = row.as_chunks_mut::<4>();
+            let (src_chunks, src_tail) = src.as_chunks::<4>();
+            // SAFETY: SSE2 is baseline on x86_64 and chunk slices have equal length.
+            unsafe { draw_mask_chunks_sse2(dst_chunks, src_chunks, &lut.simd, tint.packed, lut.full_opaque) };
+            for (p, &m) in dst_tail.iter_mut().zip(src_tail) {
+                if m != 0 {
+                    *p = tint.over(*p, lut.alphas[m as usize]);
+                }
+            }
+            continue;
+        }
+        let (dst_chunks, dst_tail) = row.as_chunks_mut::<4>();
+        let (src_chunks, src_tail) = src.as_chunks::<4>();
+        for (dc, sc) in dst_chunks.iter_mut().zip(src_chunks) {
+            let m4 = u32::from_ne_bytes(*sc);
+            if m4 == 0 {
+                continue;
+            }
+            if m4 == 0xffff_ffff && lut.full_opaque {
+                *dc = [tint.packed; 4];
+                continue;
+            }
+            for i in 0..4 {
+                let m = sc[i];
+                if m != 0 {
+                    dc[i] = tint.over(dc[i], lut.alphas[m as usize]);
+                }
+            }
+        }
+        for (p, &m) in dst_tail.iter_mut().zip(src_tail) {
             if m != 0 {
-                *p = tint.over(*p, lut.0[m as usize]);
+                *p = tint.over(*p, lut.alphas[m as usize]);
             }
         }
     }
@@ -170,11 +306,11 @@ pub(crate) fn draw_svg(
 #[inline(always)]
 fn svg_alpha(lut: &AlphaLut, s: u32) -> u32 {
     let (i, f) = ((s >> 16) as usize, (s & 0xffff) as u64);
-    let a0 = lut.0[i] as u64;
+    let a0 = lut.alphas[i] as u64;
     if f == 0 {
         return a0 as u32;
     }
-    let a1 = lut.0[(i + 1).min(255)] as u64;
+    let a1 = lut.alphas[(i + 1).min(255)] as u64;
     ((a0 * (65536 - f) + a1 * f + (1 << 15)) >> 16).min(ONE as u64) as u32
 }
 
@@ -258,15 +394,15 @@ mod tests {
                 [0.2, 0.6, 1., 1.],
             ] {
                 let (lut, tint) = (AlphaLut::glyph(c, blend), Tint::new(c));
-                assert_eq!(lut.0[0], 0);
+                assert_eq!(lut.alphas[0], 0);
                 for m in 0..=255u8 {
                     let a = glyph_alpha_f32(m, c, blend);
-                    assert!((lut.0[m as usize] as f32 / ONE as f32 - a).abs() <= 1. / 65536.);
+                    assert!((lut.alphas[m as usize] as f32 / ONE as f32 - a).abs() <= 1. / 65536.);
                     for d in [0x000000u32, 0xffffff, 0x202428, 0xe0d8d0] {
                         let ch = [(d >> 16) & 0xff, (d >> 8) & 0xff, d & 0xff];
                         let want: [u32; 3] =
                             std::array::from_fn(|i| unorm(c[i] * a + ch[i] as f32 / 255. * (1. - a)));
-                        let p = if m == 0 { d } else { tint.over(d, lut.0[m as usize]) };
+                        let p = if m == 0 { d } else { tint.over(d, lut.alphas[m as usize]) };
                         let got = [(p >> 16) & 0xff, (p >> 8) & 0xff, p & 0xff];
                         assert!((0..3).all(|i| want[i].abs_diff(got[i]) <= 1));
                     }
@@ -338,6 +474,46 @@ mod tests {
                 }
             }
             assert_eq!(got, want, "rect {r:?}");
+        }
+    }
+
+    #[test]
+    fn draw_mask_simd_matches_scalar_bit_for_bit() {
+        let dwrite = GlyphBlend::new([0.149_355_4, -0.226_006_7, 0.026_559_83, -0.034_591_47], 1.0);
+        let mask_row: [u8; 21] =
+            [0, 0, 0, 0, 255, 255, 255, 255, 0, 1, 128, 255, 17, 64, 192, 254, 0, 255, 33, 200, 1];
+        for blend in [&dwrite, &GlyphBlend::IDENTITY] {
+            for c in [[1., 1., 1., 1.], [0., 0., 0., 1.], [0.85, 0.42, 0.19, 1.], [0.3, 0.7, 0.9, 0.6]] {
+                let (lut, tint) = (AlphaLut::glyph(c, blend), Tint::new(c));
+                for w in 0..=mask_row.len() {
+                    let init: Vec<u32> = (0..w.max(1) * 2)
+                        .map(|i| ((i as u32 * 0x0013_3751) ^ 0x005a_a53c) & 0x00ff_ffff)
+                        .collect();
+                    let (mut got, mut want) = (init.clone(), init);
+                    if w > 0 {
+                        let mut mask = Vec::with_capacity(w * 2);
+                        mask.extend_from_slice(&mask_row[..w]);
+                        mask.extend(mask_row[..w].iter().rev().copied());
+                        let fm = FrameMut::new(&mut got, w as u32);
+                        // SAFETY: sole target covering the frame.
+                        draw_mask(
+                            &mut unsafe { fm.target(IRect::new(0, 0, w as i32, 2)) },
+                            &mask,
+                            w,
+                            (0, 0),
+                            &lut,
+                            &tint,
+                            IRect::new(0, 0, w as i32, 2),
+                        );
+                        for (p, &m) in want.iter_mut().zip(&mask) {
+                            if m != 0 {
+                                *p = tint.over(*p, lut.alphas[m as usize]);
+                            }
+                        }
+                    }
+                    assert_eq!(got, want, "c={c:?} w={w}");
+                }
+            }
         }
     }
 }
