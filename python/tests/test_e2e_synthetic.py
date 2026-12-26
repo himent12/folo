@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import json
 import os
 import subprocess
 import unittest
+from functools import partial
 from pathlib import Path
 from typing import Optional
 
@@ -47,46 +47,16 @@ class TestSyntheticEndToEnd(unittest.TestCase):
 
         if cls._cli_path is not None:
             ds_dir = cls._tmp_dir / "shapes"
-            subprocess.run(
-                [
-                    str(cls._cli_path),
-                    "dataset",
-                    "synth",
-                    str(ds_dir),
-                    "--images",
-                    "4",
-                    "--imgsz",
-                    "64",
-                ],
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
+            run = partial(
+                subprocess.run, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE
             )
-            subprocess.run(
-                [
-                    str(cls._cli_path),
-                    "train",
-                    "--data",
-                    str(ds_dir),
-                    "--model",
-                    "folo-n",
-                    "--imgsz",
-                    "64",
-                    "--epochs",
-                    "1",
-                    "--batch",
-                    "2",
-                    "--device",
-                    "cpu",
-                    "--project",
-                    str(cls._tmp_dir / "runs"),
-                    "--name",
-                    "synth",
-                ],
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-            )
+            cli = str(cls._cli_path)
+            run([cli, "dataset", "synth", str(ds_dir), "--images", "4", "--imgsz", "64"])
+            run([
+                cli, "train", "--data", str(ds_dir), "--model", "folo-n", "--imgsz", "64",
+                "--epochs", "1", "--batch", "2", "--device", "cpu",
+                "--project", str(cls._tmp_dir / "runs"), "--name", "synth",
+            ])
             best = cls._tmp_dir / "runs" / "synth" / "weights" / "best.folo"
             if best.is_file():
                 cls._model_path = best
@@ -96,10 +66,6 @@ class TestSyntheticEndToEnd(unittest.TestCase):
         real_dir = _helpers.real_checkpoints_dir()
         if real_dir is not None:
             cls._model_path = real_dir / "folo-n.folo"
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        _helpers.remove_temp_dir(cls._tmp_dir)
 
     def _require_model(self) -> Path:
         if self._model_path is None or not self._model_path.is_file():
@@ -117,30 +83,26 @@ class TestSyntheticEndToEnd(unittest.TestCase):
             self.assertEqual(len(det.classes), info.num_classes)
 
             # File, tight RGB, tight RGBA, and strided RGB must all match bit-for-bit!
-            res_file = det.predict(self._img_a_path, preset="balanced", conf=0.01, max_det=15)
+            predict = partial(det.predict, preset="balanced", conf=0.01, max_det=15)
+            res_file = predict(self._img_a_path)
             res_call = det(self._img_a_path, preset="balanced", conf=0.01, max_det=15)
-            res_rgb = det.predict((self._img_a_rgb, 96, 64, 3), preset="balanced", conf=0.01, max_det=15)
+            rgb_a = (self._img_a_rgb, 96, 64, 3)
+            rgb_b = (self._img_b_rgb, 64, 96, 3)
+            res_rgb = predict(rgb_a)
 
             rgba = bytearray(96 * 64 * 4)
             rgba[0::4] = self._img_a_rgb[0::3]
             rgba[1::4] = self._img_a_rgb[1::3]
             rgba[2::4] = self._img_a_rgb[2::3]
             rgba[3::4] = bytes([200] * (96 * 64))
-            res_rgba = det.predict(
-                folo.ImageInput(bytes(rgba), 96, 64, 4), preset="balanced", conf=0.01, max_det=15
-            )
+            res_rgba = predict(folo.ImageInput(bytes(rgba), 96, 64, 4))
 
             row_bytes = 96 * 3
             stride = row_bytes + 16
             padded = bytearray(stride * 64)
             for y in range(64):
                 padded[y * stride : y * stride + row_bytes] = self._img_a_rgb[y * row_bytes : (y + 1) * row_bytes]
-            res_strided = det.predict(
-                folo.ImageInput(padded, 96, 64, 3, stride_bytes=stride),
-                preset="balanced",
-                conf=0.01,
-                max_det=15,
-            )
+            res_strided = predict(folo.ImageInput(padded, 96, 64, 3, stride_bytes=stride))
 
             for label, other in (
                 ("__call__", res_call),
@@ -154,27 +116,20 @@ class TestSyntheticEndToEnd(unittest.TestCase):
                 self.assertGreaterEqual(other.timing.total_ms, 0.0)
 
             # Mixed-aspect batch (files, memory views, mixed path+memory, and empty batch)
-            batch_files = det.predict_batch(
-                [self._img_a_path, self._img_b_path], preset="fast", conf=0.01, max_det=10
-            )
-            batch_mem = det.predict_batch(
-                [(self._img_a_rgb, 96, 64, 3), (self._img_b_rgb, 64, 96, 3)],
-                preset="fast",
-                conf=0.01,
-                max_det=10,
-            )
-            batch_mixed = det.predict_batch(
-                [self._img_a_path, (self._img_b_rgb, 64, 96, 3)],
-                preset="fast",
-                conf=0.01,
-                max_det=10,
-            )
+            batch = partial(det.predict_batch, preset="fast", conf=0.01, max_det=10)
+            batch_files = batch([self._img_a_path, self._img_b_path])
+            batch_mem = batch([rgb_a, rgb_b])
+            batch_mixed = batch([self._img_a_path, rgb_b])
             self.assertEqual(len(batch_files), 2)
             self.assertEqual(batch_files[0].boxes, batch_mem[0].boxes)
             self.assertEqual(batch_files[1].boxes, batch_mem[1].boxes)
             self.assertEqual(len(batch_mixed), 2)
             self.assertEqual((batch_mixed[0].width, batch_mixed[1].width), (96, 64))
             self.assertEqual(det.predict_batch([], preset="fast"), [])
+
+            # Non-adjacent runs of the same type must stay separate and in input order.
+            runs = batch(iter([rgb_a, rgb_b, self._img_b_path, self._img_a_path, rgb_b]), rect=True)
+            self.assertEqual([r.width for r in runs], [96, 64, 64, 96, 64])
 
             # Guard against passing a single string to predict_batch or duplicate per_class_conf keys
             with self.assertRaises(FoloInvalidConfigError):
@@ -186,37 +141,15 @@ class TestSyntheticEndToEnd(unittest.TestCase):
 
             # Exact CLI parity if folo binary is present
             if self._cli_path is not None:
-                proc = subprocess.run(
-                    [
-                        str(self._cli_path),
-                        "predict",
-                        "--model",
-                        str(model),
-                        str(self._img_a_path),
-                        "--device",
-                        "cpu",
-                        "--preset",
-                        "balanced",
-                        "--conf",
-                        "0.01",
-                        "--max-det",
-                        "15",
-                        "--json",
-                    ],
-                    check=True,
-                    capture_output=True,
-                    text=True,
+                boxes = _helpers.cli_boxes(
+                    self._cli_path, model, self._img_a_path, "balanced", "--conf", "0.01", "--max-det", "15"
                 )
-                records = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
-                cli_rec = next(r for r in records if "boxes" in r)
-                self.assertEqual(len(res_file.boxes), len(cli_rec["boxes"]))
-                for got, want in zip(res_file.boxes, cli_rec["boxes"]):
+                self.assertEqual(len(res_file.boxes), len(boxes))
+                for got, want in zip(res_file.boxes, boxes):
                     self.assertEqual(got.class_id, want["class"])
                     self.assertAlmostEqual(got.conf, want["score"], places=5)
-                    self.assertAlmostEqual(got.x1, want["x1"], places=4)
-                    self.assertAlmostEqual(got.y1, want["y1"], places=4)
-                    self.assertAlmostEqual(got.x2, want["x2"], places=4)
-                    self.assertAlmostEqual(got.y2, want["y2"], places=4)
+                    for coord in ("x1", "y1", "x2", "y2"):
+                        self.assertAlmostEqual(getattr(got, coord), want[coord], places=4, msg=coord)
 
         self.assertTrue(det.closed)
         with self.assertRaises(FoloInvalidHandleError):
@@ -246,25 +179,24 @@ class TestSyntheticEndToEnd(unittest.TestCase):
                 self.assertIsNotNone(entry.meets_budget)
 
             # Image-file, raw-RGB, and tight-stride-with-trailing-bytes probe profiles
-            rep_file = det.profile(self._img_a_path, override_preset="fast", warmup=0, repeats=1, imgsz=64)
+            profile = partial(det.profile, override_preset="fast", warmup=0, repeats=1, imgsz=64)
+            rep_file = profile(self._img_a_path)
             self.assertEqual(rep_file.probe_source, "image")
             self.assertEqual((rep_file.probe_width, rep_file.probe_height), (96, 64))
             self.assertEqual(rep_file.selected, "fast")
             self.assertTrue(rep_file.overridden)
 
-            rep_rgb = det.profile((self._img_a_rgb, 96, 64, 3), override_preset="fast", warmup=0, repeats=1, imgsz=64)
+            rgb = (self._img_a_rgb, 96, 64, 3)
+            rep_rgb = profile(rgb)
             self.assertEqual(rep_rgb.probe_source, "image")
             self.assertEqual((rep_rgb.probe_width, rep_rgb.probe_height), (96, 64))
 
-            rep_trailing = det.profile(
+            rep_trailing = profile(
                 folo.ImageInput(self._img_a_rgb + b"\x00" * 32, 96, 64, 3, stride_bytes=96 * 3),
-                override_preset="fast",
-                warmup=0,
-                repeats=1,
-                imgsz=64,
             )
             self.assertEqual((rep_trailing.probe_width, rep_trailing.probe_height), (96, 64))
 
+            predict = partial(det.predict, preset="fast", conf=0.01, max_det=10)
             # Optional NumPy interop (runs when numpy is installed; skipped gracefully otherwise)
             try:
                 import numpy as np  # type: ignore[import-not-found]
@@ -272,21 +204,21 @@ class TestSyntheticEndToEnd(unittest.TestCase):
                 np = None
             if np is not None:
                 arr = np.frombuffer(self._img_a_rgb, dtype=np.uint8).reshape(64, 96, 3)
-                ref = det.predict((self._img_a_rgb, 96, 64, 3), preset="fast", conf=0.01, max_det=10)
-                r_np = det.predict(arr, preset="fast", conf=0.01, max_det=10)
+                ref = predict(rgb)
+                r_np = predict(arr)
                 self.assertEqual(r_np.boxes, ref.boxes)
 
                 # BGR -> RGB flag AND negative-stride slice view [..., ::-1]
                 bgr_arr = np.ascontiguousarray(arr[:, :, ::-1])
-                r_bgr_flag = det.predict(bgr_arr, preset="fast", conf=0.01, max_det=10, bgr=True)
-                r_neg_stride = det.predict(bgr_arr[:, :, ::-1], preset="fast", conf=0.01, max_det=10)
+                r_bgr_flag = predict(bgr_arr, bgr=True)
+                r_neg_stride = predict(bgr_arr[:, :, ::-1])
                 self.assertEqual(r_bgr_flag.boxes, ref.boxes)
                 self.assertEqual(r_neg_stride.boxes, ref.boxes)
 
                 # Row-strided crop slice (zero-copy strided FoloImageView)
                 crop = arr[4:60, 8:88, :]
-                r_crop_view = det.predict(crop, preset="fast", conf=0.01, max_det=10)
-                r_crop_copy = det.predict(np.ascontiguousarray(crop), preset="fast", conf=0.01, max_det=10)
+                r_crop_view = predict(crop)
+                r_crop_copy = predict(np.ascontiguousarray(crop))
                 self.assertEqual(r_crop_view.boxes, r_crop_copy.boxes)
 
             # Optional Pillow interop (runs when PIL is installed; skipped gracefully otherwise)
@@ -296,17 +228,14 @@ class TestSyntheticEndToEnd(unittest.TestCase):
                 PilImage = None
             if PilImage is not None:
                 pil_img = PilImage.frombytes("RGB", (96, 64), self._img_a_rgb)
-                ref = det.predict((self._img_a_rgb, 96, 64, 3), preset="fast", conf=0.01, max_det=10)
-                self.assertEqual(det.predict(pil_img, preset="fast", conf=0.01, max_det=10).boxes, ref.boxes)
-                self.assertEqual(
-                    det.predict(pil_img.convert("RGBA"), preset="fast", conf=0.01, max_det=10).boxes,
-                    ref.boxes,
-                )
+                ref = predict(rgb)
+                self.assertEqual(predict(pil_img).boxes, ref.boxes)
+                self.assertEqual(predict(pil_img.convert("RGBA")).boxes, ref.boxes)
                 # Real Pillow non-RGB modes must convert cleanly (not bypass via __array_interface__)!
                 for mode in ("L", "P", "CMYK", "YCbCr", "HSV"):
                     conv = pil_img.convert(mode)
-                    got = det.predict(conv, preset="fast", conf=0.01, max_det=10)
-                    want = det.predict(conv.convert("RGB"), preset="fast", conf=0.01, max_det=10)
+                    got = predict(conv)
+                    want = predict(conv.convert("RGB"))
                     self.assertEqual(got.boxes, want.boxes, f"Pillow mode {mode} mismatch")
 
             # Unquantized int8 request fails cleanly with FoloInvalidWeightsError

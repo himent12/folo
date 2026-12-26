@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import zlib
 from pathlib import Path
-from typing import Optional
+from typing import Any, Dict, List, Optional
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PYTHON_DIR = REPO_ROOT / "python"
@@ -22,8 +24,7 @@ def make_temp_dir(prefix: str) -> Path:
     base = os.environ.get("FOLO_TEST_TMP", "").strip()
     if base:
         Path(base).mkdir(parents=True, exist_ok=True)
-        return Path(tempfile.mkdtemp(prefix=f"folo-py-{prefix}-", dir=base))
-    return Path(tempfile.mkdtemp(prefix=f"folo-py-{prefix}-"))
+    return Path(tempfile.mkdtemp(prefix=f"folo-py-{prefix}-", dir=base or None))
 
 
 def remove_temp_dir(path: Optional[Path]) -> None:
@@ -86,6 +87,24 @@ def find_folo_cli() -> Optional[Path]:
             if cand.is_file():
                 return cand.resolve()
     return None
+
+
+def prediction_boxes(records: str) -> List[Dict[str, Any]]:
+    """Read the first prediction from CLI JSON lines, including saved golden runs."""
+    parsed = [json.loads(line) for line in records.splitlines() if line.strip()]
+    return next(record["boxes"] for record in parsed if "boxes" in record)
+
+
+def cli_boxes(cli: Path, model: Path, image: Path, preset: str, *options: str) -> List[Dict[str, Any]]:
+    """Run the CPU reference with the same preset and overrides as the SDK."""
+    proc = subprocess.run(
+        [str(cli), "predict", "--model", str(model), str(image), "--device", "cpu", "--preset", preset,
+         *options, "--json"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return prediction_boxes(proc.stdout)
 
 
 def real_checkpoints_dir() -> Optional[Path]:

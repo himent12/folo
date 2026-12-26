@@ -138,6 +138,16 @@ class TestAbiAndDevices(unittest.TestCase):
         self.assertAlmostEqual(box.area, 2400.0)
 
 
+def _memory(source: object, *, bgr: bool = False) -> MemoryImageSource:
+    norm = normalize_source(source, bgr=bgr)
+    assert isinstance(norm, MemoryImageSource)
+    return norm
+
+
+def _pixels(norm: MemoryImageSource) -> bytes:
+    return ctypes.string_at(norm.ptr, norm.data_len)
+
+
 class TestImageNormalization(unittest.TestCase):
     def test_file_raw_tuple_duck_array_and_duck_pil(self) -> None:
         src_path = normalize_source("photo.jpg")
@@ -156,54 +166,47 @@ class TestImageNormalization(unittest.TestCase):
             (memoryview(bytearray(b"\xFF\xEE" + rgb))[2:], 2, 2, 3),
             (memoryview(b"\xFF\xEE" + rgb)[2:], 2, 2, 3),
         ):
-            norm = normalize_source(candidate)
+            norm = _memory(candidate)
             self.assertIsInstance(norm, MemoryImageSource)
-            assert isinstance(norm, MemoryImageSource)
             self.assertEqual((norm.width, norm.height, norm.channels, norm.stride_bytes), (2, 2, 3, 0))
-            self.assertEqual(ctypes.string_at(norm.ptr, norm.data_len), rgb)
+            self.assertEqual(_pixels(norm), rgb)
 
         # BGR channel swap on 2x1 RGB & RGBA
         bgr3 = bytes([10, 20, 30, 40, 50, 60])
-        norm_bgr = normalize_source(folo.ImageInput(bgr3, 2, 1, 3, bgr=True))
-        assert isinstance(norm_bgr, MemoryImageSource)
-        self.assertEqual(ctypes.string_at(norm_bgr.ptr, norm_bgr.data_len), bytes([30, 20, 10, 60, 50, 40]))
+        norm_bgr = _memory(folo.ImageInput(bgr3, 2, 1, 3, bgr=True))
+        self.assertEqual(_pixels(norm_bgr), bytes([30, 20, 10, 60, 50, 40]))
 
         bgr4 = bytes([1, 2, 3, 255, 4, 5, 6, 128])
-        norm_bgra = normalize_source((bgr4, 2, 1, 4), bgr=True)
-        assert isinstance(norm_bgra, MemoryImageSource)
+        norm_bgra = _memory((bgr4, 2, 1, 4), bgr=True)
         self.assertEqual(
-            ctypes.string_at(norm_bgra.ptr, norm_bgra.data_len),
+            _pixels(norm_bgra),
             bytes([3, 2, 1, 255, 6, 5, 4, 128]),
         )
 
         # Duck-typed __array_interface__ zero-copy (contiguous, offset, row-strided, and bgr=True without tobytes)
         buf = bytearray(rgb)
         fake_arr = _FakeArray(buf, (2, 2, 3), "|u1", strides=None)
-        norm_arr = normalize_source(fake_arr)
-        assert isinstance(norm_arr, MemoryImageSource)
+        norm_arr = _memory(fake_arr)
         self.assertEqual(norm_arr.ptr, fake_arr.__array_interface__["data"][0])
 
         # Offset support in __array_interface__
         offset_buf = bytearray(b"\xAA\xBB\xCC" + rgb)
         offset_arr = _FakeArray(offset_buf, (2, 2, 3), "|u1", strides=None, offset=3)
-        norm_off = normalize_source(offset_arr)
-        assert isinstance(norm_off, MemoryImageSource)
-        self.assertEqual(ctypes.string_at(norm_off.ptr, norm_off.data_len), rgb)
+        norm_off = _memory(offset_arr)
+        self.assertEqual(_pixels(norm_off), rgb)
 
         # Duck-typed __array_interface__ without tobytes() still works with bgr=True
         fake_bgr = _FakeArray(bytearray([10, 20, 30, 40, 50, 60]), (1, 2, 3), "|u1", strides=None)
-        norm_fake_bgr = normalize_source(fake_bgr, bgr=True)
-        assert isinstance(norm_fake_bgr, MemoryImageSource)
+        norm_fake_bgr = _memory(fake_bgr, bgr=True)
         self.assertEqual(
-            ctypes.string_at(norm_fake_bgr.ptr, norm_fake_bgr.data_len),
+            _pixels(norm_fake_bgr),
             bytes([30, 20, 10, 60, 50, 40]),
         )
 
         # Non-contiguous stepped memoryview with bgr=True succeeds cleanly
         stepped_mv = memoryview(bytearray([10, 0, 20, 0, 30, 0]))[::2]
-        norm_stepped = normalize_source(folo.ImageInput(stepped_mv, 1, 1, 3, bgr=True))
-        assert isinstance(norm_stepped, MemoryImageSource)
-        self.assertEqual(ctypes.string_at(norm_stepped.ptr, norm_stepped.data_len), bytes([30, 20, 10]))
+        norm_stepped = _memory(folo.ImageInput(stepped_mv, 1, 1, 3, bgr=True))
+        self.assertEqual(_pixels(norm_stepped), bytes([30, 20, 10]))
 
         # Non-contiguous 3-D strided memoryview (e.g. memoryview(frame[::2])) resets stride when packed
         rows4 = bytearray(4 * 2 * 3)
@@ -214,17 +217,15 @@ class TestImageNormalization(unittest.TestCase):
         mv_3d = memoryview(rows4).cast("B", shape=(4, 2, 3))[::2]
         self.assertFalse(mv_3d.c_contiguous)
         expected_rgb = bytes(rows4[0:6] + rows4[12:18])
-        norm_mv3d_rgb = normalize_source(folo.ImageInput(mv_3d, 2, 2, 3, stride_bytes=12, bgr=False))
-        assert isinstance(norm_mv3d_rgb, MemoryImageSource)
+        norm_mv3d_rgb = _memory(folo.ImageInput(mv_3d, 2, 2, 3, stride_bytes=12, bgr=False))
         self.assertEqual(norm_mv3d_rgb.stride_bytes, 0)
-        self.assertEqual(ctypes.string_at(norm_mv3d_rgb.ptr, norm_mv3d_rgb.data_len), expected_rgb)
+        self.assertEqual(_pixels(norm_mv3d_rgb), expected_rgb)
 
-        norm_mv3d_bgr = normalize_source(folo.ImageInput(mv_3d, 2, 2, 3, stride_bytes=12, bgr=True))
-        assert isinstance(norm_mv3d_bgr, MemoryImageSource)
+        norm_mv3d_bgr = _memory(folo.ImageInput(mv_3d, 2, 2, 3, stride_bytes=12, bgr=True))
         self.assertEqual(norm_mv3d_bgr.stride_bytes, 0)
         expected_bgr = bytearray(expected_rgb)
         expected_bgr[0::3], expected_bgr[2::3] = expected_rgb[2::3], expected_rgb[0::3]
-        self.assertEqual(ctypes.string_at(norm_mv3d_bgr.ptr, norm_mv3d_bgr.data_len), bytes(expected_bgr))
+        self.assertEqual(_pixels(norm_mv3d_bgr), bytes(expected_bgr))
 
         # Non-contiguous 2-D padded byte memoryview preserves per-row padding width when packed
         rows4_pad = bytearray(4 * 8)
@@ -234,48 +235,57 @@ class TestImageNormalization(unittest.TestCase):
         mv_2d_pad = memoryview(rows4_pad).cast("B", shape=(4, 8))[::2]
         self.assertFalse(mv_2d_pad.c_contiguous)
         for declared_stride in (8, 16):
-            norm_pad_rgb = normalize_source(folo.ImageInput(mv_2d_pad, 2, 2, 3, stride_bytes=declared_stride))
-            assert isinstance(norm_pad_rgb, MemoryImageSource)
+            norm_pad_rgb = _memory(folo.ImageInput(mv_2d_pad, 2, 2, 3, stride_bytes=declared_stride))
             self.assertEqual(norm_pad_rgb.stride_bytes, 8)
             self.assertEqual(norm_pad_rgb.to_tight_rgb_bytes(), (expected_rgb, 2, 2))
 
-            norm_pad_bgr = normalize_source(
+            norm_pad_bgr = _memory(
                 folo.ImageInput(mv_2d_pad, 2, 2, 3, stride_bytes=declared_stride, bgr=True)
             )
-            assert isinstance(norm_pad_bgr, MemoryImageSource)
             self.assertEqual(norm_pad_bgr.stride_bytes, 0)
-            self.assertEqual(ctypes.string_at(norm_pad_bgr.ptr, norm_pad_bgr.data_len), bytes(expected_bgr))
+            self.assertEqual(_pixels(norm_pad_bgr), bytes(expected_bgr))
         # Explicit tight (stride_bytes=0) still rejects a padded 2-D view cleanly
         with self.assertRaises(FoloInvalidImageError):
-            normalize_source(folo.ImageInput(mv_2d_pad, 2, 2, 3, stride_bytes=0))
+            _memory(folo.ImageInput(mv_2d_pad, 2, 2, 3, stride_bytes=0))
 
         # Row-strided duck array (row stride 10 > 6) stays zero-copy!
         padded = bytearray(20)
         padded[0:6] = rgb[0:6]
         padded[10:16] = rgb[6:12]
         strided_arr = _FakeArray(padded, (2, 2, 3), "|u1", strides=(10, 3, 1))
-        norm_strided = normalize_source(strided_arr)
-        assert isinstance(norm_strided, MemoryImageSource)
+        norm_strided = _memory(strided_arr)
         self.assertEqual(norm_strided.ptr, strided_arr.__array_interface__["data"][0])
         self.assertEqual(norm_strided.stride_bytes, 10)
         tight_bytes, w, h = norm_strided.to_tight_rgb_bytes()
         self.assertEqual((tight_bytes, w, h), (rgb, 2, 2))
 
+        swapped = _memory(strided_arr, bgr=True)
+        self.assertEqual(swapped.stride_bytes, 0)
+        self.assertEqual(_pixels(swapped), bytes([2, 1, 0, 5, 4, 3, 8, 7, 6, 11, 10, 9]))
+
         # Explicit tight stride with trailing bytes trims cleanly in to_tight_rgb_bytes()
-        norm_trailing = normalize_source(folo.ImageInput(rgb + b"\x99\x88\x77\x66", 2, 2, 3, stride_bytes=6))
-        assert isinstance(norm_trailing, MemoryImageSource)
+        norm_trailing = _memory(folo.ImageInput(rgb + b"\x99\x88\x77\x66", 2, 2, 3, stride_bytes=6))
         self.assertEqual(norm_trailing.to_tight_rgb_bytes(), (rgb, 2, 2))
 
         # Duck-typed PIL image WITH __array_interface__ still dispatches to PIL adapter (L and CMYK)!
         fake_pil = _FakePilImage(2, 1, "L", bytes([10, 200]))
-        norm_pil = normalize_source(fake_pil)
-        assert isinstance(norm_pil, MemoryImageSource)
-        self.assertEqual(ctypes.string_at(norm_pil.ptr, norm_pil.data_len), bytes([10, 10, 10, 200, 200, 200]))
+        norm_pil = _memory(fake_pil)
+        self.assertEqual(_pixels(norm_pil), bytes([10, 10, 10, 200, 200, 200]))
 
         fake_cmyk = _FakePilImage(1, 1, "CMYK", bytes([0, 255, 255, 0]))
-        norm_cmyk = normalize_source(fake_cmyk)
-        assert isinstance(norm_cmyk, MemoryImageSource)
-        self.assertEqual((norm_cmyk.channels, ctypes.string_at(norm_cmyk.ptr, norm_cmyk.data_len)), (3, bytes([255, 0, 0])))
+        norm_cmyk = _memory(fake_cmyk)
+        self.assertEqual((norm_cmyk.channels, _pixels(norm_cmyk)), (3, bytes([255, 0, 0])))
+
+    def test_writable_buffer_stays_borrowed_until_source_is_released(self) -> None:
+        for offset in (0, 2):
+            data = bytearray(offset + 6)
+            norm = _memory((memoryview(data)[offset:] if offset else data, 2, 1))
+            data[offset] = 42
+            self.assertEqual(_pixels(norm)[0], 42)
+            with self.assertRaises(BufferError):
+                data.append(1)
+            del norm
+            data.append(1)
 
     def test_invalid_image_inputs_rejected(self) -> None:
         for bad in (

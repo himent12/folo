@@ -113,8 +113,6 @@ def _swap_bgr_bytes(
     row_bytes = width * channels
     stride = stride_bytes if stride_bytes > 0 else row_bytes
     required = (height - 1) * stride + row_bytes
-    if isinstance(raw, memoryview) and not raw.c_contiguous:
-        raw = raw.tobytes()
     mv = memoryview(raw).cast("B")
     if stride_bytes == 0 and len(mv) != height * row_bytes:
         raise _invalid_image(
@@ -163,106 +161,41 @@ def _buffer_to_memory_source(
         # Packing a multi-dimensional view removes inter-row gaps while preserving any per-row
         # padding columns in the view's trailing dimensions, so derive the packed row stride from
         # the copied byte width when an explicit stride was supplied.
-        next_stride = stride_bytes
         if stride_bytes > 0 and buf.ndim >= 2 and buf.shape[0] == height and len(raw_bytes) % height == 0:
             row_bytes = width * channels
             packed_row_bytes = len(raw_bytes) // height
-            if packed_row_bytes == row_bytes:
-                next_stride = 0
-            elif packed_row_bytes > row_bytes:
-                next_stride = packed_row_bytes
-        return _buffer_to_memory_source(raw_bytes, width, height, channels, next_stride, bgr=bgr)
+            if packed_row_bytes >= row_bytes:
+                stride_bytes = 0 if packed_row_bytes == row_bytes else packed_row_bytes
+        buf = raw_bytes
 
     if bgr:
-        swapped = _swap_bgr_bytes(buf, width, height, channels, stride_bytes)
-        ptr = ctypes.cast(swapped, ctypes.c_void_p).value
-        assert ptr is not None
-        return MemoryImageSource(
-            ptr=ptr,
-            data_len=len(swapped),
-            width=width,
-            height=height,
-            channels=channels,
-            stride_bytes=0,
-            keepalive=swapped,
-        )
+        buf = _swap_bgr_bytes(buf, width, height, channels, stride_bytes)
+        stride_bytes = 0
+    elif isinstance(buf, memoryview):
+        buf = buf.cast("B")
 
+    actual_len = len(buf)
     row_bytes = width * channels
-    eff_stride = stride_bytes if stride_bytes > 0 else row_bytes
-    min_len = (height - 1) * eff_stride + row_bytes
-
-    if isinstance(buf, bytes):
-        actual_len = len(buf)
-        if stride_bytes == 0 and actual_len != height * row_bytes:
-            raise _invalid_image(
-                f"tight image buffer length mismatch: expected {height * row_bytes} bytes, got {actual_len}"
-            )
-        if actual_len < min_len:
-            raise _invalid_image(f"strided image buffer too short: expected >= {min_len} bytes, got {actual_len}")
-        ptr = ctypes.cast(buf, ctypes.c_void_p).value
-        assert ptr is not None
-        return MemoryImageSource(
-            ptr=ptr,
-            data_len=actual_len,
-            width=width,
-            height=height,
-            channels=channels,
-            stride_bytes=stride_bytes,
-            keepalive=buf,
-        )
-
-    if isinstance(buf, bytearray):
-        actual_len = len(buf)
-        if stride_bytes == 0 and actual_len != height * row_bytes:
-            raise _invalid_image(
-                f"tight image buffer length mismatch: expected {height * row_bytes} bytes, got {actual_len}"
-            )
-        if actual_len < min_len:
-            raise _invalid_image(f"strided image buffer too short: expected >= {min_len} bytes, got {actual_len}")
-        arr = (ctypes.c_uint8 * actual_len).from_buffer(buf)
-        return MemoryImageSource(
-            ptr=ctypes.addressof(arr),
-            data_len=actual_len,
-            width=width,
-            height=height,
-            channels=channels,
-            stride_bytes=stride_bytes,
-            keepalive=(buf, arr),
-        )
-
-    # Contiguous memoryview (non-contiguous views were packed above)
-    mv_b = buf.cast("B")
-    actual_len = len(mv_b)
+    min_len = (height - 1) * (stride_bytes or row_bytes) + row_bytes
     if stride_bytes == 0 and actual_len != height * row_bytes:
         raise _invalid_image(
             f"tight image buffer length mismatch: expected {height * row_bytes} bytes, got {actual_len}"
         )
     if actual_len < min_len:
         raise _invalid_image(f"strided image buffer too short: expected >= {min_len} bytes, got {actual_len}")
-    if not mv_b.readonly:
-        arr = (ctypes.c_uint8 * actual_len).from_buffer(mv_b)
-        return MemoryImageSource(
-            ptr=ctypes.addressof(arr),
-            data_len=actual_len,
-            width=width,
-            height=height,
-            channels=channels,
-            stride_bytes=stride_bytes,
-            keepalive=(mv_b, arr),
-        )
-    # Read-only memoryview (may be a non-zero slice offset): materialize once safely.
-    raw_bytes = mv_b.tobytes()
-    ptr = ctypes.cast(raw_bytes, ctypes.c_void_p).value
-    assert ptr is not None
-    return MemoryImageSource(
-        ptr=ptr,
-        data_len=len(raw_bytes),
-        width=width,
-        height=height,
-        channels=channels,
-        stride_bytes=stride_bytes,
-        keepalive=raw_bytes,
-    )
+
+    # A read-only slice may have a non-zero offset. Materialize it once, after length checks.
+    if isinstance(buf, memoryview) and buf.readonly:
+        buf = buf.tobytes()
+    if isinstance(buf, bytes):
+        ptr = ctypes.cast(buf, ctypes.c_void_p).value
+        assert ptr is not None
+        keepalive: Any = buf
+    else:
+        arr = (ctypes.c_uint8 * actual_len).from_buffer(buf)
+        ptr = ctypes.addressof(arr)
+        keepalive = (buf, arr)
+    return MemoryImageSource(ptr, actual_len, width, height, channels, stride_bytes, keepalive)
 
 
 def _normalize_array_interface(source: Any, *, bgr: bool) -> MemoryImageSource:
@@ -299,19 +232,10 @@ def _normalize_array_interface(source: Any, *, bgr: bool) -> MemoryImageSource:
     ):
         valid_ptr = data_info[0] + offset
 
+    row_stride: Optional[int] = None
     if valid_ptr is not None:
         if strides is None:
-            data_len = height * row_bytes
-            if not bgr:
-                return MemoryImageSource(
-                    ptr=valid_ptr,
-                    data_len=data_len,
-                    width=width,
-                    height=height,
-                    channels=channels,
-                    stride_bytes=0,
-                    keepalive=(source, iface),
-                )
+            row_stride = row_bytes
         elif (
             isinstance(strides, tuple)
             and len(strides) == 3
@@ -322,18 +246,16 @@ def _normalize_array_interface(source: Any, *, bgr: bool) -> MemoryImageSource:
             and strides[0] >= row_bytes
         ):
             row_stride = strides[0]
-            stride_arg = 0 if row_stride == row_bytes else row_stride
-            data_len = (height - 1) * row_stride + row_bytes
-            if not bgr:
-                return MemoryImageSource(
-                    ptr=valid_ptr,
-                    data_len=data_len,
-                    width=width,
-                    height=height,
-                    channels=channels,
-                    stride_bytes=stride_arg,
-                    keepalive=(source, iface),
-                )
+
+    view = None
+    if valid_ptr is not None and row_stride is not None:
+        stride_arg = 0 if row_stride == row_bytes else row_stride
+        data_len = (height - 1) * row_stride + row_bytes
+        view = MemoryImageSource(
+            valid_ptr, data_len, width, height, channels, stride_arg, keepalive=(source, iface)
+        )
+        if not bgr:
+            return view
 
     # Non-contiguous or BGR array: materialize C-order bytes cleanly without importing numpy.
     if bgr:
@@ -347,24 +269,9 @@ def _normalize_array_interface(source: Any, *, bgr: bool) -> MemoryImageSource:
     if hasattr(source, "tobytes"):
         raw = source.tobytes()
         return _buffer_to_memory_source(raw, width, height, channels, 0, bgr=bgr)
-    if bgr and valid_ptr is not None:
-        if strides is None:
-            raw = ctypes.string_at(valid_ptr, height * row_bytes)
-            return _buffer_to_memory_source(raw, width, height, channels, 0, bgr=True)
-        if (
-            isinstance(strides, tuple)
-            and len(strides) == 3
-            and strides[2] == 1
-            and strides[1] == channels
-            and isinstance(strides[0], int)
-            and not isinstance(strides[0], bool)
-            and strides[0] >= row_bytes
-        ):
-            row_stride = strides[0]
-            stride_arg = 0 if row_stride == row_bytes else row_stride
-            data_len = (height - 1) * row_stride + row_bytes
-            raw = ctypes.string_at(valid_ptr, data_len)
-            return _buffer_to_memory_source(raw, width, height, channels, stride_arg, bgr=True)
+    if bgr and view is not None:
+        raw = ctypes.string_at(view.ptr, view.data_len)
+        return _buffer_to_memory_source(raw, width, height, channels, view.stride_bytes, bgr=True)
     raise _invalid_image("non-contiguous array does not support tobytes()")
 
 
@@ -458,12 +365,3 @@ def normalize_source(source: Any, *, bgr: bool = False) -> NormalizedSource:
         f"unsupported image source type {type(source).__name__!r}; expected str/Path, "
         "numpy.ndarray (HWC uint8), PIL.Image.Image, folo.ImageInput, or (buffer, width, height)"
     )
-
-
-def normalize_optional_profile_source(
-    source: Optional[Any], *, bgr: bool = False
-) -> Optional[NormalizedSource]:
-    """Normalizes an optional probe image for :meth:`folo.Detector.profile`."""
-    if source is None:
-        return None
-    return normalize_source(source, bgr=bgr)
