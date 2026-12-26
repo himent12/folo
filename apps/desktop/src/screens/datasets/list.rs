@@ -52,9 +52,9 @@ pub fn filter_datasets<'a>(
         .filter(|d| format.is_none_or(|f| d.format == f))
         .filter(|d| {
             q.is_empty()
-                || d.name.to_lowercase().contains(&q)
-                || d.format.label().to_lowercase().contains(&q)
-                || d.id.to_lowercase().contains(&q)
+                || contains_query(&d.name, &q)
+                || contains_query(d.format.label(), &q)
+                || contains_query(&d.id, &q)
                 || path_contains_ci(&d.path, &q, q_slash.as_deref())
         })
         .collect()

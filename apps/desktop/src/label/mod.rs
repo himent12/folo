@@ -15,6 +15,7 @@ use folo_ui::{Bounds, Entity, FocusHandle, Pixels, ScrollHandle};
 use crate::api::*;
 use crate::input::TextInput;
 use crate::store::Load;
+use crate::ui::contains_query;
 
 #[cfg(test)]
 pub use editor::ResizeHandle;
@@ -101,9 +102,9 @@ pub fn filter_label_jobs<'a>(jobs: &'a [LabelJob], filter: LabelJobFilter, query
             };
             (filter == LabelJobFilter::All || bucket == filter)
                 && (q.is_empty()
-                    || j.name.to_lowercase().contains(&q)
-                    || j.id.to_lowercase().contains(&q)
-                    || j.classes.iter().any(|c| c.to_lowercase().contains(&q)))
+                    || contains_query(&j.name, &q)
+                    || contains_query(&j.id, &q)
+                    || j.classes.iter().any(|c| contains_query(c, &q)))
         })
         .collect()
 }

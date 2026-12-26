@@ -9,6 +9,17 @@ use super::elements::{StyledExt, text};
 use crate::api::{CloudOffer, CloudPhase, GpuInfo, Label, Model, Run, RunCloud, RunExt, TransferProgress};
 use crate::theme::{TypeStep, ty};
 
+/// Match a list filter whose query has already been lowercased.
+pub fn contains_query(text: &str, lower: &str) -> bool {
+    // Class-heavy lists can visit thousands of short names per keystroke. Bound the
+    // window scan to short ASCII fields and preserve Unicode lowercasing elsewhere.
+    if text.len() <= 64 && text.is_ascii() {
+        let q = lower.as_bytes();
+        return q.is_empty() || text.as_bytes().windows(q.len()).any(|w| w.eq_ignore_ascii_case(q));
+    }
+    text.to_lowercase().contains(lower)
+}
+
 pub fn queue_text(position: Option<u32>) -> String {
     match position {
         Some(1) => "Next to start".into(),
@@ -413,6 +424,31 @@ mod tests {
     use super::*;
     use crate::api::{Backend, CloudAvailability, RunStatus};
     use crate::ui::status_label;
+
+    #[test]
+    fn list_matching_agrees_with_lowercase_substring_search() {
+        for text in [
+            "",
+            "Run_012-AX",
+            "AMBER",
+            "café-CAT",
+            "İmage-猫",
+            "ΟΣ",
+            "Kelvin",
+            &"A".repeat(64),
+            &"A".repeat(65),
+        ] {
+            for query in ["", "a", "N_012", "ax", "ber", "CAFÉ", "İM", "猫", "ΟΣ", "k", "z", &"a".repeat(65)]
+            {
+                let lower = query.to_lowercase();
+                assert_eq!(
+                    contains_query(text, &lower),
+                    text.to_lowercase().contains(&lower),
+                    "{text:?} / {query:?}"
+                );
+            }
+        }
+    }
 
     fn offer(gpu: &str, vram: u64, detail: Option<&str>) -> CloudOffer {
         CloudOffer {
