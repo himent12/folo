@@ -1,4 +1,4 @@
-// Shared controls for the four steps of video active learning.
+// Shared controls and banners for the four steps of video active learning.
 import CircleCheck from '$icons/circle-check';
 import Info from '$icons/info';
 import TriangleAlert from '$icons/triangle-alert';
@@ -16,7 +16,7 @@ export function StepAction(props: Omit<ButtonProps, 'disabled' | 'aria-described
   reason: string | null; compact?: boolean; showBusyReason?: boolean; summary?: () => JSX.Element;
 }) {
   const [, button] = splitProps(props, ['reason', 'compact', 'showBusyReason', 'summary']);
-  const explanation = () => !props.loading || props.showBusyReason ? props.reason : null;
+  const explanation = () => (!props.loading || props.showBusyReason ? props.reason : null);
   return (
     <div class="action-row" class:compact={props.compact} class:with-summary={!!props.summary}>
       {props.summary ? (
@@ -70,7 +70,8 @@ export function resourceOptions<T extends { id: string; name: string }>(items: r
 export function checkpointPicker(models: VideoWorkflowState['models'], busy: Signal<boolean>) {
   const options = computed(() => resourceOptions(models.data, (m) => `${m.arch}, ${m.imgsz} px`));
   return (id: string, label: string, value: Signal<string>, imgsz?: Signal<number>) => (
-    <ChoiceField id={id} label={label} value={value} options={options.get()} disabled={busy.get() || !options.get().length}
+    <ChoiceField
+      id={id} label={label} value={value} options={options.get()} disabled={busy.get() || !options.get().length}
       onchange={(next) => {
         if (!imgsz) return;
         const model = models.data?.find((m) => m.id === next);
@@ -82,16 +83,25 @@ export function checkpointPicker(models: VideoWorkflowState['models'], busy: Sig
 
 const icons = { info: Info, ok: CircleCheck, warn: TriangleAlert, danger: TriangleAlert };
 
-/** Announce blocking errors as alerts and other updates as status messages. */
+/** Announce blocking errors as alerts and other updates as status messages, with optional structured title/actions. */
 export function Banner(props: {
-  tone: keyof typeof icons; icon?: IconType; spaced?: boolean; upload?: boolean; children: JSX.Element;
+  tone: keyof typeof icons; icon?: IconType; spaced?: boolean; upload?: boolean;
+  title?: string; actions?: () => JSX.Element; children?: JSX.Element;
 }) {
-  const [, attrs] = splitProps(props, ['tone', 'icon', 'spaced', 'upload', 'children']);
+  const [, attrs] = splitProps(props, ['tone', 'icon', 'spaced', 'upload', 'title', 'actions', 'children']);
   return (
-    <div class={`banner ${props.tone}`} class:spaced={props.spaced} class:upload={props.upload}
-      role={props.tone === 'danger' || (props.upload && props.tone === 'warn') ? 'alert' : 'status'} {...attrs}>
+    <div
+      class={`banner ${props.tone}`} class:spaced={props.spaced} class:upload={props.upload}
+      role={props.tone === 'danger' || (props.upload && props.tone === 'warn') ? 'alert' : 'status'} {...attrs}
+    >
       <Dynamic component={props.icon ?? icons[props.tone]} size={16} aria-hidden="true" />
-      {props.children}
+      {props.title || props.actions ? (
+        <div class="b-body">
+          {props.title ? <p class="b-title">{props.title}</p> : null}
+          {props.children}
+          {props.actions ? <div class="b-actions">{props.actions()}</div> : null}
+        </div>
+      ) : props.children}
     </div>
   );
 }
@@ -110,6 +120,12 @@ css`
   @media (max-width: 767px) { .fields { grid-template-columns: minmax(0, 1fr); } }
   .banner { display: flex; align-items: flex-start; gap: var(--space-3); padding: var(--space-3) var(--space-4); border-radius: var(--radius-md); border: 1px solid var(--line-panel); font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-primary); }
   .banner > :global(svg) { flex-shrink: 0; margin-top: 2px; }
+  .b-body { display: grid; gap: var(--space-1); min-width: 0; }
+  .upload .b-body { gap: var(--space-2); }
+  .b-title { font-weight: var(--weight-semibold); color: var(--text-primary); }
+  .b-body :global(ul) { display: grid; gap: var(--space-1); color: var(--text-secondary); }
+  .b-body :global(.b-sub) { color: var(--text-secondary); }
+  .b-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); padding-top: var(--space-1); }
   .spaced { margin-top: var(--space-3); }
   .upload { padding: var(--space-4); color: inherit; }
   .banner.info { background: var(--bg-raised); }

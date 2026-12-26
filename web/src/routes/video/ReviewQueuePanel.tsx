@@ -5,7 +5,6 @@ import ExternalLink from '$icons/external-link';
 import Film from '$icons/film';
 import Lock from '$icons/lock';
 import RefreshCw from '$icons/refresh-cw';
-import TriangleAlert from '$icons/triangle-alert';
 import Upload from '$icons/upload';
 import { computed, createUniqueId, css, For } from 'fw';
 import { count, duration, num } from '$lib/format';
@@ -32,61 +31,32 @@ import { formatTimestampMs, REASON_META, SPLIT_META, type ReasonFilter, type Spl
 import type { VideoWorkflowState } from './state';
 
 function FrameCard(props: { s: VideoWorkflowState; frame: SelectedVideoFrame; protectedHoldout: boolean }) {
-  const c = () => props.frame.candidate;
-  const thumbUrl = () => props.s.previewUrls.get().get(c().id);
+  const c = () => props.frame.candidate, thumbUrl = () => props.s.previewUrls.get().get(c().id);
   const included = computed(() => props.protectedHoldout || !props.s.excludedIds.get().has(c().id));
   const split = () => SPLIT_META[c().splitHint];
-  const emptyBoxes = () => c().boxes.length === 0;
 
   return (
-    <article
-      class="frame-card"
-      class:excluded={!included.get()}
-      class:holdout={props.protectedHoldout}
-      data-frame-card={c().id}
-      data-split={c().splitHint}
-    >
+    <article class="frame-card" class:excluded={!included.get()} class:holdout={props.protectedHoldout} data-frame-card={c().id} data-split={c().splitHint}>
       <div class="thumb-wrap">
-        {thumbUrl()
-          ? <img src={thumbUrl()} alt={`${c().clip} at ${formatTimestampMs(c().timestampMs)}`} loading="lazy" />
-          : <div class="thumb-empty">No preview</div>}
+        {thumbUrl() ? <img src={thumbUrl()} alt={`${c().clip} at ${formatTimestampMs(c().timestampMs)}`} loading="lazy" /> : <div class="thumb-empty">No preview</div>}
         <div class="thumb-overlay">
           <Badge tone={split().tone}>{split().label}</Badge>
-          {props.protectedHoldout
-            ? <Badge tone="accent"><Lock size={12} aria-hidden="true" /> Protected</Badge>
-            : <Badge tone="neutral" mono>{c().priorityScore.toFixed(2)}</Badge>}
+          {props.protectedHoldout ? <Badge tone="accent"><Lock size={12} aria-hidden="true" /> Protected</Badge> : <Badge tone="neutral" mono>{c().priorityScore.toFixed(2)}</Badge>}
         </div>
       </div>
-
       <div class="card-body">
         <div class="card-head">
           <span class="clip-label truncate" title={c().clip}><Ident value={c().clip} kind="id" /></span>
           <span class="ts num">{formatTimestampMs(c().timestampMs)}</span>
         </div>
-
         <div class="reason-row">
-          <For each={c().reasons.length ? c().reasons : []} key={(r) => r}>
-            {(r) => <Badge tone={REASON_META[r()].tone}>{REASON_META[r()].label}</Badge>}
-          </For>
-          {emptyBoxes()
-            ? <Badge tone="outline">0 boxes (empty)</Badge>
-            : <Badge tone="neutral">{count(c().boxes.length, 'box')}</Badge>}
+          <For each={c().reasons} key={(r) => r}>{(r) => <Badge tone={REASON_META[r()].tone}>{REASON_META[r()].label}</Badge>}</For>
+          {c().boxes.length ? <Badge tone="neutral">{count(c().boxes.length, 'box')}</Badge> : <Badge tone="outline">0 boxes (empty)</Badge>}
         </div>
-
         <p class="detail">{c().detail || (props.protectedHoldout ? 'Sampled independently for untouched test evaluation.' : 'Candidate sampled for review.')}</p>
-
         <div class="card-foot">
-          {props.protectedHoldout ? (
-            <span class="protected-note">Always uploaded first for untouched test holdout</span>
-          ) : (
-            <Button
-              size="sm"
-              variant={included.get() ? 'secondary' : 'ghost'}
-              icon={included.get() ? Check : undefined}
-              aria-pressed={included.get()}
-              data-toggle-frame={c().id}
-              onclick={() => props.s.toggleFrameIncluded(c().id)}
-            >
+          {props.protectedHoldout ? <span class="protected-note">Always uploaded first for untouched test holdout</span> : (
+            <Button size="sm" variant={included.get() ? 'secondary' : 'ghost'} icon={included.get() ? Check : undefined} aria-pressed={included.get()} data-toggle-frame={c().id} onclick={() => props.s.toggleFrameIncluded(c().id)}>
               {included.get() ? 'Included' : 'Excluded'}
             </Button>
           )}
@@ -97,20 +67,13 @@ function FrameCard(props: { s: VideoWorkflowState; frame: SelectedVideoFrame; pr
 }
 
 export default function ReviewQueuePanel(props: { s: VideoWorkflowState }) {
-  const s = props.s;
-  const uid = createUniqueId();
-
+  const s = props.s, uid = createUniqueId();
   const frameGrid = (frames: VideoWorkflowState['filteredHardFrames'], protectedHoldout: boolean) => (
-    <div class="card-grid">
-      <For each={frames.get()} key={(f) => f.candidate.id}>
-        {(f) => <FrameCard s={s} frame={f()} protectedHoldout={protectedHoldout} />}
-      </For>
-    </div>
+    <div class="card-grid"><For each={frames.get()} key={(f) => f.candidate.id}>{(f) => <FrameCard s={s} frame={f()} protectedHoldout={protectedHoldout} />}</For></div>
   );
 
   const reasonOptions = computed<SegmentedOption<ReasonFilter>[]>(() => {
-    const res = s.scanResult.get();
-    const rc = res?.selection.reasonCounts;
+    const res = s.scanResult.get(), rc = res?.selection.reasonCounts;
     const total = (res?.selectedFrames.length ?? 0) + (res?.representativeFrames.length ?? 0);
     return [
       { value: 'all', label: 'All', meta: String(total) },
@@ -121,16 +84,9 @@ export default function ReviewQueuePanel(props: { s: VideoWorkflowState }) {
       { value: 'representative_holdout', label: 'Untouched test', meta: String(res?.representativeFrames.length ?? 0) },
     ];
   });
-
-  const clipOptions = computed(() => [
-    { value: '', label: 'All clips' },
-    ...s.availableScanClips.get().map((c) => ({ value: c, label: c })),
-  ]);
-
+  const clipOptions = computed(() => [{ value: '', label: 'All clips' }, ...s.availableScanClips.get().map((c) => ({ value: c, label: c }))]);
   const splitOptions = computed<SegmentedOption<SplitFilter>[]>(() => {
-    const res = s.scanResult.get();
-    const sel = res?.selectedFrames ?? [];
-    const rep = res?.representativeFrames ?? [];
+    const res = s.scanResult.get(), sel = res?.selectedFrames ?? [], rep = res?.representativeFrames ?? [];
     return [
       { value: 'all', label: 'All' },
       { value: 'train', label: 'Train', meta: String(sel.filter((f) => f.candidate.splitHint === 'train').length) },
@@ -138,81 +94,42 @@ export default function ReviewQueuePanel(props: { s: VideoWorkflowState }) {
       { value: 'test', label: 'Test', meta: String(rep.length) },
     ];
   });
-
-  const existingJobOptions = computed(() =>
-    resourceOptions(s.labelJobs.data, (j) => count(j.counts.images, 'image')),
-  );
-
+  const existingJobOptions = computed(() => resourceOptions(s.labelJobs.data, (j) => count(j.counts.images, 'image')));
   const effectiveClasses = computed(() => addClasses(s.uploadClasses.get(), s.uploadClassDraft.get(), CLASSES_MAX));
   const totalToUpload = computed(() => s.includedHardFrames.get().length + (s.scanResult.get()?.representativeFrames.length ?? 0));
-
   const uploadGateReason = computed(() => {
     if (s.uploading.get()) return 'Upload in progress';
     if (!s.videoSplitsConfirmed.get()) return 'Confirming server video-labeling capabilities…';
     if (s.uploadPartial.get()) return 'Send remaining frames above to finish the partial upload, or dismiss to start over';
-    if (totalToUpload.get() === 0) return 'Include at least one frame to upload';
+    if (!totalToUpload.get()) return 'Include at least one frame to upload';
     if (s.uploadMode.get() === 'new') {
       if (!s.uploadJobName.get().trim()) return 'Enter a labeling job name';
-      if (effectiveClasses.get().length === 0) return 'Add at least one class';
-    } else if (!s.uploadExistingJobId.get().trim()) {
-      return 'Select an existing labeling job';
-    }
+      if (!effectiveClasses.get().length) return 'Add at least one class';
+    } else if (!s.uploadExistingJobId.get().trim()) return 'Select an existing labeling job';
     const clsCheck = s.uploadClassCheck.get();
-    if (clsCheck && !clsCheck.ok) return clsCheck.error;
-    return null;
+    return clsCheck && !clsCheck.ok ? clsCheck.error : null;
   });
-
-  const classesBinding = {
-    get: () => s.uploadClasses.get(),
-    set: (next: string[]) => s.setUploadClasses(next),
-  };
+  const classesBinding = { get: () => s.uploadClasses.get(), set: (next: string[]) => s.setUploadClasses(next) };
 
   return (
     <div class="queue-wrap" data-step-panel="queue">
       {!s.scanResult.get() ? (
         <Panel>
-          <EmptyState
-            icon={Film}
-            title="No scanned video frames yet"
-            description="Add local video clips and run a bounded scan in Step 1 to build a ranked review queue."
-            actions={() => <Button variant="primary" onclick={() => s.step.set('footage')}>Back to Step 1</Button>}
-          />
+          <EmptyState icon={Film} title="No scanned video frames yet" description="Add local video clips and run a bounded scan in Step 1 to build a ranked review queue." actions={() => <Button variant="primary" onclick={() => s.step.set('footage')}>Back to Step 1</Button>} />
         </Panel>
       ) : (
         <>
           <KpiStrip label="Video scan summary">
-            <Stat
-              label="Sampled frames"
-              value={num(s.scanResult.get()!.decodedFrames)}
-              sub={`${duration(s.scanResult.get()!.elapsedMs / 1000)}${s.scanResult.get()!.usedTracker ? ' · ByteTrack' : ''}`}
-            />
-            <Stat
-              label="Ranked hard frames"
-              value={num(s.scanResult.get()!.selectedFrames.length)}
-              sub={`${num(s.includedHardFrames.get().length)} included for upload`}
-            />
-            <Stat
-              label="Untouched test holdout"
-              value={num(s.scanResult.get()!.representativeFrames.length)}
-              sub="Protected · uploaded first"
-            />
-            <Stat
-              label="Filtered out"
-              value={num(s.scanResult.get()!.selection.droppedDuplicates + s.scanResult.get()!.selection.droppedGuardGap)}
-              sub={`${num(s.scanResult.get()!.selection.droppedDuplicates)} dup · ${num(s.scanResult.get()!.selection.droppedGuardGap)} guard gap`}
-            />
+            <Stat label="Sampled frames" value={num(s.scanResult.get()!.decodedFrames)} sub={`${duration(s.scanResult.get()!.elapsedMs / 1000)}${s.scanResult.get()!.usedTracker ? ' · ByteTrack' : ''}`} />
+            <Stat label="Ranked hard frames" value={num(s.scanResult.get()!.selectedFrames.length)} sub={`${num(s.includedHardFrames.get().length)} included for upload`} />
+            <Stat label="Untouched test holdout" value={num(s.scanResult.get()!.representativeFrames.length)} sub="Protected · uploaded first" />
+            <Stat label="Filtered out" value={num(s.scanResult.get()!.selection.droppedDuplicates + s.scanResult.get()!.selection.droppedGuardGap)} sub={`${num(s.scanResult.get()!.selection.droppedDuplicates)} dup · ${num(s.scanResult.get()!.selection.droppedGuardGap)} guard gap`} />
           </KpiStrip>
 
           {s.scanResult.get()!.warnings.length > 0 ? (
-            <div class="warn-list" role="status" data-scan-warnings>
-              <TriangleAlert size={16} aria-hidden="true" />
-              <div>
-                <p class="warn-title">Sampling & anti-leakage notes</p>
-                <ul>
-                  <For each={s.scanResult.get()!.warnings} key={(w) => w}>{(w) => <li>{w()}</li>}</For>
-                </ul>
-              </div>
-            </div>
+            <Banner tone="warn" title="Sampling & anti-leakage notes" data-scan-warnings="">
+              <ul><For each={s.scanResult.get()!.warnings} key={(w) => w}>{(w) => <li>{w()}</li>}</For></ul>
+            </Banner>
           ) : null}
 
           <Panel
@@ -229,9 +146,7 @@ export default function ReviewQueuePanel(props: { s: VideoWorkflowState }) {
               <Segmented label="Filter by selection reason" wrap size="sm" bind:value={s.reasonFilter} options={reasonOptions.get()} />
               <div class="filter-right">
                 {s.availableScanClips.get().length > 1 ? (
-                  <span class="clip-pick">
-                    <Select label="Filter by source clip" size="sm" value={s.clipFilter.get()} onchange={(v) => s.clipFilter.set(v)} options={clipOptions.get()} />
-                  </span>
+                  <span class="clip-pick"><Select label="Filter by source clip" size="sm" value={s.clipFilter.get()} onchange={(v) => s.clipFilter.set(v)} options={clipOptions.get()} /></span>
                 ) : null}
                 <Segmented label="Filter by split" size="sm" bind:value={s.splitFilter} options={splitOptions.get()} />
               </div>
@@ -252,154 +167,113 @@ export default function ReviewQueuePanel(props: { s: VideoWorkflowState }) {
                 <h3 class="group-label">Ranked hard frames ({s.filteredHardFrames.get().length})</h3>
                 <span class="hint-line">Ordered by priority score across uncertainty, track disappearances, empty drops, and model disagreement.</span>
               </div>
-              {s.filteredHardFrames.get().length === 0 ? (
-                <p class="empty-inline">No hard frames match the active filters.</p>
-              ) : (
-                frameGrid(s.filteredHardFrames, false)
-              )}
+              {s.filteredHardFrames.get().length ? frameGrid(s.filteredHardFrames, false) : <p class="empty-inline">No hard frames match the active filters.</p>}
             </div>
           </Panel>
 
           <Panel title="Send frames to Labeling">
             <div class="upload-form">
               <Segmented
-                label="Upload destination"
-                wrap
-                bind:value={s.uploadMode}
+                label="Upload destination" wrap bind:value={s.uploadMode}
                 options={[
                   { value: 'new', label: 'Create new labeling job' },
-                  { value: 'existing', label: 'Append to existing job', disabled: existingJobOptions.get().length === 0, tip: existingJobOptions.get().length === 0 ? 'No existing labeling jobs yet' : undefined },
+                  { value: 'existing', label: 'Append to existing job', disabled: !existingJobOptions.get().length, tip: !existingJobOptions.get().length ? 'No existing labeling jobs yet' : undefined },
                 ]}
               />
 
               {s.uploadMode.get() === 'new' ? (
                 <div class="upload-fields">
-                  <Field label="Job name" for={`${uid}-job-name`}>
-                    <Input id={`${uid}-job-name`} bind:value={s.uploadJobName} placeholder="e.g. court-review" disabled={s.uploading.get()} />
-                  </Field>
+                  <Field label="Job name" for={`${uid}-job-name`}><Input id={`${uid}-job-name`} bind:value={s.uploadJobName} placeholder="e.g. court-review" disabled={s.uploading.get()} /></Field>
                   <Field label="Classes" for={`${uid}-classes`} hint={`Prefilled from the primary detector. Press Enter or comma to add (up to ${CLASSES_MAX}).`}>
                     <ClassChips id={`${uid}-classes`} bind:classes={classesBinding} bind:draft={s.uploadClassDraft} max={CLASSES_MAX} placeholder="person, car, …" />
                   </Field>
-                  <Field label="Agent instructions" for={`${uid}-instructions`} optional>
-                    <Input id={`${uid}-instructions`} bind:value={s.uploadInstructions} placeholder="Optional guidance for manual or agent review" disabled={s.uploading.get()} />
-                  </Field>
+                  <Field label="Agent instructions" for={`${uid}-instructions`} optional><Input id={`${uid}-instructions`} bind:value={s.uploadInstructions} placeholder="Optional guidance for manual or agent review" disabled={s.uploading.get()} /></Field>
                 </div>
               ) : (
                 <div class="existing-row">
-                  <ChoiceField label="Existing labeling job" id={`${uid}-existing-job`}
-                    value={s.uploadExistingJobId} options={existingJobOptions.get()} disabled={s.uploading.get()} />
+                  <ChoiceField label="Existing labeling job" id={`${uid}-existing-job`} value={s.uploadExistingJobId} options={existingJobOptions.get()} disabled={s.uploading.get()} />
                   <Button size="sm" variant="ghost" icon={RefreshCw} onclick={() => void s.labelJobs.refresh()}>Refresh jobs</Button>
                 </div>
               )}
 
               {s.uploadClassCheck.get() && !s.uploadClassCheck.get()!.ok ? (
-                <Banner tone="danger" upload data-class-map-error="">
-                  <div class="conflict-body">
-                    <p class="conflict-title">Proposal class mismatch</p>
-                    <p>{(s.uploadClassCheck.get() as { ok: false; error: string }).error}</p>
-                  </div>
+                <Banner tone="danger" upload title="Proposal class mismatch" data-class-map-error="">
+                  <p>{(s.uploadClassCheck.get() as { ok: false; error: string }).error}</p>
                 </Banner>
               ) : s.uploadClassCheck.get()?.ok && (s.uploadClassCheck.get() as { ok: true; remappedBoxCount: number; remappedPairs: string[] }).remappedBoxCount > 0 ? (
                 <Banner tone="info" data-class-map-remap="">
-                  <span>
-                    Proposals will be remapped by class name to match the target job:{' '}
-                    {(s.uploadClassCheck.get() as { ok: true; remappedPairs: string[] }).remappedPairs.join(', ')}.
-                  </span>
+                  <span>Proposals will be remapped by class name to match the target job: {(s.uploadClassCheck.get() as { ok: true; remappedPairs: string[] }).remappedPairs.join(', ')}.</span>
                 </Banner>
               ) : null}
 
               {s.uploading.get() && s.uploadProgress.get() ? (
                 <div class="upload-progress" role="status">
-                  <Progress
-                    value={s.uploadProgress.get()!.total > 0 ? s.uploadProgress.get()!.sent / s.uploadProgress.get()!.total : 0}
-                    label="Uploading frames to Labeling"
-                  />
+                  <Progress value={s.uploadProgress.get()!.total > 0 ? s.uploadProgress.get()!.sent / s.uploadProgress.get()!.total : 0} label="Uploading frames to Labeling" />
                   <span class="hint-line num">Uploading {s.uploadProgress.get()!.sent} / {s.uploadProgress.get()!.total} frames (reserved test frames uploaded first)…</span>
                 </div>
               ) : null}
 
               {s.uploadConflict.get() ? (
-                <Banner tone="danger" upload data-test-upload-conflict="">
-                  <div class="conflict-body">
-                    <p class="conflict-title">Reserved test holdout upload conflict</p>
-                    <p>{s.uploadConflict.get()!.message}</p>
-                    <p class="conflict-sub">Existing reviewed labels were not modified and export was not started.</p>
-                    <ul>
-                      <For each={s.uploadConflict.get()!.skippedTestFrames} key={(sk) => sk.file}>
-                        {(sk) => <li><Ident value={sk().file} kind="id" /> — {sk().reason}</li>}
-                      </For>
-                    </ul>
-                    <div class="conflict-actions">
+                <Banner
+                  tone="danger" upload title="Reserved test holdout upload conflict" data-test-upload-conflict=""
+                  actions={() => (
+                    <>
                       <Button size="sm" variant="secondary" onclick={() => { s.uploadMode.set('new'); s.uploadConflict.set(null); }}>Create a separate new job instead</Button>
                       <Button size="sm" variant="ghost" iconRight={ExternalLink} href={href(`/datasets/label/${s.uploadConflict.get()!.job.id}?from=video`)}>Inspect job in Labeling</Button>
-                    </div>
-                  </div>
+                    </>
+                  )}
+                >
+                  <p>{s.uploadConflict.get()!.message}</p>
+                  <p class="b-sub">Existing reviewed labels were not modified and export was not started.</p>
+                  <ul><For each={s.uploadConflict.get()!.skippedTestFrames} key={(sk) => sk.file}>{(sk) => <li><Ident value={sk().file} kind="id" /> — {sk().reason}</li>}</For></ul>
                 </Banner>
               ) : null}
 
               {s.uploadPartial.get() ? (
-                <Banner tone="warn" upload data-upload-partial="">
-                  <div class="conflict-body">
-                    <p class="conflict-title">Partial upload saved to {s.uploadPartial.get()!.job.name}</p>
-                    <Meta>
-                      <span>{count(s.uploadPartial.get()!.added.length, 'frame')} added</span>
-                      {s.uploadPartial.get()!.skipped.length ? <span>{count(s.uploadPartial.get()!.skipped.length, 'frame')} skipped</span> : null}
-                      <span>{count(s.uploadPartial.get()!.unsentCount, 'frame')} remaining unsent</span>
-                    </Meta>
-                    <p class="conflict-sub">
-                      {(() => { const cause = s.uploadPartial.get()!.cause; return cause instanceof Error ? cause.message : String(cause); })()}
-                    </p>
-                    <div class="conflict-actions">
-                      <Button
-                        size="sm"
-                        variant="primary"
-                        icon={Upload}
-                        loading={s.uploading.get()}
-                        disabled={s.uploading.get() || !s.videoSplitsConfirmed.get()}
-                        data-resume-upload
-                        onclick={() => void s.resumePartialUpload()}
-                      >
+                <Banner
+                  tone="warn" upload title={`Partial upload saved to ${s.uploadPartial.get()!.job.name}`} data-upload-partial=""
+                  actions={() => (
+                    <>
+                      <Button size="sm" variant="primary" icon={Upload} loading={s.uploading.get()} disabled={s.uploading.get() || !s.videoSplitsConfirmed.get()} data-resume-upload onclick={() => void s.resumePartialUpload()}>
                         Send remaining {count(s.uploadPartial.get()!.unsentCount, 'frame')}
                       </Button>
-                      <Button size="sm" variant="secondary" iconRight={ExternalLink} href={href(`/datasets/label/${s.uploadPartial.get()!.job.id}?from=video`)}>
-                        Inspect job in Labeling
-                      </Button>
-                      <Button size="sm" variant="secondary" iconRight={ArrowRight} onclick={() => s.step.set('finetune')}>
-                        Continue to Step 3
-                      </Button>
-                      <Button size="sm" variant="ghost" disabled={s.uploading.get()} data-dismiss-partial onclick={() => s.dismissPartialUpload()}>
-                        Dismiss
-                      </Button>
-                    </div>
-                  </div>
+                      <Button size="sm" variant="secondary" iconRight={ExternalLink} href={href(`/datasets/label/${s.uploadPartial.get()!.job.id}?from=video`)}>Inspect job in Labeling</Button>
+                      <Button size="sm" variant="secondary" iconRight={ArrowRight} onclick={() => s.step.set('finetune')}>Continue to Step 3</Button>
+                      <Button size="sm" variant="ghost" disabled={s.uploading.get()} data-dismiss-partial onclick={() => s.dismissPartialUpload()}>Dismiss</Button>
+                    </>
+                  )}
+                >
+                  <Meta>
+                    <span>{count(s.uploadPartial.get()!.added.length, 'frame')} added</span>
+                    {s.uploadPartial.get()!.skipped.length ? <span>{count(s.uploadPartial.get()!.skipped.length, 'frame')} skipped</span> : null}
+                    <span>{count(s.uploadPartial.get()!.unsentCount, 'frame')} remaining unsent</span>
+                  </Meta>
+                  <p class="b-sub">{(() => { const cause = s.uploadPartial.get()!.cause; return cause instanceof Error ? cause.message : String(cause); })()}</p>
                 </Banner>
               ) : null}
 
               {s.uploadError.get() ? <ErrorState error={s.uploadError.get()} title="Could not upload frames to Labeling" compact /> : null}
 
               {s.uploadResult.get() ? (
-                <Banner tone="ok" upload data-upload-success="">
-                  <div class="success-body">
-                    <p class="success-title">Uploaded to {s.uploadResult.get()!.job.name}</p>
-                    <Meta>
-                      <span>{count(s.uploadResult.get()!.added.added.length, 'frame')} added</span>
-                      {s.uploadResult.get()!.added.skipped.length ? <span>{count(s.uploadResult.get()!.added.skipped.length, 'frame')} skipped</span> : null}
-                      <span>Proposals and provenance preserved</span>
-                    </Meta>
-                    <div class="success-actions">
-                      <Button size="sm" variant="primary" iconRight={ExternalLink} href={href(`/datasets/label/${s.uploadResult.get()!.job.id}?from=video`)} data-open-labeling-job>
-                        Review frames in Labeling
-                      </Button>
-                      <Button size="sm" variant="secondary" iconRight={ArrowRight} onclick={() => s.step.set('finetune')}>
-                        Continue to Step 3 (Review gate & fine-tune)
-                      </Button>
-                    </div>
-                  </div>
+                <Banner
+                  tone="ok" upload title={`Uploaded to ${s.uploadResult.get()!.job.name}`} data-upload-success=""
+                  actions={() => (
+                    <>
+                      <Button size="sm" variant="primary" iconRight={ExternalLink} href={href(`/datasets/label/${s.uploadResult.get()!.job.id}?from=video`)} data-open-labeling-job>Review frames in Labeling</Button>
+                      <Button size="sm" variant="secondary" iconRight={ArrowRight} onclick={() => s.step.set('finetune')}>Continue to Step 3 (Review gate & fine-tune)</Button>
+                    </>
+                  )}
+                >
+                  <Meta>
+                    <span>{count(s.uploadResult.get()!.added.added.length, 'frame')} added</span>
+                    {s.uploadResult.get()!.added.skipped.length ? <span>{count(s.uploadResult.get()!.added.skipped.length, 'frame')} skipped</span> : null}
+                    <span>Proposals and provenance preserved</span>
+                  </Meta>
                 </Banner>
               ) : null}
 
-              <StepAction reason={uploadGateReason.get()} loading={s.uploading.get()}
-                variant="primary" icon={Upload} data-upload-labeling onclick={() => void s.uploadToLabeling()}
+              <StepAction
+                reason={uploadGateReason.get()} loading={s.uploading.get()} variant="primary" icon={Upload} data-upload-labeling onclick={() => void s.uploadToLabeling()}
                 summary={() => (
                   <Meta>
                     <span>{count(s.includedHardFrames.get().length, 'hard frame')}</span>
@@ -419,10 +293,6 @@ export default function ReviewQueuePanel(props: { s: VideoWorkflowState }) {
 
 css`
   .queue-wrap { display: grid; gap: var(--space-5); }
-  .warn-list { display: flex; align-items: flex-start; gap: var(--space-3); padding: var(--space-3) var(--space-4); border-radius: var(--radius-lg); background: var(--warning-muted); border: 1px solid color-mix(in srgb, var(--warning-solid) 35%, var(--line-panel)); font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-primary); }
-  .warn-list > :global(svg) { flex-shrink: 0; margin-top: 2px; color: var(--warning-text); }
-  .warn-title { font-weight: var(--weight-semibold); margin-bottom: var(--space-1); }
-  .warn-list ul { display: grid; gap: var(--space-1); color: var(--text-secondary); }
   .filter-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-3); padding-bottom: var(--space-4); border-bottom: 1px solid var(--line-subtle); }
   .filter-right { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
   .clip-pick { min-width: 140px; max-width: 220px; }
@@ -442,18 +312,13 @@ css`
   .card-body { flex: 1; display: flex; flex-direction: column; gap: var(--space-2); padding: var(--space-3); }
   .card-head { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-2); min-width: 0; }
   .clip-label { min-width: 0; font-size: var(--type-sm-size); }
-  .ts { flex-shrink: 0; font-size: var(--type-sm-size); color: var(--text-secondary); }
+  .ts, .protected-note { font-size: var(--type-sm-size); color: var(--text-secondary); }
+  .ts { flex-shrink: 0; }
   .reason-row { display: flex; flex-wrap: wrap; gap: var(--space-1); }
   .detail { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); flex: 1; }
   .card-foot { display: flex; align-items: center; justify-content: space-between; padding-top: var(--space-2); border-top: 1px solid var(--line-subtle); }
-  .protected-note { font-size: var(--type-sm-size); color: var(--text-secondary); }
   .upload-form, .upload-fields { display: grid; gap: var(--space-4); }
   .existing-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: var(--space-3); }
   .upload-progress { display: grid; gap: var(--space-2); }
-  .conflict-body, .success-body { display: grid; gap: var(--space-2); min-width: 0; }
-  .conflict-title, .success-title { font-weight: var(--weight-semibold); color: var(--text-primary); }
-  .conflict-sub { color: var(--text-secondary); }
-  .conflict-body ul { display: grid; gap: var(--space-1); color: var(--text-secondary); }
-  .conflict-actions, .success-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); padding-top: var(--space-1); }
   @media (max-width: 767px) { .existing-row { grid-template-columns: minmax(0, 1fr); } }
 `;

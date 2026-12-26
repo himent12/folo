@@ -1,6 +1,6 @@
 // Shared UI/router/list plumbing for Studio routes: live-region announcer, Escape guard, timed flags, ?new=1, clocks, hub-reset, and URL list sync.
 import { computed, effect, onCleanup, signal, untrack, type ReadSignal, type Signal } from 'fw';
-import { hub } from '$lib/api/index';
+import { ApiError, hub } from '$lib/api/index';
 import { router } from '$lib/router';
 import { gChord } from '$lib/shell/shortcuts';
 import { toast } from '$lib/ui/toast';
@@ -125,6 +125,40 @@ export function useTimedFlag(ms = 1600) {
 /** Focuses a bound input element on the next microtask if still connected and enabled. */
 export function focusInput(el: Signal<HTMLInputElement | undefined>, isAlive: () => boolean = () => true): void {
   queueMicrotask(() => { const input = isAlive() ? el.peek() : undefined; if (input?.isConnected && !input.disabled) input.focus(); });
+}
+
+/** True when `err` is a 501 `not_implemented` API error from a server lacking an optional feature. */
+export const isNotImplemented = (err: unknown): boolean =>
+  err instanceof ApiError && err.status === 501 && err.code === 'not_implemented';
+
+/** Syncs a route's `?add=<kind>` query parameter with a creation dialog's open state and active mode/kind. */
+export function useAddParamDialog<T extends string>(opts: {
+  routeName: string;
+  parse: (raw: string | null) => T | null;
+  fallback: T;
+  clear: () => void;
+  canClose?: () => boolean;
+}) {
+  const param = computed(() => (router.route.name === opts.routeName ? router.route.query.get('add') : null));
+  const first = untrack(() => opts.parse(param.get()));
+  const open = signal(first !== null), kind = signal<T>(first ?? opts.fallback);
+  let openedFromUrl = first !== null;
+  function show(next: T = opts.fallback, fromUrl = false) { openedFromUrl = fromUrl; kind.set(next); open.set(true); }
+  effect(() => {
+    const p = opts.parse(param.get());
+    if (p !== null) untrack(() => show(p, true));
+    else if (openedFromUrl && untrack(() => open.get()) && untrack(() => opts.canClose?.() ?? true)) {
+      openedFromUrl = false;
+      untrack(() => open.set(false));
+    }
+  });
+  effect(() => {
+    if (open.get()) return;
+    openedFromUrl = false;
+    const r = untrack(() => router.route), loc = untrack(() => router.location);
+    if (r.name === opts.routeName && loc.name === opts.routeName && r.query.has('add')) untrack(opts.clear);
+  });
+  return { open, kind, show };
 }
 
 /** Consumes `?new=1` to open a creation dialog and closes it if the server lacks the feature or reconnects. */

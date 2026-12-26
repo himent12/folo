@@ -37,12 +37,13 @@ import TextArea from '$lib/ui/TextArea';
 import { toast } from '$lib/ui/toast';
 import Viewfinder from '$lib/ui/Viewfinder';
 import { NAME_RE, suggestName, uniqueName } from '../datasets/AddDatasetDialog';
+import { isNotImplemented } from '../routeUi';
 import { distinctClips, hasModelProposals, hasVideoProvenance } from './Provenance';
 import { whyNothingAdded, type Uploads } from './UploadStatus';
 import { images, leftOutText } from './words';
 
 export const labelUnavailable = (system: SystemInfo | undefined, error?: unknown): boolean =>
-  hub.lacks(LABEL_FEATURE) || (error instanceof ApiError && error.status === 501 && error.code === 'not_implemented') || (!!system && !hasFeature(system, LABEL_FEATURE));
+  hub.lacks(LABEL_FEATURE) || isNotImplemented(error) || (!!system && !hasFeature(system, LABEL_FEATURE));
 
 export function Unsupported() {
   return (
@@ -134,51 +135,33 @@ export function AddImagesDialog(props: { open?: boolean; tab?: 'upload' | 'folde
 // ---------- DatasetDialog ----------
 export interface DatasetDialogProps { open?: boolean; job: LabelJob; images?: readonly LabelImage[]; imagesLoading?: boolean; system?: SystemInfo; oncreated: (ds: Dataset) => void }
 const VAL_SHARES = [{ value: '0.1', label: '10%' }, { value: '0.2', label: '20%' }, { value: '0.3', label: '30%' }] as const;
-const SPLIT_STRATEGIES: { value: LabelSplitStrategy; label: string }[] = [
-  { value: 'random', label: 'Random' },
-  { value: 'temporal_blocks', label: 'Temporal blocks' },
-];
+const SPLIT_STRATEGIES: { value: LabelSplitStrategy; label: string }[] = [{ value: 'random', label: 'Random' }, { value: 'temporal_blocks', label: 'Temporal blocks' }];
 const PREVIEW_DEBOUNCE_MS = 150;
+const RESERVED_TEST_WARN_RE = /^\d+ reserved untouched test frame(?:\(s\)|s)? (?:is|are) still unreviewed\b/;
 
-function parseOptionalNumber(raw: string | number | null | undefined, min: number, max: number, integer: boolean): { value: number | null; error: string | null } {
+function parseOptionalNumber(raw: string | number | null | undefined, min: number, max: number, integer: boolean, badInput = false) {
+  const errMsg = integer ? `Enter a whole number from ${num(min)} to ${num(max)}, or leave blank.` : `Enter ${num(min)} to ${num(max)}, or leave blank.`;
+  if (badInput) return { value: null, error: errMsg };
   if (raw === null || raw === undefined) return { value: null, error: null };
   const v = typeof raw === 'string' ? (raw.trim() === '' ? null : Number(raw.trim())) : raw;
   if (v === null) return { value: null, error: null };
-  if (!Number.isFinite(v) || v < min || v > max || (integer && !Number.isInteger(v))) {
-    return {
-      value: null,
-      error: integer ? `Enter a whole number from ${num(min)} to ${num(max)}, or leave blank.` : `Enter ${num(min)} to ${num(max)}, or leave blank.`,
-    };
-  }
-  return { value: v, error: null };
+  return !Number.isFinite(v) || v < min || v > max || (integer && !Number.isInteger(v)) ? { value: null, error: errMsg } : { value: v, error: null };
 }
 
-function formatGapSec(sec: number): string {
-  return `${num(sec, Math.abs(sec - Math.round(sec)) < 1e-6 ? 0 : 1)}s`;
-}
+const formatGapSec = (sec: number) => `${num(sec, Math.abs(sec - Math.round(sec)) < 1e-6 ? 0 : 1)}s`;
 
-function SplitPreview(props: {
-  summary: LabelSplitSummary | null;
-  busy: boolean;
-  error: string | null;
-  unsupported: boolean;
-  legacyWarning?: string | null;
-  onretry?: () => void;
-}) {
+function SplitPreview(props: { summary: LabelSplitSummary | null; busy: boolean; error: string | null; unsupported: boolean; legacyWarning?: string | null; onretry?: () => void }) {
   const exclusions = computed(() => {
     const s = props.summary;
     if (!s) return [];
-    const out: string[] = [];
-    if (s.excluded_unreviewed > 0) out.push(`${num(s.excluded_unreviewed)} unreviewed`);
-    if (s.excluded_unlabeled > 0) out.push(`${num(s.excluded_unlabeled)} unlabeled`);
-    if (s.excluded_guard_gap > 0) out.push(`${num(s.excluded_guard_gap)} guard gap`);
-    if (s.excluded_near_duplicates > 0) out.push(`${num(s.excluded_near_duplicates)} near-duplicates`);
-    return out;
+    return [
+      s.excluded_unreviewed > 0 && `${num(s.excluded_unreviewed)} unreviewed`,
+      s.excluded_unlabeled > 0 && `${num(s.excluded_unlabeled)} unlabeled`,
+      s.excluded_guard_gap > 0 && `${num(s.excluded_guard_gap)} guard gap`,
+      s.excluded_near_duplicates > 0 && `${num(s.excluded_near_duplicates)} near-duplicates`,
+    ].filter((x): x is string => Boolean(x));
   });
-  const hasAudit = computed(() => {
-    const s = props.summary;
-    return !!s && (s.min_cross_split_gap_s != null || s.min_cross_split_dhash_distance != null);
-  });
+  const hasAudit = computed(() => !!props.summary && (props.summary.min_cross_split_gap_s != null || props.summary.min_cross_split_dhash_distance != null));
   const warnings = computed(() => props.summary?.warnings ?? []);
 
   return (
@@ -187,13 +170,10 @@ function SplitPreview(props: {
         <span class="group-label">Split preview</span>
         {props.busy ? <span class="preview-sync"><Spinner size={12} /> Updating…</span> : null}
       </div>
-
       {props.unsupported ? (
         <div class="preview-legacy" data-preview-legacy>
           <p class="preview-quiet">This server exports classic random train/val splits only (split preview and video split safeguards are unsupported).</p>
-          {props.legacyWarning ? (
-            <p class="preview-err" role="alert"><TriangleAlert size={14} strokeWidth={1.75} class="warn-ico" aria-hidden="true" /><span>{props.legacyWarning}</span></p>
-          ) : null}
+          {props.legacyWarning ? <p class="preview-err" role="alert"><TriangleAlert size={14} strokeWidth={1.75} class="warn-ico" aria-hidden="true" /><span>{props.legacyWarning}</span></p> : null}
         </div>
       ) : props.error ? (
         <div class="preview-err-row" data-preview-error>
@@ -205,30 +185,14 @@ function SplitPreview(props: {
           <div class="split-counts">
             <div class="split-stat" class:zero={props.summary.train_images === 0} data-preview-train>
               <span class="split-k">Train</span>
-              <span class="split-v num">
-                {props.summary.train_images === 0 ? <TriangleAlert size={14} strokeWidth={1.75} class="warn-ico" aria-hidden="true" /> : null}
-                {num(props.summary.train_images)}
-              </span>
+              <span class="split-v num">{props.summary.train_images === 0 ? <TriangleAlert size={14} strokeWidth={1.75} class="warn-ico" aria-hidden="true" /> : null}{num(props.summary.train_images)}</span>
             </div>
-            <div class="split-stat" data-preview-val>
-              <span class="split-k">Val</span>
-              <span class="split-v num">{num(props.summary.val_images)}</span>
-            </div>
-            <div class="split-stat" data-preview-test>
-              <span class="split-k">Untouched test</span>
-              <span class="split-v num">{num(props.summary.test_images)}</span>
-            </div>
+            <div class="split-stat" data-preview-val><span class="split-k">Val</span><span class="split-v num">{num(props.summary.val_images)}</span></div>
+            <div class="split-stat" data-preview-test><span class="split-k">Untouched test</span><span class="split-v num">{num(props.summary.test_images)}</span></div>
           </div>
-
           <div class="preview-line" data-preview-exclusions>
-            {exclusions.get().length > 0 ? (
-              <>
-                <span class="preview-k">Excluded</span>
-                <Meta><For each={exclusions.get()}>{(item) => <span class="num">{item()}</span>}</For></Meta>
-              </>
-            ) : <span class="preview-quiet">No images excluded</span>}
+            {exclusions.get().length ? <><span class="preview-k">Excluded</span><Meta><For each={exclusions.get()}>{(item) => <span class="num">{item()}</span>}</For></Meta></> : <span class="preview-quiet">No images excluded</span>}
           </div>
-
           {hasAudit.get() ? (
             <div class="preview-line" data-preview-audit>
               <span class="preview-k">Min cross-split</span>
@@ -238,114 +202,95 @@ function SplitPreview(props: {
               </Meta>
             </div>
           ) : null}
-
-          {warnings.get().length > 0 ? (
+          {warnings.get().length ? (
             <ul class="preview-warnings" role="status" data-preview-warnings>
-              <For each={warnings.get()}>
-                {(w) => <li><TriangleAlert size={14} strokeWidth={1.75} class="warn-ico" aria-hidden="true" /><span>{w()}</span></li>}
-              </For>
+              <For each={warnings.get()}>{(w) => <li><TriangleAlert size={14} strokeWidth={1.75} class="warn-ico" aria-hidden="true" /><span>{w()}</span></li>}</For>
             </ul>
           ) : null}
         </div>
-      ) : (
-        <p class="preview-quiet">Checking split…</p>
-      )}
+      ) : <p class="preview-quiet">Checking split…</p>}
     </section>
   );
 }
 
-const RESERVED_TEST_WARN_RE = /^\d+ reserved untouched test frame(?:\(s\)|s)? (?:is|are) still unreviewed\b/;
+function ClipOverrideGroup(props: {
+  id: string; label: string; clips: readonly string[]; selected: readonly string[]; blocked: readonly string[];
+  blockedTitle: string; attr: 'val' | 'test'; onToggle: (clip: string) => void;
+}) {
+  return (
+    <div class="clip-group">
+      <span class="group-label" id={props.id}>{props.label}</span>
+      <div class="clip-list" role="group" aria-labelledby={props.id}>
+        <For each={props.clips}>
+          {(clip) => {
+            const on = () => props.selected.includes(clip()), off = () => props.blocked.includes(clip());
+            return (
+              <button
+                type="button" class="clip-chip mono" class:on={on()} aria-pressed={on()} disabled={off()}
+                title={off() ? props.blockedTitle : clip()}
+                data-val-clip={props.attr === 'val' ? clip() : undefined}
+                data-test-clip={props.attr === 'test' ? clip() : undefined}
+                onclick={() => props.onToggle(clip())}
+              >{clip()}</button>
+            );
+          }}
+        </For>
+      </div>
+    </div>
+  );
+}
 
 export function DatasetDialog(props: DatasetDialogProps) {
   const open = bindable(props, 'open', false), uid = createUniqueId(), status = new DialogStatus();
   const name = signal(''), val = signal<'0.1' | '0.2' | '0.3'>('0.2');
   const reviewedOnly = signal(false), strategy = signal<LabelSplitStrategy>('random');
   const guardGap = signal<number | null>(15), dedupDist = signal<number | null>(6), localLuma = signal(true);
-  const allowRandomDiscardHoldout = signal(false);
-  const guardBadInput = signal(false), dedupBadInput = signal(false);
+  const allowRandomDiscardHoldout = signal(false), guardBadInput = signal(false), dedupBadInput = signal(false);
   const valClips = signal<string[]>([]), testClips = signal<string[]>([]);
   const busy = signal(false), touched = signal(false), taken = signal<ReadonlySet<string>>(new Set());
   const preview = signal<LabelSplitSummary | null>(null), previewKey = signal<string | null>(null);
   const previewBusy = signal(false), previewError = signal<string | null>(null), previewUnsupportedEpoch = signal<number | null>(null);
-  const previewUnsupported = computed(() => previewUnsupportedEpoch.get() === hub.epoch);
-  const previewRetry = signal(0);
-  let opening = 0, edited = false, userEditedReviewedOnly = false, userEditedStrategy = false;
-  let lookup: Promise<void> = Promise.resolve();
-  let pendingPreview: Promise<void> = Promise.resolve();
-  let flushPendingPreview: (() => void) | null = null;
-  let previewSeq = 0, previewAbort: AbortController | null = null, previewTimer: ReturnType<typeof setTimeout> | undefined;
-  let lastNumericKey = '';
+  const previewUnsupported = computed(() => previewUnsupportedEpoch.get() === hub.epoch), previewRetry = signal(0);
+  let opening = 0, edited = false, userEditedReviewedOnly = false, userEditedStrategy = false, lastNumericKey = '';
+  let lookup: Promise<void> = Promise.resolve(), pendingPreview: Promise<void> = Promise.resolve();
+  let flushPendingPreview: (() => void) | null = null, previewSeq = 0, previewAbort: AbortController | null = null;
+  let previewTimer: ReturnType<typeof setTimeout> | undefined;
 
   const hasVideo = computed(() => hasVideoProvenance(props.images ?? []));
   const hasModel = computed(() => hasModelProposals(props.images ?? []));
   const isVideoOrModel = computed(() => hasVideo.get() || hasModel.get());
-  const reservedTestCount = computed(() =>
-    (props.images ?? []).reduce((n, i) => n + (i.provenance?.split_hint === 'test' ? 1 : 0), 0),
-  );
+  const reservedTestCount = computed(() => (props.images ?? []).reduce((n, i) => n + (i.provenance?.split_hint === 'test' ? 1 : 0), 0));
   const clips = computed(() => distinctClips(props.images ?? []));
-  const activeValClips = computed(() => {
-    const avail = new Set(clips.get());
-    return valClips.get().filter((c) => avail.has(c));
-  });
-  const activeTestClips = computed(() => {
-    const avail = new Set(clips.get());
-    return testClips.get().filter((c) => avail.has(c));
-  });
+  const filterAvail = (list: readonly string[]) => { const avail = new Set(clips.get()); return list.filter((c) => avail.has(c)); };
+  const activeValClips = computed(() => filterAvail(valClips.get()));
+  const activeTestClips = computed(() => filterAvail(testClips.get()));
   const imageSplitSig = computed(() =>
-    (props.images ?? [])
-      .map((i) => `${i.id}:${i.status}:${i.reviewed ? 1 : 0}:${i.provenance?.clip ?? ''}:${i.provenance?.split_hint ?? ''}:${i.provenance?.timestamp_ms ?? ''}`)
-      .join('|'),
+    (props.images ?? []).map((i) => `${i.id}:${i.status}:${i.reviewed ? 1 : 0}:${i.provenance?.clip ?? ''}:${i.provenance?.split_hint ?? ''}:${i.provenance?.timestamp_ms ?? ''}`).join('|'),
   );
   const imagesLoading = computed(() => !!props.imagesLoading);
   const legacyServer = computed(() => hub.lacks('label_video_splits') || previewUnsupported.get());
-  const hasRandomHoldoutGuard = computed(() =>
-    (props.system ? hasFeature(props.system, 'label_random_holdout_guard') : false)
-    || (hub.features?.includes('label_random_holdout_guard') ?? false),
-  );
-  const randomDiscardsHoldout = computed(() =>
-    !legacyServer.get()
-    && !imagesLoading.get()
-    && strategy.get() === 'random'
-    && (reservedTestCount.get() > 0 || hasVideo.get()),
-  );
+  const hasRandomHoldoutGuard = computed(() => (props.system ? hasFeature(props.system, 'label_random_holdout_guard') : false) || (hub.features?.includes('label_random_holdout_guard') ?? false));
+  const randomDiscardsHoldout = computed(() => !legacyServer.get() && !imagesLoading.get() && strategy.get() === 'random' && (reservedTestCount.get() > 0 || hasVideo.get()));
   const blockedByRandomHoldout = computed(() => randomDiscardsHoldout.get() && !allowRandomDiscardHoldout.get());
   const jobId = computed(() => props.job.id);
+  const temporal = computed(() => !legacyServer.get() && strategy.get() === 'temporal_blocks');
 
-  const stopPreview = () => {
-    clearTimeout(previewTimer);
-    previewTimer = undefined;
-    flushPendingPreview = null;
-    previewAbort?.abort();
-    previewAbort = null;
-    previewSeq++;
-  };
+  const stopPreview = () => { clearTimeout(previewTimer); previewTimer = undefined; flushPendingPreview = null; previewAbort?.abort(); previewAbort = null; previewSeq++; };
 
   effect(() => {
     if (!open.get()) {
-      untrack(() => {
-        stopPreview();
-        preview.set(null);
-        previewKey.set(null);
-        previewBusy.set(false);
-        previewError.set(null);
-        previewUnsupportedEpoch.set(null);
-      });
+      untrack(() => { stopPreview(); preview.set(null); previewKey.set(null); previewBusy.set(false); previewError.set(null); previewUnsupportedEpoch.set(null); });
       return;
     }
     void jobId.get();
     untrack(() => {
       const job = props.job, first = NAME_RE.test(job.name) ? job.name : (suggestName(job.name) ?? '');
       const video = hasVideo.peek(), model = hasModel.peek();
-      name.set(first); val.set('0.2');
-      userEditedReviewedOnly = false; userEditedStrategy = false;
-      reviewedOnly.set(video || model);
-      strategy.set(video ? 'temporal_blocks' : 'random');
-      guardGap.set(15); dedupDist.set(6); localLuma.set(true);
-      allowRandomDiscardHoldout.set(false);
-      guardBadInput.set(false); dedupBadInput.set(false);
-      valClips.set([]); testClips.set([]);
-      lastNumericKey = '15|6';
-      touched.set(false); busy.set(false); taken.set(new Set()); edited = false;
+      name.set(first); val.set('0.2'); userEditedReviewedOnly = false; userEditedStrategy = false;
+      reviewedOnly.set(video || model); strategy.set(video ? 'temporal_blocks' : 'random');
+      guardGap.set(15); dedupDist.set(6); localLuma.set(true); allowRandomDiscardHoldout.set(false);
+      guardBadInput.set(false); dedupBadInput.set(false); valClips.set([]); testClips.set([]);
+      lastNumericKey = '15|6'; touched.set(false); busy.set(false); taken.set(new Set()); edited = false;
       preview.set(null); previewKey.set(null); previewError.set(null); previewUnsupportedEpoch.set(null);
       const seq = ++opening;
       lookup = hub.api.datasets().then((list) => {
@@ -357,8 +302,6 @@ export function DatasetDialog(props: DatasetDialogProps) {
     });
   });
 
-  // If video provenance or model proposals arrive via SSE while the dialog is open on a classic job,
-  // switch to the safe defaults unless the user explicitly changed those controls.
   effect(() => {
     if (!open.get()) return;
     const video = hasVideo.get(), videoOrModel = isVideoOrModel.get();
@@ -367,60 +310,27 @@ export function DatasetDialog(props: DatasetDialogProps) {
       if (video && !userEditedStrategy && strategy.peek() !== 'temporal_blocks') strategy.set('temporal_blocks');
     });
   });
-  // Reset random holdout opt-in whenever the holdout warning clears (e.g. strategy change or live SSE update).
-  effect(() => {
-    if (!randomDiscardsHoldout.get()) {
-      untrack(() => {
-        if (allowRandomDiscardHoldout.peek()) allowRandomDiscardHoldout.set(false);
-      });
-    }
-  });
+  effect(() => { if (!randomDiscardsHoldout.get()) untrack(() => { if (allowRandomDiscardHoldout.peek()) allowRandomDiscardHoldout.set(false); }); });
+  effect(() => { if (!temporal.get()) untrack(() => { if (guardBadInput.peek()) guardBadInput.set(false); if (dedupBadInput.peek()) dedupBadInput.set(false); }); });
   onCleanup(() => { opening++; stopPreview(); });
 
-  const temporal = computed(() => !legacyServer.get() && strategy.get() === 'temporal_blocks');
-  effect(() => {
-    if (!temporal.get()) {
-      untrack(() => {
-        if (guardBadInput.peek()) guardBadInput.set(false);
-        if (dedupBadInput.peek()) dedupBadInput.set(false);
-      });
-    }
-  });
-  const guardParsed = computed(() => {
-    if (!temporal.get()) return { value: null, error: null };
-    if (guardBadInput.get()) return { value: null, error: 'Enter 0 to 86,400, or leave blank.' };
-    return parseOptionalNumber(guardGap.get(), 0, 86_400, false);
-  });
-  const dedupParsed = computed(() => {
-    if (!temporal.get()) return { value: null, error: null };
-    if (dedupBadInput.get()) return { value: null, error: 'Enter a whole number from 0 to 64, or leave blank.' };
-    return parseOptionalNumber(dedupDist.get(), 0, 64, true);
-  });
+  const guardParsed = computed(() => temporal.get() ? parseOptionalNumber(guardGap.get(), 0, 86_400, false, guardBadInput.get()) : { value: null, error: null });
+  const dedupParsed = computed(() => temporal.get() ? parseOptionalNumber(dedupDist.get(), 0, 64, true, dedupBadInput.get()) : { value: null, error: null });
   const paramError = computed(() => guardParsed.get().error ?? dedupParsed.get().error);
 
   function buildRequest(includeName: boolean): LabelDatasetRequest {
-    const valFraction = Number(val.peek());
-    const classicDefault = legacyServer.peek() || (!isVideoOrModel.peek() && !reviewedOnly.peek() && strategy.peek() === 'random');
+    const valFraction = Number(val.peek()), classicDefault = legacyServer.peek() || (!isVideoOrModel.peek() && !reviewedOnly.peek() && strategy.peek() === 'random');
     if (classicDefault) {
-      const req: LabelDatasetRequest = includeName
-        ? { name: name.peek().trim(), val_fraction: valFraction }
-        : { val_fraction: valFraction };
+      const req: LabelDatasetRequest = includeName ? { name: name.peek().trim(), val_fraction: valFraction } : { val_fraction: valFraction };
       if (!legacyServer.peek() && hasRandomHoldoutGuard.peek()) req.refuse_discarding_test_holdout = true;
       return req;
     }
-    const base: LabelDatasetRequest = {
-      ...(includeName ? { name: name.peek().trim() } : {}),
-      val_fraction: valFraction,
-      reviewed_only: reviewedOnly.peek(),
-      split_strategy: strategy.peek(),
-    };
+    const base: LabelDatasetRequest = { ...(includeName ? { name: name.peek().trim() } : {}), val_fraction: valFraction, reviewed_only: reviewedOnly.peek(), split_strategy: strategy.peek() };
     if (strategy.peek() === 'temporal_blocks') {
-      base.guard_gap_s = guardParsed.peek().value;
-      base.dedup_dhash_distance = dedupParsed.peek().value;
-      base.dedup_local_luma = localLuma.peek();
+      base.guard_gap_s = guardParsed.peek().value; base.dedup_dhash_distance = dedupParsed.peek().value; base.dedup_local_luma = localLuma.peek();
       const vc = activeValClips.peek(), tc = activeTestClips.peek();
-      if (vc.length > 0) base.val_clips = [...vc];
-      if (tc.length > 0) base.test_clips = [...tc];
+      if (vc.length) base.val_clips = [...vc];
+      if (tc.length) base.test_clips = [...tc];
     } else if (!allowRandomDiscardHoldout.peek() && hasRandomHoldoutGuard.peek()) {
       base.refuse_discarding_test_holdout = true;
     }
@@ -428,116 +338,51 @@ export function DatasetDialog(props: DatasetDialogProps) {
   }
 
   const currentPreviewKey = computed(() => JSON.stringify({
-    id: props.job.id,
-    images: props.job.counts.images,
-    labeled: props.job.counts.labeled,
-    pending: props.job.counts.pending,
-    failed: props.job.counts.failed,
-    imagesSig: imageSplitSig.get(),
-    val: val.get(),
-    reviewedOnly: reviewedOnly.get(),
-    strategy: strategy.get(),
-    allowRandomDiscardHoldout: allowRandomDiscardHoldout.get(),
-    hasRandomHoldoutGuard: hasRandomHoldoutGuard.get(),
-    guard: guardBadInput.get() ? 'bad' : guardGap.get(),
-    dedup: dedupBadInput.get() ? 'bad' : dedupDist.get(),
-    localLuma: localLuma.get(),
-    valClips: activeValClips.get(),
-    testClips: activeTestClips.get(),
-    epoch: hub.epoch,
+    id: props.job.id, images: props.job.counts.images, labeled: props.job.counts.labeled, pending: props.job.counts.pending, failed: props.job.counts.failed,
+    imagesSig: imageSplitSig.get(), val: val.get(), reviewedOnly: reviewedOnly.get(), strategy: strategy.get(),
+    allowRandomDiscardHoldout: allowRandomDiscardHoldout.get(), hasRandomHoldoutGuard: hasRandomHoldoutGuard.get(),
+    guard: guardBadInput.get() ? 'bad' : guardGap.get(), dedup: dedupBadInput.get() ? 'bad' : dedupDist.get(),
+    localLuma: localLuma.get(), valClips: activeValClips.get(), testClips: activeTestClips.get(), epoch: hub.epoch,
   }));
 
   effect(() => {
     if (!open.get()) return;
-    const id = props.job.id;
-    const key = currentPreviewKey.get();
-    const numericKey = `${guardGap.get() ?? ''}|${dedupDist.get() ?? ''}`;
-    const invalid = paramError.get();
-    const legacy = legacyServer.get();
-    const waitingImages = imagesLoading.get();
-    const epochNow = hub.epoch;
+    const id = props.job.id, key = currentPreviewKey.get(), numericKey = `${guardGap.get() ?? ''}|${dedupDist.get() ?? ''}`;
+    const invalid = paramError.get(), legacy = legacyServer.get(), waitingImages = imagesLoading.get(), epochNow = hub.epoch;
     void previewRetry.get();
-
     untrack(() => {
       stopPreview();
-      if (legacy || waitingImages) {
-        preview.set(null);
-        previewKey.set(null);
-        previewBusy.set(false);
-        previewError.set(null);
-        pendingPreview = Promise.resolve();
-        return;
-      }
-      if (invalid) {
-        previewBusy.set(false);
-        pendingPreview = Promise.resolve();
-        return;
-      }
-      const debounce = numericKey !== lastNumericKey;
-      lastNumericKey = numericKey;
+      if (legacy || waitingImages) { preview.set(null); previewKey.set(null); previewBusy.set(false); previewError.set(null); pendingPreview = Promise.resolve(); return; }
+      if (invalid) { previewBusy.set(false); pendingPreview = Promise.resolve(); return; }
+      const debounce = numericKey !== lastNumericKey; lastNumericKey = numericKey;
       const run = () => {
-        clearTimeout(previewTimer);
-        previewTimer = undefined;
-        flushPendingPreview = null;
-        const seq = ++previewSeq;
-        const ctrl = new AbortController();
-        previewAbort = ctrl;
-        previewBusy.set(true);
-        previewError.set(null);
-        const req = buildRequest(false);
-        pendingPreview = hub.api.previewLabelDataset(id, req, ctrl.signal).then(
+        clearTimeout(previewTimer); previewTimer = undefined; flushPendingPreview = null;
+        const seq = ++previewSeq, ctrl = new AbortController(); previewAbort = ctrl;
+        previewBusy.set(true); previewError.set(null);
+        pendingPreview = hub.api.previewLabelDataset(id, buildRequest(false), ctrl.signal).then(
           (summary) => {
             if (seq !== previewSeq || ctrl.signal.aborted || !open.peek() || props.job.id !== id || hub.epoch !== epochNow) return;
-            preview.set(summary);
-            previewKey.set(key);
-            previewBusy.set(false);
+            preview.set(summary); previewKey.set(key); previewBusy.set(false);
           },
           (err) => {
             if (seq !== previewSeq || ctrl.signal.aborted || !open.peek() || props.job.id !== id || hub.epoch !== epochNow) return;
             if (err instanceof DOMException && err.name === 'AbortError') return;
-            previewBusy.set(false);
-            preview.set(null);
-            previewKey.set(null);
-            if (err instanceof ApiError && (err.status === 404 || err.status === 501)) {
-              previewUnsupportedEpoch.set(epochNow);
-            } else {
-              previewError.set(err instanceof Error ? err.message : 'Could not preview the split.');
-            }
+            previewBusy.set(false); preview.set(null); previewKey.set(null);
+            if (err instanceof ApiError && (err.status === 404 || err.status === 501)) previewUnsupportedEpoch.set(epochNow);
+            else previewError.set(err instanceof Error ? err.message : 'Could not preview the split.');
           },
         );
       };
-      if (debounce) {
-        previewBusy.set(true);
-        flushPendingPreview = run;
-        previewTimer = setTimeout(run, PREVIEW_DEBOUNCE_MS);
-      } else {
-        run();
-      }
+      if (debounce) { previewBusy.set(true); flushPendingPreview = run; previewTimer = setTimeout(run, PREVIEW_DEBOUNCE_MS); } else run();
     });
   });
 
-  const reviewedBinding = {
-    get: () => reviewedOnly.get(),
-    set: (v: boolean) => { userEditedReviewedOnly = true; reviewedOnly.set(v); },
-  };
-  const strategyBinding = {
-    get: () => strategy.get(),
-    set: (v: LabelSplitStrategy) => {
-      userEditedStrategy = true;
-      strategy.set(v);
-      if (v !== 'random') allowRandomDiscardHoldout.set(false);
-    },
-  };
-
-  const toggleValClip = (clip: string) => {
-    const cur = activeValClips.peek();
-    if (cur.includes(clip)) valClips.set(cur.filter((c) => c !== clip));
-    else if (!activeTestClips.peek().includes(clip)) valClips.set([...cur, clip]);
-  };
-  const toggleTestClip = (clip: string) => {
-    const cur = activeTestClips.peek();
-    if (cur.includes(clip)) testClips.set(cur.filter((c) => c !== clip));
-    else if (!activeValClips.peek().includes(clip)) testClips.set([...cur, clip]);
+  const reviewedBinding = { get: () => reviewedOnly.get(), set: (v: boolean) => { userEditedReviewedOnly = true; reviewedOnly.set(v); } };
+  const strategyBinding = { get: () => strategy.get(), set: (v: LabelSplitStrategy) => { userEditedStrategy = true; strategy.set(v); if (v !== 'random') allowRandomDiscardHoldout.set(false); } };
+  const toggleClip = (target: typeof valClips, cur: () => string[], blocked: () => string[]) => (clip: string) => {
+    const list = cur();
+    if (list.includes(clip)) target.set(list.filter((c) => c !== clip));
+    else if (!blocked().includes(clip)) target.set([...list, clip]);
   };
 
   const exists = computed(() => { const n = name.get().trim(); return n && taken.get().has(n.toLowerCase()) ? n : null; });
@@ -548,16 +393,11 @@ export function DatasetDialog(props: DatasetDialogProps) {
   const classicMode = computed(() => legacyServer.get() || (!isVideoOrModel.get() && !reviewedOnly.get() && !temporal.get()));
   const legacySafeguardReason = computed(() => {
     if (!legacyServer.get()) return null;
-    const unreviewedProposals = (props.images ?? []).some((i) => i.status === 'labeled' && !i.reviewed && (i.source === 'model' || !!i.provenance));
-    if (unreviewedProposals) {
+    if ((props.images ?? []).some((i) => i.status === 'labeled' && !i.reviewed && (i.source === 'model' || !!i.provenance))) {
       return 'This server cannot enforce Reviewed truth only or temporal splits. Upgrade the server or review all proposals before exporting.';
     }
-    if (reservedTestCount.get() > 0) {
-      return 'This server cannot preserve reserved untouched test frames without temporal splits. Upgrade the server or remove reserved test frames before exporting.';
-    }
-    if (hasVideo.get()) {
-      return 'This server cannot enforce temporal splits for video jobs. Upgrade the server before exporting video frames.';
-    }
+    if (reservedTestCount.get() > 0) return 'This server cannot preserve reserved untouched test frames without temporal splits. Upgrade the server or remove reserved test frames before exporting.';
+    if (hasVideo.get()) return 'This server cannot enforce temporal splits for video jobs. Upgrade the server before exporting video frames.';
     return null;
   });
   const splitBlockReason = computed(() => {
@@ -569,39 +409,27 @@ export function DatasetDialog(props: DatasetDialogProps) {
     const s = preview.get();
     if (!s) return 'Checking split preview…';
     if (s.train_images <= 0) {
-      if (s.reviewed_only && s.excluded_unreviewed > 0) {
-        return `No reviewed training images (${num(s.excluded_unreviewed)} unreviewed). Review frames first or turn off Reviewed truth only.`;
-      }
-      return 'No training images remain under these split settings.';
+      return s.reviewed_only && s.excluded_unreviewed > 0
+        ? `No reviewed training images (${num(s.excluded_unreviewed)} unreviewed). Review frames first or turn off Reviewed truth only.`
+        : 'No training images remain under these split settings.';
     }
-    if (s.reviewed_only && temporal.get()) {
-      const holdoutWarn = s.warnings?.find((w) => RESERVED_TEST_WARN_RE.test(w));
-      if (holdoutWarn) return holdoutWarn;
-    }
+    if (s.reviewed_only && temporal.get()) return s.warnings?.find((w) => RESERVED_TEST_WARN_RE.test(w)) ?? null;
     return null;
   });
-  const reason = computed(() => (
-    !name.get().trim() ? 'Enter a name'
-      : touched.get() && nameError.get() ? 'Fix the name first'
-      : paramError.get() ? 'Fix the split settings first'
-      : splitBlockReason.get()
-  ));
   const footerWhy = computed(() => (!name.get().trim() ? 'Enter a name' : paramError.get() ? 'Fix the split settings first' : splitBlockReason.get()));
+  const reason = computed(() => (!name.get().trim() ? 'Enter a name' : touched.get() && nameError.get() ? 'Fix the name first' : paramError.get() ? 'Fix the split settings first' : splitBlockReason.get()));
 
   async function submit(e: SubmitEvent) {
     e.preventDefault();
     if (busy.peek() || imagesLoading.peek() || paramError.peek() || blockedByRandomHoldout.peek()) return;
-    if (legacyServer.peek() && legacySafeguardReason.peek()) return;
-    if (!legacyServer.peek() && previewError.peek()) return;
-    if (!legacyServer.peek() && previewKey.peek() === currentPreviewKey.peek() && splitBlockReason.peek()) return;
+    if ((legacyServer.peek() && legacySafeguardReason.peek()) || (!legacyServer.peek() && (previewError.peek() || (previewKey.peek() === currentPreviewKey.peek() && splitBlockReason.peek())))) return;
     busy.set(true); status.clear();
     const seq = opening;
     await lookup;
     if (seq !== opening) return;
     if (!open.peek()) return void busy.set(false);
     if (!legacyServer.peek()) {
-      flushPendingPreview?.();
-      await pendingPreview;
+      flushPendingPreview?.(); await pendingPreview;
       if (seq !== opening) return;
       if (!open.peek()) return void busy.set(false);
     }
@@ -619,10 +447,8 @@ export function DatasetDialog(props: DatasetDialogProps) {
       bind:open={open} title="Create dataset" status={status}
       description="The labeled images become a YOLO dataset you can train on. The job stays, so you can keep labeling."
       footer={() => (
-        <GatedFooter
-          whyHint={footerWhy.get()} oncancel={() => open.set(false)}
-          submit={{ form: `${uid}-form`, reason: reason.get(), loading: busy.get(), icon: Database, label: 'Create dataset' }}
-        />
+        <GatedFooter whyHint={footerWhy.get()} oncancel={() => open.set(false)}
+          submit={{ form: `${uid}-form`, reason: reason.get(), loading: busy.get(), icon: Database, label: 'Create dataset' }} />
       )}
     >
       <form id={`${uid}-form`} class="form" onsubmit={submit} novalidate>
@@ -631,30 +457,14 @@ export function DatasetDialog(props: DatasetDialogProps) {
         </Field>
         {exists.get() ? <p class="facts" role="status">A dataset named {exists.get()} exists. This makes another one beside it; that one, and the runs trained on it, stay as they are.</p> : null}
 
-        <Field
-          label="Validation share"
-          hint={classicMode.get()
-            ? `About ${images(labeled.get() - valImages.get())} to train on and ${images(valImages.get())} to check the model with.`
-            : 'Target share for validation when clips are not pinned below.'}
-        >
+        <Field label="Validation share" hint={classicMode.get() ? `About ${images(labeled.get() - valImages.get())} to train on and ${images(valImages.get())} to check the model with.` : 'Target share for validation when clips are not pinned below.'}>
           <Segmented label="Validation share" bind:value={val} options={[...VAL_SHARES]} />
         </Field>
 
         {!legacyServer.get() ? (
           <>
-            <Switch
-              id={`${uid}-reviewed`}
-              label="Reviewed truth only"
-              hint="Export only human-reviewed frames and leave unreviewed proposals out."
-              bind:checked={reviewedBinding}
-            />
-
-            <Field
-              label="Split strategy"
-              hint={temporal.get()
-                ? 'Separates clips and temporal blocks across train, val, and untouched test.'
-                : 'Splits eligible images randomly into train and val.'}
-            >
+            <Switch id={`${uid}-reviewed`} label="Reviewed truth only" hint="Export only human-reviewed frames and leave unreviewed proposals out." bind:checked={reviewedBinding} />
+            <Field label="Split strategy" hint={temporal.get() ? 'Separates clips and temporal blocks across train, val, and untouched test.' : 'Splits eligible images randomly into train and val.'}>
               <Segmented label="Split strategy" bind:value={strategyBinding} options={SPLIT_STRATEGIES} />
             </Field>
           </>
@@ -670,52 +480,11 @@ export function DatasetDialog(props: DatasetDialogProps) {
                 <Input id={`${uid}-dedup`} type="number" min="0" max="64" step="1" bind:value={dedupDist} oninput={(e) => dedupBadInput.set(e.currentTarget.validity.badInput)} placeholder="Exact only" autocomplete="off" invalid={!!dedupParsed.get().error} />
               </Field>
             </div>
-
-            <Switch
-              id={`${uid}-luma`}
-              label="Local motion check (64×36)"
-              hint="Keeps fixed-camera frames with moving subjects distinct while blocking repeats."
-              bind:checked={localLuma}
-            />
-
-            {clips.get().length > 0 ? (
+            <Switch id={`${uid}-luma`} label="Local motion check (64×36)" hint="Keeps fixed-camera frames with moving subjects distinct while blocking repeats." bind:checked={localLuma} />
+            {clips.get().length ? (
               <div class="clip-overrides">
-                <div class="clip-group">
-                  <span class="group-label" id={`${uid}-val-clips`}>Validation clips</span>
-                  <div class="clip-list" role="group" aria-labelledby={`${uid}-val-clips`}>
-                    <For each={clips.get()}>
-                      {(clip) => {
-                        const on = () => activeValClips.get().includes(clip());
-                        const blocked = () => activeTestClips.get().includes(clip());
-                        return (
-                          <button
-                            type="button" class="clip-chip mono" class:on={on()} aria-pressed={on()} disabled={blocked()}
-                            title={blocked() ? 'Selected for untouched test' : clip()} data-val-clip={clip()}
-                            onclick={() => toggleValClip(clip())}
-                          >{clip()}</button>
-                        );
-                      }}
-                    </For>
-                  </div>
-                </div>
-                <div class="clip-group">
-                  <span class="group-label" id={`${uid}-test-clips`}>Untouched test clips</span>
-                  <div class="clip-list" role="group" aria-labelledby={`${uid}-test-clips`}>
-                    <For each={clips.get()}>
-                      {(clip) => {
-                        const on = () => activeTestClips.get().includes(clip());
-                        const blocked = () => activeValClips.get().includes(clip());
-                        return (
-                          <button
-                            type="button" class="clip-chip mono" class:on={on()} aria-pressed={on()} disabled={blocked()}
-                            title={blocked() ? 'Selected for validation' : clip()} data-test-clip={clip()}
-                            onclick={() => toggleTestClip(clip())}
-                          >{clip()}</button>
-                        );
-                      }}
-                    </For>
-                  </div>
-                </div>
+                <ClipOverrideGroup id={`${uid}-val-clips`} label="Validation clips" clips={clips.get()} selected={activeValClips.get()} blocked={activeTestClips.get()} blockedTitle="Selected for untouched test" attr="val" onToggle={toggleClip(valClips, () => activeValClips.peek(), () => activeTestClips.peek())} />
+                <ClipOverrideGroup id={`${uid}-test-clips`} label="Untouched test clips" clips={clips.get()} selected={activeTestClips.get()} blocked={activeValClips.get()} blockedTitle="Selected for validation" attr="test" onToggle={toggleClip(testClips, () => activeTestClips.peek(), () => activeValClips.peek())} />
               </div>
             ) : null}
           </div>
@@ -734,22 +503,11 @@ export function DatasetDialog(props: DatasetDialogProps) {
                 </p>
               </div>
             </div>
-            <Switch
-              id={`${uid}-retire-holdout`}
-              label="Retire untouched test holdout and export with Random split"
-              bind:checked={allowRandomDiscardHoldout}
-            />
+            <Switch id={`${uid}-retire-holdout`} label="Retire untouched test holdout and export with Random split" bind:checked={allowRandomDiscardHoldout} />
           </div>
         ) : null}
 
-        <SplitPreview
-          summary={preview.get()}
-          busy={previewBusy.get()}
-          error={previewError.get()}
-          unsupported={legacyServer.get()}
-          legacyWarning={legacySafeguardReason.get()}
-          onretry={() => previewRetry.set(previewRetry.peek() + 1)}
-        />
+        <SplitPreview summary={preview.get()} busy={previewBusy.get()} error={previewError.get()} unsupported={legacyServer.get()} legacyWarning={legacySafeguardReason.get()} onretry={() => previewRetry.set(previewRetry.peek() + 1)} />
 
         <p class="facts">
           {images(labeled.get())} with labels, {num(props.job.counts.boxes)} {props.job.counts.boxes === 1 ? 'box' : 'boxes'}.
@@ -843,10 +601,8 @@ export function JobDialog(props: JobDialogProps) {
       bind:open={open} title={editing.get() ? 'Edit job' : 'New labeling job'}
       description={editing.get() ? undefined : 'Name the job and list the classes to find. You’ll add images and choose an agent next.'}
       footer={() => (
-        <GatedFooter
-          whyHint={missing.get()} oncancel={() => open.set(false)}
-          submit={{ form: `${uid}-form`, reason: elsewhere.get() ? 'Reopen to see the latest values' : reason.get() ?? null, loading: busy.get(), icon: editing.get() ? undefined : Plus, label: editing.get() ? 'Save' : 'Create job' }}
-        />
+        <GatedFooter whyHint={missing.get()} oncancel={() => open.set(false)}
+          submit={{ form: `${uid}-form`, reason: elsewhere.get() ? 'Reopen to see the latest values' : reason.get() ?? null, loading: busy.get(), icon: editing.get() ? undefined : Plus, label: editing.get() ? 'Save' : 'Create job' }} />
       )}
     >
       <form id={`${uid}-form`} class="form" onsubmit={submit} novalidate>

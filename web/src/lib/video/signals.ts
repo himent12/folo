@@ -1,13 +1,7 @@
 // Active-learning frame signal extraction: uncertainty, disappearing tracks, and two-model disagreement.
 import type { Box, ScoredBox } from '$lib/api/types';
 
-export type SelectionReason =
-  | 'uncertain'
-  | 'disappeared'
-  | 'disagreement'
-  | 'empty_frame'
-  | 'representative_holdout';
-
+export type SelectionReason = 'uncertain' | 'disappeared' | 'disagreement' | 'empty_frame' | 'representative_holdout';
 export type TrackableBox = ScoredBox & { track_id?: number };
 
 export interface UncertaintyOptions {
@@ -18,14 +12,7 @@ export interface UncertaintyOptions {
   /** Minimum IoU between different-class boxes to count as multi-class ambiguity. Default: 0.55. */
   duplicateIoU?: number;
 }
-
-export interface UncertaintySignal {
-  score: number;
-  uncertainCount: number;
-  ambiguousPairs: number;
-  minScore: number | null;
-  detail: string | null;
-}
+export interface UncertaintySignal { score: number; uncertainCount: number; ambiguousPairs: number; minScore: number | null; detail: string | null; }
 
 export interface DisappearanceOptions {
   /** Minimum observations before a track is considered established. Default: 2. */
@@ -41,14 +28,7 @@ export interface DisappearanceOptions {
   /** Spatial IoU threshold to detect a bridged flicker across newly assigned track IDs. Default: 0.25. */
   flickerMatchIoU?: number;
 }
-
-export interface DisappearanceSignal {
-  score: number;
-  disappearedCount: number;
-  bridgedFlickerCount: number;
-  emptyDrop: boolean;
-  detail: string | null;
-}
+export interface DisappearanceSignal { score: number; disappearedCount: number; bridgedFlickerCount: number; emptyDrop: boolean; detail: string | null; }
 
 export interface DisagreementOptions {
   /** Minimum IoU to pair boxes between Model A and Model B. Default: 0.5. */
@@ -56,143 +36,65 @@ export interface DisagreementOptions {
   /** Minimum confidence difference on matched boxes to score as confidence disagreement. Default: 0.25. */
   confGapThresh?: number;
 }
+export interface DisagreementSignal { score: number; unmatchedPrimary: number; unmatchedCompare: number; classMismatches: number; maxConfGap: number; detail: string | null; }
 
-export interface DisagreementSignal {
-  score: number;
-  unmatchedPrimary: number;
-  unmatchedCompare: number;
-  classMismatches: number;
-  maxConfGap: number;
-  detail: string | null;
-}
-
-function clamp01(v: number): number {
-  return Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : 0;
-}
+const clamp01 = (v: number) => (Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : 0);
+const plainBox = (b: Box): Box => ({ class: b.class, x1: b.x1, y1: b.y1, x2: b.x2, y2: b.y2 });
+const shiftBox = (b: Box, dx: number, dy: number): Box => ({ class: b.class, x1: b.x1 + dx, y1: b.y1 + dy, x2: b.x2 + dx, y2: b.y2 + dy });
+const boxCenter = (b: Pick<Box, 'x1' | 'y1' | 'x2' | 'y2'>): [number, number] => [(b.x1 + b.x2) / 2, (b.y1 + b.y2) / 2];
 
 /** Exact pixel-space `xyxy` intersection-over-union (`0..1`). */
 export function boxIoU(a: Pick<Box, 'x1' | 'y1' | 'x2' | 'y2'>, b: Pick<Box, 'x1' | 'y1' | 'x2' | 'y2'>): number {
-  const ix = Math.max(0, Math.min(a.x2, b.x2) - Math.max(a.x1, b.x1));
-  const iy = Math.max(0, Math.min(a.y2, b.y2) - Math.max(a.y1, b.y1));
-  const inter = ix * iy;
+  const inter = Math.max(0, Math.min(a.x2, b.x2) - Math.max(a.x1, b.x1)) * Math.max(0, Math.min(a.y2, b.y2) - Math.max(a.y1, b.y1));
   if (inter <= 0) return 0;
-  const areaA = Math.max(0, a.x2 - a.x1) * Math.max(0, a.y2 - a.y1);
-  const areaB = Math.max(0, b.x2 - b.x1) * Math.max(0, b.y2 - b.y1);
-  const union = areaA + areaB - inter;
+  const union = Math.max(0, a.x2 - a.x1) * Math.max(0, a.y2 - a.y1) + Math.max(0, b.x2 - b.x1) * Math.max(0, b.y2 - b.y1) - inter;
   return union > 0 ? inter / union : 0;
 }
 
-/**
- * Scores model uncertainty on a single frame from borderline-confidence detections
- * and overlapping multi-class predictions.
- */
+/** Scores model uncertainty on a single frame from borderline-confidence detections and overlapping multi-class predictions. */
 export function scoreUncertainty(boxes: readonly ScoredBox[], opts?: UncertaintyOptions): UncertaintySignal {
   const confThreshold = opts?.confThreshold ?? 0.25;
   const uncertainMaxConf = Math.max(confThreshold, opts?.uncertainMaxConf ?? 0.6);
   const duplicateIoU = opts?.duplicateIoU ?? 0.55;
-
   const active = boxes.filter((b) => b.score >= confThreshold);
-  if (active.length === 0) {
-    return { score: 0, uncertainCount: 0, ambiguousPairs: 0, minScore: null, detail: null };
-  }
+  if (!active.length) return { score: 0, uncertainCount: 0, ambiguousPairs: 0, minScore: null, detail: null };
 
-  let minScore = Infinity;
-  let uncertainCount = 0;
-  let maxBoxUncertainty = 0;
+  let minScore = Infinity, uncertainCount = 0, maxBoxUncertainty = 0, ambiguousPairs = 0;
   const bandSpan = Math.max(1e-6, uncertainMaxConf - confThreshold);
-
-  for (const b of active) {
-    if (b.score < minScore) minScore = b.score;
-    if (b.score <= uncertainMaxConf) {
-      uncertainCount++;
-      // Highest priority near the confidence threshold or mid-band uncertainty.
-      const frac = (b.score - confThreshold) / bandSpan;
-      const boxU = 1 - 0.65 * frac;
-      if (boxU > maxBoxUncertainty) maxBoxUncertainty = boxU;
-    }
-  }
-
-  let ambiguousPairs = 0;
   for (let i = 0; i < active.length; i++) {
     const a = active[i]!;
+    if (a.score < minScore) minScore = a.score;
+    if (a.score <= uncertainMaxConf) {
+      uncertainCount++;
+      maxBoxUncertainty = Math.max(maxBoxUncertainty, 1 - 0.65 * ((a.score - confThreshold) / bandSpan));
+    }
     for (let j = i + 1; j < active.length; j++) {
-      const b = active[j]!;
-      if (a.class !== b.class && boxIoU(a, b) >= duplicateIoU) {
-        ambiguousPairs++;
-      }
+      if (a.class !== active[j]!.class && boxIoU(a, active[j]!) >= duplicateIoU) ambiguousPairs++;
     }
   }
 
-  const confScore = uncertainCount > 0
-    ? clamp01(maxBoxUncertainty * 0.72 + Math.min(1, uncertainCount / 4) * 0.28)
-    : 0;
-  const ambigScore = ambiguousPairs > 0
-    ? clamp01(0.65 + 0.35 * Math.min(1, ambiguousPairs / 3))
-    : 0;
+  const confScore = uncertainCount > 0 ? clamp01(maxBoxUncertainty * 0.72 + Math.min(1, uncertainCount / 4) * 0.28) : 0;
+  const ambigScore = ambiguousPairs > 0 ? clamp01(0.65 + 0.35 * Math.min(1, ambiguousPairs / 3)) : 0;
   const score = clamp01(Math.max(confScore, ambigScore) + 0.15 * Math.min(confScore, ambigScore));
-
   const parts: string[] = [];
-  if (uncertainCount > 0) {
-    parts.push(`${uncertainCount} borderline ${uncertainCount === 1 ? 'box' : 'boxes'} (min ${minScore.toFixed(2)})`);
-  }
-  if (ambiguousPairs > 0) {
-    parts.push(`${ambiguousPairs} overlapping class ${ambiguousPairs === 1 ? 'conflict' : 'conflicts'}`);
-  }
-
-  return {
-    score,
-    uncertainCount,
-    ambiguousPairs,
-    minScore: Number.isFinite(minScore) ? minScore : null,
-    detail: parts.length > 0 ? parts.join(', ') : null,
-  };
+  if (uncertainCount > 0) parts.push(`${uncertainCount} borderline ${uncertainCount === 1 ? 'box' : 'boxes'} (min ${minScore.toFixed(2)})`);
+  if (ambiguousPairs > 0) parts.push(`${ambiguousPairs} overlapping class ${ambiguousPairs === 1 ? 'conflict' : 'conflicts'}`);
+  return { score, uncertainCount, ambiguousPairs, minScore: Number.isFinite(minScore) ? minScore : null, detail: parts.length ? parts.join(', ') : null };
 }
 
 interface TrackState {
-  key: string;
-  explicitId: number | null;
-  classId: number;
-  name: string;
-  box: Box;
-  vx: number;
-  vy: number;
-  hits: number;
-  missedFrames: number;
-  missingWasInterior: boolean;
+  key: string; explicitId: number | null; classId: number; name: string;
+  box: Box; vx: number; vy: number; hits: number; missedFrames: number; missingWasInterior: boolean;
 }
 
-function shiftBox(b: Box, dx: number, dy: number): Box {
-  return { class: b.class, x1: b.x1 + dx, y1: b.y1 + dy, x2: b.x2 + dx, y2: b.y2 + dy };
-}
-
-function boxCenter(b: Pick<Box, 'x1' | 'y1' | 'x2' | 'y2'>): [number, number] {
-  return [(b.x1 + b.x2) / 2, (b.y1 + b.y2) / 2];
-}
-
-function isNearBorder(
-  lastBox: Box,
-  predBox: Box,
-  vx: number,
-  vy: number,
-  width: number,
-  height: number,
-  borderMarginFrac: number,
-): boolean {
-  if (width <= 0 || height <= 0 || borderMarginFrac <= 0) return false;
-  const mx = width * borderMarginFrac;
-  const my = height * borderMarginFrac;
-  if (predBox.x1 <= mx || predBox.y1 <= my || predBox.x2 >= width - mx || predBox.y2 >= height - my) {
-    return true;
-  }
-  if (
-    (lastBox.x1 <= mx && vx <= 0)
-    || (lastBox.x2 >= width - mx && vx >= 0)
-    || (lastBox.y1 <= my && vy <= 0)
-    || (lastBox.y2 >= height - my && vy >= 0)
-  ) {
-    return true;
-  }
-  return false;
+function isNearBorder(lastBox: Box, predBox: Box, vx: number, vy: number, width: number, height: number, margin: number): boolean {
+  if (width <= 0 || height <= 0 || margin <= 0) return false;
+  const mx = width * margin, my = height * margin;
+  return (
+    predBox.x1 <= mx || predBox.y1 <= my || predBox.x2 >= width - mx || predBox.y2 >= height - my
+    || (lastBox.x1 <= mx && vx <= 0) || (lastBox.x2 >= width - mx && vx >= 0)
+    || (lastBox.y1 <= my && vy <= 0) || (lastBox.y2 >= height - my && vy >= 0)
+  );
 }
 
 /**
@@ -220,23 +122,21 @@ export class DisappearanceDetector {
   }
 
   /** Clears all tracked history; call at every burst or clip boundary. */
-  reset(): void {
-    this.#tracks.clear();
-    this.#nextFallbackId = 1;
-  }
+  reset(): void { this.#tracks.clear(); this.#nextFallbackId = 1; }
 
   /** Number of currently tracked (active or recently missed) objects. */
   get activeTrackCount(): number {
     let count = 0;
-    for (const t of this.#tracks.values()) {
-      if (t.missedFrames === 0) count++;
-    }
+    for (const t of this.#tracks.values()) if (t.missedFrames === 0) count++;
     return count;
   }
 
+  #isFlickerCandidate(t: TrackState): boolean {
+    return t.missingWasInterior && t.hits >= this.#minHits && t.missedFrames >= 1 && t.missedFrames <= this.#flickerWindowFrames;
+  }
+
   update(boxes: readonly TrackableBox[], width: number, height: number): DisappearanceSignal {
-    const matchedKeys = new Set<string>();
-    const matchedDetIndices = new Set<number>();
+    const matchedKeys = new Set<string>(), matchedDetIndices = new Set<number>();
     let bridgedFlickerCount = 0;
 
     // 1. Direct association for detections carrying explicit track IDs.
@@ -244,123 +144,77 @@ export class DisappearanceDetector {
       const b = boxes[i]!;
       if (typeof b.track_id !== 'number' || !Number.isFinite(b.track_id)) continue;
       const key = `id:${b.track_id}`;
-      if (matchedKeys.has(key)) {
-        matchedDetIndices.add(i);
-        continue;
-      }
+      if (matchedKeys.has(key)) { matchedDetIndices.add(i); continue; }
       const existing = this.#tracks.get(key);
       if (existing) {
-        matchedKeys.add(key);
-        matchedDetIndices.add(i);
+        matchedKeys.add(key); matchedDetIndices.add(i);
         if (this.#applyMatch(existing, b)) bridgedFlickerCount++;
       }
     }
 
     // 2. Greedy IoU fallback association for detections without explicit track IDs.
-    const fallbackDets: number[] = [];
-    for (let i = 0; i < boxes.length; i++) {
-      if (matchedDetIndices.has(i)) continue;
-      const b = boxes[i]!;
-      if (typeof b.track_id === 'number' && Number.isFinite(b.track_id)) continue;
-      fallbackDets.push(i);
-    }
-
+    const fallbackDets = boxes.flatMap((b, i) =>
+      matchedDetIndices.has(i) || (typeof b.track_id === 'number' && Number.isFinite(b.track_id)) ? [] : [i],
+    );
     if (fallbackDets.length > 0 && this.#tracks.size > 0) {
       const pairs: { key: string; detIdx: number; iou: number }[] = [];
       for (const track of this.#tracks.values()) {
         if (matchedKeys.has(track.key) || track.explicitId !== null) continue;
-        const step = track.missedFrames + 1;
-        const pred = shiftBox(track.box, track.vx * step, track.vy * step);
+        const step = track.missedFrames + 1, pred = shiftBox(track.box, track.vx * step, track.vy * step);
         for (const detIdx of fallbackDets) {
           const det = boxes[detIdx]!;
           if (det.class !== track.classId) continue;
-          const overlap = Math.max(boxIoU(det, pred), boxIoU(det, track.box));
-          if (overlap >= this.#fallbackMatchIoU) {
-            pairs.push({ key: track.key, detIdx, iou: overlap });
-          }
+          const iou = Math.max(boxIoU(det, pred), boxIoU(det, track.box));
+          if (iou >= this.#fallbackMatchIoU) pairs.push({ key: track.key, detIdx, iou });
         }
       }
       pairs.sort((a, b) => b.iou - a.iou || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0) || a.detIdx - b.detIdx);
-      for (const pair of pairs) {
-        if (matchedKeys.has(pair.key) || matchedDetIndices.has(pair.detIdx)) continue;
-        const track = this.#tracks.get(pair.key)!;
-        matchedKeys.add(pair.key);
-        matchedDetIndices.add(pair.detIdx);
-        if (this.#applyMatch(track, boxes[pair.detIdx]!)) bridgedFlickerCount++;
+      for (const p of pairs) {
+        if (matchedKeys.has(p.key) || matchedDetIndices.has(p.detIdx)) continue;
+        matchedKeys.add(p.key); matchedDetIndices.add(p.detIdx);
+        if (this.#applyMatch(this.#tracks.get(p.key)!, boxes[p.detIdx]!)) bridgedFlickerCount++;
       }
     }
 
-    // 3. Check unmatched detections for spatial bridged-flicker recovery of recently vanished interior tracks
-    //    (e.g., when a tracker emits a new track_id after a 1-2 frame drop) and create new tracks.
-    const retiredMissingKeys = new Set<string>();
-    const seenNewKeys = new Set<string>();
-    const newTracks: TrackState[] = [];
+    // 3. Check unmatched detections for spatial bridged-flicker recovery and create new tracks.
+    const retiredMissingKeys = new Set<string>(), seenNewKeys = new Set<string>(), newTracks: TrackState[] = [];
     for (let i = 0; i < boxes.length; i++) {
       if (matchedDetIndices.has(i)) continue;
       const b = boxes[i]!;
       const explicitId = typeof b.track_id === 'number' && Number.isFinite(b.track_id) ? b.track_id : null;
       const candidateKey = explicitId !== null ? `id:${explicitId}` : null;
       if (candidateKey !== null && seenNewKeys.has(candidateKey)) continue;
-      let bestMissing: TrackState | null = null;
-      let bestIoU = this.#flickerMatchIoU;
+      let bestMissing: TrackState | null = null, bestIoU = this.#flickerMatchIoU;
       for (const track of this.#tracks.values()) {
-        if (matchedKeys.has(track.key) || retiredMissingKeys.has(track.key)) continue;
-        if (
-          track.classId !== b.class
-          || !track.missingWasInterior
-          || track.hits < this.#minHits
-          || track.missedFrames < 1
-          || track.missedFrames > this.#flickerWindowFrames
-        ) {
-          continue;
-        }
+        if (matchedKeys.has(track.key) || retiredMissingKeys.has(track.key) || track.classId !== b.class || !this.#isFlickerCandidate(track)) continue;
         const pred = shiftBox(track.box, track.vx * (track.missedFrames + 1), track.vy * (track.missedFrames + 1));
-        const overlap = Math.max(boxIoU(b, pred), boxIoU(b, track.box));
-        if (overlap >= bestIoU) {
-          bestIoU = overlap;
-          bestMissing = track;
-        }
+        const iou = Math.max(boxIoU(b, pred), boxIoU(b, track.box));
+        if (iou >= bestIoU) { bestIoU = iou; bestMissing = track; }
       }
-      if (bestMissing) {
-        bridgedFlickerCount++;
-        retiredMissingKeys.add(bestMissing.key);
-      }
-
+      if (bestMissing) { bridgedFlickerCount++; retiredMissingKeys.add(bestMissing.key); }
       const key = candidateKey ?? `iou:${this.#nextFallbackId++}`;
       seenNewKeys.add(key);
       newTracks.push({
-        key,
-        explicitId,
-        classId: b.class,
-        name: b.name,
-        box: { class: b.class, x1: b.x1, y1: b.y1, x2: b.x2, y2: b.y2 },
-        vx: bestMissing ? bestMissing.vx : 0,
-        vy: bestMissing ? bestMissing.vy : 0,
-        hits: bestMissing ? bestMissing.hits + 1 : 1,
-        missedFrames: 0,
-        missingWasInterior: false,
+        key, explicitId, classId: b.class, name: b.name, box: plainBox(b),
+        vx: bestMissing ? bestMissing.vx : 0, vy: bestMissing ? bestMissing.vy : 0,
+        hits: bestMissing ? bestMissing.hits + 1 : 1, missedFrames: 0, missingWasInterior: false,
       });
     }
 
     // 4. Advance unmatched existing tracks and detect interior disappearances.
     let disappearedCount = 0;
     const toDelete: string[] = [...retiredMissingKeys];
-
     for (const track of this.#tracks.values()) {
       if (matchedKeys.has(track.key) || retiredMissingKeys.has(track.key)) continue;
       track.missedFrames++;
       if (track.missedFrames === 1 && track.hits >= this.#minHits) {
         const pred = shiftBox(track.box, track.vx, track.vy);
         if (!isNearBorder(track.box, pred, track.vx, track.vy, width, height, this.#borderMarginFrac)) {
-          disappearedCount++;
-          track.missingWasInterior = true;
+          disappearedCount++; track.missingWasInterior = true;
         }
       }
-      if (track.missedFrames > this.#maxMissedFrames) {
-        toDelete.push(track.key);
-      }
+      if (track.missedFrames > this.#maxMissedFrames) toDelete.push(track.key);
     }
-
     for (const key of toDelete) this.#tracks.delete(key);
     for (const t of newTracks) this.#tracks.set(t.key, t);
 
@@ -368,48 +222,46 @@ export class DisappearanceDetector {
     if (disappearedCount === 0 && bridgedFlickerCount === 0) {
       return { score: 0, disappearedCount: 0, bridgedFlickerCount: 0, emptyDrop: false, detail: null };
     }
-
     const disappearScore = disappearedCount > 0 ? Math.min(1, 0.55 + 0.15 * Math.min(3, disappearedCount)) : 0;
     const flickerScore = bridgedFlickerCount > 0 ? Math.min(1, 0.78 + 0.12 * Math.min(2, bridgedFlickerCount)) : 0;
-    const bonus = (emptyDrop ? 0.15 : 0) + (disappearedCount > 0 && bridgedFlickerCount > 0 ? 0.1 : 0);
-    const score = clamp01(Math.max(disappearScore, flickerScore) + bonus);
-
+    const score = clamp01(Math.max(disappearScore, flickerScore) + (emptyDrop ? 0.15 : 0) + (disappearedCount > 0 && bridgedFlickerCount > 0 ? 0.1 : 0));
     const parts: string[] = [];
-    if (emptyDrop) {
-      parts.push(`sudden empty frame (${disappearedCount} interior ${disappearedCount === 1 ? 'track' : 'tracks'} vanished)`);
-    } else if (disappearedCount > 0) {
-      parts.push(`${disappearedCount} tracked ${disappearedCount === 1 ? 'object' : 'objects'} disappeared inside frame`);
-    }
-    if (bridgedFlickerCount > 0) {
-      parts.push(`${bridgedFlickerCount} ${bridgedFlickerCount === 1 ? 'object' : 'objects'} flickered back after drop`);
-    }
-
+    if (emptyDrop) parts.push(`sudden empty frame (${disappearedCount} interior ${disappearedCount === 1 ? 'track' : 'tracks'} vanished)`);
+    else if (disappearedCount > 0) parts.push(`${disappearedCount} tracked ${disappearedCount === 1 ? 'object' : 'objects'} disappeared inside frame`);
+    if (bridgedFlickerCount > 0) parts.push(`${bridgedFlickerCount} ${bridgedFlickerCount === 1 ? 'object' : 'objects'} flickered back after drop`);
     return { score, disappearedCount, bridgedFlickerCount, emptyDrop, detail: parts.join(', ') };
   }
 
   #applyMatch(track: TrackState, box: TrackableBox): boolean {
-    const isFlicker = track.missingWasInterior
-      && track.hits >= this.#minHits
-      && track.missedFrames >= 1
-      && track.missedFrames <= this.#flickerWindowFrames;
-    const [oldCx, oldCy] = boxCenter(track.box);
-    const [newCx, newCy] = boxCenter(box);
-    const steps = track.missedFrames + 1;
-    const instVx = (newCx - oldCx) / steps;
-    const instVy = (newCy - oldCy) / steps;
-    if (track.hits === 1) {
-      track.vx = instVx;
-      track.vy = instVy;
-    } else {
-      track.vx = 0.5 * track.vx + 0.5 * instVx;
-      track.vy = 0.5 * track.vy + 0.5 * instVy;
-    }
-    track.box = { class: box.class, x1: box.x1, y1: box.y1, x2: box.x2, y2: box.y2 };
-    track.name = box.name;
-    track.hits++;
-    track.missedFrames = 0;
-    track.missingWasInterior = false;
+    const isFlicker = this.#isFlickerCandidate(track);
+    const [oldCx, oldCy] = boxCenter(track.box), [newCx, newCy] = boxCenter(box), steps = track.missedFrames + 1;
+    const instVx = (newCx - oldCx) / steps, instVy = (newCy - oldCy) / steps;
+    track.vx = track.hits === 1 ? instVx : 0.5 * track.vx + 0.5 * instVx;
+    track.vy = track.hits === 1 ? instVy : 0.5 * track.vy + 0.5 * instVy;
+    track.box = plainBox(box); track.name = box.name; track.hits++; track.missedFrames = 0; track.missingWasInterior = false;
     return isFlicker;
+  }
+}
+
+function greedyIoUMatch(
+  primary: readonly ScoredBox[], compare: readonly ScoredBox[],
+  usedP: Uint8Array, usedC: Uint8Array, minIoU: number, sameClassOnly: boolean,
+  onMatch: (i: number, j: number, iou: number) => void,
+): void {
+  const pairs: { i: number; j: number; iou: number }[] = [];
+  for (let i = 0; i < primary.length; i++) {
+    if (usedP[i]) continue;
+    for (let j = 0; j < compare.length; j++) {
+      if (usedC[j] || (sameClassOnly && primary[i]!.class !== compare[j]!.class)) continue;
+      const iou = boxIoU(primary[i]!, compare[j]!);
+      if (iou >= minIoU) pairs.push({ i, j, iou });
+    }
+  }
+  pairs.sort((a, b) => b.iou - a.iou || a.i - b.i || a.j - b.j);
+  for (const p of pairs) {
+    if (usedP[p.i] || usedC[p.j]) continue;
+    usedP[p.i] = 1; usedC[p.j] = 1;
+    onMatch(p.i, p.j, p.iou);
   }
 }
 
@@ -417,87 +269,28 @@ export class DisappearanceDetector {
  * Scores disagreement between two models' detections on the same frame via greedy IoU matching
  * (unmatched primary/compare boxes, cross-class overlaps, localization drift, and confidence gaps).
  */
-export function scoreModelDisagreement(
-  primary: readonly ScoredBox[],
-  compare: readonly ScoredBox[],
-  opts?: DisagreementOptions,
-): DisagreementSignal {
-  const matchIoU = clamp01(opts?.matchIoU ?? 0.5);
-  const confGapThresh = clamp01(opts?.confGapThresh ?? 0.25);
-
-  if (primary.length === 0 && compare.length === 0) {
+export function scoreModelDisagreement(primary: readonly ScoredBox[], compare: readonly ScoredBox[], opts?: DisagreementOptions): DisagreementSignal {
+  const matchIoU = clamp01(opts?.matchIoU ?? 0.5), confGapThresh = clamp01(opts?.confGapThresh ?? 0.25);
+  if (!primary.length && !compare.length) {
     return { score: 0, unmatchedPrimary: 0, unmatchedCompare: 0, classMismatches: 0, maxConfGap: 0, detail: null };
   }
+  const usedPrimary = new Uint8Array(primary.length), usedCompare = new Uint8Array(compare.length);
+  let sameClassMatches = 0, maxConfGap = 0, locDriftSum = 0, classMismatches = 0;
 
-  const usedPrimary = new Uint8Array(primary.length);
-  const usedCompare = new Uint8Array(compare.length);
-
-  // Pass 1: greedy same-class IoU matching.
-  const sameClassPairs: { i: number; j: number; iou: number }[] = [];
-  for (let i = 0; i < primary.length; i++) {
-    const a = primary[i]!;
-    for (let j = 0; j < compare.length; j++) {
-      const b = compare[j]!;
-      if (a.class !== b.class) continue;
-      const overlap = boxIoU(a, b);
-      if (overlap >= matchIoU) sameClassPairs.push({ i, j, iou: overlap });
-    }
-  }
-  sameClassPairs.sort((a, b) => b.iou - a.iou || a.i - b.i || a.j - b.j);
-
-  let sameClassMatches = 0;
-  let maxConfGap = 0;
-  let locDriftSum = 0;
-  for (const pair of sameClassPairs) {
-    if (usedPrimary[pair.i] || usedCompare[pair.j]) continue;
-    usedPrimary[pair.i] = 1;
-    usedCompare[pair.j] = 1;
+  greedyIoUMatch(primary, compare, usedPrimary, usedCompare, matchIoU, true, (i, j, iou) => {
     sameClassMatches++;
-    const gap = Math.abs(primary[pair.i]!.score - compare[pair.j]!.score);
-    if (gap > maxConfGap) maxConfGap = gap;
-    if (pair.iou < 0.85) {
-      locDriftSum += (0.85 - pair.iou) / Math.max(1e-6, 0.85 - matchIoU);
-    }
-  }
+    maxConfGap = Math.max(maxConfGap, Math.abs(primary[i]!.score - compare[j]!.score));
+    if (iou < 0.85) locDriftSum += (0.85 - iou) / Math.max(1e-6, 0.85 - matchIoU);
+  });
+  greedyIoUMatch(primary, compare, usedPrimary, usedCompare, matchIoU, false, () => { classMismatches++; });
 
-  // Pass 2: greedy cross-class overlap matching to separate class conflicts from pure misses.
-  const crossClassPairs: { i: number; j: number; iou: number }[] = [];
-  for (let i = 0; i < primary.length; i++) {
-    if (usedPrimary[i]) continue;
-    const a = primary[i]!;
-    for (let j = 0; j < compare.length; j++) {
-      if (usedCompare[j]) continue;
-      const overlap = boxIoU(a, compare[j]!);
-      if (overlap >= matchIoU) crossClassPairs.push({ i, j, iou: overlap });
-    }
-  }
-  crossClassPairs.sort((a, b) => b.iou - a.iou || a.i - b.i || a.j - b.j);
-
-  let classMismatches = 0;
-  for (const pair of crossClassPairs) {
-    if (usedPrimary[pair.i] || usedCompare[pair.j]) continue;
-    usedPrimary[pair.i] = 1;
-    usedCompare[pair.j] = 1;
-    classMismatches++;
-  }
-
-  let unmatchedPrimary = 0;
-  for (let i = 0; i < primary.length; i++) if (!usedPrimary[i]) unmatchedPrimary++;
-  let unmatchedCompare = 0;
-  for (let j = 0; j < compare.length; j++) if (!usedCompare[j]) unmatchedCompare++;
-
+  const unmatchedPrimary = usedPrimary.reduce((n, u) => n + (u ? 0 : 1), 0);
+  const unmatchedCompare = usedCompare.reduce((n, u) => n + (u ? 0 : 1), 0);
   const denom = Math.max(1, sameClassMatches + classMismatches + unmatchedPrimary + unmatchedCompare);
-  const presenceScore = unmatchedPrimary + unmatchedCompare > 0
-    ? clamp01(0.45 + 0.55 * ((unmatchedPrimary + 1.1 * unmatchedCompare) / denom))
-    : 0;
-  const classScore = classMismatches > 0
-    ? clamp01(0.6 + 0.4 * (classMismatches / denom))
-    : 0;
-  const confScore = maxConfGap >= confGapThresh
-    ? clamp01(0.35 + 0.65 * ((maxConfGap - confGapThresh) / Math.max(1e-6, 1 - confGapThresh)))
-    : 0;
+  const presenceScore = unmatchedPrimary + unmatchedCompare > 0 ? clamp01(0.45 + 0.55 * ((unmatchedPrimary + 1.1 * unmatchedCompare) / denom)) : 0;
+  const classScore = classMismatches > 0 ? clamp01(0.6 + 0.4 * (classMismatches / denom)) : 0;
+  const confScore = maxConfGap >= confGapThresh ? clamp01(0.35 + 0.65 * ((maxConfGap - confGapThresh) / Math.max(1e-6, 1 - confGapThresh))) : 0;
   const locScore = sameClassMatches > 0 ? clamp01((locDriftSum / sameClassMatches) * 0.45) : 0;
-
   const activeSignals = (presenceScore > 0 ? 1 : 0) + (classScore > 0 ? 1 : 0) + (confScore > 0 ? 1 : 0);
   const score = clamp01(Math.max(presenceScore, classScore, confScore, locScore) + (activeSignals >= 2 ? 0.1 : 0));
 
@@ -506,14 +299,6 @@ export function scoreModelDisagreement(
   if (unmatchedPrimary > 0) parts.push(`${unmatchedPrimary} primary-only ${unmatchedPrimary === 1 ? 'box' : 'boxes'}`);
   if (classMismatches > 0) parts.push(`${classMismatches} class ${classMismatches === 1 ? 'mismatch' : 'mismatches'}`);
   if (maxConfGap >= confGapThresh) parts.push(`conf gap ${maxConfGap.toFixed(2)}`);
-  if (parts.length === 0 && locScore > 0) parts.push('localization offset between models');
-
-  return {
-    score,
-    unmatchedPrimary,
-    unmatchedCompare,
-    classMismatches,
-    maxConfGap,
-    detail: parts.length > 0 ? parts.join(', ') : null,
-  };
+  if (!parts.length && locScore > 0) parts.push('localization offset between models');
+  return { score, unmatchedPrimary, unmatchedCompare, classMismatches, maxConfGap, detail: parts.length ? parts.join(', ') : null };
 }

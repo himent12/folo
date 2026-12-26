@@ -16,7 +16,7 @@ import { href, router } from '$lib/router';
 import Page from '$lib/shell/Page';
 import PhoneSections from '$lib/shell/PhoneSections';
 import { ownCreateAction, setCrumbs } from '$lib/shell/crumbs';
-import { exportTableCsv, exportTableJson } from '$lib/tableExport';
+import { exportTable } from '$lib/tableExport';
 import Button from '$lib/ui/Button';
 import EmptyState from '$lib/ui/EmptyState';
 import ErrorState from '$lib/ui/ErrorState';
@@ -129,9 +129,7 @@ export default function Benchmarks() {
   function exportList(format: 'csv' | 'json') {
     const list = shown.peek();
     if (!list.length) return;
-    const payload = benchmarksExport(list);
-    const ok = format === 'csv' ? exportTableCsv(payload.filenameBase, payload.headers, payload.rows) : exportTableJson(payload.filenameBase, payload.json);
-    if (ok) announce(`Exported ${list.length} ${list.length === 1 ? 'benchmark' : 'benchmarks'} as ${format.toUpperCase()}.`);
+    if (exportTable(format, benchmarksExport(list))) announce(`Exported ${list.length} ${list.length === 1 ? 'benchmark' : 'benchmarks'} as ${format.toUpperCase()}.`);
   }
   const exportItems: MenuItem[] = [
     { label: 'Export CSV', icon: Download, onclick: () => exportList('csv') },

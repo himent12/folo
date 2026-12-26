@@ -1,7 +1,7 @@
 // Pure CSV / JSON / Markdown payload builders for Benchmarks, Leaderboard, and BenchCompare exports.
 import type { Bench, BenchEntry, BenchResult, LabelAgent } from '$lib/api/types';
 import { AXES } from '$lib/bench/rules';
-import { exportTableCsv, exportTableJson, type CsvCell } from '$lib/tableExport';
+import { exportTable, type CsvCell } from '$lib/tableExport';
 import { toast } from '$lib/ui/toast';
 import { escMd, finite } from '../routeUi';
 import { ranks, stale } from './charts';
@@ -151,8 +151,7 @@ interface CompareExportContext {
 export function runCompareDownload(format: 'csv' | 'json', c: CompareExportContext): string | null {
   if (!c.bench || c.shown.length < 2) return null;
   const p = compareExport(c.bench, c.shown, c.rows, c.old, c.best, c.caveats, c.results, c.conditions, c.labelOf);
-  const ok = format === 'csv' ? exportTableCsv(p.filenameBase, p.headers, p.rows) : exportTableJson(p.filenameBase, p.json);
-  return ok ? `Exported comparison of ${c.shown.length} entries as ${format.toUpperCase()}.` : null;
+  return exportTable(format, p) ? `Exported comparison of ${c.shown.length} entries as ${format.toUpperCase()}.` : null;
 }
 
 /** Copies the Markdown benchmark comparison to the clipboard, shows a toast, and returns an announcement string. */
