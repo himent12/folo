@@ -46,7 +46,7 @@ use folo_vision::model::HeadMode;
 use folo_vision::model::quant;
 use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
 use folo_vision::nms::{Detection, NmsConfig};
-use folo_vision::preset::{CheckpointProfile, ResolvedInference};
+use folo_vision::preset::{CheckpointProfile, MultiViewMode, ResolvedInference};
 use folo_vision::{
     Detector as VisionDetector, Precision as VisionPrecision, PredictConfig, Predictor, Timing,
 };
@@ -59,7 +59,7 @@ pub use options::{
     Backend, BackendChoice, DetectOptions, DetectResult, DetectorInfo, FrameFitMode, LoadOptions, Precision,
     ProfileOptions, ProfileResult,
 };
-pub(crate) use options::{deserialize_fit_mode, nms_from_resolved, parse_class_id_key};
+pub(crate) use options::{deserialize_fit_mode, parse_class_id_key};
 pub use tiled::{MAX_BROWSER_TILES, TileDetectOptions};
 pub use tta::TtaDetectOptions;
 
@@ -159,35 +159,43 @@ pub(crate) fn validate_detect_params(conf: f32, iou: f32, max_det: usize) -> Res
     Ok(())
 }
 
-/// RAII guard returning a borrowed RGB staging buffer to `Detector`'s scratch pool on drop.
-pub(crate) struct PooledRgb<'a> {
-    detector: &'a Detector,
-    img: Option<Image>,
+/// A WebGPU batch always starts with the original image. TTA can append its horizontal mirror
+/// without cloning the original or allocating a separate vector for the batch.
+enum RgbViews {
+    Single(Image),
+    Pair([Image; 2]),
+}
+
+struct PooledRgb<'a> {
+    scratch: &'a RefCell<RgbaScratch>,
+    views: RgbViews,
 }
 
 impl<'a> PooledRgb<'a> {
-    pub(crate) fn new(detector: &'a Detector, rgba: &[u8], width: u32, height: u32) -> Result<Self, String> {
-        let n = validate_rgba(rgba, width, height)?;
-        let mut data = std::mem::take(&mut detector.scratch.borrow_mut().rgb);
-        data.resize(n * 3, 0);
-        rgba_to_rgb(rgba, &mut data);
-        Ok(PooledRgb { detector, img: Some(Image { width, height, data }) })
+    fn new(scratch: &'a RefCell<RgbaScratch>, rgba: &[u8], width: u32, height: u32, flip: bool) -> Self {
+        let data = std::mem::take(&mut scratch.borrow_mut().rgb);
+        let image = rgb_image(rgba, width, height, data);
+        let views = if flip {
+            let mirror = image.oriented(2);
+            RgbViews::Pair([image, mirror])
+        } else {
+            RgbViews::Single(image)
+        };
+        Self { scratch, views }
     }
 
-    pub(crate) fn image(&self) -> &Image {
-        self.img.as_ref().expect("PooledRgb image present until drop")
-    }
-
-    pub(crate) fn into_image(mut self) -> Image {
-        self.img.take().expect("PooledRgb image present until taken")
+    fn as_slice(&self) -> &[Image] {
+        match &self.views {
+            RgbViews::Single(image) => std::slice::from_ref(image),
+            RgbViews::Pair(pair) => pair,
+        }
     }
 }
 
 impl Drop for PooledRgb<'_> {
     fn drop(&mut self) {
-        if let Some(img) = self.img.take() {
-            self.detector.return_rgb_buffer(img.data);
-        }
+        let (RgbViews::Single(image) | RgbViews::Pair([image, _])) = &mut self.views;
+        keep_larger(&mut self.scratch.borrow_mut().rgb, std::mem::take(&mut image.data));
     }
 }
 
@@ -332,11 +340,6 @@ impl Detector {
         keep_larger(&mut self.rgba_pool.borrow_mut(), buf);
     }
 
-    /// Return a previously taken RGB staging buffer to the scratch pool, retaining the larger backing capacity.
-    pub(crate) fn return_rgb_buffer(&self, buf: Vec<u8>) {
-        keep_larger(&mut self.scratch.borrow_mut().rgb, buf);
-    }
-
     /// The backend in use.
     pub fn backend(&self) -> Backend {
         self.backend
@@ -354,9 +357,7 @@ impl Detector {
             Precision::F32
         };
         let precision_fallback = self.precision_fallback.clone().or_else(|| p.fallback().map(str::to_string));
-        let mut profile = det.checkpoint_profile();
-        profile.default_head = self.default_head;
-        let tier = profile.tier_for(self.default_head);
+        let tier = self.checkpoint_profile().tier_for(self.default_head);
         DetectorInfo {
             backend: self.backend,
             device: p.device().to_string(),
@@ -389,9 +390,7 @@ impl Detector {
     ) -> Result<DetectResult, String> {
         let t0 = Instant::now();
         validate_rgba(rgba, width, height)?;
-        let profile = self.checkpoint_profile();
-        let resolved = opts.resolve(&profile, self.base_cfg.imgsz)?;
-        let nms = nms_from_resolved(&resolved, opts.per_class_conf, opts.conf_inclusive)?;
+        let (resolved, nms) = opts.prepare(self, MultiViewMode::SinglePass)?;
         self.detect_single_resolved(rgba, width, height, &resolved, &nms, t0).await
     }
 
@@ -405,59 +404,21 @@ impl Detector {
         nms: &NmsConfig,
         t0: Instant,
     ) -> Result<DetectResult, String> {
-        let cfg = resolved.predict_config();
-        self.detect_single_with_cfg(
-            rgba,
-            width,
-            height,
-            &cfg,
-            nms,
-            resolved.refine_edges,
-            resolved.to_api(),
-            t0,
-        )
-        .await
-    }
-
-    /// Single-pass detection at an explicit validated `cfg` (used by `detect`, single-tile `detect_tiled`, and
-    /// single-view `detect_tta`).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn detect_single_with_cfg(
-        &self,
-        rgba: &[u8],
-        width: u32,
-        height: u32,
-        cfg: &PredictConfig,
-        nms: &NmsConfig,
-        refine_edges: bool,
-        effective: EffectiveInference,
-        t0: Instant,
-    ) -> Result<DetectResult, String> {
-        let Some(ctx) = &self.gpu else {
-            let head = cfg.head.unwrap_or(self.default_head);
-            let (detections, timing) = self.detect_cpu_raw(
-                rgba,
-                width,
-                height,
-                cfg.imgsz,
-                cfg.rect,
-                head,
-                cfg.iou_alpha,
-                refine_edges,
-                nms,
-                t0,
-            )?;
-            return Ok(self.build_result(width, height, detections, timing, effective));
+        let effective = resolved.to_api();
+        let (detections, timing) = if let Some(ctx) = &self.gpu {
+            let cfg = resolved.predict_config();
+            let pooled = PooledRgb::new(&self.scratch, rgba, width, height, false);
+            let rgb_ms = ms(t0);
+            let (mut dets, timing) = self
+                .detect_gpu_batch_once(ctx, pooled.as_slice(), &cfg, nms, resolved.refine_edges)
+                .await
+                .map_err(BatchError::into_string)?;
+            let timing =
+                Timing::new(rgb_ms + timing.preprocess_ms, timing.inference_ms, timing.postprocess_ms);
+            (dets.pop().expect("one image in, one out"), timing)
+        } else {
+            self.detect_cpu_raw(rgba, width, height, resolved, nms, t0)?
         };
-
-        let pooled = PooledRgb::new(self, rgba, width, height)?;
-        let rgb_ms = ms(t0);
-        let (mut dets, timing) = self
-            .detect_gpu_batch_once(ctx, std::slice::from_ref(pooled.image()), cfg, nms, refine_edges)
-            .await
-            .map_err(BatchError::into_string)?;
-        let detections = dets.pop().expect("one image in, one out");
-        let timing = Timing::new(rgb_ms + timing.preprocess_ms, timing.inference_ms, timing.postprocess_ms);
         Ok(self.build_result(width, height, detections, timing, effective))
     }
 
@@ -490,20 +451,16 @@ impl Detector {
     /// intermediate RGB allocation), runs candidate-first / sparse CPU decode, and optionally refines edges
     /// directly from the planar `f32` canvas — matching `folo_vision::Predictor::predict[_refined_edges]` bit
     /// for bit.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn detect_cpu_raw(
+    fn detect_cpu_raw(
         &self,
         rgba: &[u8],
         width: u32,
         height: u32,
-        imgsz: u32,
-        rect: bool,
-        head: HeadMode,
-        iou_alpha: f32,
-        refine_edges: bool,
+        resolved: &ResolvedInference,
         nms: &NmsConfig,
         t0: Instant,
     ) -> Result<(Vec<Detection>, Timing), String> {
+        let ResolvedInference { imgsz, rect, head, iou_alpha, refine_edges, .. } = *resolved;
         let opts = LetterboxOptions { stride: rect.then_some(32), ..LetterboxOptions::default() };
         let lb = Letterbox::compute(width, height, imgsz, imgsz, &opts);
         let [ow, oh] = lb.out.map(|v| v as usize);
@@ -605,15 +562,35 @@ pub(crate) fn validate_rgba(rgba: &[u8], width: u32, height: u32) -> Result<usiz
 
 /// RGBA → folo-data's RGB [`Image`], checking the size.
 pub fn rgba_to_image(rgba: &[u8], width: u32, height: u32) -> Result<Image, String> {
-    let n = validate_rgba(rgba, width, height)?;
-    let mut data = vec![0u8; n * 3];
+    validate_rgba(rgba, width, height)?;
+    Ok(rgb_image(rgba, width, height, Vec::new()))
+}
+
+/// Strip alpha from an already validated RGBA input, reusing the RGB allocation when available.
+fn rgb_image(rgba: &[u8], width: u32, height: u32, mut data: Vec<u8>) -> Image {
+    data.resize(rgba.len() / 4 * 3, 0);
     rgba_to_rgb(rgba, &mut data);
-    Ok(Image { width, height, data })
+    Image { width, height, data }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pooled_rgb_views_keep_original_first_and_reuse_its_storage() {
+        let scratch = RefCell::new(RgbaScratch::default());
+        let rgba = [1, 2, 3, 0, 4, 5, 6, 255];
+        let pair = PooledRgb::new(&scratch, &rgba, 2, 1, true);
+        let [original, flipped] = pair.as_slice() else { panic!("missing TTA pair") };
+        assert_eq!(original.data, [1, 2, 3, 4, 5, 6]);
+        assert_eq!(flipped.data, [4, 5, 6, 1, 2, 3]);
+        let storage = original.data.as_ptr();
+        drop(pair);
+        let single = PooledRgb::new(&scratch, &rgba, 2, 1, false);
+        assert_eq!(single.as_slice().len(), 1);
+        assert_eq!(single.as_slice()[0].data.as_ptr(), storage);
+    }
 
     #[test]
     fn validators_cover_edge_cases() {

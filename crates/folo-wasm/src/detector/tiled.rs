@@ -20,7 +20,7 @@ use folo_vision::boxes::Xyxy;
 use folo_vision::fusion::{BoxFusion, ScoreRule};
 use folo_vision::model::HeadMode;
 use folo_vision::nms::{Detection, NmsKind};
-use folo_vision::preset::{CheckpointProfile, MultiViewMode, ResolvedInference};
+use folo_vision::preset::MultiViewMode;
 use folo_vision::tile::{
     TileConfig, TileMergeMetric, TileRect, compute_tiles, crop_tile, merge_tiled_detections,
 };
@@ -29,13 +29,9 @@ use serde::{Deserialize, Deserializer};
 use crate::simd::crop_rgba_tile;
 
 use super::options::{
-    DEFAULT_CONF, DEFAULT_IOU, deserialize_opt_head, deserialize_opt_nms_kind, deserialize_opt_preset,
-    deserialize_per_class_conf, resolve_call_inference,
+    deserialize_name, deserialize_opt_nms_kind, deserialize_per_class_conf, impl_detect_options,
 };
-use super::{
-    DetectResult, Detector, Instant, PooledRgb, PooledRgbaWork, TimingAcc, err, ms, nms_from_resolved,
-    validate_rgba,
-};
+use super::{DetectResult, Detector, Instant, PooledRgb, PooledRgbaWork, TimingAcc, err, ms, validate_rgba};
 
 /// Per-call options for SAHI tiled inference ([`Detector::detect_tiled`]).
 #[derive(Clone, Debug, PartialEq)]
@@ -103,44 +99,6 @@ pub struct TileDetectOptions {
     pub max_det_explicit: bool,
 }
 
-impl Default for TileDetectOptions {
-    fn default() -> Self {
-        let def = TileConfig::default();
-        TileDetectOptions {
-            conf: DEFAULT_CONF,
-            iou: DEFAULT_IOU,
-            max_det: def.max_det,
-            per_class_conf: None,
-            conf_inclusive: false,
-            tile_size: None,
-            tile_width: None,
-            tile_height: None,
-            overlap: None,
-            overlap_x: None,
-            overlap_y: None,
-            full_image: def.full_image,
-            tile_batch: def.tile_batch,
-            merge_metric: def.merge_metric,
-            merge_threshold: def.merge_threshold,
-            merge_fusion: def.merge_fusion,
-            class_agnostic: def.class_agnostic,
-            preset: None,
-            rect: None,
-            head: None,
-            fusion: None,
-            fusion_iou: None,
-            score: None,
-            nms_kind: None,
-            iou_alpha: None,
-            iou_rank_blend: None,
-            refine_edges: None,
-            conf_explicit: false,
-            iou_explicit: false,
-            max_det_explicit: false,
-        }
-    }
-}
-
 #[derive(Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct TileDetectOptionsRaw {
@@ -164,10 +122,10 @@ struct TileDetectOptionsRaw {
     merge_threshold: f32,
     merge_fusion: BoxFusion,
     class_agnostic: bool,
-    #[serde(default, deserialize_with = "deserialize_opt_preset")]
+    #[serde(default, deserialize_with = "deserialize_name")]
     preset: Option<InferencePreset>,
     rect: Option<bool>,
-    #[serde(default, deserialize_with = "deserialize_opt_head")]
+    #[serde(default, deserialize_with = "deserialize_name")]
     head: Option<HeadMode>,
     fusion: Option<BoxFusion>,
     fusion_iou: Option<f32>,
@@ -214,72 +172,24 @@ impl Default for TileDetectOptionsRaw {
     }
 }
 
-impl<'de> Deserialize<'de> for TileDetectOptions {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = TileDetectOptionsRaw::deserialize(deserializer)?;
-        Ok(TileDetectOptions {
-            conf: raw.conf.unwrap_or(DEFAULT_CONF),
-            iou: raw.iou.unwrap_or(DEFAULT_IOU),
-            max_det: raw.max_det.unwrap_or(TileConfig::default().max_det),
-            per_class_conf: raw.per_class_conf,
-            conf_inclusive: raw.conf_inclusive,
-            tile_size: raw.tile_size,
-            tile_width: raw.tile_width,
-            tile_height: raw.tile_height,
-            overlap: raw.overlap,
-            overlap_x: raw.overlap_x,
-            overlap_y: raw.overlap_y,
-            full_image: raw.full_image,
-            tile_batch: raw.tile_batch,
-            merge_metric: raw.merge_metric,
-            merge_threshold: raw.merge_threshold,
-            merge_fusion: raw.merge_fusion,
-            class_agnostic: raw.class_agnostic,
-            preset: raw.preset,
-            rect: raw.rect,
-            head: raw.head,
-            fusion: raw.fusion,
-            fusion_iou: raw.fusion_iou,
-            score: raw.score,
-            nms_kind: raw.nms_kind,
-            iou_alpha: raw.iou_alpha,
-            iou_rank_blend: raw.iou_rank_blend,
-            refine_edges: raw.refine_edges,
-            conf_explicit: raw.conf.is_some(),
-            iou_explicit: raw.iou.is_some(),
-            max_det_explicit: raw.max_det.is_some(),
-        })
-    }
-}
+impl_detect_options!(
+    TileDetectOptions,
+    TileDetectOptionsRaw,
+    tile_size,
+    tile_width,
+    tile_height,
+    overlap,
+    overlap_x,
+    overlap_y,
+    full_image,
+    tile_batch,
+    merge_metric,
+    merge_threshold,
+    merge_fusion,
+    class_agnostic
+);
 
 impl TileDetectOptions {
-    /// Select an inference preset (`fast`, `balanced`, or `accurate`).
-    pub fn with_preset(mut self, preset: InferencePreset) -> Self {
-        self.preset = Some(preset);
-        self
-    }
-
-    /// Explicitly override the confidence threshold (even when matching the default `0.25`).
-    pub fn with_conf(mut self, conf: f32) -> Self {
-        self.conf = conf;
-        self.conf_explicit = true;
-        self
-    }
-
-    /// Explicitly override the per-tile NMS IoU threshold (even when matching the legacy default `0.70`).
-    pub fn with_iou(mut self, iou: f32) -> Self {
-        self.iou = iou;
-        self.iou_explicit = true;
-        self
-    }
-
-    /// Explicitly override the maximum detections per tile and after merging (even when matching `300`).
-    pub fn with_max_det(mut self, max_det: usize) -> Self {
-        self.max_det = max_det;
-        self.max_det_explicit = true;
-        self
-    }
-
     /// Validate and resolve into a [`TileConfig`].
     pub fn to_tile_config(&self) -> Result<TileConfig, String> {
         if let Some(0) = self.tile_size {
@@ -292,10 +202,10 @@ impl TileDetectOptions {
         }
         let def = TileConfig::default();
         let tile_cfg = TileConfig {
-            tile_width: self.tile_width.unwrap_or_else(|| self.tile_size.unwrap_or(def.tile_width)),
-            tile_height: self.tile_height.unwrap_or_else(|| self.tile_size.unwrap_or(def.tile_height)),
-            overlap_x: self.overlap_x.unwrap_or_else(|| self.overlap.unwrap_or(def.overlap_x)),
-            overlap_y: self.overlap_y.unwrap_or_else(|| self.overlap.unwrap_or(def.overlap_y)),
+            tile_width: self.tile_width.or(self.tile_size).unwrap_or(def.tile_width),
+            tile_height: self.tile_height.or(self.tile_size).unwrap_or(def.tile_height),
+            overlap_x: self.overlap_x.or(self.overlap).unwrap_or(def.overlap_x),
+            overlap_y: self.overlap_y.or(self.overlap).unwrap_or(def.overlap_y),
             full_image: self.full_image,
             tile_batch: self.tile_batch,
             merge_metric: self.merge_metric,
@@ -306,35 +216,6 @@ impl TileDetectOptions {
         };
         tile_cfg.validate().map_err(err)?;
         Ok(tile_cfg)
-    }
-
-    /// Resolve per-tile preset and overrides against `profile` using [`MultiViewMode::Tile`].
-    pub(crate) fn resolve(
-        &self,
-        profile: &CheckpointProfile,
-        loaded_imgsz: u32,
-    ) -> Result<ResolvedInference, String> {
-        resolve_call_inference(
-            profile,
-            loaded_imgsz,
-            self.preset,
-            self.conf,
-            self.conf_explicit,
-            self.iou,
-            self.iou_explicit,
-            self.max_det,
-            self.max_det_explicit,
-            self.rect,
-            self.head,
-            self.fusion,
-            self.fusion_iou,
-            self.score,
-            self.nms_kind,
-            self.iou_alpha,
-            self.iou_rank_blend,
-            self.refine_edges,
-            MultiViewMode::Tile,
-        )
     }
 }
 
@@ -433,26 +314,24 @@ impl Detector {
         let t0 = Instant::now();
         validate_rgba(rgba, width, height)?;
         let tile_cfg = opts.to_tile_config()?;
-        let profile = self.checkpoint_profile();
-        let resolved = opts.resolve(&profile, self.base_cfg.imgsz)?;
-        let nms = nms_from_resolved(&resolved, opts.per_class_conf, opts.conf_inclusive)?;
-        let cfg = resolved.predict_config();
-        let effective = resolved.to_api();
+        let (resolved, nms) = opts.into_call().prepare(self, MultiViewMode::Tile)?;
         check_tile_grid_limit(width, height, &tile_cfg)?;
         let tiles = compute_tiles(width, height, &tile_cfg).map_err(err)?;
 
         // Single-tile fast path: degrade cleanly to single-pass inference with zero cropping overhead.
         if tiles.len() == 1 {
-            return self.detect_single_with_cfg(rgba, width, height, &cfg, &nms, false, effective, t0).await;
+            return self.detect_single_resolved(rgba, width, height, &resolved, &nms, t0).await;
         }
 
+        let effective = resolved.to_api();
         let mut timing = TimingAcc::default();
         let mut all_dets: Vec<Detection> = Vec::new();
 
         if let Some(ctx) = &self.gpu {
+            let cfg = resolved.predict_config();
             let t_rgb = Instant::now();
-            let pooled = PooledRgb::new(self, rgba, width, height)?;
-            let full_img = pooled.image();
+            let pooled = PooledRgb::new(&self.scratch, rgba, width, height, false);
+            let full_img = &pooled.as_slice()[0];
             timing.pre += ms(t_rgb);
 
             let batch_cap = effective_gpu_tile_batch(&tiles, tile_cfg.tile_batch, cfg.imgsz);
@@ -465,7 +344,7 @@ impl Detector {
                     .map_err(err)?;
                 timing.pre += ms(t_crop);
 
-                let (batch_dets, t) = self.detect_gpu_batch(ctx, &crops, &cfg, &nms, false).await?;
+                let (batch_dets, t) = self.detect_gpu_batch(ctx, &crops, &cfg, &nms).await?;
                 timing.add(t);
 
                 let t_shift = Instant::now();
@@ -477,8 +356,7 @@ impl Detector {
             }
 
             if tile_cfg.full_image {
-                let (mut full_dets, t) =
-                    self.detect_gpu_batch(ctx, std::slice::from_ref(full_img), &cfg, &nms, false).await?;
+                let (mut full_dets, t) = self.detect_gpu_batch(ctx, pooled.as_slice(), &cfg, &nms).await?;
                 timing.add(t);
                 let full_boxes = full_dets.pop().expect("one image in, one out");
                 check_tiled_detection_budget(all_dets.len(), full_boxes.len())?;
@@ -490,18 +368,8 @@ impl Detector {
             for &tile in &tiles {
                 let t_tile = Instant::now();
                 crop_rgba_tile(rgba, width, height, tile, &mut tile_rgba.buf);
-                let (dets, t) = self.detect_cpu_raw(
-                    &tile_rgba.buf,
-                    tile.width,
-                    tile.height,
-                    cfg.imgsz,
-                    cfg.rect,
-                    resolved.head,
-                    cfg.iou_alpha,
-                    false,
-                    &nms,
-                    t_tile,
-                )?;
+                let (dets, t) =
+                    self.detect_cpu_raw(&tile_rgba.buf, tile.width, tile.height, &resolved, &nms, t_tile)?;
                 timing.add(t);
                 let t_shift = Instant::now();
                 check_tiled_detection_budget(all_dets.len(), dets.len())?;
@@ -512,18 +380,7 @@ impl Detector {
 
             if tile_cfg.full_image {
                 let t_full = Instant::now();
-                let (dets, t) = self.detect_cpu_raw(
-                    rgba,
-                    width,
-                    height,
-                    cfg.imgsz,
-                    cfg.rect,
-                    resolved.head,
-                    cfg.iou_alpha,
-                    false,
-                    &nms,
-                    t_full,
-                )?;
+                let (dets, t) = self.detect_cpu_raw(rgba, width, height, &resolved, &nms, t_full)?;
                 timing.add(t);
                 check_tiled_detection_budget(all_dets.len(), dets.len())?;
                 all_dets.extend(dets);
