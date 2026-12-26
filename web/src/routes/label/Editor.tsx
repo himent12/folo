@@ -29,6 +29,7 @@ import Input from '$lib/ui/Input';
 import Kbd from '$lib/ui/Kbd';
 import Select from '$lib/ui/Select';
 import { tooltip } from '$lib/ui/tooltip';
+import { SCROLL_KEYS } from '../firstStep';
 import type { AgentChoice } from './agentChoice';
 import EditCanvas, {
   adaptBoxesToImage, boxDimensions, copyPrevTooltip, duplicateBox, EditorHints, History, historyTooltip,
@@ -126,14 +127,36 @@ export default function Editor(props: {
     if (frame.top < port.top || frame.bottom > port.bottom) sheet.scrollTop += frame.top - port.top - 8;
   };
   let revealOnLoad: (() => void) | null = null;
+  // Loading changes the sheet height and can itself fire scroll events. Yield to user input instead.
+  const cancelReveal = () => { revealOnLoad = null; };
+  onCleanup(cancelReveal);
+  effect(() => { if (!open.get()) cancelReveal(); });
+  onWindow('pointerdown', cancelReveal, true);
+  onWindow('touchmove', cancelReveal, { passive: true, capture: true });
+  onWindow('wheel', cancelReveal, { passive: true, capture: true });
+  onWindow('keydown', (e) => { if (SCROLL_KEYS.has(e.key)) cancelReveal(); }, true);
+
   function navigateImage(to: string | null, when: 'clipped' | 'hidden') {
+    cancelReveal();
     const from = props.imageId, jobId = props.job.id, epoch = hub.epoch;
     props.onnavigate(to);
     // Only this editor action can request a reveal, never a later deep link to the same image.
     if (!to || to === from || !atImage(jobId, to)) return;
     const target = router.location;
     revealOnLoad = () => {
-      if (router.location === target && isCurrent(jobId, epoch, to) && open.peek() && matchMedia(media.phone).matches) revealCanvas(when);
+      if (router.location !== target || !isCurrent(jobId, epoch, to) || !open.peek() || !matchMedia(media.phone).matches) return;
+      if (document.activeElement?.closest('input, textarea, select, button, a')) return;
+      revealCanvas(when);
+    };
+  }
+
+  // A save or approval belongs to one visit, even if the user returns to the same image.
+  function planAdvance(id: string, action: 'save' | 'review') {
+    const source = router.location, jobId = props.job.id, epoch = hub.epoch, next = nextToReview(props.images, id);
+    return () => {
+      if (router.location !== source || !isCurrent(jobId, epoch, id) || !open.peek() || !atImage(jobId, id)) return;
+      if (next) navigateImage(next, 'clipped');
+      else if (action === 'review') status.success('Reviewed', 'Every labeled image here is reviewed.');
     };
   }
   const imageReady = (id: string, ready: boolean) => {
@@ -255,14 +278,12 @@ export default function Editor(props: {
   async function review(reviewed: boolean) {
     const cur = img.peek();
     if (!cur || locked.peek() || reviewing.peek() || saving.peek()) return;
-    const jobId = props.job.id, epoch = hub.epoch, next = reviewed ? nextToReview(props.images, cur.id) : null, mark = props.live.mark();
+    const jobId = props.job.id, epoch = hub.epoch, advance = reviewed ? planAdvance(cur.id, 'review') : null, mark = props.live.mark();
     reviewing.set(true); status.clear();
     try {
       const saved = await hub.api.reviewLabelImage(jobId, cur.id, reviewed, boxRevision(cur.boxes));
       if (isCurrent(jobId, epoch)) props.live.put([saved], mark);
-      if (!isCurrent(jobId, epoch, cur.id) || !reviewed) return;
-      if (next && atImage(jobId, cur.id)) navigateImage(next, 'clipped');
-      else if (!next) status.success('Reviewed', 'Every labeled image here is reviewed.');
+      advance?.();
     } catch (e) {
       if (!changedElsewhere(e)) { if (isCurrent(jobId, epoch, cur.id)) status.error(e, 'Could not mark the image'); }
       else if (isCurrent(jobId, epoch)) await reload(cur.id, jobId, epoch);
@@ -271,8 +292,8 @@ export default function Editor(props: {
   async function saveAndNext() {
     const cur = img.peek();
     if (!cur) return;
-    const jobId = props.job.id, next = nextToReview(props.images, cur.id);
-    if ((await save()) && !disposed && shownId === cur.id && next && atImage(jobId, cur.id)) props.onnavigate(next);
+    const advance = planAdvance(cur.id, 'save');
+    if (await save()) advance();
   }
 
   const unsaved = () => !!img.peek() && dirty.peek();
@@ -453,7 +474,7 @@ export default function Editor(props: {
                   : touch.current ? null : <p class="tip">Drag to draw, move or resize a box. Arrows move the selected box, Alt+arrows resize it.</p>}
               </div>
               <div class="canvas-box" role="group" aria-label="Edit boxes" tabindex={-1} style={{ '--image-ratio': `${img.get()!.width} / ${img.get()!.height}` }}>
-                <EditCanvas onready={imageReady} onretryfocus={focusCanvas} touchEdit={touchInput.current ? drawing.get() : undefined} jobId={props.job.id} img={img.get()!} classes={props.job.classes} boxes={draft.get()} bind:selected={selected} hovered={hovered.get()} cls={drawClass.get()} disabled={isLocked()} onchange={edit} />
+                <EditCanvas onready={imageReady} onloadfailure={cancelReveal} onretryfocus={focusCanvas} touchEdit={touchInput.current ? drawing.get() : undefined} jobId={props.job.id} img={img.get()!} classes={props.job.classes} boxes={draft.get()} bind:selected={selected} hovered={hovered.get()} cls={drawClass.get()} disabled={isLocked()} onchange={edit} />
               </div>
               {touchInput.current && !isLocked() ? (
                 <div class="touch-edit">

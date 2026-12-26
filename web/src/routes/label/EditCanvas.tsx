@@ -174,7 +174,7 @@ export function historyTooltip(kind: 'undo' | 'redo', count: number, locked: boo
 export default function EditCanvas(props: {
   jobId: string; img: LabelImage; classes: readonly string[]; boxes: Box[];
   selected?: number | null; hovered: number | null; cls: number; disabled: boolean;
-  touchEdit?: boolean; onready?: (id: string, ready: boolean) => void; onretryfocus?: () => void; onchange: (boxes: Box[]) => void;
+  touchEdit?: boolean; onready?: (id: string, ready: boolean) => void; onloadfailure?: () => void; onretryfocus?: () => void; onchange: (boxes: Box[]) => void;
 }) {
   const selected = bindable(props, 'selected');
   const jobId = computed(() => props.jobId), imageId = computed(() => props.img.id);
@@ -274,7 +274,7 @@ export default function EditCanvas(props: {
       bind:clientWidth={cw} bind:clientHeight={ch} ref={(e) => (el = e)}
       onpointerdown={onpointerdown} onpointermove={onpointermove} onpointerup={onpointerup} onpointercancel={onpointerabort} onlostpointercapture={onpointerabort}
     >
-      <DatasetImage onready={props.onready} onretryfocus={props.onretryfocus} jobId={jobId.get()} imageId={imageId.get()} width={props.img.width} height={props.img.height} boxes={view.get()} classes={props.classes} scores={false} active={props.hovered} selected={active.get()} alt={props.img.file} />
+      <DatasetImage onready={props.onready} onloadfailure={props.onloadfailure} onretryfocus={props.onretryfocus} jobId={jobId.get()} imageId={imageId.get()} width={props.img.width} height={props.img.height} boxes={view.get()} classes={props.classes} scores={false} active={props.hovered} selected={active.get()} alt={props.img.file} />
       <div class="hit"><Index each={handles.get()}>{(h) => <span class="grip" style:left={`${h()[0]}px`} style:top={`${h()[1]}px`}></span>}</Index></div>
     </div>
   );

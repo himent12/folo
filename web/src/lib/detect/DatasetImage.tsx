@@ -7,6 +7,8 @@ import DetectionView, { type DetectionViewProps, type ViewBox } from './Detectio
 
 export interface DatasetImageProps extends Omit<DetectionViewProps, 'src' | 'trails' | 'truthOnly' | 'keepPrevious' | 'onload'> {
   onready?: (id: string, ready: boolean) => void;
+  /** Called on a failed attempt, including before an automatic retry. */
+  onloadfailure?: () => void;
   onretryfocus?: () => void;
   datasetId?: string; jobId?: string; imageId: string; rev?: number; thumb?: number;
 }
@@ -14,7 +16,7 @@ export interface DatasetImageProps extends Omit<DetectionViewProps, 'src' | 'tra
 const NO_BOXES: ViewBox[] = [];
 
 export default function DatasetImage(props: DatasetImageProps) {
-  const [, rest] = splitProps(props, ['datasetId', 'jobId', 'imageId', 'rev', 'thumb', 'boxes', 'truth', 'onready', 'onretryfocus']);
+  const [, rest] = splitProps(props, ['datasetId', 'jobId', 'imageId', 'rev', 'thumb', 'boxes', 'truth', 'onready', 'onloadfailure', 'onretryfocus']);
   const src = signal<string | null>(null), phase = signal<'loading' | 'ready' | 'error'>('loading'), attempt = signal(0), el = signal<HTMLElement>();
   const host = computed(() => el.get()?.parentElement?.closest<HTMLElement>('button, a[href]') ?? null);
   const nested = computed(() => !!host.get());
@@ -35,7 +37,10 @@ export default function DatasetImage(props: DatasetImageProps) {
     phase.set(next);
     if (props.onready) untrack(() => props.onready?.(props.imageId, next === 'ready'));
   };
-  const failed = () => (untrack(() => hub.back) !== since ? bump() : setPhase('error'));
+  const failed = () => {
+    props.onloadfailure?.();
+    if (untrack(() => hub.back) !== since) bump(); else setPhase('error');
+  };
 
   effect(() => {
     void attempt.get();

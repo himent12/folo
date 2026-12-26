@@ -288,6 +288,60 @@ describe('Editor ask again, reviewing, async races, and external-change conflict
     return { sheet, canvas };
   }
 
+  it('reveals the image opened by Enter after a hand edit, without moving focus', async () => {
+    stubMatchMedia(true);
+    await openEditor(env, '23', 'lb_51d0', '&show=review');
+    addBox();
+    const { sheet, canvas } = scrolledEditor();
+    pressKey('Enter', {}, canvas); await waitImage('24');
+    expect(document.activeElement).toBe(canvas);
+    expect(canvas.getBoundingClientRect().top).toBeGreaterThanOrEqual(sheet.getBoundingClientRect().top);
+  });
+
+  it('yields to a focused control or deliberate scroll while the next image decodes', async () => {
+    stubMatchMedia(true);
+    await openEditor(env, '23', 'lb_51d0', '&show=review');
+    const { sheet } = scrolledEditor();
+    click(inEditor('Looks right'));
+    await until(() => router.route.query.get('image') === '24', 'advance');
+    const note = noteInput();
+    note.focus(); note.value = 'check bolt'; note.dispatchEvent(new Event('input', { bubbles: true }));
+    await loadEditorImage();
+    expect([document.activeElement === note, note.value, sheet.scrollTop]).toEqual([true, 'check bolt', 275]);
+    note.blur();
+    pressKey('j'); byAria('Previous image').focus(); await waitImage('25');
+    expect(sheet.scrollTop).toBe(275);
+    byAria('Previous image').blur();
+    pressKey('j'); sheet.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: 12 }));
+    sheet.scrollTop = 287; await waitImage('26');
+    expect(sheet.scrollTop).toBe(287);
+  });
+
+  it('applies a late approval without advancing a second visit to the same image', async () => {
+    stubMatchMedia(true);
+    await openEditor(env, '23', 'lb_51d0');
+    const review = holdApiMethod('reviewLabelImage');
+    click(inEditor('Looks right'));
+    pressKey('j'); await waitImage('24'); pressKey('k'); await waitImage('23');
+    const { sheet } = scrolledEditor();
+    review.go(); await review.spy.mock.results[0]!.value; flushSync();
+    expect([router.route.query.get('image'), !!inEditor('Mark not reviewed'), sheet.scrollTop]).toEqual(['23', true, 275]);
+  });
+
+  it('drops the phone reveal when the next image fails, even if it automatically retries', async () => {
+    stubMatchMedia(true);
+    const retry = deferred<boolean>();
+    vi.spyOn(hub, 'suspect').mockReturnValue(retry.promise);
+    await openEditor(env, '23', 'lb_51d0');
+    const { sheet } = scrolledEditor();
+    pressKey('j');
+    const image = await until(() => editor()?.querySelector('.canvas img[src="data:,24"]'), 'next image');
+    image.dispatchEvent(new Event('error')); flushSync();
+    expect(inEditor('Retry')).toBeDefined();
+    retry.resolve(true); await loadEditorImage();
+    expect([!!inEditor('Looks right'), sheet.scrollTop]).toEqual([true, 275]);
+  });
+
   it('reveals only fully hidden images on manual phone steps and confirmed jumps', async () => {
     const viewport = stubMatchMedia(true);
     await openEditor(env, '1');
