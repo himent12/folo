@@ -490,12 +490,11 @@ measurements and the calibration procedure.
 - The head is evaluated candidate-first (MODEL.md §9.5, `FoloModel::predict_candidates`, `model/lazy.rs`): the three
   class branches run side by side, each level's candidates come straight from its class map (blocks of 1024 anchors
   in parallel). In the plain `o2m` head each level can begin its box work independently. The `o2o` head first
-  ranks candidates across levels for global top-k. The box branches run only at the candidates
-  (`conv2d_act_at_tiles` for the 3x3 convs
-  and `conv2d_act_at` for 1x1 `out`; `conv0` on the input patches `conv1` reads — their 3x3 receptive fields, or the
-  6x6 input patches of their 4x4 tiles when `conv1` may take Winograd F(4x4); with DFL box fusion also the candidates'
-  side precisions), so the dense box outputs and the
-  head's `cat` are never made; the detections are the dense path's bit for bit.
+  ranks candidates across levels for global top-k. The sparse box branch uses `conv2d_act_at_tiles` for the 3×3
+  convolutions. The first covers the input patches the second reads, including 6×6 patches for Winograd F(4×4).
+  For small 1×1 projections, V1 and the ordinary V2 head gather the selected features in image order and decode
+  DFL directly from the compact logits. Larger projections keep `conv2d_act_at`, and levels with dense coverage
+  run the full box branch. Detections and requested DFL statistics match the dense path bit for bit.
 - The candidate extraction and the box branch count as inference, NMS and the letterbox inverse as postprocess.
 - `Predictor::predict_batch` runs chunks of two images as concurrent forwards, the same predictions as one pass.
 

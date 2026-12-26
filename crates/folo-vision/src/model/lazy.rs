@@ -5,17 +5,16 @@
 //! level feature, so the class scores, and with them the candidate set, are the dense forward's. A candidate's
 //! box needs `out` at its own pixel, `conv1` at that pixel and `conv0` on the input patch `conv1` reads (that
 //! pixel's 3×3 receptive field, or the full 6×6 patch of its 4×4 tile when `conv1` may take Winograd F(4×4)). The
-//! 3×3 convs run through [`Tensor::conv2d_act_at_tiles`] (and 1×1 `out` through [`Tensor::conv2d_act_at`]), which
-//! on the CPU compute only the Winograd 2×2 or 4×4 tiles (and 1×1 columns) that hold a site with the dense conv's
-//! own arithmetic, and whose site values depend only on that patch: every value a candidate reads is then the dense
-//! forward's, and every box is the dense path's bit for bit.
+//! 3×3 convs run through [`Tensor::conv2d_act_at_tiles`]. The 1×1 projection uses the dense conv's arithmetic
+//! on the selected columns, keeping small projections compact through DFL decode. Every value a candidate reads
+//! is then the dense forward's, and every box is the dense path's bit for bit.
 
 use folo_core::{DType, Device, Tensor, with_no_grad};
-use folo_nn::{ConvBnAct, Forward, Module, Result};
+use folo_nn::{Conv2d, Conv2dConfig, ConvBnAct, Forward, Module, Result};
 use rayon::prelude::*;
 
 use super::FoloModel;
-use super::attn_simd::with_stack_or_heap;
+use super::attn_simd::{is_cpu_f32, with_stack_or_heap};
 use super::head::{HeadLevel, HeadMode};
 use super::predict::{
     CPU_DECODE_BLOCK, DflWants, Found, bin_precision_from_moments, dfl_box, entropy_from_stats,
@@ -264,6 +263,59 @@ pub(crate) fn build_sparse_sites_and_field(
     Ok(Some((Tensor::from_vec(sites, [n1])?, Tensor::from_vec(field, [n0])?)))
 }
 
+/// Project the selected pixels as one `[1, C, 1, sites]` image, in the same order as `need`.
+/// The 1×1 GEMM and its bias epilogue are unchanged. A column's position affects neither.
+fn compact_box_logits(
+    h1: &Tensor,
+    out: &Conv2d,
+    need: &[Vec<Found>],
+    sites: usize,
+    [h, w]: [usize; 2],
+    channels: usize,
+) -> Result<Option<Tensor>> {
+    let cfg = *out.config();
+    let c = cfg.in_channels;
+    // Bound K to one KC block and keep the combined batch below the GEMM parallel
+    // threshold (2 * C * channels * sites < 2^21). C >= 16 also bounds the output
+    // below the parallel poison-fill threshold of 2^16 floats. Combining small calls
+    // must not introduce a Rayon join while the convolution borrows its weights.
+    if folo_core::is_grad_enabled()
+        || !(16..=256).contains(&c)
+        || channels == 0
+        || h == 0
+        || w == 0
+        || sites == 0
+        || sites.saturating_mul(c).saturating_mul(channels) >= 1 << 20
+        || cfg != Conv2dConfig::new(c, channels, 1).bias(cfg.bias)
+        || !is_cpu_f32(h1, &[need.len(), c, h, w])
+        || !h1.is_contiguous()
+        || !is_cpu_f32(&out.weight, &[channels, c, 1, 1])
+        || !out.weight.is_contiguous()
+        || out.bias.as_ref().is_some_and(|b| !is_cpu_f32(b, &[channels]) || !b.is_contiguous())
+    {
+        return Ok(None);
+    }
+    let hw = h * w;
+    let mut cols = folo_core::cpu::take_buffer(c * sites);
+    h1.with_f32_slice(|x| {
+        let mut start = 0;
+        for (img, v) in x.chunks_exact(c * hw).zip(need) {
+            if v.is_empty() {
+                continue;
+            }
+            for (row, plane) in cols.chunks_exact_mut(sites).zip(img.chunks_exact(hw)) {
+                for (d, &(j, _, _)) in row[start..].iter_mut().zip(v) {
+                    *d = plane[j as usize];
+                }
+            }
+            start += v.len();
+        }
+        debug_assert_eq!(start, sites);
+    })?;
+    let x = Tensor::from_vec(cols, [1, c, 1, sites])?;
+    Ok(Some(x.conv2d_act(&out.weight, out.bias.as_ref(), &cfg.params(), None)?))
+}
+
 /// Shared CPU sparse-or-dense box branch execution and DFL decode for one level (`FoloModel` and `FoloV2Model`).
 ///
 /// `conv1_3x3_channels` is `Some((c_in, c_out))` when `conv1` is a dense `3×3` stride-1 pad-1 dilation-1
@@ -278,8 +330,9 @@ pub(crate) fn run_box_branch_at(
     wants: DflWants,
     want_strides: bool,
     conv1_3x3_channels: Option<(usize, usize)>,
+    out: &Conv2d,
     run_dense: impl FnOnce() -> Result<Tensor>,
-    run_sparse: impl FnOnce(&Tensor, &Tensor) -> Result<Tensor>,
+    run_hidden: impl FnOnce(&Tensor, &Tensor) -> Result<Tensor>,
 ) -> Result<Vec<ImageCandidates>> {
     let (b, _, h, w) = x.dims4()?;
     let (hw, st) = (h * w, stride as f32);
@@ -291,22 +344,34 @@ pub(crate) fn run_box_branch_at(
         Some((c_in, c_out)) if folo_core::cpu::uses_winograd4_3x3(c_in, c_out, h, w) => 4,
         Some(_) => 2,
     };
-    let raw = match build_sparse_sites_and_field(need, b, h, w, tile)? {
-        Some((sites, field)) => run_sparse(&sites, &field)?,
-        None => run_dense()?,
+    let (raw, compact_cols) = match build_sparse_sites_and_field(need, b, h, w, tile)? {
+        Some((sites, field)) => {
+            let h1 = run_hidden(&sites, &field)?;
+            let n = sites.numel();
+            if let Some(y) = compact_box_logits(&h1, out, need, n, [h, w], 4 * rm)? {
+                (y, Some(n))
+            } else {
+                let p = out.config().params();
+                (h1.conv2d_act_at(&out.weight, out.bias.as_ref(), &p, None, &sites)?, None)
+            }
+        }
+        None => (run_dense()?, None),
     };
-    let per = 4 * rm * hw;
+    let cols = compact_cols.unwrap_or(hw);
     Ok(raw.with_f32_slice(|rg| {
+        // A compact batch shares each channel row. A full map starts new rows for each image.
+        let mut base = 0;
         need.iter()
-            .enumerate()
-            .map(|(i, v)| {
-                let rg = &rg[i * per..(i + 1) * per];
+            .map(|v| {
+                let rg = &rg[base..];
+                base += if compact_cols.is_some() { v.len() } else { 4 * rm * hw };
                 with_stack_or_heap::<f32, 16, _>(rm, 0.0, |bins| {
                     let mut out = ImageCandidates::with_capacity(v.len(), wants, want_strides);
-                    for &(j, class, score) in v {
+                    for (i, &(j, class, score)) in v.iter().enumerate() {
                         let (j, k) = (j as usize, offset + j as usize);
                         let point = [(j % w) as f32 + 0.5, (j / w) as f32 + 0.5];
-                        let (bbox, p, bp, ent) = dfl_box(bins, |r| rg[r * hw + j], point, st, wants);
+                        let col = if compact_cols.is_some() { i } else { j };
+                        let (bbox, p, bp, ent) = dfl_box(bins, |r| rg[r * cols + col], point, st, wants);
                         out.push_cand(Candidate { anchor: k as u32, class, score, bbox }, p, bp, ent, st);
                     }
                     out
@@ -474,13 +539,11 @@ impl FoloModel {
             wants,
             want_strides,
             conv1_3x3,
+            &bx.out,
             || bx.forward(x),
             |sites, field| {
                 let h0 = conv_at(&bx.conv0, x, field)?;
-                let h1 = conv_at(&bx.conv1, &h0, sites)?;
-                drop(h0);
-                let p = bx.out.config().params();
-                Ok(h1.conv2d_act_at(&bx.out.weight, bx.out.bias.as_ref(), &p, None, sites)?)
+                conv_at(&bx.conv1, &h0, sites)
             },
         )
     }
@@ -492,6 +555,103 @@ mod tests {
     use crate::model::ModelConfig;
     use folo_core::no_grad;
     use folo_core::rng::Rng;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn compact_projection_does_not_join_rayon_under_weight_guard() -> Result<()> {
+        let mut rng = Rng::seed(53);
+        let out = Conv2d::new(Conv2dConfig::new(64, 64, 1), &mut rng);
+        let x = Tensor::zeros([2, 64, 16, 16]);
+        let mut need = vec![(0..128).map(|j| (j, 0, 0.5)).collect::<Vec<_>>(); 2];
+        need[1].pop(); // 255 sites: maximum serial GEMM batch for 64->64.
+        let writer = out.weight.clone();
+        #[allow(deprecated)]
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).breadth_first().build().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        pool.spawn(move || {
+            let _g = no_grad();
+            let (res, ()) = rayon::join(
+                || compact_box_logits(&x, &out, &need, 255, [16, 16], 64).unwrap(),
+                || writer.update_f32(|v| v.fill(0.)).unwrap(),
+            );
+            tx.send(res).unwrap();
+        });
+        let res = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("blocked weight writer");
+        assert_eq!(res.expect("compact projection").dims(), [1, 64, 1, 255]);
+        Ok(())
+    }
+
+    #[test]
+    fn compact_projection_keeps_parallel_batches_on_the_site_kernel() -> Result<()> {
+        let _g = no_grad();
+        let out = Conv2d::new(Conv2dConfig::new(64, 64, 1), &mut Rng::seed(51));
+        let x = Tensor::zeros([2, 64, 16, 16]);
+        let mut need = vec![(0..128).map(|j| (j, 0, 0.5)).collect::<Vec<_>>(); 2];
+        // Each image is a serial GEMM, but 256 columns together would join the pool.
+        assert!(compact_box_logits(&x, &out, &need, 256, [16, 16], 64)?.is_none());
+        need[1].pop();
+        assert!(compact_box_logits(&x, &out, &need, 255, [16, 16], 64)?.is_some());
+        assert!(compact_box_logits(&x, &out, &need, 0, [16, 16], 64)?.is_none());
+        assert!(compact_box_logits(&x, &out, &need, 1, [0, 16], 64)?.is_none());
+        assert!(compact_box_logits(&x, &out, &need, 1, [16, 16], 0)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn compact_projection_preserves_ragged_batches_and_dfl_stats() -> Result<()> {
+        let _g = no_grad();
+        let mut rng = Rng::seed(512);
+        let (h, w) = (6, 11);
+        // Equal scores, repeated local anchors in different images and a partial GEMM panel.
+        let need = [
+            vec![],
+            vec![(0, 1, 0.75), (65, 0, 0.75)],
+            vec![],
+            (0..17).map(|j| (j * 4, j % 3, 0.75)).collect(),
+            vec![],
+        ];
+        let n = need.iter().map(Vec::len).sum();
+        for (c, rm, bias) in [(64, 16, true), (32, 7, false), (16, 4, true)] {
+            let out = Conv2d::new(Conv2dConfig::new(c, 4 * rm, 1).bias(bias), &mut rng);
+            let padded = Tensor::rand_uniform([need.len(), c, h, w + 1], -1., 1., &mut rng);
+            let strided = padded.narrow(3, 1, w)?;
+            let x = strided.contiguous()?;
+            let project = |t| compact_box_logits(t, &out, &need, n, [h, w], 4 * rm);
+            let logits = project(&x)?.expect("small contiguous projection");
+            assert_eq!(logits.dims(), [1, 4 * rm, 1, n]);
+            let values = logits.to_vec::<f32>()?;
+            let dense = out.forward(&x)?.to_vec::<f32>()?;
+            let mut col = 0;
+            for (img, v) in need.iter().enumerate() {
+                for &(j, _, _) in v {
+                    for r in 0..4 * rm {
+                        let expected = dense[(img * 4 * rm + r) * h * w + j as usize];
+                        assert_eq!(values[r * n + col].to_bits(), expected.to_bits());
+                    }
+                    col += 1;
+                }
+            }
+            // Force the original map path on identical features, including empty images.
+            assert!(project(&strided)?.is_none());
+            let decode = |features: &Tensor| {
+                run_box_branch_at(
+                    &x,
+                    &need,
+                    rm,
+                    16,
+                    113,
+                    DflWants { side: true, bin: true, ent: true },
+                    true,
+                    None,
+                    &out,
+                    || panic!("sparse field expected"),
+                    |_, _| Ok(features.clone()),
+                )
+            };
+            assert_eq!(decode(&x)?, decode(&strided)?);
+        }
+        Ok(())
+    }
 
     #[test]
     fn single_label_keeps_first_sigmoid_winner_and_nan_rules() {
