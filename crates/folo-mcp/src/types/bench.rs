@@ -19,144 +19,100 @@ pub enum BenchConditionMatch {
 
 dto_structs! {
     /// The catalog: the conditions a plan can name, the default plan and the axes of the score.
-    BenchCatalogResult {
-        pub conditions: Vec<BenchConditionInfo>, pub severities: u8,
-        pub default_plan: Vec<BenchPlanRow>, pub axes: Vec<BenchAxisWeight>,
-    }
+    BenchCatalogResult { conditions: Vec<BenchConditionInfo>, severities: u8, default_plan: Vec<BenchPlanRow>, axes: Vec<BenchAxisWeight> }
     /// One condition of the catalog.
-    BenchConditionInfo { pub id: String, pub group: String, pub description: String }
+    BenchConditionInfo { id: String, group: String, description: String }
     /// An axis and its share of the score.
-    BenchAxisWeight { pub axis: BenchAxis, pub weight: f32 }
+    BenchAxisWeight { axis: BenchAxis, weight: f32 }
     /// One condition of a plan.
-    BenchPlanRow { pub condition: String, pub severities: Vec<u8>, pub weight: f32 }
+    BenchPlanRow { condition: String, severities: Vec<u8>, weight: f32 }
     /// A benchmark in a list.
     BenchSummary {
-        pub id: String, pub name: String, pub source_name: String, pub images: u64,
-        pub num_classes: usize, pub conditions: usize, pub entries: u64,
-        pub best: Option<BenchBest>, pub active: bool,
+        id: String, name: String, source_name: String, images: u64, num_classes: usize,
+        conditions: usize, entries: u64, best: Option<BenchBest>, active: bool,
     }
     /// A benchmark with its plan and its leaderboard.
     BenchDetail {
-        pub id: String, pub name: String, pub description: String,
-        #[schemars(with = "Map<String, Value>")] pub source: BenchSource,
-        pub source_name: String, pub classes: Vec<String>, pub images: u64, pub boxes: u64,
-        pub plan: Vec<BenchPlanRow>, pub seed: u64, pub fingerprint: String,
-        pub active: bool, pub leaderboard: Vec<BenchEntryRow>,
+        id: String, name: String, description: String, @map source: BenchSource, source_name: String,
+        classes: Vec<String>, images: u64, boxes: u64, plan: Vec<BenchPlanRow>, seed: u64,
+        fingerprint: String, active: bool, leaderboard: Vec<BenchEntryRow>,
     }
     /// One entry of a leaderboard.
     BenchEntryRow {
-        pub id: String, pub name: String, pub kind: String, pub status: BenchEntryStatus,
+        id: String, name: String, kind: String, status: BenchEntryStatus,
         /// Images assigned to this entry, which may cover only a prefix of the benchmark.
-        pub images: u64,
-        pub score: Option<f32>, pub partial: bool, pub map50_95: Option<f32>,
-        pub ci95: Option<[f32; 2]>, pub stale: bool,
+        images: u64,
+        score: Option<f32>, partial: bool, map50_95: Option<f32>, ci95: Option<[f32; 2]>, stale: bool,
     }
     /// An entry: where it stands and, once done, its score.
     BenchEntryState {
-        pub benchmark_id: String, pub entry_id: String, pub name: String,
-        pub status: BenchEntryStatus, pub done: u64, pub total: u64,
-        #[serde(skip_serializing_if = "Option::is_none")] pub condition: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")] pub severity: Option<u8>,
-        pub images: u64, pub conditions: bool,
-        #[serde(skip_serializing_if = "Vec::is_empty")] pub missing_classes: Vec<String>,
-        #[serde(skip_serializing_if = "Option::is_none")] pub error: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")] pub hint: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        #[schemars(with = "Option<Map<String, Value>>")] pub result: Option<BenchScoreResult>,
-        #[serde(skip)] pub(crate) summary_score: Option<f32>,
+        benchmark_id: String, entry_id: String, name: String, status: BenchEntryStatus, done: u64, total: u64,
+        @opt condition: Option<String>, @opt severity: Option<u8>, images: u64, conditions: bool,
+        @vec missing_classes: Vec<String>, @opt error: Option<String>, @opt hint: Option<String>,
+        @opt_map result: Option<BenchScoreResult>, #[serde(skip)] @crate summary_score: Option<f32>,
     }
     /// A finished entry's score, the numbers behind each axis, and one row per condition.
     BenchScoreResult {
-        pub score: f32, pub partial: bool, pub axes: Vec<BenchAxisValue>,
-        pub accuracy: BenchAccuracySummary, pub conditions: Vec<BenchConditionRow>,
-        pub ece: Option<f32>, pub mean_iou: Option<f32>, pub self_labeling: BenchSelfLabelingSummary,
-        #[serde(skip_serializing_if = "Option::is_none")] pub ms_per_image: Option<f32>,
+        score: f32, partial: bool, axes: Vec<BenchAxisValue>, accuracy: BenchAccuracySummary,
+        conditions: Vec<BenchConditionRow>, ece: Option<f32>, mean_iou: Option<f32>,
+        self_labeling: BenchSelfLabelingSummary, @opt ms_per_image: Option<f32>,
     }
     /// One axis of a score.
-    BenchAxisValue { pub axis: BenchAxis, pub value: Option<f32>, pub weight: f32 }
+    BenchAxisValue { axis: BenchAxis, value: Option<f32>, weight: f32 }
     /// Accuracy on the unchanged images.
-    BenchAccuracySummary {
-        pub map50_95: f32, pub ci95: [f32; 2], pub map50: f32, pub map75: f32,
-        pub precision: f32, pub recall: f32, pub best_conf: f32,
-    }
+    BenchAccuracySummary { map50_95: f32, ci95: [f32; 2], map50: f32, map75: f32, precision: f32, recall: f32, best_conf: f32 }
     /// One condition of a result.
-    BenchConditionRow { pub condition: String, pub weight: f32, pub retention: f32, pub points: Vec<[f32; 3]> }
+    BenchConditionRow { condition: String, weight: f32, retention: f32, points: Vec<[f32; 3]> }
     /// The self-labeling axis's numbers.
-    BenchSelfLabelingSummary {
-        pub threshold: Option<f32>, pub precision: f32, pub recall: f32, pub readiness: BenchReadiness,
-    }
+    BenchSelfLabelingSummary { threshold: Option<f32>, precision: f32, recall: f32, readiness: BenchReadiness }
     /// `start_bench_entry` and `stop_bench_entry` result: where the entry stands (`bench_entry` has the rest).
     BenchEntryBrief {
-        pub benchmark_id: String, pub entry_id: String, pub name: String,
-        pub status: BenchEntryStatus, pub done: u64, pub total: u64,
-        #[serde(skip_serializing_if = "Option::is_none")] pub score: Option<f32>,
+        benchmark_id: String, entry_id: String, name: String, status: BenchEntryStatus,
+        done: u64, total: u64, @opt score: Option<f32>,
     }
     /// `delete_benchmark` result.
-    BenchDeleted { pub benchmark_id: String, pub deleted: bool }
+    BenchDeleted { benchmark_id: String, deleted: bool }
     /// One side (baseline or candidate) of a [`BenchCompareResult`].
     BenchCompareSide {
-        pub entry_id: String, pub name: String, pub kind: String, pub score: f32, pub partial: bool,
-        pub images: u64, pub conditions: bool, pub stale: bool, pub map50_95: f32, pub ci95: [f32; 2],
-        #[serde(skip_serializing_if = "Option::is_none")] pub ms_per_image: Option<f32>,
+        entry_id: String, name: String, kind: String, score: f32, partial: bool, images: u64,
+        conditions: bool, stale: bool, map50_95: f32, ci95: [f32; 2], @opt ms_per_image: Option<f32>,
     }
     /// Accuracy deltas on the unchanged images (`candidate - baseline`).
     BenchAccuracyDelta {
-        pub baseline_map50_95: f32, pub candidate_map50_95: f32, pub map50_95_delta: f32,
-        pub ci_overlap: bool, pub map50_delta: f32, pub map75_delta: f32,
-        pub precision_delta: f32, pub recall_delta: f32,
+        baseline_map50_95: f32, candidate_map50_95: f32, map50_95_delta: f32, ci_overlap: bool,
+        map50_delta: f32, map75_delta: f32, precision_delta: f32, recall_delta: f32,
     }
     /// One axis of a head-to-head comparison (`candidate - baseline`).
-    BenchAxisDelta {
-        pub axis: BenchAxis, pub weight: f32,
-        pub baseline: Option<f32>, pub candidate: Option<f32>, pub delta: Option<f32>,
-    }
+    BenchAxisDelta { axis: BenchAxis, weight: f32, baseline: Option<f32>, candidate: Option<f32>, delta: Option<f32> }
     /// Speed comparison for entries that measured wall time per image.
     BenchSpeedDelta {
-        pub baseline_ms_per_image: Option<f32>, pub candidate_ms_per_image: Option<f32>,
-        pub delta_ms_per_image: Option<f32>, pub speedup: Option<f32>,
-        #[serde(skip_serializing_if = "Option::is_none")] pub baseline_device: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")] pub candidate_device: Option<String>,
+        baseline_ms_per_image: Option<f32>, candidate_ms_per_image: Option<f32>,
+        delta_ms_per_image: Option<f32>, speedup: Option<f32>,
+        @opt baseline_device: Option<String>, @opt candidate_device: Option<String>,
     }
     /// One severity level of a condition comparison (`candidate - baseline`).
     BenchSeverityDelta {
-        pub severity: u8,
-        pub baseline_map50_95: Option<f32>, pub candidate_map50_95: Option<f32>, pub map50_95_delta: Option<f32>,
-        pub baseline_retention: Option<f32>, pub candidate_retention: Option<f32>, pub retention_delta: Option<f32>,
+        severity: u8, baseline_map50_95: Option<f32>, candidate_map50_95: Option<f32>, map50_95_delta: Option<f32>,
+        baseline_retention: Option<f32>, candidate_retention: Option<f32>, retention_delta: Option<f32>,
     }
     /// One stress condition in a head-to-head comparison.
     BenchConditionDelta {
-        pub condition: String, pub weight: f32, pub match_kind: BenchConditionMatch,
-        pub baseline_retention: Option<f32>, pub candidate_retention: Option<f32>,
-        pub retention_delta: Option<f32>, pub severities: Vec<BenchSeverityDelta>,
+        condition: String, weight: f32, match_kind: BenchConditionMatch, baseline_retention: Option<f32>,
+        candidate_retention: Option<f32>, retention_delta: Option<f32>, severities: Vec<BenchSeverityDelta>,
     }
     /// Head-to-head comparison of two finished benchmark entries (`candidate - baseline`).
     BenchCompareResult {
-        pub benchmark_id: String, pub benchmark_name: String,
-        #[schemars(with = "Map<String, Value>")] pub baseline: BenchCompareSide,
-        #[schemars(with = "Map<String, Value>")] pub candidate: BenchCompareSide,
-        pub score_delta: f32,
-        #[schemars(with = "Map<String, Value>")] pub accuracy: BenchAccuracyDelta,
-        #[schemars(with = "Vec<Map<String, Value>>")] pub axes: Vec<BenchAxisDelta>,
-        pub ece_delta: Option<f32>, pub mean_iou_delta: Option<f32>, pub self_labeling_recall_delta: f32,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        #[schemars(with = "Option<Map<String, Value>>")] pub speed: Option<BenchSpeedDelta>,
-        #[schemars(with = "Vec<Map<String, Value>>")] pub conditions: Vec<BenchConditionDelta>,
-        #[serde(skip_serializing_if = "Vec::is_empty")] pub warnings: Vec<String>,
+        benchmark_id: String, benchmark_name: String, @map baseline: BenchCompareSide, @map candidate: BenchCompareSide,
+        score_delta: f32, @map accuracy: BenchAccuracyDelta, @map_vec axes: Vec<BenchAxisDelta>,
+        ece_delta: Option<f32>, mean_iou_delta: Option<f32>, self_labeling_recall_delta: f32,
+        @opt_map speed: Option<BenchSpeedDelta>, @map_vec conditions: Vec<BenchConditionDelta>, @vec warnings: Vec<String>,
     }
 }
 
 impl From<BenchEntryState> for BenchEntryBrief {
     fn from(s: BenchEntryState) -> BenchEntryBrief {
         let score = s.result.map(|r| r.score).or(s.summary_score);
-        BenchEntryBrief {
-            benchmark_id: s.benchmark_id,
-            entry_id: s.entry_id,
-            name: s.name,
-            status: s.status,
-            done: s.done,
-            total: s.total,
-            score,
-        }
+        map_fields!(s => BenchEntryBrief { benchmark_id, entry_id, name, status, done, total; score: score })
     }
 }
 

@@ -6,36 +6,24 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use base64::Engine as _;
 use folo_api::{FEATURE_WORLD_MODELS, RegisterWorldDataset, WorldRunMetrics};
 use folo_data::world::{FrameCodec, WorldSynthConfig, write_world_synth};
 use folo_server::Store;
 use folo_server::world::sessions::MAX_FRAME_BASE64_BYTES;
 use folo_test_support::TestDir;
-use rmcp::model::ContentBlock;
 use serde_json::{Value, json};
 
 use crate::proxy::HttpStore;
 use crate::resources::{self, FoloUri};
 use crate::server::{FoloMcp, capped_world_run_resource};
-use crate::test_support::{TestHttp, send_json};
-use crate::tools::find;
-use crate::tools::tests::harness::{
-    CountingListener, LoopbackServer, assert_fields, call_code, call_err, call_ok, call_raw, mock_mcp, opts,
-    proxy_mcp, proxy_mcp_features, read_only_mock, real_mcp, spawn_canned_http, with_mock_store,
+use crate::test_support::{
+    CountingListener, LoopbackServer, TestHttp, api_err, assert_fields, assert_hint, assert_png_blocks,
+    call_code, call_err, call_ok, call_raw, expect_code, expect_codes, json_merge, mock_mcp, opts, proxy_mcp,
+    proxy_mcp_features, read_only_mock, real_mcp, send_json, spawn_canned_http, str_field, with_mock_store,
+    write_file,
 };
+use crate::tools::find;
 use crate::tools::world::{MAX_INLINE_WORLD_IMAGE_BYTES, sum_finite_rewards};
-
-fn assert_png_blocks(links: &[ContentBlock], want: usize) {
-    let imgs: Vec<Value> =
-        links.iter().map(|b| serde_json::to_value(b).unwrap()).filter(|v| v["type"] == "image").collect();
-    assert_eq!(imgs.len(), want);
-    for img in imgs {
-        assert_eq!(img["mimeType"], "image/png");
-        let bytes = base64::engine::general_purpose::STANDARD.decode(img["data"].as_str().unwrap()).unwrap();
-        assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
-    }
-}
 
 fn tiny_store(root: &std::path::Path) -> Arc<folo_server::RealStore> {
     Arc::new(folo_server::RealStore::open(root.to_path_buf()).device("cpu").tiny_world_scale(true))
@@ -43,6 +31,22 @@ fn tiny_store(root: &std::path::Path) -> Arc<folo_server::RealStore> {
 
 fn env_init(env: &str, seed: u64) -> Value {
     json!({ "kind": "env_seed", "env": env, "seed": seed })
+}
+
+async fn train_tiny(s: &FoloMcp, ds_id: &str, name: &str, extra: Value) -> Value {
+    call_ok(
+        s,
+        "world_train",
+        json_merge(
+            json!({
+                "dataset_id": ds_id, "name": name, "epochs": 1, "batch": 4, "imgsz": 32,
+                "context_frames": 2, "rollout_horizon": 2, "denoise_steps": 1, "device": "cpu",
+                "wait": true, "wait_seconds": 50
+            }),
+            extra,
+        ),
+    )
+    .await
 }
 
 async fn check_checkpoint(s: &FoloMcp, run_id: &str, checkpoint: &str, seed: u64, latent: bool) {
@@ -88,7 +92,7 @@ async fn world_mock_journey(s: &FoloMcp, store: &folo_server::MockStore, env: &s
         json!({ "env": env, "name": "s", "episodes": 4, "steps": 6, "resolution": 32 }),
     )
     .await;
-    let synth_id = synth["id"].as_str().unwrap().to_string();
+    let synth_id = str_field(&synth, "id");
     assert_eq!(synth["env"], env);
     let tr = call_ok(s, "world_train", json!({ "dataset_id": synth_id, "epochs": 1, "imgsz": 32, "device": "cpu", "wait": true, "wait_seconds": 15 })).await;
     assert!(tr["run_id"].as_str().unwrap().starts_with("wrun_"));
@@ -106,7 +110,7 @@ async fn world_mock_journey(s: &FoloMcp, store: &folo_server::MockStore, env: &s
     .await
     .unwrap();
     assert_png_blocks(&open.links, 1);
-    let sid = open.value["session_id"].as_str().unwrap().to_string();
+    let sid = str_field(&open.value, "session_id");
     assert!(matches!(
         FoloUri::parse(open.value["frame_uri"].as_str().unwrap()),
         Some(FoloUri::WorldSessionFrame(_, _))
@@ -133,18 +137,15 @@ async fn world_mock_journey(s: &FoloMcp, store: &folo_server::MockStore, env: &s
         0
     );
     assert_eq!(call_ok(s, "world_session_open", json!({ "close_session_id": sid })).await["closed"], true);
-    assert_eq!(
-        call_code(s, "world_step", json!({ "session_id": sid, "action": 0 })).await,
-        "world_session_not_found"
-    );
+    expect_code(s, "world_step", json!({ "session_id": sid, "action": 0 }), "world_session_not_found").await;
 
     // Leaked session closed on disconnect.
     let leak = call_ok(s, "world_session_open", json!({ "model_id": model, "init": env_init(env, 1) })).await;
-    let leaked_id = leak["session_id"].as_str().unwrap();
-    assert!(store.worlds().unwrap().get_session(leaked_id).is_ok());
+    let leaked_id = str_field(&leak, "session_id");
+    assert!(store.worlds().unwrap().get_session(&leaked_id).is_ok());
     s.stop_session_runs().await;
     assert_eq!(
-        store.worlds().unwrap().get_session(leaked_id).unwrap_err().body.code,
+        store.worlds().unwrap().get_session(&leaked_id).unwrap_err().body.code,
         "world_session_not_found"
     );
 }
@@ -176,10 +177,8 @@ async fn mock_and_proxy_world_tools_resources_and_guards() {
     );
 
     let err = call_err(&server, "world_models", json!({ "model_id": "wm_aren" })).await;
-    assert!(
-        err.body.code == "world_model_not_found"
-            && err.body.hint.as_deref().unwrap_or("").contains("did you mean `wm_arena`")
-    );
+    assert_eq!(err.body.code, "world_model_not_found");
+    assert_hint(&err, &["did you mean `wm_arena`"]);
     let bad = call_err(&server, "world_session_open", json!({ "model_id": "wm_arena", "init": { "kind": "dataset_frame", "dataset_id": "wds_arena", "episod": "x" } })).await;
     assert!(bad.body.code == "invalid_arguments" && bad.body.message.contains("episode_id"));
     let uris: Vec<String> = resources::list(&*store, &|_| true).unwrap().into_iter().map(|r| r.uri).collect();
@@ -217,61 +216,44 @@ async fn real_store_tiny_cpu_mpc_knobs_checkpoints_and_latent_vae() {
     let server = real_mcp(&store, home.path(), false);
 
     let ds = call_ok(&server, "world_synth", json!({ "env": "arena", "name": "tiny-arena", "episodes": 3, "steps": 6, "resolution": 32, "val_fraction": 0.34, "seed": 1 })).await;
-    let ds_id = ds["id"].as_str().unwrap().to_string();
+    let ds_id = str_field(&ds, "id");
     assert_eq!(ds["resolution"], 32);
 
     // 1. Pixel-space run with rectangular WxH & training knobs.
-    let tr = call_ok(&server, "world_train", json!({
-        "dataset_id": ds_id, "name": "tiny-world", "epochs": 1, "batch": 4, "imgsz": 32, "width": 40, "height": 24,
-        "context_frames": 2, "rollout_horizon": 2, "denoise_steps": 1, "device": "cpu", "memory_channels": 8,
-        "bptt_steps": 2, "self_forcing_prob": 0.0, "terminal_oversample": 2, "cache_ram": true, "flip_augment": true,
-        "predict_reward": true, "predict_done": true, "wait": true, "wait_seconds": 50
-    })).await;
+    let tr = train_tiny(
+        &server,
+        &ds_id,
+        "tiny-world",
+        json!({
+            "width": 40, "height": 24, "memory_channels": 8, "bptt_steps": 2, "self_forcing_prob": 0.0,
+            "terminal_oversample": 2, "cache_ram": true, "flip_augment": true, "predict_reward": true, "predict_done": true
+        }),
+    )
+    .await;
     assert_eq!(tr["status"], "completed", "{tr}");
-    let (run_id, model_id) =
-        (tr["run_id"].as_str().unwrap().to_string(), tr["model_id"].as_str().unwrap().to_string());
+    let (run_id, model_id) = (str_field(&tr, "run_id"), str_field(&tr, "model_id"));
     let cfg = &call_ok(&server, "world_runs", json!({ "run_id": run_id })).await["run"]["config"];
     assert_fields(
         cfg,
         json!({
-            "width": 40,
-            "height": 24,
-            "memory_channels": 8,
-            "bptt_steps": 2,
-            "self_forcing_prob": 0.0,
-            "terminal_oversample": 2,
-            "cache_ram": true,
-            "flip_augment": true
+            "width": 40, "height": 24, "memory_channels": 8, "bptt_steps": 2,
+            "self_forcing_prob": 0.0, "terminal_oversample": 2, "cache_ram": true, "flip_augment": true
         }),
     );
 
-    for (tool, args, want) in [
-        ("world_train", json!({ "stop_run_id": run_id, "flip_augment": true }), "invalid_arguments"),
-        ("world_train", json!({ "stop_run_id": run_id, "vae_id": "wm_1" }), "invalid_arguments"),
-        (
-            "world_train",
-            json!({ "dataset_id": ds_id, "device": "cpu", "compute": { "connection_id": "cc_1", "offer_id": "gpu" } }),
-            "invalid_config",
-        ),
-        ("world_train", json!({ "dataset_id": ds_id, "vae_id": "wm_missing" }), "world_model_not_found"),
-        (
-            "world_session_open",
-            json!({ "model_id": "wm_x", "run_id": run_id, "init": { "kind": "env_seed", "env": "arena" } }),
-            "invalid_arguments",
-        ),
-        (
-            "world_session_open",
-            json!({ "model_id": "wm_x", "checkpoint": "best", "init": { "kind": "env_seed", "env": "arena" } }),
-            "invalid_arguments",
-        ),
-        (
-            "world_session_open",
-            json!({ "run_id": run_id, "checkpoint": "epoch1", "init": { "kind": "env_seed", "env": "arena" } }),
-            "invalid_arguments",
-        ),
-    ] {
-        assert_eq!(call_code(&server, tool, args).await, want, "{tool}");
-    }
+    expect_codes(
+        &server,
+        &[
+            ("world_train", json!({ "stop_run_id": run_id, "flip_augment": true }), "invalid_arguments"),
+            ("world_train", json!({ "stop_run_id": run_id, "vae_id": "wm_1" }), "invalid_arguments"),
+            ("world_train", json!({ "dataset_id": ds_id, "device": "cpu", "compute": { "connection_id": "cc_1", "offer_id": "gpu" } }), "invalid_config"),
+            ("world_train", json!({ "dataset_id": ds_id, "vae_id": "wm_missing" }), "world_model_not_found"),
+            ("world_session_open", json!({ "model_id": "wm_x", "run_id": run_id, "init": env_init("arena", 0) }), "invalid_arguments"),
+            ("world_session_open", json!({ "model_id": "wm_x", "checkpoint": "best", "init": env_init("arena", 0) }), "invalid_arguments"),
+            ("world_session_open", json!({ "run_id": run_id, "checkpoint": "epoch1", "init": env_init("arena", 0) }), "invalid_arguments"),
+        ],
+    )
+    .await;
 
     // 2. Models, eval, MPC rollout, step, cached PNG resource, and checkpoint opens.
     assert!(
@@ -353,11 +335,8 @@ async fn real_store_tiny_cpu_mpc_knobs_checkpoints_and_latent_vae() {
             .summary
             .contains("world-vae (spatial codec)")
     );
-    let ltr = call_ok(&server, "world_train", json!({
-        "dataset_id": ds_id, "name": "mcp-latent-run", "epochs": 1, "batch": 4, "imgsz": 32,
-        "context_frames": 2, "rollout_horizon": 2, "denoise_steps": 1, "device": "cpu", "vae_id": vae_model.id, "wait": true, "wait_seconds": 50
-    })).await;
-    let lrun = ltr["run_id"].as_str().unwrap().to_string();
+    let ltr = train_tiny(&server, &ds_id, "mcp-latent-run", json!({ "vae_id": vae_model.id })).await;
+    let lrun = str_field(&ltr, "run_id");
     assert_eq!(
         (
             &ltr["status"],
@@ -464,11 +443,10 @@ async fn confine_embedded_and_local_proxy_enforce_world_boundaries() {
     let (outside_ds, inside_ds) =
         (reg("outside-arena", &outside_ds_dir), reg("inside-arena", &inside_ds_dir));
     let unconfined = real_mcp(&store, &server_dir, false);
-    let tr = call_ok(&unconfined, "world_train", json!({
-        "dataset_id": outside_ds.id, "name": "outside-trained", "epochs": 1, "batch": 2, "imgsz": 32,
-        "context_frames": 2, "rollout_horizon": 2, "denoise_steps": 2, "device": "cpu", "wait": true, "wait_seconds": 50
-    })).await;
-    let trained_id = tr["model_id"].as_str().unwrap().to_string();
+    let tr =
+        train_tiny(&unconfined, &outside_ds.id, "outside-trained", json!({ "batch": 2, "denoise_steps": 2 }))
+            .await;
+    let trained_id = str_field(&tr, "model_id");
     let weights_src = store.worlds().unwrap().get_model(&trained_id).unwrap().path.unwrap();
     std::fs::create_dir_all(server_dir.join("world/models")).unwrap();
     std::fs::copy(weights_src, server_dir.join("world/models/standalone-arena.folo")).unwrap();
@@ -486,8 +464,7 @@ async fn confine_embedded_and_local_proxy_enforce_world_boundaries() {
          action_space:\n  kind: discrete\n  names: [stay, up, down, left, right]\n\
          splits:\n  train: [../../outside/shards/train-0000.fep]\n";
     for sneaky in [server_dir.join("sneaky-world"), other_dir.join("sneaky-proxy")] {
-        std::fs::create_dir_all(&sneaky).unwrap();
-        std::fs::write(sneaky.join("world.yaml"), escaping_yaml).unwrap();
+        write_file(&sneaky.join("world.yaml"), escaping_yaml.as_bytes());
     }
 
     async fn check_blocked(
@@ -593,15 +570,13 @@ async fn shutdown_resilience_stall_bound_and_byte_budgets() {
     let home = TestDir::new("mcp-world-resilience");
     let server = mock_mcp(home.path(), false);
     server.stop_session_runs().await;
-    assert_eq!(
-        call_code(
-            &server,
-            "world_session_open",
-            json!({ "model_id": "wm_arena", "init": env_init("arena", 1) })
-        )
-        .await,
-        "shutting_down"
-    );
+    expect_code(
+        &server,
+        "world_session_open",
+        json!({ "model_id": "wm_arena", "init": env_init("arena", 1) }),
+        "shutting_down",
+    )
+    .await;
     assert!(server.inner.world_sessions.lock().unwrap().sessions.is_empty());
 
     let sess_json = |id: &str, res: u32| {
@@ -620,9 +595,9 @@ async fn shutdown_resilience_stall_bound_and_byte_budgets() {
 
     let srv = spawn_canned_http(vec![
         ("200 OK", sess_json("ws_canned", 32)),
-        ("500 Internal Server Error", r#"{"error":{"code":"internal","message":"miss","hint":null}}"#.into()),
+        api_err("500 Internal Server Error", "internal", "miss"),
         ("200 OK", step_json),
-        ("404 Not Found", r#"{"error":{"code":"image_not_found","message":"gone","hint":null}}"#.into()),
+        api_err("404 Not Found", "image_not_found", "gone"),
         ("200 OK", sess_json("ws_big", 512)),
         ("200 OK", "x".repeat(MAX_INLINE_WORLD_IMAGE_BYTES + 1024)),
     ]);
@@ -655,15 +630,13 @@ async fn shutdown_resilience_stall_bound_and_byte_budgets() {
     let listener = CountingListener::start().await;
     let p_count = proxy_mcp_features(&listener.url, home.path(), false, &[FEATURE_WORLD_MODELS]);
     let over_b64 = "A".repeat((MAX_FRAME_BASE64_BYTES.div_ceil(3) * 4) + 8);
-    assert_eq!(
-        call_code(
-            &p_count,
-            "world_session_open",
-            json!({ "model_id": "wm_arena", "init": { "kind": "frame_base64", "png_base64": over_b64 } })
-        )
-        .await,
-        "payload_too_large"
-    );
+    expect_code(
+        &p_count,
+        "world_session_open",
+        json!({ "model_id": "wm_arena", "init": { "kind": "frame_base64", "png_base64": over_b64 } }),
+        "payload_too_large",
+    )
+    .await;
     assert_eq!(listener.hits(), 0);
     listener.stop().await;
 

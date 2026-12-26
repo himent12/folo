@@ -22,7 +22,7 @@ pub use compact::{VIEW_BOXES, frame, from_view, to_view, view_text};
 pub use ops::{BoxEdit, CreateFailed, MAX_REVIEW, boxes_changed};
 
 use crate::errors::Error;
-use crate::proxy::{HttpStore, store_error};
+use crate::proxy::{HttpStore, push_opt, seg, seg2, store_error};
 
 /// Where labeling calls go. Cheap to clone.
 #[derive(Clone)]
@@ -108,12 +108,12 @@ impl Labels {
                     return filter_here(h, id, q);
                 }
                 let mut path = images_path(id, q.status, q.offset, q.limit)?;
-                if let Some(r) = q.reviewed { path.push_str(&format!("&reviewed={r}")); }
+                push_opt(&mut path, "reviewed", q.reviewed);
                 if let Some(ids) = &q.ids {
                     let encoded: Vec<String> = ids.iter().map(|i| encode(i)).collect();
-                    path.push_str(&format!("&ids={}", encoded.join(",")));
+                    push_opt(&mut path, "ids", Some(encoded.join(",")));
                 }
-                if let Some(p) = &q.path { path.push_str(&format!("&path={}", encode(&wire_path(p)))); }
+                push_opt(&mut path, "path", q.path.as_deref().map(|p| encode(&wire_path(p))));
                 h.get(&path)
             }
         }
@@ -191,10 +191,8 @@ pub fn looks_absolute(p: &str) -> bool {
 }
 
 fn images_path(id: &str, status: Option<LabelImageStatus>, offset: u64, limit: u64) -> Result<String, Error> {
-    let mut path = format!("{}?offset={offset}&limit={limit}", job_path(id, "/images")?);
-    if let Some(s) = status {
-        path.push_str(&format!("&status={}", s.as_str()));
-    }
+    let mut path = job_path(id, &format!("/images?offset={offset}&limit={limit}"))?;
+    push_opt(&mut path, "status", status.map(LabelImageStatus::as_str));
     Ok(path)
 }
 
@@ -228,14 +226,11 @@ fn filter_here(h: &HttpStore, id: &str, q: &LabelImageQuery) -> Result<LabelImag
 }
 
 fn job_path(id: &str, rest: &str) -> Result<String, Error> {
-    crate::proxy::check_segment("label_job", id)?;
-    Ok(format!("/label/jobs/{}{rest}", encode(id)))
+    seg("label_job", "/label/jobs", id, rest)
 }
 
 fn image_path(id: &str, image_id: &str) -> Result<String, Error> {
-    let base = job_path(id, "")?;
-    crate::proxy::check_segment("image", image_id)?;
-    Ok(format!("{base}/images/{}", encode(image_id)))
+    seg2("label_job", "/label/jobs", id, "/images", "image", image_id, "")
 }
 
 #[cfg(test)]

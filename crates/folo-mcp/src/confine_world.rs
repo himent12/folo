@@ -115,15 +115,14 @@ fn check_world_dir_confined(
     policy.check_existing_inside(&loc.manifest)?;
     let manifest = WorldManifest::read_from(&loc.manifest)
         .map_err(|e| map_world_open_err(e, &loc.manifest, preserve_format_err))?;
+    let bad_entry = |msg: String| {
+        if preserve_format_err { folo_server::world::err_invalid_dataset(msg) } else { forbidden(msg) }
+    };
     let mut visited = HashSet::new();
     for raw in manifest.splits.train.iter().chain(&manifest.splits.val).chain(&manifest.splits.test) {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
-            return Err(if preserve_format_err {
-                folo_server::world::err_invalid_dataset("world.yaml split entry must not be empty")
-            } else {
-                forbidden("world.yaml split entry must not be empty")
-            });
+            return Err(bad_entry("world.yaml split entry must not be empty".into()));
         }
         // Check both the exact entry passed to `open_world` (`raw`) and the trimmed form so
         // whitespace-padded split paths can never bypass confinement on Unix or Windows.
@@ -137,15 +136,9 @@ fn check_world_dir_confined(
             }
         }
         if raw != trimmed {
-            return Err(if preserve_format_err {
-                folo_server::world::err_invalid_dataset(format!(
-                    "world.yaml split entry `{raw}` must not have leading or trailing whitespace"
-                ))
-            } else {
-                forbidden(format!(
-                    "world.yaml split entry `{raw}` must not have leading or trailing whitespace"
-                ))
-            });
+            return Err(bad_entry(format!(
+                "world.yaml split entry `{raw}` must not have leading or trailing whitespace"
+            )));
         }
     }
     for split_name in ["train", "val", "test"] {

@@ -17,7 +17,7 @@ use serde_json::Value;
 
 use super::Benchmarks;
 use super::hints::ENTRY_COMMANDS;
-use crate::errors::Error;
+use crate::errors::{Error, io_error, path_not_found_shown};
 use crate::types::bench::*;
 
 fn invalid_arguments(message: impl Into<String>) -> Error {
@@ -398,23 +398,13 @@ fn with_hint(e: Error, what: String) -> Error {
 
 fn state_with_result(e: BenchEntry, result: Option<BenchScoreResult>) -> BenchEntryState {
     let summary_score = e.score.as_ref().map(|s| s.total);
-    BenchEntryState {
-        benchmark_id: e.bench_id,
-        entry_id: e.id,
-        name: e.name,
-        status: e.status,
-        done: e.progress.done,
-        total: e.progress.total,
-        condition: e.progress.condition,
-        severity: e.progress.severity,
-        images: e.images,
-        conditions: e.conditions,
-        missing_classes: e.missing_classes,
-        error: e.error,
-        hint: e.hint,
-        result,
-        summary_score,
-    }
+    map_fields!(e => BenchEntryState {
+        name, status, images, conditions, missing_classes, error, hint;
+        benchmark_id: e.bench_id, entry_id: e.id,
+        done: e.progress.done, total: e.progress.total,
+        condition: e.progress.condition, severity: e.progress.severity,
+        result, summary_score,
+    })
 }
 
 fn named(e: &BenchEntry) -> String {
@@ -432,15 +422,20 @@ fn check_interrupt(stop: &AtomicBool) -> Result<(), Error> {
     ))
 }
 
-fn left(who: &str, e: &BenchEntry) -> String {
-    let state = match e.status {
-        BenchEntryStatus::Running => "open or being scored",
+pub(super) fn status_word(status: BenchEntryStatus) -> &'static str {
+    match status {
         BenchEntryStatus::Queued => "queued",
+        BenchEntryStatus::Running => "running",
         BenchEntryStatus::Stopping => "stopping",
         BenchEntryStatus::Done => "done",
         BenchEntryStatus::Failed => "failed",
         BenchEntryStatus::Stopped => "stopped",
-    };
+    }
+}
+
+fn left(who: &str, e: &BenchEntry) -> String {
+    let state =
+        if e.status == BenchEntryStatus::Running { "open or being scored" } else { status_word(e.status) };
     format!("{who} was left: it is {state}; {ENTRY_COMMANDS}")
 }
 
@@ -476,10 +471,8 @@ pub fn read_predictions(
 fn open_predictions_file(path: &Path) -> Result<(std::fs::File, String), Error> {
     let shown = folo_api::json::path(path);
     let file = std::fs::File::open(path).map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => {
-            Error::new(StatusCode::NOT_FOUND, "path_not_found", format!("{shown} does not exist"))
-        }
-        _ => Error::new(StatusCode::INTERNAL_SERVER_ERROR, "io_error", format!("reading {shown}: {e}")),
+        std::io::ErrorKind::NotFound => path_not_found_shown(&shown),
+        _ => io_error(format!("reading {shown}: {e}")),
     })?;
     Ok((file, shown))
 }
@@ -629,14 +622,7 @@ fn parse_record(
         boxes: raw
             .boxes
             .into_iter()
-            .map(|b| folo_api::BenchDetection {
-                class: b.class,
-                score: if scored { b.score } else { 1.0 },
-                x1: b.x1,
-                y1: b.y1,
-                x2: b.x2,
-                y2: b.y2,
-            })
+            .map(|b| map_fields!(b => folo_api::BenchDetection { class, x1, y1, x2, y2; score: if scored { b.score } else { 1.0 } }))
             .collect(),
     })
 }
@@ -702,17 +688,8 @@ fn plan_rows(plan: &BenchPlan) -> Vec<BenchPlanRow> {
 }
 
 pub(crate) fn summary(b: Bench) -> BenchSummary {
-    BenchSummary {
-        id: b.id,
-        name: b.name,
-        source_name: b.source_name,
-        images: b.images,
-        num_classes: b.classes.len(),
-        conditions: b.plan.conditions.len(),
-        entries: b.entries,
-        best: b.best,
-        active: b.active,
-    }
+    let (num_classes, conditions) = (b.classes.len(), b.plan.conditions.len());
+    map_fields!(b => BenchSummary { id, name, source_name, images, entries, best, active; num_classes, conditions })
 }
 
 pub(super) fn detail(b: Bench, entries: &[BenchEntry]) -> BenchDetail {
@@ -731,26 +708,15 @@ pub(super) fn detail(b: Bench, entries: &[BenchEntry]) -> BenchDetail {
             stale: e.fingerprint != b.fingerprint,
         })
         .collect();
-    BenchDetail {
-        plan: plan_rows(&b.plan),
-        classes: b.classes.iter().take(DETAIL_CLASSES).cloned().collect(),
-        id: b.id,
-        name: b.name,
-        description: b.description,
-        source: b.source,
-        source_name: b.source_name,
-        images: b.images,
-        boxes: b.boxes,
-        seed: b.seed,
-        fingerprint: b.fingerprint,
-        active: b.active,
-        leaderboard,
-    }
+    let (plan, classes) = (plan_rows(&b.plan), b.classes.iter().take(DETAIL_CLASSES).cloned().collect());
+    map_fields!(b => BenchDetail {
+        id, name, description, source, source_name, images, boxes, seed, fingerprint, active;
+        plan, classes, leaderboard,
+    })
 }
 
 fn score(e: &BenchEntry, r: BenchResult) -> BenchScoreResult {
     let s = e.score.clone().or(r.entry.score.clone());
-    let a = r.accuracy;
     BenchScoreResult {
         score: s.as_ref().map_or(0.0, |s| s.total),
         partial: s.as_ref().is_some_and(|s| s.partial),
@@ -758,43 +724,29 @@ fn score(e: &BenchEntry, r: BenchResult) -> BenchScoreResult {
             .map(|s| s.axes)
             .unwrap_or_default()
             .into_iter()
-            .map(|x| BenchAxisValue { axis: x.axis, value: x.value, weight: x.weight })
+            .map(|x| map_fields!(x => BenchAxisValue { axis, value, weight }))
             .collect(),
-        accuracy: BenchAccuracySummary {
-            map50_95: a.map50_95,
-            ci95: a.ci95,
-            map50: a.map50,
-            map75: a.map75,
-            precision: a.precision,
-            recall: a.recall,
-            best_conf: a.best_conf,
-        },
+        accuracy: map_fields!(r.accuracy => BenchAccuracySummary {
+            map50_95, ci95, map50, map75, precision, recall, best_conf,
+        }),
         conditions: r
             .robustness
             .map(|rb| {
                 rb.conditions
                     .into_iter()
-                    .map(|c| BenchConditionRow {
-                        condition: c.condition,
-                        weight: c.weight,
-                        retention: c.retention,
-                        points: c
-                            .points
-                            .iter()
-                            .map(|p| [p.severity as f32, p.map50_95, p.retention])
-                            .collect(),
+                    .map(|c| {
+                        let points =
+                            c.points.iter().map(|p| [p.severity as f32, p.map50_95, p.retention]).collect();
+                        map_fields!(c => BenchConditionRow { condition, weight, retention; points: points })
                     })
                     .collect()
             })
             .unwrap_or_default(),
         ece: r.calibration.map(|c| c.ece),
         mean_iou: r.localization.mean_iou,
-        self_labeling: BenchSelfLabelingSummary {
-            threshold: r.self_labeling.threshold,
-            precision: r.self_labeling.precision,
-            recall: r.self_labeling.recall,
-            readiness: r.self_labeling.readiness,
-        },
+        self_labeling: map_fields!(r.self_labeling => BenchSelfLabelingSummary {
+            threshold, precision, recall, readiness,
+        }),
         ms_per_image: e.speed.as_ref().map(|s| s.ms_per_image),
     }
 }

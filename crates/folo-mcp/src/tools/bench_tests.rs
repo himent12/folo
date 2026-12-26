@@ -9,15 +9,15 @@ use folo_test_support::TestDir;
 use serde_json::{Value, json};
 
 use super::find;
-use super::tests::harness::{
-    LoopbackServer, assert_fields, call_code as code, call_err as err, call_ok as ok, json_merge, mock_mcp,
-    opts, proxy_mcp, proxy_mcp_features, read_only_mock, real_mcp, spawn_canned_http,
-};
 use crate::errors::Error;
 use crate::proxy::HttpStore;
 use crate::server::FoloMcp;
-
-use crate::test_support::{Defer, TestHttp, open_entry, send_json, shapes_store};
+use crate::test_support::{
+    Defer, LoopbackServer, TestHttp, api_err, assert_fields, assert_hint, bounded, call_code as code,
+    call_err as err, call_ok as ok, expect_code, expect_tool_code, json_merge, mock_mcp, open_entry, opts,
+    proxy_mcp, proxy_mcp_features, read_only_mock, real_mcp, send_json, shapes_store, spawn_canned_http,
+    str_field, write_file,
+};
 
 fn truth_line(im: &folo_api::BenchImage, score: f64, haze: bool) -> String {
     let boxes: Vec<_> = im
@@ -44,26 +44,32 @@ async fn journey(s: &FoloMcp, store: &RealStore, dataset: &str, home: &Path) {
     assert_eq!(ok(s, "list_benchmarks", json!({})).await["total"], 0);
 
     let plan = json!({ "conditions": [{ "condition": "haze", "severities": [2] }] });
-    for bad in [
-        json!({ "name": "x", "dataset_id": dataset, "label_job_id": "lb_1" }),
-        json!({ "name": "x", "dataset_id": dataset, "plan": { "conditions": [{ "condition": "glare", "severities": [1] }] } }),
-        json!({ "name": "x", "dataset_id": dataset, "plan": { "conditions": [], "rationale": "r" } }),
-    ] {
-        assert_eq!(code(s, "create_benchmark", bad).await, "invalid_arguments");
-    }
+    expect_tool_code(
+        s,
+        "create_benchmark",
+        &[
+            json!({ "name": "x", "dataset_id": dataset, "label_job_id": "lb_1" }),
+            json!({ "name": "x", "dataset_id": dataset, "plan": { "conditions": [{ "condition": "glare", "severities": [1] }] } }),
+            json!({ "name": "x", "dataset_id": dataset, "plan": { "conditions": [], "rationale": "r" } }),
+        ],
+        "invalid_arguments",
+    )
+    .await;
     let made =
         ok(s, "create_benchmark", json!({ "name": "shapes", "dataset_id": dataset, "plan": plan })).await;
-    let b = made["id"].as_str().unwrap().to_string();
+    let b = str_field(&made, "id");
     assert_fields(&made, json!({ "images": 4, "conditions": 1 }));
 
     std::fs::write(home.join("truth.jsonl"), truth_lines(store, &b, 0.9).1.join("\n")).unwrap();
     let pred =
         |more: Value| json_merge(json!({ "benchmark_id": b, "predictions_file": "truth.jsonl" }), more);
-    assert_eq!(code(s, "start_bench_entry", pred(json!({}))).await, "invalid_arguments");
-    assert_eq!(
-        code(s, "start_bench_entry", pred(json!({ "name": "t", "model_id": "m_1" }))).await,
-        "invalid_arguments"
-    );
+    expect_tool_code(
+        s,
+        "start_bench_entry",
+        &[pred(json!({})), pred(json!({ "name": "t", "model_id": "m_1" }))],
+        "invalid_arguments",
+    )
+    .await;
     let started = ok(s, "start_bench_entry", pred(json!({ "name": "truth" }))).await;
     assert_fields(&started, json!({ "status": "done", "done": 4 }));
     let ids = json!({ "benchmark_id": b, "entry_id": started["entry_id"].as_str().unwrap() });
@@ -77,28 +83,25 @@ async fn journey(s: &FoloMcp, store: &RealStore, dataset: &str, home: &Path) {
         ),
         (&json!(1.0), &started["score"], &json!(true), &Value::Null)
     );
-    assert_eq!(
-        code(s, "bench_entry", json_merge(ids.clone(), json!({ "wait": 51 }))).await,
-        "invalid_arguments"
-    );
+    expect_code(s, "bench_entry", json_merge(ids.clone(), json!({ "wait": 51 })), "invalid_arguments").await;
     let e = err(s, "stop_bench_entry", ids).await;
-    assert!(
-        e.body.code == "bench_entry_not_active"
-            && e.body.hint.as_deref().unwrap_or("").contains("bench_entry")
-    );
+    assert_eq!(e.body.code, "bench_entry_not_active");
+    assert_hint(&e, &["bench_entry"]);
     let e = err(s, "start_bench_entry", json!({ "benchmark_id": b, "model_id": "m_nope" })).await;
-    assert!(e.body.code == "model_not_found" && e.body.hint.as_deref().unwrap_or("").contains("list_models"));
+    assert_eq!(e.body.code, "model_not_found");
+    assert_hint(&e, &["list_models"]);
 
     let shown = ok(s, "get_benchmark", json!({ "benchmark_id": b })).await;
-    assert_eq!(shown["leaderboard"][0]["images"], entry["images"]);
-    assert_eq!(shown["leaderboard"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        (&shown["leaderboard"][0]["images"], shown["leaderboard"].as_array().unwrap().len()),
+        (&entry["images"], 1)
+    );
     assert_fields(&shown["leaderboard"][0], json!({ "name": "truth", "stale": false }));
     assert_eq!(ok(s, "list_benchmarks", json!({})).await["items"][0]["entries"], 1);
     assert_eq!(ok(s, "delete_benchmark", json!({ "benchmark_id": b })).await["deleted"], true);
     let e = err(s, "get_benchmark", json!({ "benchmark_id": b })).await;
-    assert!(
-        e.body.code == "bench_not_found" && e.body.hint.as_deref().unwrap_or("").contains("list_benchmarks")
-    );
+    assert_eq!(e.body.code, "bench_not_found");
+    assert_hint(&e, &["list_benchmarks"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -261,33 +264,8 @@ async fn a_confined_session_refuses_the_benchmark_tools() {
     assert!(canary.is_dir());
     built.shutdown_store().await;
     let (_, both) = read_only_mock(home.path(), true);
-    assert_eq!(
-        code(&both, "create_benchmark", json!({ "name": "x", "dataset_id": "ds_1" })).await,
-        "read_only"
-    );
-    assert_eq!(code(&both, "get_benchmark", bench).await, "not_supported");
-}
-
-fn bounded<T: Send>(call: impl FnOnce() -> T + Send, release: impl FnOnce()) -> T {
-    std::thread::scope(|scope| {
-        let mut rel = Defer(Some(release));
-        let (tx, rx) = std::sync::mpsc::channel();
-        scope.spawn(move || {
-            let _ = tx.send(call());
-        });
-        match rx.recv_timeout(std::time::Duration::from_secs(60)) {
-            Ok(r) => {
-                rel.0.take();
-                r
-            }
-            Err(e) => {
-                if let Some(f) = rel.0.take() {
-                    f();
-                }
-                panic!("bounded call failed: {e:?}");
-            }
-        }
-    })
+    expect_code(&both, "create_benchmark", json!({ "name": "x", "dataset_id": "ds_1" }), "read_only").await;
+    expect_code(&both, "get_benchmark", bench, "not_supported").await;
 }
 
 #[test]
@@ -452,10 +430,7 @@ async fn proxy_edge_cases_num_classes_and_score_fallback() {
                 json!([0.7, 0.85]),
             ),
         ),
-        (
-            "503 Service Unavailable",
-            r#"{"error":{"code":"internal","message":"unavailable","hint":null}}"#.into(),
-        ),
+        api_err("503 Service Unavailable", "internal", "unavailable"),
     ]);
     let s = proxy_mcp_features(&srv.url, home.path(), false, &[folo_api::FEATURE_VISION_BENCH]);
     assert_eq!(
@@ -485,12 +460,16 @@ async fn generated_benchmarks_compare_entries_simd_parity_and_spot_guard() {
     let embedded = real_mcp(&store, home.path(), false);
     let plan = json!({ "conditions": [{ "condition": "haze", "severities": [2], "weight": 1.0 }] });
 
-    for bad in [
-        json!({ "name": "bad1", "generated": { "images": 4 }, "max_images": 6 }),
-        json!({ "name": "bad2", "generated": { "images": 4 }, "split": "val" }),
-    ] {
-        assert_eq!(code(&embedded, "create_benchmark", bad).await, "invalid_arguments");
-    }
+    expect_tool_code(
+        &embedded,
+        "create_benchmark",
+        &[
+            json!({ "name": "bad1", "generated": { "images": 4 }, "max_images": 6 }),
+            json!({ "name": "bad2", "generated": { "images": 4 }, "split": "val" }),
+        ],
+        "invalid_arguments",
+    )
+    .await;
     let schema = find("create_benchmark").unwrap().input_schema();
     assert_eq!(
         (schema["oneOf"].as_array().unwrap().len(), &schema["dependentRequired"]["split"]),
@@ -517,10 +496,10 @@ async fn generated_benchmarks_compare_entries_simd_parity_and_spot_guard() {
 
     // Compare two external entries (one partial, one with haze condition), self-compare, missing, and stopped.
     let (imgs, base_lines) = truth_lines(&store, &bench_id, 0.9);
-    std::fs::write(home.join("base.jsonl"), base_lines.join("\n") + "\n").unwrap();
+    write_file(&home.join("base.jsonl"), (base_lines.join("\n") + "\n").as_bytes());
     let mut cand_lines = base_lines;
     cand_lines.extend(imgs.iter().map(|im| truth_line(im, 0.95, true)));
-    std::fs::write(home.join("cand.jsonl"), cand_lines.join("\n") + "\n").unwrap();
+    write_file(&home.join("cand.jsonl"), (cand_lines.join("\n") + "\n").as_bytes());
     let submit = async |file: &str, name: &str| {
         let args = json!({ "benchmark_id": bench_id, "predictions_file": file, "name": name });
         ok(&embedded, "start_bench_entry", args).await["entry_id"].as_str().unwrap().to_owned()

@@ -15,8 +15,8 @@ use folo_data::world::{
 use http::StatusCode;
 use serde::Deserialize;
 
-use super::missing_file_err;
-use crate::errors::Error;
+use crate::confine::resolve_under;
+use crate::errors::{Error, forbidden_outside, invalid_dataset, io_error, path_not_found};
 use crate::paths::{ConfinedFile, PathPolicy};
 
 const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
@@ -50,27 +50,29 @@ pub(super) struct InspectedWorld {
 }
 
 fn invalid_dataset_err(path: &Path, msg: impl std::fmt::Display) -> Error {
-    Error::new(
-        StatusCode::BAD_REQUEST,
-        "invalid_dataset",
-        format!("invalid world dataset {}: {msg}", folo_api::json::path(path)),
-    )
-    .hint("verify `world.yaml`, shard files, and episode folders")
+    invalid_dataset(format!("invalid world dataset {}: {msg}", folo_api::json::path(path)))
+        .hint("verify `world.yaml`, shard files, and episode folders")
+}
+
+fn open_regular(
+    policy: &PathPolicy,
+    path: &Path,
+    not_reg_msg: impl std::fmt::Display,
+) -> Result<std::fs::File, Error> {
+    match policy.open_confined_file(path, None)? {
+        ConfinedFile::File(f, _) => Ok(f),
+        ConfinedFile::NotRegularFile(_) => Err(invalid_dataset_err(path, not_reg_msg)),
+    }
 }
 
 pub(super) fn map_world_data_err(path: &Path, err: DataError) -> Error {
     let shown = folo_api::json::path(path);
     if err.to_string().contains(folo_data::guard::DENIED) {
-        return Error::new(StatusCode::FORBIDDEN, "path_outside_data_dir", err.to_string())
-            .hint(crate::paths::CONFINE_HINT);
+        return forbidden_outside(err.to_string());
     }
     match err {
-        DataError::Io { source, .. } if source.kind() == ErrorKind::NotFound => missing_file_err(path),
-        DataError::Io { source, .. } => Error::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "io_error",
-            format!("cannot read world dataset {shown}: {source}"),
-        ),
+        DataError::Io { source, .. } if source.kind() == ErrorKind::NotFound => path_not_found(path),
+        DataError::Io { source, .. } => io_error(format!("cannot read world dataset {shown}: {source}")),
         DataError::Format(m) if m.starts_with("UNDETECTED:") => {
             Error::new(StatusCode::BAD_REQUEST, "unknown_format", m)
                 .hint("pass a world dataset directory containing `world.yaml` or a `world.yaml` file")
@@ -86,48 +88,48 @@ pub(super) fn map_world_data_err(path: &Path, err: DataError) -> Error {
 }
 
 fn read_bounded_bytes(file: &mut std::fs::File, path: &Path, max_bytes: u64) -> Result<Vec<u8>, Error> {
-    let len = file
-        .metadata()
-        .map_err(|e| {
-            Error::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "io_error",
-                format!("cannot stat {}: {e}", folo_api::json::path(path)),
-            )
-        })?
-        .len();
+    let shown = folo_api::json::path(path);
+    let len = file.metadata().map_err(|e| io_error(format!("cannot stat {shown}: {e}")))?.len();
     if len > max_bytes {
         return Err(invalid_dataset_err(
             path,
-            format!("{} is too large ({len} bytes, limit {max_bytes})", folo_api::json::path(path)),
+            format!("{shown} is too large ({len} bytes, limit {max_bytes})"),
         ));
     }
     let mut buf = Vec::with_capacity(len as usize);
-    file.take(max_bytes + 1).read_to_end(&mut buf).map_err(|e| {
-        Error::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "io_error",
-            format!("cannot read {}: {e}", folo_api::json::path(path)),
-        )
-    })?;
+    file.take(max_bytes + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| io_error(format!("cannot read {shown}: {e}")))?;
     if buf.len() as u64 > max_bytes {
-        return Err(invalid_dataset_err(
-            path,
-            format!("{} exceeds {max_bytes}-byte inspection limit", folo_api::json::path(path)),
-        ));
+        return Err(invalid_dataset_err(path, format!("{shown} exceeds {max_bytes}-byte inspection limit")));
     }
     Ok(buf)
-}
-
-fn resolve_under(base: &Path, entry: &str) -> PathBuf {
-    let p = Path::new(entry);
-    if p.is_absolute() { p.to_path_buf() } else { base.join(p) }
 }
 
 fn is_image_path(path: &Path) -> bool {
     path.extension()
         .and_then(|s| s.to_str())
         .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp"))
+}
+
+fn sorted_dir_paths(dir: &Path, keep: impl Fn(&Path) -> bool) -> Result<Vec<PathBuf>, Error> {
+    let mut out: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map_err(|e| map_world_data_err(dir, DataError::Io { path: dir.to_path_buf(), source: e }))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| keep(p))
+        .collect();
+    out.sort();
+    Ok(out)
+}
+
+fn read_exact_at(
+    file: &mut std::fs::File,
+    off: u64,
+    buf: &mut [u8],
+    io_map: &impl Fn(std::io::Error) -> Error,
+) -> Result<(), Error> {
+    file.seek(SeekFrom::Start(off)).map_err(io_map)?;
+    file.read_exact(buf).map_err(io_map)
 }
 
 fn read_u32_le(buf: &[u8], off: usize) -> Result<u32, DataError> {
@@ -143,43 +145,66 @@ fn align_up(v: usize, align: usize) -> Result<usize, DataError> {
 
 fn validate_shard_header(hdr: &FepHeader, manifest: &WorldManifest, path: &Path) -> Result<(), DataError> {
     let shown = folo_api::json::path(path);
-    if hdr.continuous_actions != manifest.action_space.is_continuous() {
-        return Err(DataError::Format(format!(
-            "shard {shown} action kind disagrees with world.yaml action_space"
-        )));
-    }
-    if hdr.action_dim as usize != manifest.action_space.size() {
-        return Err(DataError::Format(format!(
+    let check = |ok: bool, msg: String| if ok { Ok(()) } else { Err(DataError::Format(msg)) };
+    check(
+        hdr.continuous_actions == manifest.action_space.is_continuous(),
+        format!("shard {shown} action kind disagrees with world.yaml action_space"),
+    )?;
+    check(
+        hdr.action_dim as usize == manifest.action_space.size(),
+        format!(
             "shard {shown} action_dim={} disagrees with world.yaml action_space size {}",
             hdr.action_dim,
             manifest.action_space.size()
-        )));
-    }
-    if hdr.codec != manifest.codec {
-        return Err(DataError::Format(format!(
-            "shard {shown} codec {:?} disagrees with world.yaml codec {:?}",
-            hdr.codec, manifest.codec
-        )));
-    }
-    if [hdr.width, hdr.height] != manifest.resolution {
-        return Err(DataError::Format(format!(
+        ),
+    )?;
+    check(
+        hdr.codec == manifest.codec,
+        format!("shard {shown} codec {:?} disagrees with world.yaml codec {:?}", hdr.codec, manifest.codec),
+    )?;
+    check(
+        [hdr.width, hdr.height] == manifest.resolution,
+        format!(
             "shard {shown} resolution {}x{} disagrees with world.yaml {}x{}",
             hdr.width, hdr.height, manifest.resolution[0], manifest.resolution[1]
-        )));
-    }
-    if hdr.has_rewards != manifest.has_rewards {
-        return Err(DataError::Format(format!(
+        ),
+    )?;
+    check(
+        hdr.has_rewards == manifest.has_rewards,
+        format!(
             "shard {shown} has_rewards={} disagrees with world.yaml has_rewards={}",
             hdr.has_rewards, manifest.has_rewards
-        )));
-    }
-    if hdr.has_dones != manifest.has_dones {
-        return Err(DataError::Format(format!(
+        ),
+    )?;
+    check(
+        hdr.has_dones == manifest.has_dones,
+        format!(
             "shard {shown} has_dones={} disagrees with world.yaml has_dones={}",
             hdr.has_dones, manifest.has_dones
-        )));
+        ),
+    )
+}
+
+fn check_discrete_val(ep_id: &str, step: usize, a: u32, max_a: usize, errors: &mut Vec<String>) {
+    if (a as usize) >= max_a && errors.len() < MAX_REPORTED_ACTION_ERRORS {
+        errors.push(format!("episode `{ep_id}` step {step}: discrete action {a} out of range [0, {max_a})"));
     }
-    Ok(())
+}
+
+fn check_continuous_val(
+    ep_id: &str,
+    step: usize,
+    d: usize,
+    v: f32,
+    lo: f32,
+    hi: f32,
+    errors: &mut Vec<String>,
+) {
+    if (!v.is_finite() || v < lo || v > hi) && errors.len() < MAX_REPORTED_ACTION_ERRORS {
+        errors.push(format!(
+            "episode `{ep_id}` step {step} dim {d}: continuous action {v} outside [{lo}, {hi}]"
+        ));
+    }
 }
 
 fn validate_recorded_actions(
@@ -189,34 +214,18 @@ fn validate_recorded_actions(
     num_transitions: usize,
     action_errors: &mut Vec<String>,
 ) {
+    let u32_at = |off: usize| u32::from_le_bytes(raw_actions[off..off + 4].try_into().expect("4 bytes"));
     match space {
         ActionSpace::Discrete { names } => {
-            let max_a = names.len() as u32;
             for t in 0..num_transitions {
-                let off = t * 4;
-                let a = u32::from_le_bytes(raw_actions[off..off + 4].try_into().expect("4 bytes"));
-                if a >= max_a && action_errors.len() < MAX_REPORTED_ACTION_ERRORS {
-                    action_errors.push(format!(
-                        "episode `{ep_id}` step {t}: discrete action {a} out of range [0, {max_a})"
-                    ));
-                }
+                check_discrete_val(ep_id, t, u32_at(t * 4), names.len(), action_errors);
             }
         }
         ActionSpace::Continuous { dim, low, high, .. } => {
             for t in 0..num_transitions {
                 for d in 0..*dim {
-                    let off = (t * *dim + d) * 4;
-                    let v = f32::from_bits(u32::from_le_bytes(
-                        raw_actions[off..off + 4].try_into().expect("4 bytes"),
-                    ));
-                    if (!v.is_finite() || v < low[d] || v > high[d])
-                        && action_errors.len() < MAX_REPORTED_ACTION_ERRORS
-                    {
-                        action_errors.push(format!(
-                            "episode `{ep_id}` step {t} dim {d}: continuous action {v} outside [{}, {}]",
-                            low[d], high[d]
-                        ));
-                    }
+                    let v = f32::from_bits(u32_at((t * *dim + d) * 4));
+                    check_continuous_val(ep_id, t, d, v, low[d], high[d], action_errors);
                 }
             }
         }
@@ -234,43 +243,37 @@ fn inspect_fep_shard_file(
     let io_map =
         |e: std::io::Error| map_world_data_err(path, DataError::Io { path: path.to_path_buf(), source: e });
     let fmt_map = |e: DataError| map_world_data_err(path, e);
+    let bad = |msg: String| fmt_map(DataError::Format(msg));
+    let ensure_fmt = |ok: bool, msg: &dyn Fn() -> String| if ok { Ok(()) } else { Err(bad(msg())) };
+    let ovf_u64 = |v: Option<u64>, msg: &str| v.ok_or_else(|| bad(msg.into()));
+    let ovf_usize = |v: Option<usize>, msg: &str| v.ok_or_else(|| bad(msg.into()));
 
     let file_len = file.metadata().map_err(io_map)?.len();
-    if file_len < FEP_HEADER_SIZE as u64 {
-        return Err(fmt_map(DataError::Format(format!(
-            "truncated .fep header: {file_len} bytes (need {FEP_HEADER_SIZE})"
-        ))));
-    }
-    file.seek(SeekFrom::Start(0)).map_err(io_map)?;
+    ensure_fmt(file_len >= FEP_HEADER_SIZE as u64, &|| {
+        format!("truncated .fep header: {file_len} bytes (need {FEP_HEADER_SIZE})")
+    })?;
     let mut hdr_buf = [0u8; FEP_HEADER_SIZE];
-    file.read_exact(&mut hdr_buf).map_err(io_map)?;
+    read_exact_at(file, 0, &mut hdr_buf, &io_map)?;
     let hdr = FepHeader::from_bytes(&hdr_buf).map_err(fmt_map)?;
     validate_shard_header(&hdr, manifest, path).map_err(fmt_map)?;
 
-    let idx_bytes_u64 = (hdr.episode_count as u64)
-        .checked_mul(FEP_INDEX_ENTRY_SIZE as u64)
-        .ok_or_else(|| fmt_map(DataError::Format("episode index size overflow".into())))?;
-    let expected_end = hdr
-        .index_offset
-        .checked_add(idx_bytes_u64)
-        .ok_or_else(|| fmt_map(DataError::Format("shard end offset overflow".into())))?;
-    if file_len < expected_end {
-        return Err(fmt_map(DataError::Format(format!(
-            "truncated .fep shard: file has {file_len} bytes, index requires {expected_end}"
-        ))));
-    }
-    if file_len != expected_end {
-        return Err(fmt_map(DataError::Format(format!(
-            "corrupt .fep shard: file has {file_len} bytes, expected exact end {expected_end}"
-        ))));
-    }
-    let idx_bytes = usize::try_from(idx_bytes_u64)
-        .ok()
-        .filter(|&n| n <= MAX_FEP_INDEX_BYTES)
-        .ok_or_else(|| fmt_map(DataError::Format("episode index exceeds inspection limit".into())))?;
-    file.seek(SeekFrom::Start(hdr.index_offset)).map_err(io_map)?;
+    let idx_bytes_u64 = ovf_u64(
+        (hdr.episode_count as u64).checked_mul(FEP_INDEX_ENTRY_SIZE as u64),
+        "episode index size overflow",
+    )?;
+    let expected_end = ovf_u64(hdr.index_offset.checked_add(idx_bytes_u64), "shard end offset overflow")?;
+    ensure_fmt(file_len >= expected_end, &|| {
+        format!("truncated .fep shard: file has {file_len} bytes, index requires {expected_end}")
+    })?;
+    ensure_fmt(file_len == expected_end, &|| {
+        format!("corrupt .fep shard: file has {file_len} bytes, expected exact end {expected_end}")
+    })?;
+    let idx_bytes = ovf_usize(
+        usize::try_from(idx_bytes_u64).ok().filter(|&n| n <= MAX_FEP_INDEX_BYTES),
+        "episode index exceeds inspection limit",
+    )?;
     let mut idx_raw = vec![0u8; idx_bytes];
-    file.read_exact(&mut idx_raw).map_err(io_map)?;
+    read_exact_at(file, hdr.index_offset, &mut idx_raw, &io_map)?;
 
     let mut index = Vec::with_capacity(hdr.episode_count as usize);
     let mut prev_end = FEP_HEADER_SIZE as u64;
@@ -281,97 +284,68 @@ fn inspect_fep_shard_file(
         let end = entry
             .offset
             .checked_add(entry.length)
-            .ok_or_else(|| fmt_map(DataError::Format(format!("episode {i} offset/length overflow"))))?;
-        if entry.offset % 8 != 0 || entry.length < 16 || entry.length % 8 != 0 {
-            return Err(fmt_map(DataError::Format(format!(
-                "episode {i} block [{}..{end}) is unaligned or shorter than 16 bytes",
-                entry.offset
-            ))));
-        }
-        if entry.offset < prev_end || end > hdr.index_offset {
-            return Err(fmt_map(DataError::Format(format!(
+            .ok_or_else(|| bad(format!("episode {i} offset/length overflow")))?;
+        ensure_fmt(entry.offset % 8 == 0 && entry.length >= 16 && entry.length % 8 == 0, &|| {
+            format!("episode {i} block [{}..{end}) is unaligned or shorter than 16 bytes", entry.offset)
+        })?;
+        ensure_fmt(entry.offset >= prev_end && end <= hdr.index_offset, &|| {
+            format!(
                 "episode {i} block [{}..{end}) overlaps prior data or lies outside payload [{prev_end}..{})",
                 entry.offset, hdr.index_offset
-            ))));
-        }
+            )
+        })?;
         prev_end = end;
-        if entry.num_frames < 2 {
-            return Err(fmt_map(DataError::Format(format!(
-                "episode {i} has {} frames (need >= 2)",
-                entry.num_frames
-            ))));
-        }
-        if entry.width == 0 || entry.height == 0 {
-            return Err(fmt_map(DataError::Format(format!("episode {i} has zero resolution"))));
-        }
+        ensure_fmt(entry.num_frames >= 2, &|| {
+            format!("episode {i} has {} frames (need >= 2)", entry.num_frames)
+        })?;
+        ensure_fmt(entry.width > 0 && entry.height > 0, &|| format!("episode {i} has zero resolution"))?;
         index.push(entry);
     }
 
     for (i, entry) in index.into_iter().enumerate() {
-        file.seek(SeekFrom::Start(entry.offset)).map_err(io_map)?;
         let mut prefix = [0u8; 16];
-        file.read_exact(&mut prefix).map_err(io_map)?;
-        let num_frames = read_u32_le(&prefix, 0).map_err(fmt_map)? as usize;
-        let num_transitions = read_u32_le(&prefix, 4).map_err(fmt_map)? as usize;
-        let id_len = read_u32_le(&prefix, 8).map_err(fmt_map)? as usize;
-        let meta_len = read_u32_le(&prefix, 12).map_err(fmt_map)? as usize;
-        if num_frames != entry.num_frames as usize || num_frames < 2 || num_transitions != num_frames - 1 {
-            return Err(fmt_map(DataError::Format(format!(
-                "episode {i} frame/transition mismatch: num_frames={num_frames}, transitions={num_transitions}, index={}",
-                entry.num_frames
-            ))));
-        }
-        if id_len > MAX_EPISODE_ID_BYTES {
-            return Err(fmt_map(DataError::Format(format!(
-                "episode {i} id length {id_len} exceeds inspection limit"
-            ))));
-        }
-        let id_end = 16usize
-            .checked_add(id_len)
-            .ok_or_else(|| fmt_map(DataError::Format("episode id length overflow".into())))?;
-        let meta_end = id_end
-            .checked_add(meta_len)
-            .ok_or_else(|| fmt_map(DataError::Format("episode meta length overflow".into())))?;
-        if meta_end as u64 > entry.length {
-            return Err(fmt_map(DataError::Format(format!("episode {i} id/meta truncated"))));
-        }
+        read_exact_at(file, entry.offset, &mut prefix, &io_map)?;
+        let [num_frames, num_transitions, id_len, meta_len] =
+            [0, 4, 8, 12].map(|o| read_u32_le(&prefix, o).map(|v| v as usize).map_err(fmt_map));
+        let (num_frames, num_transitions, id_len, meta_len) =
+            (num_frames?, num_transitions?, id_len?, meta_len?);
+        ensure_fmt(
+            num_frames == entry.num_frames as usize && num_frames >= 2 && num_transitions == num_frames - 1,
+            &|| {
+                format!(
+                    "episode {i} frame/transition mismatch: num_frames={num_frames}, transitions={num_transitions}, index={}",
+                    entry.num_frames
+                )
+            },
+        )?;
+        ensure_fmt(id_len <= MAX_EPISODE_ID_BYTES, &|| {
+            format!("episode {i} id length {id_len} exceeds inspection limit")
+        })?;
+        let id_end = ovf_usize(16usize.checked_add(id_len), "episode id length overflow")?;
+        let meta_end = ovf_usize(id_end.checked_add(meta_len), "episode meta length overflow")?;
+        ensure_fmt(meta_end as u64 <= entry.length, &|| format!("episode {i} id/meta truncated"))?;
         let mut id_bytes = vec![0u8; id_len];
         file.read_exact(&mut id_bytes).map_err(io_map)?;
-        let id = String::from_utf8(id_bytes)
-            .map_err(|_| fmt_map(DataError::Format(format!("episode {i} id is not valid UTF-8"))))?;
+        let id =
+            String::from_utf8(id_bytes).map_err(|_| bad(format!("episode {i} id is not valid UTF-8")))?;
 
         // Seek past meta + frame offsets/lengths to inspect only the compact action transition vector.
         let frame_offsets_pos = align_up(meta_end, 4).map_err(fmt_map)?;
-        let offsets_and_lens = num_frames
-            .checked_mul(12)
-            .ok_or_else(|| fmt_map(DataError::Format("episode frame table overflow".into())))?;
-        let actions_pos = frame_offsets_pos
-            .checked_add(offsets_and_lens)
-            .ok_or_else(|| fmt_map(DataError::Format("episode actions offset overflow".into())))?;
+        let offsets_and_lens = ovf_usize(num_frames.checked_mul(12), "episode frame table overflow")?;
+        let actions_pos =
+            ovf_usize(frame_offsets_pos.checked_add(offsets_and_lens), "episode actions offset overflow")?;
         let stride = if hdr.continuous_actions {
-            (hdr.action_dim as usize)
-                .checked_mul(4)
-                .ok_or_else(|| fmt_map(DataError::Format("action byte size overflow".into())))?
+            ovf_usize((hdr.action_dim as usize).checked_mul(4), "action byte size overflow")?
         } else {
             4
         };
-        let action_bytes = num_transitions
-            .checked_mul(stride)
-            .ok_or_else(|| fmt_map(DataError::Format("action byte size overflow".into())))?;
-        let actions_end = actions_pos
-            .checked_add(action_bytes)
-            .ok_or_else(|| fmt_map(DataError::Format("actions end overflow".into())))?;
-        if actions_end as u64 > entry.length {
-            return Err(fmt_map(DataError::Format(format!("episode {i} actions truncated"))));
-        }
+        let action_bytes = ovf_usize(num_transitions.checked_mul(stride), "action byte size overflow")?;
+        let actions_end = ovf_usize(actions_pos.checked_add(action_bytes), "actions end overflow")?;
+        ensure_fmt(actions_end as u64 <= entry.length, &|| format!("episode {i} actions truncated"))?;
         if action_bytes <= MAX_ACTION_CHUNK_BYTES {
-            let seek_to = entry
-                .offset
-                .checked_add(actions_pos as u64)
-                .ok_or_else(|| fmt_map(DataError::Format("actions seek overflow".into())))?;
-            file.seek(SeekFrom::Start(seek_to)).map_err(io_map)?;
+            let seek_to = ovf_u64(entry.offset.checked_add(actions_pos as u64), "actions seek overflow")?;
             let mut raw_actions = vec![0u8; action_bytes];
-            file.read_exact(&mut raw_actions).map_err(io_map)?;
+            read_exact_at(file, seek_to, &mut raw_actions, &io_map)?;
             validate_recorded_actions(
                 &id,
                 &manifest.action_space,
@@ -412,12 +386,7 @@ fn inspect_frames_episode(
         return Err(invalid_dataset_err(&frames_dir, format!("episode `{id}` is missing frames/ directory")));
     }
     policy.check_existing_inside(&frames_dir)?;
-    let mut frame_paths: Vec<PathBuf> = std::fs::read_dir(&frames_dir)
-        .map_err(|e| map_world_data_err(&frames_dir, DataError::Io { path: frames_dir.clone(), source: e }))?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| is_image_path(p))
-        .collect();
-    frame_paths.sort();
+    let frame_paths = sorted_dir_paths(&frames_dir, is_image_path)?;
     for f in &frame_paths {
         policy.check_path_if_present(f)?;
         let checked = policy.check_existing_inside(f)?;
@@ -433,12 +402,7 @@ fn inspect_frames_episode(
     }
 
     let steps_path = ep_dir.join("steps.jsonl");
-    let mut steps_file = match policy.open_confined_file(&steps_path, None)? {
-        ConfinedFile::File(f, _) => f,
-        ConfinedFile::NotRegularFile(_) => {
-            return Err(invalid_dataset_err(&steps_path, format!("episode `{id}` missing steps.jsonl")));
-        }
-    };
+    let mut steps_file = open_regular(policy, &steps_path, format!("episode `{id}` missing steps.jsonl"))?;
     let raw = read_bounded_bytes(&mut steps_file, &steps_path, MAX_STEPS_JSONL_BYTES)?;
     let text = String::from_utf8(raw)
         .map_err(|e| invalid_dataset_err(&steps_path, format!("steps.jsonl is not UTF-8: {e}")))?;
@@ -458,12 +422,7 @@ fn inspect_frames_episode(
         let _ = (parsed.reward, parsed.done);
         match (&manifest.action_space, parsed.action) {
             (ActionSpace::Discrete { names }, Action::Discrete(a)) => {
-                if (a as usize) >= names.len() && action_errors.len() < MAX_REPORTED_ACTION_ERRORS {
-                    action_errors.push(format!(
-                        "episode `{id}` step {idx}: discrete action {a} out of range [0, {})",
-                        names.len()
-                    ));
-                }
+                check_discrete_val(&id, idx, a, names.len(), action_errors);
             }
             (ActionSpace::Continuous { dim, low, high, .. }, Action::Continuous(vals)) => {
                 if vals.len() != *dim {
@@ -477,14 +436,7 @@ fn inspect_frames_episode(
                     ));
                 }
                 for (d, &v) in vals.iter().enumerate() {
-                    if (!v.is_finite() || v < low[d] || v > high[d])
-                        && action_errors.len() < MAX_REPORTED_ACTION_ERRORS
-                    {
-                        action_errors.push(format!(
-                            "episode `{id}` step {idx} dim {d}: continuous action {v} outside [{}, {}]",
-                            low[d], high[d]
-                        ));
-                    }
+                    check_continuous_val(&id, idx, d, v, low[d], high[d], action_errors);
                 }
             }
             _ => {
@@ -560,34 +512,22 @@ fn inspect_split(
         let full = resolve_under(root, raw);
         match manifest.storage {
             WorldStorage::Packed => {
-                let mut file = match policy.open_confined_file(&full, None)? {
-                    ConfinedFile::File(f, _) => f,
-                    ConfinedFile::NotRegularFile(_) => {
-                        return Err(invalid_dataset_err(
-                            &full,
-                            format!("packed split entry `{raw}` is not a regular .fep file"),
-                        ));
-                    }
-                };
+                let mut file = open_regular(
+                    policy,
+                    &full,
+                    format!("packed split entry `{raw}` is not a regular .fep file"),
+                )?;
                 inspect_fep_shard_file(&mut file, &full, manifest, &mut episodes, &mut action_errors)?;
             }
             WorldStorage::Frames => {
                 let dir = policy.check_existing_inside(&full)?;
                 if !dir.is_dir() {
-                    return Err(missing_file_err(&full));
+                    return Err(path_not_found(&full));
                 }
                 if dir.join("frames").is_dir() && dir.join("steps.jsonl").is_file() {
                     inspect_frames_episode(policy, &dir, manifest, &mut episodes, &mut action_errors)?;
                 } else {
-                    let mut subdirs: Vec<PathBuf> = std::fs::read_dir(&dir)
-                        .map_err(|e| {
-                            map_world_data_err(&dir, DataError::Io { path: dir.clone(), source: e })
-                        })?
-                        .filter_map(|e| e.ok().map(|e| e.path()))
-                        .filter(|p| p.is_dir())
-                        .collect();
-                    subdirs.sort();
-                    for ep_dir in subdirs {
+                    for ep_dir in sorted_dir_paths(&dir, Path::is_dir)? {
                         inspect_frames_episode(policy, &ep_dir, manifest, &mut episodes, &mut action_errors)?;
                     }
                 }
@@ -608,31 +548,24 @@ pub(super) fn inspect_world_confined(
     }
     let md = std::fs::metadata(dataset_path).map_err(|e| {
         if e.kind() == ErrorKind::NotFound {
-            missing_file_err(dataset_path)
+            path_not_found(dataset_path)
         } else {
-            Error::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "io_error",
-                format!("cannot stat {}: {e}", folo_api::json::path(dataset_path)),
-            )
+            io_error(format!("cannot stat {}: {e}", folo_api::json::path(dataset_path)))
         }
     })?;
 
     let (root, manifest_path) = if md.is_file() {
         let canon = policy.check_existing_inside(dataset_path)?;
         let parent = canon.parent().unwrap_or(Path::new(".")).to_path_buf();
-        let canon_root = policy.check_existing_inside(&parent)?;
-        (canon_root, canon)
+        (policy.check_existing_inside(&parent)?, canon)
     } else if md.is_dir() {
         let canon_root = policy.check_existing_inside(dataset_path)?;
-        policy.check_path_if_present(&canon_root.join(WORLD_MANIFEST_FILE))?;
-        policy.check_path_if_present(&canon_root.join("world.yml"))?;
         let mut found = None;
         for name in [WORLD_MANIFEST_FILE, "world.yml"] {
             let candidate = canon_root.join(name);
-            if candidate.is_file() {
+            policy.check_path_if_present(&candidate)?;
+            if found.is_none() && candidate.is_file() {
                 found = Some(candidate);
-                break;
             }
         }
         let Some(manifest_path) = found else {
@@ -648,19 +581,14 @@ pub(super) fn inspect_world_confined(
         };
         (canon_root, manifest_path)
     } else {
-        return Err(missing_file_err(dataset_path));
+        return Err(path_not_found(dataset_path));
     };
 
     if std::fs::symlink_metadata(root.join(folo_data::unfinished::MARKER)).is_ok() {
         return Err(map_world_data_err(&root, DataError::Unfinished(root.clone())));
     }
 
-    let mut manifest_file = match policy.open_confined_file(&manifest_path, None)? {
-        ConfinedFile::File(f, _) => f,
-        ConfinedFile::NotRegularFile(_) => {
-            return Err(invalid_dataset_err(&manifest_path, "world manifest is not a regular file"));
-        }
-    };
+    let mut manifest_file = open_regular(policy, &manifest_path, "world manifest is not a regular file")?;
     let yaml_bytes = read_bounded_bytes(&mut manifest_file, &manifest_path, MAX_MANIFEST_BYTES)?;
     let yaml_str = String::from_utf8(yaml_bytes)
         .map_err(|e| invalid_dataset_err(&manifest_path, format!("world.yaml is not valid UTF-8: {e}")))?;

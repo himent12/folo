@@ -260,22 +260,6 @@ impl FoloMcp {
     /// Stops active runs and closes interactive world sessions started by this session, and aborts any legacy subscriptions.
     pub async fn stop_session_runs(&self) {
         let ids = std::mem::take(&mut *self.inner.created_runs.lock().unwrap());
-        if !ids.is_empty() {
-            let _ = self
-                .inner
-                .blocking(move |s| {
-                    for id in ids {
-                        if s.get_run(&id).is_ok_and(|r| r.status.is_active()) {
-                            match s.stop_run(&id) {
-                                Ok(_) => tracing::info!(run = %id, "stopped run on disconnect"),
-                                Err(e) => tracing::warn!(run = %id, "could not stop run: {e}"),
-                            }
-                        }
-                    }
-                    Ok(())
-                })
-                .await;
-        }
         let world_runs =
             std::mem::take(&mut *self.inner.created_world_runs.lock().unwrap_or_else(|e| e.into_inner()));
         let world_sessions = {
@@ -283,23 +267,25 @@ impl FoloMcp {
             tracker.shutting_down = true;
             std::mem::take(&mut tracker.sessions)
         };
-        if !world_runs.is_empty() || !world_sessions.is_empty() {
+        if !ids.is_empty() || !world_runs.is_empty() || !world_sessions.is_empty() {
             let _ = self
                 .inner
                 .blocking(move |s| {
-                    if let Ok(w) = s.worlds() {
-                        for id in world_runs {
-                            if w.get_run(&id).is_ok_and(|r| r.status.is_active()) {
-                                match w.stop_run(&id) {
-                                    Ok(_) => {
-                                        tracing::info!(world_run = %id, "stopped world run on disconnect")
-                                    }
-                                    Err(e) => {
-                                        tracing::warn!(world_run = %id, "could not stop world run: {e}")
-                                    }
-                                }
-                            }
-                        }
+                    stop_active(
+                        &ids,
+                        "run",
+                        |id| Ok(s.get_run(id)?.status.is_active()),
+                        |id| s.stop_run(id).map(|_| ()),
+                    );
+                    if (!world_runs.is_empty() || !world_sessions.is_empty())
+                        && let Ok(w) = s.worlds()
+                    {
+                        stop_active(
+                            &world_runs,
+                            "world run",
+                            |id| Ok(w.get_run(id)?.status.is_active()),
+                            |id| w.stop_run(id).map(|_| ()),
+                        );
                         for id in world_sessions {
                             match w.delete_session(&id) {
                                 Ok(()) => {
@@ -370,6 +356,31 @@ impl FoloMcp {
             f(s, &id)
         })
         .await
+    }
+    async fn read_confined_ds_json<T: Serialize + Send + 'static>(
+        &self,
+        uri: String,
+        id: String,
+        f: impl FnOnce(&dyn Store, &str) -> Result<T, Error> + Send + 'static,
+    ) -> Result<ResourceContents, McpError> {
+        let v = self.read_confined_ds(&uri, id, f).await?;
+        Ok(json_resource(uri, serde_json::to_value(v).unwrap_or_default()))
+    }
+}
+
+fn stop_active(
+    ids: &[String],
+    kind: &str,
+    is_active: impl Fn(&str) -> Result<bool, Error>,
+    stop: impl Fn(&str) -> Result<(), Error>,
+) {
+    for id in ids {
+        if is_active(id).unwrap_or(false) {
+            match stop(id) {
+                Ok(()) => tracing::info!(id = %id, kind, "stopped {kind} on disconnect"),
+                Err(e) => tracing::warn!(id = %id, kind, "could not stop {kind}: {e}"),
+            }
+        }
     }
 }
 
@@ -575,10 +586,7 @@ impl ServerHandler for FoloMcp {
         let parsed = FoloUri::parse(&uri).ok_or_else(|| not_found(&uri))?;
         let c = self.inner.confinement.clone();
         let contents = match parsed {
-            FoloUri::Dataset(id) => {
-                let d = self.read_confined_ds(&uri, id, |s, id| s.get_dataset(id)).await?;
-                json_resource(uri, serde_json::to_value(d).unwrap_or_default())
-            }
+            FoloUri::Dataset(id) => self.read_confined_ds_json(uri, id, |s, id| s.get_dataset(id)).await?,
             FoloUri::Image(id, image_id, size) => {
                 let img = self
                     .read_confined_ds(&uri, id, move |s, id| s.image(id, &image_id, size.thumb()))
@@ -586,13 +594,11 @@ impl ServerHandler for FoloMcp {
                 blob_resource(uri, &img.bytes, img.content_type)
             }
             FoloUri::Estimate(id, fields) => {
-                let est = self
-                    .read_confined_ds(&uri, id, move |s, id| {
-                        let (cfg, opts) = resources::estimate_config(id, &fields)?;
-                        s.estimate_run_with_options(cfg, opts)
-                    })
-                    .await?;
-                json_resource(uri, serde_json::to_value(est).unwrap_or_default())
+                self.read_confined_ds_json(uri, id, move |s, id| {
+                    let (cfg, opts) = resources::estimate_config(id, &fields)?;
+                    s.estimate_run_with_options(cfg, opts)
+                })
+                .await?
             }
             FoloUri::Run(id) => {
                 let mut snap = self
@@ -660,10 +666,10 @@ impl ServerHandler for FoloMcp {
                     .await?
             }
             FoloUri::WorldDatasets => {
-                let c = self.inner.confinement.clone();
                 self.read_json(uri, None, move |s| {
-                    let datasets = c.filter_world_datasets(s.worlds()?.list_datasets()?)?;
-                    Ok(folo_api::WorldDatasetList { datasets })
+                    Ok(folo_api::WorldDatasetList {
+                        datasets: c.filter_world_datasets(s.worlds()?.list_datasets()?)?,
+                    })
                 })
                 .await?
             }
@@ -674,9 +680,7 @@ impl ServerHandler for FoloMcp {
             FoloUri::WorldRun(id) => {
                 self.read_json(uri, Some(NotFoundTarget::WorldRun(id.clone())), move |s| {
                     let w = s.worlds()?;
-                    let run = w.get_run(&id)?;
-                    let metrics = w.run_metrics(&id)?;
-                    Ok(capped_world_run_resource(run, metrics))
+                    Ok(capped_world_run_resource(w.get_run(&id)?, w.run_metrics(&id)?))
                 })
                 .await?
             }
@@ -692,15 +696,11 @@ impl ServerHandler for FoloMcp {
                 if img.bytes.len() > crate::proxy::MAX_WORLD_FRAME_RESOURCE_BYTES {
                     return Err(resource_error(
                         &uri,
-                        Error::new(
-                            http::StatusCode::PAYLOAD_TOO_LARGE,
-                            "payload_too_large",
-                            format!(
-                                "world session frame is {} bytes, over the {}-byte MCP resource limit",
-                                img.bytes.len(),
-                                crate::proxy::MAX_WORLD_FRAME_RESOURCE_BYTES
-                            ),
-                        ),
+                        crate::errors::payload_too_large(format!(
+                            "world session frame is {} bytes, over the {}-byte MCP resource limit",
+                            img.bytes.len(),
+                            crate::proxy::MAX_WORLD_FRAME_RESOURCE_BYTES
+                        )),
                     ));
                 }
                 blob_resource(uri, &img.bytes, img.content_type)
@@ -826,22 +826,9 @@ impl ServerHandler for FoloMcp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{opts, with_mock_store};
     use folo_server::MockStore;
     use folo_test_support::TestDir;
-
-    fn test_server(store: Arc<dyn Store>, home: &TestDir, read_only: bool) -> FoloMcp {
-        FoloMcp::new(
-            store,
-            None,
-            Options {
-                data_dir: home.to_path_buf(),
-                read_only,
-                confine: false,
-                device: "cpu".into(),
-                published_weights: None,
-            },
-        )
-    }
 
     async fn wait_until(cond: impl Fn() -> bool, msg: &str) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -876,8 +863,8 @@ mod tests {
         assert!(setup.await.is_err_and(|e| e.is_cancelled()));
         wait_until(|| tx.receiver_count() == 0, "the first forwarder leaked").await;
 
-        let (store, home) = (Arc::new(MockStore::new()), TestDir::new("mcp-watch"));
-        let server = test_server(store.clone(), &home, false);
+        let home = TestDir::new("mcp-watch");
+        let (store, server) = with_mock_store(opts(home.path(), false));
         let watch =
             tokio::spawn(server.inner.clone().watch(
                 vec![FoloUri::Run("run_3c02".into()), FoloUri::Metrics("run_3c02".into())],
@@ -897,14 +884,15 @@ mod tests {
         for (tc, amp) in [(MockTensorCores::On, true), (MockTensorCores::None, false)] {
             let store = Arc::new(MockStore::new().with_tensor_cores(tc));
             let want = store.capabilities();
-            let info = test_server(store, &home, false).inner.info().await.unwrap();
+            let info = FoloMcp::new(store, None, opts(home.path(), false)).inner.info().await.unwrap();
             assert_eq!((&info.capabilities, info.capabilities.as_ref().unwrap().amp.available), (&want, amp));
             assert!(serde_json::to_value(&info).unwrap()["capabilities"]["amp"].get("reason").is_some());
         }
         let all_tools: HashSet<&str> = tools::TOOLS.iter().map(|t| t.name).collect();
         let all_prompts: HashSet<String> = prompts::list(false).into_iter().map(|p| p.name).collect();
         for read_only in [false, true] {
-            let text = test_server(Arc::new(MockStore::new()), &home, read_only)
+            let text = with_mock_store(Options { read_only, ..opts(home.path(), false) })
+                .1
                 .get_info()
                 .instructions
                 .expect("instructions");

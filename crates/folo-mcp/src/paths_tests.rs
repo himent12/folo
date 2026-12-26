@@ -1,15 +1,14 @@
 use super::*;
+use crate::test_support::write_file;
 use folo_test_support::TestDir;
 
 fn tmp(name: &str) -> TestDir {
     TestDir::new(&format!("mcp-paths-{name}"))
 }
-fn write_file(path: &Path, data: &[u8]) {
-    if let Some(p) = path.parent() {
-        std::fs::create_dir_all(p).unwrap();
-    }
-    std::fs::write(path, data).unwrap();
+fn pol(dir: &Path, confine: bool) -> PathPolicy {
+    PathPolicy { data_dir: dir.to_path_buf(), confine }
 }
+#[track_caller]
 fn assert_outside(res: Result<impl std::fmt::Debug, Error>, label: &str) {
     assert_eq!(res.unwrap_err().body.code, "path_outside_data_dir", "{label}");
 }
@@ -34,11 +33,9 @@ fn resolve_confine_escapes_and_glob_limits() {
     write_file(&data.join("in/x.jpg"), b"x");
     write_file(&root.join("secret.jpg"), b"s");
 
-    let open = PathPolicy { data_dir: data.clone(), confine: false };
+    let (open, confined) = (pol(&data, false), pol(&data, true));
     assert_eq!(open.resolve("a/b.jpg").unwrap(), data.join("a/b.jpg"));
     assert!(open.resolve("  ").is_err());
-
-    let confined = PathPolicy { data_dir: data.clone(), confine: true };
     assert!(confined.resolve("in/x.jpg").is_ok());
     assert_outside(confined.resolve("../secret.jpg"), "rel escape");
     assert_outside(confined.resolve(root.join("secret.jpg").to_str().unwrap()), "abs escape");
@@ -62,7 +59,7 @@ fn resolve_confine_escapes_and_glob_limits() {
     for i in 0..=MAX_BATCH {
         write_file(&many.join(format!("{i:04}.jpg")), b"x");
     }
-    let mp = PathPolicy { data_dir: many.to_path_buf(), confine: false };
+    let mp = pol(many.path(), false);
     assert_eq!(mp.expand_glob("*.jpg").unwrap_err().body.code, "too_many_inputs");
     assert_eq!(mp.expand_glob("000*.jpg").unwrap().len(), 10);
 }
@@ -75,7 +72,7 @@ fn glob_metacharacters_terminal_globstar_and_windows_verbatim_paths() {
         let dir = root.join(name);
         write_file(&dir.join("a.png"), b"x");
         for confine in [false, true] {
-            let matched = PathPolicy { data_dir: dir.clone(), confine }.expand_glob("*.png").unwrap();
+            let matched = pol(&dir, confine).expand_glob("*.png").unwrap();
             assert_eq!((matched.len(), matched[0].file_name().and_then(|s| s.to_str())), (1, Some("a.png")));
             assert_eq!(
                 std::fs::canonicalize(&matched[0]).unwrap(),
@@ -88,7 +85,7 @@ fn glob_metacharacters_terminal_globstar_and_windows_verbatim_paths() {
     let target = plain.join("sub").join("a.png");
     write_file(&target, b"x");
     write_file(&plain.join("sub/nested/b.png"), b"x");
-    let matched = PathPolicy { data_dir: plain.clone(), confine: false }.expand_glob("sub/*.png").unwrap();
+    let matched = pol(&plain, false).expand_glob("sub/*.png").unwrap();
     assert_eq!(
         (&matched[..], matched[0].to_string_lossy()),
         (&[target.clone()][..], target.to_string_lossy())
@@ -96,7 +93,7 @@ fn glob_metacharacters_terminal_globstar_and_windows_verbatim_paths() {
 
     let abs_pat = format!("{}/sub/**", folo_api::json::path(&plain));
     for confine in [false, true] {
-        let p = PathPolicy { data_dir: plain.clone(), confine };
+        let p = pol(&plain, confine);
         let (rel, abs) = (p.expand_glob("sub/**").unwrap(), p.expand_glob(&abs_pat).unwrap());
         let canon =
             |v: Vec<PathBuf>| v.into_iter().map(|x| std::fs::canonicalize(x).unwrap()).collect::<Vec<_>>();
@@ -108,7 +105,7 @@ fn glob_metacharacters_terminal_globstar_and_windows_verbatim_paths() {
         let canon_plain = std::fs::canonicalize(&plain).unwrap();
         assert!(canon_plain.to_string_lossy().starts_with(r"\\?\"));
         let want_plain = canon_plain.join("sub").join("a.png");
-        let p = PathPolicy { data_dir: canon_plain.clone(), confine: false };
+        let p = pol(&canon_plain, false);
         let matched = p.expand_glob("sub/*.png").unwrap();
         assert_eq!(
             (&matched[..], matched[0].to_string_lossy()),
@@ -117,14 +114,11 @@ fn glob_metacharacters_terminal_globstar_and_windows_verbatim_paths() {
 
         write_file(&plain.join("top.png"), b"x");
         assert_eq!(p.expand_glob("sub/../top.png").unwrap(), vec![canon_plain.join("top.png")]);
-        assert_outside(
-            PathPolicy { data_dir: canon_plain, confine: true }.expand_glob("../*.png"),
-            "verbatim escape",
-        );
+        assert_outside(pol(&canon_plain, true).expand_glob("../*.png"), "verbatim escape");
 
         let canon_meta = std::fs::canonicalize(root.join("data [v2]")).unwrap();
         let want_meta = canon_meta.join("a.png");
-        let matched = PathPolicy { data_dir: canon_meta, confine: false }.expand_glob("*.png").unwrap();
+        let matched = pol(&canon_meta, false).expand_glob("*.png").unwrap();
         assert_eq!(
             (&matched[..], matched[0].to_string_lossy()),
             (&[want_meta.clone()][..], want_meta.to_string_lossy())
@@ -133,7 +127,7 @@ fn glob_metacharacters_terminal_globstar_and_windows_verbatim_paths() {
         write_file(&root.join("MixedCase [v3]/sub/pic.png"), b"x");
         let wrong_case = root.join("mixedcase [v3]");
         for confine in [false, true] {
-            let p = PathPolicy { data_dir: wrong_case.clone(), confine };
+            let p = pol(&wrong_case, confine);
             assert_eq!(
                 (p.expand_glob("sub/*.png").unwrap().len(), p.expand_glob("**/*.png").unwrap().len()),
                 (1, 1)

@@ -11,7 +11,7 @@ use folo_server::store::{
 use rmcp::model::JsonObject;
 use serde_json::Value;
 
-use super::arguments::{check_name_at, check_range, ensure, parse_args};
+use super::arguments::{check_name_at, check_range, ensure_with, parse_args};
 use super::results::{
     MAX_NAME_CHARS, MAX_RESULT_BYTES, Output, enum_word, json_len, out, page_of_window, page_window, short,
     trim_to_budget,
@@ -175,11 +175,10 @@ impl Inner {
                 Ok((run, preemption, metrics, log))
             })
             .await?;
-        let cloud_preemption = preemption.map(|p| CloudPreemptionSummary {
-            retries: p.retries,
-            max_retries: p.max_retries,
-            recovering: p.recovering,
-            preempted_instances: p.preempted_instances,
+        let cloud_preemption = preemption.map(|p| {
+            crate::map_fields!(p => CloudPreemptionSummary {
+                retries, max_retries, recovering, preempted_instances
+            })
         });
         let warnings = log_warnings(&log);
         log.drain(..log.len().saturating_sub(n));
@@ -233,17 +232,13 @@ impl Inner {
         let place =
             run.queue_position.map_or_else(|| enum_word(run.status), |p| format!("queue position {p}"));
         let summary = format!("{}: {place}", run.id);
-        out(
-            &ReorderResult { run_id: run.id, status: run.status, queue_position: run.queue_position },
-            summary,
-        )
+        out(&crate::map_fields!(run => ReorderResult { status, queue_position; run_id: run.id }), summary)
     }
 
     pub(super) async fn compare_runs(&self, a: CompareArgs) -> Result<Output, Error> {
-        ensure(
-            (2..=8).contains(&a.run_ids.len()),
-            format!("run_ids must hold 2 to 8 ids, got {}", a.run_ids.len()),
-        )?;
+        ensure_with((2..=8).contains(&a.run_ids.len()), || {
+            format!("run_ids must hold 2 to 8 ids, got {}", a.run_ids.len())
+        })?;
         let ids = a.run_ids;
         let runs: Vec<(Run, RunMetrics)> = self
             .blocking(move |s| {

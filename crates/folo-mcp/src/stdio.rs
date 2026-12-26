@@ -177,14 +177,7 @@ mod tests {
     impl TestSession {
         fn start(dir: &std::path::Path) -> Self {
             use rmcp::ServiceExt;
-            let opts = crate::Options {
-                data_dir: dir.to_path_buf(),
-                read_only: false,
-                confine: false,
-                device: "cpu".into(),
-                published_weights: None,
-            };
-            let server = crate::FoloMcp::new(std::sync::Arc::new(folo_server::MockStore::new()), None, opts);
+            let server = crate::test_support::mock_mcp(dir, false);
             let ((cw, sr), (sw, cr)) = (tokio::io::duplex(64 * 1024), tokio::io::duplex(64 * 1024));
             let serve = tokio::spawn(async move {
                 let _ = server.serve((sr, ErrorIdWriter::new(sw))).await.unwrap().waiting().await;

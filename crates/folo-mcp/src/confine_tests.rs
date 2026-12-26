@@ -8,6 +8,7 @@ use folo_api::{
 use folo_server::store::{ImageData, LogsQuery, MetricsQuery, PredictInput, Subscription};
 
 use super::*;
+use crate::test_support::{write_file, write_rgb};
 
 struct TestStore {
     inner: folo_server::MockStore,
@@ -15,6 +16,18 @@ struct TestStore {
     fail_first_get: bool,
     forbid_walk: bool,
     get_calls: AtomicUsize,
+}
+
+impl TestStore {
+    fn new(override_ds: Option<Dataset>, fail_first_get: bool, forbid_walk: bool) -> Self {
+        Self {
+            inner: folo_server::MockStore::new(),
+            override_ds,
+            fail_first_get,
+            forbid_walk,
+            get_calls: AtomicUsize::new(0),
+        }
+    }
 }
 
 macro_rules! delegate_inner {
@@ -169,27 +182,18 @@ fn confinement_caching_local_proxy_precheck_and_symlinks() {
 
     // Transient store errors are not cached.
     let c_emb = Confinement::new(PathPolicy { data_dir: data_dir.clone(), confine: true }, None);
-    let flaky = TestStore {
-        inner: folo_server::MockStore::new(),
-        override_ds: None,
-        fail_first_get: true,
-        forbid_walk: false,
-        get_calls: AtomicUsize::new(0),
-    };
+    let flaky = TestStore::new(None, true, false);
     let id = flaky.list_datasets().unwrap().remove(0).id;
     assert_eq!(c_emb.dataset(&flaky, &id).unwrap_err().body.code, "server_unreachable");
     assert!(c_emb.dataset(&flaky, &id).is_ok() && flaky.get_calls.load(Ordering::SeqCst) == 2);
     assert!(c_emb.dataset(&flaky, &id).is_ok() && flaky.get_calls.load(Ordering::SeqCst) == 2);
 
     // Local proxy validates before get_dataset and rejects invalid local format.
-    image::RgbImage::from_pixel(8, 8, image::Rgb([1, 2, 3]))
-        .save(outside.join("images/train/a.png"))
-        .unwrap();
-    std::fs::write(
-        ds_dir.join("data.yaml"),
-        format!("path: {}\ntrain: images/train\nnames: [box]\n", folo_api::json::path(&outside)),
-    )
-    .unwrap();
+    write_rgb(&outside.join("images/train/a.png"), 8, 8, [1, 2, 3]);
+    write_file(
+        &ds_dir.join("data.yaml"),
+        format!("path: {}\ntrain: images/train\nnames: [box]\n", folo_api::json::path(&outside)).as_bytes(),
+    );
     let proxy = Arc::new(HttpStore::new("http://127.0.0.1:9", None));
     let c = Confinement::new(PathPolicy { data_dir: data_dir.clone(), confine: true }, Some(proxy));
     assert_eq!(
@@ -197,9 +201,8 @@ fn confinement_caching_local_proxy_precheck_and_symlinks() {
         "unknown_format"
     );
 
-    let spy = TestStore {
-        inner: folo_server::MockStore::new(),
-        override_ds: Some(Dataset {
+    let spy = TestStore::new(
+        Some(Dataset {
             id: "ds_evil".into(),
             name: "evil".into(),
             path: folo_api::json::path(&ds_dir),
@@ -210,24 +213,18 @@ fn confinement_caching_local_proxy_precheck_and_symlinks() {
             stats: None,
             revision: None,
         }),
-        fail_first_get: false,
-        forbid_walk: true,
-        get_calls: AtomicUsize::new(0),
-    };
+        false,
+        true,
+    );
     assert_eq!(c.dataset(&spy, "ds_evil").unwrap_err().body.code, "path_outside_data_dir");
     assert_eq!(spy.get_calls.load(Ordering::SeqCst), 0);
 
     #[cfg(unix)]
     {
         let decoy = data_dir.join("decoy");
-        for d in [decoy.join("images/train"), decoy.join("labels/train")] {
-            std::fs::create_dir_all(&d).unwrap();
-        }
-        image::RgbImage::from_pixel(8, 8, image::Rgb([1, 2, 3]))
-            .save(decoy.join("images/train/a.png"))
-            .unwrap();
-        std::fs::write(decoy.join("labels/train/a.txt"), "0 0.5 0.5 0.4 0.4\n").unwrap();
-        std::fs::write(outside.join("secret.yaml"), "names: [leaked]\n").unwrap();
+        write_rgb(&decoy.join("images/train/a.png"), 8, 8, [1, 2, 3]);
+        write_file(&decoy.join("labels/train/a.txt"), b"0 0.5 0.5 0.4 0.4\n");
+        write_file(&outside.join("secret.yaml"), b"names: [leaked]\n");
         std::os::unix::fs::symlink(outside.join("secret.yaml"), decoy.join("custom.yaml")).unwrap();
         assert_eq!(
             c.pre_register_local(&decoy, DatasetFormat::Auto).unwrap_err().body.code,

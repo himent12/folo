@@ -4,10 +4,10 @@ use folo_api::{RegisterWorldDataset, SyntheticWorldDataset};
 use folo_server::world::WorldEpisodeQuery;
 
 use super::{check_limit, slice_page, trim_vec_budget};
-use crate::errors::{Error, invalid_arguments};
+use crate::errors::{Error, invalid_arguments, not_supported};
 use crate::server::Inner;
 use crate::tools::arguments::check_name;
-use crate::tools::curate::not_supported;
+use crate::tools::dispatch::run_blocking;
 use crate::tools::results::{Output, out, short};
 use crate::types::*;
 
@@ -86,9 +86,7 @@ impl Inner {
                 let resolved = self.resolve(path).await?;
                 if self.confinement.active() {
                     let (c, p, is_mock) = (self.confinement.clone(), resolved.clone(), self.mock);
-                    tokio::task::spawn_blocking(move || c.pre_register_world_local(&p, is_mock))
-                        .await
-                        .map_err(crate::tools::join)??;
+                    run_blocking(move || c.pre_register_world_local(&p, is_mock)).await?;
                 }
                 let req = RegisterWorldDataset {
                     name: a.name,

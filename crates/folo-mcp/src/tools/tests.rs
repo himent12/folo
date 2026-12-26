@@ -9,179 +9,10 @@ use super::datasets::list_issues_compat;
 use super::models::decode_image_base64;
 use super::results::{MAX_RESULT_BYTES, MAX_SUMMARY_CHARS, cursor_at, json_len, out, page_of};
 use super::runs::{MAX_WARNINGS, config_diff, log_warnings};
-use harness::*;
-
-/// Shared test helpers for MCP tool unit tests (server builders, loopback proxy, fake HTTP, call wrappers).
-pub(super) mod harness {
-    use std::path::Path;
-    use std::sync::Arc;
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
-
-    pub(in crate::tools) use crate::test_support::{LoopbackServer, synth_dataset};
-    use crate::test_support::{TestHttp, send_json};
-    use serde_json::Value;
-
-    use crate::Options;
-    use crate::errors::Error;
-    use crate::proxy::HttpStore;
-    use crate::server::FoloMcp;
-    use crate::tools::results::Output;
-    use crate::tools::{Progress, find};
-
-    pub(in crate::tools) fn opts(dir: &Path, confine: bool) -> Options {
-        Options {
-            data_dir: dir.to_path_buf(),
-            read_only: false,
-            confine,
-            device: "cpu".into(),
-            published_weights: None,
-        }
-    }
-    pub(in crate::tools) fn with_mock_store(options: Options) -> (Arc<folo_server::MockStore>, FoloMcp) {
-        let store = Arc::new(folo_server::MockStore::new());
-        let mcp = FoloMcp::new(store.clone(), None, options);
-        (store, mcp)
-    }
-    pub(in crate::tools) fn mock_mcp(dir: &Path, confine: bool) -> FoloMcp {
-        with_mock_store(opts(dir, confine)).1
-    }
-    pub(in crate::tools) fn read_only_mock(
-        dir: &Path,
-        confine: bool,
-    ) -> (Arc<folo_server::MockStore>, FoloMcp) {
-        with_mock_store(Options { read_only: true, ..opts(dir, confine) })
-    }
-    pub(in crate::tools) fn real_mcp(
-        store: &Arc<folo_server::RealStore>,
-        dir: &Path,
-        confine: bool,
-    ) -> FoloMcp {
-        FoloMcp::new(store.clone(), None, opts(dir, confine))
-    }
-    pub(in crate::tools) fn proxy_mcp(url: &str, dir: &Path, confine: bool) -> FoloMcp {
-        proxy_mcp_with(Arc::new(HttpStore::new(url, None)), dir, confine)
-    }
-    pub(in crate::tools) fn proxy_mcp_with(http: Arc<HttpStore>, dir: &Path, confine: bool) -> FoloMcp {
-        FoloMcp::new(http.clone(), Some(http), opts(dir, confine))
-    }
-    pub(in crate::tools) fn proxy_mcp_features(
-        url: &str,
-        dir: &Path,
-        confine: bool,
-        features: &[&str],
-    ) -> FoloMcp {
-        let feats = features.iter().map(|s| (*s).to_string()).collect();
-        proxy_mcp_with(Arc::new(HttpStore::new(url, None).assume_features(feats)), dir, confine)
-    }
-    pub(in crate::tools) fn json_merge(mut base: Value, extra: Value) -> Value {
-        base.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
-        base
-    }
-    pub(in crate::tools) async fn call_raw(s: &FoloMcp, tool: &str, args: Value) -> Result<Output, Error> {
-        s.inner.call(find(tool).unwrap(), args.as_object().unwrap().clone(), &mut Progress::none()).await
-    }
-    pub(in crate::tools) async fn call_ok(s: &FoloMcp, tool: &str, args: Value) -> Value {
-        call_raw(s, tool, args)
-            .await
-            .unwrap_or_else(|e| panic!("{tool}: {} {}", e.body.code, e.body.message))
-            .value
-    }
-    pub(in crate::tools) async fn call_err(s: &FoloMcp, tool: &str, args: Value) -> Error {
-        call_raw(s, tool, args).await.err().unwrap_or_else(|| panic!("{tool} should fail"))
-    }
-    pub(in crate::tools) async fn call_code(s: &FoloMcp, tool: &str, args: Value) -> String {
-        call_err(s, tool, args).await.body.code
-    }
-
-    pub(in crate::tools) async fn expect_code(s: &FoloMcp, tool: &str, args: Value, want: &str) {
-        let error = call_err(s, tool, args).await;
-        assert_eq!(error.body.code, want, "{tool}: {}", error.body.message);
-    }
-
-    /// Check just the named fields, comparing each value exactly (including arrays and nulls).
-    #[track_caller]
-    pub(in crate::tools) fn assert_fields(actual: &Value, expected: Value) {
-        for (key, value) in expected.as_object().unwrap() {
-            assert_eq!(actual.get(key), Some(value), "field {key} in {actual}");
-        }
-    }
-
-    /// TCP listener that counts accepted connections and drops them immediately (verifies upfront validation).
-    pub(in crate::tools) struct CountingListener {
-        pub url: String,
-        hits: Arc<AtomicUsize>,
-        task: tokio::task::JoinHandle<()>,
-    }
-    impl CountingListener {
-        pub async fn start() -> Self {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let url = format!("http://{}", listener.local_addr().unwrap());
-            let hits = Arc::new(AtomicUsize::new(0));
-            let hits_bg = Arc::clone(&hits);
-            let task = tokio::spawn(async move {
-                while let Ok((stream, _)) = listener.accept().await {
-                    hits_bg.fetch_add(1, Ordering::SeqCst);
-                    drop(stream);
-                }
-            });
-            Self { url, hits, task }
-        }
-        pub fn hits(&self) -> usize {
-            self.hits.load(Ordering::SeqCst)
-        }
-        pub async fn stop(self) {
-            self.task.abort();
-            let _ = self.task.await;
-        }
-    }
-
-    /// Strict one-shot script. Keep the complete wire requests for legacy payload checks.
-    pub(in crate::tools) struct CannedHttp {
-        pub url: String,
-        server: TestHttp,
-        expected: usize,
-        requests: Arc<Mutex<Vec<String>>>,
-    }
-
-    impl CannedHttp {
-        pub fn finish(self) -> Vec<String> {
-            self.server.finish();
-            let reqs = Arc::try_unwrap(self.requests).unwrap().into_inner().unwrap();
-            assert_eq!(
-                reqs.len(),
-                self.expected,
-                "expected {} request(s), got {}: {reqs:?}",
-                self.expected,
-                reqs.len()
-            );
-            reqs
-        }
-    }
-
-    pub(in crate::tools) fn spawn_canned_http(responses: Vec<(&'static str, String)>) -> CannedHttp {
-        let expected = responses.len();
-        let mut script = responses.into_iter();
-        let requests = Arc::new(Mutex::new(Vec::with_capacity(expected)));
-        let log = requests.clone();
-        let server = TestHttp::serve(Some(Duration::from_secs(5)), move |stream, mut req, _| {
-            let (status, body) = script.next().expect("unexpected request");
-            req.head.push_str(&String::from_utf8_lossy(&req.body));
-            log.lock().unwrap().push(req.head);
-            send_json(stream, status, &body);
-            script.len() != 0
-        });
-        CannedHttp { url: server.url.clone(), server, expected, requests }
-    }
-
-    pub(in crate::tools) fn write_rgb(path: &Path, w: u32, h: u32, rgb: [u8; 3]) {
-        image::RgbImage::from_pixel(w, h, image::Rgb(rgb)).save(path).unwrap();
-    }
-    pub(in crate::tools) fn png_bytes(w: u32, h: u32, rgb: [u8; 3]) -> Vec<u8> {
-        folo_data::encode(&folo_data::Image::new(w, h, rgb), folo_data::ImageFormat::Png).unwrap()
-    }
-}
+use crate::test_support::{
+    api_err, assert_hint, call_code, call_err, call_ok, call_raw, expect_code, expect_tool_code, mock_mcp,
+    obj, opts, spawn_canned_http, write_rgb,
+};
 
 /// The tool count the docs state, and llms.txt's tool list, follow [`TOOLS`].
 #[test]
@@ -202,7 +33,6 @@ fn docs_name_every_tool() {
 fn tool_registry_schemas_annotations_and_unknown_arguments() {
     let mut seen = std::collections::HashSet::new();
     let (mut destructive, mut idempotent_mutating, mut open_world) = (Vec::new(), Vec::new(), Vec::new());
-    let obj = |v: Value| v.as_object().unwrap().clone();
 
     for t in TOOLS {
         assert!(seen.insert(t.name), "duplicate tool name `{}`", t.name);
@@ -423,36 +253,37 @@ async fn suggestions_cloud_summary_legacy_subs_and_train_validation() {
     let server = crate::server::FoloMcp::new(store, None, opts(home.path(), false));
 
     // Not-found suggestions & issue-kind typo hints.
-    let e = call_err(&server, "get_dataset", json!({ "dataset_id": "ds_5a1f" })).await;
-    assert_eq!(e.body.code, "dataset_not_found");
-    let hint = e.body.hint.as_deref().unwrap();
-    assert!(hint.contains("list_datasets") && hint.contains("did you mean `ds_5a1e`"), "{hint}");
-
-    for (tool, args, code, want) in [
-        ("get_dataset", json!({ "dataset_id": "shapes" }), "dataset_not_found", "did you mean `ds_5a1e`"),
+    for (tool, args, code, hints) in [
+        (
+            "get_dataset",
+            json!({ "dataset_id": "ds_5a1f" }),
+            "dataset_not_found",
+            &["list_datasets", "did you mean `ds_5a1e`"][..],
+        ),
+        ("get_dataset", json!({ "dataset_id": "shapes" }), "dataset_not_found", &["did you mean `ds_5a1e`"]),
         (
             "export",
             json!({ "model_id": "m_53d9", "format": "onnx" }),
             "model_not_found",
-            "did you mean `m_53d1`",
+            &["did you mean `m_53d1`"],
         ),
         (
             "train",
             json!({ "dataset_id": "ds_5a1e", "arch": "folo-n", "weights": "m_53d9" }),
             "model_not_found",
-            "did you mean `m_53d1`",
+            &["did you mean `m_53d1`"],
         ),
-        ("run_status", json!({ "run_id": "run_2b20" }), "run_not_found", "did you mean `run_2b02`"),
+        ("run_status", json!({ "run_id": "run_2b20" }), "run_not_found", &["did you mean `run_2b02`"]),
         (
             "compare_runs",
             json!({ "run_ids": ["run_1a01", "run_2b20"] }),
             "run_not_found",
-            "did you mean `run_2b02`",
+            &["did you mean `run_2b02`"],
         ),
     ] {
         let e = call_err(&server, tool, args).await;
         assert_eq!(e.body.code, code, "{tool}");
-        assert!(e.body.hint.as_deref().unwrap().contains(want), "{tool}: {:?}", e.body.hint);
+        assert_hint(&e, hints);
     }
     for first in [String::new(), "x".repeat(200)] {
         let e = call_err(&server, "compare_runs", json!({ "run_ids": [first, "run_2b20"] })).await;
@@ -505,15 +336,19 @@ async fn suggestions_cloud_summary_legacy_subs_and_train_validation() {
     .await
     .unwrap();
     assert!(res.summary.contains("auto-batch"), "{}", res.summary);
-    for bad in [
-        json!({ "dataset_id": ds, "batch": "auto", "auto_batch": false }),
-        json!({ "dataset_id": ds, "batch": "Auto" }),
-        json!({ "dataset_id": ds, "batch": "huge" }),
-        json!({ "dataset_id": ds, "auto_batch_target": 0.75 }),
-        json!({ "dataset_id": ds, "batch": "auto", "auto_batch_target": 0.99 }),
-    ] {
-        assert_eq!(call_code(&server, "train", bad.clone()).await, "invalid_config", "{bad}");
-    }
+    expect_tool_code(
+        &server,
+        "train",
+        &[
+            json!({ "dataset_id": ds, "batch": "auto", "auto_batch": false }),
+            json!({ "dataset_id": ds, "batch": "Auto" }),
+            json!({ "dataset_id": ds, "batch": "huge" }),
+            json!({ "dataset_id": ds, "auto_batch_target": 0.75 }),
+            json!({ "dataset_id": ds, "batch": "auto", "auto_batch_target": 0.99 }),
+        ],
+        "invalid_config",
+    )
+    .await;
 
     let http = Arc::new(
         crate::proxy::HttpStore::new("http://127.0.0.1:9", None).assume_features(vec!["vision_bench".into()]),
@@ -535,10 +370,7 @@ async fn suggestions_cloud_summary_legacy_subs_and_train_validation() {
             "not_implemented"
         );
     }
-    let srv = spawn_canned_http(vec![(
-        "404 Not Found",
-        r#"{"error":{"code":"run_not_found","message":"missing","hint":null}}"#.into(),
-    )]);
+    let srv = spawn_canned_http(vec![api_err("404 Not Found", "run_not_found", "missing")]);
     let old_http = crate::proxy::HttpStore::new(&srv.url, None).assume_features(vec!["vision_bench".into()]);
     let nulls = json!({ "auto_batch": null, "auto_batch_target": null }).as_object().unwrap().clone();
     assert_eq!(old_http.resume_run("run_1", &nulls).unwrap_err().body.code, "run_not_found");
@@ -583,15 +415,13 @@ async fn predict_batch_lru_eviction_and_confinement() {
         (out["failed"][0]["path"].as_str(), out["failed"][0]["code"].as_str()),
         (Some("missing.png"), Some("path_not_found"))
     );
-    assert_eq!(
-        call_code(
-            &server,
-            "predict_batch",
-            json!({ "model_id": "m_31aa", "paths": ["a.png", "../outside_missing.png"] })
-        )
-        .await,
-        "path_outside_data_dir"
-    );
+    expect_code(
+        &server,
+        "predict_batch",
+        json!({ "model_id": "m_31aa", "paths": ["a.png", "../outside_missing.png"] }),
+        "path_outside_data_dir",
+    )
+    .await;
 
     // LRU eviction and byte-limit enforcement on a fresh server.
     let lru = mock_mcp(&data, false);

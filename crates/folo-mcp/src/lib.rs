@@ -1,6 +1,17 @@
 //! `folo mcp`: Model Context Protocol server over stdio (`docs/MCP.md`), built on `rmcp` and `folo-server`'s
 //! [`folo_server::Store`] (embedded [`RealStore`]/[`MockStore`] or HTTP [`proxy::HttpStore`]).
 
+/// Projects matching fields from `$src` into struct `$dst`, optionally adding explicit overrides after `;`.
+macro_rules! map_fields {
+    ($src:expr => $($dst:ident)::+ { $($f:ident),* $(,)?; $($k:ident $(: $v:expr)?),* $(,)? }) => {
+        $($dst)::+ { $($f: $src.$f,)* $($k $(: $v)?,)* }
+    };
+    ($src:expr => $($dst:ident)::+ { $($f:ident),* $(,)? }) => {
+        $($dst)::+ { $($f: $src.$f),* }
+    };
+}
+pub(crate) use map_fields;
+
 mod batch_cache;
 pub mod bench;
 mod confine;

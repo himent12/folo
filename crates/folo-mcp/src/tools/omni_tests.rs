@@ -16,11 +16,12 @@ use folo_world::{
 };
 use serde_json::{Value, json};
 
-use super::tests::harness::{
-    assert_fields, call_err, call_ok, expect_code, mock_mcp, png_bytes, read_only_mock,
-};
-use super::{find, listed};
+use super::listed;
 use crate::server::FoloMcp;
+use crate::test_support::{
+    assert_fields, call_err, call_ok, expect_code, expect_codes, mock_mcp, png_bytes, read_only_mock,
+    validate_output_schema as validate_schema, write_file,
+};
 
 const INSPECT: &str = "inspect_omni_model";
 const COMPAT: &str = "check_omni_dataset_compat";
@@ -93,12 +94,11 @@ fn save_omni(path: &Path, cfg: OmniModelConfig, action_space: Option<ActionSpace
     save_omni_weights(path, &model, &meta, None).unwrap();
 }
 
-fn validate_schema(tool: &str, value: &Value) {
-    let schema = Value::Object(find(tool).unwrap().output_schema().as_ref().clone());
-    let validator = jsonschema::validator_for(&schema).unwrap();
-    if let Err(e) = validator.validate(value) {
-        panic!("{tool} output failed schema validation: {e}\n{value}");
-    }
+fn edit_manifest(dir: &Path, f: impl FnOnce(&mut WorldManifest)) {
+    let p = dir.join("world.yaml");
+    let mut m = WorldManifest::read_from(&p).unwrap();
+    f(&mut m);
+    m.write_to(&p).unwrap();
 }
 
 fn synth_arena(dir: &Path, episodes: usize, max_steps: u32, include_boxes: bool) {
@@ -138,39 +138,31 @@ async fn inspect_omni_model_architecture_footprint_and_schema() {
     let out = inspect(&mcp, weights.to_str().unwrap()).await;
     validate_schema(INSPECT, &out);
 
-    assert_eq!(out["file_kind"], "weights");
-    assert_eq!(out["dtype"], "F32");
-    assert_eq!(out["scale"], "folo-omni-tiny");
-    assert_eq!(out["image_size"], json!([32, 32]));
-    assert_eq!(out["operating_size"], json!([32, 32]));
-    assert_eq!(out["num_classes"], 4);
-    assert_eq!(out["class_names"], json!(classes));
-    assert_eq!(out["context_len"], 4);
-    assert_eq!(out["latent_space"], false);
-    assert_eq!(out["latent_channels"], 3);
-    assert_eq!(out["effective_downsample"], 1);
-    assert_eq!(out["memory_channels"], 8);
-    for head in ["has_object_prior", "has_predictive_fusion", "has_reward_done", "has_iou_head", "has_o2o"] {
-        assert_eq!(out[head], true, "{head}");
-    }
-    assert_eq!(out["format_spec"], 1);
-    assert_eq!(out["default_solver"], "euler");
-    assert_eq!(out["default_denoise_steps"], 4);
-    assert_eq!(out["action_space"]["kind"], "discrete");
-    assert_eq!(out["action_space"]["size"], 9);
-    assert_eq!(out["action_space"]["passive"], false);
-    assert_eq!(out["action_space"]["names"], json!(action_names));
+    assert_fields(
+        &out,
+        json!({
+            "file_kind": "weights", "dtype": "F32", "scale": "folo-omni-tiny",
+            "image_size": [32, 32], "operating_size": [32, 32], "num_classes": 4,
+            "class_names": classes, "context_len": 4, "latent_space": false,
+            "latent_channels": 3, "effective_downsample": 1, "memory_channels": 8,
+            "has_object_prior": true, "has_predictive_fusion": true, "has_reward_done": true,
+            "has_iou_head": true, "has_o2o": true, "format_spec": 1,
+            "default_solver": "euler", "default_denoise_steps": 4,
+            // 4 * 3 * 32 * 32 * 4 + 8 * 4 * 4 * 4 = 49152 + 512 = 49664 bytes
+            "estimated_context_bytes": 49_664, "readiness_warnings": []
+        }),
+    );
+    assert_fields(
+        &out["action_space"],
+        json!({ "kind": "discrete", "size": 9, "passive": false, "names": action_names }),
+    );
     assert!(out["tensor_count"].as_u64().unwrap() > 0);
     assert_eq!(out["model_tensor_count"], out["tensor_count"]);
     assert!(out["approx_weight_bytes"].as_u64().unwrap() > 0);
     assert_eq!(out["estimated_weights_bytes"], out["approx_weight_bytes"]);
-    // 4 * 3 * 32 * 32 * 4 + 8 * 4 * 4 * 4 = 49152 + 512 = 49664 bytes
-    assert_eq!(out["estimated_context_bytes"], 49_664);
     assert!(out["file_bytes"].as_u64().unwrap() > out["approx_weight_bytes"].as_u64().unwrap());
-    assert_eq!(out["readiness_warnings"], json!([]));
     assert_capabilities(&out, true);
-    assert_eq!(out["capabilities"]["action_kind"], "discrete");
-    assert_eq!(out["capabilities"]["nms_free_o2o"], true);
+    assert_fields(&out["capabilities"], json!({ "action_kind": "discrete", "nms_free_o2o": true }));
 }
 
 #[tokio::test]
@@ -196,18 +188,20 @@ async fn inspect_omni_model_readiness_warnings_and_latent_mode() {
     let out_a = inspect(&mcp, "limited.folo").await;
     validate_schema(INSPECT, &out_a);
     let warns = warnings(&out_a);
-    let has = |needle: &str| warns.iter().any(|w| w.contains(needle));
-    assert!(
-        has("memory_channels=0") && has("temporal context window"),
-        "expected temporal memory warning: {warns:?}"
-    );
-    assert!(has("context_len=2"), "expected short context warning: {warns:?}");
-    assert!(has("256x256") && has("latent_space=true"), "expected high-res pixel warning: {warns:?}");
-    assert!(has("predictive_fusion"), "expected predictive_fusion warning: {warns:?}");
-    assert!(has("object_prior"), "expected object_prior warning: {warns:?}");
-    assert!(has("passive"), "expected passive action warning: {warns:?}");
-    assert!(has("predict_reward_done=false"), "expected reward/done warning: {warns:?}");
-    assert!(has("class_names"), "expected missing class_names warning: {warns:?}");
+    for needle in [
+        "memory_channels=0",
+        "temporal context window",
+        "context_len=2",
+        "256x256",
+        "latent_space=true",
+        "predictive_fusion",
+        "object_prior",
+        "passive",
+        "predict_reward_done=false",
+        "class_names",
+    ] {
+        assert!(warns.iter().any(|w| w.contains(needle)), "missing {needle:?} in {warns:?}");
+    }
     assert_capabilities(&out_a, false);
     assert_eq!(out_a["capabilities"]["action_kind"], "passive");
 
@@ -229,20 +223,16 @@ async fn inspect_omni_model_readiness_warnings_and_latent_mode() {
     let out_b = inspect(&mcp, "latent.folo").await;
     validate_schema(INSPECT, &out_b);
     let warns_b = warnings(&out_b);
-    assert_eq!(out_b["latent_space"], true);
-    assert_eq!(out_b["latent_channels"], 4);
-    assert_eq!(out_b["effective_downsample"], 8);
-    assert_eq!(out_b["operating_size"], json!([32, 32]));
-    assert_eq!(out_b["action_space"]["kind"], "continuous");
-    assert_eq!(out_b["capabilities"]["action_kind"], "continuous");
-    assert!(
-        !warns_b.iter().any(|w| w.contains("pixel-space")),
-        "latent mode must not emit pixel-space high-res warning: {warns_b:?}"
+    assert_fields(
+        &out_b,
+        json!({ "latent_space": true, "latent_channels": 4, "effective_downsample": 8, "operating_size": [32, 32] }),
     );
-    assert!(
-        warns_b.iter().any(|w| w.contains("vae_fingerprint")),
-        "expected missing VAE fingerprint warning: {warns_b:?}"
+    assert_eq!(
+        (&out_b["action_space"]["kind"], &out_b["capabilities"]["action_kind"]),
+        (&json!("continuous"), &json!("continuous"))
     );
+    assert!(!warns_b.iter().any(|w| w.contains("pixel-space")), "{warns_b:?}");
+    assert!(warns_b.iter().any(|w| w.contains("vae_fingerprint")), "{warns_b:?}");
 }
 
 #[tokio::test]
@@ -356,26 +346,32 @@ async fn inspect_and_compat_errors_confine_and_read_only() {
 
     // Unconfined server error checks.
     let mcp = mock_mcp(&data, false);
-    for (path, code) in [
-        ("missing.folo", "path_not_found"),
-        ("not_a_world_ds", "invalid_weights"),
-        ("corrupt.folo", "invalid_weights"),
-    ] {
-        expect_code(&mcp, INSPECT, json!({ "path": path }), code).await;
-    }
+    expect_codes(
+        &mcp,
+        &[
+            (INSPECT, json!({ "path": "missing.folo" }), "path_not_found"),
+            (INSPECT, json!({ "path": "not_a_world_ds" }), "invalid_weights"),
+            (INSPECT, json!({ "path": "corrupt.folo" }), "invalid_weights"),
+            (COMPAT, pair("inside.folo", "missing_ds"), "path_not_found"),
+            (COMPAT, pair("inside.folo", "not_a_world_ds"), "unknown_format"),
+        ],
+    )
+    .await;
     let e_world = call_err(&mcp, INSPECT, json!({ "path": "world_only.folo" })).await;
     assert_eq!(e_world.body.code, "invalid_weights");
     assert!(e_world.body.message.contains("world"), "{}", e_world.body.message);
 
-    expect_code(&mcp, COMPAT, pair("inside.folo", "missing_ds"), "path_not_found").await;
-    expect_code(&mcp, COMPAT, pair("inside.folo", "not_a_world_ds"), "unknown_format").await;
-
     // Confined server blocks path traversal outside --data-dir while allowing relative paths inside.
     let confined = mock_mcp(&data, true);
-    let ok = inspect(&confined, "inside.folo").await;
-    assert_eq!(ok["scale"], "folo-omni-tiny");
-    expect_code(&confined, INSPECT, json!({ "path": "../outside.folo" }), "path_outside_data_dir").await;
-    expect_code(&confined, COMPAT, pair("inside.folo", "../ds_out"), "path_outside_data_dir").await;
+    assert_eq!(inspect(&confined, "inside.folo").await["scale"], "folo-omni-tiny");
+    expect_codes(
+        &confined,
+        &[
+            (INSPECT, json!({ "path": "../outside.folo" }), "path_outside_data_dir"),
+            (COMPAT, pair("inside.folo", "../ds_out"), "path_outside_data_dir"),
+        ],
+    )
+    .await;
 
     // Read-only server lists and allows both tools (neither mutates state).
     let ro_names: Vec<&str> = listed(true).map(|t| t.name).collect();
@@ -448,27 +444,21 @@ async fn compat_per_split_readiness_sidecar_alignment_actions_and_confine_edges(
     // 1. Train-only 9-frame dataset with context_len=16 succeeds via StartPadding::RepeatFirst.
     let train_only = data.join("train_only");
     synth_arena(&train_only, 4, 8, true);
-    let mut m_to = WorldManifest::read_from(&train_only.join("world.yaml")).unwrap();
-    m_to.splits.val.clear();
-    m_to.write_to(&train_only.join("world.yaml")).unwrap();
+    edit_manifest(&train_only, |m| m.splits.val.clear());
     let res_to = compat(&mcp, "m16.folo", "train_only").await;
-    assert_eq!(res_to["compatible"], true);
-    assert_eq!(res_to["checks"]["episodes_ok"], true);
+    assert_eq!((&res_to["compatible"], &res_to["checks"]["episodes_ok"]), (&json!(true), &json!(true)));
     assert!(has_issue(&res_to, "warning", "context", |_| true));
 
     // 2. Short val split still fails episodes_ok even when test split has a long 20-frame episode.
     let long_test_src = data.join("long_src");
     synth_arena(&long_test_src, 2, 19, false);
-    let long_manifest = WorldManifest::read_from(&long_test_src.join("world.yaml")).unwrap();
-    let long_shard = long_test_src.join(&long_manifest.splits.train[0]);
+    let long_shard = long_test_src
+        .join(&WorldManifest::read_from(&long_test_src.join("world.yaml")).unwrap().splits.train[0]);
     let short_val_long_test = data.join("short_val_long_test");
     synth_arena(&short_val_long_test, 4, 8, false);
     std::fs::copy(&long_shard, short_val_long_test.join("test_000.fep")).unwrap();
-    let mut m_sv = WorldManifest::read_from(&short_val_long_test.join("world.yaml")).unwrap();
-    m_sv.splits.test = vec!["test_000.fep".into()];
-    m_sv.write_to(&short_val_long_test.join("world.yaml")).unwrap();
-    let res_sv = compat(&mcp, "m16.folo", "short_val_long_test").await;
-    assert_mismatch(&res_sv, "episodes_ok");
+    edit_manifest(&short_val_long_test, |m| m.splits.test = vec!["test_000.fep".into()]);
+    assert_mismatch(&compat(&mcp, "m16.folo", "short_val_long_test").await, "episodes_ok");
 
     // 3. Train sidecar missing an episode or wrong frame count fails class_names_ok; val-only sidecar warns.
     let bad_sc_dir = data.join("bad_sidecar");
@@ -477,8 +467,7 @@ async fn compat_per_split_readiness_sidecar_alignment_actions_and_confine_edges(
     let first_key = sc.episodes.keys().next().unwrap().clone();
     sc.episodes.get_mut(&first_key).unwrap().pop();
     save_world_boxes(&bad_sc_dir, "train", &sc).unwrap();
-    let res_sc = compat(&mcp, "m4.folo", "bad_sidecar").await;
-    assert_mismatch(&res_sc, "class_names_ok");
+    assert_mismatch(&compat(&mcp, "m4.folo", "bad_sidecar").await, "class_names_ok");
 
     std::fs::remove_file(bad_sc_dir.join("train_boxes.json")).unwrap();
     let res_val_only = compat(&mcp, "m4.folo", "bad_sidecar").await;
@@ -492,19 +481,15 @@ async fn compat_per_split_readiness_sidecar_alignment_actions_and_confine_edges(
     let yml_dir = data.join("yml_ds");
     synth_arena(&yml_dir, 4, 8, true);
     std::fs::rename(yml_dir.join("world.yaml"), yml_dir.join("world.yml")).unwrap();
-    let res_yml = compat(&mcp, "m4.folo", "yml_ds").await;
-    assert_eq!(res_yml["compatible"], true);
+    assert_eq!(compat(&mcp, "m4.folo", "yml_ds").await["compatible"], true);
 
     // 5. Malformed action metadata (reversed continuous bounds) returns invalid_dataset under --confine.
-    let bad_bounds = data.join("bad_bounds");
-    std::fs::create_dir_all(&bad_bounds).unwrap();
-    std::fs::write(
-        bad_bounds.join("world.yaml"),
-        "format_version: 1\nstorage: packed\ncodec: png\nresolution: [32, 32]\nfps: 15.0\n\
+    write_file(
+        &data.join("bad_bounds/world.yaml"),
+        b"format_version: 1\nstorage: packed\ncodec: png\nresolution: [32, 32]\nfps: 15.0\n\
          action_space:\n  kind: continuous\n  dim: 1\n  names: [steer]\n  low: [1.0]\n  high: [-1.0]\n\
          has_rewards: false\nhas_dones: false\nsplits:\n  train: []\n  val: []\n  test: []\n",
-    )
-    .unwrap();
+    );
     expect_code(&mcp, COMPAT, pair("m4.folo", "bad_bounds"), "invalid_dataset").await;
 
     // 6. Whitespace-padded escaping split entry in world.yaml is blocked with path_outside_data_dir.
@@ -513,34 +498,26 @@ async fn compat_per_split_readiness_sidecar_alignment_actions_and_confine_edges(
     let pad_ds = data.join("padded_escape");
     std::fs::create_dir_all(&pad_ds).unwrap();
     let mut m_pad = WorldManifest::read_from(&outside_ds.join("world.yaml")).unwrap();
-    let out_shard_rel = m_pad.splits.train[0].clone();
-    m_pad.splits.train = vec![format!(" ../../out_ds/{out_shard_rel}")];
+    m_pad.splits.train = vec![format!(" ../../out_ds/{}", m_pad.splits.train[0])];
     m_pad.splits.val.clear();
     m_pad.write_to(&pad_ds.join("world.yaml")).unwrap();
     expect_code(&mcp, COMPAT, pair("m4.folo", "padded_escape"), "path_outside_data_dir").await;
 
     // 7. Loose frames dataset with out-of-range recorded action triggers action_space error.
     let loose_dir = data.join("loose_bad_act");
-    let ep_frames = loose_dir.join("train").join("ep000").join("frames");
-    std::fs::create_dir_all(&ep_frames).unwrap();
     let png = png_bytes(32, 32, [0; 3]);
     for fi in 0..6 {
-        std::fs::write(ep_frames.join(format!("{fi:06}.png")), &png).unwrap();
+        write_file(&loose_dir.join(format!("train/ep000/frames/{fi:06}.png")), &png);
     }
     let steps =
         (0..5).map(|i| if i == 2 { "{\"action\": 99}\n" } else { "{\"action\": 0}\n" }).collect::<String>();
-    std::fs::write(loose_dir.join("train").join("ep000").join("steps.jsonl"), steps).unwrap();
+    write_file(&loose_dir.join("train/ep000/steps.jsonl"), steps.as_bytes());
     let mut m_loose = WorldManifest::read_from(&ds_dir.join("world.yaml")).unwrap();
-    m_loose.storage = folo_data::world::WorldStorage::Frames;
-    m_loose.codec = folo_data::world::FrameCodec::Png;
-    m_loose.has_rewards = false;
-    m_loose.has_dones = false;
-    m_loose.splits.train = vec!["train".into()];
-    m_loose.splits.val.clear();
-    m_loose.splits.test.clear();
+    (m_loose.storage, m_loose.codec, m_loose.has_rewards, m_loose.has_dones) =
+        (folo_data::world::WorldStorage::Frames, folo_data::world::FrameCodec::Png, false, false);
+    (m_loose.splits.train, m_loose.splits.val, m_loose.splits.test) = (vec!["train".into()], vec![], vec![]);
     m_loose.write_to(&loose_dir.join("world.yaml")).unwrap();
-    let res_loose = compat(&mcp, "m4.folo", "loose_bad_act").await;
-    assert_mismatch(&res_loose, "action_space_ok");
+    assert_mismatch(&compat(&mcp, "m4.folo", "loose_bad_act").await, "action_space_ok");
 
     // 8. Symlinked model, shard, and box sidecar pointing outside --data-dir are blocked (Unix).
     #[cfg(unix)]

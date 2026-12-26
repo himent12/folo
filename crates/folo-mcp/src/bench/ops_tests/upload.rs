@@ -2,6 +2,7 @@
 //! loopback server.
 
 use super::*;
+use crate::test_support::assert_hint;
 
 fn submit(url: &str, id: &str, name: &str, file: &Path) -> Result<BenchEntry, Error> {
     http(url).submit_in(id, name.into(), true, file, THREE, &AtomicBool::new(false))
@@ -28,12 +29,6 @@ fn submit_recs(
 }
 fn hint(e: &Error) -> &str {
     e.body.hint.as_deref().unwrap_or_default()
-}
-fn assert_hint(e: &Error, needles: &[&str]) {
-    let h = hint(e);
-    for n in needles {
-        assert!(h.contains(n), "missing {n:?} in {e:?}");
-    }
 }
 fn bad_file(dir: &Path) -> PathBuf {
     write_jsonl(dir, "bad.jsonl", &["1", "2", "3", "99"].map(|i| format!(r#"{{"image":"{i}","boxes":[]}}"#)))

@@ -7,7 +7,7 @@ use std::path::{Component, Path, PathBuf};
 
 use http::StatusCode;
 
-use crate::errors::{Error, invalid_arguments};
+use crate::errors::{Error, forbidden_outside, invalid_arguments, io_error, path_not_found};
 
 /// Largest number of images `predict_batch` accepts (after glob expansion).
 pub const MAX_BATCH: usize = 256;
@@ -63,13 +63,13 @@ impl PathPolicy {
     pub fn open_confined_file(&self, path: &Path, extra_root: Option<&Path>) -> Result<ConfinedFile, Error> {
         let data_root = if self.confine { Some(self.canonical_root()?) } else { None };
         let extra_canon = match extra_root {
-            Some(r) => Some(std::fs::canonicalize(r).map_err(|_| missing_path_err(r))?),
+            Some(r) => Some(std::fs::canonicalize(r).map_err(|_| path_not_found(r))?),
             None => None,
         };
         let open_path = if let Some(ref root) = data_root {
             match check_confined(root, path)? {
                 Some(canon) => canon,
-                None => return Err(missing_path_err(path)),
+                None => return Err(path_not_found(path)),
             }
         } else {
             path.to_path_buf()
@@ -77,7 +77,7 @@ impl PathPolicy {
         if let Some(ref eroot) = extra_canon {
             let canon = std::fs::canonicalize(&open_path).map_err(|e| {
                 if e.kind() == std::io::ErrorKind::NotFound {
-                    missing_path_err(path)
+                    path_not_found(path)
                 } else {
                     path_outside_error(eroot, path)
                 }
@@ -91,22 +91,14 @@ impl PathPolicy {
         }
         let file = std::fs::File::open(&open_path).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
-                missing_path_err(path)
+                path_not_found(path)
             } else {
-                Error::new(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "io_error",
-                    format!("cannot open {}: {e}", folo_api::json::path(path)),
-                )
+                io_error(format!("cannot open {}: {e}", folo_api::json::path(path)))
             }
         })?;
-        let md = file.metadata().map_err(|e| {
-            Error::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "io_error",
-                format!("cannot stat {}: {e}", folo_api::json::path(path)),
-            )
-        })?;
+        let md = file
+            .metadata()
+            .map_err(|e| io_error(format!("cannot stat {}: {e}", folo_api::json::path(path))))?;
         if !md.is_file() {
             return Ok(ConfinedFile::NotRegularFile(open_path));
         }
@@ -125,7 +117,7 @@ impl PathPolicy {
         if !self.confine {
             return Ok(joined);
         }
-        let canon = std::fs::canonicalize(&joined).map_err(|_| missing_path_err(&joined))?;
+        let canon = std::fs::canonicalize(&joined).map_err(|_| path_not_found(&joined))?;
         outside_error(&self.canonical_root()?, &canon)?;
         Ok(canon)
     }
@@ -139,7 +131,7 @@ impl PathPolicy {
         }
         Ok(match check_confined(&self.canonical_root()?, &joined)? {
             Some(canon) => BatchPath::Ready(canon),
-            None => BatchPath::Missing(missing_path_err(&joined)),
+            None => BatchPath::Missing(path_not_found(&joined)),
         })
     }
 
@@ -253,21 +245,7 @@ fn verify_opened_handle_inside(
         outside_error(root, &fd_canon)?;
         Ok(())
     }
-    #[cfg(all(unix, not(target_os = "linux")))]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let _ = file;
-        let canon_after =
-            std::fs::canonicalize(opened_path).map_err(|_| path_outside_error(root, opened_path))?;
-        outside_error(root, &canon_after)?;
-        let lstat =
-            std::fs::symlink_metadata(&canon_after).map_err(|_| path_outside_error(root, opened_path))?;
-        if lstat.file_type().is_symlink() || lstat.dev() != md.dev() || lstat.ino() != md.ino() {
-            return Err(path_outside_error(root, opened_path));
-        }
-        Ok(())
-    }
-    #[cfg(not(unix))]
+    #[cfg(not(target_os = "linux"))]
     {
         let _ = (file, md);
         let canon_after =
@@ -275,7 +253,14 @@ fn verify_opened_handle_inside(
         outside_error(root, &canon_after)?;
         let lstat =
             std::fs::symlink_metadata(&canon_after).map_err(|_| path_outside_error(root, opened_path))?;
-        if lstat.file_type().is_symlink() {
+        #[cfg(unix)]
+        let bad = {
+            use std::os::unix::fs::MetadataExt;
+            lstat.file_type().is_symlink() || lstat.dev() != md.dev() || lstat.ino() != md.ino()
+        };
+        #[cfg(not(unix))]
+        let bad = lstat.file_type().is_symlink();
+        if bad {
             return Err(path_outside_error(root, opened_path));
         }
         Ok(())
@@ -298,14 +283,6 @@ fn check_confined(root: &Path, path: &Path) -> Result<Option<PathBuf>, Error> {
     let target = resolve_nonexistent(path, 0).ok_or_else(|| path_outside_error(root, path))?;
     outside_error(root, &target)?;
     Ok(None)
-}
-
-fn missing_path_err(path: &Path) -> Error {
-    Error::new(
-        StatusCode::NOT_FOUND,
-        "path_not_found",
-        format!("{} does not exist", folo_api::json::path(path)),
-    )
 }
 
 /// Strips a Windows drive or UNC `\\?\` verbatim prefix before `Path::components()` so `.`, `..`, and `/` parse
@@ -751,12 +728,11 @@ impl GlobWalker<'_> {
 }
 
 fn path_outside_error(root: &Path, path: &Path) -> Error {
-    Error::new(
-        StatusCode::FORBIDDEN,
-        "path_outside_data_dir",
-        format!("{} is outside the data dir {}", folo_api::json::path(path), folo_api::json::path(root)),
-    )
-    .hint(CONFINE_HINT)
+    forbidden_outside(format!(
+        "{} is outside the data dir {}",
+        folo_api::json::path(path),
+        folo_api::json::path(root)
+    ))
 }
 
 fn outside_error(root: &Path, canon: &Path) -> Result<(), Error> {
