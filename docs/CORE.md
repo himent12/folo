@@ -610,8 +610,9 @@ and SiLU for one or two images. A two-image batch shares one weight snapshot,
 splits the workers between the images and expands both prefixes together.
 When a full-width output has fewer coarse sites than output channels, the
 ordinary projection avoids the extra snapshot. For one image on more than
-four workers, a partial coarse block needs at least one preceding full block
-and 256 coarse sites to justify the extra synchronization.
+four workers, splitting a dot product across grids in a wide projection
+requires at least one complete coarse block. Both short and wide projections
+release their input guards before scheduling parallel work.
 
 Set `FOLO_BENCH_WIDE=1` for additional v1 and v2 shapes in the
 `pyramid` benchmark. Add `FOLO_BENCH_BATCH=2` to measure two images. Each case checks the output bits against explicit

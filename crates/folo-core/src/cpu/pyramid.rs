@@ -5,8 +5,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::gemm::{self, BiasAct, KC, Operand, Strided};
-use super::{PooledSlice, alloc_uninit, contiguous_f32, f32s, pool, recycle, snapshot_into};
-use crate::ops::with_views_of;
+use super::{PooledSlice, alloc_uninit, f32s, pool, recycle, snapshot_into};
 use crate::{DType, Result, Tensor, UnaryOp};
 
 // Splitting a parallel GEMM introduces an extra synchronization. Require at
@@ -64,30 +63,33 @@ pub fn try_project_upcat2x(
     if !worth_splitting(out, n, lo, cin, threads) {
         return Ok(None);
     }
-    with_views_of(ts, |[x, y, wt, b]| {
-        let x = contiguous_f32(&x, "project_upcat2x")?;
-        let y = contiguous_f32(&y, "project_upcat2x")?;
-        let wt = contiguous_f32(&wt, "project_upcat2x")?;
-        let b = contiguous_f32(&b, "project_upcat2x")?;
-        let mut prefix = alloc_uninit(out * h * w);
-        let a = Strided::lhs(&wt, 0, cin, 1);
-        let rhs = Strided::rhs(&x, 0, h * w, 1);
-        gemm::gemm_ex(out, h * w, lo, &a, &rhs, &mut prefix, h * w, false, threads, None);
-        let mut dst = pool::upsample_nearest2d(&prefix, (out, h, w), [2, 2]);
-        recycle(prefix);
-        let a = Strided::lhs(&wt, lo, cin, 1);
-        let rhs = Strided::rhs(&y, 0, n, 1);
-        let epi = BiasAct { bias: Some(&b), act };
-        // A complete block is normally rounded separately, then added to the
-        // preceding partial sum. Inside a block the suffix must instead start
-        // with the partial sum in the accumulator, before its first FMA.
-        if lo == KC {
-            gemm::gemm_ex(out, n, hi, &a, &rhs, &mut dst, n, true, threads, Some(epi));
-        } else {
-            gemm::gemm_continue(out, n, hi, &a, &rhs, &mut dst, threads, epi);
-        }
-        Tensor::from_vec(dst, [1, out, fh, fw]).map(Some)
-    })
+    let Some(ProjectionInputs { x, y, wt, b, .. }) = projection_inputs(coarse, fine, None, weight, bias)?
+    else {
+        return Ok(None);
+    };
+    let failed = AtomicBool::new(false);
+    let mut prefix = alloc_uninit(out * h * w);
+    let a = Strided::lhs(&wt, 0, cin, 1);
+    let rhs = x.rhs(0, h * w, &failed);
+    gemm::gemm_ex(out, h * w, lo, &a, &rhs, &mut prefix, h * w, false, threads, None);
+    let mut dst = pool::upsample_nearest2d(&prefix, (out, h, w), [2, 2]);
+    recycle(prefix);
+    let a = Strided::lhs(&wt, lo, cin, 1);
+    let rhs = y.rhs(0, n, &failed);
+    let epi = BiasAct { bias: Some(&b), act };
+    // A complete block is normally rounded separately, then added to the
+    // preceding partial sum. Inside a block the suffix must instead start
+    // with the partial sum in the accumulator, before its first FMA.
+    if lo == KC {
+        gemm::gemm_ex(out, n, hi, &a, &rhs, &mut dst, n, true, threads, Some(epi));
+    } else {
+        gemm::gemm_continue(out, n, hi, &a, &rhs, &mut dst, threads, epi);
+    }
+    if failed.into_inner() {
+        recycle(dst);
+        return Ok(None);
+    }
+    Tensor::from_vec(dst, [1, out, fh, fw]).map(Some)
 }
 
 // Keep contiguous feature maps in place. Each GEMM packing task takes a
@@ -156,7 +158,7 @@ impl Operand for GridRhs<'_> {
     }
 }
 
-const OP: &str = "project_upcat2x_silu";
+const OP: &str = "project_upcat2x";
 
 struct ProjectionInputs<'a> {
     x: Grid<'a>,
@@ -335,7 +337,7 @@ pub fn try_project_upcat2x_silu(
     // Packing and expanding compete with the saved products on small grids.
     // A full-width output can cost more to snapshot than its coarse feature
     // map. An unfinished dot also needs a separate pass on the fine grid.
-    if (out == lo && area < out) || (batch == 1 && threads > 4 && partial != 0 && (full == 0 || area < KC)) {
+    if (out == lo && area < out) || (batch == 1 && threads > 4 && full == 0) {
         return Ok(None);
     }
     let Some(ProjectionInputs { x, y, wt, b, tail }) = projection_inputs(coarse, fine, detail, weight, bias)?
@@ -559,8 +561,14 @@ mod tests {
             assert!(try_join(256, 64).is_none()); // Detail would share a skip block.
             assert!(try_join(gemm::MIN_SPLIT_K - 384, 0).is_none());
             assert!(try_join(256, 0).is_some());
+            let narrow = low.narrow(1, 0, KC).unwrap();
+            let weight = Tensor::zeros([32, KC + 128, 1, 1]);
+            let fine = skip(128);
+            let short = || try_project_upcat2x_silu(&narrow, &fine, None, &weight, &bias).unwrap();
+            assert!(short().is_some());
             let _writer = bias.cell().write();
             assert!(try_join(256, 0).is_none());
+            assert!(short().is_none());
         });
     }
 
