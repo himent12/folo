@@ -817,3 +817,76 @@ fn folo2_new_run_colab_swarm_list_filters_int8_cli_arch_caches_and_models_compar
     });
     h.check(|t| t.page_max_y() > 0.0);
 }
+
+#[test]
+fn replacement_checkpoint_refreshes_evaluation_and_drops_calibrated_cutoffs() {
+    let id = "m_31aa";
+    let mut h = AppHarness::open_live(mock(), 960., 620., crate::theme::Mode::Dark);
+    h.nav(Route::Model(id.into()));
+    h.activate_settle("pr-calibrate-thresholds");
+    h.assert_mounted(&["pr-copy-thresholds"]);
+    // A change to another checkpoint must preserve this calibration.
+    h.mutate(|t| t.model_item_mut("m_31ab").bytes += 1);
+    h.refresh_lists();
+    h.settle();
+    h.assert_mounted(&["pr-copy-thresholds"]);
+    h.mutate_settle(|t| t.toasts.clear());
+    h.capture_live("model-calibrated");
+
+    let mut metrics = h.read(|t| t.store.model(id).unwrap().metrics.unwrap());
+    metrics.map50 = 0.81;
+    metrics.map50_95 = 0.53;
+    metrics.best_f1_conf = Some(0.61);
+    let replacement = Arc::new(MockBackend::new(4200, true).with_model_metrics(id, metrics));
+    let expected = replacement.model_eval(id).unwrap();
+    h.mutate(|t| t.store.api = replacement);
+    h.refresh_lists();
+    h.settle();
+    h.capture_live("model-replaced");
+    h.read(|t| {
+        assert_eq!(t.store.model(id).unwrap().metrics, Some(metrics));
+        let ev = t.store.evals[id].ready().unwrap();
+        assert_eq!(ev.best_f1_conf, expected.best_f1_conf);
+        assert_eq!(ev.per_class, expected.per_class);
+        assert!(!t.store.calibrations.contains_key(id));
+    });
+    h.assert_unmounted(&["pr-copy-thresholds"]);
+    h.activate_settle("pr-open-playground");
+    h.check(|t| t.play_conf == 0.61 && t.play_thresholds.per_class.is_empty());
+}
+
+#[test]
+fn replacement_checkpoint_rejects_old_evaluation_and_calibration_in_flight() {
+    let (api, mut h) = AppHarness::open_mock();
+    let id = "m_31aa";
+    let mut metrics = h.read(|t| t.store.model(id).unwrap().metrics.unwrap());
+    metrics.best_f1_conf = Some(0.61);
+    let replacement = Arc::new(MockBackend::new(4200, true).with_model_metrics(id, metrics));
+    let eval = h.hold_step(&api, "model_eval", |t, _, cx| t.ensure_eval(id, cx));
+    let cal = api.hold("val_thresholds");
+    let calibrate = |t: &mut FoloApp, cx: &mut folo_ui::Context<FoloApp>| {
+        t.calibrate_model_thresholds(id.into(), "ds_8f2c".into(), Split::Val, cx);
+    };
+    h.step_cx(2, calibrate);
+    cal.wait_held();
+    h.step_cx(2, |t, cx| {
+        t.store.api = replacement.clone();
+        t.refresh_lists(cx);
+    });
+    h.step_read(2, |t| {
+        assert!(!t.store.evals.contains_key(id));
+        assert!(!t.store.calibrations.contains_key(id));
+    });
+    h.step_cx(2, |t, cx| t.ensure_eval(id, cx));
+    let fresh = replacement.hold("val_thresholds");
+    h.step_cx(3, calibrate);
+    fresh.wait_held();
+    drop((eval, cal));
+    h.app.run_until_held(1);
+    h.step_read(1, |t| {
+        assert_eq!(t.store.evals[id].ready().unwrap().best_f1_conf, Some(0.61));
+        assert!(t.store.calibrations[id].is_loading());
+    });
+    h.release(fresh);
+    h.check(|t| t.store.calibrations[id].ready().unwrap().global.best_conf == 0.61);
+}

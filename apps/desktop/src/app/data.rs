@@ -353,13 +353,16 @@ impl FoloApp {
         if !self.store.evals.get(id).is_none_or(|l| l.needs_fetch()) {
             return;
         }
+        let ticket = self.list_tickets.model_report_ticket(id);
         self.store.evals.insert(id.to_string(), Load::Loading);
         let (a, b) = (id.to_string(), id.to_string());
         self.fetch(
             cx,
             move |api| api.model_eval(&a),
             move |this, r, _| {
-                this.store.evals.insert(b, r.into());
+                if this.list_tickets.model_report_current(&b, ticket) {
+                    this.store.evals.insert(b, r.into());
+                }
             },
         );
     }

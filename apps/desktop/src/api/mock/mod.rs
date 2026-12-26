@@ -786,6 +786,11 @@ impl MockBackend {
         self.faults.data_dir = Some(dir.into());
         self
     }
+    /// Simulate a new checkpoint under an existing model id.
+    pub fn with_model_metrics(mut self, id: &str, metrics: ModelMetrics) -> Self {
+        self.models.iter_mut().find(|m| m.id == id).unwrap().metrics = Some(metrics);
+        self
+    }
     pub fn with_more_val_images(mut self, id: &str, n: usize) -> Self {
         let f = self.dataset_mut(id);
         let (last, start) = (f.images.last().cloned().expect("an image"), f.images.len());

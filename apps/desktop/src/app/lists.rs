@@ -27,6 +27,7 @@ pub struct ListTickets {
     seq: u64,
     installed: [u64; 3],
     changed: [u64; 3],
+    model_reports: std::collections::HashMap<String, u64>,
     detail_installed: std::collections::HashMap<String, u64>,
     detail_in_flight: std::collections::HashMap<String, u64>,
     in_flight: [Vec<u64>; 3],
@@ -40,6 +41,19 @@ impl ListTickets {
     }
     pub fn list_installed(&self, list: List) -> u64 {
         self.installed[list as usize]
+    }
+    /// Evaluation and calibration share a ticket for the current version of a checkpoint.
+    pub(super) fn model_report_ticket(&mut self, id: &str) -> u64 {
+        if let Some(&ticket) = self.model_reports.get(id) {
+            return ticket;
+        }
+        let ticket = self.ask();
+        self.model_reports.insert(id.into(), ticket);
+        ticket
+    }
+    /// Whether a result still belongs to the checkpoint in the model list.
+    pub(super) fn model_report_current(&self, id: &str, ticket: u64) -> bool {
+        self.model_reports.get(id) == Some(&ticket)
     }
     pub fn start_detail(&mut self, id: &str) -> u64 {
         let ticket = self.ask();
@@ -103,6 +117,9 @@ impl ListTickets {
         self.changed(list);
         self.in_flight[list as usize].clear();
         self.retrying[list as usize] = 0;
+        if list == List::Models {
+            self.model_reports.clear();
+        }
         if list == List::Datasets {
             self.detail_installed.clear();
             self.detail_in_flight.clear();
@@ -349,6 +366,15 @@ impl FoloApp {
             for (id, name) in gone_from(self.store.models.ready(), &models, |m| (&m.id, &m.name)) {
                 self.removed_elsewhere(&id, name, cx);
             }
+            // A resumed run or an overwritten file can publish new weights under the same id.
+            // Drop cached reports and ignore outstanding reads for that checkpoint.
+            let old = self.store.models.ready();
+            let unchanged = |id: &str| {
+                old.and_then(|list| list.iter().find(|m| m.id == id)).is_some_and(|m| models.contains(m))
+            };
+            self.store.evals.retain(|id, _| unchanged(id));
+            self.store.calibrations.retain(|id, _| unchanged(id));
+            self.list_tickets.model_reports.retain(|id, _| unchanged(id));
             self.store.models = Load::Ready(models);
             self.close_menus();
         }

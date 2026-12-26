@@ -394,6 +394,7 @@ impl Backend for MockBackend {
             confusion[t][n] = left;
             confusion[n][t] = (count as f32 * (1.0 - per_class[t].precision) * 0.6) as u32;
         }
+        self.hold_point("model_eval");
         Ok(ModelEval {
             pr,
             confusion,
@@ -469,6 +470,7 @@ impl Backend for MockBackend {
                 recall: gr,
             }
         };
+        self.hold_point("val_thresholds");
         Ok(Some(folo_vision::ThresholdCalibration { global, per_class, macro_f1 }))
     }
 

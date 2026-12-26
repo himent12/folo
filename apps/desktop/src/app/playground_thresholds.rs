@@ -308,13 +308,15 @@ impl FoloApp {
         if self.hold_loading || matches!(self.store.calibrations.get(&model_id), Some(Load::Loading)) {
             return;
         }
+        let ticket = self.list_tickets.model_report_ticket(&model_id);
         self.store.calibrations.insert(model_id.clone(), Load::Loading);
         let mid = model_id.clone();
         self.fetch(
             cx,
             move |api| api.val_thresholds(&mid, &dataset_id, split),
             move |this, r, cx| {
-                if this.store.model(&model_id).is_none()
+                if !this.list_tickets.model_report_current(&model_id, ticket)
+                    || this.store.model(&model_id).is_none()
                     || !matches!(this.store.calibrations.get(&model_id), Some(Load::Loading))
                 {
                     return;
