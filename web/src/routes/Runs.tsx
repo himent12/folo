@@ -4,16 +4,20 @@ import Box from '$icons/box';
 import CircleStop from '$icons/circle-stop';
 import GitCompare from '$icons/git-compare-arrows';
 import Plus from '$icons/plus';
+import RefreshCwOff from '$icons/refresh-cw-off';
 import ScanSearch from '$icons/scan-search';
 import Search from '$icons/search';
 import Trash from '$icons/trash-2';
 import X from '$icons/x';
 import { computed, css, effect, For, MediaQuery, onCleanup, signal, untrack } from 'fw';
+import { ApiError } from '$lib/api/client';
+import { asOf } from '$lib/api/freshness';
 import { hub } from '$lib/api/index';
 import { modelsResource } from '$lib/api/models';
-import { runProgress, trainingSeconds } from '$lib/api/progress';
+import { runProgress, trainingSeconds, workerSilent } from '$lib/api/progress';
 import { hasFeature, queuePlace, withQueueMove } from '$lib/api/queue';
 import { Resource } from '$lib/api/resource';
+import { raceAbort } from '$lib/api/share';
 import type { Model, QueueRequest, Run } from '$lib/api/types';
 import RunSpark from '$lib/charts/RunSpark';
 import { media } from '$lib/design/tokens';
@@ -48,6 +52,7 @@ import { tooltip } from '$lib/ui/tooltip';
 import FirstStepAction, { firstStepHref, firstStepLabel, noDatasetsYet, refreshOnDatasetChange } from './firstStep';
 import { followNewDatasets } from './overview/newDatasets';
 import { exactTime, focusInput, tickingNow, useAnnounce, useFilterStatus, useSyncedList } from './routeUi';
+import Callout from './run/Callout';
 import { moveQueued, queueItems, REMOVE_LABEL } from './run/queueState';
 import { ACTIVE } from './run/runModel';
 import StopRun, { DeleteRun, RemoveQueuedDialog } from './run/StopRun';
@@ -68,11 +73,27 @@ const SKELETON_CELLS: Array<{ cls?: string; w?: string; prog?: boolean }> = [
   { cls: 'r cq-dur', w: '48px' }, { cls: 'r cq-created', w: '56px' }, { cls: 'act' },
 ];
 
+// A pending read blocks subsequent polls. Bound this page's wait even when a shared
+// request outlives our subscription, and report timeout as a failure, not cancellation.
+async function fetchRuns(signal: AbortSignal) {
+  const deadline = new AbortController();
+  const read = AbortSignal.any([signal, deadline.signal]);
+  const timer = setTimeout(() => deadline.abort(), 10_000);
+  try {
+    return await raceAbort(hub.api.runs(read), read);
+  } catch (error) {
+    if (deadline.signal.aborted) throw new ApiError(0, 'timeout', 'The run list took too long to load.', null, 'GET /api/runs');
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export default function Runs() {
   setCrumbs({ label: 'Runs' });
   ownCreateAction();
 
-  const runs = new Resource((s) => hub.api.runs(s), { poll: 3000, startFrom: () => watched.source });
+  const runs = new Resource(fetchRuns, { poll: 3000, startFrom: () => watched.source });
   const datasets = new Resource((s) => hub.api.datasets(s));
   const noDatasets = computed(() => noDatasetsYet(datasets.data));
   refreshOnDatasetChange(datasets);
@@ -137,6 +158,20 @@ export default function Runs() {
   const sortBy = (k: SortKey) => (sortKey.peek() === k ? sortDir.set(sortDir.peek() === 'asc' ? 'desc' : 'asc') : (sortKey.set(k), sortDir.set('desc')));
   const dirOf = (k: SortKey) => (sortKey.get() === k ? sortDir.get() : null);
   const now = tickingNow();
+  // A health probe can restore connectivity while the replacement list is still pending.
+  // Only a successful Runs read advances committedSeq, even when the rows are unchanged.
+  const offlineCommit = signal<number | null>(null);
+  effect(() => { if (hub.offline) offlineCommit.set(runs.committedSeq); });
+  const heldSince = computed(() => runs.stale !== undefined || offlineCommit.get() === runs.committedSeq ? runs.updated : null);
+  // Creation and snapshot ages keep ticking. Training time advances only on a fresh list.
+  const trainingNow = computed(() => heldSince.get() ?? Math.max(now.get(), runs.updated ?? 0));
+  const heldLabel = (r: Run) => heldSince.get() !== null && ACTIVE.includes(r.status) ? `Last known: ${statusWord(r)}` : undefined;
+  const phoneStatus = (r: Run) => {
+    const place = placeOf(r);
+    if (place === null) return heldLabel(r) ?? statusWord(r);
+    return heldSince.get() !== null ? `Last known: ${queuePlace(place)}` : queuePlace(place);
+  };
+  const progressHeld = (r: Run) => heldSince.get() !== null || workerSilent(r);
   const picking = signal(false), choosing = computed(() => picking.get() || selected.get().length > 0);
   const searchEl = signal<HTMLInputElement | undefined>(undefined);
   const { liveNote, announce } = useAnnounce();
@@ -168,7 +203,7 @@ export default function Runs() {
   });
   const shown = computed(() => {
     const list = filtered.get(), key = sortKey.get();
-    return sortRuns(list, key, sortDir.get(), key === 'duration' && list.some((r) => !!r.started && !r.finished) ? now.get() : 0);
+    return sortRuns(list, key, sortDir.get(), key === 'duration' && list.some((r) => !!r.started && !r.finished) ? trainingNow.get() : 0);
   });
   const emptySummary = computed(() => emptyFilterSummary({ filter: filter.get(), q: query.get() }));
   const filterStatus = useFilterStatus({
@@ -180,7 +215,7 @@ export default function Runs() {
   const staticTrained = computed(() => (runs.data ?? []).reduce((s, r) => s + (r.started && r.finished ? (trainingSeconds(r, 0) ?? 0) : 0), 0));
   const trained = computed(() => {
     const live = liveDurationRuns.get();
-    return live.length ? live.reduce((s, r) => s + (trainingSeconds(r, now.get()) ?? 0), staticTrained.get()) : staticTrained.get();
+    return live.length ? live.reduce((s, r) => s + (trainingSeconds(r, trainingNow.get()) ?? 0), staticTrained.get()) : staticTrained.get();
   });
   const facts = computed<string[] | null>(() => {
     const all = runs.data;
@@ -241,6 +276,11 @@ export default function Runs() {
           </>
         )}
       >
+        {heldSince.get() !== null ? (
+          <Callout tone="warning" icon={RefreshCwOff} title="Runs not refreshing" actions={() => <Button size="sm" onclick={() => void runs.refresh()}>Retry</Button>}>
+            {`Last updated ${asOf(heldSince.get()!, now.get())}.`}
+          </Callout>
+        ) : null}{' '}
         <div class="list-toolbar">
           <div class="lt-filter">
             <Segmented label="Filter runs by status" bind:value={filter} disabled={!filterable.get()} options={FILTERS.map((f) => ({ ...f, meta: runs.data?.length ? String(count(f.value)) : undefined }))} />
@@ -272,11 +312,11 @@ export default function Runs() {
                           {rowCheck(r, 'r-check')}{' '}
                           <a class="r-main" href={href(`/runs/${r().id}`)}>
                             <span class="r-text">
-                              <span class="r-name"><StatusBadge run={r()} plain dotOnly /><span class="name truncate" title={r().name}>{r().name}</span></span>{' '}
+                              <span class="r-name"><StatusBadge run={r()} lastKnown={heldLabel(r())} plain dotOnly /><span class="name truncate" title={r().name}>{r().name}</span></span>{' '}
                               {cause() ? <span class="r-cause" data-fact>{cause()}</span> : null}{' '}
                               <span class="r-meta num">
                                 <Meta>
-                                  {!cause() ? <span>{placeOf(r()) !== null ? queuePlace(placeOf(r()) ?? 0) : statusWord(r())}</span> : null}
+                                  {!cause() ? <span>{phoneStatus(r())}</span> : null}
                                   <span>{r().epoch} / {r().epochs}</span>
                                   {!choosing.get() ? <span class="truncate" title={datasetName(r())}>{datasetName(r())}</span> : null}
                                 </Meta>
@@ -288,7 +328,7 @@ export default function Runs() {
                             </span>
                           </a>{' '}
                           {!choosing.get() && menuSlot.get() ? <span class="r-menu">{items.get().length ? <Menu label={menuLabel(r())} items={items.get()} variant="ghost" fixed /> : null}</span> : null}{' '}
-                          {r().status === 'running' ? <span class="r-prog" aria-hidden="true" style:transform={`scaleX(${runProgress(r())})`}></span> : null}
+                          {r().status === 'running' ? <span class="r-prog" class:held={progressHeld(r())} aria-hidden="true" style:transform={`scaleX(${runProgress(r())})`}></span> : null}
                         </li>
                       );
                     }}
@@ -349,6 +389,7 @@ export default function Runs() {
                     <For each={shown.get()} key={(r) => r.id}>
                       {(r) => {
                         const on = () => selected.get().includes(r().id), from = computed(() => origin(r().config.weights, modelById.get())), items = computed(() => rowItems(r()));
+                        const elapsed = computed(() => trainingSeconds(r(), r().started && !r().finished ? trainingNow.get() : 0));
                         return (
                           <tr class="link" class:on={on()} data-row data-id={r().id} aria-label={r().name} onclick={() => router.go(`/runs/${r().id}`)}>
                             <td class="check" onclick={(e) => e.stopPropagation()}>{rowCheck(r, 'hit')}</td>
@@ -364,20 +405,20 @@ export default function Runs() {
                             </td>
                             <td class="cq-ctx muted" title={startedFrom(from.get())}><Ident value={r().config.arch} /></td>
                             <td class="cq-ctx muted"><span class="cell-cut" title={datasetName(r())}>{datasetName(r())}</span></td>
-                            <td use:tooltip={failureCause(r())}><StatusBadge run={r()} plain /></td>
+                            <td class:held-status={!!heldLabel(r())} use:tooltip={failureCause(r())}><StatusBadge run={r()} lastKnown={heldLabel(r())} plain /></td>
                             <td>
                               {placeOf(r()) !== null ? (
                                 <span class="prog place">{queuePlace(placeOf(r()) ?? 0)}</span>
                               ) : (
                                 <div class="prog">
-                                  <Progress value={runProgress(r())} size="xs" tone={r().status === 'running' ? 'accent' : 'neutral'} label={`${r().name} progress`} />{' '}
+                                  <Progress value={runProgress(r())} size="xs" tone={r().status === 'running' && !progressHeld(r()) ? 'accent' : 'neutral'} label={`${r().name} progress`} />{' '}
                                   <span class="num muted">{`${r().epoch} / ${r().epochs}`}</span>
                                 </div>
                               )}
                             </td>
                             <td class="r num best" title={r().best ? `Best at epoch ${r().best!.epoch}` : undefined}>{r().best ? metric(r().best!.map50_95) : <NoValue />}</td>
-                            <td class="cq-trend"><RunSpark run={r()} width={96} /></td>
-                            <td class="r num muted cq-dur">{trainingSeconds(r(), now.get()) === null ? <NoValue /> : duration(trainingSeconds(r(), now.get()))}</td>
+                            <td class="cq-trend"><RunSpark run={r()} held={progressHeld(r())} width={96} /></td>
+                            <td class="r num muted cq-dur">{elapsed.get() === null ? <NoValue /> : duration(elapsed.get())}</td>
                             <td class="r muted cq-created"><time datetime={r().created} title={exactTime(r().created)}>{ago(r().created, now.get())}</time></td>
                             <td class="act" onclick={(e) => e.stopPropagation()}>{items.get().length ? <Menu label={menuLabel(r())} items={items.get()} variant="ghost" fixed /> : null}</td>
                           </tr>
@@ -424,6 +465,7 @@ css`
     .runs .check { width: 44px; } .runs .check input { opacity: 1; }
     .hit { position: static; min-height: 48px; } .runs input[type='checkbox'] { width: 20px; height: 20px; } .runs td { height: 48px; }
   }
+  .runs .held-status { font-size: var(--type-sm-size); line-height: var(--type-sm-line); padding-right: var(--space-1); }
   .runs .name { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .cell-cut { display: block; overflow: hidden; text-overflow: ellipsis; }
   .prog { display: flex; align-items: center; gap: var(--space-3); width: 120px; }
@@ -471,6 +513,7 @@ css`
     .r-age { font-size: var(--type-sm-size); color: var(--text-tertiary); }
     .sk .r-text { gap: var(--space-2); }
     .r-end { flex-shrink: 0; display: grid; justify-items: end; gap: 2px; }
+    .r-prog.held { background: var(--text-tertiary); }
     .r-prog { position: absolute; left: 0; right: 0; bottom: -1px; height: 2px; transform-origin: left; background: var(--accent-line); }
   }
 `;

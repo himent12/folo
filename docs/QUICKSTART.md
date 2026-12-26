@@ -242,6 +242,9 @@ folo serve                      # http://127.0.0.1:7878
 - **Train and inspect.** Open a dataset and choose **Train on this dataset**. Follow validation scores on Overview.
   **So far** focuses on measured epochs. **All** shows the planned run. Open the run for validation samples,
   per-class mAP and logs, then try a saved model on a new image in the Playground.
+- **Check run status.** If Studio cannot refresh **Runs**, it shows when the list last updated and marks
+  active runs as **Last known**. Durations, their sort order and total training time stay at that update.
+  Training may still be running. Studio retries automatically, or you can choose **Retry**.
 - **Compare runs.** Select two to four runs and choose a baseline. Export a CSV or copy the comparison
   as Markdown. The baseline comes first. Check the effective batch size, warmup, seed and other
   settings before interpreting a difference. A blank metric means the value is unavailable.
