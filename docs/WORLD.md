@@ -780,6 +780,11 @@ recurrent memory at zero for stateful models, matching truncated BPTT windows) s
 capture late-episode terminations without altering horizon visual metrics or double-counting overlapping
 transitions; when no natural terminations occur or are predicted, `done_f1` is reported as `None`.
 
+In Studio, the **World Models** rollout charts leave a gap when an evaluation reports
+[`null` PSNR](API.md#world-models), for example when the prediction error is exactly zero.
+The gap stays visible when a long run is downsampled. Epochs without a scheduled rollout
+evaluation leave the line between measurements intact.
+
 `WorldEvalConfig::eval_batch_size` (default `4`, serde-backwards-compatible) batches multi-episode rollouts,
 counterfactual ACS pairs (with exact per-pair Common Random Numbers), 1-step dataset ACS probes, and
 latent-only (`decode_frames = false`) terminal-aligned probes over `BatchedRolloutEngine`'s shared GPU core

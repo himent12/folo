@@ -112,11 +112,16 @@ export default function LineChart(props: LineChartProps) {
   const event = computed(() => eventOf(p.xEvent, mark.get(), xExtent.get(), x.get(), width.get(), margin.get()));
 
   const keyed = computed(() => visible.get().filter((s) => !s.ghost && !s.context && !s.lower));
-  const finiteKeyed = computed(() =>
-    keyed.get().map((s) => (s.points.every((pt) => Number.isFinite(pt.x) && Number.isFinite(pt.y)) ? s : { ...s, points: s.points.filter((pt) => Number.isFinite(pt.x) && Number.isFinite(pt.y)) })),
+  // A missing y still occupies its x for hover and pins. Only keyboard
+  // navigation skips those stops to land on an actual reading.
+  const byX = computed(() =>
+    keyed.get().map((s) => s.points.every((pt) => Number.isFinite(pt.x)) ? s : { ...s, points: s.points.filter((pt) => Number.isFinite(pt.x)) }),
   );
-  const longestFinite = computed(() => finiteKeyed.get().reduce<Pt[]>((m, s) => (s.points.length > m.length ? s.points : m), []));
-  const hover = computed(() => hoverOf(cursor.get(), hasData.get(), xExtent.get(), finiteKeyed.get(), p.xTitle, xFormat.get(), x.get()));
+  const longestFinite = computed(() => byX.get().reduce<Pt[]>((longest, s) => {
+    const pts = s.points.every((pt) => Number.isFinite(pt.y)) ? s.points : s.points.filter((pt) => Number.isFinite(pt.y));
+    return pts.length > longest.length ? pts : longest;
+  }, []));
+  const hover = computed(() => hoverOf(cursor.get(), hasData.get(), xExtent.get(), byX.get(), p.xTitle, xFormat.get(), x.get()));
 
   const spoken = signal('');
   let speakSeq = 0;
@@ -133,7 +138,7 @@ export default function LineChart(props: LineChartProps) {
     onPin(px) {
       if (!inPlot(px)) return false;
       const m = margin.peek(), next = x.peek().invert(Math.min(width.peek() - m.right, Math.max(m.left, px)));
-      if (hoverOf(next, hasData.peek(), xExtent.peek(), finiteKeyed.peek(), p.xTitle, xFormat.peek(), x.peek()) === null) return false;
+      if (hoverOf(next, hasData.peek(), xExtent.peek(), byX.peek(), p.xTitle, xFormat.peek(), x.peek()) === null) return false;
       cursor.set(next); readingHint.clearTap();
       return true;
     },

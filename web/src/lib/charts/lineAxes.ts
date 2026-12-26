@@ -120,7 +120,7 @@ export function pathsOf(visible: Series[], curve: 'linear' | 'monotone', width: 
         .x((p) => x(p.x)).y0((p) => y(p.y0)).y1((p) => y(p.y)).curve(c);
       return { s, d: '', a: '', b: band(zipped) ?? '' };
     }
-    const pts = downsample(s.points, buckets);
+    const pts = downsample(s.points, buckets, ok);
     const sampled = curve === 'linear' && pts !== s.points ? pts : undefined;
     return { s, d: ln(pts) ?? '', a: s.area ? (ar(pts) ?? '') : '', b: '', sampled };
   });

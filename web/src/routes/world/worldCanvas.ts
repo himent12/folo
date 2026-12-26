@@ -11,6 +11,19 @@ export const CHECKPOINT_OPTIONS: { value: WorldCheckpointKind; label: string }[]
 export const ROLLOUT_METRIC_OPTIONS: { value: 'psnr' | 'ssim'; label: string }[] = [
   { value: 'psnr', label: 'PSNR' }, { value: 'ssim', label: 'SSIM' },
 ];
+
+/** Keep explicit missing measurements between readings. A skipped evaluation has no row at all. */
+export function rolloutPoints<T>(rows: T[], x: (row: T) => number, value: (row: T) => number | null | undefined) {
+  const points: { x: number; y: number }[] = [];
+  for (const row of rows) {
+    const y = value(row);
+    if (y === undefined || (!points.length && !Number.isFinite(y))) continue;
+    points.push({ x: x(row), y: y ?? NaN });
+  }
+  while (points.length && !Number.isFinite(points.at(-1)!.y)) points.pop();
+  return points;
+}
+
 export const errMsg = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
 export function parseWholeInt(raw: string): number | null {

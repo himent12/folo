@@ -80,9 +80,46 @@ describe('LineChart keyboard and touch', () => {
 });
 
 describe('LineChart pick, ticks, annotations, end labels, marks, and perf', () => {
-  it('keeps a loss label beside its anchor across a gap in a sampled log stroke', () => {
+  it('keeps gap boundaries in line, area, labels and pinned readings without sampling the cursor', () => {
+    const missing = { id: 'a', label: 'A', color: 'red', area: true, points: pts((x) => x >= 4000 && x < 6000 ? NaN : 1, 10_000) };
+    const other = { id: 'b', label: 'B', color: 'blue', points: pts((x) => x / 10_000, 10_000) };
+    const { target, svg } = env.mountChart(() => (
+      <LineChart label="rollout" series={[missing, other]} endLabels xDomain={[0, 10_000]} valueFormat={(v) => v.toFixed(4)} />
+    ), { width: 720 });
+    const paths = [...svg.querySelectorAll('.line')].map((l) => l.getAttribute('d')!);
+    for (const d of [paths[0]!, svg.querySelector('.area')!.getAttribute('d')!]) {
+      expect(d.match(/M/g)).toHaveLength(2);
+      expect(d).not.toMatch(/NaN|Infinity/);
+    }
+    expect(placed.vertices).toBe(paths.join('').match(/[ML]/g)!.length);
+    const values = () => [...target.querySelectorAll('.legend .val')].map((el) => el.textContent);
+    const axis = svg.querySelector('.axis')!;
+    const mid = (Number(axis.getAttribute('x1')) + Number(axis.getAttribute('x2'))) / 2;
+    tapAt(svg, mid);
+    expect(svg.querySelector('.cursor.pinned')).not.toBeNull();
+    expect(svg.querySelectorAll('.dot')).toHaveLength(1);
+    expect(values()).toEqual(['—', '0.5000']);
+    sendKey(svg, 'ArrowRight');
+    expect(values()).toEqual(['—', '0.5001']);
+  });
+
+  it('never connects extrema separated within one bucket, even with alternating gaps', () => {
+    const points = pts((x) => x % 2 === 0 ? 0 : x, 10_000);
+    points[5]!.y = 20_000;
+    points[9999]!.y = 9900; // final reading, neither minimum nor maximum in its bucket
+    const series = [{ id: 'a', label: 'A', color: 'red', points }];
+    const scale = (v: number) => v;
+    const { d } = pathsOf(series, 'linear', 48, { top: 0, left: 0, right: 0, bottom: 0 }, 200, scale, scale, true)[0]!;
+    expect(d).not.toMatch(/L|NaN|Infinity/);
+    expect(d).toContain('M1,1');
+    expect(d).toContain('M5,20000');
+    expect(d).toContain('M9999,9900');
+    expect(d.match(/M/g)!.length).toBeLessThanOrEqual(2 * 32 + 1);
+  });
+
+  it.each([0, NaN])('keeps a loss label beside its anchor across a sampled log gap (%s)', (gap) => {
     const total = { id: 'total', label: 'total', color: 'red', points: pts(() => 1, 8_600) };
-    const raw = { id: 'raw', label: 'raw', color: 'grey', ghost: true, points: pts((x) => x >= 8_000 && x < 9_800 ? 0 : 1.2, 10_000) };
+    const raw = { id: 'raw', label: 'raw', color: 'grey', ghost: true, points: pts((x) => x >= 8_000 && x < 9_800 ? gap : 1.2, 10_000) };
     const series = signal<Series[]>([raw, total]);
     const { target } = env.mountChart(() => (
       <LineChart label="loss" series={series.get()} endLabels endDots yLog yDomain={[0.1, 10]} xDomain={[0, 12_000]} />
