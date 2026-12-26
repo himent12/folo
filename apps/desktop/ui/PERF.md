@@ -402,3 +402,21 @@ levels off, which main does not reproduce). The release exe is 31,140,864 bytes.
   only).
 - The GPUI numbers come from the same machine, the same day and the same tools, but from a build with the
   baseline's patch (off-screen placement and the trace lines), not the shipped GPUI app.
+
+## Measuring opacity ticks on a live run list
+
+From `apps/desktop`, use the manual headless CPU benchmark to compare full tile binning with the window's
+opacity-only path in one binary. The test lives beside the animation tests so it can exercise the private
+renderer entry point on the exact same scene.
+
+```sh
+cargo test --locked -p folo-ui --lib bench_opacity_ticks -- --ignored --nocapture
+```
+
+The fixture lays out 20 or 38 rows with a repeating status dot at 1.5× scale, using fixed text metrics.
+Two single-thread renderers start on identical framebuffers. Each tick changes the dot's opacity, then
+both renderers draw the same scene, alternating which goes first. Timings cover rendering and damage
+calculation only, with 10 warm-up ticks and 200 timed ticks per renderer. The test compares damage on
+every tick and checks the final pixels. Repeat the command on a quiet machine for stable p50 and p95
+measurements. To include the rest of the window pipeline, use `--scenario run-live --bench-frames 100`
+on each Desktop build and compare the `tick` rows.

@@ -359,3 +359,124 @@ fn opacity_animation_parity_completion_and_nan_sanitization() {
     app.frame(w);
     assert_eq!(alpha(&mut app, w), Some(0.4));
 }
+
+#[test]
+fn opacity_ticks_preserve_damage_and_reveal_covered_tiles_after_a_pending_draw() {
+    let background = Rc::new(Cell::new(0x102030));
+    let color = background.clone();
+    let (mut app, window) = open_sized(size(px(192.), px(128.)), 1., move |_, _| {
+        div()
+            .size_full()
+            .bg(rgb(color.get()))
+            .child(div().absolute().left(px(64.)).size(px(128.)).bg(rgb(0xffffff)).with_opacity_animation(
+                "cover",
+                Animation::new(Duration::from_secs(1)).repeat(),
+                |p| (1. - 2. * p).abs(),
+            ))
+            .into_any_element()
+    });
+    let mut reference = crate::raster::Renderer::with_threads(1);
+    let mut expected = crate::Framebuffer::new(192, 128);
+    for step in 0..=8 {
+        if step == 5 {
+            // Like a draw during key dispatch or a UI Automation snapshot, this updates the
+            // scene without presenting. Even tiles outside the moving group have changed.
+            background.set(0x604020);
+            app.update(|cx| cx.update_window(window, |_, w, cx| w.draw(cx))).unwrap();
+        }
+        if step == 8 {
+            reference.invalidate();
+            app.update(|cx| cx.update_window(window, |_, w, _| w.renderer.invalidate())).unwrap();
+        }
+        if step > 0 {
+            app.advance_clock(Duration::from_millis(250));
+        }
+        let actual = app.frame(window).clone();
+        assert_eq!(actual.pixel(0, 0), background.get());
+        match step % 4 {
+            0 => assert_eq!(actual.pixel(191, 127), 0xffffff),
+            2 => assert_eq!(actual.pixel(191, 127), background.get()),
+            _ => {}
+        }
+        let damage = reference.render(app.scene(window), crate::GlyphBlend::IDENTITY, &mut expected);
+        let presented = app.update(|cx| cx.update_window(window, |_, w, _| w.damage.clone())).unwrap();
+        assert_eq!(presented, damage, "damage at step {step}");
+        assert!(actual == expected, "pixels at step {step}");
+    }
+}
+
+/// Compare full scene binning with reusing the previous presentation on the same run list.
+/// Manual CPU measurement only (see PERF.md). No clock-dependent assertions in CI.
+#[test]
+#[ignore = "manual opacity tick benchmark, see PERF.md"]
+fn bench_opacity_ticks() {
+    use crate::{Framebuffer, GlyphBlend, raster::Renderer};
+    use std::time::Instant;
+
+    for (width, height, rows) in [(1280, 800, 20), (2560, 1440, 38)] {
+        let (mut app, window) = open_sized(size(px(width as f32), px(height as f32)), 1.5, move |_, _| {
+            let mut list =
+                div().size_full().flex().flex_col().bg(rgb(0x14151a)).text_color(rgb(0xe6e6eb)).child(
+                    div().h(px(48.)).flex().items_center().gap(px(12.)).child("Training runs").child(
+                        div().size(px(9.)).rounded_full().bg(rgb(0x38a169)).with_opacity_animation(
+                            "live",
+                            Animation::new(Duration::from_millis(2400)).repeat(),
+                            |_| 1.,
+                        ),
+                    ),
+                );
+            for i in 0..rows {
+                list = list.child(
+                    div()
+                        .h(px(36.))
+                        .flex()
+                        .items_center()
+                        .gap(px(32.))
+                        .border_b_1()
+                        .border_color(rgb(0x292b31))
+                        .child(format!("Training run {i:03}"))
+                        .child("folo-n")
+                        .child("COCO validation")
+                        .child("Epoch 42 / 100")
+                        .child("mAP 0.438")
+                        .child("2h 16m remaining"),
+                );
+            }
+            list.into_any_element()
+        });
+        app.frame(window);
+        let mut scene = app.scene(window).clone();
+        assert_eq!(scene.opacity_groups.len(), 1);
+        let mut renderers = [Renderer::with_threads(1), Renderer::with_threads(1)];
+        let mut frames = [(); 2].map(|_| Framebuffer::new(width * 3 / 2, height * 3 / 2));
+        for (renderer, frame) in renderers.iter_mut().zip(&mut frames) {
+            renderer.render(&scene, GlyphBlend::IDENTITY, frame);
+        }
+        let mut samples = [Vec::new(), Vec::new()];
+        for step in 0..210 {
+            let p = step as f32 / 100.;
+            scene.set_group_factor(0, 0.7 + 0.3 * (p * std::f32::consts::TAU).cos());
+            scene.apply_opacity_groups();
+            let mut damage = [Vec::new(), Vec::new()];
+            for i in [step % 2, 1 - step % 2] {
+                let start = Instant::now();
+                damage[i] = renderers[i].render_frame(&scene, GlyphBlend::IDENTITY, &mut frames[i], i == 1);
+                let elapsed = start.elapsed();
+                if step >= 10 {
+                    samples[i].push(elapsed);
+                }
+            }
+            assert_eq!(damage[0], damage[1]);
+        }
+        assert!(frames[0] == frames[1]);
+        for (label, mut times) in ["full binning", "reuse"].into_iter().zip(samples) {
+            times.sort_unstable();
+            println!(
+                "{width}x{height}@1.5 {} prims {label} p50 {:?} p95 {:?}",
+                scene.len(),
+                times[99],
+                times[189]
+            );
+        }
+    }
+}

@@ -157,6 +157,7 @@ pub struct RenderStats {
 pub struct Renderer {
     tiles: Tiles,
     items: Vec<Item>,
+    last_salt: Option<u64>,
     slot: Vec<u32>,
     mark: Vec<u32>,
     stamp: u32,
@@ -188,6 +189,7 @@ impl Renderer {
         Self {
             tiles: Tiles::default(),
             items: Vec::new(),
+            last_salt: None,
             slot: Vec::new(),
             mark: Vec::new(),
             stamp: 0,
@@ -225,6 +227,7 @@ impl Renderer {
     /// The next frame repaints everything (after a resize, or when `frame` is a new buffer).
     pub fn invalidate(&mut self) {
         self.tiles.invalidate();
+        self.last_salt = None;
     }
 
     fn ensure_pool(&mut self) {
@@ -240,15 +243,25 @@ impl Renderer {
         glyph: GlyphBlend,
         frame: &mut Framebuffer,
     ) -> Vec<Bounds<DevicePixels>> {
+        self.render_frame(scene, glyph, frame, false)
+    }
+
+    /// Only the window can guarantee that the last presented scene changed solely by re-fading
+    /// its opacity groups. Arbitrary scenes passed to `render` always take the full path.
+    pub(crate) fn render_frame(
+        &mut self,
+        scene: &Scene,
+        glyph: GlyphBlend,
+        frame: &mut Framebuffer,
+        opacity_only: bool,
+    ) -> Vec<Bounds<DevicePixels>> {
         let t0 = Instant::now();
         assert_eq!(frame.pixels.len(), frame.width as usize * frame.height as usize, "framebuffer size");
         let oversize = frame.width > tiles::MAX_SIDE || frame.height > tiles::MAX_SIDE;
-        if oversize {
-            self.tiles.invalidate();
-        } else {
-            self.tiles.resize(frame.width, frame.height);
-        }
+        let resized = oversize || self.tiles.resize(frame.width, frame.height);
+        let previous = self.last_salt.take();
         if oversize || self.tiles.len() == 0 {
+            self.tiles.invalidate();
             self.dirty.clear();
             self.stats = RenderStats::default();
             return Vec::new();
@@ -257,27 +270,40 @@ impl Renderer {
         let prims = &scene.primitives;
         let n = prims.len();
 
-        let parts = if n >= PARALLEL_FRONT { self.threads } else { 1 };
-        let mut items = std::mem::take(&mut self.items);
-        items.resize(n, Item::default());
-        if parts > 1 {
-            self.ensure_pool();
-        }
-        let pool = if parts > 1 { self.pool.as_ref() } else { None };
-        if let Some(pool) = pool {
-            let chunk = n.div_ceil(parts).max(1);
-            let tasks: Vec<_> = prims.chunks(chunk).zip(items.chunks_mut(chunk)).collect();
-            for_each(Some(pool), tasks, &|(p, it): (&[Primitive], &mut [Item])| {
-                items::resolve(p, frame_rect, it)
-            });
+        let salt = blend_salt(&glyph);
+        let (ta, tb);
+        if opacity_only
+            && !resized
+            && previous == Some(salt)
+            && self.items.len() == n
+            && let Some(region) = self.update_opacity(scene, frame_rect)
+        {
+            ta = Instant::now();
+            tb = ta;
+            self.tiles.diff_region(&self.items, salt, &mut self.dirty, region);
         } else {
-            items::resolve(prims, frame_rect, &mut items);
+            let parts = if n >= PARALLEL_FRONT { self.threads } else { 1 };
+            let mut items = std::mem::take(&mut self.items);
+            items.resize(n, Item::default());
+            if parts > 1 {
+                self.ensure_pool();
+            }
+            let pool = if parts > 1 { self.pool.as_ref() } else { None };
+            if let Some(pool) = pool {
+                let chunk = n.div_ceil(parts).max(1);
+                let tasks: Vec<_> = prims.chunks(chunk).zip(items.chunks_mut(chunk)).collect();
+                for_each(Some(pool), tasks, &|(p, it): (&[Primitive], &mut [Item])| {
+                    items::resolve(p, frame_rect, it)
+                });
+            } else {
+                items::resolve(prims, frame_rect, &mut items);
+            }
+            ta = Instant::now();
+            self.tiles.bin(&items, parts, pool);
+            tb = Instant::now();
+            self.tiles.diff(&items, salt, &mut self.dirty, parts, pool);
+            self.items = items;
         }
-        let ta = Instant::now();
-        self.tiles.bin(&items, parts, pool);
-        let tb = Instant::now();
-        self.tiles.diff(&items, blend_salt(&glyph), &mut self.dirty, parts, pool);
-        self.items = items;
         let t1 = Instant::now();
 
         self.stamp = self.stamp.wrapping_add(1);
@@ -393,7 +419,33 @@ impl Renderer {
             raster: t3 - t2,
             threads_used,
         };
+        self.last_salt = Some(salt);
         self.tiles.damage(&self.dirty)
+    }
+
+    /// Re-resolve only the faded spans and bound the tiles to check. Binning depends solely on
+    /// the tile ranges in painter order. Crossing zero alpha can remove or restore an item, in
+    /// which case the caller resolves and bins the entire scene again.
+    fn update_opacity(&mut self, scene: &Scene, frame: IRect) -> Option<IRect> {
+        let mut region = IRect::new(i32::MAX, i32::MAX, 0, 0);
+        for span in &scene.group_spans {
+            for i in span.start as usize..span.end as usize {
+                let item = &mut self.items[i];
+                let old = item.tiles;
+                items::resolve(std::slice::from_ref(&scene.primitives[i]), frame, std::slice::from_mut(item));
+                if old != item.tiles {
+                    return None;
+                }
+                if !item.rect.is_empty() {
+                    let [x0, y0, x1, y1] = item.tiles.map(i32::from);
+                    region.x0 = region.x0.min(x0);
+                    region.y0 = region.y0.min(y0);
+                    region.x1 = region.x1.max(x1);
+                    region.y1 = region.y1.max(y1);
+                }
+            }
+        }
+        Some(region)
     }
 }
 

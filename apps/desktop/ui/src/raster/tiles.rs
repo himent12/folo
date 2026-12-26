@@ -358,6 +358,32 @@ impl Tiles {
         }
     }
 
+    /// Check the bounding rectangle of the animated items, in tile coordinates. Always redo the
+    /// opaque cut from the full list, since fading a cover can expose items below it.
+    pub fn diff_region(&mut self, items: &[Item], salt: u64, dirty: &mut Vec<u32>, region: IRect) {
+        dirty.clear();
+        for y in region.y0..region.y1 {
+            for x in region.x0..region.x1 {
+                let t = (y * self.cols + x) as usize;
+                if diff_tile(
+                    t,
+                    self.cols,
+                    self.width,
+                    self.height,
+                    &self.offsets,
+                    &self.list,
+                    items,
+                    salt,
+                    &mut self.hashes[t],
+                    &mut self.start[t],
+                    &mut self.occluded[t],
+                ) {
+                    dirty.push(t as u32);
+                }
+            }
+        }
+    }
+
     pub fn entries(&self, t: usize) -> (&[u32], bool) {
         (&self.list[self.start[t] as usize..self.offsets[t + 1] as usize], self.occluded[t])
     }
