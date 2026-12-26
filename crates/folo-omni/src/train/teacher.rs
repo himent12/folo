@@ -17,6 +17,7 @@ use folo_vision::model::v2::{FoloV2Config, FoloV2Model};
 use folo_vision::nms::{Detection, NmsConfig};
 use serde::{Deserialize, Serialize};
 
+use super::batch::BatchFrameBoxes;
 use crate::config::OmniModelConfig;
 use crate::error::{
     OmniError, Result, check_ge1, check_nonneg_f32, check_prob_f32, check_unit_open_hi_f32,
@@ -110,15 +111,11 @@ impl VisionTeacherConfig {
     }
 }
 
-/// Resolved per-step bounding boxes and per-row pseudo-label provenance for one world training step.
-pub(crate) struct ResolvedStepBoxes {
-    pub cur_boxes: Option<Vec<Vec<FrameBox>>>,
-    pub next_boxes: Option<Vec<Vec<FrameBox>>>,
-    /// Per-row `true` iff row `i` in `cur_boxes` was supplied by the vision teacher (even if 0 boxes).
-    pub cur_is_pseudo: Option<Vec<bool>>,
-    /// Per-row `true` iff row `i` in `next_boxes` was supplied by the vision teacher (even if 0 boxes).
-    pub next_is_pseudo: Option<Vec<bool>>,
-    pub pseudo_boxes_generated: u64,
+/// Boxes for a single frame slot, including which rows came from the teacher
+/// even when the teacher found no objects.
+pub(super) struct SlotLabels {
+    pub boxes: Option<BatchFrameBoxes>,
+    pub pseudo: Option<Vec<bool>>,
 }
 
 /// Strictly frozen [`FoloV2Model`] teacher producing deterministic normalized [`FrameBox`]
@@ -547,128 +544,56 @@ impl FrozenVisionTeacher {
             .collect())
     }
 
-    /// Resolve `(cur_boxes, next_boxes)` for one pixel-space world training step, preserving real
-    /// GT boxes unless `override_ground_truth == true`, recording exact per-row teacher provenance,
-    /// and batching all missing `(c_last, x1)` frames into a single frozen teacher forward pass.
-    pub(crate) fn resolve_step_boxes(
+    /// Label the missing rows in a single forward pass. In a BPTT chain the
+    /// previous target already supplies the current frame and its provenance.
+    pub(super) fn resolve_step_boxes(
         &self,
-        c_last_clean: &Tensor,
-        x1_clean: &Tensor,
-        gt_cur: Option<Vec<Vec<FrameBox>>>,
-        gt_next: Option<Vec<Vec<FrameBox>>>,
-        student_nc: usize,
-    ) -> Result<ResolvedStepBoxes> {
-        if !self.config.enabled {
-            return Ok(ResolvedStepBoxes {
-                cur_boxes: gt_cur,
-                next_boxes: gt_next,
-                cur_is_pseudo: None,
-                next_is_pseudo: None,
-                pseudo_boxes_generated: 0,
-            });
-        }
-        let b = x1_clean.dims4()?.0;
-        let device = x1_clean.device();
-
-        let (mut cur_out, cur_missing, cur_pseudo_mask) =
-            plan_slot_pseudo(gt_cur, b, self.config.override_ground_truth)?;
-        let (mut next_out, next_missing, next_pseudo_mask) =
-            plan_slot_pseudo(gt_next, b, self.config.override_ground_truth)?;
-
-        if cur_missing.is_empty() && next_missing.is_empty() {
-            return Ok(ResolvedStepBoxes {
-                cur_boxes: Some(cur_out),
-                next_boxes: Some(next_out),
-                cur_is_pseudo: None,
-                next_is_pseudo: None,
-                pseudo_boxes_generated: 0,
-            });
-        }
-
-        let all_pseudo = {
-            let _ng = no_grad();
-            with_autocast(false, || -> Result<Vec<Vec<FrameBox>>> {
-                let gather = |frames: &Tensor, indices: &[u32]| -> Result<Option<Tensor>> {
-                    if indices.is_empty() {
-                        Ok(None)
-                    } else if indices.len() == b {
-                        Ok(Some(frames.clone()))
-                    } else {
-                        let idx_t = Tensor::from_slice(indices, [indices.len()])?;
-                        let idx_dev = if device.is_cpu() { idx_t } else { idx_t.to_device(device)? };
-                        Ok(Some(frames.index_select(0, &idx_dev)?))
-                    }
-                };
-                let combined = match (gather(c_last_clean, &cur_missing)?, gather(x1_clean, &next_missing)?) {
-                    (Some(a), Some(c)) => Tensor::cat(&[a, c], 0)?,
-                    (Some(a), None) => a,
-                    (None, Some(c)) => c,
-                    (None, None) => unreachable!("checked non-empty"),
-                };
-                self.pseudo_label_batch(&combined, student_nc)
-            })?
+        step: &mut super::batch::UnpackedOmniStep,
+        cfg: &OmniModelConfig,
+        carried: Option<SlotLabels>,
+    ) -> Result<u64> {
+        let current_frame =
+            if carried.is_none() { Some(step.ctx.narrow(1, 3 * (cfg.context_len - 1), 3)?) } else { None };
+        let b = step.x1.dims4()?.0;
+        let device = step.x1.device();
+        let current = if let Some(labels) = carried {
+            step.current = labels;
+            Vec::new()
+        } else {
+            step.current.plan(b, self.config.override_ground_truth)?
         };
-
-        let mut iter = all_pseudo.into_iter();
-        let mut cur_gen = 0u64;
-        for &bi in &cur_missing {
-            let boxes = iter.next().expect("matched cur_missing count");
-            cur_gen += boxes.len() as u64;
-            cur_out[bi as usize] = boxes;
-        }
-        let mut next_gen = 0u64;
-        for &bi in &next_missing {
-            let boxes = iter.next().expect("matched next_missing count");
-            next_gen += boxes.len() as u64;
-            next_out[bi as usize] = boxes;
+        let next = step.next.plan(b, self.config.override_ground_truth)?;
+        if current.is_empty() && next.is_empty() {
+            return Ok(0);
         }
 
-        Ok(ResolvedStepBoxes {
-            cur_boxes: Some(cur_out),
-            next_boxes: Some(next_out),
-            cur_is_pseudo: (!cur_missing.is_empty()).then_some(cur_pseudo_mask),
-            next_is_pseudo: (!next_missing.is_empty()).then_some(next_pseudo_mask),
-            pseudo_boxes_generated: cur_gen + next_gen,
-        })
-    }
-
-    /// Resolve a single frame slot (`x1`) when `cur_boxes` is already carried forward from the
-    /// previous BPTT step's `next_boxes`, avoiding duplicate teacher inference on interior frames.
-    pub(crate) fn resolve_single_slot_boxes(
-        &self,
-        frames_clean: &Tensor,
-        gt_slot: Option<BatchFrameBoxes>,
-        student_nc: usize,
-    ) -> Result<(Option<BatchFrameBoxes>, Option<Vec<bool>>, u64)> {
-        if !self.config.enabled {
-            return Ok((gt_slot, None, 0));
+        let _ng = no_grad();
+        let predictions = with_autocast(false, || -> Result<BatchFrameBoxes> {
+            let gather = |frames: &Tensor, indices: &[u32]| -> Result<Tensor> {
+                if indices.len() == b {
+                    return Ok(frames.clone());
+                }
+                let index = super::batch::u32_idx_on(indices, device)?;
+                Ok(frames.index_select(0, &index)?)
+            };
+            let images = if current.is_empty() {
+                gather(&step.x1, &next)?
+            } else {
+                let cur = gather(current_frame.as_ref().expect("uncached current frame"), &current)?;
+                if next.is_empty() { cur } else { Tensor::cat(&[cur, gather(&step.x1, &next)?], 0)? }
+            };
+            self.pseudo_label_batch(&images, cfg.num_classes)
+        })?;
+        let mut predictions = predictions.into_iter();
+        let mut generated = 0;
+        for (slot, missing) in [(&mut step.current, current), (&mut step.next, next)] {
+            for row in missing {
+                let boxes = predictions.next().expect("one prediction per missing row");
+                generated += boxes.len() as u64;
+                slot.boxes.as_mut().expect("planned slot")[row as usize] = boxes;
+            }
         }
-        let b = frames_clean.dims4()?.0;
-        let device = frames_clean.device();
-        let (mut out, missing, pseudo_mask) =
-            plan_slot_pseudo(gt_slot, b, self.config.override_ground_truth)?;
-        if missing.is_empty() {
-            return Ok((Some(out), None, 0));
-        }
-        let pseudo = {
-            let _ng = no_grad();
-            with_autocast(false, || -> Result<Vec<Vec<FrameBox>>> {
-                let subset = if missing.len() == b {
-                    frames_clean.clone()
-                } else {
-                    let idx_t = Tensor::from_slice(&missing, [missing.len()])?;
-                    let idx_dev = if device.is_cpu() { idx_t } else { idx_t.to_device(device)? };
-                    frames_clean.index_select(0, &idx_dev)?
-                };
-                self.pseudo_label_batch(&subset, student_nc)
-            })?
-        };
-        let mut generated = 0u64;
-        for (&bi, boxes) in missing.iter().zip(pseudo) {
-            generated += boxes.len() as u64;
-            out[bi as usize] = boxes;
-        }
-        Ok((Some(out), Some(pseudo_mask), generated))
+        Ok(generated)
     }
 }
 
@@ -716,24 +641,19 @@ fn clone_isolated_frozen_v2(src: &FoloV2Model, dev: Device, dt: DType) -> Result
     Ok(dst)
 }
 
-type BatchFrameBoxes = Vec<Vec<FrameBox>>;
+impl SlotLabels {
+    pub(super) fn ground_truth(boxes: Option<BatchFrameBoxes>) -> Self {
+        Self { boxes, pseudo: None }
+    }
 
-fn plan_slot_pseudo(
-    gt: Option<BatchFrameBoxes>,
-    batch: usize,
-    override_gt: bool,
-) -> Result<(BatchFrameBoxes, Vec<u32>, Vec<bool>)> {
-    match gt {
-        None => Ok((vec![Vec::new(); batch], (0..batch as u32).collect(), vec![true; batch])),
-        Some(existing) => {
+    fn plan(&mut self, batch: usize, override_gt: bool) -> Result<Vec<u32>> {
+        if let Some(existing) = self.boxes.as_ref() {
             ensure_omni!(
                 existing.len() == batch,
                 "FrozenVisionTeacher: GT box batch len {} != batch size {batch}",
                 existing.len()
             );
-            if override_gt {
-                Ok((vec![Vec::new(); batch], (0..batch as u32).collect(), vec![true; batch]))
-            } else {
+            if !override_gt {
                 let mut missing = Vec::new();
                 let mut mask = vec![false; batch];
                 for (i, boxes) in existing.iter().enumerate() {
@@ -742,9 +662,13 @@ fn plan_slot_pseudo(
                         mask[i] = true;
                     }
                 }
-                Ok((existing, missing, mask))
+                self.pseudo = (!missing.is_empty()).then_some(mask);
+                return Ok(missing);
             }
         }
+        self.boxes = Some(vec![Vec::new(); batch]);
+        self.pseudo = Some(vec![true; batch]);
+        Ok((0..batch as u32).collect())
     }
 }
 

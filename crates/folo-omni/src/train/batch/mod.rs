@@ -9,6 +9,7 @@ use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 use folo_data::world::{FrameBox, SequenceBatch};
 use folo_world::WorldActionConfig;
 
+use super::teacher::SlotLabels;
 use crate::config::OmniModelConfig;
 use crate::error::{OmniError, Result, ensure_omni};
 use crate::model::{FoloOmniModel, OmniPerceptionContext, OmniVelocityOpts};
@@ -124,14 +125,32 @@ pub(super) fn integrate_self_forcing_euler(
     with_autocast(false, || Ok(if latent_space { x } else { x.clamp(-1.0, 1.0)? }))
 }
 
+/// Manual BPTT batches can carry RGB bytes. Convert just the pixels once and
+/// borrow the actions, boxes and masks from the original batch.
+pub(super) fn bptt_frames<'a>(
+    batch: &'a SequenceBatch,
+    cfg: &OmniModelConfig,
+) -> Result<std::borrow::Cow<'a, [f32]>> {
+    if !batch.frames.is_empty() || batch.frames_u8.is_empty() {
+        return Ok(std::borrow::Cow::Borrowed(&batch.frames));
+    }
+    ensure_omni!(
+        !cfg.latent_space && cfg.latent_channels == 3,
+        "OmniTrainer u8_frames requires pixel-space 3-channel RGB batches (got latent_space={}, latent_channels={})",
+        cfg.latent_space,
+        cfg.latent_channels
+    );
+    Ok(std::borrow::Cow::Owned(batch.frames_u8.iter().map(|&v| U8_TO_NEG_ONE_LUT[v as usize]).collect()))
+}
+
 pub(super) struct UnpackedOmniStep {
     pub x1: Tensor,
     pub ctx: Tensor,
     pub act: Tensor,
     pub rew: Option<Tensor>,
     pub done: Option<Tensor>,
-    pub cur_boxes: Option<Vec<Vec<FrameBox>>>,
-    pub next_boxes: Option<Vec<Vec<FrameBox>>>,
+    pub current: SlotLabels,
+    pub next: SlotLabels,
 }
 
 pub(super) struct SelfForcingChain {
@@ -264,6 +283,59 @@ fn pack_context_at_offset(
     }
 }
 
+/// Pack a chronological context and its next-frame target, isolating episode boundaries.
+/// GPU byte input has a separate single-upload path.
+fn pack_frame_pair<T>(
+    frames: &[T],
+    [b, t, c, h, w]: [usize; 5],
+    len: usize,
+    offset: usize,
+    starts: &[usize],
+    device: Device,
+    append: impl Fn(&mut Vec<f32>, &[T]),
+) -> Result<(Tensor, Tensor)> {
+    let frame_elems = c * h * w;
+    let ctx_elems = len * frame_elems;
+    let mut ctx = Vec::with_capacity(b * ctx_elems);
+    let mut x1 = Vec::with_capacity(b * frame_elems);
+    for (bi, &start) in starts.iter().enumerate() {
+        let base = (bi * t + offset) * frame_elems;
+        push_context_with(frames, base, start, frame_elems, ctx_elems, |src| append(&mut ctx, src));
+        let next = base + ctx_elems;
+        append(&mut x1, &frames[next..next + frame_elems]);
+    }
+    Ok((
+        move_to(Tensor::from_vec(ctx, [b, c * len, h, w])?, device)?,
+        move_to(Tensor::from_vec(x1, [b, c, h, w])?, device)?,
+    ))
+}
+
+fn pack_reward_done(
+    batch: &SequenceBatch,
+    cfg: &OmniModelConfig,
+    act_step: usize,
+    has_rewards: bool,
+    has_dones: bool,
+    device: Device,
+) -> Result<(Option<Tensor>, Option<Tensor>)> {
+    let b = batch.shape[0];
+    let steps = batch.shape[1] - 1;
+    let rew = (cfg.predict_reward_done && has_rewards)
+        .then(|| {
+            let r: Vec<f32> = (0..b).map(|bi| batch.rewards[bi * steps + act_step]).collect();
+            move_to(Tensor::from_vec(r, [b])?, device)
+        })
+        .transpose()?;
+    let done = (cfg.predict_reward_done && has_dones)
+        .then(|| {
+            let d: Vec<u8> = (0..b).map(|bi| u8::from(batch.dones[bi * steps + act_step] == 1)).collect();
+            move_to(Tensor::from_vec(d, [b])?, device)
+        })
+        .transpose()?;
+
+    Ok((rew, done))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn unpack_omni_batch(
     batch: &SequenceBatch,
@@ -320,60 +392,40 @@ pub(super) fn unpack_omni_batch(
     };
     let target_ep_starts = ep_starts_at(offset);
 
-    let (ctx, x1) = if use_u8 {
-        if device.is_cpu() {
-            let (mut ctx_buf, mut x1_buf) =
-                (Vec::with_capacity(b * ctx_elems), Vec::with_capacity(b * frame_elems));
-            for (bi, &ep_start) in target_ep_starts.iter().enumerate() {
-                let base = (bi * t + offset) * frame_elems;
-                push_context_frames_u8_to_f32(
-                    &batch.frames_u8,
-                    base,
-                    ep_start,
-                    frame_elems,
-                    ctx_elems,
-                    &mut ctx_buf,
-                );
-                x1_buf.extend(
-                    batch.frames_u8[base + ctx_elems..base + ctx_elems + frame_elems]
-                        .iter()
-                        .map(|&v| U8_TO_NEG_ONE_LUT[v as usize]),
-                );
-            }
-            (Tensor::from_vec(ctx_buf, [b, c_z * l, h, w])?, Tensor::from_vec(x1_buf, [b, c_z, h, w])?)
-        } else {
-            let (n_ctx, n_x1) = (b * ctx_elems, b * frame_elems);
-            let mut packed_u8 = Vec::with_capacity(n_ctx + n_x1);
-            for (bi, &ep_start) in target_ep_starts.iter().enumerate() {
-                let base = (bi * t + offset) * frame_elems;
-                push_context_frames(&batch.frames_u8, base, ep_start, frame_elems, ctx_elems, &mut packed_u8);
-            }
-            for bi in 0..b {
-                let x1_off = (bi * t + offset + l) * frame_elems;
-                packed_u8.extend_from_slice(&batch.frames_u8[x1_off..x1_off + frame_elems]);
-            }
-            let _ng = no_grad();
-            with_autocast(false, || -> Result<(Tensor, Tensor)> {
-                let u8_dev = Tensor::from_vec(packed_u8, [n_ctx + n_x1])?.to_device(device)?;
-                let f32_dev = u8_dev.u8_to_float_scale(2.0 / 255.0, DType::F32)?.sub_scalar(1.0)?;
-                Ok((
-                    f32_dev.narrow(0, 0, n_ctx)?.reshape([b, c_z * l, h, w])?,
-                    f32_dev.narrow(0, n_ctx, n_x1)?.reshape([b, c_z, h, w])?,
-                ))
-            })?
-        }
-    } else {
-        let (mut ctx_buf, mut x1_buf) =
-            (Vec::with_capacity(b * ctx_elems), Vec::with_capacity(b * frame_elems));
+    let (ctx, x1) = if use_u8 && !device.is_cpu() {
+        let (n_ctx, n_x1) = (b * ctx_elems, b * frame_elems);
+        let mut packed_u8 = Vec::with_capacity(n_ctx + n_x1);
         for (bi, &ep_start) in target_ep_starts.iter().enumerate() {
             let base = (bi * t + offset) * frame_elems;
-            push_context_frames(&batch.frames, base, ep_start, frame_elems, ctx_elems, &mut ctx_buf);
-            x1_buf.extend_from_slice(&batch.frames[base + ctx_elems..base + ctx_elems + frame_elems]);
+            push_context_frames(&batch.frames_u8, base, ep_start, frame_elems, ctx_elems, &mut packed_u8);
         }
-        (
-            move_to(Tensor::from_vec(ctx_buf, [b, c_z * l, h, w])?, device)?,
-            move_to(Tensor::from_vec(x1_buf, [b, c_z, h, w])?, device)?,
-        )
+        for bi in 0..b {
+            let x1_off = (bi * t + offset + l) * frame_elems;
+            packed_u8.extend_from_slice(&batch.frames_u8[x1_off..x1_off + frame_elems]);
+        }
+        let _ng = no_grad();
+        with_autocast(false, || -> Result<(Tensor, Tensor)> {
+            let u8_dev = Tensor::from_vec(packed_u8, [n_ctx + n_x1])?.to_device(device)?;
+            let f32_dev = u8_dev.u8_to_float_scale(2.0 / 255.0, DType::F32)?.sub_scalar(1.0)?;
+            Ok((
+                f32_dev.narrow(0, 0, n_ctx)?.reshape([b, c_z * l, h, w])?,
+                f32_dev.narrow(0, n_ctx, n_x1)?.reshape([b, c_z, h, w])?,
+            ))
+        })?
+    } else if use_u8 {
+        pack_frame_pair(&batch.frames_u8, batch.shape, l, offset, &target_ep_starts, device, |dst, src| {
+            dst.extend(src.iter().map(|&v| U8_TO_NEG_ONE_LUT[v as usize]));
+        })?
+    } else {
+        pack_frame_pair(
+            &batch.frames,
+            batch.shape,
+            l,
+            offset,
+            &target_ep_starts,
+            device,
+            Vec::extend_from_slice,
+        )?
     };
 
     let (cur_boxes, next_boxes) = extract_step_boxes(batch, b, l, offset, use_boxes)?;
@@ -381,18 +433,7 @@ pub(super) fn unpack_omni_batch(
         pack_action_window(batch, &cfg.action, b, l, steps, offset, &target_ep_starts, true)?,
         device,
     )?;
-    let rew = (cfg.predict_reward_done && has_rewards)
-        .then(|| {
-            let r: Vec<f32> = (0..b).map(|bi| batch.rewards[bi * steps + act_step]).collect();
-            move_to(Tensor::from_vec(r, [b])?, device)
-        })
-        .transpose()?;
-    let done = (cfg.predict_reward_done && has_dones)
-        .then(|| {
-            let d: Vec<u8> = (0..b).map(|bi| u8::from(batch.dones[bi * steps + act_step] == 1)).collect();
-            move_to(Tensor::from_vec(d, [b])?, device)
-        })
-        .transpose()?;
+    let (rew, done) = pack_reward_done(batch, cfg, act_step, has_rewards, has_dones, device)?;
 
     let sf_chain = if sf_steps >= 1 {
         let start_off = offset - sf_steps;
@@ -448,7 +489,18 @@ pub(super) fn unpack_omni_batch(
         None
     };
 
-    Ok((UnpackedOmniStep { x1, ctx, act, rew, done, cur_boxes, next_boxes }, sf_chain))
+    Ok((
+        UnpackedOmniStep {
+            x1,
+            ctx,
+            act,
+            rew,
+            done,
+            current: SlotLabels::ground_truth(cur_boxes),
+            next: SlotLabels::ground_truth(next_boxes),
+        },
+        sf_chain,
+    ))
 }
 
 pub(super) fn apply_self_forcing(
@@ -700,7 +752,7 @@ fn push_context_with<T>(
     }
 }
 
-pub(super) fn push_context_frames<T: Copy>(
+fn push_context_frames<T: Copy>(
     frames: &[T],
     base: usize,
     ep_start: usize,
@@ -709,19 +761,6 @@ pub(super) fn push_context_frames<T: Copy>(
     dst: &mut Vec<T>,
 ) {
     push_context_with(frames, base, ep_start, frame_elems, ctx_elems, |s| dst.extend_from_slice(s));
-}
-
-fn push_context_frames_u8_to_f32(
-    frames_u8: &[u8],
-    base: usize,
-    ep_start: usize,
-    frame_elems: usize,
-    ctx_elems: usize,
-    dst: &mut Vec<f32>,
-) {
-    push_context_with(frames_u8, base, ep_start, frame_elems, ctx_elems, |s| {
-        dst.extend(s.iter().map(|&v| U8_TO_NEG_ONE_LUT[v as usize]));
-    });
 }
 
 #[allow(clippy::too_many_arguments)]
