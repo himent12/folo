@@ -1,6 +1,7 @@
 // Constants, metric definitions, reactive state, polling, metrics recovery, and chart derivation for Compare runs (`../RunCompare.tsx`).
 import { computed, effect, MediaQuery, onCleanup, signal, untrack, type Signal } from 'fw';
 import { ApiError, hub } from '$lib/api/index';
+import { workerSilent } from '$lib/api/progress';
 import { Resource } from '$lib/api/resource';
 import { pollTogether, reuse } from '$lib/api/share';
 import type { Epoch, Run, RunMetrics } from '$lib/api/types';
@@ -16,6 +17,8 @@ import { epochsDone } from '../run/runModel';
 
 /** Polling cadence (ms) while any compared run is active or catching up. */
 export const COMPARE_POLL_MS = 3000;
+/** Time allowed for a Compare run list read, including architecture hydration. */
+export const RUN_LIST_TIMEOUT_MS = 10_000;
 /** Maximum runs compared simultaneously. */
 export const MAX = 4;
 /** Tooltip explaining percentage-of-plan progress alignment. */
@@ -74,6 +77,21 @@ function dropKey<T>(sig: Signal<Record<string, T>>, key: string): Record<string,
   return next;
 }
 
+// Abort just Compare's subscription to a shared read. Resource ignores ordinary
+// cancellation, so report an expired deadline as a failed refresh instead.
+async function readRuns(signal: AbortSignal) {
+  const deadline = new AbortController();
+  const timer = setTimeout(() => deadline.abort(), RUN_LIST_TIMEOUT_MS);
+  try {
+    return await hub.api.runs(AbortSignal.any([signal, deadline.signal]));
+  } catch (error) {
+    if (deadline.signal.aborted && !signal.aborted) throw new Error('The run list took too long to load.');
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** Reactive state controller for the Compare runs page. */
 export function compareState() {
   const ids = computed(() => [...new Set((router.route.query.get('ids') ?? '').split(',').filter(Boolean))].slice(0, MAX), {
@@ -83,8 +101,14 @@ export function compareState() {
 
   let borrowed = false, confirming = false, confirmSeq = 0, seriesRev = 0, metricsGen = 0, alive = true;
   const confirmed = signal(0);
-  const runs = new Resource((s) => hub.api.runs(s), { startFrom: () => { const src = watched.source; if (src) borrowed = true; return src; } });
-  const runsStale = computed(() => runs.stale !== undefined);
+  const runs = new Resource(readRuns, { startFrom: () => {
+    const src = watched.source;
+    // A pending loan bypasses readRuns and would inherit the shell's unbounded wait.
+    if (!src || src.loading) return;
+    borrowed = true;
+    return src;
+  } });
+  const runsStale = computed(() => runs.stale !== undefined || hub.offline);
   const datasets = new Resource((s) => hub.api.datasets(s)), models = new Resource((s) => hub.api.models(s));
   const runById = computed(() => new Map<string, Run>((runs.data ?? []).map((r) => [r.id, r])));
   const chosen = computed(() => ids.get().map((id) => runById.get().get(id)).filter((r): r is Run => !!r));
@@ -299,8 +323,10 @@ export function compareState() {
           : { epochs: eps, axis, metric: def.id, denom, points, rev: ++seriesRev };
         seriesCache.set(r.id, cached);
       }
-      const end = runEnd(r.status);
-      return { id: r.id, label: r.name, color: color(r.id), pattern: SLOT_PATTERN[slotOf(r.id)], end: end === 'live' && runsStale.get() ? undefined : end ?? undefined, points: cached.points, rev: cached.rev };
+      const mark = runEnd(r.status);
+      const held = mark === 'live' && (runsStale.get() || workerSilent(r)
+        || metrics.stale !== undefined || metrics.error !== undefined || metricErrors.get()[r.id] !== undefined);
+      return { id: r.id, label: r.name, color: color(r.id), pattern: SLOT_PATTERN[slotOf(r.id)], end: held ? undefined : mark ?? undefined, points: cached.points, rev: cached.rev };
     });
     for (const id of seriesCache.keys()) if (!activeIds.has(id)) seriesCache.delete(id);
     return out;

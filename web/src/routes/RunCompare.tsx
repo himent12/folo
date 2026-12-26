@@ -47,7 +47,8 @@ export default function RunCompare() {
   const { flag: copiedMd, trigger: markCopiedMd } = useTimedFlag();
   const { liveNote, announce, isAlive } = useAnnounce();
   const exportInput = () => ({
-    chosen: s.chosen.peek(), baselineId: s.baselineId.peek(), datasets: s.datasets.data, runsUpdated: s.runs.updated ?? undefined,
+    chosen: s.chosen.peek(), baselineId: s.baselineId.peek(), datasets: s.datasets.data,
+    runsUpdated: s.runs.updated ?? undefined, runsStale: s.runsStale.peek(),
     metrics: s.metrics.data, sameData: s.sameData.peek(), startOf: s.startOf,
   });
   function onDownloadCsv() { const msg = exportRunCompareCsv(exportInput()); if (msg) announce(msg); }
@@ -184,7 +185,10 @@ export default function RunCompare() {
       <p class="sr-only" role="status" aria-live="polite">{liveNote.get()}</p>
       {s.runsStale.get() && s.runs.updated !== null ? (
         <Callout tone="warning" icon={TriangleAlert} title="Run updates paused"
-          actions={() => <Button size="sm" disabled={s.runs.refreshing} onclick={() => void s.runs.refresh()}>Retry</Button>}>
+          actions={() => (
+            <Button size="sm" aria-disabled={s.runs.refreshing || undefined} aria-busy={s.runs.refreshing || undefined}
+              onclick={() => { if (!s.runs.refreshing) void s.runs.refresh(); }}>Retry</Button>
+          )}>
           {`Runs last refreshed ${asOf(s.runs.updated, now.current)}. The comparison and exports may be out of date.`}
         </Callout>
       ) : null}

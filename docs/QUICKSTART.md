@@ -245,9 +245,12 @@ folo serve                      # http://127.0.0.1:7878
 - **Compare runs.** Select two to four runs and choose a baseline. Export a CSV or copy the comparison
   as Markdown. The baseline comes first. Check the effective batch size, warmup, seed and other
   settings before interpreting a difference. A blank metric means the value is unavailable.
-  Compare scores only within the same dataset. If Studio can't refresh the run list, **Run updates paused**
-  shows when it last succeeded. The table and exports use that time for running durations. Choose **Retry**
-  to check again now, or wait for the next automatic refresh.
+  Compare scores only within the same dataset. If Studio loses access to the server or can't refresh
+  the run list within 10 seconds, **Run updates paused** shows the last refresh time. Choose **Retry** to check
+  again now, or wait for the next automatic refresh. Until then, the table and exports use the last
+  successful refresh for elapsed time. Both reports flag the stale run list and include its refresh time
+  in UTC. If a worker stops responding or a run's metrics fail to load, its curve loses the live marker
+  until updates resume.
 - **Continue from Overview.** Select a labeling job, benchmark or loop below the chart to open it.
   Desktop refreshes the instance list every five seconds while Overview is open. If termination is
   unconfirmed, use the warning to check the instance in Cloud settings. A failed refresh leaves a warning
