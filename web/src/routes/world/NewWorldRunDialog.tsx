@@ -102,8 +102,8 @@ export default function NewWorldRunDialog(props: NewWorldRunDialogProps) {
     const v = parseWholeInt(raw);
     return v === null || v < min || v > max || v % step !== 0 ? fail(msg, adv) : v;
   };
-  const numField = (label: string, id: string, sig: typeof formEpochs, o: { min: number; max: number; step?: number | 'any'; optional?: boolean; hint?: string; placeholder?: string; suffix?: string }) => (
-    <Field label={label} for={id} optional={o.optional} hint={o.hint}>
+  const numField = (label: string, id: string, sig: typeof formEpochs, o: { min: number; max: number; step?: number | 'any'; optional?: boolean; hint?: string | (() => string | undefined); placeholder?: string; suffix?: string }) => (
+    <Field label={label} for={id} optional={o.optional} hint={typeof o.hint === 'function' ? o.hint() : o.hint}>
       <Input id={id} type="number" min={o.min} max={o.max} step={o.step} placeholder={o.placeholder} suffix={o.suffix} value={sig.get()} oninput={onInput(sig)} />
     </Field>
   );
@@ -217,7 +217,7 @@ export default function NewWorldRunDialog(props: NewWorldRunDialogProps) {
                     <Select id="wrun-offer" label="Cloud GPU" value={cloudOfferId.get() ?? ''} options={offerOptions.get()} disabled={!offerList.get()} onchange={(v) => { cloudOfferId.set(v); cloudOfferChosen.set(true); }} />
                   )}
                 </Field>
-                {numField('Stop after', 'wrun-hours', cloudHours, { min: MIN_HOURS, max: MAX_HOURS, step: 0.25, suffix: 'hours', hint: stopAfterHint(selectedProvisions.get(), maxCostUsd.get()) })}
+                {numField('Stop after', 'wrun-hours', cloudHours, { min: MIN_HOURS, max: MAX_HOURS, step: 0.25, suffix: 'hours', hint: () => stopAfterHint(selectedProvisions.get(), maxCostUsd.get()) })}
               </div>
             ) : null}
           </div>

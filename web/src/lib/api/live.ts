@@ -175,7 +175,11 @@ export class LiveBase {
 }
 
 const streams = new ReactiveSet<LiveRun>();
-const findStream = (id: string | undefined) => (!id ? undefined : [...streams].find((s) => s.runId === id && s.lost === null && !s.loading));
+function findStream(id: string | undefined): LiveRun | undefined {
+  if (!id) return undefined;
+  for (const s of streams) if (s.runId === id && s.lost === null && !s.loading) return s;
+  return undefined;
+}
 /** Returns the live `Run` from a mounted, up-to-date `LiveRun` stream for `id`, or undefined. */
 export const streamedRun = (id: string | undefined): Run | undefined => findStream(id)?.run;
 /** Returns only the status of a live mounted stream for `id`, without tracking 10 Hz step progress updates. */

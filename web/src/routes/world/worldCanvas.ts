@@ -22,6 +22,7 @@ export function rolloutPoints<T>(rows: T[], x: (row: T) => number, value: (row: 
 }
 export const errMsg = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
+/** Deletes a World catalog item, clears selection if active, refreshes, and shows toast feedback. */
 export async function removeWorldItem(
   del: () => Promise<unknown>, id: string, selectedId: Signal<string | null>,
   onRefresh: () => void, success: string, errTitle: string, onRemoved?: () => void,

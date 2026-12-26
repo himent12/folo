@@ -115,13 +115,13 @@ export function createFpsTracker(windowSize = 10) {
 let captureCanvas: HTMLCanvasElement | null = null;
 export function resetCaptureCanvas(): void { if (captureCanvas) { captureCanvas.width = captureCanvas.height = 0; captureCanvas = null; } }
 
-export function captureVideoFrame(video: HTMLVideoElement, opts: { mime?: 'image/jpeg' | 'image/png'; quality?: number } = {}): Promise<{ blob: Blob; width: number; height: number }> {
+export async function captureVideoFrame(video: HTMLVideoElement, opts: { mime?: 'image/jpeg' | 'image/png'; quality?: number } = {}): Promise<{ blob: Blob; width: number; height: number }> {
   const { videoWidth: width, videoHeight: height } = video;
-  if (!width || !height || video.readyState < 2) return Promise.reject(new Error('Video frame is not ready yet.'));
+  if (!width || !height || video.readyState < 2) throw new Error('Video frame is not ready yet.');
   captureCanvas ??= document.createElement('canvas');
   if (captureCanvas.width !== width || captureCanvas.height !== height) { captureCanvas.width = width; captureCanvas.height = height; }
   const ctx = captureCanvas.getContext('2d');
-  if (!ctx) return Promise.reject(new Error('2D canvas is unavailable in this browser.'));
+  if (!ctx) throw new Error('2D canvas is unavailable in this browser.');
   ctx.drawImage(video, 0, 0, width, height);
   return new Promise((resolve, reject) =>
     captureCanvas!.toBlob((b) => (b ? resolve({ blob: b, width, height }) : reject(new Error('Could not encode video frame.'))), opts.mime ?? 'image/jpeg', opts.quality ?? 0.92),

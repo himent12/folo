@@ -41,8 +41,9 @@ export default function RunCompare() {
   const s = compareState();
   const now = new Now(() => s.runsStale.get());
   const axisInfo = provideInfoSlot('cmp-axis-info');
-  const datasetNotice = () => !s.sameData.get() && s.chosen.get().length > 1
-    ? <Callout icon={TriangleAlert} tone="warning" runIn title="Different datasets" label="Run comparison">{DATA_CAVEAT}</Callout> : null;
+  const datasetNotice = () => (
+    <>{!s.sameData.get() && s.chosen.get().length > 1 ? <Callout icon={TriangleAlert} tone="warning" runIn title="Different datasets" label="Run comparison">{DATA_CAVEAT}</Callout> : null}</>
+  );
 
   const { flag: copiedMd, trigger: markCopiedMd } = useTimedFlag();
   const { liveNote, announce, isAlive } = useAnnounce();
@@ -79,16 +80,20 @@ export default function RunCompare() {
   });
 
   const missingNotice = () => {
-    const dropped = s.dropped.get();
-    return dropped.length ? (
-      <p class="caveat stale-note" role="status" data-missing-runs>
-        <span>
-          {dropped.length === 1 ? 'Removed missing run from this comparison: ' : `Removed ${dropped.length} missing runs from this comparison: `}
-          <For each={dropped} key={(id) => id}>{(id, i) => <>{i() > 0 ? ', ' : null}<Ident value={id()} /></>}</For>.
-        </span>{' '}
-        <Button size="sm" variant="ghost" onclick={() => s.dropped.set([])}>Dismiss</Button>
-      </p>
-    ) : null;
+    const dropped = () => s.dropped.get();
+    return (
+      <>
+        {dropped().length ? (
+          <p class="caveat stale-note" role="status" data-missing-runs>
+            <span>
+              {dropped().length === 1 ? 'Removed missing run from this comparison: ' : `Removed ${dropped().length} missing runs from this comparison: `}
+              <For each={dropped()} key={(id) => id}>{(id, i) => <>{i() > 0 ? ', ' : null}<Ident value={id()} /></>}</For>.
+            </span>{' '}
+            <Button size="sm" variant="ghost" onclick={() => s.dropped.set([])}>Dismiss</Button>
+          </p>
+        ) : null}
+      </>
+    );
   };
 
   const chips = () => (
@@ -100,7 +105,7 @@ export default function RunCompare() {
   );
 
   const plot = () => {
-    const failed = s.failedRuns.get(), fit = s.fit.get(), isEpoch = s.x.get() === 'epoch';
+    const failed = () => s.failedRuns.get(), fit = () => s.fit.get(), isEpoch = () => s.x.get() === 'epoch';
     return (
       <>
         {s.metrics.stale !== undefined && s.metrics.data ? (
@@ -108,16 +113,16 @@ export default function RunCompare() {
             Could not refresh these runs' metrics: the curves may be behind. Trying again…{' '}
             <Button size="sm" variant="ghost" onclick={() => void s.metrics.refresh()}>Retry</Button>
           </p>
-        ) : failed.length && s.metrics.data ? (
+        ) : failed().length && s.metrics.data ? (
           <p class="caveat stale-note" role="status">
             <span>
               {s.failedWithCache.get()
-                ? `Could not refresh these runs' metrics (${failed.map((r) => r.name).join(', ')}): the curves may be behind. Trying again…`
-                : `Could not load metrics for ${failed.map((r) => r.name).join(', ')}. Other runs are shown.`}
+                ? `Could not refresh these runs' metrics (${failed().map((r) => r.name).join(', ')}): the curves may be behind. Trying again…`
+                : `Could not load metrics for ${failed().map((r) => r.name).join(', ')}. Other runs are shown.`}
             </span>{' '}
-            <For each={failed} key={(r) => r.id}>{(r) => (
+            <For each={failed()} key={(r) => r.id}>{(r) => (
               <Button size="sm" variant="ghost" loading={!!s.retryingMetric.get()[r().id]} onclick={() => void s.fetchRunMetrics(r().id)}>
-                {failed.length === 1 ? 'Retry' : `Retry ${r().name}`}
+                {failed().length === 1 ? 'Retry' : `Retry ${r().name}`}
               </Button>
             )}</For>
           </p>
@@ -129,10 +134,10 @@ export default function RunCompare() {
         ) : (
           <Key when={s.metricId.get()}>
             <div class="swap" in:fade={{ duration: motion(160) }}>
-              <LineChart series={s.series.get()} height={s.height.get()} xDomain={s.xDomain.get()} xInteger={isEpoch}
-                yDomain={fit?.domain} yTickValues={fit?.ticks} yDecimals={fit?.decimals} curve="monotone"
-                valueFormat={(v) => metric(v)} xFormat={(v) => (isEpoch ? String(Math.round(v)) : `${Math.round(v)}%`)}
-                xTitle={(v) => (isEpoch ? `Epoch ${Math.round(v)}` : `${v.toFixed(0)}% through`)}
+              <LineChart series={s.series.get()} height={s.height.get()} xDomain={s.xDomain.get()} xInteger={isEpoch()}
+                yDomain={fit()?.domain} yTickValues={fit()?.ticks} yDecimals={fit()?.decimals} curve="monotone"
+                valueFormat={(v) => metric(v)} xFormat={(v) => (isEpoch() ? String(Math.round(v)) : `${Math.round(v)}%`)}
+                xTitle={(v) => (isEpoch() ? `Epoch ${Math.round(v)}` : `${v.toFixed(0)}% through`)}
                 yLabel={s.yCaption.get()} bind:cursor={s.cursor} bind:hint={s.hint} legend={false}
                 highlight={s.highlight.get()} recede endDots endLabels label={`${s.metricDef.get().label} for the compared runs`} />
             </div>
