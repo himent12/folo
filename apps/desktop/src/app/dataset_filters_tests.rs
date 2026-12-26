@@ -174,12 +174,26 @@ fn inspector_stays_anchored_when_class_or_empty_filters_change_under_it() {
 fn resizing_the_grid_keeps_the_keyboard_tile_visible_and_openable() {
     let mut h = AppHarness::keys_on(1440., 900., Mode::Dark, Route::Dataset(SHAPES.into()));
     let first = h.read(|t| t.filtered_image(SHAPES, 0).unwrap().id.clone());
-    let target = h.read(|t| t.filtered_image(SHAPES, 10 * t.grid_cols()).unwrap().id.clone());
+    let cols_1440 = h.read(|t| t.grid_cols());
+    let target = h.read(|t| t.filtered_image(SHAPES, 10 * cols_1440).unwrap().id.clone());
     let key = format!("tile-{target}");
     h.focus(&format!("tile-{first}"));
     for _ in 0..10 {
         h.key_down("down");
     }
+    h.assert_focused(&key);
+    h.assert_mounted(&[&key]);
+
+    // A 1px resize that keeps the column count must not jump the row to the viewport center.
+    let scroll_before = h.read(|t| f32::from(-t.grid_scroll.0.borrow().base_handle.offset().y));
+    h.resize(1440., 899.);
+    h.frame();
+    let scroll_after = h.read(|t| f32::from(-t.grid_scroll.0.borrow().base_handle.offset().y));
+    assert_eq!(h.read(|t| t.grid_cols()), cols_1440);
+    assert!(
+        (scroll_after - scroll_before).abs() <= 4.,
+        "expected minimal scroll adjustment on 1px resize: before={scroll_before}, after={scroll_after}"
+    );
     h.assert_focused(&key);
     h.assert_mounted(&[&key]);
 
@@ -198,6 +212,36 @@ fn resizing_the_grid_keeps_the_keyboard_tile_visible_and_openable() {
     h.resize(1440., 900.);
     h.frame();
     h.assert_unmounted(&[&key]);
+}
+
+#[test]
+fn resizing_the_grid_after_mouse_closing_inspector_keeps_focused_tile_openable() {
+    let mut h = AppHarness::keys_on(1440., 900., Mode::Dark, Route::Dataset(SHAPES.into()));
+    let cols_1440 = h.read(|t| t.grid_cols());
+    let idx = 10 * cols_1440;
+    let target = h.read(|t| t.filtered_image(SHAPES, idx).unwrap().id.clone());
+    let key = format!("tile-{target}");
+
+    // Open the inspector partway down the grid, then close it with the mouse Close button.
+    // `close_inspector` restores focus to `tile-{target}` while pointer input keeps `kb == false`.
+    h.open_inspector(SHAPES, idx);
+    h.assert_insp(SHAPES, &target);
+    h.click_n(1389., 49., 1);
+    h.settle();
+    h.check(|t| t.inspector.is_none() && !t.kb);
+    h.assert_focused(&key);
+    h.assert_mounted(&[&key]);
+
+    // Resizing across a column-count change must keep the focused tile mounted even with `kb == false`.
+    h.resize(960., 620.);
+    h.frame();
+    assert_ne!(h.read(|t| t.grid_cols()), cols_1440);
+    h.check(|t| !t.kb);
+    h.assert_focused(&key);
+    h.assert_mounted(&[&key]);
+
+    h.press("enter");
+    h.assert_insp(SHAPES, &target);
 }
 
 #[test]

@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use folo_ui::prelude::FluentBuilder;
 use folo_ui::{
-    AnyElement, Bounds, Context, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Pixels, Point,
-    SharedString, StatefulInteractiveElement, Styled, Window, canvas, div, px, uniform_list,
+    AnyElement, Bounds, Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
+    Pixels, Point, SharedString, StatefulInteractiveElement, Styled, Window, canvas, div, px, uniform_list,
 };
 
 use super::{col, hstack, row, sm, sm_tnum, tip0, w_fix};
@@ -18,9 +18,13 @@ use crate::ui::*;
 const GAP: f32 = 8.;
 const TILE_SIZES: [f32; 3] = [120., 168., 240.];
 
-/// The focused tile's filtered position and the layout used to render it.
+/// The focused tile's identity, filtered position, and the layout used to render it.
 pub(crate) struct GridFocus {
+    dataset: SharedString,
+    image_id: SharedString,
+    handle: FocusHandle,
     index: usize,
+    cols: usize,
     viewport: folo_ui::Size<Pixels>,
     width: Pixels,
 }
@@ -317,23 +321,42 @@ impl FoloApp {
                 ds.classes.iter().cloned().map(SharedString::from).collect();
             let fit = if self.ds_fill { crate::viz::Fit::Cover } else { crate::viz::Fit::Contain };
             let previous = self.grid_focus.take();
+            // The viewport changes first, then the measured grid width reflows the rows.
+            // Reveal on both passes (even after pointer interactions clear `self.kb`),
+            // leaving wheel scrolling and explicit scroll requests alone.
+            if let Some(prev) = &previous
+                && prev.dataset == ds_id
+                && (prev.viewport != window.viewport_size() || prev.width != self.grid_width.get())
+                && prev.handle.is_focused(window)
+                && window.is_focus_mounted(&prev.handle)
+                && self.ds_scroll_anchor.is_none()
+                && self.grid_scroll.0.borrow().deferred_scroll_to_item.is_none()
+                && self
+                    .filtered_image(&ds_id, prev.index)
+                    .is_some_and(|image| prev.image_id.as_ref() == image.id.as_str())
+            {
+                let row = prev.index / cols;
+                let strategy = if cols != prev.cols {
+                    folo_ui::ScrollStrategy::Center
+                } else {
+                    let scroll_top = f32::from(-self.grid_scroll.0.borrow().base_handle.offset().y).max(0.);
+                    if (row as f32) * row_h < scroll_top {
+                        folo_ui::ScrollStrategy::Top
+                    } else {
+                        folo_ui::ScrollStrategy::Bottom
+                    }
+                };
+                self.grid_scroll.scroll_to_item(row, strategy);
+            }
             if self.kb
-                && let Some((key, handle)) =
-                    self.focus.borrow().iter().find(|(k, f)| k.starts_with("tile-") && f.is_focused(window))
+                && (previous.as_ref().is_some_and(|p| p.handle.is_focused(window))
+                    || self
+                        .focus
+                        .borrow()
+                        .iter()
+                        .any(|(k, f)| k.starts_with("tile-") && f.is_focused(window)))
             {
                 self.hint_keys("Arrows move between images · Enter opens one in the inspector");
-                // The viewport changes first, then the measured grid width reflows the rows.
-                // Reveal on both passes, but leave wheel scrolling and explicit scroll requests alone.
-                if let Some(prev) = previous
-                    && (prev.viewport != window.viewport_size() || prev.width != self.grid_width.get())
-                    && window.is_focus_mounted(handle)
-                    && self.ds_scroll_anchor.is_none()
-                    && self.grid_scroll.0.borrow().deferred_scroll_to_item.is_none()
-                    && let Some(image) = self.filtered_image(&ds_id, prev.index)
-                    && key.strip_prefix("tile-") == Some(image.id.as_str())
-                {
-                    self.grid_scroll.scroll_to_item(prev.index / cols, folo_ui::ScrollStrategy::Center);
-                }
             }
             let wheel_ds = ds_id.clone();
             let grid = uniform_list(
@@ -366,10 +389,15 @@ impl FoloApp {
                             let raw_idx = *raw_idx;
                             let key = format!("tile-{}", meta.id);
                             let img_id = SharedString::from(meta.id.clone());
-                            let focused = this.fh(key.clone(), cx).is_focused(window);
+                            let handle = this.fh(key.clone(), cx);
+                            let focused = handle.is_focused(window);
                             if focused {
                                 this.grid_focus = Some(GridFocus {
+                                    dataset: ds_id.clone(),
+                                    image_id: img_id.clone(),
+                                    handle,
                                     index: idx,
+                                    cols,
                                     viewport: window.viewport_size(),
                                     width: px(width),
                                 });
