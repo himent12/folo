@@ -8,7 +8,7 @@ use smallvec::SmallVec;
 
 use crate::{
     App, AvailableSpace, Bounds, Context, Entity, EntityId, FluentBuilder, FocusHandle, FocusId, Pixels,
-    Point, SharedString, Size, Style, Window,
+    Point, SharedString, Size, Window,
 };
 
 /// An element: GPUI 0.2.2's trait, unchanged (the app implements it by hand in `src/input.rs`).
@@ -378,7 +378,7 @@ pub struct Empty;
 impl_simple_element!(
     for () Empty,
     state = ((), ()),
-    request_layout(_this, _, window, cx) => (window.request_layout(Style::default(), None, cx), ()),
+    request_layout(_this, _, window, _) => (window.request_default_layout(), ()),
     prepaint(_this, _, _, _, _, _) => {},
     paint(_this, _, _, _, _, _, _) => {}
 );
@@ -411,7 +411,7 @@ impl<E: Element> Element for Option<E> {
                 let (layout_id, state) = el.request_layout(id, inspector_id, window, cx);
                 (layout_id, Some(state))
             }
-            None => (window.request_layout(Style::default(), None, cx), None),
+            None => (window.request_default_layout(), None),
         }
     }
     fn prepaint(

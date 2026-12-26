@@ -23,7 +23,9 @@ pub use dispatch::{DispatchTree, FocusHandle, FocusId, FocusMap, Focusable, Weak
 pub use draw::FrameTimes;
 pub(crate) use draw::PaintAnimation;
 pub use frame::*;
-pub(crate) use layout_tree::{MeasureKey, TaffyLayoutEngine};
+#[cfg(test)]
+pub(crate) use layout_tree::MeasureKey;
+pub(crate) use layout_tree::{TaffyLayoutEngine, TextMeasure};
 pub use primitives::{PaintQuad, fill, outline, quad};
 
 use std::{

@@ -16,6 +16,12 @@ pub(crate) mod fx_hash {
     pub(crate) struct FxHasher(u64);
 
     impl FxHasher {
+        /// Seeds an `FxHasher` directly from a previously finalized hash state.
+        #[inline]
+        pub(crate) const fn from_hash(hash: u64) -> Self {
+            Self(hash)
+        }
+
         #[inline]
         fn add(&mut self, word: u64) {
             self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(SEED);
@@ -155,4 +161,5 @@ pub use line_wrapper::*;
 pub use paint::*;
 pub use system::*;
 pub use types::*;
+pub(crate) use window_text_system::TextCacheKey;
 pub use window_text_system::*;
