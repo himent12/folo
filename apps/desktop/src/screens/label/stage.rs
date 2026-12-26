@@ -20,8 +20,8 @@ use crate::viz::{DrawBox, Fit, hit_box, image_rect, paint_image_with_boxes, to_i
 
 const HANDLE_HIT_RADIUS_PX: f32 = 8.0;
 
-// Keep the smallest hit, but let a selected duplicate win ties. Moving decimal coordinates
-// can change the low bits of an f32 span, so compare ties at the editor's tenth-pixel precision.
+// Prefer the selected box on exact ties (including imported coordinates) and on ties at the
+// editor's tenth-pixel precision, since moving a duplicate can change the low bits of an f32 span.
 fn label_hit(boxes: &[DrawBox], selected: Option<usize>, x: f32, y: f32) -> Option<usize> {
     let hit = hit_box(boxes, x, y)?;
     let Some(index) = selected.filter(|&i| i != hit) else { return Some(hit) };
@@ -29,9 +29,12 @@ fn label_hit(boxes: &[DrawBox], selected: Option<usize>, x: f32, y: f32) -> Opti
     if !(b.x1 <= x && x <= b.x2 && b.y1 <= y && y <= b.y2) {
         return Some(hit);
     }
+    let smallest = &boxes[hit];
+    let area = |b: &DrawBox| (b.x2 - b.x1) * (b.y2 - b.y1);
     let span = |lo: f32, hi: f32| f64::from((hi * 10.).round()) - f64::from((lo * 10.).round());
-    let area = |b: &DrawBox| span(b.x1, b.x2) * span(b.y1, b.y2);
-    Some(if area(b) == area(&boxes[hit]) { index } else { hit })
+    let grid_area = |b: &DrawBox| span(b.x1, b.x2) * span(b.y1, b.y2);
+    let tied = area(b) == area(smallest) || grid_area(b) == grid_area(smallest);
+    Some(if tied { index } else { hit })
 }
 
 impl FoloApp {
@@ -371,5 +374,11 @@ mod tests {
         assert_eq!(label_hit(&boxes, Some(1), 25., 45.), Some(0));
         assert_eq!(label_hit(&boxes, Some(1), 115., 115.), None);
         assert_eq!(label_hit(&boxes, None, 44., 70.), hit_box(&boxes, 44., 70.));
+
+        // Imported boxes can have identical spans before their endpoints are snapped.
+        let imported =
+            [DrawBox::new(0, 50.0625, 30., 100.1875, 90.), DrawBox::new(1, 51.125, 30., 101.25, 90.)];
+        assert_eq!(label_hit(&imported, Some(1), 75., 60.), Some(1));
+        assert_eq!(label_hit(&imported, None, 75., 60.), Some(0));
     }
 }
