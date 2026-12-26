@@ -1,6 +1,7 @@
 //! Automatic device/model latency-budget profiling and resolved `Predictor` execution tests.
 
 use std::collections::BTreeMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use folo_api::{ImageSize, InferencePreset, InferenceTask};
 use folo_data::Image;
@@ -9,8 +10,8 @@ use folo_vision::model::v2::FoloV2Config;
 use folo_vision::model::{Detector, HeadMode};
 use folo_vision::preset::{
     MAX_PROFILE_WARMUP, MultiViewMode, PresetOverrides, PresetTimingSamples, ProfileConfig, ProfileMeta,
-    VAL_CONF, percentile, profile_detector, profile_predictor, recommend_profile, resolve_all_presets,
-    resolve_inference, synthetic_probe_image,
+    VAL_CONF, percentile, profile_detector, profile_predictor, profile_predictor_while, recommend_profile,
+    resolve_all_presets, resolve_inference, synthetic_probe_image,
 };
 use folo_vision::{Precision, PredictConfig, Predictor};
 
@@ -207,7 +208,8 @@ fn profile_predictor_runs_end_to_end_and_restores_predictor_state() {
         overrides: PresetOverrides { imgsz: Some(64), ..Default::default() },
         ..Default::default()
     };
-    let report = profile_predictor(&mut predictor, Some(&[probe]), &cfg).unwrap();
+    let images = Some(std::slice::from_ref(&probe));
+    let report = profile_predictor(&mut predictor, images, &cfg).unwrap();
     assert_eq!(report.presets.len(), 3);
     assert_eq!(report.probe_source, "image");
     assert_eq!((report.warmup, report.repeats), (1, 2));
@@ -246,7 +248,7 @@ fn profile_predictor_runs_end_to_end_and_restores_predictor_state() {
     // Also verify task = Val profiling applies multi_label + square canvas + conf 0.001 and restores state.
     let val_report = profile_predictor(
         &mut predictor,
-        Some(&[synthetic_probe_image(64, 48)]),
+        images,
         &ProfileConfig {
             task: InferenceTask::Val,
             warmup: Some(1),
@@ -264,20 +266,24 @@ fn profile_predictor_runs_end_to_end_and_restores_predictor_state() {
     assert!(predictor.conf_inclusive());
 
     // Reject invalid profile configs and malformed probe images upfront without mutating predictor state.
-    let mut pcc = BTreeMap::new();
-    pcc.insert(0, 0.33);
-    predictor.set_per_class_conf(Some(pcc.clone())).unwrap();
-    predictor.set_detailed_timing(true);
-    predictor.set_multi_label(true);
-    predictor.set_refine_edges(true).unwrap();
+    let pcc = BTreeMap::from([(0, 0.33)]);
+    for p in [&mut predictor, &mut pred_v2] {
+        p.set_per_class_conf(Some(pcc.clone())).unwrap();
+        p.set_conf_inclusive(true);
+        p.set_detailed_timing(true);
+        p.set_multi_label(true);
+        p.set_refine_edges(true).unwrap();
+    }
     let bad_img = Image { width: 64, height: 48, data: Vec::new() };
     assert!(profile_predictor(&mut predictor, Some(&[bad_img]), &ProfileConfig::default()).is_err());
-    let assert_restored = |p: &Predictor| {
-        assert_eq!(p.config(), &initial_cfg);
+    let assert_restored = |p: &Predictor, original: &PredictConfig, head, max_nms| {
+        assert_eq!(p.config(), original);
+        assert_eq!(p.detector().head_mode(), head);
+        assert_eq!(p.max_nms(), max_nms);
         assert_eq!(p.per_class_conf(), Some(&pcc));
         assert!(p.conf_inclusive() && p.multi_label() && p.refine_edges() && p.detailed_timing());
     };
-    assert_restored(&predictor);
+    assert_restored(&predictor, &initial_cfg, HeadMode::O2m, None);
 
     // `Val` with `imgsz > 8192` passes `resolve_all_presets` but must be rejected upfront before mutating predictor.
     let huge_val = ProfileConfig {
@@ -286,37 +292,40 @@ fn profile_predictor_runs_end_to_end_and_restores_predictor_state() {
         ..Default::default()
     };
     assert!(profile_predictor(&mut predictor, None, &huge_val).is_err());
-    assert_restored(&predictor);
+    assert_restored(&predictor, &initial_cfg, HeadMode::O2m, None);
 
-    // Successful run with `head` override, `per_class_conf`, `refine_edges`, `max_nms`, and `detailed_timing = true` restores every field.
-    pred_v2.set_per_class_conf(Some(pcc.clone())).unwrap();
-    pred_v2.set_detailed_timing(true);
-    pred_v2.set_refine_edges(true).unwrap();
+    // The saved config has no explicit head. Restore the actual O2o branch as well as its overrides.
     pred_v2.set_max_nms(Some(100));
     let o2o_cfg = pred_v2.config().clone();
-    let head_ov_report = profile_predictor(
-        &mut pred_v2,
-        Some(&[synthetic_probe_image(64, 48)]),
-        &ProfileConfig {
-            warmup: Some(1),
-            repeats: Some(1),
-            overrides: PresetOverrides { imgsz: Some(64), head: Some(HeadMode::O2m), ..Default::default() },
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert!(head_ov_report.presets.iter().all(|e| e.effective.head == "o2m"));
-    assert_eq!(
-        (
-            pred_v2.config(),
-            pred_v2.detector().head_mode(),
-            pred_v2.per_class_conf(),
-            pred_v2.refine_edges(),
-            pred_v2.max_nms(),
-            pred_v2.detailed_timing()
-        ),
-        (&o2o_cfg, HeadMode::O2o, Some(&pcc), true, Some(100), true)
-    );
+    let check_o2o = |p: &Predictor| assert_restored(p, &o2o_cfg, HeadMode::O2o, Some(100));
+    let override_cfg = ProfileConfig {
+        warmup: Some(1),
+        repeats: Some(1),
+        overrides: PresetOverrides { imgsz: Some(64), head: Some(HeadMode::O2m), ..Default::default() },
+        ..Default::default()
+    };
+    let report = profile_predictor(&mut pred_v2, images, &override_cfg).unwrap();
+    assert!(report.presets.iter().all(|e| e.effective.head == "o2m"));
+    check_o2o(&pred_v2);
+
+    // Let the first O2m warmup finish before interrupting the next pass.
+    let interrupt = |p: &mut Predictor, unwind: bool| {
+        let mut first = true;
+        profile_predictor_while(p, images, &override_cfg, || {
+            if std::mem::take(&mut first) {
+                return true;
+            }
+            if unwind {
+                panic!("profiling interrupted");
+            }
+            false
+        })
+    };
+    assert!(interrupt(&mut pred_v2, false).unwrap().is_none());
+    check_o2o(&pred_v2);
+    let panic = catch_unwind(AssertUnwindSafe(|| interrupt(&mut pred_v2, true))).unwrap_err();
+    assert_eq!(panic.downcast_ref::<&str>(), Some(&"profiling interrupted"));
+    check_o2o(&pred_v2);
 
     // `profile_detector` honors explicit `overrides.imgsz` even if checkpoint metadata has non-multiple-of-32 `imgsz = 650`.
     let mut bad_imgsz_det = Detector::from(fused_v1("n", 3, HeadMode::O2m, 17, false));
