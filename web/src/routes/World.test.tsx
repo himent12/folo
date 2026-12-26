@@ -5,8 +5,9 @@ import { ApiError, type WorldEventHandlers } from '$lib/api/client';
 import { MockApi } from '$lib/api/mock';
 import { FEATURE_WORLD_MODELS, RL_FEATURE, type WorldExportResult, type WorldStepResponse } from '$lib/api/types';
 import {
-  btn, chooseOpt, click, deferred, fireKey, openRoute, q, qa, stubDialogEnv, submitForm, teardownRoute, textOf, typeIn, until,
+  btn, chooseOpt, click, deferred, fireKey, openRoute, pressKey, q, qa, stubDialogEnv, submitForm, teardownRoute, textOf, typeIn, until, withClientWidth,
 } from './routeTestHarness.testing';
+import { makeRect, tapAt } from '../../framework/testing';
 import Playground from './Playground';
 import Rl from './Rl';
 import World from './World';
@@ -330,6 +331,57 @@ describe('World Models route (#/world)', () => {
     setSize(64, 16, 16);
     await submitForm(dlg);
     await until(() => textOf(target).includes('qa-breakout'), 'created dataset');
+  });
+
+  it('breaks a long rollout curve at null PSNR but keeps SSIM and skipped evaluations connected', async () => {
+    const api = new MockApi('normal', 0);
+    const [epoch] = (await api.worldRunMetrics('wrun_arena_done')).epochs;
+    const metric = epoch!.rollout[0]!;
+    api.worldRunEvents = () => () => {};
+    api.worldRunMetrics = async () => ({
+      steps: [],
+      epochs: Array.from({ length: 10_000 }, (_, i) => ({
+        ...epoch!, epoch: i + 1,
+        rollout: i === 500 ? [] : [{ ...metric, horizon: 1, psnr: i >= 3500 && i < 5900 ? null : 20 + i / 1000 }],
+      })),
+    });
+    await withClientWidth(600, async () => {
+      const target = openWorld(api, '/world?tab=runs');
+      const path = () => q('svg[aria-label^="Per-horizon"] .line', target)?.getAttribute('d');
+      const psnr = await until(path, 'rollout curve');
+      expect(psnr.match(/M/g)).toHaveLength(2);
+      expect(psnr.match(/[ML]/g)!.length).toBeLessThan(800);
+      click(btn(q('[aria-label="Rollout decay metric"]', target)!, 'SSIM'));
+      expect(path()!.match(/M/g)).toHaveLength(1);
+    });
+  });
+
+  it('shows a gap for a missing model evaluation, pins the gap as a dash, and skips it with the keyboard', async () => {
+    const api = new MockApi('normal', 0), models = await api.worldModels();
+    const rollout = models[0]!.eval!.rollout;
+    rollout[1]!.psnr = null;
+    api.worldModels = async () => models;
+    await withClientWidth(600, async () => {
+      const target = openWorld(api, '/world?tab=models');
+      const svg = await until(() => q<SVGSVGElement>('svg[aria-label="PSNR by rollout horizon"]', target), 'evaluation curve');
+      expect(q('.line', svg)!.getAttribute('d')!.match(/M/g)).toHaveLength(2);
+      svg.getBoundingClientRect = () => makeRect(0, 0, 600, 160);
+      const axis = q('.axis', svg)!;
+      const [x1, x2] = [Number(axis.getAttribute('x1')), Number(axis.getAttribute('x2'))];
+      const [h0, hGap, hLast] = [rollout[0]!.horizon, rollout[1]!.horizon, rollout.at(-1)!.horizon];
+      const gapPx = x1 + ((hGap - h0) / (hLast - h0)) * (x2 - x1);
+      tapAt(svg, gapPx);
+      expect([
+        Boolean(q('.cursor.pinned', svg)),
+        textOf(q('.curve .legend .at', target)),
+        textOf(q('.curve .legend .val', target)),
+        qa('.dot', svg).length,
+        svg.innerHTML.includes('NaN') || svg.innerHTML.includes('Infinity'),
+      ]).toEqual([true, `${hGap}-step`, '—', 0, false]);
+      pressKey(svg, 'Home');
+      pressKey(svg, 'ArrowRight');
+      expect(textOf(q('.curve .legend .at', target))).toBe(`${rollout[2]!.horizon}-step`);
+    });
   });
 
   it('Models tab: evaluates with PSNR/SSIM toggle, badges W×H/mem/latent, isolates export dialog, disables mock download, and opens in Playground', async () => {

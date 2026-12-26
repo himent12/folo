@@ -9,20 +9,24 @@ export function hoverOf(
 ) {
   if (cursor == null || !Number.isFinite(cursor) || !hasData || cursor < xExtent[0] || cursor > xExtent[1]) return null;
   const rows: { s: Series; p: Pt }[] = [];
+  let refX = NaN, bestDist = Infinity, bestFinite = false;
   for (const s of keyed) {
     const pts = s.points, first = pts[0], last = pts[pts.length - 1];
     if (!first || !last || !Number.isFinite(first.x) || !Number.isFinite(last.x)) continue;
     const tol = pts.length > 1 ? (last.x - first.x) / (pts.length - 1) / 2 : 0.5;
     if (cursor < first.x - tol || cursor > last.x + tol) continue;
     const p = pts[nearest(pts, cursor)];
-    if (p && Number.isFinite(p.x) && Number.isFinite(p.y)) rows.push({ s, p });
+    if (!p || !Number.isFinite(p.x)) continue;
+    const finite = Number.isFinite(p.y);
+    if (finite) rows.push({ s, p });
+    const d = Math.abs(p.x - cursor);
+    if (d < bestDist || (d === bestDist && finite && !bestFinite)) (refX = p.x, bestDist = d, bestFinite = finite);
   }
-  if (!rows.length) return null;
-  const ref = rows.reduce((a, b) => (Math.abs(b.p.x - cursor) < Math.abs(a.p.x - cursor) ? b : a));
-  const px = x(ref.p.x);
+  if (!Number.isFinite(refX)) return null;
+  const px = x(refX);
   if (!Number.isFinite(px)) return null;
-  const fmt = xTitle ?? xFormat, title = fmt(ref.p.x);
-  return { rows: rows.map((r) => ({ ...r, at: fmt(r.p.x) === title ? null : fmt(r.p.x) })), px, xv: ref.p.x, title };
+  const fmt = xTitle ?? xFormat, title = fmt(refX);
+  return { rows: rows.map((r) => ({ ...r, at: fmt(r.p.x) === title ? null : fmt(r.p.x) })), px, xv: refX, title };
 }
 
 /** Returns the pickable series id whose drawn polyline passes closest to `(px, py)` within `r` px. */

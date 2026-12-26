@@ -1,23 +1,44 @@
 // Point helpers shared by charts: min/max downsampling, EMA smoothing, binary nearest search, linear ticks.
 export interface Pt { x: number; y: number; }
 
-/** Min/max bucket downsampling preserving spikes and the final finite point. */
-export function downsample(points: Pt[], buckets: number): Pt[] {
+const finite = (p: Pt) => Number.isFinite(p.x) && Number.isFinite(p.y);
+
+/**
+ * Keep at most two extrema per bucket and the final valid point. For SVG paths,
+ * pass the renderer's defined test to also retain one separator between runs.
+ */
+export function downsample(points: Pt[], buckets: number, defined?: (p: Pt) => boolean): Pt[] {
   if (points.length <= buckets * 2 || buckets < 2) return points;
-  const out: Pt[] = [], size = points.length / buckets;
+  const out: Pt[] = [], size = points.length / buckets, valid = defined ?? finite;
+  // Identify each run by the last gap before it. A bucket can straddle many
+  // gaps, but only breaks between retained vertices need to reach the path.
+  let gap = -1, emittedGap = -1, last = -1, lastGap = -1;
+  function emit(i: number, before: number) {
+    if (defined && out.length && before !== emittedGap) out.push(points[before]!);
+    out.push(points[i]!);
+    emittedGap = before;
+  }
   for (let b = 0; b < buckets; b++) {
-    const start = Math.floor(b * size), end = Math.min(points.length, Math.floor((b + 1) * size));
-    let min: Pt | undefined, max: Pt | undefined;
+    const start = Math.floor(b * size), end = b === buckets - 1 ? points.length : Math.floor((b + 1) * size);
+    let min = -1, max = -1, minGap = -1, maxGap = -1;
+    let lo = Infinity, hi = -Infinity;
     for (let i = start; i < end; i++) {
       const p = points[i]!;
-      if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) continue;
-      if (!min || p.y < min.y) min = p;
-      if (!max || p.y > max.y) max = p;
+      if (!valid(p)) {
+        gap = i;
+        continue;
+      }
+      if (p.y < lo) { lo = p.y; min = i; minGap = gap; }
+      if (p.y > hi) { hi = p.y; max = i; maxGap = gap; }
+      last = i;
+      lastGap = gap;
     }
-    if (min && max) out.push(...(min === max ? [min] : min.x < max.x ? [min, max] : [max, min]));
+    if (min < 0) continue;
+    if (max < min) emit(max, maxGap);
+    emit(min, minGap);
+    if (max > min) emit(max, maxGap);
   }
-  const last = points[points.length - 1];
-  if (last && Number.isFinite(last.x) && Number.isFinite(last.y) && out[out.length - 1] !== last) out.push(last);
+  if (last >= 0 && out.at(-1) !== points[last]) emit(last, lastGap);
   return out;
 }
 

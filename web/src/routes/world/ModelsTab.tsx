@@ -27,7 +27,7 @@ import Stat from '$lib/ui/Stat';
 import TableState from '$lib/ui/TableState';
 import { toast } from '$lib/ui/toast';
 import HorizonTable from './HorizonTable';
-import { autoSelectFirst, errMsg, formatPsnr, formatWorldSize, ROLLOUT_METRIC_OPTIONS, rowSelectKey } from './worldCanvas';
+import { autoSelectFirst, errMsg, formatPsnr, formatWorldSize, ROLLOUT_METRIC_OPTIONS, rolloutPoints, rowSelectKey } from './worldCanvas';
 
 interface ModelsTabProps {
   setupAction?: JSX.Element; models: WorldModel[]; loading: boolean; error: unknown; rlEnabled?: boolean;
@@ -56,7 +56,7 @@ export default function ModelsTab(props: ModelsTabProps) {
   const selectedReport = computed(() => { const m = selectedModel.get(); return m ? reportOf(m) : null; });
   const curve = computed(() => {
     const field = metric.get();
-    const points = (selectedReport.get()?.rollout ?? []).flatMap((r) => (r[field] !== null && Number.isFinite(r[field]) ? [{ x: r.horizon, y: r[field]! }] : []));
+    const points = rolloutPoints(selectedReport.get()?.rollout ?? [], (r) => r.horizon, (r) => r[field]);
     return [{ id: field, label: field.toUpperCase(), color: 'var(--chart-1)', points }];
   });
 

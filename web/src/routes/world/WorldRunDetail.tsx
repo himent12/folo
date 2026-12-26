@@ -17,7 +17,7 @@ import Segmented from '$lib/ui/Segmented';
 import Stat from '$lib/ui/Stat';
 import StatusBadge from '$lib/ui/StatusBadge';
 import HorizonTable from './HorizonTable';
-import { CHECKPOINT_OPTIONS, formatPsnr, formatWorldSize, ROLLOUT_METRIC_OPTIONS } from './worldCanvas';
+import { CHECKPOINT_OPTIONS, formatPsnr, formatWorldSize, ROLLOUT_METRIC_OPTIONS, rolloutPoints } from './worldCanvas';
 
 export type WorldPlaygroundTarget = { kind: 'model'; modelId: string } | { kind: 'run'; runId: string; checkpoint: WorldCheckpointKind };
 export interface ResolvedWorldSample { sample: WorldSample; src: string; }
@@ -61,10 +61,7 @@ export default function WorldRunDetail(props: WorldRunDetailProps) {
     const metric = rolloutMetric.get();
     return rolloutHorizons.get().map((horizon, idx) => ({
       id: `h${horizon}`, label: `${horizon}-step`, color: HORIZON_COLORS[idx % HORIZON_COLORS.length]!, fill: idx === 0, dashed: idx >= 2,
-      points: props.epochs.flatMap((ep) => {
-        const y = ep.rollout.find((h) => h.horizon === horizon)?.[metric];
-        return y !== undefined && y !== null && Number.isFinite(y) ? [{ x: ep.epoch, y }] : [];
-      }),
+      points: rolloutPoints(props.epochs, (ep) => ep.epoch, (ep) => ep.rollout.find((h) => h.horizon === horizon)?.[metric]),
     }));
   });
   const ssimDomain = computed<[number, number]>(() => {
