@@ -208,10 +208,21 @@ function Fingerprint([int]$x, [int]$y, [int]$w, [int]$hh) {
 }
 
 # Points in the title bar (physical px), from the client area: the bar is 48 px tall, the caption
-# buttons 46 px wide at the right, the search field 320 px left of them, the sidebar 232 px wide.
+# buttons 46 px wide at the right, the sidebar 232 px wide.
 function Bar { $c = Client; [int]($c.Top + 24 * $script:s) }
 function BtnX([int]$i) { $c = Client; [int]($c.Right - (46 * $i + 23) * $script:s) }  # 0 close, 1 max, 2 min
-function DragX { $c = Client; [int]($c.Right - 500 * $script:s) }
+# The search field sits left of the caption buttons, theme and shortcut buttons, divider and gaps.
+function Get-SearchField {
+    $c = Client
+    $w = if (($c.Right - $c.Left) -lt (1120 * $script:s)) { 256 } else { 320 }
+    $rightInset = 3 * 46 + 8 + 28 + 17 + 28 + 12
+    [pscustomobject]@{
+        Left = [int]($c.Right - ($rightInset + $w) * $script:s)
+        Center = [int]($c.Right - ($rightInset + $w / 2) * $script:s)
+        Width = [int]($w * $script:s)
+    }
+}
+function DragX { [int]((Get-SearchField).Left - 32 * $script:s) }
 function BrandX { $c = Client; [int]($c.Left + 180 * $script:s) }
 
 function Launch([string]$label) {
@@ -254,7 +265,7 @@ function OverlayChecks([string]$what, [byte]$key) {
     Check "${what}: opens and dims the title bar" ($dim -ne $plain) ""
     $c = Client
     # The dimmed search field is part of the drag band: a click neither reaches it nor dismisses.
-    Click ([int]($c.Right - (138 + 12 + 160) * $script:s)) (Bar); Settle
+    Click (Get-SearchField).Center (Bar); Settle
     Check "${what}: a click on the dimmed search field does nothing" (((BrandFp) -eq $dim) -and (Same (Rect) $r0)) (State)
     Click (BtnX 1) (Bar); Settle
     Check "${what}: Maximize maximizes, it stays open" ((Zoomed) -and ((BrandFp) -eq $dim)) (State)
@@ -304,7 +315,7 @@ try {
     $before = Fingerprint $brand[0] $brand[1] $brand[2] $brand[3]
     Settle 300
     $stable = $before -eq (Fingerprint $brand[0] $brand[1] $brand[2] $brand[3])
-    Click ([int]($c.Right - (138 + 12 + 140) * $s)) (Bar); Settle
+    Click (Get-SearchField).Center (Bar); Settle
     $after = Fingerprint $brand[0] $brand[1] $brand[2] $brand[3]
     Check "search field click opens the palette" ($stable -and $before -ne $after -and (Same (Rect) $r0)) (State)
     Key 0x1B 0; Settle 600
@@ -314,7 +325,8 @@ try {
     # Keyboard mode: focus went back to the search field. An arrow key turns keyboard mode on (its
     # focus ring shows); a press on the title bar's drag area turns it off, as any press does.
     Hover (DragX) (Bar); Settle 400
-    $field = @([int]($c.Right - (138 + 12 + 320 + 6) * $s), [int]($c.Top + 2 * $s), [int](332 * $s), [int](44 * $s))
+    $search = Get-SearchField
+    $field = @([int]($search.Left - 6 * $s), [int]($c.Top + 2 * $s), [int]($search.Width + 12 * $s), [int](44 * $s))
     $plain = Fingerprint $field[0] $field[1] $field[2] $field[3]
     Key 0x26 0; Settle 500   # Up
     $ring = Fingerprint $field[0] $field[1] $field[2] $field[3]

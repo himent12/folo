@@ -125,18 +125,21 @@ function Away {
 }
 
 # The headless shot of a scenario (cached).
-function Shot([string]$scenario, [int]$w = 1280, [int]$hh = 800) {
-    $file = Join-Path "$Out\shots" ("{0}-{1}x{2}.png" -f ($scenario -replace '[+]', '_'), $w, $hh)
+function Shot([string]$scenario, [int]$w = 1280, [int]$hh = 800, [string]$route = "") {
+    $routeArgs = @()
+    $key = $scenario -replace '[+]', '_'
+    if ($route) { $routeArgs = @("--open", $route); $key += "-open-$route" }
+    $file = Join-Path "$Out\shots" ("{0}-{1}x{2}.png" -f $key, $w, $hh)
     if (-not (Test-Path $file)) {
-        & $Exe --scenario $scenario --width $w --height $hh --scale 1.5 --shot $file 2>&1 | Out-Null
+        & $Exe --scenario $scenario @routeArgs --width $w --height $hh --scale 1.5 --shot $file 2>&1 | Out-Null
         if ($LASTEXITCODE) { throw "--shot $scenario failed ($LASTEXITCODE)" }
     }
     $file
 }
 # Whether the window now shows what the headless shot of $scenario shows.
-function MatchStep([string]$name, [string]$scenario, [string]$label, [int]$w = 1280, [int]$hh = 800) {
+function MatchStep([string]$name, [string]$scenario, [string]$label, [int]$w = 1280, [int]$hh = 800, [string]$route = "") {
     Learn
-    $want = [System.Drawing.Bitmap]::FromFile((Shot $scenario $w $hh))
+    $want = [System.Drawing.Bitmap]::FromFile((Shot $scenario $w $hh $route))
     $got = Cap
     try {
         $d = [FoloDrive]::DiffMasked($want, $got, 8, $script:mask, 0, 0, 0, 0)
@@ -146,7 +149,8 @@ function MatchStep([string]$name, [string]$scenario, [string]$label, [int]$w = 1
         $detail = if ($d[0] -eq 0) { "size $($got.Width)x$($got.Height) vs $($want.Width)x$($want.Height)" }
                   elseif ($ok) { "max diff $($d[2]), $live live px skipped" }
                   else { "$($d[1]) px over 8 (max $($d[2])) in ($($d[3]),$($d[4]))-($($d[5]),$($d[6])), $live live px skipped; capture in fail\$label.png" }
-        Pass $name $ok "= --shot $scenario ${w}x${hh}: $detail"
+        $target = if ($route) { "$scenario --open $route" } else { $scenario }
+        Pass $name $ok "= --shot $target ${w}x${hh}: $detail"
     } finally { $want.Dispose(); $got.Dispose() }
 }
 # Off screen: no window of the app's process on any display (a dialog is a window of its own), none
@@ -156,7 +160,11 @@ function Guard {
 }
 
 # Sidebar rows (logical y) at 1280x800.
-$nav = [ordered]@{ overview = 106; datasets = 144; runs = 182; models = 220; benchmarks = 298; playground = 336 }
+$nav = [ordered]@{
+    overview = 106; datasets = 144; runs = 182; models = 220
+    benchmarks = 298; playground = 336; labeling = 374; world = 412; rl = 450
+    settings = 730  # below the live run card
+}
 # The palette's panel (logical) at 1280x800.
 $panel = @(320, 88, 640, 490)
 
@@ -212,15 +220,16 @@ try {
         }
 
         # Every sidebar section, by click: the page is that scenario's shot.
-        foreach ($k in @("datasets", "runs", "models", "benchmarks")) {
+        foreach ($k in @("datasets", "runs", "models", "benchmarks", "labeling", "rl")) {
             Click 66 $nav[$k]; Away
             MatchStep "click sidebar $k" $k "nav-$k"
         }
-        # The playground scenario has a model and an image picked; by click it is the empty page.
-        $pre = Snap
-        Click 66 $nav.playground; Away
-        Pass "click sidebar playground: the page changes" (-not (Same $pre (Snap))) ""
-        Click 66 692; Away
+        # The named scenarios preload an image or start a session. Navigation opens the idle screens.
+        foreach ($k in @("world", "playground")) {
+            Click 66 $nav[$k]; Away
+            MatchStep "click sidebar $k" "overview" "nav-$k" -route $k
+        }
+        Click 66 $nav.settings; Away
         MatchStep "click sidebar settings" "settings" "nav-settings"
         Click 66 $nav.overview; Away
         MatchStep "click sidebar overview" "overview" "nav-overview"
@@ -336,11 +345,13 @@ try {
     if (Wants "playground") {
         Launch @("--scenario", "playground", "--width", "1280", "--height", "800")
         Learn
-        $value = @(1195, 338, 50, 26)   # the "0.35" label
+        # The confidence row follows the preset summary and inference controls.
+        $trackY = 403
+        $value = @(1195, ($trackY - 13), 50, 26)   # the "0.35" label
         $before = Snap
-        [FoloDrive]::Drag($script:h, (D 1104.7), (D 351.3), (D 50), 0, 10); Away
+        [FoloDrive]::Drag($script:h, (D 1104.7), (D $trackY), (D 50), 0, 10); Away
         $dragged = Snap
-        [FoloDrive]::Drag($script:h, (D 1154.7), (D 351.3), (D -50), 0, 10); Away
+        [FoloDrive]::Drag($script:h, (D 1154.7), (D $trackY), (D -50), 0, 10); Away
         Pass "drag the slider: the value follows, and back" ((-not (Same $before $dragged $value)) -and (Same $before (Snap) $value)) ""
         $sel = @(953, 185, 287, 32)
         $model = Snap
