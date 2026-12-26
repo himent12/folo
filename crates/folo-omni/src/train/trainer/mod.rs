@@ -109,6 +109,91 @@ fn check_pixel_rgb_model(mcfg: &OmniModelConfig, caller: &str) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn validate_world_actions(
+    mcfg: &OmniModelConfig,
+    cfg: &OmniTrainConfig,
+    train_space: &ActionSpace,
+    val_ds: Option<&dyn WorldDataset>,
+) -> Result<()> {
+    validate_dataset_action_compat(&mcfg.action, train_space)?;
+    cfg.augment.validate(train_space)?;
+    if let Some(vds) = val_ds {
+        validate_dataset_action_compat(&mcfg.action, vds.action_space())?;
+        ensure_omni!(
+            vds.action_space() == train_space,
+            "validation action space {:?} does not match training action space {train_space:?}",
+            vds.action_space()
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn validate_val_boxes(
+    vds: &dyn WorldDataset,
+    mcfg: &OmniModelConfig,
+    train_classes: Option<&[String]>,
+) -> Result<Option<WorldBoxSidecar>> {
+    let Some(val_sidecar) = vds.load_boxes()? else {
+        return Ok(None);
+    };
+    val_sidecar.validate()?;
+    validate_dataset_classes("validation world dataset", &val_sidecar.classes, mcfg)?;
+    if let Some(tc) = train_classes {
+        ensure_omni!(
+            val_sidecar.classes.as_slice() == tc,
+            "validation world dataset classes {:?} do not match training world dataset classes {tc:?}",
+            val_sidecar.classes
+        );
+    }
+    for ep in 0..vds.len() {
+        let ep_id = vds.episode_id(ep);
+        if let Some(frames) = val_sidecar.episodes.get(ep_id) {
+            let ep_len = vds.episode_len(ep);
+            ensure_omni!(
+                frames.len() == ep_len,
+                "validation world box sidecar for episode {ep_id:?} has {} frames, expected {ep_len}",
+                frames.len()
+            );
+        }
+    }
+    Ok(Some(val_sidecar))
+}
+
+/// Both loaders must use the same Self-Forcing prefix and episode repeat counts.
+pub(super) struct WorldWindows {
+    pub prefix: usize,
+    pub context_len: usize,
+    pub terminal_oversample: usize,
+    pub rare_class_oversample: usize,
+}
+
+impl WorldWindows {
+    pub(super) fn new(cfg: &OmniTrainConfig, model: &OmniModelConfig, has_dones: bool) -> Result<Self> {
+        let prefix =
+            if cfg.bptt_steps == 1 && cfg.self_forcing_prob > 0.0 { cfg.self_forcing_steps } else { 0 };
+        let context_len = model.context_len.checked_add(prefix).ok_or_else(|| {
+            OmniError::Invalid(format!(
+                "context_len ({}) + self_forcing_steps ({prefix}) overflows usize",
+                model.context_len
+            ))
+        })?;
+        Ok(Self {
+            prefix,
+            context_len,
+            terminal_oversample: if model.predict_reward_done && has_dones {
+                cfg.terminal_oversample
+            } else {
+                1
+            },
+            rare_class_oversample: if cfg.mode == OmniTrainMode::Joint {
+                cfg.rare_class_oversample
+            } else {
+                1
+            },
+        })
+    }
+}
+
 /// Deterministic multi-task trainer for [`FoloOmniModel`] supporting pixel-space and latent-space
 /// `Joint`, `VisionOnly`, and `WorldSelfSupervised` training modes.
 pub struct OmniTrainer {
@@ -161,33 +246,16 @@ impl OmniTrainer {
         let mcfg = model.config().clone();
         cfg.validate(&mcfg)?;
         check_pixel_rgb_model(&mcfg, "OmniTrainer::new_world")?;
-        validate_dataset_action_compat(&mcfg.action, train_ds.action_space())?;
-        cfg.augment.validate(train_ds.action_space())?;
-        if let Some(ref vds) = val_ds {
-            validate_dataset_action_compat(&mcfg.action, vds.action_space())?;
-            ensure_omni!(
-                vds.action_space() == train_ds.action_space(),
-                "validation action space {:?} does not match training action space {:?}",
-                vds.action_space(),
-                train_ds.action_space()
-            );
-        }
+        validate_world_actions(&mcfg, &cfg, train_ds.action_space(), val_ds.as_deref())?;
 
         let (has_rewards, has_dones, action_space) =
             (train_ds.has_rewards(), train_ds.has_dones(), train_ds.action_space().clone());
-        let prefix_offset =
-            if cfg.bptt_steps == 1 && cfg.self_forcing_prob > 0.0 { cfg.self_forcing_steps } else { 0 };
-        let loader_context_len = mcfg.context_len.checked_add(prefix_offset).ok_or_else(|| {
-            OmniError::Invalid(format!(
-                "context_len ({}) + self_forcing_steps ({prefix_offset}) overflows usize",
-                mcfg.context_len
-            ))
-        })?;
+        let windows = WorldWindows::new(&cfg, &mcfg, has_dones)?;
         let loader = SequenceLoader::new(
             train_ds,
             SequenceLoaderConfig {
                 batch_size: cfg.batch_size,
-                context_len: loader_context_len,
+                context_len: windows.context_len,
                 rollout_len: cfg.bptt_steps,
                 frame_stride: 1,
                 size: [mcfg.image_size[0] as u32, mcfg.image_size[1] as u32],
@@ -200,16 +268,8 @@ impl OmniTrainer {
                 shuffle: true,
                 drop_last: false,
                 seed: cfg.seed,
-                terminal_oversample: if mcfg.predict_reward_done && has_dones {
-                    cfg.terminal_oversample
-                } else {
-                    1
-                },
-                rare_class_oversample: if cfg.mode == OmniTrainMode::Joint {
-                    cfg.rare_class_oversample
-                } else {
-                    1
-                },
+                terminal_oversample: windows.terminal_oversample,
+                rare_class_oversample: windows.rare_class_oversample,
                 load_boxes: cfg.mode == OmniTrainMode::Joint,
                 cache: if cfg.cache_ram { CacheMode::Ram } else { CacheMode::None },
                 ..SequenceLoaderConfig::default()
@@ -226,35 +286,13 @@ impl OmniTrainer {
                         .into(),
                 ));
             }
-            if let Some(ref vds) = val_ds
-                && let Some(val_sidecar) = vds.load_boxes()?
-            {
-                val_sidecar.validate()?;
-                validate_dataset_classes("validation world dataset", &val_sidecar.classes, &mcfg)?;
-                if let Some(train_classes) = train_classes {
-                    ensure_omni!(
-                        val_sidecar.classes.as_slice() == train_classes,
-                        "validation world dataset classes {:?} do not match training world dataset classes {train_classes:?}",
-                        val_sidecar.classes
-                    );
-                }
-                for ep in 0..vds.len() {
-                    let ep_id = vds.episode_id(ep);
-                    if let Some(frames) = val_sidecar.episodes.get(ep_id) {
-                        let ep_len = vds.episode_len(ep);
-                        ensure_omni!(
-                            frames.len() == ep_len,
-                            "validation world box sidecar for episode {ep_id:?} has {} frames, expected {ep_len}",
-                            frames.len()
-                        );
-                    }
-                }
-                val_boxes = Some(val_sidecar);
+            if let Some(vds) = val_ds.as_deref() {
+                val_boxes = validate_val_boxes(vds, &mcfg, train_classes)?;
             }
         }
         let source = TrainDataSource::World {
             loader,
-            loader_prefix_offset: prefix_offset,
+            loader_prefix_offset: windows.prefix,
             has_rewards,
             has_dones,
             val_ds,

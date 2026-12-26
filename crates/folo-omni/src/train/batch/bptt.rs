@@ -9,45 +9,39 @@ use folo_world::apply_context_noise;
 use super::occlusion::SustainedOcclusionState;
 use super::{
     PrevN3Cache, UnpackedOmniStep, extract_step_boxes, integrate_self_forcing_euler, interior_ep_start_slots,
-    merge_rows_at_lanes, pack_action_window, push_context_frames, u32_idx_on,
+    merge_rows_at_lanes, pack_action_window, pack_frame_pair, pack_reward_done, u32_idx_on,
 };
 use crate::config::OmniModelConfig;
 use crate::error::{Result, ensure_omni};
 use crate::model::ops::match_dtype;
 use crate::model::{FoloOmniModel, OmniPerceptionContext};
 use crate::objective::{
-    OmniLossTensors, OmniObjective, SpanOcclusionOverride, StepPerceptionReuse, apply_current_action_dropout,
+    JointStepOptions, OmniLossTensors, OmniObjective, SpanOcclusionOverride, StepPerceptionReuse,
+    apply_current_action_dropout,
 };
-use crate::train::teacher::FrozenVisionTeacher;
+use crate::train::teacher::{FrozenVisionTeacher, SlotLabels};
 
 /// Per-microbatch options for [`compute_omni_bptt_microbatch`].
-#[derive(Debug, Clone, Copy)]
-pub(in crate::train) struct OmniBpttOptions {
-    pub bptt_steps: usize,
+pub(in crate::train) struct OmniBpttOptions<'a> {
+    pub cfg: &'a crate::train::OmniTrainConfig,
     pub has_rewards: bool,
     pub has_dones: bool,
     pub use_boxes: bool,
     pub self_forcing_prob: f32,
-    pub self_forcing_action_drop_prob: f32,
-    pub self_forcing_ode_steps: usize,
-    pub context_noise_std: f32,
     pub o2m_w: f32,
     pub det_loss_scale: f32,
-    pub amp: bool,
-    pub device: Device,
 }
 
 /// Unpack a single step `step_offset` (`0..bptt_steps`) from `batch` with interior-boundary isolation.
 fn unpack_bptt_step(
     batch: &SequenceBatch,
+    frames: &[f32],
     step_offset: usize,
     cfg: &OmniModelConfig,
-    has_rewards: bool,
-    has_dones: bool,
-    use_boxes: bool,
-    device: Device,
+    opts: &OmniBpttOptions<'_>,
 ) -> Result<UnpackedOmniStep> {
-    let [b, t, c, h, w] = batch.shape;
+    let device = opts.cfg.device;
+    let [b, t, c, _, _] = batch.shape;
     let l = cfg.context_len;
     let c_z = cfg.latent_channels;
     ensure_omni!(
@@ -55,46 +49,27 @@ fn unpack_bptt_step(
         "SequenceBatch shape {:?} incompatible with latent_channels={c_z}, context_len={l}, step_offset={step_offset}",
         batch.shape
     );
-    ensure_omni!(!batch.frames.is_empty(), "OmniTrainer requires float frames (`u8_frames = false`)");
+    ensure_omni!(!frames.is_empty(), "OmniTrainer requires float frames (`u8_frames = false`)");
 
-    let frame_elems = c_z * h * w;
-    let ctx_elems = l * frame_elems;
     let steps = t - 1;
     let act_step = step_offset + l - 1;
     let ep_starts = interior_ep_start_slots(batch, b, l, steps, step_offset);
 
-    let mut ctx_buf = Vec::with_capacity(b * ctx_elems);
-    let mut x1_buf = Vec::with_capacity(b * frame_elems);
-    for (bi, &ep_start) in ep_starts.iter().enumerate() {
-        let base = bi * t * frame_elems + step_offset * frame_elems;
-        push_context_frames(&batch.frames, base, ep_start, frame_elems, ctx_elems, &mut ctx_buf);
-        let x1_off = base + ctx_elems;
-        x1_buf.extend_from_slice(&batch.frames[x1_off..x1_off + frame_elems]);
-    }
-
-    let mut ctx = Tensor::from_vec(ctx_buf, [b, c_z * l, h, w])?;
-    let mut x1 = Tensor::from_vec(x1_buf, [b, c_z, h, w])?;
+    // Keep validation and packing on the host until both frame and action targets are ready.
+    let (mut ctx, mut x1) = pack_frame_pair(
+        frames,
+        batch.shape,
+        l,
+        step_offset,
+        &ep_starts,
+        Device::Cpu,
+        Vec::extend_from_slice,
+    )?;
     let mut act = pack_action_window(batch, &cfg.action, b, l, steps, step_offset, &ep_starts, true)?;
-    let (cur_boxes, next_boxes) = extract_step_boxes(batch, b, l, step_offset, use_boxes)?;
+    let (cur_boxes, next_boxes) = extract_step_boxes(batch, b, l, step_offset, opts.use_boxes)?;
 
-    let mut rew = if cfg.predict_reward_done && has_rewards {
-        let mut r = Vec::with_capacity(b);
-        for bi in 0..b {
-            r.push(batch.rewards[bi * steps + act_step]);
-        }
-        Some(Tensor::from_vec(r, [b])?)
-    } else {
-        None
-    };
-    let mut done = if cfg.predict_reward_done && has_dones {
-        let mut d = Vec::with_capacity(b);
-        for bi in 0..b {
-            d.push(u8::from(batch.dones[bi * steps + act_step] == 1));
-        }
-        Some(Tensor::from_vec(d, [b])?)
-    } else {
-        None
-    };
+    let (mut rew, mut done) =
+        pack_reward_done(batch, cfg, act_step, opts.has_rewards, opts.has_dones, Device::Cpu)?;
 
     if !device.is_cpu() {
         ctx = ctx.to_device(device)?;
@@ -104,7 +79,15 @@ fn unpack_bptt_step(
         done = done.map(|t| t.to_device(device)).transpose()?;
     }
 
-    Ok(UnpackedOmniStep { x1, ctx, act, rew, done, cur_boxes, next_boxes })
+    Ok(UnpackedOmniStep {
+        x1,
+        ctx,
+        act,
+        rew,
+        done,
+        current: SlotLabels::ground_truth(cur_boxes),
+        next: SlotLabels::ground_truth(next_boxes),
+    })
 }
 
 struct PrevBpttStep {
@@ -114,22 +97,24 @@ struct PrevBpttStep {
     perception_reuse: Option<StepPerceptionReuse>,
 }
 
-/// Unroll `opts.bptt_steps` consecutive steps over `batch`, threading `SpatialMemoryCell`'s
+/// Unroll `opts.cfg.bptt_steps` consecutive steps over `batch`, threading `SpatialMemoryCell`'s
 /// recurrent state through autograd, applying optional per-lane BPTT Self-Forcing (reusing
 /// detached clean `OmniPerceptionContext` / `prev_n3` and skipping `OmniRewardDoneHead`) and
-/// Diffusion Forcing, and returning on-device averaged `(total_tensor, packed_loss_tensors)`
+/// Diffusion Forcing, and averaging losses on device with a differentiable total
 /// with ZERO mid-step GPU→CPU syncs.
+#[allow(clippy::too_many_arguments)]
 pub(in crate::train) fn compute_omni_bptt_microbatch(
     objective: &OmniObjective,
     model: &FoloOmniModel,
     teacher: Option<&FoloOmniModel>,
     vision_teacher: Option<&FrozenVisionTeacher>,
     batch: &SequenceBatch,
-    opts: OmniBpttOptions,
+    frames: &[f32],
+    opts: OmniBpttOptions<'_>,
     rng: &mut Rng,
-) -> Result<(Tensor, OmniLossTensors, u64, u64)> {
-    let bptt_steps = opts.bptt_steps;
-    let device = opts.device;
+) -> Result<(OmniLossTensors, u64, u64)> {
+    let bptt_steps = opts.cfg.bptt_steps;
+    let device = opts.cfg.device;
     let mcfg = model.config();
     let [b, t, _, _, _] = batch.shape;
     let need_t = mcfg.context_len + bptt_steps;
@@ -149,76 +134,24 @@ pub(in crate::train) fn compute_omni_bptt_microbatch(
     let mut prev_sf_n3: Option<PrevN3Cache> = None;
     let mut prev_has_sf = false;
 
-    let mut total_tensor: Option<Tensor> = None;
-    let mut all_known_finite = true;
-    let mut sum_flow: Option<Tensor> = None;
-    let mut sum_perc: Option<Tensor> = None;
-    let mut sum_straight: Option<Tensor> = None;
-    let mut sum_det: Option<Tensor> = None;
-    let mut sum_ff: Option<Tensor> = None;
-    let mut sum_fd: Option<Tensor> = None;
-    let mut sum_td: Option<Tensor> = None;
-    let mut sum_sc: Option<Tensor> = None;
-    let mut sum_rew: Option<Tensor> = None;
-    let mut sum_done: Option<Tensor> = None;
-    let mut sum_ap: Option<Tensor> = None;
+    let mut sums: Option<OmniLossTensors> = None;
     let mut pseudo_boxes_generated = 0u64;
     let mut self_forcing_replacements = 0u64;
-    // Reuse step `k`'s resolved `(next_boxes, next_is_pseudo)` as step `k + 1`'s `(cur_boxes, cur_is_pseudo)`
-    // because slot `l - 1` of step `k + 1`'s clean context is identical to step `k`'s clean `x1`.
-    type CarrySlotBoxes = (Option<Vec<Vec<folo_data::world::FrameBox>>>, Option<Vec<bool>>);
-    let mut prev_next_boxes: Option<CarrySlotBoxes> = None;
+    let mut carried_labels = None;
 
     for k in 0..bptt_steps {
-        let mut step_data =
-            unpack_bptt_step(batch, k, mcfg, opts.has_rewards, opts.has_dones, opts.use_boxes, device)?;
-        let (step_cur_is_pseudo, step_next_is_pseudo, step_pseudo_weight) = if let Some(vt) = vision_teacher
-            && vt.config().enabled
-        {
-            let (cur_pseudo, next_pseudo, gen_count) =
-                if let Some((cached_cur, cached_cur_pseudo)) = prev_next_boxes.take() {
-                    step_data.cur_boxes = cached_cur;
-                    let (next_boxes, next_pseudo, next_gen) = vt.resolve_single_slot_boxes(
-                        &step_data.x1,
-                        step_data.next_boxes.take(),
-                        mcfg.num_classes,
-                    )?;
-                    step_data.next_boxes = next_boxes;
-                    (cached_cur_pseudo, next_pseudo, next_gen)
-                } else {
-                    let c_last_clean = step_data.ctx.narrow(1, 3 * (mcfg.context_len - 1), 3)?;
-                    let resolved = vt.resolve_step_boxes(
-                        &c_last_clean,
-                        &step_data.x1,
-                        step_data.cur_boxes.take(),
-                        step_data.next_boxes.take(),
-                        mcfg.num_classes,
-                    )?;
-                    step_data.cur_boxes = resolved.cur_boxes;
-                    step_data.next_boxes = resolved.next_boxes;
-                    (resolved.cur_is_pseudo, resolved.next_is_pseudo, resolved.pseudo_boxes_generated)
-                };
-            pseudo_boxes_generated = pseudo_boxes_generated.saturating_add(gen_count);
-            if k + 1 < bptt_steps {
-                prev_next_boxes = Some((step_data.next_boxes.clone(), next_pseudo.clone()));
-            }
-            (cur_pseudo, next_pseudo, vt.config().pseudo_label_weight)
-        } else {
-            (None, None, 1.0)
-        };
+        let mut step_data = unpack_bptt_step(batch, frames, k, mcfg, &opts)?;
+        if let Some(vt) = vision_teacher {
+            let count = vt.resolve_step_boxes(&mut step_data, mcfg, carried_labels.take())?;
+            pseudo_boxes_generated = pseudo_boxes_generated.saturating_add(count);
+        }
 
         let mut step_prev_n3_holder: Option<(Tensor, Vec<bool>)> = None;
         if k > 0 {
             let prev_act_step = (k - 1) + mcfg.context_len - 1;
             let boundary_lanes = if let Some(prev) = prev_step.take() {
-                let (selected_lanes, bnd_lanes) = select_bptt_sf_and_boundary_lanes(
-                    batch,
-                    b,
-                    steps,
-                    prev_act_step,
-                    opts.self_forcing_prob,
-                    rng,
-                );
+                let (selected_lanes, bnd_lanes) =
+                    select_bptt_sf_and_boundary_lanes(batch, prev_act_step, opts.self_forcing_prob, rng);
                 if !selected_lanes.is_empty() || prev_has_sf {
                     let (next_ctx, next_n3, used_act_full) = apply_bptt_self_forcing(
                         model,
@@ -231,13 +164,13 @@ pub(in crate::train) fn compute_omni_bptt_microbatch(
                         &selected_lanes,
                         &bnd_lanes,
                         k + 1 < bptt_steps,
-                        opts.self_forcing_action_drop_prob,
-                        opts.self_forcing_ode_steps,
-                        opts.amp,
+                        opts.cfg.self_forcing_action_drop_prob,
+                        opts.cfg.self_forcing_ode_steps,
+                        opts.cfg.amp,
                         rng,
                     )?;
                     step_data.ctx = next_ctx;
-                    if opts.self_forcing_action_drop_prob > 0.0 && mcfg.context_len >= 2 {
+                    if opts.cfg.self_forcing_action_drop_prob > 0.0 && mcfg.context_len >= 2 {
                         step_data.act = super::advance_carried_action_window(
                             &used_act_full,
                             &step_data.act,
@@ -261,7 +194,7 @@ pub(in crate::train) fn compute_omni_bptt_microbatch(
                 }
                 bnd_lanes
             } else {
-                collect_bptt_boundary_lanes(batch, b, steps, prev_act_step)
+                collect_bptt_boundary_lanes(batch, prev_act_step)
             };
             if let Some(ref mut occ) = occ_state
                 && !boundary_lanes.is_empty()
@@ -270,7 +203,7 @@ pub(in crate::train) fn compute_omni_bptt_microbatch(
             }
 
             if let Some(prev_r) = prev_live_reuse.take()
-                && opts.context_noise_std == 0.0
+                && opts.cfg.context_noise_std == 0.0
                 && mcfg.context_len >= 2
             {
                 let mut mask = prev_r.clean_lanes;
@@ -308,12 +241,12 @@ pub(in crate::train) fn compute_omni_bptt_microbatch(
 
         let h_in_detached =
             if sf_active && k + 1 < bptt_steps { h.as_ref().map(Tensor::detach) } else { None };
-        let ctx_in = if opts.context_noise_std > 0.0 {
+        let ctx_in = if opts.cfg.context_noise_std > 0.0 {
             apply_context_noise(
                 &step_data.ctx,
                 mcfg.context_len,
                 mcfg.latent_channels,
-                opts.context_noise_std,
+                opts.cfg.context_noise_std,
                 mcfg.latent_space,
                 rng,
             )?
@@ -321,7 +254,7 @@ pub(in crate::train) fn compute_omni_bptt_microbatch(
             step_data.ctx.clone()
         };
 
-        let want_reuse = k + 1 < bptt_steps && opts.context_noise_std == 0.0 && mcfg.object_prior;
+        let want_reuse = k + 1 < bptt_steps && opts.cfg.context_noise_std == 0.0 && mcfg.object_prior;
         let prev_n3_arg = step_prev_n3_holder.as_ref().map(|(t, m)| (t, m.as_slice()));
         let span_x1_holder = occ_state.as_ref().map(|occ| (occ.step_x1_rects(k).0, occ.pixel_fill()));
         let span_override = span_x1_holder.as_ref().map(|(rects, fill)| SpanOcclusionOverride {
@@ -330,7 +263,7 @@ pub(in crate::train) fn compute_omni_bptt_microbatch(
             causal_memory_carry: k + 1 < bptt_steps && mcfg.memory_channels > 0,
             cur_det_valid_lanes: cur_det_valid_holder.as_deref(),
         });
-        let (lt, h_next, step_reuse) = objective.compute_joint_step_tensors_with_reuse_and_span(
+        let (lt, h_next, step_reuse) = objective.compute_joint_step_tensors(
             model,
             teacher,
             &step_data.x1,
@@ -338,22 +271,28 @@ pub(in crate::train) fn compute_omni_bptt_microbatch(
             &step_data.act,
             step_data.rew.as_ref(),
             step_data.done.as_ref(),
-            step_data.cur_boxes.as_deref(),
-            step_data.next_boxes.as_deref(),
+            step_data.current.boxes.as_deref(),
+            step_data.next.boxes.as_deref(),
             h.as_ref(),
-            opts.o2m_w,
-            opts.det_loss_scale,
-            step_cur_is_pseudo.as_deref(),
-            step_next_is_pseudo.as_deref(),
-            step_pseudo_weight,
-            prev_n3_arg,
-            want_reuse,
-            span_override.as_ref(),
+            JointStepOptions {
+                o2m_w: opts.o2m_w,
+                det_loss_scale: opts.det_loss_scale,
+                cur_is_pseudo: step_data.current.pseudo.as_deref(),
+                next_is_pseudo: step_data.next.pseudo.as_deref(),
+                pseudo_label_weight: vision_teacher.map_or(1.0, |vt| vt.config().pseudo_label_weight),
+                prev_n3_reuse: prev_n3_arg,
+                want_perception_reuse: want_reuse,
+                span_override: span_override.as_ref(),
+            },
             rng,
         )?;
 
         let cue_ctx_for_gap = (k == 0 && occ_state.is_some()).then(|| step_data.ctx.clone());
         if k + 1 < bptt_steps {
+            // Once the loss has borrowed the target, move its labels to the next step.
+            if vision_teacher.is_some() {
+                carried_labels = Some(step_data.next);
+            }
             if sf_active {
                 let live_copy = step_reuse.as_ref().map(|r| StepPerceptionReuse {
                     ctx: None,
@@ -380,7 +319,7 @@ pub(in crate::train) fn compute_omni_bptt_microbatch(
                     if k == 0
                         && let (Some(occ), Some(cue_ctx)) = (&occ_state, &cue_ctx_for_gap)
                     {
-                        let bnd = collect_bptt_boundary_lanes(batch, b, steps, act_step);
+                        let bnd = collect_bptt_boundary_lanes(batch, act_step);
                         h_masked = occ.apply_detached_gap_carry(model, cue_ctx, h_masked, &bnd, device)?;
                     }
                     Some(h_masked)
@@ -391,104 +330,37 @@ pub(in crate::train) fn compute_omni_bptt_microbatch(
             h_next
         };
 
-        all_known_finite &= lt.known_finite;
-        with_autocast(false, || -> Result<()> {
-            let acc_opt = |dst: &mut Option<Tensor>, src: Option<Tensor>| -> Result<()> {
-                if let Some(s) = src {
-                    let sd = s.detach();
-                    *dst = Some(match dst.take() {
-                        Some(prev) => prev.add(&sd)?,
-                        None => sd,
-                    });
-                }
-                Ok(())
-            };
-            acc_opt(&mut sum_flow, lt.flow)?;
-            acc_opt(&mut sum_perc, lt.perceptual)?;
-            acc_opt(&mut sum_straight, lt.straightness)?;
-            acc_opt(&mut sum_det, lt.det)?;
-            acc_opt(&mut sum_ff, lt.future_feat)?;
-            acc_opt(&mut sum_fd, lt.future_det)?;
-            acc_opt(&mut sum_td, lt.temporal_det)?;
-            acc_opt(&mut sum_sc, lt.shortcut)?;
-            acc_opt(&mut sum_rew, lt.reward)?;
-            acc_opt(&mut sum_done, lt.done)?;
-            acc_opt(&mut sum_ap, lt.action_prior)?;
-            total_tensor = Some(match total_tensor.take() {
-                Some(prev) => prev.add(&lt.total)?,
-                None => lt.total,
-            });
-            Ok(())
-        })?;
+        with_autocast(false, || OmniLossTensors::accumulate(&mut sums, lt))?;
     }
+    let packed = sums.expect("bptt_steps >= 1").average(bptt_steps)?;
+    Ok((packed, pseudo_boxes_generated, self_forcing_replacements))
+}
 
-    let inv_k = 1.0f32 / (bptt_steps as f32);
-    with_autocast(false, || -> Result<(Tensor, OmniLossTensors, u64, u64)> {
-        let scale = |t: Option<Tensor>| -> Result<Option<Tensor>> {
-            match t {
-                Some(v) if bptt_steps > 1 => Ok(Some(v.mul_scalar(inv_k)?)),
-                other => Ok(other),
-            }
-        };
-        let tot = total_tensor.expect("bptt_steps >= 1");
-        let avg_tot = if bptt_steps > 1 { tot.mul_scalar(inv_k)? } else { tot };
-        let packed = OmniLossTensors {
-            total: avg_tot.clone(),
-            known_finite: all_known_finite,
-            flow: scale(sum_flow)?,
-            perceptual: scale(sum_perc)?,
-            straightness: scale(sum_straight)?,
-            det: scale(sum_det)?,
-            future_feat: scale(sum_ff)?,
-            future_det: scale(sum_fd)?,
-            temporal_det: scale(sum_td)?,
-            shortcut: scale(sum_sc)?,
-            reward: scale(sum_rew)?,
-            done: scale(sum_done)?,
-            action_prior: scale(sum_ap)?,
-            temporal_prior: None,
-        };
-        Ok((avg_tot, packed, pseudo_boxes_generated, self_forcing_replacements))
+fn boundary_flags(batch: &SequenceBatch, act_step: usize) -> impl Iterator<Item = bool> + '_ {
+    let [b, t, ..] = batch.shape;
+    let steps = t - 1;
+    let has_mask = batch.step_mask.len() >= b * steps;
+    let has_dones = batch.dones.len() >= b * steps;
+    (0..b).map(move |bi| {
+        let idx = bi * steps + act_step;
+        (has_mask && batch.step_mask[idx] == 0) || (has_dones && batch.dones[idx] != 0)
     })
 }
 
-fn collect_bptt_boundary_lanes(
-    batch: &SequenceBatch,
-    b: usize,
-    steps: usize,
-    prev_act_step: usize,
-) -> Vec<u32> {
-    let has_step_mask = batch.step_mask.len() >= b * steps;
-    let has_dones = batch.dones.len() >= b * steps;
-    let mut boundaries = Vec::new();
-    for bi in 0..b {
-        let prev_idx = bi * steps + prev_act_step;
-        let step_ok = !has_step_mask || batch.step_mask[prev_idx] != 0;
-        let not_done = !has_dones || batch.dones[prev_idx] == 0;
-        if !(step_ok && not_done) {
-            boundaries.push(bi as u32);
-        }
-    }
-    boundaries
+fn collect_bptt_boundary_lanes(batch: &SequenceBatch, act_step: usize) -> Vec<u32> {
+    boundary_flags(batch, act_step).enumerate().filter_map(|(bi, reset)| reset.then_some(bi as u32)).collect()
 }
 
 fn select_bptt_sf_and_boundary_lanes(
     batch: &SequenceBatch,
-    b: usize,
-    steps: usize,
     prev_act_step: usize,
     self_forcing_prob: f32,
     rng: &mut Rng,
 ) -> (Vec<u32>, Vec<u32>) {
-    let has_step_mask = batch.step_mask.len() >= b * steps;
-    let has_dones = batch.dones.len() >= b * steps;
     let mut selected = Vec::new();
     let mut boundaries = Vec::new();
-    for bi in 0..b {
-        let prev_idx = bi * steps + prev_act_step;
-        let step_ok = !has_step_mask || batch.step_mask[prev_idx] != 0;
-        let not_done = !has_dones || batch.dones[prev_idx] == 0;
-        if !(step_ok && not_done) {
+    for (bi, reset) in boundary_flags(batch, prev_act_step).enumerate() {
+        if reset {
             boundaries.push(bi as u32);
         } else if self_forcing_prob >= 1.0 || rng.next_f32() < self_forcing_prob {
             selected.push(bi as u32);
@@ -737,18 +609,12 @@ fn mask_boundary_lanes(
     act_step: usize,
     device: Device,
 ) -> Result<Tensor> {
-    let has_dones = batch.dones.len() >= b * steps;
-    let has_step_mask = batch.step_mask.len() >= b * steps;
-    if !has_dones && !has_step_mask {
+    if batch.dones.len() < b * steps && batch.step_mask.len() < b * steps {
         return Ok(h_cur);
     }
     let mut any_reset = false;
     let mut keep = Vec::with_capacity(b);
-    for bi in 0..b {
-        let idx = bi * steps + act_step;
-        let is_done = has_dones && batch.dones[idx] != 0;
-        let is_padded = has_step_mask && batch.step_mask[idx] == 0;
-        let reset = is_done || is_padded;
+    for reset in boundary_flags(batch, act_step) {
         any_reset |= reset;
         keep.push(if reset { 0.0f32 } else { 1.0f32 });
     }
@@ -845,7 +711,7 @@ mod tests {
         .unwrap();
         let bits = |t: &Tensor| t.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect::<Vec<_>>();
         let step_reuse = || {
-            obj.compute_joint_step_tensors_with_reuse(
+            obj.compute_joint_step_tensors(
                 &model,
                 None,
                 &x1,
@@ -856,13 +722,7 @@ mod tests {
                 Some(&boxes),
                 None,
                 None,
-                0.5,
-                1.0,
-                None,
-                None,
-                1.0,
-                None,
-                true,
+                crate::objective::JointStepOptions { want_perception_reuse: true, ..Default::default() },
                 &mut Rng::seed(734),
             )
             .unwrap()

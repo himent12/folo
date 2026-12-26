@@ -523,11 +523,11 @@ mod tests {
             causal_memory_carry: true,
             cur_det_valid_lanes: None,
         };
-        let (_, h_a, _) = obj
-            .compute_joint_step_tensors_with_reuse_and_span(
+        let carry = |x1: &Tensor| {
+            obj.compute_joint_step_tensors(
                 &model,
                 None,
-                &x1_a,
+                x1,
                 &ctx,
                 &act,
                 None,
@@ -535,40 +535,14 @@ mod tests {
                 Some(&boxes),
                 Some(&boxes),
                 Some(&h0),
-                0.5,
-                1.0,
-                None,
-                None,
-                1.0,
-                None,
-                false,
-                Some(&ov),
+                crate::objective::JointStepOptions { span_override: Some(&ov), ..Default::default() },
                 &mut Rng::seed(903),
             )
-            .unwrap();
-        let (_, h_b, _) = obj
-            .compute_joint_step_tensors_with_reuse_and_span(
-                &model,
-                None,
-                &x1_b,
-                &ctx,
-                &act,
-                None,
-                None,
-                Some(&boxes),
-                Some(&boxes),
-                Some(&h0),
-                0.5,
-                1.0,
-                None,
-                None,
-                1.0,
-                None,
-                false,
-                Some(&ov),
-                &mut Rng::seed(903),
-            )
-            .unwrap();
+            .unwrap()
+            .1
+        };
+        let h_a = carry(&x1_a);
+        let h_b = carry(&x1_b);
         let ha_bits: Vec<u32> = h_a.unwrap().to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect();
         let hb_bits: Vec<u32> = h_b.unwrap().to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect();
         assert_eq!(ha_bits, hb_bits, "causal memory carry must not depend on x1 pixels even when t > 0");

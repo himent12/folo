@@ -22,8 +22,11 @@ use folo_world::{DEFAULT_LATENT_ENCODE_BATCH, LatentEpisodeCache, SpatialCodec, 
 use super::checkpoint::{
     inspect_omni_checkpoint, inspect_omni_checkpoint_vae_meta, validate_resume_vae_meta,
 };
-use super::config::{OmniTrainConfig, validate_dataset_action_compat};
-use super::trainer::{OmniTrainer, TrainDataSource, validate_dataset_classes};
+use super::config::OmniTrainConfig;
+use super::trainer::{
+    OmniTrainer, TrainDataSource, WorldWindows, validate_dataset_classes, validate_val_boxes,
+    validate_world_actions,
+};
 use crate::config::OmniModelConfig;
 use crate::error::{OmniError, Result, ensure_omni};
 use crate::model::{FoloOmniModel, LatentOmniModel, validate_latent_omni_vae_compat};
@@ -82,18 +85,15 @@ where
 }
 
 impl OmniLatentSequenceLoader {
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn new(
+    fn new(
         cache: Arc<LatentEpisodeCache>,
         box_sidecar: Option<&WorldBoxSidecar>,
-        batch_size: usize,
-        context_len: usize,
-        rollout_len: usize,
-        terminal_oversample: usize,
-        rare_class_oversample: usize,
-        augment: SequenceAugmentConfig,
-        seed: u64,
+        cfg: &OmniTrainConfig,
+        windows: &WorldWindows,
     ) -> Result<Self> {
+        let WorldWindows { context_len, terminal_oversample, rare_class_oversample, .. } = *windows;
+        let batch_size = cfg.batch_size;
+        let rollout_len = cfg.bptt_steps;
         ensure_omni!(
             batch_size > 0 && context_len > 0 && rollout_len > 0,
             "OmniLatentSequenceLoader: batch_size, context_len, and rollout_len must be >= 1"
@@ -225,8 +225,8 @@ impl OmniLatentSequenceLoader {
             batch_size,
             context_len,
             rollout_len,
-            seed,
-            augment,
+            seed: cfg.seed,
+            augment: cfg.augment.clone(),
             continuous,
             action_dim,
         })
@@ -566,44 +566,13 @@ fn validate_latent_cache_compat(
     Ok(())
 }
 
-fn validate_val_boxes(
-    vds: &dyn WorldDataset,
-    mcfg: &OmniModelConfig,
-    train_classes: Option<&[String]>,
-) -> Result<Option<WorldBoxSidecar>> {
-    let Some(val_sidecar) = vds.load_boxes()? else {
-        return Ok(None);
-    };
-    val_sidecar.validate()?;
-    validate_dataset_classes("validation world dataset", &val_sidecar.classes, mcfg)?;
-    if let Some(tc) = train_classes {
-        ensure_omni!(
-            val_sidecar.classes.as_slice() == tc,
-            "validation world dataset classes {:?} do not match training world dataset classes {tc:?}",
-            val_sidecar.classes
-        );
-    }
-    for ep in 0..vds.len() {
-        let ep_id = vds.episode_id(ep);
-        if let Some(frames) = val_sidecar.episodes.get(ep_id) {
-            let ep_len = vds.episode_len(ep);
-            ensure_omni!(
-                frames.len() == ep_len,
-                "validation world box sidecar for episode {ep_id:?} has {} frames, expected {ep_len}",
-                frames.len()
-            );
-        }
-    }
-    Ok(Some(val_sidecar))
-}
-
 fn validate_latent_train_common(
     caller: &str,
     mcfg: &OmniModelConfig,
     vae: &WorldVae,
     cfg: &OmniTrainConfig,
     train_space: &folo_data::world::ActionSpace,
-    val_ds: Option<&Arc<dyn WorldDataset>>,
+    val_ds: Option<&dyn WorldDataset>,
 ) -> Result<()> {
     ensure_omni!(
         matches!(cfg.mode, OmniTrainMode::Joint | OmniTrainMode::WorldSelfSupervised),
@@ -625,17 +594,7 @@ fn validate_latent_train_common(
         !cfg.augment.has_pixel_augment(),
         "latent pre-encoded training does not support pixel-space augmentation (disable hsv, photometric, noise, crop, and translate)"
     );
-    validate_dataset_action_compat(&mcfg.action, train_space)?;
-    cfg.augment.validate(train_space)?;
-    if let Some(vds) = val_ds {
-        validate_dataset_action_compat(&mcfg.action, vds.action_space())?;
-        ensure_omni!(
-            vds.action_space() == train_space,
-            "validation action space {:?} does not match training action space {train_space:?}",
-            vds.action_space()
-        );
-    }
-    Ok(())
+    validate_world_actions(mcfg, cfg, train_space, val_ds)
 }
 
 impl OmniTrainer {
@@ -657,7 +616,7 @@ impl OmniTrainer {
             &vae,
             &cfg,
             train_ds.action_space(),
-            val_ds.as_ref(),
+            val_ds.as_deref(),
         )?;
 
         let train_boxes = if cfg.mode == OmniTrainMode::Joint {
@@ -718,7 +677,7 @@ impl OmniTrainer {
             &vae,
             &cfg,
             cache.action_space(),
-            val_ds.as_ref(),
+            val_ds.as_deref(),
         )?;
         validate_latent_cache_compat(&mcfg, &vae, &cache, cfg.augment.flip_lr > 0.0)?;
 
@@ -748,32 +707,11 @@ impl OmniTrainer {
         let has_dones = cache.has_dones();
         let action_space = cache.action_space().clone();
 
-        let effective_oversample =
-            if mcfg.predict_reward_done && has_dones { cfg.terminal_oversample } else { 1 };
-        let effective_rare_oversample =
-            if cfg.mode == OmniTrainMode::Joint { cfg.rare_class_oversample } else { 1 };
-        let prefix_offset =
-            if cfg.bptt_steps == 1 && cfg.self_forcing_prob > 0.0 { cfg.self_forcing_steps } else { 0 };
-        let loader_context_len = mcfg.context_len.checked_add(prefix_offset).ok_or_else(|| {
-            OmniError::Invalid(format!(
-                "context_len ({}) + self_forcing_steps ({prefix_offset}) overflows usize",
-                mcfg.context_len
-            ))
-        })?;
-        let loader = OmniLatentSequenceLoader::new(
-            cache,
-            train_boxes.as_ref(),
-            cfg.batch_size,
-            loader_context_len,
-            cfg.bptt_steps,
-            effective_oversample,
-            effective_rare_oversample,
-            cfg.augment.clone(),
-            cfg.seed,
-        )?;
+        let windows = WorldWindows::new(&cfg, &mcfg, has_dones)?;
+        let loader = OmniLatentSequenceLoader::new(cache, train_boxes.as_ref(), &cfg, &windows)?;
         let source = TrainDataSource::LatentWorld {
             loader,
-            loader_prefix_offset: prefix_offset,
+            loader_prefix_offset: windows.prefix,
             has_rewards,
             has_dones,
             val_ds,

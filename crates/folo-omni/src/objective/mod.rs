@@ -15,7 +15,7 @@ mod subcell;
 mod temporal;
 
 use folo_core::rng::Rng;
-use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
+use folo_core::{DType, Tensor, no_grad, with_autocast};
 use folo_data::world::FrameBox;
 use folo_nn::Module;
 use folo_vision::loss::ImageTargets;
@@ -81,6 +81,33 @@ pub(crate) struct SpanOcclusionOverride<'a> {
     pub(crate) cur_det_valid_lanes: Option<&'a [bool]>,
 }
 
+/// Per-step supervision weights, teacher provenance and optional temporal reuse.
+pub(crate) struct JointStepOptions<'a> {
+    pub o2m_w: f32,
+    pub det_loss_scale: f32,
+    pub cur_is_pseudo: Option<&'a [bool]>,
+    pub next_is_pseudo: Option<&'a [bool]>,
+    pub pseudo_label_weight: f32,
+    pub prev_n3_reuse: Option<(&'a Tensor, &'a [bool])>,
+    pub want_perception_reuse: bool,
+    pub span_override: Option<&'a SpanOcclusionOverride<'a>>,
+}
+
+impl Default for JointStepOptions<'_> {
+    fn default() -> Self {
+        Self {
+            o2m_w: 0.5,
+            det_loss_scale: 1.0,
+            cur_is_pseudo: None,
+            next_is_pseudo: None,
+            pseudo_label_weight: 1.0,
+            prev_n3_reuse: None,
+            want_perception_reuse: false,
+            span_override: None,
+        }
+    }
+}
+
 /// Multi-task Vision-World training objective for [`FoloOmniModel`].
 #[derive(Debug, Clone)]
 pub struct OmniObjective {
@@ -118,7 +145,7 @@ impl OmniObjective {
         let device = x1.device();
         #[cfg(target_arch = "wasm32")]
         guard_wasm32_gpu_readback(device, "compute_joint_step")?;
-        let (tensors, mem_out) = self.compute_joint_step_tensors(
+        let (tensors, mem_out, _) = self.compute_joint_step_tensors(
             model,
             teacher,
             x1,
@@ -129,11 +156,7 @@ impl OmniObjective {
             cur_boxes,
             next_boxes,
             memory,
-            0.5,
-            1.0,
-            None,
-            None,
-            1.0,
+            JointStepOptions::default(),
             rng,
         )?;
         Ok((tensors.into_omni_loss(device)?, mem_out))
@@ -175,14 +198,7 @@ impl OmniObjective {
         guard_wasm32_gpu_readback(images_neg1_to_1.device(), "compute_vision_only_step_with_rng")?;
         let (det_t, _) =
             self.compute_vision_only_step_tensor(model, images_neg1_to_1, targets, None, o2m_w, rng)?;
-        let det_val = with_autocast(false, || -> Result<f32> {
-            Ok(det_t.detach().to_device(Device::Cpu)?.item::<f32>()?)
-        })?;
-        Ok(OmniLoss::from_values(
-            det_t,
-            OmniLossValues { total: det_val, det: det_val, ..Default::default() },
-            None,
-        ))
+        OmniLoss::vision_only(det_t)
     }
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -238,15 +254,7 @@ impl OmniObjective {
         guard_wasm32_gpu_readback(images_neg1_to_1.device(), "compute_vision_only_targets")?;
         let (head, _, _) = model.forward_vision(images_neg1_to_1)?;
         let det_t = compute_head_detection_loss(&head, targets, &self.config, o2m_w)?.tensor;
-        let det_val = with_autocast(false, || -> Result<f32> {
-            Ok(det_t.detach().to_device(Device::Cpu)?.item::<f32>()?)
-        })?;
-        let loss = OmniLoss::from_values(
-            det_t,
-            OmniLossValues { total: det_val, det: det_val, ..Default::default() },
-            None,
-        );
-        Ok((loss, head))
+        Ok((OmniLoss::vision_only(det_t)?, head))
     }
 
     /// Compute one **World Self-Supervised** training step on unlabeled `.fep` batches (zero GT boxes).
@@ -293,69 +301,10 @@ impl OmniObjective {
         cur_boxes: Option<&[Vec<FrameBox>]>,
         next_boxes: Option<&[Vec<FrameBox>]>,
         memory: Option<&Tensor>,
-        o2m_w: f32,
-        det_loss_scale: f32,
-        cur_is_pseudo: Option<&[bool]>,
-        next_is_pseudo: Option<&[bool]>,
-        pseudo_label_weight: f32,
-        rng: &mut Rng,
-    ) -> Result<(OmniLossTensors, Option<Tensor>)> {
-        let (lt, mem, _) = self.compute_joint_step_tensors_with_reuse(
-            model,
-            teacher,
-            x1,
-            context,
-            action,
-            reward_target,
-            done_target,
-            cur_boxes,
-            next_boxes,
-            memory,
-            o2m_w,
-            det_loss_scale,
-            cur_is_pseudo,
-            next_is_pseudo,
-            pseudo_label_weight,
-            None,
-            false,
-            rng,
-        )?;
-        Ok((lt, mem))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn compute_joint_step_tensors_with_reuse(
-        &self,
-        model: &FoloOmniModel,
-        teacher: Option<&FoloOmniModel>,
-        x1: &Tensor,
-        context: &Tensor,
-        action: &Tensor,
-        reward_target: Option<&Tensor>,
-        done_target: Option<&Tensor>,
-        cur_boxes: Option<&[Vec<FrameBox>]>,
-        next_boxes: Option<&[Vec<FrameBox>]>,
-        memory: Option<&Tensor>,
-        o2m_w: f32,
-        det_loss_scale: f32,
-        cur_is_pseudo: Option<&[bool]>,
-        next_is_pseudo: Option<&[bool]>,
-        pseudo_label_weight: f32,
-        prev_n3_reuse: Option<(&Tensor, &[bool])>,
-        want_perception_reuse: bool,
+        opts: JointStepOptions<'_>,
         rng: &mut Rng,
     ) -> Result<(OmniLossTensors, Option<Tensor>, Option<StepPerceptionReuse>)> {
-        self.compute_joint_step_tensors_with_reuse_and_span(
-            model,
-            teacher,
-            x1,
-            context,
-            action,
-            reward_target,
-            done_target,
-            cur_boxes,
-            next_boxes,
-            memory,
+        let JointStepOptions {
             o2m_w,
             det_loss_scale,
             cur_is_pseudo,
@@ -363,34 +312,8 @@ impl OmniObjective {
             pseudo_label_weight,
             prev_n3_reuse,
             want_perception_reuse,
-            None,
-            rng,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn compute_joint_step_tensors_with_reuse_and_span(
-        &self,
-        model: &FoloOmniModel,
-        teacher: Option<&FoloOmniModel>,
-        x1: &Tensor,
-        context: &Tensor,
-        action: &Tensor,
-        reward_target: Option<&Tensor>,
-        done_target: Option<&Tensor>,
-        cur_boxes: Option<&[Vec<FrameBox>]>,
-        next_boxes: Option<&[Vec<FrameBox>]>,
-        memory: Option<&Tensor>,
-        o2m_w: f32,
-        det_loss_scale: f32,
-        cur_is_pseudo: Option<&[bool]>,
-        next_is_pseudo: Option<&[bool]>,
-        pseudo_label_weight: f32,
-        prev_n3_reuse: Option<(&Tensor, &[bool])>,
-        want_perception_reuse: bool,
-        span_override: Option<&SpanOcclusionOverride<'_>>,
-        rng: &mut Rng,
-    ) -> Result<(OmniLossTensors, Option<Tensor>, Option<StepPerceptionReuse>)> {
+            span_override,
+        } = opts;
         let mcfg = model.config();
         let expected_c = mcfg.latent_channels;
         let (b, c, h, w) = x1.dims4().map_err(|_| {

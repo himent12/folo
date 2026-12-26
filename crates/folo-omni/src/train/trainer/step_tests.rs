@@ -10,10 +10,10 @@ use folo_test_support::TestDir;
 use folo_world::{WorldVae, WorldVaeConfig};
 
 use super::step::{
-    PendingMicrobatchLoss, encode_vision_batch_chunked, flush_pending_window, snapshot_model_cpu,
+    PendingMicrobatchLoss, TrainingLosses, encode_vision_batch_chunked, flush_pending_window,
+    snapshot_model_cpu,
 };
 use crate::model::FoloOmniModel;
-use crate::objective::NUM_LOSS_SLOTS;
 use crate::test_util::tiny_disc_cfg;
 use crate::train::{OmniTrainConfig, OmniTrainer};
 
@@ -146,10 +146,13 @@ fn non_finite_microbatch_and_fused_gpu_amp_overflow_skip_and_recover() {
             (tr.forward_backward_vision_microbatch(&batch_good, 1.0, 0.5).unwrap(), 1),
             (tr.forward_backward_vision_microbatch(&batch_nan, 1.0, 0.5).unwrap(), 1),
         ];
-        let (mut sums, mut fs, mut ws, mut wfs) =
-            ([0.0f64; NUM_LOSS_SLOTS], 0u64, [0.0f64; NUM_LOSS_SLOTS], 0u64);
-        let ok = flush_pending_window(&mut pending, &mut sums, &mut fs, &mut ws, &mut wfs).unwrap();
-        assert!(!ok && wfs == 1 && !tr.apply_optimizer_step(2, ok).unwrap() && tr.step_count() == 0);
+        let mut losses = TrainingLosses::default();
+        let ok = flush_pending_window(&mut pending, &mut losses).unwrap();
+        assert!(
+            !ok && losses.window.finite_samples == 1
+                && !tr.apply_optimizer_step(2, ok).unwrap()
+                && tr.step_count() == 0
+        );
         if let Some(prev) = init_scale {
             assert!(tr.scaler.as_ref().unwrap().scale() < prev);
         }
@@ -158,12 +161,9 @@ fn non_finite_microbatch_and_fused_gpu_amp_overflow_skip_and_recover() {
 
         pending.push((tr.forward_backward_vision_microbatch(&batch_good, 1.0, 0.5).unwrap(), 1));
         pending.push((tr.forward_backward_vision_microbatch(&batch_good, 1.0, 0.5).unwrap(), 1));
-        let (mut ws2, mut wfs2) = ([0.0f64; NUM_LOSS_SLOTS], 0u64);
-        assert!(
-            tr.flush_and_apply_window_no_aux(&mut pending, 2, &mut sums, &mut fs, &mut ws2, &mut wfs2)
-                .unwrap()
-        );
-        assert_eq!((wfs2, tr.step_count()), (2, 1));
+        losses.window = Default::default();
+        assert!(tr.flush_and_apply_window_no_aux(&mut pending, 2, &mut losses).unwrap());
+        assert_eq!((losses.window.finite_samples, tr.step_count()), (2, 1));
     }
 
     // Fused GPU path (both grad_clip=5.0 and grad_clip=0.0): injected grad overflow backs off scaler & recovers.
@@ -183,12 +183,8 @@ fn non_finite_microbatch_and_fused_gpu_amp_overflow_skip_and_recover() {
                 p.mul_scalar(1e30).unwrap().mul_scalar(1e30).unwrap().sum_all().unwrap().backward().unwrap();
             tr.acc.add(&ovf).unwrap();
             let mut pending = vec![(item, 1)];
-            let (mut sums, mut fs, mut ws, mut wfs) =
-                ([0.0f64; NUM_LOSS_SLOTS], 0u64, [0.0f64; NUM_LOSS_SLOTS], 0u64);
-            assert!(
-                !tr.flush_and_apply_window_no_aux(&mut pending, 1, &mut sums, &mut fs, &mut ws, &mut wfs)
-                    .unwrap()
-            );
+            let mut losses = TrainingLosses::default();
+            assert!(!tr.flush_and_apply_window_no_aux(&mut pending, 1, &mut losses).unwrap());
             assert!(
                 tr.step_count() == 0
                     && !tr.acc.has_grads()
@@ -197,17 +193,8 @@ fn non_finite_microbatch_and_fused_gpu_amp_overflow_skip_and_recover() {
             assert_snap_eq(&init_snap, &snapshot_model_cpu(tr.model()).unwrap());
 
             pending.push((tr.forward_backward_vision_microbatch(&batch_good, 1.0, 0.5).unwrap(), 1));
-            assert!(
-                tr.flush_and_apply_window_no_aux(
-                    &mut pending,
-                    1,
-                    &mut sums,
-                    &mut fs,
-                    &mut [0.0; NUM_LOSS_SLOTS],
-                    &mut 0
-                )
-                .unwrap()
-            );
+            losses.window = Default::default();
+            assert!(tr.flush_and_apply_window_no_aux(&mut pending, 1, &mut losses).unwrap());
             assert_eq!(tr.step_count(), 1);
         }
     }

@@ -46,6 +46,11 @@ pub struct OmniLossValues {
 }
 
 impl OmniLossValues {
+    pub(crate) fn vision_only(loss: &Tensor) -> Result<Self> {
+        let det = with_autocast(false, || loss.detach().to_device(Device::Cpu)?.item::<f32>())?;
+        Ok(Self { total: det, det, ..Self::default() })
+    }
+
     pub(crate) fn as_array(&self) -> [f32; NUM_LOSS_SLOTS] {
         [
             self.total,
@@ -104,6 +109,11 @@ pub struct OmniLoss {
 }
 
 impl OmniLoss {
+    pub(super) fn vision_only(total: Tensor) -> Result<Self> {
+        let values = OmniLossValues::vision_only(&total)?;
+        Ok(Self::from_values(total, values, None))
+    }
+
     pub(super) fn from_values(
         total: Tensor,
         v: OmniLossValues,
@@ -185,6 +195,63 @@ pub(super) fn guard_wasm32_gpu_readback(device: Device, fn_name: &str) -> Result
         )));
     }
     Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl OmniLossTensors {
+    fn components(&mut self) -> [&mut Option<Tensor>; NUM_LOSS_SLOTS - 1] {
+        [
+            &mut self.flow,
+            &mut self.perceptual,
+            &mut self.straightness,
+            &mut self.det,
+            &mut self.future_feat,
+            &mut self.future_det,
+            &mut self.temporal_det,
+            &mut self.shortcut,
+            &mut self.reward,
+            &mut self.done,
+            &mut self.action_prior,
+        ]
+    }
+
+    /// Accumulate detached metrics in step order while preserving the total's BPTT graph.
+    pub(crate) fn accumulate(sum: &mut Option<Self>, mut step: Self) -> Result<()> {
+        if let Some(acc) = sum {
+            acc.known_finite &= step.known_finite;
+            for (dst, src) in acc.components().into_iter().zip(step.components()) {
+                if let Some(t) = src.take() {
+                    let value = t.detach();
+                    *dst = Some(match dst.take() {
+                        Some(prev) => prev.add(&value)?,
+                        None => value,
+                    });
+                }
+            }
+            acc.total = acc.total.add(&step.total)?;
+        } else {
+            for metric in step.components() {
+                *metric = metric.as_ref().map(Tensor::detach);
+            }
+            step.temporal_prior = None;
+            *sum = Some(step);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn average(mut self, steps: usize) -> Result<Self> {
+        if steps > 1 {
+            let scale = 1.0f32 / steps as f32;
+            with_autocast(false, || -> Result<()> {
+                self.total = self.total.mul_scalar(scale)?;
+                for t in self.components().into_iter().flatten() {
+                    *t = t.mul_scalar(scale)?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(self)
+    }
 }
 
 impl OmniLossTensors {
