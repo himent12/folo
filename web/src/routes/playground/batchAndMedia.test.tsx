@@ -472,6 +472,60 @@ describe('Playground: Local Video Frame Scrubber, Live Webcam & ByteTrack', () =
     expect(target.querySelector('#pg-panel tbody tr, .copy-json, button[aria-label="Export detections JSON"]')).toBeNull();
   });
 
+  it.each(['automatic', 'manual'])('hides an earlier A result until redetection when B fails (%s pause)', async (pause) => {
+    const encode = vi.fn((cb: BlobCallback) => cb(new Blob(['jpg'], { type: 'image/jpeg' })));
+    mockVideoMedia({ onToBlob: encode });
+    const { calls, predictSpy } = makeAbortablePredict();
+    const { target } = mountPg({ path: '#/playground?model=m_hard_s&compare=1&modelB=m_shapes_n', predict: predictSpy });
+    const { bar, vid } = await loadLocalVideo(target, new File(['video'], 'pause.mp4', { type: 'video/mp4' }));
+    await until(() => calls.length === 2, 'initial predictions');
+    for (const c of calls) c.resolve(fakeBatchPred(c.model, 1));
+    await until(() => target.querySelector('[data-class-diff]'), 'initial comparison');
+    vid.setTime(0.2);
+    vid.fire('play');
+    await until(() => calls.length === 4, 'live predictions');
+    const live = calls.slice(2);
+    live.find((c) => c.model === 'm_hard_s')!.resolve(fakeBatchPred('m_hard_s', 2));
+    await until(() => qa(target, '#pg-panel tbody tr').length === 2, 'live A');
+    vid.setTime(0.9);
+    if (pause === 'manual') vid.fire('pause');
+    live.find((c) => c.model === 'm_shapes_n')!.reject(new Error('Model B failed during playback'));
+    await until(() => !q<HTMLButtonElement>(bar, '[data-video-action="detect"]').disabled && bar.querySelector('button[aria-label="Play video"]'), 'paused after failure');
+    const previous = () => target.querySelector('.stage [data-box], #pg-panel tbody tr, .copy-json, button[aria-label^="Export annotated"], button[aria-label="Export detections JSON"]');
+    expect(previous()).toBeNull();
+    if (pause === 'automatic') vid.fire('pause');
+    flushSync();
+    expect(encode).toHaveBeenCalledTimes(2);
+    expect(findBtn(target, 'Retry B')).toBeUndefined();
+    expect(previous()).toBeNull();
+    expect(target.querySelector('#pg-panel .placeholder')?.textContent).toContain('Detect frame');
+    click(q<HTMLButtonElement>(bar, '[data-video-action="detect"]'));
+    await until(() => calls.length === 6, 'paused predictions');
+    expect(previous()).toBeNull();
+    for (const c of calls.slice(4)) c.resolve(fakeBatchPred(c.model, 3));
+    await until(() => target.querySelector('button[aria-label="Export detections JSON"]'), 'paused frame export');
+    expect(qa(target, '#pg-panel tbody tr')).toHaveLength(3);
+    expect(target.querySelector('.src-name')?.textContent).toContain('0.90s');
+  });
+
+  it('lets a frame step supersede pending Model B inference without waiting for a response', async () => {
+    mockVideoMedia();
+    const { calls, predictSpy } = makeAbortablePredict();
+    const { target } = mountPg({ path: '#/playground?model=m_hard_s&compare=1&modelB=m_shapes_n', predict: predictSpy });
+    const { bar, vid } = await loadLocalVideo(target, new File(['video'], 'step.mp4', { type: 'video/mp4' }));
+    await until(() => calls.length === 2, 'initial predictions');
+    const b = calls.find((c) => c.model === 'm_shapes_n')!;
+    calls.find((c) => c.model === 'm_hard_s')!.resolve(fakeBatchPred('m_hard_s', 1));
+    await until(() => target.querySelector('#pg-panel tbody tr'), 'initial A');
+    click(q<HTMLButtonElement>(bar, '[data-video-action="step-fwd"]'));
+    vid.fire('seeked');
+    await until(() => calls.length === 4, 'stepped predictions while B is pending');
+    expect(b.signal?.aborted).toBe(true);
+    for (const c of calls.slice(2)) c.resolve(fakeBatchPred(c.model, 2));
+    await until(() => target.querySelector('[data-class-diff]'), 'stepped comparison');
+    expect(qa(target, '#pg-panel tbody tr')).toHaveLength(2);
+  });
+
   it('tracks both engine-kept boxes and re-evaluates a paused frame on preset and mode changes', async () => {
     const wasm = makeFakeWasm({ withTracker: true, trackerMode: 'passthrough' });
     const { ctrl, pred } = mountTracker(wasm.makeEngine(), { frameKey: signal<string | null>('still'), iou: signal(0.7) });

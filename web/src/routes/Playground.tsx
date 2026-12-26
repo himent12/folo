@@ -143,10 +143,11 @@ export default function Playground() {
     compareRunOn: () => (cmp.compare.get() ? cmp.runOnB.get() : null), comparePredB: () => (cmp.compare.get() ? cmp.predB.get() : null),
   });
 
+  const isInferenceBlocked = () => !modelId.get() || !!error.get() || weightsMissing.get() || (cmp.compare.get() && (!cmp.modelBId.get() || !!cmp.errorB.get() || cmp.weightsMissingB.get()));
   const mediaSession = useMediaSession({
     onFrame: (f) => setLiveFrame(f.blob, f.name, f.width, f.height, mediaSession.mode.peek() === 'webcam' ? 'webcam' : 'video'),
     isPredicting: () => predicting.get() || (cmp.compare.get() && cmp.predictingB.get()),
-    isInferenceBlocked: () => !modelId.get() || !!error.get() || weightsMissing.get() || (cmp.compare.get() && (!cmp.modelBId.get() || !!cmp.errorB.get() || cmp.weightsMissingB.get())),
+    isInferenceBlocked,
     hasValidResult: () => !!pred.peek() && (!cmp.compare.peek() || !!cmp.predB.peek()),
     lastLatencyMs: () => pred.peek()?.timing.total_ms ?? null,
     onStopped: () => seg.set(source.peek()?.kind ?? 'file'),
@@ -306,8 +307,12 @@ export default function Playground() {
   const sideCounts = () => sidePred() ? side(() => counts.get(), () => cmp.countsB.get()) : [];
   const sideHidden = () => side(() => hidden.get(), () => cmp.hiddenB.get());
   const sideWhere = () => (cmp.compare.get() ? '' : where.get());
-  const unsyncedPreviewState = (): 'ready' | 'loading' | 'error' | null =>
-    !late.unsyncedVideo() ? null : mediaSession.videoErr.get() ? 'error' : mediaSession.videoReady.get() && !mediaSession.seeking.get() && !mediaSession.autoDetect.get() ? 'ready' : 'loading';
+  const unsyncedPreviewState = (): 'ready' | 'loading' | 'error' | null => {
+    if (!late.unsyncedVideo()) return null;
+    if (mediaSession.videoErr.get()) return 'error';
+    if (!mediaSession.videoReady.get() || mediaSession.seeking.get()) return 'loading';
+    return !mediaSession.autoDetect.get() || isInferenceBlocked() ? 'ready' : 'loading';
+  };
 
   const displayToggles = () => <DisplayToggles bind:labels={labels} bind:scores={scores} bind:truth={truth} dataset={source.get()?.kind === 'dataset'} />;
   const inferenceOpts = (inline: boolean) => <InferenceOptions ctrl={inf} inline={inline} profiler={profiler} effective={playgroundEffective(sidePred(), iou.get(), side(() => o2o.get(), () => cmp.o2oB.get()))} profileDisabled={!modelId.get()} />;

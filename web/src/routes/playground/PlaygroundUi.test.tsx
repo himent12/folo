@@ -470,6 +470,7 @@ describe('Playtest R26-R28 regressions', () => {
     h1.media.stepFrame(1); h1.media.videoEvents.onseeked(h1.videoEv); await h1.media.detectCurrentFrame();
     await until(() => h1.tracking.getObservations().length === 2, 'frame 2 tracked'); expect(h1.tracking.getObservations().map((o) => o.frame)).toEqual([1, 2]);
     h1.media.seekTo(2.0, false); h1.media.videoEvents.onseeked(h1.videoEv); flush();
+    expect(h1.media.awaitingCapture.get()).toBe(false);
     expect([h1.media.lastFrameMeta.get(), h1.media.frameSynced.get(), h1.tracking.getObservations().length]).toEqual([null, false, 0]);
     h1.tracking.setEnabled(false); flush(); h1.tracking.setEnabled(true); await tick(); flush(); expect(h1.tracking.getObservations()).toHaveLength(0);
     await h1.media.detectCurrentFrame(); await until(() => h1.tracking.getObservations().length === 1, 'post-seek frame 1');
@@ -494,6 +495,7 @@ describe('Playtest R26-R28 regressions', () => {
     h2.vid.setTime(2.0); h2.media.playing.set(true); holdNextBlob = true; void h2.media.detectCurrentFrame();
     await until(() => releaseBlob !== null, 'in-flight playback encode'); const midBlob = releaseBlob!; releaseBlob = null; const framesBeforeAutoOff = h2.getFrames();
     h2.media.autoDetect.set(false); flush(); expect(h2.media.frameSynced.get()).toBe(false); midBlob(); await tick(); flush();
+    expect(h2.media.awaitingCapture.get()).toBe(false);
     expect([h2.getFrames(), h2.media.frameSynced.get()]).toEqual([framesBeforeAutoOff, false]);
   });
 });

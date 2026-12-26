@@ -412,6 +412,12 @@ export function useMediaSession(input: UseMediaSessionInput) {
 
   const scrubThrottle = createFrameThrottle({ minIntervalMs: SCRUB_THROTTLE_MS, onTrigger: () => void captureAndEmit(false) });
 
+  const matchesCapture = (time: number | undefined) => time !== undefined && lastEmittedVideoTime !== null && Math.abs(time - lastEmittedVideoTime) <= 0.0005;
+  function discardStaleVideoFrame() {
+    awaitingCapture.set(false);
+    if (!matchesCapture(videoEl.peek()?.currentTime)) frameSynced.set(false);
+  }
+
   async function captureAndEmit(live: boolean): Promise<boolean> {
     const el = videoEl.peek(), m = mode.peek();
     if (!alive || !el || m === 'none' || (m === 'video' && (!videoReady.peek() || seeking.peek())) || (m === 'webcam' && (!camActive.peek() || el.readyState < 2))) return false;
@@ -422,7 +428,7 @@ export function useMediaSession(input: UseMediaSessionInput) {
       if (!alive || seq !== captureSeq || mode.peek() !== m) { scrubThrottle.endFlight(); return false; }
       if (m === 'video') {
         videoDims.set({ width: frame.width, height: frame.height }); frameSynced.set(true);
-        if (lastEmittedVideoTime === null || Math.abs(capturedTime - lastEmittedVideoTime) > 0.0005) {
+        if (!matchesCapture(capturedTime)) {
           lastEmittedVideoTime = capturedTime; frameSeq.set((n) => n + 1);
           lastFrameMeta.set({ frame: ++videoFrameCount, timestampMs: Math.max(0, Math.round(capturedTime * 1000)) });
         }
@@ -436,6 +442,7 @@ export function useMediaSession(input: UseMediaSessionInput) {
       queueMicrotask(() => { if (alive && seq === captureSeq && !input.isPredicting() && waitingForInference) settleInferenceTick(); });
       return true;
     } catch (e) {
+      if (alive && seq === captureSeq) awaitingCapture.set(false);
       scrubThrottle.endFlight();
       if (alive && seq === captureSeq && !live) (m === 'video' ? videoErr : camErr).set(e instanceof Error ? e.message : 'Could not read video frame.');
       return false;
@@ -454,14 +461,19 @@ export function useMediaSession(input: UseMediaSessionInput) {
 
   function settleInferenceTick() {
     if (!waitingForInference) return;
-    waitingForInference = false; scrubThrottle.endFlight();
+    waitingForInference = false;
     if (input.isInferenceBlocked()) {
-      clearLiveTimer(); clearFps();
+      // endFlight would immediately run a queued pause capture and retry the failed model.
+      scrubThrottle.cancel(); clearLiveTimer(); clearFps();
       const m = mode.peek();
       if (m === 'webcam' && camActive.peek() && !camPaused.peek()) { camPaused.set(true); videoEl.peek()?.pause(); }
-      else if (m === 'video' && playing.peek()) { playing.set(false); videoEl.peek()?.pause(); }
+      else if (m === 'video') {
+        if (playing.peek()) { playing.set(false); videoEl.peek()?.pause(); }
+        discardStaleVideoFrame();
+      }
       return;
     }
+    scrubThrottle.endFlight();
     if (isLiveNow()) {
       if (input.hasValidResult()) {
         const snap = tracker.record(input.lastLatencyMs() ?? Math.max(0, performance.now() - frameSentAt));
@@ -478,7 +490,7 @@ export function useMediaSession(input: UseMediaSessionInput) {
     if (mode.peek() !== 'video') return;
     untrack(() => {
       if (!auto) {
-        if (playing.peek() || awaitingCapture.peek()) { captureSeq++; frameSynced.set(false); }
+        if (playing.peek() || awaitingCapture.peek()) { captureSeq++; frameSynced.set(false); awaitingCapture.set(false); }
         clearLiveTimer(); scrubThrottle.cancel(); clearFps();
       } else if (playing.peek()) { tracker.reset(); scheduleNextLiveTick(); }
       else if (videoReady.peek() && !seeking.peek() && !frameSynced.peek()) scrubThrottle.schedule(true);
@@ -565,6 +577,8 @@ export function useMediaSession(input: UseMediaSessionInput) {
     if (!el || !Number.isFinite(clamped)) return;
     if (Math.abs(el.currentTime - clamped) > 0.001) {
       captureSeq++; seeking.set(true); awaitingCapture.set(true); pendingForwardStep = preserveTracks;
+      // A step replaces the pending source. Let the next capture supersede both old predictions.
+      if (immediate && autoDetect.peek() && waitingForInference) { waitingForInference = false; scrubThrottle.cancel(); }
       if (!preserveTracks) resetVideoTrackState();
       if (!autoDetect.peek()) frameSynced.set(false);
       el.currentTime = clamped;
@@ -601,7 +615,7 @@ export function useMediaSession(input: UseMediaSessionInput) {
     if (videoReady.peek() && autoDetect.peek() && !untrack(() => input.isInferenceBlocked())) {
       // A live capture may still be encoding an earlier frame when playback stops.
       captureSeq++; awaitingCapture.set(true); scrubThrottle.schedule(true);
-    } else if (!autoDetect.peek()) frameSynced.set(false);
+    } else discardStaleVideoFrame();
   };
 
   type VidEv = Event & { currentTarget: HTMLVideoElement };
@@ -616,7 +630,7 @@ export function useMediaSession(input: UseMediaSessionInput) {
       if (!wasForward) resetVideoTrackState();
       seeking.set(false); currentTime.set(v.currentTime); videoReady.set(v.videoWidth > 0 && v.readyState >= 2); previewTick.set((t) => t + 1);
       if (autoDetect.peek() && !playing.peek()) scrubThrottle.schedule(false);
-      else if (!autoDetect.peek()) frameSynced.set(false);
+      else if (!autoDetect.peek()) { frameSynced.set(false); awaitingCapture.set(false); }
     },
     ontimeupdate: ({ currentTarget: v }: VidEv) => { if (mode.peek() === 'video') currentTime.set(v.currentTime); },
     onplay: ({ currentTarget: v }: VidEv) => {
