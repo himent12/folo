@@ -275,6 +275,40 @@ fn stale_list_history_deleted_reconciliation_and_failed_list_retry() {
 }
 
 #[test]
+fn run_trends_load_on_reveal_and_offscreen_rows_stay_navigable() {
+    let mut h = AppHarness::open_at(1280., 410.);
+    h.settle();
+    let last = h.upd(|t| {
+        let queued = t.run_list().iter().find(|r| r.status == RunStatus::Queued).unwrap();
+        let mut rows = (0..80)
+            .map(|i| {
+                let mut r = queued.clone();
+                r.id = format!("queued-{i}");
+                r
+            })
+            .collect::<Vec<_>>();
+        let done =
+            t.run_list().iter().find(|r| r.status == RunStatus::Completed && r.epoch > 0).unwrap().clone();
+        let id = done.id.clone();
+        rows.push(done);
+        t.runs_sort = None;
+        t.store.runs = Load::Ready(rows);
+        t.store.run_data.remove(&id);
+        id
+    });
+    h.nav(Route::Runs);
+    let key = format!("run-row-{last}");
+    h.assert_mounted(&["run-row-queued-0", &key]);
+    h.check(|t| !t.store.run_data.contains_key(&last));
+    h.focus("run-row-queued-0");
+    h.press_settle("end");
+    h.assert_focused(&key);
+    h.check(|t| t.page_scroll_y() > 0. && t.store.run_data.get(&last).and_then(Load::ready).is_some());
+    h.press_settle("enter");
+    h.check(|t| matches!(&t.route, Route::Run(id) if id == &last));
+}
+
+#[test]
 fn tables_keyboard_nav_live_filters_and_model_classes() {
     let mut h = AppHarness::open_at(1280., 260.);
     h.nav(Route::Runs);
