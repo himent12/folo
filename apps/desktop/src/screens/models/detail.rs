@@ -1,16 +1,12 @@
 //! A model's page: its header, metrics and evaluation layout, and the export menu.
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{
-    AnyElement, Context, Div, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
-};
+use crate::screens::kit::prelude::*;
 
-use super::{arch_badge, col, eval_dataset_split, hover_bg, model_eval, row, run_dataset_split, sm_tnum};
+use super::{arch_badge, col, eval_dataset_split, hover_bg, model_eval, row, run_dataset_split};
 use crate::api::{Model, ModelEval, ModelMetrics, time};
 use crate::app::{FoloApp, Route};
 use crate::controls::tip;
-use crate::screens::{detail_header, loading_rows, page_header};
+use crate::screens::{detail_header, page_header};
 use crate::store::Load;
 use crate::theme::{radius, theme, ty};
 use crate::ui::*;
@@ -27,16 +23,16 @@ impl FoloApp {
                     .into_any_element()
             };
             let body = if self.store.models.is_loading() {
-                panel(&t).child(loading_rows(&t, "model", 5)).into_any_element()
+                loading_panel(&t, "model", 5)
             } else if let Some(e) = self.store.models.error().cloned() {
                 let btn = self.kit(window, cx).retry("model-retry", |t, _, cx| t.retry_models(cx));
                 missing("Models didn't load", &e.message, Tone::Danger, btn.into_any_element())
             } else {
-                let btn = self.kit(window, cx).sec(
+                let btn = self.kit(window, cx).nav_sec(
                     "model-all",
                     "All models",
                     "icons/arrow-left.svg",
-                    |t, w, cx| t.navigate(Route::Models, w, cx),
+                    Route::Models,
                 );
                 missing(
                     "Model not found",
@@ -198,7 +194,7 @@ impl FoloApp {
             Some(Load::Ready(ev)) => {
                 let pr = self.pr_panel(&m, &ev, window, cx);
                 let cm = self.confusion_panel(&m, &ev, window, cx);
-                vec![div().flex().child(pr).into_any_element(), div().flex().child(cm).into_any_element()]
+                elems![div().flex().child(pr), div().flex().child(cm)]
             }
             Some(Load::Failed(e)) if e.code == "not_supported" => vec![
                 panel(&t)

@@ -8,12 +8,11 @@ mod live;
 mod page;
 mod tables;
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{Div, InteractiveElement, ParentElement, SharedString, Styled, px};
+use crate::screens::kit::prelude::*;
 
-use crate::api::SystemInfo;
+use crate::api::{GpuInfo, SystemInfo};
 use crate::theme::{Theme, radius};
-use crate::ui::{LayoutExt, bytes};
+use crate::ui::{LayoutExt, bytes, gpu_label};
 
 #[cfg(test)]
 pub(crate) use datasets::card_facts;
@@ -42,4 +41,12 @@ pub(super) fn mem_meter_data(s: &SystemInfo) -> (f32, String) {
     let frac = s.memory.used_bytes as f32 / s.memory.total_bytes.max(1) as f32;
     let ((used, _), (total, unit)) = (bytes(s.memory.used_bytes), bytes(s.memory.total_bytes));
     (frac, format!("{used} / {total} {unit}"))
+}
+pub(super) fn gpu_meter_data(t: &Theme, g: &GpuInfo, u: f32) -> (SharedString, String, f32, Hsla) {
+    (
+        gpu_label(g).into(),
+        format!("{:.0}% load", u * 100.),
+        u,
+        if u > 0.95 { t.warning_solid } else { t.text_tertiary },
+    )
 }

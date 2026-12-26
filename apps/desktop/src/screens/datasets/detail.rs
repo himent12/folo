@@ -2,14 +2,11 @@
 
 use std::rc::Rc;
 
-use folo_ui::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled,
-    Window, div, px,
-};
+use crate::screens::kit::prelude::*;
 
 use super::health::{finding_count, health_checks};
 use super::images::file_name;
-use super::{col, empty_panel, hstack, hwrap, path_contains_ci, row, sm, sm_tnum, tip0, vstack};
+use super::{col, path_contains_ci, row};
 use crate::api::{ImageInfo, Label, Split, SplitsExt};
 use crate::app::{DsTab, FoloApp};
 use crate::controls::Tab;
@@ -297,19 +294,16 @@ impl FoloApp {
             (ds.id.clone(), crate::app::DeleteTarget::Dataset(ds.id.clone()), ds.path.clone());
         let actions = {
             let mut ui = self.kit(window, cx);
-            vec![
+            elems![
                 ui.sec("ds-delete", "Remove from FOLO", Some("icons/trash-2.svg"), move |this, w, cx| {
                     this.ask_delete(target.clone(), w, cx)
-                })
-                .into_any_element(),
+                }),
                 ui.sec("ds-reveal", "Show in Explorer", Some("icons/folder-open.svg"), move |_, _, cx| {
                     cx.reveal_path(std::path::Path::new(&path))
-                })
-                .into_any_element(),
+                }),
                 ui.pri("ds-train", "Train on this dataset", Some("icons/play.svg"), move |this, w, cx| {
                     this.open_new_run(Some(&did), w, cx)
                 })
-                .into_any_element(),
             ]
         };
         let (short, narrow_vp) =

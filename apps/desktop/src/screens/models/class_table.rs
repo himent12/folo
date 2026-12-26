@@ -2,13 +2,9 @@
 //! Recall. Hovering a row isolates its curve, a click (Enter, Space) pins it; the rows scroll inside
 //! the panel.
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
-};
+use crate::screens::kit::prelude::*;
 
-use super::{cmp_opt_f64, col, muted_wrap, row, row_rule, sm, sm_tnum};
+use super::{cmp_opt_f64, col, row, row_rule};
 use crate::api::{ClassMetrics, Model, ModelEval};
 use crate::app::FoloApp;
 use crate::theme::theme;

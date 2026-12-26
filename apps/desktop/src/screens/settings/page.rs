@@ -1,11 +1,8 @@
 //! The Settings page: connection, appearance, keyboard shortcuts and about.
 
-use folo_ui::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
-};
+use crate::screens::kit::prelude::*;
 
-use super::{col, dot, help_rich, hstack, panel_col, settings_row, sm, text_box, vstack};
+use super::{col, dot, help_rich, panel_col, settings_row, text_box};
 use crate::app::{FoloApp, ServerMode};
 use crate::controls::Btn;
 use crate::screens::page_header;
@@ -126,8 +123,13 @@ impl FoloApp {
                     cx.open_url(&open_url)
                 });
             let copy_btn = ui.sec("set-studio-copy", "Copy URL", "icons/copy.svg", move |this, _, cx| {
-                cx.write_to_clipboard(folo_ui::ClipboardItem::new_string(url.clone()));
-                this.toast(Tone::Neutral, "Studio URL copied", Some(url.clone().into()), cx);
+                this.copy_toast(
+                    url.clone(),
+                    Tone::Neutral,
+                    "Studio URL copied",
+                    Some(url.clone().into()),
+                    cx,
+                );
             });
             hstack(8.).pair(open_btn, copy_btn).into_any_element()
         } else {

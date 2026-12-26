@@ -7,7 +7,7 @@ use super::action_space_summary;
 use crate::app::FoloApp;
 use crate::controls::Btn;
 use crate::screens::overview::kit::*;
-use crate::screens::{loading_rows, th};
+use crate::screens::th;
 use crate::store::Load;
 use crate::theme::{Theme, radius, size as tsize, space, ty};
 use crate::ui::*;
@@ -24,10 +24,9 @@ impl FoloApp {
     ) -> AnyElement {
         let header_btn = self
             .kit(window, cx)
-            .opt(
+            .opt_pri(
                 "world-ds-synth-open",
                 "Generate Synthetic",
-                Btn::Primary,
                 "icons/plus.svg",
                 self.world.synth_form.is_some().then_some("Synthetic dataset form is already open"),
                 FoloApp::world_open_synth_form,
@@ -35,22 +34,21 @@ impl FoloApp {
             .into_any_element();
 
         let synth_form = self.world_synth_form_panel(t, window, cx);
-
+        let hdr = || panel_header(t, "World Datasets").child(header_btn);
         let table_panel = match &self.world.datasets {
-            Load::Loading | Load::Idle => panel_col(t)
-                .child(panel_header(t, "World Datasets").child(header_btn))
-                .child(loading_rows(t, "world-ds-load", 3))
-                .into_any_element(),
+            Load::Loading | Load::Idle => titled_loading_panel(t, hdr(), "world-ds-load", 3),
             Load::Failed(e) => self.error_panel(e, "world-ds-retry", window, cx),
             Load::Ready(list) if list.datasets.is_empty() => panel_col(t)
-                .child(panel_header(t, "World Datasets").child(header_btn))
-                .child(empty_state(
-                    t,
-                    "icons/database.svg",
-                    "No world datasets yet",
-                    "Generate a synthetic episode dataset from Arena, Breakout, or Drive to start training.",
-                    Tone::Neutral,
-                ))
+                .pair(
+                    hdr(),
+                    empty_state(
+                        t,
+                        "icons/database.svg",
+                        "No world datasets yet",
+                        "Generate a synthetic episode dataset from Arena, Breakout, or Drive to start training.",
+                        Tone::Neutral,
+                    ),
+                )
                 .into_any_element(),
             Load::Ready(list) => {
                 let datasets = list.datasets.clone();
@@ -106,11 +104,7 @@ impl FoloApp {
                     })
                     .collect();
 
-                panel_col(t)
-                    .child(panel_header(t, "World Datasets").child(header_btn))
-                    .child(head)
-                    .child(vstack(space::S_0_5).py(px(space::S_1)).children(rows))
-                    .into_any_element()
+                dense_table_panel(t, hdr(), head, rows)
             }
         };
 
@@ -161,10 +155,9 @@ impl FoloApp {
         let cancel = ui.plain("world-synth-cancel", "Cancel", |this, _, cx| {
             this.world_close_synth_form(cx);
         });
-        let submit = ui.opt(
+        let submit = ui.opt_pri(
             "world-synth-submit",
             if f.submitting { "Generating…" } else { "Generate" },
-            Btn::Primary,
             "icons/sparkles.svg",
             f.submitting.then_some("Generating synthetic world dataset"),
             |this, _, cx| this.world_submit_synth_form(cx),

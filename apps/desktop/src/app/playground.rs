@@ -741,11 +741,19 @@ impl FoloApp {
         }
     }
 
+    /// If `id` is no longer in the ready model list, returns its display name (from `deleted` or id).
+    pub(super) fn missing_play_model_name(&self, id: &Option<String>) -> Option<String> {
+        let models = self.store.models.ready()?;
+        let id = id.as_ref().filter(|id| !models.iter().any(|m| m.id == **id))?;
+        Some(self.deleted.get(id).cloned().unwrap_or_else(|| id.clone()))
+    }
+
     /// Reconciles Model A (and Model B) against the current model catalog after loads or deletes.
     pub(super) fn reconcile_play_model(&mut self, cx: &mut Context<Self>) {
-        let Some(models) = self.store.models.ready() else { return };
-        if let Some(id) = self.play_model.clone().filter(|id| !models.iter().any(|m| m.id == *id)) {
-            let name = self.deleted.get(&id).cloned().unwrap_or(id);
+        if self.store.models.ready().is_none() {
+            return;
+        }
+        if let Some(name) = self.missing_play_model_name(&self.play_model) {
             self.drop_play_model(Some(name));
         }
         if self.play_model.is_none() {

@@ -4,7 +4,37 @@
 
 use std::cmp::Reverse;
 
-use crate::api::BenchEntryImage;
+use crate::api::{BBox, BenchDetection, BenchEntryImage, ScoredBox};
+
+pub(crate) trait DetBox {
+    fn class(&self) -> u32;
+    fn score(&self) -> f32;
+    fn rect(&self) -> (f32, f32, f32, f32);
+}
+
+impl DetBox for BenchDetection {
+    fn class(&self) -> u32 {
+        self.class
+    }
+    fn score(&self) -> f32 {
+        self.score
+    }
+    fn rect(&self) -> (f32, f32, f32, f32) {
+        (self.x1, self.y1, self.x2, self.y2)
+    }
+}
+
+impl DetBox for ScoredBox {
+    fn class(&self) -> u32 {
+        self.class
+    }
+    fn score(&self) -> f32 {
+        self.score
+    }
+    fn rect(&self) -> (f32, f32, f32, f32) {
+        (self.x1, self.y1, self.x2, self.y2)
+    }
+}
 
 /// IoU threshold used for matching predictions to ground truth (matches `folo-bench` outcome rules).
 pub const MATCH_IOU_THRESHOLD: f64 = 0.50;
@@ -140,13 +170,18 @@ pub fn box_iou(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)) -> f64 {
     if union <= 0.0 || !union.is_finite() { 0.0 } else { (inter / union).clamp(0.0, 1.0) }
 }
 
-/// Classifies every detection (TP/FP) and ground-truth box (matched/FN) in `im` using `folo-bench`'s
-/// exact greedy highest-confidence same-class matching at IoU ≥ 0.50 (`f64` IoU, `>=` tie-break).
-pub fn analyze_entry_image(im: &BenchEntryImage) -> ImageErrorStats {
-    let (n_gt, n_det) = (im.image.boxes.len(), im.detections.len());
+/// Classifies every detection (TP/FP) and ground-truth box (matched/FN) using greedy
+/// highest-confidence same-class matching at IoU ≥ 0.50 (`f64` IoU, `>=` tie-break).
+/// When `min_conf` is `Some`, detections below `min_conf` or with non-finite scores are excluded.
+pub(crate) fn analyze_boxes<D: DetBox>(
+    truth: &[BBox],
+    detections: &[D],
+    min_conf: Option<f32>,
+) -> ImageErrorStats {
+    let (n_gt, n_det) = (truth.len(), detections.len());
     let mut gt_matched = vec![false; n_gt];
     let mut det_matches = vec![DetMatch::Fp { best_same_class_iou: 0.0 }; n_det];
-    let gt_valid: Vec<bool> = im.image.boxes.iter().map(|g| valid_box(g.x1, g.y1, g.x2, g.y2)).collect();
+    let gt_valid: Vec<bool> = truth.iter().map(|g| valid_box(g.x1, g.y1, g.x2, g.y2)).collect();
 
     let norm = |s: f32| {
         if !s.is_finite() {
@@ -157,21 +192,30 @@ pub fn analyze_entry_image(im: &BenchEntryImage) -> ImageErrorStats {
             s
         }
     };
-    let mut order: Vec<usize> = (0..n_det).collect();
+    let mut order: Vec<usize> = match min_conf {
+        Some(mc) => detections
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.score().is_finite() && p.score() >= mc)
+            .map(|(i, _)| i)
+            .collect(),
+        None => (0..n_det).collect(),
+    };
+    let considered = order.len() as u32;
     order.sort_by(|&a, &b| {
-        norm(im.detections[b].score).total_cmp(&norm(im.detections[a].score)).then_with(|| a.cmp(&b))
+        norm(detections[b].score()).total_cmp(&norm(detections[a].score())).then_with(|| a.cmp(&b))
     });
 
     let (mut tp, mut iou_sum) = (0u32, 0.0f64);
     for det_idx in order {
-        let d = &im.detections[det_idx];
-        let dr = (d.x1, d.y1, d.x2, d.y2);
-        if !d.score.is_finite() || !valid_box(dr.0, dr.1, dr.2, dr.3) {
+        let d = &detections[det_idx];
+        let dr = d.rect();
+        if !d.score().is_finite() || !valid_box(dr.0, dr.1, dr.2, dr.3) {
             continue;
         }
         let (mut best_unmatched, mut best_thr, mut best_any) = (None, MATCH_IOU_THRESHOLD, 0.0f64);
-        for (gt_idx, gt) in im.image.boxes.iter().enumerate() {
-            if !gt_valid[gt_idx] || gt.class != d.class {
+        for (gt_idx, gt) in truth.iter().enumerate() {
+            if !gt_valid[gt_idx] || gt.class != d.class() {
                 continue;
             }
             let iou = box_iou(dr, (gt.x1, gt.y1, gt.x2, gt.y2));
@@ -192,12 +236,18 @@ pub fn analyze_entry_image(im: &BenchEntryImage) -> ImageErrorStats {
     let valid_gt = gt_valid.iter().filter(|&&v| v).count() as u32;
     ImageErrorStats {
         tp,
-        fp: (n_det as u32).saturating_sub(tp),
+        fp: considered.saturating_sub(tp),
         fn_count: valid_gt.saturating_sub(tp),
         mean_iou: (tp > 0).then_some((iou_sum / tp as f64) as f32),
         det_matches,
         gt_matched,
     }
+}
+
+/// Classifies every detection (TP/FP) and ground-truth box (matched/FN) in `im` using `folo-bench`'s
+/// exact greedy highest-confidence same-class matching at IoU ≥ 0.50 (`f64` IoU, `>=` tie-break).
+pub fn analyze_entry_image(im: &BenchEntryImage) -> ImageErrorStats {
+    analyze_boxes(&im.image.boxes, &im.detections, None)
 }
 
 /// Returns whether an entry image matches `filter` (shared by rendering and `Esc` handling).

@@ -1,9 +1,9 @@
 //! Root view rendering, page framing, pointer drag tracking, theme/appearance, and window close.
 
+use crate::screens::kit::prelude::*;
 use folo_ui::{
-    AnyElement, App, Context, DispatchPhase, Hsla, InteractiveElement, IntoElement, MouseButton,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
-    WeakEntity, Window, WindowAppearance, canvas, div, point, px,
+    App, DispatchPhase, MouseButton, MouseMoveEvent, MouseUpEvent, Render, WeakEntity, WindowAppearance,
+    canvas, point,
 };
 
 use crate::theme::{Catalog, Mode, ModePref, Theme, alpha, size as tsize, theme, ty};
@@ -97,11 +97,7 @@ impl FoloApp {
                     .size_full()
                     .overflow_y_scroll()
                     .track_scroll(&self.page_scroll)
-                    .on_scroll_wheel(cx.listener(|this, _, window, cx| {
-                        if window.default_prevented() && this.close_menus() {
-                            cx.notify();
-                        }
-                    }))
+                    .on_scroll_wheel(Self::on_scroll_close_menus(cx))
                     .pair(
                         div()
                             .full_min0()

@@ -1,15 +1,14 @@
 //! The New loop form on the Loops tab.
 
-use folo_ui::{AnyElement, Context, IntoElement, ParentElement, SharedString, Styled, Window, div, px};
+use crate::screens::kit::prelude::*;
 
-use super::{field, form_body, form_row, panel_sub, sm, with_form_error};
+use super::{field, form_body, form_row, panel_sub, with_form_error};
 use crate::api::Bench;
 use crate::app::FoloApp;
 use crate::bench::{
     BenchForm, LOOP_EPOCHS, LOOP_GENERATIONS, SourceChoice, SourcePick, loop_pool_likely_empty,
     loop_pool_overlaps,
 };
-use crate::controls::Btn;
 use crate::theme::Theme;
 use crate::ui::*;
 
@@ -161,10 +160,9 @@ impl FoloApp {
         } else {
             None
         };
-        let start = u.opt(
+        let start = u.opt_pri(
             "bench-loop-start",
             if submitting { "Starting…" } else { "Start loop" },
-            Btn::Primary,
             "icons/repeat.svg",
             start_off,
             move |this, _, cx| this.submit_new_loop(&bid, cx),

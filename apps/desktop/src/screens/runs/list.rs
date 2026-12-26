@@ -2,16 +2,10 @@
 
 use std::rc::Rc;
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{
-    AnyElement, AvailableSpace, Context, Focusable, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, canvas, div, px, size,
-};
+use crate::screens::kit::prelude::*;
+use folo_ui::{AvailableSpace, Focusable, canvas, size};
 
-use super::{
-    duration_of, fit_prefix, fixed_cols_width, hover_bg, hstack, hwrap, nbsp_count, right_tnum, tnum_sm,
-    vstack,
-};
+use super::{duration_of, fit_prefix, fixed_cols_width, hover_bg, nbsp_count, right_tnum, tnum_sm};
 use crate::api::{Arch, Head, Label, Run, RunStatus, time};
 use crate::app::{FoloApp, Route, RunFilter};
 use crate::arch::{ArchFamily, ModelArch};
@@ -366,10 +360,13 @@ impl FoloApp {
                     cx.notify();
                 });
                 panel(&t).bg(t.bg_raised).pad_xy(14., 8.).wrap_between(8.).pair(
-                    text(ty::SM, t.text_secondary).child(format!(
-                        "{pinned_n} of {} runs pinned · click rows below to pin or unpin",
-                        super::compare_data::RUN_COMPARE_MAX
-                    )),
+                    sm(
+                        t.text_secondary,
+                        format!(
+                            "{pinned_n} of {} runs pinned · click rows below to pin or unpin",
+                            super::compare_data::RUN_COMPARE_MAX
+                        ),
+                    ),
                     hstack(8.).pair(clear_btn, open_cmp),
                 )
             });
@@ -410,8 +407,8 @@ impl FoloApp {
                 d.children(rows)
             }
         });
-        let narrowed = shown_line(visible_count, total)
-            .map(|line| text(ty::SM, t.text_tertiary).tnum().px(px(16.)).child(line));
+        let narrowed =
+            shown_line(visible_count, total).map(|line| sm_tnum(t.text_tertiary, line).px(px(16.)));
         let toolbar = hwrap(12.)
             .child(seg)
             .child(fam_seg)
@@ -431,10 +428,9 @@ impl FoloApp {
         let created_at = time::parse(&r.created);
         let created = created_at.map_or(String::new(), |ts| time::ago(ts, now));
         let progress_cell = match r.status {
-            RunStatus::Queued => text(ty::SM, t.text_tertiary)
-                .whitespace_nowrap()
+            RunStatus::Queued => sm(t.text_tertiary, if stale { "Queued".into() } else { waiting_text(r) })
+                .nw()
                 .ellipsis()
-                .child(if stale { "Queued".into() } else { waiting_text(r) })
                 .into_any_element(),
             _ => run_progress_cell(t, r, stale, 56.).into_any_element(),
         };
@@ -445,9 +441,10 @@ impl FoloApp {
                 .unwrap_or_default();
             run_trend(t, vals, r.epochs, !stale && r.status == RunStatus::Running)
         });
-        let best = r.best.as_ref().map_or(text(ty::SM, t.text_tertiary).child("–"), |b| {
-            text(ty::SM, t.text_primary).med().tnum().child(f3(b.map50_95))
-        });
+        let best = r
+            .best
+            .as_ref()
+            .map_or(sm(t.text_tertiary, "–"), |b| sm_tnum(t.text_primary, f3(b.map50_95)).med());
 
         row.child(
             hstack(8.)
@@ -466,22 +463,19 @@ impl FoloApp {
                         .center()
                         .child_if(is_pinned, || icon("icons/check.svg", 11., t.accent_on))
                 })
-                .child(text(ty::SM, t.text_primary).med().grow().ellipsis().child(r.name.clone())),
+                .child(sm(t.text_primary, r.name.clone()).med().grow().ellipsis()),
         )
         .child(
             hstack(4.)
                 .w_fix(96.)
                 .child(
-                    text(ty::SM, if run_arch.is_v2() { t.accent_text } else { t.text_secondary })
-                        .whitespace_nowrap()
-                        .child(run_arch.as_str()),
+                    sm(if run_arch.is_v2() { t.accent_text } else { t.text_secondary }, run_arch.as_str())
+                        .nw(),
                 )
                 .child_if(run_arch.is_v2() && !is_e2e, || badge(t, "v2", Tone::Accent))
                 .child_if(is_e2e, || e2e_tag(t, format!("e2e-r-{}", r.id))),
         )
-        .child_if(c.dataset, || {
-            text(ty::SM, t.text_secondary).w_fix(120.).ellipsis().child(self.store.run_dataset_name(r))
-        })
+        .child_if(c.dataset, || sm(t.text_secondary, self.store.run_dataset_name(r)).w_fix(120.).ellipsis())
         .child_if(c.setup, || {
             tnum_sm(t.text_secondary, format!("{} px · {}", r.config.imgsz, r.config.batch))
                 .w_fix(120.)

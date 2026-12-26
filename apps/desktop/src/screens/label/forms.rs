@@ -1,25 +1,13 @@
 //! Inline forms for Agent Labeling: Create or edit a labeling job, Add folder, and Export/Register as Dataset.
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{AnyElement, Context, Div, IntoElement, ParentElement, Styled, Window, div, px};
+use crate::screens::kit::prelude::*;
 
-use super::{AppFn, class_pill, field_sm, hstack, panel_col, sm, text_box, vstack};
+use super::{AppFn, class_pill, field_sm, panel_col, text_box};
 use crate::api::{ApiError, LabelJob};
 use crate::app::FoloApp;
-use crate::controls::Btn;
 use crate::label::{LABEL_VAL_FRACTIONS, parse_class_list};
-use crate::theme::{Theme, radius};
+use crate::theme::Theme;
 use crate::ui::*;
-
-fn inline_error(t: &Theme, e: &ApiError) -> Div {
-    div().top_row(8.).p(px(10.)).rounded(px(radius::MD)).bg(t.danger_muted).pair(
-        icon("icons/circle-alert.svg", 14., t.danger_solid),
-        vstack(2.)
-            .min_w_0()
-            .child(sm(t.danger_text, e.message.clone()).wrap())
-            .child_some(e.hint.clone(), |h| sm(t.text_secondary, h).wrap()),
-    )
-}
 
 impl FoloApp {
     fn folder_row(
@@ -55,10 +43,9 @@ impl FoloApp {
         let compact = prefix == "label-edit" && window.viewport_size().height < px(700.);
         let mut ui = self.kit(window, cx);
         let cancel = ui.plain(&format!("{prefix}-cancel"), "Cancel", on_cancel);
-        let submit = ui.opt(
+        let submit = ui.opt_pri(
             &format!("{prefix}-submit"),
             if submitting { submit_spec.0 } else { submit_spec.1 },
-            Btn::Primary,
             (!submitting).then_some(submit_spec.2),
             submitting.then_some(submit_spec.3),
             on_submit,
@@ -70,7 +57,7 @@ impl FoloApp {
             .when(!compact && actions_pt > 0., |d| d.items_center().pt(px(actions_pt)))
             .pair(cancel, submit);
         let header = panel_header(t, title);
-        let fields = body.p(px(16.)).children(err.map(|e| inline_error(t, e)));
+        let fields = body.p(px(16.)).children(err.map(|e| error_note(t, e.message.clone(), e.hint.clone())));
         if compact {
             panel_col(t).pair(header.child(actions), fields).into_any_element()
         } else {

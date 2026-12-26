@@ -2,13 +2,10 @@
 
 use std::rc::Rc;
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{
-    AnyElement, Context, FontWeight, Hsla, IntoElement, ParentElement, SharedString, Styled, Window, div, px,
-};
+use crate::screens::kit::prelude::*;
 
 use super::page::{hero_height, two_columns};
-use super::{col, hstack, mem_meter_data, ov_panel, sm, sm_tnum, vstack};
+use super::{col, gpu_meter_data, mem_meter_data, ov_panel};
 use crate::api::{Run, RunExt, time};
 use crate::app::{FoloApp, Route, act};
 use crate::charts::{End, LineChart, Series, line_chart};
@@ -310,14 +307,10 @@ impl FoloApp {
             .rule_t(&t);
         if let Some(g) = s.gpus.first() {
             row = row.child(match g.util {
-                Some(u) => meter(
-                    "icons/microchip.svg",
-                    gpu_label(g).into(),
-                    format!("{:.0}% load", u * 100.),
-                    u,
-                    if u > 0.95 { t.warning_solid } else { t.text_tertiary },
-                )
-                .into_any_element(),
+                Some(u) => {
+                    let (l, v, f, c) = gpu_meter_data(&t, g, u);
+                    meter("icons/microchip.svg", l, v, f, c).into_any_element()
+                }
                 None => sm(t.text_tertiary, gpu_label(g)).nw().into_any_element(),
             });
         }

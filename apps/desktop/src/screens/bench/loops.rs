@@ -1,10 +1,10 @@
 //! A benchmark's Loops tab and its table.
 
-use folo_ui::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, div, px};
+use crate::screens::kit::prelude::*;
 
 use super::cells::name_with_badges;
 use super::format::loop_trend;
-use super::{hrow, hstack, sm, sm_tnum, vstack};
+use super::hrow;
 use crate::api::{Bench, BenchLoop, BenchLoopStatus, BenchLoopVerdict, Label, time};
 use crate::app::FoloApp;
 use crate::screens::kit::tnum_cell;

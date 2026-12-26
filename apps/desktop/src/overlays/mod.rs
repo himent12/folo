@@ -8,12 +8,8 @@ mod new_run_footer;
 mod palette;
 mod register;
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{
-    AnyElement, App, Context, DispatchPhase, Div, Entity, Focusable, FontWeight, InteractiveElement,
-    IntoElement, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, Window, canvas, div, px,
-};
+use crate::screens::kit::prelude::*;
+use folo_ui::{App, DispatchPhase, Entity, MouseButton, MouseDownEvent, MouseUpEvent, canvas};
 
 use crate::app::{Action, FoloApp, act};
 use crate::controls::Btn;
@@ -101,15 +97,15 @@ pub(super) fn overlay_panel(t: &Theme, id: &'static str) -> Stateful<Div> {
 }
 
 pub(super) fn field_label(t: &Theme, s: impl Into<SharedString>) -> Div {
-    text(ty::SM, t.text_secondary).font_weight(FontWeight::MEDIUM).child(s.into())
+    sm(t.text_secondary, s.into()).med()
 }
 
 pub(super) fn help_wrap(t: &Theme, s: impl Into<SharedString>) -> Div {
-    text(ty::SM, t.text_tertiary).whitespace_normal().child(s.into())
+    sm_wrap(t.text_tertiary, s.into())
 }
 
 pub(super) fn danger_wrap(t: &Theme, s: impl Into<SharedString>) -> Div {
-    text(ty::SM, t.danger_text).whitespace_normal().child(s.into())
+    sm_wrap(t.danger_text, s.into())
 }
 
 pub(super) fn dialog_body(gap: Option<f32>) -> Div {
@@ -133,30 +129,10 @@ pub(super) fn dialog_ok_footer(t: &Theme, cancel: impl IntoElement, ok: impl Int
     dialog_footer(t).justify_end().pair(cancel, ok)
 }
 
-pub(super) fn error_note(t: &Theme, message: impl Into<SharedString>, hint: Option<String>) -> Div {
-    div().top_row(8.).p(px(10.)).rounded(px(radius::MD)).bg(t.danger_muted).pair(
-        icon("icons/circle-alert.svg", 14., t.danger_solid),
-        vstack(2.)
-            .min_w_0()
-            .child(danger_wrap(t, message))
-            .child_some(hint, |h| text(ty::SM, t.text_secondary).whitespace_normal().child(h)),
-    )
-}
-
 impl FoloApp {
     /// Whether an overlay that takes presses is up (toasts aside).
     pub(crate) fn any_overlay(&self) -> bool {
-        self.inspector.is_some()
-            || self.new_run.is_some()
-            || self.register.is_some()
-            || self.synth.is_some()
-            || self.confirm_stop.is_some()
-            || self.confirm_delete.is_some()
-            || self.confirm_close.is_some()
-            || self.cloud.connect.is_some()
-            || self.cloud.disconnect.is_some()
-            || self.cloud.terminate.is_some()
-            || self.palette.is_some()
+        self.modal_open() || self.palette.is_some()
     }
 
     /// Renders all active overlays (toasts, inspector, dialogs, command palette) in stacking order.
@@ -272,30 +248,27 @@ impl FoloApp {
         window: &Window,
         cx: &Context<Self>,
     ) -> Div {
-        let fh = input.read(cx).focus_handle(cx);
         if window.accessibility_requested() {
             input.read(cx).label_for_render(self.dialog_field(&input));
         }
-        let (ring, focused) = (self.ring(&fh, window), fh.is_focused(window));
-        div()
-            .relative()
-            .h(px(h))
-            .px(px(pad_x))
-            .row()
-            .surface_box(
-                t.bg_raised,
-                if bad {
-                    t.danger_solid
-                } else if focused {
-                    t.accent_line
-                } else {
-                    t.line_control
-                },
-                radius::MD,
-            )
-            .text_size(px(text_sz))
-            .child_if(ring, || crate::app::focus_ring(t, radius::MD))
-            .child(input)
+        crate::screens::kit::input_box(t, self, input, h, pad_x, text_sz, false, bad, window, cx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn dialog_enter_box(
+        &self,
+        t: &Theme,
+        input: Entity<TextInput>,
+        h: f32,
+        bad: bool,
+        window: &Window,
+        cx: &Context<Self>,
+        on_enter: impl crate::screens::kit::AppFn,
+    ) -> Div {
+        if window.accessibility_requested() {
+            input.read(cx).label_for_render(self.dialog_field(&input));
+        }
+        self.enter_input_box(t, input, h, ty::BASE.size, bad, window, cx, on_enter)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -445,11 +418,7 @@ impl FoloApp {
                                         .min_h_0()
                                         .overflow_y_scroll()
                                         .track_scroll(&self.dialog_scroll)
-                                        .on_scroll_wheel(cx.listener(|this, _, window, cx| {
-                                            if window.default_prevented() && this.close_menus() {
-                                                cx.notify();
-                                            }
-                                        }))
+                                        .on_scroll_wheel(Self::on_scroll_close_menus(cx))
                                         .child(div().pt(px(pad_y)).child(body)),
                                 )
                                 .children(self.scroll_chrome(
@@ -494,7 +463,7 @@ impl FoloApp {
                     .cursor_pointer()
                     .hover(|s| s.bg(t.bg_hover))
                     .active(|s| s.bg(t.bg_active))
-                    .child(text(ty::SM, t.text_secondary).child(label));
+                    .child(sm(t.text_secondary, label));
                 this.bind(el, key, radius::SM, window, cx, a).into_any_element()
             };
         let mut stack_ctrls = (older > 0).then(|| {
@@ -601,7 +570,7 @@ impl FoloApp {
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .child(title),
                                         )
-                                        .child_some(body, |b| text(ty::SM, t.text_secondary).child(b)),
+                                        .child_some(body, |b| sm(t.text_secondary, b)),
                                 )
                                 .child(
                                     self.kit(window, cx)

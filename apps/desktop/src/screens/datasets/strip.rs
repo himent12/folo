@@ -1,14 +1,10 @@
 //! A dataset's stat strip (the Statistics tab's KPI strip): counts, splits and label health. Its
 //! Empty images tile shows them in the grid and its Broken labels tile copies the check command.
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{
-    AnyElement, Context, Div, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement,
-    Styled, Window, div, px,
-};
+use crate::screens::kit::prelude::*;
 
 use super::list::names_summary;
-use super::{ClickBgExt, hstack, row, sm, sm_tnum, tip0, vstack};
+use super::{ClickBgExt, row};
 use crate::api::{Dataset, SplitsExt};
 use crate::app::FoloApp;
 use crate::theme::{Theme, theme, ty};
@@ -140,8 +136,13 @@ impl FoloApp {
         let broken_tile = if broken > 0 {
             let (cmd, how) = check_command(&ds.path);
             self.kit(window, cx).bind_any(broken_el, "ds-broken-tile", 0., move |this, _, cx| {
-                cx.write_to_clipboard(folo_ui::ClipboardItem::new_string(cmd.clone()));
-                this.toast(Tone::Neutral, "Copied the check command", Some(how.clone().into()), cx);
+                this.copy_toast(
+                    cmd.clone(),
+                    Tone::Neutral,
+                    "Copied the check command",
+                    Some(how.clone().into()),
+                    cx,
+                );
             })
         } else {
             broken_el.into_any_element()

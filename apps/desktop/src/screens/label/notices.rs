@@ -1,10 +1,9 @@
 //! Inline error, remote-edit conflict, and unsaved-switch banners inside the Agent Labeling review
 //! workspace.
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{AnyElement, Context, Hsla, IntoElement, ParentElement, Styled, Window, px};
+use crate::screens::kit::prelude::*;
 
-use super::{Str, hstack, hwrap, sm};
+use super::Str;
 use crate::api::LabelImage;
 use crate::app::FoloApp;
 use crate::controls::Btn;
@@ -95,24 +94,18 @@ impl FoloApp {
             let (j_ov, i_ov) = (jid.to_string(), active.id.clone());
             let (j_ld, i_ld) = (jid.to_string(), active.id.clone());
             let overwrite_btn = ui
-                .opt(
+                .opt_pri(
                     "label-overwrite-edits",
                     "Overwrite server boxes",
-                    Btn::Primary,
                     if locked_or_busy.is_some() { None } else { Some("icons/check.svg") },
                     locked_or_busy,
                     move |this, _, cx| this.save_label_edits_overwrite(&j_ov, &i_ov, cx),
                 )
                 .into_any_element();
             let load_btn = ui
-                .opt(
-                    "label-load-server",
-                    "Load server boxes",
-                    Btn::Secondary,
-                    None,
-                    busy_off,
-                    move |this, _, cx| this.discard_label_edits(&j_ld, &i_ld, cx),
-                )
+                .opt_sec("label-load-server", "Load server boxes", None, busy_off, move |this, _, cx| {
+                    this.discard_label_edits(&j_ld, &i_ld, cx)
+                })
                 .into_any_element();
             notices.push(action_notice(
                 t,
@@ -133,10 +126,9 @@ impl FoloApp {
         if has_pending_switch {
             let (j_save, j_disc) = (jid.to_string(), jid.to_string());
             let save_cont = ui
-                .opt(
+                .opt_pri(
                     "label-sw-save",
                     "Save & continue",
-                    Btn::Primary,
                     if locked_or_busy.is_some() { None } else { Some("icons/check.svg") },
                     locked_or_busy,
                     move |this, _, cx| this.resolve_pending_label_switch(&j_save, true, cx),

@@ -1,11 +1,7 @@
 //! The New run dialog's Compute rows (cloud connections, GPU offers, Stop after), time/memory
 //! estimation, cost summary, Cancel/Start footer, and outer frame.
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{
-    AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
-};
+use crate::screens::kit::prelude::*;
 
 use crate::api::RunStatus;
 use crate::app::{FoloApp, Route, act};
@@ -14,7 +10,7 @@ use crate::store::Load;
 use crate::theme::{Theme, radius, theme, ty};
 use crate::ui::*;
 
-use super::{danger_wrap, field_label, help_wrap, hstack, muted_box, two_col, vstack};
+use super::{danger_wrap, field_label, help_wrap, muted_box, two_col};
 
 fn rough_duration(secs: f64) -> String {
     if secs.round() < 60. {
@@ -100,45 +96,15 @@ impl FoloApp {
         let error_on =
             |c: ComputeField| compute_error.as_ref().filter(|(k, _)| *k == c).map(|(_, m)| m.clone());
         let connections = self.cloud.connections.ready().cloned().unwrap_or_default();
-        let here = self
-            .store
-            .system
-            .ready()
-            .and_then(|s| s.gpus.first())
-            .map_or_else(|| "this PC".to_string(), |g| crate::ui::short_gpu(&g.name));
-        let (mut options, mut disabled) =
-            (vec![(SharedString::from("This machine"), Some(SharedString::from(here)))], vec![None]);
-        for c in &connections {
-            let failed = c.status == crate::api::CloudConnectionStatus::Error;
-            options.push((
-                c.name.clone().into(),
-                Some(if failed {
-                    "check failed".into()
-                } else {
-                    c.account.clone().unwrap_or_default().into()
-                }),
-            ));
-            disabled.push(
-                failed.then(|| c.error.clone().unwrap_or_else(|| "Its last check failed".into()).into()),
-            );
-        }
-        let selected = cloud.and_then(|c| connections.iter().position(|x| x.id == c.id)).map_or(0, |i| i + 1);
-        let ids: Vec<String> = connections.iter().map(|c| c.id.clone()).collect();
-        let run_on = self.kit(window, cx).sel_with(
-            "nr-run-on",
-            cloud.map_or("This machine".into(), |c| c.name.clone().into()),
-            options,
-            selected,
-            &disabled,
-            move |this, i, cx| {
+        let run_on =
+            self.kit(window, cx).cloud_run_on_select("nr-run-on", &connections, cloud, |this, id, cx| {
                 if let Some(f) = this.new_run.as_mut() {
-                    f.run_on = i.checked_sub(1).and_then(|i| ids.get(i).cloned());
+                    f.run_on = id;
                     f.swarm_size = 1;
                     (f.offer, f.want_offer, f.compute_error) = (None, None, None);
                 }
                 this.sync_compute(cx);
-            },
-        );
+            });
         let provisions = cloud.is_some_and(|c| self.cloud_provisions(c));
         let run_on_help: SharedString = match cloud {
             None => "Trains here on the device selected below".into(),
@@ -165,14 +131,10 @@ impl FoloApp {
                     .rounded(px(radius::SM))
                     .cursor_pointer()
                     .hover(|s| s.bg(t.bg_hover))
-                    .child(
-                        hstack(4.).pair(
-                            text(ty::SM, t.text_secondary)
-                                .whitespace_normal()
-                                .child("Connect a cloud in Settings to train on a rented GPU."),
-                            icon("icons/chevron-right.svg", 12., t.text_secondary),
-                        ),
-                    );
+                    .child(hstack(4.).pair(
+                        sm_wrap(t.text_secondary, "Connect a cloud in Settings to train on a rented GPU."),
+                        icon("icons/chevron-right.svg", 12., t.text_secondary),
+                    ));
                 self.kit(window, cx).bind_sm(link, "nr-cloud-settings", |this, w, cx| {
                     this.close_new_run(w, cx);
                     this.navigate(Route::Settings, w, cx);
@@ -184,57 +146,25 @@ impl FoloApp {
         let offer =
             offers.ready().and_then(|l| l.offers.iter().find(|o| Some(&o.id) == offer_id.as_ref()).cloned());
         let gpu: AnyElement = match &offers {
-            Load::Ready(list) => {
-                let shown = crate::cloud::menu_order(&list.offers);
-                let opts = shown
-                    .iter()
-                    .map(|o| {
-                        let price = if conn.provider == "colab" {
-                            "Colab compute units".into()
-                        } else {
-                            fmt_price(o.price_per_hour)
-                        };
-                        let detail = match o.availability {
-                            crate::api::CloudAvailability::None => format!("none available now · {price}"),
-                            crate::api::CloudAvailability::Low => format!("low stock · {price}"),
-                            _ => price,
-                        };
-                        (SharedString::from(offer_line(o)), Some(SharedString::from(detail)))
-                    })
-                    .collect();
-                let off: Vec<Option<SharedString>> = shown
-                    .iter()
-                    .map(|o| {
-                        (o.availability == crate::api::CloudAvailability::None)
-                            .then(|| "None available now: launching would be refused".into())
-                    })
-                    .collect();
-                let picked = offer
-                    .as_ref()
-                    .and_then(|o| shown.iter().position(|x| x.id == o.id))
-                    .unwrap_or(shown.len());
-                let ids: Vec<String> = shown.iter().map(|o| o.id.clone()).collect();
-                self.kit(window, cx).sel_with(
-                    "nr-gpu",
-                    offer.as_ref().map_or("Choose a GPU".into(), |o| crate::ui::offer_summary(o).into()),
-                    opts,
-                    picked,
-                    &off,
-                    move |this, i, _| {
-                        if let Some(f) = this.new_run.as_mut() {
-                            f.offer = ids.get(i).cloned();
-                            f.compute_error.take_if(|(c, _)| *c == ComputeField::Gpu);
-                        }
-                    },
-                )
-            }
+            Load::Ready(list) => self.kit(window, cx).cloud_gpu_offer_select(
+                "nr-gpu",
+                &conn.provider,
+                &list.offers,
+                offer.as_ref(),
+                |this, id, _| {
+                    if let Some(f) = this.new_run.as_mut() {
+                        f.offer = id;
+                        f.compute_error.take_if(|(c, _)| *c == ComputeField::Gpu);
+                    }
+                },
+            ),
             Load::Failed(e) => {
                 let id = conn.id.clone();
                 hstack(8.)
                     .h(px(crate::theme::size::CONTROL_LG))
                     .justify_between()
                     .pair(
-                        text(ty::SM, t.danger_text).grow().ellipsis().child(e.message.clone()),
+                        sm(t.danger_text, e.message.clone()).grow().ellipsis(),
                         self.kit(window, cx)
                             .retry("nr-offers-retry", move |this, _, cx| this.ensure_offers(&id, true, cx)),
                     )
@@ -287,7 +217,7 @@ impl FoloApp {
         };
         let stop_after = hstack(12.)
             .child(field_label(&t, "Stop after").flex_none())
-            .child(hstack(6.).flex_none().pair(hours_box, text(ty::SM, t.text_secondary).child("hours")))
+            .child(hstack(6.).flex_none().pair(hours_box, sm(t.text_secondary, "hours")))
             .child(match error_on(ComputeField::StopAfter) {
                 Some(e) => danger_wrap(&t, e).grow(),
                 None if hours_bad => danger_wrap(&t, "Enter hours from 0.25 to 720").grow(),
@@ -578,15 +508,8 @@ impl FoloApp {
                 div()
                     .col()
                     .min_w_0()
-                    .child(
-                        text(ty::SM, if fits { t.text_secondary } else { t.warning_text })
-                            .tnum()
-                            .whitespace_nowrap()
-                            .child(headline),
-                    )
-                    .child_if(!basis.is_empty(), || {
-                        text(ty::SM, t.text_tertiary).whitespace_nowrap().child(basis)
-                    }),
+                    .child(sm_tnum(if fits { t.text_secondary } else { t.warning_text }, headline).nw())
+                    .child_if(!basis.is_empty(), || sm(t.text_tertiary, basis).nw()),
             );
         let close = act(|this, w, cx| this.close_new_run(w, cx));
         let cancel = self.button("nr-cancel", "Cancel", Btn::Secondary, None, window, cx, close.clone());
@@ -616,7 +539,7 @@ impl FoloApp {
         .find_map(|(cond, msg)| cond.then_some(msg))
         .or(folo2_blocked)
         .or(compute_blocked);
-        let start = self.kit(window, cx).opt(
+        let start = self.kit(window, cx).opt_pri(
             "nr-start",
             if submitting {
                 going.to_owned()
@@ -625,7 +548,6 @@ impl FoloApp {
             } else {
                 go.to_owned()
             },
-            Btn::Primary,
             go_icon,
             start_blocked,
             FoloApp::submit_new_run,
@@ -648,8 +570,8 @@ impl FoloApp {
             let fact = |name: &'static str, value: SharedString| {
                 hstack(6.)
                     .flex_none()
-                    .child(text(ty::SM, t.text_tertiary).whitespace_nowrap().child(name))
-                    .child(text(ty::SM, t.text_primary).font_weight(FontWeight::MEDIUM).tnum().whitespace_nowrap().child(value))
+                    .child(sm(t.text_tertiary, name).nw())
+                    .child(sm_tnum(t.text_primary, value).med().nw())
             };
             hstack(24.)
                 .pb(px(10.))

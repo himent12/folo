@@ -4,22 +4,15 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{
-    AnyElement, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
-    ParentElement, RenderImage, ScrollWheelEvent, SharedString, StatefulInteractiveElement, Styled, Window,
-    canvas, div, px,
-};
+use crate::screens::kit::prelude::*;
+use folo_ui::{MouseButton, MouseDownEvent, MouseMoveEvent, RenderImage, ScrollWheelEvent, canvas};
 
 use crate::api::{ImageInfo, Label, ScoredBox};
 use crate::app::{FoloApp, Route, SampleView, act};
-use crate::controls::Btn;
 use crate::store::ImgKind;
 use crate::theme::{Theme, radius, ty};
 use crate::ui::*;
 use crate::viz::{DrawBox, Fit, hit_box, paint_image_with_boxes, to_image, zoom_about};
-
-use super::{hstack, vstack};
 
 thread_local! {
     /// Latched once an active left-button press engages drag-panning past the click deadzone.
@@ -85,10 +78,9 @@ impl FoloApp {
         let pg_blocked = self.open_image_blocked();
         let (pg_ds, pg_img) = (ds_id.to_string(), img_id.to_string());
         let sample_model = sample_run.and_then(|run| self.store.run(run)).and_then(|r| r.model_id.clone());
-        let mut playground_btn = self.kit(window, cx).opt(
+        let mut playground_btn = self.kit(window, cx).opt_sec(
             "insp-playground",
             pg_label,
-            Btn::Secondary,
             "icons/scan-eye.svg",
             pg_blocked,
             move |this, w, cx| {
@@ -132,7 +124,7 @@ impl FoloApp {
                 "Zoom in",
                 |this, _, cx| this.zoom_by(1.4, cx),
             ));
-        let sep = || div().w(px(1.)).h(px(16.)).bg(t.line_subtle);
+        let sep = || crate::screens::kit::sep_v(t, 16.);
         hstack(8.)
             .h(px(48.))
             .flex_none()
@@ -141,7 +133,7 @@ impl FoloApp {
             .rule_b(t)
             .child(prev)
             .child(next)
-            .child(text(ty::SM, t.text_secondary).tnum().whitespace_nowrap().child(counter))
+            .child(sm_tnum(t.text_secondary, counter).nw())
             .child(div().flex_1())
             .child(boxes_toggle)
             .child(labels_toggle)
@@ -207,20 +199,21 @@ impl FoloApp {
                 }
             }))
             .child(crate::ui::class_swatch(t, class, 8.))
-            .child(text(ty::SM, t.text_primary).w(px(70.)).ellipsis().child(full_name))
-            .child_some(score, |s| text(ty::SM, t.text_primary).tnum().w(px(32.)).child(format!("{s:.2}")))
+            .child(sm(t.text_primary, full_name).w(px(70.)).ellipsis())
+            .child_some(score, |s| sm_tnum(t.text_primary, format!("{s:.2}")).w(px(32.)))
             .child(
-                text(ty::SM, if hot { t.text_secondary } else { t.text_tertiary })
-                    .tnum()
-                    .flex_1()
-                    .text_right()
-                    .child(format!(
+                sm_tnum(
+                    if hot { t.text_secondary } else { t.text_tertiary },
+                    format!(
                         "{:.0}, {:.0} · {:.0}×{:.0}",
                         coords.0,
                         coords.1,
                         coords.2 - coords.0,
                         coords.3 - coords.1
-                    )),
+                    ),
+                )
+                .flex_1()
+                .text_right(),
             );
         self.kit(window, cx)
             .bind_sm(row, &key, move |this, _, cx| this.focus_inspector_box(idx, dims, coords, cx))
@@ -258,9 +251,8 @@ impl FoloApp {
             .into_iter()
             .map(|(i, b)| box_row(i, format!("insp-box-{i}"), b.class, (b.x1, b.y1, b.x2, b.y2), None))
             .collect();
-        let empty_note = |msg: SharedString| {
-            div().p(px(8.)).child(text(ty::SM, t.text_tertiary).child(msg)).into_any_element()
-        };
+        let empty_note =
+            |msg: SharedString| div().p(px(8.)).child(sm(t.text_tertiary, msg)).into_any_element();
         let section_hdr = |pad_x: f32, title: &'static str, meta: &'static str| {
             div()
                 .px(px(pad_x))
@@ -268,7 +260,7 @@ impl FoloApp {
                 .pb(px(4.))
                 .flex()
                 .justify_between()
-                .pair(overline(t, title), text(ty::SM, t.text_tertiary).child(meta))
+                .pair(overline(t, title), sm(t.text_tertiary, meta))
         };
         if let Some(ps) = preds {
             if show_truth {
@@ -358,9 +350,9 @@ impl FoloApp {
                     )
                     .child_some(sample_line, |(run, how)| {
                         vstack(6.)
-                            .child(text(ty::SM, t.text_secondary).ellipsis().child(run))
+                            .child(sm(t.text_secondary, run).ellipsis())
                             .children(sample_view_seg)
-                            .child(text(ty::SM, t.text_tertiary).whitespace_normal().child(how))
+                            .child(sm_wrap(t.text_tertiary, how))
                     }),
             )
             .child(section_hdr(
@@ -449,7 +441,7 @@ impl FoloApp {
                     .pad_xy(12., 8.)
                     .rounded(px(radius::MD))
                     .bg(t.bg_overlay)
-                    .pair(text(ty::SM, t.text_secondary).child(msg), retry),
+                    .pair(sm(t.text_secondary, msg), retry),
             )
         });
         let bounds_cell = self.insp_view.clone();
@@ -651,7 +643,7 @@ fn inspector_key_hints(t: &Theme) -> AnyElement {
             div()
                 .row()
                 .child(div().w_fix(96.).row().flex_wrap().gap(px(4.)).child(keys))
-                .child(text(ty::SM, t.text_tertiary).grow().whitespace_normal().child(what))
+                .child(sm_wrap(t.text_tertiary, what).grow())
         }))
         .into_any_element()
 }

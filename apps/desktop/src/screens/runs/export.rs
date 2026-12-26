@@ -1,16 +1,15 @@
 //! Run Detail metrics export (per-epoch CSV, per-class AP CSV, full JSON) and shell-safe
 //! checkpoint CLI quick-copy (`folo val` / `folo predict`, matching `docs/CLI.md`).
 
-use folo_ui::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, div};
+use crate::screens::kit::prelude::*;
 
-use super::{hwrap, mono_sm, vstack};
 use crate::api::{
     BestEpoch, ClassMetrics, Dataset, Epoch, Loss, Model, ModelSource, ResolvedTrain, Run, RunStatus,
     TrainConfig,
 };
-use crate::app::{FoloApp, act, export_default_dir, picked_save};
-use crate::screens::playground::write_export_bytes;
-use crate::theme::{radius, theme, ty};
+use crate::app::FoloApp;
+use crate::screens::kit::{class_name as kit_class_name, cli_code_box, slugify};
+use crate::theme::theme;
 use crate::ui::*;
 
 /// Active tab of the Run Detail Checkpoint CLI quick-copy block.
@@ -59,7 +58,7 @@ pub struct RunPerClassExportRow {
 }
 
 fn class_name(classes: &[String], id: u32) -> String {
-    classes.get(id as usize).cloned().unwrap_or_else(|| format!("class {id}"))
+    kit_class_name(classes, id as usize)
 }
 
 /// Maps and ranks the latest epoch's per-class metrics by AP50-95 descending (ties by class id),
@@ -264,26 +263,7 @@ pub fn build_run_metrics_json(
 /// Suggested filename for a run export (`<slug>-metrics.csv`, `<slug>-per-class.csv`, `<slug>-metrics.json`).
 pub fn run_export_filename(r: &Run, suffix: &str, ext: &str) -> String {
     let raw = if r.name.trim().is_empty() { r.id.as_str() } else { r.name.as_str() };
-    let (mut slug, mut prev_dash) = (String::with_capacity(raw.len()), false);
-    for ch in raw.chars().map(|c| c.to_ascii_lowercase()) {
-        if ch.is_ascii_alphanumeric() {
-            slug.push(ch);
-            prev_dash = false;
-        } else if !prev_dash && !slug.is_empty() {
-            slug.push('-');
-            prev_dash = true;
-        }
-    }
-    let trimmed: String = slug.chars().take(64).collect();
-    let slug = trimmed.trim_end_matches('-');
-    format!("{}-{suffix}.{ext}", if slug.is_empty() { "run" } else { slug })
-}
-
-fn quote_or_note(path: &str, tag: &str) -> (String, Option<String>) {
-    match folo_api::json::quote_path(path) {
-        Some(q) => (q, None),
-        None => (tag.into(), Some(format!("Replace {tag} with this path, quoted for your shell: {path}"))),
-    }
+    format!("{}-{suffix}.{ext}", slugify(raw, 64, "run"))
 }
 
 fn resolve_cli_path(
@@ -292,7 +272,7 @@ fn resolve_cli_path(
     fallback: impl FnOnce() -> (String, Option<String>),
 ) -> (String, Option<String>, Option<String>) {
     if let Some(p) = path.filter(|p| !p.trim().is_empty()) {
-        let (arg, note) = quote_or_note(p, tag);
+        let (arg, note) = crate::screens::kit::quote_or_note(p, tag);
         return (arg, None, note);
     }
     let (arg, placeholder) = fallback();
@@ -431,30 +411,7 @@ impl FoloApp {
         summary: String,
         cx: &mut Context<Self>,
     ) {
-        let rx = cx.prompt_for_new_path(&export_default_dir(), Some(&suggested));
-        cx.spawn(async move |this, cx| {
-            let Some(path) = picked_save(&this, rx.await, cx) else { return };
-            let wp = path.clone();
-            let res = cx
-                .background_executor()
-                .spawn(async move { write_export_bytes(&wp, content.as_bytes()) })
-                .await;
-            this.update(cx, |this, cx| match res {
-                Ok(()) => {
-                    let reveal = path.clone();
-                    this.toast_with(
-                        Tone::Success,
-                        ok_title,
-                        Some(format!("{} · {summary}", display_path(&path.to_string_lossy())).into()),
-                        Some(("Show in folder".into(), act(move |_, _, cx| cx.reveal_path(&reveal)))),
-                        cx,
-                    );
-                }
-                Err(e) => this.toast(Tone::Danger, "Export failed", Some(e.to_string().into()), cx),
-            })
-            .ok();
-        })
-        .detach();
+        self.save_text_export(Ok((content, suggested, summary)), ok_title, "Export failed", cx);
     }
 
     pub fn copy_run_checkpoint_cli(&mut self, run_id: &str, mode: CheckpointCliMode, cx: &mut Context<Self>) {
@@ -479,8 +436,7 @@ impl FoloApp {
                 "Replace <images> with an image file or folder path.",
             ),
         };
-        cx.write_to_clipboard(folo_ui::ClipboardItem::new_string(cmd));
-        self.toast(Tone::Success, title, Some(note.unwrap_or_else(|| fallback.into()).into()), cx);
+        self.copy_toast(cmd, Tone::Success, title, Some(note.unwrap_or_else(|| fallback.into()).into()), cx);
     }
 
     pub(super) fn run_metrics_export_footer(
@@ -587,16 +543,9 @@ impl FoloApp {
                 .child(
                     vstack(8.)
                         .pad(12.)
-                        .child(
-                            div()
-                                .pad_xy(10., 8.)
-                                .surface_box(t.bg_inset, t.line_subtle, radius::MD)
-                                .child(mono_sm(t.text_primary, cmd).whitespace_normal()),
-                        )
-                        .child_some(hint, |h| text(ty::XS, t.text_tertiary).whitespace_normal().child(h))
-                        .child_some(bundle.quote_note(mode), |n| {
-                            text(ty::XS, t.warning_text).whitespace_normal().child(n)
-                        })
+                        .child(cli_code_box(&t, cmd, 10., 8.))
+                        .child_some(hint, |h| xs_wrap(t.text_tertiary, h))
+                        .child_some(bundle.quote_note(mode), |n| xs_wrap(t.warning_text, n))
                         .child(div().flex().justify_end().child(copy_btn)),
                 )
                 .into_any_element(),

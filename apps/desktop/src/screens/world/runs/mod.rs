@@ -8,69 +8,35 @@ mod new_run;
 #[cfg(test)]
 pub(crate) use diagnostics::{is_eval_world_epoch, latest_eval_world_epoch, world_acs_eval_points};
 
-use folo_ui::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, px};
+use crate::screens::kit::prelude::*;
 
 use crate::api::Label;
 use crate::app::FoloApp;
-use crate::controls::Btn;
 use crate::screens::overview::kit::*;
-use crate::screens::{loading_rows, th};
+use crate::screens::th;
 use crate::store::Load;
 use crate::theme::{Theme, radius, space, ty};
 use crate::ui::*;
 
 use super::{fmt_world_size, world_arch_meta_badges, world_cloud_badge};
 
-/// Responsive column visibility and widths for the World Training Runs table so every row badge
-/// and action button stays visible and unclipped down to narrow sidebar widths (including 1120px).
 struct WorldRunCols {
     gap: f32,
-    arch: bool,
-    size: bool,
-    dataset: bool,
-    psnr: bool,
-    arch_w: f32,
-    size_w: f32,
-    dataset_w: f32,
+    show: [bool; 4], // psnr, size, arch, dataset
+    w: [f32; 4],
     status_w: f32,
     epoch_w: f32,
-    psnr_w: f32,
     actions_w: f32,
 }
 
 impl WorldRunCols {
     fn fit(content: f32) -> Self {
         let wide = content >= 980.;
-        let (gap, arch_w, size_w, dataset_w, status_w, epoch_w, psnr_w, actions_w) = if wide {
-            (space::S_3, 96., 80., 96., 96., 64., 64., 172.)
-        } else {
-            (space::S_2, 88., 72., 96., 88., 56., 58., 172.)
-        };
-        // Inner row width: subtract outer mx(4)*2 + px(12)*2 + panel border (2).
-        let inner = (content - 34.).max(0.);
-        let mut used = 168. + status_w + epoch_w + actions_w + gap * 3.;
-        let mut take = |w: f32| {
-            let ok = used + w + gap <= inner;
-            if ok {
-                used += w + gap;
-            }
-            ok
-        };
-        let (psnr, size, arch, dataset) = (take(psnr_w), take(size_w), take(arch_w), take(dataset_w));
-        Self {
-            gap,
-            arch,
-            size,
-            dataset,
-            psnr,
-            arch_w,
-            size_w,
-            dataset_w,
-            status_w,
-            epoch_w,
-            psnr_w,
-            actions_w,
-        }
+        let (gap, status_w, epoch_w, actions_w) =
+            if wide { (space::S_3, 96., 64., 172.) } else { (space::S_2, 88., 56., 172.) };
+        let w = if wide { [64., 80., 96., 96.] } else { [58., 72., 88., 96.] };
+        let show = fit_cols(content, 34., 168. + status_w + epoch_w + actions_w + gap * 3., gap, w);
+        Self { gap, show, w, status_w, epoch_w, actions_w }
     }
 }
 
@@ -87,10 +53,9 @@ impl FoloApp {
             self.world_setup_action(window, cx)
         } else {
             self.kit(window, cx)
-                .opt(
+                .opt_pri(
                     "world-run-new-open",
                     "New World Run",
-                    Btn::Primary,
                     "icons/plus.svg",
                     self.world
                         .new_run_form
@@ -103,16 +68,13 @@ impl FoloApp {
         };
 
         let new_run_form = self.world_new_run_form_panel(t, window, cx);
-
+        let hdr = || panel_header(t, "World Training Runs").child(new_btn);
         let table_panel = match &self.world.runs {
-            Load::Loading | Load::Idle => panel_col(t)
-                .child(panel_header(t, "World Training Runs").child(new_btn))
-                .child(loading_rows(t, "world-runs-load", 3))
-                .into_any_element(),
+            Load::Loading | Load::Idle => titled_loading_panel(t, hdr(), "world-runs-load", 3),
             Load::Failed(e) => self.error_panel(e, "world-runs-retry", window, cx),
             Load::Ready(list) if list.runs.is_empty() => panel_col(t)
                 .pair(
-                    panel_header(t, "World Training Runs").child(new_btn),
+                    hdr(),
                     empty_state(
                         t,
                         "icons/activity.svg",
@@ -130,16 +92,16 @@ impl FoloApp {
                 let runs = list.runs.clone();
                 let selected_id = self.world.selected_run_id.clone();
                 let busy = self.world.busy_runs.clone();
-                let cols = WorldRunCols::fit(self.content_width(window));
-                let head = dense_table_row(t, cols.gap)
+                let c = WorldRunCols::fit(self.content_width(window));
+                let head = dense_table_row(t, c.gap)
                     .child(flex_cell(th(t, "Run")))
-                    .child_if(cols.arch, || fixed_cell(cols.arch_w, th(t, "Arch")))
-                    .child_if(cols.size, || fixed_cell(cols.size_w, th(t, "Size")))
-                    .child_if(cols.dataset, || fixed_cell(cols.dataset_w, th(t, "Dataset")))
-                    .child(fixed_cell(cols.status_w, th(t, "Status")))
-                    .child(right_cell(cols.epoch_w, th(t, "Epoch")))
-                    .child_if(cols.psnr, || right_cell(cols.psnr_w, th(t, "PSNR")))
-                    .child(action_cell(cols.actions_w, th(t, "Actions")));
+                    .child_if(c.show[2], || fixed_cell(c.w[2], th(t, "Arch")))
+                    .child_if(c.show[1], || fixed_cell(c.w[1], th(t, "Size")))
+                    .child_if(c.show[3], || fixed_cell(c.w[3], th(t, "Dataset")))
+                    .child(fixed_cell(c.status_w, th(t, "Status")))
+                    .child(right_cell(c.epoch_w, th(t, "Epoch")))
+                    .child_if(c.show[0], || right_cell(c.w[0], th(t, "PSNR")))
+                    .child(action_cell(c.actions_w, th(t, "Actions")));
 
                 let rows: Vec<AnyElement> = runs
                     .into_iter()
@@ -189,9 +151,8 @@ impl FoloApp {
                                 Self::world_delete_run,
                             )
                         };
-                        let base_row =
-                            selectable_row(t, cols.gap, format!("world-run-row-{}", run.id), is_sel);
-                        let row_el = base_row
+                        let row_key = format!("world-run-row-{}", run.id);
+                        let row_el = selectable_row(t, c.gap, row_key.clone(), is_sel)
                             .child(
                                 hstack(space::S_2)
                                     .grow()
@@ -199,45 +160,31 @@ impl FoloApp {
                                     .children(meta_badges)
                                     .children(cloud_tag),
                             )
-                            .child_if(cols.arch, || {
-                                fixed_cell(
-                                    cols.arch_w,
-                                    sm(t.text_secondary, run.config.arch.as_str()).ellipsis(),
-                                )
+                            .child_if(c.show[2], || {
+                                fixed_cell(c.w[2], sm(t.text_secondary, run.config.arch.as_str()).ellipsis())
                             })
-                            .child_if(cols.size, || {
-                                fixed_cell(cols.size_w, sm_tnum(t.text_secondary, size_str))
+                            .child_if(c.show[1], || fixed_cell(c.w[1], sm_tnum(t.text_secondary, size_str)))
+                            .child_if(c.show[3], || {
+                                fixed_cell(c.w[3], sm(t.text_secondary, ds_name).ellipsis())
                             })
-                            .child_if(cols.dataset, || {
-                                fixed_cell(cols.dataset_w, sm(t.text_secondary, ds_name).ellipsis())
-                            })
-                            .child(fixed_cell(cols.status_w, status))
+                            .child(fixed_cell(c.status_w, status))
                             .child(tnum_cell(
-                                cols.epoch_w,
+                                c.epoch_w,
                                 t.text_secondary,
                                 format!("{} / {}", run.epoch, run.epochs),
                             ))
-                            .child_if(cols.psnr, || tnum_cell(cols.psnr_w, t.text_primary, psnr))
+                            .child_if(c.show[0], || tnum_cell(c.w[0], t.text_primary, psnr))
                             .child(action_cell(
-                                cols.actions_w,
+                                c.actions_w,
                                 hstack(space::S_1_5).children(play_btn).child(action_btn),
                             ));
-                        ui.bind_any(
-                            row_el,
-                            &format!("world-run-row-{}", run.id),
-                            radius::MD,
-                            move |this, _, cx| {
-                                this.world_select_run(sel_id.clone(), cx);
-                            },
-                        )
+                        ui.bind_any(row_el, &row_key, radius::MD, move |this, _, cx| {
+                            this.world_select_run(sel_id.clone(), cx);
+                        })
                     })
                     .collect();
 
-                panel_col(t)
-                    .child(panel_header(t, "World Training Runs").child(new_btn))
-                    .child(head)
-                    .child(vstack(space::S_0_5).py(px(space::S_1)).children(rows))
-                    .into_any_element()
+                dense_table_panel(t, hdr(), head, rows)
             }
         };
 

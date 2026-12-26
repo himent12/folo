@@ -1,11 +1,9 @@
 //! Table cells the benchmark tables share: names with badges, numbers, deltas, and bars.
 
-use folo_ui::{
-    AnyElement, Div, Hsla, IntoElement, ParentElement, StatefulInteractiveElement, Styled, Window, px,
-};
+use crate::screens::kit::prelude::*;
 
 use super::leaderboard::delta_text;
-use super::{Str, grow, hstack, id_div, sm, sm_tnum, tip0};
+use super::{Str, grow, id_div};
 use crate::theme::Theme;
 use crate::ui::*;
 

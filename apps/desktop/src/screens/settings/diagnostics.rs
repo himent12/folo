@@ -1,11 +1,9 @@
 //! A shareable snapshot of the active connection. Like Studio, use the system
 //! request for latency. Never forward arbitrary server strings to the clipboard.
-use folo_ui::{
-    AccessibleRole, AnyElement, ClipboardItem, Context, InteractiveElement, IntoElement, ParentElement,
-    Window,
-};
+use crate::screens::kit::prelude::*;
+use folo_ui::{AccessibleRole, ClipboardItem};
 
-use super::{help_rich, hstack, panel_col, settings_row, sm_tnum};
+use super::{help_rich, panel_col, settings_row};
 use crate::app::{FoloApp, ServerMode};
 use crate::theme::{Mode, theme};
 use crate::ui::{Tone, panel_header};

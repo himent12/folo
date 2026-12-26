@@ -1,24 +1,17 @@
 //! A benchmark's Leaderboard tab: who can run, sortable ranked entries, baseline pinning with
 //! `+/-` deltas, expandable error panels, and progress tooltips.
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{
-    AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
-};
+use crate::screens::kit::prelude::*;
 
 use super::cells::{delta_el, name_with_badges};
 use super::format::{
     agent_name, axis_compact, axis_short, axis_text, contestant_line, entry_frac, partial_why, pct, ranks,
     score_text,
 };
-use super::{
-    axis_val, cmp_opt_f32, col, hstack, hwrap, id_div, sm, sm_tnum, table_head, tip0, vstack, w_fix,
-};
+use super::{axis_val, cmp_opt_f32, col, id_div, table_head};
 use crate::api::{Bench, BenchAxis, BenchEntry, BenchEntryStatus, Label};
 use crate::app::{FoloApp, Route};
 use crate::bench::{BenchForm, Contender, model_fits};
-use crate::controls::Btn;
 use crate::screens::kit::tnum_cell;
 use crate::screens::{loading_rows, th};
 use crate::store::Load;
@@ -224,10 +217,9 @@ impl FoloApp {
         let (head_row, head) = {
             let mut u = self.kit(w, cx);
             let (bid_cmp, bid_ext) = (b.id.clone(), b.id.clone());
-            let cmp_btn = u.opt(
+            let cmp_btn = u.opt_sec(
                 "bench-compare-open",
                 "Compare",
-                Btn::Secondary,
                 "icons/git-compare-arrows.svg",
                 (finished_count < 2).then_some("Need at least two finished entries to compare"),
                 move |this, w, cx| this.open_bench_compare(&bid_cmp, None, w, cx),
@@ -260,10 +252,9 @@ impl FoloApp {
                         cx.notify();
                     });
                 let bid = b.id.clone();
-                let run = u.opt(
+                let run = u.opt_pri(
                     "bench-run",
                     if u.app.bench.starting { "Starting…" } else { "Run" },
-                    Btn::Primary,
                     "icons/play.svg",
                     u.app.bench.starting.then_some("Starting the entry"),
                     move |this, _, cx| this.run_bench_model(&bid, cx),

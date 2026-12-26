@@ -4,15 +4,11 @@ pub(crate) mod command;
 #[cfg(test)]
 mod tests;
 
-use folo_ui::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
-};
+use crate::screens::kit::prelude::*;
 
-use super::{ScreenUi, SelOpts, hstack, hwrap, sm, sync_disabled_focus, tip0, vstack};
+use super::{ScreenUi, SelOpts, cli_code_box, sync_disabled_focus};
 use crate::api::{Dataset, Split};
 use crate::app::FoloApp;
-use crate::controls::Btn;
 use crate::theme::{radius, theme};
 use crate::ui::*;
 
@@ -269,15 +265,13 @@ impl FoloApp {
         };
 
         let copy_cmd = built.command.clone();
-        let copy_btn = ui.opt(
+        let copy_btn = ui.opt_sec(
             "ds-cli-copy",
             "Copy command",
-            Btn::Secondary,
             "icons/copy.svg",
             built.copy_blocked,
             move |this, _, cx| {
-                cx.write_to_clipboard(folo_ui::ClipboardItem::new_string(copy_cmd.clone()));
-                this.toast(Tone::Success, "Copied dataset CLI command", None, cx);
+                this.copy_toast(copy_cmd.clone(), Tone::Success, "Copied dataset CLI command", None, cx);
             },
         );
         panel(&t)
@@ -287,12 +281,7 @@ impl FoloApp {
                 vstack(10.)
                     .p(px(16.))
                     .child(controls)
-                    .child(
-                        div()
-                            .pad_xy(12., 10.)
-                            .surface_box(t.bg_inset, t.line_subtle, radius::MD)
-                            .child(sm(t.text_primary, built.command).mono().wrap()),
-                    )
+                    .child(cli_code_box(&t, built.command, 12., 10.))
                     .child(
                         hwrap(10.).justify_between().pair(
                             vstack(2.)

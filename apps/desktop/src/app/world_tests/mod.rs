@@ -10,45 +10,15 @@ mod runs;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering},
-    mpsc,
 };
 
 use crate::api::mock::MockBackend;
 use crate::api::*;
+pub(super) use crate::app::test_helpers::CallGate;
 use crate::app::test_helpers::{AppHarness, delegate_backend_core};
 use crate::app::{FoloApp, Route};
 use crate::theme::Mode;
 use crate::world::WorldTab;
-
-/// Deterministic test gate: blocks one backend call until `release` is triggered.
-pub(super) struct CallGate {
-    entered: Mutex<Option<mpsc::Sender<()>>>,
-    wait: Mutex<mpsc::Receiver<()>>,
-}
-
-impl CallGate {
-    /// Start exactly one blocked request. Let the test decide when and how to release it.
-    pub(super) fn hold(
-        slot: &Mutex<Option<Arc<Self>>>,
-        h: &mut AppHarness,
-        request: impl FnOnce(&mut FoloApp, &mut folo_ui::Context<FoloApp>),
-    ) -> mpsc::Sender<()> {
-        let (enter_tx, entered) = mpsc::channel();
-        let (release, wait) = mpsc::channel();
-        *slot.lock().unwrap() =
-            Some(Arc::new(Self { entered: Mutex::new(Some(enter_tx)), wait: Mutex::new(wait) }));
-        h.step_cx(1, request);
-        entered.recv().expect("world request reached its gate");
-        release
-    }
-
-    fn pause(&self) {
-        if let Some(tx) = self.entered.lock().unwrap().take() {
-            let _ = tx.send(());
-        }
-        let _ = self.wait.lock().unwrap().recv();
-    }
-}
 
 /// Configurable `Backend` wrapper over `MockBackend` for deterministic world tests.
 pub(super) struct WorldSpyBackend {
@@ -160,33 +130,11 @@ pub(super) fn step_req(
 }
 
 impl Backend for WorldSpyBackend {
-    delegate_backend_core! {
-        fn health(&self) -> ApiResult<Health>;
-        fn export_model(&self, id: &str, format: &str) -> ApiResult<ExportResult>;
-        fn cloud_providers(&self) -> ApiResult<Vec<CloudProvider>>;
-        fn cloud_connections(&self) -> ApiResult<Vec<CloudConnection>>;
-        fn cloud_offers(&self, connection: &str, refresh: bool) -> ApiResult<CloudOfferList>;
-        fn cloud_instances(&self) -> ApiResult<Vec<CloudInstance>>;
-        fn world_envs(&self) -> ApiResult<WorldEnvList>;
-        fn world_datasets(&self) -> ApiResult<WorldDatasetList>;
-        fn world_create_synthetic_dataset(&self, req: &SyntheticWorldDataset) -> ApiResult<WorldDataset>;
-        fn world_delete_dataset(&self, id: &str) -> ApiResult<()>;
-        fn world_episodes(&self, id: &str, split: Option<Split>, offset: u64, limit: u64) -> ApiResult<WorldEpisodePage>;
-        fn world_episode(&self, id: &str, episode_id: &str) -> ApiResult<WorldEpisodeDetail>;
-        fn world_stop_run(&self, id: &str) -> ApiResult<WorldRun>;
-        fn world_delete_run(&self, id: &str) -> ApiResult<()>;
-        fn world_eval_model(&self, id: &str, req: &WorldEvalRequest) -> ApiResult<WorldEvalReport>;
-        fn world_export_model(&self, id: &str, req: &WorldExportSpec) -> ApiResult<WorldExportResult>;
-        fn world_step_session(&self, id: &str, req: &WorldStepRequest) -> ApiResult<WorldStepResponse>;
-        fn world_reset_session(&self, id: &str, req: &WorldResetRequest) -> ApiResult<WorldSession>;
-    }
+    delegate_backend_core!(@health @export @cloud @world);
 
     fn world_episode_frame(&self, id: &str, episode_id: &str, frame: u32) -> ApiResult<ImageData> {
         self.frame_requests.lock().unwrap().push((id.into(), frame));
-        let gate = self.episode_gate.lock().unwrap().take();
-        if let Some(gate) = gate {
-            gate.pause();
-        }
+        CallGate::pause_slot(&self.episode_gate);
         if self.fail_next_episode_frame.swap(false, Ordering::SeqCst) {
             return Err(ApiError::new("image_not_found", "Frame unavailable"));
         }
@@ -227,10 +175,7 @@ impl Backend for WorldSpyBackend {
     }
     fn world_create_session(&self, req: &CreateWorldSession) -> ApiResult<WorldSession> {
         self.created_session_reqs.lock().unwrap().push(req.clone());
-        let gate = self.create_gate.lock().unwrap().take();
-        if let Some(gate) = gate {
-            gate.pause();
-        }
+        CallGate::pause_slot(&self.create_gate);
         if self.fail_next_create.swap(false, Ordering::SeqCst) {
             return Err(ApiError::new("session_limit", "Server session pool full"));
         }
@@ -239,10 +184,7 @@ impl Backend for WorldSpyBackend {
         Ok(sess)
     }
     fn world_rollout_session(&self, id: &str, req: &WorldRolloutRequest) -> ApiResult<WorldRolloutResponse> {
-        let gate = self.rollout_gate.lock().unwrap().take();
-        if let Some(gate) = gate {
-            gate.pause();
-        }
+        CallGate::pause_slot(&self.rollout_gate);
         self.inner.world_rollout_session(id, req)
     }
     fn world_session_frame(&self, id: &str, key: &str) -> ApiResult<ImageData> {

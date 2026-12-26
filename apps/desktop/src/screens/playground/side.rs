@@ -1,18 +1,12 @@
 //! Playground side panel: model selector, Run on target, thresholds, validation samples, detections, and latency.
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px, relative,
-};
+use crate::screens::kit::prelude::*;
+use folo_ui::relative;
 
 use super::page::{offered_conf, pick_val_samples, sample_tile_tip};
-use super::{
-    between, col, err_panel, hover_bg, label_med, muted_wrap, rail_width, row, section_bar, surface, wrap_row,
-};
+use super::{between, col, err_panel, hover_bg, label_med, rail_width, row, section_bar, surface, wrap_row};
 use crate::api::{PredictResponse, ScoredBox, SystemInfo};
 use crate::app::FoloApp;
-use crate::controls::Btn;
 use crate::screens::{image_canvas, loading_rows};
 use crate::store::{ImgKind, Load};
 use crate::theme::{Theme, radius, theme, ty};
@@ -102,8 +96,8 @@ fn play_timing_panel(
                         .child(
                             swatch(c, 8.).when(n == "Post", |d| d.border_1().border_color(t.text_tertiary)),
                         )
-                        .child(text(ty::SM, t.text_tertiary).child(n))
-                        .child(text(ty::SM, t.text_secondary).tnum().child(format!("{v:.1} ms")))
+                        .child(sm(t.text_tertiary, n))
+                        .child(sm_tnum(t.text_secondary, format!("{v:.1} ms")))
                 }),
             ),
         )
@@ -190,7 +184,7 @@ impl FoloApp {
                     let disabled = (to_bottom && pin_single && self.play_pred.ready().is_none())
                         .then_some("Results appear after the prediction finishes.");
                     self.kit(window, cx)
-                        .opt(k, lbl, Btn::Secondary, None, disabled, move |a, w, cx| {
+                        .opt_sec(k, lbl, None, disabled, move |a, w, cx| {
                             if to_bottom {
                                 a.play_side_scroll.scroll_to_bottom();
                             } else {
@@ -243,13 +237,7 @@ impl FoloApp {
             row(10.)
                 .child(row(4.).w_fix(92.).pair(label_med(&t, label.to_string()), help))
                 .child(flex_cell(control))
-                .child(
-                    div()
-                        .w_fix(32.)
-                        .flex()
-                        .justify_end()
-                        .child(text(ty::SM, t.text_primary).tnum().child(value)),
-                )
+                .child(div().w_fix(32.).flex().justify_end().child(sm_tnum(t.text_primary, value)))
         };
         let no_models = models.is_empty() && self.store.models.ready().is_some();
         let compare_on = comparison.is_some();
@@ -273,15 +261,14 @@ impl FoloApp {
                             .h(px(32.))
                             .px(px(10.))
                             .row()
-                            .child(text(ty::SM, t.text_disabled).child("No trained models"))
+                            .child(sm(t.text_disabled, "No trained models"))
                             .into_any_element()
                     } else {
                         select
                     })
                     .child_some(model.as_ref(), |m| self.play_model_meta(&t, m))
                     .child_if(no_models, || {
-                        text(ty::SM, t.text_tertiary)
-                            .child("No models yet. Finished runs add their best weights here.")
+                        sm(t.text_tertiary, "No models yet. Finished runs add their best weights here.")
                     }),
             )
             .children(model_b_block)
@@ -290,9 +277,7 @@ impl FoloApp {
                     // A supplies the suggested operating point for both models.
                     let source = if compare_on { "A’s best F1" } else { "best F1" };
                     if (c - self.play_conf).abs() < 0.0005 {
-                        text(ty::SM, t.text_tertiary)
-                            .child(format!("At {source} ({})", fmt_conf(c)))
-                            .into_any_element()
+                        sm(t.text_tertiary, format!("At {source} ({})", fmt_conf(c))).into_any_element()
                     } else {
                         self.kit(window, cx).link(
                             &t,
@@ -308,10 +293,9 @@ impl FoloApp {
                     }
                 });
                 let nms_row = if e2e_controls {
-                    between(10.).h(px(20.)).pair(
-                        label_med(&t, "NMS"),
-                        text(ty::SM, t.text_tertiary).child("Not used · end-to-end model"),
-                    )
+                    between(10.)
+                        .h(px(20.))
+                        .pair(label_med(&t, "NMS"), sm(t.text_tertiary, "Not used · end-to-end model"))
                 } else {
                     field("NMS IoU", format!("{:.2}", self.play_iou), iou.into_any_element(), iou_help)
                 };
@@ -321,7 +305,7 @@ impl FoloApp {
                             Some(
                                 between(6.)
                                     .h(px(20.))
-                                    .child(text(ty::XS, t.text_tertiary).child("Manual IoU override"))
+                                    .child(xs(t.text_tertiary, "Manual IoU override"))
                                     .child(self.kit(window, cx).link(
                                         &t,
                                         "play-iou-reset",
@@ -335,9 +319,7 @@ impl FoloApp {
                                     .into_any_element(),
                             )
                         } else {
-                            self.play_iou_hint().map(|hint| {
-                                text(ty::XS, t.text_tertiary).tnum().child(hint).into_any_element()
-                            })
+                            self.play_iou_hint().map(|hint| xs_tnum(t.text_tertiary, hint).into_any_element())
                         }
                     })
                     .flatten();
@@ -461,7 +443,7 @@ impl FoloApp {
                         .child(
                             panel_header(&t, "Detections")
                                 .h(px(32.))
-                                .child(text(ty::SM, t.text_tertiary).tnum().child(count_str)),
+                                .child(sm_tnum(t.text_tertiary, count_str)),
                         )
                         .child_if(!pin_single, || self.play_overlay_chips(&t, true, window, cx))
                         .child(self.play_export_bar(&t, window, cx))
@@ -506,9 +488,7 @@ impl FoloApp {
                 Load::Loading => div()
                     .flex_none()
                     .pair(
-                        panel_header(&t, "Detections")
-                            .h(px(32.))
-                            .child(text(ty::SM, t.text_tertiary).child("Detecting…")),
+                        panel_header(&t, "Detections").h(px(32.)).child(sm(t.text_tertiary, "Detecting…")),
                         loading_rows(&t, "det", 4),
                     )
                     .into_any_element(),
@@ -620,11 +600,7 @@ impl FoloApp {
                             .mb(px(1.))
                             .overflow_y_scroll()
                             .track_scroll(&self.play_side_scroll)
-                            .on_scroll_wheel(cx.listener(|this, _, window, cx| {
-                                if window.default_prevented() && this.close_menus() {
-                                    cx.notify();
-                                }
-                            }))
+                            .on_scroll_wheel(Self::on_scroll_close_menus(cx))
                             .child(
                                 div()
                                     .col()

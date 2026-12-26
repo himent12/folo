@@ -12,8 +12,8 @@ use super::{Route, Section, ServerMode};
 use crate::api::http::HttpBackend;
 use crate::api::mock::MockBackend;
 use crate::api::{
-    ApiResult, Backend, ExportResult, GpuInfo, Health, Optimizer, ResolvedOptimizer, Run, RunEvent,
-    RunStatus, StatusEvent, SystemResponse,
+    ApiResult, Backend, ExportResult, GpuInfo, Optimizer, ResolvedOptimizer, Run, RunEvent, RunStatus,
+    StatusEvent,
 };
 use crate::screens::runs::compare_data::{
     CompareMapMetric, CompareXAxis, RUN_COMPARE_MAX, default_compare_runs, hyperparam_rows, same_dataset,
@@ -201,10 +201,7 @@ fn demo_resume_disabled_clone_gpu1_aliases_and_remote_local_export_toasts() {
         url: Option<String>,
     }
     impl Backend for ExportStub {
-        delegate_backend_core! {
-            fn health(&self) -> ApiResult<Health>;
-            fn system(&self) -> ApiResult<SystemResponse>;
-        }
+        delegate_backend_core!(@health @system);
 
         fn export_model(&self, _: &str, _: &str) -> ApiResult<ExportResult> {
             Ok(ExportResult { path: self.path.clone(), bytes: 4096 })

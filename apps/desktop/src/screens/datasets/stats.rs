@@ -3,14 +3,11 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{
-    AnyElement, Context, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
-};
+use crate::screens::kit::prelude::*;
+use folo_ui::KeyDownEvent;
 
 use super::health::{Finding, findings_text, health_line};
-use super::{ClickBgExt, empty_panel, hstack, row, sm, sm_tnum, tip0, vstack};
+use super::{ClickBgExt, row};
 use crate::api::{Dataset, Histogram};
 use crate::app::FoloApp;
 use crate::charts::{HoverFn, histogram};

@@ -2,10 +2,9 @@
 
 use std::sync::LazyLock;
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{AnyElement, Context, FontWeight, IntoElement, ParentElement, Styled, Window, div, px};
+use crate::screens::kit::prelude::*;
 
-use super::{hstack, row, sm, vstack};
+use super::row;
 use crate::api::{BBox, ImageData};
 use crate::app::{FoloApp, Route, ServerMode};
 use crate::screens::image_canvas;
@@ -220,8 +219,7 @@ impl FoloApp {
     ) -> folo_ui::Div {
         let t = theme(cx);
         let copy = self.kit(window, cx).ico(key, "icons/copy.svg", "Copy command", move |this, _, cx| {
-            cx.write_to_clipboard(folo_ui::ClipboardItem::new_string(command.to_string()));
-            this.toast(Tone::Neutral, "Copied", Some(format!("`{command}`").into()), cx);
+            this.copy_toast(command, Tone::Neutral, "Copied", Some(format!("`{command}`").into()), cx);
         });
         hstack(16.).pad_xy(16., 12.).pair(
             hstack(8.)

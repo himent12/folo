@@ -101,7 +101,6 @@ pub use overlay_state::{
     RunFilter, SampleView, ServerMode, SplitCounts, Toast,
 };
 pub use playground::{IMAGE_FORMATS, PLAY_CONF_FLOOR};
-pub(crate) use playground_compare::{export_default_dir, picked_save};
 pub use render::{follow_system_appearance, is_dark};
 
 actions!(

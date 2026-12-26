@@ -1,19 +1,12 @@
 //! The confusion matrix panel: the matrix on one luminance ramp (`confusion_ink`), the share of its
 //! row in each cell (or its count), and beside it the Most confused and Most missed lists.
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
-};
+use crate::screens::kit::prelude::*;
 
 use super::confusion_ink::{
     FLOOR, Kind, RANK_MAX, cell_fill, label_ink, missed_overall, rank_confusions, share_pct,
 };
-use super::{
-    class_name, col, eval_dataset_split, hover_bg, muted, muted_wrap, panel_col, row, run_dataset_split, sm,
-    sm_tnum, sm_wrap,
-};
+use super::{class_name, col, eval_dataset_split, hover_bg, muted, panel_col, row, run_dataset_split};
 use crate::api::{Model, ModelEval};
 use crate::app::FoloApp;
 use crate::controls::tip;

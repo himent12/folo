@@ -2,15 +2,12 @@
 
 use std::rc::Rc;
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{
-    AnyElement, Context, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
-};
+use crate::screens::kit::prelude::*;
+use folo_ui::KeyDownEvent;
 
 use super::{
-    LOSS_EMA, apply_loss_y, chart_card, epoch_tick, hover_bg, hover_cb, hstack, linear_top,
-    resolved_opt_name, run_end, tnum_sm, two_col, vstack,
+    LOSS_EMA, apply_loss_y, chart_card, epoch_tick, hover_bg, hover_cb, linear_top, resolved_opt_name,
+    run_end, tnum_sm, two_col,
 };
 use crate::api::{Optimizer, Run, RunExt, RunStatus, time};
 use crate::app::FoloApp;
@@ -257,7 +254,7 @@ impl FoloApp {
                     } else {
                         div().w(px(10.)).h(px(6.)).rounded(px(2.)).border_1().border_color(color)
                     },
-                    text(ty::SM, if on { t.text_secondary } else { t.text_tertiary }).child(name.to_string()),
+                    sm(if on { t.text_secondary } else { t.text_tertiary }, name.to_string()),
                 )
                 .child_some(value, |val| tnum_sm(t.text_primary, val));
                 self.kit(window, cx)
@@ -416,22 +413,20 @@ impl FoloApp {
             panel_header(&t, map_title).min_w_0().child(
                 hstack(12.)
                     .min_w_0()
-                    .child_if(!map_footer, || {
-                        text(ty::SM, t.text_tertiary).med().ellipsis().child(map_caption.clone())
-                    })
+                    .child_if(!map_footer, || sm(t.text_tertiary, map_caption.clone()).med().ellipsis())
                     .children(x_switch),
             ),
             map_legend,
             plot(map, true),
             if map_footer { 4. } else { 6. },
-            map_footer.then(|| text(ty::SM, t.text_tertiary).ellipsis().child(map_caption)),
+            map_footer.then(|| sm(t.text_tertiary, map_caption).ellipsis()),
         );
         let loss_card = custom_card(
             panel_header(&t, "Training loss").child(hstack(6.).pair(loss_smooth_seg, loss_scale_seg)),
             loss_legend,
             plot(loss, false),
             4.,
-            Some(text(ty::SM, t.text_tertiary).tnum().ellipsis().child(loss_caption)),
+            Some(sm_tnum(t.text_tertiary, loss_caption).ellipsis()),
         );
         let even_primary = pair_a || window.viewport_size().width < px(1200.);
         let grid = vstack(16.)

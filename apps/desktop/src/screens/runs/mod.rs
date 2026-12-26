@@ -28,10 +28,8 @@ pub(crate) use samples::{SAMPLE_CONF, SampleErrorFilter, SampleSort};
 use std::cmp::Ordering;
 use std::rc::Rc;
 
-use folo_ui::{
-    AnyElement, Context, Div, Hsla, ParentElement, Pixels, ScrollHandle, SharedString, Stateful, Styled, div,
-    px,
-};
+use crate::screens::kit::prelude::*;
+use folo_ui::ScrollHandle;
 
 use crate::api::{Head, Label, Optimizer, ResolvedOptimizer, Run, RunStatus, time};
 use crate::app::FoloApp;
@@ -42,8 +40,8 @@ use crate::theme::Theme;
 use crate::ui::{LayoutExt, fmt_aug, panel};
 
 pub(super) use kit::{
-    ClickBgExt, dot_px, ell_sm, fit_prefix, fixed_cols_width, hstack, hwrap, mono_sm, nbsp_count,
-    passing_anchor, sm_tnum as tnum_sm, sm_wrap as wrap_sm, vstack,
+    ClickBgExt, dot_px, ell_sm, fit_prefix, fixed_cols_width, hstack, mono_sm, nbsp_count, passing_anchor,
+    sm_tnum as tnum_sm, sm_wrap as wrap_sm, vstack,
 };
 
 /// EMA smoothing factor shared by Run Detail and Multi-Run Compare loss curves (Studio's default).
@@ -57,15 +55,10 @@ pub(crate) fn duration_of(r: &Run, now: i64) -> Option<f64> {
     Some(((end - start) as f64 - r.paused_s.unwrap_or(0.)).max(0.))
 }
 
-pub(super) fn hbetween(gap: f32) -> Div {
-    div().wrap_between(gap)
-}
 pub(super) fn flex_panel(t: &Theme) -> Div {
     panel(t).grow().col()
 }
-pub(super) fn right_tnum(c: Hsla, w: f32, s: impl Into<SharedString>) -> Div {
-    tnum_sm(c, s).w_fix(w).text_right()
-}
+pub(super) use crate::screens::kit::{epoch_tick, right_tnum};
 pub(super) fn pad_row(t: &Theme, gap: f32, x: f32, y: f32) -> Div {
     hstack(gap).pad_xy(x, y).rule_b(t)
 }
@@ -116,10 +109,6 @@ pub(super) fn run_end(status: RunStatus, stale: bool) -> End {
         RunStatus::Failed => End::Failed,
         RunStatus::Queued => End::None,
     }
-}
-
-pub(super) fn epoch_tick(x: f32) -> String {
-    format!("{}", x.round() as u32)
 }
 
 pub(super) fn chart_hovered(

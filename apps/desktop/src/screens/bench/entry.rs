@@ -1,19 +1,14 @@
 //! An entry's page: its header and its result on the five axes.
 
-use folo_ui::{
-    AnyElement, Context, Div, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px, relative,
-};
+use crate::screens::kit::prelude::*;
+use folo_ui::relative;
 
 use super::cells::{bar_row, partial_badge};
 use super::format::{
     axis_name, axis_text, calibration_none, calibration_why_not, contestant_line, entry_frac, partial_why,
     pct, prf_label,
 };
-use super::{
-    Str, col, grow, hstack, id_div, pad, panel_card_sub, panel_sub, readiness_tone, sm, sm_tnum, tip0, vpad,
-    vstack, wrap_gap,
-};
+use super::{Str, col, grow, id_div, pad, panel_card_sub, panel_sub, readiness_tone, vpad, wrap_gap};
 use crate::api::{Bench, BenchAxis, BenchEntryStatus, BenchReadiness, BenchResult, Label, time};
 use crate::app::FoloApp;
 use crate::screens::{detail_header, loading_rows};
@@ -118,7 +113,7 @@ impl FoloApp {
             return self.page_frame(
                 &t,
                 header,
-                panel(&t).child(empty_state(&t, "icons/clock.svg", e.status.label(), &msg, tone)),
+                empty_panel(&t, "icons/clock.svg", e.status.label(), &msg, tone, None),
                 cx,
             );
         }
