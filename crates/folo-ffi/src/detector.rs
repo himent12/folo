@@ -1,6 +1,6 @@
 //! Detector handle registry, `.folo` loading, single/batch prediction, and hardware preset profiling.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -17,7 +17,7 @@ use folo_vision::{Detector, PredictConfig, Prediction, Predictor};
 use serde::Serialize;
 
 use crate::device::{adapter_name, resolve_target, tensor_core_info};
-use crate::error::{FfiError, FfiResult};
+use crate::error::{FfiError, FfiResult, to_json};
 use crate::options::{LoadOptions, MAX_MATRIX_NMS_CANDIDATES, PredictOptions, ProfileOptions};
 use crate::types::{
     FoloBatchPrediction, FoloDetector, FoloPrediction, StagedPrediction, alloc_batch_prediction,
@@ -232,64 +232,88 @@ pub(crate) fn detector_info_json(handle: &DetectorHandle) -> FfiResult<String> {
         checkpoint_profile: tier.as_str().to_string(),
         is_int8: det.int8().is_some(),
     };
-    serde_json::to_string(&info).map_err(|e| FfiError::internal(format!("JSON serialization failed: {e}")))
+    to_json(&info)
 }
 
 #[derive(Serialize)]
-struct PredictionJson {
+struct PredictionMetadata {
+    device: String,
+    precision: &'static str,
+    effective: EffectiveInference,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    iou_rank_blend: Option<f32>,
+}
+
+impl PredictionMetadata {
+    fn new(predictor: &Predictor, resolved: &ResolvedInference) -> Self {
+        Self {
+            device: predictor.device().to_string(),
+            precision: precision_str(predictor),
+            effective: resolved.to_api(),
+            iou_rank_blend: (resolved.iou_rank_blend > 0.0).then_some(resolved.iou_rank_blend),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct PredictionJson<'a> {
     image: ImageSize,
     boxes: Vec<ScoredBox>,
     timing: folo_api::Timing,
-    device: String,
-    precision: String,
-    effective: EffectiveInference,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    iou_rank_blend: Option<f32>,
+    #[serde(flatten)]
+    metadata: &'a PredictionMetadata,
 }
 
 #[derive(Serialize)]
-struct BatchPredictionJson {
+struct BatchPredictionJson<'a> {
     count: usize,
-    device: String,
-    precision: String,
-    effective: EffectiveInference,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    iou_rank_blend: Option<f32>,
-    results: Vec<PredictionJson>,
+    #[serde(flatten)]
+    metadata: &'a PredictionMetadata,
+    results: Vec<PredictionJson<'a>>,
 }
 
-fn apply_predict_settings(
-    predictor: &mut Predictor,
-    resolved: &ResolvedInference,
-    per_class_conf: Option<BTreeMap<u32, f32>>,
-    conf_inclusive: bool,
-    detailed_timing: bool,
-) -> FfiResult<()> {
-    predictor.apply_resolved(resolved).map_err(FfiError::from_vision)?;
-    predictor.set_per_class_conf(per_class_conf).map_err(FfiError::from_vision)?;
-    predictor.set_conf_inclusive(conf_inclusive);
-    predictor.set_detailed_timing(detailed_timing);
-    let max_nms = resolved.nms_kind.is_matrix().then_some(MAX_MATRIX_NMS_CANDIDATES);
-    predictor.set_max_nms(max_nms);
-    Ok(())
+/// Keep the lock and head restoration guard alive until all results have been staged.
+fn with_predictor<T>(
+    handle: &DetectorHandle,
+    opts: &PredictOptions,
+    empty_batch: bool,
+    run: impl FnOnce(&Predictor, &ResolvedInference) -> FfiResult<T>,
+) -> FfiResult<T> {
+    let mut guard = handle.inner.lock().unwrap_or_else(|e| e.into_inner());
+    let (resolved, per_class_conf) = opts.resolve(&guard.checkpoint_profile(), guard.default_imgsz)?;
+    let restore = HeadRestoreGuard { inner: &mut guard };
+    let predictor = &mut restore.inner.predictor;
+    // Empty batches still validate options, but must not reconfigure the predictor.
+    if !empty_batch {
+        predictor.apply_resolved(&resolved).map_err(FfiError::from_vision)?;
+        predictor.set_per_class_conf(per_class_conf).map_err(FfiError::from_vision)?;
+        predictor.set_conf_inclusive(opts.conf_inclusive);
+        predictor.set_detailed_timing(opts.detailed_timing);
+        predictor.set_max_nms(resolved.nms_kind.is_matrix().then_some(MAX_MATRIX_NMS_CANDIDATES));
+    }
+    run(predictor, &resolved)
 }
 
-fn prediction_json_object(
+fn add_decode_time(pred: &mut Prediction, decode_ms: f64) {
+    if decode_ms > 0.0 {
+        pred.timing = folo_vision::Timing::new(
+            pred.timing.preprocess_ms + decode_ms,
+            pred.timing.inference_ms,
+            pred.timing.postprocess_ms,
+        );
+    }
+}
+
+fn prediction_json_object<'a>(
     pred: &Prediction,
     classes: &[String],
-    device: &str,
-    precision: &str,
-    effective: &EffectiveInference,
-    iou_rank_blend: Option<f32>,
-) -> PredictionJson {
+    metadata: &'a PredictionMetadata,
+) -> PredictionJson<'a> {
     PredictionJson {
         image: ImageSize { width: pred.width, height: pred.height },
         boxes: pred.scored_boxes(classes),
         timing: pred.timing.to_api(),
-        device: device.to_string(),
-        precision: precision.to_string(),
-        effective: effective.clone(),
-        iou_rank_blend,
+        metadata,
     }
 }
 
@@ -300,42 +324,13 @@ pub(crate) fn predict_image_owned(
     opts: &PredictOptions,
     extra_decode_ms: f64,
 ) -> FfiResult<*mut FoloPrediction> {
-    let mut guard = handle.inner.lock().unwrap_or_else(|e| e.into_inner());
-    let profile = guard.checkpoint_profile();
-    let (resolved, per_class_conf) = opts.resolve(&profile, guard.default_imgsz)?;
-    let restore = HeadRestoreGuard { inner: &mut guard };
-    apply_predict_settings(
-        &mut restore.inner.predictor,
-        &resolved,
-        per_class_conf,
-        opts.conf_inclusive,
-        opts.detailed_timing,
-    )?;
-
-    let mut pred = restore.inner.predictor.predict(img).map_err(FfiError::from_vision)?;
-    if extra_decode_ms > 0.0 {
-        pred.timing = folo_vision::Timing::new(
-            pred.timing.preprocess_ms + extra_decode_ms,
-            pred.timing.inference_ms,
-            pred.timing.postprocess_ms,
-        );
-    }
-
-    let device = restore.inner.predictor.device().to_string();
-    let precision = precision_str(&restore.inner.predictor).to_string();
-    let effective = resolved.to_api();
-    let iou_rank_blend = (resolved.iou_rank_blend > 0.0).then_some(resolved.iou_rank_blend);
-    let json_obj = prediction_json_object(
-        &pred,
-        restore.inner.predictor.classes(),
-        &device,
-        &precision,
-        &effective,
-        iou_rank_blend,
-    );
-    let json_str = serde_json::to_string(&json_obj)
-        .map_err(|e| FfiError::internal(format!("JSON serialization failed: {e}")))?;
-    alloc_prediction(&pred, json_str)
+    with_predictor(handle, opts, false, |predictor, resolved| {
+        let mut pred = predictor.predict(img).map_err(FfiError::from_vision)?;
+        add_decode_time(&mut pred, extra_decode_ms);
+        let metadata = PredictionMetadata::new(predictor, resolved);
+        let obj = prediction_json_object(&pred, predictor.classes(), &metadata);
+        alloc_prediction(&pred, to_json(&obj)?)
+    })
 }
 
 /// Decodes an image file on disk and predicts it.
@@ -366,61 +361,26 @@ pub(crate) fn predict_batch_owned(
     opts: &PredictOptions,
     per_image_decode_ms: f64,
 ) -> FfiResult<*mut FoloBatchPrediction> {
-    let mut guard = handle.inner.lock().unwrap_or_else(|e| e.into_inner());
-    let profile = guard.checkpoint_profile();
-    let (resolved, per_class_conf) = opts.resolve(&profile, guard.default_imgsz)?;
-    let restore = HeadRestoreGuard { inner: &mut guard };
+    with_predictor(handle, opts, imgs.is_empty(), |predictor, resolved| {
+        let mut preds = if imgs.is_empty() {
+            Vec::new()
+        } else {
+            predictor.predict_batch(imgs).map_err(FfiError::from_vision)?
+        };
+        let metadata = PredictionMetadata::new(predictor, resolved);
 
-    let mut preds = if imgs.is_empty() {
-        Vec::new()
-    } else {
-        apply_predict_settings(
-            &mut restore.inner.predictor,
-            &resolved,
-            per_class_conf,
-            opts.conf_inclusive,
-            opts.detailed_timing,
-        )?;
-        restore.inner.predictor.predict_batch(imgs).map_err(FfiError::from_vision)?
-    };
-    if per_image_decode_ms > 0.0 {
-        for p in &mut preds {
-            p.timing = folo_vision::Timing::new(
-                p.timing.preprocess_ms + per_image_decode_ms,
-                p.timing.inference_ms,
-                p.timing.postprocess_ms,
-            );
+        // Borrow shared metadata until serialization. Stage all owned items before publishing pointers.
+        let mut results = Vec::with_capacity(preds.len());
+        let mut staged_items = Vec::with_capacity(preds.len());
+        for pred in &mut preds {
+            add_decode_time(pred, per_image_decode_ms);
+            let obj = prediction_json_object(pred, predictor.classes(), &metadata);
+            staged_items.push(StagedPrediction::new(pred, to_json(&obj)?)?);
+            results.push(obj);
         }
-    }
-
-    let device = restore.inner.predictor.device().to_string();
-    let precision = precision_str(&restore.inner.predictor).to_string();
-    let effective = resolved.to_api();
-    let iou_rank_blend = (resolved.iou_rank_blend > 0.0).then_some(resolved.iou_rank_blend);
-    let classes = restore.inner.predictor.classes();
-
-    // Stage all items with safe RAII types first so no raw pointer can ever leak on error or unwind.
-    let mut json_results = Vec::with_capacity(preds.len());
-    let mut staged_items = Vec::with_capacity(preds.len());
-    for p in &preds {
-        let obj = prediction_json_object(p, classes, &device, &precision, &effective, iou_rank_blend);
-        let item_json = serde_json::to_string(&obj)
-            .map_err(|e| FfiError::internal(format!("JSON serialization failed: {e}")))?;
-        staged_items.push(StagedPrediction::new(p, item_json)?);
-        json_results.push(obj);
-    }
-
-    let batch_json_obj = BatchPredictionJson {
-        count: json_results.len(),
-        device,
-        precision,
-        effective,
-        iou_rank_blend,
-        results: json_results,
-    };
-    let batch_json = serde_json::to_string(&batch_json_obj)
-        .map_err(|e| FfiError::internal(format!("JSON serialization failed: {e}")))?;
-    alloc_batch_prediction(staged_items, batch_json)
+        let batch = BatchPredictionJson { count: results.len(), metadata: &metadata, results };
+        alloc_batch_prediction(staged_items, to_json(&batch)?)
+    })
 }
 
 /// Decodes a batch of image paths and runs batched prediction.
@@ -471,5 +431,5 @@ pub(crate) fn profile_detector_handle(
     let slice = probe.map(std::slice::from_ref);
     let report: InferenceProfileReport =
         profile_predictor(&mut guard.predictor, slice, &cfg).map_err(FfiError::from_vision)?;
-    serde_json::to_string(&report).map_err(|e| FfiError::internal(format!("JSON serialization failed: {e}")))
+    to_json(&report)
 }

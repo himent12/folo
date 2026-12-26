@@ -7,7 +7,7 @@ use folo_vision::{ByteTracker, Detection, TrackConfig, Xyxy};
 use serde::Serialize;
 
 use crate::detector::next_handle_token;
-use crate::error::{FfiError, FfiResult};
+use crate::error::{FfiError, FfiResult, to_json};
 use crate::types::{FoloDetection, FoloTrackList, FoloTracker, alloc_track_list};
 
 pub(crate) struct TrackerHandle {
@@ -105,8 +105,7 @@ pub(crate) fn update_tracker_handle(
             })
             .collect(),
     };
-    let json_str = serde_json::to_string(&json_obj)
-        .map_err(|e| FfiError::internal(format!("JSON serialization failed: {e}")))?;
+    let json_str = to_json(&json_obj)?;
     alloc_track_list(&active, frame_id, json_str)
 }
 

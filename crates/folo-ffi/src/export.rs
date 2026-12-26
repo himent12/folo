@@ -13,7 +13,7 @@ use folo_vision::model::v2::FoloV2Model;
 use folo_vision::preset::{file_has_coco_fit, propagate_coco_fit};
 use serde_json::json;
 
-use crate::error::{FfiError, FfiResult};
+use crate::error::{FfiError, FfiResult, to_json};
 use crate::options::ExportOptions;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -265,8 +265,7 @@ pub(crate) fn export_model(
             "outputs": exported.outputs.iter().map(val_json).collect::<Vec<_>>(),
             "seconds": t0.elapsed().as_secs_f64(),
         });
-        return serde_json::to_string(&summary)
-            .map_err(|e| FfiError::internal(format!("JSON serialization failed: {e}")));
+        return to_json(&summary);
     }
 
     if format == ExportFormat::Weights && meta.fused {
@@ -317,5 +316,5 @@ pub(crate) fn export_model(
         "coco_fit": coco_fit,
         "seconds": t0.elapsed().as_secs_f64(),
     });
-    serde_json::to_string(&summary).map_err(|e| FfiError::internal(format!("JSON serialization failed: {e}")))
+    to_json(&summary)
 }

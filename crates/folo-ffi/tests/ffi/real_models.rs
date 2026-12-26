@@ -7,9 +7,7 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 
 use folo_ffi::{
-    FoloDetector, FoloPrediction, FoloStatus, folo_detector_free, folo_detector_info_json,
-    folo_detector_load, folo_detector_predict_file, folo_detector_predict_rgb, folo_detector_profile_file,
-    folo_devices_json, folo_export, folo_prediction_free,
+    FoloStatus, folo_detector_free, folo_detector_profile_file, folo_devices_json, folo_prediction_free,
 };
 use folo_nn::io::ModelFile;
 use folo_test_support::TestDir;
@@ -18,7 +16,10 @@ use folo_vision::preset::{
 };
 use folo_vision::{Detector, Predictor};
 
-use crate::{borrow_json, cstr, path_cstr, take_json};
+use crate::{
+    assert_pred_matches_rust, cstr, export, info_json, load, output, path_cstr, predict_file, predict_rgb,
+    take_json,
+};
 
 fn checkpoints_dir() -> Option<PathBuf> {
     let dir = PathBuf::from(std::env::var("FOLO_REAL_CHECKPOINTS_DIR").ok()?);
@@ -40,20 +41,12 @@ fn has_gpu() -> bool {
 
 fn verify_model_on_cpu_and_gpu(weights: &Path, img_path: &Path, expected_family: &str) {
     let img = folo_data::read_image(img_path).unwrap();
-    let w_c = path_cstr(weights);
     let img_c = path_cstr(img_path);
 
     // 1. CPU exact parity across fast / balanced / accurate
     let cpu_opts = cstr(r#"{"device":"cpu","precision":"f32"}"#);
-    let mut det: *mut FoloDetector = ptr::null_mut();
-    assert_eq!(
-        unsafe { folo_detector_load(w_c.as_ptr(), cpu_opts.as_ptr(), &mut det) },
-        FoloStatus::Ok.code()
-    );
-
-    let mut info_ptr: *mut c_char = ptr::null_mut();
-    assert_eq!(unsafe { folo_detector_info_json(det, &mut info_ptr) }, FoloStatus::Ok.code());
-    let info = take_json(info_ptr);
+    let det = load(weights, &cpu_opts);
+    let info = info_json(det);
     assert_eq!(info["family"], expected_family);
     assert_eq!(info["coco_fit"], true);
     assert_eq!(info["checkpoint_profile"], "coco_o2m");
@@ -77,43 +70,14 @@ fn verify_model_on_cpu_and_gpu(weights: &Path, img_path: &Path, expected_family:
         assert!(!ref_pred.detections.is_empty(), "{expected_family} {preset_name} should find COCO boxes");
 
         let opts = cstr(&format!(r#"{{"preset":"{preset_name}"}}"#));
-        let mut pred_ptr: *mut FoloPrediction = ptr::null_mut();
-        assert_eq!(
-            unsafe { folo_detector_predict_file(det, img_c.as_ptr(), opts.as_ptr(), &mut pred_ptr) },
-            FoloStatus::Ok.code()
-        );
-        let p = unsafe { &*pred_ptr };
-        assert_eq!(p.num_detections, ref_pred.detections.len());
-        let got = unsafe { std::slice::from_raw_parts(p.detections, p.num_detections) };
-        for (a, b) in got.iter().zip(&ref_pred.detections) {
-            assert_eq!(a.class_id, b.class);
-            assert_eq!(a.score.to_bits(), b.score.to_bits());
-            assert_eq!(a.x1.to_bits(), b.bbox.x1.to_bits());
-            assert_eq!(a.y1.to_bits(), b.bbox.y1.to_bits());
-            assert_eq!(a.x2.to_bits(), b.bbox.x2.to_bits());
-            assert_eq!(a.y2.to_bits(), b.bbox.y2.to_bits());
-        }
-        let json = borrow_json(p.json);
+        let pred_ptr = predict_file(det, &img_c, &opts);
+        let json = assert_pred_matches_rust(unsafe { &*pred_ptr }, &ref_pred);
         assert_eq!(json["effective"]["preset"], preset_name);
         assert_eq!(json["effective"]["refine_edges"], preset_name == "accurate");
         unsafe { folo_prediction_free(pred_ptr) };
 
         // Also check predict_rgb matches predict_file bit-for-bit
-        let mut pred_rgb: *mut FoloPrediction = ptr::null_mut();
-        assert_eq!(
-            unsafe {
-                folo_detector_predict_rgb(
-                    det,
-                    img.data.as_ptr(),
-                    img.data.len(),
-                    img.width,
-                    img.height,
-                    opts.as_ptr(),
-                    &mut pred_rgb,
-                )
-            },
-            FoloStatus::Ok.code()
-        );
+        let pred_rgb = predict_rgb(det, &img, Some(&opts));
         let pr = unsafe { &*pred_rgb };
         assert_eq!(pr.num_detections, ref_pred.detections.len());
         unsafe { folo_prediction_free(pred_rgb) };
@@ -122,32 +86,18 @@ fn verify_model_on_cpu_and_gpu(weights: &Path, img_path: &Path, expected_family:
     // 2. GPU parity & profiling when a hardware GPU is available
     if has_gpu() {
         let gpu_opts = cstr(r#"{"device":"gpu:0","precision":"f32"}"#);
-        let mut gdet: *mut FoloDetector = ptr::null_mut();
-        assert_eq!(
-            unsafe { folo_detector_load(w_c.as_ptr(), gpu_opts.as_ptr(), &mut gdet) },
-            FoloStatus::Ok.code()
-        );
-        let mut ginfo_ptr: *mut c_char = ptr::null_mut();
-        assert_eq!(unsafe { folo_detector_info_json(gdet, &mut ginfo_ptr) }, FoloStatus::Ok.code());
-        let ginfo = take_json(ginfo_ptr);
+        let gdet = load(weights, &gpu_opts);
+        let ginfo = info_json(gdet);
         assert_eq!(ginfo["device"], "gpu:0");
         assert!(ginfo["adapter"].as_str().is_some());
 
         let bal = cstr(r#"{"preset":"balanced"}"#);
-        let mut gpred: *mut FoloPrediction = ptr::null_mut();
-        assert_eq!(
-            unsafe { folo_detector_predict_file(gdet, img_c.as_ptr(), bal.as_ptr(), &mut gpred) },
-            FoloStatus::Ok.code()
-        );
+        let gpred = predict_file(gdet, &img_c, &bal);
         let gp = unsafe { &*gpred };
         assert!(gp.num_detections >= 10, "expected COCO detections on GPU, got {}", gp.num_detections);
         let first_box = unsafe { &*gp.detections };
         // Compare top GPU box against CPU prediction (GPU FP32 matches within tight floating-point tolerance).
-        let mut cpred: *mut FoloPrediction = ptr::null_mut();
-        assert_eq!(
-            unsafe { folo_detector_predict_file(det, img_c.as_ptr(), bal.as_ptr(), &mut cpred) },
-            FoloStatus::Ok.code()
-        );
+        let cpred = predict_file(det, &img_c, &bal);
         let cp_res = unsafe { &*cpred };
         assert!(cp_res.num_detections > 0, "expected CPU COCO detections");
         let cp_first = unsafe { &*cp_res.detections };
@@ -161,12 +111,9 @@ fn verify_model_on_cpu_and_gpu(weights: &Path, img_path: &Path, expected_family:
 
         // GPU profiling smoke test
         let prof_opts = cstr(r#"{"budget_ms":100.0,"warmup":1,"repeats":3}"#);
-        let mut prof_ptr: *mut c_char = ptr::null_mut();
-        assert_eq!(
-            unsafe { folo_detector_profile_file(gdet, img_c.as_ptr(), prof_opts.as_ptr(), &mut prof_ptr) },
-            FoloStatus::Ok.code()
-        );
-        let prof = take_json(prof_ptr);
+        let prof = take_json(output(|out| unsafe {
+            folo_detector_profile_file(gdet, img_c.as_ptr(), prof_opts.as_ptr(), out)
+        }));
         assert_eq!(prof["device"], "gpu:0");
         assert_eq!(prof["presets"].as_array().unwrap().len(), 3);
 
@@ -193,21 +140,7 @@ fn published_models_v2_folo_n_and_folo_s_parity_and_coco_fit_export() {
     let tmp = TestDir::new("ffi-real-export");
     for (name, src) in [("folo-n-f16.folo", &folo_n), ("folo-s-f16.folo", &folo_s)] {
         let out_f16 = tmp.join(name);
-        let mut sum_ptr: *mut c_char = ptr::null_mut();
-        assert_eq!(
-            unsafe {
-                folo_export(
-                    path_cstr(src).as_ptr(),
-                    cstr("folo-f16").as_ptr(),
-                    path_cstr(&out_f16).as_ptr(),
-                    ptr::null(),
-                    &mut sum_ptr,
-                )
-            },
-            FoloStatus::Ok.code(),
-            "export {name}"
-        );
-        let summary = take_json(sum_ptr);
+        let summary = take_json(output(|out| export(src, "folo-f16", &out_f16, None, Some(out))));
         assert_eq!(summary["coco_fit"], true);
         let reopened = ModelFile::open(&out_f16).unwrap();
         assert_eq!(metadata_coco_fit(reopened.metadata()), Some(true));

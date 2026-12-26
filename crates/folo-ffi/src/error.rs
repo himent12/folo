@@ -261,17 +261,31 @@ pub(crate) unsafe fn read_opt_cstr<'a>(ptr: *const c_char, name: &str) -> FfiRes
     if s.trim().is_empty() { Ok(None) } else { Ok(Some(s)) }
 }
 
-/// Clears a required out-pointer (`*out = NULL`) up front before fallible work runs.
+/// Clear a required output before validation and publish it only after the operation succeeds.
+/// The pointer checks, operation and writes all run inside the usual panic and error guard.
 ///
 /// # Safety
-/// If non-null, `out` must be a valid, aligned, writable pointer to `*mut T`.
-pub(crate) unsafe fn init_out_ptr<T>(out: *mut *mut T, name: &str) -> FfiResult<()> {
-    if out.is_null() {
-        return Err(FfiError::null_ptr(name));
-    }
-    // SAFETY: Caller guarantees `out` is valid and writable when non-null.
-    unsafe { *out = std::ptr::null_mut() };
-    Ok(())
+/// If non-null, `out` must stay aligned and writable for a pointer throughout the call.
+pub(crate) unsafe fn ffi_out<T>(
+    out: *mut *mut T,
+    name: &str,
+    operation: impl FnOnce() -> FfiResult<*mut T>,
+) -> i32 {
+    ffi_guard(|| {
+        if out.is_null() {
+            return Err(FfiError::null_ptr(name));
+        }
+        // SAFETY: The caller guarantees a valid output slot when non-null.
+        unsafe { *out = std::ptr::null_mut() };
+        let result = operation()?;
+        // SAFETY: The same slot is still writable. Transfer ownership to the caller.
+        unsafe { *out = result };
+        Ok(())
+    })
+}
+
+pub(crate) fn to_json(value: &impl serde::Serialize) -> FfiResult<String> {
+    serde_json::to_string(value).map_err(|e| FfiError::internal(format!("JSON serialization failed: {e}")))
 }
 
 /// Converts `s` into a [`CString`], failing cleanly on unexpected interior NUL bytes.
@@ -326,6 +340,21 @@ mod tests {
         assert_eq!(ffi_guard(|| Ok(())), FoloStatus::Ok.code());
         assert!(last_error_ptr().is_null());
         assert!(last_error_code_ptr().is_null());
+    }
+
+    #[test]
+    fn required_output_is_cleared_on_panic_and_checked_before_the_operation() {
+        let mut out = std::ptr::dangling_mut::<u8>();
+        let panic = || panic!("failed to build result");
+        // SAFETY: The slot is writable, and NULL must be rejected without calling the closure.
+        assert_eq!(unsafe { ffi_out(&mut out, "result", panic) }, FoloStatus::Panic.code());
+        assert!(out.is_null());
+        let rc = unsafe { ffi_out::<u8>(std::ptr::null_mut(), "result", panic) };
+        assert_eq!(rc, FoloStatus::NullPointer.code());
+        assert_eq!(
+            unsafe { CStr::from_ptr(last_error_ptr()) },
+            c"required pointer `result` must not be NULL"
+        );
     }
 
     #[test]
