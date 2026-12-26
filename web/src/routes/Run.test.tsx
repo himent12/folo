@@ -631,6 +631,19 @@ describe('Runs list: table geometry, URL sync, selection cap, menus, and queue/c
     stubMatchMedia(true);
     const { target: tPhone } = open('/runs', apiM), pRow = await until(() => qa<HTMLElement>('.rows li', tPhone).find((l) => q('.name', l)?.textContent?.trim() === done.name && q('.r-meta', l)?.textContent?.includes(done.dataset!.name)), 'phone row');
     expect([q('.name', pRow)?.getAttribute('title'), qa('.r-meta .truncate', pRow).find((e) => e.textContent?.trim() === done.dataset!.name)?.getAttribute('title')]).toEqual([done.name, done.dataset!.name]);
+
+    // Phone select-to-compare bar transitions and wraps cleanly on narrow (320px) screens without squishing .gate.
+    click(btn(tPhone, 'Select to compare'));
+    const pChecks = qa<HTMLInputElement>('.rows li .r-check input', tPhone);
+    click(pChecks[0]!); click(pChecks[1]!);
+    const pHead = q('.rows-head', tPhone)!, pCmp = q<HTMLAnchorElement>('.rows-head > .gate a.btn', tPhone)!;
+    expect([textOf(btn(pHead, 'Cancel')), textOf(pCmp), textOf(q('.count', pCmp)), pCmp.getAttribute('href'), textOf(q('.col', pHead))]).toEqual(['Cancel', 'Compare2', '2', expect.stringMatching(/^#\/runs\/compare\?ids=[^,]+,[^,]+$/), 'Best mAP50-95']);
+    click(btn(pHead, 'Cancel'));
+    expect([textOf(btn(tPhone, 'Select to compare')), qa('.rows li .r-check input:checked', tPhone).length]).toEqual(['Select to compare', 0]);
+    const runsCss = readSource('src/routes/Runs.tsx');
+    expect(runsCss).toMatch(/\.rows-head\s*\{[^}]*flex-wrap:\s*wrap[^}]*min-height:\s*48px/);
+    expect(runsCss).toMatch(/\.rows-head\s*>\s*:global\(\.gate\)\s*\{[^}]*flex-shrink:\s*0/);
+    expect(runsCss).toMatch(/\.col\s*\{[^}]*white-space:\s*nowrap/);
   });
 
   it('manages queue order, 409 rollback, feature gating, cloud hand-over phases, wait estimates, and SSE Start-next race', async () => {

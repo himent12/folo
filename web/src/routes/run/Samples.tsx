@@ -2,10 +2,10 @@
 import ChevronLeft from '$icons/chevron-left';
 import ChevronRight from '$icons/chevron-right';
 import ImageOff from '$icons/image-off';
-import { computed, css, effect, For, Index, MediaQuery, signal } from 'fw';
+import { batch, computed, css, effect, For, Index, MediaQuery, signal, untrack } from 'fw';
 import { hub } from '$lib/api/index';
 import { Resource } from '$lib/api/resource';
-import type { Box, Sample, ScoredBox } from '$lib/api/types';
+import type { Box, RunSamples, Sample, ScoredBox } from '$lib/api/types';
 import { media } from '$lib/design/tokens';
 import DatasetImage from '$lib/detect/DatasetImage';
 import { scoresTitle } from '$lib/evaluated';
@@ -135,7 +135,24 @@ export default function Samples(props: SamplesProps) {
   const phone = new MediaQuery(media.phone, false), wide = new MediaQuery(media.desktop, false);
   const rid = computed(() => props.runId), done = computed(() => props.epochsDone);
   const epoch = computed(() => { const n = done.get(), p = pick.get(); return p === 'latest' || Number(p) > n ? n : Number(p); });
-  const samples = new Resource((s) => (done.get() > 0 ? hub.api.runSamples(rid.get(), epoch.get(), s) : Promise.resolve(null)));
+  let samplesRef: Resource<{ runId: string; page: RunSamples } | null> | null = null;
+  let prevRun = untrack(() => rid.get()), prevHubEpoch = untrack(() => hub.epoch);
+  effect(() => {
+    const id = rid.get(), hubEpoch = hub.epoch;
+    if (id === prevRun && hubEpoch === prevHubEpoch) return;
+    prevRun = id; prevHubEpoch = hubEpoch;
+    untrack(() => batch(() => {
+      pick.set('latest'); show.set('both'); conf.set(minConfidence);
+      filter.set('all'); order.set('order'); selected.set(null); showAll.set(false);
+      if (samplesRef) { samplesRef.data = undefined; samplesRef.error = undefined; samplesRef.stale = undefined; }
+    }));
+  });
+  const samples = new Resource(async (s) => {
+    const id = rid.get(), n = done.get(), ep = epoch.get();
+    return n > 0 ? { runId: id, page: await hub.api.runSamples(id, ep, s) } : null;
+  });
+  samplesRef = samples;
+  const current = computed(() => (samples.data?.runId === rid.get() ? samples.data.page : null));
 
   effect(() => { const n = done.get(), p = pick.peek(); if (p !== 'latest' && Number(p) > n) pick.set('latest'); });
 
@@ -146,7 +163,7 @@ export default function Samples(props: SamplesProps) {
       ...Array.from({ length: n }, (_, i) => n - i).filter((e) => e === 1 || e % 5 === 0).map((e) => ({ value: String(e), label: `Epoch ${e}` })),
     ];
   });
-  const reviewed = computed(() => (samples.data?.samples ?? []).map((s) => reviewSample(s, conf.get())));
+  const reviewed = computed(() => (current.get()?.samples ?? []).map((s) => reviewSample(s, conf.get())));
   const filtered = computed(() => selectSamples(reviewed.get(), filter.get(), order.get()));
   const shown = computed(() => showAll.get() ? filtered.get() : filtered.get().slice(0, FIRST.get()));
   const filters = computed(() => {
@@ -173,7 +190,7 @@ export default function Samples(props: SamplesProps) {
     <>
       <Panel
         title={props.title ?? `${scoresTitle(null)} samples`}
-        meta={samples.data && !phone.current && !wide.current ? `epoch ${samples.data.epoch}` : undefined} id="samples"
+        meta={current.get() && !phone.current && !wide.current ? `epoch ${current.get()!.epoch}` : undefined} id="samples"
         actions={() => (
           <>
             {props.epochsDone > 0 ? (
@@ -202,11 +219,11 @@ export default function Samples(props: SamplesProps) {
           <p class="none">Samples show once the run's metrics load.</p>
         ) : props.epochsDone === 0 && !props.pending ? (
           <p class="none">{props.ended ? 'No samples: it ended before its first validation.' : 'Samples appear after the first validation pass.'}</p>
-        ) : samples.error && !samples.data && props.datasetGone ? (
+        ) : samples.error && !current.get() && props.datasetGone ? (
           <p class="none">The dataset was removed, so its sample images are gone.</p>
-        ) : samples.error && !samples.data ? (
+        ) : samples.error && !current.get() ? (
           <ErrorState error={samples.error} retry={() => samples.refresh()} compact />
-        ) : !samples.data || props.pending ? (
+        ) : !current.get() || props.pending ? (
           <div class="grid" ref={gridEl}><Index each={Array.from({ length: FIRST.get() })}>{() => <Skeleton h="auto" class="cell-sk" r="var(--radius-md)" />}</Index></div>
         ) : (
           <>
@@ -254,7 +271,7 @@ export default function Samples(props: SamplesProps) {
         )}
       </Panel>
       <SampleInspector
-        samples={filtered.get()} index={open.get()} onindex={(i) => selected.set(i === null ? null : filtered.get()[i]?.image_id ?? null)} epoch={samples.data?.epoch}
+        samples={filtered.get()} index={open.get()} onindex={(i) => selected.set(i === null ? null : filtered.get()[i]?.image_id ?? null)} epoch={current.get()?.epoch}
         classes={props.classes} preds={preds} truth={truth}
         describe={describe} datasetGone={props.datasetGone}
       />

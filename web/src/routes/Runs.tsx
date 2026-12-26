@@ -484,11 +484,12 @@ css`
   @media (max-width: 767px) {
     .scroll:not(.state), .compare { display: none; }
     .rows { display: block; }
-    .rows-head { display: flex; justify-content: space-between; gap: var(--space-2); height: 48px; align-items: center; padding: 0 var(--space-4) 0 var(--space-1); font-size: var(--type-sm-size); color: var(--text-tertiary); border-bottom: 1px solid var(--line-subtle); }
+    .rows-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); min-height: 48px; padding: var(--space-2) var(--space-4) var(--space-2) var(--space-1); font-size: var(--type-sm-size); color: var(--text-tertiary); border-bottom: 1px solid var(--line-subtle); }
+    .rows-head > :global(.gate) { flex-shrink: 0; }
     .rows-head:has(+ .rows-hint) { border-bottom: 0; }
     .rows-head.slot { padding-right: calc(var(--space-4) + 40px); }
     .rows-hint { display: block; padding: 0 var(--space-4) var(--space-3); border-bottom: 1px solid var(--line-subtle); }
-    .col { margin-left: auto; }
+    .col { margin-left: auto; white-space: nowrap; }
     .rows li { position: relative; display: flex; align-items: center; min-height: 56px; padding-right: var(--space-4); border-bottom: 1px solid var(--line-subtle); }
     .rows li:last-child { border-bottom: 0; }
     .rows li.on { background: var(--bg-active); box-shadow: var(--select-bar); }
