@@ -556,6 +556,8 @@ a local `folo serve` over the same API
 (it can spawn one), so the engine and the UI stay decoupled, and Settings provides a direct Studio handoff alongside a
 themes-folder shortcut and saved server URL. Keyboard navigation covers `Ctrl+K` palette, `Ctrl+1–9` screens (`Ctrl+5`
 Benchmarks, `Ctrl+6` Playground, `Ctrl+7` Agent Labeling, `Ctrl+8` World Models, `Ctrl+9` RL), `Ctrl+,` Settings, `Ctrl+B` manual sidebar collapse, and `Alt+←/→` back/forward.
+The Desktop command palette opens with the first 48 entries. Typing searches the full list, including
+themes, and shows up to 40 matches. Ranking counts characters consistently across UTF-8 names.
 Screen capabilities include dataset sorting, image search and clickable class bars, the image inspector (`B`/`L` box
 and label toggles, click-to-zoom, and Try in Playground), run throughput charts with loss smooth/log-y toggles,
 sortable per-class model metrics with export progress guards, and searchable/filterable Benchmarks with plan severity
