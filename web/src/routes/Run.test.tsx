@@ -7,6 +7,7 @@ import { ApiError, type RunEventHandlers } from '$lib/api/client';
 import { hub } from '$lib/api/index';
 import { LiveRun } from '$lib/api/live';
 import { MockApi, type Scenario } from '$lib/api/mock';
+import { Reach } from '$lib/api/reach';
 import type { Dataset, Epoch, Run as RunT, RunMetrics, Step } from '$lib/api/types';
 import { duration } from '$lib/format';
 import { parse, router } from '$lib/router';
@@ -450,6 +451,37 @@ describe('Runs list: table geometry, URL sync, selection cap, menus, and queue/c
     expect(durations()).toEqual(['2m 41s', '1m 00s']);
     expect(total()).toContain('3m 41s of training');
     expect(q('.prog .accent', target)).toBeTruthy();
+  });
+
+  it('keeps the last Runs snapshot held after health recovers until a list response commits', async () => {
+    vi.useFakeTimers();
+    const reach = new Reach(), api = new MockApi('normal', 0);
+    const list = (await api.runs()).filter((r) => r.status === 'running');
+    reach.reset(async () => { throw new Error('offline'); });
+    vi.spyOn(hub, 'offline', 'get').mockImplementation(() => reach.offline);
+    vi.spyOn(hub, 'back', 'get').mockImplementation(() => reach.back);
+    const reads = vi.spyOn(api, 'runs').mockResolvedValue(list);
+    const { target } = open('/runs', api);
+    await tickFake(24_000);
+    const elapsed = () => textOf(q('td.cq-dur', target));
+    const before = elapsed(), pending = deferred<RunT[]>(), recovery = deferred<RunT[]>();
+    reads.mockReturnValueOnce(pending.promise).mockReturnValueOnce(recovery.promise);
+    await tickFake(3000);
+    await reach.suspect();
+    flushSync();
+    expect(q('.callout', target)).toBeTruthy();
+    reach.ok();
+    await tickFake(3000); // Health is back and the wall clock ticked, but neither read has answered.
+    expect(hub.offline).toBe(false);
+    expect(textOf(q('.callout', target))).toContain('Runs not refreshing');
+    expect(textOf(q('.badge.running.held', target))).toBe('Last known: Running');
+    expect(q('.prog .accent', target)).toBeNull();
+    expect(elapsed()).toBe(before);
+    recovery.resolve(list);
+    await tickFake();
+    expect(q('.callout, .badge.held', target)).toBeNull();
+    expect(q('.prog .accent', target)).toBeTruthy();
+    expect(elapsed()).not.toBe(before);
   });
 
   it('times out hung Runs reads, resumes polling and ignores a late answer', async () => {

@@ -158,7 +158,11 @@ export default function Runs() {
   const sortBy = (k: SortKey) => (sortKey.peek() === k ? sortDir.set(sortDir.peek() === 'asc' ? 'desc' : 'asc') : (sortKey.set(k), sortDir.set('desc')));
   const dirOf = (k: SortKey) => (sortKey.get() === k ? sortDir.get() : null);
   const now = tickingNow();
-  const heldSince = computed(() => runs.stale !== undefined || hub.offline ? runs.updated : null);
+  // A health probe can restore connectivity while the replacement list is still pending.
+  // Only a successful Runs read advances committedSeq, even when the rows are unchanged.
+  const offlineCommit = signal<number | null>(null);
+  effect(() => { if (hub.offline) offlineCommit.set(runs.committedSeq); });
+  const heldSince = computed(() => runs.stale !== undefined || offlineCommit.get() === runs.committedSeq ? runs.updated : null);
   // Creation and snapshot ages keep ticking. Training time advances only on a fresh list.
   const trainingNow = computed(() => heldSince.get() ?? Math.max(now.get(), runs.updated ?? 0));
   const heldLabel = (r: Run) => heldSince.get() !== null && ACTIVE.includes(r.status) ? `Last known: ${statusWord(r)}` : undefined;
