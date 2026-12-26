@@ -325,49 +325,43 @@ fn detector_and_metadata_profiles_agree_across_v1_v2_coco_and_custom() {
         CheckpointTier::CustomO2m
     );
 
-    // 3. Reordered labels or non-3-stride pyramid stay `CustomO2m` even when `folo.coco_fit = "true"` is set.
+    let coco_meta = |scale: &str, classes: Vec<String>| {
+        let mut m =
+            Metadata::new(FileKind::Weights, ModelConfig::new(scale, 80).unwrap(), classes, 640).unwrap();
+        m.extra.insert(COCO_FIT_META_KEY.into(), "true".into());
+        m
+    };
     let mut bad_order = coco_names();
     bad_order.swap(0, 1);
-    let mut meta_reordered =
-        Metadata::new(FileKind::Weights, ModelConfig::new("n", 80).unwrap(), bad_order, 640).unwrap();
-    meta_reordered.extra.insert(COCO_FIT_META_KEY.into(), "true".into());
     assert_eq!(
-        CheckpointProfile::from_metadata(&meta_reordered).tier_for(HeadMode::O2m),
+        CheckpointProfile::from_metadata(&coco_meta("n", bad_order)).tier_for(HeadMode::O2m),
         CheckpointTier::CustomO2m
     );
 
-    let mut meta_4stride =
-        Metadata::new(FileKind::Weights, ModelConfig::new("n", 80).unwrap(), coco_names(), 640).unwrap();
-    meta_4stride.extra.insert(COCO_FIT_META_KEY.into(), "true".into());
+    let mut meta_4stride = coco_meta("n", coco_names());
     meta_4stride.config.strides = vec![4, 8, 16, 32];
     let p_4stride = CheckpointProfile::from_metadata(&meta_4stride);
-    assert_eq!(p_4stride.strides, [0, 0, 0]);
-    assert_eq!(p_4stride.tier_for(HeadMode::O2m), CheckpointTier::CustomO2m);
+    assert_eq!(
+        (p_4stride.strides, p_4stride.tier_for(HeadMode::O2m)),
+        ([0, 0, 0], CheckpointTier::CustomO2m)
+    );
 
-    // Non-COCO 80-class model must NOT match COCO classes.
     let mut custom80: Vec<String> = (0..80).map(|i| format!("part_{i}")).collect();
     assert!(!is_coco_classes(&custom80));
     custom80[0] = "person".into();
     assert!(!is_coco_classes(&custom80));
 
-    // FOLO v2 with iou_head and o2o.
     let v2_cfg = FoloV2Config::new("n", 4).unwrap().with_head(HeadMode::O2o).with_iou_head(true);
-    let v2 = FoloV2Model::with_rng(v2_cfg, &mut Rng::seed(9)).unwrap();
-    let d2 = Detector::from(v2);
+    let d2 = Detector::from(FoloV2Model::with_rng(v2_cfg, &mut Rng::seed(9)).unwrap());
     let p2_det = d2.checkpoint_profile();
-    let p2_meta = CheckpointProfile::from_metadata(&d2.metadata().unwrap());
-    assert_eq!(p2_det, p2_meta);
+    assert_eq!(p2_det, CheckpointProfile::from_metadata(&d2.metadata().unwrap()));
     assert_eq!(
         (p2_det.family.as_str(), p2_det.has_o2o, p2_det.has_iou_head, p2_det.default_head),
         ("folo2", true, true, HeadMode::O2o)
     );
 
-    // Check Metadata (with explicit `folo.coco_fit = "true"`) -> EffectiveInference wire round-trip.
-    let mut meta =
-        Metadata::new(FileKind::Weights, ModelConfig::new("s", 80).unwrap(), coco_names(), 640).unwrap();
-    meta.extra.insert(COCO_FIT_META_KEY.into(), "true".into());
     let resolved = resolve_inference(
-        &CheckpointProfile::from_metadata(&meta),
+        &CheckpointProfile::from_metadata(&coco_meta("s", coco_names())),
         Some(InferencePreset::Accurate),
         InferenceTask::Predict,
         &PresetOverrides::default(),

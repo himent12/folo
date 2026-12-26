@@ -8,8 +8,7 @@ use folo_api::{LogLevel, RunEvent};
 use folo_core::Tensor;
 use folo_core::rng::Rng;
 use folo_core::testing::{GradCheck, grad_check_with};
-use folo_data::synthetic::{SyntheticConfig, write_yolo};
-use folo_data::{BBox, FileDataset, ImageEntry, ImageFormat, Split, open};
+use folo_data::{BBox, FileDataset, ImageEntry, Split};
 use folo_test_support::TestDir;
 use folo_vision::assign::{TalConfig, assign, assign_weighted, pseudo_gt_weight};
 use folo_vision::boxes::Xyxy;
@@ -22,7 +21,7 @@ use folo_vision::model::HeadMode;
 use folo_vision::model::v2::{FoloV2Config, FoloV2Model, iou_quality_loss};
 use folo_vision::{TrainConfig, TrainData, TrainOptions, Trainer};
 
-use crate::common::{EventLog, assert_ckpts_eq, f32s, run_and_assert_resume_bit_exact, train_opts};
+use crate::common::{EventLog, assert_ckpts_eq, f32s, run_and_assert_resume_bit_exact, train_opts, write_soft_yolo_dataset};
 use crate::{micro_config, run_dir};
 
 #[test]
@@ -88,46 +87,26 @@ fn soft_weighted_tal_and_loss_hand_checked_scaling_and_bit_identity() {
         pts.iter().map(|&[px, py]| Xyxy::new(px - 10.0, py - 10.0, px + 10.0, py + 10.0)).collect();
     let tal = TalConfig::default();
     let a_base = assign(&pd_scores, nc, &pd_boxes, &pts, &gt_plain[0].boxes, &gt_plain[0].labels, &tal);
-    let a_ones = assign_weighted(
-        &pd_scores,
-        nc,
-        &pd_boxes,
-        &pts,
-        &gt_plain[0].boxes,
-        &gt_plain[0].labels,
-        Some(&[1.0, 1.0]),
-        2.0,
-        &tal,
+    let run_aw = |w: &[f32], gamma: f32| {
+        assign_weighted(
+            &pd_scores,
+            nc,
+            &pd_boxes,
+            &pts,
+            &gt_plain[0].boxes,
+            &gt_plain[0].labels,
+            Some(w),
+            gamma,
+            &tal,
+        )
+    };
+    assert_eq!(run_aw(&[1.0, 1.0], 2.0), a_base);
+    assert_eq!(run_aw(&[0.2, 0.7], 0.0), a_base);
+    let a_mix = run_aw(&[1.0, 0.5], 2.0);
+    assert_eq!(
+        (&a_mix.fg_mask, &a_mix.target_gt, &a_mix.target_labels, &a_mix.target_bboxes),
+        (&a_base.fg_mask, &a_base.target_gt, &a_base.target_labels, &a_base.target_bboxes)
     );
-    let a_g0 = assign_weighted(
-        &pd_scores,
-        nc,
-        &pd_boxes,
-        &pts,
-        &gt_plain[0].boxes,
-        &gt_plain[0].labels,
-        Some(&[0.2, 0.7]),
-        0.0,
-        &tal,
-    );
-    assert_eq!(a_ones, a_base);
-    assert_eq!(a_g0, a_base);
-
-    let a_mix = assign_weighted(
-        &pd_scores,
-        nc,
-        &pd_boxes,
-        &pts,
-        &gt_plain[0].boxes,
-        &gt_plain[0].labels,
-        Some(&[1.0, 0.5]),
-        2.0,
-        &tal,
-    );
-    assert_eq!(a_mix.fg_mask, a_base.fg_mask);
-    assert_eq!(a_mix.target_gt, a_base.target_gt);
-    assert_eq!(a_mix.target_labels, a_base.target_labels);
-    assert_eq!(a_mix.target_bboxes, a_base.target_bboxes);
     let (mut saw_gt0, mut saw_gt1) = (false, false);
     for idx in 0..a {
         if a_base.fg_mask[idx] {
@@ -349,54 +328,7 @@ fn startup_warns_for_missing_or_unit_training_scores_even_if_validation_has_scor
 #[test]
 fn trainer_soft_weights_end_to_end_determinism_fast_path_and_resume() {
     let ds_dir = TestDir::new("soft-train-ds");
-    write_yolo(
-        &SyntheticConfig {
-            images: 8,
-            val_fraction: 0.25,
-            imgsz: 64,
-            seed: 91,
-            classes: vec!["circle".into(), "square".into()],
-            ..Default::default()
-        },
-        ds_dir.path(),
-        ImageFormat::Png,
-    )
-    .unwrap();
-
-    // Open plain first so we can capture the exact unweighted training checkpoint at gamma=0.0.
-    let plain_loaded = open(ds_dir.path()).unwrap();
-    let plain_td = TrainData {
-        train: Arc::new(plain_loaded.train.clone()),
-        val: Arc::new(plain_loaded.val.clone()),
-        classes: plain_loaded.classes.clone(),
-    };
-
-    // Write soft_scores.jsonl: half real (1.0), half pseudo (0.35).
-    let mut lines = String::new();
-    let (mut soft, mut total) = (0, 0);
-    for (idx, entry) in plain_loaded.train.entries().iter().enumerate() {
-        let name = entry.image.file_name().unwrap().to_str().unwrap();
-        let is_pseudo = idx % 2 == 1;
-        total += entry.boxes.len();
-        if is_pseudo {
-            soft += entry.boxes.len();
-        }
-        let score = if is_pseudo { 0.35f32 } else { 1.0f32 };
-        let scores: Vec<f32> = vec![score; entry.boxes.len()];
-        lines.push_str(&format!(
-            "{{\"file\":\"{name}\",\"is_pseudo\":{is_pseudo},\"scores\":{}}}\n",
-            serde_json::to_string(&scores).unwrap()
-        ));
-    }
-    std::fs::write(ds_dir.join("soft_scores.jsonl"), lines).unwrap();
-
-    let soft_loaded = open(ds_dir.path()).unwrap();
-    assert!(soft_loaded.train.entries().iter().any(|e| e.weights.is_some()));
-    let soft_td = TrainData {
-        train: Arc::new(soft_loaded.train.clone()),
-        val: Arc::new(soft_loaded.val.clone()),
-        classes: soft_loaded.classes.clone(),
-    };
+    let (plain_td, soft_td, soft, total) = write_soft_yolo_dataset(ds_dir.path(), 8, 0.25, 91, 0.35);
 
     // 1. gamma = 0.0 on soft-scored dataset is BIT-IDENTICAL to unweighted dataset!
     let cfg_g0 = TrainConfig { batch: 2, nbs: 4, ..micro_config(1) };

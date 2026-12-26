@@ -31,11 +31,15 @@ struct Capture {
 }
 
 impl Capture {
-    /// Sample one position from each stratum of the flattened output grid.
-    /// Store im2col rows in filter order, with zero padding at the boundary.
-    fn record(&mut self, name: &str, x: &Tensor, k: usize, stride: usize) -> NResult<()> {
-        let (b, c, h, w) = x.dims4()?;
-        let n = (h / stride) * (w / stride);
+    fn write_stratified(
+        &mut self,
+        name: &str,
+        x: &Tensor,
+        b: usize,
+        n: usize,
+        row_elems: usize,
+        mut emit: impl FnMut(&[f32], usize, usize, &mut Vec<u8>),
+    ) -> NResult<()> {
         let take = self.fill.min(n);
         let path = self.dir.join(format!("{name}.x"));
         let fail = |source| Error::Io { path: path.display().to_string(), source };
@@ -46,30 +50,39 @@ impl Capture {
             }
         };
         let x = x.to_device(Device::Cpu)?.to_vec::<f32>()?;
-        let mut data = Vec::with_capacity(take * c * k * k * 2);
+        let mut data = Vec::with_capacity(take * row_elems * 2);
         for m in 0..b {
             data.clear();
             let mut state = (self.count + m) as u64 + 7713;
             for t in 0..take {
                 state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
                 let idx = (t * n + ((state >> 32) as usize % n)) / take;
-                let y = (idx / (w / stride)) * stride;
-                let z = (idx % (w / stride)) * stride;
-                for ch in 0..c {
-                    let map = &x[(m * c + ch) * h * w..][..h * w];
-                    for j in 0..k {
-                        let row = (y + j).wrapping_sub(k / 2);
-                        for l in 0..k {
-                            let col = (z + l).wrapping_sub(k / 2);
-                            let v = if row < h && col < w { map[row * w + col] } else { 0. };
-                            data.extend_from_slice(&f16::from_f32(v).to_le_bytes());
-                        }
-                    }
-                }
+                emit(&x, m, idx, &mut data);
             }
             writer.write_all(&data).map_err(fail)?;
         }
         Ok(())
+    }
+
+    /// Sample one position from each stratum of the flattened output grid.
+    /// Store im2col rows in filter order, with zero padding at the boundary.
+    fn record(&mut self, name: &str, x: &Tensor, k: usize, stride: usize) -> NResult<()> {
+        let (b, c, h, w) = x.dims4()?;
+        let n = (h / stride) * (w / stride);
+        self.write_stratified(name, x, b, n, c * k * k, |xv, m, idx, data| {
+            let (y, z) = ((idx / (w / stride)) * stride, (idx % (w / stride)) * stride);
+            for ch in 0..c {
+                let map = &xv[(m * c + ch) * h * w..][..h * w];
+                for j in 0..k {
+                    let row = (y + j).wrapping_sub(k / 2);
+                    for l in 0..k {
+                        let col = (z + l).wrapping_sub(k / 2);
+                        let v = if row < h && col < w { map[row * w + col] } else { 0. };
+                        data.extend_from_slice(&f16::from_f32(v).to_le_bytes());
+                    }
+                }
+            }
+        })
     }
 
     /// Sample one token from each stratum of `[B, N, C]` for 2-D linear projections (e.g. AIFI).
@@ -78,31 +91,11 @@ impl Capture {
             .dims()
             .try_into()
             .map_err(|_| Error::Invalid(format!("record_tokens: expected [B, N, C], got {:?}", x.dims())))?;
-        let take = self.fill.min(n);
-        let path = self.dir.join(format!("{name}.x"));
-        let fail = |source| Error::Io { path: path.display().to_string(), source };
-        let writer = match self.out.entry(name.to_owned()) {
-            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::hash_map::Entry::Vacant(e) => {
-                e.insert(BufWriter::with_capacity(256 * 1024, File::create_new(&path).map_err(fail)?))
+        self.write_stratified(name, x, b, n, c, |xv, m, idx, data| {
+            for &v in &xv[(m * n + idx) * c..][..c] {
+                data.extend_from_slice(&f16::from_f32(v).to_le_bytes());
             }
-        };
-        let x = x.to_device(Device::Cpu)?.to_vec::<f32>()?;
-        let mut data = Vec::with_capacity(take * c * 2);
-        for m in 0..b {
-            data.clear();
-            let mut state = (self.count + m) as u64 + 7713;
-            for t in 0..take {
-                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                let idx = (t * n + ((state >> 32) as usize % n)) / take;
-                let row = &x[(m * n + idx) * c..][..c];
-                for &v in row {
-                    data.extend_from_slice(&f16::from_f32(v).to_le_bytes());
-                }
-            }
-            writer.write_all(&data).map_err(fail)?;
-        }
-        Ok(())
+        })
     }
 }
 impl Exec for Capture {

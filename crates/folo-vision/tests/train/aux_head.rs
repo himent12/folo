@@ -57,40 +57,26 @@ fn aux_head_trains_resumes_bit_exact_and_has_zero_inference_overhead() {
     let pred = Predictor::open(&best, pcfg(64, 0.001, 300)).unwrap();
     assert_eq!(pred.detector().num_parameters(), baseline_fused_params);
 
-    // 4. `aux_head_gain = 0.0` produces bit-identical checkpoint to a baseline run with default `aux_head_gain`.
-    let (dir_zero_a, dir_zero_b) = (dir.join("zero-a"), dir.join("zero-b"));
-    let cfg_zero = tiny_v2_cfg(1, 0.0);
-    Trainer::new(cfg_zero.clone(), data.clone(), train_opts(Some(&dir_zero_a)).0).unwrap().run().unwrap();
-    let mut t_zero = Trainer::new(cfg_zero, data.clone(), train_opts(Some(&dir_zero_b)).0).unwrap();
-    assert!(t_zero.aux_head().is_none());
-    t_zero.run().unwrap();
-    assert_ckpts_eq(
-        &dir_zero_a.join("weights/last.folo"),
-        &dir_zero_b.join("weights/last.folo"),
-        "aux_head_gain=0.0 baseline parity",
-    );
-    assert!(
-        ModelFile::open(dir_zero_a.join("weights/last.folo")).unwrap().names(Namespace::AuxHead).is_empty()
-    );
-    // And `aux_head_gain = 0.3` actually changes the learned backbone weights relative to `aux_head_gain = 0.0`
-    // under the exact same 1-epoch schedule, seed, and data.
-    let dir_aux_1 = dir.join("aux-1ep");
-    Trainer::new(tiny_v2_cfg(1, 0.3), data.clone(), train_opts(Some(&dir_aux_1)).0).unwrap().run().unwrap();
-    let det_zero = Detector::open(dir_zero_a.join("weights/last.folo")).unwrap();
-    let det_aux_1 = Detector::open(dir_aux_1.join("weights/last.folo")).unwrap();
+    let (dir_zero_a, dir_zero_b, dir_aux_1) = (dir.join("zero-a"), dir.join("zero-b"), dir.join("aux-1ep"));
+    let run1 = |gain: f32, d: &std::path::Path| {
+        let mut t = Trainer::new(tiny_v2_cfg(1, gain), data.clone(), train_opts(Some(d)).0).unwrap();
+        assert_eq!(t.aux_head().is_some(), gain > 0.0);
+        t.run().unwrap();
+        d.join("weights/last.folo")
+    };
+    let (za, zb, a1) = (run1(0.0, &dir_zero_a), run1(0.0, &dir_zero_b), run1(0.3, &dir_aux_1));
+    assert_ckpts_eq(&za, &zb, "aux_head_gain=0.0 baseline parity");
+    assert!(ModelFile::open(&za).unwrap().names(Namespace::AuxHead).is_empty());
+    let (det_zero, det_aux_1) = (Detector::open(&za).unwrap(), Detector::open(&a1).unwrap());
     assert_ne!(
         module_bits(&det_zero),
         module_bits(&det_aux_1),
-        "aux_head_gain=0.3 must change learned weights over an equal 1-epoch baseline"
+        "aux_head_gain=0.3 must change learned weights"
     );
-    let backbone_bits = |d: &Detector| {
+    let bb = |d: &Detector| {
         module_bits(d).into_iter().filter(|(n, _, _)| n.starts_with("backbone.")).collect::<Vec<_>>()
     };
-    assert_ne!(
-        backbone_bits(&det_zero),
-        backbone_bits(&det_aux_1),
-        "aux_head_gain=0.3 must change learned backbone weights over an equal 1-epoch baseline"
-    );
+    assert_ne!(bb(&det_zero), bb(&det_aux_1), "aux_head_gain=0.3 must change learned backbone weights");
 
     // 5. Transfer learning (`--weights`) with `aux_head_gain = 0.3` attaches fresh AuxBackboneHead cleanly.
     let xfer_dir = dir.join("transfer");

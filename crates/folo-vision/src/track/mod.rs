@@ -654,40 +654,38 @@ mod tests {
         // Verify non-mutating forecast(h) matches exact cloned multi-step Kalman rollout.
         let before_active = trk_ref.active_tracks();
         let before_vel = trk_ref.track_velocity(1).unwrap();
-        assert!(before_vel.0 > 7.0 && before_vel.1.abs() < 1e-3);
-        let f0 = trk_ref.forecast(0, true);
-        assert_eq!(f0, before_active);
         let f3 = trk_ref.forecast(3, false);
-        assert_eq!(trk_ref.active_tracks(), before_active, "forecast must not mutate tracker state");
-        assert_eq!(trk_ref.frame_id(), 5);
-        assert_eq!(f3.len(), 2);
-        assert!(f3[0].bbox.x1 > before_active[0].bbox.x1 + 20.0);
-        assert!(f3[1].bbox.x1 < before_active[1].bbox.x1 - 10.0);
+        assert!(
+            before_vel.0 > 7.0
+                && before_vel.1.abs() < 1e-3
+                && trk_ref.forecast(0, true) == before_active
+                && trk_ref.active_tracks() == before_active
+                && trk_ref.frame_id() == 5
+                && f3.len() == 2
+                && f3[0].bbox.x1 > before_active[0].bbox.x1 + 20.0
+                && f3[1].bbox.x1 < before_active[1].bbox.x1 - 10.0
+        );
 
         // Drop track 1 while keeping track 2 visible -> track 1 enters coasting_tracks().
-        let only_two = [det(200.0 - 5.0 * 5.0, 120.0, 230.0 - 5.0 * 5.0, 160.0, 0.88, 1)];
+        let only_two = [det(175.0, 120.0, 205.0, 160.0, 0.88, 1)];
         let a = trk_ref.update(&only_two);
-        let b = trk_priors.update_with_priors(&only_two, &[]);
-        assert_eq!(a, b);
-        assert_eq!(a.len(), 1);
-        let coast = trk_ref.coasting_tracks();
-        assert_eq!(coast.len(), 1);
-        assert_eq!((coast[0].track.track_id, coast[0].time_since_update), (1, 1));
-        assert_eq!(trk_ref.forecast(2, false).len(), 1);
-        let with_lost = trk_ref.forecast(2, true);
-        assert_eq!(with_lost.len(), 2);
-        assert_eq!(with_lost[0].track_id, 1);
+        assert!(a == trk_priors.update_with_priors(&only_two, &[]) && a.len() == 1);
+        let (coast, with_lost) = (trk_ref.coasting_tracks(), trk_ref.forecast(2, true));
+        assert!(
+            coast.len() == 1
+                && (coast[0].track.track_id, coast[0].time_since_update) == (1, 1)
+                && trk_ref.forecast(2, false).len() == 1
+                && with_lost.len() == 2
+                && with_lost[0].track_id == 1
+        );
 
         // External prior steers association across a sudden jump that linear Kalman misses.
-        let jump_box = Xyxy::new(10.0, 50.0, 40.0, 90.0);
         let jump_det = det(10.0, 50.0, 40.0, 90.0, 0.90, 0);
-        let ref_after = trk_ref.update(&[jump_det]);
-        assert_ne!(ref_after[0].track_id, 1, "linear Kalman should spawn a new ID on large jump");
-        let guided_after = trk_priors.update_with_priors(
+        assert_ne!(trk_ref.update(&[jump_det])[0].track_id, 1);
+        let guided = trk_priors.update_with_priors(
             &[jump_det],
-            &[TrackPriorBox { track_id: 1, predicted_bbox: jump_box, trust: 0.9 }],
+            &[TrackPriorBox { track_id: 1, predicted_bbox: jump_det.bbox, trust: 0.9 }],
         );
-        assert_eq!(guided_after.len(), 1);
-        assert_eq!(guided_after[0].track_id, 1, "prior-guided tracker must preserve track_id 1");
+        assert!(guided.len() == 1 && guided[0].track_id == 1);
     }
 }

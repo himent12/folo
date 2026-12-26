@@ -127,3 +127,82 @@ fn activate_mhc_fdr(m: &FoloV2Model, rng: &mut CoreRng, mix: f32, proj: f32) {
         }
     }
 }
+
+pub(crate) fn onnx_python() -> Option<std::path::PathBuf> {
+    if let Some(p) = std::env::var_os("FOLO_ONNX_PYTHON") {
+        return Some(p.into());
+    }
+    let venv = std::env::var_os("FOLO_ONNX_VENV")
+        .map_or_else(|| std::path::PathBuf::from("D:/folo-venvs/onnx"), std::path::PathBuf::from);
+    ["Scripts/python.exe", "bin/python"].iter().map(|p| venv.join(p)).find(|p| p.is_file())
+}
+
+pub(crate) fn f32_host(t: &Tensor) -> Vec<f32> {
+    let t = if t.dtype() == DType::F32 { t.clone() } else { t.to_dtype(DType::F32).unwrap() };
+    let t = if t.device().is_cpu() { t } else { t.to_device(folo_core::Device::Cpu).unwrap() };
+    f32s(&t)
+}
+
+#[track_caller]
+pub(crate) fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    assert!(a.iter().chain(b).all(|v| v.is_finite()), "non-finite value in parity comparison");
+    a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+}
+
+pub(crate) fn run_v2_both_heads(
+    m: &FoloV2Model,
+    x: &Tensor,
+) -> (folo_vision::model::v2::HeadOutputV2, folo_vision::model::v2::HeadOutputV2) {
+    let _g = no_grad();
+    (m.forward_head(x, HeadMode::O2m).unwrap(), m.forward_head(x, HeadMode::O2o).unwrap())
+}
+
+#[track_caller]
+pub(crate) fn assert_v2_heads_close(
+    a: &(folo_vision::model::v2::HeadOutputV2, folo_vision::model::v2::HeadOutputV2),
+    b: &(folo_vision::model::v2::HeadOutputV2, folo_vision::model::v2::HeadOutputV2),
+    tol: f32,
+    tag: &str,
+) {
+    assert_rel_close(&f32_host(&a.0.box_raw), &f32_host(&b.0.box_raw), tol, &format!("{tag} o2m.box"));
+    assert_rel_close(&f32_host(&a.0.cls_raw), &f32_host(&b.0.cls_raw), tol, &format!("{tag} o2m.cls"));
+    if let (Some(ia), Some(ib)) = (&a.0.iou_raw, &b.0.iou_raw) {
+        assert_rel_close(&f32_host(ia), &f32_host(ib), tol, &format!("{tag} o2m.iou"));
+    }
+    assert_rel_close(&f32_host(&a.1.box_raw), &f32_host(&b.1.box_raw), tol, &format!("{tag} o2o.box"));
+    assert_rel_close(&f32_host(&a.1.cls_raw), &f32_host(&b.1.cls_raw), tol, &format!("{tag} o2o.cls"));
+    if let (Some(ia), Some(ib)) = (&a.1.iou_raw, &b.1.iou_raw) {
+        assert_rel_close(&f32_host(ia), &f32_host(ib), tol, &format!("{tag} o2o.iou"));
+    }
+}
+
+#[track_caller]
+pub(crate) fn check_v2_int8_fake_quant_parity(
+    m: &mut FoloV2Model,
+    imgs: &[Tensor],
+    x: &Tensor,
+    tol: f32,
+    tag: &str,
+) -> folo_vision::model::quant::Calibration {
+    use folo_vision::model::quant::{FakeQuant, Method, calibrate_v2};
+    let cal = calibrate_v2(m, || imgs.iter().cloned().map(Ok), Method::MinMax).unwrap();
+    let fq_feats = {
+        let _g = no_grad();
+        FakeQuant::new(&cal).features_v2(m, x).unwrap()
+    };
+    m.set_int8(Some(cal.clone())).unwrap();
+    let int8_feats = {
+        let _g = no_grad();
+        m.forward_features(x).unwrap()
+    };
+    for (lvl, (a, b)) in fq_feats.iter().zip(&int8_feats).enumerate() {
+        let d = max_abs_diff(&f32s(a), &f32s(b));
+        assert!(d < tol, "{tag} level {lvl} diff={d}");
+    }
+    cal
+}
+
+pub(crate) fn nn_err<T>(r: folo_nn::Result<T>) -> folo_core::Result<T> {
+    r.map_err(|e| folo_core::Error::Autograd(e.to_string()))
+}

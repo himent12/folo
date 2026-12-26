@@ -146,6 +146,12 @@ pub(crate) fn snapshot_class_outputs(state: &[(String, Tensor)]) -> Result<HashM
     Ok(snap)
 }
 
+fn restore_one(dst: &Tensor, buf: &CpuStorage) -> Result<()> {
+    let restored = cpu_storage_to_tensor(buf.clone(), dst.shape())?.to_device(dst.device())?;
+    dst.copy_from(&restored)?;
+    Ok(())
+}
+
 /// Restore a saved fresh snapshot back onto `state` (used when `dst_nc == src_nc` with differing
 /// class lists and zero matched classes).
 pub(crate) fn restore_class_outputs(
@@ -155,8 +161,7 @@ pub(crate) fn restore_class_outputs(
     let _g = no_grad();
     for (name, dst) in state {
         if let Some(buf) = fresh.get(name) {
-            let restored = cpu_storage_to_tensor(buf.clone(), dst.shape())?.to_device(dst.device())?;
-            dst.copy_from(&restored)?;
+            restore_one(dst, buf)?;
         }
     }
     Ok(())
@@ -236,8 +241,7 @@ pub(crate) fn apply_class_row_transfer(
         }
         let Some(src_key) = resolve_file_key(name) else {
             if let Some(buf) = fresh_snapshot.and_then(|s| s.get(name)) {
-                let restored = cpu_storage_to_tensor(buf.clone(), dst.shape())?.to_device(dst.device())?;
-                dst.copy_from(&restored)?;
+                restore_one(dst, buf)?;
             }
             continue;
         };
@@ -249,8 +253,7 @@ pub(crate) fn apply_class_row_transfer(
             || src_info.shape[1..] != dst_dims[1..]
         {
             if let Some(buf) = fresh_snapshot.and_then(|s| s.get(name)) {
-                let restored = cpu_storage_to_tensor(buf.clone(), dst.shape())?.to_device(dst.device())?;
-                dst.copy_from(&restored)?;
+                restore_one(dst, buf)?;
             }
             continue;
         }
@@ -265,26 +268,23 @@ pub(crate) fn apply_class_row_transfer(
         };
         let row_len: usize = dst_dims[1..].iter().product();
         copy_matched_rows(&mut dst_buf, &src_buf, row_len, &pairs);
-        let merged = cpu_storage_to_tensor(dst_buf, dst.shape())?.to_device(dst.device())?;
-        dst.copy_from(&merged)?;
+        restore_one(dst, &dst_buf)?;
         tensors_sliced += 1;
     }
 
     Ok(ClassTransferReport { matched_classes: pairs.len(), target_classes: dst_nc, tensors_sliced })
 }
 
+fn copy_rows<T: Copy>(d: &mut [T], s: &[T], row_len: usize, pairs: &[(usize, usize)]) {
+    for &(di, si) in pairs {
+        d[di * row_len..(di + 1) * row_len].copy_from_slice(&s[si * row_len..(si + 1) * row_len]);
+    }
+}
+
 fn copy_matched_rows(dst: &mut CpuStorage, src: &CpuStorage, row_len: usize, pairs: &[(usize, usize)]) {
     match (dst, src) {
-        (CpuStorage::F32(d), CpuStorage::F32(s)) => {
-            for &(di, si) in pairs {
-                d[di * row_len..(di + 1) * row_len].copy_from_slice(&s[si * row_len..(si + 1) * row_len]);
-            }
-        }
-        (CpuStorage::F16(d), CpuStorage::F16(s)) => {
-            for &(di, si) in pairs {
-                d[di * row_len..(di + 1) * row_len].copy_from_slice(&s[si * row_len..(si + 1) * row_len]);
-            }
-        }
+        (CpuStorage::F32(d), CpuStorage::F32(s)) => copy_rows(d, s, row_len, pairs),
+        (CpuStorage::F16(d), CpuStorage::F16(s)) => copy_rows(d, s, row_len, pairs),
         _ => unreachable!("apply_class_row_transfer checked F32/F16 dtype match"),
     }
 }

@@ -57,15 +57,12 @@ fn folo2_trainer_default_recipe_ema_and_bit_exact_resume() {
     let data = synth_train_data(&ds);
     let (dir_a, dir_b) = (TestDir::new("folo2-e2e-cont"), TestDir::new("folo2-e2e-resume"));
     let cfg = TrainConfig {
-        device: "cpu".into(),
-        epochs: 2,
         batch: 2,
         nbs: 4,
-        imgsz: 64,
         warmup_epochs: 1.0,
         workers: 1,
         augment: AugmentConfig { close_mosaic: 1, ..Default::default() },
-        ..TrainConfig::for_arch("folo2-n")
+        ..TrainConfig { device: "cpu".into(), epochs: 2, imgsz: 64, ..TrainConfig::for_arch("folo2-n") }
     };
     let (log_a, log_b2) = run_and_assert_resume_bit_exact_with(
         cfg.clone(),
@@ -90,7 +87,8 @@ fn folo2_trainer_default_recipe_ema_and_bit_exact_resume() {
 
     // Explicit AdamW bit-exact resume on v2
     let (da_w, db_w) = (TestDir::new("folo2-adamw-cont"), TestDir::new("folo2-adamw-resume"));
-    let cfg_w = TrainConfig { optimizer: OptimizerChoice::Adamw, cautious_wd: false, lr0: 1e-3, ..cfg };
+    let cfg_w =
+        TrainConfig { optimizer: OptimizerChoice::Adamw, cautious_wd: false, lr0: 1e-3, ..cfg.clone() };
     run_and_assert_resume_bit_exact_with(
         cfg_w,
         &data,
@@ -110,22 +108,18 @@ fn folo2_trainer_default_recipe_ema_and_bit_exact_resume() {
     );
 
     // Legacy auto_rule=3 -> AdamW, explicit cautious_wd with AdamW rejected
-    let r3_cfg = TrainConfig {
-        auto_rule: 3,
-        epochs: 1,
-        batch: 2,
-        nbs: 4,
-        imgsz: 64,
-        workers: 1,
-        device: "cpu".into(),
-        ..TrainConfig::for_arch("folo2-n")
-    };
-    let r3_tr = Trainer::new(r3_cfg, data.clone(), train_opts(None).0).unwrap();
+    let r3_tr = Trainer::new(
+        TrainConfig { auto_rule: 3, epochs: 1, ..cfg.clone() },
+        data.clone(),
+        train_opts(None).0,
+    )
+    .unwrap();
     assert!(
         r3_tr.optimizer().kind == OptimKind::AdamW
             && (r3_tr.run_config()["optimizer"]["weight_decay"].as_f64().unwrap() - 0.0005).abs() < 1e-12
     );
     let adam_cfg = TrainConfig {
+        cautious_wd: true,
         epochs: 1,
         batch: 2,
         nbs: 4,
@@ -134,7 +128,7 @@ fn folo2_trainer_default_recipe_ema_and_bit_exact_resume() {
         device: "cpu".into(),
         ..TrainConfig::for_arch_and_optimizer("folo2-n", OptimizerChoice::Adamw)
     };
-    assert!(Trainer::new(TrainConfig { cautious_wd: true, ..adam_cfg }, data, train_opts(None).0).is_err());
+    assert!(Trainer::new(adam_cfg, data, train_opts(None).0).is_err());
 }
 
 #[test]
@@ -236,23 +230,23 @@ fn folo2_iou_head_supervision_validation_and_legacy_spec2_round_trip() {
         augment: AugmentConfig::none(),
         ..f2_cfg(1, HeadMode::O2m)
     };
+    let run_iou = |mut tr: Trainer, before: &[f32]| {
+        assert!(
+            tr.model_v2().unwrap().config().iou_head
+                && tr.run().unwrap().status == RunStatus::Completed
+                && before != iou_w0(tr.model_v2().unwrap()).as_slice()
+        );
+    };
     save_v2_iou_seed_checkpoint(&ckpt_path, &train_cfg, &td);
-    let mut resumed =
-        Trainer::resume(&ckpt_path, td, train_opts(Some(&dir)).0, ResumeOverrides::default()).unwrap();
-    assert!(
-        resumed.model_v2().unwrap().config().iou_head
-            && resumed.run().unwrap().status == RunStatus::Completed
-            && iou_w_before != iou_w0(resumed.model_v2().unwrap())
+    run_iou(
+        Trainer::resume(&ckpt_path, td, train_opts(Some(&dir)).0, ResumeOverrides::default()).unwrap(),
+        &iou_w_before,
     );
     let mut ft_opts = train_opts(None).0;
     ft_opts.weights = Some(iou_path);
-    let mut ft = Trainer::new(train_cfg, synth_train_data(&ds_cfg), ft_opts).unwrap();
+    let ft = Trainer::new(train_cfg, synth_train_data(&ds_cfg), ft_opts).unwrap();
     let ft_before = iou_w0(ft.model_v2().unwrap());
-    assert!(
-        ft.model_v2().unwrap().config().iou_head
-            && ft.run().unwrap().status == RunStatus::Completed
-            && ft_before != iou_w0(ft.model_v2().unwrap())
-    );
+    run_iou(ft, &ft_before);
 
     // Legacy spec=2 save/load/export/onnx/int8/resume round-trip
     let x = rand_img_tensor(1, 64, 64, 99);

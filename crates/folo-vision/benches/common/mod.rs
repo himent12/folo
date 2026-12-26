@@ -172,18 +172,8 @@ pub fn range_summary(v: &[f64]) -> String {
     format!("{:.3} ({:.3}-{:.3})", s[s.len() / 2], s[0], s[s.len() - 1])
 }
 
-pub fn time_ms<T>(warm: usize, iters: usize, mut f: impl FnMut() -> T) -> Stats {
-    for _ in 0..warm {
-        black_box(f());
-    }
-    let mut times = Vec::with_capacity(iters);
-    for _ in 0..iters {
-        let t0 = Instant::now();
-        let r = black_box(f());
-        times.push(ms(t0.elapsed()));
-        drop(r);
-    }
-    stats_f64(&mut times)
+pub fn time_ms<T>(warm: usize, iters: usize, f: impl FnMut() -> T) -> Stats {
+    time_ms_last(warm, iters, f).0
 }
 
 pub fn time_ms_last<T>(warm: usize, iters: usize, mut f: impl FnMut() -> T) -> (Stats, T) {
@@ -345,6 +335,10 @@ pub fn synth_image(w: u32, h: u32, seed: u64) -> Image {
     rand_image(&mut CoreRng::seed(seed), w, h)
 }
 
+pub fn mixed_shape(i: usize) -> (u32, u32) {
+    [(1280, 720), (720, 1280), (640, 480), (640, 640)][i % 4]
+}
+
 pub fn list_image_paths(dir: impl AsRef<Path>, cap: usize) -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
         .expect("FOLO_BENCH_IMAGES")
@@ -395,45 +389,45 @@ fn warmup_x() -> Tensor {
     Tensor::rand_uniform([1, 3, 640, 640], 0.0, 1.0, &mut CoreRng::seed(2))
 }
 
-pub fn build_fused_v1_n() -> (FoloModel, Tensor) {
-    let c = ModelConfig { bn_momentum: 0.999, ..ModelConfig::new("n", 80).expect("config") };
-    let (mut m, x_cal) = (FoloModel::with_rng(c, &mut CoreRng::seed(1)).expect("model"), warmup_x());
-    let _ = {
-        let _g = no_grad();
-        m.forward(&x_cal).expect("warmup")
+macro_rules! def_synth_n {
+    ($build:ident, $cal:ident, $cfg:ident, $model:ident, $cal_fn:path, $sens_fn:ident) => {
+        pub fn $build() -> ($model, Tensor) {
+            let c = $cfg { bn_momentum: 0.999, ..$cfg::new("n", 80).expect("config") };
+            let (mut m, x_cal) = ($model::with_rng(c, &mut CoreRng::seed(1)).expect("model"), warmup_x());
+            let _ = {
+                let _g = no_grad();
+                m.forward(&x_cal).expect("warmup")
+            };
+            m.fuse().expect("fuse");
+            (m, x_cal)
+        }
+        pub fn $cal() -> ($model, Calibration) {
+            let (m, x_cal) = $build();
+            let cal = $cal_fn(&m, || std::iter::once(Ok(x_cal.clone())), Method::Percentile { p: 1e-4 })
+                .expect("cal")
+                .$sens_fn(&m, SensitivityPolicy::default())
+                .expect("sens");
+            (m, cal)
+        }
     };
-    m.fuse().expect("fuse");
-    (m, x_cal)
 }
 
-pub fn calibrate_v1_n() -> (FoloModel, Calibration) {
-    let (m, x_cal) = build_fused_v1_n();
-    let cal = quant::calibrate(&m, || std::iter::once(Ok(x_cal.clone())), Method::Percentile { p: 1e-4 })
-        .expect("cal")
-        .with_sensitivity_f32(&m, SensitivityPolicy::default())
-        .expect("sens");
-    (m, cal)
-}
-
-pub fn build_fused_v2_n() -> (FoloV2Model, Tensor) {
-    let c = FoloV2Config { bn_momentum: 0.999, ..FoloV2Config::new("n", 80).expect("v2 cfg") };
-    let (mut m, x_cal) = (FoloV2Model::with_rng(c, &mut CoreRng::seed(1)).expect("v2 model"), warmup_x());
-    let _ = {
-        let _g = no_grad();
-        m.forward(&x_cal).expect("v2 warmup")
-    };
-    m.fuse().expect("v2 fuse");
-    (m, x_cal)
-}
-
-pub fn calibrate_v2_n() -> (FoloV2Model, Calibration) {
-    let (m, x_cal) = build_fused_v2_n();
-    let cal = quant::calibrate_v2(&m, || std::iter::once(Ok(x_cal.clone())), Method::Percentile { p: 1e-4 })
-        .expect("v2 cal")
-        .with_sensitivity_f32_v2(&m, SensitivityPolicy::default())
-        .expect("v2 sens");
-    (m, cal)
-}
+def_synth_n!(
+    build_fused_v1_n,
+    calibrate_v1_n,
+    ModelConfig,
+    FoloModel,
+    quant::calibrate,
+    with_sensitivity_f32
+);
+def_synth_n!(
+    build_fused_v2_n,
+    calibrate_v2_n,
+    FoloV2Config,
+    FoloV2Model,
+    quant::calibrate_v2,
+    with_sensitivity_f32_v2
+);
 
 pub fn layer_times(model: &FoloModel, x: &Tensor, warm: usize, iters: usize, with_min: bool) {
     let n = LAYER_NAMES.len();

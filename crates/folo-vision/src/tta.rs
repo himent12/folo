@@ -244,20 +244,22 @@ impl<'a> ScaledViews<'a> {
         Ok((Self { model, images, uploaded }, ms))
     }
 
-    /// Each input needs at most one more pass. Group images by scale, moving
-    /// their resident handles. On OOM discard future uploads as well, so the
-    /// host retry can reclaim the complete batch.
-    pub(crate) fn finish_selected(
+    fn finish_selected_with<T>(
         self,
         choices: &[Option<usize>],
         views: paired::ViewSet,
-        nms: &NmsOverride,
-    ) -> Result<Vec<Option<Prediction>>> {
+        mut run_slot: impl FnMut(
+            &mut ScaledViews<'_>,
+            u32,
+            bool,
+            &mut Option<Vec<Option<Tensor>>>,
+        ) -> Result<Vec<T>>,
+    ) -> Result<Vec<Option<T>>> {
         assert_eq!(self.images.len(), choices.len());
         let mut pending = self.uploaded.map(|all| {
             all.into_iter().zip(choices).map(|(t, slot)| slot.is_some().then_some(t)).collect::<Vec<_>>()
         });
-        let mut out: Vec<_> = (0..choices.len()).map(|_| None).collect();
+        let mut out: Vec<Option<T>> = (0..choices.len()).map(|_| None).collect();
         for (slot, (size, mirror)) in views.iter().enumerate().skip(views.fixed_count()) {
             let ids: Vec<_> =
                 choices.iter().enumerate().filter_map(|(i, &s)| (s == Some(slot)).then_some(i)).collect();
@@ -269,13 +271,27 @@ impl<'a> ScaledViews<'a> {
                 .as_mut()
                 .map(|all| ids.iter().map(|&i| all[i].take().expect("one extra pass")).collect());
             let mut pass = ScaledViews { model: self.model, images: &images, uploaded };
-            let rows = pass.run_releasing(false, [size; 2], nms, mirror.is_some(), || pending = None)?;
+            let rows = run_slot(&mut pass, size, mirror.is_some(), &mut pending)?;
             assert_eq!(ids.len(), rows.len());
             for (i, row) in ids.into_iter().zip(rows) {
                 out[i] = Some(row);
             }
         }
         Ok(out)
+    }
+
+    /// Each input needs at most one more pass. Group images by scale, moving
+    /// their resident handles. On OOM discard future uploads as well, so the
+    /// host retry can reclaim the complete batch.
+    pub(crate) fn finish_selected(
+        self,
+        choices: &[Option<usize>],
+        views: paired::ViewSet,
+        nms: &NmsOverride,
+    ) -> Result<Vec<Option<Prediction>>> {
+        self.finish_selected_with(choices, views, |pass, size, mirror, pending| {
+            pass.run_releasing(false, [size; 2], nms, mirror, || *pending = None)
+        })
     }
 
     /// Run both unflipped and horizontally mirrored passes for every image's selected extra slot.
@@ -285,30 +301,12 @@ impl<'a> ScaledViews<'a> {
         views: paired::ViewSet,
         nms: &NmsOverride,
     ) -> Result<Vec<Option<(Prediction, Prediction)>>> {
-        assert_eq!(self.images.len(), choices.len());
-        let mut pending = self.uploaded.map(|all| {
-            all.into_iter().zip(choices).map(|(t, slot)| slot.is_some().then_some(t)).collect::<Vec<_>>()
-        });
-        let mut out: Vec<_> = (0..choices.len()).map(|_| None).collect();
-        for (slot, (size, _)) in views.iter().enumerate().skip(views.fixed_count()) {
-            let ids: Vec<_> =
-                choices.iter().enumerate().filter_map(|(i, &s)| (s == Some(slot)).then_some(i)).collect();
-            if ids.is_empty() {
-                continue;
-            }
-            let images: Vec<_> = ids.iter().map(|&i| self.images[i]).collect();
-            let uploaded = pending
-                .as_mut()
-                .map(|all| ids.iter().map(|&i| all[i].take().expect("one extra pass")).collect());
-            let mut pass = ScaledViews { model: self.model, images: &images, uploaded };
-            let orig = pass.run_releasing(false, [size; 2], nms, false, || pending = None)?;
-            let flip = pass.run_releasing(false, [size; 2], nms, true, || pending = None)?;
-            assert_eq!((ids.len(), orig.len()), (flip.len(), ids.len()));
-            for ((i, a), b) in ids.into_iter().zip(orig).zip(flip) {
-                out[i] = Some((a, b));
-            }
-        }
-        Ok(out)
+        self.finish_selected_with(choices, views, |pass, size, _, pending| {
+            let orig = pass.run_releasing(false, [size; 2], nms, false, || *pending = None)?;
+            let flip = pass.run_releasing(false, [size; 2], nms, true, || *pending = None)?;
+            assert_eq!(orig.len(), flip.len());
+            Ok(orig.into_iter().zip(flip).collect())
+        })
     }
 
     pub(crate) fn run(

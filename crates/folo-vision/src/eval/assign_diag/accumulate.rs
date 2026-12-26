@@ -4,15 +4,14 @@ use folo_core::{DType, Device, Error, Result, Tensor, no_grad};
 
 use super::{AssignDiagAccumulator, dfl_ceiling_iou};
 use crate::assign::{
-    Pick, PowOp, apply_stal_fallback, candidate_box, candidate_metric_stal, iou_plain, is_stal_small,
-    keep_topk, level_candidate_rect, nearest_anchors_grid, nearest_anchors_to_center, nwd_box, nwd_lambda,
-    resolve_flat_picks, stal_min_matches, stal_nwd_scale, validate_grid,
+    PowOp, candidate_metric_stal, iou_plain, is_stal_small, level_candidate_rect, nearest_anchors_grid,
+    nearest_anchors_to_center, nwd_box, nwd_lambda, stal_min_matches, stal_nwd_scale, validate_grid,
 };
 use crate::boxes::Xyxy;
 use crate::decode::{Anchors, sigmoid};
 use crate::eval::tiny::size_bucket_index;
 use crate::loss::ImageTargets;
-use crate::loss::assignment::{all_finite, box_is_finite, decode_masked_channel_major, decode_single_anchor};
+use crate::loss::assignment::{ImageTalDiag, all_finite, run_image_tal};
 use crate::model::v2::HeadOutputV2;
 use crate::model::v2::iou::fuse_one_cls_iou;
 
@@ -226,165 +225,22 @@ impl AssignDiagAccumulator {
 
         let n_g = gt.boxes.len();
         let tal = &self.cfg.tal;
-        let inputs_finite = batch_inputs_finite;
-
-        // Candidate mask + per-GT candidate lists matching `assign_batch` bit-for-bit.
-        let mut mask = vec![0u8; n_a];
-        let (mut min_a, mut max_a) = (n_a, 0usize);
-        let ok_grid = tal_fin
-            && train_boxes
-                .iter()
-                .all(|bx| box_is_finite(bx) && box_is_finite(&candidate_box(bx, tal.min_box_size)));
-        let mut per_gt_cands: Vec<Vec<u32>> = Vec::with_capacity(n_g);
-        if let Some(lvls) = grid.filter(|_| ok_grid) {
-            for bx in &train_boxes {
-                let cb = candidate_box(bx, tal.min_box_size);
-                let mut list = Vec::new();
-                for lvl in lvls {
-                    let r = level_candidate_rect(&cb, tal.eps, lvl);
-                    if !r.is_empty() {
-                        min_a = min_a.min(r.start + r.y0 * r.width + r.x0);
-                        max_a = max_a.max(r.start + (r.y1 - 1) * r.width + r.x1);
-                        for y in r.y0..r.y1 {
-                            let row = r.start + y * r.width;
-                            mask[row + r.x0..row + r.x1].fill(1);
-                            for x in r.x0..r.x1 {
-                                list.push((row + x) as u32);
-                            }
-                        }
-                    }
-                }
-                per_gt_cands.push(list);
-            }
-        } else {
-            for bx in &train_boxes {
-                let cb = candidate_box(bx, tal.min_box_size);
-                let mut list = Vec::new();
-                for (a, p) in pts_px.iter().enumerate() {
-                    if cb.contains_point(p[0], p[1], tal.eps) {
-                        mask[a] = 1;
-                        min_a = min_a.min(a);
-                        max_a = max_a.max(a + 1);
-                        list.push(a as u32);
-                    }
-                }
-                per_gt_cands.push(list);
-            }
-        }
-
         let stal_min_k = if tal.stal_min_px > 0.0 { stal_min_matches(tal) } else { 0 };
-        let probe_k = if tal.stal_min_px > 0.0 { (stal_min_k + 6).min(n_a) } else { 0 };
-        let mut stal_nearest: Vec<Vec<u32>> = Vec::with_capacity(n_g);
-        if tal.stal_min_px > 0.0 {
-            for bx in &train_boxes {
-                if is_stal_small(bx, tal.stal_min_px) {
-                    let near = match grid.filter(|_| ok_grid) {
-                        Some(lvls) => nearest_anchors_grid(bx, lvls, probe_k),
-                        None => nearest_anchors_to_center(bx, pts_px, probe_k),
-                    };
-                    for &a in &near {
-                        let ai = a as usize;
-                        mask[ai] = 1;
-                        min_a = min_a.min(ai);
-                        max_a = max_a.max(ai + 1);
-                    }
-                    stal_nearest.push(near);
-                } else {
-                    stal_nearest.push(Vec::new());
-                }
-            }
-        }
-
-        let pd_px = if min_a < max_a && inputs_finite {
-            let mut buf = vec![Xyxy::default(); max_a - min_a];
-            decode_masked_channel_major(reg, anchors, self.cfg.reg_max, &mask[min_a..max_a], min_a, &mut buf);
-            buf
-        } else {
-            Vec::new()
-        };
-
-        let mut cand_counts = vec![0usize; n_g];
-        let mut topk_counts = vec![0usize; n_g];
-        let mut pre_stal_counts = vec![0usize; n_g];
-        let mut resolved = Vec::new();
-
-        if inputs_finite && n_a > 0 && tal.topk > 0 && min_a < max_a {
-            let (alpha_op, beta_op) = (PowOp::from_exp(tal.alpha), PowOp::from_exp(tal.beta));
-            let mut cands = Vec::new();
-            let mut flat = Vec::with_capacity(n_g.saturating_mul(tal.topk.min(n_a)));
-            for g in 0..n_g {
-                let (gt_box, c) = (&train_boxes[g], gt.labels[g] as usize);
-                let (cls_row, lam) = (&logits[c * n_a..(c + 1) * n_a], nwd_lambda(gt_box, tal.nwd_weight));
-                let stal_c = if is_stal_small(gt_box, tal.stal_min_px) {
-                    stal_nwd_scale(tal.stal_min_px)
-                } else {
-                    0.0
-                };
-                cands.clear();
-                for &a in &per_gt_cands[g] {
-                    let ai = a as usize;
-                    let (m, u) = candidate_metric_stal(
-                        gt_box,
-                        &pd_px[ai - min_a],
-                        sigmoid(cls_row[ai]),
-                        lam,
-                        tal.nwd_weight,
-                        stal_c,
-                        alpha_op,
-                        beta_op,
-                    );
-                    cands.push(Pick { anchor: a, m, u });
-                }
-                if stal_c > 0.0 && cands.len() < stal_min_k {
-                    for &a in stal_nearest[g].iter().take(stal_min_k) {
-                        if !cands.iter().any(|p| p.anchor == a) {
-                            let ai = a as usize;
-                            let (m, u) = candidate_metric_stal(
-                                gt_box,
-                                &pd_px[ai - min_a],
-                                sigmoid(cls_row[ai]),
-                                lam,
-                                tal.nwd_weight,
-                                stal_c,
-                                alpha_op,
-                                beta_op,
-                            );
-                            cands.push(Pick { anchor: a, m, u });
-                        }
-                    }
-                }
-                cand_counts[g] = cands.len();
-                keep_topk(&mut cands, tal.topk);
-                topk_counts[g] = cands.len();
-                flat.extend(cands.iter().map(|p| (p.anchor, g as u32, p.m, p.u)));
-            }
-            resolved = resolve_flat_picks(n_g, flat, tal);
-            for p in &resolved {
-                pre_stal_counts[p.gt] += 1;
-            }
-            if tal.stal_min_px > 0.0 {
-                apply_stal_fallback(
-                    &mut resolved,
-                    n_a,
-                    &train_boxes,
-                    |a| {
-                        if a >= min_a && a < max_a && mask[a] != 0 {
-                            pd_px[a - min_a]
-                        } else {
-                            decode_single_anchor(reg, anchors, self.cfg.reg_max, a)
-                        }
-                    },
-                    |g, k| {
-                        if k <= stal_nearest[g].len() {
-                            stal_nearest[g][..k].to_vec()
-                        } else {
-                            nearest_anchors_to_center(&train_boxes[g], pts_px, k)
-                        }
-                    },
-                    tal,
-                );
-            }
-        }
+        let mut diag = ImageTalDiag::default();
+        let outcome = run_image_tal(
+            reg,
+            logits,
+            anchors,
+            grid,
+            Some(pts_px),
+            tal_fin,
+            self.cfg.reg_max,
+            &train_boxes,
+            &gt.labels,
+            tal,
+            Some(&mut diag),
+        );
+        let ok_grid = outcome.ok_grid;
 
         // Gather final positives per GT and record positive-level metrics.
         let mut final_counts = vec![0usize; n_g];
@@ -393,18 +249,14 @@ impl AssignDiagAccumulator {
         let (alpha_op, beta_op) = (PowOp::from_exp(tal.alpha), PowOp::from_exp(tal.beta));
         let edges = self.cfg.size_edges_px;
 
-        for pos in &resolved {
+        for pos in &outcome.resolved {
             let g = pos.gt;
             let a = pos.anchor as usize;
             let c = gt.labels[g] as usize;
             let bkt = size_bucket_index(&gt.boxes[g], edges);
             final_counts[g] += 1;
 
-            let pd_box = if a >= min_a && a < max_a && mask[a] != 0 && !pd_px.is_empty() {
-                pd_px[a - min_a]
-            } else {
-                decode_single_anchor(reg, anchors, self.cfg.reg_max, a)
-            };
+            let pd_box = outcome.pd_box(reg, anchors, self.cfg.reg_max, a);
             let tgt_box = &train_boxes[g];
             let plain_iou = iou_plain(tgt_box, &pd_box);
             let nwd = nwd_box(tgt_box, &pd_box, 12.8);
@@ -513,10 +365,10 @@ impl AssignDiagAccumulator {
             if let Some(a0) = near_one {
                 visit_local(a0);
             }
-            for &a in &per_gt_cands[g] {
+            for &a in &diag.per_gt_cands[g] {
                 visit_local(a);
             }
-            if let Some(sn) = stal_nearest.get(g) {
+            if let Some(sn) = diag.stal_nearest.get(g) {
                 for &a in sn.iter().take(stal_min_k) {
                     visit_local(a);
                 }
@@ -527,10 +379,10 @@ impl AssignDiagAccumulator {
                 _ => None,
             };
 
-            let stolen = tal.topk2 != Some(0) && topk_counts[g] > 0 && pre_stal_counts[g] == 0;
-            let rescued = final_counts[g] > pre_stal_counts[g];
+            let stolen = tal.topk2 != Some(0) && diag.topk_counts[g] > 0 && diag.pre_stal_counts[g] == 0;
+            let rescued = final_counts[g] > diag.pre_stal_counts[g];
             let starved = final_counts[g] == 0;
-            let zero_cands = cand_counts[g] == 0;
+            let zero_cands = diag.cand_counts[g] == 0;
             let cls_pass = local_max_cls >= conf;
             let fused_pass = local_max_fused >= conf;
 

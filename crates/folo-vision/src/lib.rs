@@ -56,6 +56,8 @@ pub mod precompile;
 pub mod predict;
 pub mod preset;
 mod readout;
+#[cfg(test)]
+pub(crate) mod test_util;
 pub mod tile;
 pub mod track;
 pub mod train;
@@ -92,3 +94,7 @@ pub use train::{
     auto_batch_plan, probe_batch_size,
 };
 pub use tta::{PredictOptions, TtaConfig};
+
+pub(crate) fn is_zero_f32(v: &f32) -> bool {
+    *v == 0.0
+}

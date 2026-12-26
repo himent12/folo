@@ -8,10 +8,6 @@ use serde::{Deserialize, Serialize};
 /// `G * A` above which candidate scoring runs in parallel over gts.
 const PAR_WORK: usize = 1 << 17;
 
-fn is_zero_f32(v: &f32) -> bool {
-    *v == 0.0
-}
-
 /// Assigner hyper-parameters. Defaults are `docs/MODEL.md` §7.3's.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -35,7 +31,7 @@ pub struct TalConfig {
     /// Small-Target-Aware Label Assignment (STAL) scale threshold in input pixels (`0.0` = disabled).
     /// Ground-truth boxes with `sqrt(w * h) < stal_min_px` receive NWD-backed similarity and guaranteed
     /// nearest-center fallback matches so tiny objects are never starved of positive gradients.
-    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    #[serde(default, skip_serializing_if = "crate::is_zero_f32")]
     pub stal_min_px: f32,
 }
 
@@ -271,13 +267,23 @@ pub(crate) fn candidate_metric_stal(
     (alpha.apply(score) * beta.apply(u), u)
 }
 
+fn top_k_ranked_anchors(mut ranked: Vec<(f32, u32)>, k: usize) -> Vec<u32> {
+    let cmp = |x: &(f32, u32), y: &(f32, u32)| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1));
+    if ranked.len() > k {
+        ranked.select_nth_unstable_by(k - 1, cmp);
+        ranked.truncate(k);
+    }
+    ranked.sort_unstable_by(cmp);
+    ranked.into_iter().map(|(_, a)| a).collect()
+}
+
 /// Up to `k` anchor indices closest to `gt`'s center by squared Euclidean distance (ties broken by index).
 pub(crate) fn nearest_anchors_to_center(gt: &Xyxy, anchor_points: &[[f32; 2]], k: usize) -> Vec<u32> {
     if k == 0 || anchor_points.is_empty() {
         return Vec::new();
     }
     let (cx, cy) = (0.5 * (gt.x1 + gt.x2), 0.5 * (gt.y1 + gt.y2));
-    let mut ranked: Vec<(f32, u32)> = anchor_points
+    let ranked = anchor_points
         .iter()
         .enumerate()
         .map(|(a, p)| {
@@ -285,12 +291,7 @@ pub(crate) fn nearest_anchors_to_center(gt: &Xyxy, anchor_points: &[[f32; 2]], k
             (dx * dx + dy * dy, a as u32)
         })
         .collect();
-    if ranked.len() > k {
-        ranked.select_nth_unstable_by(k - 1, |x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
-        ranked.truncate(k);
-    }
-    ranked.sort_unstable_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
-    ranked.into_iter().map(|(_, a)| a).collect()
+    top_k_ranked_anchors(ranked, k)
 }
 
 /// O(1)-per-level nearest-anchor lookup on regular FPN grids matching [`nearest_anchors_to_center`].
@@ -319,12 +320,7 @@ pub(crate) fn nearest_anchors_grid(gt: &Xyxy, grid: &[GridLevel], k: usize) -> V
             }
         }
     }
-    if ranked.len() > k {
-        ranked.select_nth_unstable_by(k - 1, |x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
-        ranked.truncate(k);
-    }
-    ranked.sort_unstable_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
-    ranked.into_iter().map(|(_, a)| a).collect()
+    top_k_ranked_anchors(ranked, k)
 }
 
 /// Post-conflict STAL guarantee: lifts zero-scored small-target positives and rescues any small GT

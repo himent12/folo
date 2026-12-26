@@ -343,14 +343,8 @@ mod tests {
         ];
         let (cb, cc) = cpu.forward([&cpu_in[0], &cpu_in[1], &cpu_in[2]]).unwrap();
         let (gb, gc) = gpu.forward([&gpu_in[0], &gpu_in[1], &gpu_in[2]]).unwrap();
-
-        let assert_close = |a: &[f32], b: &[f32], tol: f32, tag: &str| {
-            assert_eq!(a.len(), b.len(), "{tag} len");
-            let max = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
-            assert!(max <= tol, "{tag}: max diff {max} > {tol}");
-        };
-        assert_close(&cb.to_vec::<f32>().unwrap(), &gb.to_vec::<f32>().unwrap(), 2e-4, "aux_box_raw");
-        assert_close(&cc.to_vec::<f32>().unwrap(), &gc.to_vec::<f32>().unwrap(), 2e-4, "aux_cls_raw");
+        crate::test_util::assert_tensors_close(&cb, &gb, 2e-4, "aux_box_raw");
+        crate::test_util::assert_tensors_close(&cc, &gc, 2e-4, "aux_cls_raw");
 
         let anchors = crate::decode::make_anchors(64, 64, &[8, 16, 32], 0.5);
         let targets = tiny_targets();
@@ -358,20 +352,19 @@ mod tests {
         let l_gpu = detection_loss(&gb, &gc, &anchors, &targets, &LossConfig::default()).unwrap();
         assert!((l_cpu.total_value - l_gpu.total_value).abs() < 2e-3);
 
-        let g_cpu = l_cpu.total.backward().unwrap();
-        let g_gpu = l_gpu.total.backward().unwrap();
+        let (g_cpu, g_gpu) = (l_cpu.total.backward().unwrap(), l_gpu.total.backward().unwrap());
         for i in 0..3 {
-            assert_close(
-                &g_cpu.get(&cpu_in[i]).unwrap().to_vec::<f32>().unwrap(),
-                &g_gpu.get(&gpu_in[i]).unwrap().to_vec::<f32>().unwrap(),
+            crate::test_util::assert_tensors_close(
+                g_cpu.get(&cpu_in[i]).unwrap(),
+                g_gpu.get(&gpu_in[i]).unwrap(),
                 5e-3,
                 &format!("input_grad[{i}]"),
             );
         }
         for ((name, cp), (_, gp)) in cpu.named_parameters().into_iter().zip(gpu.named_parameters()) {
-            assert_close(
-                &g_cpu.get(&cp).unwrap().to_vec::<f32>().unwrap(),
-                &g_gpu.get(&gp).unwrap().to_vec::<f32>().unwrap(),
+            crate::test_util::assert_tensors_close(
+                g_cpu.get(&cp).unwrap(),
+                g_gpu.get(&gp).unwrap(),
                 5e-3,
                 &format!("param_grad[{name}]"),
             );

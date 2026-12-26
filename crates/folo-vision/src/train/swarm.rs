@@ -149,28 +149,21 @@ impl Trainer {
         let t0 = Instant::now();
         let _guard = no_grad();
         let swarm = self.swarm.as_ref().expect("swarm");
-        let mut tensors: Vec<_> = self
-            .model
-            .named_tensors()
-            .into_iter()
-            .filter(|nt| nt.tensor.dtype().is_float())
-            .map(|nt| (nt.name, nt.tensor))
-            .collect();
-        if let Some(ad) = &self.distill_adapters {
+        let mut tensors = Vec::new();
+        let mut push_floats = |m: &dyn Module| {
             tensors.extend(
-                ad.named_tensors()
+                m.named_tensors()
                     .into_iter()
                     .filter(|nt| nt.tensor.dtype().is_float())
                     .map(|nt| (nt.name, nt.tensor)),
             );
+        };
+        push_floats(&self.model);
+        if let Some(ad) = &self.distill_adapters {
+            push_floats(ad);
         }
         if let Some(aux) = &self.aux_head {
-            tensors.extend(
-                aux.named_tensors()
-                    .into_iter()
-                    .filter(|nt| nt.tensor.dtype().is_float())
-                    .map(|nt| (nt.name, nt.tensor)),
-            );
+            push_floats(aux);
         }
         let mut stats = None;
         if let Some(l) = &loss {

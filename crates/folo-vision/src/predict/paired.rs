@@ -87,6 +87,32 @@ impl Predictor {
         Ok((predictions, chosen))
     }
 
+    fn view_nms_override(&self) -> (NmsConfig, NmsConfig, NmsOverride) {
+        let final_nms = self.nms_config(None);
+        let view_nms = ViewPair::view_nms(&final_nms);
+        let ov = NmsOverride {
+            conf: Some(ConfOverride {
+                conf: view_nms.conf,
+                conf_inclusive: view_nms.conf_inclusive,
+                per_class_conf: view_nms.per_class_conf.clone(),
+            }),
+            max_det: Some(view_nms.max_det),
+        };
+        (final_nms, view_nms, ov)
+    }
+
+    fn timed_run<T>(
+        timing: &mut [f64; 3],
+        inv_n: f64,
+        run: impl FnOnce() -> Result<T>,
+        preds: impl FnOnce(&T) -> Vec<&Prediction>,
+    ) -> Result<T> {
+        let start = Instant::now();
+        let out = run()?;
+        add_preds_timing(timing, preds(&out), ms(start) * inv_n);
+        Ok(out)
+    }
+
     pub(super) fn run_chunks_hflip(
         &self,
         imgs: &[&Image],
@@ -98,39 +124,21 @@ impl Predictor {
         if imgs.is_empty() {
             return Ok(Vec::new());
         }
-        for img in imgs {
-            check_image(img)?;
-        }
-        let final_nms = self.nms_config(None);
-        let view = ViewPair::view_nms(&final_nms);
-        let ov = NmsOverride {
-            conf: Some(ConfOverride {
-                conf: view.conf,
-                conf_inclusive: view.conf_inclusive,
-                per_class_conf: view.per_class_conf,
-            }),
-            max_det: Some(view.max_det),
-        };
-        let inv_n = 1. / imgs.len() as f64;
-        let mut timing = [0.0f64; 3];
+        imgs.iter().try_for_each(|im| check_image(im))?;
+        let (final_nms, _, ov) = self.view_nms_override();
+        let (inv_n, mut timing) = (1. / imgs.len() as f64, [0.0f64; 3]);
+        let run_pair =
+            |timing: &mut [f64; 3], mut f: Box<dyn FnMut(bool) -> Result<Vec<Prediction>>>| -> Result<_> {
+                let orig = Self::timed_run(timing, inv_n, || f(false), |v| v.iter().collect())?;
+                let flip = Self::timed_run(timing, inv_n, || f(true), |v| v.iter().collect())?;
+                Ok((orig, flip))
+            };
         let (mut orig, flipped) = if !edges && !self.device().is_cpu() {
             let (mut batch, up_ms) = ScaledViews::new(self, imgs, 2)?;
             timing[0] += up_ms * inv_n;
-            let s0 = Instant::now();
-            let orig = batch.run_canvas(rect, target, &ov, false)?;
-            add_preds_timing(&mut timing, &orig, ms(s0) * inv_n);
-            let s1 = Instant::now();
-            let flipped = batch.run_canvas(rect, target, &ov, true)?;
-            add_preds_timing(&mut timing, &flipped, ms(s1) * inv_n);
-            (orig, flipped)
+            run_pair(&mut timing, Box::new(move |m| batch.run_canvas(rect, target, &ov, m)))?
         } else {
-            let s0 = Instant::now();
-            let orig = self.run_chunks(imgs, rect, target, Some(&ov), false, edges)?;
-            add_preds_timing(&mut timing, &orig, ms(s0) * inv_n);
-            let s1 = Instant::now();
-            let flipped = self.run_chunks(imgs, rect, target, Some(&ov), true, edges)?;
-            add_preds_timing(&mut timing, &flipped, ms(s1) * inv_n);
-            (orig, flipped)
+            run_pair(&mut timing, Box::new(|m| self.run_chunks(imgs, rect, target, Some(&ov), m, edges)))?
         };
         let t_merge = Instant::now();
         for (a, b) in orig.iter_mut().zip(&flipped) {
@@ -138,45 +146,31 @@ impl Predictor {
         }
         timing[2] += ms(t_merge) * inv_n;
         let timing = Timing::new(timing[0], timing[1], timing[2]);
-        for p in &mut orig {
-            p.timing = timing;
-        }
+        orig.iter_mut().for_each(|p| p.timing = timing);
         Ok(orig)
     }
 
     fn predict_views(&self, imgs: &[Image], views: ViewSet) -> Result<(Vec<Prediction>, Vec<Option<usize>>)> {
         self.check_edge_table(false)?;
-        if self.cfg.tta_hflip {
-            return self.predict_views_hflip(imgs, views);
-        }
         if imgs.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
-        for img in imgs {
-            check_image(img)?;
+        imgs.iter().try_for_each(check_image)?;
+        if self.cfg.tta_hflip {
+            return self.predict_views_hflip(imgs, views);
         }
-
-        let final_nms = self.nms_config(None);
-        let view = ViewPair::view_nms(&final_nms);
-        let ov = NmsOverride {
-            conf: Some(ConfOverride {
-                conf: view.conf,
-                conf_inclusive: view.conf_inclusive,
-                per_class_conf: view.per_class_conf,
-            }),
-            max_det: Some(view.max_det),
-        };
-        let refs: Vec<_> = imgs.iter().collect();
-        let inv_n = 1. / imgs.len() as f64;
+        let (final_nms, _, ov) = self.view_nms_override();
+        let (refs, inv_n) = (imgs.iter().collect::<Vec<_>>(), 1. / imgs.len() as f64);
         let (mut batch, upload_ms) = ScaledViews::new(self, &refs, views.count())?;
-        let mut timing = [upload_ms * inv_n, 0., 0.];
-        let mut passes = Vec::with_capacity(views.count());
-        let fixed = views.fixed_count();
+        let (mut timing, mut passes, fixed) =
+            ([upload_ms * inv_n, 0., 0.], Vec::with_capacity(views.count()), views.fixed_count());
         for (side, mirror) in views.iter().take(fixed) {
-            let start = Instant::now();
-            let results = batch.run(false, side, &ov, mirror.is_some())?;
-            add_preds_timing(&mut timing, &results, ms(start) * inv_n);
-            passes.push(results);
+            passes.push(Self::timed_run(
+                &mut timing,
+                inv_n,
+                || batch.run(false, side, &ov, mirror.is_some()),
+                |v| v.iter().collect(),
+            )?);
         }
         let (used, extra) = if let Some(depth) = views.decide_after() {
             let start = Instant::now();
@@ -190,9 +184,12 @@ impl Predictor {
                 })
                 .collect();
             timing[2] += ms(start) * inv_n;
-            let start = Instant::now();
-            let extra = batch.finish_selected(&used, views, &ov)?;
-            add_preds_timing(&mut timing, extra.iter().flatten(), ms(start) * inv_n);
+            let extra = Self::timed_run(
+                &mut timing,
+                inv_n,
+                || batch.finish_selected(&used, views, &ov),
+                |v| v.iter().flatten().collect(),
+            )?;
             (used, extra)
         } else {
             drop(batch);
@@ -214,9 +211,8 @@ impl Predictor {
             x.detections = views.merge(&x.detections, other, [x.width, x.height], &final_nms);
         }
         timing[2] += ms(start) * inv_n;
-        for p in &mut output {
-            p.timing = Timing::new(timing[0], timing[1], timing[2]);
-        }
+        let t = Timing::new(timing[0], timing[1], timing[2]);
+        output.iter_mut().for_each(|p| p.timing = t);
         Ok((output, used))
     }
 
@@ -225,36 +221,24 @@ impl Predictor {
         imgs: &[Image],
         views: ViewSet,
     ) -> Result<(Vec<Prediction>, Vec<Option<usize>>)> {
-        if imgs.is_empty() {
-            return Ok((Vec::new(), Vec::new()));
-        }
-        for img in imgs {
-            check_image(img)?;
-        }
-
-        let final_nms = self.nms_config(None);
-        let view_nms = ViewPair::view_nms(&final_nms);
-        let ov = NmsOverride {
-            conf: Some(ConfOverride {
-                conf: view_nms.conf,
-                conf_inclusive: view_nms.conf_inclusive,
-                per_class_conf: view_nms.per_class_conf.clone(),
-            }),
-            max_det: Some(view_nms.max_det),
-        };
-        let refs: Vec<_> = imgs.iter().collect();
-        let inv_n = 1. / imgs.len() as f64;
+        let (final_nms, view_nms, ov) = self.view_nms_override();
+        let (refs, inv_n) = (imgs.iter().collect::<Vec<_>>(), 1. / imgs.len() as f64);
         let (mut batch, upload_ms) = ScaledViews::new(self, &refs, views.count() * 2)?;
-        let mut timing = [upload_ms * inv_n, 0., 0.];
-        let fixed = views.fixed_count();
+        let (mut timing, fixed) = ([upload_ms * inv_n, 0., 0.], views.fixed_count());
         let mut passes: Vec<(Vec<Prediction>, Vec<Prediction>)> = Vec::with_capacity(fixed);
         for (side, _) in views.iter().take(fixed) {
-            let s0 = Instant::now();
-            let orig = batch.run(false, side, &ov, false)?;
-            add_preds_timing(&mut timing, &orig, ms(s0) * inv_n);
-            let s1 = Instant::now();
-            let flip = batch.run(false, side, &ov, true)?;
-            add_preds_timing(&mut timing, &flip, ms(s1) * inv_n);
+            let orig = Self::timed_run(
+                &mut timing,
+                inv_n,
+                || batch.run(false, side, &ov, false),
+                |v| v.iter().collect(),
+            )?;
+            let flip = Self::timed_run(
+                &mut timing,
+                inv_n,
+                || batch.run(false, side, &ov, true),
+                |v| v.iter().collect(),
+            )?;
             passes.push((orig, flip));
         }
         let (used, extra) = if let Some(depth) = views.decide_after() {
@@ -277,50 +261,48 @@ impl Predictor {
                 })
                 .collect();
             timing[2] += ms(start) * inv_n;
-            let start = Instant::now();
-            let extra = batch.finish_selected_hflip(&used, views, &ov)?;
-            add_preds_timing(
+            let extra = Self::timed_run(
                 &mut timing,
-                extra.iter().flatten().flat_map(|(a, b)| [a, b]),
-                ms(start) * inv_n,
-            );
+                inv_n,
+                || batch.finish_selected_hflip(&used, views, &ov),
+                |v| v.iter().flatten().flat_map(|(a, b)| [a, b]).collect(),
+            )?;
             (used, extra)
         } else {
             drop(batch);
             (Vec::new(), Vec::new())
         };
         let start = Instant::now();
-        let mut output = Vec::with_capacity(imgs.len());
-        for (i, img) in imgs.iter().enumerate() {
-            let size = [img.width, img.height];
-            let pick = |slot: usize, flip_orient: bool| -> Option<&[Detection]> {
-                let want_mirror = (slot % 2 == 1) ^ flip_orient;
-                if slot < fixed {
-                    let pair = &passes[slot];
-                    Some(if want_mirror { &pair.1[i].detections } else { &pair.0[i].detections })
-                } else if used[i] == Some(slot) {
-                    let pair = extra[i].as_ref().expect("chosen view");
-                    Some(if want_mirror { &pair.1.detections } else { &pair.0.detections })
-                } else {
-                    None
+        let mut output: Vec<Prediction> = imgs
+            .iter()
+            .enumerate()
+            .map(|(i, img)| {
+                let pick = |slot: usize, flip_orient: bool| -> Option<&[Detection]> {
+                    let want_mirror = (slot % 2 == 1) ^ flip_orient;
+                    if slot < fixed {
+                        Some(if want_mirror {
+                            &passes[slot].1[i].detections
+                        } else {
+                            &passes[slot].0[i].detections
+                        })
+                    } else if used[i] == Some(slot) {
+                        let pair = extra[i].as_ref().expect("chosen view");
+                        Some(if want_mirror { &pair.1.detections } else { &pair.0.detections })
+                    } else {
+                        None
+                    }
+                };
+                Prediction {
+                    width: img.width,
+                    height: img.height,
+                    detections: views.merge_hflip(pick, [img.width, img.height], &view_nms, &final_nms),
+                    timing: Timing::default(),
                 }
-            };
-            let dets_a =
-                views.merge(pick(0, false).expect("first view"), |k| pick(k, false), size, &view_nms);
-            let dets_b = views.merge(pick(0, true).expect("first view"), |k| pick(k, true), size, &view_nms);
-            let detections = merge_hflip(&dets_a, &dets_b, size, &final_nms);
-            output.push(Prediction {
-                width: img.width,
-                height: img.height,
-                detections,
-                timing: Timing::default(),
-            });
-        }
+            })
+            .collect();
         timing[2] += ms(start) * inv_n;
-        let timing = Timing::new(timing[0], timing[1], timing[2]);
-        for p in &mut output {
-            p.timing = timing;
-        }
+        let t = Timing::new(timing[0], timing[1], timing[2]);
+        output.iter_mut().for_each(|p| p.timing = t);
         Ok((output, used))
     }
 }
@@ -330,25 +312,26 @@ mod tests {
     use super::*;
     use crate::model::ModelConfig;
 
-    #[test]
-    fn resident_pair_matches_separate_uploads_with_odd_padding() {
-        let Ok(dev) = folo_gpu::init() else { return };
-        let Some(ctx) = folo_gpu::context_for(dev) else { return };
-        if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
-            return;
-        }
-        let _guard = folo_core::no_grad();
+    fn synth_img((w, h): (u32, u32)) -> Image {
+        Image::from_raw(w, h, (0..w * h * 3).map(|i| (i * 37 + i / 7) as u8).collect()).unwrap()
+    }
+
+    fn test_pred(dev: folo_core::Device) -> Predictor {
         let mut model =
             FoloModel::new(ModelConfig::new("n", 2).unwrap()).unwrap().fused_eval_clone().unwrap();
         model.to_device(dev).unwrap();
+        Predictor::new(model, PredictConfig { imgsz: 64, conf: 0., max_det: 128, ..Default::default() })
+            .unwrap()
+    }
+
+    #[test]
+    fn resident_pair_matches_separate_uploads_with_odd_padding() {
+        let Some(dev) = crate::test_util::test_gpu() else { return };
+        let _guard = folo_core::no_grad();
         // This confidence and cap are unchanged by view_nms, so the old
         // path with a separate reflection after each resize is a control.
-        let cfg = PredictConfig { imgsz: 64, conf: 0., max_det: 128, ..Default::default() };
-        let pred = Predictor::new(model, cfg).unwrap();
-        let images = [(53, 96), (83, 41)].map(|(w, h)| {
-            let data = (0..w * h * 3).map(|i| (i * 37 + i / 7) as u8).collect();
-            Image::from_raw(w, h, data).unwrap()
-        });
+        let pred = test_pred(dev);
+        let images = [(53, 96), (83, 41)].map(synth_img);
         let refs = images.iter().collect::<Vec<_>>();
         let pair = ViewPair::new(64, 96).unwrap();
         let left = pred.run_view(&refs, false, 64, None, false).unwrap();
@@ -356,34 +339,20 @@ mod tests {
         let got = pred.predict_batch_paired(&images, 96).unwrap();
         assert_eq!(got.len(), images.len());
         for (i, p) in got.iter().enumerate() {
-            let a = &left[i];
-            let b = &right[i];
+            let (a, b) = (&left[i], &right[i]);
             let expected =
                 pair.merge(&a.detections, &b.detections, [a.width, a.height], &pred.nms_config(None));
-            assert!(!expected.is_empty());
-            assert_eq!(p.detections, expected);
+            assert!(!expected.is_empty() && p.detections == expected);
         }
     }
 
     #[test]
     fn adaptive_last_pass_selects_the_same_host_and_resident_inputs() {
         let _guard = folo_core::no_grad();
-        let images = [(53, 96), (71, 51), (83, 41)].map(|(w, h)| {
-            let data = (0..w * h * 3).map(|i| (i * 37 + i / 7) as u8).collect();
-            Image::from_raw(w, h, data).unwrap()
-        });
+        let images = [(53, 96), (71, 51), (83, 41)].map(synth_img);
         let refs = images.iter().collect::<Vec<_>>();
-        let gpu = folo_gpu::init().ok().filter(|&dev| {
-            folo_gpu::context_for(dev).is_some_and(|ctx| {
-                ctx.summary().device_type != "Cpu" || std::env::var("FOLO_GPU_TEST_SOFTWARE").is_ok()
-            })
-        });
-        for device in std::iter::once(folo_core::Device::Cpu).chain(gpu) {
-            let mut model =
-                FoloModel::new(ModelConfig::new("n", 2).unwrap()).unwrap().fused_eval_clone().unwrap();
-            model.to_device(device).unwrap();
-            let cfg = PredictConfig { imgsz: 64, conf: 0., max_det: 128, ..Default::default() };
-            let pred = Predictor::new(model, cfg).unwrap();
+        for device in std::iter::once(folo_core::Device::Cpu).chain(crate::test_util::test_gpu()) {
+            let pred = test_pred(device);
             let run = |choice: &[Option<usize>], views| {
                 ScaledViews::new(&pred, &refs, 4)
                     .unwrap()
@@ -397,9 +366,11 @@ mod tests {
             let expected = pred.run_view(&[refs[0], refs[2]], false, 96, None, true).unwrap();
             assert_eq!(selected.len(), 2);
             for (a, b) in selected.iter().zip(&expected) {
-                assert_eq!((a.width, a.height), (b.width, b.height));
-                assert!(!a.detections.is_empty());
-                assert_eq!(a.detections, b.detections);
+                assert!(
+                    (a.width, a.height) == (b.width, b.height)
+                        && !a.detections.is_empty()
+                        && a.detections == b.detections
+                );
             }
             let views = ViewSet::adaptive_pair([32, 64, 96, 128]).unwrap();
             let choices = [Some(2), Some(1), Some(3)];

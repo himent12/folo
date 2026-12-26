@@ -388,32 +388,33 @@ fn sppf_max_step(cur: f32, cand: f32) -> f32 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn sppf_max_avx2(
+    best: std::arch::x86_64::__m256,
+    cand: std::arch::x86_64::__m256,
+) -> std::arch::x86_64::__m256 {
+    use std::arch::x86_64::*;
+    let mask =
+        _mm256_and_ps(_mm256_cmp_ps::<_CMP_NLE_UQ>(cand, best), _mm256_cmp_ps::<_CMP_ORD_Q>(best, best));
+    _mm256_blendv_ps(best, cand, mask)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
 unsafe fn sppf_horiz_interior_avx2(row: &[f32], k: usize, pad: usize, w: usize, dst: &mut [f32]) {
     use std::arch::x86_64::*;
-    let end = w - pad;
+    let (end, rp, dp) = (w - pad, row.as_ptr(), dst.as_mut_ptr());
     let mut x = pad;
-    let rp = row.as_ptr();
-    let dp = dst.as_mut_ptr();
     while x + 8 <= end {
         let mut best = unsafe { _mm256_loadu_ps(rp.add(x - pad)) };
         for t in 1..k {
-            let cand = unsafe { _mm256_loadu_ps(rp.add(x - pad + t)) };
-            let mask = _mm256_and_ps(
-                _mm256_cmp_ps::<_CMP_NLE_UQ>(cand, best),
-                _mm256_cmp_ps::<_CMP_ORD_Q>(best, best),
-            );
-            best = _mm256_blendv_ps(best, cand, mask);
+            best = unsafe { sppf_max_avx2(best, _mm256_loadu_ps(rp.add(x - pad + t))) };
         }
         unsafe { _mm256_storeu_ps(dp.add(x), best) };
         x += 8;
     }
-    while x < end {
-        let mut best = row[x - pad];
-        for t in 1..k {
-            best = sppf_max_step(best, row[x - pad + t]);
-        }
-        dst[x] = best;
-        x += 1;
+    for x in x..end {
+        dst[x] = row[x - pad + 1..x - pad + k].iter().copied().fold(row[x - pad], sppf_max_step);
     }
 }
 
@@ -421,29 +422,17 @@ unsafe fn sppf_horiz_interior_avx2(row: &[f32], k: usize, pad: usize, w: usize, 
 #[target_feature(enable = "avx2")]
 unsafe fn sppf_vert_row_avx2(tmp: &[f32], y0: usize, y1: usize, w: usize, dst: &mut [f32]) {
     use std::arch::x86_64::*;
-    let mut x = 0usize;
-    let tp = tmp.as_ptr();
-    let dp = dst.as_mut_ptr();
+    let (tp, dp, mut x) = (tmp.as_ptr(), dst.as_mut_ptr(), 0usize);
     while x + 8 <= w {
         let mut best = unsafe { _mm256_loadu_ps(tp.add(y0 * w + x)) };
         for r in (y0 + 1)..y1 {
-            let cand = unsafe { _mm256_loadu_ps(tp.add(r * w + x)) };
-            let mask = _mm256_and_ps(
-                _mm256_cmp_ps::<_CMP_NLE_UQ>(cand, best),
-                _mm256_cmp_ps::<_CMP_ORD_Q>(best, best),
-            );
-            best = _mm256_blendv_ps(best, cand, mask);
+            best = unsafe { sppf_max_avx2(best, _mm256_loadu_ps(tp.add(r * w + x))) };
         }
         unsafe { _mm256_storeu_ps(dp.add(x), best) };
         x += 8;
     }
-    while x < w {
-        let mut best = tmp[y0 * w + x];
-        for r in (y0 + 1)..y1 {
-            best = sppf_max_step(best, tmp[r * w + x]);
-        }
-        dst[x] = best;
-        x += 1;
+    for (x, out) in dst.iter_mut().enumerate().skip(x) {
+        *out = ((y0 + 1)..y1).fold(tmp[y0 * w + x], |best, r| sppf_max_step(best, tmp[r * w + x]));
     }
 }
 
@@ -456,54 +445,32 @@ fn sppf_pool_plane_once(src: &[f32], dst: &mut [f32], tmp: &mut [f32], h: usize,
     #[cfg(target_arch = "x86_64")]
     let avx2 = std::arch::is_x86_feature_detected!("avx2");
     for y in 0..h {
-        let row = &src[y * w..(y + 1) * w];
-        let trow = &mut tmp[y * w..(y + 1) * w];
+        let (row, trow) = (&src[y * w..(y + 1) * w], &mut tmp[y * w..(y + 1) * w]);
         let left_end = pad.min(w);
         for (x, out) in trow.iter_mut().enumerate().take(left_end) {
-            let x1 = (x + pad + 1).min(w);
-            let mut best = row[0];
-            for &v in &row[1..x1] {
-                best = sppf_max_step(best, v);
-            }
-            *out = best;
+            *out = row[1..(x + pad + 1).min(w)].iter().copied().fold(row[0], sppf_max_step);
         }
         if w > 2 * pad {
+            let mut handled = false;
             #[cfg(target_arch = "x86_64")]
             if avx2 && w - 2 * pad >= 8 {
                 // SAFETY: AVX2 detected above and `pad..w - pad` stays in-bounds for `row[x - pad..x + pad + 1]`.
                 unsafe { sppf_horiz_interior_avx2(row, k, pad, w, trow) };
-            } else {
-                for x in pad..(w - pad) {
-                    let mut best = row[x - pad];
-                    for &v in &row[x - pad + 1..=x + pad] {
-                        best = sppf_max_step(best, v);
-                    }
-                    trow[x] = best;
-                }
+                handled = true;
             }
-            #[cfg(not(target_arch = "x86_64"))]
-            for x in pad..(w - pad) {
-                let mut best = row[x - pad];
-                for &v in &row[x - pad + 1..=x + pad] {
-                    best = sppf_max_step(best, v);
+            if !handled {
+                for x in pad..(w - pad) {
+                    trow[x] = row[x - pad + 1..=x + pad].iter().copied().fold(row[x - pad], sppf_max_step);
                 }
-                trow[x] = best;
             }
         }
-        let right_start = w.saturating_sub(pad).max(left_end);
-        for (x, out) in trow.iter_mut().enumerate().skip(right_start) {
+        for (x, out) in trow.iter_mut().enumerate().skip(w.saturating_sub(pad).max(left_end)) {
             let x0 = x.saturating_sub(pad);
-            let mut best = row[x0];
-            for &v in &row[x0 + 1..w] {
-                best = sppf_max_step(best, v);
-            }
-            *out = best;
+            *out = row[x0 + 1..w].iter().copied().fold(row[x0], sppf_max_step);
         }
     }
     for y in 0..h {
-        let y0 = y.saturating_sub(pad);
-        let y1 = (y + pad + 1).min(h);
-        let drow = &mut dst[y * w..(y + 1) * w];
+        let (y0, y1, drow) = (y.saturating_sub(pad), (y + pad + 1).min(h), &mut dst[y * w..(y + 1) * w]);
         #[cfg(target_arch = "x86_64")]
         if avx2 && w >= 8 {
             // SAFETY: AVX2 detected above and `y0 < y1 <= h`, `tmp.len() >= h * w`, `drow.len() == w`.
@@ -511,11 +478,7 @@ fn sppf_pool_plane_once(src: &[f32], dst: &mut [f32], tmp: &mut [f32], h: usize,
             continue;
         }
         for (x, out) in drow.iter_mut().enumerate() {
-            let mut best = tmp[y0 * w + x];
-            for r in (y0 + 1)..y1 {
-                best = sppf_max_step(best, tmp[r * w + x]);
-            }
-            *out = best;
+            *out = ((y0 + 1)..y1).fold(tmp[y0 * w + x], |best, r| sppf_max_step(best, tmp[r * w + x]));
         }
     }
 }
@@ -524,14 +487,20 @@ fn sppf_pool_plane_once(src: &[f32], dst: &mut [f32], tmp: &mut [f32], h: usize,
 /// in one pass (bit-exact with three chained `max_pool2d(k, 1, k/2)` calls, including `NaN` and `-0.0`).
 fn sppf_max_pool_f32(y0: &Tensor, k: usize) -> Result<[Tensor; 3]> {
     let (b, c, h, w) = y0.dims4()?;
-    let hw = h * w;
-    let total = b * c * hw;
+    let (hw, total) = (h * w, b * c * h * w);
     if total == 0 {
-        return Ok([Tensor::zeros([b, c, h, w]), Tensor::zeros([b, c, h, w]), Tensor::zeros([b, c, h, w])]);
+        return Ok(std::array::from_fn(|_| Tensor::zeros([b, c, h, w])));
     }
-    let mut y1 = folo_core::cpu::take_buffer(total);
-    let mut y2 = folo_core::cpu::take_buffer(total);
-    let mut y3 = folo_core::cpu::take_buffer(total);
+    let (mut y1, mut y2, mut y3) = (
+        folo_core::cpu::take_buffer(total),
+        folo_core::cpu::take_buffer(total),
+        folo_core::cpu::take_buffer(total),
+    );
+    let run3 = |sp: &[f32], p1: &mut [f32], p2: &mut [f32], p3: &mut [f32], tmp: &mut [f32]| {
+        sppf_pool_plane_once(sp, p1, tmp, h, w, k);
+        sppf_pool_plane_once(p1, p2, tmp, h, w, k);
+        sppf_pool_plane_once(p2, p3, tmp, h, w, k);
+    };
     if total < 16_384 {
         y0.with_f32_slice(|src| {
             let mut tmp = vec![0.0f32; hw];
@@ -541,9 +510,7 @@ fn sppf_max_pool_f32(y0: &Tensor, k: usize) -> Result<[Tensor; 3]> {
                 .zip(y2.chunks_exact_mut(hw))
                 .zip(y3.chunks_exact_mut(hw))
             {
-                sppf_pool_plane_once(sp, p1, &mut tmp, h, w, k);
-                sppf_pool_plane_once(p1, p2, &mut tmp, h, w, k);
-                sppf_pool_plane_once(p2, p3, &mut tmp, h, w, k);
+                run3(sp, p1, p2, p3, &mut tmp);
             }
         })?;
     } else {
@@ -555,12 +522,7 @@ fn sppf_max_pool_f32(y0: &Tensor, k: usize) -> Result<[Tensor; 3]> {
             .enumerate()
             .for_each_init(
                 || vec![0.0f32; hw],
-                |tmp, (idx, ((p1, p2), p3))| {
-                    let sp = &src[idx * hw..(idx + 1) * hw];
-                    sppf_pool_plane_once(sp, p1, tmp, h, w, k);
-                    sppf_pool_plane_once(p1, p2, tmp, h, w, k);
-                    sppf_pool_plane_once(p2, p3, tmp, h, w, k);
-                },
+                |tmp, (idx, ((p1, p2), p3))| run3(&src[idx * hw..(idx + 1) * hw], p1, p2, p3, tmp),
             );
     }
     Ok([
@@ -902,7 +864,7 @@ impl PsaBlock {
 impl_module_children!(PsaBlock => attn, ffn1, ffn2);
 impl_fuse!(PsaBlock => attn, ffn1, ffn2);
 
-fn forward_conv_add(cba: &ConvBnAct, inp: &Tensor, residual: &Tensor) -> Result<Tensor> {
+pub(crate) fn forward_conv_add(cba: &ConvBnAct, inp: &Tensor, residual: &Tensor) -> Result<Tensor> {
     if !folo_core::is_grad_enabled()
         && folo_core::autocast_dtype().is_none()
         && cba.is_fused()

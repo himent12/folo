@@ -14,38 +14,16 @@
 //! Target and mask tensors are strictly detached under `no_grad`. When `gain == 0.0` or
 //! `sum(mask) == 0`, returns a graph-connected zero scalar with exact zero gradients.
 
-use folo_core::{DType, Error, Result, Tensor, no_grad};
+use folo_core::{DType, Result, Tensor, no_grad};
 use folo_nn::Conv2d;
 
-use super::MAX_GAIN;
 use super::adapters::forward_adapter_conv;
-use crate::loss::invalid;
+use super::{MAX_GAIN, as_f32_or_f16, check_f32_or_f16};
 use crate::loss::terms::sum_fixed_order;
+use crate::loss::{invalid, zero_connected};
 
+const OP: &str = "vfm_cosine_loss";
 const NORM_EPS_SQ: f32 = 1e-12;
-
-fn check_dtype(t: &Tensor) -> Result<()> {
-    match t.dtype() {
-        DType::F32 | DType::F16 => Ok(()),
-        other => Err(Error::DTypeMismatch { op: "vfm_cosine_loss", expected: DType::F32, got: other }),
-    }
-}
-
-fn as_f32(t: &Tensor) -> Result<Tensor> {
-    match t.dtype() {
-        DType::F32 => Ok(t.clone()),
-        DType::F16 => t.to_dtype(DType::F32),
-        other => Err(Error::DTypeMismatch { op: "vfm_cosine_loss", expected: DType::F32, got: other }),
-    }
-}
-
-fn zero_vfm_loss(pred: &Tensor) -> Result<Tensor> {
-    let dev = pred.device();
-    let out = Tensor::zeros_with([], DType::F32, dev)?;
-    let shape = pred.shape().clone();
-    let dt = pred.dtype();
-    Tensor::custom_op("vfm_zero", &[pred], out, move |_| Ok(vec![Some(Tensor::zeros_with(&shape, dt, dev)?)]))
-}
 
 /// Masked L2-normalized cosine feature distillation loss on projected P5 features.
 ///
@@ -96,25 +74,25 @@ pub fn vfm_cosine_loss(pred: &Tensor, target: &Tensor, mask: &Tensor, gain: f32)
         return Err(invalid(format!("vfm_cosine_loss: shape [{b}, {c}, {h}, {w}] must be non-empty")));
     }
 
-    check_dtype(pred)?;
-    check_dtype(target)?;
-    check_dtype(mask)?;
+    check_f32_or_f16(OP, pred)?;
+    check_f32_or_f16(OP, target)?;
+    check_f32_or_f16(OP, mask)?;
     if gain == 0.0 {
-        return zero_vfm_loss(pred);
+        return zero_connected("vfm_zero", &[pred]);
     }
     if folo_gpu::distill::supports_vfm(dev, [b, c, h, w]) {
         return folo_gpu::distill::vfm_cosine_loss(pred, target, mask, gain);
     }
 
-    let pred_f32 = as_f32(pred)?;
+    let pred_f32 = as_f32_or_f16(OP, pred)?;
 
     let (target_norm, mask_pos, mask_clean, zero_scalar) = {
         let _g = no_grad();
         let zero = Tensor::zeros_with([], DType::F32, dev)?;
-        let m = as_f32(mask)?.detach().contiguous()?;
+        let m = as_f32_or_f16(OP, mask)?.detach().contiguous()?;
         let mask_pos = m.gt_scalar(0.0)?;
         let mask_clean = mask_pos.where_cond(&m, &zero)?;
-        let t = as_f32(target)?.detach().contiguous()?;
+        let t = as_f32_or_f16(OP, target)?.detach().contiguous()?;
         let t_clean = mask_pos.where_cond(&t, &zero)?;
         let t_inv = t_clean.square()?.sum(1, true)?.add_scalar(NORM_EPS_SQ)?.rsqrt()?;
         (t_clean.mul(&t_inv)?, mask_pos, mask_clean, zero)

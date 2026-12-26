@@ -8,6 +8,7 @@ use folo_test_support::TestDir;
 
 use super::super::*;
 use super::{assert_bit_exact_resume, small_cfg, snap_bytes, synthetic_data};
+use crate::test_util::f32v;
 
 fn detector_param_bytes(det: &crate::model::Detector) -> Vec<(String, Vec<u8>)> {
     det.named_parameters()
@@ -191,35 +192,32 @@ fn transfer_load_ema_and_bias_lr_cap_warm_start() {
     }
     src.save_checkpoint(&ckpt).unwrap();
 
-    let live_stem = src.model().backbone.stem.conv.weight.to_vec::<f32>().unwrap();
-    let ema_stem = src.ema_model().unwrap().backbone.stem.conv.weight.to_vec::<f32>().unwrap();
+    let (live_stem, ema_stem) = (
+        f32v(&src.model().backbone.stem.conv.weight),
+        f32v(&src.ema_model().unwrap().backbone.stem.conv.weight),
+    );
     assert_ne!(live_stem, ema_stem, "fixture requires distinct live and EMA weights");
 
     // 1. Default (`transfer_load_ema = false`): loads live model weights, keeps default warmup_bias_lr = 0.1.
-    let mut cfg_live = small_cfg(OptimizerChoice::Musgd);
-    cfg_live.warmup_epochs = 1.0;
-    cfg_live.warmup_bias_lr = 0.1;
+    let cfg_live =
+        TrainConfig { warmup_epochs: 1.0, warmup_bias_lr: 0.1, ..small_cfg(OptimizerChoice::Musgd) };
     let t_live = Trainer::new(
-        cfg_live,
+        cfg_live.clone(),
         data.clone(),
         TrainOptions { weights: Some(ckpt.clone()), ..TrainOptions::default() },
     )
     .unwrap();
-    assert_eq!(t_live.model().backbone.stem.conv.weight.to_vec::<f32>().unwrap(), live_stem);
+    assert_eq!(f32v(&t_live.model().backbone.stem.conv.weight), live_stem);
     assert!((t_live.optimizer().warmup_bias_lr - 0.1).abs() < 1e-12);
 
     // 2. Continuation-safe (`transfer_load_ema = true`, `transfer_bias_lr_cap = Some(0.01)`):
     //    loads EMA weights into live & EMA, clamps warmup_bias_lr to 0.01 at iteration 0.
-    let mut cfg_ema = small_cfg(OptimizerChoice::Musgd);
-    cfg_ema.warmup_epochs = 1.0;
-    cfg_ema.warmup_bias_lr = 0.1;
-    cfg_ema.transfer_load_ema = true;
-    cfg_ema.transfer_bias_lr_cap = Some(0.01);
+    let cfg_ema = TrainConfig { transfer_load_ema: true, transfer_bias_lr_cap: Some(0.01), ..cfg_live };
     let t_ema =
         Trainer::new(cfg_ema, data, TrainOptions { weights: Some(ckpt.clone()), ..TrainOptions::default() })
             .unwrap();
-    assert_eq!(t_ema.model().backbone.stem.conv.weight.to_vec::<f32>().unwrap(), ema_stem);
-    assert_eq!(t_ema.ema_model().unwrap().backbone.stem.conv.weight.to_vec::<f32>().unwrap(), ema_stem);
+    assert_eq!(f32v(&t_ema.model().backbone.stem.conv.weight), ema_stem);
+    assert_eq!(f32v(&t_ema.ema_model().unwrap().backbone.stem.conv.weight), ema_stem);
     assert!((t_ema.optimizer().warmup_bias_lr - 0.01).abs() < 1e-12);
     assert!((t_ema.schedule().contract().warmup_bias_lr - 0.01).abs() < 1e-12);
     let bias_g = t_ema.param_groups().iter().find(|g| g.name == "bias").expect("bias group");
@@ -293,8 +291,7 @@ fn check_recalibration(data: &TrainData, freeze_backbone: bool) {
             if !frozen(name)
                 && let Some(bn) = (m as &dyn std::any::Any).downcast_ref::<BatchNorm2d>()
             {
-                let rm = bn.running_mean.to_vec::<f32>().unwrap();
-                let rv = bn.running_var.to_vec::<f32>().unwrap();
+                let (rm, rv) = (f32v(&bn.running_mean), f32v(&bn.running_var));
                 assert!(rm.iter().all(|v| v.is_finite()) && rv.iter().all(|v| v.is_finite() && *v >= 0.0));
                 assert!(
                     rm.iter().any(|&v| (v - 99.0).abs() > 1e-2)
@@ -391,30 +388,37 @@ fn closed_mosaic(epochs: u32, freeze: bool) -> TrainConfig {
     }
 }
 
-fn assert_skipped(logs: LogBuffer, epochs: impl IntoIterator<Item = u32>) {
+#[track_caller]
+fn assert_info_log(logs: &LogBuffer, must_contain: &[&str], must_not_contain: Option<&str>) {
     let msgs = logs.lock().unwrap();
+    assert!(
+        msgs.iter()
+            .any(|(lvl, m)| *lvl == folo_api::LogLevel::Info && must_contain.iter().all(|s| m.contains(s))),
+        "missing info log matching {must_contain:?}; logs: {msgs:?}"
+    );
+    if let Some(ban) = must_not_contain {
+        assert!(
+            !msgs.iter().any(|(_, m)| m.contains(ban)),
+            "unexpected log containing `{ban}`; logs: {msgs:?}"
+        );
+    }
+}
+
+#[track_caller]
+fn assert_skipped(logs: LogBuffer, epochs: impl IntoIterator<Item = u32>) {
     for ep in epochs {
         let expected = format!(
             "epoch {ep}: skipped EMA BatchNorm recalibration because bn_freeze_close_mosaic froze BatchNorm running statistics"
         );
-        assert!(
-            msgs.iter().any(|(lvl, m)| *lvl == folo_api::LogLevel::Info && m == &expected),
-            "missing expected skip log for epoch {ep}; logs: {msgs:?}"
-        );
+        assert_info_log(&logs, &[&expected], Some("recalibrated"));
     }
-    assert!(
-        !msgs.iter().any(|(_, m)| m.contains("recalibrated")),
-        "recalibration must not run on closed-mosaic epochs when bn_freeze_close_mosaic=true; logs: {msgs:?}"
-    );
 }
 #[test]
 fn bn_freeze_close_mosaic_skips_ema_bn_recalibrate_and_keeps_stats_aligned() {
     let data = synthetic_data(6, &["circle", "square"], 59, 0.34);
     let base = closed_mosaic(4, true);
-    // Both flags together remain valid.
     TrainConfig { ema_bn_recalibrate_batches: 2, ..base.clone() }.validate().unwrap();
 
-    // Verify live BN running stats actually freeze at end of epoch 2 (before mosaic closes at epoch 3).
     let dir = TestDir::new("bn-freeze-recal-mid");
     let mut mid = Trainer::new(
         base.clone(),
@@ -430,35 +434,17 @@ fn bn_freeze_close_mosaic_skips_ema_bn_recalibrate_and_keeps_stats_aligned() {
     let frozen_live_bn = bn_running_bytes(mid.detector(), "");
 
     let (baseline, guarded, logs) = compare_recalibration(base, &data);
-    assert_eq!(
-        bn_running_bytes(baseline.detector(), ""),
-        frozen_live_bn,
-        "live BN running stats must stay frozen during closed-mosaic epochs 3..=4"
-    );
-
-    // Neither `mosaic_just_closed` (epoch 3) nor final epoch (epoch 4) may overwrite EMA BN stats.
+    assert_eq!(bn_running_bytes(baseline.detector(), ""), frozen_live_bn);
     assert_eq!(
         snap_bytes(guarded.ema_detector().unwrap(), ""),
         snap_bytes(baseline.ema_detector().unwrap(), ""),
-        "EMA weights and BN stats must stay bit-exact identical to recal=0 when bn_freeze_close_mosaic freezes BN"
     );
-
     assert_skipped(logs, 3..=4);
 
-    // When mosaic is never closed (`mosaic = 0.0`), `bn_freeze_close_mosaic` does not freeze BNs, so
-    // final-epoch EMA BN recalibration must still run normally.
     let mut no_mosaic = small_cfg(OptimizerChoice::Musgd);
-    no_mosaic.epochs = 1;
-    no_mosaic.bn_freeze_close_mosaic = true;
+    (no_mosaic.epochs, no_mosaic.bn_freeze_close_mosaic) = (1, true);
     let (_, nm_logs) = train_recalibrated(no_mosaic, data);
-    let nm_msgs = nm_logs.lock().unwrap();
-    assert!(
-        nm_msgs
-            .iter()
-            .any(|(lvl, m)| *lvl == folo_api::LogLevel::Info && m.contains("epoch 1: recalibrated")),
-        "expected recalibration when mosaic never closed; logs: {nm_msgs:?}"
-    );
-    assert!(!nm_msgs.iter().any(|(_, m)| m.contains("skipped EMA BatchNorm recalibration")));
+    assert_info_log(&nm_logs, &["epoch 1: recalibrated"], Some("skipped EMA BatchNorm recalibration"));
 }
 
 #[test]
@@ -468,63 +454,42 @@ fn ema_bn_recalibrate_runs_when_bn_freeze_close_mosaic_is_false() {
     assert_ne!(
         bn_running_bytes(recal.ema_detector().unwrap(), ""),
         bn_running_bytes(baseline.ema_detector().unwrap(), ""),
-        "EMA BN stats must update when bn_freeze_close_mosaic=false"
     );
     assert!(RunningStats::all_finite(recal.ema_detector().unwrap()).unwrap());
-
-    let msgs = logs.lock().unwrap();
     for ep in [3, 4] {
-        assert!(
-            msgs.iter().any(|(lvl, m)| {
-                *lvl == folo_api::LogLevel::Info
-                    && m.starts_with(&format!("epoch {ep}: recalibrated "))
-                    && m.contains(" EMA BatchNorm layers over 2 clean batches")
-            }),
-            "expected recalibration log at epoch {ep}; logs: {msgs:?}"
+        assert_info_log(
+            &logs,
+            &[&format!("epoch {ep}: recalibrated "), " EMA BatchNorm layers over 2 clean batches"],
+            Some("skipped EMA BatchNorm recalibration"),
         );
     }
-    assert!(!msgs.iter().any(|(_, m)| m.contains("skipped EMA BatchNorm recalibration")));
 }
 
 #[test]
 fn ema_bn_recalibrate_preserves_frozen_backbone_during_freeze_backbone_epochs() {
     let data = synthetic_data(6, &["circle", "square"], 67, 0.34);
-
-    // 1. Direct scoped recalibration keeps `backbone.*` BN stats bit-exact while updating neck/head BNs
-    //    on both FOLO v1 and FOLO v2.
     check_recalibration(&data, true);
 
-    // 2. End-to-end Trainer with `freeze_backbone_epochs = 1` on a 1-epoch run: backbone EMA BN stats
-    //    stay bit-exact while non-backbone EMA BN stats recalibrate cleanly.
     let mut cfg_base = small_cfg(OptimizerChoice::Musgd);
-    cfg_base.epochs = 1;
-    cfg_base.freeze_backbone_epochs = 1;
+    (cfg_base.epochs, cfg_base.freeze_backbone_epochs) = (1, 1);
     let (tr_base, tr_recal, logs) = compare_recalibration(cfg_base, &data);
-
     assert_eq!(
         snap_bytes(tr_recal.ema_detector().unwrap(), "backbone."),
         snap_bytes(tr_base.ema_detector().unwrap(), "backbone."),
-        "EMA backbone weights and BN stats must stay untouched during freeze_backbone_epochs"
     );
     for prefix in ["neck.", "head."] {
         assert_ne!(
             bn_running_bytes(tr_recal.ema_detector().unwrap(), prefix),
             bn_running_bytes(tr_base.ema_detector().unwrap(), prefix),
-            "{prefix} EMA BN stats should recalibrate during freeze_backbone_epochs"
+            "{prefix} EMA BN stats should recalibrate"
         );
     }
-    let msgs = logs.lock().unwrap();
-    assert!(
-        msgs.iter().any(|(lvl, m)| {
-            *lvl == folo_api::LogLevel::Info
-                && m.contains("non-backbone EMA BatchNorm layers")
-                && m.contains("backbone frozen by freeze_backbone_epochs")
-        }),
-        "expected non-backbone recalibration log; logs: {msgs:?}"
+    assert_info_log(
+        &logs,
+        &["non-backbone EMA BatchNorm layers", "backbone frozen by freeze_backbone_epochs"],
+        None,
     );
 
-    // 3. When both `bn_freeze_close_mosaic` and `freeze_backbone_epochs` are active on a closed-mosaic
-    //    epoch, full-model BN freeze takes precedence and skips recalibration completely.
     let cfg = TrainConfig { freeze_backbone_epochs: 2, ..closed_mosaic(2, true) };
     let (t_both_base, t_both_recal, both_logs) = compare_recalibration(cfg, &data);
     assert_eq!(
@@ -541,20 +506,14 @@ fn trainer_transfer_match_classes_populates_live_ema_preserves_focal_prior_and_l
 
     let make_data = |names: &[&str]| {
         let classes: Vec<String> = names.iter().map(|&s| s.to_string()).collect();
+        let sample = |xy, wh| Sample {
+            image: Image::new(64, 64, [0; 3]),
+            boxes: vec![BBox::new(0, xy, xy, wh, wh)],
+            weights: None,
+        };
         let split = |split| {
             Arc::new(InMemoryDataset {
-                samples: vec![
-                    Sample {
-                        image: Image::new(64, 64, [0; 3]),
-                        boxes: vec![BBox::new(0, 0.5, 0.5, 0.3, 0.3)],
-                        weights: None,
-                    },
-                    Sample {
-                        image: Image::new(64, 64, [0; 3]),
-                        boxes: vec![BBox::new(0, 0.4, 0.4, 0.2, 0.2)],
-                        weights: None,
-                    },
-                ],
+                samples: vec![sample(0.5, 0.3), sample(0.4, 0.2)],
                 classes: classes.clone(),
                 split,
             })
@@ -569,9 +528,7 @@ fn trainer_transfer_match_classes_populates_live_ema_preserves_focal_prior_and_l
     // distinct live vs EMA class-output weights.
     let src_data = make_data(&["person", "Dinning Table", "Moniter/TV", "Hair Dryer", "Sofa", "zebra"]);
     let mut src_cfg = tiny_v2_cfg();
-    src_cfg.v2_fdr_loops = Some(1);
-    src_cfg.v2_fdr_cls_ctx = Some(true);
-    src_cfg.v2_iou_head = Some(true);
+    (src_cfg.v2_fdr_loops, src_cfg.v2_fdr_cls_ctx, src_cfg.v2_iou_head) = (Some(1), Some(true), Some(true));
     let src = Trainer::new(src_cfg, src_data, TrainOptions::default()).unwrap();
     {
         let _g = folo_core::no_grad();
@@ -580,12 +537,9 @@ fn trainer_transfer_match_classes_populates_live_ema_preserves_focal_prior_and_l
                 if folo_nn::io::is_class_output(&name) {
                     let dims = p.dims();
                     let row_len: usize = dims[1..].iter().product();
-                    let mut v = Vec::with_capacity(dims[0] * row_len);
-                    for c in 0..dims[0] {
-                        for j in 0..row_len {
-                            v.push(base + (c as f32) * 10.0 + (j as f32) * 0.01);
-                        }
-                    }
+                    let v: Vec<f32> = (0..dims[0])
+                        .flat_map(|c| (0..row_len).map(move |j| base + c as f32 * 10.0 + j as f32 * 0.01))
+                        .collect();
                     folo_nn::init::copy_(&p, &folo_core::Tensor::from_vec(v, p.shape().clone()).unwrap())
                         .unwrap();
                 }
@@ -601,10 +555,8 @@ fn trainer_transfer_match_classes_populates_live_ema_preserves_focal_prior_and_l
 
     for (load_ema, base) in [(false, 1.0_f32), (true, 200.0_f32)] {
         let mut cfg = tiny_v2_cfg();
-        cfg.transfer_match_classes = true;
-        cfg.transfer_load_ema = load_ema;
-        cfg.ema = true;
-        cfg.loss.mal_gamma = 1.5; // enables focal bias prior (-4.59512)
+        (cfg.transfer_match_classes, cfg.transfer_load_ema, cfg.ema, cfg.loss.mal_gamma) =
+            (true, load_ema, true, 1.5);
         let tr = Trainer::new(
             cfg,
             dst_data.clone(),
@@ -612,62 +564,50 @@ fn trainer_transfer_match_classes_populates_live_ema_preserves_focal_prior_and_l
         )
         .unwrap();
 
-        assert!(
-            tr.pending_logs.iter().any(|(_, msg)| {
-                msg.contains("partially transferred 8 classification output tensors by class name")
-                    && !msg.contains("keep their fresh initialisation")
-            }),
-            "expected non-contradictory transfer summary log line, got {:?}",
-            tr.pending_logs
-        );
-        assert!(
-            tr.pending_logs.iter().any(|(_, msg)| {
-                msg.contains("matched 3 of 4 classes by name across 8 classification output tensors")
-            }),
-            "expected class-match log line, got {:?}",
-            tr.pending_logs
-        );
+        assert!(tr.pending_logs.iter().any(|(_, m)| {
+            m.contains("partially transferred 8 classification output tensors by class name")
+                && !m.contains("keep their fresh initialisation")
+        }));
+        assert!(tr.pending_logs.iter().any(|(_, m)| {
+            m.contains("matched 3 of 4 classes by name across 8 classification output tensors")
+        }));
 
         // Both live and EMA detectors must carry the exact matched rows AND retain focal prior on row 2.
         for det in [tr.detector(), tr.ema_detector().unwrap()] {
             let params: std::collections::HashMap<_, _> = det.named_parameters().into_iter().collect();
+            let check_rows = |v: &[f32], stride: usize, row2: Option<f32>, tag: &str| {
+                for (i, want) in
+                    [(0, Some(base + 20.0)), (1, Some(base + 10.0)), (2, row2), (3, Some(base + 40.0))]
+                {
+                    if let Some(w) = want {
+                        assert!((v[i * stride] - w).abs() < 1e-5, "{tag} row {i}");
+                    }
+                }
+            };
             for lv in ["p3", "p4", "p5"] {
-                let b = params[&format!("head.cls.{lv}.out.bias")].to_vec::<f32>().unwrap();
-                assert!((b[0] - (base + 20.0)).abs() < 1e-5, "{lv} dst 0 <- src 2");
-                assert!((b[1] - (base + 10.0)).abs() < 1e-5, "{lv} dst 1 <- src 1");
-                assert!((b[2] - (-4.595_12)).abs() < 1e-5, "{lv} unmatched dst 2 keeps focal prior");
-                assert!((b[3] - (base + 40.0)).abs() < 1e-5, "{lv} dst 3 <- src 4");
-
-                let w = params[&format!("head.cls.{lv}.out.weight")].to_vec::<f32>().unwrap();
-                let row_len = w.len() / 4;
-                assert!((w[0] - (base + 20.0)).abs() < 1e-5);
-                assert!((w[row_len] - (base + 10.0)).abs() < 1e-5);
-                assert!((w[3 * row_len] - (base + 40.0)).abs() < 1e-5);
+                check_rows(&f32v(&params[&format!("head.cls.{lv}.out.bias")]), 1, Some(-4.595_12), lv);
+                let w = f32v(&params[&format!("head.cls.{lv}.out.weight")]);
+                check_rows(&w, w.len() / 4, None, lv);
             }
-            let fdr_b = params["head.fdr.cls_delta.bias"].to_vec::<f32>().unwrap();
-            assert!((fdr_b[0] - (base + 20.0)).abs() < 1e-5);
-            assert!((fdr_b[1] - (base + 10.0)).abs() < 1e-5);
-            assert!((fdr_b[2] - 0.0).abs() < 1e-6, "unmatched FDR cls_delta bias stays zero-init");
-            assert!((fdr_b[3] - (base + 40.0)).abs() < 1e-5);
+            check_rows(&f32v(&params["head.fdr.cls_delta.bias"]), 1, Some(0.0), "fdr");
         }
     }
 
     // With `transfer_match_classes = false` (default), class outputs keep focal prior everywhere and no
     // class-match log line is emitted.
     let mut cfg_off = tiny_v2_cfg();
-    cfg_off.transfer_match_classes = false;
     cfg_off.loss.mal_gamma = 1.5;
     let tr_off =
         Trainer::new(cfg_off, dst_data, TrainOptions { weights: Some(ckpt), ..Default::default() }).unwrap();
     assert!(!tr_off.pending_logs.iter().any(|(_, msg)| msg.contains("matched ")));
-    let p3_b = tr_off
-        .detector()
-        .named_parameters()
-        .into_iter()
-        .find(|(n, _)| n == "head.cls.p3.out.bias")
-        .unwrap()
-        .1
-        .to_vec::<f32>()
-        .unwrap();
+    let p3_b = f32v(
+        &tr_off
+            .detector()
+            .named_parameters()
+            .into_iter()
+            .find(|(n, _)| n == "head.cls.p3.out.bias")
+            .unwrap()
+            .1,
+    );
     assert!(p3_b.iter().all(|&v| (v - (-4.595_12)).abs() < 1e-5));
 }

@@ -208,31 +208,23 @@ fn dense_forward_plans_shapes_modes_retirement_threads_and_refusals() {
         });
         assert!(mt.plan_replays() > 0);
         let x9 = rand_input([1, 3, 32, 32], 9, dev, DType::F32);
-        let mr = model(dev, 4, 0);
-        mr.train();
-        (0..4).for_each(|_| {
-            let _ = mr.forward(&x9).unwrap();
+        let check_refusal = |setup: &mut dyn FnMut(&mut FoloModel) -> Tensor| {
+            let mut m = model(dev, 4, 0);
+            let input = setup(&mut m);
+            (0..4).for_each(|_| {
+                let _ = m.forward(&input).unwrap();
+            });
+            assert_eq!(m.plan_replays(), 0);
+        };
+        check_refusal(&mut |m| {
+            m.train();
+            x9.clone()
         });
-        assert_eq!(mr.plan_replays(), 0);
-        // Trace refusal
-        let mtr = model(dev, 4, 0);
         ctx.trace_begin();
-        (0..4).for_each(|_| {
-            let _ = mtr.forward(&x9).unwrap();
-        });
+        check_refusal(&mut |_| x9.clone());
         let _ = ctx.trace_end();
-        assert_eq!(mtr.plan_replays(), 0);
-        // Autograd-enabled refusal (explicitly drop _g or run inside with_grad)
-        let mg = model(dev, 4, 0);
-        let xg_req = x9.detach().requires_grad_();
-        folo_core::with_grad(|| {
-            for _ in 0..4 {
-                let _ = mg.forward(&xg_req).unwrap();
-            }
-        });
-        assert_eq!(mg.plan_replays(), 0);
-        let mp = bare(dev, 4, 0);
-        let pred = Predictor::new(mp, PredictConfig::default()).unwrap();
+        folo_core::with_grad(|| check_refusal(&mut |_| x9.detach().requires_grad_()));
+        let pred = Predictor::new(bare(dev, 4, 0), PredictConfig::default()).unwrap();
         (0..4).for_each(|_| {
             let _ = pred.model().forward(&x9).unwrap();
         });

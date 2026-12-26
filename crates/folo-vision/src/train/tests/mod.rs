@@ -34,20 +34,7 @@ pub(super) fn synthetic_data(images: usize, classes: &[&str], seed: u64, val_fra
     }
 }
 
-pub(super) fn gpu_device_or_skip() -> Option<Device> {
-    let ctx = match folo_gpu::GpuContext::shared() {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("note: skipping GPU test, no adapter: {e}");
-            return None;
-        }
-    };
-    if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
-        eprintln!("note: skipping GPU test on software adapter {}", ctx.summary().name);
-        return None;
-    }
-    Some(folo_gpu::init().unwrap())
-}
+pub(super) use crate::test_util::test_gpu as gpu_device_or_skip;
 
 pub(super) fn snap_bytes(m: &dyn Module, prefix: &str) -> Vec<(String, Vec<u8>)> {
     m.named_tensors()
@@ -124,6 +111,7 @@ impl EpochHook for StopAfter {
     }
 }
 
+#[track_caller]
 pub(super) fn assert_bit_exact_resume(
     cfg: TrainConfig,
     data: TrainData,

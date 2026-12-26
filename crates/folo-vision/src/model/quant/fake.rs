@@ -262,9 +262,7 @@ fn run_quant_conv_parts(
         None => vec![0.0; o],
     };
     let (mut acc, out_dims) = if decouple && norm_parts.len() > 1 {
-        let mut sum: Option<Vec<f32>> = None;
-        let mut out_dims = [0; 4];
-        let mut ch0 = 0;
+        let (mut sum, mut out_dims, mut ch0) = (None::<Vec<f32>>, [0; 4], 0);
         for (&part_t, &pg) in norm_parts.iter().zip(part_grids) {
             let (qw, sc) = quantized_folded_weight(&orig_w, o, c, taps, ch0, pg)?;
             let raw = Tensor::conv2d_act_cat(&[part_t], &qw, None, &p, None)?;
@@ -272,14 +270,11 @@ fn run_quant_conv_parts(
             out_dims = [n, oc_n, oh, ow];
             let rv = raw.to_vec::<f32>()?;
             let dst = sum.get_or_insert_with(|| vec![0.0; rv.len()]);
-            for (img, (d_img, r_img)) in
-                dst.chunks_exact_mut(oc_n * oh * ow).zip(rv.chunks_exact(oc_n * oh * ow)).enumerate()
-            {
-                let _ = img;
+            for (d_img, r_img) in dst.chunks_exact_mut(oc_n * oh * ow).zip(rv.chunks_exact(oc_n * oh * ow)) {
                 for (oc, &s) in sc.iter().enumerate().take(oc_n) {
-                    let base = oc * oh * ow;
-                    for idx in base..base + oh * ow {
-                        d_img[idx] = r_img[idx].round_ties_even().mul_add(s, d_img[idx]);
+                    let range = oc * oh * ow..(oc + 1) * oh * ow;
+                    for (d, &r) in d_img[range.clone()].iter_mut().zip(&r_img[range]) {
+                        *d = r.round_ties_even().mul_add(s, *d);
                     }
                 }
             }
@@ -302,9 +297,9 @@ fn run_quant_conv_parts(
         for r_img in rv.chunks_exact_mut(oc_n * oh * ow) {
             for oc in 0..oc_n {
                 let (s, b) = (sc[oc], bias_v[oc]);
-                for v in &mut r_img[oc * oh * ow..(oc + 1) * oh * ow] {
-                    *v = v.round_ties_even().mul_add(s, b);
-                }
+                r_img[oc * oh * ow..(oc + 1) * oh * ow]
+                    .iter_mut()
+                    .for_each(|v| *v = v.round_ties_even().mul_add(s, b));
             }
         }
         (rv, [n, oc_n, oh, ow])
@@ -418,21 +413,18 @@ impl Exec for FakeQuant<'_> {
     }
 
     fn narrow(&mut self, x: &Fq, start: usize, len: usize) -> Result<Fq> {
-        let t = x.t.narrow(1, start, len)?;
         let gs = self.grids_of(x)[start..start + len].to_vec();
-        Ok(self.wrap_like(x, t, gs))
+        Ok(self.wrap_like(x, x.t.narrow(1, start, len)?, gs))
     }
 
     fn max_pool(&mut self, x: &Fq, k: usize) -> Result<Fq> {
-        let t = x.t.max_pool2d(k, 1, k / 2)?;
         let gs = self.grids_of(x);
-        Ok(self.wrap_like(x, t, gs))
+        Ok(self.wrap_like(x, x.t.max_pool2d(k, 1, k / 2)?, gs))
     }
 
     fn upsample2(&mut self, x: &Fq) -> Result<Fq> {
-        let t = x.t.upsample_nearest2d(2)?;
         let gs = self.grids_of(x);
-        Ok(self.wrap_like(x, t, gs))
+        Ok(self.wrap_like(x, x.t.upsample_nearest2d(2)?, gs))
     }
 
     fn space_to_depth2_parts(&mut self, x: &Fq, _consumer_is_f32: bool) -> Result<[Fq; 4]> {

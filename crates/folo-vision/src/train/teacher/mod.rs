@@ -359,41 +359,30 @@ impl Teacher {
     pub(super) fn batch(&self, x: &Tensor) -> Result<TeacherBatch> {
         let _g = no_grad();
         let x_t = x.to_dtype(self.dtype)?;
-        let want_pyramid = self.cfg.cwd_gain > 0.0;
-        let want_iou = self.cfg.iou_gain > 0.0;
-        let (box_raw, cls_raw, reg_max, pyramid, iou_prob) = if self.models.len() == 1 {
-            let (det, pyr) = if want_pyramid {
-                let (d, p) = self.models[0].forward_head_with_pyramid(&x_t, HeadMode::O2m)?;
-                (d, Some(p))
-            } else {
-                (self.models[0].forward_head(&x_t, HeadMode::O2m)?, None)
-            };
+        let (want_pyramid, want_iou) = (self.cfg.cwd_gain > 0.0, self.cfg.iou_gain > 0.0);
+        let (det0, pyramid) = if want_pyramid {
+            let (d, p) = self.models[0].forward_head_with_pyramid(&x_t, HeadMode::O2m)?;
+            (d, Some(p))
+        } else {
+            (self.models[0].forward_head(&x_t, HeadMode::O2m)?, None)
+        };
+        let reg_max = det0.head.reg_max;
+        let (box_raw, cls_raw, iou_prob) = if self.models.len() == 1 {
             let iou_p = if want_iou {
-                det.iou_raw.map(|ir| ir.to_dtype(DType::F32)?.sigmoid()).transpose()?
+                det0.iou_raw.map(|ir| ir.to_dtype(DType::F32)?.sigmoid()).transpose()?
             } else {
                 None
             };
-            (det.head.box_raw, det.head.cls_raw, det.head.reg_max, pyr, iou_p)
+            (det0.head.box_raw, det0.head.cls_raw, iou_p)
         } else {
             let weighted = self.cfg.teacher_weights.is_some();
-            let (det0, pyr0) = if want_pyramid {
-                let (d, p) = self.models[0].forward_head_with_pyramid(&x_t, HeadMode::O2m)?;
-                (d, Some(p))
-            } else {
-                (self.models[0].forward_head(&x_t, HeadMode::O2m)?, None)
+            let scale_if = |t: Tensor, w: f32| -> Result<Tensor> {
+                let f = t.to_dtype(DType::F32)?;
+                if weighted { Ok(f.mul_scalar(w)?) } else { Ok(f) }
             };
-            let reg_max = det0.head.reg_max;
-            let (mut box_sum, mut cls_sum) = if weighted {
-                let w0 = self.weights[0];
-                (
-                    det0.head.box_raw.to_dtype(DType::F32)?.mul_scalar(w0)?,
-                    det0.head.cls_raw.to_dtype(DType::F32)?.mul_scalar(w0)?,
-                )
-            } else {
-                (det0.head.box_raw.to_dtype(DType::F32)?, det0.head.cls_raw.to_dtype(DType::F32)?)
-            };
-            let mut iou_sum: Option<Tensor> = None;
-            let mut iou_count = 0usize;
+            let mut box_sum = scale_if(det0.head.box_raw, self.weights[0])?;
+            let mut cls_sum = scale_if(det0.head.cls_raw, self.weights[0])?;
+            let (mut iou_sum, mut iou_count): (Option<Tensor>, usize) = (None, 0);
             let mut push_iou = |idx: usize, ir: Tensor| -> Result<()> {
                 let p = ir.to_dtype(DType::F32)?.sigmoid()?;
                 let term = if weighted && self.iou_teachers > 1 {
@@ -416,15 +405,8 @@ impl Teacher {
             }
             for (idx, (m, &wk)) in self.models[1..].iter().zip(&self.weights[1..]).enumerate() {
                 let det = m.forward_head(&x_t, HeadMode::O2m)?;
-                let b = det.head.box_raw.to_dtype(DType::F32)?;
-                let c = det.head.cls_raw.to_dtype(DType::F32)?;
-                if weighted {
-                    box_sum = box_sum.add(&b.mul_scalar(wk)?)?;
-                    cls_sum = cls_sum.add(&c.mul_scalar(wk)?)?;
-                } else {
-                    box_sum = box_sum.add(&b)?;
-                    cls_sum = cls_sum.add(&c)?;
-                }
+                box_sum = box_sum.add(&scale_if(det.head.box_raw, wk)?)?;
+                cls_sum = cls_sum.add(&scale_if(det.head.cls_raw, wk)?)?;
                 if want_iou && let Some(ir) = det.iou_raw {
                     push_iou(idx + 1, ir)?;
                 }
@@ -439,30 +421,26 @@ impl Teacher {
                 Some(sum) if !weighted && iou_count > 1 => Some(sum.div_scalar(iou_count as f32)?),
                 other => other,
             };
-            (box_raw, cls_raw, reg_max, pyr0, iou_p)
+            (box_raw, cls_raw, iou_p)
+        };
+        let max_cls_anchor = |t: &Tensor| -> Result<Tensor> {
+            let (b, _, a) = t.dims3()?;
+            Ok(t.max(1, false)?.reshape([b, 1, a])?)
         };
         let (kind, iou_weights) = if fused_supported(&cls_raw, reg_max) {
-            let w = if iou_prob.is_some() {
-                let (b, _, a) = cls_raw.dims3()?;
-                Some(cls_raw.to_dtype(DType::F32)?.max(1, false)?.reshape([b, 1, a])?.sigmoid()?)
-            } else {
-                None
-            };
+            let w = iou_prob
+                .as_ref()
+                .map(|_| -> Result<Tensor> { Ok(max_cls_anchor(&cls_raw.to_dtype(DType::F32)?)?.sigmoid()?) })
+                .transpose()?;
             (TeacherBatchKind::Raw { box_raw, cls_raw, reg_max }, w)
         } else {
             let view = TeacherView::new(&box_raw, &cls_raw, reg_max, self.cfg.temperature)?;
             let raw_box = self.cfg.gt_verify.then_some(box_raw);
             let targets = DistillTargets::new(&view)?;
-            let w = if iou_prob.is_some() {
-                let (b, _, a) = targets.cls_prob.dims3()?;
-                Some(targets.cls_prob.max(1, false)?.reshape([b, 1, a])?)
-            } else {
-                None
-            };
+            let w = iou_prob.as_ref().map(|_| max_cls_anchor(&targets.cls_prob)).transpose()?;
             (TeacherBatchKind::Targets { targets, raw_box, reg_max }, w)
         };
-        let iou = iou_prob.zip(iou_weights);
-        Ok(TeacherBatch { kind, pyramid, iou })
+        Ok(TeacherBatch { kind, pyramid, iou: iou_prob.zip(iou_weights) })
     }
 
     /// True when primary teacher 0 is a FOLO v2 model whose `LazyAlignHead` matches the student's
@@ -484,18 +462,11 @@ impl Teacher {
                 self.models[0].arch()
             )));
         };
-        let cast = CrossKdFeatures {
-            box_feats: [
-                feats.box_feats[0].to_dtype(self.dtype)?,
-                feats.box_feats[1].to_dtype(self.dtype)?,
-                feats.box_feats[2].to_dtype(self.dtype)?,
-            ],
-            cls_feats: [
-                feats.cls_feats[0].to_dtype(self.dtype)?,
-                feats.cls_feats[1].to_dtype(self.dtype)?,
-                feats.cls_feats[2].to_dtype(self.dtype)?,
-            ],
+        let cast3 = |ts: &[Tensor; 3]| -> Result<[Tensor; 3]> {
+            Ok([ts[0].to_dtype(self.dtype)?, ts[1].to_dtype(self.dtype)?, ts[2].to_dtype(self.dtype)?])
         };
+        let cast =
+            CrossKdFeatures { box_feats: cast3(&feats.box_feats)?, cls_feats: cast3(&feats.cls_feats)? };
         let (box_raw, cls_raw) = v2.head.forward_cross_tail(&cast)?;
         Ok(TeacherOutput { box_raw, cls_raw })
     }
@@ -521,19 +492,20 @@ impl TeacherBatch {
         self.pyramid.as_ref()
     }
 
+    fn active_iou(&self, cfg: &DistillConfig) -> Option<(&Tensor, &Tensor)> {
+        (cfg.iou_gain != 0.0).then_some(self.iou.as_ref()).flatten().map(|(p, w)| (p, w))
+    }
+
     pub(super) fn iou_loss(
         &self,
         student_iou_raw: &Tensor,
         tss: f32,
         cfg: &DistillConfig,
     ) -> Result<Option<Tensor>> {
-        let Some((iou_prob, anchor_w)) = &self.iou else {
-            return Ok(None);
-        };
-        if cfg.iou_gain == 0.0 {
-            return Ok(None);
-        }
-        Ok(Some(iou_distill_loss(student_iou_raw, iou_prob, anchor_w, tss, cfg.iou_gain)?))
+        Ok(self
+            .active_iou(cfg)
+            .map(|(p, w)| iou_distill_loss(student_iou_raw, p, w, tss, cfg.iou_gain))
+            .transpose()?)
     }
 
     pub(super) fn iou_loss_device(
@@ -542,19 +514,10 @@ impl TeacherBatch {
         inv_tss: &Tensor,
         cfg: &DistillConfig,
     ) -> Result<Option<Tensor>> {
-        let Some((iou_prob, anchor_w)) = &self.iou else {
-            return Ok(None);
-        };
-        if cfg.iou_gain == 0.0 {
-            return Ok(None);
-        }
-        Ok(Some(iou_distill_loss_with_inv_normaliser(
-            student_iou_raw,
-            iou_prob,
-            anchor_w,
-            inv_tss,
-            cfg.iou_gain,
-        )?))
+        Ok(self
+            .active_iou(cfg)
+            .map(|(p, w)| iou_distill_loss_with_inv_normaliser(student_iou_raw, p, w, inv_tss, cfg.iou_gain))
+            .transpose()?)
     }
 
     fn eval_loss_device(

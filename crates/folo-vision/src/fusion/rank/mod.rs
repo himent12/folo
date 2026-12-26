@@ -61,6 +61,20 @@ pub(super) fn append_iou_features(
     Some(out)
 }
 
+#[inline]
+fn apply_readout_correction(p: f32, z: f32, correction: f32, fallback_nonfinite: bool) -> f32 {
+    if fallback_nonfinite && !correction.is_finite() {
+        return p;
+    }
+    let fade = ((p - FLOOR) / (FULL - FLOOR)).min(1.);
+    let delta = fade * correction.clamp(-BOUND, BOUND);
+    // Feature clipping must not move the starting probability. Reuse the
+    // feature logit whenever it is exact. Only the upper tail can be clipped.
+    let base = if p > FEATURE_CEILING { (p / (1. - p)).ln() } else { z };
+    let out = branch_safe_sigmoid(f64::from(base + delta)) as f32;
+    if fallback_nonfinite && !out.is_finite() { p } else { out }
+}
+
 /// Evaluate a [`RankTable`] on an `F`-feature input vector (supports both `25`-feature and `27`-feature IoU tables).
 pub(super) fn readout_with_table<const F: usize>(features: &[f32; F], table: &RankTable<F>) -> f32 {
     let mut hidden = table.bias;
@@ -80,15 +94,7 @@ pub(super) fn readout_with_table<const F: usize>(features: &[f32; F], table: &Ra
             correction += w * u / denom;
         }
     }
-    let p = features[1];
-    if !correction.is_finite() {
-        return p;
-    }
-    let fade = ((p - FLOOR) / (FULL - FLOOR)).min(1.);
-    let delta = fade * correction.clamp(-BOUND, BOUND);
-    let base = if p > FEATURE_CEILING { (p / (1. - p)).ln() } else { features[2] };
-    let out = branch_safe_sigmoid(f64::from(base + delta)) as f32;
-    if out.is_finite() { out } else { p }
+    apply_readout_correction(features[1], features[2], correction, true)
 }
 
 /// Precomputed per-kept-box exclusive cluster statistics gathered in the same pass as the DFL prior.
@@ -312,20 +318,22 @@ fn neighbors_soa(
         let (sx1, sy1, sx2, sy2) = (senders.x1[s], senders.y1[s], senders.x2[s], senders.y2[s]);
         let disjoint = b.x2 <= sx1 || sx2 <= b.x1 || b.y2 <= sy1 || sy2 <= b.y1;
         let q = senders.prob[s];
-        if senders.class[s] != cls_i {
-            if disjoint {
-                continue;
-            }
+        let iou = || {
             let inter = (b.x2.min(sx2) - b.x1.max(sx1)) * (b.y2.min(sy2) - b.y1.max(sy1));
             let union = ba + senders.area[s] - inter;
-            let d = if union > 0.0 { (inter / union).clamp(0., 1.) } else { 0.0 };
-            if d > 0.2 {
-                let d2 = d * d;
-                let share = q / (p + q);
-                let pressure = d2 * d2 * share;
-                other.competition += pressure;
-                other.mass += q * d2;
-                other.rival = other.rival.max(pressure);
+            if union > 0.0 { (inter / union).clamp(0., 1.) } else { 0.0 }
+        };
+        if senders.class[s] != cls_i {
+            if !disjoint {
+                let d = iou();
+                if d > 0.2 {
+                    let d2 = d * d;
+                    let share = q / (p + q);
+                    let pressure = d2 * d2 * share;
+                    other.competition += pressure;
+                    other.mass += q * d2;
+                    other.rival = other.rival.max(pressure);
+                }
             }
             continue;
         }
@@ -336,20 +344,8 @@ fn neighbors_soa(
         let dy = b.y1 + b.y2 - sy1 - sy2;
         let dist2 = 0.25 * (dx * dx + dy * dy);
         let shape = ((cw / w).min(w / cw) * (ch / h).min(h / ch)).sqrt();
-        if disjoint {
-            let separated = q * shape;
-            same.similar = same.similar.max(separated);
-            let local = separated / (1. + dist2 / (8. * (wh + senders.wh[s])));
-            if !local.is_finite() {
-                return None;
-            }
-            same.local = same.local.max(local);
-            continue;
-        }
-        let inter = (b.x2.min(sx2) - b.x1.max(sx1)) * (b.y2.min(sy2) - b.y1.max(sy1));
-        let union = ba + senders.area[s] - inter;
-        let d = if union > 0.0 { (inter / union).clamp(0., 1.) } else { 0.0 };
-        let separated = q * (shape * (1. - 2. * d).max(0.).sqrt());
+        let d = if disjoint { 0.0 } else { iou() };
+        let separated = if disjoint { q * shape } else { q * (shape * (1. - 2. * d).max(0.).sqrt()) };
         same.similar = same.similar.max(separated);
         let local = separated / (1. + dist2 / (8. * (wh + senders.wh[s])));
         if !local.is_finite() {
@@ -551,11 +547,5 @@ fn readout(features: [f32; FEATURES]) -> f32 {
     #[cfg(not(target_arch = "x86_64"))]
     let correction = readout_correction_scalar(&features);
 
-    let p = features[1];
-    let fade = ((p - FLOOR) / (FULL - FLOOR)).min(1.);
-    let delta = fade * correction.clamp(-BOUND, BOUND);
-    // Feature clipping must not move the starting probability. Reuse the
-    // feature logit whenever it is exact. Only the upper tail can be clipped.
-    let base = if p > FEATURE_CEILING { (p / (1. - p)).ln() } else { features[2] };
-    branch_safe_sigmoid(f64::from(base + delta)) as f32
+    apply_readout_correction(features[1], features[2], correction, false)
 }

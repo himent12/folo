@@ -306,13 +306,16 @@ impl Predictor {
         Ok(p)
     }
 
+    fn apply_resolved_flags(mut self, resolved: &crate::preset::ResolvedInference) -> Result<Self> {
+        self.set_refine_edges(resolved.refine_edges)?;
+        self.set_multi_label(resolved.multi_label);
+        Ok(self)
+    }
+
     /// Build a [`Predictor`] configured from a [`crate::preset::ResolvedInference`] (including `multi_label`
     /// and `refine_edges`).
     pub fn from_resolved(model: Detector, resolved: &crate::preset::ResolvedInference) -> Result<Self> {
-        let mut p = Self::from_detector(model, resolved.predict_config())?;
-        p.set_refine_edges(resolved.refine_edges)?;
-        p.set_multi_label(resolved.multi_label);
-        Ok(p)
+        Self::from_detector(model, resolved.predict_config())?.apply_resolved_flags(resolved)
     }
 
     /// [`Predictor::from_resolved`] at `precision` (`F32` or `F16` with automatic fallback).
@@ -321,10 +324,8 @@ impl Predictor {
         resolved: &crate::preset::ResolvedInference,
         precision: Precision,
     ) -> Result<Self> {
-        let mut p = Self::from_detector_with_precision(model, resolved.predict_config(), precision)?;
-        p.set_refine_edges(resolved.refine_edges)?;
-        p.set_multi_label(resolved.multi_label);
-        Ok(p)
+        Self::from_detector_with_precision(model, resolved.predict_config(), precision)?
+            .apply_resolved_flags(resolved)
     }
 
     /// The precision the model runs in.
@@ -692,6 +693,12 @@ impl Predictor {
         self.run_oriented(batch, start, nms_override, output)
     }
 
+    fn v2_allows_lazy(&self, m: &FoloV2Model, nms: &NmsConfig) -> bool {
+        !m.head.has_iou_head
+            || ((self.cfg.iou_alpha - crate::model::v2::DEFAULT_IOU_FUSION_ALPHA).abs() == 0.0
+                && !nms.wants_iou_logits())
+    }
+
     // The tensor is already in the chosen view. Only detections need adjusting.
     fn run_oriented(
         &self,
@@ -717,13 +724,10 @@ impl Predictor {
                 (finish(dets), inf, ms(t2))
             }};
         }
-        let default_iou_alpha =
-            (self.cfg.iou_alpha - crate::model::v2::DEFAULT_IOU_FUSION_ALPHA).abs() == 0.0;
         let (dets, inf, post) = match &self.model {
             Detector::V1(m) if m.candidates_first_applies(batch.input.device(), &nms) => run_cands!(m),
             Detector::V2(m)
-                if (!m.head.has_iou_head || (default_iou_alpha && !nms.wants_iou_logits()))
-                    && m.candidates_first_applies(batch.input.device(), &nms) =>
+                if self.v2_allows_lazy(m, &nms) && m.candidates_first_applies(batch.input.device(), &nms) =>
             {
                 run_cands!(m)
             }
@@ -761,8 +765,6 @@ impl Predictor {
             rgb0[..imgs.len() * h * w].chunks_exact_mut(w).for_each(<[_]>::reverse);
         }
         let (pre, nms, b) = (ms(t0), self.nms_config(nms_override), imgs.len());
-        let default_iou_alpha =
-            (self.cfg.iou_alpha - crate::model::v2::DEFAULT_IOU_FUSION_ALPHA).abs() == 0.0;
         macro_rules! run_rgb0 {
             ($m:expr, $allow_lazy:expr, $decode:expr) => {
                 if $allow_lazy && $m.candidates_first_applies(Device::Cpu, &nms) {
@@ -787,11 +789,9 @@ impl Predictor {
         let (mut dets, inf, post) = match &self.model {
             Detector::V1(m) => run_rgb0!(m, true, |o: HeadOutput| o.detections(&nms)),
             Detector::V2(m) => {
-                run_rgb0!(
-                    m,
-                    !m.head.has_iou_head || (default_iou_alpha && !nms.wants_iou_logits()),
-                    |o: crate::model::v2::HeadOutputV2| o.detections(&nms, self.cfg.iou_alpha)
-                )
+                run_rgb0!(m, self.v2_allows_lazy(m, &nms), |o: crate::model::v2::HeadOutputV2| {
+                    o.detections(&nms, self.cfg.iou_alpha)
+                })
             }
         };
         let t_unmap = Instant::now();

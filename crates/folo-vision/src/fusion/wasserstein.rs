@@ -95,6 +95,17 @@ pub fn w2_distance(a: &Xyxy, b: &Xyxy) -> f64 {
     w2_squared_distance(a, b).sqrt()
 }
 
+#[inline]
+fn max_valid_weight(boxes: &[Xyxy], weights: &[f64]) -> Option<f64> {
+    let max_w = boxes
+        .iter()
+        .zip(weights)
+        .filter(|(b, w)| b.is_finite() && w.is_finite() && **w > 0.0)
+        .map(|(_, &w)| w)
+        .fold(0.0f64, f64::max);
+    (max_w > 0.0).then_some(max_w)
+}
+
 /// Exact closed-form 2-Wasserstein barycenter of candidate `boxes` with non-negative `weights`.
 ///
 /// Minimizes `Σ_i α_i W₂²(P_i, P)` over all 2D axis-aligned Gaussians `P = N(μ, diag(σ_x², σ_y²))`.
@@ -102,15 +113,7 @@ pub fn w2_distance(a: &Xyxy, b: &Xyxy) -> f64 {
 /// box remains.
 pub fn w2_barycenter(boxes: &[Xyxy], weights: &[f64]) -> Option<Xyxy> {
     assert_eq!(boxes.len(), weights.len(), "w2_barycenter: boxes and weights length mismatch");
-    let max_w = boxes
-        .iter()
-        .zip(weights)
-        .filter(|(b, w)| b.is_finite() && w.is_finite() && **w > 0.0)
-        .map(|(_, &w)| w)
-        .fold(0.0f64, f64::max);
-    if max_w <= 0.0 {
-        return None;
-    }
+    let max_w = max_valid_weight(boxes, weights)?;
     let (mut sum_w, mut cx, mut cy, mut sx, mut sy) = (0.0f64, 0.0, 0.0, 0.0, 0.0);
     for (b, &w) in boxes.iter().zip(weights) {
         if !b.is_finite() || !w.is_finite() || w <= 0.0 {
@@ -153,15 +156,7 @@ fn axis_precisions(p: [f32; 4]) -> (f64, f64) {
 pub fn w2_barycenter_precision(boxes: &[Xyxy], weights: &[f64], precisions: &[[f32; 4]]) -> Option<Xyxy> {
     assert_eq!(boxes.len(), weights.len(), "w2_barycenter_precision: boxes/weights mismatch");
     assert_eq!(boxes.len(), precisions.len(), "w2_barycenter_precision: boxes/precisions mismatch");
-    let max_w = boxes
-        .iter()
-        .zip(weights)
-        .filter(|(b, w)| b.is_finite() && w.is_finite() && **w > 0.0)
-        .map(|(_, &w)| w)
-        .fold(0.0f64, f64::max);
-    if max_w <= 0.0 {
-        return None;
-    }
+    let max_w = max_valid_weight(boxes, weights)?;
     let (mut max_wx, mut max_wy) = (0.0f64, 0.0f64);
     for ((b, &w), &p) in boxes.iter().zip(weights).zip(precisions) {
         if !b.is_finite() || !w.is_finite() || w <= 0.0 {
@@ -170,18 +165,17 @@ pub fn w2_barycenter_precision(boxes: &[Xyxy], weights: &[f64], precisions: &[[f
         let wn = w / max_w;
         let (px, py) = axis_precisions(p);
         let (wx, wy) = (wn * px, wn * py);
-        if wx.is_finite() && wx > max_wx {
-            max_wx = wx;
+        if wx.is_finite() {
+            max_wx = max_wx.max(wx);
         }
-        if wy.is_finite() && wy > max_wy {
-            max_wy = wy;
+        if wy.is_finite() {
+            max_wy = max_wy.max(wy);
         }
     }
     if max_wx <= 0.0 || max_wy <= 0.0 {
         return w2_barycenter(boxes, weights);
     }
-    let (mut wx_sum, mut wy_sum) = (0.0f64, 0.0f64);
-    let (mut cx, mut sx, mut cy, mut sy) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let (mut wx_sum, mut wy_sum, mut cx, mut sx, mut cy, mut sy) = (0.0f64, 0.0, 0.0, 0.0, 0.0, 0.0);
     for ((b, &w), &p) in boxes.iter().zip(weights).zip(precisions) {
         if !b.is_finite() || !w.is_finite() || w <= 0.0 {
             continue;
@@ -189,8 +183,7 @@ pub fn w2_barycenter_precision(boxes: &[Xyxy], weights: &[f64], precisions: &[[f
         let wn = w / max_w;
         let g = GaussianBox::from_xyxy(b);
         let (px, py) = axis_precisions(p);
-        let wx = (wn * px) / max_wx;
-        let wy = (wn * py) / max_wy;
+        let (wx, wy) = ((wn * px) / max_wx, (wn * py) / max_wy);
         if wx > 0.0 && wx.is_finite() {
             wx_sum += wx;
             cx += wx * g.cx;
@@ -253,23 +246,22 @@ pub fn fuse_boxes_w2(
                 if !scores[j].is_finite() || scores[j] <= 0.0 {
                     continue;
                 }
-                if j == k {
-                    c_boxes.push(b);
-                    c_weights.push(f64::from(scores[j]));
-                    if let Some(pf) = precision {
-                        c_precs.push(pf(j));
-                    }
+                let weight = if j == k {
+                    f64::from(scores[j])
                 } else if boxes[j].is_finite() {
                     let o = overlap(&b, ba, &boxes[j]);
-                    if !o.is_nan() && o >= iou {
-                        let w2 = gk.w2_squared(GaussianBox::from_xyxy(&boxes[j])).sqrt();
-                        let affinity = (-w2 / scale).exp();
-                        c_boxes.push(boxes[j]);
-                        c_weights.push(f64::from(scores[j]) * affinity);
-                        if let Some(pf) = precision {
-                            c_precs.push(pf(j));
-                        }
+                    if o.is_nan() || o < iou {
+                        continue;
                     }
+                    let w2 = gk.w2_squared(GaussianBox::from_xyxy(&boxes[j])).sqrt();
+                    f64::from(scores[j]) * (-w2 / scale).exp()
+                } else {
+                    continue;
+                };
+                c_boxes.push(boxes[j]);
+                c_weights.push(weight);
+                if let Some(pf) = precision {
+                    c_precs.push(pf(j));
                 }
             }
             if c_boxes.len() <= 1 {

@@ -461,19 +461,14 @@ fn v1_backward_fuse_io_transfer_and_cpu_decode_batch_parity() {
         Predictor::new(v1_model("n", 4), pcfg_rect.clone()).unwrap(),
         Predictor::new(v1_model("n", 4), PredictConfig { rect: false, ..pcfg_rect }).unwrap(),
     );
-    let shared: Vec<_> = [(160, 90), (150, 84), (120, 66)]
-        .iter()
-        .enumerate()
-        .map(|(i, &(w, h))| rand_image(w, h, 22 + i as u64))
-        .collect();
+    let mk_imgs = |dims: [(u32, u32); 3], base: u64| -> Vec<_> {
+        dims.iter().enumerate().map(|(i, &(w, h))| rand_image(w, h, base + i as u64)).collect()
+    };
+    let shared = mk_imgs([(160, 90), (150, 84), (120, 66)], 22);
     let (b_rect, b_sq) = (p_rect.predict_batch(&shared).unwrap(), p_sq.predict_batch(&shared).unwrap());
     assert!(shared.iter().zip(&b_rect).all(|(im, b)| b.detections == p_rect.predict(im).unwrap().detections && !b.detections.is_empty()));
     assert!(b_rect.iter().zip(&b_sq).any(|(a, b)| a.detections != b.detections));
-    let mixed: Vec<_> = [(160, 90), (90, 160), (120, 66)]
-        .iter()
-        .enumerate()
-        .map(|(i, &(w, h))| rand_image(w, h, 30 + i as u64))
-        .collect();
+    let mixed = mk_imgs([(160, 90), (90, 160), (120, 66)], 30);
     assert!(
         p_rect
             .predict_batch(&mixed)

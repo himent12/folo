@@ -461,6 +461,7 @@ mod tests {
     use super::*;
     use crate::model::blocks::{Fuse, Init};
     use crate::model::v2::WsQARepConv3x3;
+    use crate::test_util::{copy_matching_state, max_abs_diff};
 
     fn rep_effective_channel_norms(rep: &WsQARepConv3x3) -> Vec<f32> {
         let w = rep.effective_weight().unwrap().to_vec::<f32>().unwrap();
@@ -478,18 +479,8 @@ mod tests {
         let mut rng = Rng::seed(seed);
         let dst =
             WsQARepConv3x3::with_act(src.in_channels, src.out_channels, src.act, &mut Init::new(&mut rng));
-        let _g = no_grad();
-        for (a, b) in src.named_tensors().iter().zip(dst.named_tensors()) {
-            assert_eq!(a.name, b.name);
-            b.tensor.copy_from(&a.tensor).unwrap();
-        }
+        copy_matching_state(src, &dst);
         dst
-    }
-
-    fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
-        assert_eq!(a.len(), b.len());
-        assert!(a.iter().chain(b).all(|v| v.is_finite()), "non-finite value in parity comparison");
-        a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
     }
 
     #[test]
@@ -533,10 +524,14 @@ mod tests {
                         .collect();
                     g.copy_from(&Tensor::from_vec(g_vals, [c_out]).unwrap()).unwrap();
                 }
-                bn.weight.copy_from(&Tensor::rand_uniform([c_out], 0.4, 1.8, &mut rng)).unwrap();
-                bn.bias.copy_from(&Tensor::rand_uniform([c_out], -0.6, 0.6, &mut rng)).unwrap();
-                bn.running_mean.copy_from(&Tensor::rand_uniform([c_out], -0.8, 0.8, &mut rng)).unwrap();
-                bn.running_var.copy_from(&Tensor::rand_uniform([c_out], 0.05, 1.5, &mut rng)).unwrap();
+                for (t, lo, hi) in [
+                    (&bn.weight, 0.4, 1.8),
+                    (&bn.bias, -0.6, 0.6),
+                    (&bn.running_mean, -0.8, 0.8),
+                    (&bn.running_var, 0.05, 1.5),
+                ] {
+                    t.copy_from(&Tensor::rand_uniform([c_out], lo, hi, &mut rng)).unwrap();
+                }
             }
 
             let mut rep_before_fuse = clone_rep(&rep, seed + 1);
@@ -544,15 +539,15 @@ mod tests {
             rep_before_fuse.fuse_().unwrap();
 
             let x = Tensor::randn([2, c_in, 7, 7], 0.0, 1.0, &mut rng);
-            let (y_before, y_exp_before, norms_before) = {
+            let snapshot = |r: &WsQARepConv3x3| {
                 let _g = no_grad();
                 (
-                    rep.forward(&x).unwrap().to_vec::<f32>().unwrap(),
-                    rep.forward_explicit_branches(&x).unwrap().to_vec::<f32>().unwrap(),
-                    rep_effective_channel_norms(&rep),
+                    r.forward(&x).unwrap().to_vec::<f32>().unwrap(),
+                    r.forward_explicit_branches(&x).unwrap().to_vec::<f32>().unwrap(),
+                    rep_effective_channel_norms(r),
                 )
             };
-
+            let (y_before, y_exp_before, norms_before) = snapshot(&rep);
             let report = apply_floor_gauge_norm(&rep).unwrap();
             assert_eq!(
                 (
@@ -567,18 +562,12 @@ mod tests {
             );
             assert!(report.channels_rescaled >= 5 && report.channels_rescaled < c_out);
 
-            let (y_after, y_exp_after, norms_after) = {
-                let _g = no_grad();
-                (
-                    rep.forward(&x).unwrap().to_vec::<f32>().unwrap(),
-                    rep.forward_explicit_branches(&x).unwrap().to_vec::<f32>().unwrap(),
-                    rep_effective_channel_norms(&rep),
-                )
-            };
-            let diff_eval = max_abs_diff(&y_before, &y_after);
-            let diff_exp = max_abs_diff(&y_exp_before, &y_exp_after);
-            assert!(diff_eval < 1e-5, "c_in={c_in} c_out={c_out}: eval diff {diff_eval:.3e}");
-            assert!(diff_exp < 1e-5, "c_in={c_in} c_out={c_out}: explicit diff {diff_exp:.3e}");
+            let (y_after, y_exp_after, norms_after) = snapshot(&rep);
+            assert!(max_abs_diff(&y_before, &y_after) < 1e-5, "c_in={c_in} c_out={c_out}: eval diff");
+            assert!(
+                max_abs_diff(&y_exp_before, &y_exp_after) < 1e-5,
+                "c_in={c_in} c_out={c_out}: explicit diff"
+            );
 
             for (c, (&b, &a)) in norms_before.iter().zip(&norms_after).enumerate() {
                 let want = if b <= MIN_LIVE_NORM || b >= GAUGE_TARGET_NORM {

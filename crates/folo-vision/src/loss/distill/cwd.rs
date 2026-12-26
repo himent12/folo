@@ -13,43 +13,13 @@
 //! Teacher features are detached under `no_grad` so gradients flow strictly into the student
 //! features (and any training-only `1×1` projection adapters).
 
-use folo_core::{DType, Error, Result, Tensor, no_grad};
+use folo_core::{Result, Tensor, no_grad};
 
-use super::{MAX_GAIN, TEMPERATURE};
-use crate::loss::invalid;
+use super::{MAX_GAIN, TEMPERATURE, as_f32_or_f16, check_f32_or_f16};
 use crate::loss::terms::sum_fixed_order;
+use crate::loss::{invalid, zero_connected};
 
-fn check_dtype(t: &Tensor) -> Result<()> {
-    match t.dtype() {
-        DType::F32 | DType::F16 => Ok(()),
-        other => Err(Error::DTypeMismatch { op: "cwd_loss", expected: DType::F32, got: other }),
-    }
-}
-
-fn as_f32(t: &Tensor) -> Result<Tensor> {
-    match t.dtype() {
-        DType::F32 => Ok(t.clone()),
-        DType::F16 => t.to_dtype(DType::F32),
-        other => Err(Error::DTypeMismatch { op: "cwd_loss", expected: DType::F32, got: other }),
-    }
-}
-
-fn zero_cwd_loss(s: &[Tensor; 3]) -> Result<Tensor> {
-    let dev = s[0].device();
-    let out = Tensor::zeros_with([], DType::F32, dev)?;
-    let specs = [
-        (s[0].shape().clone(), s[0].dtype()),
-        (s[1].shape().clone(), s[1].dtype()),
-        (s[2].shape().clone(), s[2].dtype()),
-    ];
-    Tensor::custom_op("cwd_zero", &[&s[0], &s[1], &s[2]], out, move |_| {
-        Ok(vec![
-            Some(Tensor::zeros_with(&specs[0].0, specs[0].1, dev)?),
-            Some(Tensor::zeros_with(&specs[1].0, specs[1].1, dev)?),
-            Some(Tensor::zeros_with(&specs[2].0, specs[2].1, dev)?),
-        ])
-    })
-}
+const OP: &str = "cwd_loss";
 
 /// Channel-Wise Knowledge Distillation loss over `[P3, P4, P5]` neck features.
 ///
@@ -118,17 +88,21 @@ pub fn cwd_loss(
     }
 
     for l in 0..3 {
-        check_dtype(&student_feats[l])?;
-        check_dtype(&teacher_feats[l])?;
+        check_f32_or_f16(OP, &student_feats[l])?;
+        check_f32_or_f16(OP, &teacher_feats[l])?;
     }
     if gain == 0.0 {
-        return zero_cwd_loss(student_feats);
+        return zero_connected("cwd_zero", &[&student_feats[0], &student_feats[1], &student_feats[2]]);
     }
     if folo_gpu::distill::supports_cwd(dev, &dims) {
         return folo_gpu::distill::cwd_loss(student_feats, teacher_feats, temp, gain);
     }
 
-    let s_f32 = [as_f32(&student_feats[0])?, as_f32(&student_feats[1])?, as_f32(&student_feats[2])?];
+    let s_f32 = [
+        as_f32_or_f16(OP, &student_feats[0])?,
+        as_f32_or_f16(OP, &student_feats[1])?,
+        as_f32_or_f16(OP, &student_feats[2])?,
+    ];
     let b = batch.expect("3 levels");
     let t2 = temp * temp;
     let mut level_sum: Option<Tensor> = None;
@@ -142,7 +116,8 @@ pub fn cwd_loss(
 
         let (pt, log_pt) = {
             let _g = no_grad();
-            let tf_flat = as_f32(&teacher_feats[l])?.detach().contiguous()?.reshape([bl, c, hw])?;
+            let tf_flat =
+                as_f32_or_f16(OP, &teacher_feats[l])?.detach().contiguous()?.reshape([bl, c, hw])?;
             let tf_scaled = if temp == 1.0 { tf_flat } else { tf_flat.div_scalar(temp)? };
             let log_pt = tf_scaled.log_softmax(2)?;
             let pt = log_pt.exp()?;

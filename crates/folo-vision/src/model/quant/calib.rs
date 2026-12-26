@@ -707,48 +707,41 @@ mod tests {
     #[test]
     fn stats_handles_constant_channels_wide_spans_and_clamped_percentile() {
         // Constant (e.g. dead ReLU) channel: w == 0 must not produce NaN in Percentile or Mse.
-        let c = stats(&[0.0; 64]);
-        assert_eq!(c.range(Method::MinMax), [0.0, 0.0]);
-        assert_eq!(c.range(Method::Percentile { p: 0.01 }), [0.0, 0.0]);
-        assert_eq!(c.range(Method::Mse), [0.0, 0.0]);
-
-        let c_pos = stats(&[3.5; 64]);
-        assert_eq!(c_pos.range(Method::Percentile { p: 0.01 }), [3.5, 3.5]);
-        assert_eq!(c_pos.range(Method::Mse), [3.5, 3.5]);
-
+        let methods = [Method::MinMax, Method::Percentile { p: 0.01 }, Method::Mse];
+        for (val, s) in [(0.0, stats(&[0.0; 64])), (3.5, stats(&[3.5; 64]))] {
+            assert!(methods.iter().all(|&m| s.range(m) == [val, val]));
+        }
         // Wide span exceeding f32::MAX must not overflow to Inf/NaN in histogramming or range search.
         let wide = stats(&[-2.0e38, -1.0e38, 0.0, 1.0e38, 2.0e38]);
-        for m in [Method::MinMax, Method::Percentile { p: 0.01 }, Method::Mse] {
+        for m in methods {
             let [lo, hi] = wide.range(m);
-            assert!(lo.is_finite() && hi.is_finite() && lo <= hi, "{m:?} -> [{lo}, {hi}]");
-            assert!(lo >= -2.0e38 && hi <= 2.0e38, "{m:?} -> [{lo}, {hi}]");
+            assert!(lo.is_finite() && hi.is_finite() && lo <= hi && lo >= -2.0e38 && hi <= 2.0e38);
         }
-
         // Clamped internal percentile never walks past `bins` or emits `hi > max`.
-        let unit = stats(&[0.0, 1.0, 2.0, 3.0]);
-        let [lo, hi] = unit.range(Method::Percentile { p: 0.5 });
-        assert!(lo.is_finite() && hi.is_finite() && lo < hi && lo >= 0.0 && hi <= 3.0, "[{lo}, {hi}]");
+        let [lo, hi] = stats(&[0.0, 1.0, 2.0, 3.0]).range(Method::Percentile { p: 0.5 });
+        assert!(lo.is_finite() && hi.is_finite() && lo < hi && lo >= 0.0 && hi <= 3.0);
     }
 
     #[test]
     fn calibrator_rejects_invalid_percentile_and_nonfinite_activations() {
         let mut cal = Calibrator::new();
         let ok = Tensor::from_vec(vec![0.0f32, 1.0, 2.0, 3.0], [1, 1, 2, 2]).unwrap();
-        cal.record("stem", &ok).unwrap();
-        cal.images[0] = 1;
-        cal.next_pass();
-        cal.record("stem", &ok).unwrap();
-        cal.images[1] = 1;
-
+        for pass in 0..2 {
+            if pass == 1 {
+                cal.next_pass();
+            }
+            cal.record("stem", &ok).unwrap();
+            cal.images[pass] = 1;
+        }
         for bad_p in [-0.01, 0.5, 1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            let err = cal.finish(Method::Percentile { p: bad_p }).unwrap_err();
             assert!(
-                err.to_string().contains("percentile p"),
-                "expected percentile validation error for {bad_p}, got: {err}"
+                cal.finish(Method::Percentile { p: bad_p }).unwrap_err().to_string().contains("percentile p")
             );
         }
-        assert!(cal.finish(Method::Percentile { p: 0.0 }).is_ok());
-        assert!(cal.finish(Method::Percentile { p: 0.49 }).is_ok());
+        assert!(
+            cal.finish(Method::Percentile { p: 0.0 }).is_ok()
+                && cal.finish(Method::Percentile { p: 0.49 }).is_ok()
+        );
 
         let mut bad_cal = Calibrator::new();
         for bad in [f32::NAN, f32::INFINITY] {

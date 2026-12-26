@@ -95,16 +95,14 @@ fn musgd_normuon_cautious_serde_validation_and_non_musgd_isolation() {
     for bad in [1.0, 0.99999999, -0.1, f64::NAN, f64::INFINITY] {
         let mut cfg = frontier_nano_train_cfg(1);
         cfg.musgd.normuon_beta2 = Some(bad);
-        let err = cfg.validate().unwrap_err();
-        assert!(
-            matches!(&err, Error::Config(m) if m.contains("musgd.normuon_beta2")),
-            "expected Error::Config for beta2={bad}, got {err:?}"
-        );
-        let err_new = Trainer::new(cfg, td.clone(), train_opts(None).0).err().unwrap();
-        assert!(
-            matches!(&err_new, Error::Config(m) if m.contains("musgd.normuon_beta2")),
-            "expected Trainer::new Error::Config for beta2={bad}, got {err_new:?}"
-        );
+        for err in
+            [cfg.validate().unwrap_err(), Trainer::new(cfg, td.clone(), train_opts(None).0).err().unwrap()]
+        {
+            assert!(
+                matches!(&err, Error::Config(m) if m.contains("musgd.normuon_beta2")),
+                "beta2={bad}: {err:?}"
+            );
+        }
     }
 
     // 4. `musgd.cautious` and `musgd.normuon_beta2` apply only to MuSGD, leaving AdamW, SGD, and
@@ -112,22 +110,20 @@ fn musgd_normuon_cautious_serde_validation_and_non_musgd_isolation() {
     for (opt_choice, auto_rule) in
         [(OptimizerChoice::Adamw, 5), (OptimizerChoice::Sgd, 5), (OptimizerChoice::Auto, 3)]
     {
-        let mut cfg = TrainConfig::for_arch_and_optimizer("folo2-n", opt_choice);
-        cfg.auto_rule = auto_rule;
-        cfg.epochs = 1;
-        cfg.batch = 2;
-        cfg.nbs = 2;
-        cfg.imgsz = 64;
-        cfg.device = "cpu".into();
-        cfg.workers = 0;
-        cfg.augment = AugmentConfig::none();
-        cfg.musgd.normuon_beta2 = Some(0.95);
-        cfg.musgd.cautious = true;
+        let mut cfg = TrainConfig {
+            auto_rule,
+            epochs: 1,
+            batch: 2,
+            nbs: 2,
+            imgsz: 64,
+            device: "cpu".into(),
+            workers: 0,
+            augment: AugmentConfig::none(),
+            ..TrainConfig::for_arch_and_optimizer("folo2-n", opt_choice)
+        };
+        (cfg.musgd.normuon_beta2, cfg.musgd.cautious) = (Some(0.95), true);
         let t = Trainer::new(cfg, td.clone(), train_opts(None).0).unwrap();
-        assert!(
-            t.param_groups().iter().all(|g| !g.cautious),
-            "{opt_choice:?} (auto_rule={auto_rule}) groups must not inherit musgd.cautious"
-        );
+        assert!(t.param_groups().iter().all(|g| !g.cautious), "{opt_choice:?} auto_rule={auto_rule}");
     }
 
     // 5. `backbone_lr_scale != 1.0` preserves `cautious = true` on split `.backbone` groups for MuSGD.

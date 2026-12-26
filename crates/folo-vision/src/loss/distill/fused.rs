@@ -3,10 +3,25 @@
 //! read each head once and the teacher's class head twice, for the class term and the DFL weight, and so do the
 //! gradients). Values agree with the tensor path to float rounding (tests/gpu/distill.rs), not bit for bit.
 
-use folo_core::{DType, Error, Result, Tensor};
+use folo_core::{Result, Tensor};
 
-use super::{DistillConfig, DistillLoss};
-use crate::loss::invalid;
+use super::{DistillConfig, DistillLoss, check_inv_normaliser};
+
+fn kd_settings(
+    box_raw: &Tensor,
+    cfg: &DistillConfig,
+    normaliser: f32,
+) -> Result<folo_gpu::distill::KdSettings> {
+    let (_, ch, _) = box_raw.dims3()?;
+    Ok(folo_gpu::distill::KdSettings {
+        reg_max: ch / 4,
+        cls_gain: cfg.cls_gain,
+        dfl_gain: cfg.dfl_gain,
+        temperature: cfg.temperature,
+        normaliser,
+        bckd_gamma: cfg.bckd_gamma,
+    })
+}
 
 /// Whether [`distill_loss_fused`] runs for a class head `cls_raw: [B, nc, A]` with `reg_max` bins per side: on a
 /// folo-gpu device and at sizes the kernels take.
@@ -42,16 +57,8 @@ pub fn distill_loss_fused_with_context(
     cfg: &DistillConfig,
     gt_asg: Option<&folo_gpu::detect::Assignment>,
 ) -> Result<DistillLoss> {
-    let (_, ch, _) = box_raw.dims3()?;
-    let s = folo_gpu::distill::KdSettings {
-        reg_max: ch / 4,
-        cls_gain: cfg.cls_gain,
-        dfl_gain: cfg.dfl_gain,
-        temperature: cfg.temperature,
-        // `f32::max` ignores a NaN: a non-finite supervised loss (skipped anyway) still gives a finite normaliser.
-        normaliser: target_score_sum.max(1.0),
-        bckd_gamma: cfg.bckd_gamma,
-    };
+    // `f32::max` ignores a NaN: a non-finite supervised loss (skipped anyway) still gives a finite normaliser.
+    let s = kd_settings(box_raw, cfg, target_score_sum.max(1.0))?;
     let kd = folo_gpu::distill::distill_loss_with_context(
         box_raw,
         cls_raw,
@@ -80,29 +87,8 @@ pub fn distill_loss_fused_device(
     cfg: &DistillConfig,
     gt_asg: Option<&folo_gpu::detect::Assignment>,
 ) -> Result<(Tensor, Tensor)> {
-    const OP: &str = "distill_loss_fused_device";
-    let dev = box_raw.device();
-    if inv_normaliser.device() != dev {
-        return Err(Error::DeviceMismatch { op: OP, lhs: dev, rhs: inv_normaliser.device() });
-    }
-    if inv_normaliser.dtype() != DType::F32 {
-        return Err(Error::DTypeMismatch { op: OP, expected: DType::F32, got: inv_normaliser.dtype() });
-    }
-    if !inv_normaliser.dims().is_empty() {
-        return Err(invalid(format!(
-            "{OP}: inv_normaliser {:?} must be a rank-0 scalar",
-            inv_normaliser.dims()
-        )));
-    }
-    let (_, ch, _) = box_raw.dims3()?;
-    let s = folo_gpu::distill::KdSettings {
-        reg_max: ch / 4,
-        cls_gain: cfg.cls_gain,
-        dfl_gain: cfg.dfl_gain,
-        temperature: cfg.temperature,
-        normaliser: 1.0,
-        bckd_gamma: cfg.bckd_gamma,
-    };
+    check_inv_normaliser("distill_loss_fused_device", box_raw.device(), inv_normaliser)?;
+    let s = kd_settings(box_raw, cfg, 1.0)?;
     let kd = folo_gpu::distill::distill_loss_with_context(
         box_raw,
         cls_raw,

@@ -7,9 +7,7 @@ use super::terms::{loss_impl, sum_fixed_order};
 use super::*;
 use crate::decode::make_anchors;
 
-pub(super) fn f32v(t: &Tensor) -> Vec<f32> {
-    t.to_vec::<f32>().unwrap()
-}
+pub(super) use crate::test_util::f32v;
 pub(super) fn grad_vec(loss: &Tensor, leaf: &Tensor) -> Vec<f32> {
     f32v(loss.backward().unwrap().get(leaf).unwrap())
 }
@@ -52,11 +50,13 @@ pub(super) fn make_asg(
         inputs_finite: true,
     }
 }
+#[track_caller]
 fn assert_nan_poison(bad_row: [f32; 4], bg: &Tensor, f: impl Fn(&Tensor, &Tensor) -> Result<Tensor>) {
     let bp = boxes(&bad_row).requires_grad_();
     let l = f(&bp, bg).unwrap();
     assert!(f32v(&l)[0].is_nan() && grad_vec(&l.sum_all().unwrap(), &bp).iter().all(|v| v.is_nan()));
 }
+#[track_caller]
 fn assert_fused_eq_comp_cls(
     bx: &Tensor,
     cx: &Tensor,

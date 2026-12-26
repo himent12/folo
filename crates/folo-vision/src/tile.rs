@@ -375,31 +375,18 @@ pub(crate) fn merge_detections(
             let boxes: Vec<Xyxy> = clean.iter().map(|d| d.bbox).collect();
             let scores: Vec<f32> = clean.iter().map(|d| d.score).collect();
             let classes: Vec<u32> = clean.iter().map(|d| d.class).collect();
-            let raw = if opts.fusion == BoxFusion::W2 {
-                fuse_boxes_w2(
-                    &kept,
-                    &boxes,
-                    &scores,
-                    &classes,
-                    opts.class_agnostic,
-                    opts.threshold,
-                    Some(&owners),
-                    opts.threshold,
-                    None,
-                )
-            } else {
-                fuse_boxes_sebf(
-                    &kept,
-                    &boxes,
-                    &scores,
-                    &classes,
-                    opts.class_agnostic,
-                    opts.threshold,
-                    Some(&owners),
-                    opts.threshold,
-                    None,
-                )
-            };
+            let fuse = if opts.fusion == BoxFusion::W2 { fuse_boxes_w2 } else { fuse_boxes_sebf };
+            let raw = fuse(
+                &kept,
+                &boxes,
+                &scores,
+                &classes,
+                opts.class_agnostic,
+                opts.threshold,
+                Some(&owners),
+                opts.threshold,
+                None,
+            );
             raw.into_iter().zip(&kept).map(|(b, &k)| clip_box(b, fw, fh).unwrap_or(clean[k].bbox)).collect()
         }
     };

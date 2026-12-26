@@ -40,6 +40,30 @@ fn epoch_snapshot_files(weights_dir: &Path) -> Vec<String> {
     names
 }
 
+#[track_caller]
+fn assert_clean_weights_snapshot(path: &Path, want_ema: bool) -> FoloFile {
+    let ff = FoloFile::open(path).unwrap();
+    assert_eq!(ff.file_metadata().kind(), FileKind::Weights, "{path:?}");
+    assert!(!ff.file_metadata().fused() && ff.checkpoint().is_none() && ff.has_ema() == want_ema, "{path:?}");
+    assert!(!ff.names(Namespace::Model).is_empty() && ff.names(Namespace::Ema).is_empty() == !want_ema);
+    for forbidden in [
+        Namespace::Optim,
+        Namespace::Sched,
+        Namespace::AuxHead,
+        Namespace::DistillAdapter,
+        Namespace::Reserved,
+    ] {
+        assert!(ff.names(forbidden).is_empty(), "{path:?} must not contain {forbidden:?}");
+    }
+    assert!(
+        !ff.tensor_infos().iter().any(|t| t.name.starts_with("ema.__")
+            || t.name.contains("aux_head")
+            || t.name.contains("distill_adapter")),
+        "{path:?} leaked training-only tensors"
+    );
+    ff
+}
+
 #[test]
 fn keep_last_epochs_v2_aux_head_prunes_soups_resumes_and_matches_zero_baseline() {
     let dir = TestDir::new("train-keep-last-epochs");
@@ -49,15 +73,12 @@ fn keep_last_epochs_v2_aux_head_prunes_soups_resumes_and_matches_zero_baseline()
     // 1. 4-epoch folo2-n with aux_head_gain = 0.3, EMA enabled, keep_last_epochs = 2.
     let (opts_on, log_on) = train_opts(Some(&dir_on));
     let mut tr_on = Trainer::new(tiny_v2_cfg(4, 2), data.clone(), opts_on).unwrap();
-    let sum_on = tr_on.run().unwrap();
-    assert_eq!(sum_on.epochs_completed, 4);
+    assert_eq!(tr_on.run().unwrap().epochs_completed, 4);
 
     let weights_on = dir_on.join("weights");
-    assert!(weights_on.join("last.folo").is_file());
-    assert!(weights_on.join("best.folo").is_file());
+    assert!(weights_on.join("last.folo").is_file() && weights_on.join("best.folo").is_file());
     assert_eq!(epoch_snapshot_files(&weights_on), ["epoch_003.folo", "epoch_004.folo"]);
-    assert!(!weights_on.join("epoch_001.folo").exists());
-    assert!(!weights_on.join("epoch_002.folo").exists());
+    assert!(!weights_on.join("epoch_001.folo").exists() && !weights_on.join("epoch_002.folo").exists());
 
     // 2. Inspect every retained epoch_NNN.folo: clean unfused FileKind::Weights with complete model + ema.*,
     //    zero training-only namespaces or ema.__* counters, valid header metadata, and refused by --resume.
@@ -69,34 +90,7 @@ fn keep_last_epochs_v2_aux_head_prunes_soups_resumes_and_matches_zero_baseline()
         assert_eq!(raw_meta.get("folo.epoch").map(String::as_str), Some(ep.to_string().as_str()), "{fname}");
         assert!(raw_meta.contains_key("folo.metrics"), "{fname} should record epoch validation metrics");
 
-        let ff = FoloFile::open(&path).unwrap();
-        assert_eq!(ff.file_metadata().kind(), FileKind::Weights, "{fname}");
-        assert!(!ff.file_metadata().fused(), "{fname}");
-        assert!(ff.checkpoint().is_none(), "{fname}");
-        assert!(ff.has_ema(), "{fname}");
-        assert!(!ff.names(Namespace::Model).is_empty(), "{fname}");
-        assert!(!ff.names(Namespace::Ema).is_empty(), "{fname}");
-        for forbidden in [
-            Namespace::Optim,
-            Namespace::Sched,
-            Namespace::AuxHead,
-            Namespace::DistillAdapter,
-            Namespace::Reserved,
-        ] {
-            assert!(ff.names(forbidden).is_empty(), "{fname} must not contain {forbidden:?}");
-        }
-        assert!(
-            !ff.tensor_infos().iter().any(|t| t.name.starts_with("ema.__")),
-            "{fname} must not contain ema.__* counters"
-        );
-        assert!(
-            !ff.tensor_infos()
-                .iter()
-                .any(|t| t.name.contains("aux_head") || t.name.contains("distill_adapter")),
-            "{fname} must not mention aux_head or distill_adapter"
-        );
-
-        let mf = ff.into_model_file().unwrap();
+        let mf = assert_clean_weights_snapshot(&path, true).into_model_file().unwrap();
         let (_, rep_inf) = Detector::from_file(&mf, Purpose::Inference).unwrap();
         let (_, rep_tr) = Detector::from_file(&mf, Purpose::Training).unwrap();
         assert_eq!((rep_inf.source, rep_tr.source), (Source::Ema, Source::Model));
@@ -192,25 +186,24 @@ fn keep_last_epochs_handles_no_ema_v1_fusion_no_run_dir_and_gpu() {
     let data = tiny_data();
 
     // 1. EMA disabled: model-only unfused epoch snapshots prune and load cleanly.
-    let mut cfg_no_ema = super::micro_config(2);
-    cfg_no_ema.ema = false;
-    cfg_no_ema.augment = AugmentConfig::none();
-    cfg_no_ema.keep_last_epochs = 1;
+    let cfg_no_ema = TrainConfig {
+        ema: false,
+        augment: AugmentConfig::none(),
+        keep_last_epochs: 1,
+        ..super::micro_config(2)
+    };
     let dir_no_ema = dir.join("no-ema");
     Trainer::new(cfg_no_ema.clone(), data.clone(), train_opts(Some(&dir_no_ema)).0).unwrap().run().unwrap();
     let w_no_ema = dir_no_ema.join("weights");
     assert_eq!(epoch_snapshot_files(&w_no_ema), ["epoch_002.folo"]);
-    let nf = FoloFile::open(w_no_ema.join("epoch_002.folo")).unwrap();
-    assert_eq!(nf.file_metadata().kind(), FileKind::Weights);
-    assert!(!nf.file_metadata().fused() && !nf.has_ema());
+    let _ = assert_clean_weights_snapshot(&w_no_ema.join("epoch_002.folo"), false);
     Detector::open(w_no_ema.join("epoch_002.folo")).unwrap();
 
     // 2. FOLO v1 with EMA enabled: retained snapshots feed directly into fused soup_to_bytes.
-    let mut cfg_v1 = super::micro_config(2);
-    cfg_v1.augment = AugmentConfig::none();
-    cfg_v1.keep_last_epochs = 2;
+    let cfg_v1 =
+        TrainConfig { augment: AugmentConfig::none(), keep_last_epochs: 2, ..super::micro_config(2) };
     let dir_v1 = dir.join("v1");
-    Trainer::new(cfg_v1.clone(), data.clone(), train_opts(Some(&dir_v1)).0).unwrap().run().unwrap();
+    Trainer::new(cfg_v1, data.clone(), train_opts(Some(&dir_v1)).0).unwrap().run().unwrap();
     let w_v1 = dir_v1.join("weights");
     assert_eq!(epoch_snapshot_files(&w_v1), ["epoch_001.folo", "epoch_002.folo"]);
     let (fused_bytes, fused_sum) = soup_to_bytes(
@@ -219,29 +212,26 @@ fn keep_last_epochs_handles_no_ema_v1_fusion_no_run_dir_and_gpu() {
     )
     .unwrap();
     assert!(fused_sum.fused && fused_sum.sources == [Source::Ema, Source::Ema]);
-    let fused_mf = ModelFile::from_bytes(fused_bytes).unwrap();
-    assert!(fused_mf.metadata().fused);
+    assert!(ModelFile::from_bytes(fused_bytes).unwrap().metadata().fused);
 
     // 3. Without run_dir (opts_dir: None), keep_last_epochs > 0 runs cleanly.
-    let mut cfg_nodir = cfg_no_ema;
-    cfg_nodir.epochs = 1;
     assert_eq!(
-        Trainer::new(cfg_nodir, data.clone(), train_opts(None).0).unwrap().run().unwrap().epochs_completed,
+        Trainer::new(TrainConfig { epochs: 1, ..cfg_no_ema }, data.clone(), train_opts(None).0)
+            .unwrap()
+            .run()
+            .unwrap()
+            .epochs_completed,
         1
     );
 
     // 4. GPU smoke test when a hardware GPU adapter is available.
     let _lock = gpu_lock();
     if let Some(dev) = gpu_dev() {
-        let mut gpu_cfg = tiny_v2_cfg(2, 1);
-        gpu_cfg.device = dev.to_string();
         let dir_gpu = dir.join("gpu");
+        let gpu_cfg = TrainConfig { device: dev.to_string(), ..tiny_v2_cfg(2, 1) };
         Trainer::new(gpu_cfg, data, train_opts(Some(&dir_gpu)).0).unwrap().run().unwrap();
         let w_gpu = dir_gpu.join("weights");
         assert_eq!(epoch_snapshot_files(&w_gpu), ["epoch_002.folo"]);
-        let gf = FoloFile::open(w_gpu.join("epoch_002.folo")).unwrap();
-        assert_eq!(gf.file_metadata().kind(), FileKind::Weights);
-        assert!(!gf.file_metadata().fused() && gf.has_ema());
-        assert!(gf.names(Namespace::AuxHead).is_empty() && gf.names(Namespace::Optim).is_empty());
+        let _ = assert_clean_weights_snapshot(&w_gpu.join("epoch_002.folo"), true);
     }
 }

@@ -238,17 +238,14 @@ fn folo2_candidate_first_tile_patch_and_int8_iou_alpha_parity() {
         let p5 = &ml.head.levels[2];
         let mut w_cls = vec![0.0f32; p5.cls_branch.out.weight.numel()];
         w_cls[0] = 10.0;
-        p5.cls_branch
-            .out
-            .weight
-            .copy_from(&Tensor::from_vec(w_cls, p5.cls_branch.out.weight.dims()).unwrap())
-            .unwrap();
+        let w = Tensor::from_vec(w_cls, p5.cls_branch.out.weight.dims()).unwrap();
+        p5.cls_branch.out.weight.copy_from(&w).unwrap();
         p5.cls_branch
             .out
             .bias
             .as_ref()
             .unwrap()
-            .copy_from(&Tensor::from_vec(vec![0.0, -20.0], [2]).unwrap())
+            .copy_from(&Tensor::from_slice(&[0.0, -20.0], [2]).unwrap())
             .unwrap();
     }
     let (mut buf, mut rng) = (vec![0.0f32; 3 * 640 * 640], Rng::seed(82));
@@ -288,7 +285,7 @@ fn folo2_candidate_first_tile_patch_and_int8_iou_alpha_parity() {
             .bias
             .as_ref()
             .unwrap()
-            .copy_from(&Tensor::from_vec(vec![2.0, -4.0, -4.0], [3]).unwrap())
+            .copy_from(&Tensor::from_slice(&[2.0, -4.0, -4.0], [3]).unwrap())
             .unwrap();
         p5.box_branch
             .iou_out
@@ -297,7 +294,7 @@ fn folo2_candidate_first_tile_patch_and_int8_iou_alpha_parity() {
             .bias
             .as_ref()
             .unwrap()
-            .copy_from(&Tensor::from_vec(vec![-3.0], [1]).unwrap())
+            .copy_from(&Tensor::from_slice(&[-3.0], [1]).unwrap())
             .unwrap();
         m
     };
@@ -431,18 +428,12 @@ fn hypercontext_and_fullpad_gate_fused_cpu_parity_and_concurrency() {
         let (y, g) = mhc.forward_with_scene(&x_hc).unwrap();
         (f32s(&y), f32s(&g))
     };
-    let par: Vec<_> = pool(2).install(|| {
-        (0..8)
-            .into_par_iter()
-            .map(|_| {
-                let _g = no_grad();
-                let (y, g) = mhc.forward_with_scene(&x_hc).unwrap();
-                (f32s(&y), f32s(&g))
-            })
-            .collect()
+    pool(2).install(|| {
+        (0..8).into_par_iter().for_each(|_| {
+            let _g = no_grad();
+            let (y, g) = mhc.forward_with_scene(&x_hc).unwrap();
+            assert_slice_bits_eq(&f32s(&y), &wy, "hc y");
+            assert_slice_bits_eq(&f32s(&g), &wg, "hc g");
+        });
     });
-    for (gy, gg) in &par {
-        assert_slice_bits_eq(gy, &wy, "hc y");
-        assert_slice_bits_eq(gg, &wg, "hc g");
-    }
 }

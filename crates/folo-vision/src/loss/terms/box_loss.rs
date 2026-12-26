@@ -107,6 +107,21 @@ pub(super) fn nwd_blend_loss_eps(b1: &Tensor, b2: &Tensor, c: &Tensor) -> Result
     w2_sq.add_scalar(1e-6)?.sqrt()?.div(c)?.neg()?.exp()?.rsub_scalar(1.0)
 }
 
+fn box_grad_tensor(gv: &[f32], g_box: &[[f64; 4]], sign: f64, dev: folo_core::Device) -> Result<Tensor> {
+    let n = g_box.len();
+    let mut grad = vec![0.0f32; 4 * n];
+    for i in 0..n {
+        let gi = sign * gv[i] as f64;
+        if gi == 0.0 && g_box[i].iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        for s in 0..4 {
+            grad[4 * i + s] = (gi * g_box[i][s]) as f32;
+        }
+    }
+    Tensor::from_vec(grad, [n, 4])?.to_device(dev)
+}
+
 /// Differentiable Normalized Wasserstein Distance loss `1 − NWD(b1, b2; c)` (`[N, 4]` `xyxy`, `[N]` scale `c`).
 pub fn nwd_loss(b1: &Tensor, b2: &Tensor, c: &Tensor) -> Result<Tensor> {
     let (n, dev) = (check_box_pair(b1, b2, "nwd_loss")?, b1.device());
@@ -130,22 +145,17 @@ pub fn nwd_loss(b1: &Tensor, b2: &Tensor, c: &Tensor) -> Result<Tensor> {
     let (ra, rb, rc) = (b1.requires_grad(), b2.requires_grad(), c.requires_grad());
     Tensor::custom_op("nwd_loss", &[b1, b2, c], Tensor::from_vec(out, [n])?.to_device(dev)?, move |g| {
         let gv = g.to_vec::<f32>()?;
-        let mk_box = |sign: f64| -> Result<Tensor> {
-            let mut v = vec![0.0f32; 4 * n];
-            for i in 0..n {
-                for s in 0..4 {
-                    v[4 * i + s] = (sign * gv[i] as f64 * ga_r[i][s]) as f32;
-                }
-            }
-            Tensor::from_vec(v, [n, 4])?.to_device(dev)
-        };
         let gc = rc
             .then(|| {
                 let v: Vec<f32> = (0..n).map(|i| (gv[i] as f64 * gc_r[i]) as f32).collect();
                 Tensor::from_vec(v, [n])?.to_device(dev)
             })
             .transpose()?;
-        Ok(vec![ra.then(|| mk_box(1.0)).transpose()?, rb.then(|| mk_box(-1.0)).transpose()?, gc])
+        Ok(vec![
+            ra.then(|| box_grad_tensor(&gv, &ga_r, 1.0, dev)).transpose()?,
+            rb.then(|| box_grad_tensor(&gv, &ga_r, -1.0, dev)).transpose()?,
+            gc,
+        ])
     })
 }
 
@@ -427,18 +437,7 @@ fn algebraic_box_loss(
     }
     let out_t = Tensor::from_vec(out, [n])?.to_device(dev)?;
     Tensor::custom_op(op, &[b1], out_t, move |g| {
-        let gv = g.to_vec::<f32>()?;
-        let mut grad = vec![0.0f32; 4 * n];
-        for i in 0..n {
-            let gi = gv[i] as f64;
-            if gi == 0.0 && g_box[i].iter().all(|v| v.is_finite()) {
-                continue;
-            }
-            for s in 0..4 {
-                grad[4 * i + s] = (gi * g_box[i][s]) as f32;
-            }
-        }
-        Ok(vec![Some(Tensor::from_vec(grad, [n, 4])?.to_device(dev)?)])
+        Ok(vec![Some(box_grad_tensor(&g.to_vec::<f32>()?, &g_box, 1.0, dev)?)])
     })
 }
 

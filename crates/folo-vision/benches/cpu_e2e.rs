@@ -9,8 +9,8 @@ use std::hint::black_box;
 use std::time::{Duration, Instant};
 
 use common::{
-    env, env_opt, env_str, env_weights_images, layer_times, load_images, median, ms, resize_all, stats_f64,
-    synth_image, time_ms,
+    env, env_opt, env_str, env_weights_images, layer_times, load_images, median, mixed_shape, ms, resize_all,
+    stats_f64, synth_image, time_ms,
 };
 use folo_core::rng::Rng;
 use folo_core::{Tensor, no_grad};
@@ -124,11 +124,8 @@ fn main() {
         bench_single(name, &[img], iters, idle, false, |x| pred.predict(x).expect("predict"));
     }
     type Shape = fn(usize) -> (u32, u32);
-    let sets: [(&str, Shape); 3] = [
-        ("640x640", |_| (640, 640)),
-        ("1280x720", |_| (1280, 720)),
-        ("mixed", |i| [(1280, 720), (720, 1280), (640, 480), (640, 640)][i % 4]),
-    ];
+    let sets: [(&str, Shape); 3] =
+        [("640x640", |_| (640, 640)), ("1280x720", |_| (1280, 720)), ("mixed", mixed_shape)];
     for (shape, wh) in sets.into_iter().filter(|_| batch > 0) {
         let imgs: Vec<Image> = (0..batch)
             .map(|i| {

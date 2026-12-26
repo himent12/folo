@@ -133,10 +133,18 @@ pub(crate) fn copy_o2o_transfer(
     Ok(())
 }
 
-/// Implement [`ModelIo`] and the shared `.folo` persistence methods (`save`, `from_file`, `open`, `from_file_on`,
-/// `open_on`, `from_file_for_inference`, `from_file_int8`, `open_int8`, `load`, `state`) for a detector model.
+/// Implement [`ModelIo`] and the shared `.folo` persistence methods (`save`, `metadata`, `from_file`, `open`,
+/// `from_file_on`, `open_on`, `from_file_for_inference`, `from_file_int8`, `open_int8`, `load`, `state`,
+/// `transfer_from`, `transfer_from_with_ema`, `transfer_from_with_options`) for a detector model.
 macro_rules! impl_model_io {
-    ($ty:ty, fused_msg: $fused_msg:literal, build: |$meta:ident| $build:expr) => {
+    (
+        $ty:ty,
+        fused_msg: $fused_msg:literal,
+        ema_vis: $ema_vis:vis,
+        build: |$meta:ident| $build:expr,
+        meta_config: |$mc_self:ident| $meta_config:expr,
+        o2o_map: |$o2o_name:ident| $o2o_map:expr
+    ) => {
         impl crate::model::io::ModelIo for $ty {
             fn from_meta($meta: &folo_nn::io::Metadata) -> folo_nn::Result<Self> {
                 let mut model = $build?;
@@ -257,9 +265,61 @@ macro_rules! impl_model_io {
                 Ok(report)
             }
 
+            /// The metadata of a weights file of this model (`folo.arch`, `folo.config`, `folo.classes`,
+            /// `folo.imgsz`, `folo.fused`, and `folo.quant` when an int8 plan is active).
+            pub fn metadata(&self) -> folo_nn::Result<folo_nn::io::Metadata> {
+                let $mc_self = self;
+                crate::model::io::build_metadata(
+                    self,
+                    $meta_config,
+                    self.classes.clone(),
+                    self.imgsz,
+                    self.fused,
+                    self.coco_fit(),
+                    self.int8(),
+                )
+            }
+
             /// Every tensor (parameters and buffers) with its name, in canonical order.
             pub fn state(&self) -> Vec<(String, folo_core::Tensor)> {
                 folo_nn::Module::named_tensors(self).into_iter().map(|t| (t.name, t.tensor)).collect()
+            }
+
+            /// Transfer learning: partial loading for training (copies loaded o2m head weights into the
+            /// o2o head when initialising a dual-head `o2o` model from an `o2m` checkpoint).
+            pub fn transfer_from(&self, file: &folo_nn::io::ModelFile) -> folo_nn::Result<folo_nn::io::LoadReport> {
+                self.transfer_from_with_ema(file, false)
+            }
+
+            /// Transfer learning with optional EMA source selection: when `load_ema` is true and `file`
+            /// carries `ema.*` tensors, loads from the `ema.*` namespace instead of live model weights.
+            $ema_vis fn transfer_from_with_ema(
+                &self,
+                file: &folo_nn::io::ModelFile,
+                load_ema: bool,
+            ) -> folo_nn::Result<folo_nn::io::LoadReport> {
+                Ok(self.transfer_from_with_options(file, load_ema, false)?.0)
+            }
+
+            /// Transfer learning with optional EMA source selection and optional semantic class-name
+            /// partial row transfer onto classification output tensors (`match_classes`).
+            pub fn transfer_from_with_options(
+                &self,
+                file: &folo_nn::io::ModelFile,
+                load_ema: bool,
+                match_classes: bool,
+            ) -> folo_nn::Result<(folo_nn::io::LoadReport, Option<crate::model::class_transfer::ClassTransferReport>)> {
+                crate::model::io::transfer_from_with_options_impl(
+                    self.fused.then_some($fused_msg),
+                    self.has_o2o(),
+                    &self.classes,
+                    file,
+                    load_ema,
+                    match_classes,
+                    |opts| self.load(file, opts),
+                    || self.state(),
+                    |$o2o_name| $o2o_map,
+                )
             }
         }
     };
@@ -269,7 +329,10 @@ pub(crate) use impl_model_io;
 impl_model_io!(
     FoloModel,
     fused_msg: "this model is fused (Conv+BN folded) and can only be loaded for inference; build an unfused model to train",
-    build: |meta| FoloModel::new(meta.config.clone())
+    ema_vis: pub,
+    build: |meta| FoloModel::new(meta.config.clone()),
+    meta_config: |s| s.config.clone(),
+    o2o_map: |name| name.strip_prefix("head.").map(|rest| format!("head.o2o.{rest}"))
 );
 
 #[allow(clippy::too_many_arguments)]
@@ -326,20 +389,6 @@ pub(crate) fn transfer_from_with_options_impl(
 }
 
 impl FoloModel {
-    /// The metadata of a weights file of this model (`folo.arch`, `folo.config`, `folo.classes`, `folo.imgsz`,
-    /// `folo.fused`, and `folo.quant` when an int8 plan is active).
-    pub fn metadata(&self) -> Result<Metadata> {
-        build_metadata(
-            self,
-            self.config.clone(),
-            self.classes.clone(),
-            self.imgsz,
-            self.fused,
-            self.coco_fit(),
-            self.int8(),
-        )
-    }
-
     /// `folo export` from memory: fuse Conv+BN in `F32` (unless already fused), cast to `dtype` and write a
     /// fused `weights` file. The model itself is not modified.
     pub fn export(&self, path: impl AsRef<Path>, dtype: FloatDType) -> Result<()> {
@@ -348,42 +397,6 @@ impl FoloModel {
             meta.extra.remove(quant::META_KEY);
         }
         export_module(path, &meta, self, dtype)
-    }
-
-    /// Transfer learning: partial loading for training (copies loaded `head.*` weights into `head.o2o.*` when
-    /// initialising a dual-head `o2o` model from an `o2m` checkpoint).
-    pub fn transfer_from(&self, file: &ModelFile) -> Result<LoadReport> {
-        self.transfer_from_with_ema(file, false)
-    }
-
-    /// Transfer learning with optional EMA source selection: when `load_ema` is true and `file` carries
-    /// `ema.*` tensors (for example a full training checkpoint), loads from the `ema.*` namespace instead
-    /// of the raw live model weights; otherwise falls back to loading the model namespace.
-    pub fn transfer_from_with_ema(&self, file: &ModelFile, load_ema: bool) -> Result<LoadReport> {
-        Ok(self.transfer_from_with_options(file, load_ema, false)?.0)
-    }
-
-    /// Transfer learning with optional EMA source selection and optional semantic class-name partial row
-    /// transfer onto classification output tensors (`match_classes`).
-    pub fn transfer_from_with_options(
-        &self,
-        file: &ModelFile,
-        load_ema: bool,
-        match_classes: bool,
-    ) -> Result<(LoadReport, Option<ClassTransferReport>)> {
-        transfer_from_with_options_impl(
-            self.fused.then_some(
-                "this model is fused (Conv+BN folded) and can only be loaded for inference; build an unfused model to train",
-            ),
-            self.has_o2o(),
-            &self.classes,
-            file,
-            load_ema,
-            match_classes,
-            |opts| self.load(file, opts),
-            || self.state(),
-            |name| name.strip_prefix("head.").map(|rest| format!("head.o2o.{rest}")),
-        )
     }
 }
 

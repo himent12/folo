@@ -102,6 +102,42 @@ fn check_v2_transfer(
     got
 }
 
+fn save_stamped_model(dir: &TestDir, name: &str, m: &Detector, offset: f32) -> (State, ModelFile) {
+    stamp_class_outputs(m, offset);
+    let snap = state_f32(m);
+    let path = dir.join(name);
+    match m {
+        Detector::V1(v) => v.save(&path),
+        Detector::V2(v) => v.save(&path),
+    }
+    .unwrap();
+    (snap, ModelFile::open(&path).unwrap())
+}
+
+fn save_stamped_v2(
+    dir: &TestDir,
+    name: &str,
+    classes: &[String],
+    seed: u64,
+    offset: f32,
+) -> (State, ModelFile) {
+    save_stamped_model(dir, name, &named_v2(classes, HeadMode::O2m, seed).into(), offset)
+}
+
+fn save_stamped_v1(
+    dir: &TestDir,
+    name: &str,
+    head: &str,
+    classes: &[String],
+    seed: u64,
+    offset: f32,
+) -> (State, ModelFile) {
+    let mut src =
+        FoloModel::with_rng(v1_head_cfg("n", classes.len(), head), &mut CoreRng::seed(seed)).unwrap();
+    src.set_classes(classes.to_vec()).unwrap();
+    save_stamped_model(dir, name, &src.into(), offset)
+}
+
 fn report(matched_classes: usize, target_classes: usize, tensors_sliced: usize) -> ClassTransferReport {
     ClassTransferReport { matched_classes, target_classes, tensors_sliced }
 }
@@ -174,11 +210,7 @@ fn v2_semantic_class_transfer_o2m_o2o_fdr_and_ema() {
                 };
                 assert_eq!(
                     class_rep,
-                    Some(ClassTransferReport {
-                        matched_classes: 3,
-                        target_classes: 4,
-                        tensors_sliced: want_sliced,
-                    }),
+                    Some(report(3, 4, want_sliced)),
                     "src={src_head} dst={dst_head} ema={load_ema}"
                 );
 
@@ -250,14 +282,7 @@ fn v2_365_to_80_objects365_coco_transfer_and_match_classes_off_unchanged() {
     src_classes[200] = "Baseball".into();
     dst_classes[32] = "sports ball".into();
 
-    let mut src = v2_model(v2_full_cfg(365, HeadMode::O2m), Some(21));
-    src.set_classes(src_classes).unwrap();
-    stamp_class_outputs(&src, 7.0);
-    let src_snap = state_f32(&src);
-    let path = dir.join("o365.folo");
-    src.save(&path).unwrap();
-    let file = ModelFile::open(&path).unwrap();
-
+    let (src_snap, file) = save_stamped_v2(&dir, "o365.folo", &src_classes, 21, 7.0);
     check_v2_transfer(&file, &src_snap, &dst_classes, 22, Some(&pairs), Some(report(20, 80, 8)));
     check_v2_transfer(&file, &src_snap, &dst_classes, 22, None, None);
 }
@@ -270,14 +295,7 @@ fn same_nc_permuted_and_identical_class_lists_and_v1_transfer() {
     let src_classes = s(&["cat", "dog", "Sofa", "bird"]);
     let dst_permuted = s(&["dog", "couch", "novel_class", "CAT"]);
     let perm_pairs = [(0usize, 1usize), (1, 2), (3, 0)];
-
-    let mut src_v2 = v2_model(v2_full_cfg(4, HeadMode::O2m), Some(31));
-    src_v2.set_classes(src_classes.clone()).unwrap();
-    stamp_class_outputs(&src_v2, 3.0);
-    let src_v2_snap = state_f32(&src_v2);
-    let v2_path = dir.join("v2_4cls.folo");
-    src_v2.save(&v2_path).unwrap();
-    let v2_file = ModelFile::open(&v2_path).unwrap();
+    let (src_v2_snap, v2_file) = save_stamped_v2(&dir, "v2_4cls.folo", &src_classes, 31, 3.0);
 
     check_v2_transfer(&v2_file, &src_v2_snap, &dst_permuted, 32, Some(&perm_pairs), Some(report(3, 4, 8)));
 
@@ -300,28 +318,17 @@ fn same_nc_permuted_and_identical_class_lists_and_v1_transfer() {
     let v1_pairs = [(0usize, 2usize), (1, 1), (3, 0)];
 
     for src_head in ["o2m", "o2o"] {
-        let mut src_v1 = FoloModel::with_rng(v1_head_cfg("n", 6, src_head), &mut CoreRng::seed(41)).unwrap();
-        src_v1.set_classes(v1_src_classes.clone()).unwrap();
-        stamp_class_outputs(&src_v1, 11.0);
-        let src_v1_snap = state_f32(&src_v1);
-        let v1_path = dir.join(format!("v1_{src_head}.folo"));
-        src_v1.save(&v1_path).unwrap();
-        let v1_file = ModelFile::open(&v1_path).unwrap();
+        let (src_v1_snap, v1_file) =
+            save_stamped_v1(&dir, &format!("v1_{src_head}.folo"), src_head, &v1_src_classes, 41, 11.0);
 
         let mut dst_v1: Detector =
             FoloModel::with_rng(v1_head_cfg("n", 4, "o2o"), &mut CoreRng::seed(42)).unwrap().into();
         dst_v1.set_classes(v1_dst_classes.clone()).unwrap();
         let fresh_v1 = state_f32(&dst_v1);
         let (_, cr_v1) = dst_v1.transfer_from_with_options(&v1_file, false, true).unwrap();
-        assert_eq!(
-            cr_v1,
-            Some(ClassTransferReport { matched_classes: 3, target_classes: 4, tensors_sliced: 12 })
-        );
+        assert_eq!(cr_v1, Some(report(3, 4, 12)));
         let got_v1 = state_f32(&dst_v1);
-        for (name, val) in &got_v1 {
-            if !is_class_output(name) {
-                continue;
-            }
+        for (name, val) in got_v1.iter().filter(|(n, _)| is_class_output(n)) {
             let src_name = if src_v1_snap.contains_key(name) {
                 name.clone()
             } else {
@@ -337,26 +344,16 @@ fn same_nc_permuted_and_identical_class_lists_and_v1_transfer() {
     v1n_src_cls[5] = "Dinning Table".into();
     let mut v1n_dst_cls: Vec<String> = (0..80).map(|i| format!("d_{i}")).collect();
     v1n_dst_cls[12] = "dining table".into();
-    let mut v1n_src = FoloModel::with_rng(v1_head_cfg("n", 365, "o2m"), &mut CoreRng::seed(51)).unwrap();
-    v1n_src.set_classes(v1n_src_cls).unwrap();
-    stamp_class_outputs(&v1n_src, 2.0);
-    let v1n_src_snap = state_f32(&v1n_src);
-    let v1n_path = dir.join("v1n_365.folo");
-    v1n_src.save(&v1n_path).unwrap();
-    let v1n_file = ModelFile::open(&v1n_path).unwrap();
+    let (v1n_src_snap, v1n_file) = save_stamped_v1(&dir, "v1n_365.folo", "o2m", &v1n_src_cls, 51, 2.0);
 
     let mut v1n_dst = FoloModel::with_rng(v1_head_cfg("n", 80, "o2m"), &mut CoreRng::seed(52)).unwrap();
     v1n_dst.set_classes(v1n_dst_cls).unwrap();
     let v1n_fresh = state_f32(&v1n_dst);
     let (_, cr_v1n) = v1n_dst.transfer_from_with_options(&v1n_file, false, true).unwrap();
-    assert_eq!(
-        cr_v1n,
-        Some(ClassTransferReport { matched_classes: 1, target_classes: 80, tensors_sliced: 3 })
-    );
+    assert_eq!(cr_v1n, Some(report(1, 80, 3)));
     let v1n_got = state_f32(&v1n_dst);
     for lv in ["p3", "p4", "p5"] {
-        let w = format!("head.cls.{lv}.out.weight");
-        let b = format!("head.cls.{lv}.out.bias");
+        let (w, b) = (format!("head.cls.{lv}.out.weight"), format!("head.cls.{lv}.out.bias"));
         assert_eq!(v1n_got[&w], v1n_fresh[&w], "{w}: mismatched c_cls must stay untouched");
         assert_rows_transferred(&b, &v1n_got[&b], &v1n_fresh[&b], &v1n_src_snap[&b], &[(12, 5)]);
     }
@@ -386,14 +383,8 @@ fn f16_source_to_f32_target_and_same_nc_zero_match_restore() {
 
     // 2. dst_nc == src_nc with ZERO matched classes exercises restore_class_outputs and preserves
     //    fresh init on every class-output row while still transferring backbone/neck weights.
-    let mut src_zero = v2_model(v2_full_cfg(4, HeadMode::O2m), Some(81));
-    src_zero.set_classes(s(&["alpha", "beta", "gamma", "delta"])).unwrap();
-    stamp_class_outputs(&src_zero, 19.0);
-    let src_zero_snap = state_f32(&src_zero);
-    let zero_path = dir.join("src_zero.folo");
-    src_zero.save(&zero_path).unwrap();
-    let zero_file = ModelFile::open(&zero_path).unwrap();
-
+    let (src_zero_snap, zero_file) =
+        save_stamped_v2(&dir, "src_zero.folo", &s(&["alpha", "beta", "gamma", "delta"]), 81, 19.0);
     let classes = s(&["one", "two", "three", "four"]);
     let got = check_v2_transfer(&zero_file, &src_zero_snap, &classes, 82, Some(&[]), Some(report(0, 4, 0)));
     let stem = "backbone.stem.conv.conv.weight";

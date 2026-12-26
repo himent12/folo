@@ -12,14 +12,6 @@ use crate::model::HeadMode;
 use crate::model::v2::DEFAULT_IOU_FUSION_ALPHA;
 use crate::nms::{Detection, NmsConfig, NmsKind};
 
-fn is_zero_f32(v: &f32) -> bool {
-    *v == 0.0
-}
-
-fn is_false(v: &bool) -> bool {
-    !*v
-}
-
 /// Prediction settings; defaults are MODEL.md §9.3's `predict` column at `imgsz = 640`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -48,12 +40,12 @@ pub struct PredictConfig {
     /// FOLO v2 localization-quality fusion exponent `alpha` in `[0, 1)` (`p_cls^(1 - alpha) * p_iou^alpha`, default `0.5`).
     pub iou_alpha: f32,
     /// Optional post-rescoring localization-quality logit blend `beta` in `[0, 1]` (`0.0` disables; see [`NmsConfig::iou_rank_blend`]).
-    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    #[serde(default, skip_serializing_if = "crate::is_zero_f32")]
     pub iou_rank_blend: f32,
     /// Opt-in horizontal-flip Test-Time Augmentation: evaluate both original and horizontally
     /// flipped views (`2` views on single-scale, `2 × K` views on pyramid/paired schedules) and
     /// merge detections symmetrically (`false` by default; zero overhead when disabled).
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tta_hflip: bool,
     /// Optional runtime JSON-loaded DFL-Rank readout table (`None` uses built-in 25-feature COCO weights).
     #[serde(skip)]

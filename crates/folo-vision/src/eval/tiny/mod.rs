@@ -80,11 +80,18 @@ impl DistSummary {
     }
 }
 
+/// Validate size-bucket edges are strictly increasing positive finite values.
+pub(crate) fn validate_size_edges(e: [f32; 3]) -> Result<(), String> {
+    if !e.iter().all(|v| v.is_finite() && *v > 0.0) || !(e[0] < e[1] && e[1] < e[2]) {
+        return Err(format!("size_edges_px must be strictly increasing positive finite values, got {e:?}"));
+    }
+    Ok(())
+}
+
 /// Normalize size-bucket edges into strictly positive, non-decreasing finite boundaries.
 #[inline]
 pub(crate) fn normalize_size_edges(edges: [f32; 3]) -> [f32; 3] {
-    let ok = edges.iter().all(|v| v.is_finite() && *v > 0.0) && edges[0] < edges[1] && edges[1] < edges[2];
-    if ok { edges } else { DEFAULT_SIZE_EDGES_PX }
+    if validate_size_edges(edges).is_ok() { edges } else { DEFAULT_SIZE_EDGES_PX }
 }
 
 /// Map a GT box to its scale bucket `0..4` using `sqrt(area)`.
@@ -167,13 +174,7 @@ impl TinyEvalConfig {
         if !self.nwd_scale_c.is_finite() || self.nwd_scale_c <= 0.0 {
             return Err(format!("nwd_scale_c must be finite and > 0, got {}", self.nwd_scale_c));
         }
-        let e = self.size_edges_px;
-        if !e.iter().all(|v| v.is_finite() && *v > 0.0) || !(e[0] < e[1] && e[1] < e[2]) {
-            return Err(format!(
-                "size_edges_px must be strictly increasing positive finite values, got {e:?}"
-            ));
-        }
-        Ok(())
+        validate_size_edges(self.size_edges_px)
     }
 
     #[inline]
@@ -549,14 +550,10 @@ impl TinyEvaluator {
 
         // Precompute pairwise IoU, NWD, and center distances for this (image, class) reusing scratch.
         let pairs = np * ng;
-        s.ious.clear();
-        s.ious.resize(pairs, 0.0f64);
-        s.nwds.clear();
-        s.nwds.resize(pairs, 0.0f64);
-        s.dists.clear();
-        s.dists.resize(pairs, f64::INFINITY);
-        s.gt_near_peak.clear();
-        s.gt_near_peak.resize(ng, 0.0f32);
+        reset_vec(&mut s.ious, pairs, 0.0f64);
+        reset_vec(&mut s.nwds, pairs, 0.0f64);
+        reset_vec(&mut s.dists, pairs, f64::INFINITY);
+        reset_vec(&mut s.gt_near_peak, ng, 0.0f32);
         let mut max_iou = 0.0f64;
         let mut max_nwd = 0.0f64;
 
@@ -595,54 +592,28 @@ impl TinyEvaluator {
         acc.gt_near_peak_scores.extend_from_slice(&s.gt_near_peak);
 
         // 1. IoU@0.50 matching (capped to `np_ap` predictions, matching Evaluator bit-for-bit).
-        s.iou50_tp.clear();
-        s.iou50_tp.resize(np_ap, false);
+        reset_vec(&mut s.iou50_tp, np_ap, false);
         let iou50_thr = thresholds[0].min(1.0 - 1e-10);
         if np_ap > 0 && max_iou >= iou50_thr {
-            s.matched.clear();
-            s.matched.resize(ng, false);
+            reset_vec(&mut s.matched, ng, false);
             for d in 0..np_ap {
-                let (mut best, mut m) = (iou50_thr, usize::MAX);
-                for g in 0..ng {
-                    if s.matched[g] {
-                        continue;
-                    }
-                    let v = s.ious[d * ng + g];
-                    if v >= best {
-                        (best, m) = (v, g);
-                    }
-                }
-                if m != usize::MAX {
-                    s.matched[m] = true;
+                if greedy_match_ge(&s.ious[d * ng..(d + 1) * ng], &mut s.matched, iou50_thr).is_some() {
                     s.iou50_tp[d] = true;
                 }
             }
         }
 
         // 2. NWD@0.50:0.05:0.95 matching (capped to `np_ap` predictions).
-        s.nwd_bits.clear();
-        s.nwd_bits.resize(np_ap, 0u16);
-        if np_ap > 0 && max_nwd >= thresholds[0].min(1.0 - 1e-10) {
+        reset_vec(&mut s.nwd_bits, np_ap, 0u16);
+        if np_ap > 0 && max_nwd >= iou50_thr {
             for (t, &thr) in thresholds.iter().enumerate() {
                 let thr_cap = thr.min(1.0 - 1e-10);
                 if max_nwd < thr_cap {
                     break;
                 }
-                s.matched.clear();
-                s.matched.resize(ng, false);
+                reset_vec(&mut s.matched, ng, false);
                 for d in 0..np_ap {
-                    let (mut best, mut m) = (thr_cap, usize::MAX);
-                    for g in 0..ng {
-                        if s.matched[g] {
-                            continue;
-                        }
-                        let v = s.nwds[d * ng + g];
-                        if v >= best {
-                            (best, m) = (v, g);
-                        }
-                    }
-                    if m != usize::MAX {
-                        s.matched[m] = true;
+                    if greedy_match_ge(&s.nwds[d * ng..(d + 1) * ng], &mut s.matched, thr_cap).is_some() {
                         s.nwd_bits[d] |= 1u16 << t;
                     }
                 }
@@ -659,24 +630,10 @@ impl TinyEvaluator {
         }
 
         // 3. Unthresholded 1-to-1 center-distance recall across all surviving predictions.
-        {
-            s.matched.clear();
-            s.matched.resize(ng, false);
-            for d in 0..np {
-                let (mut best_d, mut m) = (rad, usize::MAX);
-                for g in 0..ng {
-                    if s.matched[g] {
-                        continue;
-                    }
-                    let dist = s.dists[d * ng + g];
-                    if dist <= rad && (m == usize::MAX || dist < best_d) {
-                        (best_d, m) = (dist, g);
-                    }
-                }
-                if m != usize::MAX {
-                    s.matched[m] = true;
-                    acc.any_conf_center_hits += 1;
-                }
+        reset_vec(&mut s.matched, ng, false);
+        for d in 0..np {
+            if greedy_match_le(&s.dists[d * ng..(d + 1) * ng], &mut s.matched, rad).is_some() {
+                acc.any_conf_center_hits += 1;
             }
         }
 
@@ -688,59 +645,24 @@ impl TinyEvaluator {
             return;
         }
 
-        s.iou_matched.clear();
-        s.iou_matched.resize(ng, false);
-        s.nwd_matched.clear();
-        s.nwd_matched.resize(ng, false);
-        s.ctr_matched.clear();
-        s.ctr_matched.resize(ng, false);
+        for buf in [&mut s.iou_matched, &mut s.nwd_matched, &mut s.ctr_matched] {
+            reset_vec(buf, ng, false);
+        }
         for d in 0..n_conf {
-            // IoU@0.50 at conf
-            if max_iou >= iou50_thr {
-                let (mut best, mut m) = (iou50_thr, usize::MAX);
-                for g in 0..ng {
-                    if !s.iou_matched[g] {
-                        let v = s.ious[d * ng + g];
-                        if v >= best {
-                            (best, m) = (v, g);
-                        }
-                    }
-                }
-                if m != usize::MAX {
-                    s.iou_matched[m] = true;
-                    acc.iou50_hits_at_conf += 1;
-                    acc.buckets[s.gt_buckets[m]].iou50_hits += 1;
-                }
+            let row = d * ng..(d + 1) * ng;
+            if max_iou >= iou50_thr
+                && let Some(m) = greedy_match_ge(&s.ious[row.clone()], &mut s.iou_matched, iou50_thr)
+            {
+                acc.iou50_hits_at_conf += 1;
+                acc.buckets[s.gt_buckets[m]].iou50_hits += 1;
             }
-            // NWD@0.50 at conf
-            if max_nwd >= iou50_thr {
-                let (mut best, mut m) = (iou50_thr, usize::MAX);
-                for g in 0..ng {
-                    if !s.nwd_matched[g] {
-                        let v = s.nwds[d * ng + g];
-                        if v >= best {
-                            (best, m) = (v, g);
-                        }
-                    }
-                }
-                if m != usize::MAX {
-                    s.nwd_matched[m] = true;
-                    acc.nwd50_hits_at_conf += 1;
-                    acc.buckets[s.gt_buckets[m]].nwd50_hits += 1;
-                }
+            if max_nwd >= iou50_thr
+                && let Some(m) = greedy_match_ge(&s.nwds[row.clone()], &mut s.nwd_matched, iou50_thr)
+            {
+                acc.nwd50_hits_at_conf += 1;
+                acc.buckets[s.gt_buckets[m]].nwd50_hits += 1;
             }
-            // Center distance <= rad at conf
-            let (mut best_d, mut m) = (rad, usize::MAX);
-            for g in 0..ng {
-                if !s.ctr_matched[g] {
-                    let dist = s.dists[d * ng + g];
-                    if dist <= rad && (m == usize::MAX || dist < best_d) {
-                        (best_d, m) = (dist, g);
-                    }
-                }
-            }
-            if m != usize::MAX {
-                s.ctr_matched[m] = true;
+            if let Some((m, best_d)) = greedy_match_le(&s.dists[row], &mut s.ctr_matched, rad) {
                 acc.center_hits += 1;
                 acc.center_err_sum += best_d;
                 let b = &mut acc.buckets[s.gt_buckets[m]];
@@ -881,6 +803,44 @@ impl TinyEvaluator {
             per_class,
             size_buckets: (0..4).map(|b| global_buckets[b].finish(b, edges)).collect(),
         }
+    }
+}
+
+#[inline]
+fn reset_vec<T: Clone>(v: &mut Vec<T>, n: usize, val: T) {
+    v.clear();
+    v.resize(n, val);
+}
+
+#[inline]
+fn greedy_match_ge(scores: &[f64], matched: &mut [bool], thr: f64) -> Option<usize> {
+    let (mut best, mut m) = (thr, usize::MAX);
+    for (g, (&v, &used)) in scores.iter().zip(matched.iter()).enumerate() {
+        if !used && v >= best {
+            (best, m) = (v, g);
+        }
+    }
+    if m != usize::MAX {
+        matched[m] = true;
+        Some(m)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn greedy_match_le(dists: &[f64], matched: &mut [bool], rad: f64) -> Option<(usize, f64)> {
+    let (mut best_d, mut m) = (rad, usize::MAX);
+    for (g, (&d, &used)) in dists.iter().zip(matched.iter()).enumerate() {
+        if !used && d <= rad && (m == usize::MAX || d < best_d) {
+            (best_d, m) = (d, g);
+        }
+    }
+    if m != usize::MAX {
+        matched[m] = true;
+        Some((m, best_d))
+    } else {
+        None
     }
 }
 

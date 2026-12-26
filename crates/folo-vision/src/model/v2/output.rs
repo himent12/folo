@@ -107,11 +107,24 @@ impl HeadOutputV2 {
         Ok((b, a, nc))
     }
 
-    fn check_iou_alpha(ctx: &str, iou_alpha: f32) -> Result<()> {
-        if !iou_alpha.is_finite() || !(0.0..=1.0).contains(&iou_alpha) {
-            return Err(Error::Invalid(format!("{ctx}: iou_alpha must be in 0..=1, got {iou_alpha}")));
+    fn decode_host_with_iou(
+        head: &HeadOutput,
+        iou_raw: &Tensor,
+        a: usize,
+        nc: usize,
+        iou_alpha: f32,
+    ) -> Result<(DecodedBatch, Vec<f32>)> {
+        let mut decoded = head.decode_images()?;
+        let iou_host = if iou_raw.device().is_cpu() {
+            iou_raw.to_dtype(DType::F32)?
+        } else {
+            iou_raw.to_device(Device::Cpu)?.to_dtype(DType::F32)?
+        };
+        let iou_vals = iou_host.to_vec::<f32>()?;
+        if iou_alpha > 0.0 {
+            Self::fuse_iou_batch(&mut decoded, &iou_vals, a, nc, iou_alpha);
         }
-        Ok(())
+        Ok((decoded, iou_vals))
     }
 
     fn fuse_iou_batch(
@@ -164,7 +177,7 @@ impl HeadOutputV2 {
     /// `iou_alpha` in `0..=1` (`p_cls^(1 - alpha) * sigmoid(iou_raw)^alpha`) when `iou_raw` is present and
     /// `iou_alpha > 0`.
     pub fn decode_images(&self, iou_alpha: f32) -> Result<Vec<(Vec<Xyxy>, Vec<f32>)>> {
-        Self::check_iou_alpha("HeadOutputV2::decode_images", iou_alpha)?;
+        crate::model::predict::check_unit("HeadOutputV2::decode_images", "iou_alpha", iou_alpha)?;
         let (b, a, nc) = self.check_decode_shapes(iou_alpha > 0.0)?;
         if a == 0 {
             return Ok(vec![(Vec::new(), Vec::new()); b]);
@@ -179,14 +192,7 @@ impl HeadOutputV2 {
             return Ok(decoded);
         }
         let _g = no_grad();
-        let mut decoded = head.decode_images()?;
-        let iou_host = if iou_raw.device().is_cpu() {
-            iou_raw.to_dtype(DType::F32)?
-        } else {
-            iou_raw.to_device(Device::Cpu)?.to_dtype(DType::F32)?
-        };
-        Self::fuse_iou_batch(&mut decoded, &iou_host.to_vec::<f32>()?, a, nc, iou_alpha);
-        Ok(decoded)
+        Ok(Self::decode_host_with_iou(&head, iou_raw, a, nc, iou_alpha)?.0)
     }
 
     /// Decode and post-process every image into detections, fusing `iou_raw` with exponent `iou_alpha` in
@@ -194,39 +200,12 @@ impl HeadOutputV2 {
     /// post-rescoring calibration when `nms.iou_rank_blend > 0`. When `iou_raw` is `None` or both
     /// `iou_alpha == 0.0` and `nms.iou_rank_blend == 0.0`, delegates straight to [`HeadOutput::detections`].
     pub fn detections(&self, nms: &NmsConfig, iou_alpha: f32) -> Result<Vec<Vec<Detection>>> {
-        Self::check_iou_alpha("HeadOutputV2::detections", iou_alpha)?;
-        if !nms.iou_rank_blend.is_finite() || !(0.0..=1.0).contains(&nms.iou_rank_blend) {
-            return Err(Error::Invalid(format!(
-                "HeadOutputV2::detections: iou_rank_blend must be in 0..=1, got {}",
-                nms.iou_rank_blend
-            )));
-        }
-        if nms.iou_rank_blend > 0.0 && iou_alpha > 0.0 {
-            return Err(Error::Invalid(format!(
-                "HeadOutputV2::detections: iou_rank_blend ({}) requires iou_alpha == 0.0, got iou_alpha = {iou_alpha}",
-                nms.iou_rank_blend
-            )));
-        }
-        if let Some(table) = &nms.rank_table {
-            if nms.score != crate::fusion::ScoreRule::DflRank {
-                return Err(Error::Invalid(format!(
-                    "HeadOutputV2::detections: rank_table requires ScoreRule::DflRank, got {}",
-                    nms.score.as_str()
-                )));
-            }
-            if table.is_iou_aware() {
-                if iou_alpha > 0.0 {
-                    return Err(Error::Invalid(format!(
-                        "HeadOutputV2::detections: 27-feature IoU rank_table requires iou_alpha == 0.0, got iou_alpha = {iou_alpha}"
-                    )));
-                }
-                if self.iou_raw.is_none() {
-                    return Err(Error::Invalid(
-                        "HeadOutputV2::detections: 27-feature IoU rank_table requires iou_raw from a model with iou_head".into(),
-                    ));
-                }
-            }
-        }
+        crate::model::predict::check_iou_detections(
+            "HeadOutputV2::detections",
+            nms,
+            self.iou_raw.is_some(),
+            iou_alpha,
+        )?;
         let want_iou_logits = nms.wants_iou_logits();
         let need_iou = iou_alpha > 0.0 || want_iou_logits;
         let (b, a, nc) = self.check_decode_shapes(need_iou)?;
@@ -254,16 +233,7 @@ impl HeadOutputV2 {
             (aux_out.finish_with_stats(stats_raw)?, decoded, want_iou_logits.then_some(iou_vals))
         } else {
             let aux = aux_out.download()?;
-            let mut decoded = head.decode_images()?;
-            let iou_host = if iou_raw.device().is_cpu() {
-                iou_raw.to_dtype(DType::F32)?
-            } else {
-                iou_raw.to_device(Device::Cpu)?.to_dtype(DType::F32)?
-            };
-            let iou_vals = iou_host.to_vec::<f32>()?;
-            if iou_alpha > 0.0 {
-                Self::fuse_iou_batch(&mut decoded, &iou_vals, a, nc, iou_alpha);
-            }
+            let (decoded, iou_vals) = Self::decode_host_with_iou(&head, iou_raw, a, nc, iou_alpha)?;
             (aux, decoded, want_iou_logits.then_some(iou_vals))
         };
         Ok(decoded

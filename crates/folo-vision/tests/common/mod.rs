@@ -94,11 +94,13 @@ pub fn assert_close_scale(got: &[f32], want: &[f32], atol: f32, rtol: f32, what:
     assert_eq!(got.len(), want.len(), "{what}: length mismatch");
     let scale = want.iter().fold(0f32, |m, v| m.max(v.abs()));
     for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
+        assert!(g.is_finite() && w.is_finite(), "{what}[{i}]: non-finite ({g} vs {w})");
         let tol = atol + rtol * scale.max(w.abs());
         assert!((g - w).abs() <= tol, "{what}[{i}]: got {g}, want {w} (tol {tol:.3e})");
     }
 }
 
+#[track_caller]
 pub fn max_abs_diff(a: &Tensor, b: &Tensor) -> f32 {
     let (av, bv) = (f32s(a), f32s(b));
     assert_eq!(av.len(), bv.len());
@@ -139,8 +141,14 @@ pub fn assert_dets_close(got: &[Detection], want: &[Detection], score_tol: f32, 
     for (i, (a, b)) in got.iter().zip(want).enumerate() {
         assert!(
             a.class == b.class
+                && a.score.is_finite()
+                && b.score.is_finite()
                 && (a.score - b.score).abs() < score_tol
-                && a.bbox.to_array().into_iter().zip(b.bbox.to_array()).all(|(u, v)| (u - v).abs() < box_tol),
+                && a.bbox
+                    .to_array()
+                    .into_iter()
+                    .zip(b.bbox.to_array())
+                    .all(|(u, v)| u.is_finite() && v.is_finite() && (u - v).abs() < box_tol),
             "{what}[{i}]: {a:?} vs {b:?}"
         );
     }
@@ -207,6 +215,7 @@ pub fn assert_in_bounds(dets: &[Detection], w: u32, h: u32, eps: f32) {
 
 #[track_caller]
 pub fn assert_sorted_scores(dets: &[Detection]) {
+    assert!(dets.iter().all(|d| d.score.is_finite()));
     assert!(dets.windows(2).all(|w| w[0].score >= w[1].score));
 }
 
@@ -297,6 +306,7 @@ pub fn assert_int8_steps_match(want: &[Tensor; 3], got: &[Tensor; 3], cal: &Cali
         let s = cal.param(name).unwrap().scale;
         let (a, b) = (f32s(&want[i]), f32s(&got[i]));
         assert_eq!(a.len(), b.len(), "{tag} {name}: length mismatch");
+        assert!(a.iter().chain(&b).all(|v| v.is_finite()), "{tag} {name}: non-finite");
         let steps: Vec<f32> = a.iter().zip(&b).map(|(p, q)| ((p - q) / s).abs().round()).collect();
         let exact = steps.iter().filter(|&&d| d == 0.0).count() as f64 / steps.len() as f64;
         let worst = steps.iter().copied().fold(0f32, f32::max);
@@ -549,6 +559,7 @@ pub fn save_v2_iou_seed_checkpoint(path: &Path, cfg: &TrainConfig, data: &TrainD
     save_checkpoint(path, &meta, &parts).unwrap();
 }
 
+#[track_caller]
 pub fn run_and_assert_resume_bit_exact_with(
     cfg: TrainConfig,
     data: &TrainData,
@@ -578,6 +589,7 @@ pub fn run_and_assert_resume_bit_exact_with(
     (log_a, log_b2)
 }
 
+#[track_caller]
 pub fn run_and_assert_resume_bit_exact(
     cfg: TrainConfig,
     data: &TrainData,
@@ -670,54 +682,52 @@ pub fn frontier_v2_gauge_fixture(seed: u64) -> FoloV2Model {
         .with_mhc_neck(true)
         .with_iou_head(true);
     let model = FoloV2Model::with_rng(cfg, &mut rng).unwrap();
-    let mut unif = |shape: folo_core::Shape, lim: f32| Tensor::rand_uniform(shape, -lim, lim, &mut rng);
+    let mut fill = |t: &Tensor, lim: f32| {
+        init::copy_(t, &Tensor::rand_uniform(t.shape().clone(), -lim, lim, &mut rng)).unwrap();
+    };
     {
         let _g = no_grad();
         if let Some(aa) = &model.backbone.area_attn {
-            init::copy_(&aa.gamma1, &unif(aa.gamma1.shape().clone(), 0.2)).unwrap();
-            init::copy_(&aa.gamma2, &unif(aa.gamma2.shape().clone(), 0.2)).unwrap();
+            [&aa.gamma1, &aa.gamma2].into_iter().for_each(|t| fill(t, 0.2));
         }
         for blk in model.backbone.aifi.items() {
-            init::copy_(&blk.gamma1, &unif(blk.gamma1.shape().clone(), 0.2)).unwrap();
-            init::copy_(&blk.gamma2, &unif(blk.gamma2.shape().clone(), 0.2)).unwrap();
+            [&blk.gamma1, &blk.gamma2].into_iter().for_each(|t| fill(t, 0.2));
         }
         for pad in [&model.neck.pad_p3, &model.neck.pad_p4].into_iter().flatten() {
-            init::copy_(&pad.proj.weight, &unif(pad.proj.weight.shape().clone(), 0.1)).unwrap();
+            fill(&pad.proj.weight, 0.1);
         }
         if let Some(mhc) = &model.neck.mhc_mix {
-            init::copy_(&mhc.mix_logits, &unif(mhc.mix_logits.shape().clone(), 1.0)).unwrap();
+            fill(&mhc.mix_logits, 1.0);
             for lin in &mhc.proj_out {
-                init::copy_(&lin.weight, &unif(lin.weight.shape().clone(), 0.1)).unwrap();
+                fill(&lin.weight, 0.1);
                 if let Some(b) = &lin.bias {
-                    init::copy_(b, &unif(b.shape().clone(), 0.1)).unwrap();
+                    fill(b, 0.1);
                 }
             }
         }
         if let Some(fdr) = &model.head.fdr {
             if let Some(cp) = &fdr.cls_proj {
-                init::copy_(&cp.weight, &unif(cp.weight.shape().clone(), 0.15)).unwrap();
+                fill(&cp.weight, 0.15);
             }
-            for t in [
-                &fdr.box_delta.weight,
-                fdr.box_delta.bias.as_ref().unwrap(),
-                &fdr.cls_delta.weight,
-                fdr.cls_delta.bias.as_ref().unwrap(),
-            ] {
-                init::copy_(t, &unif(t.shape().clone(), 0.1)).unwrap();
-            }
-            if let Some(iou_d) = &fdr.iou_delta {
-                init::copy_(&iou_d.weight, &unif(iou_d.weight.shape().clone(), 0.1)).unwrap();
-                init::copy_(
-                    iou_d.bias.as_ref().unwrap(),
-                    &unif(iou_d.bias.as_ref().unwrap().shape().clone(), 0.1),
-                )
-                .unwrap();
+            for c in [&fdr.box_delta, &fdr.cls_delta].into_iter().chain(fdr.iou_delta.as_ref()) {
+                fill(&c.weight, 0.1);
+                fill(c.bias.as_ref().unwrap(), 0.1);
             }
             for s in fdr.steps.items() {
-                init::copy_(&s.step_gamma, &unif(s.step_gamma.shape().clone(), 0.2)).unwrap();
-                init::copy_(&s.bias, &unif(s.bias.shape().clone(), 0.1)).unwrap();
+                fill(&s.step_gamma, 0.2);
+                fill(&s.bias, 0.1);
             }
         }
+        let rand_bn = |bn: &folo_nn::BatchNorm2d, rng: &mut CoreRng| {
+            for (t, lo, hi) in [
+                (&bn.weight, 0.5, 1.5),
+                (&bn.bias, -0.3, 0.3),
+                (&bn.running_mean, -0.4, 0.4),
+                (&bn.running_var, 0.15, 1.25),
+            ] {
+                t.copy_from(&Tensor::rand_uniform(t.shape().clone(), lo, hi, rng)).unwrap();
+            }
+        };
         model.for_each_module(&mut |name, m| {
             let any = m as &dyn std::any::Any;
             if let Some(block) = any.downcast_ref::<folo_nn::ConvBnAct>()
@@ -725,18 +735,7 @@ pub fn frontier_v2_gauge_fixture(seed: u64) -> FoloV2Model {
                 && let Some(bn) = &block.bn
             {
                 block.conv.weight.copy_from(&block.conv.weight.mul_scalar(0.4).unwrap()).unwrap();
-                bn.weight
-                    .copy_from(&Tensor::rand_uniform(bn.weight.shape().clone(), 0.5, 1.5, &mut rng))
-                    .unwrap();
-                bn.bias
-                    .copy_from(&Tensor::rand_uniform(bn.bias.shape().clone(), -0.3, 0.3, &mut rng))
-                    .unwrap();
-                bn.running_mean
-                    .copy_from(&Tensor::rand_uniform(bn.running_mean.shape().clone(), -0.4, 0.4, &mut rng))
-                    .unwrap();
-                bn.running_var
-                    .copy_from(&Tensor::rand_uniform(bn.running_var.shape().clone(), 0.15, 1.25, &mut rng))
-                    .unwrap();
+                rand_bn(bn, &mut rng);
             } else if let Some(rep) = any.downcast_ref::<folo_vision::model::v2::WsQARepConv3x3>()
                 && let (Some(b), Some(bn)) = (&rep.branches, &rep.bn)
             {
@@ -767,10 +766,7 @@ pub fn frontier_v2_gauge_fixture(seed: u64) -> FoloV2Model {
                         .collect();
                     g.copy_from(&Tensor::from_vec(g_vals, [c_out]).unwrap()).unwrap();
                 }
-                bn.weight.copy_from(&Tensor::rand_uniform([c_out], 0.5, 1.5, &mut rng)).unwrap();
-                bn.bias.copy_from(&Tensor::rand_uniform([c_out], -0.3, 0.3, &mut rng)).unwrap();
-                bn.running_mean.copy_from(&Tensor::rand_uniform([c_out], -0.4, 0.4, &mut rng)).unwrap();
-                bn.running_var.copy_from(&Tensor::rand_uniform([c_out], 0.15, 1.25, &mut rng)).unwrap();
+                rand_bn(bn, &mut rng);
             }
         });
     }
@@ -781,6 +777,13 @@ pub fn frontier_v2_gauge_fixture(seed: u64) -> FoloV2Model {
 /// Collect per-output-channel L2 norms for every unfused bias-free `ConvBnAct` and `WsQARepConv3x3`
 /// (`effective_weight`) inside `model`.
 pub fn gauge_channel_norms(model: &dyn Module) -> (Vec<f32>, Vec<f32>) {
+    let push_norms = |dst: &mut Vec<f32>, t: &Tensor, c_out: usize| {
+        let w = f32s(t);
+        let fan = w.len() / c_out;
+        dst.extend((0..c_out).map(|c| {
+            w[c * fan..(c + 1) * fan].iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>().sqrt() as f32
+        }));
+    };
     let (mut cba, mut rep) = (Vec::new(), Vec::new());
     let mut visit = |m: &dyn Module| {
         let any = m as &dyn std::any::Any;
@@ -788,27 +791,131 @@ pub fn gauge_channel_norms(model: &dyn Module) -> (Vec<f32>, Vec<f32>) {
             && block.conv.bias.is_none()
             && block.bn.is_some()
         {
-            let (w, c_out) = (f32s(&block.conv.weight), block.conv.weight.dims()[0]);
-            let fan = w.len() / c_out;
-            cba.extend((0..c_out).map(|c| {
-                w[c * fan..(c + 1) * fan].iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>().sqrt()
-                    as f32
-            }));
+            push_norms(&mut cba, &block.conv.weight, block.conv.weight.dims()[0]);
         } else if let Some(block) = any.downcast_ref::<folo_vision::model::v2::WsQARepConv3x3>()
             && !block.is_fused()
             && block.branches.is_some()
             && block.bn.is_some()
         {
-            let w_eff = block.effective_weight().unwrap();
-            let (w, c_out) = (f32s(&w_eff), block.out_channels);
-            let fan = w.len() / c_out;
-            rep.extend((0..c_out).map(|c| {
-                w[c * fan..(c + 1) * fan].iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>().sqrt()
-                    as f32
-            }));
+            push_norms(&mut rep, &block.effective_weight().unwrap(), block.out_channels);
         }
     };
     visit(model);
     model.for_each_module(&mut |_, m| visit(m));
     (cba, rep)
+}
+
+#[track_caller]
+pub fn assert_gauge_norms_lifted(before: &[f32], after: &[f32], tag: &str) {
+    assert_eq!(before.len(), after.len(), "{tag}: len mismatch");
+    for (i, (&b, &a)) in before.iter().zip(after).enumerate() {
+        assert!(b.is_finite() && a.is_finite(), "{tag}[{i}]: non-finite ({b} -> {a})");
+        if b > 1e-4 {
+            let want = if b >= folo_vision::train::GAUGE_TARGET_NORM {
+                b
+            } else {
+                (b * 4.0).min(folo_vision::train::GAUGE_TARGET_NORM)
+            };
+            assert!(
+                (a - want).abs() <= 1e-4 * want.max(1.0),
+                "{tag}[{i}]: before={b}, after={a}, want={want}"
+            );
+        }
+    }
+}
+
+/// Apply Floor Gauge Normalization to a frontier `FoloV2Model` on CPU or GPU, verifying `eval()` parity
+/// (`< 1e-5`), per-channel L2 norm lifting for both `ConvBnAct` and `WsQARepConv3x3`, and `fuse()` parity
+/// (`< 1e-5`) while leaving `model` fused at exit.
+#[track_caller]
+pub fn assert_frontier_v2_gauge_norm_and_fuse(
+    model: &mut FoloV2Model,
+    x: &Tensor,
+    tag: &str,
+) -> folo_vision::train::GaugeNormReport {
+    let fused_before = model.fused_eval_clone().unwrap();
+    let eval_snapshot = |m: &FoloV2Model| {
+        let _g = no_grad();
+        (
+            m.forward_head(x, HeadMode::O2m).unwrap(),
+            m.forward_head(x, HeadMode::O2o).unwrap(),
+            gauge_channel_norms(m),
+        )
+    };
+    let (o2m_before, o2o_before, (cba_before, rep_before)) = eval_snapshot(model);
+    let report = folo_vision::train::apply_floor_gauge_norm(model).unwrap();
+    assert!(
+        report.rep_layers_visited >= 22 && report.rep_layers_rescaled == report.rep_layers_visited,
+        "{tag}: {report:?}"
+    );
+    let (o2m_after, o2o_after, (cba_after, rep_after)) = eval_snapshot(model);
+    for (name, a, b) in [
+        ("o2m box", &o2m_after.box_raw, &o2m_before.box_raw),
+        ("o2m cls", &o2m_after.cls_raw, &o2m_before.cls_raw),
+        ("o2m iou", o2m_after.iou_raw.as_ref().unwrap(), o2m_before.iou_raw.as_ref().unwrap()),
+        ("o2o cls", &o2o_after.cls_raw, &o2o_before.cls_raw),
+    ] {
+        let diff = max_abs_diff(a, b);
+        assert!(diff < 1e-5, "{tag} {name} eval diff {diff:.3e} >= 1e-5");
+    }
+    assert!(!cba_before.is_empty() && !rep_before.is_empty());
+    assert_gauge_norms_lifted(&cba_before, &cba_after, &format!("{tag} ConvBnAct"));
+    assert_gauge_norms_lifted(&rep_before, &rep_after, &format!("{tag} WsQARepConv3x3"));
+    model.fuse().unwrap();
+    for (before_t, after_t) in fused_before.named_tensors().iter().zip(model.named_tensors()) {
+        assert_eq!(before_t.name, after_t.name);
+        let diff = max_abs_diff(&before_t.tensor, &after_t.tensor);
+        assert!(diff < 1e-5, "{tag} fused tensor `{}` diff {diff:.3e} >= 1e-5", before_t.name);
+    }
+    report
+}
+
+/// Write a tiny 2-class synthetic YOLO dataset into `dir`, open it unweighted, then write a
+/// `soft_scores.jsonl` marking odd training entries as pseudo with `pseudo_score` and reopen it.
+/// Return both datasets and the counts of pseudo-labeled and total training boxes.
+pub fn write_soft_yolo_dataset(
+    dir: &std::path::Path,
+    images: usize,
+    val_fraction: f32,
+    seed: u64,
+    pseudo_score: f32,
+) -> (TrainData, TrainData, usize, usize) {
+    let to_td = |d: folo_data::LoadedDataset| TrainData {
+        train: std::sync::Arc::new(d.train),
+        val: std::sync::Arc::new(d.val),
+        classes: d.classes,
+    };
+    folo_data::synthetic::write_yolo(
+        &folo_data::synthetic::SyntheticConfig {
+            images,
+            val_fraction,
+            imgsz: 64,
+            seed,
+            classes: vec!["circle".into(), "square".into()],
+            ..Default::default()
+        },
+        dir,
+        folo_data::ImageFormat::Png,
+    )
+    .unwrap();
+    let plain = folo_data::open(dir).unwrap();
+    let mut lines = String::new();
+    let (mut pseudo_boxes, mut total) = (0, 0);
+    for (i, e) in plain.train.entries().iter().enumerate() {
+        let name = e.image.file_name().unwrap().to_str().unwrap();
+        let is_pseudo = i % 2 == 1;
+        total += e.boxes.len();
+        if is_pseudo {
+            pseudo_boxes += e.boxes.len();
+        }
+        let sc = if is_pseudo { pseudo_score } else { 1.0f32 };
+        lines.push_str(&format!(
+            "{{\"file\":\"{name}\",\"is_pseudo\":{is_pseudo},\"scores\":{}}}\n",
+            serde_json::to_string(&vec![sc; e.boxes.len()]).unwrap()
+        ));
+    }
+    std::fs::write(dir.join("soft_scores.jsonl"), lines).unwrap();
+    let soft = folo_data::open(dir).unwrap();
+    assert!(soft.train.entries().iter().any(|e| e.weights.is_some()));
+    (to_td(plain), to_td(soft), pseudo_boxes, total)
 }

@@ -16,30 +16,13 @@
 //! only into `student_iou_raw`, with closed-form gradient
 //! `d(total)/d(iou_raw_S) = B * iou_gain * w_a * (sigmoid(iou_raw_S) - p_iou_T) / N`.
 
-use folo_core::{DType, Error, Result, Tensor, no_grad};
+use folo_core::{Result, Tensor, no_grad};
 
-use super::MAX_GAIN;
-use crate::loss::invalid;
+use super::{MAX_GAIN, as_f32_or_f16, bernoulli_entropy, check_f32_or_f16, check_inv_normaliser};
 use crate::loss::terms::sum_fixed_order;
+use crate::loss::{invalid, zero_connected};
 
 const OP: &str = "iou_distill_loss";
-
-fn as_f32(t: &Tensor) -> Result<Tensor> {
-    match t.dtype() {
-        DType::F32 => Ok(t.clone()),
-        DType::F16 => t.to_dtype(DType::F32),
-        other => Err(Error::DTypeMismatch { op: OP, expected: DType::F32, got: other }),
-    }
-}
-
-fn zero_iou_distill_loss(s_f32: &Tensor) -> Result<Tensor> {
-    let dev = s_f32.device();
-    let out = Tensor::zeros_with([], DType::F32, dev)?;
-    let shape = s_f32.shape().clone();
-    Tensor::custom_op("iou_distill_zero", &[s_f32], out, move |_| {
-        Ok(vec![Some(Tensor::zeros_with(&shape, DType::F32, dev)?)])
-    })
-}
 
 fn iou_distill_unnorm(
     student_iou_raw: &Tensor,
@@ -75,23 +58,18 @@ fn iou_distill_unnorm(
         )));
     }
 
-    let s_f32 = as_f32(student_iou_raw)?;
+    let s_f32 = as_f32_or_f16(OP, student_iou_raw)?;
     if gain == 0.0 {
-        for t in [teacher_iou_prob, anchor_weights] {
-            if !matches!(t.dtype(), DType::F32 | DType::F16) {
-                return Err(Error::DTypeMismatch { op: OP, expected: DType::F32, got: t.dtype() });
-            }
-        }
-        return Ok((zero_iou_distill_loss(&s_f32)?, None));
+        check_f32_or_f16(OP, teacher_iou_prob)?;
+        check_f32_or_f16(OP, anchor_weights)?;
+        return Ok((zero_connected("iou_distill_zero", &[&s_f32])?, None));
     }
 
     let (p, h, w) = {
         let _g = no_grad();
-        let p = as_f32(teacher_iou_prob)?.detach();
-        let tiny = f32::MIN_POSITIVE;
-        let xlogx = |t: &Tensor| t.mul(&t.clamp(tiny, f32::MAX)?.log()?);
-        let h = xlogx(&p)?.add(&xlogx(&p.rsub_scalar(1.0)?)?)?.neg()?;
-        let w = as_f32(anchor_weights)?.detach();
+        let p = as_f32_or_f16(OP, teacher_iou_prob)?.detach();
+        let h = bernoulli_entropy(&p)?;
+        let w = as_f32_or_f16(OP, anchor_weights)?.detach();
         (p, h, w)
     };
 
@@ -137,19 +115,7 @@ pub fn iou_distill_loss_with_inv_normaliser(
     inv_normaliser: &Tensor,
     gain: f32,
 ) -> Result<Tensor> {
-    let dev = student_iou_raw.device();
-    if inv_normaliser.device() != dev {
-        return Err(Error::DeviceMismatch { op: OP, lhs: dev, rhs: inv_normaliser.device() });
-    }
-    if inv_normaliser.dtype() != DType::F32 {
-        return Err(Error::DTypeMismatch { op: OP, expected: DType::F32, got: inv_normaliser.dtype() });
-    }
-    if !inv_normaliser.dims().is_empty() {
-        return Err(invalid(format!(
-            "{OP}: inv_normaliser {:?} must be a rank-0 scalar",
-            inv_normaliser.dims()
-        )));
-    }
+    check_inv_normaliser(OP, student_iou_raw.device(), inv_normaliser)?;
     let (sum, batch) = iou_distill_unnorm(student_iou_raw, teacher_iou_prob, anchor_weights, gain)?;
     let Some(b) = batch else { return Ok(sum) };
     sum.mul_scalar((b as f32) * gain)?.mul(&inv_normaliser.detach())

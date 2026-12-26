@@ -107,21 +107,55 @@ impl Predicted {
             .collect())
     }
 
-    /// Merge one unflipped batch and its horizontally reflected twin into original-image coordinates.
-    pub(super) fn join_hflip_single(mut self, mut flipped: Self, nms: &NmsConfig) -> Result<Self> {
-        let n = self.meta.len();
-        if self.dets.len() != n
-            || self.truths.len() != n
-            || flipped.dets.len() != n
-            || flipped.meta.len() != n
-            || self
-                .meta
-                .iter()
-                .zip(&flipped.meta)
-                .any(|(a, b)| a.index != b.index || a.orig_size != b.orig_size)
+    fn check_aligned(base: &Self, others: &[Self]) -> Result<()> {
+        let n = base.meta.len();
+        if base.dets.len() != n
+            || base.truths.len() != n
+            || others.iter().any(|v| {
+                v.dets.len() != n
+                    || v.meta.len() != n
+                    || base
+                        .meta
+                        .iter()
+                        .zip(&v.meta)
+                        .any(|(a, b)| a.index != b.index || a.orig_size != b.orig_size)
+            })
         {
             return Err(Error::Dataset("validation views received different images".into()));
         }
+        Ok(())
+    }
+
+    fn scatter_selected(
+        &mut self,
+        selected: &[Option<usize>],
+        chosen: Option<usize>,
+        n: usize,
+    ) -> Result<()> {
+        let want = selected.iter().filter(|&&s| s == chosen).count();
+        if selected.len() != n || self.dets.len() != want {
+            return Err(Error::Dataset("adaptive view output length mismatch".into()));
+        }
+        // Metadata covers the full batch even for a compacted pass.
+        let mut compact = std::mem::take(&mut self.dets).into_iter();
+        self.dets = selected
+            .iter()
+            .map(|&s| if s == chosen { compact.next().unwrap() } else { Vec::new() })
+            .collect();
+        Ok(())
+    }
+
+    fn unmap_truth_row(meta: &mut ImageMeta, truths: &mut [Truth]) {
+        for t in truths {
+            t.bbox = unmap_box(meta, &t.bbox);
+        }
+        meta.ratio = [1., 1.];
+        meta.pad = [0., 0.];
+    }
+
+    /// Merge one unflipped batch and its horizontally reflected twin into original-image coordinates.
+    pub(super) fn join_hflip_single(mut self, mut flipped: Self, nms: &NmsConfig) -> Result<Self> {
+        Self::check_aligned(&self, std::slice::from_ref(&flipped))?;
         self.unmap(None);
         flipped.unmap(None);
         self.dets
@@ -131,11 +165,7 @@ impl Predicted {
             .zip(self.truths.par_iter_mut())
             .for_each(|(((i, dets), meta), truths)| {
                 *dets = merge_hflip(dets, &flipped.dets[i], meta.orig_size, nms);
-                for t in truths {
-                    t.bbox = unmap_box(meta, &t.bbox);
-                }
-                meta.ratio = [1., 1.];
-                meta.pad = [0., 0.];
+                Self::unmap_truth_row(meta, truths);
             });
         Ok(self)
     }
@@ -148,72 +178,35 @@ impl Predicted {
         nms: &NmsConfig,
         selected: &[Option<usize>],
     ) -> Result<Self> {
-        let expected = views.count() * 2;
-        if all.len() != expected {
+        if all.len() != views.count() * 2 {
             return Err(Error::Dataset("validation views received different images".into()));
         }
-        let n = all[0].meta.len();
-        let fixed = views.fixed_count();
+        let (n, fixed) = (all[0].meta.len(), views.fixed_count());
         for slot in fixed..views.count() {
-            let chosen = Some(slot);
-            let want = selected.iter().filter(|&&s| s == chosen).count();
             for offset in 0..2 {
-                let p = &mut all[2 * slot + offset];
-                if selected.len() != n || p.dets.len() != want {
-                    return Err(Error::Dataset("adaptive view output length mismatch".into()));
-                }
-                let mut compact = std::mem::take(&mut p.dets).into_iter();
-                p.dets = selected
-                    .iter()
-                    .map(|&s| if s == chosen { compact.next().unwrap() } else { Vec::new() })
-                    .collect();
+                all[2 * slot + offset].scatter_selected(selected, Some(slot), n)?;
             }
         }
-        if all[0].dets.len() != n
-            || all[0].truths.len() != n
-            || all[1..].iter().any(|v| {
-                v.dets.len() != n
-                    || v.meta.len() != n
-                    || all[0]
-                        .meta
-                        .iter()
-                        .zip(&v.meta)
-                        .any(|(a, b)| a.index != b.index || a.orig_size != b.orig_size)
-            })
-        {
-            return Err(Error::Dataset("validation views received different images".into()));
-        }
+        Self::check_aligned(&all[0], &all[1..])?;
         for v in &mut all {
             v.unmap(None);
         }
         let view_nms = ViewPair::view_nms(nms);
-        let mut meta = std::mem::take(&mut all[0].meta);
-        let mut truths = std::mem::take(&mut all[0].truths);
+        let (mut meta, mut truths) = (std::mem::take(&mut all[0].meta), std::mem::take(&mut all[0].truths));
         let dets: Vec<Vec<Detection>> = (0..n)
             .into_par_iter()
             .map(|i| {
                 let size = meta[i].orig_size;
                 let pick = |slot: usize, flip_orient: bool| -> Option<&[Detection]> {
-                    if slot >= fixed && selected[i] != Some(slot) {
-                        return None;
-                    }
-                    let idx = 2 * slot + usize::from((slot % 2 == 1) ^ flip_orient);
-                    Some(all[idx].dets[i].as_slice())
+                    (slot < fixed || selected[i] == Some(slot)).then(|| {
+                        let idx = 2 * slot + usize::from((slot % 2 == 1) ^ flip_orient);
+                        all[idx].dets[i].as_slice()
+                    })
                 };
-                let dets_a =
-                    views.merge(pick(0, false).expect("first view"), |k| pick(k, false), size, &view_nms);
-                let dets_b =
-                    views.merge(pick(0, true).expect("first view"), |k| pick(k, true), size, &view_nms);
-                merge_hflip(&dets_a, &dets_b, size, nms)
+                views.merge_hflip(pick, size, &view_nms, nms)
             })
             .collect();
-        meta.par_iter_mut().zip(truths.par_iter_mut()).for_each(|(m, ts)| {
-            for t in ts {
-                t.bbox = unmap_box(m, &t.bbox);
-            }
-            m.ratio = [1., 1.];
-            m.pad = [0., 0.];
-        });
+        meta.par_iter_mut().zip(truths.par_iter_mut()).for_each(|(m, ts)| Self::unmap_truth_row(m, ts));
         Ok(Predicted { dets, meta, truths, mirrored_width: None })
     }
 
@@ -224,35 +217,14 @@ impl Predicted {
         nms: &NmsConfig,
         selected: &[Option<usize>],
     ) -> Result<Self> {
-        let n = self.meta.len();
-        let fixed = views.fixed_count();
+        let (n, fixed) = (self.meta.len(), views.fixed_count());
         for (i, p) in rest.iter_mut().enumerate().skip(fixed - 1) {
-            let chosen = Some(i + 1);
-            if selected.len() != n || p.dets.len() != selected.iter().filter(|&&s| s == chosen).count() {
-                return Err(Error::Dataset("adaptive view output length mismatch".into()));
-            }
-            // Metadata covers the full batch even for a compacted pass.
-            let mut compact = std::mem::take(&mut p.dets).into_iter();
-            p.dets = selected
-                .iter()
-                .map(|&s| if s == chosen { compact.next().unwrap() } else { Vec::new() })
-                .collect();
+            p.scatter_selected(selected, Some(i + 1), n)?;
         }
-        if rest.len() + 1 != views.count()
-            || self.dets.len() != n
-            || self.truths.len() != n
-            || rest.iter().any(|v| {
-                v.dets.len() != n
-                    || v.meta.len() != n
-                    || self
-                        .meta
-                        .iter()
-                        .zip(&v.meta)
-                        .any(|(a, b)| a.index != b.index || a.orig_size != b.orig_size)
-            })
-        {
+        if rest.len() + 1 != views.count() {
             return Err(Error::Dataset("validation views received different images".into()));
         }
+        Self::check_aligned(&self, rest)?;
         self.unmap(None);
         for (v, (_, reflection)) in rest.iter_mut().zip(views.iter().skip(1)) {
             v.unmap(reflection);
@@ -267,11 +239,7 @@ impl Predicted {
                     (slot < fixed || selected[i] == Some(slot)).then(|| rest[slot - 1].dets[i].as_slice())
                 };
                 *dets = views.merge(dets, others, meta.orig_size, nms);
-                for t in truths {
-                    t.bbox = unmap_box(meta, &t.bbox);
-                }
-                meta.ratio = [1., 1.];
-                meta.pad = [0., 0.];
+                Self::unmap_truth_row(meta, truths);
             });
         Ok(self)
     }

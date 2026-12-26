@@ -16,10 +16,6 @@ fn default_soft_nms_sigma() -> f32 {
     DEFAULT_SOFT_NMS_SIGMA
 }
 
-fn is_zero_f32(v: &f32) -> bool {
-    *v == 0.0
-}
-
 /// Suppression rule used by NMS (default: [`NmsKind::Standard`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -142,7 +138,7 @@ pub struct NmsConfig {
     /// When `beta > 0.0`, `score != ScoreRule::None`, and [`crate::nms::DflInputs::iou_logits`] are
     /// provided by a FOLO v2 `iou_head` model, calibrates each kept box's rescored probability via
     /// `sigmoid(logit(p_rank) + beta * (logit(p_iou) - logit(p_cls)))`.
-    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    #[serde(default, skip_serializing_if = "crate::is_zero_f32")]
     pub iou_rank_blend: f32,
     /// Optional runtime JSON-loaded DFL-Rank readout table (`None` uses the built-in 25-feature COCO table).
     ///

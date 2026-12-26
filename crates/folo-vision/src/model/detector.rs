@@ -41,11 +41,7 @@ impl DetectorOutput {
 
     /// Decode `(boxes, scores)` per image, fusing `iou_raw` with exponent `iou_alpha` when present.
     pub fn decode_images(&self, iou_alpha: f32) -> Result<Vec<(Vec<Xyxy>, Vec<f32>)>> {
-        if !iou_alpha.is_finite() || !(0.0..=1.0).contains(&iou_alpha) {
-            return Err(folo_nn::Error::Invalid(format!(
-                "DetectorOutput::decode_images: iou_alpha must be in 0..=1, got {iou_alpha}"
-            )));
-        }
+        crate::model::predict::check_unit("DetectorOutput::decode_images", "iou_alpha", iou_alpha)?;
         if self.iou_raw.is_some() && iou_alpha > 0.0 {
             self.as_v2_output().decode_images(iou_alpha)
         } else {
@@ -56,43 +52,12 @@ impl DetectorOutput {
     /// Decode and post-process detections per image, fusing `iou_raw` with exponent `iou_alpha` when present
     /// and forwarding `iou_raw` logits into post-rescoring calibration when `nms.iou_rank_blend > 0`.
     pub fn detections(&self, nms: &NmsConfig, iou_alpha: f32) -> Result<Vec<Vec<Detection>>> {
-        if !iou_alpha.is_finite() || !(0.0..=1.0).contains(&iou_alpha) {
-            return Err(folo_nn::Error::Invalid(format!(
-                "DetectorOutput::detections: iou_alpha must be in 0..=1, got {iou_alpha}"
-            )));
-        }
-        if !nms.iou_rank_blend.is_finite() || !(0.0..=1.0).contains(&nms.iou_rank_blend) {
-            return Err(folo_nn::Error::Invalid(format!(
-                "DetectorOutput::detections: iou_rank_blend must be in 0..=1, got {}",
-                nms.iou_rank_blend
-            )));
-        }
-        if nms.iou_rank_blend > 0.0 && iou_alpha > 0.0 {
-            return Err(folo_nn::Error::Invalid(format!(
-                "DetectorOutput::detections: iou_rank_blend ({}) requires iou_alpha == 0.0, got iou_alpha = {iou_alpha}",
-                nms.iou_rank_blend
-            )));
-        }
-        if let Some(table) = &nms.rank_table {
-            if nms.score != crate::fusion::ScoreRule::DflRank {
-                return Err(folo_nn::Error::Invalid(format!(
-                    "DetectorOutput::detections: rank_table requires ScoreRule::DflRank, got {}",
-                    nms.score.as_str()
-                )));
-            }
-            if table.is_iou_aware() {
-                if iou_alpha > 0.0 {
-                    return Err(folo_nn::Error::Invalid(format!(
-                        "DetectorOutput::detections: 27-feature IoU rank_table requires iou_alpha == 0.0, got iou_alpha = {iou_alpha}"
-                    )));
-                }
-                if self.iou_raw.is_none() {
-                    return Err(folo_nn::Error::Invalid(
-                        "DetectorOutput::detections: 27-feature IoU rank_table requires iou_raw from a model with iou_head".into(),
-                    ));
-                }
-            }
-        }
+        crate::model::predict::check_iou_detections(
+            "DetectorOutput::detections",
+            nms,
+            self.iou_raw.is_some(),
+            iou_alpha,
+        )?;
         if self.iou_raw.is_some() && (iou_alpha > 0.0 || nms.wants_iou_logits()) {
             self.as_v2_output().detections(nms, iou_alpha)
         } else {
@@ -240,18 +205,12 @@ impl Detector {
 
     /// Model scale identifier (`"n"`, `"s"`, `"m"`, `"l"`, `"x"`).
     pub fn scale(&self) -> &str {
-        match self {
-            Detector::V1(m) => m.config().scale.as_str(),
-            Detector::V2(m) => m.config().scale.as_str(),
-        }
+        match_det!(self, |m| m.config().scale.as_str())
     }
 
     /// Expected input image channel count (`3` for RGB).
     pub fn in_channels(&self) -> usize {
-        match self {
-            Detector::V1(m) => m.config().in_channels,
-            Detector::V2(m) => m.config().in_channels,
-        }
+        match_det!(self, |m| m.config().in_channels)
     }
 
     /// True when this is a FOLO v2 model with an `iou_out` localization-quality head branch.

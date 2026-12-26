@@ -1,0 +1,241 @@
+//! Shared unit-test helpers for `folo-vision` internal tests (`#[cfg(test)]`).
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use folo_core::rng::Rng;
+use folo_core::{DType, Device, Grads, Tensor, no_grad};
+use folo_data::synthetic::{SyntheticConfig, SyntheticDataset};
+use folo_data::{Dataset, Split};
+use folo_nn::{Linear, Module, init};
+
+use crate::model::v2::{FoloV2Config, FoloV2Model};
+use crate::nms::{Detection, NmsConfig};
+
+/// Copy any CPU/GPU `F32`/`F16` tensor to a host `Vec<f32>`.
+pub(crate) fn f32v(t: &Tensor) -> Vec<f32> {
+    let t = if t.dtype() == DType::F32 { t.clone() } else { t.to_dtype(DType::F32).unwrap() };
+    let t = if t.device().is_cpu() { t } else { t.to_device(Device::Cpu).unwrap() };
+    t.to_vec::<f32>().unwrap()
+}
+
+/// Maximum absolute difference between two equal-length finite slices (panics on non-finite values).
+#[track_caller]
+pub(crate) fn max_abs_diff(x: &[f32], y: &[f32]) -> f32 {
+    assert_eq!(x.len(), y.len());
+    assert!(x.iter().chain(y).all(|v| v.is_finite()), "non-finite value");
+    x.iter().zip(y).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max)
+}
+
+#[track_caller]
+pub(crate) fn assert_slice_close(got: &[f32], want: &[f32], tol: f32, tag: &str) {
+    assert_eq!(got.len(), want.len(), "{tag}: length mismatch {} != {}", got.len(), want.len());
+    for (i, (&a, &b)) in got.iter().zip(want).enumerate() {
+        assert!(a.is_finite() && b.is_finite() && (a - b).abs() < tol, "{tag}[{i}]: {a} vs {b} (tol={tol})");
+    }
+}
+
+#[track_caller]
+pub(crate) fn assert_tensors_close(got: &Tensor, want: &Tensor, tol: f32, tag: &str) {
+    assert_slice_close(&f32v(got), &f32v(want), tol, tag);
+}
+
+#[track_caller]
+pub(crate) fn assert_all_params_finite_nonzero(m: &dyn Module, grads: &Grads, min_abs: f32) {
+    for (name, p) in m.named_parameters() {
+        let g = grads.get(&p).unwrap_or_else(|| panic!("missing grad for {name}"));
+        let vals = f32v(g);
+        assert!(
+            vals.iter().all(|v| v.is_finite()) && vals.iter().any(|v| v.abs() > min_abs),
+            "non-finite or zero grad on {name}"
+        );
+    }
+}
+
+pub(crate) fn copy_uniform(t: &Tensor, lo: f32, hi: f32, rng: &mut Rng) {
+    init::copy_(t, &Tensor::rand_uniform(t.shape().clone(), lo, hi, rng)).unwrap();
+}
+
+pub(crate) fn randomize_linear(lin: &Linear, w_bound: f32, b_bound: f32, rng: &mut Rng) {
+    copy_uniform(&lin.weight, -w_bound, w_bound, rng);
+    if let Some(b) = &lin.bias {
+        copy_uniform(b, -b_bound, b_bound, rng);
+    }
+}
+
+pub(crate) fn copy_matching_state(src: &dyn Module, dst: &dyn Module) {
+    let _g = no_grad();
+    let map: HashMap<String, Tensor> = src.named_tensors().into_iter().map(|t| (t.name, t.tensor)).collect();
+    for t in dst.named_tensors() {
+        if let Some(s) = map.get(&t.name) {
+            t.tensor.copy_from(s).unwrap();
+        }
+    }
+}
+
+/// Return `(Device, GpuContext)` when a non-CPU hardware GPU adapter is available.
+pub(crate) fn hardware_gpu() -> Option<(Device, folo_gpu::GpuContext)> {
+    let ctx = folo_gpu::GpuContext::shared().ok()?;
+    if ctx.summary().device_type == "Cpu" {
+        return None;
+    }
+    Some((folo_gpu::init().ok()?, ctx))
+}
+
+/// Return a GPU `Device` for tests (skips software adapters unless `FOLO_GPU_TEST_SOFTWARE` is set).
+pub(crate) fn test_gpu() -> Option<Device> {
+    let ctx = folo_gpu::GpuContext::shared().ok()?;
+    if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
+        return None;
+    }
+    folo_gpu::init().ok()
+}
+
+pub(crate) fn set_v2_iou_bias(m: &FoloV2Model, val: f32) {
+    let _g = no_grad();
+    for lv in &m.head.levels {
+        if let Some(iou_out) = &lv.box_branch.iou_out
+            && let Some(bias) = &iou_out.bias
+        {
+            bias.copy_from(&Tensor::from_vec(vec![val], [1]).unwrap()).unwrap();
+        }
+    }
+}
+
+pub(crate) fn det_bits(d: &[Detection]) -> Vec<(u32, u32, [u32; 4])> {
+    d.iter().map(|x| (x.class, x.score.to_bits(), x.bbox.to_array().map(f32::to_bits))).collect()
+}
+
+#[track_caller]
+pub(crate) fn assert_det_bits_eq(a: &[Detection], b: &[Detection], tag: &str) {
+    assert_eq!(det_bits(a), det_bits(b), "{tag}");
+}
+
+#[track_caller]
+pub(crate) fn assert_dets_close(a: &[Detection], b: &[Detection], score_tol: f32, box_tol: f32, tag: &str) {
+    assert_eq!(a.len(), b.len(), "{tag}: len {} != {}", a.len(), b.len());
+    for (da, db) in a.iter().zip(b) {
+        assert_eq!(da.class, db.class, "{tag}: class mismatch");
+        assert!(
+            da.score.is_finite() && db.score.is_finite() && (da.score - db.score).abs() < score_tol,
+            "{tag}: score {} vs {}",
+            da.score,
+            db.score
+        );
+        for (ca, cb) in da.bbox.to_array().iter().zip(db.bbox.to_array()) {
+            assert!(ca.is_finite() && cb.is_finite() && (ca - cb).abs() < box_tol, "{tag}: box {ca} vs {cb}");
+        }
+    }
+}
+
+pub(crate) fn run_lazy_v2(m: &FoloV2Model, x: &Tensor, nms: &NmsConfig) -> Vec<Vec<Detection>> {
+    m.predict_candidates(x, nms).unwrap().iter().map(|c| m.finish_candidates(c, nms)).collect()
+}
+
+pub(crate) fn make_v2_test_model(
+    cfg: FoloV2Config,
+    seed: u64,
+    cls_bias: f32,
+    iou_bias: Option<f32>,
+    randomize_extras: bool,
+) -> FoloV2Model {
+    let mut rng = Rng::seed(seed);
+    let mut m = FoloV2Model::with_rng(cfg, &mut rng).unwrap();
+    {
+        let _g = no_grad();
+        for t in m.named_tensors() {
+            let n = t.tensor.numel();
+            let v = if t.name.ends_with("running_mean") {
+                Some(Tensor::rand_uniform([n], -0.2, 0.2, &mut rng))
+            } else if t.name.ends_with("running_var") {
+                Some(Tensor::rand_uniform([n], 0.5, 1.5, &mut rng))
+            } else if (t.name.contains("head.cls.") || t.name.contains("head.o2o."))
+                && t.name.ends_with(".out.bias")
+            {
+                Some(t.tensor.zeros_like().unwrap().add_scalar(cls_bias).unwrap())
+            } else if let Some(ib) = iou_bias
+                && t.name.ends_with(".iou_out.bias")
+            {
+                Some(t.tensor.zeros_like().unwrap().add_scalar(ib).unwrap())
+            } else if !randomize_extras && t.name.contains("pad_p") && t.name.ends_with(".weight") {
+                Some(Tensor::rand_uniform(t.tensor.shape().clone(), -0.15, 0.15, &mut rng))
+            } else if randomize_extras
+                && t.name.contains("head.fdr.")
+                && (t.name.ends_with(".weight")
+                    || t.name.ends_with(".bias")
+                    || t.name.ends_with(".step_gamma"))
+            {
+                Some(Tensor::rand_uniform(t.tensor.shape().clone(), -0.15, 0.15, &mut rng))
+            } else if randomize_extras
+                && t.name.contains("neck.mhc_mix.")
+                && (t.name.ends_with(".weight")
+                    || t.name.ends_with(".bias")
+                    || t.name.ends_with("mix_logits"))
+            {
+                Some(Tensor::rand_uniform(t.tensor.shape().clone(), -0.25, 0.25, &mut rng))
+            } else {
+                None
+            };
+            if let Some(src) = v {
+                t.tensor.copy_from(&src).unwrap();
+            }
+        }
+    }
+    m.eval();
+    m.fuse().unwrap();
+    m
+}
+
+#[track_caller]
+pub(crate) fn check_layerscale_block_identity_and_grad<M: Module + folo_nn::Forward>(
+    blk: &M,
+    gamma1: &Tensor,
+    gamma2: &Tensor,
+    id_shapes: &[(usize, usize)],
+    grad_hw: (usize, usize),
+    grad_seed: u64,
+    rng: &mut Rng,
+) -> Tensor {
+    for &(h, w) in id_shapes {
+        let x = folo_nn::init::uniform([1, 8, h, w], 0.5, rng);
+        let y = {
+            let _g = no_grad();
+            blk.forward(&x).unwrap()
+        };
+        assert_eq!(f32v(&y), f32v(&x), "{h}x{w}");
+    }
+    folo_nn::init::copy_(gamma1, &folo_nn::init::uniform([8], 0.3, rng)).unwrap();
+    folo_nn::init::copy_(gamma2, &folo_nn::init::uniform([8], 0.3, rng)).unwrap();
+    let x_g = folo_nn::init::uniform([1, 8, grad_hw.0, grad_hw.1], 0.3, rng);
+    let w_g = folo_nn::init::uniform([1, 8, grad_hw.0, grad_hw.1], 0.5, rng);
+    let cfg =
+        folo_core::testing::GradCheck { eps: 5e-3, atol: 3e-3, rtol: 2e-2, max_checks: 32, seed: grad_seed };
+    folo_core::testing::grad_check_with(
+        |v| blk.forward(&v[0]).map_err(|e| folo_core::Error::Autograd(e.to_string()))?.mul(&w_g)?.mean_all(),
+        std::slice::from_ref(&x_g),
+        &cfg,
+    )
+    .unwrap();
+    let loss = blk.forward(&x_g.clone().requires_grad_()).unwrap().mul(&w_g).unwrap().mean_all().unwrap();
+    assert_all_params_finite_nonzero(blk, &loss.backward().unwrap(), 1e-8);
+    let y_amp = folo_core::with_autocast(true, || blk.forward(&x_g)).unwrap();
+    assert!(f32v(&y_amp).iter().all(|v| v.is_finite()));
+    x_g
+}
+
+pub(crate) fn tiny_synth_dataset(images: usize, classes: &[&str], imgsz: u32, seed: u64) -> Arc<dyn Dataset> {
+    Arc::new(
+        SyntheticDataset::new(
+            SyntheticConfig {
+                images,
+                classes: classes.iter().map(|&s| s.into()).collect(),
+                imgsz,
+                seed,
+                val_fraction: 0.0,
+                ..SyntheticConfig::default()
+            },
+            Split::Train,
+        )
+        .unwrap(),
+    )
+}

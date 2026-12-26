@@ -52,20 +52,9 @@ fn predict_config_validates_iou_alpha_and_nms_kind_and_runs_v2_iou_head() {
     }
 
     // FOLO v2 with `iou_head = true`: `iou_alpha` controls fusion between class and IoU logits.
-    let mut v2_cfg = FoloV2Config::new("n", 2).unwrap();
-    v2_cfg.iou_head = true;
-    let model = FoloV2Model::new(v2_cfg).unwrap();
+    let model = FoloV2Model::new(FoloV2Config::new("n", 2).unwrap().with_iou_head(true)).unwrap();
     // Bias `iou_out` strongly positive so `sigmoid(iou_raw) ~= 0.98`, cleanly separating alpha 0 / 0.5 / 1.0.
-    {
-        let _g = no_grad();
-        for lv in &model.head.levels {
-            if let Some(iou_out) = &lv.box_branch.iou_out
-                && let Some(bias) = &iou_out.bias
-            {
-                bias.copy_from(&Tensor::from_vec(vec![4.0f32], [1]).unwrap()).unwrap();
-            }
-        }
-    }
+    crate::test_util::set_v2_iou_bias(&model, 4.0);
     let opts = |alpha: f32, nms_kind| PredictConfig {
         imgsz: 64,
         conf: 0.0,
@@ -76,19 +65,14 @@ fn predict_config_validates_iou_alpha_and_nms_kind_and_runs_v2_iou_head() {
     };
     let img = Image::new(64, 64, [110, 90, 70]);
     let mut pred = Predictor::new_v2(model, opts(0.0, NmsKind::Standard)).unwrap();
-    let d0 = pred.predict(&img).unwrap().detections;
-    pred.set_config(opts(0.5, NmsKind::Diou)).unwrap();
-    let d5 = pred.predict(&img).unwrap().detections;
-    pred.set_config(opts(0.9, NmsKind::SoftLinear)).unwrap();
-    let d9 = pred.predict(&img).unwrap().detections;
-    assert!(!d0.is_empty() && !d5.is_empty() && !d9.is_empty());
-    assert!(
-        d0[0].score < d5[0].score && d5[0].score < d9[0].score,
-        "expected monotonic score increase with positive iou bias: a0={} a0.5={} a0.9={}",
-        d0[0].score,
-        d5[0].score,
-        d9[0].score
-    );
+    let [s0, s5, s9] =
+        [(0.0, NmsKind::Standard), (0.5, NmsKind::Diou), (0.9, NmsKind::SoftLinear)].map(|(alpha, kind)| {
+            pred.set_config(opts(alpha, kind)).unwrap();
+            let dets = pred.predict(&img).unwrap().detections;
+            assert!(!dets.is_empty());
+            dets[0].score
+        });
+    assert!(s0 < s5 && s5 < s9, "expected monotonic score increase: a0={s0} a0.5={s5} a0.9={s9}");
 }
 
 #[test]
@@ -161,30 +145,30 @@ fn tta_hflip_equivariance_single_and_pyramid_and_false_parity() {
         }
     };
 
-    // Single-scale 2-view horizontal-flip equivariance (standard + refine_edges + batch parity).
-    let s_orig = pred_on.predict(&img).unwrap();
-    let s_mir = pred_on.predict(&mir).unwrap();
-    assert_equivariant(&s_orig.detections, &s_mir.detections, "single-scale hflip");
-    let s_batch = pred_on.predict_batch(&[img.clone(), mir.clone()]).unwrap();
-    assert_eq!(s_batch[0].detections, s_orig.detections);
-    assert_eq!(s_batch[1].detections, s_mir.detections);
-
-    let e_orig = pred_on.predict_with_edges(&img, true).unwrap();
-    let e_mir = pred_on.predict_with_edges(&mir, true).unwrap();
-    assert_equivariant(&e_orig.detections, &e_mir.detections, "single-scale refine_edges hflip");
-
-    // Multi-scale 8-view pyramid (4 scales x 2 flips) equivariance, both plain and refined.
+    // Single-scale 2-view & multi-scale 8-view horizontal-flip equivariance + batch parity.
     let sides = [64, 96, 64, 96];
-    let p_orig = pred_on.predict_pyramid(&img, sides).unwrap();
-    let p_mir = pred_on.predict_pyramid(&mir, sides).unwrap();
-    assert_equivariant(&p_orig.detections, &p_mir.detections, "pyramid 8-view hflip");
-
-    let rp_orig = pred_on.predict_refined_pyramid(&img, sides).unwrap();
-    let rp_mir = pred_on.predict_refined_pyramid(&mir, sides).unwrap();
+    let pair = [img.clone(), mir.clone()];
+    let (s_orig, s_mir) = (pred_on.predict(&img).unwrap(), pred_on.predict(&mir).unwrap());
+    assert_equivariant(&s_orig.detections, &s_mir.detections, "single-scale hflip");
+    let s_batch = pred_on.predict_batch(&pair).unwrap();
+    assert_eq!((&s_batch[0].detections, &s_batch[1].detections), (&s_orig.detections, &s_mir.detections));
+    assert_equivariant(
+        &pred_on.predict_with_edges(&img, true).unwrap().detections,
+        &pred_on.predict_with_edges(&mir, true).unwrap().detections,
+        "single-scale refine_edges hflip",
+    );
+    assert_equivariant(
+        &pred_on.predict_pyramid(&img, sides).unwrap().detections,
+        &pred_on.predict_pyramid(&mir, sides).unwrap().detections,
+        "pyramid 8-view hflip",
+    );
+    let (rp_orig, rp_mir) = (
+        pred_on.predict_refined_pyramid(&img, sides).unwrap(),
+        pred_on.predict_refined_pyramid(&mir, sides).unwrap(),
+    );
     assert_equivariant(&rp_orig.detections, &rp_mir.detections, "refined-pyramid 8-view hflip");
-    let rp_batch = pred_on.predict_batch_refined_pyramid(&[img.clone(), mir.clone()], sides).unwrap();
-    assert_eq!(rp_batch[0].detections, rp_orig.detections);
-    assert_eq!(rp_batch[1].detections, rp_mir.detections);
+    let rp_batch = pred_on.predict_batch_refined_pyramid(&pair, sides).unwrap();
+    assert_eq!((&rp_batch[0].detections, &rp_batch[1].detections), (&rp_orig.detections, &rp_mir.detections));
 
     // `tta_hflip = false` bit-exact single-pass and 4-view parity (different from 2x flipped views).
     let off_single = pred_off.predict(&img).unwrap();
@@ -193,6 +177,5 @@ fn tta_hflip_equivariance_single_and_pyramid_and_false_parity() {
         pred_off.predict_batch(std::slice::from_ref(&img)).unwrap()[0].detections
     );
     assert_ne!(off_single.detections, s_orig.detections);
-    let off_pyr = pred_off.predict_refined_pyramid(&img, sides).unwrap();
-    assert_ne!(off_pyr.detections, rp_orig.detections);
+    assert_ne!(pred_off.predict_refined_pyramid(&img, sides).unwrap().detections, rp_orig.detections);
 }

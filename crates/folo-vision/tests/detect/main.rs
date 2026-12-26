@@ -32,8 +32,17 @@ pub(crate) fn q8_v1_pred(seed: u64, cal_seed: u64, zero_bias: bool, cfg: Predict
     Predictor::new(m, cfg).unwrap()
 }
 
+#[track_caller]
 pub(crate) fn assert_timing_sum(t: &folo_vision::Timing) {
-    assert!(t.preprocess_ms >= 0.0 && t.inference_ms >= 0.0 && t.postprocess_ms >= 0.0);
+    assert!(
+        t.preprocess_ms.is_finite()
+            && t.inference_ms.is_finite()
+            && t.postprocess_ms.is_finite()
+            && t.total_ms.is_finite()
+            && t.preprocess_ms >= 0.0
+            && t.inference_ms >= 0.0
+            && t.postprocess_ms >= 0.0
+    );
     assert!((t.total_ms - (t.preprocess_ms + t.inference_ms + t.postprocess_ms)).abs() < 1e-6);
 }
 

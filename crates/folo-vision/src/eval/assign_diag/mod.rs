@@ -24,7 +24,9 @@ use serde::{Deserialize, Serialize};
 use crate::assign::{TalConfig, iou_plain};
 use crate::boxes::Xyxy;
 use crate::decode::{bbox2dist, dist2bbox};
-use crate::eval::tiny::{DEFAULT_SIZE_EDGES_PX, DistSummary, SIZE_BUCKET_NAMES, normalize_size_edges};
+use crate::eval::tiny::{
+    DEFAULT_SIZE_EDGES_PX, DistSummary, SIZE_BUCKET_NAMES, normalize_size_edges, validate_size_edges,
+};
 use crate::model::v2::iou::DEFAULT_IOU_FUSION_ALPHA;
 
 /// Maximum plain IoU achievable for ground-truth box `gt` from one anchor at grid coordinates
@@ -101,36 +103,27 @@ impl AssignDiagConfig {
         if self.reg_max < 2 {
             return Err(format!("reg_max must be >= 2, got {}", self.reg_max));
         }
-        if !self.iou_alpha.is_finite() || !(0.0..=1.0).contains(&self.iou_alpha) {
-            return Err(format!("iou_alpha must be in [0, 1], got {}", self.iou_alpha));
-        }
-        if !self.conf_thresh.is_finite() || !(0.0..=1.0).contains(&self.conf_thresh) {
-            return Err(format!("conf_thresh must be in [0, 1], got {}", self.conf_thresh));
-        }
-        let e = self.size_edges_px;
-        if !e.iter().all(|v| v.is_finite() && *v > 0.0) || !(e[0] < e[1] && e[1] < e[2]) {
-            return Err(format!(
-                "size_edges_px must be strictly increasing positive finite values, got {e:?}"
-            ));
-        }
         let t = &self.tal;
-        if !t.alpha.is_finite() || t.alpha < 0.0 {
-            return Err(format!("tal.alpha must be finite and >= 0, got {}", t.alpha));
+        for (name, val) in [
+            ("iou_alpha", self.iou_alpha),
+            ("conf_thresh", self.conf_thresh),
+            ("tal.nwd_weight", t.nwd_weight),
+        ] {
+            if !val.is_finite() || !(0.0..=1.0).contains(&val) {
+                return Err(format!("{name} must be in [0, 1], got {val}"));
+            }
         }
-        if !t.beta.is_finite() || t.beta < 0.0 {
-            return Err(format!("tal.beta must be finite and >= 0, got {}", t.beta));
-        }
-        if !t.eps.is_finite() || t.eps < 0.0 {
-            return Err(format!("tal.eps must be finite and >= 0, got {}", t.eps));
-        }
-        if !t.min_box_size.is_finite() || t.min_box_size < 0.0 {
-            return Err(format!("tal.min_box_size must be finite and >= 0, got {}", t.min_box_size));
-        }
-        if !t.nwd_weight.is_finite() || !(0.0..=1.0).contains(&t.nwd_weight) {
-            return Err(format!("tal.nwd_weight must be in [0, 1], got {}", t.nwd_weight));
-        }
-        if !t.stal_min_px.is_finite() || t.stal_min_px < 0.0 {
-            return Err(format!("tal.stal_min_px must be finite and >= 0, got {}", t.stal_min_px));
+        validate_size_edges(self.size_edges_px)?;
+        for (name, val) in [
+            ("tal.alpha", t.alpha),
+            ("tal.beta", t.beta),
+            ("tal.eps", t.eps),
+            ("tal.min_box_size", t.min_box_size),
+            ("tal.stal_min_px", t.stal_min_px),
+        ] {
+            if !val.is_finite() || val < 0.0 {
+                return Err(format!("{name} must be finite and >= 0, got {val}"));
+            }
         }
         Ok(())
     }

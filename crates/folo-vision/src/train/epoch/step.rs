@@ -140,24 +140,7 @@ fn unpack_pipelined_probes(
         }
     }
 
-    let inv_n = 1.0 / batch_n.max(1) as f32;
-    let cwd_item = cwd_val.map(|v| v * inv_n);
-    let vfm_item = vfm_val.map(|v| v * inv_n);
-    let vfm_p4_item = vfm_p4_val.map(|v| v * inv_n);
-    let iou_item = iou_kd_val.map(|v| v * inv_n);
-    let kd = (o2m_ok
-        && (det_kd.is_some()
-            || cwd_item.is_some()
-            || vfm_item.is_some()
-            || vfm_p4_item.is_some()
-            || iou_item.is_some()))
-    .then_some(KdReport {
-        detector: det_kd,
-        cwd: cwd_item,
-        vfm: vfm_item,
-        vfm_p4: vfm_p4_item,
-        iou: iou_item,
-    });
+    let kd = build_kd_report(det_kd, cwd_val, vfm_val, vfm_p4_val, iou_kd_val, batch_n, o2m_ok);
     let finite = o2m_ok
         && o2o_ok
         && aux_ok
@@ -170,7 +153,41 @@ fn unpack_pipelined_probes(
     Ok((items, kd, finite))
 }
 
-/// Submit deferred downloads (`probes` + optional batched BN scalar), run speculative backward, drop caller
+fn build_kd_report(
+    detector: Option<(f32, f32)>,
+    cwd_val: Option<f32>,
+    vfm_val: Option<f32>,
+    vfm_p4_val: Option<f32>,
+    iou_kd_val: Option<f32>,
+    batch_n: usize,
+    ok: bool,
+) -> Option<KdReport> {
+    let inv_n = 1.0 / batch_n.max(1) as f32;
+    let [cwd, vfm, vfm_p4, iou] = [cwd_val, vfm_val, vfm_p4_val, iou_kd_val].map(|v| v.map(|x| x * inv_n));
+    (ok && (detector.is_some() || cwd.is_some() || vfm.is_some() || vfm_p4.is_some() || iou.is_some()))
+        .then_some(KdReport { detector, cwd, vfm, vfm_p4, iou })
+}
+
+fn eval_cwd_loss(
+    student_pyramid: Option<&[Tensor; 3]>,
+    teacher_pyramid: Option<&[Tensor; 3]>,
+    d: &crate::loss::DistillConfig,
+) -> Result<Option<Tensor>> {
+    match (student_pyramid, teacher_pyramid) {
+        (Some(sp), Some(tp)) if d.cwd_gain > 0.0 => {
+            Ok(Some(crate::loss::distill::cwd_loss(sp, tp, d.cwd_temperature, d.cwd_gain)?))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn add_opt_loss(acc: &mut Option<Tensor>, term: Tensor) -> Result<()> {
+    *acc = Some(match acc.take() {
+        Some(prev) => prev.add(&term)?,
+        None => term,
+    });
+    Ok(())
+}
 /// handles via `cleanup`, flush the GPU queue, and return `(pending_probes, bn_finite, grads_res)`.
 fn submit_pipelined_backward(
     c: &folo_gpu::GpuContext,
@@ -272,10 +289,7 @@ impl Trainer {
                     inp.loss_cfg.golsd_temp,
                     per_w,
                 )?;
-                golsd_loss = Some(match golsd_loss {
-                    Some(prev) => prev.add(&lg)?,
-                    None => lg,
-                });
+                add_opt_loss(&mut golsd_loss, lg)?;
             }
         }
         let (kd_pair, cross_kd_pair, cwd_loss, iou_kd_loss) =
@@ -285,12 +299,7 @@ impl Trainer {
                     let kd_p = t.loss_device(&inp.box_raw, &inp.cls_raw, inv_t, d, kd_asg)?;
                     let xkd_p =
                         cross_out.as_ref().map(|co| t.cross_loss_device(co, inv_t, d, kd_asg)).transpose()?;
-                    let cwd_l = match (&student_pyramid, t.pyramid()) {
-                        (Some(sp), Some(tp)) if d.cwd_gain > 0.0 => {
-                            Some(crate::loss::distill::cwd_loss(sp, tp, d.cwd_temperature, d.cwd_gain)?)
-                        }
-                        _ => None,
-                    };
+                    let cwd_l = eval_cwd_loss(student_pyramid.as_ref(), t.pyramid(), d)?;
                     let iou_kd_l = match (&inp.iou_raw, d.iou_gain > 0.0) {
                         (Some(iou_t), true) => t.iou_loss_device(iou_t, inv_t, d)?,
                         _ => None,
@@ -329,10 +338,8 @@ impl Trainer {
         if let Some(a) = &aux_dev {
             total = total.add(&a.total.mul_scalar(self.cfg.aux_head_gain)?)?;
         }
-        for term in [&iou_loss, &golsd_loss, &cwd_loss, &vfm_p5_loss, &vfm_p4_loss, &iou_kd_loss]
-            .into_iter()
-            .flatten()
-        {
+        let extras = [&iou_loss, &golsd_loss, &cwd_loss, &vfm_p5_loss, &vfm_p4_loss, &iou_kd_loss];
+        for term in extras.into_iter().flatten() {
             total = total.add(term)?;
         }
 
@@ -342,12 +349,7 @@ impl Trainer {
         aux_dev.as_ref().inspect(|a| probes.push(&a.stats));
         kd_pair.as_ref().inspect(|(_, st)| probes.push(st));
         cross_kd_pair.as_ref().inspect(|(_, st)| probes.push(st));
-        for term in [&iou_loss, &golsd_loss, &cwd_loss, &vfm_p5_loss, &vfm_p4_loss, &iou_kd_loss]
-            .into_iter()
-            .flatten()
-        {
-            probes.push(term);
-        }
+        probes.extend(extras.into_iter().flatten());
         let flags = PipelinedFlags {
             has_o2o: o2o_dev.is_some(),
             has_aux: aux_dev.is_some(),
@@ -370,20 +372,8 @@ impl Trainer {
             &probes,
             || drop(cleanup.take()),
         )?;
-        drop((
-            total,
-            o2m_dev,
-            o2o_dev,
-            aux_dev,
-            kd_pair,
-            cross_kd_pair,
-            iou_loss,
-            golsd_loss,
-            cwd_loss,
-            vfm_p5_loss,
-            vfm_p4_loss,
-            iou_kd_loss,
-        ));
+        drop((total, o2m_dev, o2o_dev, aux_dev, kd_pair, cross_kd_pair));
+        drop((iou_loss, golsd_loss, cwd_loss, vfm_p5_loss, vfm_p4_loss, iou_kd_loss));
         let (items, kd, finite) =
             unpack_pipelined_probes(pending, &flags, w_m, self.cfg.aux_head_gain, inp.n, bn_ok)?;
         Ok(StepOutcome {
@@ -457,10 +447,7 @@ impl Trainer {
                         inp.loss_cfg.golsd_temp,
                         per_w,
                     )?;
-                    aux_loss = Some(match aux_loss {
-                        Some(prev) => prev.add(&lg)?,
-                        None => lg,
-                    });
+                    add_opt_loss(&mut aux_loss, lg)?;
                 }
             }
         }
@@ -490,12 +477,7 @@ impl Trainer {
                     dl.cls += xdl.cls;
                     dl.dfl += xdl.dfl;
                 }
-                let cwd_l = match (&student_pyramid, t.pyramid()) {
-                    (Some(sp), Some(tp)) if d.cwd_gain > 0.0 => {
-                        Some(crate::loss::distill::cwd_loss(sp, tp, d.cwd_temperature, d.cwd_gain)?)
-                    }
-                    _ => None,
-                };
+                let cwd_l = eval_cwd_loss(student_pyramid.as_ref(), t.pyramid(), d)?;
                 let iou_kd_l = match (&inp.iou_raw, d.iou_gain > 0.0) {
                     (Some(iou_t), true) => t.iou_loss(iou_t, loss.target_score_sum, d)?,
                     _ => None,
@@ -561,23 +543,17 @@ impl Trainer {
             None => true,
         };
         let bn_probe = inp.snapshot.prepare_live_finite_check()?;
-        let (iou_val, cwd_val, vfm_val, vfm_p4_val, iou_kd_val, bn_finite) = {
+        let extras = [iou_loss, cwd_loss_t, vfm_loss_t, vfm_p4_loss_t, iou_kd_loss_t];
+        let (aux_vals, bn_finite) = {
             let bn_dev = match &bn_probe {
                 LiveFiniteCheck::DeviceScalar(s) if s.device() == self.device => Some(s),
                 _ => None,
             };
-            let aux_opts = [
-                iou_loss.as_ref(),
-                cwd_loss_t.as_ref(),
-                vfm_loss_t.as_ref(),
-                vfm_p4_loss_t.as_ref(),
-                iou_kd_loss_t.as_ref(),
-            ];
             let mut batch_dl: Vec<&Tensor> = Vec::with_capacity(6);
             let mut aux_idx = [None; 5];
             let mut bn_idx = None;
             if ctx.is_some() {
-                for (slot, opt) in aux_idx.iter_mut().zip(aux_opts) {
+                for (slot, opt) in aux_idx.iter_mut().zip(&extras) {
                     if let Some(l) = opt
                         && l.device() == self.device
                     {
@@ -592,40 +568,27 @@ impl Trainer {
                     batch_dl.push(s);
                 }
             }
-            let host = if let (Some(c), true) = (ctx, !batch_dl.is_empty()) {
-                folo_gpu::download_many(c, &batch_dl)?
-            } else {
-                Vec::new()
+            let host = match (ctx, batch_dl.is_empty()) {
+                (Some(c), false) => folo_gpu::download_many(c, &batch_dl)?,
+                _ => Vec::new(),
             };
-            let read_aux = |idx: Option<usize>, opt: Option<&Tensor>| -> Result<Option<f32>> {
-                match (idx, opt) {
-                    (Some(i), _) => Ok(Some(host[i].item::<f32>()?)),
-                    (None, Some(l)) => Ok(Some(l.item::<f32>()?)),
-                    (None, None) => Ok(None),
-                }
-            };
+            let mut vals = [None; 5];
+            for (v, (idx, opt)) in vals.iter_mut().zip(aux_idx.into_iter().zip(&extras)) {
+                *v = match (idx, opt) {
+                    (Some(i), _) => Some(host[i].item::<f32>()?),
+                    (None, Some(l)) => Some(l.item::<f32>()?),
+                    (None, None) => None,
+                };
+            }
             let bn_ok = match (bn_idx, bn_probe) {
                 (Some(i), _) => host[i].item::<f32>()?.is_finite(),
                 (None, LiveFiniteCheck::Ready(ok)) => ok,
                 (None, LiveFiniteCheck::DeviceScalar(s)) => s.item::<f32>()?.is_finite(),
             };
-            (
-                read_aux(aux_idx[0], aux_opts[0])?,
-                read_aux(aux_idx[1], aux_opts[1])?,
-                read_aux(aux_idx[2], aux_opts[2])?,
-                read_aux(aux_idx[3], aux_opts[3])?,
-                read_aux(aux_idx[4], aux_opts[4])?,
-                bn_ok,
-            )
+            (vals, bn_ok)
         };
         let mut extra_ok = true;
-        for (term, val) in [
-            (iou_loss, iou_val),
-            (cwd_loss_t, cwd_val),
-            (vfm_loss_t, vfm_val),
-            (vfm_p4_loss_t, vfm_p4_val),
-            (iou_kd_loss_t, iou_kd_val),
-        ] {
+        for (term, val) in extras.into_iter().zip(aux_vals) {
             match (term, val) {
                 (Some(t), Some(v)) if v.is_finite() => {
                     loss.total = loss.total.add(&t)?;
@@ -635,23 +598,16 @@ impl Trainer {
                 (None, _) => {}
             }
         }
-        let inv_n = 1.0 / inp.n.max(1) as f32;
-        let cwd_item = cwd_val.map(|v| v * inv_n);
-        let vfm_item = vfm_val.map(|v| v * inv_n);
-        let vfm_p4_item = vfm_p4_val.map(|v| v * inv_n);
-        let iou_item = iou_kd_val.map(|v| v * inv_n);
-        let kd = (kd.is_some()
-            || cwd_item.is_some()
-            || vfm_item.is_some()
-            || vfm_p4_item.is_some()
-            || iou_item.is_some())
-        .then(|| KdReport {
-            detector: kd.map(|k| (k.cls, k.dfl)),
-            cwd: cwd_item,
-            vfm: vfm_item,
-            vfm_p4: vfm_p4_item,
-            iou: iou_item,
-        });
+        let [_, cwd_val, vfm_val, vfm_p4_val, iou_kd_val] = aux_vals;
+        let kd = build_kd_report(
+            kd.map(|k| (k.cls, k.dfl)),
+            cwd_val,
+            vfm_val,
+            vfm_p4_val,
+            iou_kd_val,
+            inp.n,
+            true,
+        );
         let finite =
             loss.is_finite() && kd.is_none_or(KdReport::is_finite) && extra_ok && aux_ok && bn_finite;
         let grads = finite.then(|| backward_with_scaler(&loss.total, self.scaler.as_ref())).transpose()?;

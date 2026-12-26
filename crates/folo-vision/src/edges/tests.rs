@@ -1,16 +1,37 @@
 use super::*;
 
-fn pattern() -> Image {
-    let mut img = Image::new(96, 63, [0; 3]);
+fn pattern_img(w: u32, h: u32, pixel: impl Fn(usize, usize, usize) -> usize) -> Image {
+    let mut img = Image::new(w, h, [0; 3]);
+    let w = w as usize;
     for (n, byte) in img.data.iter_mut().enumerate() {
-        let (x, y, k) = ((n / 3) % 96, n / 288, n % 3);
-        *byte = (x * 3 + y * 5 + k * 37 + usize::from(x >= 15) * 90 + usize::from(y >= 49) * 72) as u8;
+        *byte = pixel((n / 3) % w, n / (w * 3), n % 3) as u8;
     }
     img
 }
 
+fn pattern() -> Image {
+    pattern_img(96, 63, |x, y, k| {
+        x * 3 + y * 5 + k * 37 + usize::from(x >= 15) * 90 + usize::from(y >= 49) * 72
+    })
+}
+
 fn candidate() -> Detection {
     Detection { score: 0.75, class: 9, bbox: Xyxy::new(13., 5.125, 81., 50.5) }
+}
+
+fn map_det(lb: &Letterbox, score: f32, class: u32, xyxy: [f32; 4]) -> Detection {
+    Detection { score, class, bbox: Xyxy::from_array(lb.map_xyxy(xyxy)) }
+}
+
+fn make_planar_f32(img: &Image, lb: &Letterbox) -> Vec<f32> {
+    let mut out = vec![0f32; 3 * lb.out[0] as usize * lb.out[1] as usize];
+    lb.apply_planar_f32(img, 114, 1.0 / 255.0, &mut out);
+    out
+}
+fn make_rgb0(img: &Image, lb: &Letterbox) -> Vec<u32> {
+    let mut out = vec![0u32; lb.out[0] as usize * lb.out[1] as usize];
+    lb.apply_rgb0_u8(img, 114, &mut out);
+    out
 }
 
 #[test]
@@ -113,15 +134,13 @@ fn rgb_matches_independent_reference_and_odd_padding_on_both_layouts() {
     assert_eq!(rgb[0].class, candidate().class);
     for (w, h) in [(96, 96), (160, 160), (96, 64), (64, 96)] {
         let lb = Letterbox::compute(img.width, img.height, w, h, &Default::default());
-        let mut net = [candidate(), Detection { bbox: Xyxy::new(0., 0., 96., 63.), ..candidate() }];
-        for d in &mut net {
-            d.bbox = Xyxy::from_array(lb.map_xyxy(d.bbox.to_array()));
-        }
+        let mut net = [
+            map_det(&lb, candidate().score, candidate().class, candidate().bbox.to_array()),
+            map_det(&lb, candidate().score, candidate().class, [0., 0., 96., 63.]),
+        ];
         let mut host = net;
         refine_image(&img, &lb, &mut host);
-        let meta = ImageMeta { index: 0, orig_size: lb.orig, ratio: lb.ratio, pad: lb.pad };
-        let canvas = lb.apply(&img, 255);
-        let bytes = (0..3).flat_map(|k| canvas.data.iter().skip(k).step_by(3).copied()).collect::<Vec<_>>();
+        let (meta, bytes) = planar_u8(&img, &lb, 255);
         refine_planar(&bytes, w as usize, &meta, &mut net, None, None);
         assert_eq!(host, net);
     }
@@ -177,15 +196,10 @@ fn planar_f32_rgb0_sparse_rows_and_parallel_b1_match_reference_bit_for_bit() {
         let full = Letterbox { out: lb.resized, pad: [0.; 2], ..lb }.apply(&img, 114);
         let ref_canvas = Canvas::rgb(&full, lb.pad);
 
-        let mut planar_f32 = vec![0f32; 3 * w as usize * h as usize];
-        lb.apply_planar_f32(&img, 114, 1.0 / 255.0, &mut planar_f32);
+        let (planar_f32, rgb0) = (make_planar_f32(&img, &lb), make_rgb0(&img, &lb));
         let f32_canvas = Canvas::planar_f32(&planar_f32, h as usize, w as usize, &lb);
-
-        let mut rgb0 = vec![0u32; w as usize * h as usize];
-        lb.apply_rgb0_u8(&img, 114, &mut rgb0);
         let rgb0_canvas = Canvas::rgb0(&rgb0, w as usize, &lb);
 
-        // Verify bit-exact pixel sampling across the entire canvas including boundaries.
         for y in
             [-2., lb.pad[1], lb.pad[1] + 0.5, lb.pad[1] + 7.25, lb.pad[1] + rh as f32 - 0.5, h as f32 + 4.]
         {
@@ -199,17 +213,13 @@ fn planar_f32_rgb0_sparse_rows_and_parallel_b1_match_reference_bit_for_bit() {
                 lb.pad[0] + rw as f32 - 0.5,
                 w as f32 + 4.,
             ] {
-                let (tx_ref, tx_f32, tx_u32) =
-                    (ref_canvas.tap(x, 0), f32_canvas.tap(x, 0), rgb0_canvas.tap(x, 0));
-                let want = ref_canvas.sample(tx_ref, ty_ref);
-                assert_eq!(f32_canvas.sample(tx_f32, ty_f32), want);
-                assert_eq!(rgb0_canvas.sample(tx_u32, ty_u32), want);
+                let want = ref_canvas.sample(ref_canvas.tap(x, 0), ty_ref);
+                assert_eq!(f32_canvas.sample(f32_canvas.tap(x, 0), ty_f32), want);
+                assert_eq!(rgb0_canvas.sample(rgb0_canvas.tap(x, 0), ty_u32), want);
             }
         }
 
-        // Single small box triggers dirty-row sparse resize (< 70% of rows).
-        let small =
-            Detection { score: 0.8, class: 1, bbox: Xyxy::from_array(lb.map_xyxy([10., 8., 28., 20.])) };
+        let small = map_det(&lb, 0.8, 1, [10., 8., 28., 20.]);
         let (selected, _) = collect_required_rows(&lb, &[small], None);
         assert!(
             !selected.is_empty() && selected.len() * 10 < rh as usize * 7,
@@ -218,60 +228,41 @@ fn planar_f32_rgb0_sparse_rows_and_parallel_b1_match_reference_bit_for_bit() {
         );
 
         let p = EdgeParams::from_option(None);
-        let mut want_small = [small];
+        let (mut want_small, mut got_sparse) = ([small], [small]);
         refine(&ref_canvas, &mut want_small, false, None, p);
-        let mut got_sparse = [small];
         refine_image_inner(&img, &lb, &mut got_sparse, false, None, p);
-        let mut got_f32 = [vec![small]];
-        refine_batch_planar_f32(&planar_f32, h as usize, w as usize, &[lb], &mut got_f32, None, None);
-        let mut got_u32 = [vec![small]];
-        refine_batch_rgb0(&rgb0, h as usize, w as usize, &[lb], &mut got_u32, None, None);
         assert_eq!(got_sparse, want_small);
-        assert_eq!(got_f32[0].as_slice(), want_small.as_slice());
-        assert_eq!(got_u32[0].as_slice(), want_small.as_slice());
+        let check_batch = |dets: &[Detection], want: &[Detection]| {
+            let (mut f32_out, mut u32_out) = ([dets.to_vec()], [dets.to_vec()]);
+            refine_batch_planar_f32(&planar_f32, h as usize, w as usize, &[lb], &mut f32_out, None, None);
+            refine_batch_rgb0(&rgb0, h as usize, w as usize, &[lb], &mut u32_out, None, None);
+            assert_eq!(f32_out[0].as_slice(), want);
+            assert_eq!(u32_out[0].as_slice(), want);
+        };
+        check_batch(&[small], &want_small);
 
-        // 16 detections trigger parallel B == 1 path (>= 8 eligible).
         let many: Vec<Detection> = (0..16)
             .map(|i| {
-                let x = (i % 4) as f32 * 18. + 4.;
-                let y = (i / 4) as f32 * 12. + 3.;
-                Detection {
-                    score: 0.9 - i as f32 * 0.03,
-                    class: (i % 5) as u32,
-                    bbox: Xyxy::from_array(lb.map_xyxy([x, y, x + 22., y + 15.])),
-                }
+                let (x, y) = ((i % 4) as f32 * 18. + 4., (i / 4) as f32 * 12. + 3.);
+                map_det(&lb, 0.9 - i as f32 * 0.03, (i % 5) as u32, [x, y, x + 22., y + 15.])
             })
             .collect();
-        let mut want_many = many.clone();
+        let (mut want_many, mut par_many, mut batch_many) = (many.clone(), many.clone(), [many.clone()]);
         refine(&ref_canvas, &mut want_many, false, None, p);
-        let mut par_many = many.clone();
         refine(&ref_canvas, &mut par_many, true, None, p);
-        let mut f32_many = [many.clone()];
-        refine_batch_planar_f32(&planar_f32, h as usize, w as usize, &[lb], &mut f32_many, None, None);
-        let mut u32_many = [many.clone()];
-        refine_batch_rgb0(&rgb0, h as usize, w as usize, &[lb], &mut u32_many, None, None);
-        let mut batch_many = [many];
         refine_batch(&[&img], &[lb], &mut batch_many, None, None);
-        assert_eq!(par_many, want_many);
-        assert_eq!(f32_many[0], want_many);
-        assert_eq!(u32_many[0], want_many);
-        assert_eq!(batch_many[0], want_many);
+        assert_eq!((par_many, batch_many[0].clone()), (want_many.clone(), want_many.clone()));
+        check_batch(&many, &want_many);
     }
 }
 
 #[test]
 fn multi_image_planar_f32_and_rgb0_batches_match_reference_with_distinct_paddings_and_bottom_clip() {
     let img0 = pattern(); // 96x63 landscape (top/bottom padding)
-    let mut img1 = Image::new(63, 96, [0; 3]); // 63x96 portrait (left/right padding)
-    for (n, byte) in img1.data.iter_mut().enumerate() {
-        let (x, y, k) = ((n / 3) % 63, n / (63 * 3), n % 3);
-        *byte = (x * 7 + y * 11 + k * 53 + usize::from(x >= 20) * 80 + usize::from(y >= 40) * 60) as u8;
-    }
-    let mut img2 = Image::new(111, 77, [0; 3]); // odd aspect ratio (both downscale + odd padding)
-    for (n, byte) in img2.data.iter_mut().enumerate() {
-        let (x, y, k) = ((n / 3) % 111, n / (111 * 3), n % 3);
-        *byte = (x * 5 + y * 13 + k * 29 + usize::from(y >= 60) * 110) as u8;
-    }
+    let img1 = pattern_img(63, 96, |x, y, k| {
+        x * 7 + y * 11 + k * 53 + usize::from(x >= 20) * 80 + usize::from(y >= 40) * 60
+    });
+    let img2 = pattern_img(111, 77, |x, y, k| x * 5 + y * 13 + k * 29 + usize::from(y >= 60) * 110);
 
     let imgs = [&img0, &img1, &img2];
     let (w, h) = (96usize, 96usize);
@@ -326,7 +317,14 @@ fn multi_image_planar_f32_and_rgb0_batches_match_reference_with_distinct_padding
     assert_ne!(got_f32[1][0].bbox, got_f32[2][0].bbox);
 }
 
+fn planar_u8(img: &Image, lb: &Letterbox, pad: u8) -> (ImageMeta, Vec<u8>) {
+    let canvas = lb.apply(img, pad);
+    let bytes = (0..3).flat_map(|k| canvas.data.iter().skip(k).step_by(3).copied()).collect();
+    (ImageMeta { index: 0, orig_size: lb.orig, ratio: lb.ratio, pad: lb.pad }, bytes)
+}
+
 // Compare every pixel layout against the RGB result for the same gate and edge table.
+#[track_caller]
 fn check_layouts(
     img: &Image,
     lb: Letterbox,
@@ -335,8 +333,7 @@ fn check_layouts(
     opts: EdgeRefineOptions<'_>,
 ) {
     let [w, h] = lb.out.map(|n| n as usize);
-    let mut planar = vec![0f32; 3 * w * h];
-    lb.apply_planar_f32(img, 114, 1.0 / 255.0, &mut planar);
+    let planar = make_planar_f32(img, &lb);
     let mut out = init;
     if opts.table.is_some() {
         refine_planar_f32_boxes_with_options(&planar, h, w, &lb, &mut out, opts).unwrap();
@@ -344,16 +341,11 @@ fn check_layouts(
         refine_planar_f32_boxes_with_max_area(&planar, h, w, &lb, &mut out, opts.max_area_frac).unwrap();
     }
     assert_eq!(out, expected, "planar f32 {w}x{h}");
-
-    let mut rgb0 = vec![0u32; w * h];
-    lb.apply_rgb0_u8(img, 114, &mut rgb0);
+    let rgb0 = make_rgb0(img, &lb);
     let mut batch = [init.to_vec()];
     refine_batch_rgb0(&rgb0, h, w, &[lb], &mut batch, opts.max_area_frac, opts.table);
     assert_eq!(batch[0], expected, "RGB0 {w}x{h}");
-
-    let meta = ImageMeta { index: 0, orig_size: lb.orig, ratio: lb.ratio, pad: lb.pad };
-    let canvas = lb.apply(img, 114);
-    let bytes: Vec<_> = (0..3).flat_map(|k| canvas.data.iter().skip(k).step_by(3).copied()).collect();
+    let (meta, bytes) = planar_u8(img, &lb, 114);
     let mut out = init;
     refine_planar(&bytes, w, &meta, &mut out, opts.max_area_frac, opts.table);
     assert_eq!(out, expected, "planar u8 {w}x{h}");
@@ -375,11 +367,10 @@ fn edge_max_area_frac_preserves_large_boxes_refines_small_and_rejects_invalid() 
 
     for (w, h) in [(96u32, 63u32), (160, 160), (96, 64)] {
         let lb = Letterbox::compute(img.width, img.height, w, h, &Default::default());
-        let large =
-            Detection { bbox: Xyxy::from_array(lb.map_xyxy(large_orig.bbox.to_array())), ..large_orig };
-        let small =
-            Detection { bbox: Xyxy::from_array(lb.map_xyxy(small_orig.bbox.to_array())), ..small_orig };
-        let init = [large, small];
+        let init = [
+            map_det(&lb, large_orig.score, large_orig.class, large_orig.bbox.to_array()),
+            map_det(&lb, small_orig.score, small_orig.class, small_orig.bbox.to_array()),
+        ];
 
         let mut full = init;
         refine_image_boxes(&img, &lb, &mut full);
@@ -433,10 +424,11 @@ fn loaded_edge_table_builtin_roundtrip_fingerprint_and_bit_exact_parity() {
     assert_ne!(changed.fingerprint(), fp);
 
     // Direct projection parity on both scalar and AVX2+FMA paths.
+    let (p_def, p_tbl) = (EdgeParams::from_option(None), EdgeParams::from_option(Some(&parsed)));
     let x: [[f32; COLS]; 4] =
-        std::array::from_fn(|side| std::array::from_fn(|i| ((i * 19 + side * 37) % 73) as f32 / 10. - 3.5));
-    let p_def = EdgeParams::from_option(None);
-    let p_tbl = EdgeParams::from_option(Some(&parsed));
+        std::array::from_fn(|s| std::array::from_fn(|i| ((i * 19 + s * 37) % 73) as f32 / 10. - 3.5));
+    let linked: [[f32; 144]; 4] =
+        std::array::from_fn(|s| std::array::from_fn(|i| ((i * 23 + s * 17) % 89) as f32 / 11. - 4.));
     assert_eq!(
         project_scalar(&x, p_def.side, p_def.side_scale, p_def.side_bias),
         project_scalar(&x, p_tbl.side, p_tbl.side_scale, p_tbl.side_bias)
@@ -445,8 +437,6 @@ fn loaded_edge_table_builtin_roundtrip_fingerprint_and_bit_exact_parity() {
         project(&x, p_def.side, p_def.side_scale, p_def.side_bias),
         project(&x, p_tbl.side, p_tbl.side_scale, p_tbl.side_bias)
     );
-    let linked: [[f32; 144]; 4] =
-        std::array::from_fn(|side| std::array::from_fn(|i| ((i * 23 + side * 17) % 89) as f32 / 11. - 4.));
     assert_eq!(
         project_scalar(&linked, p_def.box_w, p_def.box_scale, p_def.box_bias),
         project_scalar(&linked, p_tbl.box_w, p_tbl.box_scale, p_tbl.box_bias)
@@ -459,10 +449,7 @@ fn loaded_edge_table_builtin_roundtrip_fingerprint_and_bit_exact_parity() {
     // Bit-for-bit box refinement parity across RGB, planar_f32, rgb0, and planar_u8 layouts.
     let img = pattern();
     let lb = Letterbox::compute(img.width, img.height, 128, 128, &Default::default());
-    let init = [
-        Detection { score: 0.85, class: 0, bbox: Xyxy::from_array(lb.map_xyxy([13., 5.125, 81., 50.5])) },
-        Detection { score: 0.72, class: 3, bbox: Xyxy::from_array(lb.map_xyxy([10., 8., 28., 22.])) },
-    ];
+    let init = [map_det(&lb, 0.85, 0, [13., 5.125, 81., 50.5]), map_det(&lb, 0.72, 3, [10., 8., 28., 22.])];
     let mut ref_rgb = init;
     refine_image_boxes(&img, &lb, &mut ref_rgb);
     let mut tbl_rgb = init;
@@ -480,10 +467,7 @@ fn loaded_edge_table_builtin_roundtrip_fingerprint_and_bit_exact_parity() {
 fn custom_edge_table_changes_boxes_cleanly_across_all_layouts() {
     let img = pattern();
     let lb = Letterbox::compute(img.width, img.height, 128, 128, &Default::default());
-    let init = [
-        Detection { score: 0.88, class: 2, bbox: Xyxy::from_array(lb.map_xyxy([13., 5.125, 81., 50.5])) },
-        Detection { score: 0.64, class: 7, bbox: Xyxy::from_array(lb.map_xyxy([14., 10., 36., 28.])) },
-    ];
+    let init = [map_det(&lb, 0.88, 2, [13., 5.125, 81., 50.5]), map_det(&lb, 0.64, 7, [14., 10., 36., 28.])];
     let custom = custom_table();
 
     let mut default_out = init;
@@ -572,30 +556,26 @@ fn loaded_edge_table_rejects_invalid_json_and_values() {
     }
 
     // Programmatic validation catches invalid in-memory edits as well.
-    let mut bad_mem = LoadedEdgeTable::builtin();
-    bad_mem.side[0][0] = -128;
-    assert!(matches!(bad_mem.validate(), Err(crate::Error::Config(_))));
-    let mut bad_scale = LoadedEdgeTable::builtin();
-    bad_scale.box_scale[0] = 0.0;
-    assert!(matches!(bad_scale.validate(), Err(crate::Error::Config(_))));
-    let mut bad_gain = LoadedEdgeTable::builtin();
-    bad_gain.gain[0] = 0.0;
-    assert!(matches!(bad_gain.validate(), Err(crate::Error::Config(_))));
-    let mut bad_nan = LoadedEdgeTable::builtin();
-    bad_nan.offset = f32::NAN;
-    assert!(matches!(bad_nan.validate(), Err(crate::Error::Config(_))));
+    for mutate in [
+        (|t: &mut LoadedEdgeTable| t.side[0][0] = -128) as fn(&mut LoadedEdgeTable),
+        |t| t.box_scale[0] = 0.0,
+        |t| t.gain[0] = 0.0,
+        |t| t.offset = f32::NAN,
+    ] {
+        let mut bad = LoadedEdgeTable::builtin();
+        mutate(&mut bad);
+        assert!(matches!(bad.validate(), Err(crate::Error::Config(_))));
+    }
 }
 
 #[test]
 fn edge_table_config_validation_and_end_to_end_predictor_and_val() {
     use std::sync::Arc;
 
-    use folo_data::Split;
-    use folo_data::synthetic::{SyntheticConfig, SyntheticDataset};
-
     use crate::model::{Detector, FoloModel, ModelConfig};
     use crate::predict::{PredictConfig, Predictor};
     use crate::preset::{PresetOverrides, resolve_inference};
+    use crate::test_util::tiny_synth_dataset;
     use crate::val::{ValConfig, validate_detector, validate_rect_detector, validate_refined_edges_detector};
 
     let custom_arc = Arc::new(custom_table());
@@ -663,13 +643,17 @@ fn edge_table_config_validation_and_end_to_end_predictor_and_val() {
         Err(crate::Error::Config(_))
     ));
 
+    #[track_caller]
+    fn check_cfg_err<T>(r: crate::Result<T>) {
+        assert!(matches!(r, Err(crate::Error::Config(_))));
+    }
     let img = pattern();
     let pcfg = PredictConfig { imgsz: 64, conf: 0.0, max_det: 16, ..Default::default() };
     let predictor = |cfg| Predictor::from_detector(make_det(), cfg).unwrap();
     let mut pred_custom = predictor(pcfg.clone().with_edge_table(custom_arc.clone()));
-    assert!(matches!(pred_custom.predict(&img), Err(crate::Error::Config(_))));
-    assert!(matches!(pred_custom.predict_with_edges(&img, false), Err(crate::Error::Config(_))));
-    assert!(matches!(pred_custom.predict_paired(&img, 64), Err(crate::Error::Config(_))));
+    check_cfg_err(pred_custom.predict(&img));
+    check_cfg_err(pred_custom.predict_with_edges(&img, false));
+    check_cfg_err(pred_custom.predict_paired(&img, 64));
 
     let out_custom_explicit = pred_custom.predict_refined_edges(&img).unwrap();
     pred_custom.set_refine_edges(true).unwrap();
@@ -679,8 +663,7 @@ fn edge_table_config_validation_and_end_to_end_predictor_and_val() {
     let out_default = predictor(pcfg.clone()).predict_refined_edges(&img).unwrap();
     let out_builtin =
         predictor(pcfg.with_edge_table(builtin_arc.clone())).predict_refined_edges(&img).unwrap();
-    assert!(!out_default.detections.is_empty());
-    assert_eq!(out_builtin.detections, out_default.detections);
+    assert!(!out_default.detections.is_empty() && out_builtin.detections == out_default.detections);
     assert_eq!(out_custom.detections.len(), out_default.detections.len());
     let assert_shifted = |custom: &[Detection], default: &[Detection]| {
         assert!(
@@ -693,32 +676,13 @@ fn edge_table_config_validation_and_end_to_end_predictor_and_val() {
     };
     assert_shifted(&out_custom.detections, &out_default.detections);
 
-    // 3. ValConfig & validation: edge_table without refine_edges fails; with refine_edges applies custom table.
-    let ds: Arc<dyn folo_data::Dataset> = Arc::new(
-        SyntheticDataset::new(
-            SyntheticConfig {
-                images: 2,
-                classes: vec!["circle".into(), "square".into()],
-                imgsz: 64,
-                seed: 13,
-                val_fraction: 0.0,
-                ..SyntheticConfig::default()
-            },
-            Split::Train,
-        )
-        .unwrap(),
-    );
+    let ds = tiny_synth_dataset(2, &["circle", "square"], 64, 13);
     let mut vcfg = ValConfig { samples: 0, keep_detections: true, workers: 0, ..ValConfig::new(64, 2) };
-    vcfg.nms.conf = 0.0;
-    vcfg.nms.max_det = 16;
+    (vcfg.nms.conf, vcfg.nms.max_det) = (0.0, 16);
     let vcfg_custom = vcfg.clone().with_edge_table(Arc::clone(&custom_arc));
     let vcfg_builtin = vcfg.clone().with_edge_table(Arc::clone(&builtin_arc));
-
-    assert!(matches!(validate_detector(&det, ds.clone(), &vcfg_custom), Err(crate::Error::Config(_))));
-    assert!(matches!(
-        validate_rect_detector(&det, ds.clone(), &vcfg_custom, false),
-        Err(crate::Error::Config(_))
-    ));
+    check_cfg_err(validate_detector(&det, ds.clone(), &vcfg_custom));
+    check_cfg_err(validate_rect_detector(&det, ds.clone(), &vcfg_custom, false));
 
     let v_default = validate_refined_edges_detector(&det, ds.clone(), &vcfg).unwrap();
     let v_builtin = validate_refined_edges_detector(&det, ds.clone(), &vcfg_builtin).unwrap();
