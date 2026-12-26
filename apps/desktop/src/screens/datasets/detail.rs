@@ -281,6 +281,18 @@ impl FoloApp {
                 return self.page_frame(&t, header, panel(&t).child(loading_rows(&t, "ds", 6)), cx);
             }
         };
+        // Test disappears from the split picker on datasets without test images.
+        if ds.splits.test == 0 && self.ds_split == Some(Split::Test) {
+            // A Test tile can own focus directly or after closing the inspector.
+            if self.ds_tab == DsTab::Images
+                && !self.any_overlay()
+                && self.focus.borrow().iter().any(|(k, f)| k.starts_with("tile-") && f.is_focused(window))
+            {
+                self.focus_key("ds-split", window, cx);
+            }
+            self.ds_split = None;
+            self.reset_grid_scroll();
+        }
         let (did, target, path) =
             (ds.id.clone(), crate::app::DeleteTarget::Dataset(ds.id.clone()), ds.path.clone());
         let actions = {

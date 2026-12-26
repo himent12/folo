@@ -347,3 +347,104 @@ fn dataset_balance_strip_empty_tile_focus_and_health_curate_cli_builder() {
             && cmd.ends_with(" --to voc")
     );
 }
+
+#[test]
+fn hidden_test_split_does_not_empty_the_next_dataset() {
+    let mut h = AppHarness::keys_on(960., 620., Mode::Dark, Route::Datasets);
+    h.activate_settle(&format!("ds-card-{HARD}"));
+    h.focus("ds-split");
+    h.press_settle("end");
+    h.check_eq(|t| t.ds_split, Some(Split::Test));
+    h.check(|t| t.filtered_indices(HARD).len() as u64 == t.ds(HARD).splits.test);
+    h.press_settle("alt-left");
+    h.activate_settle(&format!("ds-card-{SHAPES}"));
+    h.assert_route(Route::Dataset(SHAPES.into()));
+    let (visible, all) = shown(&mut h, SHAPES);
+    assert_eq!(visible, all);
+    h.check_eq(|t| t.ds_split, None);
+    h.check(|t| !t.dataset_image_filters_active(SHAPES));
+    let first = h.read(|t| t.imgs(SHAPES)[0].id.clone());
+    h.activate_settle(&format!("tile-{first}"));
+    h.assert_insp(SHAPES, &first);
+}
+
+fn hard_test_split() -> AppHarness {
+    let mut h = AppHarness::keys_on(960., 620., Mode::Dark, Route::Dataset(HARD.into()));
+    h.focus("ds-split");
+    h.press_settle("end");
+    h.check_eq(|t| t.ds_split, Some(Split::Test));
+    h
+}
+
+fn recheck_without_test(h: &mut AppHarness) {
+    h.mutate_settle(|t| {
+        t.store.api = Arc::new(MockBackend::new(4200, true).with_paged_splits(HARD, 3200, 800));
+        t.ds_recheck.insert(HARD.into());
+    });
+}
+
+#[test]
+fn losing_test_split_on_refresh_returns_the_same_dataset_to_the_top() {
+    let mut h = hard_test_split();
+    h.focus("ds-size");
+    h.mutate_settle(|t| t.grid_scroll.scroll_to_item(10, folo_ui::ScrollStrategy::Top));
+    let scroll_y = |t: &FoloApp| f32::from(-t.grid_scroll.0.borrow().base_handle.offset().y);
+    assert!(h.read(scroll_y) > 0.);
+
+    // Recheck in place so the grid captures its old Test row as a scroll anchor.
+    recheck_without_test(&mut h);
+    h.assert_route(Route::Dataset(HARD.into()));
+    h.check_eq(|t| t.ds(HARD).splits.test, 0);
+    h.check_eq(|t| t.ds_split, None);
+    assert_eq!(shown(&mut h, HARD), (4000, 4000));
+    h.check_eq(scroll_y, 0.);
+    h.assert_focused("ds-size");
+}
+
+#[test]
+fn losing_test_split_on_refresh_releases_a_directly_focused_tile() {
+    let mut h = hard_test_split();
+    let tile = h.read(|t| format!("tile-{}", t.filtered_image(HARD, 0).unwrap().id));
+    h.focus(&tile);
+    h.assert_focused(&tile);
+    recheck_without_test(&mut h);
+    h.assert_unmounted(&[&tile]);
+    assert!(!h.is_focused(&tile), "focus is stranded on the removed Test tile");
+    h.assert_focused("ds-split");
+}
+
+#[test]
+fn losing_test_split_on_refresh_after_inspection_releases_the_removed_tile() {
+    let mut h = hard_test_split();
+    let tile = h.read(|t| format!("tile-{}", t.filtered_image(HARD, 0).unwrap().id));
+    h.activate_settle(&tile);
+    h.check(|t| t.inspector.is_some());
+    recheck_without_test(&mut h);
+    h.check_eq(|t| t.ds_split, Some(Split::Test));
+    h.press_settle("escape");
+    h.check_eq(|t| t.ds_split, None);
+    h.assert_unmounted(&[&tile]);
+    assert!(!h.is_focused(&tile), "focus is stranded on the removed Test tile");
+    h.assert_focused("ds-split");
+    h.press_settle("right");
+    h.check_eq(|t| t.ds_split, Some(Split::Train));
+}
+
+#[test]
+fn test_split_stays_selected_while_its_images_are_on_a_later_page() {
+    let mut h = hard_test_split();
+    let remaining = h.act_settle(|t, cx| {
+        let first_test = t.imgs(HARD).iter().position(|m| m.split == Split::Test).unwrap();
+        t.images_more.insert(HARD.into(), t.images_seq);
+        cx.notify();
+        t.imgs_mut(HARD).split_off(first_test)
+    });
+    h.check_eq(|t| t.ds_split, Some(Split::Test));
+    h.check(|t| t.filtered_indices(HARD).is_empty());
+    h.mutate_settle(|t| {
+        t.images_more.remove(HARD);
+        t.imgs_mut(HARD).extend(remaining);
+    });
+    h.check_eq(|t| t.ds_split, Some(Split::Test));
+    h.check(|t| t.filtered_indices(HARD).len() as u64 == t.ds(HARD).splits.test);
+}
