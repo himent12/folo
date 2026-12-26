@@ -80,6 +80,25 @@ describe('LineChart keyboard and touch', () => {
 });
 
 describe('LineChart pick, ticks, annotations, end labels, marks, and perf', () => {
+  it('keeps a loss label beside its anchor across a gap in a sampled log stroke', () => {
+    const total = { id: 'total', label: 'total', color: 'red', points: pts(() => 1, 8_600) };
+    const raw = { id: 'raw', label: 'raw', color: 'grey', ghost: true, points: pts((x) => x >= 8_000 && x < 9_800 ? 0 : 1.2, 10_000) };
+    const series = signal<Series[]>([raw, total]);
+    const { target } = env.mountChart(() => (
+      <LineChart label="loss" series={series.get()} endLabels endDots yLog yDomain={[0.1, 10]} xDomain={[0, 12_000]} />
+    ), { width: 720 });
+    const offset = () => Number(target.querySelector('.end-label')!.getAttribute('y')) - Number(target.querySelector('.end-dot')!.getAttribute('cy'));
+    expect(target.querySelector('.line.ghost')!.getAttribute('d')!.match(/M/g)).toHaveLength(2);
+    expect(offset()).toBe(0);
+
+    // Identical projected vertices, but only the continuous stroke should displace the label.
+    const sparse = [0, 7_999, 9_800, 9_999].map((i) => raw.points[i]!);
+    series.set([{ ...raw, points: sparse }, total]); flushSync();
+    expect(offset()).not.toBe(0);
+    series.set([{ ...raw, points: [...sparse.slice(0, 2), raw.points[8_000]!, ...sparse.slice(2)] }, total]); flushSync();
+    expect(offset()).toBe(0);
+  });
+
   it('checks loss labels against the drawn vertices while inspecting every step across live appends', () => {
     const points = pts((x) => 1 + x / 10_000, 10_000);
     const loss = (rev: number) => [{ id: 'loss', label: 'loss', color: 'red', points, rev }];

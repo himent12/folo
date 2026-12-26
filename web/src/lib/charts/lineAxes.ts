@@ -300,11 +300,21 @@ export function placedEndsOf(
       return p && Number.isFinite(py) ? [{ id: s.id, label, x: x(p.x), y: py, curve, w: textWidth(label) }] : [];
     })
     .sort((a, b) => Number(b.id === highlight) - Number(a.id === highlight) || a.x - b.x);
-  // A linear stroke follows exactly the sampled segments. Only those can collide with a label.
-  const curves = visible.map((s, i) => (linearPaths?.[i]?.sampled ?? s.points).flatMap((p) => {
-    const py = Number.isFinite(p.y) ? yTo(p.y) : NaN;
-    return Number.isFinite(py) ? [{ x: x(p.x), y: py }] : [];
-  }));
+  // Match the linear stroke's subpaths, including gaps at nonpositive values on a log axis.
+  const curves = visible.map((s, i) => {
+    const projected: (Pt & { move: boolean })[] = [];
+    let move = false;
+    for (const p of linearPaths?.[i]?.sampled ?? s.points) {
+      const py = Number.isFinite(p.y) ? yTo(p.y) : NaN;
+      if (!Number.isFinite(py) || !Number.isFinite(p.x)) {
+        move = !!linearPaths && !s.lower;
+        continue;
+      }
+      projected.push({ x: x(p.x), y: py, move });
+      move = false;
+    }
+    return projected;
+  });
   return placeEnds(points, curves, { x0: margin.left, y0: margin.top, x1: width - 2, y1: height - margin.bottom }, 2, width - margin.right, { gap: LABEL_GAP, lead: LEAD });
 }
 
