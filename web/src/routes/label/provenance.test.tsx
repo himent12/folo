@@ -4,10 +4,9 @@ import { deep, flush as flushSync } from 'fw';
 import { describe, expect, it, vi } from 'vitest';
 import { ApiError, hub } from '$lib/api/index';
 import type { Dataset, LabelDatasetRequest, LabelImage, LabelImageProvenance, LabelJob, LabelSplitSummary } from '$lib/api/types';
-import { parse, router } from '$lib/router';
+import { router } from '$lib/router';
 import { encodeRgbaToBmp24 } from '$lib/video/scanner';
 import { undescribedFields } from '$lib/ui/fieldA11y';
-import LabelJobPage from '../LabelJob';
 import { DatasetDialog, type DatasetDialogProps } from './Dialogs';
 import { LabelTile } from './ImagesArea';
 import {
@@ -47,47 +46,28 @@ function makeProv(over: Partial<LabelImageProvenance> = {}): LabelImageProvenanc
 }
 
 function makeVideoJobFixture(reviewed = false): { job: LabelJob; images: LabelImage[] } {
-  const images: LabelImage[] = [
+  const frame = (id: string, file: string, boxes: LabelImage['boxes'], metadata: Partial<LabelImageProvenance>) =>
     makeLabelImage({
-      id: 'v1', file: 'dashcam-01_00010.jpg', status: 'labeled', source: 'model', reviewed,
-      boxes: [{ class: 0, x1: 20, y1: 20, x2: 120, y2: 100 }],
-      provenance: makeProv({
-        clip: 'dashcam-01.mp4', timestamp_ms: 10_000, frame_index: 300,
-        reasons: ['uncertain', 'disagreement'],
-        compare_model_id: 'm_baseline_n', compare_model_name: 'folo-n',
-        detail: 'Primary and comparison models disagree on bolt box.',
-        score: 0.94, proposed_boxes: 1, split_hint: 'train',
-      }),
+      id, file, status: 'labeled', source: 'model', reviewed, boxes,
+      provenance: makeProv({ proposed_boxes: boxes.length, ...metadata }),
+    });
+  const images = [
+    frame('v1', 'dashcam-01_00010.jpg', [{ class: 0, x1: 20, y1: 20, x2: 120, y2: 100 }], {
+      timestamp_ms: 10_000, frame_index: 300, reasons: ['uncertain', 'disagreement'],
+      compare_model_id: 'm_baseline_n', compare_model_name: 'folo-n',
+      detail: 'Primary and comparison models disagree on bolt box.', score: 0.94,
     }),
-    makeLabelImage({
-      id: 'v2', file: 'dashcam-01_00045.jpg', status: 'labeled', source: 'model', reviewed,
-      boxes: [],
-      provenance: makeProv({
-        clip: 'dashcam-01.mp4', timestamp_ms: 45_500, frame_index: 1365,
-        reasons: ['empty_frame', 'disappeared'],
-        detail: 'Tracked object disappeared for 3 frames.',
-        score: 0.82, proposed_boxes: 0, split_hint: 'train',
-      }),
+    frame('v2', 'dashcam-01_00045.jpg', [], {
+      timestamp_ms: 45_500, frame_index: 1365, reasons: ['empty_frame', 'disappeared'],
+      detail: 'Tracked object disappeared for 3 frames.', score: 0.82,
     }),
-    makeLabelImage({
-      id: 'v3', file: 'dashcam-02_00020.jpg', status: 'labeled', source: 'model', reviewed,
-      boxes: [{ class: 1, x1: 40, y1: 30, x2: 140, y2: 110 }],
-      provenance: makeProv({
-        clip: 'dashcam-02.mp4', timestamp_ms: 20_000, frame_index: 600,
-        reasons: ['uncertain'],
-        detail: 'Borderline nut confidence 0.34.',
-        score: 0.71, proposed_boxes: 1, split_hint: 'val',
-      }),
+    frame('v3', 'dashcam-02_00020.jpg', [{ class: 1, x1: 40, y1: 30, x2: 140, y2: 110 }], {
+      clip: 'dashcam-02.mp4', timestamp_ms: 20_000, frame_index: 600, split_hint: 'val',
+      detail: 'Borderline nut confidence 0.34.', score: 0.71,
     }),
-    makeLabelImage({
-      id: 'v4', file: 'holdout-03_00015.jpg', status: 'labeled', source: 'model', reviewed,
-      boxes: [{ class: 0, x1: 60, y1: 50, x2: 160, y2: 130 }],
-      provenance: makeProv({
-        clip: 'holdout-03.mp4', timestamp_ms: 15_200, frame_index: 456,
-        reasons: ['representative_holdout'],
-        detail: 'Uniformly sampled representative holdout frame.',
-        score: 0.5, proposed_boxes: 1, split_hint: 'test',
-      }),
+    frame('v4', 'holdout-03_00015.jpg', [{ class: 0, x1: 60, y1: 50, x2: 160, y2: 130 }], {
+      clip: 'holdout-03.mp4', timestamp_ms: 15_200, frame_index: 456, split_hint: 'test',
+      reasons: ['representative_holdout'], detail: 'Uniformly sampled representative holdout frame.', score: 0.5,
     }),
   ];
   const boxesCount = images.reduce((n, i) => n + i.boxes.length, 0);
@@ -142,27 +122,14 @@ function wireVideoJob(fixture: { job: LabelJob; images: LabelImage[] }) {
 
 describe('Provenance helpers, badge, and inspector panel', () => {
   it('formats timestamps, selection reasons, split hints, and detects video provenance', () => {
+    expect([0, -50, Number.NaN, 1_240, 59_960, 65_400, 3_661_500].map(formatTimestampMs))
+      .toEqual(['00:00.0', '00:00.0', '00:00.0', '00:01.2', '01:00.0', '01:05.4', '01:01:01.5']);
     expect([
-      formatTimestampMs(0),
-      formatTimestampMs(-50),
-      formatTimestampMs(Number.NaN),
-      formatTimestampMs(1_240),
-      formatTimestampMs(59_960),
-      formatTimestampMs(65_400),
-      formatTimestampMs(3_661_500),
-    ]).toEqual(['00:00.0', '00:00.0', '00:00.0', '00:01.2', '01:00.0', '01:05.4', '01:01:01.5']);
-
-    expect([
-      reasonLabel('uncertain'),
-      reasonLabel('disappeared'),
-      reasonLabel('disagreement'),
-      reasonLabel('empty_frame'),
-      reasonLabel('representative_holdout'),
-      reasonLabel('motion_blur'),
-      reasonLabel('low-iou_spike'),
-      reasonLabel('   '),
-    ]).toEqual(['Uncertain', 'Disappeared', 'Disagreement', 'Empty frame', 'Untouched test', 'Motion blur', 'Low iou spike', 'Selected']);
-
+      'uncertain', 'disappeared', 'disagreement', 'empty_frame', 'representative_holdout',
+      'motion_blur', 'low-iou_spike', '   ',
+    ].map(reasonLabel)).toEqual([
+      'Uncertain', 'Disappeared', 'Disagreement', 'Empty frame', 'Untouched test', 'Motion blur', 'Low iou spike', 'Selected',
+    ]);
     expect([splitHintLabel('train'), splitHintLabel('val'), splitHintLabel('test')]).toEqual(['Train', 'Val', 'Untouched test']);
 
     expect(hasVideoProvenance([])).toBe(false);
@@ -188,29 +155,18 @@ describe('Provenance helpers, badge, and inspector panel', () => {
 
     env.mount(() => <ProvenanceBadge provenance={prov} density="m" />);
     const badge = q('[data-provenance-badge]', env.target);
-    expect(badge.textContent).toContain('yard-cam-04.mp4');
-    expect(badge.textContent).toContain('02:05.3');
-    expect(badge.textContent).toContain('Untouched test');
-    expect(badge.textContent).toContain('Uncertain');
-    expect(badge.textContent).toContain('Disagreement');
-    expect(badge.textContent).toContain('+1');
+    const common = ['yard-cam-04.mp4', '02:05.3', 'Untouched test', 'Uncertain', 'Disagreement'];
+    for (const item of [...common, '+1']) expect(badge.textContent, `badge: ${item}`).toContain(item);
 
     env.mount(() => <ProvenanceBadge provenance={makeProv({ reasons: ['representative_holdout'], split_hint: 'test' })} density="m" />);
     expect(qa('.pchip', env.target).map((c) => c.textContent?.trim())).toEqual(['Untouched test']);
 
     env.mount(() => <ProvenancePanel provenance={prov} boxCount={2} />);
     const panel = q('[data-provenance-panel]', env.target);
-    expect(panel.textContent).toContain('yard-cam-04.mp4');
-    expect(panel.textContent).toContain('02:05.3');
-    expect(panel.textContent).toContain('frame 3,759');
-    expect(panel.textContent).toContain('yard-folo-s');
-    expect(panel.textContent).toContain('yard-folo-n');
-    expect(panel.textContent).toContain('Uncertain');
-    expect(panel.textContent).toContain('Disagreement');
-    expect(panel.textContent).toContain('Custom glare');
-    expect(panel.textContent).toContain('Disagreement at IoU 0.18 with glare on windshield.');
-    expect(panel.textContent).toContain('0.92');
-    expect(panel.textContent).toContain('Untouched test');
+    for (const item of [
+      ...common, 'frame 3,759', 'yard-folo-s', 'yard-folo-n', 'Custom glare',
+      'Disagreement at IoU 0.18 with glare on windshield.', '0.92',
+    ]) expect(panel.textContent, `panel: ${item}`).toContain(item);
     expect(q('[data-proposal-count]', panel).textContent).toBe('3 boxes proposed → 2 current');
   });
 });
@@ -364,6 +320,24 @@ describe('Editor provenance inspection and model-proposal review', () => {
 });
 
 describe('DatasetDialog leakage-safe options and live preview', () => {
+  // All four video frames reviewed, split according to their hints unless a case overrides it.
+  function preview(over: Partial<LabelSplitSummary> = {}): LabelSplitSummary {
+    return {
+      strategy: 'temporal_blocks', reviewed_only: true, total_images: 4, eligible_images: 4,
+      train_images: 2, val_images: 1, test_images: 1,
+      excluded_unreviewed: 0, excluded_unlabeled: 0, excluded_guard_gap: 0, excluded_near_duplicates: 0,
+      ...over,
+    };
+  }
+  const unreviewed = () => preview({
+    eligible_images: 0, train_images: 0, val_images: 0, test_images: 0, excluded_unreviewed: 4,
+  });
+  const requestedSplit = (req: LabelDatasetRequest) => ({
+    strategy: req.split_strategy ?? 'temporal_blocks', reviewed_only: !!req.reviewed_only,
+  });
+  const createBtn = () => q<HTMLButtonElement>('dialog[open] footer button[type="submit"]');
+  const strategyButton = (name: string) =>
+    qa<HTMLButtonElement>('dialog[open] [aria-label="Split strategy"] [role="radio"]').find((b) => b.textContent?.trim() === name)!;
   const submitBtn = () => q<HTMLButtonElement>('dialog[open] button[type="submit"]');
   const switchByLabel = (label: string) => {
     const lbl = qa('dialog[open] label.switch').find((el) => el.textContent?.includes(label));
@@ -371,19 +345,20 @@ describe('DatasetDialog leakage-safe options and live preview', () => {
   };
 
   it('defaults video jobs to reviewed_only + temporal_blocks, shows live preview, blocks 0-train export, and exports configured request', async () => {
-    const fixture = makeVideoJobFixture(false);
-    const zeroPreview: LabelSplitSummary = {
-      strategy: 'temporal_blocks',
-      reviewed_only: true,
-      total_images: 4,
-      eligible_images: 0,
-      train_images: 0,
-      val_images: 0,
-      test_images: 0,
-      excluded_unreviewed: 4,
-      excluded_unlabeled: 0,
-      excluded_guard_gap: 0,
-      excluded_near_duplicates: 0,
+    function openWithPreview(reviewed: boolean, id: string, response: LabelSplitSummary) {
+      const fixture = makeVideoJobFixture(reviewed);
+      const previewSpy = vi.spyOn(hub.api, 'previewLabelDataset').mockResolvedValue(response);
+      const createSpy = vi.spyOn(hub.api, 'createLabelDataset').mockResolvedValue({
+        id, name: 'dashcam-active', path: `/data/${id}`, format: 'yolo',
+        classes: fixture.job.classes, created: new Date().toISOString(), splits: { train: 2, val: 1, test: 1 },
+      } satisfies Dataset);
+      const oncreated = vi.fn();
+      env.open(DatasetDialog, { open: true, ...fixture, oncreated });
+      return { previewSpy, createSpy, oncreated, job: fixture.job };
+    }
+
+    const { previewSpy, createSpy } = openWithPreview(false, 'ds_video_1', {
+      ...unreviewed(),
       guard_gap_s: 15,
       dedup_dhash_distance: 6,
       min_cross_split_gap_s: null,
@@ -392,37 +367,7 @@ describe('DatasetDialog leakage-safe options and live preview', () => {
         'Excluded 4 unreviewed images because reviewed_only is enabled.',
         'No training images remain after filtering; review more frames or adjust split settings before exporting.',
       ],
-    };
-    const readyPreview: LabelSplitSummary = {
-      strategy: 'temporal_blocks',
-      reviewed_only: true,
-      total_images: 6,
-      eligible_images: 5,
-      train_images: 2,
-      val_images: 1,
-      test_images: 1,
-      excluded_unreviewed: 0,
-      excluded_unlabeled: 1,
-      excluded_guard_gap: 1,
-      excluded_near_duplicates: 1,
-      guard_gap_s: 15,
-      dedup_dhash_distance: 6,
-      train_clips: ['dashcam-01.mp4'],
-      val_clips: ['dashcam-02.mp4'],
-      test_clips: ['holdout-03.mp4'],
-      min_cross_split_gap_s: 18.5,
-      min_cross_split_dhash_distance: 11,
-      warnings: ['Excluded 1 near-duplicate image (protecting reserved test first).'],
-    };
-
-    const previewSpy = vi.spyOn(hub.api, 'previewLabelDataset').mockResolvedValue(zeroPreview);
-    const createSpy = vi.spyOn(hub.api, 'createLabelDataset').mockResolvedValue({
-      id: 'ds_video_1', name: 'dashcam-active', path: '/data/ds_video_1', format: 'yolo',
-      classes: fixture.job.classes, created: new Date().toISOString(), splits: { train: 2, val: 1, test: 1 },
-    } satisfies Dataset);
-    const oncreated = vi.fn();
-
-    env.open(DatasetDialog, { open: true, job: fixture.job, images: fixture.images, oncreated });
+    });
     expect(undescribedFields(document)).toEqual([]);
 
     // Video job defaults: reviewed_only = true, split_strategy = temporal_blocks, temporal options shown.
@@ -453,15 +398,22 @@ describe('DatasetDialog leakage-safe options and live preview', () => {
 
     // Now simulate reviewed images ready -> live preview updates counts, exclusions, audit metrics, and warnings.
     env.resetSubcase();
-    const reviewedFixture = makeVideoJobFixture(true);
-    const pSpy2 = vi.spyOn(hub.api, 'previewLabelDataset').mockResolvedValue(readyPreview);
-    const cSpy2 = vi.spyOn(hub.api, 'createLabelDataset').mockResolvedValue({
-      id: 'ds_video_2', name: 'dashcam-active', path: '/data/ds_video_2', format: 'yolo',
-      classes: reviewedFixture.job.classes, created: new Date().toISOString(), splits: { train: 2, val: 1, test: 1 },
-    } satisfies Dataset);
-    const oncreated2 = vi.fn();
+    const ready = openWithPreview(true, 'ds_video_2', preview({
+      total_images: 6,
+      eligible_images: 5,
+      excluded_unlabeled: 1,
+      excluded_guard_gap: 1,
+      excluded_near_duplicates: 1,
+      guard_gap_s: 15,
+      dedup_dhash_distance: 6,
+      train_clips: ['dashcam-01.mp4'],
+      val_clips: ['dashcam-02.mp4'],
+      test_clips: ['holdout-03.mp4'],
+      min_cross_split_gap_s: 18.5,
+      min_cross_split_dhash_distance: 11,
+      warnings: ['Excluded 1 near-duplicate image (protecting reserved test first).'],
+    }));
 
-    env.open(DatasetDialog, { open: true, job: reviewedFixture.job, images: reviewedFixture.images, oncreated: oncreated2 });
     await until(() => q('[data-preview-audit]').textContent?.includes('18.5s gap'), 'ready preview');
     expect([
       q('[data-preview-train]').textContent,
@@ -483,11 +435,11 @@ describe('DatasetDialog leakage-safe options and live preview', () => {
 
     click(q<HTMLButtonElement>('[data-val-clip="dashcam-02.mp4"]'));
     click(q<HTMLButtonElement>('[data-test-clip="holdout-03.mp4"]'));
-    await until(() => pSpy2.mock.calls.some(([, req]) => req.test_clips?.includes('holdout-03.mp4')), 'preview with clips');
+    await until(() => ready.previewSpy.mock.calls.some(([, req]) => req.test_clips?.includes('holdout-03.mp4')), 'preview with clips');
 
     submitForm();
-    await vi.waitFor(() => expect(oncreated2).toHaveBeenCalled());
-    expect(cSpy2).toHaveBeenCalledWith(reviewedFixture.job.id, {
+    await vi.waitFor(() => expect(ready.oncreated).toHaveBeenCalled());
+    expect(ready.createSpy).toHaveBeenCalledWith(ready.job.id, {
       name: 'dashcam-active',
       val_fraction: 0.2,
       reviewed_only: true,
@@ -508,21 +460,10 @@ describe('DatasetDialog leakage-safe options and live preview', () => {
     const previewSpy = vi.spyOn(hub.api, 'previewLabelDataset').mockImplementation((_id, req, signal) => {
       if (signal) signals.push(signal);
       if (signals.length === 1) return firstGate.promise;
-      return Promise.resolve({
-        strategy: req.split_strategy ?? 'temporal_blocks',
-        reviewed_only: !!req.reviewed_only,
-        total_images: 4,
-        eligible_images: 4,
-        train_images: 3,
-        val_images: 1,
-        test_images: 0,
-        excluded_unreviewed: 0,
-        excluded_unlabeled: 0,
-        excluded_guard_gap: 0,
-        excluded_near_duplicates: 0,
-        guard_gap_s: req.guard_gap_s ?? null,
-        dedup_dhash_distance: req.dedup_dhash_distance ?? null,
-      });
+      return Promise.resolve(preview({
+        ...requestedSplit(req), train_images: 3, test_images: 0,
+        guard_gap_s: req.guard_gap_s ?? null, dedup_dhash_distance: req.dedup_dhash_distance ?? null,
+      }));
     });
 
     env.open(DatasetDialog, { open: true, job: fixture.job, images: fixture.images, oncreated: noop });
@@ -535,11 +476,7 @@ describe('DatasetDialog leakage-safe options and live preview', () => {
     await until(() => q('[data-preview-train]').textContent?.includes('3'), 'second preview landed');
 
     // Resolving the stale first response must NOT overwrite the newer preview.
-    firstGate.resolve({
-      strategy: 'temporal_blocks', reviewed_only: true, total_images: 4, eligible_images: 0,
-      train_images: 0, val_images: 0, test_images: 0,
-      excluded_unreviewed: 4, excluded_unlabeled: 0, excluded_guard_gap: 0, excluded_near_duplicates: 0,
-    });
+    firstGate.resolve(unreviewed());
     await settle();
     expect(q('[data-preview-train]').textContent).toContain('3');
 
@@ -605,18 +542,8 @@ describe('DatasetDialog leakage-safe options and live preview', () => {
     const mixedImages = fixture.images.map((im) =>
       im.provenance?.split_hint === 'test' ? { ...im, reviewed: false } : im,
     );
-    const previewSpy = vi.spyOn(hub.api, 'previewLabelDataset').mockImplementation((_id, req) => Promise.resolve({
-      strategy: req.split_strategy ?? 'temporal_blocks',
-      reviewed_only: !!req.reviewed_only,
-      total_images: 4,
-      eligible_images: 3,
-      train_images: 2,
-      val_images: 1,
-      test_images: 0,
-      excluded_unreviewed: req.reviewed_only ? 1 : 0,
-      excluded_unlabeled: 0,
-      excluded_guard_gap: 0,
-      excluded_near_duplicates: 0,
+    const previewSpy = vi.spyOn(hub.api, 'previewLabelDataset').mockImplementation(async (_id, req) => preview({
+      ...requestedSplit(req), eligible_images: 3, test_images: 0, excluded_unreviewed: req.reviewed_only ? 1 : 0,
       ...(req.reviewed_only && req.split_strategy === 'temporal_blocks'
         ? { warnings: ['1 reserved untouched test frame(s) are still unreviewed (holdout.jpg); review or remove them before exporting with reviewed_only so cross-split deduplication and guard gaps protect the test holdout.'] }
         : {}),
@@ -625,15 +552,12 @@ describe('DatasetDialog leakage-safe options and live preview', () => {
 
     env.open(DatasetDialog, { open: true, job: fixture.job, images: mixedImages, oncreated: noop });
     await until(() => q('[data-preview-warnings]').textContent?.includes('reserved untouched test frame'), 'reserved test warning');
-    const createBtn = () => q<HTMLButtonElement>('dialog[open] footer button[type="submit"]');
     expect(createBtn().disabled).toBe(true);
     expect(q('dialog[open] footer .why').textContent).toMatch(/reserved untouched test frame/i);
 
     // Switching to Random split STILL gates Create until the user explicitly confirms retiring the reserved test holdout.
-    const randRadio = [...document.querySelectorAll<HTMLButtonElement>('dialog[open] [aria-label="Split strategy"] [role="radio"]')]
-      .find((b) => b.textContent?.trim() === 'Random')!;
-    const tempRadio = [...document.querySelectorAll<HTMLButtonElement>('dialog[open] [aria-label="Split strategy"] [role="radio"]')]
-      .find((b) => b.textContent?.trim() === 'Temporal blocks')!;
+    const randRadio = strategyButton('Random');
+    const tempRadio = strategyButton('Temporal blocks');
     click(randRadio);
     await until(() => previewSpy.mock.calls.some(([, r]) => r.split_strategy === 'random'), 'random preview requested');
     expect(document.querySelector('[data-random-holdout-warning]')?.textContent).toMatch(/1 reserved untouched test frame/i);
@@ -663,16 +587,12 @@ describe('DatasetDialog leakage-safe options and live preview', () => {
     // A video job with 0 reserved test frames still requires explicit opt-in before switching to Random.
     env.resetSubcase();
     const noTestImages = fixture.images.filter((im) => im.provenance?.split_hint !== 'test');
-    vi.spyOn(hub.api, 'previewLabelDataset').mockResolvedValue({
-      strategy: 'random', reviewed_only: true, total_images: 3, eligible_images: 3,
-      train_images: 2, val_images: 1, test_images: 0,
-      excluded_unreviewed: 0, excluded_unlabeled: 0, excluded_guard_gap: 0, excluded_near_duplicates: 0,
-    });
+    vi.spyOn(hub.api, 'previewLabelDataset').mockResolvedValue(preview({
+      strategy: 'random', total_images: 3, eligible_images: 3, test_images: 0,
+    }));
     env.open(DatasetDialog, { open: true, job: fixture.job, images: noTestImages, oncreated: noop });
     await until(() => !createBtn().disabled, 'initial temporal preview');
-    const randRadio2 = [...document.querySelectorAll<HTMLButtonElement>('dialog[open] [aria-label="Split strategy"] [role="radio"]')]
-      .find((b) => b.textContent?.trim() === 'Random')!;
-    click(randRadio2);
+    click(strategyButton('Random'));
     await until(() => !!document.querySelector('[data-random-holdout-warning]'), 'video random warns');
     expect(document.querySelector('[data-random-holdout-warning]')?.textContent).toMatch(/clip boundaries/i);
     expect(createBtn().disabled).toBe(true);
@@ -681,11 +601,7 @@ describe('DatasetDialog leakage-safe options and live preview', () => {
 
     // Initial image load blocks preview and Create until imagesLoading clears, then applies safe video defaults.
     env.resetSubcase();
-    const loadingPreviewSpy = vi.spyOn(hub.api, 'previewLabelDataset').mockResolvedValue({
-      strategy: 'temporal_blocks', reviewed_only: true, total_images: 4, eligible_images: 4,
-      train_images: 2, val_images: 1, test_images: 1,
-      excluded_unreviewed: 0, excluded_unlabeled: 0, excluded_guard_gap: 0, excluded_near_duplicates: 0,
-    });
+    const loadingPreviewSpy = vi.spyOn(hub.api, 'previewLabelDataset').mockResolvedValue(preview());
     const loadProps = deep<DatasetDialogProps>({ open: true, job: fixture.job, images: [], imagesLoading: true, oncreated: noop });
     env.open(DatasetDialog, loadProps);
     flushSync();
@@ -699,33 +615,29 @@ describe('DatasetDialog leakage-safe options and live preview', () => {
     expect(loadingPreviewSpy.mock.calls[0]?.[1]).toMatchObject({ reviewed_only: true, split_strategy: 'temporal_blocks' });
 
     // Legacy 404/501 preview fallback still blocks export when a reviewed reserved test frame or video provenance is known.
-    env.resetSubcase();
-    vi.spyOn(hub.api, 'previewLabelDataset').mockRejectedValue(new ApiError(404, 'not_found', 'legacy'));
-    env.open(DatasetDialog, { open: true, job: fixture.job, images: fixture.images, oncreated: noop });
-    await until(() => q('dialog[open] footer .why').textContent?.includes('reserved untouched test frames'), 'legacy reserved test block');
-    expect(createBtn().disabled).toBe(true);
-
-    env.resetSubcase();
-    vi.spyOn(hub.api, 'previewLabelDataset').mockRejectedValue(new ApiError(404, 'not_found', 'legacy'));
-    env.open(DatasetDialog, { open: true, job: fixture.job, images: noTestImages, oncreated: noop });
-    await until(() => q('dialog[open] footer .why').textContent?.includes('cannot enforce temporal splits for video jobs'), 'legacy video job block');
-    expect(createBtn().disabled).toBe(true);
+    for (const [images, reason, diagnostic] of [
+      [fixture.images, 'reserved untouched test frames', 'legacy reserved test block'],
+      [noTestImages, 'cannot enforce temporal splits for video jobs', 'legacy video job block'],
+    ] as const) {
+      env.resetSubcase();
+      vi.spyOn(hub.api, 'previewLabelDataset').mockRejectedValue(new ApiError(404, 'not_found', 'legacy'));
+      env.open(DatasetDialog, { open: true, job: fixture.job, images, oncreated: noop });
+      await until(() => q('dialog[open] footer .why').textContent?.includes(reason), diagnostic);
+      expect(createBtn().disabled, diagnostic).toBe(true);
+    }
 
     // Informational override warning mentioning a clip named `reserved untouched test frames.mp4` must NOT false-trigger the holdout gate!
     env.resetSubcase();
-    vi.spyOn(hub.api, 'previewLabelDataset').mockResolvedValue({
-      strategy: 'temporal_blocks', reviewed_only: true, total_images: 4, eligible_images: 4,
-      train_images: 3, val_images: 1, test_images: 0,
-      excluded_unreviewed: 0, excluded_unlabeled: 0, excluded_guard_gap: 0, excluded_near_duplicates: 0,
+    vi.spyOn(hub.api, 'previewLabelDataset').mockResolvedValue(preview({
+      train_images: 3, test_images: 0,
       warnings: ["Explicit val_clips moved clip 'reserved untouched test frames.mp4' from test hint into val."],
-    });
+    }));
     env.open(DatasetDialog, { open: true, job: fixture.job, images: fixture.images, oncreated: noop });
     await until(() => q('[data-preview-train]').textContent?.includes('3'), 'override preview');
     expect(createBtn().disabled).toBe(false);
   });
 
   it('handles legacy servers without label_video_splits, mid-open proposal arrival, stale/error preview gating, clip pruning, and bad numeric input', async () => {
-    const createBtn = () => q<HTMLButtonElement>('dialog[open] footer button[type="submit"]');
     const job = await hub.api.labelJob('lb_51d0');
     const plainImages = (await hub.api.labelImages('lb_51d0', { limit: 10 })).images;
 
@@ -786,23 +698,10 @@ describe('DatasetDialog leakage-safe options and live preview', () => {
     // 4. Non-404 preview error clears stale zero-train summary, gates Create cleanly, and Retry recovers.
     env.resetSubcase();
     const vid = makeVideoJobFixture(false);
-    let call = 0;
-    vi.spyOn(hub.api, 'previewLabelDataset').mockImplementation((_id, req) => {
-      call++;
-      if (call === 1) {
-        return Promise.resolve({
-          strategy: 'temporal_blocks', reviewed_only: true, total_images: 4, eligible_images: 0,
-          train_images: 0, val_images: 0, test_images: 0,
-          excluded_unreviewed: 4, excluded_unlabeled: 0, excluded_guard_gap: 0, excluded_near_duplicates: 0,
-        });
-      }
-      if (call === 2) return Promise.reject(new ApiError(503, 'unavailable', 'temporary backend hiccup'));
-      return Promise.resolve({
-        strategy: req.split_strategy ?? 'temporal_blocks', reviewed_only: !!req.reviewed_only, total_images: 4, eligible_images: 4,
-        train_images: 3, val_images: 1, test_images: 0,
-        excluded_unreviewed: 0, excluded_unlabeled: 0, excluded_guard_gap: 0, excluded_near_duplicates: 0,
-      });
-    });
+    vi.spyOn(hub.api, 'previewLabelDataset')
+      .mockResolvedValueOnce(unreviewed())
+      .mockRejectedValueOnce(new ApiError(503, 'unavailable', 'temporary backend hiccup'))
+      .mockImplementation(async (_id, req) => preview({ ...requestedSplit(req), train_images: 3, test_images: 0 }));
     env.open(DatasetDialog, { open: true, job: vid.job, images: vid.images, oncreated: noop });
     await until(() => q('dialog[open] footer .why').textContent?.includes('No reviewed training images'), 'initial zero-train');
     click(switchByLabel('Reviewed truth only')!);
@@ -817,45 +716,34 @@ describe('DatasetDialog leakage-safe options and live preview', () => {
     env.resetSubcase();
     const revVid = makeVideoJobFixture(true);
     const gate = deferred<LabelSplitSummary>();
-    let nCalls = 0;
-    const reqs: LabelDatasetRequest[] = [];
-    vi.spyOn(hub.api, 'previewLabelDataset').mockImplementation((_id, req) => {
-      reqs.push(req);
-      nCalls++;
-      if (nCalls === 2) return gate.promise;
-      return Promise.resolve({
-        strategy: 'temporal_blocks', reviewed_only: true, total_images: 4, eligible_images: 4,
-        train_images: 2, val_images: 1, test_images: 1,
-        excluded_unreviewed: 0, excluded_unlabeled: 0, excluded_guard_gap: 0, excluded_near_duplicates: 0,
-      });
-    });
+    const clipPreview = vi.spyOn(hub.api, 'previewLabelDataset')
+      .mockResolvedValueOnce(preview())
+      .mockReturnValueOnce(gate.promise)
+      .mockImplementation(async () => preview());
+    const requests = clipPreview.mock.calls;
     const clipProps = deep<DatasetDialogProps>({ open: true, job: revVid.job, images: revVid.images, oncreated: noop });
     env.open(DatasetDialog, clipProps);
     await until(() => !createBtn().disabled, 'initial valid preview');
     click(q<HTMLButtonElement>('[data-val-clip="dashcam-02.mp4"]'));
     expect(createBtn().disabled).toBe(true);
     expect(q('dialog[open] footer .why').textContent).toMatch(/Checking split preview/i);
-    gate.resolve({
-      strategy: 'temporal_blocks', reviewed_only: true, total_images: 4, eligible_images: 4,
-      train_images: 2, val_images: 1, test_images: 1,
-      excluded_unreviewed: 0, excluded_unlabeled: 0, excluded_guard_gap: 0, excluded_near_duplicates: 0,
-    });
+    gate.resolve(preview());
     await until(() => !createBtn().disabled, 'clip preview settled');
     // Removing every image of `dashcam-02.mp4` via SSE prunes it from `val_clips` on subsequent requests.
     clipProps.images = revVid.images
       .filter((im) => im.provenance?.clip !== 'dashcam-02.mp4')
       .map((im, idx) => (idx === 0 ? { ...im, reviewed: false } : im));
     flushSync();
-    await until(() => reqs.length >= 3, 'pruned clip preview');
-    expect(reqs.at(-1)?.val_clips).toBeUndefined();
+    await until(() => requests.length >= 3, 'pruned clip preview');
+    expect(requests.at(-1)?.[1].val_clips).toBeUndefined();
 
     // True same-reviewed-count SSE swap (idx 0 flips false->true while test flips true->false; total reviewed stays 2).
-    const beforeSwapCalls = reqs.length;
+    const beforeSwapCalls = requests.length;
     clipProps.images = clipProps.images!.map((im, idx) =>
       idx === 0 ? { ...im, reviewed: true } : im.provenance?.split_hint === 'test' ? { ...im, reviewed: false } : im,
     );
     flushSync();
-    await until(() => reqs.length > beforeSwapCalls, 'same-count review swap refreshes preview');
+    await until(() => requests.length > beforeSwapCalls, 'same-count review swap refreshes preview');
 
     // Out-of-range / non-integer numeric inputs show validation errors and disable Create.
     typeInput(q<HTMLInputElement>('dialog[open] input[id$="-dedup"]'), '1.5');

@@ -1,10 +1,10 @@
 // End-to-end Vitest orchestration tests for video scanning, looped stress, labeling/training handoff, and matched eval.
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MockApi } from '$lib/api/mock';
-import type { ScoredBox } from '$lib/api/types';
+import type { ScoredBox, ValReport } from '$lib/api/types';
 import type { BrowserEngine, Detector, FoloTrackInputBox, Tracker } from '$lib/inference/browser';
 import { DEFAULT_DHASH_THRESHOLD, dhashRgba, formatDhash, hammingDistance } from './dhash';
-import { createLoopedStressSource, createSyntheticVideoSource, type SyntheticVideoSource } from './fixtures';
+import { createLoopedStressSource, createSyntheticVideoSource, type SyntheticSubject, type SyntheticVideoSource } from './fixtures';
 import {
   ReservedTestUploadConflictError,
   UnreviewedTestHoldoutError,
@@ -38,10 +38,8 @@ afterEach(() => {
 });
 
 /** Lightweight deterministic ByteTrack stub tracking `reset()` and `free()` calls. */
-function makeStubTracker(): { tracker: Tracker; resets: number; freed: number; resetCount: () => number; freeCount: () => number } {
+function makeStubTracker(): Tracker {
   let nextId = 1;
-  let resets = 0;
-  let freed = 0;
   let frameId = 0;
   let prev: { id: number; box: FoloTrackInputBox; hits: number }[] = [];
 
@@ -67,14 +65,14 @@ function makeStubTracker(): { tracker: Tracker; resets: number; freed: number; r
       prev = out.map((o) => ({ id: o.track_id, box: o, hits: o.hits }));
       return out;
     },
-    reset() { resets++; prev = []; },
+    reset: vi.fn(() => { prev = []; }),
     config() {
       return { highThresh: 0.25, lowThresh: 0.1, newTrackThresh: 0.25, matchIou: 0.3, secondMatchIou: 0.2, tentativeMatchIou: 0.2, trackBuffer: 15, minHits: 1, classAware: true };
     },
     info() { return { frameId, activeTracks: prev.length, lostTracks: 0, config: tracker.config() }; },
-    free() { freed++; prev = []; },
+    free: vi.fn(() => { prev = []; }),
   };
-  return { tracker, resets, freed, resetCount: () => resets, freeCount: () => freed };
+  return tracker;
 }
 
 function makeDetectorFromSources(
@@ -113,47 +111,36 @@ function makeDetectorFromSources(
 describe('video scanner orchestration', () => {
   it('scans multi-clip fixed-camera footage with uncertainty, disappearance, border-exit suppression, disagreement, burst resets, and bounded blob cache', async () => {
     // 3 clips: game.mp4 (train), game2.mp4 (val), game3.mp4 (untouched representative test).
-    const game1 = createSyntheticVideoSource({
-      clip: 'game.mp4',
-      durationMs: 12_000,
-      fps: 6,
-      subjects: [
-        // Interior player dropped at t=4000ms (disappearance + bridged flicker at 4500ms).
-        { id: 1, class: 0, name: 'player', x0: 200, y0: 180, vx: 18, vy: 2, width: 28, height: 48, dropRangesMs: [[3900, 4100]] },
-        // Border-exiting player walking off the left edge around t=2000ms -> must NOT trigger disappearance.
-        { id: 2, class: 0, name: 'player', x0: 70, y0: 200, vx: -50, vy: 0, width: 28, height: 48 },
-        // Steady player keeping frame non-empty except at forced emptyDrop t=8000ms.
-        { id: 3, class: 0, name: 'player', x0: 500, y0: 210, vx: 12, vy: -2, width: 28, height: 48 },
-      ],
-    });
-    const game2 = createSyntheticVideoSource({
-      clip: 'game2.mp4',
-      durationMs: 12_000,
-      fps: 6,
-      subjects: [
-        { id: 10, class: 0, name: 'player', x0: 150, y0: 190, vx: 26, vy: 0, width: 28, height: 48 },
-        { id: 11, class: 0, name: 'player', x0: 620, y0: 220, vx: -20, vy: 1, width: 28, height: 48 },
-      ],
-    });
-    const game3 = createSyntheticVideoSource({
-      clip: 'game3.mp4',
-      durationMs: 12_000,
-      fps: 6,
-      subjects: [
-        { id: 20, class: 0, name: 'player', x0: 120, y0: 170, vx: 32, vy: 3, width: 28, height: 48 },
-      ],
-    });
+    const game = (clip: string, subjects: SyntheticSubject[]) =>
+      createSyntheticVideoSource({ clip, durationMs: 12_000, fps: 6, subjects });
+    const player = { class: 0, name: 'player', width: 28, height: 48 };
+    const game1 = game('game.mp4', [
+      // Interior drop at 4s and bridged flicker at 4.5s.
+      { ...player, id: 1, x0: 200, y0: 180, vx: 18, vy: 2, dropRangesMs: [[3900, 4100]] },
+      // Left-edge exit around 2s must not trigger disappearance.
+      { ...player, id: 2, x0: 70, y0: 200, vx: -50, vy: 0 },
+      // Keeps the frame non-empty until the forced empty drop at 8s.
+      { ...player, id: 3, x0: 500, y0: 210, vx: 12, vy: -2 },
+    ]);
+    const sources = [
+      game1,
+      game('game2.mp4', [
+        { ...player, id: 10, x0: 150, y0: 190, vx: 26, vy: 0 },
+        { ...player, id: 11, x0: 620, y0: 220, vx: -20, vy: 1 },
+      ]),
+      game('game3.mp4', [{ ...player, id: 20, x0: 120, y0: 170, vx: 32, vy: 3 }]),
+    ];
 
     // Verify fixed-camera global 9x8 dHash genuinely collides across player positions in game1.
     const fA = await game1.seekFrame(1000);
     const fB = await game1.seekFrame(6000);
     expect(hammingDistance(dhashRgba(fA.rgba, fA.width, fA.height), dhashRgba(fB.rgba, fB.width, fB.height))).toBe(0);
 
-    const primary = makeDetectorFromSources([game1, game2, game3], {
+    const primary = makeDetectorFromSources(sources, {
       uncertainAtMs: [6000],
       dropEmptyAtMs: [8000],
     });
-    const compare = makeDetectorFromSources([game1, game2, game3], {
+    const compare = makeDetectorFromSources(sources, {
       extraCompareAtMs: [10_000],
       modelId: 'm_compare',
       modelName: 'folo-m-compare',
@@ -164,10 +151,10 @@ describe('video scanner orchestration', () => {
     const tinyEncode = async (f: DecodedVideoFrame) => new Blob([`${f.clip}:${f.timestampMs}`], { type: 'image/jpeg' });
 
     const res = await scanVideoClips({
-      sources: [game1, game2, game3],
+      sources,
       detector: primary,
       compareDetector: compare,
-      createTracker: () => stubTracker.tracker,
+      createTracker: () => stubTracker,
       samplingConfig: { maxSamples: 80, strideSec: 0.5, representativeTestBudget: 8 },
       selectionOptions: { budget: 18 },
       maxCachedJpegs: 6,
@@ -177,8 +164,8 @@ describe('video scanner orchestration', () => {
 
     expect(res.cancelled).toBe(false);
     expect(res.usedTracker).toBe(true);
-    expect(stubTracker.resetCount()).toBeGreaterThanOrEqual(2); // reset per clip/burst boundary
-    expect(stubTracker.freeCount()).toBe(1); // locally created tracker always freed
+    expect(vi.mocked(stubTracker.reset).mock.calls.length).toBeGreaterThanOrEqual(2); // reset per clip/burst boundary
+    expect(stubTracker.free).toHaveBeenCalledTimes(1); // locally created tracker always freed
     expect(res.maxRetainedBlobs).toBeLessThanOrEqual(6); // strict memory bound during scan
 
     // Untouched representative test frames from game3 preserved completely outside hard-frame pool.
@@ -212,7 +199,7 @@ describe('video scanner orchestration', () => {
     const res = await scanVideoClips({
       sources: [src],
       detector: makeDetectorFromSources([src]),
-      createTracker: () => stubTracker.tracker,
+      createTracker: () => stubTracker,
       samplingConfig: { maxSamples: 60, strideSec: 0.5 },
       encodeFrame: async (f) => new Blob([`${f.timestampMs}`], { type: 'image/jpeg' }),
       signal: ctrl.signal,
@@ -226,7 +213,7 @@ describe('video scanner orchestration', () => {
     expect(res.decodedFrames).toBe(4);
     expect(res.selectedFrames).toEqual([]);
     expect(phases.at(-1)).toBe('cancelled');
-    expect(stubTracker.freeCount()).toBe(1);
+    expect(stubTracker.free).toHaveBeenCalledTimes(1);
   });
 
   it('handles a 30-minute repeated-loop clip with bounded samples, final-second reach, zero cross-loop leakage, and clean cancellation', async () => {
@@ -359,19 +346,26 @@ describe('video scanner orchestration', () => {
     expect(phases.at(-1)).toBe('cancelled');
 
     // createHtmlVideoFrameSource: frame 0 at HAVE_METADATA resolves via loadeddata (no seek hang), abort & dispose clean up.
-    const origDoc = globalThis.document;
-    const origCreateUrl = URL.createObjectURL;
-    const origRevokeUrl = URL.revokeObjectURL;
-    let revoked = 0;
-    let createdVideo!: {
-      muted: boolean; playsInline: boolean; preload: string; readyState: number; videoWidth: number; videoHeight: number;
-      duration: number; _currentTime: number; _src: string; listeners: Map<string, Set<() => void>>;
-      src: string; currentTime: number;
-      addEventListener: (ev: string, fn: () => void) => void;
-      removeEventListener: (ev: string, fn: () => void) => void;
-      dispatch: (ev: string) => void;
-      pause: () => void; removeAttribute: (a: string) => void; load: () => void;
-    };
+    const revoked = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:fake-video');
+    class FakeVideo extends EventTarget {
+      readyState = 0;
+      videoWidth = 16;
+      videoHeight = 12;
+      duration = 10;
+      currentTime = 0;
+      private url = '';
+      get src() { return this.url; }
+      set src(url: string) {
+        this.url = url;
+        this.readyState = 1;
+        queueMicrotask(() => this.dispatchEvent(new Event('loadedmetadata')));
+      }
+      pause() {}
+      removeAttribute() { this.url = ''; }
+      load() {}
+    }
+    const createdVideo = new FakeVideo();
     const fakeCanvas = {
       width: 0, height: 0,
       getContext: () => ({
@@ -379,42 +373,14 @@ describe('video scanner orchestration', () => {
         getImageData: (_x: number, _y: number, w: number, h: number) => ({ data: new Uint8ClampedArray(w * h * 4).fill(128) }),
       }),
     };
-    vi.stubGlobal('document', {
-      createElement: (tag: string) => {
-        if (tag === 'canvas') return fakeCanvas;
-        const listeners = new Map<string, Set<() => void>>();
-        const vid = {
-          muted: false, playsInline: false, preload: '', readyState: 0, videoWidth: 16, videoHeight: 12, duration: 10,
-          _currentTime: 0, _src: '', listeners,
-          get src() { return this._src; },
-          set src(v: string) {
-            this._src = v;
-            // Fire loadedmetadata synchronously after listeners are attached -> readyState = 1 (HAVE_METADATA).
-            this.readyState = 1;
-            queueMicrotask(() => this.dispatch('loadedmetadata'));
-          },
-          get currentTime() { return this._currentTime; },
-          set currentTime(t: number) { this._currentTime = t; },
-          addEventListener(ev: string, fn: () => void) {
-            (listeners.get(ev) ?? listeners.set(ev, new Set()).get(ev)!).add(fn);
-          },
-          removeEventListener(ev: string, fn: () => void) { listeners.get(ev)?.delete(fn); },
-          dispatch(ev: string) { for (const fn of [...(listeners.get(ev) ?? [])]) fn(); },
-          pause() {}, removeAttribute() { this._src = ''; }, load() {},
-        };
-        createdVideo = vid;
-        return vid;
-      },
-    });
-    URL.createObjectURL = () => 'blob:fake-video';
-    URL.revokeObjectURL = () => { revoked++; };
+    vi.stubGlobal('document', { createElement: (tag: string) => tag === 'canvas' ? fakeCanvas : createdVideo });
     try {
       const htmlSrc = await createHtmlVideoFrameSource(new Blob(['vid'], { type: 'video/mp4' }), 'cam.mp4', { seekTimeoutMs: 600 });
       // Frame 0 at readyState=1 (currentTime=0): resolves immediately when loadeddata fires without any seeked event!
       const f0Promise = htmlSrc.seekFrame(0);
       await Promise.resolve();
       createdVideo.readyState = 2;
-      createdVideo.dispatch('loadeddata');
+      createdVideo.dispatchEvent(new Event('loadeddata'));
       const f0 = await f0Promise;
       expect(f0.width).toBe(16);
       expect(f0.timestampMs).toBe(0);
@@ -432,11 +398,9 @@ describe('video scanner orchestration', () => {
       htmlSrc.dispose();
       await expect(disposeSeek).rejects.toThrow(/disposed/i);
       expect(fakeCanvas.width).toBe(0);
-      expect(revoked).toBe(1);
+      expect(revoked).toHaveBeenCalledTimes(1);
     } finally {
-      URL.createObjectURL = origCreateUrl;
-      URL.revokeObjectURL = origRevokeUrl;
-      vi.stubGlobal('document', origDoc);
+      vi.unstubAllGlobals();
     }
   });
 });
@@ -452,35 +416,17 @@ describe('video handoff end-to-end against MockApi', () => {
     vi.advanceTimersByTime(1500);
 
     // 1. Scan 3 small fixed-camera clips using real 24-bit BMP blobs (so MockApi decodes real 64x36 luma grids!).
-    const cTrain = createSyntheticVideoSource({
-      clip: 'game1.mp4',
-      durationMs: 6_000,
-      fps: 6,
-      width: 160,
-      height: 90,
-      subjects: [{ id: 1, class: 0, name: 'player', x0: 20, y0: 25, vx: 18, vy: 2, width: 12, height: 22 }],
-    });
-    const cVal = createSyntheticVideoSource({
-      clip: 'game2.mp4',
-      durationMs: 6_000,
-      fps: 6,
-      width: 160,
-      height: 90,
-      subjects: [{ id: 2, class: 0, name: 'player', x0: 120, y0: 30, vx: -16, vy: 1, width: 12, height: 22 }],
-    });
-    const cTest = createSyntheticVideoSource({
-      clip: 'game3.mp4',
-      durationMs: 6_000,
-      fps: 6,
-      width: 160,
-      height: 90,
-      subjects: [{ id: 3, class: 0, name: 'player', x0: 40, y0: 40, vx: 15, vy: -2, width: 12, height: 22 }],
-    });
-
-    const det = makeDetectorFromSources([cTrain, cVal, cTest], { uncertainAtMs: [1000, 3000], dropEmptyAtMs: [4000] });
+    const sources = [
+      { id: 1, x0: 20, y0: 25, vx: 18, vy: 2 },
+      { id: 2, x0: 120, y0: 30, vx: -16, vy: 1 },
+      { id: 3, x0: 40, y0: 40, vx: 15, vy: -2 },
+    ].map((player) => createSyntheticVideoSource({
+      clip: `game${player.id}.mp4`, durationMs: 6_000, fps: 6, width: 160, height: 90,
+      subjects: [{ ...player, class: 0, name: 'player', width: 12, height: 22 }],
+    }));
     const scan = await scanVideoClips({
-      sources: [cTrain, cVal, cTest],
-      detector: det,
+      sources,
+      detector: makeDetectorFromSources(sources, { uncertainAtMs: [1000, 3000], dropEmptyAtMs: [4000] }),
       samplingConfig: { maxSamples: 30, strideSec: 1.0, representativeTestBudget: 4 },
       selectionOptions: { budget: 10 },
     });
@@ -571,14 +517,11 @@ describe('video handoff end-to-end against MockApi', () => {
     // 7. Matched before/after evaluation pins imgsz/conf/iou on untouched `test` split (`splitRole: 'untouched_test'`).
     const origVal = api.valModel.bind(api);
     const valSpy = vi.spyOn(api, 'valModel');
-    const evalImproved = await evaluateBeforeAfterModels(api, {
-      datasetId: dataset.id,
-      beforeModelId: 'm_shapes_e5',
-      afterModelId: finished.model_id!,
-      imgsz: 640,
-      conf: 0.25,
-      iou: 0.7,
-    });
+    const pair = {
+      datasetId: dataset.id, beforeModelId: 'm_shapes_e5', afterModelId: finished.model_id!,
+      imgsz: 640, conf: 0.25, iou: 0.7,
+    };
+    const evalImproved = await evaluateBeforeAfterModels(api, { ...pair });
     expect(valSpy).toHaveBeenCalledTimes(2);
     expect(valSpy).toHaveBeenNthCalledWith(1, { model_id: 'm_shapes_e5', dataset_id: dataset.id, split: 'test', imgsz: 640, conf: 0.25, iou: 0.7 }, undefined);
     expect(valSpy).toHaveBeenNthCalledWith(2, { model_id: finished.model_id!, dataset_id: dataset.id, split: 'test', imgsz: 640, conf: 0.25, iou: 0.7 }, undefined);
@@ -590,116 +533,49 @@ describe('video handoff end-to-end against MockApi', () => {
 
     // Honest regression when evaluating stronger -> weaker model.
     const evalRegressed = await evaluateBeforeAfterModels(api, {
-      datasetId: dataset.id,
-      beforeModelId: finished.model_id!,
-      afterModelId: 'm_shapes_e5',
-      imgsz: 640,
-      conf: 0.25,
-      iou: 0.7,
+      ...pair, beforeModelId: pair.afterModelId, afterModelId: pair.beforeModelId,
     });
     expect(evalRegressed.comparison.settingsMatched).toBe(true);
     expect(evalRegressed.comparison.verdict).toBe('regressed');
 
-    // Honest unmatched verdict when after-report returns a different imgsz (e.g., checkpoint-dependent preset drift).
-    let callIdx = 0;
-    valSpy.mockImplementation(async (body) => {
-      const report = await origVal(body);
-      return ++callIdx === 2 ? { ...report, imgsz: 512 } : report;
-    });
-    const evalUnmatched = await evaluateBeforeAfterModels(api, {
-      datasetId: dataset.id,
-      beforeModelId: 'm_shapes_e5',
-      afterModelId: finished.model_id!,
-      imgsz: 640,
-      conf: 0.25,
-      iou: 0.7,
-    });
-    expect(evalUnmatched.comparison.settingsMatched).toBe(false);
-    expect(evalUnmatched.comparison.verdict).toBe('unmatched');
-    expect(evalUnmatched.comparison.settingDifferences.some((d) => /imgsz=640.*imgsz=512/.test(d))).toBe(true);
+    // Change only the indicated response of each real MockApi evaluation pair.
+    type EditReport = (report: ValReport) => ValReport;
+    const unchanged: EditReport = (report) => report;
+    function evaluateEdited(before: EditReport, after: EditReport) {
+      valSpy.mockImplementationOnce(async (body) => before(await origVal(body)))
+        .mockImplementationOnce(async (body) => after(await origVal(body)));
+      return evaluateBeforeAfterModels(api, { ...pair });
+    }
+    async function expectDrift(reason: string, pattern: RegExp, before: EditReport, after: EditReport) {
+      const { comparison } = await evaluateEdited(before, after);
+      expect(comparison.settingsMatched, reason).toBe(false);
+      expect(comparison.verdict, reason).toBe('unmatched');
+      expect(comparison.settingDifferences, reason).toContainEqual(expect.stringMatching(pattern));
+    }
 
-    // Honest unmatched verdict when ground-truth box counts differ between sequential eval reports (e.g., labels edited).
-    let truthCallIdx = 0;
-    valSpy.mockImplementation(async (body) => {
-      const report = await origVal(body);
-      if (++truthCallIdx === 2 && report.thresholds) {
-        return {
-          ...report,
-          thresholds: {
-            ...report.thresholds,
-            per_class: report.thresholds.per_class.map((c, idx) => (idx === 0 ? { ...c, truths: c.truths + 5 } : c)),
-          },
-        };
-      }
-      return report;
+    await expectDrift('checkpoint preset drift', /imgsz=640.*imgsz=512/, unchanged,
+      (report) => ({ ...report, imgsz: 512 }));
+    await expectDrift('labels edited', /ground-truth box count differs/i, unchanged, (report) => {
+      const thresholds = report.thresholds;
+      if (!thresholds) return report;
+      const per_class = thresholds.per_class.map((c, i) => i === 0 ? { ...c, truths: c.truths + 5 } : c);
+      return { ...report, thresholds: { ...thresholds, per_class } };
     });
-    const evalTruthDrift = await evaluateBeforeAfterModels(api, {
-      datasetId: dataset.id,
-      beforeModelId: 'm_shapes_e5',
-      afterModelId: finished.model_id!,
-      imgsz: 640,
-      conf: 0.25,
-      iou: 0.7,
-    });
-    expect(evalTruthDrift.comparison.settingsMatched).toBe(false);
-    expect(evalTruthDrift.comparison.verdict).toBe('unmatched');
-    expect(evalTruthDrift.comparison.settingDifferences.some((d) => /ground-truth box count differs/i.test(d))).toBe(true);
 
-    // Zero-truth background-only report (`thresholds.per_class: []`) must stay 0 (never fallback to dataset.stats estimate).
-    let zeroCallIdx = 0;
-    valSpy.mockImplementation(async (body) => {
-      const report = await origVal(body);
-      if (++zeroCallIdx === 1 && report.thresholds) {
-        return { ...report, thresholds: { ...report.thresholds, per_class: [] } };
-      }
-      return report;
-    });
-    const evalZeroVsNonZero = await evaluateBeforeAfterModels(api, {
-      datasetId: dataset.id,
-      beforeModelId: 'm_shapes_e5',
-      afterModelId: finished.model_id!,
-      imgsz: 640,
-      conf: 0.25,
-      iou: 0.7,
-    });
-    expect(evalZeroVsNonZero.beforeSnapshot.boxes).toBe(0);
-    expect(evalZeroVsNonZero.afterSnapshot.boxes).toBeGreaterThan(0);
-    expect(evalZeroVsNonZero.comparison.verdict).toBe('unmatched');
+    // An empty per_class array means zero truths, even when dataset.stats estimates more.
+    const zeroVsNonZero = await evaluateEdited((report) => report.thresholds
+      ? { ...report, thresholds: { ...report.thresholds, per_class: [] } }
+      : report, unchanged);
+    expect(zeroVsNonZero.beforeSnapshot.boxes).toBe(0);
+    expect(zeroVsNonZero.afterSnapshot.boxes).toBeGreaterThan(0);
+    expect(zeroVsNonZero.comparison.verdict).toBe('unmatched');
 
-    // Dataset revision change between sequential `/api/val` reports (e.g., box moved preserving counts) MUST yield `unmatched`.
-    let revCallIdx = 0;
-    valSpy.mockImplementation(async (body) => {
-      const report = await origVal(body);
-      return { ...report, dataset_revision: ++revCallIdx === 1 ? 'split:aaa' : 'split:bbb' };
-    });
-    const evalRevDrift = await evaluateBeforeAfterModels(api, {
-      datasetId: dataset.id,
-      beforeModelId: 'm_shapes_e5',
-      afterModelId: finished.model_id!,
-      imgsz: 640,
-      conf: 0.25,
-      iou: 0.7,
-    });
-    expect(evalRevDrift.comparison.settingsMatched).toBe(false);
-    expect(evalRevDrift.comparison.verdict).toBe('unmatched');
-    expect(evalRevDrift.comparison.settingDifferences.some((d) => /dataset revision/i.test(d))).toBe(true);
-
-    // Missing revisions across both reports and dataset reads MUST ALSO yield `unmatched` (never certify unverified data).
-    valSpy.mockImplementation(async (body) => {
-      const { dataset_revision: _omit, ...rest } = await origVal(body);
-      return rest;
-    });
-    const evalUnverified = await evaluateBeforeAfterModels(api, {
-      datasetId: dataset.id,
-      beforeModelId: 'm_shapes_e5',
-      afterModelId: finished.model_id!,
-      imgsz: 640,
-      conf: 0.25,
-      iou: 0.7,
-    });
-    expect(evalUnverified.comparison.settingsMatched).toBe(false);
-    expect(evalUnverified.comparison.verdict).toBe('unmatched');
-    expect(evalUnverified.comparison.settingDifferences.some((d) => /dataset revision/i.test(d))).toBe(true);
+    // Moving a box can change the revision while preserving counts. No revision is also unverifiable.
+    await expectDrift('revision changed', /dataset revision/i,
+      (report) => ({ ...report, dataset_revision: 'split:aaa' }),
+      (report) => ({ ...report, dataset_revision: 'split:bbb' }));
+    const omitRevision: EditReport = ({ dataset_revision: _omit, ...rest }) => rest;
+    await expectDrift('both revisions missing', /dataset revision/i, omitRevision, omitRevision);
 
     // Fallback to `checkpoint_val` disclosure when dataset has no `test` split, and defaults conf to 0.001 (COCO mAP).
     valSpy.mockRestore();
@@ -750,10 +626,8 @@ describe('video handoff end-to-end against MockApi', () => {
     //    authoritative server dHash overwrites client-supplied values, and split-time dedup protects `test` and drops colliding `train`.
     const trainCollide = mkSelected('tr_dup', 'train-dup.bmp', 'train', sharedBlob, false);
     const trainUnique = mkSelected('tr_ok', 'train-ok.bmp', 'train', otherBlob, false);
-    const repTest: SelectedVideoFrame = {
-      ...mkSelected('te_res', 'test-reserved.bmp', 'test', sharedBlob, true),
-      candidate: { ...mkSelected('te_res', 'test-reserved.bmp', 'test', sharedBlob, true).candidate, dhash: 0x1234_5678_9abc_def0n },
-    };
+    const repTest = mkSelected('te_res', 'test-reserved.bmp', 'test', sharedBlob, true);
+    repTest.candidate.dhash = 0x1234_5678_9abc_def0n; // spoofed client hash
 
     const sys = await api.system();
     expect(sys.features).toEqual(expect.arrayContaining(['label_provenance', 'label_video_splits']));
@@ -804,11 +678,8 @@ describe('video handoff end-to-end against MockApi', () => {
     const reviewedBox = { class: 0, x1: 12, y1: 12, x2: 30, y2: 30 };
     await api.updateLabelImage(freshRes.job.id, testImg.id, [reviewedBox]);
 
-    const conflictErr = await uploadVideoSelectionToJob(api, {
-      existingJobId: freshRes.job.id,
-      selectedFrames: [],
-      representativeFrames: [repTest],
-    }).catch((e: unknown) => e);
+    const reupload = { existingJobId: freshRes.job.id, selectedFrames: [], representativeFrames: [repTest] };
+    const conflictErr = await uploadVideoSelectionToJob(api, reupload).catch((e: unknown) => e);
     expect(conflictErr).toBeInstanceOf(ReservedTestUploadConflictError);
     expect((conflictErr as ReservedTestUploadConflictError).skippedTestFrames.map((s) => s.file)).toEqual(['test-reserved.bmp']);
 
@@ -818,12 +689,7 @@ describe('video handoff end-to-end against MockApi', () => {
     expect(afterConflict.provenance?.split_hint).toBe('test');
 
     // With allowSkippedTest: true, returns explicit skippedTestFrames & actionable testUploadConflict instead of throwing.
-    const allowedRes = await uploadVideoSelectionToJob(api, {
-      existingJobId: freshRes.job.id,
-      selectedFrames: [],
-      representativeFrames: [repTest],
-      allowSkippedTest: true,
-    });
+    const allowedRes = await uploadVideoSelectionToJob(api, { ...reupload, allowSkippedTest: true });
     expect(allowedRes.skippedTestFrames.map((s) => s.file)).toEqual(['test-reserved.bmp']);
     expect(allowedRes.testUploadConflict).toMatch(/reserved test holdout conflict/i);
     expect(allowedRes.warnings).toEqual([allowedRes.testUploadConflict]);

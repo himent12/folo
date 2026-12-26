@@ -1,6 +1,6 @@
 // Deterministic unit tests for FOLO Studio video active-learning core modules.
 import { describe, expect, it } from 'vitest';
-import type { ScoredBox } from '$lib/api/types';
+import type { ModelMetrics, ScoredBox } from '$lib/api/types';
 import {
   DEFAULT_DHASH_THRESHOLD,
   LUMA_CELL_DIFF_THRESH,
@@ -20,7 +20,6 @@ import {
 import {
   DEFAULT_REVIEW_BUDGET,
   compareBeforeAfter,
-  computePriorityScore,
   framesAreNearDuplicates,
   selectReviewFrames,
   type CandidateFrame,
@@ -62,29 +61,14 @@ function rgbToRgba(rgb: Uint8Array, alphaFn: (i: number) => number = () => 255):
   return out;
 }
 
-function box(
-  cls: number,
-  x1: number,
-  y1: number,
-  x2: number,
-  y2: number,
-  score = 0.9,
-  name = `cls_${cls}`,
-): ScoredBox {
+const gray = (value: number): [number, number, number] => [value, value, value];
+
+function box(cls: number, x1: number, y1: number, x2: number, y2: number, score = 0.9, name = `cls_${cls}`): ScoredBox {
   return { class: cls, name, score, x1, y1, x2, y2 };
 }
 
-function trackedBox(
-  trackId: number | undefined,
-  cls: number,
-  x1: number,
-  y1: number,
-  x2: number,
-  y2: number,
-  score = 0.9,
-): TrackableBox {
-  const base = box(cls, x1, y1, x2, y2, score);
-  return trackId === undefined ? base : { ...base, track_id: trackId };
+function trackedBox(track_id: number, ...args: Parameters<typeof box>): TrackableBox {
+  return { ...box(...args), track_id };
 }
 
 /** Generates a deterministic 64-bit hash with pairwise distance >> threshold for index `seed`. */
@@ -111,35 +95,24 @@ describe('dhash', () => {
     const flat = makeRgb(18, 16, () => [120, 80, 40]);
     expect(dhashRgb(flat, 18, 16)).toBe(0n);
 
-    const dec = makeRgb(18, 16, (x) => {
-      const v = 255 - x * 12;
-      return [v, v, v];
-    });
+    const dec = makeRgb(18, 16, (x) => gray(255 - x * 12));
     expect(dhashRgb(dec, 18, 16)).toBe(0xffff_ffff_ffff_ffffn);
     expect(formatDhash(dhashRgb(dec, 18, 16))).toBe('ffffffffffffffff');
 
-    const inc = makeRgb(18, 16, (x) => {
-      const v = x * 12;
-      return [v, v, v];
-    });
+    const inc = makeRgb(18, 16, (x) => gray(x * 12));
     expect(dhashRgb(inc, 18, 16)).toBe(0n);
     expect(formatDhash(dhashRgb(inc, 18, 16))).toBe('0000000000000000');
 
     // Exact 9x8 alternating bright/dark columns -> bits 0, 2, 4, 6 set in every row (0x55 per byte).
-    const alt = makeRgb(9, 8, (x) => (x % 2 === 0 ? [240, 240, 240] : [10, 10, 10]));
+    const alt = makeRgb(9, 8, (x) => gray(x % 2 === 0 ? 240 : 10));
     expect(dhashRgb(alt, 9, 8)).toBe(0x5555_5555_5555_5555n);
 
     // Non-divisible width 10: xEdges = [0,1,2,3,4,5,6,7,8,10], so tile 8 has width 2 while tiles 0..7 have width 1.
     // Uniform value across tiles 7 and 8 must compare equal via cross-multiplication (bit 7 = 0).
-    const unevenEqual = makeRgb(10, 8, () => [100, 100, 100]);
+    const unevenEqual = makeRgb(10, 8, () => gray(100));
     expect(dhashRgb(unevenEqual, 10, 8)).toBe(0n);
     // Tile 7 (x=7) = 101 vs Tile 8 (x=8,9) = [100, 101] -> mean(tile 7) = 101 > mean(tile 8) = 100.5 -> bit 7 set on all 8 rows!
-    const unevenStrict = makeRgb(10, 8, (x) => {
-      if (x === 7) return [101, 101, 101];
-      if (x === 8) return [100, 100, 100];
-      if (x === 9) return [101, 101, 101];
-      return [0, 0, 0];
-    });
+    const unevenStrict = makeRgb(10, 8, (x) => gray(x < 7 ? 0 : x === 8 ? 100 : 101));
     expect(dhashRgb(unevenStrict, 10, 8)).toBe(0x8080_8080_8080_8080n);
 
     // RGBA must match RGB bit-for-bit regardless of alpha values.
@@ -150,17 +123,11 @@ describe('dhash', () => {
   it('matches Rust folo-data::dhash_image < 9x8 resize fallback and 64x48 invariance checks', () => {
     // Mirrors crates/folo-data/src/audit.rs:763-771.
     expect(dhashRgb(makeRgb(4, 3, () => [120, 80, 40]), 4, 3)).toBe(0n);
-    const tiny = makeRgb(5, 4, (x) => {
-      const v = 255 - x * 50;
-      return [v, v, v];
-    });
+    const tiny = makeRgb(5, 4, (x) => gray(255 - x * 50));
     expect(dhashRgb(tiny, 5, 4)).toBe(0xffff_ffff_ffff_ffffn);
 
     // Wide-short image triggers box prefilter along X while height < 8.
-    const wideShort = makeRgb(36, 4, (x) => {
-      const v = Math.max(0, 255 - x * 7);
-      return [v, v, v];
-    });
+    const wideShort = makeRgb(36, 4, (x) => gray(Math.max(0, 255 - x * 7)));
     expect(dhashRgb(wideShort, 36, 4)).toBe(0xffff_ffff_ffff_ffffn);
 
     // Mirrors crates/folo-data/src/audit.rs:713-736.
@@ -218,10 +185,7 @@ describe('dhash', () => {
     expect(gRgba).toEqual(gRgb);
 
     // Sub-grid dimensions (<64 and <36): nearest-column/row fallback with area = 1 per cell.
-    const tiny = makeRgb(16, 9, (x, y) => {
-      const v = (x * 13 + y * 5) & 0xff;
-      return [v, v, v];
-    });
+    const tiny = makeRgb(16, 9, (x, y) => gray((x * 13 + y * 5) & 0xff));
     const gTiny = lumaGrid64x36Rgb(tiny, 16, 9);
     expect(gTiny.length).toBe(LUMA_GRID_LEN);
     for (let gy = 0; gy < 36; gy++) {
@@ -521,51 +485,34 @@ describe('signals', () => {
 });
 
 describe('ranking', () => {
-  function makeCandidate(overrides: Partial<CandidateFrame> & { id: string; dhash: bigint }): CandidateFrame {
-    const u = overrides.uncertaintyScore ?? 0;
-    const d = overrides.disappearanceScore ?? 0;
-    const g = overrides.disagreementScore ?? 0;
+  type RankingFields = Partial<CandidateFrame> & Pick<CandidateFrame, 'priorityScore'>;
+  function makeCandidate(overrides: RankingFields & Pick<CandidateFrame, 'id' | 'dhash'>): CandidateFrame {
     return {
-      id: overrides.id,
-      clip: overrides.clip ?? 'clip.mp4',
-      timestampMs: overrides.timestampMs ?? 0,
-      frameIndex: overrides.frameIndex ?? 0,
-      width: overrides.width ?? 640,
-      height: overrides.height ?? 360,
-      dhash: overrides.dhash,
-      lumaGrid: overrides.lumaGrid,
-      contentKey: overrides.contentKey,
-      boxes: overrides.boxes ?? [],
-      reasons: overrides.reasons ?? ['uncertain'],
-      detail: overrides.detail ?? 'signal',
-      uncertaintyScore: u,
-      disappearanceScore: d,
-      disagreementScore: g,
-      priorityScore: overrides.priorityScore ?? computePriorityScore({ uncertaintyScore: u, disappearanceScore: d, disagreementScore: g }),
-      splitHint: overrides.splitHint ?? 'train',
-      representative: overrides.representative,
+      clip: 'clip.mp4', timestampMs: 0, frameIndex: 0, width: 640, height: 360,
+      boxes: [], reasons: ['uncertain'], detail: 'signal', splitHint: 'train',
+      uncertaintyScore: 0, disappearanceScore: 0, disagreementScore: 0,
+      ...overrides,
     };
+  }
+
+  function holdout(): RankingFields {
+    return { splitHint: 'test', representative: true, reasons: ['representative_holdout'], priorityScore: 0 };
+  }
+
+  function gameFrame(id: string, clip: string, second: number, dhash: bigint, overrides: RankingFields) {
+    return makeCandidate({
+      id, clip, dhash, timestampMs: Math.round(second * 1000), frameIndex: Math.round(second * 6),
+      ...overrides,
+    });
   }
 
   it('deterministically selects a diverse top-50 budget independent of input permutation', () => {
     expect(DEFAULT_REVIEW_BUDGET).toBe(50);
     const reasonsCycle: SelectionReason[] = ['uncertain', 'disappeared', 'disagreement', 'empty_frame'];
-    const pool: CandidateFrame[] = [];
-    for (let i = 0; i < 90; i++) {
-      const r = reasonsCycle[i % reasonsCycle.length]!;
-      pool.push(
-        makeCandidate({
-          id: `f_${String(i).padStart(3, '0')}`,
-          clip: 'game.mp4',
-          timestampMs: i * 1000,
-          frameIndex: i * 6,
-          dhash: sceneDhash(i),
-          reasons: [r],
-          priorityScore: 0.95 - i * 0.005,
-          splitHint: 'train',
-        }),
-      );
-    }
+    const pool = Array.from({ length: 90 }, (_, i) =>
+      gameFrame(`f_${String(i).padStart(3, '0')}`, 'game.mp4', i, sceneDhash(i), {
+        reasons: [reasonsCycle[i % reasonsCycle.length]!], priorityScore: 0.95 - i * 0.005,
+      }));
 
     const forward = selectReviewFrames(pool);
     const reversed = selectReviewFrames([...pool].reverse());
@@ -587,19 +534,7 @@ describe('ranking', () => {
     for (let k = 0; k < 10; k++) {
       const tsSec = 1530 + k * 25;
       const sceneIdx = Math.floor(tsSec % 30) % loopFrames;
-      candidates.push(
-        makeCandidate({
-          id: `rep_${k}`,
-          clip: 'loop_30m.mp4',
-          timestampMs: tsSec * 1000,
-          frameIndex: tsSec * 6,
-          dhash: loopHashes[sceneIdx]!,
-          reasons: ['representative_holdout'],
-          priorityScore: 0,
-          splitHint: 'test',
-          representative: true,
-        }),
-      );
+      candidates.push(gameFrame(`rep_${k}`, 'loop_30m.mp4', tsSec, loopHashes[sceneIdx]!, holdout()));
     }
 
     // Hard candidates across 60 loops spanning train (0..1140s) and val (1155..1515s).
@@ -609,18 +544,9 @@ describe('ranking', () => {
         if (tsSec > 1515) continue;
         if (tsSec > 1140 && tsSec < 1155) continue;
         const splitHint = tsSec <= 1140 ? 'train' : 'val';
-        candidates.push(
-          makeCandidate({
-            id: `cand_${loop}_${s}`,
-            clip: 'loop_30m.mp4',
-            timestampMs: Math.round(tsSec * 1000),
-            frameIndex: Math.round(tsSec * 6),
-            dhash: loopHashes[s]!,
-            reasons: ['uncertain'],
-            priorityScore: 0.9 - (s * 0.01) - (loop * 0.0005),
-            splitHint,
-          }),
-        );
+        candidates.push(gameFrame(`cand_${loop}_${s}`, 'loop_30m.mp4', tsSec, loopHashes[s]!, {
+          priorityScore: 0.9 - s * 0.01 - loop * 0.0005, splitHint,
+        }));
       }
     }
 
@@ -641,7 +567,7 @@ describe('ranking', () => {
 
   it('enforces cross-split same-clip guardGapSec even when frames are visually distinct', () => {
     const candidates: CandidateFrame[] = [
-      makeCandidate({ id: 'rep_test', clip: 'c1.mp4', timestampMs: 100_000, dhash: sceneDhash(1), splitHint: 'test', representative: true, reasons: ['representative_holdout'], priorityScore: 0 }),
+      makeCandidate({ id: 'rep_test', clip: 'c1.mp4', timestampMs: 100_000, dhash: sceneDhash(1), ...holdout() }),
       makeCandidate({ id: 'val_too_close', clip: 'c1.mp4', timestampMs: 92_000, dhash: sceneDhash(2), splitHint: 'val', priorityScore: 0.95 }),
       makeCandidate({ id: 'val_safe', clip: 'c1.mp4', timestampMs: 80_000, dhash: sceneDhash(3), splitHint: 'val', priorityScore: 0.85 }),
       makeCandidate({ id: 'train_too_close_to_val', clip: 'c1.mp4', timestampMs: 70_000, dhash: sceneDhash(4), splitHint: 'train', priorityScore: 0.80 }),
@@ -655,40 +581,26 @@ describe('ranking', () => {
   });
 
   it('produces honest matched-settings before/after verdicts, surfacing regressions and split disclosures', () => {
-    const base: EvalRunSnapshot = {
-      modelId: 'm_base',
-      modelName: 'folo-s v1',
-      split: 'test',
-      splitRole: 'untouched_test',
-      imgsz: 640,
-      conf: 0.25,
-      iou: 0.7,
-      images: 120,
-      boxes: 480,
-      map50: 0.72,
-      map50_95: 0.50,
-      precision: 0.78,
-      recall: 0.69,
-      perClass: [
-        { class: 0, name: 'player', map50: 0.80, map50_95: 0.56, precision: 0.82, recall: 0.76 },
-        { class: 1, name: 'boss', map50: 0.64, map50_95: 0.44, precision: 0.74, recall: 0.62 },
-      ],
-    };
+    function snapshot(modelId: string, modelName: string, scores: Record<'overall' | 'player' | 'boss', ModelMetrics>): EvalRunSnapshot {
+      const { overall, player, boss } = scores;
+      return {
+        modelId, modelName, split: 'test', splitRole: 'untouched_test',
+        imgsz: 640, conf: 0.25, iou: 0.7, images: 120, boxes: 480,
+        ...overall, perClass: [{ class: 0, name: 'player', ...player }, { class: 1, name: 'boss', ...boss }],
+      };
+    }
+    const base = snapshot('m_base', 'folo-s v1', {
+      overall: { map50: 0.72, map50_95: 0.50, precision: 0.78, recall: 0.69 },
+      player: { map50: 0.80, map50_95: 0.56, precision: 0.82, recall: 0.76 },
+      boss: { map50: 0.64, map50_95: 0.44, precision: 0.74, recall: 0.62 },
+    });
 
     // Genuine improvement on untouched test.
-    const improved = compareBeforeAfter(base, {
-      ...base,
-      modelId: 'm_ft',
-      modelName: 'folo-s ft',
-      map50: 0.79,
-      map50_95: 0.57,
-      precision: 0.83,
-      recall: 0.75,
-      perClass: [
-        { class: 0, name: 'player', map50: 0.85, map50_95: 0.62, precision: 0.86, recall: 0.80 },
-        { class: 1, name: 'boss', map50: 0.73, map50_95: 0.52, precision: 0.80, recall: 0.70 },
-      ],
-    });
+    const improved = compareBeforeAfter(base, snapshot('m_ft', 'folo-s ft', {
+      overall: { map50: 0.79, map50_95: 0.57, precision: 0.83, recall: 0.75 },
+      player: { map50: 0.85, map50_95: 0.62, precision: 0.86, recall: 0.80 },
+      boss: { map50: 0.73, map50_95: 0.52, precision: 0.80, recall: 0.70 },
+    }));
     expect(improved.settingsMatched).toBe(true);
     expect(improved.verdict).toBe('improved');
     expect(improved.deltas.map50_95).toBeCloseTo(0.07, 6);
@@ -697,37 +609,21 @@ describe('ranking', () => {
     expect(improved.disclosure).toBeNull();
 
     // Honest regression surfacing regressed class.
-    const regressed = compareBeforeAfter(base, {
-      ...base,
-      modelId: 'm_bad',
-      modelName: 'folo-s bad',
-      map50: 0.68,
-      map50_95: 0.45,
-      precision: 0.72,
-      recall: 0.66,
-      perClass: [
-        { class: 0, name: 'player', map50: 0.79, map50_95: 0.55, precision: 0.81, recall: 0.75 },
-        { class: 1, name: 'boss', map50: 0.57, map50_95: 0.35, precision: 0.63, recall: 0.57 },
-      ],
-    });
+    const regressed = compareBeforeAfter(base, snapshot('m_bad', 'folo-s bad', {
+      overall: { map50: 0.68, map50_95: 0.45, precision: 0.72, recall: 0.66 },
+      player: { map50: 0.79, map50_95: 0.55, precision: 0.81, recall: 0.75 },
+      boss: { map50: 0.57, map50_95: 0.35, precision: 0.63, recall: 0.57 },
+    }));
     expect(regressed.verdict).toBe('regressed');
     expect(regressed.regressedClasses).toEqual(['player', 'boss']);
     expect(regressed.deltas.map50_95).toBeCloseTo(-0.05, 6);
 
     // Mixed trade-off: overall mAP up slightly, but one class regressed -> NEVER hidden as 'improved'.
-    const mixed = compareBeforeAfter(base, {
-      ...base,
-      modelId: 'm_mix',
-      modelName: 'folo-s mix',
-      map50: 0.75,
-      map50_95: 0.52,
-      precision: 0.73,
-      recall: 0.76,
-      perClass: [
-        { class: 0, name: 'player', map50: 0.88, map50_95: 0.64, precision: 0.84, recall: 0.84 },
-        { class: 1, name: 'boss', map50: 0.62, map50_95: 0.40, precision: 0.62, recall: 0.68 },
-      ],
-    });
+    const mixed = compareBeforeAfter(base, snapshot('m_mix', 'folo-s mix', {
+      overall: { map50: 0.75, map50_95: 0.52, precision: 0.73, recall: 0.76 },
+      player: { map50: 0.88, map50_95: 0.64, precision: 0.84, recall: 0.84 },
+      boss: { map50: 0.62, map50_95: 0.40, precision: 0.62, recall: 0.68 },
+    }));
     expect(mixed.verdict).toBe('mixed');
     expect(mixed.improvedClasses).toEqual(['player']);
     expect(mixed.regressedClasses).toEqual(['boss']);
@@ -768,19 +664,12 @@ describe('ranking', () => {
     // Build stationary 800x450 court background with strong monotonic lighting so global 9x8 dHash collides across frames.
     const W = 800;
     const H = 450;
-    const baseCourt = new Uint8Array(W * H * 3);
-    for (let y = 0; y < H; y++) {
+    const baseCourt = makeRgb(W, H, (x, y) => {
       const rowLuma = y < 90 ? 225 : y > 390 ? 215 : 235;
-      for (let x = 0; x < W; x++) {
-        const grad = Math.floor((x * 185) / W);
-        const line = (y === 225 || x === 400) ? 15 : 0;
-        const v = Math.min(255, Math.max(0, rowLuma - grad + line));
-        const off = (y * W + x) * 3;
-        baseCourt[off] = v;
-        baseCourt[off + 1] = Math.max(0, v - 10);
-        baseCourt[off + 2] = Math.max(0, v - 20);
-      }
-    }
+      const line = y === 225 || x === 400 ? 15 : 0;
+      const v = Math.min(255, Math.max(0, rowLuma - Math.floor((x * 185) / W) + line));
+      return [v, Math.max(0, v - 10), Math.max(0, v - 20)];
+    });
 
     const paintSubject = (sx: number, sy: number, sw = 28, sh = 48): Uint8Array => {
       const buf = new Uint8Array(baseCourt);
@@ -808,17 +697,8 @@ describe('ranking', () => {
       const rgb = paintSubject(px, py);
       return {
         rgb,
-        candidate: makeCandidate({
-          id: `court_${i}`,
-          clip: 'game2.mp4',
-          timestampMs: i * 1000,
-          frameIndex: i * 6,
-          width: W,
-          height: H,
-          dhash: dhashRgb(rgb, W, H),
-          lumaGrid: lumaGrid64x36Rgb(rgb, W, H),
-          priorityScore: 0.9 - i * 0.01,
-          splitHint: 'train',
+        candidate: gameFrame(`court_${i}`, 'game2.mp4', i, dhashRgb(rgb, W, H), {
+          width: W, height: H, lumaGrid: lumaGrid64x36Rgb(rgb, W, H), priorityScore: 0.9 - i * 0.01,
         }),
       };
     });
@@ -876,10 +756,7 @@ describe('ranking', () => {
       dhash: sceneDhash(999),
       lumaGrid: new Uint8Array(LUMA_GRID_LEN).fill(250),
       contentKey: 'sha256:exact-frame-copy',
-      reasons: ['representative_holdout'],
-      priorityScore: 0,
-      splitHint: 'test',
-      representative: true,
+      ...holdout(),
     });
     expect(framesAreNearDuplicates(contentKeyTrain, contentKeyTest)).toBe(true);
 
@@ -891,18 +768,20 @@ describe('ranking', () => {
   });
 
   it('reserves val quota under equal-priority clips and warns honestly when val is duplicated or missing', () => {
-    // 57 train (clip-a) + 48 val (clip-b) + 15 representative test (clip-c), all equal priority 0.9, budget = 50.
-    const candidates: CandidateFrame[] = [];
-    for (let i = 0; i < 57; i++) {
-      candidates.push(makeCandidate({ id: `tr_${i}`, clip: 'clip-a.mp4', timestampMs: i * 1000, dhash: sceneDhash(2000 + i), priorityScore: 0.9, splitHint: 'train' }));
-    }
-    for (let i = 0; i < 48; i++) {
-      candidates.push(makeCandidate({ id: `va_${i}`, clip: 'clip-b.mp4', timestampMs: i * 1000, dhash: sceneDhash(3000 + i), priorityScore: 0.9, splitHint: 'val' }));
-    }
-    for (let i = 0; i < 15; i++) {
-      candidates.push(makeCandidate({ id: `te_${i}`, clip: 'clip-c.mp4', timestampMs: i * 1000, dhash: sceneDhash(4000 + i), reasons: ['representative_holdout'], priorityScore: 0, splitHint: 'test', representative: true }));
+    // Equal priority across each clip. Matching seeds produce identical scenes in different splits.
+    function clipFrames(split: 'train' | 'val' | 'test', prefix: string, length: number, seed: number) {
+      const clip = { train: 'clip-a.mp4', val: 'clip-b.mp4', test: 'clip-c.mp4' }[split];
+      return Array.from({ length }, (_, i) => makeCandidate({
+        id: `${prefix}_${i}`, clip, timestampMs: i * 1000, dhash: sceneDhash(seed + i),
+        ...(split === 'test' ? holdout() : { splitHint: split, priorityScore: 0.9 }),
+      }));
     }
 
+    const candidates = [
+      ...clipFrames('train', 'tr', 57, 2000),
+      ...clipFrames('val', 'va', 48, 3000),
+      ...clipFrames('test', 'te', 15, 4000),
+    ];
     const res = selectReviewFrames(candidates, { budget: 50 });
     expect(res.representativeTest.length).toBe(15);
     expect(res.selected.length).toBe(50);
@@ -910,20 +789,17 @@ describe('ranking', () => {
     expect(res.selected.filter((f) => f.splitHint === 'val').length).toBe(10);
 
     // When all val candidates are duplicates of train (with valBudgetFraction=0 so train fills first) or of representativeTest, emit honest missing-val warning.
-    const dupValOfTest: CandidateFrame[] = [
-      ...Array.from({ length: 12 }, (_, i) => makeCandidate({ id: `t_${i}`, clip: 'clip-a.mp4', timestampMs: i * 1000, dhash: sceneDhash(5000 + i), priorityScore: 0.9, splitHint: 'train' })),
-      ...Array.from({ length: 5 }, (_, i) => makeCandidate({ id: `v_dup_${i}`, clip: 'clip-b.mp4', timestampMs: i * 1000, dhash: sceneDhash(6000 + i), priorityScore: 0.9, splitHint: 'val' })),
-      ...Array.from({ length: 5 }, (_, i) => makeCandidate({ id: `rep_${i}`, clip: 'clip-c.mp4', timestampMs: i * 1000, dhash: sceneDhash(6000 + i), reasons: ['representative_holdout'], priorityScore: 0, splitHint: 'test', representative: true })),
+    const dupValOfTest = [
+      ...clipFrames('train', 't', 12, 5000),
+      ...clipFrames('val', 'v_dup', 5, 6000),
+      ...clipFrames('test', 'rep', 5, 6000),
     ];
     const dupValRes = selectReviewFrames(dupValOfTest, { budget: 20 });
     expect(dupValRes.selected.filter((f) => f.splitHint === 'val').length).toBe(0);
     expect(dupValRes.warnings.some((w) => /no validation frames survived/i.test(w))).toBe(true);
 
     // When val is an exact duplicate of train, zero frames leak across splits and honest warnings are emitted.
-    const identicalTrainVal: CandidateFrame[] = [
-      ...Array.from({ length: 8 }, (_, i) => makeCandidate({ id: `tr_only_${i}`, clip: 'clip-a.mp4', timestampMs: i * 1000, dhash: sceneDhash(7000 + i), priorityScore: 0.9, splitHint: 'train' })),
-      ...Array.from({ length: 8 }, (_, i) => makeCandidate({ id: `va_copy_${i}`, clip: 'clip-b.mp4', timestampMs: i * 1000, dhash: sceneDhash(7000 + i), priorityScore: 0.9, splitHint: 'val' })),
-    ];
+    const identicalTrainVal = [...clipFrames('train', 'tr_only', 8, 7000), ...clipFrames('val', 'va_copy', 8, 7000)];
     const identicalRes = selectReviewFrames(identicalTrainVal, { budget: 20 });
     expect(identicalRes.selected.length).toBe(8);
     expect(identicalRes.droppedDuplicates).toBe(8);
@@ -934,10 +810,7 @@ describe('ranking', () => {
     expect(dupValAfterTrain.warnings.some((w) => /no validation frames survived/i.test(w))).toBe(true);
 
     // Missing val and test entirely emits an honest holdout warning.
-    const trainOnlyRes = selectReviewFrames(
-      Array.from({ length: 10 }, (_, i) => makeCandidate({ id: `only_${i}`, clip: 'clip-a.mp4', timestampMs: i * 1000, dhash: sceneDhash(8000 + i), priorityScore: 0.9, splitHint: 'train' })),
-      { budget: 20 },
-    );
+    const trainOnlyRes = selectReviewFrames(clipFrames('train', 'only', 10, 8000), { budget: 20 });
     expect(trainOnlyRes.warnings.some((w) => /no validation or untouched representative test/i.test(w))).toBe(true);
 
     // Non-representative `test` candidates are ignored with an explicit warning and never routed into `val`.

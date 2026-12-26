@@ -1,28 +1,16 @@
 // @vitest-environment happy-dom
 // Unit + DOM tests verifying held-out before/after `/api/val` effective inference compatibility checks.
-import { flush } from 'fw';
-import { afterEach, describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { MockApi } from '$lib/api/mock';
 import type { Dataset, EffectiveInference, Model, ValReport, ValRequest } from '$lib/api/types';
 import { evaluateBeforeAfterModels, type EvaluateBeforeAfterResult } from '$lib/video/handoff';
-import { render } from '../../../framework/testing';
+import { createTestScope } from '../../../framework/testing';
 import { EvalComparisonReport } from './BeforeAfterPanel';
 import { describeEffectiveMismatch, effectiveSettingsMatch } from './helpers';
 
-let cleanups: (() => void)[] = [];
-afterEach(() => {
-  for (const fn of cleanups.splice(0)) fn();
-  document.body.innerHTML = '';
-});
-
-function mountReport(result: EvaluateBeforeAfterResult) {
-  const target = document.createElement('div');
-  document.body.appendChild(target);
-  const mounted = render(() => <EvalComparisonReport result={result} />, target);
-  cleanups.push(() => mounted.unmount());
-  flush();
-  return target;
-}
+const scope = createTestScope({ autoAfterEach: true, autoFlush: true });
+const mountReport = (result: EvaluateBeforeAfterResult) =>
+  scope.mount(() => <EvalComparisonReport result={result} />).target;
 
 function makeEffective(overrides: Partial<EffectiveInference> = {}): EffectiveInference {
   return {
@@ -46,7 +34,7 @@ function makeEffective(overrides: Partial<EffectiveInference> = {}): EffectiveIn
   };
 }
 
-function makeFakeEvalApi(opts: {
+function evaluateHoldout(opts: {
   beforeEffective?: EffectiveInference;
   afterEffective?: EffectiveInference;
   seenRequests?: ValRequest[];
@@ -83,13 +71,14 @@ function makeFakeEvalApi(opts: {
     source: 'run',
   };
 
-  return {
+  return evaluateBeforeAfterModels({
     dataset: async () => dataset,
     model: async (id: string) => (id === beforeModel.id ? beforeModel : afterModel),
     valModel: async (body: ValRequest): Promise<ValReport> => {
       opts.seenRequests?.push({ ...body });
       const isBefore = body.model_id === beforeModel.id;
       const eff = isBefore ? opts.beforeEffective : opts.afterEffective;
+      const threshold = { best_conf: 0.35, best_f1: 0.7, precision: 0.7, recall: 0.7 };
       return {
         model_id: body.model_id,
         dataset_id: dataset.id,
@@ -121,17 +110,20 @@ function makeFakeEvalApi(opts: {
             },
         timing: { total_s: 0.14, per_image_ms: 11.7 },
         thresholds: {
-          global: { best_conf: 0.35, best_f1: 0.7, precision: 0.7, recall: 0.7 },
+          global: threshold,
           macro_f1: 0.7,
           per_class: [
-            { class: 0, best_conf: 0.35, best_f1: 0.7, precision: 0.7, recall: 0.7, truths: 18, preds: 20 },
-            { class: 1, best_conf: 0.35, best_f1: 0.7, precision: 0.7, recall: 0.7, truths: 10, preds: 12 },
+            { class: 0, ...threshold, truths: 18, preds: 20 },
+            { class: 1, ...threshold, truths: 10, preds: 12 },
           ],
         },
         ...(eff !== undefined ? { effective: eff } : {}),
       };
     },
-  };
+  }, {
+    datasetId: dataset.id, beforeModelId: beforeModel.id, afterModelId: afterModel.id,
+    split: 'test', imgsz: 640, conf: 0.001, iou: 0.7,
+  });
 }
 
 describe('video held-out effective inference compatibility', () => {
@@ -163,46 +155,26 @@ describe('video held-out effective inference compatibility', () => {
     expect(describeEffectiveMismatch(undefined, tuned)[0]).toContain('before missing, after present');
 
     // Every single execution-affecting field triggers a named mismatch.
-    const mutations: [keyof EffectiveInference, Partial<EffectiveInference>][] = [
-      ['imgsz', { imgsz: 512 }],
-      ['rect', { rect: true }],
-      ['conf', { conf: 0.25 }],
-      ['iou', { iou: 0.78 }],
-      ['max_det', { max_det: 100 }],
-      ['multi_label', { multi_label: false }],
-      ['head', { head: 'o2o' }],
-      ['fusion', { fusion: 'sebf' }],
-      ['fusion_iou', { fusion_iou: 0.65 }],
-      ['score', { score: 'dfl-rank' }],
-      ['nms_kind', { nms_kind: 'diou' }],
-      ['nms_sigma', { nms_sigma: 0.5 }],
-      ['iou_alpha', { iou_alpha: 0.25 }],
-      ['refine_edges', { refine_edges: true }],
-    ];
-    for (const [field, patch] of mutations) {
-      const diffs = describeEffectiveMismatch(base, makeEffective(patch));
-      expect(effectiveSettingsMatch(base, makeEffective(patch))).toBe(false);
+    const mutations = {
+      imgsz: 512, rect: true, conf: 0.25, iou: 0.78, max_det: 100, multi_label: false, head: 'o2o',
+      fusion: 'sebf', fusion_iou: 0.65, score: 'dfl-rank', nms_kind: 'diou', nms_sigma: 0.5,
+      iou_alpha: 0.25, refine_edges: true,
+    } satisfies Partial<EffectiveInference>;
+    for (const [field, value] of Object.entries(mutations)) {
+      const changed = makeEffective({ [field]: value });
+      const diffs = describeEffectiveMismatch(base, changed);
+      expect(effectiveSettingsMatch(base, changed), field).toBe(false);
       expect(diffs.length, `expected 1 mismatch for ${field}`).toBe(1);
-      expect(diffs[0]).toContain(field);
+      expect(diffs[0], field).toContain(field);
     }
   });
 
   it('keeps published COCO baseline vs custom tuned model matched in legacy raw mode and shows deltas', async () => {
     const seen: ValRequest[] = [];
-    const api = makeFakeEvalApi({
+    const result = await evaluateHoldout({
       seenRequests: seen,
-      beforeEffective: makeEffective({ checkpoint_profile: 'coco_o2m', fusion: 'none', score: 'none', iou: 0.7, refine_edges: false }),
-      afterEffective: makeEffective({ checkpoint_profile: 'custom_o2m', fusion: 'none', score: 'none', iou: 0.7, refine_edges: false }),
-    });
-
-    const result = await evaluateBeforeAfterModels(api, {
-      datasetId: 'ds_holdout',
-      beforeModelId: 'folo-n',
-      afterModelId: 'm_tuned',
-      split: 'test',
-      imgsz: 640,
-      conf: 0.001,
-      iou: 0.7,
+      beforeEffective: makeEffective({ checkpoint_profile: 'coco_o2m' }),
+      afterEffective: makeEffective(),
     });
 
     // Explicit `iou: 0.7` without `preset` preserves raw legacy semantics on preset-aware servers.
@@ -244,7 +216,7 @@ describe('video held-out effective inference compatibility', () => {
   });
 
   it('suppresses deltas and names differing fields when returned effective settings mismatch', async () => {
-    const api = makeFakeEvalApi({
+    const result = await evaluateHoldout({
       beforeEffective: makeEffective({
         preset: 'accurate',
         checkpoint_profile: 'coco_o2m',
@@ -253,24 +225,7 @@ describe('video held-out effective inference compatibility', () => {
         iou: 0.78,
         refine_edges: true,
       }),
-      afterEffective: makeEffective({
-        preset: undefined,
-        checkpoint_profile: 'custom_o2m',
-        fusion: 'none',
-        score: 'none',
-        iou: 0.7,
-        refine_edges: false,
-      }),
-    });
-
-    const result = await evaluateBeforeAfterModels(api, {
-      datasetId: 'ds_holdout',
-      beforeModelId: 'folo-n',
-      afterModelId: 'm_tuned',
-      split: 'test',
-      imgsz: 640,
-      conf: 0.001,
-      iou: 0.7,
+      afterEffective: makeEffective({ preset: undefined }),
     });
 
     expect(result.comparison.settingsMatched).toBe(false);
@@ -296,18 +251,8 @@ describe('video held-out effective inference compatibility', () => {
   });
 
   it('withholds deltas when only one evaluation reports effective settings and preserves legacy behavior when both omit it', async () => {
-    const mixedApi = makeFakeEvalApi({
+    const mixed = await evaluateHoldout({
       beforeEffective: makeEffective({ checkpoint_profile: 'coco_o2m' }),
-      afterEffective: undefined,
-    });
-    const mixed = await evaluateBeforeAfterModels(mixedApi, {
-      datasetId: 'ds_holdout',
-      beforeModelId: 'folo-n',
-      afterModelId: 'm_tuned',
-      split: 'test',
-      imgsz: 640,
-      conf: 0.001,
-      iou: 0.7,
     });
     expect(mixed.comparison.settingsMatched).toBe(false);
     expect(mixed.comparison.verdict).toBe('unmatched');
@@ -315,19 +260,7 @@ describe('video held-out effective inference compatibility', () => {
     expect(mixedRoot.querySelector('[data-eval-unmatched]')?.textContent).toContain('before present, after missing');
     expect(mixedRoot.textContent).not.toContain('Δ mAP50-95');
 
-    const legacyApi = makeFakeEvalApi({
-      beforeEffective: undefined,
-      afterEffective: undefined,
-    });
-    const legacy = await evaluateBeforeAfterModels(legacyApi, {
-      datasetId: 'ds_holdout',
-      beforeModelId: 'folo-n',
-      afterModelId: 'm_tuned',
-      split: 'test',
-      imgsz: 640,
-      conf: 0.001,
-      iou: 0.7,
-    });
+    const legacy = await evaluateHoldout({});
     expect(legacy.comparison.settingsMatched).toBe(true);
     expect(legacy.comparison.verdict).toBe('improved');
     const legacyRoot = mountReport(legacy);

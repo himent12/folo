@@ -13,7 +13,7 @@ import {
 import { parse, router } from '$lib/router';
 import { toast } from '$lib/ui/toast';
 import {
-  captureDownloads, click, deferred, mountView as baseMountView, onTeardown, saveRouteState, setViewportWidth,
+  captureDownloads, click, deferred, mountView as baseMountView, onTeardown, openRoute, saveRouteState, setViewportWidth,
   stubClipboard, stubDescriptor, teardownRoute, textOf, until,
 } from '../routeTestHarness.testing';
 import type { Det, SinglePredictInput, Source } from './predict';
@@ -194,6 +194,30 @@ export function setupVideoElement(video: HTMLVideoElement, opts: { width?: numbe
   def('readyState', opts.readyState ?? 4);
   Object.defineProperty(video, 'currentTime', { configurable: true, get: () => currentTime, set: (v: number) => (currentTime = v) });
   return { getTime: () => currentTime, setTime: (v: number) => (currentTime = v), fire: (ev: string) => video.dispatchEvent(new Event(ev)) };
+}
+
+/** Video handoff uses CPU predictions for both the Playground decoder and the synthetic court scan. */
+export function videoPrediction(model_id: string, boxes: PredictBox[], width = 800, height = 450): Prediction {
+  return makePred(boxes, {
+    model_id, image: { width, height }, device: 'cpu',
+    timing: { preprocess_ms: 1, inference_ms: 2, postprocess_ms: 1, total_ms: 4 },
+  });
+}
+
+/** Load a local video in Playground and return the media controls after the decoder reports its first frame. */
+export async function openPlaygroundVideo(render: () => JSX.Element, api: MockApi, file: File, path = '/playground') {
+  mockVideoMedia();
+  api.imageUrl = async () => 'data:,';
+  api.predict = async (_, opts) => videoPrediction(opts.model_id, [], 320, 180);
+  const { target } = openRoute(path, render, { api });
+  const input = await until(() => qa<HTMLInputElement>(target, 'input[type="file"]').find((i) => i.accept.startsWith('video/mp4')), 'Playground video input');
+  selectFiles(input, [file]);
+  const bar = await until(() => target.querySelector<HTMLElement>('[data-media-bar="video"]'), 'MediaBar video');
+  const video = setupVideoElement(q<HTMLVideoElement>(target, 'video.media-decoder'), { width: 320, height: 180, duration: 8 });
+  video.fire('loadedmetadata');
+  video.fire('loadeddata');
+  flushSync();
+  return bar;
 }
 
 export interface FakeTrackerSpy { created: FoloTrackOptions[]; updates: FoloTrackInputBox[][]; resets: number; frees: number }
