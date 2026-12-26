@@ -253,32 +253,14 @@ fn resolved_train_and_run_config() {
 #[test]
 fn lr_schedule_v2_overrides_and_transfer_caps_validate_and_round_trip() {
     let def = TrainConfig::default();
-    assert_eq!(
-        (
-            def.lr_schedule,
-            def.effective_lr_schedule(),
-            def.wsd_decay_fraction,
-            def.wsd_tail,
-            def.restarts_cycles,
-            def.iou_loss_gain,
-            def.transfer_load_ema,
-            def.transfer_match_classes,
-            def.transfer_bias_lr_cap,
-            def.ema_bn_recalibrate_batches,
-        ),
-        (
-            LrScheduleKind::Linear,
-            LrScheduleKind::Linear,
-            0.2,
-            WsdTailKind::Cosine,
-            2,
-            1.0,
-            false,
-            false,
-            None,
-            0
-        )
-    );
+    assert_eq!(def.lr_schedule, LrScheduleKind::Linear);
+    assert_eq!(def.effective_lr_schedule(), LrScheduleKind::Linear);
+    assert_eq!((def.wsd_decay_fraction, def.wsd_tail), (0.2, WsdTailKind::Cosine));
+    assert_eq!(def.restarts_cycles, 2);
+    assert_eq!(def.iou_loss_gain, 1.0);
+    assert!(!def.transfer_load_ema && !def.transfer_match_classes);
+    assert_eq!(def.transfer_bias_lr_cap, None);
+    assert_eq!(def.ema_bn_recalibrate_batches, 0);
     let raw = serde_json::to_value(&def).unwrap();
     for opt_k in [
         "v2_plus",
@@ -382,41 +364,44 @@ fn multi_scale_interval_defaults_validation_and_backward_compat() {
     assert_eq!(legacy.multi_scale_interval, 1);
 
     let ok = TrainConfig { multi_scale: 0.25, multi_scale_interval: 16, ..def.clone() };
-    ok.validate().unwrap();
-    let round_trip: TrainConfig = serde_json::from_value(serde_json::to_value(&ok).unwrap()).unwrap();
+    let round_trip = round_trip(ok);
     assert_eq!((round_trip.multi_scale, round_trip.multi_scale_interval), (0.25, 16));
 
     let err = TrainConfig { multi_scale_interval: 0, ..def }.validate().unwrap_err().to_string();
     assert!(err.contains("multi_scale_interval"), "{err}");
 }
 
+// A disabled setting must be omitted from the wire format and default to zero
+// when loading older checkpoints. Validate the typed field on both sides.
+fn zero_default<T: Default + PartialEq + std::fmt::Debug>(
+    key: &str,
+    field: impl Fn(&TrainConfig) -> T,
+) -> TrainConfig {
+    let cfg = TrainConfig::default();
+    assert_eq!(field(&cfg), T::default(), "{key}");
+    assert!(serde_json::to_value(&cfg).unwrap().get(key).is_none(), "{key} must be omitted");
+    let legacy = without_keys(&cfg, &[key]);
+    assert_eq!(field(&legacy), T::default(), "legacy {key}");
+    legacy.validate().unwrap();
+    cfg
+}
+
+fn round_trip(cfg: TrainConfig) -> TrainConfig {
+    cfg.validate().unwrap();
+    serde_json::from_value(serde_json::to_value(cfg).unwrap()).unwrap()
+}
+
 #[test]
 fn save_every_steps_defaults_omission_and_round_trip() {
-    let def = TrainConfig::default();
-    assert_eq!(def.save_every_steps, 0);
-    let raw = serde_json::to_value(&def).unwrap();
-    assert!(raw.get("save_every_steps").is_none(), "default 0 must be omitted from JSON");
-
-    // Older configs without `save_every_steps` deserialize cleanly to 0.
-    let legacy = without_keys(&def, &["save_every_steps"]);
-    assert_eq!(legacy.save_every_steps, 0);
-    legacy.validate().unwrap();
-
+    let def = zero_default("save_every_steps", |c| c.save_every_steps);
     let enabled = TrainConfig { save_every_steps: 250, ..def };
-    enabled.validate().unwrap();
-    let val = serde_json::to_value(&enabled).unwrap();
-    assert_eq!(val["save_every_steps"], 250);
-    let round_trip: TrainConfig = serde_json::from_value(val).unwrap();
-    assert_eq!(round_trip.save_every_steps, 250);
+    assert_eq!(serde_json::to_value(&enabled).unwrap()["save_every_steps"], 250);
+    assert_eq!(round_trip(enabled).save_every_steps, 250);
 }
 
 #[test]
 fn aux_head_gain_serde_defaults_and_validation() {
-    let def = TrainConfig::default();
-    assert_eq!(def.aux_head_gain, 0.0);
-    let raw = serde_json::to_value(&def).unwrap();
-    assert!(raw.get("aux_head_gain").is_none(), "default 0.0 must be omitted from JSON");
-    assert_eq!(without_keys(&def, &["aux_head_gain"]).aux_head_gain, 0.0);
+    zero_default("aux_head_gain", |c| c.aux_head_gain);
 
     for bad in [-0.1_f32, -1e-6, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 10.01] {
         let mut c = TrainConfig::for_arch("folo2-n");
@@ -432,35 +417,22 @@ fn aux_head_gain_serde_defaults_and_validation() {
     for scale in ["n", "s", "m", "l", "x"] {
         let mut c = TrainConfig::for_arch(format!("folo2-{scale}"));
         c.aux_head_gain = 0.3;
-        c.validate().unwrap();
-        let rt: TrainConfig = serde_json::from_value(serde_json::to_value(&c).unwrap()).unwrap();
-        assert_eq!(rt.aux_head_gain, 0.3);
+        assert_eq!(round_trip(c).aux_head_gain, 0.3);
     }
 }
 
 #[test]
 fn keep_last_epochs_defaults_omission_bounds_and_round_trip() {
-    let def = TrainConfig::default();
-    assert_eq!(def.keep_last_epochs, 0);
-    let raw = serde_json::to_value(&def).unwrap();
-    assert!(raw.get("keep_last_epochs").is_none(), "default 0 must be omitted from JSON");
-
-    // Older configs without `keep_last_epochs` deserialize cleanly to 0.
-    let legacy = without_keys(&def, &["keep_last_epochs"]);
-    assert_eq!(legacy.keep_last_epochs, 0);
-    legacy.validate().unwrap();
+    let def = zero_default("keep_last_epochs", |c| c.keep_last_epochs);
 
     for ok in [0, 1, 5, 100] {
         let cfg = TrainConfig { keep_last_epochs: ok, ..def.clone() };
-        cfg.validate().unwrap();
         let val = serde_json::to_value(&cfg).unwrap();
-        if ok == 0 {
-            assert!(val.get("keep_last_epochs").is_none(), "0 must be omitted from JSON");
-        } else {
-            assert_eq!(val["keep_last_epochs"], ok);
-        }
-        let rt: TrainConfig = serde_json::from_value(val).unwrap();
-        assert_eq!(rt.keep_last_epochs, ok);
+        assert_eq!(
+            val.get("keep_last_epochs").map(|v| v.as_u64().unwrap()),
+            (ok != 0).then_some(u64::from(ok))
+        );
+        assert_eq!(round_trip(cfg).keep_last_epochs, ok);
     }
 
     for bad in [101, 500, u32::MAX] {
@@ -471,27 +443,13 @@ fn keep_last_epochs_defaults_omission_bounds_and_round_trip() {
 
 #[test]
 fn repeat_factor_t_defaults_omission_bounds_and_round_trip() {
-    let def = TrainConfig::default();
-    assert_eq!(def.repeat_factor_t, 0.0);
-    let raw = serde_json::to_value(&def).unwrap();
-    assert!(raw.get("repeat_factor_t").is_none(), "default 0.0 must be omitted from JSON");
-
-    // Older configs without `repeat_factor_t` deserialize cleanly to 0.0.
-    let legacy = without_keys(&def, &["repeat_factor_t"]);
-    assert_eq!(legacy.repeat_factor_t, 0.0);
-    legacy.validate().unwrap();
+    let def = zero_default("repeat_factor_t", |c| c.repeat_factor_t);
 
     for ok in [0.0_f32, 0.001, 0.05, 1.0] {
         let cfg = TrainConfig { repeat_factor_t: ok, ..def.clone() };
-        cfg.validate().unwrap();
         let val = serde_json::to_value(&cfg).unwrap();
-        if ok == 0.0 {
-            assert!(val.get("repeat_factor_t").is_none(), "0.0 must be omitted from JSON");
-        } else {
-            assert!(val.get("repeat_factor_t").is_some());
-        }
-        let rt: TrainConfig = serde_json::from_value(val).unwrap();
-        assert_eq!(rt.repeat_factor_t, ok);
+        assert_eq!(val.get("repeat_factor_t").is_some(), ok != 0.0);
+        assert_eq!(round_trip(cfg).repeat_factor_t, ok);
     }
 
     for bad in [-0.001_f32, -1.0, 1.001, 2.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {

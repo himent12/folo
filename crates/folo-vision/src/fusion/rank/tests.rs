@@ -589,11 +589,9 @@ fn fuse_sebf_and_dfl_rank_matches_reference_for_custom_owners_non_finite_and_mis
     }
 }
 
-#[test]
-fn rank_table_matches_frozen_25_and_evaluates_27_feature_iou_table() {
+fn frozen_rank() -> RankTable<FEATURES> {
     use super::weights::{BIAS, CENTER, GAIN, INPUT, LINEAR, OUTPUT, SHIFT};
-
-    let t25 = RankTable {
+    RankTable {
         center: CENTER,
         gain: GAIN,
         bias: BIAS,
@@ -601,7 +599,26 @@ fn rank_table_matches_frozen_25_and_evaluates_27_feature_iou_table() {
         linear: LINEAR,
         shift: SHIFT,
         input: INPUT,
-    };
+    }
+}
+
+fn iou_rank(coefficients: [f32; 2]) -> RankTable<IOU_FEATURES> {
+    let mut linear = [0.; IOU_FEATURES];
+    linear[FEATURES..].copy_from_slice(&coefficients);
+    RankTable {
+        center: [0.; IOU_FEATURES],
+        gain: [1.; IOU_FEATURES],
+        bias: [0.; 12],
+        output: [0.; 12],
+        linear,
+        shift: 0.,
+        input: [[0.; 12]; IOU_FEATURES],
+    }
+}
+
+#[test]
+fn rank_table_matches_frozen_25_and_evaluates_27_feature_iou_table() {
+    let t25 = frozen_rank();
     let mut base = [0.0f32; FEATURES];
     base[0] = 0.55;
     base[1] = 0.60;
@@ -620,18 +637,7 @@ fn rank_table_matches_frozen_25_and_evaluates_27_feature_iou_table() {
     assert!(append_iou_features(base, 0.0, f32::INFINITY).is_none());
     let f_low = append_iou_features(base, -2.0, -2.0).unwrap();
     let f_high = append_iou_features(base, 2.0, 2.0).unwrap();
-    let mut linear27 = [0.0f32; IOU_FEATURES];
-    linear27[FEATURES] = 0.2;
-    linear27[FEATURES + 1] = 0.1;
-    let t27 = RankTable {
-        center: [0.0; IOU_FEATURES],
-        gain: [1.0; IOU_FEATURES],
-        bias: [0.0; 12],
-        output: [0.0; 12],
-        linear: linear27,
-        shift: 0.0,
-        input: [[0.0; 12]; IOU_FEATURES],
-    };
+    let t27 = iou_rank([0.2, 0.1]);
     let p_low = readout_with_table(&f_low, &t27);
     let p_high = readout_with_table(&f_high, &t27);
     assert!(p_low > 0.0 && p_low < p_high && p_high < 1.0, "p_low={p_low} p_high={p_high}");
@@ -641,17 +647,7 @@ fn rank_table_matches_frozen_25_and_evaluates_27_feature_iou_table() {
 fn loaded_rank_table_json_validation_and_25_feature_parity() {
     use std::sync::Arc;
 
-    use super::weights::{BIAS, CENTER, GAIN, INPUT, LINEAR, OUTPUT, SHIFT};
-
-    let builtin = LoadedRankTable::Base(Box::new(RankTable {
-        center: CENTER,
-        gain: GAIN,
-        bias: BIAS,
-        output: OUTPUT,
-        linear: LINEAR,
-        shift: SHIFT,
-        input: INPUT,
-    }));
+    let builtin = LoadedRankTable::Base(Box::new(frozen_rank()));
     let json_25 = builtin.to_json_string().unwrap();
     let parsed_25 = LoadedRankTable::from_json_str(&json_25).unwrap();
     assert_eq!(parsed_25, builtin);
@@ -678,9 +674,10 @@ fn loaded_rank_table_json_validation_and_25_feature_parity() {
     });
     let dfl = DflInputs { entropy: Some(&entropy), strides: Some(&strides), ..Default::default() };
     let table_arc = Arc::new(parsed_25);
+    let rank_cfg =
+        |fusion| NmsConfig { conf: 0., iou: 0.78, fusion, score: ScoreRule::DflRank, ..Default::default() };
     for fusion in [BoxFusion::Sebf, BoxFusion::None] {
-        let cfg_builtin =
-            NmsConfig { conf: 0., iou: 0.78, fusion, score: ScoreRule::DflRank, ..Default::default() };
+        let cfg_builtin = rank_cfg(fusion);
         let cfg_loaded = cfg_builtin.clone().with_rank_table(Arc::clone(&table_arc));
         let dets_builtin = nms_candidates_with_inputs(&candidates, dfl, &cfg_builtin);
         let dets_loaded = nms_candidates_with_inputs(&candidates, dfl, &cfg_loaded);
@@ -693,18 +690,7 @@ fn loaded_rank_table_json_validation_and_25_feature_parity() {
     }
 
     // 27-feature IoU table parses, validates, and responds to `iou_logits` on both SEBF and non-SEBF paths.
-    let mut linear27 = [0.0f32; IOU_FEATURES];
-    linear27[FEATURES] = 0.25;
-    linear27[FEATURES + 1] = 0.15;
-    let table27 = LoadedRankTable::Iou(Box::new(RankTable {
-        center: [0.0; IOU_FEATURES],
-        gain: [1.0; IOU_FEATURES],
-        bias: [0.0; HIDDEN],
-        output: [0.0; HIDDEN],
-        linear: linear27,
-        shift: 0.0,
-        input: [[0.0; HIDDEN]; IOU_FEATURES],
-    }));
+    let table27 = LoadedRankTable::Iou(Box::new(iou_rank([0.25, 0.15])));
     let json_27 = table27.to_json_string().unwrap();
     let parsed_27 = LoadedRankTable::from_json_str(&json_27).unwrap();
     assert_eq!(parsed_27, table27);
@@ -715,8 +701,7 @@ fn loaded_rank_table_json_validation_and_25_feature_parity() {
     let low_iou = [-2.5f32, -2.5, -2.5, -2.5];
     let high_iou = [2.5f32, 2.5, 2.5, 2.5];
     for fusion in [BoxFusion::Sebf, BoxFusion::None] {
-        let cfg = NmsConfig { conf: 0., iou: 0.78, fusion, score: ScoreRule::DflRank, ..Default::default() }
-            .with_rank_table(Arc::clone(&table27_arc));
+        let cfg = rank_cfg(fusion).with_rank_table(table27_arc.clone());
         let d_low =
             nms_candidates_with_inputs(&candidates, DflInputs { iou_logits: Some(&low_iou), ..dfl }, &cfg);
         let d_high =
@@ -727,93 +712,52 @@ fn loaded_rank_table_json_validation_and_25_feature_parity() {
 
     // Invalid JSON cases must fail cleanly.
     let base_val: serde_json::Value = serde_json::from_str(&json_25).unwrap();
-    let bad_cases = [
-        {
-            let mut v = base_val.clone();
-            v["num_features"] = serde_json::json!(26);
-            v.to_string()
-        },
-        {
-            let mut v = base_val.clone();
-            v["center"].as_array_mut().unwrap().pop();
-            v.to_string()
-        },
-        {
-            let mut v = base_val.clone();
-            v["bias"].as_array_mut().unwrap().pop();
-            v.to_string()
-        },
-        {
-            let mut v = base_val.clone();
-            v["input"][0].as_array_mut().unwrap().pop();
-            v.to_string()
-        },
-        {
-            let mut v = base_val.clone();
-            v["gain"][0] = serde_json::json!(0.0);
-            v.to_string()
-        },
-        {
-            let mut v = base_val.clone();
-            v["shift"] = serde_json::json!(1e300);
-            v.to_string()
-        },
-        {
-            let mut v = base_val.clone();
-            v["extra_field"] = serde_json::json!(1);
-            v.to_string()
-        },
-        json_25.replace("-0.123962", "NaN"),
-        json_25.replace("-0.123962", "Infinity"),
-    ];
-    for (idx, bad) in bad_cases.iter().enumerate() {
-        assert!(LoadedRankTable::from_json_str(bad).is_err(), "case {idx} should fail: {bad}");
+    use serde_json::json;
+    let reject = |bad: String| {
+        assert!(LoadedRankTable::from_json_str(&bad).is_err(), "invalid rank table accepted: {bad}");
+    };
+    for path in ["/center", "/bias", "/input/0"] {
+        let mut v = base_val.clone();
+        v.pointer_mut(path).unwrap().as_array_mut().unwrap().pop();
+        reject(v.to_string());
+    }
+    for (key, value) in [("num_features", json!(26)), ("shift", json!(1e300)), ("extra_field", json!(1))] {
+        let mut v = base_val.clone();
+        v[key] = value;
+        reject(v.to_string());
+    }
+    let mut zero_gain = base_val;
+    zero_gain["gain"][0] = json!(0.0);
+    reject(zero_gain.to_string());
+    for invalid in ["NaN", "Infinity"] {
+        reject(json_25.replace("-0.123962", invalid));
     }
 
     // Extreme finite weights that overflow `w * u` and `exp(-u)` must stay finite (never NaN)
     // and fingerprints must be deterministic across `-0.0` / `+0.0` and distinct across tables.
-    let extreme_neg = LoadedRankTable::Base(Box::new(RankTable {
-        center: [0.0; FEATURES],
-        gain: [1.0; FEATURES],
-        bias: [-100.0; HIDDEN],
-        output: [1e38; HIDDEN],
-        linear: [0.0; FEATURES],
-        shift: 0.0,
-        input: [[0.0; HIDDEN]; FEATURES],
-    }));
-    let extreme_cancel = LoadedRankTable::Base(Box::new(RankTable {
-        center: [0.0; FEATURES],
-        gain: [1.0; FEATURES],
-        bias: [100.0; HIDDEN],
-        output: [1e38, -1e38, 1e38, -1e38, 1e38, -1e38, 1e38, -1e38, 1e38, -1e38, 1e38, -1e38],
-        linear: [0.0; FEATURES],
-        shift: 0.0,
-        input: [[0.0; HIDDEN]; FEATURES],
-    }));
+    let extreme = |zero, bias, output| {
+        LoadedRankTable::Base(Box::new(RankTable {
+            center: [zero; FEATURES],
+            gain: [1.0; FEATURES],
+            bias: [bias; HIDDEN],
+            output,
+            linear: [zero; FEATURES],
+            shift: zero,
+            input: [[zero; HIDDEN]; FEATURES],
+        }))
+    };
+    let extreme_neg = extreme(0.0, -100.0, [1e38; HIDDEN]);
+    let alternating = std::array::from_fn(|i| if i % 2 == 0 { 1e38 } else { -1e38 });
+    let extreme_cancel = extreme(0.0, 100.0, alternating);
     for tbl in [&extreme_neg, &extreme_cancel] {
         let parsed = LoadedRankTable::from_json_str(&tbl.to_json_string().unwrap()).unwrap();
-        let cfg = NmsConfig {
-            conf: 0.,
-            iou: 0.78,
-            fusion: BoxFusion::Sebf,
-            score: ScoreRule::DflRank,
-            ..Default::default()
-        }
-        .with_rank_table(Arc::new(parsed));
+        let cfg = rank_cfg(BoxFusion::Sebf).with_rank_table(Arc::new(parsed));
         let dets = nms_candidates_with_inputs(&candidates, dfl, &cfg);
         assert_eq!(dets.len(), 3);
         assert!(dets.iter().all(|d| d.score.is_finite() && (0.0..=1.0).contains(&d.score)), "{dets:?}");
     }
 
-    let neg_zero = LoadedRankTable::Base(Box::new(RankTable {
-        center: [-0.0; FEATURES],
-        gain: [1.0; FEATURES],
-        bias: [-100.0; HIDDEN],
-        output: [1e38; HIDDEN],
-        linear: [-0.0; FEATURES],
-        shift: -0.0,
-        input: [[-0.0; HIDDEN]; FEATURES],
-    }));
+    let neg_zero = extreme(-0.0, -100.0, [1e38; HIDDEN]);
     assert_eq!(extreme_neg.fingerprint(), neg_zero.fingerprint());
     assert_ne!(extreme_neg.fingerprint(), extreme_cancel.fingerprint());
     assert!(extreme_neg.fingerprint().starts_with("dfl-rank-25:"));
@@ -834,18 +778,7 @@ fn runtime_iou_rank_table_end_to_end_head_predictor_and_val() {
     use crate::preset::{PresetOverrides, resolve_inference};
     use crate::val::{ValConfig, validate_v2};
 
-    let mut linear27 = [0.0f32; IOU_FEATURES];
-    linear27[FEATURES] = 0.35;
-    linear27[FEATURES + 1] = 0.25;
-    let table27 = Arc::new(LoadedRankTable::Iou(Box::new(RankTable {
-        center: [0.0; IOU_FEATURES],
-        gain: [1.0; IOU_FEATURES],
-        bias: [0.0; HIDDEN],
-        output: [0.0; HIDDEN],
-        linear: linear27,
-        shift: 0.0,
-        input: [[0.0; HIDDEN]; IOU_FEATURES],
-    })));
+    let table27 = Arc::new(LoadedRankTable::Iou(Box::new(iou_rank([0.35, 0.25]))));
 
     let make_model = |iou_head: bool, iou_bias: f32| {
         let mut cfg = FoloV2Config::new("n", 2).unwrap();

@@ -13,7 +13,24 @@ use folo_vision::model::v2::iou_quality_loss as iou_quality_loss_host;
 
 use crate::common::gpu::{close_slice, f32s, on_dev};
 use crate::gpu;
-use crate::loss::{MATH_OPTS, assert_same_assignment, check_parity, gpu_loss_settings};
+use crate::loss::{
+    MATH_OPTS, assert_same_assignment, check_parity, gpu_loss_settings, single_anchor, single_gt,
+};
+
+#[track_caller]
+fn check_assignment(
+    dev: Device,
+    bx: &Tensor,
+    cx: &Tensor,
+    anchors: &Anchors,
+    targets: &[ImageTargets],
+    cfg: &LossConfig,
+) -> folo_vision::loss::BatchAssignment {
+    let got = assign_batch_device(&on_dev(bx, dev), &on_dev(cx, dev), anchors, targets, cfg).unwrap();
+    let want = assign_batch(bx, cx, anchors, targets, cfg).unwrap();
+    assert_same_assignment(&got, &want);
+    got
+}
 
 fn stal_mixed_targets() -> Vec<ImageTargets> {
     vec![
@@ -83,72 +100,34 @@ fn gpu_stal_assign_and_loss_parity_across_scales_o2m_o2o_and_aux_losses() {
     }
 
     // 2. Full assign_batch + detection_loss (forward items + dbox + dcls) parity across STAL modes.
+    let stal16 = TalConfig { stal_min_px: 16.0, ..Default::default() };
+    let no_min = TalConfig { min_box_size: 0.0, ..stal16 };
+    let o2o = TalConfig { stal_min_px: 16.0, ..TalConfig::o2o() };
+    let eps_free = |tal| TalConfig { eps_free: true, nwd_weight: 0.25, ..tal };
+    let loss = |tal| LossConfig { tal, ..Default::default() };
+    let rpiou = LossConfig {
+        box_loss: BoxLossKind::Rpiou,
+        nwd_weight: 0.25,
+        dfl_ot_weight: 0.25,
+        ..loss(eps_free(stal16))
+    };
+    let o2o24 = TalConfig { stal_min_px: 24.0, ..o2o };
+    let vfl = LossConfig {
+        cls_loss: ClsLossKind::Vfl,
+        box_loss: BoxLossKind::Saeiou,
+        dfl_crps_weight: 0.25,
+        ..loss(eps_free(o2o24))
+    };
+    let qfl = LossConfig { cls_loss: ClsLossKind::Qfl, ..loss(TalConfig { topk: 1, ..no_min }) };
     let cases = [
-        (
-            "stal16_o2m_default",
-            LossConfig {
-                tal: TalConfig { stal_min_px: 16.0, ..TalConfig::default() },
-                ..LossConfig::default()
-            },
-        ),
-        (
-            "stal24_o2m_default",
-            LossConfig {
-                tal: TalConfig { stal_min_px: 24.0, ..TalConfig::default() },
-                ..LossConfig::default()
-            },
-        ),
-        (
-            "stal16_minbox0",
-            LossConfig {
-                tal: TalConfig { min_box_size: 0.0, stal_min_px: 16.0, ..TalConfig::default() },
-                ..LossConfig::default()
-            },
-        ),
-        (
-            "stal16_o2o",
-            LossConfig { tal: TalConfig { stal_min_px: 16.0, ..TalConfig::o2o() }, ..LossConfig::default() },
-        ),
-        (
-            "stal24_o2o_minbox0",
-            LossConfig {
-                tal: TalConfig { min_box_size: 0.0, stal_min_px: 24.0, ..TalConfig::o2o() },
-                ..LossConfig::default()
-            },
-        ),
-        (
-            "stal16_epsfree_nwd_rpiou",
-            LossConfig {
-                box_loss: BoxLossKind::Rpiou,
-                nwd_weight: 0.25,
-                dfl_ot_weight: 0.25,
-                tal: TalConfig {
-                    eps_free: true,
-                    nwd_weight: 0.25,
-                    stal_min_px: 16.0,
-                    ..TalConfig::default()
-                },
-                ..LossConfig::default()
-            },
-        ),
-        (
-            "stal24_vfl_saeiou_crps_o2o",
-            LossConfig {
-                cls_loss: ClsLossKind::Vfl,
-                box_loss: BoxLossKind::Saeiou,
-                dfl_crps_weight: 0.25,
-                tal: TalConfig { eps_free: true, nwd_weight: 0.25, stal_min_px: 24.0, ..TalConfig::o2o() },
-                ..LossConfig::default()
-            },
-        ),
-        (
-            "stal16_qfl_topk1",
-            LossConfig {
-                cls_loss: ClsLossKind::Qfl,
-                tal: TalConfig { topk: 1, min_box_size: 0.0, stal_min_px: 16.0, ..TalConfig::default() },
-                ..LossConfig::default()
-            },
-        ),
+        ("stal16_o2m_default", loss(stal16)),
+        ("stal24_o2m_default", loss(TalConfig { stal_min_px: 24.0, ..stal16 })),
+        ("stal16_minbox0", loss(no_min)),
+        ("stal16_o2o", loss(o2o)),
+        ("stal24_o2o_minbox0", loss(TalConfig { min_box_size: 0.0, ..o2o24 })),
+        ("stal16_epsfree_nwd_rpiou", rpiou),
+        ("stal24_vfl_saeiou_crps_o2o", vfl),
+        ("stal16_qfl_topk1", qfl),
     ];
     for (tag, cfg) in &cases {
         let r = check_parity(dev, &anchors, (&bx, &cx), &tgts, cfg, MATH_OPTS, tag);
@@ -160,11 +139,7 @@ fn gpu_stal_assign_and_loss_parity_across_scales_o2m_o2o_and_aux_losses() {
     w_tgts[0].weights = Some(vec![0.4, 0.8, 0.0, 1.0, 0.5, 0.7]);
     w_tgts[2].weights = Some(vec![1.0, 0.3, 0.6, 0.9]);
     w_tgts[3].weights = Some(vec![0.25, 0.5, 0.0, 1.0]);
-    let w_cfg = LossConfig {
-        pseudo_weight_gamma: 1.5,
-        tal: TalConfig { min_box_size: 0.0, stal_min_px: 16.0, ..TalConfig::default() },
-        ..LossConfig::default()
-    };
+    let w_cfg = LossConfig { pseudo_weight_gamma: 1.5, ..loss(no_min) };
     check_parity(dev, &anchors, (&bx, &cx), &w_tgts, &w_cfg, MATH_OPTS, "stal16_soft_weights");
 
     // 4. Zero-sync GPU `iou_quality_loss` and `go_lsd_loss` directly on STAL device Assignment vs host.
@@ -173,14 +148,7 @@ fn gpu_stal_assign_and_loss_parity_across_scales_o2m_o2o_and_aux_losses() {
         nwd_weight: 0.25,
         golsd_weight: 0.5,
         golsd_temp: 2.0,
-        tal: TalConfig {
-            eps_free: true,
-            nwd_weight: 0.25,
-            min_box_size: 0.0,
-            stal_min_px: 16.0,
-            ..TalConfig::default()
-        },
-        ..LossConfig::default()
+        ..loss(eps_free(no_min))
     };
     let iou_h = Tensor::randn([b, 1, a], 0.0, 0.8, &mut rng).requires_grad_();
     let early_h = Tensor::randn([b, 4 * r, a], 0.0, 1.2, &mut rng).requires_grad_();
@@ -234,11 +202,12 @@ fn gpu_stal_edge_cases_wide_fallback_stealing_zero_score_lift_and_degenerate_gts
 
     // 1. Wide fallback beyond `probe_k = 8` (mirrors CPU test 7b: 10 anchors, 5 small GTs -> g4 must take
     //    free anchors 8..9 instead of robbing g0 below `min_k`).
-    let anc10 = Anchors {
-        points: (0..10).map(|i| [0.5 + i as f32, 0.5]).collect(),
-        strides: vec![8.0; 10],
+    let row = |n| Anchors {
+        points: (0..n).map(|i| [0.5 + i as f32, 0.5]).collect(),
+        strides: vec![8.; n],
         ..Default::default()
     };
+    let anc10 = row(10);
     let bx10 = Tensor::zeros([1, 4 * r, 10]);
     let mut cls10 = vec![-4.6f32; 5 * 10];
     for g in 0..4 {
@@ -262,10 +231,7 @@ fn gpu_stal_edge_cases_wide_fallback_stealing_zero_score_lift_and_degenerate_gts
         tal: TalConfig { min_box_size: 0.0, stal_min_px: 16.0, ..TalConfig::default() },
         ..LossConfig::default()
     };
-    let (bd10, cd10) = (on_dev(&bx10, dev), on_dev(&cx10, dev));
-    let got10 = assign_batch_device(&bd10, &cd10, &anc10, &tgts10, &cfg10).unwrap();
-    let want10 = assign_batch(&bx10, &cx10, &anc10, &tgts10, &cfg10).unwrap();
-    assert_same_assignment(&got10, &want10);
+    let got10 = check_assignment(dev, &bx10, &cx10, &anc10, &tgts10, &cfg10);
     for l in 0..5u32 {
         assert_eq!(got10.label.iter().filter(|&&x| x == l).count(), 2, "wide fallback count for label {l}");
     }
@@ -273,11 +239,7 @@ fn gpu_stal_edge_cases_wide_fallback_stealing_zero_score_lift_and_degenerate_gts
 
     // 2. Stealing 2 anchors from a large donor (3 anchors total -> large keeps 1, tiny steals 2) +
     //    last-resort mode-2 steal (`na = 2`, 2 small GTs -> `[1, 1]`).
-    let anc3 = Anchors {
-        points: vec![[0.5, 0.5], [1.5, 0.5], [2.5, 0.5]],
-        strides: vec![8.0; 3],
-        ..Default::default()
-    };
+    let anc3 = row(3);
     let bx3 = Tensor::full([1, 4 * r, 3], 0.25);
     let cx3 = Tensor::from_slice(&[3.0f32, 3.0, 3.0, -3.0, -3.0, -3.0], [1, 2, 3]).unwrap();
     let tgts3 = vec![ImageTargets {
@@ -287,8 +249,7 @@ fn gpu_stal_edge_cases_wide_fallback_stealing_zero_score_lift_and_degenerate_gts
     }];
     check_parity(dev, &anc3, (&bx3, &cx3), &tgts3, &cfg10, MATH_OPTS, "steal_from_large_donor");
 
-    let anc2 =
-        Anchors { points: vec![[0.5, 0.5], [1.5, 0.5]], strides: vec![8.0, 8.0], ..Default::default() };
+    let anc2 = row(2);
     let bx2 = Tensor::zeros([1, 4 * r, 2]);
     let cx2 = Tensor::from_slice(&[4.0f32, 4.0, -4.0, -4.0], [1, 2, 2]).unwrap();
     let tgts2 = vec![ImageTargets {
@@ -296,19 +257,13 @@ fn gpu_stal_edge_cases_wide_fallback_stealing_zero_score_lift_and_degenerate_gts
         labels: vec![0, 1],
         weights: None,
     }];
-    let got2 = assign_batch_device(&on_dev(&bx2, dev), &on_dev(&cx2, dev), &anc2, &tgts2, &cfg10).unwrap();
-    let want2 = assign_batch(&bx2, &cx2, &anc2, &tgts2, &cfg10).unwrap();
-    assert_same_assignment(&got2, &want2);
+    let got2 = check_assignment(dev, &bx2, &cx2, &anc2, &tgts2, &cfg10);
     assert_eq!(got2.label, vec![1, 0]);
 
     // 3. Zero-score lift (cls_raw = -100 -> sigmoid = 0 -> m = 0 -> t = 0 -> STAL lifts t >= 0.1).
     let cx_neg = Tensor::full([1, 2, 3], -100.0);
-    let tgts_lift =
-        vec![ImageTargets { boxes: vec![Xyxy::new(2.0, 2.0, 6.0, 6.0)], labels: vec![0], weights: None }];
-    let got_lift =
-        assign_batch_device(&on_dev(&bx3, dev), &on_dev(&cx_neg, dev), &anc3, &tgts_lift, &cfg10).unwrap();
-    let want_lift = assign_batch(&bx3, &cx_neg, &anc3, &tgts_lift, &cfg10).unwrap();
-    assert_same_assignment(&got_lift, &want_lift);
+    let tgts_lift = single_gt(2., 2., 6., 6.);
+    let got_lift = check_assignment(dev, &bx3, &cx_neg, &anc3, &tgts_lift, &cfg10);
     assert!(got_lift.num_fg() >= 2 && got_lift.score.iter().all(|s| (0.1..=1.0).contains(s)));
     let l_gpu = detection_loss(&on_dev(&bx3, dev), &on_dev(&cx_neg, dev), &anc3, &tgts_lift, &cfg10).unwrap();
     let l_host = detection_loss_host(&bx3, &cx_neg, &anc3, &tgts_lift, &cfg10).unwrap();
@@ -338,21 +293,10 @@ fn gpu_stal_edge_cases_wide_fallback_stealing_zero_score_lift_and_degenerate_gts
     };
     let bx_thin = Tensor::zeros([1, 4 * r, 3]);
     let cx_thin = Tensor::zeros([1, 2, 3]);
-    let tgts_thin = vec![ImageTargets {
-        boxes: vec![Xyxy::new(7.5, 0.0, 8.5, 16.0)], // 1x16 (sqrt=4 < 16), center (8, 8); a=0 inside, a=1,2 nearest
-        labels: vec![0],
-        weights: None,
-    }];
-    let cfg_k2 = LossConfig {
-        reg_max: r,
-        tal: TalConfig { topk: 2, min_box_size: 0.0, stal_min_px: 16.0, ..TalConfig::default() },
-        ..LossConfig::default()
-    };
-    let got_thin =
-        assign_batch_device(&on_dev(&bx_thin, dev), &on_dev(&cx_thin, dev), &anc_thin, &tgts_thin, &cfg_k2)
-            .unwrap();
-    let want_thin = assign_batch(&bx_thin, &cx_thin, &anc_thin, &tgts_thin, &cfg_k2).unwrap();
-    assert_same_assignment(&got_thin, &want_thin);
+    // 1x16 at (8,8). Anchor 0 is inside, 1 and 2 are equally close.
+    let tgts_thin = single_gt(7.5, 0., 8.5, 16.);
+    let cfg_k2 = LossConfig { tal: TalConfig { topk: 2, ..cfg10.tal }, ..cfg10 };
+    let got_thin = check_assignment(dev, &bx_thin, &cx_thin, &anc_thin, &tgts_thin, &cfg_k2);
     assert_eq!(got_thin.num_fg(), 2);
 
     // 6. Direct folo_gpu::detect validation rejects negative / NaN / Inf stal_min_px.
@@ -377,125 +321,45 @@ fn gpu_stal_subnormal_rounding_subnormal_divisor_and_extreme_exponents_match_hos
     //    UP again to `m = 2^-149` (whereas unrounded `0.8 * 7.29e-46 ≈ 5.83e-46` rounds to `0` and
     //    would falsely trigger STAL lift to `0.1`). Then `mm = 2^-149` is a subnormal divisor, so
     //    `tal_targets` must use the exponent-split path to produce `t = (m / mm) * u ≈ 3.0e-8`.
-    let anc_sub = Anchors { points: vec![[224.0, 4.0]], strides: vec![1.0], ..Default::default() };
-    let bx_sub = Tensor::zeros([1, 4 * r, 1]);
-    // sigmoid(ln(16/9)) = 0.64 -> sqrt(0.64) = 0.8
-    let cls_sub = Tensor::full([1, 2, 1], (16.0f32 / 9.0).ln());
-    // dist = -ln(3e-8) * 12.8 = 221.72245 -> pd center (224, 4), gt center (2.27755, 4), 3x3 boxes.
-    let tgts_sub = vec![ImageTargets {
-        boxes: vec![Xyxy::new(0.77755, 2.5, 3.77755, 5.5)],
-        labels: vec![0],
-        weights: None,
-    }];
-    let cfg_sub = LossConfig {
-        reg_max: r,
-        tal: TalConfig {
-            topk: 1,
-            alpha: 0.5,
-            beta: 6.0,
-            eps: 0.0,
-            eps_free: true,
-            min_box_size: 0.0,
-            stal_min_px: 16.0,
-            ..TalConfig::default()
-        },
-        ..LossConfig::default()
+    let bx = Tensor::zeros([1, 4 * r, 1]);
+    let logit = (16.0f32 / 9.0).ln(); // sigmoid = 0.64, sqrt = 0.8
+    let base = TalConfig {
+        topk: 1,
+        alpha: 0.5,
+        beta: 6.0,
+        eps: 0.0,
+        eps_free: true,
+        min_box_size: 0.0,
+        stal_min_px: 16.0,
+        ..Default::default()
     };
-    let got_sub =
-        assign_batch_device(&on_dev(&bx_sub, dev), &on_dev(&cls_sub, dev), &anc_sub, &tgts_sub, &cfg_sub)
-            .unwrap();
-    let want_sub = assign_batch(&bx_sub, &cls_sub, &anc_sub, &tgts_sub, &cfg_sub).unwrap();
-    assert_same_assignment(&got_sub, &want_sub);
-    assert_eq!(got_sub.num_fg(), 1);
-    assert!(
-        got_sub.score[0] > 1e-8 && got_sub.score[0] < 1e-6,
-        "expected unlifted t ≈ 3e-8, got {}",
-        got_sub.score[0]
-    );
-    check_parity(
-        dev,
-        &anc_sub,
-        (&bx_sub, &cls_sub),
-        &tgts_sub,
-        &cfg_sub,
-        MATH_OPTS,
-        "stal_subnormal_epsfree",
-    );
+    let far = single_gt(0.77755, 2.5, 3.77755, 5.5);
+    let near = single_gt(1.6, 2.5, 4.6, 5.5);
 
-    // 2. Non-eps-free with `eps = 0.0` and subnormal `mm` (`m * um` also subnormal -> `t = um`):
-    //    `dist = 180.0` -> `u = exp(-180/12.8) ≈ 7.79e-7` -> `u^6 ≈ 2.23e-37` (normal), with
-    //    `score = sigmoid(-12) ≈ 6.14e-6` -> `sqrt(score) ≈ 2.48e-3` -> `m ≈ 5.5e-40` (subnormal),
-    //    and `m * u` underflows to 0 -> lifted to 0.1; plus a larger `u ≈ 3.5e-7` (`m` subnormal,
-    //    `um` normal) and a second case where `m = mm ≈ 1e-40` with `um ≈ 0.5` via `alpha = 6.0, beta = 1.0`.
-    let cfg_eps0_sub = LossConfig {
-        reg_max: r,
-        tal: TalConfig {
-            topk: 1,
-            alpha: 10.0,
-            beta: 1.0,
-            eps: 0.0,
-            eps_free: false,
-            min_box_size: 0.0,
-            stal_min_px: 16.0,
-            ..TalConfig::default()
-        },
-        ..LossConfig::default()
-    };
-    // Anchor close enough that u ≈ 0.5, while sigmoid(-9.2)^10 ≈ 1.0e-40 (subnormal mm with eps=0!).
-    let anc_eps0 = Anchors { points: vec![[12.0, 4.0]], strides: vec![1.0], ..Default::default() };
-    let cls_eps0 = Tensor::full([1, 2, 1], -9.2);
-    let tgts_eps0 =
-        vec![ImageTargets { boxes: vec![Xyxy::new(1.6, 2.5, 4.6, 5.5)], labels: vec![0], weights: None }];
-    let got_eps0 = assign_batch_device(
-        &on_dev(&bx_sub, dev),
-        &on_dev(&cls_eps0, dev),
-        &anc_eps0,
-        &tgts_eps0,
-        &cfg_eps0_sub,
-    )
-    .unwrap();
-    let want_eps0 = assign_batch(&bx_sub, &cls_eps0, &anc_eps0, &tgts_eps0, &cfg_eps0_sub).unwrap();
-    assert_same_assignment(&got_eps0, &want_eps0);
-    assert!(got_eps0.score[0].is_finite() && got_eps0.score[0] > 0.3 && got_eps0.score[0] < 0.7);
-
-    // 3. `alpha = 0.0` with `score = 0.0` (`cls = -100`) and tiny `u^beta` (subnormal `m = 2^-149`),
-    //    plus large non-integer `beta = 200.5` exercising `pow_gen_split` without `pow(m, y)` overflow.
-    let cls_zero = Tensor::full([1, 2, 1], -100.0);
-    let cfg_a0 =
-        LossConfig { reg_max: r, tal: TalConfig { alpha: 0.0, ..cfg_sub.tal }, ..LossConfig::default() };
-    let got_a0 =
-        assign_batch_device(&on_dev(&bx_sub, dev), &on_dev(&cls_zero, dev), &anc_sub, &tgts_sub, &cfg_a0)
-            .unwrap();
-    let want_a0 = assign_batch(&bx_sub, &cls_zero, &anc_sub, &tgts_sub, &cfg_a0).unwrap();
-    assert_same_assignment(&got_a0, &want_a0);
-    assert!(got_a0.score[0] > 1e-8 && got_a0.score[0] < 1e-6);
-
-    let cfg_big_beta = LossConfig {
-        reg_max: r,
-        tal: TalConfig {
-            topk: 1,
-            alpha: 0.5,
-            beta: 200.5,
-            eps: 1e-9,
-            eps_free: true,
-            min_box_size: 0.0,
-            stal_min_px: 16.0,
-            ..TalConfig::default()
-        },
-        ..LossConfig::default()
-    };
-    // u = exp(-5.7 / 12.8) ≈ 0.6406 -> 0.6406^200.5 ≈ 1.4e-39 (subnormal); mantissa 1.28^200.5 would
-    // overflow `pow(x.x, y)` in naive split pow, so `log_ge1`-based `pow_gen_split` is required.
-    let anc_bb = Anchors { points: vec![[8.8, 4.0]], strides: vec![1.0], ..Default::default() };
-    let got_bb = assign_batch_device(
-        &on_dev(&bx_sub, dev),
-        &on_dev(&cls_sub, dev),
-        &anc_bb,
-        &tgts_eps0,
-        &cfg_big_beta,
-    )
-    .unwrap();
-    let want_bb = assign_batch(&bx_sub, &cls_sub, &anc_bb, &tgts_eps0, &cfg_big_beta).unwrap();
-    assert_same_assignment(&got_bb, &want_bb);
-    assert!(got_bb.score[0].is_finite() && got_bb.score[0] > 0.5);
+    // Without eps-free normalization, sigmoid(-9.2)^10 gives a subnormal divisor.
+    let eps0 = TalConfig { alpha: 10.0, beta: 1.0, eps_free: false, ..base };
+    // A zero class score with alpha=0 still exercises m=2^-149.
+    let zero = TalConfig { alpha: 0.0, ..base };
+    // u=exp(-5.7/12.8). Its 200.5th power is subnormal but the naive mantissa power overflows.
+    let large = TalConfig { beta: 200.5, eps: 1e-9, ..base };
+    for (tag, x, cls, targets, tal, lo, hi) in [
+        ("rounding", 224.0, logit, &far, base, 1e-8, 1e-6),
+        ("subnormal divisor", 12.0, -9.2, &near, eps0, 0.3, 0.7),
+        ("zero alpha", 224.0, -100.0, &far, zero, 1e-8, 1e-6),
+        ("large beta", 8.8, logit, &near, large, 0.5, f32::INFINITY),
+    ] {
+        let anchors = single_anchor([x, 4.0], 1.0);
+        let cx = Tensor::full([1, 2, 1], cls);
+        let cfg = LossConfig { reg_max: r, tal, ..Default::default() };
+        let got = check_assignment(dev, &bx, &cx, &anchors, targets, &cfg);
+        let score = got.score[0];
+        assert!(
+            score.is_finite() && score > lo && score < hi,
+            "{tag}: expected score in ({lo},{hi}), got {score}"
+        );
+        if tag == "rounding" {
+            assert_eq!(got.num_fg(), 1);
+            check_parity(dev, &anchors, (&bx, &cx), targets, &cfg, MATH_OPTS, "stal_subnormal_epsfree");
+        }
+    }
 }

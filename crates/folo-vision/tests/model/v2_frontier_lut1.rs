@@ -3,7 +3,6 @@
 //! `mhc_neck`, `iou_head`).
 
 use folo_core::{DType, Device};
-use folo_nn::init;
 use folo_nn::io::{
     FloatDType, ModelFile, pack_lut1_file,
     safetensors::{Container, FileDType},
@@ -12,70 +11,6 @@ use folo_test_support::TestDir;
 use folo_vision::Detector;
 
 use crate::*;
-
-fn frontier_cfg(scale: &str, nc: usize) -> FoloV2Config {
-    v2_cfg(scale, nc)
-        .with_wide_p5(true)
-        .with_spatial_pe(true)
-        .with_area_attn(true)
-        .with_aifi_layers(1)
-        .with_fdr_loops(1)
-        .with_fdr_cls_ctx(true)
-        .with_mhc_neck(true)
-        .with_iou_head(true)
-}
-
-fn activate_frontier_zero_inits(m: &FoloV2Model, seed: u64) {
-    let mut rng = CoreRng::seed(seed);
-    if let Some(aa) = &m.backbone.area_attn {
-        init::copy_(&aa.gamma1, &unif(&mut rng, [aa.channels], 0.25)).unwrap();
-        init::copy_(&aa.gamma2, &unif(&mut rng, [aa.channels], 0.25)).unwrap();
-    }
-    for blk in m.backbone.aifi.items() {
-        init::copy_(&blk.gamma1, &unif(&mut rng, [blk.channels], 0.25)).unwrap();
-        init::copy_(&blk.gamma2, &unif(&mut rng, [blk.channels], 0.25)).unwrap();
-    }
-    if let Some(pad) = &m.neck.pad_p3 {
-        init::copy_(&pad.proj.weight, &unif(&mut rng, pad.proj.weight.shape().clone(), 0.1)).unwrap();
-    }
-    if let Some(pad) = &m.neck.pad_p4 {
-        init::copy_(&pad.proj.weight, &unif(&mut rng, pad.proj.weight.shape().clone(), 0.1)).unwrap();
-    }
-    if let Some(mhc) = &m.neck.mhc_mix {
-        init::copy_(&mhc.mix_logits, &unif(&mut rng, [9], 1.2)).unwrap();
-        for lin in &mhc.proj_out {
-            init::copy_(&lin.weight, &unif(&mut rng, lin.weight.shape().clone(), 0.12)).unwrap();
-            if let Some(b) = &lin.bias {
-                init::copy_(b, &unif(&mut rng, b.shape().clone(), 0.1)).unwrap();
-            }
-        }
-    }
-    if let Some(fdr) = &m.head.fdr {
-        if let Some(cp) = &fdr.cls_proj {
-            init::copy_(&cp.weight, &unif(&mut rng, cp.weight.shape().clone(), 0.18)).unwrap();
-        }
-        for t in [
-            &fdr.box_delta.weight,
-            fdr.box_delta.bias.as_ref().unwrap(),
-            &fdr.cls_delta.weight,
-            fdr.cls_delta.bias.as_ref().unwrap(),
-        ] {
-            init::copy_(t, &unif(&mut rng, t.shape().clone(), 0.12)).unwrap();
-        }
-        if let Some(iou_d) = &fdr.iou_delta {
-            init::copy_(&iou_d.weight, &unif(&mut rng, iou_d.weight.shape().clone(), 0.12)).unwrap();
-            init::copy_(
-                iou_d.bias.as_ref().unwrap(),
-                &unif(&mut rng, iou_d.bias.as_ref().unwrap().shape().clone(), 0.1),
-            )
-            .unwrap();
-        }
-        for s in fdr.steps.items() {
-            init::copy_(&s.step_gamma, &unif(&mut rng, s.step_gamma.shape().clone(), 0.25)).unwrap();
-            init::copy_(&s.bias, &unif(&mut rng, s.bias.shape().clone(), 0.1)).unwrap();
-        }
-    }
-}
 
 fn cosine_sim(a: &[f32], b: &[f32]) -> f64 {
     assert_eq!(a.len(), b.len());
@@ -95,9 +30,9 @@ fn folo2_frontier_lut1_pack_reload_metadata_and_parity() {
     let f16_path = dir.join("frontier-n-f16.folo");
     let lut1_path = dir.join("frontier-n-lut1.folo");
 
-    let cfg = frontier_cfg("n", 80);
+    let cfg = frontier_cfg("n", 80, 1).with_iou_head(true);
     let model = v2_model(cfg, Some(19));
-    activate_frontier_zero_inits(&model, 37);
+    activate_frontier(&model, 37, true);
     model.eval();
     model.export(&f16_path, FloatDType::F16).unwrap();
 
@@ -239,32 +174,10 @@ fn folo2_frontier_lut1_pack_reload_metadata_and_parity() {
 #[test]
 fn folo2_frontier_lut1_eligibility_and_size_budgets_n_s_l() {
     let dir = TestDir::new("folo2-frontier-lut1-nsl");
-    let configs: [(&str, FoloV2Config, usize); 3] = [
-        (
-            "folo2-n-flagship",
-            v2_cfg("n", 80)
-                .with_wide_p5(true)
-                .with_spatial_pe(true)
-                .with_area_attn(true)
-                .with_fdr_loops(1)
-                .with_fdr_cls_ctx(true)
-                .with_mhc_neck(true)
-                .with_iou_head(true),
-            1_900_000,
-        ),
-        (
-            "folo2-s-flagship",
-            v2_cfg("s", 80)
-                .with_wide_p5(true)
-                .with_spatial_pe(true)
-                .with_area_attn(true)
-                .with_fdr_loops(1)
-                .with_fdr_cls_ctx(true)
-                .with_mhc_neck(true)
-                .with_iou_head(true),
-            5_500_000,
-        ),
-        ("folo2-l-flagship", frontier_cfg("l", 80), 17_000_000),
+    let configs = [
+        ("folo2-n-flagship", frontier_cfg("n", 80, 0).with_iou_head(true), 1_900_000),
+        ("folo2-s-flagship", frontier_cfg("s", 80, 0).with_iou_head(true), 5_500_000),
+        ("folo2-l-flagship", frontier_cfg("l", 80, 1).with_iou_head(true), 17_000_000),
     ];
 
     for (label, cfg, max_bytes) in configs {

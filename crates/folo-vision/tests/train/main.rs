@@ -20,8 +20,8 @@ use std::sync::{Arc, Mutex};
 
 use common::{
     EventLog, StopAfter, assert_ckpts_eq, assert_in_bounds, assert_sorted_scores, ckpt_tensors, epochs_of,
-    f32s, log_messages, micro_train_cfg, patch_safetensors_meta, pcfg, run_and_assert_resume_bit_exact,
-    shapes_cfg, synth_train_data, train_opts,
+    f32s, log_messages, micro_train_cfg, module_bits, patch_safetensors_meta, pcfg,
+    run_and_assert_resume_bit_exact, shapes_cfg, synth_train_data, train_opts,
 };
 use folo_api::{LogLevel, RunEvent, RunStatus};
 use folo_core::no_grad;
@@ -50,6 +50,94 @@ pub(crate) fn run_dir(name: &str) -> TestDir {
 }
 pub(crate) fn resume(p: impl AsRef<Path>, td: TrainData, opts: TrainOptions) -> Trainer {
     Trainer::resume(p, td, opts, ResumeOverrides::default()).unwrap()
+}
+
+// Compare the initial parameters with the state restored after the first epoch.
+fn check_training_module(
+    cfg: TrainConfig,
+    data: &TrainData,
+    dir_a: &Path,
+    dir_b: &Path,
+    tag: &str,
+    prefix: &str,
+    module: impl Fn(&Trainer) -> &dyn Module,
+) -> (Vec<String>, Vec<String>) {
+    let initial = std::cell::OnceCell::new();
+    let (full, resumed) = common::run_and_assert_resume_bit_exact_with(
+        cfg,
+        data,
+        dir_a,
+        dir_b,
+        tag,
+        |t| {
+            let branch = module(t);
+            let names: Vec<_> =
+                t.param_groups().iter().flat_map(|g| g.params.iter().map(|(n, _)| n.as_str())).collect();
+            for (name, _) in branch.named_parameters() {
+                assert!(names.contains(&name.as_str()), "{tag}: missing {prefix} param {name} in optimizer");
+            }
+            if let Some(ema) = t.ema_detector() {
+                assert!(
+                    !ema.named_tensors().iter().any(|nt| nt.name.starts_with(prefix)),
+                    "{tag}: {prefix} in EMA"
+                );
+            }
+            initial.set((module_bits(branch), module_bits(t.detector()))).unwrap();
+        },
+        |t| {
+            let branch = module(t);
+            let (before, student) = initial.get().unwrap();
+            assert_ne!(&module_bits(branch), before, "{tag}: {prefix} weights must update");
+            assert_ne!(&module_bits(t.detector()), student, "{tag}: student weights must update");
+        },
+    );
+    (log_messages(&full), log_messages(&resumed))
+}
+
+// Check the unfused checkpoint against a fresh detector, and both export paths against its logits.
+fn check_exports(ckpt: &Path, v2: bool, seed: u64) -> (std::path::PathBuf, usize) {
+    use folo_nn::io::{FileKind, FloatDType, FoloFile};
+    use folo_vision::model::{
+        Detector,
+        v2::{FoloV2Config, FoloV2Model},
+    };
+    let mut baseline = if v2 {
+        Detector::from(FoloV2Model::new(FoloV2Config::new("n", 2).unwrap()).unwrap())
+    } else {
+        Detector::from(folo_vision::FoloModel::new(folo_nn::io::ModelConfig::new("n", 2).unwrap()).unwrap())
+    };
+    let params = baseline.num_parameters();
+    baseline.fuse().unwrap();
+    let det = Detector::open(ckpt).unwrap();
+    assert_eq!(det.num_parameters(), params, "{ckpt:?}");
+    assert_eq!(det.is_v2(), v2, "{ckpt:?}");
+    assert!(!det.named_tensors().iter().any(|nt| nt.name.contains("aux_head")));
+    let probe = folo_core::Tensor::randn([1, 3, 64, 64], 0.0, 1.0, &mut folo_core::rng::Rng::seed(seed));
+    let logits = |m: &Detector| {
+        m.set_training(false);
+        m.forward(&probe).unwrap().head.cls_raw
+    };
+    let want = logits(&Detector::open(ckpt).unwrap());
+    let fused = ckpt.with_extension("fused.folo");
+    let unfused = ckpt.with_extension("unfused.folo");
+    FoloFile::open(ckpt).unwrap().export(&unfused, FloatDType::F32, false).unwrap();
+    match &det {
+        Detector::V1(m) => m.export(&fused, FloatDType::F32).unwrap(),
+        Detector::V2(m) => m.export(&fused, FloatDType::F32).unwrap(),
+    }
+    for (path, count) in [(&fused, baseline.num_parameters()), (&unfused, params)] {
+        let wf = ModelFile::open(path).unwrap();
+        assert_eq!(wf.metadata().kind, FileKind::Weights, "{path:?}");
+        assert!(wf.names(Namespace::AuxHead).is_empty(), "{path:?}");
+        for name in ["aux_head", "distill_adapter"] {
+            assert!(!wf.tensor_infos().iter().any(|i| i.name.contains(name)), "{path:?}: unexpected {name}");
+        }
+        let model = Detector::open(path).unwrap();
+        assert_eq!(model.num_parameters(), count, "{path:?}");
+        let diff = common::max_abs_diff(&want, &logits(&model));
+        assert!(diff < 1e-4, "{path:?}: inference output diverged ({diff})");
+    }
+    (unfused, baseline.num_parameters())
 }
 
 fn resume_config() -> TrainConfig {
@@ -264,40 +352,23 @@ fn schedule_config_validation_stop_early_stop_and_metadata_preservation() {
     );
 
     let dss = shapes(4, 1, 64);
+    let reject = |cfg, data, code, case: &str| {
+        let err = Trainer::new(cfg, data, TrainOptions::default()).err().expect(case);
+        assert_eq!(err.code(), code, "{case}: {err}");
+    };
     for (bad, what) in [
         (TrainConfig { imgsz: 48, ..micro_config(1) }, "imgsz"),
         (TrainConfig { epochs: 0, ..micro_config(1) }, "epochs"),
         (TrainConfig { arch: "folo-q".into(), ..micro_config(1) }, "arch"),
         (TrainConfig { device: "tpu".into(), ..micro_config(1) }, "device"),
     ] {
-        assert_eq!(
-            Trainer::new(bad, data(&dss), TrainOptions::default()).err().expect(what).code(),
-            "invalid_config"
-        );
+        reject(bad, data(&dss), "invalid_config", what);
     }
-    assert_eq!(
-        Trainer::new(
-            TrainConfig { device: "gpu:3".into(), ..micro_config(1) },
-            data(&dss),
-            TrainOptions::default()
-        )
-        .err()
-        .unwrap()
-        .code(),
-        "device_not_found"
-    );
+    let gpu = TrainConfig { device: "gpu:3".into(), ..micro_config(1) };
+    reject(gpu, data(&dss), "device_not_found", "missing GPU");
     let empty = Arc::new(InMemoryDataset { samples: vec![], classes: vec!["a".into()], split: Split::Train });
-    assert_eq!(
-        Trainer::new(
-            micro_config(1),
-            TrainData { train: empty.clone(), val: empty, classes: vec!["a".into()] },
-            TrainOptions::default()
-        )
-        .err()
-        .unwrap()
-        .code(),
-        "invalid_dataset"
-    );
+    let empty_data = TrainData { train: empty.clone(), val: empty, classes: vec!["a".into()] };
+    reject(micro_config(1), empty_data, "invalid_dataset", "empty training split");
 
     // Stop inside an epoch
     let dir = run_dir("stop");
@@ -654,59 +725,46 @@ fn mid_epoch_step_checkpointing_and_determinism() {
     // 12 train images, batch 2, nbs 4 -> nb = 6 batches/epoch, accumulate = 2 -> 3 optimizer steps/epoch
     // (at batches 2, 4, 6). With save_every_steps = 2, only optimizer step 2 (batch 4/6) triggers.
     let ds = shapes(12, 2, 64);
-    let base_cfg = TrainConfig {
-        batch: 2,
-        nbs: 4,
-        warmup_epochs: 0.0,
-        augment: AugmentConfig::none(),
-        ..micro_config(1)
+    let base_cfg = TrainConfig { batch: 2, nbs: 4, ..micro_config(1) };
+    let run = |dir: Option<&Path>, interval, ema| {
+        let (opts, log) = train_opts(dir);
+        let cfg = TrainConfig { save_every_steps: interval, ema, ..base_cfg.clone() };
+        let mut t = Trainer::new(cfg, data(&ds), opts).unwrap();
+        assert_eq!((t.batches_per_epoch(), t.accumulate()), (6, 2));
+        let sum = t.run().unwrap();
+        assert_eq!((sum.status, sum.epochs_completed, t.schedule().step()), (RunStatus::Completed, 1, 3));
+        log
     };
     let dir_on = run_dir("step-ckpt-on");
     let dir_off = run_dir("step-ckpt-off");
-
-    let (opts_on, log_on) = train_opts(Some(&dir_on));
-    let mut tr_on =
-        Trainer::new(TrainConfig { save_every_steps: 2, ..base_cfg.clone() }, data(&ds), opts_on).unwrap();
-    assert_eq!((tr_on.batches_per_epoch(), tr_on.accumulate()), (6, 2));
-    let sum_on = tr_on.run().unwrap();
-    assert_eq!(
-        (sum_on.status, sum_on.epochs_completed, tr_on.schedule().step()),
-        (RunStatus::Completed, 1, 3)
-    );
-
-    let (opts_off, log_off) = train_opts(Some(&dir_off));
-    let mut tr_off = Trainer::new(base_cfg.clone(), data(&ds), opts_off).unwrap();
-    let sum_off = tr_off.run().unwrap();
-    assert_eq!(sum_off.status, RunStatus::Completed);
+    let log_on = run(Some(&dir_on), 2, base_cfg.ema);
+    let log_off = run(Some(&dir_off), base_cfg.save_every_steps, base_cfg.ema);
 
     // save_every_steps = 0 writes no step.folo and emits no mid-epoch progress log.
     assert!(!dir_off.join("weights/step.folo").exists());
     assert!(!log_messages(&log_off).iter().any(|m| m.contains("saved weights/step.folo")));
 
     // Exactly one mid-epoch progress log at optimizer step 2 (batch 4/6), not raw micro-batch 2/6 or last batch 6/6.
-    let step_logs: Vec<String> = log_on
-        .lock()
-        .unwrap()
-        .iter()
-        .filter_map(|e| match e {
-            RunEvent::Log(l) if l.level == LogLevel::Info && l.message.contains("step 2:") => {
-                Some(l.message.clone())
-            }
-            _ => None,
-        })
-        .collect();
-    assert_eq!(step_logs.len(), 1, "logs: {:?}", log_messages(&log_on));
-    for needle in [
-        "epoch 1 batch 4/6 step 2:",
-        "loss box ",
-        " cls ",
-        " dfl ",
-        "lr ",
-        "img/s",
-        "saved weights/step.folo",
-    ] {
-        assert!(step_logs[0].contains(needle), "missing `{needle}` in `{}`", step_logs[0]);
-    }
+    let progress = |log: &EventLog| {
+        let messages: Vec<_> = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                RunEvent::Log(l) if l.level == LogLevel::Info && l.message.contains("step 2:") => {
+                    Some(l.message.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(messages.len(), 1, "logs: {:?}", log_messages(log));
+        let msg = &messages[0];
+        for needle in ["epoch 1 batch 4/6 step 2:", "loss box ", " cls ", " dfl ", "lr ", "img/s"] {
+            assert!(msg.contains(needle), "missing {needle:?} in {msg:?}");
+        }
+        msg.contains("saved weights/step.folo")
+    };
+    assert!(progress(&log_on), "step 2 did not report saving weights");
 
     // weights/step.folo is a valid weights file with both live and ema.* tensors + metadata.
     let step_path = dir_on.join("weights/step.folo");
@@ -715,14 +773,11 @@ fn mid_epoch_step_checkpointing_and_determinism() {
     assert_eq!(sf.metadata().kind, FileKind::Weights);
     assert!(sf.checkpoint().is_none() && sf.has_ema());
     assert!(sf.names(Namespace::Optim).is_empty() && sf.names(Namespace::Sched).is_empty());
-    assert_eq!(
-        (
-            sf.metadata().extra.get("folo.epoch").map(String::as_str),
-            sf.metadata().extra.get(folo_vision::train::STEP_KEY).map(String::as_str),
-            sf.metadata().classes.as_slice(),
-        ),
-        (Some("1"), Some("2"), ["circle".to_string(), "square".to_string()].as_slice())
-    );
+    let meta = sf.metadata();
+    for (key, value) in [("folo.epoch", "1"), (folo_vision::train::STEP_KEY, "2")] {
+        assert_eq!(meta.extra.get(key).map(String::as_str), Some(value), "{key}");
+    }
+    assert_eq!(meta.classes, ["circle", "square"]);
     let det_open = Detector::open(&step_path).unwrap();
     assert_eq!(det_open.classes(), &["circle", "square"]);
     let (_, rep_inf) = Detector::from_file(&sf, Purpose::Inference).unwrap();
@@ -763,48 +818,17 @@ fn mid_epoch_step_checkpointing_and_determinism() {
 
     // When save_every_steps lands only on the last batch of an epoch (step 3 == spe), step.folo is skipped.
     let dir_last = run_dir("step-ckpt-last-batch");
-    let mut tr_last = Trainer::new(
-        TrainConfig { save_every_steps: 3, ..base_cfg.clone() },
-        data(&ds),
-        train_opts(Some(&dir_last)).0,
-    )
-    .unwrap();
-    tr_last.run().unwrap();
+    run(Some(&dir_last), 3, base_cfg.ema);
     assert!(!dir_last.join("weights/step.folo").exists());
 
     // With EMA disabled, step.folo holds only model weights and still loads cleanly.
     let dir_no_ema = run_dir("step-ckpt-no-ema");
-    let mut tr_no_ema = Trainer::new(
-        TrainConfig { ema: false, save_every_steps: 2, ..base_cfg.clone() },
-        data(&ds),
-        train_opts(Some(&dir_no_ema)).0,
-    )
-    .unwrap();
-    tr_no_ema.run().unwrap();
+    run(Some(&dir_no_ema), 2, false);
     let nf = ModelFile::open(dir_no_ema.join("weights/step.folo")).unwrap();
     assert_eq!(nf.metadata().kind, FileKind::Weights);
     assert!(!nf.has_ema());
     Detector::open(dir_no_ema.join("weights/step.folo")).unwrap();
 
     // Without run_dir (opts_dir: None), progress log still fires without a `; saved weights/step.folo` suffix.
-    let (opts_nodir, log_nodir) = train_opts(None);
-    let mut tr_nodir =
-        Trainer::new(TrainConfig { save_every_steps: 2, ..base_cfg }, data(&ds), opts_nodir).unwrap();
-    tr_nodir.run().unwrap();
-    let nodir_logs: Vec<String> = log_nodir
-        .lock()
-        .unwrap()
-        .iter()
-        .filter_map(|e| match e {
-            RunEvent::Log(l) if l.level == LogLevel::Info && l.message.contains("step 2:") => {
-                Some(l.message.clone())
-            }
-            _ => None,
-        })
-        .collect();
-    assert_eq!(nodir_logs.len(), 1, "logs: {:?}", log_messages(&log_nodir));
-    assert!(
-        nodir_logs[0].contains("epoch 1 batch 4/6 step 2:")
-            && !nodir_logs[0].contains("saved weights/step.folo")
-    );
+    assert!(!progress(&run(None, 2, base_cfg.ema)), "unexpected save without a run directory");
 }

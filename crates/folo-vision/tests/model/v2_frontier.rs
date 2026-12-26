@@ -15,7 +15,6 @@ use std::process::Command;
 use folo_api::RunStatus;
 use folo_core::Device;
 use folo_core::testing::{GradCheck, grad_check_with};
-use folo_data::AugmentConfig;
 use folo_nn::io::{FloatDType, ModelFile, Purpose};
 use folo_nn::{Forward, init};
 use folo_test_support::TestDir;
@@ -159,51 +158,7 @@ fn v2_fused_gflops(m: &FoloV2Model, imgsz: usize) -> f64 {
 }
 
 fn activate_all_zero_inits(m: &FoloV2Model, seed: u64) {
-    let mut rng = CoreRng::seed(seed);
-    if let Some(aa) = &m.backbone.area_attn {
-        init::copy_(&aa.gamma1, &unif(&mut rng, [aa.channels], 0.25)).unwrap();
-        init::copy_(&aa.gamma2, &unif(&mut rng, [aa.channels], 0.25)).unwrap();
-    }
-    for blk in m.backbone.aifi.items() {
-        init::copy_(&blk.gamma1, &unif(&mut rng, [blk.channels], 0.25)).unwrap();
-        init::copy_(&blk.gamma2, &unif(&mut rng, [blk.channels], 0.25)).unwrap();
-    }
-    if let Some(mhc) = &m.neck.mhc_mix {
-        init::copy_(&mhc.mix_logits, &unif(&mut rng, [9], 1.2)).unwrap();
-        for lin in &mhc.proj_out {
-            init::copy_(&lin.weight, &unif(&mut rng, lin.weight.shape().clone(), 0.12)).unwrap();
-            init::copy_(
-                lin.bias.as_ref().unwrap(),
-                &unif(&mut rng, lin.bias.as_ref().unwrap().shape().clone(), 0.1),
-            )
-            .unwrap();
-        }
-    }
-    if let Some(fdr) = &m.head.fdr {
-        if let Some(cp) = &fdr.cls_proj {
-            init::copy_(&cp.weight, &unif(&mut rng, cp.weight.shape().clone(), 0.18)).unwrap();
-        }
-        for t in [
-            &fdr.box_delta.weight,
-            fdr.box_delta.bias.as_ref().unwrap(),
-            &fdr.cls_delta.weight,
-            fdr.cls_delta.bias.as_ref().unwrap(),
-        ] {
-            init::copy_(t, &unif(&mut rng, t.shape().clone(), 0.12)).unwrap();
-        }
-        if let Some(iou_d) = &fdr.iou_delta {
-            init::copy_(&iou_d.weight, &unif(&mut rng, iou_d.weight.shape().clone(), 0.12)).unwrap();
-            init::copy_(
-                iou_d.bias.as_ref().unwrap(),
-                &unif(&mut rng, iou_d.bias.as_ref().unwrap().shape().clone(), 0.1),
-            )
-            .unwrap();
-        }
-        for s in fdr.steps.items() {
-            init::copy_(&s.step_gamma, &unif(&mut rng, s.step_gamma.shape().clone(), 0.25)).unwrap();
-            init::copy_(&s.bias, &unif(&mut rng, s.bias.shape().clone(), 0.1)).unwrap();
-        }
-    }
+    activate_frontier(m, seed, false);
 }
 
 #[test]
@@ -229,25 +184,9 @@ fn folo2_frontier_params_gflops_serde_groups_and_footprint() {
 
     let (n_base_p, _) = measure("folo2-n base", v2_cfg("n", 80));
     let (n_wide_p, n_wide_g) = measure("folo2-n wide_p5 (P5=256)", v2_cfg("n", 80).with_wide_p5(true));
-    let (n_front_p, n_front_g) = measure(
-        "folo2-n wide_p5+spe+fdr1+cls_ctx+mhc",
-        v2_cfg("n", 80)
-            .with_wide_p5(true)
-            .with_spatial_pe(true)
-            .with_fdr_loops(1)
-            .with_fdr_cls_ctx(true)
-            .with_mhc_neck(true),
-    );
-    let _ = measure(
-        "folo2-n wide_p5+spe+area_attn+fdr1+cls_ctx+mhc",
-        v2_cfg("n", 80)
-            .with_wide_p5(true)
-            .with_spatial_pe(true)
-            .with_area_attn(true)
-            .with_fdr_loops(1)
-            .with_fdr_cls_ctx(true)
-            .with_mhc_neck(true),
-    );
+    let (n_front_p, n_front_g) =
+        measure("folo2-n wide_p5+spe+fdr1+cls_ctx+mhc", frontier_cfg("n", 80, 0).with_area_attn(false));
+    let _ = measure("folo2-n wide_p5+spe+area_attn+fdr1+cls_ctx+mhc", frontier_cfg("n", 80, 0));
 
     assert_eq!(ScalingV2::of(&v2_cfg("n", 80).with_wide_p5(true)).ch(1024), 256);
     assert!(n_wide_p > n_base_p && n_wide_p < YOLO26N_FUSED_PARAMS, "n_wide_p={n_wide_p}");
@@ -256,44 +195,17 @@ fn folo2_frontier_params_gflops_serde_groups_and_footprint() {
 
     let _ = measure("folo2-s base", v2_cfg("s", 80));
     let (s_wide_p, _) = measure("folo2-s wide_p5 (P5=512)", v2_cfg("s", 80).with_wide_p5(true));
-    let (s_front_p, s_front_g) = measure(
-        "folo2-s wide_p5+spe+area_attn+fdr1+cls_ctx+mhc",
-        v2_cfg("s", 80)
-            .with_wide_p5(true)
-            .with_spatial_pe(true)
-            .with_area_attn(true)
-            .with_fdr_loops(1)
-            .with_fdr_cls_ctx(true)
-            .with_mhc_neck(true),
-    );
+    let (s_front_p, s_front_g) =
+        measure("folo2-s wide_p5+spe+area_attn+fdr1+cls_ctx+mhc", frontier_cfg("s", 80, 0));
     assert_eq!(ScalingV2::of(&v2_cfg("s", 80).with_wide_p5(true)).ch(1024), 512);
     assert!(s_wide_p < YOLO26S_FUSED_PARAMS, "s_wide_p={s_wide_p}");
     assert!(s_front_p < YOLO26S_FUSED_PARAMS, "s_front_p={s_front_p} must be < {YOLO26S_FUSED_PARAMS}");
     assert!(s_front_g < 24.0, "s_front GFLOPs too high: {s_front_g:.2}");
 
     let _ = measure("folo2-l base", v2_cfg("l", 80));
-    let (l_front1_p, _) = measure(
-        "folo2-l wide_p5+spe+area_attn+aifi1+fdr1+cls_ctx+mhc",
-        v2_cfg("l", 80)
-            .with_wide_p5(true)
-            .with_spatial_pe(true)
-            .with_area_attn(true)
-            .with_aifi_layers(1)
-            .with_fdr_loops(1)
-            .with_fdr_cls_ctx(true)
-            .with_mhc_neck(true),
-    );
-    let _ = measure(
-        "folo2-l wide_p5+spe+area_attn+aifi2+fdr1+cls_ctx+mhc",
-        v2_cfg("l", 80)
-            .with_wide_p5(true)
-            .with_spatial_pe(true)
-            .with_area_attn(true)
-            .with_aifi_layers(2)
-            .with_fdr_loops(1)
-            .with_fdr_cls_ctx(true)
-            .with_mhc_neck(true),
-    );
+    let (l_front1_p, _) =
+        measure("folo2-l wide_p5+spe+area_attn+aifi1+fdr1+cls_ctx+mhc", frontier_cfg("l", 80, 1));
+    let _ = measure("folo2-l wide_p5+spe+area_attn+aifi2+fdr1+cls_ctx+mhc", frontier_cfg("l", 80, 2));
     assert!(
         l_front1_p <= FOLO2L_FRONTIER_MAX_PARAMS,
         "l_front1_p={l_front1_p} must be <= {FOLO2L_FRONTIER_MAX_PARAMS}"
@@ -309,15 +221,7 @@ fn folo2_frontier_params_gflops_serde_groups_and_footprint() {
     }
 
     // 4. `StandardGroups` (gamma1/gamma2 & LayerNorm in bn, depthwise PE tracked) + `auto_batch` exact param count.
-    let full_cfg = v2_cfg("n", 80)
-        .with_wide_p5(true)
-        .with_spatial_pe(true)
-        .with_area_attn(true)
-        .with_aifi_layers(2)
-        .with_fdr_loops(1)
-        .with_fdr_cls_ctx(true)
-        .with_mhc_neck(true)
-        .with_iou_head(true);
+    let full_cfg = frontier_cfg("n", 80, 2).with_iou_head(true);
     let m_full = v2_model(full_cfg.clone(), Some(9));
     let sg = folo_nn::optim::StandardGroups::from_module(&m_full);
     for want in [
@@ -451,16 +355,7 @@ fn frontier_fuse_parity_io_roundtrip_legacy_transfer_and_trainer_wiring() {
     assert_rel_close(&f32s(&o_leg.cls_raw), &f32s(&o_tr.cls_raw), 1e-5, "legacy transfer step-0 cls");
 
     // 2. Full frontier model: fuse() parity < 1e-4 and save/load round-trip.
-    let cfg = v2_cfg("n", 2)
-        .with_head(HeadMode::O2o)
-        .with_iou_head(true)
-        .with_wide_p5(true)
-        .with_spatial_pe(true)
-        .with_area_attn(true)
-        .with_aifi_layers(2)
-        .with_fdr_loops(2)
-        .with_fdr_cls_ctx(true)
-        .with_mhc_neck(true);
+    let cfg = frontier_cfg("n", 2, 2).with_fdr_loops(2).with_head(HeadMode::O2o).with_iou_head(true);
     let mut m = v2_model(cfg.clone(), Some(303));
     randomize_bn_params(&m, 304, (0.75, 1.35), (-0.15, 0.15));
     activate_all_zero_inits(&m, 305);
@@ -514,15 +409,7 @@ fn frontier_fuse_parity_io_roundtrip_legacy_transfer_and_trainer_wiring() {
 
     // 3. Trainer::new wiring: fresh frontier TrainConfig (1 epoch run) + transfer inheritance.
     let ds_cfg = shapes_cfg(4, 2, 64, 12, &["circle", "square"]);
-    let mut tcfg = TrainConfig::for_arch("folo2-n");
-    tcfg.device = "cpu".into();
-    tcfg.epochs = 1;
-    tcfg.batch = 2;
-    tcfg.nbs = 2;
-    tcfg.imgsz = 64;
-    tcfg.workers = 0;
-    tcfg.warmup_epochs = 0.0;
-    tcfg.augment = AugmentConfig::none();
+    let mut tcfg = tiny_v2(1, 2);
     tcfg.v2_wide_p5 = Some(true);
     tcfg.v2_spatial_pe = Some(true);
     tcfg.v2_area_attn = Some(true);
@@ -568,14 +455,7 @@ fn frontier_fuse_parity_io_roundtrip_legacy_transfer_and_trainer_wiring() {
 
 #[test]
 fn frontier_int8_walk_calibration_and_fake_quant_parity() {
-    let cfg = v2_cfg("n", 4)
-        .with_wide_p5(true)
-        .with_spatial_pe(true)
-        .with_area_attn(true)
-        .with_aifi_layers(1)
-        .with_fdr_loops(1)
-        .with_fdr_cls_ctx(true)
-        .with_mhc_neck(true);
+    let cfg = frontier_cfg("n", 4, 1);
     let mut m = v2_model(cfg, Some(404));
     randomize_bn_params(&m, 405, (0.8, 1.2), (-0.1, 0.1));
     activate_all_zero_inits(&m, 406);
@@ -623,16 +503,7 @@ fn onnx_python() -> Option<PathBuf> {
 #[test]
 fn frontier_onnx_export_static_dynamic_o2o_half_and_ort_parity() {
     let dir = TestDir::new("v2-frontier-onnx");
-    let cfg = v2_cfg("n", 4)
-        .with_head(HeadMode::O2o)
-        .with_iou_head(true)
-        .with_wide_p5(true)
-        .with_spatial_pe(true)
-        .with_area_attn(true)
-        .with_aifi_layers(2)
-        .with_fdr_loops(1)
-        .with_fdr_cls_ctx(true)
-        .with_mhc_neck(true);
+    let cfg = frontier_cfg("n", 4, 2).with_head(HeadMode::O2o).with_iou_head(true);
     let mut m = v2_model(cfg, Some(501));
     randomize_bn_params(&m, 502, (0.8, 1.25), (-0.1, 0.1));
     activate_all_zero_inits(&m, 503);
@@ -756,16 +627,7 @@ fn frontier_cpu_vs_gpu_forward_backward_plans_and_lazy_parity() {
     }
     let Ok(dev) = folo_gpu::init() else { return };
 
-    let cfg = v2_cfg("n", 4)
-        .with_head(HeadMode::O2o)
-        .with_iou_head(true)
-        .with_wide_p5(true)
-        .with_spatial_pe(true)
-        .with_area_attn(true)
-        .with_aifi_layers(1)
-        .with_fdr_loops(1)
-        .with_fdr_cls_ctx(true)
-        .with_mhc_neck(true);
+    let cfg = frontier_cfg("n", 4, 1).with_head(HeadMode::O2o).with_iou_head(true);
 
     // 1. CPU vs GPU forward + backward parity (training mode, F32).
     let m_cpu = v2_model(cfg.clone(), Some(601));
@@ -865,14 +727,7 @@ fn frontier_cpu_vs_gpu_forward_backward_plans_and_lazy_parity() {
         let det_lazy_gpu = lazy_dets_v2(&mf_gpu, &x_gpu, &nms);
         assert!(!det_dense_cpu[0].is_empty(), "expected non-empty detections for {mode:?}");
         for (label, got) in [("CPU lazy", &det_lazy_cpu[0]), ("GPU lazy", &det_lazy_gpu[0])] {
-            assert_eq!(det_dense_cpu[0].len(), got.len(), "{label} count {mode:?}");
-            for (d0, d1) in det_dense_cpu[0].iter().zip(got) {
-                assert_eq!(d0.class, d1.class, "{label} class mismatch {mode:?}");
-                assert!((d0.score - d1.score).abs() < 2e-3, "{label} score diff {mode:?}");
-                for (u, v) in d0.bbox.to_array().into_iter().zip(d1.bbox.to_array()) {
-                    assert!((u - v).abs() < 2e-2, "{label} box diff {mode:?}: {u} vs {v}");
-                }
-            }
+            assert_dets_close(got, &det_dense_cpu[0], 2e-3, 2e-2, &format!("{label} {mode:?}"));
         }
     }
 

@@ -20,15 +20,7 @@ use crate::run_dir;
 const YOLO26N_FUSED_PARAMS: usize = 2_408_932;
 
 fn frontier_nano_train_cfg(epochs: u32) -> TrainConfig {
-    let mut cfg = TrainConfig::for_arch("folo2-n");
-    cfg.epochs = epochs;
-    cfg.batch = 2;
-    cfg.nbs = 2;
-    cfg.imgsz = 64;
-    cfg.device = "cpu".into();
-    cfg.workers = 0;
-    cfg.warmup_epochs = 0.0;
-    cfg.augment = AugmentConfig::none();
+    let mut cfg = crate::common::tiny_v2(epochs, 2);
     cfg.seed = 17;
     cfg.v2_plus = Some(true);
     cfg.v2_iou_head = Some(true);

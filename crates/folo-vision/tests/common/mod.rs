@@ -403,6 +403,65 @@ pub fn synth_train_data(cfg: &SyntheticConfig) -> TrainData {
     TrainData { train: split(Split::Train), val: split(Split::Val), classes: cfg.classes.clone() }
 }
 
+/// Write the training split to disk so feature records are keyed by the actual PNG file names.
+pub fn yolo_data(dir: &Path, cfg: SyntheticConfig) -> (TrainData, Vec<String>) {
+    let ds = dir.join("ds");
+    folo_data::synthetic::write_yolo(&cfg, &ds, folo_data::ImageFormat::Png).unwrap();
+    let loaded = folo_data::open(&ds).unwrap();
+    let split = |s| Arc::new(loaded.split(s).clone());
+    let data =
+        TrainData { train: split(Split::Train), val: split(Split::Val), classes: loaded.classes.clone() };
+    let files = (0..data.train.len())
+        .map(|i| data.train.image_path(i).unwrap().file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    (data, files)
+}
+
+/// A 4x4 HWC i8 feature bank with one scale per image and case-specific feature values.
+pub fn write_vfm_bank(
+    dir: &Path,
+    model: &str,
+    channels: usize,
+    files: &[String],
+    value: impl Fn(usize, usize) -> f32,
+) -> String {
+    std::fs::create_dir_all(dir).unwrap();
+    let elems = 4 * 4 * channels;
+    let record_bytes = 4 + elems;
+    let scale = 1.0f32 / 64.0;
+    let mut bin = Vec::with_capacity(files.len() * record_bytes);
+    for slot in 0..files.len() {
+        bin.extend_from_slice(&scale.to_le_bytes());
+        for i in 0..elems {
+            let q = (value(slot, i) / scale).round().clamp(-127.0, 127.0) as i8;
+            bin.push(q as u8);
+        }
+    }
+    let meta = serde_json::json!({
+        "version":1,"model":model,"license":"Apache-2.0",
+        "grid_h":4,"grid_w":4,"channels":channels,"dtype":"i8","layout":"hwc",
+        "count":files.len(),"record_bytes":record_bytes,"files":files,
+    });
+    std::fs::write(dir.join("meta.json"), serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
+    std::fs::write(dir.join("features.bin"), bin).unwrap();
+    dir.to_string_lossy().into_owned()
+}
+
+/// A 64px CPU run retaining the v2 recipe defaults.
+pub fn tiny_v2(epochs: u32, batch: usize) -> TrainConfig {
+    TrainConfig {
+        epochs,
+        batch,
+        nbs: batch,
+        imgsz: 64,
+        device: "cpu".into(),
+        workers: 0,
+        warmup_epochs: 0.0,
+        augment: AugmentConfig::none(),
+        ..TrainConfig::for_arch("folo2-n")
+    }
+}
+
 pub fn micro_train_cfg(epochs: u32) -> TrainConfig {
     TrainConfig {
         epochs,

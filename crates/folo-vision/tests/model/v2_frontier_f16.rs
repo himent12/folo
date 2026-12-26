@@ -122,6 +122,113 @@ fn area_attn_and_aifi_cpu_f32_exact_parity_and_grad_check() {
     .unwrap();
 }
 
+// Train both attention blocks against the same CPU reference. AreaAttention uses
+// a separately fused copy for inference while AIFI reuses the trained GPU block.
+fn check_attention<B: Forward + Module>(
+    label: &str,
+    cpu: B,
+    mut gpu: B,
+    shape: [usize; 4],
+    rng: &mut CoreRng,
+    (dev, ctx): (Device, &folo_gpu::GpuContext),
+    fuse: Option<fn(&mut B)>,
+) {
+    cpu.train();
+    for (src, dst) in cpu.named_tensors().into_iter().zip(gpu.named_tensors()) {
+        assert_eq!(src.name, dst.name);
+        init::copy_(&dst.tensor, &src.tensor).unwrap();
+    }
+    gpu.to_device(dev).unwrap();
+    gpu.train();
+
+    let x_cpu = unif(rng, shape, 0.4);
+    let target_cpu = unif(rng, shape, 0.4);
+    let x_gpu_f32 = x_cpu.to_device(dev).unwrap();
+    let x_gpu_f16 = x_gpu_f32.to_dtype(DType::F16).unwrap();
+    let target_gpu = target_cpu.to_device(dev).unwrap();
+
+    // CPU F32 reference forward + backward.
+    let x_cpu_req = x_cpu.detach().requires_grad_();
+    let y_ref = cpu.forward(&x_cpu_req).unwrap();
+    let loss_ref = mean_sq(&y_ref.sub(&target_cpu).unwrap());
+    let g_ref = loss_ref.backward().unwrap();
+
+    // GPU AMP + GradScaler(65536.0) forward + backward; verify coop_f16 dispatches and finite grads.
+    let scaler = GradScaler::new();
+    assert_eq!(scaler.scale(), 65536.0);
+    let x_amp_req = x_gpu_f16.detach().requires_grad_();
+    ctx.trace_begin();
+    let y_amp = folo_core::with_autocast(true, || gpu.forward(&x_amp_req)).unwrap();
+    let fwd_ops = ctx.trace_end();
+    assert!(
+        fwd_ops.iter().any(|op| op.name == "flash_attn_fwd_coop_lse"),
+        "{label} AMP train must dispatch flash_attn_fwd_coop_lse; ops={:?}",
+        fwd_ops.iter().map(|o| o.name).collect::<Vec<_>>()
+    );
+    let y_amp_cpu = f32s(&y_amp.to_dtype(DType::F32).unwrap().to_device(Device::Cpu).unwrap());
+    let fwd_err = max_abs_diff(&y_amp_cpu, &f32s(&y_ref));
+    assert!(fwd_err < 3e-2, "{label} AMP fwd diff vs CPU F32: {fwd_err}");
+
+    let loss_amp = mean_sq(&y_amp.to_dtype(DType::F32).unwrap().sub(&target_gpu).unwrap());
+    let scaled_loss = loss_amp.mul_scalar(scaler.scale() as f32).unwrap();
+    ctx.trace_begin();
+    let g_amp = scaled_loss.backward().unwrap();
+    let bwd_ops = ctx.trace_end();
+    assert!(
+        bwd_ops.iter().any(|op| op.name == "flash_attn_bwd_dq_coop")
+            && bwd_ops.iter().any(|op| op.name == "flash_attn_bwd_dkv_coop"),
+        "{label} AMP bwd must dispatch flash_attn_bwd_*_coop F16; ops={:?}",
+        bwd_ops.iter().map(|o| o.name).collect::<Vec<_>>()
+    );
+    let inv_scale = scaler.inv_scale();
+    for ((name, p_cpu), (_, p_gpu)) in cpu.named_parameters().into_iter().zip(gpu.named_parameters()) {
+        let gg = g_amp.get(&p_gpu).unwrap_or_else(|| panic!("missing AMP grad for {name}"));
+        let gv: Vec<f32> = f32s(&gg.to_dtype(DType::F32).unwrap().to_device(Device::Cpu).unwrap())
+            .into_iter()
+            .map(|v| v * inv_scale)
+            .collect();
+        assert!(gv.iter().all(|v| v.is_finite()), "non-finite AMP GradScaler grad on {label} `{name}`");
+        let gr = f32s(g_ref.get(&p_cpu).unwrap());
+        let max_ref = gr.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let d = max_abs_diff(&gv, &gr);
+        let tol = 1e-4 + 5e-2 * max_ref;
+        assert!(
+            d < tol,
+            "{label} AMP GradScaler grad mismatch on `{name}`: max_diff={d} >= tol={tol} (max_ref={max_ref})"
+        );
+    }
+
+    let (mut inference, reference) = if let Some(fuse) = fuse {
+        let mut fused = cpu;
+        fused.eval();
+        fuse(&mut fused);
+        let y = {
+            let _g = no_grad();
+            fused.forward(&x_cpu).unwrap()
+        };
+        fused.to_device(dev).unwrap();
+        (fused, y)
+    } else {
+        gpu.eval();
+        (gpu, y_ref)
+    };
+    inference.to_dtype(DType::F16).unwrap();
+    ctx.trace_begin();
+    let y_f16 = {
+        let _g = no_grad();
+        inference.forward(&x_gpu_f16).unwrap()
+    };
+    let inf_ops = ctx.trace_end();
+    assert!(
+        inf_ops.iter().any(|op| op.name == "flash_attn_fwd_coop"),
+        "{label} F16 inference must dispatch flash_attn_fwd_coop"
+    );
+    let inf_err = max_abs_diff(
+        &f32s(&y_f16.to_dtype(DType::F32).unwrap().to_device(Device::Cpu).unwrap()),
+        &f32s(&reference),
+    );
+    assert!(inf_err < 3e-2, "{label} F16 inference diff vs CPU F32: {inf_err}");
+}
 #[test]
 fn area_attn_and_aifi_gpu_f16_amp_gradscaler_and_coop_dispatch() {
     let Some((dev, ctx, _guard)) = common::gpu::gpu_tc_only() else { return };
@@ -140,118 +247,22 @@ fn area_attn_and_aifi_gpu_f16_amp_gradscaler_and_coop_dispatch() {
         assert_eq!(aa_cpu.head_dim(), 32);
         init::copy_(&aa_cpu.gamma1, &unif(&mut rng, [c], 0.25)).unwrap();
         init::copy_(&aa_cpu.gamma2, &unif(&mut rng, [c], 0.25)).unwrap();
-        aa_cpu.train();
-
-        let mut aa_gpu = AreaAttentionBlock::new(
+        let aa_gpu = AreaAttentionBlock::new(
             c,
             default_area_heads(c),
             DEFAULT_AREA_ATTN_AREAS,
             &mut Init::new(&mut CoreRng::seed(911)),
         )
         .unwrap();
-        for (src, dst) in aa_cpu.named_tensors().into_iter().zip(aa_gpu.named_tensors()) {
-            assert_eq!(src.name, dst.name);
-            init::copy_(&dst.tensor, &src.tensor).unwrap();
-        }
-        aa_gpu.to_device(dev).unwrap();
-        aa_gpu.train();
-
-        let x_cpu = unif(&mut rng, [b, c, h, w], 0.4);
-        let target_cpu = unif(&mut rng, [b, c, h, w], 0.4);
-        let x_gpu_f32 = x_cpu.to_device(dev).unwrap();
-        let x_gpu_f16 = x_gpu_f32.to_dtype(DType::F16).unwrap();
-        let target_gpu = target_cpu.to_device(dev).unwrap();
-
-        // CPU F32 reference forward + backward.
-        let x_cpu_req = x_cpu.detach().requires_grad_();
-        let y_ref = aa_cpu.forward(&x_cpu_req).unwrap();
-        let loss_ref = y_ref.sub(&target_cpu).unwrap().square().unwrap().mean_all().unwrap();
-        let g_ref = loss_ref.backward().unwrap();
-
-        // GPU AMP + GradScaler(65536.0) forward + backward; verify coop_f16 dispatches and finite grads.
-        let scaler = GradScaler::new();
-        assert_eq!(scaler.scale(), 65536.0);
-        let x_amp_req = x_gpu_f16.detach().requires_grad_();
-        ctx.trace_begin();
-        let y_amp = folo_core::with_autocast(true, || aa_gpu.forward(&x_amp_req)).unwrap();
-        let fwd_ops = ctx.trace_end();
-        assert!(
-            fwd_ops.iter().any(|op| op.name == "flash_attn_fwd_coop_lse"),
-            "AreaAttention AMP train must dispatch flash_attn_fwd_coop_lse; ops={:?}",
-            fwd_ops.iter().map(|o| o.name).collect::<Vec<_>>()
+        check_attention(
+            "AreaAttention",
+            aa_cpu,
+            aa_gpu,
+            [b, c, h, w],
+            &mut rng,
+            (dev, &ctx),
+            Some(|m| m.fuse_().unwrap()),
         );
-        let y_amp_cpu = f32s(&y_amp.to_dtype(DType::F32).unwrap().to_device(Device::Cpu).unwrap());
-        let fwd_err = max_abs_diff(&y_amp_cpu, &f32s(&y_ref));
-        assert!(fwd_err < 3e-2, "AreaAttention AMP fwd diff vs CPU F32: {fwd_err}");
-
-        let loss_amp = y_amp
-            .to_dtype(DType::F32)
-            .unwrap()
-            .sub(&target_gpu)
-            .unwrap()
-            .square()
-            .unwrap()
-            .mean_all()
-            .unwrap();
-        let scaled_loss = loss_amp.mul_scalar(scaler.scale() as f32).unwrap();
-        ctx.trace_begin();
-        let g_amp = scaled_loss.backward().unwrap();
-        let bwd_ops = ctx.trace_end();
-        assert!(
-            bwd_ops.iter().any(|op| op.name == "flash_attn_bwd_dq_coop")
-                && bwd_ops.iter().any(|op| op.name == "flash_attn_bwd_dkv_coop"),
-            "AreaAttention AMP bwd must dispatch flash_attn_bwd_*_coop F16; ops={:?}",
-            bwd_ops.iter().map(|o| o.name).collect::<Vec<_>>()
-        );
-        let inv_scale = scaler.inv_scale();
-        for ((name, p_cpu), (_, p_gpu)) in
-            aa_cpu.named_parameters().into_iter().zip(aa_gpu.named_parameters())
-        {
-            let gg = g_amp.get(&p_gpu).unwrap_or_else(|| panic!("missing AMP grad for {name}"));
-            let gv: Vec<f32> = f32s(&gg.to_dtype(DType::F32).unwrap().to_device(Device::Cpu).unwrap())
-                .into_iter()
-                .map(|v| v * inv_scale)
-                .collect();
-            assert!(
-                gv.iter().all(|v| v.is_finite()),
-                "non-finite AMP GradScaler grad on AreaAttention `{name}`"
-            );
-            let gr = f32s(g_ref.get(&p_cpu).unwrap());
-            let max_ref = gr.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-            let d = max_abs_diff(&gv, &gr);
-            let tol = 1e-4 + 5e-2 * max_ref;
-            assert!(
-                d < tol,
-                "AreaAttention AMP GradScaler grad mismatch on `{name}`: max_diff={d} >= tol={tol} (max_ref={max_ref})"
-            );
-        }
-
-        // Fused F16 inference dispatches flash_attn_fwd_coop and matches CPU F32 fused reference.
-        let mut aa_cpu_f = aa_cpu;
-        aa_cpu_f.eval();
-        aa_cpu_f.fuse_().unwrap();
-        let y_cpu_fused = {
-            let _g = no_grad();
-            aa_cpu_f.forward(&x_cpu).unwrap()
-        };
-        let mut aa_gpu_f16 = aa_cpu_f;
-        aa_gpu_f16.to_device(dev).unwrap();
-        aa_gpu_f16.to_dtype(DType::F16).unwrap();
-        ctx.trace_begin();
-        let y_f16 = {
-            let _g = no_grad();
-            aa_gpu_f16.forward(&x_gpu_f16).unwrap()
-        };
-        let inf_ops = ctx.trace_end();
-        assert!(
-            inf_ops.iter().any(|op| op.name == "flash_attn_fwd_coop"),
-            "AreaAttention F16 inference must dispatch flash_attn_fwd_coop"
-        );
-        let inf_err = max_abs_diff(
-            &f32s(&y_f16.to_dtype(DType::F32).unwrap().to_device(Device::Cpu).unwrap()),
-            &f32s(&y_cpu_fused),
-        );
-        assert!(inf_err < 3e-2, "AreaAttention F16 inference diff vs CPU F32: {inf_err}");
     }
 
     // --- Part B: AifiBlock P5 (C=128, heads=2, hd=64) ---
@@ -261,126 +272,19 @@ fn area_attn_and_aifi_gpu_f16_amp_gradscaler_and_coop_dispatch() {
         assert_eq!(aifi_cpu.head_dim(), 64);
         init::copy_(&aifi_cpu.gamma1, &unif(&mut rng, [c], 0.25)).unwrap();
         init::copy_(&aifi_cpu.gamma2, &unif(&mut rng, [c], 0.25)).unwrap();
-        aifi_cpu.train();
-
-        let mut aifi_gpu =
+        let aifi_gpu =
             AifiBlock::new(c, default_aifi_heads(c), &mut Init::new(&mut CoreRng::seed(912))).unwrap();
-        for (src, dst) in aifi_cpu.named_tensors().into_iter().zip(aifi_gpu.named_tensors()) {
-            assert_eq!(src.name, dst.name);
-            init::copy_(&dst.tensor, &src.tensor).unwrap();
-        }
-        aifi_gpu.to_device(dev).unwrap();
-        aifi_gpu.train();
-
-        let x_cpu = unif(&mut rng, [b, c, h, w], 0.4);
-        let target_cpu = unif(&mut rng, [b, c, h, w], 0.4);
-        let x_gpu_f32 = x_cpu.to_device(dev).unwrap();
-        let x_gpu_f16 = x_gpu_f32.to_dtype(DType::F16).unwrap();
-        let target_gpu = target_cpu.to_device(dev).unwrap();
-
-        let x_cpu_req = x_cpu.detach().requires_grad_();
-        let y_ref = aifi_cpu.forward(&x_cpu_req).unwrap();
-        let loss_ref = y_ref.sub(&target_cpu).unwrap().square().unwrap().mean_all().unwrap();
-        let g_ref = loss_ref.backward().unwrap();
-
-        let scaler = GradScaler::new();
-        assert_eq!(scaler.scale(), 65536.0);
-        let x_amp_req = x_gpu_f16.detach().requires_grad_();
-        ctx.trace_begin();
-        let y_amp = folo_core::with_autocast(true, || aifi_gpu.forward(&x_amp_req)).unwrap();
-        let fwd_ops = ctx.trace_end();
-        assert!(
-            fwd_ops.iter().any(|op| op.name == "flash_attn_fwd_coop_lse"),
-            "AifiBlock AMP train must dispatch flash_attn_fwd_coop_lse"
-        );
-        let y_amp_cpu = f32s(&y_amp.to_dtype(DType::F32).unwrap().to_device(Device::Cpu).unwrap());
-        let fwd_err = max_abs_diff(&y_amp_cpu, &f32s(&y_ref));
-        assert!(fwd_err < 3e-2, "AifiBlock AMP fwd diff vs CPU F32: {fwd_err}");
-
-        let loss_amp = y_amp
-            .to_dtype(DType::F32)
-            .unwrap()
-            .sub(&target_gpu)
-            .unwrap()
-            .square()
-            .unwrap()
-            .mean_all()
-            .unwrap();
-        let scaled_loss = loss_amp.mul_scalar(scaler.scale() as f32).unwrap();
-        ctx.trace_begin();
-        let g_amp = scaled_loss.backward().unwrap();
-        let bwd_ops = ctx.trace_end();
-        assert!(
-            bwd_ops.iter().any(|op| op.name == "flash_attn_bwd_dq_coop")
-                && bwd_ops.iter().any(|op| op.name == "flash_attn_bwd_dkv_coop"),
-            "AifiBlock AMP bwd must dispatch flash_attn_bwd_*_coop F16"
-        );
-        let inv_scale = scaler.inv_scale();
-        for ((name, p_cpu), (_, p_gpu)) in
-            aifi_cpu.named_parameters().into_iter().zip(aifi_gpu.named_parameters())
-        {
-            let gg = g_amp.get(&p_gpu).unwrap_or_else(|| panic!("missing AMP grad for {name}"));
-            let gv: Vec<f32> = f32s(&gg.to_dtype(DType::F32).unwrap().to_device(Device::Cpu).unwrap())
-                .into_iter()
-                .map(|v| v * inv_scale)
-                .collect();
-            assert!(gv.iter().all(|v| v.is_finite()), "non-finite AMP GradScaler grad on AifiBlock `{name}`");
-            let gr = f32s(g_ref.get(&p_cpu).unwrap());
-            let max_ref = gr.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-            let d = max_abs_diff(&gv, &gr);
-            let tol = 1e-4 + 5e-2 * max_ref;
-            assert!(
-                d < tol,
-                "AifiBlock AMP GradScaler grad mismatch on `{name}`: max_diff={d} >= tol={tol} (max_ref={max_ref})"
-            );
-        }
-
-        // F16 inference dispatches flash_attn_fwd_coop and matches CPU F32 reference.
-        let mut aifi_f16 = aifi_gpu;
-        aifi_f16.eval();
-        aifi_f16.to_dtype(DType::F16).unwrap();
-        ctx.trace_begin();
-        let y_f16 = {
-            let _g = no_grad();
-            aifi_f16.forward(&x_gpu_f16).unwrap()
-        };
-        let inf_ops = ctx.trace_end();
-        assert!(
-            inf_ops.iter().any(|op| op.name == "flash_attn_fwd_coop"),
-            "AifiBlock F16 inference must dispatch flash_attn_fwd_coop"
-        );
-        let inf_err = max_abs_diff(
-            &f32s(&y_f16.to_dtype(DType::F32).unwrap().to_device(Device::Cpu).unwrap()),
-            &f32s(&y_ref),
-        );
-        assert!(inf_err < 3e-2, "AifiBlock F16 inference diff vs CPU F32: {inf_err}");
+        check_attention("AifiBlock", aifi_cpu, aifi_gpu, [b, c, h, w], &mut rng, (dev, &ctx), None);
     }
 }
 
 #[test]
 fn frontier_v2_forward_plans_f32_and_f16_alternating_shapes() {
     let Some((dev, ctx, _guard)) = common::gpu::gpu_with_tc(false) else { return };
-    let cfg = v2_cfg("n", 4)
-        .with_head(HeadMode::O2o)
-        .with_iou_head(true)
-        .with_wide_p5(true)
-        .with_spatial_pe(true)
-        .with_area_attn(true)
-        .with_aifi_layers(2)
-        .with_fdr_loops(1)
-        .with_fdr_cls_ctx(true)
-        .with_mhc_neck(true);
+    let cfg = frontier_cfg("n", 4, 2).with_head(HeadMode::O2o).with_iou_head(true);
 
     let mut m_cpu = v2_model(cfg, Some(921));
-    let mut rng = CoreRng::seed(922);
-    if let Some(aa) = &m_cpu.backbone.area_attn {
-        init::copy_(&aa.gamma1, &unif(&mut rng, [aa.channels], 0.25)).unwrap();
-        init::copy_(&aa.gamma2, &unif(&mut rng, [aa.channels], 0.25)).unwrap();
-    }
-    for blk in m_cpu.backbone.aifi.items() {
-        init::copy_(&blk.gamma1, &unif(&mut rng, [blk.channels], 0.25)).unwrap();
-        init::copy_(&blk.gamma2, &unif(&mut rng, [blk.channels], 0.25)).unwrap();
-    }
+    activate_attention(&m_cpu, &mut CoreRng::seed(922));
     randomize_bn_params(&m_cpu, 923, (0.8, 1.2), (-0.1, 0.1));
     m_cpu.fuse().unwrap();
     m_cpu.eval();
