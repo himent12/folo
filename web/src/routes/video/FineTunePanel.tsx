@@ -1,13 +1,11 @@
 // Step 3 of Video Active Learning: review gate, live leakage-safe split preview, reviewed export, confirmed fine-tune dialog, and run tracker.
 import ArrowRight from '$icons/arrow-right';
-import CircleCheck from '$icons/circle-check';
 import Database from '$icons/database';
 import ExternalLink from '$icons/external-link';
 import Play from '$icons/play';
 import RefreshCw from '$icons/refresh-cw';
 import Square from '$icons/square';
 import Tags from '$icons/tags';
-import TriangleAlert from '$icons/triangle-alert';
 import { computed, createUniqueId, css, For } from 'fw';
 import type { Device, LabelSplitStrategy } from '$lib/api/types';
 import { count, eta, metric, num } from '$lib/format';
@@ -18,7 +16,6 @@ import Dialog from '$lib/ui/Dialog';
 import EmptyState from '$lib/ui/EmptyState';
 import ErrorState from '$lib/ui/ErrorState';
 import Field from '$lib/ui/Field.tsx';
-import Gate from '$lib/ui/Gate';
 import Ident from '$lib/ui/Ident';
 import Input from '$lib/ui/Input';
 import KpiStrip from '$lib/ui/KpiStrip';
@@ -30,6 +27,7 @@ import Select from '$lib/ui/Select';
 import Stat from '$lib/ui/Stat';
 import StatusBadge from '$lib/ui/StatusBadge';
 import Switch from '$lib/ui/Switch';
+import { Banner, ChoiceField, checkpointPicker, Fields, NumberField, resourceOptions, StepAction } from './Controls';
 import { NONE_OPTION, RESERVED_TEST_WARN_RE } from './helpers';
 import type { VideoWorkflowState } from './state';
 
@@ -50,18 +48,10 @@ export default function FineTunePanel(props: { s: VideoWorkflowState }) {
 
   const jobOptions = computed(() => [
     { value: NONE_OPTION, label: 'Select a labeling job…' },
-    ...(s.labelJobs.data ?? []).map((j) => ({
-      value: j.id,
-      label: `${j.name} (${num(j.counts.labeled)}/${num(j.counts.images)})`,
-    })),
+    ...resourceOptions(s.labelJobs.data, (j) => `${num(j.counts.labeled)}/${num(j.counts.images)}`),
   ]);
 
-  const modelOptions = computed(() =>
-    (s.models.data ?? []).map((m) => ({
-      value: m.id,
-      label: `${m.name} (${m.arch}, ${m.imgsz} px)`,
-    })),
-  );
+  const checkpoint = checkpointPicker(s.models, s.startingRun);
 
   const deviceOptions = computed<{ value: Device; label: string }[]>(() => [
     { value: 'auto', label: 'Auto (best GPU or CPU)' },
@@ -164,8 +154,7 @@ export default function FineTunePanel(props: { s: VideoWorkflowState }) {
               </KpiStrip>
 
               {blockedByUnreviewedTest.get() ? (
-                <div class="banner danger" role="alert" data-unreviewed-test-gate>
-                  <TriangleAlert size={16} aria-hidden="true" />
+                <Banner tone="danger" data-unreviewed-test-gate="">
                   <div class="banner-body">
                     <p class="banner-title">
                       {s.unreviewedTestImages.get().length > 0
@@ -187,10 +176,9 @@ export default function FineTunePanel(props: { s: VideoWorkflowState }) {
                       <Button size="sm" variant="secondary" iconRight={ExternalLink} href={href(`/datasets/label/${s.activeJobId.get()}?from=video`)}>Review frames in Labeling</Button>
                     </div>
                   </div>
-                </div>
+                </Banner>
               ) : s.randomDiscardsHoldout.get() ? (
-                <div class="banner danger" role="alert" data-random-holdout-warning>
-                  <TriangleAlert size={16} aria-hidden="true" />
+                <Banner tone="danger" data-random-holdout-warning="">
                   <div class="banner-body">
                     <p class="banner-title">Random split discards the untouched test holdout</p>
                     <p class="banner-text">
@@ -218,45 +206,35 @@ export default function FineTunePanel(props: { s: VideoWorkflowState }) {
                       <Button size="sm" variant="secondary" onclick={() => s.exportSplitStrategy.set('temporal_blocks')}>Switch back to Temporal blocks</Button>
                     </div>
                   </div>
-                </div>
+                </Banner>
               ) : s.unreviewedTotal.get() > 0 && s.exportReviewedOnly.get() ? (
-                <div class="banner warn" role="status">
-                  <TriangleAlert size={16} aria-hidden="true" />
-                  <span>{count(s.unreviewedTotal.get(), 'unreviewed frame')} will be excluded while Reviewed only is enabled.</span>
-                </div>
+                <Banner tone="warn"><span>{count(s.unreviewedTotal.get(), 'unreviewed frame')} will be excluded while Reviewed only is enabled.</span></Banner>
               ) : (
-                <div class="banner ok" role="status" data-review-gate-ready>
-                  <CircleCheck size={16} aria-hidden="true" />
-                  <span>All reserved test frames are reviewed. Ready to verify splits and export.</span>
-                </div>
+                <Banner tone="ok" data-review-gate-ready=""><span>All reserved test frames are reviewed. Ready to verify splits and export.</span></Banner>
               )}
 
               <div class="export-controls">
-                <div class="two-col">
+                <Fields columns={2}>
                   <Field label="Dataset name" for={`${uid}-ds-name`}>
                     <Input id={`${uid}-ds-name`} bind:value={s.exportDatasetName} placeholder="e.g. court-reviewed-v1" disabled={s.exporting.get()} />
                   </Field>
                   <Field label="Split strategy">
                     <Segmented label="Split strategy" wrap bind:value={s.exportSplitStrategy} options={SPLIT_STRATEGIES} disabled={s.exporting.get()} />
                   </Field>
-                </div>
+                </Fields>
 
-                <div class="three-col">
+                <Fields columns={3}>
                   <Field label="Validation share">
                     <Segmented label="Validation share" bind:value={s.exportValFraction} options={[...VAL_FRACTIONS]} disabled={s.exporting.get()} />
                   </Field>
-                  <Field label="Guard gap" for={`${uid}-ex-gap`} hint={isTemporal.get() ? undefined : 'Temporal blocks only.'}>
-                    <Input id={`${uid}-ex-gap`} type="number" min={0} max={300} suffix="s" bind:value={s.exportGuardGapSec} disabled={s.exporting.get() || !isTemporal.get()} />
-                  </Field>
-                  <Field label="Dedup dHash distance" for={`${uid}-ex-dhash`}>
-                    <Input id={`${uid}-ex-dhash`} type="number" min={0} max={64} bind:value={s.exportDedupDhash} disabled={s.exporting.get()} />
-                  </Field>
-                </div>
+                  <NumberField label="Guard gap" id={`${uid}-ex-gap`} hint={isTemporal.get() ? undefined : 'Temporal blocks only.'} min={0} max={300} suffix="s" value={s.exportGuardGapSec} disabled={s.exporting.get() || !isTemporal.get()} />
+                  <NumberField label="Dedup dHash distance" id={`${uid}-ex-dhash`} min={0} max={64} value={s.exportDedupDhash} disabled={s.exporting.get()} />
+                </Fields>
 
-                <div class="switch-row">
+                <Fields columns={2}>
                   <Switch label="Reviewed frames only" hint="Exclude unreviewed frames from training and evaluation." bind:checked={s.exportReviewedOnly} disabled={s.exporting.get()} />
                   <Switch label="Verify dHash collisions with 64×36 local luma" hint="Keep distinct fixed-camera motion frames while blocking real duplicates." bind:checked={s.exportDedupLocalLuma} disabled={s.exporting.get()} />
-                </div>
+                </Fields>
               </div>
 
               {s.previewError.get() ? (
@@ -301,8 +279,7 @@ export default function FineTunePanel(props: { s: VideoWorkflowState }) {
               {s.exportError.get() ? <ErrorState error={s.exportError.get()} title="Dataset export refused" compact /> : null}
 
               {s.exportedDataset.get() ? (
-                <div class="banner ok" role="status" data-exported-dataset>
-                  <CircleCheck size={16} aria-hidden="true" />
+                <Banner tone="ok" data-exported-dataset="">
                   <div class="banner-body">
                     <p class="banner-title">Exported dataset: {s.exportedDataset.get()!.name}</p>
                     <Meta>
@@ -314,27 +291,14 @@ export default function FineTunePanel(props: { s: VideoWorkflowState }) {
                       <Button size="sm" variant="ghost" iconRight={ExternalLink} href={href(`/datasets/${s.exportedDataset.get()!.id}`)}>Open dataset</Button>
                     </div>
                   </div>
-                </div>
+                </Banner>
               ) : null}
 
-              <div class="action-row">
-                {exportGateReason.get() && !s.exporting.get() ? <p class="why-text" data-gate-why>{exportGateReason.get()}</p> : null}
-                <Gate reason={exportGateReason.get()}>
-                  {(why) => (
-                    <Button
-                      variant={s.exportedDataset.get() ? 'secondary' : 'primary'}
-                      icon={Database}
-                      loading={s.exporting.get()}
-                      disabled={!!why()}
-                      aria-describedby={why()}
-                      data-export-dataset
-                      onclick={() => void s.exportReviewedDataset()}
-                    >
-                      Export reviewed dataset
-                    </Button>
-                  )}
-                </Gate>
-              </div>
+              <StepAction reason={exportGateReason.get()} loading={s.exporting.get()}
+                variant={s.exportedDataset.get() ? 'secondary' : 'primary'} icon={Database} data-export-dataset onclick={() => void s.exportReviewedDataset()}
+              >
+                Export reviewed dataset
+              </StepAction>
             </>
           ) : null}
         </div>
@@ -342,70 +306,33 @@ export default function FineTunePanel(props: { s: VideoWorkflowState }) {
 
       <Panel title="2. Fine-tune configuration & explicit launch">
         <div class="stack">
-          <div class="two-col">
+          <Fields columns={2}>
             <Field label="Run name" for={`${uid}-run-name`}>
               <Input id={`${uid}-run-name`} bind:value={s.fineTuneRunName} placeholder="e.g. court-review-ft" disabled={s.startingRun.get()} />
             </Field>
-            <Field label="Base checkpoint model" for={`${uid}-base-model`}>
-              <Select
-                id={`${uid}-base-model`}
-                bind:value={s.fineTuneBaseModelId}
-                options={modelOptions.get()}
-                disabled={s.startingRun.get() || !modelOptions.get().length}
-                onchange={(id) => {
-                  const found = (s.models.data ?? []).find((m) => m.id === id);
-                  if (found) s.fineTuneImgsz.set(found.imgsz);
-                }}
-              />
-            </Field>
-          </div>
+            {checkpoint(`${uid}-base-model`, 'Base checkpoint model', s.fineTuneBaseModelId, s.fineTuneImgsz)}
+          </Fields>
 
-          <div class="four-col">
-            <Field label="Epochs" for={`${uid}-epochs`}>
-              <Input id={`${uid}-epochs`} type="number" min={1} max={500} bind:value={s.fineTuneEpochs} disabled={s.startingRun.get()} />
-            </Field>
-            <Field label="Batch size" for={`${uid}-batch`}>
-              <Input id={`${uid}-batch`} type="number" min={1} max={256} bind:value={s.fineTuneBatch} disabled={s.startingRun.get()} />
-            </Field>
-            <Field label="Image size" for={`${uid}-imgsz`}>
-              <Input id={`${uid}-imgsz`} type="number" min={32} max={2048} step={32} suffix="px" bind:value={s.fineTuneImgsz} disabled={s.startingRun.get()} />
-            </Field>
-            <Field label="Learning rate (lr0)" for={`${uid}-lr0`}>
-              <Input id={`${uid}-lr0`} type="number" min={0.00001} max={1} step={0.0001} bind:value={s.fineTuneLr0} disabled={s.startingRun.get()} />
-            </Field>
-          </div>
+          <Fields columns={4}>
+            <NumberField label="Epochs" id={`${uid}-epochs`} min={1} max={500} value={s.fineTuneEpochs} disabled={s.startingRun.get()} />
+            <NumberField label="Batch size" id={`${uid}-batch`} min={1} max={256} value={s.fineTuneBatch} disabled={s.startingRun.get()} />
+            <NumberField label="Image size" id={`${uid}-imgsz`} min={32} max={2048} step={32} suffix="px" value={s.fineTuneImgsz} disabled={s.startingRun.get()} />
+            <NumberField label="Learning rate (lr0)" id={`${uid}-lr0`} min={0.00001} max={1} step={0.0001} value={s.fineTuneLr0} disabled={s.startingRun.get()} />
+          </Fields>
 
-          <Field label="Device" for={`${uid}-device`}>
-            <Select id={`${uid}-device`} bind:value={s.fineTuneDevice} options={deviceOptions.get()} disabled={s.startingRun.get()} />
-          </Field>
+          <ChoiceField label="Device" id={`${uid}-device`} value={s.fineTuneDevice} options={deviceOptions.get()} disabled={s.startingRun.get()} />
 
           {s.fineTuneClassMismatch.get() ? (
-            <div class="banner warn" role="status" data-finetune-class-warning>
-              <TriangleAlert size={16} aria-hidden="true" />
-              <span>{s.fineTuneClassMismatch.get()}</span>
-            </div>
+            <Banner tone="warn" data-finetune-class-warning=""><span>{s.fineTuneClassMismatch.get()}</span></Banner>
           ) : null}
 
           {s.startRunError.get() ? <ErrorState error={s.startRunError.get()} title="Could not start fine-tuning run" compact /> : null}
 
-          <div class="action-row">
-            {fineTuneGateReason.get() ? <p class="why-text" data-gate-why>{fineTuneGateReason.get()}</p> : null}
-            <Gate reason={fineTuneGateReason.get()}>
-              {(why) => (
-                <Button
-                  variant={s.exportedDataset.get() ? 'primary' : 'secondary'}
-                  icon={Play}
-                  loading={s.startingRun.get()}
-                  disabled={!!why()}
-                  aria-describedby={why()}
-                  data-open-finetune-confirm
-                  onclick={() => s.requestFineTuneConfirmation()}
-                >
-                  Review & start fine-tune
-                </Button>
-              )}
-            </Gate>
-          </div>
+          <StepAction reason={fineTuneGateReason.get()} loading={s.startingRun.get()} showBusyReason
+            variant={s.exportedDataset.get() ? 'primary' : 'secondary'} icon={Play} data-open-finetune-confirm onclick={() => s.requestFineTuneConfirmation()}
+          >
+            Review & start fine-tune
+          </StepAction>
 
           {s.activeRun.get() ? (
             <div class="run-tracker" data-active-run>
@@ -483,10 +410,7 @@ export default function FineTunePanel(props: { s: VideoWorkflowState }) {
           </dl>
         ) : null}
         {s.fineTuneClassMismatch.get() ? (
-          <div class="banner warn confirm-warn" role="status" data-confirm-class-warning>
-            <TriangleAlert size={16} aria-hidden="true" />
-            <span>{s.fineTuneClassMismatch.get()}</span>
-          </div>
+          <Banner tone="warn" spaced data-confirm-class-warning=""><span>{s.fineTuneClassMismatch.get()}</span></Banner>
         ) : null}
       </Dialog>
     </div>
@@ -496,19 +420,7 @@ export default function FineTunePanel(props: { s: VideoWorkflowState }) {
 css`
   .ft-wrap, .stack { display: grid; gap: var(--space-4); }
   .ft-wrap { gap: var(--space-5); }
-  .two-col { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-4); }
-  .three-col { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-4); }
-  .four-col { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--space-4); }
   .export-controls { display: grid; gap: var(--space-4); padding-top: var(--space-2); }
-  .switch-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-4); }
-  .banner { display: flex; align-items: flex-start; gap: var(--space-3); padding: var(--space-3) var(--space-4); border-radius: var(--radius-md); border: 1px solid var(--line-panel); font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-primary); }
-  .banner > :global(svg) { flex-shrink: 0; margin-top: 2px; }
-  .banner.danger { background: var(--danger-muted); border-color: color-mix(in srgb, var(--danger-solid) 45%, var(--line-panel)); }
-  .banner.danger > :global(svg) { color: var(--danger-text); }
-  .banner.warn { background: var(--warning-muted); border-color: color-mix(in srgb, var(--warning-solid) 35%, var(--line-panel)); }
-  .banner.warn > :global(svg) { color: var(--warning-text); }
-  .banner.ok { background: var(--success-muted); border-color: color-mix(in srgb, var(--success-solid) 40%, var(--line-panel)); }
-  .banner.ok > :global(svg) { color: var(--success-text); }
   .banner-body { display: grid; gap: var(--space-1); min-width: 0; }
   .banner-title { font-weight: var(--weight-semibold); }
   .banner-text { color: var(--text-secondary); }
@@ -518,18 +430,13 @@ css`
   .preview-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--space-2); padding: var(--space-3) var(--space-4) 0; font-size: var(--type-sm-size); color: var(--text-secondary); }
   .preview-title { display: inline-flex; align-items: center; gap: var(--space-2); }
   .preview-warnings { padding: 0 var(--space-4) var(--space-3); display: grid; gap: var(--space-1); font-size: var(--type-sm-size); color: var(--text-secondary); }
-  .action-row { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: var(--space-3); padding-top: var(--space-3); border-top: 1px solid var(--line-subtle); }
-  .why-text { margin-right: auto; font-size: var(--type-sm-size); color: var(--text-secondary); }
   .run-tracker { display: grid; gap: var(--space-3); padding: var(--space-4); border-radius: var(--radius-md); background: var(--bg-inset); border: 1px solid var(--line-panel); }
   .run-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--space-2); }
   .run-title { display: inline-flex; align-items: center; gap: var(--space-2); font-weight: var(--weight-semibold); }
   .run-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); }
   .run-meta { font-size: var(--type-sm-size); color: var(--text-secondary); }
   .confirm-summary { display: grid; gap: var(--space-3); }
-  .confirm-warn { margin-top: var(--space-3); }
   .confirm-summary > div { display: grid; gap: 2px; }
   .confirm-summary dt { font-size: var(--type-sm-size); color: var(--text-tertiary); font-weight: var(--weight-medium); }
   .confirm-summary dd { color: var(--text-primary); }
-  @media (max-width: 1023px) { .four-col, .three-col { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-  @media (max-width: 767px) { .two-col, .three-col, .four-col, .switch-row { grid-template-columns: minmax(0, 1fr); } }
 `;

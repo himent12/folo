@@ -1,11 +1,9 @@
 // Step 1 of Video Active Learning: multi-clip video picker/dropzone, synthetic demo loader, model/runtime & sampling controls, and live scan progress.
 import Film from '$icons/film';
 import FlaskConical from '$icons/flask-conical';
-import Info from '$icons/info';
 import Play from '$icons/play';
 import Square from '$icons/square';
 import Trash2 from '$icons/trash-2';
-import TriangleAlert from '$icons/triangle-alert';
 import Upload from '$icons/upload';
 import { computed, createUniqueId, css, For, MediaQuery } from 'fw';
 import { hub } from '$lib/api/index';
@@ -15,9 +13,7 @@ import Badge from '$lib/ui/Badge';
 import Button from '$lib/ui/Button';
 import ErrorState from '$lib/ui/ErrorState';
 import Field from '$lib/ui/Field.tsx';
-import Gate from '$lib/ui/Gate';
 import Ident from '$lib/ui/Ident';
-import Input from '$lib/ui/Input';
 import Meta from '$lib/ui/Meta';
 import Panel from '$lib/ui/Panel';
 import Progress from '$lib/ui/Progress';
@@ -26,8 +22,9 @@ import Select from '$lib/ui/Select';
 import Switch from '$lib/ui/Switch';
 import Viewfinder from '$lib/ui/Viewfinder';
 import { VIDEO_ACCEPT } from '../playground/media';
+import { Banner, ChoiceField, Fields, NumberField, resourceOptions, StepAction } from './Controls';
 import { CLIP_ROLE_OPTIONS, formatClipDuration, NONE_OPTION, PHASE_LABEL, type RuntimeChoice } from './helpers';
-import type { VideoWorkflowState } from './state';
+import type { ClipEntry, VideoWorkflowState } from './state';
 
 const MULTI_VIDEO_ACCEPT = `video/*,${VIDEO_ACCEPT}`;
 
@@ -38,16 +35,11 @@ export default function FootagePanel(props: { s: VideoWorkflowState }) {
   let fileInput!: HTMLInputElement;
 
   const modelOptions = computed(() =>
-    (s.models.data ?? []).map((m) => ({
-      value: m.id,
-      label: `${m.name} (${m.arch}, ${count(m.classes.length, 'class')})`,
-    })),
+    resourceOptions(s.models.data, (m) => `${m.arch}, ${count(m.classes.length, 'class')}`),
   );
   const compareOptions = computed(() => [
     { value: NONE_OPTION, label: 'None (single model)' },
-    ...(s.models.data ?? [])
-      .filter((m) => m.id !== s.primaryModelId.get())
-      .map((m) => ({ value: m.id, label: `${m.name} (${m.arch})` })),
+    ...resourceOptions(s.models.data?.filter((m) => m.id !== s.primaryModelId.get()), (m) => m.arch),
   ]);
 
   const runtimeOptions = computed<SegmentedOption<RuntimeChoice>[]>(() => {
@@ -73,6 +65,34 @@ export default function FootagePanel(props: { s: VideoWorkflowState }) {
     if (p.phase === 'ranking' || p.phase === 'encoding') return 0.95;
     return p.totalSamples > 0 ? Math.min(0.92, p.processedSamples / p.totalSamples) : 0.05;
   });
+
+  const clipName = (c: () => ClipEntry) => (
+    <div class="clip-name">
+      <Ident value={c().clip} kind="id" />
+      {c().syntheticKind !== 'none' ? <Badge tone="outline">Synthetic</Badge> : null}
+      {c().loading ? <Badge tone="neutral">Reading…</Badge> : null}
+    </div>
+  );
+  const removeClip = (c: () => ClipEntry) => (
+    <Button
+      size="sm"
+      variant="ghost"
+      icon={Trash2}
+      disabled={s.scanning.get()}
+      aria-label={`Remove ${c().clip}`}
+      onclick={() => s.removeClip(c().id)}
+    />
+  );
+  const clipRole = (c: () => ClipEntry) => (
+    <Select
+      size="sm"
+      label={`Split role for ${c().clip}`}
+      value={c().role}
+      options={CLIP_ROLE_OPTIONS}
+      disabled={s.scanning.get()}
+      onchange={(role) => s.setClipRole(c().id, role)}
+    />
+  );
 
   function onDrop(e: DragEvent) {
     e.preventDefault();
@@ -101,10 +121,7 @@ export default function FootagePanel(props: { s: VideoWorkflowState }) {
       />
 
       {s.handoffNote.get() ? (
-        <div class="banner info" role="status" data-handoff-banner>
-          <Info size={16} aria-hidden="true" />
-          <span>{s.handoffNote.get()}</span>
-        </div>
+        <Banner tone="info" data-handoff-banner=""><span>{s.handoffNote.get()}</span></Banner>
       ) : null}
 
       <Panel
@@ -153,19 +170,8 @@ export default function FootagePanel(props: { s: VideoWorkflowState }) {
                     {(c) => (
                       <li class="clip-card" data-clip-row={c().clip}>
                         <div class="clip-card-head">
-                          <div class="clip-name">
-                            <Ident value={c().clip} kind="id" />
-                            {c().syntheticKind !== 'none' ? <Badge tone="outline">Synthetic</Badge> : null}
-                            {c().loading ? <Badge tone="neutral">Reading…</Badge> : null}
-                          </div>
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            icon={Trash2}
-                            disabled={s.scanning.get()}
-                            aria-label={`Remove ${c().clip}`}
-                            onclick={() => s.removeClip(c().id)}
-                          />
+                          {clipName(c)}
+                          {removeClip(c)}
                         </div>
                         <div class="clip-card-meta num">
                           <span>{c().loading ? '…' : formatClipDuration(c().durationMs)}</span>
@@ -173,14 +179,7 @@ export default function FootagePanel(props: { s: VideoWorkflowState }) {
                           {c().fps ? <span>{c().fps} fps</span> : null}
                         </div>
                         {c().error ? <span class="sub clip-err">{c().error}</span> : null}
-                        <Select
-                          size="sm"
-                          label={`Split role for ${c().clip}`}
-                          value={c().role}
-                          options={CLIP_ROLE_OPTIONS}
-                          disabled={s.scanning.get()}
-                          onchange={(role) => s.setClipRole(c().id, role)}
-                        />
+                        {clipRole(c)}
                       </li>
                     )}
                   </For>
@@ -202,36 +201,14 @@ export default function FootagePanel(props: { s: VideoWorkflowState }) {
                       {(c) => (
                         <tr data-clip-row={c().clip}>
                           <td>
-                            <div class="clip-name">
-                              <Ident value={c().clip} kind="id" />
-                              {c().syntheticKind !== 'none' ? <Badge tone="outline">Synthetic</Badge> : null}
-                              {c().loading ? <Badge tone="neutral">Reading…</Badge> : null}
-                            </div>
+                            {clipName(c)}
                             {c().error ? <span class="sub clip-err">{c().error}</span> : null}
                           </td>
                           <td class="r num">{c().loading ? '…' : formatClipDuration(c().durationMs)}</td>
                           <td class="r num muted hide-sm">{c().width && c().height ? `${c().width}×${c().height}` : '—'}</td>
                           <td class="r num muted hide-md">{c().fps ? `${c().fps}` : '—'}</td>
-                          <td>
-                            <Select
-                              size="sm"
-                              label={`Split role for ${c().clip}`}
-                              value={c().role}
-                              options={CLIP_ROLE_OPTIONS}
-                              disabled={s.scanning.get()}
-                              onchange={(role) => s.setClipRole(c().id, role)}
-                            />
-                          </td>
-                          <td class="r">
-                            <Button
-                              size="sm"
-                              variant="ghost"
-                              icon={Trash2}
-                              disabled={s.scanning.get()}
-                              aria-label={`Remove ${c().clip}`}
-                              onclick={() => s.removeClip(c().id)}
-                            />
-                          </td>
+                          <td>{clipRole(c)}</td>
+                          <td class="r">{removeClip(c)}</td>
                         </tr>
                       )}
                     </For>
@@ -250,21 +227,19 @@ export default function FootagePanel(props: { s: VideoWorkflowState }) {
         </div>
 
         {s.hasLoopedStressClip.get() ? (
-          <div class="banner warn" role="status" data-synthetic-warning>
-            <TriangleAlert size={16} aria-hidden="true" />
+          <Banner tone="warn" spaced data-synthetic-warning="">
             <span>
               Synthetic 30-minute looped stress fixture (60× repeated 30 s segment) for testing bounded burst sampling,
               cancellation, and near-duplicate rejection. Never use looped repeats to claim real accuracy improvement.
             </span>
-          </div>
+          </Banner>
         ) : s.hasSyntheticClips.get() ? (
-          <div class="banner info" role="status" data-synthetic-note>
-            <FlaskConical size={16} aria-hidden="true" />
+          <Banner tone="info" icon={FlaskConical} spaced data-synthetic-note="">
             <span>
               Synthetic demo footage (fixed-camera 800×450 court fixtures) loaded so you can exercise scanning,
               anti-leakage splitting, and Labeling handoff without external MP4 files.
             </span>
-          </div>
+          </Banner>
         ) : null}
       </Panel>
 
@@ -272,56 +247,30 @@ export default function FootagePanel(props: { s: VideoWorkflowState }) {
         {s.models.error && !s.models.data ? (
           <ErrorState error={s.models.error} title="Could not load models" retry={() => s.models.refresh()} compact />
         ) : s.models.data && s.models.data.length === 0 ? (
-          <div class="banner warn" role="status">
-            <TriangleAlert size={16} aria-hidden="true" />
-            <span>No trained models are available yet. Train or register a detector model before scanning video frames.</span>
-          </div>
+          <Banner tone="warn" spaced><span>No trained models are available yet. Train or register a detector model before scanning video frames.</span></Banner>
         ) : (
           <div class="settings-form">
-            <div class="two-col">
-              <Field label="Primary detector" for={`${uid}-primary`} hint="Runs on sampled video frames to detect uncertainty and disappearing tracks.">
-                <Select
-                  id={`${uid}-primary`}
-                  bind:value={s.primaryModelId}
-                  options={modelOptions.get()}
-                  disabled={s.scanning.get() || !modelOptions.get().length}
-                />
-              </Field>
-              <Field label="Comparison model" for={`${uid}-compare`} optional hint="Optional second model to mine frame-level disagreement.">
-                <Select
-                  id={`${uid}-compare`}
-                  bind:value={s.compareModelId}
-                  options={compareOptions.get()}
-                  disabled={s.scanning.get() || !modelOptions.get().length}
-                />
-              </Field>
-            </div>
+            <Fields columns={2}>
+              <ChoiceField label="Primary detector" id={`${uid}-primary`} hint="Runs on sampled video frames to detect uncertainty and disappearing tracks."
+                value={s.primaryModelId} options={modelOptions.get()} disabled={s.scanning.get() || !modelOptions.get().length} />
+              <ChoiceField label="Comparison model" id={`${uid}-compare`} optional hint="Optional second model to mine frame-level disagreement."
+                value={s.compareModelId} options={compareOptions.get()} disabled={s.scanning.get() || !modelOptions.get().length} />
+            </Fields>
 
             {s.compareClassWarning.get() ? (
-              <div class="banner warn" role="status" data-compare-class-warning>
-                <TriangleAlert size={16} aria-hidden="true" />
-                <span>{s.compareClassWarning.get()}</span>
-              </div>
+              <Banner tone="warn" spaced data-compare-class-warning=""><span>{s.compareClassWarning.get()}</span></Banner>
             ) : null}
 
             <Field label="Inference runtime" hint="Choose server /api/predict or in-browser folo-wasm when bundled.">
               <Segmented label="Inference runtime" wrap bind:value={s.runtime} options={runtimeOptions.get()} disabled={s.scanning.get()} />
             </Field>
 
-            <div class="four-col">
-              <Field label="Review budget" for={`${uid}-budget`} hint="Max ranked hard frames.">
-                <Input id={`${uid}-budget`} type="number" min={1} max={500} bind:value={s.reviewBudget} disabled={s.scanning.get()} />
-              </Field>
-              <Field label="Max sampled frames" for={`${uid}-max-samples`} hint="Upper bound per scan.">
-                <Input id={`${uid}-max-samples`} type="number" min={4} max={2000} bind:value={s.maxSamples} disabled={s.scanning.get()} />
-              </Field>
-              <Field label="Guard gap" for={`${uid}-gap`} hint="Cross-split temporal buffer.">
-                <Input id={`${uid}-gap`} type="number" min={0} max={300} suffix="s" bind:value={s.guardGapSec} disabled={s.scanning.get()} />
-              </Field>
-              <Field label="Dedup dHash threshold" for={`${uid}-dhash`} hint="Hamming distance (default 6).">
-                <Input id={`${uid}-dhash`} type="number" min={0} max={24} bind:value={s.dedupDhashDistance} disabled={s.scanning.get()} />
-              </Field>
-            </div>
+            <Fields columns={4}>
+              <NumberField label="Review budget" id={`${uid}-budget`} hint="Max ranked hard frames." min={1} max={500} value={s.reviewBudget} disabled={s.scanning.get()} />
+              <NumberField label="Max sampled frames" id={`${uid}-max-samples`} hint="Upper bound per scan." min={4} max={2000} value={s.maxSamples} disabled={s.scanning.get()} />
+              <NumberField label="Guard gap" id={`${uid}-gap`} hint="Cross-split temporal buffer." min={0} max={300} suffix="s" value={s.guardGapSec} disabled={s.scanning.get()} />
+              <NumberField label="Dedup dHash threshold" id={`${uid}-dhash`} hint="Hamming distance (default 6)." min={0} max={24} value={s.dedupDhashDistance} disabled={s.scanning.get()} />
+            </Fields>
 
             <Switch
               id={`${uid}-luma`}
@@ -352,35 +301,21 @@ export default function FootagePanel(props: { s: VideoWorkflowState }) {
             ) : null}
 
             {s.scanCancelled.get() && !s.scanning.get() ? (
-              <div class="banner info" role="status" data-scan-cancelled>
-                <Info size={16} aria-hidden="true" />
+              <Banner tone="info" spaced data-scan-cancelled="">
                 <span>
                   Scan cancelled after {count(s.scanProgress.get()?.processedSamples ?? 0, 'frame')}.
                   Clips and settings are preserved so you can adjust or re-run.
                 </span>
-              </div>
+              </Banner>
             ) : null}
 
             {s.scanError.get() ? <ErrorState error={s.scanError.get()} title="Video scan failed" compact /> : null}
 
-            <div class="scan-actions">
-              {scanGateReason.get() && !s.scanning.get() ? <p class="gate-why" data-gate-why>{scanGateReason.get()}</p> : null}
-              <Gate reason={scanGateReason.get()}>
-                {(why) => (
-                  <Button
-                    variant="primary"
-                    icon={Play}
-                    loading={s.scanning.get()}
-                    disabled={!!why()}
-                    aria-describedby={why()}
-                    data-start-scan
-                    onclick={() => void s.startScan()}
-                  >
-                    Scan clips
-                  </Button>
-                )}
-              </Gate>
-            </div>
+            <StepAction reason={scanGateReason.get()} loading={s.scanning.get()} compact
+              variant="primary" icon={Play} data-start-scan onclick={() => void s.startScan()}
+            >
+              Scan clips
+            </StepAction>
           </div>
         )}
       </Panel>
@@ -402,21 +337,8 @@ css`
   .clip-err { color: var(--danger-text); }
   .demo-bar { display: flex; flex-wrap: wrap; gap: var(--space-2); padding: var(--space-2) var(--space-4); border-top: 1px solid var(--line-subtle); }
   .settings-form { display: grid; gap: var(--space-4); }
-  .two-col { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-4); }
-  .four-col { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--space-4); }
-  .banner { display: flex; align-items: flex-start; gap: var(--space-3); margin-top: var(--space-3); padding: var(--space-3) var(--space-4); border-radius: var(--radius-md); border: 1px solid var(--line-panel); font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-primary); }
-  .footage-grid > .banner { margin-top: 0; }
-  .banner :global(svg) { flex-shrink: 0; margin-top: 2px; }
-  .banner.info { background: var(--bg-raised); }
-  .banner.info :global(svg) { color: var(--info-text); }
-  .banner.warn { background: var(--warning-muted); border-color: color-mix(in srgb, var(--warning-solid) 35%, var(--line-panel)); }
-  .banner.warn :global(svg) { color: var(--warning-text); }
   .scan-progress { display: grid; gap: var(--space-2); padding: var(--space-4); border-radius: var(--radius-md); background: var(--bg-inset); border: 1px solid var(--line-panel); }
   .progress-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--space-2); }
   .progress-title { display: inline-flex; align-items: center; gap: var(--space-2); min-width: 0; }
   .progress-meta { font-size: var(--type-sm-size); color: var(--text-secondary); }
-  .scan-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: var(--space-3); padding-top: var(--space-2); border-top: 1px solid var(--line-subtle); }
-  .gate-why { margin-right: auto; font-size: var(--type-sm-size); color: var(--text-secondary); }
-  @media (max-width: 1023px) { .four-col { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-  @media (max-width: 767px) { .two-col, .four-col { grid-template-columns: minmax(0, 1fr); } }
 `;
