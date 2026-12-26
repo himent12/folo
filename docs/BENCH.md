@@ -317,6 +317,9 @@ from"). It can still be run with a confidence set by hand; the entry's label cha
    immediately below the selected row. When entries cover different numbers of boxes, the per-class row
    summarizes the range. Tap it to see each entry’s score and how many boxes it was graded on.
    **Charts** on a phone jumps from the entry list to the confidence intervals.
+   The side-by-side table highlights a leader only when at least two current entries have values
+   and the best value is unique at the precision shown. For accuracy, the leader’s 95% interval
+   must also lie above every other eligible interval. Missing intervals prevent that highlight.
    Desktop repeats entry names beside the bars for each condition and class. If entries cover different
    samples, look for **Partial** beside a per-class AP. The count shows how many objects were graded
    out of the total for that class. Only the graded objects contribute to that
