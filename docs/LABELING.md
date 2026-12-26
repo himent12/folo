@@ -159,6 +159,8 @@ review, a clock means the agent is labeling it, a dot means pending, and a cross
 Choose **Add box** to place a box in the centre and focus the canvas. While the canvas has focus, press
 `N` to add another box, `[` or `]` to select a box, the arrow keys to move it and `Ctrl` + arrows to resize it.
 Hold `Shift` to work in ten-pixel steps. Holding down an arrow key counts as one edit for undo.
+Press `Ctrl+D` to duplicate the selected box. Drag the copy to move it. Where boxes overlap,
+the smallest box takes priority and the selected box wins ties.
 
 While the image and its preview are unavailable, Desktop keeps your draft and pauses edits and approval.
 Choose **Retry image** to reload the same frame or **Skip** to move on. Each approval needs a new key press

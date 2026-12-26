@@ -4,7 +4,7 @@
 use folo_ui::{Context, KeyDownEvent, Window};
 
 use super::editor::{
-    EditTool, LabelEditor, MIN_BOX_PX, PendingImageSwitch, PendingRouteNav, clamp_box_coords,
+    EditTool, LabelEditor, MIN_BOX_PX, PendingImageSwitch, PendingRouteNav, apply_box_move, clamp_box_coords,
 };
 use super::{
     LabelImageFilter, SelectedBox, is_unlabeled_image, next_unlabeled_image_id, previous_labeled_frame,
@@ -17,34 +17,25 @@ const DUP_TOLERANCE_PX: f32 = 0.15;
 
 /// Computes a smart edge-aware offset duplicate of `orig` clamped inside `[0, img_w] × [0, img_h]`.
 pub fn duplicate_box_coords(orig: BBox, img_w: f32, img_h: f32) -> Option<BBox> {
-    if ![orig.x1, orig.y1, orig.x2, orig.y2, img_w, img_h].iter().all(|v| v.is_finite())
-        || img_w < MIN_BOX_PX
-        || img_h < MIN_BOX_PX
-    {
-        return None;
-    }
-    let (x1, x2) = (orig.x1.min(orig.x2).clamp(0.0, img_w), orig.x1.max(orig.x2).clamp(0.0, img_w));
-    let (y1, y2) = (orig.y1.min(orig.y2).clamp(0.0, img_h), orig.y1.max(orig.y2).clamp(0.0, img_h));
-    if (x2 - x1) < MIN_BOX_PX || (y2 - y1) < MIN_BOX_PX {
-        return None;
-    }
+    let (x1, y1, x2, y2) = clamp_box_coords((orig.x1, orig.y1), (orig.x2, orig.y2), img_w, img_h)?;
     let delta = (img_w.min(img_h) * 0.025).clamp(8.0, 24.0);
     let shift = |lo: f32, hi: f32, lim: f32| {
         if hi + delta <= lim {
-            (lo + delta, hi + delta)
+            delta
         } else if lo - delta >= 0.0 {
-            (lo - delta, hi - delta)
+            -delta
         } else if lim - hi >= 1.0 {
-            (lo + (lim - hi), lim)
+            lim - hi
         } else if lo >= 1.0 {
-            (0.0, hi - lo)
+            -lo
         } else {
-            (lo, hi)
+            0.0
         }
     };
-    let ((nx1, nx2), (ny1, ny2)) = (shift(x1, x2, img_w), shift(y1, y2, img_h));
-    let (cx1, cy1, cx2, cy2) = clamp_box_coords((nx1, ny1), (nx2, ny2), img_w, img_h)?;
-    Some(BBox { class: orig.class, x1: cx1, y1: cy1, x2: cx2, y2: cy2 })
+    // Translate in tenths, as a pointer move does. Rounding the two shifted edges separately
+    // can change the copy's size and cause a subsequent drag to pick the original.
+    let source = BBox { class: orig.class, x1, y1, x2, y2 };
+    Some(apply_box_move(source, shift(x1, x2, img_w), shift(y1, y2, img_h), img_w, img_h))
 }
 
 fn boxes_near_duplicate(a: BBox, b: BBox) -> bool {
@@ -898,6 +889,10 @@ mod tests {
             (bb(0, 10., 10., 12., 50.), None),
         ] {
             assert_eq!(duplicate_box_coords(inp, 640., 480.), want);
+        }
+        for x in [28.05, 28.1] {
+            let copy = duplicate_box_coords(bb(1, x, x, x + 4., x + 4.), 640., 486.).unwrap();
+            assert_eq!((copy.x2 - copy.x1, copy.y2 - copy.y1), (4., 4.));
         }
 
         let src = vec![

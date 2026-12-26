@@ -590,6 +590,46 @@ fn playtest_r11_wheel_scroll_stage_stability_conflict_banner_and_transforms() {
 }
 
 #[test]
+fn dragging_a_selected_duplicate_keeps_the_original_in_place() {
+    let (_, mut h) = open_job(960., 620., Mode::Dark);
+    // A 486 px short side requests a 12.15 px shift. Rounding each shifted edge independently
+    // used to turn this 73.8 px box into a 73.9 px copy and give the original the smaller hit.
+    let original = mk_box(0, 116.2, 80., 190., 200.);
+    let id = h.act_settle(|t, cx| {
+        let im = t.label_imgs_mut(JOB).iter_mut().find(|im| im.status == LabelImageStatus::Labeled).unwrap();
+        (im.width, im.height, im.boxes) = (640, 486, vec![original]);
+        let id = im.id.clone();
+        t.select_label_image(id.clone(), cx);
+        t.ensure_label_editor_synced(JOB, &id);
+        select_box(t, &id, 0, ed(t).draft_revision());
+        id
+    });
+    h.press("ctrl-d");
+    let (copy, x, y) = h.read(|t| {
+        assert_eq!(sel_idx(t), 1);
+        let copy = ed(t).draft[1];
+        let view = t.label.stage_view.get().unwrap();
+        let rect = image_rect(view, 640., 486., Fit::Contain, t.label.zoom, t.label.pan);
+        let x = f32::from(rect.left()) + (copy.x1 + copy.x2) * 0.5 * f32::from(rect.size.width) / 640.;
+        let y = f32::from(rect.top()) + (copy.y1 + copy.y2) * 0.5 * f32::from(rect.size.height) / 486.;
+        (copy, x, y)
+    });
+    h.hover(x, y);
+    h.check(|t| t.label.hover_box == Some(1) && ed(t).hover_move);
+    h.drag((x, y), (x + 30., y + 10.));
+    h.mouse_up(x + 30., y + 10., 1);
+    h.frame();
+    h.read(|t| {
+        assert_eq!(t.label_sel(), Some(id.as_str()));
+        assert_eq!(sel_idx(t), 1);
+        assert_eq!(ed(t).draft[0], original);
+        assert!(ed(t).draft[1].x1 > copy.x1);
+    });
+    h.press("ctrl-z");
+    h.check(|t| ed(t).draft == [original, copy]);
+}
+
+#[test]
 fn labeling_sequence_accelerators_and_next_unlabeled_save_guards() {
     let (_, mut h) = open_job(1280., 800., Mode::Dark);
     let (id0, id1) = h.act_settle(|t, cx| {

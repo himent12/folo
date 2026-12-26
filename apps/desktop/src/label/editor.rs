@@ -182,12 +182,18 @@ pub fn clamp_box_coords(
     }
     let (x1, x2) = (p0.0.min(p1.0).clamp(0.0, img_w), p0.0.max(p1.0).clamp(0.0, img_w));
     let (y1, y2) = (p0.1.min(p1.1).clamp(0.0, img_h), p0.1.max(p1.1).clamp(0.0, img_h));
-    if (x2 - x1) < MIN_BOX_PX || (y2 - y1) < MIN_BOX_PX {
-        return None;
-    }
-    let r = |v: f32| (v * 10.0).round() / 10.0;
-    let (x1, y1, x2, y2) = (r(x1), r(y1), r(x2), r(y2));
-    ((x2 - x1) >= MIN_BOX_PX && (y2 - y1) >= MIN_BOX_PX).then_some((x1, y1, x2, y2))
+    let axis = |lo: f32, hi: f32| {
+        let a = (lo * 10.).round() as i64;
+        let b = (hi * 10.).round() as i64;
+        let snapped = (from_tenths(a), from_tenths(b));
+        // A stored four-pixel span can subtract to 3.999998 in f32. Check its grid units
+        // directly, but don't round a genuinely short freehand drag up to the minimum.
+        let raw_ok = hi - lo >= MIN_BOX_PX || (lo, hi) == snapped;
+        (raw_ok && b - a >= to_tenths(MIN_BOX_PX)).then_some(snapped)
+    };
+    let (x1, x2) = axis(x1, x2)?;
+    let (y1, y2) = axis(y1, y2)?;
+    Some((x1, y1, x2, y2))
 }
 
 fn to_tenths(v: f32) -> i64 {
