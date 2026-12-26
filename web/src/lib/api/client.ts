@@ -189,156 +189,17 @@ export class ApiError extends Error {
 
 export type WeightsFormat = 'f16' | 'stored';
 
-/** Unified client interface implemented by `HttpApi` and `MockApi`. */
-export interface Api {
+// Keep method parameter variance even for endpoints implemented as arrow fields.
+// The base URL and stream hooks belong only to the HTTP transport.
+type Endpoint = Exclude<keyof HttpApi, 'base' | keyof StreamWatch | 'mock'>;
+type ApiMethods = {
+  [K in Endpoint]: { method(...args: Parameters<HttpApi[K]>): ReturnType<HttpApi[K]> }['method'];
+};
+type OptionalEndpoints = 'profileModel' | 'valModel';
+
+/** Shared API implemented by the HTTP client and Studio's in-browser mock. */
+export interface Api extends Omit<ApiMethods, OptionalEndpoints>, Partial<Pick<ApiMethods, OptionalEndpoints>> {
   readonly mock: boolean;
-  health(signal?: AbortSignal): Promise<Health>;
-  system(signal?: AbortSignal): Promise<SystemInfo>;
-  throughput(signal?: AbortSignal): Promise<ThroughputTable>;
-  benchmark(body?: BenchmarkRequest): Promise<BenchmarkReport>;
-
-  datasets(signal?: AbortSignal): Promise<Dataset[]>;
-  dataset(id: string, signal?: AbortSignal): Promise<Dataset>;
-  createDataset(body: CreateDataset): Promise<Dataset>;
-  createSyntheticDataset(body: CreateSyntheticDataset): Promise<Dataset>;
-  datasetImages(id: string, q: DatasetImagesQuery, signal?: AbortSignal): Promise<DatasetImages>;
-  datasetIssues(id: string, q: DatasetIssuesQuery, signal?: AbortSignal): Promise<DatasetIssues>;
-  imageUrl(datasetId: string, imageId: string, thumb?: number): Promise<string>;
-  deleteDataset(id: string, opts?: { files?: boolean }): Promise<void>;
-
-  models(signal?: AbortSignal): Promise<Model[]>;
-  model(id: string, signal?: AbortSignal): Promise<Model>;
-  modelEval(id: string, signal?: AbortSignal): Promise<ModelEval>;
-  profileModel?(id: string, body?: InferenceProfileRequest, signal?: AbortSignal): Promise<InferenceProfileReport>;
-  valModel?(body: ValRequest, signal?: AbortSignal): Promise<ValReport>;
-  exportModel(id: string, format: ExportFormat, switches?: OnnxSwitches): Promise<ExportResult>;
-  onnxFile(id: string, switches: OnnxSwitches, signal?: AbortSignal): Promise<File>;
-  f16File(id: string, signal?: AbortSignal): Promise<File>;
-  modelWeights(id: string, signal?: AbortSignal, format?: WeightsFormat): Promise<ArrayBuffer>;
-  modelWeightsTag(id: string, signal?: AbortSignal, format?: WeightsFormat): Promise<string | null>;
-
-  runs(signal?: AbortSignal): Promise<Run[]>;
-  run(id: string, signal?: AbortSignal): Promise<Run>;
-  createRun(config: TrainConfig, opts?: CreateRunOptions): Promise<Run>;
-  estimateRun(config: TrainConfig, signal?: AbortSignal): Promise<RunEstimate>;
-  stopRun(id: string): Promise<Run>;
-  resumeRun(id: string, device?: string): Promise<Run>;
-  deleteRun(id: string): Promise<void>;
-  runCli(id: string, signal?: AbortSignal): Promise<CliCommand>;
-  moveRun(id: string, req: QueueRequest): Promise<Run>;
-  runMetrics(id: string, signal?: AbortSignal, every?: number): Promise<RunMetrics>;
-  runLogs(id: string, limit?: number, signal?: AbortSignal): Promise<RunLogs>;
-  runSamples(id: string, epoch?: number, signal?: AbortSignal): Promise<RunSamples>;
-  runEvents(id: string, handlers: RunEventHandlers): () => void;
-  predict(input: PredictInput, opts: PredictOptions, signal?: AbortSignal): Promise<Prediction>;
-
-  cloudProviders(signal?: AbortSignal): Promise<CloudProvider[]>;
-  cloudConnections(signal?: AbortSignal): Promise<CloudConnection[]>;
-  connectCloud(body: ConnectCloud): Promise<CloudConnection>;
-  checkCloudConnection(id: string): Promise<CloudConnection>;
-  disconnectCloud(id: string): Promise<void>;
-  cloudOffers(id: string, signal?: AbortSignal, refresh?: boolean): Promise<CloudOfferList>;
-  cloudInstances(signal?: AbortSignal): Promise<CloudInstance[]>;
-  terminateCloudInstance(id: string): Promise<CloudInstance>;
-
-  labelAgents(signal?: AbortSignal): Promise<LabelAgent[]>;
-  labelJobs(signal?: AbortSignal): Promise<LabelJob[]>;
-  labelJob(id: string, signal?: AbortSignal): Promise<LabelJob>;
-  createLabelJob(body: CreateLabelJob, signal?: AbortSignal): Promise<LabelJob>;
-  updateLabelJob(id: string, body: UpdateLabelJob): Promise<LabelJob>;
-  deleteLabelJob(id: string): Promise<void>;
-  labelImages(jobId: string, q?: LabelImagesQuery, signal?: AbortSignal): Promise<LabelImagePage>;
-  addLabelImages(jobId: string, files: File[], onprogress?: (p: UploadProgress) => void, meta?: readonly UploadImageMeta[], signal?: AbortSignal): Promise<LabelImagesAdded>;
-  importLabelImages(jobId: string, path: string): Promise<LabelImagesAdded>;
-  updateLabelImage(jobId: string, imageId: string, boxes: Box[], expect?: string): Promise<LabelImage>;
-  reviewLabelImage(jobId: string, imageId: string, reviewed: boolean, expect?: string): Promise<LabelImage>;
-  deleteLabelImage(jobId: string, imageId: string): Promise<void>;
-  startLabeling(jobId: string, body: StartLabeling): Promise<LabelJob>;
-  stopLabeling(jobId: string): Promise<LabelJob>;
-  labelEvents(jobId: string, handlers: LabelEventHandlers): () => void;
-  labelLogs(jobId: string, limit?: number, signal?: AbortSignal): Promise<{ lines: LogLine[] }>;
-  previewLabelDataset(jobId: string, body: LabelDatasetRequest, signal?: AbortSignal): Promise<LabelSplitSummary>;
-  createLabelDataset(jobId: string, body: LabelDatasetRequest, signal?: AbortSignal): Promise<Dataset>;
-  labelImageUrl(jobId: string, imageId: string, thumb?: number): Promise<string>;
-
-  benchCatalog(signal?: AbortSignal): Promise<BenchCatalog>;
-  benches(signal?: AbortSignal): Promise<Bench[]>;
-  bench(id: string, signal?: AbortSignal): Promise<Bench>;
-  createBench(body: CreateBench): Promise<Bench>;
-  updateBench(id: string, body: UpdateBench): Promise<Bench>;
-  deleteBench(id: string): Promise<void>;
-  designBench(id: string, body: DesignBench, signal?: AbortSignal): Promise<BenchDesign>;
-  benchImages(id: string, q?: BenchImagesQuery, signal?: AbortSignal): Promise<BenchImagePage>;
-  benchImageUrl(id: string, imageId: string, opts?: BenchImageOptions): Promise<string>;
-  benchEntries(id: string, signal?: AbortSignal): Promise<BenchEntry[]>;
-  startBenchEntry(id: string, body: StartBenchEntry): Promise<BenchEntry>;
-  benchEntry(id: string, entryId: string, signal?: AbortSignal): Promise<BenchEntry>;
-  benchResult(id: string, entryId: string, signal?: AbortSignal): Promise<BenchResult>;
-  benchEntryImages(id: string, entryId: string, q?: BenchEntryImagesQuery, signal?: AbortSignal): Promise<BenchEntryImagePage>;
-  stopBenchEntry(id: string, entryId: string): Promise<BenchEntry>;
-  sendBenchPredictions(id: string, entryId: string, predictions: BenchPrediction[]): Promise<BenchEntry>;
-  finishBenchEntry(id: string, entryId: string): Promise<BenchEntry>;
-  deleteBenchEntry(id: string, entryId: string): Promise<void>;
-  benchLoops(id: string, signal?: AbortSignal): Promise<BenchLoop[]>;
-  startBenchLoop(id: string, body: StartBenchLoop): Promise<BenchLoop>;
-  benchLoop(id: string, loopId: string, signal?: AbortSignal): Promise<BenchLoop>;
-  stopBenchLoop(id: string, loopId: string): Promise<BenchLoop>;
-  deleteBenchLoop(id: string, loopId: string): Promise<void>;
-  benchEvents(id: string, handlers: BenchEventHandlers): () => void;
-
-  worldEnvs(signal?: AbortSignal): Promise<WorldEnvInfo[]>;
-  startWorldRl(config: WorldRlConfig, requestId: string): Promise<WorldRlExperiment>;
-  worldRl(id: string, signal?: AbortSignal): Promise<WorldRlExperiment>;
-  cancelWorldRl(id: string): Promise<WorldRlExperiment>;
-  worldDatasets(signal?: AbortSignal): Promise<WorldDataset[]>;
-  worldDataset(id: string, signal?: AbortSignal): Promise<WorldDataset>;
-  registerWorldDataset(body: RegisterWorldDataset): Promise<WorldDataset>;
-  createSyntheticWorldDataset(body: SyntheticWorldDataset): Promise<WorldDataset>;
-  deleteWorldDataset(id: string): Promise<void>;
-  worldDatasetEpisodes(id: string, q?: WorldEpisodesQuery, signal?: AbortSignal): Promise<WorldEpisodePage>;
-  worldEpisode(datasetId: string, episodeId: string, signal?: AbortSignal): Promise<WorldEpisodeDetail>;
-  worldFrameUrl(url: string): Promise<string>;
-  worldRuns(signal?: AbortSignal): Promise<WorldRun[]>;
-  worldRun(id: string, signal?: AbortSignal): Promise<WorldRun>;
-  createWorldRun(body: CreateWorldRun): Promise<WorldRun>;
-  stopWorldRun(id: string): Promise<WorldRun>;
-  deleteWorldRun(id: string): Promise<void>;
-  worldRunMetrics(id: string, signal?: AbortSignal): Promise<WorldRunMetrics>;
-  worldRunSamples(id: string, signal?: AbortSignal): Promise<WorldRunSamples>;
-  worldRunEvents(id: string, handlers: WorldEventHandlers): () => void;
-  worldModels(signal?: AbortSignal): Promise<WorldModel[]>;
-  worldModel(id: string, signal?: AbortSignal): Promise<WorldModel>;
-  evalWorldModel(id: string, body?: WorldEvalRequest, signal?: AbortSignal): Promise<WorldEvalReport>;
-  exportWorldModel(id: string, body: WorldExportSpec): Promise<WorldExportResult>;
-  worldModelWeights(id: string, signal?: AbortSignal): Promise<ArrayBuffer>;
-  worldModelWeightsUrl(id: string): string;
-  deleteWorldModel(id: string): Promise<void>;
-  createWorldSession(body: CreateWorldSession): Promise<WorldSession>;
-  worldSession(id: string, signal?: AbortSignal): Promise<WorldSession>;
-  stepWorldSession(id: string, body: WorldStepRequest): Promise<WorldStepResponse>;
-  resetWorldSession(id: string, body?: WorldResetRequest): Promise<WorldSession>;
-  rolloutWorldSession(id: string, body: WorldRolloutRequest): Promise<WorldRolloutResponse>;
-  deleteWorldSession(id: string): Promise<void>;
-
-  rlAgents(signal?: AbortSignal): Promise<LabelAgent[]>;
-  rlBaseModels(signal?: AbortSignal): Promise<RlBaseModel[]>;
-  registerRlBaseModel(req: RegisterRlBaseModel): Promise<RlBaseModel>;
-  rlEnvs(params?: RlEnvsQuery, signal?: AbortSignal): Promise<RlEnv[]>;
-  createRlEnv(req: CreateRlEnvRequest): Promise<RlEnv>;
-  generateRlEnvs(req: GenerateRlEnvsRequest): Promise<GenerateRlEnvsResponse>;
-  rlEnv(id: string, signal?: AbortSignal): Promise<RlEnv>;
-  deleteRlEnv(id: string): Promise<void>;
-  rlEnvPreviewUrl(id: string, seed?: number, step?: number): string;
-  rlRuns(signal?: AbortSignal): Promise<RlRun[]>;
-  createRlRun(cfg: RlRunConfig): Promise<RlRun>;
-  rlRun(id: string, signal?: AbortSignal): Promise<RlRun>;
-  stopRlRun(id: string): Promise<RlRun>;
-  deleteRlRun(id: string): Promise<void>;
-  rlRunMetrics(id: string, signal?: AbortSignal): Promise<RlRunMetrics>;
-  rlRunEvents(id: string, handlers: RlEventHandlers): () => void;
-  rlPolicies(signal?: AbortSignal): Promise<RlPolicy[]>;
-  deleteRlPolicy(id: string): Promise<void>;
-  rlPolicyWeightsUrl(id: string): string;
 }
 
 const enc = encodeURIComponent;
@@ -360,7 +221,7 @@ export function qs(params: Record<string, string | number | boolean | undefined 
 }
 
 /** HTTP implementation of `Api` talking to `folo serve` over `/api/*`. */
-export class HttpApi implements Api {
+export class HttpApi {
   readonly mock = false;
   #archs = new ArchHydrator(this);
 
@@ -536,7 +397,7 @@ export class HttpApi implements Api {
   updateLabelJob = (id: string, body: UpdateLabelJob) => this.#put<LabelJob>(this.#lbl(id), body);
   deleteLabelJob = (id: string) => this.#del(this.#lbl(id));
   labelImages = (jobId: string, q: LabelImagesQuery = {}, signal?: AbortSignal) => this.#envelope<LabelImagePage>(`${this.#lbl(jobId, '/images')}${qs({ status: q.status, reviewed: q.reviewed, ids: q.ids?.join(','), offset: q.offset, limit: q.limit })}`, 'images', true, signal);
-  async addLabelImages(jobId: string, files: File[], onprogress?: (p: UploadProgress) => void, meta?: readonly UploadImageMeta[], signal?: AbortSignal) {
+  async addLabelImages(jobId: string, files: File[], onprogress?: (p: UploadProgress) => void, meta?: readonly UploadImageMeta[], signal?: AbortSignal): Promise<LabelImagesAdded> {
     const resolved = resolveUploadMeta(files, meta);
     const send = (chunk: File[], offset: number) => {
       const fd = new FormData();
