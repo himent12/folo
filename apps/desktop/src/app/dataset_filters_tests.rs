@@ -402,6 +402,18 @@ fn losing_test_split_on_refresh_returns_the_same_dataset_to_the_top() {
 }
 
 #[test]
+fn losing_test_split_on_refresh_releases_a_directly_focused_tile() {
+    let mut h = hard_test_split();
+    let tile = h.read(|t| format!("tile-{}", t.filtered_image(HARD, 0).unwrap().id));
+    h.focus(&tile);
+    h.assert_focused(&tile);
+    recheck_without_test(&mut h);
+    h.assert_unmounted(&[&tile]);
+    assert!(!h.is_focused(&tile), "focus is stranded on the removed Test tile");
+    h.assert_focused("ds-split");
+}
+
+#[test]
 fn losing_test_split_on_refresh_after_inspection_releases_the_removed_tile() {
     let mut h = hard_test_split();
     let tile = h.read(|t| format!("tile-{}", t.filtered_image(HARD, 0).unwrap().id));

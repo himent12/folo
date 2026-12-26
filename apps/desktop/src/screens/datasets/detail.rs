@@ -283,12 +283,10 @@ impl FoloApp {
         };
         // Test disappears from the split picker on datasets without test images.
         if ds.splits.test == 0 && self.ds_split == Some(Split::Test) {
-            // The inspector may have just returned focus to a Test tile that no longer exists.
+            // A Test tile can own focus directly or after closing the inspector.
             if self.ds_tab == DsTab::Images
                 && !self.any_overlay()
-                && let Some(anchor) = &self.ds_scroll_anchor
-                && anchor.dataset == id
-                && anchor.focus_from.as_ref().is_some_and(|fh| fh.is_focused(window))
+                && self.focus.borrow().iter().any(|(k, f)| k.starts_with("tile-") && f.is_focused(window))
             {
                 self.focus_key("ds-split", window, cx);
             }
