@@ -17,7 +17,7 @@ use crate::image::is_image_path;
 use crate::world::augment::{FlipActionMap, ResizeMode};
 use crate::world::dataset::EpisodeTransitions;
 use crate::world::import::align::{align_records_to_frames, resolve_action_space_and_transitions};
-use crate::world::import::log::{LogRecord, parse_action_log};
+use crate::world::import::log::{ParsedLog, parse_action_log};
 use crate::world::import::writer::{StagedEpisode, sanitize_episode_id, write_world_dataset_into};
 use crate::world::manifest::{FrameCodec, WorldManifest, WorldStorage};
 use crate::world::types::ActionSpace;
@@ -196,14 +196,18 @@ fn sort_paths_naturally(paths: &mut [PathBuf]) {
 
 /// Collects all image files directly inside `dir`, sorted naturally by filename.
 pub(crate) fn collect_image_files(dir: &Path) -> Result<Vec<PathBuf>> {
-    crate::guard::check(dir).map_err(|e| DataError::io(dir, e))?;
-    let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
-        .map_err(|e| DataError::io(dir, e))?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| crate::guard::check(p).is_ok() && p.is_file() && is_image_path(p))
-        .collect();
+    let mut paths = matching_paths(dir, |p| p.is_file() && is_image_path(p))?;
     sort_paths_naturally(&mut paths);
     Ok(paths)
+}
+
+fn matching_paths(dir: &Path, include: impl Fn(&Path) -> bool) -> Result<Vec<PathBuf>> {
+    crate::guard::check(dir).map_err(|e| DataError::io(dir, e))?;
+    Ok(std::fs::read_dir(dir)
+        .map_err(|e| DataError::io(dir, e))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| crate::guard::check(p).is_ok() && include(p))
+        .collect())
 }
 
 fn find_frames_dir_or_self(ep_dir: &Path) -> Result<Option<Vec<PathBuf>>> {
@@ -250,63 +254,37 @@ pub(crate) fn find_log_file(ep_dir: &Path, explicit: Option<&Path>) -> Result<Op
         }
     }
     // Fallback: a unique .csv / .jsonl / .ndjson / .tsv file in ep_dir (excluding episodes.jsonl).
-    crate::guard::check(ep_dir).map_err(|e| DataError::io(ep_dir, e))?;
-    let mut candidates: Vec<PathBuf> = std::fs::read_dir(ep_dir)
-        .map_err(|e| DataError::io(ep_dir, e))?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| {
-            if crate::guard::check(p).is_err() || !p.is_file() {
-                return false;
-            }
-            let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if fname.eq_ignore_ascii_case("episodes.jsonl") {
-                return false;
-            }
-            p.extension().and_then(|s| s.to_str()).is_some_and(|e| {
+    let mut candidates = matching_paths(ep_dir, |p| {
+        p.is_file()
+            && !p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("episodes.jsonl"))
+            && p.extension().and_then(|s| s.to_str()).is_some_and(|e| {
                 matches!(e.to_ascii_lowercase().as_str(), "csv" | "tsv" | "jsonl" | "ndjson")
             })
-        })
-        .collect();
-    candidates.sort();
-    if candidates.len() == 1 { Ok(Some(candidates.remove(0))) } else { Ok(None) }
+    })?;
+    Ok(if candidates.len() == 1 { candidates.pop() } else { None })
 }
 
 pub(crate) struct RawEpisode {
     pub(crate) id: String,
     pub(crate) frame_paths: Vec<PathBuf>,
-    pub(crate) aligned_records: Vec<LogRecord>,
+    pub(crate) log: ParsedLog,
     pub(crate) meta_json: Option<String>,
-    pub(crate) dim_names: Option<Vec<String>>,
-    pub(crate) has_rewards: bool,
-    pub(crate) has_dones: bool,
 }
 
-pub(crate) fn load_single_episode_dir(
-    ep_dir: &Path,
-    cfg: &WorldImportConfig,
-    fallback_idx: usize,
-) -> Result<RawEpisode> {
+fn episode_frames(ep_dir: &Path) -> Result<Vec<PathBuf>> {
     crate::guard::check(ep_dir).map_err(|e| DataError::io(ep_dir, e))?;
-    let frames = find_frames_dir_or_self(ep_dir)?.ok_or_else(|| {
+    find_frames_dir_or_self(ep_dir)?.ok_or_else(|| {
         DataError::Format(format!(
             "no image frames found in episode directory {}",
             crate::paths::shown(ep_dir)
         ))
-    })?;
-    let log_path = find_log_file(ep_dir, cfg.log_file.as_deref())?.ok_or_else(|| {
-        DataError::Format(format!(
-            "no CSV or JSONL action log found in episode directory {}",
-            crate::paths::shown(ep_dir)
-        ))
-    })?;
-    let parsed = parse_action_log(&log_path, &cfg.mapping)?;
-    let aligned = align_records_to_frames(
-        &parsed.records,
-        frames.len(),
-        cfg.fps,
-        &cfg.mapping,
-        &crate::paths::shown(ep_dir),
-    )?;
+    })
+}
+
+fn episode_metadata(ep_dir: &Path, fallback_idx: usize) -> Result<(String, Option<String>)> {
     let raw_id = ep_dir.file_name().and_then(|s| s.to_str()).unwrap_or("");
     let id = sanitize_episode_id(raw_id, fallback_idx);
     let meta_path = ep_dir.join("meta.json");
@@ -315,28 +293,31 @@ pub(crate) fn load_single_episode_dir(
     } else {
         None
     };
-    Ok(RawEpisode {
-        id,
-        frame_paths: frames,
-        aligned_records: aligned,
-        meta_json,
-        dim_names: parsed.dim_names,
-        has_rewards: parsed.has_rewards,
-        has_dones: parsed.has_dones,
-    })
+    Ok((id, meta_json))
+}
+
+pub(crate) fn load_single_episode_dir(
+    ep_dir: &Path,
+    cfg: &WorldImportConfig,
+    fallback_idx: usize,
+) -> Result<RawEpisode> {
+    let frames = episode_frames(ep_dir)?;
+    let log_path = find_log_file(ep_dir, cfg.log_file.as_deref())?.ok_or_else(|| {
+        DataError::Format(format!(
+            "no CSV or JSONL action log found in episode directory {}",
+            crate::paths::shown(ep_dir)
+        ))
+    })?;
+    let parsed = parse_action_log(&log_path, &cfg.mapping)?;
+    let log = align_records_to_frames(parsed, frames.len(), cfg, &crate::paths::shown(ep_dir))?;
+    let (id, meta_json) = episode_metadata(ep_dir, fallback_idx)?;
+    Ok(RawEpisode { id, frame_paths: frames, log, meta_json })
 }
 
 fn list_sorted_subdirs(dir: &Path) -> Result<Vec<PathBuf>> {
-    crate::guard::check(dir).map_err(|e| DataError::io(dir, e))?;
-    let mut subdirs: Vec<PathBuf> = std::fs::read_dir(dir)
-        .map_err(|e| DataError::io(dir, e))?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| {
-            crate::guard::check(p).is_ok()
-                && p.is_dir()
-                && !p.file_name().and_then(|s| s.to_str()).is_some_and(|n| n.starts_with('.'))
-        })
-        .collect();
+    let mut subdirs = matching_paths(dir, |p| {
+        p.is_dir() && !p.file_name().and_then(|s| s.to_str()).is_some_and(|n| n.starts_with('.'))
+    })?;
     sort_paths_naturally(&mut subdirs);
     Ok(subdirs)
 }
@@ -360,18 +341,11 @@ pub(crate) fn finalize_raw_episodes(
     if raws.is_empty() {
         return Err(DataError::Format("no episodes found to import".into()));
     }
-    let has_rewards = raws.iter().any(|r| r.has_rewards);
-    let has_dones = raws.iter().any(|r| r.has_dones);
-    let ep_dim_names: Vec<_> = raws.iter().map(|r| r.dim_names.clone()).collect();
-    let logs: Vec<_> = raws.iter().map(|r| r.aligned_records.clone()).collect();
-
-    let (space, transitions) = resolve_action_space_and_transitions(
-        &logs,
-        &ep_dim_names,
-        cfg.action_space.as_ref(),
-        has_rewards,
-        has_dones,
-    )?;
+    let logs: Vec<_> = raws.iter().map(|r| &r.log).collect();
+    let has_rewards = logs.iter().any(|log| log.has_rewards);
+    let has_dones = logs.iter().any(|log| log.has_dones);
+    let (space, transitions) =
+        resolve_action_space_and_transitions(&logs, cfg.action_space.as_ref(), has_rewards, has_dones)?;
     let staged: Vec<_> = raws
         .into_iter()
         .zip(transitions)
@@ -395,6 +369,24 @@ pub fn import_frames_with_log(
     out_dir: &Path,
     cfg: &WorldImportConfig,
 ) -> Result<WorldImportReport> {
+    let raws = load_episodes(
+        src_dir,
+        cfg,
+        |d| looks_like_episode_dir(d, cfg.log_file.as_deref()),
+        |d, i| load_single_episode_dir(d, cfg, i),
+        "episode directories (frames + CSV/JSONL action log)",
+    )?;
+    finalize_raw_episodes(raws, out_dir, cfg)
+}
+
+// Prefer a single episode, then immediate children, then the episodes/ subfolder.
+fn load_episodes<T>(
+    src_dir: &Path,
+    cfg: &WorldImportConfig,
+    matches: impl Fn(&Path) -> Result<bool>,
+    load: impl Fn(&Path, usize) -> Result<T>,
+    description: &str,
+) -> Result<Vec<T>> {
     cfg.validate()?;
     crate::guard::check(src_dir).map_err(|e| DataError::io(src_dir, e))?;
     if !src_dir.is_dir() {
@@ -403,14 +395,14 @@ pub fn import_frames_with_log(
             std::io::Error::new(std::io::ErrorKind::NotFound, "source directory does not exist"),
         ));
     }
-    if looks_like_episode_dir(src_dir, cfg.log_file.as_deref())? {
-        return finalize_raw_episodes(vec![load_single_episode_dir(src_dir, cfg, 0)?], out_dir, cfg);
+    if matches(src_dir)? {
+        return Ok(vec![load(src_dir, 0)?]);
     }
 
     let collect_eps = |dir: &Path| -> Result<Vec<PathBuf>> {
         let mut out = Vec::new();
         for d in list_sorted_subdirs(dir)? {
-            if looks_like_episode_dir(&d, cfg.log_file.as_deref())? {
+            if matches(&d)? {
                 out.push(d);
             }
         }
@@ -422,17 +414,9 @@ pub fn import_frames_with_log(
         ep_dirs = collect_eps(&episodes_sub)?;
     }
     if ep_dirs.is_empty() {
-        return Err(DataError::Format(format!(
-            "no episode directories (frames + CSV/JSONL action log) found in {}",
-            crate::paths::shown(src_dir)
-        )));
+        return Err(DataError::Format(format!("no {description} found in {}", crate::paths::shown(src_dir))));
     }
-    let raws = ep_dirs
-        .iter()
-        .enumerate()
-        .map(|(i, d)| load_single_episode_dir(d, cfg, i))
-        .collect::<Result<Vec<_>>>()?;
-    finalize_raw_episodes(raws, out_dir, cfg)
+    ep_dirs.iter().enumerate().map(|(i, d)| load(d, i)).collect()
 }
 
 /// Canonical single-action discrete space synthesized by passive (action-free) importers.
@@ -451,13 +435,7 @@ pub(crate) fn passive_transitions(num_frames: usize) -> EpisodeTransitions {
 }
 
 fn load_single_passive_episode_dir(ep_dir: &Path, fallback_idx: usize) -> Result<StagedEpisode> {
-    crate::guard::check(ep_dir).map_err(|e| DataError::io(ep_dir, e))?;
-    let frames = find_frames_dir_or_self(ep_dir)?.ok_or_else(|| {
-        DataError::Format(format!(
-            "no image frames found in episode directory {}",
-            crate::paths::shown(ep_dir)
-        ))
-    })?;
+    let frames = episode_frames(ep_dir)?;
     if frames.len() < 2 {
         return Err(DataError::Format(format!(
             "episode directory {} has {} frame(s) (need at least 2)",
@@ -465,14 +443,7 @@ fn load_single_passive_episode_dir(ep_dir: &Path, fallback_idx: usize) -> Result
             frames.len()
         )));
     }
-    let raw_id = ep_dir.file_name().and_then(|s| s.to_str()).unwrap_or("");
-    let id = sanitize_episode_id(raw_id, fallback_idx);
-    let meta_path = ep_dir.join("meta.json");
-    let meta_json = if crate::guard::check(&meta_path).is_ok() && meta_path.is_file() {
-        Some(std::fs::read_to_string(&meta_path).map_err(|e| DataError::io(&meta_path, e))?)
-    } else {
-        None
-    };
+    let (id, meta_json) = episode_metadata(ep_dir, fallback_idx)?;
     let transitions = passive_transitions(frames.len());
     Ok(StagedEpisode { id, frame_paths: frames, transitions, meta_json })
 }
@@ -487,45 +458,13 @@ pub fn import_frames_passive(
     out_dir: &Path,
     cfg: &WorldImportConfig,
 ) -> Result<WorldImportReport> {
-    cfg.validate()?;
-    crate::guard::check(src_dir).map_err(|e| DataError::io(src_dir, e))?;
-    if !src_dir.is_dir() {
-        return Err(DataError::io(
-            src_dir,
-            std::io::Error::new(std::io::ErrorKind::NotFound, "source directory does not exist"),
-        ));
-    }
-
-    let staged = if find_frames_dir_or_self(src_dir)?.is_some() {
-        vec![load_single_passive_episode_dir(src_dir, 0)?]
-    } else {
-        let collect_passive_eps = |dir: &Path| -> Result<Vec<PathBuf>> {
-            let mut out = Vec::new();
-            for d in list_sorted_subdirs(dir)? {
-                if find_frames_dir_or_self(&d)?.is_some() {
-                    out.push(d);
-                }
-            }
-            Ok(out)
-        };
-        let mut ep_dirs = collect_passive_eps(src_dir)?;
-        let episodes_sub = src_dir.join("episodes");
-        if ep_dirs.is_empty() && crate::guard::check(&episodes_sub).is_ok() && episodes_sub.is_dir() {
-            ep_dirs = collect_passive_eps(&episodes_sub)?;
-        }
-        if ep_dirs.is_empty() {
-            return Err(DataError::Format(format!(
-                "no image frame directories found in {}",
-                crate::paths::shown(src_dir)
-            )));
-        }
-        ep_dirs
-            .iter()
-            .enumerate()
-            .map(|(i, d)| load_single_passive_episode_dir(d, i))
-            .collect::<Result<Vec<_>>>()?
-    };
-
+    let staged = load_episodes(
+        src_dir,
+        cfg,
+        |d| Ok(find_frames_dir_or_self(d)?.is_some()),
+        load_single_passive_episode_dir,
+        "image frame directories",
+    )?;
     let claim = crate::unfinished::claim(out_dir)?;
     let report = write_world_dataset_into(&staged, passive_action_space(), false, false, cfg, claim.dir())?;
     claim.finish()?;

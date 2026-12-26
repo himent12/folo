@@ -2,7 +2,8 @@
 
 use crate::error::{DataError, Result};
 use crate::world::dataset::EpisodeTransitions;
-use crate::world::import::log::{ActionLogMapping, LogRecord, RawAction, TimestampAlignMode};
+use crate::world::import::WorldImportConfig;
+use crate::world::import::log::{ParsedLog, RawAction, TimestampAlignMode};
 use crate::world::types::{ActionSpace, DoneFlag};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -70,17 +71,17 @@ fn is_generic_single_action_col(name: &str) -> bool {
 }
 
 fn compute_episode_permutations(
-    episode_dim_names: &[Option<Vec<String>>],
+    logs: &[&ParsedLog],
     canonical: Option<&[String]>,
     dim: usize,
     allow_generic_1d: bool,
 ) -> Result<Vec<Option<Vec<usize>>>> {
     let Some(canon) = canonical else {
-        return Ok(vec![None; episode_dim_names.len()]);
+        return Ok(vec![None; logs.len()]);
     };
-    let mut perms = Vec::with_capacity(episode_dim_names.len());
-    for (ep_idx, ep_names_opt) in episode_dim_names.iter().enumerate() {
-        let Some(ep_names) = ep_names_opt.as_deref() else {
+    let mut perms = Vec::with_capacity(logs.len());
+    for (ep_idx, log) in logs.iter().enumerate() {
+        let Some(ep_names) = log.dim_names.as_deref() else {
             perms.push(None);
             continue;
         };
@@ -100,13 +101,13 @@ fn compute_episode_permutations(
 ///
 /// For 1:1 index alignment, accepts either `num_frames - 1` records (one per transition) or `num_frames`
 /// records (one per frame, using the first `num_frames - 1` records).
-pub(crate) fn align_records_to_frames(
-    records: &[LogRecord],
+pub(super) fn align_records_to_frames(
+    mut log: ParsedLog,
     num_frames: usize,
-    fps: f32,
-    mapping: &ActionLogMapping,
+    cfg: &WorldImportConfig,
     context: &str,
-) -> Result<Vec<LogRecord>> {
+) -> Result<ParsedLog> {
+    let records = &mut log.records;
     if num_frames < 2 {
         return Err(DataError::Format(format!(
             "{context}: episode needs at least 2 frames, got {num_frames}"
@@ -116,18 +117,18 @@ pub(crate) fn align_records_to_frames(
         return Err(DataError::Format(format!("{context}: action log is empty")));
     }
     let num_transitions = num_frames - 1;
-    let all_have_ts = mapping.align_timestamps && records.iter().all(|r| r.timestamp_s.is_some());
+    let all_have_ts = cfg.mapping.align_timestamps && records.iter().all(|r| r.timestamp_s.is_some());
 
     if all_have_ts {
         let mut sorted: Vec<(f64, usize)> =
             records.iter().enumerate().map(|(i, r)| (r.timestamp_s.expect("checked"), i)).collect();
         sorted.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         let t0 = sorted[0].0;
-        let dt = 1.0 / (fps as f64);
+        let dt = 1.0 / (cfg.fps as f64);
         let mut out = Vec::with_capacity(num_transitions);
         for k in 0..num_transitions {
             let target_t = t0 + (k as f64) * dt;
-            let chosen = match mapping.timestamp_align {
+            let chosen = match cfg.mapping.timestamp_align {
                 TimestampAlignMode::Nearest => {
                     let pos = sorted.partition_point(|&(t, _)| t < target_t);
                     if pos == 0 {
@@ -147,11 +148,13 @@ pub(crate) fn align_records_to_frames(
             };
             out.push(records[chosen].clone());
         }
-        return Ok(out);
+        log.records = out;
+        return Ok(log);
     }
 
     if records.len() == num_transitions || records.len() == num_frames {
-        Ok(records[..num_transitions].to_vec())
+        records.truncate(num_transitions);
+        Ok(log)
     } else {
         Err(DataError::Format(format!(
             "{context}: expected {num_transitions} (or {num_frames}) action records for {num_frames} frames, got {}",
@@ -162,13 +165,12 @@ pub(crate) fn align_records_to_frames(
 
 /// Resolves a unified dataset-wide [`ActionSpace`] and builds [`EpisodeTransitions`] for every episode.
 pub(crate) fn resolve_action_space_and_transitions(
-    episode_logs: &[Vec<LogRecord>],
-    episode_dim_names: &[Option<Vec<String>>],
+    logs: &[&ParsedLog],
     explicit_space: Option<&ActionSpace>,
     has_rewards: bool,
     has_dones: bool,
 ) -> Result<(ActionSpace, Vec<EpisodeTransitions>)> {
-    if episode_logs.is_empty() {
+    if logs.is_empty() {
         return Err(DataError::Format("no episodes to import".into()));
     }
 
@@ -176,13 +178,13 @@ pub(crate) fn resolve_action_space_and_transitions(
         s.validate()?;
         let perms = match s {
             ActionSpace::Continuous { dim, names, .. } if names.len() == *dim => {
-                compute_episode_permutations(episode_dim_names, Some(names.as_slice()), *dim, true)?
+                compute_episode_permutations(logs, Some(names.as_slice()), *dim, true)?
             }
-            _ => vec![None; episode_logs.len()],
+            _ => vec![None; logs.len()],
         };
         (s.clone(), perms)
     } else {
-        infer_action_space(episode_logs, episode_dim_names)?
+        infer_action_space(logs)?
     };
 
     let name_to_idx: HashMap<String, u32> = match &space {
@@ -192,8 +194,9 @@ pub(crate) fn resolve_action_space_and_transitions(
         ActionSpace::Continuous { .. } => HashMap::new(),
     };
 
-    let mut all_transitions = Vec::with_capacity(episode_logs.len());
-    for (ep_idx, recs) in episode_logs.iter().enumerate() {
+    let mut all_transitions = Vec::with_capacity(logs.len());
+    for (ep_idx, log) in logs.iter().enumerate() {
+        let recs = &log.records;
         let ep_perm = perms.get(ep_idx).and_then(|p| p.as_deref());
         let mut actions_discrete =
             if space.is_discrete() { Vec::with_capacity(recs.len()) } else { Vec::new() };
@@ -290,10 +293,7 @@ pub(crate) fn resolve_action_space_and_transitions(
     Ok((space, all_transitions))
 }
 
-fn infer_action_space(
-    episode_logs: &[Vec<LogRecord>],
-    episode_dim_names: &[Option<Vec<String>>],
-) -> Result<(ActionSpace, Vec<Option<Vec<usize>>>)> {
+fn infer_action_space(logs: &[&ParsedLog]) -> Result<(ActionSpace, Vec<Option<Vec<usize>>>)> {
     let mut has_int = false;
     let mut has_name = false;
     let mut has_float = false;
@@ -301,8 +301,8 @@ fn infer_action_space(
     let mut max_int = 0u32;
     let mut seen_names: BTreeSet<String> = BTreeSet::new();
 
-    for recs in episode_logs {
-        for rec in recs {
+    for log in logs {
+        for rec in &log.records {
             match &rec.action {
                 RawAction::Int(id) => {
                     has_int = true;
@@ -351,14 +351,14 @@ fn infer_action_space(
                 "cannot mix scalar actions with vector actions across episodes".into(),
             ));
         }
-        let canonical = episode_dim_names.iter().find_map(|d| d.as_deref());
-        let perms = compute_episode_permutations(episode_dim_names, canonical, dim, false)?;
-        let space = infer_continuous_space(episode_logs, &perms, dim, canonical)?;
+        let canonical = logs.iter().find_map(|log| log.dim_names.as_deref());
+        let perms = compute_episode_permutations(logs, canonical, dim, false)?;
+        let space = infer_continuous_space(logs, &perms, dim, canonical)?;
         return Ok((space, perms));
     }
     if has_name {
         let names: Vec<String> = seen_names.into_iter().collect();
-        return Ok((ActionSpace::Discrete { names }, vec![None; episode_logs.len()]));
+        return Ok((ActionSpace::Discrete { names }, vec![None; logs.len()]));
     }
     if has_int {
         let count = (max_int as u64) + 1;
@@ -369,20 +369,21 @@ fn infer_action_space(
             )));
         }
         let names = (0..count as usize).map(|i| format!("action_{i}")).collect();
-        return Ok((ActionSpace::Discrete { names }, vec![None; episode_logs.len()]));
+        return Ok((ActionSpace::Discrete { names }, vec![None; logs.len()]));
     }
     Err(DataError::Format("no actions found in imported logs".into()))
 }
 
 fn infer_continuous_space(
-    episode_logs: &[Vec<LogRecord>],
+    logs: &[&ParsedLog],
     perms: &[Option<Vec<usize>>],
     dim: usize,
     dim_names: Option<&[String]>,
 ) -> Result<ActionSpace> {
     let mut low = vec![f32::INFINITY; dim];
     let mut high = vec![f32::NEG_INFINITY; dim];
-    for (ep_idx, recs) in episode_logs.iter().enumerate() {
+    for (ep_idx, log) in logs.iter().enumerate() {
+        let recs = &log.records;
         let ep_perm = perms.get(ep_idx).and_then(|p| p.as_deref());
         for rec in recs {
             match &rec.action {
