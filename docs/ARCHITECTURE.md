@@ -521,6 +521,8 @@ Their Workspace group has Overview, Datasets, Runs and Models. Tools has Benchma
 World Models and RL. Labeling opens with `G L` in Studio or `Ctrl+7` in Desktop (RL opens with `G E` or `Ctrl+9`). On phones Labeling stays under
 Datasets. Playground, World Models and RL share a phone tab with links to the sections the server supports.
 Search, keyboard shortcuts and a Dark → Light → System switch sit in the apps' title bars.
+Studio offers the sidebar command and its `[` shortcut only while the sidebar is on screen.
+In the phone layout, the bottom tab bar takes its place.
 
 ### FOLO Studio
 `web/`: TypeScript + Vite on fw, FOLO's own UI framework (`web/framework/`: JSX compiled at build time into

@@ -1,9 +1,10 @@
 // Responsive sidebar collapse state: auto-collapses below desktop without overwriting desktop preference.
-import { computed, signal } from 'fw';
+import { computed, MediaQuery, signal } from 'fw';
 import { media } from '$lib/design/tokens';
 import { prefs } from '$lib/prefs';
 
 class SidebarState {
+  #phone = new MediaQuery(media.phone);
   #narrow = signal(typeof matchMedia !== 'undefined' && matchMedia(media.upToDesktop).matches);
   #opened = signal(false);
   #collapsed = computed(() => (this.narrow ? !this.opened : prefs.sidebarCollapsed));
@@ -12,6 +13,7 @@ class SidebarState {
   get opened(): boolean { return this.#opened.get(); }
   set opened(v: boolean) { this.#opened.set(v); }
   get collapsed(): boolean { return this.#collapsed.get(); }
+  get visible(): boolean { return !this.#phone.current; }
   constructor() {
     if (typeof matchMedia === 'undefined') return;
     const mq = matchMedia(media.upToDesktop);

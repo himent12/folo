@@ -34,6 +34,7 @@ import { focusRoute, holdRouteFocus, isNewPage, landOn, routeFocusTarget } from 
 import { watched } from './runList';
 import { runEndMessage, runEnds } from './RunWatch';
 import { backPath, G_CHORD_MS, gChord, installShortcuts, shortcutList, showShortcuts } from './shortcuts';
+import ShortcutsDialog from './ShortcutsDialog';
 import Sidebar from './Sidebar';
 import SidebarLive from './SidebarLive';
 import { sidebar } from './sidebarState';
@@ -224,6 +225,36 @@ describe('CommandPalette entities, capabilities, async isolation & lifecycle', (
 
     stubMatchMedia((q) => q.includes('hover: none')); await openWith('o', '[role="option"]');
     expect([options().includes('Collapse sidebar'), document.querySelector('.palette footer'), document.querySelector('.palette kbd')]).toEqual([false, null, null]);
+  });
+
+  it('only offers sidebar actions where the sidebar is visible', () => {
+    stubHubMock(); stubDialog({ dispatchClose: true, scrollIntoView: true });
+    const visible = signal(false);
+    vi.spyOn(sidebar, 'visible', 'get').mockImplementation(() => visible.get());
+    const palette = mountPalette();
+    expect(offered('sidebar')).toBe(false);
+    expect(offered('shortcuts')).toBe(true);
+    visible.set(true); flush(); expect(offered('sidebar')).toBe(true);
+    visible.set(false); flush(); expect(offered('sidebar')).toBe(false);
+    palette.unmount();
+
+    const help = mountShell(() => <ShortcutsDialog open />);
+    expect(help.target.textContent).not.toContain('Collapse or expand the sidebar');
+    keyPrefs.singleKeys = false; flush();
+    expect(help.target.textContent).not.toContain('Collapse or expand the sidebar');
+    visible.set(true); flush();
+    expect(help.target.textContent).toContain('Collapse or expand the sidebar');
+    help.unmount();
+
+    keyPrefs.singleKeys = true;
+    defer(installShortcuts({ palette: vi.fn(), shortcuts: vi.fn() }));
+    const toggle = vi.spyOn(sidebar, 'toggle').mockImplementation(() => {});
+    visible.set(false);
+    expect(pressKey(window, '[').defaultPrevented).toBe(false);
+    expect(toggle).not.toHaveBeenCalled();
+    visible.set(true);
+    expect(pressKey(window, '[').defaultPrevented).toBe(true);
+    expect(toggle).toHaveBeenCalledOnce();
   });
 
   it('leaves candidate navigation and confirmation to the IME in the command palette', () => {
