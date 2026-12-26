@@ -67,8 +67,10 @@ pub(crate) fn load_for_inference<M: ModelIo>(file: &ModelFile, device: Device, d
     if dtype == DType::F16 && meta.fused && meta.dtype == FloatDType::F16 {
         let mut model = M::for_strict_load(meta, Purpose::Inference)?;
         model.io_to_dtype(DType::F16)?;
-        model.io_to_device(device)?;
+        // Keep the device check before decoding, but upload only the final F16 weights.
+        folo_core::backend::backend(device)?;
         model.io_load(file, LoadOptions::strict(Purpose::Inference))?;
+        model.io_to_device(device)?;
         return Ok(model);
     }
     // Fused and converted on the CPU, then uploaded once (fusing on the device would read every block back).

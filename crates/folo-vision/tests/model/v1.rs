@@ -348,6 +348,82 @@ fn v1_all_scales_params_golden_names_shapes_and_priors() {
 }
 
 #[test]
+fn fused_f16_uploads_each_tensor_once_without_changing_bits() -> folo_nn::Result<()> {
+    use std::sync::{Arc, Mutex};
+
+    use folo_core::backend::{Backend, View, register_backend};
+    use folo_core::{CpuStorage, Device, DeviceStorage, Layout, Result, Storage, f16};
+
+    // A storage-only device. Loading must need neither device copies nor compute.
+    #[derive(Default)]
+    struct Uploads(Mutex<Vec<usize>>);
+    impl Backend for Uploads {
+        fn name(&self) -> &'static str {
+            "uploads"
+        }
+        fn upload(&self, device: Device, data: &CpuStorage) -> Result<Storage> {
+            self.0.lock().unwrap().push(data.as_bytes().len());
+            Ok(Storage::Device(DeviceStorage::new(device, data.dtype(), data.len(), data.clone())))
+        }
+        fn download(&self, src: View<'_>) -> Result<CpuStorage> {
+            let Storage::Device(buf) = src.storage else { unreachable!() };
+            assert_eq!(src.layout.contiguous_range(), Some(0..buf.len()));
+            Ok(buf.downcast_ref::<CpuStorage>().unwrap().clone())
+        }
+        fn full(&self, _: Device, _: DType, _: usize, _: f64) -> Result<Storage> {
+            unreachable!()
+        }
+        fn copy_strided(&self, _: View<'_>) -> Result<Storage> {
+            unreachable!()
+        }
+        fn copy_into(&self, _: &mut Storage, _: &Layout, _: View<'_>) -> Result<()> {
+            panic!("unexpected device copy while loading fused F16 weights")
+        }
+        fn cast(&self, _: View<'_>, _: DType) -> Result<Storage> {
+            unreachable!()
+        }
+    }
+
+    let mut model = v1_model("n", 3);
+    model.fuse()?;
+    model.to_dtype(DType::F16)?;
+    model.set_coco_fit(true);
+    // Include all binary16 encodings, including both zeros, subnormals and NaN payloads.
+    let w = model.parameters().into_iter().find(|t| t.numel() >= 65_536).unwrap();
+    let values = (0..=u16::MAX).cycle().take(w.numel()).map(f16::from_bits).collect();
+    init::copy_(&w, &Tensor::from_vec(values, w.dims())?)?;
+    let mut bytes = Vec::new();
+    folo_nn::io::write_weights(&mut bytes, &model.metadata()?, &model)?;
+    let file = ModelFile::from_bytes(bytes)?;
+    let dev = Device::Gpu(71);
+    let backend = Arc::new(Uploads::default());
+    register_backend(dev, backend.clone())?;
+
+    // An unregistered target still fails first. A strict load failure needs no uploads.
+    let mut empty = Vec::new();
+    folo_nn::io::safetensors::write(&mut empty, Some(&file.metadata().to_map()), &[])?;
+    let empty = ModelFile::from_bytes(empty)?;
+    let load = |d| FoloModel::from_file_for_inference(&empty, d, DType::F16);
+    assert!(matches!(
+        load(Device::Gpu(72)),
+        Err(folo_nn::Error::Core(folo_core::Error::BackendNotRegistered(_)))
+    ));
+    assert!(matches!(load(dev), Err(folo_nn::Error::Load(msg)) if msg.contains("missing")));
+    assert!(backend.0.lock().unwrap().is_empty());
+
+    let loaded = FoloModel::from_file_for_inference(&file, dev, DType::F16)?;
+    assert!(loaded.is_fused() && !loaded.is_training() && loaded.coco_fit());
+    let uploads = backend.0.lock().unwrap();
+    let expected_bytes: usize = file.tensor_infos().iter().map(|t| 2 * t.numel()).sum();
+    assert_eq!((uploads.len(), uploads.iter().sum::<usize>()), (file.tensor_infos().len(), expected_bytes));
+    for (name, t) in loaded.state() {
+        assert_eq!((t.device(), t.dtype()), (dev, DType::F16));
+        assert!(t.to_cpu_storage()?.as_bytes() == file.tensor(&name)?.to_cpu_storage()?.as_bytes(), "{name}");
+    }
+    Ok(())
+}
+
+#[test]
 fn v1_backward_fuse_io_transfer_and_cpu_decode_batch_parity() {
     // Forward/backward smoke
     let m_tr = v1_model("n", 80);
