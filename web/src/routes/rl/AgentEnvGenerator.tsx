@@ -1,7 +1,7 @@
 // Step 2A of RL Studio: generate a tailored batch of RL environments with Codex, Antigravity, or Claude Code.
 import CircleAlert from '$icons/circle-alert';
 import Sparkles from '$icons/sparkles';
-import { computed, css, For, signal } from 'fw';
+import { computed, css, effect, For, signal } from 'fw';
 import { ApiError } from '$lib/api/client';
 import { hub } from '$lib/api/index';
 import type { GenerateRlEnvsResponse, LabelAgent, RlBaseModel } from '$lib/api/types';
@@ -39,10 +39,11 @@ const SPREAD_OPTIONS: { value: DifficultySpread; label: string }[] = [
 
 export default function AgentEnvGenerator(props: {
   baseModel: RlBaseModel | null;
+  selectedIds: readonly string[];
   agents: readonly LabelAgent[] | undefined;
   agentsError: unknown;
   retryAgents: () => void;
-  onGenerated: (res: GenerateRlEnvsResponse) => void;
+  onGenerated: (res: GenerateRlEnvsResponse, autoSelect: boolean) => void;
 }) {
   const choice = new AgentChoice(() => props.agents);
   const goal = signal('');
@@ -51,6 +52,18 @@ export default function AgentEnvGenerator(props: {
   const busy = signal(false);
   const genErr = signal<unknown>(null);
   const lastRes = signal<GenerateRlEnvsResponse | null>(null);
+
+  // A base switch (even away and back) or leaving Studio retires this form's requests.
+  const baseId = computed(() => props.baseModel?.id);
+  let revision = 0;
+  effect(() => {
+    void baseId.get();
+    void hub.epoch;
+    busy.set(false);
+    genErr.set(null);
+    lastRes.set(null);
+    return () => { revision++; };
+  });
 
   const parsedCount = computed(() => {
     const raw = String(countText.get() ?? '').trim();
@@ -84,6 +97,8 @@ export default function AgentEnvGenerator(props: {
   async function generate() {
     const req = choice.request(), base = props.baseModel, n = parsedCount.peek();
     if (!req || !base || n === null || busy.peek()) return;
+    const form = revision, epoch = hub.epoch, selection = props.selectedIds;
+    const current = () => form === revision && epoch === hub.epoch;
     busy.set(true);
     genErr.set(null);
     try {
@@ -94,13 +109,18 @@ export default function AgentEnvGenerator(props: {
         count: n,
         difficulty_spread: spread.peek(),
       });
+      if (epoch !== hub.epoch) return;
+      // Each gallery edit replaces the ID array. Always show saved batches, but keep newer picks.
+      const autoSelect = current() && selection === props.selectedIds;
+      props.onGenerated(res, autoSelect);
+      if (!current()) return;
       lastRes.set(res);
-      props.onGenerated(res);
-      toast.success(`Generated ${count(res.envs.length, 'RL environment')}`, `Selected automatically for ${base.name}.`);
+      toast.success(`Generated ${count(res.envs.length, 'RL environment')}`,
+        autoSelect ? `Selected automatically for ${base.name}.` : 'Saved to the gallery. Your selection is unchanged.');
     } catch (err) {
-      genErr.set(err);
+      if (current()) genErr.set(err);
     } finally {
-      busy.set(false);
+      if (current()) busy.set(false);
     }
   }
 

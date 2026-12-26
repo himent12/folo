@@ -91,9 +91,11 @@ export default function Rl() {
     return list.find((r) => !isRlTerminal(r.status)) ?? null;
   });
 
-  function onGenerated(res: GenerateRlEnvsResponse) {
-    const newIds = res.envs.map((e) => e.id);
-    selectedEnvIds.set((prev) => [...new Set([...newIds, ...prev])]);
+  function onGenerated(res: GenerateRlEnvsResponse, autoSelect: boolean) {
+    if (autoSelect) {
+      const newIds = res.envs.map((e) => e.id);
+      selectedEnvIds.set((prev) => [...new Set([...newIds, ...prev])]);
+    }
     envs.refresh();
   }
 
@@ -174,6 +176,7 @@ export default function Rl() {
                 />
                 <AgentEnvGenerator
                   baseModel={selectedBase.get()}
+                  selectedIds={selectedEnvIds.get()}
                   agents={agents.data}
                   agentsError={agents.error}
                   retryAgents={() => agents.refresh()}
