@@ -311,7 +311,10 @@ folo serve                      # http://127.0.0.1:7878
   In Studio or Desktop, open **World Models → Datasets** and select a recording. Frame zero is the starting
   state. Move the slider to see which action led to each frame, the reward and whether the episode ended.
   **Return** adds up rewards for the whole episode. If a page, episode or frame fails to load, retry it in place.
-  To train a model on the dataset, choose **New world run**. With a model ready, click or tab to the live frame in
+  To train a model on the dataset, choose **New world run**. In Desktop, a red border marks an invalid
+  frame size or cloud time limit. **UniPC-2** is available in both the run form and Playground.
+  If a run’s diagnostics fail to load, choose **Retry** to fetch its metrics again without restarting training.
+  With a model ready, click or tab to the live frame in
   **Playground** to use the action keys. Press **Escape** to return focus to **Keyboard controls**.
   If **Previous frame** appears, the image is from the step shown in the warning. **Retry frame** tries
   to display the current step again without advancing the simulation. On a phone, **Back to frame**

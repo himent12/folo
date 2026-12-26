@@ -421,17 +421,22 @@ impl FoloApp {
                 if !newly_terminal.is_empty() {
                     this.refresh_world_models(cx);
                 }
-                if let Some(sel_id) = this.world.selected_run_id.clone() {
-                    let sel_finished = newly_terminal.iter().any(|id| id == &sel_id);
-                    let sel_active = this
+                // An unselected run can still have an older cached or in-flight snapshot.
+                for id in newly_terminal {
+                    if this.world.run_metrics.contains_key(&id)
+                        || this.world.selected_run_id.as_deref() == Some(id.as_str())
+                    {
+                        this.refresh_world_run_metrics(&id, cx);
+                    }
+                }
+                if let Some(id) = this.world.selected_run_id.clone()
+                    && this
                         .world
                         .runs
                         .ready()
-                        .and_then(|l| l.runs.iter().find(|r| r.id == sel_id))
-                        .is_some_and(|r| r.status.is_active());
-                    if sel_finished || sel_active {
-                        this.refresh_world_run_metrics(&sel_id, cx);
-                    }
+                        .is_some_and(|list| list.runs.iter().any(|r| r.id == id && r.status.is_active()))
+                {
+                    this.refresh_world_run_metrics(&id, cx);
                 }
             },
         );
@@ -439,11 +444,15 @@ impl FoloApp {
 
     /// Refreshes `world_run_metrics` for `run_id` in place without flashing a loading skeleton.
     pub(crate) fn refresh_world_run_metrics(&mut self, run_id: &str, cx: &mut Context<Self>) {
-        if !self.world_on()
-            || self.hold_loading
-            || matches!(self.world.run_metrics.get(run_id), Some(Load::Loading))
+        if !self.world_on() || self.hold_loading {
+            return;
+        }
+        if matches!(self.world.run_metrics.get(run_id), Some(Load::Loading))
             || self.world.metrics_polling.contains(run_id)
         {
+            // A completion can arrive during either an initial read or a background refresh.
+            // Coalesce the requests, since no later poll is guaranteed for a finished run.
+            self.world.metrics_refresh_queued.insert(run_id.to_string());
             return;
         }
         self.fetch_world_run_metrics(run_id, true, cx);

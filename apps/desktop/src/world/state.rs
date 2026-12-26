@@ -182,6 +182,7 @@ pub struct WorldState {
     pub busy_runs: HashSet<String>,
     pub runs_polling: bool,
     pub metrics_polling: HashSet<String>,
+    pub metrics_refresh_queued: HashSet<String>,
     pub metrics_seq: u64,
     pub metrics_ticket: HashMap<String, u64>,
 
@@ -236,6 +237,7 @@ impl Default for WorldState {
             busy_runs: HashSet::new(),
             runs_polling: false,
             metrics_polling: HashSet::new(),
+            metrics_refresh_queued: HashSet::new(),
             metrics_seq: 0,
             metrics_ticket: HashMap::new(),
             selected_model_detail_id: None,

@@ -2,7 +2,7 @@
 
 use std::sync::atomic::Ordering;
 
-use folo_ui::ScaledPixels;
+use folo_ui::{Primitive, ScaledPixels};
 
 use crate::api::{ApiError, Backend, FEATURE_WORLD_MODELS, WorldAction, WorldActionSpace, WorldOdeSolver};
 use crate::app::test_helpers::{
@@ -252,6 +252,7 @@ fn world_playground_solver_picker_reaches_unipc2_and_fits_compact_and_wide() {
         other => panic!("expected discrete action space, got {other:?}"),
     });
     let focus = h.theme(|t| t.focus);
+    let live_frame = h.read(|t| t.world.session_frame.as_ref().unwrap().image.clone());
 
     // Check horizontal and vertical layout fit across compact, standard, and wide viewports.
     for (w, h_px, single_settings_row, label) in [
@@ -262,6 +263,21 @@ fn world_playground_solver_picker_reaches_unipc2_and_fits_compact_and_wide() {
         h.resize(w, h_px);
         h.frame();
         assert_sprites_unclipped(sprites_in(h.scene(), |_| true), Some(w), label);
+        let image = h
+            .scene()
+            .primitives
+            .iter()
+            .find_map(|p| match p {
+                Primitive::Image(image) if std::sync::Arc::ptr_eq(&image.image, &live_frame) => Some(image),
+                _ => None,
+            })
+            .expect("live World frame should be painted");
+        let top = sp(image.bounds.origin.y);
+        let bottom = sp(image.bounds.bottom());
+        assert!(
+            top >= sp(image.clip.origin.y).max(0.) - 1. && bottom <= sp(image.clip.bottom()).min(h_px) + 1.,
+            "{label}: live image at {top}..{bottom} is clipped"
+        );
 
         let mut focus_bounds = |key: &str| {
             h.drive_frame(|t, win, cx| {

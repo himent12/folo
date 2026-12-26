@@ -169,7 +169,7 @@ impl Backend for WorldSpyBackend {
         if self.fail_next_run_metrics.swap(false, Ordering::SeqCst) {
             return Err(ApiError::new("internal", "Metrics temporarily unavailable"));
         }
-        if let Some(ov) = self.metrics_override.lock().unwrap().clone() {
+        if let Some(ov) = self.metrics_override.lock().unwrap().take() {
             return Ok(ov);
         }
         self.inner.world_run_metrics(id)

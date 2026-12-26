@@ -465,6 +465,40 @@ fn world_run_diagnostics_failed_metrics_shows_retry_and_recovers() {
 }
 
 #[test]
+fn completion_during_a_background_read_updates_cached_metrics_after_switching_runs() {
+    let (api, mut h) = open_world_spy(true, WorldTab::Runs);
+    let id = "wrun_c303";
+    let mut runs = api.inner.world_runs().unwrap();
+    let run = runs.runs.iter_mut().find(|r| r.id == id).unwrap();
+    assert!(run.status.is_active());
+    run.status = RunStatus::Completed;
+    let mut stale = api.inner.world_run_metrics(id).unwrap();
+    let final_len = stale.epochs.len();
+    assert!(final_len > 1);
+    stale.epochs.truncate(1);
+
+    h.act_settle(|t, cx| t.world_select_run("wrun_b202".into(), cx));
+    let release = CallGate::hold(&api.metrics_gate, &mut h, |t, cx| {
+        t.refresh_world_run_metrics(id, cx);
+    });
+    let before = api.metrics_poll_count.load(Ordering::SeqCst);
+    *api.metrics_override.lock().unwrap() = Some(stale);
+    *api.runs_override.lock().unwrap() = Some(runs);
+    h.step_cx(1, |t, cx| t.poll_world_active_runs(cx));
+    assert!(h.upd(|t| t.world.metrics_refresh_queued.contains(id)));
+    h.step_cx(1, |t, cx| t.refresh_world_run_metrics(id, cx));
+    assert_eq!(api.metrics_poll_count.load(Ordering::SeqCst), before);
+    release.send(()).unwrap();
+    h.settle();
+    assert_eq!(api.metrics_poll_count.load(Ordering::SeqCst), before + 1);
+    h.check(|t| {
+        t.world.run_metrics[id].ready().unwrap().epochs.len() == final_len
+            && t.world.metrics_refresh_queued.is_empty()
+            && t.world.metrics_polling.is_empty()
+    });
+}
+
+#[test]
 fn world_run_metrics_retry_coordinates_with_loading_selection_refresh_and_delete() {
     let (api, mut h) = open_world_spy(true, WorldTab::Runs);
     let run_a = "wrun_c303".to_string();
@@ -488,36 +522,43 @@ fn world_run_metrics_retry_coordinates_with_loading_selection_refresh_and_delete
     );
     assert_eq!(api.metrics_poll_count.load(Ordering::SeqCst), polls0 + 1);
 
-    // Second retry and live poll while Loading must both no-op.
+    // Second retry while Loading no-ops; live poll while Loading queues a follow-up refresh
+    // without issuing an immediate duplicate request.
     h.step_cx(1, |t, cx| {
         t.retry_world_run_metrics("wrun_c303", cx);
         t.refresh_world_run_metrics("wrun_c303", cx);
     });
     assert_eq!(api.metrics_poll_count.load(Ordering::SeqCst), polls0 + 1);
+    assert!(h.upd(|t| t.world.metrics_refresh_queued.contains(&run_a)));
 
     // Switching to wrun_b202 while wrun_c303's retry is gated loads wrun_b202 independently without leak.
     let mut b_metrics = api.inner.world_run_metrics(&run_b).unwrap();
     b_metrics.epochs.truncate(1);
     let a_metrics = api.inner.world_run_metrics(&run_a).unwrap();
-    assert_ne!(a_metrics.epochs.len(), b_metrics.epochs.len());
+    let mut a_stale = a_metrics.clone();
+    a_stale.epochs.truncate(2);
+    assert!(a_metrics.epochs.len() > a_stale.epochs.len() && a_stale.epochs.len() > b_metrics.epochs.len());
     *api.metrics_override.lock().unwrap() = Some(b_metrics.clone());
     h.step_cx(1, |t, cx| t.world_select_run(run_b.clone(), cx));
     assert_eq!(
         h.upd(|t| t.world.run_metrics.get(&run_b).and_then(|l| l.ready()).map(|m| m.epochs.len())),
         Some(1)
     );
-    *api.metrics_override.lock().unwrap() = Some(a_metrics.clone());
+    // Releasing wrun_c303's retry lands a_stale, then immediately fires the queued follow-up refresh
+    // so final epochs are never dropped when a run finishes mid-load.
+    let before_release = api.metrics_poll_count.load(Ordering::SeqCst);
+    *api.metrics_override.lock().unwrap() = Some(a_stale);
     release_retry.send(()).unwrap();
     h.settle();
+    assert_eq!(api.metrics_poll_count.load(Ordering::SeqCst), before_release + 1);
     assert_eq!(
         h.read(|t| (
             t.world.run_metrics.get(&run_a).and_then(|l| l.ready()).map(|m| m.epochs.len()),
             t.world.run_metrics.get(&run_b).and_then(|l| l.ready()).map(|m| m.epochs.len()),
+            t.world.metrics_refresh_queued.is_empty(),
         )),
-        (Some(a_metrics.epochs.len()), Some(1))
+        (Some(a_metrics.epochs.len()), Some(1), true)
     );
-    *api.metrics_override.lock().unwrap() = None;
-
     // 2. Older failing live poll finishing after user clicks Retry cannot clobber Load::Loading or Ready.
     h.act_settle(|t, cx| t.world_select_run(run_a.clone(), cx));
     h.mutate_frame(|t| {
@@ -549,8 +590,10 @@ fn world_run_metrics_retry_coordinates_with_loading_selection_refresh_and_delete
     let release_deleted_retry = CallGate::hold(&api.metrics_gate, &mut h, |t, cx| {
         t.retry_world_run_metrics("wrun_b202", cx);
     });
+    h.step_cx(1, |t, cx| t.refresh_world_run_metrics(&run_b, cx));
     h.step_cx(1, |t, cx| t.world_delete_run(run_b.clone(), cx));
     assert!(h.upd(|t| !t.world.run_metrics.contains_key(&run_b)));
+    assert!(h.upd(|t| !t.world.metrics_refresh_queued.contains(&run_b)));
     release_deleted_retry.send(()).unwrap();
     h.settle();
     assert!(
