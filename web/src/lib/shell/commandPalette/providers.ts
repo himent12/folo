@@ -70,8 +70,10 @@ export function buildPaletteItems(src: PaletteItemSources): Item[] {
     { id: 'world-rl', group: 'Actions', label: 'Open RL Lab', match: ['Reinforcement learning', 'Train a policy', 'Omni', 'Policy replay'], icon: Globe, run: go('/world?tab=rl') },
     { id: 'theme', group: 'Actions', label: `Switch theme (now ${prefs.theme})`, match: ['Toggle theme', 'Dark theme', 'Light theme'], icon: SunMoon, run: () => prefs.cycleTheme() },
     ...themeCommands(),
-    ...(src.touchOnly ? [] : [
+    ...(src.touchOnly || !sidebar.visible ? [] : [
       { id: 'sidebar', group: 'Actions', label: sidebar.collapsed ? 'Expand sidebar' : 'Collapse sidebar', keys: '[', icon: PanelLeft, run: () => sidebar.toggle() },
+    ]),
+    ...(src.touchOnly ? [] : [
       { id: 'shortcuts', group: 'Actions', label: 'Keyboard shortcuts', keys: '?', icon: Keyboard, run: () => src.onshortcuts() },
     ]),
     ...SETTINGS_SECTIONS.filter(([id]) => !(src.touchOnly && id === 'shortcuts') && (id !== 'cloud' || src.cloud)).map(([id, label, match]): Item => ({

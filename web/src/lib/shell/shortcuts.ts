@@ -129,7 +129,7 @@ export function installShortcuts(h: ShortcutHandlers): () => void {
       const back = backPath(router.route);
       if (back && atRest(document.activeElement) && !hasOpenPopover() && !document.querySelector('[aria-expanded="true"][aria-haspopup]')) (e.preventDefault(), router.go(back));
     } else if (e.key === '?') { if (!touchOnly()) (e.preventDefault(), h.shortcuts()); }
-    else if (e.key === '[') (e.preventDefault(), sidebar.toggle());
+    else if (e.key === '[' && sidebar.visible) (e.preventDefault(), sidebar.toggle());
     else if (k === 'n') (e.preventDefault(), router.go('/runs/new'));
   };
 

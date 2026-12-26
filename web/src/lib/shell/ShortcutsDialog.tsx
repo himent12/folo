@@ -5,13 +5,15 @@ import Dialog from '$lib/ui/Dialog';
 import Kbd from '$lib/ui/Kbd';
 import { keyPrefs } from '$lib/ui/keyPrefs';
 import { shortcutList } from './shortcuts';
+import { sidebar } from './sidebarState';
 
 export default function ShortcutsDialog(props: { open?: boolean }) {
   const open = bindable(props, 'open', false);
+  const available = computed(() => sidebar.visible ? shortcutList : shortcutList.filter((s) => s.keys !== '['));
   const working = computed(() =>
-    keyPrefs.singleKeys ? shortcutList : shortcutList.filter((s) => !s.single || s.also).map((s) => (s.single && s.also ? { ...s, keys: s.also, also: undefined } : s)),
+    keyPrefs.singleKeys ? available.get() : available.get().filter((s) => !s.single || s.also).map((s) => (s.single && s.also ? { ...s, keys: s.also, also: undefined } : s)),
   );
-  const off = computed(() => (keyPrefs.singleKeys ? [] : shortcutList.filter((s) => s.single).map((s) => ({ ...s, also: undefined }))));
+  const off = computed(() => (keyPrefs.singleKeys ? [] : available.get().filter((s) => s.single).map((s) => ({ ...s, also: undefined }))));
   const groups = computed(() => [...new Set(working.get().map((s) => s.group))]);
 
   return (
