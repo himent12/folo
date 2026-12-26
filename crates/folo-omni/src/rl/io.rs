@@ -6,8 +6,8 @@
 //! [`load_omni_actor_critic_from_bytes`] are 100% `wasm32-unknown-unknown`-clean; native file
 //! helpers are gated behind `#[cfg(not(target_arch = "wasm32"))]`.
 
+use folo_core::Device;
 use folo_core::rng::Rng;
-use folo_core::{DType, Device};
 use folo_data::world::ActionSpace;
 use folo_nn::Module;
 use folo_nn::io::{CustomMetadata, FileKind, FileMetadata, FoloFile, TaskKind, write_weights_any};
@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{OmniError, Result, ensure_omni};
 
 use super::config::{OmniActorCriticConfig, OmniRlFeatureMode};
+use super::dist::to_cpu_f32_vec;
 use super::model::{OmniActorCritic, validate_action_space_compat};
 use super::returns::ReturnNormalizer;
 
@@ -116,6 +117,17 @@ impl OmniActorCriticMeta {
     }
 }
 
+fn build_file_metadata(
+    model: &OmniActorCritic,
+    action_space: &ActionSpace,
+    metrics: Option<serde_json::Value>,
+    caller: &str,
+) -> Result<FileMetadata> {
+    validate_action_space_compat(&model.config().action, action_space, caller)?;
+    let meta = OmniActorCriticMeta::from_model(model, action_space)?;
+    Ok(FileMetadata::from(meta.to_custom_metadata(FileKind::Weights, metrics)?))
+}
+
 /// Serialise `model` (live actor, live critics, target critics, config, action space, and
 /// [`ReturnNormalizer`] state) into an in-memory `.folo` (`folo.task = "omni-rl"`) buffer (`wasm32`-safe).
 pub fn write_omni_actor_critic_to_bytes(
@@ -123,10 +135,7 @@ pub fn write_omni_actor_critic_to_bytes(
     action_space: &ActionSpace,
     metrics: Option<serde_json::Value>,
 ) -> Result<Vec<u8>> {
-    validate_action_space_compat(&model.config().action, action_space, "write_omni_actor_critic_to_bytes")?;
-    let meta = OmniActorCriticMeta::from_model(model, action_space)?;
-    let cm = meta.to_custom_metadata(FileKind::Weights, metrics)?;
-    let fm = FileMetadata::from(cm);
+    let fm = build_file_metadata(model, action_space, metrics, "write_omni_actor_critic_to_bytes")?;
     let mut buf = Vec::new();
     write_weights_any(&mut buf, &fm, model)?;
     Ok(buf)
@@ -218,20 +227,12 @@ fn validate_header_shapes(file: &FoloFile, cfg: &OmniActorCriticConfig) -> Resul
 
 fn validate_model_tensors_finite(model: &OmniActorCritic) -> Result<()> {
     for nt in model.named_tensors() {
-        if !nt.tensor.dtype().is_float() {
-            continue;
-        }
-        let t = if nt.tensor.dtype() == DType::F32 {
-            nt.tensor.clone()
-        } else {
-            nt.tensor.to_dtype(DType::F32)?
-        };
-        let vals = t.to_vec::<f32>()?;
-        if !vals.iter().all(|v| v.is_finite()) {
-            return Err(OmniError::Invalid(format!(
+        if nt.tensor.dtype().is_float() {
+            ensure_omni!(
+                to_cpu_f32_vec(&nt.tensor)?.iter().all(|v| v.is_finite()),
                 "omni-rl tensor `{}` contains non-finite value (NaN or Inf)",
                 nt.name
-            )));
+            );
         }
     }
     Ok(())
@@ -259,11 +260,11 @@ mod native {
 
     use folo_core::Device;
     use folo_data::world::ActionSpace;
-    use folo_nn::io::{FileKind, FileMetadata, FoloFile, save_weights_any};
+    use folo_nn::io::{FoloFile, save_weights_any};
 
-    use super::{OmniActorCriticMeta, load_from_opened_file, parse_meta_from_file};
+    use super::{OmniActorCriticMeta, build_file_metadata, load_from_opened_file, parse_meta_from_file};
     use crate::error::Result;
-    use crate::rl::model::{OmniActorCritic, validate_action_space_compat};
+    use crate::rl::model::OmniActorCritic;
 
     /// Save an [`OmniActorCritic`] atomically to a `.folo` (`folo.task = "omni-rl"`) file.
     pub fn save_omni_actor_critic(
@@ -272,10 +273,8 @@ mod native {
         action_space: &ActionSpace,
         metrics: Option<serde_json::Value>,
     ) -> Result<()> {
-        validate_action_space_compat(&model.config().action, action_space, "save_omni_actor_critic")?;
-        let meta = OmniActorCriticMeta::from_model(model, action_space)?;
-        let cm = meta.to_custom_metadata(FileKind::Weights, metrics)?;
-        save_weights_any(path, &FileMetadata::from(cm), model)?;
+        let fm = build_file_metadata(model, action_space, metrics, "save_omni_actor_critic")?;
+        save_weights_any(path, &fm, model)?;
         Ok(())
     }
 

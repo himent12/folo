@@ -8,28 +8,12 @@
 use folo_data::Image;
 use serde::{Deserialize, Serialize};
 
-use crate::error::{OmniError, Result, ensure_omni};
+use super::super::helpers::validate_rgb24_image;
+use crate::error::{OmniError, Result, check_prob_f32, check_unit_open_lo_f32, ensure_omni};
 
 /// Minimum target channel standard deviation below which a channel is treated as flat/constant
 /// during [`VenueColorCalibrator::fit`] (preventing division by zero or noise amplification).
 const MIN_CHANNEL_STD: f64 = 1e-3;
-
-pub(crate) fn validate_rgb_image(image: &Image, caller: &str) -> Result<usize> {
-    let (w, h) = (image.width as usize, image.height as usize);
-    ensure_omni!(w > 0 && h > 0, "{caller}: image dimensions {w}x{h} must be non-zero");
-    let pixels = w
-        .checked_mul(h)
-        .ok_or_else(|| OmniError::Invalid(format!("{caller}: image pixel count {w}x{h} overflows usize")))?;
-    let expected = pixels
-        .checked_mul(3)
-        .ok_or_else(|| OmniError::Invalid(format!("{caller}: image byte size {w}x{h}x3 overflows usize")))?;
-    ensure_omni!(
-        image.data.len() == expected,
-        "{caller}: image buffer has {} bytes, expected {expected} ({w}x{h}x3)",
-        image.data.len()
-    );
-    Ok(pixels)
-}
 
 /// Per-channel RGB photometric summary (`mean`, `std`) in normalized `[0.0, 1.0]` space.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -49,16 +33,8 @@ impl VenueColorProfile {
     /// Validate that all `mean` and `std` values are finite in `[0.0, 1.0]`.
     pub fn validate(&self) -> Result<()> {
         for c in 0..3 {
-            let m = self.mean[c];
-            let s = self.std[c];
-            ensure_omni!(
-                m.is_finite() && (0.0..=1.0).contains(&m),
-                "VenueColorProfile: mean[{c}] ({m}) must be finite in [0.0, 1.0]"
-            );
-            ensure_omni!(
-                s.is_finite() && (0.0..=1.0).contains(&s),
-                "VenueColorProfile: std[{c}] ({s}) must be finite in [0.0, 1.0]"
-            );
+            check_prob_f32("VenueColorProfile", &format!("mean[{c}]"), self.mean[c])?;
+            check_prob_f32("VenueColorProfile", &format!("std[{c}]"), self.std[c])?;
         }
         Ok(())
     }
@@ -70,7 +46,7 @@ impl VenueColorProfile {
         let mut total_pixels: u64 = 0;
 
         for (idx, frame) in frames.iter().enumerate() {
-            let px = validate_rgb_image(frame, &format!("VenueColorProfile::from_frames[{idx}]"))?;
+            let px = validate_rgb24_image(frame, &format!("VenueColorProfile::from_frames[{idx}]"))?;
             total_pixels = total_pixels.checked_add(px as u64).ok_or_else(|| {
                 OmniError::Invalid("VenueColorProfile::from_frames: total pixel count overflows u64".into())
             })?;
@@ -157,10 +133,7 @@ impl VenueColorCalibrator {
         max_gain: f32,
     ) -> Result<Self> {
         source.validate()?;
-        ensure_omni!(
-            blend_alpha.is_finite() && blend_alpha > 0.0 && blend_alpha <= 1.0,
-            "VenueColorCalibrator::fit: blend_alpha ({blend_alpha}) must be finite in (0.0, 1.0]"
-        );
+        check_unit_open_lo_f32("VenueColorCalibrator::fit", "blend_alpha", blend_alpha)?;
         ensure_omni!(
             max_gain.is_finite() && max_gain >= 1.0,
             "VenueColorCalibrator::fit: max_gain ({max_gain}) must be finite and >= 1.0"
@@ -239,7 +212,7 @@ impl VenueColorCalibrator {
 
     /// Apply the precomputed `3 × 256` `u8` LUT to a single RGB [`Image`].
     pub fn apply(&self, frame: &Image) -> Result<Image> {
-        validate_rgb_image(frame, "VenueColorCalibrator::apply")?;
+        validate_rgb24_image(frame, "VenueColorCalibrator::apply")?;
         let mut data = vec![0u8; frame.data.len()];
         let [lut_r, lut_g, lut_b] = &self.lut;
         for (dst, src) in data.as_chunks_mut::<3>().0.iter_mut().zip(frame.data.as_chunks::<3>().0) {

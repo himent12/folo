@@ -113,22 +113,7 @@ impl OmniReflexRunner {
         })
     }
 
-    /// Enable world-prior-guided multi-object tracking ([`OmniTracker`]) on host-decoded detections.
-    pub fn with_tracker(mut self, cfg: OmniTrackConfig) -> Result<Self> {
-        self.tracker = Some(OmniTracker::new(cfg)?);
-        Ok(self)
-    }
-
-    /// Enable, reconfigure, or disable (`None`) the attached [`OmniTracker`].
-    pub fn set_tracker(&mut self, cfg: Option<OmniTrackConfig>) -> Result<()> {
-        self.tracker = cfg.map(OmniTracker::new).transpose()?;
-        Ok(())
-    }
-
-    /// Borrow the attached [`OmniTracker`], if tracking is enabled.
-    pub fn tracker(&self) -> Option<&OmniTracker> {
-        self.tracker.as_ref()
-    }
+    super::stream_runner_common_methods!();
 
     /// Supply anticipated detections from a System-2 pass to guide the attached [`OmniTracker`] on
     /// the next [`Self::step`] (no-op when tracking is disabled).
@@ -161,97 +146,26 @@ impl OmniReflexRunner {
         self.plans.refusal()
     }
 
-    /// Toggle World -> Vision [`crate::PredictiveFusionGate`] blending of cached priors.
-    pub fn set_use_predictive_fusion(&mut self, on: bool) {
-        self.use_predictive_fusion = on;
-    }
-
-    /// Active incoming-frame resize policy (default [`OmniResizePolicy::Strict`]).
-    pub fn resize_policy(&self) -> OmniResizePolicy {
-        self.resize_policy
-    }
-
-    /// Update the incoming-frame resize policy for arbitrary-resolution video streams.
-    pub fn set_resize_policy(&mut self, policy: OmniResizePolicy) {
-        self.resize_policy = policy;
-    }
-
-    /// Builder-style setter for the incoming-frame resize policy.
-    pub fn with_resize_policy(mut self, policy: OmniResizePolicy) -> Self {
-        self.resize_policy = policy;
-        self
-    }
-
-    /// Active predictive fusion reliability gating policy.
-    pub fn reliability_policy(&self) -> &FusionReliabilityPolicy {
-        &self.reliability_policy
-    }
-
-    /// Update and validate the active predictive fusion reliability gating policy.
-    pub fn set_reliability_policy(&mut self, policy: FusionReliabilityPolicy) -> Result<()> {
-        policy.validate()?;
-        self.reliability_policy = policy;
-        Ok(())
-    }
-
-    /// Builder-style setter for the predictive fusion reliability gating policy.
-    pub fn with_reliability_policy(mut self, policy: FusionReliabilityPolicy) -> Self {
-        self.reliability_policy = policy;
-        self
-    }
-
     /// Number of frames elapsed since the last [`Self::set_world_prior`] refresh.
     pub fn prior_age_frames(&self) -> u64 {
         self.prior_age_frames
     }
 
-    /// Active NMS configuration.
-    pub fn nms_config(&self) -> &NmsConfig {
-        &self.nms
-    }
-
-    /// Update the active NMS configuration.
-    pub fn set_nms_config(&mut self, nms: NmsConfig) {
-        self.nms = nms;
-    }
-
-    /// Builder-style setter validating and enabling/configuring the opt-in streaming scene-cut guard.
-    pub fn with_scene_cut_guard(mut self, cfg: SceneCutGuardConfig) -> Result<Self> {
-        self.set_scene_cut_guard(cfg)?;
-        Ok(self)
-    }
-
-    /// Validate and update the active [`SceneCutGuardConfig`].
-    pub fn set_scene_cut_guard(&mut self, cfg: SceneCutGuardConfig) -> Result<()> {
-        self.cut_guard.set_config(cfg)
-    }
-
-    /// Active [`SceneCutGuardConfig`].
-    pub fn scene_cut_guard_config(&self) -> &SceneCutGuardConfig {
-        self.cut_guard.config()
-    }
-
-    /// Scene-cut event triggered on the most recent committed step, if any.
-    pub fn last_scene_cut(&self) -> Option<SceneCutEvent> {
-        self.cut_guard.last_cut()
-    }
-
-    /// Total automatic scene-cut resets triggered since creation or the last manual [`Self::reset`].
-    pub fn scene_cut_count(&self) -> usize {
-        self.cut_guard.cut_count()
+    pub(super) fn clear_temporal_state(&mut self) {
+        self.prev_n3 = None;
+        self.cached_prior = None;
+        self.cached_memory = None;
+        self.prior_age_frames = 0;
+        self.surprise_tracker.reset();
+        if let Some(ref mut trk) = self.tracker {
+            trk.reset();
+        }
     }
 
     /// Clear temporal `prev_n3`, cached world prior/memory, tracker state, scene-cut history/counters,
     /// and reset `frame_index` to `0`.
     pub fn reset(&mut self) {
-        self.prev_n3 = None;
-        self.cached_prior = None;
-        self.cached_memory = None;
-        if let Some(ref mut trk) = self.tracker {
-            trk.reset();
-        }
-        self.prior_age_frames = 0;
-        self.surprise_tracker.reset();
+        self.clear_temporal_state();
         self.frame_index = 0;
         self.cut_guard.reset();
     }
@@ -270,6 +184,20 @@ impl OmniReflexRunner {
         self.prev_n3 = prev_n3;
     }
 
+    fn encode_reflex_frame<M: OmniModel>(
+        model: &M,
+        frame: &Image,
+        device: Device,
+        dtype: DType,
+        caller: &str,
+    ) -> Result<Tensor> {
+        if model.omni_model().config().pixel_perception {
+            Ok(folo_world::image_to_neg_one_tensor(frame, device, dtype)?)
+        } else {
+            encode_single_frame(model, frame, device, dtype, caller)
+        }
+    }
+
     /// Seed `prev_n3` directly from `frame` using pure perception (`encoder -> neck`), e.g. after a
     /// System-2 [`super::TemporalDetectEngine`] tick on a model with `object_prior = false`.
     pub fn seed_prev_n3_from_frame<M: OmniModel>(&mut self, model: &M, frame: &Image) -> Result<()> {
@@ -278,26 +206,25 @@ impl OmniReflexRunner {
             self.prev_n3 = None;
             return Ok(());
         }
-        let device = omni.device();
-        let dtype = omni.weight_dtype();
+        let (device, dtype) = (omni.device(), omni.weight_dtype());
         let (prepared_frame, _) = prepare_frame_for_policy(
             frame,
             omni.config().image_size,
             self.resize_policy,
             "OmniReflexRunner::seed_prev_n3_from_frame",
         )?;
-        let frame_in = if omni.config().pixel_perception {
-            folo_world::image_to_neg_one_tensor(&prepared_frame, device, dtype)?
-        } else {
-            encode_single_frame(model, &prepared_frame, device, dtype, "OmniReflexRunner::seed_prev_n3")?
-        };
+        let frame_in = Self::encode_reflex_frame(
+            model,
+            &prepared_frame,
+            device,
+            dtype,
+            "OmniReflexRunner::seed_prev_n3",
+        )?;
         let _ng = no_grad();
-        let n3 = with_autocast(false, || -> Result<Tensor> {
+        self.prev_n3 = Some(with_autocast(false, || -> Result<Tensor> {
             let pyr = omni.encoder.forward_neck_inputs_opt(&frame_in, false)?;
-            let n3 = omni.neck.forward_n3_only(&pyr)?;
-            ensure_tight_dense(&n3)
-        })?;
-        self.prev_n3 = Some(n3);
+            ensure_tight_dense(&omni.neck.forward_n3_only(&pyr)?)
+        })?);
         Ok(())
     }
 
@@ -357,14 +284,7 @@ impl OmniReflexRunner {
         let eval = self.cut_guard.evaluate_at(frame, self.frame_index)?;
         let ev = eval.event();
         if ev.is_some() {
-            self.prev_n3 = None;
-            self.cached_prior = None;
-            self.cached_memory = None;
-            self.prior_age_frames = 0;
-            self.surprise_tracker.reset();
-            if let Some(ref mut trk) = self.tracker {
-                trk.reset();
-            }
+            self.clear_temporal_state();
         }
         self.cut_guard.commit(frame, eval);
         self.advance_external_frame();
@@ -520,11 +440,7 @@ impl OmniReflexRunner {
         let h_dyn = img_h / ds_dyn;
         let w_dyn = img_w / ds_dyn;
 
-        let frame_in = if omni.config().pixel_perception {
-            folo_world::image_to_neg_one_tensor(frame, device, dtype)?
-        } else {
-            encode_single_frame(model, frame, device, dtype, "OmniReflexRunner::step")?
-        };
+        let frame_in = Self::encode_reflex_frame(model, frame, device, dtype, "OmniReflexRunner::step")?;
         let stale_prior = !clear_temporal && self.is_prior_stale(omni);
         let prior_in = if clear_temporal || stale_prior {
             None
@@ -584,13 +500,7 @@ impl OmniReflexRunner {
             })?;
 
         if clear_temporal {
-            self.cached_prior = None;
-            self.cached_memory = None;
-            self.prior_age_frames = 0;
-            self.surprise_tracker.reset();
-            if let Some(ref mut trk) = self.tracker {
-                trk.reset();
-            }
+            self.clear_temporal_state();
         }
         self.prev_n3 = next_n3;
         let tracks = self

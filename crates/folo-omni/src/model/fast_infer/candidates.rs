@@ -99,6 +99,23 @@ pub(crate) fn slice_candidate_prefix(
 }
 
 #[inline]
+pub(crate) fn checked_candidate_count(host: &[u32], num_anchors: usize, label: &str) -> Result<usize> {
+    let n = host[0] as usize;
+    ensure_omni!(n <= num_anchors, "{label}: {n} candidates for {num_anchors} anchors");
+    Ok(n)
+}
+
+#[inline]
+pub(crate) fn candidate_tail_slice(
+    cands_u32: &Tensor,
+    n: usize,
+    cap: usize,
+    row_words: usize,
+) -> Result<Option<Tensor>> {
+    (n > cap).then(|| Ok(cands_u32.narrow(1, row_words, DETECT_RECORD_WORDS * (n - cap))?)).transpose()
+}
+
+#[inline]
 pub(crate) fn decode_cands_with_tail(
     head: &[u32],
     tail: Option<&[u32]>,
@@ -250,44 +267,40 @@ mod tests {
 
     use super::decode_candidate_records_host;
 
+    fn make_record(anchor: u32, class: u32, score: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> [u32; 7] {
+        [anchor, class, score.to_bits(), x1.to_bits(), y1.to_bits(), x2.to_bits(), y2.to_bits()]
+    }
+
     #[test]
     fn class_cutoffs_preserve_inclusive_scores_and_head_specific_ranking() {
-        let record = |anchor: u32, class: u32, score: f32| {
-            [anchor, class, score.to_bits(), 0, 0, 1f32.to_bits(), 1f32.to_bits()]
-        };
-        let records = [record(1, 1, 0.125), record(0, 0, 0.75)].concat();
+        let records =
+            [make_record(1, 1, 0.125, 0., 0., 1., 1.), make_record(0, 0, 0.75, 0., 0., 1., 1.)].concat();
         let mut nms = NmsConfig {
             conf: 0.5,
             max_det: 1,
             per_class_conf: Some([(0, 0.8), (1, 0.125)].into()),
             conf_inclusive: true,
-            ..NmsConfig::default()
+            ..Default::default()
         };
         assert!(super::supports_candidate_config(&nms, 0.0, None));
         let o2m = super::decode_one_image_records(&records, HeadMode::O2m, &nms, 0);
-        assert_eq!(o2m.len(), 1);
-        assert_eq!((o2m[0].class, o2m[0].score), (1, 0.125));
+        assert!(o2m.len() == 1 && (o2m[0].class, o2m[0].score) == (1, 0.125));
         assert!(super::decode_one_image_records(&records, HeadMode::O2o, &nms, 0).is_empty());
         nms.conf_inclusive = false;
         assert!(super::decode_one_image_records(&records, HeadMode::O2m, &nms, 0).is_empty());
         nms.max_det = 2;
-        assert_eq!(
-            super::decode_one_image_records(
-                &[record(2, 2, 0.6), record(1, 1, 0.2)].concat(),
-                HeadMode::O2o,
-                &nms,
-                0,
-            )
-            .len(),
-            2
-        );
+        let recs2 = [make_record(2, 2, 0.6, 0., 0., 1., 1.), make_record(1, 1, 0.2, 0., 0., 1., 1.)].concat();
+        assert_eq!(super::decode_one_image_records(&recs2, HeadMode::O2o, &nms, 0).len(), 2);
     }
 
     #[test]
     fn unsupported_class_cutoffs_stay_on_the_reference_path() {
         for threshold in [0., f32::from_bits(2), -0.1, 1.1, f32::INFINITY, f32::NAN] {
-            let nms = NmsConfig::default().with_per_class_conf([(1, threshold)].into());
-            assert!(!super::supports_candidate_config(&nms, 0.5, None));
+            assert!(!super::supports_candidate_config(
+                &NmsConfig::default().with_per_class_conf([(1, threshold)].into()),
+                0.5,
+                None
+            ));
         }
     }
 
@@ -298,52 +311,32 @@ mod tests {
         let head = Some(HeadMode::O2m);
         let mut nms = NmsConfig { conf: 0.7, per_class_conf: Some([(0, 0.15)].into()), ..Default::default() };
         for alpha in [0.01, 0.99, 1.0] {
-            assert!(!eligible(&nms, alpha, head));
-            assert!(eligible(&nms, alpha, None));
+            assert!(!eligible(&nms, alpha, head) && eligible(&nms, alpha, None));
         }
         for alpha in [-1.0, f32::NAN, f32::INFINITY, 1.1] {
             assert!(!eligible(&nms, alpha, None));
         }
-        assert!(eligible(&NmsConfig::default(), 0.01, None));
-        assert!(eligible(&nms, 0.5, head));
+        assert!(eligible(&NmsConfig::default(), 0.01, None) && eligible(&nms, 0.5, head));
         assert!(!eligible(&NmsConfig { conf: f32::MIN_POSITIVE.sqrt(), ..Default::default() }, 0.5, head));
         nms.conf_inclusive = true;
-        assert!(!eligible(&nms, 0.5, head));
-        assert!(eligible(&nms, 0.0, head));
+        assert!(!eligible(&nms, 0.5, head) && eligible(&nms, 0.0, head));
         nms.conf_inclusive = false;
         for kind in [NmsKind::SoftLinear, NmsKind::MatrixLinear] {
             nms.nms_kind = kind;
-            assert!(!eligible(&nms, 0.5, head));
-            assert!(eligible(&nms, 0.5, Some(HeadMode::O2o)));
+            assert!(!eligible(&nms, 0.5, head) && eligible(&nms, 0.5, Some(HeadMode::O2o)));
         }
     }
 
     #[test]
     fn decode_one_image_records_applies_dfl_margin_near_borders() {
-        // Pre-margin box [-3, -2, 6, 7] shrinks by 4 px to [1, 2, 2, 3] (< 4x4 near border).
-        let rec_small = [
-            0u32,
-            1,
-            0.9f32.to_bits(),
-            (-3.0f32).to_bits(),
-            (-2.0f32).to_bits(),
-            6.0f32.to_bits(),
-            7.0f32.to_bits(),
-        ];
-        // Pre-margin box [0, 0, 5, 5] shrinks symmetrically by min(4, (5 - 0.5) / 2) = 2.25 px per
-        // side, preserving a 0.5 px minimum extent around center (2.5, 2.5) -> [2.25, 2.25, 2.75, 2.75].
-        let rec_collapsed = [
-            1u32,
-            0,
-            0.8f32.to_bits(),
-            0.0f32.to_bits(),
-            0.0f32.to_bits(),
-            5.0f32.to_bits(),
-            5.0f32.to_bits(),
-        ];
-        let records = [rec_small, rec_collapsed].concat();
-        let nms = NmsConfig { conf: 0.25, iou: 0.5, ..NmsConfig::default() };
-        let dets = super::decode_one_image_records(&records, HeadMode::O2m, &nms, 4);
+        let records =
+            [make_record(0, 1, 0.9, -3., -2., 6., 7.), make_record(1, 0, 0.8, 0., 0., 5., 5.)].concat();
+        let dets = super::decode_one_image_records(
+            &records,
+            HeadMode::O2m,
+            &NmsConfig { conf: 0.25, iou: 0.5, ..Default::default() },
+            4,
+        );
         assert_eq!(dets.len(), 2);
         assert_eq!(dets[0].bbox, folo_vision::boxes::Xyxy::new(1.0, 2.0, 2.0, 3.0));
         assert_eq!(dets[1].bbox, folo_vision::boxes::Xyxy::new(2.25, 2.25, 2.75, 2.75));
@@ -351,8 +344,10 @@ mod tests {
 
     #[test]
     fn decode_candidate_records_host_rejects_mismatched_len() {
-        let err = decode_candidate_records_host(&[0u32; 5], 1, 8, 1, HeadMode::O2m, &NmsConfig::default(), 0);
-        assert!(err.is_err());
+        assert!(
+            decode_candidate_records_host(&[0u32; 5], 1, 8, 1, HeadMode::O2m, &NmsConfig::default(), 0)
+                .is_err()
+        );
     }
 
     #[test]
@@ -370,14 +365,17 @@ mod tests {
         let num_anchors = anchors_cpu.len();
         let box_raw = Tensor::zeros_with([1, 4 * reg_max, num_anchors], folo_core::DType::F32, dev).unwrap();
         let mut cls_data = vec![-10.0f32; num_classes * num_anchors];
-        cls_data[5] = 0.0f32;
-        cls_data[num_anchors + 5] = 2.0f32.powi(-22);
+        (cls_data[5], cls_data[num_anchors + 5]) = (0.0, 2.0f32.powi(-22));
         let cls_raw =
             Tensor::from_vec(cls_data, [1, num_classes, num_anchors]).unwrap().to_device(dev).unwrap();
         let iou_raw = Tensor::zeros_with([1, 1, num_anchors], folo_core::DType::F32, dev).unwrap();
-
-        let nms = NmsConfig { conf: 0.25, iou: 0.45, ..NmsConfig::default() };
-        let alpha = 0.5f32;
+        let nms = NmsConfig { conf: 0.25, iou: 0.45, ..Default::default() };
+        let calibrated = NmsConfig {
+            conf: 0.7,
+            conf_inclusive: true,
+            per_class_conf: Some([(0, 0.5)].into()),
+            ..nms.clone()
+        };
         let mut dense_head = folo_vision::model::v2::HeadOutputV2 {
             box_raw: box_raw.clone(),
             cls_raw: cls_raw.clone(),
@@ -390,18 +388,12 @@ mod tests {
             num_classes,
         };
         let anchors_t = super::super::cached_omni_anchors_tensor(dev, pixel_hw, &strides).unwrap();
-        let calibrated = NmsConfig {
-            conf: 0.7,
-            conf_inclusive: true,
-            per_class_conf: Some([(0, 0.5)].into()),
-            ..nms.clone()
-        };
         for dfl_margin in [0u32, 4] {
             dense_head.anchors.dfl_margin = dfl_margin;
             for (cfg, floor, exact) in
                 [(&nms, nms.conf, false), (&calibrated, calibrated.candidate_conf_for(HeadMode::O2m), true)]
             {
-                let dense = dense_head.detections(cfg, alpha).unwrap().pop().unwrap();
+                let dense = dense_head.detections(cfg, 0.5).unwrap().pop().unwrap();
                 let cands = super::gpu_detect_candidates_in_plan(
                     &box_raw,
                     &cls_raw,
@@ -410,7 +402,7 @@ mod tests {
                     reg_max,
                     num_classes,
                     floor,
-                    alpha,
+                    0.5,
                 )
                 .unwrap()
                 .expect("GPU detect_candidates supported");
@@ -419,16 +411,15 @@ mod tests {
                         .unwrap()
                         .pop()
                         .unwrap();
-                assert_eq!(dense.len(), 1);
-                assert_eq!(sparse.len(), dense.len());
-                assert_eq!(sparse[0].class, 0);
-                assert_eq!(sparse[0].class, dense[0].class);
-                assert_eq!(sparse[0].bbox, dense[0].bbox, "dfl_margin={dfl_margin} bbox mismatch");
-                if exact {
-                    assert_eq!(sparse[0].score, dense[0].score);
+                assert_eq!(
+                    (dense.len(), sparse.len(), sparse[0].class, dense[0].class, sparse[0].bbox),
+                    (1, 1, 0, 0, dense[0].bbox)
+                );
+                assert!(if exact {
+                    sparse[0].score == dense[0].score
                 } else {
-                    assert!((sparse[0].score - dense[0].score).abs() < 1e-6);
-                }
+                    (sparse[0].score - dense[0].score).abs() < 1e-6
+                });
             }
         }
     }

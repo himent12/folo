@@ -49,12 +49,15 @@ impl DiffBottleneckAttnBlock {
         Ok(Self { norm, attn })
     }
 
+    fn forward_residual(&self, x: &Tensor, run: impl FnOnce(&Tensor) -> Result<Tensor>) -> Result<Tensor> {
+        let h = group_norm_film_act_infer(&self.norm, x, None, None, NormAct::None)?;
+        let out = run(&h)?;
+        Ok(match_dtype(x, out.dtype())?.add(&out)?)
+    }
+
     /// Run `x + diff_attn(norm(x), rope2d)` on `[B, C, H, W]`.
     pub fn forward(&self, x: &Tensor, rope2d: &RoPE2d) -> Result<Tensor> {
-        let h = group_norm_film_act_infer(&self.norm, x, None, None, NormAct::None)?;
-        let out = self.forward_attn_2d(&h, rope2d)?;
-        let x_cast = match_dtype(x, out.dtype())?;
-        Ok(x_cast.add(&out)?)
+        self.forward_residual(x, |h| self.forward_attn_2d(h, rope2d))
     }
 
     /// Run `x + diff_attn_windowed(norm(x), rope2d, window, shift)` on `[B, C, H, W]`.
@@ -76,10 +79,7 @@ impl DiffBottleneckAttnBlock {
         if h_in <= window && w_in <= window {
             return self.forward(x, rope2d);
         }
-        let h = group_norm_film_act_infer(&self.norm, x, None, None, NormAct::None)?;
-        let out = self.forward_attn_2d_windowed(&h, rope2d, window, shift)?;
-        let x_cast = match_dtype(x, out.dtype())?;
-        Ok(x_cast.add(&out)?)
+        self.forward_residual(x, |h| self.forward_attn_2d_windowed(h, rope2d, window, shift))
     }
 
     fn forward_attn_2d(&self, x: &Tensor, rope2d: &RoPE2d) -> Result<Tensor> {
@@ -113,8 +113,8 @@ impl DiffBottleneckAttnBlock {
         let mut cur = if pad_h > 0 || pad_w > 0 { x.pad(&[(0, pad_h), (0, pad_w)], 0.0)? } else { x.clone() };
         let shift_h = if nh > 1 { shift } else { 0 };
         let shift_w = if nw > 1 { shift } else { 0 };
-        cur = cyclic_roll_neg(&cur, 2, shift_h, hp)?;
-        cur = cyclic_roll_neg(&cur, 3, shift_w, wp)?;
+        cur = cyclic_roll(&cur, 2, shift_h, hp, false)?;
+        cur = cyclic_roll(&cur, 3, shift_w, wp, false)?;
 
         let n_win = b * nh * nw;
         let win_tokens = window * window;
@@ -133,8 +133,8 @@ impl DiffBottleneckAttnBlock {
             .reshape([b, nh, nw, window, window, c])?
             .permute([0, 5, 1, 3, 2, 4])?
             .reshape([b, c, hp, wp])?;
-        out = cyclic_roll_pos(&out, 2, shift_h, hp)?;
-        out = cyclic_roll_pos(&out, 3, shift_w, wp)?;
+        out = cyclic_roll(&out, 2, shift_h, hp, true)?;
+        out = cyclic_roll(&out, 3, shift_w, wp, true)?;
         if pad_h > 0 {
             out = out.narrow(2, 0, h)?;
         }
@@ -193,7 +193,7 @@ impl DiffBottleneckAttnBlock {
         let v_dt = v.dtype();
         let lam = self.attn.lambda()?.reshape([1, 1, 1, 1])?;
 
-        let ctx_f32 = if attn_mask.is_none() && vd.is_multiple_of(dk) && dk <= FLASH_ATTN_MAX_HEAD_DIM {
+        let ctx_f32 = if can_flash {
             folo_core::with_autocast(false, || -> Result<Tensor> {
                 let q_c = match_dtype(&q, DType::F32)?.contiguous()?;
                 let k_c = match_dtype(&k, DType::F32)?.contiguous()?;
@@ -315,18 +315,12 @@ fn safe_softmax_last(scores: &Tensor) -> Result<Tensor> {
     Ok(has_valid.where_cond(&safe.softmax(-1)?, &zero)?)
 }
 
-fn cyclic_roll_neg(x: &Tensor, dim: usize, shift: usize, len: usize) -> Result<Tensor> {
+fn cyclic_roll(x: &Tensor, dim: usize, shift: usize, len: usize, positive: bool) -> Result<Tensor> {
     if shift == 0 {
         return Ok(x.clone());
     }
-    Ok(Tensor::cat(&[x.narrow(dim, shift, len - shift)?, x.narrow(dim, 0, shift)?], dim)?)
-}
-
-fn cyclic_roll_pos(x: &Tensor, dim: usize, shift: usize, len: usize) -> Result<Tensor> {
-    if shift == 0 {
-        return Ok(x.clone());
-    }
-    Ok(Tensor::cat(&[x.narrow(dim, len - shift, shift)?, x.narrow(dim, 0, len - shift)?], dim)?)
+    let split = if positive { len - shift } else { shift };
+    Ok(Tensor::cat(&[x.narrow(dim, split, len - split)?, x.narrow(dim, 0, split)?], dim)?)
 }
 
 fn arange_f32(len: usize, device: folo_core::Device) -> Result<Tensor> {
@@ -360,32 +354,28 @@ fn build_window_attn_mask(
         let num_win = nh * nw;
         let r_idx = arange_f32(hp, device)?;
         let c_idx = arange_f32(wp, device)?;
-        let real_h = cyclic_roll_neg(&r_idx.neg()?.gt_scalar(-(h as f32))?, 0, shift_h, hp)?;
-        let real_w = cyclic_roll_neg(&c_idx.neg()?.gt_scalar(-(w as f32))?, 0, shift_w, wp)?;
+        let real_h = cyclic_roll(&r_idx.neg()?.gt_scalar(-(h as f32))?, 0, shift_h, hp, false)?;
+        let real_w = cyclic_roll(&c_idx.neg()?.gt_scalar(-(w as f32))?, 0, shift_w, wp, false)?;
         let real_2d = real_h.reshape([hp, 1])?.mul(&real_w.reshape([1, wp])?)?;
         let wrap_h = r_idx.gt_scalar((hp - shift_h) as f32 - 0.5)?;
         let wrap_w = c_idx.gt_scalar((wp - shift_w) as f32 - 0.5)?;
         let reg_raw = wrap_h.reshape([hp, 1])?.mul_scalar(2.0)?.add(&wrap_w.reshape([1, wp])?)?;
         let neg_one = Tensor::full_with([1], -1.0, DType::F32, device)?;
         let reg_2d = real_2d.where_cond(&reg_raw, &neg_one)?;
-        let win_reg = reg_2d
-            .reshape([nh, window, nw, window])?
-            .permute([0, 2, 1, 3])?
-            .reshape([num_win, win_tokens])?;
-        let win_real = real_2d
-            .reshape([nh, window, nw, window])?
-            .permute([0, 2, 1, 3])?
-            .reshape([num_win, win_tokens])?;
+        let to_win = |t: &Tensor| -> Result<Tensor> {
+            Ok(t.reshape([nh, window, nw, window])?.permute([0, 2, 1, 3])?.reshape([num_win, win_tokens])?)
+        };
+        let win_reg = to_win(&reg_2d)?;
+        let win_real = to_win(&real_2d)?;
         let q_reg = win_reg.reshape([num_win, 1, win_tokens, 1])?;
         let k_reg = win_reg.reshape([num_win, 1, 1, win_tokens])?;
         let same_reg = q_reg.sub(&k_reg)?.abs()?.neg()?.gt_scalar(-0.5)?;
         let both_real = win_real
             .reshape([num_win, 1, win_tokens, 1])?
             .mul(&win_real.reshape([num_win, 1, 1, win_tokens])?)?;
-        let allowed = same_reg.mul(&both_real)?;
         let zero = Tensor::zeros_with([1], DType::F32, device)?;
         let neg_inf = Tensor::full_with([1], f32::NEG_INFINITY as f64, DType::F32, device)?;
-        let mask_1 = allowed.where_cond(&zero, &neg_inf)?;
+        let mask_1 = same_reg.mul(&both_real)?.where_cond(&zero, &neg_inf)?;
         if b == 1 { Ok(mask_1) } else { Ok(Tensor::cat(&vec![mask_1; b], 0)?) }
     })
 }

@@ -15,10 +15,94 @@ use crate::model::{ActionForecastSampling, FoloOmniModel, FuturePyramid, OmniPer
 
 use super::{OmniModel, cast_dtype_device, check_tensor_spec};
 
+/// Convert a flat planar `[-1.0, 1.0]` `F32` slice of `[B, 3, H, W]` frames into RGB [`Image`]s.
+pub(crate) fn neg_one_f32_slice_to_images(vals: &[f32], h: usize, w: usize) -> Vec<Image> {
+    let plane = h * w;
+    let stride = 3 * plane;
+    vals.chunks_exact(stride)
+        .map(|chunk| {
+            let (r, rest) = chunk.split_at(plane);
+            let (g, bl) = rest.split_at(plane);
+            let mut rgb = vec![0u8; stride];
+            for i in 0..plane {
+                rgb[i * 3] = neg_one_to_u8(r[i]);
+                rgb[i * 3 + 1] = neg_one_to_u8(g[i]);
+                rgb[i * 3 + 2] = neg_one_to_u8(bl[i]);
+            }
+            Image { width: w as u32, height: h as u32, data: rgb }
+        })
+        .collect()
+}
+
+/// Validate a `[B, 3, H, W]` `[-1.0, 1.0]` tensor, transfer to CPU `F32` once, and decode into RGB [`Image`]s.
+pub(crate) fn tensor_neg_one_batch_to_images(frames: &Tensor, caller: &str) -> Result<Vec<Image>> {
+    let (b, c, h, w) = frames.dims4().map_err(|_| {
+        OmniError::Invalid(format!("{caller}: expected [B, 3, H, W], got {:?}", frames.dims()))
+    })?;
+    ensure_omni!(b > 0 && c == 3 && h > 0 && w > 0, "{caller}: invalid shape [{b}, {c}, {h}, {w}]");
+    let vals = frames.to_dtype(DType::F32)?.to_device(Device::Cpu)?.to_vec::<f32>()?;
+    Ok(neg_one_f32_slice_to_images(&vals, h, w))
+}
+
 /// Canonical bit pattern for finite `f32` `ForwardPlans` keys (normalizes `-0.0` to `+0.0`).
 #[inline]
 pub(crate) fn canonical_f32_bits(v: f32) -> u32 {
     if v == 0.0 { 0.0f32.to_bits() } else { v.to_bits() }
+}
+
+/// Validate that an RGB24 buffer of `byte_len` bytes has positive `(width, height)` and exact
+/// `width * height * 3` length, returning `width * height` pixel count.
+pub(crate) fn validate_rgb24_dims_len(
+    byte_len: usize,
+    width: u32,
+    height: u32,
+    caller: &str,
+) -> Result<usize> {
+    let (w, h) = (width as usize, height as usize);
+    ensure_omni!(w > 0 && h > 0, "{caller}: image dimensions {w}x{h} must be non-zero");
+    let pixels = w
+        .checked_mul(h)
+        .ok_or_else(|| OmniError::Invalid(format!("{caller}: image pixel count {w}x{h} overflows usize")))?;
+    let expected = pixels
+        .checked_mul(3)
+        .ok_or_else(|| OmniError::Invalid(format!("{caller}: image byte size {w}x{h}x3 overflows usize")))?;
+    ensure_omni!(
+        byte_len == expected,
+        "{caller}: image buffer has {byte_len} bytes, expected {expected} ({w}x{h}x3)"
+    );
+    Ok(pixels)
+}
+
+/// Validate that `image` has positive `(width, height)` and exact `width * height * 3` RGB24
+/// payload length, returning `width * height` pixel count.
+pub(crate) fn validate_rgb24_image(image: &Image, caller: &str) -> Result<usize> {
+    validate_rgb24_dims_len(image.data.len(), image.width, image.height, caller)
+}
+
+/// In-plan GPU [`crate::PredictiveFusionGate`] + reliability telemetry switch shared by
+/// [`super::OmniReflexRunner`] and [`super::TemporalDetectEngine`].
+pub(crate) fn fuse_neck_in_plan(
+    gate: Option<&crate::model::PredictiveFusionGate>,
+    neck_raw: &crate::model::OmniNeckFeatures,
+    prior: Option<&FuturePyramid>,
+    rel_params: Option<&Tensor>,
+    emit_no_prior_obs: bool,
+) -> Result<(crate::model::OmniNeckFeatures, Option<Tensor>)> {
+    match (gate, prior, rel_params) {
+        (Some(g), Some(p), Some(rp)) => {
+            let (fused, tele) = g.forward_gated_with_telemetry(neck_raw, p, rp)?;
+            Ok((fused, Some(tele)))
+        }
+        (Some(g), Some(p), None) => Ok((g.forward(neck_raw, p)?, None)),
+        _ => {
+            let obs_t = if emit_no_prior_obs {
+                Some(crate::uncertainty::surprise::neck_obs_l1_device(neck_raw)?)
+            } else {
+                None
+            };
+            Ok((neck_raw.clone(), obs_t))
+        }
+    }
 }
 
 /// Guard synchronous GPU→CPU readbacks on `wasm32-unknown-unknown` WebGPU where blocking maps
@@ -92,11 +176,10 @@ impl Hasher for Fnv1a64 {
 }
 
 fn hash_module_tensors(m: &dyn Module, h: &mut Fnv1a64) {
-    m.visit_tensors(&mut |_, t, _| {
+    crate::model::each_module_tensor(m, &mut |t| {
         t.id().hash(h);
         t.storage_version().hash(h);
     });
-    m.visit_children(&mut |_, child| hash_module_tensors(child, h));
 }
 
 /// Deterministic 64-bit signature of the perception `encoder` + `neck` tensor identities and
@@ -168,17 +251,14 @@ pub(crate) fn future_pyramid_weights_sig(omni: &FoloOmniModel) -> u64 {
     h.finish()
 }
 
-fn collect_module_tensors(m: &dyn Module, out: &mut Vec<Tensor>) {
-    m.visit_tensors(&mut |_, t, _| out.push(t.clone()));
-    m.visit_children(&mut |_, child| collect_module_tensors(child, out));
-}
-
 /// Collect a flat tensor list in the exact same traversal order as [`future_pyramid_weights_sig`]
 /// so [`super::BatchedOmniRolloutEngine`] can cache `(storage_write_epoch, weights_sig)` in O(1)
 /// with zero module-tree traversal on hot rollout steps.
 pub(crate) fn collect_future_pyramid_weight_tensors(omni: &FoloOmniModel) -> Vec<Tensor> {
     let mut out = Vec::new();
-    visit_future_pyramid_modules(omni, &mut |m| collect_module_tensors(m, &mut out));
+    visit_future_pyramid_modules(omni, &mut |m| {
+        crate::model::each_module_tensor(m, &mut |t| out.push(t.clone()))
+    });
     out
 }
 
@@ -202,6 +282,15 @@ pub(crate) fn make_prepared_prior_tag(context: &Tensor, omni: &FoloOmniModel) ->
     }
 }
 
+fn perception_hw(omni: &FoloOmniModel, [h, w]: [usize; 2]) -> (usize, usize) {
+    if omni.config().pixel_perception {
+        let ds = omni.config().latent_downsample;
+        (h * ds, w * ds)
+    } else {
+        (h, w)
+    }
+}
+
 /// Validate an optional cached `prev_n3` tensor against model shape, device, dtype, and
 /// `object_prior.is_some() && context_len >= 2`.
 pub(crate) fn validate_prev_n3(
@@ -221,13 +310,7 @@ pub(crate) fn validate_prev_n3(
             p.dims()
         ),
         (true, Some(p)) => {
-            let [h, w] = latent_hw;
-            let (ph, pw) = if omni.config().pixel_perception {
-                let ds = omni.config().latent_downsample;
-                (h * ds, w * ds)
-            } else {
-                (h, w)
-            };
+            let (ph, pw) = perception_hw(omni, latent_hw);
             let exp_dims = [expected_b, omni.config().scale.spec().neck[0], ph / 8, pw / 8];
             check_tensor_spec(p, &exp_dims, device, dtype, format_args!("{caller}: invalid prev_n3"))
         }
@@ -358,18 +441,25 @@ pub(crate) fn tile_batch(single: &Tensor, batch_size: usize) -> Result<Tensor> {
     Ok(single.broadcast_to(target)?.contiguous()?)
 }
 
+#[inline]
+fn softmax2_probs_f64(diff_a_minus_b: f64) -> (f64, f64) {
+    if diff_a_minus_b >= 0.0 {
+        let e = (-diff_a_minus_b).exp();
+        let d = 1.0 + e;
+        ((1.0 / d).clamp(0.0, 1.0), (e / d).clamp(0.0, 1.0))
+    } else {
+        let e = diff_a_minus_b.exp();
+        let d = 1.0 + e;
+        ((e / d).clamp(0.0, 1.0), (1.0 / d).clamp(0.0, 1.0))
+    }
+}
+
 /// Numerically stable 2-class softmax termination probability `P(terminated)` in `[0.0, 1.0]`
 /// computed in `f64` from raw `[running, done]` logits without device readback.
 pub(crate) fn done_prob_from_logits(running: f32, done: f32) -> Result<f32> {
     let diff = f64::from(done) - f64::from(running);
     ensure_omni!(!diff.is_nan(), "done_logits produced indeterminate probability: [{running}, {done}]");
-    let prob = if diff >= 0.0 {
-        1.0 / (1.0 + (-diff).exp())
-    } else {
-        let e = diff.exp();
-        e / (1.0 + e)
-    };
-    Ok((prob as f32).clamp(0.0, 1.0))
+    Ok((softmax2_probs_f64(diff).0 as f32).clamp(0.0, 1.0))
 }
 
 /// Numerically stable `f64` pair `(P(terminated), P(running))` from finite `[running, done]` logits
@@ -379,17 +469,8 @@ pub(crate) fn done_and_alive_probs_f64(running: f32, done: f32, caller: &str) ->
         running.is_finite() && done.is_finite(),
         "{caller}: non-finite done_logits ({running}, {done})"
     );
-    let diff = f64::from(running) - f64::from(done);
-    let (p_done, p_alive) = if diff >= 0.0 {
-        let e = (-diff).exp();
-        let denom = 1.0 + e;
-        (e / denom, 1.0 / denom)
-    } else {
-        let e = diff.exp();
-        let denom = 1.0 + e;
-        (1.0 / denom, e / denom)
-    };
-    Ok((p_done.clamp(0.0, 1.0), p_alive.clamp(0.0, 1.0)))
+    let (p_alive, p_done) = softmax2_probs_f64(f64::from(running) - f64::from(done));
+    Ok((p_done, p_alive))
 }
 
 #[inline]
@@ -492,21 +573,11 @@ pub(crate) fn build_discrete_action_cache(
     use_history: bool,
     device: Device,
 ) -> Result<Vec<Tensor>> {
-    match *cfg {
-        WorldActionConfig::Discrete { num_actions } => {
-            let mut cache = Vec::with_capacity(num_actions + 1);
-            for i in 0..=num_actions {
-                let t = if use_history {
-                    Tensor::full_with([1, 1], i as f64, DType::U32, device)?
-                } else {
-                    Tensor::full_with([1], i as f64, DType::U32, device)?
-                };
-                cache.push(t);
-            }
-            Ok(cache)
-        }
-        WorldActionConfig::Continuous { .. } => Ok(Vec::new()),
-    }
+    let WorldActionConfig::Discrete { num_actions } = *cfg else {
+        return Ok(Vec::new());
+    };
+    let shape: &[usize] = if use_history { &[1, 1] } else { &[1] };
+    (0..=num_actions).map(|i| Ok(Tensor::full_with(shape, i as f64, DType::U32, device)?)).collect()
 }
 
 pub(crate) fn empty_action_history(
@@ -543,24 +614,16 @@ pub(crate) fn build_action_history(
         return empty_action_history(cfg, 1, context_len, dtype, device);
     }
     let keep = context_actions.len().min(max_keep);
-    let tail_start = context_actions.len() - keep;
-    let tail = &context_actions[tail_start..];
+    let tail = &context_actions[context_actions.len() - keep..];
     let start_slot = context_len - keep;
+    validate_action_slice(cfg, tail, "context_actions")?;
 
     match *cfg {
         WorldActionConfig::Discrete { num_actions } => {
             let mut buf = vec![num_actions as u32; context_len];
             for (offset, act) in tail.iter().enumerate() {
-                match act {
-                    Action::Discrete(idx) if (*idx as usize) < num_actions => {
-                        buf[start_slot + offset] = *idx;
-                    }
-                    other => {
-                        return Err(OmniError::Invalid(format!(
-                            "context_actions[{}] {other:?} invalid for Discrete({num_actions})",
-                            tail_start + offset
-                        )));
-                    }
+                if let Action::Discrete(idx) = *act {
+                    buf[start_slot + offset] = idx;
                 }
             }
             let t = Tensor::from_vec(buf, [1, context_len])?;
@@ -570,25 +633,13 @@ pub(crate) fn build_action_history(
             let stride = dim + 1;
             let mut buf = vec![0.0f32; context_len * stride];
             for (offset, act) in tail.iter().enumerate() {
-                match act {
-                    Action::Continuous(vals) if vals.len() == dim && vals.iter().all(|v| v.is_finite()) => {
-                        let base = (start_slot + offset) * stride;
-                        buf[base..base + dim].copy_from_slice(vals);
-                        buf[base + dim] = 1.0;
-                    }
-                    other => {
-                        return Err(OmniError::Invalid(format!(
-                            "context_actions[{}] {other:?} invalid for Continuous({dim})",
-                            tail_start + offset
-                        )));
-                    }
+                if let Action::Continuous(vals) = act {
+                    let base = (start_slot + offset) * stride;
+                    buf[base..base + dim].copy_from_slice(vals);
+                    buf[base + dim] = 1.0;
                 }
             }
-            let mut t = Tensor::from_vec(buf, [1, context_len, stride])?;
-            if dtype != DType::F32 {
-                t = t.to_dtype(dtype)?;
-            }
-            Ok(if device.is_cpu() { t } else { t.to_device(device)? })
+            cast_dtype_device(Tensor::from_vec(buf, [1, context_len, stride])?, dtype, device)
         }
     }
 }
@@ -601,22 +652,49 @@ pub(super) fn null_action_batch_tensor(
     dtype: DType,
     device: Device,
 ) -> Result<Tensor> {
-    match *action_cfg {
+    Ok(match *action_cfg {
         WorldActionConfig::Discrete { num_actions } => {
-            if use_history {
-                Ok(Tensor::full_with([batch_size, 1], num_actions as f64, DType::U32, device)?)
-            } else {
-                Ok(Tensor::full_with([batch_size], num_actions as f64, DType::U32, device)?)
-            }
+            let shape: &[usize] = if use_history { &[batch_size, 1] } else { &[batch_size] };
+            Tensor::full_with(shape, num_actions as f64, DType::U32, device)?
         }
         WorldActionConfig::Continuous { dim } => {
-            if use_history {
-                Ok(Tensor::zeros_with([batch_size, 1, dim + 1], dtype, device)?)
-            } else {
-                Ok(Tensor::zeros_with([batch_size, dim + 1], dtype, device)?)
+            let shape: &[usize] =
+                if use_history { &[batch_size, 1, dim + 1] } else { &[batch_size, dim + 1] };
+            Tensor::zeros_with(shape, dtype, device)?
+        }
+    })
+}
+
+pub(crate) fn validate_action_slice(
+    action_cfg: &WorldActionConfig,
+    actions: &[Action],
+    caller: &str,
+) -> Result<()> {
+    for (idx, act) in actions.iter().enumerate() {
+        match (action_cfg, act) {
+            (WorldActionConfig::Discrete { num_actions }, Action::Discrete(a)) => {
+                ensure_omni!(
+                    (*a as usize) < *num_actions,
+                    "{caller}: actions[{idx}] discrete action {a} out of range 0..{num_actions}"
+                );
+            }
+            (WorldActionConfig::Continuous { dim }, Action::Continuous(vals)) => {
+                ensure_omni!(
+                    vals.len() == *dim,
+                    "{caller}: actions[{idx}] continuous length {} != expected dim {dim}",
+                    vals.len()
+                );
+                ensure_omni!(
+                    vals.iter().all(|v| v.is_finite()),
+                    "{caller}: actions[{idx}] contains non-finite value"
+                );
+            }
+            (cfg, other) => {
+                bail_omni!("{caller}: actions[{idx}] {other:?} does not match model action config {cfg:?}");
             }
         }
     }
+    Ok(())
 }
 
 pub(crate) fn prepare_action_batch_tensor(
@@ -633,58 +711,32 @@ pub(crate) fn prepare_action_batch_tensor(
         "{caller}: got {} actions for batch_size {batch_size}",
         actions.len()
     );
+    validate_action_slice(action_cfg, actions, caller)?;
     match action_cfg {
-        WorldActionConfig::Discrete { num_actions } => {
-            let mut ids = Vec::with_capacity(batch_size);
-            for (branch, act) in actions.iter().enumerate() {
-                match act {
-                    Action::Discrete(idx) if (*idx as usize) < *num_actions => ids.push(*idx),
-                    Action::Discrete(idx) => bail_omni!(
-                        "{caller}: actions[{branch}] discrete action {idx} out of range 0..{num_actions}"
-                    ),
-                    other => bail_omni!(
-                        "{caller}: actions[{branch}] {other:?} does not match Discrete({num_actions})"
-                    ),
-                }
-            }
-            let t = if use_history {
-                Tensor::from_vec(ids, [batch_size, 1])?
-            } else {
-                Tensor::from_vec(ids, [batch_size])?
-            };
+        WorldActionConfig::Discrete { .. } => {
+            let ids: Vec<u32> = actions
+                .iter()
+                .map(|a| match a {
+                    Action::Discrete(idx) => *idx,
+                    _ => unreachable!(),
+                })
+                .collect();
+            let shape: &[usize] = if use_history { &[batch_size, 1] } else { &[batch_size] };
+            let t = Tensor::from_vec(ids, shape)?;
             Ok(if device.is_cpu() { t } else { t.to_device(device)? })
         }
         WorldActionConfig::Continuous { dim } => {
             let stride = if use_history { *dim + 1 } else { *dim };
             let mut buf = Vec::with_capacity(batch_size * stride);
-            for (branch, act) in actions.iter().enumerate() {
-                match act {
-                    Action::Continuous(vals) => {
-                        ensure_omni!(
-                            vals.len() == *dim,
-                            "{caller}: actions[{branch}] continuous length {} != expected dim {dim}",
-                            vals.len()
-                        );
-                        ensure_omni!(
-                            vals.iter().all(|v| v.is_finite()),
-                            "{caller}: actions[{branch}] contains non-finite value"
-                        );
-                        buf.extend_from_slice(vals);
-                        if use_history {
-                            buf.push(1.0);
-                        }
-                    }
-                    other => {
-                        bail_omni!("{caller}: actions[{branch}] {other:?} does not match Continuous({dim})")
-                    }
+            for act in actions {
+                let Action::Continuous(vals) = act else { unreachable!() };
+                buf.extend_from_slice(vals);
+                if use_history {
+                    buf.push(1.0);
                 }
             }
-            let t = if use_history {
-                Tensor::from_vec(buf, [batch_size, 1, *dim + 1])?
-            } else {
-                Tensor::from_vec(buf, [batch_size, *dim])?
-            };
-            cast_dtype_device(t, dtype, device)
+            let shape: &[usize] = if use_history { &[batch_size, 1, *dim + 1] } else { &[batch_size, *dim] };
+            cast_dtype_device(Tensor::from_vec(buf, shape)?, dtype, device)
         }
     }
 }
@@ -754,13 +806,7 @@ pub(crate) fn validate_future_pyramid(
         return Ok(());
     };
     let [nc3, nc4, nc5] = omni.config().scale.spec().neck;
-    let [h, w] = latent_hw;
-    let (ph, pw) = if omni.config().pixel_perception {
-        let ds = omni.config().latent_downsample;
-        (h * ds, w * ds)
-    } else {
-        (h, w)
-    };
+    let (ph, pw) = perception_hw(omni, latent_hw);
     for (name, t, exp) in [
         ("f3", &fp.f3, [batch_size, nc3, ph / 8, pw / 8]),
         ("f4", &fp.f4, [batch_size, nc4, ph / 16, pw / 16]),
@@ -771,7 +817,7 @@ pub(crate) fn validate_future_pyramid(
     Ok(())
 }
 
-fn encode_neg_one_batch_via_codec<M: OmniModel + ?Sized>(
+pub(super) fn encode_neg_one_batch_via_codec<M: OmniModel + ?Sized>(
     model: &M,
     neg1_nchw: &Tensor,
     n_frames: usize,

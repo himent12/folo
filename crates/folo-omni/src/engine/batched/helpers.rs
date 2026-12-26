@@ -182,14 +182,9 @@ pub(super) fn validate_and_clone_batched_state<M: OmniModel>(
 
 fn pack_prior_outputs(prior: PreparedObjectPrior, next_n3: Option<Tensor>) -> Vec<Tensor> {
     let mut out = Vec::with_capacity(4);
-    out.push(prior.spatial);
-    out.push(prior.cond);
-    if let Some(g) = prior.grounding {
-        out.push(g);
-    }
-    if let Some(n3) = next_n3 {
-        out.push(n3);
-    }
+    out.extend([prior.spatial, prior.cond]);
+    out.extend(prior.grounding);
+    out.extend(next_n3);
     out
 }
 

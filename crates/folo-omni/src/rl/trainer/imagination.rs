@@ -8,16 +8,15 @@ use folo_data::world::Action;
 use folo_nn::Module;
 use folo_world::BatchedNoiseMode;
 
-use crate::engine::helpers::{future_pyramid_pixel_hw, init_memory};
-use crate::engine::{BatchedOmniRolloutEngine, BatchedOmniState, OmniModel, OmniRolloutState};
-use crate::error::{OmniError, Result, ensure_omni};
+use crate::engine::helpers::future_pyramid_pixel_hw;
+use crate::engine::{BatchedOmniRolloutEngine, BatchedOmniState, OmniModel, decode_symlog_rewards};
+use crate::error::{OmniError, Result};
 use crate::model::fast_infer::host_tensor_to_f32_vec;
 use crate::model::ops::match_dtype;
 use crate::planner::OmniPlanner;
-use crate::planner::scoring::{
-    cat_optional_step_tensors, decode_symexp_rewards, download_many_to_host, extract_step_score_tensors,
-};
+use crate::planner::scoring::{cat_optional_step_tensors, download_many_to_host, extract_step_score_tensors};
 
+use super::super::dist::move_to;
 use super::super::episodes::{
     OmniRlEpisode, pack_action_history_tensors, pack_cached_features_tensor, pack_context_tensors,
     sample_offline_bc_batch, sample_offline_critic_batch, sample_prioritized_transition_coords,
@@ -28,7 +27,7 @@ use super::super::features::{
 use super::super::model::validate_action_space_compat;
 use super::super::returns::{compute_imagination_lambda_returns, compute_survival_weights};
 use super::updates::ActorSignal;
-use super::{IterMetrics, OmniRlTrainer, ranking, to_dev_1d};
+use super::{IterMetrics, OmniRlTrainer, build_rollout_state, ranking, to_dev_1d};
 
 /// RAII guard restoring [`OmniRlTrainer::rollout_engine`] (noise mode + state) on every exit path,
 /// including errors or panics while lending the engine to [`OmniPlanner`].
@@ -270,20 +269,11 @@ impl<M: OmniModel> OmniRlTrainer<M> {
         };
 
         let mut to_download: Vec<&Tensor> = Vec::with_capacity(4);
-        let rew_dl_idx = rew_cat_opt.as_ref().map(|t| {
-            to_download.push(t);
-            to_download.len() - 1
-        });
-        let done_dl_idx = done_cat_opt.as_ref().map(|t| {
-            to_download.push(t);
-            to_download.len() - 1
-        });
-        let cur_dl_idx = curiosity_dev_opt.as_ref().map(|(_, t)| {
-            to_download.push(t);
-            to_download.len() - 1
-        });
-        let v_dl_idx = to_download.len();
-        to_download.push(&v_packed_dev);
+        let rew_dl_idx = crate::engine::push_opt_input(&mut to_download, rew_cat_opt.as_ref());
+        let done_dl_idx = crate::engine::push_opt_input(&mut to_download, done_cat_opt.as_ref());
+        let cur_dl_idx =
+            crate::engine::push_opt_input(&mut to_download, curiosity_dev_opt.as_ref().map(|(_, t)| t));
+        let v_dl_idx = crate::engine::push_opt_input(&mut to_download, Some(&v_packed_dev)).unwrap();
 
         let downloaded = download_many_to_host(&to_download)?;
 
@@ -298,7 +288,7 @@ impl<M: OmniModel> OmniRlTrainer<M> {
                     let slice = &rew_vals.as_ref().expect("rew downloaded")
                         [rew_row_cursor * b..(rew_row_cursor + 1) * b];
                     rew_row_cursor += 1;
-                    decode_symexp_rewards(slice, b)?
+                    decode_symlog_rewards(slice, "imagination")?
                 } else {
                     zero_rewards.clone()
                 };
@@ -309,23 +299,15 @@ impl<M: OmniModel> OmniRlTrainer<M> {
                     let slice = &done_vals.as_ref().expect("done downloaded")
                         [done_row_cursor * 2 * b..(done_row_cursor + 1) * 2 * b];
                     done_row_cursor += 1;
-                    let mut out = Vec::with_capacity(b);
-                    for bi in 0..b {
-                        let (l0, l1) = (slice[2 * bi] as f64, slice[2 * bi + 1] as f64);
-                        ensure_omni!(
-                            l0.is_finite() && l1.is_finite(),
-                            "done logits must be finite at lane {bi}: [{l0}, {l1}]"
-                        );
-                        let diff = l1 - l0;
-                        let p_alive = if diff >= 0.0 {
-                            let e = (-diff).exp();
-                            e / (1.0 + e)
-                        } else {
-                            1.0 / (1.0 + diff.exp())
-                        };
-                        out.push((p_alive as f32).clamp(0.0, 1.0));
-                    }
-                    out
+                    slice
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|&[l0, l1]| {
+                            crate::engine::helpers::done_and_alive_probs_f64(l0, l1, "imagination")
+                                .map(|(_, alive)| (alive as f32).clamp(0.0, 1.0))
+                        })
+                        .collect::<Result<Vec<f32>>>()?
                 } else {
                     vec![1.0f32; b]
                 };
@@ -396,65 +378,58 @@ impl<M: OmniModel> OmniRlTrainer<M> {
         }
 
         self.actor_critic.return_normalizer.update(&flat_returns)?;
-        let ranking =
-            if let Some(targets) = ranked_targets { Some((to_dev_1d(targets, dev)?, group)) } else { None };
-        let advantages = if use_q_critic {
-            None
-        } else {
-            let mut adv =
-                self.actor_critic.return_normalizer.normalize_advantages(&flat_returns, &flat_v_target)?;
-            if self.cfg.normalize_advantage_std {
-                whiten_in_place(&mut adv);
-            }
-            Some(to_dev_1d(adv, dev)?)
-        };
+        let ranking = ranked_targets.map(|t| Ok::<_, OmniError>((to_dev_1d(t, dev)?, group))).transpose()?;
+        let advantages = (!use_q_critic)
+            .then(|| -> Result<Tensor> {
+                let mut adv = self
+                    .actor_critic
+                    .return_normalizer
+                    .normalize_advantages(&flat_returns, &flat_v_target)?;
+                if self.cfg.normalize_advantage_std {
+                    whiten_in_place(&mut adv);
+                }
+                to_dev_1d(adv, dev)
+            })
+            .transpose()?;
         let signal = ActorSignal { advantages, ranking };
 
-        let returns_t = to_dev_1d(flat_returns, dev)?;
-        let v_target_t = to_dev_1d(flat_v_target, dev)?;
-        let weights_t = to_dev_1d(flat_weights, dev)?;
-
-        let flat_disc_idx = if !step_actions_disc.is_empty() {
-            let flat: Vec<u32> = step_actions_disc.iter().flat_map(|v| v.iter().copied()).collect();
-            let n = flat.len();
-            let mut t = Tensor::from_vec(flat, [n, 1])?;
-            if !dev.is_cpu() {
-                t = t.to_device(dev)?;
-            }
-            Some(t)
-        } else {
-            None
-        };
-        let flat_raw_u = if !step_raw_u.is_empty() { Some(Tensor::cat(&step_raw_u, 0)?) } else { None };
+        let (returns_t, v_target_t, weights_t) =
+            (to_dev_1d(flat_returns, dev)?, to_dev_1d(flat_v_target, dev)?, to_dev_1d(flat_weights, dev)?);
+        let flat_disc_idx = (!step_actions_disc.is_empty())
+            .then(|| {
+                let flat: Vec<u32> = step_actions_disc.iter().flat_map(|v| v.iter().copied()).collect();
+                let n = flat.len();
+                move_to(Tensor::from_vec(flat, [n, 1])?, dev)
+            })
+            .transpose()?;
+        let flat_raw_u = (!step_raw_u.is_empty()).then(|| Tensor::cat(&step_raw_u, 0)).transpose()?;
 
         // 3c. Optional periodic MPC expert distillation on sampled root states.
-        let mpc_distill_batch = if self.cfg.mpc_distill_weight > 0.0
+        let mpc_distill_batch = (self.cfg.mpc_distill_weight > 0.0
             && self.cfg.mpc_distill_planner.is_some()
-            && iter_idx.is_multiple_of(self.cfg.mpc_distill_every)
-        {
-            Some(self.sample_mpc_distill_batch(&roots, &root_feats, iter_idx)?)
-        } else {
-            None
-        };
+            && iter_idx.is_multiple_of(self.cfg.mpc_distill_every))
+        .then(|| self.sample_mpc_distill_batch(&roots, &root_feats, iter_idx))
+        .transpose()?;
 
         // 4. Critic Update (V-critic or Q-critic, multi-epoch reuse, slow-EMA reg, offline TD(λ)).
         self.actor_critic.critics.train();
         if let Some(ref qc) = self.actor_critic.q_critics {
             qc.train();
         }
-        let offline_batch = if self.cfg.offline_critic_weight > 0.0 {
-            sample_offline_critic_batch(
-                &self.episodes,
-                &self.actor_critic,
-                b,
-                self.cfg.gamma,
-                self.cfg.lambda,
-                dev,
-                &mut self.rng,
-            )?
-        } else {
-            None
-        };
+        let offline_batch = (self.cfg.offline_critic_weight > 0.0)
+            .then(|| {
+                sample_offline_critic_batch(
+                    &self.episodes,
+                    &self.actor_critic,
+                    b,
+                    self.cfg.gamma,
+                    self.cfg.lambda,
+                    dev,
+                    &mut self.rng,
+                )
+            })
+            .transpose()?
+            .flatten();
         let (critic_loss_val, mean_critic_val, critic_ok) = self.step_critic(
             &imag_feats,
             flat_disc_idx.as_ref(),
@@ -467,11 +442,9 @@ impl<M: OmniModel> OmniRlTrainer<M> {
 
         // 5. Actor Update (Exact Discrete Expected-Q or PPO/REINFORCE + entropy + BC + MPC distill).
         self.actor_critic.actor.train();
-        let bc_batch = if self.cfg.bc_weight > 0.0 {
-            Some(sample_offline_bc_batch(&self.episodes, &self.actor_critic, b, dev, &mut self.rng)?)
-        } else {
-            None
-        };
+        let bc_batch = (self.cfg.bc_weight > 0.0)
+            .then(|| sample_offline_bc_batch(&self.episodes, &self.actor_critic, b, dev, &mut self.rng))
+            .transpose()?;
         let (actor_loss_val, entropy_val) = self.step_actor(
             &imag_feats,
             flat_disc_idx.as_ref(),
@@ -521,16 +494,8 @@ impl<M: OmniModel> OmniRlTrainer<M> {
                     continue;
                 }
                 let idx = row_off + bi;
-                let mut mean = 0.0f64;
-                for m in 0..k {
-                    mean += f64::from(flat_vals[m * hb + idx]);
-                }
-                mean *= inv_k;
-                let mut var = 0.0f64;
-                for m in 0..k {
-                    let d = f64::from(flat_vals[m * hb + idx]) - mean;
-                    var += d * d;
-                }
+                let mean = (0..k).map(|m| f64::from(flat_vals[m * hb + idx])).sum::<f64>() * inv_k;
+                let var: f64 = (0..k).map(|m| (f64::from(flat_vals[m * hb + idx]) - mean).powi(2)).sum();
                 let std = (var * inv_k).max(0.0).sqrt();
                 let bonus = (alive * (beta * std).clamp(0.0, cap)) as f32;
                 if bonus.is_finite() {
@@ -567,26 +532,16 @@ impl<M: OmniModel> OmniRlTrainer<M> {
                 let ctx = pack_context_tensors(&[ep], &[(0, t)], mcfg.context_len, dev, dt)?;
                 let ah =
                     pack_action_history_tensors(&[ep], &[(0, t)], &mcfg.action, mcfg.context_len, dev, dt)?;
-                let (_, _, rh, rw) = ctx.dims4()?;
-                let mem = init_memory(
+                root_states.push(build_rollout_state(
                     engine.model(),
-                    1,
-                    [rh, rw],
+                    ctx,
+                    ah,
                     dt,
                     dev,
+                    t as u64,
+                    mix_seed(&[self.cfg.seed, iter_idx as u64, i as u64, 0x4D50_4344]),
                     "OmniRlTrainer::sample_mpc_distill_batch",
-                )?;
-                root_states.push(OmniRolloutState {
-                    context: ctx,
-                    action_history: ah,
-                    memory: mem,
-                    last_future: None,
-                    prev_n3: None,
-                    prev_n3_tag: None,
-                    step: t as u64,
-                    seed: mix_seed(&[self.cfg.seed, iter_idx as u64, i as u64, 0x4D50_4344]),
-                    philox_counter: 0,
-                });
+                )?);
             }
         }
 

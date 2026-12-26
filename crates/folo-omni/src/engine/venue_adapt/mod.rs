@@ -31,12 +31,12 @@ use serde::{Deserialize, Serialize};
 
 pub use photometric::{VenueColorCalibrator, VenueColorProfile};
 
-use super::OmniModel;
-use super::helpers;
-use crate::error::{OmniError, Result, ensure_omni};
-use crate::model::fast_infer::host_tensor_to_f32_vec;
+use super::helpers::{self, validate_rgb24_image as validate_rgb_image};
+use super::{OmniModel, cast_dtype_device, check_tensor_spec, to_cpu_f32_vec};
+use crate::error::{
+    OmniError, Result, builder_setters, check_nonneg_f32, check_pos_f32, check_range_usize, ensure_omni,
+};
 use crate::model::{FoloOmniModel, OmniNeckFeatures};
-use photometric::validate_rgb_image;
 
 /// Probability clamp epsilon used when computing binary Shannon entropy `-p ln p - (1 - p) ln(1 - p)`.
 const ENTROPY_PROB_EPS: f32 = 1e-6;
@@ -103,80 +103,36 @@ impl Default for VenueAdaptConfig {
 impl VenueAdaptConfig {
     /// Validate all hyperparameter bounds and finiteness invariants.
     pub fn validate(&self) -> Result<()> {
-        ensure_omni!(
-            (1..=MAX_ADAPT_STEPS).contains(&self.steps),
-            "VenueAdaptConfig: steps ({}) must be in 1..={MAX_ADAPT_STEPS}",
-            self.steps
-        );
-        ensure_omni!(
-            (1..=MAX_ADAPT_BATCH_SIZE).contains(&self.batch_size),
-            "VenueAdaptConfig: batch_size ({}) must be in 1..={MAX_ADAPT_BATCH_SIZE}",
-            self.batch_size
-        );
-        ensure_omni!(
-            self.lr.is_finite() && self.lr > 0.0,
-            "VenueAdaptConfig: lr ({}) must be finite and > 0.0",
-            self.lr
-        );
-        ensure_omni!(
-            self.anchor_l2.is_finite() && self.anchor_l2 >= 0.0,
-            "VenueAdaptConfig: anchor_l2 ({}) must be finite and >= 0.0",
-            self.anchor_l2
-        );
+        const C: &str = "VenueAdaptConfig";
+        check_range_usize(C, "steps", self.steps, 1, MAX_ADAPT_STEPS)?;
+        check_range_usize(C, "batch_size", self.batch_size, 1, MAX_ADAPT_BATCH_SIZE)?;
+        check_pos_f32(C, "lr", self.lr)?;
+        check_nonneg_f32(C, "anchor_l2", self.anchor_l2)?;
         ensure_omni!(
             self.min_conf_margin.is_finite() && (0.0..0.5).contains(&self.min_conf_margin),
-            "VenueAdaptConfig: min_conf_margin ({}) must be finite in [0.0, 0.5)",
+            "{C}: min_conf_margin ({}) must be finite in [0.0, 0.5)",
             self.min_conf_margin
         );
-        ensure_omni!(
-            self.max_grad_norm.is_finite() && self.max_grad_norm > 0.0,
-            "VenueAdaptConfig: max_grad_norm ({}) must be finite and > 0.0",
-            self.max_grad_norm
-        );
+        check_pos_f32(C, "max_grad_norm", self.max_grad_norm)?;
         Ok(())
     }
 
-    /// Set the number of adaptation gradient steps (`1..=32`).
-    pub fn with_steps(mut self, steps: usize) -> Self {
-        self.steps = steps;
-        self
-    }
-
-    /// Set the batch size per adaptation step (`1..=32`).
-    pub fn with_batch_size(mut self, batch_size: usize) -> Self {
-        self.batch_size = batch_size;
-        self
-    }
-
-    /// Set the learning rate (`> 0.0`).
-    pub fn with_lr(mut self, lr: f32) -> Self {
-        self.lr = lr;
-        self
-    }
-
-    /// Set the EATA anchor L2 regularization weight (`>= 0.0`).
-    pub fn with_anchor_l2(mut self, anchor_l2: f32) -> Self {
-        self.anchor_l2 = anchor_l2;
-        self
-    }
-
-    /// Set the confidence focus margin in `[0.0, 0.5)`.
-    pub fn with_min_conf_margin(mut self, min_conf_margin: f32) -> Self {
-        self.min_conf_margin = min_conf_margin;
-        self
-    }
-
-    /// Set the global L2 gradient-norm clip threshold (`> 0.0`).
-    pub fn with_max_grad_norm(mut self, max_grad_norm: f32) -> Self {
-        self.max_grad_norm = max_grad_norm;
-        self
-    }
-
-    /// Toggle whether `dynamics.*` `GroupNorm` affine parameters are included alongside
-    /// perception `encoder.*` and `neck.*`.
-    pub fn with_adapt_dynamics(mut self, adapt_dynamics: bool) -> Self {
-        self.adapt_dynamics = adapt_dynamics;
-        self
+    builder_setters! {
+        /// Set the number of adaptation gradient steps (`1..=32`).
+        with_steps(steps: usize);
+        /// Set the batch size per adaptation step (`1..=32`).
+        with_batch_size(batch_size: usize);
+        /// Set the learning rate (`> 0.0`).
+        with_lr(lr: f32);
+        /// Set the EATA anchor L2 regularization weight (`>= 0.0`).
+        with_anchor_l2(anchor_l2: f32);
+        /// Set the confidence focus margin in `[0.0, 0.5)`.
+        with_min_conf_margin(min_conf_margin: f32);
+        /// Set the global L2 gradient-norm clip threshold (`> 0.0`).
+        with_max_grad_norm(max_grad_norm: f32);
+        /// Toggle whether `dynamics.*` `GroupNorm` affine parameters are included alongside
+        /// perception `encoder.*` and `neck.*`.
+        with_adapt_dynamics(adapt_dynamics: bool);
     }
 }
 
@@ -258,24 +214,13 @@ impl NormAffineSnapshot {
                 live_name == snap_name,
                 "NormAffineSnapshot::restore: parameter name mismatch (`{live_name}` != `{snap_name}`)"
             );
-            ensure_omni!(
-                live_t.dims() == snap_t.dims(),
-                "NormAffineSnapshot::restore: shape mismatch on `{live_name}` ({:?} != {:?})",
-                live_t.dims(),
-                snap_t.dims()
-            );
-            ensure_omni!(
-                live_t.device() == snap_t.device(),
-                "NormAffineSnapshot::restore: device mismatch on `{live_name}` ({:?} != {:?})",
-                live_t.device(),
-                snap_t.device()
-            );
-            ensure_omni!(
-                live_t.dtype() == snap_t.dtype(),
-                "NormAffineSnapshot::restore: dtype mismatch on `{live_name}` ({} != {})",
-                live_t.dtype(),
-                snap_t.dtype()
-            );
+            check_tensor_spec(
+                live_t,
+                snap_t.dims(),
+                snap_t.device(),
+                snap_t.dtype(),
+                format_args!("NormAffineSnapshot::restore: mismatch on `{live_name}`"),
+            )?;
             ensure_omni!(
                 live_t.layout().is_non_overlapping(),
                 "NormAffineSnapshot::restore: target `{live_name}` is a non-writable overlapping/broadcast view"
@@ -371,8 +316,7 @@ impl Drop for AdaptTransaction<'_> {
 }
 
 fn scalar_f32(t: &Tensor, caller: &str) -> Result<f32> {
-    let cpu = if t.device().is_cpu() { t.clone() } else { t.to_device(Device::Cpu)? };
-    let v = host_tensor_to_f32_vec(&cpu)?;
+    let v = to_cpu_f32_vec(t)?;
     ensure_omni!(v.len() == 1, "{caller}: expected scalar tensor, got len {}", v.len());
     Ok(v[0])
 }
@@ -432,9 +376,7 @@ fn encode_unlabeled_frames<M: OmniModel>(
                     "adapt_group_norm_affine: codec::encode(frame[{idx}]) returned {:?}, expected [1, {c_z}, {lat_h}, {lat_w}]",
                     z.dims()
                 );
-                let z = if z.dtype() == weight_dt { z } else { z.to_dtype(weight_dt)? };
-                let z = if z.device() == device { z } else { z.to_device(device)? };
-                out.push(z.detach());
+                out.push(cast_dtype_device(z, weight_dt, device)?.detach());
             }
         }
         Ok(out)
@@ -603,24 +545,16 @@ fn eval_dataset_entropy<M: OmniModel>(
     with_autocast(false, || -> Result<f32> {
         let n = encoded_frames.len();
         let chunk = cfg.batch_size.min(n);
-        let mut vis_num_sum = 0.0f64;
-        let mut vis_den_sum = 0.0f64;
-        let mut fut_num_sum = 0.0f64;
-        let mut fut_den_sum = 0.0f64;
-        let mut offset = 0usize;
-        while offset < n {
-            let end = (offset + chunk).min(n);
-            let indices: Vec<usize> = (offset..end).collect();
+        let (mut vis_num_sum, mut vis_den_sum, mut fut_num_sum, mut fut_den_sum) = (0.0f64, 0.0, 0.0, 0.0);
+        for offset in (0..n).step_by(chunk) {
+            let indices: Vec<usize> = (offset..(offset + chunk).min(n)).collect();
             let ((vn, vd), fut) =
                 compute_batch_entropy_parts(model, encoded_frames, &indices, pixel_hw, latent_hw, cfg)?;
             let mut scalars = vec![vn.reshape([1])?, vd.reshape([1])?];
             if let Some((fn_t, fd_t)) = fut {
-                scalars.push(fn_t.reshape([1])?);
-                scalars.push(fd_t.reshape([1])?);
+                scalars.extend([fn_t.reshape([1])?, fd_t.reshape([1])?]);
             }
-            let packed = Tensor::cat(&scalars, 0)?;
-            let packed_cpu = if packed.device().is_cpu() { packed } else { packed.to_device(Device::Cpu)? };
-            let vals = host_tensor_to_f32_vec(&packed_cpu)?;
+            let vals = to_cpu_f32_vec(&Tensor::cat(&scalars, 0)?)?;
             ensure_omni!(
                 vals.iter().all(|v| v.is_finite()),
                 "adapt_group_norm_affine: non-finite entropy statistics ({vals:?})"
@@ -631,7 +565,6 @@ fn eval_dataset_entropy<M: OmniModel>(
                 fut_num_sum += f64::from(vals[2]);
                 fut_den_sum += f64::from(vals[3]);
             }
-            offset = end;
         }
         let eps = f64::from(ENTROPY_PROB_EPS);
         let vis_ent = vis_num_sum / vis_den_sum.max(eps);
@@ -662,9 +595,7 @@ fn measure_param_shift_and_check_finite(
     }
 
     sq_parts.push(param_check_sq.expect("non-empty target_params").reshape([1])?);
-    let packed = Tensor::cat(&sq_parts, 0)?;
-    let packed_cpu = if packed.device().is_cpu() { packed } else { packed.to_device(Device::Cpu)? };
-    let vals = host_tensor_to_f32_vec(&packed_cpu)?;
+    let vals = to_cpu_f32_vec(&Tensor::cat(&sq_parts, 0)?)?;
     ensure_omni!(vals.len() == k + 1, "adapt_group_norm_affine: shift check len {} != {}", vals.len(), k + 1);
     ensure_omni!(
         vals[k].is_finite(),
@@ -737,16 +668,15 @@ pub fn adapt_group_norm_affine<M: OmniModel>(
     let run_result = (|| -> Result<VenueAdaptReport> {
         let initial_entropy = eval_dataset_entropy(model, &encoded_frames, pixel_hw, latent_hw, cfg)?;
 
-        let mut f32_masters: Option<Vec<Tensor>> = if weight_dt != DType::F32 {
-            let _ng = no_grad();
-            let mut masters = Vec::with_capacity(target_params.len());
-            for (_, p) in &target_params {
-                masters.push(deep_clone_detached(&as_f32(p)?)?);
-            }
-            Some(masters)
-        } else {
-            None
-        };
+        let mut f32_masters: Option<Vec<Tensor>> = (weight_dt != DType::F32)
+            .then(|| {
+                let _ng = no_grad();
+                target_params
+                    .iter()
+                    .map(|(_, p)| deep_clone_detached(&as_f32(p)?))
+                    .collect::<Result<Vec<_>>>()
+            })
+            .transpose()?;
 
         let n_frames = encoded_frames.len();
         let eff_batch = cfg.batch_size.min(n_frames);

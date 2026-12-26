@@ -16,9 +16,11 @@ use crate::error::{OmniError, Result, builder_setters, check_prob_f32, ensure_om
 use crate::model::fast_infer::host_tensor_to_f32_vec;
 
 use super::batched::{BatchedOmniRolloutEngine, BatchedPriorMode};
-use super::helpers::{check_wasm_gpu_readback, done_and_alive_probs_f64, ensure_tight_dense, neg_one_to_u8};
+use super::helpers::{
+    check_wasm_gpu_readback, done_and_alive_probs_f64, ensure_tight_dense, tensor_neg_one_batch_to_images,
+};
 use super::rollout::OmniRolloutState;
-use super::{OmniModel, decode_symlog_rewards};
+use super::{OmniModel, decode_symlog_rewards, to_cpu_f32_vec};
 
 pub use cluster::{
     ClassHorizonConsensus, FutureBranch, FutureStepSample, HorizonConsensus, OutcomeMode,
@@ -196,26 +198,18 @@ pub fn sample_initial_noise(
     ensure_omni!(num_futures >= 1, "sample_initial_noise: num_futures must be >= 1");
     let _ng = no_grad();
     with_autocast(false, || -> Result<Tensor> {
-        match strategy {
-            FutureNoiseStrategy::Independent => {
-                Ok(Tensor::randn_on([num_futures, c_z, h, w], 0.0, 1.0, dtype, device, rng)?)
-            }
-            FutureNoiseStrategy::Antithetic => {
-                let half = num_futures / 2;
-                if half == 0 {
-                    return Ok(Tensor::randn_on([1, c_z, h, w], 0.0, 1.0, dtype, device, rng)?);
-                }
-                let pos = Tensor::randn_on([half, c_z, h, w], 0.0, 1.0, dtype, device, rng)?;
-                let neg = pos.mul_scalar(-1.0)?;
-                // Concatenate along channel axis then reshape to interleave `[z_0, -z_0, z_1, -z_1, ...]`.
-                let paired = Tensor::cat(&[pos, neg], 1)?.reshape([2 * half, c_z, h, w])?;
-                if num_futures.is_multiple_of(2) {
-                    Ok(paired)
-                } else {
-                    let extra = Tensor::randn_on([1, c_z, h, w], 0.0, 1.0, dtype, device, rng)?;
-                    Ok(Tensor::cat(&[paired, extra], 0)?)
-                }
-            }
+        let half = num_futures / 2;
+        if strategy == FutureNoiseStrategy::Independent || half == 0 {
+            return Ok(Tensor::randn_on([num_futures, c_z, h, w], 0.0, 1.0, dtype, device, rng)?);
+        }
+        let pos = Tensor::randn_on([half, c_z, h, w], 0.0, 1.0, dtype, device, rng)?;
+        // Concatenate along channel axis then reshape to interleave `[z_0, -z_0, z_1, -z_1, ...]`.
+        let paired = Tensor::cat(&[pos.clone(), pos.mul_scalar(-1.0)?], 1)?.reshape([2 * half, c_z, h, w])?;
+        if num_futures.is_multiple_of(2) {
+            Ok(paired)
+        } else {
+            let extra = Tensor::randn_on([1, c_z, h, w], 0.0, 1.0, dtype, device, rng)?;
+            Ok(Tensor::cat(&[paired, extra], 0)?)
         }
     })
 }
@@ -233,7 +227,7 @@ fn decode_step_scalars_and_spread(
     k: usize,
     horizon: usize,
 ) -> Result<StepScalarTelemetry> {
-    if !raw_latents.device().is_cpu()
+    let (latent_spread, rew_host, done_host) = if !raw_latents.device().is_cpu()
         && let Some(ctx) = folo_gpu::context_for(raw_latents.device())
     {
         // Reduce finiteness (`mean(|z|)`) and across-branch variance on-device in F32 and batch
@@ -241,68 +235,56 @@ fn decode_step_scalars_and_spread(
         // `[K, C_z, H_op, W_op]` latents back to host RAM.
         let (abs_mean_t, var_mean_t) = with_autocast(false, || -> Result<(Tensor, Option<Tensor>)> {
             let lat_f32 = raw_latents.to_dtype(DType::F32)?;
-            let abs_mean = lat_f32.abs()?.mean_all()?;
-            let var_mean = if k > 1 {
-                let mean_k = lat_f32.mean(0, true)?;
-                let diff = lat_f32.sub(&mean_k)?;
-                Some(diff.square()?.mean_all()?)
-            } else {
-                None
-            };
-            Ok((abs_mean, var_mean))
+            let var_mean = (k > 1)
+                .then(|| -> Result<Tensor> {
+                    Ok(lat_f32.sub(&lat_f32.mean(0, true)?)?.square()?.mean_all()?)
+                })
+                .transpose()?;
+            Ok((lat_f32.abs()?.mean_all()?, var_mean))
         })?;
 
         let mut to_download: Vec<&Tensor> = Vec::with_capacity(4);
-        let rew_slot = reward_tensor.map(|t| {
-            let i = to_download.len();
-            to_download.push(t);
-            i
-        });
-        let done_slot = done_logits.map(|t| {
-            let i = to_download.len();
-            to_download.push(t);
-            i
-        });
-        let abs_slot = to_download.len();
-        to_download.push(&abs_mean_t);
-        let var_slot = var_mean_t.as_ref().map(|t| {
-            let i = to_download.len();
-            to_download.push(t);
-            i
-        });
+        let rew_slot = super::push_opt_input(&mut to_download, reward_tensor);
+        let done_slot = super::push_opt_input(&mut to_download, done_logits);
+        let abs_slot = super::push_opt_input(&mut to_download, Some(&abs_mean_t)).unwrap();
+        let var_slot = super::push_opt_input(&mut to_download, var_mean_t.as_ref());
 
         let host = folo_gpu::download_many(&ctx, &to_download)?;
-        let abs_vals = host_tensor_to_f32_vec(&host[abs_slot])?;
-        let abs_mean = abs_vals.first().copied().unwrap_or(f32::NAN);
+        let first_f32 = |slot: usize| -> Result<f32> {
+            Ok(host_tensor_to_f32_vec(&host[slot])?.first().copied().unwrap_or(f32::NAN))
+        };
         ensure_omni!(
-            abs_mean.is_finite(),
+            first_f32(abs_slot)?.is_finite(),
             "MultiFutureForecaster: non-finite latent value at horizon {horizon}"
         );
-        let latent_spread = if let Some(slot) = var_slot {
-            let var_vals = host_tensor_to_f32_vec(&host[slot])?;
-            let var_mean = var_vals.first().copied().unwrap_or(f32::NAN);
-            ensure_omni!(
-                var_mean.is_finite(),
-                "MultiFutureForecaster: non-finite latent variance at horizon {horizon}"
-            );
-            (var_mean as f64).max(0.0).sqrt()
-        } else {
-            0.0
+        let spread = match var_slot {
+            Some(slot) => {
+                let v = first_f32(slot)?;
+                ensure_omni!(
+                    v.is_finite(),
+                    "MultiFutureForecaster: non-finite latent variance at horizon {horizon}"
+                );
+                (v as f64).max(0.0).sqrt()
+            }
+            None => 0.0,
         };
-        let rew_host = rew_slot.map(|i| host_tensor_to_f32_vec(&host[i])).transpose()?;
-        let done_host = done_slot.map(|i| host_tensor_to_f32_vec(&host[i])).transpose()?;
-        let (rewards, done_probs) = decode_rewards_and_dones_host(rew_host, done_host, k)?;
-        return Ok(StepScalarTelemetry { rewards, done_probs, latent_spread });
-    }
-
-    let raw_vals = raw_latents.to_dtype(DType::F32)?.to_device(Device::Cpu)?.to_vec::<f32>()?;
-    ensure_omni!(
-        raw_vals.iter().all(|v| v.is_finite()),
-        "MultiFutureForecaster: non-finite latent value at horizon {horizon}"
-    );
-    let latent_spread = compute_latent_spread(&raw_vals, k);
-    let rew_host = reward_tensor.map(|t| host_tensor_to_f32_vec(&t.to_device(Device::Cpu)?)).transpose()?;
-    let done_host = done_logits.map(|t| host_tensor_to_f32_vec(&t.to_device(Device::Cpu)?)).transpose()?;
+        (
+            spread,
+            rew_slot.map(|i| host_tensor_to_f32_vec(&host[i])).transpose()?,
+            done_slot.map(|i| host_tensor_to_f32_vec(&host[i])).transpose()?,
+        )
+    } else {
+        let raw_vals = to_cpu_f32_vec(raw_latents)?;
+        ensure_omni!(
+            raw_vals.iter().all(|v| v.is_finite()),
+            "MultiFutureForecaster: non-finite latent value at horizon {horizon}"
+        );
+        (
+            compute_latent_spread(&raw_vals, k),
+            reward_tensor.map(to_cpu_f32_vec).transpose()?,
+            done_logits.map(to_cpu_f32_vec).transpose()?,
+        )
+    };
     let (rewards, done_probs) = decode_rewards_and_dones_host(rew_host, done_host, k)?;
     Ok(StepScalarTelemetry { rewards, done_probs, latent_spread })
 }
@@ -338,36 +320,6 @@ fn decode_rewards_and_dones_host(
         })
         .transpose()?;
     Ok((rewards, done_probs))
-}
-
-fn tensor_neg_one_batch_to_images(frames: &Tensor) -> Result<Vec<Image>> {
-    let (b, c, h, w) = frames.dims4().map_err(|_| {
-        OmniError::Invalid(format!(
-            "MultiFutureForecaster: expected decoded frames [K, 3, H, W], got {:?}",
-            frames.dims()
-        ))
-    })?;
-    ensure_omni!(
-        b > 0 && c == 3 && h > 0 && w > 0,
-        "MultiFutureForecaster: invalid frames [{b}, {c}, {h}, {w}]"
-    );
-    let vals = frames.to_dtype(DType::F32)?.to_device(Device::Cpu)?.to_vec::<f32>()?;
-    let plane = h * w;
-    let stride = 3 * plane;
-    Ok(vals
-        .chunks_exact(stride)
-        .map(|chunk| {
-            let (r, rest) = chunk.split_at(plane);
-            let (g, bl) = rest.split_at(plane);
-            let mut rgb = vec![0u8; stride];
-            for i in 0..plane {
-                rgb[i * 3] = neg_one_to_u8(r[i]);
-                rgb[i * 3 + 1] = neg_one_to_u8(g[i]);
-                rgb[i * 3 + 2] = neg_one_to_u8(bl[i]);
-            }
-            Image { width: w as u32, height: h as u32, data: rgb }
-        })
-        .collect())
 }
 
 /// First-class stochastic multimodal future forecaster over any [`OmniModel`] (`FoloOmniModel` or
@@ -553,9 +505,7 @@ impl<M: OmniModel> MultiFutureForecaster<M> {
         let _ng = no_grad();
         for (step_idx, action) in actions.iter().enumerate() {
             action_batch.clear();
-            for _ in 0..k {
-                action_batch.push(action.clone());
-            }
+            action_batch.resize(k, action.clone());
             let st = self.engine.state();
             let mut step_rng = Rng::seed(folo_data::mix_seed(&[st.seed, st.philox_counter, 0x4D55_4C54]));
             let z0 = sample_initial_noise(
@@ -614,7 +564,7 @@ impl<M: OmniModel> MultiFutureForecaster<M> {
                 } else {
                     self.engine.decode_latents_with_config(&step.raw_latents, &step_cfg)?
                 };
-                Some(tensor_neg_one_batch_to_images(&frames_t)?)
+                Some(tensor_neg_one_batch_to_images(&frames_t, "MultiFutureForecaster")?)
             } else {
                 None
             };

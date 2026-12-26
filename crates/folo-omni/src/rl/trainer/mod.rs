@@ -20,6 +20,7 @@ use crate::error::{OmniError, Result, ensure_omni};
 use crate::planner::{ObjectAwareBranchScorer, OmniPlannerConfig, plan_with_borrowed_engine};
 
 use super::config::{OmniActorCriticConfig, OmniCollectReport, OmniRlTrainConfig, OmniRlTrainReport};
+use super::dist::move_to;
 use super::episodes::{
     CachedRlEpisode, OmniRlEpisode, build_cached_episode, encode_single_image, map_encoded_episodes,
     pack_action_history_tensors, pack_collected_actions, pack_context_tensors,
@@ -493,25 +494,16 @@ impl<M: OmniModel> OmniRlTrainer<M> {
                         engine.dtype(),
                         self.cfg.device,
                     )?;
-                    let (_, _, h, w) = ctx.dims4()?;
-                    let state = OmniRolloutState {
-                        context: ctx,
-                        action_history: ah,
-                        memory: init_memory(
-                            engine.model(),
-                            1,
-                            [h, w],
-                            engine.dtype(),
-                            self.cfg.device,
-                            "OmniRlTrainer::collect_env_episodes",
-                        )?,
-                        last_future: None,
-                        prev_n3: None,
-                        prev_n3_tag: None,
-                        step: step_idx as u64,
-                        seed: ep_seed,
-                        philox_counter: 0,
-                    };
+                    let state = build_rollout_state(
+                        engine.model(),
+                        ctx,
+                        ah,
+                        engine.dtype(),
+                        self.cfg.device,
+                        step_idx as u64,
+                        ep_seed,
+                        "OmniRlTrainer::collect_env_episodes",
+                    )?;
                     self.actor_critic.select_action(
                         engine.omni_model(),
                         &state,
@@ -606,8 +598,32 @@ pub(super) struct IterMetrics {
     pub mean_critic_value: f32,
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_rollout_state<M: OmniModel>(
+    model: &M,
+    context: Tensor,
+    action_history: Tensor,
+    dtype: folo_core::DType,
+    dev: Device,
+    step: u64,
+    seed: u64,
+    caller: &str,
+) -> Result<OmniRolloutState> {
+    let (_, _, h, w) = context.dims4()?;
+    Ok(OmniRolloutState {
+        context,
+        action_history,
+        memory: init_memory(model, 1, [h, w], dtype, dev, caller)?,
+        last_future: None,
+        prev_n3: None,
+        prev_n3_tag: None,
+        step,
+        seed,
+        philox_counter: 0,
+    })
+}
+
 pub(super) fn to_dev_1d(vals: Vec<f32>, dev: Device) -> Result<Tensor> {
     let n = vals.len();
-    let t = Tensor::from_vec(vals, [n])?;
-    Ok(if dev.is_cpu() { t } else { t.to_device(dev)? })
+    move_to(Tensor::from_vec(vals, [n])?, dev)
 }

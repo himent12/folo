@@ -104,6 +104,24 @@ impl LatentOmniModel {
         (self.omni, self.vae)
     }
 
+    fn encode_rgb_neg1(&self, rgb_neg1_to_1: &Tensor) -> Result<Tensor> {
+        let unit = rgb_neg1_to_1.add_scalar(1.0)?.mul_scalar(0.5)?;
+        Ok(self.vae.encode(&unit)?)
+    }
+
+    fn forward_vision_with_opt_prior(
+        &self,
+        rgb_neg1_to_1: &Tensor,
+        prior: Option<&FuturePyramid>,
+    ) -> Result<(HeadOutputV2, OmniNeckFeatures, [Tensor; 3])> {
+        if self.omni.config().pixel_perception {
+            self.omni.forward_vision_inner(rgb_neg1_to_1, prior, false)
+        } else {
+            let z = self.encode_rgb_neg1(rgb_neg1_to_1)?;
+            self.omni.forward_vision_inner(&z, prior, false)
+        }
+    }
+
     /// Run single-frame vision detection on RGB `[-1, 1]` pixels (`[B, 3, H, W]`):
     /// - When `pixel_perception == true`, runs `omni.forward_vision` directly on full-resolution RGB
     ///   pixels with native `[8, 16, 32]` strides (zero VAE overhead).
@@ -112,13 +130,7 @@ impl LatentOmniModel {
         &self,
         rgb_neg1_to_1: &Tensor,
     ) -> Result<(HeadOutputV2, OmniNeckFeatures, [Tensor; 3])> {
-        if self.omni.config().pixel_perception {
-            self.omni.forward_vision(rgb_neg1_to_1)
-        } else {
-            let unit = rgb_neg1_to_1.add_scalar(1.0)?.mul_scalar(0.5)?;
-            let z = self.vae.encode(&unit)?;
-            self.omni.forward_vision(&z)
-        }
+        self.forward_vision_with_opt_prior(rgb_neg1_to_1, None)
     }
 
     /// Like [`Self::forward_vision`], fusing a world-predicted [`FuturePyramid`] via
@@ -128,13 +140,7 @@ impl LatentOmniModel {
         rgb_neg1_to_1: &Tensor,
         prior: &FuturePyramid,
     ) -> Result<(HeadOutputV2, OmniNeckFeatures, [Tensor; 3])> {
-        if self.omni.config().pixel_perception {
-            self.omni.forward_vision_with_prior(rgb_neg1_to_1, prior)
-        } else {
-            let unit = rgb_neg1_to_1.add_scalar(1.0)?.mul_scalar(0.5)?;
-            let z = self.vae.encode(&unit)?;
-            self.omni.forward_vision_with_prior(&z, prior)
-        }
+        self.forward_vision_with_opt_prior(rgb_neg1_to_1, Some(prior))
     }
 
     fn detect_image_inner(
@@ -154,8 +160,7 @@ impl LatentOmniModel {
         );
         let _g = no_grad();
         let neg1 = image_to_neg_one_tensor(image, self.omni.device(), self.omni.weight_dtype())?;
-        let unit = neg1.add_scalar(1.0)?.mul_scalar(0.5)?;
-        let z = self.vae.encode(&unit)?;
+        let z = self.encode_rgb_neg1(&neg1)?;
         let (head, _, _) = self.omni.forward_vision_inner(&z, prior, true)?;
         let mut batch = head.detections(nms, iou_alpha)?;
         Ok(batch.pop().unwrap_or_default())
@@ -180,15 +185,12 @@ impl LatentOmniModel {
         nms: &NmsConfig,
         iou_alpha: f32,
     ) -> Result<Vec<Detection>> {
-        let (prepared, lb) = crate::engine::preprocess::prepare_frame_for_policy(
+        super::detect_image_letterboxed_with(
             image,
             self.omni.config().image_size,
-            crate::engine::OmniResizePolicy::Letterbox,
             "LatentOmniModel::detect_image_letterboxed",
-        )?;
-        let mut dets = self.detect_image(&prepared, nms, iou_alpha)?;
-        crate::engine::preprocess::unmap_detections(&mut dets, lb.as_ref());
-        Ok(dets)
+            |img| self.detect_image(img, nms, iou_alpha),
+        )
     }
 
     /// Encode an RGB [`Image`] into VAE latent space and run detection fused with a world-predicted
@@ -268,16 +270,10 @@ impl WorldModel for LatentOmniModel {
         if self.omni.config().pixel_perception && self.omni.object_prior.is_some() {
             let pctx = crate::engine::helpers::extract_perception_context_for_model(self, context, None)
                 .map_err(omni_to_world_err)?;
-            let out = self
-                .omni
+            self.omni
                 .predict_velocity_omni(x_t, context, t, tau, action, memory, Some(&pctx), false)
-                .map_err(omni_to_world_err)?;
-            Ok(VelocityOutput {
-                velocity: out.velocity,
-                reward: out.reward,
-                done_logits: out.done_logits,
-                memory_out: out.memory_out,
-            })
+                .map(Into::into)
+                .map_err(omni_to_world_err)
         } else {
             self.omni.predict_velocity_with_memory(x_t, context, t, tau, action, memory)
         }

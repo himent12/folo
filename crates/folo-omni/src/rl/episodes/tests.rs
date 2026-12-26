@@ -39,23 +39,24 @@ fn replay_matches_context_windows_across_resets_and_chunk_boundary() {
         rewards: Some((0..33).map(|i| i as f32).collect()),
         dones: vec![DoneFlag::Running; 33],
     };
-    ep.dones[30] = DoneFlag::Terminated;
-    ep.dones[32] = DoneFlag::Truncated;
+    (ep.dones[30], ep.dones[32]) = (DoneFlag::Terminated, DoneFlag::Truncated);
     let cached =
         build_cached_episode(&model, ep, ac.feature_dim, ac.feature_mode, &scorer, &cfg, 1.0).unwrap();
     let coords = [(0, 0), (0, 31), (0, 32), (0, 33)];
     let windows = pack_context_tensors(&[&cached.episode], &coords, 3, Device::Cpu, DType::F32).unwrap();
-    let ctx = model.extract_perception_context(&windows).unwrap();
-    let reference = extract_rl_features_from_ctx_mode(&ctx, None, ac.feature_mode).unwrap();
-    let expected = reference.as_tensor().to_vec::<f32>().unwrap();
-    for ((_, t), row) in coords.into_iter().zip(expected.chunks_exact(ac.feature_dim)) {
+    let reference = extract_rl_features_from_ctx_mode(
+        &model.extract_perception_context(&windows).unwrap(),
+        None,
+        ac.feature_mode,
+    )
+    .unwrap();
+    for ((_, t), row) in
+        coords.into_iter().zip(reference.as_tensor().to_vec::<f32>().unwrap().chunks_exact(ac.feature_dim))
+    {
         assert!(cached.feature_slice(t).iter().zip(row).all(|(a, b)| (a - b).abs() < 1e-4), "frame {t}");
     }
     let scores = cached.scored_rewards.unwrap();
-    assert_eq!(scores.len(), 33);
-    for (t, value) in scores.into_iter().enumerate() {
-        assert_eq!(value, t as f32 + 0.5);
-    }
+    assert!(scores.len() == 33 && scores.iter().enumerate().all(|(t, &v)| v == t as f32 + 0.5));
 }
 
 fn dummy_cached(num_frames: usize, fdim: usize, mode: OmniRlFeatureMode, rews: Vec<f32>) -> CachedRlEpisode {
@@ -76,8 +77,7 @@ fn dummy_cached(num_frames: usize, fdim: usize, mode: OmniRlFeatureMode, rews: V
 fn offline_q_targets_use_one_step_and_value_traces_keep_sample_order() {
     let fdim = 6;
     let mut cached = dummy_cached(3, fdim, OmniRlFeatureMode::GeoSpatial, vec![1.0, 100.0]);
-    cached.episode.actions_discrete = vec![1, 0];
-    cached.episode.dones[1] = DoneFlag::Terminated;
+    (cached.episode.actions_discrete, cached.episode.dones[1]) = (vec![1, 0], DoneFlag::Terminated);
     let q_cfg = OmniActorCriticConfig {
         feature_dim: fdim,
         action: WorldActionConfig::Discrete { num_actions: 2 },
@@ -87,13 +87,13 @@ fn offline_q_targets_use_one_step_and_value_traces_keep_sample_order() {
         twohot: SymlogTwoHot::new(21, 10.0).unwrap(),
         feature_mode: OmniRlFeatureMode::GeoSpatial,
         use_q_critic: true,
-        ..OmniActorCriticConfig::default()
+        ..Default::default()
     };
-    let v_cfg = OmniActorCriticConfig { use_q_critic: false, ..q_cfg.clone() };
-    let q_ac = OmniActorCritic::new(q_cfg, &mut Rng::seed(1)).unwrap();
-    let v_ac = OmniActorCritic::new(v_cfg, &mut Rng::seed(1)).unwrap();
+    let q_ac = OmniActorCritic::new(q_cfg.clone(), &mut Rng::seed(1)).unwrap();
+    let v_ac =
+        OmniActorCritic::new(OmniActorCriticConfig { use_q_critic: false, ..q_cfg }, &mut Rng::seed(1))
+            .unwrap();
 
-    // Make the target depend on the frame so a shifted gather or a masked truncation is visible.
     let _ng = no_grad();
     cached.features[fdim..2 * fdim].fill(-1.0);
     for ac in [&q_ac, &v_ac] {
@@ -124,13 +124,17 @@ fn offline_q_targets_use_one_step_and_value_traces_keep_sample_order() {
     )
     .unwrap()
     .unwrap();
-    let actions = batch.discrete_actions.unwrap().to_vec::<u32>().unwrap();
-    for (action, target) in actions.into_iter().zip(batch.targets.to_vec::<f32>().unwrap()) {
-        let expected = if action == 1 { 1.0 + 0.9 * vals[1] } else { 100.0 };
-        assert!((target - expected).abs() < 1e-4);
+    for (action, target) in batch
+        .discrete_actions
+        .unwrap()
+        .to_vec::<u32>()
+        .unwrap()
+        .into_iter()
+        .zip(batch.targets.to_vec::<f32>().unwrap())
+    {
+        assert!((target - if action == 1 { 1.0 + 0.9 * vals[1] } else { 100.0 }).abs() < 1e-4);
     }
 
-    // Two lengths and repeated draws in random order. The observations identify each transition.
     let vals = v_ac.predict_target_value(&obs).unwrap().to_vec::<f32>().unwrap();
     let mut short = dummy_cached(2, fdim, OmniRlFeatureMode::GeoSpatial, vec![-2.0]);
     short.features[..fdim].fill(0.0);
@@ -139,9 +143,10 @@ fn offline_q_targets_use_one_step_and_value_traces_keep_sample_order() {
         sample_offline_critic_batch(&[cached, short], &v_ac, 32, 0.9, 0.95, Device::Cpu, &mut Rng::seed(7))
             .unwrap()
             .unwrap();
-    let rows = batch.feats.to_vec::<f32>().unwrap();
     let mut seen = [false; 3];
-    for (row, target) in rows.chunks_exact(fdim).zip(batch.targets.to_vec::<f32>().unwrap()) {
+    for (row, target) in
+        batch.feats.to_vec::<f32>().unwrap().chunks_exact(fdim).zip(batch.targets.to_vec::<f32>().unwrap())
+    {
         let (idx, expected) = match row[0] {
             0.5 => (0, 1.0 + 0.9 * (0.05 * vals[1] + 0.95 * 100.0)),
             -1.0 => (1, 100.0),
@@ -158,17 +163,13 @@ fn offline_q_targets_use_one_step_and_value_traces_keep_sample_order() {
 fn prioritized_sampling_exact_global_proportion_and_mode_guard() {
     let ep_short = dummy_cached(2, 4, OmniRlFeatureMode::LegacyPool, vec![0.0]);
     let mut ep_long = dummy_cached(20, 4, OmniRlFeatureMode::LegacyPool, vec![0.0; 19]);
-    let eps = [ep_short.clone(), ep_long.clone()];
     let mut rng = Rng::seed(42);
-    let coords = sample_prioritized_transition_coords(&eps, 4000, 0.6, &mut rng);
-    let ep0_hits = coords.iter().filter(|&&(e, _)| e == 0).count();
-    assert!((120..=280).contains(&ep0_hits), "expected ~200 hits for 1/20 transition, got {ep0_hits}");
-
+    let coords =
+        sample_prioritized_transition_coords(&[ep_short.clone(), ep_long.clone()], 4000, 0.6, &mut rng);
+    assert!((120..=280).contains(&coords.iter().filter(|&&(e, _)| e == 0).count()));
     ep_long.transition_priorities[5] = 9.0;
     let coords_skew = sample_prioritized_transition_coords(&[ep_short.clone(), ep_long], 4000, 1.0, &mut rng);
-    let hot_hits = coords_skew.iter().filter(|&&(e, t)| e == 1 && t == 5).count();
-    assert!((1100..=1500).contains(&hot_hits), "expected ~1285 hot hits (9/28), got {hot_hits}");
-
+    assert!((1100..=1500).contains(&coords_skew.iter().filter(|&&(e, t)| e == 1 && t == 5).count()));
     assert!(
         pack_cached_features_tensor(&[ep_short], &[(0, 0)], 4, OmniRlFeatureMode::GeoSpatial, Device::Cpu)
             .is_err()

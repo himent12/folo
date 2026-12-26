@@ -319,17 +319,14 @@ impl PastActionEncoder {
                         let a_dev = if a.device() == device { a.clone() } else { a.to_device(device)? };
                         let a_dt = match_dtype(&a_dev, dt)?;
                         match *a_dt.dims() {
-                            [b, l, d] if b == batch && l == *past_len && (d == *dim || d == dim + 1) => {
-                                if d == *dim {
-                                    let flag = Tensor::full_with([batch, *past_len, 1], 1.0, dt, device)?;
-                                    Tensor::cat(&[a_dt, flag], 2)?
-                                } else {
-                                    a_dt
-                                }
-                            }
-                            // Strictly slice prefix `0..L-1` so slot `L-1` can never leak.
-                            [b, l, d] if b == batch && l == context_len && (d == *dim || d == dim + 1) => {
-                                let prefix = a_dt.narrow(1, 0, *past_len)?;
+                            // Strictly slice prefix `0..L-1` when given full `context_len` so slot `L-1` never leaks.
+                            [b, l, d]
+                                if b == batch
+                                    && (l == *past_len || l == context_len)
+                                    && (d == *dim || d == dim + 1) =>
+                            {
+                                let prefix =
+                                    if l == *past_len { a_dt } else { a_dt.narrow(1, 0, *past_len)? };
                                 if d == *dim {
                                     let flag = Tensor::full_with([batch, *past_len, 1], 1.0, dt, device)?;
                                     Tensor::cat(&[prefix, flag], 2)?

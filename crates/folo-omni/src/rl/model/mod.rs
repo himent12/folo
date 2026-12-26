@@ -32,7 +32,7 @@ use crate::model::{FoloOmniModel, FuturePyramid, OmniPerceptionContext};
 
 use super::config::{OmniActorCriticConfig, OmniCriticAgg};
 pub use super::dist::OmniPolicyDist;
-use super::dist::validate_action_space_bounds;
+use super::dist::{move_to, validate_action_space_bounds};
 use super::features::{
     OmniRlFeatures, extract_rl_features_from_batched_state_mode, extract_rl_features_from_ctx_mode,
     extract_rl_features_from_future_mode, extract_rl_features_from_state_mode,
@@ -94,8 +94,12 @@ impl OmniActorCritic {
             (c, tc, None, None)
         };
 
-        let bins_f32 = build_bin_centers_tensor(config.twohot, Device::Cpu)?;
-        let idx_grid_f32 = build_bin_index_tensor(config.twohot, Device::Cpu)?;
+        let bins_f32 = upload_bin_row(config.twohot, config.twohot.bin_centers(), Device::Cpu)?;
+        let idx_grid_f32 = upload_bin_row(
+            config.twohot,
+            (0..config.twohot.num_bins).map(|i| i as f32).collect(),
+            Device::Cpu,
+        )?;
         Ok(Self {
             config,
             actor,
@@ -159,15 +163,9 @@ impl OmniActorCritic {
 
     /// Mark target critic parameters non-differentiable and eval mode (called after weight load).
     pub(crate) fn freeze_target_critics(&self) {
-        self.target_critics.eval();
-        for nt in self.target_critics.named_tensors() {
-            nt.tensor.set_requires_grad(false);
-        }
+        freeze_module(&self.target_critics);
         if let Some(ref tqc) = self.target_q_critics {
-            tqc.eval();
-            for nt in tqc.named_tensors() {
-                nt.tensor.set_requires_grad(false);
-            }
+            freeze_module(tqc);
         }
     }
 
@@ -281,11 +279,7 @@ impl OmniActorCritic {
     /// Decode a single critic's `[B, num_bins]` logits into scalar values `[B]` in strict `F32`
     /// using cached device-resident bin centers (zero host-to-device uploads).
     pub fn decode_critic_logits(&self, logits: &Tensor) -> Result<Tensor> {
-        let bins = if self.bins_f32.device() == logits.device() {
-            self.bins_f32.clone()
-        } else {
-            self.bins_f32.to_device(logits.device())?
-        };
+        let bins = move_to(self.bins_f32.clone(), logits.device())?;
         decode_twohot_with_bins(self.config.twohot, logits, &bins)
     }
 
@@ -342,18 +336,11 @@ impl OmniActorCritic {
         with_autocast(false, || -> Result<Tensor> {
             match self.config.critic_agg {
                 OmniCriticAgg::Min => {
-                    let mut acc = values[0].clone();
-                    for v in &values[1..] {
-                        acc = acc.minimum(v)?;
-                    }
-                    Ok(acc)
+                    Ok(values[1..].iter().try_fold(values[0].clone(), |a, v| a.minimum(v))?)
                 }
                 OmniCriticAgg::Mean => {
-                    let mut acc = values[0].clone();
-                    for v in &values[1..] {
-                        acc = acc.add(v)?;
-                    }
-                    Ok(acc.div_scalar(values.len() as f32)?)
+                    let sum = values[1..].iter().try_fold(values[0].clone(), |a, v| a.add(v))?;
+                    Ok(sum.div_scalar(values.len() as f32)?)
                 }
             }
         })
@@ -445,11 +432,7 @@ impl OmniActorCritic {
         targets: &Tensor,
         weights: Option<&Tensor>,
     ) -> Result<Tensor> {
-        let idx_grid = if self.idx_grid_f32.device() == logits.device() {
-            self.idx_grid_f32.clone()
-        } else {
-            self.idx_grid_f32.to_device(logits.device())?
-        };
+        let idx_grid = move_to(self.idx_grid_f32.clone(), logits.device())?;
         twohot_loss_with_indices(self.config.twohot, logits, targets, &idx_grid, weights)
     }
 
@@ -476,6 +459,17 @@ impl OmniActorCritic {
         })
     }
 
+    fn select_actions_from_feats(
+        &self,
+        feats: &Tensor,
+        action_space: &ActionSpace,
+        greedy: bool,
+        rng: &mut Rng,
+    ) -> Result<Vec<Action>> {
+        let dist = self.forward_actor(feats)?;
+        if greedy { dist.greedy_actions(action_space) } else { dist.sample_actions(action_space, rng) }
+    }
+
     /// Fast sub-millisecond reflex action selection directly from a single-stream
     /// [`OmniRolloutState`] (using `self.config.feature_mode` and `FoloOmniModel`'s shared
     /// perception pyramid + cached `prev_n3`).
@@ -490,9 +484,7 @@ impl OmniActorCritic {
         validate_action_space_compat(&self.config.action, action_space, "OmniActorCritic::select_action")?;
         let _ng = no_grad();
         let feats = self.extract_features_from_state(omni, state)?;
-        let dist = self.forward_actor(feats.as_tensor())?;
-        let mut actions =
-            if greedy { dist.greedy_actions(action_space)? } else { dist.sample_actions(action_space, rng)? };
+        let mut actions = self.select_actions_from_feats(feats.as_tensor(), action_space, greedy, rng)?;
         actions.pop().ok_or_else(|| OmniError::Invalid("OmniActorCritic::select_action: empty batch".into()))
     }
 
@@ -514,8 +506,7 @@ impl OmniActorCritic {
         )?;
         let _ng = no_grad();
         let feats = self.extract_features_from_batched_state(omni, state, Some(active_branches))?;
-        let dist = self.forward_actor(feats.as_tensor())?;
-        if greedy { dist.greedy_actions(action_space) } else { dist.sample_actions(action_space, rng) }
+        self.select_actions_from_feats(feats.as_tensor(), action_space, greedy, rng)
     }
 }
 
@@ -577,30 +568,22 @@ pub fn expected_q_actor_loss(
         return Err(OmniError::Invalid("expected_q_actor_loss: requires OmniPolicyDist::Discrete".into()));
     };
     let (b, a) = logits.dims2()?;
-    ensure_omni!(
-        q_values.dims() == [b, a] && q_values.device() == logits.device(),
-        "expected_q_actor_loss: q_values ({:?}, {:?}) incompatible with logits ([{b}, {a}], {:?})",
-        q_values.dims(),
-        q_values.device(),
-        logits.device()
-    );
-    if let Some(po) = pi_old {
+    let check_match = |t: &Tensor, want_dims: &[usize], name: &str| -> Result<()> {
         ensure_omni!(
-            po.dims() == [b, a] && po.device() == logits.device(),
-            "expected_q_actor_loss: pi_old ({:?}, {:?}) incompatible with logits ([{b}, {a}], {:?})",
-            po.dims(),
-            po.device(),
+            t.dims() == want_dims && t.device() == logits.device(),
+            "expected_q_actor_loss: {name} ({:?}, {:?}) incompatible with expected ({want_dims:?}, {:?})",
+            t.dims(),
+            t.device(),
             logits.device()
         );
+        Ok(())
+    };
+    check_match(q_values, &[b, a], "q_values")?;
+    if let Some(po) = pi_old {
+        check_match(po, &[b, a], "pi_old")?;
     }
     if let Some(w) = weights {
-        ensure_omni!(
-            w.dims() == [b] && w.device() == logits.device(),
-            "expected_q_actor_loss: weights ({:?}, {:?}) incompatible with batch ([{b}], {:?})",
-            w.dims(),
-            w.device(),
-            logits.device()
-        );
+        check_match(w, &[b], "weights")?;
     }
 
     with_autocast(false, || -> Result<(Tensor, Tensor)> {
@@ -637,15 +620,18 @@ pub fn expected_q_actor_loss(
             expected_adv.neg()?
         };
 
-        let loss = if let Some(w) = weights {
-            let w_f32 = match_dtype(&w.detach(), DType::F32)?;
-            per_state.mul(&w_f32)?.mean_all()?
-        } else {
-            per_state.mean_all()?
-        };
-        let mean_ent = entropy.detach().mean_all()?;
-        Ok((loss, mean_ent))
+        let loss = weighted_mean(&per_state, weights)?;
+        Ok((loss, entropy.detach().mean_all()?))
     })
+}
+
+fn weighted_mean(per_sample: &Tensor, weights: Option<&Tensor>) -> Result<Tensor> {
+    if let Some(w) = weights {
+        let w_f32 = match_dtype(&w.detach(), DType::F32)?;
+        Ok(per_sample.mul(&w_f32)?.mean_all()?)
+    } else {
+        Ok(per_sample.mean_all()?)
+    }
 }
 
 pub(crate) fn validate_action_space_compat(
@@ -693,51 +679,48 @@ pub(super) fn validate_feature_input(
     Ok(())
 }
 
+fn freeze_module(m: &dyn Module) {
+    m.eval();
+    for nt in m.named_tensors() {
+        nt.tensor.set_requires_grad(false);
+    }
+}
+
 fn copy_and_freeze_module(dst: &dyn Module, src: &dyn Module) -> Result<()> {
     {
         let _ng = no_grad();
         for (d, s) in dst.named_tensors().iter().zip(src.named_tensors()) {
             d.tensor.copy_from(&s.tensor)?;
-            d.tensor.set_requires_grad(false);
         }
     }
-    dst.eval();
+    freeze_module(dst);
     Ok(())
 }
 
-fn build_bin_centers_tensor(twohot: SymlogTwoHot, device: Device) -> Result<Tensor> {
+fn upload_bin_row(twohot: SymlogTwoHot, vals: Vec<f32>, device: Device) -> Result<Tensor> {
     twohot.validate()?;
-    let mut t = Tensor::from_vec(twohot.bin_centers(), [1, twohot.num_bins])?;
-    if !device.is_cpu() {
-        t = t.to_device(device)?;
-    }
-    Ok(t)
+    move_to(Tensor::from_vec(vals, [1, twohot.num_bins])?, device)
 }
 
-fn build_bin_index_tensor(twohot: SymlogTwoHot, device: Device) -> Result<Tensor> {
-    twohot.validate()?;
-    let indices: Vec<f32> = (0..twohot.num_bins).map(|i| i as f32).collect();
-    let mut t = Tensor::from_vec(indices, [1, twohot.num_bins])?;
-    if !device.is_cpu() {
-        t = t.to_device(device)?;
-    }
-    Ok(t)
-}
-
-fn decode_twohot_with_bins(twohot: SymlogTwoHot, logits: &Tensor, bins_f32: &Tensor) -> Result<Tensor> {
+fn validate_twohot_logits(twohot: SymlogTwoHot, logits: &Tensor, caller: &str) -> Result<(usize, usize)> {
     twohot.validate()?;
     let (b, k) = logits.dims2().map_err(|_| {
         OmniError::Invalid(format!(
-            "decode_twohot_with_bins: expected logits [B, {}], got {:?}",
+            "{caller}: expected logits [B, {}], got {:?}",
             twohot.num_bins,
             logits.dims()
         ))
     })?;
     ensure_omni!(
         b > 0 && k == twohot.num_bins,
-        "decode_twohot_with_bins: invalid logits shape [{b}, {k}] (expected [B>=1, {}])",
+        "{caller}: invalid logits shape [{b}, {k}] (expected [B>=1, {}])",
         twohot.num_bins
     );
+    Ok((b, k))
+}
+
+fn decode_twohot_with_bins(twohot: SymlogTwoHot, logits: &Tensor, bins_f32: &Tensor) -> Result<Tensor> {
+    let _ = validate_twohot_logits(twohot, logits, "decode_twohot_with_bins")?;
     with_autocast(false, || -> Result<Tensor> {
         let logits_f32 = match_dtype(logits, DType::F32)?;
         let probs = logits_f32.softmax(1)?;
@@ -755,19 +738,7 @@ fn twohot_loss_with_indices(
     idx_grid: &Tensor,
     weights: Option<&Tensor>,
 ) -> Result<Tensor> {
-    twohot.validate()?;
-    let (b, k) = logits.dims2().map_err(|_| {
-        OmniError::Invalid(format!(
-            "twohot_loss_with_indices: expected logits [B, {}], got {:?}",
-            twohot.num_bins,
-            logits.dims()
-        ))
-    })?;
-    ensure_omni!(
-        b > 0 && k == twohot.num_bins,
-        "twohot_loss_with_indices: invalid logits shape [{b}, {k}] (expected [B>=1, {}])",
-        twohot.num_bins
-    );
+    let (b, k) = validate_twohot_logits(twohot, logits, "twohot_loss_with_indices")?;
     let target_b = match targets.dims() {
         [tb] | [tb, 1] => *tb,
         dims => {
@@ -804,18 +775,14 @@ fn twohot_loss_with_indices(
         let safe_lp = twohot_w.eq_scalar(0.0)?.where_cond(&zero, &log_probs)?;
         let per_sample = twohot_w.mul(&safe_lp)?.sum(1, false)?.neg()?;
         if let Some(w) = weights {
-            if w.dims() != [b] || w.device() != logits.device() {
-                return Err(OmniError::Invalid(format!(
-                    "twohot_loss_with_indices: weights ({:?}, {:?}) != ([{b}], {:?})",
-                    w.dims(),
-                    w.device(),
-                    logits.device()
-                )));
-            }
-            let w_f32 = match_dtype(&w.detach(), DType::F32)?;
-            Ok(per_sample.mul(&w_f32)?.mean_all()?)
-        } else {
-            Ok(per_sample.mean_all()?)
+            ensure_omni!(
+                w.dims() == [b] && w.device() == logits.device(),
+                "twohot_loss_with_indices: weights ({:?}, {:?}) != ([{b}], {:?})",
+                w.dims(),
+                w.device(),
+                logits.device()
+            );
         }
+        weighted_mean(&per_sample, weights)
     })
 }

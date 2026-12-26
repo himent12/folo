@@ -14,16 +14,12 @@ use crate::model::FoloOmniModel;
 use crate::planner::ObjectAwareBranchScorer;
 
 use super::config::{OmniRlFeatureMode, OmniRlTrainConfig};
+use super::dist::{move_to, to_cpu_f32_vec as download_f32_vec, unpack_actions};
 use super::features::{extract_rl_features_from_parts, policy_class_map};
 use super::model::OmniActorCritic;
 
 const PRIORITY_EPS: f32 = 1e-3;
 const PRIORITY_EMA_ALPHA: f32 = 0.5;
-
-#[inline]
-fn move_to(t: Tensor, dev: Device) -> Result<Tensor> {
-    Ok(if t.device() == dev { t } else { t.to_device(dev)? })
-}
 
 fn upload_f32(buf: Vec<f32>, shape: impl Into<Shape>, dtype: DType, dev: Device) -> Result<Tensor> {
     let mut t = Tensor::from_vec(buf, shape)?;
@@ -31,11 +27,6 @@ fn upload_f32(buf: Vec<f32>, shape: impl Into<Shape>, dtype: DType, dev: Device)
         t = t.to_dtype(dtype)?;
     }
     move_to(t, dev)
-}
-
-fn download_f32_vec(t: &Tensor) -> Result<Vec<f32>> {
-    let f32_t = if t.dtype() == DType::F32 { t.clone() } else { t.to_dtype(DType::F32)? };
-    Ok(move_to(f32_t, Device::Cpu)?.to_vec::<f32>()?)
 }
 
 /// One pre-encoded episode in model operating space (`[-1, 1]` pixels or VAE latents).
@@ -535,7 +526,7 @@ pub(crate) fn sample_offline_critic_batch(
 
     // Logged Q actions are off policy. Expected SARSA needs only V(s_{t+1}) per draw,
     // so run one target forward and readback, independent of episode length and count.
-    if use_q || lambda == 0.0 {
+    let targets = if use_q || lambda == 0.0 {
         let next: Vec<_> = chosen_coords.iter().map(|&(i, t)| (i, t + 1)).collect();
         let next_feats = pack_cached_features_tensor(episodes, &next, fdim, fmode, dev)?;
         let mut boot = vec![0.0]; // The TD(0) recurrence never reads V(s_0).
@@ -543,60 +534,53 @@ pub(crate) fn sample_offline_critic_batch(
         let (rewards, dones): (Vec<_>, Vec<_>) = chosen_coords
             .iter()
             .map(|&(i, t)| {
-                let ep = &episodes[i];
-                (ep.scored_rewards.as_ref().expect("scored episode")[t], ep.episode.dones[t])
+                (
+                    episodes[i].scored_rewards.as_ref().expect("scored episode")[t],
+                    episodes[i].episode.dones[t],
+                )
             })
             .unzip();
-        // With λ=0, adjacent rows are independent even across unrelated episodes.
-        let targets = compute_lambda_returns(&rewards, &dones, &boot, gamma, 0.0)?;
-        return Ok(Some(OfflineCriticBatch {
-            feats,
-            targets: upload_f32(targets, [batch_size], DType::F32, dev)?,
-            discrete_actions,
-        }));
-    }
-
-    // For a state-value trace, the earliest draw in each episode needs every
-    // subsequent value. A later draw in that episode can reuse the same suffix.
-    let mut order: Vec<_> = (0..batch_size).collect();
-    order.sort_unstable_by_key(|&i| chosen_coords[i]);
-    let by_episode = || order.chunk_by(|&i, &j| chosen_coords[i].0 == chosen_coords[j].0);
-    let mut rows = Vec::new();
-    for draws in by_episode() {
-        let (ep, start) = chosen_coords[draws[0]];
-        rows.extend((start..episodes[ep].episode.num_frames).map(|t| (ep, t)));
-    }
-
-    // Limit the size of critic activations even for long recordings. The
-    // boundaries of these device batches need not coincide with the traces.
-    let mut boot = Vec::with_capacity(rows.len());
-    for chunk in rows.chunks(1024) {
-        let x = pack_cached_features_tensor(episodes, chunk, fdim, fmode, dev)?;
-        boot.extend(download_f32_vec(&actor_critic.predict_target_value(&x)?)?);
-    }
-
-    let mut tgt_buf = vec![0.0; batch_size];
-    let mut offset = 0;
-    for draws in by_episode() {
-        let (ep, start) = chosen_coords[draws[0]];
-        let cached = &episodes[ep];
-        let rewards = cached.scored_rewards.as_ref().expect("scored rewarded episode");
-        let end = offset + cached.episode.num_frames - start;
-        let returns = compute_lambda_returns(
-            &rewards[start..],
-            &cached.episode.dones[start..],
-            &boot[offset..end],
-            gamma,
-            lambda,
-        )?;
-        for &draw in draws {
-            tgt_buf[draw] = returns[chosen_coords[draw].1 - start];
+        compute_lambda_returns(&rewards, &dones, &boot, gamma, 0.0)?
+    } else {
+        // For a state-value trace, the earliest draw in each episode needs every
+        // subsequent value. A later draw in that episode can reuse the same suffix.
+        let mut order: Vec<_> = (0..batch_size).collect();
+        order.sort_unstable_by_key(|&i| chosen_coords[i]);
+        let by_episode = || order.chunk_by(|&i, &j| chosen_coords[i].0 == chosen_coords[j].0);
+        let mut rows = Vec::new();
+        for draws in by_episode() {
+            let (ep, start) = chosen_coords[draws[0]];
+            rows.extend((start..episodes[ep].episode.num_frames).map(|t| (ep, t)));
         }
-        offset = end;
-    }
+        let mut boot = Vec::with_capacity(rows.len());
+        for chunk in rows.chunks(1024) {
+            let x = pack_cached_features_tensor(episodes, chunk, fdim, fmode, dev)?;
+            boot.extend(download_f32_vec(&actor_critic.predict_target_value(&x)?)?);
+        }
+        let mut tgt_buf = vec![0.0; batch_size];
+        let mut offset = 0;
+        for draws in by_episode() {
+            let (ep, start) = chosen_coords[draws[0]];
+            let cached = &episodes[ep];
+            let rewards = cached.scored_rewards.as_ref().expect("scored rewarded episode");
+            let end = offset + cached.episode.num_frames - start;
+            let returns = compute_lambda_returns(
+                &rewards[start..],
+                &cached.episode.dones[start..],
+                &boot[offset..end],
+                gamma,
+                lambda,
+            )?;
+            for &draw in draws {
+                tgt_buf[draw] = returns[chosen_coords[draw].1 - start];
+            }
+            offset = end;
+        }
+        tgt_buf
+    };
     Ok(Some(OfflineCriticBatch {
         feats,
-        targets: upload_f32(tgt_buf, [batch_size], DType::F32, dev)?,
+        targets: upload_f32(targets, [batch_size], DType::F32, dev)?,
         discrete_actions,
     }))
 }
@@ -608,26 +592,22 @@ pub(crate) fn sample_offline_bc_batch(
     dev: Device,
     rng: &mut Rng,
 ) -> Result<(Tensor, Vec<Action>)> {
-    let (fdim, fmode, action_cfg) = (
-        actor_critic.config().feature_dim,
-        actor_critic.config().feature_mode,
-        actor_critic.config().action.clone(),
-    );
+    let cfg = actor_critic.config();
     let coords = sample_transition_coords(episodes, batch_size, rng);
-    let mut feat_buf = Vec::with_capacity(batch_size * fdim);
-    let mut actions = Vec::with_capacity(batch_size);
-    for &(ep_idx, t) in &coords {
-        let cached = &episodes[ep_idx];
-        cached.check_features_match(ep_idx, fmode, fdim, "sample_offline_bc_batch")?;
-        feat_buf.extend_from_slice(cached.feature_slice(t));
-        actions.push(match action_cfg {
-            WorldActionConfig::Discrete { .. } => Action::Discrete(cached.episode.actions_discrete[t]),
-            WorldActionConfig::Continuous { dim } => {
-                Action::Continuous(cached.episode.actions_continuous[t * dim..(t + 1) * dim].to_vec())
+    let feats = pack_cached_features_tensor(episodes, &coords, cfg.feature_dim, cfg.feature_mode, dev)?;
+    let actions = coords
+        .iter()
+        .map(|&(ep_idx, t)| {
+            let ep = &episodes[ep_idx].episode;
+            match cfg.action {
+                WorldActionConfig::Discrete { .. } => Action::Discrete(ep.actions_discrete[t]),
+                WorldActionConfig::Continuous { dim } => {
+                    Action::Continuous(ep.actions_continuous[t * dim..(t + 1) * dim].to_vec())
+                }
             }
-        });
-    }
-    Ok((upload_f32(feat_buf, [batch_size, fdim], DType::F32, dev)?, actions))
+        })
+        .collect();
+    Ok((feats, actions))
 }
 
 pub(crate) fn pack_context_tensors(
@@ -664,17 +644,17 @@ pub(crate) fn pack_action_history_tensors(
     dtype: DType,
 ) -> Result<Tensor> {
     let b = coords.len();
+    let avail_len = |ep: &OmniRlEpisode, t: usize| {
+        t.saturating_sub(reset_clamped_start(ep, t, context_len)).min(context_len.saturating_sub(1))
+    };
     match action_cfg {
         WorldActionConfig::Discrete { num_actions } => {
             let mut buf = vec![*num_actions as u32; b * context_len];
             for (bi, &(ep_idx, t)) in coords.iter().enumerate() {
                 let ep = episodes[ep_idx];
-                let avail = t
-                    .saturating_sub(reset_clamped_start(ep, t, context_len))
-                    .min(context_len.saturating_sub(1));
-                for k in 0..avail {
-                    buf[bi * context_len + context_len - avail + k] = ep.actions_discrete[t - avail + k];
-                }
+                let avail = avail_len(ep, t);
+                let dst = bi * context_len + context_len - avail;
+                buf[dst..dst + avail].copy_from_slice(&ep.actions_discrete[t - avail..t]);
             }
             move_to(Tensor::from_vec(buf, [b, context_len])?, device)
         }
@@ -683,9 +663,7 @@ pub(crate) fn pack_action_history_tensors(
             let mut buf = vec![0.0f32; b * context_len * stride];
             for (bi, &(ep_idx, t)) in coords.iter().enumerate() {
                 let ep = episodes[ep_idx];
-                let avail = t
-                    .saturating_sub(reset_clamped_start(ep, t, context_len))
-                    .min(context_len.saturating_sub(1));
+                let avail = avail_len(ep, t);
                 for k in 0..avail {
                     let dst_off = (bi * context_len + context_len - avail + k) * stride;
                     let src_off = (t - avail + k) * dim;
@@ -703,40 +681,7 @@ pub(crate) fn pack_collected_actions(
     actions: &[Action],
     action_cfg: &WorldActionConfig,
 ) -> Result<(Vec<u32>, Vec<f32>)> {
-    match action_cfg {
-        WorldActionConfig::Discrete { num_actions } => {
-            let out: Vec<u32> = actions
-                .iter()
-                .enumerate()
-                .map(|(i, a)| {
-                    let Action::Discrete(idx) = *a else {
-                        bail_omni!("collect_env_episodes: action[{i}] is continuous for discrete model");
-                    };
-                    ensure_omni!(
-                        (idx as usize) < *num_actions,
-                        "collect_env_episodes: action[{i}] = {idx} >= num_actions ({num_actions})"
-                    );
-                    Ok(idx)
-                })
-                .collect::<Result<_>>()?;
-            Ok((out, Vec::new()))
-        }
-        WorldActionConfig::Continuous { dim } => {
-            let mut out = Vec::with_capacity(actions.len() * dim);
-            for (i, a) in actions.iter().enumerate() {
-                let Action::Continuous(vals) = a else {
-                    bail_omni!("collect_env_episodes: action[{i}] is discrete for continuous model");
-                };
-                ensure_omni!(
-                    vals.len() == *dim,
-                    "collect_env_episodes: action[{i}] dim {} != {dim}",
-                    vals.len()
-                );
-                out.extend_from_slice(vals);
-            }
-            Ok((Vec::new(), out))
-        }
-    }
+    unpack_actions(actions, action_cfg, "collect_env_episodes")
 }
 
 fn reset_clamped_start(ep: &OmniRlEpisode, t: usize, context_len: usize) -> usize {

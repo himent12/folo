@@ -230,7 +230,7 @@ pub(crate) fn map_future_pyramid(
 }
 
 #[inline]
-pub(super) fn push_opt_input<'a>(inputs: &mut Vec<&'a Tensor>, t: Option<&'a Tensor>) -> Option<usize> {
+pub(crate) fn push_opt_input<'a>(inputs: &mut Vec<&'a Tensor>, t: Option<&'a Tensor>) -> Option<usize> {
     let tensor = t?;
     let idx = inputs.len();
     inputs.push(tensor);
@@ -388,31 +388,22 @@ pub(super) fn download_reward_and_done_scalar(
     done_t: Option<&Tensor>,
     caller: &str,
 ) -> Result<(Option<f32>, Option<f32>)> {
-    if let Some(t) = reward_t {
-        helpers::check_wasm_gpu_readback(t.device(), caller)?;
-    }
-    if let Some(t) = done_t {
+    for t in [reward_t, done_t].into_iter().flatten() {
         helpers::check_wasm_gpu_readback(t.device(), caller)?;
     }
     let (rv, dv) = download_pair_f32(reward_t, done_t)?;
-    let reward = match rv {
-        Some(v) => {
+    let reward = rv
+        .map(|v| -> Result<f32> {
             ensure_omni!(v.len() == 1, "{caller}: reward expected 1 value, got {}", v.len());
-            let raw = v[0];
-            ensure_omni!(raw.is_finite(), "{caller}: non-finite symlog reward ({raw})");
-            let decoded = symexp_f32(raw);
-            ensure_omni!(decoded.is_finite(), "{caller}: symexp({raw}) reward overflowed");
-            Some(decoded)
-        }
-        None => None,
-    };
-    let done_prob = match dv {
-        Some(v) => {
+            Ok(decode_symlog_rewards(&v, caller)?[0])
+        })
+        .transpose()?;
+    let done_prob = dv
+        .map(|v| -> Result<f32> {
             ensure_omni!(v.len() == 2, "{caller}: done_logits expected 2 values, got {}", v.len());
-            Some(helpers::done_prob_from_logits(v[0], v[1])?)
-        }
-        None => None,
-    };
+            helpers::done_prob_from_logits(v[0], v[1])
+        })
+        .transpose()?;
     Ok((reward, done_prob))
 }
 
@@ -730,3 +721,180 @@ impl<M: OmniModel> RolloutPlan<'_, M> {
         }
     }
 }
+
+pub(crate) fn to_cpu_f32_vec(t: &Tensor) -> Result<Vec<f32>> {
+    let cpu = if t.device().is_cpu() { t.clone() } else { t.to_device(Device::Cpu)? };
+    host_tensor_to_f32_vec(&cpu)
+}
+
+pub(crate) fn upload_or_encode_frame_gpu<M: OmniModel>(
+    model: &M,
+    frame: &Image,
+    use_rgb: bool,
+    device: Device,
+    dtype: DType,
+    caller: &str,
+) -> Result<Option<Tensor>> {
+    if use_rgb {
+        crate::model::fast_infer::upload_rgb8_image_gpu(frame, device)
+    } else {
+        helpers::encode_single_frame(model, frame, device, dtype, caller).map(Some)
+    }
+}
+
+/// Generate shared NMS, resize-policy, reliability-policy, tracker, and scene-cut-guard accessors
+/// for streaming detection runners ([`OmniReflexRunner`] and [`TemporalDetectEngine`]).
+macro_rules! stream_runner_common_methods {
+    () => {
+        /// Enable world-prior-guided multi-object tracking ([`OmniTracker`]) on host-decoded detections.
+        pub fn with_tracker(mut self, cfg: OmniTrackConfig) -> Result<Self> {
+            self.tracker = Some(OmniTracker::new(cfg)?);
+            Ok(self)
+        }
+
+        /// Enable, reconfigure, or disable (`None`) the attached [`OmniTracker`].
+        pub fn set_tracker(&mut self, cfg: Option<OmniTrackConfig>) -> Result<()> {
+            self.tracker = cfg.map(OmniTracker::new).transpose()?;
+            Ok(())
+        }
+
+        /// Borrow the attached [`OmniTracker`], if tracking is enabled.
+        pub fn tracker(&self) -> Option<&OmniTracker> {
+            self.tracker.as_ref()
+        }
+
+        /// Active NMS post-processing config.
+        pub fn nms_config(&self) -> &NmsConfig {
+            &self.nms
+        }
+
+        /// Update the active NMS post-processing config.
+        pub fn set_nms_config(&mut self, nms: NmsConfig) {
+            self.nms = nms;
+        }
+
+        /// Active incoming-frame resize policy (default [`OmniResizePolicy::Strict`]).
+        pub fn resize_policy(&self) -> OmniResizePolicy {
+            self.resize_policy
+        }
+
+        /// Update the incoming-frame resize policy for arbitrary-resolution video streams.
+        pub fn set_resize_policy(&mut self, policy: OmniResizePolicy) {
+            self.resize_policy = policy;
+        }
+
+        /// Builder-style setter for the incoming-frame resize policy.
+        pub fn with_resize_policy(mut self, resize_policy: OmniResizePolicy) -> Self {
+            self.resize_policy = resize_policy;
+            self
+        }
+
+        /// Active predictive fusion reliability gating policy.
+        pub fn reliability_policy(&self) -> &FusionReliabilityPolicy {
+            &self.reliability_policy
+        }
+
+        /// Update and validate the active predictive fusion reliability gating policy.
+        pub fn set_reliability_policy(&mut self, policy: FusionReliabilityPolicy) -> Result<()> {
+            policy.validate()?;
+            self.reliability_policy = policy;
+            Ok(())
+        }
+
+        /// Builder-style setter for the predictive fusion reliability gating policy.
+        pub fn with_reliability_policy(mut self, reliability_policy: FusionReliabilityPolicy) -> Self {
+            self.reliability_policy = reliability_policy;
+            self
+        }
+
+        /// Toggle World → Vision [`crate::PredictiveFusionGate`] blending.
+        pub fn set_use_predictive_fusion(&mut self, on: bool) {
+            self.use_predictive_fusion = on;
+        }
+
+        /// Builder-style setter validating and enabling/configuring the opt-in streaming scene-cut guard.
+        pub fn with_scene_cut_guard(mut self, cfg: SceneCutGuardConfig) -> Result<Self> {
+            self.set_scene_cut_guard(cfg)?;
+            Ok(self)
+        }
+
+        /// Validate and update the active [`SceneCutGuardConfig`].
+        pub fn set_scene_cut_guard(&mut self, cfg: SceneCutGuardConfig) -> Result<()> {
+            self.cut_guard.set_config(cfg)
+        }
+
+        /// Active [`SceneCutGuardConfig`].
+        pub fn scene_cut_guard_config(&self) -> &SceneCutGuardConfig {
+            self.cut_guard.config()
+        }
+
+        /// Scene-cut event triggered on the most recent committed step, if any.
+        pub fn last_scene_cut(&self) -> Option<SceneCutEvent> {
+            self.cut_guard.last_cut()
+        }
+
+        /// Total automatic scene-cut resets triggered since creation or the last manual [`Self::reset`].
+        pub fn scene_cut_count(&self) -> usize {
+            self.cut_guard.cut_count()
+        }
+    };
+}
+
+/// Generate shared accessors for autoregressive rollout engines
+/// ([`OmniRolloutEngine`] and [`BatchedOmniRolloutEngine`]).
+macro_rules! rollout_engine_common_methods {
+    ($state:ty) => {
+        /// Borrow the underlying [`OmniModel`].
+        pub fn model(&self) -> &M {
+            &self.model
+        }
+
+        /// Borrow the underlying [`FoloOmniModel`].
+        pub fn omni_model(&self) -> &FoloOmniModel {
+            self.model.omni_model()
+        }
+
+        /// Execution device of the model and state tensors.
+        pub fn device(&self) -> Device {
+            self.device
+        }
+
+        /// Weight / activation dtype of the model and state tensors.
+        pub fn dtype(&self) -> DType {
+            self.dtype
+        }
+
+        /// Active ODE sampling configuration.
+        pub fn sample_config(&self) -> &SampleConfig {
+            &self.sample_cfg
+        }
+
+        /// Update the active ODE sampling configuration.
+        pub fn set_sample_config(&mut self, cfg: SampleConfig) -> Result<()> {
+            cfg.validate_for_codec(self.model.codec())?;
+            self.sample_cfg = cfg;
+            Ok(())
+        }
+
+        /// Current rollout state.
+        pub fn state(&self) -> &$state {
+            &self.state
+        }
+
+        /// Snapshot the current state in O(1) for counterfactual branching.
+        pub fn fork_state(&self) -> $state {
+            self.state.clone()
+        }
+
+        /// Number of GPU rollout steps answered from a cached [`ForwardPlans`] command list.
+        pub fn plan_replays(&self) -> u64 {
+            self.plans.replays()
+        }
+
+        /// Reason the last GPU plan recording was declined, if any.
+        pub fn plan_refusal(&self) -> Option<String> {
+            self.plans.refusal()
+        }
+    };
+}
+pub(super) use {rollout_engine_common_methods, stream_runner_common_methods};

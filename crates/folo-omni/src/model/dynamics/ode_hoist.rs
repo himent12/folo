@@ -469,20 +469,14 @@ mod tests {
     #[test]
     fn prepared_ode_hoist_validation_and_parity_cpu_gpu_f32_amp_f16() {
         let mut rng = Rng::seed(901);
-        let cfg = tiny_disc_cfg(3).with_memory_channels(8);
-        let model = FoloOmniModel::new(cfg, &mut rng).unwrap();
-        {
-            let _ng = no_grad();
+        let model = FoloOmniModel::new(tiny_disc_cfg(3).with_memory_channels(8), &mut rng).unwrap();
+        folo_core::with_no_grad(|| {
             for (n, p) in model.named_parameters() {
-                if n.contains("spatial_proj.")
-                    || n.contains("cond_fc2.")
-                    || n.contains("out_conv.")
-                    || n.contains("film.proj.")
-                {
+                if ["spatial_proj.", "cond_fc2.", "out_conv.", "film.proj."].iter().any(|k| n.contains(k)) {
                     p.copy_from(&Tensor::randn(p.dims(), 0.0, 0.015, &mut rng)).unwrap();
                 }
             }
-        }
+        });
         model.eval();
 
         let (ctx1, act1) = (Tensor::zeros([1, 6, 32, 32]), Tensor::from_slice(&[0u32, 1], [1, 2]).unwrap());
@@ -523,21 +517,17 @@ mod tests {
         let check = |m: &FoloOmniModel, dev: Device, dt: DType, tol: f32, tag: &str, amp: bool| {
             let _ng = no_grad();
             let mv = |t: &Tensor| t.to_dtype(dt).unwrap().to_device(dev).unwrap();
-            let (xd, cd, md, ad, a2d, psd, pcd, grd) = (
-                mv(&x_t),
-                mv(&ctx),
-                mv(&mem),
-                act.to_device(dev).unwrap(),
-                act_2b.to_device(dev).unwrap(),
-                mv(&prior.spatial),
-                mv(&prior.cond),
-                mv(prior.grounding.as_ref().unwrap()),
-            );
+            let (xd, cd, md) = (mv(&x_t), mv(&ctx), mv(&mem));
+            let (ad, a2d) = (act.to_device(dev).unwrap(), act_2b.to_device(dev).unwrap());
+            let (psd, pcd, grd) =
+                (mv(&prior.spatial), mv(&prior.cond), mv(prior.grounding.as_ref().unwrap()));
             let is_f16 = dt == DType::F16 || amp;
+            let rtol = if is_f16 { tol } else { 0.0 };
             with_autocast(amp, || {
                 for &tau_val in &[0.0f32, 0.15] {
                     for &is_cfg in &[false, true] {
-                        let ea = if is_cfg { &a2d } else { &ad };
+                        let (ea, mode, eff_b) =
+                            if is_cfg { (&a2d, OdePairMode::Cfg, 4) } else { (&ad, OdePairMode::Single, 2) };
                         let prep = m
                             .dynamics
                             .prepare_ode_cond(
@@ -547,7 +537,7 @@ mod tests {
                                 dt,
                                 dev,
                                 2,
-                                if is_cfg { OdePairMode::Cfg } else { OdePairMode::Single },
+                                mode,
                                 true,
                                 Some(&md),
                                 Some(&psd),
@@ -566,7 +556,6 @@ mod tests {
                             if is_cfg { Tensor::cat(&[t.clone(), t.clone()], 0).unwrap() } else { t.clone() }
                         };
                         let (xi, cr, mr, psr, pcr) = (dup(&xd), dup(&cd), dup(&md), dup(&psd), dup(&pcd));
-                        let eff_b = if is_cfg { 4 } else { 2 };
                         let taur = Tensor::full_with([eff_b], tau_val as f64, dt, dev).unwrap();
                         for &t_val in &[0.0f32, 1.0 / 3.0, 1.0] {
                             let got =
@@ -580,6 +569,7 @@ mod tests {
                                 action: ea,
                                 memory: Some(&mr),
                             };
+                            let gr = Some(ObjGrounding::Pooled(&grd));
                             let (wv, wr, wd, wm, wd3, wc) = if is_cfg {
                                 let o = m
                                     .dynamics
@@ -587,7 +577,7 @@ mod tests {
                                         input,
                                         Some(&psr),
                                         Some(&pcr),
-                                        Some(ObjGrounding::Pooled(&grd)),
+                                        gr,
                                         2,
                                         true,
                                         true,
@@ -605,13 +595,7 @@ mod tests {
                             } else {
                                 let o = m
                                     .dynamics
-                                    .forward_velocity(
-                                        input,
-                                        Some(&psr),
-                                        Some(&pcr),
-                                        Some(ObjGrounding::Pooled(&grd)),
-                                        true,
-                                    )
+                                    .forward_velocity(input, Some(&psr), Some(&pcr), gr, true)
                                     .unwrap();
                                 (
                                     o.velocity,
@@ -622,7 +606,6 @@ mod tests {
                                     Some(o.cond_eff),
                                 )
                             };
-                            let rtol = if is_f16 { tol } else { 0.0 };
                             let sc = (1.0 - t_val).max(0.05);
                             assert_close(
                                 &got.velocity.mul_scalar(sc).unwrap(),

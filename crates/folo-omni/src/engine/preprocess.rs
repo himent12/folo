@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{OmniError, Result, ensure_omni};
 
+use super::helpers::validate_rgb24_image;
+
 /// How incoming RGB [`Image`] frames whose resolution differs from a model's `image_size`
 /// are adapted before inference and how output detections are mapped back to source pixels.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -26,29 +28,6 @@ pub enum OmniResizePolicy {
     /// Anisotropic bilinear stretch resize via [`folo_data::resize::resize`], automatically
     /// unmapping output detections back to original source pixel coordinates.
     Stretch,
-}
-
-fn validate_rgb_image(frame: &Image, caller: &str) -> Result<()> {
-    ensure_omni!(
-        frame.width > 0 && frame.height > 0,
-        "{caller}: frame dimensions {}x{} must be positive",
-        frame.width,
-        frame.height
-    );
-    let expected = (frame.width as usize)
-        .checked_mul(frame.height as usize)
-        .and_then(|p| p.checked_mul(3))
-        .ok_or_else(|| {
-        OmniError::Invalid(format!("{caller}: frame dimensions {}x{} overflow", frame.width, frame.height))
-    })?;
-    ensure_omni!(
-        frame.data.len() == expected,
-        "{caller}: frame buffer length {} does not match {}x{}x3",
-        frame.data.len(),
-        frame.width,
-        frame.height
-    );
-    Ok(())
 }
 
 /// Prepare `frame` to match `target_wh = [target_w, target_h]` according to `policy`.
@@ -79,7 +58,7 @@ pub(crate) fn prepare_frame_for_policy<'a>(
             OmniError::Invalid(format!("{caller}: target size {tw}x{th}x3 exceeds addressable memory"))
         })?;
     let _ = target_bytes;
-    validate_rgb_image(frame, caller)?;
+    validate_rgb24_image(frame, caller)?;
 
     if frame.width == tw && frame.height == th {
         return Ok((Cow::Borrowed(frame), None));

@@ -128,16 +128,32 @@ fn build_mlp_layers(cfg: &OmniActorCriticConfig, rng: &mut Rng) -> Result<Vec<Ml
     Ok(layers)
 }
 
+fn module_device(m: &dyn Module) -> Device {
+    m.named_tensors().first().map_or(Device::Cpu, |nt| nt.tensor.device())
+}
+
+fn visit_mlp_layers(layers: &[MlpLayer], f: &mut dyn FnMut(&str, &dyn Module)) {
+    for (i, layer) in layers.iter().enumerate() {
+        f(&format!("layers.{i}"), layer);
+    }
+}
+
+fn visit_indexed<M: Module>(nets: &[M], f: &mut dyn FnMut(&str, &dyn Module)) {
+    for (i, net) in nets.iter().enumerate() {
+        f(&i.to_string(), net);
+    }
+}
+
+fn out_linear(w: Tensor, out_dim: usize) -> Result<Linear> {
+    Ok(Linear::from_tensors(w.requires_grad_(), Some(Tensor::zeros([out_dim]).requires_grad_()))?)
+}
+
 fn small_out_linear(out_dim: usize, in_dim: usize, rng: &mut Rng) -> Result<Linear> {
-    let w = Tensor::randn([out_dim, in_dim], 0.0, ACTOR_OUT_INIT_STD, rng).requires_grad_();
-    let b = Tensor::zeros([out_dim]).requires_grad_();
-    Ok(Linear::from_tensors(w, Some(b))?)
+    out_linear(Tensor::randn([out_dim, in_dim], 0.0, ACTOR_OUT_INIT_STD, rng), out_dim)
 }
 
 fn zero_out_linear(out_dim: usize, in_dim: usize) -> Result<Linear> {
-    let w = Tensor::zeros([out_dim, in_dim]).requires_grad_();
-    let b = Tensor::zeros([out_dim]).requires_grad_();
-    Ok(Linear::from_tensors(w, Some(b))?)
+    out_linear(Tensor::zeros([out_dim, in_dim]), out_dim)
 }
 
 impl OmniPolicyHead {
@@ -205,7 +221,7 @@ impl OmniPolicyHead {
 
     /// Device on which this Actor head resides.
     pub fn device(&self) -> Device {
-        self.named_tensors().first().map_or(Device::Cpu, |nt| nt.tensor.device())
+        module_device(self)
     }
 
     /// Forward pass mapping `[B, feature_dim]` state features into an [`OmniPolicyDist`] (with
@@ -345,9 +361,7 @@ impl OmniPolicyHead {
 
 impl Module for OmniPolicyHead {
     fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        for (i, layer) in self.layers.iter().enumerate() {
-            f(&format!("layers.{i}"), layer);
-        }
+        visit_mlp_layers(&self.layers, f);
         match &self.head {
             PolicyOutHead::Discrete { out } => f("out", out),
             PolicyOutHead::Continuous { mean_out, log_std_out } => {
@@ -397,10 +411,16 @@ pub struct OmniCriticNet {
 }
 
 impl OmniCriticNet {
+    fn new_with_out_dim(cfg: &OmniActorCriticConfig, out_dim: usize, rng: &mut Rng) -> Result<Self> {
+        Ok(Self {
+            simnorm_groups: cfg.simnorm_groups,
+            layers: build_mlp_layers(cfg, rng)?,
+            out: zero_out_linear(out_dim, cfg.hidden_dim)?,
+        })
+    }
+
     fn new(cfg: &OmniActorCriticConfig, rng: &mut Rng) -> Result<Self> {
-        let layers = build_mlp_layers(cfg, rng)?;
-        let out = zero_out_linear(cfg.twohot.num_bins, cfg.hidden_dim)?;
-        Ok(Self { simnorm_groups: cfg.simnorm_groups, layers, out })
+        Self::new_with_out_dim(cfg, cfg.twohot.num_bins, rng)
     }
 
     fn forward_logits(&self, x: &Tensor) -> Result<Tensor> {
@@ -411,11 +431,41 @@ impl OmniCriticNet {
 
 impl Module for OmniCriticNet {
     fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        for (i, layer) in self.layers.iter().enumerate() {
-            f(&format!("layers.{i}"), layer);
-        }
+        visit_mlp_layers(&self.layers, f);
         f("out", &self.out);
     }
+}
+
+macro_rules! critic_ensemble_common {
+    ($ty:ty) => {
+        impl $ty {
+            /// Number of critics in this ensemble.
+            pub fn len(&self) -> usize {
+                self.nets.len()
+            }
+
+            /// True if empty.
+            pub fn is_empty(&self) -> bool {
+                self.nets.is_empty()
+            }
+
+            /// Floating weight dtype of this ensemble.
+            pub fn weight_dtype(&self) -> DType {
+                Module::dtype(self)
+            }
+
+            /// Device holding this ensemble's parameters.
+            pub fn device(&self) -> Device {
+                module_device(self)
+            }
+        }
+
+        impl Module for $ty {
+            fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
+                visit_indexed(&self.nets, f);
+            }
+        }
+    };
 }
 
 /// Ensemble of `num_critics` independent state-value distributional [`OmniCriticNet`]s.
@@ -423,38 +473,17 @@ pub struct OmniCriticEnsemble {
     nets: Vec<OmniCriticNet>,
 }
 
+critic_ensemble_common!(OmniCriticEnsemble);
+
 impl OmniCriticEnsemble {
     pub(super) fn new(cfg: &OmniActorCriticConfig, rng: &mut Rng) -> Result<Self> {
-        let mut nets = Vec::with_capacity(cfg.num_critics);
-        for _ in 0..cfg.num_critics {
-            nets.push(OmniCriticNet::new(cfg, rng)?);
-        }
+        let nets = (0..cfg.num_critics).map(|_| OmniCriticNet::new(cfg, rng)).collect::<Result<_>>()?;
         Ok(Self { nets })
     }
 
     /// Empty placeholder ensemble used when `OmniActorCriticConfig::use_q_critic == true`.
     pub(super) fn empty() -> Self {
         Self { nets: Vec::new() }
-    }
-
-    /// Number of critics in this ensemble.
-    pub fn len(&self) -> usize {
-        self.nets.len()
-    }
-
-    /// True if empty (only when `use_q_critic == true` and Q-critics are active instead).
-    pub fn is_empty(&self) -> bool {
-        self.nets.is_empty()
-    }
-
-    /// Floating weight dtype of this ensemble.
-    pub fn weight_dtype(&self) -> DType {
-        Module::dtype(self)
-    }
-
-    /// Device holding this ensemble's parameters.
-    pub fn device(&self) -> Device {
-        self.named_tensors().first().map_or(Device::Cpu, |nt| nt.tensor.device())
     }
 
     /// Forward every critic in the ensemble, returning `num_critics` `[B, num_bins]` logit tensors.
@@ -469,14 +498,6 @@ impl OmniCriticEnsemble {
     }
 }
 
-impl Module for OmniCriticEnsemble {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        for (i, net) in self.nets.iter().enumerate() {
-            f(&i.to_string(), net);
-        }
-    }
-}
-
 /// Single discrete action-value distributional Critic network:
 /// `num_layers` × (`Linear -> LayerNorm -> SiLU`) (+ optional [`simnorm`]) -> zero-initialised
 /// `Linear(hidden_dim -> num_actions * num_bins)` reshaped to `[B, num_actions, num_bins]`
@@ -484,9 +505,7 @@ impl Module for OmniCriticEnsemble {
 pub struct OmniQCriticNet {
     num_actions: usize,
     num_bins: usize,
-    simnorm_groups: usize,
-    layers: Vec<MlpLayer>,
-    out: Linear,
+    core: OmniCriticNet,
 }
 
 impl OmniQCriticNet {
@@ -494,32 +513,20 @@ impl OmniQCriticNet {
         let WorldActionConfig::Discrete { num_actions } = cfg.action else {
             return Err(OmniError::Invalid("OmniQCriticNet: requires WorldActionConfig::Discrete".into()));
         };
-        let layers = build_mlp_layers(cfg, rng)?;
-        let out = zero_out_linear(num_actions * cfg.twohot.num_bins, cfg.hidden_dim)?;
-        Ok(Self {
-            num_actions,
-            num_bins: cfg.twohot.num_bins,
-            simnorm_groups: cfg.simnorm_groups,
-            layers,
-            out,
-        })
+        let core = OmniCriticNet::new_with_out_dim(cfg, num_actions * cfg.twohot.num_bins, rng)?;
+        Ok(Self { num_actions, num_bins: cfg.twohot.num_bins, core })
     }
 
     /// Forward pass producing `[B, num_actions, num_bins]` symlog two-hot Q-logits.
     pub fn forward_q_logits(&self, x: &Tensor) -> Result<Tensor> {
         let (b, _) = x.dims2()?;
-        let h = forward_mlp_trunk(&self.layers, x, self.simnorm_groups)?;
-        let flat = self.out.forward(&h)?;
-        Ok(flat.reshape([b, self.num_actions, self.num_bins])?)
+        Ok(self.core.forward_logits(x)?.reshape([b, self.num_actions, self.num_bins])?)
     }
 }
 
 impl Module for OmniQCriticNet {
     fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        for (i, layer) in self.layers.iter().enumerate() {
-            f(&format!("layers.{i}"), layer);
-        }
-        f("out", &self.out);
+        self.core.visit_children(f);
     }
 }
 
@@ -531,6 +538,8 @@ pub struct OmniQCriticEnsemble {
     num_bins: usize,
 }
 
+critic_ensemble_common!(OmniQCriticEnsemble);
+
 impl OmniQCriticEnsemble {
     pub(super) fn new(cfg: &OmniActorCriticConfig, rng: &mut Rng) -> Result<Self> {
         let WorldActionConfig::Discrete { num_actions } = cfg.action else {
@@ -538,21 +547,8 @@ impl OmniQCriticEnsemble {
                 "OmniQCriticEnsemble: requires WorldActionConfig::Discrete".into(),
             ));
         };
-        let mut nets = Vec::with_capacity(cfg.num_critics);
-        for _ in 0..cfg.num_critics {
-            nets.push(OmniQCriticNet::new(cfg, rng)?);
-        }
+        let nets = (0..cfg.num_critics).map(|_| OmniQCriticNet::new(cfg, rng)).collect::<Result<_>>()?;
         Ok(Self { nets, num_actions, num_bins: cfg.twohot.num_bins })
-    }
-
-    /// Number of Q-critics in this ensemble.
-    pub fn len(&self) -> usize {
-        self.nets.len()
-    }
-
-    /// True if empty (never true for validated Q-critic ensembles).
-    pub fn is_empty(&self) -> bool {
-        self.nets.is_empty()
     }
 
     /// Discrete action count `A`.
@@ -563,16 +559,6 @@ impl OmniQCriticEnsemble {
     /// Two-hot distributional bin count `K`.
     pub fn num_bins(&self) -> usize {
         self.num_bins
-    }
-
-    /// Floating weight dtype of this ensemble.
-    pub fn weight_dtype(&self) -> DType {
-        Module::dtype(self)
-    }
-
-    /// Device holding this ensemble's parameters.
-    pub fn device(&self) -> Device {
-        self.named_tensors().first().map_or(Device::Cpu, |nt| nt.tensor.device())
     }
 
     /// Forward every Q-critic in the ensemble, returning `num_critics` `[B, A, num_bins]` tensors.
@@ -598,15 +584,7 @@ impl super::OmniActorCritic {
             .iter()
             .chain(&self.target_q_critics)
             .flat_map(|ensemble| &ensemble.nets)
-            .map(|net| &net.layers[0].linear);
+            .map(|net| &net.core.layers[0].linear);
         std::iter::once(&self.actor.layers[0].linear).chain(values).chain(actions)
-    }
-}
-
-impl Module for OmniQCriticEnsemble {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        for (i, net) in self.nets.iter().enumerate() {
-            f(&i.to_string(), net);
-        }
     }
 }

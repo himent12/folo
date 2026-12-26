@@ -5,11 +5,12 @@
 use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 use folo_data::mix_seed;
 use folo_data::world::Action;
-use folo_world::{BatchedNoiseMode, PlannerConfig, WorldValueHead, symexp_f32};
+use folo_world::{BatchedNoiseMode, PlannerConfig, WorldValueHead};
 
 use crate::engine::helpers::{check_wasm_gpu_readback, done_and_alive_probs_f64, future_pyramid_pixel_hw};
 use crate::engine::{
     BatchedOmniRolloutEngine, BatchedOmniState, BatchedOmniStep, BatchedPriorMode, OmniModel,
+    decode_symlog_rewards,
 };
 use crate::error::{OmniError, Result, check_nonneg_f32, check_prob_f32, ensure_omni};
 use crate::model::fast_infer::host_tensor_to_f32_vec;
@@ -219,21 +220,15 @@ impl OmniTrajectoryAccumulator {
                     te.critic_members.as_ref().map(|(t, _)| t),
                 ])?;
                 let rewards = match rew_host {
-                    Some(ref t) => decode_symexp_rewards(&host_tensor_to_f32_vec(t)?, active_branches)?,
+                    Some(ref t) => decode_symlog_rewards(&host_tensor_to_f32_vec(t)?, "BatchedOmniStep")?,
                     None => vec![0.0f32; active_branches],
                 };
                 let (done_probs_f64, alive_probs_f64) = match done_host {
                     Some(ref t) => decode_done_alive_probs(&host_tensor_to_f32_vec(t)?, active_branches)?,
                     None => (vec![0.0; active_branches], vec![1.0; active_branches]),
                 };
-                let term_vals = match (val_host.as_ref(), te.value.as_ref()) {
-                    (Some(t), Some((_, label))) => Some(decode_f64_values(t, active_branches, label)?),
-                    _ => None,
-                };
-                let term_stds = match (mem_host.as_ref(), te.critic_members.as_ref()) {
-                    (Some(t), Some((_, k))) => Some(decode_critic_member_stds(t, *k, active_branches)?),
-                    _ => None,
-                };
+                let (term_vals, term_stds) =
+                    decode_terminal_hosts(val_host.as_ref(), mem_host.as_ref(), &te, active_branches)?;
                 (rewards, done_probs_f64, alive_probs_f64, term_vals, term_stds)
             } else {
                 let active_scores =
@@ -390,43 +385,34 @@ pub(crate) fn extract_step_score_tensors(
     if active_branches == 0 {
         return Ok((None, None));
     }
+    let slice_active = |t: &Tensor| -> Result<Tensor> {
+        check_wasm_gpu_readback(t.device(), "BatchedOmniStep::extract_active_scores")?;
+        let sub = if active_branches == b { t.detach() } else { t.detach().narrow(0, 0, active_branches)? };
+        Ok(sub.contiguous()?)
+    };
     let active_rew = if decode_rewards {
-        match &step.reward_tensor {
-            Some(t) => {
-                check_wasm_gpu_readback(t.device(), "BatchedOmniStep::extract_active_scores")?;
-                if t.dims() != [b, 1] && t.dims() != [b] {
-                    return Err(OmniError::Invalid(format!(
-                        "BatchedOmniStep: reward_tensor shape {:?} != [{b}, 1] or [{b}]",
-                        t.dims()
-                    )));
-                }
-                let sub = if active_branches == b {
-                    t.detach()
-                } else {
-                    t.detach().narrow(0, 0, active_branches)?
-                };
-                Some(sub.contiguous()?.reshape([1, active_branches])?)
-            }
-            None => None,
-        }
+        step.reward_tensor
+            .as_ref()
+            .map(|t| -> Result<Tensor> {
+                ensure_omni!(
+                    t.dims() == [b, 1] || t.dims() == [b],
+                    "BatchedOmniStep: reward_tensor shape {:?} != [{b}, 1] or [{b}]",
+                    t.dims()
+                );
+                Ok(slice_active(t)?.reshape([1, active_branches])?)
+            })
+            .transpose()?
     } else {
         None
     };
-    let active_done = match &step.done_logits {
-        Some(t) => {
-            check_wasm_gpu_readback(t.device(), "BatchedOmniStep::extract_active_scores")?;
-            if t.dims() != [b, 2] {
-                return Err(OmniError::Invalid(format!(
-                    "BatchedOmniStep: done_logits shape {:?} != [{b}, 2]",
-                    t.dims()
-                )));
-            }
-            let sub =
-                if active_branches == b { t.detach() } else { t.detach().narrow(0, 0, active_branches)? };
-            Some(sub.contiguous()?.reshape([1, active_branches, 2])?)
-        }
-        None => None,
-    };
+    let active_done = step
+        .done_logits
+        .as_ref()
+        .map(|t| -> Result<Tensor> {
+            ensure_omni!(t.dims() == [b, 2], "BatchedOmniStep: done_logits shape {:?} != [{b}, 2]", t.dims());
+            Ok(slice_active(t)?.reshape([1, active_branches, 2])?)
+        })
+        .transpose()?;
     Ok((active_rew, active_done))
 }
 
@@ -465,6 +451,25 @@ struct TerminalEvalTensors {
     critic_members: Option<(Tensor, usize)>,
 }
 
+type TerminalHostValues = (Option<Vec<f64>>, Option<Vec<f64>>);
+
+fn decode_terminal_hosts(
+    val_host: Option<&Tensor>,
+    mem_host: Option<&Tensor>,
+    te: &TerminalEvalTensors,
+    active_branches: usize,
+) -> Result<TerminalHostValues> {
+    let vals = match (val_host, te.value.as_ref()) {
+        (Some(t), Some((_, label))) => Some(decode_f64_values(t, active_branches, label)?),
+        _ => None,
+    };
+    let stds = match (mem_host, te.critic_members.as_ref()) {
+        (Some(t), Some((_, k))) => Some(decode_critic_member_stds(t, *k, active_branches)?),
+        _ => None,
+    };
+    Ok((vals, stds))
+}
+
 fn evaluate_terminal_eval_opt<M: OmniModel>(
     engine: &BatchedOmniRolloutEngine<M>,
     step: &BatchedOmniStep,
@@ -476,45 +481,20 @@ fn evaluate_terminal_eval_opt<M: OmniModel>(
     let need_val = f64::from(config.value_weight) > 0.0;
     let need_ac_std = actor_critic.is_some()
         && (f64::from(config.critic_uncertainty_beta) > 0.0 || config.max_plan_uncertainty.is_some());
-    if let Some(vh) = value_head {
-        if !need_val && !need_ac_std {
-            return Ok(None);
-        }
-        let value = if need_val {
-            Some((
-                evaluate_terminal_values_tensor(vh, &engine.state().context, active_branches)?,
-                "value_head",
-            ))
-        } else {
-            None
-        };
-        if !need_ac_std {
-            return Ok(Some(TerminalEvalTensors { value, critic_members: None }));
-        }
-        let ac = actor_critic.expect("checked");
-        check_wasm_gpu_readback(ac.device(), "OmniPlanner::evaluate_terminal_critic_values")?;
-        let _ng = no_grad();
-        let critic_members = with_autocast(false, || -> Result<Option<(Tensor, usize)>> {
-            let feats = extract_batched_rl_features(
-                engine.omni_model(),
-                engine.state(),
-                step.future_pyramid.as_ref(),
-                active_branches,
-                config.fast_future_rl_features,
-                ac.config().feature_mode,
-            )?;
-            let members = ac.predict_critic_values_per_member(feats.as_tensor())?;
-            let k = members.len();
-            (k > 0).then(|| Ok::<_, OmniError>((Tensor::stack(&members, 0)?.detach(), k))).transpose()
-        })?;
-        return Ok(Some(TerminalEvalTensors { value, critic_members }));
-    }
-    let Some(ac) = actor_critic else {
-        return Ok(None);
-    };
     if !need_val && !need_ac_std {
         return Ok(None);
     }
+    let vh_value = value_head
+        .filter(|_| need_val)
+        .map(|vh| -> Result<(Tensor, &'static str)> {
+            Ok((evaluate_terminal_values_tensor(vh, &engine.state().context, active_branches)?, "value_head"))
+        })
+        .transpose()?;
+    let need_ac = actor_critic.is_some() && (need_ac_std || (value_head.is_none() && need_val));
+    if !need_ac {
+        return Ok(vh_value.map(|v| TerminalEvalTensors { value: Some(v), critic_members: None }));
+    }
+    let ac = actor_critic.expect("checked");
     check_wasm_gpu_readback(ac.device(), "OmniPlanner::evaluate_terminal_critic_values")?;
     let _ng = no_grad();
     with_autocast(false, || -> Result<Option<TerminalEvalTensors>> {
@@ -526,7 +506,8 @@ fn evaluate_terminal_eval_opt<M: OmniModel>(
             config.fast_future_rl_features,
             ac.config().feature_mode,
         )?;
-        let (members, value) = if ac.config().use_q_critic {
+        let need_ac_val = value_head.is_none() && need_val;
+        let (members, ac_val) = if need_ac_val && ac.config().use_q_critic {
             // Single forward pass of actor + Q-critics supplies both per-member values and the
             // exact policy expectation `sum_a pi(a|s) * agg_k(Q_k(s, a))`.
             let probs = ac.forward_actor(feats.as_tensor())?.discrete_probs()?.detach();
@@ -537,23 +518,20 @@ fn evaluate_terminal_eval_opt<M: OmniModel>(
                 .collect::<Result<Vec<_>>>()?;
             let members: Vec<Tensor> =
                 qs.iter().map(|qk| Ok(probs.mul(qk)?.sum(1, false)?)).collect::<Result<Vec<_>>>()?;
-            let value = if need_val {
-                let q_agg = ac.aggregate_values(&qs)?;
-                let v = probs.mul(&q_agg)?.sum(1, false)?;
-                Some((v.detach(), "actor_critic"))
-            } else {
-                None
-            };
-            (members, value)
+            let q_agg = ac.aggregate_values(&qs)?;
+            let v = probs.mul(&q_agg)?.sum(1, false)?.detach();
+            (members, Some((v, "actor_critic")))
         } else {
             let members = ac.predict_critic_values_per_member(feats.as_tensor())?;
-            let value =
-                if need_val { Some((ac.aggregate_values(&members)?.detach(), "actor_critic")) } else { None };
-            (members, value)
+            let v = need_ac_val
+                .then(|| Ok::<_, OmniError>((ac.aggregate_values(&members)?.detach(), "actor_critic")))
+                .transpose()?;
+            (members, v)
         };
         let k = members.len();
-        let critic_members = if k > 0 { Some((Tensor::stack(&members, 0)?.detach(), k)) } else { None };
-        Ok(Some(TerminalEvalTensors { value, critic_members }))
+        let critic_members =
+            (k > 0).then(|| Ok::<_, OmniError>((Tensor::stack(&members, 0)?.detach(), k))).transpose()?;
+        Ok(Some(TerminalEvalTensors { value: vh_value.or(ac_val), critic_members }))
     })
 }
 
@@ -584,17 +562,6 @@ pub(crate) fn download_many_to_host(tensors: &[&Tensor]) -> Result<Vec<Tensor>> 
     Ok(out)
 }
 
-pub(crate) fn decode_symexp_rewards(vals: &[f32], active_branches: usize) -> Result<Vec<f32>> {
-    let mut out = Vec::with_capacity(active_branches);
-    for (branch, &raw) in vals.iter().enumerate() {
-        ensure_omni!(raw.is_finite(), "BatchedOmniStep: branch {branch} non-finite symlog reward ({raw})");
-        let decoded = symexp_f32(raw);
-        ensure_omni!(decoded.is_finite(), "BatchedOmniStep: branch {branch} symexp({raw}) overflowed");
-        out.push(decoded);
-    }
-    Ok(out)
-}
-
 pub(crate) fn decode_done_alive_probs(vals: &[f32], active_branches: usize) -> Result<(Vec<f64>, Vec<f64>)> {
     let mut dones = Vec::with_capacity(active_branches);
     let mut alives = Vec::with_capacity(active_branches);
@@ -613,17 +580,15 @@ fn evaluate_terminal_values_tensor(
 ) -> Result<Tensor> {
     check_wasm_gpu_readback(value_head.device(), "OmniPlanner::evaluate_terminal_values")?;
     let (ctx_b, ctx_c, _, _) = post_context.dims4()?;
-    if active_branches > ctx_b {
-        return Err(OmniError::Invalid(format!(
-            "OmniPlanner: active_branches ({active_branches}) > context batch ({ctx_b})"
-        )));
-    }
+    ensure_omni!(
+        active_branches <= ctx_b,
+        "OmniPlanner: active_branches ({active_branches}) > context batch ({ctx_b})"
+    );
     let need_c = value_head.config().in_channels;
-    if need_c > ctx_c {
-        return Err(OmniError::Invalid(format!(
-            "OmniPlanner: value_head in_channels ({need_c}) > context channels ({ctx_c})"
-        )));
-    }
+    ensure_omni!(
+        need_c <= ctx_c,
+        "OmniPlanner: value_head in_channels ({need_c}) > context channels ({ctx_c})"
+    );
     let _ng = no_grad();
     let active_ctx = if active_branches == ctx_b {
         post_context.clone()
@@ -636,22 +601,21 @@ fn evaluate_terminal_values_tensor(
 
 fn decode_f64_values(v_cpu: &Tensor, active_branches: usize, label: &str) -> Result<Vec<f64>> {
     let vals = host_tensor_to_f32_vec(v_cpu)?;
-    if vals.len() != active_branches {
-        return Err(OmniError::Invalid(format!(
-            "OmniPlanner: {label} returned {} values, expected {active_branches}",
-            vals.len()
-        )));
-    }
-    let mut out = Vec::with_capacity(active_branches);
-    for (b, val) in vals.into_iter().enumerate() {
-        if !val.is_finite() {
-            return Err(OmniError::Invalid(format!(
+    ensure_omni!(
+        vals.len() == active_branches,
+        "OmniPlanner: {label} returned {} values, expected {active_branches}",
+        vals.len()
+    );
+    vals.into_iter()
+        .enumerate()
+        .map(|(b, val)| {
+            ensure_omni!(
+                val.is_finite(),
                 "OmniPlanner: branch {b} produced non-finite terminal value from {label} ({val})"
-            )));
-        }
-        out.push(f64::from(val));
-    }
-    Ok(out)
+            );
+            Ok(f64::from(val))
+        })
+        .collect()
 }
 
 fn decode_critic_member_stds(members_cpu: &Tensor, k: usize, active_branches: usize) -> Result<Vec<f64>> {
@@ -662,96 +626,64 @@ fn decode_critic_member_stds(members_cpu: &Tensor, k: usize, active_branches: us
         "OmniPlanner: critic ensemble returned {} values, expected {expected} ({k}x{active_branches})",
         flat.len()
     );
-    let mut out = Vec::with_capacity(active_branches);
     let inv_k = 1.0 / (k.max(1) as f64);
-    for b in 0..active_branches {
-        if k <= 1 {
-            let v = flat[b];
-            ensure_omni!(v.is_finite(), "OmniPlanner: branch {b} non-finite critic member value ({v})");
-            out.push(0.0);
-            continue;
-        }
-        let mut mean = 0.0f64;
-        for m in 0..k {
-            let v = flat[m * active_branches + b];
-            ensure_omni!(v.is_finite(), "OmniPlanner: branch {b} non-finite critic member value ({v})");
-            mean += f64::from(v);
-        }
-        mean *= inv_k;
-        let mut var = 0.0f64;
-        for m in 0..k {
-            let d = f64::from(flat[m * active_branches + b]) - mean;
-            var += d * d;
-        }
-        out.push((var * inv_k).max(0.0).sqrt());
-    }
-    Ok(out)
+    (0..active_branches)
+        .map(|b| {
+            let mut mean = 0.0f64;
+            for m in 0..k {
+                let v = flat[m * active_branches + b];
+                ensure_omni!(v.is_finite(), "OmniPlanner: branch {b} non-finite critic member value ({v})");
+                mean += f64::from(v);
+            }
+            if k <= 1 {
+                return Ok(0.0);
+            }
+            mean *= inv_k;
+            let var: f64 = (0..k).map(|m| (f64::from(flat[m * active_branches + b]) - mean).powi(2)).sum();
+            Ok((var * inv_k).max(0.0).sqrt())
+        })
+        .collect()
 }
 
 /// Evaluate candidate `sequences` across `config.uncertainty_replicas` independent noise replicas
 /// (Common Random Numbers across candidates within each replica, independent across replicas),
 /// scoring each sequence by LCB `mu_R - flow_uncertainty_beta * sigma_R` when `R > 1`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn evaluate_omni_trajectories<M: OmniModel>(
-    engine: &mut BatchedOmniRolloutEngine<M>,
-    root_state: &BatchedOmniState,
+pub(super) fn evaluate_omni_trajectories<M: OmniModel>(
+    ctx: &mut super::PlanCtx<'_, M>,
     sequences: &[Vec<Action>],
-    config: &OmniPlannerConfig,
-    scorer: &ObjectAwareBranchScorer,
-    value_head: Option<&WorldValueHead>,
-    actor_critic: Option<&OmniActorCritic>,
     iter_tag: u64,
 ) -> Result<BatchEvalOutput> {
-    let replicas = config.uncertainty_replicas.max(1);
+    let replicas = ctx.config.uncertainty_replicas.max(1);
     if replicas > 1 {
         ensure_omni!(
-            matches!(engine.noise_mode(), BatchedNoiseMode::Shared),
+            matches!(ctx.engine.noise_mode(), BatchedNoiseMode::Shared),
             "OmniPlanner: uncertainty_replicas ({replicas}) > 1 requires BatchedNoiseMode::Shared for Common Random Numbers within each replica"
         );
     }
+    let root_state = ctx.root_state;
     if replicas == 1 || sequences.is_empty() {
-        return evaluate_omni_trajectories_single_replica(
-            engine,
-            root_state,
-            sequences,
-            config,
-            scorer,
-            value_head,
-            actor_critic,
-            iter_tag,
-        );
+        return evaluate_omni_trajectories_single_replica(ctx, root_state, sequences, iter_tag);
     }
     let mut outputs = Vec::with_capacity(replicas);
     for rep in 0..replicas {
         let mut rep_root = root_state.clone();
         rep_root.seed = replica_seed(root_state.seed, rep);
-        outputs.push(evaluate_omni_trajectories_single_replica(
-            engine,
-            &rep_root,
-            sequences,
-            config,
-            scorer,
-            value_head,
-            actor_critic,
-            iter_tag,
-        )?);
+        outputs.push(evaluate_omni_trajectories_single_replica(ctx, &rep_root, sequences, iter_tag)?);
     }
-    Ok(aggregate_replica_outputs(&outputs, config.flow_uncertainty_beta))
+    Ok(aggregate_replica_outputs(&outputs, ctx.config.flow_uncertainty_beta))
 }
 
 /// Single-replica evaluation of candidate `sequences` (of length `eval_horizon <= config.planner.horizon`)
 /// in chunks of `engine.batch_size()`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn evaluate_omni_trajectories_single_replica<M: OmniModel>(
-    engine: &mut BatchedOmniRolloutEngine<M>,
+pub(super) fn evaluate_omni_trajectories_single_replica<M: OmniModel>(
+    ctx: &mut super::PlanCtx<'_, M>,
     root_state: &BatchedOmniState,
     sequences: &[Vec<Action>],
-    config: &OmniPlannerConfig,
-    scorer: &ObjectAwareBranchScorer,
-    value_head: Option<&WorldValueHead>,
-    actor_critic: Option<&OmniActorCritic>,
     iter_tag: u64,
 ) -> Result<BatchEvalOutput> {
+    let (config, scorer, value_head, actor_critic) =
+        (ctx.config, ctx.scorer, ctx.value_head, ctx.actor_critic);
+    let engine = &mut *ctx.engine;
     let total = sequences.len();
     if total == 0 {
         return Ok(BatchEvalOutput {
@@ -851,16 +783,10 @@ pub(crate) fn evaluate_omni_trajectories_single_replica<M: OmniModel>(
             ])?;
             let rew_vals = rew_host.as_ref().map(host_tensor_to_f32_vec).transpose()?;
             let done_vals = done_host.as_ref().map(host_tensor_to_f32_vec).transpose()?;
-            let terminal_values =
-                match (val_host.as_ref(), term_eval_opt.as_ref().and_then(|te| te.value.as_ref())) {
-                    (Some(t), Some((_, label))) => Some(decode_f64_values(t, chunk_len, label)?),
-                    _ => None,
-                };
-            let terminal_critic_stds =
-                match (mem_host.as_ref(), term_eval_opt.as_ref().and_then(|te| te.critic_members.as_ref())) {
-                    (Some(t), Some((_, k))) => Some(decode_critic_member_stds(t, *k, chunk_len)?),
-                    _ => None,
-                };
+            let (terminal_values, terminal_critic_stds) = match term_eval_opt.as_ref() {
+                Some(te) => decode_terminal_hosts(val_host.as_ref(), mem_host.as_ref(), te, chunk_len)?,
+                None => (None, None),
+            };
 
             let mut rew_cursor = 0usize;
             let mut done_cursor = 0usize;
@@ -872,7 +798,7 @@ pub(crate) fn evaluate_omni_trajectories_single_replica<M: OmniModel>(
                     let slice = &rew_vals.as_ref().expect("rew downloaded")
                         [rew_cursor * chunk_len..(rew_cursor + 1) * chunk_len];
                     rew_cursor += 1;
-                    decode_symexp_rewards(slice, chunk_len)?
+                    decode_symlog_rewards(slice, "BatchedOmniStep")?
                 } else {
                     zero_rewards.clone()
                 };

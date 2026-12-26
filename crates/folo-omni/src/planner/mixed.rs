@@ -3,10 +3,10 @@
 //! [`FuturePyramid`] RL feature extraction helpers for [`super::OmniPlanner`].
 
 use folo_core::rng::Rng;
-use folo_core::{Device, Tensor, no_grad, with_autocast};
+use folo_core::{Tensor, no_grad, with_autocast};
 use folo_data::mix_seed;
 use folo_data::world::{Action, ActionSpace};
-use folo_world::{BatchedNoiseMode, WorldValueHead};
+use folo_world::BatchedNoiseMode;
 
 use crate::engine::helpers::perception_weights_sig;
 use crate::engine::{
@@ -20,37 +20,27 @@ use crate::rl::{
     extract_rl_features_from_batched_state_mode, extract_rl_features_from_future_mode,
 };
 
-use super::OmniPlannerConfig;
-use super::objectives::ObjectAwareBranchScorer;
 use super::scoring::{
-    OmniTrajectoryAccumulator, PolicyRolloutOutput, aggregate_replica_outputs, evaluate_omni_trajectories,
-    evaluate_omni_trajectories_single_replica, replica_seed, should_emit_future,
+    BatchEvalOutput, OmniTrajectoryAccumulator, PolicyRolloutOutput, download_many_to_host,
+    evaluate_omni_trajectories, should_emit_future,
 };
+use super::{OmniPlannerConfig, PlanCtx};
 
 /// Move a small [`OmniPolicyDist`] to CPU in at most ONE `folo_gpu::download_many` submission so
 /// greedy + stochastic action sampling runs on host with zero extra GPU syncs.
 fn policy_dist_to_cpu(dist: &OmniPolicyDist) -> Result<OmniPolicyDist> {
     match dist {
-        OmniPolicyDist::Discrete { logits, unimix } => Ok(OmniPolicyDist::Discrete {
-            logits: if logits.device().is_cpu() { logits.clone() } else { logits.to_device(Device::Cpu)? },
-            unimix: *unimix,
-        }),
+        OmniPolicyDist::Discrete { logits, unimix } => {
+            let logits = download_many_to_host(&[logits])?.pop().expect("logits");
+            Ok(OmniPolicyDist::Discrete { logits, unimix: *unimix })
+        }
         OmniPolicyDist::Continuous { mean, log_std, log_std_min, log_std_max } => {
-            let dev = mean.device();
-            if dev.is_cpu() {
-                return Ok(dist.clone());
-            }
-            let (mean_cpu, log_std_cpu) = if let Some(ctx) = folo_gpu::context_for(dev) {
-                let mut host = folo_gpu::download_many(&ctx, &[mean, log_std])?;
-                let ls = host.pop().expect("log_std");
-                let mn = host.pop().expect("mean");
-                (mn, ls)
-            } else {
-                (mean.to_device(Device::Cpu)?, log_std.to_device(Device::Cpu)?)
-            };
+            let mut host = download_many_to_host(&[mean, log_std])?;
+            let log_std = host.pop().expect("log_std");
+            let mean = host.pop().expect("mean");
             Ok(OmniPolicyDist::Continuous {
-                mean: mean_cpu,
-                log_std: log_std_cpu,
+                mean,
+                log_std,
                 log_std_min: *log_std_min,
                 log_std_max: *log_std_max,
             })
@@ -176,6 +166,23 @@ fn validated_batched_prev_n3<'a>(
     None
 }
 
+fn validated_batched_future_and_prev<'a>(
+    omni: &FoloOmniModel,
+    state: &'a BatchedOmniState,
+    step_future: Option<&'a FuturePyramid>,
+) -> Option<(&'a FuturePyramid, Option<&'a Tensor>, usize)> {
+    let fp = validated_batched_future(omni, state, step_future)?;
+    let b = fp.f3.dims().first().copied().unwrap_or(0);
+    if fp.f4.dims().first().copied() != Some(b) || fp.f5.dims().first().copied() != Some(b) {
+        return None;
+    }
+    let valid_prev = validated_batched_prev_n3(omni, state, fp);
+    if omni.config().context_len >= 2 && valid_prev.is_none() {
+        return None;
+    }
+    Some((fp, valid_prev, b))
+}
+
 /// Extract `[active, feature_dim]` RL features for the leading `active` slots of `state`,
 /// using [`extract_rl_features_from_future_mode`] directly from authenticated `step_future` /
 /// `state.last_future` when `fast_future` is enabled (skipping `OmniPerceptionEncoder + OmniNeck`),
@@ -188,38 +195,16 @@ pub(crate) fn extract_batched_rl_features(
     fast_future: bool,
     mode: OmniRlFeatureMode,
 ) -> Result<OmniRlFeatures> {
-    if fast_future && let Some(fp) = validated_batched_future(omni, state, step_future) {
-        let b = fp.f3.dims().first().copied().unwrap_or(0);
-        if active > 0
-            && active <= b
-            && fp.f4.dims().first().copied() == Some(b)
-            && fp.f5.dims().first().copied() == Some(b)
-        {
-            let valid_prev = validated_batched_prev_n3(omni, state, fp);
-            let prev_ok = omni.config().context_len < 2 || valid_prev.is_some();
-            if prev_ok {
-                let fp_in = if active == b {
-                    fp.clone()
-                } else {
-                    map_future_pyramid(fp, |t| Ok(t.narrow(0, 0, active)?))?
-                };
-                let mem_in = state
-                    .memory
-                    .as_ref()
-                    .map(|m| if active == b { Ok(m.clone()) } else { m.narrow(0, 0, active) })
-                    .transpose()?;
-                let prev_in = valid_prev
-                    .map(|p| if active == b { Ok(p.clone()) } else { p.narrow(0, 0, active) })
-                    .transpose()?;
-                return extract_rl_features_from_future_mode(
-                    omni,
-                    &fp_in,
-                    prev_in.as_ref(),
-                    mem_in.as_ref(),
-                    mode,
-                );
-            }
-        }
+    if fast_future
+        && let Some((fp, valid_prev, b)) = validated_batched_future_and_prev(omni, state, step_future)
+        && active > 0
+        && active <= b
+    {
+        let slice = |t: &Tensor| if active == b { Ok(t.clone()) } else { Ok(t.narrow(0, 0, active)?) };
+        let fp_in = if active == b { fp.clone() } else { map_future_pyramid(fp, slice)? };
+        let mem_in = state.memory.as_ref().map(slice).transpose()?;
+        let prev_in = valid_prev.map(slice).transpose()?;
+        return extract_rl_features_from_future_mode(omni, &fp_in, prev_in.as_ref(), mem_in.as_ref(), mode);
     }
     extract_rl_features_from_batched_state_mode(omni, state, Some(active), mode)
 }
@@ -238,32 +223,26 @@ pub(crate) fn extract_batched_slots_rl_features(
     if slots.iter().enumerate().all(|(i, &s)| s == i) {
         return extract_batched_rl_features(omni, state, None, slots.len(), fast_future, mode);
     }
-    if fast_future && let Some(fp) = validated_batched_future(omni, state, None) {
-        let b = fp.f3.dims().first().copied().unwrap_or(0);
-        let valid_prev = validated_batched_prev_n3(omni, state, fp);
-        let prev_ok = omni.config().context_len < 2 || valid_prev.is_some();
-        if prev_ok
-            && fp.f4.dims().first().copied() == Some(b)
-            && fp.f5.dims().first().copied() == Some(b)
-            && slots.iter().all(|&s| s < b)
-        {
-            let ids: Vec<u32> = slots.iter().map(|&s| s as u32).collect();
-            let dev = fp.f3.device();
-            let mut idx = Tensor::from_vec(ids, [slots.len()])?;
-            if !dev.is_cpu() {
-                idx = idx.to_device(dev)?;
-            }
-            let fp_sel = map_future_pyramid(fp, |t| Ok(t.index_select(0, &idx)?))?;
-            let mem_sel = state.memory.as_ref().map(|m| m.index_select(0, &idx)).transpose()?;
-            let prev_sel = valid_prev.map(|p| p.index_select(0, &idx)).transpose()?;
-            return extract_rl_features_from_future_mode(
-                omni,
-                &fp_sel,
-                prev_sel.as_ref(),
-                mem_sel.as_ref(),
-                mode,
-            );
+    if fast_future
+        && let Some((fp, valid_prev, b)) = validated_batched_future_and_prev(omni, state, None)
+        && slots.iter().all(|&s| s < b)
+    {
+        let ids: Vec<u32> = slots.iter().map(|&s| s as u32).collect();
+        let dev = fp.f3.device();
+        let mut idx = Tensor::from_vec(ids, [slots.len()])?;
+        if !dev.is_cpu() {
+            idx = idx.to_device(dev)?;
         }
+        let fp_sel = map_future_pyramid(fp, |t| Ok(t.index_select(0, &idx)?))?;
+        let mem_sel = state.memory.as_ref().map(|m| m.index_select(0, &idx)).transpose()?;
+        let prev_sel = valid_prev.map(|p| p.index_select(0, &idx)).transpose()?;
+        return extract_rl_features_from_future_mode(
+            omni,
+            &fp_sel,
+            prev_sel.as_ref(),
+            mem_sel.as_ref(),
+            mode,
+        );
     }
     extract_rl_features_for_batched_slots(omni, state, slots, mode)
 }
@@ -291,30 +270,20 @@ pub(crate) fn extract_states_rl_features(
                 let prev = need_prev.then_some(st.prev_n3.as_ref()).flatten();
                 return extract_rl_features_from_future_mode(omni, fp, prev, st.memory.as_ref(), mode);
             }
-            let mut f3s = Vec::with_capacity(states.len());
-            let mut f4s = Vec::with_capacity(states.len());
-            let mut f5s = Vec::with_capacity(states.len());
-            let mut mems = Vec::with_capacity(states.len());
-            let mut prevs = Vec::with_capacity(states.len());
-            for st in states {
-                let fp = st.last_future.as_ref().expect("checked");
-                f3s.push(fp.f3.clone());
-                f4s.push(fp.f4.clone());
-                f5s.push(fp.f5.clone());
-                if let Some(ref m) = st.memory {
-                    mems.push(m.clone());
-                }
-                if need_prev && let Some(ref p) = st.prev_n3 {
-                    prevs.push(p.clone());
-                }
-            }
+            let cat_opt = |ts: Vec<Tensor>| (!ts.is_empty()).then(|| Tensor::cat(&ts, 0)).transpose();
+            let fps: Vec<&FuturePyramid> =
+                states.iter().map(|s| s.last_future.as_ref().expect("checked")).collect();
             let fp_batch = FuturePyramid {
-                f3: Tensor::cat(&f3s, 0)?,
-                f4: Tensor::cat(&f4s, 0)?,
-                f5: Tensor::cat(&f5s, 0)?,
+                f3: Tensor::cat(&fps.iter().map(|fp| fp.f3.clone()).collect::<Vec<_>>(), 0)?,
+                f4: Tensor::cat(&fps.iter().map(|fp| fp.f4.clone()).collect::<Vec<_>>(), 0)?,
+                f5: Tensor::cat(&fps.iter().map(|fp| fp.f5.clone()).collect::<Vec<_>>(), 0)?,
             };
-            let mem_batch = if mems.is_empty() { None } else { Some(Tensor::cat(&mems, 0)?) };
-            let prev_batch = if prevs.is_empty() { None } else { Some(Tensor::cat(&prevs, 0)?) };
+            let mem_batch = cat_opt(states.iter().filter_map(|s| s.memory.clone()).collect())?;
+            let prev_batch = if need_prev {
+                cat_opt(states.iter().filter_map(|s| s.prev_n3.clone()).collect())?
+            } else {
+                None
+            };
             return extract_rl_features_from_future_mode(
                 omni,
                 &fp_batch,
@@ -327,6 +296,53 @@ pub(crate) fn extract_states_rl_features(
     extract_rl_features_from_states(omni, states, mode)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn choose_policy_step_actions<M: OmniModel>(
+    engine: &BatchedOmniRolloutEngine<M>,
+    ac: &OmniActorCritic,
+    root_cache: Option<&RootPolicyCache>,
+    action_space: &ActionSpace,
+    config: &OmniPlannerConfig,
+    h: usize,
+    chunk_n_pol: usize,
+    include_greedy: bool,
+    rng: &mut Rng,
+) -> Result<Vec<Action>> {
+    if h == 0
+        && let Some(rc) = root_cache
+    {
+        return rc.choose_actions(chunk_n_pol, include_greedy, action_space, rng);
+    }
+    let _ng = no_grad();
+    let dist = with_autocast(false, || {
+        let feats = extract_batched_rl_features(
+            engine.omni_model(),
+            engine.state(),
+            None,
+            chunk_n_pol,
+            config.fast_future_rl_features && h > 0,
+            ac.config().feature_mode,
+        )?;
+        ac.forward_actor(feats.as_tensor())
+    })?;
+    sample_policy_chunk(&dist, include_greedy, action_space, rng)
+}
+
+fn policy_rollout_from_eval(
+    sequences: Vec<Vec<Action>>,
+    eval: BatchEvalOutput,
+    extra_imagined: usize,
+) -> PolicyRolloutOutput {
+    PolicyRolloutOutput {
+        sequences,
+        returns: eval.returns,
+        survivals: eval.survivals,
+        critic_stds: eval.critic_stds,
+        flow_return_stds: eval.flow_return_stds,
+        imagined_steps: eval.imagined_steps.saturating_add(extra_imagined),
+    }
+}
+
 /// Unified single-batch mixed rollout evaluator packing `n_policy` closed-loop Actor policy
 /// branches AND `exp_sequences` exploratory action sequences into the SAME `engine.batch_size()`
 /// GPU rollout chunk(s).
@@ -337,22 +353,15 @@ pub(crate) fn extract_states_rl_features(
 ///   extracts `h >= 1` policy RL features ONLY for the `chunk_n_pol` policy slots (or directly
 ///   from `state.last_future` when `config.fast_future_rl_features` is enabled).
 /// - Output ordering preserves `[policy_0 (greedy), policy_1..n_policy, exp_0..n_exp]`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn evaluate_mixed_omni_trajectories<M: OmniModel>(
-    engine: &mut BatchedOmniRolloutEngine<M>,
-    root_state: &BatchedOmniState,
-    action_space: &ActionSpace,
-    config: &OmniPlannerConfig,
-    scorer: &ObjectAwareBranchScorer,
-    value_head: Option<&WorldValueHead>,
-    actor_critic: Option<&OmniActorCritic>,
+pub(super) fn evaluate_mixed_omni_trajectories<M: OmniModel>(
+    ctx: &mut PlanCtx<'_, M>,
     root_cache: Option<&RootPolicyCache>,
     n_policy: usize,
     exp_sequences: Vec<Vec<Action>>,
     rng: &mut Rng,
     iter_tag: u64,
 ) -> Result<PolicyRolloutOutput> {
-    let effective_n_pol = if actor_critic.is_some() { n_policy } else { 0 };
+    let effective_n_pol = if ctx.actor_critic.is_some() { n_policy } else { 0 };
     let n_exp = exp_sequences.len();
     let total = effective_n_pol + n_exp;
     if total == 0 {
@@ -365,32 +374,18 @@ pub(crate) fn evaluate_mixed_omni_trajectories<M: OmniModel>(
             imagined_steps: 0,
         });
     }
-    let Some(ac) = actor_critic.filter(|_| effective_n_pol > 0) else {
-        let eval = evaluate_omni_trajectories(
-            engine,
-            root_state,
-            &exp_sequences,
-            config,
-            scorer,
-            value_head,
-            actor_critic,
-            iter_tag,
-        )?;
-        return Ok(PolicyRolloutOutput {
-            sequences: exp_sequences,
-            returns: eval.returns,
-            survivals: eval.survivals,
-            critic_stds: eval.critic_stds,
-            flow_return_stds: eval.flow_return_stds,
-            imagined_steps: eval.imagined_steps,
-        });
+    let Some(ac) = ctx.actor_critic.filter(|_| effective_n_pol > 0) else {
+        let eval = evaluate_omni_trajectories(ctx, &exp_sequences, iter_tag)?;
+        return Ok(policy_rollout_from_eval(exp_sequences, eval, 0));
     };
 
-    let batch_size = engine.batch_size();
+    let (root_state, action_space, config, scorer, value_head) =
+        (ctx.root_state, ctx.action_space, ctx.config, ctx.scorer, ctx.value_head);
+    let batch_size = ctx.engine.batch_size();
     let horizon = config.planner.horizon;
     let repeat = config.planner.action_repeat;
-    let sample_cfg = *engine.sample_config();
-    let emit_future = should_emit_future(engine, config, scorer, value_head, actor_critic, horizon > 1);
+    let sample_cfg = *ctx.engine.sample_config();
+    let emit_future = should_emit_future(ctx.engine, config, scorer, value_head, Some(ac), horizon > 1);
 
     let mut sequences = Vec::with_capacity(total);
     let mut returns = Vec::with_capacity(total);
@@ -402,7 +397,7 @@ pub(crate) fn evaluate_mixed_omni_trajectories<M: OmniModel>(
     let replicas = config.uncertainty_replicas.max(1);
     if replicas > 1 {
         ensure_omni!(
-            matches!(engine.noise_mode(), BatchedNoiseMode::Shared),
+            matches!(ctx.engine.noise_mode(), BatchedNoiseMode::Shared),
             "OmniPlanner: uncertainty_replicas ({replicas}) > 1 requires BatchedNoiseMode::Shared for Common Random Numbers within each replica"
         );
         // Generate policy-proposed sequences on a dedicated proposal noise seed first, then score
@@ -416,42 +411,32 @@ pub(crate) fn evaluate_mixed_omni_trajectories<M: OmniModel>(
             let include_greedy = pol_offset == 0;
             let mut prop_root = root_state.clone();
             prop_root.seed = mix_seed(&[root_state.seed, iter_tag, pol_offset as u64, 0x504F_4C50]);
-            engine.restore_state(&prop_root)?;
+            ctx.engine.restore_state(&prop_root)?;
 
             let mut pol_seqs: Vec<Vec<Action>> =
                 (0..chunk_n_pol).map(|_| Vec::with_capacity(horizon)).collect();
             for h in 0..horizon {
                 step_actions.clear();
-                let chosen = if h == 0
-                    && let Some(rc) = root_cache
-                {
-                    rc.choose_actions(chunk_n_pol, include_greedy, action_space, rng)?
-                } else {
-                    let _ng = no_grad();
-                    let dist = with_autocast(false, || {
-                        let feats = extract_batched_rl_features(
-                            engine.omni_model(),
-                            engine.state(),
-                            None,
-                            chunk_n_pol,
-                            config.fast_future_rl_features && h > 0,
-                            ac.config().feature_mode,
-                        )?;
-                        ac.forward_actor(feats.as_tensor())
-                    })?;
-                    sample_policy_chunk(&dist, include_greedy, action_space, rng)?
-                };
+                let chosen = choose_policy_step_actions(
+                    ctx.engine,
+                    ac,
+                    root_cache,
+                    action_space,
+                    config,
+                    h,
+                    chunk_n_pol,
+                    include_greedy,
+                    rng,
+                )?;
                 for (slot, act) in chosen.into_iter().enumerate() {
                     pol_seqs[slot].push(act.clone());
                     step_actions.push(act);
                 }
                 if h + 1 < horizon {
                     let pad_action = step_actions[0].clone();
-                    while step_actions.len() < batch_size {
-                        step_actions.push(pad_action.clone());
-                    }
+                    step_actions.resize(batch_size, pad_action);
                     for _ in 0..repeat {
-                        let _ = engine.step_batch_latents_with_options(
+                        let _ = ctx.engine.step_batch_latents_with_options(
                             &step_actions,
                             &sample_cfg,
                             emit_future,
@@ -466,31 +451,11 @@ pub(crate) fn evaluate_mixed_omni_trajectories<M: OmniModel>(
         sequences.extend(pol_sequences);
         sequences.extend(exp_sequences.iter().cloned());
 
-        let mut outputs = Vec::with_capacity(replicas);
-        for rep in 0..replicas {
-            let mut rep_root = root_state.clone();
-            rep_root.seed = replica_seed(root_state.seed, rep);
-            outputs.push(evaluate_omni_trajectories_single_replica(
-                engine,
-                &rep_root,
-                &sequences,
-                config,
-                scorer,
-                value_head,
-                Some(ac),
-                iter_tag,
-            )?);
-        }
-        let agg = aggregate_replica_outputs(&outputs, config.flow_uncertainty_beta);
-        return Ok(PolicyRolloutOutput {
-            sequences,
-            returns: agg.returns,
-            survivals: agg.survivals,
-            critic_stds: agg.critic_stds,
-            flow_return_stds: agg.flow_return_stds,
-            imagined_steps: agg.imagined_steps.saturating_add(proposal_imagined),
-        });
+        let agg = evaluate_omni_trajectories(ctx, &sequences, iter_tag)?;
+        return Ok(policy_rollout_from_eval(sequences, agg, proposal_imagined));
     }
+
+    let engine = &mut *ctx.engine;
 
     let mut offset = 0usize;
     let mut chunk_idx = 0usize;
@@ -516,25 +481,17 @@ pub(crate) fn evaluate_mixed_omni_trajectories<M: OmniModel>(
         for h in 0..horizon {
             step_actions.clear();
             if chunk_n_pol > 0 {
-                let chosen = if h == 0
-                    && let Some(rc) = root_cache
-                {
-                    rc.choose_actions(chunk_n_pol, include_greedy, action_space, rng)?
-                } else {
-                    let _ng = no_grad();
-                    let dist = with_autocast(false, || {
-                        let feats = extract_batched_rl_features(
-                            engine.omni_model(),
-                            engine.state(),
-                            None,
-                            chunk_n_pol,
-                            config.fast_future_rl_features && h > 0,
-                            ac.config().feature_mode,
-                        )?;
-                        ac.forward_actor(feats.as_tensor())
-                    })?;
-                    sample_policy_chunk(&dist, include_greedy, action_space, rng)?
-                };
+                let chosen = choose_policy_step_actions(
+                    engine,
+                    ac,
+                    root_cache,
+                    action_space,
+                    config,
+                    h,
+                    chunk_n_pol,
+                    include_greedy,
+                    rng,
+                )?;
                 for (slot, act) in chosen.into_iter().enumerate() {
                     pol_seqs[slot].push(act.clone());
                     step_actions.push(act);
@@ -544,9 +501,7 @@ pub(crate) fn evaluate_mixed_omni_trajectories<M: OmniModel>(
                 step_actions.push(seq[h].clone());
             }
             let pad_action = step_actions[0].clone();
-            while step_actions.len() < batch_size {
-                step_actions.push(pad_action.clone());
-            }
+            step_actions.resize(batch_size, pad_action);
 
             for r in 0..repeat {
                 let rollout_step = h * repeat + r;
@@ -596,8 +551,8 @@ mod tests {
     use folo_world::{OdeSolver, SampleConfig};
 
     use super::{extract_batched_rl_features, extract_batched_slots_rl_features, extract_states_rl_features};
-    use crate::engine::{BatchedOmniRolloutEngine, BatchedPriorMode};
-    use crate::model::{FoloOmniModel, FuturePyramid};
+    use crate::engine::{BatchedOmniRolloutEngine, BatchedPriorMode, map_future_pyramid};
+    use crate::model::FoloOmniModel;
     use crate::rl::features::{extract_rl_features_for_batched_slots, extract_rl_features_from_states};
     use crate::rl::{
         OmniRlFeatureMode, extract_rl_features_from_batched_state_mode, extract_rl_features_from_future_mode,
@@ -618,42 +573,29 @@ mod tests {
     fn fast_future_rl_features_fallback_prev_future_f3_and_tag_auth() {
         let scfg = SampleConfig::new(OdeSolver::Euler, 1).with_deterministic_init(true);
         let frames = [make_img(4), make_img(17)];
-        let acts = [Action::Discrete(0), Action::Discrete(1), Action::Discrete(2), Action::Discrete(3)];
+        let acts = [0, 1, 2, 3].map(Action::Discrete);
+        let close = |a: &Tensor, b: &Tensor| assert!(max_diff(a, b) < 1e-6);
         for mode in [OmniRlFeatureMode::LegacyPool, OmniRlFeatureMode::GeoSpatial] {
             let mut e_np = BatchedOmniRolloutEngine::new(make_model(false, 9031), scfg, 4, 5).unwrap();
             e_np.reset_broadcast(&frames, &[], Some(5)).unwrap();
             let s0 = e_np.step_batch_latents(&acts).unwrap();
             let _ng = no_grad();
-            let f_fast = extract_batched_rl_features(
-                e_np.omni_model(),
-                e_np.state(),
-                s0.future_pyramid.as_ref(),
-                3,
-                true,
-                mode,
-            )
-            .unwrap();
-            let f_exact =
-                extract_rl_features_from_batched_state_mode(e_np.omni_model(), e_np.state(), Some(3), mode)
-                    .unwrap();
-            assert!(max_diff(f_fast.as_tensor(), f_exact.as_tensor()) < 1e-6);
-            assert!(
-                max_diff(
-                    extract_batched_slots_rl_features(e_np.omni_model(), e_np.state(), &[3, 1], true, mode)
-                        .unwrap()
-                        .as_tensor(),
-                    extract_rl_features_for_batched_slots(e_np.omni_model(), e_np.state(), &[3, 1], mode)
-                        .unwrap()
-                        .as_tensor()
-                ) < 1e-6
+            let (m, st) = (e_np.omni_model(), e_np.state());
+            close(
+                extract_batched_rl_features(m, st, s0.future_pyramid.as_ref(), 3, true, mode)
+                    .unwrap()
+                    .as_tensor(),
+                extract_rl_features_from_batched_state_mode(m, st, Some(3), mode).unwrap().as_tensor(),
             );
-            let bs: Vec<_> = [0, 2, 3].map(|i| e_np.state().branch_state(i).unwrap()).into();
+            close(
+                extract_batched_slots_rl_features(m, st, &[3, 1], true, mode).unwrap().as_tensor(),
+                extract_rl_features_for_batched_slots(m, st, &[3, 1], mode).unwrap().as_tensor(),
+            );
+            let bs = [0, 2, 3].map(|i| st.branch_state(i).unwrap());
             let refs: Vec<_> = bs.iter().collect();
-            assert!(
-                max_diff(
-                    extract_states_rl_features(e_np.omni_model(), &refs, true, mode).unwrap().as_tensor(),
-                    extract_rl_features_from_states(e_np.omni_model(), &refs, mode).unwrap().as_tensor()
-                ) < 1e-6
+            close(
+                extract_states_rl_features(m, &refs, true, mode).unwrap().as_tensor(),
+                extract_rl_features_from_states(m, &refs, mode).unwrap().as_tensor(),
             );
 
             let mut e_fp = BatchedOmniRolloutEngine::new(make_model(true, 9032), scfg, 4, 7)
@@ -661,71 +603,38 @@ mod tests {
                 .with_prior_mode(BatchedPriorMode::FuturePyramidReuse);
             e_fp.reset_broadcast(&frames, &[], Some(7)).unwrap();
             let _ = e_fp.step_batch_latents(&acts).unwrap();
-            let bs2: Vec<_> = [0, 1, 3].map(|i| e_fp.state().branch_state(i).unwrap()).into();
+            let bs2 = [0, 1, 3].map(|i| e_fp.state().branch_state(i).unwrap());
             let refs2: Vec<_> = bs2.iter().collect();
             assert_eq!(
                 extract_states_rl_features(e_fp.omni_model(), &refs2, true, mode).unwrap().batch_size(),
                 3
             );
             let st1 = e_fp.step_batch_latents(&acts).unwrap();
+            let (m, st) = (e_fp.omni_model(), e_fp.state());
             let (fp, pf3, mem) = (
                 st1.future_pyramid.as_ref().unwrap(),
-                e_fp.state().prev_future_f3.as_ref().unwrap(),
-                e_fp.state().memory.as_ref().unwrap(),
+                st.prev_future_f3.as_ref().unwrap(),
+                st.memory.as_ref().unwrap(),
             );
-            let act_fast =
-                extract_batched_rl_features(e_fp.omni_model(), e_fp.state(), Some(fp), 2, true, mode)
-                    .unwrap();
-            let fp2 = FuturePyramid {
-                f3: fp.f3.narrow(0, 0, 2).unwrap(),
-                f4: fp.f4.narrow(0, 0, 2).unwrap(),
-                f5: fp.f5.narrow(0, 0, 2).unwrap(),
+            let ref_from_future = |sel: &dyn Fn(&Tensor) -> Tensor| {
+                let fp_sel = map_future_pyramid(fp, |t| Ok(sel(t))).unwrap();
+                extract_rl_features_from_future_mode(m, &fp_sel, Some(&sel(pf3)), Some(&sel(mem)), mode)
+                    .unwrap()
             };
-            let act_ref = extract_rl_features_from_future_mode(
-                e_fp.omni_model(),
-                &fp2,
-                Some(&pf3.narrow(0, 0, 2).unwrap()),
-                Some(&mem.narrow(0, 0, 2).unwrap()),
-                mode,
-            )
-            .unwrap();
-            assert!(max_diff(act_fast.as_tensor(), act_ref.as_tensor()) < 1e-6);
-
-            let idx = Tensor::from_slice(&[3u32, 1u32], [2]).unwrap();
-            let fp_s = FuturePyramid {
-                f3: fp.f3.index_select(0, &idx).unwrap(),
-                f4: fp.f4.index_select(0, &idx).unwrap(),
-                f5: fp.f5.index_select(0, &idx).unwrap(),
-            };
-            let sl_ref = extract_rl_features_from_future_mode(
-                e_fp.omni_model(),
-                &fp_s,
-                Some(&pf3.index_select(0, &idx).unwrap()),
-                Some(&mem.index_select(0, &idx).unwrap()),
-                mode,
-            )
-            .unwrap();
-            assert!(
-                max_diff(
-                    extract_batched_slots_rl_features(e_fp.omni_model(), e_fp.state(), &[3, 1], true, mode)
-                        .unwrap()
-                        .as_tensor(),
-                    sl_ref.as_tensor()
-                ) < 1e-6
+            let act_fast = extract_batched_rl_features(m, st, Some(fp), 2, true, mode).unwrap();
+            close(act_fast.as_tensor(), ref_from_future(&|t| t.narrow(0, 0, 2).unwrap()).as_tensor());
+            let idx = Tensor::from_slice(&[3u32, 1], [2]).unwrap();
+            close(
+                extract_batched_slots_rl_features(m, st, &[3, 1], true, mode).unwrap().as_tensor(),
+                ref_from_future(&|t| t.index_select(0, &idx).unwrap()).as_tensor(),
             );
 
-            let ex2 =
-                extract_rl_features_from_batched_state_mode(e_fp.omni_model(), e_fp.state(), Some(2), mode)
-                    .unwrap();
+            let ex2 = extract_rl_features_from_batched_state_mode(m, st, Some(2), mode).unwrap();
             assert!(max_diff(act_fast.as_tensor(), ex2.as_tensor()) > 1e-5);
             fp.f4.copy_from(&Tensor::zeros_like(&fp.f4).unwrap()).unwrap();
-            assert!(
-                max_diff(
-                    extract_batched_rl_features(e_fp.omni_model(), e_fp.state(), None, 2, true, mode)
-                        .unwrap()
-                        .as_tensor(),
-                    ex2.as_tensor()
-                ) < 1e-6
+            close(
+                extract_batched_rl_features(m, st, None, 2, true, mode).unwrap().as_tensor(),
+                ex2.as_tensor(),
             );
         }
     }

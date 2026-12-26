@@ -7,7 +7,7 @@ use folo_world::sampler::{OdeEndpoint, trajectory_midpoint};
 use folo_world::{OdeSolver, SampleConfig, WorldActionConfig};
 
 use crate::error::{OmniError, Result, ensure_omni};
-use crate::model::dynamics::{OdePairMode, PreparedOdeCond, midpoint_two_lanes};
+use crate::model::dynamics::{DynamicsInput, OdePairMode, PreparedOdeCond, midpoint_two_lanes};
 use crate::model::{FuturePyramid, OmniPerceptionContext, OmniVelocityOutput, PreparedObjectPrior};
 
 use super::helpers::{extract_perception_context_for_model, tile_batch};
@@ -93,6 +93,14 @@ pub struct OmniSampleOutput {
     pub future_pyramid: Option<FuturePyramid>,
 }
 
+#[derive(Clone, Copy)]
+struct SampleFlags {
+    emit_future: bool,
+    broadcast_root: bool,
+    compute_reward_done: bool,
+    allow_cfg: bool,
+}
+
 /// Integrate the Rectified Flow ODE from `t = 0` to `t = 1` starting from device-resident `z0`
 /// (`[B, C_z, H_op, W_op]`), extracting [`OmniPerceptionContext`] **ONCE** outside the ODE loop
 /// (or reusing caller-supplied `cached_ctx`). Each trajectory emits [`FuturePyramid`] on
@@ -110,21 +118,10 @@ pub fn sample_next_frame_omni<M: OmniModel + ?Sized>(
     cfg: &SampleConfig,
     emit_future: bool,
 ) -> Result<OmniSampleOutput> {
-    Ok(sample_next_frame_omni_cached_opts(
-        model,
-        context,
-        action,
-        z0,
-        memory,
-        cached_ctx,
-        None,
-        cfg,
-        emit_future,
-        false,
-        true,
-        true,
-    )?
-    .0)
+    let flags =
+        SampleFlags { emit_future, broadcast_root: false, compute_reward_done: true, allow_cfg: true };
+    Ok(sample_next_frame_omni_cached_inner(model, context, action, z0, memory, cached_ctx, None, cfg, flags)?
+        .0)
 }
 
 fn validate_sampler_inputs<M: OmniModel + ?Sized>(
@@ -181,20 +178,8 @@ pub(crate) fn sample_next_frame_omni_cached_cfg<M: OmniModel + ?Sized>(
     broadcast_root: bool,
     allow_cfg: bool,
 ) -> Result<(OmniSampleOutput, Option<Tensor>)> {
-    sample_next_frame_omni_cached_opts(
-        model,
-        context,
-        action,
-        z0,
-        memory,
-        cached_ctx,
-        prev_n3,
-        cfg,
-        emit_future,
-        broadcast_root,
-        true,
-        allow_cfg,
-    )
+    let flags = SampleFlags { emit_future, broadcast_root, compute_reward_done: true, allow_cfg };
+    sample_next_frame_omni_cached_inner(model, context, action, z0, memory, cached_ctx, prev_n3, cfg, flags)
 }
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -211,24 +196,12 @@ pub(crate) fn sample_next_frame_omni_opts<M: OmniModel + ?Sized>(
     emit_future: bool,
     compute_reward_done: bool,
 ) -> Result<(OmniSampleOutput, Option<Tensor>)> {
-    sample_next_frame_omni_cached_opts(
-        model,
-        context,
-        action,
-        z0,
-        memory,
-        cached_ctx,
-        prev_n3,
-        cfg,
-        emit_future,
-        false,
-        compute_reward_done,
-        true,
-    )
+    let flags = SampleFlags { emit_future, broadcast_root: false, compute_reward_done, allow_cfg: true };
+    sample_next_frame_omni_cached_inner(model, context, action, z0, memory, cached_ctx, prev_n3, cfg, flags)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn sample_next_frame_omni_cached_opts<M: OmniModel + ?Sized>(
+fn sample_next_frame_omni_cached_inner<M: OmniModel + ?Sized>(
     model: &M,
     context: &Tensor,
     action: &Tensor,
@@ -237,15 +210,12 @@ fn sample_next_frame_omni_cached_opts<M: OmniModel + ?Sized>(
     cached_ctx: Option<&OmniPerceptionContext>,
     prev_n3: Option<&Tensor>,
     cfg: &SampleConfig,
-    emit_future: bool,
-    broadcast_root: bool,
-    compute_reward_done: bool,
-    allow_cfg: bool,
+    flags: SampleFlags,
 ) -> Result<(OmniSampleOutput, Option<Tensor>)> {
     let b = validate_sampler_inputs(model, context, z0, cfg)?;
     let omni = model.omni_model();
     let world_cfg = model.config();
-    let want_grounding = compute_reward_done && omni.dynamics.has_reward_done();
+    let want_grounding = flags.compute_reward_done && omni.dynamics.has_reward_done();
 
     let tau_val = if cfg.context_noise_level == 0.0 { 0.0 } else { cfg.context_noise_level };
     let maybe_refine = |ctx_in: &OmniPerceptionContext,
@@ -261,16 +231,13 @@ fn sample_next_frame_omni_cached_opts<M: OmniModel + ?Sized>(
         crate::model::bridge::refine_ctx_for_dynamics(omni, ctx_in, ctx_frames, &tau_t, act_in, mem_in)
     };
     let (prepared_prior, next_prev_n3) = if omni.object_prior.is_some() {
+        let prepare_from = |c: &OmniPerceptionContext| -> Result<Option<PreparedObjectPrior>> {
+            let refined = maybe_refine(c, context, action, memory)?;
+            omni.prepare_object_prior(refined.as_ref().unwrap_or(c), want_grounding)
+        };
         match cached_ctx {
-            Some(c) => {
-                let refined = maybe_refine(c, context, action, memory)?;
-                let eff = refined.as_ref().unwrap_or(c);
-                (
-                    omni.prepare_object_prior(eff, want_grounding)?,
-                    (world_cfg.context_len >= 2).then(|| c.n3.clone()),
-                )
-            }
-            None if broadcast_root && b > 1 => {
+            Some(c) => (prepare_from(c)?, (world_cfg.context_len >= 2).then(|| c.n3.clone())),
+            None if flags.broadcast_root && b > 1 => {
                 let ctx_1 = context.narrow(0, 0, 1)?;
                 let pn3_1 = prev_n3.map(|p| p.narrow(0, 0, 1)).transpose()?;
                 let pctx_1 = extract_perception_context_for_model(model, &ctx_1, pn3_1.as_ref())?;
@@ -278,9 +245,7 @@ fn sample_next_frame_omni_cached_opts<M: OmniModel + ?Sized>(
                 let tiled_prior = if omni.config().bridge_loops > 1 {
                     let pctx_b = pctx_1.try_map(|t| tile_batch(t, b))?;
                     drop(pctx_1);
-                    let refined_b = maybe_refine(&pctx_b, context, action, memory)?;
-                    let eff_b = refined_b.as_ref().unwrap_or(&pctx_b);
-                    omni.prepare_object_prior(eff_b, want_grounding)?
+                    prepare_from(&pctx_b)?
                 } else {
                     let prior_1 = omni.prepare_object_prior(&pctx_1, want_grounding)?;
                     drop(pctx_1);
@@ -298,10 +263,7 @@ fn sample_next_frame_omni_cached_opts<M: OmniModel + ?Sized>(
             }
             None => {
                 let pctx = extract_perception_context_for_model(model, context, prev_n3)?;
-                let refined = maybe_refine(&pctx, context, action, memory)?;
-                let eff = refined.as_ref().unwrap_or(&pctx);
-                let prior = omni.prepare_object_prior(eff, want_grounding)?;
-                (prior, (world_cfg.context_len >= 2).then_some(pctx.n3))
+                (prepare_from(&pctx)?, (world_cfg.context_len >= 2).then_some(pctx.n3))
             }
         }
     } else {
@@ -316,9 +278,9 @@ fn sample_next_frame_omni_cached_opts<M: OmniModel + ?Sized>(
         memory,
         prepared_prior.as_ref(),
         cfg,
-        emit_future,
-        compute_reward_done,
-        allow_cfg,
+        flags.emit_future,
+        flags.compute_reward_done,
+        flags.allow_cfg,
     )?;
     Ok((sampled, next_prev_n3))
 }
@@ -648,7 +610,7 @@ fn eval_velocity_omni(
     compute_reward_done: bool,
     return_memory: bool,
 ) -> Result<OmniVelocityOutput> {
-    match state {
+    let (mut out, is_cfg, cond_batch, rescale_consts) = match state {
         OdeEvalState::Hoisted { prepared, rescale_consts } => {
             let is_cfg = prepared.pair_mode == OdePairMode::Cfg;
             let x_2b;
@@ -682,25 +644,18 @@ fn eval_velocity_omni(
                     }
                 })
                 .transpose()?;
-            let velocity = if is_cfg {
-                apply_cfg_guidance(
-                    &dyn_out.velocity,
-                    prepared.cond_batch,
-                    x.dtype(),
-                    cfg_scale,
-                    cfg_rescale,
-                    rescale_consts.as_ref(),
-                )?
-            } else {
-                cast_dtype(dyn_out.velocity, x.dtype())?
-            };
-            Ok(OmniVelocityOutput {
-                velocity,
-                reward: dyn_out.reward,
-                done_logits: dyn_out.done_logits,
-                memory_out: dyn_out.memory_out,
-                future_pyramid,
-            })
+            (
+                OmniVelocityOutput {
+                    velocity: dyn_out.velocity,
+                    reward: dyn_out.reward,
+                    done_logits: dyn_out.done_logits,
+                    memory_out: dyn_out.memory_out,
+                    future_pyramid,
+                },
+                is_cfg,
+                prepared.cond_batch,
+                rescale_consts.as_ref(),
+            )
         }
         OdeEvalState::Unhoisted {
             context,
@@ -716,54 +671,54 @@ fn eval_velocity_omni(
             device,
         } => {
             let t_tensor = Tensor::full_with([*t_batch], t_val as f64, *dtype, *device)?;
-            let Some(cfg_in) = cfg_inputs else {
-                let mut cond = omni.predict_velocity_omni_prepared(
-                    x,
-                    context,
-                    &t_tensor,
-                    tau.as_ref().expect("tau tensor when CFG is disabled"),
-                    action,
-                    *memory,
-                    *prepared_prior,
-                    emit_future,
-                    compute_reward_done,
-                )?;
-                cond.velocity = cast_dtype(cond.velocity, x.dtype())?;
-                return Ok(cond);
+            let (raw, is_cfg) = if let Some(cfg_in) = cfg_inputs {
+                let x_2b = Tensor::cat(&[x.clone(), x.clone()], 0)?;
+                let input = DynamicsInput {
+                    x_t: &x_2b,
+                    context: &cfg_in.context_2b,
+                    t: &t_tensor,
+                    tau: &cfg_in.tau_2b,
+                    action: &cfg_in.action_2b,
+                    memory: cfg_in.memory_2b.as_ref(),
+                };
+                (
+                    omni.predict_velocity_omni_cfg_batched(
+                        input,
+                        cfg_in.prior_spatial_2b.as_ref(),
+                        cfg_in.prior_cond_2b.as_ref(),
+                        prepared_prior.and_then(|p| p.grounding.as_ref()),
+                        *cond_batch,
+                        emit_future,
+                        compute_reward_done,
+                        return_memory,
+                    )?,
+                    true,
+                )
+            } else {
+                (
+                    omni.predict_velocity_omni_prepared(
+                        x,
+                        context,
+                        &t_tensor,
+                        tau.as_ref().expect("tau tensor when CFG is disabled"),
+                        action,
+                        *memory,
+                        *prepared_prior,
+                        emit_future,
+                        compute_reward_done,
+                    )?,
+                    false,
+                )
             };
-            let x_2b = Tensor::cat(&[x.clone(), x.clone()], 0)?;
-            let batched = omni.predict_velocity_omni_cfg_batched(
-                &x_2b,
-                &cfg_in.context_2b,
-                &t_tensor,
-                &cfg_in.tau_2b,
-                &cfg_in.action_2b,
-                cfg_in.memory_2b.as_ref(),
-                cfg_in.prior_spatial_2b.as_ref(),
-                cfg_in.prior_cond_2b.as_ref(),
-                prepared_prior.and_then(|p| p.grounding.as_ref()),
-                *cond_batch,
-                emit_future,
-                compute_reward_done,
-                return_memory,
-            )?;
-            let velocity = apply_cfg_guidance(
-                &batched.velocity,
-                *cond_batch,
-                x.dtype(),
-                cfg_scale,
-                cfg_rescale,
-                rescale_consts.as_ref(),
-            )?;
-            Ok(OmniVelocityOutput {
-                velocity,
-                reward: batched.reward,
-                done_logits: batched.done_logits,
-                memory_out: batched.memory_out,
-                future_pyramid: batched.future_pyramid,
-            })
+            (raw, is_cfg, *cond_batch, rescale_consts.as_ref())
         }
-    }
+    };
+    out.velocity = if is_cfg {
+        apply_cfg_guidance(&out.velocity, cond_batch, x.dtype(), cfg_scale, cfg_rescale, rescale_consts)?
+    } else {
+        cast_dtype(out.velocity, x.dtype())?
+    };
+    Ok(out)
 }
 
 fn make_cfg_action_pair(
@@ -793,32 +748,31 @@ fn make_cfg_action_pair(
         }
         WorldActionConfig::Continuous { dim } => {
             let act_cast = cast_dtype(action.clone(), dtype)?;
-            let (cond_act, null_act) = match *act_cast.dims() {
-                [b, d] if b == batch && (d == dim || d == dim + 1) => {
+            let pad_and_null =
+                |shape_one: &[usize], shape_null: &[usize], d: usize, cat_dim: usize| -> Result<Tensor> {
                     let cond = if d == dim {
-                        Tensor::cat(&[act_cast, Tensor::full_with([batch, 1], 1.0, dtype, device)?], 1)?
+                        Tensor::cat(
+                            &[act_cast.clone(), Tensor::full_with(shape_one, 1.0, dtype, device)?],
+                            cat_dim,
+                        )?
                     } else {
-                        act_cast
+                        act_cast.clone()
                     };
-                    (cond, Tensor::zeros_with([batch, dim + 1], dtype, device)?)
+                    Ok(Tensor::cat(&[cond, Tensor::zeros_with(shape_null, dtype, device)?], 0)?)
+                };
+            match *act_cast.dims() {
+                [b, d] if b == batch && (d == dim || d == dim + 1) => {
+                    pad_and_null(&[batch, 1], &[batch, dim + 1], d, 1)
                 }
                 [b, l, d] if b == batch && (d == dim || d == dim + 1) => {
-                    let cond = if d == dim {
-                        Tensor::cat(&[act_cast, Tensor::full_with([batch, l, 1], 1.0, dtype, device)?], 2)?
-                    } else {
-                        act_cast
-                    };
-                    (cond, Tensor::zeros_with([batch, l, dim + 1], dtype, device)?)
+                    pad_and_null(&[batch, l, 1], &[batch, l, dim + 1], d, 2)
                 }
-                ref dims => {
-                    return Err(OmniError::Invalid(format!(
-                        "sample_next_frame_omni: continuous action must have shape [{batch}, {dim}|{}] or [{batch}, L, {dim}|{}], got {dims:?}",
-                        dim + 1,
-                        dim + 1
-                    )));
-                }
-            };
-            Ok(Tensor::cat(&[cond_act, null_act], 0)?)
+                ref dims => Err(OmniError::Invalid(format!(
+                    "sample_next_frame_omni: continuous action must have shape [{batch}, {dim}|{}] or [{batch}, L, {dim}|{}], got {dims:?}",
+                    dim + 1,
+                    dim + 1
+                ))),
+            }
         }
     }
 }
@@ -835,50 +789,33 @@ mod tests {
 
     #[test]
     fn select_future_pyramid_eval_aligns_with_low_t_regime() {
-        let cases = [
-            (SampleConfig::new(OdeSolver::Euler, 1), (0, EvalStage::First), 0.0f32),
-            (SampleConfig::new(OdeSolver::Euler, 2), (1, EvalStage::First), 0.5),
-            (SampleConfig::new(OdeSolver::Euler, 3), (1, EvalStage::First), 1.0 / 3.0),
-            (SampleConfig::new(OdeSolver::Euler, 4), (2, EvalStage::First), 0.5),
-            (SampleConfig::new(OdeSolver::Euler, 8), (4, EvalStage::First), 0.5),
-            (
-                SampleConfig::new(OdeSolver::Euler, 4).with_schedule(TimeSchedule::Cosine),
-                (2, EvalStage::First),
-                0.5,
-            ),
-            (
-                SampleConfig::new(OdeSolver::Euler, 4).with_schedule(TimeSchedule::Shifted(3.0)),
-                (1, EvalStage::First),
-                0.5,
-            ),
-            (
-                SampleConfig::new(OdeSolver::Euler, 4).with_schedule(TimeSchedule::Shifted(10.0)),
-                (0, EvalStage::First),
-                0.0,
-            ),
-            (SampleConfig::new(OdeSolver::Midpoint, 1), (0, EvalStage::Second), 0.5),
-            (SampleConfig::new(OdeSolver::Midpoint, 2), (1, EvalStage::First), 0.5),
-            (SampleConfig::new(OdeSolver::Midpoint, 4), (2, EvalStage::First), 0.5),
-            (SampleConfig::new(OdeSolver::Heun, 1), (0, EvalStage::First), 0.0),
-            (SampleConfig::new(OdeSolver::Heun, 2), (1, EvalStage::First), 0.5),
-            (SampleConfig::new(OdeSolver::Heun, 4), (2, EvalStage::First), 0.5),
-        ];
-
-        for (cfg, want_eval, want_t) in cases {
+        use {EvalStage as S, OdeSolver as O, SampleConfig as C, TimeSchedule as T};
+        for (cfg, want_eval, want_t) in [
+            (C::new(O::Euler, 1), (0, S::First), 0.0f32),
+            (C::new(O::Euler, 2), (1, S::First), 0.5),
+            (C::new(O::Euler, 3), (1, S::First), 1.0 / 3.0),
+            (C::new(O::Euler, 4), (2, S::First), 0.5),
+            (C::new(O::Euler, 8), (4, S::First), 0.5),
+            (C::new(O::Euler, 4).with_schedule(T::Cosine), (2, S::First), 0.5),
+            (C::new(O::Euler, 4).with_schedule(T::Shifted(3.0)), (1, S::First), 0.5),
+            (C::new(O::Euler, 4).with_schedule(T::Shifted(10.0)), (0, S::First), 0.0),
+            (C::new(O::Midpoint, 1), (0, S::Second), 0.5),
+            (C::new(O::Midpoint, 2), (1, S::First), 0.5),
+            (C::new(O::Midpoint, 4), (2, S::First), 0.5),
+            (C::new(O::Heun, 1), (0, S::First), 0.0),
+            (C::new(O::Heun, 2), (1, S::First), 0.5),
+            (C::new(O::Heun, 4), (2, S::First), 0.5),
+        ] {
             let got = select_future_pyramid_eval(&cfg);
-            assert_eq!(got, want_eval, "mismatch for {cfg:?}");
-            let t0 = cfg.schedule.t_at(got.0, cfg.num_steps);
-            let t1 = cfg.schedule.t_at(got.0 + 1, cfg.num_steps);
+            assert_eq!(got, want_eval);
+            let (t0, t1) =
+                (cfg.schedule.t_at(got.0, cfg.num_steps), cfg.schedule.t_at(got.0 + 1, cfg.num_steps));
             let got_t = match (cfg.solver, got.1) {
-                (_, EvalStage::First) => t0,
-                (OdeSolver::Midpoint, EvalStage::Second) => 0.5 * (t0 + t1),
-                (OdeSolver::Euler | OdeSolver::Heun | OdeSolver::UniPc2, EvalStage::Second) => unreachable!(),
+                (_, S::First) => t0,
+                (O::Midpoint, S::Second) => 0.5 * (t0 + t1),
+                _ => unreachable!(),
             };
-            assert!(
-                got_t <= FUTURE_PYRAMID_MAX_T + FUTURE_PYRAMID_T_EPS,
-                "chosen t={got_t} exceeded cap for {cfg:?}"
-            );
-            assert!((got_t - want_t).abs() < 1e-5, "t={got_t} != want {want_t} for {cfg:?}");
+            assert!(got_t <= FUTURE_PYRAMID_MAX_T + FUTURE_PYRAMID_T_EPS && (got_t - want_t).abs() < 1e-5);
         }
     }
 
@@ -889,28 +826,21 @@ mod tests {
             [4, 1, 2, 2],
         )
         .unwrap();
-        let mut devs = vec![Device::Cpu];
-        if let Some(gdev) = crate::test_util::gpu() {
-            devs.push(gdev);
-        }
-        for dev in devs {
+        for dev in std::iter::once(Device::Cpu).chain(crate::test_util::gpu()) {
             let v = v_cpu.to_device(dev).unwrap();
             let consts = CfgRescaleConsts {
                 eps: Tensor::full_with([1, 1, 1, 1], 1e-6, DType::F32, dev).unwrap(),
                 one: Tensor::full_with([1, 1, 1, 1], 1.0, DType::F32, dev).unwrap(),
             };
-            for (rescale, want_row1) in [(0.7f32, [1.3f32, 3.9, 1.3, 3.9]), (1.0f32, [1.0, 3.0, 1.0, 3.0])] {
+            for (rescale, r1) in [(0.7f32, [1.3f32, 3.9, 1.3, 3.9]), (1.0f32, [1.0, 3.0, 1.0, 3.0])] {
                 let got = apply_cfg_guidance(&v, 2, DType::F32, 2.0, rescale, Some(&consts))
                     .unwrap()
                     .to_device(Device::Cpu)
                     .unwrap()
                     .to_vec::<f32>()
                     .unwrap();
-                assert!(got.iter().all(|x| x.is_finite()), "dev={dev:?} rescale={rescale}: non-finite");
-                let want = [3.0f32, 3.0, 3.0, 3.0, want_row1[0], want_row1[1], want_row1[2], want_row1[3]];
-                for (i, (&a, &b)) in got.iter().zip(&want).enumerate() {
-                    assert!((a - b).abs() < 1e-5, "dev={dev:?} rescale={rescale}[{i}]: got {a}, want {b}");
-                }
+                let want = [3.0f32, 3.0, 3.0, 3.0, r1[0], r1[1], r1[2], r1[3]];
+                assert!(got.iter().zip(&want).all(|(&a, &b)| a.is_finite() && (a - b).abs() < 1e-5));
             }
         }
     }

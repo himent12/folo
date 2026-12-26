@@ -15,7 +15,7 @@ mod tests;
 pub use proposer::*;
 
 use folo_core::{no_grad, with_autocast};
-use folo_data::{Image, Letterbox, LetterboxOptions};
+use folo_data::{Image, LetterboxOptions};
 use folo_vision::boxes::{IouKind, Xyxy, iou as box_iou};
 use folo_vision::fusion::{BoxFusion, fuse_boxes_sebf, fuse_boxes_w2};
 use folo_vision::nms::{Detection, NmsConfig};
@@ -23,41 +23,33 @@ use folo_vision::tile::{TileConfig, TileMergeMetric, TileRect, merge_tiled_detec
 use serde::{Deserialize, Serialize};
 
 use super::tiled::{
-    ViewSpec, VisionExecSpec, cmp_det_desc, has_letterbox_padding, pack_view_chunk, release_gpu_pool,
-    run_range_with_oom_fallback, run_vision_batch, unmap_tile_detections, uses_dfl_aux, validate_image_for,
-    validate_nms_and_alpha_for,
+    ViewSpec, VisionExecSpec, cmp_det_desc, run_views_batched, target_dims_u32, validate_image_for,
+    validate_nms_and_alpha_for, view_letterbox,
 };
 use super::{OmniModel, helpers};
-use crate::error::{OmniError, Result, ensure_omni};
+use crate::error::Result;
 
 /// Tolerance in original-frame pixels for detecting whether a crop detection touches an interior
 /// crop boundary.
 const INTERIOR_EDGE_TOL_PX: f32 = 2.0;
 
-#[cfg(not(target_arch = "wasm32"))]
-struct Timer(std::time::Instant);
-#[cfg(not(target_arch = "wasm32"))]
-impl Timer {
-    #[inline]
-    fn start() -> Self {
-        Self(std::time::Instant::now())
-    }
-    #[inline]
-    fn elapsed_ms(&self) -> f64 {
-        self.0.elapsed().as_secs_f64() * 1000.0
-    }
-}
+struct Timer(#[cfg(not(target_arch = "wasm32"))] std::time::Instant);
 
-#[cfg(target_arch = "wasm32")]
-struct Timer;
-#[cfg(target_arch = "wasm32")]
 impl Timer {
     #[inline]
     fn start() -> Self {
-        Self
+        Self(
+            #[cfg(not(target_arch = "wasm32"))]
+            std::time::Instant::now(),
+        )
     }
     #[inline]
     fn elapsed_ms(&self) -> f64 {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.0.elapsed().as_secs_f64() * 1000.0
+        }
+        #[cfg(target_arch = "wasm32")]
         0.0
     }
 }
@@ -178,24 +170,12 @@ impl AdaptiveCropRunner {
         const CALLER: &str = "AdaptiveCropRunner::run_on_frame";
         validate_nms_and_alpha_for(crop_nms, iou_alpha, CALLER)?;
         validate_image_for(frame, CALLER)?;
-        let (c_z, _ds, latent_h, latent_w) = helpers::validate_omni_model_codec(crop_model, CALLER)?;
-
+        helpers::validate_omni_model_codec(crop_model, CALLER)?;
         let omni = crop_model.omni_model();
-        let exec = VisionExecSpec {
-            device: omni.device(),
-            dtype: omni.weight_dtype(),
-            c_z,
-            latent_hw: [latent_h, latent_w],
-        };
+        let exec = VisionExecSpec { device: omni.device(), dtype: omni.weight_dtype() };
         helpers::check_wasm_gpu_readback(exec.device, CALLER)?;
 
-        let [target_w_usize, target_h_usize] = omni.config().image_size;
-        let target_w = u32::try_from(target_w_usize).map_err(|_| {
-            OmniError::Invalid(format!("{CALLER}: model width {target_w_usize} exceeds u32::MAX"))
-        })?;
-        let target_h = u32::try_from(target_h_usize).map_err(|_| {
-            OmniError::Invalid(format!("{CALLER}: model height {target_h_usize} exceeds u32::MAX"))
-        })?;
+        let (target_w, target_h) = target_dims_u32(omni.config().image_size, CALLER)?;
 
         let t_prop = Timer::start();
         let proposals: Vec<AdaptiveCropProposal> = self.proposer.propose_image(frame, tracks)?.to_vec();
@@ -224,94 +204,48 @@ impl AdaptiveCropRunner {
         } else {
             proposals
                 .iter()
-                .map(|p| {
-                    let rect = p.rect;
-                    let lb = if rect.width == target_w && rect.height == target_h {
-                        Letterbox::identity(target_w, target_h)
-                    } else {
-                        Letterbox::compute(rect.width, rect.height, target_w, target_h, &lb_opts)
-                    };
-                    ViewSpec { crop: Some(rect), letterbox: lb }
+                .map(|p| ViewSpec {
+                    crop: Some(p.rect),
+                    letterbox: view_letterbox(p.rect.width, p.rect.height, target_w, target_h, &lb_opts),
                 })
                 .collect()
         };
 
-        let dfl_aux = uses_dfl_aux(&effective_crop_nms);
-        let mut per_crop_dets: Vec<(TileRect, Vec<Detection>)> = Vec::with_capacity(views.len());
-        let mut crop_detections_raw = 0usize;
-
         let _ng = no_grad();
-        with_autocast(false, || -> Result<()> {
-            let mut on_oom = || release_gpu_pool(exec.device);
-            let mut start = 0usize;
-            while start < views.len() {
-                let end = (start + cfg.batch_crops).min(views.len());
-                let chunk_out = run_range_with_oom_fallback(start..end, &mut on_oom, &mut |sub| {
-                    let sub_views = &views[sub];
-                    let batch_t = pack_view_chunk(
-                        frame,
-                        sub_views,
-                        target_w,
-                        target_h,
-                        cfg.pad_value,
-                        &mut self.crop_scratch,
-                        &mut self.planar_buf,
-                        CALLER,
-                    )?;
-                    let batch_dets = run_vision_batch(
-                        crop_model,
-                        &batch_t,
-                        sub_views,
-                        exec,
-                        &effective_crop_nms,
-                        iou_alpha,
-                        CALLER,
-                    )?;
-                    ensure_omni!(
-                        batch_dets.len() == sub_views.len(),
-                        "{CALLER}: head returned {} detection lists for {} views",
-                        batch_dets.len(),
-                        sub_views.len()
-                    );
-                    let mut out_pairs = Vec::with_capacity(sub_views.len());
-                    for (dets_raw, view) in batch_dets.into_iter().zip(sub_views) {
-                        let rect = view.crop.expect("crop view always has rect");
-                        let mut mapped = unmap_tile_detections(
-                            &dets_raw,
-                            &view.letterbox,
-                            Some(rect),
-                            [frame.width, frame.height],
-                        )?;
-                        if dfl_aux
-                            && has_letterbox_padding(&view.letterbox)
-                            && mapped.len() > effective_crop_nms.max_det
-                        {
-                            mapped.sort_unstable_by(cmp_det_desc);
-                            mapped.truncate(effective_crop_nms.max_det);
-                        }
-                        let raw_count = mapped.len();
-                        if let Some(ref remap) = self.class_remap {
-                            mapped.retain_mut(|d| {
-                                if let Some(&Some(primary_cls)) = remap.get(d.class as usize) {
-                                    d.class = primary_cls;
-                                    true
-                                } else {
-                                    false
-                                }
-                            });
-                        }
-                        out_pairs.push((rect, mapped, raw_count));
-                    }
-                    Ok(out_pairs)
-                })?;
-                for (rect, mapped, raw_count) in chunk_out {
-                    crop_detections_raw += raw_count;
-                    per_crop_dets.push((rect, mapped));
-                }
-                start = end;
-            }
-            Ok(())
+        let raw_views = with_autocast(false, || {
+            run_views_batched(
+                crop_model,
+                frame,
+                &views,
+                exec,
+                [target_w, target_h],
+                cfg.pad_value,
+                cfg.batch_crops,
+                &effective_crop_nms,
+                iou_alpha,
+                &mut self.crop_scratch,
+                &mut self.planar_buf,
+                CALLER,
+            )
         })?;
+        let mut crop_detections_raw = 0usize;
+        let per_crop_dets: Vec<(TileRect, Vec<Detection>)> = raw_views
+            .into_iter()
+            .map(|(crop, mut mapped)| {
+                crop_detections_raw += mapped.len();
+                if let Some(ref remap) = self.class_remap {
+                    mapped.retain_mut(|d| {
+                        if let Some(&Some(primary_cls)) = remap.get(d.class as usize) {
+                            d.class = primary_cls;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                }
+                (crop.expect("crop view always has rect"), mapped)
+            })
+            .collect();
         let infer_ms = t_infer.elapsed_ms();
 
         let t_merge = Timer::start();
@@ -384,14 +318,10 @@ fn merge_full_and_crop_detections_inner(
         return (Vec::new(), Vec::new(), 0);
     }
     let (fw, fh) = (img_w as f32, img_h as f32);
-    let threshold = if cfg.merge_threshold.is_finite() { cfg.merge_threshold.clamp(0.0, 1.0) } else { 0.5 };
-    let protect_ratio = if cfg.full_frame_protect_area_ratio.is_finite() {
-        cfg.full_frame_protect_area_ratio.clamp(0.0, 1.0)
-    } else {
-        0.75
-    };
-    let edge_max_frac =
-        if cfg.crop_edge_max_frac.is_finite() { cfg.crop_edge_max_frac.clamp(0.0, 1.0) } else { 0.15 };
+    let clamp01 = |v: f32, def: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { def };
+    let threshold = clamp01(cfg.merge_threshold, 0.5);
+    let protect_ratio = clamp01(cfg.full_frame_protect_area_ratio, 0.75);
+    let edge_max_frac = clamp01(cfg.crop_edge_max_frac, 0.15);
 
     // Step 1: sanitize and filter unmapped crop detections.
     let mut kept_crop_dets = Vec::new();
@@ -399,35 +329,26 @@ fn merge_full_and_crop_detections_inner(
         if crop.width == 0 || crop.height == 0 {
             continue;
         }
-        let crop_x1 = crop.x as f32;
-        let crop_y1 = crop.y as f32;
-        let crop_x2 = crop.x.saturating_add(crop.width) as f32;
-        let crop_y2 = crop.y.saturating_add(crop.height) as f32;
-        let cw_f = crop.width as f32;
-        let ch_f = crop.height as f32;
-        let left_interior = crop.x > 0;
-        let right_interior = crop.x.saturating_add(crop.width) < img_w;
-        let top_interior = crop.y > 0;
-        let bottom_interior = crop.y.saturating_add(crop.height) < img_h;
+        let (x2_u, y2_u) = (crop.x.saturating_add(crop.width), crop.y.saturating_add(crop.height));
+        let (cx1, cy1, cx2, cy2) = (crop.x as f32, crop.y as f32, x2_u as f32, y2_u as f32);
+        let (cw_f, ch_f) = (crop.width as f32, crop.height as f32);
+        let (li, ri, ti, bi) = (crop.x > 0, x2_u < img_w, crop.y > 0, y2_u < img_h);
 
         for &d in dets {
             let Some(clean) = sanitize_det(d, fw, fh) else {
                 continue;
             };
-            if let Some(ref allow) = cfg.crop_classes
-                && !allow.contains(&clean.class)
-            {
+            if cfg.crop_classes.as_ref().is_some_and(|allow| !allow.contains(&clean.class)) {
                 continue;
             }
-            let touches_interior_edge = (left_interior && clean.bbox.x1 <= crop_x1 + INTERIOR_EDGE_TOL_PX)
-                || (right_interior && clean.bbox.x2 >= crop_x2 - INTERIOR_EDGE_TOL_PX)
-                || (top_interior && clean.bbox.y1 <= crop_y1 + INTERIOR_EDGE_TOL_PX)
-                || (bottom_interior && clean.bbox.y2 >= crop_y2 - INTERIOR_EDGE_TOL_PX);
+            let touches_interior_edge = (li && clean.bbox.x1 <= cx1 + INTERIOR_EDGE_TOL_PX)
+                || (ri && clean.bbox.x2 >= cx2 - INTERIOR_EDGE_TOL_PX)
+                || (ti && clean.bbox.y1 <= cy1 + INTERIOR_EDGE_TOL_PX)
+                || (bi && clean.bbox.y2 >= cy2 - INTERIOR_EDGE_TOL_PX);
             let max_span_frac = (clean.bbox.width() / cw_f).max(clean.bbox.height() / ch_f);
-            if touches_interior_edge && max_span_frac > edge_max_frac {
-                continue;
+            if !(touches_interior_edge && max_span_frac > edge_max_frac) {
+                kept_crop_dets.push(clean);
             }
-            kept_crop_dets.push(clean);
         }
     }
     let crop_detections_kept = kept_crop_dets.len();
@@ -469,49 +390,36 @@ fn merge_full_and_crop_detections_inner(
         .collect();
     let mut crop_clusters: Vec<CropCluster> = Vec::new();
 
+    let best_overlap =
+        |iter: &mut dyn Iterator<Item = (usize, &Detection)>, c: &Detection| -> Option<usize> {
+            iter.filter(|(_, d)| d.class == c.class)
+                .filter_map(|(idx, d)| {
+                    let ov = box_overlap(&d.bbox, &c.bbox, cfg.merge_metric);
+                    (ov > 0.0 && ov >= threshold).then_some((idx, ov))
+                })
+                .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+                .map(|(idx, _)| idx)
+        };
+
     for c in deduped_crops {
         let area_c = box_area_f64(&c.bbox);
-
         // Full-frame large-object protection: suppress cropped fragments strictly smaller than
         // `protect_ratio * area(f)` with `IoS(f, c) >= threshold` even if `c.score > f.score`.
-        let protected = full_clusters.iter().any(|fc| {
+        if full_clusters.iter().any(|fc| {
             fc.orig.class == c.class && area_c < f64::from(protect_ratio) * fc.orig_area && {
                 let ios = box_ios(&fc.orig.bbox, &c.bbox);
                 ios > 0.0 && ios >= threshold
             }
-        });
-        if protected {
+        }) {
             continue;
         }
-
         // Same-scale overlap with an intact full-frame detection.
-        let mut best_full: Option<(usize, f32)> = None;
-        for (idx, fc) in full_clusters.iter().enumerate() {
-            if fc.orig.class != c.class {
-                continue;
-            }
-            let ov = box_overlap(&fc.orig.bbox, &c.bbox, cfg.merge_metric);
-            if ov > 0.0 && ov >= threshold && best_full.is_none_or(|(_, best_ov)| ov > best_ov) {
-                best_full = Some((idx, ov));
-            }
-        }
-        if let Some((idx, _)) = best_full {
+        if let Some(idx) = best_overlap(&mut full_clusters.iter().map(|fc| &fc.orig).enumerate(), &c) {
             full_clusters[idx].members.push(c);
             continue;
         }
-
         // Crop-vs-crop boundary deduplication (covers exact `== threshold`).
-        let mut best_crop: Option<(usize, f32)> = None;
-        for (idx, cc) in crop_clusters.iter().enumerate() {
-            if cc.owner.class != c.class {
-                continue;
-            }
-            let ov = box_overlap(&cc.owner.bbox, &c.bbox, cfg.merge_metric);
-            if ov > 0.0 && ov >= threshold && best_crop.is_none_or(|(_, best_ov)| ov > best_ov) {
-                best_crop = Some((idx, ov));
-            }
-        }
-        if let Some((idx, _)) = best_crop {
+        if let Some(idx) = best_overlap(&mut crop_clusters.iter().map(|cc| &cc.owner).enumerate(), &c) {
             crop_clusters[idx].members.push(c);
         } else {
             crop_clusters.push(CropCluster { owner: c, members: vec![c] });
@@ -538,12 +446,7 @@ fn merge_full_and_crop_detections_inner(
 
     tagged.sort_unstable_by(|(a, a_ov), (b, b_ov)| cmp_det_desc(a, b).then_with(|| b_ov.cmp(a_ov)));
     tagged.truncate(cfg.max_det);
-    let mut out = Vec::with_capacity(tagged.len());
-    let mut from_overview = Vec::with_capacity(tagged.len());
-    for (det, is_ov) in tagged {
-        out.push(det);
-        from_overview.push(is_ov);
-    }
+    let (out, from_overview) = tagged.into_iter().unzip();
     (out, from_overview, crop_detections_kept)
 }
 
@@ -596,31 +499,9 @@ fn fuse_cluster(
             let classes: Vec<u32> = members.iter().map(|d| d.class).collect();
             let owners = vec![0u32; members.len()];
             let kept = [best_idx];
-            let fused = if fusion == BoxFusion::W2 {
-                fuse_boxes_w2(
-                    &kept,
-                    &boxes,
-                    &scores,
-                    &classes,
-                    false,
-                    threshold,
-                    Some(&owners),
-                    threshold,
-                    None,
-                )
-            } else {
-                fuse_boxes_sebf(
-                    &kept,
-                    &boxes,
-                    &scores,
-                    &classes,
-                    false,
-                    threshold,
-                    Some(&owners),
-                    threshold,
-                    None,
-                )
-            };
+            let fuse_fn = if fusion == BoxFusion::W2 { fuse_boxes_w2 } else { fuse_boxes_sebf };
+            let fused =
+                fuse_fn(&kept, &boxes, &scores, &classes, false, threshold, Some(&owners), threshold, None);
             fused.first().copied().and_then(|b| clip_valid_box(b, fw, fh)).unwrap_or(best.bbox)
         }
     };
@@ -689,23 +570,16 @@ fn resolve_effective_crop_nms(
     class_remap: Option<&[Option<u32>]>,
 ) -> (NmsConfig, bool) {
     let mut mapped_allow: Option<Vec<u32>> = match (crop_classes, class_remap) {
-        (Some(allow), Some(remap)) => Some(
+        (allow, Some(remap)) => Some(
             remap
                 .iter()
                 .enumerate()
                 .filter_map(|(crop_cls, &primary)| {
-                    primary.filter(|p| allow.contains(p)).map(|_| crop_cls as u32)
+                    primary.filter(|p| allow.is_none_or(|a| a.contains(p))).map(|_| crop_cls as u32)
                 })
                 .collect(),
         ),
         (Some(allow), None) => Some(allow.to_vec()),
-        (None, Some(remap)) => Some(
-            remap
-                .iter()
-                .enumerate()
-                .filter_map(|(crop_cls, &primary)| primary.map(|_| crop_cls as u32))
-                .collect(),
-        ),
         (None, None) => None,
     };
     if let Some(ref existing) = crop_nms.classes {

@@ -7,7 +7,6 @@
 //! unmapped back into full-image `[0, width] x [0, height]` pixel coordinates, and merged with an
 //! optional full-frame global pass using [`folo_vision::tile::merge_tiled_detections`].
 
-use std::cmp::Ordering;
 use std::ops::Range;
 
 use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
@@ -23,7 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{OmniModel, cast_dtype_device, helpers};
 use crate::config::OmniModelConfig;
-use crate::error::{OmniError, Result, ensure_omni};
+use crate::error::{OmniError, Result, check_ge1, check_prob_f32, ensure_omni};
 
 /// Exact `u8 -> [-1.0, 1.0]` lookup table matching `folo_world::image_to_neg_one_tensor`.
 const U8_TO_NEG_ONE_ONE: [f32; 256] = {
@@ -91,48 +90,6 @@ impl OmniTileConfig {
         self
     }
 
-    /// Enable or disable the full-frame global pass alongside tiles (default `true`).
-    pub fn with_full_image(mut self, full_image: bool) -> Self {
-        self.tile.full_image = full_image;
-        self
-    }
-
-    /// Set maximum number of views evaluated together in one forward batch (`>= 1`).
-    pub fn with_batch_tiles(mut self, batch_tiles: usize) -> Self {
-        self.tile.tile_batch = batch_tiles;
-        self
-    }
-
-    /// Set the overlap metric (`Ios` or `Iou`) used to merge detections across tiles.
-    pub fn with_merge_metric(mut self, metric: TileMergeMetric) -> Self {
-        self.tile.merge_metric = metric;
-        self
-    }
-
-    /// Set the cross-tile merge overlap threshold in `[0.0, 1.0]`.
-    pub fn with_merge_threshold(mut self, threshold: f32) -> Self {
-        self.tile.merge_threshold = threshold;
-        self
-    }
-
-    /// Set box refinement mode across agreeing cross-tile detections.
-    pub fn with_merge_fusion(mut self, fusion: BoxFusion) -> Self {
-        self.tile.merge_fusion = fusion;
-        self
-    }
-
-    /// Set whether cross-tile merging suppresses across different classes.
-    pub fn with_class_agnostic(mut self, class_agnostic: bool) -> Self {
-        self.tile.class_agnostic = class_agnostic;
-        self
-    }
-
-    /// Set the maximum number of merged detections returned per image (`>= 1`).
-    pub fn with_max_det(mut self, max_det: usize) -> Self {
-        self.tile.max_det = max_det;
-        self
-    }
-
     /// Set the letterbox padding grey level (default `114`).
     pub fn with_pad_value(mut self, pad_value: u8) -> Self {
         self.pad_value = pad_value;
@@ -149,6 +106,37 @@ impl OmniTileConfig {
         self.tile.validate()?;
         Ok(())
     }
+}
+
+macro_rules! tile_field_setters {
+    ($( $(#[$doc:meta])* $fn_name:ident($arg:ident: $ty:ty) -> $field:ident; )*) => {
+        impl OmniTileConfig {
+            $(
+                $(#[$doc])*
+                pub fn $fn_name(mut self, $arg: $ty) -> Self {
+                    self.tile.$field = $arg;
+                    self
+                }
+            )*
+        }
+    };
+}
+
+tile_field_setters! {
+    /// Enable or disable the full-frame global pass alongside tiles (default `true`).
+    with_full_image(full_image: bool) -> full_image;
+    /// Set maximum number of views evaluated together in one forward batch (`>= 1`).
+    with_batch_tiles(batch_tiles: usize) -> tile_batch;
+    /// Set the overlap metric (`Ios` or `Iou`) used to merge detections across tiles.
+    with_merge_metric(metric: TileMergeMetric) -> merge_metric;
+    /// Set the cross-tile merge overlap threshold in `[0.0, 1.0]`.
+    with_merge_threshold(threshold: f32) -> merge_threshold;
+    /// Set box refinement mode across agreeing cross-tile detections.
+    with_merge_fusion(fusion: BoxFusion) -> merge_fusion;
+    /// Set whether cross-tile merging suppresses across different classes.
+    with_class_agnostic(class_agnostic: bool) -> class_agnostic;
+    /// Set the maximum number of merged detections returned per image (`>= 1`).
+    with_max_det(max_det: usize) -> max_det;
 }
 
 /// Output of SAHI-style tiled high-resolution detection ([`detect_image_tiled`]).
@@ -179,94 +167,32 @@ pub(super) struct ViewSpec {
 pub(super) struct VisionExecSpec {
     pub(super) device: Device,
     pub(super) dtype: DType,
-    pub(super) c_z: usize,
-    pub(super) latent_hw: [usize; 2],
 }
 
-#[inline]
-pub(super) fn cmp_det_desc(a: &Detection, b: &Detection) -> Ordering {
-    b.score
-        .total_cmp(&a.score)
-        .then_with(|| a.class.cmp(&b.class))
-        .then_with(|| a.bbox.x1.total_cmp(&b.bbox.x1))
-        .then_with(|| a.bbox.y1.total_cmp(&b.bbox.y1))
-        .then_with(|| a.bbox.x2.total_cmp(&b.bbox.x2))
-        .then_with(|| a.bbox.y2.total_cmp(&b.bbox.y2))
-}
+pub(super) use super::tta::cmp_detection_desc as cmp_det_desc;
 
 pub(super) fn validate_image_for(image: &Image, caller: &str) -> Result<()> {
-    ensure_omni!(
-        image.width > 0 && image.height > 0,
-        "{caller}: image dimensions must be positive, got {}x{}",
-        image.width,
-        image.height
-    );
-    let expected = (image.width as usize)
-        .checked_mul(image.height as usize)
-        .and_then(|n| n.checked_mul(3))
-        .ok_or_else(|| {
-        OmniError::Invalid(format!(
-            "{caller}: image dimensions {}x{} overflow RGB24 byte length",
-            image.width, image.height
-        ))
-    })?;
-    ensure_omni!(
-        image.data.len() == expected,
-        "{caller}: image buffer has {} bytes, expected {}x{}x3 ({expected})",
-        image.data.len(),
-        image.width,
-        image.height
-    );
-    Ok(())
-}
-
-fn validate_image(image: &Image) -> Result<()> {
-    validate_image_for(image, "detect_image_tiled")
+    helpers::validate_rgb24_image(image, caller).map(|_| ())
 }
 
 pub(super) fn validate_nms_and_alpha_for(nms: &NmsConfig, iou_alpha: f32, caller: &str) -> Result<()> {
-    ensure_omni!(
-        iou_alpha.is_finite() && (0.0..=1.0).contains(&iou_alpha),
-        "{caller}: iou_alpha must be finite and in [0.0, 1.0], got {iou_alpha}"
-    );
-    ensure_omni!(
-        nms.conf.is_finite() && (0.0..=1.0).contains(&nms.conf),
-        "{caller}: nms.conf must be finite and in [0.0, 1.0], got {}",
-        nms.conf
-    );
-    ensure_omni!(
-        nms.iou.is_finite() && (0.0..=1.0).contains(&nms.iou),
-        "{caller}: nms.iou must be finite and in [0.0, 1.0], got {}",
-        nms.iou
-    );
-    ensure_omni!(
-        nms.fusion_iou.is_finite() && (0.0..=1.0).contains(&nms.fusion_iou),
-        "{caller}: nms.fusion_iou must be finite and in [0.0, 1.0], got {}",
-        nms.fusion_iou
-    );
-    ensure_omni!(nms.max_det >= 1, "{caller}: nms.max_det must be at least 1");
+    check_prob_f32(caller, "iou_alpha", iou_alpha)?;
+    check_prob_f32(caller, "nms.conf", nms.conf)?;
+    check_prob_f32(caller, "nms.iou", nms.iou)?;
+    check_prob_f32(caller, "nms.fusion_iou", nms.fusion_iou)?;
+    check_ge1(caller, "nms.max_det", nms.max_det)?;
     if let Some(map) = &nms.per_class_conf {
         for (&cls, &thr) in map {
-            ensure_omni!(
-                thr.is_finite() && (0.0..=1.0).contains(&thr),
-                "{caller}: nms.per_class_conf[{cls}] must be finite and in [0.0, 1.0], got {thr}"
-            );
+            check_prob_f32(caller, &format!("nms.per_class_conf[{cls}]"), thr)?;
         }
     }
-    match nms.nms_kind {
-        NmsKind::SoftGaussian { sigma } | NmsKind::MatrixGaussian { sigma } => {
-            ensure_omni!(
-                sigma.is_finite() && sigma > 0.0,
-                "{caller}: Gaussian NMS sigma must be finite and > 0, got {sigma}"
-            );
-        }
-        _ => {}
+    if let NmsKind::SoftGaussian { sigma } | NmsKind::MatrixGaussian { sigma } = nms.nms_kind {
+        ensure_omni!(
+            sigma.is_finite() && sigma > 0.0,
+            "{caller}: Gaussian NMS sigma must be finite and > 0, got {sigma}"
+        );
     }
     Ok(())
-}
-
-fn validate_nms_and_alpha(nms: &NmsConfig, iou_alpha: f32) -> Result<()> {
-    validate_nms_and_alpha_for(nms, iou_alpha, "detect_image_tiled")
 }
 
 /// Unmap detections from a model-resolution view (`letterbox.out`) back into full-image
@@ -567,33 +493,29 @@ pub(super) fn run_vision_batch<M: OmniModel + ?Sized>(
     let model_in = if model.codec().is_pixel_identity() || omni.config().pixel_perception {
         neg1_dev
     } else {
-        let unit = neg1_dev.add_scalar(1.0)?.mul_scalar(0.5)?;
-        let z = model.codec().encode(&unit)?;
-        let (lb, lc, lh, lw) = z.dims4()?;
-        ensure_omni!(
-            (lb, lc, lh, lw) == (batch, exec.c_z, exec.latent_hw[0], exec.latent_hw[1]),
-            "{caller}: codec::encode returned {:?}, expected [{batch}, {}, {}, {}]",
-            z.dims(),
-            exec.c_z,
-            exec.latent_hw[0],
-            exec.latent_hw[1]
-        );
-        cast_dtype_device(z, exec.dtype, exec.device)?
+        helpers::encode_neg_one_batch_via_codec(model, &neg1_dev, batch, exec.device, exec.dtype, caller)?
     };
     let (head, _, _) = omni.forward_vision_inner(&model_in, None, true)?;
     let any_padded = chunk.iter().any(|v| has_letterbox_padding(&v.letterbox));
     let o2o_class_expand = head.mode == HeadMode::O2o && nms.classes.is_some();
+    let expanded_nms = || {
+        let mut expanded = nms.clone();
+        expanded.max_det = expanded.max_det.max(head.num_anchors());
+        expanded
+    };
+    let eff_nms = if o2o_class_expand {
+        std::borrow::Cow::Owned(expanded_nms())
+    } else {
+        std::borrow::Cow::Borrowed(nms)
+    };
     if !any_padded {
+        let mut batch = head.detections(&eff_nms, iou_alpha)?;
         if o2o_class_expand {
-            let mut expanded = nms.clone();
-            expanded.max_det = expanded.max_det.max(head.num_anchors());
-            let mut batch = head.detections(&expanded, iou_alpha)?;
             for dets in &mut batch {
                 dets.truncate(nms.max_det);
             }
-            return Ok(batch);
         }
-        return Ok(head.detections(nms, iou_alpha)?);
+        return Ok(batch);
     }
     if !uses_dfl_aux(nms) {
         let decoded = head.decode_images(iou_alpha)?;
@@ -603,15 +525,7 @@ pub(super) fn run_vision_batch<M: OmniModel + ?Sized>(
             decoded.len(),
             chunk.len()
         );
-        let nc = head.num_classes;
-        let mode = head.mode;
-        let eff_nms = if o2o_class_expand {
-            let mut expanded = nms.clone();
-            expanded.max_det = expanded.max_det.max(head.num_anchors());
-            std::borrow::Cow::Owned(expanded)
-        } else {
-            std::borrow::Cow::Borrowed(nms)
-        };
+        let (nc, mode) = (head.num_classes, head.mode);
         return Ok(decoded
             .into_iter()
             .zip(chunk)
@@ -627,9 +541,93 @@ pub(super) fn run_vision_batch<M: OmniModel + ?Sized>(
             })
             .collect());
     }
-    let mut expanded = nms.clone();
-    expanded.max_det = expanded.max_det.max(head.num_anchors());
-    Ok(head.detections(&expanded, iou_alpha)?)
+    Ok(head.detections(&expanded_nms(), iou_alpha)?)
+}
+
+pub(super) fn target_dims_u32(image_size: [usize; 2], caller: &str) -> Result<(u32, u32)> {
+    let [w, h] = image_size;
+    let tw = u32::try_from(w)
+        .map_err(|_| OmniError::Invalid(format!("{caller}: model width {w} exceeds u32::MAX")))?;
+    let th = u32::try_from(h)
+        .map_err(|_| OmniError::Invalid(format!("{caller}: model height {h} exceeds u32::MAX")))?;
+    Ok((tw, th))
+}
+
+#[inline]
+pub(super) fn view_letterbox(
+    w: u32,
+    h: u32,
+    target_w: u32,
+    target_h: u32,
+    opts: &LetterboxOptions,
+) -> Letterbox {
+    if w == target_w && h == target_h {
+        Letterbox::identity(target_w, target_h)
+    } else {
+        Letterbox::compute(w, h, target_w, target_h, opts)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_views_batched<M: OmniModel + ?Sized>(
+    model: &M,
+    image: &Image,
+    views: &[ViewSpec],
+    exec: VisionExecSpec,
+    target_wh: [u32; 2],
+    pad_value: u8,
+    batch_size: usize,
+    nms: &NmsConfig,
+    iou_alpha: f32,
+    crop_scratch: &mut Image,
+    planar_buf: &mut Vec<f32>,
+    caller: &str,
+) -> Result<Vec<(Option<TileRect>, Vec<Detection>)>> {
+    let dfl_aux = uses_dfl_aux(nms);
+    let mut out = Vec::with_capacity(views.len());
+    let mut on_oom = || release_gpu_pool(exec.device);
+    let mut start = 0usize;
+    while start < views.len() {
+        let end = (start + batch_size).min(views.len());
+        let chunk = run_range_with_oom_fallback(start..end, &mut on_oom, &mut |sub| {
+            let sub_views = &views[sub];
+            let batch_t = pack_view_chunk(
+                image,
+                sub_views,
+                target_wh[0],
+                target_wh[1],
+                pad_value,
+                crop_scratch,
+                planar_buf,
+                caller,
+            )?;
+            let batch_dets = run_vision_batch(model, &batch_t, sub_views, exec, nms, iou_alpha, caller)?;
+            ensure_omni!(
+                batch_dets.len() == sub_views.len(),
+                "{caller}: head returned {} detection lists for {} views",
+                batch_dets.len(),
+                sub_views.len()
+            );
+            let mut pairs = Vec::with_capacity(sub_views.len());
+            for (dets_raw, view) in batch_dets.into_iter().zip(sub_views) {
+                let mut mapped = unmap_tile_detections(
+                    &dets_raw,
+                    &view.letterbox,
+                    view.crop,
+                    [image.width, image.height],
+                )?;
+                if dfl_aux && has_letterbox_padding(&view.letterbox) && mapped.len() > nms.max_det {
+                    mapped.sort_unstable_by(cmp_det_desc);
+                    mapped.truncate(nms.max_det);
+                }
+                pairs.push((view.crop, mapped));
+            }
+            Ok(pairs)
+        })?;
+        out.extend(chunk);
+        start = end;
+    }
+    Ok(out)
 }
 
 /// Detect objects on an arbitrary-resolution RGB [`Image`] using SAHI-style tiled high-resolution
@@ -650,41 +648,23 @@ pub fn detect_image_tiled<M: OmniModel + ?Sized>(
     iou_alpha: f32,
     tile_cfg: &OmniTileConfig,
 ) -> Result<OmniTiledOutput> {
+    const CALLER: &str = "detect_image_tiled";
     tile_cfg.validate()?;
-    validate_nms_and_alpha(nms, iou_alpha)?;
-    validate_image(image)?;
-    let (c_z, _ds, latent_h, latent_w) = helpers::validate_omni_model_codec(model, "detect_image_tiled")?;
+    validate_nms_and_alpha_for(nms, iou_alpha, CALLER)?;
+    validate_image_for(image, CALLER)?;
+    helpers::validate_omni_model_codec(model, CALLER)?;
 
     let omni = model.omni_model();
-    let exec = VisionExecSpec {
-        device: omni.device(),
-        dtype: omni.weight_dtype(),
-        c_z,
-        latent_hw: [latent_h, latent_w],
-    };
-    helpers::check_wasm_gpu_readback(exec.device, "detect_image_tiled")?;
-
-    let [target_w_usize, target_h_usize] = omni.config().image_size;
-    let target_w = u32::try_from(target_w_usize).map_err(|_| {
-        OmniError::Invalid(format!("detect_image_tiled: model width {target_w_usize} exceeds u32::MAX"))
-    })?;
-    let target_h = u32::try_from(target_h_usize).map_err(|_| {
-        OmniError::Invalid(format!("detect_image_tiled: model height {target_h_usize} exceeds u32::MAX"))
-    })?;
-
+    let exec = VisionExecSpec { device: omni.device(), dtype: omni.weight_dtype() };
+    helpers::check_wasm_gpu_readback(exec.device, CALLER)?;
+    let (target_w, target_h) = target_dims_u32(omni.config().image_size, CALLER)?;
     let tiles = compute_tiles(image.width, image.height, &tile_cfg.tile)?;
     let tile_count = tiles.len();
     let lb_opts =
         LetterboxOptions { scale_up: true, stride: None, center: true, pad_value: tile_cfg.pad_value };
-
-    let full_lb = if image.width == target_w && image.height == target_h {
-        Letterbox::identity(target_w, target_h)
-    } else {
-        Letterbox::compute(image.width, image.height, target_w, target_h, &lb_opts)
-    };
-
+    let full_lb = view_letterbox(image.width, image.height, target_w, target_h, &lb_opts);
     let _ng = no_grad();
-    if tile_count == 1
+    let (detections, full_frame_included) = if tile_count == 1
         && image.width == target_w
         && image.height == target_h
         && model.codec().is_pixel_identity()
@@ -693,125 +673,57 @@ pub fn detect_image_tiled<M: OmniModel + ?Sized>(
         let mut detections = unmap_tile_detections(&dets_raw, &full_lb, None, [image.width, image.height])?;
         detections.sort_unstable_by(cmp_det_desc);
         detections.truncate(tile_cfg.tile.max_det);
-        return Ok(OmniTiledOutput {
-            detections,
-            tiles,
-            tile_count,
-            full_frame_included: false,
-            image_size: [image.width, image.height],
-        });
-    }
-
-    with_autocast(false, || -> Result<OmniTiledOutput> {
-        let mut crop_scratch = Image { width: 0, height: 0, data: Vec::new() };
-        let mut planar_buf = Vec::<f32>::new();
-
-        if tile_count == 1 {
-            let single = [ViewSpec { crop: None, letterbox: full_lb }];
-            let batch_t = pack_view_chunk(
+        (detections, false)
+    } else {
+        with_autocast(false, || -> Result<(Vec<Detection>, bool)> {
+            let mut crop_scratch = Image { width: 0, height: 0, data: Vec::new() };
+            let mut planar_buf = Vec::<f32>::new();
+            let full_frame_included = tile_count > 1 && tile_cfg.tile.full_image;
+            let views: Vec<ViewSpec> = if tile_count == 1 {
+                vec![ViewSpec { crop: None, letterbox: full_lb }]
+            } else {
+                let mut v = Vec::with_capacity(tile_count + usize::from(full_frame_included));
+                for &rect in &tiles {
+                    let lb = view_letterbox(rect.width, rect.height, target_w, target_h, &lb_opts);
+                    v.push(ViewSpec { crop: Some(rect), letterbox: lb });
+                }
+                if full_frame_included {
+                    v.push(ViewSpec { crop: None, letterbox: full_lb });
+                }
+                v
+            };
+            let per_view = run_views_batched(
+                model,
                 image,
-                &single,
-                target_w,
-                target_h,
+                &views,
+                exec,
+                [target_w, target_h],
                 tile_cfg.pad_value,
+                tile_cfg.batch_tiles(),
+                nms,
+                iou_alpha,
                 &mut crop_scratch,
                 &mut planar_buf,
-                "detect_image_tiled",
+                CALLER,
             )?;
-            let mut raw =
-                run_vision_batch(model, &batch_t, &single, exec, nms, iou_alpha, "detect_image_tiled")?;
-            ensure_omni!(
-                raw.len() == 1,
-                "detect_image_tiled: head returned {} detection lists for 1 view",
-                raw.len()
-            );
-            let dets_raw = raw.pop().expect("len == 1");
-            let mut detections =
-                unmap_tile_detections(&dets_raw, &full_lb, None, [image.width, image.height])?;
-            if has_letterbox_padding(&full_lb) && uses_dfl_aux(nms) {
-                detections.sort_unstable_by(cmp_det_desc);
-                detections.truncate(nms.max_det);
-            }
-            detections.sort_unstable_by(cmp_det_desc);
-            detections.truncate(tile_cfg.tile.max_det);
-            return Ok(OmniTiledOutput {
-                detections,
-                tiles,
-                tile_count,
-                full_frame_included: false,
-                image_size: [image.width, image.height],
-            });
-        }
-
-        let full_frame_included = tile_cfg.tile.full_image;
-        let mut views = Vec::with_capacity(tile_count + usize::from(full_frame_included));
-        for &rect in &tiles {
-            let lb = if rect.width == target_w && rect.height == target_h {
-                Letterbox::identity(target_w, target_h)
+            let detections = if tile_count == 1 {
+                let mut dets = per_view.into_iter().next().map_or_else(Vec::new, |(_, d)| d);
+                dets.sort_unstable_by(cmp_det_desc);
+                dets.truncate(tile_cfg.tile.max_det);
+                dets
             } else {
-                Letterbox::compute(rect.width, rect.height, target_w, target_h, &lb_opts)
+                let all_dets: Vec<Detection> = per_view.into_iter().flat_map(|(_, d)| d).collect();
+                merge_tiled_detections(all_dets, image.width, image.height, &tile_cfg.tile)?
             };
-            views.push(ViewSpec { crop: Some(rect), letterbox: lb });
-        }
-        if full_frame_included {
-            views.push(ViewSpec { crop: None, letterbox: full_lb });
-        }
-
-        let dfl_aux = uses_dfl_aux(nms);
-        let mut all_dets = Vec::<Detection>::new();
-        let batch_tiles = tile_cfg.batch_tiles();
-        let mut on_oom = || release_gpu_pool(exec.device);
-        let mut start = 0usize;
-        while start < views.len() {
-            let end = (start + batch_tiles).min(views.len());
-            let chunk_mapped = run_range_with_oom_fallback(start..end, &mut on_oom, &mut |sub| {
-                let sub_views = &views[sub];
-                let batch_t = pack_view_chunk(
-                    image,
-                    sub_views,
-                    target_w,
-                    target_h,
-                    tile_cfg.pad_value,
-                    &mut crop_scratch,
-                    &mut planar_buf,
-                    "detect_image_tiled",
-                )?;
-                let batch_dets =
-                    run_vision_batch(model, &batch_t, sub_views, exec, nms, iou_alpha, "detect_image_tiled")?;
-                ensure_omni!(
-                    batch_dets.len() == sub_views.len(),
-                    "detect_image_tiled: head returned {} detection lists for {} views",
-                    batch_dets.len(),
-                    sub_views.len()
-                );
-                let mut mapped_all = Vec::new();
-                for (dets_raw, view) in batch_dets.into_iter().zip(sub_views) {
-                    let mut mapped = unmap_tile_detections(
-                        &dets_raw,
-                        &view.letterbox,
-                        view.crop,
-                        [image.width, image.height],
-                    )?;
-                    if dfl_aux && has_letterbox_padding(&view.letterbox) && mapped.len() > nms.max_det {
-                        mapped.sort_unstable_by(cmp_det_desc);
-                        mapped.truncate(nms.max_det);
-                    }
-                    mapped_all.extend(mapped);
-                }
-                Ok(mapped_all)
-            })?;
-            all_dets.extend(chunk_mapped);
-            start = end;
-        }
-
-        let detections = merge_tiled_detections(all_dets, image.width, image.height, &tile_cfg.tile)?;
-        Ok(OmniTiledOutput {
-            detections,
-            tiles,
-            tile_count,
-            full_frame_included,
-            image_size: [image.width, image.height],
-        })
+            Ok((detections, full_frame_included))
+        })?
+    };
+    Ok(OmniTiledOutput {
+        detections,
+        tiles,
+        tile_count,
+        full_frame_included,
+        image_size: [image.width, image.height],
     })
 }
 
@@ -833,17 +745,17 @@ mod tests {
     #[test]
     fn config_serde_default_and_roundtrip() {
         let def: OmniTileConfig = serde_json::from_str("{}").unwrap();
-        assert_eq!(def, OmniTileConfig::default());
-        assert_eq!(def.pad_value, PAD_VALUE);
+        assert!(def == OmniTileConfig::default() && def.pad_value == PAD_VALUE);
         let custom = OmniTileConfig::new(128, 96)
             .with_overlap(0.25, 0.15)
             .with_full_image(false)
             .with_batch_tiles(4)
             .with_max_det(42)
             .with_pad_value(64);
-        let json = serde_json::to_string(&custom).unwrap();
-        let back: OmniTileConfig = serde_json::from_str(&json).unwrap();
-        assert_eq!(back, custom);
+        assert_eq!(
+            serde_json::from_str::<OmniTileConfig>(&serde_json::to_string(&custom).unwrap()).unwrap(),
+            custom
+        );
     }
 
     #[test]
@@ -863,21 +775,17 @@ mod tests {
             }
         }
         let lb = Letterbox::compute(73, 41, 64, 32, &LetterboxOptions::default());
-        let applied = lb.apply(&img, PAD_VALUE);
-        let mut ref_buf = vec![0.0f32; 3 * 64 * 32];
-        pack_rgb24_neg_one(&applied.data, &mut ref_buf, 64 * 32);
-        let mut fast_buf = vec![0.0f32; 3 * 64 * 32];
+        let (mut ref_buf, mut fast_buf) = (vec![0.0f32; 3 * 64 * 32], vec![0.0f32; 3 * 64 * 32]);
+        pack_rgb24_neg_one(&lb.apply(&img, PAD_VALUE).data, &mut ref_buf, 64 * 32);
         pack_letterboxed_neg_one(&img, &lb, PAD_VALUE, &mut fast_buf);
-        assert_eq!(fast_buf.len(), ref_buf.len());
-        for (i, (a, b)) in fast_buf.iter().zip(&ref_buf).enumerate() {
-            assert_eq!(a.to_bits(), b.to_bits(), "mismatch at {i}: {a} vs {b}");
-        }
+        assert_eq!(
+            fast_buf.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            ref_buf.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
 
         let rect = TileRect { x: 11, y: 7, width: 32, height: 16 };
-        let crop = folo_vision::tile::crop_tile(&img, rect).unwrap();
-        let mut crop_ref = vec![0.0f32; 3 * 32 * 16];
-        pack_rgb24_neg_one(&crop.data, &mut crop_ref, 32 * 16);
-        let mut direct = vec![0.0f32; 3 * 32 * 16];
+        let (mut crop_ref, mut direct) = (vec![0.0f32; 3 * 32 * 16], vec![0.0f32; 3 * 32 * 16]);
+        pack_rgb24_neg_one(&folo_vision::tile::crop_tile(&img, rect).unwrap().data, &mut crop_ref, 32 * 16);
         pack_tile_direct_neg_one(&img, rect, &mut direct);
         assert_eq!(direct, crop_ref);
     }
@@ -886,8 +794,7 @@ mod tests {
     fn unmap_rejects_non_finite_and_degenerate_boxes_cleanly() {
         let lb = Letterbox::compute(160, 90, 64, 64, &LetterboxOptions::default());
         let tile = TileRect { x: 40, y: 20, width: 160, height: 90 };
-        let valid_orig = [20.0f32, 10.0, 100.0, 70.0];
-        let [mx1, my1, mx2, my2] = lb.map_xyxy(valid_orig);
+        let [mx1, my1, mx2, my2] = lb.map_xyxy([20.0, 10.0, 100.0, 70.0]);
         let dets = vec![
             Detection { bbox: Xyxy::new(mx1, my1, mx2, my2), score: 0.9, class: 1 },
             Detection { bbox: Xyxy::new(f32::NAN, 10.0, 30.0, 40.0), score: 0.95, class: 0 },
@@ -898,16 +805,19 @@ mod tests {
         let mapped = unmap_tile_detections(&dets, &lb, Some(tile), [320, 180]).unwrap();
         assert_eq!(mapped.len(), 1);
         let b = mapped[0].bbox;
-        assert!((b.x1 - 60.0).abs() < 1e-4 && (b.y1 - 30.0).abs() < 1e-4);
-        assert!((b.x2 - 140.0).abs() < 1e-4 && (b.y2 - 90.0).abs() < 1e-4);
+        assert!(
+            (b.x1 - 60.0).abs() < 1e-4
+                && (b.y1 - 30.0).abs() < 1e-4
+                && (b.x2 - 140.0).abs() < 1e-4
+                && (b.y2 - 90.0).abs() < 1e-4
+        );
     }
 
     #[test]
     fn oom_batch_splitting_halves_on_gpu_oom_and_propagates_other_errors() {
         let oom =
             |msg: &str| OmniError::Core(folo_core::Error::Backend { backend: "wgpu", msg: msg.to_string() });
-        let mut sizes = Vec::new();
-        let mut releases = 0usize;
+        let (mut sizes, mut releases) = (Vec::new(), 0usize);
         let out = run_range_with_oom_fallback(0..6, &mut || releases += 1, &mut |r| {
             sizes.push(r.len());
             if r.len() > 2 {
@@ -916,21 +826,17 @@ mod tests {
             Ok(r.collect::<Vec<_>>())
         })
         .unwrap();
-        assert_eq!(out, vec![0, 1, 2, 3, 4, 5]);
-        assert!(sizes.contains(&6) && releases >= 2);
+        assert!(out == vec![0, 1, 2, 3, 4, 5] && sizes.contains(&6) && releases >= 2);
 
-        // Non-OOM errors must propagate immediately without retrying.
         let mut calls = 0usize;
         assert!(
             run_range_with_oom_fallback::<usize>(0..4, &mut || {}, &mut |_| {
                 calls += 1;
-                Err(OmniError::Invalid("bad input".into()))
+                Err(OmniError::Invalid("bad".into()))
             })
             .is_err()
         );
         assert_eq!(calls, 1);
-
-        // Single-view OOM cannot split further and returns the error.
         assert!(
             run_range_with_oom_fallback::<usize>(0..1, &mut || {}, &mut |_| Err(oom("Out of Memory")))
                 .is_err()
@@ -939,21 +845,22 @@ mod tests {
 
     #[test]
     fn padding_only_candidates_are_excluded_before_per_view_max_det() {
-        // Narrow 24x96 strip letterboxed into 64x64 has resized=[16, 64], pad=[24.0, 0.0].
-        // Active content x-span is [24.0, 40.0]; x in [0, 24] or [40, 64] is pure padding.
         let lb = Letterbox::compute(24, 96, 64, 64, &LetterboxOptions::default());
         assert!(lb.pad[0] > 10.0);
         let boxes = vec![
-            Xyxy::new(2.0, 10.0, 18.0, 30.0),  // pure left padding (high score 0.99)
-            Xyxy::new(45.0, 10.0, 60.0, 30.0), // pure right padding (high score 0.95)
-            Xyxy::new(26.0, 12.0, 38.0, 44.0), // inside real content (score 0.60)
+            Xyxy::new(2.0, 10.0, 18.0, 30.0),
+            Xyxy::new(45.0, 10.0, 60.0, 30.0),
+            Xyxy::new(26.0, 12.0, 38.0, 44.0),
         ];
         let mut scores = vec![0.99f32, 0.95, 0.60];
         zero_padding_only_candidates(&boxes, &mut scores, 1, &lb);
-        let nms = NmsConfig { conf: 0.25, iou: 0.5, max_det: 1, ..NmsConfig::default() };
-        let kept = postprocess(&boxes, &scores, 1, &nms, HeadMode::O2m);
-        assert_eq!(kept.len(), 1);
-        assert_eq!(kept[0].bbox, boxes[2]);
-        assert!((kept[0].score - 0.60).abs() < 1e-6);
+        let kept = postprocess(
+            &boxes,
+            &scores,
+            1,
+            &NmsConfig { conf: 0.25, iou: 0.5, max_det: 1, ..Default::default() },
+            HeadMode::O2m,
+        );
+        assert!(kept.len() == 1 && kept[0].bbox == boxes[2] && (kept[0].score - 0.60).abs() < 1e-6);
     }
 }

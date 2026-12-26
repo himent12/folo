@@ -10,6 +10,7 @@ use folo_nn::optim::{GradAccumulator, Optimizer};
 use crate::engine::OmniModel;
 use crate::error::{OmniError, Result};
 
+use super::super::dist::move_to;
 use super::super::episodes::OfflineCriticBatch;
 use super::super::model::expected_q_actor_loss;
 use super::{OmniRlTrainer, ranking};
@@ -30,8 +31,7 @@ impl ActorSignal {
 }
 
 fn scalar_to_f32(t: &Tensor) -> Result<f32> {
-    let cpu = if t.device().is_cpu() { t.clone() } else { t.to_device(Device::Cpu)? };
-    Ok(cpu.item::<f32>()?)
+    Ok(move_to(t.clone(), Device::Cpu)?.item::<f32>()?)
 }
 
 fn step_accum_opt(
@@ -146,37 +146,30 @@ impl<M: OmniModel> OmniRlTrainer<M> {
                     if is_last_epoch { Vec::with_capacity(logits_list.len()) } else { Vec::new() };
 
                 for logits in &logits_list {
-                    let k_loss = if let Some(a_idx) = act_idx {
+                    let (td_logits, reg_spec) = if let Some(a_idx) = act_idx {
                         let (hb, na, nb) = logits.dims3()?;
                         let taken = self.actor_critic.gather_action_q_logits(logits, a_idx)?;
-                        let td =
-                            self.actor_critic.twohot_loss_from_logits(&taken, returns_t, Some(weights_t))?;
-                        if self.cfg.critic_slow_reg > 0.0
-                            && let (Some(qt_flat), Some(w_flat)) = (q_target_all_flat, w_all.as_ref())
-                        {
-                            let reg = self.actor_critic.twohot_loss_from_logits(
-                                &logits.reshape([hb * na, nb])?,
-                                qt_flat,
-                                Some(w_flat),
-                            )?;
-                            td.add(&reg.mul_scalar(self.cfg.critic_slow_reg)?)?
-                        } else {
-                            td
-                        }
+                        let reg = (self.cfg.critic_slow_reg > 0.0)
+                            .then(|| q_target_all_flat.zip(w_all.as_ref()))
+                            .flatten()
+                            .map(|(qt, wf)| Ok::<_, OmniError>((logits.reshape([hb * na, nb])?, qt, wf)))
+                            .transpose()?;
+                        (taken, reg)
                     } else {
-                        let td =
-                            self.actor_critic.twohot_loss_from_logits(logits, returns_t, Some(weights_t))?;
-                        if self.cfg.critic_slow_reg > 0.0 {
-                            let reg = self.actor_critic.twohot_loss_from_logits(
-                                logits,
-                                v_target_t,
-                                Some(weights_t),
-                            )?;
-                            td.add(&reg.mul_scalar(self.cfg.critic_slow_reg)?)?
-                        } else {
-                            td
-                        }
+                        let reg = (self.cfg.critic_slow_reg > 0.0).then_some((
+                            logits.clone(),
+                            v_target_t,
+                            weights_t,
+                        ));
+                        (logits.clone(), reg)
                     };
+                    let mut k_loss =
+                        self.actor_critic.twohot_loss_from_logits(&td_logits, returns_t, Some(weights_t))?;
+                    if let Some((reg_logits, reg_tgt, reg_w)) = reg_spec {
+                        let reg =
+                            self.actor_critic.twohot_loss_from_logits(&reg_logits, reg_tgt, Some(reg_w))?;
+                        k_loss = k_loss.add(&reg.mul_scalar(self.cfg.critic_slow_reg)?)?;
+                    }
                     per_critic.push(k_loss);
 
                     if is_last_epoch {
@@ -201,28 +194,27 @@ impl<M: OmniModel> OmniRlTrainer<M> {
 
                 let mut total = mean_tensors(per_critic)?;
                 if let Some(off) = offline_batch {
-                    let off_losses = if use_q {
-                        let off_acts = off.discrete_actions.as_ref().ok_or_else(|| {
+                    let (off_logits, off_acts) = if use_q {
+                        let acts = off.discrete_actions.as_ref().ok_or_else(|| {
                             OmniError::Invalid(
                                 "OmniRlTrainer::step_critic: missing offline discrete actions for Q-critic"
                                     .into(),
                             )
                         })?;
-                        self.actor_critic
-                            .forward_q_critic_logits(&off.feats)?
-                            .iter()
-                            .map(|ql| {
-                                let taken = self.actor_critic.gather_action_q_logits(ql, off_acts)?;
-                                self.actor_critic.twohot_loss_from_logits(&taken, &off.targets, None)
-                            })
-                            .collect::<Result<Vec<_>>>()?
+                        (self.actor_critic.forward_q_critic_logits(&off.feats)?, Some(acts))
                     } else {
-                        self.actor_critic
-                            .forward_critic_logits(&off.feats)?
-                            .iter()
-                            .map(|l| self.actor_critic.twohot_loss_from_logits(l, &off.targets, None))
-                            .collect::<Result<Vec<_>>>()?
+                        (self.actor_critic.forward_critic_logits(&off.feats)?, None)
                     };
+                    let off_losses = off_logits
+                        .iter()
+                        .map(|l| {
+                            let pred = match off_acts {
+                                Some(a) => self.actor_critic.gather_action_q_logits(l, a)?,
+                                None => l.clone(),
+                            };
+                            self.actor_critic.twohot_loss_from_logits(&pred, &off.targets, None)
+                        })
+                        .collect::<Result<Vec<_>>>()?;
                     total =
                         total.add(&mean_tensors(off_losses)?.mul_scalar(self.cfg.offline_critic_weight)?)?;
                 }
