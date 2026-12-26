@@ -11,7 +11,8 @@ import { router } from '$lib/router';
 import { pendingBlobRevokeCount, revokePendingBlobUrls } from '$lib/tableExport';
 import Playground from '../Playground';
 import { resolveInferenceAvailability, useInferenceOptions } from './InferenceOptions';
-import { exportThresholdsJson, mapPerClassConfToClasses, parseThresholdsJson, type PerClassConfMap } from './perClassConf';
+import { exportThresholdsJson, mapPerClassConfToClasses, normalizePerClassConf, parseThresholdsJson, type PerClassConfMap } from './perClassConf';
+import PerClassThresholds from './PerClassThresholds';
 import { areDefaultThresholds, predictionJson, whereLabel } from './playgroundState';
 import {
   ALL, ask, askAllWhenCut, askWithFloors, browserWeightsFormat, FETCH, isPredictionCutAt, loosePerClassFloor,
@@ -436,5 +437,85 @@ describe('Per-class confidence thresholds, candidate floors, ByteTrack threshold
     const onReset = vi.fn();
     const v3 = mountView(() => <ResultsPanel result={{ boxes: [], ms: 0.1 }} rows={[]} predicting={false} notice={null} json={null} pred={makePred([makeBox(0, 'circle', 0.5, 0, 0, 10, 10)], { image: { width: 100, height: 100 } })} conf={0.25} hasPerClassOverrides={true} onResetPerClass={onReset} hidden={new Set()} tabRow={null} activeIdx={null} selectedIdx={null} onrowkey={() => {}} />);
     expect(v3.container.textContent).toContain('per-class threshold'); btn(v3.container, 'Reset per-class thresholds').click(); expect(onReset).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps PerClassThresholds numeric input synced after repeated clamping, rounding, and invalid edits', () => {
+    const globalConf = signal(0.25), pcc = signal<PerClassConfMap>({});
+    const { container } = mountView(() => (
+      <PerClassThresholds
+        modelId="m_shapes_s"
+        modelName="shapes-s"
+        classes={classes}
+        globalConf={globalConf.get()}
+        perClassConf={pcc.get()}
+        onSetClassConf={(id, v) => pcc.set((cur) => normalizePerClassConf({ ...cur, [id]: v }))}
+        onClearClassConf={(id) => pcc.set((cur) => { const next = { ...cur }; delete next[id]; return next; })}
+        onResetAll={() => pcc.set({})}
+        onImport={(res) => { if (res.globalConf !== null) globalConf.set(res.globalConf); pcc.set(normalizePerClassConf(res.perClassConf)); }}
+      />
+    ));
+    click(q<HTMLButtonElement>(container, 'button.pc-toggle'));
+    const numInput = q<HTMLInputElement>(container, '[data-class-threshold-row="0"] input[type="number"]');
+    const slider = q<HTMLInputElement>(container, '[data-class-threshold-row="0"] input[type="range"]');
+
+    // Repeated upper-bound clamping: 1.5 -> 1, then 2.5 -> 1 must keep the input synced to "1".
+    setInput(numInput, '1.5', 'change');
+    expect([pcc.peek()[0], slider.value, numInput.value]).toEqual([1, '1', '1']);
+    setInput(numInput, '2.5', 'change');
+    expect([pcc.peek()[0], slider.value, numInput.value]).toEqual([1, '1', '1']);
+
+    // Repeated lower-bound clamping: -0.5 -> 0, then -9 -> 0 must keep the input synced to "0".
+    setInput(numInput, '-0.5', 'change');
+    expect([pcc.peek()[0], slider.value, numInput.value]).toEqual([0, '0', '0']);
+    setInput(numInput, '-9', 'change');
+    expect([pcc.peek()[0], slider.value, numInput.value]).toEqual([0, '0', '0']);
+
+    // Precision rounding and equivalent formatting normalize back to canonical value.
+    setInput(numInput, '0.5', 'change');
+    expect([pcc.peek()[0], slider.value, numInput.value]).toEqual([0.5, '0.5', '0.5']);
+    setInput(numInput, '0.50004', 'change');
+    expect([pcc.peek()[0], numInput.value]).toEqual([0.5, '0.5']);
+    setInput(numInput, '0.50', 'change');
+    expect([pcc.peek()[0], numInput.value]).toEqual([0.5, '0.5']);
+
+    // Non-finite or badInput edits keep the existing override and restore displayed text.
+    setInput(numInput, '1e309', 'change');
+    expect([pcc.peek()[0], numInput.value]).toEqual([0.5, '0.5']);
+    Object.defineProperty(numInput, 'validity', { configurable: true, value: { badInput: true } });
+    setInput(numInput, '', 'change');
+    expect([pcc.peek()[0], numInput.value]).toEqual([0.5, '0.5']);
+    Object.defineProperty(numInput, 'validity', { configurable: true, value: { badInput: false } });
+
+    // Uncommitted intermediate text while typing is left alone until change/blur.
+    numInput.value = '0.35';
+    numInput.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    expect([pcc.peek()[0], numInput.value]).toEqual([0.5, '0.35']);
+    numInput.dispatchEvent(new Event('change', { bubbles: true }));
+    flushSync();
+    expect([pcc.peek()[0], slider.value, numInput.value]).toEqual([0.35, '0.35', '0.35']);
+
+    // Already-clamped via slider (1), then entering out-of-range (1.5) stays synced to "1".
+    setInput(slider, '1', 'input');
+    expect([pcc.peek()[0], numInput.value]).toEqual([1, '1']);
+    setInput(numInput, '1.5', 'change');
+    expect([pcc.peek()[0], slider.value, numInput.value]).toEqual([1, '1', '1']);
+
+    // Clearing via empty or whitespace resets override and normalizes DOM text to "".
+    setInput(numInput, '   ', 'change');
+    expect([pcc.peek()[0], slider.value, numInput.value]).toEqual([undefined, '0.25', '']);
+
+    // Blur clears badInput on an empty input (when browser suppresses change because value stayed "").
+    let clearedViaValueWrite = false;
+    const valDesc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!;
+    Object.defineProperty(numInput, 'validity', { configurable: true, value: { badInput: true } });
+    Object.defineProperty(numInput, 'value', {
+      configurable: true,
+      get() { return valDesc.get!.call(this); },
+      set(v: string) { if (v === '0') clearedViaValueWrite = true; valDesc.set!.call(this, v); },
+    });
+    numInput.dispatchEvent(new FocusEvent('blur', { bubbles: true }));
+    flushSync();
+    expect([clearedViaValueWrite, pcc.peek()[0], numInput.value]).toEqual([true, undefined, '']);
   });
 });
