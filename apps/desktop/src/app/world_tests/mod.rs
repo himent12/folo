@@ -30,6 +30,7 @@ pub(super) struct WorldSpyBackend {
     pub(super) deleted_sessions: Mutex<Vec<String>>,
     pub(super) fail_next_create: AtomicBool,
     pub(super) fail_next_frame: AtomicBool,
+    pub(super) fail_next_run_metrics: AtomicBool,
     pub(super) episode_gate: Mutex<Option<Arc<CallGate>>>,
     pub(super) frame_requests: Mutex<Vec<(String, u32)>>,
     pub(super) fail_next_episode_frame: AtomicBool,
@@ -54,6 +55,7 @@ impl WorldSpyBackend {
             deleted_sessions: Default::default(),
             fail_next_create: Default::default(),
             fail_next_frame: Default::default(),
+            fail_next_run_metrics: Default::default(),
             episode_gate: Default::default(),
             frame_requests: Default::default(),
             fail_next_episode_frame: Default::default(),
@@ -161,6 +163,9 @@ impl Backend for WorldSpyBackend {
     }
     fn world_run_metrics(&self, id: &str) -> ApiResult<WorldRunMetrics> {
         self.metrics_poll_count.fetch_add(1, Ordering::SeqCst);
+        if self.fail_next_run_metrics.swap(false, Ordering::SeqCst) {
+            return Err(ApiError::new("internal", "Metrics temporarily unavailable"));
+        }
         if let Some(ov) = self.metrics_override.lock().unwrap().clone() {
             return Ok(ov);
         }

@@ -13,6 +13,21 @@ use crate::world::{
     WORLD_SIZE_PRESETS, WORLD_SOLVERS, WORLD_TERMINAL_OVERSAMPLE_OPTIONS, WorldNewRunForm,
 };
 
+fn numeric_box(
+    t: &Theme,
+    app: &FoloApp,
+    input: folo_ui::Entity<crate::input::TextInput>,
+    invalid: bool,
+    width: f32,
+    window: &Window,
+    cx: &Context<FoloApp>,
+) -> folo_ui::Div {
+    text_box(t, app, input, false, tsize::CONTROL_MD, window, cx)
+        .w(px(width))
+        .tnum()
+        .when(invalid, |d| d.border_color(t.danger_solid))
+}
+
 impl ScreenUi<'_, '_, '_, '_> {
     fn run_switch(
         &mut self,
@@ -64,12 +79,8 @@ impl FoloApp {
             .collect();
         let name_box =
             text_box(t, self, f.name.clone(), false, tsize::CONTROL_LG, window, cx).w(px(tsize::SIDEBAR));
-        let width_box =
-            text_box(t, self, f.width_input.clone(), f.width_invalid, tsize::CONTROL_MD, window, cx)
-                .w(px(72.));
-        let height_box =
-            text_box(t, self, f.height_input.clone(), f.height_invalid, tsize::CONTROL_MD, window, cx)
-                .w(px(72.));
+        let width_box = numeric_box(t, self, f.width_input.clone(), f.width_invalid, 72., window, cx);
+        let height_box = numeric_box(t, self, f.height_input.clone(), f.height_invalid, 72., window, cx);
         let vae_control: AnyElement = if is_cloud {
             div()
                 .h(px(tsize::CONTROL_MD))
@@ -143,7 +154,7 @@ impl FoloApp {
         );
         let solver_seg = ui.seg(
             "world-run-solver",
-            &["Euler", "Midpoint", "Heun"],
+            &super::super::WORLD_SOLVER_LABELS,
             f.solver_idx,
             change(WORLD_SOLVERS.len(), |f| &mut f.solver_idx),
         );
@@ -297,9 +308,7 @@ impl FoloApp {
             _ => sm(t.text_tertiary, "Loading GPU offers…").into_any_element(),
         };
 
-        let hours_box =
-            text_box(t, self, f.hours_input.clone(), f.hours_invalid, tsize::CONTROL_MD, window, cx)
-                .w(px(76.));
+        let hours_box = numeric_box(t, self, f.hours_input.clone(), f.hours_invalid, 76., window, cx);
         let stop_note = if f.hours_invalid {
             sm(t.danger_text, "Enter 0.25–720 h")
         } else if let Some(price) = offer.as_ref().and_then(|o| o.price_per_hour) {

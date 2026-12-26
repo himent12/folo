@@ -5,10 +5,13 @@ use std::sync::atomic::Ordering;
 
 use crate::api::*;
 use crate::app::Route;
-use crate::app::test_helpers::AppHarness;
-use crate::screens::world::{is_eval_world_epoch, latest_eval_world_epoch, world_acs_eval_points};
+use crate::app::test_helpers::{AppHarness, assert_sprites_unclipped, glyphs_in, quads_in, sp, sprites_in};
+use crate::screens::world::{
+    WORLD_SOLVER_LABELS, is_eval_world_epoch, latest_eval_world_epoch, world_acs_eval_points,
+};
+use crate::store::Load;
 use crate::theme::Mode;
-use crate::world::WorldTab;
+use crate::world::{WORLD_SOLVERS, WorldTab};
 
 use super::{WorldSpyBackend, open_world, open_world_spy};
 
@@ -324,4 +327,131 @@ fn world_diagnostics_mid_run_checkpoints_sparse_eval_and_live_polling() {
     h.mutate_frame(|t| {
         t.world.run_metrics.insert("wrun_c303".into(), crate::store::Load::Ready(pre_eval));
     });
+}
+
+#[test]
+fn world_new_run_invalid_inputs_render_danger_border_and_unipc2_solver() {
+    let (api, mut h) = open_world_spy(true, WorldTab::Runs);
+    let danger = h.theme(|t| t.danger_solid);
+
+    h.activate_settle("world-run-new-open");
+    h.act_settle(|t, cx| {
+        let conn_id = t.cloud.connections.ready().unwrap()[0].id.clone();
+        t.world.new_run_form.as_mut().unwrap().run_on = Some(conn_id);
+        t.world_sync_compute(cx);
+    });
+    h.frame();
+
+    let danger_box_widths = |h: &mut AppHarness| -> Vec<f32> {
+        let mut seen = Vec::new();
+        for q in quads_in(h.scene(), |q| q.border_color == danger) {
+            if !seen.contains(&q.bounds) {
+                seen.push(q.bounds);
+            }
+        }
+        seen.into_iter().map(|b| sp(b.size.width)).collect()
+    };
+    assert!(danger_box_widths(&mut h).is_empty(), "valid form should have no danger borders");
+
+    // 1. Invalid width, height, and cloud stop-after hours each paint a danger_solid border.
+    h.set_input(|t| t.world_run_form().width_input.clone(), "70");
+    h.frame();
+    let w_bad = danger_box_widths(&mut h);
+    assert_eq!(w_bad.len(), 1);
+    assert!((w_bad[0] - 72.).abs() <= 1.5, "width box border width: {w_bad:?}");
+
+    h.set_input(|t| t.world_run_form().height_input.clone(), "65");
+    h.frame();
+    assert_eq!(danger_box_widths(&mut h).len(), 2);
+
+    h.set_input(|t| t.world_run_form().hours_input.clone(), "0");
+    h.frame();
+    let all_bad = danger_box_widths(&mut h);
+    assert_eq!(all_bad.len(), 3);
+    assert!(all_bad.iter().any(|&w| (w - 76.).abs() <= 1.5), "hours box border width: {all_bad:?}");
+
+    // Even when focused, an invalid numeric field retains its danger border.
+    h.drive_frame(|t, w, cx| {
+        let fh = folo_ui::Focusable::focus_handle(t.world_run_form().width_input.read(cx), cx);
+        w.focus(&fh);
+    });
+    assert_eq!(danger_box_widths(&mut h).len(), 3);
+
+    // Invalid numeric inputs keep proportional SANS (never flip to MONO on validation errors).
+    let mut hf = AppHarness::open_fonts(1280., 800.);
+    hf.nav(Route::World);
+    hf.world_tab(WorldTab::Runs);
+    hf.activate_settle("world-run-new-open");
+    let measure_invalid_width_span = |h: &mut AppHarness, val: &str| -> f32 {
+        h.set_input(|t| t.world_run_form().width_input.clone(), val);
+        h.frame();
+        let scene = h.scene();
+        let box_q = quads_in(scene, |q| q.border_color == danger)
+            .into_iter()
+            .find(|q| (sp(q.bounds.size.width) - 72.).abs() <= 1.5)
+            .expect("invalid width_box danger quad")
+            .bounds;
+        let xs: Vec<f32> = glyphs_in(scene, |g| {
+            g.bounds.origin.x >= box_q.origin.x
+                && g.bounds.right() <= box_q.right()
+                && g.bounds.origin.y >= box_q.origin.y
+                && g.bounds.bottom() <= box_q.bottom()
+        })
+        .into_iter()
+        .flat_map(|g| [sp(g.bounds.origin.x), sp(g.bounds.right())])
+        .collect();
+        let lo = xs.iter().copied().fold(f32::INFINITY, f32::min);
+        let hi = xs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        hi - lo
+    };
+    let span_i = measure_invalid_width_span(&mut hf, "iii");
+    let span_w = measure_invalid_width_span(&mut hf, "www");
+    assert!(
+        span_w > span_i * 1.5,
+        "invalid width input should stay proportional SANS, not MONO (iii={span_i:.1}, www={span_w:.1})"
+    );
+
+    // Restoring valid inputs clears every danger border.
+    h.set_input(|t| t.world_run_form().width_input.clone(), "64");
+    h.set_input(|t| t.world_run_form().height_input.clone(), "64");
+    h.set_input(|t| t.world_run_form().hours_input.clone(), "12");
+    h.frame();
+    assert!(danger_box_widths(&mut h).is_empty());
+
+    // 2. New World Run solver picker exposes all WORLD_SOLVERS including UniPc2.
+    assert!(WORLD_SOLVER_LABELS.iter().copied().eq(WORLD_SOLVERS.iter().map(|s| s.label())));
+    h.focus("world-run-solver");
+    h.press_settle("end");
+    assert_eq!(h.read(|t| WORLD_SOLVERS[t.world_run_form().solver_idx]), WorldOdeSolver::UniPc2);
+    h.activate_settle("world-run-submit");
+    assert_eq!(api.created_runs.lock().unwrap().pop().unwrap().solver, WorldOdeSolver::UniPc2);
+}
+
+#[test]
+fn world_run_diagnostics_failed_metrics_shows_retry_and_recovers() {
+    let api = WorldSpyBackend::new(true);
+    api.fail_next_run_metrics.store(true, Ordering::SeqCst);
+    let mut h = AppHarness::open_api_keys(api.clone(), 1280., 800., Mode::Dark);
+    h.nav(Route::World);
+    h.world_tab(WorldTab::Runs);
+    h.frame();
+
+    let run_id = h.read(|t| t.world.selected_run_id.clone().unwrap());
+    assert!(matches!(h.read(|t| t.world.run_metrics.get(&run_id).cloned()), Some(Load::Failed(_))));
+    h.assert_mounted(&["world-rm-retry"]);
+    assert_sprites_unclipped(sprites_in(h.scene(), |_| true), Some(1280.), "Diagnostics error retry");
+
+    // A second failure keeps the Retry button mounted.
+    let polls_before = api.metrics_poll_count.load(Ordering::SeqCst);
+    api.fail_next_run_metrics.store(true, Ordering::SeqCst);
+    h.activate_settle("world-rm-retry");
+    assert_eq!(api.metrics_poll_count.load(Ordering::SeqCst), polls_before + 1);
+    assert!(matches!(h.read(|t| t.world.run_metrics.get(&run_id).cloned()), Some(Load::Failed(_))));
+    h.assert_mounted(&["world-rm-retry"]);
+
+    // Successful retry loads diagnostics and removes the Retry button.
+    h.activate_settle("world-rm-retry");
+    assert_eq!(api.metrics_poll_count.load(Ordering::SeqCst), polls_before + 2);
+    assert!(h.read(|t| t.world.run_metrics.get(&run_id).and_then(|l| l.ready()).is_some()));
+    assert!(!h.is_mounted("world-rm-retry"));
 }

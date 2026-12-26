@@ -193,6 +193,19 @@ impl FoloApp {
         self.ensure_world_cached(run_id, |w| &mut w.run_metrics, |api, id| api.world_run_metrics(id), cx);
     }
 
+    /// Retries a failed `world_run_metrics` load for `run_id`, transitioning back to `Load::Loading`.
+    pub fn retry_world_run_metrics(&mut self, run_id: &str, cx: &mut Context<Self>) {
+        if !self.world_on() || self.hold_loading {
+            return;
+        }
+        if matches!(self.world.run_metrics.get(run_id), Some(Load::Loading)) {
+            return;
+        }
+        self.world.run_metrics.remove(run_id);
+        self.ensure_world_run_metrics(run_id, cx);
+        cx.notify();
+    }
+
     pub fn world_open_new_run_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.ensure_cloud(cx);
         self.world.form_seq += 1;

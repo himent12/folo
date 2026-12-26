@@ -17,7 +17,7 @@ use crate::ui::*;
 use crate::viz::Fit;
 use crate::world::{WORLD_DENOISE_STEPS, WORLD_ENV_OPTIONS, WORLD_SOLVERS, is_world_vae};
 
-use super::{fmt_world_size, world_arch_meta_badges, world_kpi_row};
+use super::{WORLD_SOLVER_LABELS, fmt_world_size, world_arch_meta_badges, world_kpi_row};
 
 // Match only the built-in directional vocabulary. Every other action set keeps its own
 // names and ordering. In particular a custom action must never disappear into an empty cell.
@@ -98,20 +98,29 @@ impl FoloApp {
         // Keep the frame and directional controls in reach on short laptop windows. The
         // fields can still wrap when a long seed or the model menu needs more space.
         let content_width = self.content_width(window);
-        let compact = content_width < 968.;
-        // Allow for the header, tabs, one settings row and bottom scroll fade. Keep the
+        let wrapped = content_width < 920.;
+        let compact = content_width < 1060.;
+        // Allow for the header, tabs, settings rows and bottom scroll fade. Keep the
         // complete frame and Compare branches visible together at the minimum height.
         let height = f32::from(window.viewport_size().height);
         // On larger screens grow the stage with the window while leaving
         // the telemetry strip visible below it.
-        let frame_height = if compact || height <= 832. {
+        let frame_height = if wrapped {
+            (height - 428.).clamp(192., 320.)
+        } else if compact || height <= 832. {
             (height - 396.).clamp(224., 320.)
         } else {
             (height - 512.).min(600.)
         };
         let short = frame_height < 288.;
         // Reserve one row for the segmented controls, seed stepper and their gaps.
-        let model_width = (content_width - 704.).clamp(136., tsize::SIDEBAR);
+        let model_width = if wrapped {
+            (content_width - 660.).clamp(156., tsize::SIDEBAR)
+        } else if compact {
+            (content_width - 768.).clamp(156., tsize::SIDEBAR)
+        } else {
+            (content_width - 808.).clamp(156., tsize::SIDEBAR)
+        };
         let model_opts: SelOpts = models
             .iter()
             .map(|m| {
@@ -150,11 +159,10 @@ impl FoloApp {
                 this.world.selected_env = WORLD_ENV_OPTIONS[i % WORLD_ENV_OPTIONS.len()].into();
                 cx.notify();
             });
-            let solver_seg =
-                ui.seg("world-solver-seg", &["Euler", "Midpoint", "Heun"], solver_idx, |this, i, cx| {
-                    this.world.solver = WORLD_SOLVERS[i % WORLD_SOLVERS.len()];
-                    cx.notify();
-                });
+            let solver_seg = ui.seg("world-solver-seg", &WORLD_SOLVER_LABELS, solver_idx, |this, i, cx| {
+                this.world.solver = WORLD_SOLVERS[i % WORLD_SOLVERS.len()];
+                cx.notify();
+            });
             let denoise_seg = ui.seg("world-denoise-seg", &["1", "2", "4"], denoise_idx, |this, i, cx| {
                 this.world.denoise_steps = WORLD_DENOISE_STEPS[i % WORLD_DENOISE_STEPS.len()];
                 cx.notify();

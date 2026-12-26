@@ -3,7 +3,7 @@
 use std::sync::atomic::Ordering;
 
 use crate::api::{ApiError, Backend, FEATURE_WORLD_MODELS, WorldAction, WorldOdeSolver};
-use crate::app::test_helpers::AppHarness;
+use crate::app::test_helpers::{AppHarness, assert_sprites_unclipped, sprites_in};
 use crate::app::{Route, ServerMode};
 use crate::store::Load;
 use crate::theme::Mode;
@@ -226,4 +226,26 @@ fn world_empty_setup_idle_skeleton_and_reconnect_sanitization() {
                 && t.world_run_form().error.is_none()
         );
     });
+}
+
+#[test]
+fn world_playground_solver_picker_reaches_unipc2_and_fits_compact_and_wide() {
+    let (api, mut h) = open_world_spy(true, WorldTab::Playground);
+    h.focus("world-solver-seg");
+    h.press_settle("end");
+    assert_eq!(h.read(|t| t.world.solver), WorldOdeSolver::UniPc2);
+
+    h.activate_settle("world-start-session");
+    let req = api.created_session_reqs.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(req.solver, Some(WorldOdeSolver::UniPc2));
+    assert_eq!(h.read(|t| t.world_session().solver), WorldOdeSolver::UniPc2);
+
+    // Check layout fit at both compact (960×620) and wide (1440×900) viewports.
+    for (w, h_px, label) in
+        [(960., 620., "Playground UniPC-2 960x620"), (1440., 900., "Playground UniPC-2 1440x900")]
+    {
+        h.resize(w, h_px);
+        h.frame();
+        assert_sprites_unclipped(sprites_in(h.scene(), |_| true), Some(w), label);
+    }
 }
