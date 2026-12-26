@@ -97,6 +97,26 @@ if (isMain(import.meta.url)) {
     }
     browser = await launchBrowser();
 
+    if (!only || only.includes('tool-chunks')) {
+      // Give each route a cold cache and exclude intentional idle preloads.
+      for (const [hash, title, expected] of [
+        ['#/', 'Overview', ''], ['#/playground', 'Playground', 'video-tools'],
+        ['#/benchmarks', 'Benchmarks', 'bench-dialogs'],
+      ]) await withWatched(browser, async (ctx, page) => {
+        await ctx.addInitScript(() => Object.defineProperty(navigator, 'connection', { value: { saveData: true } }));
+        const tools = new Set();
+        page.on('request', (request) => {
+          const match = /\/assets\/(video-tools|bench-dialogs)-[^/]+\.js$/.exec(new URL(request.url()).pathname);
+          if (match) tools.add(match[1]);
+        });
+        await page.goto(`${base}/?mock=1${hash}`);
+        const ready = showing(title);
+        if (!ready(await until(page, ready))) throw new Error(`Tool chunks: ${title} did not open`);
+        const got = [...tools].sort().join(',');
+        if (got !== expected) problems.push(`${title}: expected tool chunks [${expected}], got [${got}]`);
+      });
+    }
+
     /** @type {Record<string, string[]>} */ const clean = {}, cleanOrder = {};
     for (const sc of SCREENS) await withWatched(browser, async (_ctx, page) => {
       await page.goto(`${base}/?mock=1${sc.hash}`);
