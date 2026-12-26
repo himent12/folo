@@ -35,8 +35,10 @@ export const handleAt = (b: Box, h: Handle): [number, number] => [
 type Grip = { kind: 'resize'; index: number; handle: Handle } | { kind: 'move'; index: number } | { kind: 'draw' };
 export function grab(boxes: readonly Box[], selected: number | null, x: number, y: number, reach: number): Grip {
   const sel = selected === null ? undefined : boxes[selected];
-  const interior = sel && Math.abs(x - (sel.x1 + sel.x2) / 2) < (sel.x2 - sel.x1) / 4 && Math.abs(y - (sel.y1 + sel.y2) / 2) < (sel.y2 - sel.y1) / 4;
-  if (sel && selected !== null && !interior) {
+  if (sel && selected !== null) {
+    // The centre moves the selection even when a handle or another box (e.g. the original of a duplicate) overlaps it.
+    const interior = Math.abs(x - (sel.x1 + sel.x2) / 2) < (sel.x2 - sel.x1) / 4 && Math.abs(y - (sel.y1 + sel.y2) / 2) < (sel.y2 - sel.y1) / 4;
+    if (interior) return { kind: 'move', index: selected };
     let best: { handle: Handle; d: number } | null = null;
     for (const handle of HANDLES) {
       const [hx, hy] = handleAt(sel, handle), d = Math.max(Math.abs(hx - x), Math.abs(hy - y));

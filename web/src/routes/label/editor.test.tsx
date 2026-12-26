@@ -75,6 +75,17 @@ describe('EditCanvas pointer gestures and cancel guards', () => {
     ptr(on, 'pointerup', to);
   };
 
+  it.each(['mouse', 'touch'] as const)('moves the selected duplicate when dragging its centre with %s', (pointerType) => {
+    const original = { class: 0, x1: 100, y1: 100, x2: 180, y2: 180 };
+    const copy = { class: 1, x1: 108, y1: 108, x2: 188, y2: 188 };
+    const { canvas, sel, onchange } = mountCanvas(1, signal([original, copy]), pointerType === 'touch' ? true : undefined);
+    ptr(canvas, 'pointerdown', [148, 148], { pointerType, buttons: 1 });
+    ptr(canvas, 'pointermove', [248, 148], { pointerType, buttons: 1 });
+    ptr(canvas, 'pointerup', [248, 148], { pointerType });
+    expect(onchange).toHaveBeenCalledWith([original, { ...copy, x1: 208, x2: 288 }]);
+    expect(sel.peek()).toBe(1);
+  });
+
   it('handles touch browse/edit, mouse resize/move/select/draw/stale/focus, and drag cancellations', async () => {
     const { sel, onchange, canvas } = mountCanvas(null, undefined, false), touch = { pointerType: 'touch' }, hit = q('.hit', canvas);
     await Promise.resolve(); expect(canvas.classList.contains('browse')).toBe(true);
