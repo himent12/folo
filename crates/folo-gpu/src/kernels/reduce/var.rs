@@ -234,12 +234,8 @@ mod tests {
         for (mode, vec4, cache) in
             [(0u32, true, true), (0, false, false), (1, true, false), (2, false, false)]
         {
-            let spec = Spec::new().u32("MODE", mode).bool("VEC4", vec4).bool("CACHE", cache).subgroups(false);
-            let wgsl = crate::pipeline::render(&VAR_ROWS, &spec);
-            assert!(
-                !wgsl.contains("subgroup"),
-                "portable reduce_var_rows mode={mode} emitted subgroup token:\n{wgsl}"
-            );
+            let spec = Spec::new().u32("MODE", mode).bool("VEC4", vec4).bool("CACHE", cache);
+            crate::pipeline::portable_wgsl(&VAR_ROWS, spec);
         }
     }
 }

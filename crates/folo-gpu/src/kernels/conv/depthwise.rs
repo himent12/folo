@@ -486,8 +486,7 @@ mod tests {
 
     #[test]
     fn depthwise_dw_portable_emits_no_subgroup_tokens() {
-        let spec = Spec::new().u32("KH", 3).u32("KW", 3).u32("MODE", 1).bool("VEC4", true).subgroups(false);
-        let wgsl = crate::pipeline::render(&DEPTHWISE_GRAD, &spec);
-        assert!(!wgsl.contains("subgroup"), "portable depthwise dW emitted subgroup token:\n{wgsl}");
+        let spec = Spec::new().u32("KH", 3).u32("KW", 3).u32("MODE", 1).bool("VEC4", true);
+        crate::pipeline::portable_wgsl(&DEPTHWISE_GRAD, spec);
     }
 }

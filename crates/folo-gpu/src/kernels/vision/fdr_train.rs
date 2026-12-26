@@ -684,9 +684,8 @@ pub fn fdr_film_silu_bwd(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::FORCE_NO_SUBGROUPS;
-    use crate::pipeline::render;
-    use crate::tests::{ctx, read_pod, upload_pod};
+    use crate::pipeline::{portable_wgsl, render};
+    use crate::tests::{ctx, read_pod, sg_guard, upload_pod};
     use folo_core::rng::Rng;
 
     #[test]
@@ -698,8 +697,7 @@ mod tests {
                     .bool("GRAD_F16", grad_f16)
                     .u32("R", r)
                     .f16(in_f16 || grad_f16);
-                let src = render(&FDR_SUMMARY_BWD, &s);
-                assert!(!src.contains("subgroup"), "unexpected subgroup token:\n{src}");
+                let src = portable_wgsl(&FDR_SUMMARY_BWD, s);
                 assert!(!src.contains("workgroupBarrier"), "unexpected barrier:\n{src}");
                 assert_eq!(src.contains("enable f16"), in_f16 || grad_f16);
             }
@@ -713,8 +711,7 @@ mod tests {
                     .bool("G_F16", g_f16)
                     .bool("B_F16", b_f16)
                     .f16(any_f16);
-                let fwd = render(&FDR_FILM_SILU_FWD, &s);
-                assert!(!fwd.contains("subgroup"), "unexpected subgroup in fwd:\n{fwd}");
+                let fwd = portable_wgsl(&FDR_FILM_SILU_FWD, s);
                 assert!(!fwd.contains("workgroupBarrier"), "unexpected barrier in fwd:\n{fwd}");
                 assert_eq!(fwd.contains("enable f16"), any_f16);
 
@@ -819,14 +816,7 @@ mod tests {
 
         // 2. fdr_film_silu fwd & bwd (both default subgroups and forced portable fallback, VEC4 and scalar)
         for &force_no_sg in &[false, true] {
-            struct ResetSg;
-            impl Drop for ResetSg {
-                fn drop(&mut self) {
-                    FORCE_NO_SUBGROUPS.with(|c| c.set(false));
-                }
-            }
-            let _reset = ResetSg;
-            FORCE_NO_SUBGROUPS.with(|c| c.set(force_no_sg));
+            let _reset = sg_guard(force_no_sg);
 
             for &(b, c, hh, ww) in &[(2usize, 8usize, 4usize, 4usize), (2, 5, 3, 5)] {
                 let hw = hh * ww;

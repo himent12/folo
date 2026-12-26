@@ -527,28 +527,10 @@ mod tests {
     #[test]
     fn norm_portable_emits_no_subgroup_tokens() {
         for (def, spec) in [
-            (
-                &NORM_FWD,
-                Spec::new()
-                    .bool("RMS", false)
-                    .bool("HAS_W", true)
-                    .bool("HAS_B", true)
-                    .bool("VEC4", true)
-                    .bool("CACHE", true)
-                    .subgroups(false),
-            ),
-            (
-                &NORM_BWD_DX,
-                Spec::new()
-                    .bool("RMS", true)
-                    .bool("HAS_W", true)
-                    .bool("VEC4", false)
-                    .bool("CACHE", false)
-                    .subgroups(false),
-            ),
+            (&NORM_FWD, Spec::new().bool("RMS", false).flags(&["HAS_W", "HAS_B", "VEC4", "CACHE"], true)),
+            (&NORM_BWD_DX, Spec::new().flags(&["RMS", "HAS_W"], true).flags(&["VEC4", "CACHE"], false)),
         ] {
-            let wgsl = crate::pipeline::render(def, &spec);
-            assert!(!wgsl.contains("subgroup"), "portable {} emitted subgroup token:\n{wgsl}", def.name);
+            let wgsl = crate::pipeline::portable_wgsl(def, spec);
             if def.name == "norm_fwd" {
                 assert!(
                     wgsl.contains("workgroupUniformLoad"),

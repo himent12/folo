@@ -464,10 +464,7 @@ mod tests {
     #[test]
     fn dx_direct_w_hoists_kernel_div_and_reads_unpermuted_weight() {
         let spec = coop_spec(CoopConfig::C32X32)
-            .bool("VEC_C", true)
-            .bool("CHECK_M", true)
-            .bool("CHECK_N", true)
-            .bool("CHECK_K", true)
+            .flags(&["VEC_C", "CHECK_M", "CHECK_N", "CHECK_K"], true)
             .u32("CONV_MODE", 2)
             .bool("DX_DIRECT_W", true)
             .u32("KH", 3)
@@ -483,10 +480,7 @@ mod tests {
     fn residual_up2x_and_general_conv_cat_emit_expected_wgsl() {
         let base = |vc, k| {
             coop_spec(CoopConfig::C32X64)
-                .bool("OUT_F16", true)
-                .bool("CHECK_M", true)
-                .bool("CHECK_N", true)
-                .bool("CHECK_K", true)
+                .flags(&["OUT_F16", "CHECK_M", "CHECK_N", "CHECK_K"], true)
                 .bool("VEC_C", vc)
                 .u32("CONV_MODE", 1)
                 .u32("KH", k)
@@ -502,7 +496,7 @@ mod tests {
         let up2x_src = gen_coop(&base(false, 2).bool("UP2X", true));
         assert!(up2x_src.contains("let cih0 = i32(coh) - i32(1u - (b2 >> 1u));"));
         assert!(up2x_src.contains("let uqy = b2 >> 1u; let uqx = b2 & 1u; let uw2 = OW * 2u;"));
-        let up2x_split = gen_coop(&base(true, 2).bool("UP2X", true).bool("SPLIT", true));
+        let up2x_split = gen_coop(&base(true, 2).flags(&["UP2X", "SPLIT"], true));
         assert!(up2x_split.contains("let cih0 = i32(coh) - i32(1u - (b2 >> 1u));"));
         assert!(!up2x_split.contains("let uqy = b2 >> 1u;"));
 
@@ -517,7 +511,7 @@ mod tests {
         for cfg in [CoopConfig::C32X128_K16, CoopConfig::C16X256_K16, CoopConfig::C32X64_K16] {
             assert!(cfg.valid());
             assert!(cfg.workgroup_bytes_for(false, false, false) < cfg.workgroup_bytes());
-            let spec = coop_spec(cfg).bool("DOUBLE_BUF", false).bool("VEC_A", true).bool("VEC_B", true);
+            let spec = coop_spec(cfg).bool("DOUBLE_BUF", false).flags(&["VEC_A", "VEC_B"], true);
             let src = gen_coop(&spec);
             assert!(src.contains("var<workgroup> As0:") && src.contains("var<workgroup> Bs0:"));
             assert!(!src.contains("As1") && !src.contains("Bs1"));

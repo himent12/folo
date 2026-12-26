@@ -138,8 +138,7 @@ mod tests {
 
     #[test]
     fn softmax_bwd_portable_emits_no_subgroup_tokens() {
-        let spec = Spec::new().bool("LOG", false).bool("VEC4", true).bool("CACHE", true).subgroups(false);
-        let wgsl = crate::pipeline::render(&SOFTMAX_BWD_ROWS, &spec);
-        assert!(!wgsl.contains("subgroup"), "portable softmax_bwd_rows emitted subgroup token:\n{wgsl}");
+        let spec = Spec::new().bool("LOG", false).flags(&["VEC4", "CACHE"], true);
+        crate::pipeline::portable_wgsl(&SOFTMAX_BWD_ROWS, spec);
     }
 }

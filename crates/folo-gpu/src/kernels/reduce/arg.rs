@@ -130,13 +130,8 @@ mod tests {
     #[test]
     fn arg_rows_portable_emits_no_subgroup_tokens() {
         for mode in [0u32, 1, 2] {
-            let spec =
-                Spec::new().bool("MAX", true).u32("MODE", mode).bool("VEC4", mode < 2).subgroups(false);
-            let wgsl = crate::pipeline::render(&ARG_ROWS, &spec);
-            assert!(
-                !wgsl.contains("subgroup"),
-                "portable arg_reduce_rows mode={mode} emitted subgroup token:\n{wgsl}"
-            );
+            let spec = Spec::new().bool("MAX", true).u32("MODE", mode).bool("VEC4", mode < 2);
+            crate::pipeline::portable_wgsl(&ARG_ROWS, spec);
         }
     }
 }

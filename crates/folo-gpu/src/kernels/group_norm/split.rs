@@ -295,88 +295,23 @@ mod tests {
 
     #[test]
     fn split_group_norm_portable_emits_no_subgroup_tokens() {
+        let gradient = Spec::new().flags(&["HAS_W", "VEC4", "HW_VEC4"], true);
+        let affine = |act| Spec::new().u32("ACT", act).flags(&["HAS_W", "HAS_B", "VEC4"], true);
+        let film =
+            |act| Spec::new().u32("ACT", act).flags(&["HAS_W", "HAS_B", "HAS_FS", "HAS_FB", "VEC4"], true);
         for (def, spec) in [
-            (&GN_STATS_PART, Spec::new().bool("VEC4", true).subgroups(false)),
-            (&GN_STATS_PART, Spec::new().bool("VEC4", false).f16(true).subgroups(false)),
-            (
-                &GN_APPLY_SPLIT,
-                Spec::new()
-                    .u32("ACT", 1)
-                    .bool("HAS_W", true)
-                    .bool("HAS_B", true)
-                    .bool("VEC4", true)
-                    .bool("HW_VEC4", true)
-                    .subgroups(false),
-            ),
-            (
-                &GN_FILM_APPLY_SPLIT,
-                Spec::new()
-                    .u32("ACT", 2)
-                    .bool("HAS_W", true)
-                    .bool("HAS_B", true)
-                    .bool("HAS_FS", true)
-                    .bool("HAS_FB", true)
-                    .bool("VEC4", true)
-                    .bool("HW_VEC4", false)
-                    .f16(true)
-                    .subgroups(false),
-            ),
-            (
-                &GN_BWD_DX_PART,
-                Spec::new().bool("HAS_W", true).bool("VEC4", true).bool("HW_VEC4", true).subgroups(false),
-            ),
-            (
-                &GN_ACT_BWD_DX_PART,
-                Spec::new()
-                    .u32("ACT", 1)
-                    .bool("HAS_W", true)
-                    .bool("HAS_B", true)
-                    .bool("VEC4", true)
-                    .bool("HW_VEC4", true)
-                    .subgroups(false),
-            ),
-            (
-                &GN_FILM_BWD_DX_PART,
-                Spec::new()
-                    .u32("ACT", 2)
-                    .bool("HAS_W", true)
-                    .bool("HAS_B", true)
-                    .bool("HAS_FS", true)
-                    .bool("HAS_FB", true)
-                    .bool("VEC4", true)
-                    .bool("HW_VEC4", false)
-                    .subgroups(false),
-            ),
-            (
-                &GN_BWD_DX_APPLY,
-                Spec::new().bool("HAS_W", true).bool("VEC4", true).bool("HW_VEC4", true).subgroups(false),
-            ),
-            (
-                &GN_ACT_BWD_DX_APPLY,
-                Spec::new()
-                    .u32("ACT", 2)
-                    .bool("HAS_W", true)
-                    .bool("HAS_B", true)
-                    .bool("VEC4", true)
-                    .bool("HW_VEC4", false)
-                    .subgroups(false),
-            ),
-            (
-                &GN_FILM_BWD_DX_APPLY,
-                Spec::new()
-                    .u32("ACT", 1)
-                    .bool("HAS_W", true)
-                    .bool("HAS_B", true)
-                    .bool("HAS_FS", true)
-                    .bool("HAS_FB", true)
-                    .bool("VEC4", true)
-                    .bool("HW_VEC4", true)
-                    .f16(true)
-                    .subgroups(false),
-            ),
+            (&GN_STATS_PART, Spec::new().bool("VEC4", true)),
+            (&GN_STATS_PART, Spec::new().bool("VEC4", false).f16(true)),
+            (&GN_APPLY_SPLIT, affine(1).bool("HW_VEC4", true)),
+            (&GN_FILM_APPLY_SPLIT, film(2).bool("HW_VEC4", false).f16(true)),
+            (&GN_BWD_DX_PART, gradient.clone()),
+            (&GN_ACT_BWD_DX_PART, affine(1).bool("HW_VEC4", true)),
+            (&GN_FILM_BWD_DX_PART, film(2).bool("HW_VEC4", false)),
+            (&GN_BWD_DX_APPLY, gradient),
+            (&GN_ACT_BWD_DX_APPLY, affine(2).bool("HW_VEC4", false)),
+            (&GN_FILM_BWD_DX_APPLY, film(1).bool("HW_VEC4", true).f16(true)),
         ] {
-            let wgsl = crate::pipeline::render(def, &spec);
-            assert!(!wgsl.contains("subgroup"), "portable {} emitted subgroup token:\n{wgsl}", def.name);
+            crate::pipeline::portable_wgsl(def, spec);
         }
     }
 

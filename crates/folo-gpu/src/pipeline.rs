@@ -171,6 +171,15 @@ impl Spec {
         self
     }
 
+    /// Apply a group of boolean test parameters in the given order.
+    #[cfg(test)]
+    pub(crate) fn flags(mut self, names: &[&'static str], value: bool) -> Self {
+        for name in names {
+            self = self.bool(name, value);
+        }
+        self
+    }
+
     #[cfg(test)]
     pub fn f32(mut self, name: &'static str, v: f32) -> Self {
         self.vals.push((name, SpecVal::F32(v.to_bits())));
@@ -373,6 +382,21 @@ pub(crate) fn render(def: &KernelDef, spec: &Spec) -> String {
         Source::Generated(g) => g(spec),
     };
     format!("{}{}{}", spec.header(), PRELUDE, body)
+}
+
+/// Render a portable shader and check that it works without subgroup support.
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn portable_wgsl(def: &KernelDef, spec: Spec) -> String {
+    let spec = spec.subgroups(false);
+    let wgsl = render(def, &spec);
+    assert!(
+        !wgsl.contains("subgroup"),
+        "portable {} ({}) emitted a subgroup token:\n{wgsl}",
+        def.name,
+        spec.describe()
+    );
+    wgsl
 }
 
 #[cfg(not(target_arch = "wasm32"))]

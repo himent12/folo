@@ -787,7 +787,7 @@ pub(crate) static DEFS: &[&KernelDef] = &[&CWD_FWD, &CWD_COMBINE, &CWD_BWD, &VFM
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pipeline::render;
+    use crate::pipeline::{portable_wgsl, render};
     use crate::tests::{assert_close, read_pod, sg_guard, upload_pod};
     use folo_core::rng::Rng;
 
@@ -797,8 +797,7 @@ mod tests {
             for &cache_n in &CWD_CACHE_NS {
                 for &sg in &[false, true] {
                     let s = Spec::new()
-                        .bool("S_F16", false)
-                        .bool("T_F16", false)
+                        .flags(&["S_F16", "T_F16"], false)
                         .bool("VEC4", vec4)
                         .u32("CACHE_N", cache_n)
                         .subgroups(sg);
@@ -812,25 +811,21 @@ mod tests {
                 }
             }
             for &sg in &[false, true] {
-                let s = Spec::new()
-                    .bool("P_F16", false)
-                    .bool("T_F16", false)
-                    .bool("M_F16", false)
-                    .bool("VEC4", vec4)
-                    .subgroups(sg);
+                let s =
+                    Spec::new().flags(&["P_F16", "T_F16", "M_F16"], false).bool("VEC4", vec4).subgroups(sg);
                 let wgsl = render(&VFM_FWD, &s);
                 if !sg {
                     assert!(!wgsl.contains("subgroup"), "vfm_fwd portable:\n{wgsl}");
                 }
             }
-            let s_bwd =
-                Spec::new().bool("P_F16", false).bool("T_F16", false).bool("M_F16", false).bool("VEC4", vec4);
-            let wgsl_bwd = render(&VFM_BWD, &s_bwd);
-            assert!(!wgsl_bwd.contains("subgroup") && !wgsl_bwd.contains("workgroupBarrier"));
+            let wgsl_bwd = portable_wgsl(
+                &VFM_BWD,
+                Spec::new().flags(&["P_F16", "T_F16", "M_F16"], false).bool("VEC4", vec4),
+            );
+            assert!(!wgsl_bwd.contains("workgroupBarrier"));
         }
         for def in [&CWD_COMBINE, &VFM_COMBINE] {
-            let wgsl = render(def, &Spec::new().subgroups(false));
-            assert!(!wgsl.contains("subgroup"), "{} portable", def.name);
+            portable_wgsl(def, Spec::new());
         }
     }
 

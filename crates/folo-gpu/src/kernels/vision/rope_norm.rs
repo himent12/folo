@@ -193,12 +193,7 @@ mod tests {
                     if f16 {
                         spec = spec.bool("X_F16", true).bool("W_F16", has_w).bool("T_F16", true);
                     }
-                    let wgsl = crate::pipeline::render(&QK_RMSNORM_ROPE2D, &spec);
-                    assert!(
-                        !wgsl.contains("subgroup"),
-                        "qk_rmsnorm_rope2d emitted subgroup token for {}:\n{wgsl}",
-                        spec.describe()
-                    );
+                    let wgsl = crate::pipeline::portable_wgsl(&QK_RMSNORM_ROPE2D, spec);
                     assert!(
                         wgsl.contains("workgroupUniformLoad"),
                         "qk_rmsnorm_rope2d must guard cold scale path with workgroupUniformLoad"

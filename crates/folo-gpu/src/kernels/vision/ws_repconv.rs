@@ -215,7 +215,7 @@ pub fn ws_repconv_fold_bwd(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pipeline::render;
+    use crate::pipeline::portable_wgsl;
     use crate::tests::{ctx, read_pod, upload_pod};
     use folo_core::rng::Rng;
 
@@ -223,11 +223,8 @@ mod tests {
     fn ws_repconv_wgsl_is_portable_and_specializes_gamma_id() {
         for &f16 in &[false, true] {
             for &has_gid in &[false, true] {
-                let s = Spec::new().f16(f16).bool("HAS_GAMMA_ID", has_gid);
-                let fwd = render(&WS_REPCONV_FOLD_FWD, &s);
-                let bwd = render(&WS_REPCONV_FOLD_BWD, &s);
-                for src in [&fwd, &bwd] {
-                    assert!(!src.contains("subgroup"), "unexpected subgroup token:\n{src}");
+                for def in [&WS_REPCONV_FOLD_FWD, &WS_REPCONV_FOLD_BWD] {
+                    let src = portable_wgsl(def, Spec::new().f16(f16).bool("HAS_GAMMA_ID", has_gid));
                     assert!(!src.contains("workgroupBarrier"), "unexpected barrier:\n{src}");
                     if !f16 {
                         assert!(!src.contains("enable f16"), "unexpected enable f16:\n{src}");
