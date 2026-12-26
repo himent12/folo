@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use folo_core::backend::{Backend, View};
 use folo_core::{DType as CoreDType, Device, DeviceStorage, Error, Layout, Result, Shape, Storage, Tensor};
 
-use super::convert::{Core, elem, kdt, strided_of};
+use super::convert::{Core, elem, strided_of};
 use super::validate::check_layout_fits;
 use super::{
     BACKEND_NAME, GpuBackend, GpuStorage, core_err, dense_buffer, raw_storage_buf, tensor_from_buffer,
@@ -229,7 +229,7 @@ impl GpuBackend {
     }
 
     pub(super) fn zero_buf(&self, buf: &wgpu::Buffer, dtype: CoreDType, elems: usize) -> Result<()> {
-        strided::fill_words(&self.ctx, buf, (elems * kdt(dtype).size()).div_ceil(4), 0, 0).core()
+        strided::fill_words(&self.ctx, buf, (elems * elem(dtype).bytes()).div_ceil(4), 0, 0).core()
     }
 
     pub(super) fn cast_whole(&self, s: &Storage, to: CoreDType) -> Result<Storage> {

@@ -466,7 +466,10 @@ mod tests {
         assert!(matches!(decode_plain(&valid, 0, 5), Err(Error::InvalidArgument { .. })));
         assert!(matches!(decode_plain(&valid, usize::MAX, 0), Err(Error::InvalidShape { .. })));
         // Plain site decoding reports zero width as InvalidShape before raw/recs checks.
-        assert!(matches!(decode_plain(&zero_w, 1, 1), Err(Error::InvalidShape { .. })));
+        assert!(matches!(
+            decode_plain(&zero_w, 16, 1),
+            Err(Error::InvalidShape { ref msg, .. }) if msg.contains("width")
+        ));
         assert!(matches!(
             decode_plain(&wrong_sites, 16, 2),
             Err(Error::DTypeMismatch { expected: DType::U32, got: DType::F32, .. })
