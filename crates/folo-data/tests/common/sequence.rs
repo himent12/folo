@@ -30,8 +30,8 @@ pub(super) fn assert_batches_bit_exact(a: &[SequenceBatch], b: &[SequenceBatch],
             );
         };
         assert_eq!(
-            (ba.shape, &ba.frames_u8, &ba.actions_discrete),
-            (bb.shape, &bb.frames_u8, &bb.actions_discrete),
+            (ba.shape, &ba.frames_u8, &ba.actions_discrete, ba.action_dim),
+            (bb.shape, &bb.frames_u8, &bb.actions_discrete, bb.action_dim),
             "{ctx} batch {bi}"
         );
         assert_eq!(ba.frame_boxes, bb.frame_boxes, "{ctx} batch {bi} frame boxes");
