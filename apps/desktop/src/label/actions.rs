@@ -267,12 +267,16 @@ impl FoloApp {
                         }
                     }
                     Err(e) => {
-                        this.label.editor.pending_switch = None;
+                        let keep_switch = on_job && this.label.editor.is_dirty_for(jid, iid);
+                        if keep_switch && this.label.editor.pending_switch.is_none() {
+                            this.label.editor.pending_switch = then_switch;
+                        } else if !keep_switch {
+                            this.label.editor.pending_switch = None;
+                        }
                         if e.code == "label_boxes_changed" {
-                            if on_job
-                                && !this.label.editor.is_dirty_for(jid, iid)
-                                && this.selected_box_is(iid)
-                            {
+                            if keep_switch {
+                                this.label.editor.changed_elsewhere = true;
+                            } else if on_job && this.selected_box_is(iid) {
                                 this.clear_box_selection();
                             }
                             this.reload_label_images(jid, cx);
@@ -451,6 +455,8 @@ impl FoloApp {
         }
         self.label.images.remove(job_id);
         self.label.logs.remove(job_id);
+        self.label.logs_reqs.remove(job_id);
+        self.label.pending_log_events.remove(job_id);
     }
 
     /// Deletes a labeling job (two-click confirmed).

@@ -198,7 +198,7 @@ impl FoloApp {
 
     /// Reloads a job's log history in place, replaying any live log lines received while in flight.
     pub fn reload_label_logs(&mut self, id: &str, cx: &mut Context<Self>) {
-        if !self.label_on() {
+        if !self.label_on() || self.label.removed.contains(id) {
             return;
         }
         self.label.logs_seq += 1;
@@ -214,6 +214,9 @@ impl FoloApp {
                 }
                 this.label.logs_reqs.remove(&key);
                 let buffered = this.label.pending_log_events.remove(&key).unwrap_or_default();
+                if this.label.removed.contains(&key) {
+                    return;
+                }
                 match r {
                     Ok(mut res) => {
                         merge_log_lines(&mut res.lines, buffered);
@@ -323,6 +326,20 @@ impl FoloApp {
         self.label.logs.remove(id);
         self.ensure_label_job(id, cx);
         self.refresh_label_jobs(cx);
+        cx.notify();
+    }
+
+    /// Retries a failed activity log fetch without reloading images or clearing editor state.
+    pub fn retry_label_logs(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !self.label_on()
+            || self.label.removed.contains(id)
+            || route_label(&self.route) != Some(id)
+            || !self.label.logs.get(id).is_some_and(|l| l.error().is_some())
+        {
+            return;
+        }
+        self.label.logs.insert(id.to_string(), Load::Loading);
+        self.reload_label_logs(id, cx);
         cx.notify();
     }
 

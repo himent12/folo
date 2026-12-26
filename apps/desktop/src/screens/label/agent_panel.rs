@@ -4,12 +4,13 @@
 use crate::screens::kit::prelude::*;
 
 use super::{
-    agent_unavailable_reason, class_pill, field_xs, format_usage, panel_col, run_agent_summary,
-    unlabeled_count,
+    agent_unavailable_reason, class_pill, field_xs, format_usage, panel_col, passing_anchor,
+    run_agent_summary, unlabeled_count,
 };
 use crate::api::*;
 use crate::app::FoloApp;
 use crate::controls::Btn;
+use crate::store::Load;
 use crate::theme::{Theme, radius};
 use crate::ui::*;
 
@@ -23,7 +24,8 @@ impl FoloApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let agent = self.label_agent_card(t, job, stacked, window, cx);
-        let details = vstack(12.).pair(self.label_info_card(t, job), self.label_logs_card(t, &job.id));
+        let details =
+            vstack(12.).pair(self.label_info_card(t, job), self.label_logs_card(t, &job.id, window, cx));
         if stacked {
             super::row(16.).items_start().pair(flex_cell(agent), details.grow())
         } else {
@@ -245,12 +247,30 @@ impl FoloApp {
             .into_any_element()
     }
 
-    fn label_logs_card(&self, t: &Theme, job_id: &str) -> AnyElement {
+    fn label_logs_card(
+        &self,
+        t: &Theme,
+        job_id: &str,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let empty = |msg| div().p(px(12.)).child(xs(t.text_tertiary, msg)).into_any_element();
-        let body: AnyElement = match self.label.logs.get(job_id).and_then(|l| l.ready()) {
-            None => empty("Loading logs…"),
-            Some(list) if list.is_empty() => empty("No log entries yet."),
-            Some(list) => vstack(4.)
+        let logs = self.label.logs.get(job_id);
+        let retry_anchor =
+            passing_anchor(self, "label-logs-retry", logs.is_some_and(|l| l.error().is_some()), cx);
+        let body: AnyElement = match logs {
+            Some(Load::Failed(err)) => {
+                let jid = job_id.to_string();
+                let retry = self
+                    .kit(window, cx)
+                    .retry("label-logs-retry", move |this, _, cx| this.retry_label_logs(&jid, cx));
+                vstack(8.)
+                    .p(px(12.))
+                    .pair(xs(t.danger_text, err.message.clone()).wrap(), div().row().child(retry))
+                    .into_any_element()
+            }
+            Some(Load::Ready(list)) if list.is_empty() => empty("No log entries yet."),
+            Some(Load::Ready(list)) => vstack(4.)
                 .id("label-logs-scroll")
                 .max_h(px(160.))
                 .overflow_y_scroll()
@@ -266,7 +286,12 @@ impl FoloApp {
                     xs(color, line.message.clone()).mono().wrap()
                 }))
                 .into_any_element(),
+            None | Some(Load::Idle | Load::Loading) => empty("Loading logs…"),
         };
-        panel_col(t).pair(panel_header(t, "Activity log"), body).into_any_element()
+        panel_col(t)
+            .child(panel_header(t, "Activity log"))
+            .children(retry_anchor)
+            .child(body)
+            .into_any_element()
     }
 }

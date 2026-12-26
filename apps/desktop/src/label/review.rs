@@ -180,6 +180,22 @@ impl FoloApp {
         }
     }
 
+    /// Reasons an explicit overwrite save is blocked (a removed class can never be submitted).
+    pub(crate) fn label_overwrite_blocked(&self, job_id: &str, im: &LabelImage) -> Option<&'static str> {
+        self.label_frame_lock(job_id, im)
+            .or(self.label.mutating.then_some("Saving…"))
+            .or(self.label_draft_has_missing_class(job_id).then_some("A class in this draft was removed"))
+    }
+
+    /// Reasons the current draft cannot be saved with a normal (non-overwrite) save.
+    pub(crate) fn label_save_blocked(&self, job_id: &str, im: &LabelImage) -> Option<&'static str> {
+        self.label_overwrite_blocked(job_id, im).or(self
+            .label
+            .editor
+            .changed_elsewhere
+            .then_some("Resolve the server changes first"))
+    }
+
     /// Additional constraints for inserting a new, minimum-size box.
     pub(crate) fn label_add_box_blocked(&self, job_id: &str, im: &LabelImage) -> Option<&'static str> {
         self.label_edit_blocked(job_id, im).or_else(|| {
@@ -469,14 +485,17 @@ impl FoloApp {
         if self.label.mutating {
             return;
         }
-        let Some(switch) = self.label.editor.pending_switch.take() else { return };
         if save_first {
+            let Some(switch) = self.label.editor.pending_switch.clone() else { return };
             if let Some(active_id) = self.label.editor.image_id.clone() {
                 return self.save_label_edits_inner(job_id, &active_id, false, false, Some(switch), cx);
             }
-        } else {
+        }
+        let Some(switch) = self.label.editor.pending_switch.take() else { return };
+        if !save_first {
             self.label.editor.discard();
             self.clear_box_selection();
+            self.label.review_error = None;
         }
         self.execute_pending_label_switch(job_id, switch, cx);
     }
@@ -540,15 +559,15 @@ impl FoloApp {
         cx: &mut Context<Self>,
     ) {
         let Some(im) = self.prepare_editable_image(job_id, image_id, cx) else { return };
-        if self.label.editor.changed_elsewhere && !overwrite {
-            return;
-        }
         if self.label_draft_has_missing_class(job_id) {
             self.label.review_error = Some(ApiError::new(
                 "label_classes_changed",
                 "A class in this draft was removed. Load the server boxes before continuing.",
             ));
             return cx.notify();
+        }
+        if self.label.editor.changed_elsewhere && !overwrite {
+            return;
         }
         self.label.editor.pending_switch = None;
         let expect = Some(if overwrite {

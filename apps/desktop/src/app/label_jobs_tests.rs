@@ -587,3 +587,109 @@ fn labeling_regressions_focus_restoration_locked_guard_sse_cleanup_and_viewports
         s.nav(Route::LabelJob(JOB.into()));
     }
 }
+
+#[test]
+fn activity_log_error_renders_retry_and_recovers_without_dropping_images() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    use super::test_helpers::{
+        api_err, assert_ring_unclipped, delegate_backend_core, glyphs_in, quads_in, sp,
+    };
+    use crate::api::{
+        ApiResult, ExportResult, Health, ImageData, LabelAgent, LabelImagePage, LabelJob, RunLogs,
+        SystemResponse,
+    };
+
+    struct FlakyLabelLogsBackend {
+        inner: Arc<MockBackend>,
+        fail_logs: AtomicBool,
+        log_calls: AtomicUsize,
+    }
+
+    impl Backend for FlakyLabelLogsBackend {
+        delegate_backend_core! {
+            fn health(&self) -> ApiResult<Health>;
+            fn system(&self) -> ApiResult<SystemResponse>;
+            fn export_model(&self, id: &str, format: &str) -> ApiResult<ExportResult>;
+            fn label_agents(&self) -> ApiResult<Vec<LabelAgent>>;
+            fn label_jobs(&self) -> ApiResult<Vec<LabelJob>>;
+            fn label_images(&self, id: &str, offset: u32, limit: u32) -> ApiResult<LabelImagePage>;
+            fn label_image(&self, job_id: &str, image_id: &str, thumb: Option<u32>) -> ApiResult<ImageData>;
+        }
+
+        fn label_logs(&self, id: &str) -> ApiResult<RunLogs> {
+            self.log_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_logs.load(Ordering::SeqCst) {
+                Err(api_err(
+                    "label_logs_unavailable",
+                    "Could not reach the server activity log endpoint; connection timed out",
+                ))
+            } else {
+                self.inner.label_logs(id)
+            }
+        }
+    }
+
+    for (w, ht, mode) in [(960., 620., Mode::Dark), (1440., 900., Mode::Light)] {
+        let api = Arc::new(FlakyLabelLogsBackend {
+            inner: mock(),
+            fail_logs: AtomicBool::new(true),
+            log_calls: AtomicUsize::new(0),
+        });
+        let mut h = AppHarness::open_live(api.clone(), w, ht, mode);
+        h.nav(Route::LabelJob(JOB.into()));
+        h.mutate_settle(|t| t.kb = true);
+        let (foc_c, danger_c) = h.theme(|t| (t.focus, t.danger_text));
+        h.check(|t| {
+            t.label.images.get(JOB).is_some_and(|l| l.ready().is_some())
+                && t.label
+                    .logs
+                    .get(JOB)
+                    .and_then(|l| l.error())
+                    .is_some_and(|e| e.code == "label_logs_unavailable")
+        });
+        h.assert_mounted(&["label-logs-retry"]);
+        h.scroll_page_to_bottom();
+        h.focus("label-logs-retry");
+        assert!(
+            !glyphs_in(h.scene(), |g| g.color == danger_c).is_empty(),
+            "expected danger-colored error glyphs in activity log card at {w}x{ht}"
+        );
+        assert!(
+            quads_in(h.scene(), |_| true).iter().all(|q| sp(q.bounds.right()) <= w + 2.0),
+            "activity log error card overflowed {w}x{ht}"
+        );
+        let rings = quads_in(h.scene(), |q| {
+            q.border_color == foc_c && sp(q.border_widths.top) >= 2. && sp(q.bounds.size.width) > 40.
+        });
+        let ring = assert_ring_unclipped(&rings, false, &format!("{w}x{ht} label-logs-retry"));
+        assert!(sp(ring.right()) <= w + 1.0 && sp(ring.bottom()) < ht, "{w}x{ht}: {ring:?}");
+
+        h.mutate_settle(|t| {
+            t.label.editor.add_box(crate::api::BBox { class: 0, x1: 12., y1: 12., x2: 52., y2: 52. });
+        });
+        let (sel_before, imgs_before, draft_len) =
+            h.read(|t| (t.label.selected_image.clone(), t.label_imgs(JOB).len(), t.label.editor.draft.len()));
+        let calls_before = api.log_calls.load(Ordering::SeqCst);
+        api.fail_logs.store(false, Ordering::SeqCst);
+        h.activate_settle("label-logs-retry");
+        let calls_after = api.log_calls.load(Ordering::SeqCst);
+        assert!(calls_after > calls_before);
+        h.check(|t| {
+            t.label.logs.get(JOB).is_some_and(|l| l.ready().is_some())
+                && t.label_imgs(JOB).len() == imgs_before
+                && t.label.selected_image == sel_before
+                && t.label.editor.is_dirty()
+                && t.label.editor.draft.len() == draft_len
+        });
+        // Passing anchor holds focus at the card, and Retry is a no-op once Ready or Loading.
+        h.assert_focused("label-logs-retry");
+        h.press_settle("enter");
+        h.act_settle(|t, cx| t.retry_label_logs(JOB, cx));
+        h.act_settle(|t, cx| {
+            t.label.logs.insert(JOB.into(), Load::Loading);
+            t.retry_label_logs(JOB, cx);
+        });
+        assert_eq!(api.log_calls.load(Ordering::SeqCst), calls_after);
+    }
+}
