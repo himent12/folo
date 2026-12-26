@@ -5,7 +5,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 vi.mock('$lib/inference/browser', async (importOriginal) => ({ ...(await importOriginal<typeof import('$lib/inference/browser')>()), servedBy: () => true }));
 
 import { hub } from '$lib/api/index';
-import { MockApi } from '$lib/api/mock';
 import Playground from '../Playground';
 import { cleanupPlayground, makeDeferred, makeLiveApi, mountPlaygroundView, until } from './testHelpers';
 
@@ -16,19 +15,14 @@ afterEach(() => { cleanupPlayground(); hub.api = saved.api; hub.mode = saved.mod
 
 describe('Playground same-origin wasm feature detection (#309)', () => {
   it('skips HEAD /folo-wasm/* probes when same-origin hub.features already settles web_wasm', async () => {
-    const fetchSpy = vi.fn(async () => new Response(null, { status: 404 }));
-    vi.stubGlobal('fetch', fetchSpy);
-    const { target } = mountPlaygroundView(pg, { api: makeLiveApi(['run_cli'], false), mode: 'live', features: ['run_cli'], path: '#/playground?model=m_shapes_s' });
+    const { target } = mountPlaygroundView(pg, { api: makeLiveApi(['run_cli']), mode: 'live', features: ['run_cli'], path: '#/playground?model=m_shapes_s' });
     await until(() => target.querySelector('.model-pick'), 'model picker');
     await until(() => !target.querySelector('.runon'), 'Run on hidden');
-    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
   });
 
   it('waits for /api/system before probing on a same-origin server whose /api/health lacked features', async () => {
-    const fetchSpy = vi.fn(async () => new Response(null, { status: 404 }));
-    vi.stubGlobal('fetch', fetchSpy);
-    const api = new MockApi('normal', 0);
-    Object.defineProperty(api, 'mock', { value: false });
+    const api = makeLiveApi(), fetchSpy = vi.mocked(fetch);
     const realSys = await api.system(), sysGate = makeDeferred<typeof realSys>();
     api.system = () => sysGate.promise;
 

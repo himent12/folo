@@ -10,10 +10,9 @@ import {
   BrowserEngine, resetWasmProbe, type DetectorInfo, type FoloTrackConfig, type FoloTrackedBox,
   type FoloTrackInputBox, type FoloTrackOptions, type Tracker, type WasmDetectOptions, type WasmModule,
 } from '$lib/inference/browser';
-import { parse, router } from '$lib/router';
 import { toast } from '$lib/ui/toast';
 import {
-  captureDownloads, click, deferred, mountView as baseMountView, onTeardown, openRoute, saveRouteState, setViewportWidth,
+  captureDownloads, click, deferred, mountRoot, mountView as baseMountView, onTeardown, openRoute, saveRouteState, setViewportWidth,
   stubClipboard, stubDescriptor, teardownRoute, textOf, until,
 } from '../routeTestHarness.testing';
 import type { Det, SinglePredictInput, Source } from './predict';
@@ -67,6 +66,12 @@ export const makeBox = (cls: number, name: string, score: number, x1 = 10, y1 = 
   ({ class: cls, name, score, x1, y1, x2, y2, ...extra });
 export const makePred = (boxes: PredictBox[] = [], over: Partial<Prediction> = {}): Prediction =>
   ({ model_id: 'm1', image: { width: 640, height: 480 }, boxes, timing: { ...DEFAULT_TIMING }, device: 'gpu:0', ...over });
+/** Balanced COCO o2m prediction with the engine's own suppression settings. */
+export const balancedPrediction = (boxes: PredictBox[] = []) => makePred(boxes, { effective: {
+  preset: 'balanced', task: 'predict', imgsz: 640, rect: true, conf: 0.01, iou: 0.78, max_det: 1000,
+  multi_label: false, head: 'o2m', fusion: 'sebf', fusion_iou: 0.75, score: 'dfl-rank', nms_kind: 'standard',
+  iou_alpha: 0.5, refine_edges: false, checkpoint_profile: 'coco_o2m',
+} });
 export const makeDenseBoxes = (n: number, { start = 0.99, step = 0.0005, min = 0.02, spread = true, name = 'circle' } = {}): PredictBox[] =>
   Array.from({ length: n }, (_, i) => ({
     class: 0, name, score: Number(Math.max(min, start - i * step).toFixed(4)),
@@ -99,34 +104,42 @@ export function makeAbortablePredict() {
 
 export interface MountOpts {
   scenario?: Scenario; path?: string; mode?: 'mock' | 'live'; features?: string[] | null; serverMock?: boolean | null;
-  imageUrl?: MockApi['imageUrl']; predict?: Api['predict']; api?: MockApi; syncHistory?: boolean; stub404Fetch?: boolean;
+  imageUrl?: MockApi['imageUrl']; predict?: Api['predict']; api?: MockApi; syncHistory?: boolean;
 }
-export function makeLiveApi(features: string[], stub404Fetch = true): MockApi {
-  if (stub404Fetch) vi.stubGlobal('fetch', vi.fn(async () => new Response(null, { status: 404 })));
+/** Leave system features untouched for probes that read the full mock response. */
+export function makeLiveApi(features?: string[]): MockApi {
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(null, { status: 404 })));
   const api = new MockApi('normal', 0);
   Object.defineProperty(api, 'mock', { value: false });
+  if (!features) return api;
   api.imageUrl = async () => 'data:,';
   const origSystem = api.system.bind(api);
   api.system = async () => ({ ...(await origSystem()), features });
   return api;
 }
 
-export const mountView = (renderFn: () => JSX.Element): Rendered => { const { target, unmount } = baseMountView(renderFn); return { container: target, unmount }; };
+// Keep the harness unmount so explicit disposal also removes the host and cancels deferred cleanup.
+const asView = ({ target, unmount }: ReturnType<typeof baseMountView>): Rendered => ({ container: target, unmount });
+export const mountView = (renderFn: () => JSX.Element) => asView(baseMountView(renderFn));
+
+/** Run a controller in the same teardown scope as mounted views. */
+export function mountController<T>(setup: () => T): T {
+  let controller!: T;
+  mountRoot(() => { controller = setup(); });
+  return controller;
+}
 
 export function mountPlaygroundView(renderFn: () => JSX.Element, opts: MountOpts = {}) {
   saveRouteState();
-  const api = opts.api ?? (opts.mode === 'live' && opts.features ? makeLiveApi(opts.features, opts.stub404Fetch ?? true) : new MockApi(opts.scenario ?? 'normal', 0));
+  const api = opts.api ?? (opts.mode === 'live' && opts.features ? makeLiveApi(opts.features) : new MockApi(opts.scenario ?? 'normal', 0));
   if (!opts.api) api.imageUrl = opts.imageUrl ?? (async () => PNG_1X1);
   if (opts.predict) api.predict = opts.predict;
   const predictSpy = vi.spyOn(api, 'predict');
-  hub.api = api; hub.mode = opts.mode ?? 'mock';
-  if (opts.features !== undefined) hub.features = opts.features;
   if (opts.serverMock !== undefined) hub.serverMock = opts.serverMock;
-  const path = opts.path ?? '#/playground?model=m_hard_s';
-  if (opts.syncHistory) history.replaceState(history.state, '', path);
-  router.route = parse(path);
-  const { target, unmount } = baseMountView(renderFn, { flush: false });
-  return { target, api, view: { container: target, unmount } as Rendered, predictSpy };
+  const mounted = openRoute(opts.path ?? '#/playground?model=m_hard_s', renderFn, {
+    api, mode: opts.mode, features: opts.features, syncHistory: opts.syncHistory ?? false, replace: false, flush: false,
+  });
+  return { target: mounted.target, api, view: asView(mounted), predictSpy };
 }
 
 export async function openPlaygroundSample(renderFn: () => JSX.Element, opts: MountOpts & { waitForRows?: boolean } = {}) {
@@ -204,18 +217,23 @@ export function videoPrediction(model_id: string, boxes: PredictBox[], width = 8
   });
 }
 
+/** Select the clip and deliver metadata and data events to the mounted decoder. */
+export async function loadLocalVideo(target: HTMLElement, file: File, videoOpts: { width?: number; height?: number; duration?: number } = {}) {
+  const videoInput = await until(() => qa<HTMLInputElement>(target, 'input[type="file"]').find((i) => i.accept.startsWith('video/mp4')), 'Playground video file input');
+  selectFiles(videoInput, [file]);
+  const bar = await until(() => target.querySelector<HTMLElement>('[data-media-bar="video"]'), 'MediaBar video bar');
+  const decoder = q<HTMLVideoElement>(target, 'video.media-decoder'), vid = setupVideoElement(decoder, { duration: 5, ...videoOpts });
+  vid.fire('loadedmetadata'); vid.fire('loadeddata');
+  return { bar, decoder, videoInput, vid };
+}
+
 /** Load a local video in Playground and return the media controls after the decoder reports its first frame. */
 export async function openPlaygroundVideo(render: () => JSX.Element, api: MockApi, file: File, path = '/playground') {
   mockVideoMedia();
   api.imageUrl = async () => 'data:,';
   api.predict = async (_, opts) => videoPrediction(opts.model_id, [], 320, 180);
   const { target } = openRoute(path, render, { api });
-  const input = await until(() => qa<HTMLInputElement>(target, 'input[type="file"]').find((i) => i.accept.startsWith('video/mp4')), 'Playground video input');
-  selectFiles(input, [file]);
-  const bar = await until(() => target.querySelector<HTMLElement>('[data-media-bar="video"]'), 'MediaBar video');
-  const video = setupVideoElement(q<HTMLVideoElement>(target, 'video.media-decoder'), { width: 320, height: 180, duration: 8 });
-  video.fire('loadedmetadata');
-  video.fire('loadeddata');
+  const { bar } = await loadLocalVideo(target, file, { duration: 8 });
   flushSync();
   return bar;
 }

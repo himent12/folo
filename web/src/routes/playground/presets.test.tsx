@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 // Playground inference presets (Fast / Balanced / Accurate), effective settings, legacy server fallback,
 // and live latency-budget auto-profiling tests.
-import { createRoot, flush, signal } from 'fw';
+import { flush, onCleanup, signal } from 'fw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { HttpApi } from '$lib/api/client';
 import { hub } from '$lib/api/index';
@@ -17,14 +17,20 @@ import PresetProfile, { parseBudgetMs, resolvePresetAvailability, usePresetProfi
 import { batchPredKey, useBatchSession } from './useBatchSession';
 import { playgroundPath, presetFromUrl, session } from './session';
 import {
-  btn, cleanupPlayground, click, clickTab, makeBatchItem, makeBatchSessionInput, makeBox, makeDeferred, makeFakeWasm,
-  makeFileSource, makeLiveApi, makePred, mountView, openPlaygroundSample, PNG_1X1, q, setInput,
+  balancedPrediction, btn, cleanupPlayground, click, clickTab, makeBatchItem, makeBatchSessionInput, makeBox, makeDeferred, makeFakeWasm,
+  makeFileSource, makeLiveApi, makePred, mountController, mountView, openPlaygroundSample, PNG_1X1, q, setInput,
   until, waitUrlSettled,
 } from './testHelpers';
 
 afterEach(() => { cleanupPlayground(); document.body.innerHTML = ''; });
 
 const pg = () => <Playground />;
+
+async function readPredictionJson(target: HTMLElement, what: string) {
+  clickTab(target, 'JSON');
+  const pre = await until(() => target.querySelector('#pg-panel pre'), what);
+  return JSON.parse(pre.textContent!.replace(/\u00a0/g, ' '));
+}
 
 // Snapshot request options at dispatch, even if a later slider edit mutates them.
 function recordPredictions(api: MockApi, predict = api.predict.bind(api)) {
@@ -50,27 +56,17 @@ describe('Playground inference presets & latency-budget profiling', () => {
   it('resolves preset availability, budget validation, cache keys, filter IoU, and URL round-trips', () => {
     expect(parseBudgetMs('')).toEqual({ value: undefined, error: null });
     expect(parseBudgetMs('33.3')).toEqual({ value: 33.3, error: null });
-    expect(parseBudgetMs('0').error).toBeTruthy();
-    expect(parseBudgetMs('-5').error).toBeTruthy();
-    expect(parseBudgetMs('abc').error).toBeTruthy();
+    for (const invalid of ['0', '-5', 'abc']) expect(parseBudgetMs(invalid).error, invalid).toBeTruthy();
 
-    expect(resolvePresetAvailability({
-      runOn: 'server', isMock: false, serverPresets: false, serverProfile: false, browserOff: false, wasmProfile: true,
-    })).toMatchObject({ presets: false, profile: false });
-    expect(resolvePresetAvailability({
-      runOn: 'webgpu', isMock: false, serverPresets: false, serverProfile: false, browserOff: false, wasmProfile: false,
-    })).toMatchObject({ presets: false, profile: false });
+    for (const [runOn, wasmProfile] of [['server', true], ['webgpu', false]] as const) {
+      const availability = resolvePresetAvailability({ runOn, isMock: false, serverPresets: false, serverProfile: false, browserOff: false, wasmProfile });
+      expect(availability, runOn).toMatchObject({ presets: false, profile: false });
+    }
 
     expect([presetCacheKey('fast', 0.5), presetCacheKey('balanced', null), presetCacheKey('accurate', 0.65)])
       .toEqual(['fast', 'balanced', 'accurate:iou=0.65']);
 
-    const balPred = makePred([], {
-      effective: {
-        preset: 'balanced', task: 'predict', imgsz: 640, rect: true, conf: 0.01, iou: 0.78, max_det: 1000,
-        multi_label: false, head: 'o2m', fusion: 'sebf', fusion_iou: 0.75, score: 'dfl-rank', nms_kind: 'standard',
-        iou_alpha: 0.5, refine_edges: false, checkpoint_profile: 'coco_o2m',
-      },
-    });
+    const balPred = balancedPrediction();
     const fastPred = makePred([], {
       effective: { ...balPred.effective!, preset: 'fast', iou: 1, fusion: 'none', score: 'none' },
     });
@@ -107,9 +103,7 @@ describe('Playground inference presets & latency-budget profiling', () => {
     await until(() => controls.textContent?.includes('Preset uses IoU 0.78'), 'preset default');
     expect(last()?.iou).toBeUndefined();
     expect(session.get()).toMatchObject({ iouOverridden: false, conf: 0.2, maxDet: 24, perClassConf: { 0: 0.1 } });
-    clickTab(target, 'JSON');
-    const pre = await until(() => target.querySelector('#pg-panel pre'), 'prediction JSON');
-    expect(JSON.parse(pre.textContent!.replace(/\u00a0/g, ' ')).filter.iou).toBe(0.78);
+    expect((await readPredictionJson(target, 'prediction JSON')).filter.iou).toBe(0.78);
     const slider = q<HTMLInputElement>(target, 'input[type="range"][min="0.05"]');
     setInput(slider, '0.55');
     await until(() => last()?.iou === 0.55, 'manual IoU');
@@ -131,9 +125,7 @@ describe('Playground inference presets & latency-budget profiling', () => {
     for (const sel of ['[data-effective-inference]', '[data-timing-effective]']) {
       expect(q(target, sel).textContent).toContain('Fast · COCO o2m · IoU 0.45');
     }
-    clickTab(target, 'JSON');
-    const pre = await until(() => target.querySelector('#pg-panel pre'), 'Fast JSON');
-    expect(JSON.parse(pre.textContent!.replace(/\u00a0/g, ' '))).toMatchObject({ effective: { iou: 0.45 }, filter: { iou: 0.45 } });
+    expect(await readPredictionJson(target, 'Fast JSON')).toMatchObject({ effective: { iou: 0.45 }, filter: { iou: 0.45 } });
     expect(predictSpy.mock.calls).toHaveLength(requests);
   });
 
@@ -295,20 +287,18 @@ describe('Playground inference presets & latency-budget profiling', () => {
     const params = makeBatchSessionInput({ engine, runOn: signal<RunOn>('cpu'),
       localWeights: signal(new Map([['m1', new File(['model'], 'weights.folo')]])),
       inference: () => ({ ...DEFAULT_INFERENCE_CONFIG, preset: 'accurate' }) });
-    const { batch, dispose } = createRoot((dispose) => ({ batch: useBatchSession(params), dispose }));
-    try {
-      batch.items.set([makeBatchItem({ id: '1' }), makeBatchItem({ id: '2' })]);
-      flush();
-      expect(engine.capabilities.profile).toBeNull();
-      await batch.runAll();
-      flush();
-      expect(engine.capabilities.profile).toBe(false);
-      const key = batchPredKey('m1', 'cpu', 'standard', 'auto', 'fast');
-      expect(batch.items.get().map((i) => i.predKey)).toEqual([key, key]);
-      expect(batch.canRunAll.get()).toBe(false);
-      await batch.runAll();
-      expect(wasm.detectOpts).toHaveLength(2);
-    } finally { dispose(); }
+    const batch = mountController(() => useBatchSession(params));
+    batch.items.set([makeBatchItem({ id: '1' }), makeBatchItem({ id: '2' })]);
+    flush();
+    expect(engine.capabilities.profile).toBeNull();
+    await batch.runAll();
+    flush();
+    expect(engine.capabilities.profile).toBe(false);
+    const key = batchPredKey('m1', 'cpu', 'standard', 'auto', 'fast');
+    expect(batch.items.get().map((i) => i.predKey)).toEqual([key, key]);
+    expect(batch.canRunAll.get()).toBe(false);
+    await batch.runAll();
+    expect(wasm.detectOpts).toHaveLength(2);
   });
 
   it('invalidates reports and pending browser profiles when weights, probe, or connection change', async () => {
@@ -316,21 +306,20 @@ describe('Playground inference presets & latency-budget profiling', () => {
     const src = signal<Source | null>(makeFileSource('test.png'));
     const weights = () => new Map([['folo-n', new File(['a'], 'local.folo', { lastModified: 1 })]]);
     const files = signal(weights()), engine = new BrowserEngine();
-    const { ctrl, dispose } = createRoot((dispose) => ({
-      ctrl: useProfiler(engine, { source: () => src.get(), runOn: () => 'cpu', localWeights: () => files.get() }), dispose,
-    }));
-    try {
-      flush();
-      ctrl.budgetText.set('');
-      for (const change of [() => files.set(weights()), () => src.set(makeFileSource('test.png')), () => hub.epoch++]) {
-        const report = await ctrl.run();
-        expect(report!.reason).toContain(`fast ${report!.presets[0]!.median_ms.toFixed(2)} ms`);
-        const pending = ctrl.run();
-        change(); flush();
-        expect(ctrl.report.get()).toBeNull();
-        expect(await pending).toBeNull();
-      }
-    } finally { dispose(); engine.dispose(); }
+    const ctrl = mountController(() => {
+      onCleanup(() => engine.dispose());
+      return useProfiler(engine, { source: () => src.get(), runOn: () => 'cpu', localWeights: () => files.get() });
+    });
+    flush();
+    ctrl.budgetText.set('');
+    for (const change of [() => files.set(weights()), () => src.set(makeFileSource('test.png')), () => hub.epoch++]) {
+      const report = await ctrl.run();
+      expect(report!.reason).toContain(`fast ${report!.presets[0]!.median_ms.toFixed(2)} ms`);
+      const pending = ctrl.run();
+      change(); flush();
+      expect(ctrl.report.get()).toBeNull();
+      expect(await pending).toBeNull();
+    }
   });
 
   it('defaults to Balanced without iou=1, switches Fast/Balanced/Accurate, renders effective settings, and profiles with budget apply & override', async () => {
@@ -441,22 +430,16 @@ describe('Playground inference presets & latency-budget profiling', () => {
 
   it('disables Auto-profile and clears reports while live video/webcam capture is streaming', async () => {
     const streaming = signal(false);
-    const { profiler, dispose } = createRoot((dispose) => ({
-      profiler: useProfiler(new BrowserEngine(), { streaming: () => streaming.get() }), dispose,
-    }));
-    try {
-      expect(profiler.availability.get().profile).toBe(true);
-      streaming.set(true);
-      flush();
-      expect(profiler.availability.get().profile).toBe(false);
-      expect(profiler.availability.get().profileNote).toContain('Pause live capture');
-      await expect(profiler.run()).resolves.toBeNull();
-      streaming.set(false);
-      flush();
-      expect(profiler.availability.get().profile).toBe(true);
-      expect(profiler.availability.get().profileNote).toBeNull();
-    } finally {
-      dispose();
-    }
+    const profiler = mountController(() => useProfiler(new BrowserEngine(), { streaming: () => streaming.get() }));
+    expect(profiler.availability.get().profile).toBe(true);
+    streaming.set(true);
+    flush();
+    expect(profiler.availability.get().profile).toBe(false);
+    expect(profiler.availability.get().profileNote).toContain('Pause live capture');
+    await expect(profiler.run()).resolves.toBeNull();
+    streaming.set(false);
+    flush();
+    expect(profiler.availability.get().profile).toBe(true);
+    expect(profiler.availability.get().profileNote).toBeNull();
   });
 });

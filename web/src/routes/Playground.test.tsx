@@ -15,7 +15,7 @@ import Playground from './Playground';
 import { session } from './playground/session';
 import {
   btn, chooseRunOn, cleanupPlayground, clearToasts, click, clickTab, firstDatasetImages,
-  makeBox, makeDeferred, makePred, mountPlaygroundView, openPlaygroundSample, setInput,
+  makeBox, makeDeferred, makeLiveApi, makePred, mountPlaygroundView, openPlaygroundSample, setInput,
   setViewportWidth, sleep, textOf, until, waitUrlSettled, type MountOpts,
 } from './playground/testHelpers';
 import { q, qa, resetSubcase, saveRouteState, teardownRoute } from './routeTestHarness.testing';
@@ -98,8 +98,7 @@ describe('Playground: errors, responsive sheets, selection, runtime probe, and o
 
     const prevServerUrl = prefs.serverUrl;
     prefs.serverUrl = 'http://gpu-box:7878'; resetWasmProbe();
-    const fetchSpy = vi.fn(async () => new Response(null, { status: 404 })); vi.stubGlobal('fetch', fetchSpy);
-    const liveApi = new MockApi('normal', 0); Object.defineProperty(liveApi, 'mock', { value: false });
+    const liveApi = makeLiveApi(), fetchSpy = vi.mocked(fetch);
     const { target: tRem, view: vRem } = mountPg({ api: liveApi, mode: 'live', path: '#/playground?model=m_shapes_s' });
     await until(() => q('.model-pick', tRem) && !q('.runon', tRem), 'remote Run on hidden');
     expect((await liveApi.system()).features).toContain('web_wasm');
