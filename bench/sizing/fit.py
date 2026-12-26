@@ -1,18 +1,18 @@
 """Refit the two single-pass selectors on COCO train2017. See docs/notes/auto-size.md."""
 
-import argparse
-import hashlib
-import io
-import random
-import shutil
-import subprocess
+import argparse, hashlib, io, random, shutil, subprocess, sys
 from contextlib import redirect_stdout
 from pathlib import Path
+
+_BENCH = str(Path(__file__).resolve().parents[1])
+if _BENCH not in sys.path:
+    sys.path.insert(0, _BENCH)
 
 import numpy as np
 import orjson
 from pycocotools.coco import COCO
 from pycocotools.cocoeval import COCOeval
+from _common import sha256_file  # noqa: E402
 
 SIZES = {"n": (448, 544, 640, 800, 960), "s": (320, 384, 448, 512, 640)}
 SPLITS = {
@@ -88,7 +88,7 @@ def prepare(data, work):
 
 def small_predictions(cli, model, work):
     """Collect the same square, batch-four CPU predictions used to fit Small."""
-    if hashlib.sha256(model.read_bytes()).hexdigest() != MODELS["s"]:
+    if sha256_file(model) != MODELS["s"]:
         raise ValueError("expected the published Small checkpoint")
     dev = work / "dev"
     checked_names(dev)
@@ -305,7 +305,7 @@ def fit(root):
         out.write("//! Fitted image-size selector. See the single-pass sizing note for the training recipe.\n\n")
         for key, values in arrays.items():
             write(out, key, values)
-    print(path, hashlib.sha256(path.read_bytes()).hexdigest())
+    print(path, sha256_file(path))
 
 
 if __name__ == "__main__":

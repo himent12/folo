@@ -2,27 +2,15 @@
 
 from __future__ import annotations
 
-import dataclasses
-import importlib.util
-import json
-import os
+import dataclasses, importlib.util, json, os, subprocess, sys, unittest, zipfile
 from pathlib import Path
-import subprocess
-import sys
-import tempfile
-import unittest
-import zipfile
 
 HERE = Path(__file__).resolve().parent
-sys.path[:0] = [str(HERE)] if str(HERE) not in sys.path else []
+sys.path[:0] = [str(p) for p in (HERE, HERE.parent) if str(p) not in sys.path]
 
-import common  # noqa: E402
-import datasets  # noqa: E402
+from _test_support import make_temp_dir  # noqa: E402
+import common, datasets, render_table, run_folo, run_ultralytics, scorer  # noqa: E402
 from fake_folo import make_toy_src, toy_spec  # noqa: E402
-import render_table  # noqa: E402
-import run_folo  # noqa: E402
-import run_ultralytics  # noqa: E402
-import scorer  # noqa: E402
 
 HAS_PIL = importlib.util.find_spec("PIL") is not None
 COCO_MISSING = scorer.missing()
@@ -86,7 +74,7 @@ class Labels(unittest.TestCase):
 class Layout(unittest.TestCase):
     def test_lay_out_writes_the_canonical_layout_deterministically(self):
         spec = toy_spec()
-        with tempfile.TemporaryDirectory() as t:
+        with make_temp_dir("folo-ft-") as t:
             src, a, b = Path(t) / "src", Path(t) / "a", Path(t) / "b"
             make_toy_src(src)
             meta, meta_b = datasets.lay_out(spec, src, a), datasets.lay_out(spec, src, b)
@@ -104,7 +92,7 @@ class Layout(unittest.TestCase):
             self.assertEqual(datasets.layout_digest(b), meta["layout_sha256"])
 
     def test_a_tampered_cached_dataset_is_laid_out_again_and_refused_by_the_runners(self):
-        with tempfile.TemporaryDirectory() as t:
+        with make_temp_dir("folo-ft-") as t:
             src, root = Path(t) / "src", Path(t) / "root"
             make_toy_src(src)
             archive = root / "_downloads" / "toy.zip"
@@ -168,7 +156,7 @@ run_ultralytics.run_one(Namespace(
 @unittest.skipUnless(HAS_PIL, "needs Pillow")
 class UltralyticsRunner(unittest.TestCase):
     def run_one(self, tamper: bool):
-        with tempfile.TemporaryDirectory() as t:
+        with make_temp_dir("folo-ft-") as t:
             t = Path(t)
             fake = t / "fake"
             (fake / "ultralytics" / "utils").mkdir(parents=True)
@@ -310,7 +298,7 @@ class Results(unittest.TestCase):
                          (100.0, 1, 185.0, 2, 3))
 
     def test_load_results_skips_other_json(self):
-        with tempfile.TemporaryDirectory() as t:
+        with make_temp_dir("folo-ft-") as t:
             t, r = Path(t), result("folo", "bccd", "pretrained", 0, 0.5)
             common.write_json_atomic(t / "folo-bccd-pretrained-s0.json", r)
             (t / "summary.json").write_text(json.dumps({"version": 1, "groups": []}))
@@ -357,7 +345,7 @@ class Render(unittest.TestCase):
         self.assertIn("folo2-s against yolo26s", text)
 
     def test_update_replaces_between_markers_only(self):
-        with tempfile.TemporaryDirectory() as t:
+        with make_temp_dir("folo-ft-") as t:
             doc = Path(t) / "B.md"
             doc.write_text(f"head\n{render_table.BEGIN}\nold\n{render_table.END}\ntail\n")
             render_table.update(doc, "new\n")
@@ -426,7 +414,7 @@ class Runners(unittest.TestCase):
 
     def test_ultralytics_weights(self):
         self.assertEqual(run_ultralytics.model_name(Path("w/yolo26s.pt")), "yolo26s")
-        with tempfile.TemporaryDirectory() as t:
+        with make_temp_dir("folo-ft-") as t:
             fake, other = Path(t) / "yolo26n.pt", Path(t) / "yolo26s.pt"
             fake.write_bytes(b"not the published file")
             other.write_bytes(b"x")
@@ -442,7 +430,7 @@ class Runners(unittest.TestCase):
         self.assertEqual(run_ultralytics.run_order([0, 1], names, "dataset"), [(0, "brain-tumor"), (1, "brain-tumor"), (0, "bccd"), (1, "bccd")])
 
     def test_epochs_in_results_csv(self):
-        with tempfile.TemporaryDirectory() as t:
+        with make_temp_dir("folo-ft-") as t:
             p = Path(t) / "results.csv"
             self.assertIsNone(run_ultralytics.epochs_in(p))
             p.write_text("epoch,loss\n1,2\n2,1\n\n")

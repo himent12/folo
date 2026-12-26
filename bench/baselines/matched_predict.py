@@ -6,20 +6,12 @@ See bench/baselines/README.md for the command and interpretation.
 
 from __future__ import annotations
 
-import contextlib
-import hashlib
-import json
-import os
-import platform
-import statistics
-import subprocess
-import sys
-import time
+import contextlib, json, os, platform, statistics, subprocess, sys, time
 from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parents[1])]
-from _common import cli, isolate_ultralytics, read_json  # noqa: E402
+from _common import cli, isolate_ultralytics, read_json, sha256_file  # noqa: E402
 from bench_timing import cpu_cores_busy, cpu_snapshot, cpu_wait_seconds, percentile, wait_for_quiet_cpu  # noqa: E402
 
 MODELS = ("folo-n", "folo-s", "yolo26n", "yolo26s")
@@ -264,7 +256,7 @@ def main():
     for path in [args.worker, *files, *images]:
         if not path.is_file():
             raise SystemExit(f"Missing input: {path}")
-    digests = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
+    digests = {p.name: sha256_file(p) for p in files}
     args.work_dir.mkdir(parents=True, exist_ok=True)
     os.environ.update(YOLO_AUTOINSTALL="false", YOLO_OFFLINE="true", MPLCONFIGDIR=str(args.work_dir / "mpl"))
     isolate_ultralytics(args.work_dir.resolve())
@@ -292,7 +284,7 @@ def main():
     record = record_json({
         "revision": revision, "git_dirty": dirty, "cpu_affinity": affinity, "monitored_cpus": monitor,
         "rustc": subprocess.check_output(["rustc", "--version"], text=True).strip(),
-        "sha256": digests, "worker_sha256": hashlib.sha256(args.worker.read_bytes()).hexdigest(), **data,
+        "sha256": digests, "worker_sha256": sha256_file(args.worker), **data,
     })
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(record, encoding="utf-8", newline="\n")

@@ -4,11 +4,15 @@ Supply one --game NAME FILE.csv [FILE.csv ...] group per simulator.
 Each reset contributes one 16-step window, evaluated with all five methods.
 """
 
-import argparse
-import csv
+import argparse, csv, sys
 from pathlib import Path
-
 import numpy as np
+
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+from _common import read_text_auto  # noqa: E402
 
 MODES = ("raw", "rawmean", "indraw", "zero", "two")
 COLUMNS = ("step1", "psnr", "ssim", "moving_sse", "moving", "temporal", "reward",
@@ -20,9 +24,7 @@ def load(files):
     """Match by integer seed even if a file was sorted or saved by PowerShell."""
     samples = {}
     for path in map(Path, files):
-        raw = path.read_bytes()
-        text = raw.decode("utf-16" if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig")
-        rows = csv.reader(text.splitlines())
+        rows = csv.reader(read_text_auto(path).splitlines())
         if next(rows, []) != ["mode", "seed", *COLUMNS]:
             raise ValueError(f"{path}: expected the forecast controls header")
         first = len(samples)

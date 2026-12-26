@@ -2,19 +2,17 @@
 
 from __future__ import annotations
 
-import argparse, json, os, shutil, statistics, subprocess, tempfile, time
+import json, os, statistics, subprocess, sys, time
 from dataclasses import dataclass
 from pathlib import Path
 
+_BENCH = str(Path(__file__).resolve().parents[1])
+if _BENCH not in sys.path:
+    sys.path.insert(0, _BENCH)
+
+from _common import cli, link_or_copy, write_json_atomic as _write_json_atomic  # noqa: E402,F401
+
 TOOLS, VARIANTS, RESULT_VERSION = ("folo", "ultralytics"), ("pretrained", "scratch", "holdout"), 1
-
-
-def cli(spec, desc: str | None = None, argv: list[str] | None = None):
-    ap = argparse.ArgumentParser(description=desc)
-    for item in spec:
-        flag, kw = (item, {}) if isinstance(item, str) else item
-        ap.add_argument(flag, **kw)
-    return ap.parse_args(argv)
 
 
 @dataclass(frozen=True)
@@ -39,12 +37,8 @@ class RunKey:
         return Path(results_dir) / f"{self.stem}.json"
 
 
-def from_weights(variant: str) -> bool:
-    return variant != "scratch"
-
-
-def size_of(model: str) -> str:
-    return model[-1] if model and model[-1] in "nsmlx" else model
+def from_weights(variant: str) -> bool: return variant != "scratch"
+def size_of(model: str) -> str: return model[-1] if model and model[-1] in "nsmlx" else model
 
 
 def parse_seeds(text: str) -> list[int]:
@@ -63,26 +57,7 @@ def parse_seeds(text: str) -> list[int]:
 
 
 def write_json_atomic(path: Path, obj) -> None:
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
-            f.write(json.dumps(obj, indent=2) + "\n")
-        os.chmod(tmp, 0o644)
-        os.replace(tmp, path)
-    except BaseException:
-        Path(tmp).unlink(missing_ok=True)
-        raise
-
-
-def link_or_copy(src: Path, dst: Path, *, copy_meta: bool = False) -> None:
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    if not dst.exists():
-        try:
-            os.link(src, dst)
-        except OSError:
-            (shutil.copy2 if copy_meta else shutil.copyfile)(src, dst)
+    _write_json_atomic(path, obj, indent=2, trailing_nl=True, chmod=0o644, replace=os.replace)
 
 
 def run_folo_val(folo: str, model: str | Path, data_dir: Path, split: str, det_path: Path, device: str, extra: tuple[str, ...] = ()) -> dict:
@@ -93,8 +68,7 @@ def run_folo_val(folo: str, model: str | Path, data_dir: Path, split: str, det_p
     return json.loads(p.stdout.strip().splitlines()[-1])
 
 
-def now_iso() -> str:
-    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+def now_iso() -> str: return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
 _RESULT_DEFAULTS = dict.fromkeys((
@@ -130,8 +104,7 @@ def _stat(values: list[float]) -> dict | None:
             "n": len(values), "stdev": statistics.stdev(values) if len(values) > 1 else None}
 
 
-def shared(r: dict) -> bool:
-    return ((r.get("compute") or {}).get("concurrent_jobs") or 1) > 1
+def shared(r: dict) -> bool: return ((r.get("compute") or {}).get("concurrent_jobs") or 1) > 1
 
 
 def selection_of(r: dict) -> tuple | None:

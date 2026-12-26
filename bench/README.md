@@ -61,8 +61,8 @@ pycocotools evaluator for pooled AP and optional breakdowns by lead time and cli
 | [`motion/`](motion/README.md) | How well does the learned RGB feedback loop reduce rollout drift in World and Omni? | [Learned RGB feedback](../docs/notes/motion-feedback.md) |
 | `sizing/` | Which single-pass input size gives the best accuracy/compute trade-off per image from RGB features? | [Single-pass sizing](../docs/notes/auto-size.md) (`sizing/fit.py`) |
 | [`distill/`](distill/README.md) | Multi-model Weighted Boxes Fusion (WBF) pseudo-labeling (`pseudo_label.py`, `wbf_ensemble.py`, `make_pseudo_dataset.py`) plus legacy teacher-swap diagnostics | [bench/distill/README.md](distill/README.md), [docs/notes/hill/r4-distill.md](../docs/notes/hill/r4-distill.md) |
-| [`_common.py`](_common.py) | Shared stdlib-only CLI, JSON, Ultralytics isolation, and COCO helpers used across `bench/` harnesses | Shared utility module |
-| [`_test_support.py`](_test_support.py) | Scratch directories under `FOLO_TEST_TMP` and subprocess helpers for distillation, fusion and LUT tests | Test helpers |
+| [`_common.py`](_common.py) | Shared stdlib-only CLI, atomic JSON/JSONL, file locking, SHA-256, Ultralytics isolation, and COCO/YOLO helpers used across `bench/` harnesses | Shared utility module |
+| [`_test_support.py`](_test_support.py) | Scratch directories (`TempDirCase`, `make_temp_dir`) under `FOLO_TEST_TMP` and subprocess helpers for `bench/` tests | Test helpers |
 
 `fusion/` holds the post-processing and readout fitting scripts (originating from hill-climb 3). Each script's docstring says what
 it does; the notebooks above say how they were used. `fusion/` reads the dump that

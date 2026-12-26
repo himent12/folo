@@ -6,6 +6,12 @@ import argparse, hashlib, json, shutil, sys, tempfile, urllib.request, xml.etree
 from dataclasses import dataclass
 from pathlib import Path
 
+_BENCH = str(Path(__file__).resolve().parents[1])
+if _BENCH not in sys.path:
+    sys.path.insert(0, _BENCH)
+
+from _common import sha256_file  # noqa: E402,F401
+
 IMAGE_EXTS, SPLITS, USER_AGENT = (".jpg", ".jpeg", ".png", ".bmp", ".webp"), ("train", "val", "test"), "folo-bench-finetune/1"
 ULTRALYTICS_ASSETS = "https://github.com/ultralytics/assets/releases/download/v0.0.0"
 BCCD_COMMIT = "d272fb14cdff6e473fafeeeba32aba5f560e9e43"
@@ -109,14 +115,6 @@ def layout_digest(root: Path) -> str:
     )
     for p in files:
         h.update(f"{p.relative_to(root).as_posix()}\0{sha256_file(p)}\n".encode())
-    return h.hexdigest()
-
-
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
     return h.hexdigest()
 
 
