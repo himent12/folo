@@ -10,6 +10,7 @@ import { parse, router } from '$lib/router';
 import { tabHistory } from '$lib/tabHistory.testing';
 import { toast } from '$lib/ui/toast';
 import LabelJobPage from '../LabelJob';
+import { stubMatchMedia } from '../routeTestHarness.testing';
 import EditCanvas, { duplicateBox, EditorHints, tidy } from './EditCanvas';
 import {
   addBox, asking, boxBtn, boxCount, button, byAria, captureLabelStream, click, deferred, editor,
@@ -279,6 +280,185 @@ describe('Editor saving, unsaved leave prompts, keys, focus, scroll, hover, and 
 });
 
 describe('Editor ask again, reviewing, async races, and external-change conflicts (#318/#334)', () => {
+  function scrolledEditor() {
+    const sheet = q('.body', editor()!), canvas = q('.canvas-box', sheet);
+    sheet.getBoundingClientRect = () => new DOMRect(0, 108, 320, 439);
+    canvas.getBoundingClientRect = () => new DOMRect(20, 168 - sheet.scrollTop, 280, 210);
+    sheet.scrollTop = 275;
+    return { sheet, canvas };
+  }
+
+  it('reveals the image opened by Enter after a hand edit, without moving focus', async () => {
+    stubMatchMedia(true);
+    await openEditor(env, '23', 'lb_51d0', '&show=review');
+    addBox();
+    const { sheet, canvas } = scrolledEditor();
+    pressKey('Enter', {}, canvas); await waitImage('24');
+    expect(document.activeElement).toBe(canvas);
+    expect(canvas.getBoundingClientRect().top).toBeGreaterThanOrEqual(sheet.getBoundingClientRect().top);
+  });
+
+  it.each(['reviewLabelImage', 'updateLabelImage'] as const)('keeps a deliberate scroll during %s through the next decode', async (method) => {
+    stubMatchMedia(true);
+    await openEditor(env, '23', 'lb_51d0', '&show=review');
+    const { sheet, canvas } = scrolledEditor(), pending = holdApiMethod(method);
+    sheet.scrollTop = 0;
+    if (method === 'reviewLabelImage') click(inEditor('Looks right'));
+    else { addBox(); pressKey('Enter', {}, canvas); }
+    expect(pending.spy).toHaveBeenCalledOnce();
+    sheet.dispatchEvent(new Event('touchmove', { bubbles: true }));
+    sheet.scrollTop = 220;
+    pending.go(); await waitImage('24');
+    expect(sheet.scrollTop).toBe(220);
+    sheet.scrollTop = 275;
+    pressKey('j'); await waitImage('25');
+    expect(canvas.getBoundingClientRect().top).toBeGreaterThanOrEqual(sheet.getBoundingClientRect().top);
+  });
+
+  it('allows J to reveal the photo while Next retains its original focus', async () => {
+    stubMatchMedia(true);
+    await openEditor(env, '23', 'lb_51d0');
+    const next = byAria('Next image');
+    next.focus(); click(next); await waitImage('24');
+    const { sheet, canvas } = scrolledEditor();
+    pressKey('j', {}, next); await waitImage('25');
+    expect(document.activeElement).toBe(next);
+    expect(canvas.getBoundingClientRect().top).toBeGreaterThanOrEqual(sheet.getBoundingClientRect().top);
+  });
+
+  it.each(['Discard changes', 'Save'])('reveals a hidden photo after %s restores focus to the opener', async (decision) => {
+    stubMatchMedia(true);
+    await openEditor(env, '23', 'lb_51d0');
+    addBox();
+    const { sheet, canvas } = scrolledEditor(), remove = inEditor('Remove image')!;
+    remove.focus();
+    pressKey('j', {}, remove); click(byAria('Close', asking()!));
+    expect(document.activeElement).toBe(remove);
+    expect([router.route.query.get('image'), sheet.scrollTop]).toEqual(['23', 275]);
+
+    pressKey('j', {}, remove); click(button(decision, asking()!)); await waitImage('24');
+    expect(document.activeElement).toBe(remove);
+    expect(canvas.getBoundingClientRect().top).toBeGreaterThanOrEqual(sheet.getBoundingClientRect().top);
+  });
+
+  it('respects deliberate focus changes while a confirmed save is pending', async () => {
+    stubMatchMedia(true);
+    await openEditor(env, '23', 'lb_51d0');
+    addBox();
+    const { sheet } = scrolledEditor(), pending = holdApiMethod('updateLabelImage');
+    pressKey('j'); click(button('Save', asking()!));
+    byAria('Close', asking()!).focus();
+    pending.go(); await waitImage('24');
+    expect(sheet.scrollTop).toBe(275);
+  });
+
+  it('distinguishes a visible strip of the photo from its empty letterbox margin', async () => {
+    stubMatchMedia(true);
+    const list = hub.api.labelImages.bind(hub.api);
+    vi.spyOn(hub.api, 'labelImages').mockImplementation(async (...args) => {
+      const page = await list(...args);
+      return { ...page, images: page.images.map((image) => ({ ...image, width: 1600, height: 200 })) };
+    });
+    await openEditor(env, '1');
+    const { sheet, canvas } = scrolledEditor();
+    // The 280×210 frame has 87.5 pixels of padding above and below the 280×35 photo.
+    sheet.scrollTop = 182;
+    pressKey('j'); await waitImage('2');
+    expect(sheet.scrollTop).toBe(182); // half a pixel of the photo remains
+    sheet.scrollTop = 183;
+    pressKey('u'); await waitImage('3');
+    expect(canvas.getBoundingClientRect().bottom - 87.5).toBeGreaterThan(sheet.getBoundingClientRect().top);
+  });
+
+  it('yields to a focused control or deliberate scroll while the next image decodes', async () => {
+    stubMatchMedia(true);
+    await openEditor(env, '23', 'lb_51d0', '&show=review');
+    const { sheet } = scrolledEditor();
+    click(inEditor('Looks right'));
+    await until(() => router.route.query.get('image') === '24', 'advance');
+    const note = noteInput();
+    note.focus(); note.value = 'check bolt'; note.dispatchEvent(new Event('input', { bubbles: true }));
+    await loadEditorImage();
+    expect([document.activeElement === note, note.value, sheet.scrollTop]).toEqual([true, 'check bolt', 275]);
+    note.blur();
+    pressKey('j'); byAria('Previous image').focus(); await waitImage('25');
+    expect(sheet.scrollTop).toBe(275);
+    byAria('Previous image').blur();
+    pressKey('j'); sheet.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: 12 }));
+    sheet.scrollTop = 287; await waitImage('26');
+    expect(sheet.scrollTop).toBe(287);
+  });
+
+  it('applies a late approval without advancing a second visit to the same image', async () => {
+    stubMatchMedia(true);
+    await openEditor(env, '23', 'lb_51d0');
+    const review = holdApiMethod('reviewLabelImage');
+    click(inEditor('Looks right'));
+    pressKey('j'); await waitImage('24'); pressKey('k'); await waitImage('23');
+    const { sheet } = scrolledEditor();
+    review.go(); await review.spy.mock.results[0]!.value; flushSync();
+    expect([router.route.query.get('image'), !!inEditor('Mark not reviewed'), sheet.scrollTop]).toEqual(['23', true, 275]);
+  });
+
+  it('drops the phone reveal when the next image fails, even if it automatically retries', async () => {
+    stubMatchMedia(true);
+    const retry = deferred<boolean>();
+    vi.spyOn(hub, 'suspect').mockReturnValue(retry.promise);
+    await openEditor(env, '23', 'lb_51d0');
+    const { sheet } = scrolledEditor();
+    pressKey('j');
+    const image = await until(() => editor()?.querySelector('.canvas img[src="data:,24"]'), 'next image');
+    image.dispatchEvent(new Event('error')); flushSync();
+    expect(inEditor('Retry')).toBeDefined();
+    retry.resolve(true); await loadEditorImage();
+    expect([!!inEditor('Looks right'), sheet.scrollTop]).toEqual([true, 275]);
+  });
+
+  it('reveals only fully hidden images on manual phone steps and confirmed jumps', async () => {
+    const viewport = stubMatchMedia(true);
+    await openEditor(env, '1');
+    const { sheet, canvas } = scrolledEditor();
+    pressKey('j'); await waitImage('2');
+    expect(canvas.getBoundingClientRect().top).toBeGreaterThanOrEqual(sheet.getBoundingClientRect().top);
+    sheet.scrollTop = 200; // 70 pixels still visible
+    pressKey('k'); await waitImage('1');
+    expect(sheet.scrollTop).toBe(200);
+
+    addBox(); sheet.scrollTop = 275;
+    pressKey('u'); click(byAria('Close', asking()!));
+    expect([router.route.query.get('image'), sheet.scrollTop]).toEqual(['1', 275]);
+    pressKey('u'); click(button('Discard changes', asking()!)); await waitImage('2');
+    expect(canvas.getBoundingClientRect().top).toBeGreaterThanOrEqual(sheet.getBoundingClientRect().top);
+    viewport.setPhone(false); sheet.scrollTop = 275;
+    click(byAria('Previous image')); await waitImage('1');
+    expect(sheet.scrollTop).toBe(275);
+  });
+
+  it('reveals only the loaded phone review destination, leaving failed reviews and deep links alone', async () => {
+    const viewport = stubMatchMedia(true);
+    await openEditor(env, '23', 'lb_51d0', '&show=review');
+    const { sheet, canvas } = scrolledEditor();
+    vi.spyOn(hub.api, 'reviewLabelImage').mockRejectedValueOnce(new Error('offline'));
+    click(inEditor('Looks right'));
+    await until(() => statusLine().includes('Could not mark'), 'review failed');
+    expect(sheet.scrollTop).toBe(275);
+
+    click(inEditor('Looks right'));
+    await until(() => router.route.query.get('image') === '24', 'advance');
+    expect(sheet.scrollTop).toBe(275);
+    // Skip before decode and return through a deep link to the same image.
+    click(byAria('Next image'));
+    router.go('/datasets/label/lb_51d0?show=review&image=24', { replace: true }); await waitImage('24');
+    expect(sheet.scrollTop).toBe(275);
+
+    click(inEditor('Looks right')); await waitImage('25');
+    expect(canvas.getBoundingClientRect().top).toBeGreaterThanOrEqual(sheet.getBoundingClientRect().top);
+    sheet.scrollTop = 275;
+    viewport.setPhone(false);
+    click(inEditor('Looks right')); await waitImage('26');
+    expect(sheet.scrollTop).toBe(275);
+  });
+
   it('follows Ask again, scopes after leaving, handles Enter review/unmark, last-ask-failed copy, and close/reopen reset', async () => {
     await openEditor(env, '2'); click(await askBtn()); await until(() => /is labeling this image again/.test(statusLine()), 'labeling again');
     vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 2000);

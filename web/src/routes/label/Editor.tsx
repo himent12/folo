@@ -8,12 +8,12 @@ import Redo from '$icons/redo-2';
 import Sparkles from '$icons/sparkles';
 import Trash from '$icons/trash-2';
 import Undo from '$icons/undo-2';
-import { computed, createUniqueId, css, effect, Index, MediaQuery, onCleanup, onWindow, signal, untrack } from 'fw';
+import { computed, createUniqueId, css, effect, flush, Index, MediaQuery, onCleanup, onWindow, signal, untrack } from 'fw';
 import { ApiError } from '$lib/api/client';
 import { hub } from '$lib/api/index';
 import type { LiveLabelJob } from '$lib/api/liveLabel';
 import type { Box, LabelImage, LabelJob } from '$lib/api/types';
-import { classColor } from '$lib/design/tokens';
+import { classColor, media } from '$lib/design/tokens';
 import { num } from '$lib/format';
 import { isTyping } from '$lib/keys';
 import { boxRevision, NOTE_MAX } from '$lib/label';
@@ -29,9 +29,10 @@ import Input from '$lib/ui/Input';
 import Kbd from '$lib/ui/Kbd';
 import Select from '$lib/ui/Select';
 import { tooltip } from '$lib/ui/tooltip';
+import { SCROLL_KEYS } from '../firstStep';
 import type { AgentChoice } from './agentChoice';
 import EditCanvas, {
-  adaptBoxesToImage, boxDimensions, copyPrevTooltip, duplicateBox, EditorHints, History, historyTooltip,
+  adaptBoxesToImage, boxDimensions, copyPrevTooltip, duplicateBox, EditorHints, fit, History, historyTooltip,
   newBox, nextToReview, nextUnlabeled, nudge, previousLabeledImage, sameBox, sameBoxes, stretch, tidy,
 } from './EditCanvas';
 import { ProvenancePanel } from './Provenance';
@@ -118,7 +119,66 @@ export default function Editor(props: {
   });
 
   const focusCanvas = (reveal = false) => { const c = body.peek()?.querySelector<HTMLElement>('.canvas-box'); c?.focus({ preventScroll: true }); if (reveal) c?.scrollIntoView?.({ block: 'nearest' }); };
-  const imageReady = (id: string, ready: boolean) => { if (props.imageId !== id) return; readyImage.set(ready ? id : null); if (!ready) drawing.set(false); };
+  const revealCanvas = (when: 'clipped' | 'hidden' = 'clipped') => {
+    const root = body.peek(), sheet = root?.closest<HTMLElement>('.body'), canvas = root?.querySelector<HTMLElement>('.canvas-box');
+    if (!sheet || !canvas) return;
+    const frame = canvas.getBoundingClientRect(), port = sheet.getBoundingClientRect();
+    const cur = img.peek();
+    // A wide image can be completely hidden while the bottom of its canvas is still in view.
+    const margin = when === 'hidden' && cur ? fit(cur.width, cur.height, frame.width, frame.height).oy : 0;
+    const top = frame.top + margin, bottom = frame.bottom - margin;
+    if (when === 'hidden' && bottom > port.top && top < port.bottom) return;
+    if (top < port.top || bottom > port.bottom) sheet.scrollTop += top - port.top - 8;
+  };
+  let revealOnLoad: (() => void) | null = null;
+  // Input can arrive before the save returns as well as during decode. Ignore scroll events
+  // caused by the sheet changing height, and focus that predates the navigation command.
+  let revealVersion = 0;
+  const cancelReveal = () => { revealVersion++; revealOnLoad = null; };
+  onCleanup(cancelReveal);
+  effect(() => { if (!open.get()) cancelReveal(); });
+  onWindow('pointerdown', cancelReveal, true);
+  onWindow('touchmove', cancelReveal, { passive: true, capture: true });
+  onWindow('wheel', cancelReveal, { passive: true, capture: true });
+  onWindow('keydown', (e) => { if (SCROLL_KEYS.has(e.key)) cancelReveal(); }, true);
+  onWindow('focusin', (e) => {
+    if (e.target instanceof Element && e.target.closest('input, textarea, select, button, a')) cancelReveal();
+  }, true);
+
+  function navigateImage(to: string | null, when: 'clipped' | 'hidden', version = revealVersion) {
+    revealOnLoad = null;
+    const from = props.imageId, jobId = props.job.id, epoch = hub.epoch;
+    props.onnavigate(to);
+    // Only this editor action can request a reveal, never a later deep link to the same image.
+    if (!to || to === from || !atImage(jobId, to)) return;
+    const target = router.location;
+    revealOnLoad = () => {
+      if (router.location !== target || !isCurrent(jobId, epoch, to) || !open.peek() || !matchMedia(media.phone).matches) return;
+      if (version !== revealVersion) return;
+      revealCanvas(when);
+    };
+  }
+
+  // A save or approval belongs to one visit, even if the user returns to the same image.
+  function planAdvance(id: string, action: 'save' | 'review') {
+    const source = router.location, jobId = props.job.id, epoch = hub.epoch, next = nextToReview(props.images, id);
+    const version = revealVersion;
+    return () => {
+      if (router.location !== source || !isCurrent(jobId, epoch, id) || !open.peek() || !atImage(jobId, id)) return;
+      if (next) navigateImage(next, 'clipped', version);
+      else if (action === 'review') status.success('Reviewed', 'Every labeled image here is reviewed.');
+    };
+  }
+  const imageReady = (id: string, ready: boolean) => {
+    if (props.imageId !== id) return;
+    readyImage.set(ready ? id : null);
+    if (!ready) drawing.set(false);
+    else if (revealOnLoad) {
+      // Measure after the loading message above the canvas has gone.
+      queueMicrotask(revealOnLoad);
+      revealOnLoad = null;
+    }
+  };
   const edit = (next: Box[], kind: string | null = null) => { if (!sameBoxes(next, draft.peek())) { clearCopyNotice(); history.record(draft.peek(), kind); draft.set(next); bump(); } };
   const undo = (redo = false) => {
     if (locked.peek()) return;
@@ -151,12 +211,8 @@ export default function Editor(props: {
     if (s === null) return;
     queueMicrotask(() => {
       if (disposed || !open.peek()) return;
-      const root = body.peek(), sheet = root?.closest<HTMLElement>('.body'), canvas = root?.querySelector<HTMLElement>('.canvas-box');
-      if (touchInput.current && sheet && canvas) {
-        const frame = canvas.getBoundingClientRect(), port = sheet.getBoundingClientRect();
-        if (frame.top < port.top || frame.bottom > port.bottom) sheet.scrollTop += frame.top - port.top - 8;
-      }
-      const list = root?.querySelector<HTMLElement>('.boxes'), btn = list?.querySelectorAll<HTMLButtonElement>('button')[s];
+      if (touchInput.current) revealCanvas();
+      const list = body.peek()?.querySelector<HTMLElement>('.boxes'), btn = list?.querySelectorAll<HTMLButtonElement>('button')[s];
       if (!list || !btn) return;
       const lr = list.getBoundingClientRect(), br = btn.getBoundingClientRect();
       if (lr.height > 0 && br.height > 0) list.scrollTop += br.top < lr.top ? br.top - lr.top : br.bottom > lr.bottom ? br.bottom - lr.bottom : 0;
@@ -232,14 +288,12 @@ export default function Editor(props: {
   async function review(reviewed: boolean) {
     const cur = img.peek();
     if (!cur || locked.peek() || reviewing.peek() || saving.peek()) return;
-    const jobId = props.job.id, epoch = hub.epoch, next = reviewed ? nextToReview(props.images, cur.id) : null, mark = props.live.mark();
+    const jobId = props.job.id, epoch = hub.epoch, advance = reviewed ? planAdvance(cur.id, 'review') : null, mark = props.live.mark();
     reviewing.set(true); status.clear();
     try {
       const saved = await hub.api.reviewLabelImage(jobId, cur.id, reviewed, boxRevision(cur.boxes));
       if (isCurrent(jobId, epoch)) props.live.put([saved], mark);
-      if (!isCurrent(jobId, epoch, cur.id) || !reviewed) return;
-      if (next && atImage(jobId, cur.id)) props.onnavigate(next);
-      else if (!next) status.success('Reviewed', 'Every labeled image here is reviewed.');
+      advance?.();
     } catch (e) {
       if (!changedElsewhere(e)) { if (isCurrent(jobId, epoch, cur.id)) status.error(e, 'Could not mark the image'); }
       else if (isCurrent(jobId, epoch)) await reload(cur.id, jobId, epoch);
@@ -248,14 +302,14 @@ export default function Editor(props: {
   async function saveAndNext() {
     const cur = img.peek();
     if (!cur) return;
-    const jobId = props.job.id, next = nextToReview(props.images, cur.id);
-    if ((await save()) && !disposed && shownId === cur.id && next && atImage(jobId, cur.id)) props.onnavigate(next);
+    const advance = planAdvance(cur.id, 'save');
+    if (await save()) advance();
   }
 
   const unsaved = () => !!img.peek() && dirty.peek();
-  const go = (to: string | null) => (unsaved() ? leaving.set({ to }) : props.onnavigate(to));
+  const go = (to: string) => (unsaved() ? leaving.set({ to }) : navigateImage(to, 'hidden'));
   async function answer(keep: 'save' | 'discard') {
-    const ask = leaving.peek();
+    const ask = leaving.peek(), version = revealVersion;
     if (!ask || leaveSaving.peek()) return;
     if (keep === 'save') {
       if (locked.peek()) return;
@@ -266,7 +320,11 @@ export default function Editor(props: {
       if (!ok || leaving.peek() !== ask || !isCurrent(jobId, epoch, id)) { if (!disposed && leaving.peek() === ask) leaving.set(null); return; }
     }
     leaving.set(null); draft.set(base.peek());
-    if (ask.proceed) ask.proceed(); else props.onnavigate(ask.to ?? null);
+    if (ask.proceed) return ask.proceed();
+    if (!ask.to || version !== revealVersion) return props.onnavigate(ask.to);
+    // Let the dialog restore focus to its opener before watching for new input on the next image.
+    flush();
+    navigateImage(ask.to, 'hidden');
   }
 
   effect(() => router.guard((to, proceed) => !unsaved() || (to.path === router.route.path && to.query.get('image') === props.imageId) ? true : (leaving.set({ to: null, proceed }), false)));
@@ -430,7 +488,7 @@ export default function Editor(props: {
                   : touch.current ? null : <p class="tip">Drag to draw, move or resize a box. Arrows move the selected box, Alt+arrows resize it.</p>}
               </div>
               <div class="canvas-box" role="group" aria-label="Edit boxes" tabindex={-1} style={{ '--image-ratio': `${img.get()!.width} / ${img.get()!.height}` }}>
-                <EditCanvas onready={imageReady} onretryfocus={focusCanvas} touchEdit={touchInput.current ? drawing.get() : undefined} jobId={props.job.id} img={img.get()!} classes={props.job.classes} boxes={draft.get()} bind:selected={selected} hovered={hovered.get()} cls={drawClass.get()} disabled={isLocked()} onchange={edit} />
+                <EditCanvas onready={imageReady} onloadfailure={cancelReveal} onretryfocus={focusCanvas} touchEdit={touchInput.current ? drawing.get() : undefined} jobId={props.job.id} img={img.get()!} classes={props.job.classes} boxes={draft.get()} bind:selected={selected} hovered={hovered.get()} cls={drawClass.get()} disabled={isLocked()} onchange={edit} />
               </div>
               {touchInput.current && !isLocked() ? (
                 <div class="touch-edit">
