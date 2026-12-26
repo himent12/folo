@@ -241,6 +241,102 @@ describe('RunCharts, KPI strip, Samples & SampleInspector', () => {
     qa<HTMLButtonElement>('.cell', target)[0]!.click(); await until(() => document.querySelector<HTMLDialogElement>('dialog[open]'), 'inspector reopen');
     epochsDone.set(0); await until(() => !document.querySelector('dialog[open]'), 'inspector closed on 0 epochs');
   });
+
+  it('resets local controls, closes inspector, and drops stale fetches when runId or hub.epoch changes', async () => {
+    const api = setupHub('normal'), done = (await api.runs()).find((r) => r.status === 'completed' && r.config.dataset_id === 'ds_shapes')!;
+    const original = (await api.runSamples(done.id)).samples[0]!;
+    const box = { x1: 1, y1: 1, x2: 8, y2: 8, class: 0 };
+    const makeBatch = (prefix: string) => Array.from({ length: 10 }, (_, i) => ({
+      ...original, image_id: `${prefix}_${i}`, truth: i === 0 ? [box, box] : [box], pred: [],
+    }));
+    const runASamples = makeBatch('img'), runBSamples = makeBatch('img');
+    let resolveB!: (v: { epoch: number; samples: typeof runBSamples }) => void;
+    let resolveStaleA!: (v: { epoch: number; samples: typeof runASamples }) => void;
+    const calls: Array<{ id: string; ep: number | undefined; signal: AbortSignal | undefined }> = [];
+    vi.spyOn(api, 'runSamples').mockImplementation(((id: string, ep?: number, signal?: AbortSignal) => {
+      calls.push({ id, ep, signal });
+      if (id === 'run_a' && ep === 5) return new Promise((res) => { resolveStaleA = res; });
+      if (id === 'run_a') return Promise.resolve({ epoch: ep ?? 10, samples: runASamples });
+      if (id === 'run_b') return new Promise((res) => { resolveB = res; });
+      if (id === 'run_err') return Promise.reject(new Error('samples unavailable'));
+      return Promise.resolve({ epoch: ep ?? 1, samples: runBSamples });
+    }) as typeof api.runSamples);
+    vi.spyOn(api, 'imageUrl').mockResolvedValue('data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7');
+
+    const runId = signal('run_a'), epochsDone = signal(10);
+    const { target } = mountRunView(() => <Samples runId={runId.get()} classes={['circle']} epochsDone={epochsDone.get()} />);
+    const cells = () => qa<HTMLButtonElement>('.cell', target);
+    await until(() => cells().length === 8, 'initial 8 samples');
+
+    // Dirty every per-run control and open the sample inspector.
+    const choose = (group: string, label: string) => {
+      qa<HTMLButtonElement>(`[aria-label="${group}"] button`, target).find((b) => textOf(b).startsWith(label))!.click();
+      flushSync();
+    };
+    const checkedLabel = (group: string) => textOf(target.querySelector(`[aria-label="${group}"] button[aria-checked="true"]`));
+    choose('Filter samples', 'FN');
+    choose('Show boxes', 'Truth');
+    const orderSel = () => target.querySelector<HTMLSelectElement>('select[aria-label="Sort samples"]')!;
+    orderSel().value = 'worst'; orderSel().dispatchEvent(new Event('change', { bubbles: true })); flushSync();
+    const slider = () => target.querySelector<HTMLInputElement>('input[type="range"]')!;
+    slider().value = '0.75'; slider().dispatchEvent(new Event('input', { bubbles: true })); flushSync();
+    target.querySelector<HTMLButtonElement>('button.more')!.click(); flushSync();
+    expect(cells()).toHaveLength(10);
+    cells()[0]!.click();
+    await until(() => document.querySelector<HTMLDialogElement>('dialog[open]'), 'inspector open');
+    const epochSel = () => target.querySelector<HTMLSelectElement>('select[aria-label="Epoch"]')!;
+    epochSel().value = '5'; epochSel().dispatchEvent(new Event('change', { bubbles: true })); flushSync();
+    const staleCall = calls.at(-1)!;
+    expect([staleCall.id, staleCall.ep]).toEqual(['run_a', 5]);
+
+    // Navigate directly to run_b while run_a's epoch-5 fetch is still in flight.
+    calls.length = 0;
+    runId.set('run_b'); epochsDone.set(20); flushSync();
+
+    // Inspector closes immediately, stale run_a fetch is aborted, run_a cells do not linger, and run_b requests latest (20).
+    expect(document.querySelector('dialog[open]')).toBeNull();
+    expect(staleCall.signal?.aborted).toBe(true);
+    expect(cells()).toHaveLength(0);
+    expect(calls.map((c) => [c.id, c.ep])).toEqual([['run_b', 20]]);
+
+    // Even if stale run_a promise settles late, it does not overwrite run_b.
+    resolveStaleA({ epoch: 5, samples: runASamples });
+    await Promise.resolve(); flushSync();
+    expect(cells()).toHaveLength(0);
+
+    // Resolve run_b (which shares the same image_ids!) and verify all controls reset cleanly.
+    resolveB({ epoch: 20, samples: runBSamples });
+    await until(() => cells().length === 8, 'run_b first 8 samples');
+    expect([
+      epochSel().value, orderSel().value, checkedLabel('Filter samples').startsWith('All'),
+      checkedLabel('Show boxes'), slider().value, target.querySelector<HTMLButtonElement>('button.more')?.getAttribute('aria-expanded'),
+      document.querySelector('dialog[open]'),
+    ]).toEqual(['latest', 'order', true, 'Both', '0.25', 'false', null]);
+
+    // Switching to a run whose samples fail must show the error state, not linger on run_b's samples.
+    runId.set('run_err'); epochsDone.set(5); flushSync();
+    await until(() => target.querySelector('.err'), 'run_err error state');
+    expect(cells()).toHaveLength(0);
+
+    // Return to a healthy run, dirty state, then bump hub.epoch -> resets all per-run controls and closes inspector.
+    runId.set('run_c'); epochsDone.set(10); flushSync();
+    await until(() => cells().length === 8, 'run_c samples');
+    choose('Filter samples', 'FN');
+    choose('Show boxes', 'Predicted');
+    orderSel().value = 'fn'; orderSel().dispatchEvent(new Event('change', { bubbles: true })); flushSync();
+    slider().value = '0.6'; slider().dispatchEvent(new Event('input', { bubbles: true })); flushSync();
+    target.querySelector<HTMLButtonElement>('button.more')!.click(); flushSync();
+    cells()[0]!.click();
+    await until(() => document.querySelector<HTMLDialogElement>('dialog[open]'), 'run_c inspector');
+
+    hub.epoch++; flushSync();
+    await until(() => cells().length === 8, 'reloaded after hub.epoch');
+    expect([
+      epochSel().value, orderSel().value, checkedLabel('Filter samples').startsWith('All'),
+      checkedLabel('Show boxes'), slider().value, target.querySelector<HTMLButtonElement>('button.more')?.getAttribute('aria-expanded'),
+      document.querySelector('dialog[open]'),
+    ]).toEqual(['latest', 'order', true, 'Both', '0.25', 'false', null]);
+  });
 });
 
 describe('CloudPanel, spot preemption recovery & Run cloud SSE integration', () => {

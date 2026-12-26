@@ -104,7 +104,7 @@ export const runScenes = [
       await park(page);
     },
   },
-  { name: 'runs-compare-phone', path: '/runs', fullPage: false, viewports: VP_M, setup: (page) => selectPhoneRuns(page, [1, 2]) },
+  { name: 'runs-compare-phone', path: '/runs', fullPage: false, viewports: ['mobile', 'small'], setup: (page) => selectPhoneRuns(page, [1, 2]) },
   { name: 'run-cloud-upload', path: '/runs/run_c9e4', search: 'scenario=cloud-upload', fullPage: true, viewports: VP_ALL_S, setup: waitPark('#cloud .xfer:visible') },
   { name: 'runs-cloud-upload', path: '/runs', search: 'scenario=cloud-upload', fullPage: false, viewports: VP_DTM, setup: waitPark('a[href$="/runs/run_c9e4"]:visible') },
   { name: 'run-cloud-training', path: '/runs/run_c7b1', search: 'scenario=cloud-training', fullPage: true, viewports: VP_ALL, setup: (page, { vp }) => openCloudTab(page, vp, '[role="tab"][data-value="cloud"], [role="tab"]:has-text("Cloud")') },
