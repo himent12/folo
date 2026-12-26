@@ -28,6 +28,14 @@ interface HistoryProps<T> {
   onContinuePolicy: (policyId: string) => void;
 }
 
+function onRowKey(e: KeyboardEvent, select: () => void) {
+  if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+  if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+    e.preventDefault();
+    select();
+  }
+}
+
 function historyTable<T extends RlRun | RlPolicy>(
   props: HistoryProps<T>,
   tab: 'runs' | 'policies',
@@ -43,7 +51,7 @@ function historyTable<T extends RlRun | RlPolicy>(
           <thead>
             <tr>
               <th>{runs ? 'Run' : 'Policy'}</th>
-              {runs ? <th>Status</th> : null}
+              {runs ? <th class="hide-sm">Status</th> : null}
               <th class="hide-sm">Base model</th>
               {runs ? <th class="r hide-md">Progress</th> : <th class="hide-md">Action space</th>}
               <th class="r hide-sm">Mean return</th>
@@ -79,12 +87,13 @@ function historyTable<T extends RlRun | RlPolicy>(
   );
 }
 
-function nameCell(item: () => RlRun | RlPolicy) {
+function nameCell(item: () => RlRun | RlPolicy, extra?: JSX.Element) {
   return (
     <td>
       <div class="name-col">
         <span class="name">{item().name}</span>
         <span class="sub">{`${count(item().env_ids.length, 'env')} · ${ago(item().created)}`}</span>
+        {extra ?? null}
       </div>
     </td>
   );
@@ -143,9 +152,16 @@ export function RlRunsTab(props: HistoryProps<RlRun> & {
       {historyTable(props, 'runs', (r) => {
         const isSel = () => selected.get()?.id === r().id;
         return (
-          <tr class="link" class:on={isSel()} tabindex={0} aria-selected={isSel()} onclick={() => props.onSelectRun(r().id)}>
-            {nameCell(r)}
-            <td><StatusBadge state={rlRunBadgeState(r())} /></td>
+          <tr
+            class="link"
+            class:on={isSel()}
+            tabindex={0}
+            aria-selected={isSel()}
+            onclick={() => props.onSelectRun(r().id)}
+            onkeydown={(e) => onRowKey(e, () => props.onSelectRun(r().id))}
+          >
+            {nameCell(r, <span class="phone-status"><StatusBadge plain state={rlRunBadgeState(r())} /></span>)}
+            <td class="hide-sm"><StatusBadge state={rlRunBadgeState(r())} /></td>
             {baseCell(r)}
             <td class="r hide-md num">{`${r().iteration}/${r().total_iterations}`}</td>
             {returnCell(r)}
@@ -198,10 +214,18 @@ export default function PoliciesTab(props: HistoryProps<RlPolicy>) {
 }
 
 css`
-  .tab-stack { display: grid; gap: var(--space-4); }
-  .name-col { display: grid; gap: 2px; }
-  .name { font-weight: var(--weight-medium); color: var(--text-primary); }
-  .sub { font-size: var(--type-sm-size); color: var(--text-tertiary); }
+  .tab-stack { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-4); }
+  .table td:first-child { white-space: normal; overflow-wrap: anywhere; padding-block: var(--space-2); }
+  .name-col { display: grid; gap: 2px; min-width: 0; }
+  .name { font-weight: var(--weight-medium); color: var(--text-primary); overflow-wrap: anywhere; }
+  .sub { font-size: var(--type-sm-size); color: var(--text-tertiary); white-space: normal; }
+  .phone-status { display: none; }
   .base-col { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; }
   .acts { display: inline-flex; align-items: center; justify-content: flex-end; gap: var(--space-1); }
+  @media (max-width: 767px) {
+    .table :is(th, td) { padding-inline: var(--space-2); }
+    .table td.r { white-space: normal; padding-block: var(--space-2); }
+    .phone-status { display: flex; align-items: center; padding-top: 2px; }
+    .acts { display: flex; flex-wrap: wrap; }
+  }
 `;

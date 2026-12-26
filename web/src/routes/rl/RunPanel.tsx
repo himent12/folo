@@ -165,11 +165,12 @@ export default function RunPanel(props: {
 }
 
 css`
-  .run-panel-wrap { display: grid; gap: var(--space-4); }
-  .launch-grid { display: grid; gap: var(--space-4); }
+  .run-panel-wrap { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-4); }
+  .launch-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-4); }
   .summary-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); padding: var(--space-3); border-radius: var(--radius-md); background: var(--bg-inset); border: 1px solid var(--line-subtle); font-size: var(--type-sm-size); color: var(--text-secondary); }
   .summary-bar b { color: var(--text-primary); font-weight: var(--weight-semibold); }
-  .sel-badges { display: flex; flex-wrap: wrap; gap: var(--space-1); }
+  .sel-badges { display: flex; flex-wrap: wrap; gap: var(--space-1); min-width: 0; }
+  .sel-badges :global(.badge) { max-width: 100%; height: auto; min-height: 20px; padding-block: 2px; line-height: var(--type-sm-line); white-space: normal; overflow-wrap: anywhere; }
   .cfg-row { display: grid; grid-template-columns: auto minmax(180px, 1fr) minmax(180px, 1fr); gap: var(--space-3); align-items: end; }
   .num-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: var(--space-3); }
   .launch-foot { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--space-4); padding-top: var(--space-2); border-top: 1px solid var(--line-subtle); }
