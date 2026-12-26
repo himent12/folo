@@ -200,29 +200,26 @@ impl GradAccumulator {
                 }
             }
         }
-        let mut empty_snaps = Vec::new();
-        if has_empty && !all_keys.is_empty() {
+        let snapshot_aliased = |want_valid: bool, keys: &HashSet<usize>| -> Result<Vec<Option<Tensor>>> {
+            let mut snaps = Vec::new();
+            if keys.is_empty() {
+                return Ok(snaps);
+            }
             for (pos, &(i, g)) in pairs.iter().enumerate() {
-                if !self.slots[i].valid && all_keys.contains(&storage_key(g)) {
-                    if empty_snaps.is_empty() {
-                        empty_snaps.resize(pairs.len(), None);
+                if self.slots[i].valid == want_valid && keys.contains(&storage_key(g)) {
+                    if snaps.is_empty() {
+                        snaps.resize(pairs.len(), None);
                     }
-                    empty_snaps[pos] = Some(g.mul_scalar(1.0)?);
+                    snaps[pos] = Some(g.mul_scalar(1.0)?);
                 }
             }
-        }
+            Ok(snaps)
+        };
+        let empty_snaps = if has_empty { snapshot_aliased(false, &all_keys)? } else { Vec::new() };
         if valid_count == 0 {
             return Ok(empty_snaps);
         }
-        let mut snapshots: Vec<Option<Tensor>> = Vec::new();
-        for (pos, &(i, g)) in pairs.iter().enumerate() {
-            if self.slots[i].valid && valid_keys.contains(&storage_key(g)) {
-                if snapshots.is_empty() {
-                    snapshots.resize(pairs.len(), None);
-                }
-                snapshots[pos] = Some(g.mul_scalar(1.0)?);
-            }
-        }
+        let snapshots = snapshot_aliased(true, &valid_keys)?;
         let grad_at =
             |pos: usize| -> &Tensor { snapshots.get(pos).and_then(Option::as_ref).unwrap_or(pairs[pos].1) };
         let mut done = vec![false; pairs.len()];

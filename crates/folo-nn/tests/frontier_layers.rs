@@ -8,46 +8,45 @@
 use folo_core::rng::Rng;
 use folo_core::testing::GradCheck;
 use folo_core::{DType, Tensor, autocast, no_grad};
-use folo_nn::io::{CustomMetadata, FileKind, FileMetadata, FoloFile, TaskKind, save_weights_any};
 use folo_nn::optim::StandardGroups;
 use folo_nn::*;
-use folo_test_support::TestDir;
 use serde::{Deserialize, Serialize};
 
-mod layer_support;
-use layer_support::*;
+mod common;
+use common::{
+    assert_world_weights_round_trip, bits, causal_mask, check_amp_fwd_bwd, close_rel as close, copy_module,
+    f32s, gc, gpu, padded_last_row_mask, param_names as group_names, randn, to_dev,
+};
+
+fn l2_norm(t: &Tensor) -> f64 {
+    f32s(t).iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt()
+}
+
+fn eye_mat(n: usize) -> Tensor {
+    Tensor::from_vec((0..n * n).map(|k| if k / n == k % n { 1.0f32 } else { 0.0 }).collect(), [1, n, n])
+        .unwrap()
+}
 
 /// Power iteration for largest singular value `‖A‖₂` of an `n × n` row-major matrix.
 fn spectral_norm(a: &[f32], n: usize) -> f64 {
-    let mut v = vec![0.0f64; n];
-    for (i, slot) in v.iter_mut().enumerate() {
-        *slot = ((i + 1) as f64).sin() + 1.5;
-    }
-    let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
-    for x in &mut v {
-        *x /= norm;
-    }
-    let mut u = vec![0.0f64; n];
-    let mut w = vec![0.0f64; n];
+    let norm = |xs: &[f64]| xs.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let matvec = |trans: bool, xs: &[f64]| -> Vec<f64> {
+        (0..n)
+            .map(|i| (0..n).map(|j| a[if trans { j * n + i } else { i * n + j }] as f64 * xs[j]).sum())
+            .collect()
+    };
+    let mut v: Vec<f64> = (0..n).map(|i| ((i + 1) as f64).sin() + 1.5).collect();
+    let vn = norm(&v);
+    v.iter_mut().for_each(|x| *x /= vn);
     for _ in 0..80 {
-        for i in 0..n {
-            u[i] = (0..n).map(|j| a[i * n + j] as f64 * v[j]).sum();
-        }
-        for j in 0..n {
-            w[j] = (0..n).map(|i| a[i * n + j] as f64 * u[i]).sum();
-        }
-        let wn = w.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let w = matvec(true, &matvec(false, &v));
+        let wn = norm(&w);
         if wn == 0.0 {
             return 0.0;
         }
-        for j in 0..n {
-            v[j] = w[j] / wn;
-        }
+        v = w.into_iter().map(|x| x / wn).collect();
     }
-    for i in 0..n {
-        u[i] = (0..n).map(|j| a[i * n + j] as f64 * v[j]).sum();
-    }
-    u.iter().map(|x| x * x).sum::<f64>().sqrt()
+    norm(&matvec(false, &v))
 }
 
 #[track_caller]
@@ -116,13 +115,13 @@ fn sinkhorn_birkhoff_properties_conservation_and_grad_check() {
     let asym = Tensor::from_slice(&[0.0f32, -500.0, 0.0, 0.0], [2, 2]).unwrap();
     let identical = Tensor::ones([2, 4]);
     let mean_in = identical.mean(0, false).unwrap();
-    let n_in: f64 = f32s(&identical).iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt();
+    let n_in = l2_norm(&identical);
     for iters in [1usize, DEFAULT_SINKHORN_ITERS] {
         let p_asym = sinkhorn_birkhoff(&asym, iters).unwrap();
         assert_birkhoff(&p_asym, 1e-5, &format!("asym iters={iters}"));
         let mixed = p_asym.matmul(&identical).unwrap();
         close(&mixed.mean(0, false).unwrap(), &mean_in, 1e-5, &format!("asym mean iters={iters}"));
-        let n_out: f64 = f32s(&mixed).iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt();
+        let n_out = l2_norm(&mixed);
         assert!(n_out <= n_in + 1e-5, "finite-iter Sinkhorn amplified identical streams: {n_out} > {n_in}");
     }
 
@@ -135,11 +134,9 @@ fn sinkhorn_birkhoff_properties_conservation_and_grad_check() {
     let n = 4usize;
     let x0 = Tensor::randn([2, n, 16], 0.5, 1.2, &mut rng);
     let mean0 = x0.mean(1, false).unwrap();
-    let norm0: f64 = f32s(&x0).iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt();
+    let norm0 = l2_norm(&x0);
     let mut cur = x0.clone();
-    let mut prod =
-        Tensor::from_vec((0..n * n).map(|k| if k / n == k % n { 1.0f32 } else { 0.0 }).collect(), [1, n, n])
-            .unwrap();
+    let mut prod = eye_mat(n);
     for _ in 0..64 {
         let h = sinkhorn_birkhoff(&Tensor::randn([1, n, n], 0.0, 1.5, &mut rng), 30).unwrap();
         cur = h.matmul(&cur).unwrap();
@@ -147,7 +144,7 @@ fn sinkhorn_birkhoff_properties_conservation_and_grad_check() {
     }
     assert_birkhoff(&prod, 2e-4, "64-layer product");
     close(&cur.mean(1, false).unwrap(), &mean0, 5e-4, "64-layer mean conservation");
-    let norm_end: f64 = f32s(&cur).iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt();
+    let norm_end = l2_norm(&cur);
     assert!(norm_end <= norm0 * (1.0 + 1e-4), "L2 norm grew across 64 layers: {norm_end} > {norm0}");
 
     // Finite-difference grad checks (2-D and batched 3-D).
@@ -186,12 +183,7 @@ fn mhc_step0_identity_determinism_and_grad_checks() {
     ] {
         let rw = mhc.routing_weights(x).unwrap();
         assert_birkhoff(&rw.h_res, 1e-5, label);
-        // H_res ≈ I_4 at step 0.
-        let eye =
-            Tensor::from_vec((0..16).map(|k| if k / 4 == k % 4 { 1.0f32 } else { 0.0 }).collect(), [1, 4, 4])
-                .unwrap()
-                .broadcast_to(rw.h_res.shape())
-                .unwrap();
+        let eye = eye_mat(4).broadcast_to(rw.h_res.shape()).unwrap();
         close(&rw.h_res, &eye, 1e-5, &format!("{label} H_res≈I"));
         // H_pre is convex uniform 1/4.
         close(&rw.h_pre, &Tensor::full(rw.h_pre.shape(), 0.25), 1e-6, &format!("{label} H_pre"));
@@ -323,22 +315,34 @@ fn mhc_step0_identity_determinism_and_grad_checks() {
     );
 }
 
-/// One unnormalised head with a first lambda dot product of 90, above the exponent clamp.
-fn extreme_lambda_attention(qkv: Linear, out: Linear, init: f32, equal_dots: bool) -> DiffMultiHeadAttention {
-    let vector = |x: f32| Tensor::from_slice(&[x, 0.0, 0.0, 0.0], [4]).unwrap();
+fn diff_mha_no_norm(
+    qkv: Linear,
+    out: Linear,
+    subln: RmsNorm,
+    init: f32,
+    [lq1, lk1, lq2, lk2]: [Tensor; 4],
+) -> DiffMultiHeadAttention {
     DiffMultiHeadAttention::from_parts(
         DiffMultiHeadAttentionConfig::new(8, 1).qk_norm(false).bias(false).lambda_init(init),
         qkv,
         None,
         None,
-        RmsNorm::new(8).unwrap(),
+        subln,
         out,
-        vector(90.0),
-        vector(1.0),
-        if equal_dots { vector(90.0) } else { Tensor::zeros([4]) },
-        if equal_dots { vector(1.0) } else { Tensor::zeros([4]) },
+        lq1,
+        lk1,
+        lq2,
+        lk2,
     )
     .unwrap()
+}
+
+/// One unnormalised head with a first lambda dot product of 90, above the exponent clamp.
+fn extreme_lambda_attention(qkv: Linear, out: Linear, init: f32, equal_dots: bool) -> DiffMultiHeadAttention {
+    let vector = |x: f32| Tensor::from_slice(&[x, 0.0, 0.0, 0.0], [4]).unwrap();
+    let (lq2, lk2) =
+        if equal_dots { (vector(90.0), vector(1.0)) } else { (Tensor::zeros([4]), Tensor::zeros([4])) };
+    diff_mha_no_norm(qkv, out, RmsNorm::new(8).unwrap(), init, [vector(90.0), vector(1.0), lq2, lk2])
 }
 
 #[test]
@@ -362,26 +366,22 @@ fn diff_mha_noise_cancellation_rope_masks_and_grad_checks() {
     // 2. Common-mode noise cancellation: zero Q/K projections make A1 == A2 (uniform); with lambda == 1.0
     //    (e.g., q1=k1=q2=k2=0 and lambda_init=0.0, or tuned q1·k1 = ln(2), q2·k2 = 0 -> lam = 2 - 1 + 0 = 1),
     //    (A1 - lambda * A2) V cancels identically to zero!
-    let cancel_cfg = DiffMultiHeadAttentionConfig::new(8, 1).qk_norm(false).bias(false).lambda_init(0.0);
     let mut qkv_w = vec![0.0f32; 24 * 8];
-    // Non-zero V projection only (last 8 rows), Q = K = 0 so A1 == A2 == uniform.
     for r in 16..24 {
         qkv_w[r * 8 + (r - 16)] = 1.0;
     }
-    let ln2 = 2.0f32.ln();
-    let cancel = DiffMultiHeadAttention::from_parts(
-        cancel_cfg,
+    let cancel = diff_mha_no_norm(
         Linear::from_tensors(Tensor::from_vec(qkv_w, [24, 8]).unwrap(), None).unwrap(),
-        None,
-        None,
-        RmsNorm::new(8).unwrap(),
         Linear::from_tensors(Tensor::ones([8, 8]), None).unwrap(),
-        Tensor::from_slice(&[ln2, 0.0, 0.0, 0.0], [4]).unwrap(),
-        Tensor::from_slice(&[1.0, 0.0, 0.0, 0.0], [4]).unwrap(),
-        Tensor::zeros([4]),
-        Tensor::zeros([4]),
-    )
-    .unwrap();
+        RmsNorm::new(8).unwrap(),
+        0.0,
+        [
+            Tensor::from_slice(&[2.0f32.ln(), 0.0, 0.0, 0.0], [4]).unwrap(),
+            Tensor::from_slice(&[1.0, 0.0, 0.0, 0.0], [4]).unwrap(),
+            Tensor::zeros([4]),
+            Tensor::zeros([4]),
+        ],
+    );
     assert!((cancel.lambda().unwrap().item::<f32>().unwrap() - 1.0).abs() < 1e-6);
     let y_cancel = cancel.forward(&randn(&[2, 5, 8], &mut rng)).unwrap();
     assert!(f32s(&y_cancel).iter().all(|&v| v.abs() < 1e-5), "common-mode attention should cancel to 0");
@@ -412,45 +412,37 @@ fn diff_mha_noise_cancellation_rope_masks_and_grad_checks() {
         let _g = no_grad();
         let mut subln_f16 = RmsNorm::new(8).unwrap();
         subln_f16.to_dtype(DType::F16).unwrap();
-        let asym_subln_f16 = DiffMultiHeadAttention::from_parts(
-            DiffMultiHeadAttentionConfig::new(8, 1).qk_norm(false).bias(false).lambda_init(0.2),
+        let asym_subln_f16 = diff_mha_no_norm(
             Linear::from_tensors(asym_lam.qkv.weight.detach(), None).unwrap(),
-            None,
-            None,
-            subln_f16,
             Linear::from_tensors(asym_lam.out_proj.weight.detach(), None).unwrap(),
-            asym_lam.lambda_q1.detach(),
-            asym_lam.lambda_k1.detach(),
-            asym_lam.lambda_q2.detach(),
-            asym_lam.lambda_k2.detach(),
-        )
-        .unwrap();
+            subln_f16,
+            0.2,
+            [
+                asym_lam.lambda_q1.detach(),
+                asym_lam.lambda_k1.detach(),
+                asym_lam.lambda_q2.detach(),
+                asym_lam.lambda_k2.detach(),
+            ],
+        );
         let y_f16_w = asym_subln_f16.forward(&x_asym).unwrap();
         assert!(f32s(&y_f16_w).iter().all(|v| v.is_finite()), "F16 subln weight failed or overflowed");
     }
 
     // 2d. Large-offset unnormalized training logits (qk_norm=false, equal ~1e8 scores) keep exact
     //     finite gradients (no FlashAttention LSE cancellation during training).
-    let no_qkn_cfg = DiffMultiHeadAttentionConfig::new(8, 1).qk_norm(false).bias(false).lambda_init(0.2);
     let mut big_w = vec![0.0f32; 24 * 8];
     for i in 0..8 {
-        big_w[i * 8 + i] = 1.0;
-        big_w[(8 + i) * 8 + i] = 1.0;
-        big_w[(16 + i) * 8 + i] = 1.0;
+        for blk in [0, 8, 16] {
+            big_w[(blk + i) * 8 + i] = 1.0;
+        }
     }
-    let big_m = DiffMultiHeadAttention::from_parts(
-        no_qkn_cfg,
+    let big_m = diff_mha_no_norm(
         Linear::from_tensors(Tensor::from_vec(big_w, [24, 8]).unwrap(), None).unwrap(),
-        None,
-        None,
-        RmsNorm::new(8).unwrap(),
         Linear::new(8, 8, false, &mut rng),
-        Tensor::zeros([4]),
-        Tensor::zeros([4]),
-        Tensor::zeros([4]),
-        Tensor::zeros([4]),
-    )
-    .unwrap();
+        RmsNorm::new(8).unwrap(),
+        0.2,
+        std::array::from_fn(|_| Tensor::zeros([4])),
+    );
     let x_big = Tensor::full([1, 2, 8], 1e4).requires_grad_();
     let y_big = big_m.forward(&x_big).unwrap();
     let g_big = y_big.sum_all().unwrap().backward().unwrap();
@@ -472,21 +464,13 @@ fn diff_mha_noise_cancellation_rope_masks_and_grad_checks() {
     close(&y_flash_ng, &y_dense_ng, 1e-5, "flash vs dense unmasked no_grad");
 
     // 4. Causal flag matches explicit upper-triangular -inf mask, and fully masked rows stay finite.
-    let mut mv = vec![0.0f32; 16];
-    for i in 0..4 {
-        mv[i * 4 + i + 1..(i + 1) * 4].fill(f32::NEG_INFINITY);
-    }
-    let y_man =
-        dmha.forward_with(&x_seq, None, None, Some(&Tensor::from_vec(mv, [1, 1, 4, 4]).unwrap())).unwrap();
+    let y_man = dmha.forward_with(&x_seq, None, None, Some(&causal_mask(4))).unwrap();
     let dmha_c = DiffMultiHeadAttention::new(cfg.causal(true), &mut rng);
     copy_module(&dmha_c, &dmha);
     close(&y_man, &dmha_c.forward(&x_seq).unwrap(), 1e-5, "diff causal");
 
-    let mut pv = vec![0.0f32; 16];
-    pv[12..16].fill(f32::NEG_INFINITY);
     let x_pad = randn(&[1, 4, 16], &mut rng).requires_grad_();
-    let y_pad =
-        dmha.forward_with(&x_pad, None, None, Some(&Tensor::from_vec(pv, [1, 1, 4, 4]).unwrap())).unwrap();
+    let y_pad = dmha.forward_with(&x_pad, None, None, Some(&padded_last_row_mask(4))).unwrap();
     let g_pad = y_pad.sum_all().unwrap().backward().unwrap();
     assert!(f32s(&y_pad).iter().chain(&f32s(g_pad.get(&x_pad).unwrap())).all(|v| v.is_finite()));
 
@@ -677,34 +661,20 @@ fn looped_step_modulator_identity_determinism_and_grad_checks() {
         family: String,
         spec: u32,
     }
-    let dir = TestDir::new("nn-frontier-layers-io");
-    let path = dir.join("frontier.folo");
-    let src = FrontierBundle {
-        mhc: ManifoldHyperConnect::new(ManifoldHyperConnectConfig::new(3).dynamic(8), &mut Rng::seed(701)),
-        dmha: DiffMultiHeadAttention::new(DiffMultiHeadAttentionConfig::new(8, 2), &mut Rng::seed(702)),
-        lsm: LoopedStepModulator::new(4, 6, 8, &mut Rng::seed(703)).unwrap(),
+    let mk_bundle = |base: u64| FrontierBundle {
+        mhc: ManifoldHyperConnect::new(ManifoldHyperConnectConfig::new(3).dynamic(8), &mut Rng::seed(base)),
+        dmha: DiffMultiHeadAttention::new(DiffMultiHeadAttentionConfig::new(8, 2), &mut Rng::seed(base + 1)),
+        lsm: LoopedStepModulator::new(4, 6, 8, &mut Rng::seed(base + 2)).unwrap(),
     };
-    let meta = CustomMetadata::new(
-        TaskKind::World,
-        FileKind::Weights,
-        "frontier-bundle",
-        BundleCfg { family: "folo-frontier".into(), spec: 1 },
-    )
-    .unwrap();
-    save_weights_any(&path, &FileMetadata::from(meta), &src).unwrap();
-    let file = FoloFile::open(&path).unwrap();
-    let dst = FrontierBundle {
-        mhc: ManifoldHyperConnect::new(ManifoldHyperConnectConfig::new(3).dynamic(8), &mut Rng::seed(801)),
-        dmha: DiffMultiHeadAttention::new(DiffMultiHeadAttentionConfig::new(8, 2), &mut Rng::seed(802)),
-        lsm: LoopedStepModulator::new(4, 6, 8, &mut Rng::seed(803)).unwrap(),
-    };
-    let rep = file.load_for_inference(&dst).unwrap();
-    assert!(rep.missing.is_empty() && rep.skipped.is_empty());
+    let (src, dst) = (mk_bundle(701), mk_bundle(801));
     let xb = randn(&[2, 3, 4, 8], &mut rng);
-    let _g = no_grad();
-    assert_eq!(
-        bits(&dst.mhc.forward_tokens(&xb, |u| dst.lsm.modulate_3d(&dst.dmha.forward(u)?, 2)).unwrap()),
-        bits(&src.mhc.forward_tokens(&xb, |u| src.lsm.modulate_3d(&src.dmha.forward(u)?, 2)).unwrap()),
+    assert_world_weights_round_trip(
+        "nn-frontier-layers-io",
+        "frontier-bundle",
+        &BundleCfg { family: "folo-frontier".into(), spec: 1 },
+        &src,
+        &dst,
+        |b| b.mhc.forward_tokens(&xb, |u| b.lsm.modulate_3d(&b.dmha.forward(u)?, 2)).unwrap(),
     );
 }
 
@@ -712,7 +682,7 @@ fn looped_step_modulator_identity_determinism_and_grad_checks() {
 fn gpu_frontier_layers_parity_and_amp() {
     let Some(dev) = gpu() else { return };
     let mut rng = Rng::seed(6060);
-    let up = |t: &Tensor| t.to_device(dev).unwrap();
+    let up = |t: &Tensor| to_dev(t, dev);
 
     // 1. sinkhorn_birkhoff GPU forward/backward parity.
     let lc = Tensor::randn([2, 4, 4], 0.0, 1.0, &mut rng).requires_grad_();
@@ -748,13 +718,7 @@ fn gpu_frontier_layers_parity_and_amp() {
     let g_mc = yc.sum_all().unwrap().backward().unwrap();
     let g_mg = yg.sum_all().unwrap().backward().unwrap();
     close(g_mg.get(&xg).unwrap(), g_mc.get(&xc).unwrap(), 2e-3, "gpu mhc gx");
-    {
-        let _a = autocast();
-        let ya = mhc_g.forward_spatial(&xg, |u| Ok(u.silu()?)).unwrap();
-        close(&ya, &yc, 2e-2, "amp mhc");
-        let ga = ya.sum_all().unwrap().backward().unwrap();
-        assert!(f32s(ga.get(&xg).unwrap()).iter().all(|v| v.is_finite()));
-    }
+    check_amp_fwd_bwd(&yc, &xg, 2e-2, "amp mhc", || mhc_g.forward_spatial(&xg, |u| Ok(u.silu()?)).unwrap());
 
     // 3. DiffMultiHeadAttention + RoPE2d GPU parity + AMP.
     let cfg = DiffMultiHeadAttentionConfig::new(16, 2).layer_index(1);
@@ -820,13 +784,7 @@ fn gpu_frontier_layers_parity_and_amp() {
     let ylc = lsmc.modulate_4d(&fmc, 2).unwrap();
     let ylg = lsmg.modulate_4d(&fmg, 2).unwrap();
     close(&ylg, &ylc, 1e-4, "gpu loop_mod");
-    {
-        let _a = autocast();
-        let yla = lsmg.modulate_4d(&fmg, 2).unwrap();
-        close(&yla, &ylc, 2e-2, "amp loop_mod");
-        let gla = yla.sum_all().unwrap().backward().unwrap();
-        assert!(f32s(gla.get(&fmg).unwrap()).iter().all(|v| v.is_finite()));
-    }
+    check_amp_fwd_bwd(&ylc, &fmg, 2e-2, "amp loop_mod", || lsmg.modulate_4d(&fmg, 2).unwrap());
     // GPU valid batched steps (zero-readback) match CPU, while checked path rejects max_steps and -1.
     let ok_steps_c = Tensor::from_slice(&[0i64, 3], [2]).unwrap();
     let ok_steps_g = up(&ok_steps_c);

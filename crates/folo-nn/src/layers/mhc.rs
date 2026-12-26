@@ -81,6 +81,33 @@ pub fn sinkhorn_birkhoff(logits: &Tensor, iters: usize) -> Result<Tensor> {
     })
 }
 
+fn mul_checked(a: usize, b: usize, msg: &str) -> Result<usize> {
+    a.checked_mul(b).ok_or_else(|| Error::Invalid(format!("ManifoldHyperConnect: {msg} overflow")))
+}
+
+fn check_rank(op: &str, x: &Tensor, rank: usize, expected: &str) -> Result<()> {
+    if x.rank() != rank {
+        return Err(Error::Invalid(format!("{op}: expected {expected}, got {:?}", x.dims())));
+    }
+    Ok(())
+}
+
+fn finalize_routing(
+    res_logits: &Tensor,
+    pre_logits: &Tensor,
+    post_logits: &Tensor,
+    b: usize,
+    n: usize,
+    iters: usize,
+) -> Result<RoutingWeights> {
+    folo_core::with_autocast(false, || -> Result<RoutingWeights> {
+        let h_res = sinkhorn_birkhoff(res_logits, iters)?.reshape([b, n, n])?;
+        let h_pre = match_dtype(pre_logits, DType::F32)?.softmax(-1)?.reshape([b, 1, n])?;
+        let h_post = match_dtype(post_logits, DType::F32)?.tanh()?.mul_scalar(2.0)?.reshape([b, n, 1])?;
+        Ok(RoutingWeights { h_res, h_pre, h_post })
+    })
+}
+
 /// Configuration for [`ManifoldHyperConnect`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ManifoldHyperConnectConfig {
@@ -137,30 +164,22 @@ impl ManifoldHyperConnectConfig {
                 self.diag_init
             )));
         }
-        let n2 = self
-            .num_streams
-            .checked_mul(self.num_streams)
-            .ok_or_else(|| Error::Invalid("ManifoldHyperConnect: num_streams² overflow".into()))?;
+        let n2 = mul_checked(self.num_streams, self.num_streams, "num_streams²")?;
         check_f32_alloc("ManifoldHyperConnect", "res_bias", n2)?;
-        let two_n = self
-            .num_streams
-            .checked_mul(2)
-            .ok_or_else(|| Error::Invalid("ManifoldHyperConnect: 2 * num_streams overflow".into()))?;
         let out_dim = n2
-            .checked_add(two_n)
+            .checked_add(mul_checked(self.num_streams, 2, "2 * num_streams")?)
             .ok_or_else(|| Error::Invalid("ManifoldHyperConnect: routing projection size overflow".into()))?;
         if let Some(fd) = self.feature_dim {
             if fd == 0 {
                 return Err(Error::Invalid("ManifoldHyperConnect: feature_dim must be >= 1".into()));
             }
-            let in_dim = self.num_streams.checked_mul(fd).ok_or_else(|| {
-                Error::Invalid("ManifoldHyperConnect: num_streams * feature_dim overflow".into())
-            })?;
+            let in_dim = mul_checked(self.num_streams, fd, "num_streams * feature_dim")?;
             check_f32_alloc("ManifoldHyperConnect", "dyn.norm", in_dim)?;
-            let proj_elems = out_dim.checked_mul(in_dim).ok_or_else(|| {
-                Error::Invalid("ManifoldHyperConnect: dynamic router weight size overflow".into())
-            })?;
-            check_f32_alloc("ManifoldHyperConnect", "dyn.proj", proj_elems)?;
+            check_f32_alloc(
+                "ManifoldHyperConnect",
+                "dyn.proj",
+                mul_checked(out_dim, in_dim, "dynamic router weight size")?,
+            )?;
         }
         Ok(())
     }
@@ -391,14 +410,14 @@ impl ManifoldHyperConnect {
 
     /// Compute static routing weights `(H_res, H_pre, H_post)` from `res_bias`, `pre_bias`, `post_bias`.
     pub fn routing_weights_static(&self) -> Result<RoutingWeights> {
-        let n = self.config.num_streams;
-        folo_core::with_autocast(false, || -> Result<RoutingWeights> {
-            let h_res = sinkhorn_birkhoff(&self.res_bias, self.config.sinkhorn_iters)?.reshape([1, n, n])?;
-            let h_pre = match_dtype(&self.pre_bias, DType::F32)?.softmax(-1)?.reshape([1, 1, n])?;
-            let h_post =
-                match_dtype(&self.post_bias, DType::F32)?.tanh()?.mul_scalar(2.0)?.reshape([1, n, 1])?;
-            Ok(RoutingWeights { h_res, h_pre, h_post })
-        })
+        finalize_routing(
+            &self.res_bias,
+            &self.pre_bias,
+            &self.post_bias,
+            1,
+            self.config.num_streams,
+            self.config.sinkhorn_iters,
+        )
     }
 
     fn routing_weights_from_pooled(&self, pooled: Option<Tensor>) -> Result<RoutingWeights> {
@@ -408,36 +427,33 @@ impl ManifoldHyperConnect {
         let pooled = pooled.ok_or_else(|| {
             Error::Invalid("ManifoldHyperConnect: dynamic routing requires input tensor".into())
         })?;
-        let n = self.config.num_streams;
-        let b = pooled.dims()[0];
-        let proj_dt = dr.proj.weight.dtype();
+        let (n, b, proj_dt) = (self.config.num_streams, pooled.dims()[0], dr.proj.weight.dtype());
         let dyn_raw = folo_core::with_autocast(false, || -> Result<Tensor> {
             let normed = dr.norm.forward(&match_dtype(&pooled, proj_dt)?)?;
             match_dtype(&dr.proj.forward(&normed)?, DType::F32)
         })?;
 
-        folo_core::with_autocast(false, || -> Result<RoutingWeights> {
+        let (res_logits, pre_logits, post_logits) = folo_core::with_autocast(false, || -> Result<_> {
             let n2 = n * n;
             let dyn_res = dyn_raw.narrow(1, 0, n2)?.reshape([b, n, n])?;
             let dyn_pre = dyn_raw.narrow(1, n2, n)?;
             let dyn_post = dyn_raw.narrow(1, n2 + n, n)?;
-
-            let a_res = match_dtype(&dr.alpha_res, DType::F32)?.reshape([1, 1, 1])?;
-            let a_pre = match_dtype(&dr.alpha_pre, DType::F32)?.reshape([1, 1])?;
-            let a_post = match_dtype(&dr.alpha_post, DType::F32)?.reshape([1, 1])?;
-
-            let res_logits =
-                dyn_res.mul(&a_res)?.add(&match_dtype(&self.res_bias, DType::F32)?.reshape([1, n, n])?)?;
-            let pre_logits =
-                dyn_pre.mul(&a_pre)?.add(&match_dtype(&self.pre_bias, DType::F32)?.reshape([1, n])?)?;
-            let post_logits =
-                dyn_post.mul(&a_post)?.add(&match_dtype(&self.post_bias, DType::F32)?.reshape([1, n])?)?;
-
-            let h_res = sinkhorn_birkhoff(&res_logits, self.config.sinkhorn_iters)?;
-            let h_pre = pre_logits.softmax(-1)?.reshape([b, 1, n])?;
-            let h_post = post_logits.tanh()?.mul_scalar(2.0)?.reshape([b, n, 1])?;
-            Ok(RoutingWeights { h_res, h_pre, h_post })
-        })
+            let mix = |d: Tensor,
+                       a: &Tensor,
+                       bias: &Tensor,
+                       ashape: &[usize],
+                       bshape: &[usize]|
+             -> Result<Tensor> {
+                Ok(d.mul(&match_dtype(a, DType::F32)?.reshape(ashape)?)?
+                    .add(&match_dtype(bias, DType::F32)?.reshape(bshape)?)?)
+            };
+            Ok((
+                mix(dyn_res, &dr.alpha_res, &self.res_bias, &[1, 1, 1], &[1, n, n])?,
+                mix(dyn_pre, &dr.alpha_pre, &self.pre_bias, &[1, 1], &[1, n])?,
+                mix(dyn_post, &dr.alpha_post, &self.post_bias, &[1, 1], &[1, n])?,
+            ))
+        })?;
+        finalize_routing(&res_logits, &pre_logits, &post_logits, b, n, self.config.sinkhorn_iters)
     }
 
     fn validate_streams(&self, op: &str, x: &Tensor) -> Result<(usize, usize)> {
@@ -533,23 +549,13 @@ impl ManifoldHyperConnect {
 
     /// Compute routing weights for a 5-D spatial stream tensor `[B, N, C, H, W]`.
     pub fn routing_weights_spatial(&self, x: &Tensor) -> Result<RoutingWeights> {
-        if x.rank() != 5 {
-            return Err(Error::Invalid(format!(
-                "ManifoldHyperConnect::routing_weights_spatial: expected [B, N, C, H, W], got {:?}",
-                x.dims()
-            )));
-        }
+        check_rank("ManifoldHyperConnect::routing_weights_spatial", x, 5, "[B, N, C, H, W]")?;
         self.routing_weights(x)
     }
 
     /// Compute routing weights for a 4-D token stream tensor `[B, N, T, D]`.
     pub fn routing_weights_tokens(&self, x: &Tensor) -> Result<RoutingWeights> {
-        if x.rank() != 4 {
-            return Err(Error::Invalid(format!(
-                "ManifoldHyperConnect::routing_weights_tokens: expected [B, N, T, D], got {:?}",
-                x.dims()
-            )));
-        }
+        check_rank("ManifoldHyperConnect::routing_weights_tokens", x, 4, "[B, N, T, D]")?;
         self.routing_weights(x)
     }
 
@@ -603,15 +609,13 @@ impl ManifoldHyperConnect {
 
     /// Apply only Birkhoff residual stream mixing `H_res @ X` to `[B, N, ...]` (no branch write).
     pub fn mix_streams(&self, x: &Tensor) -> Result<Tensor> {
-        let (b, rest) = self.validate_streams("ManifoldHyperConnect::mix_streams", x)?;
-        let n = self.config.num_streams;
+        let (_, rest) = self.validate_streams("ManifoldHyperConnect::mix_streams", x)?;
         let weights = self.routing_weights(x)?;
-        let dt = x.dtype();
+        let x_flat = flat_streams(x, rest)?;
         let y = folo_core::with_autocast(false, || -> Result<Tensor> {
-            let x_flat = match_dtype(x, DType::F32)?.reshape([b, n, rest])?;
             Ok(weights.h_res.matmul(&x_flat)?.reshape(x.shape())?)
         })?;
-        match_dtype(&y, dt)
+        match_dtype(&y, x.dtype())
     }
 
     /// Run a full hyper-connected residual block on `[B, N, ...]`:
@@ -636,12 +640,7 @@ impl ManifoldHyperConnect {
     where
         F: FnOnce(&Tensor) -> Result<Tensor>,
     {
-        if x.rank() != 5 {
-            return Err(Error::Invalid(format!(
-                "ManifoldHyperConnect::forward_spatial: expected [B, N, C, H, W], got {:?}",
-                x.dims()
-            )));
-        }
+        check_rank("ManifoldHyperConnect::forward_spatial", x, 5, "[B, N, C, H, W]")?;
         self.forward_with(x, branch)
     }
 
@@ -650,12 +649,7 @@ impl ManifoldHyperConnect {
     where
         F: FnOnce(&Tensor) -> Result<Tensor>,
     {
-        if x.rank() != 4 {
-            return Err(Error::Invalid(format!(
-                "ManifoldHyperConnect::forward_tokens: expected [B, N, T, D], got {:?}",
-                x.dims()
-            )));
-        }
+        check_rank("ManifoldHyperConnect::forward_tokens", x, 4, "[B, N, T, D]")?;
         self.forward_with(x, branch)
     }
 }

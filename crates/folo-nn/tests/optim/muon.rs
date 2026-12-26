@@ -4,7 +4,7 @@ use folo_core::rng::Rng;
 use folo_core::{Tensor, no_grad};
 use folo_nn::optim::*;
 
-use crate::{G1, G2, bits, close, f32s, grads_map, param};
+use crate::{G1, G2, bits, close, f32s, grads_map, param, sgd_ref_f64};
 
 /// Newton–Schulz / Polar-FOLO in `f64` on a row-major `rows x cols` matrix.
 pub(super) fn ortho_f64(m: &[f64], rows: usize, cols: usize, ortho: MuonOrtho) -> Vec<f64> {
@@ -188,14 +188,6 @@ fn ortho_schedules_match_f64_overflow_nan_and_contract() {
     mopt.step(&grads_map(&[(&pa, bb), (&pb, ba)])).unwrap();
 }
 
-fn sgd_ref(p: &mut [f64], s: &mut [f64], g: &[f64], lr: f64, wd: f64) {
-    for ((p, s), g) in p.iter_mut().zip(s.iter_mut()).zip(g) {
-        let d = g + wd * *p;
-        *s = 0.9 * *s + d;
-        *p -= lr * (d + 0.9 * *s);
-    }
-}
-
 #[test]
 fn musgd_matches_reference_steps() {
     for (weights, ortho) in [
@@ -240,7 +232,7 @@ fn musgd_matches_reference_steps() {
             for (pi, oi) in p.iter_mut().zip(&ortho_f64(&u, 2, u.len() / 2, ortho)) {
                 *pi -= weights.muon * lr * oi;
             }
-            sgd_ref(p, s, g, weights.sgd * lr, wd);
+            sgd_ref_f64(p, s, g, weights.sgd * lr, mu, wd, false);
         };
         for k in 0..2 {
             let dot = |p: &Tensor, g: &[f32]| {
@@ -258,7 +250,7 @@ fn musgd_matches_reference_steps() {
             .unwrap();
             muon(&mut rw, &mut mw, &mut sw, &f(&gw[k]), lr);
             muon(&mut rh, &mut mh, &mut sh, &f(&gh[k]), 3.0 * lr);
-            sgd_ref(&mut rb, &mut sb, &f(&gb[k]), lr, 0.0);
+            sgd_ref_f64(&mut rb, &mut sb, &f(&gb[k]), lr, mu, 0.0, false);
             close(&f32s(&w), &rw, 1e-5);
             close(&f32s(&h), &rh, 1e-5);
             close(&f32s(&bn), &rb, 1e-6);

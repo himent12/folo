@@ -1,0 +1,233 @@
+//! Shared test fixtures, tensor assertions, gradient checks, and GPU helpers for `folo-nn` integration tests.
+
+#![allow(dead_code)]
+
+use folo_core::rng::Rng;
+use folo_core::testing::{GradCheck, grad_check_with};
+use folo_core::{DType, Device, Grads, Tensor, autocast, no_grad};
+use folo_nn::io::{CustomMetadata, FileKind, FileMetadata, FoloFile, TaskKind, save_weights_any};
+use folo_nn::{BatchNorm2d, Error, Module, Result};
+use folo_test_support::TestDir;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+pub fn core_err(e: Error) -> folo_core::Error {
+    match e {
+        Error::Core(c) => c,
+        other => folo_core::Error::InvalidArgument { op: "test", msg: other.to_string() },
+    }
+}
+
+pub fn f32s(t: &Tensor) -> Vec<f32> {
+    if t.dtype() == DType::F32 {
+        t.to_vec::<f32>().unwrap()
+    } else {
+        t.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap()
+    }
+}
+
+pub fn bits(t: &Tensor) -> Vec<u32> {
+    f32s(t).into_iter().map(f32::to_bits).collect()
+}
+
+pub fn param_names(v: &[(String, Tensor)]) -> Vec<&str> {
+    v.iter().map(|(n, _)| n.as_str()).collect()
+}
+
+pub fn randn(dims: &[usize], rng: &mut Rng) -> Tensor {
+    Tensor::randn(dims, 0.0, 1.0, rng)
+}
+
+pub fn param(v: &[f32]) -> Tensor {
+    Tensor::from_slice(v, [v.len()]).unwrap().requires_grad_()
+}
+
+pub fn vec1(v: &[f32]) -> Tensor {
+    Tensor::from_slice(v, [v.len()]).unwrap()
+}
+
+pub fn grads_for(p: &Tensor, g: &[f32]) -> Grads {
+    let gt = Tensor::from_slice(g, p.shape().clone()).unwrap();
+    p.mul(&gt).unwrap().sum_all().unwrap().backward().unwrap()
+}
+
+pub fn grads_map(entries: &[(&Tensor, Tensor)]) -> Grads {
+    let mut g = Grads::default();
+    for (p, t) in entries {
+        g.insert(p, t.clone());
+    }
+    g
+}
+
+pub fn in_threads<R: Send>(n: usize, f: impl FnOnce() -> R + Send) -> R {
+    rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap().install(f)
+}
+
+pub fn non_contig_pair(vals: &[f32], rows: usize, cols: usize) -> (Tensor, Tensor) {
+    let fast = Tensor::from_slice(vals, [rows, cols]).unwrap().requires_grad_();
+    let base_t = Tensor::from_slice(vals, [cols, rows]).unwrap().t().unwrap();
+    {
+        let _g = no_grad();
+        base_t.copy_from(&fast.detach()).unwrap();
+    }
+    let slow = base_t.requires_grad_();
+    assert!(!slow.is_contiguous());
+    (fast, slow)
+}
+
+#[track_caller]
+pub fn assert_bits_eq(got: &Tensor, want: &Tensor, what: &str) {
+    assert_eq!((got.dims(), bits(got)), (want.dims(), bits(want)), "{what}");
+}
+
+#[track_caller]
+pub fn assert_max_diff(got: &[f32], want: &[f32], tol: f32, label: &str) {
+    assert_eq!(got.len(), want.len(), "{label}: len mismatch");
+    let worst = got.iter().zip(want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+    assert!(worst <= tol, "{label}: max diff {worst}");
+}
+
+#[track_caller]
+pub fn close_f64(a: &[f32], b: &[f64], tol: f64) {
+    assert_eq!(a.len(), b.len());
+    for (i, (&x, &y)) in a.iter().zip(b).enumerate() {
+        assert!((x as f64 - y).abs() <= tol * (1.0 + y.abs()), "element {i}: {x} vs {y}");
+    }
+}
+
+#[track_caller]
+pub fn close_rel(got: &Tensor, want: &Tensor, tol: f32, label: &str) {
+    assert_eq!(got.dims(), want.dims(), "{label}: shape");
+    for (i, (&a, &b)) in f32s(got).iter().zip(&f32s(want)).enumerate() {
+        assert!(a.is_finite() && (a - b).abs() <= tol * (1.0 + b.abs()), "{label}[{i}]: {a} vs {b}");
+    }
+}
+
+#[track_caller]
+pub fn close_tol(got: &Tensor, want: &Tensor, atol: f32, rtol: f32, what: &str) {
+    assert_eq!(got.dims(), want.dims(), "{what}: shape");
+    for (i, (&a, &b)) in f32s(got).iter().zip(&f32s(want)).enumerate() {
+        assert!((a - b).abs() <= atol + rtol * b.abs(), "{what}[{i}]: got {a}, want {b}");
+    }
+}
+
+#[track_caller]
+pub fn close_or_nan_tol(got: &Tensor, want: &Tensor, atol: f32, rtol: f32, what: &str) {
+    assert_eq!(got.dims(), want.dims(), "{what}: shape");
+    for (i, (&a, &b)) in f32s(got).iter().zip(&f32s(want)).enumerate() {
+        assert_eq!(a.is_nan(), b.is_nan(), "{what}[{i}]: {a} vs {b}");
+        assert!(b.is_nan() || (a - b).abs() <= atol + rtol * b.abs(), "{what}[{i}]: {a} vs {b}");
+    }
+}
+
+#[track_caller]
+pub fn gc(ins: &[Tensor], opts: &GradCheck, f: impl Fn(&[Tensor]) -> Result<Tensor>) {
+    grad_check_with(|v| f(v).map_err(core_err), ins, opts).unwrap();
+}
+
+pub fn gpu() -> Option<Device> {
+    let ctx = folo_gpu::GpuContext::shared().ok()?;
+    if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
+        return None;
+    }
+    folo_gpu::init().ok()
+}
+
+pub fn to_dev(t: &Tensor, dev: Device) -> Tensor {
+    t.to_device(dev).unwrap()
+}
+
+pub fn to_gpu_leaf(t: &Tensor, dev: Device) -> Tensor {
+    t.detach().to_device(dev).unwrap().requires_grad_()
+}
+
+pub fn gpu_zeros(shape: &[usize], dev: Device) -> Tensor {
+    Tensor::zeros_with(shape, DType::F32, dev).unwrap()
+}
+
+pub fn copy_module(dst: &dyn Module, src: &dyn Module) {
+    let _g = no_grad();
+    for (d, s) in dst.named_tensors().iter().zip(src.named_tensors()) {
+        d.tensor.copy_from(&s.tensor).unwrap();
+    }
+}
+
+pub fn randomize_bn(bn: &BatchNorm2d, c: usize, rng: &mut Rng) {
+    let _g = no_grad();
+    bn.weight.copy_from(&Tensor::rand_uniform([c], 0.5, 1.5, rng)).unwrap();
+    bn.bias.copy_from(&Tensor::rand_uniform([c], -0.5, 0.5, rng)).unwrap();
+    bn.running_mean.copy_from(&Tensor::rand_uniform([c], -0.3, 0.3, rng)).unwrap();
+    bn.running_var.copy_from(&Tensor::rand_uniform([c], 0.2, 2.0, rng)).unwrap();
+}
+
+pub fn paired_grads(
+    cpu_ps: &[Tensor],
+    gpu_ps: &[Tensor],
+    dev: Device,
+    mut mk: impl FnMut(usize, &Tensor) -> Option<Tensor>,
+) -> (Grads, Grads) {
+    assert_eq!(cpu_ps.len(), gpu_ps.len());
+    let (mut gc, mut gg) = (Grads::default(), Grads::default());
+    for (i, (pc, pg)) in cpu_ps.iter().zip(gpu_ps).enumerate() {
+        if let Some(g) = mk(i, pc) {
+            gg.insert(pg, to_dev(&g, dev));
+            gc.insert(pc, g);
+        }
+    }
+    (gc, gg)
+}
+
+pub fn causal_mask(n: usize) -> Tensor {
+    let mut mv = vec![0.0f32; n * n];
+    for i in 0..n {
+        mv[i * n + i + 1..(i + 1) * n].fill(f32::NEG_INFINITY);
+    }
+    Tensor::from_vec(mv, [1, 1, n, n]).unwrap()
+}
+
+pub fn padded_last_row_mask(n: usize) -> Tensor {
+    let mut pv = vec![0.0f32; n * n];
+    pv[(n - 1) * n..].fill(f32::NEG_INFINITY);
+    Tensor::from_vec(pv, [1, 1, n, n]).unwrap()
+}
+
+pub fn assert_world_weights_round_trip<C, M>(
+    tag: &str,
+    arch: &str,
+    cfg: &C,
+    src: &M,
+    dst: &M,
+    eval_fn: impl Fn(&M) -> Tensor,
+) where
+    C: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug,
+    M: Module,
+{
+    let dir = TestDir::new(tag);
+    let path = dir.join(format!("{tag}.folo"));
+    let meta = CustomMetadata::new(TaskKind::World, FileKind::Weights, arch, cfg).unwrap();
+    save_weights_any(&path, &FileMetadata::from(meta), src).unwrap();
+    let file = FoloFile::open(&path).unwrap();
+    assert_eq!(
+        (file.task(), file.as_custom_metadata().unwrap().parse_config::<C>().unwrap()),
+        (TaskKind::World, serde_json::from_value(serde_json::to_value(cfg).unwrap()).unwrap())
+    );
+    let rep = file.load_for_inference(dst).unwrap();
+    assert!(rep.missing.is_empty() && rep.skipped.is_empty());
+    let _g = no_grad();
+    assert_eq!(bits(&eval_fn(dst)), bits(&eval_fn(src)));
+}
+
+#[track_caller]
+pub fn check_amp_fwd_bwd(
+    want_cpu: &Tensor,
+    input_gpu: &Tensor,
+    tol: f32,
+    label: &str,
+    fwd: impl FnOnce() -> Tensor,
+) {
+    let _a = autocast();
+    let ya = fwd();
+    close_rel(&ya, want_cpu, tol, label);
+    let ga = ya.to_dtype(DType::F32).unwrap().sum_all().unwrap().backward().unwrap();
+    assert!(f32s(ga.get(input_gpu).unwrap()).iter().all(|v| v.is_finite()), "{label}: non-finite grad");
+}

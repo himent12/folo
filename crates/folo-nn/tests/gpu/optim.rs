@@ -3,6 +3,13 @@
 
 use super::*;
 
+fn paired_leaves(init: &[Tensor], dev: Device) -> (Vec<Tensor>, Vec<Tensor>) {
+    let mk = |d: Device| {
+        init.iter().map(|t| to_gpu_leaf(&Tensor::from_vec(f32s(t), t.shape().clone()).unwrap(), d)).collect()
+    };
+    (mk(Device::Cpu), mk(dev))
+}
+
 fn run_alias_sgd(dev: Device, p0_c: Tensor, p1_c: Tensor, g0: Tensor, cautious_g0: bool, label: &str) {
     let (p0_g, p1_g) = (to_gpu_leaf(&p0_c, dev), to_gpu_leaf(&p1_c, dev));
     let mk = |p0: &Tensor, p1: &Tensor| {
@@ -34,12 +41,7 @@ fn multi_group_coalescing_alias_agc_and_cautious_gpu_parity() {
     let shapes: [&[usize]; 6] = [&[8, 4, 3, 3], &[4, 4, 1, 1], &[8], &[4], &[8], &[4]];
     let init: Vec<Tensor> = shapes.iter().map(|s| Tensor::randn(*s, 0.0, 0.5, &mut rng)).collect();
     for kind in [OptimKind::Sgd, OptimKind::AdamW] {
-        let mk_ps = |d: Device| {
-            init.iter()
-                .map(|t| to_gpu_leaf(&Tensor::from_vec(f32s(t), t.shape().clone()).unwrap(), d))
-                .collect::<Vec<_>>()
-        };
-        let (cp, gp) = (mk_ps(Device::Cpu), mk_ps(dev));
+        let (cp, gp) = paired_leaves(&init, dev);
         let mk_opt = |ps: &[Tensor]| -> Box<dyn Optimizer> {
             let gs = vec![
                 ParamGroup::new("decay", vec![("w0".into(), ps[0].clone()), ("w1".into(), ps[1].clone())])
@@ -252,12 +254,7 @@ fn mixed_step_adamw_and_amp_layers_gpu() {
     let mut rng = Rng::seed(2029);
     let init: Vec<Tensor> =
         [32, 32, 16, 16].iter().map(|&n| Tensor::randn([n], 0.0, 0.5, &mut rng)).collect();
-    let mk_ps = |d: Device| {
-        init.iter()
-            .map(|t| to_gpu_leaf(&Tensor::from_vec(f32s(t), t.shape().clone()).unwrap(), d))
-            .collect::<Vec<_>>()
-    };
-    let (cp, gp) = (mk_ps(Device::Cpu), mk_ps(dev));
+    let (cp, gp) = paired_leaves(&init, dev);
     let mk_adam = |ps: &[Tensor]| {
         AdamW::new(vec![
             ParamGroup::new("decay", vec![("bb_w".into(), ps[0].clone()), ("hd_w".into(), ps[1].clone())])
@@ -294,12 +291,11 @@ fn mixed_step_adamw_and_amp_layers_gpu() {
     );
 
     // Non-uniform mixed-step cross-group alias: g1's grad aliases g0's p0 while g0 has distinct per-param steps.
-    let (a0, a1, a2) = (Tensor::full([8], 0.1f32), Tensor::full([8], -0.2f32), Tensor::full([8], 0.3f32));
-    let (ac, ag) = (
-        [a0.detach().requires_grad_(), a1.detach().requires_grad_(), a2.detach().requires_grad_()],
-        [to_gpu_leaf(&a0, dev), to_gpu_leaf(&a1, dev), to_gpu_leaf(&a2, dev)],
+    let (ac, ag) = paired_leaves(
+        &[Tensor::full([8], 0.1f32), Tensor::full([8], -0.2f32), Tensor::full([8], 0.3f32)],
+        dev,
     );
-    let mk_ma = |p: &[Tensor; 3]| {
+    let mk_ma = |p: &[Tensor]| {
         AdamW::new(vec![
             ParamGroup::new("g0", vec![("p0".into(), p[0].clone()), ("p1".into(), p[1].clone())]).lr(0.5),
             ParamGroup::new("g1", vec![("p2".into(), p[2].clone())]).lr(0.25),
@@ -307,19 +303,17 @@ fn mixed_step_adamw_and_amp_layers_gpu() {
         .unwrap()
     };
     let (mut oac, mut oag) = (mk_ma(&ac), mk_ma(&ag));
-    let mut g_seed_c = Grads::default();
-    g_seed_c.insert(&ac[1], Tensor::full([8], 0.4f32));
-    let mut g_seed_g = Grads::default();
-    g_seed_g.insert(&ag[1], to_dev(&Tensor::full([8], 0.4f32), dev));
+    let (g_seed_c, g_seed_g) =
+        paired_grads(&ac, &ag, dev, |i, _| (i == 1).then(|| Tensor::full([8], 0.4f32)));
     oac.step(&g_seed_c).unwrap();
     oag.step(&g_seed_g).unwrap();
     assert_eq!((oag.param_step(0, 0), oag.param_step(0, 1)), (Some(0), Some(1)));
-    let (mut g_al_c, mut g_al_g) = (Grads::default(), Grads::default());
-    g_al_c.insert(&ac[0], Tensor::full([8], 1.0f32));
-    g_al_c.insert(&ac[1], Tensor::full([8], -0.3f32));
+    let (mut g_al_c, mut g_al_g) = paired_grads(&ac, &ag, dev, |i, _| match i {
+        0 => Some(Tensor::full([8], 1.0f32)),
+        1 => Some(Tensor::full([8], -0.3f32)),
+        _ => None,
+    });
     g_al_c.insert(&ac[2], ac[0].clone());
-    g_al_g.insert(&ag[0], to_dev(&Tensor::full([8], 1.0f32), dev));
-    g_al_g.insert(&ag[1], to_dev(&Tensor::full([8], -0.3f32), dev));
     g_al_g.insert(&ag[2], ag[0].clone());
     oac.step(&g_al_c).unwrap();
     oag.step(&g_al_g).unwrap();
@@ -346,12 +340,17 @@ fn mixed_step_adamw_and_amp_layers_gpu() {
         f()
     };
 
-    // Linear::bias under AMP + cached F16 shadow invalidation on in-place update.
-    let lin = Linear::from_tensors(
-        to_gpu_leaf(&Tensor::full([4, 4], 0.25f32), dev),
-        Some(gpu_zeros(&[4], dev).requires_grad_()),
-    )
-    .unwrap();
+    // Linear::bias under AMP + cached F16 shadow invalidation + partial requires_grad backward.
+    let mk_lin = |w_rg: bool, b_rg: bool| {
+        let w = to_dev(&Tensor::full([4, 4], 0.25f32), dev);
+        let b = gpu_zeros(&[4], dev);
+        Linear::from_tensors(
+            if w_rg { w.requires_grad_() } else { w },
+            Some(if b_rg { b.requires_grad_() } else { b }),
+        )
+        .unwrap()
+    };
+    let lin = mk_lin(true, true);
     let (x, g_up) =
         (to_f16(&Tensor::ones([16, 4])).detach().requires_grad_(), to_f16(&Tensor::full([16, 4], 8192.0f32)));
     let y = in_amp(&|| lin.forward(&x).unwrap());
@@ -376,17 +375,10 @@ fn mixed_step_adamw_and_amp_layers_gpu() {
     let y_post = in_amp(&|| lin.forward(&x_ng).unwrap()).to_dtype(DType::F32).unwrap();
     assert!(f32s(&y_pre).iter().zip(&f32s(&y_post)).all(|(a, b)| ((b - a) - 10.0).abs() < 5e-2));
 
-    // Partial requires_grad AMP Linear backward: frozen bias (lin_no_b) and bias-only (lin_only_b).
-    let lin_no_b =
-        Linear::from_tensors(to_gpu_leaf(&Tensor::full([4, 4], 0.25f32), dev), Some(gpu_zeros(&[4], dev)))
-            .unwrap();
+    let lin_no_b = mk_lin(true, false);
     let g_nb = in_amp(&|| lin_no_b.forward(&x).unwrap()).backward_with(&g_up).unwrap();
     assert!(g_nb.get(lin_no_b.bias.as_ref().unwrap()).is_none() && g_nb.get(&lin_no_b.weight).is_some());
-    let lin_only_b = Linear::from_tensors(
-        to_dev(&Tensor::full([4, 4], 0.25f32), dev),
-        Some(gpu_zeros(&[4], dev).requires_grad_()),
-    )
-    .unwrap();
+    let lin_only_b = mk_lin(false, true);
     let g_ob = in_amp(&|| lin_only_b.forward(&x_ng).unwrap()).backward_with(&g_up).unwrap();
     let gb_only = g_ob.get(lin_only_b.bias.as_ref().unwrap()).unwrap();
     assert!(
