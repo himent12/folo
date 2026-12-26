@@ -7,7 +7,7 @@ use crate::image::is_image_path;
 use crate::world::dataset::parse_steps_jsonl;
 use crate::world::manifest::{FrameCodec, WORLD_MANIFEST_FILE, WorldManifest, WorldStorage};
 use crate::world::scene_cut::{SceneCutConfig, SceneCutDetector};
-use crate::world::shard::{FepShard, fnv1a_update};
+use crate::world::shard::{self, FepShard, fnv1a_update};
 use crate::world::types::ActionSpace;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -322,6 +322,100 @@ impl<'a> CheckCtx<'a> {
         }
     }
 
+    // Read and hash one frame at a time. Only packed frames have a declared codec and dimensions.
+    fn check_frames<'p, B: AsRef<[u8]>, E: std::fmt::Display>(
+        &mut self,
+        ep_id: &str,
+        episode_path: &Path,
+        packed: Option<(FrameCodec, u32, u32)>,
+        frames: impl Iterator<Item = (&'p Path, Result<B, E>)>,
+    ) -> u64 {
+        if let Some(det) = &mut self.cut_detector {
+            det.reset();
+        }
+        let mut cuts = Vec::new();
+        let mut hash = shard::FNV_OFFSET_BASIS;
+        let verify = self.opts.verify_frames;
+        let need_pixels = verify || self.cut_detector.is_some();
+        for (index, (file, bytes)) in frames.enumerate() {
+            self.report.frames_checked += 1;
+            // Read failures always count as corruption. Decode failures only do so during verification.
+            let mut skip = |error: &dyn std::fmt::Display, reason: &str, corrupt: bool| {
+                if corrupt {
+                    let message = if packed.is_some() {
+                        format!("episode `{ep_id}` frame {index}: {error}")
+                    } else {
+                        error.to_string()
+                    };
+                    self.push(WorldCheckKind::CorruptFrame, Some(ep_id), file, message, None);
+                }
+                if let Some(det) = &mut self.cut_detector {
+                    det.reset();
+                    self.push(
+                        WorldCheckKind::Other,
+                        Some(ep_id),
+                        file,
+                        format!("episode `{ep_id}` frame {index}: scene-cut check skipped {reason} frame ({error})"),
+                        None,
+                    );
+                }
+            };
+            let bytes = match bytes {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    skip(&e, "unreadable", true);
+                    continue;
+                }
+            };
+            let raw = bytes.as_ref();
+            hash = fnv1a_update(hash, raw);
+            if !need_pixels {
+                continue;
+            }
+            let image;
+            let (width, height, pixels) = if let Some((FrameCodec::RawRgb24, w, h)) = packed {
+                if let Err(e) = shard::validate_raw_frame(raw, w, h) {
+                    skip(&e, "malformed", verify);
+                    continue;
+                }
+                (w, h, raw)
+            } else {
+                let decoded = match packed {
+                    Some((codec, w, h)) => shard::decode_frame_bytes(raw, codec, w, h),
+                    None => crate::image::decode(raw),
+                };
+                image = match decoded {
+                    Ok(img) => img,
+                    Err(e) => {
+                        skip(&e, "unreadable", verify);
+                        continue;
+                    }
+                };
+                (image.width, image.height, image.data.as_slice())
+            };
+            if let Some(det) = &mut self.cut_detector {
+                match det.push_rgb24(width, height, pixels) {
+                    Ok(Some(_)) => cuts.push(index),
+                    Ok(None) => {}
+                    Err(e) => {
+                        // A size change starts a new sequence at this frame, without renumbering cuts.
+                        det.reset();
+                        let _ = det.push_rgb24(width, height, pixels);
+                        self.push(
+                            WorldCheckKind::Other,
+                            Some(ep_id),
+                            file,
+                            format!("episode `{ep_id}` frame {index}: scene-cut check reset ({e})"),
+                            None,
+                        );
+                    }
+                }
+            }
+        }
+        self.report_scene_cuts(ep_id, episode_path, &cuts);
+        hash
+    }
+
     fn check_packed_shard(&mut self, path: &Path) {
         let shard = match FepShard::open(path) {
             Ok(s) => s,
@@ -365,211 +459,32 @@ impl<'a> CheckCtx<'a> {
                     continue;
                 }
             };
-            let ep_id = block.id.to_string();
+            let ep_id = block.id;
             self.report.episodes_checked += 1;
-            self.record_id_dupes(&ep_id, path);
+            self.record_id_dupes(ep_id, path);
+            let packed = (shard.header().codec, block.width, block.height);
+            let frames = (0..block.num_frames).map(|i| (path, block.frame_bytes(i)));
+            let mut content_hash = self.check_frames(ep_id, path, Some(packed), frames);
 
-            if let Some(det) = self.cut_detector.as_mut() {
-                det.reset();
-            }
-            let codec = shard.header().codec;
-            let mut ep_cuts = Vec::new();
-            let mut content_hash = 0xcbf2_9ce4_8422_2325u64;
-            for f in 0..block.num_frames {
-                self.report.frames_checked += 1;
-                match block.frame_bytes(f) {
-                    Ok(raw) => {
-                        content_hash = fnv1a_update(content_hash, raw);
-                        let need_cut = self.cut_detector.is_some();
-                        if self.opts.verify_frames || need_cut {
-                            if codec == FrameCodec::RawRgb24 {
-                                let expected = (block.width as usize)
-                                    .checked_mul(block.height as usize)
-                                    .and_then(|n| n.checked_mul(3));
-                                let raw_err = match expected {
-                                    None => Some("raw frame dimensions overflow".to_string()),
-                                    Some(exp) if raw.len() != exp => Some(format!(
-                                        "raw rgb24 frame has {} bytes, expected {exp} ({}x{}x3)",
-                                        raw.len(),
-                                        block.width,
-                                        block.height
-                                    )),
-                                    Some(_) => None,
-                                };
-                                if let Some(err_msg) = raw_err {
-                                    if self.opts.verify_frames {
-                                        self.push(
-                                            WorldCheckKind::CorruptFrame,
-                                            Some(&ep_id),
-                                            path,
-                                            format!("episode `{ep_id}` frame {f}: {err_msg}"),
-                                            None,
-                                        );
-                                    }
-                                    if let Some(det) = self.cut_detector.as_mut() {
-                                        det.reset();
-                                        self.push(
-                                            WorldCheckKind::Other,
-                                            Some(&ep_id),
-                                            path,
-                                            format!(
-                                                "episode `{ep_id}` frame {f}: scene-cut check skipped malformed frame ({err_msg})"
-                                            ),
-                                            None,
-                                        );
-                                    }
-                                } else {
-                                    let cut_err = if let Some(det) = self.cut_detector.as_mut() {
-                                        match det.push_rgb24(block.width, block.height, raw) {
-                                            Ok(Some(_)) => {
-                                                ep_cuts.push(f);
-                                                None
-                                            }
-                                            Ok(None) => None,
-                                            Err(e) => {
-                                                det.reset();
-                                                let _ = det.push_rgb24(block.width, block.height, raw);
-                                                Some(e.to_string())
-                                            }
-                                        }
-                                    } else {
-                                        None
-                                    };
-                                    if let Some(err_msg) = cut_err {
-                                        self.push(
-                                            WorldCheckKind::Other,
-                                            Some(&ep_id),
-                                            path,
-                                            format!(
-                                                "episode `{ep_id}` frame {f}: scene-cut check reset ({err_msg})"
-                                            ),
-                                            None,
-                                        );
-                                    }
-                                }
-                            } else {
-                                match crate::world::shard::decode_frame_bytes(
-                                    raw,
-                                    codec,
-                                    block.width,
-                                    block.height,
-                                ) {
-                                    Ok(img) => {
-                                        let cut_err = if let Some(det) = self.cut_detector.as_mut() {
-                                            match det.push(&img) {
-                                                Ok(Some(_)) => {
-                                                    ep_cuts.push(f);
-                                                    None
-                                                }
-                                                Ok(None) => None,
-                                                Err(e) => {
-                                                    det.reset();
-                                                    let _ = det.push(&img);
-                                                    Some(e.to_string())
-                                                }
-                                            }
-                                        } else {
-                                            None
-                                        };
-                                        if let Some(err_msg) = cut_err {
-                                            self.push(
-                                                WorldCheckKind::Other,
-                                                Some(&ep_id),
-                                                path,
-                                                format!(
-                                                    "episode `{ep_id}` frame {f}: scene-cut check reset ({err_msg})"
-                                                ),
-                                                None,
-                                            );
-                                        }
-                                    }
-                                    Err(e) => {
-                                        if self.opts.verify_frames {
-                                            self.push(
-                                                WorldCheckKind::CorruptFrame,
-                                                Some(&ep_id),
-                                                path,
-                                                format!("episode `{ep_id}` frame {f}: {e}"),
-                                                None,
-                                            );
-                                        }
-                                        if let Some(det) = self.cut_detector.as_mut() {
-                                            det.reset();
-                                            self.push(
-                                                WorldCheckKind::Other,
-                                                Some(&ep_id),
-                                                path,
-                                                format!(
-                                                    "episode `{ep_id}` frame {f}: scene-cut check skipped unreadable frame ({e})"
-                                                ),
-                                                None,
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        self.push(
-                            WorldCheckKind::CorruptFrame,
-                            Some(&ep_id),
-                            path,
-                            format!("episode `{ep_id}` frame {f}: {e}"),
-                            None,
-                        );
-                        if let Some(det) = self.cut_detector.as_mut() {
-                            det.reset();
-                            self.push(
-                                WorldCheckKind::Other,
-                                Some(&ep_id),
-                                path,
-                                format!(
-                                    "episode `{ep_id}` frame {f}: scene-cut check skipped unreadable frame ({e})"
-                                ),
-                                None,
-                            );
-                        }
-                    }
-                }
-            }
-            self.report_scene_cuts(&ep_id, path, &ep_cuts);
-
-            let disc = block.discrete_actions().unwrap_or_else(|e| {
+            let mut invalid = |field: &str, error: crate::DataError| {
                 self.push(
                     WorldCheckKind::CorruptEpisode,
-                    Some(&ep_id),
+                    Some(ep_id),
                     path,
-                    format!("episode `{ep_id}` discrete actions: {e}"),
+                    format!("episode `{ep_id}` {field}: {error}"),
                     None,
                 );
-                Vec::new()
-            });
-            let cont = block.continuous_actions().unwrap_or_else(|e| {
-                self.push(
-                    WorldCheckKind::CorruptEpisode,
-                    Some(&ep_id),
-                    path,
-                    format!("episode `{ep_id}` continuous actions: {e}"),
-                    None,
-                );
-                Vec::new()
-            });
-            let rewards = block.rewards().unwrap_or_else(|e| {
-                self.push(
-                    WorldCheckKind::CorruptEpisode,
-                    Some(&ep_id),
-                    path,
-                    format!("episode `{ep_id}` rewards: {e}"),
-                    None,
-                );
-                None
-            });
+            };
+            let disc =
+                block.discrete_actions().map_err(|e| invalid("discrete actions", e)).unwrap_or_default();
+            let cont =
+                block.continuous_actions().map_err(|e| invalid("continuous actions", e)).unwrap_or_default();
+            let rewards = block.rewards().map_err(|e| invalid("rewards", e)).unwrap_or_default();
             if let Err(e) = block.dones() {
-                self.push(WorldCheckKind::InvalidDoneFlag, Some(&ep_id), path, e.to_string(), None);
+                self.push(WorldCheckKind::InvalidDoneFlag, Some(ep_id), path, e.to_string(), None);
             }
-            self.validate_transitions(&ep_id, path, &disc, &cont, rewards.as_deref(), &mut content_hash);
-            self.record_content_leak(content_hash, &ep_id, path);
+            self.validate_transitions(ep_id, path, &disc, &cont, rewards.as_deref(), &mut content_hash);
+            self.record_content_leak(content_hash, ep_id, path);
         }
     }
 
@@ -630,17 +545,17 @@ impl<'a> CheckCtx<'a> {
         };
 
         for ep_dir in ep_dirs {
-            let ep_id = ep_dir.file_name().and_then(|s| s.to_str()).unwrap_or("?").to_string();
+            let ep_id = ep_dir.file_name().and_then(|s| s.to_str()).unwrap_or("?");
             if let Err(e) = crate::guard::check(&ep_dir) {
-                self.push(WorldCheckKind::CorruptEpisode, Some(&ep_id), &ep_dir, e.to_string(), None);
+                self.push(WorldCheckKind::CorruptEpisode, Some(ep_id), &ep_dir, e.to_string(), None);
                 continue;
             }
             self.report.episodes_checked += 1;
-            self.record_id_dupes(&ep_id, &ep_dir);
+            self.record_id_dupes(ep_id, &ep_dir);
 
             let frames_dir = ep_dir.join("frames");
             if let Err(e) = crate::guard::check(&frames_dir) {
-                self.push(WorldCheckKind::CorruptEpisode, Some(&ep_id), &frames_dir, e.to_string(), None);
+                self.push(WorldCheckKind::CorruptEpisode, Some(ep_id), &frames_dir, e.to_string(), None);
                 continue;
             }
             let mut frames: Vec<PathBuf> = std::fs::read_dir(&frames_dir)
@@ -654,115 +569,18 @@ impl<'a> CheckCtx<'a> {
             if frames.len() < 2 {
                 self.push(
                     WorldCheckKind::TooFewFrames,
-                    Some(&ep_id),
+                    Some(ep_id),
                     &frames_dir,
                     format!("episode `{ep_id}` has {} frames (need >= 2)", frames.len()),
                     None,
                 );
                 continue;
             }
-            if let Some(det) = self.cut_detector.as_mut() {
-                det.reset();
-            }
-            let mut ep_cuts = Vec::new();
-            let mut content_hash = 0xcbf2_9ce4_8422_2325u64;
-            for (frame_idx, f) in frames.iter().enumerate() {
-                self.report.frames_checked += 1;
-                if let Err(e) = crate::guard::check(f) {
-                    self.push(WorldCheckKind::CorruptFrame, Some(&ep_id), f, e.to_string(), None);
-                    if let Some(det) = self.cut_detector.as_mut() {
-                        det.reset();
-                        self.push(
-                            WorldCheckKind::Other,
-                            Some(&ep_id),
-                            f,
-                            format!(
-                                "episode `{ep_id}` frame {frame_idx}: scene-cut check skipped unreadable frame ({e})"
-                            ),
-                            None,
-                        );
-                    }
-                    continue;
-                }
-                match std::fs::read(f) {
-                    Ok(raw) => {
-                        content_hash = fnv1a_update(content_hash, &raw);
-                        let need_cut = self.cut_detector.is_some();
-                        if self.opts.verify_frames || need_cut {
-                            match crate::image::decode(&raw) {
-                                Ok(img) => {
-                                    let cut_err = if let Some(det) = self.cut_detector.as_mut() {
-                                        match det.push(&img) {
-                                            Ok(Some(_)) => {
-                                                ep_cuts.push(frame_idx);
-                                                None
-                                            }
-                                            Ok(None) => None,
-                                            Err(e) => {
-                                                det.reset();
-                                                let _ = det.push(&img);
-                                                Some(e.to_string())
-                                            }
-                                        }
-                                    } else {
-                                        None
-                                    };
-                                    if let Some(err_msg) = cut_err {
-                                        self.push(
-                                            WorldCheckKind::Other,
-                                            Some(&ep_id),
-                                            f,
-                                            format!(
-                                                "episode `{ep_id}` frame {frame_idx}: scene-cut check reset ({err_msg})"
-                                            ),
-                                            None,
-                                        );
-                                    }
-                                }
-                                Err(e) => {
-                                    if self.opts.verify_frames {
-                                        self.push(
-                                            WorldCheckKind::CorruptFrame,
-                                            Some(&ep_id),
-                                            f,
-                                            e.to_string(),
-                                            None,
-                                        );
-                                    }
-                                    if let Some(det) = self.cut_detector.as_mut() {
-                                        det.reset();
-                                        self.push(
-                                            WorldCheckKind::Other,
-                                            Some(&ep_id),
-                                            f,
-                                            format!(
-                                                "episode `{ep_id}` frame {frame_idx}: scene-cut check skipped unreadable frame ({e})"
-                                            ),
-                                            None,
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        self.push(WorldCheckKind::CorruptFrame, Some(&ep_id), f, e.to_string(), None);
-                        if let Some(det) = self.cut_detector.as_mut() {
-                            det.reset();
-                            self.push(
-                                WorldCheckKind::Other,
-                                Some(&ep_id),
-                                f,
-                                format!(
-                                    "episode `{ep_id}` frame {frame_idx}: scene-cut check skipped unreadable frame ({e})"
-                                ),
-                                None,
-                            );
-                        }
-                    }
-                }
-            }
-            self.report_scene_cuts(&ep_id, &ep_dir, &ep_cuts);
+            let raw_frames = frames.iter().map(|f| {
+                let bytes = crate::guard::check(f).and_then(|()| std::fs::read(f));
+                (f.as_path(), bytes)
+            });
+            let mut content_hash = self.check_frames(ep_id, &ep_dir, None, raw_frames);
             let steps_path = ep_dir.join("steps.jsonl");
             match parse_steps_jsonl(
                 &steps_path,
@@ -773,14 +591,14 @@ impl<'a> CheckCtx<'a> {
             ) {
                 Ok(tr) => {
                     self.validate_transitions(
-                        &ep_id,
+                        ep_id,
                         &steps_path,
                         &tr.actions_discrete,
                         &tr.actions_continuous,
                         tr.rewards.as_deref(),
                         &mut content_hash,
                     );
-                    self.record_content_leak(content_hash, &ep_id, &ep_dir);
+                    self.record_content_leak(content_hash, ep_id, &ep_dir);
                 }
                 Err(e) => {
                     let msg = e.to_string();
@@ -789,7 +607,7 @@ impl<'a> CheckCtx<'a> {
                     } else {
                         WorldCheckKind::CorruptEpisode
                     };
-                    self.push(kind, Some(&ep_id), &steps_path, msg, None);
+                    self.push(kind, Some(ep_id), &steps_path, msg, None);
                 }
             }
         }
