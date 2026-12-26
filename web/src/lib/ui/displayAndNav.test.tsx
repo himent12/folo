@@ -230,6 +230,56 @@ describe('TileGrid', () => {
     expect(scroll).not.toHaveBeenCalled();
   });
 
+  it('keeps focus and Enter on the same image when an overscan cell is reused', async () => {
+    const g = setupGridEnv(), onopen = vi.fn(), { target } = g.mountGrid({ directional: true, onopen });
+    const scroll = vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
+    const cell = (i: number) => target.querySelector<HTMLElement>(`[data-i="${i}"]`)!;
+    const original = cell(4);
+    original.focus();
+    await g.scrollToTop(-304);
+    expect(document.activeElement).toBe(original);
+    g.setWidth(500);
+    window.dispatchEvent(new Event('resize'));
+    await vi.advanceTimersByTimeAsync(20);
+    expect(original).toBe(cell(2));
+    expect(document.activeElement).toBe(cell(4));
+    expect(cell(4).tabIndex).toBe(0);
+    expect(scroll).not.toHaveBeenCalled();
+    fireKey(document.activeElement!, 'Enter');
+    expect(onopen).toHaveBeenCalledWith(4);
+  });
+
+  it('drops focus from a recycled cell when the original image is no longer mounted', async () => {
+    const g = setupGridEnv(), onopen = vi.fn(), { target } = g.mountGrid({ directional: true, onopen });
+    const scroll = vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
+    await g.scrollToTop(-300);
+    const original = target.querySelector<HTMLElement>('[data-i="16"]')!;
+    original.focus();
+    await g.scrollToTop(0);
+    expect(document.activeElement).toBe(original);
+    g.setWidth(500);
+    window.dispatchEvent(new Event('resize'));
+    await vi.advanceTimersByTimeAsync(20);
+    expect(original.dataset.i).toBe('8');
+    expect(target.querySelector('[data-i="16"]')).toBeNull();
+    expect(document.activeElement).toBe(document.body);
+    fireKey(document.activeElement!, 'Enter');
+    expect(onopen).not.toHaveBeenCalled();
+    expect(scroll).not.toHaveBeenCalled();
+  });
+
+  it('respects a scroll past the focused row in the same frame as a height change', async () => {
+    const g = setupGridEnv(), { target } = g.mountGrid({ directional: true });
+    const scroll = vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
+    const cell = target.querySelector<HTMLElement>('[data-i="4"]')!;
+    cell.focus();
+    g.setHeight(560);
+    window.dispatchEvent(new Event('resize'));
+    await g.scrollToTop(-304);
+    expect(document.activeElement).toBe(cell);
+    expect(scroll).not.toHaveBeenCalled();
+  });
+
   it('handles directional overscan, clamping, rAF scroll/resize coalescing, toolbar caching, and stable tabIdx', async () => {
     const g = setupGridEnv(), tb = hostEl('div'); tb.className = 'toolbar';
     const qsSpy = vi.spyOn(document, 'querySelector'), cafSpy = vi.spyOn(window, 'cancelAnimationFrame');

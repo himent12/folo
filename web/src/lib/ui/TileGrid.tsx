@@ -28,6 +28,7 @@ const MIN = { s: 112, m: 172, l: 248 } as const, GAP = 8;
 export default function TileGrid(props: TileGridProps) {
   let el: HTMLDivElement | undefined, toolbarEl: Element | null = null, toolbarSel = '';
   let lastScrollY = typeof window !== 'undefined' ? window.scrollY : 0;
+  let scrolledDuringResize = false;
   const width = signal(0), top = signal(0), head = signal(0), vh = signal(800), focusIdx = signal(0), scrollDir = signal<-1 | 0 | 1>(0), scrollSeq = signal(0);
 
   const safeAspect = computed(() => (Number.isFinite(props.aspect) && props.aspect > 0 ? Math.max(0.1, props.aspect) : 4 / 3));
@@ -58,6 +59,9 @@ export default function TileGrid(props: TileGridProps) {
     if (!el) return;
     const nextWidth = el.clientWidth, nextTop = el.getBoundingClientRect().top, nextScrollY = window.scrollY;
     const tb = resolveToolbar(), nextHead = tb ? Math.max(0, tb.getBoundingClientRect().bottom) : 0, nextVh = window.innerHeight;
+    // Mobile browser chrome can resize the viewport in the same frame as a scroll.
+    scrolledDuringResize = fromScroll && (nextScrollY !== lastScrollY || nextTop !== top.peek())
+      && (nextWidth !== width.peek() || nextVh !== vh.peek());
     batch(() => {
       if (fromScroll) {
         const dy = nextScrollY - lastScrollY;
@@ -101,6 +105,8 @@ export default function TileGrid(props: TileGridProps) {
     cb?.(lo, hi, visLo, visHi);
   });
 
+  const cellAt = (i: number) => el?.querySelector<HTMLElement>(`[data-i="${i}"]`);
+
   async function moveTo(i: number) {
     if (!el || !props.total) return;
     const j = Math.max(0, Math.min(props.total - 1, i));
@@ -112,24 +118,28 @@ export default function TileGrid(props: TileGridProps) {
     else if (rowTop + cellH.peek() - window.scrollY > foot) (window.scrollTo({ top: rowTop + cellH.peek() - foot }), (scrolled = true));
     measure(scrolled);
     await tick();
-    el.querySelector<HTMLElement>(`[data-i="${j}"]`)?.focus({ preventScroll: true });
+    cellAt(j)?.focus({ preventScroll: true });
   }
   // A narrower grid can reuse the focused cell. A shorter viewport can remove its row.
-  // Before rows update, lastRange still describes the previous viewport. Leave tiles
-  // the user scrolled past in overscan alone, even if they still have DOM focus.
-  let refocus = false;
+  // Preserve the image in either case, but only scroll to a previously visible tile.
+  let refocus: { cell: HTMLElement; i: number; reveal: boolean } | undefined;
   effect.pre(() => {
     void cols.get(); void rowH.get(); void vh.get();
-    const active = document.activeElement, i = focusIdx.peek();
-    refocus = !!lastRange && i >= lastRange[2] && i < lastRange[3]
-      && !!active?.matches('[role="gridcell"]') && !!el?.contains(active);
+    const cell = document.activeElement, i = focusIdx.peek();
+    if (!(cell instanceof HTMLElement) || !cell.matches('[role="gridcell"]') || !el?.contains(cell)) return;
+    const reveal = !scrolledDuringResize && !!lastRange && i >= lastRange[2] && i < lastRange[3];
+    refocus = { cell, i, reveal };
   });
   effect(() => {
     void cols.get(); void rowH.get(); void vh.get();
     if (!refocus) return;
-    refocus = false;
-    if (document.activeElement === document.body || el?.contains(document.activeElement))
-      untrack(() => void moveTo(focusIdx.peek()));
+    const { cell, i, reveal } = refocus;
+    refocus = undefined;
+    if (document.activeElement !== document.body && document.activeElement !== cell) return;
+    if (reveal) return untrack(() => void moveTo(i));
+    const target = cellAt(i);
+    if (target) target.focus({ preventScroll: true });
+    else cell.blur(); // The old node may now represent a different image.
   });
   effect(() => { if (props.reveal) untrack(() => void moveTo(props.reveal!.i)); });
 
