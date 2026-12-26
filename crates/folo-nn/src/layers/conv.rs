@@ -3,6 +3,7 @@
 use folo_core::rng::Rng;
 use folo_core::{Conv2dParams, DType, Tensor};
 
+use super::config_setters;
 use crate::init;
 use crate::module::{Forward, Module, TensorKind};
 use crate::{Error, Result};
@@ -26,18 +27,6 @@ pub struct Conv2dConfig {
     pub groups: usize,
     /// Whether the conv has a bias.
     pub bias: bool,
-}
-
-macro_rules! config_setters {
-    ($( $(#[$attr:meta])* $name:ident: $ty:ty; )*) => {
-        $(
-            $(#[$attr])*
-            pub fn $name(mut self, v: $ty) -> Self {
-                self.$name = v;
-                self
-            }
-        )*
-    };
 }
 
 impl Conv2dConfig {

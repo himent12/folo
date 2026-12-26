@@ -87,106 +87,104 @@ fn write_raw_single_tensor(
     std::fs::write(path, raw).unwrap();
 }
 
+fn write_net(dir: &TestDir, name: &str, meta: &Metadata, w: Vec<f32>, b: Vec<f32>, steps: i64) -> PathBuf {
+    let path = dir.join(name);
+    save_weights(&path, meta, &SimpleNet::new(w, b, steps)).unwrap();
+    path
+}
+
+fn assert_net_vals(file: &ModelFile, want_w: &[f32], want_b: &[f32], want_steps: Option<i64>) {
+    let w = file.tensor("layer.weight").unwrap().to_vec::<f32>().unwrap();
+    let b = file.tensor("layer.bias").unwrap().to_vec::<f32>().unwrap();
+    for (got, want) in w.iter().zip(want_w).chain(b.iter().zip(want_b)) {
+        assert!((got - want).abs() < 1e-6, "got {got}, want {want}");
+    }
+    if let Some(s) = want_steps {
+        assert_eq!(file.tensor("layer.num_batches_tracked").unwrap().item::<i64>().unwrap(), s);
+    }
+}
+
+fn soup_pair_err(a: &Path, b: &Path, out: &Path, opts: &SoupOptions, needle: &str) {
+    let err = soup_files(&[(a.to_path_buf(), 1.0), (b.to_path_buf(), 1.0)], out, opts).unwrap_err();
+    assert!(err.to_string().contains(needle), "expected `{needle}` in `{err}`");
+}
+
 #[test]
 fn uniform_two_way_and_weighted_three_way_math() {
     let dir = TestDir::new("soup-math");
     let meta = detect_meta("n", &["cat", "dog"]);
-    let a_path = dir.join("a.folo");
-    let b_path = dir.join("b.folo");
-    let c_path = dir.join("c.folo");
+    let a = write_net(&dir, "a.folo", &meta, vec![1.0, 2.0, 3.0, 4.0], vec![10.0, -2.0], 10);
+    let b = write_net(&dir, "b.folo", &meta, vec![5.0, 6.0, 7.0, 8.0], vec![20.0, 6.0], 25);
+    let c = write_net(&dir, "c.folo", &meta, vec![9.0, 14.0, 19.0, 24.0], vec![40.0, 14.0], 15);
 
-    let a = SimpleNet::new(vec![1.0, 2.0, 3.0, 4.0], vec![10.0, -2.0], 10);
-    let b = SimpleNet::new(vec![5.0, 6.0, 7.0, 8.0], vec![20.0, 6.0], 25);
-    let c = SimpleNet::new(vec![9.0, 14.0, 19.0, 24.0], vec![40.0, 14.0], 15);
-    save_weights(&a_path, &meta, &a).unwrap();
-    save_weights(&b_path, &meta, &b).unwrap();
-    save_weights(&c_path, &meta, &c).unwrap();
-
-    // 2-way uniform soup.
     let out2 = dir.join("soup2.folo");
-    let s2 =
-        soup_files(&[(a_path.clone(), 1.0), (b_path.clone(), 1.0)], &out2, &SoupOptions::default()).unwrap();
-    assert_eq!(s2.weights, vec![0.5, 0.5]);
-    assert_eq!(s2.sources, vec![Source::Model, Source::Model]);
-    assert_eq!((s2.float_tensors, s2.non_float_tensors, s2.tensors_written), (2, 1, 3));
-    assert!(!s2.fused);
+    let s2 = soup_files(&[(a.clone(), 1.0), (b.clone(), 1.0)], &out2, &SoupOptions::default()).unwrap();
+    assert_eq!(
+        (&s2.weights, &s2.sources, s2.float_tensors, s2.non_float_tensors, s2.tensors_written, s2.fused),
+        (&vec![0.5, 0.5], &vec![Source::Model, Source::Model], 2, 1, 3, false)
+    );
     assert!(s2.bytes > 0);
-
     let opened = ModelFile::open(&out2).unwrap();
-    assert_eq!(opened.metadata().kind, FileKind::Weights);
-    assert_eq!(opened.metadata().classes, vec!["cat", "dog"]);
-    assert_eq!(opened.metadata().imgsz, 640);
+    assert_eq!(
+        (opened.metadata().kind, opened.metadata().classes.as_slice(), opened.metadata().imgsz),
+        (FileKind::Weights, &["cat".to_string(), "dog".to_string()][..], 640)
+    );
     assert!(opened.metadata().extra.contains_key("folo.soup"));
-    assert_eq!(opened.tensor("layer.weight").unwrap().to_vec::<f32>().unwrap(), [3.0, 4.0, 5.0, 6.0]);
-    assert_eq!(opened.tensor("layer.bias").unwrap().to_vec::<f32>().unwrap(), [15.0, 2.0]);
-    assert_eq!(opened.tensor("layer.num_batches_tracked").unwrap().item::<i64>().unwrap(), 25);
+    assert_net_vals(&opened, &[3.0, 4.0, 5.0, 6.0], &[15.0, 2.0], Some(25));
 
-    // 3-way weighted soup with unnormalized weights (1, 2, 1) -> (0.25, 0.5, 0.25).
     let out3 = dir.join("soup3.folo");
-    let s3 =
-        soup_files(&[(a_path, 1.0), (b_path, 2.0), (c_path, 1.0)], &out3, &SoupOptions::default()).unwrap();
+    let s3 = soup_files(&[(a, 1.0), (b, 2.0), (c, 1.0)], &out3, &SoupOptions::default()).unwrap();
     assert_eq!(s3.weights, vec![0.25, 0.5, 0.25]);
-    let opened3 = ModelFile::open(&out3).unwrap();
-    let w3 = opened3.tensor("layer.weight").unwrap().to_vec::<f32>().unwrap();
-    let b3 = opened3.tensor("layer.bias").unwrap().to_vec::<f32>().unwrap();
-    for (got, want) in w3.iter().zip(&[5.0f32, 7.0, 9.0, 11.0]) {
-        assert!((got - want).abs() < 1e-6, "got {got}, want {want}");
-    }
-    for (got, want) in b3.iter().zip(&[22.5f32, 6.0]) {
-        assert!((got - want).abs() < 1e-6, "got {got}, want {want}");
-    }
-    assert_eq!(opened3.tensor("layer.num_batches_tracked").unwrap().item::<i64>().unwrap(), 25);
+    assert_net_vals(&ModelFile::open(&out3).unwrap(), &[5.0, 7.0, 9.0, 11.0], &[22.5, 6.0], Some(25));
 }
 
 #[test]
 fn ema_preference_mixed_ema_plain_and_bf16_f16_support() {
     let dir = TestDir::new("soup-ema-dtypes");
     let meta = detect_meta("n", &["obj"]);
-    let c1 = dir.join("c1.folo");
-    let c2 = dir.join("c2.folo");
-    let plain = dir.join("plain.folo");
+    let (c1, c2) = (dir.join("c1.folo"), dir.join("c2.folo"));
+    write_ckpt(
+        &c1,
+        &meta,
+        &SimpleNet::new(vec![0.0; 4], vec![0.0; 2], 5),
+        Some(&SimpleNet::new(vec![10.0; 4], vec![20.0; 2], 5)),
+    );
+    write_ckpt(
+        &c2,
+        &meta,
+        &SimpleNet::new(vec![2.0; 4], vec![4.0; 2], 8),
+        Some(&SimpleNet::new(vec![30.0; 4], vec![40.0; 2], 8)),
+    );
+    let plain = write_net(&dir, "plain.folo", &meta, vec![50.0; 4], vec![60.0; 2], 12);
 
-    let live1 = SimpleNet::new(vec![0.0; 4], vec![0.0; 2], 5);
-    let ema1 = SimpleNet::new(vec![10.0; 4], vec![20.0; 2], 5);
-    let live2 = SimpleNet::new(vec![2.0; 4], vec![4.0; 2], 8);
-    let ema2 = SimpleNet::new(vec![30.0; 4], vec![40.0; 2], 8);
-    let plain_net = SimpleNet::new(vec![50.0; 4], vec![60.0; 2], 12);
-    write_ckpt(&c1, &meta, &live1, Some(&ema1));
-    write_ckpt(&c2, &meta, &live2, Some(&ema2));
-    save_weights(&plain, &meta, &plain_net).unwrap();
+    for (name, inputs, opts, want_src, want_w, want_b, want_steps) in [
+        ("ema.folo", [&c1, &c2], SoupOptions::default(), [Source::Ema, Source::Ema], 20.0, 30.0, Some(8)),
+        (
+            "mix_ema_plain.folo",
+            [&c1, &plain],
+            SoupOptions::default(),
+            [Source::Ema, Source::Model],
+            30.0,
+            40.0,
+            Some(12),
+        ),
+        (
+            "live.folo",
+            [&c1, &c2],
+            SoupOptions { use_ema: false, fuse_bn: false },
+            [Source::Model, Source::Model],
+            1.0,
+            2.0,
+            None,
+        ),
+    ] {
+        let out = dir.join(name);
+        let s = soup_files(&[(inputs[0].clone(), 1.0), (inputs[1].clone(), 1.0)], &out, &opts).unwrap();
+        assert_eq!(s.sources, want_src);
+        assert_net_vals(&ModelFile::open(&out).unwrap(), &[want_w; 4], &[want_b; 2], want_steps);
+    }
 
-    // Default use_ema = true reads EMA tensors.
-    let out_ema = dir.join("ema.folo");
-    let s_ema =
-        soup_files(&[(c1.clone(), 1.0), (c2.clone(), 1.0)], &out_ema, &SoupOptions::default()).unwrap();
-    assert_eq!(s_ema.sources, vec![Source::Ema, Source::Ema]);
-    let f_ema = ModelFile::open(&out_ema).unwrap();
-    assert_eq!(f_ema.tensor("layer.weight").unwrap().to_vec::<f32>().unwrap(), [20.0; 4]);
-    assert_eq!(f_ema.tensor("layer.bias").unwrap().to_vec::<f32>().unwrap(), [30.0; 2]);
-    assert_eq!(f_ema.tensor("layer.num_batches_tracked").unwrap().item::<i64>().unwrap(), 8);
-
-    // Mixed EMA checkpoint + plain weights file: [Source::Ema, Source::Model].
-    let out_mix = dir.join("mix_ema_plain.folo");
-    let s_mix = soup_files(&[(c1.clone(), 1.0), (plain, 1.0)], &out_mix, &SoupOptions::default()).unwrap();
-    assert_eq!(s_mix.sources, vec![Source::Ema, Source::Model]);
-    let f_mix = ModelFile::open(&out_mix).unwrap();
-    assert_eq!(f_mix.tensor("layer.weight").unwrap().to_vec::<f32>().unwrap(), [30.0; 4]);
-    assert_eq!(f_mix.tensor("layer.bias").unwrap().to_vec::<f32>().unwrap(), [40.0; 2]);
-    assert_eq!(f_mix.tensor("layer.num_batches_tracked").unwrap().item::<i64>().unwrap(), 12);
-
-    // use_ema = false reads live model tensors.
-    let out_live = dir.join("live.folo");
-    let s_live =
-        soup_files(&[(c1, 1.0), (c2, 1.0)], &out_live, &SoupOptions { use_ema: false, fuse_bn: false })
-            .unwrap();
-    assert_eq!(s_live.sources, vec![Source::Model, Source::Model]);
-    let f_live = ModelFile::open(&out_live).unwrap();
-    assert_eq!(f_live.tensor("layer.weight").unwrap().to_vec::<f32>().unwrap(), [1.0; 4]);
-    assert_eq!(f_live.tensor("layer.bias").unwrap().to_vec::<f32>().unwrap(), [2.0; 2]);
-
-    // F16 + BF16 inputs decode to f64, average, and store as F32.
-    let f16_path = dir.join("in_f16.folo");
-    let bf16_path = dir.join("in_bf16.folo");
+    let (f16_path, bf16_path) = (dir.join("in_f16.folo"), dir.join("in_bf16.folo"));
     let mut m_f16 = meta.clone();
     m_f16.dtype = FloatDType::F16;
     safetensors::write_file(
@@ -202,8 +200,10 @@ fn ema_preference_mixed_ema_plain_and_bf16_f16_support() {
     let out_mixed = dir.join("mixed_float.folo");
     soup_files(&[(f16_path, 1.0), (bf16_path, 1.0)], &out_mixed, &SoupOptions::default()).unwrap();
     let f_mixed = ModelFile::open(&out_mixed).unwrap();
-    assert_eq!(f_mixed.metadata().dtype, FloatDType::F32);
-    assert_eq!(f_mixed.tensor("w").unwrap().to_vec::<f32>().unwrap(), [4.0, 6.0]);
+    assert_eq!(
+        (f_mixed.metadata().dtype, f_mixed.tensor("w").unwrap().to_vec::<f32>().unwrap()),
+        (FloatDType::F32, vec![4.0, 6.0])
+    );
 }
 
 #[test]
@@ -211,129 +211,89 @@ fn fuse_bn_already_fused_folo2_rejection_and_inplace_overwrite() {
     let dir = TestDir::new("soup-fuse-inplace");
     let meta = detect_meta("n", &["a"]);
     let build = |seed: u64| {
-        let mut rng = Rng::seed(seed);
-        Sequential::new().push_named("stem", ConvBnAct::new(3, 4, 3, 1, 1, Activation::Silu, &mut rng))
+        Sequential::new()
+            .push_named("stem", ConvBnAct::new(3, 4, 3, 1, 1, Activation::Silu, &mut Rng::seed(seed)))
     };
-    let p1 = dir.join("m1.folo");
-    let p2 = dir.join("m2.folo");
+    let (p1, p2) = (dir.join("m1.folo"), dir.join("m2.folo"));
     save_weights(&p1, &meta, &build(1)).unwrap();
     save_weights(&p2, &meta, &build(2)).unwrap();
 
     let out_unfused = dir.join("unfused.folo");
     let s_unfused =
         soup_files(&[(p1.clone(), 1.0), (p2.clone(), 1.0)], &out_unfused, &SoupOptions::default()).unwrap();
-    assert!(!s_unfused.fused);
     let f_unfused = ModelFile::open(&out_unfused).unwrap();
-    assert!(!f_unfused.metadata().fused);
-    assert!(f_unfused.info("stem.bn.weight").is_some());
+    assert!(!s_unfused.fused && !f_unfused.metadata().fused && f_unfused.info("stem.bn.weight").is_some());
 
+    let fuse_opts = SoupOptions { use_ema: true, fuse_bn: true };
     let out_fused = dir.join("fused.folo");
-    let s_fused = soup_files(
-        &[(p1.clone(), 1.0), (p2.clone(), 1.0)],
-        &out_fused,
-        &SoupOptions { use_ema: true, fuse_bn: true },
-    )
-    .unwrap();
-    assert!(s_fused.fused);
-    assert!(s_fused.tensors_written < s_unfused.tensors_written);
+    let s_fused = soup_files(&[(p1, 1.0), (p2, 1.0)], &out_fused, &fuse_opts).unwrap();
+    assert!(s_fused.fused && s_fused.tensors_written < s_unfused.tensors_written);
     let f_fused = ModelFile::open(&out_fused).unwrap();
-    assert!(f_fused.metadata().fused);
-    assert!(f_fused.info("stem.conv.weight").is_some());
-    assert!(f_fused.info("stem.conv.bias").is_some());
-    assert!(f_fused.info("stem.bn.weight").is_none());
+    assert!(
+        f_fused.metadata().fused
+            && f_fused.info("stem.conv.weight").is_some()
+            && f_fused.info("stem.conv.bias").is_some()
+            && f_fused.info("stem.bn.weight").is_none()
+    );
     drop(f_fused);
 
-    // Already-fused inputs with fuse_bn = true succeed cleanly.
     let out_fused2 = dir.join("fused_again.folo");
-    let s_fused2 = soup_files(
-        &[(out_fused.clone(), 1.0), (out_fused.clone(), 1.0)],
-        &out_fused2,
-        &SoupOptions { use_ema: true, fuse_bn: true },
-    )
-    .unwrap();
-    assert!(s_fused2.fused);
-    assert_eq!(s_fused2.tensors_written, s_fused.tensors_written);
+    let s_fused2 =
+        soup_files(&[(out_fused.clone(), 1.0), (out_fused, 1.0)], &out_fused2, &fuse_opts).unwrap();
+    assert!(s_fused2.fused && s_fused2.tensors_written == s_fused.tensors_written);
     assert!(ModelFile::open(&out_fused2).unwrap().metadata().fused);
 
-    // Unfused folo2-* with fuse_bn = true is rejected cleanly before creating nested output dir.
     let v2_meta =
         Metadata::new(FileKind::Weights, ModelConfig::new_v2("n", 1).unwrap(), vec!["a".into()], 640)
             .unwrap();
-    let v2_a = dir.join("v2_a.folo");
-    let v2_b = dir.join("v2_b.folo");
-    let net = SimpleNet::new(vec![1.0; 4], vec![0.0; 2], 1);
-    save_weights(&v2_a, &v2_meta, &net).unwrap();
-    save_weights(&v2_b, &v2_meta, &net).unwrap();
+    let v2_a = write_net(&dir, "v2_a.folo", &v2_meta, vec![1.0; 4], vec![0.0; 2], 1);
+    let v2_b = write_net(&dir, "v2_b.folo", &v2_meta, vec![1.0; 4], vec![0.0; 2], 1);
     let missing_dir = dir.join("never_created");
-    let err = soup_files(
-        &[(v2_a, 1.0), (v2_b, 1.0)],
-        &missing_dir.join("v2_fused.folo"),
-        &SoupOptions { use_ema: true, fuse_bn: true },
-    )
-    .unwrap_err();
-    assert!(err.to_string().contains("folo2"), "{err}");
+    soup_pair_err(&v2_a, &v2_b, &missing_dir.join("v2_fused.folo"), &fuse_opts, "folo2");
     assert!(!missing_dir.exists(), "failed soup must not create output parent directory");
 
-    // In-place overwrite (`output == a_path`) drops mmaps cleanly (Windows safety).
-    let a_inplace = dir.join("inplace_a.folo");
-    let b_inplace = dir.join("inplace_b.folo");
-    save_weights(&a_inplace, &meta, &SimpleNet::new(vec![2.0; 4], vec![4.0; 2], 3)).unwrap();
-    save_weights(&b_inplace, &meta, &SimpleNet::new(vec![6.0; 4], vec![8.0; 2], 9)).unwrap();
+    let a_inplace = write_net(&dir, "inplace_a.folo", &meta, vec![2.0; 4], vec![4.0; 2], 3);
+    let b_inplace = write_net(&dir, "inplace_b.folo", &meta, vec![6.0; 4], vec![8.0; 2], 9);
     soup_files(&[(a_inplace.clone(), 1.0), (b_inplace, 1.0)], &a_inplace, &SoupOptions::default()).unwrap();
-    let reopened = ModelFile::open(&a_inplace).unwrap();
-    assert_eq!(reopened.tensor("layer.weight").unwrap().to_vec::<f32>().unwrap(), [4.0; 4]);
-    assert_eq!(reopened.tensor("layer.bias").unwrap().to_vec::<f32>().unwrap(), [6.0; 2]);
-    assert_eq!(reopened.tensor("layer.num_batches_tracked").unwrap().item::<i64>().unwrap(), 9);
+    assert_net_vals(&ModelFile::open(&a_inplace).unwrap(), &[4.0; 4], &[6.0; 2], Some(9));
 }
 
 #[test]
 fn rejects_non_finite_inputs_f64_overflow_and_corrupt_bn_fusion() {
     let dir = TestDir::new("soup-nonfinite");
     let meta = detect_meta("n", &["a"]);
-    let ok_path = dir.join("ok.folo");
-    let nan_path = dir.join("nan.folo");
-    let inf_path = dir.join("inf.folo");
-    save_weights(&ok_path, &meta, &SimpleNet::new(vec![1.0; 4], vec![0.0; 2], 1)).unwrap();
-    save_weights(&nan_path, &meta, &SimpleNet::new(vec![1.0, f32::NAN, 1.0, 1.0], vec![0.0; 2], 1)).unwrap();
-    save_weights(&inf_path, &meta, &SimpleNet::new(vec![1.0, f32::INFINITY, 1.0, 1.0], vec![0.0; 2], 1))
-        .unwrap();
+    let ok_path = write_net(&dir, "ok.folo", &meta, vec![1.0; 4], vec![0.0; 2], 1);
+    let nan_path = write_net(&dir, "nan.folo", &meta, vec![1.0, f32::NAN, 1.0, 1.0], vec![0.0; 2], 1);
+    let inf_path = write_net(&dir, "inf.folo", &meta, vec![1.0, f32::INFINITY, 1.0, 1.0], vec![0.0; 2], 1);
 
     let out = dir.join("never").join("out.folo");
     for bad in [&nan_path, &inf_path] {
         let err = soup_files(&[(ok_path.clone(), 1.0), (bad.clone(), 1.0)], &out, &SoupOptions::default())
-            .unwrap_err();
-        let msg = err.to_string();
-        assert!(msg.contains("non-finite") && msg.contains("layer.weight"), "{msg}");
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("non-finite") && err.contains("layer.weight"), "{err}");
         assert!(!out.parent().unwrap().exists(), "must not create parent dir on non-finite input");
     }
 
-    // F64 inputs finite in f64 (1e300) overflow f32 -> rejected.
-    let f64_a = dir.join("f64_a.folo");
-    let f64_b = dir.join("f64_b.folo");
+    let (f64_a, f64_b) = (dir.join("f64_a.folo"), dir.join("f64_b.folo"));
     let big_bytes: Vec<u8> = [1e300f64, 1e300f64].into_iter().flat_map(f64::to_le_bytes).collect();
     write_raw_single_tensor(&f64_a, &meta, "w", "F64", &[2], &big_bytes);
     write_raw_single_tensor(&f64_b, &meta, "w", "F64", &[2], &big_bytes);
-    let err = soup_files(&[(f64_a, 1.0), (f64_b, 1.0)], &out, &SoupOptions::default()).unwrap_err();
-    assert!(err.to_string().contains("overflowed F32"), "{err}");
+    soup_pair_err(&f64_a, &f64_b, &out, &SoupOptions::default(), "overflowed F32");
     assert!(!out.exists());
 
-    // Corrupted negative running_var produces NaN during BN fusion -> rejected before writing.
-    let bn_a = dir.join("bn_a.folo");
-    let bn_b = dir.join("bn_b.folo");
-    let bn_tensors = |running_var: f32| {
-        vec![
-            ("stem.conv.weight".into(), Tensor::from_vec(vec![1.0f32; 9], [1, 1, 3, 3]).unwrap()),
-            ("stem.bn.weight".into(), Tensor::from_vec(vec![1.0f32], [1]).unwrap()),
-            ("stem.bn.bias".into(), Tensor::from_vec(vec![0.0f32], [1]).unwrap()),
-            ("stem.bn.running_mean".into(), Tensor::from_vec(vec![0.0f32], [1]).unwrap()),
-            ("stem.bn.running_var".into(), Tensor::from_vec(vec![running_var], [1]).unwrap()),
-        ]
-    };
-    safetensors::write_file(&bn_a, Some(&meta.to_map()), &bn_tensors(-1.0)).unwrap();
-    safetensors::write_file(&bn_b, Some(&meta.to_map()), &bn_tensors(-1.0)).unwrap();
-    let err = soup_files(&[(bn_a, 1.0), (bn_b, 1.0)], &out, &SoupOptions { use_ema: true, fuse_bn: true })
-        .unwrap_err();
-    assert!(err.to_string().contains("non-finite"), "{err}");
+    let (bn_a, bn_b) = (dir.join("bn_a.folo"), dir.join("bn_b.folo"));
+    let bn_tensors = vec![
+        ("stem.conv.weight".into(), Tensor::from_vec(vec![1.0f32; 9], [1, 1, 3, 3]).unwrap()),
+        ("stem.bn.weight".into(), Tensor::from_vec(vec![1.0f32], [1]).unwrap()),
+        ("stem.bn.bias".into(), Tensor::from_vec(vec![0.0f32], [1]).unwrap()),
+        ("stem.bn.running_mean".into(), Tensor::from_vec(vec![0.0f32], [1]).unwrap()),
+        ("stem.bn.running_var".into(), Tensor::from_vec(vec![-1.0f32], [1]).unwrap()),
+    ];
+    for p in [&bn_a, &bn_b] {
+        safetensors::write_file(p, Some(&meta.to_map()), &bn_tensors).unwrap();
+    }
+    soup_pair_err(&bn_a, &bn_b, &out, &SoupOptions { use_ema: true, fuse_bn: true }, "non-finite");
     assert!(!out.exists());
 }
 
@@ -344,109 +304,71 @@ fn coco_fit_metadata_inheritance_is_order_independent() {
     let mut fit_meta = plain_meta.clone();
     fit_meta.extra.insert("folo.coco_fit".into(), "true".into());
 
-    let net = SimpleNet::new(vec![1.0; 4], vec![0.0; 2], 1);
-    let fit_a = dir.join("fit_a.folo");
-    let fit_b = dir.join("fit_b.folo");
-    let plain = dir.join("plain.folo");
-    save_weights(&fit_a, &fit_meta, &net).unwrap();
-    save_weights(&fit_b, &fit_meta, &net).unwrap();
-    save_weights(&plain, &plain_meta, &net).unwrap();
+    let fit_a = write_net(&dir, "fit_a.folo", &fit_meta, vec![1.0; 4], vec![0.0; 2], 1);
+    let fit_b = write_net(&dir, "fit_b.folo", &fit_meta, vec![1.0; 4], vec![0.0; 2], 1);
+    let plain = write_net(&dir, "plain.folo", &plain_meta, vec![1.0; 4], vec![0.0; 2], 1);
 
-    // Mixed in either order must NOT inherit folo.coco_fit.
-    let out_fp = dir.join("fit_then_plain.folo");
-    let out_pf = dir.join("plain_then_fit.folo");
-    soup_files(&[(fit_a.clone(), 1.0), (plain.clone(), 1.0)], &out_fp, &SoupOptions::default()).unwrap();
-    soup_files(&[(plain, 1.0), (fit_a.clone(), 1.0)], &out_pf, &SoupOptions::default()).unwrap();
-    assert!(!ModelFile::open(&out_fp).unwrap().metadata().extra.contains_key("folo.coco_fit"));
-    assert!(!ModelFile::open(&out_pf).unwrap().metadata().extra.contains_key("folo.coco_fit"));
-
-    // All inputs marked folo.coco_fit = "true" -> preserved.
-    let out_both = dir.join("both_fit.folo");
-    soup_files(&[(fit_a, 1.0), (fit_b, 1.0)], &out_both, &SoupOptions::default()).unwrap();
-    assert_eq!(
-        ModelFile::open(&out_both).unwrap().metadata().extra.get("folo.coco_fit").map(String::as_str),
-        Some("true")
-    );
+    for (name, a, b, want) in [
+        ("fit_then_plain.folo", &fit_a, &plain, None),
+        ("plain_then_fit.folo", &plain, &fit_a, None),
+        ("both_fit.folo", &fit_a, &fit_b, Some("true")),
+    ] {
+        let out = dir.join(name);
+        soup_files(&[(a.clone(), 1.0), (b.clone(), 1.0)], &out, &SoupOptions::default()).unwrap();
+        assert_eq!(
+            ModelFile::open(&out).unwrap().metadata().extra.get("folo.coco_fit").map(String::as_str),
+            want
+        );
+    }
 }
 
 #[test]
 fn rejects_invalid_inputs_weights_metadata_shapes_quant_and_lut() {
     let dir = TestDir::new("soup-errors");
     let meta = detect_meta("n", &["cat", "dog"]);
-    let a_path = dir.join("a.folo");
-    let b_path = dir.join("b.folo");
-    let net = SimpleNet::new(vec![1.0; 4], vec![0.0; 2], 1);
-    save_weights(&a_path, &meta, &net).unwrap();
-    save_weights(&b_path, &meta, &net).unwrap();
+    let a_path = write_net(&dir, "a.folo", &meta, vec![1.0; 4], vec![0.0; 2], 1);
+    let b_path = write_net(&dir, "b.folo", &meta, vec![1.0; 4], vec![0.0; 2], 1);
     let out = dir.join("out.folo");
+    let opts = SoupOptions::default();
 
-    // < 2 inputs.
-    let err = soup_files(&[(a_path.clone(), 1.0)], &out, &SoupOptions::default()).unwrap_err();
-    assert!(err.to_string().contains("at least 2"), "{err}");
-
-    // Non-positive / NaN / Inf weights.
+    assert!(
+        soup_files(&[(a_path.clone(), 1.0)], &out, &opts).unwrap_err().to_string().contains("at least 2")
+    );
     for bad_w in [0.0f32, -1.0, f32::NAN, f32::INFINITY] {
-        let err =
-            soup_files(&[(a_path.clone(), 1.0), (b_path.clone(), bad_w)], &out, &SoupOptions::default())
-                .unwrap_err();
+        let err = soup_files(&[(a_path.clone(), 1.0), (b_path.clone(), bad_w)], &out, &opts).unwrap_err();
         assert!(err.to_string().contains("finite and > 0"), "{bad_w}: {err}");
     }
 
-    // Mismatched classes.
-    let diff_cls = dir.join("diff_cls.folo");
-    save_weights(&diff_cls, &detect_meta("n", &["cat", "bird"]), &net).unwrap();
-    let err =
-        soup_files(&[(a_path.clone(), 1.0), (diff_cls, 1.0)], &out, &SoupOptions::default()).unwrap_err();
-    assert!(err.to_string().contains("class"), "{err}");
-
-    // Mismatched config / scale.
-    let diff_cfg = dir.join("diff_cfg.folo");
-    save_weights(&diff_cfg, &detect_meta("s", &["cat", "dog"]), &net).unwrap();
-    let err =
-        soup_files(&[(a_path.clone(), 1.0), (diff_cfg, 1.0)], &out, &SoupOptions::default()).unwrap_err();
-    assert!(err.to_string().contains("architectures") || err.to_string().contains("config"), "{err}");
-
-    // Mismatched fused vs unfused.
-    let fused_path = dir.join("fused.folo");
+    let diff_cls =
+        write_net(&dir, "diff_cls.folo", &detect_meta("n", &["cat", "bird"]), vec![1.0; 4], vec![0.0; 2], 1);
+    let diff_cfg =
+        write_net(&dir, "diff_cfg.folo", &detect_meta("s", &["cat", "dog"]), vec![1.0; 4], vec![0.0; 2], 1);
     let mut m_fused = meta.clone();
     m_fused.fused = true;
-    save_weights(&fused_path, &m_fused, &net).unwrap();
-    let err =
-        soup_files(&[(a_path.clone(), 1.0), (fused_path, 1.0)], &out, &SoupOptions::default()).unwrap_err();
-    assert!(err.to_string().contains("fused"), "{err}");
-
-    // Mismatched shapes.
+    let fused_path = write_net(&dir, "fused.folo", &m_fused, vec![1.0; 4], vec![0.0; 2], 1);
     let diff_shape = dir.join("diff_shape.folo");
-    let wide_tensors = vec![
-        ("layer.weight".into(), Tensor::zeros([3, 2])),
-        ("layer.bias".into(), Tensor::zeros([2])),
-        (
-            "layer.num_batches_tracked".into(),
-            Tensor::from_vec(vec![1i64], folo_core::Shape::scalar()).unwrap(),
-        ),
-    ];
-    safetensors::write_file(&diff_shape, Some(&meta.to_map()), &wide_tensors).unwrap();
-    let err =
-        soup_files(&[(a_path.clone(), 1.0), (diff_shape, 1.0)], &out, &SoupOptions::default()).unwrap_err();
-    assert!(err.to_string().contains("shape mismatch"), "{err}");
-
-    // Quantized (folo.quant).
-    let quant_path = dir.join("quant.folo");
+    safetensors::write_file(
+        &diff_shape,
+        Some(&meta.to_map()),
+        &[
+            ("layer.weight".into(), Tensor::zeros([3, 2])),
+            ("layer.bias".into(), Tensor::zeros([2])),
+            (
+                "layer.num_batches_tracked".into(),
+                Tensor::from_vec(vec![1i64], folo_core::Shape::scalar()).unwrap(),
+            ),
+        ],
+    )
+    .unwrap();
     let mut m_quant = meta.clone();
     m_quant.extra.insert("folo.quant".into(), "{}".into());
-    save_weights(&quant_path, &m_quant, &net).unwrap();
-    let err =
-        soup_files(&[(a_path.clone(), 1.0), (quant_path, 1.0)], &out, &SoupOptions::default()).unwrap_err();
-    assert!(err.to_string().contains("quantized"), "{err}");
+    let quant_path = write_net(&dir, "quant.folo", &m_quant, vec![1.0; 4], vec![0.0; 2], 1);
 
-    // LUT1-packed file.
     let lut_path = dir.join("lut.folo");
-    let mut m_lut = meta.clone();
-    m_lut.fused = true;
-    m_lut.dtype = FloatDType::F16;
+    let mut m_lut = meta;
+    (m_lut.fused, m_lut.dtype) = (true, FloatDType::F16);
     let mut h: BTreeMap<String, String> = m_lut.to_map();
     h.insert("folo.packing".into(), "lut1".into());
-    // Minimal valid 4-bit LUT1 block (2x3, group=3, no escape).
     let mut block = vec![4u8, 0, 3, 0];
     for d in [2u32, 3, 0, 0] {
         block.extend_from_slice(&d.to_le_bytes());
@@ -457,7 +379,7 @@ fn rejects_invalid_inputs_weights_metadata_shapes_quant_and_lut() {
     for s in [0.5f32, 1.0] {
         block.extend_from_slice(&f16::from_f32(s).to_le_bytes());
     }
-    block.extend([0u8; 3]); // 6 * 4 bits = 24 bits = 3 bytes
+    block.extend([0u8; 3]);
     let n = block.len();
     safetensors::write_file(
         &lut_path,
@@ -469,8 +391,17 @@ fn rejects_invalid_inputs_weights_metadata_shapes_quant_and_lut() {
     )
     .unwrap();
     assert!(ModelFile::open(&lut_path).unwrap().is_packed());
-    let err = soup_files(&[(lut_path, 1.0), (a_path, 1.0)], &out, &SoupOptions::default()).unwrap_err();
-    assert!(err.to_string().contains("LUT-packed"), "{err}");
+
+    for (other, needle) in [
+        (&diff_cls, "class"),
+        (&diff_cfg, "architectures"),
+        (&fused_path, "fused"),
+        (&diff_shape, "shape mismatch"),
+        (&quant_path, "quantized"),
+        (&lut_path, "LUT-packed"),
+    ] {
+        soup_pair_err(&a_path, other, &out, &opts, needle);
+    }
     assert!(!out.exists(), "failed soup must not write output");
 }
 
@@ -478,26 +409,21 @@ fn rejects_invalid_inputs_weights_metadata_shapes_quant_and_lut() {
 fn soup_to_bytes_matches_soup_files_byte_for_byte() {
     let dir = TestDir::new("soup-to-bytes");
     let meta = detect_meta("n", &["cat", "dog"]);
-    let a_path = dir.join("a.folo");
-    let b_path = dir.join("b.folo");
-    save_weights(&a_path, &meta, &SimpleNet::new(vec![1.0, 2.0, 3.0, 4.0], vec![10.0, -2.0], 10)).unwrap();
-    save_weights(&b_path, &meta, &SimpleNet::new(vec![5.0, 6.0, 7.0, 8.0], vec![20.0, 6.0], 25)).unwrap();
+    let a = write_net(&dir, "a.folo", &meta, vec![1.0, 2.0, 3.0, 4.0], vec![10.0, -2.0], 10);
+    let b = write_net(&dir, "b.folo", &meta, vec![5.0, 6.0, 7.0, 8.0], vec![20.0, 6.0], 25);
 
     let out = dir.join("disk.folo");
-    let inputs = [(a_path, 3.0), (b_path, 1.0)];
-    let opts = SoupOptions { use_ema: true, fuse_bn: false };
-    let disk_summary = soup_files(&inputs, &out, &opts).unwrap();
-    let (mem_bytes, mem_summary) = soup_to_bytes(&inputs, &opts).unwrap();
+    let inputs = [(a, 3.0), (b, 1.0)];
+    let opts = SoupOptions::default();
+    let disk = soup_files(&inputs, &out, &opts).unwrap();
+    let (mem_bytes, mem) = soup_to_bytes(&inputs, &opts).unwrap();
 
     assert_eq!(mem_bytes, std::fs::read(&out).unwrap());
-    assert_eq!(mem_summary.bytes, disk_summary.bytes);
-    assert_eq!(mem_summary.weights, disk_summary.weights);
-    assert_eq!(mem_summary.sources, disk_summary.sources);
-    assert_eq!(mem_summary.tensors_written, disk_summary.tensors_written);
-    assert_eq!(mem_summary.arch, disk_summary.arch);
-    assert_eq!(mem_summary.task, disk_summary.task);
-    assert!(!mem_summary.fused);
-    assert!(mem_summary.output.as_os_str().is_empty());
+    assert_eq!(
+        (mem.bytes, &mem.weights, &mem.sources, mem.tensors_written, &mem.arch, &mem.task, mem.fused),
+        (disk.bytes, &disk.weights, &disk.sources, disk.tensors_written, &disk.arch, &disk.task, false)
+    );
+    assert!(mem.output.as_os_str().is_empty());
 }
 
 #[test]
@@ -506,23 +432,25 @@ fn soup_to_bytes_allow_single_and_validate_soup_inputs() {
     let mut meta = detect_meta("n", &["cat", "dog"]);
     meta.extra.insert("folo.coco_fit".into(), "true".into());
     let ckpt = dir.join("ckpt.folo");
-    let plain = dir.join("plain.folo");
-    let diff_arch = dir.join("diff_arch.folo");
-
     let live = SimpleNet::new(vec![1.0, 2.0, 3.0, 4.0], vec![5.0, 6.0], 7);
     let ema = SimpleNet::new(vec![10.0, 20.0, 30.0, 40.0], vec![50.0, 60.0], 7);
     write_ckpt(&ckpt, &meta, &live, Some(&ema));
-    save_weights(&plain, &meta, &live).unwrap();
-    save_weights(&diff_arch, &detect_meta("s", &["cat", "dog"]), &live).unwrap();
+    let plain = write_net(&dir, "plain.folo", &meta, vec![1.0, 2.0, 3.0, 4.0], vec![5.0, 6.0], 7);
+    let diff_arch = write_net(
+        &dir,
+        "diff_arch.folo",
+        &detect_meta("s", &["cat", "dog"]),
+        vec![1.0, 2.0, 3.0, 4.0],
+        vec![5.0, 6.0],
+        7,
+    );
 
-    // `soup_to_bytes` still strictly requires >= 2 inputs.
     assert!(
         soup_to_bytes(&[(ckpt.clone(), 1.0)], &SoupOptions::default())
             .unwrap_err()
             .to_string()
             .contains("at least 2")
     );
-    // `soup_to_bytes_allow_single` rejects empty input.
     assert!(
         soup_to_bytes_allow_single(&[], &SoupOptions::default())
             .unwrap_err()
@@ -530,32 +458,32 @@ fn soup_to_bytes_allow_single_and_validate_soup_inputs() {
             .contains("at least 1")
     );
 
-    // Single EMA checkpoint extracts `ema.*` into a clean weights container.
     let (ema_bytes, ema_sum) =
-        soup_to_bytes_allow_single(&[(ckpt.clone(), 1.0)], &SoupOptions { use_ema: true, fuse_bn: false })
-            .unwrap();
-    assert_eq!(ema_sum.weights, vec![1.0]);
-    assert_eq!(ema_sum.sources, vec![Source::Ema]);
+        soup_to_bytes_allow_single(&[(ckpt.clone(), 1.0)], &SoupOptions::default()).unwrap();
+    assert_eq!((ema_sum.weights, ema_sum.sources), (vec![1.0], vec![Source::Ema]));
     let ema_file = ModelFile::from_bytes(ema_bytes).unwrap();
-    assert_eq!(ema_file.metadata().kind, FileKind::Weights);
-    assert!(!ema_file.has_ema());
-    assert_eq!(ema_file.metadata().extra.get("folo.coco_fit").map(String::as_str), Some("true"));
-    assert_eq!(ema_file.tensor("layer.weight").unwrap().to_vec::<f32>().unwrap(), [10.0, 20.0, 30.0, 40.0]);
+    assert_eq!(
+        (
+            ema_file.metadata().kind,
+            ema_file.has_ema(),
+            ema_file.metadata().extra.get("folo.coco_fit").map(String::as_str)
+        ),
+        (FileKind::Weights, false, Some("true"))
+    );
+    assert_net_vals(&ema_file, &[10.0, 20.0, 30.0, 40.0], &[50.0, 60.0], None);
     let prov: serde_json::Value = serde_json::from_str(&ema_file.metadata().extra["folo.soup"]).unwrap();
-    assert_eq!(prov["inputs"], serde_json::json!(["ckpt.folo"]));
-    assert_eq!(prov["weights"], serde_json::json!([1.0]));
-    assert_eq!(prov["sources"], serde_json::json!(["ema"]));
+    assert_eq!(
+        (&prov["inputs"], &prov["weights"], &prov["sources"]),
+        (&serde_json::json!(["ckpt.folo"]), &serde_json::json!([1.0]), &serde_json::json!(["ema"]))
+    );
 
-    // `use_ema: false` extracts live model tensors instead.
     let (live_bytes, live_sum) =
         soup_to_bytes_allow_single(&[(ckpt.clone(), 1.0)], &SoupOptions { use_ema: false, fuse_bn: false })
             .unwrap();
     assert_eq!(live_sum.sources, vec![Source::Model]);
-    let live_file = ModelFile::from_bytes(live_bytes).unwrap();
-    assert_eq!(live_file.tensor("layer.weight").unwrap().to_vec::<f32>().unwrap(), [1.0, 2.0, 3.0, 4.0]);
+    assert_net_vals(&ModelFile::from_bytes(live_bytes).unwrap(), &[1.0, 2.0, 3.0, 4.0], &[5.0, 6.0], None);
 
-    // `validate_soup_inputs` accepts compatible pairs and rejects incompatible pairs / singletons.
-    validate_soup_inputs(&[ckpt.clone(), plain.clone()], &SoupOptions::default()).unwrap();
+    validate_soup_inputs(&[ckpt.clone(), plain], &SoupOptions::default()).unwrap();
     assert!(validate_soup_inputs(std::slice::from_ref(&ckpt), &SoupOptions::default()).is_err());
     assert!(
         validate_soup_inputs(&[ckpt, diff_arch], &SoupOptions::default())

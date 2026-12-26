@@ -4,6 +4,7 @@
 use folo_core::rng::Rng;
 use folo_core::{DType, Tensor};
 
+use super::config_setters;
 use crate::layers::match_dtype;
 use crate::layers::norm::RmsNorm;
 use crate::layers::rope::{RoPE, RoPE2d};
@@ -162,28 +163,15 @@ impl MultiHeadAttentionConfig {
         Self { dim, num_heads, qk_norm: true, bias: true, causal: false, out_zero_init: false }
     }
 
-    /// Enable or disable per-head Q/K [`RmsNorm`].
-    pub fn qk_norm(mut self, on: bool) -> Self {
-        self.qk_norm = on;
-        self
-    }
-
-    /// Enable or disable linear projection biases.
-    pub fn bias(mut self, on: bool) -> Self {
-        self.bias = on;
-        self
-    }
-
-    /// Enable or disable causal attention masking.
-    pub fn causal(mut self, on: bool) -> Self {
-        self.causal = on;
-        self
-    }
-
-    /// Enable or disable zero-initialisation of `out_proj`.
-    pub fn out_zero_init(mut self, on: bool) -> Self {
-        self.out_zero_init = on;
-        self
+    config_setters! {
+        /// Enable or disable per-head Q/K [`RmsNorm`].
+        qk_norm: bool;
+        /// Enable or disable linear projection biases.
+        bias: bool;
+        /// Enable or disable causal attention masking.
+        causal: bool;
+        /// Enable or disable zero-initialisation of `out_proj`.
+        out_zero_init: bool;
     }
 
     fn resolved_dims(&self) -> Result<(usize, usize)> {
@@ -275,6 +263,80 @@ pub(super) fn spatial_dims(op: &str, x: &Tensor, dim: usize) -> Result<(usize, u
     Ok((b, c, h, w))
 }
 
+pub(super) fn init_qkv_and_norms(
+    dim: usize,
+    qkv_out: usize,
+    qk_norm: bool,
+    norm_dim: usize,
+    bias: bool,
+    out_zero_init: bool,
+    rng: &mut Rng,
+) -> Result<(Linear, Option<RmsNorm>, Option<RmsNorm>, Linear)> {
+    let qkv = Linear::new(dim, qkv_out, bias, rng);
+    let q_norm = qk_norm.then(|| RmsNorm::new(norm_dim)).transpose()?;
+    let k_norm = qk_norm.then(|| RmsNorm::new(norm_dim)).transpose()?;
+    let out_proj =
+        if out_zero_init { Linear::zeros(dim, dim, bias)? } else { Linear::new(dim, dim, bias, rng) };
+    Ok((qkv, q_norm, k_norm, out_proj))
+}
+
+pub(super) fn scaled_qk_scores(q: &Tensor, k_t: &Tensor, scale: f32, qk_norm: bool) -> Result<Tensor> {
+    if qk_norm
+        && q.dtype() == DType::F16
+        && k_t.dtype() == DType::F16
+        && folo_core::backend::computes_f16(q.device())
+    {
+        Ok(q.matmul_scaled_as(k_t, scale, DType::F32)?)
+    } else {
+        folo_core::with_autocast(false, || -> Result<Tensor> {
+            Ok(match_dtype(q, DType::F32)?.mul_scalar(scale)?.matmul(&match_dtype(k_t, DType::F32)?)?)
+        })
+    }
+}
+
+pub(super) fn apply_causal_mask(scores: Tensor, nq: usize, nk: usize, q_offset: usize) -> Result<Tensor> {
+    let future = folo_core::with_no_grad(|| -> Result<Tensor> {
+        let pos = arange_f32(nk, scores.device())?;
+        let q_pos = pos.narrow(0, 0, nq)?.add_scalar(q_offset as f32)?.reshape([1, 1, nq, 1])?;
+        Ok(pos.reshape([1, 1, 1, nk])?.gt(&q_pos)?)
+    })?;
+    let neg_inf = Tensor::full_with([1], f32::NEG_INFINITY as f64, DType::F32, scores.device())?;
+    Ok(future.where_cond(&neg_inf, &scores)?)
+}
+
+pub(super) fn forward_2d_spatial(
+    op: &str,
+    dim: usize,
+    x: &Tensor,
+    f: impl FnOnce(&Tensor, usize, usize) -> Result<Tensor>,
+) -> Result<Tensor> {
+    let (b, c, h, w) = spatial_dims(op, x, dim)?;
+    let tokens = x.reshape([b, c, h * w])?.transpose(1, 2)?;
+    let out = f(&tokens, h, w)?;
+    Ok(out.transpose(1, 2)?.contiguous()?.reshape([b, c, h, w])?)
+}
+
+pub(super) fn visit_attn_children(
+    qkv: &Linear,
+    q_norm: Option<&RmsNorm>,
+    k_norm: Option<&RmsNorm>,
+    subln: Option<&RmsNorm>,
+    out_proj: &Linear,
+    f: &mut dyn FnMut(&str, &dyn Module),
+) {
+    f("qkv", qkv);
+    if let Some(qn) = q_norm {
+        f("q_norm", qn);
+    }
+    if let Some(kn) = k_norm {
+        f("k_norm", kn);
+    }
+    if let Some(sl) = subln {
+        f("subln", sl);
+    }
+    f("out_proj", out_proj);
+}
+
 /// Multi-head self-attention with optional QK-RMSNorm, 1-D/2-D RoPE, causal masking, and KV caching.
 ///
 /// Tensor names: `qkv.*`, optional `q_norm.weight`, optional `k_norm.weight`, `out_proj.*`.
@@ -299,18 +361,18 @@ impl MultiHeadAttention {
     /// Fallible constructor validating `config`.
     pub fn try_new(config: MultiHeadAttentionConfig, rng: &mut Rng) -> Result<Self> {
         let (hd, qkv_out) = config.resolved_dims()?;
-        let d = config.dim;
         let _ = qkv_out
-            .checked_mul(d)
+            .checked_mul(config.dim)
             .ok_or_else(|| Error::Invalid("MultiHeadAttention: projection weight size overflow".into()))?;
-        let qkv = Linear::new(d, qkv_out, config.bias, rng);
-        let q_norm = config.qk_norm.then(|| RmsNorm::new(hd)).transpose()?;
-        let k_norm = config.qk_norm.then(|| RmsNorm::new(hd)).transpose()?;
-        let out_proj = if config.out_zero_init {
-            Linear::zeros(d, d, config.bias)?
-        } else {
-            Linear::new(d, d, config.bias, rng)
-        };
+        let (qkv, q_norm, k_norm, out_proj) = init_qkv_and_norms(
+            config.dim,
+            qkv_out,
+            config.qk_norm,
+            hd,
+            config.bias,
+            config.out_zero_init,
+            rng,
+        )?;
         Ok(Self { qkv, q_norm, k_norm, out_proj, config })
     }
 
@@ -413,23 +475,9 @@ impl MultiHeadAttention {
         };
 
         let out = if let Some(mask) = attn_mask {
-            let mut scores = if self.config.qk_norm
-                && q.dtype() == DType::F16
-                && k_full.dtype() == DType::F16
-                && folo_core::backend::computes_f16(q.device())
-            {
-                q.matmul_scaled_as(&k_full.transpose(-2, -1)?, scale, DType::F32)?
-            } else {
-                folo_core::with_autocast(false, || -> Result<Tensor> {
-                    Ok(match_dtype(&q, DType::F32)?
-                        .mul_scalar(scale)?
-                        .matmul(&match_dtype(&k_full, DType::F32)?.transpose(-2, -1)?)?)
-                })?
-            };
+            let mut scores = scaled_qk_scores(&q, &k_full.transpose(-2, -1)?, scale, self.config.qk_norm)?;
             if self.config.causal && n > 1 {
-                let future = build_causal_future_mask(n, kv_len, past_len, scores.device())?;
-                let neg_inf = Tensor::full_with([1], f32::NEG_INFINITY as f64, DType::F32, scores.device())?;
-                scores = future.where_cond(&neg_inf, &scores)?;
+                scores = apply_causal_mask(scores, n, kv_len, past_len)?;
             }
             scores = scores.add(&match_dtype(mask, DType::F32)?)?;
             let attn = match_dtype(&safe_softmax_last(&scores)?, v_full.dtype())?;
@@ -450,10 +498,9 @@ impl MultiHeadAttention {
     ///
     /// Always returns a contiguous NCHW tensor so it can sit directly at a `ForwardPlans` boundary.
     pub fn forward_2d(&self, x: &Tensor, rope2d: Option<&RoPE2d>) -> Result<Tensor> {
-        let (b, c, h, w) = spatial_dims("MultiHeadAttention::forward_2d", x, self.config.dim)?;
-        let tokens = x.reshape([b, c, h * w])?.transpose(1, 2)?;
-        let out = self.forward_with(&tokens, None, rope2d.map(|r| (r, h, w)), None, None)?;
-        Ok(out.transpose(1, 2)?.contiguous()?.reshape([b, c, h, w])?)
+        forward_2d_spatial("MultiHeadAttention::forward_2d", self.config.dim, x, |tokens, h, w| {
+            self.forward_with(tokens, None, rope2d.map(|r| (r, h, w)), None, None)
+        })
     }
 
     /// Run windowed 2-D spatial self-attention (`O(H * W * window² * C)`) over an `NCHW` feature
@@ -504,8 +551,8 @@ impl MultiHeadAttention {
         let mut cur = if pad_h > 0 || pad_w > 0 { x.pad(&[(0, pad_h), (0, pad_w)], 0.0)? } else { x.clone() };
         let shift_h = if nh > 1 { shift } else { 0 };
         let shift_w = if nw > 1 { shift } else { 0 };
-        cur = cyclic_roll_neg(&cur, 2, shift_h, hp)?;
-        cur = cyclic_roll_neg(&cur, 3, shift_w, wp)?;
+        cur = cyclic_roll(&cur, 2, shift_h, hp, true)?;
+        cur = cyclic_roll(&cur, 3, shift_w, wp, true)?;
 
         // Partition [B, C, nh * W, nw * W] -> [B * nh * nw, W * W, C].
         let n_win = b.checked_mul(nh).and_then(|v| v.checked_mul(nw)).ok_or_else(|| {
@@ -535,8 +582,8 @@ impl MultiHeadAttention {
             .permute([0, 5, 1, 3, 2, 4])?
             .reshape([b, c, hp, wp])?;
 
-        out = cyclic_roll_pos(&out, 2, shift_h, hp)?;
-        out = cyclic_roll_pos(&out, 3, shift_w, wp)?;
+        out = cyclic_roll(&out, 2, shift_h, hp, false)?;
+        out = cyclic_roll(&out, 3, shift_w, wp, false)?;
         if pad_h > 0 {
             out = out.narrow(2, 0, h)?;
         }
@@ -547,22 +594,12 @@ impl MultiHeadAttention {
     }
 }
 
-fn cyclic_roll_neg(x: &Tensor, dim: usize, shift: usize, len: usize) -> Result<Tensor> {
+fn cyclic_roll(x: &Tensor, dim: usize, shift: usize, len: usize, neg: bool) -> Result<Tensor> {
     if shift == 0 {
         return Ok(x.clone());
     }
-    let tail = x.narrow(dim, shift, len - shift)?;
-    let head = x.narrow(dim, 0, shift)?;
-    Ok(Tensor::cat(&[tail, head], dim)?)
-}
-
-fn cyclic_roll_pos(x: &Tensor, dim: usize, shift: usize, len: usize) -> Result<Tensor> {
-    if shift == 0 {
-        return Ok(x.clone());
-    }
-    let tail = x.narrow(dim, len - shift, shift)?;
-    let head = x.narrow(dim, 0, len - shift)?;
-    Ok(Tensor::cat(&[tail, head], dim)?)
+    let split = if neg { shift } else { len - shift };
+    Ok(Tensor::cat(&[x.narrow(dim, split, len - split)?, x.narrow(dim, 0, split)?], dim)?)
 }
 
 pub(super) fn validate_attn_mask(op: &str, mask: &Tensor, target: [usize; 4]) -> Result<()> {
@@ -634,8 +671,8 @@ fn build_window_attn_mask(
         let r_idx = arange_f32(hp, device)?;
         let c_idx = arange_f32(wp, device)?;
         // `orig_r < h` <=> `-orig_r > -h`.
-        let real_h = cyclic_roll_neg(&r_idx.neg()?.gt_scalar(-(h as f32))?, 0, shift_h, hp)?;
-        let real_w = cyclic_roll_neg(&c_idx.neg()?.gt_scalar(-(w as f32))?, 0, shift_w, wp)?;
+        let real_h = cyclic_roll(&r_idx.neg()?.gt_scalar(-(h as f32))?, 0, shift_h, hp, true)?;
+        let real_w = cyclic_roll(&c_idx.neg()?.gt_scalar(-(w as f32))?, 0, shift_w, wp, true)?;
         let real_2d = real_h.reshape([hp, 1])?.mul(&real_w.reshape([1, wp])?)?;
 
         // After `cyclic_roll_neg(shift)`, indices `>= len - shift` wrapped from the opposite border.
@@ -645,14 +682,10 @@ fn build_window_attn_mask(
         let neg_one = Tensor::full_with([1], -1.0, DType::F32, device)?;
         let reg_2d = real_2d.where_cond(&reg_raw, &neg_one)?;
 
-        let win_reg = reg_2d
-            .reshape([nh, window, nw, window])?
-            .permute([0, 2, 1, 3])?
-            .reshape([num_win, win_tokens])?;
-        let win_real = real_2d
-            .reshape([nh, window, nw, window])?
-            .permute([0, 2, 1, 3])?
-            .reshape([num_win, win_tokens])?;
+        let win_flat = |t: &Tensor| -> Result<Tensor> {
+            Ok(t.reshape([nh, window, nw, window])?.permute([0, 2, 1, 3])?.reshape([num_win, win_tokens])?)
+        };
+        let (win_reg, win_real) = (win_flat(&reg_2d)?, win_flat(&real_2d)?);
 
         let q_reg = win_reg.reshape([num_win, 1, win_tokens, 1])?;
         let k_reg = win_reg.reshape([num_win, 1, 1, win_tokens])?;
@@ -675,32 +708,9 @@ fn build_window_attn_mask(
     })
 }
 
-/// Build a `[1, 1, q_len, kv_len]` `0.0 / 1.0` mask (`1.0` where `k_pos > past_len + q_pos`) purely on
-/// `device` via `O(log2(kv_len))` doubling `cat` ops (zero host-to-device uploads, `ForwardPlans`-safe).
-fn build_causal_future_mask(
-    q_len: usize,
-    kv_len: usize,
-    past_len: usize,
-    device: folo_core::Device,
-) -> Result<Tensor> {
-    folo_core::with_no_grad(|| -> Result<Tensor> {
-        let pos = arange_f32(kv_len, device)?;
-        let q_pos = pos.narrow(0, 0, q_len)?.add_scalar(past_len as f32)?.reshape([1, 1, q_len, 1])?;
-        let k_pos = pos.reshape([1, 1, 1, kv_len])?;
-        Ok(k_pos.gt(&q_pos)?)
-    })
-}
-
 impl Module for MultiHeadAttention {
     fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("qkv", &self.qkv);
-        if let Some(qn) = &self.q_norm {
-            f("q_norm", qn);
-        }
-        if let Some(kn) = &self.k_norm {
-            f("k_norm", kn);
-        }
-        f("out_proj", &self.out_proj);
+        visit_attn_children(&self.qkv, self.q_norm.as_ref(), self.k_norm.as_ref(), None, &self.out_proj, f);
     }
 }
 
@@ -727,52 +737,45 @@ mod tests {
         }
     }
 
+    fn f32s(t: &Tensor) -> Vec<f32> {
+        t.to_vec::<f32>().unwrap()
+    }
+
+    fn max_diff(a: &Tensor, b: &Tensor) -> f32 {
+        f32s(a).iter().zip(f32s(b)).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max)
+    }
+
+    fn setup(seed: u64, rope_hw: usize) -> (Rng, MultiHeadAttention, RoPE2d) {
+        let mut rng = Rng::seed(seed);
+        let mha = MultiHeadAttention::new(MultiHeadAttentionConfig::new(8, 2), &mut rng);
+        let rope = RoPE2d::new(4, rope_hw, rope_hw).unwrap();
+        (rng, mha, rope)
+    }
+
     #[test]
     fn windowed_2d_attention_matches_global_when_window_covers_grid() {
-        let mut rng = Rng::seed(701);
-        let mha = MultiHeadAttention::new(MultiHeadAttentionConfig::new(8, 2), &mut rng);
-        let rope = RoPE2d::new(4, 8, 8).unwrap();
+        let (mut rng, mha, rope) = setup(701, 8);
         let x = Tensor::randn([2, 8, 4, 6], 0.0, 0.5, &mut rng);
-
         let global = mha.forward_2d(&x, Some(&rope)).unwrap();
+        let gbits: Vec<u32> = f32s(&global).into_iter().map(f32::to_bits).collect();
         for (window, shift) in [(6, 0), (8, 0), (8, 4)] {
             let win = mha.forward_2d_windowed(&x, &rope, window, shift).unwrap();
-            assert!(win.is_contiguous());
-            assert_eq!(win.dims(), global.dims());
-            let gv = global.to_vec::<f32>().unwrap();
-            let wv = win.to_vec::<f32>().unwrap();
-            assert_eq!(
-                gv.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                wv.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                "window={window}, shift={shift} should match global attention bit-identically"
-            );
+            assert!(win.is_contiguous() && win.dims() == global.dims());
+            let wbits: Vec<u32> = f32s(&win).into_iter().map(f32::to_bits).collect();
+            assert_eq!(gbits, wbits, "window={window}, shift={shift}");
         }
     }
 
     #[test]
     fn windowed_2d_attention_decouples_rope_table_and_validates_args() {
-        let mut rng = Rng::seed(702);
-        let mha = MultiHeadAttention::new(MultiHeadAttentionConfig::new(8, 2), &mut rng);
-        // RoPE2d only sized for window=4, while input grid is 9x11 (> 4)!
-        let rope_w4 = RoPE2d::new(4, 4, 4).unwrap();
+        let (mut rng, mha, rope_w4) = setup(702, 4);
         let x = Tensor::randn([1, 8, 9, 11], 0.0, 0.5, &mut rng);
-
         let y0 = mha.forward_2d_windowed(&x, &rope_w4, 4, 0).unwrap();
         let y2 = mha.forward_2d_windowed(&x, &rope_w4, 4, 2).unwrap();
-        assert_eq!(y0.dims(), &[1, 8, 9, 11]);
-        assert_eq!(y2.dims(), &[1, 8, 9, 11]);
+        assert_eq!((y0.dims(), y2.dims()), (&[1, 8, 9, 11][..], &[1, 8, 9, 11][..]));
         assert!(y0.is_contiguous() && y2.is_contiguous());
-        assert!(y0.to_vec::<f32>().unwrap().iter().all(|v| v.is_finite()));
-        assert!(y2.to_vec::<f32>().unwrap().iter().all(|v| v.is_finite()));
-        // Shifted window must actually cross-mix windows and differ from unshifted output.
-        let diff: f32 = y0
-            .to_vec::<f32>()
-            .unwrap()
-            .iter()
-            .zip(y2.to_vec::<f32>().unwrap())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0, f32::max);
-        assert!(diff > 1e-4, "shifted windowed attention should differ from unshifted (diff={diff})");
+        assert!(f32s(&y0).iter().chain(&f32s(&y2)).all(|v| v.is_finite()));
+        assert!(max_diff(&y0, &y2) > 1e-4, "shifted windowed attention should differ from unshifted");
 
         assert!(mha.forward_2d_windowed(&x, &rope_w4, 0, 0).is_err());
         assert!(mha.forward_2d_windowed(&x, &rope_w4, 4, 4).is_err());
@@ -781,98 +784,46 @@ mod tests {
 
     #[test]
     fn windowed_2d_attention_odd_grid_finite_diff_grad_check() {
-        let mut rng = Rng::seed(703);
-        let mha = MultiHeadAttention::new(MultiHeadAttentionConfig::new(8, 2), &mut rng);
-        let rope = RoPE2d::new(4, 4, 4).unwrap();
-        let x = Tensor::randn([1, 8, 5, 7], 0.0, 0.4, &mut rng);
+        let (mut rng, mha, rope) = setup(703, 4);
         let opts = GradCheck { eps: 1e-3, atol: 2e-3, rtol: 2e-2, max_checks: 20, seed: 703 };
-
-        for shift in [0usize, 2] {
+        let x = Tensor::randn([1, 8, 5, 7], 0.0, 0.4, &mut rng);
+        let x_1ax = Tensor::randn([1, 8, 3, 7], 0.0, 0.4, &mut rng);
+        for (inp, shift) in [(&x, 0usize), (&x, 2), (&x_1ax, 2)] {
             grad_check_with(
                 |vs| mha.forward_2d_windowed(&vs[0], &rope, 4, shift).map_err(core_err),
-                std::slice::from_ref(&x),
+                std::slice::from_ref(inp),
                 &opts,
             )
             .unwrap_or_else(|e| panic!("grad_check failed for shift={shift}: {e}"));
         }
-
-        // Single-axis windowing (`nh == 1, nw == 2`, asymmetric shift_h=0, shift_w=2).
-        let x_1ax = Tensor::randn([1, 8, 3, 7], 0.0, 0.4, &mut rng);
-        grad_check_with(
-            |vs| mha.forward_2d_windowed(&vs[0], &rope, 4, 2).map_err(core_err),
-            std::slice::from_ref(&x_1ax),
-            &opts,
-        )
-        .unwrap();
     }
 
     #[test]
     fn windowed_2d_attention_masks_wrapped_edges_and_padded_keys() {
-        let mut rng = Rng::seed(704);
-        let mha = MultiHeadAttention::new(MultiHeadAttentionConfig::new(8, 2), &mut rng);
-        let rope = RoPE2d::new(4, 4, 4).unwrap();
-
-        // 1. 8x8 grid, window=4, shift=2: perturbing row 0 (top edge) must NOT affect row 7 (bottom edge)
-        //    even though cyclic shifting places rows [6, 7, 0, 1] into the same window.
+        let (mut rng, mha, rope) = setup(704, 4);
         let base = Tensor::randn([2, 8, 8, 8], 0.0, 0.5, &mut rng);
-        let mut perturbed_v = base.to_vec::<f32>().unwrap();
-        for b_idx in 0..2 {
-            for ch in 0..8 {
-                for col in 0..8 {
-                    perturbed_v[((b_idx * 8 + ch) * 8) * 8 + col] += 5.0; // row 0 only
-                }
-            }
-        }
-        let x_top = Tensor::from_vec(perturbed_v, [2, 8, 8, 8]).unwrap();
         let y_base = mha.forward_2d_windowed(&base, &rope, 4, 2).unwrap();
-        let y_top = mha.forward_2d_windowed(&x_top, &rope, 4, 2).unwrap();
-        let row7_base = y_base.narrow(2, 7, 1).unwrap().to_vec::<f32>().unwrap();
-        let row7_top = y_top.narrow(2, 7, 1).unwrap().to_vec::<f32>().unwrap();
-        let max_row7_diff: f32 =
-            row7_base.iter().zip(&row7_top).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
-        assert_eq!(
-            max_row7_diff, 0.0,
-            "shifted window leaked row 0 perturbation into opposite bottom edge row 7 (diff={max_row7_diff})"
-        );
-        // Same check horizontally: perturbing col 0 must NOT affect col 7.
-        let mut perturbed_h = base.to_vec::<f32>().unwrap();
-        for b_idx in 0..2 {
-            for ch in 0..8 {
-                for row in 0..8 {
-                    perturbed_h[((b_idx * 8 + ch) * 8 + row) * 8] += 5.0; // col 0 only
+
+        for (dim, label, bump_col) in [(2usize, "row", false), (3, "col", true)] {
+            let mut pv = f32s(&base);
+            for b in 0..2 {
+                for c in 0..8 {
+                    for k in 0..8 {
+                        let (r, col) = if bump_col { (k, 0) } else { (0, k) };
+                        pv[((b * 8 + c) * 8 + r) * 8 + col] += 5.0;
+                    }
                 }
             }
+            let y_p =
+                mha.forward_2d_windowed(&Tensor::from_vec(pv, [2, 8, 8, 8]).unwrap(), &rope, 4, 2).unwrap();
+            let diff = max_diff(&y_base.narrow(dim, 7, 1).unwrap(), &y_p.narrow(dim, 7, 1).unwrap());
+            assert_eq!(diff, 0.0, "shifted window leaked {label} 0 into opposite edge (diff={diff})");
         }
-        let x_left = Tensor::from_vec(perturbed_h, [2, 8, 8, 8]).unwrap();
-        let y_left = mha.forward_2d_windowed(&x_left, &rope, 4, 2).unwrap();
-        let col7_base = y_base.narrow(3, 7, 1).unwrap().to_vec::<f32>().unwrap();
-        let col7_left = y_left.narrow(3, 7, 1).unwrap().to_vec::<f32>().unwrap();
-        let max_col7_diff: f32 =
-            col7_base.iter().zip(&col7_left).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
-        assert_eq!(
-            max_col7_diff, 0.0,
-            "shifted window leaked col 0 perturbation into opposite right edge col 7 (diff={max_col7_diff})"
-        );
 
-        // 2. Non-divisible grid (5x5, window=4 -> 1 real row/col + 3 padded rows/cols in border windows):
-        //    changing bias on V or padding length must NOT let padded keys dilute the single real corner pixel.
-        //    Specifically, on a 5x5 grid with shift=0, the bottom-right window contains ONLY real pixel (4, 4)
-        //    plus 15 padded pixels; with padded keys masked out, (4, 4) must attend 100% to itself!
         let x5 = Tensor::randn([1, 8, 5, 5], 0.0, 0.5, &mut rng);
         let y5 = mha.forward_2d_windowed(&x5, &rope, 4, 0).unwrap();
-        let corner_in = x5.narrow(2, 4, 1).unwrap().narrow(3, 4, 1).unwrap();
-        let corner_ref = mha.forward_2d(&corner_in, Some(&rope)).unwrap();
-        let corner_got = y5.narrow(2, 4, 1).unwrap().narrow(3, 4, 1).unwrap();
-        let max_pad_diff: f32 = corner_ref
-            .to_vec::<f32>()
-            .unwrap()
-            .iter()
-            .zip(corner_got.to_vec::<f32>().unwrap())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0, f32::max);
-        assert!(
-            max_pad_diff < 1e-5,
-            "padded keys leaked into isolated corner pixel (4,4) on 5x5 grid (diff={max_pad_diff})"
-        );
+        let corner = |t: &Tensor| t.narrow(2, 4, 1).unwrap().narrow(3, 4, 1).unwrap();
+        let diff = max_diff(&mha.forward_2d(&corner(&x5), Some(&rope)).unwrap(), &corner(&y5));
+        assert!(diff < 1e-5, "padded keys leaked into isolated corner pixel (diff={diff})");
     }
 }

@@ -40,28 +40,44 @@ pub(crate) fn new_run(kind: OptimKind, seed: u64) -> Run {
     new_run_with(kind, seed, MuSgdWeights::default())
 }
 
+pub(crate) fn build_opt(
+    kind: OptimKind,
+    model: &dyn Module,
+    weights: MuSgdWeights,
+    boosted: bool,
+) -> Box<dyn Optimizer> {
+    match kind {
+        OptimKind::Sgd => {
+            Box::new(Sgd::new(StandardGroups::from_module(model).into_groups(0.01, 0.9, 5e-4)).unwrap())
+        }
+        OptimKind::AdamW => {
+            Box::new(AdamW::new(StandardGroups::from_module(model).into_groups(0.01, 0.9, 5e-4)).unwrap())
+        }
+        OptimKind::MuSgd => {
+            let gs = if boosted {
+                boosted_groups(model)
+            } else {
+                StandardGroups::from_module(model).into_groups(0.01, 0.9, 5e-4)
+            };
+            Box::new(MuSgd::with_weights(gs, weights).unwrap())
+        }
+    }
+}
+
 pub(crate) fn new_run_with(kind: OptimKind, seed: u64, weights: MuSgdWeights) -> Run {
     let model = net(3, &mut Rng::seed(seed));
     let ema = ModelEma::new(net(3, &mut Rng::seed(seed + 100)), &model).unwrap();
-    let opt: Box<dyn Optimizer> = match kind {
-        OptimKind::Sgd => {
-            Box::new(Sgd::new(StandardGroups::from_module(&model).into_groups(0.01, 0.9, 5e-4)).unwrap())
-        }
-        OptimKind::AdamW => {
-            Box::new(AdamW::new(StandardGroups::from_module(&model).into_groups(0.01, 0.9, 5e-4)).unwrap())
-        }
-        OptimKind::MuSgd => Box::new(MuSgd::with_weights(boosted_groups(&model), weights).unwrap()),
-    };
+    let opt = build_opt(kind, &model, weights, true);
     let acc = GradAccumulator::new(&model.parameters());
     let rng = RngState { seed, streams: [("data".to_string(), Rng::seed(seed ^ 0xda7a))].into() };
     Run { model, opt, sched: default_sched(), ema, acc, rng }
 }
 
-pub(crate) fn train_steps(r: &mut Run, n: usize) {
+pub(crate) fn train_steps_shape(r: &mut Run, shape: [usize; 4], micro: usize, n: usize) {
     for _ in 0..n {
         let data = r.rng.streams.get_mut("data").unwrap();
-        for _ in 0..2 {
-            let x = Tensor::randn([2, 3, 8, 8], 0.0, 1.0, data);
+        for _ in 0..micro {
+            let x = Tensor::randn(shape, 0.0, 1.0, data);
             let loss = r.model.forward(&x).unwrap().square().unwrap().mean_all().unwrap();
             r.acc.add(&loss.backward().unwrap()).unwrap();
         }
@@ -72,6 +88,10 @@ pub(crate) fn train_steps(r: &mut Run, n: usize) {
         r.sched.advance();
         r.acc.zero();
     }
+}
+
+pub(crate) fn train_steps(r: &mut Run, n: usize) {
+    train_steps_shape(r, [2, 3, 8, 8], 2, n);
 }
 
 pub(crate) fn with_parts<T>(r: &Run, f: impl FnOnce(&CheckpointParts<'_>) -> T) -> T {
@@ -343,103 +363,166 @@ impl Module for FakeAdapters {
     }
 }
 
+struct FakeAuxHead(ConvBnAct);
+
+impl Module for FakeAuxHead {
+    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
+        f("aux_head.box.p3.conv0", &self.0);
+    }
+}
+
+trait ExtraLoss: Module {
+    fn extra_loss(&self, x: &Tensor) -> Tensor;
+}
+impl ExtraLoss for FakeAdapters {
+    fn extra_loss(&self, x: &Tensor) -> Tensor {
+        self.0.forward(x).unwrap().square().unwrap().mean_all().unwrap()
+    }
+}
+impl ExtraLoss for FakeAuxHead {
+    fn extra_loss(&self, x: &Tensor) -> Tensor {
+        self.0.forward(x).unwrap().square().unwrap().mean_all().unwrap()
+    }
+}
+
+struct ExtraRun<E: ExtraLoss> {
+    run: Run,
+    extra: Option<E>,
+}
+
+impl<E: ExtraLoss> ExtraRun<E> {
+    fn new(seed: u64, extra: Option<E>, kind: OptimKind, momentum: f64, normuon: bool) -> Self {
+        let model = net(3, &mut Rng::seed(seed));
+        let ema = ModelEma::new(net(3, &mut Rng::seed(seed + 100)), &model).unwrap();
+        let mut sg = StandardGroups::from_module(&model);
+        let mut params = model.parameters();
+        if let Some(ex) = &extra {
+            let eg = StandardGroups::from_module(ex);
+            sg.decay.extend(eg.decay);
+            sg.bn.extend(eg.bn);
+            sg.bias.extend(eg.bias);
+            sg.depthwise.extend(eg.depthwise);
+            params.extend(ex.parameters());
+        }
+        let gs = sg.into_groups(0.01, momentum, 5e-4);
+        let opt: Box<dyn Optimizer> = match kind {
+            OptimKind::AdamW => Box::new(AdamW::new(gs).unwrap()),
+            OptimKind::MuSgd => {
+                let mut o = MuSgd::new(gs).unwrap();
+                if normuon {
+                    o = o.with_normuon(0.95).unwrap();
+                }
+                Box::new(o)
+            }
+            OptimKind::Sgd => Box::new(Sgd::new(gs).unwrap()),
+        };
+        let run = Run {
+            acc: GradAccumulator::new(&params),
+            model,
+            opt,
+            sched: default_sched(),
+            ema,
+            rng: RngState { seed, streams: [("data".to_string(), Rng::seed(seed ^ 0xda7a))].into() },
+        };
+        Self { run, extra }
+    }
+
+    fn step(&mut self, n: usize) {
+        for _ in 0..n {
+            let x = Tensor::randn([2, 3, 8, 8], 0.0, 1.0, self.run.rng.streams.get_mut("data").unwrap());
+            let mut loss = self.run.model.forward(&x).unwrap().square().unwrap().mean_all().unwrap();
+            if let Some(ex) = &self.extra {
+                loss = loss.add(&ex.extra_loss(&x)).unwrap();
+            }
+            self.run.acc.add(&loss.backward().unwrap()).unwrap();
+            self.run.sched.apply(self.run.opt.as_mut());
+            self.run.opt.step(&self.run.acc).unwrap();
+            self.run.ema.update(&self.run.model).unwrap();
+            self.run.sched.advance();
+            self.run.acc.zero();
+        }
+    }
+
+    fn snap(&self) -> Vec<(String, Vec<u32>)> {
+        let mut s = state_bits(&self.run.model);
+        if let Some(ex) = &self.extra {
+            s.extend(state_bits(ex));
+        }
+        s.extend(state_bits(self.run.ema.module()).into_iter().map(|(n, b)| (format!("ema.{n}"), b)));
+        s.extend(self.run.opt.state_tensors().unwrap().into_iter().map(|(n, t)| (n, bits(&t))));
+        s
+    }
+
+    fn save(&self, path: &Path, is_aux: bool) -> FileContents {
+        let (ad, aux) = match self.extra.as_ref().map(|e| e as &dyn Module) {
+            Some(m) if is_aux => (None, Some(m)),
+            other => (other, None),
+        };
+        let contents = with_parts(&self.run, |p| {
+            checkpoint_contents_with_extras(&meta(FileKind::Checkpoint, 3), p, ad, aux).unwrap()
+        });
+        safetensors::write_file(path, Some(&contents.0), &contents.1).unwrap();
+        contents
+    }
+
+    fn resume(&mut self, f: &ModelFile, is_aux: bool, allow_change: bool) -> Result<Resumed> {
+        let (ad, aux) = match self.extra.as_ref().map(|e| e as &dyn Module) {
+            Some(m) if is_aux => (None, Some(m)),
+            other => (other, None),
+        };
+        let res = f.resume_with_extras(
+            &self.run.model,
+            ad,
+            aux,
+            self.run.opt.as_mut(),
+            Some(&mut self.run.ema),
+            Some(classes(3)),
+            allow_change,
+        )?;
+        (self.run.sched, self.run.rng) = (res.schedule.clone(), res.rng.clone());
+        Ok(res)
+    }
+}
+
+fn mk_adapter(seed: u64) -> FakeAdapters {
+    FakeAdapters(Conv2d::try_new(Conv2dConfig::new(3, 3, 1), &mut Rng::seed(seed ^ 99)).unwrap())
+}
+
+fn mk_aux(seed: u64) -> FakeAuxHead {
+    FakeAuxHead(ConvBnAct::new(3, 3, 3, 1, 1, Activation::Silu, &mut Rng::seed(seed ^ 0x55)))
+}
+
 #[test]
 fn distill_adapters_checkpoint_resume_and_export_exclusion() {
-    let make_run = |seed: u64, with_adapters: bool| {
-        let mut rng = Rng::seed(seed);
-        let model = net(3, &mut rng);
-        let ema = ModelEma::new(net(3, &mut Rng::seed(seed + 100)), &model).unwrap();
-        let adapters = with_adapters.then(|| {
-            FakeAdapters(Conv2d::try_new(Conv2dConfig::new(3, 3, 1), &mut Rng::seed(seed ^ 99)).unwrap())
-        });
-        let mut sg = StandardGroups::from_module(&model);
-        if let Some(ad) = &adapters {
-            let ag = StandardGroups::from_module(ad);
-            sg.decay.extend(ag.decay);
-            sg.bn.extend(ag.bn);
-            sg.bias.extend(ag.bias);
-        }
-        let opt = AdamW::new(sg.into_groups(0.01, 0.9, 5e-4)).unwrap();
-        let mut params = model.parameters();
-        if let Some(ad) = &adapters {
-            params.extend(ad.parameters());
-        }
-        let acc = GradAccumulator::new(&params);
-        let rng_state = RngState { seed, streams: [("data".to_string(), Rng::seed(seed ^ 0xda7a))].into() };
-        (model, adapters, opt, default_sched(), ema, acc, rng_state)
+    let mk = |seed: u64, with_ad: bool| {
+        ExtraRun::new(seed, with_ad.then(|| mk_adapter(seed)), OptimKind::AdamW, 0.9, false)
     };
-    let step = |model: &Sequential,
-                adapters: Option<&FakeAdapters>,
-                opt: &mut AdamW,
-                sched: &mut LrSchedule,
-                ema: &mut ModelEma<Sequential>,
-                acc: &mut GradAccumulator,
-                rng: &mut RngState,
-                n: usize| {
-        for _ in 0..n {
-            let data = rng.streams.get_mut("data").unwrap();
-            let x = Tensor::randn([2, 3, 8, 8], 0.0, 1.0, data);
-            let mut loss = model.forward(&x).unwrap().square().unwrap().mean_all().unwrap();
-            if let Some(ad) = adapters {
-                let al = ad.0.forward(&x).unwrap().square().unwrap().mean_all().unwrap();
-                loss = loss.add(&al).unwrap();
-            }
-            acc.add(&loss.backward().unwrap()).unwrap();
-            sched.apply(opt);
-            opt.step(acc).unwrap();
-            ema.update(model).unwrap();
-            sched.advance();
-            acc.zero();
-        }
-    };
-    let snap =
-        |model: &Sequential, adapters: Option<&FakeAdapters>, opt: &AdamW, ema: &ModelEma<Sequential>| {
-            let mut s = state_bits(model);
-            if let Some(ad) = adapters {
-                s.extend(state_bits(ad));
-            }
-            s.extend(state_bits(ema.module()).into_iter().map(|(n, b)| (format!("ema.{n}"), b)));
-            s.extend(opt.state_tensors().unwrap().into_iter().map(|(n, t)| (n, bits(&t))));
-            s
-        };
-
-    let (m1, a1, mut o1, mut s1, mut e1, mut acc1, mut r1) = make_run(11, true);
-    step(&m1, a1.as_ref(), &mut o1, &mut s1, &mut e1, &mut acc1, &mut r1, 2);
-    let train_json = serde_json::json!({ "epochs": 2, "batch": 2 });
-    let parts = CheckpointParts {
-        model: &m1,
-        ema: Some(&e1),
-        optimizer: &o1,
-        schedule: &s1,
-        rng: &r1,
-        epoch: 1,
-        best: BestState { epoch: 0, fitness: Some(0.25) },
-        train_config: &train_json,
-    };
-    let (map, tensors) = checkpoint_contents_with_adapters(
-        &meta(FileKind::Checkpoint, 3),
-        &parts,
-        a1.as_ref().map(|a| a as &dyn Module),
-    )
-    .unwrap();
+    let mut r1 = mk(11, true);
+    r1.step(2);
     let ckpt_path = tmp("distill-adapter-ckpt.folo");
-    safetensors::write_file(&ckpt_path, Some(&map), &tensors).unwrap();
+    let (map, tensors) = r1.save(&ckpt_path, false);
 
-    // Checkpoint holds distill_adapter.* and optim.distill_adapter.*, never ema.distill_adapter.*.
     let file = ModelFile::open(&ckpt_path).unwrap();
     let names: Vec<&str> = file.tensor_infos().iter().map(|i| i.name.as_str()).collect();
-    assert!(names.contains(&"distill_adapter.cwd.p3.weight"));
-    assert!(names.contains(&"distill_adapter.cwd.p3.bias"));
-    assert!(names.contains(&"optim.distill_adapter.cwd.p3.weight.exp_avg"));
+    for want in [
+        "distill_adapter.cwd.p3.weight",
+        "distill_adapter.cwd.p3.bias",
+        "optim.distill_adapter.cwd.p3.weight.exp_avg",
+    ] {
+        assert!(names.contains(&want), "missing {want}");
+    }
     assert!(!names.iter().any(|n| n.starts_with("ema.distill_adapter.")));
 
-    // Exported inference weights contain ZERO distill_adapter.* tensors.
     let exported = tmp("distill-adapter-export.folo");
     file.export(&exported, FloatDType::F32).unwrap();
-    let ef = ModelFile::open(&exported).unwrap();
-    assert!(!ef.tensor_infos().iter().any(|i| i.name.starts_with("distill_adapter.")));
+    assert!(
+        !ModelFile::open(&exported)
+            .unwrap()
+            .tensor_infos()
+            .iter()
+            .any(|i| i.name.starts_with("distill_adapter."))
+    );
 
-    // FileKind::Weights rejects distill_adapter.* tensors.
     let mut bad_w = map.clone();
     bad_w.insert("folo.kind".into(), "weights".into());
     let adapter_only: Vec<_> = tensors
@@ -449,363 +532,122 @@ fn distill_adapters_checkpoint_resume_and_export_exclusion() {
         .collect();
     assert!(rewrite(&bad_w, &adapter_only).is_err());
 
-    // Strict bit-exact resume restores model, adapters, EMA, and optimizer identically.
-    step(&m1, a1.as_ref(), &mut o1, &mut s1, &mut e1, &mut acc1, &mut r1, 2);
-    let want = snap(&m1, a1.as_ref(), &o1, &e1);
-    let (m2, a2, mut o2, _, mut e2, mut acc2, _) = make_run(77, true);
-    let res = file
-        .resume_with_distill_adapters(
-            &m2,
-            a2.as_ref().map(|a| a as &dyn Module),
-            &mut o2,
-            Some(&mut e2),
-            Some(classes(3)),
-            false,
-        )
-        .unwrap();
-    let (mut s2, mut r2) = (res.schedule, res.rng);
-    step(&m2, a2.as_ref(), &mut o2, &mut s2, &mut e2, &mut acc2, &mut r2, 2);
-    assert_snapshots_eq(&snap(&m2, a2.as_ref(), &o2, &e2), &want, "distill adapter strict resume");
+    r1.step(2);
+    let mut r2 = mk(77, true);
+    r2.resume(&file, false, false).unwrap();
+    r2.step(2);
+    assert_snapshots_eq(&r2.snap(), &r1.snap(), "distill adapter strict resume");
 
-    // Without allow_adapter_change, dropping adapters on resume fails; with allow_adapter_change=true it succeeds.
-    let (m3, _, mut o3, _, mut e3, _, _) = make_run(88, false);
-    assert!(
-        file.resume_with_distill_adapters(&m3, None, &mut o3, Some(&mut e3), Some(classes(3)), false)
-            .is_err()
-    );
-    file.resume_with_distill_adapters(&m3, None, &mut o3, Some(&mut e3), Some(classes(3)), true).unwrap();
+    let mut r3 = mk(88, false);
+    assert!(r3.resume(&file, false, false).is_err());
+    r3.resume(&file, false, true).unwrap();
 }
 
 #[test]
 fn musgd_distill_adapters_checkpoint_resume_strict_and_change() {
-    let make_musgd = |seed: u64, with_adapters: bool, momentum: f64, normuon: bool| {
-        let model = net(3, &mut Rng::seed(seed));
-        let ema = ModelEma::new(net(3, &mut Rng::seed(seed + 100)), &model).unwrap();
-        let adapters = with_adapters.then(|| {
-            FakeAdapters(Conv2d::try_new(Conv2dConfig::new(3, 3, 1), &mut Rng::seed(seed ^ 99)).unwrap())
-        });
-        let mut sg = StandardGroups::from_module(&model);
-        if let Some(ad) = &adapters {
-            let ag = StandardGroups::from_module(ad);
-            sg.decay.extend(ag.decay);
-            sg.bn.extend(ag.bn);
-            sg.bias.extend(ag.bias);
-            sg.depthwise.extend(ag.depthwise);
-        }
-        let mut opt = MuSgd::new(sg.into_groups(0.01, momentum, 5e-4)).unwrap();
-        if normuon {
-            opt = opt.with_normuon(0.95).unwrap();
-        }
-        let mut params = model.parameters();
-        if let Some(ad) = &adapters {
-            params.extend(ad.parameters());
-        }
-        let acc = GradAccumulator::new(&params);
-        let rng = RngState { seed, streams: [("data".to_string(), Rng::seed(seed ^ 0xda7a))].into() };
-        (model, adapters, opt, default_sched(), ema, acc, rng)
+    let mk = |seed: u64, with_ad: bool, mom: f64| {
+        ExtraRun::new(seed, with_ad.then(|| mk_adapter(seed)), OptimKind::MuSgd, mom, true)
     };
-    let step = |model: &Sequential,
-                adapters: Option<&FakeAdapters>,
-                opt: &mut MuSgd,
-                sched: &mut LrSchedule,
-                ema: &mut ModelEma<Sequential>,
-                acc: &mut GradAccumulator,
-                rng: &mut RngState,
-                n: usize| {
-        for _ in 0..n {
-            let data = rng.streams.get_mut("data").unwrap();
-            let x = Tensor::randn([2, 3, 8, 8], 0.0, 1.0, data);
-            let mut loss = model.forward(&x).unwrap().square().unwrap().mean_all().unwrap();
-            if let Some(ad) = adapters {
-                let al = ad.0.forward(&x).unwrap().square().unwrap().mean_all().unwrap();
-                loss = loss.add(&al).unwrap();
-            }
-            acc.add(&loss.backward().unwrap()).unwrap();
-            sched.apply(opt);
-            opt.step(acc).unwrap();
-            ema.update(model).unwrap();
-            sched.advance();
-            acc.zero();
-        }
-    };
-    let snap =
-        |model: &Sequential, adapters: Option<&FakeAdapters>, opt: &MuSgd, ema: &ModelEma<Sequential>| {
-            let mut s = state_bits(model);
-            if let Some(ad) = adapters {
-                s.extend(state_bits(ad));
-            }
-            s.extend(state_bits(ema.module()).into_iter().map(|(n, b)| (format!("ema.{n}"), b)));
-            s.extend(opt.state_tensors().unwrap().into_iter().map(|(n, t)| (n, bits(&t))));
-            s
-        };
-    let save_ckpt = |path: &Path,
-                     model: &Sequential,
-                     adapters: Option<&FakeAdapters>,
-                     opt: &MuSgd,
-                     sched: &LrSchedule,
-                     ema: &ModelEma<Sequential>,
-                     rng: &RngState| {
-        let train_json = serde_json::json!({ "epochs": 2, "batch": 2 });
-        let parts = CheckpointParts {
-            model,
-            ema: Some(ema),
-            optimizer: opt,
-            schedule: sched,
-            rng,
-            epoch: 1,
-            best: BestState { epoch: 0, fitness: Some(0.25) },
-            train_config: &train_json,
-        };
-        let (map, tensors) = checkpoint_contents_with_adapters(
-            &meta(FileKind::Checkpoint, 3),
-            &parts,
-            adapters.map(|a| a as &dyn Module),
-        )
-        .unwrap();
-        safetensors::write_file(path, Some(&map), &tensors).unwrap();
-    };
-
-    // 1. Strict bit-exact resume with MuSGD + NorMuon + DistillAdapters.
-    let (m1, a1, mut o1, mut s1, mut e1, mut acc1, mut r1) = make_musgd(21, true, 0.9, true);
-    step(&m1, a1.as_ref(), &mut o1, &mut s1, &mut e1, &mut acc1, &mut r1, 2);
+    let mut r1 = mk(21, true, 0.9);
+    r1.step(2);
     let ckpt_ad = tmp("musgd-distill-adapter-ckpt.folo");
-    save_ckpt(&ckpt_ad, &m1, a1.as_ref(), &o1, &s1, &e1, &r1);
+    r1.save(&ckpt_ad, false);
 
     let f_ad = ModelFile::open(&ckpt_ad).unwrap();
     let names: Vec<&str> = f_ad.tensor_infos().iter().map(|i| i.name.as_str()).collect();
-    assert!(names.contains(&"distill_adapter.cwd.p3.weight"));
-    assert!(names.contains(&"optim.distill_adapter.cwd.p3.weight.momentum_buffer"));
-    assert!(names.contains(&"optim.distill_adapter.cwd.p3.weight.muon_buffer"));
-    assert!(names.contains(&"optim.distill_adapter.cwd.p3.weight.normuon_v"));
-    assert!(names.contains(&"optim.distill_adapter.cwd.p3.bias.momentum_buffer"));
+    for want in [
+        "distill_adapter.cwd.p3.weight",
+        "optim.distill_adapter.cwd.p3.weight.momentum_buffer",
+        "optim.distill_adapter.cwd.p3.weight.muon_buffer",
+        "optim.distill_adapter.cwd.p3.weight.normuon_v",
+        "optim.distill_adapter.cwd.p3.bias.momentum_buffer",
+    ] {
+        assert!(names.contains(&want), "missing {want}");
+    }
     assert!(!names.iter().any(|n| n.starts_with("ema.distill_adapter.")));
 
-    step(&m1, a1.as_ref(), &mut o1, &mut s1, &mut e1, &mut acc1, &mut r1, 2);
-    let want = snap(&m1, a1.as_ref(), &o1, &e1);
-    let (m2, a2, mut o2, _, mut e2, mut acc2, _) = make_musgd(77, true, 0.9, true);
-    let res = f_ad
-        .resume_with_distill_adapters(
-            &m2,
-            a2.as_ref().map(|a| a as &dyn Module),
-            &mut o2,
-            Some(&mut e2),
-            Some(classes(3)),
-            false,
-        )
-        .unwrap();
-    let (mut s2, mut r2) = (res.schedule, res.rng);
-    step(&m2, a2.as_ref(), &mut o2, &mut s2, &mut e2, &mut acc2, &mut r2, 2);
-    assert_snapshots_eq(&snap(&m2, a2.as_ref(), &o2, &e2), &want, "musgd distill adapter strict resume");
+    r1.step(2);
+    let mut r2 = mk(77, true, 0.9);
+    r2.resume(&f_ad, false, false).unwrap();
+    r2.step(2);
+    assert_snapshots_eq(&r2.snap(), &r1.snap(), "musgd distill adapter strict resume");
 
-    // 2. Dropping adapters on resume with allow_adapter_change = true.
-    let (m_drop, _, mut o_drop, _, mut e_drop, mut acc_drop, _) = make_musgd(88, false, 0.9, true);
-    assert!(
-        f_ad.resume_with_distill_adapters(
-            &m_drop,
-            None,
-            &mut o_drop,
-            Some(&mut e_drop),
-            Some(classes(3)),
-            false
-        )
-        .is_err()
-    );
-    let r_drop = f_ad
-        .resume_with_distill_adapters(&m_drop, None, &mut o_drop, Some(&mut e_drop), Some(classes(3)), true)
-        .unwrap();
-    let (mut s_drop, mut rng_drop) = (r_drop.schedule, r_drop.rng);
-    step(&m_drop, None, &mut o_drop, &mut s_drop, &mut e_drop, &mut acc_drop, &mut rng_drop, 1);
+    let mut r_drop = mk(88, false, 0.9);
+    assert!(r_drop.resume(&f_ad, false, false).is_err());
+    r_drop.resume(&f_ad, false, true).unwrap();
+    r_drop.step(1);
 
-    // 3. Adding adapters onto a non-adapter MuSGD+NorMuon checkpoint (both momentum > 0 and momentum == 0).
     for (tag, mom) in [("mom", 0.9), ("zero-mom", 0.0)] {
-        let (mp, _, mut op, mut sp, mut ep, mut accp, mut rp) = make_musgd(33, false, mom, true);
-        step(&mp, None, &mut op, &mut sp, &mut ep, &mut accp, &mut rp, 2);
+        let mut rp = mk(33, false, mom);
+        rp.step(2);
         let p = tmp(&format!("musgd-plain-{tag}.folo"));
-        save_ckpt(&p, &mp, None, &op, &sp, &ep, &rp);
+        rp.save(&p, false);
         let fp = ModelFile::open(&p).unwrap();
 
-        let (ma, aa, mut oa, _, mut ea, mut acca, _) = make_musgd(99, true, mom, true);
-        assert!(
-            fp.resume_with_distill_adapters(
-                &ma,
-                aa.as_ref().map(|a| a as &dyn Module),
-                &mut oa,
-                Some(&mut ea),
-                Some(classes(3)),
-                false,
-            )
-            .is_err()
-        );
-        let ra = fp
-            .resume_with_distill_adapters(
-                &ma,
-                aa.as_ref().map(|a| a as &dyn Module),
-                &mut oa,
-                Some(&mut ea),
-                Some(classes(3)),
-                true,
-            )
-            .unwrap();
-        let (mut sa, mut rnga) = (ra.schedule, ra.rng);
-        step(&ma, aa.as_ref(), &mut oa, &mut sa, &mut ea, &mut acca, &mut rnga, 2);
-    }
-}
-
-struct FakeAuxHead(folo_nn::ConvBnAct);
-impl Module for FakeAuxHead {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("aux_head.box.p3.conv0", &self.0);
+        let mut ra = mk(99, true, mom);
+        assert!(ra.resume(&fp, false, false).is_err());
+        ra.resume(&fp, false, true).unwrap();
+        ra.step(2);
     }
 }
 
 #[test]
 fn aux_head_namespace_checkpoint_resume_and_weights_rejection() {
-    use folo_nn::io::{checkpoint_contents_with_extras, save_weights};
-
-    let make = |seed: u64| {
-        let model = net(3, &mut Rng::seed(seed));
-        let ema = ModelEma::new(net(3, &mut Rng::seed(seed + 100)), &model).unwrap();
-        let aux = FakeAuxHead(folo_nn::ConvBnAct::new(
-            3,
-            3,
-            3,
-            1,
-            1,
-            folo_nn::Activation::Silu,
-            &mut Rng::seed(seed ^ 0x55),
-        ));
-        let mut sg = StandardGroups::from_module(&model);
-        let ag = StandardGroups::from_module(&aux);
-        sg.decay.extend(ag.decay);
-        sg.bn.extend(ag.bn);
-        sg.bias.extend(ag.bias);
-        sg.depthwise.extend(ag.depthwise);
-        let opt = MuSgd::new(sg.into_groups(0.01, 0.9, 5e-4)).unwrap().with_normuon(0.95).unwrap();
-        let mut params = model.parameters();
-        params.extend(aux.parameters());
-        let acc = GradAccumulator::new(&params);
-        let rng = RngState { seed, streams: [("data".to_string(), Rng::seed(seed ^ 0xda7a))].into() };
-        (model, aux, opt, default_sched(), ema, acc, rng)
+    let mk = |seed: u64, with_aux: bool| {
+        ExtraRun::new(seed, with_aux.then(|| mk_aux(seed)), OptimKind::MuSgd, 0.9, true)
     };
-    let step = |model: &Sequential,
-                aux: &FakeAuxHead,
-                opt: &mut MuSgd,
-                sched: &mut LrSchedule,
-                ema: &mut ModelEma<Sequential>,
-                acc: &mut GradAccumulator,
-                rng: &mut RngState,
-                n: usize| {
-        for _ in 0..n {
-            let x = Tensor::randn([2, 3, 8, 8], 0.0, 1.0, rng.streams.get_mut("data").unwrap());
-            let loss = model
-                .forward(&x)
-                .unwrap()
-                .square()
-                .unwrap()
-                .mean_all()
-                .unwrap()
-                .add(&aux.0.forward(&x).unwrap().square().unwrap().mean_all().unwrap())
-                .unwrap();
-            acc.add(&loss.backward().unwrap()).unwrap();
-            sched.apply(opt);
-            opt.step(acc).unwrap();
-            ema.update(model).unwrap();
-            sched.advance();
-            acc.zero();
-        }
-    };
-    let snap = |model: &Sequential, aux: &FakeAuxHead, opt: &MuSgd, ema: &ModelEma<Sequential>| {
-        let mut s = state_bits(model);
-        s.extend(state_bits(aux));
-        s.extend(state_bits(ema.module()).into_iter().map(|(n, b)| (format!("ema.{n}"), b)));
-        s.extend(opt.state_tensors().unwrap().into_iter().map(|(n, t)| (n, bits(&t))));
-        s
-    };
-
-    let (m1, a1, mut o1, mut s1, mut e1, mut acc1, mut r1) = make(17);
-    step(&m1, &a1, &mut o1, &mut s1, &mut e1, &mut acc1, &mut r1, 2);
-
+    let mut r1 = mk(17, true);
+    r1.step(2);
     let ckpt = tmp("aux-head-ckpt.folo");
-    let train_json = serde_json::json!({ "epochs": 2, "batch": 2 });
-    let parts = CheckpointParts {
-        model: &m1,
-        ema: Some(&e1),
-        optimizer: &o1,
-        schedule: &s1,
-        rng: &r1,
-        epoch: 1,
-        best: BestState { epoch: 0, fitness: Some(0.25) },
-        train_config: &train_json,
-    };
-    let (map, tensors) =
-        checkpoint_contents_with_extras(&meta(FileKind::Checkpoint, 3), &parts, None, Some(&a1)).unwrap();
-    safetensors::write_file(&ckpt, Some(&map), &tensors).unwrap();
+    r1.save(&ckpt, true);
 
     let f = ModelFile::open(&ckpt).unwrap();
     let names: Vec<&str> = f.tensor_infos().iter().map(|i| i.name.as_str()).collect();
-    assert!(names.contains(&"aux_head.box.p3.conv0.conv.weight"));
-    assert!(names.contains(&"aux_head.box.p3.conv0.bn.running_mean"));
-    assert!(names.contains(&"aux_head.box.p3.conv0.bn.running_var"));
-    assert!(names.contains(&"optim.aux_head.box.p3.conv0.conv.weight.muon_buffer"));
-    assert!(names.contains(&"optim.aux_head.box.p3.conv0.conv.weight.normuon_v"));
+    for want in [
+        "aux_head.box.p3.conv0.conv.weight",
+        "aux_head.box.p3.conv0.bn.running_mean",
+        "aux_head.box.p3.conv0.bn.running_var",
+        "optim.aux_head.box.p3.conv0.conv.weight.muon_buffer",
+        "optim.aux_head.box.p3.conv0.conv.weight.normuon_v",
+    ] {
+        assert!(names.contains(&want), "missing {want}");
+    }
     assert!(!names.iter().any(|n| n.starts_with("ema.aux_head.")));
 
-    // Strict bit-exact resume (including BN running_mean/running_var and MuSGD+NorMuon state).
-    step(&m1, &a1, &mut o1, &mut s1, &mut e1, &mut acc1, &mut r1, 2);
-    let want = snap(&m1, &a1, &o1, &e1);
-    let (m2, a2, mut o2, _, mut e2, mut acc2, _) = make(99);
-    assert!(f.resume_with_extras(&m2, None, None, &mut o2, Some(&mut e2), Some(classes(3)), false).is_err());
-    let res =
-        f.resume_with_extras(&m2, None, Some(&a2), &mut o2, Some(&mut e2), Some(classes(3)), false).unwrap();
-    let (mut s2, mut r2) = (res.schedule, res.rng);
-    step(&m2, &a2, &mut o2, &mut s2, &mut e2, &mut acc2, &mut r2, 2);
-    assert_snapshots_eq(&snap(&m2, &a2, &o2, &e2), &want, "aux_head strict resume");
+    r1.step(2);
+    let mut r2 = mk(99, true);
+    assert!(
+        f.resume_with_extras(
+            &r2.run.model,
+            None,
+            None,
+            r2.run.opt.as_mut(),
+            Some(&mut r2.run.ema),
+            Some(classes(3)),
+            false
+        )
+        .is_err()
+    );
+    r2.resume(&f, true, false).unwrap();
+    r2.step(2);
+    assert_snapshots_eq(&r2.snap(), &r1.snap(), "aux_head strict resume");
 
-    // Weights files strictly forbid aux_head.* tensors, and resume_with_extras reports non-checkpoint kind first.
     let clean_weights = tmp("clean-weights.folo");
-    save_weights(&clean_weights, &meta(FileKind::Weights, 3), &m1).unwrap();
-    let wf = ModelFile::open(&clean_weights).unwrap();
-    let err_kind = wf
-        .resume_with_extras(&m2, None, Some(&a2), &mut o2, Some(&mut e2), Some(classes(3)), false)
-        .unwrap_err()
-        .to_string();
+    save_weights(&clean_weights, &meta(FileKind::Weights, 3), &r1.run.model).unwrap();
+    let err_kind = r2.resume(&ModelFile::open(&clean_weights).unwrap(), true, false).unwrap_err().to_string();
     assert!(err_kind.contains("not a checkpoint"), "unexpected error: {err_kind}");
 
-    // Reverse mismatch: a checkpoint saved without aux_head.* rejects resuming with aux_head = Some(...).
     let no_aux_ckpt = tmp("no-aux-ckpt.folo");
-    let (m_na, _, mut o_na, mut s_na, mut e_na, _, r_na) = {
-        let m = net(3, &mut Rng::seed(31));
-        let e = ModelEma::new(net(3, &mut Rng::seed(131)), &m).unwrap();
-        let sg = StandardGroups::from_module(&m);
-        let o = MuSgd::new(sg.into_groups(0.01, 0.9, 5e-4)).unwrap();
-        let s = LrSchedule::new(DecayKind::Linear, 2, 2, 0.01, 0.0, 0.1, 0.8).unwrap();
-        (m, (), o, s, e, (), RngState { seed: 31, streams: Default::default() })
-    };
-    let parts_na = CheckpointParts {
-        model: &m_na,
-        ema: Some(&e_na),
-        optimizer: &o_na,
-        schedule: &s_na,
-        rng: &r_na,
-        epoch: 1,
-        best: BestState::default(),
-        train_config: &train_json,
-    };
-    let (map_na, tensors_na) =
-        checkpoint_contents_with_extras(&meta(FileKind::Checkpoint, 3), &parts_na, None, None).unwrap();
-    safetensors::write_file(&no_aux_ckpt, Some(&map_na), &tensors_na).unwrap();
-    let f_na = ModelFile::open(&no_aux_ckpt).unwrap();
-    let err_missing = f_na
-        .resume_with_extras(&m2, None, Some(&a2), &mut o2, Some(&mut e2), Some(classes(3)), false)
-        .unwrap_err()
-        .to_string();
+    mk(31, false).save(&no_aux_ckpt, true);
+    let err_missing =
+        r2.resume(&ModelFile::open(&no_aux_ckpt).unwrap(), true, false).unwrap_err().to_string();
     assert!(err_missing.contains("aux_head mismatch on resume") && err_missing.contains("missing"));
-    let _ = (&mut o_na, &mut s_na, &mut e_na);
 
     let bad_weights = tmp("bad-aux-weights.folo");
-    assert!(save_weights(&bad_weights, &meta(FileKind::Weights, 3), &a1).is_err());
+    let aux = r1.extra.as_ref().unwrap();
+    assert!(save_weights(&bad_weights, &meta(FileKind::Weights, 3), aux).is_err());
     let raw_meta = meta(FileKind::Weights, 3).to_map();
-    let raw_t: Vec<(String, Tensor)> = a1.named_tensors().into_iter().map(|t| (t.name, t.tensor)).collect();
+    let raw_t: Vec<(String, Tensor)> = aux.named_tensors().into_iter().map(|t| (t.name, t.tensor)).collect();
     safetensors::write_file(&bad_weights, Some(&raw_meta), &raw_t).unwrap();
     assert!(ModelFile::open(&bad_weights).is_err());
 }

@@ -8,14 +8,15 @@ use std::sync::Arc;
 use folo_core::rng::Rng;
 use folo_core::testing::GradCheck;
 use folo_core::{DType, Tensor, autocast, no_grad};
-use folo_nn::io::{CustomMetadata, FileKind, FileMetadata, FoloFile, TaskKind, save_weights_any};
 use folo_nn::optim::StandardGroups;
 use folo_nn::*;
-use folo_test_support::TestDir;
 use serde::{Deserialize, Serialize};
 
-mod layer_support;
-use layer_support::*;
+mod common;
+use common::{
+    assert_world_weights_round_trip, bits, causal_mask, check_amp_fwd_bwd, close_rel as close, copy_module,
+    core_err as core, f32s, gc, gpu, padded_last_row_mask, param_names as group_names, randn, to_dev,
+};
 
 #[test]
 fn validation_and_error_paths() {
@@ -259,20 +260,12 @@ fn rope_mha_kv_cache_and_rnn_cells() {
     empty.append(Tensor::zeros([1, 2, 0, 4]), Tensor::zeros([1, 2, 0, 4])).unwrap();
     assert!(empty.is_empty() && empty.keys().is_none());
 
-    let mut mv = vec![0.0f32; 16];
-    for i in 0..4 {
-        mv[i * 4 + i + 1..(i + 1) * 4].fill(f32::NEG_INFINITY);
-    }
-    let y_man =
-        nc.forward_with(&x1, None, None, None, Some(&Tensor::from_vec(mv, [1, 1, 4, 4]).unwrap())).unwrap();
+    let y_man = nc.forward_with(&x1, None, None, None, Some(&causal_mask(4))).unwrap();
     let cmha = MultiHeadAttention::new(nc.config().causal(true), &mut rng);
     copy_module(&cmha, &nc);
     close(&y_man, &cmha.forward(&x1).unwrap(), 1e-6, "manual causal");
 
-    let mut pv = vec![0.0f32; 16];
-    pv[12..16].fill(f32::NEG_INFINITY);
-    let y_pad =
-        nc.forward_with(&x1, None, None, None, Some(&Tensor::from_vec(pv, [1, 1, 4, 4]).unwrap())).unwrap();
+    let y_pad = nc.forward_with(&x1, None, None, None, Some(&padded_last_row_mask(4))).unwrap();
     let g_pad = y_pad.sum_all().unwrap().backward().unwrap();
     assert!(f32s(&y_pad).iter().chain(&f32s(g_pad.get(&x1).unwrap())).all(|v| v.is_finite()));
 
@@ -525,28 +518,17 @@ fn checkpoint_module_standard_groups_and_folo_file() {
         spec: u32,
         channels: usize,
     }
-    let dir = TestDir::new("nn-world-layers-io");
-    let path = dir.join("world-block.folo");
     let src = WorldBlock::new(16, 4, 4, 8, 8, &mut rng);
     let (wx, wt) = (randn(&[2, 16, 4, 4], &mut rng), Tensor::from_slice(&[0.5f32, 1.5], [2]).unwrap());
-    let want = {
-        let _g = no_grad();
-        src.forward_block(&wx, &wt).unwrap()
-    };
-    let cfg = WorldCfg { family: "folo-world".into(), spec: 1, channels: 16 };
-    let meta =
-        CustomMetadata::new(TaskKind::World, FileKind::Weights, "folo-world-block", cfg.clone()).unwrap();
-    save_weights_any(&path, &FileMetadata::from(meta), &src).unwrap();
-    let file = FoloFile::open(&path).unwrap();
-    assert_eq!(
-        (file.task(), file.as_custom_metadata().unwrap().parse_config::<WorldCfg>().unwrap()),
-        (TaskKind::World, cfg)
-    );
     let dst = WorldBlock::new(16, 4, 4, 8, 8, &mut Rng::seed(222));
-    let rep = file.load_for_inference(&dst).unwrap();
-    assert!(rep.missing.is_empty() && rep.skipped.is_empty());
-    let _g = no_grad();
-    assert_eq!(bits(&dst.forward_block(&wx, &wt).unwrap()), bits(&want));
+    assert_world_weights_round_trip(
+        "nn-world-layers-io",
+        "folo-world-block",
+        &WorldCfg { family: "folo-world".into(), spec: 1, channels: 16 },
+        &src,
+        &dst,
+        |b| b.forward_block(&wx, &wt).unwrap(),
+    );
 }
 
 fn assert_plan_replays(
@@ -574,7 +556,7 @@ fn assert_plan_replays(
 fn gpu_world_layers_parity_amp_and_forward_plans() {
     let Some(dev) = gpu() else { return };
     let mut rng = Rng::seed(100);
-    let up = |t: &Tensor| t.to_device(dev).unwrap();
+    let up = |t: &Tensor| to_dev(t, dev);
 
     // 1. WorldBlock GPU forward/backward parity + AMP + ForwardPlans replay.
     let cpu_blk = WorldBlock::new(16, 4, 4, 8, 8, &mut rng);
@@ -627,28 +609,19 @@ fn gpu_world_layers_parity_amp_and_forward_plans() {
 
     // 3. AMP: WorldBlock, causal MHA + RoPE, large-logit non-qk_norm MHA, and KvCache + attn_mask.
     let f16 = folo_core::backend::computes_f16(dev);
-    {
-        let _a = autocast();
-        let ya = gpu_blk.forward_block(&xg, &tg).unwrap();
-        if f16 {
-            assert_eq!(ya.dtype(), DType::F16);
-        }
-        close(&ya, &yc, 2e-2, "amp WorldBlock");
-        let ga = ya.to_dtype(DType::F32).unwrap().mul(&wg).unwrap().sum_all().unwrap().backward().unwrap();
-        assert!(f32s(ga.get(&xg).unwrap()).iter().all(|v| v.is_finite()));
-        let ca = cmha.forward_with(&seq_g, Some(&rope), None, None, None).unwrap();
-        if f16 {
-            assert_eq!(ca.dtype(), DType::F16);
-        }
-        close(&ca, &want_c, 2e-2, "amp causal");
-        assert!(
-            f32s(
-                ca.to_dtype(DType::F32).unwrap().sum_all().unwrap().backward().unwrap().get(&seq_g).unwrap()
-            )
-            .iter()
-            .all(|v| v.is_finite())
-        );
-    }
+    let check_amp = |want: &Tensor, inp: &Tensor, tol: f32, tag: &str, fwd: &dyn Fn() -> Tensor| {
+        check_amp_fwd_bwd(want, inp, tol, tag, || {
+            let y = fwd();
+            if f16 {
+                assert_eq!(y.dtype(), DType::F16, "{tag}");
+            }
+            y
+        });
+    };
+    check_amp(&yc, &xg, 2e-2, "amp WorldBlock", &|| gpu_blk.forward_block(&xg, &tg).unwrap());
+    check_amp(&want_c, &seq_g, 2e-2, "amp causal", &|| {
+        cmha.forward_with(&seq_g, Some(&rope), None, None, None).unwrap()
+    });
     let mut big = MultiHeadAttention::from_parts(
         MultiHeadAttentionConfig::new(64, 1).qk_norm(false).bias(false).causal(true),
         Linear::from_tensors(Tensor::full([192, 64], 1.0 / 64.0).requires_grad_(), None).unwrap(),
@@ -662,19 +635,7 @@ fn gpu_world_layers_parity_amp_and_forward_plans() {
     let want_b = big.forward(&bx_c).unwrap();
     big.to_device(dev).unwrap();
     let bx_g = up(&bx_c).requires_grad_();
-    {
-        let _a = autocast();
-        let gb = big.forward(&bx_g).unwrap();
-        if f16 {
-            assert_eq!(gb.dtype(), DType::F16);
-        }
-        close(&gb, &want_b, 5e-2, "amp large-logit");
-        assert!(
-            f32s(gb.to_dtype(DType::F32).unwrap().sum_all().unwrap().backward().unwrap().get(&bx_g).unwrap())
-                .iter()
-                .all(|v| v.is_finite())
-        );
-    }
+    check_amp(&want_b, &bx_g, 5e-2, "amp large-logit", &|| big.forward(&bx_g).unwrap());
     if folo_core::backend::computes_f16(dev) {
         let cfg_k = MultiHeadAttentionConfig::new(32, 2).causal(true);
         let mk_c = MultiHeadAttention::new(cfg_k, &mut rng);

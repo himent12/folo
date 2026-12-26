@@ -264,22 +264,27 @@ impl FoloFile {
                 }
             }
         };
+        let check_float_dtype = |t: &TensorInfo| -> Result<()> {
+            ensure_err!(
+                !t.dtype.to_core().is_some_and(DType::is_float)
+                    || t.dtype.to_core() == Some(meta.dtype().core()),
+                Metadata,
+                "tensor `{}` is {}, but folo.dtype is {}",
+                t.name,
+                t.dtype.as_str(),
+                meta.dtype().as_str()
+            );
+            Ok(())
+        };
         let (mut warnings, mut non_model) = (Vec::new(), Vec::new());
         let mut index = HashMap::with_capacity(container.tensors.len());
         for (i, t) in container.tensors.iter().enumerate() {
-            match Namespace::of(&t.name) {
+            let ns = Namespace::of(&t.name);
+            match ns {
                 Namespace::Reserved => warnings.push(format!("ignoring reserved tensor `{}`", t.name)),
                 Namespace::Model => {
                     ensure_err!(valid_segments(&t.name), Metadata, "invalid tensor name `{}`", t.name);
-                    ensure_err!(
-                        !t.dtype.to_core().is_some_and(DType::is_float)
-                            || t.dtype.to_core() == Some(meta.dtype().core()),
-                        Metadata,
-                        "tensor `{}` is {}, but folo.dtype is {}",
-                        t.name,
-                        t.dtype.as_str(),
-                        meta.dtype().as_str()
-                    );
+                    check_float_dtype(t)?;
                 }
                 Namespace::Ema => {
                     ensure_err!(
@@ -292,15 +297,7 @@ impl FoloFile {
                         if meta.fused() || t.name.starts_with("ema.__") {
                             non_model.push(t.name.as_str());
                         } else {
-                            ensure_err!(
-                                !t.dtype.to_core().is_some_and(DType::is_float)
-                                    || t.dtype.to_core() == Some(meta.dtype().core()),
-                                Metadata,
-                                "tensor `{}` is {}, but folo.dtype is {}",
-                                t.name,
-                                t.dtype.as_str(),
-                                meta.dtype().as_str()
-                            );
+                            check_float_dtype(t)?;
                         }
                     }
                 }
@@ -317,11 +314,7 @@ impl FoloFile {
                         "invalid tensor name `{}`",
                         t.name
                     );
-                    let ns_label = if Namespace::of(&t.name) == Namespace::AuxHead {
-                        "aux_head"
-                    } else {
-                        "distill_adapter"
-                    };
+                    let ns_label = if ns == Namespace::AuxHead { "aux_head" } else { "distill_adapter" };
                     ensure_err!(
                         t.dtype.to_core() == Some(DType::F32),
                         Metadata,

@@ -9,9 +9,10 @@ use folo_core::rng::Rng;
 use folo_core::{DType, Tensor};
 
 use super::attention::{
-    arange_f32, check_heads, check_norms, check_projections, safe_softmax_last, spatial_dims, token_dims,
-    validate_attn_mask,
+    apply_causal_mask, check_heads, check_norms, check_projections, forward_2d_spatial, init_qkv_and_norms,
+    safe_softmax_last, scaled_qk_scores, token_dims, validate_attn_mask, visit_attn_children,
 };
+use super::config_setters;
 use crate::init;
 use crate::layers::match_dtype;
 use crate::layers::norm::RmsNorm;
@@ -83,34 +84,17 @@ impl DiffMultiHeadAttentionConfig {
         self
     }
 
-    /// Enable or disable per-subspace Q/K [`RmsNorm`].
-    pub fn qk_norm(mut self, on: bool) -> Self {
-        self.qk_norm = on;
-        self
-    }
-
-    /// Enable or disable linear projection biases.
-    pub fn bias(mut self, on: bool) -> Self {
-        self.bias = on;
-        self
-    }
-
-    /// Enable or disable causal attention masking.
-    pub fn causal(mut self, on: bool) -> Self {
-        self.causal = on;
-        self
-    }
-
-    /// Enable or disable zero-initialisation of `out_proj`.
-    pub fn out_zero_init(mut self, on: bool) -> Self {
-        self.out_zero_init = on;
-        self
-    }
-
-    /// Set `λ_init` explicitly (`0.0 <= lambda_init < 1.0`).
-    pub fn lambda_init(mut self, lambda_init: f32) -> Self {
-        self.lambda_init = lambda_init;
-        self
+    config_setters! {
+        /// Enable or disable per-subspace Q/K [`RmsNorm`].
+        qk_norm: bool;
+        /// Enable or disable linear projection biases.
+        bias: bool;
+        /// Enable or disable causal attention masking.
+        causal: bool;
+        /// Enable or disable zero-initialisation of `out_proj`.
+        out_zero_init: bool;
+        /// Set `λ_init` explicitly (`0.0 <= lambda_init < 1.0`).
+        lambda_init: f32;
     }
 
     /// Set `λ_init` from a 0-based transformer layer index via [`diff_attn_lambda_init`].
@@ -196,20 +180,18 @@ impl DiffMultiHeadAttention {
     /// Fallible constructor validating `config`.
     pub fn try_new(config: DiffMultiHeadAttentionConfig, rng: &mut Rng) -> Result<Self> {
         let (qk_head_dim, v_head_dim, q_dim, qkv_out) = config.resolved_dims()?;
-        let d = config.dim;
-        let qkv = Linear::new(d, qkv_out, config.bias, rng);
-        let q_norm = config.qk_norm.then(|| RmsNorm::new(qk_head_dim)).transpose()?;
-        let k_norm = config.qk_norm.then(|| RmsNorm::new(qk_head_dim)).transpose()?;
+        let (qkv, q_norm, k_norm, out_proj) = init_qkv_and_norms(
+            config.dim,
+            qkv_out,
+            config.qk_norm,
+            qk_head_dim,
+            config.bias,
+            config.out_zero_init,
+            rng,
+        )?;
         let subln = RmsNorm::new(v_head_dim)?;
-        let out_proj = if config.out_zero_init {
-            Linear::zeros(d, d, config.bias)?
-        } else {
-            Linear::new(d, d, config.bias, rng)
-        };
-        let lambda_q1 = init::normal([qk_head_dim], DIFF_ATTN_LAMBDA_STD, rng).requires_grad_();
-        let lambda_k1 = init::normal([qk_head_dim], DIFF_ATTN_LAMBDA_STD, rng).requires_grad_();
-        let lambda_q2 = init::normal([qk_head_dim], DIFF_ATTN_LAMBDA_STD, rng).requires_grad_();
-        let lambda_k2 = init::normal([qk_head_dim], DIFF_ATTN_LAMBDA_STD, rng).requires_grad_();
+        let [lambda_q1, lambda_k1, lambda_q2, lambda_k2] =
+            std::array::from_fn(|_| init::normal([qk_head_dim], DIFF_ATTN_LAMBDA_STD, rng).requires_grad_());
         Ok(Self {
             qkv,
             q_norm,
@@ -305,15 +287,16 @@ impl DiffMultiHeadAttention {
     /// exceed `F32` range.
     pub fn lambda(&self) -> Result<Tensor> {
         folo_core::with_autocast(false, || -> Result<Tensor> {
-            let q1 = match_dtype(&self.lambda_q1, DType::F32)?;
-            let k1 = match_dtype(&self.lambda_k1, DType::F32)?;
-            let q2 = match_dtype(&self.lambda_q2, DType::F32)?;
-            let k2 = match_dtype(&self.lambda_k2, DType::F32)?;
-            let d1 = q1.mul(&k1)?.sum(-1, false)?.clamp(-LAMBDA_EXP_CLAMP, LAMBDA_EXP_CLAMP)?;
-            let d2 = q2.mul(&k2)?.sum(-1, false)?.clamp(-LAMBDA_EXP_CLAMP, LAMBDA_EXP_CLAMP)?;
-            let e1 = d1.exp()?;
-            let e2 = d2.exp()?;
-            Ok(e1.sub(&e2)?.add_scalar(self.config.lambda_init)?)
+            let exp_dot = |q: &Tensor, k: &Tensor| -> Result<Tensor> {
+                Ok(match_dtype(q, DType::F32)?
+                    .mul(&match_dtype(k, DType::F32)?)?
+                    .sum(-1, false)?
+                    .clamp(-LAMBDA_EXP_CLAMP, LAMBDA_EXP_CLAMP)?
+                    .exp()?)
+            };
+            Ok(exp_dot(&self.lambda_q1, &self.lambda_k1)?
+                .sub(&exp_dot(&self.lambda_q2, &self.lambda_k2)?)?
+                .add_scalar(self.config.lambda_init)?)
         })
     }
 
@@ -402,9 +385,7 @@ impl DiffMultiHeadAttention {
                     ])?;
                     let o_pair = Tensor::flash_attn(&q_c, &k_c, &vc2, scale, self.config.causal)?
                         .reshape([b, h, 2, n, dk])?;
-                    let o1 = o_pair.narrow(2, 0, 1)?.squeeze(2)?;
-                    let o2 = o_pair.narrow(2, 1, 1)?.squeeze(2)?;
-                    chunks.push(o1.sub(&o2.mul(&lam)?)?);
+                    chunks.push(combine_diff_pair(&o_pair, &lam)?);
                 }
                 if chunks.len() == 1 {
                     Ok(chunks.into_iter().next().unwrap())
@@ -475,22 +456,10 @@ impl DiffMultiHeadAttention {
         mask_4d: Option<&Tensor>,
         lam: &Tensor,
     ) -> Result<Tensor> {
-        let mut scores = if self.config.qk_norm
-            && q.dtype() == DType::F16
-            && k_t.dtype() == DType::F16
-            && folo_core::backend::computes_f16(q.device())
-        {
-            q.matmul_scaled_as(k_t, scale, DType::F32)?
-        } else {
-            folo_core::with_autocast(false, || -> Result<Tensor> {
-                Ok(match_dtype(q, DType::F32)?.mul_scalar(scale)?.matmul(&match_dtype(k_t, DType::F32)?)?)
-            })?
-        };
+        let mut scores = scaled_qk_scores(q, k_t, scale, self.config.qk_norm)?;
         folo_core::with_autocast(false, || -> Result<Tensor> {
             if self.config.causal && nk > 1 {
-                let future = build_causal_future_mask_window(nq, nk, q_offset, scores.device())?;
-                let neg_inf = Tensor::full_with([1], f32::NEG_INFINITY as f64, DType::F32, scores.device())?;
-                scores = future.where_cond(&neg_inf, &scores)?;
+                scores = apply_causal_mask(scores, nq, nk, q_offset)?;
             }
             let probs = if let Some(m4) = mask_4d {
                 let s5 = scores.reshape([b, h, 2, nq, nk])?;
@@ -499,10 +468,7 @@ impl DiffMultiHeadAttention {
             } else {
                 scores.softmax(-1)?.reshape([b, h, 2, nq, nk])?
             };
-            let a1 = probs.narrow(2, 0, 1)?.squeeze(2)?;
-            let a2 = probs.narrow(2, 1, 1)?.squeeze(2)?;
-            let diff_w = a1.sub(&a2.mul(lam)?)?;
-            Ok(diff_w.matmul(v_f32)?)
+            Ok(combine_diff_pair(&probs, lam)?.matmul(v_f32)?)
         })
     }
 
@@ -510,11 +476,16 @@ impl DiffMultiHeadAttention {
     ///
     /// Always returns a contiguous `NCHW` tensor.
     pub fn forward_2d(&self, x: &Tensor, rope2d: Option<&RoPE2d>) -> Result<Tensor> {
-        let (b, c, h, w) = spatial_dims("DiffMultiHeadAttention::forward_2d", x, self.config.dim)?;
-        let tokens = x.reshape([b, c, h * w])?.transpose(1, 2)?;
-        let out = self.forward_with(&tokens, None, rope2d.map(|r| (r, h, w)), None)?;
-        Ok(out.transpose(1, 2)?.contiguous()?.reshape([b, c, h, w])?)
+        forward_2d_spatial("DiffMultiHeadAttention::forward_2d", self.config.dim, x, |tokens, h, w| {
+            self.forward_with(tokens, None, rope2d.map(|r| (r, h, w)), None)
+        })
     }
+}
+
+fn combine_diff_pair(pair: &Tensor, lam: &Tensor) -> Result<Tensor> {
+    let a1 = pair.narrow(2, 0, 1)?.squeeze(2)?;
+    let a2 = pair.narrow(2, 1, 1)?.squeeze(2)?;
+    Ok(a1.sub(&a2.mul(lam)?)?)
 }
 
 fn pad_mask_to_4d(mask: &Tensor) -> Result<Tensor> {
@@ -523,22 +494,8 @@ fn pad_mask_to_4d(mask: &Tensor) -> Result<Tensor> {
         return Ok(mask.clone());
     }
     let mut target = [1usize; 4];
-    let offset = 4 - dims.len();
-    target[offset..].copy_from_slice(dims);
+    target[4 - dims.len()..].copy_from_slice(dims);
     Ok(mask.reshape(target)?)
-}
-
-fn build_causal_future_mask_window(
-    nq: usize,
-    nk: usize,
-    q_offset: usize,
-    device: folo_core::Device,
-) -> Result<Tensor> {
-    folo_core::with_no_grad(|| -> Result<Tensor> {
-        let q_pos = arange_f32(nq, device)?.add_scalar(q_offset as f32)?.reshape([1, 1, nq, 1])?;
-        let k_pos = arange_f32(nk, device)?.reshape([1, 1, 1, nk])?;
-        Ok(k_pos.gt(&q_pos)?)
-    })
 }
 
 impl Module for DiffMultiHeadAttention {
@@ -550,15 +507,14 @@ impl Module for DiffMultiHeadAttention {
     }
 
     fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("qkv", &self.qkv);
-        if let Some(qn) = &self.q_norm {
-            f("q_norm", qn);
-        }
-        if let Some(kn) = &self.k_norm {
-            f("k_norm", kn);
-        }
-        f("subln", &self.subln);
-        f("out_proj", &self.out_proj);
+        visit_attn_children(
+            &self.qkv,
+            self.q_norm.as_ref(),
+            self.k_norm.as_ref(),
+            Some(&self.subln),
+            &self.out_proj,
+            f,
+        );
     }
 }
 
