@@ -1,0 +1,317 @@
+//! Multi-label O2m CPU decode. Keep whole score rows in anchor order so the ordinary
+//! NMS path still owns per-class thresholds, candidate caps and tie breaking.
+
+use folo_core::{DType, Tensor};
+use folo_nn::Result;
+use rayon::prelude::*;
+
+use super::{CPU_DECODE_BLOCK, HeadMode, HeadOutput, dfl_box};
+use crate::boxes::Xyxy;
+use crate::decode::sigmoid;
+use crate::nms::{Detection, DflInputs, NmsConfig, non_max_suppression_with_inputs};
+
+/// One image's compacted rows, including only the DFL statistics needed by NMS.
+pub(crate) struct MultiLabelRows {
+    boxes: Vec<Xyxy>,
+    scores: Vec<f32>,
+    precision: Option<Vec<[f32; 4]>>,
+    bin_precision: Option<Vec<[f32; 4]>>,
+    entropy: Option<Vec<f32>>,
+    strides: Option<Vec<f32>>,
+}
+
+impl MultiLabelRows {
+    pub(crate) fn finish(self, nc: usize, nms: &NmsConfig) -> Vec<Detection> {
+        let dfl = DflInputs {
+            precision: self.precision.as_deref(),
+            bin_precision: self.bin_precision.as_deref(),
+            entropy: self.entropy.as_deref(),
+            strides: self.strides.as_deref(),
+            iou_logits: None,
+        };
+        non_max_suppression_with_inputs(&self.boxes, &self.scores, dfl, nc, nms)
+    }
+}
+
+/// A conservative rejection test only. sigmoid(x) <= exp(x), so log(conf)
+/// is a lower bound even for scores rounded to 1. Leave slack for exp/log
+/// rounding and keep all rows for zero, subnormal or invalid thresholds.
+fn logit_floor(nms: &NmsConfig) -> f32 {
+    let conf = nms.candidate_conf();
+    if conf >= f32::MIN_POSITIVE { conf.min(0.5).ln() - 1e-3 } else { f32::NEG_INFINITY }
+}
+
+// Take the read lock inside each image task. The two maps may share storage.
+// Do all work under the lock serially, including any gather for a strided view:
+// a Rayon join here could run a pending writer on the thread that holds the lock.
+fn with_image<T>(raw: &Tensor, i: usize, f: impl FnOnce(&[f32]) -> T) -> Result<T> {
+    let (_, channels, a) = raw.dims3()?;
+    raw.with_view(|v| {
+        let data = v.storage.as_cpu("multi_label")?.as_f32("multi_label")?;
+        let strides = v.layout.strides();
+        let base = v.layout.offset() + i * strides[0];
+        if strides[1] == a && strides[2] == 1 {
+            return Ok(f(&data[base..base + channels * a]));
+        }
+        let mut image = Vec::with_capacity(channels * a);
+        for c in 0..channels {
+            let row = base + c * strides[1];
+            image.extend((0..a).map(|j| data[row + j * strides[2]]));
+        }
+        Ok(f(&image))
+    })
+}
+
+fn score_rows(cls: &[f32], a: usize, nc: usize, floor: f32) -> (Vec<usize>, Vec<f32>) {
+    let mut indices = Vec::new();
+    for start in (0..a).step_by(CPU_DECODE_BLOCK) {
+        let end = (start + CPU_DECODE_BLOCK).min(a);
+        let mut active = [false; CPU_DECODE_BLOCK];
+        for row in cls.chunks_exact(a) {
+            for (keep, &logit) in active.iter_mut().zip(&row[start..end]) {
+                *keep |= logit >= floor;
+            }
+        }
+        indices.extend((start..end).filter(|&j| active[j - start]));
+    }
+    let mut scores = vec![0.0; indices.len() * nc];
+    for (row, &j) in scores.chunks_exact_mut(nc).zip(&indices) {
+        for (score, channel) in row.iter_mut().zip(cls.chunks_exact(a)) {
+            *score = sigmoid(channel[j]);
+        }
+    }
+    (indices, scores)
+}
+
+impl HeadOutput {
+    /// Compact an O2m batch without IoU fusion before NMS. Prediction and
+    /// validation both use this, the latter finishing rows on its post worker.
+    pub(crate) fn multi_label_on_cpu(&self, nms: &NmsConfig) -> Result<Option<Vec<MultiLabelRows>>> {
+        if !nms.multi_label
+            || self.mode != HeadMode::O2m
+            || !self.box_raw.device().is_cpu()
+            || !self.cls_raw.device().is_cpu()
+            || self.box_raw.dtype() != DType::F32
+            || self.cls_raw.dtype() != DType::F32
+        {
+            return Ok(None);
+        }
+        let (b, box_channels, sites) = self.box_raw.dims3()?;
+        let (a, nc, rm) = (self.num_anchors(), self.num_classes, self.reg_max);
+        if a == 0
+            || nc == 0
+            || rm == 0
+            || self.anchors.strides.len() != a
+            || rm.checked_mul(4) != Some(box_channels)
+            || sites != a
+            || self.cls_raw.dims() != [b, nc, a]
+        {
+            return Ok(None);
+        }
+        let wants = self.dfl_wants(nms);
+        let strides = self.wants_strides(nms);
+        let floor = logit_floor(nms);
+        // Without a rejection floor or DFL statistics there is no work to save.
+        // Keep the full decoder's parallelism across anchors for a dense image.
+        if floor == f32::NEG_INFINITY && !wants.any_stats() && !strides {
+            return Ok(None);
+        }
+        let anchors = &self.anchors;
+        let images = (0..b)
+            .into_par_iter()
+            .map(|i| {
+                let (indices, scores) = with_image(&self.cls_raw, i, |cl| score_rows(cl, a, nc, floor))?;
+                with_image(&self.box_raw, i, |rg| {
+                    let n = indices.len();
+                    let mut out = MultiLabelRows {
+                        boxes: Vec::with_capacity(n),
+                        scores,
+                        precision: wants.side.then(|| Vec::with_capacity(n)),
+                        bin_precision: wants.bin.then(|| Vec::with_capacity(n)),
+                        entropy: wants.ent.then(|| Vec::with_capacity(n)),
+                        strides: strides.then(|| Vec::with_capacity(n)),
+                    };
+                    let mut bins = vec![0.; rm];
+                    for j in indices {
+                        let st = anchors.strides[j];
+                        let (bbox, p, bp, h) =
+                            dfl_box(&mut bins, |k| rg[k * a + j], anchors.points[j], st, wants);
+                        out.boxes.push(bbox.remove_dfl_margin(anchors.dfl_margin));
+                        out.precision.iter_mut().zip(p).for_each(|(v, x)| v.push(x));
+                        out.bin_precision.iter_mut().zip(bp).for_each(|(v, x)| v.push(x));
+                        out.entropy.iter_mut().zip(h).for_each(|(v, x)| v.push(x));
+                        if let Some(s) = &mut out.strides {
+                            s.push(st);
+                        }
+                    }
+                    out
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Some(images))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decode::make_anchors;
+    use crate::fusion::{BoxFusion, ScoreRule};
+    use crate::nms::{NmsKind, postprocess_with_inputs};
+
+    fn head(rm: usize) -> HeadOutput {
+        let mut anchors = make_anchors(256, 256, &[8, 16, 32], 0.5);
+        anchors.dfl_margin = 4;
+        let (a, nc, b) = (anchors.len(), 3, 2);
+        let channels = 4 * rm + nc;
+        let mut data = vec![-30.0f32; b * channels * a];
+        for image in data.chunks_exact_mut(channels * a) {
+            for (i, v) in image[..4 * rm * a].iter_mut().enumerate() {
+                *v = (i * 23 % 79) as f32 * 0.125 - 4.0;
+            }
+        }
+        // Shared, non-contiguous channel views. The second image has no
+        // candidates at ordinary thresholds. Cross the block and level boundary.
+        data[2] = f32::NAN;
+        let cls = &mut data[4 * rm * a..channels * a];
+        for j in [2, 5, 6, 7, 1023, 1024, 1025, a - 1] {
+            cls[j] = if j == 5 { f32::NAN } else { 1.0 };
+            cls[a + j] = 1.0;
+            cls[2 * a + j] = -2.0;
+        }
+        cls[2] = f32::INFINITY;
+        cls[2 * a + 11] = 0.0;
+        let t = Tensor::from_vec(data, [b, channels, a]).unwrap();
+        HeadOutput {
+            box_raw: t.narrow(1, 0, 4 * rm).unwrap(),
+            cls_raw: t.narrow(1, 4 * rm, nc).unwrap(),
+            mode: HeadMode::O2m,
+            o2o: None,
+            anchors,
+            num_classes: nc,
+            reg_max: rm,
+        }
+    }
+
+    fn bits(d: &[Detection]) -> Vec<(u32, u32, [u32; 4])> {
+        d.iter().map(|x| (x.class, x.score.to_bits(), x.bbox.to_array().map(f32::to_bits))).collect()
+    }
+
+    #[test]
+    fn compact_rows_match_full_decode_and_auxiliary_pass_bitwise() {
+        for rm in [5, 16] {
+            let head = head(rm);
+            let decoded = head.decode_images().unwrap();
+            let val = NmsConfig { max_candidates: 13, ..NmsConfig::val() };
+            let calibrated = NmsConfig {
+                conf: 0.5,
+                conf_inclusive: true,
+                fusion: BoxFusion::Sebf,
+                score: ScoreRule::DflRank,
+                ..val.clone()
+            };
+            let rows = head.multi_label_on_cpu(&calibrated).unwrap().unwrap();
+            assert_eq!(rows[0].boxes.len(), 9); // one box per active anchor, including the invalid box
+            assert!(rows[1].boxes.is_empty());
+            assert_eq!(rows[0].strides.as_deref().unwrap(), [8., 8., 8., 8., 8., 8., 16., 16., 32.]);
+            for nms in [
+                val.clone(),
+                NmsConfig { fusion: BoxFusion::Dfl, score: ScoreRule::DflConsensus, ..val.clone() },
+                NmsConfig { nms_kind: NmsKind::MatrixLinear, classes: Some(vec![1, 2]), ..val.clone() },
+                NmsConfig { conf: 0.0, ..val.clone() },
+                NmsConfig { conf: 1.0, ..val },
+                calibrated.clone(),
+                NmsConfig { nms_kind: NmsKind::Diou, agnostic: true, ..calibrated }
+                    .with_per_class_conf([(1, sigmoid(1.0)), (2, sigmoid(-2.0))].into()),
+            ] {
+                let aux = head.dfl_aux_for(&nms).unwrap();
+                let got = head.detections(&nms).unwrap();
+                assert_eq!(got.len(), decoded.len());
+                for (i, (boxes, scores)) in decoded.iter().enumerate() {
+                    let expected = postprocess_with_inputs(boxes, scores, aux.inputs(i), 3, &nms, head.mode);
+                    assert_eq!(bits(&got[i]), bits(&expected), "image {i}, {rm} bins, {nms:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prefilter_keeps_inclusive_boundaries_and_lower_class_thresholds() {
+        let logits = [f32::NEG_INFINITY, -88.0, -7.1, -1.0, 0.0, 16.8, f32::INFINITY];
+        for &x in &logits {
+            let conf = sigmoid(x);
+            let nms = NmsConfig { conf: 1.0, conf_inclusive: true, ..NmsConfig::val() }
+                .with_per_class_conf([(1, conf)].into());
+            let (idx, scores) = score_rows(&[f32::NAN, x], 1, 2, logit_floor(&nms));
+            assert_eq!(idx, [0]);
+            assert_eq!(scores[1].to_bits(), conf.to_bits());
+        }
+        let strict = NmsConfig { conf: f32::MIN_POSITIVE, conf_inclusive: false, ..NmsConfig::val() };
+        let (idx, _) = score_rows(&[-88.0, -87.0], 2, 1, logit_floor(&strict));
+        assert_eq!(idx, [1]);
+
+        let nms =
+            NmsConfig { conf: 0.8, score: ScoreRule::DflRank, conf_inclusive: true, ..NmsConfig::val() };
+        let (idx, _) = score_rows(&[-30.0, -2.0, -30.0], 3, 1, logit_floor(&nms));
+        assert_eq!(idx, [1]); // calibrated pre-NMS floor of 0.10
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_pending_writer_can_run_between_image_tasks() {
+        let mut h = head(5);
+        let storage = Tensor::full([3, 3, h.num_anchors()], -30.0f32);
+        h.cls_raw = storage.narrow(0, 0, 2).unwrap();
+        let other = storage.narrow(0, 2, 1).unwrap();
+        // FIFO scheduling exposes any join under a read guard: the older writer
+        // runs on that same worker before the nested reader's remaining tasks.
+        #[allow(deprecated)]
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).breadth_first().build().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        pool.spawn(move || {
+            let (detections, ()) = rayon::join(
+                || h.detections(&NmsConfig::val()).unwrap(),
+                || other.update_f32(|values| values.fill(1.)).unwrap(),
+            );
+            tx.send(detections).unwrap();
+        });
+        let detections = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("blocked tensor writer");
+        assert_eq!(detections.len(), 2);
+        assert!(detections.iter().all(Vec::is_empty));
+    }
+
+    #[test]
+    fn scalar_box_map_is_a_shape_error() {
+        let mut h = head(5);
+        h.box_raw = Tensor::scalar(0.0f32);
+        assert!(h.detections(&NmsConfig::val()).is_err());
+    }
+
+    #[test]
+    fn strided_anchors_match_the_dense_reference() {
+        let mut h = head(5);
+        let nms = NmsConfig::val();
+        let expected = h.detections(&nms).unwrap();
+        // Keep the same logical values with a non-unit stride between anchors.
+        for t in [&mut h.cls_raw, &mut h.box_raw] {
+            *t = t.transpose(1, 2).unwrap().contiguous().unwrap().transpose(1, 2).unwrap();
+        }
+        let actual = h.multi_label_on_cpu(&nms).unwrap().unwrap();
+        for (rows, reference) in actual.into_iter().zip(&expected) {
+            assert_eq!(bits(&rows.finish(h.num_classes, &nms)), bits(reference));
+        }
+        let all = NmsConfig { conf: 0.0, ..nms };
+        assert!(h.multi_label_on_cpu(&all).unwrap().is_none());
+    }
+
+    #[test]
+    fn topk_and_half_precision_keep_full_decode() {
+        let mut head = head(5);
+        let nms = NmsConfig::val();
+        head.mode = HeadMode::O2o;
+        assert!(head.multi_label_on_cpu(&nms).unwrap().is_none());
+        head.mode = HeadMode::O2m;
+        head.box_raw = head.box_raw.to_dtype(DType::F16).unwrap();
+        assert!(head.multi_label_on_cpu(&nms).unwrap().is_none());
+    }
+}

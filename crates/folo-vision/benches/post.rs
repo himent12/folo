@@ -1,4 +1,7 @@
 //! Post-processing and evaluation benchmarks. Run with `cargo bench -p folo-vision --bench post`.
+//! Append `-- --dense` to replay CPU multi-label detection on trained 640px outputs
+//! (`FOLO_BENCH_WEIGHTS`, `FOLO_BENCH_IMAGES`, optional `FOLO_BENCH_IMAGES_N`, `FOLO_BENCH_ROUNDS`).
+//! Set `FOLO_BENCH_E2E=1` to also time the full multi-label predictor with SEBF and DFL-Rank.
 
 mod common;
 
@@ -11,6 +14,9 @@ use folo_vision::nms::{batched_nms, non_max_suppression, topk_detections};
 use folo_vision::{Detection, EvalConfig, Evaluator, NmsConfig, Truth, Xyxy};
 
 fn main() {
+    if std::env::args().any(|arg| arg == "--dense") {
+        return dense_cpu();
+    }
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     println!("folo-vision post bench, {threads} threads available");
     clustered_fusion();
@@ -125,6 +131,80 @@ fn main() {
     bench("cocoeval compute (5000 images)", 10, || cev.compute());
     let cs = cev.compute();
     println!("  coco ap {:.4}  ap50 {:.4}  ar100 {:.4}", cs.ap, cs.ap50, cs.ar100);
+}
+
+fn dense_cpu() {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    use common::{det_bits, env, env_weights_images, load_images, time_ms};
+    use folo_vision::fusion::{BoxFusion, ScoreRule};
+    use folo_vision::predict::{PredictConfig, Predictor};
+
+    let Some((weights, dir)) = env_weights_images("set FOLO_BENCH_WEIGHTS and FOLO_BENCH_IMAGES") else {
+        return;
+    };
+    let mut pred = Predictor::open(
+        &weights,
+        PredictConfig {
+            rect: false,
+            conf: 0.001,
+            iou: 0.78,
+            fusion: BoxFusion::Sebf,
+            score: ScoreRule::DflRank,
+            ..PredictConfig::default()
+        },
+    )
+    .expect("weights");
+    pred.set_multi_label(true);
+    let images = load_images(dir, env("FOLO_BENCH_IMAGES_N", 16));
+    let heads: Vec<_> = images
+        .iter()
+        .map(|img| {
+            let batch = pred.prepare(std::slice::from_ref(img), false).expect("prepare");
+            pred.forward_detector(&batch).expect("forward")
+        })
+        .collect();
+    assert!(!heads.is_empty(), "no images");
+    let n = heads.len();
+    let rounds = env("FOLO_BENCH_ROUNDS", 10usize).max(1);
+    println!(
+        "dense CPU post, {weights}, {n} images, {rounds} rounds, {} threads",
+        rayon::current_num_threads()
+    );
+    let rank =
+        NmsConfig { iou: 0.78, fusion: BoxFusion::Sebf, score: ScoreRule::DflRank, ..NmsConfig::val() };
+    for (name, cfg) in [
+        ("val", NmsConfig::val()),
+        ("val + SEBF + DFL-Rank", rank.clone()),
+        ("multi-label 0.25 + SEBF + DFL-Rank", NmsConfig { conf: 0.25, ..rank }),
+    ] {
+        let run = || heads.iter().map(|h| h.detections(&cfg, 0.5).expect("detections")).collect::<Vec<_>>();
+        let mut digest = DefaultHasher::new();
+        for image in run().iter().flatten() {
+            det_bits(image).hash(&mut digest);
+        }
+        let t = time_ms(1, rounds, run);
+        println!(
+            "{name:<36} median {:.3} ms/image  p90 {:.3}  bits {:016x}",
+            t.median / n as f64,
+            t.p90 / n as f64,
+            digest.finish()
+        );
+    }
+    if common::env_flag("FOLO_BENCH_E2E") {
+        let run = || images.iter().map(|img| pred.predict(img).expect("predict")).collect::<Vec<_>>();
+        let mut digest = DefaultHasher::new();
+        for p in run() {
+            det_bits(&p.detections).hash(&mut digest);
+        }
+        let t = time_ms(1, rounds, run);
+        println!(
+            "predict 0.001 + SEBF + DFL-Rank       median {:.3} ms/image  p90 {:.3}  bits {:016x}",
+            t.median / n as f64,
+            t.p90 / n as f64,
+            digest.finish()
+        );
+    }
 }
 
 fn dense_feedback() {

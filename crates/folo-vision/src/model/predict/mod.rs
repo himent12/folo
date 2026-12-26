@@ -1,10 +1,14 @@
 //! Decoding and the raw prediction path (docs/MODEL.md §6.4, §9.3): forward, decode (on the CPU with
 //! [`crate::decode`], or as tensor ops on the outputs' device), then NMS on the host.
 //!
-//! Files: `dfl_aux.rs` (per-anchor DFL side/bin precisions and Shannon entropy, host and device); this file
+//! Files: `dfl_aux.rs` (per-anchor DFL side/bin precisions and Shannon entropy, host and device),
+//! `multi_label.rs` (CPU multi-label candidate extraction and decode). This file
 //! holds [`HeadOutput`] decode/candidate extraction and [`FoloModel::predict_raw`] / `predict_detections`.
 
 mod dfl_aux;
+mod multi_label;
+
+pub(crate) use multi_label::MultiLabelRows;
 
 pub(crate) use dfl_aux::{DflAux, DflAuxOutputs, DflWants, dfl_box};
 pub(super) use dfl_aux::{
@@ -238,9 +242,9 @@ impl HeadOutput {
     /// one kernel ([`Tensor::detect_candidates`], which reads `F16` outputs as they are and decodes in `F32`)
     /// and only the anchors whose best class scores `> conf` are
     /// downloaded: one readback of the counts plus up to [`CANDIDATE_READBACK`] records per image, a second
-    /// one only for an image with more. On the CPU (single-label) the anchors are prefiltered by their largest
-    /// logit and only the candidates are decoded, with the same functions as [`HeadOutput::decode_images`], so
-    /// the result is bit for bit that of the full decode. Everything else decodes every anchor and runs
+    /// one only for an image with more. On the CPU the F32 single-label and multi-label O2m paths prefilter
+    /// anchors by class logits and decode boxes with their requested DFL statistics in one pass, with the
+    /// same bits as [`HeadOutput::decode_images`]. Everything else decodes every anchor and runs
     /// [`crate::nms::non_max_suppression`] (or [`crate::nms::topk_detections`]). All paths give the same
     /// detections up to the device's float rounding.
     pub fn detections(&self, nms: &NmsConfig) -> Result<Vec<Vec<Detection>>> {
@@ -268,6 +272,8 @@ impl HeadOutput {
             if let Some(imgs) = cands {
                 return Ok(imgs.into_par_iter().map(|c| c.finish(self.mode, nms)).collect());
             }
+        } else if let Some(rows) = self.multi_label_on_cpu(nms)? {
+            return Ok(rows.into_par_iter().map(|r| r.finish(self.num_classes, nms)).collect());
         }
         let (nc, mode) = (self.num_classes, self.mode);
         let aux = self.dfl_aux_for(nms)?;

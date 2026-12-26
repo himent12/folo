@@ -520,11 +520,17 @@ fn validate_views(
             let output = &det_out.head;
             let (nc, mode, a) = (output.num_classes, output.mode, output.num_anchors());
             let cap = pair_capacity(most.load(Ordering::Relaxed), a, nc);
-            let aux = output.dfl_aux_outputs(&cfg.nms)?;
             let want_iou_logits = cfg.nms.wants_iou_logits();
-            let images = if (cfg.iou_alpha > 0.0 || want_iou_logits)
-                && let Some(iou_raw) = &det_out.iou_raw
-            {
+            let iou = det_out.iou_raw.as_ref().filter(|_| cfg.iou_alpha > 0.0 || want_iou_logits);
+            let rows = if iou.is_none() { output.multi_label_on_cpu(&cfg.nms)? } else { None };
+            let aux = if rows.is_some() {
+                DflAuxOutputs::Host(DflAux::default())
+            } else {
+                output.dfl_aux_outputs(&cfg.nms)?
+            };
+            let images = if let Some(rows) = rows {
+                Outputs::MultiLabel(rows)
+            } else if let Some(iou_raw) = iou {
                 if !output.box_raw.device().is_cpu()
                     && a > 0
                     && iou_raw.device() == output.box_raw.device()
