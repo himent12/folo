@@ -212,6 +212,24 @@ describe('TileGrid', () => {
     expect(scroll).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ['above', 4, 0, -340],
+    ['in the gap above', 4, 0, -304],
+    ['below', 24, -600, -280],
+  ] as const)('does not scroll back to a focused tile in overscan %s the viewport on resize', async (_side, i, from, to) => {
+    const g = setupGridEnv(), { target } = g.mountGrid({ directional: true });
+    const scroll = vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
+    await g.scrollToTop(from);
+    const cell = target.querySelector<HTMLElement>(`[data-i="${i}"]`)!;
+    cell.focus();
+    await g.scrollToTop(to);
+    expect(document.activeElement).toBe(cell);
+    g.setWidth(780);
+    window.dispatchEvent(new Event('resize'));
+    await vi.advanceTimersByTimeAsync(20);
+    expect(scroll).not.toHaveBeenCalled();
+  });
+
   it('handles directional overscan, clamping, rAF scroll/resize coalescing, toolbar caching, and stable tabIdx', async () => {
     const g = setupGridEnv(), tb = hostEl('div'); tb.className = 'toolbar';
     const qsSpy = vi.spyOn(document, 'querySelector'), cafSpy = vi.spyOn(window, 'cancelAnimationFrame');

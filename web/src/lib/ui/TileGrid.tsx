@@ -36,7 +36,8 @@ export default function TileGrid(props: TileGridProps) {
   const cellH = computed(() => Math.max(1, Math.round(cellW.get() / safeAspect.get())));
   const rowH = computed(() => cellH.get() + GAP);
   const rows = computed(() => Math.ceil(props.total / cols.get()));
-  const viewFirst = computed(() => Math.max(0, Math.floor((head.get() - top.get()) / rowH.get())));
+  // If only the gap below a row clears the sticky toolbar, the tiles are already hidden.
+  const viewFirst = computed(() => Math.max(0, Math.floor((head.get() - top.get() + GAP) / rowH.get())));
   const viewLast = computed(() => Math.min(rows.get(), Math.ceil((vh.get() - top.get()) / rowH.get())));
   const overscan = (dir: -1 | 1) => (!props.directional ? 2 : scrollDir.get() === dir ? 3 : scrollDir.get() === -dir ? 1 : 2);
   const first = computed(() => Math.max(0, viewFirst.get() - overscan(-1)));
@@ -114,12 +115,14 @@ export default function TileGrid(props: TileGridProps) {
     el.querySelector<HTMLElement>(`[data-i="${j}"]`)?.focus({ preventScroll: true });
   }
   // A narrower grid can reuse the focused cell. A shorter viewport can remove its row.
-  // Track dimensions only, so scrolling through the virtual rows never pulls focus back.
+  // Before rows update, lastRange still describes the previous viewport. Leave tiles
+  // the user scrolled past in overscan alone, even if they still have DOM focus.
   let refocus = false;
   effect.pre(() => {
     void cols.get(); void rowH.get(); void vh.get();
-    const active = document.activeElement;
-    refocus = !!active?.matches('[role="gridcell"]') && !!el?.contains(active);
+    const active = document.activeElement, i = focusIdx.peek();
+    refocus = !!lastRange && i >= lastRange[2] && i < lastRange[3]
+      && !!active?.matches('[role="gridcell"]') && !!el?.contains(active);
   });
   effect(() => {
     void cols.get(); void rowH.get(); void vh.get();
