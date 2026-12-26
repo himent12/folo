@@ -9,6 +9,12 @@ use crate::store::*;
 use super::FoloApp;
 use super::connection::drop_textures;
 
+#[derive(Debug, PartialEq)]
+enum ArchProbe {
+    Model(String),
+    RunCli(String),
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum List {
     Datasets,
@@ -404,19 +410,17 @@ impl FoloApp {
     }
 
     fn needs_model_arch_probe(&self, id: &str) -> bool {
-        !self.store.model_archs.contains_key(id)
+        let t = id.trim();
+        !t.is_empty()
+            && !t.contains(['/', '\\'])
+            && !t.ends_with(".folo")
+            && !self.store.model_archs.contains_key(id)
             && !self.store.probed_model_archs.contains(id)
             && !self.store.probing_model_archs.contains(id)
     }
 
     pub(super) fn probe_model_arch(&mut self, id: &str, cx: &mut Context<Self>) {
-        let t = id.trim();
-        if !self.can_probe_arch()
-            || t.is_empty()
-            || t.contains(['/', '\\'])
-            || t.ends_with(".folo")
-            || !self.needs_model_arch_probe(id)
-        {
+        if !self.can_probe_arch() || !self.needs_model_arch_probe(id) {
             return;
         }
         self.store.probing_model_archs.insert(id.to_string());
@@ -447,58 +451,71 @@ impl FoloApp {
     }
 
     pub(super) fn probe_run_arch(&mut self, id: &str, cx: &mut Context<Self>) {
-        if !self.can_probe_arch() {
+        if !self.can_probe_arch() || self.store.run_archs.contains_key(id) {
             return;
         }
-        let Some(run) = self.store.run(id).cloned() else { return };
-        if self.store.run_archs.contains_key(&run.id) {
-            return;
-        }
-        if let Some(mid) = run.model_id.as_deref() {
-            if self.store.model_archs.contains_key(mid) {
-                return;
-            }
-            self.probe_model_arch(mid, cx);
-        }
-        if let Some(wid) = run.config.weights.as_deref() {
-            if !self.store.model_archs.contains_key(wid) {
-                self.probe_model_arch(wid, cx);
-            }
-            return;
-        }
-        if !self.store.supports_run_cli()
-            || self.store.probed_run_archs.contains(&run.id)
-            || !self.store.probing_run_archs.insert(run.id.clone())
-        {
-            return;
-        }
-        let (probe_gen, rid, key) = (self.store.arch_probe_gen, run.id.clone(), run.id);
-        self.fetch(
-            cx,
-            move |api| api.run_cli(&rid).map(|c| ModelArch::from_cli_argv(&c.argv)),
-            move |this, r, cx| this.finish_arch_probe(true, probe_gen, key, r, cx),
-        );
+        let Some(run) = self.store.run(id) else { return };
+        let mut probes = Vec::new();
+        self.collect_run_probes(run, &mut probes);
+        self.start_run_probes(probes, cx);
     }
 
     pub(super) fn probe_missing_run_archs(&mut self, cx: &mut Context<Self>) {
         if !self.can_probe_arch() {
             return;
         }
-        let ids: Vec<String> = self
-            .store
-            .runs
-            .ready()
-            .into_iter()
-            .flatten()
-            .filter(|r| {
-                !self.store.run_archs.contains_key(&r.id)
-                    && r.model_id.as_deref().is_none_or(|mid| !self.store.model_archs.contains_key(mid))
-                    && r.config.weights.as_deref().is_none_or(|wid| !self.store.model_archs.contains_key(wid))
-            })
-            .map(|r| r.id.clone())
-            .collect();
-        for id in ids {
-            self.probe_run_arch(&id, cx);
+        // Walk the snapshot once. Only pending requests need owned ids across the borrow.
+        let mut probes = Vec::new();
+        for run in self.store.runs.ready().into_iter().flatten() {
+            if self.store.run_archs.contains_key(&run.id)
+                || run.config.weights.as_deref().is_some_and(|id| self.store.model_archs.contains_key(id))
+            {
+                continue;
+            }
+            self.collect_run_probes(run, &mut probes);
+        }
+        self.start_run_probes(probes, cx);
+    }
+
+    fn collect_run_probes(&self, run: &Run, probes: &mut Vec<ArchProbe>) {
+        if let Some(id) = &run.model_id {
+            if self.store.model_archs.contains_key(id) {
+                return;
+            }
+            if self.needs_model_arch_probe(id) {
+                probes.push(ArchProbe::Model(id.clone()));
+            }
+        }
+        if let Some(id) = &run.config.weights {
+            if self.needs_model_arch_probe(id) {
+                probes.push(ArchProbe::Model(id.clone()));
+            }
+        } else if self.store.supports_run_cli()
+            && !self.store.probed_run_archs.contains(&run.id)
+            && !self.store.probing_run_archs.contains(&run.id)
+        {
+            probes.push(ArchProbe::RunCli(run.id.clone()));
+        }
+    }
+
+    fn start_run_probes(&mut self, probes: Vec<ArchProbe>, cx: &mut Context<Self>) {
+        for probe in probes {
+            let rid = match probe {
+                ArchProbe::Model(id) => {
+                    self.probe_model_arch(&id, cx);
+                    continue;
+                }
+                ArchProbe::RunCli(id) => id,
+            };
+            if !self.store.probing_run_archs.insert(rid.clone()) {
+                continue;
+            }
+            let (probe_gen, key) = (self.store.arch_probe_gen, rid.clone());
+            self.fetch(
+                cx,
+                move |api| api.run_cli(&rid).map(|c| ModelArch::from_cli_argv(&c.argv)),
+                move |this, r, cx| this.finish_arch_probe(true, probe_gen, key, r, cx),
+            );
         }
     }
 
@@ -586,17 +603,66 @@ fn gone_from<T>(
     new: &[T],
     key: impl Fn(&T) -> (&String, &String),
 ) -> Vec<(String, String)> {
-    old.into_iter()
-        .flatten()
+    let old = old.map(Vec::as_slice).unwrap_or_default();
+    // For small lists the simple scan is cheaper than allocating an index.
+    let current = (old.len().min(new.len()) >= 32)
+        .then(|| new.iter().map(|row| key(row).0.as_str()).collect::<std::collections::HashSet<_>>());
+    old.iter()
         .map(&key)
-        .filter(|(id, _)| !new.iter().any(|n| key(n).0 == *id))
+        .filter(|(id, _)| match &current {
+            Some(ids) => !ids.contains(id.as_str()),
+            None => !new.iter().any(|n| key(n).0 == *id),
+        })
         .map(|(id, name)| (id.clone(), name.clone()))
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{List, ListTickets};
+    use super::{ArchProbe, List, ListTickets, gone_from};
+
+    #[test]
+    fn refresh_keeps_deletions_in_old_order_and_ignores_renames() {
+        for n in [5, 128] {
+            let old: Vec<_> = (0..n).map(|i| (format!("id-{i}"), format!("old-{i}"))).collect();
+            let new: Vec<_> = (0..=n)
+                .rev()
+                .filter(|&i| !matches!(i, 1 | 3))
+                .map(|i| (format!("id-{i}"), format!("new-{i}")))
+                .collect();
+            assert_eq!(
+                gone_from(Some(&old), &new, |r| (&r.0, &r.1)),
+                [("id-1".into(), "old-1".into()), ("id-3".into(), "old-3".into())]
+            );
+        }
+    }
+
+    #[test]
+    fn run_probes_keep_model_and_cli_fallbacks_without_repeating_known_work() {
+        let mut h = crate::app::test_helpers::AppHarness::settled();
+        h.upd(|app| {
+            let mut run = app.run_list()[0].clone();
+            run.id = "probe-run".into();
+            run.model_id = Some("output".into());
+            run.config.weights = None;
+            app.store.features = vec!["run_cli".into()];
+            let mut probes = Vec::new();
+            app.collect_run_probes(&run, &mut probes);
+            assert_eq!(probes, [ArchProbe::Model("output".into()), ArchProbe::RunCli(run.id.clone())]);
+
+            probes.clear();
+            app.store.probing_model_archs.insert("output".into());
+            app.store.probed_run_archs.insert(run.id.clone());
+            app.collect_run_probes(&run, &mut probes);
+            run.config.weights = Some("weights/best.folo".into());
+            app.collect_run_probes(&run, &mut probes);
+            assert!(probes.is_empty());
+
+            run.config.weights = Some("source".into());
+            app.collect_run_probes(&run, &mut probes);
+            assert_eq!(probes, [ArchProbe::Model("source".into())]);
+        });
+    }
 
     #[test]
     fn an_answer_counts_only_while_nothing_newer_stands() {
