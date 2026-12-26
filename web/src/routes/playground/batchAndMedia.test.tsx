@@ -485,11 +485,18 @@ describe('Playground: Local Video Frame Scrubber, Live Webcam & ByteTrack', () =
     vid.fire('play');
     await until(() => calls.length === 4, 'live predictions');
     const live = calls.slice(2);
-    live.find((c) => c.model === 'm_hard_s')!.resolve(fakeBatchPred('m_hard_s', 2));
-    await until(() => qa(target, '#pg-panel tbody tr').length === 2, 'live A');
+    const finishA = () => live.find((c) => c.model === 'm_hard_s')!.resolve(fakeBatchPred('m_hard_s', 2));
+    if (pause === 'automatic') {
+      finishA();
+      await until(() => qa(target, '#pg-panel tbody tr').length === 2, 'live A');
+    }
     vid.setTime(0.9);
-    if (pause === 'manual') vid.fire('pause');
     live.find((c) => c.model === 'm_shapes_n')!.reject(new Error('Model B failed during playback'));
+    if (pause === 'manual') {
+      await until(() => findBtn(target, 'Retry B'), 'B failed before A settled');
+      vid.fire('pause');
+      finishA();
+    }
     await until(() => !q<HTMLButtonElement>(bar, '[data-video-action="detect"]').disabled && bar.querySelector('button[aria-label="Play video"]'), 'paused after failure');
     const previous = () => target.querySelector('.stage [data-box], #pg-panel tbody tr, .copy-json, button[aria-label^="Export annotated"], button[aria-label="Export detections JSON"]');
     expect(previous()).toBeNull();
@@ -508,7 +515,7 @@ describe('Playground: Local Video Frame Scrubber, Live Webcam & ByteTrack', () =
     expect(target.querySelector('.src-name')?.textContent).toContain('0.90s');
   });
 
-  it('lets a frame step supersede pending Model B inference without waiting for a response', async () => {
+  it.each(['step', 'scrub', 'pause'])('lets a %s supersede pending Model B inference without waiting for a response', async (action) => {
     mockVideoMedia();
     const { calls, predictSpy } = makeAbortablePredict();
     const { target } = mountPg({ path: '#/playground?model=m_hard_s&compare=1&modelB=m_shapes_n', predict: predictSpy });
@@ -517,13 +524,82 @@ describe('Playground: Local Video Frame Scrubber, Live Webcam & ByteTrack', () =
     const b = calls.find((c) => c.model === 'm_shapes_n')!;
     calls.find((c) => c.model === 'm_hard_s')!.resolve(fakeBatchPred('m_hard_s', 1));
     await until(() => target.querySelector('#pg-panel tbody tr'), 'initial A');
-    click(q<HTMLButtonElement>(bar, '[data-video-action="step-fwd"]'));
-    vid.fire('seeked');
-    await until(() => calls.length === 4, 'stepped predictions while B is pending');
+    if (action === 'pause') {
+      vid.fire('play');
+      vid.setTime(0.9);
+      vid.fire('pause');
+    } else {
+      if (action === 'step') click(q<HTMLButtonElement>(bar, '[data-video-action="step-fwd"]'));
+      else setInput(q<HTMLInputElement>(bar, '.scrubber input'), '0.9');
+      vid.fire('seeked');
+    }
+    await until(() => calls.length === 4, 'fresh predictions while B is pending');
     expect(b.signal?.aborted).toBe(true);
     for (const c of calls.slice(2)) c.resolve(fakeBatchPred(c.model, 2));
     await until(() => target.querySelector('[data-class-diff]'), 'stepped comparison');
     expect(qa(target, '#pg-panel tbody tr')).toHaveLength(2);
+  });
+
+  it.each(['Auto off', 'B failed'])('discards a late manual encode after the playhead stops (%s)', async (mode) => {
+    const encodes: BlobCallback[] = [], jpeg = new Blob(['jpg'], { type: 'image/jpeg' });
+    mockVideoMedia({ onToBlob: (cb) => encodes.push(cb) });
+    const { calls, predictSpy } = makeAbortablePredict();
+    const { target } = mountPg({ path: '#/playground?model=m_hard_s&compare=1&modelB=m_shapes_n', predict: predictSpy });
+    const { bar, vid } = await loadLocalVideo(target, new File(['video'], 'pause.mp4', { type: 'video/mp4' }));
+    const detect = q<HTMLButtonElement>(bar, '[data-video-action="detect"]');
+    encodes.shift()!(jpeg);
+    await until(() => calls.length === 2, 'initial predictions');
+    for (const c of calls) {
+      if (mode === 'B failed' && c.model === 'm_shapes_n') c.reject(new Error('B failed'));
+      else c.resolve(fakeBatchPred(c.model, 1));
+    }
+    await until(() => !detect.disabled && target.querySelector('.copy-json'), 'initial detection');
+    if (mode === 'Auto off') click(q<HTMLInputElement>(bar, 'input[role="switch"]'));
+    vid.fire('play');
+    vid.setTime(0.2);
+    click(detect);
+    const stale = encodes.shift()!;
+    vid.setTime(0.9);
+    vid.fire('pause');
+    stale(jpeg);
+    await Promise.resolve(); await Promise.resolve(); flushSync();
+    expect(calls).toHaveLength(2);
+    expect(target.querySelector('.src-name')?.textContent).toBe('pause.mp4');
+    expect(target.querySelector('.stage [data-box], #pg-panel tbody tr, .copy-json, button[aria-label^="Export"]')).toBeNull();
+    click(detect);
+    encodes.shift()!(jpeg);
+    await until(() => calls.length === 4, 'paused predictions');
+    for (const c of calls.slice(2)) c.resolve(fakeBatchPred(c.model, 2));
+    await until(() => target.querySelector('[data-class-diff]'), 'paused comparison');
+    expect(target.querySelector('.src-name')?.textContent).toContain('0.90s');
+  });
+
+  it('cancels initial encoding when Auto turns off and retries Model A on the paused playhead', async () => {
+    const encodes: BlobCallback[] = [], jpeg = new Blob(['jpg'], { type: 'image/jpeg' });
+    mockVideoMedia({ onToBlob: (cb) => encodes.push(cb) });
+    const { calls, predictSpy } = makeAbortablePredict();
+    const { target } = mountPg({ predict: predictSpy });
+    const { bar, vid } = await loadLocalVideo(target, new File(['video'], 'retry.mp4', { type: 'video/mp4' }));
+    const auto = q<HTMLInputElement>(bar, 'input[role="switch"]');
+    click(auto);
+    encodes.shift()!(jpeg);
+    await Promise.resolve(); await Promise.resolve(); flushSync();
+    expect(calls).toHaveLength(0);
+    click(auto);
+    encodes.shift()!(jpeg);
+    await until(() => calls.length === 1, 'initial prediction');
+    vid.fire('play');
+    vid.setTime(0.9);
+    calls[0]!.reject(new Error('Model A failed'));
+    const retry = await until(() => findBtn(target, /^Retry$/), 'A failure');
+    vid.fire('pause');
+    click(retry);
+    expect(encodes).toHaveLength(1);
+    encodes.shift()!(jpeg);
+    await until(() => calls.length === 2, 'retry on paused frame');
+    calls[1]!.resolve(fakeBatchPred('m_hard_s', 2));
+    await until(() => target.querySelector('button[aria-label="Export detections JSON"]'), 'retry export');
+    expect(target.querySelector('.src-name')?.textContent).toContain('0.90s');
   });
 
   it('tracks both engine-kept boxes and re-evaluates a paused frame on preset and mode changes', async () => {

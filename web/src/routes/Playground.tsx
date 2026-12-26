@@ -151,6 +151,7 @@ export default function Playground() {
     hasValidResult: () => !!pred.peek() && (!cmp.compare.peek() || !!cmp.predB.peek()),
     lastLatencyMs: () => pred.peek()?.timing.total_ms ?? null,
     onStopped: () => seg.set(source.peek()?.kind ?? 'file'),
+    onFrameObsolete: () => { late.cancelSinglePredict(); cmp.cancelPredictB(); },
     onTrackReset: () => { late.cancelSinglePredict(); late.tracking?.reset(); },
   });
   const tracking = (late.tracking = useTracking({
@@ -314,6 +315,11 @@ export default function Playground() {
     return !mediaSession.autoDetect.get() || isInferenceBlocked() ? 'ready' : 'loading';
   };
 
+  const retryPrediction = (tick: Signal<number>) => {
+    if (late.unsyncedVideo()) void mediaSession.detectCurrentFrame();
+    else tick.set((n) => n + 1);
+  };
+
   const displayToggles = () => <DisplayToggles bind:labels={labels} bind:scores={scores} bind:truth={truth} dataset={source.get()?.kind === 'dataset'} />;
   const inferenceOpts = (inline: boolean) => <InferenceOptions ctrl={inf} inline={inline} profiler={profiler} effective={playgroundEffective(sidePred(), iou.get(), side(() => o2o.get(), () => cmp.o2oB.get()))} profileDisabled={!modelId.get()} />;
   const perClassThresholds = (inline: boolean) => (
@@ -339,7 +345,7 @@ export default function Playground() {
       sideA={{ model: model.get(), pred: cmp.freshPredA.get(), kept: cmp.freshPredA.get() ? kept.get() : [], visibleCount: cmp.freshPredA.get() ? rows.get().length : 0, classes: classes.get(), only: only.get(), activeIdx: activeIdx.get(), selectedIdx: selectedIdx.get(), predicting: predicting.get(), error: error.get(), onHover: (b) => hover.set(b), onSelect: pickFromImage }}
       sideB={{ model: cmp.modelB.get(), pred: cmp.freshPredB.get(), kept: cmp.freshPredB.get() ? cmp.keptB.get() : [], visibleCount: cmp.freshPredB.get() ? cmp.rowsB.get().length : 0, classes: cmp.classesB.get(), only: cmp.onlyB.get(), activeIdx: cmp.activeIdxB.get(), selectedIdx: cmp.selectedIdxB.get(), predicting: cmp.predictingB.get(), error: cmp.errorB.get(), onHover: (b) => cmp.hoverB.set(b), onSelect: pickFromImageB }}
       weightsMissingB={cmp.weightsMissingB.get()} badFileB={badFileB.get()} runOnB={cmp.runOnB.get()}
-      onRetryB={() => cmp.retryTickB.set((t) => t + 1)} onChooseWeightsB={() => { weightsTarget.set('b'); weightsInput.click(); }}
+      onRetryB={() => retryPrediction(cmp.retryTickB)} onChooseWeightsB={() => { weightsTarget.set('b'); weightsInput.click(); }}
       onServerB={() => cmp.runOnB.set('server')} engine={engine}
     />
   );
@@ -448,7 +454,7 @@ export default function Playground() {
               <ImagePanel
                 notice={notice.get()} bind:noticeEl={noticeEl} badFile={badFile.get()} model={model.get()}
                 chooseWeights={() => { weightsTarget.set('a'); weightsInput.click(); }} browse={() => fileInput.click()}
-                bind:runOn={runOn} error={error.get()} bind:retryTick={retryTick} oom={oom.get()} browserOff={browserOff.get()}
+                bind:runOn={runOn} error={error.get()} onRetry={() => retryPrediction(retryTick)} oom={oom.get()} browserOff={browserOff.get()}
                 smaller={smaller.get()} localBackend={localBackend} chooseModel={chooseModel}
                 ondragover={ondragover} ondragleave={ondragleave} ondrop={ondrop} source={source.get()} bind:seg={seg}
                 onSeg={(v) => onSeg(v, mediaSession.mode.peek())} phone={phone.current} mediaActive={mediaSession.mode.get() !== 'none'}

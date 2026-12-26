@@ -267,9 +267,10 @@ folo serve                      # http://127.0.0.1:7878
   handle to adjust how much of the image each model covers. A and B count detections at the current
   settings. An extra detection might be a false positive, so check the boxes before choosing a model.
 - **Inspect a video frame.** Pause the video or step through it with **−1f** and **+1f**. Studio hides
-  the previous frame's detections while it processes the new frame. In **Compare A/B**, each model's
-  results appear as soon as they arrive. If a model fails after playback has advanced, choose
-  **Detect frame** to retry on the paused frame. With **Auto** off, choose **Detect frame** after stepping.
+  the previous frame's detections while it processes the new frame. You can move the timeline without
+  waiting for the previous predictions. In **Compare A/B**, each model's results appear as soon as
+  they arrive. If a model fails after playback has advanced, **Retry** or **Detect frame** uses the
+  paused frame. With **Auto** off, choose **Detect frame** after stepping.
 - **Choose an inference method.** In the Playground, expand **Inference** to try **SAHI** for small objects
   in large images or **TTA** to combine predictions from several scales or mirrored views. Both can take
   longer than **Standard**. Start with the same image and confidence so you can compare the boxes.
