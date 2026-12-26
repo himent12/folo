@@ -34,13 +34,14 @@ export default function Field(props: FieldProps) {
 }
 
 css`
-  .field { display: grid; gap: 6px; min-width: 0; }
-  .top { display: flex; justify-content: space-between; align-items: baseline; gap: var(--space-2); }
+  .field { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; min-width: 0; }
+  .top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 2px var(--space-2); }
   label { color: var(--text-secondary); font-weight: var(--weight-medium); }
   .aside { font-size: var(--type-sm-size); color: var(--text-tertiary); }
   .optional { margin-left: var(--space-1); font-size: var(--type-sm-size); font-weight: var(--weight-regular); color: var(--text-tertiary); }
-  .msg { max-inline-size: var(--measure); font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); }
+  .msg { max-inline-size: var(--measure); min-width: 0; overflow-wrap: anywhere; font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); }
   .msg.error { display: flex; align-items: flex-start; gap: var(--space-1); color: var(--danger-text); }
+  .msg.error > span { min-width: 0; }
   .fix { display: inline; padding: 0; border: 0; background: none; font: inherit; color: var(--text-primary); text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--line-strong); cursor: pointer; white-space: nowrap; }
   @media (pointer: coarse) { .fix { position: relative; } .fix::after { content: ''; position: absolute; inset: -16px -4px; } }
   @media (hover: hover) { .fix:hover { text-decoration-color: currentColor; } }

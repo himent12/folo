@@ -327,28 +327,28 @@ export default function Cloud() {
 }
 
 css`
-  .form { display: grid; gap: var(--space-4); }
+  .form { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-4); min-width: 0; }
   .form :global(.seg) { justify-self: start; }
-  .about { max-inline-size: var(--measure); color: var(--text-secondary); }
+  .about { max-inline-size: var(--measure); color: var(--text-secondary); overflow-wrap: anywhere; }
   .form :global(.mono-input input) { font-family: var(--font-mono); font-size: var(--type-sm-size); }
   .form :global(.mono-input input::placeholder) { font-family: var(--font-sans); font-size: var(--type-base-size); }
-  .docs { display: inline-flex; align-items: center; gap: var(--space-1); color: var(--text-primary); text-decoration: underline; text-decoration-color: var(--line-strong); text-underline-offset: 3px; }
+  .docs { display: inline-flex; align-items: center; gap: var(--space-1); white-space: nowrap; color: var(--text-primary); text-decoration: underline; text-decoration-color: var(--line-strong); text-underline-offset: 3px; }
   .docs:hover { text-decoration-color: var(--text-secondary); }
   .state { padding: 0 var(--space-4); }
   .cx { display: grid; }
   .cx-row { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-4); padding: var(--space-3) var(--space-4); }
   .cx-row + .cx-row, .m-row + .m-row { border-top: 1px solid var(--line-subtle); }
-  .cx-main { display: grid; gap: 2px; min-width: 0; }
-  .cx-name { font-weight: var(--weight-medium); }
+  .cx-main { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; min-width: 0; }
+  .cx-name { font-weight: var(--weight-medium); overflow-wrap: anywhere; }
   .cx-meta, .cx-error, .cx-note, .none, .sub { font-size: var(--type-sm-size); line-height: var(--type-sm-line); }
   .cx-meta, .cx-note, .cx-state { color: var(--text-secondary); }
-  .cx-error, .cx-note { display: flex; align-items: flex-start; gap: var(--space-1-5); max-inline-size: var(--measure); margin-top: var(--space-1); text-wrap: pretty; }
+  .cx-error, .cx-note { display: flex; align-items: flex-start; gap: var(--space-1-5); max-inline-size: var(--measure); margin-top: var(--space-1); text-wrap: pretty; overflow-wrap: anywhere; }
+  .cx-error > span, .cx-note > span { min-width: 0; }
   .cx-error { color: var(--danger-text); }
-  .cx-note { overflow-wrap: anywhere; }
   .cx-note :global(svg) { color: var(--warning-text); }
   .cx-error :global(svg), .cx-note :global(svg) { flex-shrink: 0; margin-top: 1px; }
   .cx-end { flex-shrink: 0; display: flex; align-items: center; gap: var(--space-4); }
-  .cx-acts { display: flex; gap: var(--space-2); }
+  .cx-acts { display: flex; flex-wrap: wrap; gap: var(--space-2); }
   .cx-state, .st { display: inline-flex; align-items: center; gap: var(--space-1-5); white-space: nowrap; }
   .cx-state { font-size: var(--type-sm-size); }
   .cx-state[data-state='ok'] :global(svg) { color: var(--success-text); }

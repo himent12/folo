@@ -1,5 +1,7 @@
 // @vitest-environment happy-dom
 // Consolidated Settings page, unit & panel tests: page sections/jump/scroll-spy/Back scroll/GPU pool/server switch, pure helpers, ConnectionPanel, DiagnosticsPanel, Throughput, Appearance, and Cloud/ConnectDialog.
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { flush, signal } from 'fw';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '$lib/api/client';
@@ -613,5 +615,41 @@ describe('Settings › Cloud & ConnectDialog', () => {
     hub.mode = 'connecting'; flush(); vi.advanceTimersByTime(5000); expect(instSpy).toHaveBeenCalledTimes(1);
     hub.mode = 'mock'; flush(); vi.advanceTimersByTime(5000); expect(instSpy).toHaveBeenCalledTimes(2); vi.advanceTimersByTime(5000); expect(instSpy).toHaveBeenCalledTimes(2);
     pollGate.resolve(); await Promise.resolve(); const cancelRaf = vi.spyOn(globalThis, 'cancelAnimationFrame'); click(btn(q('table.inst tbody tr', tr5)!, 'Terminate')); unmount(); expect(cancelRaf).toHaveBeenCalled();
+  });
+
+  it('wraps long code hints across all ConnectDialog providers without breaking copy-paste or short flags', async () => {
+    const { d } = await openConnect();
+    pickRadio(d, 'Google Colab');
+    const creds = q<HTMLInputElement>('input[type="password"]', d)!;
+    const hint = q(`#${creds.id}-hint`, d)!;
+    const code = q('code.mono', hint)!;
+    expect(code.textContent).toBe(
+      'gcloud auth application-default login --client-id-file=client_secret.json --scopes=openid,https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/colaboratory',
+    );
+    const shortSpans = qa('span.w:not(.long)', code).map((el) => el.textContent);
+    const longSpans = qa('span.w.long', code).map((el) => el.textContent);
+    expect(shortSpans).toEqual(expect.arrayContaining(['gcloud', 'application-default', '--client-id-file=', 'client_secret.json', '--scopes=', 'openid,']));
+    expect(longSpans).toEqual([
+      'https://www.googleapis.com/auth/cloud-platform,',
+      'https://www.googleapis.com/auth/userinfo.email,',
+      'https://www.googleapis.com/auth/colaboratory',
+    ]);
+    expect(qa('wbr', code).length).toBeGreaterThanOrEqual(5);
+
+    for (const label of ['RunPod', 'Google Colab', 'Google Cloud', 'Remote FOLO server']) {
+      pickRadio(d, label);
+      const unbroken = qa('code.mono span.w:not(.long)', d).map((el) => el.textContent ?? '');
+      expect(unbroken.every((t) => t.length <= 24), `${label}: ${unbroken.join(' ')}`).toBe(true);
+    }
+
+    const codeTextSrc = readFileSync(resolve(import.meta.dirname, '../../lib/ui/CodeText.tsx'), 'utf8');
+    const fieldSrc = readFileSync(resolve(import.meta.dirname, '../../lib/ui/Field.tsx'), 'utf8');
+    const cloudSrc = readFileSync(resolve(import.meta.dirname, 'Cloud.tsx'), 'utf8');
+    expect([
+      /\.w\.long\s*\{[^}]*white-space:\s*normal[^}]*overflow-wrap:\s*anywhere/.test(codeTextSrc),
+      /\.field\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/.test(fieldSrc),
+      /\.msg\s*\{[^}]*overflow-wrap:\s*anywhere/.test(fieldSrc),
+      /\.form\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/.test(cloudSrc),
+    ]).toEqual([true, true, true, true]);
   });
 });
