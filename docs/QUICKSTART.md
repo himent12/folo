@@ -333,7 +333,8 @@ folo serve                      # http://127.0.0.1:7878
 - **Compare models.** Choose **Compare** on Models to see two to four checkpoints side by side. Start from a
   model's own page to use it as the baseline. Choose another baseline or press **B** to cycle through them.
   The first model in `#/models/compare?ids=a,b` is the baseline. Selecting **AP50** adds `&ap=50` to the link.
-  On phones the arrows page through the other models.
+  On phones the arrows page through the other models. Studio remembers the visible pair in the link
+  (for example, `#/models/compare?ids=a,b,c&peer=c`), so Back and Forward restore it.
   **Saved metrics** come from the weights. **Per-class AP** matches class names across current evaluations.
   Studio and Desktop recheck the group when you add or replace a checkpoint. Both show per-class differences only
   for the same dataset revision, split and image count. If a revision cannot be verified, the individual

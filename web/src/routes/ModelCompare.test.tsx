@@ -154,6 +154,51 @@ describe('Compare models', () => {
     expect(copied).toHaveBeenCalledWith(expect.stringContaining('## Per-class AP50-95'));
   });
 
+  it('restores the paged model and AP metric together, keeping the same columns as desktop', async () => {
+    const media = stubMatchMedia(true), reads = vi.spyOn(api, 'modelEval');
+    open(`${pair},m_hard_s`);
+    await ready();
+    const entry = router.entry;
+    click(q('button[aria-label="Next model"]')!);
+    click(btn(document.body, 'AP50'));
+    expect(router.entry).toBe(entry);
+    expect(reads).toHaveBeenCalledTimes(3);
+    const saved = location.hash;
+    openRoute('/models', () => <Models />);
+    openRoute(saved, () => <ModelCompare />);
+    await ready();
+    expect(textOf(q('.pager'))).toContain('shapes-hard-s-last · 2 of 2');
+    expect(q('#model-ap table')?.getAttribute('aria-label')).toBe('Per-class AP50');
+    const columns = (index: number) => ['model-scores', 'model-ap', 'model-details'].map((panel) =>
+      qa(`#${panel} tr > :nth-child(${index})`).map(textOf));
+    const phone = columns(3);
+    expect(qa('thead a').map(textOf)).toEqual(Array(3).fill(['shapes-n-best', 'shapes-hard-s-last']).flat());
+    media.setPhone(false);
+    expect(models()).toEqual(['shapes-n-best', 'shapes-s-best', 'shapes-hard-s-last']);
+    expect(columns(4)).toEqual(phone);
+    media.setPhone(true);
+    click(q('button[aria-label="Next model"]')!);
+    expect(models()).toEqual(['shapes-n-best', 'shapes-s-best']);
+    expect(router.route.query.has('peer')).toBe(false);
+  });
+
+  it('tracks a peer by ID through removal and falls back when that peer is removed', async () => {
+    stubMatchMedia(true);
+    open(`${pair},m_hard_s,m_shapes_e5`);
+    await ready();
+    click(q('button[aria-label="Previous model"]')!);
+    click(q('button[aria-label="Remove shapes-s-best"]')!);
+    expect(router.route.query.get('peer')).toBe('m_shapes_e5');
+    expect(textOf(q('.pager'))).toContain('shapes-n-early · 2 of 2');
+    expect(models()).toEqual(['shapes-n-best', 'shapes-n-early']);
+    expect(qa('#model-ap thead a').map(textOf)).toEqual(models());
+    click(q('button[aria-label="Remove shapes-n-early"]')!);
+    expect(router.route.query.has('peer')).toBe(false);
+    expect(q('.pager')).toBeNull();
+    expect(models()).toEqual(['shapes-n-best', 'shapes-hard-s-last']);
+    expect(qa('#model-ap thead a').map(textOf)).toEqual(models());
+  });
+
   it('keeps other results through an evaluation failure and retries only the failed model', async () => {
     const wait = deferred<ModelEval>();
     const get = api.modelEval.bind(api);

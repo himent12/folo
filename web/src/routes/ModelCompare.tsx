@@ -7,7 +7,7 @@ import GitCompare from '$icons/git-compare-arrows';
 import Plus from '$icons/plus';
 import TriangleAlert from '$icons/triangle-alert';
 import X from '$icons/x';
-import { computed, css, For, Index, Key, MediaQuery, Show, signal, tick } from 'fw';
+import { computed, css, For, Index, Key, MediaQuery, Show, tick } from 'fw';
 import { hub } from '$lib/api/index';
 import { media } from '$lib/design/tokens';
 import { href } from '$lib/router';
@@ -50,18 +50,16 @@ function ComparisonPage() {
     }
     return [...groups];
   });
-  const peer = signal<string | null>(null);
   const paired = () => phone.current && s.ids.get().length > 2;
-  const other = () => Math.max(1, s.ids.get().indexOf(peer.get() ?? ''));
+  const other = () => Math.max(1, s.ids.get().indexOf(s.peer.get() ?? ''));
   const slots = computed(() => paired() ? [0, other()] : s.ids.get().map((_, i) => i));
   const step = (d: number) => {
     const ids = s.ids.peek(), n = ids.length - 1;
-    peer.set(ids[1 + (other() - 1 + d + n) % n]!);
+    s.setIds(ids, ids[1 + (other() - 1 + d + n) % n]!);
   };
   function choose(next: string[], show: string | null, focus?: number | 'add' | 'baseline') {
-    s.setIds(next);
+    s.setIds(next, show);
     s.missing.set([]);
-    peer.set(show);
     announce(`${next.length} models. Baseline is ${s.data.peek().names[0]}.`);
     if (focus != null) void tick().then(() => {
       if (!isAlive()) return;
@@ -135,7 +133,7 @@ function ComparisonPage() {
               const next = [...s.ids.peek()];
               if (!v || next.includes(v)) return;
               next[i] = v;
-              choose(next, i ? v : peer.peek());
+              choose(next, i ? v : s.peer.peek());
             },
           };
           return (
@@ -146,7 +144,7 @@ function ComparisonPage() {
                 </button>
                 {s.ids.get().length > 2 ? <Button variant="ghost" size="sm" icon={X} aria-label={`Remove ${choice().short}`} onclick={() => {
                   const next = s.ids.peek().filter((v) => v !== id());
-                  choose(next, peer.peek(), Math.min(next.length - 1, i));
+                  choose(next, s.peer.peek(), Math.min(next.length - 1, i));
                 }} /> : null}
               </div>
               <Select id={`compare-model-${i}`} label={i ? `Model ${i + 1}` : 'Baseline model'} bind:value={value} options={options.get()} />
