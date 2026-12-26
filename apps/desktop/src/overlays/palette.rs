@@ -38,66 +38,73 @@ impl PaletteItem {
     }
 }
 
-/// Subsequence match score: higher is better; None if `q` is not a subsequence of `s`.
-pub fn fuzzy(q: &str, s: &str) -> Option<i32> {
+const BROWSE_LIMIT: usize = 48;
+const SEARCH_LIMIT: usize = 40;
+
+/// Subsequence score for an already lowercased query. Adjacent characters score higher.
+fn fuzzy(q: &str, s: &str) -> Option<i32> {
     if q.is_empty() {
         return Some(0);
     }
-    let (s_l, q_l) = (s.to_lowercase(), q.to_lowercase());
-    if let Some(pos) = s_l.find(&q_l) {
-        return Some(1000 - pos as i32 * 2 + if pos == 0 { 200 } else { 0 });
+    let s = s.to_lowercase();
+    if let Some(pos) = s.find(q) {
+        return Some(if pos == 0 { 1200 } else { 1000 - s[..pos].chars().count() as i32 * 2 });
     }
-    let (mut score, mut last, mut it) = (0, None, s_l.char_indices());
-    for qc in q_l.chars() {
-        loop {
-            let (i, c) = it.next()?;
-            if c == qc {
-                score += if last.is_some_and(|l: usize| l + c.len_utf8() == i) { 8 } else { 1 };
-                last = Some(i);
-                break;
-            }
-        }
+    let (mut score, mut previous_end, mut it) = (0, None, s.char_indices());
+    for qc in q.chars() {
+        let (i, c) = it.find(|&(_, c)| c == qc)?;
+        score += if previous_end == Some(i) { 8 } else { 1 };
+        previous_end = Some(i + c.len_utf8());
     }
     Some(score)
 }
 
-/// Returns up to 40 best matches grouped under single headings (primary title/group matches before
-/// detail-only matches), or up to 48 items in listing order when `q` is empty.
-pub fn rank(q: &str, items: Vec<PaletteItem>) -> Vec<PaletteItem> {
-    let mut scored: Vec<(bool, i32, usize, PaletteItem)> = items
+/// Keep the strongest matches in each search, with title/group matches before detail-only hits.
+fn rank(q: &str, items: Vec<PaletteItem>) -> Vec<PaletteItem> {
+    let q = q.to_lowercase();
+    let mut label = String::new();
+    type Scored = (bool, i32, usize, PaletteItem);
+    let mut scored: Vec<Scored> = items
         .into_iter()
         .enumerate()
         .filter_map(|(i, it)| {
-            if let Some(s) = fuzzy(q, &format!("{} {}", it.title, it.group)) {
+            label.clear();
+            label.push_str(&it.title);
+            label.push(' ');
+            label.push_str(it.group);
+            if let Some(s) = fuzzy(&q, &label) {
                 Some((true, s, i, it))
             } else if !it.detail.is_empty() {
-                fuzzy(q, &it.detail).map(|s| (false, s, i, it))
+                fuzzy(&q, &it.detail).map(|s| (false, s, i, it))
             } else {
                 None
             }
         })
         .collect();
-    if !q.is_empty() {
-        scored.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
-        scored.truncate(40);
-        let mut primary_groups: Vec<&'static str> = Vec::new();
-        for (primary, _, _, it) in &scored {
-            if *primary && !primary_groups.contains(&it.group) {
-                primary_groups.push(it.group);
-            }
-        }
-        let mut groups = primary_groups.clone();
-        for (primary, _, _, it) in &mut scored {
-            if !*primary && primary_groups.contains(&it.group) {
-                it.group = "Details";
-            }
-            if !groups.contains(&it.group) {
-                groups.push(it.group);
-            }
-        }
-        scored.sort_by_key(|(_, _, _, it)| groups.iter().position(|g| *g == it.group));
+    // Include the listing index so even a tie across the cutoff keeps the original order.
+    let order = |a: &Scored, b: &Scored| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2));
+    if scored.len() > SEARCH_LIMIT {
+        scored.select_nth_unstable_by(SEARCH_LIMIT, order);
+        scored.truncate(SEARCH_LIMIT);
     }
-    scored.into_iter().map(|(_, _, _, it)| it).take(if q.is_empty() { 48 } else { 40 }).collect()
+    scored.sort_unstable_by(order);
+    let mut primary_groups: Vec<&'static str> = Vec::new();
+    for (primary, _, _, it) in &scored {
+        if *primary && !primary_groups.contains(&it.group) {
+            primary_groups.push(it.group);
+        }
+    }
+    let mut groups = primary_groups.clone();
+    for (primary, _, _, it) in &mut scored {
+        if !*primary && primary_groups.contains(&it.group) {
+            it.group = "Details";
+        }
+        if !groups.contains(&it.group) {
+            groups.push(it.group);
+        }
+    }
+    scored.sort_by_key(|(_, _, _, it)| groups.iter().position(|g| *g == it.group));
+    scored.into_iter().map(|(_, _, _, it)| it).collect()
 }
 
 const PALETTE_PAGE_STEP: usize = 8;
@@ -115,11 +122,17 @@ fn jump_palette(p: &mut crate::app::Palette, row_child: &[usize], n: usize, targ
 }
 
 impl FoloApp {
-    fn palette_items(&self, shown: crate::theme::ThemeId) -> Vec<PaletteItem> {
+    fn palette_items(&self, shown: crate::theme::ThemeId, query: &str) -> Vec<PaletteItem> {
+        // With no search, the palette only shows the first page in listing order. Stop before
+        // formatting details and building action closures for the rest of the store.
+        let browsing = query.is_empty();
         let mut items = Vec::new();
         macro_rules! push {
             ($g:expr, $ic:expr, $t:expr, $d:expr, $k:expr, $a:expr) => {
                 items.push(PaletteItem::new($g, $ic, $t, $d, $k, $a));
+                if browsing && items.len() == BROWSE_LIMIT {
+                    return items;
+                }
             };
         }
         macro_rules! push_act {
@@ -367,6 +380,9 @@ impl FoloApp {
                 Route::LabelJob(j.id.clone())
             );
         }
+        if browsing {
+            return items;
+        }
         for e in self.themes.entries() {
             let (id, dark) = (e.id.clone(), e.mode == crate::theme::Mode::Dark);
             let mut detail = if dark { "dark theme" } else { "light theme" }.to_string();
@@ -385,16 +401,12 @@ impl FoloApp {
                 act(move |this, _, cx| this.pick_theme(&id, cx))
             );
         }
-        items
+        rank(query, items)
     }
 
     fn filtered_palette(&self, shown: crate::theme::ThemeId) -> Vec<PaletteItem> {
-        let q = self.palette.as_ref().map(|p| p.query.trim().to_string()).unwrap_or_default();
-        let mut items = self.palette_items(shown);
-        if q.is_empty() {
-            items.retain(|it| it.group != "Themes");
-        }
-        rank(&q, items)
+        let q = self.palette.as_ref().map_or("", |p| p.query.trim());
+        self.palette_items(shown, q)
     }
 
     pub(super) fn palette_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -615,6 +627,25 @@ mod tests {
     }
 
     #[test]
+    fn mixed_width_search_rewards_adjacent_characters_instead_of_byte_offsets() {
+        let hits = rank("A你B", vec![item("Models", "axy你-b"), item("Models", "a你-b")]);
+        assert_eq!(hits[0].title, "a你-b");
+        assert_eq!(fuzzy("cat", "猫cat"), fuzzy("cat", "xcat"));
+    }
+
+    #[test]
+    fn search_preserves_listing_order_at_the_cutoff_and_finds_late_matches() {
+        let mut entries: Vec<_> = (0..100).map(|i| item("Models", &format!("x-net-{i}"))).collect();
+        entries.push(item("Models", "net-latest"));
+        let hits = rank("NET", entries);
+        assert_eq!(hits.len(), 40);
+        assert_eq!(hits[0].title, "net-latest");
+        for (i, it) in hits[1..].iter().enumerate() {
+            assert_eq!(it.title, format!("x-net-{i}"));
+        }
+    }
+
+    #[test]
     fn fuzzy_and_rank_group_order_cut_and_detail_matching() {
         assert!(fuzzy("run", "Runs").unwrap() > fuzzy("run", "shapes-n-run").unwrap());
         assert!(
@@ -653,7 +684,7 @@ mod tests {
             .unwrap();
             this.themes = crate::theme::Catalog::with_custom(vec![custom]);
             assert_eq!(this.filtered_palette(theme(cx).id).iter().filter(|i| i.group == "Themes").count(), 0);
-            rank("theme", this.palette_items(theme(cx).id))
+            this.palette_items(theme(cx).id, "theme")
                 .into_iter()
                 .map(|i| (i.title, i.detail))
                 .collect::<Vec<_>>()
@@ -674,8 +705,11 @@ mod tests {
         assert!(titles.iter().any(|(t, d)| t == "Theme: Dark" && d.ends_with("· current")));
         assert!(titles.iter().any(|(t, d)| t == "Theme: Sepia" && d == "custom light theme"));
         h.drive(|this, w, cx| {
-            let sepia =
-                this.palette_items(theme(cx).id).into_iter().find(|i| i.title == "Theme: Sepia").unwrap();
+            let sepia = this
+                .palette_items(theme(cx).id, "sepia")
+                .into_iter()
+                .find(|i| i.title == "Theme: Sepia")
+                .unwrap();
             (sepia.action)(this, w, cx);
             assert_eq!(
                 (theme(cx).id.as_str(), this.theme_prefs.mode, this.theme_prefs.light.as_str()),
@@ -719,7 +753,7 @@ mod tests {
         h.check(|t| t.route == route_before && t.palette.is_some());
         h.drive(|this, w, cx| {
             let b = this
-                .palette_items(theme(cx).id)
+                .palette_items(theme(cx).id, &first_bench_name)
                 .into_iter()
                 .find(|i| i.group == "Benchmarks" && i.title == first_bench_name)
                 .unwrap();
@@ -727,5 +761,37 @@ mod tests {
             (b.action)(this, w, cx);
         });
         h.check_eq(|t| t.route.clone(), Route::Bench(first_bench_id));
+    }
+
+    #[test]
+    fn keyboard_search_opens_a_run_beyond_the_browse_limit() {
+        let mut h = AppHarness::keys_on(960., 620., Mode::Dark, Route::Settings);
+        h.settle();
+        let id = h.drive(|app, _, _| {
+            let mut last = app.store.api.runs().unwrap().remove(0);
+            last.name = "orchard-canopy".into();
+            let mut rows = (0..60)
+                .map(|i| {
+                    let mut r = last.clone();
+                    r.id = format!("run-test-{i}");
+                    r.name = format!("trial-{i}");
+                    r
+                })
+                .collect::<Vec<_>>();
+            let id = last.id.clone();
+            rows.push(last);
+            app.store.runs = Load::Ready(rows);
+            id
+        });
+        h.press_settle("ctrl-k");
+        h.check(|app| {
+            let rows = &app.palette.as_ref().unwrap().shown;
+            rows.len() == 48 && !rows.iter().any(|row| row.1 == "orchard-canopy")
+        });
+        h.set_input(|app| app.palette.as_ref().unwrap().input.clone(), "  ORCHARD  ");
+        h.settle();
+        h.check(|app| app.palette.as_ref().unwrap().shown[0].1 == "orchard-canopy");
+        h.press("enter");
+        h.check_eq(|app| app.route.clone(), Route::Run(id));
     }
 }
