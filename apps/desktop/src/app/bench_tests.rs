@@ -59,14 +59,11 @@ fn compare_grading_selection_caveats_intervals_agent_calibration_and_sse_cleanup
     {
         assert!(cavs.iter().any(|c| c.contains(needle)), "missing caveat {needle:?}");
     }
-    assert_eq!(
-        best_in_row(&[Some(80.0), Some(95.0), Some(80.04)], &[false, true, false], 1, true),
-        [true, false, true]
-    );
-    assert_eq!(
-        best_in_row(&[Some(4.1), Some(2.3), None], &[false, false, false], 1, false),
-        [false, true, false]
-    );
+    // The stale 95 is excluded, and the two current scores both print as 80.0.
+    assert_eq!(best_in_row(&[Some(80.), Some(95.), Some(80.04)], &[false, true, false], 1, true, None), None);
+    assert_eq!(best_in_row(&[Some(0.); 3], &[false; 3], 2, true, None), None);
+    assert_eq!(best_in_row(&[Some(4.1), Some(2.3), None], &[false; 3], 1, false, None), Some(1));
+    assert_eq!(best_in_row(&[Some(0.5), None], &[false; 2], 2, true, None), None);
 
     let (mut a, mut b_lo, mut b_ov) = (lead.clone(), lead.clone(), lead.clone());
     (a.map50_95, a.ci95) = (Some(0.80), Some([0.75, 0.85]));
@@ -74,6 +71,20 @@ fn compare_grading_selection_caveats_intervals_agent_calibration_and_sse_cleanup
         ("be_b".into(), "weaker".into(), Some(0.60), Some([0.55, 0.65]));
     (b_ov.id, b_ov.name, b_ov.map50_95, b_ov.ci95) =
         ("be_ov".into(), "close".into(), Some(0.78), Some([0.72, 0.84]));
+    let mut peers = [b_lo.clone(), a.clone(), b_ov.clone()];
+    let ap = peers.each_ref().map(|e| e.map50_95);
+    assert_eq!(best_in_row(&ap, &[false; 3], 3, true, Some(&peers)), None);
+    assert_eq!(best_in_row(&ap, &[false, false, true], 3, true, Some(&peers)), Some(1));
+    peers[0].ci95 = Some([0.5000, 0.7002]);
+    peers[1].ci95 = Some([0.7004, 0.8500]);
+    assert_eq!(best_in_row(&ap, &[false, false, true], 3, true, Some(&peers)), None);
+    assert!(intervals_verdict(&peers[..2], bench).contains("meet at the displayed precision"));
+    peers[1].ci95 = Some([0.7006, 0.8500]);
+    assert_eq!(best_in_row(&ap, &[false, false, true], 3, true, Some(&peers)), Some(1));
+    peers[2].ci95 = None;
+    assert_eq!(best_in_row(&ap, &[false; 3], 3, true, Some(&peers)), None);
+    peers[1].ci95 = None;
+    assert_eq!(best_in_row(&ap, &[false, false, true], 3, true, Some(&peers)), None);
     let dom = intervals_domain(&[a.clone(), b_lo.clone()]).unwrap();
     assert!(dom.0 < 0.55 && dom.1 > 0.85);
     let mut unscored = a.clone();

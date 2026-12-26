@@ -119,31 +119,50 @@ fn displayed_scaled(v: f32, decimals: usize) -> Option<i64> {
     Some(if formatted.starts_with('-') { -mag } else { mag })
 }
 
-/// Marks the best displayed value(s) in a comparison row, skipping stale entries.
+// The interval panel displays three decimals. A smaller gap reads as a shared boundary.
+fn leads_at_printed_precision(leader: [f32; 2], peer: [f32; 2]) -> bool {
+    matches!(
+        (displayed_scaled(leader[0], 3), displayed_scaled(peer[1], 3)),
+        (Some(low), Some(high)) if low > high
+    )
+}
+
+/// Returns the sole leader at the precision shown. For accuracy, its 95% interval must
+/// also clear every other eligible interval, just as in Studio.
 pub fn best_in_row(
     values: &[Option<f32>],
-    stale: &[bool],
+    excluded: &[bool],
     decimals: usize,
     higher_is_better: bool,
-) -> Vec<bool> {
-    let scaled: Vec<Option<i64>> = values
+    accuracy: Option<&[BenchEntry]>,
+) -> Option<usize> {
+    let candidates: Vec<_> = values
         .iter()
         .enumerate()
-        .map(|(i, v)| {
-            (!stale.get(i).copied().unwrap_or(false))
-                .then(|| v.and_then(|x| displayed_scaled(x, decimals)))
-                .flatten()
-        })
+        .filter(|(i, _)| !excluded.get(*i).copied().unwrap_or(false))
+        .filter_map(|(i, v)| Some((i, displayed_scaled((*v)?, decimals)?)))
         .collect();
-    if scaled.iter().filter(|s| s.is_some()).count() < 2 {
-        return vec![false; values.len()];
+    if candidates.len() < 2 {
+        return None;
     }
-    let best = if higher_is_better {
-        scaled.iter().flatten().copied().max()
+    let &(leader, best) = if higher_is_better {
+        candidates.iter().max_by_key(|(_, value)| *value)
     } else {
-        scaled.iter().flatten().copied().min()
-    };
-    scaled.into_iter().map(|s| s.is_some() && s == best).collect()
+        candidates.iter().min_by_key(|(_, value)| *value)
+    }?;
+    let interval =
+        |i: usize| accuracy?.get(i)?.ci95.filter(|[lo, hi]| lo.is_finite() && hi.is_finite() && lo <= hi);
+    for (i, value) in candidates {
+        if i == leader {
+            continue;
+        }
+        if value == best
+            || (accuracy.is_some() && !leads_at_printed_precision(interval(leader)?, interval(i)?))
+        {
+            return None;
+        }
+    }
+    Some(leader)
 }
 
 /// Shared `[lo, hi]` domain for all compared entries' 95% mAP confidence intervals.
@@ -183,8 +202,10 @@ pub fn intervals_verdict(shown: &[BenchEntry], bench: &Bench) -> String {
     }
     cur.sort_by(|a, b| b.1.total_cmp(&a.1));
     let ((a, am, aci), (b, bm, bci)) = (cur[0], cur[1]);
-    if aci[0] > bci[1] {
+    if leads_at_printed_precision(aci, bci) {
         format!("{} ({am:.3}) leads {} ({bm:.3}) with non-overlapping 95% intervals.", a.name, b.name)
+    } else if aci[0] > bci[1] {
+        format!("The 95% intervals for {} and {} meet at the displayed precision.", a.name, b.name)
     } else {
         format!(
             "{} ({am:.3}) and {} ({bm:.3}) have overlapping 95% intervals — the difference may be sampling noise.",

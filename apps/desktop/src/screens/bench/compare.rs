@@ -289,15 +289,32 @@ impl FoloApp {
             );
         }
 
+        #[derive(Clone, Copy, PartialEq)]
+        enum Measure {
+            Score,
+            Accuracy,
+            Axis,
+            Speed,
+        }
         let exclude_ap: Vec<_> = shown.iter().zip(stale).map(|(e, old)| *old || !e.scored).collect();
-        let make_row = |label: &str,
-                        values: Vec<Option<f32>>,
-                        exclude: &[bool],
-                        (dec, higher, bold): (usize, bool, bool),
-                        fmt: fn(f32) -> String,
-                        suf: &'static str| {
-            let (best, base_val) =
-                (best_in_row(&values, exclude, dec, higher), (!exclude[0]).then_some(values[0]).flatten());
+        let make_row = |label: &str, values: Vec<Option<f32>>, measure: Measure| {
+            let accuracy = measure == Measure::Accuracy;
+            let exclude = if accuracy { exclude_ap.as_slice() } else { stale };
+            let bold = measure == Measure::Score;
+            let higher = measure != Measure::Speed;
+            let dec = match measure {
+                Measure::Score | Measure::Speed => 1,
+                Measure::Accuracy => 3,
+                Measure::Axis => 2,
+            };
+            let fmt = |v: f32| match measure {
+                Measure::Score => score_text(v),
+                Measure::Accuracy => f3(v),
+                Measure::Axis => format!("{v:.2}"),
+                Measure::Speed => format!("{v:.1} ms"),
+            };
+            let best = best_in_row(&values, exclude, dec, higher, accuracy.then_some(shown));
+            let base_val = (!exclude[0]).then_some(values[0]).flatten();
             let mut row = hrow(&t, col_gap, 16.).py(px(10.)).child(
                 sm(if bold { t.text_primary } else { t.text_secondary }, label.to_string())
                     .when(bold, |d| d.font_weight(FontWeight::SEMIBOLD))
@@ -310,15 +327,15 @@ impl FoloApp {
                     Some(v) => {
                         let main = hstack(6.)
                             .justify_end()
-                            .child_if(best[i], || badge(&t, "best", Tone::Success))
+                            .child_if(best == Some(i), || badge(&t, "best", Tone::Success))
                             .child(
                                 text(
                                     if bold { ty::MD } else { ty::SM },
                                     if stale[i] { t.text_tertiary } else { t.text_primary },
                                 )
                                 .tnum()
-                                .when(bold || best[i], |d| d.font_weight(FontWeight::SEMIBOLD))
-                                .child(format!("{}{suf}", fmt(*v))),
+                                .when(bold || best == Some(i), |d| d.font_weight(FontWeight::SEMIBOLD))
+                                .child(fmt(*v)),
                             );
                         let delta = (i > 0 && !exclude[i])
                             .then(|| base_val.map(|bv| delta_el(&t, *v, bv, dec, higher)))
@@ -336,34 +353,20 @@ impl FoloApp {
             .child(make_row(
                 "Score",
                 finite_vals(shown, |e| e.score.as_ref().map(|s| s.total)),
-                stale,
-                (1, true, true),
-                score_text,
-                "",
+                Measure::Score,
             ))
             .children(BenchAxis::ALL.into_iter().map(|a| {
                 if a == BenchAxis::Accuracy {
                     return make_row(
                         "Accuracy · mAP50-95",
                         finite_vals(shown, |e| axis_val(e, a).or(e.map50_95)),
-                        &exclude_ap,
-                        (3, true, false),
-                        f3,
-                        "",
+                        Measure::Accuracy,
                     );
                 }
-                make_row(
-                    axis_name(a),
-                    shown.iter().map(|e| axis_val(e, a)).collect(),
-                    stale,
-                    (2, true, false),
-                    |v| format!("{v:.2}"),
-                    "",
-                )
+                make_row(axis_name(a), shown.iter().map(|e| axis_val(e, a)).collect(), Measure::Axis)
             }));
         if speeds.iter().any(Option::is_some) {
-            rows =
-                rows.child(make_row("Speed", speeds, stale, (1, false, false), |v| format!("{v:.1}"), " ms"));
+            rows = rows.child(make_row("Speed", speeds, Measure::Speed));
         }
         panel_sub(&t, "Side by side", "Score out of 100 · axes from 0 to 1 · changes from the first column")
             .overflow_hidden()
