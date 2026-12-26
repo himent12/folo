@@ -247,10 +247,11 @@ folo serve                      # http://127.0.0.1:7878
   settings before interpreting a difference. A blank metric means the value is unavailable.
   Compare scores only within the same dataset. If Studio loses access to the server or can't refresh
   the run list within 10 seconds, **Run updates paused** shows the last refresh time. Choose **Retry** to check
-  again now, or wait for the next automatic refresh. Until then, the table and exports use the last
-  successful refresh for elapsed time. Both reports flag the stale run list and include its refresh time
-  in UTC. If a worker stops responding or a run's metrics fail to load, its curve loses the live marker
-  until updates resume.
+  again now, or wait for the next automatic refresh. After reconnecting, Studio keeps the warning
+  until the run list loads successfully. Until then, the table and exports use the last successful
+  refresh for elapsed time. Both reports flag the stale run list and include its refresh time in UTC.
+  If a worker stops responding or a run's metrics fail to load within 10 seconds, its curve loses
+  the live marker until updates resume.
 - **Continue from Overview.** Select a labeling job, benchmark or loop below the chart to open it.
   Desktop refreshes the instance list every five seconds while Overview is open. If termination is
   unconfirmed, use the warning to check the instance in Cloud settings. A failed refresh leaves a warning

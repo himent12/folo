@@ -11,7 +11,7 @@ import { router } from '$lib/router';
 import { watched } from '$lib/shell/runList';
 import RunWatch from '$lib/shell/RunWatch';
 import { gChord } from '$lib/shell/shortcuts';
-import { RUN_LIST_TIMEOUT_MS } from './compare/state';
+import { COMPARE_READ_TIMEOUT_MS } from './compare/state';
 import {
   btn, captureDownloads, chooseOpt, click, deferred, hostEl, openRoute, pressKey, q, qa, resetSubcase,
   setupHub, setViewportWidth, stubClientSize, stubClipboard, stubDescriptor, stubDialogEnv, teardownRoute, tickFake, until,
@@ -162,7 +162,7 @@ describe('Compare: live polling, recovery, and partial failure', () => {
     const snapshot = await api.runs(), pending = deferred<typeof snapshot>();
     const list = vi.spyOn(api as Api, 'runs').mockReturnValueOnce(pending.promise);
     const { target } = openRoute('/runs/compare?ids=run_7d1e,run_c19a', () => <><RunWatch /><RunCompare /></>);
-    await tickFake(RUN_LIST_TIMEOUT_MS);
+    await tickFake(COMPARE_READ_TIMEOUT_MS);
     expect(list).toHaveBeenCalledTimes(1);
     expect(list.mock.calls[0]![0]?.aborted).toBe(false);
     expect(target.textContent).toContain('The run list took too long to load.');
@@ -180,7 +180,7 @@ describe('Compare: live polling, recovery, and partial failure', () => {
     const { target, unmount } = openCompare(['run_7d1e', 'run_c19a']);
     await tickFake();
     list.mockReturnValueOnce(stalled.promise);
-    await tickFake(COMPARE_POLL_MS + RUN_LIST_TIMEOUT_MS);
+    await tickFake(COMPARE_POLL_MS + COMPARE_READ_TIMEOUT_MS);
     expect(list).toHaveBeenCalledTimes(2);
     expect(list.mock.calls[1]![0]?.aborted).toBe(true);
     expect(target.textContent).toContain('Run updates paused');
@@ -198,7 +198,6 @@ describe('Compare: live polling, recovery, and partial failure', () => {
   });
 
   it('holds only the affected curve during metrics failures or worker silence', async () => {
-    vi.useFakeTimers();
     stubClientSize(960);
     const [a, b] = await completedRuns(2);
     const cloud = makeCloud({ phase: 'training', unanswered_since: new Date().toISOString() });
@@ -211,8 +210,7 @@ describe('Compare: live polling, recovery, and partial failure', () => {
       const m = await metrics(id, ...rest);
       return { ...m, epochs: m.epochs.slice(0, id === a!.id ? epoch - 1 : 1) };
     });
-    const { target } = openCompare([a!.id, b!.id]);
-    await tickFake();
+    const target = await openPollingPair(a!.id, b!.id);
     const pulses = () => qa('.end-live', target).length;
     expect(pulses()).toBe(2);
     epoch++;
@@ -235,12 +233,10 @@ describe('Compare: live polling, recovery, and partial failure', () => {
   });
 
   it('holds the last run snapshot in the chart, table and exports until run list polling recovers', async () => {
-    vi.useFakeTimers();
     stubClientSize(960);
-    const updated = new Date().toISOString();
     const list = vi.spyOn(api, 'runs'), copy = stubClipboard(), downloads = captureDownloads();
-    const { target } = openCompare(['run_7d1e', 'run_a2f0']);
-    await tickFake();
+    const target = await openPollingPair('run_7d1e', 'run_a2f0');
+    const updated = new Date().toISOString();
     const elapsed = () => qa('#cmp-table tbody tr', target).find((tr) => q('td.k', tr)?.textContent === 'Duration')!.children[1]!.textContent;
     const initial = elapsed(), live = () => chipText(target, 'fasteners-s').includes('live');
     const markers = () => [qa('.end-live', target).length, qa('.end-beat', target).length,
@@ -313,31 +309,74 @@ describe('Compare: live polling, recovery, and partial failure', () => {
   }
 
   it('reacts to a hub outage before polling and leaves recovered terminal runs idle', async () => {
+    stubClientSize(960);
+    const copy = stubClipboard(), downloads = captureDownloads();
     const offline = signal(false), back = signal(0);
     vi.spyOn(hub, 'offline', 'get').mockImplementation(() => offline.get());
     vi.spyOn(hub, 'back', 'get').mockImplementation(() => back.get());
     const { target, state, runsSpy, chip, last } = await trainingCompare();
-    await tickFake();
     expect(chip()).toContain('live');
     offline.set(true);
     await tickFake();
     expect(chip()).not.toContain('live');
     expect(target.textContent).toContain('Run updates paused');
     expect(runsSpy).toHaveBeenCalledTimes(1);
-    state.training = false;
+    const read = runsSpy.getMockImplementation()!, pending = deferred<Awaited<ReturnType<typeof read>>>();
+    runsSpy.mockReturnValueOnce(pending.promise);
     offline.set(false); back.set(1);
+    await tickFake(COMPARE_POLL_MS * 2);
+    expect(chip()).not.toContain('live');
+    expect(q('.end-live', target)).toBeNull();
+    expect(target.textContent).toContain('Run updates paused');
+    expect(q('#cmp-table', target)?.textContent).toContain('Last known status');
+    click(btn(target, 'Copy Markdown'));
+    click(btn(target, 'Download CSV'));
+    await tickFake();
+    expect(copy.mock.calls[0]![0]).toContain('Run list stale');
+    expect(await downloads.raw[0]!.blob.text()).toContain('metadata,Run list stale,');
+    state.training = false;
+    pending.resolve(await read());
     await tickFake();
     expect(chip()).toContain(last);
     expect(chip()).not.toContain('live');
     expect(target.textContent).not.toContain('Run updates paused');
     offline.set(true);
-    await tickFake(COMPARE_POLL_MS * 2);
     expect(runsSpy).toHaveBeenCalledTimes(2);
+    await expectPollingStopped(runsSpy);
+  });
+
+  it.each(['batch', 'individual'])('expires a hung %s metrics read and retries the affected curve', async (path) => {
+    stubClientSize(960);
+    const back = signal(0);
+    vi.spyOn(hub, 'back', 'get').mockImplementation(() => back.get());
+    const { target, state, chip, second, other } = await trainingCompare();
+    expect(q('.end-live', target)).toBeTruthy();
+    const gate = deferred(), reads = vi.mocked(api.runMetrics);
+    reads.mockClear();
+    state.gate = gate.promise;
+    if (path === 'batch') back.set(1);
+    else state.epoch++;
+    await tickFake(path === 'batch' ? 0 : COMPARE_POLL_MS);
+    expect(reads).toHaveBeenCalledTimes(path === 'batch' ? 2 : 1);
+    const stalled = reads.mock.calls.find(([id]) => id !== other.id)![1]!;
+    state.epoch = 3;
+    await tickFake(COMPARE_READ_TIMEOUT_MS);
+    expect(stalled.aborted).toBe(true);
+    expect(chip()).toContain('metrics failed');
+    expect(chipText(target, other.name)).not.toContain('metrics failed');
+    expect(q('.end-live', target)).toBeNull();
+    state.gate = null;
+    await tickFake(COMPARE_POLL_MS);
+    expect(chip()).toContain('live');
+    expect(chip()).toContain(second);
+    expect(q('.end-live', target)).toBeTruthy();
+    gate.resolve();
+    await tickFake();
+    expect(chip()).toContain(second);
   });
 
   it('keeps Retry focused and shares the pending refresh when a run finishes during an outage', async () => {
     const { target, state, runsSpy, chip, last } = await trainingCompare();
-    await tickFake();
     runsSpy.mockRejectedValueOnce(new Error('offline'));
     await tickFake(COMPARE_POLL_MS);
     const retry = btn(target, 'Retry'), read = runsSpy.getMockImplementation()!;
@@ -355,8 +394,8 @@ describe('Compare: live polling, recovery, and partial failure', () => {
     expect(chip()).toContain(last);
     expect(chip()).not.toContain('live');
     expect(target.textContent).not.toContain('Run updates paused');
-    await tickFake(COMPARE_POLL_MS * 2);
     expect(runsSpy).toHaveBeenCalledTimes(3);
+    await expectPollingStopped(runsSpy);
   });
 
   it('follows a live run through completion, in-flight metrics overlap, transient refresh failure, and sibling deletion', async () => {

@@ -3,7 +3,7 @@ import { computed, effect, MediaQuery, onCleanup, signal, untrack, type Signal }
 import { ApiError, hub } from '$lib/api/index';
 import { workerSilent } from '$lib/api/progress';
 import { Resource } from '$lib/api/resource';
-import { pollTogether, reuse } from '$lib/api/share';
+import { pollTogether, raceAbort, reuse } from '$lib/api/share';
 import type { Epoch, Run, RunMetrics } from '$lib/api/types';
 import { fitFloorNote, niceDomain, unitDomain, unitFitDomain, unitTop, UNIT_ZOOM_BELOW, UNIT_ZOOM_NOTE, withLabelRow } from '$lib/charts/domain';
 import { nearest, type Pt } from '$lib/charts/downsample';
@@ -17,8 +17,8 @@ import { epochsDone } from '../run/runModel';
 
 /** Polling cadence (ms) while any compared run is active or catching up. */
 export const COMPARE_POLL_MS = 3000;
-/** Time allowed for a Compare run list read, including architecture hydration. */
-export const RUN_LIST_TIMEOUT_MS = 10_000;
+/** Time allowed for each Compare run list or metrics read. */
+export const COMPARE_READ_TIMEOUT_MS = 10_000;
 /** Maximum runs compared simultaneously. */
 export const MAX = 4;
 /** Tooltip explaining percentage-of-plan progress alignment. */
@@ -79,18 +79,23 @@ function dropKey<T>(sig: Signal<Record<string, T>>, key: string): Record<string,
 
 // Abort just Compare's subscription to a shared read. Resource ignores ordinary
 // cancellation, so report an expired deadline as a failed refresh instead.
-async function readRuns(signal: AbortSignal) {
+async function readWithin<T>(signal: AbortSignal, subject: string, read: (s: AbortSignal) => Promise<T>): Promise<T> {
   const deadline = new AbortController();
-  const timer = setTimeout(() => deadline.abort(), RUN_LIST_TIMEOUT_MS);
+  const within = AbortSignal.any([signal, deadline.signal]);
+  const timer = setTimeout(() => deadline.abort(), COMPARE_READ_TIMEOUT_MS);
   try {
-    return await hub.api.runs(AbortSignal.any([signal, deadline.signal]));
+    // Individual metrics retries can bypass shared reads. Bound even a reader that ignores abort.
+    return await raceAbort(read(within), within);
   } catch (error) {
-    if (deadline.signal.aborted && !signal.aborted) throw new Error('The run list took too long to load.');
+    if (deadline.signal.aborted && !signal.aborted) throw new Error(`${subject} took too long to load.`);
     throw error;
   } finally {
     clearTimeout(timer);
   }
 }
+
+const readRuns = (signal: AbortSignal) => readWithin(signal, 'The run list', (s) => hub.api.runs(s));
+const readMetrics = (id: string, signal: AbortSignal) => readWithin(signal, 'Run metrics', (s) => hub.api.runMetrics(id, s));
 
 /** Reactive state controller for the Compare runs page. */
 export function compareState() {
@@ -108,7 +113,10 @@ export function compareState() {
     borrowed = true;
     return src;
   } });
-  const runsStale = computed(() => runs.stale !== undefined || hub.offline);
+  // A successful probe starts a refresh. Only a committed list can confirm the cached status.
+  const heldThrough = signal<number | null>(null);
+  effect(() => { if (hub.offline) heldThrough.set(runs.committedSeq); });
+  const runsStale = computed(() => runs.stale !== undefined || hub.offline || runs.committedSeq === heldThrough.get());
   const datasets = new Resource((s) => hub.api.datasets(s)), models = new Resource((s) => hub.api.models(s));
   const runById = computed(() => new Map<string, Run>((runs.data ?? []).map((r) => [r.id, r])));
   const chosen = computed(() => ids.get().map((id) => runById.get().get(id)).filter((r): r is Run => !!r));
@@ -179,7 +187,7 @@ export function compareState() {
       readAt.set(empty, { ids: '', byRun: new Map() });
       return empty;
     }
-    const settled = await Promise.allSettled(list.map((id) => hub.api.runMetrics(id, s)));
+    const settled = await Promise.allSettled(list.map((id) => readMetrics(id, s)));
     if (s.aborted) throw new DOMException('Aborted', 'AbortError');
     const read = new Map<string, RunMetrics>(), byRun = new Map<string, string | null>(), errs: Record<string, unknown> = {};
     let firstErr: unknown, failedCount = 0, saw404 = false;
@@ -219,7 +227,7 @@ export function compareState() {
     retryingMetric.set({ ...retryingMetric.peek(), [id]: true });
     const staleCall = () => !alive || ctrl.signal.aborted || hub.epoch !== epoch || gen !== metricsGen || !ids.peek().includes(id);
     try {
-      const m = await hub.api.runMetrics(id, ctrl.signal);
+      const m = await readMetrics(id, ctrl.signal);
       if (staleCall()) return;
       const prev = metrics.data, next = new Map(prev ?? []), cached = prev?.get(id);
       next.set(id, cached ? reuse(cached, m) : m);
