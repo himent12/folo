@@ -23,7 +23,7 @@ const FLAG_HAS_REWARDS: u32 = 1 << 0;
 const FLAG_HAS_DONES: u32 = 1 << 1;
 const FLAG_CONTINUOUS: u32 = 1 << 2;
 
-const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+pub(super) const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0100_0000_01b3;
 
 #[inline]
@@ -264,20 +264,26 @@ pub fn encode_frame(img: &Image, codec: FrameCodec, jpeg_quality: u8) -> Result<
     }
 }
 
+// Check shard dimensions without allocating an Image for callers that can borrow the payload.
+pub(super) fn validate_raw_frame(bytes: &[u8], width: u32, height: u32) -> Result<(), String> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(3))
+        .ok_or_else(|| "raw frame dimensions overflow".to_string())?;
+    if bytes.len() != expected {
+        return Err(format!(
+            "raw rgb24 frame has {} bytes, expected {expected} ({width}x{height}x3)",
+            bytes.len()
+        ));
+    }
+    Ok(())
+}
+
 /// Decodes frame bytes according to `codec` and validates the declared codec signature and `(width, height)`.
 pub fn decode_frame_bytes(bytes: &[u8], codec: FrameCodec, width: u32, height: u32) -> Result<Image> {
     let (magic, label): (&[u8], &str) = match codec {
         FrameCodec::RawRgb24 => {
-            let expected = (width as usize)
-                .checked_mul(height as usize)
-                .and_then(|n| n.checked_mul(3))
-                .ok_or_else(|| DataError::Format("raw frame dimensions overflow".into()))?;
-            if bytes.len() != expected {
-                return Err(DataError::Format(format!(
-                    "raw rgb24 frame has {} bytes, expected {expected} ({width}x{height}x3)",
-                    bytes.len()
-                )));
-            }
+            validate_raw_frame(bytes, width, height).map_err(DataError::Format)?;
             return Ok(Image { width, height, data: bytes.to_vec() });
         }
         FrameCodec::Png => (&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A], "PNG"),
