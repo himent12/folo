@@ -92,6 +92,21 @@ const mFast = (/** @type {string} */ name, /** @type {Partial<Scene>} */ extra =
 /** @type {Scene[]} */
 export const modelScenes = [
   { name: 'models', path: '/models', viewports: VP_ALL_S },
+  {
+    name: 'models-long-group', path: '/models', search: 'scenario=long-dataset-name', viewports: ['small', 'mobile'],
+    setup: async (page) => {
+      await until(page, '.m-group a.g-name:has-text("assembly_line")');
+      await page.locator('.m-group').first().evaluate((heading) => {
+        const row = heading.getBoundingClientRect();
+        const label = heading.querySelector('.g-head');
+        const metric = heading.querySelector('.m-col');
+        if (!label || !metric) throw new Error('Missing model group or metric label');
+        const box = label.getBoundingClientRect();
+        if (box.top < row.top || box.bottom > row.bottom || box.left + label.scrollWidth > metric.getBoundingClientRect().left)
+          throw new Error('The dataset label spills outside its group or into the score column');
+      });
+    },
+  },
   { name: 'model-compare', path: '/models/compare?ids=m_shapes_n,m_shapes_s', viewports: VP_ALL_S, fullPage: true, setup: waitPark('#model-ap table[aria-busy="false"]') },
   {
     name: 'model-compare-four', path: '/models/compare?ids=m_shapes_s,m_shapes_n,m_hard_s', viewports: VP_ALL_S, fullPage: true,
