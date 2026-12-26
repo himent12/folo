@@ -1,11 +1,19 @@
 //! The confusion matrix panel: the matrix on one luminance ramp (`confusion_ink`), the share of its
 //! row in each cell (or its count), and beside it the Most confused and Most missed lists.
 
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use folo_ui::{Bounds, Pixels, canvas};
+
 use crate::screens::kit::prelude::*;
 
-use super::confusion_ink::{
-    FLOOR, Kind, RANK_MAX, cell_fill, label_ink, missed_overall, rank_confusions, share_pct,
+use super::confusion_grid::{
+    GridPaint, LAST_ROW_MT, ROW_GAP, ROW_H, cm_grid_height, cm_hit_test, paint_cells_grid,
 };
+use super::confusion_ink::{FLOOR, Kind, cell_fill, share_pct};
+use super::eval_cache::PreparedEval;
 use super::{class_name, col, eval_dataset_split, hover_bg, muted, panel_col, row, run_dataset_split};
 use crate::api::{Model, ModelEval};
 use crate::app::FoloApp;
@@ -16,28 +24,27 @@ use crate::ui::*;
 const LABEL_W: f32 = 84.;
 const CELL_MAX: f32 = 88.;
 const RAIL_W: f32 = 300.;
-const MIN_ROW: u32 = 20;
 
 /// A window on either axis. The background row and column stay visible on every page.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Page {
-    start: usize,
-    size: usize,
-    classes: usize,
+pub(super) struct Page {
+    pub(super) start: usize,
+    pub(super) size: usize,
+    pub(super) classes: usize,
 }
 
 impl Page {
-    fn new(classes: usize, capacity: usize, anchor: usize) -> Self {
+    pub(super) fn new(classes: usize, capacity: usize, anchor: usize) -> Self {
         let size = capacity.max(1).min(classes.max(1));
         let start = anchor.min(classes.saturating_sub(1)) / size * size;
         Self { start, size, classes }
     }
 
-    fn end(self) -> usize {
+    pub(super) fn end(self) -> usize {
         (self.start + self.size).min(self.classes)
     }
 
-    fn indices(self) -> impl Iterator<Item = usize> {
+    pub(super) fn indices(self) -> impl Iterator<Item = usize> {
         (self.start..self.end()).chain(std::iter::once(self.classes))
     }
 
@@ -93,7 +100,8 @@ impl FoloApp {
     pub(super) fn confusion_panel(
         &mut self,
         m: &Model,
-        ev: &ModelEval,
+        ev: &Arc<ModelEval>,
+        prepared: &Arc<PreparedEval>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -110,7 +118,7 @@ impl FoloApp {
             t.confusion_norm = i == 0;
         });
         let n = ev.confusion.len();
-        if n < 2 || ev.confusion.iter().any(|r| r.len() != n) {
+        if !prepared.cm_valid {
             return panel_col(&t)
                 .grow()
                 .child(panel_header(&t, "Confusion matrix"))
@@ -130,10 +138,8 @@ impl FoloApp {
             self.cm_anchor.0,
         );
         let columns = col_page.end() - col_page.start + 1;
-        let mut labels: Vec<_> = (0..classes).map(|i| class_name(&m.classes, i)).collect();
-        labels.push("Missed".into());
-        let row_sums: Vec<u64> =
-            ev.confusion.iter().map(|r| r.iter().copied().map(u64::from).sum()).collect();
+        let labels: Vec<SharedString> = self.model_eval_cache.confusion_labels(&m.classes, classes).to_vec();
+        let row_sums = &prepared.cm_row_sums;
         let share = |r: usize, v: u32| v as f32 / row_sums[r].max(1) as f32;
         let cols = self.cm_cols.clone();
         let wide = |window: &mut Window, s: &str| crate::charts::text_width(window, s, ty::SM.size) * 1.04;
@@ -173,12 +179,15 @@ impl FoloApp {
                     let l = &labels[i];
                     let room = |w: &mut Window, s: &str| col_w.is_none_or(|cw| wide(w, s) <= cw + px(4.));
                     let fits = i == n - 1 || room(window, l);
-                    let shown = if fits {
+                    let shown: SharedString = if fits {
                         l.clone()
-                    } else if room(window, &short_name(l)) {
-                        short_name(l)
                     } else {
-                        l.chars().next().map(String::from).unwrap_or_default()
+                        let s = short_name(l);
+                        if room(window, &s) {
+                            s.into()
+                        } else {
+                            l.chars().next().map(String::from).unwrap_or_default().into()
+                        }
                     };
                     col_slot(div().id(SharedString::from(format!("cm-col-{i}"))).px(cell_px), i == n - 1)
                         .flex()
@@ -229,72 +238,93 @@ impl FoloApp {
                 }
             }
         });
-        let rows: Vec<AnyElement> = row_page
-            .indices()
-            .map(|r| {
-                let row_vals = &ev.confusion[r];
-                div()
-                    .row()
-                    .when(r == n - 1, |d| d.mt(px(8.)))
-                    .child(
-                        sm(
-                            if r == n - 1 { t.text_tertiary } else { t.text_secondary },
-                            if r == n - 1 {
-                                SharedString::from(if norm { "FP share" } else { "FP count" })
-                            } else {
-                                labels[r].clone().into()
-                            },
-                        )
-                        .med()
-                        .w_fix(LABEL_W)
-                        .pr(px(8.))
-                        .text_right()
-                        .ellipsis(),
-                    )
-                    .children(col_page.indices().map(|c| {
-                        let v = row_vals[c];
-                        let na = r == n - 1 && c == n - 1;
-                        let fill = if na { folo_ui::transparent_black() } else { cell_fill(&t, share(r, v)) };
-                        let label: SharedString = if na {
-                            "–".into()
-                        } else if v == 0 {
-                            "".into()
-                        } else if norm {
-                            format!("{}%", share_pct(share(r, v))).into()
-                        } else {
-                            int(v as u64).into()
-                        };
-                        col_slot(
-                            div()
-                                .id(SharedString::from(format!("cm-{r}-{c}")))
-                                .h(px(32.))
-                                .py(px(1.))
-                                .px(cell_px),
-                            c == n - 1,
-                        )
-                        .on_hover(cx.listener(move |this, h: &bool, _, cx| {
-                            if *h || this.cm_cell == Some((r, c)) {
-                                this.cm_cell = h.then_some((r, c));
-                                cx.notify();
-                            }
-                        }))
-                        .child(
-                            div()
-                                .size_full()
-                                .rounded(px(3.))
-                                .bg(fill)
-                                .when(v == 0 && !na, |d| d.border_1().border_color(t.line_subtle))
-                                .when(sel == Some((r, c)), |d| d.border_2().border_color(t.text_primary))
-                                .center()
-                                .child(
-                                    sm_tnum(if na { t.text_tertiary } else { label_ink(fill) }, label)
-                                        .ellipsis(),
-                                ),
-                        )
-                    }))
-                    .into_any_element()
-            })
-            .collect();
+        let row_count = row_page.end() - row_page.start + 1;
+        let grid_h = cm_grid_height(row_count);
+        let row_labels = col(ROW_GAP).w_fix(LABEL_W).children(row_page.indices().map(|r| {
+            div().h(px(ROW_H)).row().when(r == n - 1, |d| d.mt(px(LAST_ROW_MT))).child(
+                sm(
+                    if r == n - 1 { t.text_tertiary } else { t.text_secondary },
+                    if r == n - 1 {
+                        SharedString::from(if norm { "FP share" } else { "FP count" })
+                    } else {
+                        labels[r].clone()
+                    },
+                )
+                .med()
+                .w_full()
+                .pr(px(8.))
+                .text_right()
+                .ellipsis(),
+            )
+        }));
+        let cells_bounds = Rc::new(Cell::new(None::<Bounds<Pixels>>));
+        let cells_bounds_paint = cells_bounds.clone();
+        let ev_paint = ev.clone();
+        let prepared_paint = prepared.clone();
+        let cells_canvas = canvas(
+            move |b, _, _| {
+                cells_bounds_paint.set(Some(b));
+                b
+            },
+            move |bounds, _, window, cx| {
+                paint_cells_grid(
+                    GridPaint {
+                        bounds,
+                        theme: &t,
+                        ev: &ev_paint,
+                        prepared: &prepared_paint,
+                        row_page,
+                        col_page,
+                        missed_w,
+                        cell_px,
+                        norm,
+                        sel,
+                    },
+                    window,
+                    cx,
+                );
+            },
+        )
+        .size_full();
+        let hover_move = self.cm_hover_cell.clone();
+        let hover_leave = self.cm_hover_cell.clone();
+        let cells_box = div()
+            .id("cm-cells")
+            .grow()
+            .h(px(grid_h))
+            .on_mouse_move(cx.listener(move |this, ev: &folo_ui::MouseMoveEvent, window, cx| {
+                let hit = cells_bounds.get().and_then(|b| {
+                    cm_hit_test(b, ev.position, row_page, col_page, missed_w, window.scale_factor())
+                });
+                match hit {
+                    Some(cell) => {
+                        hover_move.set(Some(cell));
+                        if this.cm_cell != Some(cell) {
+                            this.cm_cell = Some(cell);
+                            cx.notify();
+                        }
+                    }
+                    None => {
+                        if let Some(prev) = hover_move.take()
+                            && this.cm_cell == Some(prev)
+                        {
+                            this.cm_cell = None;
+                            cx.notify();
+                        }
+                    }
+                }
+            }))
+            .on_hover(cx.listener(move |this, h: &bool, _, cx| {
+                if !*h
+                    && let Some(prev) = hover_leave.take()
+                    && this.cm_cell == Some(prev)
+                {
+                    this.cm_cell = None;
+                    cx.notify();
+                }
+            }))
+            .child(cells_canvas);
+        let grid_body = div().flex().items_start().pair(row_labels, cells_box);
         let swatch = |v: f32| {
             div()
                 .w(px(14.))
@@ -372,7 +402,7 @@ impl FoloApp {
                     cx.notify();
                 }
             }))
-            .children(rows);
+            .child(grid_body);
         let reading = match readout {
             Some(r) => sm_wrap(t.text_primary, r).full_min0().tnum(),
             None => muted_wrap(&t, "Hover or use the arrow keys to inspect a cell.").full_min0(),
@@ -423,7 +453,7 @@ impl FoloApp {
             });
         let matrix_max = LABEL_W + 6. + columns.max(6) as f32 * (CELL_MAX + 2.);
         let paired = body_w >= matrix_max + 24. + RAIL_W * 2. + 24.;
-        let rail = self.confusion_rail(ev, &labels, paired, window, cx);
+        let rail = self.confusion_rail(ev, prepared, &labels, paired, window, cx);
         let mut header = panel_header(&t, "Confusion matrix");
         if row_page.size < classes {
             header = header.child(self.matrix_pages(row_page, true, window, cx));
@@ -448,27 +478,30 @@ impl FoloApp {
     fn confusion_rail(
         &mut self,
         ev: &ModelEval,
-        labels: &[String],
+        prepared: &PreparedEval,
+        labels: &[SharedString],
         paired: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = theme(cx);
-        let all = rank_confusions(&ev.confusion, usize::MAX, MIN_ROW);
-        let name = |i: usize| class_name(labels, i);
+        let name = |i: usize| -> SharedString {
+            labels.get(i).cloned().unwrap_or_else(|| class_name(&[], i).into())
+        };
         let mut groups = div().flex().when(!paired, |d| d.flex_col()).gap(px(if paired { 24. } else { 12. }));
-        for (kind, title) in [(Kind::Confused, "Most confused"), (Kind::Missed, "Most missed")] {
-            let lines: Vec<_> = all.iter().filter(|e| e.kind == kind).take(RANK_MAX).copied().collect();
+        for (lines, title) in
+            [(&prepared.cm_top_confused, "Most confused"), (&prepared.cm_top_missed, "Most missed")]
+        {
             if lines.is_empty() {
                 continue;
             }
             let mut list = div().col().child(sm(t.text_secondary, title).med().h(px(24.)));
-            for e in lines {
+            for &e in lines {
                 let key = format!("cm-rank-{}-{}", e.r, e.c);
-                let what = if e.kind == Kind::Missed {
+                let what: SharedString = if e.kind == Kind::Missed {
                     name(e.r)
                 } else {
-                    format!("{} → {}", name(e.r), name(e.c))
+                    format!("{} → {}", name(e.r), name(e.c)).into()
                 };
                 let (pct, of) = (
                     format!("{}%", share_pct(e.v)),
@@ -498,11 +531,11 @@ impl FoloApp {
             }
             groups = groups.child(list.when(paired, |d| d.w_fix(RAIL_W)));
         }
-        let mut stack = col(12.).child_if(!all.is_empty(), || groups);
-        if all.is_empty() {
-            stack = stack.child(muted_wrap(&t, empty_rank_summary(&ev.confusion)));
+        let mut stack = col(12.).child_if(prepared.cm_has_ranked, || groups);
+        if !prepared.cm_has_ranked {
+            stack = stack.child(muted_wrap(&t, prepared.cm_empty_summary));
         }
-        if let Some(v) = missed_overall(&ev.confusion) {
+        if let Some(v) = prepared.cm_missed_overall {
             let pct = share_pct(v);
             stack = stack.child(div().flex_gap(4.).pair(
                 sm_tnum(t.text_primary, format!("{}%", if pct.is_empty() { "0" } else { &pct })).med(),
@@ -533,20 +566,9 @@ fn short_name(name: &str) -> String {
     if short.chars().count() < name.chars().count() { format!("{short}.") } else { short }
 }
 
-fn empty_rank_summary(conf: &[Vec<u32>]) -> &'static str {
-    if rank_confusions(conf, 1, 1).is_empty() {
-        return "No confusions and no misses: every object was found as its own class.";
-    }
-    let k = conf.len().saturating_sub(1);
-    if conf.iter().take(k).any(|r| r.iter().sum::<u32>() >= MIN_ROW) {
-        "No class with 20 or more objects had errors; classes with fewer than 20 objects are shown in the matrix."
-    } else {
-        "Classes need at least 20 objects to rank here; see the matrix for per-class errors."
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::confusion_ink::empty_rank_summary;
     use super::*;
     use crate::app::Route;
     use crate::app::test_helpers::{AppHarness, quads_in, sprites_in};
@@ -626,7 +648,9 @@ mod tests {
                 list[0] = m;
             }
             let base = this.store.api.model_eval(&mid).unwrap();
-            this.store.evals.insert(mid.clone(), Load::Ready(ModelEval { confusion: conf, ..base }));
+            this.store
+                .evals
+                .insert(mid.clone(), Load::Ready(Arc::new(ModelEval { confusion: conf, ..base })));
             this.navigate(Route::Model(mid.clone()), w, cx);
             mid
         });
@@ -657,5 +681,47 @@ mod tests {
             header_glyphs >= 6,
             "Missed heading (6 glyphs) must align above the Missed column (got {header_glyphs})"
         );
+    }
+
+    #[test]
+    fn canvas_cells_support_counts_toggle_theme_switch_and_pointer_hover_leave() {
+        let mut h = AppHarness::settled_at(1280., 1200.);
+        let spec = crate::scenario::Spec::parse("model+matrix-focus+many-classes");
+        h.drive_settle(|this, w, cx| crate::scenario::apply(this, &spec, w, cx));
+
+        // Keyboard-selected cell (72, 74) must survive moving the pointer outside the matrix.
+        h.hover(10., 10.);
+        assert_eq!(h.read(|t| t.cm_cell), Some((72, 74)));
+
+        // Toggle Row % -> Counts and switch Light <-> Dark themes cleanly.
+        h.activate_settle("cm-norm-1");
+        assert!(!h.read(|t| t.confusion_norm));
+        let dark_quads = quads_in(h.scene(), |_| true).len();
+        assert!(dark_quads > 0);
+        h.act_settle(|this, cx| this.set_mode(crate::theme::ModePref::Light, cx));
+        let light_quads = quads_in(h.scene(), |_| true).len();
+        assert!(light_quads > 0);
+        h.activate_settle("cm-norm-0");
+        assert!(h.read(|t| t.confusion_norm));
+
+        // Hovering a cell sets both `cm_cell` and `cm_hover_cell`; moving away clears only the hovered cell.
+        let cell_quad = quads_in(h.scene(), |q| {
+            q.bounds.size.height >= px(28.).scale(1.)
+                && q.bounds.size.height <= px(31.).scale(1.)
+                && q.bounds.origin.y > px(400.).scale(1.)
+                && q.border_widths.top == px(1.).scale(1.)
+        })
+        .into_iter()
+        .next()
+        .expect("visible empty cell quad")
+        .bounds;
+        let cx_pt = f64::from(cell_quad.center().x) as f32;
+        let cy_pt = f64::from(cell_quad.center().y) as f32;
+        h.hover(cx_pt, cy_pt);
+        let hovered = h.read(|t| t.cm_cell);
+        assert!(hovered.is_some() && h.read(|t| t.cm_hover_cell.get()) == hovered);
+        // Leaving clears the hovered cell.
+        h.hover(10., 10.);
+        assert_eq!(h.read(|t| (t.cm_cell, t.cm_hover_cell.get())), (None, None));
     }
 }

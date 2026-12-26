@@ -189,11 +189,17 @@ impl FoloApp {
 
         let export_cli = self.export_cli_panel(&m, window, cx);
         let eval = self.store.evals.get(id).cloned();
-        let details = self.details_panel(&m, eval.as_ref().and_then(Load::ready), window, cx);
+        let details = self.details_panel(
+            &m,
+            eval.as_ref().and_then(Load::ready).map(std::sync::Arc::as_ref),
+            window,
+            cx,
+        );
         let mid: Vec<AnyElement> = match eval {
             Some(Load::Ready(ev)) => {
-                let pr = self.pr_panel(&m, &ev, window, cx);
-                let cm = self.confusion_panel(&m, &ev, window, cx);
+                let prepared = self.model_eval_cache.get_or_build(&ev);
+                let pr = self.pr_panel(&m, &ev, &prepared, window, cx);
+                let cm = self.confusion_panel(&m, &ev, &prepared, window, cx);
                 elems![div().flex().child(pr), div().flex().child(cm)]
             }
             Some(Load::Failed(e)) if e.code == "not_supported" => vec![

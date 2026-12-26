@@ -2,6 +2,9 @@
 //! Recall. Hovering a row isolates its curve, a click (Enter, Space) pins it; the rows scroll inside
 //! the panel.
 
+use std::ops::Range;
+use std::sync::Arc;
+
 use crate::screens::kit::prelude::*;
 
 use super::{cmp_opt_f64, col, row, row_rule};
@@ -12,6 +15,27 @@ use crate::ui::*;
 
 const COL_W: [f32; 4] = [56., 66., 68., 56.];
 const ROW: f32 = 32.;
+const SCROLL_PAD: f32 = 4.;
+const OVERSCAN: usize = 2;
+
+/// Computes the visible row index window `[start..end)` for a fixed-height virtualised list
+/// inside a padded scroll container (`SCROLL_PAD` top padding, `ROW` px per row).
+pub(super) fn visible_row_range(total: usize, scroll_y: f32, viewport_h: f32) -> Range<usize> {
+    if total == 0 {
+        return 0..0;
+    }
+    let scroll_y = scroll_y.max(0.0);
+    let viewport_h = viewport_h.max(ROW);
+    let first = ((scroll_y - SCROLL_PAD).max(0.0) / ROW).floor() as usize;
+    let last = ((scroll_y + viewport_h - SCROLL_PAD).max(0.0) / ROW).ceil() as usize;
+    let start = first.saturating_sub(OVERSCAN).min(total);
+    let end = (last + OVERSCAN).min(total);
+    start..end
+}
+
+fn row_spacer(rows: usize) -> Option<AnyElement> {
+    (rows > 0).then(|| div().h(px(rows as f32 * ROW)).flex_none().into_any_element())
+}
 
 /// Orders `per` according to `sort` (`None` keeps class index order). Non-finite metric values
 /// always sort last in both directions; ties preserve ascending class index.
@@ -40,11 +64,13 @@ pub(super) fn sort_per_class(per: &mut [&ClassMetrics], classes: &[String], sort
 impl FoloApp {
     /// The table. `beside`: it sits beside the plot, so its rows take the plot's height and scroll;
     /// under it, they stop at 320 px.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn class_table(
         &mut self,
         m: &Model,
-        ev: &ModelEval,
+        ev: &Arc<ModelEval>,
         lit: &[u32],
+        focused_class: Option<u32>,
         beside: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -89,90 +115,156 @@ impl FoloApp {
                 )
                 .children(nums([mm.map50, mm.map50_95, mm.precision, mm.recall], t.text_primary))
         });
-        let mut per: Vec<_> = ev.per_class.iter().collect();
-        sort_per_class(&mut per, &m.classes, self.class_table_sort);
-        let rows: Vec<AnyElement> = per
-            .into_iter()
-            .map(|c| {
-                let (class, on, pinned) = (c.class, lit.contains(&c.class), pin == Some(c.class));
-                let key = format!("pc-row-{class}");
-                let name = m.classes.get(class as usize).cloned().unwrap_or_default();
-                let tip_txt = format!(
-                    "{name} · class {} · {}",
-                    u64::from(class) + 1,
-                    if pinned { "click to unpin" } else { "click to pin its curve" }
-                );
-                // The scrollport clips the outside focus ring. Reserve its four pixels
-                // inside the port while keeping each cell aligned with its heading.
-                let el = row_rule(&t, 8.)
-                    .px(px(12.))
-                    .id(SharedString::from(key.clone()))
-                    .when(window.accessibility_requested(), |d| {
-                        let state = if pinned { "Pinned" } else { "Not pinned" };
-                        let value = format!(
-                            "AP50 {:.3}, AP50 to 95 {:.3}, precision {:.3}, recall {:.3}. {state}.",
-                            c.map50, c.map50_95, c.precision, c.recall,
-                        );
-                        d.accessible(
-                            "Class curve",
-                            folo_ui::AccessibleRole::IndexedButton {
-                                number: class as usize + 1,
-                                value: value.into(),
-                            },
-                        )
-                    })
-                    .h(px(ROW))
-                    .flex_none()
-                    .cursor_pointer()
-                    .tooltip(crate::controls::tip(tip_txt, None))
-                    .when(on && !pinned, |d| d.bg(t.bg_hover))
-                    .when(pinned, |d| d.bg(t.bg_selected))
-                    .hover(|s| s.bg(t.bg_hover))
-                    .active(|s| s.bg(t.bg_active))
-                    .on_hover(cx.listener(move |this, h: &bool, _, cx| {
-                        let next = h.then_some(class);
-                        if this.pr_focus != next && (*h || this.pr_focus == Some(class)) {
-                            this.pr_focus = next;
-                            cx.notify();
-                        }
-                    }))
-                    .on_mouse_move(cx.listener(move |this, _: &folo_ui::MouseMoveEvent, _, cx| {
-                        if this.kb {
-                            (this.kb, this.pr_focus) = (false, Some(class));
-                            cx.notify();
-                        }
-                    }))
-                    .child(
-                        row(8.)
-                            .grow()
-                            .child(fixed_cell(10., class_swatch(&t, class, 8.)))
-                            .child(
-                                sm_tnum(t.text_tertiary, (u64::from(class) + 1).to_string())
-                                    .w_fix(if m.classes.len() <= 9 { 10. } else { 24. })
-                                    .text_right(),
-                            )
-                            .child(
-                                sm(if on || pinned { t.text_primary } else { t.text_secondary }, name)
-                                    .min_w_0()
-                                    .ellipsis(),
-                            )
-                            .child_if(pinned, || icon("icons/pin.svg", 12., t.text_secondary)),
+
+        let order: Vec<usize> =
+            self.model_eval_cache.sorted_per_class(ev, &m.classes, self.class_table_sort).to_vec();
+        let total_rows = order.len();
+        let accessible = window.accessibility_requested();
+        let vis = if accessible {
+            0..total_rows
+        } else {
+            let scroll_y = f32::from(-self.pc_scroll.offset().y).max(0.0);
+            let measured_h = f32::from(self.pc_scroll.bounds().size.height);
+            let viewport_h = if measured_h > 0.0 {
+                measured_h
+            } else if beside {
+                f32::from(window.viewport_size().height).min(480.0)
+            } else {
+                320.0
+            };
+            visible_row_range(total_rows, scroll_y, viewport_h)
+        };
+        let focused_pos =
+            focused_class.and_then(|fc| order.iter().position(|&idx| ev.per_class[idx].class == fc));
+        let num_w = if m.classes.len() <= 9 { 10. } else { 24. };
+
+        let build_row = |c: &ClassMetrics, app: &Self, cx: &mut Context<Self>| -> AnyElement {
+            let (class, on, pinned) = (c.class, lit.contains(&c.class), pin == Some(c.class));
+            let key = format!("pc-row-{class}");
+            let name = m.classes.get(class as usize).cloned().unwrap_or_default();
+            let tip_txt = format!(
+                "{name} · class {} · {}",
+                u64::from(class) + 1,
+                if pinned { "click to unpin" } else { "click to pin its curve" }
+            );
+            // The scrollport clips the outside focus ring. Reserve its four pixels
+            // inside the port while keeping each cell aligned with its heading.
+            let el = row_rule(&t, 8.)
+                .px(px(12.))
+                .id(SharedString::from(key.clone()))
+                .when(accessible, |d| {
+                    let state = if pinned { "Pinned" } else { "Not pinned" };
+                    let value = format!(
+                        "AP50 {:.3}, AP50 to 95 {:.3}, precision {:.3}, recall {:.3}. {state}.",
+                        c.map50, c.map50_95, c.precision, c.recall,
+                    );
+                    d.accessible(
+                        "Class curve",
+                        folo_ui::AccessibleRole::IndexedButton {
+                            number: class as usize + 1,
+                            value: value.into(),
+                        },
                     )
-                    .children(nums([c.map50, c.map50_95, c.precision, c.recall], t.text_secondary));
-                self.kit(window, cx)
-                    .bind_sm(el, &key, move |this, _, cx| {
-                        this.pr_pin = (this.pr_pin != Some(class)).then_some(class);
+                })
+                .h(px(ROW))
+                .flex_none()
+                .cursor_pointer()
+                .tooltip(crate::controls::tip(tip_txt, None))
+                .when(on && !pinned, |d| d.bg(t.bg_hover))
+                .when(pinned, |d| d.bg(t.bg_selected))
+                .hover(|s| s.bg(t.bg_hover))
+                .active(|s| s.bg(t.bg_active))
+                .on_hover(cx.listener(move |this, h: &bool, _, cx| {
+                    let next = h.then_some(class);
+                    if this.pr_focus != next && (*h || this.pr_focus == Some(class)) {
+                        this.pr_focus = next;
                         cx.notify();
-                    })
-                    .into_any_element()
-            })
-            .collect();
-        let focused = |k: &str| self.focus.borrow().get(k).is_some_and(|f| f.is_focused(window));
-        let row_focused = self.kb && ev.pr.iter().any(|c| focused(&format!("pc-row-{}", c.class)));
+                    }
+                }))
+                .on_mouse_move(cx.listener(move |this, _: &folo_ui::MouseMoveEvent, _, cx| {
+                    if this.kb {
+                        (this.kb, this.pr_focus) = (false, Some(class));
+                        cx.notify();
+                    }
+                }))
+                .child(
+                    row(8.)
+                        .grow()
+                        .child(fixed_cell(10., class_swatch(&t, class, 8.)))
+                        .child(
+                            sm_tnum(t.text_tertiary, (u64::from(class) + 1).to_string())
+                                .w_fix(num_w)
+                                .text_right(),
+                        )
+                        .child(
+                            sm(if on || pinned { t.text_primary } else { t.text_secondary }, name)
+                                .min_w_0()
+                                .ellipsis(),
+                        )
+                        .child_if(pinned, || icon("icons/pin.svg", 12., t.text_secondary)),
+                )
+                .children(nums([c.map50, c.map50_95, c.precision, c.recall], t.text_secondary));
+            app.kit(window, cx)
+                .bind_sm(el, &key, move |this, _, cx| {
+                    this.pr_pin = (this.pr_pin != Some(class)).then_some(class);
+                    cx.notify();
+                })
+                .into_any_element()
+        };
+
+        // Keep exact content height and mount an off-screen focused row at its exact Y offset
+        // so keyboard focus and `REVEAL` stay intact across scroll jumps.
+        let mut children: Vec<AnyElement> = Vec::with_capacity(vis.len() + 4);
+        match focused_pos {
+            Some(fp) if fp < vis.start => {
+                if let Some(sp) = row_spacer(fp) {
+                    children.push(sp);
+                }
+                children.push(build_row(&ev.per_class[order[fp]], self, cx));
+                if let Some(sp) = row_spacer(vis.start - fp - 1) {
+                    children.push(sp);
+                }
+                for &idx in &order[vis.clone()] {
+                    children.push(build_row(&ev.per_class[idx], self, cx));
+                }
+                if let Some(sp) = row_spacer(total_rows - vis.end) {
+                    children.push(sp);
+                }
+            }
+            Some(fp) if fp >= vis.end => {
+                if let Some(sp) = row_spacer(vis.start) {
+                    children.push(sp);
+                }
+                for &idx in &order[vis.clone()] {
+                    children.push(build_row(&ev.per_class[idx], self, cx));
+                }
+                if let Some(sp) = row_spacer(fp - vis.end) {
+                    children.push(sp);
+                }
+                children.push(build_row(&ev.per_class[order[fp]], self, cx));
+                if let Some(sp) = row_spacer(total_rows - fp - 1) {
+                    children.push(sp);
+                }
+            }
+            _ => {
+                if let Some(sp) = row_spacer(vis.start) {
+                    children.push(sp);
+                }
+                for &idx in &order[vis.clone()] {
+                    children.push(build_row(&ev.per_class[idx], self, cx));
+                }
+                if let Some(sp) = row_spacer(total_rows - vis.end) {
+                    children.push(sp);
+                }
+            }
+        }
+
+        let row_focused = self.kb && focused_class.is_some_and(|fc| ev.pr.iter().any(|c| c.class == fc));
         if row_focused {
             self.hint_keys("Enter pins the class on the Precision–recall chart (again to unpin)");
         }
-        let hint = if self.kb && focused("pr-chart") {
+        let pr_focused = self.kb && self.focus.borrow().get("pr-chart").is_some_and(|f| f.is_focused(window));
+        let hint = if pr_focused {
             "← → inspect recall · Esc clears"
         } else if row_focused {
             if pin.is_some() { "Enter pins the class (again to unpin)" } else { "Enter pins the class" }
@@ -183,13 +275,13 @@ impl FoloApp {
         };
         let list = div()
             .id("pc-scroll")
-            .p(px(4.))
+            .p(px(SCROLL_PAD))
             .col()
             .overflow_y_scroll()
             .track_scroll(&self.pc_scroll)
             .when(beside, |d| d.flex_1().flex_basis(px(0.)).min_h(px(0.)))
             .when(!beside, |d| d.max_h(px(320.)))
-            .children(rows);
+            .children(children);
         div()
             .flex_1()
             .min_h(px(0.))
@@ -209,11 +301,53 @@ impl FoloApp {
 
 #[cfg(test)]
 mod tests {
-    use super::sort_per_class;
+    use super::{ROW, SCROLL_PAD, sort_per_class, visible_row_range};
     use crate::api::ClassMetrics;
+    use crate::app::test_helpers::AppHarness;
 
     fn cm(class: u32, map50: f32, map50_95: f32, precision: f32, recall: f32) -> ClassMetrics {
         ClassMetrics { class, map50, map50_95, precision, recall }
+    }
+
+    #[test]
+    fn visible_row_range_handles_empty_edges_and_overscan() {
+        assert_eq!(visible_row_range(0, 0.0, 320.0), 0..0);
+        assert_eq!(visible_row_range(5, -20.0, 320.0), 0..5);
+        assert_eq!(visible_row_range(80, 0.0, 0.0), 0..3);
+        let top = visible_row_range(80, 0.0, 320.0);
+        assert_eq!(top, 0..12);
+        let mid = visible_row_range(80, 20.0 * ROW + SCROLL_PAD, 320.0);
+        assert_eq!(mid, 18..32);
+        let bot = visible_row_range(80, 75.0 * ROW, 320.0);
+        assert_eq!(bot.end, 80);
+        assert!(bot.start <= 73);
+    }
+
+    #[test]
+    fn virtualised_per_class_table_keeps_scroll_height_and_pins_focused_row() {
+        let mut h = AppHarness::settled_at(1280., 800.);
+        let spec = crate::scenario::Spec::parse("model+matrix-focus+many-classes");
+        h.drive_settle(|this, w, cx| crate::scenario::apply(this, &spec, w, cx));
+
+        let mounted = h.keys_with("pc-row-").into_iter().filter(|k| h.is_mounted(k)).count();
+        assert!(mounted > 0 && mounted < 25, "expected virtualised slice of 80 rows, got {mounted}");
+        let (max_y, vp_h) = h.read(|t| {
+            (f32::from(t.pc_scroll.max_offset().height), f32::from(t.pc_scroll.bounds().size.height))
+        });
+        let expected_content_h = 80.0 * ROW + 2.0 * SCROLL_PAD;
+        assert!(
+            ((max_y + vp_h) - expected_content_h).abs() <= 2.0,
+            "virtualised scroll height must match 80 rows (max_y={max_y}, vp_h={vp_h}, want={expected_content_h})"
+        );
+
+        // Focusing an off-screen row keeps it mounted and focused at its exact position.
+        h.focus("pc-row-70");
+        h.assert_focused("pc-row-70");
+        h.assert_mounted(&["pc-row-70", "pc-row-0"]);
+
+        // Sorting still updates the table cleanly without dropping focus state.
+        h.activate_settle("pc-sort-map50");
+        assert_eq!(h.read(|t| t.class_table_sort), Some(("map50", true)));
     }
 
     #[test]

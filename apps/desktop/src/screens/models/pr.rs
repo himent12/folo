@@ -76,11 +76,17 @@ fn pr_readout(
 }
 
 impl FoloApp {
+    /// Class id of the currently focused per-class table row (`pc-row-<class>`), if any.
+    pub(super) fn focused_pc_class(&self, window: &Window, cx: &Context<Self>) -> Option<u32> {
+        let active = window.focused(cx)?;
+        self.focus.borrow().iter().find_map(|(k, fh)| {
+            (fh == &active).then(|| k.as_ref().strip_prefix("pc-row-")?.parse::<u32>().ok()).flatten()
+        })
+    }
+
     /// The class isolated on the PR chart: the hovered row, else the focused one, else the pin.
-    pub(super) fn pr_isolated(&self, ev: &ModelEval, window: &Window) -> Option<u32> {
-        let focused = ev.pr.iter().map(|c| c.class).find(|c| {
-            self.focus.borrow().get(format!("pc-row-{c}").as_str()).is_some_and(|f| f.is_focused(window))
-        });
+    pub(super) fn pr_isolated(&self, ev: &ModelEval, focused_class: Option<u32>) -> Option<u32> {
+        let focused = focused_class.filter(|c| ev.pr.iter().any(|p| p.class == *c));
         let lead = if self.kb { focused.or(self.pr_focus) } else { self.pr_focus.or(focused) };
         lead.or(self.pr_pin).filter(|c| ev.pr.iter().any(|p| p.class == *c))
     }
@@ -88,35 +94,38 @@ impl FoloApp {
     pub(super) fn pr_panel(
         &mut self,
         m: &Model,
-        ev: &ModelEval,
+        ev: &Arc<ModelEval>,
+        prepared: &Arc<super::eval_cache::PreparedEval>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = theme(cx);
-        let iso = self.pr_isolated(ev, window);
+        let focused_class = self.focused_pc_class(window, cx);
+        let iso = self.pr_isolated(ev, focused_class);
         let mut lit = Vec::new();
         for c in [self.pr_pin.filter(|c| ev.pr.iter().any(|p| p.class == *c)), iso].into_iter().flatten() {
             if !lit.contains(&c) {
                 lit.push(c);
             }
         }
-        let curves: Vec<(u32, crate::charts::Points)> = ev
-            .pr
+        let curves = &prepared.pr_curves;
+        let mean = &prepared.pr_mean;
+        let cached_names: Vec<folo_ui::SharedString> = self
+            .model_eval_cache
+            .confusion_labels(&m.classes, m.classes.len())
             .iter()
-            .map(|c| {
-                (
-                    c.class,
-                    Arc::new(trim_tail(c.recall.iter().copied().zip(c.precision.iter().copied()).collect())),
-                )
-            })
+            .take(m.classes.len())
+            .cloned()
             .collect();
-        let mean: crate::charts::Points = Arc::new(mean_curve(&ev.pr));
-        let name = |c: u32| class_name(&m.classes, c as usize);
-        let mut series: Vec<Series> = curves
-            .iter()
-            .filter(|(c, _)| !lit.contains(c))
-            .map(|(c, pts)| Series::new(name(*c), t.chart_context, pts.clone()).width(1.))
-            .collect();
+        let name = |c: u32| -> folo_ui::SharedString {
+            cached_names.get(c as usize).cloned().unwrap_or_else(|| class_name(&m.classes, c as usize).into())
+        };
+        let mut series: Vec<Series> = Vec::with_capacity(curves.len() + 1);
+        for (c, pts) in curves {
+            if !lit.contains(c) {
+                series.push(Series::new(name(*c), t.chart_context, pts.clone()).width(1.));
+            }
+        }
         series.push(Series::new("All classes", t.text_primary, mean.clone()).width(2.));
         for &c in &lit {
             if let Some((_, pts)) = curves.iter().find(|(k, _)| *k == c) {
@@ -148,19 +157,20 @@ impl FoloApp {
             (plot_h, self.pr_hover, Some(on_hover), false);
 
         let hover = self.pr_hover;
-        let reading = |label: String, swatch: Div, pts: &crate::charts::Points, rest: Option<f32>| {
-            let v = match hover {
-                Some(hx) => {
-                    crate::charts::value_near(pts, hx, 1.).map_or("–".into(), |p| format!("P {p:.3}"))
-                }
-                None => rest.map_or("–".into(), |a| format!("AP50 {a:.3}")),
+        let reading =
+            |label: folo_ui::SharedString, swatch: Div, pts: &crate::charts::Points, rest: Option<f32>| {
+                let v = match hover {
+                    Some(hx) => {
+                        crate::charts::value_near(pts, hx, 1.).map_or("–".into(), |p| format!("P {p:.3}"))
+                    }
+                    None => rest.map_or("–".into(), |a| format!("AP50 {a:.3}")),
+                };
+                row(6.).child(swatch).child(sm(t.text_secondary, label)).child(sm_tnum(t.text_primary, v))
             };
-            row(6.).child(swatch).child(sm(t.text_secondary, label)).child(sm_tnum(t.text_primary, v))
-        };
         let mut legend = div().wrap_gaps(16., 4.).min_h(px(28.)).px(px(16.)).pt(px(8.)).child(reading(
             "All classes".into(),
             line_swatch(t.text_primary, false, false, 2.),
-            &mean,
+            mean,
             super::detail::run_metrics(m).map(|x| x.map50),
         ));
         for &c in &lit {
@@ -182,7 +192,7 @@ impl FoloApp {
                 .when(window.accessibility_requested(), |d| d.accessible(
                     "Precision and recall",
                     AccessibleRole::Chart {
-                        value: pr_readout(hover, &mean, &curves, &lit).into(),
+                        value: pr_readout(hover, mean, curves, &lit).into(),
                         help: "Left and Right change recall. Hold Shift for larger steps. Escape clears the reading.",
                     },
                 )),
@@ -190,7 +200,7 @@ impl FoloApp {
             cx,
         ));
         let stacked = self.content_width(window) < 940.;
-        let table = self.class_table(m, ev, &lit, !stacked, window, cx);
+        let table = self.class_table(m, ev, &lit, focused_class, !stacked, window, cx);
         let best_conf = super::recommended_conf(m, Some(ev));
         let cal_dataset = ev.dataset_id.clone().or_else(|| {
             m.run_id.as_deref().and_then(|rid| self.store.run(rid)).map(|r| r.config.dataset_id.clone())

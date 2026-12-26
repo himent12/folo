@@ -412,7 +412,11 @@ impl FoloApp {
             let unchanged = |id: &str| {
                 old.and_then(|list| list.iter().find(|m| m.id == id)).is_some_and(|m| models.contains(m))
             };
+            let prev_evals = self.store.evals.len();
             self.store.evals.retain(|id, _| unchanged(id));
+            if self.store.evals.len() != prev_evals {
+                self.model_eval_cache.clear();
+            }
             self.store.calibrations.retain(|id, _| unchanged(id));
             self.list_tickets.model_reports.retain(|id, _| unchanged(id));
             if let Some(prev_models) = old {
@@ -690,6 +694,7 @@ impl FoloApp {
         self.purge_run_cache(id);
         self.purge_dataset_cache(id, cx);
         self.store.evals.remove(id);
+        self.model_eval_cache.clear();
         self.store.calibrations.remove(id);
         if let Some((name, list)) = super::navigation::deleted_route(&self.deleted, &self.route) {
             self.toast(crate::ui::Tone::Neutral, super::navigation::gone_title(&name, &self.route), None, cx);

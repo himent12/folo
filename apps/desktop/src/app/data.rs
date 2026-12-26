@@ -366,7 +366,7 @@ impl FoloApp {
             move |api| api.model_eval(&a),
             move |this, r, _| {
                 if this.list_tickets.model_report_current(&b, ticket) {
-                    this.store.evals.insert(b, r.into());
+                    this.store.evals.insert(b, r.map(Arc::new).into());
                 }
             },
         );

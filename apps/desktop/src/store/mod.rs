@@ -92,7 +92,7 @@ pub struct Store {
     pub images: HashMap<String, Load<Vec<ImageInfo>>>,
     pub previews: HashMap<String, Load<Vec<ImageInfo>>>,
     pub models: Load<Vec<Model>>,
-    pub evals: HashMap<String, Load<ModelEval>>,
+    pub evals: HashMap<String, Load<Arc<ModelEval>>>,
     pub calibrations: HashMap<String, Load<folo_vision::ThresholdCalibration>>,
     pub issues: HashMap<String, Load<IssueCounts>>,
     pub runs: Load<Vec<Run>>,

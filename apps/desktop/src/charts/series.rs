@@ -103,10 +103,10 @@ fn envelope(points: &[(f32, f32)], x0: f32, x1: f32, columns: usize) -> Vec<(f32
     out
 }
 
-type Memo = Vec<(Weak<Vec<(f32, f32)>>, [u32; 4], Points)>;
+type Memo = HashMap<(usize, [u32; 4]), (Weak<Vec<(f32, f32)>>, Points)>;
 
 thread_local! {
-    static MEMO: std::cell::RefCell<Memo> = const { std::cell::RefCell::new(Vec::new()) };
+    static MEMO: std::cell::RefCell<Memo> = std::cell::RefCell::new(HashMap::new());
     static EASES: std::cell::RefCell<HashMap<SharedString, Ease>> = std::cell::RefCell::new(HashMap::new());
 }
 
@@ -115,19 +115,22 @@ pub(super) fn memo(
     params: [u32; 4],
     f: impl FnOnce(&[(f32, f32)]) -> Vec<(f32, f32)>,
 ) -> Points {
+    let key = (Arc::as_ptr(src) as usize, params);
     MEMO.with(|m| {
         let mut m = m.borrow_mut();
-        m.retain(|(w, _, _)| w.strong_count() > 0);
-        if let Some((_, _, v)) =
-            m.iter().find(|(w, p, _)| *p == params && w.upgrade().is_some_and(|a| Arc::ptr_eq(&a, src)))
+        if let Some((w, v)) = m.get(&key)
+            && w.upgrade().is_some_and(|a| Arc::ptr_eq(&a, src))
         {
             return v.clone();
         }
         let v = Arc::new(f(src));
-        if m.len() > 256 {
-            m.remove(0);
+        if m.len() >= 256 {
+            m.retain(|_, (w, _)| w.strong_count() > 0);
+            if m.len() >= 256 {
+                m.clear();
+            }
         }
-        m.push((Arc::downgrade(src), params, v.clone()));
+        m.insert(key, (Arc::downgrade(src), v.clone()));
         v
     })
 }

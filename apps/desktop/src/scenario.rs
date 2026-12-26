@@ -505,7 +505,7 @@ fn preload_many_classes(app: &mut FoloApp) {
         ev.confusion[N][i] = 1 + (i % 5) as u32;
     }
     app.store.models = Load::Ready(models);
-    app.store.evals.insert(id.clone(), Load::Ready(ev));
+    app.store.evals.insert(id.clone(), Load::Ready(std::sync::Arc::new(ev)));
     app.cm_anchor = (72, 74);
     app.cm_cell = Some(app.cm_anchor);
 }

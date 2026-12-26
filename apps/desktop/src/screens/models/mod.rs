@@ -4,15 +4,18 @@
 mod class_table;
 mod compare;
 mod confusion;
+mod confusion_grid;
 mod confusion_ink;
 mod detail;
 mod details;
+mod eval_cache;
 pub(crate) mod export_builder;
 mod groups;
 mod list;
 mod pr;
 
 pub(crate) use compare::ModelCompareState;
+pub(crate) use eval_cache::ModelEvalCache;
 pub(crate) use export_builder::{MODEL_CLI_CONF, MODEL_CLI_IOU, ModelCliState};
 #[cfg(test)]
 pub(crate) use groups::group_models;
@@ -70,7 +73,7 @@ pub(super) fn arch_badge(t: &Theme, ma: ModelArch) -> Div {
 
 /// Ready evaluation report for model `id`, if loaded.
 pub(super) fn model_eval<'a>(store: &'a Store, id: &str) -> Option<&'a ModelEval> {
-    store.evals.get(id)?.ready()
+    store.evals.get(id)?.ready().map(std::sync::Arc::as_ref)
 }
 
 /// `(dataset_name, split)` directly recorded on an evaluation report, if present.

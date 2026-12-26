@@ -318,7 +318,8 @@ impl FoloApp {
                 );
                 self.note_thresholds_applied("Opened with calibrated thresholds", note, cx);
             } else {
-                let eval = self.store.evals.get(&model_id).and_then(|l| l.ready());
+                let eval =
+                    self.store.evals.get(&model_id).and_then(|l| l.ready()).map(std::sync::Arc::as_ref);
                 if let Some(best) = self.store.model(&model_id).and_then(|m| recommended_conf(m, eval)) {
                     self.play_conf = round_conf(best);
                     self.play_thresholds.model_global = true;
