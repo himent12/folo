@@ -13,6 +13,13 @@ import { chunkFiles, chunkFilesWithMeta, matchChunkMeta, mergeAdded, resolveUplo
 
 afterEach(teardownApi);
 
+const jpeg = (name: string) => new File(['x'], name, { type: 'image/jpeg' });
+const images = (count: number, prefix: string) => Array.from({ length: count }, (_, i) => jpeg(`${prefix}${i}.jpg`));
+function uploaded(form: FormData, images: number) {
+  const added = form.getAll('image').map((f, i) => ({ id: String(i), file: (f as File).name }));
+  return jsonRes({ added, skipped: [], job: { id: 'lb_1', counts: { images } } }, 201);
+}
+
 describe('HttpApi endpoints, validation, ArchHydrator & upload chunking', () => {
   it('sends predict/queue/weights/cloud payloads, validates list/page shapes, hydrates arch, and chunks uploads', async () => {
     let calls = stubFetchCalls(() => jsonRes({ model_id: 'm', image: { width: 1, height: 1 }, boxes: [], timing: {}, device: 'cpu' }));
@@ -59,9 +66,9 @@ describe('HttpApi endpoints, validation, ArchHydrator & upload chunking', () => 
     const job = (n: number) => ({ id: 'j', counts: { images: n } }) as LabelJob;
     expect(mergeAdded([{ added: [{ id: '1' }], skipped: [{ file: 'x.txt', reason: 'bad' }], job: job(1) } as LabelImagesAdded, { added: [{ id: '2' }], skipped: [], job: job(2) } as unknown as LabelImagesAdded]))
       .toEqual({ added: [{ id: '1' }, { id: '2' }], skipped: [{ file: 'x.txt', reason: 'bad' }], job: job(2) });
-    const files = Array.from({ length: 60 }, (_, i) => new File(['x'], `${i}.jpg`, { type: 'image/jpeg' }));
+    const files = images(60, '');
     let n = 0; const prog: string[] = [];
-    vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => (++n === 2 ? jsonRes({ error: { code: 'payload_too_large', message: 'too large' } }, 413) : jsonRes({ added: (init.body as FormData).getAll('image').map((f, i) => ({ id: `${i}`, file: (f as File).name })), skipped: [], job: { id: 'lb_1', counts: { images: 50 } } }, 201)));
+    vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => (++n === 2 ? jsonRes({ error: { code: 'payload_too_large', message: 'too large' } }, 413) : uploaded(init.body as FormData, 50)));
     const err = await new HttpApi('').addLabelImages('lb_1', files, (p) => prog.push(`${p.sent}/${p.total}`)).catch((x: unknown) => x);
     expect([err instanceof UploadIncomplete, (err as UploadIncomplete).added.added.length, (err as UploadIncomplete).unsent, prog]).toEqual([true, 50, 10, ['50/60']]);
     vi.stubGlobal('fetch', async () => jsonRes({ error: { code: 'payload_too_large', message: 'first' } }, 413));
@@ -89,17 +96,21 @@ describe('HttpApi endpoints, validation, ArchHydrator & upload chunking', () => 
     expect(JSON.parse(String(calls[1]!.init.body))).toEqual({ reviewed_only: true, split_strategy: 'temporal_blocks', guard_gap_s: 15, dedup_dhash_distance: 6, dedup_local_luma: true });
     expect(preview.test_images).toBe(1);
 
-    // Multi-chunk addLabelImages(..., meta): named verbatim matching sends only each chunk's matched entries.
-    const files = Array.from({ length: 55 }, (_, i) => new File(['x'], `frame_${i}.jpg`, { type: 'image/jpeg' }));
+    async function uploadMeta(batch: File[], meta: UploadImageMeta[], record: (raw: string | null) => void) {
+      vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+        const form = init.body as FormData, raw = form.get('meta');
+        record(typeof raw === 'string' ? raw : null);
+        return uploaded(form, batch.length);
+      });
+      await api.addLabelImages('lb_1', batch, undefined, meta);
+    }
+    const parseMeta = (raw: string) => JSON.parse(raw) as UploadImageMeta[];
+
+    // Named verbatim matching sends only each chunk's matched entries.
+    const files = images(55, 'frame_');
     const namedMeta: UploadImageMeta[] = files.map((f, i) => ({ file: f.name, provenance: { clip: 'g.mp4', frame_index: i }, boxes: [] }));
     const metaPayloads: UploadImageMeta[][] = [];
-    vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
-      const fd = init.body as FormData;
-      const raw = fd.get('meta');
-      if (typeof raw === 'string') metaPayloads.push(JSON.parse(raw) as UploadImageMeta[]);
-      return jsonRes({ added: fd.getAll('image').map((f, i) => ({ id: `${i}`, file: (f as File).name })), skipped: [], job: { id: 'lb_1', counts: { images: 55 } } }, 201);
-    });
-    await api.addLabelImages('lb_1', files, undefined, namedMeta);
+    await uploadMeta(files, namedMeta, (raw) => { if (raw !== null) metaPayloads.push(parseMeta(raw)); });
     expect(metaPayloads.map((m) => m.length)).toEqual([50, 5]);
     expect(metaPayloads[0]![0]!.file).toBe('frame_0.jpg');
     expect(metaPayloads[0]![49]!.file).toBe('frame_49.jpg');
@@ -114,23 +125,12 @@ describe('HttpApi endpoints, validation, ArchHydrator & upload chunking', () => 
     expect(() => resolveUploadMeta(files.slice(0, 2), [{ file: 'frame_0.jpg' }, { provenance: { clip: 'p.mp4' } }])).toThrow(/either all specify `file` or all omit `file`/);
 
     // Cross-chunk exact priority: `nested/exact.jpg` in chunk 0 must NOT steal `{ file: 'exact.jpg' }` from chunk 1!
-    const crossChunkFiles = [
-      new File(['x'], 'nested/exact.jpg', { type: 'image/jpeg' }),
-      ...Array.from({ length: 49 }, (_, i) => new File(['x'], `pad_${i}.jpg`, { type: 'image/jpeg' })),
-      new File(['x'], 'exact.jpg', { type: 'image/jpeg' }),
-      new File(['x'], 'clips/unique_a.jpg', { type: 'image/jpeg' }),
-    ];
+    const crossChunkFiles = [jpeg('nested/exact.jpg'), ...images(49, 'pad_'), jpeg('exact.jpg'), jpeg('clips/unique_a.jpg')];
     const crossPayloads: (UploadImageMeta[] | null)[] = [];
-    vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
-      const fd = init.body as FormData;
-      const raw = fd.get('meta');
-      crossPayloads.push(typeof raw === 'string' ? JSON.parse(raw) as UploadImageMeta[] : null);
-      return jsonRes({ added: fd.getAll('image').map((f, i) => ({ id: `${i}`, file: (f as File).name })), skipped: [], job: { id: 'lb_1', counts: { images: 52 } } }, 201);
-    });
-    await api.addLabelImages('lb_1', crossChunkFiles, undefined, [
+    await uploadMeta(crossChunkFiles, [
       { file: 'exact.jpg', provenance: { clip: 'top.mp4' } },
       { file: 'unique_a.jpg', provenance: { clip: 'a.mp4' } },
-    ]);
+    ], (raw) => crossPayloads.push(raw === null ? null : parseMeta(raw)));
     // Chunk 0 has zero matched entries -> omits `meta`; chunk 1 rewrites basename match `file` to actual upload name!
     expect(crossPayloads[0]).toBeNull();
     expect(crossPayloads[1]?.map((m) => [m.file, m.provenance?.clip])).toEqual([
@@ -148,7 +148,7 @@ describe('HttpApi endpoints, validation, ArchHydrator & upload chunking', () => 
 
     // Dense metadata on tiny images splits chunks strictly under the UTF-8 meta byte cap and total box cap.
     const enc = new TextEncoder();
-    const denseFiles = Array.from({ length: 4 }, (_, i) => new File(['x'], `d_${i}.jpg`, { type: 'image/jpeg' }));
+    const denseFiles = images(4, 'd_');
     const denseBoxes = Array.from({ length: 800 }, (_, b) => ({ class: 0, x1: b, y1: 0, x2: b + 1, y2: 1 }));
     const denseMeta: UploadImageMeta[] = denseFiles.map((f) => ({
       file: f.name,
@@ -171,16 +171,10 @@ describe('HttpApi endpoints, validation, ArchHydrator & upload chunking', () => 
     const validDenseBoxes = Array.from({ length: 900 }, () => ({
       class: 0, x1: 100.123456789123, y1: 200.123456789123, x2: 300.123456789123, y2: 400.123456789123,
     }));
-    const bigMetaFiles = Array.from({ length: 48 }, (_, i) => new File(['x'], `dense_${i}.jpg`, { type: 'image/jpeg' }));
+    const bigMetaFiles = images(48, 'dense_');
     const bigMeta: UploadImageMeta[] = bigMetaFiles.map((f) => ({ file: f.name, boxes: validDenseBoxes }));
     const sentMetaSizes: number[] = [];
-    vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
-      const fd = init.body as FormData;
-      const raw = fd.get('meta');
-      if (typeof raw === 'string') sentMetaSizes.push(enc.encode(raw).byteLength);
-      return jsonRes({ added: fd.getAll('image').map((f, i) => ({ id: `${i}`, file: (f as File).name })), skipped: [], job: { id: 'lb_1', counts: { images: 48 } } }, 201);
-    });
-    await api.addLabelImages('lb_1', bigMetaFiles, undefined, bigMeta);
+    await uploadMeta(bigMetaFiles, bigMeta, (raw) => { if (raw !== null) sentMetaSizes.push(enc.encode(raw).byteLength); });
     expect(sentMetaSizes.length).toBeGreaterThan(1);
     expect(sentMetaSizes.reduce((a, b) => a + b, 0)).toBeGreaterThan(UPLOAD_CHUNK_META_BYTES);
     for (const sz of sentMetaSizes) expect(sz).toBeLessThanOrEqual(UPLOAD_CHUNK_META_BYTES);
@@ -189,23 +183,14 @@ describe('HttpApi endpoints, validation, ArchHydrator & upload chunking', () => 
     let fetchCalls = 0;
     vi.stubGlobal('fetch', async () => { fetchCalls++; return jsonRes({}, 201); });
     const tooManyBoxes = Array.from({ length: UPLOAD_MAX_BOXES_PER_IMAGE + 1 }, () => ({ class: 0, x1: 0, y1: 0, x2: 2, y2: 2 }));
-    await expect(api.addLabelImages('lb_1', [
-      new File(['x'], 'ok_first.jpg', { type: 'image/jpeg' }),
-      new File(['x'], 'bad_second.jpg', { type: 'image/jpeg' }),
-    ], undefined, [
-      { file: 'ok_first.jpg', boxes: [] },
-      { file: 'bad_second.jpg', boxes: tooManyBoxes },
-    ])).rejects.toThrow(/at most 1000 boxes/);
-    expect(fetchCalls).toBe(0);
-
-    await expect(api.addLabelImages('lb_1', [
-      new File(['x'], 'ok_first.jpg', { type: 'image/jpeg' }),
-      new File(['x'], 'huge_meta.jpg', { type: 'image/jpeg' }),
-    ], undefined, [
-      { file: 'ok_first.jpg', boxes: [] },
-      { file: 'huge_meta.jpg', boxes: [], provenance: { clip: 'c.mp4', detail: 'x'.repeat(UPLOAD_CHUNK_META_BYTES) } },
-    ])).rejects.toThrow(/exceeds the 4194304-byte limit/);
-    expect(fetchCalls).toBe(0);
+    for (const [bad, error] of [
+      [{ file: 'bad_second.jpg', boxes: tooManyBoxes }, /at most 1000 boxes/],
+      [{ file: 'huge_meta.jpg', boxes: [], provenance: { clip: 'c.mp4', detail: 'x'.repeat(UPLOAD_CHUNK_META_BYTES) } }, /exceeds the 4194304-byte limit/],
+    ] satisfies [UploadImageMeta & { file: string }, RegExp][]) {
+      const batch = [jpeg('ok_first.jpg'), jpeg(bad.file)];
+      await expect(api.addLabelImages('lb_1', batch, undefined, [{ file: 'ok_first.jpg', boxes: [] }, bad]), bad.file).rejects.toThrow(error);
+      expect(fetchCalls, bad.file).toBe(0);
+    }
   });
 });
 

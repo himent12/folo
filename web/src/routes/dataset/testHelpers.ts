@@ -1,45 +1,26 @@
 // Dataset(s) test helpers built on the shared throw-safe LIFO `routeTestHarness`, plus fixtures and download mocks.
-import { flush as flushSync, type Component } from 'fw';
-import { createComponent } from 'fw/internal';
-import { afterEach, beforeEach } from 'vitest';
+import { flush as flushSync } from 'fw';
 import type { Api } from '$lib/api/client';
-import { MockApi, type Scenario } from '$lib/api/mock';
+import type { Scenario } from '$lib/api/mock';
 import type { Dataset, DatasetImage, DatasetImagesQuery, DatasetStats } from '$lib/api/types';
 import { toast } from '$lib/ui/toast';
 import {
-  captureDownloads as baseCaptureDownloads, click, deferred, findByText, hostEl, mountView, onTeardown, pressKey, qa, resetSubcase,
-  setupHub, stubClientSize, stubClipboard as stubClip, stubDialogEnv, stubMatchMedia, teardownRoute, typeIn, unmountViews, until,
+  captureDownloads as baseCaptureDownloads, click, deferred, findByText, pressKey, qa,
+  stubClientSize, stubClipboard as stubClip, stubMatchMedia, typeIn, until, useRouteDom,
 } from '../routeTestHarness.testing';
 import { PAGE } from './ImageGrid';
 
 export { click, deferred, pressKey, qa, stubClientSize, typeIn as typeInput, until };
 
-export interface DatasetDomEnv {
-  readonly target: HTMLElement; readonly api: MockApi; onCleanup(fn: () => void): void;
-  mount(view: () => JSX.Element): void; open<P extends object>(comp: Component<P>, props?: P): void;
-  unmount(): void; resetSubcase(opts?: { scenario?: Scenario; latency?: number }): void;
-}
+export type DatasetDomEnv = ReturnType<typeof useDatasetDom>;
 
 export const clearToasts = () => { for (const t of [...toast.items]) toast.dismiss(t.id); toast.hold(false); };
 
-export function useDatasetDom(opts: { scenario?: Scenario; latency?: number } = {}): DatasetDomEnv {
-  let target!: HTMLElement, api!: MockApi;
-  const init = (o?: { scenario?: Scenario; latency?: number }) => {
-    stubDialogEnv();
+export function useDatasetDom(opts: { scenario?: Scenario; latency?: number } = {}) {
+  return useRouteDom(opts, () => {
     if (!window.matchMedia) stubMatchMedia(false);
-    api = setupHub(new MockApi(o?.scenario ?? opts.scenario ?? 'normal', o?.latency ?? opts.latency ?? 0), { features: null });
     clearToasts();
-    target = hostEl('div');
-  };
-  beforeEach(() => init());
-  afterEach(teardownRoute);
-  const env: DatasetDomEnv = {
-    get target() { return target; }, get api() { return api; }, onCleanup: onTeardown,
-    mount(fn) { unmountViews(); mountView(fn, { target }); },
-    open: <P extends object>(comp: Component<P>, props = {} as P) => env.mount(() => createComponent(comp, props)),
-    unmount: unmountViews, resetSubcase(nextOpts) { resetSubcase(); init(nextOpts); },
-  };
-  return env;
+  });
 }
 
 export const q = <T extends Element = HTMLElement>(sel: string, root: ParentNode = document) => root.querySelector<T>(sel)!;

@@ -38,7 +38,7 @@ export function stubHubMock(scenario: Scenario = 'normal', defer?: (fn: () => vo
 }
 
 export const HEALTH = { status: 'ok', version: '0.1.0', api: 'v1', mock: false } as const;
-export const jsonRes = (v: unknown, status = 200) => Response.json(v, { status });
+export const jsonRes = (v: unknown, status = 200, headers?: HeadersInit) => Response.json(v, { status, headers });
 export const healthy = (extra?: Record<string, unknown>) => Response.json(extra ? { ...HEALTH, ...extra } : HEALTH);
 export const unauthorizedRes = () => jsonRes({ error: { code: 'unauthorized', message: 'this server needs a token', hint: null } }, 401);
 

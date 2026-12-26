@@ -17,6 +17,22 @@ const stepVal = (t: HTMLElement) => textOf(qa('[aria-label="Live rollout telemet
 const waitActions = (t: HTMLElement) => until(() => q('[aria-label="Discrete actions"] button:not([disabled])', t), 'enabled actions');
 const waitDlg = (t: HTMLElement) => until(() => q('dialog[open]', t), 'open dialog');
 
+function dialogApi() {
+  stubDialogEnv();
+  return new MockApi('normal', 0);
+}
+
+const openWorld = (api: MockApi, path = '/world', features?: readonly string[] | null) =>
+  openRoute(path, () => <World />, { api, features }).target;
+const worldRow = (target: HTMLElement, name: string) =>
+  qa('tbody tr', target).find((tr) => textOf(tr).includes(name))!;
+const runDetail = (target: HTMLElement) => textOf(q('[data-world-run-detail]', target));
+const waitDetail = (target: HTMLElement, value: string, what: string) => until(() => runDetail(target).includes(value), what);
+async function newRunDialog(target: HTMLElement) {
+  click(btn(target, 'New world run'));
+  return waitDlg(target);
+}
+
 describe('World Models route (#/world)', () => {
   it('maps action-pad hints and 9-direction Arena layouts while preserving custom actions', () => {
     const names = ['fire', 'north', 'west', 'steer_right', 'brake', 'jump', 'up', 'test', 'duck', 'dash'];
@@ -49,7 +65,7 @@ describe('World Models route (#/world)', () => {
     });
     const api = new MockApi('normal', 0);
     const steps = vi.spyOn(api, 'stepWorldSession');
-    const { target } = openRoute('/world', () => <World />, { api, features: null });
+    const target = openWorld(api, '/world', null);
     const frame = () => q('canvas.pixel-canvas', target)?.getAttribute('aria-label');
     const complete = async (n: number, ev: 'load' | 'error') => {
       await until(() => images[n]?.onload, `frame ${n}`);
@@ -89,10 +105,9 @@ describe('World Models route (#/world)', () => {
     await new Promise((r) => setTimeout(r, 20));
     expect(q('nav[aria-label="Playground and world models"]', tPgNo)).toBeNull();
 
-    stubDialogEnv();
-    const api = new MockApi('normal', 0);
+    const api = dialogApi();
     const reset = vi.spyOn(api, 'resetWorldSession');
-    const { target } = openRoute('/world', () => <World />, { api, features: null });
+    const target = openWorld(api, '/world', null);
     await waitActions(target);
     const input = q<HTMLInputElement>('input[aria-label="Seed"]', target)!;
     for (const bad of ['1.5', '-1', '', '9007199254740992']) {
@@ -112,12 +127,11 @@ describe('World Models route (#/world)', () => {
     ['/world?tab=models', true, 'New world run', '#wrun-name'],
     ['/world?tab=runs', false, 'Generate dataset', '#synth-name'],
   ] as const)('opens the next setup step from %s when no models exist', async (path, hasData, action, field) => {
-    stubDialogEnv();
-    const api = new MockApi('normal', 0);
+    const api = dialogApi();
     vi.spyOn(api, 'worldModels').mockResolvedValue([]);
     vi.spyOn(api, 'worldRuns').mockResolvedValue([]);
     if (!hasData) vi.spyOn(api, 'worldDatasets').mockResolvedValue([]);
-    const { target } = openRoute(path, () => <World />, { api });
+    const target = openWorld(api, path);
     const next = await until(() => q<HTMLButtonElement>('.empty .actions button', target), 'setup button');
     expect(textOf(next)).toBe(action);
     click(next);
@@ -125,8 +139,7 @@ describe('World Models route (#/world)', () => {
   });
 
   it('Playground tab: steps discrete/keyboard/continuous actions, compares counterfactuals, guards Space/errors, and cleans up superseded sessions', async () => {
-    stubDialogEnv();
-    const { target } = openRoute('/world', () => <World />, { api: 'normal' });
+    const target = openWorld(dialogApi());
     await until(() => q('[data-world-tab="playground"] canvas', target), 'canvas');
     await waitActions(target);
 
@@ -181,7 +194,7 @@ describe('World Models route (#/world)', () => {
     // Models load failure renders ErrorState with Retry
     const errApi = new MockApi('normal', 0);
     errApi.worldModels = async () => { throw new ApiError(500, 'internal', 'World catalog unavailable'); };
-    const { target: tErr } = openRoute('/world', () => <World />, { api: errApi });
+    const tErr = openWorld(errApi);
     await until(() => textOf(tErr).includes('Could not load world models'), 'models error');
     expect([textOf(tErr).includes('No world models available'), Boolean(btn(tErr, 'Retry'))]).toEqual([false, true]);
 
@@ -196,7 +209,7 @@ describe('World Models route (#/world)', () => {
     raceApi.deleteWorldSession = async (id) => (deletedIds.push(id), oDel(id));
     raceApi.stepWorldSession = async (id, b) => { const res = await oStep(id, b); return stepGate.promise.then(() => res); };
 
-    const { target: tRace } = openRoute('/world', () => <World />, { api: raceApi });
+    const tRace = openWorld(raceApi);
     await until(() => createdIds.length === 1 && gatedFirst, 'session 1 pending frame');
     const sel = q<HTMLSelectElement>('#world-model-select', tRace)!;
     chooseOpt(sel, 'wm_breakout_n');
@@ -222,7 +235,7 @@ describe('World Models route (#/world)', () => {
       if (raw === 'c' && fail) { fail = false; throw new Error('unreachable'); }
       return 'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22/%3E';
     });
-    const { target } = openRoute('/world?tab=datasets', () => <World />, { api });
+    const target = openWorld(api, '/world?tab=datasets');
     const inspector = await until(() => q<HTMLElement>('[data-episode-inspector]', target), 'inspector');
     const fields = () => qa('dd', inspector).map((el) => textOf(el));
     expect(fields()).toEqual(['Initial frame', '—', '—']);
@@ -243,9 +256,9 @@ describe('World Models route (#/world)', () => {
 
   it('clears old episode choices on a failed second page and retries only the failed request', async () => {
     const api = new MockApi('normal', 0);
-    const { target } = openRoute('/world?tab=datasets', () => <World />, { api });
+    const target = openWorld(api, '/world?tab=datasets');
     await until(() => q('[data-episode-inspector]', target), 'arena inspector');
-    click(qa('tbody tr', target).find((tr) => textOf(tr).includes('breakout-64'))!);
+    click(worldRow(target, 'breakout-64'));
     await until(() => textOf(target).includes('1–40 / 60') && q('[data-episode-inspector]', target), 'first page');
     const pages = vi.spyOn(api, 'worldDatasetEpisodes').mockRejectedValueOnce(new Error('page unavailable'));
     const details = vi.spyOn(api, 'worldEpisode').mockRejectedValueOnce(new Error('detail unavailable'));
@@ -263,18 +276,17 @@ describe('World Models route (#/world)', () => {
   });
 
   it('Datasets tab: scrubs episodes, switches without stale errors, paginates >40, validates bounds, and generates a synthetic dataset', async () => {
-    stubDialogEnv();
-    const api = new MockApi('normal', 0);
+    const api = dialogApi();
     const origEpisode = api.worldEpisode.bind(api);
     let failFirst = true;
     api.worldEpisode = async (dsId, epId) => {
       if (failFirst && dsId === 'wds_arena') { failFirst = false; throw new ApiError(500, 'ep_boom', 'Transient failure'); }
       return origEpisode(dsId, epId);
     };
-    const { target } = openRoute('/world?tab=datasets', () => <World />, { api });
+    const target = openWorld(api, '/world?tab=datasets');
     await until(() => textOf(target).includes('Could not load episode'), 'episode error');
 
-    click(qa('tbody tr', target).find((tr) => textOf(tr).includes('breakout-64'))!);
+    click(worldRow(target, 'breakout-64'));
     await until(() => q('[data-episode-inspector]', target), 'breakout episode');
     expect(textOf(target)).not.toContain('Could not load episode');
     click(q<HTMLButtonElement>('button[aria-label="Next frame"]', target)!);
@@ -291,24 +303,24 @@ describe('World Models route (#/world)', () => {
     typeIn(q<HTMLInputElement>('#synth-res', dlg)!, '16');
     await submitForm(dlg);
     expect([textOf(dlg).includes('multiple of 8 between 32 and 512'), createSpy.mock.calls.length]).toEqual([true, 0]);
-    typeIn(q<HTMLInputElement>('#synth-res', dlg)!, '512');
-    typeIn(q<HTMLInputElement>('#synth-eps', dlg)!, '500');
-    typeIn(q<HTMLInputElement>('#synth-steps', dlg)!, '100');
+    const setSize = (resolution: number, episodes: number, steps: number) => {
+      typeIn(q<HTMLInputElement>('#synth-res', dlg)!, resolution);
+      typeIn(q<HTMLInputElement>('#synth-eps', dlg)!, episodes);
+      typeIn(q<HTMLInputElement>('#synth-steps', dlg)!, steps);
+    };
+    setSize(512, 500, 100);
     expect(textOf(q('.budget.over', dlg))).toContain('50,500 frames');
     await submitForm(dlg);
     expect([textOf(q('[role="alert"]', dlg)).includes('128 MiB'), createSpy.mock.calls.length]).toEqual([true, 0]);
 
     typeIn(q<HTMLInputElement>('#synth-name', dlg)!, 'qa-breakout');
-    typeIn(q<HTMLInputElement>('#synth-res', dlg)!, '64');
-    typeIn(q<HTMLInputElement>('#synth-eps', dlg)!, '16');
-    typeIn(q<HTMLInputElement>('#synth-steps', dlg)!, '16');
+    setSize(64, 16, 16);
     await submitForm(dlg);
     await until(() => textOf(target).includes('qa-breakout'), 'created dataset');
   });
 
   it('Models tab: evaluates with PSNR/SSIM toggle, badges W×H/mem/latent, isolates export dialog, disables mock download, and opens in Playground', async () => {
-    stubDialogEnv();
-    const api = new MockApi('normal', 0);
+    const api = dialogApi();
     const origModels = api.worldModels.bind(api);
     const exportA = deferred<WorldExportResult>();
     api.worldModels = async () => {
@@ -319,7 +331,7 @@ describe('World Models route (#/world)', () => {
     api.exportWorldModel = async (id, body) =>
       (id === 'wm_arena_s' ? exportA.promise : { path: `D:/folo/exports/${id}-${body.format}.folo`, bytes: 1234, format: body.format ?? 'folo-f16' });
 
-    const { target } = openRoute('/world?tab=models', () => <World />, { api });
+    const target = openWorld(api, '/world?tab=models');
     await until(() => q('[data-world-eval-report]', target), 'eval report');
     const txt = textOf(target);
     for (const tok of ['arena-world-s-best', '128×72', 'mem 32ch', 'Latent', '-1.23 dB vs copy-last']) expect(txt).toContain(tok);
@@ -349,14 +361,13 @@ describe('World Models route (#/world)', () => {
     await until(() => textOf(q('dialog[open]', target)).includes('folo-f16'), 'export result B');
     click(btn(q('dialog[open]', target)!, 'Close'));
 
-    click(btn(qa('tbody tr', target).find((tr) => textOf(tr).includes('breakout-world-n'))!, 'Playground'));
+    click(btn(worldRow(target, 'breakout-world-n'), 'Playground'));
     await until(() => q('[data-world-tab="playground"] canvas', target), 'playground');
     expect(q<HTMLSelectElement>('#world-model-select', target)?.value).toBe('wm_breakout_n');
   });
 
   it('Runs tab: live SSE before refresh, error clearing, stop/delete, rollout/ACS charts, mid-run Playground, and cloud checkpoint guard', async () => {
-    stubDialogEnv();
-    const api = new MockApi('normal', 0);
+    const api = dialogApi();
     const [oRuns, oEvents, oMetrics, oSamples] = [api.worldRuns.bind(api), api.worldRunEvents.bind(api), api.worldRunMetrics.bind(api), api.worldRunSamples.bind(api)];
     let holdRefresh = false;
     const refreshGate = deferred<void>();
@@ -389,7 +400,7 @@ describe('World Models route (#/world)', () => {
     };
     api.worldRunSamples = async (id) => (id === 'wrun_cloud_live' ? { epoch: 0, samples: [] } : oSamples(id));
 
-    const { target } = openRoute('/world?tab=runs', () => <World />, { api });
+    const target = openWorld(api, '/world?tab=runs');
     const detail = await until(() => q('[data-world-run-detail]', target), 'run detail');
     await until(() => textOf(detail).includes('Per-horizon rollout PSNR decay by epoch'), 'PSNR chart');
     for (const s of ['arena-world-n-live', '1-step', '16-step', 'Rollout horizon decay', 'Action sensitivity (ACS)']) expect(textOf(detail)).toContain(s);
@@ -400,49 +411,45 @@ describe('World Models route (#/world)', () => {
     const playArea = () => q('[data-world-run-playground]', target)!;
     click(btn(playArea(), 'last'));
     expect(btn(playArea(), 'last').getAttribute('aria-checked')).toBe('true');
-    click(qa('tbody tr', target).find((tr) => textOf(tr).includes('arena-world-s'))!);
-    await until(() => textOf(q('[data-world-run-detail]', target)).includes('arena-world-s'), 'arena-world-s');
+    click(worldRow(target, 'arena-world-s'));
+    await waitDetail(target, 'arena-world-s', 'arena-world-s');
     expect(btn(playArea(), 'best').getAttribute('aria-checked')).toBe('true');
 
-    click(qa('tbody tr', target).find((tr) => textOf(tr).includes('cloud-world-n-live'))!);
-    await until(() => textOf(q('[data-world-run-detail]', target)).includes('cloud-world-n-live'), 'cloud run');
+    click(worldRow(target, 'cloud-world-n-live'));
+    await waitDetail(target, 'cloud-world-n-live', 'cloud run');
     expect(q('[data-world-run-playground]', target)).toBeNull();
     handlersByRun.get('wrun_cloud_live')?.epoch?.({
       epoch: 2, train_loss: { flow: 0.14, reward: 0.02, done: 0, total: 0.16 }, val_psnr_1step: 25.4, val_ssim_1step: 0.88,
       copy_last_delta_psnr: 2.1, acs_acc: 0.81, acs_div: 0.04, rollout: [{ horizon: 1, psnr: 25.4, ssim: 0.88, mse: 0.0029, delta_l1: 0.036 }], duration_s: 15.1,
     });
-    await until(() => textOf(q('[data-world-run-detail]', target)).includes('2 / 40'), 'cloud epoch');
+    await waitDetail(target, '2 / 40', 'cloud epoch');
     expect(q('[data-world-run-playground]', target)).toBeNull();
 
     // Switching away from metrics error clears it
-    click(qa('tbody tr', target).find((tr) => textOf(tr).includes('drive-world-n'))!);
+    click(worldRow(target, 'drive-world-n'));
     await until(() => textOf(target).includes('Could not load run metrics'), 'metrics error');
-    click(qa('tbody tr', target).find((tr) => textOf(tr).includes('arena-world-n-live'))!);
+    click(worldRow(target, 'arena-world-n-live'));
     await until(() => !textOf(target).includes('Could not load run metrics'), 'error cleared');
 
     // Early SSE on created run before list refresh, then stop -> delete
     holdRefresh = true;
-    click(btn(target, 'New world run'));
-    const dlg = await waitDlg(target);
+    const dlg = await newRunDialog(target);
     typeIn(q<HTMLInputElement>('#wrun-name', dlg)!, 'sse-early-run');
     await submitForm(dlg);
-    let createdId = '';
-    await until(() => {
-      for (const id of handlersByRun.keys()) if (!['wrun_arena_live', 'wrun_arena_done', 'wrun_drive_done', 'wrun_cloud_live'].includes(id)) { createdId = id; return true; }
-      return false;
-    }, 'new run SSE');
+    const existing = new Set(['wrun_arena_live', 'wrun_arena_done', 'wrun_drive_done', 'wrun_cloud_live']);
+    const createdId = await until(() => [...handlersByRun.keys()].find((id) => !existing.has(id)), 'new run SSE');
     handlersByRun.get(createdId)?.step?.({
       epoch: 3, step: 48, lr: 0.0003, loss: { flow: 0.12, reward: 0.02, done: 0, total: 0.14 },
       samples_per_s: 190, eta_s: 60, steps_per_epoch: 16, epochs: 40,
     });
-    await until(() => textOf(q('[data-world-run-detail]', target)).includes('3 / 40'), 'early SSE epoch');
+    await waitDetail(target, '3 / 40', 'early SSE epoch');
     refreshGate.resolve();
     click(await until(() => q<HTMLButtonElement>('button[aria-label="Stop sse-early-run"]', target), 'stop button'));
     await until(() => q('button[aria-label="Delete sse-early-run"]', target), 'stopped -> delete');
 
     // Open mid-run Playground via run_id + checkpoint='last'
-    click(qa('tbody tr', target).find((tr) => textOf(tr).includes('arena-world-n-live'))!);
-    await until(() => textOf(q('[data-world-run-detail]', target)).includes('arena-world-n-live'), 'live run again');
+    click(worldRow(target, 'arena-world-n-live'));
+    await waitDetail(target, 'arena-world-n-live', 'live run again');
     click(btn(playArea(), 'last'));
     click(btn(playArea(), 'Test in Playground'));
     await until(() => q('[data-playground-run-target]', target), 'run checkpoint banner');
@@ -454,8 +461,7 @@ describe('World Models route (#/world)', () => {
   });
 
   it('New world run dialog: submits W×H preset, SOTA recipe, VAE filtering, and cloud vs local compute', async () => {
-    stubDialogEnv();
-    const api = new MockApi('normal', 0);
+    const api = dialogApi();
     const origModels = api.worldModels.bind(api);
     api.worldModels = async () => {
       const list = await origModels();
@@ -466,11 +472,10 @@ describe('World Models route (#/world)', () => {
       ];
     };
     const createSpy = vi.spyOn(api, 'createWorldRun');
-    const { target } = openRoute('/world?tab=runs', () => <World />, { api });
+    const target = openWorld(api, '/world?tab=runs');
     await until(() => q('[data-world-run-detail]', target), 'runs ready');
 
-    click(btn(target, 'New world run'));
-    const dlg = await waitDlg(target);
+    const dlg = await newRunDialog(target);
     click(btn(dlg, '128×72'));
     expect([q<HTMLInputElement>('#wrun-width', dlg)?.value, q<HTMLInputElement>('#wrun-height', dlg)?.value]).toEqual(['128', '72']);
     typeIn(q<HTMLInputElement>('#wrun-width', dlg)!, '70');
@@ -504,11 +509,10 @@ describe('World Models route (#/world)', () => {
       terminal_oversample: 4, cache_ram: true, flip_augment: true, compute: expect.objectContaining({ connection_id: cloudConnId }),
     });
     expect(sentCloud.vae_id).toBeUndefined();
-    await until(() => textOf(q('[data-world-run-detail]', target)).includes('sota-cloud-run'), 'cloud detail');
-    for (const tok of ['128×72', 'mem 32ch', 'Cloud']) expect(textOf(q('[data-world-run-detail]', target))).toContain(tok);
+    await waitDetail(target, 'sota-cloud-run', 'cloud detail');
+    for (const tok of ['128×72', 'mem 32ch', 'Cloud']) expect(runDetail(target)).toContain(tok);
 
-    click(btn(target, 'New world run'));
-    const dlg2 = await waitDlg(target);
+    const dlg2 = await newRunDialog(target);
     chooseOpt(q<HTMLSelectElement>('#wrun-runon', dlg2)!, 'local');
     typeIn(q<HTMLInputElement>('#wrun-name', dlg2)!, 'sota-local-vae');
     expect(q<HTMLInputElement>('#wrun-vae', dlg2)?.disabled).toBe(false);
@@ -516,8 +520,8 @@ describe('World Models route (#/world)', () => {
     await submitForm(dlg2);
     await until(() => createSpy.mock.calls.length === 2, 'local run created');
     expect([createSpy.mock.calls[1]![0].vae_id, createSpy.mock.calls[1]![0].compute]).toEqual(['wvae_f8', undefined]);
-    await until(() => textOf(q('[data-world-run-detail]', target)).includes('sota-local-vae'), 'local detail');
-    expect(textOf(q('[data-world-run-detail]', target))).toContain('Latent');
+    await waitDetail(target, 'sota-local-vae', 'local detail');
+    expect(runDetail(target)).toContain('Latent');
   });
 
   it('Playground mid-run URL: defers session until resources load, preserves user settings across polls and Reset', async () => {
@@ -529,7 +533,7 @@ describe('World Models route (#/world)', () => {
     api.worldDatasets = async () => (await dsGate.promise, oDs());
     const createSpy = vi.spyOn(api, 'createWorldSession');
 
-    const { target: tDef } = openRoute('/world?tab=playground&run=wrun_drive_done&checkpoint=last', () => <World />, { api });
+    const tDef = openWorld(api, '/world?tab=playground&run=wrun_drive_done&checkpoint=last');
     await new Promise((r) => setTimeout(r, 20));
     expect(createSpy).not.toHaveBeenCalled();
     runsGate.resolve(); dsGate.resolve();
@@ -555,7 +559,7 @@ describe('World Models route (#/world)', () => {
       return origSetInt(fn, ms, ...a);
     }) as typeof setInterval);
     try {
-      const { target } = openRoute('/world?tab=playground&run=wrun_arena_live&checkpoint=last', () => <World />, { api: api2 });
+      const target = openWorld(api2, '/world?tab=playground&run=wrun_arena_live&checkpoint=last');
       await waitActions(target);
       const solverG = q('[aria-label="ODE integrator"]', target)!, denoiseG = q('[aria-label="Denoising steps per frame"]', target)!;
       const envSel = q<HTMLSelectElement>('#world-env-select', target)!, chips = qa<HTMLButtonElement>('.cf-chip', target);

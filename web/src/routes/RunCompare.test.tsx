@@ -5,6 +5,7 @@ import { flush as flushSync } from 'fw';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '$lib/api/index';
 import { MockApi } from '$lib/api/mock';
+import type { Run } from '$lib/api/types';
 import { metric } from '$lib/format';
 import { router } from '$lib/router';
 import { gChord } from '$lib/shell/shortcuts';
@@ -138,53 +139,73 @@ describe('Compare runs: phone pagination, desktop diffs, shortcuts, and deep lin
   });
 });
 
+async function openPollingPair(first: string, second: string) {
+  vi.useFakeTimers();
+  const { target } = openCompare([first, second]);
+  await tickFake();
+  return target;
+}
+
+async function expectPollingStopped(spy: { mock: { calls: unknown[] } }) {
+  const before = spy.mock.calls.length;
+  await tickFake(COMPARE_POLL_MS * 4);
+  expect(spy.mock.calls.length).toBe(before);
+}
+
 describe('Compare: live polling, recovery, and partial failure', () => {
+  async function watchPair(done: Run, other: Run, { training = true, gate = null, failSibling = false }: {
+    training?: boolean; gate?: Promise<void> | null; failSibling?: boolean;
+  }) {
+    const [listRuns, readMetrics] = [api.runs.bind(api), api.runMetrics.bind(api)];
+    const state = { training, gate, fail: 0, epoch: 2, deleted: false, failSibling };
+    const runsSpy = vi.spyOn(api, 'runs').mockImplementation(async (...a) =>
+      (await listRuns(...a)).filter((r) => !(state.deleted && r.id === other.id))
+        .map((r) => (state.training && r.id === done.id ? { ...r, status: 'running', epoch: state.epoch, best: null } : r)),
+    );
+    vi.spyOn(api, 'runMetrics').mockImplementation(async (id, ...rest) => {
+      const [tr, ep, held] = [state.training, state.epoch, id === done.id ? state.gate : null];
+      if (id === done.id && state.fail > 0) { state.fail--; throw new ApiError(500, 'internal', 'the metrics could not be read'); }
+      if (id === other.id && state.failSibling) throw new ApiError(500, 'internal', 'broken');
+      if (id === other.id && state.deleted) throw new ApiError(404, 'run_not_found', 'no such run');
+      const m = await readMetrics(id, ...rest);
+      if (held) await held;
+      return tr && id === done.id ? { ...m, epochs: m.epochs.slice(0, ep - 1) } : m;
+    });
+    const target = await openPollingPair(done.id, other.id);
+    return { target, state, runsSpy, chip: () => chipText(target, done.name), other };
+  }
+
   async function trainingCompare(gate: Promise<void> | null = null, training = true) {
     const [done, other] = await completedRuns(2);
     const full = (await api.runMetrics(done!.id)).epochs;
-    const [listRuns, readMetrics] = [api.runs.bind(api), api.runMetrics.bind(api)];
-    const state = { training, gate, fail: 0, epoch: 2, deleted: false };
-    const runsSpy = vi.spyOn(api, 'runs').mockImplementation(async (...a) =>
-      (await listRuns(...a)).filter((r) => !(state.deleted && r.id === other!.id))
-        .map((r) => (state.training && r.id === done!.id ? { ...r, status: 'running', epoch: state.epoch, best: null } : r)),
-    );
-    vi.spyOn(api, 'runMetrics').mockImplementation(async (id, ...rest) => {
-      const [tr, ep, held] = [state.training, state.epoch, id === done!.id ? state.gate : null];
-      if (id === done!.id && state.fail > 0) { state.fail--; throw new ApiError(500, 'internal', 'the metrics could not be read'); }
-      if (id === other!.id && state.deleted) throw new ApiError(404, 'run_not_found', 'no such run');
-      const m = await readMetrics(id, ...rest);
-      if (held) await held;
-      return tr && id === done!.id ? { ...m, epochs: m.epochs.slice(0, ep - 1) } : m;
-    });
-    vi.useFakeTimers();
-    const { target } = openCompare([done!.id, other!.id]);
+    const pair = await watchPair(done!, other!, { training, gate });
     const last = metric(full.at(-1)!.val.map50_95);
     expect(metric(full[0]!.val.map50_95)).not.toBe(last);
-    return { target, state, runsSpy, chip: () => chipText(target, done!.name), first: metric(full[0]!.val.map50_95), second: metric(full[1]!.val.map50_95), last, other: other! };
+    return { ...pair, first: metric(full[0]!.val.map50_95), second: metric(full[1]!.val.map50_95), last };
   }
 
   it('follows a live run through completion, in-flight metrics overlap, transient refresh failure, and sibling deletion', async () => {
-    const t1 = await trainingCompare(); await tickFake();
+    const t1 = await trainingCompare();
     expect([t1.chip().includes('live'), t1.chip().includes(t1.first)]).toEqual([true, true]);
     t1.state.training = false; await tickFake(COMPARE_POLL_MS);
     expect([t1.chip().includes('live'), t1.chip().includes(t1.last)]).toEqual([false, true]);
 
     resetSubcase();
-    const gate = deferred(), t2 = await trainingCompare(gate.promise); await tickFake();
+    const gate = deferred(), t2 = await trainingCompare(gate.promise);
     expect(t2.chip()).toContain('live');
     t2.state.training = false; t2.state.gate = null; await tickFake(COMPARE_POLL_MS);
     expect(t2.chip()).not.toContain('live');
     gate.resolve(); await tickFake(); expect(t2.chip()).toContain(t2.last);
 
     resetSubcase();
-    const t3 = await trainingCompare(); await tickFake();
+    const t3 = await trainingCompare();
     t3.state.training = false; t3.state.fail = 1; await tickFake(COMPARE_POLL_MS);
     expect(q('.stale-note', t3.target)?.textContent).toContain("Could not refresh these runs' metrics");
     await tickFake(COMPARE_POLL_MS);
     expect([q('.stale-note', t3.target), t3.chip().includes(t3.last)]).toEqual([null, true]);
 
     resetSubcase();
-    const t4 = await trainingCompare(); await tickFake();
+    const t4 = await trainingCompare();
     t4.state.epoch = 3; await tickFake(COMPARE_POLL_MS); expect(t4.chip()).toContain(t4.second);
     t4.state.deleted = true; await tickFake(COMPARE_POLL_MS);
     expect(qa('.chip', t4.target).some((el) => el.textContent?.includes(t4.other.name))).toBe(false);
@@ -203,48 +224,35 @@ describe('Compare: live polling, recovery, and partial failure', () => {
       const m = await readMetrics(id, ...rest);
       return id === a!.id ? { ...m, epochs: m.epochs.slice(0, reads++ === 0 ? 0 : 1) } : m;
     });
-    vi.useFakeTimers();
-    const { target } = openCompare([a!.id, b!.id]); await tickFake(); expect(reads).toBe(1);
+    const target = await openPollingPair(a!.id, b!.id); expect(reads).toBe(1);
     listed.resolve(); await tickFake(); await tickFake(COMPARE_POLL_MS);
     expect(chipText(target, a!.name)).toContain(metric(fullA[0]!.val.map50_95));
     await tickFake(COMPARE_POLL_MS); expect(reads).toBe(2);
 
     resetSubcase();
-    const t = await trainingCompare(null, false); await tickFake();
+    const t = await trainingCompare(null, false);
     expect(t.chip()).not.toContain('live');
-    const afterSync = t.runsSpy.mock.calls.length;
-    await tickFake(COMPARE_POLL_MS * 4); expect(t.runsSpy.mock.calls.length).toBe(afterSync);
+    await expectPollingStopped(t.runsSpy);
     t.state.training = true;
     const vis = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
     document.dispatchEvent(new Event('visibilitychange')); await tickFake(); expect(t.chip()).not.toContain('live');
     vis.mockReturnValue('visible');
     document.dispatchEvent(new Event('visibilitychange')); await tickFake(); expect(t.chip()).toContain('live');
     t.state.training = false; await tickFake(COMPARE_POLL_MS);
-    const afterComplete = t.runsSpy.mock.calls.length;
-    await tickFake(COMPARE_POLL_MS * 4); expect(t.runsSpy.mock.calls.length).toBe(afterComplete);
+    await expectPollingStopped(t.runsSpy);
 
     resetSubcase();
     const runsSpy2 = vi.spyOn(api, 'runs').mockImplementation(async (...args) => (await listRuns(...args)).map((r) => (r.id === a!.id ? { ...r, status: 'failed', epoch: 2, best: null } : r)));
     vi.spyOn(api, 'runMetrics').mockImplementation(async (id, ...rest) => { const m = await readMetrics(id, ...rest); return id === a!.id ? { ...m, epochs: m.epochs.slice(0, 1) } : m; });
-    vi.useFakeTimers();
-    openCompare([a!.id, b!.id]); await tickFake();
-    const afterMid = runsSpy2.mock.calls.length;
-    await tickFake(COMPARE_POLL_MS * 4); expect(runsSpy2.mock.calls.length).toBe(afterMid);
+    await openPollingPair(a!.id, b!.id);
+    await expectPollingStopped(runsSpy2);
 
     resetSubcase();
-    const st = { training: true, epoch: 2, failB: true };
-    vi.spyOn(api, 'runs').mockImplementation(async (...args) => (await listRuns(...args)).map((r) => (st.training && r.id === a!.id ? { ...r, status: 'running', epoch: st.epoch, best: null } : r)));
-    vi.spyOn(api, 'runMetrics').mockImplementation(async (id, ...rest) => {
-      if (id === b!.id && st.failB) throw new ApiError(500, 'internal', 'broken');
-      const m = await readMetrics(id, ...rest);
-      return st.training && id === a!.id ? { ...m, epochs: m.epochs.slice(0, st.epoch - 1) } : m;
-    });
-    vi.useFakeTimers();
-    const { target: tSib } = openCompare([a!.id, b!.id]); await tickFake();
+    const { target: tSib, state: st } = await watchPair(a!, b!, { failSibling: true });
     expect([chipText(tSib, a!.name).includes(metric(fullA[0]!.val.map50_95)), chipText(tSib, b!.name).includes('metrics failed')]).toEqual([true, true]);
     st.training = false; await tickFake(COMPARE_POLL_MS);
     expect([chipText(tSib, a!.name).includes(metric(fullA.at(-1)!.val.map50_95)), chipText(tSib, b!.name).includes('metrics failed')]).toEqual([true, true]);
-    st.failB = false; await tickFake(COMPARE_POLL_MS);
+    st.failSibling = false; await tickFake(COMPARE_POLL_MS);
     expect([q('.stale-note', tSib), chipText(tSib, b!.name).includes(metric(fullB.at(-1)!.val.map50_95)), chipText(tSib, a!.name).includes(metric(fullA.at(-1)!.val.map50_95))]).toEqual([null, true, true]);
   });
 });
@@ -271,8 +279,7 @@ describe('Compare: slot reclamation, Retry/404 loop guard, Precision, and layout
       if (id === b!.id && failB) throw new ApiError(500, 'internal', 'metrics unavailable');
       return realMetrics(id, ...rest);
     });
-    vi.useFakeTimers();
-    const { target } = openCompare([a!.id, b!.id]); await tickFake();
+    const target = await openPollingPair(a!.id, b!.id);
     expect([
       Boolean(q('.swap', target)), chipText(target, a!.name).includes(metric(fullA.at(-1)!.val.map50_95)),
       chipText(target, b!.name).includes('metrics failed'), Boolean(q(`a[aria-label="Open ${b!.name}"]`, target)),
@@ -305,8 +312,7 @@ describe('Compare: slot reclamation, Retry/404 loop guard, Precision, and layout
       if (id === b!.id) { bCalls++; throw bState === '500' ? new ApiError(500, 'internal', 'boom') : new ApiError(404, 'run_not_found', 'deleted'); }
       return realMetrics(id, ...rest);
     });
-    vi.useFakeTimers();
-    const { target: t404 } = openCompare([a!.id, b!.id]); await tickFake(); expect(bCalls).toBe(1);
+    const t404 = await openPollingPair(a!.id, b!.id); expect(bCalls).toBe(1);
     bState = '404'; click(q<HTMLButtonElement>(`button[aria-label="Retry metrics for ${b!.name}"]`, t404)!);
     await tickFake(); expect(bCalls).toBe(2);
     heldRefresh.resolve(); await tickFake();

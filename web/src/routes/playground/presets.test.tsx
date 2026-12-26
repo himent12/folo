@@ -7,12 +7,13 @@ import { HttpApi } from '$lib/api/client';
 import { hub } from '$lib/api/index';
 import { mockEffectiveInference } from '$lib/api/mock/server';
 import { MockApi } from '$lib/api/mock';
+import { jsonRes, stubFetchCalls } from '$lib/api/testHelpers.testing';
 import type { InferencePreset, PredictOptions } from '$lib/api/types';
 import { BrowserEngine, DEFAULT_INFERENCE_CONFIG, effectiveSummary } from '$lib/inference/browser';
 import Playground from '../Playground';
 import InferenceOptions, { useInferenceOptions } from './InferenceOptions';
 import { askWithFloors, filterIouFor, playgroundEffective, presetCacheKey, type RunOn, type Source } from './predict';
-import PresetProfile, { parseBudgetMs, resolvePresetAvailability, usePresetProfiler } from './PresetProfile';
+import PresetProfile, { parseBudgetMs, resolvePresetAvailability, usePresetProfiler, type PresetProfilerInput } from './PresetProfile';
 import { batchPredKey, useBatchSession } from './useBatchSession';
 import { playgroundPath, presetFromUrl, session } from './session';
 import {
@@ -24,6 +25,26 @@ import {
 afterEach(() => { cleanupPlayground(); document.body.innerHTML = ''; });
 
 const pg = () => <Playground />;
+
+// Snapshot request options at dispatch, even if a later slider edit mutates them.
+function recordPredictions(api: MockApi, predict = api.predict.bind(api)) {
+  const seen: PredictOptions[] = [];
+  api.imageUrl = async () => PNG_1X1;
+  api.predict = async (input, options) => {
+    seen.push({ ...options });
+    return predict(input, options);
+  };
+  return seen;
+}
+
+function useProfiler(engine: BrowserEngine, options: Partial<PresetProfilerInput>) {
+  return usePresetProfiler({
+    modelId: () => 'folo-n', source: () => null, runOn: () => 'server', localWeights: () => new Map(),
+    precision: () => 'auto', setPreset: () => {}, engine, serverPresets: () => true, serverProfile: () => true,
+    browserOff: () => null, iouOverride: () => null, sliderIou: () => 0.7, resetIou: () => {}, enhanced: () => false,
+    ...options,
+  });
+}
 
 describe('Playground inference presets & latency-budget profiling', () => {
   it('resolves preset availability, budget validation, cache keys, filter IoU, and URL round-trips', () => {
@@ -68,8 +89,8 @@ describe('Playground inference presets & latency-budget profiling', () => {
       expect(effectiveSummary({ ...balPred.effective!, nms_kind, nms_sigma: gaussian ? 0.5 : null }))
         .toContain(gaussian ? `${nms_kind} σ=0.50` : 'diou · IoU');
     }
-    const pAcc = playgroundPath({ model: 'folo-n', source: null, conf: 0.25, iou: 0.7, maxDet: 300, preset: 'accurate' });
-    const pBal = playgroundPath({ model: 'folo-n', source: null, conf: 0.25, iou: 0.7, maxDet: 300, preset: 'balanced' });
+    const path = (preset: InferencePreset) => playgroundPath({ model: 'folo-n', source: null, conf: 0.25, iou: 0.7, maxDet: 300, preset });
+    const pAcc = path('accurate'), pBal = path('balanced');
     expect([pAcc, pBal, presetFromUrl(new URLSearchParams(pAcc.split('?')[1]))])
       .toEqual(['/playground?model=folo-n&preset=accurate', '/playground?model=folo-n', 'accurate']);
   });
@@ -215,11 +236,9 @@ describe('Playground inference presets & latency-budget profiling', () => {
       const inf = useInferenceOptions({ runOn: a, compareRunOn: () => b.get(), engine,
         browserOff: () => null, serverPredictOptions: () => false, serverPresets: () => false });
       inf.setPreset('fast');
-      const profiler = usePresetProfiler({
-        modelId: () => 'm1', source: () => null, runOn: () => a.get(), compareRunOn: () => b.get(),
-        localWeights: () => new Map(), precision: () => 'auto', setPreset: inf.setPreset, engine,
-        serverPresets: () => false, serverProfile: () => false, browserOff: () => null,
-        iouOverride: () => null, sliderIou: () => 0.7, resetIou: () => {}, enhanced: () => false,
+      const profiler = useProfiler(engine, {
+        modelId: () => 'm1', runOn: () => a.get(), compareRunOn: () => b.get(), setPreset: inf.setPreset,
+        serverPresets: () => false, serverProfile: () => false,
       });
       return <InferenceOptions ctrl={inf} profiler={profiler} />;
     });
@@ -251,11 +270,7 @@ describe('Playground inference presets & latency-budget profiling', () => {
     const localWeights = new Map([['folo-n', new File(['model'], 'weights.folo')]]);
     let ctrl!: ReturnType<typeof usePresetProfiler>;
     const { container } = mountView(() => {
-      ctrl = usePresetProfiler({
-        modelId: () => 'folo-n', source: () => null, runOn: () => 'webgpu', localWeights: () => localWeights,
-        precision: () => 'auto', setPreset: (p) => preset.set(p), engine, serverPresets: () => true, serverProfile: () => true,
-        browserOff: () => null, iouOverride: () => null, sliderIou: () => 0.7, resetIou: () => {}, enhanced: () => false,
-      });
+      ctrl = useProfiler(engine, { runOn: () => 'webgpu', localWeights: () => localWeights, setPreset: (p) => preset.set(p) });
       return <PresetProfile preset={preset} setPreset={ctrl.selectPreset} profiler={ctrl} effective={null} />;
     });
     click(btn(container, /Auto-profile/));
@@ -280,8 +295,7 @@ describe('Playground inference presets & latency-budget profiling', () => {
     const params = makeBatchSessionInput({ engine, runOn: signal<RunOn>('cpu'),
       localWeights: signal(new Map([['m1', new File(['model'], 'weights.folo')]])),
       inference: () => ({ ...DEFAULT_INFERENCE_CONFIG, preset: 'accurate' }) });
-    let batch!: ReturnType<typeof useBatchSession>;
-    const dispose = createRoot((d) => { batch = useBatchSession(params); return d; });
+    const { batch, dispose } = createRoot((dispose) => ({ batch: useBatchSession(params), dispose }));
     try {
       batch.items.set([makeBatchItem({ id: '1' }), makeBatchItem({ id: '2' })]);
       flush();
@@ -298,18 +312,13 @@ describe('Playground inference presets & latency-budget profiling', () => {
   });
 
   it('invalidates reports and pending browser profiles when weights, probe, or connection change', async () => {
-    const api = new MockApi('normal', 0);
-    hub.api = api;
+    hub.api = new MockApi('normal', 0);
     const src = signal<Source | null>(makeFileSource('test.png'));
     const weights = () => new Map([['folo-n', new File(['a'], 'local.folo', { lastModified: 1 })]]);
     const files = signal(weights()), engine = new BrowserEngine();
-    let ctrl!: ReturnType<typeof usePresetProfiler>;
-    const dispose = createRoot((d) => {
-      ctrl = usePresetProfiler({ modelId: () => 'folo-n', source: () => src.get(), runOn: () => 'cpu', localWeights: () => files.get(),
-        precision: () => 'auto', setPreset: () => {}, engine, serverPresets: () => true, serverProfile: () => true,
-        browserOff: () => null, iouOverride: () => null, sliderIou: () => 0.7, resetIou: () => {}, enhanced: () => false });
-      return d;
-    });
+    const { ctrl, dispose } = createRoot((dispose) => ({
+      ctrl: useProfiler(engine, { source: () => src.get(), runOn: () => 'cpu', localWeights: () => files.get() }), dispose,
+    }));
     try {
       flush();
       ctrl.budgetText.set('');
@@ -325,16 +334,10 @@ describe('Playground inference presets & latency-budget profiling', () => {
   });
 
   it('defaults to Balanced without iou=1, switches Fast/Balanced/Accurate, renders effective settings, and profiles with budget apply & override', async () => {
-    const api = new MockApi('normal', 0);
-    api.imageUrl = async () => PNG_1X1;
-    const seen: PredictOptions[] = [];
-    const origPredict = api.predict.bind(api);
-    api.predict = async (input, opts) => {
-      seen.push({ ...opts });
-      return origPredict(input, opts);
-    };
-
+    const api = new MockApi('normal', 0), seen = recordPredictions(api);
     const { target } = await openPlaygroundSample(pg, { api, path: '#/playground?model=folo-n' });
+    const waitEffective = (value: string, what: string) =>
+      until(() => target.querySelector('[data-effective-inference]')?.textContent?.includes(value), what);
     // Default Balanced request omits iou so COCO o2m resolves to IoU 0.78 + SEBF + DFL-Rank.
     expect(seen.at(-1)).toMatchObject({ model_id: 'folo-n', preset: 'balanced' });
     expect(seen.at(-1)?.iou).toBeUndefined();
@@ -343,20 +346,14 @@ describe('Playground inference presets & latency-budget profiling', () => {
 
     // Switching to Accurate triggers a fresh request with preset='accurate' and RGB edge refinement.
     click(btn(q(target, '[data-preset-controls]'), /^Accurate$/));
-    await until(
-      () => target.querySelector('[data-effective-inference]')?.textContent?.includes('edge refine'),
-      'accurate effective',
-    );
-    expect(seen.some((s) => s.preset === 'accurate')).toBe(true);
+    await waitEffective('edge refine', 'accurate effective');
+    expect(seen.some((opts) => opts.preset === 'accurate')).toBe(true);
     await waitUrlSettled();
     expect(location.hash).toContain('preset=accurate');
 
     // Switching to Fast passes preset='fast' + iou=1 so client-side NMS keeps instant IoU re-filtering.
     click(btn(q(target, '[data-preset-controls]'), /^Fast$/));
-    await until(
-      () => target.querySelector('[data-effective-inference]')?.textContent?.includes('Fast · COCO o2m'),
-      'fast effective',
-    );
+    await waitEffective('Fast · COCO o2m', 'fast effective');
     expect(seen.at(-1)).toMatchObject({ preset: 'fast', iou: 1 });
 
     // Open Auto-profile latency budget and profile the active model against a tight budget.
@@ -371,10 +368,7 @@ describe('Playground inference presets & latency-budget profiling', () => {
 
     // Apply recommended preset switches from Fast -> Accurate.
     click(btn(reportEl, /Apply Accurate/));
-    await until(
-      () => target.querySelector('[data-effective-inference]')?.textContent?.includes('Accurate · COCO o2m'),
-      'applied accurate',
-    );
+    await waitEffective('Accurate · COCO o2m', 'applied accurate');
     expect(seen.at(-1)?.preset).toBe('accurate');
 
     // Clicking a non-recommended row explicitly overrides the preset and shows the Override tag.
@@ -388,62 +382,45 @@ describe('Playground inference presets & latency-budget profiling', () => {
   });
 
   it('falls back cleanly to legacy plain NMS when connected to an older server lacking inference_presets', async () => {
-    const api = makeLiveApi(['export_onnx_switches']);
-    api.imageUrl = async () => PNG_1X1;
-    const seen: PredictOptions[] = [];
-    api.predict = async (_input, opts) => {
-      seen.push({ ...opts });
-      return makePred([makeBox(0, 'circle', 0.9, 10, 10, 60, 60)], { model_id: opts.model_id });
-    };
+    const features = ['export_onnx_switches'], api = makeLiveApi(features);
+    const seen = recordPredictions(api, async (_input, opts) =>
+      makePred([makeBox(0, 'circle', 0.9, 10, 10, 60, 60)], { model_id: opts.model_id }));
     const { target } = await openPlaygroundSample(pg, {
-      api, mode: 'live', features: ['export_onnx_switches'], path: '#/playground?model=m_shapes_n&preset=accurate',
+      api, mode: 'live', features, path: '#/playground?model=m_shapes_n&preset=accurate',
     });
     flush();
     expect(seen.at(-1)?.preset).toBeUndefined();
     expect(seen.at(-1)?.iou).toBe(1);
     const controls = q(target, '[data-preset-controls]');
-    expect(btn(controls, /^Balanced$/).disabled).toBe(true);
-    expect(btn(controls, /^Accurate$/).disabled).toBe(true);
+    for (const label of [/^Balanced$/, /^Accurate$/]) expect(btn(controls, label).disabled, String(label)).toBe(true);
     expect(btn(controls, /^Fast$/).disabled).toBe(false);
     expect(controls.textContent).toContain('does not advertise inference presets');
     expect(q(target, '.inf-badge').textContent).toBe('Fast');
   });
 
   it('sends preset without iou by default, forwards override_preset in profileModel, and enforces PR 3 mock bounds & 409 run_active', async () => {
-    const sent: { url: string; body: Record<string, unknown> }[] = [];
-    const origFetch = globalThis.fetch;
-    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
-      sent.push({ url, body });
-      if (url.endsWith('/profile')) {
-        return new Response(JSON.stringify({
+    const sent = stubFetchCalls((url) => url.endsWith('/profile')
+      ? jsonRes({
           model_id: 'folo-n', arch: 'folo-n', device: 'gpu:0', precision: 'f32', task: 'predict',
           probe_size: { width: 640, height: 480 }, probe_source: 'synthetic', warmup: 5, repeats: 20,
           budget_ms: 25, presets: [], recommended: 'balanced', selected: 'fast', overridden: true,
           meets_budget: true, reason: 'ok',
-        }), { status: 200, headers: { 'content-type': 'application/json' } });
-      }
-      return new Response(JSON.stringify(makePred([], { model_id: 'folo-n' })), {
-        status: 200, headers: { 'content-type': 'application/json' },
-      });
-    }) as typeof fetch;
+        })
+      : jsonRes(makePred([], { model_id: 'folo-n' })));
+    const http = new HttpApi('http://127.0.0.1:7878');
+    const input = { kind: 'dataset', dataset_id: 'ds_1', image_id: 'img_1' } as const;
+    const opts = { model_id: 'folo-n', preset: 'balanced', conf: 0.01, max_det: 1000 } as const;
+    await http.predict(input, opts);
+    await http.predict(input, { ...opts, iou: 0.62 });
+    const prof = await http.profileModel('folo-n', { budget_ms: 25, override_preset: 'fast' });
 
-    try {
-      const http = new HttpApi('http://127.0.0.1:7878');
-      await http.predict({ kind: 'dataset', dataset_id: 'ds_1', image_id: 'img_1' }, { model_id: 'folo-n', preset: 'balanced', conf: 0.01, max_det: 1000 });
-      await http.predict({ kind: 'dataset', dataset_id: 'ds_1', image_id: 'img_1' }, { model_id: 'folo-n', preset: 'balanced', conf: 0.01, iou: 0.62, max_det: 1000 });
-      const prof = await http.profileModel('folo-n', { budget_ms: 25, override_preset: 'fast' });
-
-      expect(sent[0]?.body.preset).toBe('balanced');
-      expect('iou' in (sent[0]?.body ?? {})).toBe(false);
-      expect(sent[1]?.body.iou).toBe(0.62);
-      expect(sent[2]?.url).toContain('/api/models/folo-n/profile');
-      expect(sent[2]?.body).toEqual({ budget_ms: 25, override_preset: 'fast' });
-      expect([prof.selected, prof.overridden]).toEqual(['fast', true]);
-    } finally {
-      globalThis.fetch = origFetch;
-    }
+    const bodies = sent.map(({ init }) => typeof init.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {});
+    expect(bodies[0]?.preset).toBe('balanced');
+    expect('iou' in (bodies[0] ?? {})).toBe(false);
+    expect(bodies[1]?.iou).toBe(0.62);
+    expect(sent[2]?.url).toContain('/api/models/folo-n/profile');
+    expect(bodies[2]).toEqual({ budget_ms: 25, override_preset: 'fast' });
+    expect([prof.selected, prof.overridden]).toEqual(['fast', true]);
 
     const mock = new MockApi('normal', 0);
     for (const bad of [
@@ -464,17 +441,9 @@ describe('Playground inference presets & latency-budget profiling', () => {
 
   it('disables Auto-profile and clears reports while live video/webcam capture is streaming', async () => {
     const streaming = signal(false);
-    const engine = new BrowserEngine();
-    let profiler!: ReturnType<typeof usePresetProfiler>;
-    const dispose = createRoot((d) => {
-      profiler = usePresetProfiler({
-        modelId: () => 'folo-n', source: () => null, runOn: () => 'server', localWeights: () => new Map(),
-        precision: () => 'auto', iouOverride: () => null, sliderIou: () => 0.7, enhanced: () => false,
-        streaming: () => streaming.get(), resetIou: () => {}, setPreset: () => {}, engine,
-        serverPresets: () => true, serverProfile: () => true, browserOff: () => null,
-      });
-      return d;
-    });
+    const { profiler, dispose } = createRoot((dispose) => ({
+      profiler: useProfiler(new BrowserEngine(), { streaming: () => streaming.get() }), dispose,
+    }));
     try {
       expect(profiler.availability.get().profile).toBe(true);
       streaming.set(true);
