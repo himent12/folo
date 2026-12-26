@@ -173,16 +173,27 @@ pub fn node(
     outputs: &[String],
     attrs: &[(String, AttrValue)],
 ) -> Msg {
+    encode_node(op, name, inputs, outputs, attrs)
+}
+
+// The graph builder can encode borrowed names directly. Keep the public String-based API above.
+pub(super) fn encode_node(
+    op: &str,
+    name: &str,
+    inputs: &[impl AsRef<str>],
+    outputs: &[String],
+    attrs: &[(impl AsRef<str>, AttrValue)],
+) -> Msg {
     let mut n = Msg::default();
     for i in inputs {
-        n.string(1, i);
+        n.string(1, i.as_ref());
     }
     for o in outputs {
         n.string(2, o);
     }
     n.string(3, name).string(4, op);
     for (k, v) in attrs {
-        n.msg(5, &attribute(k, v));
+        n.msg(5, &attribute(k.as_ref(), v));
     }
     n
 }

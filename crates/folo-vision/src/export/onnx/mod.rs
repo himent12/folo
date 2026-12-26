@@ -11,8 +11,9 @@ mod v2_frontier;
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use folo_nn::io::{Metadata, ModelFile, Purpose};
-use folo_nn::{Module, NamedTensor};
+use crate::model::v2::FoloV2Model;
+use folo_nn::Module;
+use folo_nn::io::{ModelFile, Purpose};
 
 use crate::model::{Detector, FoloModel, HeadMode};
 use crate::{Error, Result};
@@ -229,7 +230,7 @@ pub fn export_detector_with_axes(
     opts: &OnnxOptions,
     axes: DynamicAxes,
 ) -> Result<OnnxExport> {
-    export_detector_layout(model, opts, axes, false)
+    build_export(model.into(), opts, axes, false)
 }
 
 /// Export a fused F32 detector with each top-down 1×1 projection split across resolutions.
@@ -239,7 +240,7 @@ pub fn export_detector_with_axes(
 /// Pass the same `axes` as for [`export_detector_with_axes`].
 pub fn export_projected(model: &Detector, opts: &OnnxOptions, axes: DynamicAxes) -> Result<OnnxExport> {
     check_projection_precision(opts)?;
-    export_detector_layout(model, opts, axes, true)
+    build_export(model.into(), opts, axes, true)
 }
 
 fn check_projection_precision(opts: &OnnxOptions) -> Result<()> {
@@ -249,15 +250,20 @@ fn check_projection_precision(opts: &OnnxOptions) -> Result<()> {
     Ok(())
 }
 
-fn export_detector_layout(
-    model: &Detector,
-    opts: &OnnxOptions,
-    axes: DynamicAxes,
-    project_neck: bool,
-) -> Result<OnnxExport> {
-    match model {
-        Detector::V1(m) => export_v1_layout(m, opts, axes, project_neck),
-        Detector::V2(m) => v2::export_v2_layout(m, opts, axes, project_neck),
+// The family-specific entry points already borrow their model. Avoid cloning a detector
+// or threading dispatch callbacks through every stage of graph construction.
+#[derive(Clone, Copy)]
+enum ExportModel<'a> {
+    V1(&'a FoloModel),
+    V2(&'a FoloV2Model),
+}
+
+impl<'a> From<&'a Detector> for ExportModel<'a> {
+    fn from(model: &'a Detector) -> Self {
+        match model {
+            Detector::V1(m) => Self::V1(m),
+            Detector::V2(m) => Self::V2(m),
+        }
     }
 }
 
@@ -275,7 +281,7 @@ pub fn export_file_with_axes(file: &ModelFile, opts: &OnnxOptions, axes: Dynamic
 /// emit the F32 graph described in [`export_projected`].
 pub fn export_projected_file(file: &ModelFile, opts: &OnnxOptions, axes: DynamicAxes) -> Result<OnnxExport> {
     check_projection_precision(opts)?;
-    export_detector_layout(&load_for_export(file, opts)?, opts, axes, true)
+    build_export((&load_for_export(file, opts)?).into(), opts, axes, true)
 }
 
 fn load_for_export(file: &ModelFile, opts: &OnnxOptions) -> Result<Detector> {
@@ -292,16 +298,11 @@ pub fn export(model: &FoloModel, opts: &OnnxOptions) -> Result<OnnxExport> {
     export_with_axes(model, opts, opts.dynamic_axes())
 }
 
-pub(super) struct ExportSpec<'a> {
-    pub in_channels: usize,
-    pub project_neck: bool,
-    pub strides: [u32; 3],
-    pub reg_max: usize,
-    pub nc: usize,
-    pub head_mode: HeadMode,
-    pub model_meta: Metadata,
-    pub classes: &'a [String],
-    pub named_tensors: Vec<NamedTensor>,
+// Graph values for one level or the concatenated detector outputs.
+struct HeadNames {
+    boxes: String,
+    classes: String,
+    iou: Option<String>,
 }
 
 fn onnx_val(name: impl Into<String>, dtype: DataType, shape: Vec<Dim>) -> OnnxValue {
@@ -310,137 +311,128 @@ fn onnx_val(name: impl Into<String>, dtype: DataType, shape: Vec<Dim>) -> OnnxVa
 
 /// Build the ONNX model of a fused v1 `model` with independent [`DynamicAxes`].
 pub fn export_with_axes(model: &FoloModel, opts: &OnnxOptions, axes: DynamicAxes) -> Result<OnnxExport> {
-    export_v1_layout(model, opts, axes, false)
+    build_export(ExportModel::V1(model), opts, axes, false)
 }
 
-fn export_v1_layout(
-    model: &FoloModel,
+fn build_export(
+    model: ExportModel<'_>,
     opts: &OnnxOptions,
     axes: DynamicAxes,
     project_neck: bool,
 ) -> Result<OnnxExport> {
-    if !model.is_fused() {
-        return Err(Error::Unsupported(
-            "ONNX export needs a fused model (Conv+BN folded): call FoloModel::fuse first".into(),
-        ));
-    }
-    let e2e = model.head_mode() == HeadMode::O2o;
-    let spec = ExportSpec {
-        in_channels: model.config().in_channels,
-        project_neck,
-        strides: model.strides(),
-        reg_max: model.head.reg_max,
-        nc: model.num_classes(),
-        head_mode: model.head_mode(),
-        model_meta: model.metadata()?,
-        classes: model.classes(),
-        named_tensors: model.named_tensors(),
-    };
-    build_export(
-        opts,
-        axes,
-        spec,
-        || model.anchors(opts.height as usize, opts.width as usize).len(),
-        |n| {
-            if e2e {
-                n.starts_with("head.box.") || n.starts_with("head.cls.")
-            } else {
-                n.starts_with("head.o2o.")
+    let (mut meta, head_mode, reg_max, named_tensors) = match model {
+        ExportModel::V1(m) => {
+            if !m.is_fused() {
+                return Err(Error::Unsupported(
+                    "ONNX export needs a fused model (Conv+BN folded): call FoloModel::fuse first".into(),
+                ));
             }
-        },
-        |g| {
-            let feats = g.body(model, INPUT, project_neck)?;
-            let (box_raw, cls_raw) = g.head(model, &feats, !opts.decode)?;
-            Ok((feats, box_raw, cls_raw, None))
-        },
-        |m| m.retain(|k, _| !k.starts_with("folo.v2.")),
-    )
-}
-
-/// Shared v1/v2 ONNX graph assembly, decode/e2e wiring, tensor coverage verification, and metadata encoding.
-fn build_export(
-    opts: &OnnxOptions,
-    axes: DynamicAxes,
-    mut spec: ExportSpec<'_>,
-    static_anchors: impl FnOnce() -> usize,
-    is_dropped: impl Fn(&str) -> bool,
-    emit_body_head: impl FnOnce(&mut Graph) -> Result<([String; 3], String, String, Option<String>)>,
-    customize_meta: impl FnOnce(&mut BTreeMap<String, String>),
-) -> Result<OnnxExport> {
-    opts.validate(*spec.strides.iter().max().expect("three strides"))?;
-
+            (m.metadata()?, m.head_mode(), m.head.reg_max, m.named_tensors())
+        }
+        ExportModel::V2(m) => {
+            if !m.is_fused() {
+                return Err(Error::Unsupported(
+                    "ONNX export needs a fused model (WS-QARepConv3x3 and Conv+BN folded): call FoloV2Model::fuse first".into(),
+                ));
+            }
+            if m.head_mode() == HeadMode::O2o && !m.has_o2o() {
+                return Err(Error::Config(format!(
+                    "ONNX export: {} has no one-to-one head branch",
+                    m.arch()
+                )));
+            }
+            (m.metadata()?, m.head_mode(), m.head.reg_max, m.named_tensors())
+        }
+    };
+    let nc = meta.config.num_classes;
+    let strides = &meta.config.strides;
+    opts.validate(*strides.iter().max().expect("three strides"))?;
     let elem = if opts.half { DataType::Float16 } else { DataType::Float };
     let mut g = Graph::new(elem);
     let (bdim, hdim, wdim) = axes.input_dims(opts);
-    let input = onnx_val(INPUT, elem, vec![bdim.clone(), Dim::Value(spec.in_channels), hdim, wdim]);
+    let input = onnx_val(INPUT, elem, vec![bdim.clone(), Dim::Value(meta.config.in_channels), hdim, wdim]);
 
-    let (feats, box_raw, cls_raw, iou_raw) = emit_body_head(&mut g)?;
-    let e2e = spec.head_mode == HeadMode::O2o;
-    let a = if axes.hw { Dim::Param("anchors".into()) } else { Dim::Value(static_anchors()) };
+    let (feats, head) = match model {
+        ExportModel::V1(m) => {
+            let feats = g.body(m, INPUT, project_neck)?;
+            let head = g.head(m, &feats, !opts.decode)?;
+            (feats, head)
+        }
+        ExportModel::V2(m) => {
+            let feats = g.body_v2(m, INPUT, project_neck)?;
+            let head = g.head_v2(m, &feats, !opts.decode)?;
+            (feats, head)
+        }
+    };
+    let e2e = head_mode == HeadMode::O2o;
+    let anchors = (!axes.hw).then(|| crate::decode::make_anchors(opts.height, opts.width, strides, 0.5));
+    let a = match &anchors {
+        Some(a) => Dim::Value(a.len()),
+        None => Dim::Param("anchors".into()),
+    };
     let outputs = if opts.decode {
-        let all = g.decode(
-            &spec.strides,
-            spec.reg_max,
-            spec.model_meta.config.dfl_margin,
-            opts,
-            axes,
-            &feats,
-            &box_raw,
-            &cls_raw,
-            iou_raw.as_deref(),
-            e2e,
-        )?;
+        let all = g.decode(&meta.config, reg_max, anchors.as_ref(), &feats, &head, e2e);
         if e2e {
             let k = match &a {
                 Dim::Value(a) => Dim::Value(opts.max_det.min(*a)),
                 Dim::Param(_) => Dim::Param("max_det".into()),
             };
-            g.topk(&all, spec.nc, opts, true);
+            g.topk(&all, nc, opts);
             vec![onnx_val("detections", DataType::Float, vec![bdim, k, Dim::Value(6)])]
         } else {
             g.transpose("detections", &all, &[0, 2, 1]);
-            vec![onnx_val("detections", elem, vec![bdim, a, Dim::Value(4 + spec.nc)])]
+            vec![onnx_val("detections", elem, vec![bdim, a, Dim::Value(4 + nc)])]
         }
     } else {
-        let mut outs = vec![
-            onnx_val(box_raw, elem, vec![bdim.clone(), Dim::Value(4 * spec.reg_max), a.clone()]),
-            onnx_val(cls_raw, elem, vec![bdim.clone(), Dim::Value(spec.nc), a.clone()]),
-        ];
-        if let Some(iou_name) = iou_raw {
-            outs.push(onnx_val(iou_name, elem, vec![bdim, Dim::Value(1), a]));
+        let raw = |name, channels| onnx_val(name, elem, vec![bdim.clone(), Dim::Value(channels), a.clone()]);
+        let mut outs = vec![raw(head.boxes, 4 * reg_max), raw(head.classes, nc)];
+        if let Some(iou) = head.iou {
+            outs.push(raw(iou, 1));
         }
         outs
     };
 
-    for t in &spec.named_tensors {
-        if !g.used.contains(&t.name) && !is_dropped(&t.name) {
-            return Err(Error::Unsupported(format!("ONNX export: tensor `{}` is not mapped", t.name)));
+    drop(anchors);
+    for t in named_tensors {
+        let name = &t.name;
+        if g.used.contains(name) {
+            continue;
+        }
+        let dropped = match (e2e, model) {
+            (false, _) => name.starts_with("head.o2o."),
+            (true, ExportModel::V1(_)) => name.starts_with("head.box.") || name.starts_with("head.cls."),
+            (true, ExportModel::V2(_)) => {
+                name.starts_with("head.cls.") || name.starts_with("head.fdr.cls_delta.")
+            }
+        };
+        if !dropped {
+            return Err(Error::Unsupported(format!("ONNX export: tensor `{name}` is not mapped")));
         }
     }
 
     let mut m = opts.metadata.clone();
-    spec.model_meta.dtype =
-        if opts.half { folo_nn::io::FloatDType::F16 } else { folo_nn::io::FloatDType::F32 };
-    spec.model_meta.fused = true;
-    m.extend(spec.model_meta.to_map());
+    meta.dtype = if opts.half { folo_nn::io::FloatDType::F16 } else { folo_nn::io::FloatDType::F32 };
+    meta.fused = true;
+    m.extend(meta.to_map());
     let names: serde_json::Map<String, serde_json::Value> =
-        spec.classes.iter().enumerate().map(|(i, c)| (i.to_string(), c.clone().into())).collect();
+        meta.classes.iter().enumerate().map(|(i, c)| (i.to_string(), c.clone().into())).collect();
     m.insert("names".into(), serde_json::Value::Object(names).to_string());
     let kind = match (opts.decode, e2e) {
         (false, _) => "raw",
         (true, false) => "decoded",
         (true, true) => "end2end",
     };
-    for k in ["folo.onnx.max_det", "folo.onnx.iou_head", "folo.onnx.iou_fusion_alpha"] {
+    for k in
+        ["folo.onnx.max_det", "folo.onnx.iou_head", "folo.onnx.iou_fusion_alpha", "folo.onnx.project_neck"]
+    {
         m.remove(k);
     }
-    m.remove("folo.onnx.project_neck");
-    if spec.project_neck {
+    if project_neck {
         m.insert("folo.onnx.project_neck".into(), "true".into());
     }
     for (k, v) in [
         ("folo.onnx.outputs", kind.to_string()),
-        ("folo.onnx.head", spec.head_mode.as_str().into()),
+        ("folo.onnx.head", head_mode.as_str().into()),
         (
             "folo.onnx.output_names",
             serde_json::Value::from(outputs.iter().map(|o| o.name.clone()).collect::<Vec<_>>()).to_string(),
@@ -451,19 +443,19 @@ fn build_export(
         ("folo.onnx.dynamic_batch", axes.batch.to_string()),
         ("folo.onnx.dynamic_hw", axes.hw.to_string()),
         ("folo.onnx.opset", OPSET.to_string()),
-        ("folo.onnx.strides", serde_json::json!(spec.strides).to_string()),
-        ("folo.onnx.reg_max", spec.reg_max.to_string()),
+        ("folo.onnx.strides", serde_json::json!(strides).to_string()),
+        ("folo.onnx.reg_max", reg_max.to_string()),
     ] {
         m.insert(k.into(), v);
     }
     if opts.decode && e2e {
         m.insert("folo.onnx.max_det".into(), opts.max_det.to_string());
     }
-    customize_meta(&mut m);
-
-    let (ops, initializers) = (g.nodes.iter().map(|n| n.op.to_string()).collect(), g.inits.len());
-    let bytes = g.finish(&input, &outputs, &m);
-    Ok(OnnxExport { bytes, inputs: vec![input], outputs, ops, initializers, metadata: m })
+    match model {
+        ExportModel::V1(_) => m.retain(|k, _| !k.starts_with("folo.v2.")),
+        ExportModel::V2(model) => v2::add_metadata(&mut m, model, opts.decode),
+    }
+    Ok(g.finish(input, outputs, m))
 }
 
 #[cfg(test)]
