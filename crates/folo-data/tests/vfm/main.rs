@@ -10,19 +10,12 @@ use std::sync::Arc;
 use common::{TempDir, save_img, write, write_yolo_item};
 use folo_data::vfm::VfmStore;
 use folo_data::{
-    AugmentConfig, DataLoader, Dataset, Image, ImageFormat, LoaderConfig, Rng, TrainTransform, open,
+    AugmentConfig, Batch, DataLoader, Dataset, Image, ImageFormat, LoaderConfig, Rng, TrainTransform, open,
 };
 
-/// Writes a valid `.fvfm` v1 directory where each entry's `(grid_h, grid_w, channels)` float tensor
-/// is quantized with the specified positive `scale`.
-fn write_fvfm_bank(
-    dir: &Path,
-    grid_h: usize,
-    grid_w: usize,
-    channels: usize,
-    scale: f32,
-    records: &[(&str, Vec<f32>)],
-) {
+/// Write the fixture's square HWC grids in the quantized FVFM format.
+fn write_fvfm_bank(dir: &Path, side: usize, channels: usize, records: &[(&str, Vec<f32>)]) {
+    let (grid_h, grid_w, scale) = (side, side, 1.0f32 / 64.0);
     std::fs::create_dir_all(dir).unwrap();
     let elem_count = grid_h * grid_w * channels;
     let record_bytes = 4 + elem_count;
@@ -91,13 +84,271 @@ fn l2_norm4(x: [f32; 4]) -> [f32; 4] {
     [x[0] / n, x[1] / n, x[2] / n, x[3] / n]
 }
 
-fn cell_vec(target: &[f32], b: usize, c: usize, ph: usize, pw: usize, gy: usize, gx: usize) -> Vec<f32> {
-    let hw = ph * pw;
-    (0..c).map(|ch| target[(b * c + ch) * hw + gy * pw + gx]).collect()
+const DONOR_IDS: [u8; 4] = [32, 96, 160, 224];
+
+// Keep the training defaults for box filtering and the close-mosaic schedule.
+fn geometry_only() -> AugmentConfig {
+    AugmentConfig {
+        mosaic: 0.0,
+        mixup: 0.0,
+        copy_paste: 0.0,
+        hsv: [0.0; 3],
+        degrees: 0.0,
+        translate: 0.0,
+        scale: 0.0,
+        shear: 0.0,
+        fliplr: 0.0,
+        flipud: 0.0,
+        ..AugmentConfig::default()
+    }
 }
 
-fn cell_mask(mask: &[f32], b: usize, ph: usize, pw: usize, gy: usize, gx: usize) -> f32 {
-    mask[b * ph * pw + gy * pw + gx]
+fn mosaic() -> AugmentConfig {
+    AugmentConfig { mosaic: 1.0, translate: 0.1, scale: 0.2, fliplr: 0.5, ..geometry_only() }
+}
+
+fn first_batch(ds: &Arc<dyn Dataset>, cfg: LoaderConfig) -> Batch {
+    DataLoader::new(ds.clone(), cfg).unwrap().epoch(0).next().unwrap().unwrap()
+}
+
+// A square CHW feature map with one mask plane. All these oracles use four feature channels.
+struct Grid<'a> {
+    target: &'a [f32],
+    mask: &'a [f32],
+    side: usize,
+}
+
+impl Grid<'_> {
+    fn cell(&self, slot: usize, y: usize, x: usize) -> (f32, [f32; 4]) {
+        let area = self.side * self.side;
+        let index = y * self.side + x;
+        let vector = std::array::from_fn(|ch| self.target[(4 * slot + ch) * area + index]);
+        (self.mask[slot * area + index], vector)
+    }
+
+    fn assert_letterbox(&self, slot: usize, original: [u32; 2], id: f32) {
+        // The short edge occupies the middle half of a 128px canvas, with 32px padding on each side.
+        let wide = original == [256, 128];
+        if !wide {
+            assert_eq!(original, [128, 256]);
+        }
+        let n = self.side;
+        let normal = |i| (i as f32 + 0.5) / n as f32;
+        let padded = |i| ((i as f32 + 0.5) * (128 / n) as f32 - 32.0) / 64.0;
+        for y in 0..n {
+            for x in 0..n {
+                let (mask, got) = self.cell(slot, y, x);
+                let short_axis = if wide { y } else { x };
+                if !(n / 4..3 * n / 4).contains(&short_axis) {
+                    assert_eq!(mask, 0.0, "{original:?} padding at ({y},{x})");
+                    assert_eq!(got, [0.0; 4]);
+                    continue;
+                }
+                assert_eq!(mask, 1.0, "{original:?} active cell ({y},{x})");
+                let (u, v) = if wide { (normal(x), padded(y)) } else { (padded(x), normal(y)) };
+                let want = l2_norm4([0.5, u, v, id]);
+                for ch in 0..4 {
+                    assert!(
+                        (got[ch] - want[ch]).abs() < 1e-5,
+                        "{original:?} ({y},{x}) ch {ch}: got {} want {}",
+                        got[ch],
+                        want[ch]
+                    );
+                }
+            }
+        }
+    }
+
+    fn assert_flip(&self, other: &Grid<'_>, lr: bool, ud: bool) {
+        for y in 0..self.side {
+            for x in 0..self.side {
+                let src_y = if ud { self.side - 1 - y } else { y };
+                let src_x = if lr { self.side - 1 - x } else { x };
+                assert_eq!(other.cell(0, y, x), self.cell(0, src_y, src_x), "flip ({lr},{ud}) at ({y},{x})");
+            }
+        }
+    }
+}
+
+fn p5(batch: &Batch, side: usize) -> Grid<'_> {
+    assert_eq!(batch.vfm_shape, Some([batch.shape[0], 4, side, side]));
+    Grid { target: batch.vfm_target.as_ref().unwrap(), mask: batch.vfm_mask.as_ref().unwrap(), side }
+}
+
+fn p4(batch: &Batch, side: usize) -> Grid<'_> {
+    assert_eq!(batch.vfm_p4_shape, Some([batch.shape[0], 4, side, side]));
+    Grid { target: batch.vfm_p4_target.as_ref().unwrap(), mask: batch.vfm_p4_mask.as_ref().unwrap(), side }
+}
+
+fn flipped_batch(ds: &Arc<dyn Dataset>, store: &Arc<VfmStore>, dual: bool, lr: bool, ud: bool) -> Batch {
+    let (batch_size, seed, degrees) = if dual { (2, 23, 15.0) } else { (1, 19, 12.0) };
+    let aug = AugmentConfig {
+        degrees,
+        translate: 0.18,
+        scale: 0.2,
+        fliplr: if lr { 1.0 } else { 0.0 },
+        flipud: if ud { 1.0 } else { 0.0 },
+        ..geometry_only()
+    };
+    first_batch(
+        ds,
+        LoaderConfig {
+            batch_size,
+            imgsz: 128,
+            workers: 0,
+            shuffle: false,
+            seed,
+            augment: Some(aug),
+            vfm: Some(store.clone()),
+            vfm_p4: dual,
+            ..Default::default()
+        },
+    )
+}
+
+fn affine_batch(
+    ds: &Arc<dyn Dataset>,
+    aug: AugmentConfig,
+    workers: usize,
+    vfm: Option<Arc<VfmStore>>,
+    vfm_p4: bool,
+) -> Batch {
+    first_batch(
+        ds,
+        LoaderConfig {
+            batch_size: 4,
+            imgsz: 160,
+            workers,
+            shuffle: true,
+            seed: 42,
+            augment: Some(aug),
+            vfm,
+            vfm_p4,
+            ..Default::default()
+        },
+    )
+}
+
+fn assert_warp(batch: &Batch, grid: Grid<'_>, label: &str, stride: usize, minimum: usize) {
+    let mut checked = 0;
+    let mut saw_masked = false;
+    for b in 0..4 {
+        let rgb = |x: usize, y: usize| -> [f32; 3] {
+            std::array::from_fn(|c| batch.images[(b * 3 + c) * 160 * 160 + y * 160 + x])
+        };
+        for gy in 0..grid.side {
+            for gx in 0..grid.side {
+                let (mask, fv) = grid.cell(b, gy, gx);
+                if mask == 0.0 {
+                    saw_masked = true;
+                    assert_eq!(fv, [0.0; 4], "{label}: masked cell must be zero");
+                    continue;
+                }
+                assert_eq!(mask, 1.0);
+                let norm = fv.iter().map(|x| x * x).sum::<f32>().sqrt();
+                assert!((norm - 1.0).abs() < 1e-5, "{label}: unit norm violated ({norm})");
+                let inv_scale = 0.5 / fv[0];
+                let (u, v, id) = (fv[1] * inv_scale, fv[2] * inv_scale, fv[3] * inv_scale);
+                let (px, py) = (gx * stride + stride / 2, gy * stride + stride / 2);
+                let [r, g, blue] = rgb(px, py);
+                // Only the P4 mosaic excludes neighbours crossing a same-donor seam.
+                if stride == 16
+                    && (py - 1..=py + 1).any(|y| {
+                        (px - 1..=px + 1).any(|x| {
+                            let [nr, ng, nb] = rgb(x, y);
+                            (nr - r).abs() > 0.04 || (ng - g).abs() > 0.04 || (nb - blue).abs() > 0.015
+                        })
+                    })
+                {
+                    continue;
+                }
+                let distance = |i: usize| (DONOR_IDS[i] as f32 / 255.0 - blue).abs();
+                let nearest = (0..4).min_by(|&a, &b| distance(a).partial_cmp(&distance(b)).unwrap()).unwrap();
+                // Mixed donors, padding and clamped half-cell rims have no unique RGB oracle.
+                if distance(nearest) > 0.02 || !(0.08..=0.92).contains(&r) || !(0.08..=0.92).contains(&g) {
+                    continue;
+                }
+                let want_id = (nearest + 1) as f32 / 8.0;
+                assert!(
+                    (id - want_id).abs() < 1e-4,
+                    "{label} b={b} ({gy},{gx}): donor id mismatch got {id} want {want_id} (rgb={r:.3},{g:.3},{blue:.3})"
+                );
+                assert!(
+                    (u - r).abs() < 0.025 && (v - g).abs() < 0.025,
+                    "{label} b={b} ({gy},{gx}): (u,v) mismatch vfm=({u:.3},{v:.3}) rgb=({r:.3},{g:.3})"
+                );
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked >= minimum, "{label}: expected >= {minimum} interior cells, got {checked}");
+    if label == "non-mosaic-affine" {
+        assert!(saw_masked, "rotated/translated non-mosaic affine must produce masked OOB cells");
+    }
+}
+
+fn donor_bank(tmp: &TempDir, specs: [(u32, u32, &str); 4]) -> Arc<VfmStore> {
+    // Same four donor IDs in the image blue channel and on the 8x8 bilinear UV grid.
+    let dir = tmp.join("ds");
+    let names = ["img0.png", "img1.png", "img2.png", "img3.png"];
+    let records: [_; 4] = std::array::from_fn(|i| {
+        let (w, h, label) = specs[i];
+        save_img(
+            &uv_rgb_image(w, h, DONOR_IDS[i]),
+            &dir.join(format!("images/train/{}", names[i])),
+            ImageFormat::Png,
+        );
+        write(&dir.join(format!("labels/train/img{i}.txt")), label);
+        (names[i], linear_uv_feature(8, 8, (i + 1) as f32 / 8.0))
+    });
+    let bank = tmp.join("vfm");
+    write_fvfm_bank(&bank, 8, 4, &records);
+    Arc::new(VfmStore::open(&bank).unwrap())
+}
+
+fn letterboxed(ds: &Arc<dyn Dataset>, store: &Arc<VfmStore>, batch_size: usize, vfm_p4: bool) -> Batch {
+    first_batch(
+        ds,
+        LoaderConfig {
+            batch_size,
+            imgsz: 128,
+            workers: 0,
+            shuffle: false,
+            augment: Some(AugmentConfig::none()),
+            vfm: Some(store.clone()),
+            vfm_p4,
+            ..Default::default()
+        },
+    )
+}
+
+fn multiscale_epoch(
+    ds: &Arc<dyn Dataset>,
+    store: &Arc<VfmStore>,
+    imgsz: u32,
+    seed: u64,
+    vfm_p4: bool,
+    epoch: u32,
+) -> Vec<Batch> {
+    let load = |workers| {
+        let cfg = LoaderConfig {
+            batch_size: 2,
+            imgsz,
+            workers,
+            shuffle: false,
+            seed,
+            augment: Some(AugmentConfig::none()),
+            multi_scale: 0.25,
+            multi_scale_interval: 1,
+            vfm: Some(store.clone()),
+            vfm_p4,
+            ..Default::default()
+        };
+        DataLoader::new(ds.clone(), cfg).unwrap().epoch(epoch).map(|b| b.unwrap()).collect::<Vec<_>>()
+    };
+    let batches = load(0);
+    assert_eq!(batches, load(2), "multi-scale VFM worker parity (P4={vfm_p4}, epoch {epoch})");
+    batches
 }
 
 fn load_train_split(root: &Path) -> Arc<dyn Dataset> {
@@ -120,83 +371,17 @@ fn letterbox_alignment_square_and_non_square_padding_mask() {
         &bank_dir,
         4,
         4,
-        4,
-        1.0 / 64.0,
         &[("wide.png", linear_uv_feature(4, 4, 0.25)), ("tall.png", linear_uv_feature(4, 4, 0.75))],
     );
     let store = Arc::new(VfmStore::open(&bank_dir).unwrap());
     let ds = load_train_split(&ds_dir);
 
-    let cfg = LoaderConfig {
-        batch_size: 2,
-        imgsz: 128,
-        workers: 0,
-        shuffle: false,
-        augment: Some(AugmentConfig::none()),
-        vfm: Some(store),
-        ..LoaderConfig::default()
-    };
-    let loader = DataLoader::new(ds, cfg).unwrap();
-    let batch = loader.epoch(0).next().unwrap().unwrap();
+    let batch = letterboxed(&ds, &store, 2, false);
     assert_eq!(batch.vfm_shape, Some([2, 4, 4, 4]));
-    let tgt = batch.vfm_target.as_ref().unwrap();
-    let msk = batch.vfm_mask.as_ref().unwrap();
-
-    // Identify which slot holds wide (256x128) vs tall (128x256).
+    let grid = p5(&batch, 4);
     for (slot, meta) in batch.meta.iter().enumerate().take(2) {
-        let [ow, oh] = meta.orig_size;
-        if ow == 256 && oh == 128 {
-            // Wide -> resized to 128x64, pad_y = 32. P5 centers: cy = 16, 48, 80, 112.
-            for gy in 0..4 {
-                for gx in 0..4 {
-                    let m = cell_mask(msk, slot, 4, 4, gy, gx);
-                    let got = cell_vec(tgt, slot, 4, 4, 4, gy, gx);
-                    if gy == 0 || gy == 3 {
-                        assert_eq!(m, 0.0, "pad row {gy} must be masked");
-                        assert!(got.iter().all(|&x| x == 0.0));
-                    } else {
-                        assert_eq!(m, 1.0, "active cell ({gy},{gx}) must be valid");
-                        let u = (gx as f32 + 0.5) / 4.0;
-                        let v = ((gy as f32 + 0.5) * 32.0 - 32.0) / 64.0;
-                        let want = l2_norm4([0.5, u, v, 0.25]);
-                        for c in 0..4 {
-                            assert!(
-                                (got[c] - want[c]).abs() < 1e-5,
-                                "wide ({gy},{gx}) ch {c}: got {} want {}",
-                                got[c],
-                                want[c]
-                            );
-                        }
-                    }
-                }
-            }
-        } else {
-            assert_eq!([ow, oh], [128, 256]);
-            // Tall -> resized to 64x128, pad_x = 32. P5 centers: cx = 16, 48, 80, 112.
-            for gy in 0..4 {
-                for gx in 0..4 {
-                    let m = cell_mask(msk, slot, 4, 4, gy, gx);
-                    let got = cell_vec(tgt, slot, 4, 4, 4, gy, gx);
-                    if gx == 0 || gx == 3 {
-                        assert_eq!(m, 0.0, "pad col {gx} must be masked");
-                        assert!(got.iter().all(|&x| x == 0.0));
-                    } else {
-                        assert_eq!(m, 1.0);
-                        let u = ((gx as f32 + 0.5) * 32.0 - 32.0) / 64.0;
-                        let v = (gy as f32 + 0.5) / 4.0;
-                        let want = l2_norm4([0.5, u, v, 0.75]);
-                        for c in 0..4 {
-                            assert!(
-                                (got[c] - want[c]).abs() < 1e-5,
-                                "tall ({gy},{gx}) ch {c}: got {} want {}",
-                                got[c],
-                                want[c]
-                            );
-                        }
-                    }
-                }
-            }
-        }
+        let id = if meta.orig_size == [256, 128] { 0.25 } else { 0.75 };
+        grid.assert_letterbox(slot, meta.orig_size, id);
     }
 }
 
@@ -209,66 +394,15 @@ fn fliplr_and_flipud_mirror_vfm_grid_and_mask_bit_exact() {
     write(&ds_dir.join("labels/train/a.txt"), "0 0.3 0.4 0.2 0.2\n");
 
     let bank_dir = tmp.join("vfm");
-    write_fvfm_bank(&bank_dir, 4, 4, 4, 1.0 / 64.0, &[("a.png", linear_uv_feature(4, 4, 0.5))]);
+    write_fvfm_bank(&bank_dir, 4, 4, &[("a.png", linear_uv_feature(4, 4, 0.5))]);
     let store = Arc::new(VfmStore::open(&bank_dir).unwrap());
     let ds = load_train_split(&ds_dir);
 
     // Non-trivial affine translation creates asymmetric mask so flip symmetry checks both mask & features.
-    let base_aug = AugmentConfig {
-        mosaic: 0.0,
-        mixup: 0.0,
-        copy_paste: 0.0,
-        hsv: [0.0; 3],
-        degrees: 12.0,
-        translate: 0.18,
-        scale: 0.2,
-        shear: 0.0,
-        fliplr: 0.0,
-        flipud: 0.0,
-        ..AugmentConfig::default()
-    };
-    let run = |fliplr: f32, flipud: f32| {
-        let mut aug = base_aug;
-        aug.fliplr = fliplr;
-        aug.flipud = flipud;
-        let loader = DataLoader::new(
-            ds.clone(),
-            LoaderConfig {
-                batch_size: 1,
-                imgsz: 128,
-                workers: 0,
-                shuffle: false,
-                seed: 19,
-                augment: Some(aug),
-                vfm: Some(store.clone()),
-                ..LoaderConfig::default()
-            },
-        )
-        .unwrap();
-        loader.epoch(0).next().unwrap().unwrap()
-    };
-
-    let b_none = run(0.0, 0.0);
-    let b_lr = run(1.0, 0.0);
-    let b_ud = run(0.0, 1.0);
-    let b_both = run(1.0, 1.0);
-
-    let (t0, m0) = (b_none.vfm_target.as_ref().unwrap(), b_none.vfm_mask.as_ref().unwrap());
-    let (tlr, mlr) = (b_lr.vfm_target.as_ref().unwrap(), b_lr.vfm_mask.as_ref().unwrap());
-    let (tud, mud) = (b_ud.vfm_target.as_ref().unwrap(), b_ud.vfm_mask.as_ref().unwrap());
-    let (tbb, mbb) = (b_both.vfm_target.as_ref().unwrap(), b_both.vfm_mask.as_ref().unwrap());
-
-    for gy in 0..4 {
-        for gx in 0..4 {
-            assert_eq!(cell_mask(mlr, 0, 4, 4, gy, gx), cell_mask(m0, 0, 4, 4, gy, 3 - gx));
-            assert_eq!(cell_vec(tlr, 0, 4, 4, 4, gy, gx), cell_vec(t0, 0, 4, 4, 4, gy, 3 - gx));
-
-            assert_eq!(cell_mask(mud, 0, 4, 4, gy, gx), cell_mask(m0, 0, 4, 4, 3 - gy, gx));
-            assert_eq!(cell_vec(tud, 0, 4, 4, 4, gy, gx), cell_vec(t0, 0, 4, 4, 4, 3 - gy, gx));
-
-            assert_eq!(cell_mask(mbb, 0, 4, 4, gy, gx), cell_mask(m0, 0, 4, 4, 3 - gy, 3 - gx));
-            assert_eq!(cell_vec(tbb, 0, 4, 4, 4, gy, gx), cell_vec(t0, 0, 4, 4, 4, 3 - gy, 3 - gx));
-        }
+    let base = flipped_batch(&ds, &store, false, false, false);
+    for (lr, ud) in [(true, false), (false, true), (true, true)] {
+        let other = flipped_batch(&ds, &store, false, lr, ud);
+        p5(&base, 4).assert_flip(&p5(&other, 4), lr, ud);
     }
 }
 
@@ -278,23 +412,7 @@ fn random_affine_and_mosaic4_match_warped_rgb_coordinates_and_worker_determinism
     let ds_dir = tmp.join("ds");
     write(&ds_dir.join("data.yaml"), "path: .\ntrain: images/train\nnames:\n  0: obj\n");
 
-    let ids = [32u8, 96, 160, 224];
-    let mut bank_records = Vec::new();
-    for (i, &id_b) in ids.iter().enumerate() {
-        let name = format!("img{i}.png");
-        // Use 8x8 linear grid so interior bilinear ramp matches pixel coords tightly across rotations.
-        save_img(
-            &uv_rgb_image(160, 160, id_b),
-            &ds_dir.join(format!("images/train/{name}")),
-            ImageFormat::Png,
-        );
-        write(&ds_dir.join(format!("labels/train/img{i}.txt")), "0 0.5 0.5 0.3 0.3\n");
-        bank_records.push((name, linear_uv_feature(8, 8, (i + 1) as f32 / 8.0)));
-    }
-    let bank_dir = tmp.join("vfm");
-    let refs: Vec<(&str, Vec<f32>)> = bank_records.iter().map(|(n, v)| (n.as_str(), v.clone())).collect();
-    write_fvfm_bank(&bank_dir, 8, 8, 4, 1.0 / 64.0, &refs);
-    let store = Arc::new(VfmStore::open(&bank_dir).unwrap());
+    let store = donor_bank(&tmp, [(160, 160, "0 0.5 0.5 0.3 0.3\n"); 4]);
     let ds = load_train_split(&ds_dir);
 
     // Check 3 geometric regimes:
@@ -305,73 +423,21 @@ fn random_affine_and_mosaic4_match_warped_rgb_coordinates_and_worker_determinism
         (
             "non-mosaic-affine",
             AugmentConfig {
-                mosaic: 0.0,
-                mixup: 0.0,
-                copy_paste: 0.0,
-                hsv: [0.0; 3],
                 degrees: 25.0,
                 translate: 0.15,
                 scale: 0.25,
                 shear: 6.0,
                 fliplr: 0.5,
-                flipud: 0.0,
-                ..AugmentConfig::default()
+                ..geometry_only()
             },
         ),
-        (
-            "mosaic-axis-aligned",
-            AugmentConfig {
-                mosaic: 1.0,
-                mixup: 0.0,
-                copy_paste: 0.0,
-                hsv: [0.0; 3],
-                degrees: 0.0,
-                translate: 0.1,
-                scale: 0.2,
-                shear: 0.0,
-                fliplr: 0.5,
-                flipud: 0.0,
-                ..AugmentConfig::default()
-            },
-        ),
-        (
-            "mosaic-rotated",
-            AugmentConfig {
-                mosaic: 1.0,
-                mixup: 0.0,
-                copy_paste: 0.0,
-                hsv: [0.0; 3],
-                degrees: 20.0,
-                translate: 0.1,
-                scale: 0.2,
-                shear: 4.0,
-                fliplr: 0.5,
-                flipud: 0.5,
-                ..AugmentConfig::default()
-            },
-        ),
+        ("mosaic-axis-aligned", mosaic()),
+        ("mosaic-rotated", AugmentConfig { degrees: 20.0, shear: 4.0, flipud: 0.5, ..mosaic() }),
     ];
-
     for (label, aug) in regimes {
-        let make = |workers, vfm: Option<Arc<VfmStore>>| {
-            DataLoader::new(
-                ds.clone(),
-                LoaderConfig {
-                    batch_size: 4,
-                    imgsz: 160,
-                    workers,
-                    shuffle: true,
-                    seed: 42,
-                    augment: Some(aug),
-                    vfm,
-                    ..LoaderConfig::default()
-                },
-            )
-            .unwrap()
-        };
-        let b_plain = make(0, None).epoch(0).next().unwrap().unwrap();
-        let b_w0 = make(0, Some(store.clone())).epoch(0).next().unwrap().unwrap();
-        let b_w2 = make(2, Some(store.clone())).epoch(0).next().unwrap().unwrap();
+        let b_plain = affine_batch(&ds, aug, 0, None, false);
+        let b_w0 = affine_batch(&ds, aug, 0, Some(store.clone()), false);
+        let b_w2 = affine_batch(&ds, aug, 2, Some(store.clone()), false);
 
         // Zero RNG perturbation: images, targets, and meta must be bit-identical with/without VFM!
         assert_eq!(b_w0.images, b_plain.images, "{label}: images diverged with VFM");
@@ -383,76 +449,7 @@ fn random_affine_and_mosaic4_match_warped_rgb_coordinates_and_worker_determinism
         assert_eq!(b_w0.vfm_shape, Some([4, 4, 5, 5]));
         assert_eq!(b_w0.vfm_target, b_w2.vfm_target, "{label}: worker mismatch in vfm_target");
         assert_eq!(b_w0.vfm_mask, b_w2.vfm_mask, "{label}: worker mismatch in vfm_mask");
-
-        let tgt = b_w0.vfm_target.as_ref().unwrap();
-        let msk = b_w0.vfm_mask.as_ref().unwrap();
-        let s = 160usize;
-        let hw = s * s;
-        let mut valid_checked = 0usize;
-        let mut saw_masked = false;
-
-        for b in 0..4 {
-            for gy in 0..5 {
-                for gx in 0..5 {
-                    let m = cell_mask(msk, b, 5, 5, gy, gx);
-                    let fv = cell_vec(tgt, b, 4, 5, 5, gy, gx);
-                    if m == 0.0 {
-                        saw_masked = true;
-                        assert!(fv.iter().all(|&x| x == 0.0), "{label}: masked cell must be zero");
-                        continue;
-                    }
-                    assert_eq!(m, 1.0);
-                    let norm = fv.iter().map(|x| x * x).sum::<f32>().sqrt();
-                    assert!((norm - 1.0).abs() < 1e-5, "{label}: unit norm violated ({norm})");
-
-                    // Recover unnormalized (u, v, id_val) using ch0 == 0.5 prior to L2 norm.
-                    let inv_scale = 0.5 / fv[0];
-                    let u_vfm = fv[1] * inv_scale;
-                    let v_vfm = fv[2] * inv_scale;
-                    let id_vfm = fv[3] * inv_scale;
-
-                    // Sample warped RGB pixel at the exact P5 cell center `(gx*32 + 16, gy*32 + 16)`.
-                    let px = gx * 32 + 16;
-                    let py = gy * 32 + 16;
-                    let r = b_w0.images[(b * 3) * hw + py * s + px];
-                    let g = b_w0.images[(b * 3 + 1) * hw + py * s + px];
-                    let bl = b_w0.images[(b * 3 + 2) * hw + py * s + px];
-
-                    // Skip pixels right on a donor seam or gray pad edge (where 2x2 RGB bilinear mixes two donors).
-                    let nearest_id = ids
-                        .iter()
-                        .enumerate()
-                        .min_by(|(_, a), (_, b)| {
-                            ((**a as f32 / 255.0) - bl)
-                                .abs()
-                                .partial_cmp(&((**b as f32 / 255.0) - bl).abs())
-                                .unwrap()
-                        })
-                        .unwrap();
-                    if ((*nearest_id.1 as f32 / 255.0) - bl).abs() > 0.02 {
-                        continue;
-                    }
-                    // Skip outer half-cell clamping rim (`[0.0625, 0.9375]`) where grid clamping clips u/v.
-                    if !(0.08..=0.92).contains(&r) || !(0.08..=0.92).contains(&g) {
-                        continue;
-                    }
-                    let want_id = (nearest_id.0 + 1) as f32 / 8.0;
-                    assert!(
-                        (id_vfm - want_id).abs() < 1e-4,
-                        "{label} b={b} ({gy},{gx}): donor id mismatch got {id_vfm} want {want_id} (rgb={r:.3},{g:.3},{bl:.3})"
-                    );
-                    assert!(
-                        (u_vfm - r).abs() < 0.025 && (v_vfm - g).abs() < 0.025,
-                        "{label} b={b} ({gy},{gx}): (u,v) mismatch vfm=({u_vfm:.3},{v_vfm:.3}) rgb=({r:.3},{g:.3})"
-                    );
-                    valid_checked += 1;
-                }
-            }
-        }
-        assert!(valid_checked >= 15, "{label}: expected >= 15 interior cells checked, got {valid_checked}");
-        if label == "non-mosaic-affine" {
-            assert!(saw_masked, "rotated/translated non-mosaic affine must produce masked OOB cells");
-        }
+        assert_warp(&b_w0, p5(&b_w0, 5), label, 32, 15);
     }
 }
 
@@ -467,45 +464,25 @@ fn mixup_and_copy_paste_vfm_blending_and_missing_donor_masking() {
     write_yolo_item(&ds_dir, "train", "b.png", 128, 128, [200, 180, 160], Some("0 0.75 0.75 0.45 0.45\n"));
     let ds = load_train_split(&ds_dir);
 
-    let uniform = |v: [f32; 4]| {
-        let mut out = Vec::with_capacity(4 * 4 * 4);
-        for _ in 0..16 {
-            out.extend_from_slice(&v);
-        }
-        out
-    };
+    let uniform = |v: [f32; 4]| v.repeat(16);
     let bank_both = tmp.join("vfm_both");
     write_fvfm_bank(
         &bank_both,
         4,
         4,
-        4,
-        1.0 / 64.0,
         &[("a.png", uniform([1.0, 0.0, 0.0, 0.0])), ("b.png", uniform([0.0, 1.0, 0.0, 0.0]))],
     );
     let bank_only_a = tmp.join("vfm_a");
-    write_fvfm_bank(&bank_only_a, 4, 4, 4, 1.0 / 64.0, &[("a.png", uniform([1.0, 0.0, 0.0, 0.0]))]);
+    write_fvfm_bank(&bank_only_a, 4, 4, &[("a.png", uniform([1.0, 0.0, 0.0, 0.0]))]);
     let bank_none = tmp.join("vfm_none");
-    write_fvfm_bank(&bank_none, 4, 4, 4, 1.0 / 64.0, &[("other.png", uniform([0.0, 0.0, 1.0, 0.0]))]);
+    write_fvfm_bank(&bank_none, 4, 4, &[("other.png", uniform([0.0, 0.0, 1.0, 0.0]))]);
 
     let store_both = Arc::new(VfmStore::open(&bank_both).unwrap());
     let store_a = Arc::new(VfmStore::open(&bank_only_a).unwrap());
     let store_none = Arc::new(VfmStore::open(&bank_none).unwrap());
 
     // 1. Mixup: search deterministic seeds until sample 0 mixes with sample 1 (a + b).
-    let mix_aug = AugmentConfig {
-        mosaic: 0.0,
-        mixup: 1.0,
-        copy_paste: 0.0,
-        hsv: [0.0; 3],
-        degrees: 0.0,
-        translate: 0.0,
-        scale: 0.0,
-        shear: 0.0,
-        fliplr: 0.0,
-        flipud: 0.0,
-        ..AugmentConfig::default()
-    };
+    let mix_aug = AugmentConfig { mixup: 1.0, ..geometry_only() };
     let tf = TrainTransform::train(128, mix_aug, 0, 10);
     let mut verified_both_mix = false;
     for seed in 0..32u64 {
@@ -545,19 +522,7 @@ fn mixup_and_copy_paste_vfm_blending_and_missing_donor_masking() {
 
     // 2. Copy-paste: box from `b.png` pasted onto bottom-right of `a.png` transfers `b.png`'s VFM vector
     //    (or masks it out when `b.png` is missing from `VfmStore`).
-    let cp_aug = AugmentConfig {
-        mosaic: 0.0,
-        mixup: 0.0,
-        copy_paste: 1.0,
-        hsv: [0.0; 3],
-        degrees: 0.0,
-        translate: 0.0,
-        scale: 0.0,
-        shear: 0.0,
-        fliplr: 0.0,
-        flipud: 0.0,
-        ..AugmentConfig::default()
-    };
+    let cp_aug = AugmentConfig { copy_paste: 1.0, ..geometry_only() };
     let tf_cp = TrainTransform::train(128, cp_aug, 0, 10);
     let mut verified_cp = false;
     for seed in 0..32u64 {
@@ -622,8 +587,6 @@ fn multi_scale_480_640_800_and_multi_dir_vfm_store() {
         &bank_a,
         4,
         4,
-        4,
-        1.0 / 64.0,
         &[
             ("train2017/im0.png", linear_uv_feature(4, 4, 0.125)),
             ("im1.png", linear_uv_feature(4, 4, 0.25)),
@@ -634,14 +597,12 @@ fn multi_scale_480_640_800_and_multi_dir_vfm_store() {
         &bank_b,
         4,
         4,
-        4,
-        1.0 / 64.0,
         &[
             ("unlabeled2017/im3.png", linear_uv_feature(4, 4, 0.5)),
             ("im4.png", linear_uv_feature(4, 4, 0.625)),
         ],
     );
-    write_fvfm_bank(&bank_bad, 4, 4, 8, 1.0 / 64.0, &[("im5.png", vec![0.0; 4 * 4 * 8])]);
+    write_fvfm_bank(&bank_bad, 4, 8, &[("im5.png", vec![0.0; 4 * 4 * 8])]);
 
     // Multi-dir with mismatched channels fails cleanly.
     let bad_spec = format!("{},{}", bank_a.display(), bank_bad.display());
@@ -671,30 +632,10 @@ fn multi_scale_480_640_800_and_multi_dir_vfm_store() {
     assert!(bad_loader.is_err());
 
     // Multi-scale around 640 with multi_scale = 0.25 covers [480, 800] (P5 grids 15x15..25x25).
-    let make = |workers| {
-        DataLoader::new(
-            ds.clone(),
-            LoaderConfig {
-                batch_size: 2,
-                imgsz: 640,
-                workers,
-                shuffle: false,
-                seed: 7,
-                augment: Some(AugmentConfig::none()),
-                multi_scale: 0.25,
-                multi_scale_interval: 1,
-                vfm: Some(store.clone()),
-                ..LoaderConfig::default()
-            },
-        )
-        .unwrap()
-    };
     let mut seen_p5 = std::collections::BTreeSet::new();
     let mut saw_missing_slot = false;
     for ep in 0..4u32 {
-        let w0: Vec<_> = make(0).epoch(ep).map(|b| b.unwrap()).collect();
-        let w2: Vec<_> = make(2).epoch(ep).map(|b| b.unwrap()).collect();
-        assert_eq!(w0, w2, "multi-scale VFM must be bit-identical across workers (epoch {ep})");
+        let w0 = multiscale_epoch(&ds, &store, 640, 7, false, ep);
         for batch in &w0 {
             let [n, _, h, w] = batch.shape;
             assert_eq!(h % 32, 0);

@@ -1,9 +1,13 @@
+#[path = "common/sequence.rs"]
+mod sequence;
+
 use folo_data::world::{
     ActionSpace, DoneFlag, EpisodeTransitions, FlipActionMap, FrameNormalize, InMemoryEpisode,
-    InMemoryWorldDataset, ResizeMode, SequenceAugmentConfig, SequenceBatch, SequenceLoader,
-    SequenceLoaderConfig, StartPadding, WindowSampling,
+    InMemoryWorldDataset, ResizeMode, SequenceAugmentConfig, SequenceLoader, SequenceLoaderConfig,
+    StartPadding, WindowSampling,
 };
 use folo_data::{CacheMode, Image, Split};
+use sequence::{assert_batches_bit_exact, collect_epoch, load_epoch};
 use std::sync::Arc;
 
 fn make_dataset(lengths: &[usize]) -> Arc<InMemoryWorldDataset> {
@@ -47,36 +51,6 @@ fn make_dataset(lengths: &[usize]) -> Arc<InMemoryWorldDataset> {
     })
 }
 
-fn collect_epoch(loader: &SequenceLoader, epoch: u32) -> Vec<SequenceBatch> {
-    loader.epoch(epoch).map(|b| b.unwrap()).collect()
-}
-
-fn assert_batches_bit_exact(a: &[SequenceBatch], b: &[SequenceBatch], ctx: &str) {
-    assert_eq!(a.len(), b.len(), "{ctx}: batch count");
-    for (bi, (ba, bb)) in a.iter().zip(b).enumerate() {
-        let eq_f32 = |x: &[f32], y: &[f32], label: &str| {
-            assert_eq!(x.len(), y.len(), "{ctx} batch {bi} {label} len");
-            assert!(
-                x.iter().zip(y).all(|(p, q)| p.to_bits() == q.to_bits()),
-                "{ctx} batch {bi} {label} bit mismatch"
-            );
-        };
-        assert_eq!(
-            (ba.shape, &ba.frames_u8, &ba.actions_discrete),
-            (bb.shape, &bb.frames_u8, &bb.actions_discrete),
-            "{ctx} batch {bi}"
-        );
-        eq_f32(&ba.frames, &bb.frames, "f32");
-        eq_f32(&ba.actions_continuous, &bb.actions_continuous, "continuous action");
-        eq_f32(&ba.rewards, &bb.rewards, "reward");
-        assert_eq!(
-            (&ba.dones, &ba.frame_mask, &ba.step_mask, &ba.meta),
-            (&bb.dones, &bb.frame_mask, &bb.step_mask, &bb.meta),
-            "{ctx} batch {bi}"
-        );
-    }
-}
-
 #[test]
 fn deterministic_bit_exact_across_worker_counts() {
     let ds = make_dataset(&[8, 6, 10, 7]);
@@ -103,14 +77,10 @@ fn deterministic_bit_exact_across_worker_counts() {
             seed: 12345,
             ..Default::default()
         };
-        let ref_batches = collect_epoch(&SequenceLoader::new(ds.clone(), base_cfg.clone()).unwrap(), 2);
+        let ref_batches = load_epoch(ds.clone(), base_cfg.clone(), 2);
         assert!(!ref_batches.is_empty());
         for workers in 1..=16usize {
-            let got = collect_epoch(
-                &SequenceLoader::new(ds.clone(), SequenceLoaderConfig { workers, ..base_cfg.clone() })
-                    .unwrap(),
-                2,
-            );
+            let got = load_epoch(ds.clone(), SequenceLoaderConfig { workers, ..base_cfg.clone() }, 2);
             assert_batches_bit_exact(
                 &ref_batches,
                 &got,
@@ -177,8 +147,8 @@ fn stride_padding_continuous_flip_center_crop_and_drop_last() {
         seed: 7,
         ..Default::default()
     };
-    let b0 = collect_epoch(&SequenceLoader::new(ds.clone(), cfg.clone()).unwrap(), 0);
-    let b4 = collect_epoch(&SequenceLoader::new(ds, SequenceLoaderConfig { workers: 4, ..cfg }).unwrap(), 0);
+    let b0 = load_epoch(ds.clone(), cfg.clone(), 0);
+    let b4 = load_epoch(ds, SequenceLoaderConfig { workers: 4, ..cfg }, 0);
     assert_batches_bit_exact(&b0, &b4, "stride=2 padded continuous workers 0 vs 4");
     assert!(b0.iter().all(|b| b.len() == 3), "drop_last must drop incomplete trailing batch");
     assert_eq!((&b0[0].frame_mask[0..5], &b0[0].step_mask[0..4]), (&[0, 0, 1, 1, 1][..], &[0, 0, 1, 1][..]));
@@ -204,20 +174,16 @@ fn start_padding_modes_and_masks() {
         ..Default::default()
     };
 
-    let loader_none = SequenceLoader::new(
-        ds.clone(),
-        SequenceLoaderConfig { start_padding: StartPadding::None, ..base.clone() },
-    )
-    .unwrap();
-    assert_eq!(loader_none.windows_per_epoch(), 2);
-    let b_none = collect_epoch(&loader_none, 0).pop().unwrap();
+    let padded_batch = |cfg, windows| {
+        let loader = SequenceLoader::new(ds.clone(), cfg).unwrap();
+        assert_eq!(loader.windows_per_epoch(), windows);
+        collect_epoch(&loader, 0).pop().unwrap()
+    };
+    let b_none = padded_batch(SequenceLoaderConfig { start_padding: StartPadding::None, ..base.clone() }, 2);
     assert!(b_none.frame_mask.iter().all(|&m| m == 1) && b_none.step_mask.iter().all(|&m| m == 1));
     assert_eq!((b_none.meta[0].padded_prefix, b_none.meta[0].start_frame), (0, 0));
 
-    let loader_rep =
-        SequenceLoader::new(ds.clone(), SequenceLoaderConfig { u8_frames: true, ..base.clone() }).unwrap();
-    assert_eq!(loader_rep.windows_per_epoch(), 4);
-    let b_rep = collect_epoch(&loader_rep, 0).pop().unwrap();
+    let b_rep = padded_batch(SequenceLoaderConfig { u8_frames: true, ..base.clone() }, 4);
     assert_eq!(
         (&b_rep.frame_mask[0..t_len], &b_rep.step_mask[0..t_len - 1], b_rep.meta[0].padded_prefix),
         (&[0, 0, 1, 1, 1][..], &[0, 0, 1, 1][..], 2)
@@ -228,16 +194,14 @@ fn start_padding_modes_and_masks() {
         (f0_slice, f0_slice)
     );
 
-    let loader_zero = SequenceLoader::new(
-        ds,
+    let b_zero = padded_batch(
         SequenceLoaderConfig {
             start_padding: StartPadding::Zero,
             normalize: FrameNormalize::NegOneToOne,
             ..base
         },
-    )
-    .unwrap();
-    let b_zero = collect_epoch(&loader_zero, 0).pop().unwrap();
+        4,
+    );
     assert_eq!(&b_zero.frame_mask[0..t_len], &[0, 0, 1, 1, 1]);
     assert!(b_zero.frames[0..2 * 3 * plane].iter().all(|&v| v == 0.0));
 }
