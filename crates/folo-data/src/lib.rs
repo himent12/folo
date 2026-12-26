@@ -123,6 +123,9 @@ pub use loader::{
 };
 pub use ram_cache::{CacheMode, RAM_CACHE_SHARE, ram_cache_bytes, ram_cache_bytes_rect};
 pub use rng::{Rng, mix_seed, splitmix64};
+// Shared with folo-ffi for raw detector frames. Keep the SIMD implementation private.
+#[doc(hidden)]
+pub use simd::planar::rgba_to_rgb;
 pub use split::{
     SplitConfig, SplitIndices, split_dataset, split_file_dataset, split_indices, stratified_indices,
     write_split,

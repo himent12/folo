@@ -149,6 +149,64 @@ def _pixels(norm: MemoryImageSource) -> bytes:
 
 
 class TestImageNormalization(unittest.TestCase):
+    def test_bgra_swaps_only_red_and_blue_and_skips_padding(self) -> None:
+        width, height = 17, 3
+        row = width * 4
+        pixels = bytes((i * 73 + 19) % 256 for i in range(row * height))
+        expected = bytes(pixels[i + c] for i in range(0, len(pixels), 4) for c in (2, 1, 0, 3))
+        for stride, extra in ((0, 0), (row, 5), (row + 7, 0), (row + 7, 7)):
+            gap = bytes(max(0, stride - row))
+            packed = gap.join(pixels[i : i + row] for i in range(0, len(pixels), row))
+            raw = bytearray(b"!" + packed + bytes(extra))
+            buf = memoryview(raw)[1:]
+            norm = normalize_source((buf, width, height, 4, stride), bgr=True)
+            assert isinstance(norm, MemoryImageSource)
+            self.assertEqual((norm.width, norm.height, norm.channels, norm.stride_bytes), (width, height, 4, 0))
+            self.assertEqual(ctypes.string_at(norm.ptr, norm.data_len), expected)
+            self.assertEqual(buf, packed + bytes(extra))
+            with self.assertRaises(FoloInvalidImageError):
+                normalize_source((packed[:-1], width, height, 4, stride), bgr=True)
+        with self.assertRaises(FoloInvalidImageError):
+            normalize_source((pixels + b"!", width, height, 4), bgr=True)
+
+        # Temporary memoryviews must be released even when a bytearray fails validation.
+        short_buf = bytearray(pixels[:-1])
+        try:
+            normalize_source((short_buf, width, height, 4), bgr=True)
+        except FoloInvalidImageError:
+            short_buf.append(0)
+        else:
+            self.fail("expected FoloInvalidImageError for short BGRA bytearray")
+
+    def test_bgra_array_buffers_and_fallbacks(self) -> None:
+        raw = bytearray(range(24))
+        shape = (2, 3, 4)
+        # A duck array without a buffer must still use its array-interface pointer.
+        # The buffer protocol can describe a flat byte stream while the array
+        # interface describes the same storage as an HWC image.
+        class FlatArray(bytearray):
+            pass
+
+        flat = FlatArray(raw)
+        flat.__array_interface__ = _FakeArray(flat, shape).__array_interface__
+        sources = [_FakeArray(raw, shape, "|u1"), flat]
+        try:
+            import numpy as np  # type: ignore[import-not-found]
+        except ImportError:
+            pass
+        else:
+            packed = np.frombuffer(bytes(raw), dtype=np.uint8).reshape(shape)
+            sliced = np.frombuffer(b"!" + bytes(raw), dtype=np.uint8)[1:].reshape(shape)
+            padded = np.pad(packed, ((0, 0), (0, 1), (0, 0)))[:, :3, :]
+            sources.extend([packed, sliced, padded])
+        expected = bytes(raw[i + c] for i in range(0, len(raw), 4) for c in (2, 1, 0, 3))
+        for source in sources:
+            norm = normalize_source(source, bgr=True)
+            assert isinstance(norm, MemoryImageSource)
+            self.assertEqual(ctypes.string_at(norm.ptr, norm.data_len), expected)
+        # Fallback path must release the temporary memoryview before returning.
+        flat.append(0)
+
     def test_file_raw_tuple_duck_array_and_duck_pil(self) -> None:
         src_path = normalize_source("photo.jpg")
         self.assertIsInstance(src_path, FileImageSource)

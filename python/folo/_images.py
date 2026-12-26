@@ -106,20 +106,20 @@ def _swap_bgr_bytes(
     height: int,
     channels: int,
     stride_bytes: int,
-) -> bytes:
-    """Swaps channel 0 and channel 2 (BGR/BGRA -> RGB/RGBA) into a tightly packed ``bytes`` buffer."""
-    mv = memoryview(raw).cast("B")
-    row_bytes, stride = _check_buffer_len(len(mv), width, height, channels, stride_bytes, bgr=True)
-    if stride == row_bytes:
-        out = bytearray(mv[:height * row_bytes])
-    else:
-        out = bytearray(height * row_bytes)
-        for y in range(height):
-            start = y * row_bytes
-            out[start:start + row_bytes] = mv[y * stride:y * stride + row_bytes]
+) -> bytearray:
+    """Swaps channel 0 and channel 2 (BGR/BGRA -> RGB/RGBA) into a tightly packed buffer."""
+    with memoryview(raw) as base, base.cast("B") as mv:
+        row_bytes, stride = _check_buffer_len(len(mv), width, height, channels, stride_bytes, bgr=True)
+        if stride == row_bytes:
+            out = bytearray(mv[: height * row_bytes])
+        else:
+            out = bytearray(height * row_bytes)
+            for y in range(height):
+                start = y * row_bytes
+                out[start : start + row_bytes] = mv[y * stride : y * stride + row_bytes]
     # Once packed, swap red and blue across the whole image. Green and alpha stay in place.
     out[::channels], out[2::channels] = out[2::channels], out[::channels]
-    return bytes(out)
+    return out
 
 
 def _buffer_to_memory_source(
@@ -217,6 +217,18 @@ def _normalize_array_interface(source: Any, *, bgr: bool) -> MemoryImageSource:
             and strides[0] >= row_bytes
         ):
             row_stride = strides[0]
+
+    # A packed BGRA array can use the same swap as raw buffers, avoiding an
+    # advanced-indexing copy followed by another copy into C order.
+    if bgr and channels == 4 and valid_ptr is not None and strides is None and offset == 0:
+        try:
+            pixels = memoryview(source)
+        except (TypeError, ValueError, BufferError):
+            pass  # Duck arrays may only implement __array_interface__.
+        else:
+            with pixels:
+                if pixels.c_contiguous and pixels.itemsize == 1 and pixels.shape == shape:
+                    return _buffer_to_memory_source(pixels, width, height, channels, 0, bgr=True)
 
     view = None
     if valid_ptr is not None and row_stride is not None:

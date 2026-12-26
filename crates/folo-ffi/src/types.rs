@@ -422,13 +422,13 @@ pub(crate) unsafe fn image_from_view(view: &FoloImageView) -> FfiResult<Image> {
         out
     } else {
         let mut out = vec![0u8; rgb_len];
-        for y in 0..h {
-            let row_in = &src[y * stride..y * stride + row_bytes];
-            let row_out = &mut out[y * w * 3..(y + 1) * w * 3];
-            for (px_in, px_out) in row_in.as_chunks::<4>().0.iter().zip(row_out.as_chunks_mut::<3>().0) {
-                px_out[0] = px_in[0];
-                px_out[1] = px_in[1];
-                px_out[2] = px_in[2];
+        if stride == row_bytes {
+            // An explicit stride permits extra bytes after the image.
+            folo_data::rgba_to_rgb(&src[..h * row_bytes], &mut out);
+        } else {
+            // The last row need not include its padding.
+            for (row_in, row_out) in src.chunks(stride).zip(out.chunks_exact_mut(w * 3)) {
+                folo_data::rgba_to_rgb(&row_in[..row_bytes], row_out);
             }
         }
         out
@@ -443,6 +443,47 @@ mod tests {
     use crate::error::FoloStatus;
 
     #[test]
+    fn rgba_views_match_scalar_across_vector_tails_and_row_padding() {
+        for h in [1, 3] {
+            for w in 1..=33 {
+                let row = w * 4;
+                for (stride_bytes, extra) in [(0, 0), (row, 5), (row + 7, 0), (row + 7, 7)] {
+                    let stride = stride_bytes.max(row);
+                    let required = (h - 1) * stride + row;
+                    // Offset the first pixel by a byte and vary all channels, including alpha.
+                    let buf: Vec<u8> = (0..=required + extra).map(|i| (i * 73 + 19) as u8).collect();
+                    let src = &buf[1..];
+                    let mut expected = Vec::new();
+                    for y in 0..h {
+                        for x in 0..w {
+                            let i = y * stride + x * 4;
+                            expected.extend_from_slice(&src[i..i + 3]);
+                        }
+                    }
+                    let view = FoloImageView {
+                        data: src.as_ptr(),
+                        data_len: src.len(),
+                        width: w as u32,
+                        height: h as u32,
+                        channels: 4,
+                        stride_bytes,
+                    };
+                    // SAFETY: Both views are bounded by the live source slice.
+                    let image = unsafe { image_from_view(&view) }.unwrap();
+                    assert_eq!((image.width, image.height), (view.width, view.height));
+                    assert_eq!(
+                        image.data, expected,
+                        "width={w} height={h} stride={stride_bytes} extra={extra}"
+                    );
+                    let short = FoloImageView { data_len: required - 1, ..view };
+                    let err = unsafe { image_from_view(&short) }.unwrap_err();
+                    assert_eq!(err.status, FoloStatus::InvalidImage);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn image_view_checks_null_zero_overflow_channels_and_stride() {
         let buf = [10u8, 20, 30, 255, 40, 50, 60, 128];
         let view = FoloImageView::packed(buf.as_ptr(), buf.len(), 2, 1, 3);
@@ -454,6 +495,7 @@ mod tests {
             FoloImageView::packed(buf.as_ptr(), 0, 0, 1, 3),
             FoloImageView::packed(buf.as_ptr(), 0, 1, 0, 3),
             FoloImageView { channels: 2, ..view },
+            FoloImageView { width: 1, channels: 4, ..view },
             FoloImageView { width: u32::MAX, height: u32::MAX, ..view },
             FoloImageView { stride_bytes: 5, ..view },
         ] {

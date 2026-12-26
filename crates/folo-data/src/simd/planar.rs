@@ -226,8 +226,10 @@ pub(crate) fn mixup_blend_u8_into(a: &[u8], b: &[u8], wa: u32, dst: &mut [u8]) {
 }
 
 /// Strips alpha from interleaved `RGBA` bytes (`n * 4`) into `RGB` bytes (`n * 3`).
+///
+/// Panics if the slices do not contain the same number of complete pixels.
 #[inline]
-pub(crate) fn rgba_to_rgb(src: &[u8], dst: &mut [u8]) {
+pub fn rgba_to_rgb(src: &[u8], dst: &mut [u8]) {
     let n = dst.len() / 3;
     assert!(dst.len() == n * 3 && n.checked_mul(4) == Some(src.len()));
     #[cfg(target_arch = "x86_64")]
