@@ -605,7 +605,7 @@ impl FoloApp {
             play_model: None,
             play_model_run: None,
             play_model_gone: None,
-            play_conf: 0.25,
+            play_conf: playground::DEFAULT_PLAY_CONF,
             play_fetched_floor: PLAY_CONF_FLOOR,
             play_fetched_per_class: Default::default(),
             play_boxes: true,

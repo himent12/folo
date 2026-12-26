@@ -13,6 +13,9 @@ use crate::ui::*;
 
 use super::{FoloApp, PlayImage, Route};
 
+/// Starting confidence when the checkpoint has no recommended operating point.
+pub(super) const DEFAULT_PLAY_CONF: f32 = 0.25;
+
 /// Default low confidence floor fetched once so dragging the confidence slider filters locally.
 pub const PLAY_CONF_FLOOR: f32 = 0.05;
 
@@ -773,6 +776,7 @@ impl FoloApp {
         self.clear_stage_pred(false);
         self.clear_play_hover();
         self.play_thresholds.per_class.clear();
+        self.play_thresholds.forget_model_cutoffs();
         self.play_thresholds.clear_feedback();
         self.play_profile.clear();
         self.play_fetched_per_class.clear();
@@ -796,6 +800,7 @@ impl FoloApp {
     pub fn set_play_conf(&mut self, conf: f32, cx: &mut Context<Self>) {
         let changed = (self.play_conf - conf).abs() > f32::EPSILON;
         self.play_conf = conf;
+        self.play_thresholds.model_global = false;
         if changed {
             self.play_thresholds.clear_feedback();
             self.invalidate_for_thresholds_change();

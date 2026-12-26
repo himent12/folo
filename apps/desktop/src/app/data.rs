@@ -85,6 +85,11 @@ impl FoloApp {
 
     fn retry_list_reset(&mut self, list: List, cx: &mut Context<Self>) {
         self.list_tickets.restart(list);
+        match list {
+            List::Models => self.store.probing_model_archs.clear(),
+            List::Runs => self.store.probing_run_archs.clear(),
+            List::Datasets => {}
+        }
         self.set_list_idle(list);
         self.ensure_core(cx);
         cx.notify();
@@ -353,13 +358,16 @@ impl FoloApp {
         if !self.store.evals.get(id).is_none_or(|l| l.needs_fetch()) {
             return;
         }
+        let ticket = self.list_tickets.model_report_ticket(id);
         self.store.evals.insert(id.to_string(), Load::Loading);
         let (a, b) = (id.to_string(), id.to_string());
         self.fetch(
             cx,
             move |api| api.model_eval(&a),
             move |this, r, _| {
-                this.store.evals.insert(b, r.into());
+                if this.list_tickets.model_report_current(&b, ticket) {
+                    this.store.evals.insert(b, r.into());
+                }
             },
         );
     }

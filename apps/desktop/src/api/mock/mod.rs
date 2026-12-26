@@ -786,6 +786,38 @@ impl MockBackend {
         self.faults.data_dir = Some(dir.into());
         self
     }
+    /// Simulate a new checkpoint under an existing model id.
+    pub fn with_model_metrics(mut self, id: &str, metrics: ModelMetrics) -> Self {
+        self.models.iter_mut().find(|m| m.id == id).unwrap().metrics = Some(metrics);
+        self
+    }
+    /// Mutate a demo model fixture to simulate a replaced checkpoint under the same id.
+    pub fn with_model_mut(mut self, id: &str, f: impl FnOnce(&mut Model)) -> Self {
+        f(self.models.iter_mut().find(|m| m.id == id).unwrap());
+        self
+    }
+    /// Override or clear the mock's canonical architecture for a model (and its linked run).
+    pub fn with_model_arch(self, id: &str, arch: Option<&str>) -> Self {
+        let run_id = self.models.iter().find(|m| m.id == id).and_then(|m| m.run_id.clone());
+        let mut models = self.model_archs.lock().unwrap();
+        let mut runs = self.run_archs.lock().unwrap();
+        match arch {
+            Some(a) => {
+                models.insert(id.into(), a.into());
+                if let Some(rid) = run_id {
+                    runs.insert(rid, a.into());
+                }
+            }
+            None => {
+                models.remove(id);
+                if let Some(rid) = run_id {
+                    runs.remove(&rid);
+                }
+            }
+        }
+        drop((models, runs));
+        self
+    }
     pub fn with_more_val_images(mut self, id: &str, n: usize) -> Self {
         let f = self.dataset_mut(id);
         let (last, start) = (f.images.last().cloned().expect("an image"), f.images.len());

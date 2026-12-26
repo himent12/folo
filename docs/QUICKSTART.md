@@ -336,6 +336,10 @@ folo serve                      # http://127.0.0.1:7878
 - **Models.** Models are the finished runs' weights, plus every `.folo` file under `<data dir>/models/`. To bring in
   a model you trained with the CLI, copy it there: `mkdir -p ~/.folo/models && cp runs/shapes-n/weights/best.folo
   ~/.folo/models/shapes-n.folo` (with `--data-dir D`, use `D/models/`).
+  If you replace a checkpoint in place and the model list reports changed metadata, Desktop reloads
+  the evaluation on the model page. If you opened Playground with the model's cutoffs, it drops the old
+  per-class cutoffs and uses the new best F1 threshold when available (otherwise 0.25). Cutoffs you edited
+  or imported stay in place for matching classes. Choose **Calibrate thresholds** again for the new weights.
 - **Compare models.** Choose **Compare** on Models to see two to four checkpoints side by side. Start from a
   model's own page to use it as the baseline. Choose another baseline or press **B** to cycle through them.
   The first model in `#/models/compare?ids=a,b` is the baseline. Selecting **AP50** adds `&ap=50` to the link.

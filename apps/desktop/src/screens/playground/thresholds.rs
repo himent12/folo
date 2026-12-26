@@ -26,6 +26,9 @@ pub const MAX_THRESHOLDS_JSON_BYTES: u64 = 4 * 1024 * 1024;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PlayThresholdsState {
     pub per_class: BTreeMap<u32, f32>,
+    /// Cutoffs still owned by the active checkpoint. Edits and imports take ownership individually.
+    pub(crate) model_global: bool,
+    pub(crate) model_classes: BTreeSet<u32>,
     pub expanded: bool,
     pub import_open: bool,
     pub import_error: Option<String>,
@@ -38,6 +41,10 @@ impl PlayThresholdsState {
     }
     pub fn reset_for_backend(&mut self) {
         *self = Self::default();
+    }
+    pub(crate) fn forget_model_cutoffs(&mut self) {
+        self.model_global = false;
+        self.model_classes.clear();
     }
     pub fn clear_feedback(&mut self) {
         (self.import_error, self.import_note) = (None, None);

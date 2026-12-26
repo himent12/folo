@@ -912,3 +912,29 @@ fn profile_model_posts_budget_and_override_to_profile_route() {
         (InferencePreset::Balanced, InferencePreset::Fast, true)
     );
 }
+
+#[test]
+fn forget_model_arch_evicts_cached_header_for_reprobe() {
+    let mut fixture = crate::api::mock::MockBackend::new(4200, true).models().unwrap().remove(0);
+    (fixture.id, fixture.run_id) = ("m_1".into(), Some("r_1".into()));
+    let model = serde_json::to_string(&fixture).unwrap();
+    let resp = |arch: &str| {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Folo-Arch: {arch}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{model}",
+            model.len()
+        )
+        .into_bytes()
+    };
+    let (url, requests) = canned_server(vec![resp("folo2-n"), resp("folo-n")]);
+    let api = HttpBackend::new(&url);
+    assert_eq!(api.model_arch("m_1").unwrap().as_deref(), Some("folo2-n"));
+    assert_eq!(api.model_arch("m_1").unwrap().as_deref(), Some("folo2-n"));
+    assert!(requests.recv().unwrap().starts_with("GET /api/models/m_1 "));
+    assert!(requests.try_recv().is_err());
+
+    api.forget_model_arch("m_1", Some("r_1"));
+    let (runs, models) = api.known_archs();
+    assert!(!runs.contains_key("r_1") && !models.contains_key("m_1"));
+    assert_eq!(api.model_arch("m_1").unwrap().as_deref(), Some("folo-n"));
+    assert!(requests.recv().unwrap().starts_with("GET /api/models/m_1 "));
+}
