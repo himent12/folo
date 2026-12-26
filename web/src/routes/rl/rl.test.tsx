@@ -410,4 +410,54 @@ describe('FOLO Studio RL (#/rl)', () => {
       teardownRoute();
     }
   });
+
+  it('selects RL runs with Enter or Space on the row without triggering from nested action buttons', async () => {
+    const api = new MockApi('normal', 0);
+    const created = await api.createRlRun({
+      name: 'second-keyboard-run',
+      base_model_id: 'omni:omni_arena_n',
+      env_ids: ['builtin_arena_chase'],
+      iterations: 500,
+    });
+    const { target } = openRoute('/rl?tab=runs', () => <Rl />, { api, features: [RL_FEATURE] });
+    await until(() => qa('[data-rl-tab="runs"] tbody tr', target).length === 2, 'two rl runs loaded');
+    const rows = () => qa<HTMLTableRowElement>('[data-rl-tab="runs"] tbody tr', target);
+    const monitorId = () => q('[data-rl-run-monitor]', target)?.getAttribute('data-rl-run-monitor');
+
+    expect(monitorId()).toBe(created.id);
+    expect(rows()[0]!.getAttribute('aria-selected')).toBe('true');
+
+    // Pressing Enter on the second row selects it and updates LiveRunMonitor
+    rows()[1]!.focus();
+    fireKey(rows()[1]!, 'Enter');
+    await until(() => monitorId() === 'rlrun_seed_1', 'Enter selects second run');
+    expect(rows()[1]!.getAttribute('aria-selected')).toBe('true');
+
+    // Modified Enter does not hijack selection
+    rows()[0]!.focus();
+    expect(fireKey(rows()[0]!, 'Enter', { ctrlKey: true }).defaultPrevented).toBe(false);
+    expect(monitorId()).toBe('rlrun_seed_1');
+
+    // Pressing Space on the first row selects it back and prevents default page scroll
+    rows()[0]!.focus();
+    expect(fireKey(rows()[0]!, ' ').defaultPrevented).toBe(true);
+    await until(() => monitorId() === created.id, 'Space selects first run');
+    expect(rows()[0]!.getAttribute('aria-selected')).toBe('true');
+
+    // Pressing Enter or Space on a nested button inside row 0 must not select row 0 or suppress activation
+    rows()[1]!.focus();
+    fireKey(rows()[1]!, 'Enter');
+    await until(() => monitorId() === 'rlrun_seed_1', 'switched back to seed run');
+    const stopBtn = btn(rows()[0]!, 'Stop');
+    stopBtn.focus();
+    expect(fireKey(stopBtn, 'Enter').defaultPrevented).toBe(false);
+    expect(fireKey(stopBtn, ' ').defaultPrevented).toBe(false);
+    await flushMicro();
+    expect(monitorId()).toBe('rlrun_seed_1');
+
+    // Compact phone status badge is rendered inside the Run cell while standalone Status column hides on phone
+    expect(qa('[data-rl-tab="runs"] thead th.hide-sm', target).some((th) => textOf(th) === 'Status')).toBe(true);
+    expect(rows()[0]!.children[1]!.classList.contains('hide-sm')).toBe(true);
+    expect(q('.phone-status', rows()[0]!)).not.toBeNull();
+  });
 });

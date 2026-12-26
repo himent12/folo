@@ -16,4 +16,6 @@ export const worldScenes = [
       await waitPark('[data-rl-env-id]')(page);
     },
   },
+  { name: 'rl-runs', path: '/rl?tab=runs', viewports: VP_ALL_S, setup: waitPark('[data-rl-tab="runs"] [data-rl-run-monitor] .sparks svg') },
+  { name: 'rl-policies', path: '/rl?tab=policies', viewports: VP_ALL_S, setup: waitPark('[data-rl-tab="policies"] tbody tr:not(.state)') },
 ];

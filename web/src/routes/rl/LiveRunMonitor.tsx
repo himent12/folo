@@ -359,9 +359,10 @@ export default function LiveRunMonitor(props: {
 
 css`
   .mon-acts { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); }
-  .mon-body { display: grid; }
-  .mon-meta { display: grid; gap: var(--space-2); padding: var(--space-3) var(--space-4); font-size: var(--type-sm-size); color: var(--text-secondary); }
-  .transfer-row { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); }
+  .mon-body { display: grid; grid-template-columns: minmax(0, 1fr); }
+  .mon-meta { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-2); padding: var(--space-3) var(--space-4); font-size: var(--type-sm-size); color: var(--text-secondary); }
+  .transfer-row { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); min-width: 0; }
+  .transfer-row :global(.badge) { max-width: 100%; height: auto; min-height: 20px; padding-block: 2px; line-height: var(--type-sm-line); white-space: normal; overflow-wrap: anywhere; }
   .transfer-note { font-size: var(--type-sm-size); color: var(--text-tertiary); }
   .phase-steps { display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-4); padding: var(--space-3) var(--space-4); border-top: 1px solid var(--line-subtle); }
   .phase-step { display: inline-flex; align-items: center; gap: 6px; font-size: var(--type-sm-size); color: var(--text-tertiary); }
@@ -371,14 +372,22 @@ css`
   .phase-step.active { color: var(--accent-text); font-weight: var(--weight-semibold); }
   .phase-step.active .dot { background: var(--accent-solid); }
   .prog-row { display: grid; gap: var(--space-2); padding: var(--space-3) var(--space-4) var(--space-4); border-top: 1px solid var(--line-subtle); }
-  .prog-head { display: flex; justify-content: space-between; gap: var(--space-3); font-size: var(--type-sm-size); color: var(--text-secondary); }
+  .prog-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: var(--space-1) var(--space-3); font-size: var(--type-sm-size); color: var(--text-secondary); }
   .err-pad { padding: 0 var(--space-4) var(--space-4); }
   .sparks { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-3); padding: var(--space-4); border-top: 1px solid var(--line-subtle); }
-  .spark-card { display: grid; gap: var(--space-2); padding: var(--space-3); border-radius: var(--radius-md); background: var(--bg-inset); border: 1px solid var(--line-subtle); }
+  .spark-card { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; gap: var(--space-2); padding: var(--space-3); border-radius: var(--radius-md); background: var(--bg-inset); border: 1px solid var(--line-subtle); }
+  .spark-card :global(svg) { max-width: 100%; height: auto; }
   .spark-head { display: flex; justify-content: space-between; align-items: baseline; gap: var(--space-2); font-size: var(--type-sm-size); }
   .spark-title { color: var(--text-secondary); }
   .spark-val { font-weight: var(--weight-semibold); color: var(--text-primary); }
-  .env-scores { border-top: 1px solid var(--line-subtle); }
+  .env-scores { border-top: 1px solid var(--line-subtle); min-width: 0; }
+  .env-scores .table td:first-child { white-space: normal; overflow-wrap: anywhere; padding-block: var(--space-2); }
   .scores-title { padding: var(--space-3) var(--space-4) var(--space-2); font-size: var(--type-sm-size); font-weight: var(--weight-semibold); color: var(--text-secondary); }
-  @media (max-width: 767px) { .sparks { grid-template-columns: minmax(0, 1fr); } }
+  @media (max-width: 767px) {
+    .sparks { grid-template-columns: minmax(0, 1fr); }
+    .env-scores .table :is(th, td) { padding-inline: var(--space-2); }
+    .mon-body :global(.kpi-strip) { --kpi-columns: repeat(2, minmax(0, 1fr)); }
+    .mon-body :global(.kpi-strip .stat) { padding-inline: var(--space-2); }
+    .mon-body :global(.kpi-strip .value) { font-size: var(--type-xl-size); height: auto; }
+  }
 `;

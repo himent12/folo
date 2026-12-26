@@ -223,5 +223,5 @@ export default function Rl() {
 }
 
 css`
-  .studio-flow { display: grid; gap: var(--space-5); }
+  .studio-flow { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-5); }
 `;
