@@ -23,7 +23,7 @@ use crate::kernels::{
     WGSL_CHAN_MERGE, check_buf, check_storage_slots, emit_binds, prod, scalar_io, use_subgroups,
     vec_prelude_for, wg256_entry, wg256_reduce_sum_fn,
 };
-use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
+use crate::pipeline::{Access, KernelDef, Params, Spec};
 
 /// Max per-group units (`M / 4` when `VEC4`, else `M`) cached in per-thread registers (4 units × 256 threads).
 const ADAGN_CACHE_MAX: usize = 1024;
@@ -93,7 +93,7 @@ pub struct AdagnActConfig {
 use Access::{Read as R, ReadWrite as RW};
 
 pub(super) static ADAGN_ACT: KernelDef =
-    KernelDef { name: "adagn_act", storage: &[R, R, R, R, R, RW], source: Source::Generated(gen_adagn_act) };
+    KernelDef::generated("adagn_act", &[R, R, R, R, R, RW], gen_adagn_act);
 
 fn gen_reduce_chan_max(cache: bool) -> &'static str {
     if cache {

@@ -22,7 +22,7 @@ use crate::kernels::{
     WGSL_MAIN_1D, check_buf, check_storage_slots, emit_binds, prod, scalar_io, use_subgroups, wg256_entry,
     wg256_reduce_sums,
 };
-use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
+use crate::pipeline::{Access, KernelDef, Params, Spec};
 
 use Access::{Read as R, ReadWrite as RW};
 
@@ -33,32 +33,20 @@ pub(crate) const FILM_BWD_MAX_TILES: usize = 256;
 const FILM_BWD_CHUNK_TARGET: usize = 1024;
 
 /// Kernel definition for `fdr_summary_bwd`.
-pub(super) static FDR_SUMMARY_BWD: KernelDef = KernelDef {
-    name: "fdr_summary_bwd",
-    storage: &[R, R, RW],
-    source: Source::Generated(gen_fdr_summary_bwd),
-};
+pub(super) static FDR_SUMMARY_BWD: KernelDef =
+    KernelDef::generated("fdr_summary_bwd", &[R, R, RW], gen_fdr_summary_bwd);
 
 /// Kernel definition for `fdr_film_silu_fwd`.
-pub(super) static FDR_FILM_SILU_FWD: KernelDef = KernelDef {
-    name: "fdr_film_silu_fwd",
-    storage: &[R, R, R, RW],
-    source: Source::Generated(gen_fdr_film_silu_fwd),
-};
+pub(super) static FDR_FILM_SILU_FWD: KernelDef =
+    KernelDef::generated("fdr_film_silu_fwd", &[R, R, R, RW], gen_fdr_film_silu_fwd);
 
 /// Kernel definition for `fdr_film_silu_bwd_dx_part`.
-pub(super) static FDR_FILM_SILU_BWD_DX_PART: KernelDef = KernelDef {
-    name: "fdr_film_silu_bwd_dx_part",
-    storage: &[R, R, R, R, RW, RW],
-    source: Source::Generated(gen_fdr_film_silu_bwd_dx_part),
-};
+pub(super) static FDR_FILM_SILU_BWD_DX_PART: KernelDef =
+    KernelDef::generated("fdr_film_silu_bwd_dx_part", &[R, R, R, R, RW, RW], gen_fdr_film_silu_bwd_dx_part);
 
 /// Kernel definition for `fdr_film_silu_bwd_reduce`.
-pub(super) static FDR_FILM_SILU_BWD_REDUCE: KernelDef = KernelDef {
-    name: "fdr_film_silu_bwd_reduce",
-    storage: &[R, R, RW, RW],
-    source: Source::Generated(gen_fdr_film_silu_bwd_reduce),
-};
+pub(super) static FDR_FILM_SILU_BWD_REDUCE: KernelDef =
+    KernelDef::generated("fdr_film_silu_bwd_reduce", &[R, R, RW, RW], gen_fdr_film_silu_bwd_reduce);
 
 /// Number of deterministic partial-reduction tiles per channel for `m_units = b * plane_units`.
 #[inline]

@@ -9,66 +9,28 @@
 use std::fmt::Write as _;
 
 use super::{
-    FlashAttnConfig, GEN_MAX_HD, WGSL_FLASH_HELPERS, check_grid_2d, scalar_x_prelude, vec4_x_prelude,
+    FlashAttnConfig, GEN_MAX_HD, TP, WGSL_FLASH_HELPERS, check_grid_2d, clamp_blk, clamp_regs, pick_regs,
+    scalar_x_prelude, vec4_x_prelude,
 };
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::Result;
 use crate::kernels::use_subgroups;
-use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
-
-const TP: u32 = 4;
+use crate::pipeline::{Access, KernelDef, Params, Spec};
 
 use Access::{Read as R, ReadWrite as RW};
 
-static FLASH_FWD_SCALAR: KernelDef = KernelDef {
-    name: "flash_attn_fwd_scalar",
-    storage: &[R, R, R, RW],
-    source: Source::Generated(|s| gen_fwd_scalar(s, false)),
-};
-static FLASH_FWD_SCALAR_LSE: KernelDef = KernelDef {
-    name: "flash_attn_fwd_scalar_lse",
-    storage: &[R, R, R, RW, RW],
-    source: Source::Generated(|s| gen_fwd_scalar(s, true)),
-};
-static FLASH_FWD_GEN: KernelDef = KernelDef {
-    name: "flash_attn_fwd_gen",
-    storage: &[R, R, R, RW],
-    source: Source::Generated(|s| gen_fwd_gen(s, false)),
-};
-static FLASH_FWD_GEN_LSE: KernelDef = KernelDef {
-    name: "flash_attn_fwd_gen_lse",
-    storage: &[R, R, R, RW, RW],
-    source: Source::Generated(|s| gen_fwd_gen(s, true)),
-};
+static FLASH_FWD_SCALAR: KernelDef =
+    KernelDef::generated("flash_attn_fwd_scalar", &[R, R, R, RW], |s| gen_fwd_scalar(s, false));
+static FLASH_FWD_SCALAR_LSE: KernelDef =
+    KernelDef::generated("flash_attn_fwd_scalar_lse", &[R, R, R, RW, RW], |s| gen_fwd_scalar(s, true));
+static FLASH_FWD_GEN: KernelDef =
+    KernelDef::generated("flash_attn_fwd_gen", &[R, R, R, RW], |s| gen_fwd_gen(s, false));
+static FLASH_FWD_GEN_LSE: KernelDef =
+    KernelDef::generated("flash_attn_fwd_gen_lse", &[R, R, R, RW, RW], |s| gen_fwd_gen(s, true));
 
 pub(super) static DEFS: &[&KernelDef] =
     &[&FLASH_FWD_SCALAR, &FLASH_FWD_SCALAR_LSE, &FLASH_FWD_GEN, &FLASH_FWD_GEN_LSE];
-
-fn clamp_regs(spec: &Spec) -> u32 {
-    match spec.get_u32("REGS", 4) {
-        1 | 2 | 3 | 4 | 6 | 8 => spec.get_u32("REGS", 4),
-        _ => 4,
-    }
-}
-
-fn clamp_blk(spec: &Spec, key: &str) -> u32 {
-    match spec.get_u32(key, 16) {
-        16 | 32 => spec.get_u32(key, 16),
-        _ => 16,
-    }
-}
-
-fn pick_regs(hd: usize) -> u32 {
-    match (hd / 4).div_ceil(TP as usize) {
-        0..=1 => 1,
-        2 => 2,
-        3 => 3,
-        4 => 4,
-        5..=6 => 6,
-        _ => 8,
-    }
-}
 
 fn gen_fwd_scalar(spec: &Spec, save_lse: bool) -> String {
     let regs = clamp_regs(spec);

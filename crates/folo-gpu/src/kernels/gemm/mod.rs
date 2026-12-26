@@ -13,17 +13,13 @@ use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result, shape_err};
 use crate::kernels::coop;
-use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
+use crate::pipeline::{Access, KernelDef, Params, Spec};
 
 use Access::{Read as R, ReadWrite as RW};
-pub(crate) static GEMM: KernelDef =
-    KernelDef { name: "gemm", storage: &[R, R, R, RW], source: Source::Generated(gen_gemm) };
-pub(crate) static GEMM_CAT: KernelDef =
-    KernelDef { name: "gemm_cat", storage: &[R, R, R, RW, R, R, R], source: Source::Generated(gen_gemm) };
-pub(crate) static GEMM_SITES: KernelDef =
-    KernelDef { name: "gemm_sites", storage: &[R, R, R, RW, R], source: Source::Generated(gen_gemm) };
-pub(crate) static GEMM_RES: KernelDef =
-    KernelDef { name: "gemm_res", storage: &[R, R, R, RW, R], source: Source::Generated(gen_gemm) };
+pub(crate) static GEMM: KernelDef = KernelDef::generated("gemm", &[R, R, R, RW], gen_gemm);
+pub(crate) static GEMM_CAT: KernelDef = KernelDef::generated("gemm_cat", &[R, R, R, RW, R, R, R], gen_gemm);
+pub(crate) static GEMM_SITES: KernelDef = KernelDef::generated("gemm_sites", &[R, R, R, RW, R], gen_gemm);
+pub(crate) static GEMM_RES: KernelDef = KernelDef::generated("gemm_res", &[R, R, R, RW, R], gen_gemm);
 
 /// Highest element index (exclusive) a strided batched matrix operand touches (0 when empty).
 pub(crate) fn extent(

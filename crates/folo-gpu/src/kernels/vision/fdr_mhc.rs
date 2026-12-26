@@ -18,27 +18,20 @@ use crate::kernels::strided::{FN_F16_DECODE, FN_F16_ENCODE};
 use crate::kernels::{
     WGSL_MAIN_1D, check_buf, check_storage_slots, emit_binds, prod, scalar_io, vec_prelude_for,
 };
-use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
+use crate::pipeline::{Access, KernelDef, Params, Spec};
 
 use Access::{Read as R, ReadWrite as RW};
 
 /// Kernel definition for `channel_scale_f32_gate`.
-pub(super) static CHANNEL_SCALE_F32_GATE: KernelDef = KernelDef {
-    name: "channel_scale_f32_gate",
-    storage: &[R, R, RW],
-    source: Source::Generated(gen_channel_scale_f32_gate),
-};
+pub(super) static CHANNEL_SCALE_F32_GATE: KernelDef =
+    KernelDef::generated("channel_scale_f32_gate", &[R, R, RW], gen_channel_scale_f32_gate);
 
 /// Kernel definition for `fdr_summary`.
-pub(super) static FDR_SUMMARY: KernelDef =
-    KernelDef { name: "fdr_summary", storage: &[R, RW], source: Source::Generated(gen_fdr_summary) };
+pub(super) static FDR_SUMMARY: KernelDef = KernelDef::generated("fdr_summary", &[R, RW], gen_fdr_summary);
 
 /// Kernel definition for `conv1x1_sites_add`.
-pub(super) static CONV1X1_SITES_ADD: KernelDef = KernelDef {
-    name: "conv1x1_sites_add",
-    storage: &[R, R, R, R, R, RW],
-    source: Source::Generated(gen_conv1x1_sites_add),
-};
+pub(super) static CONV1X1_SITES_ADD: KernelDef =
+    KernelDef::generated("conv1x1_sites_add", &[R, R, R, R, R, RW], gen_conv1x1_sites_add);
 
 /// Residual base layout for [`conv1x1_sites_add`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

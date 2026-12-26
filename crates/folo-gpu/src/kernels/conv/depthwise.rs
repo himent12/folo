@@ -4,7 +4,7 @@
 use std::fmt::Write as _;
 
 use crate::kernels::UNARY_FN;
-use crate::pipeline::{Access, KernelDef, Source, Spec};
+use crate::pipeline::{Access, KernelDef, Spec};
 
 pub(super) const DW_VX: u32 = 4;
 pub(super) const DW_TILE_H: u32 = 16;
@@ -197,11 +197,11 @@ fn gen_depthwise(spec: &Spec) -> String {
     format!("const DW_VX: u32 = {DW_VX}u;\n{UNARY_FN}{taps}{body}")
 }
 
-pub(super) static DEPTHWISE: KernelDef = KernelDef {
-    name: "conv2d_depthwise",
-    storage: &[Access::Read, Access::Read, Access::Read, Access::ReadWrite],
-    source: Source::Generated(gen_depthwise),
-};
+pub(super) static DEPTHWISE: KernelDef = KernelDef::generated(
+    "conv2d_depthwise",
+    &[Access::Read, Access::Read, Access::Read, Access::ReadWrite],
+    gen_depthwise,
+);
 
 fn dw_grad_head(gx_ty: &str, with_ld: bool) -> String {
     format!(
@@ -474,11 +474,11 @@ pub(super) fn grad_fits(spec: &Spec, max_taps: usize) -> bool {
     }
 }
 
-pub(super) static DEPTHWISE_GRAD: KernelDef = KernelDef {
-    name: "conv2d_depthwise_grad",
-    storage: &[Access::Read, Access::Read, Access::ReadWrite],
-    source: Source::Generated(gen_depthwise_grad),
-};
+pub(super) static DEPTHWISE_GRAD: KernelDef = KernelDef::generated(
+    "conv2d_depthwise_grad",
+    &[Access::Read, Access::Read, Access::ReadWrite],
+    gen_depthwise_grad,
+);
 
 #[cfg(test)]
 mod tests {

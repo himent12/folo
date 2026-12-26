@@ -12,7 +12,7 @@ use crate::context::GpuContext;
 use crate::error::Result;
 use crate::kernels::gemm::{GemmDesc, TileConfig};
 use crate::kernels::pooling::Window2d;
-use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
+use crate::pipeline::{Access, KernelDef, Params, Spec};
 use crate::{DType, UnaryOp};
 
 #[derive(Clone, Copy)]
@@ -52,29 +52,28 @@ fn silu_strip(mode: u32) -> Strip {
     }
 }
 
-pub(super) static HALO: KernelDef = KernelDef {
-    name: "conv_halo",
-    storage: &[Access::Read, Access::Read, Access::Read, Access::ReadWrite],
-    source: Source::Generated(|_| shader(false)),
-};
+pub(super) static HALO: KernelDef =
+    KernelDef::generated("conv_halo", &[Access::Read, Access::Read, Access::Read, Access::ReadWrite], |_| {
+        shader(false)
+    });
 
-pub(super) static HALO_RES: KernelDef = KernelDef {
-    name: "conv_halo_res",
-    storage: &[Access::Read, Access::Read, Access::Read, Access::ReadWrite, Access::Read],
-    source: Source::Generated(|_| shader(true)),
-};
+pub(super) static HALO_RES: KernelDef = KernelDef::generated(
+    "conv_halo_res",
+    &[Access::Read, Access::Read, Access::Read, Access::ReadWrite, Access::Read],
+    |_| shader(true),
+);
 
-pub(super) static HALO_SILU: KernelDef = KernelDef {
-    name: "conv_halo_silu",
-    storage: &[Access::Read, Access::Read, Access::Read, Access::ReadWrite],
-    source: Source::Generated(|spec| shader::detector(silu_strip(spec.get_u32("MODE", SMALL)), false)),
-};
+pub(super) static HALO_SILU: KernelDef = KernelDef::generated(
+    "conv_halo_silu",
+    &[Access::Read, Access::Read, Access::Read, Access::ReadWrite],
+    |spec| shader::detector(silu_strip(spec.get_u32("MODE", SMALL)), false),
+);
 
-pub(super) static HALO_SILU_RES: KernelDef = KernelDef {
-    name: "conv_halo_silu_res",
-    storage: &[Access::Read, Access::Read, Access::Read, Access::ReadWrite, Access::Read],
-    source: Source::Generated(|spec| shader::detector(silu_strip(spec.get_u32("MODE", SMALL)), true)),
-};
+pub(super) static HALO_SILU_RES: KernelDef = KernelDef::generated(
+    "conv_halo_silu_res",
+    &[Access::Read, Access::Read, Access::Read, Access::ReadWrite, Access::Read],
+    |spec| shader::detector(silu_strip(spec.get_u32("MODE", SMALL)), true),
+);
 
 fn partition(g: &GemmDesc, tile: TileConfig) -> (usize, usize) {
     let batch = g.batch.0.saturating_mul(g.batch.1);

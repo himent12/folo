@@ -150,20 +150,20 @@ fn gen_stal_rescue(spec: &Spec) -> String {
 }
 
 detect_kernel!(DECODE, "tal_decode", "tal_decode.wgsl", [Read, Read, ReadWrite, ReadWrite]);
-static TOPK: KernelDef = KernelDef {
-    name: "tal_topk",
-    storage: &[Access::Read, Access::Read, Access::Read, Access::ReadWrite],
-    source: Source::Generated(gen_topk),
-};
+static TOPK: KernelDef = KernelDef::generated(
+    "tal_topk",
+    &[Access::Read, Access::Read, Access::Read, Access::ReadWrite],
+    gen_topk,
+);
 detect_kernel!(OWNER, "tal_owner", "tal_owner.wgsl", [Read, ReadWrite]);
-static TARGETS: KernelDef = KernelDef {
-    name: "tal_targets",
-    storage: &[Access::Read, Access::Read, Access::Read, Access::ReadWrite, Access::ReadWrite],
-    source: Source::Generated(gen_targets),
-};
-static STAL_RESCUE: KernelDef = KernelDef {
-    name: "tal_stal_rescue",
-    storage: &[
+static TARGETS: KernelDef = KernelDef::generated(
+    "tal_targets",
+    &[Access::Read, Access::Read, Access::Read, Access::ReadWrite, Access::ReadWrite],
+    gen_targets,
+);
+static STAL_RESCUE: KernelDef = KernelDef::generated(
+    "tal_stal_rescue",
+    &[
         Access::Read,
         Access::Read,
         Access::ReadWrite,
@@ -172,13 +172,13 @@ static STAL_RESCUE: KernelDef = KernelDef {
         Access::ReadWrite,
         Access::ReadWrite,
     ],
-    source: Source::Generated(gen_stal_rescue),
-};
-static BCE_FWD: KernelDef = KernelDef {
-    name: "det_bce_fwd",
-    storage: &[Access::Read, Access::Read, Access::ReadWrite, Access::ReadWrite],
-    source: Source::Generated(gen_bce_fwd),
-};
+    gen_stal_rescue,
+);
+static BCE_FWD: KernelDef = KernelDef::generated(
+    "det_bce_fwd",
+    &[Access::Read, Access::Read, Access::ReadWrite, Access::ReadWrite],
+    gen_bce_fwd,
+);
 fn gen_box(spec: &Spec) -> String {
     let (fwd, box_kind) = (spec.get_u32("MODE", 0) == 0, spec.get_u32("BOX_KIND", 0));
     let (bwd, rpiou, saeiou) = (!fwd, box_kind == 1, box_kind == 2);
@@ -237,10 +237,8 @@ fn gen_box(spec: &Spec) -> String {
 
 use Access::{Read as R, ReadWrite as RW};
 detect_kernel!(BCE_BWD, "det_bce_bwd", "det_bce_bwd.wgsl", [Read, Read, Read, Read, ReadWrite]);
-static BOX: KernelDef =
-    KernelDef { name: "det_box", storage: &[R, R, R, R, RW, R, R], source: Source::Generated(gen_box) };
-static COMBINE: KernelDef =
-    KernelDef { name: "det_combine", storage: &[R, R, R, R, RW, RW], source: Source::Generated(gen_combine) };
+static BOX: KernelDef = KernelDef::generated("det_box", &[R, R, R, R, RW, R, R], gen_box);
+static COMBINE: KernelDef = KernelDef::generated("det_combine", &[R, R, R, R, RW, RW], gen_combine);
 fn gen_candidates_iou(spec: &Spec) -> String {
     let iou_loader = if spec.get_bool("IOU_F16") {
         format!(
@@ -275,16 +273,10 @@ fn gen_candidates_iou(spec: &Spec) -> String {
     format!("{}{}{}", common_prelude(""), include_str!("../shaders/det_candidates_iou.wgsl"), iou_loader)
 }
 
-static CANDIDATES: KernelDef = KernelDef {
-    name: "det_candidates",
-    storage: &[R, RW],
-    source: Source::Static(include_str!("../shaders/det_candidates.wgsl")),
-};
-static CANDIDATES_IOU: KernelDef = KernelDef {
-    name: "det_candidates_iou",
-    storage: &[R, R, RW],
-    source: Source::Generated(gen_candidates_iou),
-};
+static CANDIDATES: KernelDef =
+    KernelDef::fixed("det_candidates", &[R, RW], include_str!("../shaders/det_candidates.wgsl"));
+static CANDIDATES_IOU: KernelDef =
+    KernelDef::generated("det_candidates_iou", &[R, R, RW], gen_candidates_iou);
 detect_kernel!(DFL_STATS, "det_dfl_stats", "dfl_stats.wgsl", [Read, ReadWrite]);
 
 /// Largest `reg_max` (DFL bins per side) the loss kernels take.

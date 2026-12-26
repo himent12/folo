@@ -11,12 +11,11 @@ use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
 use crate::kernels::layer_norm::check_storage_buf;
 use crate::kernels::{prod, strided, use_subgroups};
-use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
+use crate::pipeline::{Access, KernelDef, Params, Spec};
 
 use Access::{Read as R, ReadWrite as RW};
 
-static FLASH_BWD_D: KernelDef =
-    KernelDef { name: "flash_attn_bwd_d", storage: &[R, R, RW], source: Source::Generated(gen_bwd_d) };
+static FLASH_BWD_D: KernelDef = KernelDef::generated("flash_attn_bwd_d", &[R, R, RW], gen_bwd_d);
 
 pub(super) static BWD_D_DEF: &KernelDef = &FLASH_BWD_D;
 

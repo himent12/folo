@@ -29,7 +29,7 @@ use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
 use crate::kernels::gemm::check_dtype;
-use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
+use crate::pipeline::{Access, KernelDef, Params, Spec};
 
 /// Max per-row units (`d / 4` when `VEC4`, else `d`) cached in per-thread registers (4 units × 256 threads).
 pub(super) const NORM_ROW_CACHE_MAX: usize = 1024;
@@ -40,26 +40,14 @@ pub(super) const DWB_MIN_CHUNK: usize = 32;
 
 use Access::{Read as R, ReadWrite as RW};
 
-static NORM_FWD: KernelDef = KernelDef {
-    name: "norm_fwd",
-    storage: &[R, R, R, RW, RW, RW],
-    source: Source::Generated(|s| shader::gen_row_norm_fwd(s, false)),
-};
-static NORM_BWD_DX: KernelDef = KernelDef {
-    name: "norm_bwd_dx",
-    storage: &[R, R, R, R, R, RW],
-    source: Source::Generated(|s| shader::gen_row_norm_bwd_dx(s, false)),
-};
-static NORM_BWD_DWB: KernelDef = KernelDef {
-    name: "norm_bwd_dwb",
-    storage: &[R, R, R, R, RW, RW],
-    source: Source::Generated(|s| shader::gen_bwd_dwb(s, true)),
-};
-static NORM_BWD_PARAM: KernelDef = KernelDef {
-    name: "norm_bwd_param",
-    storage: &[R, R, R, R, RW],
-    source: Source::Generated(|s| shader::gen_bwd_dwb(s, false)),
-};
+static NORM_FWD: KernelDef =
+    KernelDef::generated("norm_fwd", &[R, R, R, RW, RW, RW], |s| shader::gen_row_norm_fwd(s, false));
+static NORM_BWD_DX: KernelDef =
+    KernelDef::generated("norm_bwd_dx", &[R, R, R, R, R, RW], |s| shader::gen_row_norm_bwd_dx(s, false));
+static NORM_BWD_DWB: KernelDef =
+    KernelDef::generated("norm_bwd_dwb", &[R, R, R, R, RW, RW], |s| shader::gen_bwd_dwb(s, true));
+static NORM_BWD_PARAM: KernelDef =
+    KernelDef::generated("norm_bwd_param", &[R, R, R, R, RW], |s| shader::gen_bwd_dwb(s, false));
 
 /// This module's kernels, for the precompile registry (`kernels::find_def`).
 pub(crate) static DEFS: &[&KernelDef] = &[

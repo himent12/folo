@@ -28,7 +28,102 @@ use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
 use crate::kernels::gemm::check_dtype;
-use crate::pipeline::KernelDef;
+use crate::pipeline::{KernelDef, Spec};
+use std::fmt::Write as _;
+
+fn clamp_hd(spec: &Spec) -> u32 {
+    let hd = spec.get_u32("HD", 64);
+    if (16..=128).contains(&hd) && hd.is_multiple_of(16) { hd } else { 64 }
+}
+
+/// Emit coalesced `vec4<f16>` load into `Buf[0..]` (and `Buf[b_off..]` when `b_off` is `Some`).
+#[allow(clippy::too_many_arguments)]
+fn emit_load_vec4(
+    s: &mut String,
+    indent: &str,
+    rows: u32,
+    hd: u32,
+    threads: u32,
+    stride_d: u32,
+    b_off: Option<u32>,
+    base_row: &str,
+    limit: &str,
+    load_body: impl Fn(&str, &str) -> String,
+) {
+    let d4 = hd / 4;
+    let total_v4 = rows * d4;
+    let decls = if b_off.is_some() {
+        "var va = vec4<f16>(f16(0.0)); var vb = vec4<f16>(f16(0.0));"
+    } else {
+        "var va = vec4<f16>(f16(0.0));"
+    };
+    let store_b = b_off.map_or(String::new(), |b| {
+        format!(
+            "\n{indent}    Buf[sb + {b}u] = vb.x; Buf[sb + {}u] = vb.y; Buf[sb + {}u] = vb.z; Buf[sb + {}u] = vb.w;",
+            b + 1,
+            b + 2,
+            b + 3
+        )
+    });
+    if threads.is_multiple_of(d4) && total_v4.is_multiple_of(threads) {
+        let row_step = threads / d4;
+        let _ = writeln!(
+            s,
+            "{indent}{{\n{indent}  let r0 = tid / {d4}u; let c4 = tid - r0 * {d4}u; let c0 = c4 * 4u;"
+        );
+        for u in 0..(rows / row_step) {
+            let r_expr = if u == 0 { "r0".to_string() } else { format!("(r0 + {}u)", u * row_step) };
+            let _ = writeln!(
+                s,
+                "{indent}  {{ let r = {r_expr}; let gr = {base_row} + r; {decls}\n\
+                 {indent}    if (gr < {limit}) {{ {} }}\n\
+                 {indent}    let sb = r * {stride_d}u + c0;\n\
+                 {indent}    Buf[sb] = va.x; Buf[sb + 1u] = va.y; Buf[sb + 2u] = va.z; Buf[sb + 3u] = va.w;{store_b} }}",
+                load_body("gr", "c4")
+            );
+        }
+        let _ = writeln!(s, "{indent}}}");
+    } else {
+        let _ = writeln!(
+            s,
+            "{indent}for (var idx = tid; idx < {total_v4}u; idx += {threads}u) {{\n\
+             {indent}  let r = idx / {d4}u; let c4 = idx - r * {d4}u; let gr = {base_row} + r; {decls}\n\
+             {indent}  if (gr < {limit}) {{ {} }}\n\
+             {indent}  let sb = r * {stride_d}u + c4 * 4u;\n\
+             {indent}  Buf[sb] = va.x; Buf[sb + 1u] = va.y; Buf[sb + 2u] = va.z; Buf[sb + 3u] = va.w;{store_b}\n\
+             {indent}}}",
+            load_body("gr", "c4")
+        );
+    }
+}
+
+// Both scalar kernels assign four threads to each row.
+const TP: u32 = 4;
+
+fn clamp_regs(spec: &Spec) -> u32 {
+    match spec.get_u32("REGS", 4) {
+        1 | 2 | 3 | 4 | 6 | 8 => spec.get_u32("REGS", 4),
+        _ => 4,
+    }
+}
+
+fn clamp_blk(spec: &Spec, key: &str) -> u32 {
+    match spec.get_u32(key, 16) {
+        16 | 32 => spec.get_u32(key, 16),
+        _ => 16,
+    }
+}
+
+fn pick_regs(hd: usize) -> u32 {
+    match (hd / 4).div_ceil(TP as usize) {
+        0..=1 => 1,
+        2 => 2,
+        3 => 3,
+        4 => 4,
+        5..=6 => 6,
+        _ => 8,
+    }
+}
 
 /// Maximum head dimension handled by the tiled FlashAttention kernels.
 pub(crate) const TILED_MAX_HD: usize = 128;

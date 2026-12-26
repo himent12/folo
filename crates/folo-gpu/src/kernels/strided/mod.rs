@@ -14,7 +14,7 @@ use super::{WGSL_ISNAN1, WGSL_MAIN_1D, emit_binds, prod, shape_numel};
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result, shape_err};
 use crate::kernels::elementwise::MAX_RANK;
-use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
+use crate::pipeline::{Access, KernelDef, Params, Spec};
 
 /// Element types of untyped buffers (folo-core's dtypes).
 #[repr(u32)]
@@ -406,15 +406,11 @@ fn gen_scatter_add(spec: &Spec) -> String {
 
 use Access::{Read as R, ReadWrite as RW};
 
-static MOVE: KernelDef =
-    KernelDef { name: "move", storage: &[R, R, RW], source: Source::Generated(gen_move) };
-static SCATTER: KernelDef =
-    KernelDef { name: "scatter", storage: &[R, RW], source: Source::Generated(gen_scatter) };
-static FILL: KernelDef = KernelDef { name: "fill", storage: &[RW], source: Source::Static(FILL_SRC) };
-static CAST: KernelDef =
-    KernelDef { name: "cast_any", storage: &[R, RW], source: Source::Generated(gen_cast) };
-static SCATTER_ADD: KernelDef =
-    KernelDef { name: "scatter_add", storage: &[R, R, RW], source: Source::Generated(gen_scatter_add) };
+static MOVE: KernelDef = KernelDef::generated("move", &[R, R, RW], gen_move);
+static SCATTER: KernelDef = KernelDef::generated("scatter", &[R, RW], gen_scatter);
+static FILL: KernelDef = KernelDef::fixed("fill", &[RW], FILL_SRC);
+static CAST: KernelDef = KernelDef::generated("cast_any", &[R, RW], gen_cast);
+static SCATTER_ADD: KernelDef = KernelDef::generated("scatter_add", &[R, R, RW], gen_scatter_add);
 
 fn threads(e: Elem, n: usize) -> u64 {
     match e.bytes() {

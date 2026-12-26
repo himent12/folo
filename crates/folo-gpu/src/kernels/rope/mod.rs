@@ -12,7 +12,7 @@ use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
 use crate::kernels::gemm::check_dtype;
-use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
+use crate::pipeline::{Access, KernelDef, Params, Spec};
 
 /// Optional 2-D spatial RoPE buffers and grid shape for fused QKV kernels.
 pub struct Rope2dBufs<'a> {
@@ -73,8 +73,7 @@ pub(super) fn check_rope_bufs(
 
 use Access::{Read as R, ReadWrite as RW};
 
-static ROPE2D: KernelDef =
-    KernelDef { name: "rope2d", storage: &[R, R, R, R, R, RW], source: Source::Generated(gen_rope2d) };
+static ROPE2D: KernelDef = KernelDef::generated("rope2d", &[R, R, R, R, R, RW], gen_rope2d);
 
 /// This module's kernels, for the precompile registry (`kernels::find_def`).
 pub(crate) static DEFS: &[&KernelDef] = &[

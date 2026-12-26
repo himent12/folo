@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 
 use crate::kernels::{emit_binds, scalar_io};
-use crate::pipeline::{Access, KernelDef, Source, Spec};
+use crate::pipeline::{Access, KernelDef, Spec};
 
 const QKV_COMMON: &str = "\
 fn is_fin(x: f32) -> bool { return (bitcast<u32>(x) & 0x7fffffffu) < 0x7f800000u; }\n\
@@ -511,46 +511,30 @@ fn gen_qkv_bwd_dw(spec: &Spec, has_rope: bool) -> String {
 
 use Access::{Read as R, ReadWrite as RW};
 
-pub(super) static QKV_FWD: KernelDef = KernelDef {
-    name: "qkv_norm_fwd",
-    storage: &[R, R, R, RW, RW, RW],
-    source: Source::Generated(|s| gen_qkv_fwd(s, false, false)),
-};
-pub(super) static QKV_FWD_RSTD: KernelDef = KernelDef {
-    name: "qkv_norm_fwd_rstd",
-    storage: &[R, R, R, RW, RW, RW, RW],
-    source: Source::Generated(|s| gen_qkv_fwd(s, false, true)),
-};
-pub(super) static QKV_ROPE_FWD: KernelDef = KernelDef {
-    name: "qkv_norm_rope2d_fwd",
-    storage: &[R, R, R, R, R, R, R, RW, RW, RW],
-    source: Source::Generated(|s| gen_qkv_fwd(s, true, false)),
-};
-pub(super) static QKV_ROPE_FWD_RSTD: KernelDef = KernelDef {
-    name: "qkv_norm_rope2d_fwd_rstd",
-    storage: &[R, R, R, R, R, R, R, RW, RW, RW, RW],
-    source: Source::Generated(|s| gen_qkv_fwd(s, true, true)),
-};
-pub(super) static QKV_BWD_DX: KernelDef = KernelDef {
-    name: "qkv_norm_bwd_dx",
-    storage: &[R, R, R, R, R, R, R, RW],
-    source: Source::Generated(|s| gen_qkv_bwd_dx(s, false)),
-};
-pub(super) static QKV_ROPE_BWD_DX: KernelDef = KernelDef {
-    name: "qkv_norm_rope2d_bwd_dx",
-    storage: &[R, R, R, R, R, R, R, R, R, R, R, RW],
-    source: Source::Generated(|s| gen_qkv_bwd_dx(s, true)),
-};
-pub(super) static QKV_BWD_DW: KernelDef = KernelDef {
-    name: "qkv_norm_bwd_dw",
-    storage: &[R, R, R, R, RW, RW],
-    source: Source::Generated(|s| gen_qkv_bwd_dw(s, false)),
-};
-pub(super) static QKV_ROPE_BWD_DW: KernelDef = KernelDef {
-    name: "qkv_norm_rope2d_bwd_dw",
-    storage: &[R, R, R, R, R, R, R, R, RW, RW],
-    source: Source::Generated(|s| gen_qkv_bwd_dw(s, true)),
-};
+pub(super) static QKV_FWD: KernelDef =
+    KernelDef::generated("qkv_norm_fwd", &[R, R, R, RW, RW, RW], |s| gen_qkv_fwd(s, false, false));
+pub(super) static QKV_FWD_RSTD: KernelDef =
+    KernelDef::generated("qkv_norm_fwd_rstd", &[R, R, R, RW, RW, RW, RW], |s| gen_qkv_fwd(s, false, true));
+pub(super) static QKV_ROPE_FWD: KernelDef =
+    KernelDef::generated("qkv_norm_rope2d_fwd", &[R, R, R, R, R, R, R, RW, RW, RW], |s| {
+        gen_qkv_fwd(s, true, false)
+    });
+pub(super) static QKV_ROPE_FWD_RSTD: KernelDef =
+    KernelDef::generated("qkv_norm_rope2d_fwd_rstd", &[R, R, R, R, R, R, R, RW, RW, RW, RW], |s| {
+        gen_qkv_fwd(s, true, true)
+    });
+pub(super) static QKV_BWD_DX: KernelDef =
+    KernelDef::generated("qkv_norm_bwd_dx", &[R, R, R, R, R, R, R, RW], |s| gen_qkv_bwd_dx(s, false));
+pub(super) static QKV_ROPE_BWD_DX: KernelDef =
+    KernelDef::generated("qkv_norm_rope2d_bwd_dx", &[R, R, R, R, R, R, R, R, R, R, R, RW], |s| {
+        gen_qkv_bwd_dx(s, true)
+    });
+pub(super) static QKV_BWD_DW: KernelDef =
+    KernelDef::generated("qkv_norm_bwd_dw", &[R, R, R, R, RW, RW], |s| gen_qkv_bwd_dw(s, false));
+pub(super) static QKV_ROPE_BWD_DW: KernelDef =
+    KernelDef::generated("qkv_norm_rope2d_bwd_dw", &[R, R, R, R, R, R, R, R, RW, RW], |s| {
+        gen_qkv_bwd_dw(s, true)
+    });
 
 pub(super) static QKV_DEFS: &[&KernelDef; 8] = &[
     &QKV_FWD,

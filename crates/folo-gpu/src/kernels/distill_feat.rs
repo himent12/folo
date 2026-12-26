@@ -17,7 +17,7 @@ use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
 use crate::kernels::gemm::check_dtype;
-use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
+use crate::pipeline::{Access, KernelDef, Params, Spec};
 
 use Access::{Read as R, ReadWrite as RW};
 
@@ -530,18 +530,12 @@ fn gen_vfm_bwd(spec: &Spec) -> String {
     )
 }
 
-static CWD_FWD: KernelDef =
-    KernelDef { name: "cwd_fwd", storage: &[R, R, RW], source: Source::Generated(|s| gen_cwd(s, false)) };
-static CWD_COMBINE: KernelDef =
-    KernelDef { name: "cwd_combine", storage: &[R, R, R, RW], source: Source::Generated(gen_cwd_combine) };
-static CWD_BWD: KernelDef =
-    KernelDef { name: "cwd_bwd", storage: &[R, R, R, RW], source: Source::Generated(|s| gen_cwd(s, true)) };
-static VFM_FWD: KernelDef =
-    KernelDef { name: "vfm_fwd", storage: &[R, R, R, RW], source: Source::Generated(gen_vfm_fwd) };
-static VFM_COMBINE: KernelDef =
-    KernelDef { name: "vfm_combine", storage: &[R, RW, RW], source: Source::Generated(gen_vfm_combine) };
-static VFM_BWD: KernelDef =
-    KernelDef { name: "vfm_bwd", storage: &[R, R, R, R, R, RW], source: Source::Generated(gen_vfm_bwd) };
+static CWD_FWD: KernelDef = KernelDef::generated("cwd_fwd", &[R, R, RW], |s| gen_cwd(s, false));
+static CWD_COMBINE: KernelDef = KernelDef::generated("cwd_combine", &[R, R, R, RW], gen_cwd_combine);
+static CWD_BWD: KernelDef = KernelDef::generated("cwd_bwd", &[R, R, R, RW], |s| gen_cwd(s, true));
+static VFM_FWD: KernelDef = KernelDef::generated("vfm_fwd", &[R, R, R, RW], gen_vfm_fwd);
+static VFM_COMBINE: KernelDef = KernelDef::generated("vfm_combine", &[R, RW, RW], gen_vfm_combine);
+static VFM_BWD: KernelDef = KernelDef::generated("vfm_bwd", &[R, R, R, R, R, RW], gen_vfm_bwd);
 
 fn check_u32_span(elems: usize, op: &'static str) -> Result<()> {
     if elems > u32::MAX as usize {

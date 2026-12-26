@@ -21,7 +21,7 @@ use super::{WGSL_CHAN_MERGE, check_buf, prod, use_subgroups, vec_prelude_for, wg
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result, shape_err};
-use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
+use crate::pipeline::{Access, KernelDef, Params, Spec};
 pub(crate) use fused::fused_fits;
 use fused::{
     FUSED_BWD, FUSED_BWD_BUFFERS, FUSED_FWD, FUSED_MAX_UNITS, FUSED_STREAM_MAX_UNITS, FUSED_STREAM_MED_UNITS,
@@ -210,33 +210,18 @@ fn gen_bwd_finalize(spec: &Spec) -> String {
 
 use Access::{Read as R, ReadWrite as RW};
 
-static STATS: KernelDef =
-    KernelDef { name: "bn_stats", storage: &[R, RW], source: Source::Generated(gen_stats) };
-static FINALIZE: KernelDef = KernelDef {
-    name: "bn_finalize",
-    storage: &[R, R, R, RW, RW, RW, RW, RW],
-    source: Source::Generated(gen_finalize),
-};
-static APPLY: KernelDef = KernelDef {
-    name: "bn_apply",
-    storage: &[R, R, RW],
-    source: Source::Generated(|s| gen_grid3d_pass(s, include_str!("../../shaders/bn_apply.wgsl"))),
-};
-static BWD_REDUCE: KernelDef = KernelDef {
-    name: "bn_bwd_reduce",
-    storage: &[R, R, R, R, R, R, RW],
-    source: Source::Generated(gen_bwd_reduce),
-};
-static BWD_FINALIZE: KernelDef = KernelDef {
-    name: "bn_bwd_finalize",
-    storage: &[R, R, R, R, R, RW, RW, RW],
-    source: Source::Generated(gen_bwd_finalize),
-};
-static BWD_DX: KernelDef = KernelDef {
-    name: "bn_bwd_dx",
-    storage: &[R, R, R, RW],
-    source: Source::Generated(|s| gen_grid3d_pass(s, include_str!("../../shaders/bn_bwd_dx.wgsl"))),
-};
+static STATS: KernelDef = KernelDef::generated("bn_stats", &[R, RW], gen_stats);
+static FINALIZE: KernelDef =
+    KernelDef::generated("bn_finalize", &[R, R, R, RW, RW, RW, RW, RW], gen_finalize);
+static APPLY: KernelDef = KernelDef::generated("bn_apply", &[R, R, RW], |s| {
+    gen_grid3d_pass(s, include_str!("../../shaders/bn_apply.wgsl"))
+});
+static BWD_REDUCE: KernelDef = KernelDef::generated("bn_bwd_reduce", &[R, R, R, R, R, R, RW], gen_bwd_reduce);
+static BWD_FINALIZE: KernelDef =
+    KernelDef::generated("bn_bwd_finalize", &[R, R, R, R, R, RW, RW, RW], gen_bwd_finalize);
+static BWD_DX: KernelDef = KernelDef::generated("bn_bwd_dx", &[R, R, R, RW], |s| {
+    gen_grid3d_pass(s, include_str!("../../shaders/bn_bwd_dx.wgsl"))
+});
 
 /// Chunking of each channel's `m` units (`n · hw` scalar or `n · (hw/4)` vec4): `(chunks, chunk length)`.
 fn plan(m: usize, c: usize, vec4: bool) -> (usize, usize) {

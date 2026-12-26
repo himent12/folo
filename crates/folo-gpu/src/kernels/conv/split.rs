@@ -8,7 +8,7 @@ use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
 use crate::kernels::gemm_cat::CAT_WORD;
 use crate::kernels::{UNARY_FN, prod};
-use crate::pipeline::{Access, Kernel, KernelDef, Params, Source, Spec};
+use crate::pipeline::{Access, Kernel, KernelDef, Params, Spec};
 use crate::{DType, UnaryOp};
 
 const TARGET_GROUPS: usize = 480;
@@ -117,23 +117,23 @@ pub(super) fn finish_fits(spec: &Spec) -> bool {
     (1..=MAX_SPLITS).contains(&(spec.get_u32("S", 2) as usize))
 }
 
-pub(super) static SPLIT_FINISH: KernelDef = KernelDef {
-    name: "conv_split_finish",
-    storage: &[Access::Read, Access::Read, Access::ReadWrite],
-    source: Source::Generated(gen_split_finish),
-};
+pub(super) static SPLIT_FINISH: KernelDef = KernelDef::generated(
+    "conv_split_finish",
+    &[Access::Read, Access::Read, Access::ReadWrite],
+    gen_split_finish,
+);
 
-pub(super) static SPLIT_FINISH_RES: KernelDef = KernelDef {
-    name: "conv_split_finish_res",
-    storage: &[Access::Read, Access::Read, Access::ReadWrite, Access::Read],
-    source: Source::Generated(gen_split_finish),
-};
+pub(super) static SPLIT_FINISH_RES: KernelDef = KernelDef::generated(
+    "conv_split_finish_res",
+    &[Access::Read, Access::Read, Access::ReadWrite, Access::Read],
+    gen_split_finish,
+);
 
-pub(super) static UP2X_SPLIT_FINISH: KernelDef = KernelDef {
-    name: "conv_up2x_split_finish",
-    storage: &[Access::Read, Access::Read, Access::ReadWrite],
-    source: Source::Generated(gen_up2x_split_finish),
-};
+pub(super) static UP2X_SPLIT_FINISH: KernelDef = KernelDef::generated(
+    "conv_up2x_split_finish",
+    &[Access::Read, Access::Read, Access::ReadWrite],
+    gen_up2x_split_finish,
+);
 
 #[allow(clippy::too_many_arguments)]
 fn finish_split(
