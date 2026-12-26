@@ -39,6 +39,7 @@ export default function EnvGallery(props: {
   loading: boolean;
   error: unknown;
   selectedIds: readonly string[];
+  loadedSelectionCount: number;
   onToggle: (id: string) => void;
   onSelectIds: (ids: string[]) => void;
   onDeleted: (id: string) => void;
@@ -49,6 +50,11 @@ export default function EnvGallery(props: {
   const deleting = signal<string | null>(null);
 
   const selectedSet = computed(() => new Set(props.selectedIds));
+  const incomplete = computed(() => props.loadedSelectionCount !== props.selectedIds.length);
+  const refreshNotice = computed(() => {
+    if (props.error) return props.envs.length ? 'Could not refresh RL environments.' : null;
+    return incomplete.get() && !props.loading ? 'Some selected environments are missing.' : null;
+  });
   const visible = computed(() => {
     const f = filter.get();
     return f === 'all' ? props.envs : props.envs.filter((e) => e.source === f);
@@ -78,11 +84,11 @@ export default function EnvGallery(props: {
   return (
     <Panel
       title="RL environments"
-      meta={`${num(props.selectedIds.length)} selected of ${num(props.envs.length)}`}
+      meta={incomplete.get() ? `${num(props.selectedIds.length)} selected` : `${num(props.selectedIds.length)} selected of ${num(props.envs.length)}`}
       actions={() => (
         <div class="gal-acts">
           {agentEnvs.get().length > 0 ? (
-            <Button size="sm" variant="secondary" onclick={() => props.onSelectIds(agentEnvs.get().map((e) => e.id))}>
+            <Button size="sm" variant="secondary" disabled={props.loading || !!refreshNotice.get()} onclick={() => props.onSelectIds(agentEnvs.get().map((e) => e.id))}>
               {`Select all generated (${agentEnvs.get().length})`}
             </Button>
           ) : null}
@@ -96,9 +102,18 @@ export default function EnvGallery(props: {
         <div class="gal-bar">
           <Segmented<EnvSourceFilter> wrap size="sm" label="Filter environments by source" value={filter.get()} onchange={(v) => filter.set(v)} options={FILTER_OPTIONS} />
           <span class="sel-note num">
-            {props.selectedIds.length === 0 ? 'Select one or more environments to launch RL training.' : `${count(props.selectedIds.length, 'environment')} queued for training`}
+            {incomplete.get() ? `${num(props.loadedSelectionCount)} of ${count(props.selectedIds.length, 'selected environment')} loaded`
+              : props.selectedIds.length === 0 ? 'Select one or more environments to launch RL training.'
+              : `${count(props.selectedIds.length, 'environment')} queued for training`}
           </span>
         </div>
+
+        {refreshNotice.get() ? (
+          <div class="gal-bar" role="status">
+            <span class="sel-note">{refreshNotice.get()}</span>
+            <Button size="sm" icon={RefreshCw} loading={props.loading} onclick={props.onRetry}>Retry</Button>
+          </div>
+        ) : null}
 
         {props.error && !props.envs.length ? (
           <ErrorState error={props.error} title="Could not load RL environments" retry={props.onRetry} compact />

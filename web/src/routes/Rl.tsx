@@ -185,9 +185,10 @@ export default function Rl() {
                 />
                 <EnvGallery
                   envs={envs.data ?? []}
-                  loading={!envs.data && !envs.error}
-                  error={envs.error}
+                  loading={envs.loading || envs.refreshing}
+                  error={envs.error ?? envs.stale}
                   selectedIds={selectedEnvIds.get()}
+                  loadedSelectionCount={selectedEnvs.get().length}
                   onToggle={toggleEnv}
                   onSelectIds={(ids) => selectedEnvIds.set(ids)}
                   onDeleted={onEnvDeleted}
@@ -196,6 +197,7 @@ export default function Rl() {
                 <RunPanel
                   baseModel={selectedBase.get()}
                   selectedEnvs={selectedEnvs.get()}
+                  selectedCount={selectedEnvIds.get().length}
                   system={system.data}
                   activeRun={activeRun.get()}
                   onStarted={onRunStarted}

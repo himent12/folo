@@ -2108,6 +2108,8 @@ pipeline in `folo-server` (`/api/rl`, [API.md](API.md#reinforcement-learning--ag
   - **`omni-rl:<id>`**: resumes an existing `OmniActorCritic` policy checkpoint paired with its persisted parent Omni
     model (and optional VAE).
   Every completed run exports a loadable `folo.task = "omni-rl"` `.folo` policy (`GET /api/rl/policies/{id}/weights`).
+  RL Studio waits for every selected environment to load before enabling **Start RL training**. If the gallery
+  refresh fails, choose **Retry** to reload it without losing your selection or generating another batch.
 
 ## CLI quickstart (`folo omni`)
 
