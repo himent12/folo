@@ -28,7 +28,7 @@ css`
   .sections { display: none; }
   @media (max-width: 767px) {
     .sections { display: flex; gap: var(--space-4); margin-top: calc(-1 * var(--space-2)); border-bottom: 1px solid var(--line-subtle); }
-    a { position: relative; display: inline-flex; align-items: center; height: 44px; color: var(--text-secondary); font-weight: var(--weight-medium); }
+    a { position: relative; display: inline-flex; align-items: center; justify-content: center; min-width: 44px; height: 44px; color: var(--text-secondary); font-weight: var(--weight-medium); }
     a.on { color: var(--text-primary); }
     a.on::after { content: ''; position: absolute; left: 0; right: 0; bottom: -1px; height: 2px; border-radius: 1px; background: var(--text-primary); }
   }
