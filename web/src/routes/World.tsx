@@ -10,6 +10,7 @@ import { FEATURE_WORLD_MODELS, RL_FEATURE, type WorldCheckpointKind, type WorldD
 import { num } from '$lib/format';
 import { href, router } from '$lib/router';
 import Page from '$lib/shell/Page';
+import { PlaygroundSections } from '$lib/shell/PhoneSections';
 import { setCrumbs } from '$lib/shell/crumbs';
 import Button from '$lib/ui/Button';
 import EmptyState from '$lib/ui/EmptyState';
@@ -149,6 +150,7 @@ export default function World() {
         </Panel>
       ) : (
         <>
+          <PlaygroundSections current="world" features={hub.features ?? system.data?.features} />
           <Tabs<WorldTab> idPrefix="world" label="World Models sections" tabs={tabs.get()} value={tab.get()} onchange={(next) => selectTab(next)} />
           <div id="world-panel" role="tabpanel" aria-labelledby={`world-${tab.get()}`}>
             {tab.get() === 'playground' ? (

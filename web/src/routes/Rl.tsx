@@ -10,6 +10,7 @@ import { RL_FEATURE, type GenerateRlEnvsResponse, type LabelAgent, type RlBaseMo
 import { num } from '$lib/format';
 import { href, router } from '$lib/router';
 import Page from '$lib/shell/Page';
+import { PlaygroundSections } from '$lib/shell/PhoneSections';
 import { setCrumbs } from '$lib/shell/crumbs';
 import Button from '$lib/ui/Button';
 import EmptyState from '$lib/ui/EmptyState';
@@ -157,6 +158,7 @@ export default function Rl() {
         </Panel>
       ) : (
         <>
+          <PlaygroundSections current="rl" features={hub.features ?? system.data?.features} />
           <Tabs<RlTab> idPrefix="rl" label="RL Studio sections" tabs={tabs.get()} value={tab.get()} onchange={(next) => navigateRl(next)} />
           <div id="rl-panel" role="tabpanel" aria-labelledby={`rl-${tab.get()}`}>
             {tab.get() === 'studio' ? (

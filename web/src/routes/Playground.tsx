@@ -15,7 +15,7 @@ import { BrowserEngine, type Backend } from '$lib/inference/browser';
 import { isOom } from '$lib/oom';
 import { router } from '$lib/router';
 import Page from '$lib/shell/Page';
-import PhoneSections from '$lib/shell/PhoneSections';
+import { PlaygroundSections } from '$lib/shell/PhoneSections';
 import { setCrumbs } from '$lib/shell/crumbs';
 import Button from '$lib/ui/Button';
 import EmptyState from '$lib/ui/EmptyState';
@@ -62,7 +62,7 @@ export default function Playground() {
 
   const engine = new BrowserEngine();
   onCleanup(() => engine.dispose());
-  const { system, webgpu, browserOff, trackerBrowserOff, runOnNote, serverPredictOptions, serverPresets, serverProfile, hasWorldModels } = useWasmAvailability(runOn, () => mediaActive.get());
+  const { system, webgpu, browserOff, trackerBrowserOff, runOnNote, serverPredictOptions, serverPresets, serverProfile } = useWasmAvailability(runOn, () => mediaActive.get());
   const canSendVideoToReview = computed(() =>
     !labelUnavailable(system.data) && videoFeatureState(system.data, hub.features) === 'confirmed',
   );
@@ -421,7 +421,7 @@ export default function Playground() {
           </>
         )}
       >
-        {hasWorldModels.get() ? <PhoneSections label="Playground and world models" items={[{ label: 'Playground', path: '/playground', current: true }, { label: 'World Models', path: '/world', current: false }]} /> : null}
+        <PlaygroundSections current="playground" features={hub.features ?? system.data?.features} />
         {narrow.current && ranked.get().length ? pickers(false) : null}
 
         {models.error && !models.data ? (

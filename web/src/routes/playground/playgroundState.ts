@@ -4,7 +4,7 @@ import { hub } from '$lib/api/index';
 import { modelsResource, refreshOnModelsChange } from '$lib/api/models';
 import { Resource } from '$lib/api/resource';
 import {
-  FEATURE_INFERENCE_PRESETS, FEATURE_INFERENCE_PROFILE, FEATURE_WORLD_MODELS,
+  FEATURE_INFERENCE_PRESETS, FEATURE_INFERENCE_PROFILE,
   type Dataset, type DatasetImage as Img, type Model, type Prediction, type Run,
 } from '$lib/api/types';
 import { archFamily, archScaleRank } from '$lib/arch';
@@ -279,12 +279,7 @@ export function useWasmAvailability(runOn: Signal<RunOn>, needRealWasm?: () => b
     const feats = hub.features ?? system.data?.features ?? null;
     return feats === null ? true : feats.includes(FEATURE_INFERENCE_PROFILE);
   });
-  const hasWorldModels = computed(() =>
-    hub.features !== null
-      ? hub.features.includes(FEATURE_WORLD_MODELS)
-      : !!system.data?.features?.includes(FEATURE_WORLD_MODELS),
-  );
-  return { system, webgpu, browserOff, trackerBrowserOff, runOnNote, serverPredictOptions, serverPresets, serverProfile, hasWorldModels };
+  return { system, webgpu, browserOff, trackerBrowserOff, runOnNote, serverPredictOptions, serverPresets, serverProfile };
 }
 
 export function useLocalWeights(input: { modelAId: () => string | null; modelBId: () => string | null; isDestroyed: () => boolean }) {
