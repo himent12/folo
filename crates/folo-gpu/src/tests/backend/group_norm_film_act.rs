@@ -194,53 +194,17 @@ fn group_norm_film_act_selective_grads_f16_edge_cases_and_plans() {
         );
         for pdt in [DType::F32, DType::F16] {
             for act in [NormAct::None, NormAct::Gelu, NormAct::Silu] {
-                let (xc, wc, bc, fsc, fbc) = (
-                    xr.detach().requires_grad_(),
-                    wr.detach().requires_grad_(),
-                    br.detach().requires_grad_(),
-                    fsr.detach().requires_grad_(),
-                    fbr.detach().requires_grad_(),
+                super::fixtures::check_modulated_norm(
+                    dev,
+                    [&xr, &wr, &br, &fsr, &fbr],
+                    &gor,
+                    pdt,
+                    &format!("f16 gn_film {act:?}"),
+                    ["dfs", "dfb"],
+                    |[x, w, b, scale, shift]| {
+                        x.group_norm_film_act(4, Some(w), Some(b), Some(scale), Some(shift), 1e-5, act)
+                    },
                 );
-                let yc = xc
-                    .group_norm_film_act(4, Some(&wc), Some(&bc), Some(&fsc), Some(&fbc), 1e-5, act)
-                    .unwrap();
-                let gc = yc.backward_with(&gor).unwrap();
-
-                let (xg, wg, bg, fsg, fbg) = (
-                    lift(&xr, dev, DType::F16),
-                    lift(&wr, dev, pdt),
-                    lift(&br, dev, pdt),
-                    lift(&fsr, dev, pdt),
-                    lift(&fbr, dev, pdt),
-                );
-                let yg = xg
-                    .group_norm_film_act(4, Some(&wg), Some(&bg), Some(&fsg), Some(&fbg), 1e-5, act)
-                    .unwrap();
-                assert_eq!(yg.dtype(), DType::F16);
-                assert_close_t(&yg.to_dtype(DType::F32).unwrap(), &yc, 3e-2, 2e-2, "f16 gn_film fwd");
-                let gg = yg.backward_with(&to_dev(&gor, dev, DType::F16)).unwrap();
-                assert_eq!(
-                    (
-                        gg.get(&xg).unwrap().dtype(),
-                        gg.get(&wg).unwrap().dtype(),
-                        gg.get(&fsg).unwrap().dtype()
-                    ),
-                    (DType::F16, pdt, pdt)
-                );
-                assert_close_t(
-                    &gg.get(&xg).unwrap().to_dtype(DType::F32).unwrap(),
-                    gc.get(&xc).unwrap(),
-                    6e-2,
-                    3e-2,
-                    "f16 gn_film dx",
-                );
-                for (g_t, c_t, tag) in [
-                    (gg.get(&wg).unwrap(), gc.get(&wc).unwrap(), "dw"),
-                    (gg.get(&fsg).unwrap(), gc.get(&fsc).unwrap(), "dfs"),
-                    (gg.get(&fbg).unwrap(), gc.get(&fbc).unwrap(), "dfb"),
-                ] {
-                    assert_close_t(&g_t.to_dtype(DType::F32).unwrap(), c_t, 8e-2, 3e-2, tag);
-                }
             }
         }
 
@@ -261,41 +225,16 @@ fn group_norm_film_act_selective_grads_f16_edge_cases_and_plans() {
         );
 
         let x_ov = to_dev(&Tensor::ones([1, 2, 1, 4]), dev, DType::F16);
-        let y_ov = f32_v(
-            &x_ov
-                .group_norm_film_act(
-                    1,
-                    None,
-                    None,
-                    None,
-                    Some(
-                        &Tensor::from_slice(&[65_520.0f32, 65_519.0], [1, 2])
-                            .unwrap()
-                            .to_device(dev)
-                            .unwrap(),
-                    ),
-                    1.0,
-                    NormAct::Gelu,
-                )
-                .unwrap(),
-        );
+        let with_shift = |values: [f32; 2], act| {
+            let shift = Tensor::from_slice(&values, [1, 2]).unwrap().to_device(dev).unwrap();
+            f32_v(&x_ov.group_norm_film_act(1, None, None, None, Some(&shift), 1.0, act).unwrap())
+        };
+        let y_ov = with_shift([65_520.0, 65_519.0], NormAct::Gelu);
         assert!(
             y_ov[..4].iter().all(|v| *v == f32::INFINITY)
                 && y_ov[4..].iter().all(|v| (*v - 65_504.0).abs() < 1.0)
         );
-        let y_nan = f32_v(
-            &x_ov
-                .group_norm_film_act(
-                    1,
-                    None,
-                    None,
-                    None,
-                    Some(&Tensor::from_slice(&[f32::NAN, 2.0], [1, 2]).unwrap().to_device(dev).unwrap()),
-                    1.0,
-                    NormAct::Silu,
-                )
-                .unwrap(),
-        );
+        let y_nan = with_shift([f32::NAN, 2.0], NormAct::Silu);
         assert!(
             y_nan[..4].iter().all(|v| v.is_nan()) && y_nan[4..].iter().all(|v| v.is_finite() && *v > 1.0)
         );
@@ -407,13 +346,8 @@ fn adagn_act_portable_subgroup_parity_and_streaming_cancellation() {
                 randn(&[b, c], s + 4).mul_scalar(0.15).unwrap(),
             );
             for &dt in &dtypes {
-                let (x, wt, bt, fs, fb) = (
-                    to_dev(&x_src, dev, dt),
-                    to_dev(&w_src, dev, dt),
-                    to_dev(&b_src, dev, dt),
-                    to_dev(&fs_src, dev, dt),
-                    to_dev(&fb_src, dev, dt),
-                );
+                let [x, wt, bt, fs, fb] =
+                    [&x_src, &w_src, &b_src, &fs_src, &fb_src].map(|t| to_dev(t, dev, dt));
                 for &has_film in &[false, true] {
                     for act in [NormAct::None, NormAct::Gelu, NormAct::Silu] {
                         let (fo, bo) = (has_film.then_some(&fs), has_film.then_some(&fb));
@@ -564,59 +498,40 @@ fn group_norm_fwd_extreme_rescaling_cached_and_uncached_all_variants() {
             );
 
             for act in [NormAct::None, NormAct::Silu] {
-                let want_gn = Tensor::from_vec(
-                    ref_f64(vals, w_v as f64, b_v as f64, None, None, eps as f64, act),
-                    shape,
-                )
-                .unwrap();
-                let (got_gn, ops_gn) = trace_with(&ctx, || {
-                    folo_core::with_no_grad(|| x_g.group_norm_act(groups, Some(&w_g), Some(&b_g), eps, act))
-                        .unwrap()
-                });
-                assert_eq!(ops_gn, vec!["gn_fwd"], "{label} {act:?} p={portable}");
-                assert_close_t(
-                    &got_gn,
-                    &want_gn,
-                    1e-4,
-                    1e-4,
-                    &format!("gn_fwd {label} {act:?} p={portable}"),
-                );
-
-                let want_film = Tensor::from_vec(
-                    ref_f64(
+                for film in [false, true] {
+                    let moments = ref_f64(
                         vals,
                         w_v as f64,
                         b_v as f64,
-                        Some(fs_v as f64),
-                        Some(fb_v as f64),
+                        film.then_some(fs_v as f64),
+                        film.then_some(fb_v as f64),
                         eps as f64,
                         act,
-                    ),
-                    shape,
-                )
-                .unwrap();
-                let (got_film, ops_film) = trace_with(&ctx, || {
-                    folo_core::with_no_grad(|| {
-                        x_g.group_norm_film_act(
-                            groups,
-                            Some(&w_g),
-                            Some(&b_g),
-                            Some(&fs_g),
-                            Some(&fb_g),
-                            eps,
-                            act,
-                        )
-                    })
-                    .unwrap()
-                });
-                assert_eq!(ops_film, vec!["gn_film_fwd"], "{label} film {act:?} p={portable}");
-                assert_close_t(
-                    &got_film,
-                    &want_film,
-                    1e-4,
-                    1e-4,
-                    &format!("gn_film_fwd {label} {act:?} p={portable}"),
-                );
+                    );
+                    let want = Tensor::from_vec(moments, shape).unwrap();
+                    let (got, ops) = trace_with(&ctx, || {
+                        folo_core::with_no_grad(|| {
+                            if film {
+                                x_g.group_norm_film_act(
+                                    groups,
+                                    Some(&w_g),
+                                    Some(&b_g),
+                                    Some(&fs_g),
+                                    Some(&fb_g),
+                                    eps,
+                                    act,
+                                )
+                            } else {
+                                x_g.group_norm_act(groups, Some(&w_g), Some(&b_g), eps, act)
+                            }
+                            .unwrap()
+                        })
+                    });
+                    let kernel = if film { "gn_film_fwd" } else { "gn_fwd" };
+                    let tag = format!("{kernel} {label} {act:?} p={portable}");
+                    assert_eq!(ops, [kernel], "{tag}");
+                    assert_close_t(&got, &want, 1e-4, 1e-4, &tag);
+                }
             }
         }
     }
@@ -717,44 +632,27 @@ fn adagn_act_streaming_zero_input_large_gamma_stays_finite() {
     let fs_huge = to_dev(&Tensor::full([1, 1], 3e38), dev, DType::F32);
     let fb_quarter = to_dev(&Tensor::full([1, 1], 0.25), dev, DType::F32);
 
-    let (got, ops) = trace_with(&ctx, || {
-        folo_core::with_no_grad(|| {
-            crate::group_norm_film_act(&x_zero, 1, Some(&gamma_huge), None, None, None, 1e-5, NormAct::None)
-        })
-        .unwrap()
-    });
-    assert_eq!(ops, vec!["adagn_act"], "streaming plain zero+huge gamma");
-    let vals = got.to_vec::<f32>().unwrap();
-    assert_eq!(vals.len(), 8192);
-    assert!(
-        vals.iter().all(|&v| v == 0.0),
-        "streaming adagn_act plain produced non-zero or NaN: first={:?}",
-        vals.iter().copied().find(|&v| v != 0.0)
-    );
-
-    let (got_film, ops_film) = trace_with(&ctx, || {
-        folo_core::with_no_grad(|| {
-            crate::group_norm_film_act(
-                &x_zero,
-                1,
-                Some(&gamma_huge),
-                None,
-                Some(&fs_huge),
-                Some(&fb_quarter),
-                1e-5,
-                NormAct::None,
-            )
-        })
-        .unwrap()
-    });
-    assert_eq!(ops_film, vec!["adagn_act"], "streaming film zero+huge gamma");
-    let vals_film = got_film.to_vec::<f32>().unwrap();
-    assert_eq!(vals_film.len(), 8192);
-    assert!(
-        vals_film.iter().all(|&v| v == 0.25),
-        "streaming adagn_act film produced unexpected value: first={:?}",
-        vals_film.iter().copied().find(|&v| v != 0.25)
-    );
+    let run = |x: &Tensor, gamma: &Tensor, scale: Option<&Tensor>, shift: Option<&Tensor>, eps, tag: &str| {
+        let (out, ops) = trace_with(&ctx, || {
+            folo_core::with_no_grad(|| {
+                crate::group_norm_film_act(x, 1, Some(gamma), None, scale, shift, eps, NormAct::None).unwrap()
+            })
+        });
+        assert_eq!(ops, ["adagn_act"], "{tag}");
+        out.to_vec::<f32>().unwrap()
+    };
+    for (kind, scale, shift, want) in
+        [("plain", None, None, 0.0), ("film", Some(&fs_huge), Some(&fb_quarter), 0.25)]
+    {
+        let tag = format!("streaming adagn_act {kind} zero+huge gamma");
+        let vals = run(&x_zero, &gamma_huge, scale, shift, 1e-5, &tag);
+        assert_eq!(vals.len(), 8192);
+        assert!(
+            vals.iter().all(|&v| v == want),
+            "{tag}: expected {want}, first mismatch={:?}",
+            vals.iter().copied().find(|&v| v != want)
+        );
+    }
 
     // 2. Small-normal underflow guard on BOTH single-channel (`[1, 1, 1, 8192]`, `HW_VEC4 = true`)
     //    and cross-channel (`[1, 4, 1, 2049]`, `VEC = true, HW_VEC4 = false`):
@@ -771,14 +669,7 @@ fn adagn_act_streaming_zero_input_large_gamma_stays_finite() {
         let x_g = to_dev(&Tensor::from_vec(data, shape).unwrap(), dev, DType::F32);
         let g_g = to_dev(&Tensor::full([c], g_pow67), dev, DType::F32);
         let fs_g = to_dev(&Tensor::full([1, c], fs_pow53), dev, DType::F32);
-        let (out, ops_u) = trace_with(&ctx, || {
-            folo_core::with_no_grad(|| {
-                crate::group_norm_film_act(&x_g, 1, Some(&g_g), None, Some(&fs_g), None, 1.0, NormAct::None)
-            })
-            .unwrap()
-        });
-        assert_eq!(ops_u, vec!["adagn_act"], "underflow {label}");
-        let got_u = out.to_vec::<f32>().unwrap();
+        let got_u = run(&x_g, &g_g, Some(&fs_g), None, 1.0, &format!("underflow {label}"));
         assert_eq!(got_u.len(), n);
         for (i, &v) in got_u.iter().enumerate() {
             let w = want_pat[i & 3];
@@ -794,14 +685,7 @@ fn adagn_act_streaming_zero_input_large_gamma_stays_finite() {
     tail_data[3] = -1e-36;
     let x_tail = to_dev(&Tensor::from_vec(tail_data, [1, 1, 1, 8192]).unwrap(), dev, DType::F32);
     let g_tail = to_dev(&Tensor::full([1], 1.1e20), dev, DType::F32);
-    let (out_tail, ops_tail) = trace_with(&ctx, || {
-        folo_core::with_no_grad(|| {
-            crate::group_norm_film_act(&x_tail, 1, Some(&g_tail), None, None, None, 0.0, NormAct::None)
-        })
-        .unwrap()
-    });
-    assert_eq!(ops_tail, vec!["adagn_act"], "tiny tail underflow");
-    let got_tail = out_tail.to_vec::<f32>().unwrap();
+    let got_tail = run(&x_tail, &g_tail, None, None, 0.0, "tiny tail underflow");
     let want_tiny = 64.0f32 * 1e-36 * 1.1e20;
     assert!(
         (got_tail[2] - want_tiny).abs() <= 1e-4 * want_tiny,
@@ -823,14 +707,7 @@ fn adagn_act_streaming_zero_input_large_gamma_stays_finite() {
         chunk[1] = -4.0;
     }
     let x_ovf = to_dev(&Tensor::from_vec(ovf_data, [1, 1, 1, 8192]).unwrap(), dev, DType::F32);
-    let (out_ovf, ops_ovf) = trace_with(&ctx, || {
-        folo_core::with_no_grad(|| {
-            crate::group_norm_film_act(&x_ovf, 1, Some(&gamma_huge), None, None, None, 0.0, NormAct::None)
-        })
-        .unwrap()
-    });
-    assert_eq!(ops_ovf, vec!["adagn_act"], "overflow ldexp guard");
-    let got_ovf = out_ovf.to_vec::<f32>().unwrap();
+    let got_ovf = run(&x_ovf, &gamma_huge, None, None, 0.0, "overflow ldexp guard");
     for (ci, chunk) in got_ovf.as_chunks::<8>().0.iter().enumerate() {
         assert_eq!(chunk[0], f32::INFINITY, "ovf chunk {ci}[0]={}", chunk[0]);
         assert_eq!(chunk[1], f32::NEG_INFINITY, "ovf chunk {ci}[1]={}", chunk[1]);
@@ -864,23 +741,7 @@ fn adagn_act_streaming_zero_input_large_gamma_stays_finite() {
     let x_cc_g = to_dev(&Tensor::from_vec(x_cc_vec.clone(), [1, c_cc, 1, hw_cc]).unwrap(), dev, DType::F32);
     let g_cc_g = to_dev(&Tensor::from_slice(&gammas_cc, [c_cc]).unwrap(), dev, DType::F32);
     let fs_cc_g = to_dev(&Tensor::from_slice(&fs_cc, [1, c_cc]).unwrap(), dev, DType::F32);
-    let (out_cc, ops_cc) = trace_with(&ctx, || {
-        folo_core::with_no_grad(|| {
-            crate::group_norm_film_act(
-                &x_cc_g,
-                1,
-                Some(&g_cc_g),
-                None,
-                Some(&fs_cc_g),
-                None,
-                0.0,
-                NormAct::None,
-            )
-        })
-        .unwrap()
-    });
-    assert_eq!(ops_cc, vec!["adagn_act"], "cross-channel mixed lanes");
-    let got_cc = out_cc.to_vec::<f32>().unwrap();
+    let got_cc = run(&x_cc_g, &g_cc_g, Some(&fs_cc_g), None, 0.0, "cross-channel mixed lanes");
     assert_eq!(got_cc.len(), x_cc_vec.len());
     for ch in 0..c_cc {
         let g = gammas_cc[ch];

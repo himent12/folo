@@ -219,7 +219,7 @@ fn forward_plan_cross_size_aliasing_poisoned_bit_exact_and_saves_vram() {
 
     // Odd/unaligned multi-stage F32 + F16 cross-size aliasing under `poison_uninit(true)`.
     drop(seq_plans);
-    let dts: &[DType] = if ctx.caps().shader_f16 { &[DType::F32, DType::F16] } else { &[DType::F32] };
+    let dts = super::float_dtypes(ctx.caps().shader_f16);
     for (idx, &dtype) in dts.iter().enumerate() {
         ctx.release_memory().unwrap();
         let mut r = Rng::seed(707 + idx as u64);

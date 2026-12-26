@@ -5,6 +5,7 @@
 
 use std::cmp::Ordering;
 
+use super::{fuse_cls_iou_cpu, make_anchors, sigmoid_cpu};
 use folo_core::backend::DETECT_RECORD_WORDS;
 use folo_core::rng::Rng;
 use folo_core::{ClassSites, DType, DetectDecode, Error as CoreError, Tensor, with_no_grad};
@@ -16,32 +17,8 @@ use folo_gpu::{
 
 use super::{
     PoisonGuard, TEST_LOCK, TcDevs, assert_close, assert_plan_replays, assert_registered, f16_bits, f32_bits,
-    f32s, private_dev, private_no_f16_dev, quant_f16, to_dev, trace_ops,
+    f32s, private_dev, private_no_f16_dev, to_dev, trace_ops,
 };
-
-fn sigmoid_cpu(x: f32) -> f32 {
-    if x.is_nan() {
-        x
-    } else if x <= -88.722_84 {
-        0.0
-    } else if x >= 0.0 {
-        1.0 / (1.0 + (-x).exp())
-    } else {
-        let e = x.exp();
-        e / (1.0 + e)
-    }
-}
-
-fn fuse_cls_iou_cpu(p_cls: f32, p_iou: f32, alpha: f32) -> f32 {
-    if alpha == 0.0 {
-        p_cls
-    } else if alpha == 1.0 {
-        p_iou
-    } else {
-        let s = if p_cls.is_nan() { f32::NAN } else { p_cls.clamp(0.0, 1.0) };
-        if alpha == 0.5 { (s * p_iou).sqrt() } else { s.powf(1.0 - alpha) * p_iou.powf(alpha) }
-    }
-}
 
 /// CPU reference for DFL side `(mean, second_moment, entropy)` on one side's `rm` logits.
 fn cpu_dfl_side(logits: &[f32]) -> (f32, f32, f32) {
@@ -146,15 +123,12 @@ fn unpack_inline(
         .collect()
 }
 
-fn make_anchors(levels: &[(usize, usize, f32)]) -> (Tensor, Vec<f32>, usize) {
-    let a: usize = levels.iter().map(|&(h, w, _)| h * w).sum();
-    let mut anc = Vec::with_capacity(3 * a);
-    for k in 0..3 {
-        for &(h, w, s) in levels {
-            anc.extend((0..h * w).map(|p| [(p % w) as f32 + 0.5, (p / w) as f32 + 0.5, s][k]));
-        }
+#[track_caller]
+fn assert_bits_or_nan(got: f32, want: f32, field: &str) {
+    assert_eq!(got.is_nan(), want.is_nan(), "{field}: got {got}, want {want}");
+    if !want.is_nan() {
+        assert_eq!(got.to_bits(), want.to_bits(), "{field} bit-exact");
     }
-    (Tensor::from_vec(anc.clone(), [3, a]).unwrap(), anc, a)
 }
 
 #[track_caller]
@@ -169,15 +143,12 @@ fn assert_f32_or_nan(got: f32, want: f32, tol: f32, label: &str) {
 #[test]
 fn inline_dfl_stats_detect_and_sites_match_cpu_and_dfl_stats_kernel() {
     let _guard = TEST_LOCK.read().unwrap();
-    let Some((dev, ctx)) = private_dev() else { return };
-    if ctx.caps().max_storage_buffers < 5 {
-        return;
-    }
+    let Some((dev, ctx)) = super::private_dev_with_buffers(5) else { return };
 
     let levels = [(8usize, 8usize, 8.0f32), (4, 4, 16.0)];
     let (anc_cpu, anc_vec, a) = make_anchors(&levels);
     let anc_gpu = anc_cpu.to_device(dev).unwrap();
-    let dts: &[DType] = if ctx.caps().shader_f16 { &[DType::F32, DType::F16] } else { &[DType::F32] };
+    let dts = super::float_dtypes(ctx.caps().shader_f16);
 
     // Test both R <= 32 (register-cached, rm = 16) and R > 32 (streaming loop, rm = 34), B = 1 and B = 4.
     for &(b, rm, nc) in &[(1usize, 16usize, 4usize), (4, 16, 6), (2, 34, 4)] {
@@ -221,9 +192,9 @@ fn inline_dfl_stats_detect_and_sites_match_cpu_and_dfl_stats_kernel() {
             let box_cpu = Tensor::from_vec(box_v, [b, 4 * rm, a]).unwrap();
             let cls_cpu = Tensor::from_vec(cls_v, [b, nc, a]).unwrap();
             let iou_cpu = Tensor::from_vec(iou_v, [b, 1, a]).unwrap();
-            let box_ref = f32s(&if dt == DType::F16 { quant_f16(&box_cpu) } else { box_cpu.clone() });
-            let cls_ref = f32s(&if dt == DType::F16 { quant_f16(&cls_cpu) } else { cls_cpu.clone() });
-            let iou_ref = f32s(&if dt == DType::F16 { quant_f16(&iou_cpu) } else { iou_cpu.clone() });
+            let box_ref = f32s(&super::rounded(&box_cpu, dt));
+            let cls_ref = f32s(&super::rounded(&cls_cpu, dt));
+            let iou_ref = f32s(&super::rounded(&iou_cpu, dt));
 
             let box_g = to_dev(&box_cpu, dev, dt);
             let cls_g = to_dev(&cls_cpu, dev, dt);
@@ -307,16 +278,8 @@ fn inline_dfl_stats_detect_and_sites_match_cpu_and_dfl_stats_kernel() {
                                     if let Some((ref st_v, ch)) = standalone {
                                         let sm1 = st_v[(img * ch + side) * a + an_u];
                                         let sm2 = st_v[(img * ch + 4 + side) * a + an_u];
-                                        if sm1.is_nan() {
-                                            assert!(gm1[side].is_nan());
-                                        } else {
-                                            assert_eq!(gm1[side].to_bits(), sm1.to_bits(), "m1 bit-exact");
-                                        }
-                                        if sm2.is_nan() {
-                                            assert!(gm2[side].is_nan());
-                                        } else {
-                                            assert_eq!(gm2[side].to_bits(), sm2.to_bits(), "m2 bit-exact");
-                                        }
+                                        assert_bits_or_nan(gm1[side], sm1, "m1");
+                                        assert_bits_or_nan(gm2[side], sm2, "m2");
                                     }
                                 }
                                 if cent.is_nan() {
@@ -331,11 +294,7 @@ fn inline_dfl_stats_detect_and_sites_match_cpu_and_dfl_stats_kernel() {
                                 if let Some((ref st_v, ch)) = standalone {
                                     let se_ch = if (stats_mask & DETECT_STATS_MOMENTS) != 0 { 8 } else { 0 };
                                     let se = st_v[(img * ch + se_ch) * a + an_u];
-                                    if se.is_nan() {
-                                        assert!(ge.is_nan());
-                                    } else {
-                                        assert_eq!(ge.to_bits(), se.to_bits(), "entropy bit-exact");
-                                    }
+                                    assert_bits_or_nan(ge, se, "entropy");
                                 }
                             }
                         }
@@ -392,33 +351,19 @@ fn inline_dfl_stats_detect_and_sites_match_cpu_and_dfl_stats_kernel() {
                                     (sr.anchor, sr.class, sr.score.to_bits()),
                                     (dr.anchor, dr.class, dr.score.to_bits())
                                 );
-                                for k in 0..4 {
-                                    assert_eq!(sr.bbox[k].is_nan(), dr.bbox[k].is_nan());
-                                    if !dr.bbox[k].is_nan() {
-                                        assert_eq!(sr.bbox[k].to_bits(), dr.bbox[k].to_bits());
-                                    }
-                                }
-                                if let (Some(sm1), Some(dm1)) = (sr.m1, dr.m1) {
-                                    for k in 0..4 {
-                                        assert_eq!(sm1[k].is_nan(), dm1[k].is_nan());
-                                        if !dm1[k].is_nan() {
-                                            assert_eq!(sm1[k].to_bits(), dm1[k].to_bits());
-                                        }
-                                    }
-                                }
-                                if let (Some(sm2), Some(dm2)) = (sr.m2, dr.m2) {
-                                    for k in 0..4 {
-                                        assert_eq!(sm2[k].is_nan(), dm2[k].is_nan());
-                                        if !dm2[k].is_nan() {
-                                            assert_eq!(sm2[k].to_bits(), dm2[k].to_bits());
+                                for (field, site, dense) in [
+                                    ("bbox", Some(sr.bbox), Some(dr.bbox)),
+                                    ("m1", sr.m1, dr.m1),
+                                    ("m2", sr.m2, dr.m2),
+                                ] {
+                                    if let (Some(site), Some(dense)) = (site, dense) {
+                                        for k in 0..4 {
+                                            assert_bits_or_nan(site[k], dense[k], field);
                                         }
                                     }
                                 }
                                 if let (Some(se), Some(de)) = (sr.ent, dr.ent) {
-                                    assert_eq!(se.is_nan(), de.is_nan());
-                                    if !de.is_nan() {
-                                        assert_eq!(se.to_bits(), de.to_bits());
-                                    }
+                                    assert_bits_or_nan(se, de, "entropy");
                                 }
                             }
                         }
@@ -629,7 +574,7 @@ fn cpu_sppf_maxpool3(x: &Tensor) -> Tensor {
 fn sppf_maxpool3_bit_exact_all_modes_poisoned_and_planned() {
     let _poison = PoisonGuard::enable();
     let Some((dev, ctx)) = private_dev() else { return };
-    let dts: &[DType] = if ctx.caps().shader_f16 { &[DType::F32, DType::F16] } else { &[DType::F32] };
+    let dts = super::float_dtypes(ctx.caps().shader_f16);
 
     // Cover all 3 modes:
     // MODE=0 (PLANE_VEC4): 4x4, 12x20, 20x20 (cap=100), 24x24 (cap=256), 40x40 (cap=512)
@@ -666,7 +611,7 @@ fn sppf_maxpool3_bit_exact_all_modes_poisoned_and_planned() {
                     data[mid] = f32::NAN;
                 }
                 let x_cpu = Tensor::from_vec(data, shape).unwrap();
-                let x_ref = if dt == DType::F16 { quant_f16(&x_cpu) } else { x_cpu.clone() };
+                let x_ref = super::rounded(&x_cpu, dt);
                 let want = cpu_sppf_maxpool3(&x_ref);
 
                 let x_gpu = to_dev(&x_cpu, dev, dt);
@@ -775,7 +720,7 @@ fn project_upcat2x_batched_v2_tuples_and_tc_routing() {
         (2, 256, 256, 64, 128, 16, 10), // folo2-s P3 with detail=64
     ];
 
-    let dts: &[DType] = if devs.has_f16() { &[DType::F32, DType::F16] } else { &[DType::F32] };
+    let dts = super::float_dtypes(devs.has_f16());
 
     with_no_grad(|| {
         for &dt in dts {

@@ -4,38 +4,15 @@
 
 use std::cmp::Ordering;
 
+use super::{fuse_cls_iou_cpu, make_anchors, sigmoid_cpu};
 use folo_core::backend::{Backend, DETECT_RECORD_WORDS};
 use folo_core::rng::Rng;
 use folo_core::{ClassSites, DType, DetectDecode, Device, Error as CoreError, Tensor, with_no_grad};
 use folo_gpu::{ForwardPlans, GpuBackend};
 
-use super::{TEST_LOCK, f32s, private_dev, private_no_f16_dev, quant_f16, to_dev, trace_ops, zeros_on};
+use super::{TEST_LOCK, f32s, private_no_f16_dev, to_dev, trace_ops, zeros_on};
 
 type DetectRec = (u32, u32, f32, [f32; 4]);
-
-fn sigmoid_cpu(x: f32) -> f32 {
-    if x.is_nan() {
-        x
-    } else if x <= -88.722_84 {
-        0.0
-    } else if x >= 0.0 {
-        1.0 / (1.0 + (-x).exp())
-    } else {
-        let e = x.exp();
-        e / (1.0 + e)
-    }
-}
-
-fn fuse_cls_iou_cpu(p_cls: f32, p_iou: f32, alpha: f32) -> f32 {
-    if alpha == 0.0 {
-        return p_cls;
-    }
-    if alpha == 1.0 {
-        return p_iou;
-    }
-    let s = if p_cls.is_nan() { f32::NAN } else { p_cls.clamp(0.0, 1.0) };
-    if alpha == 0.5 { (s * p_iou).sqrt() } else { s.powf(1.0 - alpha) * p_iou.powf(alpha) }
-}
 
 #[allow(clippy::too_many_arguments)]
 fn cpu_detect_iou_ref(
@@ -148,17 +125,6 @@ fn unpack_gpu_records(words: &[u32], b: usize, a: usize) -> Vec<Vec<DetectRec>> 
         .collect()
 }
 
-fn make_anchors_tensor(levels: &[(usize, usize, f32)]) -> (Tensor, Vec<f32>, usize) {
-    let a: usize = levels.iter().map(|&(h, w, _)| h * w).sum();
-    let mut anc = Vec::with_capacity(3 * a);
-    for k in 0..3 {
-        for &(h, w, s) in levels {
-            anc.extend((0..h * w).map(|p| [(p % w) as f32 + 0.5, (p / w) as f32 + 0.5, s][k]));
-        }
-    }
-    (Tensor::from_vec(anc.clone(), [3, a]).unwrap(), anc, a)
-}
-
 #[track_caller]
 fn assert_detect_records_match(got: &[Vec<DetectRec>], want: &[Vec<DetectRec>], label: &str) {
     assert_eq!(got.len(), want.len(), "{label}: batch");
@@ -185,22 +151,17 @@ fn assert_detect_records_match(got: &[Vec<DetectRec>], want: &[Vec<DetectRec>], 
 #[test]
 fn detect_iou_parity_alphas_nc_and_dtypes() {
     let _guard = TEST_LOCK.read().unwrap();
-    let Some((dev, ctx)) = private_dev() else { return };
-    if ctx.caps().max_storage_buffers < 5 {
-        return;
-    }
-    let (anc_cpu, anc_vec, a) = make_anchors_tensor(&[(8, 8, 8.0), (4, 4, 16.0), (2, 2, 32.0)]);
+    let Some((dev, ctx)) = super::private_dev_with_buffers(5) else { return };
+    let (anc_cpu, anc_vec, a) = make_anchors(&[(8, 8, 8.0), (4, 4, 16.0), (2, 2, 32.0)]);
     let anc_gpu = anc_cpu.to_device(dev).unwrap();
-    let dts: &[DType] = if ctx.caps().shader_f16 { &[DType::F32, DType::F16] } else { &[DType::F32] };
-
-    for &dt in dts {
+    for &dt in super::float_dtypes(ctx.caps().shader_f16) {
         for &nc in &[1usize, 4, 80] {
             let (b, rm, conf) = (2usize, 16usize, 0.35f32);
             let mut rng = Rng::seed(1000 + nc as u64 + u64::from(dt == DType::F16) * 99);
             let box_raw = Tensor::rand_uniform([b, 4 * rm, a], -3.0, 3.0, &mut rng);
             let cls_raw = Tensor::rand_uniform([b, nc, a], -4.5, 2.5, &mut rng);
             let iou_raw = Tensor::rand_uniform([b, 1, a], -3.0, 3.0, &mut rng);
-            let q = |t: &Tensor| f32s(&if dt == DType::F16 { quant_f16(t) } else { t.clone() });
+            let q = |t: &Tensor| f32s(&super::rounded(t, dt));
             let (bv, cv, iv) = (q(&box_raw), q(&cls_raw), q(&iou_raw));
             let (box_g, cls_g, iou_g) =
                 (to_dev(&box_raw, dev, dt), to_dev(&cls_raw, dev, dt), to_dev(&iou_raw, dev, dt));
@@ -257,10 +218,7 @@ fn detect_iou_parity_alphas_nc_and_dtypes() {
 #[test]
 fn detect_iou_ties_nan_inf_zero_and_saturated() {
     let _guard = TEST_LOCK.read().unwrap();
-    let Some((dev, ctx)) = private_dev() else { return };
-    if ctx.caps().max_storage_buffers < 5 {
-        return;
-    }
+    let Some((dev, ctx)) = super::private_dev_with_buffers(5) else { return };
     let (inf, ninf, nan) = (f32::INFINITY, f32::NEG_INFINITY, f32::NAN);
 
     let cls_rows: [[f32; 4]; 11] = [
@@ -285,7 +243,7 @@ fn detect_iou_ties_nan_inf_zero_and_saturated() {
         }
     }
     let box_data = vec![0.0f32; 4 * rm * a];
-    let (anc_cpu, anc_vec, _) = make_anchors_tensor(&[(1, a, 8.0)]);
+    let (anc_cpu, anc_vec, _) = make_anchors(&[(1, a, 8.0)]);
     let (anc_g, box_g, cls_g, iou_g) = (
         anc_cpu.to_device(dev).unwrap(),
         Tensor::from_vec(box_data.clone(), [1, 4 * rm, a]).unwrap().to_device(dev).unwrap(),
@@ -340,45 +298,19 @@ fn detect_iou_ties_nan_inf_zero_and_saturated() {
         }
     }
 
-    let dts: &[DType] = if ctx.caps().shader_f16 { &[DType::F32, DType::F16] } else { &[DType::F32] };
-    for &dt in dts {
+    for &dt in super::float_dtypes(ctx.caps().shader_f16) {
         let (b_s, c_s, i_s) = (
             zeros_on([2, 4 * rm, a], dt, dev),
             Tensor::full_with([2, nc, a], 3.0, dt, dev).unwrap(),
             Tensor::full_with([2, 1, a], 3.0, dt, dev).unwrap(),
         );
-        let g_zero = unpack_gpu_records(
-            &Tensor::detect_candidates_with_iou(
-                &b_s,
-                &c_s,
-                Some(&i_s),
-                &anc_g,
-                &DetectDecode { reg_max: rm, num_classes: nc, conf: 0.9999 },
-                0.5,
-            )
-            .unwrap()
-            .unwrap()
-            .to_vec::<u32>()
-            .unwrap(),
-            2,
-            a,
-        );
-        let g_all = unpack_gpu_records(
-            &Tensor::detect_candidates_with_iou(
-                &b_s,
-                &c_s,
-                Some(&i_s),
-                &anc_g,
-                &DetectDecode { reg_max: rm, num_classes: nc, conf: 0.01 },
-                0.5,
-            )
-            .unwrap()
-            .unwrap()
-            .to_vec::<u32>()
-            .unwrap(),
-            2,
-            a,
-        );
+        let decode = |conf| {
+            let p = DetectDecode { reg_max: rm, num_classes: nc, conf };
+            let words = Tensor::detect_candidates_with_iou(&b_s, &c_s, Some(&i_s), &anc_g, &p, 0.5).unwrap();
+            unpack_gpu_records(&words.unwrap().to_vec::<u32>().unwrap(), 2, a)
+        };
+        let g_zero = decode(0.9999);
+        let g_all = decode(0.01);
         assert!(g_zero[0].is_empty() && g_zero[1].is_empty() && (g_all[0].len(), g_all[1].len()) == (a, a));
     }
 }
@@ -386,13 +318,10 @@ fn detect_iou_ties_nan_inf_zero_and_saturated() {
 #[test]
 fn detect_iou_forward_plans_and_zero_runner_up_dispatches() {
     let _guard = TEST_LOCK.read().unwrap();
-    let Some((dev, ctx)) = private_dev() else { return };
-    if ctx.caps().max_storage_buffers < 5 {
-        return;
-    }
+    let Some((dev, ctx)) = super::private_dev_with_buffers(5) else { return };
     let dt = if ctx.caps().shader_f16 { DType::F16 } else { DType::F32 };
     let (b, nc, rm) = (1usize, 16usize, 16usize);
-    let (anc_cpu, _, a) = make_anchors_tensor(&[(16, 16, 8.0), (8, 8, 16.0), (4, 4, 32.0)]);
+    let (anc_cpu, _, a) = make_anchors(&[(16, 16, 8.0), (8, 8, 16.0), (4, 4, 32.0)]);
     let anc_g = anc_cpu.to_device(dev).unwrap();
     let mut rng = Rng::seed(31415);
     let (bx, cl, io) = (
@@ -445,10 +374,7 @@ fn detect_iou_forward_plans_and_zero_runner_up_dispatches() {
 #[test]
 fn detect_iou_backend_validation_and_broadcast_overflow() {
     let _guard = TEST_LOCK.read().unwrap();
-    let Some((dev, ctx)) = private_dev() else { return };
-    if ctx.caps().max_storage_buffers < 5 {
-        return;
-    }
+    let Some((dev, ctx)) = super::private_dev_with_buffers(5) else { return };
     let be = GpuBackend::new(ctx, dev);
     let (b, rm, nc, a) = (1usize, 4usize, 4usize, 6usize);
     let p = DetectDecode { reg_max: rm, num_classes: nc, conf: 0.25 };
@@ -562,18 +488,13 @@ fn detect_iou_backend_validation_and_broadcast_overflow() {
 #[test]
 fn detect_decode_sites_with_iou_api_parity_plans_and_validation() {
     let _guard = TEST_LOCK.read().unwrap();
-    let Some((dev, ctx)) = private_dev() else { return };
-    if ctx.caps().max_storage_buffers < 6 {
-        return;
-    }
+    let Some((dev, ctx)) = super::private_dev_with_buffers(6) else { return };
     let levels = [(8usize, 8usize, 8.0f32), (4, 4, 16.0), (2, 2, 32.0)];
-    let (anc_cpu, _, a) = make_anchors_tensor(&levels);
+    let (anc_cpu, _, a) = make_anchors(&levels);
     let anc_g = anc_cpu.to_device(dev).unwrap();
     let (b, nc, rm, conf, alpha) = (2usize, 6usize, 16usize, 0.30f32, 0.5f32);
     let pre_conf = ((f64::from(conf)).powf(1.0 / (1.0 - f64::from(alpha))) as f32 * (1.0 - 1e-5)).max(0.0);
-    let dts: &[DType] = if ctx.caps().shader_f16 { &[DType::F32, DType::F16] } else { &[DType::F32] };
-
-    for &dt in dts {
+    for &dt in super::float_dtypes(ctx.caps().shader_f16) {
         let mut rng = Rng::seed(777 + u64::from(dt == DType::F16) * 19);
         let (mut cls_lv, mut box_lv, mut iou_lv) = (Vec::new(), Vec::new(), Vec::new());
         for &(h, w, _) in &levels {
@@ -744,10 +665,7 @@ fn detect_decode_sites_with_iou_api_parity_plans_and_validation() {
 #[test]
 fn site_quality_decode_checks_indices_and_gathers_views() {
     let _guard = TEST_LOCK.read().unwrap();
-    let Some((dev, ctx)) = private_dev() else { return };
-    if ctx.caps().max_storage_buffers < 6 {
-        return;
-    }
+    let Some((dev, _ctx)) = super::private_dev_with_buffers(6) else { return };
     let gpu_u32 = |v: &[u32]| Tensor::from_slice(v, [1, v.len()]).unwrap().to_device(dev).unwrap();
     let half = 0.5f32.to_bits();
     let (sites, recs) = (gpu_u32(&[3, 2, 0, u32::MAX]), gpu_u32(&[1, half, u32::MAX, half, 1, half]));

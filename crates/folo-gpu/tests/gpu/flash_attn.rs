@@ -8,8 +8,8 @@ use folo_gpu::GpuOptions;
 use folo_nn::{Module, MultiHeadAttention, MultiHeadAttentionConfig, RoPE2d};
 
 use super::{
-    TEST_LOCK, TcDevs, assert_close, assert_plan_replays, assert_registered, copy_module_tensors,
-    gpu_finite_diff_check, leaf, private_dev, private_dev_opts, to_dev, trace_ops,
+    TEST_LOCK, TcDevs, assert_close, assert_plan_replays, assert_registered, call_flash_bwd,
+    copy_module_tensors, gpu_finite_diff_check, leaf, private_dev, private_dev_opts, to_dev, trace_ops,
 };
 
 fn unfused_attn_ref(
@@ -113,9 +113,9 @@ fn flash_attn_gpu_parity_f32_f16_tc_nontc_and_grad_check() {
                     "{tag}: expected bwd_coop dispatches"
                 );
             }
-            assert_close(gg.get(&qg).unwrap(), gr.get(&q_c).unwrap(), bt, bt, &format!("{tag} dQ"));
-            assert_close(gg.get(&kg).unwrap(), gr.get(&k_c).unwrap(), bt, bt, &format!("{tag} dK"));
-            assert_close(gg.get(&vg).unwrap(), gr.get(&v_c).unwrap(), bt, bt, &format!("{tag} dV"));
+            super::check_grad(&gg, &gr, &qg, &q_c, bt, bt, &format!("{tag} dQ"));
+            super::check_grad(&gg, &gr, &kg, &k_c, bt, bt, &format!("{tag} dK"));
+            super::check_grad(&gg, &gr, &vg, &v_c, bt, bt, &format!("{tag} dV"));
         }
     }
 
@@ -160,9 +160,9 @@ fn flash_attn_gpu_parity_f32_f16_tc_nontc_and_grad_check() {
                     && bops.iter().any(|o| o.name == "flash_attn_bwd_dkv_coop"),
                 "{tag}: expected bwd_coop dispatches"
             );
-            assert_close(gg.get(&qg).unwrap(), gr.get(&q_c).unwrap(), 2e-2, 2e-2, &format!("{tag} dQ"));
-            assert_close(gg.get(&kg).unwrap(), gr.get(&k_c).unwrap(), 2e-2, 2e-2, &format!("{tag} dK"));
-            assert_close(gg.get(&vg).unwrap(), gr.get(&v_c).unwrap(), 2e-2, 2e-2, &format!("{tag} dV"));
+            super::check_grad(&gg, &gr, &qg, &q_c, 2e-2, 2e-2, &format!("{tag} dQ"));
+            super::check_grad(&gg, &gr, &kg, &k_c, 2e-2, 2e-2, &format!("{tag} dK"));
+            super::check_grad(&gg, &gr, &vg, &v_c, 2e-2, 2e-2, &format!("{tag} dV"));
 
             // Exercise single-output backward flags (dQ-only, dK-only, dV-only) on OUTER=64 causal shape.
             if hd == 64 && causal && past_len == 0 {
@@ -192,29 +192,12 @@ fn flash_attn_gpu_parity_f32_f16_tc_nontc_and_grad_check() {
                         (mode == 0, mode != 0),
                         "{tag} partial mode={mode}: unexpected dispatches"
                     );
-                    match mode {
-                        0 => assert_close(
-                            g0.get(&q0).unwrap(),
-                            gr.get(&q_c).unwrap(),
-                            2e-2,
-                            2e-2,
-                            &format!("{tag} dQ-only"),
-                        ),
-                        1 => assert_close(
-                            g0.get(&k0).unwrap(),
-                            gr.get(&k_c).unwrap(),
-                            2e-2,
-                            2e-2,
-                            &format!("{tag} dK-only"),
-                        ),
-                        _ => assert_close(
-                            g0.get(&v0).unwrap(),
-                            gr.get(&v_c).unwrap(),
-                            2e-2,
-                            2e-2,
-                            &format!("{tag} dV-only"),
-                        ),
-                    }
+                    let (x, reference, name) = match mode {
+                        0 => (&q0, &q_c, "dQ"),
+                        1 => (&k0, &k_c, "dK"),
+                        _ => (&v0, &v_c, "dV"),
+                    };
+                    super::check_grad(&g0, &gr, x, reference, 2e-2, 2e-2, &format!("{tag} {name}-only"));
                 }
             }
         }
@@ -424,7 +407,7 @@ fn forward_plans_replay_qkv_flash_attn_and_mha() {
             .unwrap()
             .backward()
             .unwrap();
-        assert_close(g_a.get(&x_a).unwrap(), g_r.get(&x_leaf).unwrap(), 4e-2, 5e-2, "MHA AMP dx");
+        super::check_grad(&g_a, &g_r, &x_a, &x_leaf, 4e-2, 5e-2, "MHA AMP dx");
     }
 }
 
@@ -527,21 +510,9 @@ fn flash_attn_bwd_coop_peaked_softmax_and_gradscaler_parity() {
         let be = folo_core::backend::backend(dev).unwrap();
         let fp = FlashAttnParams { scale, causal: false, past_len: 0, out_bnhd: false, save_lse: true };
         let run_bwd = |need: [bool; 3]| {
-            let [dqs, dks, dvs] = qg_d
-                .with_view(|qv| {
-                    kg_d.with_view(|kv| {
-                        vg_d.with_view(|vv| {
-                            o_ref_g.with_view(|ov| {
-                                go_scaled_g.with_view(|gv| {
-                                    lse_g.with_view(|lv| {
-                                        be.flash_attn_backward(qv, kv, vv, ov, gv, lv, &fp, need)
-                                    })
-                                })
-                            })
-                        })
-                    })
-                })
-                .unwrap();
+            let [dqs, dks, dvs] =
+                call_flash_bwd(be.as_ref(), [&qg_d, &kg_d, &vg_d], &o_ref_g, &go_scaled_g, &lse_g, &fp, need)
+                    .unwrap();
             let wrap = |s: Option<_>, dims: [usize; 4]| {
                 s.map(|st| unscale(&Tensor::from_storage(st, Shape::new(&dims)).unwrap()))
             };
@@ -683,20 +654,7 @@ fn flash_attn_bwd_coop_large_equal_logit_parity() {
         let lse_g = to_dev(&Tensor::from_vec(vec![lse_exact], [1, 1, 1]).unwrap(), dev, DType::F32);
         let fp = FlashAttnParams { scale, causal: false, past_len: 0, out_bnhd: false, save_lse: true };
         let ([dqs, dks, dvs], bops) = trace_ops(ctx, || {
-            qg.with_view(|qv| {
-                kg.with_view(|kv| {
-                    vg.with_view(|vv| {
-                        og_zero.with_view(|ov| {
-                            gog.with_view(|gv| {
-                                lse_g.with_view(|lv| {
-                                    be.flash_attn_backward(qv, kv, vv, ov, gv, lv, &fp, [true; 3])
-                                })
-                            })
-                        })
-                    })
-                })
-            })
-            .unwrap()
+            call_flash_bwd(be.as_ref(), [&qg, &kg, &vg], &og_zero, &gog, &lse_g, &fp, [true; 3]).unwrap()
         });
         assert!(
             bops.iter().any(|o| o.name == "flash_attn_bwd_dq_coop")

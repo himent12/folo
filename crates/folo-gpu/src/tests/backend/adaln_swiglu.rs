@@ -209,42 +209,17 @@ fn adaln_and_swiglu_selective_grads_f16_traces_and_plans() {
             f16_round(&randn(&[2, 16, 32], 5506)),
         );
         for pdt in [DType::F32, DType::F16] {
-            let (xc, wc, bc, scc, shc) = (
-                xr.detach().requires_grad_(),
-                wr.detach().requires_grad_(),
-                br.detach().requires_grad_(),
-                scr.detach().requires_grad_(),
-                shr.detach().requires_grad_(),
+            super::fixtures::check_modulated_norm(
+                dev,
+                [&xr, &wr, &br, &scr, &shr],
+                &gor,
+                pdt,
+                "f16 adaln",
+                ["dsc", "dsh"],
+                |[x, w, b, scale, shift]| {
+                    x.layer_norm_adaln(Some(w), Some(b), Some(scale), Some(shift), 1e-5)
+                },
             );
-            let yc = xc.layer_norm_adaln(Some(&wc), Some(&bc), Some(&scc), Some(&shc), 1e-5).unwrap();
-            let gc = yc.backward_with(&gor).unwrap();
-
-            let (xg, wg, bg, scg, shg) = (
-                lift(&xr, dev, DType::F16),
-                lift(&wr, dev, pdt),
-                lift(&br, dev, pdt),
-                lift(&scr, dev, pdt),
-                lift(&shr, dev, pdt),
-            );
-            let yg = xg.layer_norm_adaln(Some(&wg), Some(&bg), Some(&scg), Some(&shg), 1e-5).unwrap();
-            assert_eq!(yg.dtype(), DType::F16);
-            assert_close_t(&yg.to_dtype(DType::F32).unwrap(), &yc, 3e-2, 2e-2, "f16 adaln fwd");
-            let gg = yg.backward_with(&to_dev(&gor, dev, DType::F16)).unwrap();
-            assert_eq!((gg.get(&xg).unwrap().dtype(), gg.get(&scg).unwrap().dtype()), (DType::F16, pdt));
-            assert_close_t(
-                &gg.get(&xg).unwrap().to_dtype(DType::F32).unwrap(),
-                gc.get(&xc).unwrap(),
-                6e-2,
-                3e-2,
-                "f16 adaln dx",
-            );
-            for (g_t, c_t, tag) in [
-                (gg.get(&wg).unwrap(), gc.get(&wc).unwrap(), "dw"),
-                (gg.get(&scg).unwrap(), gc.get(&scc).unwrap(), "dsc"),
-                (gg.get(&shg).unwrap(), gc.get(&shc).unwrap(), "dsh"),
-            ] {
-                assert_close_t(&g_t.to_dtype(DType::F32).unwrap(), c_t, 8e-2, 3e-2, tag);
-            }
         }
 
         let pr = f16_round(&randn(&[2, 16, 64], 5510));

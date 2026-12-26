@@ -64,21 +64,13 @@ fn qkv_qk_norm_rope2d_gpu_parity_f32_f16_and_grad_check() {
         );
         let (aq_g, ak_g, av_g) =
             (to_dev(&aq_c, dev, DType::F32), to_dev(&ak_c, dev, DType::F32), to_dev(&av_c, dev, DType::F32));
-        let (ch_g, sh_g, cw_g, sw_g) = (
-            to_dev(&rope_cpu.cos_h, dev, DType::F32),
-            to_dev(&rope_cpu.sin_h, dev, DType::F32),
-            to_dev(&rope_cpu.cos_w, dev, DType::F32),
-            to_dev(&rope_cpu.sin_w, dev, DType::F32),
-        );
+        let [ch_g, sh_g, cw_g, sw_g] = [&rope_cpu.cos_h, &rope_cpu.sin_h, &rope_cpu.cos_w, &rope_cpu.sin_w]
+            .map(|t| to_dev(t, dev, DType::F32));
 
         for qk_norm in [false, true] {
             for use_rope in [false, true] {
                 let need_bufs = 6 + usize::from(qk_norm) + if use_rope { 4 } else { 0 };
-                let (qkv_r, wq_r, wk_r) = (
-                    qkv_cpu.detach().requires_grad_(),
-                    wq_cpu.detach().requires_grad_(),
-                    wk_cpu.detach().requires_grad_(),
-                );
+                let [qkv_r, wq_r, wk_r] = [&qkv_cpu, &wq_cpu, &wk_cpu].map(|t| t.detach().requires_grad_());
                 let (qr, kr, vr) = unfused_qkv_ref(
                     &qkv_r,
                     h,
@@ -99,20 +91,13 @@ fn qkv_qk_norm_rope2d_gpu_parity_f32_f16_and_grad_check() {
                     .backward()
                     .unwrap();
 
-                let dts: &[DType] =
-                    if has_f16 && hd <= 128 { &[DType::F32, DType::F16] } else { &[DType::F32] };
-                for &dt in dts {
+                for &dt in super::float_dtypes(has_f16 && hd <= 128) {
                     let (qkv_g, wq_g, wk_g) = (
                         leaf(&qkv_cpu, dev, dt),
                         leaf(&wq_cpu, dev, DType::F32),
                         leaf(&wk_cpu, dev, DType::F32),
                     );
-                    let (ch, sh, cw, sw) = (
-                        to_dev(&ch_g, dev, dt),
-                        to_dev(&sh_g, dev, dt),
-                        to_dev(&cw_g, dev, dt),
-                        to_dev(&sw_g, dev, dt),
-                    );
+                    let [ch, sh, cw, sw] = [&ch_g, &sh_g, &cw_g, &sw_g].map(|t| to_dev(t, dev, dt));
                     let ((qg, kg, vg), ops) = trace_ops(&ctx, || {
                         qkv_g
                             .qkv_qk_norm_rope2d(
@@ -153,29 +138,11 @@ fn qkv_qk_norm_rope2d_gpu_parity_f32_f16_and_grad_check() {
                         .unwrap()
                         .backward()
                         .unwrap();
-                    assert_close(
-                        gg.get(&qkv_g).unwrap(),
-                        gr.get(&qkv_r).unwrap(),
-                        t_dq,
-                        t_dq,
-                        &format!("{tag} dQKV"),
-                    );
+                    super::check_grad(&gg, &gr, &qkv_g, &qkv_r, t_dq, t_dq, &format!("{tag} dQKV"));
                     if qk_norm {
                         assert_eq!(gg.get(&wq_g).unwrap().dtype(), DType::F32);
-                        assert_close(
-                            gg.get(&wq_g).unwrap(),
-                            gr.get(&wq_r).unwrap(),
-                            t_dw_a,
-                            t_dw_r,
-                            &format!("{tag} dWQ"),
-                        );
-                        assert_close(
-                            gg.get(&wk_g).unwrap(),
-                            gr.get(&wk_r).unwrap(),
-                            t_dw_a,
-                            t_dw_r,
-                            &format!("{tag} dWK"),
-                        );
+                        super::check_grad(&gg, &gr, &wq_g, &wq_r, t_dw_a, t_dw_r, &format!("{tag} dWQ"));
+                        super::check_grad(&gg, &gr, &wk_g, &wk_r, t_dw_a, t_dw_r, &format!("{tag} dWK"));
                     }
                 }
             }
@@ -296,27 +263,9 @@ fn qkv_qk_norm_rope2d_gpu_parity_f32_f16_and_grad_check() {
             ),
             (DType::F16, DType::F32, DType::F32)
         );
-        assert_close(
-            gr_f.get(&qkv_f).unwrap(),
-            gr_r.get(&qkv_r).unwrap(),
-            2e-2,
-            2e-2,
-            "fused_qkv_flash_attn !f16 dQKV",
-        );
-        assert_close(
-            gr_f.get(&wq_f).unwrap(),
-            gr_r.get(&wq_r).unwrap(),
-            3e-2,
-            3e-2,
-            "fused_qkv_flash_attn !f16 dWQ",
-        );
-        assert_close(
-            gr_f.get(&wk_f).unwrap(),
-            gr_r.get(&wk_r).unwrap(),
-            3e-2,
-            3e-2,
-            "fused_qkv_flash_attn !f16 dWK",
-        );
+        super::check_grad(&gr_f, &gr_r, &qkv_f, &qkv_r, 2e-2, 2e-2, "fused_qkv_flash_attn !f16 dQKV");
+        super::check_grad(&gr_f, &gr_r, &wq_f, &wq_r, 3e-2, 3e-2, "fused_qkv_flash_attn !f16 dWQ");
+        super::check_grad(&gr_f, &gr_r, &wk_f, &wk_r, 3e-2, 3e-2, "fused_qkv_flash_attn !f16 dWK");
     }
     assert_registered(&ctx, "qkv_rope");
 }

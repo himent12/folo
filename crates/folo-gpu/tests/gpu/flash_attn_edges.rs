@@ -3,39 +3,14 @@
 //! backend dtype/shape validation, and `fwd_coop` large-equal-logit `no_fma`, ragged/causal+past, `-Inf`,
 //! and peaked-softmax accuracy checks.
 
-use folo_core::backend::{Backend, FlashAttnParams, QkvNormRopeParams};
+use folo_core::backend::{FlashAttnParams, QkvNormRopeParams};
 use folo_core::rng::Rng;
-use folo_core::{DType, Error as CoreError, Shape, Storage, Tensor};
+use folo_core::{DType, Error as CoreError, Shape, Tensor};
 
 use super::{
-    PoisonGuard, TEST_LOCK, TcDevs, assert_close, assert_nan_pattern_matches, f32s, leaf, private_dev,
-    to_dev, trace_ops, zeros_on,
+    PoisonGuard, TEST_LOCK, TcDevs, assert_close, assert_nan_pattern_matches, call_flash_bwd, call_flash_fwd,
+    f32s, leaf, private_dev, to_dev, trace_ops, zeros_on,
 };
-
-#[allow(clippy::too_many_arguments)]
-fn call_flash_bwd(
-    be: &dyn Backend,
-    q: &Tensor,
-    k: &Tensor,
-    v: &Tensor,
-    o: &Tensor,
-    go: &Tensor,
-    lse: &Tensor,
-    fp: &FlashAttnParams,
-    need: [bool; 3],
-) -> folo_core::Result<[Option<Storage>; 3]> {
-    q.with_view(|qv| {
-        k.with_view(|kv| {
-            v.with_view(|vv| {
-                o.with_view(|ov| {
-                    go.with_view(|gv| {
-                        lse.with_view(|lv| be.flash_attn_backward(qv, kv, vv, ov, gv, lv, fp, need))
-                    })
-                })
-            })
-        })
-    })
-}
 
 #[test]
 fn flash_attn_nan_propagation_f32_f16_tc_and_nontc() {
@@ -86,9 +61,7 @@ fn flash_attn_nan_propagation_f32_f16_tc_and_nontc() {
 
                     let be = folo_core::backend::backend(dev).unwrap();
                     let fp = FlashAttnParams { scale, causal, past_len: 0, out_bnhd: false, save_lse: true };
-                    let (os, ls) = qg
-                        .with_view(|qv| kg.with_view(|kv| vg.with_view(|vv| be.flash_attn(qv, kv, vv, &fp))))
-                        .unwrap();
+                    let (os, ls) = call_flash_fwd(be.as_ref(), [&qg, &kg, &vg], &fp).unwrap();
                     let lse_v = Tensor::from_storage(ls.unwrap(), Shape::new(&[b, h, n]))
                         .unwrap()
                         .to_vec::<f32>()
@@ -106,20 +79,12 @@ fn flash_attn_nan_propagation_f32_f16_tc_and_nontc() {
                     let gg = og.backward_with(&gog).unwrap();
                     let (dq_g, dk_g, dv_g) =
                         (gg.get(&qg).unwrap(), gg.get(&kg).unwrap(), gg.get(&vg).unwrap());
-                    assert_nan_pattern_matches(
-                        dq_g,
-                        gr_ref.get(&q_c).unwrap(),
-                        tol,
-                        tol,
-                        &format!("{tag} dQ"),
-                    );
-                    assert_nan_pattern_matches(
-                        dv_g,
-                        gr_ref.get(&vc).unwrap(),
-                        tol,
-                        tol,
-                        &format!("{tag} dV"),
-                    );
+                    let check_nan = |grad: &Tensor, reference: &Tensor, name: &str| {
+                        let want = gr_ref.get(reference).unwrap();
+                        assert_nan_pattern_matches(grad, want, tol, tol, &format!("{tag} {name}"));
+                    };
+                    check_nan(dq_g, &q_c, "dQ");
+                    check_nan(dv_g, &vc, "dV");
                     if is_tc && causal && !inject_k0 {
                         for (i, (&a, &bv)) in
                             f32s(dk_g).iter().zip(&f32s(gr_ref.get(&k_c).unwrap())).enumerate()
@@ -135,13 +100,7 @@ fn flash_attn_nan_propagation_f32_f16_tc_and_nontc() {
                             }
                         }
                     } else {
-                        assert_nan_pattern_matches(
-                            dk_g,
-                            gr_ref.get(&k_c).unwrap(),
-                            tol,
-                            tol,
-                            &format!("{tag} dK"),
-                        );
+                        check_nan(dk_g, &k_c, "dK");
                     }
 
                     let flag = Tensor::zeros_with([1], DType::U32, dev).unwrap();
@@ -183,67 +142,26 @@ fn flash_attn_causal_masked_inf_no_leakage() {
             let be = folo_core::backend::backend(dev).unwrap();
             let (qg, kg, vg, gog) =
                 (to_dev(&q_c, dev, dt), to_dev(&k_c, dev, dt), to_dev(&v_c, dev, dt), to_dev(&go_c, dev, dt));
-            let (os, ls) = qg
-                .with_view(|qv| kg.with_view(|kv| vg.with_view(|vv| be.flash_attn(qv, kv, vv, &fp))))
-                .unwrap();
+            let (os, ls) = call_flash_fwd(be.as_ref(), [&qg, &kg, &vg], &fp).unwrap();
             let og = Tensor::from_storage(os, Shape::new(&[b, h, n, hd])).unwrap();
             let lse = Tensor::from_storage(ls.unwrap(), Shape::new(&[b, h, n])).unwrap();
-            let [dq_s, dk_s, dv_s] =
-                call_flash_bwd(be.as_ref(), &qg, &kg, &vg, &og, &gog, &lse, &fp, [true; 3]).unwrap();
-            let dq_ref = Tensor::from_storage(dq_s.unwrap(), Shape::new(&[b, h, n, hd])).unwrap();
-            let dk_ref = Tensor::from_storage(dk_s.unwrap(), Shape::new(&[b, h, n, hd])).unwrap();
-            let dv_ref = Tensor::from_storage(dv_s.unwrap(), Shape::new(&[b, h, n, hd])).unwrap();
+            let backward = |v: &Tensor, go: &Tensor, need| {
+                call_flash_bwd(be.as_ref(), [&qg, &kg, v], &og, go, &lse, &fp, need).unwrap()
+            };
+            let tensor =
+                |data: Option<_>| Tensor::from_storage(data.unwrap(), Shape::new(&[b, h, n, hd])).unwrap();
+            let [dq, dk, dv] = backward(&vg, &gog, [true; 3]).map(tensor);
+            let check_rows = |got, want: &Tensor, start, name| {
+                let rows = |t: &Tensor| t.narrow(1, 0, 1).unwrap().narrow(2, start, n - 1).unwrap();
+                assert_close(&rows(&tensor(got)), &rows(want), tol, tol, &format!("{tag} {name}"));
+            };
+            let [dq_inf, _, _] = backward(&to_dev(&v_inf_c, dev, dt), &gog, [true, false, false]);
+            check_rows(dq_inf, &dq, 0, "dQ");
 
-            let [dq_inf_s, _, _] = call_flash_bwd(
-                be.as_ref(),
-                &qg,
-                &kg,
-                &to_dev(&v_inf_c, dev, dt),
-                &og,
-                &gog,
-                &lse,
-                &fp,
-                [true, false, false],
-            )
-            .unwrap();
-            let dq_inf = Tensor::from_storage(dq_inf_s.unwrap(), Shape::new(&[b, h, n, hd])).unwrap();
-            assert_close(
-                &dq_inf.narrow(1, 0, 1).unwrap().narrow(2, 0, n - 1).unwrap(),
-                &dq_ref.narrow(1, 0, 1).unwrap().narrow(2, 0, n - 1).unwrap(),
-                tol,
-                tol,
-                &format!("{tag} dQ"),
-            );
-
-            let [_, dk_inf_s, dv_inf_s] = call_flash_bwd(
-                be.as_ref(),
-                &qg,
-                &kg,
-                &vg,
-                &og,
-                &to_dev(&go_inf_c, dev, dt),
-                &lse,
-                &fp,
-                [false, true, !is_tc],
-            )
-            .unwrap();
-            let dk_inf = Tensor::from_storage(dk_inf_s.unwrap(), Shape::new(&[b, h, n, hd])).unwrap();
-            assert_close(
-                &dk_inf.narrow(1, 0, 1).unwrap().narrow(2, 1, n - 1).unwrap(),
-                &dk_ref.narrow(1, 0, 1).unwrap().narrow(2, 1, n - 1).unwrap(),
-                tol,
-                tol,
-                &format!("{tag} dK"),
-            );
+            let [_, dk_inf, dv_inf] = backward(&vg, &to_dev(&go_inf_c, dev, dt), [false, true, !is_tc]);
+            check_rows(dk_inf, &dk, 1, "dK");
             if !is_tc {
-                let dv_inf = Tensor::from_storage(dv_inf_s.unwrap(), Shape::new(&[b, h, n, hd])).unwrap();
-                assert_close(
-                    &dv_inf.narrow(1, 0, 1).unwrap().narrow(2, 1, n - 1).unwrap(),
-                    &dv_ref.narrow(1, 0, 1).unwrap().narrow(2, 1, n - 1).unwrap(),
-                    tol,
-                    tol,
-                    &format!("{tag} dV"),
-                );
+                check_rows(dv_inf, &dv, 1, "dV");
             }
         }
     }
@@ -254,24 +172,21 @@ fn zero_dim_poison_uninit_fills_and_backend_validation() {
     let _poison = PoisonGuard::enable();
     let Some((dev, ctx)) = private_dev() else { return };
     let be = folo_core::backend::backend(dev).unwrap();
-    let dts: &[DType] = if ctx.caps().shader_f16 { &[DType::F32, DType::F16] } else { &[DType::F32] };
-
-    for &dt in dts {
+    for &dt in super::float_dtypes(ctx.caps().shader_f16) {
         let fp = FlashAttnParams { scale: 0.25, causal: true, past_len: 0, out_bnhd: false, save_lse: true };
         let (q, k0, v0) = (
             zeros_on([1, 2, 4, 16], dt, dev),
             zeros_on([1, 2, 0, 16], dt, dev),
             zeros_on([1, 2, 0, 16], dt, dev),
         );
-        let (os, ls) =
-            q.with_view(|qv| k0.with_view(|kv| v0.with_view(|vv| be.flash_attn(qv, kv, vv, &fp)))).unwrap();
+        let (os, ls) = call_flash_fwd(be.as_ref(), [&q, &k0, &v0], &fp).unwrap();
         let o_t = Tensor::from_storage(os, Shape::new(&[1, 2, 4, 16])).unwrap();
         let l_t = Tensor::from_storage(ls.unwrap(), Shape::new(&[1, 2, 4])).unwrap();
         assert!(f32s(&o_t).iter().all(|&x| x == 0.0));
         assert!(l_t.to_vec::<f32>().unwrap().iter().all(|&x| x == f32::NEG_INFINITY));
 
         let [dq_s, dk_s, dv_s] =
-            call_flash_bwd(be.as_ref(), &q, &k0, &v0, &o_t, &o_t, &l_t, &fp, [true; 3]).unwrap();
+            call_flash_bwd(be.as_ref(), [&q, &k0, &v0], &o_t, &o_t, &l_t, &fp, [true; 3]).unwrap();
         assert!(
             f32s(&Tensor::from_storage(dq_s.unwrap(), Shape::new(&[1, 2, 4, 16])).unwrap())
                 .iter()
@@ -286,7 +201,7 @@ fn zero_dim_poison_uninit_fills_and_backend_validation() {
             zeros_on([1, 2, 4, 16], dt, dev),
         );
         let [dq0_s, dk4_s, dv4_s] =
-            call_flash_bwd(be.as_ref(), &q0, &k4, &v4, &q0, &q0, &l0, &fp, [true; 3]).unwrap();
+            call_flash_bwd(be.as_ref(), [&q0, &k4, &v4], &q0, &q0, &l0, &fp, [true; 3]).unwrap();
         assert_eq!(dq0_s.unwrap().len(), 0);
         assert!(
             f32s(&Tensor::from_storage(dk4_s.unwrap(), Shape::new(&[1, 2, 4, 16])).unwrap())
@@ -360,7 +275,7 @@ fn zero_dim_poison_uninit_fills_and_backend_validation() {
         Err(CoreError::DTypeMismatch { expected: DType::F32, got: DType::F16, .. })
     ));
     assert!(matches!(
-        call_flash_bwd(be.as_ref(), &q32, &q32, &q32, &q32, &q32, &lse_bad, &fp, [true, false, false]),
+        call_flash_bwd(be.as_ref(), [&q32, &q32, &q32], &q32, &q32, &lse_bad, &fp, [true, false, false]),
         Err(CoreError::ShapeMismatch { .. })
     ));
 }
@@ -474,9 +389,7 @@ fn flash_attn_fwd_coop_large_equal_logits_exact_o_and_lse() {
         let kg = to_dev(&Tensor::from_vec(k_v, [1, 1, n, hd]).unwrap(), dev, DType::F16);
         let vg = to_dev(&Tensor::from_vec(v_v, [1, 1, n, hd]).unwrap(), dev, DType::F16);
         let fp = FlashAttnParams { scale, causal: false, past_len: 0, out_bnhd, save_lse };
-        let ((os, ls), ops) = trace_ops(ctx, || {
-            qg.with_view(|qv| kg.with_view(|kv| vg.with_view(|vv| be.flash_attn(qv, kv, vv, &fp)))).unwrap()
-        });
+        let ((os, ls), ops) = trace_ops(ctx, || call_flash_fwd(be.as_ref(), [&qg, &kg, &vg], &fp).unwrap());
         let want_kern = if save_lse { "flash_attn_fwd_coop_lse" } else { "flash_attn_fwd_coop" };
         assert_eq!(ops.len(), 1, "{label}: expected 1 dispatch");
         assert_eq!(ops[0].name, want_kern, "{label}: expected {want_kern}");
@@ -542,9 +455,7 @@ fn flash_attn_fwd_coop_ragged_dims_causal_past_and_edges() {
         let kg = to_dev(&Tensor::from_vec(k_v, [b, h, nkv, hd]).unwrap(), dev, DType::F16);
         let vg = to_dev(&Tensor::from_vec(v_v, [b, h, nkv, hd]).unwrap(), dev, DType::F16);
         let fp = FlashAttnParams { scale, causal, past_len, out_bnhd, save_lse };
-        let ((os, ls), ops) = trace_ops(ctx, || {
-            qg.with_view(|qv| kg.with_view(|kv| vg.with_view(|vv| be.flash_attn(qv, kv, vv, &fp)))).unwrap()
-        });
+        let ((os, ls), ops) = trace_ops(ctx, || call_flash_fwd(be.as_ref(), [&qg, &kg, &vg], &fp).unwrap());
         let tag = format!(
             "ragged b={b} h={h} {nq}x{nkv} hd={hd} causal={causal} past={past_len} bnhd={out_bnhd} lse={save_lse}"
         );
@@ -591,8 +502,7 @@ fn flash_attn_fwd_coop_ragged_dims_causal_past_and_edges() {
         let kg = to_dev(&Tensor::from_vec(k_v, [1, 1, n, hd]).unwrap(), dev, DType::F16);
         let vg = to_dev(&Tensor::from_vec(v_v.clone(), [1, 1, n, hd]).unwrap(), dev, DType::F16);
         let fp = FlashAttnParams { scale, causal: false, past_len: 0, out_bnhd: false, save_lse: true };
-        let (os, ls) =
-            qg.with_view(|qv| kg.with_view(|kv| vg.with_view(|vv| be.flash_attn(qv, kv, vv, &fp)))).unwrap();
+        let (os, ls) = call_flash_fwd(be.as_ref(), [&qg, &kg, &vg], &fp).unwrap();
         let o_got = f32s(&Tensor::from_storage(os, Shape::new(&[1, 1, n, hd])).unwrap());
         let lse_got =
             Tensor::from_storage(ls.unwrap(), Shape::new(&[1, 1, n])).unwrap().to_vec::<f32>().unwrap();
@@ -641,10 +551,8 @@ fn flash_attn_fwd_coop_ragged_dims_causal_past_and_edges() {
         for (kind, k_mix) in [("carried_neginf", k_carried), ("interior_neginf", k_interior)] {
             let (o_mw, lse_mw) = cpu_flash_ref(&q_pos, &k_mix, &v_v, 1, 1, 16, n, hd, scale, false, 0, false);
             let kmg = to_dev(&Tensor::from_vec(k_mix, [1, 1, n, hd]).unwrap(), dev, DType::F16);
-            let ((osm, lsm), ops) = trace_ops(ctx, || {
-                qmg.with_view(|qv| kmg.with_view(|kv| vg.with_view(|vv| be.flash_attn(qv, kv, vv, &fp))))
-                    .unwrap()
-            });
+            let ((osm, lsm), ops) =
+                trace_ops(ctx, || call_flash_fwd(be.as_ref(), [&qmg, &kmg, &vg], &fp).unwrap());
             assert_eq!(ops.len(), 1, "{kind} hd={hd} n={n}: expected 1 dispatch");
             assert_eq!(ops[0].name, "flash_attn_fwd_coop_lse", "{kind} hd={hd} n={n}");
             assert_close(
@@ -683,8 +591,7 @@ fn flash_attn_fwd_coop_ragged_dims_causal_past_and_edges() {
         let kg = to_dev(&Tensor::from_vec(k_v, [1, 1, nkv, hd]).unwrap(), dev, DType::F16);
         let vg = to_dev(&Tensor::from_vec(v_v, [1, 1, nkv, hd]).unwrap(), dev, DType::F16);
         let fp = FlashAttnParams { scale: 1.0, causal: false, past_len: 0, out_bnhd: false, save_lse: true };
-        let (os, ls) =
-            qg.with_view(|qv| kg.with_view(|kv| vg.with_view(|vv| be.flash_attn(qv, kv, vv, &fp)))).unwrap();
+        let (os, ls) = call_flash_fwd(be.as_ref(), [&qg, &kg, &vg], &fp).unwrap();
         let o_got = f32s(&Tensor::from_storage(os, Shape::new(&[1, 1, nq, hd])).unwrap());
         let lse_got =
             Tensor::from_storage(ls.unwrap(), Shape::new(&[1, 1, nq])).unwrap().to_vec::<f32>().unwrap();

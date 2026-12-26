@@ -47,145 +47,67 @@ fn spatial_split_f32_and_f16_shapes_acts_and_film_match_cpu() {
         } else {
             &[NormAct::None, NormAct::Silu]
         };
-        for &act in acts {
-            let (xc, wc, bc) =
-                (x.detach().requires_grad_(), w.detach().requires_grad_(), b.detach().requires_grad_());
-            let yc = if act == NormAct::None {
-                xc.group_norm(g, Some(&wc), Some(&bc), 1e-5).unwrap()
-            } else {
-                xc.group_norm_act(g, Some(&wc), Some(&bc), 1e-5, act).unwrap()
-            };
-            let gc = yc.backward_with(&go).unwrap();
-
-            let (xg, wg, bg, go_g) = (
-                leaf(&x, dev, DType::F32),
-                leaf(&w, dev, DType::F32),
-                leaf(&b, dev, DType::F32),
-                to_dev(&go, dev, DType::F32),
-            );
-            let ((yg, gg), ops) = trace_names(&ctx, || {
-                let y = if act == NormAct::None {
-                    xg.group_norm(g, Some(&wg), Some(&bg), 1e-5).unwrap()
-                } else {
-                    xg.group_norm_act(g, Some(&wg), Some(&bg), 1e-5, act).unwrap()
+        let check_f32 = |act: NormAct, proj: Option<&Tensor>| {
+            let run = |d| {
+                let [xd, wd, bd] = [&x, &w, &b].map(|t| leaf(t, d, DType::F32));
+                let pd = proj.map(|p| leaf(p, d, DType::F32));
+                let upstream = to_dev(&go, d, DType::F32);
+                let eval = || {
+                    let y = if let Some(p) = &pd {
+                        let scale = p.narrow(1, 0, c).unwrap();
+                        let shift = p.narrow(1, c, c).unwrap();
+                        xd.group_norm_film_act(g, Some(&wd), Some(&bd), Some(&scale), Some(&shift), 1e-5, act)
+                    } else if act == NormAct::None {
+                        xd.group_norm(g, Some(&wd), Some(&bd), 1e-5)
+                    } else {
+                        xd.group_norm_act(g, Some(&wd), Some(&bd), 1e-5, act)
+                    }
+                    .unwrap();
+                    let gr = y.backward_with(&upstream).unwrap();
+                    (y, gr)
                 };
-                let gr = y.backward_with(&go_g).unwrap();
-                (y, gr)
-            });
-            let (wp, wa) = if act == NormAct::None {
-                ("gn_bwd_dx_part", "gn_bwd_dx_apply")
-            } else {
-                ("gn_act_bwd_dx_part", "gn_act_bwd_dx_apply")
+                let ((y, gr), ops) =
+                    if d == Device::Cpu { (eval(), vec![]) } else { trace_names(&ctx, eval) };
+                (y, gr, [xd, wd, bd], pd, ops)
             };
-            for want in ["gn_stats_part", "gn_apply_split", wp, wa] {
+            let (yc, gc, [xc, wc, bc], pc, _) = run(Device::Cpu);
+            let (yg, gg, [xg, wg, bg], pg, ops) = run(dev);
+            let (kernels, param_tol, kind): (&[&str], _, _) = if proj.is_some() {
+                (&["gn_film_apply_split", "gn_film_bwd_dx_part", "gn_film_bwd_dx_apply"], 8e-3, "film")
+            } else if act == NormAct::None {
+                (&["gn_stats_part", "gn_apply_split", "gn_bwd_dx_part", "gn_bwd_dx_apply"], 5e-3, "plain")
+            } else {
+                (
+                    &["gn_stats_part", "gn_apply_split", "gn_act_bwd_dx_part", "gn_act_bwd_dx_apply"],
+                    5e-3,
+                    "act",
+                )
+            };
+            let tag = format!("f32 {kind} {label} {act:?}");
+            for &want in kernels {
                 assert!(
                     ops.iter().any(|&(name, grp)| name == want && grp[0] >= 2 && grp[1] == ng),
-                    "{label} {act:?}: missing {want}"
+                    "{tag}: missing {want}"
                 );
             }
-            assert_close(&yg, &yc, 5e-4, 5e-4, &format!("f32 fwd {label} {act:?}"));
-            assert_close(
-                gg.get(&xg).unwrap(),
-                gc.get(&xc).unwrap(),
-                5e-4,
-                5e-4,
-                &format!("f32 dx {label} {act:?}"),
-            );
-            assert_close(
-                gg.get(&wg).unwrap(),
-                gc.get(&wc).unwrap(),
-                5e-3,
-                1e-3,
-                &format!("f32 dw {label} {act:?}"),
-            );
-            assert_close(
-                gg.get(&bg).unwrap(),
-                gc.get(&bc).unwrap(),
-                5e-3,
-                1e-3,
-                &format!("f32 db {label} {act:?}"),
-            );
+            assert_close(&yg, &yc, 5e-4, 5e-4, &format!("{tag} fwd"));
+            super::check_grad(&gg, &gc, &xg, &xc, 5e-4, 5e-4, &format!("{tag} dx"));
+            let check_param = |g, c, name| {
+                super::check_grad(&gg, &gc, g, c, param_tol, 1e-3, &format!("{tag} {name}"));
+            };
+            check_param(&wg, &wc, "dw");
+            check_param(&bg, &bc, "db");
+            if let (Some(pg), Some(pc)) = (&pg, &pc) {
+                check_param(pg, pc, "dproj");
+            }
+        };
+        for &act in acts {
+            check_f32(act, None);
         }
-
         if matches!(idx, 0 | 2 | 3 | 4 | 5) {
             let proj = Tensor::cat(&[&fs, &fb], 1).unwrap();
             for act in [NormAct::None, NormAct::Silu, NormAct::Gelu] {
-                let (xc, wc, bc, pc) = (
-                    x.detach().requires_grad_(),
-                    w.detach().requires_grad_(),
-                    b.detach().requires_grad_(),
-                    proj.detach().requires_grad_(),
-                );
-                let yc = xc
-                    .group_norm_film_act(
-                        g,
-                        Some(&wc),
-                        Some(&bc),
-                        Some(&pc.narrow(1, 0, c).unwrap()),
-                        Some(&pc.narrow(1, c, c).unwrap()),
-                        1e-5,
-                        act,
-                    )
-                    .unwrap();
-                let gc = yc.backward_with(&go).unwrap();
-
-                let (xg, wg, bg, pg, go_g) = (
-                    leaf(&x, dev, DType::F32),
-                    leaf(&w, dev, DType::F32),
-                    leaf(&b, dev, DType::F32),
-                    leaf(&proj, dev, DType::F32),
-                    to_dev(&go, dev, DType::F32),
-                );
-                let ((yg, gg), ops) = trace_names(&ctx, || {
-                    let y = xg
-                        .group_norm_film_act(
-                            g,
-                            Some(&wg),
-                            Some(&bg),
-                            Some(&pg.narrow(1, 0, c).unwrap()),
-                            Some(&pg.narrow(1, c, c).unwrap()),
-                            1e-5,
-                            act,
-                        )
-                        .unwrap();
-                    let gr = y.backward_with(&go_g).unwrap();
-                    (y, gr)
-                });
-                for want in ["gn_film_apply_split", "gn_film_bwd_dx_part", "gn_film_bwd_dx_apply"] {
-                    assert!(
-                        ops.iter().any(|&(name, grp)| name == want && grp[0] >= 2 && grp[1] == ng),
-                        "{label} film {act:?}: missing {want}"
-                    );
-                }
-                assert_close(&yg, &yc, 5e-4, 5e-4, &format!("f32 film fwd {label} {act:?}"));
-                assert_close(
-                    gg.get(&xg).unwrap(),
-                    gc.get(&xc).unwrap(),
-                    5e-4,
-                    5e-4,
-                    &format!("f32 film dx {label} {act:?}"),
-                );
-                assert_close(
-                    gg.get(&wg).unwrap(),
-                    gc.get(&wc).unwrap(),
-                    8e-3,
-                    1e-3,
-                    &format!("f32 film dw {label} {act:?}"),
-                );
-                assert_close(
-                    gg.get(&bg).unwrap(),
-                    gc.get(&bc).unwrap(),
-                    8e-3,
-                    1e-3,
-                    &format!("f32 film db {label} {act:?}"),
-                );
-                assert_close(
-                    gg.get(&pg).unwrap(),
-                    gc.get(&pc).unwrap(),
-                    8e-3,
-                    1e-3,
-                    &format!("f32 film dproj {label} {act:?}"),
-                );
+                check_f32(act, Some(&proj));
             }
         }
 
@@ -202,75 +124,31 @@ fn spatial_split_f32_and_f16_shapes_acts_and_film_match_cpu() {
                     continue;
                 }
                 let (w_ref, b_ref) = if pdt == DType::F16 { (&wq, &bq) } else { (&w, &b) };
-                let (xc, wc, bc, fsc, fbc) = (
-                    xq.detach().requires_grad_(),
-                    w_ref.detach().requires_grad_(),
-                    b_ref.detach().requires_grad_(),
-                    fsq.detach().requires_grad_(),
-                    fbq.detach().requires_grad_(),
-                );
-                let yc = if with_film {
-                    xc.group_norm_film_act(g, Some(&wc), Some(&bc), Some(&fsc), Some(&fbc), 1e-5, act)
-                        .unwrap()
-                } else {
-                    xc.group_norm_act(g, Some(&wc), Some(&bc), 1e-5, act).unwrap()
+                let forward = |[x, w, b, scale, shift]: &[Tensor; 5]| {
+                    if with_film {
+                        x.group_norm_film_act(g, Some(w), Some(b), Some(scale), Some(shift), 1e-5, act)
+                    } else {
+                        x.group_norm_act(g, Some(w), Some(b), 1e-5, act)
+                    }
+                    .unwrap()
                 };
+                let inputs = [&xq, w_ref, b_ref, &fsq, &fbq];
+                let cpu = inputs.map(|t| t.detach().requires_grad_());
+                let yc = forward(&cpu);
                 let gc = yc.backward_with(&goq).unwrap();
-
-                let (xg, wg, bg, fsg, fbg) = (
-                    leaf(&xq, dev, DType::F16),
-                    leaf(w_ref, dev, pdt),
-                    leaf(b_ref, dev, pdt),
-                    leaf(&fsq, dev, pdt),
-                    leaf(&fbq, dev, pdt),
-                );
-                let yg = if with_film {
-                    xg.group_norm_film_act(g, Some(&wg), Some(&bg), Some(&fsg), Some(&fbg), 1e-5, act)
-                        .unwrap()
-                } else {
-                    xg.group_norm_act(g, Some(&wg), Some(&bg), 1e-5, act).unwrap()
-                };
+                let gpu =
+                    std::array::from_fn(|i| leaf(inputs[i], dev, if i == 0 { DType::F16 } else { pdt }));
+                let yg = forward(&gpu);
                 assert_eq!(yg.dtype(), DType::F16);
                 assert_close(&yg, &yc, 2e-2, 2e-2, &format!("f16 fwd {label} {act:?}"));
                 let gg = yg.backward_with(&to_dev(&goq, dev, DType::F16)).unwrap();
-                assert_eq!(gg.get(&xg).unwrap().dtype(), DType::F16);
-                assert_close(
-                    gg.get(&xg).unwrap(),
-                    gc.get(&xc).unwrap(),
-                    4e-2,
-                    3e-2,
-                    &format!("f16 dx {label}"),
-                );
+                assert_eq!(gg.get(&gpu[0]).unwrap().dtype(), DType::F16);
                 let sa = if shape[0] * shape[2] * shape[3] >= 8192 { 5e-1 } else { 1e-1 };
-                assert_close(
-                    gg.get(&wg).unwrap(),
-                    gc.get(&wc).unwrap(),
-                    sa,
-                    2e-2,
-                    &format!("f16 dw {label}"),
-                );
-                assert_close(
-                    gg.get(&bg).unwrap(),
-                    gc.get(&bc).unwrap(),
-                    sa,
-                    2e-2,
-                    &format!("f16 db {label}"),
-                );
-                if with_film {
-                    assert_close(
-                        gg.get(&fsg).unwrap(),
-                        gc.get(&fsc).unwrap(),
-                        sa,
-                        2e-2,
-                        &format!("f16 dscale {label}"),
-                    );
-                    assert_close(
-                        gg.get(&fbg).unwrap(),
-                        gc.get(&fbc).unwrap(),
-                        sa,
-                        2e-2,
-                        &format!("f16 dshift {label}"),
-                    );
+                let names = ["dx", "dw", "db", "dscale", "dshift"];
+                for i in 0..if with_film { 5 } else { 3 } {
+                    let (atol, rtol) = if i == 0 { (4e-2, 3e-2) } else { (sa, 2e-2) };
+                    let tag = format!("f16 {} {label} {act:?} {pdt}", names[i]);
+                    super::check_grad(&gg, &gc, &gpu[i], &cpu[i], atol, rtol, &tag);
                 }
             }
         }
@@ -334,9 +212,7 @@ fn spatial_split_matches_nonsplit_gpu_path() {
         Tensor::cat(&vec![&fb1; 32], 0).unwrap(),
     );
 
-    let dts: &[DType] =
-        if folo_core::backend::computes_f16(dev) { &[DType::F32, DType::F16] } else { &[DType::F32] };
-    for &dt in dts {
+    for &dt in super::float_dtypes(folo_core::backend::computes_f16(dev)) {
         for (with_film, act) in [
             (false, NormAct::None),
             (false, NormAct::Silu),
@@ -525,9 +401,9 @@ fn spatial_split_mixed_scale_and_constant_eps_stability() {
     });
     assert!(ops.iter().any(|&(n, grp)| n == "gn_stats_part" && grp[0] >= 2));
     assert_close(&yg, &yc, 1e-4, 1e-4, "const 2^47 fwd");
-    assert_close(gg.get(&xg).unwrap(), gc.get(&xc).unwrap(), 1e-1, 1e-4, "const 2^47 dx");
-    assert_close(gg.get(&wg).unwrap(), gc.get(&wc).unwrap(), 1e-4, 1e-4, "const 2^47 dw");
-    assert_close(gg.get(&bg).unwrap(), gc.get(&bc).unwrap(), 1e-2, 1e-4, "const 2^47 db");
+    super::check_grad(&gg, &gc, &xg, &xc, 1e-1, 1e-4, "const 2^47 dx");
+    super::check_grad(&gg, &gc, &wg, &wc, 1e-4, 1e-4, "const 2^47 dw");
+    super::check_grad(&gg, &gc, &bg, &bc, 1e-2, 1e-4, "const 2^47 db");
 
     let (xg, wg, bg) = (
         leaf(&Tensor::from_vec(vec![1e14f32; m], [1, 1, 1, m]).unwrap(), dev, DType::F32),
@@ -563,9 +439,7 @@ fn spatial_split_forward_plans_replay_bit_identical() {
     let _lk = TEST_LOCK.read().unwrap();
     let Some((_guard, ctx, dev)) = shared_gpu_locked() else { return };
     let _ng = folo_core::no_grad();
-    let dts: &[DType] =
-        if folo_core::backend::computes_f16(dev) { &[DType::F32, DType::F16] } else { &[DType::F32] };
-    for &dt in dts {
+    for &dt in super::float_dtypes(folo_core::backend::computes_f16(dev)) {
         let (x, w, b, proj) = (
             to_dev(&randn(&[1, 32, 128, 64], 1201), dev, dt),
             to_dev(&randn(&[32], 1202).add_scalar(1.0).unwrap(), dev, dt),

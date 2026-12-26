@@ -3,12 +3,13 @@
 //! `ForwardPlans` 100% replay, NaN, and zero-dim (`poison_uninit(true)`) tests for `Tensor::conv2d_add`.
 
 use folo_core::rng::Rng;
-use folo_core::{DType, Tensor, no_grad, with_autocast};
+use folo_core::{DType, Tensor, with_autocast, with_no_grad};
 
 use super::{
-    PoisonGuard, TEST_LOCK, TcDevs, assert_close, assert_nan_pattern_matches, assert_plan_replays,
-    assert_registered, conv_params, f32s, gpu_finite_diff_check, leaf, leaf_opt, private_no_f16_dev,
-    quant_f16, to_dev, trace_ops, zeros_on,
+    ConvFixture, ConvInput, ConvPass, PoisonGuard, TEST_LOCK, TcDevs, assert_close,
+    assert_nan_pattern_matches, assert_plan_replays, assert_registered, check_conv, check_dx, check_grad,
+    conv_params, f32s, gpu_finite_diff_check, leaf, private_no_f16_dev, quant_f16, to_dev, trace_ops,
+    zeros_on,
 };
 
 fn ref_conv_add(
@@ -48,105 +49,27 @@ fn conv2d_add_parity_f32_f16_tc_nontc_and_no_f16() {
         let w_cpu = Tensor::randn([co, ci / g, k, k], 0.0, 0.25, &mut rng);
         let b_cpu = has_bias.then(|| Tensor::randn([co], 0.0, 0.2, &mut rng));
         let res_raw = Tensor::randn([b, if strided_res { co + 4 } else { co }, oh, ow], 0.0, 0.4, &mut rng);
-        let res_cpu = if strided_res { res_raw.narrow(1, 2, co).unwrap() } else { res_raw.clone() };
         let go_cpu = Tensor::randn([b, co, oh, ow], 0.0, 0.3, &mut rng);
         let cp = conv_params(s, p, 1, g);
 
-        let (xr, wr, br, rr) = (
-            x_cpu.detach().requires_grad_(),
-            w_cpu.detach().requires_grad_(),
-            b_cpu.as_ref().map(|t| t.detach().requires_grad_()),
-            res_cpu.detach().requires_grad_(),
-        );
-        let y_ref = ref_conv_add(&xr, &wr, br.as_ref(), &rr, s, p, g);
-        let gr_ref = y_ref.backward_with(&go_cpu).unwrap();
-
-        let mk_res = |dev, dt| {
-            let r = to_dev(&res_raw, dev, dt);
-            if strided_res {
-                r.narrow(1, 2, co).unwrap().requires_grad_()
-            } else {
-                r.detach().requires_grad_()
-            }
+        let case = ConvFixture {
+            inputs: vec![ConvInput::dense(x_cpu), ConvInput::channels(res_raw, strided_res, 2, co)],
+            weight: w_cpu,
+            bias: b_cpu,
+            upstream: go_cpu,
         };
-
-        // 1. GPU F32
-        let (xg, wg, bg, rg, gog) = (
-            leaf(&x_cpu, tc.dev_tc, DType::F32),
-            leaf(&w_cpu, tc.dev_tc, DType::F32),
-            leaf_opt(b_cpu.as_ref(), tc.dev_tc, DType::F32),
-            mk_res(tc.dev_tc, DType::F32),
-            to_dev(&go_cpu, tc.dev_tc, DType::F32),
-        );
-        {
-            let _ng = no_grad();
-            let _ = xg.conv2d_add(&wg, bg.as_ref(), &rg, &cp).unwrap();
-        }
-        let (yg, ops_fwd) = trace_ops(&tc.ctx_tc, || xg.conv2d_add(&wg, bg.as_ref(), &rg, &cp).unwrap());
-        if has_5buf {
-            let names: Vec<_> = ops_fwd.iter().map(|o| o.name).collect();
-            assert!(!names.contains(&"ew2") && !names.contains(&"binary"));
-            assert!(names.contains(if expect_split { &"conv_split_finish_res" } else { &"gemm_res" }));
-        }
-        let gg = yg.backward_with(&gog).unwrap();
-        assert_close(&yg, &y_ref, 5e-4, 5e-4, &format!("add F32 fwd {label}"));
-        assert_close(
-            gg.get(&xg).unwrap(),
-            gr_ref.get(&xr).unwrap(),
-            1e-3,
-            1e-3,
-            &format!("add F32 dx {label}"),
-        );
-        assert_close(
-            gg.get(&wg).unwrap(),
-            gr_ref.get(&wr).unwrap(),
-            2e-3,
-            2e-3,
-            &format!("add F32 dw {label}"),
-        );
-        assert_close(
-            gg.get(&rg).unwrap(),
-            gr_ref.get(&rr).unwrap(),
-            1e-5,
-            1e-5,
-            &format!("add F32 dres {label}"),
-        );
-        if let (Some(bg), Some(br)) = (&bg, &br) {
-            assert_close(
-                gg.get(bg).unwrap(),
-                gr_ref.get(br).unwrap(),
-                1e-3,
-                1e-3,
-                &format!("add F32 db {label}"),
-            );
-        }
-
-        // 2. GPU F16 non-TC & F16 TC
-        if tc.has_f16() {
-            let (xr16, wr16, br16, rr16) = (
-                quant_f16(&x_cpu).detach().requires_grad_(),
-                quant_f16(&w_cpu).detach().requires_grad_(),
-                b_cpu.as_ref().map(|t| quant_f16(t).detach().requires_grad_()),
-                quant_f16(&res_cpu).detach().requires_grad_(),
-            );
-            let y_ref16 = ref_conv_add(&xr16, &wr16, br16.as_ref(), &rr16, s, p, g);
-            let gr_ref16 = y_ref16.backward_with(&quant_f16(&go_cpu)).unwrap();
-            for (mname, dev, ctx, is_tc) in tc.f16_modes() {
-                let (x16, w16, b16, r16, go16) = (
-                    leaf(&x_cpu, dev, DType::F16),
-                    leaf(&w_cpu, dev, DType::F16),
-                    leaf_opt(b_cpu.as_ref(), dev, DType::F16),
-                    mk_res(dev, DType::F16),
-                    to_dev(&go_cpu, dev, DType::F16),
-                );
-                {
-                    let _ng = no_grad();
-                    let _ = x16.conv2d_add(&w16, b16.as_ref(), &r16, &cp).unwrap();
-                }
-                let (y16, ops16) = trace_ops(ctx, || x16.conv2d_add(&w16, b16.as_ref(), &r16, &cp).unwrap());
-                assert_eq!(y16.dtype(), DType::F16);
+        let fused = |v: &ConvPass| v.xs[0].conv2d_add(&v.w, v.b.as_ref(), &v.xs[1], &cp).unwrap();
+        for (dt, modes) in tc.conv_modes() {
+            let r = case.reference(dt);
+            let yr = ref_conv_add(&r.xs[0], &r.w, r.b.as_ref(), &r.xs[1], s, p, g);
+            let gr = yr.backward_with(&r.go).unwrap();
+            for (mode, dev, ctx, is_tc) in modes {
+                let v = case.upload(dev, dt, false);
+                with_no_grad(|| fused(&v));
+                let (y, ops) = trace_ops(ctx, || fused(&v));
+                assert_eq!(y.dtype(), dt);
                 if has_5buf {
-                    let names: Vec<_> = ops16.iter().map(|o| o.name).collect();
+                    let names: Vec<_> = ops.iter().map(|o| o.name).collect();
                     assert!(!names.contains(&"ew2") && !names.contains(&"binary"));
                     let want = if expect_split {
                         "conv_split_finish_res"
@@ -155,61 +78,24 @@ fn conv2d_add_parity_f32_f16_tc_nontc_and_no_f16() {
                     } else {
                         "gemm_res"
                     };
-                    assert!(names.contains(&want), "{label} {mname}: expected {want} in {names:?}");
+                    assert!(names.contains(&want), "{label} {mode}: expected {want} in {names:?}");
                 }
-                let g16 = y16.backward_with(&go16).unwrap();
-                assert_close(&y16, &y_ref16, 3e-2, 3e-2, &format!("add {mname} fwd {label}"));
-                assert_close(
-                    g16.get(&x16).unwrap(),
-                    gr_ref16.get(&xr16).unwrap(),
-                    5e-2,
-                    4e-2,
-                    &format!("add {mname} dx {label}"),
-                );
-                assert_close(
-                    g16.get(&w16).unwrap(),
-                    gr_ref16.get(&wr16).unwrap(),
-                    6e-2,
-                    5e-2,
-                    &format!("add {mname} dw {label}"),
-                );
-                assert_close(
-                    g16.get(&r16).unwrap(),
-                    gr_ref16.get(&rr16).unwrap(),
-                    2e-3,
-                    2e-3,
-                    &format!("add {mname} dres {label}"),
-                );
+                let gg = y.backward_with(&v.go).unwrap();
+                let tag = format!("add {mode} {label}");
+                check_conv(&v, &r, &y, &yr, &gg, &gr, &tag);
+                check_dx(&gg, &gr, &v.xs[0], &r.xs[0], &format!("{tag} dx"));
+                let tol = if dt == DType::F16 { 2e-3 } else { 1e-5 };
+                check_grad(&gg, &gr, &v.xs[1], &r.xs[1], tol, tol, &format!("{tag} dres"));
             }
-        }
-
-        // 3. `!shader_f16` fallback device
-        if !expect_split {
-            let (x_nf, w_nf, b_nf, r_nf, go_nf) = (
-                leaf(&x_cpu, dev_nof16, DType::F32),
-                leaf(&w_cpu, dev_nof16, DType::F32),
-                leaf_opt(b_cpu.as_ref(), dev_nof16, DType::F32),
-                leaf(&res_cpu, dev_nof16, DType::F32),
-                to_dev(&go_cpu, dev_nof16, DType::F32),
-            );
-            let y_nf = with_autocast(true, || x_nf.conv2d_add(&w_nf, b_nf.as_ref(), &r_nf, &cp)).unwrap();
-            assert_eq!(y_nf.dtype(), DType::F32);
-            let g_nf = y_nf.backward_with(&go_nf).unwrap();
-            assert_close(&y_nf, &y_ref, 5e-4, 5e-4, &format!("add !f16 fwd {label}"));
-            assert_close(
-                g_nf.get(&x_nf).unwrap(),
-                gr_ref.get(&xr).unwrap(),
-                1e-3,
-                1e-3,
-                &format!("add !f16 dx {label}"),
-            );
-            assert_close(
-                g_nf.get(&r_nf).unwrap(),
-                gr_ref.get(&rr).unwrap(),
-                1e-5,
-                1e-5,
-                &format!("add !f16 dres {label}"),
-            );
+            if dt == DType::F32 && !expect_split {
+                let v = case.upload(dev_nof16, dt, true);
+                let y = with_autocast(true, || fused(&v));
+                assert_eq!(y.dtype(), dt);
+                let gg = y.backward_with(&v.go).unwrap();
+                assert_close(&y, &yr, 5e-4, 5e-4, &format!("add !f16 fwd {label}"));
+                check_grad(&gg, &gr, &v.xs[0], &r.xs[0], 1e-3, 1e-3, &format!("add !f16 dx {label}"));
+                check_grad(&gg, &gr, &v.xs[1], &r.xs[1], 1e-5, 1e-5, &format!("add !f16 dres {label}"));
+            }
         }
     }
 
@@ -249,20 +135,10 @@ fn conv2d_add_grad_check_amp_plan_aliasing_and_edges() {
             Tensor::randn([2, 16, 8, 8], 0.0, 0.35, &mut rng),
             Tensor::randn([2, 16, 8, 8], 0.0, 0.02, &mut rng),
         );
-        let (xr, wr, br, rr) = (
-            quant_f16(&x_c).detach().requires_grad_(),
-            quant_f16(&w_c).detach().requires_grad_(),
-            quant_f16(&b_c).detach().requires_grad_(),
-            quant_f16(&r_c).detach().requires_grad_(),
-        );
+        let [xr, wr, br, rr] = [&x_c, &w_c, &b_c, &r_c].map(|t| quant_f16(t).detach().requires_grad_());
         let gr_ref =
             ref_conv_add(&xr, &wr, Some(&br), &rr, 1, 1, 1).backward_with(&quant_f16(&go_c)).unwrap();
-        let (xg, wg, bg, rg) = (
-            leaf(&x_c, tc.dev_tc, DType::F32),
-            leaf(&w_c, tc.dev_tc, DType::F32),
-            leaf(&b_c, tc.dev_tc, DType::F32),
-            leaf(&r_c, tc.dev_tc, DType::F32),
-        );
+        let [xg, wg, bg, rg] = [&x_c, &w_c, &b_c, &r_c].map(|t| leaf(t, tc.dev_tc, DType::F32));
         let loss_scale = 65536.0f32;
         let scaled_go = to_dev(&go_c.mul_scalar(loss_scale).unwrap(), tc.dev_tc, DType::F16);
         let y_amp = with_autocast(true, || xg.conv2d_add(&wg, Some(&bg), &rg, &cp3)).unwrap();
@@ -295,12 +171,8 @@ fn conv2d_add_grad_check_amp_plan_aliasing_and_edges() {
             Tensor::randn([2, 8, 6, 6], 0.0, 0.35, &mut rng),
             Tensor::randn([2, 8, 6, 6], 0.0, 0.3, &mut rng),
         );
-        let (xdwr, wdwr, bdwr, rdwr) = (
-            quant_f16(&xdw_c).detach().requires_grad_(),
-            quant_f16(&wdw_c).detach().requires_grad_(),
-            quant_f16(&bdw_c).detach().requires_grad_(),
-            quant_f16(&rdw_c).detach().requires_grad_(),
-        );
+        let [xdwr, wdwr, bdwr, rdwr] =
+            [&xdw_c, &wdw_c, &bdw_c, &rdw_c].map(|t| quant_f16(t).detach().requires_grad_());
         let ydw_ref = ref_conv_add(&xdwr, &wdwr, Some(&bdwr), &rdwr, 1, 1, 8);
         let gdw_ref = ydw_ref.backward_with(&quant_f16(&godw_c)).unwrap();
         let (xdw_g, wdw_g, bdw_g, rdw_g, godw_g) = (
@@ -362,8 +234,8 @@ fn conv2d_add_grad_check_amp_plan_aliasing_and_edges() {
             to_dev(&go_c, tc.dev_tc, DType::F32),
         );
         let gg = xg.conv2d_add(&wg, None, &xg, &cp3).unwrap().backward_with(&gog).unwrap();
-        assert_close(gg.get(&xg).unwrap(), gc.get(&xc).unwrap(), 1e-3, 1e-3, "add self-res dx+dres");
-        assert_close(gg.get(&wg).unwrap(), gc.get(&wc).unwrap(), 1e-3, 1e-3, "add self-res dw");
+        super::check_grad(&gg, &gc, &xg, &xc, 1e-3, 1e-3, "add self-res dx+dres");
+        super::check_grad(&gg, &gc, &wg, &wc, 1e-3, 1e-3, "add self-res dw");
 
         let (x_det, w_det, r_only) = (
             to_dev(&x_c, tc.dev_tc, DType::F32),
@@ -378,13 +250,7 @@ fn conv2d_add_grad_check_amp_plan_aliasing_and_edges() {
         let g_xo = x_only.conv2d_add(&w_det, None, &r_det, &cp3).unwrap().backward_with(&gog).unwrap();
         let gc_xo = x_c.detach().requires_grad_();
         let gc_xonly = gc_xo.conv2d(&w_c, None, 1, 1, 1, 1).unwrap().backward_with(&go_c).unwrap();
-        assert_close(
-            g_xo.get(&x_only).unwrap(),
-            gc_xonly.get(&gc_xo).unwrap(),
-            1e-3,
-            1e-3,
-            "add x-only grad",
-        );
+        super::check_grad(&g_xo, &gc_xonly, &x_only, &gc_xo, 1e-3, 1e-3, "add x-only grad");
     }
 
     // 4. ForwardPlans 100% replay verification.

@@ -14,11 +14,11 @@
 use folo_core::rng::Rng;
 use folo_core::testing::{GradCheck, grad_check_with};
 use folo_core::{DType, Device, Error as CoreError, Tensor, no_grad, with_no_grad};
-use folo_gpu::{ForwardPlans, try_fdr_film_silu, try_fdr_summary};
+use folo_gpu::{try_fdr_film_silu, try_fdr_summary};
 
 use super::{
     PoisonGuard, TEST_LOCK, assert_close, assert_nan_pattern_matches, assert_registered, f32_bits, f32s,
-    gpu_finite_diff_check, leaf, private_dev, private_no_f16_dev, quant_f16, to_dev, trace_ops,
+    gpu_finite_diff_check, leaf, private_no_f16_dev, quant_f16, to_dev, trace_ops,
 };
 
 fn fdr_summary_ref(box_logits: &Tensor, reg_max: usize, out_dt: DType) -> Tensor {
@@ -63,10 +63,7 @@ fn fdr_film_ref(h: &Tensor, step_gamma: &Tensor, bias: &Tensor) -> Tensor {
 #[test]
 fn fdr_summary_diff_parity_dtypes_reg_max_noncontig_and_nof16() {
     let _lk = TEST_LOCK.read().unwrap();
-    let Some((dev, ctx)) = private_dev() else { return };
-    if ctx.caps().max_storage_buffers < 3 {
-        return;
-    }
+    let Some((dev, ctx)) = super::private_dev_with_buffers(3) else { return };
 
     let mut rng = Rng::seed(3310);
     let has_f16 = ctx.caps().shader_f16;
@@ -212,10 +209,7 @@ fn fdr_summary_diff_parity_dtypes_reg_max_noncontig_and_nof16() {
 #[test]
 fn fdr_film_silu_parity_dtypes_shapes_noncontig_and_nof16() {
     let _lk = TEST_LOCK.read().unwrap();
-    let Some((dev, ctx)) = private_dev() else { return };
-    if ctx.caps().max_storage_buffers < 6 {
-        return;
-    }
+    let Some((dev, ctx)) = super::private_dev_with_buffers(6) else { return };
 
     let mut rng = Rng::seed(3320);
     let has_f16 = ctx.caps().shader_f16;
@@ -348,9 +342,9 @@ fn fdr_film_silu_parity_dtypes_shapes_noncontig_and_nof16() {
             assert_close(&y_nf, &y_r, 2e-5, 2e-5, "!f16 film f32 fwd");
             let gs = y_nf.sum_all().unwrap().backward().unwrap();
             let gr = y_r.sum_all().unwrap().backward().unwrap();
-            assert_close(gs.get(&hg).unwrap(), gr.get(&h_cpu).unwrap(), 2e-5, 2e-5, "!f16 film dh");
-            assert_close(gs.get(&gg).unwrap(), gr.get(&g_cpu).unwrap(), 1e-4, 1e-4, "!f16 film dg");
-            assert_close(gs.get(&bg).unwrap(), gr.get(&b_cpu).unwrap(), 1e-4, 1e-4, "!f16 film db");
+            super::check_grad(&gs, &gr, &hg, &h_cpu, 2e-5, 2e-5, "!f16 film dh");
+            super::check_grad(&gs, &gr, &gg, &g_cpu, 1e-4, 1e-4, "!f16 film dg");
+            super::check_grad(&gs, &gr, &bg, &b_cpu, 1e-4, 1e-4, "!f16 film db");
 
             // Any F16 input on `!shader_f16` returns Ok(None) cleanly.
             let h16 = to_dev(&h_cpu, dev_nf, DType::F16);
@@ -369,10 +363,7 @@ fn fdr_film_silu_parity_dtypes_shapes_noncontig_and_nof16() {
 #[test]
 fn fdr_train_finite_diff_grad_checks_on_gpu() {
     let _lk = TEST_LOCK.read().unwrap();
-    let Some((dev, ctx)) = private_dev() else { return };
-    if ctx.caps().max_storage_buffers < 6 {
-        return;
-    }
+    let Some((dev, ctx)) = super::private_dev_with_buffers(6) else { return };
 
     let mut rng = Rng::seed(3330);
     let opts = GradCheck { eps: 5e-3, atol: 2e-3, rtol: 1e-2, max_checks: 64, seed: 3331 };
@@ -429,10 +420,7 @@ fn fdr_train_finite_diff_grad_checks_on_gpu() {
 #[test]
 fn fdr_train_extremes_nan_inf_partial_grad_scaler_inplace_and_poison() {
     let _poison = PoisonGuard::enable();
-    let Some((dev, ctx)) = private_dev() else { return };
-    if ctx.caps().max_storage_buffers < 6 {
-        return;
-    }
+    let Some((dev, ctx)) = super::private_dev_with_buffers(6) else { return };
 
     // 1. fdr_summary extreme logits (±500, partial -Inf, all -Inf, +Inf, NaN) + non-finite upstream grads.
     {
@@ -611,13 +599,13 @@ fn fdr_train_extremes_nan_inf_partial_grad_scaler_inplace_and_poison() {
             assert_eq!(gs.get(&gt).is_some(), req_g);
             assert_eq!(gs.get(&bt).is_some(), req_b);
             if req_h {
-                assert_close(gs.get(&ht).unwrap(), g_ref.get(&hr).unwrap(), 2e-5, 2e-5, "partial dh");
+                super::check_grad(&gs, &g_ref, &ht, &hr, 2e-5, 2e-5, "partial dh");
             }
             if req_g {
-                assert_close(gs.get(&gt).unwrap(), g_ref.get(&gr).unwrap(), 5e-5, 5e-5, "partial dg");
+                super::check_grad(&gs, &g_ref, &gt, &gr, 5e-5, 5e-5, "partial dg");
             }
             if req_b {
-                assert_close(gs.get(&bt).unwrap(), g_ref.get(&br).unwrap(), 5e-5, 5e-5, "partial db");
+                super::check_grad(&gs, &g_ref, &bt, &br, 5e-5, 5e-5, "partial db");
             }
         }
     }
@@ -700,10 +688,7 @@ fn fdr_train_extremes_nan_inf_partial_grad_scaler_inplace_and_poison() {
 #[test]
 fn fdr_train_forward_plans_dispatch_collapse_and_tape_vram_savings() {
     let _lk = TEST_LOCK.read().unwrap();
-    let Some((dev, ctx)) = private_dev() else { return };
-    if ctx.caps().max_storage_buffers < 6 {
-        return;
-    }
+    let Some((dev, ctx)) = super::private_dev_with_buffers(6) else { return };
     let dt = if ctx.caps().shader_f16 { DType::F16 } else { DType::F32 };
     let mut rng = Rng::seed(3360);
 
@@ -739,39 +724,15 @@ fn fdr_train_forward_plans_dispatch_collapse_and_tape_vram_savings() {
         let direct_s = with_no_grad(|| try_fdr_summary(&x_d, 16, dt).unwrap().unwrap());
         let direct_f = with_no_grad(|| try_fdr_film_silu(&h_d, &g_d, &b_d).unwrap().unwrap());
 
-        let plans = ForwardPlans::with_enabled(true);
-        let run = || {
-            with_no_grad(|| {
-                plans
-                    .run::<CoreError>(
-                        &[33u64],
-                        &x_d,
-                        &|f| {
-                            f(&h_d);
-                            f(&g_d);
-                            f(&b_d);
-                        },
-                        |inp| {
-                            Ok(vec![
-                                try_fdr_summary(inp, 16, dt)?.unwrap(),
-                                try_fdr_film_silu(&h_d, &g_d, &b_d)?.unwrap(),
-                            ])
-                        },
-                    )
-                    .unwrap()
+        super::check_replay(&ctx, 2, &[&direct_s, &direct_f], |plans| {
+            let ext = |f: &mut dyn FnMut(&Tensor)| [&h_d, &g_d, &b_d].into_iter().for_each(f);
+            plans.run(&[33], &x_d, &ext, |inp| {
+                Ok(vec![
+                    try_fdr_summary(inp, 16, dt)?.unwrap(),
+                    try_fdr_film_silu(&h_d, &g_d, &b_d)?.unwrap(),
+                ])
             })
-        };
-        let (_r1, r2) = (run(), run());
-        assert!(plans.refusal().is_none());
-        ctx.sync().unwrap();
-        let (rep0, disp0) = (plans.replays(), ctx.work_stats().dispatches);
-        let r3 = run();
-        ctx.sync().unwrap();
-        assert_eq!((plans.replays(), ctx.work_stats().dispatches - disp0), (rep0 + 1, 2));
-        assert_eq!(f32_bits(&r2[0]), f32_bits(&direct_s));
-        assert_eq!(f32_bits(&r2[1]), f32_bits(&direct_f));
-        assert_eq!(f32_bits(&r3[0]), f32_bits(&r2[0]));
-        assert_eq!(f32_bits(&r3[1]), f32_bits(&r2[1]));
+        });
     }
 
     // 3. Tape VRAM savings check (unfused saves F32 intermediates; fused saves ZERO intermediates!).

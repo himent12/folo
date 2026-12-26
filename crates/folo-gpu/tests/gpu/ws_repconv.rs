@@ -7,12 +7,11 @@
 
 use folo_core::rng::Rng;
 use folo_core::{DType, Error as CoreError, Tensor, no_grad, with_no_grad};
-use folo_gpu::{ForwardPlans, try_ws_repconv_fold, ws_repconv_fold};
+use folo_gpu::{try_ws_repconv_fold, ws_repconv_fold};
 
 use super::{
-    PoisonGuard, TEST_LOCK, assert_close, assert_nan_pattern_matches, assert_registered, f16_bits, f32_bits,
-    f32s, gpu_finite_diff_check, leaf, leaf_opt, private_dev, private_no_f16_dev, quant_f16, to_dev,
-    trace_ops,
+    PoisonGuard, TEST_LOCK, assert_nan_pattern_matches, assert_registered, f16_bits, f32_bits, f32s,
+    gpu_finite_diff_check, leaf, leaf_opt, private_no_f16_dev, quant_f16, to_dev, trace_ops,
 };
 
 fn ref_ws_repconv_fold(
@@ -57,10 +56,7 @@ fn rand_branches(seed: u64, co: usize, ci: usize, has_gid: bool) -> Branches {
 #[test]
 fn ws_repconv_parity_f32_f16_shapes_noncontig_and_nof16() {
     let _lk = TEST_LOCK.read().unwrap();
-    let Some((dev, ctx)) = private_dev() else { return };
-    if ctx.caps().max_storage_buffers < 6 {
-        return;
-    }
+    let Some((dev, ctx)) = super::private_dev_with_buffers(6) else { return };
 
     // 1. F32 & F16 parity across small, odd, non-square, and large channel shapes (up to 512x512).
     let cases = [
@@ -75,9 +71,7 @@ fn ws_repconv_parity_f32_f16_shapes_noncontig_and_nof16() {
         (256, 256, true),
         (512, 512, true),
     ];
-    let dts: &[DType] = if ctx.caps().shader_f16 { &[DType::F32, DType::F16] } else { &[DType::F32] };
-
-    for &dt in dts {
+    for &dt in super::float_dtypes(ctx.caps().shader_f16) {
         for (i, &(co, ci, has_gid)) in cases.iter().enumerate() {
             let br = rand_branches(1000 + i as u64, co, ci, has_gid);
             let mut rng = Rng::seed(2000 + i as u64);
@@ -231,7 +225,7 @@ fn ws_repconv_parity_f32_f16_shapes_noncontig_and_nof16() {
             let g16 = w16.backward_with(&up32).unwrap();
             assert_eq!(g16.get(&f16_33).unwrap().dtype(), DType::F16);
             assert_eq!(g16.get(&f16_g).unwrap().dtype(), DType::F16);
-            assert_close(g16.get(&f16_g).unwrap(), g_ref.get(&rg).unwrap(), 2e-3, 2e-3, "amp mixed grad");
+            super::check_grad(&g16, &g_ref, &f16_g, &rg, 2e-3, 2e-3, "amp mixed grad");
         }
     }
 
@@ -277,10 +271,7 @@ fn ws_repconv_parity_f32_f16_shapes_noncontig_and_nof16() {
 #[test]
 fn ws_repconv_finite_diff_grad_checks_on_gpu() {
     let _lk = TEST_LOCK.read().unwrap();
-    let Some((dev, ctx)) = private_dev() else { return };
-    if ctx.caps().max_storage_buffers < 6 {
-        return;
-    }
+    let Some((dev, _ctx)) = super::private_dev_with_buffers(6) else { return };
     let mut rng = Rng::seed(4100);
     for &(co, ci, has_gid) in &[(3usize, 3usize, true), (3, 4, false)] {
         let br = rand_branches(4101 + ci as u64, co, ci, has_gid);
@@ -306,14 +297,10 @@ fn ws_repconv_finite_diff_grad_checks_on_gpu() {
 #[test]
 fn ws_repconv_edge_cases_nan_inf_grad_scaler_partial_grad_and_poison() {
     let _poison = PoisonGuard::enable();
-    let Some((dev, ctx)) = private_dev() else { return };
-    if ctx.caps().max_storage_buffers < 6 {
-        return;
-    }
+    let Some((dev, ctx)) = super::private_dev_with_buffers(6) else { return };
 
     // 1. NaN / ±Inf propagation in F32 & F16, plus F16 overflow clamping [65504, 65520) -> 65504, >= 65520 -> Inf.
-    let dts: &[DType] = if ctx.caps().shader_f16 { &[DType::F32, DType::F16] } else { &[DType::F32] };
-    for &dt in dts {
+    for &dt in super::float_dtypes(ctx.caps().shader_f16) {
         let mut v33 = vec![1.0f32; 4 * 4 * 9];
         let mut v13 = vec![0.5f32; 4 * 4 * 3];
         let mut v31 = vec![0.25f32; 4 * 4 * 3];
@@ -462,10 +449,7 @@ fn ws_repconv_edge_cases_nan_inf_grad_scaler_partial_grad_and_poison() {
 #[test]
 fn ws_repconv_forward_plans_dispatch_collapse_and_zero_tape_vram() {
     let _lk = TEST_LOCK.read().unwrap();
-    let Some((dev, ctx)) = private_dev() else { return };
-    if ctx.caps().max_storage_buffers < 6 {
-        return;
-    }
+    let Some((dev, ctx)) = super::private_dev_with_buffers(6) else { return };
     let dt = if ctx.caps().shader_f16 { DType::F16 } else { DType::F32 };
 
     // 1. Single-dispatch forward (1 dispatch) & backward (1 dispatch) + ForwardPlans bit-exact replay.
@@ -485,33 +469,10 @@ fn ws_repconv_forward_plans_dispatch_collapse_and_zero_tape_vram() {
 
     let (d33, d13, d31, d11, dg) = (g33.detach(), g13.detach(), g31.detach(), g11.detach(), gg.detach());
     let direct = with_no_grad(|| ws_repconv_fold(&d33, &d13, &d31, &d11, Some(&dg)).unwrap());
-    let plans = ForwardPlans::with_enabled(true);
-    let run_plan = || {
-        with_no_grad(|| {
-            plans
-                .run::<CoreError>(
-                    &[32u64],
-                    &d33,
-                    &|f| {
-                        f(&d13);
-                        f(&d31);
-                        f(&d11);
-                        f(&dg);
-                    },
-                    |x| Ok(vec![ws_repconv_fold(x, &d13, &d31, &d11, Some(&dg))?]),
-                )
-                .unwrap()
-        })
-    };
-    let (_r1, r2) = (run_plan(), run_plan());
-    assert!(plans.refusal().is_none());
-    ctx.sync().unwrap();
-    let (rep0, disp0) = (plans.replays(), ctx.work_stats().dispatches);
-    let r3 = run_plan();
-    ctx.sync().unwrap();
-    assert_eq!((plans.replays(), ctx.work_stats().dispatches - disp0), (rep0 + 1, 1));
-    assert_eq!(f32_bits(&r2[0]), f32_bits(&direct));
-    assert_eq!(f32_bits(&r3[0]), f32_bits(&r2[0]));
+    super::check_replay(&ctx, 1, &[&direct], |plans| {
+        let ext = |f: &mut dyn FnMut(&Tensor)| [&d13, &d31, &d11, &dg].into_iter().for_each(f);
+        plans.run(&[32], &d33, &ext, |x| Ok(vec![ws_repconv_fold(x, &d13, &d31, &d11, Some(&dg))?]))
+    });
 
     // 2. Zero tape VRAM growth check across a realistic stack of large blocks (folo2-l 256x256 x 14).
     // Because `ws_repconv_fold` pins ZERO input or output buffers on the autograd tape, dropping `w_eff`
