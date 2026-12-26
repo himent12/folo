@@ -28,6 +28,7 @@ const MIN = { s: 112, m: 172, l: 248 } as const, GAP = 8;
 export default function TileGrid(props: TileGridProps) {
   let el: HTMLDivElement | undefined, toolbarEl: Element | null = null, toolbarSel = '';
   let lastScrollY = typeof window !== 'undefined' ? window.scrollY : 0;
+  let scrolledDuringResize = false, moveScrollY: number | null = null;
   const width = signal(0), top = signal(0), head = signal(0), vh = signal(800), focusIdx = signal(0), scrollDir = signal<-1 | 0 | 1>(0), scrollSeq = signal(0);
 
   const safeAspect = computed(() => (Number.isFinite(props.aspect) && props.aspect > 0 ? Math.max(0.1, props.aspect) : 4 / 3));
@@ -36,7 +37,8 @@ export default function TileGrid(props: TileGridProps) {
   const cellH = computed(() => Math.max(1, Math.round(cellW.get() / safeAspect.get())));
   const rowH = computed(() => cellH.get() + GAP);
   const rows = computed(() => Math.ceil(props.total / cols.get()));
-  const viewFirst = computed(() => Math.max(0, Math.floor((head.get() - top.get()) / rowH.get())));
+  // If only the gap below a row clears the sticky toolbar, the tiles are already hidden.
+  const viewFirst = computed(() => Math.max(0, Math.floor((head.get() - top.get() + GAP) / rowH.get())));
   const viewLast = computed(() => Math.min(rows.get(), Math.ceil((vh.get() - top.get()) / rowH.get())));
   const overscan = (dir: -1 | 1) => (!props.directional ? 2 : scrollDir.get() === dir ? 3 : scrollDir.get() === -dir ? 1 : 2);
   const first = computed(() => Math.max(0, viewFirst.get() - overscan(-1)));
@@ -53,10 +55,15 @@ export default function TileGrid(props: TileGridProps) {
     return toolbarEl;
   }
 
-  function measure(fromScroll = false) {
+  function measure(fromScroll = false, userScroll = fromScroll) {
     if (!el) return;
     const nextWidth = el.clientWidth, nextTop = el.getBoundingClientRect().top, nextScrollY = window.scrollY;
     const tb = resolveToolbar(), nextHead = tb ? Math.max(0, tb.getBoundingClientRect().bottom) : 0, nextVh = window.innerHeight;
+    const fromMove = userScroll && moveScrollY !== null && nextScrollY !== lastScrollY && Math.abs(nextScrollY - moveScrollY) <= 2;
+    if (userScroll || !fromScroll) moveScrollY = null;
+    // Mobile browser chrome can resize viewport height in the same frame as a user scroll.
+    scrolledDuringResize = userScroll && !fromMove && nextWidth === width.peek() && nextVh !== vh.peek()
+      && (nextScrollY !== lastScrollY || nextTop !== top.peek());
     batch(() => {
       if (fromScroll) {
         const dy = nextScrollY - lastScrollY;
@@ -100,19 +107,50 @@ export default function TileGrid(props: TileGridProps) {
     cb?.(lo, hi, visLo, visHi);
   });
 
+  const cellAt = (i: number) => el?.querySelector<HTMLElement>(`[data-i="${i}"]`);
+
   async function moveTo(i: number) {
     if (!el || !props.total) return;
     const j = Math.max(0, Math.min(props.total - 1, i));
     focusIdx.set(j);
     const rowTop = el.getBoundingClientRect().top + window.scrollY + Math.floor(j / cols.peek()) * rowH.peek();
     const tb = resolveToolbar(), minTop = (tb ? tb.getBoundingClientRect().bottom : 48) + 8, foot = window.innerHeight - (window.innerWidth < 768 ? 72 : 8);
-    let scrolled = false;
-    if (rowTop - window.scrollY < minTop) (window.scrollTo({ top: rowTop - minTop }), (scrolled = true));
-    else if (rowTop + cellH.peek() - window.scrollY > foot) (window.scrollTo({ top: rowTop + cellH.peek() - foot }), (scrolled = true));
-    measure(scrolled);
+    let targetY: number | null = null;
+    if (rowTop - window.scrollY < minTop) targetY = rowTop - minTop;
+    else if (rowTop + cellH.peek() - window.scrollY > foot) targetY = rowTop + cellH.peek() - foot;
+    if (targetY !== null) {
+      const prevY = window.scrollY;
+      window.scrollTo({ top: targetY });
+      const clamped = Math.max(0, targetY);
+      moveScrollY = window.scrollY === prevY && clamped !== prevY ? clamped : null;
+      measure(true, false);
+    }
     await tick();
-    el.querySelector<HTMLElement>(`[data-i="${j}"]`)?.focus({ preventScroll: true });
+    cellAt(j)?.focus({ preventScroll: true });
   }
+  // A narrower grid can reuse the focused cell. A shorter viewport can remove its row.
+  // Preserve the image in either case, but only scroll to a previously visible tile.
+  let refocus: { cell: HTMLElement; i: number; reveal: boolean } | undefined;
+  effect.pre(() => {
+    void cols.get(); void rowH.get(); void vh.get();
+    const skipReveal = scrolledDuringResize;
+    scrolledDuringResize = false;
+    const cell = document.activeElement, i = focusIdx.peek();
+    if (!(cell instanceof HTMLElement) || !cell.matches('[role="gridcell"]') || !el?.contains(cell)) return;
+    const reveal = !skipReveal && !!lastRange && i >= lastRange[2] && i < lastRange[3];
+    refocus = { cell, i, reveal };
+  });
+  effect(() => {
+    void cols.get(); void rowH.get(); void vh.get();
+    if (!refocus) return;
+    const { cell, i, reveal } = refocus;
+    refocus = undefined;
+    if (document.activeElement !== document.body && document.activeElement !== cell) return;
+    if (reveal) return untrack(() => void moveTo(i));
+    const target = cellAt(i);
+    if (target) target.focus({ preventScroll: true });
+    else cell.blur(); // The old node may now represent a different image.
+  });
   effect(() => { if (props.reveal) untrack(() => void moveTo(props.reveal!.i)); });
 
   function onkeydown(e: KeyboardEvent) {
