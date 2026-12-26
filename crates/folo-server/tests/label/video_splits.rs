@@ -11,11 +11,20 @@ use folo_test_support::TestDir;
 use serde_json::{Value, json};
 
 use crate::common::dir_names_opt;
-use crate::{common, fixture};
+use crate::{Fixture, common, fixture};
 
 /// Synthesizes a 72x48 RGB PNG with a strongly distinct spatial gradient pattern per `seed`
 /// so distinct seeds have large 64-bit `dHash` Hamming distances while identical seeds match.
 pub(super) fn patterned_png(seed: u32) -> Vec<u8> {
+    patterned_frame(seed, 0)
+}
+
+/// Slightly perturb one pixel so file bytes differ but perceptual dHash stays within distance 1.
+fn near_duplicate_png(seed: u32) -> Vec<u8> {
+    patterned_frame(seed, 3)
+}
+
+fn patterned_frame(seed: u32, first_pixel_delta: u8) -> Vec<u8> {
     let (w, h) = (72u32, 48u32);
     let mut data = vec![0u8; (w * h * 3) as usize];
     for y in 0..h {
@@ -28,32 +37,9 @@ pub(super) fn patterned_png(seed: u32) -> Vec<u8> {
                 ^ (gy.wrapping_mul(0xc2b2_ae35));
             v ^= v >> 16;
             v = v.wrapping_mul(0x7feb_352d);
-            let luma = ((v >> 24) as u8).saturating_mul(1);
-            let idx = ((y * w + x) * 3) as usize;
-            data[idx] = luma;
-            data[idx + 1] = luma.wrapping_add((seed as u8).wrapping_mul(13));
-            data[idx + 2] = luma.wrapping_add((gx as u8).wrapping_mul(7));
-        }
-    }
-    encode(&Image { width: w, height: h, data }, ImageFormat::Png).unwrap()
-}
-
-/// Slightly perturbs one pixel so file bytes / SHA-256 differ while perceptual `dHash` stays identical (or distance <= 1).
-fn near_duplicate_png(seed: u32) -> Vec<u8> {
-    let (w, h) = (72u32, 48u32);
-    let mut data = vec![0u8; (w * h * 3) as usize];
-    for y in 0..h {
-        let gy = y * 8 / h;
-        for x in 0..w {
-            let gx = x * 9 / w;
-            let mut v = seed.wrapping_mul(0x9e37_79b9)
-                ^ (gx.wrapping_mul(0x85eb_ca6b))
-                ^ (gy.wrapping_mul(0xc2b2_ae35));
-            v ^= v >> 16;
-            v = v.wrapping_mul(0x7feb_352d);
             let mut luma = (v >> 24) as u8;
             if x == 0 && y == 0 {
-                luma = luma.wrapping_add(3);
+                luma = luma.wrapping_add(first_pixel_delta);
             }
             let idx = ((y * w + x) * 3) as usize;
             data[idx] = luma;
@@ -64,11 +50,61 @@ fn near_duplicate_png(seed: u32) -> Vec<u8> {
     encode(&Image { width: w, height: h, data }, ImageFormat::Png).unwrap()
 }
 
-pub(super) fn upload_with_meta(uri: &str, files: &[(&str, Vec<u8>)], meta: &Value) -> Request<Body> {
+pub(super) fn frame_meta(file: &str, clip: &str, timestamp_ms: u64, split: &str, boxes: &Value) -> Value {
+    json!({
+        "file": file,
+        "boxes": boxes,
+        "provenance": { "clip": clip, "timestamp_ms": timestamp_ms, "split_hint": split }
+    })
+}
+
+fn upload_with_meta(job: &str, files: &[(impl AsRef<str>, Vec<u8>)], meta: &Value) -> Request<Body> {
     let meta_str = serde_json::to_string(meta).unwrap();
-    let parts: Vec<(&str, &str, Option<&str>, &[u8])> =
-        files.iter().map(|(n, b)| ("image", *n, Some("image/png"), b.as_slice())).collect();
-    common::multipart(uri, &[("meta", meta_str.as_str())], &parts)
+    crate::image_upload(&format!("/api/label/jobs/{job}/images"), files, "image/png", &[("meta", &meta_str)])
+}
+
+pub(super) fn reviewed_temporal(extra: Value) -> Value {
+    common::merge(json!({ "reviewed_only": true, "split_strategy": "temporal_blocks" }), extra)
+}
+
+fn temporal_split(gap: f64) -> Value {
+    reviewed_temporal(json!({ "guard_gap_s": gap, "dedup_dhash_distance": 6 }))
+}
+
+impl Fixture {
+    pub(super) async fn video_job(&self, name: &str, classes: &[&str]) -> LabelJob {
+        self.app.post("/api/label/jobs", json!({ "name": name, "classes": classes })).await
+    }
+
+    pub(super) async fn upload_frames(
+        &self,
+        job: &str,
+        files: &[(impl AsRef<str>, Vec<u8>)],
+        meta: &Value,
+    ) -> LabelImagesAdded {
+        self.app.ok(upload_with_meta(job, files, meta)).await
+    }
+
+    pub(super) async fn review_frames<'a>(
+        &self,
+        job: &str,
+        frames: impl IntoIterator<Item = &'a LabelImage>,
+    ) -> LabelReviewResult {
+        let ids: Vec<_> = frames.into_iter().map(|i| &i.id).collect();
+        self.review(job, json!({ "image_ids": ids, "reviewed": true })).await
+    }
+
+    pub(super) async fn preview(&self, job: &str, body: Value) -> LabelSplitSummary {
+        self.app.post(&format!("/api/label/jobs/{job}/dataset/preview"), body).await
+    }
+
+    pub(super) async fn export(&self, job: &str, body: Value) -> Dataset {
+        self.app.created(&format!("/api/label/jobs/{job}/dataset"), body).await
+    }
+
+    pub(super) async fn reject_export(&self, job: &str, body: Value) {
+        self.app.err_post(&format!("/api/label/jobs/{job}/dataset"), body, 400, "invalid_dataset").await;
+    }
 }
 
 #[tokio::test]
@@ -83,9 +119,7 @@ async fn provenance_model_proposals_empty_frames_and_validation() {
     assert!(features.contains(&json!("label_video_splits")), "{system}");
     assert!(features.contains(&json!("label_random_holdout_guard")), "{system}");
 
-    let job: LabelJob =
-        f.app.post("/api/label/jobs", json!({ "name": "court-al", "classes": ["player", "ball"] })).await;
-    let uri = format!("/api/label/jobs/{}", job.id);
+    let job = f.video_job("court-al", &["player", "ball"]).await;
 
     // Invalid meta payloads fail atomically without leaving temp files or images behind.
     let bad_files = [("f1.png", patterned_png(1)), ("f2.png", patterned_png(2))];
@@ -101,17 +135,13 @@ async fn provenance_model_proposals_empty_frames_and_validation() {
             "provenance": { "clip": "game.mp4", "timestamp_ms": 2000 }
         }
     ]);
-    f.app
-        .err(upload_with_meta(&format!("{uri}/images"), &bad_files, &bad_box_meta), 400, "invalid_body")
-        .await;
+    f.app.err(upload_with_meta(&job.id, &bad_files, &bad_box_meta), 400, "invalid_body").await;
     assert_eq!(f.images(&job.id, "").await.total, 0);
     assert!(dir_names_opt(&home.join("label").join(&job.id).join("images")).is_empty());
 
     // Unmatched named meta entry rejected.
     let unmatched = json!([{ "file": "does-not-exist.png", "boxes": [] }]);
-    f.app
-        .err(upload_with_meta(&format!("{uri}/images"), &bad_files[..1], &unmatched), 400, "invalid_body")
-        .await;
+    f.app.err(upload_with_meta(&job.id, &bad_files[..1], &unmatched), 400, "invalid_body").await;
 
     // Upload 3 frames: model-proposed box, model-proposed empty frame, and pending frame with provenance.
     let files = [
@@ -160,7 +190,7 @@ async fn provenance_model_proposals_empty_frames_and_validation() {
             }
         }
     ]);
-    let added: LabelImagesAdded = f.app.ok(upload_with_meta(&format!("{uri}/images"), &files, &meta)).await;
+    let added = f.upload_frames(&job.id, &files, &meta).await;
     assert_eq!(added.added.len(), 3);
     assert_eq!(added.job.counts, LabelCounts { images: 3, pending: 1, labeled: 2, failed: 0, boxes: 1 });
 
@@ -222,9 +252,7 @@ async fn temporal_blocks_guard_gaps_and_perceptual_dedup_produce_clean_leak_free
     let home = t.join("home");
     let f = fixture(&home, vec![]);
 
-    let job: LabelJob =
-        f.app.post("/api/label/jobs", json!({ "name": "court-al-split", "classes": ["player"] })).await;
-    let uri = format!("/api/label/jobs/{}", job.id);
+    let job = f.video_job("court-al-split", &["player"]).await;
 
     // 10 frames from clip "game.mp4" spaced by 10s (0s..90s):
     // - 0s..60s are train block, 80s..90s are val block; 70s falls inside a 15s guard gap before 80s.
@@ -260,33 +288,23 @@ async fn temporal_blocks_guard_gaps_and_perceptual_dedup_produce_clean_leak_free
         "provenance": { "clip": "game.mp4", "timestamp_ms": 95_000, "split_hint": "val" }
     }));
 
-    let refs: Vec<(&str, Vec<u8>)> = files.iter().map(|(n, b)| (n.as_str(), b.clone())).collect();
-    let added: LabelImagesAdded =
-        f.app.ok(upload_with_meta(&format!("{uri}/images"), &refs, &Value::Array(meta))).await;
+    let added = f.upload_frames(&job.id, &files, &Value::Array(meta)).await;
     assert_eq!(added.added.len(), 12);
 
     // Before reviewing any frame, reviewed_only=true preview reports 0 eligible and export fails cleanly.
-    let req = json!({
-        "name": "court-clean",
-        "val_fraction": 0.2,
-        "reviewed_only": true,
-        "split_strategy": "temporal_blocks",
-        "guard_gap_s": 15.0,
-        "dedup_dhash_distance": 6
-    });
-    let pre_empty: LabelSplitSummary = f.app.post(&format!("{uri}/dataset/preview"), req.clone()).await;
+    let req = common::merge(temporal_split(15.0), json!({ "name": "court-clean", "val_fraction": 0.2 }));
+    let pre_empty = f.preview(&job.id, req.clone()).await;
     assert_eq!(
         (pre_empty.eligible_images, pre_empty.excluded_unreviewed, pre_empty.train_images),
         (0, 12, 0)
     );
-    f.app.err_post(&format!("{uri}/dataset"), req.clone(), 400, "invalid_dataset").await;
+    f.reject_export(&job.id, req.clone()).await;
 
     // Review the first 11 frames (leaving frame_unreviewed unreviewed).
-    let review_ids: Vec<String> = added.added[..11].iter().map(|i| i.id.clone()).collect();
-    let rev = f.review(&job.id, json!({ "image_ids": review_ids, "reviewed": true })).await;
+    let rev = f.review_frames(&job.id, &added.added[..11]).await;
     assert_eq!(rev.updated, 11);
 
-    let preview: LabelSplitSummary = f.app.post(&format!("{uri}/dataset/preview"), req.clone()).await;
+    let preview = f.preview(&job.id, req.clone()).await;
     // Train frames: 0s..60s (7 images; 70s dropped by 15s guard gap against 80s).
     // Val frames: 80s and 90s (2 images; 85s frame_leak dropped by dHash dedup against 0s).
     assert_eq!(preview.strategy, LabelSplitStrategy::TemporalBlocks);
@@ -299,7 +317,7 @@ async fn temporal_blocks_guard_gaps_and_perceptual_dedup_produce_clean_leak_free
     assert!(preview.min_cross_split_dhash_distance.is_some_and(|d| d > 6));
 
     // Export and verify the written dataset passes folo_data's perceptual leakage audit cleanly!
-    let ds: Dataset = f.app.created(&format!("{uri}/dataset"), req).await;
+    let ds = f.export(&job.id, req).await;
     assert_eq!(ds.splits, Splits { train: 7, val: 2, test: 0 });
     let ds_path = Path::new(&ds.path);
     assert!(ds_path.join("active_learning_split.json").is_file());
@@ -320,9 +338,7 @@ async fn temporal_blocks_guard_gaps_and_perceptual_dedup_produce_clean_leak_free
 async fn repeated_scene_cross_split_duplicates_are_blocked_with_warning() {
     let t = TestDir::new("label-video-repeat-trap");
     let f = fixture(&t.join("home"), vec![]);
-    let job: LabelJob =
-        f.app.post("/api/label/jobs", json!({ "name": "repeat-trap", "classes": ["player"] })).await;
-    let uri = format!("/api/label/jobs/{}", job.id);
+    let job = f.video_job("repeat-trap", &["player"]).await;
 
     // Train clip and val clip contain near-identical scenes (like a looped 30-min video).
     let files = [
@@ -332,29 +348,18 @@ async fn repeated_scene_cross_split_duplicates_are_blocked_with_warning() {
         ("v0.png", near_duplicate_png(1)),
         ("v1.png", near_duplicate_png(2)),
     ];
+    let b = json!([{ "class": 0, "x1": 4, "y1": 4, "x2": 30, "y2": 30 }]);
     let meta = json!([
-        { "file": "t0.png", "boxes": [{ "class": 0, "x1": 4, "y1": 4, "x2": 30, "y2": 30 }], "provenance": { "clip": "loop.webm", "timestamp_ms": 0, "split_hint": "train" } },
-        { "file": "t1.png", "boxes": [{ "class": 0, "x1": 4, "y1": 4, "x2": 30, "y2": 30 }], "provenance": { "clip": "loop.webm", "timestamp_ms": 10_000, "split_hint": "train" } },
-        { "file": "t2.png", "boxes": [{ "class": 0, "x1": 4, "y1": 4, "x2": 30, "y2": 30 }], "provenance": { "clip": "loop.webm", "timestamp_ms": 20_000, "split_hint": "train" } },
-        { "file": "v0.png", "boxes": [{ "class": 0, "x1": 4, "y1": 4, "x2": 30, "y2": 30 }], "provenance": { "clip": "loop.webm", "timestamp_ms": 1_500_000, "split_hint": "val" } },
-        { "file": "v1.png", "boxes": [{ "class": 0, "x1": 4, "y1": 4, "x2": 30, "y2": 30 }], "provenance": { "clip": "loop.webm", "timestamp_ms": 1_510_000, "split_hint": "val" } }
+        frame_meta("t0.png", "loop.webm", 0, "train", &b),
+        frame_meta("t1.png", "loop.webm", 10_000, "train", &b),
+        frame_meta("t2.png", "loop.webm", 20_000, "train", &b),
+        frame_meta("v0.png", "loop.webm", 1_500_000, "val", &b),
+        frame_meta("v1.png", "loop.webm", 1_510_000, "val", &b)
     ]);
-    let added: LabelImagesAdded = f.app.ok(upload_with_meta(&format!("{uri}/images"), &files, &meta)).await;
-    let ids: Vec<String> = added.added.iter().map(|i| i.id.clone()).collect();
-    f.review(&job.id, json!({ "image_ids": ids, "reviewed": true })).await;
+    let added = f.upload_frames(&job.id, &files, &meta).await;
+    f.review_frames(&job.id, &added.added).await;
 
-    let summary: LabelSplitSummary = f
-        .app
-        .post(
-            &format!("{uri}/dataset/preview"),
-            json!({
-                "reviewed_only": true,
-                "split_strategy": "temporal_blocks",
-                "guard_gap_s": 30.0,
-                "dedup_dhash_distance": 6
-            }),
-        )
-        .await;
+    let summary = f.preview(&job.id, temporal_split(30.0)).await;
     assert_eq!((summary.train_images, summary.val_images, summary.excluded_near_duplicates), (3, 0, 2));
     assert!(summary.warnings.iter().any(|w| w.contains("prevent leakage")));
 }
@@ -363,9 +368,7 @@ async fn repeated_scene_cross_split_duplicates_are_blocked_with_warning() {
 async fn three_way_train_val_untouched_test_split_and_empty_proposal_review_gate() {
     let t = TestDir::new("label-video-three-way");
     let f = fixture(&t.join("home"), vec![]);
-    let job: LabelJob =
-        f.app.post("/api/label/jobs", json!({ "name": "court-3way", "classes": ["player", "ball"] })).await;
-    let uri = format!("/api/label/jobs/{}", job.id);
+    let job = f.video_job("court-3way", &["player", "ball"]).await;
 
     // Independent train clip, validation clip (checkpoint selection), untouched test clip (representative holdout),
     // plus an unreviewed empty proposal and a near-duplicate placed in the test clip.
@@ -382,35 +385,26 @@ async fn three_way_train_val_untouched_test_split_and_empty_proposal_review_gate
     ];
     let b = json!([{ "class": 0, "x1": 4, "y1": 4, "x2": 32, "y2": 28 }]);
     let meta = json!([
-        { "file": "t0.png", "boxes": b, "provenance": { "clip": "game1.mp4", "timestamp_ms": 0, "split_hint": "train" } },
-        { "file": "t1.png", "boxes": b, "provenance": { "clip": "game1.mp4", "timestamp_ms": 10_000, "split_hint": "train" } },
-        { "file": "t2.png", "boxes": b, "provenance": { "clip": "game1.mp4", "timestamp_ms": 20_000, "split_hint": "train" } },
+        frame_meta("t0.png", "game1.mp4", 0, "train", &b),
+        frame_meta("t1.png", "game1.mp4", 10_000, "train", &b),
+        frame_meta("t2.png", "game1.mp4", 20_000, "train", &b),
         { "file": "t_empty_unreviewed.png", "boxes": [], "provenance": { "clip": "game1.mp4", "timestamp_ms": 30_000, "reasons": ["empty_frame"], "split_hint": "train" } },
-        { "file": "v0.png", "boxes": b, "provenance": { "clip": "game2.mp4", "timestamp_ms": 0, "split_hint": "val" } },
-        { "file": "v1.png", "boxes": b, "provenance": { "clip": "game2.mp4", "timestamp_ms": 10_000, "split_hint": "val" } },
+        frame_meta("v0.png", "game2.mp4", 0, "val", &b),
+        frame_meta("v1.png", "game2.mp4", 10_000, "val", &b),
         { "file": "test0.png", "boxes": b, "provenance": { "clip": "game3.mp4", "timestamp_ms": 0, "reasons": ["representative_holdout"], "split_hint": "test" } },
         { "file": "test1.png", "boxes": b, "provenance": { "clip": "game3.mp4", "timestamp_ms": 15_000, "reasons": ["representative_holdout"], "split_hint": "test" } },
         { "file": "test_leak.png", "boxes": b, "provenance": { "clip": "game3.mp4", "timestamp_ms": 30_000, "reasons": ["representative_holdout"], "split_hint": "test" } }
     ]);
-    let added: LabelImagesAdded = f.app.ok(upload_with_meta(&format!("{uri}/images"), &files, &meta)).await;
+    let added = f.upload_frames(&job.id, &files, &meta).await;
     assert_eq!(added.added.len(), 9);
     // Review every frame EXCEPT the unreviewed empty proposal (index 3).
-    let review_ids: Vec<String> =
-        added.added.iter().enumerate().filter(|(idx, _)| *idx != 3).map(|(_, img)| img.id.clone()).collect();
-    f.review(&job.id, json!({ "image_ids": review_ids, "reviewed": true })).await;
+    f.review_frames(&job.id, added.added[..3].iter().chain(&added.added[4..])).await;
 
-    let req = json!({
-        "name": "court-3way-ds",
-        "val_fraction": 0.25,
-        "reviewed_only": true,
-        "split_strategy": "temporal_blocks",
-        "guard_gap_s": 15.0,
-        "dedup_dhash_distance": 6
-    });
+    let req = common::merge(temporal_split(15.0), json!({ "name": "court-3way-ds", "val_fraction": 0.25 }));
     // Unreviewed empty proposal must stay excluded under reviewed_only=true.
     // Because reserved `test` is protected first during dedup, `test_leak.png` stays in `test` (3 frames)
     // and its colliding `t0.png` duplicate in `train` is dropped instead (2 train, 2 val, 3 test).
-    let pre: LabelSplitSummary = f.app.post(&format!("{uri}/dataset/preview"), req.clone()).await;
+    let pre = f.preview(&job.id, req.clone()).await;
     assert_eq!((pre.train_images, pre.val_images, pre.test_images), (2, 2, 3));
     assert_eq!((pre.excluded_unreviewed, pre.excluded_near_duplicates), (1, 1));
     assert_eq!(pre.train_clips, ["game1.mp4"]);
@@ -419,7 +413,7 @@ async fn three_way_train_val_untouched_test_split_and_empty_proposal_review_gate
 
     // Once the empty proposal is explicitly reviewed, it enters `train` as a verified background image.
     f.put_img(&job.id, &added.added[3].id, json!({ "reviewed": true })).await;
-    let ds: Dataset = f.app.created(&format!("{uri}/dataset"), req).await;
+    let ds = f.export(&job.id, req).await;
     assert_eq!(ds.splits, Splits { train: 3, val: 2, test: 3 });
     let loaded = folo_data::open(Path::new(&ds.path)).unwrap();
     assert_eq!(loaded.split_sizes(), [3, 2, 3]);
@@ -465,9 +459,7 @@ async fn fixed_camera_motion_stays_distinct_while_cross_clip_reencoded_copies_ar
     let t = TestDir::new("label-video-luma64");
     let home = t.join("home");
     let f = fixture(&home, vec![]);
-    let job: LabelJob =
-        f.app.post("/api/label/jobs", json!({ "name": "fixed-cam", "classes": ["player"] })).await;
-    let uri = format!("/api/label/jobs/{}", job.id);
+    let job = f.video_job("fixed-cam", &["player"]).await;
 
     let f_train1 = fixed_camera_frame(120, 180);
     let f_train2 = fixed_camera_frame(340, 200);
@@ -475,22 +467,10 @@ async fn fixed_camera_motion_stays_distinct_while_cross_clip_reencoded_copies_ar
     let f_test_distinct = fixed_camera_frame(240, 300);
 
     // Confirm global 9x8 dHash collapses all four moving-subject frames within threshold 6!
-    assert!(
-        folo_data::hamming_distance(folo_data::dhash_image(&f_train1), folo_data::dhash_image(&f_train2))
-            <= 6
-    );
-    assert!(
-        folo_data::hamming_distance(
-            folo_data::dhash_image(&f_train1),
-            folo_data::dhash_image(&f_val_distinct)
-        ) <= 6
-    );
-    assert!(
-        folo_data::hamming_distance(
-            folo_data::dhash_image(&f_train1),
-            folo_data::dhash_image(&f_test_distinct)
-        ) <= 6
-    );
+    let train_hash = folo_data::dhash_image(&f_train1);
+    for frame in [&f_train2, &f_val_distinct, &f_test_distinct] {
+        assert!(folo_data::hamming_distance(train_hash, folo_data::dhash_image(frame)) <= 6);
+    }
 
     // Re-encoded JPEG quality-75 copy of f_train1 placed under a DIFFERENT clip ID in `test`!
     let reencoded_leak = encode(&f_train1, ImageFormat::Jpeg(75)).unwrap();
@@ -504,50 +484,35 @@ async fn fixed_camera_motion_stays_distinct_while_cross_clip_reencoded_copies_ar
     let b = json!([{ "class": 0, "x1": 100, "y1": 160, "x2": 180, "y2": 260 }]);
     let meta = json!([
         { "file": "t1.png", "boxes": b, "provenance": { "clip": "game1.mp4", "timestamp_ms": 0, "dhash": "ffffffffffffffff", "split_hint": "train" } },
-        { "file": "t2.png", "boxes": b, "provenance": { "clip": "game1.mp4", "timestamp_ms": 10_000, "split_hint": "train" } },
-        { "file": "v1.png", "boxes": b, "provenance": { "clip": "game2.mp4", "timestamp_ms": 0, "split_hint": "val" } },
-        { "file": "test_ok.png", "boxes": b, "provenance": { "clip": "game3.mp4", "timestamp_ms": 0, "split_hint": "test" } },
-        { "file": "test_reenc.jpg", "boxes": b, "provenance": { "clip": "game3.mp4", "timestamp_ms": 20_000, "split_hint": "test" } }
+        frame_meta("t2.png", "game1.mp4", 10_000, "train", &b),
+        frame_meta("v1.png", "game2.mp4", 0, "val", &b),
+        frame_meta("test_ok.png", "game3.mp4", 0, "test", &b),
+        frame_meta("test_reenc.jpg", "game3.mp4", 20_000, "test", &b)
     ]);
-    let added: LabelImagesAdded = f.app.ok(upload_with_meta(&format!("{uri}/images"), &files, &meta)).await;
+    let added = f.upload_frames(&job.id, &files, &meta).await;
     assert_eq!(added.added.len(), 5);
     // Client-spoofed dHash on t1.png MUST be overwritten by the authoritative server hash.
     let want_hash = format!("{:016x}", folo_data::dhash_image(&f_train1));
     assert_eq!(added.added[0].provenance.as_ref().unwrap().dhash.as_deref(), Some(want_hash.as_str()));
 
-    let ids: Vec<String> = added.added.iter().map(|i| i.id.clone()).collect();
-    f.review(&job.id, json!({ "image_ids": ids, "reviewed": true })).await;
+    f.review_frames(&job.id, &added.added).await;
 
     // Video mode (`temporal_blocks` defaults `dedup_local_luma: true`): keeps moving subjects
     // distinct while protecting reserved `test` first (dropping colliding `t1.png` from `train`
     // rather than mutating the untouched `test` set -> 1 train / 1 val / 2 test, 1 duplicate dropped).
-    let preview: LabelSplitSummary = f
-        .app
-        .post(
-            &format!("{uri}/dataset/preview"),
-            json!({
-                "reviewed_only": true,
-                "split_strategy": "temporal_blocks",
-                "guard_gap_s": 15.0,
-                "dedup_dhash_distance": 6
-            }),
-        )
-        .await;
+    let preview = f.preview(&job.id, temporal_split(15.0)).await;
     assert_eq!((preview.train_images, preview.val_images, preview.test_images), (1, 1, 2));
     assert_eq!(preview.excluded_near_duplicates, 1);
 
     // Classic pure dHash mode (`dedup_local_luma: false`) collapses all 5 frames onto the first reserved
     // `test` frame (0 train / 0 val / 1 test, 4 duplicates dropped) with an explicit leakage warning.
-    let classic: LabelSplitSummary = f
-        .app
-        .post(
-            &format!("{uri}/dataset/preview"),
-            json!({
-                "reviewed_only": true,
-                "split_strategy": "temporal_blocks",
+    let classic = f
+        .preview(
+            &job.id,
+            reviewed_temporal(json!({
                 "dedup_dhash_distance": 6,
                 "dedup_local_luma": false
-            }),
+            })),
         )
         .await;
     assert_eq!(
@@ -562,57 +527,38 @@ async fn meta_security_bounds_corrupt_header_skip_and_folder_tamper_verification
     let t = TestDir::new("label-video-security");
     let home = t.join("home");
     let f = fixture(&home, vec![]);
-    let job: LabelJob =
-        f.app.post("/api/label/jobs", json!({ "name": "sec-test", "classes": ["cat"] })).await;
-    let uri = format!("/api/label/jobs/{}", job.id);
+    let job = f.video_job("sec-test", &["cat"]).await;
     let ok_png = patterned_png(42);
 
     // 1. Malformed meta JSON returns 400 invalid_body.
-    let bad_json = common::multipart(
-        &format!("{uri}/images"),
-        &[("meta", "[{broken")],
-        &[("image", "a.png", Some("image/png"), ok_png.as_slice())],
-    );
-    f.app.err(bad_json, 400, "invalid_body").await;
+    let invalid_meta = async |fields: &[(&str, &str)]| {
+        let req = common::multipart(
+            &format!("/api/label/jobs/{}/images", job.id),
+            fields,
+            &[("image", "a.png", Some("image/png"), &ok_png)],
+        );
+        f.app.err(req, 400, "invalid_body").await;
+    };
+    invalid_meta(&[("meta", "[{broken")]).await;
 
     // 2. Duplicate meta fields rejected with 400 invalid_body.
-    let dup_meta = common::multipart(
-        &format!("{uri}/images"),
-        &[("meta", "[]"), ("meta", "[]")],
-        &[("image", "a.png", Some("image/png"), ok_png.as_slice())],
-    );
-    f.app.err(dup_meta, 400, "invalid_body").await;
+    invalid_meta(&[("meta", "[]"), ("meta", "[]")]).await;
 
     // 3. Entry-count cap (> MAX_IMAGES) rejected during streaming parse without allocating all entries.
     let over_entries = format!("[{}]", vec!["{}"; 10_001].join(","));
-    let over_req = common::multipart(
-        &format!("{uri}/images"),
-        &[("meta", over_entries.as_str())],
-        &[("image", "a.png", Some("image/png"), ok_png.as_slice())],
-    );
-    f.app.err(over_req, 400, "invalid_body").await;
+    invalid_meta(&[("meta", over_entries.as_str())]).await;
 
     // 4. Meta byte cap (> 4 MiB) rejected while streaming chunks.
     let huge_meta =
         format!(r#"[{{"file":"a.png","provenance":{{"clip":"{}"}}}}]"#, "x".repeat(4 * 1024 * 1024 + 64));
-    let huge_req = common::multipart(
-        &format!("{uri}/images"),
-        &[("meta", huge_meta.as_str())],
-        &[("image", "a.png", Some("image/png"), ok_png.as_slice())],
-    );
-    f.app.err(huge_req, 400, "invalid_body").await;
+    invalid_meta(&[("meta", huge_meta.as_str())]).await;
 
     // 4b. Per-image box cap (> MAX_BOXES = 1000) rejected during streaming parse.
     let too_many_boxes = format!(
         r#"[{{"file":"a.png","boxes":[{}]}}]"#,
         vec![r#"{"class":0,"x1":1,"y1":1,"x2":5,"y2":5}"#; 1_001].join(",")
     );
-    let box_cap_req = common::multipart(
-        &format!("{uri}/images"),
-        &[("meta", too_many_boxes.as_str())],
-        &[("image", "a.png", Some("image/png"), ok_png.as_slice())],
-    );
-    f.app.err(box_cap_req, 400, "invalid_body").await;
+    invalid_meta(&[("meta", too_many_boxes.as_str())]).await;
 
     // 5. Verbatim whitespace filename matching + exact-before-basename resolution + ambiguous basename
     //    rejection + positional matching.
@@ -620,8 +566,7 @@ async fn meta_security_bounds_corrupt_header_skip_and_folder_tamper_verification
     let ws_meta = json!([
         { "file": " frame.png", "boxes": [], "provenance": { "clip": "ws_clip.mp4", "timestamp_ms": 1000 } }
     ]);
-    let ws_added: LabelImagesAdded =
-        f.app.ok(upload_with_meta(&format!("{uri}/images"), &ws_files, &ws_meta)).await;
+    let ws_added = f.upload_frames(&job.id, &ws_files, &ws_meta).await;
     assert_eq!(ws_added.added.len(), 2);
     assert_eq!(ws_added.added[0].provenance.as_ref().unwrap().clip, "ws_clip.mp4");
     assert!(ws_added.added[1].provenance.is_none());
@@ -631,8 +576,7 @@ async fn meta_security_bounds_corrupt_header_skip_and_folder_tamper_verification
     let exact_nested_meta = json!([
         { "file": "exact.png", "boxes": [], "provenance": { "clip": "exact_clip.mp4", "timestamp_ms": 1000 } }
     ]);
-    let exact_nested: LabelImagesAdded =
-        f.app.ok(upload_with_meta(&format!("{uri}/images"), &exact_nested_files, &exact_nested_meta)).await;
+    let exact_nested = f.upload_frames(&job.id, &exact_nested_files, &exact_nested_meta).await;
     assert_eq!(exact_nested.added.len(), 2);
     assert_eq!(exact_nested.added[0].provenance.as_ref().unwrap().clip, "exact_clip.mp4");
     assert!(exact_nested.added[1].provenance.is_none());
@@ -640,9 +584,7 @@ async fn meta_security_bounds_corrupt_header_skip_and_folder_tamper_verification
     // Ambiguous basename across two subdirectories must fail with 400 invalid_body.
     let ambig_files = [("dir1/same.png", patterned_png(52)), ("dir2/same.png", patterned_png(53))];
     let ambig_meta = json!([{ "file": "same.png", "boxes": [] }]);
-    f.app
-        .err(upload_with_meta(&format!("{uri}/images"), &ambig_files, &ambig_meta), 400, "invalid_body")
-        .await;
+    f.app.err(upload_with_meta(&job.id, &ambig_files, &ambig_meta), 400, "invalid_body").await;
 
     // Positional matching (no `file` on any entry).
     let pos_files = [("p1.png", patterned_png(54)), ("p2.png", patterned_png(55))];
@@ -650,8 +592,7 @@ async fn meta_security_bounds_corrupt_header_skip_and_folder_tamper_verification
         { "boxes": [], "provenance": { "clip": "pos.mp4", "timestamp_ms": 1000 } },
         { "boxes": [], "provenance": { "clip": "pos.mp4", "timestamp_ms": 2000 } }
     ]);
-    let pos_added: LabelImagesAdded =
-        f.app.ok(upload_with_meta(&format!("{uri}/images"), &pos_files, &pos_meta)).await;
+    let pos_added = f.upload_frames(&job.id, &pos_files, &pos_meta).await;
     assert_eq!(pos_added.added[0].provenance.as_ref().unwrap().timestamp_ms, Some(1000));
     assert_eq!(pos_added.added[1].provenance.as_ref().unwrap().timestamp_ms, Some(2000));
 
@@ -662,8 +603,7 @@ async fn meta_security_bounds_corrupt_header_skip_and_folder_tamper_verification
         "boxes": [],
         "provenance": { "clip": "bad.mp4", "dhash": "0123456789abcdef" }
     }]);
-    let corrupt_res: LabelImagesAdded =
-        f.app.ok(upload_with_meta(&format!("{uri}/images"), &corrupt_files, &corrupt_meta)).await;
+    let corrupt_res = f.upload_frames(&job.id, &corrupt_files, &corrupt_meta).await;
     assert_eq!((corrupt_res.added.len(), corrupt_res.skipped.len()), (0, 1));
     assert!(
         !dir_names_opt(&home.join("label").join(&job.id).join("images"))
@@ -684,7 +624,6 @@ async fn meta_security_bounds_corrupt_header_skip_and_folder_tamper_verification
         .app
         .post("/api/label/jobs", json!({ "name": "folder-dedup", "classes": ["cat"], "path": folder }))
         .await;
-    let furi = format!("/api/label/jobs/{}", fjob.id);
     let fpage = f.images(&fjob.id, "").await;
     assert_eq!(fpage.total, 3);
     for img in &fpage.images {
@@ -696,75 +635,48 @@ async fn meta_security_bounds_corrupt_header_skip_and_folder_tamper_verification
         .await;
     }
     // Exact duplicate across distinct folder paths is deduplicated (3 -> 2 train/val images).
-    let pre: LabelSplitSummary = f
-        .app
-        .post(&format!("{furi}/dataset/preview"), json!({ "val_fraction": 0.34, "dedup_dhash_distance": 6 }))
-        .await;
+    let split = json!({ "val_fraction": 0.34, "dedup_dhash_distance": 6 });
+    let pre = f.preview(&fjob.id, split.clone()).await;
     assert_eq!(pre.excluded_near_duplicates, 1);
     assert_eq!(pre.train_images + pre.val_images, 2);
 
     // Overwrite 03_b.png on disk with 01_a.png's bytes (tampered folder image that now collides with 01_a!).
     // Strict export MUST fail with 400 invalid_dataset (ContentChanged), NOT silently deduplicate it away!
     std::fs::write(folder.join("03_b.png"), &img_a).unwrap();
-    f.app
-        .err_post(
-            &format!("{furi}/dataset"),
-            json!({ "val_fraction": 0.34, "dedup_dhash_distance": 6 }),
-            400,
-            "invalid_dataset",
-        )
-        .await;
+    f.reject_export(&fjob.id, split).await;
 
     // 8. Partial and full unmatched explicit test_clips / val_clips rejected on export (never silently
     //    routes intended holdout clip into train), AND tampered metadata-bearing upload with cached
     //    sha256/dhash/luma fails strict export BEFORE deduplication can discard it!
-    let unmatched_job: LabelJob =
-        f.app.post("/api/label/jobs", json!({ "name": "typo-clip", "classes": ["cat"] })).await;
-    let uuri = format!("/api/label/jobs/{}", unmatched_job.id);
+    let unmatched_job = f.video_job("typo-clip", &["cat"]).await;
     let u_a = patterned_png(80);
     let u_b = patterned_png(81);
     let u_c = near_duplicate_png(80);
-    let uadded: LabelImagesAdded = f
-        .app
-        .ok(upload_with_meta(
-            &format!("{uuri}/images"),
-            &[("u1.png", u_a.clone()), ("u2.png", u_b.clone()), ("u3.png", u_c)],
+    let uadded = f
+        .upload_frames(
+            &unmatched_job.id,
+            &[("u1.png", u_a.clone()), ("u2.png", u_b), ("u3.png", u_c)],
             &json!([
-                { "file": "u1.png", "boxes": [], "provenance": { "clip": "real_train.mp4", "timestamp_ms": 0, "split_hint": "train" } },
-                { "file": "u2.png", "boxes": [], "provenance": { "clip": "real_test.mp4", "timestamp_ms": 0, "split_hint": "test" } },
-                { "file": "u3.png", "boxes": [], "provenance": { "clip": "real_val.mp4", "timestamp_ms": 0, "split_hint": "val" } }
+                frame_meta("u1.png", "real_train.mp4", 0, "train", &json!([])),
+                frame_meta("u2.png", "real_test.mp4", 0, "test", &json!([])),
+                frame_meta("u3.png", "real_val.mp4", 0, "val", &json!([]))
             ]),
-        ))
+        )
         .await;
-    let uids: Vec<String> = uadded.added.iter().map(|i| i.id.clone()).collect();
-    f.review(&unmatched_job.id, json!({ "image_ids": uids, "reviewed": true })).await;
+    f.review_frames(&unmatched_job.id, &uadded.added).await;
 
     // Partial mismatch: one real clip + one misspelled clip in test_clips -> 400 invalid_dataset!
-    f.app
-        .err_post(
-            &format!("{uuri}/dataset"),
-            json!({
-                "reviewed_only": true,
-                "split_strategy": "temporal_blocks",
-                "test_clips": ["real_test.mp4", "misspelled.mp4"]
-            }),
-            400,
-            "invalid_dataset",
-        )
-        .await;
+    f.reject_export(
+        &unmatched_job.id,
+        reviewed_temporal(json!({ "test_clips": ["real_test.mp4", "misspelled.mp4"] })),
+    )
+    .await;
     // Partial mismatch in val_clips -> 400 invalid_dataset!
-    f.app
-        .err_post(
-            &format!("{uuri}/dataset"),
-            json!({
-                "reviewed_only": true,
-                "split_strategy": "temporal_blocks",
-                "val_clips": ["real_val.mp4", "misspelled_val.mp4"]
-            }),
-            400,
-            "invalid_dataset",
-        )
-        .await;
+    f.reject_export(
+        &unmatched_job.id,
+        reviewed_temporal(json!({ "val_clips": ["real_val.mp4", "misspelled_val.mp4"] })),
+    )
+    .await;
 
     // Tamper u3.png on disk (metadata-bearing upload whose sha256, dHash AND .luma sidecar are all
     // cached, AND which deduplication would discard as a near-duplicate of u1.png!).
@@ -772,16 +684,5 @@ async fn meta_security_bounds_corrupt_header_skip_and_folder_tamper_verification
     let u3_disk = home.join("label").join(&unmatched_job.id).join("images").join(&uadded.added[2].file);
     assert!(u3_disk.is_file());
     std::fs::write(&u3_disk, &u_a).unwrap();
-    f.app
-        .err_post(
-            &format!("{uuri}/dataset"),
-            json!({
-                "reviewed_only": true,
-                "split_strategy": "temporal_blocks",
-                "dedup_dhash_distance": 6
-            }),
-            400,
-            "invalid_dataset",
-        )
-        .await;
+    f.reject_export(&unmatched_job.id, reviewed_temporal(json!({ "dedup_dhash_distance": 6 }))).await;
 }

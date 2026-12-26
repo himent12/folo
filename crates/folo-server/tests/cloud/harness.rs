@@ -92,7 +92,7 @@ async fn proxy_gate(
     req: Request,
     next: Next,
 ) -> Response {
-    let path = req.uri().path().to_string();
+    let path = req.uri().path();
     if path.ends_with("/metrics") {
         hold_while(&g.metrics, &g.metrics_held).await;
         if g.metrics_down.load(Ordering::SeqCst) {
@@ -127,8 +127,13 @@ async fn proxy_gate(
                           "features": ["queue_control"] });
         return axum::Json(sys).into_response();
     }
+    filter_folo2(req, next, &g.no_folo2).await
+}
+
+async fn filter_folo2(req: Request, next: Next, strip: &AtomicBool) -> Response {
+    let advertises_features = matches!(req.uri().path(), "/api/system" | "/api/health");
     let res = next.run(req).await;
-    if (path == "/api/system" || path == "/api/health") && g.no_folo2.load(Ordering::SeqCst) {
+    if advertises_features && strip.load(Ordering::SeqCst) {
         let status = res.status();
         let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
         if let Ok(mut v) = serde_json::from_slice::<Value>(&bytes) {
@@ -473,6 +478,88 @@ pub(super) fn cloud_run(ds: &Dataset, conn: &str, epochs: u32) -> TrainConfig {
         "compute": { "connection_id": conn, "offer_id": "cpu@test" }
     }))
     .unwrap()
+}
+
+async fn remote_gate(
+    State((gates, worker)): State<(Arc<RemoteGates>, Arc<RealStore>)>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if req.method() == axum::http::Method::POST && req.uri().path() == "/api/runs" {
+        if gates.busy.swap(false, Ordering::SeqCst) {
+            return (StatusCode::SERVICE_UNAVAILABLE, "proxy: busy").into_response();
+        }
+        if gates.lose.swap(false, Ordering::SeqCst) {
+            let _created = next.run(req).await;
+            while worker.list_runs().unwrap().iter().any(|r| r.status.is_active()) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            return (StatusCode::BAD_GATEWAY, "proxy: the answer was lost").into_response();
+        }
+    }
+    filter_folo2(req, next, &gates.no_folo2).await
+}
+
+#[derive(Default)]
+pub(super) struct RemoteGates {
+    pub(super) busy: AtomicBool,
+    pub(super) lose: AtomicBool,
+    pub(super) no_folo2: AtomicBool,
+}
+
+/// CPU worker over loopback, with independently switchable proxy failures.
+pub(super) struct RemoteEnv {
+    pub(super) store: Arc<RealStore>,
+    pub(super) worker: Arc<RealStore>,
+    pub(super) gates: Arc<RemoteGates>,
+    pub(super) ds: Dataset,
+    pub(super) conn: CloudConnection,
+    pub(super) home: PathBuf,
+    _live: Live,
+    _dir: TestDir,
+}
+
+impl RemoteEnv {
+    pub(super) fn new(tag: &str) -> Self {
+        Self::open(tag, "remote-token-0123456789", false)
+    }
+
+    pub(super) fn open(tag: &str, token: &str, no_folo2: bool) -> Self {
+        no_gpu();
+        let dir = TestDir::new(tag);
+        let worker =
+            Arc::new(RealStore::open(dir.join("worker")).recheck_every(Duration::ZERO).device("cpu"));
+        let gates = Arc::new(RemoteGates { no_folo2: AtomicBool::new(no_folo2), ..Default::default() });
+        let options = Options { token: Token::new(token), ..Options::default() };
+        let router = Server::new(worker.clone(), options)
+            .router()
+            .layer(axum::middleware::from_fn_with_state((gates.clone(), worker.clone()), remote_gate));
+        let live = Live::start(router);
+        let home = dir.join("home");
+        let store = Arc::new(
+            RealStore::open_with_cloud(home.clone(), folo_cloud::providers(), fast())
+                .recheck_every(Duration::ZERO),
+        );
+        let ds = dataset(&store);
+        let values = BTreeMap::from([("url".into(), live.url.clone()), ("token".into(), token.into())]);
+        let conn = store
+            .connect_cloud(ConnectCloud { provider: "remote".into(), name: String::new(), values })
+            .unwrap();
+        Self { store, worker, gates, ds, conn, home, _live: live, _dir: dir }
+    }
+
+    pub(super) fn remote_compute(&self) -> Value {
+        json!({ "connection_id": self.conn.id, "offer_id": "cpu" })
+    }
+
+    pub(super) fn config(&self, epochs: u32, batch: u32, weights: Option<&str>) -> TrainConfig {
+        serde_json::from_value(json!({
+            "dataset_id": self.ds.id, "epochs": epochs, "batch": batch, "imgsz": 64,
+            "augment": { "close_mosaic": 1 }, "weights": weights,
+            "compute": self.remote_compute()
+        }))
+        .unwrap()
+    }
 }
 
 /// Complete test environment (fields ordered so `store` drops before `cloud`, which drops before `dir`).

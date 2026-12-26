@@ -17,7 +17,7 @@ use folo_test_support::TestDir;
 use serde_json::json;
 
 use crate::common::{Http, empty_req, hdr, png_bytes, post_req};
-use crate::{real_world, start_world_run, synth_world, wait_wrun_done};
+use crate::{env_session, real_world, start_world_run, synth_world, wait_wrun_done};
 
 #[tokio::test]
 async fn concurrent_list_runs_stop_runs_and_dataset_unregister_while_queued() {
@@ -125,12 +125,7 @@ async fn session_png_only_concurrent_cap_rollout_cache_live_preservation_and_mal
     .await;
 
     // `wm_arena` keeps its discrete action_space even when initialized with `drive` env_seed.
-    let sess: WorldSession = c
-        .created(
-            "/api/world/sessions",
-            json!({ "model_id": "wm_arena", "init": { "kind": "env_seed", "env": "drive", "seed": 7 }, "format": "url" }),
-        )
-        .await;
+    let sess = c.session(env_session("wm_arena", "drive", 7, json!({ "format": "url" }))).await;
     assert!(matches!(sess.action_space, WorldActionSpace::Discrete { .. }));
     let (_, orig_png) = c.bytes(sess.frame.url.as_deref().unwrap()).await;
 
@@ -158,20 +153,17 @@ async fn session_png_only_concurrent_cap_rollout_cache_live_preservation_and_mal
     for _ in 0..2 {
         let _: WorldRolloutResponse = c.post_ok(&rollout_uri, rollout_body.clone()).await;
     }
-    let live: WorldSession = c.get(&format!("/api/world/sessions/{}", sess.id)).await;
+    let live = c.live_session(&sess).await;
     assert_eq!(c.bytes(live.frame.url.as_deref().unwrap()).await.1, orig_png);
 
     // Rollout error leaves session untouched; reset B -> reset null restores original A.
     c.err_post(&rollout_uri, json!({ "branches": [[1, 1], [999]], "format": "url" }), 400, "invalid_action")
         .await;
-    assert_eq!(c.get::<WorldSession>(&format!("/api/world/sessions/{}", sess.id)).await.step, 0);
+    assert_eq!(c.live_session(&sess).await.step, 0);
 
-    let reset_uri = format!("/api/world/sessions/{}/reset", sess.id);
-    let reset_b: WorldSession = c
-        .post_ok(&reset_uri, json!({ "init": { "kind": "frame_base64", "png_base64": BASE64.encode(png_bytes(11, 64, 64)) }, "format": "url" }))
-        .await;
+    let reset_b = c.reset_from_png(&sess, &png_bytes(11, 64, 64), "url").await;
     assert_ne!(c.bytes(reset_b.frame.url.as_deref().unwrap()).await.1, orig_png);
-    let reset_orig: WorldSession = c.post_ok(&reset_uri, json!({ "format": "url" })).await;
+    let reset_orig = c.reset(&sess, json!({ "format": "url" })).await;
     assert_eq!(c.bytes(reset_orig.frame.url.as_deref().unwrap()).await.1, orig_png);
     c.del(&format!("/api/world/sessions/{}", sess.id)).await;
 
@@ -180,12 +172,8 @@ async fn session_png_only_concurrent_cap_rollout_cache_live_preservation_and_mal
         .map(|i| {
             let cc = c.clone();
             tokio::spawn(async move {
-                let (st, _, body) = cc
-                    .send(post_req(
-                        "/api/world/sessions",
-                        json!({ "model_id": "wm_arena", "init": { "kind": "env_seed", "env": "arena", "seed": i } }),
-                    ))
-                    .await;
+                let body = env_session("wm_arena", "arena", i, json!({}));
+                let (st, _, body) = cc.send(post_req("/api/world/sessions", body)).await;
                 (st, body)
             })
         })

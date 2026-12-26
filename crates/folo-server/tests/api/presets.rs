@@ -18,9 +18,9 @@ use folo_vision::preset::{
     COCO_CLASSES, MultiViewMode, PresetOverrides, metadata_coco_fit, resolve_inference,
 };
 use folo_vision::{Detector, FoloModel, Predictor};
-use serde_json::json;
+use serde_json::{Value, json};
 
-use crate::common::{Http, multipart, png_bytes, save_model, write_shapes};
+use crate::common::{Http, make_confident, merge, multipart, png_bytes, save_model, write_shapes};
 
 fn save_coco_model(home: &Path, name: &str, seed: u64, v2: bool, coco_fit: bool) -> PathBuf {
     let classes: Vec<String> = COCO_CLASSES.iter().map(|s| (*s).to_string()).collect();
@@ -39,24 +39,17 @@ fn save_coco_model(home: &Path, name: &str, seed: u64, v2: bool, coco_fit: bool)
         m.set_classes(classes).unwrap();
         m.set_imgsz(64);
         m.set_coco_fit(coco_fit);
-        for (p, t) in folo_nn::Module::named_parameters(&m) {
-            if p.contains(".cls.") && p.ends_with("out.bias") {
-                folo_nn::init::constant_(&t, 0.0).unwrap();
-            } else if p.contains(".cls.") && p.ends_with("out.weight") {
-                let n: usize = t.dims().iter().product();
-                let v: Vec<f32> = (0..n).map(|i| ((i * 7919 % 1009) as f32 / 1009.0 - 0.5) * 0.5).collect();
-                folo_nn::init::copy_(&t, &folo_core::Tensor::from_vec(v, t.dims().to_vec()).unwrap())
-                    .unwrap();
-            } else if p.contains(".box.") && p.ends_with("out.bias") {
-                let n = t.dims()[0];
-                let v: Vec<f32> = (0..n).map(|k| if k % (n / 4) == 1 { 8.0 } else { 0.0 }).collect();
-                folo_nn::init::copy_(&t, &folo_core::Tensor::from_vec(v, [n]).unwrap()).unwrap();
-            }
-        }
+        make_confident(&m);
         m.eval();
         m.save(&path).unwrap();
     }
     path
+}
+
+#[track_caller]
+fn assert_capped(view: &str, response: PredictResponse) {
+    assert_eq!(response.effective.as_ref().expect(view).max_det, 2, "{view}");
+    assert!(response.boxes.len() <= 2, "{view} returned {} boxes", response.boxes.len());
 }
 
 #[tokio::test]
@@ -68,11 +61,12 @@ async fn mock_presets_compatibility_and_profile_endpoint() {
 
     let img_id = c.ds_imgs("ds_5a1e", "?limit=1").await.images[0].id.clone();
 
+    let val = |extra| merge(json!({ "model_id": "m_31aa", "dataset_id": "ds_5a1e" }), extra);
+    let image = |extra| val(merge(json!({ "image_id": img_id }), extra));
+    let predict = async |extra| c.post::<PredictResponse>("/api/predict", image(extra)).await;
+
     // Omitted preset + no postproc override defaults to `balanced`.
-    let def: PredictResponse = c
-        .post("/api/predict", json!({ "model_id": "m_31aa", "dataset_id": "ds_5a1e", "image_id": img_id }))
-        .await;
-    let eff = def.effective.as_ref().expect("effective settings");
+    let eff = predict(json!({})).await.effective.expect("effective settings");
     assert_eq!(
         (
             eff.preset,
@@ -87,29 +81,15 @@ async fn mock_presets_compatibility_and_profile_endpoint() {
     );
 
     // Omitted preset + explicit legacy `iou: 1.0` preserves raw legacy mode (`preset: null`, `fusion: none`).
-    let legacy: PredictResponse = c
-        .post(
-            "/api/predict",
-            json!({ "model_id": "m_31aa", "dataset_id": "ds_5a1e", "image_id": img_id, "conf": 0.001, "iou": 1.0 }),
-        )
-        .await;
-    let leff = legacy.effective.as_ref().expect("effective settings");
+    let leff = predict(json!({ "conf": 0.001, "iou": 1.0 })).await.effective.expect("effective settings");
     assert_eq!(
         (leff.preset, leff.iou, leff.fusion.as_str(), leff.score.as_str(), leff.refine_edges),
         (None, 1.0, "none", "none", false)
     );
 
     // Explicit `preset` + `iou` resolves the preset and overrides `iou` on top of it.
-    let preset_iou: PredictResponse = c
-        .post(
-            "/api/predict",
-            json!({
-                "model_id": "m_31aa", "dataset_id": "ds_5a1e", "image_id": img_id,
-                "preset": "balanced", "iou": 0.65
-            }),
-        )
-        .await;
-    let peff = preset_iou.effective.as_ref().expect("effective settings");
+    let peff =
+        predict(json!({ "preset": "balanced", "iou": 0.65 })).await.effective.expect("effective settings");
     assert_eq!(
         (peff.preset, peff.fusion.as_str(), peff.iou),
         (Some(InferencePreset::Balanced), "sebf", 0.65)
@@ -117,81 +97,46 @@ async fn mock_presets_compatibility_and_profile_endpoint() {
     assert!(peff.overrides.iter().any(|o| o == "iou"));
 
     // Tagged Gaussian Soft-NMS reports `nms_sigma` in `effective`.
-    let soft: PredictResponse = c
-        .post(
-            "/api/predict",
-            json!({
-                "model_id": "m_31aa", "dataset_id": "ds_5a1e", "image_id": img_id,
-                "preset": "balanced", "nms_kind": { "kind": "soft_gaussian", "sigma": 0.4 }
-            }),
-        )
-        .await;
-    let seff = soft.effective.as_ref().expect("effective settings");
+    let seff =
+        predict(json!({ "preset": "balanced", "nms_kind": { "kind": "soft_gaussian", "sigma": 0.4 } }))
+            .await
+            .effective
+            .expect("effective settings");
     assert_eq!(
         (seff.nms_kind.as_str(), seff.nms_sigma, seff.fusion.as_str()),
         ("soft_gaussian", Some(0.4), "none")
     );
 
     // `o2o` mock model (`m_31ab`) uses NMS-free top-k regardless of preset.
-    let o2o: PredictResponse = c
-        .post(
-            "/api/predict",
-            json!({ "model_id": "m_31ab", "dataset_id": "ds_5a1e", "image_id": img_id, "preset": "accurate" }),
-        )
-        .await;
-    let oeff = o2o.effective.as_ref().unwrap();
+    let oeff = predict(json!({ "model_id": "m_31ab", "preset": "accurate" })).await.effective.unwrap();
     assert_eq!(
         (oeff.preset, oeff.head.as_str(), oeff.checkpoint_profile.as_str(), oeff.fusion.as_str()),
         (Some(InferencePreset::Accurate), "o2o", "o2o", "none")
     );
 
     // `POST /api/val`: default `balanced` keeps val conf (0.001) and square canvas (`rect: false`).
-    let val_def: ValReport =
-        c.post("/api/val", json!({ "model_id": "m_31aa", "dataset_id": "ds_5a1e" })).await;
-    let veff = val_def.effective.as_ref().unwrap();
+    let veff = c.post::<ValReport>("/api/val", val(json!({}))).await.effective.unwrap();
     assert_eq!(
         (veff.preset, veff.task, veff.rect, veff.multi_label, veff.conf),
         (Some(InferencePreset::Balanced), InferenceTask::Val, false, true, 0.001)
     );
 
     // Explicit `preset: "accurate"` + `rect: true` override on `/api/val`.
-    let val_acc: ValReport = c
-        .post(
-            "/api/val",
-            json!({ "model_id": "m_31aa", "dataset_id": "ds_5a1e", "preset": "accurate", "rect": true }),
-        )
-        .await;
-    let vaeff = val_acc.effective.as_ref().unwrap();
+    let accurate = val(json!({ "preset": "accurate", "rect": true }));
+    let vaeff = c.post::<ValReport>("/api/val", accurate).await.effective.unwrap();
     assert_eq!(
         (vaeff.preset, vaeff.rect, vaeff.score.as_str(), vaeff.iou),
         (Some(InferencePreset::Accurate), true, "dfl-loop", 0.78)
     );
 
     // Tile / TTA `max_det` caps BOTH returned boxes and `effective.max_det`.
-    let tiled_cap: PredictResponse = c
-        .post(
-            "/api/predict",
-            json!({
-                "model_id": "m_31aa", "dataset_id": "ds_5a1e", "image_id": img_id,
-                "max_det": 300, "conf": 0.0,
-                "tile": { "tile_width": 640, "tile_height": 640, "max_det": 2 }
-            }),
-        )
-        .await;
-    assert_eq!(tiled_cap.effective.as_ref().unwrap().max_det, 2);
-    assert!(tiled_cap.boxes.len() <= 2);
-    let tta_cap: PredictResponse = c
-        .post(
-            "/api/predict",
-            json!({
-                "model_id": "m_31aa", "dataset_id": "ds_5a1e", "image_id": img_id,
-                "max_det": 300, "conf": 0.0,
-                "tta": { "scales": [1.0], "hflip": false, "max_det": 2 }
-            }),
-        )
-        .await;
-    assert_eq!(tta_cap.effective.as_ref().unwrap().max_det, 2);
-    assert!(tta_cap.boxes.len() <= 2);
+    for (mode, options) in [
+        ("tile", json!({ "tile_width": 640, "tile_height": 640, "max_det": 2 })),
+        ("tta", json!({ "scales": [1.0], "hflip": false, "max_det": 2 })),
+    ] {
+        let response = predict(json!({ "max_det": 300, "conf": 0.0, (mode): options })).await;
+        assert_capped(mode, response);
+    }
 
     // `POST /api/models/{id}/profile` with budget, override, and dataset probe image.
     let prof: InferenceProfileReport = c
@@ -227,34 +172,14 @@ async fn mock_presets_compatibility_and_profile_endpoint() {
     let _: folo_api::Run = c.post(&format!("/api/runs/{}/stop", run.id), json!({})).await;
 
     // Validation & unsupported combinations.
+    let turbo = image(json!({ "preset": "turbo" }));
+    let refine_tta = image(json!({ "refine_edges": true, "tta": { "scales": [1.0] } }));
     c.err_posts(
         "/api/predict",
-        &[
-            (
-                json!({ "model_id": "m_31aa", "dataset_id": "ds_5a1e", "image_id": img_id, "preset": "turbo" }),
-                400,
-                "invalid_body",
-                "preset",
-            ),
-            (
-                json!({
-                    "model_id": "m_31aa", "dataset_id": "ds_5a1e", "image_id": img_id,
-                    "refine_edges": true, "tta": { "scales": [1.0] }
-                }),
-                400,
-                "invalid_body",
-                "refine_edges",
-            ),
-        ],
+        &[(turbo, 400, "invalid_body", "preset"), (refine_tta, 400, "invalid_body", "refine_edges")],
     )
     .await;
-    c.err_post(
-        "/api/val",
-        json!({ "model_id": "m_31aa", "dataset_id": "ds_5a1e", "max_det": 3001 }),
-        400,
-        "invalid_body",
-    )
-    .await;
+    c.err_post("/api/val", val(json!({ "max_det": 3001 })), 400, "invalid_body").await;
     c.err_posts(
         "/api/models/m_31aa/profile",
         &[
@@ -302,17 +227,16 @@ async fn real_store_presets_coco_tier_native_parity_and_profile() {
     // 1. Verified COCO (`folo.coco_fit = "true"`) resolves `coco_o2m` across fast/balanced/accurate
     //    and matches native `Predictor::from_resolved` box-for-box.
     let probe_png = png_bytes(2, 80, 64);
+    let probe = async |fields: &[(&str, &str)]| {
+        let file = ("image", "probe.png", Some("image/png"), probe_png.as_slice());
+        c.ok::<PredictResponse>(multipart("/api/predict", fields, &[file])).await
+    };
     for (preset, want_fusion, want_score, want_iou, want_edges) in [
         ("fast", "none", "none", 0.70f32, false),
         ("balanced", "sebf", "dfl-rank", 0.78f32, false),
         ("accurate", "sebf", "dfl-rank", 0.78f32, true),
     ] {
-        let mp = multipart(
-            "/api/predict",
-            &[("model_id", &coco_fit_id), ("preset", preset), ("conf", "0.01")],
-            &[("image", "probe.png", Some("image/png"), &probe_png)],
-        );
-        let resp: PredictResponse = c.ok(mp).await;
+        let resp = probe(&[("model_id", &coco_fit_id), ("preset", preset), ("conf", "0.01")]).await;
         let eff = resp.effective.as_ref().unwrap();
         assert_eq!(
             (
@@ -343,14 +267,10 @@ async fn real_store_presets_coco_tier_native_parity_and_profile() {
     }
 
     // 2. Unmarked 80-class custom checkpoint MUST stay on `custom_o2m` (never inherit COCO fits).
-    let unmarked_acc: PredictResponse = c
-        .ok(multipart(
-            "/api/predict",
-            &[("model_id", &coco_unmarked_id), ("preset", "accurate"), ("conf", "0.01")],
-            &[("image", "probe.png", Some("image/png"), &probe_png)],
-        ))
-        .await;
-    let ueff = unmarked_acc.effective.as_ref().unwrap();
+    let ueff = probe(&[("model_id", &coco_unmarked_id), ("preset", "accurate"), ("conf", "0.01")])
+        .await
+        .effective
+        .unwrap();
     assert_eq!(
         (ueff.checkpoint_profile.as_str(), ueff.fusion.as_str(), ueff.score.as_str(), ueff.refine_edges),
         ("custom_o2m", "sebf", "dfl-loop", false)
@@ -362,52 +282,25 @@ async fn real_store_presets_coco_tier_native_parity_and_profile() {
     //    - Omitting BOTH `preset` and `iou` resolves `Balanced` (`dfl-rank` on COCO, `sebf + none` on custom).
     //    - Explicit `preset = "balanced"` + `iou = 0.65` resolves the preset and overrides `iou`.
     for (label, model_id) in [("coco_fit", &coco_fit_id), ("coco_unmarked", &coco_unmarked_id)] {
-        let legacy: PredictResponse = c
-            .ok(multipart(
-                "/api/predict",
-                &[("model_id", model_id), ("iou", "0.7")],
-                &[("image", "probe.png", Some("image/png"), &probe_png)],
-            ))
-            .await;
-        let leff = legacy.effective.as_ref().unwrap();
+        let leff = probe(&[("model_id", model_id), ("iou", "0.7")]).await.effective.unwrap();
         assert_eq!(
             (leff.preset, leff.fusion.as_str(), leff.score.as_str(), leff.refine_edges, leff.iou),
             (None, "none", "none", false, 0.7),
             "legacy explicit iou=0.7 on {label}"
         );
     }
-    let def_coco: PredictResponse = c
-        .ok(multipart(
-            "/api/predict",
-            &[("model_id", &coco_fit_id)],
-            &[("image", "probe.png", Some("image/png"), &probe_png)],
-        ))
-        .await;
-    let dceff = def_coco.effective.as_ref().unwrap();
-    assert_eq!(
-        (dceff.preset, dceff.fusion.as_str(), dceff.score.as_str(), dceff.iou),
-        (Some(InferencePreset::Balanced), "sebf", "dfl-rank", 0.78)
-    );
-    let def_custom: PredictResponse = c
-        .ok(multipart(
-            "/api/predict",
-            &[("model_id", &coco_unmarked_id)],
-            &[("image", "probe.png", Some("image/png"), &probe_png)],
-        ))
-        .await;
-    let dumeff = def_custom.effective.as_ref().unwrap();
-    assert_eq!(
-        (dumeff.preset, dumeff.fusion.as_str(), dumeff.score.as_str(), dumeff.iou),
-        (Some(InferencePreset::Balanced), "sebf", "none", 0.70)
-    );
-    let preset_with_iou: PredictResponse = c
-        .ok(multipart(
-            "/api/predict",
-            &[("model_id", &coco_fit_id), ("preset", "balanced"), ("iou", "0.65")],
-            &[("image", "probe.png", Some("image/png"), &probe_png)],
-        ))
-        .await;
-    let pieff = preset_with_iou.effective.as_ref().unwrap();
+    for (model, score, iou) in [(&coco_fit_id, "dfl-rank", 0.78), (&coco_unmarked_id, "none", 0.70)] {
+        let eff = probe(&[("model_id", model)]).await.effective.unwrap();
+        assert_eq!(
+            (eff.preset, eff.fusion.as_str(), eff.score.as_str(), eff.iou),
+            (Some(InferencePreset::Balanced), "sebf", score, iou),
+            "default prediction for {model}"
+        );
+    }
+    let pieff = probe(&[("model_id", &coco_fit_id), ("preset", "balanced"), ("iou", "0.65")])
+        .await
+        .effective
+        .unwrap();
     assert_eq!(
         (pieff.preset, pieff.fusion.as_str(), pieff.score.as_str(), pieff.iou),
         (Some(InferencePreset::Balanced), "sebf", "dfl-rank", 0.65)
@@ -415,18 +308,14 @@ async fn real_store_presets_coco_tier_native_parity_and_profile() {
     assert!(pieff.overrides.iter().any(|o| o == "iou"));
 
     // 4. `nms_sigma` propagation on multipart Gaussian Soft-NMS.
-    let soft_resp: PredictResponse = c
-        .ok(multipart(
-            "/api/predict",
-            &[
-                ("model_id", &coco_fit_id),
-                ("preset", "balanced"),
-                ("nms_kind", r#"{"kind":"soft_gaussian","sigma":0.4}"#),
-            ],
-            &[("image", "probe.png", Some("image/png"), &probe_png)],
-        ))
-        .await;
-    let sfeff = soft_resp.effective.as_ref().unwrap();
+    let sfeff = probe(&[
+        ("model_id", &coco_fit_id),
+        ("preset", "balanced"),
+        ("nms_kind", r#"{"kind":"soft_gaussian","sigma":0.4}"#),
+    ])
+    .await
+    .effective
+    .unwrap();
     assert_eq!(
         (sfeff.nms_kind.as_str(), sfeff.nms_sigma, sfeff.fusion.as_str(), sfeff.score.as_str()),
         ("soft_gaussian", Some(0.4), "none", "none")
@@ -434,43 +323,22 @@ async fn real_store_presets_coco_tier_native_parity_and_profile() {
 
     // 5. Accurate + TTA on COCO gracefully skips `refine_edges` with a note, and tile `max_det`
     //    caps both returned boxes and `effective.max_det`.
-    let mp_tta = multipart(
-        "/api/predict",
-        &[("model_id", &coco_fit_id), ("preset", "accurate"), ("tta", r#"{"scales":[1.0],"hflip":false}"#)],
-        &[("image", "probe.png", Some("image/png"), &probe_png)],
-    );
-    let tta_resp: PredictResponse = c.ok(mp_tta).await;
+    let tta_resp = probe(&[
+        ("model_id", &coco_fit_id),
+        ("preset", "accurate"),
+        ("tta", r#"{"scales":[1.0],"hflip":false}"#),
+    ])
+    .await;
     let teff = tta_resp.effective.as_ref().unwrap();
     assert!(!teff.refine_edges && teff.notes.iter().any(|n| n.contains("refine_edges skipped")));
 
-    let tile_cap_resp: PredictResponse = c
-        .ok(multipart(
-            "/api/predict",
-            &[
-                ("model_id", &coco_fit_id),
-                ("conf", "0.01"),
-                ("max_det", "300"),
-                ("tile", r#"{"tile_width":64,"tile_height":64,"max_det":2}"#),
-            ],
-            &[("image", "probe.png", Some("image/png"), &probe_png)],
-        ))
-        .await;
-    assert_eq!(tile_cap_resp.effective.as_ref().unwrap().max_det, 2);
-    assert!(tile_cap_resp.boxes.len() <= 2);
-    let tta_cap_resp: PredictResponse = c
-        .ok(multipart(
-            "/api/predict",
-            &[
-                ("model_id", &coco_fit_id),
-                ("conf", "0.01"),
-                ("max_det", "300"),
-                ("tta", r#"{"scales":[1.0],"hflip":false,"max_det":2}"#),
-            ],
-            &[("image", "probe.png", Some("image/png"), &probe_png)],
-        ))
-        .await;
-    assert_eq!(tta_cap_resp.effective.as_ref().unwrap().max_det, 2);
-    assert!(tta_cap_resp.boxes.len() <= 2);
+    for view in [
+        ("tile", r#"{"tile_width":64,"tile_height":64,"max_det":2}"#),
+        ("tta", r#"{"scales":[1.0],"hflip":false,"max_det":2}"#),
+    ] {
+        let response = probe(&[("model_id", &coco_fit_id), ("conf", "0.01"), ("max_det", "300"), view]).await;
+        assert_capped(view.0, response);
+    }
 
     // 6. `GET /api/models/{id}/weights?format=f16` and `POST /api/models/{id}/export` (`folo-f16`)
     //    preserve `folo.coco_fit = "true"` for verified COCO checkpoints (v1 & v2) and NEVER grant it
@@ -503,14 +371,7 @@ async fn real_store_presets_coco_tier_native_parity_and_profile() {
     let dl_model_path = dir.path().join("models/coco80_fit_dl_f16.folo");
     std::fs::write(&dl_model_path, &downloaded_v1_fit_bytes).unwrap();
     let dl_id = store.list_models().unwrap().into_iter().find(|m| m.name == "coco80_fit_dl_f16").unwrap().id;
-    let dl_pred: PredictResponse = c
-        .ok(multipart(
-            "/api/predict",
-            &[("model_id", &dl_id), ("preset", "accurate")],
-            &[("image", "probe.png", Some("image/png"), &probe_png)],
-        ))
-        .await;
-    let dleff = dl_pred.effective.as_ref().unwrap();
+    let dleff = probe(&[("model_id", &dl_id), ("preset", "accurate")]).await.effective.unwrap();
     assert_eq!(
         (dleff.checkpoint_profile.as_str(), dleff.score.as_str(), dleff.refine_edges),
         ("coco_o2m", "dfl-rank", true)
@@ -605,16 +466,12 @@ async fn real_store_presets_coco_tier_native_parity_and_profile() {
     }
     let coco_ds: Dataset =
         c.post("/api/datasets", json!({ "path": coco_ds_dir, "name": "coco80_val", "format": "yolo" })).await;
+    let val = |model_id: &str, extra| {
+        merge(json!({ "model_id": model_id, "dataset_id": coco_ds.id, "split": "val" }), extra)
+    };
     for (label, model_id) in [("coco_fit", &coco_fit_id), ("coco_unmarked", &coco_unmarked_id)] {
-        let raw_val: serde_json::Value = c
-            .post(
-                "/api/val",
-                json!({
-                    "model_id": model_id, "dataset_id": coco_ds.id, "split": "val",
-                    "conf": 0.001, "iou": 0.7
-                }),
-            )
-            .await;
+        let legacy = val(model_id, json!({ "conf": 0.001, "iou": 0.7 }));
+        let raw_val: Value = c.post("/api/val", legacy).await;
         assert!(raw_val["effective"].get("preset").is_none(), "raw val omits preset on {label}");
         let parsed: ValReport = serde_json::from_value(raw_val).unwrap();
         let eff = parsed.effective.as_ref().unwrap();
@@ -632,43 +489,19 @@ async fn real_store_presets_coco_tier_native_parity_and_profile() {
             "legacy val explicit iou=0.7 on {label}"
         );
     }
-    let bal_coco_val: ValReport = c
-        .post("/api/val", json!({ "model_id": coco_fit_id, "dataset_id": coco_ds.id, "split": "val" }))
-        .await;
-    let bceff = bal_coco_val.effective.as_ref().unwrap();
-    assert_eq!(
-        (
-            bceff.preset,
-            bceff.checkpoint_profile.as_str(),
-            bceff.fusion.as_str(),
-            bceff.score.as_str(),
-            bceff.iou
-        ),
-        (Some(InferencePreset::Balanced), "coco_o2m", "sebf", "dfl-rank", 0.78)
-    );
-    let bal_custom_val: ValReport = c
-        .post("/api/val", json!({ "model_id": coco_unmarked_id, "dataset_id": coco_ds.id, "split": "val" }))
-        .await;
-    let bumeff = bal_custom_val.effective.as_ref().unwrap();
-    assert_eq!(
-        (
-            bumeff.preset,
-            bumeff.checkpoint_profile.as_str(),
-            bumeff.fusion.as_str(),
-            bumeff.score.as_str(),
-            bumeff.iou
-        ),
-        (Some(InferencePreset::Balanced), "custom_o2m", "sebf", "none", 0.70)
-    );
-    let mat_val: ValReport = c
-        .post(
-            "/api/val",
-            json!({
-                "model_id": coco_unmarked_id, "dataset_id": coco_ds.id, "split": "val",
-                "nms_kind": "matrix_linear"
-            }),
-        )
-        .await;
+    for (model, profile, score, iou) in
+        [(&coco_fit_id, "coco_o2m", "dfl-rank", 0.78), (&coco_unmarked_id, "custom_o2m", "none", 0.70)]
+    {
+        let report: ValReport = c.post("/api/val", val(model, json!({}))).await;
+        let eff = report.effective.unwrap();
+        assert_eq!(
+            (eff.preset, eff.checkpoint_profile.as_str(), eff.fusion.as_str(), eff.score.as_str(), eff.iou),
+            (Some(InferencePreset::Balanced), profile, "sebf", score, iou),
+            "default validation for {model}"
+        );
+    }
+    let matrix = val(&coco_unmarked_id, json!({ "nms_kind": "matrix_linear" }));
+    let mat_val: ValReport = c.post("/api/val", matrix).await;
     assert_eq!(mat_val.effective.as_ref().unwrap().nms_kind, "matrix_linear");
 
     store.shutdown();

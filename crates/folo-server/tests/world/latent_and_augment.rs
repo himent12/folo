@@ -3,22 +3,23 @@
 //! execution (`vae_id`), latent evaluation, interactive sessions, delete protection, and export.
 
 use std::path::Path;
-use std::sync::Arc;
 
 use axum::http::header;
 use folo_data::Image;
 use folo_data::world::{
     ActionSpace, FrameCodec, WORLD_FORMAT_VERSION, WorldManifest, WorldSplits, WorldStorage,
 };
+use folo_server::Store;
 use folo_server::api::*;
-use folo_server::{MockStore, Store};
 use folo_world::{
     OdeSolver, WorldActionConfig, WorldModelConfig, WorldScale, WorldWeightsMeta, load_world_vae_from_bytes,
 };
 use serde_json::json;
 
 use crate::common::{Http, hdr};
-use crate::{real_world, save_tiny_vae, start_world_run, synth_world, wait_wrun, wait_wrun_done};
+use crate::{
+    env_session, real_world, save_tiny_vae, start_world_run, synth_world, wait_wrun, wait_wrun_done,
+};
 
 fn write_custom_frames_dataset(root: &Path, action_space: &ActionSpace) {
     let ep_dir = root.join("train/ep0000");
@@ -58,26 +59,13 @@ fn write_empty_tensors_folo(path: &Path, meta: serde_json::Value) {
 }
 
 async fn check_latent_eval_and_session(c: &Http, model_id: &str, seed: u64) {
-    let eval: WorldEvalReport = c
-        .post_ok(
-            &format!("/api/world/models/{model_id}/eval"),
-            json!({ "episodes": 1, "rollout_horizon": 2, "denoise_steps": 1, "seed": seed }),
-        )
-        .await;
+    let eval = c.eval_episode(model_id, seed).await;
     assert_eq!(eval.rollout.len(), 2);
-    let sess: WorldSession = c
-        .created(
-            "/api/world/sessions",
-            json!({ "model_id": model_id, "init": { "kind": "env_seed", "env": "arena", "seed": seed }, "denoise_steps": 1, "format": "base64" }),
-        )
+    let sess = c
+        .session(env_session(model_id, "arena", seed, json!({ "denoise_steps": 1, "format": "base64" })))
         .await;
     assert!(sess.latent_space);
-    let step: WorldStepResponse = c
-        .post_ok(
-            &format!("/api/world/sessions/{}/step", sess.id),
-            json!({ "action": 1, "denoise_steps": 1, "format": "none" }),
-        )
-        .await;
+    let step = c.step(&sess, json!({ "action": 1, "denoise_steps": 1, "format": "none" })).await;
     assert_eq!(step.step, 1);
     c.del(&format!("/api/world/sessions/{}", sess.id)).await;
 }
@@ -166,7 +154,7 @@ async fn world_vae_registration_latent_training_eval_sessions_delete_protection_
 
     c.err_post(
         "/api/world/sessions",
-        json!({ "model_id": vae_model.id, "init": { "kind": "env_seed", "env": "arena", "seed": 1 } }),
+        env_session(&vae_model.id, "arena", 1, json!({})),
         400,
         "invalid_config",
     )
@@ -202,19 +190,10 @@ async fn world_vae_registration_latent_training_eval_sessions_delete_protection_
             .await;
     assert!(ckpt_ready.has_checkpoint, "error: {:?}", ckpt_ready.error);
 
-    let ckpt_sess: WorldSession = c
-        .created(
-            "/api/world/sessions",
-            json!({ "run_id": run.id, "checkpoint": "last", "init": { "kind": "env_seed", "env": "arena", "seed": 4 }, "denoise_steps": 1, "seed": 9, "format": "url" }),
-        )
-        .await;
+    let ckpt_sess =
+        c.checkpoint_session(&run.id, 4, json!({ "checkpoint": "last", "seed": 9, "format": "url" })).await;
     assert!(ckpt_sess.latent_space && (ckpt_sess.width, ckpt_sess.height) == (Some(32), Some(32)));
-    let ckpt_step: WorldStepResponse = c
-        .post_ok(
-            &format!("/api/world/sessions/{}/step", ckpt_sess.id),
-            json!({ "action": 2, "steps": 1, "format": "url" }),
-        )
-        .await;
+    let ckpt_step = c.step(&ckpt_sess, json!({ "action": 2, "steps": 1, "format": "url" })).await;
     assert!(
         ckpt_step.step == 1
             && c.bytes(ckpt_step.frame.url.as_deref().unwrap()).await.1.starts_with(b"\x89PNG")
@@ -242,44 +221,23 @@ async fn world_vae_registration_latent_training_eval_sessions_delete_protection_
     let latent_model: WorldModel = c.get(&format!("/api/world/models/{model_id}")).await;
     assert!(latent_model.latent_space && (latent_model.width, latent_model.height) == (Some(32), Some(32)));
 
-    let sess: WorldSession = c
-        .created(
-            "/api/world/sessions",
-            json!({ "model_id": model_id, "init": { "kind": "env_seed", "env": "arena", "seed": 13 }, "denoise_steps": 1, "seed": 77, "format": "base64" }),
-        )
+    let sess = c
+        .session(env_session(
+            &model_id,
+            "arena",
+            13,
+            json!({ "denoise_steps": 1, "seed": 77, "format": "base64" }),
+        ))
         .await;
     assert!(sess.latent_space);
-    let rollout: WorldRolloutResponse = c
-        .post_ok(
-            &format!("/api/world/sessions/{}/rollout", sess.id),
-            json!({ "branches": [[1, 1], [3, 3]], "denoise_steps": 1, "format": "base64" }),
-        )
+    let rollout = c
+        .rollout(&sess, json!({ "branches": [[1, 1], [3, 3]], "denoise_steps": 1, "format": "base64" }))
         .await;
     let b0_f0 = rollout.branches[0].frames[0].png_base64.clone().unwrap();
-    assert_eq!(
-        (
-            rollout.start_step,
-            rollout.branches.len(),
-            c.get::<WorldSession>(&format!("/api/world/sessions/{}", sess.id)).await.step
-        ),
-        (0, 2, 0)
-    );
-    let live_step: WorldStepResponse = c
-        .post_ok(
-            &format!("/api/world/sessions/{}/step", sess.id),
-            json!({ "action": 1, "denoise_steps": 1, "format": "base64" }),
-        )
-        .await;
+    assert_eq!((rollout.start_step, rollout.branches.len(), c.live_session(&sess).await.step), (0, 2, 0));
+    let live_step = c.step(&sess, json!({ "action": 1, "denoise_steps": 1, "format": "base64" })).await;
     assert_eq!((live_step.step, live_step.frame.png_base64.as_deref()), (1, Some(b0_f0.as_str())));
-    assert_eq!(
-        c.post_ok::<WorldSession>(
-            &format!("/api/world/sessions/{}/reset", sess.id),
-            json!({ "format": "none" })
-        )
-        .await
-        .step,
-        0
-    );
+    assert_eq!(c.reset(&sess, json!({ "format": "none" })).await.step, 0);
     c.del(&format!("/api/world/sessions/{}", sess.id)).await;
 
     // 3. Delete protection while active latent run references VAE -> 409; after stop, deleting VAE keeps run snapshot runnable.
@@ -363,7 +321,7 @@ async fn world_model_register_negative_cases_duplicate_names_and_mock_parity() {
     assert_eq!((first.name.as_str(), second.name.as_str()), ("dup-vae", "dup-vae-2"));
     assert!(second.path.as_deref().unwrap().ends_with("dup-vae-2.folo"));
 
-    let mc = Http::from_store(Arc::new(MockStore::new()) as Arc<dyn Store>);
+    let mc = Http::mock_app();
     mc.err_post("/api/world/models", json!({ "path": empty_vae.to_string_lossy() }), 422, "invalid_weights")
         .await;
     let mock_vae: WorldModel =
@@ -372,7 +330,7 @@ async fn world_model_register_negative_cases_duplicate_names_and_mock_parity() {
     mc.err_post(&format!("/api/world/models/{}/eval", mock_vae.id), json!({}), 400, "invalid_config").await;
     mc.err_post(
         "/api/world/sessions",
-        json!({ "model_id": mock_vae.id, "init": { "kind": "env_seed", "env": "arena", "seed": 1 } }),
+        env_session(&mock_vae.id, "arena", 1, json!({})),
         400,
         "invalid_config",
     )

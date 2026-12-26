@@ -160,31 +160,16 @@ async fn queue_moves_and_resolved_config() {
     assert_eq!(serde_json::from_value::<ResolvedTrain>(cfg["resolved"].clone()).unwrap(), resolved);
     assert_eq!((&cfg["optimizer"]["lr0"], a_now.config.optimizer), (&json!(resolved.lr0), Optimizer::Auto));
 
-    let mut ids = Vec::new();
-    for i in 0..3 {
-        let r: Run = app.post("/api/runs", tiny(&ds.id, 3)).await;
-        assert_eq!(
-            (r.status, r.queue_position, r.resolved.is_none()),
-            (RunStatus::Queued, Some(i + 1), true)
-        );
-        ids.push(r.id);
-    }
-    let (b, c, d) = (ids[0].clone(), ids[1].clone(), ids[2].clone());
+    let [b, c, d] = app.enqueue(std::array::from_fn(|_| tiny(&ds.id, 3))).await;
     let mut sse_b = app.run_sse(&b).await;
     assert_eq!(sse_b.next_json(TIMEOUT).await.0, "status");
 
-    assert_eq!(
-        app.post::<Run>(&format!("/api/runs/{d}/queue"), json!({ "action": "top" })).await.queue_position,
-        Some(1)
-    );
+    assert_eq!(app.run_queue(&d, json!({ "action": "top" })).await.queue_position, Some(1));
     until_queue(&mut sse_b, json!({ "position": 2, "waiting": 3 })).await;
     let list: RunList = app.get("/api/runs").await;
     let place = |id: &str| list.runs.iter().find(|r| r.id == id).unwrap().queue_position;
     assert_eq!((place(&d), place(&b), place(&c), place(&a.id)), (Some(1), Some(2), Some(3), None));
-    assert_eq!(
-        app.post::<Run>(&format!("/api/runs/{b}/queue"), json!({ "position": 3 })).await.queue_position,
-        Some(3)
-    );
+    assert_eq!(app.run_queue(&b, json!({ "position": 3 })).await.queue_position, Some(3));
     until_queue(&mut sse_b, json!({ "position": 3, "waiting": 3 })).await;
     assert!(app.run_logs(&b).await.lines.last().unwrap().message.contains("position 3 of 3"));
 
@@ -199,7 +184,7 @@ async fn queue_moves_and_resolved_config() {
         "invalid_body",
     )
     .await;
-    let r: Run = app.post(&format!("/api/runs/{c}/queue"), json!({ "action": "start" })).await;
+    let r = app.run_queue(&c, json!({ "action": "start" })).await;
     assert_eq!(
         (r.status, r.queue_position, app.run_get(&a.id).await.status),
         (RunStatus::Queued, Some(1), RunStatus::Running)

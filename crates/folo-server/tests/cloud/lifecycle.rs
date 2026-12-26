@@ -1,27 +1,21 @@
 //! `/api/cloud` HTTP routes, whole cloud run lifecycle, resumes, early stops, refused/lost launches, and
 //! `remote` FOLO server connections.
 
-use std::collections::{BTreeMap, HashSet};
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::atomic::Ordering;
 
-use axum::extract::{Request, State};
-use axum::http::StatusCode;
-use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
 use folo_cloud::ErrorKind;
+use folo_server::Store;
 use folo_server::api::*;
 use folo_server::store::MetricsQuery;
-use folo_server::{Options, RealStore, Server, Store, Token};
 use folo_test_support::TestDir;
 use serde_json::{Value, json};
 
-use super::common::{Http, Live, dir_names_opt, empty_req, merge, walk_files};
+use super::common::{Http, dir_names_opt, empty_req, merge, walk_files};
 use super::harness::{
-    Call, Env, Fault, SECRET, TestCloud, dataset, epochs, fast, finished, log_of, logged, no_gpu, phase,
-    plane, record, resume, run_of, steps, until,
+    Call, Env, Fault, RemoteEnv, SECRET, TestCloud, dataset, epochs, fast, finished, log_of, logged, no_gpu,
+    phase, plane, record, resume, run_of, steps, until,
 };
 
 #[tokio::test(flavor = "multi_thread")]
@@ -328,75 +322,6 @@ fn refused_and_lost_launches() {
     assert_eq!((e.cloud.live(), i.error), (0, None));
 }
 
-async fn remote_gate(
-    State((busy, lose, worker)): State<(Arc<AtomicBool>, Arc<AtomicBool>, Arc<RealStore>)>,
-    req: Request,
-    next: Next,
-) -> Response {
-    if req.method() == axum::http::Method::POST && req.uri().path() == "/api/runs" {
-        if busy.swap(false, Ordering::SeqCst) {
-            return (StatusCode::SERVICE_UNAVAILABLE, "proxy: busy").into_response();
-        }
-        if lose.swap(false, Ordering::SeqCst) {
-            let _created = next.run(req).await;
-            while worker.list_runs().unwrap().iter().any(|r| r.status.is_active()) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            return (StatusCode::BAD_GATEWAY, "proxy: the answer was lost").into_response();
-        }
-    }
-    next.run(req).await
-}
-
-struct RemoteEnv {
-    store: Arc<RealStore>,
-    worker: Arc<RealStore>,
-    busy: Arc<AtomicBool>,
-    lose: Arc<AtomicBool>,
-    ds: Dataset,
-    conn: CloudConnection,
-    home: PathBuf,
-    _live: Live,
-    _dir: TestDir,
-}
-
-impl RemoteEnv {
-    fn new(tag: &str) -> Self {
-        no_gpu();
-        let dir = TestDir::new(tag);
-        let worker =
-            Arc::new(RealStore::open(dir.join("worker")).recheck_every(Duration::ZERO).device("cpu"));
-        let (busy, lose) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
-        let options = Options { token: Token::new("remote-token-0123456789"), ..Options::default() };
-        let router = Server::new(worker.clone(), options).router().layer(
-            axum::middleware::from_fn_with_state((busy.clone(), lose.clone(), worker.clone()), remote_gate),
-        );
-        let live = Live::start(router);
-        let home = dir.join("home");
-        let store = Arc::new(
-            RealStore::open_with_cloud(home.clone(), folo_cloud::providers(), fast())
-                .recheck_every(Duration::ZERO),
-        );
-        let ds = dataset(&store);
-        let values = BTreeMap::from([
-            ("url".into(), live.url.clone()),
-            ("token".into(), "remote-token-0123456789".into()),
-        ]);
-        let conn = store
-            .connect_cloud(ConnectCloud { provider: "remote".into(), name: String::new(), values })
-            .unwrap();
-        Self { store, worker, busy, lose, ds, conn, home, _live: live, _dir: dir }
-    }
-    fn config(&self, epochs: u32, batch: u32, weights: Option<&str>) -> TrainConfig {
-        serde_json::from_value(json!({
-            "dataset_id": self.ds.id, "epochs": epochs, "batch": batch, "imgsz": 64,
-            "augment": { "close_mosaic": 1 }, "weights": weights,
-            "compute": { "connection_id": self.conn.id, "offer_id": "cpu" }
-        }))
-        .unwrap()
-    }
-}
-
 #[test]
 fn remote_server_reuses_and_reuploads_datasets_long_names_and_folo2() {
     let r = RemoteEnv::new("cloud-remote");
@@ -472,10 +397,10 @@ fn a_run_resumed_on_a_remote_server_does_not_take_its_old_worker_run_for_the_new
     assert_eq!(finished(&r.store, &run.id).status, RunStatus::Stopped);
     r.worker.hold_runs_after_epochs(false);
 
-    r.busy.store(true, Ordering::SeqCst);
+    r.gates.busy.store(true, Ordering::SeqCst);
     resume(&r.store, &run.id, json!({}));
     assert_eq!(finished(&r.store, &run.id).status, RunStatus::Completed);
-    assert!(!r.busy.load(Ordering::SeqCst));
+    assert!(!r.gates.busy.load(Ordering::SeqCst));
     assert_eq!(r.worker.list_runs().unwrap().len(), 2);
     assert_eq!(epochs(&r.store.run_metrics(&run.id, &MetricsQuery::default()).unwrap()), [1, 2]);
 }
@@ -484,10 +409,10 @@ fn a_run_resumed_on_a_remote_server_does_not_take_its_old_worker_run_for_the_new
 fn remote_lost_start_answer_deduplicates_completed_and_failed_worker_runs() {
     let r = RemoteEnv::new("cloud-lost-start");
     // 1. Worker run completed before the lost POST /api/runs answer was retried.
-    r.lose.store(true, Ordering::SeqCst);
+    r.gates.lose.store(true, Ordering::SeqCst);
     let run1 = r.store.create_run(r.config(1, 2, None)).unwrap();
     assert_eq!(finished(&r.store, &run1.id).status, RunStatus::Completed);
-    assert!(!r.lose.load(Ordering::SeqCst));
+    assert!(!r.gates.lose.load(Ordering::SeqCst));
     assert_eq!(r.worker.list_runs().unwrap().len(), 1);
     assert_eq!(epochs(&r.store.run_metrics(&run1.id, &MetricsQuery::default()).unwrap()), [1]);
 
@@ -507,10 +432,10 @@ fn remote_lost_start_answer_deduplicates_completed_and_failed_worker_runs() {
     .unwrap();
     let broken = r.store.list_models().unwrap().into_iter().find(|m| m.name == "broken").unwrap().id;
 
-    r.lose.store(true, Ordering::SeqCst);
+    r.gates.lose.store(true, Ordering::SeqCst);
     let run2 = r.store.create_run(r.config(1, 2, Some(&broken))).unwrap();
     let done2 = finished(&r.store, &run2.id);
-    assert!(!r.lose.load(Ordering::SeqCst));
+    assert!(!r.gates.lose.load(Ordering::SeqCst));
     let w = r.worker.list_runs().unwrap();
     let failed: Vec<&Run> = w.iter().filter(|x| x.status == RunStatus::Failed).collect();
     assert_eq!(

@@ -37,11 +37,12 @@ impl Fixture {
         }
         let files: Vec<(String, Vec<u8>)> =
             (0..n).map(|i| (format!("img{i}.png"), png(i, 200, 100))).collect();
-        let refs: Vec<(&str, Vec<u8>)> = files.iter().map(|(k, b)| (k.as_str(), b.clone())).collect();
-        let added: LabelImagesAdded =
-            self.app.ok(upload(&format!("/api/label/jobs/{}/images", job.id), &refs)).await;
+        let added = self.upload_images(&job.id, &files).await;
         assert_eq!((added.added.len(), added.skipped.len()), (n as usize, 0));
         added.job
+    }
+    async fn upload_images(&self, id: &str, files: &[(impl AsRef<str>, Vec<u8>)]) -> LabelImagesAdded {
+        self.app.ok(upload(&format!("/api/label/jobs/{id}/images"), files)).await
     }
     pub(crate) async fn start(&self, id: &str, body: Value) -> LabelJob {
         self.app.post(&format!("/api/label/jobs/{id}/start"), body).await
@@ -98,8 +99,17 @@ pub(crate) fn fixture_with(
     Fixture { app: Http::from_store(store.clone()), store, agent }
 }
 
-pub(crate) fn upload(uri: &str, files: &[(&str, Vec<u8>)]) -> Request<Body> {
+fn upload(uri: &str, files: &[(impl AsRef<str>, Vec<u8>)]) -> Request<Body> {
+    image_upload(uri, files, "application/octet-stream", &[])
+}
+
+fn image_upload(
+    uri: &str,
+    files: &[(impl AsRef<str>, Vec<u8>)],
+    content_type: &str,
+    fields: &[(&str, &str)],
+) -> Request<Body> {
     let parts: Vec<(&str, &str, Option<&str>, &[u8])> =
-        files.iter().map(|(n, b)| ("image", *n, Some("application/octet-stream"), b.as_slice())).collect();
-    common::multipart(uri, &[], &parts)
+        files.iter().map(|(n, b)| ("image", n.as_ref(), Some(content_type), b.as_slice())).collect();
+    common::multipart(uri, fields, &parts)
 }

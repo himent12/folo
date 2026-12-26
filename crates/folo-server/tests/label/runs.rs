@@ -251,7 +251,7 @@ async fn a_change_that_cannot_be_saved_is_undone() {
     assert_eq!((counts.images, counts.labeled, dir_names(&dir.join("images")).len()), (1, 0, 1));
 
     std::fs::remove_dir_all(&file).unwrap();
-    let added: LabelImagesAdded = f.app.ok(upload(&format!("{uri}/images"), &files)).await;
+    let added = f.upload_images(&job.id, &files).await;
     assert_eq!(added.added.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), ["2", "3"]);
     assert_eq!(f.put_img(&job.id, &first.id, boxes).await.source, Some(LabelSource::Manual));
 }
