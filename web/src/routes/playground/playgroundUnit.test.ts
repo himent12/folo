@@ -111,7 +111,14 @@ describe('intake, viewState, folo headers, session URLs, json, catalog, and noti
     expect([detectionIndex(samplePred.boxes[1]!, samplePred.boxes, hidden), detectionIndex(samplePred.boxes[2]!, samplePred.boxes, hidden)]).toEqual([null, 2]);
     for (const [k, i, len, out] of [['ArrowDown', 0, 3, 1], ['ArrowDown', 2, 3, 2], ['ArrowUp', 0, 3, 0], ['Home', 2, 3, 0], ['End', 0, 3, 2], ['Enter', 1, 3, null], ['ArrowDown', 0, 0, null]] as const) expect(nextRowIndex(k, i, len)).toBe(out);
 
-    expect([areDefaultThresholds(DEFAULTS.conf, 0.3, DEFAULTS.maxDet, true), areDefaultThresholds(DEFAULTS.conf, 0.3, DEFAULTS.maxDet, false), areDefaultThresholds(0.5, DEFAULTS.iou, DEFAULTS.maxDet, true)]).toEqual([true, false, false]);
+    expect([
+      areDefaultThresholds(DEFAULTS.conf, 0.3, DEFAULTS.maxDet, true),
+      areDefaultThresholds(DEFAULTS.conf, 0.3, DEFAULTS.maxDet, false),
+      areDefaultThresholds(0.5, DEFAULTS.iou, DEFAULTS.maxDet, true),
+      areDefaultThresholds(DEFAULTS.conf, DEFAULTS.iou, DEFAULTS.maxDet, false, {}, true),
+      areDefaultThresholds(DEFAULTS.conf, 0.5, DEFAULTS.maxDet, true, {}, true),
+      areDefaultThresholds(DEFAULTS.conf, DEFAULTS.iou, DEFAULTS.maxDet, true, {}, true),
+    ]).toEqual([true, false, false, false, true, true]);
     const o2oJson = predictionJson(samplePred, true, samplePred.boxes, { conf: 0.25, iou: 0.7, maxDet: 300, o2o: true });
     expect([o2oJson?.filter, 'iou' in (o2oJson?.filter ?? {})]).toEqual([{ conf: 0.25, max_det: 300 }, false]);
     expect(predictionJson(samplePred, true, samplePred.boxes, { conf: 0.25, iou: 0.7, maxDet: 300, o2o: false })?.filter).toEqual({ conf: 0.25, iou: 0.7, max_det: 300 });
@@ -142,7 +149,17 @@ describe('intake, viewState, folo headers, session URLs, json, catalog, and noti
     expect([path, fromUrl(new URLSearchParams(path.split('?')[1]))]).toEqual(['/playground?model=m_a&dataset=ds_1&image=im+7&split=val&at=12&conf=0.5', { model: 'm_a', image: { dataset: 'ds_1', image: 'im 7', split: 'val', at: 12 }, conf: 0.5, iou: null, maxDet: null }]);
     expect([playgroundPath({ model: null, source: makeFileSource('x.png', { width: 1, height: 1 }), conf: 0.25, iou: 0.7, maxDet: 300 }), fromUrl(new URLSearchParams('conf=2&iou=x&max=0&dataset=ds_1&image=i&split=nope'))]).toEqual(['/playground', { model: null, image: null, conf: null, iou: null, maxDet: null }]);
     const imageRef = { dataset: 'ds_2', image: 'im 9', split: 'val' as const, at: 4 };
-    expect([playgroundPath({ model: 'm_b', source: null, imageRef, conf: 0.25, iou: 0.7, maxDet: 300 }), playgroundPath({ model: 'm_b', source: { kind: 'dataset', ds, img, at: 12 }, imageRef, conf: 0.25, iou: 0.7, maxDet: 300 })]).toEqual(['/playground?model=m_b&dataset=ds_2&image=im+9&split=val&at=4', '/playground?model=m_b&dataset=ds_2&image=im+9&split=val&at=4']);
+    expect([
+      playgroundPath({ model: 'm_b', source: null, imageRef, conf: 0.25, iou: 0.7, maxDet: 300 }),
+      playgroundPath({ model: 'm_b', source: { kind: 'dataset', ds, img, at: 12 }, imageRef, conf: 0.25, iou: 0.7, maxDet: 300 }),
+      playgroundPath({ model: 'm_fast_n', source: null, conf: 0.25, iou: 0.5, iouOverridden: true, o2o: false, maxDet: 300 }),
+      playgroundPath({ model: 'm_shapes_s', source: null, conf: 0.25, iou: 0.5, iouOverridden: true, o2o: true, maxDet: 300 }),
+    ]).toEqual([
+      '/playground?model=m_b&dataset=ds_2&image=im+9&split=val&at=4',
+      '/playground?model=m_b&dataset=ds_2&image=im+9&split=val&at=4',
+      '/playground?model=m_fast_n&iou=0.5',
+      '/playground?model=m_shapes_s',
+    ]);
 
     const v = { model_id: 'm_1', image: { width: 640, height: 480 }, boxes: [{ class: 0, name: 'bolt', score: 0.93, x1: 1, y1: 2, x2: 3, y2: 4 }, { class: 1, name: 'nut "m6"', score: 0.5, x1: 5, y1: 6, x2: 7, y2: 8 }], empty: [], ok: true, none: null };
     const text = jsonText(v);

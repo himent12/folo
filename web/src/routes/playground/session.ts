@@ -94,7 +94,7 @@ const compareFromUrl = (q: URLSearchParams) => {
 
 export function playgroundPath(s: {
   model: string | null; source: Source | null; imageRef?: ImageRef | null;
-  conf: number; iou: number; iouOverridden?: boolean; maxDet: number; preset?: InferencePreset | null; perClassConf?: Readonly<Record<number, number>> | null;
+  conf: number; iou: number; iouOverridden?: boolean; o2o?: boolean; maxDet: number; preset?: InferencePreset | null; perClassConf?: Readonly<Record<number, number>> | null;
   explicitConf?: boolean; explicitPerClass?: boolean; compare?: boolean; modelB?: string | null; view?: CompareViewMode;
 }): string {
   const q = new URLSearchParams();
@@ -105,7 +105,7 @@ export function playgroundPath(s: {
   if (ref) { q.set('dataset', ref.dataset); q.set('image', ref.image); q.set('split', ref.split); if (ref.at !== null) q.set('at', String(ref.at)); }
   const normPcc = normalizePerClassConf(s.perClassConf), pccCount = Object.keys(normPcc).length, pcc = serializePerClassParam(normPcc);
   if (s.conf !== DEFAULTS.conf || s.explicitConf || pccCount > 0) q.set('conf', String(s.conf));
-  if (s.iouOverridden) q.set('iou', String(s.iou));
+  if (s.iouOverridden && !s.o2o) q.set('iou', String(s.iou));
   if (s.maxDet !== DEFAULTS.maxDet) q.set('max', String(s.maxDet));
   if (pcc !== null) q.set('pcc', pcc);
   else if (s.explicitPerClass && pccCount === 0) q.set('pcc', '');
@@ -131,7 +131,7 @@ async function findImage(ref: ImageRef, sig?: AbortSignal): Promise<{ ds: Datase
 export interface Kept {
   source: Signal<Source | null>; pred: Signal<Prediction | null>; predMatchesSource?: () => boolean; runOn: Signal<string>;
   inference?: { config: () => InferenceConfig; restore: (cfg: InferenceConfig) => void; preset?: Signal<InferencePreset> };
-  conf: Signal<number>; iou: Signal<number>; iouOverridden?: Signal<boolean>; maxDet: Signal<number>; perClassConf?: Signal<PerClassConfMap>;
+  conf: Signal<number>; iou: Signal<number>; iouOverridden?: Signal<boolean>; o2o?: () => boolean; maxDet: Signal<number>; perClassConf?: Signal<PerClassConfMap>;
   classes?: () => string[]; onRestorePerClassOrigin?: (origin: { modelId: string | null; classes: string[] }) => void;
   labels: Signal<boolean>; scores: Signal<boolean>; truth: Signal<boolean>; hidden: Signal<Set<number>>;
   compare?: Signal<boolean>; modelB?: () => string | null; pickModelB?: (id: string) => void; compareView?: Signal<CompareViewMode>;
@@ -256,9 +256,10 @@ export function keepSession(k: Kept): (model: string, s: Source, runOn: string, 
   };
   const buildPath = (peek: boolean, modelOverride?: string) => {
     const read = <T,>(s: Signal<T>) => (peek ? s.peek() : s.get()), cmpOn = k.compare ? read(k.compare) : false;
+    const o2o = k.o2o ? (peek ? untrack(() => k.o2o!()) : k.o2o()) : false;
     return playgroundPath({
       model: modelOverride !== undefined ? modelOverride : k.model(), source: read(k.source), imageRef: activeImageRef(peek),
-      conf: read(k.conf), iou: read(k.iou), iouOverridden: k.iouOverridden && read(k.iouOverridden), maxDet: read(k.maxDet), preset: k.inference?.preset ? read(k.inference.preset) : undefined, perClassConf: k.perClassConf ? read(k.perClassConf) : undefined,
+      conf: read(k.conf), iou: read(k.iou), iouOverridden: k.iouOverridden && read(k.iouOverridden), o2o, maxDet: read(k.maxDet), preset: k.inference?.preset ? read(k.inference.preset) : undefined, perClassConf: k.perClassConf ? read(k.perClassConf) : undefined,
       explicitConf: keepExplicitConf, explicitPerClass: keepExplicitEmptyPcc, compare: cmpOn,
       modelB: cmpOn && k.modelB ? (peek ? untrack(() => k.modelB!()) : k.modelB()) : null,
       view: cmpOn && k.compareView ? read(k.compareView) : undefined,
@@ -285,9 +286,10 @@ export function keepSession(k: Kept): (model: string, s: Source, runOn: string, 
       const keepOrigin = !cls.length && perClassOrigin !== null && (curModel === null || perClassOrigin.modelId === curModel);
       return { perClassConf: normPcc, perClassModelId: keepOrigin ? perClassOrigin!.modelId : curModel, perClassClasses: keepOrigin ? [...perClassOrigin!.classes] : cls };
     })() : {};
+    const o2o = k.o2o?.() ?? false;
     session.set({
       source: keep(k.source.get()), pred: (k.predMatchesSource ? k.predMatchesSource() : true) ? k.pred.get() : null,
-      runOn: k.runOn.get(), inference: k.inference?.config(), conf: k.conf.get(), iou: k.iou.get(), iouOverridden: k.iouOverridden?.get(), maxDet: k.maxDet.get(), ...pccFields,
+      runOn: k.runOn.get(), inference: k.inference?.config(), conf: k.conf.get(), iou: o2o ? DEFAULTS.iou : k.iou.get(), iouOverridden: k.iouOverridden ? k.iouOverridden.get() && !o2o : undefined, maxDet: k.maxDet.get(), ...pccFields,
       labels: k.labels.get(), scores: k.scores.get(), truth: k.truth.get(), hidden: [...k.hidden.get()],
     });
   });

@@ -18,8 +18,8 @@ import PresetProfile, { parseBudgetMs, resolvePresetAvailability, usePresetProfi
 import { batchPredKey, useBatchSession } from './useBatchSession';
 import { playgroundPath, presetFromUrl, session } from './session';
 import {
-  balancedPrediction, btn, cleanupPlayground, click, clickTab, makeBatchItem, makeBatchSessionInput, makeBox, makeDeferred, makeFakeWasm,
-  makeFileSource, makeLiveApi, makePred, mountController, mountView, openPlaygroundSample, PNG_1X1, q, setInput,
+  balancedPrediction, btn, cleanupPlayground, click, clickTab, findBtn, makeBatchItem, makeBatchSessionInput, makeBox, makeDeferred, makeFakeWasm,
+  makeFileSource, makeLiveApi, makePred, mountController, mountView, openPlaygroundSample, PNG_1X1, q, qa, setInput,
   setViewportWidth, until, waitUrlSettled,
 } from './testHelpers';
 
@@ -548,5 +548,178 @@ describe('Playground inference presets & latency-budget profiling', () => {
     const cmpConf = [...q(vCmpPcc.container, '.vfoot').querySelectorAll<HTMLElement>('.fi')].find((el) => el.textContent === 'per-class conf');
     expect([Boolean(cmpConf), cmpConf?.classList.contains('wide')]).toEqual([true, false]);
     vCmpPcc.unmount();
+  });
+
+  it('clears stale IoU overrides when switching from o2m to o2o, deep-linking to o2o, or running Fast on o2o', async () => {
+    const api = new MockApi('normal', 0), seen = recordPredictions(api);
+    const { target } = await openPlaygroundSample(pg, { api, path: '#/playground?model=m_fast_n', syncHistory: true });
+    const controls = () => q(target, '[data-preset-controls]');
+    const resetThresholdsBtn = () => btn(q(target, 'section[aria-labelledby="pg-thresholds"]'), /^Reset$/);
+
+    // Custom IoU override on o2m model (`m_fast_n`)
+    setInput(q<HTMLInputElement>(target, '#pg-iou'), '0.5');
+    await until(() => seen.at(-1)?.model_id === 'm_fast_n' && seen.at(-1)?.iou === 0.5, 'm_fast_n iou=0.5');
+    await waitUrlSettled();
+    expect(location.hash).toContain('iou=0.5');
+    expect(q(target, '[data-effective-inference]').textContent).toContain('iou');
+    expect(findBtn(controls(), /Reset to preset/)).toBeTruthy();
+    expect(resetThresholdsBtn().disabled).toBe(false);
+
+    // Switch to o2o model (`m_shapes_s`): stale IoU override must vanish everywhere immediately
+    const modelSelect = q<HTMLSelectElement>(target, 'aside.rail select[aria-label="Model"]');
+    setInput(modelSelect, 'm_shapes_s', 'change');
+    expect(location.hash).not.toContain('iou=');
+    await until(() => seen.at(-1)?.model_id === 'm_shapes_s', 'm_shapes_s predict');
+    await until(() => target.querySelector('[data-effective-inference]')?.textContent?.includes('End-to-end o2o'), 'o2o effective');
+    expect(seen.at(-1)?.iou).toBeUndefined();
+    expect(target.querySelector('#pg-iou')).toBeNull();
+    expect(target.querySelector('.no-nms')?.textContent).toContain('Not used');
+    expect(q(target, '[data-effective-inference]').textContent).not.toContain('iou');
+    expect(findBtn(controls(), /Reset to preset/)).toBeUndefined();
+    expect(resetThresholdsBtn().disabled).toBe(true);
+    expect(session.get()).toMatchObject({ iou: 0.7, iouOverridden: false });
+    await waitUrlSettled();
+    expect(location.hash).not.toContain('iou=');
+
+    // Fast preset on o2o also omits `iou` so preset overrides do not report `iou`
+    click(btn(controls(), /^Fast$/));
+    await until(() => target.querySelector('[data-effective-inference]')?.textContent?.includes('Fast · End-to-end o2o'), 'o2o fast effective');
+    expect(seen.at(-1)?.model_id).toBe('m_shapes_s');
+    expect(seen.at(-1)?.preset).toBe('fast');
+    expect(seen.at(-1)?.iou).toBeUndefined();
+    expect(q(target, '[data-effective-inference]').textContent).not.toContain('iou');
+
+    // Switching back to o2m must not resurrect the stale 0.50 override
+    click(btn(controls(), /^Balanced$/));
+    await until(() => seen.at(-1)?.preset === 'balanced', 'o2o balanced');
+    setInput(modelSelect, 'm_fast_n', 'change');
+    await until(() => seen.at(-1)?.model_id === 'm_fast_n', 'back to m_fast_n');
+    expect(seen.at(-1)?.iou).toBeUndefined();
+    expect(q<HTMLInputElement>(target, '#pg-iou').value).toBe('0.7');
+    expect(findBtn(controls(), /Reset to preset/)).toBeUndefined();
+    expect(resetThresholdsBtn().disabled).toBe(true);
+    await waitUrlSettled();
+    expect(location.hash).not.toContain('iou=');
+    cleanupPlayground();
+
+    // Direct deep link to an o2o model with stale `&iou=0.5` strips it cleanly
+    const api2 = new MockApi('normal', 0), seen2 = recordPredictions(api2);
+    const { target: t2 } = await openPlaygroundSample(pg, { api: api2, path: '#/playground?model=m_shapes_s&iou=0.5', syncHistory: true });
+    await until(() => t2.querySelector('[data-effective-inference]')?.textContent?.includes('End-to-end o2o'), 'deep-linked o2o effective');
+    expect(seen2.at(-1)?.model_id).toBe('m_shapes_s');
+    expect(seen2.at(-1)?.iou).toBeUndefined();
+    expect(q(t2, '[data-effective-inference]').textContent).not.toContain('iou');
+    expect(findBtn(q(t2, '[data-preset-controls]'), /Reset to preset/)).toBeUndefined();
+    expect(btn(q(t2, 'section[aria-labelledby="pg-thresholds"]'), /^Reset$/).disabled).toBe(true);
+    await waitUrlSettled();
+    expect(location.hash).not.toContain('iou=');
+    cleanupPlayground();
+
+    // Deep link to Compare A/B with A=o2o, B=o2m and `&iou=0.5` preserves IoU only for B
+    const api3 = new MockApi('normal', 0), seen3 = recordPredictions(api3);
+    const { target: t3 } = await openPlaygroundSample(pg, {
+      api: api3, path: '#/playground?model=m_shapes_s&compare=1&modelB=m_fast_n&iou=0.5', syncHistory: true,
+    });
+    await until(() => seen3.some((o) => o.model_id === 'm_shapes_s') && seen3.some((o) => o.model_id === 'm_fast_n'), 'deep-linked mixed A/B');
+    expect(seen3.find((o) => o.model_id === 'm_shapes_s')?.iou).toBeUndefined();
+    expect(seen3.find((o) => o.model_id === 'm_fast_n')?.iou).toBe(0.5);
+    expect(q<HTMLInputElement>(t3, '#pg-iou').value).toBe('0.5');
+    expect(findBtn(q(t3, '[data-preset-controls]'), /Reset to preset/)).toBeTruthy();
+    await waitUrlSettled();
+    expect(location.hash).toContain('iou=0.5');
+  });
+
+  it('keeps IoU override scoped to o2m sides in Compare A/B, reuses swapped predictions, clears when all sides are o2o, and focuses visible sliders on phone', async () => {
+    const api = new MockApi('normal', 0), seen = recordPredictions(api);
+    const { target } = await openPlaygroundSample(pg, {
+      api, path: '#/playground?model=m_fast_n&compare=1&modelB=m_shapes_s', syncHistory: true,
+    });
+    await until(() => seen.some((o) => o.model_id === 'm_fast_n') && seen.some((o) => o.model_id === 'm_shapes_s'), 'initial A/B predictions');
+    const controls = () => q(target, '[data-preset-controls]');
+    const resetThresholdsBtn = () => btn(q(target, 'section[aria-labelledby="pg-thresholds"]'), /^Reset$/);
+
+    // Set IoU=0.50 with A=o2m (m_fast_n), B=o2o (m_shapes_s): only A receives iou=0.5
+    const bCallsBefore = seen.filter((o) => o.model_id === 'm_shapes_s').length;
+    setInput(q<HTMLInputElement>(target, '#pg-iou'), '0.5');
+    await until(() => seen.some((o) => o.model_id === 'm_fast_n' && o.iou === 0.5), 'Model A iou=0.5');
+    expect(seen.filter((o) => o.model_id === 'm_shapes_s')).toHaveLength(bCallsBefore);
+    expect(seen.filter((o) => o.model_id === 'm_shapes_s').every((o) => o.iou === undefined)).toBe(true);
+    expect(findBtn(controls(), /Reset to preset/)).toBeTruthy();
+    expect(resetThresholdsBtn().disabled).toBe(false);
+    await waitUrlSettled();
+    expect(location.hash).toContain('iou=0.5');
+
+    // Inspect Model B (o2o): overrides do not mention `iou`
+    click(btn(target, 'Model B', '[role="radio"]'));
+    await until(() => q(target, '[data-effective-inference]').textContent?.includes('End-to-end o2o'), 'B o2o summary');
+    expect(q(target, '[data-effective-inference]').textContent).not.toContain('iou');
+
+    // Swap A and B -> A=m_shapes_s (o2o), B=m_fast_n (o2m): reuses both predictions with 0 refetches and keeps IoU=0.5 for B
+    const callsBeforeSwap = seen.length;
+    click(q<HTMLButtonElement>(target, 'button[aria-label="Swap Model A and Model B"]'));
+    flush();
+    expect(seen).toHaveLength(callsBeforeSwap);
+    expect(q<HTMLInputElement>(target, '#pg-iou').value).toBe('0.5');
+    expect(location.hash).toContain('iou=0.5');
+    expect(findBtn(controls(), /Reset to preset/)).toBeTruthy();
+    expect(resetThresholdsBtn().disabled).toBe(false);
+
+    // Drag IoU to 0.45 while A=o2o, B=o2m: only Model B refetches
+    const aCallsBefore = seen.filter((o) => o.model_id === 'm_shapes_s').length;
+    setInput(q<HTMLInputElement>(target, '#pg-iou'), '0.45');
+    await until(() => seen.at(-1)?.model_id === 'm_fast_n' && seen.at(-1)?.iou === 0.45, 'Model B iou=0.45');
+    expect(seen.filter((o) => o.model_id === 'm_shapes_s')).toHaveLength(aCallsBefore);
+    click(btn(target, 'Model A', '[role="radio"]'));
+    await until(() => q(target, '[data-effective-inference]').textContent?.includes('End-to-end o2o'), 'A o2o summary');
+    expect(q(target, '[data-effective-inference]').textContent).not.toContain('iou');
+    click(btn(target, 'Model B', '[role="radio"]'));
+    await until(() => q(target, '[data-effective-inference]').textContent?.includes('IoU 0.45'), 'B o2m summary');
+    expect(q(target, '[data-effective-inference]').textContent).toContain('iou');
+
+    // Reset to preset while A=o2o, B=o2m focuses #pg-iou and refetches only Model B
+    const resetPreset = btn(controls(), /Reset to preset/);
+    resetPreset.focus();
+    click(resetPreset);
+    expect(document.activeElement).toBe(q(target, '#pg-iou'));
+    await until(() => seen.at(-1)?.model_id === 'm_fast_n' && seen.at(-1)?.iou === undefined, 'Model B reset');
+    expect(seen.filter((o) => o.model_id === 'm_shapes_s')).toHaveLength(aCallsBefore);
+    expect(findBtn(controls(), /Reset to preset/)).toBeUndefined();
+    expect(resetThresholdsBtn().disabled).toBe(true);
+
+    // Set IoU=0.55 again, then turn Compare A/B off (leaving only o2o Model A) -> clears stale IoU
+    setInput(q<HTMLInputElement>(target, '#pg-iou'), '0.55');
+    await until(() => seen.at(-1)?.model_id === 'm_fast_n' && seen.at(-1)?.iou === 0.55, 'Model B iou=0.55');
+    click(btn(target, 'Compare A/B'));
+    flush();
+    expect(target.querySelector('#pg-iou')).toBeNull();
+    expect(findBtn(controls(), /Reset to preset/)).toBeUndefined();
+    expect(resetThresholdsBtn().disabled).toBe(true);
+    await waitUrlSettled();
+    expect(location.hash).not.toContain('iou=');
+
+    // Re-enter Compare with A=m_shapes_s (o2o) and B=m_fast_n (o2m), set IoU=0.55, then switch B to m_shapes_s (o2o+o2o) -> clears stale IoU
+    click(btn(target, 'Compare A/B'));
+    const selectB = () => qa<HTMLSelectElement>(target, 'aside.rail select')[1]!;
+    setInput(selectB(), 'm_fast_n', 'change');
+    await until(() => target.querySelector('#pg-iou'), 'slider back for o2o + o2m');
+    setInput(q<HTMLInputElement>(target, '#pg-iou'), '0.55');
+    await until(() => seen.at(-1)?.model_id === 'm_fast_n' && seen.at(-1)?.iou === 0.55, 'Model B iou=0.55 again');
+    setInput(selectB(), 'm_shapes_s', 'change');
+    await until(() => target.querySelector('#pg-iou') === null, 'slider hidden for o2o + o2o');
+    expect(findBtn(controls(), /Reset to preset/)).toBeUndefined();
+    expect(resetThresholdsBtn().disabled).toBe(true);
+    await waitUrlSettled();
+    expect(location.hash).not.toContain('iou=');
+    cleanupPlayground();
+
+    // Phone layout: Reset to preset focuses visible #pg-iou-quick inside sheet, not tucked #pg-iou
+    setViewportWidth(390);
+    const { target: phoneTarget } = await openPlaygroundSample(pg, { path: '#/playground?model=m_fast_n&iou=0.5', syncHistory: true });
+    click(btn(phoneTarget, 'Thresholds', '.more-btn button'));
+    const sheet = await until(() => phoneTarget.querySelector<HTMLElement>('#pg-more.sheet'), 'phone sheet');
+    click(btn(sheet, /Reset to preset/));
+    expect(document.activeElement).toBe(q(sheet, '#pg-iou-quick'));
+    expect(findBtn(sheet, /Reset to preset/)).toBeUndefined();
+    expect(btn(sheet, /^Reset$/).disabled).toBe(true);
   });
 });
