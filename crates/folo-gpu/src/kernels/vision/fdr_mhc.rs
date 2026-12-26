@@ -503,7 +503,8 @@ pub fn conv1x1_sites_add(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::ctx;
+    use crate::pipeline::portable_wgsl;
+    use crate::tests::{ctx, f16_round, read_dtype, read_pod, upload_dtype, upload_pod};
     use folo_core::rng::Rng;
 
     #[test]
@@ -514,9 +515,10 @@ mod tests {
                     if packed && (vec4 || f16) {
                         continue;
                     }
-                    let s = Spec::new().bool("VEC4", vec4).bool("PACKED_HALF", packed).f16(f16);
-                    let wgsl = crate::pipeline::render(&CHANNEL_SCALE_F32_GATE, &s);
-                    assert!(!wgsl.contains("subgroup"), "unexpected subgroup token:\n{wgsl}");
+                    let wgsl = portable_wgsl(
+                        &CHANNEL_SCALE_F32_GATE,
+                        Spec::new().bool("VEC4", vec4).bool("PACKED_HALF", packed).f16(f16),
+                    );
                     if !f16 {
                         assert!(!wgsl.contains("enable f16"), "unexpected enable f16:\n{wgsl}");
                     }
@@ -527,25 +529,27 @@ mod tests {
             [(false, false, false), (false, true, false), (false, true, true), (true, false, false)]
         {
             for &r in &[0u32, 16] {
-                let s = Spec::new()
-                    .bool("IN_PACKED_HALF", in_packed)
-                    .bool("IN_F16", in_f16)
-                    .bool("OUT_F16", out_f16)
-                    .u32("R", r)
-                    .f16(in_f16 || out_f16);
-                let wgsl = crate::pipeline::render(&FDR_SUMMARY, &s);
-                assert!(!wgsl.contains("subgroup"), "unexpected subgroup token:\n{wgsl}");
+                portable_wgsl(
+                    &FDR_SUMMARY,
+                    Spec::new()
+                        .bool("IN_PACKED_HALF", in_packed)
+                        .bool("IN_F16", in_f16)
+                        .bool("OUT_F16", out_f16)
+                        .u32("R", r)
+                        .f16(in_f16 || out_f16),
+                );
             }
         }
         for (packed, f16) in [(false, false), (false, true), (true, false)] {
             for base_mode in 0u32..=2 {
-                let s = Spec::new()
-                    .bool("PACKED_HALF", packed)
-                    .u32("BASE_MODE", base_mode)
-                    .bool("HAS_BIAS", true)
-                    .f16(f16);
-                let wgsl = crate::pipeline::render(&CONV1X1_SITES_ADD, &s);
-                assert!(!wgsl.contains("subgroup"), "unexpected subgroup token:\n{wgsl}");
+                let wgsl = portable_wgsl(
+                    &CONV1X1_SITES_ADD,
+                    Spec::new()
+                        .bool("PACKED_HALF", packed)
+                        .u32("BASE_MODE", base_mode)
+                        .bool("HAS_BIAS", true)
+                        .f16(f16),
+                );
                 assert!(!wgsl.contains("workgroupBarrier"), "unexpected barrier:\n{wgsl}");
             }
         }
@@ -596,11 +600,6 @@ mod tests {
         out
     }
 
-    fn read_pod<T: bytemuck::Pod>(ctx: &GpuContext, buf: &wgpu::Buffer, n: usize) -> Vec<T> {
-        let bytes = ctx.read(buf, 0, (n * std::mem::size_of::<T>()) as u64).unwrap();
-        bytemuck::cast_slice(&bytes).to_vec()
-    }
-
     #[test]
     fn gpu_channel_scale_fdr_summary_and_sites_add_match_cpu() {
         let Some(ctx) = ctx() else { return };
@@ -610,8 +609,7 @@ mod tests {
         for &(b, c, h, w) in &[(2usize, 8usize, 4usize, 4usize), (1, 5, 3, 5)] {
             let x: Vec<f32> = (0..b * c * h * w).map(|_| rng.uniform(-2.0, 2.0)).collect();
             let g: Vec<f32> = (0..b * c).map(|_| rng.uniform(0.1, 1.9)).collect();
-            let xb = ctx.upload(bytemuck::cast_slice(&x)).unwrap();
-            let gb = ctx.upload(bytemuck::cast_slice(&g)).unwrap();
+            let (xb, gb) = (upload_pod(&ctx, &x), upload_pod(&ctx, &g));
             let yb = ctx.alloc((x.len() * 4) as u64).unwrap();
             channel_scale_f32_gate(&ctx, xb.raw(), gb.raw(), yb.raw(), [b, c, h, w], DType::F32).unwrap();
             let got: Vec<f32> = read_pod(&ctx, yb.raw(), x.len());
@@ -620,19 +618,13 @@ mod tests {
                 let want = xv * g[idx / hw];
                 assert!((got_v - want).abs() < 1e-6, "scale f32 idx={idx}: got {got_v} want {want}");
             }
-            let x16: Vec<u16> = x.iter().map(|&v| half::f16::from_f32(v).to_bits()).collect();
-            let mut x16_bytes = bytemuck::cast_slice(&x16).to_vec();
-            while x16_bytes.len() % 4 != 0 {
-                x16_bytes.push(0);
-            }
-            let x16b = ctx.upload(&x16_bytes).unwrap();
+            let x16 = f16_round(&x);
+            let x16b = upload_dtype(&ctx, &x, DType::F16);
             let y16b = ctx.alloc(DType::F16.bytes(x.len())).unwrap();
             channel_scale_f32_gate(&ctx, x16b.raw(), gb.raw(), y16b.raw(), [b, c, h, w], DType::F16).unwrap();
-            let got16_raw: Vec<u16> = read_pod(&ctx, y16b.raw(), x.len().next_multiple_of(2));
-            for (idx, (&bits, &x_bits)) in got16_raw[..x.len()].iter().zip(&x16).enumerate() {
-                let xf = half::f16::from_bits(x_bits).to_f32();
+            let got16 = read_dtype(&ctx, y16b.raw(), x.len(), DType::F16);
+            for (idx, (&got_v, &xf)) in got16.iter().zip(&x16).enumerate() {
                 let want = half::f16::from_f32(xf * g[idx / hw]).to_f32();
-                let got_v = half::f16::from_bits(bits).to_f32();
                 assert!((got_v - want).abs() <= 1e-3, "scale f16 idx={idx}: got {got_v} want {want}");
             }
         }
@@ -647,7 +639,7 @@ mod tests {
                 logits[5 * hw] = -500.0;
             }
             let want = fdr_summary_cpu_ref(&logits, b, rm, hw);
-            let lb = ctx.upload(bytemuck::cast_slice(&logits)).unwrap();
+            let lb = upload_pod(&ctx, &logits);
             let ob = ctx.alloc((b * 8 * hw * 4) as u64).unwrap();
             fdr_summary(&ctx, lb.raw(), ob.raw(), [b, rm, h, w], DType::F32, DType::F32).unwrap();
             let got: Vec<f32> = read_pod(&ctx, ob.raw(), b * 8 * hw);
@@ -658,14 +650,8 @@ mod tests {
                 );
             }
             if rm == 16 {
-                let l16: Vec<u16> = logits.iter().map(|&v| half::f16::from_f32(v).to_bits()).collect();
-                let l16_f32: Vec<f32> = l16.iter().map(|&b| half::f16::from_bits(b).to_f32()).collect();
-                let want16 = fdr_summary_cpu_ref(&l16_f32, b, rm, hw);
-                let mut l16_bytes = bytemuck::cast_slice(&l16).to_vec();
-                while l16_bytes.len() % 4 != 0 {
-                    l16_bytes.push(0);
-                }
-                let l16b = ctx.upload(&l16_bytes).unwrap();
+                let want16 = fdr_summary_cpu_ref(&f16_round(&logits), b, rm, hw);
+                let l16b = upload_dtype(&ctx, &logits, DType::F16);
                 // F16 input -> F32 output works both with and without shader-f16 (packed-u32 fallback).
                 let o32b = ctx.alloc((b * 8 * hw * 4) as u64).unwrap();
                 fdr_summary(&ctx, l16b.raw(), o32b.raw(), [b, rm, h, w], DType::F16, DType::F32).unwrap();
@@ -676,9 +662,8 @@ mod tests {
                 if ctx.caps().shader_f16 {
                     let o16b = ctx.alloc(DType::F16.bytes(b * 8 * hw)).unwrap();
                     fdr_summary(&ctx, l16b.raw(), o16b.raw(), [b, rm, h, w], DType::F16, DType::F16).unwrap();
-                    let got16: Vec<u16> = read_pod(&ctx, o16b.raw(), (b * 8 * hw).next_multiple_of(2));
-                    for (i, (&bits, &wv)) in got16[..b * 8 * hw].iter().zip(&want16).enumerate() {
-                        let gv = half::f16::from_bits(bits).to_f32();
+                    let got16 = read_dtype(&ctx, o16b.raw(), b * 8 * hw, DType::F16);
+                    for (i, (&gv, &wv)) in got16.iter().zip(&want16).enumerate() {
                         assert!((gv - wv).abs() <= 2e-3, "fdr_summary f16->f16 i={i}: got {gv} want {wv}");
                     }
                 }
@@ -701,33 +686,16 @@ mod tests {
         sites[1 + cap] = 2;
         sites[2 + cap] = 4;
         sites[3 + cap] = 11;
-        let xb = ctx.upload(bytemuck::cast_slice(&x)).unwrap();
-        let wb = ctx.upload(bytemuck::cast_slice(&wt)).unwrap();
-        let bb = ctx.upload(bytemuck::cast_slice(&bi)).unwrap();
-        let mb = ctx.upload(bytemuck::cast_slice(&base_map)).unwrap();
-        let bsb = ctx.upload(bytemuck::cast_slice(&base_sites)).unwrap();
-        let sb = ctx.upload(bytemuck::cast_slice(&sites)).unwrap();
+        let (xb, wb, bb, mb, bsb, sb) = (
+            upload_pod(&ctx, &x),
+            upload_pod(&ctx, &wt),
+            upload_pod(&ctx, &bi),
+            upload_pod(&ctx, &base_map),
+            upload_pod(&ctx, &base_sites),
+            upload_pod(&ctx, &sites),
+        );
         let yb = ctx.alloc((b * co * cap * 4) as u64).unwrap();
-        for mode in [SitesBaseMode::Map, SitesBaseMode::None, SitesBaseMode::Sites] {
-            let base_opt = match mode {
-                SitesBaseMode::None => None,
-                SitesBaseMode::Map => Some(mb.raw()),
-                SitesBaseMode::Sites => Some(bsb.raw()),
-            };
-            conv1x1_sites_add(
-                &ctx,
-                xb.raw(),
-                wb.raw(),
-                Some(bb.raw()),
-                base_opt,
-                mode,
-                sb.raw(),
-                yb.raw(),
-                [b, ci, co, hw, cap],
-                DType::F32,
-            )
-            .unwrap();
-            let got: Vec<f32> = read_pod(&ctx, yb.raw(), b * co * cap);
+        let check_sites = |got: &[f32], mode: SitesBaseMode, tol: f32, tag: &str| {
             for img in 0..b {
                 let cnt = sites[img * (1 + cap)] as usize;
                 for oc in 0..co {
@@ -748,24 +716,42 @@ mod tests {
                             want += wt[oc * ci + c] * x[(img * ci + c) * hw + px];
                         }
                         assert!(
-                            (g - want).abs() < 1e-4,
-                            "sites_add {mode:?} img={img} oc={oc} s={s}: got {g} want {want}"
+                            (g - want).abs() < tol,
+                            "sites_add {tag} img={img} oc={oc} s={s}: got {g} want {want}"
                         );
                     }
                 }
             }
+        };
+        for mode in [SitesBaseMode::Map, SitesBaseMode::None, SitesBaseMode::Sites] {
+            let base_opt = match mode {
+                SitesBaseMode::None => None,
+                SitesBaseMode::Map => Some(mb.raw()),
+                SitesBaseMode::Sites => Some(bsb.raw()),
+            };
+            conv1x1_sites_add(
+                &ctx,
+                xb.raw(),
+                wb.raw(),
+                Some(bb.raw()),
+                base_opt,
+                mode,
+                sb.raw(),
+                yb.raw(),
+                [b, ci, co, hw, cap],
+                DType::F32,
+            )
+            .unwrap();
+            let got: Vec<f32> = read_pod(&ctx, yb.raw(), b * co * cap);
+            check_sites(&got, mode, 1e-4, &format!("{mode:?}"));
         }
         // F16 SitesBaseMode::Map
-        let to_f16_buf = |v: &[f32]| {
-            let u: Vec<u16> = v.iter().map(|&x| half::f16::from_f32(x).to_bits()).collect();
-            let mut bytes = bytemuck::cast_slice(&u).to_vec();
-            while bytes.len() % 4 != 0 {
-                bytes.push(0);
-            }
-            ctx.upload(&bytes).unwrap()
-        };
-        let (x16b, w16b, b16b, m16b) =
-            (to_f16_buf(&x), to_f16_buf(&wt), to_f16_buf(&bi), to_f16_buf(&base_map));
+        let (x16b, w16b, b16b, m16b) = (
+            upload_dtype(&ctx, &x, DType::F16),
+            upload_dtype(&ctx, &wt, DType::F16),
+            upload_dtype(&ctx, &bi, DType::F16),
+            upload_dtype(&ctx, &base_map, DType::F16),
+        );
         let y16b = ctx.alloc(DType::F16.bytes(b * co * cap)).unwrap();
         conv1x1_sites_add(
             &ctx,
@@ -780,28 +766,8 @@ mod tests {
             DType::F16,
         )
         .unwrap();
-        let got16: Vec<u16> = read_pod(&ctx, y16b.raw(), (b * co * cap).next_multiple_of(2));
-        for img in 0..b {
-            let cnt = sites[img * (1 + cap)] as usize;
-            for oc in 0..co {
-                for s in 0..cap {
-                    let g = half::f16::from_bits(got16[(img * co + oc) * cap + s]).to_f32();
-                    if s >= cnt {
-                        assert_eq!(g, 0.0);
-                        continue;
-                    }
-                    let px = sites[img * (1 + cap) + 1 + s] as usize;
-                    let mut want = bi[oc] + base_map[(img * co + oc) * hw + px];
-                    for c in 0..ci {
-                        want += wt[oc * ci + c] * x[(img * ci + c) * hw + px];
-                    }
-                    assert!(
-                        (g - want).abs() < 2e-2,
-                        "sites_add f16 img={img} oc={oc} s={s}: got {g} want {want}"
-                    );
-                }
-            }
-        }
+        let got16 = read_dtype(&ctx, y16b.raw(), b * co * cap, DType::F16);
+        check_sites(&got16, SitesBaseMode::Map, 2e-2, "f16");
         // Reject hw == 0 when b > 0 so callers never observe uninitialized `out`.
         assert!(
             conv1x1_sites_add(

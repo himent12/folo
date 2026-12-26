@@ -610,12 +610,7 @@ mod tests {
 
     #[test]
     fn peak_suppress_wgsl_avoids_const_nonfinite_bitcasts() {
-        let spec = Spec::new()
-            .f16(false)
-            .bool("C_F16", false)
-            .bool("A_F16", false)
-            .bool("G_F16", false)
-            .bool("DY_F16", false);
+        let spec = Spec::new().f16(false).flags(&["C_F16", "A_F16", "G_F16", "DY_F16"], false);
         for wgsl in [
             gen_fwd(&spec),
             gen_bwd_cls_impl(&spec, false),

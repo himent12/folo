@@ -426,27 +426,14 @@ mod tests {
         for (def, spec) in [
             (
                 &NORM_ADALN_FWD,
-                Spec::new()
-                    .bool("HAS_W", true)
-                    .bool("HAS_B", true)
-                    .bool("HAS_SC", true)
-                    .bool("HAS_SH", true)
-                    .bool("VEC4", true)
-                    .bool("CACHE", true)
-                    .subgroups(false),
+                Spec::new().flags(&["HAS_W", "HAS_B", "HAS_SC", "HAS_SH", "VEC4", "CACHE"], true),
             ),
             (
                 &NORM_ADALN_BWD_DX,
-                Spec::new()
-                    .bool("HAS_W", false)
-                    .bool("HAS_SC", true)
-                    .bool("VEC4", false)
-                    .bool("CACHE", false)
-                    .subgroups(false),
+                Spec::new().bool("HAS_W", false).bool("HAS_SC", true).flags(&["VEC4", "CACHE"], false),
             ),
         ] {
-            let wgsl = crate::pipeline::render(def, &spec);
-            assert!(!wgsl.contains("subgroup"), "portable {} emitted subgroup token:\n{wgsl}", def.name);
+            let wgsl = crate::pipeline::portable_wgsl(def, spec);
             if def.name == "norm_adaln_fwd" {
                 assert!(
                     wgsl.contains("workgroupUniformLoad"),

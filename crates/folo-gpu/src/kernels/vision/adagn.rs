@@ -335,26 +335,18 @@ mod tests {
                                     .bool("VEC4", vec4)
                                     .bool("HW_VEC4", hw_vec4)
                                     .bool("CACHE", cache)
-                                    .bool("HAS_GAMMA", true)
-                                    .bool("HAS_BETA", true)
+                                    .flags(&["HAS_GAMMA", "HAS_BETA"], true)
                                     .bool("HAS_FS", has_film)
                                     .bool("HAS_FB", has_film)
                                     .u32("ACT", act.code())
                                     .f16(f16);
                                 if f16 {
                                     spec = spec
-                                        .bool("G_F16", true)
-                                        .bool("B_F16", true)
+                                        .flags(&["G_F16", "B_F16"], true)
                                         .bool("FS_F16", has_film)
                                         .bool("FB_F16", has_film);
                                 }
-                                let wgsl_portable =
-                                    crate::pipeline::render(&ADAGN_ACT, &spec.clone().subgroups(false));
-                                assert!(
-                                    !wgsl_portable.contains("subgroup"),
-                                    "adagn_act emitted subgroup token for {}:\n{wgsl_portable}",
-                                    spec.describe()
-                                );
+                                let wgsl_portable = crate::pipeline::portable_wgsl(&ADAGN_ACT, spec.clone());
                                 assert!(
                                     wgsl_portable.contains("workgroupUniformLoad"),
                                     "adagn_act portable must use workgroupUniformLoad for Naga uniformity"

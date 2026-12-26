@@ -547,12 +547,7 @@ mod tests {
             (&FUSED_BWD, 1, true, false, 0, 512, true),
             (&FUSED_BWD, 2, false, false, 0, 256, false),
         ] {
-            let mut spec = Spec::new()
-                .u32("ACT", act)
-                .bool("VEC4", vec4)
-                .u32("REGS", regs)
-                .u32("WG", wg)
-                .subgroups(false);
+            let mut spec = Spec::new().u32("ACT", act).bool("VEC4", vec4).u32("REGS", regs).u32("WG", wg);
             if def.name == "bn_fused_fwd" {
                 spec = spec.bool("RUNNING", run);
             }
@@ -560,8 +555,7 @@ mod tests {
                 spec = spec.bool("STRIDED", true);
             }
             assert!(fused_fits(&spec), "expected fused_fits for {} {:?}", def.name, spec);
-            let wgsl = crate::pipeline::render(def, &spec);
-            assert!(!wgsl.contains("subgroup"), "portable {} emitted subgroup token:\n{wgsl}", def.name);
+            crate::pipeline::portable_wgsl(def, spec);
         }
         assert!(!fused_fits(&Spec::new().u32("REGS", 1)));
         assert!(!fused_fits(&Spec::new().u32("REGS", 16)));

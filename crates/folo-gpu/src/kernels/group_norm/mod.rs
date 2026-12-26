@@ -746,102 +746,35 @@ mod tests {
 
     #[test]
     fn group_norm_portable_emits_no_subgroup_tokens() {
+        let affine = Spec::new().u32("ACT", 1).flags(&["HAS_W", "HAS_B", "VEC4"], true);
+        let film = Spec::new()
+            .u32("ACT", 2)
+            .flags(&["HAS_W", "HAS_B", "HAS_FS", "HAS_FB", "VEC4"], true)
+            .bool("HW_VEC4", false);
         for (def, spec) in [
-            (
-                &GN_FWD,
-                Spec::new()
-                    .u32("ACT", 1)
-                    .bool("HAS_W", true)
-                    .bool("HAS_B", true)
-                    .bool("VEC4", true)
-                    .bool("HW_VEC4", true)
-                    .bool("CACHE", true)
-                    .subgroups(false),
-            ),
-            (
-                &GN_FILM_FWD,
-                Spec::new()
-                    .u32("ACT", 2)
-                    .bool("HAS_W", true)
-                    .bool("HAS_B", true)
-                    .bool("HAS_FS", true)
-                    .bool("HAS_FB", true)
-                    .bool("VEC4", true)
-                    .bool("HW_VEC4", false)
-                    .bool("CACHE", true)
-                    .subgroups(false),
-            ),
-            (
-                &GN_BWD_DX,
-                Spec::new()
-                    .bool("HAS_W", true)
-                    .bool("VEC4", true)
-                    .bool("HW_VEC4", false)
-                    .bool("CACHE", false)
-                    .subgroups(false),
-            ),
-            (
-                &GN_ACT_BWD_DX,
-                Spec::new()
-                    .u32("ACT", 1)
-                    .bool("HAS_W", true)
-                    .bool("HAS_B", true)
-                    .bool("VEC4", true)
-                    .bool("HW_VEC4", true)
-                    .bool("CACHE", true)
-                    .subgroups(false),
-            ),
-            (
-                &GN_FILM_BWD_DX,
-                Spec::new()
-                    .u32("ACT", 2)
-                    .bool("HAS_W", true)
-                    .bool("HAS_B", true)
-                    .bool("HAS_FS", true)
-                    .bool("HAS_FB", true)
-                    .bool("VEC4", true)
-                    .bool("HW_VEC4", false)
-                    .bool("CACHE", false)
-                    .subgroups(false),
-            ),
-            (&GN_BWD_DWB, Spec::new().bool("VEC4", true).subgroups(false)),
-            (&GN_BWD_PARAM, Spec::new().bool("VEC4", false).u32("MODE", 0).subgroups(false)),
-            (
-                &GN_ACT_BWD_DWB,
-                Spec::new()
-                    .u32("ACT", 1)
-                    .bool("HAS_W", true)
-                    .bool("HAS_B", true)
-                    .bool("VEC4", true)
-                    .subgroups(false),
-            ),
+            (&GN_FWD, affine.clone().flags(&["HW_VEC4", "CACHE"], true)),
+            (&GN_FILM_FWD, film.clone().bool("CACHE", true)),
+            (&GN_BWD_DX, Spec::new().flags(&["HAS_W", "VEC4"], true).flags(&["HW_VEC4", "CACHE"], false)),
+            (&GN_ACT_BWD_DX, affine.clone().flags(&["HW_VEC4", "CACHE"], true)),
+            (&GN_FILM_BWD_DX, film.bool("CACHE", false)),
+            (&GN_BWD_DWB, Spec::new().bool("VEC4", true)),
+            (&GN_BWD_PARAM, Spec::new().bool("VEC4", false).u32("MODE", 0)),
+            (&GN_ACT_BWD_DWB, affine),
             (
                 &GN_ACT_BWD_PARAM,
-                Spec::new()
-                    .u32("ACT", 2)
-                    .u32("MODE", 1)
-                    .bool("HAS_W", true)
-                    .bool("HAS_B", true)
-                    .bool("VEC4", false)
-                    .subgroups(false),
+                Spec::new().u32("ACT", 2).u32("MODE", 1).flags(&["HAS_W", "HAS_B"], true).bool("VEC4", false),
             ),
             (
                 &GN_FILM_BWD_NC,
                 Spec::new()
                     .u32("ACT", 1)
                     .u32("MASK", 15)
-                    .bool("HAS_W", true)
-                    .bool("HAS_B", true)
-                    .bool("HAS_FS", true)
-                    .bool("HAS_FB", true)
-                    .bool("VEC4", true)
-                    .subgroups(false),
+                    .flags(&["HAS_W", "HAS_B", "HAS_FS", "HAS_FB", "VEC4"], true),
             ),
-            (&GN_FILM_BWD_REDUCE_C, Spec::new().u32("MODE", 3).subgroups(false)),
-            (&GN_FILM_BWD_REDUCE_NC, Spec::new().u32("MODE", 3).subgroups(false)),
+            (&GN_FILM_BWD_REDUCE_C, Spec::new().u32("MODE", 3)),
+            (&GN_FILM_BWD_REDUCE_NC, Spec::new().u32("MODE", 3)),
         ] {
-            let wgsl = crate::pipeline::render(def, &spec);
-            assert!(!wgsl.contains("subgroup"), "portable {} emitted subgroup token:\n{wgsl}", def.name);
+            let wgsl = crate::pipeline::portable_wgsl(def, spec);
             if matches!(def.name, "gn_fwd" | "gn_film_fwd") {
                 assert!(
                     wgsl.contains("workgroupUniformLoad"),
