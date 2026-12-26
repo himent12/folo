@@ -1,12 +1,9 @@
 //! Fused 2× nearest expansion and top-down 1×1 projection.
-use super::{DType, GpuContext, KernelDef, Params, R, RW, Result, Source, Spec, check_buf, emit_binds};
+use super::{DType, GpuContext, KernelDef, Params, R, RW, Result, Spec, check_buf, emit_binds};
 use std::fmt::Write;
 
-pub(super) static PROJECT: KernelDef = KernelDef {
-    name: "project_upcat2x",
-    storage: &[R, R, R, R, R, RW],
-    source: Source::Generated(|_| source()),
-};
+pub(super) static PROJECT: KernelDef =
+    KernelDef::generated("project_upcat2x", &[R, R, R, R, R, RW], |_| source());
 
 /// Keep both halves of the dot product in channel order. Unroll the
 /// shared-memory reads so register indices stay constant.

@@ -7,66 +7,28 @@
 use std::fmt::Write as _;
 
 use super::{
-    FlashAttnConfig, GEN_MAX_HD, WGSL_FLASH_HELPERS, check_grid_2d, scalar_x_prelude, vec4_x_prelude,
+    FlashAttnConfig, GEN_MAX_HD, TP, WGSL_FLASH_HELPERS, check_grid_2d, clamp_blk, clamp_regs, pick_regs,
+    scalar_x_prelude, vec4_x_prelude,
 };
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::Result;
 use crate::kernels::use_subgroups;
-use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
-
-const TP: u32 = 4;
+use crate::pipeline::{Access, KernelDef, Params, Spec};
 
 use Access::{Read as R, ReadWrite as RW};
 
-static FLASH_BWD_DQ_SCALAR: KernelDef = KernelDef {
-    name: "flash_attn_bwd_dq_scalar",
-    storage: &[R, R, R, R, R, R, RW],
-    source: Source::Generated(gen_bwd_dq_scalar),
-};
-static FLASH_BWD_DKV_SCALAR: KernelDef = KernelDef {
-    name: "flash_attn_bwd_dkv_scalar",
-    storage: &[R, R, R, R, R, R, RW, RW],
-    source: Source::Generated(gen_bwd_dkv_scalar),
-};
-static FLASH_BWD_DQ_GEN: KernelDef = KernelDef {
-    name: "flash_attn_bwd_dq_gen",
-    storage: &[R, R, R, R, R, R, RW],
-    source: Source::Generated(gen_bwd_dq_gen),
-};
-static FLASH_BWD_DKV_GEN: KernelDef = KernelDef {
-    name: "flash_attn_bwd_dkv_gen",
-    storage: &[R, R, R, R, R, R, RW, RW],
-    source: Source::Generated(gen_bwd_dkv_gen),
-};
+static FLASH_BWD_DQ_SCALAR: KernelDef =
+    KernelDef::generated("flash_attn_bwd_dq_scalar", &[R, R, R, R, R, R, RW], gen_bwd_dq_scalar);
+static FLASH_BWD_DKV_SCALAR: KernelDef =
+    KernelDef::generated("flash_attn_bwd_dkv_scalar", &[R, R, R, R, R, R, RW, RW], gen_bwd_dkv_scalar);
+static FLASH_BWD_DQ_GEN: KernelDef =
+    KernelDef::generated("flash_attn_bwd_dq_gen", &[R, R, R, R, R, R, RW], gen_bwd_dq_gen);
+static FLASH_BWD_DKV_GEN: KernelDef =
+    KernelDef::generated("flash_attn_bwd_dkv_gen", &[R, R, R, R, R, R, RW, RW], gen_bwd_dkv_gen);
 
 pub(super) static DEFS: &[&KernelDef] =
     &[&FLASH_BWD_DQ_SCALAR, &FLASH_BWD_DKV_SCALAR, &FLASH_BWD_DQ_GEN, &FLASH_BWD_DKV_GEN];
-
-fn clamp_regs(spec: &Spec) -> u32 {
-    match spec.get_u32("REGS", 4) {
-        1 | 2 | 3 | 4 | 6 | 8 => spec.get_u32("REGS", 4),
-        _ => 4,
-    }
-}
-
-fn clamp_blk(spec: &Spec, key: &str) -> u32 {
-    match spec.get_u32(key, 16) {
-        16 | 32 => spec.get_u32(key, 16),
-        _ => 16,
-    }
-}
-
-fn pick_regs(hd: usize) -> u32 {
-    match (hd / 4).div_ceil(TP as usize) {
-        0..=1 => 1,
-        2 => 2,
-        3 => 3,
-        4 => 4,
-        5..=6 => 6,
-        _ => 8,
-    }
-}
 
 fn dkv_shared_bytes(sh_d: u32, bq: u32, sg: bool) -> u32 {
     let dot = if sg { 0 } else { 16 * bq * TP * 4 };

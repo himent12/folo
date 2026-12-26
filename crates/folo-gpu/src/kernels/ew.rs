@@ -26,7 +26,7 @@ use crate::context::GpuContext;
 use crate::error::{GpuError, Result, shape_err};
 use crate::kernels::elementwise::MAX_RANK;
 use crate::kernels::gemm::check_dtype;
-use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
+use crate::pipeline::{Access, KernelDef, Params, Spec};
 
 /// What an elementwise dispatch computes.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -468,9 +468,9 @@ pub(crate) fn plan_ew(dims: &[usize], strides: &[&[usize]], mut offsets: Vec<usi
 
 use Access::{Read as R, ReadWrite as RW};
 
-static EW1: KernelDef = KernelDef { name: "ew1", storage: &[R, RW], source: Source::Generated(gen_ew) };
-static EW2: KernelDef = KernelDef { name: "ew2", storage: &[R, R, RW], source: Source::Generated(gen_ew) };
-static EW3: KernelDef = KernelDef { name: "ew3", storage: &[R, R, R, RW], source: Source::Generated(gen_ew) };
+static EW1: KernelDef = KernelDef::generated("ew1", &[R, RW], gen_ew);
+static EW2: KernelDef = KernelDef::generated("ew2", &[R, R, RW], gen_ew);
+static EW3: KernelDef = KernelDef::generated("ew3", &[R, R, R, RW], gen_ew);
 
 /// Computes `op` over `dims` into the dense `out`. `inputs` are the op's operands (see [`EwOp`]), each a
 /// strided view with the output's dims; the value operands and `out` are stored as `dtype` (f32 or f16).

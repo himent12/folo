@@ -19,7 +19,7 @@ use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
 use crate::kernels::layer_norm::check_u32_span;
 use crate::kernels::{prod, use_subgroups};
-use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
+use crate::pipeline::{Access, KernelDef, Params, Spec};
 
 /// Maximum `N * G` groups for spatial-split two-pass GroupNorm.
 pub(super) const GN_SPLIT_MAX_NG: usize = 256;
@@ -30,51 +30,37 @@ pub(super) const GN_SPLIT_MIN_CHUNK: usize = 256;
 
 use Access::{Read as R, ReadWrite as RW};
 
-static GN_STATS_PART: KernelDef = KernelDef {
-    name: "gn_stats_part",
-    storage: &[R, RW],
-    source: Source::Generated(split_shader::gen_gn_stats_part),
-};
-static GN_APPLY_SPLIT: KernelDef = KernelDef {
-    name: "gn_apply_split",
-    storage: &[R, R, R, R, RW, RW],
-    source: Source::Generated(|s| split_shader::gen_gn_apply_split(s, false)),
-};
-static GN_FILM_APPLY_SPLIT: KernelDef = KernelDef {
-    name: "gn_film_apply_split",
-    storage: &[R, R, R, R, R, R, RW, RW],
-    source: Source::Generated(|s| split_shader::gen_gn_apply_split(s, true)),
-};
-static GN_BWD_DX_PART: KernelDef = KernelDef {
-    name: "gn_bwd_dx_part",
-    storage: &[R, R, R, R, RW],
-    source: Source::Generated(|s| split_shader::gen_gn_bwd_dx_part(s, false, false)),
-};
-static GN_ACT_BWD_DX_PART: KernelDef = KernelDef {
-    name: "gn_act_bwd_dx_part",
-    storage: &[R, R, R, R, R, RW],
-    source: Source::Generated(|s| split_shader::gen_gn_bwd_dx_part(s, true, false)),
-};
-static GN_FILM_BWD_DX_PART: KernelDef = KernelDef {
-    name: "gn_film_bwd_dx_part",
-    storage: &[R, R, R, R, R, R, R, RW],
-    source: Source::Generated(|s| split_shader::gen_gn_bwd_dx_part(s, true, true)),
-};
-static GN_BWD_DX_APPLY: KernelDef = KernelDef {
-    name: "gn_bwd_dx_apply",
-    storage: &[R, R, R, R, RW],
-    source: Source::Generated(|s| split_shader::gen_gn_bwd_dx_apply(s, false, false)),
-};
-static GN_ACT_BWD_DX_APPLY: KernelDef = KernelDef {
-    name: "gn_act_bwd_dx_apply",
-    storage: &[R, R, R, R, R, RW],
-    source: Source::Generated(|s| split_shader::gen_gn_bwd_dx_apply(s, true, false)),
-};
-static GN_FILM_BWD_DX_APPLY: KernelDef = KernelDef {
-    name: "gn_film_bwd_dx_apply",
-    storage: &[R, R, R, R, R, R, R, RW],
-    source: Source::Generated(|s| split_shader::gen_gn_bwd_dx_apply(s, true, true)),
-};
+static GN_STATS_PART: KernelDef =
+    KernelDef::generated("gn_stats_part", &[R, RW], split_shader::gen_gn_stats_part);
+static GN_APPLY_SPLIT: KernelDef = KernelDef::generated("gn_apply_split", &[R, R, R, R, RW, RW], |s| {
+    split_shader::gen_gn_apply_split(s, false)
+});
+static GN_FILM_APPLY_SPLIT: KernelDef =
+    KernelDef::generated("gn_film_apply_split", &[R, R, R, R, R, R, RW, RW], |s| {
+        split_shader::gen_gn_apply_split(s, true)
+    });
+static GN_BWD_DX_PART: KernelDef = KernelDef::generated("gn_bwd_dx_part", &[R, R, R, R, RW], |s| {
+    split_shader::gen_gn_bwd_dx_part(s, false, false)
+});
+static GN_ACT_BWD_DX_PART: KernelDef =
+    KernelDef::generated("gn_act_bwd_dx_part", &[R, R, R, R, R, RW], |s| {
+        split_shader::gen_gn_bwd_dx_part(s, true, false)
+    });
+static GN_FILM_BWD_DX_PART: KernelDef =
+    KernelDef::generated("gn_film_bwd_dx_part", &[R, R, R, R, R, R, R, RW], |s| {
+        split_shader::gen_gn_bwd_dx_part(s, true, true)
+    });
+static GN_BWD_DX_APPLY: KernelDef = KernelDef::generated("gn_bwd_dx_apply", &[R, R, R, R, RW], |s| {
+    split_shader::gen_gn_bwd_dx_apply(s, false, false)
+});
+static GN_ACT_BWD_DX_APPLY: KernelDef =
+    KernelDef::generated("gn_act_bwd_dx_apply", &[R, R, R, R, R, RW], |s| {
+        split_shader::gen_gn_bwd_dx_apply(s, true, false)
+    });
+static GN_FILM_BWD_DX_APPLY: KernelDef =
+    KernelDef::generated("gn_film_bwd_dx_apply", &[R, R, R, R, R, R, R, RW], |s| {
+        split_shader::gen_gn_bwd_dx_apply(s, true, true)
+    });
 
 pub(super) static SPLIT_DEFS: [&KernelDef; 9] = [
     &GN_STATS_PART,

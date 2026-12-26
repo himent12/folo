@@ -12,7 +12,7 @@ use crate::kernels::gemm::{
     self, BatchStrides, GEMM, GemmDesc, TileConfig, base_spec, gemm_params, grid_mn, matmul_spec,
 };
 use crate::kernels::{check_buf, coop, prod};
-use crate::pipeline::{Access, Kernel, KernelDef, Params, Source, Spec};
+use crate::pipeline::{Access, Kernel, KernelDef, Params, Spec};
 
 fn gen_wgrad_reduce(spec: &Spec) -> String {
     let head = "@group(0) @binding(1) var<storage, read> PART: array<vec4<f32>>;\n\
@@ -67,11 +67,8 @@ fn gen_wgrad_reduce(spec: &Spec) -> String {
     )
 }
 
-pub(super) static WGRAD_REDUCE: KernelDef = KernelDef {
-    name: "conv2d_wgrad_reduce",
-    storage: &[Access::Read, Access::ReadWrite],
-    source: Source::Generated(gen_wgrad_reduce),
-};
+pub(super) static WGRAD_REDUCE: KernelDef =
+    KernelDef::generated("conv2d_wgrad_reduce", &[Access::Read, Access::ReadWrite], gen_wgrad_reduce);
 
 pub(crate) fn finish_wgrad(
     ctx: &GpuContext,

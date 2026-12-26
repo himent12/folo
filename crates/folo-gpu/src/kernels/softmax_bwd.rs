@@ -16,7 +16,7 @@ use crate::DType;
 use crate::context::GpuContext;
 use crate::error::Result;
 use crate::kernels::gemm::check_dtype;
-use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
+use crate::pipeline::{Access, KernelDef, Params, Spec};
 
 const SOFTMAX_BWD_CACHE_MAX: usize = 1024;
 
@@ -82,10 +82,8 @@ fn gen_cols(s: &Spec) -> String {
 }
 
 use Access::{Read as R, ReadWrite as RW};
-static SOFTMAX_BWD_ROWS: KernelDef =
-    KernelDef { name: "softmax_bwd_rows", storage: &[R, R, RW], source: Source::Generated(gen_rows) };
-static SOFTMAX_BWD_COLS: KernelDef =
-    KernelDef { name: "softmax_bwd_cols", storage: &[R, R, RW], source: Source::Generated(gen_cols) };
+static SOFTMAX_BWD_ROWS: KernelDef = KernelDef::generated("softmax_bwd_rows", &[R, R, RW], gen_rows);
+static SOFTMAX_BWD_COLS: KernelDef = KernelDef::generated("softmax_bwd_cols", &[R, R, RW], gen_cols);
 
 /// This module's kernels, for the precompile registry (`kernels::find_def`).
 pub(crate) static DEFS: &[&KernelDef] = &[&SOFTMAX_BWD_ROWS, &SOFTMAX_BWD_COLS];

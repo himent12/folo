@@ -8,13 +8,13 @@ use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{Result, shape_err};
 use crate::kernels::{check_buf, emit_binds, prod, use_subgroups, wg256_entry};
-use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
+use crate::pipeline::{Access, KernelDef, Params, Spec};
 
-pub(super) static ARG: KernelDef = KernelDef {
-    name: "arg_reduce",
-    storage: &[Access::Read, Access::ReadWrite],
-    source: Source::Static(include_str!("../../shaders/arg_reduce.wgsl")),
-};
+pub(super) static ARG: KernelDef = KernelDef::fixed(
+    "arg_reduce",
+    &[Access::Read, Access::ReadWrite],
+    include_str!("../../shaders/arg_reduce.wgsl"),
+);
 
 fn gen_arg_rows(spec: &Spec) -> String {
     let (mode, sg) = (spec.get_u32("MODE", 0), spec.is_subgroups());
@@ -68,11 +68,8 @@ fn gen_arg_rows(spec: &Spec) -> String {
     )
 }
 
-pub(super) static ARG_ROWS: KernelDef = KernelDef {
-    name: "arg_reduce_rows",
-    storage: &[Access::Read, Access::ReadWrite],
-    source: Source::Generated(gen_arg_rows),
-};
+pub(super) static ARG_ROWS: KernelDef =
+    KernelDef::generated("arg_reduce_rows", &[Access::Read, Access::ReadWrite], gen_arg_rows);
 
 /// Index of the first maximum (`max`) or minimum over the middle axis of dense f32 `[outer, r, inner]`, as
 /// `i64` (two words per element) into `y` (`[outer, inner]`). NaN counts as the extreme (the first NaN wins).

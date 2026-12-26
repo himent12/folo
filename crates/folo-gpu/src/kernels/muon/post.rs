@@ -7,17 +7,14 @@ use std::fmt::Write as _;
 use super::STRIDE;
 use super::shader::{ORIENT, RED256_SUM, many_prologue, mbinds};
 use crate::kernels::WGSL_MAIN_1D;
-use crate::pipeline::{Access, KernelDef, Source, Spec};
+use crate::pipeline::{Access, KernelDef, Spec};
 
 const R: Access = Access::Read;
 const RW: Access = Access::ReadWrite;
 
 /// Fixed-binding kernel computing per-row sum-of-squares `RSQ[v_off + row]` across all matrices in a group.
-pub(super) static NORMUON_ROWSQ: KernelDef = KernelDef {
-    name: "muon_normuon_rowsq",
-    storage: &[R, RW, R],
-    source: Source::Generated(gen_normuon_rowsq),
-};
+pub(super) static NORMUON_ROWSQ: KernelDef =
+    KernelDef::generated("muon_normuon_rowsq", &[R, RW, R], gen_normuon_rowsq);
 
 /// Multi-tensor kernel names served by this module (for `shader::many_def` and `shader::many_def_for`).
 pub(super) const MANY_NAMES: &[&str] = &[

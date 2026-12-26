@@ -16,25 +16,19 @@ use crate::context::GpuContext;
 use crate::error::{GpuError, Result, shape_err};
 use crate::kernels::gemm::check_dtype;
 use crate::kernels::{check_buf, check_storage_slots, emit_binds, prod, scalar_io};
-use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
+use crate::pipeline::{Access, KernelDef, Params, Spec};
 
 use Access::{Read as R, ReadWrite as RW};
 
 const WG: u32 = 64;
 
 /// Kernel definition for `ws_repconv_fold_fwd`.
-pub(super) static WS_REPCONV_FOLD_FWD: KernelDef = KernelDef {
-    name: "ws_repconv_fold_fwd",
-    storage: &[R, R, R, R, R, RW],
-    source: Source::Generated(gen_fwd),
-};
+pub(super) static WS_REPCONV_FOLD_FWD: KernelDef =
+    KernelDef::generated("ws_repconv_fold_fwd", &[R, R, R, R, R, RW], gen_fwd);
 
 /// Kernel definition for `ws_repconv_fold_bwd`.
-pub(super) static WS_REPCONV_FOLD_BWD: KernelDef = KernelDef {
-    name: "ws_repconv_fold_bwd",
-    storage: &[R, RW, RW, RW, RW],
-    source: Source::Generated(gen_bwd),
-};
+pub(super) static WS_REPCONV_FOLD_BWD: KernelDef =
+    KernelDef::generated("ws_repconv_fold_bwd", &[R, RW, RW, RW, RW], gen_bwd);
 
 fn check_u32_span(elems: usize, op: &'static str) -> Result<()> {
     if elems > u32::MAX as usize {

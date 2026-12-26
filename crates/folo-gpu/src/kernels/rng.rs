@@ -5,13 +5,10 @@ use crate::DType;
 use crate::context::GpuContext;
 use crate::error::Result;
 use crate::kernels::gemm::check_dtype;
-use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
+use crate::pipeline::{Access, KernelDef, Params, Spec};
 
-static PHILOX_RNG: KernelDef = KernelDef {
-    name: "philox_rng",
-    storage: &[Access::ReadWrite],
-    source: Source::Static(include_str!("../shaders/philox_rng.wgsl")),
-};
+static PHILOX_RNG: KernelDef =
+    KernelDef::fixed("philox_rng", &[Access::ReadWrite], include_str!("../shaders/philox_rng.wgsl"));
 
 #[allow(clippy::too_many_arguments)]
 fn dispatch_philox(

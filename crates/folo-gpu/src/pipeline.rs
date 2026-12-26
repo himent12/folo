@@ -39,6 +39,22 @@ pub(crate) struct KernelDef {
     pub source: Source,
 }
 
+impl KernelDef {
+    /// A kernel that generates its WGSL from a specialization.
+    pub(crate) const fn generated(
+        name: &'static str,
+        storage: &'static [Access],
+        generate: fn(&Spec) -> String,
+    ) -> Self {
+        Self { name, storage, source: Source::Generated(generate) }
+    }
+
+    /// A kernel backed by a fixed WGSL source string.
+    pub(crate) const fn fixed(name: &'static str, storage: &'static [Access], wgsl: &'static str) -> Self {
+        Self { name, storage, source: Source::Static(wgsl) }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum SpecVal {
     U32(u32),

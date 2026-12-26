@@ -21,7 +21,7 @@ use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{Result, shape_err};
 use crate::kernels::gemm::check_dtype;
-use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
+use crate::pipeline::{Access, KernelDef, Params, Spec};
 
 /// `alias XT` / `alias YT` (the storage types of `X` and `Y`) in front of `body`, from the spec's `XH` / `YH`.
 fn typed(spec: &Spec, body: &str) -> String {
@@ -179,12 +179,9 @@ impl ReduceOp {
 
 use Access::{Read as R, ReadWrite as RW};
 
-static ROWS: KernelDef =
-    KernelDef { name: "reduce_rows", storage: &[R, RW], source: Source::Generated(gen_rows) };
-static COLS: KernelDef =
-    KernelDef { name: "reduce_cols", storage: &[R, RW], source: Source::Generated(gen_cols) };
-static SOFTMAX: KernelDef =
-    KernelDef { name: "softmax", storage: &[R, RW], source: Source::Generated(gen_softmax) };
+static ROWS: KernelDef = KernelDef::generated("reduce_rows", &[R, RW], gen_rows);
+static COLS: KernelDef = KernelDef::generated("reduce_cols", &[R, RW], gen_cols);
+static SOFTMAX: KernelDef = KernelDef::generated("softmax", &[R, RW], gen_softmax);
 
 /// Reduces `x` viewed as `[outer, r, inner]` over the middle axis into `y` (`[outer, inner]`), f32.
 pub fn reduce(
@@ -311,8 +308,7 @@ pub fn softmax_rows(
 
 // ----- folo-core backend: arg-reductions, softmax over any dim, long-row splitting, top-k -----------------------
 
-static SOFTMAX_COLS: KernelDef =
-    KernelDef { name: "softmax_cols", storage: &[R, RW], source: Source::Generated(gen_softmax_cols) };
+static SOFTMAX_COLS: KernelDef = KernelDef::generated("softmax_cols", &[R, RW], gen_softmax_cols);
 /// Maximum row length sorted in-place in shared memory with a single-read bitonic sort for [`TOPK`].
 const TOPK_BITONIC_MAX: usize = 512;
 
@@ -370,8 +366,7 @@ fn gen_topk(s: &Spec) -> String {
     format!("{}{main}", include_str!("../../shaders/topk.wgsl"))
 }
 
-static TOPK: KernelDef =
-    KernelDef { name: "topk", storage: &[R, RW, RW], source: Source::Generated(gen_topk) };
+static TOPK: KernelDef = KernelDef::generated("topk", &[R, RW, RW], gen_topk);
 
 /// Ceiling-division split plan `(splits, chunk_len)` for a reduction over `[outer, r, inner]`.
 const MIN_SPLIT_CHUNK: usize = 1024;

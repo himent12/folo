@@ -10,22 +10,15 @@ use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result, shape_err};
 use crate::kernels::gemm::check_dtype;
-use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
+use crate::pipeline::{Access, KernelDef, Params, Spec};
 
 use Access::{Read as R, ReadWrite as RW};
 
-static CLASS: KernelDef = KernelDef {
-    name: "sites_class",
-    storage: &[R, RW, RW, RW, RW],
-    source: Source::Generated(|_| {
-        format!("{}{CLASS_CHOICE}{}", common_prelude(""), include_str!("../shaders/sites_class.wgsl"))
-    }),
-};
-static SCATTER: KernelDef = KernelDef {
-    name: "sites_scatter",
-    storage: &[R, R, RW],
-    source: Source::Static(include_str!("../shaders/sites_scatter.wgsl")),
-};
+static CLASS: KernelDef = KernelDef::generated("sites_class", &[R, RW, RW, RW, RW], |_| {
+    format!("{}{CLASS_CHOICE}{}", common_prelude(""), include_str!("../shaders/sites_class.wgsl"))
+});
+static SCATTER: KernelDef =
+    KernelDef::fixed("sites_scatter", &[R, R, RW], include_str!("../shaders/sites_scatter.wgsl"));
 const DECODE_MAIN: &str = "\n@compute @workgroup_size(256)\n\
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,\n\
         @builtin(local_invocation_index) lid: u32) {\n\
@@ -48,18 +41,11 @@ fn gen_decode(spec: &Spec, tail: &str) -> String {
     )
 }
 
-static DECODE: KernelDef = KernelDef {
-    name: "sites_decode",
-    storage: &[R, R, R, RW],
-    source: Source::Generated(|spec| gen_decode(spec, DECODE_MAIN)),
-};
-static DECODE_IOU: KernelDef = KernelDef {
-    name: "sites_decode_iou",
-    storage: &[R, R, R, RW, R, R],
-    source: Source::Generated(|spec| {
-        gen_decode(spec, &format!("{CLASS_CHOICE}{}", include_str!("../shaders/sites_decode_iou.wgsl")))
-    }),
-};
+static DECODE: KernelDef =
+    KernelDef::generated("sites_decode", &[R, R, R, RW], |spec| gen_decode(spec, DECODE_MAIN));
+static DECODE_IOU: KernelDef = KernelDef::generated("sites_decode_iou", &[R, R, R, RW, R, R], |spec| {
+    gen_decode(spec, &format!("{CLASS_CHOICE}{}", include_str!("../shaders/sites_decode_iou.wgsl")))
+});
 
 /// Words per record of [`decode_sites`] (as [`super::vision::RECORD_WORDS`]).
 pub const RECORD_WORDS: usize = 7;

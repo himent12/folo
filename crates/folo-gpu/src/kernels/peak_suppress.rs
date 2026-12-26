@@ -18,7 +18,7 @@ use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
 use crate::kernels::gemm::check_dtype;
-use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
+use crate::pipeline::{Access, KernelDef, Params, Spec};
 
 /// Shape and per-operand dtypes for [`peak_suppress_forward`] and [`peak_suppress_backward`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -276,33 +276,17 @@ fn gen_bwd_gate(spec: &Spec) -> String {
 
 use Access::{Read as R, ReadWrite as RW};
 
-static PEAK_SUPPRESS_FWD: KernelDef =
-    KernelDef { name: "peak_suppress_fwd", storage: &[R, R, R, RW], source: Source::Generated(gen_fwd) };
-static PEAK_SUPPRESS_BWD_CLS: KernelDef = KernelDef {
-    name: "peak_suppress_bwd_cls",
-    storage: &[R, R, R, R, RW],
-    source: Source::Generated(|s| gen_bwd_cls_impl(s, false)),
-};
-static PEAK_SUPPRESS_BWD_CLS_ALPHA: KernelDef = KernelDef {
-    name: "peak_suppress_bwd_cls_alpha",
-    storage: &[R, R, R, R, RW, RW],
-    source: Source::Generated(|s| gen_bwd_cls_impl(s, true)),
-};
-static PEAK_SUPPRESS_BWD_ALPHA_PART: KernelDef = KernelDef {
-    name: "peak_suppress_bwd_alpha_part",
-    storage: &[R, R, R, R, RW],
-    source: Source::Generated(gen_bwd_alpha_part),
-};
-static PEAK_SUPPRESS_BWD_ALPHA_REDUCE: KernelDef = KernelDef {
-    name: "peak_suppress_bwd_alpha_reduce",
-    storage: &[R, R, RW],
-    source: Source::Generated(gen_bwd_alpha_reduce),
-};
-static PEAK_SUPPRESS_BWD_GATE: KernelDef = KernelDef {
-    name: "peak_suppress_bwd_gate",
-    storage: &[R, R, R, R, RW],
-    source: Source::Generated(gen_bwd_gate),
-};
+static PEAK_SUPPRESS_FWD: KernelDef = KernelDef::generated("peak_suppress_fwd", &[R, R, R, RW], gen_fwd);
+static PEAK_SUPPRESS_BWD_CLS: KernelDef =
+    KernelDef::generated("peak_suppress_bwd_cls", &[R, R, R, R, RW], |s| gen_bwd_cls_impl(s, false));
+static PEAK_SUPPRESS_BWD_CLS_ALPHA: KernelDef =
+    KernelDef::generated("peak_suppress_bwd_cls_alpha", &[R, R, R, R, RW, RW], |s| gen_bwd_cls_impl(s, true));
+static PEAK_SUPPRESS_BWD_ALPHA_PART: KernelDef =
+    KernelDef::generated("peak_suppress_bwd_alpha_part", &[R, R, R, R, RW], gen_bwd_alpha_part);
+static PEAK_SUPPRESS_BWD_ALPHA_REDUCE: KernelDef =
+    KernelDef::generated("peak_suppress_bwd_alpha_reduce", &[R, R, RW], gen_bwd_alpha_reduce);
+static PEAK_SUPPRESS_BWD_GATE: KernelDef =
+    KernelDef::generated("peak_suppress_bwd_gate", &[R, R, R, R, RW], gen_bwd_gate);
 
 fn validate_cfg(ctx: &GpuContext, cfg: PeakSuppressConfig, op: &'static str) -> Result<(usize, usize)> {
     check_dtype(ctx, cfg.cls_dtype, op)?;

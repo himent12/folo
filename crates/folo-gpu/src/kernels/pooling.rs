@@ -7,7 +7,7 @@ use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result, shape_err};
 use crate::kernels::gemm::check_dtype;
-use crate::pipeline::{Access, KernelDef, Params, Source, Spec, SpecVal};
+use crate::pipeline::{Access, KernelDef, Params, Spec, SpecVal};
 
 /// Window geometry shared by pooling and convolution: kernel, stride, padding and dilation per axis.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -420,11 +420,8 @@ pub(crate) fn maxpool_fits(spec: &Spec) -> bool {
     }
 }
 
-static MAXPOOL: KernelDef = KernelDef {
-    name: "max_pool2d",
-    storage: &[Access::Read, Access::ReadWrite],
-    source: Source::Generated(gen_maxpool),
-};
+static MAXPOOL: KernelDef =
+    KernelDef::generated("max_pool2d", &[Access::Read, Access::ReadWrite], gen_maxpool);
 
 /// `max_pool2d` over `planes = N·C` planes of `h × w`; padded positions are ignored (−∞) and NaN wins
 /// (matching the CPU reference and [`super::pool_grad::max_pool2d_indices`]).
@@ -661,11 +658,8 @@ pub(crate) fn sppf_maxpool3_fits(spec: &Spec) -> bool {
     }
 }
 
-static SPPF_MAXPOOL3: KernelDef = KernelDef {
-    name: "sppf_maxpool3",
-    storage: &[Access::Read, Access::ReadWrite],
-    source: Source::Generated(gen_sppf_maxpool3),
-};
+static SPPF_MAXPOOL3: KernelDef =
+    KernelDef::generated("sppf_maxpool3", &[Access::Read, Access::ReadWrite], gen_sppf_maxpool3);
 
 /// Fused single-dispatch 3-stage `5×5` stride-1 pad-2 max-pool-and-concat:
 /// `[B, C, H, W] -> [B, 4*C, H, W]` matching `cat([x, p(x), p(p(x)), p(p(p(x)))], dim=1)` bit for bit

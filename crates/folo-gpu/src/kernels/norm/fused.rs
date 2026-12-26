@@ -9,7 +9,7 @@ use std::fmt::Write as _;
 
 use super::COMMON;
 use crate::kernels::{WGSL_CHAN_MERGE, vec_prelude_for, wg_chan_reduce};
-use crate::pipeline::{Access, KernelDef, Source, Spec};
+use crate::pipeline::{Access, KernelDef, Spec};
 
 /// Minimum storage buffers needed by [`FUSED_BWD`] (9: X, G, MEAN, INVSTD, W, B, DX, DW, DB).
 pub(super) const FUSED_BWD_BUFFERS: u32 = 9;
@@ -526,16 +526,10 @@ fn gen_fused_bwd(spec: &Spec) -> String {
 
 use Access::{Read as R, ReadWrite as RW};
 
-pub(super) static FUSED_FWD: KernelDef = KernelDef {
-    name: "bn_fused_fwd",
-    storage: &[R, R, R, RW, RW, RW, RW, RW],
-    source: Source::Generated(gen_fused_fwd),
-};
-pub(super) static FUSED_BWD: KernelDef = KernelDef {
-    name: "bn_fused_bwd",
-    storage: &[R, R, R, R, R, R, RW, RW, RW],
-    source: Source::Generated(gen_fused_bwd),
-};
+pub(super) static FUSED_FWD: KernelDef =
+    KernelDef::generated("bn_fused_fwd", &[R, R, R, RW, RW, RW, RW, RW], gen_fused_fwd);
+pub(super) static FUSED_BWD: KernelDef =
+    KernelDef::generated("bn_fused_bwd", &[R, R, R, R, R, R, RW, RW, RW], gen_fused_bwd);
 
 #[cfg(test)]
 mod tests {

@@ -13,7 +13,7 @@ use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
 use crate::kernels::gemm::check_dtype;
-use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
+use crate::pipeline::{Access, KernelDef, Params, Spec};
 
 /// Row-strided operand view `[outer, h]` with element `offset` and per-row `row_stride` (`inner_stride == 1`).
 #[derive(Clone, Copy)]
@@ -130,20 +130,11 @@ fn gen_swiglu_split_bwd(spec: &Spec) -> String {
 
 use Access::{Read as R, ReadWrite as RW};
 
-static SWIGLU_FWD: KernelDef =
-    KernelDef { name: "swiglu_fwd", storage: &[R, R, RW], source: Source::Generated(gen_swiglu_fwd) };
-static SWIGLU_BWD: KernelDef =
-    KernelDef { name: "swiglu_bwd", storage: &[R, R, R, RW, RW], source: Source::Generated(gen_swiglu_bwd) };
-static SWIGLU_SPLIT_FWD: KernelDef = KernelDef {
-    name: "swiglu_split_fwd",
-    storage: &[R, RW],
-    source: Source::Generated(gen_swiglu_split_fwd),
-};
-static SWIGLU_SPLIT_BWD: KernelDef = KernelDef {
-    name: "swiglu_split_bwd",
-    storage: &[R, R, RW],
-    source: Source::Generated(gen_swiglu_split_bwd),
-};
+static SWIGLU_FWD: KernelDef = KernelDef::generated("swiglu_fwd", &[R, R, RW], gen_swiglu_fwd);
+static SWIGLU_BWD: KernelDef = KernelDef::generated("swiglu_bwd", &[R, R, R, RW, RW], gen_swiglu_bwd);
+static SWIGLU_SPLIT_FWD: KernelDef = KernelDef::generated("swiglu_split_fwd", &[R, RW], gen_swiglu_split_fwd);
+static SWIGLU_SPLIT_BWD: KernelDef =
+    KernelDef::generated("swiglu_split_bwd", &[R, R, RW], gen_swiglu_split_bwd);
 
 /// This module's kernels, for the precompile registry (`kernels::find_def`).
 pub(crate) static DEFS: &[&KernelDef] = &[&SWIGLU_FWD, &SWIGLU_BWD, &SWIGLU_SPLIT_FWD, &SWIGLU_SPLIT_BWD];

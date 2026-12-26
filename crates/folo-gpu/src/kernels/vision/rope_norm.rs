@@ -18,7 +18,7 @@ use crate::error::{GpuError, Result};
 use crate::kernels::gemm::check_dtype;
 use crate::kernels::layer_norm::{check_eps, check_storage_buf, check_u32_span};
 use crate::kernels::{check_storage_slots, emit_binds, prod, scalar_io};
-use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
+use crate::pipeline::{Access, KernelDef, Params, Spec};
 
 /// Allowed per-row reduction group widths for [`QK_RMSNORM_ROPE2D`].
 pub(crate) const ALLOWED_GRPS: [u32; 5] = [8, 16, 32, 64, 256];
@@ -48,11 +48,8 @@ pub struct QkRmsNormRope2dConfig {
 
 use Access::{Read as R, ReadWrite as RW};
 
-pub(super) static QK_RMSNORM_ROPE2D: KernelDef = KernelDef {
-    name: "qk_rmsnorm_rope2d",
-    storage: &[R, R, R, R, R, R, RW],
-    source: Source::Generated(gen_qk_rmsnorm_rope2d),
-};
+pub(super) static QK_RMSNORM_ROPE2D: KernelDef =
+    KernelDef::generated("qk_rmsnorm_rope2d", &[R, R, R, R, R, R, RW], gen_qk_rmsnorm_rope2d);
 
 fn gen_qk_rmsnorm_rope2d(spec: &Spec) -> String {
     let half = spec.is_f16();

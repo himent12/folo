@@ -15,7 +15,7 @@ use crate::kernels::{
     WGSL_CHAN_MERGE, WGSL_LANE_SUM, WGSL_MAIN_1D, check_buf, emit_binds, prod, strided, use_subgroups,
     vec_prelude, wg_chan_reduce, wg256_entry, wg256_reduce_sum_fn,
 };
-use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
+use crate::pipeline::{Access, KernelDef, Params, Spec};
 
 /// Max per-row units cached in per-thread registers (4 × 256).
 const VAR_ROW_CACHE_MAX: usize = 1024;
@@ -151,16 +151,10 @@ fn gen_var_cols(spec: &Spec) -> String {
     }
 }
 
-pub(super) static VAR_ROWS: KernelDef = KernelDef {
-    name: "reduce_var_rows",
-    storage: &[Access::Read, Access::ReadWrite],
-    source: Source::Generated(gen_var_rows),
-};
-pub(super) static VAR_COLS: KernelDef = KernelDef {
-    name: "reduce_var_cols",
-    storage: &[Access::Read, Access::ReadWrite],
-    source: Source::Generated(gen_var_cols),
-};
+pub(super) static VAR_ROWS: KernelDef =
+    KernelDef::generated("reduce_var_rows", &[Access::Read, Access::ReadWrite], gen_var_rows);
+pub(super) static VAR_COLS: KernelDef =
+    KernelDef::generated("reduce_var_cols", &[Access::Read, Access::ReadWrite], gen_var_cols);
 
 /// Fused variance over the middle dimension of dense f32 `[outer, r, inner]` (biased or Bessel-corrected).
 pub fn reduce_var(

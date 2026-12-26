@@ -100,13 +100,9 @@ rw_kernel!(
      \x20 Y[wi] = v0 | (v1 << 16u);\n}\n"
 );
 
-static COPY_ROWS: KernelDef = KernelDef {
-    name: "copy_rows",
-    storage: RW,
-    source: Source::Generated(|spec| {
-        format!("{}{}", vec_prelude(spec.get_bool("VEC4")), include_str!("../shaders/copy_rows.wgsl"))
-    }),
-};
+static COPY_ROWS: KernelDef = KernelDef::generated("copy_rows", RW, |spec| {
+    format!("{}{}", vec_prelude(spec.get_bool("VEC4")), include_str!("../shaders/copy_rows.wgsl"))
+});
 
 /// Coalesces a permutation: returns `(out dims, input stride per out dim)` with size-1 dims dropped and
 /// neighbouring contiguous dims merged.

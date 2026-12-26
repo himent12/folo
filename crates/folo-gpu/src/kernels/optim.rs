@@ -11,18 +11,13 @@ use crate::context::GpuContext;
 use crate::error::{GpuError, Result, shape_err};
 use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
 
-static OPTIM: KernelDef = KernelDef {
-    name: "optim",
-    storage: &[Access::ReadWrite, Access::Read, Access::ReadWrite, Access::ReadWrite],
-    source: Source::Generated(|s| {
-        format!("alias V = {};\n{}", vty(s.get_bool("VEC4")), include_str!("../shaders/optim.wgsl"))
-    }),
-};
-static UNSCALE: KernelDef = KernelDef {
-    name: "unscale_check",
-    storage: &[Access::ReadWrite, Access::ReadWrite],
-    source: Source::Generated(gen_unscale),
-};
+static OPTIM: KernelDef = KernelDef::generated(
+    "optim",
+    &[Access::ReadWrite, Access::Read, Access::ReadWrite, Access::ReadWrite],
+    |s| format!("alias V = {};\n{}", vty(s.get_bool("VEC4")), include_str!("../shaders/optim.wgsl")),
+);
+static UNSCALE: KernelDef =
+    KernelDef::generated("unscale_check", &[Access::ReadWrite, Access::ReadWrite], gen_unscale);
 
 fn vty(vec4: bool) -> &'static str {
     if vec4 { "vec4<f32>" } else { "f32" }

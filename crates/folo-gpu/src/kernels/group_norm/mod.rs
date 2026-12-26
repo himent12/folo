@@ -38,7 +38,7 @@ use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
 use crate::kernels::gemm::check_dtype;
-use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
+use crate::pipeline::{Access, KernelDef, Params, Spec};
 
 /// Max per-group units (`M / 4` when `VEC4`, else `M`) cached in per-thread registers (4 units × 256 threads).
 const GN_CACHE_MAX: usize = 1024;
@@ -78,66 +78,33 @@ pub struct FilmBuf<'a> {
 
 use Access::{Read as R, ReadWrite as RW};
 
-static GN_FWD: KernelDef = KernelDef {
-    name: "gn_fwd",
-    storage: &[R, R, R, RW, RW],
-    source: Source::Generated(|s| shader::gen_gn_fwd(s, false)),
-};
-static GN_FILM_FWD: KernelDef = KernelDef {
-    name: "gn_film_fwd",
-    storage: &[R, R, R, R, R, RW, RW],
-    source: Source::Generated(|s| shader::gen_gn_fwd(s, true)),
-};
-static GN_BWD_DX: KernelDef = KernelDef {
-    name: "gn_bwd_dx",
-    storage: &[R, R, R, R, RW],
-    source: Source::Generated(|s| shader::gen_gn_bwd_dx(s, false, false)),
-};
-static GN_ACT_BWD_DX: KernelDef = KernelDef {
-    name: "gn_act_bwd_dx",
-    storage: &[R, R, R, R, R, RW],
-    source: Source::Generated(|s| shader::gen_gn_bwd_dx(s, true, false)),
-};
-static GN_FILM_BWD_DX: KernelDef = KernelDef {
-    name: "gn_film_bwd_dx",
-    storage: &[R, R, R, R, R, R, R, RW],
-    source: Source::Generated(|s| shader::gen_gn_bwd_dx(s, true, true)),
-};
-static GN_BWD_DWB: KernelDef = KernelDef {
-    name: "gn_bwd_dwb",
-    storage: &[R, R, R, RW, RW],
-    source: Source::Generated(|s| shader::gen_gn_bwd_dwb(s, true, false)),
-};
-static GN_BWD_PARAM: KernelDef = KernelDef {
-    name: "gn_bwd_param",
-    storage: &[R, R, R, RW],
-    source: Source::Generated(|s| shader::gen_gn_bwd_dwb(s, false, false)),
-};
-static GN_ACT_BWD_DWB: KernelDef = KernelDef {
-    name: "gn_act_bwd_dwb",
-    storage: &[R, R, R, R, R, RW, RW],
-    source: Source::Generated(|s| shader::gen_gn_bwd_dwb(s, true, true)),
-};
-static GN_ACT_BWD_PARAM: KernelDef = KernelDef {
-    name: "gn_act_bwd_param",
-    storage: &[R, R, R, R, R, RW],
-    source: Source::Generated(|s| shader::gen_gn_bwd_dwb(s, false, true)),
-};
-static GN_FILM_BWD_NC: KernelDef = KernelDef {
-    name: "gn_film_bwd_nc",
-    storage: &[R, R, R, R, R, R, R, RW],
-    source: Source::Generated(shader::gen_gn_film_bwd_nc),
-};
-static GN_FILM_BWD_REDUCE_C: KernelDef = KernelDef {
-    name: "gn_film_bwd_reduce_c",
-    storage: &[R, RW, RW],
-    source: Source::Generated(shader::gen_gn_film_bwd_reduce_c),
-};
-static GN_FILM_BWD_REDUCE_NC: KernelDef = KernelDef {
-    name: "gn_film_bwd_reduce_nc",
-    storage: &[R, RW, RW],
-    source: Source::Generated(shader::gen_gn_film_bwd_reduce_nc),
-};
+static GN_FWD: KernelDef =
+    KernelDef::generated("gn_fwd", &[R, R, R, RW, RW], |s| shader::gen_gn_fwd(s, false));
+static GN_FILM_FWD: KernelDef =
+    KernelDef::generated("gn_film_fwd", &[R, R, R, R, R, RW, RW], |s| shader::gen_gn_fwd(s, true));
+static GN_BWD_DX: KernelDef =
+    KernelDef::generated("gn_bwd_dx", &[R, R, R, R, RW], |s| shader::gen_gn_bwd_dx(s, false, false));
+static GN_ACT_BWD_DX: KernelDef =
+    KernelDef::generated("gn_act_bwd_dx", &[R, R, R, R, R, RW], |s| shader::gen_gn_bwd_dx(s, true, false));
+static GN_FILM_BWD_DX: KernelDef = KernelDef::generated("gn_film_bwd_dx", &[R, R, R, R, R, R, R, RW], |s| {
+    shader::gen_gn_bwd_dx(s, true, true)
+});
+static GN_BWD_DWB: KernelDef =
+    KernelDef::generated("gn_bwd_dwb", &[R, R, R, RW, RW], |s| shader::gen_gn_bwd_dwb(s, true, false));
+static GN_BWD_PARAM: KernelDef =
+    KernelDef::generated("gn_bwd_param", &[R, R, R, RW], |s| shader::gen_gn_bwd_dwb(s, false, false));
+static GN_ACT_BWD_DWB: KernelDef = KernelDef::generated("gn_act_bwd_dwb", &[R, R, R, R, R, RW, RW], |s| {
+    shader::gen_gn_bwd_dwb(s, true, true)
+});
+static GN_ACT_BWD_PARAM: KernelDef = KernelDef::generated("gn_act_bwd_param", &[R, R, R, R, R, RW], |s| {
+    shader::gen_gn_bwd_dwb(s, false, true)
+});
+static GN_FILM_BWD_NC: KernelDef =
+    KernelDef::generated("gn_film_bwd_nc", &[R, R, R, R, R, R, R, RW], shader::gen_gn_film_bwd_nc);
+static GN_FILM_BWD_REDUCE_C: KernelDef =
+    KernelDef::generated("gn_film_bwd_reduce_c", &[R, RW, RW], shader::gen_gn_film_bwd_reduce_c);
+static GN_FILM_BWD_REDUCE_NC: KernelDef =
+    KernelDef::generated("gn_film_bwd_reduce_nc", &[R, RW, RW], shader::gen_gn_film_bwd_reduce_nc);
 
 /// This module's kernels, for the precompile registry (`kernels::find_def`).
 pub(crate) static DEFS: &[&KernelDef] = &[

@@ -8,7 +8,7 @@ use super::{UNARY_FN, check_buf, shape_numel, vec_prelude};
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{Result, shape_err};
-use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
+use crate::pipeline::{Access, KernelDef, Params, Spec};
 
 /// Elementwise unary operations (also used as fused activations).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -201,12 +201,9 @@ fn gen_bias_act(spec: &Spec) -> String {
 }
 
 use Access::{Read as R, ReadWrite as RW};
-static UNARY: KernelDef =
-    KernelDef { name: "unary", storage: &[R, RW], source: Source::Generated(gen_unary) };
-static BINARY: KernelDef =
-    KernelDef { name: "binary", storage: &[R, R, RW], source: Source::Generated(gen_binary) };
-static BIAS_ACT: KernelDef =
-    KernelDef { name: "bias_act", storage: &[R, R, RW], source: Source::Generated(gen_bias_act) };
+static UNARY: KernelDef = KernelDef::generated("unary", &[R, RW], gen_unary);
+static BINARY: KernelDef = KernelDef::generated("binary", &[R, R, RW], gen_binary);
+static BIAS_ACT: KernelDef = KernelDef::generated("bias_act", &[R, R, RW], gen_bias_act);
 
 /// Maximum rank after broadcasting dims are coalesced.
 pub const MAX_RANK: usize = 8;

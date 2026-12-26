@@ -10,7 +10,7 @@ use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
 use crate::kernels::gemm::check_dtype;
-use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
+use crate::pipeline::{Access, KernelDef, Params, Spec};
 
 /// Per-batch AdaLN parameter (`scale` or `shift`) view `[B, D]` with element `offset` and `row_stride`.
 ///
@@ -26,36 +26,18 @@ pub struct AdalnBuf<'a> {
 
 use Access::{Read as R, ReadWrite as RW};
 
-static NORM_ADALN_FWD: KernelDef = KernelDef {
-    name: "norm_adaln_fwd",
-    storage: &[R, R, R, R, R, RW, RW],
-    source: Source::Generated(|s| shader::gen_row_norm_fwd(s, true)),
-};
-static NORM_ADALN_BWD_DX: KernelDef = KernelDef {
-    name: "norm_adaln_bwd_dx",
-    storage: &[R, R, R, R, R, RW],
-    source: Source::Generated(|s| shader::gen_row_norm_bwd_dx(s, true)),
-};
-static NORM_ADALN_BWD_AC: KernelDef = KernelDef {
-    name: "norm_adaln_bwd_ac",
-    storage: &[R, R, R, RW, RW],
-    source: Source::Generated(|s| shader::gen_adaln_bwd_ac(s, true)),
-};
-static NORM_ADALN_BWD_AC1: KernelDef = KernelDef {
-    name: "norm_adaln_bwd_ac1",
-    storage: &[R, R, R, RW],
-    source: Source::Generated(|s| shader::gen_adaln_bwd_ac(s, false)),
-};
-static NORM_ADALN_BWD_MOD: KernelDef = KernelDef {
-    name: "norm_adaln_bwd_mod",
-    storage: &[R, R, R, R, RW, RW],
-    source: Source::Generated(shader::gen_adaln_bwd_mod_finish),
-};
-static NORM_ADALN_BWD_WB: KernelDef = KernelDef {
-    name: "norm_adaln_bwd_wb",
-    storage: &[R, R, R, RW, RW],
-    source: Source::Generated(shader::gen_adaln_bwd_wb_finish),
-};
+static NORM_ADALN_FWD: KernelDef =
+    KernelDef::generated("norm_adaln_fwd", &[R, R, R, R, R, RW, RW], |s| shader::gen_row_norm_fwd(s, true));
+static NORM_ADALN_BWD_DX: KernelDef =
+    KernelDef::generated("norm_adaln_bwd_dx", &[R, R, R, R, R, RW], |s| shader::gen_row_norm_bwd_dx(s, true));
+static NORM_ADALN_BWD_AC: KernelDef =
+    KernelDef::generated("norm_adaln_bwd_ac", &[R, R, R, RW, RW], |s| shader::gen_adaln_bwd_ac(s, true));
+static NORM_ADALN_BWD_AC1: KernelDef =
+    KernelDef::generated("norm_adaln_bwd_ac1", &[R, R, R, RW], |s| shader::gen_adaln_bwd_ac(s, false));
+static NORM_ADALN_BWD_MOD: KernelDef =
+    KernelDef::generated("norm_adaln_bwd_mod", &[R, R, R, R, RW, RW], shader::gen_adaln_bwd_mod_finish);
+static NORM_ADALN_BWD_WB: KernelDef =
+    KernelDef::generated("norm_adaln_bwd_wb", &[R, R, R, RW, RW], shader::gen_adaln_bwd_wb_finish);
 
 pub(super) static ADALN_DEFS: &[&KernelDef] = &[
     &NORM_ADALN_FWD,

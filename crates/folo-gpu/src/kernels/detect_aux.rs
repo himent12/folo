@@ -16,7 +16,7 @@ use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result, shape_err};
 use crate::kernels::gemm::check_dtype;
-use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
+use crate::pipeline::{Access, KernelDef, Params, Spec};
 
 use Access::{Read as R, ReadWrite as RW};
 
@@ -370,28 +370,15 @@ fn gen_aux_reduce(spec: &Spec) -> String {
     s
 }
 
-static IOU_FWD: KernelDef = KernelDef {
-    name: "det_iou_fwd",
-    storage: &[R, R, R, R, R, RW],
-    source: Source::Generated(|spec| gen_iou(spec, false)),
-};
-static IOU_BWD: KernelDef = KernelDef {
-    name: "det_iou_bwd",
-    storage: &[R, R, R, R, R, R, R, RW],
-    source: Source::Generated(|spec| gen_iou(spec, true)),
-};
-static GOLSD_FWD: KernelDef = KernelDef {
-    name: "det_golsd_fwd",
-    storage: &[R, R, R, R, RW],
-    source: Source::Generated(|spec| gen_golsd(spec, false)),
-};
-static GOLSD_BWD: KernelDef = KernelDef {
-    name: "det_golsd_bwd",
-    storage: &[R, R, R, R, R, R, RW],
-    source: Source::Generated(|spec| gen_golsd(spec, true)),
-};
-static AUX_REDUCE: KernelDef =
-    KernelDef { name: "det_aux_reduce", storage: &[R, R, RW], source: Source::Generated(gen_aux_reduce) };
+static IOU_FWD: KernelDef =
+    KernelDef::generated("det_iou_fwd", &[R, R, R, R, R, RW], |spec| gen_iou(spec, false));
+static IOU_BWD: KernelDef =
+    KernelDef::generated("det_iou_bwd", &[R, R, R, R, R, R, R, RW], |spec| gen_iou(spec, true));
+static GOLSD_FWD: KernelDef =
+    KernelDef::generated("det_golsd_fwd", &[R, R, R, R, RW], |spec| gen_golsd(spec, false));
+static GOLSD_BWD: KernelDef =
+    KernelDef::generated("det_golsd_bwd", &[R, R, R, R, R, R, RW], |spec| gen_golsd(spec, true));
+static AUX_REDUCE: KernelDef = KernelDef::generated("det_aux_reduce", &[R, R, RW], gen_aux_reduce);
 
 /// This module's kernels, for the precompile registry (`kernels::find_def`).
 pub(crate) static DEFS: &[&KernelDef] = &[&IOU_FWD, &IOU_BWD, &GOLSD_FWD, &GOLSD_BWD, &AUX_REDUCE];
