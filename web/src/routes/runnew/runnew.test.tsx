@@ -358,19 +358,45 @@ describe('New run form bindings, validation, and Summary sheet', () => {
     expect([q<HTMLInputElement>('input', slider('Mosaic'))!.value, q<HTMLInputElement>('input', slider('Colour jitter (saturation)'))!.value, qa('.aug-line.wide-only .changed', target).length]).toEqual(['1', '0.7', 0]);
     typeIn(q<HTMLInputElement>('input#epochs', target)!, '8');
     expect(q<HTMLInputElement>('input#close', target)!.value).toBe('4');
+    expect([qa('.aug-line.wide-only .changed', target).length, q('.aug-line.phone-only', target)?.textContent?.trim()]).toEqual([0, 'All 7 settings at their defaults']);
 
-    const dlg = q<HTMLDialogElement>('dialog', target)!;
+    // Restored short-epoch draft: clicking Defaults must keep autoCloseMosaic(epochs), not jump to 10 and break validation.
+    resetSubcase();
+    saveDraft(makeDraft({ server: 'mock', query: '', datasetId: 'ds_shapes', epochs: 5, augment: { ...DEFAULT_AUGMENT, mosaic: 0.5, hsv: [...DEFAULT_AUGMENT.hsv], close_mosaic: 2 }, closeEdited: false, augOpen: true }));
+    const restored = await openRunNew({ stubRouterGo: true, clearSession: false });
+    expect([q<HTMLInputElement>('input#epochs', restored.target)!.value, q<HTMLInputElement>('input#close', restored.target)!.value]).toEqual(['5', '2']);
+    click(btn(q('#sec-aug .aug-actions', restored.target)!, 'Defaults'));
+    expect([
+      q<HTMLInputElement>('input#close', restored.target)!.value,
+      q('#close-error', restored.target),
+      q<HTMLButtonElement>('.summary button[type="submit"]', restored.target)!.disabled,
+      qa('.aug-line.wide-only .changed', restored.target).length,
+      q('.aug-line.phone-only', restored.target)?.textContent?.trim(),
+    ]).toEqual(['2', null, false, 0, 'All 7 settings at their defaults']);
+    const restoredSent = (await start(restored.api, restored.target)).augment;
+    expect([restoredSent.mosaic, restoredSent.close_mosaic]).toEqual([1, 2]);
+    await until(() => !q<HTMLButtonElement>('.summary button[type="submit"]', restored.target)?.disabled, 'restored submit idle');
+    typeIn(q<HTMLInputElement>('input#epochs', restored.target)!, '100');
+    expect([q<HTMLInputElement>('input#close', restored.target)!.value, qa('.aug-line.wide-only .changed', restored.target).length]).toEqual(['10', 0]);
+    typeIn(q<HTMLInputElement>('input#epochs', restored.target)!, '0');
+    click(btn(q('#sec-aug .aug-actions', restored.target)!, 'Defaults'));
+    typeIn(q<HTMLInputElement>('input#epochs', restored.target)!, '5');
+    expect([q<HTMLInputElement>('input#close', restored.target)!.value, q('#close-error', restored.target)]).toEqual(['2', null]);
+    resetSubcase();
+    const { target: tSheet } = await open();
+
+    const dlg = q<HTMLDialogElement>('dialog', tSheet)!;
     expect(dlg.open).toBe(false);
-    click(q<HTMLButtonElement>('.dock-est', target)!); expect(dlg.open).toBe(true);
+    click(q<HTMLButtonElement>('.dock-est', tSheet)!); expect(dlg.open).toBe(true);
     click(btn(dlg, 'Keep editing')); expect(dlg.open).toBe(false);
-    click(q<HTMLButtonElement>('.dock-est', target)!);
+    click(q<HTMLButtonElement>('.dock-est', tSheet)!);
     click(qa<HTMLButtonElement>('.rv', dlg).find((b) => q('.rv-k', b)?.textContent === 'Epochs')!);
     expect(dlg.open).toBe(false);
 
-    const rail = q<HTMLButtonElement>('.summary button.steps', target)!;
+    const rail = q<HTMLButtonElement>('.summary button.steps', tSheet)!;
     click(rail);
     expect([!!document.getElementById('rail-steps-why'), !!document.getElementById('sheet-steps-why')]).toEqual([true, true]);
-    click(q<HTMLButtonElement>('dialog button.steps', target)!);
+    click(q<HTMLButtonElement>('dialog button.steps', tSheet)!);
     expect([document.getElementById('rail-steps-why'), rail.getAttribute('aria-expanded')]).toEqual([null, 'false']);
   });
 });
