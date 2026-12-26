@@ -64,16 +64,14 @@ export const PRESET_DEFAULTS: Record<RlPreset, { iterations: number; episodesPer
   sota: { iterations: 40, episodesPerEnv: 6, dynaRounds: 4, horizon: 10, adaptEpochs: 3 },
 };
 
-export const isRlTerminal = (status: RlRunStatus): status is 'done' | 'failed' | 'stopped' =>
+export const isRlTerminal = (status: RlRunStatus | RlRunPhase): status is 'done' | 'failed' | 'stopped' =>
   status === 'done' || status === 'failed' || status === 'stopped';
 
 /** Maps an SSE `StatusEvent.status` (`RunStatus | RlRunStatus`) onto `RlRunStatus`. */
 export function mapRlEventStatus(status: RunStatus | RlRunStatus): RlRunStatus {
-  if (status === 'completed' || status === 'done') return 'done';
-  if (status === 'failed') return 'failed';
-  if (status === 'stopped') return 'stopped';
-  if (status === 'queued') return 'queued';
-  return 'running';
+  if (status === 'completed') return 'done';
+  if (status === 'stopping') return 'running';
+  return status === 'queued' || isRlTerminal(status) ? status : 'running';
 }
 
 /** Reconciles RL iteration histories, deduplicating by `iteration` and sorting ascending. */
@@ -89,12 +87,11 @@ export function mergeRlIterations(
 }
 
 export function rlRunBadgeState(run: Pick<RlRun, 'status' | 'phase'>): OwnStatus {
-  if (run.status === 'done') return { status: 'completed', label: 'Done' };
-  if (run.status === 'failed') return { status: 'failed', label: 'Failed' };
-  if (run.status === 'stopped') return { status: 'stopped', label: 'Stopped' };
-  if (run.status === 'queued') return { status: 'queued', label: 'Queued' };
+  if (isRlTerminal(run.status) || run.status === 'queued') {
+    return { status: run.status === 'done' ? 'completed' : run.status, label: PHASE_LABEL[run.status] };
+  }
   const label =
-    run.phase === 'queued' || run.phase === 'done' || run.phase === 'failed' || run.phase === 'stopped'
+    run.phase === 'queued' || isRlTerminal(run.phase)
       ? 'Running'
       : PHASE_LABEL[run.phase];
   return { status: 'running', label };

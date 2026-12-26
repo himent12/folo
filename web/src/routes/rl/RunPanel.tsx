@@ -5,10 +5,8 @@ import { hub } from '$lib/api/index';
 import type { RlBaseModel, RlEnv, RlPreset, RlRun, SystemInfo } from '$lib/api/types';
 import { count, num } from '$lib/format';
 import Badge from '$lib/ui/Badge';
-import Button from '$lib/ui/Button';
 import ErrorState from '$lib/ui/ErrorState';
 import Field from '$lib/ui/Field';
-import Gate from '$lib/ui/Gate';
 import Input from '$lib/ui/Input';
 import Meta from '$lib/ui/Meta';
 import Panel from '$lib/ui/Panel';
@@ -16,6 +14,7 @@ import Segmented from '$lib/ui/Segmented';
 import Select from '$lib/ui/Select';
 import Switch from '$lib/ui/Switch';
 import { toast } from '$lib/ui/toast';
+import { SubmitAction, formRequest } from './Controls';
 import LiveRunMonitor from './LiveRunMonitor';
 import { BASE_KIND_LABEL, PRESET_DEFAULTS } from './state';
 
@@ -25,12 +24,24 @@ const PRESET_OPTIONS: { value: RlPreset; label: string }[] = [
   { value: 'sota', label: 'SOTA' },
 ];
 
-const parseIntPos = (s: string | number, fallback: number, min = 1, max = 500) => {
-  const raw = String(s ?? '').trim();
-  if (!raw) return fallback;
-  const n = Number(raw);
-  return Number.isInteger(n) && n >= min && n <= max ? n : fallback;
-};
+// Use the same bounds in the input and request. Invalid entries fall back to Balanced.
+function presetField(key: keyof typeof PRESET_DEFAULTS.balanced, id: string, label: string, min: number, max: number, hint?: string) {
+  const fallback = PRESET_DEFAULTS.balanced[key];
+  const value = signal<string | number>(String(fallback));
+  return {
+    apply: (preset: RlPreset) => value.set(String(PRESET_DEFAULTS[preset][key])),
+    read() {
+      const raw = String(value.peek() ?? '').trim();
+      const n = Number(raw);
+      return raw && Number.isInteger(n) && n >= min && n <= max ? n : fallback;
+    },
+    input: () => (
+      <Field label={label} for={id} hint={hint}>
+        <Input id={id} type="number" min={min} max={max} bind:value={value} />
+      </Field>
+    ),
+  };
+}
 
 export default function RunPanel(props: {
   baseModel: RlBaseModel | null;
@@ -44,15 +55,15 @@ export default function RunPanel(props: {
 }) {
   const runName = signal('');
   const preset = signal<RlPreset>('balanced');
-  const iterations = signal<string | number>(String(PRESET_DEFAULTS.balanced.iterations));
-  const episodesPerEnv = signal<string | number>(String(PRESET_DEFAULTS.balanced.episodesPerEnv));
-  const dynaRounds = signal<string | number>(String(PRESET_DEFAULTS.balanced.dynaRounds));
-  const horizon = signal<string | number>(String(PRESET_DEFAULTS.balanced.horizon));
-  const adaptEpochs = signal<string | number>(String(PRESET_DEFAULTS.balanced.adaptEpochs));
+  const iterations = presetField('iterations', 'rl-iters', 'Iterations', 1, 500);
+  const episodes = presetField('episodesPerEnv', 'rl-eps', 'Episodes / env', 1, 64);
+  const dyna = presetField('dynaRounds', 'rl-dyna', 'Dyna rounds', 1, 100);
+  const horizon = presetField('horizon', 'rl-horizon', 'Horizon', 1, 64);
+  const adapt = presetField('adaptEpochs', 'rl-adapt', 'Adapt epochs', 0, 50, 'Dynamics warm-up before RL.');
+  const fields = [iterations, episodes, dyna, horizon];
   const device = signal('auto');
   const ranked = signal(false);
-  const starting = signal(false);
-  const startErr = signal<unknown>(null);
+  const { busy, error, submit } = formRequest();
 
   const needsAdapt = computed(() => !!props.baseModel && (props.baseModel.kind === 'detect' || props.baseModel.kind === 'world'));
   const deviceOptions = computed(() => {
@@ -62,12 +73,8 @@ export default function RunPanel(props: {
 
   function applyPreset(next: RlPreset) {
     preset.set(next);
-    const d = PRESET_DEFAULTS[next];
-    iterations.set(String(d.iterations));
-    episodesPerEnv.set(String(d.episodesPerEnv));
-    dynaRounds.set(String(d.dynaRounds));
-    horizon.set(String(d.horizon));
-    adaptEpochs.set(String(d.adaptEpochs));
+    for (const field of fields) field.apply(next);
+    adapt.apply(next);
   }
 
   const gateReason = computed(() =>
@@ -77,32 +84,25 @@ export default function RunPanel(props: {
       : null,
   );
 
-  async function launch() {
+  function launch() {
     const base = props.baseModel;
-    if (!base || gateReason.peek() || starting.peek()) return;
-    starting.set(true);
-    startErr.set(null);
-    try {
-      const run = await hub.api.createRlRun({
-        name: runName.peek().trim() || null,
-        base_model_id: base.id,
-        env_ids: props.selectedEnvs.map((e) => e.id),
-        preset: preset.peek(),
-        iterations: parseIntPos(iterations.peek(), 20, 1, 500),
-        episodes_per_env: parseIntPos(episodesPerEnv.peek(), 4, 1, 64),
-        dyna_rounds: parseIntPos(dynaRounds.peek(), 2, 1, 100),
-        horizon: parseIntPos(horizon.peek(), 6, 1, 64),
-        adapt_epochs: needsAdapt.peek() ? parseIntPos(adaptEpochs.peek(), 2, 0, 50) : 0,
-        device: device.peek(),
-        ranked: ranked.peek(),
-      });
+    if (!base || gateReason.peek()) return;
+    void submit(() => hub.api.createRlRun({
+      name: runName.peek().trim() || null,
+      base_model_id: base.id,
+      env_ids: props.selectedEnvs.map((e) => e.id),
+      preset: preset.peek(),
+      iterations: iterations.read(),
+      episodes_per_env: episodes.read(),
+      dyna_rounds: dyna.read(),
+      horizon: horizon.read(),
+      adapt_epochs: needsAdapt.peek() ? adapt.read() : 0,
+      device: device.peek(),
+      ranked: ranked.peek(),
+    }), (run) => {
       props.onStarted(run);
       toast.success('RL training started', `${run.name} across ${count(run.env_ids.length, 'environment')}.`);
-    } catch (err) {
-      startErr.set(err);
-    } finally {
-      starting.set(false);
-    }
+    });
   }
 
   return (
@@ -140,52 +140,20 @@ export default function RunPanel(props: {
           </div>
 
           <div class="num-grid">
-            <Field label="Iterations" for="rl-iters">
-              <Input id="rl-iters" type="number" min={1} max={500} bind:value={iterations} />
-            </Field>
-            <Field label="Episodes / env" for="rl-eps">
-              <Input id="rl-eps" type="number" min={1} max={64} bind:value={episodesPerEnv} />
-            </Field>
-            <Field label="Dyna rounds" for="rl-dyna">
-              <Input id="rl-dyna" type="number" min={1} max={100} bind:value={dynaRounds} />
-            </Field>
-            <Field label="Horizon" for="rl-horizon">
-              <Input id="rl-horizon" type="number" min={1} max={64} bind:value={horizon} />
-            </Field>
-            {needsAdapt.get() ? (
-              <Field label="Adapt epochs" for="rl-adapt" hint="Dynamics warm-up before RL.">
-                <Input id="rl-adapt" type="number" min={0} max={50} bind:value={adaptEpochs} />
-              </Field>
-            ) : null}
+            {fields.map((field) => field.input())}
+            {needsAdapt.get() ? adapt.input() : null}
           </div>
 
           <div class="launch-foot">
             <Switch
               label="Ranked imagined-action optimization"
               hint="Rank competing imagined rollouts from shared replay states."
-              checked={ranked.get()}
-              onchange={(on) => ranked.set(on)}
+              bind:checked={ranked}
             />
-            <div class="launch-cta">
-              <Gate reason={gateReason.get()}>
-                {(reason) => (
-                  <Button
-                    variant="primary"
-                    icon={Play}
-                    loading={starting.get()}
-                    disabled={!!reason()}
-                    aria-describedby={reason()}
-                    onclick={() => void launch()}
-                  >
-                    Start RL training
-                  </Button>
-                )}
-              </Gate>
-              {gateReason.get() ? <span class="gate-why">{gateReason.get()}</span> : null}
-            </div>
+            <SubmitAction icon={Play} busy={busy.get()} reason={gateReason.get()} submit={launch} label="Start RL training" />
           </div>
 
-          {startErr.get() ? <ErrorState error={startErr.get()} title="Could not start RL training" compact /> : null}
+          {error.get() ? <ErrorState error={error.get()} title="Could not start RL training" compact /> : null}
         </div>
       </Panel>
 
@@ -205,7 +173,5 @@ css`
   .cfg-row { display: grid; grid-template-columns: auto minmax(180px, 1fr) minmax(180px, 1fr); gap: var(--space-3); align-items: end; }
   .num-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: var(--space-3); }
   .launch-foot { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--space-4); padding-top: var(--space-2); border-top: 1px solid var(--line-subtle); }
-  .launch-cta { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-3); }
-  .gate-why { font-size: var(--type-sm-size); color: var(--text-tertiary); }
   @media (max-width: 1023px) { .cfg-row { grid-template-columns: minmax(0, 1fr); } }
 `;
