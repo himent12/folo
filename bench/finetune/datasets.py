@@ -6,13 +6,18 @@ import argparse, hashlib, json, shutil, sys, tempfile, urllib.request, xml.etree
 from dataclasses import dataclass
 from pathlib import Path
 
-_BENCH = str(Path(__file__).resolve().parents[1])
-if _BENCH not in sys.path:
-    sys.path.insert(0, _BENCH)
-
-from _common import sha256_file  # noqa: E402,F401
-
 IMAGE_EXTS, SPLITS, USER_AGENT = (".jpg", ".jpeg", ".png", ".bmp", ".webp"), ("train", "val", "test"), "folo-bench-finetune/1"
+
+
+def sha256_file(path: str | Path) -> str:
+    """Compute the lowercase hex SHA-256 digest of a file using streaming reads (Python 3.10+, standalone pod safe)."""
+    h = hashlib.sha256()
+    with Path(path).open("rb") as f:
+        while chunk := f.read(1 << 20):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 ULTRALYTICS_ASSETS = "https://github.com/ultralytics/assets/releases/download/v0.0.0"
 BCCD_COMMIT = "d272fb14cdff6e473fafeeeba32aba5f560e9e43"
 _UL_NOTES = "hosted by Ultralytics; train / val only, so scores are on val"

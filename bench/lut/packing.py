@@ -32,17 +32,23 @@ def build_safetensors(meta: dict, entries: list[tuple[str, str, list[int], bytes
 
 
 def write_safetensors(path: Path, meta: dict, tensors: dict[str, np.ndarray], *, key=None, exclusive: bool = False) -> None:
-    """Write a mapping of NumPy arrays (`F16`/`F32`/`U8`) into a safetensors file."""
-    entries = []
-    for name in sorted(tensors, key=key):
-        arr = np.ascontiguousarray(tensors[name])
-        entries.append((name, DTYPE_TO_TAG[arr.dtype], list(arr.shape), arr.tobytes()))
-    buf = build_safetensors(meta, entries)
-    if exclusive:
-        with path.open("xb") as f:
-            f.write(buf)
-    else:
-        path.write_bytes(buf)
+    """Stream a mapping of NumPy arrays (`F16`/`F32`/`U8`) into a safetensors file without buffering a full copy."""
+    names = sorted(tensors, key=key)
+    header: dict[str, object] = {"__metadata__": meta}
+    offset = 0
+    for name in names:
+        arr = tensors[name]
+        header[name] = {"dtype": DTYPE_TO_TAG[arr.dtype], "shape": list(arr.shape), "data_offsets": [offset, offset + arr.nbytes]}
+        offset += arr.nbytes
+    js = json.dumps(header, ensure_ascii=False, separators=(",", ":")).encode()
+    js += b" " * (-len(js) % 8)
+    with path.open("xb" if exclusive else "wb") as f:
+        f.write(struct.pack("<Q", len(js)))
+        f.write(js)
+        for name in names:
+            arr = np.ascontiguousarray(tensors[name])
+            if arr.nbytes:
+                f.write(memoryview(arr.ravel()).cast("B"))
 
 
 def is_depthwise(weight) -> bool:

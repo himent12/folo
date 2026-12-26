@@ -8,7 +8,7 @@ touching `val2017` or an optional val blocklist is refused unless `--allow-val` 
 
 from __future__ import annotations
 
-import argparse, json, math, os, struct, sys, time, uuid
+import argparse, contextlib, json, math, os, struct, sys, time, uuid
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -224,11 +224,16 @@ class FvfmWriter:
         return meta
 
     def abort(self) -> None:
-        if not self._closed:
-            self._fh.close(); self._closed = True
-        for p in (self._bin_tmp, self._meta_tmp):
-            p.unlink(missing_ok=True)
-        self._release_lock()
+        try:
+            if not self._closed:
+                self._closed = True
+                with contextlib.suppress(OSError):
+                    self._fh.close()
+            for p in (self._bin_tmp, self._meta_tmp):
+                with contextlib.suppress(OSError):
+                    p.unlink(missing_ok=True)
+        finally:
+            self._release_lock()
 
 
 def read_fvfm_record(bank_dir: Path, slot: int) -> np.ndarray:
@@ -236,7 +241,8 @@ def read_fvfm_record(bank_dir: Path, slot: int) -> np.ndarray:
     meta = read_json(Path(bank_dir) / "meta.json")
     if meta.get("version") != 1 or meta.get("dtype") != "i8" or meta.get("layout") != "hwc":
         raise ValueError(f"Unsupported .fvfm metadata in {bank_dir}")
-    if not (0 <= slot < (count := int(meta["count"]))):
+    count = int(meta["count"])
+    if not (0 <= slot < count):
         raise IndexError(f"Slot {slot} out of range [0, {count})")
     rec_bytes = int(meta["record_bytes"])
     with (Path(bank_dir) / "features.bin").open("rb") as f:

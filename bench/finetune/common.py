@@ -2,17 +2,33 @@
 
 from __future__ import annotations
 
-import json, os, statistics, subprocess, sys, time
+import argparse, contextlib, json, os, shutil, statistics, subprocess, tempfile, time
 from dataclasses import dataclass
 from pathlib import Path
 
-_BENCH = str(Path(__file__).resolve().parents[1])
-if _BENCH not in sys.path:
-    sys.path.insert(0, _BENCH)
-
-from _common import cli, link_or_copy, write_json_atomic as _write_json_atomic  # noqa: E402,F401
-
 TOOLS, VARIANTS, RESULT_VERSION = ("folo", "ultralytics"), ("pretrained", "scratch", "holdout"), 1
+
+
+def cli(spec, desc: str | None = None, argv: list[str] | None = None, *, raw: bool = False):
+    """Build an ArgumentParser from `spec` and parse `argv` (standalone pod safe)."""
+    kw = {"formatter_class": argparse.RawDescriptionHelpFormatter} if raw else {}
+    ap = argparse.ArgumentParser(description=desc, **kw)
+    for item in spec:
+        flags, opt = (item, {}) if isinstance(item, str) else item
+        ap.add_argument(*(flags if isinstance(flags, tuple) else (flags,)), **opt)
+    return ap.parse_args(argv)
+
+
+def link_or_copy(src: str | Path, dst: str | Path, *, copy_meta: bool = False) -> None:
+    """Hardlink `src` to `dst`, falling back to copying if hardlinking fails."""
+    dst_p = Path(dst)
+    if dst_p.exists() or dst_p.is_symlink():
+        return
+    dst_p.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.link(src, dst_p)
+    except OSError:
+        (shutil.copy2 if copy_meta else shutil.copyfile)(src, dst_p)
 
 
 @dataclass(frozen=True)
@@ -57,7 +73,24 @@ def parse_seeds(text: str) -> list[int]:
 
 
 def write_json_atomic(path: Path, obj) -> None:
-    _write_json_atomic(path, obj, indent=2, trailing_nl=True, chmod=0o644, replace=os.replace)
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(p.parent), prefix=f".{p.name}.", suffix=".tmp")
+    handle = None
+    try:
+        handle = os.fdopen(fd, "w", encoding="utf-8", newline="\n")
+        with handle:
+            json.dump(obj, handle, indent=2)
+            handle.write("\n")
+        os.chmod(tmp_name, 0o644)
+        os.replace(tmp_name, p)
+    except BaseException:
+        if handle is None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        with contextlib.suppress(OSError):
+            Path(tmp_name).unlink(missing_ok=True)
+        raise
 
 
 def run_folo_val(folo: str, model: str | Path, data_dir: Path, split: str, det_path: Path, device: str, extra: tuple[str, ...] = ()) -> dict:

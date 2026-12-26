@@ -5,10 +5,10 @@ from __future__ import annotations
 import argparse, json, os, platform, shutil, subprocess, sys, time, urllib.request
 from pathlib import Path
 
-_HERE = Path(__file__).resolve().parent
-sys.path[:0] = [str(p) for p in (_HERE, _HERE.parent) if str(p) not in sys.path]
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
 
-from _common import isolate_ultralytics as _isolate_ultralytics  # noqa: E402
 import common, datasets, scorer  # noqa: E402
 
 ASSETS_URL = "https://github.com/ultralytics/assets/releases/download/v8.4.0"
@@ -18,10 +18,26 @@ os.environ["YOLO_AUTOINSTALL"] = "false"
 
 def isolate_ultralytics(work_dir: Path, weights: Path) -> None:
     """Confine Ultralytics to `work_dir` and pre-stage `yolo26n.pt` in its weights dir when used."""
+    assert "ultralytics" not in sys.modules, "isolate_ultralytics() must run before ultralytics is imported"
     (work_dir / "weights").mkdir(parents=True, exist_ok=True)
     if weights.name == "yolo26n.pt" and not (work_dir / "weights" / "yolo26n.pt").is_file():
         shutil.copyfile(weights, work_dir / "weights" / "yolo26n.pt")
-    _isolate_ultralytics(work_dir)
+    os.environ["YOLO_CONFIG_DIR"] = str(work_dir / "ultralytics-config")
+    import ultralytics.utils as uu
+    from ultralytics.utils import SETTINGS
+
+    for k, v in {
+        "weights_dir": str(work_dir / "weights"), "runs_dir": str(work_dir / "runs"),
+        "datasets_dir": str(work_dir / "datasets"),
+        **dict.fromkeys(("sync", "clearml", "comet", "dvc", "mlflow", "raytune", "tensorboard", "wandb"), False),
+    }.items():
+        dict.__setitem__(SETTINGS, k, v)
+    uu.WEIGHTS_DIR, uu.RUNS_DIR = work_dir / "weights", work_dir / "runs"
+    try:
+        from ultralytics.utils.events import events
+        events.enabled = False
+    except Exception:
+        pass
 
 
 def ensure_weights(path: Path, download: bool) -> str:

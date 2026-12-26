@@ -86,7 +86,9 @@ def edges(a):
 
 def targets(a):
     mask = a[:, 1].astype(np.int32)
-    fraction = sum(((mask >> k) & 1) * np.float32(.1) for k in range(10))
+    fraction = np.zeros(len(mask), np.float32)
+    for k in range(10):
+        fraction += ((mask >> k) & 1) * .1
     return np.column_stack((fraction, mask & 1, (mask >> 5) & 1, a[:, 2])).astype("f")
 
 
@@ -165,7 +167,10 @@ def train(directory, is_edge):
 
 def emit(score, edge):
     """Keep only the mean-quality output and the shared edge output."""
-    literal = lambda v: (t := str(np.float32(v))) if ("." in t or "e" in t) else t + ".0"
+    def literal(v):
+        t = str(np.float32(v))
+        return t if "." in t or "e" in t else t + ".0"
+
     fmt = lambda x, w, sp: [" " * sp + ", ".join(map(literal, x[i:i + w])) + "," for i in range(0, len(x), w)]
 
     def rows(name, params):
@@ -201,8 +206,9 @@ def main():
     else:
         if args.output.exists():
             parser.error("output file already exists")
+        text = emit(train(args.directory, False), train(args.directory, True))
         with args.output.open("x", encoding="utf-8", newline="\n") as f:
-            f.write(emit(train(args.directory, False), train(args.directory, True)))
+            f.write(text)
 
 
 if __name__ == "__main__":

@@ -165,6 +165,21 @@ class TestLutFrontier(TempDirCase):
         for k in ("backbone.hyper.pe.conv.weight", "backbone.area_attn.pe.conv.weight", "head.fdr.cls_proj.weight"):
             self.assertEqual(init_t[k].dtype, np.float16)
 
+    def test_write_safetensors_streams_noncontiguous_empty_and_exclusive(self):
+        meta = {"folo.format": "1"}
+        noncontig = np.arange(12, dtype="<f4").reshape(3, 4).T
+        self.assertFalse(noncontig.flags["C_CONTIGUOUS"])
+        tensors = {"b": noncontig, "a": np.empty(0, dtype="u1"), "c": np.array([1.0, -2.5], dtype="<f2")}
+        out = self.root / "streamed.safetensors"
+        packing.write_safetensors(out, meta, tensors, exclusive=True)
+        expected = packing.build_safetensors(meta, [
+            (k, packing.DTYPE_TO_TAG[tensors[k].dtype], list(tensors[k].shape), np.ascontiguousarray(tensors[k]).tobytes())
+            for k in sorted(tensors)
+        ])
+        self.assertEqual(out.read_bytes(), expected)
+        with self.assertRaises(FileExistsError):
+            packing.write_safetensors(out, meta, tensors, exclusive=True)
+
 
 if __name__ == "__main__":
     unittest.main()

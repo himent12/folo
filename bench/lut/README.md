@@ -2,8 +2,9 @@
 
 This is an offline, lossy conversion of a fused F16 COCO detector. It reduces
 download size. Every convolution still sees the original number of channels
-and the model uses ordinary F16 or F32 arithmetic after loading. For the byte
-layout and loader checks see [FORMAT.md](../../docs/FORMAT.md#packed-detector-weights).
+and the model uses ordinary F16 or F32 arithmetic after loading. Shared
+safetensors I/O and LUT1 bit-stream packing/unpacking live in [packing.py](packing.py).
+For the byte layout and loader checks see [FORMAT.md](../../docs/FORMAT.md#packed-detector-weights).
 
 ## Run on a Colab GPU
 

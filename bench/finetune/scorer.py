@@ -2,14 +2,8 @@
 
 from __future__ import annotations
 
-import importlib, json, sys
+import contextlib, importlib, io, json, sys
 from pathlib import Path
-
-_BENCH = str(Path(__file__).resolve().parents[1])
-if _BENCH not in sys.path:
-    sys.path.insert(0, _BENCH)
-
-from _common import load_coco_quiet, run_cocoeval_quiet  # noqa: E402
 
 NEEDS = ("numpy", "pycocotools.coco", "pycocotools.cocoeval")
 _METRIC_KEYS = ("ap", "ap50", "ap75", "ap_small", "ap_medium", "ap_large", "ar1", "ar10", "ar100", "ar_small", "ar_medium", "ar_large")
@@ -72,7 +66,15 @@ def score(gt: dict, dets: list[dict]) -> dict:
             "images_without_detections": len({im["id"] for im in gt["images"]} - {d["image_id"] for d in dets}), "inverted_boxes": inverted}
     if not dets:
         return {**dict.fromkeys(_METRIC_KEYS, 0.0), **base}
-    ev = run_cocoeval_quiet(load_coco_quiet(gt), [dict(d) for d in dets])
+    from pycocotools.coco import COCO
+    from pycocotools.cocoeval import COCOeval
+
+    with contextlib.redirect_stdout(io.StringIO()):
+        coco_gt = COCO()
+        coco_gt.dataset = gt
+        coco_gt.createIndex()
+        ev = COCOeval(coco_gt, coco_gt.loadRes([dict(d) for d in dets]), "bbox")
+        ev.evaluate(); ev.accumulate(); ev.summarize()
     return {**{k: (float(v) if v >= 0 else None) for k, v in zip(_METRIC_KEYS, ev.stats)}, **base}
 
 

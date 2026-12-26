@@ -91,9 +91,11 @@ class TestWbfJsonl(WbfCase):
             wbf.detect_input_format(bad_dict)
         with self.assertRaisesRegex(ValueError, "Cannot auto-detect format of empty file"):
             wbf.detect_input_format(empty_json)
-        for inp, fmt, out_n in (([jsonl_p], "coco", "bad_coco.json"), ([coco_p], "jsonl", "bad_jsonl.jsonl"), ([coco_p], "xml", "bad_fmt.json")):
+        for inp, fmt, out_n in (([jsonl_p], "coco", "bad_coco.json"), ([coco_p], "jsonl", "bad_jsonl.jsonl")):
             with self.assertRaises(ValueError):
                 wbf.fuse_files(inp, self.root / out_n, input_format=fmt)
+        with self.assertRaisesRegex(ValueError, "--input-format"):
+            wbf.fuse_files([coco_p], self.root / "bad_fmt.json", input_format="xml")
 
         self.assertEqual(wbf.fuse_files([coco_p], self.root / "out_coco.json")["format"], "coco")
         jsum = wbf.fuse_files([jsonl_p, jsonl_dot_json], self.root / "out_jsonl.jsonl")

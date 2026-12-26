@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import dataclasses, importlib.util, json, os, subprocess, sys, unittest, zipfile
+import dataclasses, importlib.util, json, os, shutil, subprocess, sys, unittest, zipfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -435,6 +435,25 @@ class Runners(unittest.TestCase):
             self.assertIsNone(run_ultralytics.epochs_in(p))
             p.write_text("epoch,loss\n1,2\n2,1\n\n")
             self.assertEqual(run_ultralytics.epochs_in(p), 2)
+
+    def test_ultralytics_pod_scripts_are_standalone_without_bench_common(self):
+        with make_temp_dir("folo-ft-pod-") as t:
+            pod_dir = Path(t) / "pod"
+            pod_dir.mkdir()
+            for name in ("datasets.py", "common.py", "scorer.py", "run_ultralytics.py"):
+                shutil.copyfile(HERE / name, pod_dir / name)
+            env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+            code = (
+                "import sys, pathlib; sys.path.insert(0, '.'); "
+                "import common, datasets, scorer, run_ultralytics; "
+                "p = pathlib.Path('probe.json'); common.write_json_atomic(p, {'ok': True}); "
+                "assert len(datasets.sha256_file(p)) == 64"
+            )
+            p = subprocess.run([sys.executable, "-I", "-c", code], cwd=pod_dir, capture_output=True, text=True, env=env, timeout=30)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            for script in ("datasets.py", "run_ultralytics.py"):
+                hp = subprocess.run([sys.executable, "-I", str(pod_dir / script), "--help"], cwd=pod_dir, capture_output=True, text=True, env=env, timeout=30)
+                self.assertEqual(hp.returncode, 0, hp.stderr)
 
 
 if __name__ == "__main__":

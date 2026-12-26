@@ -34,6 +34,9 @@ class ExtractVfmDinov2Tests(TempDirCase):
         dec0 = vfm.read_fvfm_record(out, 0)
         self.assertGreater(float(np.min(np.sum(vfm.l2_normalize_hwc(dec0) * vfm.l2_normalize_hwc(f0), axis=-1))), 0.999)
         self.assertTrue(np.all(vfm.read_fvfm_record(out, 1) == 0.0))
+        for bad_slot in (-1, 2):
+            with self.assertRaisesRegex(IndexError, r"out of range \[0, 2\)"):
+                vfm.read_fvfm_record(out, bad_slot)
         with self.assertRaises(FileExistsError):
             vfm.FvfmWriter(out, overwrite=False, **opts)
 
@@ -128,6 +131,21 @@ class ExtractVfmDinov2Tests(TempDirCase):
         self.assertEqual(list(abort_dir.glob("*.tmp")), [])
         w3 = vfm.FvfmWriter(abort_dir, **opts); w3.write("001.jpg", feat)
         self.assertEqual(w3.finish()["count"], 1)
+
+        perm_dir = self.root / "perm_abort_bank"
+        w4 = vfm.FvfmWriter(perm_dir, **opts); w4.write("001.jpg", feat)
+        orig_unlink = Path.unlink
+        def _deny_tmp(self_path: Path, *args, **kwargs):
+            if self_path.suffix == ".tmp":
+                raise PermissionError("simulated lock")
+            return orig_unlink(self_path, *args, **kwargs)
+        Path.unlink = _deny_tmp  # type: ignore[method-assign]
+        try:
+            w4.abort()
+        finally:
+            Path.unlink = orig_unlink  # type: ignore[method-assign]
+        w5 = vfm.FvfmWriter(perm_dir, **opts); w5.write("001.jpg", feat)
+        self.assertEqual(w5.finish()["count"], 1)
 
 
 if __name__ == "__main__":

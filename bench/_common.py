@@ -51,9 +51,14 @@ def isolate_ultralytics(work_dir: Path) -> None:
 
 
 def sha256_file(path: str | Path) -> str:
-    """Compute the lowercase hex SHA-256 digest of a file using streaming reads."""
+    """Compute the lowercase hex SHA-256 digest of a file using streaming reads (Python 3.10+)."""
     with Path(path).open("rb") as f:
-        return hashlib.file_digest(f, "sha256").hexdigest()
+        if hasattr(hashlib, "file_digest"):
+            return hashlib.file_digest(f, "sha256").hexdigest()
+        h = hashlib.sha256()
+        while chunk := f.read(1 << 20):
+            h.update(chunk)
+        return h.hexdigest()
 
 
 def is_strict_int(value) -> bool:
@@ -122,8 +127,10 @@ def write_jsonl_atomic(path: str | Path, records, *, separators=(",", ":"), allo
     p.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=str(p.parent), prefix=f".{p.name}.", suffix=".tmp")
     tmp_path = Path(tmp_name)
+    handle = None
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+        handle = os.fdopen(fd, "w", encoding="utf-8", newline="\n")
+        with handle:
             for rec in records:
                 handle.write(json.dumps(rec, separators=separators, allow_nan=allow_nan) + "\n")
             if fsync:
@@ -131,7 +138,11 @@ def write_jsonl_atomic(path: str | Path, records, *, separators=(",", ":"), allo
                 os.fsync(handle.fileno())
         (os.replace if replace is None else replace)(tmp_path, p)
     except BaseException:
-        tmp_path.unlink(missing_ok=True)
+        if handle is None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
         raise
 
 
@@ -141,8 +152,11 @@ def write_json_atomic(path: str | Path, obj, *, indent: int | None = None, separ
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=str(p.parent), prefix=f".{p.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    handle = None
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+        handle = os.fdopen(fd, "w", encoding="utf-8", newline="\n")
+        with handle:
             json.dump(obj, handle, indent=indent, separators=separators, allow_nan=allow_nan)
             if trailing_nl:
                 handle.write("\n")
@@ -153,7 +167,11 @@ def write_json_atomic(path: str | Path, obj, *, indent: int | None = None, separ
             os.chmod(tmp_name, chmod)
         (os.replace if replace is None else replace)(tmp_name, p)
     except BaseException:
-        Path(tmp_name).unlink(missing_ok=True)
+        if handle is None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
         raise
 
 
