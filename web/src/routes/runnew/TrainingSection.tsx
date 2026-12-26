@@ -3,7 +3,7 @@ import ChevronRight from '$icons/chevron-right';
 import CircleAlert from '$icons/circle-alert';
 import RotateCcw from '$icons/rotate-ccw';
 import Shuffle from '$icons/shuffle';
-import { computed, css, deep, For, Index, signal } from 'fw';
+import { computed, css, For, Index, signal } from 'fw';
 import { rng } from '$lib/api/mock/rng';
 import type { Augment, DatasetImage as Img } from '$lib/api/types';
 import { isFolo2Arch } from '$lib/arch';
@@ -244,7 +244,7 @@ export function AugmentSection(props: { s: RunNewState }) {
       { k: 'mosaic', v: trim(a.mosaic), changed: a.mosaic !== d.mosaic }, { k: 'mixup', v: trim(a.mixup), changed: a.mixup !== d.mixup },
       { k: 'flip', v: trim(a.fliplr), changed: a.fliplr !== d.fliplr }, { k: 'scale', v: `±${trim(a.scale)}`, changed: a.scale !== d.scale },
       { k: 'translate', v: `±${trim(a.translate)}`, changed: a.translate !== d.translate }, { k: 'colour', v: trim(a.hsv[1]), changed: a.hsv[1] !== d.hsv[1] },
-      { k: 'close mosaic', v: String(a.close_mosaic), changed: a.close_mosaic !== d.close_mosaic },
+      { k: 'close mosaic', v: String(a.close_mosaic), changed: a.close_mosaic !== s.defaultCloseMosaic.get() },
     ];
   });
   const augChanged = computed(() => augLine.get().filter((it) => it.changed));
@@ -256,7 +256,7 @@ export function AugmentSection(props: { s: RunNewState }) {
     <Panel title="4 · Augmentation" id="sec-aug" actions={() => (
       <span class="aug-actions" class:shut={!augShown.get()}>
         <Button size="sm" variant="ghost" icon={Shuffle} onclick={() => shuffle.set((n) => n + 1)}>New samples</Button>
-        <Button size="sm" variant="ghost" icon={RotateCcw} onclick={() => (s.augment.set(deep(structuredClone(DEFAULT_AUGMENT))), s.closeEdited.set(false))}>Defaults</Button>
+        <Button size="sm" variant="ghost" icon={RotateCcw} onclick={s.resetAugment}>Defaults</Button>
       </span>
     )}>
       <button type="button" class="aug-toggle" aria-expanded={augShown.get()} aria-controls="aug-body" onclick={() => s.augOpen.set(!augShown.get())}>

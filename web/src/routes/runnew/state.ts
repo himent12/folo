@@ -190,12 +190,22 @@ export function runNewState() {
   const submitting = signal(false), shortWhy = signal(false), advancedOpen = signal(draft?.advancedOpen ?? false);
   const augOpen = signal(draft?.augOpen ?? false), sumOpen = signal(false), stepsOpen = signal(false);
 
+  const defaultCloseMosaic = computed(() => {
+    const e = epochs.get();
+    return Number.isFinite(e) && e >= 1 ? autoCloseMosaic(e) : DEFAULT_AUGMENT.close_mosaic;
+  });
+
   effect(() => {
     const e = epochs.get();
     if (closeEdited.get() || !Number.isFinite(e) || e < 1) return;
-    const want = autoCloseMosaic(e);
-    if (untrack(() => augment.get().close_mosaic) !== want) augment.get().close_mosaic = want;
+    const want = defaultCloseMosaic.get();
+    untrack(() => { if (augment.get().close_mosaic !== want) augment.get().close_mosaic = want; });
   });
+
+  const resetAugment = () => {
+    closeEdited.set(false);
+    augment.set(deep({ ...structuredClone(DEFAULT_AUGMENT), close_mosaic: untrack(() => defaultCloseMosaic.get()) }));
+  };
 
   const datasets = followedDatasets(), system = new Resource((s) => hub.api.system(s)), folo2Supported = computed(() => supportsFolo2(system.data));
   effect(() => { if (system.data && !folo2Supported.get() && isFolo2Arch(arch.get())) arch.set(archWithFamily(arch.get(), 'folo')); });
@@ -508,7 +518,7 @@ export function runNewState() {
 
   return {
     datasetId, startEl, formEl, arch, epochs, batch, imgsz, imgszChosen, device, optimizer, amp, e2e,
-    lr0, seed, weights, name, nameEdited, augment, closeEdited, submitting, shortWhy, advancedOpen, augOpen, sumOpen,
+    lr0, seed, weights, name, nameEdited, augment, closeEdited, defaultCloseMosaic, resetAugment, submitting, shortWhy, advancedOpen, augOpen, sumOpen,
     datasets, system, folo2Supported, cloudPick, cloudOn, spotResumeOn, onCloud, ahead, startLabel, taken, tp,
     prefilled, pendingWeights, dataset, weightChoices, otherChoices, publishedOptions, scoreCtx, startHint,
     pickedAbout, pickedPublished, pickWeights, gpu, sampleImages, datasetImgsz, batchN, onCpu, caps, ampBlock,
