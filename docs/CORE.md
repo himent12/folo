@@ -95,8 +95,18 @@ GEMM driver takes its operands as `&dyn Operand` for the same reason. Keep new k
   least 8, with an L1-blocked scalar fallback).
 - For fused inference 1×1 convolutions (`!is_grad_enabled()`, `O/groups >= MR`, `C/groups >= 32`), `conv_forward` caches
   MR-packed `[⌈(O/groups)/MR⌉][C/groups][MR]` weight panels on the weight storage via `View::derived` (invalidated
-  automatically on any write lock) and runs `gemm_ex_packed_a` with the packed-A micro-kernels in exact sequential K FMA
-  order. Other row-major A operands whose packed form fits one K super-block (16 MiB) are not packed at all: the
+  automatically on any write lock). On x86-64 with AVX2 + FMA and without the AVX-512 pair kernel, the dense
+  `gemm/pointwise.rs` path also caches plain bias-only output projections. It handles bias with optional SiLU,
+  at least 32 output channels per group, 32–2047 input channels per group in multiples of four, and at least
+  256 pixels per plane in multiples of 16. Each task gathers up to four adjacent panels at a time directly
+  from the input planes, including separate parts of a concatenation. A single loop over the cached weight
+  strips applies the epilogue after the last separately rounded KC block. The parallel threshold stays the
+  same, with up to 12 target tasks per worker at 2¹⁸ FLOPs each to balance small maps across cores.
+  Other cached projections use `gemm_ex_packed_a` with the same sequential K FMA order.
+  `cargo bench -p folo-core --bench conv_infer -- pw-n` times the ordinary 1×1 + SiLU layers and bias-only
+  output heads of folo-n at 640 px, including multi-input projections. Use `pw-s` for folo-s and `pw-v2`
+  for folo2-n. These weighted layer totals exclude dedicated pyramid projections and attention.
+- Other row-major A operands whose packed form fits one K super-block (16 MiB) are not packed at all: the
   micro-kernels broadcast their rows through row pointers, the same FMAs in the same order (bit for bit the packed
   path), so non-cached convs have no serial packing pass. In `gemm_rows`, aligned full-width tiles (`map.ow == map.wp`)
   write directly into the destination buffer instead of copying through a `th × tw` scratch tile.

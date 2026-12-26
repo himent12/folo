@@ -309,6 +309,75 @@ fn fused_conv_is_bitwise_im2col_gemm_plus_row_epilogue() {
 }
 
 #[test]
+fn pointwise_bias_only_head_reuses_inference_weights() {
+    use crate::Tensor;
+
+    let p = iso(1, 0, 1, 1);
+    let g = geom(1, 64, [20, 20], 80, [1, 1], p);
+    let (x, w) = case_data(8, &g);
+    let x = Tensor::from_vec(x, [1, g.c, g.h, g.w]).unwrap();
+    let w = Tensor::from_vec(w, [g.o, g.c, 1, 1]).unwrap();
+    let mut bias = hash_data(g.o, 5);
+    bias[..2].copy_from_slice(&[0.0, -0.0]);
+    let bias = Tensor::from_vec(bias, [g.o]).unwrap();
+    let run = || bits(&x.conv2d_with(&w, Some(&bias), &p).unwrap().to_vec::<f32>().unwrap());
+    let before = pointwise_pack_count();
+    let reference = crate::with_grad(run);
+    assert_eq!(pointwise_pack_count(), before);
+    crate::with_no_grad(|| {
+        assert_eq!(run(), reference);
+        assert_eq!(run(), reference);
+        assert_eq!(pointwise_pack_count() - before, usize::from(fast_pointwise(&g)));
+    });
+}
+
+#[test]
+fn packed_pointwise_matches_unpacked_across_parts_groups_and_workers() {
+    // A 20x20 plane has 25 full panels. Split the channels inside both a group and a KC block,
+    // and keep a gap between images in each part, as for a channel slice of a batched activation.
+    for (n, groups, k, m, hw, act) in [
+        (1, 1, 32, 32, [16, 16], None),
+        (1, 1, 48, 64, [20, 20], Some(UnaryOp::Silu)),
+        (1, 1, 96, 128, [20, 32], Some(UnaryOp::Silu)),
+        (2, 2, 260, 32, [20, 20], Some(UnaryOp::Silu)),
+        (1, 1, 528, 37, [16, 16], Some(UnaryOp::Silu)),
+        (1, 1, 528, 37, [16, 16], None),
+    ] {
+        let g = geom(n, groups * k, hw, groups * m, [1, 1], iso(1, 0, 1, groups));
+        let (a, b) = (k - 7, g.c - (k - 7));
+        let plane = g.ohw();
+        let left = hash_data(n * (a + 1) * plane, 268);
+        let right = hash_data(n * (b + 1) * plane, 351);
+        let parts = [
+            ConvPart { data: &left, offset: plane, img_stride: (a + 1) * plane, c: a },
+            ConvPart { data: &right, offset: 0, img_stride: (b + 1) * plane, c: b },
+        ];
+        let weights = hash_data(g.o * k, 434);
+        let packed = pack_pointwise_weights(&weights, &g);
+        let bias = hash_data(g.o, 575);
+        let run = |pa: Option<&[f32]>| {
+            let mut out = vec![f32::NAN; n * g.o * plane];
+            conv2d_forward_parts_with_packed(
+                ConvInput { parts: &parts },
+                &weights,
+                pa,
+                &mut out,
+                &g,
+                false,
+                epi(Some(&bias), act),
+            );
+            assert!(out.iter().all(|v| v.is_finite()));
+            bits(&out)
+        };
+        let expected = run(None);
+        for threads in [1, 4] {
+            let got = with_threads(threads, || crate::with_no_grad(|| run(Some(&packed))));
+            assert_eq!(got, expected, "{k} -> {m}, {groups} groups, {threads} threads");
+        }
+    }
+}
+
+#[test]
 fn stride_two_panels_match_shifted_rows_across_workers() {
     for (c, w) in [(33, 27), (64, 30)] {
         let g = geom(1, c, [25, w], 65, [3, 3], iso(2, 1, 1, 1));
