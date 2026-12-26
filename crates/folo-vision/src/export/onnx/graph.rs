@@ -93,24 +93,33 @@ impl Graph {
         self.elem == DataType::Float16
     }
 
-    fn init_f32(&mut self, name: &str, elem: DataType, dims: &[usize], data: &[f32]) -> String {
+    fn initializer<const N: usize>(
+        &mut self,
+        name: &str,
+        elem: DataType,
+        dims: &[usize],
+        values: impl ExactSizeIterator<Item = [u8; N]>,
+    ) -> String {
         let name = self.fresh(name);
-        let raw: Vec<u8> = match elem {
-            DataType::Float16 => {
-                data.iter().flat_map(|&v| f16::from_f32(v).to_bits().to_le_bytes()).collect()
-            }
-            _ => data.iter().flat_map(|v| v.to_le_bytes()).collect(),
-        };
-        self.inits.push(proto::tensor(&name, elem, dims, &raw));
+        let mut tensor = proto::tensor_header(&name, elem, dims, values.len() * N);
+        for value in values {
+            tensor.0.extend_from_slice(&value);
+        }
+        self.inits.push(tensor);
         name
     }
 
     pub(super) fn float_init(&mut self, name: &str, dims: &[usize], data: &[f32]) -> String {
-        self.init_f32(name, self.elem, dims, data)
+        if self.is_half() {
+            let half = data.iter().map(|&v| f16::from_f32(v).to_bits().to_le_bytes());
+            self.initializer(name, self.elem, dims, half)
+        } else {
+            self.f32_init(name, dims, data)
+        }
     }
 
     pub(super) fn f32_init(&mut self, name: &str, dims: &[usize], data: &[f32]) -> String {
-        self.init_f32(name, DataType::Float, dims, data)
+        self.initializer(name, DataType::Float, dims, data.iter().copied().map(f32::to_le_bytes))
     }
 
     pub(super) fn i64_const(&mut self, values: &[i64], scalar: bool) -> String {
@@ -120,10 +129,13 @@ impl Graph {
             return n.clone();
         }
         let tag = values.iter().map(|v| v.to_string().replace('-', "m")).collect::<Vec<_>>().join("_");
-        let name = self.fresh(&format!("const.i64.{tag}"));
-        let (raw, shape): (Vec<u8>, _) =
-            (values.iter().flat_map(|v| v.to_le_bytes()).collect(), [values.len()]);
-        self.inits.push(proto::tensor(&name, DataType::Int64, if scalar { &[] } else { &shape }, &raw));
+        let shape = [values.len()];
+        let name = self.initializer(
+            &format!("const.i64.{tag}"),
+            DataType::Int64,
+            if scalar { &[] } else { &shape },
+            values.iter().copied().map(i64::to_le_bytes),
+        );
         self.consts.insert(key, name.clone());
         name
     }

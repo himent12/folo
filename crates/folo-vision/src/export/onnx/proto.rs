@@ -126,11 +126,19 @@ pub fn value_info(name: &str, elem: DataType, dims: &[Dim]) -> Msg {
 
 /// `TensorProto { dims, data_type, name, raw_data }`.
 pub fn tensor(name: &str, elem: DataType, dims: &[usize], raw: &[u8]) -> Msg {
+    let mut t = tensor_header(name, elem, dims, raw.len());
+    t.0.extend_from_slice(raw);
+    t
+}
+
+// Reserve the raw_data payload once, letting the exporter encode directly into TensorProto.
+pub(super) fn tensor_header(name: &str, elem: DataType, dims: &[usize], bytes: usize) -> Msg {
     let mut t = Msg::default();
     for &d in dims {
         t.int(1, d as i64);
     }
-    t.int(2, elem.code()).string(8, name).bytes(9, raw);
+    t.int(2, elem.code()).string(8, name).msg_header(9, bytes);
+    t.0.reserve_exact(bytes);
     t
 }
 
