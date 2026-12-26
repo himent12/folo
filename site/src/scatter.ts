@@ -1,6 +1,12 @@
 // The exact, sortable data table is the text equivalent of the plot.
 import type { Detector } from '../scripts/detectors.ts';
 
+/** Display name for a detector model (`yolo26n` -> `YOLO26n`). */
+export const modelLabel = (model: string) => model.replace('yolo', 'YOLO');
+
+/** Format a detector cost value (GFLOPs uses 3 decimals, others use 2). */
+export const formatCost = (value: number, costIndex: number) => value.toFixed(costIndex === 2 ? 3 : 2);
+
 const svgNS = 'http://www.w3.org/2000/svg';
 /** Create an SVG node without interpreting its label as markup. */
 export function element(name: string, attrs: Record<string, string | number>, label?: string) {
@@ -146,13 +152,7 @@ export function scatter(
         ? element('circle', { cx: x, cy: y, r: 6, class: 'plot-mark' })
         : element('rect', { x: x - 5.5, y: y - 5.5, width: 11, height: 11, rx: 1, class: 'plot-mark' }),
     );
-    group.append(
-      element(
-        'text',
-        { x: box.x + box.w / 2, y: mid + 4, 'text-anchor': 'middle' },
-        m.model.replace('yolo', 'YOLO'),
-      ),
-    );
+    group.append(element('text', { x: box.x + box.w / 2, y: mid + 4, 'text-anchor': 'middle' }, modelLabel(m.model)));
     plot.append(group);
   }
   svg.setAttribute('viewBox', `0 0 ${width} ${height}`);

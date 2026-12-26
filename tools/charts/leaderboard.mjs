@@ -214,10 +214,7 @@ export function leaderboard(input, { mode = 'light', narrow = false, palette } =
     if (r.ap == null) text(right, mid + 5, '—', g.body, g.secondary, 400, 'end');
     else {
       line(dotLeft, mid, dotEnd, mid, g.grid, 2);
-      if (r.ci) {
-        line(apX(r.ci[0]), mid, apX(r.ci[1]), mid, g.secondary, 2);
-        for (const v of r.ci) line(apX(v), mid - 6, apX(v), mid + 6, g.secondary, 1.4);
-      }
+      if (r.ci) g.whisker(apX(r.ci[0]), apX(r.ci[1]), mid, g.secondary, 2, 1.4);
       point(apX(r.ap), mid, 4.5, color, 0, g.paper, 1);
       text(right, mid + (r.ci ? -3 : 5), metric(r.ap), mobile ? 15 : 17, g.ink, 600, 'end');
       if (r.ci) text(right, mid + 15, interval(r.ci), mobile ? 13 : 14, g.secondary, 400, 'end');

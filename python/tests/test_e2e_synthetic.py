@@ -97,11 +97,8 @@ class TestSyntheticEndToEnd(unittest.TestCase):
             rgba[3::4] = bytes([200] * (96 * 64))
             res_rgba = predict(folo.ImageInput(bytes(rgba), 96, 64, 4))
 
-            row_bytes = 96 * 3
-            stride = row_bytes + 16
-            padded = bytearray(stride * 64)
-            for y in range(64):
-                padded[y * stride : y * stride + row_bytes] = self._img_a_rgb[y * row_bytes : (y + 1) * row_bytes]
+            stride = 96 * 3 + 16
+            padded = _helpers.pad_rows(self._img_a_rgb, 96 * 3, 64, stride)
             res_strided = predict(folo.ImageInput(padded, 96, 64, 3, stride_bytes=stride))
 
             for label, other in (
@@ -144,12 +141,7 @@ class TestSyntheticEndToEnd(unittest.TestCase):
                 boxes = _helpers.cli_boxes(
                     self._cli_path, model, self._img_a_path, "balanced", "--conf", "0.01", "--max-det", "15"
                 )
-                self.assertEqual(len(res_file.boxes), len(boxes))
-                for got, want in zip(res_file.boxes, boxes):
-                    self.assertEqual(got.class_id, want["class"])
-                    self.assertAlmostEqual(got.conf, want["score"], places=5)
-                    for coord in ("x1", "y1", "x2", "y2"):
-                        self.assertAlmostEqual(getattr(got, coord), want[coord], places=4, msg=coord)
+                _helpers.assert_boxes_match_json(self, res_file.boxes, boxes, label="synth/cli", check_name=False)
 
         self.assertTrue(det.closed)
         with self.assertRaises(FoloInvalidHandleError):
@@ -198,34 +190,23 @@ class TestSyntheticEndToEnd(unittest.TestCase):
 
             predict = partial(det.predict, preset="fast", conf=0.01, max_det=10)
             # Optional NumPy interop (runs when numpy is installed; skipped gracefully otherwise)
-            try:
-                import numpy as np  # type: ignore[import-not-found]
-            except ImportError:
-                np = None
+            np = _helpers.optional_import("numpy")
             if np is not None:
                 arr = np.frombuffer(self._img_a_rgb, dtype=np.uint8).reshape(64, 96, 3)
                 ref = predict(rgb)
-                r_np = predict(arr)
-                self.assertEqual(r_np.boxes, ref.boxes)
+                self.assertEqual(predict(arr).boxes, ref.boxes)
 
                 # BGR -> RGB flag AND negative-stride slice view [..., ::-1]
                 bgr_arr = np.ascontiguousarray(arr[:, :, ::-1])
-                r_bgr_flag = predict(bgr_arr, bgr=True)
-                r_neg_stride = predict(bgr_arr[:, :, ::-1])
-                self.assertEqual(r_bgr_flag.boxes, ref.boxes)
-                self.assertEqual(r_neg_stride.boxes, ref.boxes)
+                self.assertEqual(predict(bgr_arr, bgr=True).boxes, ref.boxes)
+                self.assertEqual(predict(bgr_arr[:, :, ::-1]).boxes, ref.boxes)
 
                 # Row-strided crop slice (zero-copy strided FoloImageView)
                 crop = arr[4:60, 8:88, :]
-                r_crop_view = predict(crop)
-                r_crop_copy = predict(np.ascontiguousarray(crop))
-                self.assertEqual(r_crop_view.boxes, r_crop_copy.boxes)
+                self.assertEqual(predict(crop).boxes, predict(np.ascontiguousarray(crop)).boxes)
 
             # Optional Pillow interop (runs when PIL is installed; skipped gracefully otherwise)
-            try:
-                from PIL import Image as PilImage  # type: ignore[import-not-found]
-            except ImportError:
-                PilImage = None
+            PilImage = _helpers.optional_import("PIL.Image")
             if PilImage is not None:
                 pil_img = PilImage.frombytes("RGB", (96, 64), self._img_a_rgb)
                 ref = predict(rgb)
@@ -234,9 +215,7 @@ class TestSyntheticEndToEnd(unittest.TestCase):
                 # Real Pillow non-RGB modes must convert cleanly (not bypass via __array_interface__)!
                 for mode in ("L", "P", "CMYK", "YCbCr", "HSV"):
                     conv = pil_img.convert(mode)
-                    got = predict(conv)
-                    want = predict(conv.convert("RGB"))
-                    self.assertEqual(got.boxes, want.boxes, f"Pillow mode {mode} mismatch")
+                    self.assertEqual(predict(conv).boxes, predict(conv.convert("RGB")).boxes, f"Pillow mode {mode} mismatch")
 
             # Unquantized int8 request fails cleanly with FoloInvalidWeightsError
             with self.assertRaises(FoloInvalidWeightsError):

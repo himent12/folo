@@ -1,6 +1,6 @@
 // Save the selected axes and settings in a self-contained SVG, independent of screen width.
 import type { Detector } from '../scripts/detectors.ts';
-import { element, scatter } from './scatter.ts';
+import { element, formatCost, modelLabel, scatter } from './scatter.ts';
 
 /** Keep the timing caveat with the figure when it leaves the page. */
 export const timingVariation =
@@ -46,12 +46,7 @@ export function detectorFigure(
     );
   const line = (y: number) =>
     output.append(element('line', { x1: 36, y1: y, x2: 764, y2: y, stroke: color('line-default') }));
-  const display = (r: Detector) => [
-    r.model.replace('yolo', 'YOLO'),
-    decoding[r.mode],
-    r.costs[x].toFixed(x === 2 ? 3 : 2),
-    r.scores[y].toFixed(2),
-  ];
+  const display = (r: Detector) => [modelLabel(r.model), decoding[r.mode], formatCost(r.costs[x], x), r.scores[y].toFixed(2)];
   // Reuse the displayed, rounded differences even when the rows have been sorted or a reference is active.
   const matchup = Array.from(card.querySelectorAll('.detector-matchup > *'), (node) => node.textContent);
   const legend = 'COCO val2017 accuracy  ·  5,000 images  ·  One 640 × 640 pass  ·  FP32  ·  Confidence 0.001';
@@ -98,21 +93,11 @@ export function detectorFigure(
   plot.style.display = 'none';
   scatter(plot, plotRows, y, x, cost, score, reference, 606);
   card.append(plot);
+  const attrs = ['fill', 'stroke', 'stroke-width', 'stroke-dasharray', 'opacity', 'font-size', 'font-weight', 'paint-order'];
   try {
     for (const node of plot.querySelectorAll<SVGElement>('text,line,circle,rect')) {
       const style = getComputedStyle(node);
-      for (const prop of [
-        'fill',
-        'stroke',
-        'stroke-width',
-        'stroke-dasharray',
-        'opacity',
-        'font-size',
-        'font-weight',
-        'paint-order',
-      ]) {
-        node.setAttribute(prop, style.getPropertyValue(prop));
-      }
+      for (const prop of attrs) node.setAttribute(prop, style.getPropertyValue(prop));
     }
   } finally {
     plot.remove();
@@ -129,22 +114,12 @@ export function detectorFigure(
   rows.forEach((r, i) => {
     const [name, mode, price, result] = display(r);
     const cy = 552 + 30 * i;
-    text(
-      36,
-      cy,
-      name + (r.model === reference ? '  ·  reference' : ''),
-      16,
-      r.folo ? color('chart-text-1') : ink,
-      600,
-    );
+    text(36, cy, name + (r.model === reference ? '  ·  reference' : ''), 16, r.folo ? color('chart-text-1') : ink, 600);
     text(246, cy, mode, 16, secondary);
     text(608, cy, price, 16, ink, 500, 'end');
     text(764, cy, result, 16, ink, 600, 'end');
   });
   line(659);
-  text(36, 690, training, 15, secondary);
-  text(36, 715, method, 15, secondary);
-  text(36, 740, note, 15, secondary);
-  if (variation) text(36, 765, variation, 15, secondary);
+  [training, method, note, ...(variation ? [variation] : [])].forEach((s, i) => text(36, 690 + 25 * i, s, 15, secondary));
   return new XMLSerializer().serializeToString(output);
 }

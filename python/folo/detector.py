@@ -12,8 +12,11 @@ from ._ffi import (
     CFoloBatchPrediction,
     CFoloImageView,
     CFoloPrediction,
+    PathLike,
     _NativeHandle,
+    _is_strict_int,
     _options,
+    _require_bool,
     encode_cstr,
     encode_options_json,
     get_lib,
@@ -24,7 +27,7 @@ from ._images import (
     NormalizedSource,
     normalize_source,
 )
-from .errors import FoloInvalidUtf8Error, FoloStatus, _invalid_config
+from .errors import FoloStatus, _invalid_config, _status_error
 from .types import (
     DetectionBox,
     DetectorInfo,
@@ -36,14 +39,6 @@ from .types import (
     Timing,
 )
 
-PathLike = Union[str, os.PathLike[str]]
-
-
-def _require_bool(val: Any, *, name: str) -> bool:
-    if not isinstance(val, bool):
-        raise _invalid_config(f"{name} must be a bool, got {type(val).__name__}")
-    return val
-
 
 def _fspath_str(path: PathLike, *, name: str) -> str:
     if not isinstance(path, (str, os.PathLike)):
@@ -53,11 +48,7 @@ def _fspath_str(path: PathLike, *, name: str) -> str:
         try:
             return raw.decode("utf-8")
         except UnicodeDecodeError as exc:
-            raise FoloInvalidUtf8Error(
-                f"{name} bytes are not valid UTF-8: {exc}",
-                status=FoloStatus.INVALID_UTF8,
-                code="invalid_utf8",
-            ) from exc
+            raise _status_error(FoloStatus.INVALID_UTF8, f"{name} bytes are not valid UTF-8: {exc}") from exc
     return raw
 
 
@@ -66,31 +57,29 @@ def _enabled_flags(**flags: bool) -> Dict[str, bool]:
 
 
 def _build_predict_options(
-    opts: Dict[str, Any],
     *,
     per_class_conf: Optional[Mapping[Union[int, str], float]],
     conf_inclusive: bool,
     detailed_timing: bool,
+    **raw_opts: Any,
 ) -> Optional[bytes]:
+    opts = _options(**raw_opts)
     nms_kind = opts.get("nms_kind")
-    if nms_kind is not None and isinstance(nms_kind, Mapping):
+    if isinstance(nms_kind, Mapping):
         opts["nms_kind"] = dict(nms_kind)
     if per_class_conf is not None:
         if not isinstance(per_class_conf, Mapping):
             raise _invalid_config(f"per_class_conf must be a mapping, got {type(per_class_conf).__name__}")
         norm_pcc: Dict[str, Any] = {}
         for k, v in per_class_conf.items():
-            if isinstance(k, bool) or not isinstance(k, (int, str)):
+            if not (_is_strict_int(k) or isinstance(k, str)):
                 raise _invalid_config(f"per_class_conf key must be an int or str class ID, got {type(k).__name__}")
             key_str = str(k)
             if key_str in norm_pcc:
                 raise _invalid_config(f"duplicate per_class_conf key for class ID {key_str!r}")
             norm_pcc[key_str] = v
         opts["per_class_conf"] = norm_pcc
-    if _require_bool(conf_inclusive, name="conf_inclusive"):
-        opts["conf_inclusive"] = True
-    if _require_bool(detailed_timing, name="detailed_timing"):
-        opts["detailed_timing"] = True
+    opts.update(_enabled_flags(conf_inclusive=conf_inclusive, detailed_timing=detailed_timing))
     return encode_options_json(opts)
 
 
@@ -156,17 +145,9 @@ class Detector(_NativeHandle):
         super().__init__(native, "Detector", native.folo_detector_free)
 
         weights_bytes = encode_cstr(_fspath_str(weights, name="weights"), name="weights")
-        load_opts: Dict[str, Any] = {"device": device, "precision": precision}
-        if imgsz is not None:
-            load_opts["imgsz"] = imgsz
-        if _require_bool(tensor_cores, name="tensor_cores"):
-            load_opts["tensor_cores"] = True
-        opts_bytes = encode_options_json(load_opts)
-
-        handle = ctypes.c_void_p()
-        rc = self._lib.folo_detector_load(weights_bytes, opts_bytes, ctypes.byref(handle))
-        self._lib.check(rc)
-        self._handle = handle
+        load_opts = _options(device=device, precision=precision, imgsz=imgsz)
+        load_opts.update(_enabled_flags(tensor_cores=tensor_cores))
+        self._open(self._lib.folo_detector_load, weights_bytes, encode_options_json(load_opts))
         try:
             info = native._call_json(native.folo_detector_info_json, self._require_handle_unlocked())
             self._info = DetectorInfo.from_dict(info)
@@ -185,11 +166,6 @@ class Detector(_NativeHandle):
     def classes(self) -> Tuple[str, ...]:
         """Tuple of class names indexed by ``class_id``."""
         return self.info.classes
-
-    def __enter__(self) -> Detector:
-        with self._lock:
-            self._require_handle_unlocked()
-        return self
 
     def __call__(self, source: Any, **kwargs: Any) -> PredictionResult:
         """Shorthand alias for :meth:`predict`."""
@@ -222,53 +198,34 @@ class Detector(_NativeHandle):
     ) -> PredictionResult:
         """Runs single-image object detection on a path, NumPy array, PIL image, or raw buffer."""
         opts_bytes = _build_predict_options(
-            _options(
-                preset=preset, conf=conf, iou=iou, imgsz=imgsz, max_det=max_det, rect=rect,
-                head=head, fusion=fusion, fusion_iou=fusion_iou, score=score, nms_kind=nms_kind,
-                nms_sigma=nms_sigma, iou_alpha=iou_alpha, iou_rank_blend=iou_rank_blend,
-                refine_edges=refine_edges, multi_label=multi_label,
-            ),
-            per_class_conf=per_class_conf,
-            conf_inclusive=conf_inclusive,
-            detailed_timing=detailed_timing,
+            preset=preset, conf=conf, iou=iou, imgsz=imgsz, max_det=max_det, rect=rect,
+            head=head, fusion=fusion, fusion_iou=fusion_iou, score=score, nms_kind=nms_kind,
+            nms_sigma=nms_sigma, iou_alpha=iou_alpha, iou_rank_blend=iou_rank_blend,
+            refine_edges=refine_edges, multi_label=multi_label,
+            per_class_conf=per_class_conf, conf_inclusive=conf_inclusive, detailed_timing=detailed_timing,
         )
         _require_bool(bgr, name="bgr")
         normalized = normalize_source(source, bgr=bgr)
         with self._lock:
             handle = self._require_handle_unlocked()
-            classes = self._info.classes
-            pred_ptr = ctypes.POINTER(CFoloPrediction)()
             if isinstance(normalized, FileImageSource):
-                path_bytes = encode_cstr(normalized.path, name="source")
-                rc = self._lib.folo_detector_predict_file(
-                    handle, path_bytes, opts_bytes, ctypes.byref(pred_ptr)
-                )
+                fn = self._lib.folo_detector_predict_file
+                call_args: Tuple[Any, ...] = (handle, encode_cstr(normalized.path, name="source"), opts_bytes)
             elif normalized.stride_bytes == 0:
-                predict = (
+                fn = (
                     self._lib.folo_detector_predict_rgb
                     if normalized.channels == 3
                     else self._lib.folo_detector_predict_rgba
                 )
-                rc = predict(
-                    handle,
-                    normalized.ptr,
-                    normalized.data_len,
-                    normalized.width,
-                    normalized.height,
-                    opts_bytes,
-                    ctypes.byref(pred_ptr),
-                )
+                call_args = (handle, normalized.ptr, normalized.data_len, normalized.width, normalized.height, opts_bytes)
             else:
                 view = normalized.to_c_view()
-                rc = self._lib.folo_detector_predict_image(
-                    handle, ctypes.byref(view), opts_bytes, ctypes.byref(pred_ptr)
-                )
-            try:
-                pred = self._lib._checked_result(rc, pred_ptr, "prediction")
-                return _prediction_from_c(pred, classes)
-            finally:
-                if pred_ptr:
-                    self._lib.folo_prediction_free(pred_ptr)
+                fn = self._lib.folo_detector_predict_image
+                call_args = (handle, ctypes.byref(view), opts_bytes)
+            with self._lib._call_ptr(
+                fn, CFoloPrediction, self._lib.folo_prediction_free, "prediction", *call_args
+            ) as pred:
+                return _prediction_from_c(pred, self._info.classes)
 
     def _run_batch_unlocked(
         self,
@@ -285,20 +242,15 @@ class Detector(_NativeHandle):
             inputs = (ctypes.c_char_p * count)(*encoded)
             predict = self._lib.folo_detector_predict_batch_files
         else:
-            inputs = None
-            if count:
-                images = cast(Sequence[MemoryImageSource], items)
-                inputs = (CFoloImageView * count)(*(item.to_c_view() for item in images))
+            images = cast(Sequence[MemoryImageSource], items)
+            inputs = (CFoloImageView * count)(*(item.to_c_view() for item in images)) if count else None
             predict = self._lib.folo_detector_predict_batch_rgb
-        batch_ptr = ctypes.POINTER(CFoloBatchPrediction)()
-        rc = predict(handle, inputs, count, opts_bytes, ctypes.byref(batch_ptr))
-        try:
-            batch = self._lib._checked_result(rc, batch_ptr, "batch prediction")
+        with self._lib._call_ptr(
+            predict, CFoloBatchPrediction, self._lib.folo_batch_prediction_free, "batch prediction",
+            handle, inputs, count, opts_bytes,
+        ) as batch:
             classes = self._info.classes
             return [_prediction_from_c(batch.items[i], classes) for i in range(batch.count)]
-        finally:
-            if batch_ptr:
-                self._lib.folo_batch_prediction_free(batch_ptr)
 
     def predict_batch(
         self,
@@ -340,15 +292,11 @@ class Detector(_NativeHandle):
                 "use predict() for a single image"
             )
         opts_bytes = _build_predict_options(
-            _options(
-                preset=preset, conf=conf, iou=iou, imgsz=imgsz, max_det=max_det, rect=rect,
-                head=head, fusion=fusion, fusion_iou=fusion_iou, score=score, nms_kind=nms_kind,
-                nms_sigma=nms_sigma, iou_alpha=iou_alpha, iou_rank_blend=iou_rank_blend,
-                refine_edges=refine_edges, multi_label=multi_label,
-            ),
-            per_class_conf=per_class_conf,
-            conf_inclusive=conf_inclusive,
-            detailed_timing=detailed_timing,
+            preset=preset, conf=conf, iou=iou, imgsz=imgsz, max_det=max_det, rect=rect,
+            head=head, fusion=fusion, fusion_iou=fusion_iou, score=score, nms_kind=nms_kind,
+            nms_sigma=nms_sigma, iou_alpha=iou_alpha, iou_rank_blend=iou_rank_blend,
+            refine_edges=refine_edges, multi_label=multi_label,
+            per_class_conf=per_class_conf, conf_inclusive=conf_inclusive, detailed_timing=detailed_timing,
         )
         normalized = [normalize_source(s, bgr=bgr) for s in sources]
         with self._lock:

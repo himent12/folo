@@ -2,8 +2,10 @@
 import { deepStrictEqual as equal, ok } from 'node:assert';
 import { readFileSync } from 'node:fs';
 const read = (path) => JSON.parse(readFileSync(new URL(path, import.meta.url), 'utf8'));
+const markdown = (path) => readFileSync(new URL('../../' + path, import.meta.url), 'utf8').replaceAll('\r\n', '\n');
+const tableRow = (...cells) => '| ' + cells.join(' | ') + ' |';
 
-const lines = readFileSync(new URL('../../docs/BENCHMARKS.md', import.meta.url), 'utf8').split(/\r?\n/);
+const lines = markdown('docs/BENCHMARKS.md').split('\n');
 export const data = read('./data.json');
 export const cpu = read('../../bench/baselines/results-matched-cpu1.json');
 
@@ -37,7 +39,7 @@ for (const row of rows) {
     gflops.toFixed(3),
     (2 * params).toLocaleString('en-US'),
   ];
-  ok(lines.includes(start + '| ' + cost.join(' | ') + ' |'), `${model}: costs differ from docs/BENCHMARKS.md`);
+  ok(lines.includes(tableRow('`' + model + '`', ...cost)), `${model}: costs differ from docs/BENCHMARKS.md`);
   // Match the head and checkpoint, not just the model name. FOLO stores fractions and YOLO stores points.
   const folo = model.startsWith('folo-');
   const variants = folo
@@ -67,23 +69,17 @@ for (const row of rows) {
       `${model}: invalid scores`,
     );
     const line = reference.find((line) => line.startsWith(start + label + ' |'));
-    const cells = [
-      bytes.toLocaleString('en-US'),
-      params.toLocaleString('en-US'),
-      ...scores.map((v) => v.toFixed(2)),
-    ];
     ok(
-      line?.endsWith('| ' + cells.join(' | ') + ' |'),
+      line?.endsWith(tableRow(bytes.toLocaleString('en-US'), params.toLocaleString('en-US'), ...scores.map((v) => v.toFixed(2)))),
       `${key}: scores or sizes differ from docs/BENCHMARKS.md`,
     );
   }
 }
 
 // Keep the charts with their own experiments. Several earlier runs used the same model names.
-const markdown = (path) =>
-  readFileSync(new URL('../../' + path, import.meta.url), 'utf8').replaceAll('\r\n', '\n');
+const foloRows = rows.filter((row) => row.edges);
 const campaign = markdown('docs/notes/coco-superkd-campaign.md').split('\n');
-for (const { model, previous } of rows.filter((row) => row.edges)) {
+for (const { model, previous } of foloRows) {
   const entry = campaign.find((line) => line.startsWith('| `' + model + '` (published) |'));
   equal(entry?.split('|')[6].trim(), previous.toFixed(2), model + ': previous release AP');
 }
@@ -92,10 +88,7 @@ for (const row of data.world_rollout.rows) {
   for (const [i, precision] of ['FP16', 'FP32'].entries()) {
     const name = `${precision} ${row.steps}-step ${row.label}`;
     const line = world.find((line) => line.startsWith('| ' + name + ' |'));
-    ok(
-      line?.endsWith(`| **${row.ms[i].toFixed(3)}** | ${row.fps[i].toFixed(1)} |`),
-      `${name}: check docs/WORLD.md`,
-    );
+    ok(line?.endsWith(tableRow(`**${row.ms[i].toFixed(3)}**`, row.fps[i].toFixed(1))), `${name}: check docs/WORLD.md`);
   }
 }
 
@@ -103,8 +96,10 @@ const omni = markdown('docs/OMNI.md').split('#### Axis 3 — Anticipatory future
 equal(data.omni_forecast.horizons, [1, 2, 4, 8, 16]);
 for (const [i, series] of data.omni_forecast.series.entries()) {
   const table = omni[i].split('\n#### ')[0];
-  const values = series.values.map((value) => '**' + value.toFixed(4) + '**');
-  ok(table.includes('| **`folo-omni-n`** | ' + values.join(' | ') + ' |'), `${series.label}: check docs/OMNI.md`);
+  ok(
+    table.includes(tableRow('**`folo-omni-n`**', ...series.values.map((v) => '**' + v.toFixed(4) + '**'))),
+    `${series.label}: check docs/OMNI.md`,
+  );
 }
 
 const transfer = lines.join('\n').split('<!-- finetune:end -->')[1].split('**Earlier baseline reading')[0];
@@ -119,10 +114,7 @@ for (const row of data.finetune.rows) {
   const [folo, yolo] = row.values.map((value) => (value / 100).toFixed(4));
   ok(transfer.includes(`| ${row.dataset} | ${yolo} | **${folo}**`), `${row.label}: check fine-tuning means`);
   const printed = row.ranges.map((range) => range.map((v) => (v / 100).toFixed(3)).join('–'));
-  ok(
-    ranges.includes('| ' + row.dataset + ' | ' + printed.join(' | ') + ' |'),
-    row.dataset + ': check three-seed ranges',
-  );
+  ok(ranges.includes(tableRow(row.dataset, ...printed)), row.dataset + ': check three-seed ranges');
 }
 
 // The November rows allow YOLO26 to choose its fastest thread count per model.
@@ -177,14 +169,12 @@ for (const [size, threads] of [
 
 // The README lists accuracy and latency for the same two refinement settings.
 const readme = markdown('README.md').split('\n');
-for (const row of rows.filter((r) => r.edges)) {
-  const download = 'https://github.com/himent12/folo/releases/download/models-v2/' + row.model + '.folo';
-  const name = '[`' + row.model + '`](' + download + ')';
+for (const row of foloRows) {
+  const name = `[\`${row.model}\`](https://github.com/himent12/folo/releases/download/models-v2/${row.model}.folo)`;
   for (const mode of ['edges', 'rank']) {
     const key = row.model + '/' + mode;
-    const time = cpu.measurements[key].median_ms;
-    const cells = [name, mode === 'edges' ? 'On' : 'Off', row[mode][0].toFixed(2), time.toFixed(2)];
-    ok(readme.includes('| ' + cells.join(' | ') + ' |'), key + ': check README score and CPU time');
+    const cells = [name, mode === 'edges' ? 'On' : 'Off', row[mode][0].toFixed(2), cpu.measurements[key].median_ms.toFixed(2)];
+    ok(readme.includes(tableRow(...cells)), key + ': check README score and CPU time');
   }
 }
 

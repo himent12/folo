@@ -1,4 +1,5 @@
 // Site navigation, paths, and URL slug mapping.
+import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -46,3 +47,13 @@ export function slugFor(src: string): string {
   if (doc) return `${doc[1].toLowerCase().replace(/_/g, '-')}/`;
   throw new Error(`no URL scheme for ${src}`);
 }
+
+export const readRepoText = (rel: string): string =>
+  readFileSync(resolve(REPO_DIR, rel), 'utf8').replace(/\r\n/g, '\n');
+export const readRepoJson = <T = unknown>(rel: string): T =>
+  JSON.parse(readFileSync(resolve(REPO_DIR, rel), 'utf8')) as T;
+export const chartDataUri = (suffix: string): string =>
+  'data:image/svg+xml;base64,' +
+  readFileSync(resolve(REPO_DIR, `docs/img/charts/models-v2-${suffix}.svg`)).toString('base64');
+export const browserOptions = () =>
+  process.env.FOLO_SHOOT_BROWSER === 'chromium' ? {} : { channel: 'chrome' as const };

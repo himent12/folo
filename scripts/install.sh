@@ -62,8 +62,9 @@ if [ -n "$base_url" ]; then
   }
   from=$base_url
 elif [ -n "$token" ]; then
+  gh_get() { curl -fsSL -H "Authorization: Bearer $token" -H "Accept: $1" -o "$2" "$3"; }
   api="https://api.github.com/repos/$repo/releases/$([ "$version" = latest ] && printf latest || printf 'tags/%s' "$version")"
-  curl -fsSL -H "Authorization: Bearer $token" -H "Accept: application/vnd.github+json" -o "$tmp/release.json" "$api" ||
+  gh_get "application/vnd.github+json" "$tmp/release.json" "$api" ||
     die "could not read release $version of $repo (is it published, and can this token read the repository?)"
   # shellcheck disable=SC2020
   tr -d '\n' < "$tmp/release.json" | tr '{}' '\n\n' | sed 's/" *: *"/":"/g' > "$tmp/release.lines"
@@ -71,7 +72,7 @@ elif [ -n "$token" ]; then
   fetch() {
     url=$(grep -F "\"name\":\"$1\"" "$tmp/release.lines" | sed -n 's/.*"url":"\([^"]*\/releases\/assets\/[0-9]*\)".*/\1/p' | head -n 1)
     [ -n "$url" ] || die "release $version of $repo has no asset $1"
-    curl -fsSL -H "Authorization: Bearer $token" -H "Accept: application/octet-stream" -o "$2" "$url"
+    gh_get "application/octet-stream" "$2" "$url"
   }
   from="github.com/$repo ($version)"
 else

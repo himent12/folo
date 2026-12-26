@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import shutil
@@ -9,9 +10,10 @@ import struct
 import subprocess
 import sys
 import tempfile
+import unittest
 import zlib
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PYTHON_DIR = REPO_ROOT / "python"
@@ -105,6 +107,45 @@ def cli_boxes(cli: Path, model: Path, image: Path, preset: str, *options: str) -
         text=True,
     )
     return prediction_boxes(proc.stdout)
+
+
+def pad_rows(raw: bytes, row_bytes: int, height: int, stride: int, fill: bytes = b"") -> bytearray:
+    """Packs ``height`` tightly packed rows into a strided buffer with optional per-row trailing pad bytes."""
+    out = bytearray(stride * height)
+    for y in range(height):
+        dst = y * stride
+        out[dst : dst + row_bytes] = raw[y * row_bytes : (y + 1) * row_bytes]
+        if fill:
+            out[dst + row_bytes : dst + row_bytes + len(fill)] = fill
+    return out
+
+
+def optional_import(module: str, attr: Optional[str] = None) -> Any:
+    """Imports an optional runtime extra (e.g. NumPy, PIL.Image) or returns ``None`` if unavailable."""
+    try:
+        mod = importlib.import_module(module)
+        return getattr(mod, attr) if attr else mod
+    except ImportError:
+        return None
+
+
+def assert_boxes_match_json(
+    tc: unittest.TestCase,
+    got_boxes: Sequence[Any],
+    want_boxes: List[Dict[str, Any]],
+    *,
+    label: str = "boxes",
+    check_name: bool = True,
+) -> None:
+    """Asserts SDK ``DetectionBox`` results match CLI/golden JSON boxes within standard tolerances."""
+    tc.assertEqual(len(got_boxes), len(want_boxes), f"{label}: box count mismatch")
+    for idx, (a, b) in enumerate(zip(got_boxes, want_boxes)):
+        tc.assertEqual(a.class_id, int(b["class"]), f"{label}[{idx}] class_id")
+        if check_name and "name" in b:
+            tc.assertEqual(a.class_name, str(b["name"]), f"{label}[{idx}] class_name")
+        tc.assertAlmostEqual(a.conf, float(b["score"]), places=5, msg=f"{label}[{idx}] conf")
+        for coord in ("x1", "y1", "x2", "y2"):
+            tc.assertAlmostEqual(getattr(a, coord), float(b[coord]), places=4, msg=f"{label}[{idx}] {coord}")
 
 
 def real_checkpoints_dir() -> Optional[Path]:

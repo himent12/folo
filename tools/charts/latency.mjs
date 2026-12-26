@@ -65,8 +65,7 @@ export function latency(opts, { measurements, precision, batch }) {
       const height = narrow ? 14 : 19;
       text(pad, cy + row + 5, r.label, narrow ? 14 : 18, g.ink, 500);
       rect(left, cy + row - height / 2, x(r.median) - left, height, fill, 2);
-      line(x(r.median), cy + row, x(r.p90), cy + row, g.secondary, 1.5);
-      line(x(r.p90), cy + row - 6, x(r.p90), cy + row + 6, g.secondary, 2);
+      g.whisker(x(r.median), x(r.p90), cy + row, g.secondary, 1.5, 2, false);
       text(medianCol, cy + row + 5, r.median.toFixed(2), narrow ? 15 : 19, g.ink, 600, 'end');
       text(right, cy + row + 5, r.p90.toFixed(2), narrow ? 15 : 19, g.secondary, 400, 'end');
     });

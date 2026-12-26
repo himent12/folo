@@ -1,6 +1,5 @@
 // Shared HTML shell: top bar, sidebar, table of contents, search dialog.
-import { readFileSync } from 'node:fs';
-import { NAV, REPO_URL, slugFor } from './config.ts';
+import { NAV, REPO_URL, readRepoJson, slugFor } from './config.ts';
 import { relUrl } from './links.ts';
 import { escapeHtml, type Heading } from './markdown.ts';
 import { themeColors } from './tokens.ts';
@@ -23,7 +22,7 @@ export const ICONS = {
   fileText: icon('<path d="M4 2h5.5L13 5.5V14H4V2Z"/><path d="M9.5 2v3.5H13M6 8.5h5M6 11h3.5"/>', 12),
 };
 
-const { wordmark } = JSON.parse(readFileSync(new URL('../../design/artwork.json', import.meta.url), 'utf8'));
+const { wordmark } = readRepoJson<{ wordmark: { width: number; height: number; ink: string; accent: string } }>('design/artwork.json');
 export const LOGO = `<svg class="logo" viewBox="0 0 ${wordmark.width} ${wordmark.height}" width="${16 * wordmark.width / wordmark.height}" height="16" fill-rule="evenodd" aria-hidden="true"><path d="${wordmark.ink}" fill="currentColor"/><path d="${wordmark.accent}" fill="var(--accent-line)"/></svg>`;
 
 export interface ShellPage { slug: string; title: string; description: string; main: string; kind: 'doc' | 'landing' }

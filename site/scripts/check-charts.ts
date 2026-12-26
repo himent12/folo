@@ -3,14 +3,14 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { chromium } from 'playwright-core';
-import { REPO_DIR } from './config.ts';
+import { REPO_DIR, browserOptions } from './config.ts';
 
 const charts = resolve(REPO_DIR, 'docs/img/charts');
 const fonts = ['Regular', 'Medium', 'SemiBold'].map((style, i) => {
   const font = readFileSync(resolve(REPO_DIR, 'design/fonts', `Geist-${style}.woff2`));
   return `@font-face{font-family:Geist;font-weight:${400 + i * 100};src:url(data:font/woff2;base64,${font.toString('base64')})}`;
 });
-const browser = await chromium.launch(process.env.FOLO_SHOOT_BROWSER === 'chromium' ? {} : { channel: 'chrome' });
+const browser = await chromium.launch(browserOptions());
 try {
   const page = await browser.newPage();
   const phone = await browser.newPage({ viewport: { width: 320, height: 800 }, offline: true });

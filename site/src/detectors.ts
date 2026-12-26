@@ -1,6 +1,6 @@
 // Enhance the download-size picture on the landing page and in the benchmark guide.
 import type { Comparison, Detector } from '../scripts/detectors.ts';
-import { scatter } from './scatter.ts';
+import { formatCost, modelLabel, scatter } from './scatter.ts';
 import { detectorFigure, headNote, timingVariation } from './figure.ts';
 import './styles/detectors.css';
 
@@ -35,50 +35,28 @@ function difference(value: string, reference: string, digits: number) {
 function downloadCsv(rows: Detector[], metrics: string[]) {
   const data = [
     [
-      'Model',
-      'Box selection',
+      'Model', 'Box selection',
       ...metrics.map((name) => name + ' (COCO points)'),
       ...costs.map((s, i) => (i < 3 ? s : 'i7-14700KF P-core 1 thread ' + s)),
-      'Fastest round median (ms)',
-      'Slowest round median (ms)',
-      'Fusion',
-      'Box selection IoU',
-      'Max detections per image',
-      'Input (px)',
-      'Precision',
-      'Accuracy dataset',
-      'Accuracy images',
-      'Accuracy confidence',
-      'Latency confidence',
-      'Latency batch size',
-      'Latency images',
-      'Timed calls',
+      'Fastest round median (ms)', 'Slowest round median (ms)', 'Fusion', 'Box selection IoU',
+      'Max detections per image', 'Input (px)', 'Precision', 'Accuracy dataset', 'Accuracy images',
+      'Accuracy confidence', 'Latency confidence', 'Latency batch size', 'Latency images', 'Timed calls',
     ],
     ...rows.map((r) => [
-      r.model,
-      decoding[r.mode],
-      ...r.scores,
-      ...r.costs,
-      r.roundMin,
-      r.roundMax,
-      r.folo ? 'SEBF' : 'None',
-      r.folo ? 0.78 : r.mode === 'nms' ? 0.7 : '',
-      300,
-      '640x640',
-      'FP32',
-      'COCO val2017',
-      5000,
-      0.001,
-      0.25,
-      1,
-      64,
-      512,
+      r.model, decoding[r.mode], ...r.scores, ...r.costs, r.roundMin, r.roundMax,
+      r.folo ? 'SEBF' : 'None', r.folo ? 0.78 : r.mode === 'nms' ? 0.7 : '',
+      300, '640x640', 'FP32', 'COCO val2017', 5000, 0.001, 0.25, 1, 64, 512,
     ]),
   ];
-  const csv = data
-    .map((row) => row.map((value) => `"${String(value).replaceAll('"', '""')}"`).join(','))
-    .join('\r\n');
+  const csv = data.map((row) => row.map((value) => `"${String(value).replaceAll('"', '""')}"`).join(',')).join('\r\n');
   saveFile(csv + '\r\n', 'text/csv', 'folo-models-v2.csv');
+}
+
+function makeEl<K extends keyof HTMLElementTagNameMap>(tag: K, text?: string, props?: Partial<HTMLElementTagNameMap[K]>) {
+  const node = document.createElement(tag);
+  if (text !== undefined) node.textContent = text;
+  if (props) Object.assign(node, props);
+  return node;
 }
 
 function saveFile(data: string, type: string, name: string) {
@@ -125,11 +103,7 @@ export function compare(img: HTMLImageElement, offlineUrl?: string) {
     <figcaption>COCO val2017 accuracy · 5,000 images · FP32 · One 640 × 640 pass<br>FOLO models-v2 uses SEBF and DFL-Rank at IoU 0.78. Training data and budgets differed. <span></span></figcaption>`;
   const find = <T extends Element>(selector: string) => card.querySelector<T>(selector)!;
   if (offlineUrl) {
-    const offline = document.createElement('a');
-    offline.textContent = 'Save an offline copy (HTML)';
-    offline.href = offlineUrl;
-    offline.download = 'folo-detectors.html';
-    find('figcaption').append(' ', offline);
+    find('figcaption').append(' ', makeEl('a', 'Save an offline copy (HTML)', { href: offlineUrl, download: 'folo-detectors.html' }));
   }
   const svg = find<SVGSVGElement>('.detector-plot');
   const score = find<HTMLSelectElement>('.detector-score'),
@@ -177,14 +151,13 @@ export function compare(img: HTMLImageElement, offlineUrl?: string) {
 
   function showDifferences() {
     const reference = rows.find((row) => row.model === baseline);
+    const refLabel = reference ? modelLabel(reference.model) : '';
     const hint = find<HTMLElement>('.detector-hint');
     hint.textContent = reference
-      ? 'Differences from ' + reference.model.replace('yolo', 'YOLO') + ' using the displayed values.'
+      ? `Differences from ${refLabel} using the displayed values.`
       : 'Select a point or detector name to compare differences.';
     if (reference) {
-      const clear = document.createElement('button');
-      clear.type = 'button';
-      clear.textContent = 'Clear';
+      const clear = makeEl('button', 'Clear', { type: 'button' });
       clear.addEventListener('click', () => {
         const selected = body.querySelector<HTMLButtonElement>('button[aria-pressed="true"]');
         baseline = undefined;
@@ -193,12 +166,10 @@ export function compare(img: HTMLImageElement, offlineUrl?: string) {
       });
       hint.append(' ', clear);
     }
-    const x = cost.selectedIndex,
-      y = score.selectedIndex;
+    const x = cost.selectedIndex, y = score.selectedIndex;
     const decimals = x === 2 ? 3 : 2;
     for (const [i, tr] of [...body.rows].entries()) {
-      const row = rows[i];
-      const selected = row === reference;
+      const selected = rows[i] === reference;
       tr.classList.toggle('is-reference', selected);
       tr.querySelector('button')!.setAttribute('aria-pressed', String(selected));
       tr.querySelectorAll('small').forEach((el) => el.remove());
@@ -207,48 +178,32 @@ export function compare(img: HTMLImageElement, offlineUrl?: string) {
       [reference.costs[x], reference.scores[y]].forEach((value, j) => {
         const cell = tr.cells[j + 1];
         const digits = j === 0 ? decimals : 2;
-        const note = document.createElement('small');
-        note.textContent = difference(cell.textContent!, value.toFixed(digits), digits);
-        cell.setAttribute(
-          'aria-label',
-          cell.textContent +
-            ', difference from ' +
-            reference.model.replace('yolo', 'YOLO') +
-            ' ' +
-            note.textContent,
-        );
-        cell.append(note);
+        const delta = difference(cell.textContent!, value.toFixed(digits), digits);
+        cell.setAttribute('aria-label', `${cell.textContent}, difference from ${refLabel} ${delta}`);
+        cell.append(makeEl('small', delta));
       });
     }
-    status.textContent = reference
-      ? 'Comparing with ' + reference.model.replace('yolo', 'YOLO') + '.'
-      : 'Showing absolute values.';
+    status.textContent = reference ? `Comparing with ${refLabel}.` : 'Showing absolute values.';
     draw();
   }
 
   function update() {
-    const x = cost.selectedIndex,
-      y = score.selectedIndex;
+    const x = cost.selectedIndex, y = score.selectedIndex;
     const foloMode = edges.checked ? 'edges' : 'rank';
     const yoloMode = head.value === 'nms' ? 'nms' : 'e2e';
     plotRows = data.models.filter((r) => r.mode === (r.folo ? foloMode : yoloMode));
     // Compare like sizes regardless of how the reader sorts the table.
     const matchup = find<HTMLElement>('.detector-matchup');
-    const label = edges.checked ? 'FOLO v2 + edges' : 'FOLO v2';
-    const summary = document.createElement('span');
-    summary.textContent = label + ' vs. YOLO26 ' + (yoloMode === 'e2e' ? 'end-to-end' : 'NMS');
-    matchup.replaceChildren(summary);
-    for (const [size, name] of [['n', 'Nano'], ['s', 'Small']]) {
-      const points = (model: string) => plotRows.find((r) => r.model === model)!.scores[y].toFixed(2);
-      const delta = difference(points('folo-' + size), points('yolo26' + size), 2);
-      const pair = document.createElement('strong');
-      pair.textContent = `${name} ${delta} ${score.value}`;
-      matchup.append(pair);
-    }
-    const value = (r: Detector) => (column === 2 ? r.scores[y] : r.costs[x]);
-    rows = plotRows.toSorted(
-      (a, b) => (ascending ? 1 : -1) * (column === 0 ? a.model.localeCompare(b.model) : value(a) - value(b)),
+    const summary = makeEl('span', `${edges.checked ? 'FOLO v2 + edges' : 'FOLO v2'} vs. YOLO26 ${yoloMode === 'e2e' ? 'end-to-end' : 'NMS'}`);
+    matchup.replaceChildren(
+      summary,
+      ...([['n', 'Nano'], ['s', 'Small']] as const).map(([size, name]) => {
+        const pts = (model: string) => plotRows.find((r) => r.model === model)!.scores[y].toFixed(2);
+        return makeEl('strong', `${name} ${difference(pts('folo-' + size), pts('yolo26' + size), 2)} ${score.value}`);
+      }),
     );
+    const value = (r: Detector) => (column === 2 ? r.scores[y] : r.costs[x]);
+    rows = plotRows.toSorted((a, b) => (ascending ? 1 : -1) * (column === 0 ? a.model.localeCompare(b.model) : value(a) - value(b)));
     const labels = ['Detector', cost.value, score.value];
     headers.forEach((header, i) => {
       header.textContent = labels[i];
@@ -257,26 +212,15 @@ export function compare(img: HTMLImageElement, offlineUrl?: string) {
     });
     body.replaceChildren(
       ...rows.map((r) => {
-        const tr = document.createElement('tr');
+        const tr = makeEl('tr');
         tr.dataset.model = r.model;
-        const name = document.createElement('th');
-        name.scope = 'row';
-        const button = document.createElement('button');
-        button.type = 'button';
-        button.textContent = r.model.replace('yolo', 'YOLO');
-        button.title = 'Use this detector as the reference';
-        button.addEventListener('click', () => {
-          baseline = baseline === r.model ? undefined : r.model;
-          showDifferences();
-        });
+        const name = makeEl('th', undefined, { scope: 'row' });
+        const button = makeEl('button', modelLabel(r.model), { type: 'button', title: 'Use this detector as the reference' });
+        button.addEventListener('click', () => { baseline = baseline === r.model ? undefined : r.model; showDifferences(); });
         button.addEventListener('focus', () => highlight(r.model));
         button.addEventListener('blur', () => highlight());
         name.append(button);
-        const price = document.createElement('td'),
-          result = document.createElement('td');
-        price.textContent = r.costs[x].toFixed(x === 2 ? 3 : 2);
-        result.textContent = r.scores[y].toFixed(2);
-        tr.append(name, price, result);
+        tr.append(name, makeEl('td', formatCost(r.costs[x], x)), makeEl('td', r.scores[y].toFixed(2)));
         return tr;
       }),
     );

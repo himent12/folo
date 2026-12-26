@@ -1,7 +1,7 @@
 // design/tokens.json -> CSS custom properties (matching Studio's web/src/lib/design/tokens.css).
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { relative, resolve } from 'node:path';
-import { REPO_DIR } from './config.ts';
+import { REPO_DIR, readRepoJson } from './config.ts';
 
 const DESIGN_DIR = resolve(REPO_DIR, 'design'), HEX = /^#([0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$/;
 type Json = Record<string, unknown>;
@@ -13,7 +13,7 @@ interface TypeStep { size: number; line: number; tracking: number; weight: numbe
 const kebab = (s: string) => s.replace(/[_.]/g, '-');
 const px = (n: number) => (n === 0 ? '0' : `${n}px`);
 const entries = (o: unknown) => Object.entries(o as Json).filter(([k]) => !k.startsWith('$'));
-const readTokens = () => JSON.parse(readFileSync(resolve(DESIGN_DIR, 'tokens.json'), 'utf8')) as Json;
+const readTokens = () => readRepoJson<Json>('design/tokens.json');
 const block = (sel: string, vars: Var[], indent = '') => `${indent}${sel} {\n${vars.map(([k, v]) => `${indent}  ${k}: ${v};`).join('\n')}\n${indent}}\n`;
 const hex = (v: unknown, where: string): string => {
   if (typeof v !== 'string' || !HEX.test(v)) throw new Error(`tokens.json ${where}: expected #RRGGBB or #RRGGBBAA, got ${v}`);

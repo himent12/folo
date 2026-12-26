@@ -7,8 +7,8 @@ import os
 from dataclasses import dataclass
 from typing import Any, Optional, Tuple, Union
 
-from ._ffi import CFoloImageView
-from .errors import FoloInvalidImageError, FoloStatus
+from ._ffi import CFoloImageView, _MAX_U32, _is_strict_int
+from .errors import FoloError, FoloStatus, _status_error
 from .types import ImageInput
 
 
@@ -32,14 +32,7 @@ class MemoryImageSource:
     keepalive: Any
 
     def to_c_view(self) -> CFoloImageView:
-        return CFoloImageView(
-            data=self.ptr,
-            data_len=self.data_len,
-            width=self.width,
-            height=self.height,
-            channels=self.channels,
-            stride_bytes=self.stride_bytes,
-        )
+        return CFoloImageView(self.ptr, self.data_len, self.width, self.height, self.channels, self.stride_bytes)
 
     def to_tight_rgb_bytes(self) -> Tuple[bytes, int, int]:
         """Returns tightly packed RGB ``bytes`` (stripping alpha or padding if needed)."""
@@ -70,21 +63,13 @@ class MemoryImageSource:
 NormalizedSource = Union[FileImageSource, MemoryImageSource]
 
 
-def _invalid_image(msg: str) -> FoloInvalidImageError:
-    return FoloInvalidImageError(msg, status=FoloStatus.INVALID_IMAGE, code="invalid_image")
-
-
-_MAX_U32 = 0xFFFFFFFF
+def _invalid_image(msg: str) -> FoloError:
+    return _status_error(FoloStatus.INVALID_IMAGE, msg)
 
 
 def _validate_dims(width: Any, height: Any, channels: Any, stride_bytes: Any) -> Tuple[int, int, int, int]:
-    for label, val in (
-        ("width", width),
-        ("height", height),
-        ("channels", channels),
-        ("stride_bytes", stride_bytes),
-    ):
-        if isinstance(val, bool) or not isinstance(val, int):
+    for label, val in (("width", width), ("height", height), ("channels", channels), ("stride_bytes", stride_bytes)):
+        if not _is_strict_int(val):
             raise _invalid_image(f"image {label} must be an int, got {type(val).__name__}")
     if width <= 0 or height <= 0:
         raise _invalid_image(f"image dimensions must be positive, got {width}x{height}")
@@ -96,10 +81,28 @@ def _validate_dims(width: Any, height: Any, channels: Any, stride_bytes: Any) ->
         raise _invalid_image(f"stride_bytes must be >= 0, got {stride_bytes}")
     row_bytes = width * channels
     if stride_bytes != 0 and stride_bytes < row_bytes:
-        raise _invalid_image(
-            f"stride_bytes ({stride_bytes}) is smaller than width * channels ({row_bytes})"
-        )
+        raise _invalid_image(f"stride_bytes ({stride_bytes}) is smaller than width * channels ({row_bytes})")
     return (width, height, channels, stride_bytes)
+
+
+def _check_buffer_len(actual_len: int, width: int, height: int, channels: int, stride_bytes: int) -> Tuple[int, int]:
+    row_bytes = width * channels
+    stride = stride_bytes or row_bytes
+    required = (height - 1) * stride + row_bytes
+    if stride_bytes == 0 and actual_len != height * row_bytes:
+        raise _invalid_image(f"tight image buffer length mismatch: expected {height * row_bytes} bytes, got {actual_len}")
+    if actual_len < required:
+        raise _invalid_image(f"image buffer length ({actual_len}) is smaller than required ({required} bytes)")
+    return row_bytes, stride
+
+
+def _copy_bgr_region(dst: bytearray, dst_off: int, src: memoryview, channels: int) -> None:
+    end = dst_off + len(src)
+    dst[dst_off:end:channels] = src[2::channels]
+    dst[dst_off + 1 : end : channels] = src[1::channels]
+    dst[dst_off + 2 : end : channels] = src[0::channels]
+    if channels == 4:
+        dst[dst_off + 3 : end : 4] = src[3::4]
 
 
 def _swap_bgr_bytes(
@@ -110,35 +113,14 @@ def _swap_bgr_bytes(
     stride_bytes: int,
 ) -> bytes:
     """Swaps channel 0 and channel 2 (BGR/BGRA -> RGB/RGBA) into a tightly packed ``bytes`` buffer."""
-    row_bytes = width * channels
-    stride = stride_bytes if stride_bytes > 0 else row_bytes
-    required = (height - 1) * stride + row_bytes
     mv = memoryview(raw).cast("B")
-    if stride_bytes == 0 and len(mv) != height * row_bytes:
-        raise _invalid_image(
-            f"tight image buffer length mismatch: expected {height * row_bytes} bytes, got {len(mv)}"
-        )
-    if len(mv) < required:
-        raise _invalid_image(
-            f"image buffer length ({len(mv)}) is smaller than required ({required} bytes)"
-        )
+    row_bytes, stride = _check_buffer_len(len(mv), width, height, channels, stride_bytes)
     out = bytearray(height * row_bytes)
     if stride == row_bytes:
-        src = mv[: height * row_bytes]
-        out[0::channels] = src[2::channels]
-        out[1::channels] = src[1::channels]
-        out[2::channels] = src[0::channels]
-        if channels == 4:
-            out[3::4] = src[3::4]
+        _copy_bgr_region(out, 0, mv[: height * row_bytes], channels)
     else:
         for y in range(height):
-            row = mv[y * stride : y * stride + row_bytes]
-            dst_off = y * row_bytes
-            out[dst_off : dst_off + row_bytes : channels] = row[2::channels]
-            out[dst_off + 1 : dst_off + row_bytes : channels] = row[1::channels]
-            out[dst_off + 2 : dst_off + row_bytes : channels] = row[0::channels]
-            if channels == 4:
-                out[dst_off + 3 : dst_off + row_bytes : 4] = row[3::4]
+            _copy_bgr_region(out, y * row_bytes, mv[y * stride : y * stride + row_bytes], channels)
     return bytes(out)
 
 
@@ -175,14 +157,7 @@ def _buffer_to_memory_source(
         buf = buf.cast("B")
 
     actual_len = len(buf)
-    row_bytes = width * channels
-    min_len = (height - 1) * (stride_bytes or row_bytes) + row_bytes
-    if stride_bytes == 0 and actual_len != height * row_bytes:
-        raise _invalid_image(
-            f"tight image buffer length mismatch: expected {height * row_bytes} bytes, got {actual_len}"
-        )
-    if actual_len < min_len:
-        raise _invalid_image(f"strided image buffer too short: expected >= {min_len} bytes, got {actual_len}")
+    _check_buffer_len(actual_len, width, height, channels, stride_bytes)
 
     # A read-only slice may have a non-zero offset. Materialize it once, after length checks.
     if isinstance(buf, memoryview) and buf.readonly:
@@ -223,11 +198,9 @@ def _normalize_array_interface(source: Any, *, bgr: bool) -> MemoryImageSource:
     if (
         isinstance(data_info, tuple)
         and data_info
-        and isinstance(data_info[0], int)
-        and not isinstance(data_info[0], bool)
+        and _is_strict_int(data_info[0])
         and data_info[0] > 0
-        and isinstance(offset, int)
-        and not isinstance(offset, bool)
+        and _is_strict_int(offset)
         and offset >= 0
     ):
         valid_ptr = data_info[0] + offset
@@ -241,8 +214,7 @@ def _normalize_array_interface(source: Any, *, bgr: bool) -> MemoryImageSource:
             and len(strides) == 3
             and strides[2] == 1
             and strides[1] == channels
-            and isinstance(strides[0], int)
-            and not isinstance(strides[0], bool)
+            and _is_strict_int(strides[0])
             and strides[0] >= row_bytes
         ):
             row_stride = strides[0]
@@ -291,19 +263,9 @@ def _is_pil_image(source: Any) -> bool:
 def _normalize_pil_image(source: Any, *, bgr: bool) -> MemoryImageSource:
     """Duck-typed PIL.Image.Image adapter requiring no Pillow import."""
     mode = str(source.mode)
-    if mode == "RGB":
-        img = source
-        channels = 3
-    elif mode == "RGBA":
-        img = source
-        channels = 4
-    else:
-        img = source.convert("RGB")
-        channels = 3
-
+    img = source if mode in ("RGB", "RGBA") else source.convert("RGB")
     width, height = img.size
-    raw = img.tobytes()
-    return _buffer_to_memory_source(raw, width, height, channels, 0, bgr=bgr)
+    return _buffer_to_memory_source(img.tobytes(), width, height, 4 if mode == "RGBA" else 3, 0, bgr=bgr)
 
 
 def normalize_source(source: Any, *, bgr: bool = False) -> NormalizedSource:

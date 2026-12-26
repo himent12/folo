@@ -12,10 +12,7 @@ function curves(opts, spec) {
   const px = scale(0, xValues ? Math.log2(xTicks.at(-1)) : spec.xMax, left + (xValues ? 24 : 0), end);
   const x = (v) => px(xValues ? Math.log2(v) : v);
   const y = scale(ticks[0], spec.yMax ?? ticks.at(-1), base, top);
-  for (const v of ticks) {
-    line(left, y(v), end, y(v), v !== ticks[0] ? g.grid : g.axis);
-    text(left - (narrow ? 8 : 12), y(v) + 5, v, tick, g.muted, 400, 'end');
-  }
+  g.yAxis(ticks, y, left, end);
   for (const v of xTicks) {
     line(x(v), base, x(v), base + 5);
     text(x(v), base + 24, v, tick, g.muted, 400, 'middle');
