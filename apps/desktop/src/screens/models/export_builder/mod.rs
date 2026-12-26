@@ -4,13 +4,12 @@ pub(crate) mod command;
 #[cfg(test)]
 mod tests;
 
-use folo_ui::prelude::FluentBuilder;
 use folo_ui::{
     AnyElement, Context, Div, InteractiveElement, IntoElement, ParentElement, Stateful, Styled, Window, div,
     px,
 };
 
-use super::{ModelDivExt, col, muted, muted_wrap, panel_col, row, sm_tnum, sm_wrap, wrap_between, wrap_row};
+use super::{col, muted, muted_wrap, panel_col, row, sm_tnum, sm_wrap, wrap_between, wrap_row};
 use crate::api::{Head, Model, Split};
 use crate::app::FoloApp;
 use crate::controls::Btn;
@@ -28,7 +27,7 @@ const SPLIT_LABELS: [&str; 3] = ["val", "train", "test"];
 type ChipSpec = (&'static str, &'static str, bool, &'static str, fn(&mut ModelCliState));
 
 fn labeled(t: &Theme, label: &'static str, ctl: impl IntoElement) -> Div {
-    row(8.).child(muted(t, label)).child(ctl)
+    row(8.).pair(muted(t, label), ctl)
 }
 
 fn cli_chips(
@@ -170,19 +169,16 @@ impl FoloApp {
                         div()
                             .pad_xy(12., 10.)
                             .surface_box(t.bg_inset, t.line_subtle, radius::MD)
-                            .child(sm_wrap(t.text_primary, built.command).font_family(crate::theme::MONO)),
+                            .child(sm_wrap(t.text_primary, built.command).mono()),
                     )
                     .child(
                         wrap_between(12.)
                             .child(
                                 col(2.)
-                                    .flex_1()
-                                    .min_w(px(200.))
-                                    .when_some(built.hint, |d, h| d.child(muted_wrap(&t, h)))
-                                    .when_some(server_unsupported_reason, |d, r| {
-                                        d.child(sm_wrap(t.warning_text, r))
-                                    })
-                                    .when_some(built.quote_note, |d, n| d.child(sm_wrap(t.warning_text, n))),
+                                    .grow_from(200.)
+                                    .child_some(built.hint, |h| muted_wrap(&t, h))
+                                    .child_some(server_unsupported_reason, |r| sm_wrap(t.warning_text, r))
+                                    .child_some(built.quote_note, |n| sm_wrap(t.warning_text, n)),
                             )
                             .child(
                                 row(8.)
@@ -190,8 +186,7 @@ impl FoloApp {
                                     .child(
                                         // Zero-gap wrapper keeps Tab order intact when the disabled trigger unmounts.
                                         div()
-                                            .flex()
-                                            .items_center()
+                                            .row()
                                             .child(copy_btn)
                                             .children(disabled_anchor.map(|fh| div().track_focus(&fh))),
                                     )
@@ -234,8 +229,7 @@ impl FoloApp {
             labeled(t, "F32 MAC budget", qseg!("quant-f32-macs", QuantF32MacBudget, quant_f32_macs))
         });
         wrap_row(gap)
-            .child(labeled(t, "Calibration", q_seg))
-            .child(labeled(t, "Selective f32", pol_seg))
+            .pair(labeled(t, "Calibration", q_seg), labeled(t, "Selective f32", pol_seg))
             .children(macs_ctl)
     }
 
@@ -302,7 +296,7 @@ impl FoloApp {
             _ => None,
         };
         wrap_between(10.)
-            .child(row(8.).child(muted(t, "Format").med()).child(fmt_seg))
+            .child(row(8.).pair(muted(t, "Format").med(), fmt_seg))
             .children(extra)
             .into_any_element()
     }
@@ -369,7 +363,7 @@ impl FoloApp {
             },
         );
         wrap_between(10.)
-            .child(wrap_row(10.).child(labeled(t, "Split", split_seg)).child(save_thresholds))
+            .child(wrap_row(10.).pair(labeled(t, "Split", split_seg), save_thresholds))
             .child(self.export_cli_precision_controls(
                 t,
                 m,
@@ -458,7 +452,7 @@ impl FoloApp {
             slider_row("model-cli-iou", label, self.model_cli.predict_iou, MODEL_CLI_IOU, cx)
         });
         col(10.)
-            .child(wrap_between(10.).child(wrap_row(6.).children(chips)).child(prec_ctl))
+            .child(wrap_between(10.).pair(wrap_row(6.).children(chips), prec_ctl))
             .child(wrap_row(20.).child(conf_control).children(iou_control))
             .into_any_element()
     }

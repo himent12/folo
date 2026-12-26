@@ -12,7 +12,6 @@ use super::{focus_tip, has_cmd_mods, tip};
 use crate::app::{Drag, FoloApp, act, focus_ring};
 use crate::input::TextInput;
 use crate::theme::{radius, size as tsize, theme, ty};
-use crate::ui::ui_ext::LayoutExt;
 use crate::ui::*;
 
 /// Which shared chart cursor a chart group drives.
@@ -81,19 +80,20 @@ impl FoloApp {
             .row()
             .flex_none()
             .gap(px(6.))
-            .rounded(px(radius::MD))
-            .bg(t.bg_raised)
-            .border_1()
-            .border_color(if fh.is_focused(window) { t.accent_line } else { t.line_control })
+            .surface_box(
+                t.bg_raised,
+                if fh.is_focused(window) { t.accent_line } else { t.line_control },
+                radius::MD,
+            )
             .cursor_text()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |_, _: &MouseDownEvent, w, cx| (w.focus(&focus_fh), cx.notify()).0),
             )
-            .when(ring, |d| d.child(focus_ring(&t, radius::MD)))
+            .child_if(ring, || focus_ring(&t, radius::MD))
             .child(icon("icons/search.svg", 14., t.text_tertiary))
-            .child(div().flex_1().min_w_0().text_size(px(ty::SM.size)).child(input))
-            .when_some(clear, |d, c| d.child(c))
+            .child(div().grow().text_size(px(ty::SM.size)).child(input))
+            .child_some(clear, |c| c)
             .into_any_element()
     }
 
@@ -327,10 +327,8 @@ impl FoloApp {
                     .h(px(3.))
                     .rounded_full()
                     .bg(t.line_control)
-                    .child(
+                    .pair(
                         div().absolute().left_0().top_0().h_full().w(px(8.)).rounded_l_full().bg(fill_color),
-                    )
-                    .child(
                         div()
                             .absolute()
                             .left(px(7.))
@@ -356,7 +354,7 @@ impl FoloApp {
                         .hover(|s| {
                             s.shadow(t.shadow_md()).bg(crate::theme::over(folo_ui::white(), t.accent_muted))
                         })
-                        .when(ring, |d| d.child(focus_ring(&t, 7.))),
+                        .child_if(ring, || focus_ring(&t, 7.)),
                 ),
             )
     }
@@ -522,7 +520,7 @@ impl FoloApp {
                 .into_any_element()
             })
             .collect();
-        div().flex().gap(px(12.)).children(items)
+        div().flex_gap(12.).children(items)
     }
 
     pub fn segmented(
@@ -608,10 +606,7 @@ impl FoloApp {
             .row()
             .map(|d| if fill { d.w_full() } else { d.flex_none() })
             .gap(px(2.))
-            .rounded(px(radius::MD))
-            .bg(t.bg_inset)
-            .border_1()
-            .border_color(t.line_control)
+            .surface_box(t.bg_inset, t.line_control, radius::MD)
             .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
                 if n == 0 || has_cmd_mods(ev) {
                     return;
@@ -630,7 +625,7 @@ impl FoloApp {
                     cx.notify();
                 }
             }))
-            .when(ring, |d| d.child(focus_ring(&t, radius::MD)))
+            .child_if(ring, || focus_ring(&t, radius::MD))
             .when(ring && off.iter().any(Option::is_some), |d| {
                 let mut why: Vec<(Vec<&str>, &str)> = Vec::new();
                 for (label, w) in options.iter().zip(&off) {

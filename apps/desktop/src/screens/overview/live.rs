@@ -8,7 +8,7 @@ use folo_ui::{
 };
 
 use super::page::{hero_height, two_columns};
-use super::{ScreenDivExt, col, hstack, mem_meter_data, ov_panel, sm, sm_tnum, vstack};
+use super::{col, hstack, mem_meter_data, ov_panel, sm, sm_tnum, vstack};
 use crate::api::{Run, RunExt, time};
 use crate::app::{FoloApp, Route, act};
 use crate::charts::{End, LineChart, Series, line_chart};
@@ -71,9 +71,7 @@ impl FoloApp {
             Some((d, step, _)) if d.map50_95.is_empty() && d.map50.is_empty() => (
                 div()
                     .h(px(hero_h + 16.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
+                    .center()
                     .child(
                         text(ty::BASE, t.text_secondary)
                             .child("Accuracy appears after the first validation."),
@@ -140,8 +138,8 @@ impl FoloApp {
                 let sv = |x: f32| fmt_score_on(x, top);
                 let v = |pts: &[(f32, f32)]| crate::charts::value_at(pts, hover, 0., total).map(sv);
                 let legend_el = hstack(12.)
-                    .when_some(epoch.as_ref().filter(|_| hover.is_none()), |d, e| {
-                        d.child(sm_tnum(t.text_tertiary, format!("Latest · ep {}", e.epoch)))
+                    .child_some(epoch.as_ref().filter(|_| hover.is_none()), |e| {
+                        sm_tnum(t.text_tertiary, format!("Latest · ep {}", e.epoch))
                     })
                     .child(legend_value(&t, "mAP50-95", t.chart_series[0], false, v(&d.map50_95)))
                     .child(legend_value(&t, "mAP50", t.chart_series[1], true, v(&d.map50)))
@@ -183,8 +181,7 @@ impl FoloApp {
                 .min_w_0()
                 .pl(px(card_pad))
                 .when(block, |d| {
-                    d.flex()
-                        .flex_col()
+                    d.col()
                         .justify_center()
                         .pr(px(card_pad))
                         .py(px(card_pad_y))
@@ -196,13 +193,9 @@ impl FoloApp {
                 .child(
                     vstack(if block { 8. } else { 4. })
                         .min_w_0()
-                        .child(
-                            hstack(6.)
-                                .child(icon(icons[i], 14., t.text_secondary))
-                                .child(kpi_label(&t, label)),
-                        )
+                        .child(hstack(6.).pair(icon(icons[i], 14., t.text_secondary), kpi_label(&t, label)))
                         .child(value)
-                        .when_some(detail, |d, s| d.child(kpi_note(&t).child(s))),
+                        .child_some(detail, |s| kpi_note(&t).child(s)),
                 )
         };
         let kpis = div()
@@ -280,16 +273,15 @@ impl FoloApp {
             ))
             .map(|d| {
                 if block {
-                    d.child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .child(col().w(px(self.side_w(window) - 1.)).flex_none().child(kpis))
-                            .child(div().grow().rule_l(&t).child(section)),
-                    )
+                    d.child(div().w_full().flex().pair(
+                        col().w_fix(self.side_w(window) - 1.).child(kpis),
+                        div().grow().rule_l(&t).child(section),
+                    ))
                 } else {
-                    d.child(div().w_full().py(px(card_pad_y)).child(kpis))
-                        .child(div().w_full().min_w_0().rule_t(&t).child(section))
+                    d.pair(
+                        div().w_full().py(px(card_pad_y)).child(kpis),
+                        div().full_min0().rule_t(&t).child(section),
+                    )
                 }
             })
             .children(footer)
@@ -310,9 +302,8 @@ impl FoloApp {
         let mut row = div()
             .min_h(px(40.))
             .pad_xy(16., 8.)
-            .flex()
+            .row()
             .flex_wrap()
-            .items_center()
             .gap_x(px(24.))
             .justify_between()
             .gap_y(px(6.))
@@ -331,15 +322,16 @@ impl FoloApp {
             });
         }
         let (mem, mem_text) = mem_meter_data(&s);
-        row = row
-            .child(meter(
+        row = row.pair(
+            meter(
                 "icons/cpu.svg",
                 format!("CPU · {} threads", s.cpu.threads).into(),
                 format!("{:.0}%", s.cpu.util * 100.),
                 s.cpu.util,
                 t.text_tertiary,
-            ))
-            .child(meter("icons/layers.svg", "Memory".into(), mem_text, mem, t.text_tertiary));
+            ),
+            meter("icons/layers.svg", "Memory".into(), mem_text, mem, t.text_tertiary),
+        );
         Some(row.into_any_element())
     }
 }

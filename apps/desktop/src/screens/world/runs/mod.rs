@@ -8,8 +8,7 @@ mod new_run;
 #[cfg(test)]
 pub(crate) use diagnostics::{is_eval_world_epoch, latest_eval_world_epoch, world_acs_eval_points};
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{AnyElement, Context, InteractiveElement, IntoElement, ParentElement, Styled, Window, div, px};
+use folo_ui::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, px};
 
 use crate::api::Label;
 use crate::app::FoloApp;
@@ -17,7 +16,7 @@ use crate::controls::Btn;
 use crate::screens::overview::kit::*;
 use crate::screens::{loading_rows, th};
 use crate::store::Load;
-use crate::theme::{Theme, radius, size as tsize, space, ty};
+use crate::theme::{Theme, radius, space, ty};
 use crate::ui::*;
 
 use super::{fmt_world_size, world_arch_meta_badges, world_cloud_badge};
@@ -112,44 +111,35 @@ impl FoloApp {
                 .into_any_element(),
             Load::Failed(e) => self.error_panel(e, "world-runs-retry", window, cx),
             Load::Ready(list) if list.runs.is_empty() => panel_col(t)
-                .child(panel_header(t, "World Training Runs").child(new_btn))
-                .child(empty_state(
-                    t,
-                    "icons/activity.svg",
-                    "No world training runs",
-                    if needs_dataset {
-                        "Generate an episode dataset before starting your first training run."
-                    } else {
-                        "Train a world model on one of your episode datasets."
-                    },
-                    Tone::Neutral,
-                ))
+                .pair(
+                    panel_header(t, "World Training Runs").child(new_btn),
+                    empty_state(
+                        t,
+                        "icons/activity.svg",
+                        "No world training runs",
+                        if needs_dataset {
+                            "Generate an episode dataset before starting your first training run."
+                        } else {
+                            "Train a world model on one of your episode datasets."
+                        },
+                        Tone::Neutral,
+                    ),
+                )
                 .into_any_element(),
             Load::Ready(list) => {
                 let runs = list.runs.clone();
                 let selected_id = self.world.selected_run_id.clone();
                 let busy = self.world.busy_runs.clone();
                 let cols = WorldRunCols::fit(self.content_width(window));
-                let head = hstack(cols.gap)
-                    .h(px(tsize::ROW_DENSE))
-                    .mx(px(space::S_1))
-                    .px(px(space::S_3))
-                    .rule_b(t)
-                    .child(div().grow().child(th(t, "Run")))
-                    .when(cols.arch, |d| d.child(w_fix(cols.arch_w).child(th(t, "Arch"))))
-                    .when(cols.size, |d| d.child(w_fix(cols.size_w).child(th(t, "Size"))))
-                    .when(cols.dataset, |d| d.child(w_fix(cols.dataset_w).child(th(t, "Dataset"))))
-                    .child(w_fix(cols.status_w).child(th(t, "Status")))
-                    .child(r_cell(cols.epoch_w, th(t, "Epoch")))
-                    .when(cols.psnr, |d| d.child(r_cell(cols.psnr_w, th(t, "PSNR"))))
-                    .child(
-                        div()
-                            .min_w(px(cols.actions_w))
-                            .flex_none()
-                            .flex()
-                            .justify_end()
-                            .child(th(t, "Actions")),
-                    );
+                let head = dense_table_row(t, cols.gap)
+                    .child(flex_cell(th(t, "Run")))
+                    .child_if(cols.arch, || fixed_cell(cols.arch_w, th(t, "Arch")))
+                    .child_if(cols.size, || fixed_cell(cols.size_w, th(t, "Size")))
+                    .child_if(cols.dataset, || fixed_cell(cols.dataset_w, th(t, "Dataset")))
+                    .child(fixed_cell(cols.status_w, th(t, "Status")))
+                    .child(right_cell(cols.epoch_w, th(t, "Epoch")))
+                    .child_if(cols.psnr, || right_cell(cols.psnr_w, th(t, "PSNR")))
+                    .child(action_cell(cols.actions_w, th(t, "Actions")));
 
                 let rows: Vec<AnyElement> = runs
                     .into_iter()
@@ -208,51 +198,39 @@ impl FoloApp {
                                 move |this, _, cx| this.world_delete_run(act_id.clone(), cx),
                             )
                         };
-                        let base_row = hstack(cols.gap)
-                            .id(folo_ui::SharedString::from(format!("world-run-row-{}", run.id)))
-                            .h(px(tsize::ROW))
-                            .mx(px(space::S_1))
-                            .px(px(space::S_3))
-                            .rounded(px(radius::MD));
-                        let row_el = (if is_sel {
-                            base_row.bg(t.bg_selected).cursor_pointer()
-                        } else {
-                            base_row.click_bg(t)
-                        })
-                        .child(
-                            hstack(space::S_2)
-                                .grow()
-                                .min_w_0()
-                                .child(text(ty::BASE, t.text_primary).med().ellipsis().child(run.name))
-                                .children(meta_badges)
-                                .children(cloud_tag),
-                        )
-                        .when(cols.arch, |d| {
-                            d.child(
-                                w_fix(cols.arch_w)
-                                    .child(sm(t.text_secondary, run.config.arch.as_str()).ellipsis()),
+                        let base_row =
+                            selectable_row(t, cols.gap, format!("world-run-row-{}", run.id), is_sel);
+                        let row_el = base_row
+                            .child(
+                                hstack(space::S_2)
+                                    .grow()
+                                    .child(text(ty::BASE, t.text_primary).med().ellipsis().child(run.name))
+                                    .children(meta_badges)
+                                    .children(cloud_tag),
                             )
-                        })
-                        .when(cols.size, |d| {
-                            d.child(w_fix(cols.size_w).child(sm_tnum(t.text_secondary, size_str)))
-                        })
-                        .when(cols.dataset, |d| {
-                            d.child(w_fix(cols.dataset_w).child(sm(t.text_secondary, ds_name).ellipsis()))
-                        })
-                        .child(w_fix(cols.status_w).child(status))
-                        .child(r_cell(
-                            cols.epoch_w,
-                            sm_tnum(t.text_secondary, format!("{} / {}", run.epoch, run.epochs)),
-                        ))
-                        .when(cols.psnr, |d| d.child(r_cell(cols.psnr_w, sm_tnum(t.text_primary, psnr))))
-                        .child(
-                            div()
-                                .min_w(px(cols.actions_w))
-                                .flex_none()
-                                .flex()
-                                .justify_end()
-                                .child(hstack(space::S_1_5).children(play_btn).child(action_btn)),
-                        );
+                            .child_if(cols.arch, || {
+                                fixed_cell(
+                                    cols.arch_w,
+                                    sm(t.text_secondary, run.config.arch.as_str()).ellipsis(),
+                                )
+                            })
+                            .child_if(cols.size, || {
+                                fixed_cell(cols.size_w, sm_tnum(t.text_secondary, size_str))
+                            })
+                            .child_if(cols.dataset, || {
+                                fixed_cell(cols.dataset_w, sm(t.text_secondary, ds_name).ellipsis())
+                            })
+                            .child(fixed_cell(cols.status_w, status))
+                            .child(tnum_cell(
+                                cols.epoch_w,
+                                t.text_secondary,
+                                format!("{} / {}", run.epoch, run.epochs),
+                            ))
+                            .child_if(cols.psnr, || tnum_cell(cols.psnr_w, t.text_primary, psnr))
+                            .child(action_cell(
+                                cols.actions_w,
+                                hstack(space::S_1_5).children(play_btn).child(action_btn),
+                            ));
                         ui.bind_any(
                             row_el,
                             &format!("world-run-row-{}", run.id),

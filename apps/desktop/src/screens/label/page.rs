@@ -1,9 +1,9 @@
 //! The Labeling job detail screen (`Route::LabelJob(id)`): header, inline forms, image review
 //! workspace, and agent runner / logs rail.
 
-use folo_ui::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, div};
+use folo_ui::{AnyElement, Context, IntoElement, ParentElement, Styled, Window};
 
-use super::{ScreenDivExt, empty_panel, hstack, hwrap, job_status, row, sm, unlabeled_count, vstack, w_fix};
+use super::{empty_panel, hstack, hwrap, job_status, row, sm, unlabeled_count, vstack, w_fix};
 use crate::api::LabelImageStatus;
 use crate::app::{FoloApp, Route};
 use crate::controls::Btn;
@@ -202,9 +202,9 @@ impl FoloApp {
         let main = self.label_review_workspace(&t, &job, review_w, window, cx);
         let rail = self.label_agent_rail(&t, &job, stacked, window, cx);
         let workspace = if stacked {
-            vstack(16.).child(main).child(rail)
+            vstack(16.).pair(main, rail)
         } else {
-            row(16.).items_start().child(div().grow().child(main)).child(w_fix(rail_w).min_w_0().child(rail))
+            row(16.).items_start().pair(flex_cell(main), w_fix(rail_w).min_w_0().child(rail))
         };
         let body = vstack(16.).children(edit_form).children(add_form).children(export_form).child(workspace);
         self.page_frame(&t, header, body, cx)

@@ -1,6 +1,5 @@
 //! Root view rendering, page framing, pointer drag tracking, theme/appearance, and window close.
 
-use folo_ui::prelude::FluentBuilder;
 use folo_ui::{
     AnyElement, App, Context, DispatchPhase, Hsla, InteractiveElement, IntoElement, MouseButton,
     MouseMoveEvent, MouseUpEvent, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
@@ -103,22 +102,19 @@ impl FoloApp {
                             cx.notify();
                         }
                     }))
-                    .child(
+                    .pair(
                         div()
-                            .w_full()
-                            .min_w_0()
+                            .full_min0()
                             .max_w(px(crate::theme::layout::DESKTOP_CONTENT_MAX))
                             .mx_auto()
-                            .flex()
-                            .flex_col()
+                            .col()
                             .gap(px(16.))
                             .px(px(self.gutter()))
                             .pt(px(20.))
                             .pb(px(32.))
-                            .child(header)
-                            .child(body),
-                    )
-                    .child(div().absolute().top_0().left_0().right_0().h(px(1.)).bg(alpha(t.bg_app, 0.0))),
+                            .pair(header, body),
+                        div().absolute().top_0().left_0().right_0().h(px(1.)).bg(alpha(t.bg_app, 0.0)),
+                    ),
             )
             .children(self.scroll_chrome(self.page_scroll.clone(), t.bg_app, 0., 0., cx))
             .into_any_element()
@@ -727,12 +723,11 @@ impl Render for FoloApp {
                 this.open_play_paths(paths.paths().to_vec(), req, w, cx);
             }
         }))
-        .child(Self::press_tracker(cx))
-        .child(Self::drag_tracker(cx))
+        .pair(Self::press_tracker(cx), Self::drag_tracker(cx))
         .children(verify_focus)
         .child(sidebar)
         .child(
-            div().flex_1().min_w_0().h_full().flex().flex_col().child(titlebar).children(lost).child(
+            div().grow().h_full().col().child(titlebar).children(lost).child(
                 div()
                     .id("page-region")
                     .track_focus(&self.fh("page-region", cx).tab_stop(false))
@@ -740,24 +735,22 @@ impl Render for FoloApp {
                     .min_h_0()
                     .relative()
                     .child(page)
-                    .when_some(key_hint, |d, h| {
-                        d.child(key_hint_strip(&t, h).absolute().left_0().right_0().bottom_0())
+                    .child_some(key_hint, |h| {
+                        key_hint_strip(&t, h).absolute().left_0().right_0().bottom_0()
                     }),
             ),
         )
         .children(overlays)
-        .when(!window.is_maximized() && !window.is_fullscreen(), |d| {
-            d.child(
-                div()
-                    .id("resize-top")
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .right_0()
-                    .h(px(crate::theme::layout::DESKTOP_RESIZE_EDGE))
-                    .occlude()
-                    .capture_any_mouse_down(self.leave_kb(cx)),
-            )
+        .child_if(!window.is_maximized() && !window.is_fullscreen(), || {
+            div()
+                .id("resize-top")
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(px(crate::theme::layout::DESKTOP_RESIZE_EDGE))
+                .occlude()
+                .capture_any_mouse_down(self.leave_kb(cx))
         })
     }
 }
@@ -776,8 +769,7 @@ fn strip_bar(
         .h(px(h))
         .px(px(16.))
         .overflow_hidden()
-        .flex()
-        .items_center()
+        .row()
         .gap(px(8.))
         .child(icon(icon_path, 14., icon_color))
         .child(text(ty::SM, text_color).min_w_0().whitespace_nowrap().ellipsis().child(msg.into()))
@@ -804,7 +796,6 @@ pub(super) fn lost_text(reached: bool) -> &'static str {
 
 fn key_hint_strip(t: &Theme, keys: SharedString) -> folo_ui::Stateful<folo_ui::Div> {
     strip_bar("key-hint", 32., "icons/keyboard.svg", t.text_tertiary, t.text_secondary, keys)
-        .border_t_1()
-        .border_color(t.line_subtle)
+        .rule_t(t)
         .bg(t.bg_panel)
 }

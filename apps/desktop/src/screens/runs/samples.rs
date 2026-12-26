@@ -3,13 +3,12 @@
 
 use std::rc::Rc;
 
-use folo_ui::prelude::FluentBuilder;
 use folo_ui::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 
-use super::{RunDivExt, flex_panel, hbetween, hstack, hwrap, tnum_sm, vstack};
+use super::{flex_panel, hbetween, hstack, hwrap, tnum_sm, vstack};
 use crate::api::{Run, Sample};
 use crate::app::{FoloApp, SampleView, act};
 use crate::controls::{focus_tip, tip};
@@ -349,7 +348,7 @@ impl FoloApp {
                     },
                 );
                 let error_bar = (!all_samples.is_empty())
-                    .then(|| hbetween(8.).pb(px(6.)).child(hwrap(6.).children(filter_chips)).child(sort_seg));
+                    .then(|| hbetween(8.).pb(px(6.)).pair(hwrap(6.).children(filter_chips), sort_seg));
 
                 let mut tiles: Vec<AnyElement> = shown_samples
                     .iter()
@@ -387,7 +386,7 @@ impl FoloApp {
                             .overflow_hidden()
                             .bg(t.bg_inset)
                             .child(painted)
-                            .when(failed, |s| s.child(crate::screens::unavailable_mark(&t, true)));
+                            .child_if(failed, || crate::screens::unavailable_mark(&t, true));
                         square.style().aspect_ratio = Some(1.0);
                         let key = format!("smp-{n}");
                         if self.ring(&self.fh(key.clone(), cx), window) {
@@ -399,7 +398,7 @@ impl FoloApp {
                         let gkey = SharedString::from(key.clone());
                         let tile = div()
                             .id(gkey.clone())
-                            .grow_min0()
+                            .grow()
                             .rounded(px(radius::MD))
                             .cursor_pointer()
                             .tooltip(tip(
@@ -451,16 +450,12 @@ impl FoloApp {
                             w.focus(&fh);
                             cx.notify();
                         });
-                        hbetween(12.)
-                            .pad_xy(12., 20.)
-                            .rounded(px(radius::MD))
-                            .bg(t.bg_inset)
-                            .child(
-                                text(ty::SM, t.text_tertiary).whitespace_normal().child(format!(
-                                    "No samples match this filter at confidence ≥ {conf:.2}."
-                                )),
-                            )
-                            .child(reset)
+                        hbetween(12.).pad_xy(12., 20.).rounded(px(radius::MD)).bg(t.bg_inset).pair(
+                            text(ty::SM, t.text_tertiary)
+                                .whitespace_normal()
+                                .child(format!("No samples match this filter at confidence ≥ {conf:.2}.")),
+                            reset,
+                        )
                     });
                     let notice = refresh_failed.then(|| {
                         let rid = r.id.clone();
@@ -468,19 +463,18 @@ impl FoloApp {
                             ui.retry("run-samples-retry", move |this, _, cx| this.retry_samples(&rid, cx));
                         hstack(8.)
                             .flex_none()
-                            .child(text(ty::SM, t.danger_text).child("Latest refresh failed"))
-                            .child(retry)
+                            .pair(text(ty::SM, t.danger_text).child("Latest refresh failed"), retry)
                     });
                     (empty, notice)
                 };
                 if !tiles.is_empty() {
                     while !tiles.len().is_multiple_of(PER_ROW) {
-                        tiles.push(div().grow_min0().into_any_element());
+                        tiles.push(div().grow().into_any_element());
                     }
                 }
                 let (mut rows, mut it) = (Vec::new(), tiles.into_iter().peekable());
                 while it.peek().is_some() {
-                    rows.push(div().flex().items_start().gap(px(8.)).children(it.by_ref().take(PER_ROW)));
+                    rows.push(div().top_row(8.).children(it.by_ref().take(PER_ROW)));
                 }
                 let scope_note = if active_filter == SampleErrorFilter::All {
                     shown_of(shown_samples.len(), total, images)
@@ -535,10 +529,10 @@ impl FoloApp {
             _ => vstack(8.)
                 .pad(16.)
                 .children((0..2).map(|row| {
-                    div().flex().gap(px(8.)).children((0..PER_ROW).map(move |i| {
+                    div().flex_gap(8.).children((0..PER_ROW).map(move |i| {
                         let mut sq = div().w_full().child(skeleton(&t, format!("smp{}", row * PER_ROW + i)));
                         sq.style().aspect_ratio = Some(1.0);
-                        div().grow_min0().child(sq)
+                        flex_cell(sq)
                     }))
                 }))
                 .into_any_element(),
@@ -547,11 +541,10 @@ impl FoloApp {
         let tools = hbetween(12.)
             .px(px(16.))
             .pt(px(10.))
-            .child(div().flex_1().min_w(px(180.)).flex().flex_wrap().gap(px(12.)).children(
+            .child(div().grow_from(180.).flex().flex_wrap().gap(px(12.)).children(
                 classes.into_iter().enumerate().map(|(i, name)| {
                     hstack(6.)
-                        .child(class_swatch(&t, i as u32, 8.))
-                        .child(text(ty::SM, t.text_secondary).child(name))
+                        .pair(class_swatch(&t, i as u32, 8.), text(ty::SM, t.text_secondary).child(name))
                 }),
             ))
             .child(
@@ -560,20 +553,20 @@ impl FoloApp {
                     .relative()
                     .flex_none()
                     .tooltip(tip(conf_tip.clone(), Some("← →")))
-                    .when(conf_ring, |d| d.child(focus_tip(&t, format!("{conf_tip} · ← → adjust"), 20.)))
+                    .child_if(conf_ring, || focus_tip(&t, format!("{conf_tip} · ← → adjust"), 20.))
                     .child(text(ty::SM, t.text_tertiary).child("Min confidence"))
                     .child(div().w(px(120.)).child(slider))
                     .child(tnum_sm(t.text_primary, format!("{conf:.2}")).w(px(28.))),
             );
         flex_panel(&t)
-            .child(
+            .pair(
                 panel_header(
                     &t,
                     if images == "training" { "Training samples" } else { "Validation samples" },
                 )
                 .child(hstack(8.).child(seg).children(picker)),
+                tools,
             )
-            .child(tools)
             .children(retry_anchor)
             .child(body)
             .into_any_element()
@@ -582,12 +575,12 @@ impl FoloApp {
 
 fn sample_error_badges(t: &Theme, st: &SampleErrorStats) -> AnyElement {
     if !st.has_errors() && st.tp == 0 {
-        return div().flex().items_center().child(badge(t, "Clean", Tone::Neutral)).into_any_element();
+        return div().row().child(badge(t, "Clean", Tone::Neutral)).into_any_element();
     }
     hwrap(4.)
         .child(badge(t, format!("TP {}", st.tp), if st.tp > 0 { Tone::Success } else { Tone::Neutral }))
-        .when(st.fp > 0, |d| d.child(badge(t, format!("FP {}", st.fp), Tone::Danger)))
-        .when(st.fn_count > 0, |d| d.child(badge(t, format!("FN {}", st.fn_count), Tone::Warning)))
+        .child_if(st.fp > 0, || badge(t, format!("FP {}", st.fp), Tone::Danger))
+        .child_if(st.fn_count > 0, || badge(t, format!("FN {}", st.fn_count), Tone::Warning))
         .into_any_element()
 }
 

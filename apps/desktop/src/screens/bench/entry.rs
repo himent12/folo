@@ -1,6 +1,5 @@
 //! An entry's page: its header and its result on the five axes.
 
-use folo_ui::prelude::FluentBuilder;
 use folo_ui::{
     AnyElement, Context, Div, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, px, relative,
@@ -60,21 +59,18 @@ impl FoloApp {
         };
         let now = self.store.api.now();
         let title = hstack(10.)
-            .w_full()
-            .min_w_0()
-            .child(text(ty::X2XL, t.text_primary).min_w_0().ellipsis().child(e.name.clone()))
-            .child(div().flex_none().child(status_badge_of(
-                &t,
-                StatusKind::of_entry(e.status),
-                e.status.label(),
-                format!("entry-{}", e.id),
-            )))
-            .when(e.score.as_ref().is_some_and(|s| s.partial), |d| {
-                d.child(div().flex_none().child(partial_badge(
+            .full_min0()
+            .pair(
+                text(ty::X2XL, t.text_primary).min_w_0().ellipsis().child(e.name.clone()),
+                unshrunk(status_badge_of(
                     &t,
-                    partial_why(&e, &b),
-                    format!("entry-partial-{}", e.id),
-                )))
+                    StatusKind::of_entry(e.status),
+                    e.status.label(),
+                    format!("entry-{}", e.id),
+                )),
+            )
+            .child_if(e.score.as_ref().is_some_and(|s| s.partial), || {
+                unshrunk(partial_badge(&t, partial_why(&e, &b), format!("entry-partial-{}", e.id)))
             });
         let finished = e
             .finished
@@ -137,8 +133,7 @@ impl FoloApp {
             Load::Ready(r) => {
                 let images = self.entry_images_panel(&t, &b, &e, &r.accuracy, w, cx);
                 vstack(16.)
-                    .child(div().children(retry_anchor).child(self.entry_result(&t, &b, &r, w)))
-                    .child(images)
+                    .pair(div().children(retry_anchor).child(self.entry_result(&t, &b, &r, w)), images)
                     .into_any_element()
             }
             Load::Failed(err) => {
@@ -227,11 +222,10 @@ impl FoloApp {
         }
         let kpis = if two_rows {
             let mut it = tiles.into_iter();
-            panel(&t)
-                .flex()
-                .flex_col()
-                .child(div().flex().w_full().children(it.by_ref().take(3)))
-                .child(div().flex().w_full().border_t_1().border_color(t.line_subtle).children(it))
+            panel(&t).col().pair(
+                div().flex().w_full().children(it.by_ref().take(3)),
+                div().flex().w_full().rule_t(&t).children(it),
+            )
         } else {
             panel(&t).flex().children(tiles)
         };
@@ -268,8 +262,7 @@ impl FoloApp {
             )
         };
         let self_label = panel(&t)
-            .flex_1()
-            .min_w(px(320.))
+            .grow_from(320.)
             .child(panel_header(&t, "Self-labeling").child(badge(
                 &t,
                 sl.readiness.label(),
@@ -304,16 +297,16 @@ impl FoloApp {
                 } else {
                     t.danger_solid
                 };
-                col()
-                    .py(px(4.))
-                    .child(bar_row(
+                col().py(px(4.)).pair(
+                    bar_row(
                         &t,
                         self.bench_condition_name(&c.condition),
                         c.retention,
                         pct(c.retention),
                         color,
-                    ))
-                    .child(div().pl(px(152.)).child(sm_tnum(t.text_tertiary, sev).ellipsis()))
+                    ),
+                    div().pl(px(152.)).child(sm_tnum(t.text_tertiary, sev).ellipsis()),
+                )
             });
             panel_sub(
                 &t,
@@ -327,19 +320,22 @@ impl FoloApp {
             .child(pad(16., 8.).children(acc.per_class.iter().map(|c| {
                 let name =
                     b.classes.get(c.class as usize).cloned().unwrap_or_else(|| format!("class {}", c.class));
-                hstack(8.).child(class_swatch(&t, c.class, 10.)).child(grow().child(bar_row(
-                    &t,
-                    format!("{name} · {}", int(c.truths)),
-                    c.map50_95,
-                    f3(c.map50_95),
-                    t.class_on(c.class, crate::theme::Surface::Panel),
-                )))
+                hstack(8.).pair(
+                    class_swatch(&t, c.class, 10.),
+                    grow().child(bar_row(
+                        &t,
+                        format!("{name} · {}", int(c.truths)),
+                        c.map50_95,
+                        f3(c.map50_95),
+                        t.class_on(c.class, crate::theme::Surface::Panel),
+                    )),
+                )
             })))
-            .when(!e.missing_classes.is_empty(), |d| {
-                d.child(div().px(px(16.)).pb(px(10.)).child(sm(
+            .child_if(!e.missing_classes.is_empty(), || {
+                div().px(px(16.)).pb(px(10.)).child(sm(
                     t.warning_text,
                     format!("The model doesn't know {}: AP 0 on those.", e.missing_classes.join(", ")),
-                )))
+                ))
             });
 
         let calib_sub = r.calibration.as_ref().map_or(calibration_none(e), |c| {
@@ -360,13 +356,12 @@ impl FoloApp {
         let loc = &r.localization;
         let (peak, bins) =
             (loc.histogram.iter().copied().max().unwrap_or(0).max(1), loc.histogram.len().max(1));
-        let hist = div().h(px(64.)).flex().items_end().gap(px(3.)).children(
-            loc.histogram.iter().enumerate().map(|(i, &n)| {
+        let hist =
+            div().h(px(64.)).bottom_row(3.).children(loc.histogram.iter().enumerate().map(|(i, &n)| {
                 id_div(format!("loc-bin-{i}"))
                     .flex_1()
                     .h_full()
-                    .flex()
-                    .flex_col()
+                    .col()
                     .justify_end()
                     .rounded_t(px(2.))
                     .hover(|s| s.bg(t.bg_hover))
@@ -379,8 +374,7 @@ impl FoloApp {
                             .rounded_t(px(2.))
                             .bg(if n > 0 { t.accent_fill() } else { t.line_subtle }),
                     )
-            }),
-        );
+            }));
         let localization = panel_card_sub(
             &t,
             320.,
@@ -389,25 +383,15 @@ impl FoloApp {
                 format!("mean IoU {} over {} matches", f3(m), int(loc.matches))
             }),
         )
-        .child(
-            vpad(6., 16., 12.).child(hist).child(
-                div()
-                    .flex()
-                    .justify_between()
-                    .child(sm(t.text_tertiary, "IoU 0.5"))
-                    .child(sm(t.text_tertiary, "1.0")),
-            ),
-        );
+        .child(vpad(6., 16., 12.).pair(
+            hist,
+            div().flex().justify_between().pair(sm(t.text_tertiary, "IoU 0.5"), sm(t.text_tertiary, "1.0")),
+        ));
 
         vstack(16.)
-            .child(kpis)
-            .child(wrap_gap(16.).child(accuracy).child(self_label))
+            .pair(kpis, wrap_gap(16.).pair(accuracy, self_label))
             .children(robustness)
-            .child(
-                wrap_gap(16.)
-                    .child(classes)
-                    .child(vstack(16.).flex_1().min_w(px(320.)).child(calib).child(localization)),
-            )
+            .child(wrap_gap(16.).pair(classes, vstack(16.).grow_from(320.).pair(calib, localization)))
             .into_any_element()
     }
 }

@@ -39,12 +39,11 @@ use crate::charts::{End, HoverFn, LineChart};
 use crate::screens::kit;
 use crate::store::RunData;
 use crate::theme::Theme;
-use crate::ui::{fmt_aug, panel};
+use crate::ui::{LayoutExt, fmt_aug, panel};
 
 pub(super) use kit::{
-    ClickBgExt, ScreenDivExt, ScreenDivExt as RunDivExt, ScreenUi as RunCtx, dot_px, ell_sm, fit_prefix,
-    fixed_cols_width, hstack, hwrap, mono_sm, nbsp_count, passing_anchor, sm_tnum as tnum_sm,
-    sm_wrap as wrap_sm, vstack,
+    ClickBgExt, ScreenUi as RunCtx, dot_px, ell_sm, fit_prefix, fixed_cols_width, hstack, hwrap, mono_sm,
+    nbsp_count, passing_anchor, sm_tnum as tnum_sm, sm_wrap as wrap_sm, vstack,
 };
 
 /// EMA smoothing factor shared by Run Detail and Multi-Run Compare loss curves (Studio's default).
@@ -62,7 +61,7 @@ pub(super) fn hbetween(gap: f32) -> Div {
     div().wrap_between(gap)
 }
 pub(super) fn flex_panel(t: &Theme) -> Div {
-    panel(t).grow_min0().col()
+    panel(t).grow().col()
 }
 pub(super) fn right_tnum(c: Hsla, w: f32, s: impl Into<SharedString>) -> Div {
     tnum_sm(c, s).w_fix(w).text_right()
@@ -179,7 +178,7 @@ pub(super) fn chart_card(
     if let Some(f) = footer {
         inner = inner.child(div().px(px(16.)).pb(px(8.)).child(f));
     }
-    panel(t).grow_min0().child(inner)
+    panel(t).grow().child(inner)
 }
 
 pub(super) fn delta_color(t: &Theme, dir: Ordering) -> Hsla {

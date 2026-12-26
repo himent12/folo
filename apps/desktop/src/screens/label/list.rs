@@ -6,10 +6,7 @@ use folo_ui::{
     Window, div, px,
 };
 
-use super::{
-    ClickBgExt, ScreenDivExt, empty_panel, hstack, hwrap, job_status, r_cell, run_agent_summary, sm, sm_tnum,
-    vstack, w_fix, xs,
-};
+use super::{ClickBgExt, empty_panel, hstack, hwrap, job_status, run_agent_summary, sm, sm_tnum, vstack, xs};
 use crate::api::{LabelJob, time};
 use crate::app::{FoloApp, Route};
 use crate::label::{LabelJobFilter, filter_label_jobs};
@@ -106,16 +103,16 @@ impl FoloApp {
             .px(px(16.))
             .h(px(36.))
             .rule_b(&t)
-            .child(th(&t, "Job").flex_1().min_w(px(160.)))
-            .child(r_cell(72., th(&t, "Images")))
-            .child(w_fix(156.).child(th(&t, "Labeled")))
-            .child(w_fix(108.).child(th(&t, "Status")))
-            .when(show_agent, |d| d.child(w_fix(164.).child(th(&t, "Last agent"))))
-            .when(show_created, |d| d.child(r_cell(84., th(&t, "Created"))));
+            .child(th(&t, "Job").grow_from(160.))
+            .child(right_cell(72., th(&t, "Images")))
+            .child(fixed_cell(156., th(&t, "Labeled")))
+            .child(fixed_cell(108., th(&t, "Status")))
+            .child_if(show_agent, || fixed_cell(164., th(&t, "Last agent")))
+            .child_if(show_created, || right_cell(84., th(&t, "Created")));
 
         let now = self.store.api.now();
         let table = match list {
-            None => panel(&t).child(head).child(loading_rows(&t, "label-jobs", 3)).into_any_element(),
+            None => panel(&t).pair(head, loading_rows(&t, "label-jobs", 3)).into_any_element(),
             Some(l) if l.is_empty() => {
                 let cta = self
                     .kit(window, cx)
@@ -146,8 +143,8 @@ impl FoloApp {
                     );
                     panel(&t)
                         .overflow_hidden()
-                        .child(head)
-                        .child(
+                        .pair(
+                            head,
                             empty_state(
                                 &t,
                                 "icons/list-filter.svg",
@@ -205,41 +202,30 @@ impl FoloApp {
                                     }
                                 }))
                                 .child(
-                                    vstack(1.)
-                                        .flex_1()
-                                        .min_w(px(160.))
-                                        .child(
-                                            hstack(6.)
-                                                .child(sm(t.text_primary, job.name.clone()).med().ellipsis())
-                                                .when(job.status.is_active(), |d| {
-                                                    d.child(status_mark(
-                                                        StatusKind::Running,
-                                                        StatusKind::Running.hue(&t),
-                                                        format!("label-live-{}", job.id),
-                                                    ))
-                                                }),
-                                        )
-                                        .child(xs(t.text_tertiary, job.classes.join(", ")).ellipsis()),
+                                    vstack(1.).grow_from(160.).pair(
+                                        hstack(6.)
+                                            .child(sm(t.text_primary, job.name.clone()).med().ellipsis())
+                                            .child_if(job.status.is_active(), || {
+                                                status_mark(
+                                                    StatusKind::Running,
+                                                    StatusKind::Running.hue(&t),
+                                                    format!("label-live-{}", job.id),
+                                                )
+                                            }),
+                                        xs(t.text_tertiary, job.classes.join(", ")).ellipsis(),
+                                    ),
                                 )
-                                .child(r_cell(72., sm_tnum(t.text_secondary, int(job.counts.images))))
+                                .child(right_cell(72., sm_tnum(t.text_secondary, int(job.counts.images))))
                                 .child(
                                     hstack(8.)
-                                        .w(px(156.))
-                                        .flex_none()
+                                        .w_fix(156.)
                                         .child(sm_tnum(t.text_secondary, int(job.counts.labeled)).w(px(44.)))
                                         .child(div().flex_1().child(progress(&t, ratio, bar_color, 4.))),
                                 )
-                                .child(
-                                    hstack(6.)
-                                        .w(px(108.))
-                                        .flex_none()
-                                        .child(status_mark(
-                                            st_kind,
-                                            st_kind.hue(&t),
-                                            format!("label-st-{}", job.id),
-                                        ))
-                                        .child(badge(&t, st_label, st_tone)),
-                                )
+                                .child(hstack(6.).w_fix(108.).pair(
+                                    status_mark(st_kind, st_kind.hue(&t), format!("label-st-{}", job.id)),
+                                    badge(&t, st_label, st_tone),
+                                ))
                                 .when(show_agent, |d| {
                                     let agent_text: SharedString = job.run.as_ref().map_or_else(
                                         || "No run yet".into(),
@@ -254,15 +240,14 @@ impl FoloApp {
                                             },
                                             agent_text,
                                         )
-                                        .w(px(164.))
-                                        .flex_none()
+                                        .w_fix(164.)
                                         .ellipsis(),
                                     )
                                 })
                                 .when(show_created, |d| {
                                     let ago = time::parse(&job.created)
                                         .map_or(String::new(), |c| time::ago(c, now));
-                                    d.child(r_cell(84., sm_tnum(t.text_tertiary, ago).nw()))
+                                    d.child(right_cell(84., sm_tnum(t.text_tertiary, ago).nw()))
                                 });
                             self.kit(window, cx).bind_any(row, &key, 0., move |this, w, cx| {
                                 this.navigate(Route::LabelJob(id.clone()), w, cx)

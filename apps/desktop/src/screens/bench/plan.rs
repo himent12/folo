@@ -2,16 +2,16 @@
 
 use folo_ui::prelude::FluentBuilder;
 use folo_ui::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
+    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 
-use super::cells::{num_cell, tnum_cell};
 use super::format::{agent_name, pct, plan_intro};
-use super::{hrow, hstack, pad, sm, sm_tnum, table_head, tip0, vpad, vstack, w_fix};
+use super::{hrow, hstack, pad, sm, sm_tnum, table_head, tip0, vpad, vstack};
 use crate::api::{BENCH_SEVERITIES, Bench, BenchEntryStatus, Label};
 use crate::app::FoloApp;
 use crate::bench::preview_severity;
+use crate::screens::kit::tnum_cell;
 use crate::screens::{image_canvas, th};
 use crate::theme::{Theme, radius};
 use crate::ui::*;
@@ -87,9 +87,10 @@ impl FoloApp {
             )
         });
         let lock = (!open).then(|| {
-            hstack(6.)
-                .child(icon("icons/lock.svg", 12., t.text_tertiary))
-                .child(sm(t.text_tertiary, "Fixed: entries have run on it"))
+            hstack(6.).pair(
+                icon("icons/lock.svg", 12., t.text_tertiary),
+                sm(t.text_tertiary, "Fixed: entries have run on it"),
+            )
         });
         let header = panel_header(&t, "Plan").child(hstack(8.).children(lock).children(design_btn));
         let catalog = self.bench.catalog.ready().cloned();
@@ -103,19 +104,21 @@ impl FoloApp {
         });
         let default_len = catalog.as_ref().map(|c| c.default_plan.conditions.len());
         let intro = vpad(4., 16., 12.)
-            .border_b_1()
-            .border_color(t.line_subtle)
+            .rule_b(&t)
             .child(sm(t.text_secondary, plan_intro(who.as_deref(), &b.plan, default_len)))
-            .when_some(b.plan.rationale.clone(), |d, r| d.child(sm(t.text_tertiary, r)));
+            .child_some(b.plan.rationale.clone(), |r| sm(t.text_tertiary, r));
         let design = design_here.then(|| self.design_panel(&t, b, w, cx));
         if b.plan.conditions.is_empty() {
-            let plan = panel(&t).child(header).child(empty_state(
-                &t,
-                "icons/sliders-horizontal.svg",
-                "Unchanged images only",
-                "This plan runs no conditions, so no entry has a robustness axis.",
-                Tone::Neutral,
-            ));
+            let plan = panel(&t).pair(
+                header,
+                empty_state(
+                    &t,
+                    "icons/sliders-horizontal.svg",
+                    "Unchanged images only",
+                    "This plan runs no conditions, so no entry has a robustness axis.",
+                    Tone::Neutral,
+                ),
+            );
             return vstack(16.).children(design).child(plan).into_any_element();
         }
         let (gap, pad_x, cond_min, group_w, sev_w, share_w, share_hdr) = if self.content_width(w) < 740. {
@@ -124,28 +127,23 @@ impl FoloApp {
             (16., 16., 220., 84., 150., 110., "Share of robustness")
         };
         let head = table_head(&t, gap, pad_x)
-            .child(w_fix(72.).child(th(&t, "Preview")))
-            .child(th(&t, "Condition").flex_1().min_w(px(cond_min)))
-            .child(th(&t, "Group").w(px(group_w)).flex_none())
-            .child(th(&t, "Severities").w(px(sev_w)).flex_none())
-            .child(num_cell(share_w, th(&t, share_hdr)));
+            .child(fixed_cell(72., th(&t, "Preview")))
+            .child(th(&t, "Condition").grow_from(cond_min))
+            .child(th(&t, "Group").w_fix(group_w))
+            .child(th(&t, "Severities").w_fix(sev_w))
+            .child(right_cell(share_w, th(&t, share_hdr)));
         let row =
             |thumb: AnyElement, name: String, what: String, group: &str, sev: folo_ui::Div, share: String| {
                 hrow(&t, gap, pad_x)
                     .py(px(8.))
                     .min_h(px(64.))
                     .child(thumb)
-                    .child(
-                        vstack(2.)
-                            .flex_1()
-                            .min_w(px(cond_min))
-                            .child(
-                                sm(t.text_primary, name).font_weight(FontWeight::MEDIUM).whitespace_normal(),
-                            )
-                            .child(sm(t.text_tertiary, what).whitespace_normal()),
-                    )
-                    .child(sm(t.text_secondary, group.to_string()).w(px(group_w)).flex_none())
-                    .child(sev.w(px(sev_w)).flex_none())
+                    .child(vstack(2.).grow_from(cond_min).pair(
+                        sm(t.text_primary, name).med().whitespace_normal(),
+                        sm(t.text_tertiary, what).whitespace_normal(),
+                    ))
+                    .child(sm(t.text_secondary, group.to_string()).w_fix(group_w))
+                    .child(sev.w_fix(sev_w))
                     .child(tnum_cell(share_w, t.text_secondary, share))
                     .into_any_element()
             };
@@ -184,9 +182,7 @@ impl FoloApp {
                     .id(SharedString::from(key.clone()))
                     .size(px(22.))
                     .rounded(px(radius::XS))
-                    .flex()
-                    .items_center()
-                    .justify_center()
+                    .center()
                     .bg(bg)
                     .when(on, |d| {
                         d.border_1().border_color(if active { t.accent_line } else { t.line_subtle })

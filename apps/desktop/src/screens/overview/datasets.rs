@@ -6,7 +6,7 @@ use folo_ui::{
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 
-use super::{ClickBgExt, ScreenDivExt, hstack, row, sm, tip0, vstack};
+use super::{ClickBgExt, hstack, row, sm, tip0, vstack};
 use crate::api::{Label, SplitsExt};
 use crate::app::{FoloApp, Route, act};
 use crate::screens::cell2;
@@ -31,8 +31,7 @@ impl FoloApp {
             empty_state(&t, "icons/circle-alert.svg", &e.message, &hint, Tone::Danger).child(retry)
         });
         panel(&t)
-            .flex()
-            .flex_col()
+            .col()
             .child(panel_header(&t, "Datasets").child(all))
             .map(|d| {
                 if let Some(failed) = failed {
@@ -102,15 +101,10 @@ impl FoloApp {
         let card = div()
             .id(SharedString::from(key.clone()))
             .tooltip(tip0(full.clone()))
-            .when(focused, |d| d.child(crate::controls::focus_tip(&t, full.clone(), 196.)))
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .rounded(px(radius::LG))
-            .bg(t.bg_panel)
-            .border_1()
-            .border_color(t.line_default)
+            .child_if(focused, || crate::controls::focus_tip(&t, full.clone(), 196.))
+            .grow()
+            .col()
+            .surface_box(t.bg_panel, t.line_default, radius::LG)
             .overflow_hidden()
             .cursor_pointer()
             .hover(|s| s.border_color(t.line_strong))
@@ -119,8 +113,7 @@ impl FoloApp {
                 vstack(1.)
                     .h(px(136.))
                     .bg(t.bg_inset)
-                    .child(row(1.).flex_1().children(row1))
-                    .child(row(1.).flex_1().children(row2)),
+                    .pair(row(1.).flex_1().children(row1), row(1.).flex_1().children(row2)),
             )
             .child(
                 hstack(8.)
@@ -169,13 +162,11 @@ impl FoloApp {
             .h(px(28.))
             .rounded(px(radius::SM))
             .click_bg(&t)
-            .child(
+            .pair(
                 sm(t.text_secondary, label)
                     .med()
                     .nw()
                     .group_hover(group.clone(), |s| s.text_color(t.text_primary)),
-            )
-            .child(
                 icon("icons/arrow-right.svg", 12., t.text_secondary)
                     .group_hover(group, |s| s.text_color(t.text_primary)),
             );
@@ -216,7 +207,7 @@ pub(crate) fn dataset_problem(e: &crate::api::ApiError) -> Option<&'static str> 
 }
 
 fn class_strip(t: &crate::theme::Theme, counts: Option<&[u64]>) -> folo_ui::Div {
-    let strip = div().h(px(STRIP_H)).w_full().flex().gap(px(1.)).bg(t.bg_active);
+    let strip = div().h(px(STRIP_H)).w_full().flex_gap(1.).bg(t.bg_active);
     match counts.filter(|c| c.iter().any(|&n| n > 0)) {
         None => strip,
         Some(c) => {

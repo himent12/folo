@@ -2,11 +2,10 @@
 
 use folo_ui::prelude::FluentBuilder;
 use folo_ui::{
-    AnyElement, Context, Focusable, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
+    AnyElement, Context, Focusable, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 
-use super::cells::{num_cell, tnum_cell};
 use super::format::source_line;
 use super::{
     BenchUi, cmp_opt, cmp_opt_f32, hrow, hstack, hwrap, id_div, sm, sm_tnum, table_head, tip0, vstack, w_fix,
@@ -15,6 +14,7 @@ use crate::api::{Bench, time};
 use crate::app::{FoloApp, Route};
 use crate::bench::BenchListFilter;
 use crate::controls::Btn;
+use crate::screens::kit::tnum_cell;
 use crate::screens::{loading_rows, page_header, th};
 use crate::theme::{Theme, theme, ty};
 use crate::ui::*;
@@ -77,32 +77,22 @@ fn bench_list_row(
     let leader = match &b.best {
         Some(best) => hstack(8.)
             .min_w_0()
-            .child(
-                sm_tnum(t.text_primary, format!("{:.1}", best.score))
-                    .font_weight(FontWeight::MEDIUM)
-                    .flex_none(),
+            .pair(
+                sm_tnum(t.text_primary, format!("{:.1}", best.score)).med().flex_none(),
+                sm(t.text_secondary, best.name.clone()).ellipsis().min_w_0(),
             )
-            .child(sm(t.text_secondary, best.name.clone()).ellipsis().min_w_0())
-            .when(best.partial, |d| d.child(badge(&t, "partial", Tone::Neutral))),
+            .child_if(best.partial, || badge(&t, "partial", Tone::Neutral)),
         None => sm(t.text_tertiary, if b.active { "Running…" } else { "No finished entry" }),
     };
     let active_w = if b.active { 14. } else { 0. };
     let name = hstack(6.)
         .id(SharedString::from(format!("bench-name-{}", b.id)))
-        .flex_1()
-        .min_w(px(name_w))
+        .grow_from(name_w)
         .when(may_overflow(&b.name, ty::SM.size, name_w - active_w), |d| d.tooltip(tip0(b.name.clone())))
-        .child(
-            sm(t.text_primary, b.name.clone())
-                .font_weight(FontWeight::MEDIUM)
-                .max_w(px(name_w - active_w))
-                .ellipsis(),
-        )
-        .when(b.active, |d| {
-            d.child(
-                id_div(format!("bench-live-{}", b.id)).tooltip(tip0("An entry or loop is running")).child(
-                    status_mark(StatusKind::Running, StatusKind::Running.hue(&t), format!("bench-{}", b.id)),
-                ),
+        .child(sm(t.text_primary, b.name.clone()).med().max_w(px(name_w - active_w)).ellipsis())
+        .child_if(b.active, || {
+            id_div(format!("bench-live-{}", b.id)).tooltip(tip0("An entry or loop is running")).child(
+                status_mark(StatusKind::Running, StatusKind::Running.hue(&t), format!("bench-{}", b.id)),
             )
         });
     let row = hrow(&t, 16., 16.)
@@ -129,17 +119,15 @@ fn bench_list_row(
             }
         }))
         .child(name)
-        .child(sm(t.text_secondary, source_line(b)).w(px(FROM_W)).flex_none().ellipsis())
+        .child(sm(t.text_secondary, source_line(b)).w_fix(FROM_W).ellipsis())
         .child(tnum_cell(72., t.text_secondary, int(b.images)))
-        .when(c.classes, |d| d.child(tnum_cell(64., t.text_secondary, b.classes.len().to_string())))
-        .when(c.conditions, |d| {
-            d.child(tnum_cell(84., t.text_secondary, b.plan.conditions.len().to_string()))
-        })
+        .child_if(c.classes, || tnum_cell(64., t.text_secondary, b.classes.len().to_string()))
+        .child_if(c.conditions, || tnum_cell(84., t.text_secondary, b.plan.conditions.len().to_string()))
         .child(tnum_cell(64., t.text_secondary, b.entries.to_string()))
         .child(w_fix(leader_w).min_w_0().child(leader))
         .when(c.created, |d| {
             let ago = time::parse(&b.created).map_or(String::new(), |ts| time::ago(ts, now));
-            d.child(num_cell(84., sm_tnum(t.text_tertiary, ago).whitespace_nowrap()))
+            d.child(right_cell(84., sm_tnum(t.text_tertiary, ago).whitespace_nowrap()))
         });
     u.bind(row, &key, 0., move |this, w, cx| this.navigate(Route::Bench(id.clone()), w, cx))
         .into_any_element()
@@ -266,14 +254,14 @@ impl FoloApp {
                 )
             };
             let head = table_head(&t, 16., 16.)
-                .child(th(&t, "Benchmark").flex_1().min_w(px(name_w)))
-                .child(th(&t, "Images from").w(px(FROM_W)).flex_none())
+                .child(th(&t, "Benchmark").grow_from(name_w))
+                .child(th(&t, "Images from").w_fix(FROM_W))
                 .child(sort_col("images", "Images", 72., true))
-                .when(c.classes, |d| d.child(num_cell(64., th(&t, "Classes"))))
-                .when(c.conditions, |d| d.child(num_cell(84., th(&t, "Conditions"))))
+                .child_if(c.classes, || right_cell(64., th(&t, "Classes")))
+                .child_if(c.conditions, || right_cell(84., th(&t, "Conditions")))
                 .child(sort_col("entries", "Entries", 64., true))
                 .child(sort_col("leader", "Leader", leader_w, false))
-                .when(c.created, |d| d.child(sort_col("created", "Created", 84., true)));
+                .child_if(c.created, || sort_col("created", "Created", 84., true));
             let toolbar =
                 list.as_ref().filter(|l| !l.is_empty()).map(|l| {
                     let labels = [
@@ -313,7 +301,7 @@ impl FoloApp {
                     hwrap(8.).child(seg).child(div().flex_1()).child(search_wrap).children(reset_btn)
                 });
             let table = match list {
-                None => panel(&t).child(head).child(loading_rows(&t, "benches", 3)).into_any_element(),
+                None => panel(&t).pair(head, loading_rows(&t, "benches", 3)).into_any_element(),
                 Some(l) if l.is_empty() => panel(&t)
                     .child(empty_state(
                         &t, "icons/target.svg", "No benchmarks yet",

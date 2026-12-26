@@ -1,7 +1,6 @@
 //! World Datasets tab: dataset table, inline Generate Synthetic form, delete action, and episode
 //! inspector for the selected dataset.
 
-use folo_ui::prelude::FluentBuilder;
 use folo_ui::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, div, px};
 
 use crate::app::FoloApp;
@@ -13,7 +12,7 @@ use crate::theme::{Theme, radius, size as tsize, space, ty};
 use crate::ui::*;
 use crate::world::{WORLD_ENV_OPTIONS, WORLD_EPISODES_OPTIONS, WORLD_RES_OPTIONS, WORLD_STEPS_OPTIONS};
 
-use super::{action_space_summary, world_field, world_table_head, world_table_row};
+use super::action_space_summary;
 
 impl FoloApp {
     pub(super) fn world_datasets_tab(
@@ -56,14 +55,14 @@ impl FoloApp {
                 let datasets = list.datasets.clone();
                 let selected_id = self.world.selected_dataset_id.clone();
                 let deleting = self.world.deleting_datasets.clone();
-                let head = world_table_head(t)
-                    .child(div().grow().child(th(t, "Dataset")))
-                    .child(w_fix(space::S_16 + space::S_6).child(th(t, "Env")))
-                    .child(w_fix(space::S_16 + space::S_4).child(th(t, "Res")))
-                    .child(w_fix(space::S_16 * 2.).child(th(t, "Action Space")))
-                    .child(r_cell(space::S_16 + space::S_4, th(t, "Episodes")))
-                    .child(r_cell(space::S_16 + space::S_6, th(t, "Frames")))
-                    .child(r_cell(space::S_16 + space::S_8, th(t, "Action")));
+                let head = dense_table_row(t, space::S_3)
+                    .child(flex_cell(th(t, "Dataset")))
+                    .child(fixed_cell(space::S_16 + space::S_6, th(t, "Env")))
+                    .child(fixed_cell(space::S_16 + space::S_4, th(t, "Res")))
+                    .child(fixed_cell(space::S_16 * 2., th(t, "Action Space")))
+                    .child(right_cell(space::S_16 + space::S_4, th(t, "Episodes")))
+                    .child(right_cell(space::S_16 + space::S_6, th(t, "Frames")))
+                    .child(right_cell(space::S_16 + space::S_8, th(t, "Action")));
 
                 let rows: Vec<AnyElement> = datasets
                     .into_iter()
@@ -81,30 +80,20 @@ impl FoloApp {
                             is_del.then_some("Deleting dataset"),
                             move |this, _, cx| this.world_delete_dataset(del_id.clone(), cx),
                         );
-                        let row_el = world_table_row(t, format!("world-ds-row-{}", ds.id), is_sel)
-                            .child(
-                                div()
-                                    .grow()
-                                    .child(text(ty::BASE, t.text_primary).med().ellipsis().child(ds.name)),
-                            )
-                            .child(w_fix(space::S_16 + space::S_6).child(badge(t, env_label, Tone::Neutral)))
-                            .child(w_fix(space::S_16 + space::S_4).child(sm_tnum(
-                                t.text_secondary,
-                                format!("{}×{}", ds.resolution, ds.resolution),
-                            )))
-                            .child(
-                                w_fix(space::S_16 * 2.)
-                                    .child(sm(t.text_secondary, action_space_summary(&ds.action_space))),
-                            )
-                            .child(r_cell(
+                        let row_el = selectable_row(t, space::S_3, format!("world-ds-row-{}", ds.id), is_sel)
+                            .child(flex_cell(text(ty::BASE, t.text_primary).med().ellipsis().child(ds.name)))
+                            .child(fixed_cell(space::S_16 + space::S_6, badge(t, env_label, Tone::Neutral)))
+                            .child(fixed_cell(
                                 space::S_16 + space::S_4,
-                                sm_tnum(t.text_primary, int(ds.episodes)),
+                                sm_tnum(t.text_secondary, format!("{}×{}", ds.resolution, ds.resolution)),
                             ))
-                            .child(r_cell(
-                                space::S_16 + space::S_6,
-                                sm_tnum(t.text_secondary, int(ds.frames)),
+                            .child(fixed_cell(
+                                space::S_16 * 2.,
+                                sm(t.text_secondary, action_space_summary(&ds.action_space)),
                             ))
-                            .child(r_cell(space::S_16 + space::S_8, del_btn));
+                            .child(tnum_cell(space::S_16 + space::S_4, t.text_primary, int(ds.episodes)))
+                            .child(tnum_cell(space::S_16 + space::S_6, t.text_secondary, int(ds.frames)))
+                            .child(right_cell(space::S_16 + space::S_8, del_btn));
                         ui.bind_any(
                             row_el,
                             &format!("world-ds-row-{}", ds.id),
@@ -190,21 +179,19 @@ impl FoloApp {
             panel_col(t)
                 .child(
                     panel_header(t, "Generate Synthetic World Dataset")
-                        .child(hstack(space::S_2).child(cancel).child(submit)),
+                        .child(hstack(space::S_2).pair(cancel, submit)),
                 )
-                .when_some(err, |d, e| {
-                    d.child(
-                        div().pad_xy(space::S_4, space::S_2).rule_b(t).child(sm(t.danger_text, e.message)),
-                    )
+                .child_some(err, |e| {
+                    div().pad_xy(space::S_4, space::S_2).rule_b(t).child(sm(t.danger_text, e.message))
                 })
                 .child(
                     hwrap(space::S_4)
                         .pad_xy(space::S_4, space::S_3)
-                        .child(world_field(t, "Name", name_box))
-                        .child(world_field(t, "Environment", env_seg))
-                        .child(world_field(t, "Episodes", ep_seg))
-                        .child(world_field(t, "Steps / Episode", steps_seg))
-                        .child(world_field(t, "Resolution", res_seg)),
+                        .child(form_field(t, "Name", name_box))
+                        .child(form_field(t, "Environment", env_seg))
+                        .child(form_field(t, "Episodes", ep_seg))
+                        .child(form_field(t, "Steps / Episode", steps_seg))
+                        .child(form_field(t, "Resolution", res_seg)),
                 )
                 .into_any_element(),
         )

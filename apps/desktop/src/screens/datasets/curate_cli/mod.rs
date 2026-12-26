@@ -4,13 +4,12 @@ pub(crate) mod command;
 #[cfg(test)]
 mod tests;
 
-use folo_ui::prelude::FluentBuilder;
 use folo_ui::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 
-use super::{ScreenDivExt, ScreenUi, SelOpts, hstack, hwrap, sm, sync_disabled_focus, tip0, vstack};
+use super::{ScreenUi, SelOpts, hstack, hwrap, sm, sync_disabled_focus, tip0, vstack};
 use crate::api::{Dataset, Split};
 use crate::app::FoloApp;
 use crate::controls::Btn;
@@ -183,7 +182,7 @@ impl FoloApp {
                 });
                 let to_chips = fmt_chips(&mut ui, "ds-cli-flt-to", cli.filter_to, |s, f| s.filter_to = f);
                 vstack(8.)
-                    .child(hwrap(6.).children(split_chips).child(drop_empty).child(drop_tiny))
+                    .child(hwrap(6.).children(split_chips).pair(drop_empty, drop_tiny))
                     .children(class_row)
                     .child(hwrap(6.).child(sm(t.text_tertiary, "Format")).children(to_chips))
                     .into_any_element()
@@ -281,8 +280,7 @@ impl FoloApp {
             },
         );
         panel(&t)
-            .flex()
-            .flex_col()
+            .col()
             .child(panel_header(&t, "Curate & export CLI").child(mode_seg))
             .child(
                 vstack(10.)
@@ -291,25 +289,17 @@ impl FoloApp {
                     .child(
                         div()
                             .pad_xy(12., 10.)
-                            .rounded(px(radius::MD))
-                            .bg(t.bg_inset)
-                            .border_1()
-                            .border_color(t.line_subtle)
-                            .child(sm(t.text_primary, built.command).font_family(crate::theme::MONO).wrap()),
+                            .surface_box(t.bg_inset, t.line_subtle, radius::MD)
+                            .child(sm(t.text_primary, built.command).mono().wrap()),
                     )
                     .child(
-                        hwrap(10.)
-                            .justify_between()
-                            .child(
-                                vstack(2.)
-                                    .flex_1()
-                                    .min_w(px(200.))
-                                    .child(sm(t.text_tertiary, built.hint).wrap())
-                                    .when_some(built.quote_note, |d, note| {
-                                        d.child(sm(t.warning_text, note).wrap())
-                                    }),
-                            )
-                            .child(div().flex_none().child(copy_btn)),
+                        hwrap(10.).justify_between().pair(
+                            vstack(2.)
+                                .grow_from(200.)
+                                .child(sm(t.text_tertiary, built.hint).wrap())
+                                .child_some(built.quote_note, |note| sm(t.warning_text, note).wrap()),
+                            unshrunk(copy_btn),
+                        ),
                     ),
             )
             .into_any_element()

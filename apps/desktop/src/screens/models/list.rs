@@ -9,11 +9,9 @@ use folo_ui::{
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 
-use super::class_table::num_cell;
 use super::groups::{best_mark, best_word, eval_set, group_models, same_as_best};
 use super::{
-    ModelDivExt, col, fit_prefix, fixed_cols_width, fmt_pair, hover_bg, muted, row, row_rule, sm, sm_tnum,
-    wrap_row,
+    col, fit_prefix, fixed_cols_width, fmt_pair, hover_bg, muted, row, row_rule, sm, sm_tnum, wrap_row,
 };
 use crate::api::{Arch, Model, time};
 use crate::app::{FoloApp, Route, act};
@@ -137,17 +135,16 @@ impl FoloApp {
         let head = row_rule(&t, 16.)
             .bg(t.bg_hover)
             .h(px(36.))
-            .child(th(&t, "Model").flex_1().min_w(px(MODEL_NAME_MIN)))
-            .child(th(&t, "Architecture").w_fix(ARCH_W))
-            .when(c.classes, |d| d.child(self.sort_th("classes", "Classes", 64., true, window, cx)))
+            .pair(th(&t, "Model").grow_from(MODEL_NAME_MIN), th(&t, "Architecture").w_fix(ARCH_W))
+            .child_if(c.classes, || self.sort_th("classes", "Classes", 64., true, window, cx))
             .child(self.sort_th("size", "Size", 84., true, window, cx))
             .child(self.sort_th("map", "mAP50-95", MAP_W, true, window, cx))
-            .when(c.map50, |d| d.child(self.sort_th("map50", "mAP50", 72., true, window, cx)))
-            .when(c.source, |d| d.child(th(&t, "Source run").w_fix(SOURCE_W)))
+            .child_if(c.map50, || self.sort_th("map50", "mAP50", 72., true, window, cx))
+            .child_if(c.source, || th(&t, "Source run").w_fix(SOURCE_W))
             .child(self.sort_th("created", "Created", 84., true, window, cx));
         let strong = |key: &str| self.models_sort.map_or("map", |s| s.0) == key;
         let body = match models {
-            None => panel(&t).child(head).child(loading_rows(&t, "models", 4)).into_any_element(),
+            None => panel(&t).pair(head, loading_rows(&t, "models", 4)).into_any_element(),
             Some(l) if l.is_empty() => {
                 let step = self.next_first_step();
                 let msg = match step {
@@ -225,15 +222,10 @@ impl FoloApp {
                 let toolbar = wrap_row(12.)
                     .child(fam_seg)
                     .child(arch_seg)
-                    .child(div().flex_1().min_w(px(8.)))
-                    .when(is_filtered, |d| {
-                        d.child(
-                            sm_tnum(
-                                t.text_tertiary,
-                                format!("{} of {}", filtered.len(), plural(total, "model")),
-                            )
-                            .whitespace_nowrap(),
-                        )
+                    .child(div().grow_from(8.))
+                    .child_if(is_filtered, || {
+                        sm_tnum(t.text_tertiary, format!("{} of {}", filtered.len(), plural(total, "model")))
+                            .whitespace_nowrap()
                     })
                     .child(search);
 
@@ -251,8 +243,8 @@ impl FoloApp {
                     );
                     panel(&t)
                         .overflow_hidden()
-                        .child(head)
-                        .child(
+                        .pair(
+                            head,
                             empty_state(
                                 &t,
                                 "icons/list-filter.svg",
@@ -302,7 +294,7 @@ impl FoloApp {
                     }
                     panel(&t).overflow_hidden().child(head).children(out).into_any_element()
                 };
-                col(12.).child(toolbar).child(table).into_any_element()
+                col(12.).pair(toolbar, table).into_any_element()
             }
         };
         self.page_frame(&t, header, body, cx)
@@ -337,13 +329,13 @@ impl FoloApp {
         });
         let score = |v: Option<f32>, d: usize, on: bool| match v {
             Some(v) => sm_tnum(if on { t.text_primary } else { t.text_secondary }, format!("{v:.d$}"))
-                .when(on, ModelDivExt::med),
+                .when(on, LayoutExt::med),
             None => muted(&t, "–"),
         };
         let (ma, at) = (self.store.model_arch(m), time::parse(&m.created));
         let el = row_rule(&t, 16.)
             .id(SharedString::from(key.clone()))
-            .when_some(focus_text, |d, s| d.child(focus_tip(&t, s, 36.)))
+            .child_some(focus_text, |s| focus_tip(&t, s, 36.))
             .h(px(36.))
             .cursor_pointer()
             .hover(|s| s.bg(t.bg_hover))
@@ -368,8 +360,7 @@ impl FoloApp {
             .child(
                 div()
                     .id(SharedString::from(format!("m-name-{}", m.id)))
-                    .flex_1()
-                    .min_w(px(MODEL_NAME_MIN))
+                    .grow_from(MODEL_NAME_MIN)
                     .when(about.is_some() || may_overflow(&m.name, ty::SM.size, name_w), |d| {
                         d.tooltip(tip(full.clone(), None))
                     })
@@ -382,20 +373,18 @@ impl FoloApp {
                         sm(if ma.is_v2() { t.accent_text } else { t.text_secondary }, ma.as_str())
                             .whitespace_nowrap(),
                     )
-                    .when(ma.is_v2() && !e2e, |d| d.child(badge(&t, "v2", Tone::Accent)))
-                    .when(e2e, |d| d.child(e2e_tag(&t, format!("e2e-m-{}", m.id)))),
+                    .child_if(ma.is_v2() && !e2e, || badge(&t, "v2", Tone::Accent))
+                    .child_if(e2e, || e2e_tag(&t, format!("e2e-m-{}", m.id))),
             )
-            .when(c.classes, |d| {
-                d.child(num_cell(64., sm_tnum(t.text_secondary, m.classes.len().to_string())))
-            })
-            .child(num_cell(
+            .child_if(c.classes, || right_cell(64., sm_tnum(t.text_secondary, m.classes.len().to_string())))
+            .child(right_cell(
                 84.,
                 div()
                     .id(SharedString::from(format!("m-size-{}", m.id)))
                     .when_some(model_storage(m), |d, s| d.tooltip(tip(format!("Stored as {s}"), None)))
                     .child(sm_tnum(t.text_secondary, fmt_pair(bytes(m.bytes))).whitespace_nowrap()),
             ))
-            .child(num_cell(
+            .child(right_cell(
                 MAP_W,
                 row(8.).children(best.map(|w| muted(&t, w).whitespace_nowrap())).child(score(
                     m.metrics.map(|x| x.map50_95),
@@ -403,18 +392,16 @@ impl FoloApp {
                     strong("map"),
                 )),
             ))
-            .when(c.map50, |d| d.child(num_cell(72., score(m.metrics.map(|x| x.map50), 3, strong("map50")))))
-            .when(c.source, |d| {
-                d.child(
-                    sm(
-                        if run.is_some() { t.text_secondary } else { t.text_tertiary },
-                        run.unwrap_or_else(|| "—".into()),
-                    )
-                    .w_fix(SOURCE_W)
-                    .ellipsis(),
+            .child_if(c.map50, || right_cell(72., score(m.metrics.map(|x| x.map50), 3, strong("map50"))))
+            .child_if(c.source, || {
+                sm(
+                    if run.is_some() { t.text_secondary } else { t.text_tertiary },
+                    run.unwrap_or_else(|| "—".into()),
                 )
+                .w_fix(SOURCE_W)
+                .ellipsis()
             })
-            .child(num_cell(
+            .child(right_cell(
                 84.,
                 sm_tnum(t.text_tertiary, at.map_or(String::new(), |c| time::ago(c, now)))
                     .id(SharedString::from(format!("mc-{}", m.id)))
@@ -474,13 +461,13 @@ impl FoloApp {
             .h(px(24.))
             .when(right, |d| d.justify_end())
             .tooltip(tip(format!("Sort by {label}"), None))
-            .when(right, |d| d.child(mark()))
+            .child_if(right, mark)
             .child(
                 sm(if on.is_some() { t.text_primary } else { t.text_secondary }, label)
                     .med()
                     .whitespace_nowrap(),
             )
-            .when(!right, |d| d.child(mark()));
+            .child_if(!right, mark);
         self.mctx(window, cx)
             .bind_sm(el, &id, move |this, _, cx| {
                 let sort = field(this);
@@ -506,7 +493,7 @@ fn group_head(t: &Theme, label: &str, n: usize, ranked: bool) -> folo_ui::Div {
         .bg(t.bg_raised)
         .child(sm(t.text_secondary, label.to_string()).med().ellipsis())
         .child(sm_tnum(t.text_tertiary, n.to_string()))
-        .when(!ranked, |d| d.child(muted(t, "not ranked").whitespace_nowrap()))
+        .child_if(!ranked, || muted(t, "not ranked").whitespace_nowrap())
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

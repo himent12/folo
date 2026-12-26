@@ -19,7 +19,7 @@ use crate::ui::*;
 use crate::viz::Fit;
 use crate::world::{WORLD_DENOISE_STEPS, WORLD_ENV_OPTIONS, WORLD_SOLVERS, is_world_vae};
 
-use super::{fmt_world_size, world_arch_meta_badges, world_field, world_kpi_row};
+use super::{fmt_world_size, world_arch_meta_badges, world_kpi_row};
 
 // Match only the built-in directional vocabulary. Every other action set keeps its own
 // names and ordering. In particular a custom action must never disappear into an empty cell.
@@ -194,15 +194,14 @@ impl FoloApp {
 
             panel_col(t)
                 .child(
-                    panel_header(t, "Session settings")
-                        .child(hstack(space::S_2).child(reset_btn).child(start_btn)),
+                    panel_header(t, "Session settings").child(hstack(space::S_2).pair(reset_btn, start_btn)),
                 )
                 .child(
                     hwrap(if compact { space::S_2 } else { space::S_4 })
                         .pad_xy(if compact { space::S_3 } else { space::S_4 }, space::S_3)
-                        .child(w_fix(model_width).child(world_field(t, "Model", model_sel)))
-                        .child(world_field(t, "Environment", env_seg))
-                        .child(world_field(
+                        .child(fixed_cell(model_width, form_field(t, "Model", model_sel)))
+                        .child(form_field(t, "Environment", env_seg))
+                        .child(form_field(
                             t,
                             "Seed",
                             hstack(space::S_1)
@@ -212,20 +211,15 @@ impl FoloApp {
                                         .h(px(tsize::CONTROL_MD))
                                         .min_w(px(space::S_12))
                                         .px(px(space::S_2))
-                                        .rounded(px(radius::MD))
-                                        .bg(t.bg_inset)
-                                        .border_1()
-                                        .border_color(t.line_subtle)
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
+                                        .surface_box(t.bg_inset, t.line_subtle, radius::MD)
+                                        .center()
                                         .child(sm_tnum(t.text_primary, seed_val.to_string())),
                                 )
                                 .child(seed_inc)
                                 .child(seed_rand),
                         ))
-                        .child(world_field(t, "ODE solver", solver_seg))
-                        .child(world_field(t, "Denoise steps", denoise_seg)),
+                        .child(form_field(t, "ODE solver", solver_seg))
+                        .child(form_field(t, "Denoise steps", denoise_seg)),
                 )
         };
 
@@ -268,25 +262,23 @@ impl FoloApp {
                     ("Done", done_str.into(), ""),
                 ],
             )
-            .child(
-                div().w(px(space::S_16 * 2.5)).flex_none().child(
-                    vstack(space::S_1).child(kpi_label(t, "Latency history")).child(
-                        div()
-                            .w_full()
-                            .h(px(tsize::CONTROL_LG))
-                            .rounded(px(radius::SM))
-                            .bg(t.bg_inset)
-                            .px(px(space::S_1))
-                            .flex()
-                            .items_center()
-                            .child(if lat_points.len() >= 2 {
-                                sparkline(t, lat_points, t.chart_series[0], tsize::CONTROL_MD, has_session)
-                            } else {
-                                sm(t.text_tertiary, "Step to plot").into_any_element()
-                            }),
-                    ),
+            .child(fixed_cell(
+                space::S_16 * 2.5,
+                vstack(space::S_1).child(kpi_label(t, "Latency history")).child(
+                    div()
+                        .w_full()
+                        .h(px(tsize::CONTROL_LG))
+                        .rounded(px(radius::SM))
+                        .bg(t.bg_inset)
+                        .px(px(space::S_1))
+                        .row()
+                        .child(if lat_points.len() >= 2 {
+                            sparkline(t, lat_points, t.chart_series[0], tsize::CONTROL_MD, has_session)
+                        } else {
+                            sm(t.text_tertiary, "Step to plot").into_any_element()
+                        }),
                 ),
-            ),
+            )),
         );
 
         // Main interactive stage + Action Pad
@@ -529,30 +521,24 @@ impl FoloApp {
             let title = text(ty::MD, t.text_primary).med().child("Actions");
             let controls = if short {
                 vstack(space::S_3)
-                    .child(hstack(space::S_2).justify_between().child(title).child(compare_btn))
-                    .child(action_controls)
+                    .pair(hstack(space::S_2).justify_between().pair(title, compare_btn), action_controls)
             } else {
                 vstack(space::S_4)
                     .child(title)
                     .child(action_controls)
                     .child(hstack(space::S_2).justify_center().child(compare_btn))
             };
-            div()
-                .flex()
-                .child(frame.grow())
-                .child(controls.rule_l(t).p(px(if short { space::S_3 } else { space::S_5 })).justify_center())
+            div().flex().pair(
+                frame.grow(),
+                controls.rule_l(t).p(px(if short { space::S_3 } else { space::S_5 })).justify_center(),
+            )
         } else {
-            vstack(0.).child(frame.w_full()).child(
-                div().rule_t(t).pad_xy(space::S_4, space::S_3).child(
-                    vstack(space::S_2)
-                        .child(
-                            hstack(space::S_2)
-                                .justify_between()
-                                .child(overline(t, "Actions"))
-                                .child(compare_btn),
-                        )
-                        .child(action_controls),
-                ),
+            vstack(0.).pair(
+                frame.w_full(),
+                div().rule_t(t).pad_xy(space::S_4, space::S_3).child(vstack(space::S_2).pair(
+                    hstack(space::S_2).justify_between().pair(overline(t, "Actions"), compare_btn),
+                    action_controls,
+                )),
             )
         };
         let stage_panel = panel_col(t)
@@ -627,24 +613,19 @@ impl FoloApp {
                     .border_color(t.line_subtle)
                     .rounded(px(radius::MD))
                     .overflow_hidden()
-                    .child(
+                    .pair(
                         div()
                             .w_full()
                             .h(px(space::S_16 * 2.5))
                             .bg(t.bg_inset)
                             .p(px(space::S_2))
                             .child(preview),
-                    )
-                    .child(
-                        vstack(space::S_1)
-                            .pad_xy(space::S_3, space::S_2)
-                            .child(text(ty::SM, t.text_primary).med().ellipsis().child(br.label.clone()))
-                            .child(
-                                hstack(space::S_2)
-                                    .justify_between()
-                                    .child(sm_tnum(t.text_secondary, rew))
-                                    .child(done_badge),
-                            ),
+                        vstack(space::S_1).pad_xy(space::S_3, space::S_2).pair(
+                            text(ty::SM, t.text_primary).med().ellipsis().child(br.label.clone()),
+                            hstack(space::S_2)
+                                .justify_between()
+                                .pair(sm_tnum(t.text_secondary, rew), done_badge),
+                        ),
                     )
                     .into_any_element()
             })
@@ -652,11 +633,13 @@ impl FoloApp {
 
         Some(
             panel_col(t)
-                .child(panel_header(t, "Counterfactual branches").child(sm_tnum(
-                    t.text_tertiary,
-                    format!("From step {} · {:.1} ms", view.start_step, view.latency_ms),
-                )))
-                .child(row(space::S_3).p(px(space::S_4)).children(cards))
+                .pair(
+                    panel_header(t, "Counterfactual branches").child(sm_tnum(
+                        t.text_tertiary,
+                        format!("From step {} · {:.1} ms", view.start_step, view.latency_ms),
+                    )),
+                    row(space::S_3).p(px(space::S_4)).children(cards),
+                )
                 .into_any_element(),
         )
     }

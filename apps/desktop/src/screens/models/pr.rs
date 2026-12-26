@@ -11,9 +11,7 @@ use folo_ui::{
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 
-use super::{
-    ModelDivExt, class_name, muted_wrap, panel_col, row, sm, sm_tnum, sm_wrap, wrap_between, wrap_row,
-};
+use super::{class_name, muted_wrap, panel_col, row, sm, sm_tnum, sm_wrap, wrap_between, wrap_row};
 use crate::api::{Model, ModelEval, PrCurve, Split};
 use crate::app::FoloApp;
 use crate::charts::{HoverFn, LineChart, Series, line_chart};
@@ -162,21 +160,12 @@ impl FoloApp {
             };
             row(6.).child(swatch).child(sm(t.text_secondary, label)).child(sm_tnum(t.text_primary, v))
         };
-        let mut legend = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_x(px(16.))
-            .gap_y(px(4.))
-            .min_h(px(28.))
-            .px(px(16.))
-            .pt(px(8.))
-            .child(reading(
-                "All classes".into(),
-                line_swatch(t.text_primary, false, false, 2.),
-                &mean,
-                super::detail::run_metrics(m).map(|x| x.map50),
-            ));
+        let mut legend = div().wrap_gaps(16., 4.).min_h(px(28.)).px(px(16.)).pt(px(8.)).child(reading(
+            "All classes".into(),
+            line_swatch(t.text_primary, false, false, 2.),
+            &mean,
+            super::detail::run_metrics(m).map(|x| x.map50),
+        ));
         for &c in &lit {
             if let Some((_, pts)) = curves.iter().find(|(k, _)| *k == c) {
                 let ap = ev.pr.iter().find(|p| p.class == c).map(|p| p.ap50);
@@ -187,7 +176,7 @@ impl FoloApp {
         if let Some(r) = hover {
             legend = legend.child(sm_tnum(t.text_tertiary, format!("at recall {r:.2}")));
         }
-        let plot = div().flex().flex_col().min_w_0().child(legend).child(self.chart_group(
+        let plot = div().col().min_w_0().child(legend).child(self.chart_group(
             "pr-chart",
             0.01,
             1.0,
@@ -315,14 +304,11 @@ impl FoloApp {
                                     .med(),
                                 )
                                 .children(chips)
-                                .when(extra > 0, |d| {
-                                    d.child(text(ty::XS, t.text_tertiary).child(format!("+{extra} more")))
+                                .child_if(extra > 0, || {
+                                    text(ty::XS, t.text_tertiary).child(format!("+{extra} more"))
                                 })
-                                .when(count < cal.per_class.len(), |d| {
-                                    d.child(sm_wrap(
-                                        t.text_secondary,
-                                        "Classes with zero F1 use the global cutoff.",
-                                    ))
+                                .child_if(count < cal.per_class.len(), || {
+                                    sm_wrap(t.text_secondary, "Classes with zero F1 use the global cutoff.")
                                 }),
                         )
                         .child(copy_btn)
@@ -345,7 +331,7 @@ impl FoloApp {
                     bar_style(row(8.).justify_between(), t.danger_muted)
                         .child(
                             sm_wrap(t.danger_text, format!("Threshold calibration failed: {}", err.message))
-                                .grow_min0(),
+                                .grow(),
                         )
                         .children(retry_btn)
                         .into_any_element(),
@@ -360,7 +346,7 @@ impl FoloApp {
             None => "IoU 0.50".into(),
         };
         panel_col(&t)
-            .grow_min0()
+            .grow()
             .child(
                 panel_header(&t, "Precision–recall").child(
                     wrap_row(8.).child(caption(&t, &header_meta)).children(cal_btn).children(open_pg_btn),
@@ -368,26 +354,18 @@ impl FoloApp {
             )
             .children(cal_bar)
             .child(if stacked {
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(plot)
-                    .child(div().border_t_1().border_color(t.line_subtle).child(table))
+                div().col().pair(plot, div().rule_t(&t).child(table))
             } else {
-                div()
-                    .flex()
-                    .child(div().flex_grow().flex_basis(folo_ui::relative(7. / 12.)).min_w_0().child(plot))
-                    .child(
-                        div()
-                            .flex_grow()
-                            .flex_basis(folo_ui::relative(5. / 12.))
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .border_l_1()
-                            .border_color(t.line_subtle)
-                            .child(table),
-                    )
+                div().flex().pair(
+                    div().flex_grow().flex_basis(folo_ui::relative(7. / 12.)).min_w_0().child(plot),
+                    div()
+                        .flex_grow()
+                        .flex_basis(folo_ui::relative(5. / 12.))
+                        .min_w_0()
+                        .col()
+                        .rule_l(&t)
+                        .child(table),
+                )
             })
             .into_any_element()
     }

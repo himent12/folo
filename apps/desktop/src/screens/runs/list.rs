@@ -7,8 +7,8 @@ use folo_ui::{
 };
 
 use super::{
-    RunDivExt, duration_of, fit_prefix, fixed_cols_width, hover_bg, hstack, hwrap, nbsp_count, right_tnum,
-    tnum_sm, vstack,
+    duration_of, fit_prefix, fixed_cols_width, hover_bg, hstack, hwrap, nbsp_count, right_tnum, tnum_sm,
+    vstack,
 };
 use crate::api::{Arch, Head, Label, Run, RunStatus, time};
 use crate::app::{FoloApp, Route, RunFilter, act};
@@ -212,16 +212,15 @@ impl FoloApp {
             .px(px(16.))
             .h(px(36.))
             .rule_b(&t)
-            .child(th(&t, "Run").flex_1().min_w(px(RUN_NAME_MIN)))
-            .child(th(&t, "Architecture").w_fix(96.))
-            .when(c.dataset, |d| d.child(th(&t, "Dataset").w_fix(120.)))
-            .when(c.setup, |d| d.child(th(&t, "Image size · batch").w_fix(120.)))
+            .pair(th(&t, "Run").grow_from(RUN_NAME_MIN), th(&t, "Architecture").w_fix(96.))
+            .child_if(c.dataset, || th(&t, "Dataset").w_fix(120.))
+            .child_if(c.setup, || th(&t, "Image size · batch").w_fix(120.))
             .child(th(&t, "Status").w_fix(96.))
             .child(th(&t, "Progress").w_fix(120.))
             .child(sort_th("best", "Best mAP50-95", 96., cx))
-            .when(c.trend, |d| d.child(th(&t, "Trend").w_fix(TREND_W)))
-            .when(c.duration, |d| d.child(sort_th("duration", "Duration", 80., cx)))
-            .when(c.created, |d| d.child(sort_th("created", "Created", 80., cx)));
+            .child_if(c.trend, || th(&t, "Trend").w_fix(TREND_W))
+            .child_if(c.duration, || sort_th("duration", "Duration", 80., cx))
+            .child_if(c.created, || sort_th("created", "Created", 80., cx));
 
         let rows: Vec<AnyElement> = visible
             .iter()
@@ -271,7 +270,7 @@ impl FoloApp {
                     &t,
                     hstack(16.)
                         .id(SharedString::from(key.clone()))
-                        .when_some(focus_text, |d, s| d.child(focus_tip(&t, s, 36.)))
+                        .child_some(focus_text, |s| focus_tip(&t, s, 36.))
                         .px(px(16.))
                         .h(px(36.))
                         .rule_b(&t)
@@ -297,30 +296,23 @@ impl FoloApp {
                 .child(
                     hstack(8.)
                         .id(SharedString::from(format!("rn-{}", r.id)))
-                        .flex_1()
-                        .min_w(px(RUN_NAME_MIN))
+                        .grow_from(RUN_NAME_MIN)
                         .when(may_overflow(&r.name, ty::SM.size, name_w), |d| {
                             d.tooltip(tip(r.name.clone(), None))
                         })
-                        .when(select_mode, |d| {
-                            d.child(
-                                div()
-                                    .size(px(16.))
-                                    .flex_none()
-                                    .surface_box(
-                                        if is_pinned { t.accent_solid } else { t.bg_raised },
-                                        if is_pinned { t.accent_solid } else { t.line_control },
-                                        4.,
-                                    )
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .when(is_pinned, |d| d.child(icon("icons/check.svg", 11., t.accent_on))),
-                            )
+                        .child_if(select_mode, || {
+                            div()
+                                .size(px(16.))
+                                .flex_none()
+                                .surface_box(
+                                    if is_pinned { t.accent_solid } else { t.bg_raised },
+                                    if is_pinned { t.accent_solid } else { t.line_control },
+                                    4.,
+                                )
+                                .center()
+                                .child_if(is_pinned, || icon("icons/check.svg", 11., t.accent_on))
                         })
-                        .child(
-                            text(ty::SM, t.text_primary).med().grow_min0().ellipsis().child(r.name.clone()),
-                        ),
+                        .child(text(ty::SM, t.text_primary).med().grow().ellipsis().child(r.name.clone())),
                 )
                 .child(
                     hstack(4.)
@@ -330,22 +322,20 @@ impl FoloApp {
                                 .whitespace_nowrap()
                                 .child(run_arch.as_str()),
                         )
-                        .when(run_arch.is_v2() && !is_e2e, |d| d.child(badge(&t, "v2", Tone::Accent)))
-                        .when(is_e2e, |d| d.child(e2e_tag(&t, format!("e2e-r-{}", r.id)))),
+                        .child_if(run_arch.is_v2() && !is_e2e, || badge(&t, "v2", Tone::Accent))
+                        .child_if(is_e2e, || e2e_tag(&t, format!("e2e-r-{}", r.id))),
                 )
-                .when(c.dataset, |d| d.child(text(ty::SM, t.text_secondary).w_fix(120.).ellipsis().child(ds)))
-                .when(c.setup, |d| {
-                    d.child(
-                        tnum_sm(t.text_secondary, format!("{} px · {}", r.config.imgsz, r.config.batch))
-                            .w_fix(120.)
-                            .whitespace_nowrap(),
-                    )
+                .child_if(c.dataset, || text(ty::SM, t.text_secondary).w_fix(120.).ellipsis().child(ds))
+                .child_if(c.setup, || {
+                    tnum_sm(t.text_secondary, format!("{} px · {}", r.config.imgsz, r.config.batch))
+                        .w_fix(120.)
+                        .whitespace_nowrap()
                 })
-                .child(div().w_fix(96.).child(status_dot(&t, r, &format!("row-{}", r.id), stale)))
-                .child(div().w_fix(120.).child(progress_cell))
-                .child(div().w_fix(96.).flex().justify_end().child(best))
-                .children(trend.map(|el| div().w_fix(TREND_W).child(el)))
-                .when(c.duration, |d| d.child(right_tnum(t.text_secondary, 80., dur)))
+                .child(fixed_cell(96., status_dot(&t, r, &format!("row-{}", r.id), stale)))
+                .child(fixed_cell(120., progress_cell))
+                .child(right_cell(96., best))
+                .children(trend.map(|el| fixed_cell(TREND_W, el)))
+                .child_if(c.duration, || right_tnum(t.text_secondary, 80., dur))
                 .when(c.created, |d| {
                     d.child(
                         right_tnum(t.text_tertiary, 80., created)
@@ -429,15 +419,13 @@ impl FoloApp {
                     this.run_compare.pinned_run = None;
                     cx.notify();
                 });
-                panel(&t)
-                    .bg(t.bg_raised)
-                    .pad_xy(14., 8.)
-                    .wrap_between(8.)
-                    .child(text(ty::SM, t.text_secondary).child(format!(
+                panel(&t).bg(t.bg_raised).pad_xy(14., 8.).wrap_between(8.).pair(
+                    text(ty::SM, t.text_secondary).child(format!(
                         "{pinned_n} of {} runs pinned · click rows below to pin or unpin",
                         super::compare_data::RUN_COMPARE_MAX
-                    )))
-                    .child(hstack(8.).child(clear_btn).child(open_cmp))
+                    )),
+                    hstack(8.).pair(clear_btn, open_cmp),
+                )
             });
             (show_all, empty_retry, select_bar)
         };
@@ -463,7 +451,7 @@ impl FoloApp {
                     };
                     d.child(
                         empty_state(&t, "icons/activity.svg", "No runs yet", body, Tone::Neutral)
-                            .when_some(empty_retry_ds_stop.clone(), |d, fh| d.child(div().track_focus(&fh)))
+                            .child_some(empty_retry_ds_stop.clone(), |fh| div().track_focus(&fh))
                             .children(first.take()),
                     )
                 }
@@ -482,7 +470,7 @@ impl FoloApp {
             .child(seg)
             .child(fam_seg)
             .child(arch_seg)
-            .child(div().flex_1().min_w(px(8.)))
+            .child(div().grow_from(8.))
             .child(hstack(12.).flex_none().children(select_toggle).child(search));
         let body = vstack(12.).child(toolbar).children(select_bar).child(table).children(narrowed);
         self.page_frame(&t, header, body, cx)
@@ -611,16 +599,14 @@ fn run_trend(t: &crate::theme::Theme, values: Vec<f32>, epochs: u32, live: bool)
             false,
             Some((0., hi)),
         )))
-        .when(live, |d| {
-            d.child(
-                div()
-                    .absolute()
-                    .left(px(end.0 - 2.5))
-                    .top(px(end.1 - 2.5))
-                    .size(px(5.))
-                    .rounded_full()
-                    .bg(t.accent_fill()),
-            )
+        .child_if(live, || {
+            div()
+                .absolute()
+                .left(px(end.0 - 2.5))
+                .top(px(end.1 - 2.5))
+                .size(px(5.))
+                .rounded_full()
+                .bg(t.accent_fill())
         })
         .into_any_element()
 }

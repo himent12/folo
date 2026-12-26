@@ -7,7 +7,7 @@ use folo_ui::{
     Styled, Window, div, px,
 };
 
-use super::{RunDivExt, hstack, tnum_sm, vstack};
+use super::{hstack, tnum_sm, vstack};
 use crate::api::{
     CloudInstance, CloudPhase, Label, LogLevel, LogLine, Run, RunCloud, RunExt, RunStatus, time,
 };
@@ -473,20 +473,20 @@ impl FoloApp {
                 .flex_1()
                 .flex_basis(px(0.))
                 .min_w_0()
-                .child(hstack(6.).h(px(8.)).child(dot_el).when(i + 1 < count, |d| {
-                    d.child(div().flex_1().mr(px(6.)).h(px(2.)).rounded_full().bg(if done {
-                        t.text_tertiary
-                    } else {
-                        t.line_default
-                    }))
-                }))
-                .child(
+                .pair(
+                    hstack(6.).h(px(8.)).child(dot_el).child_if(i + 1 < count, || {
+                        div().flex_1().mr(px(6.)).h(px(2.)).rounded_full().bg(if done {
+                            t.text_tertiary
+                        } else {
+                            t.line_default
+                        })
+                    }),
                     text(ty::SM, label_col).when(current, |d| d.med()).whitespace_nowrap().child(p.label()),
                 )
                 .when_some(c.progress.filter(|_| current), |d, p| {
                     d.child(tnum_sm(t.text_secondary, fmt_transfer(&p)).whitespace_nowrap())
-                        .when_some(transfer_frac(&p), |d, f| {
-                            d.child(div().w(px(96.)).child(progress(&t, f, t.accent_fill(), 2.)))
+                        .child_some(transfer_frac(&p), |f| {
+                            div().w(px(96.)).child(progress(&t, f, t.accent_fill(), 2.))
                         })
                 })
         });
@@ -495,10 +495,9 @@ impl FoloApp {
             vstack(4.)
                 .map(|d| match width {
                     Some(w) => d.w_fix(w),
-                    None => d.flex_1().min_w(px(210.)),
+                    None => d.grow_from(210.),
                 })
-                .child(caption(&t, label))
-                .child(val)
+                .pair(caption(&t, label), val)
         };
         let value = |s: String| tnum_sm(t.text_primary, s).ellipsis().into_any_element();
         let line = if swarm { format!("{width} × {}", offer_line(&c.offer)) } else { offer_line(&c.offer) };
@@ -588,7 +587,7 @@ impl FoloApp {
             .col()
             .overflow_hidden()
             .child(panel_header(&t, &title))
-            .child(div().flex().gap(px(8.)).px(px(16.)).pt(px(14.)).pb(px(12.)).children(steps))
+            .child(div().flex_gap(8.).px(px(16.)).pt(px(14.)).pb(px(12.)).children(steps))
             .children(warn.map(strip))
             .children(spot_banner.map(strip))
             .child(
@@ -615,11 +614,9 @@ impl FoloApp {
 
 fn notice_line(t: &Theme, mark: &'static str, words: String, icon_color: Hsla, wrap: bool) -> folo_ui::Div {
     div()
-        .flex()
-        .items_start()
-        .gap(px(8.))
+        .top_row(8.)
         .child(div().pt(px(2.)).flex_none().child(icon(mark, 14., icon_color)))
-        .child(text(ty::SM, t.text_secondary).grow_min0().when(wrap, |d| d.whitespace_normal()).child(words))
+        .child(text(ty::SM, t.text_secondary).grow().when(wrap, |d| d.whitespace_normal()).child(words))
 }
 
 #[cfg(test)]

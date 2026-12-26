@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 use folo_ui::prelude::FluentBuilder;
 use folo_ui::{AnyElement, Context, FontWeight, IntoElement, ParentElement, Styled, Window, div, px};
 
-use super::{ScreenDivExt, hstack, row, sm, vstack};
+use super::{hstack, row, sm, vstack};
 use crate::api::{BBox, ImageData};
 use crate::app::{FoloApp, Route, ServerMode};
 use crate::screens::image_canvas;
@@ -112,9 +112,7 @@ impl FoloApp {
                     div()
                         .size(px(28.))
                         .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_center()
+                        .center()
                         .rounded(px(14.))
                         .border_1()
                         .border_color(if start { t.bg_selected } else { t.line_default })
@@ -138,19 +136,13 @@ impl FoloApp {
                     .child("Train your first detector"),
             )
             .child(
-                vstack(12.)
-                    .child(step(
-                        1,
-                        "Add a dataset",
-                        "Choose a YOLO or COCO folder, or start with labeled shapes.",
-                    ))
-                    .child(
-                        row(8.)
-                            .pl(px(40.))
-                            .flex_none()
-                            .child(add.h(px(size::CONTROL_LG)))
-                            .child(synth.h(px(size::CONTROL_LG))),
-                    ),
+                vstack(12.).pair(
+                    step(1, "Add a dataset", "Choose a YOLO or COCO folder, or start with labeled shapes."),
+                    row(8.)
+                        .pl(px(40.))
+                        .flex_none()
+                        .pair(add.h(px(size::CONTROL_LG)), synth.h(px(size::CONTROL_LG))),
+                ),
             )
             .child(step(
                 2,
@@ -167,7 +159,8 @@ impl FoloApp {
                 this.show_example_boxes = !this.show_example_boxes;
                 cx.notify();
             });
-            vstack(8.).w(px(photo_width)).flex_none().child(photo).child(
+            vstack(8.).w_fix(photo_width).pair(
+                photo,
                 hstack(8.)
                     .child(sm(t.text_tertiary, "Example annotations").grow())
                     .child(sm(t.text_secondary, "Show boxes"))
@@ -179,17 +172,15 @@ impl FoloApp {
         let connected = self.server_mode != ServerMode::Mock && self.store.health.ready().is_some();
         let terminal = panel(&t)
             .child(panel_header(&t, "From a terminal"))
-            .when(!connected, |d| {
-                d.child(
-                    self.command_row(
-                        "gs-copy-0",
-                        SERVE,
-                        "Start the server, then connect in Settings.",
-                        window,
-                        cx,
-                    )
-                    .rule_b(&t),
+            .child_if(!connected, || {
+                self.command_row(
+                    "gs-copy-0",
+                    SERVE,
+                    "Start the server, then connect in Settings.",
+                    window,
+                    cx,
                 )
+                .rule_b(&t)
             })
             .child(self.command_row(
                 "gs-copy-1",
@@ -208,14 +199,12 @@ impl FoloApp {
                 )
                 .rule_t(&t),
             );
-        vstack(16.).w(px(width)).mx_auto().child(guide).child(terminal.flex_none()).into_any_element()
+        vstack(16.).w(px(width)).mx_auto().pair(guide, terminal.flex_none()).into_any_element()
     }
 
     pub(super) fn server_help(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let t = theme(cx);
-        panel(&t)
-            .child(panel_header(&t, "Start a local server"))
-            .child(self.command_row(
+        panel(&t).pair(panel_header(&t, "Start a local server"), self.command_row(
                 "gs-copy-0", SERVE,
                 "Run this in a terminal on this computer. Use Connection settings to check the server address.",
                 window,
@@ -237,23 +226,16 @@ impl FoloApp {
             cx.write_to_clipboard(folo_ui::ClipboardItem::new_string(command.to_string()));
             this.toast(Tone::Neutral, "Copied", Some(format!("`{command}`").into()), cx);
         });
-        hstack(16.)
-            .pad_xy(16., 12.)
-            .child(
-                hstack(8.)
-                    .w(px(388.))
-                    .flex_none()
-                    .pl(px(12.))
-                    .pr(px(4.))
-                    .py(px(4.))
-                    .rounded(px(radius::MD))
-                    .bg(t.bg_inset)
-                    .border_1()
-                    .border_color(t.line_subtle)
-                    .child(sm(t.text_primary, command).font_family(crate::theme::MONO).grow().ellipsis())
-                    .child(copy),
-            )
-            .child(text(ty::BASE, t.text_secondary).grow().child(help))
+        hstack(16.).pad_xy(16., 12.).pair(
+            hstack(8.)
+                .w_fix(388.)
+                .pl(px(12.))
+                .pr(px(4.))
+                .py(px(4.))
+                .surface_box(t.bg_inset, t.line_subtle, radius::MD)
+                .pair(sm(t.text_primary, command).mono().grow().ellipsis(), copy),
+            text(ty::BASE, t.text_secondary).grow().child(help),
+        )
     }
 }
 

@@ -4,7 +4,7 @@
 use folo_ui::prelude::FluentBuilder;
 use folo_ui::{AnyElement, Context, IntoElement, ParentElement, SharedString, Styled, Window, div, px};
 
-use super::{ScreenDivExt, SelOpts, col, help_rich, hstack, panel_col, settings_row, sm, vstack};
+use super::{SelOpts, col, help_rich, hstack, panel_col, settings_row, sm, vstack};
 use crate::app::FoloApp;
 use crate::theme::{Mode, ModePref, radius, theme, ty};
 use crate::ui::*;
@@ -27,8 +27,7 @@ impl FoloApp {
             help_rich(&t, &format!("Follows your operating system, currently {now}."))
         } else {
             hstack(6.)
-                .child(shortcut(&t, &["Ctrl", "Shift", "L"]))
-                .child(sm(t.text_tertiary, "switches anywhere"))
+                .pair(shortcut(&t, &["Ctrl", "Shift", "L"]), sm(t.text_tertiary, "switches anywhere"))
                 .into_any_element()
         };
 
@@ -60,12 +59,10 @@ impl FoloApp {
             "Theme files (.json) in this folder. To remove one, delete its file, then Reload."
         };
         let custom_help = vstack(2.)
-            .child(
-                sm(t.text_secondary, crate::theme::display_path(&folder))
-                    .font_family(crate::theme::MONO)
-                    .text_left(),
+            .pair(
+                sm(t.text_secondary, crate::theme::display_path(&folder)).mono().text_left(),
+                sm(t.text_tertiary, what).text_left(),
             )
-            .child(sm(t.text_tertiary, what).text_left())
             .into_any_element();
         let below = !customs.is_empty() || !failed.is_empty();
         let themes_list = (!customs.is_empty()).then(|| {
@@ -77,19 +74,12 @@ impl FoloApp {
                         .min_h(px(48.))
                         .pad_xy(12., 8.)
                         .when(i > 0, |d| d.rule_t(&t))
-                        .child(text(ty::BASE, t.text_primary).ellipsis().child(e.name.clone()))
-                        .child(
-                            div()
-                                .flex()
-                                .items_baseline()
-                                .min_w_0()
-                                .child(sm(t.text_tertiary, format!("{facts} · ")).flex_none().nw())
-                                .child(
-                                    sm(t.text_tertiary, e.file.clone())
-                                        .min_w_0()
-                                        .font_family(crate::theme::MONO)
-                                        .ellipsis(),
-                                ),
+                        .pair(
+                            text(ty::BASE, t.text_primary).ellipsis().child(e.name.clone()),
+                            div().flex().items_baseline().min_w_0().pair(
+                                sm(t.text_tertiary, format!("{facts} · ")).flex_none().nw(),
+                                sm(t.text_tertiary, e.file.clone()).min_w_0().mono().ellipsis(),
+                            ),
                         )
                 }),
             )
@@ -119,23 +109,15 @@ impl FoloApp {
                     combined.push_str(error);
                     runs.push(run(error.len(), sans.clone(), t.danger_text));
                 }
-                div()
-                    .flex()
-                    .items_start()
-                    .gap(px(8.))
-                    .child(div().flex_none().pt(px(1.)).child(icon(
-                        "icons/circle-alert.svg",
-                        14.,
-                        t.danger_solid,
-                    )))
-                    .child(
-                        div()
-                            .grow()
-                            .step(ty::SM)
-                            .text_color(t.danger_text)
-                            .text_left()
-                            .child(folo_ui::StyledText::new(combined).with_runs(runs)),
-                    )
+                div().top_row(8.).pair(
+                    div().flex_none().pt(px(1.)).child(icon("icons/circle-alert.svg", 14., t.danger_solid)),
+                    div()
+                        .grow()
+                        .step(ty::SM)
+                        .text_color(t.danger_text)
+                        .text_left()
+                        .child(folo_ui::StyledText::new(combined).with_runs(runs)),
+                )
             }))
         });
         let below_el = below.then(|| {
@@ -165,7 +147,7 @@ impl FoloApp {
             &t,
             "Custom themes",
             custom_help,
-            hstack(8.).child(open_folder).child(reload).into_any_element(),
+            hstack(8.).pair(open_folder, reload).into_any_element(),
         )
         .when(below, |d| d.border_b_0());
         panel_col(&t)

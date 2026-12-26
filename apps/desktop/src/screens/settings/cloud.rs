@@ -7,7 +7,7 @@ use folo_ui::{
 };
 
 use super::page::COLUMN_MAX;
-use super::{ScreenDivExt, col, dot, hstack, panel_col, retry_anchor, sm, sm_tnum, tip0, vstack};
+use super::{col, dot, hstack, panel_col, retry_anchor, sm, sm_tnum, tip0, vstack};
 use crate::api::Label;
 use crate::app::{FoloApp, Route};
 use crate::controls::Btn;
@@ -131,9 +131,7 @@ impl FoloApp {
         });
         let line = |mark: &'static str, mark_c: Hsla, ink: Hsla, words: &str| {
             div()
-                .flex()
-                .items_start()
-                .gap(px(6.))
+                .top_row(6.)
                 .pt(px(4.))
                 .child(div().pt(px(2.)).flex_none().child(icon(mark, 12., mark_c)))
                 .child(rich(&t, ty::SM, ink, words).text_left().grow())
@@ -144,27 +142,26 @@ impl FoloApp {
             .min_h(px(56.))
             .rule_b(&t)
             .child(
-                hstack(24.)
-                    .child(
-                        vstack(2.)
-                            .grow()
-                            .child(
-                                hstack(8.)
-                                    .child(text(ty::BASE, t.text_primary).med().child(c.name.clone()))
-                                    .when(c.name != provider, |d| d.child(sm(t.text_tertiary, provider)))
-                                    .child(hstack(6.).child(dot(dot_c)).child(sm(status_c, status))),
-                            )
-                            .when(!facts.is_empty(), |d| {
-                                d.child(sm_tnum(t.text_tertiary, facts.join(" · ")).ellipsis())
-                            }),
-                    )
-                    .child(hstack(8.).flex_none().child(check).child(disconnect)),
+                hstack(24.).pair(
+                    vstack(2.)
+                        .grow()
+                        .child(
+                            hstack(8.)
+                                .child(text(ty::BASE, t.text_primary).med().child(c.name.clone()))
+                                .child_if(c.name != provider, || sm(t.text_tertiary, provider))
+                                .child(hstack(6.).pair(dot(dot_c), sm(status_c, status))),
+                        )
+                        .child_if(!facts.is_empty(), || {
+                            sm_tnum(t.text_tertiary, facts.join(" · ")).ellipsis()
+                        }),
+                    hstack(8.).flex_none().pair(check, disconnect),
+                ),
             )
-            .when_some(c.error.as_deref().filter(|_| failed), |d, e| {
-                d.child(line("icons/circle-alert.svg", t.danger_solid, t.danger_text, e))
+            .child_some(c.error.as_deref().filter(|_| failed), |e| {
+                line("icons/circle-alert.svg", t.danger_solid, t.danger_text, e)
             })
-            .when_some(c.note.as_deref().filter(|_| !failed), |d, n| {
-                d.child(line("icons/triangle-alert.svg", t.warning_solid, t.text_secondary, n))
+            .child_some(c.note.as_deref().filter(|_| !failed), |n| {
+                line("icons/triangle-alert.svg", t.warning_solid, t.text_secondary, n)
             })
             .into_any_element()
     }
@@ -207,14 +204,13 @@ impl FoloApp {
         const GAP: f32 = 12.;
         let fixed = 2. + 32. + (128. + 100. + 64. + 88. + 4. * GAP) + stops_w + GAP;
         let show_started = self.content_width(window).min(COLUMN_MAX) - fixed - (72. + GAP) >= gpu_need;
-        let cell =
-            |w: f32, right: bool, el: folo_ui::Div| el.w(px(w)).flex_none().when(right, |d| d.text_right());
+        let cell = |w: f32, right: bool, el: folo_ui::Div| el.w_fix(w).when(right, |d| d.text_right());
         let cols = || hstack(GAP).px(px(16.)).h(px(36.)).rule_b(&t);
         let head = cols()
             .child(th(&t, "GPU").grow())
             .child(cell(128., false, th(&t, "Run")))
             .child(cell(100., false, th(&t, "Status")))
-            .when(show_started, |d| d.child(cell(72., true, th(&t, "Started"))))
+            .child_if(show_started, || cell(72., true, th(&t, "Started")))
             .child(cell(64., true, th(&t, "Cost")))
             .child(cell(stops_w, true, th(&t, "Stop request")))
             .child(cell(88., false, div()));
@@ -312,10 +308,7 @@ impl FoloApp {
                         div()
                             .m(px(12.))
                             .mb(px(4.))
-                            .p(px(10.))
-                            .flex()
-                            .items_start()
-                            .gap(px(8.))
+                            .p(px(10.)).top_row(8.)
                             .rounded(px(radius::MD))
                             .bg(t.warning_muted)
                             .child(icon("icons/triangle-alert.svg", 14., t.warning_solid))
@@ -330,10 +323,12 @@ impl FoloApp {
         };
         Some(
             panel_col(&t)
-                .child(panel_header(&t, "Instances").when(running > 0, |d| {
-                    d.child(sm(t.text_tertiary, format!("{running} running · refreshes every 5 s")))
-                }))
-                .child(body)
+                .pair(
+                    panel_header(&t, "Instances").child_if(running > 0, || {
+                        sm(t.text_tertiary, format!("{running} running · refreshes every 5 s"))
+                    }),
+                    body,
+                )
                 .into_any_element(),
         )
     }

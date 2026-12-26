@@ -10,8 +10,7 @@ use folo_ui::{
 
 use super::page::{offered_conf, pick_val_samples, sample_tile_tip};
 use super::{
-    PlayDivExt, between, col, err_panel, hover_bg, label_med, muted_wrap, rail_width, row, section_bar,
-    surface, wrap_row,
+    between, col, err_panel, hover_bg, label_med, muted_wrap, rail_width, row, section_bar, surface, wrap_row,
 };
 use crate::api::{PredictResponse, ScoredBox, SystemInfo};
 use crate::app::{FoloApp, act};
@@ -66,21 +65,16 @@ fn play_timing_panel(
         .pad_xy(16., 12.)
         .rule_t(t)
         .child(
-            div()
-                .flex()
-                .justify_between()
-                .items_start()
-                .gap(px(8.))
-                .child(
-                    col(2.)
-                        .grow_min0()
-                        .child(label_med(t, if simulated { "Simulated latency" } else { "Latency" }))
-                        .child(muted_wrap(t, subtitle).tnum())
-                        .when_some(p.effective.as_deref(), |d, eff| {
-                            d.child(muted_wrap(t, super::format_effective_summary(eff)).tnum())
-                        }),
-                )
-                .child(metric(t, format!("{:.1}", p.timing.total_ms), "ms", ty::LG, ty::SM)),
+            div().flex().justify_between().items_start().gap(px(8.)).pair(
+                col(2.)
+                    .grow()
+                    .child(label_med(t, if simulated { "Simulated latency" } else { "Latency" }))
+                    .child(muted_wrap(t, subtitle).tnum())
+                    .child_some(p.effective.as_deref(), |eff| {
+                        muted_wrap(t, super::format_effective_summary(eff)).tnum()
+                    }),
+                metric(t, format!("{:.1}", p.timing.total_ms), "ms", ty::LG, ty::SM),
+            ),
         )
         .child(
             div()
@@ -167,7 +161,7 @@ impl FoloApp {
             (Some(Target::Cpu), _) => "In this app, on the CPU".into(),
         };
         col(6.)
-            .child(row(4.).child(label_med(&t, "Run on")).child(help))
+            .child(row(4.).pair(label_med(&t, "Run on"), help))
             .child(control)
             .child(muted_wrap(&t, note).w_full())
             .into_any_element()
@@ -270,8 +264,8 @@ impl FoloApp {
         let tight = window.viewport_size().height < px(900.);
         let field = |label: &str, value: String, control: AnyElement, help: AnyElement| {
             row(10.)
-                .child(row(4.).w_fix(92.).child(label_med(&t, label.to_string())).child(help))
-                .child(div().grow_min0().child(control))
+                .child(row(4.).w_fix(92.).pair(label_med(&t, label.to_string()), help))
+                .child(flex_cell(control))
                 .child(
                     div()
                         .w_fix(32.)
@@ -294,26 +288,23 @@ impl FoloApp {
                 col(if tight { 4. } else { 8. })
                     .child(
                         row(6.)
-                            .when(compare_on, |d| d.child(badge(&t, "A", Tone::Accent)))
+                            .child_if(compare_on, || badge(&t, "A", Tone::Accent))
                             .child(label_med(&t, if compare_on { "Model A" } else { "Model" })),
                     )
                     .child(if no_models {
                         surface(t.bg_inset, t.line_subtle, radius::MD)
                             .h(px(32.))
                             .px(px(10.))
-                            .flex()
-                            .items_center()
+                            .row()
                             .child(text(ty::SM, t.text_disabled).child("No trained models"))
                             .into_any_element()
                     } else {
                         select
                     })
-                    .when_some(model.as_ref(), |d, m| d.child(self.play_model_meta(&t, m)))
-                    .when(no_models, |d| {
-                        d.child(
-                            text(ty::SM, t.text_tertiary)
-                                .child("No models yet. Finished runs add their best weights here."),
-                        )
+                    .child_some(model.as_ref(), |m| self.play_model_meta(&t, m))
+                    .child_if(no_models, || {
+                        text(ty::SM, t.text_tertiary)
+                            .child("No models yet. Finished runs add their best weights here.")
                     }),
             )
             .children(model_b_block)
@@ -340,10 +331,10 @@ impl FoloApp {
                     }
                 });
                 let nms_row = if e2e_controls {
-                    between(10.)
-                        .h(px(20.))
-                        .child(label_med(&t, "NMS"))
-                        .child(text(ty::SM, t.text_tertiary).child("Not used · end-to-end model"))
+                    between(10.).h(px(20.)).pair(
+                        label_med(&t, "NMS"),
+                        text(ty::SM, t.text_tertiary).child("Not used · end-to-end model"),
+                    )
                 } else {
                     field("NMS IoU", format!("{:.2}", self.play_iou), iou.into_any_element(), iou_help)
                 };
@@ -377,15 +368,10 @@ impl FoloApp {
                 d.child(run_on)
                     .child(preset_controls)
                     .child(self.play_inference_controls(window, cx))
-                    .when(
+                    .child_if(
                         self.prediction_truncated(false)
                             || (self.play_compare_on() && self.prediction_truncated(true)),
-                        |d| {
-                            d.child(muted_wrap(
-                                &t,
-                                "Candidate limit reached. Some detections may be missing.",
-                            ))
-                        },
+                        || muted_wrap(&t, "Candidate limit reached. Some detections may be missing."),
                     )
                     .child(field("Confidence", fmt_conf(self.play_conf), conf.into_any_element(), conf_help))
                     .child(between(6.).h(px(22.)).children(per_class_toggle).children(best_el))
@@ -506,8 +492,12 @@ impl FoloApp {
                     div()
                         .col()
                         .flex_none()
-                        .child(panel_header(&t, "Detections").h(px(32.)).child(text(ty::SM, t.text_tertiary).tnum().child(count_str)))
-                        .when(!pin_single, |d| d.child(self.play_overlay_chips(&t, true, window, cx)))
+                        .child(
+                            panel_header(&t, "Detections")
+                                .h(px(32.))
+                                .child(text(ty::SM, t.text_tertiary).tnum().child(count_str)),
+                        )
+                        .child_if(!pin_single, || self.play_overlay_chips(&t, true, window, cx))
                         .child(self.play_export_bar(&t, window, cx))
                         .children(class_bar)
                         .child(
@@ -544,17 +534,17 @@ impl FoloApp {
                         6.,
                         msg,
                         hint,
-                        div().pt(px(4.)).flex().gap(px(8.)).child(retry).children(to_cpu).into_any_element(),
+                        div().pt(px(4.)).flex_gap(8.).child(retry).children(to_cpu).into_any_element(),
                     )
                 }
                 Load::Loading => div()
                     .flex_none()
-                    .child(
+                    .pair(
                         panel_header(&t, "Detections")
                             .h(px(32.))
                             .child(text(ty::SM, t.text_tertiary).child("Detecting…")),
+                        loading_rows(&t, "det", 4),
                     )
-                    .child(loading_rows(&t, "det", 4))
                     .into_any_element(),
                 Load::Idle => div().into_any_element(),
             }
@@ -608,12 +598,14 @@ impl FoloApp {
         let picker_open = !fold || self.play_picker_open;
         let heading = if fold {
             let el = hover_bg(&t, between(0.).id("play-picker-toggle").h(px(24.)).mx(px(-4.)).px(px(4.)))
-                .child(label_med(&t, "Try a validation image"))
-                .child(icon(
-                    if picker_open { "icons/chevron-down.svg" } else { "icons/chevron-right.svg" },
-                    14.,
-                    t.text_tertiary,
-                ));
+                .pair(
+                    label_med(&t, "Try a validation image"),
+                    icon(
+                        if picker_open { "icons/chevron-down.svg" } else { "icons/chevron-right.svg" },
+                        14.,
+                        t.text_tertiary,
+                    ),
+                );
             self.play_ctx(window, cx)
                 .bind(el, "play-picker-toggle", radius::SM, |a, _, cx| {
                     a.play_picker_open = !a.play_picker_open;
@@ -634,7 +626,7 @@ impl FoloApp {
                 .pad_xy(16., if fold { 10. } else { 12. })
                 .rule_t(&t)
                 .child(between(8.).child(heading).children(batch_link))
-                .when(picker_open, |d| d.child(div().flex().gap(px(6.)).children(thumbs)))
+                .child_if(picker_open, || div().flex_gap(6.).children(thumbs))
         });
         let standalone_batch_exports = (!compare_on
             && !stage_excluded

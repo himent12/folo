@@ -2,9 +2,9 @@
 //! workspace.
 
 use folo_ui::prelude::FluentBuilder;
-use folo_ui::{AnyElement, Context, Hsla, IntoElement, ParentElement, Styled, Window, div, px};
+use folo_ui::{AnyElement, Context, Hsla, IntoElement, ParentElement, Styled, Window, px};
 
-use super::{ScreenDivExt, Str, hstack, hwrap, sm};
+use super::{Str, hstack, hwrap, sm};
 use crate::api::LabelImage;
 use crate::app::FoloApp;
 use crate::controls::Btn;
@@ -18,8 +18,7 @@ fn simple_notice(t_bg: Hsla, ic: &'static str, ic_c: Hsla, fg: Hsla, msg: impl S
         .p(px(10.))
         .rounded(px(radius::MD))
         .bg(t_bg)
-        .child(div().flex_none().child(icon(ic, 14., ic_c)))
-        .child(sm(fg, msg).grow().wrap())
+        .pair(unshrunk(icon(ic, 14., ic_c)), sm(fg, msg).grow().wrap())
         .into_any_element()
 }
 
@@ -41,15 +40,14 @@ fn action_notice(
         .bg(t.warning_muted)
         .when(bordered, |d| d.border_1().border_color(t.warning_solid))
         .justify_between()
-        .child(
+        .pair(
             hstack(8.)
-                .flex_1()
-                .min_w(px(min_w))
+                .grow_from(min_w)
                 .max_w_full()
-                .child(div().flex_none().child(icon(ic, 14., t.warning_solid)))
+                .child(unshrunk(icon(ic, 14., t.warning_solid)))
                 .child(sm(t.warning_text, msg).when(bold, |d| d.med()).grow().wrap()),
+            hwrap(6.).flex_none().max_w_full().children(actions),
         )
-        .child(hwrap(6.).flex_none().max_w_full().children(actions))
         .into_any_element()
 }
 

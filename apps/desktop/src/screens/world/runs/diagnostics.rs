@@ -90,7 +90,7 @@ impl FoloApp {
                         this.world_open_run_in_playground(id_last.clone(), Some("last"), cx);
                     },
                 );
-                hstack(space::S_2).child(best_btn).child(last_btn).into_any_element()
+                hstack(space::S_2).pair(best_btn, last_btn).into_any_element()
             } else {
                 let id_any = run.id.clone();
                 let ckpt = if run.has_best {
@@ -178,17 +178,14 @@ impl FoloApp {
 
                     vstack(space::S_4)
                         .pad_xy(space::S_4, space::S_3)
-                        .child(kpis)
-                        .child(charts_row)
+                        .pair(kpis, charts_row)
                         .children(rollout_table)
                         .into_any_element()
                 }
             },
         };
 
-        Some(
-            panel_col(t).child(header).child(meta_strip).children(cloud_strip).child(body).into_any_element(),
-        )
+        Some(panel_col(t).pair(header, meta_strip).children(cloud_strip).child(body).into_any_element())
     }
 
     fn world_run_diagnostic_charts(
@@ -301,28 +298,20 @@ fn world_diag_chart(
         spec.readout = false;
         line_chart(t, spec)
     } else {
-        div()
-            .h(px(148.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(sm(t.text_tertiary, empty_msg))
-            .into_any_element()
+        div().h(px(148.)).center().child(sm(t.text_tertiary, empty_msg)).into_any_element()
     };
     panel(t)
         .grow()
-        .min_w_0()
         .pad_xy(space::S_3, space::S_2)
         .child(
-            vstack(space::S_2)
-                .child(
-                    hstack(space::S_2)
-                        .justify_between()
-                        .min_w_0()
-                        .child(text(ty::SM, t.text_primary).med().ellipsis().child(title.to_string()))
-                        .child(sm_tnum(t.text_secondary, value.to_string()).flex_none()),
-                )
-                .child(chart),
+            vstack(space::S_2).pair(
+                hstack(space::S_2)
+                    .justify_between()
+                    .min_w_0()
+                    .child(text(ty::SM, t.text_primary).med().ellipsis().child(title.to_string()))
+                    .child(sm_tnum(t.text_secondary, value.to_string()).flex_none()),
+                chart,
+            ),
         )
         .into_any_element()
 }

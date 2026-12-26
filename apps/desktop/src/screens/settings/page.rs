@@ -1,12 +1,11 @@
 //! The Settings page: connection, appearance, keyboard shortcuts and about.
 
-use folo_ui::prelude::FluentBuilder;
 use folo_ui::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 
-use super::{ScreenDivExt, col, dot, help_rich, hstack, panel_col, settings_row, sm, text_box, vstack};
+use super::{col, dot, help_rich, hstack, panel_col, settings_row, sm, text_box, vstack};
 use crate::app::{FoloApp, ServerMode, act};
 use crate::controls::Btn;
 use crate::screens::page_header;
@@ -91,13 +90,11 @@ impl FoloApp {
             text_box(&t, self, self.server_url.clone(), true, 32., window, cx).w(px(232.)).into_any_element();
         let fail_hint = self.store.health.error().and_then(|e| e.hint.clone());
         let status = match &self.store.health {
-            Load::Ready(h) => hstack(8.).child(dot(t.success_solid)).child(sm(
-                t.text_secondary,
-                format!("Connected · {} · v{}", self.store.api.describe(), h.version),
-            )),
-            Load::Failed(e) => {
-                hstack(8.).child(dot(t.danger_solid)).child(sm(t.danger_text, e.message.clone()))
-            }
+            Load::Ready(h) => hstack(8.).pair(
+                dot(t.success_solid),
+                sm(t.text_secondary, format!("Connected · {} · v{}", self.store.api.describe(), h.version)),
+            ),
+            Load::Failed(e) => hstack(8.).pair(dot(t.danger_solid), sm(t.danger_text, e.message.clone())),
             _ => div()
                 .child(sm(t.text_tertiary, self.connecting.clone().unwrap_or_else(|| "Connecting…".into()))),
         };
@@ -135,7 +132,7 @@ impl FoloApp {
                     cx.write_to_clipboard(folo_ui::ClipboardItem::new_string(url.clone()));
                     this.toast(Tone::Neutral, "Studio URL copied", Some(url.clone().into()), cx);
                 });
-            hstack(8.).child(open_btn).child(copy_btn).into_any_element()
+            hstack(8.).pair(open_btn, copy_btn).into_any_element()
         } else {
             let reason = if self.server_mode == ServerMode::Mock {
                 "Connect to folo serve to open FOLO Studio"
@@ -157,7 +154,9 @@ impl FoloApp {
         };
         let connection = panel_col(&t)
             .child(panel_header(&t, "Connection").child(status))
-            .when_some(fail_hint, |d, h| d.child(div().pad_xy(16., 8.).rule_b(&t).child(sm(t.text_tertiary, h))))
+            .child_some(fail_hint, |h| {
+                div().pad_xy(16., 8.).rule_b(&t).child(sm(t.text_tertiary, h))
+            })
             .child(row("Data source", "Built-in demo data runs inside the app; `folo serve` is the FOLO engine over HTTP.", mode_seg.into_any_element()))
             .child(row(
                 "Server address",
@@ -173,8 +172,7 @@ impl FoloApp {
                             cx.stop_propagation();
                         }
                     }))
-                    .child(url)
-                    .child(connect)
+                    .pair(url, connect)
                     .into_any_element(),
             ))
             .child(row(
@@ -204,28 +202,26 @@ impl FoloApp {
                         .justify_between()
                         .h(px(36.))
                         .rule_b(&t)
-                        .child(sm(t.text_secondary, name))
-                        .child(shortcut(&t, keys))
+                        .pair(sm(t.text_secondary, name), shortcut(&t, keys))
                 }),
             )
         };
-        let keys = panel_col(&t).child(panel_header(&t, "Keyboard shortcuts")).child(
+        let keys = panel_col(&t).pair(
+            panel_header(&t, "Keyboard shortcuts"),
             div()
-                .flex()
-                .gap(px(32.))
+                .flex_gap(32.)
                 .pad_xy(16., 8.)
-                .child(key_col("Actions", &actions))
-                .child(key_col("Go to", &GO_TO_KEYS)),
+                .pair(key_col("Actions", &actions), key_col("Go to", &GO_TO_KEYS)),
         );
         let about = panel(&t).child(
-            hstack(14.).p(px(16.)).child(crate::app::logo(&t, 28.)).child(
-                vstack(2.)
-                    .child(
-                        text(ty::BASE, t.text_primary)
-                            .med()
-                            .child(format!("FOLO Desktop {}", env!("CARGO_PKG_VERSION"))),
-                    )
-                    .child(sm(t.text_tertiary, "Forecast Outcomes, Look Once · folo-ui · MIT OR Apache-2.0")),
+            hstack(14.).p(px(16.)).pair(
+                crate::app::logo(&t, 28.),
+                vstack(2.).pair(
+                    text(ty::BASE, t.text_primary)
+                        .med()
+                        .child(format!("FOLO Desktop {}", env!("CARGO_PKG_VERSION"))),
+                    sm(t.text_tertiary, "Forecast Outcomes, Look Once · folo-ui · MIT OR Apache-2.0"),
+                ),
             ),
         );
         // Each section is one direct scroll child, including its optional subpanels. Use the
@@ -246,11 +242,7 @@ impl FoloApp {
             sections.push(("Throughput", "tp-reload", self.throughput_panel(window, cx)));
         }
         sections.push(("Appearance", "set-theme", appearance.into_any_element()));
-        sections.push((
-            "Shortcuts",
-            "set-jump-Shortcuts",
-            vstack(16.).child(keys).child(about).into_any_element(),
-        ));
+        sections.push(("Shortcuts", "set-jump-Shortcuts", vstack(16.).pair(keys, about).into_any_element()));
 
         let mut links = hstack(4.).child(sm(t.text_tertiary, "Jump to").mr(px(4.)));
         let mut scroll =
@@ -328,14 +320,12 @@ impl FoloApp {
         );
         col()
             .size_full()
-            .child(
+            .pair(
                 div()
                     .flex_none()
                     .px(px(self.gutter()))
                     .pt(px(20.))
                     .child(header.w_full().max_w(px(COLUMN_MAX)).mx_auto().rule_b(&t).pb(px(12.))),
-            )
-            .child(
                 div()
                     .relative()
                     .flex_1()

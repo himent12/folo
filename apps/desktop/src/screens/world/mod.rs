@@ -13,16 +13,14 @@ pub(crate) use runs::{is_eval_world_epoch, latest_eval_world_epoch, world_acs_ev
 
 use std::rc::Rc;
 
-use folo_ui::{
-    AnyElement, Context, Div, InteractiveElement, IntoElement, ParentElement, Styled, Window, div, px,
-};
+use folo_ui::{AnyElement, Context, Div, IntoElement, ParentElement, Styled, Window, div};
 
 use crate::api::*;
 use crate::app::FoloApp;
 use crate::controls::Tab;
 use crate::screens::overview::kit::*;
 use crate::screens::page_header;
-use crate::theme::{Theme, radius, size as tsize, space, theme, ty};
+use crate::theme::{Theme, space, theme};
 use crate::ui::*;
 use crate::world::WorldTab;
 
@@ -72,51 +70,28 @@ pub(super) fn fmt_pct(v: f32) -> String {
     if v.is_finite() { format!("{:.1}%", v * 100.0) } else { "–".into() }
 }
 
-pub(super) fn world_table_head(t: &Theme) -> Div {
-    hstack(space::S_3).h(px(tsize::ROW_DENSE)).mx(px(space::S_1)).px(px(space::S_3)).rule_b(t)
-}
-
-pub(super) fn world_table_row(t: &Theme, key: String, selected: bool) -> folo_ui::Stateful<Div> {
-    let row = hstack(space::S_3)
-        .id(folo_ui::SharedString::from(key))
-        .h(px(tsize::ROW))
-        .mx(px(space::S_1))
-        .px(px(space::S_3))
-        .rounded(px(radius::MD));
-    if selected { row.bg(t.bg_selected).cursor_pointer() } else { row.click_bg(t) }
-}
-
-pub(super) fn world_field(t: &Theme, label: &'static str, control: impl IntoElement) -> Div {
-    vstack(space::S_1).child(text(ty::SM, t.text_secondary).med().child(label)).child(control)
-}
-
 pub(super) fn world_kpi_row(t: &Theme, items: &[(&str, String, &str)]) -> Div {
-    hstack(space::S_6).children(
-        items.iter().map(|(l, v, u)| div().grow().child(stat_at(t, l, v.clone(), u, None, KPI_VALUE))),
-    )
+    hstack(space::S_6)
+        .children(items.iter().map(|(l, v, u)| flex_cell(stat_at(t, l, v.clone(), u, None, KPI_VALUE))))
 }
 
 pub(super) fn world_horizon_rows(t: &Theme, rollout: &[WorldHorizonMetric]) -> (Div, Vec<Div>) {
     let w = space::S_16 * 1.5;
-    let head = world_table_head(t)
-        .child(w_fix(w).child(crate::screens::th(t, "Horizon")))
-        .child(r_cell(w, crate::screens::th(t, "PSNR (dB)")))
-        .child(r_cell(w, crate::screens::th(t, "SSIM")))
-        .child(r_cell(w, crate::screens::th(t, "MSE")))
-        .child(r_cell(w, crate::screens::th(t, "Δ L1")));
+    let head = dense_table_row(t, space::S_3)
+        .child(fixed_cell(w, crate::screens::th(t, "Horizon")))
+        .child(right_cell(w, crate::screens::th(t, "PSNR (dB)")))
+        .child(right_cell(w, crate::screens::th(t, "SSIM")))
+        .child(right_cell(w, crate::screens::th(t, "MSE")))
+        .child(right_cell(w, crate::screens::th(t, "Δ L1")));
     let rows = rollout
         .iter()
         .map(|h| {
-            hstack(space::S_3)
-                .h(px(tsize::ROW_DENSE))
-                .mx(px(space::S_1))
-                .px(px(space::S_3))
-                .rule_b(t)
-                .child(w_fix(w).child(sm_tnum(t.text_primary, format!("Step +{}", h.horizon))))
-                .child(r_cell(w, sm_tnum(t.text_primary, fmt_opt_f32(h.psnr, 2))))
-                .child(r_cell(w, sm_tnum(t.text_secondary, format!("{:.3}", h.ssim))))
-                .child(r_cell(w, sm_tnum(t.text_secondary, format!("{:.4}", h.mse))))
-                .child(r_cell(w, sm_tnum(t.text_secondary, format!("{:.4}", h.delta_l1))))
+            dense_table_row(t, space::S_3)
+                .child(fixed_cell(w, sm_tnum(t.text_primary, format!("Step +{}", h.horizon))))
+                .child(tnum_cell(w, t.text_primary, fmt_opt_f32(h.psnr, 2)))
+                .child(tnum_cell(w, t.text_secondary, format!("{:.3}", h.ssim)))
+                .child(tnum_cell(w, t.text_secondary, format!("{:.4}", h.mse)))
+                .child(tnum_cell(w, t.text_secondary, format!("{:.4}", h.delta_l1)))
         })
         .collect();
     (head, rows)
@@ -219,7 +194,7 @@ impl FoloApp {
             WorldTab::Rl => self.rl_tab(&t, window, cx),
         };
 
-        let body = vstack(space::S_4).child(div().w_full().rule_b(&t).child(tab_bar)).child(tab_content);
+        let body = vstack(space::S_4).pair(div().w_full().rule_b(&t).child(tab_bar), tab_content);
         self.page_frame(&t, header, body, cx)
     }
 

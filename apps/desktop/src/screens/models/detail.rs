@@ -6,9 +6,7 @@ use folo_ui::{
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 
-use super::{
-    ModelDivExt, arch_badge, col, eval_dataset_split, hover_bg, model_eval, row, run_dataset_split, sm_tnum,
-};
+use super::{arch_badge, col, eval_dataset_split, hover_bg, model_eval, row, run_dataset_split, sm_tnum};
 use crate::api::{Model, ModelEval, ModelMetrics, time};
 use crate::app::{FoloApp, Route};
 use crate::controls::{Btn, tip};
@@ -64,8 +62,8 @@ impl FoloApp {
         let title = row(10.)
             .full_min0()
             .child(text(ty::X2XL, t.text_primary).min_w_0().ellipsis().child(m.name.clone()))
-            .child(div().flex_none().child(arch_badge(&t, ma)))
-            .when(e2e, |d| d.child(div().flex_none().child(e2e_tag(&t, "e2e-model-head"))));
+            .child(unshrunk(arch_badge(&t, ma)))
+            .child_if(e2e, || unshrunk(e2e_tag(&t, "e2e-model-head")));
         let mut subtitle = row(6.).child(text(ty::BASE, t.text_secondary).child(format!(
             "{} px · {}{}{} · created {created}",
             m.imgsz,
@@ -230,7 +228,7 @@ impl FoloApp {
             Some(Load::Failed(e)) => vec![self.error_panel(&e, "eval-retry", window, cx)],
             _ => vec![div().h(px(360.)).child(skeleton(&t, "eval")).into_any_element()],
         };
-        self.page_frame(&t, header, col(16.).child(kpis).children(mid).child(details).child(export_cli), cx)
+        self.page_frame(&t, header, col(16.).child(kpis).children(mid).pair(details, export_cli), cx)
     }
 
     fn export_menu(&mut self, m: &Model, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -324,10 +322,7 @@ impl FoloApp {
                         },
                         |_, _, _, _| {},
                     )
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full(),
+                    .inset_fill(),
                 )
             })
             .on_key_down(cx.listener(move |this, ev: &folo_ui::KeyDownEvent, _, cx| {
@@ -406,7 +401,7 @@ impl FoloApp {
                                             this.export_model(id.clone(), fmt, cx)
                                         }))
                                 })
-                                .child(
+                                .pair(
                                     text(ty::BASE, if busy { t.text_tertiary } else { t.text_primary })
                                         .med()
                                         .child(if busy {
@@ -414,8 +409,8 @@ impl FoloApp {
                                         } else {
                                             label.into()
                                         }),
+                                    sm_tnum(t.text_tertiary, detail),
                                 )
-                                .child(sm_tnum(t.text_tertiary, detail))
                                 .into_any_element()
                         })),
                 )

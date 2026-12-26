@@ -6,9 +6,7 @@ use folo_ui::{
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 
-use super::{
-    RunDivExt, flex_panel, hbetween, hover_bg, hstack, hwrap, nbsp_count, scroll_key_offset, wrap_sm,
-};
+use super::{flex_panel, hbetween, hover_bg, hstack, hwrap, nbsp_count, scroll_key_offset, wrap_sm};
 use crate::api::{LogLevel, LogLine, Run, RunStatus, time};
 use crate::app::{FoloApp, LogFilter, act};
 use crate::controls::Btn;
@@ -190,13 +188,11 @@ impl FoloApp {
                             .track_scroll(&self.log_scroll)
                             .bg(t.bg_inset)
                             .py(px(10.))
-                            .when(shown.is_empty(), |d| {
-                                d.child(
-                                    hwrap(10.)
-                                        .pad_xy(16., 4.)
-                                        .child(text(ty::SM, t.text_tertiary).child(empty_msg))
-                                        .children(clear_btn),
-                                )
+                            .child_if(shown.is_empty(), || {
+                                hwrap(10.)
+                                    .pad_xy(16., 4.)
+                                    .child(text(ty::SM, t.text_tertiary).child(empty_msg))
+                                    .children(clear_btn)
                             })
                             .children(shown[start..].iter().map(|&idx| {
                                 let l = &hist.lines[idx];
@@ -207,10 +203,9 @@ impl FoloApp {
                                 };
                                 let clock = time::parse(&l.t).map(time::local_clock).unwrap_or_default();
                                 div()
-                                    .flex()
-                                    .gap(px(12.))
+                                    .flex_gap(12.)
                                     .pad_xy(16., 2.)
-                                    .font_family(crate::theme::MONO)
+                                    .mono()
                                     .text_size(px(ty::SM.size))
                                     .line_height(px(17.))
                                     .when(l.level == LogLevel::Error, |d| d.bg(t.danger_muted))
@@ -218,7 +213,7 @@ impl FoloApp {
                                     .child(div().w_fix(24.).text_color(color).child(level_tag(l.level)))
                                     .child(
                                         div()
-                                            .grow_min0()
+                                            .grow()
                                             .text_color(if l.level == LogLevel::Debug {
                                                 t.text_tertiary
                                             } else {
@@ -238,7 +233,7 @@ impl FoloApp {
                             })),
                     )
                     .children(log_chrome)
-                    .when(log_ring, |d| d.child(crate::app::focus_ring(&t, radius::SM)))
+                    .child_if(log_ring, || crate::app::focus_ring(&t, radius::SM))
                     .into_any_element();
                 (notice, copy_btn, warns, errors, scroll)
             }
@@ -307,29 +302,16 @@ impl FoloApp {
             )
             .into_any_element()
         };
-        let toolbar = hbetween(8.).pad_xy(16., 8.).rule_b(&t).child(levels).child(search);
+        let toolbar = hbetween(8.).pad_xy(16., 8.).rule_b(&t).pair(levels, search);
 
         flex_panel(&t)
             .overflow_hidden()
-            .child(panel_header(&t, "Logs").child(hstack(12.).child(follow).children(copy_btn)))
-            .child(toolbar)
+            .pair(panel_header(&t, "Logs").child(hstack(12.).child(follow).children(copy_btn)), toolbar)
             .children(retry_anchor)
-            .when_some(notice, |d, msg| {
-                d.child(
-                    div()
-                        .id("log-truncation-notice")
-                        .pad_xy(16., 6.)
-                        .rule_b(&t)
-                        .bg(t.bg_panel)
-                        .flex()
-                        .items_start()
-                        .gap(px(6.))
-                        .child(div().pt(px(2.)).flex_none().child(icon(
-                            "icons/info.svg",
-                            12.,
-                            t.text_tertiary,
-                        )))
-                        .child(wrap_sm(t.text_tertiary, msg).grow_min0()),
+            .child_some(notice, |msg| {
+                div().id("log-truncation-notice").pad_xy(16., 6.).rule_b(&t).bg(t.bg_panel).top_row(6.).pair(
+                    div().pt(px(2.)).flex_none().child(icon("icons/info.svg", 12., t.text_tertiary)),
+                    wrap_sm(t.text_tertiary, msg).grow(),
                 )
             })
             .child(body)

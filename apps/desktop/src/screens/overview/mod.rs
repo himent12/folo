@@ -13,7 +13,7 @@ use folo_ui::{Div, InteractiveElement, ParentElement, SharedString, Styled, px};
 
 use crate::api::SystemInfo;
 use crate::theme::{Theme, radius};
-use crate::ui::bytes;
+use crate::ui::{LayoutExt, bytes};
 
 #[cfg(test)]
 pub(crate) use datasets::card_facts;

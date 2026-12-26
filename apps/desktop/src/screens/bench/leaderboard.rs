@@ -7,7 +7,7 @@ use folo_ui::{
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 
-use super::cells::{delta_el, name_with_badges, num_cell, tnum_cell};
+use super::cells::{delta_el, name_with_badges};
 use super::format::{
     agent_name, axis_compact, axis_short, axis_text, contestant_line, entry_frac, partial_why, pct, ranks,
     score_text,
@@ -19,6 +19,7 @@ use crate::api::{Bench, BenchAxis, BenchEntry, BenchEntryStatus, Label};
 use crate::app::{FoloApp, Route};
 use crate::bench::{BenchForm, Contender, model_fits};
 use crate::controls::Btn;
+use crate::screens::kit::tnum_cell;
 use crate::screens::{loading_rows, th};
 use crate::store::Load;
 use crate::theme::{Theme, radius, size as tsize, ty};
@@ -148,7 +149,7 @@ pub(crate) fn progress_tooltip(e: &BenchEntry, cond_name: Option<&str>) -> Strin
 
 fn stack_delta(main: Div, delta: Option<Div>) -> AnyElement {
     match delta {
-        Some(d) => col().items_end().child(main).child(d).into_any_element(),
+        Some(d) => col().items_end().pair(main, d).into_any_element(),
         None => main.into_any_element(),
     }
 }
@@ -243,7 +244,7 @@ impl FoloApp {
                     }
                 },
             );
-            let mut run_controls = hwrap(8.).justify_end().child(cmp_btn).child(ext_btn);
+            let mut run_controls = hwrap(8.).justify_end().pair(cmp_btn, ext_btn);
             if !contenders.is_empty() {
                 let list: Vec<Contender> = contenders.iter().chain(&unfit).cloned().collect();
                 let opts: Vec<_> = list.iter().map(|c| u.app.contender_option(c)).collect();
@@ -267,7 +268,7 @@ impl FoloApp {
                     u.app.bench.starting.then_some("Starting the entry"),
                     move |this, _, cx| this.run_bench_model(&bid, cx),
                 );
-                run_controls = run_controls.child(div().w(px(200.)).child(select)).child(run);
+                run_controls = run_controls.pair(div().w(px(200.)).child(select), run);
             }
             let mut sort_col = |key: &'static str, label: &'static str, cw: f32| {
                 u.app.sort_th_on(
@@ -291,13 +292,13 @@ impl FoloApp {
                 })
                 .collect();
             let map_head =
-                vstack(0.).items_end().child(th(&t, "mAP50–95")).child(sm(t.text_tertiary, "95% interval"));
+                vstack(0.).items_end().pair(th(&t, "mAP50–95"), sm(t.text_tertiary, "95% interval"));
             let head = table_head(&t, bc.gap, bc.pad_x)
                 .h(px(42.))
-                .child(num_cell(bc.rank_w, th(&t, "#")))
-                .child(th(&t, "Entry").flex_1().min_w(px(bc.entry_min_w)))
+                .child(right_cell(bc.rank_w, th(&t, "#")))
+                .child(th(&t, "Entry").grow_from(bc.entry_min_w))
                 .child(score_th)
-                .child(num_cell(MAP_W, map_head))
+                .child(right_cell(MAP_W, map_head))
                 .children(axis_ths)
                 .child(w_fix(bc.actions_w));
             let score_key = self.help_icon(
@@ -305,12 +306,7 @@ impl FoloApp {
                 "Score combines the measured axes into a weighted total out of 100. The five columns show accuracy, robustness, self-labeling, calibration and localization, each from 0 to 1. The 95% interval applies to mAP50–95.",
                 w, cx,
             );
-            (
-                panel_header(&t, "Leaderboard")
-                    .child(div().flex_1().flex().child(score_key))
-                    .child(run_controls),
-                head,
-            )
+            (panel_header(&t, "Leaderboard").pair(div().flex_1().flex().child(score_key), run_controls), head)
         };
 
         let board = match entries {
@@ -323,7 +319,7 @@ impl FoloApp {
                     &e.message,
                     move |this, _, cx| this.retry_bench_entries(&bid, cx),
                 );
-                panel(&t).child(head_row).child(err).into_any_element()
+                panel(&t).pair(head_row, err).into_any_element()
             }
             Load::Ready(list) if list.is_empty() => panel(&t)
                 .child(head_row)
@@ -357,7 +353,8 @@ impl FoloApp {
                 let footer_actions = (pinned.is_some() || sort.is_some()).then(|| {
                     let mut u = self.bui(t, w, cx);
                     let clear_pin = pinned.as_ref().map(|p| {
-                        hstack(8.).child(sm(t.text_secondary, format!("Baseline: {}", p.name))).child(
+                        hstack(8.).pair(
+                            sm(t.text_secondary, format!("Baseline: {}", p.name)),
                             u.plain("bench-pin-clear", "Clear baseline", |this, _, cx| {
                                 this.bench.pinned_entry = None;
                                 cx.notify();
@@ -379,11 +376,9 @@ impl FoloApp {
                     .child(head)
                     .children(rows)
                     .child(
-                        hwrap(12.)
-                            .px(px(16.))
-                            .py(px(10.))
+                        hwrap(12.).pad_xy(16., 10.)
                             .justify_between()
-                            .child(vstack(4.).flex_1().min_w(px(220.))
+                            .child(vstack(4.).grow_from(220.)
                                 .child(sm(t.text_secondary, "Score axes (0–1) · Accuracy · Robustness · Self-labeling · Calibration · Localization").whitespace_normal())
                                 .child(sm(t.text_tertiary, "Intervals describe mAP on unchanged images. Overlap can make close results hard to distinguish. Partial entries rank after complete ones.").whitespace_normal()))
                             .children(footer_actions),
@@ -393,12 +388,11 @@ impl FoloApp {
             _ => panel(&t)
                 .child(head_row)
                 .children(retry_anchor)
-                .child(head)
-                .child(loading_rows(&t, "board", 4))
+                .pair(head, loading_rows(&t, "board", 4))
                 .into_any_element(),
         };
         match external_form {
-            Some(form) => vstack(16.).child(form).child(board).into_any_element(),
+            Some(form) => vstack(16.).pair(form, board).into_any_element(),
             None => board,
         }
     }
@@ -454,17 +448,21 @@ impl FoloApp {
                     .id(SharedString::from(format!("{key}-prog")))
                     .tooltip(tip0(progress_tooltip(e, cond_name.as_deref())))
                     .min_w_0()
-                    .child(w_fix(if name_w < 240. { 60. } else { 96. }).child(progress(
-                        &t,
-                        entry_frac(e),
-                        if e.status == BenchEntryStatus::Running { t.accent_fill() } else { t.text_tertiary },
-                        2.,
-                    )))
-                    .child(
-                        sm_tnum(t.text_tertiary, format!("{} · {at}", pct(entry_frac(e))))
-                            .flex_1()
-                            .min_w_0()
-                            .ellipsis(),
+                    .pair(
+                        fixed_cell(
+                            if name_w < 240. { 60. } else { 96. },
+                            progress(
+                                &t,
+                                entry_frac(e),
+                                if e.status == BenchEntryStatus::Running {
+                                    t.accent_fill()
+                                } else {
+                                    t.text_tertiary
+                                },
+                                2.,
+                            ),
+                        ),
+                        sm_tnum(t.text_tertiary, format!("{} · {at}", pct(entry_frac(e)))).grow().ellipsis(),
                     )
                     .into_any_element()
             }
@@ -527,7 +525,7 @@ impl FoloApp {
                     .hover(move |s| s.bg(if is_pinned { t.accent_muted } else { t.bg_hover }))
                     .active(move |s| s.bg(t.bg_active))
                     .tooltip(tip0(tip_label))
-                    .when(ring, |d| d.child(crate::controls::focus_tip(&t, tip_label, tsize::CONTROL_MD)))
+                    .child_if(ring, || crate::controls::focus_tip(&t, tip_label, tsize::CONTROL_MD))
                     .child(icon(
                         "icons/pin.svg",
                         15.,
@@ -554,18 +552,18 @@ impl FoloApp {
         };
         let faded = !done || stale;
         let map_cell = match measured_map(e) {
-            Some((map, ci)) => num_cell(
+            Some((map, ci)) => right_cell(
                 MAP_W,
-                vstack(2.)
-                    .items_end()
-                    .child(sm_tnum(if stale { t.text_tertiary } else { t.text_primary }, fmt_score(map)))
-                    .child(sm_tnum(
+                vstack(2.).items_end().pair(
+                    sm_tnum(if stale { t.text_tertiary } else { t.text_primary }, fmt_score(map)),
+                    sm_tnum(
                         t.text_tertiary,
                         ci.map_or_else(
                             || "—".into(),
                             |[lo, hi]| format!("{}–{}", fmt_score(lo), fmt_score(hi)),
                         ),
-                    )),
+                    ),
+                ),
             ),
             None => tnum_cell(MAP_W, t.text_tertiary, "–"),
         };
@@ -577,8 +575,8 @@ impl FoloApp {
             .when(!err_expanded, |d| d.border_b_1().border_color(t.line_subtle))
             .when(clickable, |d| d.cursor_pointer().hover(|s| s.bg(t.bg_hover)).active(|s| s.bg(t.bg_active)))
             .child(tnum_cell(bc.rank_w, t.text_tertiary, rank.map_or_else(|| "–".into(), |r| r.to_string())))
-            .child(vstack(2.).flex_1().min_w(px(bc.entry_min_w)).child(name_line).child(detail))
-            .child(num_cell(bc.score_w, score))
+            .child(vstack(2.).grow_from(bc.entry_min_w).pair(name_line, detail))
+            .child(right_cell(bc.score_w, score))
             .child(map_cell)
             .children(BenchAxis::ALL.iter().zip(bc.axis_w).map(|(a, cw)| {
                 let v = axis_val(e, *a);
@@ -590,10 +588,10 @@ impl FoloApp {
                     let bv = compare_base.and_then(|base| axis_val(base, *a))?;
                     Some(delta_el(&t, val, bv, if *a == BenchAxis::Accuracy { 3 } else { 2 }, true))
                 });
-                num_cell(cw, stack_delta(main, delta))
+                right_cell(cw, stack_delta(main, delta))
             }))
             .child(
-                num_cell(bc.actions_w, actions)
+                right_cell(bc.actions_w, actions)
                     .on_mouse_down(folo_ui::MouseButton::Left, |_, _, cx| cx.stop_propagation()),
             );
         let row_el: AnyElement = if clickable {
@@ -616,19 +614,14 @@ impl FoloApp {
         let copy_btn =
             u.copy_btn(&format!("{key}-err-copy"), "Copy error", msg.clone(), "Copied error message");
         col()
-            .child(row_el)
-            .child(
+            .pair(
+                row_el,
                 id_div(format!("{key}-err-panel"))
-                    .px(px(16.))
-                    .py(px(10.))
+                    .pad_xy(16., 10.)
                     .bg(t.danger_muted)
-                    .border_b_1()
-                    .border_color(t.line_subtle)
-                    .flex()
-                    .items_start()
-                    .gap(px(12.))
-                    .child(sm(t.danger_text, msg).flex_1().min_w_0().whitespace_normal())
-                    .child(copy_btn),
+                    .rule_b(&t)
+                    .top_row(12.)
+                    .pair(sm(t.danger_text, msg).grow().whitespace_normal(), copy_btn),
             )
             .into_any_element()
     }

@@ -26,11 +26,11 @@ use crate::arch::ModelArch;
 use crate::screens::kit;
 use crate::store::Store;
 use crate::theme::Theme;
-use crate::ui::{Tone, badge, panel};
+use crate::ui::{LayoutExt, Tone, badge, panel};
 
 pub(super) use kit::{
-    ScreenDivExt, ScreenDivExt as ModelDivExt, ScreenUi as ModelCtx, class_name, cmp_opt_f64, fit_prefix,
-    fixed_cols_width, hover_bg, hstack as row, sm, sm_tnum, sm_wrap, vstack as col,
+    ScreenUi as ModelCtx, class_name, cmp_opt_f64, fit_prefix, fixed_cols_width, hover_bg, hstack as row, sm,
+    sm_tnum, sm_wrap, vstack as col,
 };
 
 /// Use the same operating point for the chart caption and Playground handoff.

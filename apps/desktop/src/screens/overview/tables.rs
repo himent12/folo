@@ -6,10 +6,7 @@ use folo_ui::{
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 
-use super::{
-    ScreenDivExt, col, hstack, ov_panel, ov_table_head, ov_table_row, r_cell, sm, sm_tnum, tip0, vstack,
-    w_fix,
-};
+use super::{col, hstack, ov_panel, ov_table_head, ov_table_row, sm, sm_tnum, tip0, vstack, w_fix};
 use crate::api::{Run, time};
 use crate::app::{FoloApp, Route};
 use crate::screens::{loading_rows, th};
@@ -25,13 +22,13 @@ impl FoloApp {
         let now = self.store.api.now();
         let all = self.view_all("ov-runs-all", "All runs", Route::Runs, window, cx);
         let heads = ov_table_head(&t)
-            .child(th(&t, "Run").w(px(name_w)).flex_none())
-            .when(meta_col.is_some(), |d| d.child(th(&t, "Architecture · dataset").w(px(meta_w)).flex_none()))
-            .child(th(&t, "Status").w(px(STATUS_W)).flex_none())
-            .child(th(&t, "Progress").w(px(PROG_W)).flex_none())
+            .child(th(&t, "Run").w_fix(name_w))
+            .child_if(meta_col.is_some(), || th(&t, "Architecture · dataset").w_fix(meta_w))
+            .child(th(&t, "Status").w_fix(STATUS_W))
+            .child(th(&t, "Progress").w_fix(PROG_W))
             .child(div().flex_1())
-            .child(r_cell(BEST_W, th(&t, "Best mAP50-95")))
-            .when(created, |d| d.child(r_cell(WHEN_W, th(&t, "Created"))));
+            .child(right_cell(BEST_W, th(&t, "Best mAP50-95")))
+            .child_if(created, || right_cell(WHEN_W, th(&t, "Created")));
         let body = match &self.store.runs {
             Load::Ready(runs) if runs.is_empty() => div()
                 .child(empty_state(
@@ -63,7 +60,7 @@ impl FoloApp {
                                 d.child(run_progress_cell(&t, &r, stale, 56.))
                             }
                         });
-                        let best = r_cell(
+                        let best = right_cell(
                             BEST_W,
                             sm_tnum(
                                 if r.best.is_some() { t.text_primary } else { t.text_tertiary },
@@ -101,21 +98,24 @@ impl FoloApp {
                             )
                             .when(meta_col.is_some(), |d| {
                                 let ds_name = self.store.run_dataset_name(&r);
-                                d.child(w_fix(meta_w).child(meta_row(
-                                    ty::SM,
-                                    t.text_tertiary,
-                                    self.store.run_arch(&r).as_str(),
-                                    e2e.then(|| e2e_tag(&t, format!("e2e-ovr-{}-{meta_w}", r.id))),
-                                    std::slice::from_ref(&ds_name),
-                                )))
+                                d.child(fixed_cell(
+                                    meta_w,
+                                    meta_row(
+                                        ty::SM,
+                                        t.text_tertiary,
+                                        self.store.run_arch(&r).as_str(),
+                                        e2e.then(|| e2e_tag(&t, format!("e2e-ovr-{}-{meta_w}", r.id))),
+                                        std::slice::from_ref(&ds_name),
+                                    ),
+                                ))
                             })
-                            .child(w_fix(STATUS_W).child(status_dot(&t, &r, &format!("ov-{}", r.id), stale)))
+                            .child(fixed_cell(STATUS_W, status_dot(&t, &r, &format!("ov-{}", r.id), stale)))
                             .child(progress_el)
                             .child(div().flex_1())
                             .child(best)
                             .when(created, |d| {
                                 let when = created_at.map_or(String::new(), |c| time::ago(c, now));
-                                d.child(r_cell(
+                                d.child(right_cell(
                                     WHEN_W,
                                     sm_tnum(t.text_tertiary, when)
                                         .id(SharedString::from(format!("ov-rc-{}", r.id)))
@@ -133,7 +133,7 @@ impl FoloApp {
             }
             _ => loading_rows(&t, "ov-runs", 5).into_any_element(),
         };
-        ov_panel(&t).child(panel_header(&t, "Recent runs").child(all)).child(body).into_any_element()
+        ov_panel(&t).pair(panel_header(&t, "Recent runs").child(all), body).into_any_element()
     }
 
     pub(super) fn top_models(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -187,12 +187,11 @@ impl FoloApp {
                 let ds_w = best_dataset_w(free, ds_need, name_need);
                 let now = self.store.api.now();
                 let heads = ov_table_head(&t)
-                    .child(th(&t, "Dataset").w(px(ds_w)).flex_none())
-                    .child(th(&t, "Best model").flex_1())
-                    .when(wide, |d| d.child(th(&t, "Architecture").w(px(120.)).flex_none()))
-                    .child(r_cell(64., th(&t, "mAP50-95")))
+                    .pair(th(&t, "Dataset").w_fix(ds_w), th(&t, "Best model").flex_1())
+                    .child_if(wide, || th(&t, "Architecture").w_fix(120.))
+                    .child(right_cell(64., th(&t, "mAP50-95")))
                     .when(wide, |d| {
-                        d.child(r_cell(64., th(&t, "mAP50"))).child(r_cell(80., th(&t, "Created")))
+                        d.pair(right_cell(64., th(&t, "mAP50")), right_cell(80., th(&t, "Created")))
                     });
                 col()
                     .pb(px(4.))
@@ -219,9 +218,9 @@ impl FoloApp {
                             )
                             .when(wide, |d| {
                                 let arch = format!("{} · {} px", self.store.model_arch(&m).as_str(), m.imgsz);
-                                d.child(sm_tnum(t.text_secondary, arch).w(px(120.)).flex_none().ellipsis())
+                                d.child(sm_tnum(t.text_secondary, arch).w_fix(120.).ellipsis())
                             })
-                            .child(r_cell(64., sm_tnum(t.text_secondary, f3(map))))
+                            .child(right_cell(64., sm_tnum(t.text_secondary, f3(map))))
                             .when(wide, |d| {
                                 let map50 = m
                                     .metrics
@@ -229,8 +228,10 @@ impl FoloApp {
                                     .map_or_else(|| SharedString::from("–"), |m| f3(m.map50).into());
                                 let created =
                                     time::parse(&m.created).map_or(String::new(), |c| time::ago(c, now));
-                                d.child(r_cell(64., sm_tnum(t.text_tertiary, map50)))
-                                    .child(r_cell(80., sm(t.text_tertiary, created).nw()))
+                                d.pair(
+                                    right_cell(64., sm_tnum(t.text_tertiary, map50)),
+                                    right_cell(80., sm(t.text_tertiary, created).nw()),
+                                )
                             });
                         self.kit(window, cx).bind_any(row, &key, radius::MD, move |this, w, cx| {
                             this.navigate(Route::Model(id.clone()), w, cx)
@@ -248,13 +249,12 @@ impl FoloApp {
                 vstack(8.)
                     .p(px(16.))
                     .items_start()
-                    .child(sm(t.danger_text, e.message.clone()).wrap())
-                    .child(retry)
+                    .pair(sm(t.danger_text, e.message.clone()).wrap(), retry)
                     .into_any_element()
             }
             _ => loading_rows(&t, "ov-models", 5).into_any_element(),
         };
-        ov_panel(&t).child(panel_header(&t, "Best models").child(all)).child(body).into_any_element()
+        ov_panel(&t).pair(panel_header(&t, "Best models").child(all), body).into_any_element()
     }
 }
 

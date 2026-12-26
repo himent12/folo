@@ -16,8 +16,8 @@ use super::compare::{
 };
 use super::stage::CanvasPaneArgs;
 use super::{
-    BtnState, PlayDivExt, between, card_box, col, err_panel, label_med, muted_wrap, opt_tip, right_tnum, row,
-    rule_v, section_bar, stage_frame, surface, tnum_sm, toolbar_bar,
+    BtnState, between, card_box, col, err_panel, label_med, muted_wrap, opt_tip, right_tnum, row, rule_v,
+    section_bar, stage_frame, surface, tnum_sm, toolbar_bar,
 };
 use crate::api::{Model, PredictResponse};
 use crate::app::{FoloApp, act};
@@ -86,7 +86,7 @@ fn class_delta_row(
         .h(px(h))
         .when(px_val > 0., |d| d.px(px(px_val)))
         .child(class_swatch(t, r.color_class, 8.))
-        .child(text(ty::SM, t.text_primary).grow_min0().ellipsis().child(r.name.clone()))
+        .child(text(ty::SM, t.text_primary).grow().ellipsis().child(r.name.clone()))
         .children(pill)
         .child(right_tnum(t.text_secondary, cols[0], fmt_opt_count(r.count_a)))
         .child(right_tnum(t.text_secondary, cols[1], fmt_opt_count(r.count_b)))
@@ -110,7 +110,7 @@ fn comparison_preview(
     };
     let titles = row(12.)
         .h(px(36.))
-        .child(row(8.).grow_min0().child(label_med(t, heading).min_w_0().ellipsis()).child(delta_link()))
+        .child(row(8.).grow().pair(label_med(t, heading).min_w_0().ellipsis(), delta_link()))
         .child(right_tnum(t.text_tertiary, 72., "Model A"))
         .child(right_tnum(t.text_tertiary, 72., "Model B"))
         .child(right_tnum(t.text_tertiary, 70., "Change"));
@@ -200,8 +200,8 @@ impl FoloApp {
         );
         let stage_w = self.play_stage_width(window);
         let toolbar = toolbar_bar(&t, 8.)
-            .child(div().flex_none().child(icon("icons/git-compare-arrows.svg", 14., t.accent_text)))
-            .child(
+            .pair(
+                unshrunk(icon("icons/git-compare-arrows.svg", 14., t.accent_text)),
                 div()
                     .id("play-cmp-file-name")
                     .min_w_0()
@@ -209,13 +209,10 @@ impl FoloApp {
                     .tooltip(crate::controls::tip(format!("{name} · {size_text}"), None))
                     .child(text(ty::SM, t.text_primary).mono().min_w_0().ellipsis().child(file)),
             )
-            .when(stage_w >= 460., |d| {
-                d.child(text(ty::SM, t.text_tertiary).flex_none().tnum().child(size_text))
-            })
-            .child(div().flex_1().min_w(px(8.)))
-            .when(stage_w >= 540., |d| d.child(badge(&t, "Synced zoom", Tone::Neutral).flex_none()))
-            .child(rule_v(&t))
-            .child(zoom_bar.flex_none());
+            .child_if(stage_w >= 460., || text(ty::SM, t.text_tertiary).flex_none().tnum().child(size_text))
+            .child(div().grow_from(8.))
+            .child_if(stage_w >= 540., || badge(&t, "Synced zoom", Tone::Neutral).flex_none())
+            .pair(rule_v(&t), zoom_bar.flex_none());
 
         let pane_a = self.compare_pane(&t, false, &model_a, state_a, image.clone(), dims, window, cx);
         let pane_b = self.compare_pane(&t, true, &model_b, state_b, image, dims, window, cx);
@@ -235,8 +232,8 @@ impl FoloApp {
                 None
             };
         stage_frame(&t)
-            .child(toolbar)
-            .child(
+            .pair(
+                toolbar,
                 div()
                     .flex_1()
                     .min_h_0()
@@ -331,10 +328,10 @@ impl FoloApp {
             .bg(t.bg_raised)
             .rule_b(t)
             .tooltip(crate::controls::tip(tip_str, None))
-            .child(badge(t, side, tone).flex_none())
-            .child(
+            .pair(
+                badge(t, side, tone).flex_none(),
                 col(0.)
-                    .grow_min0()
+                    .grow()
                     .child(text(ty::SM, t.text_primary).med().ellipsis().child(model_name.to_string()))
                     .child(text(ty::SM, detail_ink).tnum().ellipsis().child(readout)),
             )
@@ -344,18 +341,14 @@ impl FoloApp {
                 if is_b { a.rerun_predict_b(cx) } else { a.rerun_predict(cx) }
             });
             between(8.)
-                .rounded(px(radius::MD))
-                .bg(t.danger_muted)
-                .border_1()
-                .border_color(t.line_default)
+                .surface_box(t.danger_muted, t.line_default, radius::MD)
                 .absolute()
                 .top(px(8.))
                 .left(px(8.))
                 .right(px(8.))
                 .pad_xy(10., 6.)
                 .on_mouse_down(folo_ui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(text(ty::SM, t.danger_text).grow_min0().ellipsis().child(msg))
-                .child(retry)
+                .pair(text(ty::SM, t.danger_text).grow().ellipsis().child(msg), retry)
                 .into_any_element()
         });
         let (dim, bounds_cell) = if is_b {
@@ -391,7 +384,7 @@ impl FoloApp {
             window,
             cx,
         );
-        div().grow_min0().h_full().col().child(header).child(canvas_pane).into_any_element()
+        div().grow().h_full().col().pair(header, canvas_pane).into_any_element()
     }
 
     /// Model B picker and Swap A/B button shown inside the Playground side rail when Compare mode is active.
@@ -422,15 +415,11 @@ impl FoloApp {
             |a, _, cx| a.swap_play_models(cx),
         );
         col(6.)
-            .child(
-                between(8.)
-                    .child(row(6.).child(badge(t, "B", Tone::Info)).child(label_med(t, "Model B")))
-                    .child(swap),
-            )
+            .child(between(8.).pair(row(6.).pair(badge(t, "B", Tone::Info), label_med(t, "Model B")), swap))
             .child(select_b)
-            .when_some(model_b.as_ref(), |d, m| d.child(self.play_model_meta(t, m)))
-            .when(same && models.len() <= 1, |d| {
-                d.child(muted_wrap(t, "Only one model in this workspace. Train another to compare."))
+            .child_some(model_b.as_ref(), |m| self.play_model_meta(t, m))
+            .child_if(same && models.len() <= 1, || {
+                muted_wrap(t, "Only one model in this workspace. Train another to compare.")
             })
             .into_any_element()
     }
@@ -505,19 +494,16 @@ impl FoloApp {
                 a.set_play_single_class(None, cx);
                 a.focus_key("play-boxes", w, cx);
             });
-            between(6.)
-                .pad_xy(12., 6.)
-                .rule_b(t)
-                .bg(t.bg_inset)
-                .child(
-                    row(6.).grow_min0().child(class_swatch(t, cid, 8.)).child(
-                        text(ty::XS, t.text_secondary)
-                            .min_w_0()
-                            .ellipsis()
-                            .child(format!("Class filter: {cname} (A & B by name)")),
-                    ),
-                )
-                .child(clear)
+            between(6.).pad_xy(12., 6.).rule_b(t).bg(t.bg_inset).pair(
+                row(6.).grow().pair(
+                    class_swatch(t, cid, 8.),
+                    text(ty::XS, t.text_secondary)
+                        .min_w_0()
+                        .ellipsis()
+                        .child(format!("Class filter: {cname} (A & B by name)")),
+                ),
+                clear,
+            )
         });
         let tab_idx = self.play_compare.side_tab as usize;
         let tabs = self.segmented_fill(
@@ -645,12 +631,11 @@ impl FoloApp {
                         .relative()
                         .h(px(26.))
                         .px(px(10.))
-                        .flex()
-                        .items_center()
+                        .row()
                         .opacity(0.6)
                         .track_focus(&fh)
                         .tooltip(crate::controls::tip("Waiting for both models…", None))
-                        .when(ring, |d| d.child(crate::app::focus_ring(t, radius::FULL)))
+                        .child_if(ring, || crate::app::focus_ring(t, radius::FULL))
                         .child(text(ty::SM, ink).whitespace_nowrap().child(format!("{name} —")))
                         .into_any_element()
                 }
@@ -696,7 +681,7 @@ impl FoloApp {
 
         let no_filtered = !summary.classes.is_empty() && both_ready && class_rows.is_empty();
         let ab_row = |ink, a: String, b: String| {
-            between(0.).child(tnum_sm(ink, format!("A: {a}"))).child(tnum_sm(ink, format!("B: {b}")))
+            between(0.).pair(tnum_sm(ink, format!("A: {a}")), tnum_sm(ink, format!("B: {b}")))
         };
         col(10.)
             .px(px(12.))
@@ -704,22 +689,20 @@ impl FoloApp {
             .children(retry_cards)
             .child(
                 card_box(t.bg_inset, t.line_subtle, 10., 8.)
-                    .child(between(0.).child(label_med(t, "Detections")).child(badge(
-                        t,
-                        format!("Δ {}", format_signed_delta(summary.count_delta)),
-                        Tone::Neutral,
-                    )))
+                    .child(between(0.).pair(
+                        label_med(t, "Detections"),
+                        badge(t, format!("Δ {}", format_signed_delta(summary.count_delta)), Tone::Neutral),
+                    ))
                     .child(ab_row(
                         t.text_primary,
                         fmt_opt_count(summary.count_a),
                         fmt_opt_count(summary.count_b),
                     ))
                     .child(div().h(px(1.)).bg(t.line_subtle))
-                    .child(
-                        between(0.)
-                            .child(label_med(t, "Latency"))
-                            .child(tnum_sm(lat_color, format_latency_comparison(summary))),
-                    )
+                    .child(between(0.).pair(
+                        label_med(t, "Latency"),
+                        tnum_sm(lat_color, format_latency_comparison(summary)),
+                    ))
                     .child(ab_row(
                         t.text_tertiary,
                         fmt_lat(summary.latency_a_ms, summary.cold_a),
@@ -729,16 +712,14 @@ impl FoloApp {
             .children(filter_bar)
             .child(
                 col(2.)
-                    .when(!class_rows.is_empty(), |d| {
-                        d.child(
-                            row(6.)
-                                .h(px(20.))
-                                .px(px(6.))
-                                .child(th(t, "Class").flex_1())
-                                .child(th(t, "A").w(px(24.)).text_right())
-                                .child(th(t, "B").w(px(24.)).text_right())
-                                .child(th(t, "Δ").w(px(28.)).text_right()),
-                        )
+                    .child_if(!class_rows.is_empty(), || {
+                        row(6.)
+                            .h(px(20.))
+                            .px(px(6.))
+                            .child(th(t, "Class").flex_1())
+                            .child(th(t, "A").w(px(24.)).text_right())
+                            .child(th(t, "B").w(px(24.)).text_right())
+                            .child(th(t, "Δ").w(px(28.)).text_right())
                     })
                     .children(class_rows)
                     .when(summary.classes.is_empty(), |d| {
@@ -795,8 +776,8 @@ impl FoloApp {
                     .pb(px(12.))
                     .children(col_hdr)
                     .children(rows)
-                    .when(vis.is_empty(), |d| {
-                        d.child(muted_wrap(t, "Nothing above the confidence threshold.").pad(8.))
+                    .child_if(vis.is_empty(), || {
+                        muted_wrap(t, "Nothing above the confidence threshold.").pad(8.)
                     })
                     .into_any_element()
             }

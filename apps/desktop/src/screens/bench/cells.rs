@@ -1,12 +1,11 @@
 //! Table cells the benchmark tables share: names with badges, numbers, deltas, and bars.
 
 use folo_ui::{
-    AnyElement, Div, FontWeight, Hsla, IntoElement, ParentElement, StatefulInteractiveElement, Styled,
-    Window, px,
+    AnyElement, Div, Hsla, IntoElement, ParentElement, StatefulInteractiveElement, Styled, Window, px,
 };
 
 use super::leaderboard::delta_text;
-use super::{Str, grow, hstack, id_div, sm, sm_tnum, tip0, w_fix};
+use super::{Str, grow, hstack, id_div, sm, sm_tnum, tip0};
 use crate::theme::Theme;
 use crate::ui::*;
 
@@ -28,8 +27,7 @@ pub(super) fn name_with_badges(
     let badge_w: f32 = badges.iter().map(|(l, _, _)| measure(l) + 20.).sum::<f32>() + status_w;
     let (full_w, avail_w) = (measure(name) + 2., (width - badge_w).max(48.));
     let name_w = full_w.min(avail_w);
-    let name_text =
-        sm(t.text_primary, name.to_string()).font_weight(FontWeight::MEDIUM).w(px(name_w)).ellipsis();
+    let name_text = sm(t.text_primary, name.to_string()).med().w(px(name_w)).ellipsis();
     let name_el: AnyElement = if full_w > avail_w + 0.5 {
         id_div(format!("{id}-name"))
             .w(px(name_w))
@@ -61,16 +59,8 @@ pub(super) fn partial_badge(t: &Theme, why: String, id: String) -> AnyElement {
     id_div(id).flex_none().tooltip(tip0(why)).child(badge(t, "partial", Tone::Neutral)).into_any_element()
 }
 
-pub(super) fn num_cell(w: f32, content: impl IntoElement) -> Div {
-    w_fix(w).flex().justify_end().child(content)
-}
-
-pub(super) fn tnum_cell(w: f32, color: Hsla, value: impl Str) -> Div {
-    num_cell(w, sm_tnum(color, value))
-}
-
 pub(super) fn tnum_right(w: f32, color: Hsla, value: impl Str) -> Div {
-    sm_tnum(color, value).w(px(w)).flex_none().flex().justify_end()
+    sm_tnum(color, value).w_fix(w).flex().justify_end()
 }
 
 /// Formatted `+/-` delta against a baseline, coloured semantically (`higher_is_better` flips polarity).
@@ -88,7 +78,7 @@ pub(super) fn delta_el(t: &Theme, val: f32, base: f32, decimals: usize, higher_i
 pub(super) fn bar_row(t: &Theme, label: impl Str, frac: f32, value: String, color: Hsla) -> Div {
     hstack(12.)
         .h(px(28.))
-        .child(sm(t.text_secondary, label).w(px(140.)).flex_none().ellipsis())
+        .child(sm(t.text_secondary, label).w_fix(140.).ellipsis())
         .child(grow().child(progress(t, frac, color, 6.)))
         .child(tnum_right(56., t.text_primary, value))
 }

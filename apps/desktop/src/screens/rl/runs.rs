@@ -1,11 +1,7 @@
 //! RL Runs tab: training run list with status/phase/return telemetry, Stop/Delete actions,
 //! and selected run iteration history + return sparkline.
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString, Styled, Window, div,
-    px,
-};
+use folo_ui::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, div, px};
 
 use crate::api::*;
 use crate::app::FoloApp;
@@ -28,8 +24,7 @@ impl FoloApp {
     ) -> AnyElement {
         let list_panel = match &self.rl.runs {
             Load::Idle | Load::Loading => panel_col(t)
-                .child(panel_header(t, "RL Training Runs"))
-                .child(loading_rows(t, "rl-runs-load", 3))
+                .pair(panel_header(t, "RL Training Runs"), loading_rows(t, "rl-runs-load", 3))
                 .into_any_element(),
             Load::Failed(e) => self.error_panel(e, "rl-runs-retry", window, cx),
             Load::Ready(runs) if runs.is_empty() => empty_panel(
@@ -43,17 +38,13 @@ impl FoloApp {
             Load::Ready(runs) => {
                 let runs = runs.clone();
                 let selected_id = self.rl.active_run().map(|r| r.id.clone());
-                let head = hstack(space::S_3)
-                    .h(px(tsize::ROW_DENSE))
-                    .mx(px(space::S_1))
-                    .px(px(space::S_3))
-                    .rule_b(t)
-                    .child(div().grow().child(th(t, "Run")))
-                    .child(w_fix(96.).child(th(t, "Status")))
-                    .child(w_fix(132.).child(th(t, "Phase")))
-                    .child(r_cell(76., th(t, "Iters")))
-                    .child(r_cell(84., th(t, "Return")))
-                    .child(w_fix(140.).flex().justify_end().child(th(t, "Actions")));
+                let head = dense_table_row(t, space::S_3)
+                    .child(flex_cell(th(t, "Run")))
+                    .child(fixed_cell(96., th(t, "Status")))
+                    .child(fixed_cell(132., th(t, "Phase")))
+                    .child(right_cell(76., th(t, "Iters")))
+                    .child(right_cell(84., th(t, "Return")))
+                    .child(right_cell(140., th(t, "Actions")));
 
                 let rows: Vec<AnyElement> = runs
                     .into_iter()
@@ -83,14 +74,7 @@ impl FoloApp {
                             )
                         };
                         let key = format!("rl-run-row-{}", run.id);
-                        let row = hstack(space::S_3)
-                            .id(SharedString::from(key.clone()))
-                            .h(px(tsize::ROW))
-                            .mx(px(space::S_1))
-                            .px(px(space::S_3))
-                            .rounded(px(radius::MD))
-                            .when(sel, |d| d.bg(t.bg_selected).cursor_pointer())
-                            .when(!sel, |d| d.click_bg(t))
+                        let row = selectable_row(t, space::S_3, key.clone(), sel)
                             .child(
                                 hstack(space::S_2)
                                     .grow()
@@ -102,27 +86,19 @@ impl FoloApp {
                                     ))
                                     .child(xs(t.text_tertiary, format!("{} envs", run.env_ids.len()))),
                             )
-                            .child(w_fix(96.).child(badge(
-                                t,
-                                run.status.label(),
-                                run_status_tone(run.status),
-                            )))
-                            .child(w_fix(132.).child(sm(t.text_secondary, run.phase.label()).ellipsis()))
-                            .child(r_cell(
+                            .child(fixed_cell(96., badge(t, run.status.label(), run_status_tone(run.status))))
+                            .child(fixed_cell(132., sm(t.text_secondary, run.phase.label()).ellipsis()))
+                            .child(tnum_cell(
                                 76.,
-                                sm_tnum(
-                                    t.text_secondary,
-                                    format!("{}/{}", run.iteration, run.total_iterations),
-                                ),
+                                t.text_secondary,
+                                format!("{}/{}", run.iteration, run.total_iterations),
                             ))
-                            .child(r_cell(
+                            .child(tnum_cell(
                                 84.,
-                                sm_tnum(
-                                    t.text_primary,
-                                    run.mean_return.map_or_else(|| "–".into(), |v| format!("{v:.2}")),
-                                ),
+                                t.text_primary,
+                                run.mean_return.map_or_else(|| "–".into(), |v| format!("{v:.2}")),
                             ))
-                            .child(w_fix(140.).flex().justify_end().child(act_btn));
+                            .child(right_cell(140., act_btn));
                         ui.bind_any(row, &key, radius::MD, move |this, _, cx| {
                             this.rl_select_run(sel_id.clone(), cx);
                         })
@@ -159,12 +135,12 @@ impl FoloApp {
                             .h(px(tsize::ROW_DENSE))
                             .px(px(space::S_3))
                             .rule_b(t)
-                            .child(w_fix(60.).child(sm_tnum(t.text_primary, format!("#{}", it.iteration))))
-                            .child(r_cell(88., sm_tnum(t.text_primary, format!("{:.2}", it.mean_return))))
-                            .child(r_cell(88., sm_tnum(t.text_secondary, format!("{:.3}", it.actor_loss))))
-                            .child(r_cell(88., sm_tnum(t.text_secondary, format!("{:.3}", it.critic_loss))))
-                            .child(r_cell(80., sm_tnum(t.text_secondary, format!("{:.3}", it.entropy))))
-                            .child(r_cell(76., sm_tnum(t.text_tertiary, format!("{:.1}s", it.elapsed_s))))
+                            .child(fixed_cell(60., sm_tnum(t.text_primary, format!("#{}", it.iteration))))
+                            .child(tnum_cell(88., t.text_primary, format!("{:.2}", it.mean_return)))
+                            .child(tnum_cell(88., t.text_secondary, format!("{:.3}", it.actor_loss)))
+                            .child(tnum_cell(88., t.text_secondary, format!("{:.3}", it.critic_loss)))
+                            .child(tnum_cell(80., t.text_secondary, format!("{:.3}", it.entropy)))
+                            .child(tnum_cell(76., t.text_tertiary, format!("{:.1}s", it.elapsed_s)))
                     })
                     .collect();
                 panel_col(t)
@@ -174,12 +150,12 @@ impl FoloApp {
                             .h(px(tsize::ROW_DENSE))
                             .px(px(space::S_3))
                             .rule_b(t)
-                            .child(w_fix(60.).child(th(t, "Iter")))
-                            .child(r_cell(88., th(t, "Return")))
-                            .child(r_cell(88., th(t, "Actor loss")))
-                            .child(r_cell(88., th(t, "Critic loss")))
-                            .child(r_cell(80., th(t, "Entropy")))
-                            .child(r_cell(76., th(t, "Elapsed"))),
+                            .child(fixed_cell(60., th(t, "Iter")))
+                            .child(right_cell(88., th(t, "Return")))
+                            .child(right_cell(88., th(t, "Actor loss")))
+                            .child(right_cell(88., th(t, "Critic loss")))
+                            .child(right_cell(80., th(t, "Entropy")))
+                            .child(right_cell(76., th(t, "Elapsed"))),
                     )
                     .children(rows)
             });

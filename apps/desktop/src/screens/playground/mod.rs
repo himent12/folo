@@ -34,8 +34,7 @@ use crate::theme::{Theme, radius, ty};
 use crate::ui::*;
 
 pub(super) use kit::{
-    ScreenDivExt, ScreenDivExt as PlayDivExt, ell_sm, hover_bg, hstack as row, hwrap as wrap_row,
-    sm_tnum as tnum_sm, vstack as col, xs_tnum as tnum_xs,
+    ell_sm, hover_bg, hstack as row, hwrap as wrap_row, sm_tnum as tnum_sm, vstack as col, xs_tnum as tnum_xs,
 };
 
 #[cfg(test)]
@@ -91,7 +90,7 @@ pub(super) fn card_box(bg: Hsla, border: Hsla, pad: f32, gap: f32) -> Div {
     surface(bg, border, radius::MD).col().gap(px(gap)).pad(pad)
 }
 pub(super) fn center_box() -> Div {
-    div().flex().items_center().justify_center()
+    div().center()
 }
 pub(super) fn bar_4px(track: Hsla, frac: f32, fill: Hsla) -> Div {
     div()
@@ -113,7 +112,7 @@ pub(super) fn box_class_name(b: &ScoredBox) -> Cow<'_, str> {
 pub(super) fn stage_frame(t: &Theme) -> Stateful<Div> {
     surface(folo_ui::transparent_black(), t.line_default, radius::LG)
         .id("stage")
-        .grow_min0()
+        .grow()
         .col()
         .overflow_hidden()
 }
@@ -129,7 +128,7 @@ pub(super) fn err_panel(
         .pad(pad)
         .items_start()
         .child(text(ty::SM, t.danger_text).whitespace_normal().child(msg))
-        .when_some(hint, |d, h| d.child(muted_wrap(t, h)))
+        .child_some(hint, |h| muted_wrap(t, h))
         .child(actions)
         .into_any_element()
 }
@@ -408,13 +407,7 @@ impl FoloApp {
                 }
                 cx.notify();
             });
-        section_bar(t, 6.)
-            .flex()
-            .when(wrap, |d| d.flex_wrap())
-            .items_center()
-            .gap(px(6.))
-            .child(boxes)
-            .child(labels)
+        section_bar(t, 6.).flex().when(wrap, |d| d.flex_wrap()).items_center().gap(px(6.)).pair(boxes, labels)
     }
 
     /// Shared detection column header + interactive rows for Single (`is_b = false`) and Compare A/B.
@@ -464,8 +457,7 @@ impl FoloApp {
                     .flex_none()
                     .h(px(28.))
                     .px(px(8.))
-                    .flex()
-                    .items_center()
+                    .row()
                     .gap(px(8.))
                     .rounded(px(radius::SM))
                     .when(hot, |d| d.bg(t.bg_active).child(select_bar(t)))

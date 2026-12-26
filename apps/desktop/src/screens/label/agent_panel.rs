@@ -1,15 +1,14 @@
 //! Right rail of the Agent Labeling job screen: agent/model/effort selection, live run progress,
 //! last run outcome & token usage, job classes/instructions, and live job logs.
 
-use folo_ui::prelude::FluentBuilder;
 use folo_ui::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 
 use super::{
-    ScreenDivExt, SelOpts, class_pill, field_xs, format_usage, hstack, panel_col, run_agent_summary, sm,
-    sm_tnum, unlabeled_count, vstack, xs, xs_tnum,
+    SelOpts, class_pill, field_xs, format_usage, hstack, panel_col, run_agent_summary, sm, sm_tnum,
+    unlabeled_count, vstack, xs, xs_tnum,
 };
 use crate::api::*;
 use crate::app::FoloApp;
@@ -27,11 +26,11 @@ impl FoloApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let agent = self.label_agent_card(t, job, stacked, window, cx);
-        let details = vstack(12.).child(self.label_info_card(t, job)).child(self.label_logs_card(t, &job.id));
+        let details = vstack(12.).pair(self.label_info_card(t, job), self.label_logs_card(t, &job.id));
         if stacked {
-            super::row(16.).items_start().child(div().grow().child(agent)).child(details.grow())
+            super::row(16.).items_start().pair(flex_cell(agent), details.grow())
         } else {
-            vstack(12.).child(agent).child(details)
+            vstack(12.).pair(agent, details)
         }
         .into_any_element()
     }
@@ -67,8 +66,7 @@ impl FoloApp {
                 .p(px(14.))
                 .child(
                     div()
-                        .flex()
-                        .items_center()
+                        .row()
                         .justify_between()
                         .child(
                             sm_tnum(
@@ -77,8 +75,8 @@ impl FoloApp {
                             )
                             .med(),
                         )
-                        .when(run.failed > 0, |d| {
-                            d.child(xs_tnum(t.danger_text, format!("{} failed", int(run.failed))))
+                        .child_if(run.failed > 0, || {
+                            xs_tnum(t.danger_text, format!("{} failed", int(run.failed)))
                         }),
                 )
                 .child(progress(t, ratio, t.accent_fill(), 4.))
@@ -140,8 +138,8 @@ impl FoloApp {
                         .rounded(px(radius::MD))
                         .bg(t.danger_muted)
                         .child(sm(t.danger_text, format!("{} stopped", run.agent.display_name())).med())
-                        .when_some(run.error.clone(), |d, e| d.child(xs(t.danger_text, e).wrap()))
-                        .when_some(run.hint.clone(), |d, h| d.child(xs(t.text_secondary, h).wrap())),
+                        .child_some(run.error.clone(), |e| xs(t.danger_text, e).wrap())
+                        .child_some(run.hint.clone(), |h| xs(t.text_secondary, h).wrap()),
                 );
             }
             if let Some(list) = agents {
@@ -209,8 +207,7 @@ impl FoloApp {
                         run_col = run_col.child(
                             hstack(8.)
                                 .justify_between()
-                                .child(xs(t.text_secondary, "Fast mode").med())
-                                .child(fast_sw),
+                                .pair(xs(t.text_secondary, "Fast mode").med(), fast_sw),
                         );
                     }
                     if to_label > 0 && job.counts.labeled > 0 {
@@ -260,7 +257,7 @@ impl FoloApp {
                 },
             )
         });
-        panel_col(t).child(panel_header(t, "Agent").children(back)).child(section).into_any_element()
+        panel_col(t).pair(panel_header(t, "Agent").children(back), section).into_any_element()
     }
 
     fn label_info_card(&self, t: &Theme, job: &LabelJob) -> AnyElement {
@@ -271,18 +268,16 @@ impl FoloApp {
             job.instructions.clone().into()
         };
         panel_col(t)
-            .child(panel_header(t, "Classes & instructions"))
-            .child(
-                vstack(10.)
-                    .p(px(14.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(5.))
-                            .children(job.classes.iter().enumerate().map(|(i, c)| class_pill(t, i, c))),
-                    )
-                    .child(xs(if empty { t.text_tertiary } else { t.text_secondary }, instr).wrap()),
+            .pair(
+                panel_header(t, "Classes & instructions"),
+                vstack(10.).p(px(14.)).pair(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(5.))
+                        .children(job.classes.iter().enumerate().map(|(i, c)| class_pill(t, i, c))),
+                    xs(if empty { t.text_tertiary } else { t.text_secondary }, instr).wrap(),
+                ),
             )
             .into_any_element()
     }
@@ -305,10 +300,10 @@ impl FoloApp {
                         LogLevel::Info => t.text_secondary,
                         LogLevel::Debug => t.text_tertiary,
                     };
-                    xs(color, line.message.clone()).font_family(crate::theme::MONO).wrap()
+                    xs(color, line.message.clone()).mono().wrap()
                 }))
                 .into_any_element(),
         };
-        panel_col(t).child(panel_header(t, "Activity log")).child(body).into_any_element()
+        panel_col(t).pair(panel_header(t, "Activity log"), body).into_any_element()
     }
 }

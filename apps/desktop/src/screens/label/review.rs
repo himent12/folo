@@ -9,16 +9,13 @@ use folo_ui::{
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 
-use super::{
-    ScreenDivExt, empty_panel, hstack, panel_col, sm, sm_tnum, sync_disabled_focus, tip, vstack, w_fix,
-};
+use super::{empty_panel, hstack, panel_col, sm, sm_tnum, sync_disabled_focus, tip, vstack, w_fix};
 use crate::api::{LabelImage, LabelImageStatus, LabelJob};
 use crate::app::FoloApp;
 use crate::controls::Btn;
 use crate::label::{EditTool, LabelImageFilter, filter_label_images, previous_labeled_frame};
 use crate::screens::loading_rows;
 use crate::theme::{Theme, radius};
-use crate::ui::ui_ext::LayoutExt;
 use crate::ui::*;
 use crate::viz::zoom_step;
 
@@ -39,10 +36,7 @@ impl FoloApp {
                 let group = |title: &str, rows: &[(&'static str, &'static str)]| {
                     vstack(8.).w(px(208.)).child(overline(t, title)).children(rows.iter().map(
                         |&(label, keys)| {
-                            hstack(8.)
-                                .justify_between()
-                                .child(sm(t.text_secondary, label))
-                                .child(kbd(t, keys))
+                            hstack(8.).justify_between().pair(sm(t.text_secondary, label), kbd(t, keys))
                         },
                     ))
                 };
@@ -137,8 +131,7 @@ impl FoloApp {
                 );
             }
             return panel(t)
-                .child(panel_header(t, "Images"))
-                .child(loading_rows(t, "label-imgs", 5))
+                .pair(panel_header(t, "Images"), loading_rows(t, "label-imgs", 5))
                 .into_any_element();
         };
 
@@ -223,7 +216,7 @@ impl FoloApp {
                 .collect();
         let filter_bar = hstack(12.)
             .justify_between()
-            .child(hstack(12.).grow().child(status_seg).child(div().grow().max_w(px(220.)).child(class_menu)))
+            .child(hstack(12.).grow().pair(status_seg, div().grow().max_w(px(220.)).child(class_menu)))
             .child(self.label_shortcuts(t, window, cx));
 
         let dirty_outside = (self.label.editor.is_dirty()
@@ -270,15 +263,17 @@ impl FoloApp {
                 .into_any_element()
             });
             return vstack(12.)
-                .child(filter_bar)
-                .child(empty_panel(
-                    t,
-                    "icons/list-filter.svg",
-                    "No images match this filter",
-                    "Switch status filter or clear the class filter to review other images.",
-                    Tone::Neutral,
-                    Some(hstack(8.).child(reset).children(jump_unlabeled).into_any_element()),
-                ))
+                .pair(
+                    filter_bar,
+                    empty_panel(
+                        t,
+                        "icons/list-filter.svg",
+                        "No images match this filter",
+                        "Switch status filter or clear the class filter to review other images.",
+                        Tone::Neutral,
+                        Some(hstack(8.).child(reset).children(jump_unlabeled).into_any_element()),
+                    ),
+                )
                 .into_any_element();
         }
 
@@ -560,11 +555,8 @@ impl FoloApp {
                                         .tooltip(tip(active.file.clone(), None))
                                         .child(sm(t.text_primary, active.file.clone()).med().ellipsis()),
                                 )
-                                .child(div().flex_none().child(badge(t, st_label, st_tone)))
-                                .children(
-                                    dirty
-                                        .then(|| div().flex_none().child(badge(t, "Unsaved", Tone::Warning))),
-                                ),
+                                .child(unshrunk(badge(t, st_label, st_tone)))
+                                .children(dirty.then(|| unshrunk(badge(t, "Unsaved", Tone::Warning)))),
                         )
                         .child(
                             hstack(6.)
@@ -576,17 +568,15 @@ impl FoloApp {
                         ),
                 )
                 .child(
-                    hstack(8.)
-                        .justify_between()
-                        .child(
-                            hstack(12.)
-                                .flex_none()
-                                .child(tool_seg)
-                                .child(hstack(4.).child(undo_btn).child(redo_btn))
-                                .child(hstack(4.).child(dup_box_btn).child(copy_prev_btn).child(del_box_btn))
-                                .child(hstack(4.).child(boxes_btn).child(zoom_out).child(zoom_in)),
-                        )
-                        .child(hstack(4.).flex_none().child(discard_btn).child(save_btn)),
+                    hstack(8.).justify_between().pair(
+                        hstack(12.)
+                            .flex_none()
+                            .child(tool_seg)
+                            .child(hstack(4.).pair(undo_btn, redo_btn))
+                            .child(hstack(4.).child(dup_box_btn).child(copy_prev_btn).child(del_box_btn))
+                            .child(hstack(4.).child(boxes_btn).child(zoom_out).child(zoom_in)),
+                        hstack(4.).flex_none().pair(discard_btn, save_btn),
+                    ),
                 )
         };
 
@@ -628,18 +618,10 @@ impl FoloApp {
             .track_focus(&stage_focus)
             .on_key_down(cx.listener(Self::label_canvas_key))
             .child(stage)
-            .when(self.ring(&stage_focus, window), |d| d.child(crate::app::focus_ring(t, radius::MD)));
+            .child_if(self.ring(&stage_focus, window), || crate::app::focus_ring(t, radius::MD));
         let stage_area = vstack(inset)
             .pad_xy(12., inset)
-            .child(
-                div()
-                    .flex()
-                    .items_start()
-                    .gap(px(12.))
-                    .child(canvas)
-                    .child(w_fix(216.).h(px(stage_h)).child(box_rail)),
-            )
-            .child(filmstrip);
+            .pair(div().top_row(12.).pair(canvas, w_fix(216.).h(px(stage_h)).child(box_rail)), filmstrip);
         let stage_panel = panel_col(t)
             .id("label-review-panel")
             .capture_key_down(cx.listener(|this, ev: &folo_ui::KeyDownEvent, _, cx| {
@@ -654,6 +636,6 @@ impl FoloApp {
             .child(review_header)
             .children(notices)
             .child(stage_area);
-        vstack(12.).child(filter_bar).child(stage_panel).into_any_element()
+        vstack(12.).pair(filter_bar, stage_panel).into_any_element()
     }
 }

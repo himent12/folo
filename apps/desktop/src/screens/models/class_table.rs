@@ -8,7 +8,7 @@ use folo_ui::{
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 
-use super::{ModelDivExt, cmp_opt_f64, col, muted_wrap, row, row_rule, sm, sm_tnum};
+use super::{cmp_opt_f64, col, muted_wrap, row, row_rule, sm, sm_tnum};
 use crate::api::{ClassMetrics, Model, ModelEval};
 use crate::app::FoloApp;
 use crate::theme::theme;
@@ -80,19 +80,15 @@ impl FoloApp {
             ("Recall", "recall", COL_W[3]),
         ]
         .map(|(label, key, w)| sort_th(key, label, w, true, cx));
-        let head = row_rule(&t, 8.)
-            .h(px(36.))
-            .flex_none()
-            .child(div().grow_min0().child(class_th))
-            .children(metric_ths);
+        let head = row_rule(&t, 8.).h(px(36.)).flex_none().child(flex_cell(class_th)).children(metric_ths);
         let all = super::detail::run_metrics(m).map(|mm| {
             row_rule(&t, 8.)
                 .h(px(ROW))
                 .flex_none()
                 .child(
                     row(8.)
-                        .grow_min0()
-                        .child(div().w_fix(10.).child(line_swatch(t.text_primary, false, false, 2.)))
+                        .grow()
+                        .child(fixed_cell(10., line_swatch(t.text_primary, false, false, 2.)))
                         .child(sm(t.text_primary, "All classes").med().min_w_0().ellipsis()),
                 )
                 .children(nums([mm.map50, mm.map50_95, mm.precision, mm.recall], t.text_primary))
@@ -152,8 +148,8 @@ impl FoloApp {
                     }))
                     .child(
                         row(8.)
-                            .grow_min0()
-                            .child(div().w_fix(10.).child(class_swatch(&t, class, 8.)))
+                            .grow()
+                            .child(fixed_cell(10., class_swatch(&t, class, 8.)))
                             .child(
                                 sm_tnum(t.text_tertiary, (u64::from(class) + 1).to_string())
                                     .w_fix(if m.classes.len() <= 9 { 10. } else { 24. })
@@ -164,7 +160,7 @@ impl FoloApp {
                                     .min_w_0()
                                     .ellipsis(),
                             )
-                            .when(pinned, |d| d.child(icon("icons/pin.svg", 12., t.text_secondary))),
+                            .child_if(pinned, || icon("icons/pin.svg", 12., t.text_secondary)),
                     )
                     .children(nums([c.map50, c.map50_95, c.precision, c.recall], t.text_secondary));
                 self.mctx(window, cx)
@@ -192,8 +188,7 @@ impl FoloApp {
         let list = div()
             .id("pc-scroll")
             .p(px(4.))
-            .flex()
-            .flex_col()
+            .col()
             .overflow_y_scroll()
             .track_scroll(&self.pc_scroll)
             .when(beside, |d| d.flex_1().flex_basis(px(0.)).min_h(px(0.)))
@@ -202,26 +197,18 @@ impl FoloApp {
         div()
             .flex_1()
             .min_h(px(0.))
-            .flex()
-            .flex_col()
+            .col()
             .child(head)
             .children(all)
-            .child(list)
-            .child(
-                col(2.)
-                    .flex_none()
-                    .pad_xy(16., 8.)
-                    .child(muted_wrap(&t, hint))
-                    .child(muted_wrap(&t, "Dot: precision and recall at the best F1 threshold.")),
+            .pair(
+                list,
+                col(2.).flex_none().pad_xy(16., 8.).pair(
+                    muted_wrap(&t, hint),
+                    muted_wrap(&t, "Dot: precision and recall at the best F1 threshold."),
+                ),
             )
             .into_any_element()
     }
-}
-
-/// A fixed-width table cell whose content sits flush right (headers and values share it, so they
-/// line up to the pixel).
-pub(super) fn num_cell(w: f32, content: impl IntoElement) -> folo_ui::Div {
-    div().w_fix(w).flex().justify_end().child(content)
 }
 
 #[cfg(test)]

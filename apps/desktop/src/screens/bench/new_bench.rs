@@ -2,7 +2,6 @@
 
 use std::rc::Rc;
 
-use folo_ui::prelude::FluentBuilder;
 use folo_ui::{AnyElement, Context, IntoElement, ParentElement, SharedString, Styled, Window, div, px};
 
 use super::{field, form_body, form_row, hwrap, panel_sub, sm, vstack, with_form_error};
@@ -144,9 +143,9 @@ impl FoloApp {
                 };
                 let row = form_row()
                     .child(field(&t, "Name", name))
-                    .when_some(kind_ctl, |d, k| d.child(field(&t, "Source", k)))
+                    .child_some(kind_ctl, |k| field(&t, "Source", k))
                     .child(field(&t, "Images from", div().w(px(240.)).child(src_select)))
-                    .when_some(split_ctl, |d, s| d.child(field(&t, "Split", s)))
+                    .child_some(split_ctl, |s| field(&t, "Split", s))
                     .into_any_element();
                 (row, note, why_off)
             } else {
@@ -225,21 +224,22 @@ impl FoloApp {
                 };
                 let ferr = |l: &str, ctl: AnyElement, err: Option<String>| {
                     vstack(4.)
-                        .child(caption(&t, l))
-                        .child(ctl)
-                        .when_some(err, |d, m| d.child(text(ty::XS, t.danger_text).child(m)))
+                        .pair(caption(&t, l), ctl)
+                        .child_some(err, |m| text(ty::XS, t.danger_text).child(m))
                 };
                 let rows = vstack(12.)
                     .child(
                         form_row()
                             .child(field(&t, "Name", name))
-                            .when_some(kind_ctl, |d, k| d.child(field(&t, "Source", k)))
-                            .child(ferr(
-                                "Images",
-                                images_ctl.into_any_element(),
-                                errs.images.map(str::to_string),
-                            ))
-                            .child(ferr("Seed", seed_ctl.into_any_element(), errs.seed.map(str::to_string))),
+                            .child_some(kind_ctl, |k| field(&t, "Source", k))
+                            .pair(
+                                ferr(
+                                    "Images",
+                                    images_ctl.into_any_element(),
+                                    errs.images.map(str::to_string),
+                                ),
+                                ferr("Seed", seed_ctl.into_any_element(), errs.seed.map(str::to_string)),
+                            ),
                     )
                     .child(
                         form_row()
@@ -266,12 +266,9 @@ impl FoloApp {
         let cancel = u.plain("bench-new-cancel", "Cancel", |this, w, cx| {
             this.close_bench_form(BenchForm::NewBench, w, cx)
         });
-        let body = form_body().child(source_fields).child(sm(t.text_secondary, note));
+        let body = form_body().pair(source_fields, sm(t.text_secondary, note));
         panel_sub(&t, "New benchmark", "Default plan: twelve conditions at three severities")
-            .child(
-                with_form_error(body, &t, error, false)
-                    .child(div().flex().gap(px(8.)).child(create).child(cancel)),
-            )
+            .child(with_form_error(body, &t, error, false).child(div().flex_gap(8.).pair(create, cancel)))
             .into_any_element()
     }
 }

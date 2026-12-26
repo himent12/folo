@@ -9,7 +9,6 @@ use folo_ui::{
 use crate::api::*;
 use crate::store::*;
 use crate::theme::{ModePref, Theme, radius, size as tsize, theme, ty};
-use crate::ui::ui_ext::LayoutExt;
 use crate::ui::*;
 
 use super::{FoloApp, Route, Section, act};
@@ -24,15 +23,14 @@ fn sidebar_row(id: &'static str, compact: bool, dense: bool) -> folo_ui::Statefu
         .h(px(if dense { tsize::ROW_DENSE } else { tsize::ROW }))
         .flex_none()
         .px(px(if compact { 0. } else { 12. }))
-        .flex()
-        .items_center()
+        .row()
         .gap(px(12.))
         .rounded(px(radius::MD))
         .cursor_pointer()
 }
 
 fn titlebar_row() -> folo_ui::Div {
-    div().h(px(TITLEBAR)).flex_none().flex().items_center().border_b_1()
+    div().h(px(TITLEBAR)).flex_none().row().border_b_1()
 }
 
 /// Sidebar and palette destinations, in keyboard shortcut order.
@@ -180,23 +178,18 @@ impl FoloApp {
         let labels = !compact && !short;
         let group = |name: &'static str, rows: Vec<AnyElement>, second: bool| {
             div()
-                .flex()
-                .flex_col()
+                .col()
                 .gap(px(2.))
                 .flex_none()
-                .when(labels, |d| {
-                    d.child(
-                        text(ty::SM, t.text_tertiary)
-                            .font_weight(FontWeight::MEDIUM)
-                            .px(px(12.))
-                            .pt(px(if second { 20. } else { 8. }))
-                            .pb(px(6.))
-                            .child(name),
-                    )
+                .child_if(labels, || {
+                    text(ty::SM, t.text_tertiary)
+                        .font_weight(FontWeight::MEDIUM)
+                        .px(px(12.))
+                        .pt(px(if second { 20. } else { 8. }))
+                        .pb(px(6.))
+                        .child(name)
                 })
-                .when(!labels && second, |d| {
-                    d.child(div().h(px(1.)).mx(px(8.)).my(px(8.)).bg(t.line_default))
-                })
+                .child_if(!labels && second, || div().h(px(1.)).mx(px(8.)).my(px(8.)).bg(t.line_default))
                 .children(rows)
         };
         let settings =
@@ -206,60 +199,47 @@ impl FoloApp {
             .drag_strip("brand", cx)
             .h(px(TITLEBAR))
             .flex_none()
-            .flex()
-            .items_center()
+            .row()
             .gap(px(10.))
             .px(px(if compact { 0. } else { 20. }))
             .when(compact, |d| d.justify_center().child(logo(&t, 24.)))
-            .when(!compact, |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .items_end()
-                        .gap(px(8.))
-                        .child(div().pb(px(MD_UNDER_BASELINE)).child(wordmark(&t, 24.)))
-                        .child(
-                            text(ty::MD, t.text_secondary).font_weight(FontWeight::MEDIUM).child("Desktop"),
-                        ),
+            .child_if(!compact, || {
+                div().bottom_row(8.).pair(
+                    div().pb(px(MD_UNDER_BASELINE)).child(wordmark(&t, 24.)),
+                    text(ty::MD, t.text_secondary).font_weight(FontWeight::MEDIUM).child("Desktop"),
                 )
             });
         let health = self.connection_line(compact, window, cx).into_any_element();
         let toggle = (!forced_compact).then(|| self.sidebar_toggle(compact, window, cx));
         div()
-            .w(px(if compact { tsize::SIDEBAR_COLLAPSED } else { tsize::SIDEBAR }))
-            .flex_none()
+            .w_fix(if compact { tsize::SIDEBAR_COLLAPSED } else { tsize::SIDEBAR })
             .h_full()
-            .flex()
-            .flex_col()
+            .col()
             .bg(t.bg_panel)
             .border_r_1()
             .border_color(t.line_subtle)
             .child(brand)
             .child(
                 div()
-                    .flex()
-                    .flex_col()
+                    .col()
                     .flex_none()
                     .px(px(8.))
                     .pt(px(8.))
-                    .child(group("Workspace", items, false))
-                    .child(group("Tools", tools, true)),
+                    .pair(group("Workspace", items, false), group("Tools", tools, true)),
             )
             .child(div().flex_1())
             .children(live_card)
-            .child(div().flex().flex_col().gap(px(2.)).px(px(8.)).pb(px(4.)).child(settings))
-            .child(
+            .pair(
+                div().col().gap(px(2.)).px(px(8.)).pb(px(4.)).child(settings),
                 div()
                     .mx(px(8.))
                     .flex_none()
-                    .flex()
-                    .items_center()
+                    .row()
                     .min_h(px(tsize::TOPBAR))
                     .py(px(8.))
                     .gap(px(4.))
                     .when(compact, |d| d.flex_col().justify_center())
-                    .border_t_1()
-                    .border_color(t.line_subtle)
+                    .rule_t(&t)
                     .child(health)
                     .children(toggle),
             )
@@ -285,7 +265,7 @@ impl FoloApp {
             .hover(|s| s.bg(t.bg_hover))
             .active(|s| s.bg(t.bg_active))
             .tooltip(crate::controls::tip(label, Some("Ctrl B")))
-            .when(ring, |d| d.child(crate::controls::focus_tip(&t, format!("{label} · Ctrl B"), 28.)))
+            .child_if(ring, || crate::controls::focus_tip(&t, format!("{label} · Ctrl B"), 28.))
             .child(icon(icon_path, 16., t.text_tertiary));
         self.bind(
             el,
@@ -326,19 +306,14 @@ impl FoloApp {
             cx,
             act(move |this, w, cx| this.navigate(route.clone(), w, cx)),
         )
-        .when(compact && ring, |d| {
-            d.child(crate::controls::focus_tip(&t, format!("{} · {}", entry.label, entry.shortcut), 34.))
+        .child_if(compact && ring, || {
+            crate::controls::focus_tip(&t, format!("{} · {}", entry.label, entry.shortcut), 34.)
         })
         .when(compact, |d| d.justify_center())
         .tooltip(crate::controls::tip(tip_text, Some(entry.shortcut)))
         .child(icon(entry.icon, 18., if active { t.accent_text } else { t.text_secondary }))
-        .when(compact && badge.is_some_and(|b| b.training > 0), |d| {
-            d.child(div().absolute().top(px(6.)).right(px(8.)).child(dot(
-                t.accent_fill(),
-                6.,
-                false,
-                "nav-live-c",
-            )))
+        .child_if(compact && badge.is_some_and(|b| b.training > 0), || {
+            div().absolute().top(px(6.)).right(px(8.)).child(dot(t.accent_fill(), 6., false, "nav-live-c"))
         })
         .when(!compact, |d| {
             d.child(
@@ -347,22 +322,20 @@ impl FoloApp {
                     .flex_1()
                     .child(entry.label),
             )
-            .when_some(badge, |d, b| {
-                d.child(
-                    text(ty::SM, if active { t.on_accent_fill() } else { t.accent_text })
-                        .tnum()
-                        .font_weight(FontWeight::MEDIUM)
-                        .h(px(20.))
-                        .min_w(px(20.))
-                        .px(px(6.))
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(10.))
-                        .bg(if active { t.accent_fill() } else { t.accent_muted })
-                        .child(b.total().to_string()),
-                )
+            .child_some(badge, |b| {
+                text(ty::SM, if active { t.on_accent_fill() } else { t.accent_text })
+                    .tnum()
+                    .font_weight(FontWeight::MEDIUM)
+                    .h(px(20.))
+                    .min_w(px(20.))
+                    .px(px(6.))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(10.))
+                    .bg(if active { t.accent_fill() } else { t.accent_muted })
+                    .child(b.total().to_string())
             })
         })
         .into_any_element()
@@ -384,8 +357,7 @@ impl FoloApp {
             .when(window.accessibility_requested(), |d| {
                 d.accessible("Training run", AccessibleRole::StatusLink { value: live_status(r, stale) })
             })
-            .flex()
-            .flex_col()
+            .col()
             .justify_center()
             .rounded(px(radius::MD))
             .bg(t.bg_raised)
@@ -419,33 +391,28 @@ impl FoloApp {
         self.bind_activate(el, "live-mini", radius::MD, window, cx, nav)
             .child(
                 div()
-                    .flex()
-                    .items_center()
+                    .row()
                     .gap(px(8.))
-                    .when(!stale, |d| d.child(status_mark(StatusKind::Running, ink, "nav-live")))
+                    .child_if(!stale, || status_mark(StatusKind::Running, ink, "nav-live"))
                     .child(
                         text(ty::SM, if stale { t.text_secondary } else { t.accent_text })
                             .font_weight(FontWeight::MEDIUM)
                             .flex_1()
                             .child(if stale { "Last known" } else { "Training" }),
                     )
-                    .when_some(sidebar_eta(r, stale), |d, eta| {
-                        d.child(text(ty::SM, t.text_secondary).tnum().child(eta_label(eta)))
+                    .child_some(sidebar_eta(r, stale), |eta| {
+                        text(ty::SM, t.text_secondary).tnum().child(eta_label(eta))
                     }),
             )
             .child(
-                div()
-                    .row()
-                    .gap(px(8.))
-                    .child(
-                        text(ty::BASE, t.text_primary)
-                            .font_weight(FontWeight::MEDIUM)
-                            .flex_1()
-                            .min_w_0()
-                            .ellipsis()
-                            .child(r.name.clone()),
-                    )
-                    .child(text(ty::SM, t.text_secondary).tnum().child(live_pct(r))),
+                div().row().gap(px(8.)).pair(
+                    text(ty::BASE, t.text_primary)
+                        .font_weight(FontWeight::MEDIUM)
+                        .grow()
+                        .ellipsis()
+                        .child(r.name.clone()),
+                    text(ty::SM, t.text_secondary).tnum().child(live_pct(r)),
+                ),
             )
             .child(progress(&t, r.progress(), ink, 4.))
             .into_any_element()
@@ -483,10 +450,9 @@ impl FoloApp {
             .relative()
             .h(px(tsize::CONTROL_MD))
             .rounded(px(radius::MD))
-            .when(compact, |d| d.w(px(tsize::CONTROL_MD)).flex_none())
-            .when(!compact, |d| d.flex_1().min_w_0())
-            .flex()
-            .items_center()
+            .when(compact, |d| d.w_fix(tsize::CONTROL_MD))
+            .when(!compact, |d| d.grow())
+            .row()
             .gap(px(8.))
             .px(px(if compact { 0. } else { 8. }))
             .cursor_pointer()
@@ -496,11 +462,10 @@ impl FoloApp {
             .when(compact, |d| {
                 d.justify_center()
                     .child(icon(glyph, 14., color))
-                    .when(ring, |d| d.child(crate::controls::focus_tip(&t, tip, 30.)))
+                    .child_if(ring, || crate::controls::focus_tip(&t, tip, 30.))
             })
             .when(!compact, |d| {
-                d.child(icon(glyph, 14., color))
-                    .child(text(ty::SM, t.text_secondary).flex_1().min_w_0().ellipsis().child(label))
+                d.pair(icon(glyph, 14., color), text(ty::SM, t.text_secondary).grow().ellipsis().child(label))
             });
         self.bind(
             el.accessible("Connection settings", AccessibleRole::Link { current: false }),
@@ -537,13 +502,9 @@ impl FoloApp {
             .h(px(tsize::CONTROL_LG))
             .mr(px(12.))
             .px(px(8.))
-            .flex()
-            .items_center()
+            .row()
             .gap(px(8.))
-            .rounded(px(radius::MD))
-            .bg(t.bg_raised)
-            .border_1()
-            .border_color(t.line_default)
+            .surface_box(t.bg_raised, t.line_default, radius::MD)
             .cursor_pointer()
             .hover(|s| s.border_color(t.line_strong))
             .active(|s| s.bg(t.bg_active));
@@ -589,9 +550,7 @@ impl FoloApp {
         .map(|(id, area, icon_path, close)| {
             self.caption_button(id, area, fullscreen, cx)
                 .group(id)
-                .flex()
-                .items_center()
-                .justify_center()
+                .center()
                 .hover(move |s| if close { s.bg(t.window_close) } else { s.bg(t.bg_hover) })
                 .active(|s| s.opacity(0.8))
                 .child(
@@ -613,8 +572,7 @@ impl FoloApp {
                     .flex_1()
                     .h_full()
                     .min_w_0()
-                    .flex()
-                    .items_center()
+                    .row()
                     .gap(px(6.))
                     .pl(px(self.gutter() - 4.))
                     .children(crumbs.into_iter().enumerate().map(|(i, (label, route))| {
@@ -625,8 +583,7 @@ impl FoloApp {
                                 d.accessible(name, AccessibleRole::Link { current: false })
                             })
                             .when(shrinks, |d| d.min_w_0())
-                            .px(px(4.))
-                            .py(px(2.))
+                            .pad_xy(4., 2.)
                             .rounded(px(4.))
                             .child(
                                 text(ty::BASE, if last { t.text_primary } else { t.text_tertiary })
@@ -654,12 +611,11 @@ impl FoloApp {
                             None => crumb.into_any_element(),
                         };
                         div()
-                            .flex()
-                            .items_center()
+                            .row()
                             .gap(px(6.))
                             .when(shrinks, |d| d.min_w_0())
                             .when(!shrinks, |d| d.flex_none())
-                            .when(i > 0, |d| d.child(icon("icons/chevron-right.svg", 12., t.text_disabled)))
+                            .child_if(i > 0, || icon("icons/chevron-right.svg", 12., t.text_disabled))
                             .child(crumb)
                     })),
             )
@@ -761,8 +717,7 @@ fn brand_mark(t: &Theme, path: &'static str, accent: &'static str, w: f32, h: f3
         .w(px(w))
         .h(px(h))
         .flex_none()
-        .child(layer(path, t.text_primary))
-        .child(layer(accent, t.accent_line).absolute().top_0().left_0())
+        .pair(layer(path, t.text_primary), layer(accent, t.accent_line).absolute().top_0().left_0())
 }
 
 /// The compact mark and its open ring, tinted with the current theme.

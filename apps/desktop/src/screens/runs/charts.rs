@@ -9,7 +9,7 @@ use folo_ui::{
 };
 
 use super::{
-    LOSS_EMA, RunDivExt, apply_loss_y, chart_card, epoch_tick, hover_bg, hover_cb, hstack, linear_top,
+    LOSS_EMA, apply_loss_y, chart_card, epoch_tick, hover_bg, hover_cb, hstack, linear_top,
     resolved_opt_name, run_end, tnum_sm, two_col, vstack,
 };
 use crate::api::{Optimizer, Run, RunExt, RunStatus, time};
@@ -251,15 +251,15 @@ impl FoloApp {
                         .rounded(px(radius::SM)),
                 )
                 .tooltip(tip(tip_txt, None))
-                .child(if on {
-                    line_swatch(color, i == 1, i == 2, if i == 3 { 3. } else { 2. })
-                } else {
-                    div().w(px(10.)).h(px(6.)).rounded(px(2.)).border_1().border_color(color)
-                })
-                .child(
+                .pair(
+                    if on {
+                        line_swatch(color, i == 1, i == 2, if i == 3 { 3. } else { 2. })
+                    } else {
+                        div().w(px(10.)).h(px(6.)).rounded(px(2.)).border_1().border_color(color)
+                    },
                     text(ty::SM, if on { t.text_secondary } else { t.text_tertiary }).child(name.to_string()),
                 )
-                .when_some(value, |d, val| d.child(tnum_sm(t.text_primary, val)));
+                .child_some(value, |val| tnum_sm(t.text_primary, val));
                 self.bind(
                     el,
                     &key,
@@ -290,14 +290,12 @@ impl FoloApp {
             };
             div()
                 .h(px(spec.height))
-                .flex()
-                .items_center()
-                .justify_center()
+                .center()
                 .child(text(ty::BASE, t.text_secondary).child(message))
                 .into_any_element()
         };
         let card = |title: &str, sub: &str, extra: AnyElement, chart: AnyElement| {
-            panel(&t).grow_min0().child(chart_section(&t, title, sub, None, extra, chart, short))
+            panel(&t).grow().child(chart_section(&t, title, sub, None, extra, chart, short))
         };
         let custom_card = |head: folo_ui::Div,
                            leg: AnyElement,
@@ -308,8 +306,7 @@ impl FoloApp {
                 .h(px(if short { 24. } else { 28. }))
                 .px(px(16.))
                 .pt(px(if short { 4. } else { 6. }))
-                .flex()
-                .items_center()
+                .row()
                 .child(leg);
             chart_card(&t, head.when(short, |d| d.h(px(32.))), leg_row, chart, plot_pb, footer)
         };
@@ -329,9 +326,7 @@ impl FoloApp {
         let map_legend = hstack(12.)
             .child(legend_value(&t, "mAP50-95", t.chart_series[0], false, v("run-map", &d.map50_95, mpv)))
             .child(legend_value(&t, "mAP50", t.chart_series[1], true, v("run-map", &d.map50, mpv)))
-            .when_some(r.best.as_ref(), |d, b| {
-                d.child(best_legend(&t, format!("{} @ {}", mpv(b.map50_95), b.epoch)))
-            })
+            .child_some(r.best.as_ref(), |b| best_legend(&t, format!("{} @ {}", mpv(b.map50_95), b.epoch)))
             .into_any_element();
         let pr_legend = hstack(12.)
             .child(legend_value(&t, "precision", t.chart_series[2], false, v("run-pr", &d.precision, prv)))
@@ -427,8 +422,8 @@ impl FoloApp {
             panel_header(&t, map_title).min_w_0().child(
                 hstack(12.)
                     .min_w_0()
-                    .when(!map_footer, |d| {
-                        d.child(text(ty::SM, t.text_tertiary).med().ellipsis().child(map_caption.clone()))
+                    .child_if(!map_footer, || {
+                        text(ty::SM, t.text_tertiary).med().ellipsis().child(map_caption.clone())
                     })
                     .children(x_switch),
             ),
@@ -438,7 +433,7 @@ impl FoloApp {
             map_footer.then(|| text(ty::SM, t.text_tertiary).ellipsis().child(map_caption)),
         );
         let loss_card = custom_card(
-            panel_header(&t, "Training loss").child(hstack(6.).child(loss_smooth_seg).child(loss_scale_seg)),
+            panel_header(&t, "Training loss").child(hstack(6.).pair(loss_smooth_seg, loss_scale_seg)),
             loss_legend,
             plot(loss, false),
             4.,

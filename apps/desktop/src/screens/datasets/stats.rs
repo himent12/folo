@@ -10,7 +10,7 @@ use folo_ui::{
 };
 
 use super::health::{Finding, findings_text, health_line};
-use super::{ClickBgExt, ScreenDivExt, empty_panel, hstack, row, sm, sm_tnum, tip0, vstack};
+use super::{ClickBgExt, empty_panel, hstack, row, sm, sm_tnum, tip0, vstack};
 use crate::api::{Dataset, Histogram};
 use crate::app::FoloApp;
 use crate::charts::{HoverFn, histogram};
@@ -59,7 +59,8 @@ impl FoloApp {
                 .when(selected, |d| d.bg(t.bg_selected))
                 .when(clickable, |d| d.click_bg(&t))
                 .tooltip(tip0(tip_text))
-                .child(hstack(8.).w(px(96.)).child(class_swatch(&t, i as u32, 8.)).child(
+                .child(hstack(8.).w(px(96.)).pair(
+                    class_swatch(&t, i as u32, 8.),
                     sm(if selected { t.text_primary } else { t.text_secondary }, name.clone()).ellipsis(),
                 ))
                 .child(
@@ -127,7 +128,8 @@ impl FoloApp {
                 self.hist_hover.get(hover_key).copied(),
                 Some(hover_fn(hover_key)),
             );
-            panel(&t).flex_1().min_w_0().child(panel_header(&t, title).child(sm(t.text_tertiary, sub))).child(
+            panel(&t).grow().pair(
+                panel_header(&t, title).child(sm(t.text_tertiary, sub)),
                 self.hist_group(kb_key, hover_key, h.counts.len(), div().p(px(16.)).child(plot), window, cx),
             )
         };
@@ -157,11 +159,10 @@ impl FoloApp {
                 .track_focus(&fh)
                 .relative()
                 .when(ring, |d| {
-                    d.child(crate::app::focus_ring(&t, radius::LG)).child(crate::controls::focus_tip(
-                        &t,
-                        findings_text(health),
-                        40.,
-                    ))
+                    d.pair(
+                        crate::app::focus_ring(&t, radius::LG),
+                        crate::controls::focus_tip(&t, findings_text(health), 40.),
+                    )
                 })
                 .child(health_line(&t, health, self.content_width(window)))
         };
@@ -189,7 +190,7 @@ impl FoloApp {
                             .child(class_rows)
                             .child(self.dataset_report_export_footer(ds, window, cx)),
                     )
-                    .child(row(16.).child(size_card).child(per_card))
+                    .child(row(16.).pair(size_card, per_card))
                     .child(self.dataset_curate_cli_panel(ds, window, cx)),
             )
             .into_any_element()
@@ -237,7 +238,7 @@ impl FoloApp {
                 cx.stop_propagation();
                 cx.notify();
             }))
-            .when(ring, |d| d.child(crate::app::focus_ring(&t, radius::LG)))
+            .child_if(ring, || crate::app::focus_ring(&t, radius::LG))
             .into_any_element()
     }
 }

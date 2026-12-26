@@ -1,6 +1,5 @@
 //! A benchmark's page: its header and its tabs.
 
-use folo_ui::prelude::FluentBuilder;
 use folo_ui::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, div, px};
 
 use super::format::{is_generated_bench, source_line};
@@ -34,19 +33,11 @@ impl FoloApp {
         };
         let created = time::parse(&b.created).map_or(String::new(), |c| time::ago(c, self.store.api.now()));
         let title = hstack(10.)
-            .w_full()
-            .min_w_0()
+            .full_min0()
             .child(text(ty::X2XL, t.text_primary).min_w_0().ellipsis().child(b.name.clone()))
-            .when(is_generated_bench(&b), |d| {
-                d.child(div().flex_none().child(badge(&t, "Generated", Tone::Info)))
-            })
-            .when(b.active, |d| {
-                d.child(div().flex_none().child(status_badge_of(
-                    &t,
-                    StatusKind::Running,
-                    "Running",
-                    format!("bench-hdr-{}", b.id),
-                )))
+            .child_if(is_generated_bench(&b), || unshrunk(badge(&t, "Generated", Tone::Info)))
+            .child_if(b.active, || {
+                unshrunk(status_badge_of(&t, StatusKind::Running, "Running", format!("bench-hdr-{}", b.id)))
             });
         let subtitle = format!(
             "{} · {} · {} · {} · created {created}",
@@ -131,7 +122,7 @@ impl FoloApp {
         self.page_frame(
             &t,
             header,
-            vstack(16.).children(description).child(div().flex().child(tabs)).child(content),
+            vstack(16.).children(description).pair(div().flex().child(tabs), content),
             cx,
         )
     }

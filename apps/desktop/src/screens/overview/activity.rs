@@ -5,7 +5,7 @@ use folo_ui::{
     px,
 };
 
-use super::{ClickBgExt, ScreenDivExt, hstack, sm, vstack};
+use super::{ClickBgExt, hstack, sm, vstack};
 use crate::api::{BenchEntryStatus, BenchLoopStatus, CloudInstanceStatus, Label, LabelJobStatus};
 use crate::app::{FoloApp, Route};
 use crate::bench::{BenchTab, Reload};

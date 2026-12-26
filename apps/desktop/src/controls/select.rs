@@ -11,7 +11,6 @@ use folo_ui::{
 use super::{has_cmd_mods, tip};
 use crate::app::{FoloApp, focus_ring};
 use crate::theme::{radius, size as tsize, theme, ty};
-use crate::ui::ui_ext::LayoutExt;
 use crate::ui::*;
 
 pub(super) fn resolve_disabled(
@@ -297,10 +296,7 @@ impl FoloApp {
             .px(px(10.))
             .row()
             .gap(px(8.))
-            .rounded(px(radius::MD))
-            .bg(t.bg_raised)
-            .border_1()
-            .border_color(if open { t.accent_line } else { t.line_control })
+            .surface_box(t.bg_raised, if open { t.accent_line } else { t.line_control }, radius::MD)
             .cursor_pointer()
             .hover(|s| s.border_color(t.text_tertiary))
             .active(|s| s.bg(t.bg_active))
@@ -401,19 +397,19 @@ impl FoloApp {
                 cx.stop_propagation();
                 cx.notify();
             }))
-            .when(ring, |d| d.child(focus_ring(&t, radius::MD)))
+            .child_if(ring, || focus_ring(&t, radius::MD))
             .children(class_of(selected).map(|c| class_swatch(&t, c, 8.)))
-            .child(
+            .pair(
                 text(if compact { ty::SM } else { ty::BASE }, t.text_primary)
                     .flex_1()
                     .ellipsis()
                     .child(current),
-            )
-            .child(icon(
-                if open { "icons/chevron-up.svg" } else { "icons/chevron-down.svg" },
-                14.,
-                t.text_tertiary,
-            ));
+                icon(
+                    if open { "icons/chevron-up.svg" } else { "icons/chevron-down.svg" },
+                    14.,
+                    t.text_tertiary,
+                ),
+            );
 
         let want = (n as f32 * 33. + 8.).min(288.);
         let top_edge =
@@ -515,21 +511,18 @@ impl FoloApp {
                                             .ellipsis()
                                             .child(label),
                                     )
-                                    .when_some(detail, |d, s| {
-                                        d.child(
-                                            text(ty::SM, t.text_tertiary)
-                                                .tnum()
-                                                .flex_1()
-                                                .min_w(px(0.))
-                                                .text_right()
-                                                .ellipsis()
-                                                .child(s),
-                                        )
+                                    .child_some(detail, |s| {
+                                        text(ty::SM, t.text_tertiary)
+                                            .tnum()
+                                            .grow_from(0.)
+                                            .text_right()
+                                            .ellipsis()
+                                            .child(s)
                                     })
                                     .child(
-                                        div().w(px(14.)).flex_none().when(on, |d| {
-                                            d.child(icon("icons/check.svg", 14., t.accent_text))
-                                        }),
+                                        div()
+                                            .w_fix(14.)
+                                            .child_if(on, || icon("icons/check.svg", 14., t.accent_text)),
                                     )
                             })),
                     )

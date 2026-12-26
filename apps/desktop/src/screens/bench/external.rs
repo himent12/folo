@@ -56,8 +56,7 @@ impl FoloApp {
 
         let busy = reading || submitting;
         let mut u = self.bui(t, w, cx);
-        let path_field =
-            u.text_field(&t, file_path, 220., check_err.is_some(), false).flex_1().min_w(px(220.));
+        let path_field = u.text_field(&t, file_path, 220., check_err.is_some(), false).grow_from(220.);
         let name_field = u.text_field(&t, name_ent, 240., check_ok.is_some() && name_val.is_empty(), false);
         let pick_btn = u.opt(
             "bench-ext-pick",
@@ -76,13 +75,7 @@ impl FoloApp {
             |this, _, cx| this.check_typed_external_file(cx),
         );
         fn alert(ic: &'static str, c: Hsla, msg: impl Into<SharedString>) -> AnyElement {
-            div()
-                .flex()
-                .items_start()
-                .gap(px(6.))
-                .child(icon(ic, 14., c))
-                .child(sm(c, msg).whitespace_normal())
-                .into_any_element()
+            div().top_row(6.).pair(icon(ic, 14., c), sm(c, msg).whitespace_normal()).into_any_element()
         }
         let status_el: AnyElement = if reading {
             sm(t.text_secondary, "Reading and validating predictions against this benchmark…")
@@ -165,13 +158,9 @@ impl FoloApp {
         let how_box = show_how.then(|| {
             let copy = u.copy_btn("bench-ext-copy-cmd", "Copy", helper_cmd.clone(), "Copied command");
             vstack(8.)
-                .p(px(12.))
-                .rounded(px(radius::MD))
-                .bg(t.bg_inset)
-                .border_1()
-                .border_color(t.line_subtle)
+                .p(px(12.)).surface_box(t.bg_inset, t.line_subtle, radius::MD)
                 .child(sm(t.text_secondary, "Wrap any model behind bench_external.py (from github.com/himent12/folo-examples) to fetch images under every condition and upload predictions in parts:").whitespace_normal())
-                .child(hstack(8.).child(sm(t.text_primary, helper_cmd).font_family(crate::theme::MONO).flex_1().min_w_0().ellipsis()).child(copy))
+                .child(hstack(8.).pair(sm(t.text_primary, helper_cmd).mono().grow().ellipsis(), copy))
         });
 
         let submit_why = if submitting {
@@ -202,22 +191,19 @@ impl FoloApp {
         let cancel = u.plain("bench-ext-cancel", "Cancel", |this, w, cx| {
             this.close_bench_form(BenchForm::External, w, cx)
         });
-        let body = form_body()
-            .child(hwrap(8.).child(pick_btn).child(path_field).child(check_btn))
-            .child(status_el)
-            .child(form_row().child(field(&t, "Name on the leaderboard", name_field)).child(field(
-                &t,
-                "Confidences",
-                scored_ctl,
-            )))
-            .child(sm(t.text_tertiary, scored_hint).whitespace_normal())
-            .child(div().flex().child(how_btn))
-            .children(how_box);
+        let body =
+            form_body()
+                .child(hwrap(8.).child(pick_btn).child(path_field).child(check_btn))
+                .child(status_el)
+                .child(form_row().pair(
+                    field(&t, "Name on the leaderboard", name_field),
+                    field(&t, "Confidences", scored_ctl),
+                ))
+                .child(sm(t.text_tertiary, scored_hint).whitespace_normal())
+                .child(div().flex().child(how_btn))
+                .children(how_box);
         panel_sub(&t, "Import external predictions", "Any model run elsewhere, scored here")
-            .child(
-                with_form_error(body, &t, error, true)
-                    .child(div().flex().gap(px(8.)).child(submit).child(cancel)),
-            )
+            .child(with_form_error(body, &t, error, true).child(div().flex_gap(8.).pair(submit, cancel)))
             .into_any_element()
     }
 }

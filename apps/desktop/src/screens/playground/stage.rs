@@ -11,8 +11,8 @@ use folo_ui::{
 };
 
 use super::{
-    BtnState, PlayDivExt, center_box, col, ell_sm, pick_val_samples, row, rule_v, stage_frame, surface,
-    tnum_sm, toolbar_bar, wrap_row,
+    BtnState, center_box, col, ell_sm, pick_val_samples, row, rule_v, stage_frame, surface, tnum_sm,
+    toolbar_bar, wrap_row,
 };
 use crate::app::{FoloApp, IMAGE_FORMATS, act};
 use crate::controls::Btn;
@@ -427,30 +427,29 @@ impl FoloApp {
         stage_frame(&t)
             .child(
                 toolbar_bar(&t, bar_gap)
-                    .child(div().flex_none().child(icon("icons/image.svg", 14., t.text_tertiary)))
-                    .child(
+                    .pair(
+                        unshrunk(icon("icons/image.svg", 14., t.text_tertiary)),
                         row(6.)
                             .min_w_0()
                             .flex_shrink()
                             .when_some(prefix, |d, p| {
-                                d.child(ell_sm(t.text_tertiary, p).flex_shrink())
-                                    .child(text(ty::SM, t.text_tertiary).flex_none().child("/"))
+                                d.pair(
+                                    ell_sm(t.text_tertiary, p).flex_shrink(),
+                                    text(ty::SM, t.text_tertiary).flex_none().child("/"),
+                                )
                             })
                             .child(file_el),
                     )
-                    .when(show_size, |d| d.child(tnum_sm(t.text_tertiary, size_text).flex_none()))
-                    .child(div().flex_1().min_w(px(8.)))
-                    .when(show_loading, |d| {
-                        d.child(text(ty::SM, t.text_tertiary).flex_none().child("Detecting…"))
-                    })
+                    .child_if(show_size, || tnum_sm(t.text_tertiary, size_text).flex_none())
+                    .child(div().grow_from(8.))
+                    .child_if(show_loading, || text(ty::SM, t.text_tertiary).flex_none().child("Detecting…"))
                     .when_some(latency_label.filter(|_| show_latency), |d, lat| {
-                        d.child(rule_v(&t)).child(tnum_sm(t.text_secondary, lat).flex_none())
+                        d.pair(rule_v(&t), tnum_sm(t.text_secondary, lat).flex_none())
                     })
                     .when_some(count_label.filter(|_| show_count), |d, cnt| {
-                        d.child(rule_v(&t)).child(row(6.).flex_none().child(tnum_sm(t.text_secondary, cnt)))
+                        d.pair(rule_v(&t), row(6.).flex_none().child(tnum_sm(t.text_secondary, cnt)))
                     })
-                    .child(rule_v(&t))
-                    .child(zoom_bar.flex_none()),
+                    .pair(rule_v(&t), zoom_bar.flex_none()),
             )
             .child(canvas_pane)
             .children(self.play_batch_failed_banner(&t, window, cx))
@@ -555,11 +554,9 @@ impl FoloApp {
         let zone =
             surface(t.bg_panel, if self.play_drop_hover { t.accent_line } else { t.line_strong }, radius::LG)
                 .id("drop-zone")
-                .grow_min0()
+                .grow()
                 .when(!no_models, |d| d.border_dashed())
-                .flex()
-                .items_center()
-                .justify_center()
+                .center()
                 .on_drag_move(cx.listener(
                     |this, _: &folo_ui::DragMoveEvent<folo_ui::ExternalPaths>, _, cx| {
                         if !this.play_drop_hover {
@@ -572,19 +569,16 @@ impl FoloApp {
                     col(16.)
                         .items_center()
                         .child(crate::app::logo(t, 40.))
-                        .child(
-                            col(4.)
-                                .items_center()
-                                .child(text(ty::LG, t.text_primary).child(headline))
-                                .child(text(ty::SM, t.text_secondary).child(body)),
-                        )
-                        .child(wrap_row(10.).justify_center().child(pick).children(demo_batch_btn).when(
+                        .child(col(4.).items_center().pair(
+                            text(ty::LG, t.text_primary).child(headline),
+                            text(ty::SM, t.text_secondary).child(body),
+                        ))
+                        .child(wrap_row(10.).justify_center().child(pick).children(demo_batch_btn).child_if(
                             !no_models && !models_failed,
-                            |d| {
-                                d.child(
-                                    row(6.)
-                                        .child(text(ty::SM, t.text_tertiary).child("or press"))
-                                        .child(shortcut(t, &["Ctrl", "O"])),
+                            || {
+                                row(6.).pair(
+                                    text(ty::SM, t.text_tertiary).child("or press"),
+                                    shortcut(t, &["Ctrl", "O"]),
                                 )
                             },
                         )),
@@ -594,6 +588,6 @@ impl FoloApp {
         let batch_strip =
             self.play_batch.is_active().then(|| self.play_batch_filmstrip(t, stage_w, window, cx));
         let err_banner = self.play_batch_failed_banner(t, window, cx);
-        col(10.).grow_min0().children(batch_strip).children(err_banner).child(zone).into_any_element()
+        col(10.).grow().children(batch_strip).children(err_banner).child(zone).into_any_element()
     }
 }

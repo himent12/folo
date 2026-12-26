@@ -9,9 +9,7 @@ use folo_ui::{
 
 use super::health::{finding_count, health_checks};
 use super::images::file_name;
-use super::{
-    ScreenDivExt, col, empty_panel, hstack, hwrap, path_contains_ci, row, sm, sm_tnum, tip0, vstack,
-};
+use super::{col, empty_panel, hstack, hwrap, path_contains_ci, row, sm, sm_tnum, tip0, vstack};
 use crate::api::{ImageInfo, Label, Split, SplitsExt};
 use crate::app::{DsTab, FoloApp};
 use crate::controls::Tab;
@@ -304,18 +302,15 @@ impl FoloApp {
         };
         let (short, narrow_vp) =
             (window.viewport_size().height < px(700.), window.viewport_size().width < px(1280.));
-        let title = hstack(10.)
-            .w_full()
-            .min_w_0()
-            .child(
-                div().id("ds-title").min_w_0().flex_shrink().tooltip(tip0(ds.name.clone())).child(
-                    text(ty::X2XL, t.text_primary)
-                        .max_w(px(if narrow_vp { 300. } else { 560. }))
-                        .ellipsis()
-                        .child(ds.name.clone()),
-                ),
-            )
-            .child(div().flex_none().child(badge(&t, ds.format.label(), Tone::Neutral)));
+        let title = hstack(10.).full_min0().pair(
+            div().id("ds-title").min_w_0().flex_shrink().tooltip(tip0(ds.name.clone())).child(
+                text(ty::X2XL, t.text_primary)
+                    .max_w(px(if narrow_vp { 300. } else { 560. }))
+                    .ellipsis()
+                    .child(ds.name.clone()),
+            ),
+            unshrunk(badge(&t, ds.format.label(), Tone::Neutral)),
+        );
         let now = self.store.api.now();
         let mut facts: Vec<String> = if narrow_vp {
             Vec::new()
@@ -331,17 +326,15 @@ impl FoloApp {
             facts.push(format!("added {}", crate::api::time::ago(c, now)));
         }
         let disp_path = display_path(&ds.path);
-        let meta = hstack(6.)
-            .min_w_0()
-            .child(
-                div().id("ds-path").min_w_0().flex_shrink().tooltip(tip0(disp_path.clone())).child(
-                    sm(t.text_secondary, disp_path)
-                        .font_family(crate::theme::MONO)
-                        .max_w(px(if narrow_vp { 220. } else { 420. }))
-                        .ellipsis(),
-                ),
-            )
-            .child(sm_tnum(t.text_secondary, format!("· {}", facts.join(" · "))).flex_none().nw());
+        let meta = hstack(6.).min_w_0().pair(
+            div().id("ds-path").min_w_0().flex_shrink().tooltip(tip0(disp_path.clone())).child(
+                sm(t.text_secondary, disp_path)
+                    .mono()
+                    .max_w(px(if narrow_vp { 220. } else { 420. }))
+                    .ellipsis(),
+            ),
+            sm_tnum(t.text_secondary, format!("· {}", facts.join(" · "))).flex_none().nw(),
+        );
         let header = detail_header(&t, title, meta, actions);
 
         if ds.stats.is_some() {

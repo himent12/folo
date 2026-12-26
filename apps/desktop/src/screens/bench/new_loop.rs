@@ -172,20 +172,16 @@ impl FoloApp {
         let cancel = u.plain("bench-loop-cancel", "Cancel", |this, w, cx| {
             this.close_bench_form(BenchForm::NewLoop, w, cx)
         });
-        let body = form_body()
-            .child(
-                form_row()
-                    .child(field(&t, "Teacher", div().w(px(220.)).child(teacher_select)))
-                    .child(field(&t, "Pool it labels", div().w(px(220.)).child(pool_select)))
-                    .child(field(&t, "Generations", gen_ctl))
-                    .child(field(&t, "Epochs per student", ep_ctl)),
-            )
-            .child(sm(note_color, note));
+        let body = form_body().pair(
+            form_row()
+                .child(field(&t, "Teacher", div().w(px(220.)).child(teacher_select)))
+                .child(field(&t, "Pool it labels", div().w(px(220.)).child(pool_select)))
+                .child(field(&t, "Generations", gen_ctl))
+                .child(field(&t, "Epochs per student", ep_ctl)),
+            sm(note_color, note),
+        );
         panel_sub(&t, "New loop", "Does a model's own labeling train a better model?")
-            .child(
-                with_form_error(body, &t, error, false)
-                    .child(div().flex().gap(px(8.)).child(start).child(cancel)),
-            )
+            .child(with_form_error(body, &t, error, false).child(div().flex_gap(8.).pair(start, cancel)))
             .into_any_element()
     }
 }

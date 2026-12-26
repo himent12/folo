@@ -19,8 +19,7 @@ use crate::ui::*;
 use crate::viz::Fit;
 
 use super::{
-    base_kind_tone, difficulty_tone, rl_action_space_summary, rl_field, rl_usage_summary, run_status_tone,
-    source_tone,
+    base_kind_tone, difficulty_tone, rl_action_space_summary, rl_usage_summary, run_status_tone, source_tone,
 };
 
 impl FoloApp {
@@ -100,7 +99,11 @@ impl FoloApp {
                     .p(px(space::S_4))
                     .child(
                         hwrap(space::S_3)
-                            .child(div().w(px(320.)).max_w_full().child(rl_field(t, "Base model", base_sel)))
+                            .child(div().w(px(320.)).max_w_full().child(form_field(
+                                t,
+                                "Base model",
+                                base_sel,
+                            )))
                             .child(badge(t, selected.kind.label(), base_kind_tone(selected.kind)))
                             .child(badge(t, selected.arch.clone(), Tone::Neutral))
                             .child(badge(
@@ -108,34 +111,36 @@ impl FoloApp {
                                 format!("{}×{}", selected.resolution[0], selected.resolution[1]),
                                 Tone::Neutral,
                             ))
-                            .when_some(selected.action_space.as_ref(), |d, sp| {
-                                d.child(badge(t, rl_action_space_summary(sp), Tone::Neutral))
+                            .child_some(selected.action_space.as_ref(), |sp| {
+                                badge(t, rl_action_space_summary(sp), Tone::Neutral)
                             })
                             .child(sm_tnum(t.text_tertiary, format!("{sz_val} {sz_unit}"))),
                     )
-                    .child(
-                        hstack(space::S_2)
-                            .child(xs(t.text_tertiary, "Classes:").med())
-                            .child(xs(t.text_secondary, classes_text).wrap()),
-                    )
+                    .child(hstack(space::S_2).pair(
+                        xs(t.text_tertiary, "Classes:").med(),
+                        xs(t.text_secondary, classes_text).wrap(),
+                    ))
                     .child(
                         hstack(space::S_2)
                             .p(px(space::S_2))
-                            .rounded(px(radius::MD))
-                            .bg(if transfer_tone == Tone::Success { t.success_muted } else { t.bg_raised })
-                            .border_1()
-                            .border_color(t.line_subtle)
-                            .child(badge(
-                                t,
-                                if selected.ready_for_direct_rl { "Direct RL" } else { "Auto-transfer" },
-                                transfer_tone,
-                            ))
-                            .child(xs(t.text_secondary, transfer_note).wrap()),
+                            .surface_box(
+                                if transfer_tone == Tone::Success { t.success_muted } else { t.bg_raised },
+                                t.line_subtle,
+                                radius::MD,
+                            )
+                            .pair(
+                                badge(
+                                    t,
+                                    if selected.ready_for_direct_rl { "Direct RL" } else { "Auto-transfer" },
+                                    transfer_tone,
+                                ),
+                                xs(t.text_secondary, transfer_note).wrap(),
+                            ),
                     )
                     .into_any_element()
             }
         };
-        panel_col(t).child(panel_header(t, "1 · Base Model")).child(body).into_any_element()
+        panel_col(t).pair(panel_header(t, "1 · Base Model"), body).into_any_element()
     }
 
     fn rl_agent_generator_card(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> AnyElement {
@@ -175,7 +180,7 @@ impl FoloApp {
                     cx.notify();
                 }
             });
-            top_controls = top_controls.child(div().w(px(180.)).child(rl_field(t, "Agent", agent_sel)));
+            top_controls = top_controls.child(div().w(px(180.)).child(form_field(t, "Agent", agent_sel)));
 
             if let Some(a) = selected_agent
                 && !a.models.is_empty()
@@ -194,7 +199,7 @@ impl FoloApp {
                     this.rl.model_idx = i;
                     cx.notify();
                 });
-                top_controls = top_controls.child(div().w(px(210.)).child(rl_field(t, "Model", model_sel)));
+                top_controls = top_controls.child(div().w(px(210.)).child(form_field(t, "Model", model_sel)));
             }
         }
 
@@ -204,14 +209,14 @@ impl FoloApp {
             this.rl.effort = efforts[i.min(2)];
             cx.notify();
         });
-        top_controls = top_controls.child(rl_field(t, "Effort", effort_seg));
+        top_controls = top_controls.child(form_field(t, "Effort", effort_seg));
 
         if self.rl.supports_fast() {
             let fast_sw = ui.switch("rl-fast", self.rl.fast, |this, _, cx| {
                 this.rl.fast = !this.rl.fast;
                 cx.notify();
             });
-            top_controls = top_controls.child(rl_field(t, "Fast", fast_sw));
+            top_controls = top_controls.child(form_field(t, "Fast", fast_sw));
         }
 
         let count_idx = RL_ENV_COUNTS.iter().position(|&c| c == self.rl.count).unwrap_or(1);
@@ -248,52 +253,40 @@ impl FoloApp {
         let body = vstack(space::S_3)
             .p(px(space::S_4))
             .child(top_controls)
-            .when_some(unavailable_hint, |d, hint| d.child(xs(t.warning_text, hint).wrap()))
-            .when_some(self.rl.agents.error().cloned(), |d, e| d.child(xs(t.danger_text, e.message).wrap()))
-            .child(rl_field(t, "Training goal / curriculum prompt", goal_box))
-            .child(
+            .child_some(unavailable_hint, |hint| xs(t.warning_text, hint).wrap())
+            .child_some(self.rl.agents.error().cloned(), |e| xs(t.danger_text, e.message).wrap())
+            .pair(
+                form_field(t, "Training goal / curriculum prompt", goal_box),
                 hwrap(space::S_3)
                     .items_end()
-                    .child(rl_field(t, "Count", count_seg))
-                    .child(rl_field(t, "Difficulty spread", spread_seg))
+                    .child(form_field(t, "Count", count_seg))
+                    .child(form_field(t, "Difficulty spread", spread_seg))
                     .child(div().flex_1())
                     .child(gen_btn),
             )
-            .when_some(self.rl.gen_error.clone(), |d, err| {
-                d.child(
-                    div()
-                        .p(px(space::S_2))
-                        .rounded(px(radius::MD))
-                        .bg(t.danger_muted)
-                        .child(xs(t.danger_text, err).wrap()),
-                )
+            .child_some(self.rl.gen_error.clone(), |err| {
+                div()
+                    .p(px(space::S_2))
+                    .rounded(px(radius::MD))
+                    .bg(t.danger_muted)
+                    .child(xs(t.danger_text, err).wrap())
             })
-            .when(self.rl.last_rationale.is_some() || self.rl.last_usage.is_some(), |d| {
-                d.child(
-                    vstack(space::S_1)
-                        .p(px(space::S_3))
-                        .rounded(px(radius::MD))
-                        .bg(t.bg_raised)
-                        .border_1()
-                        .border_color(t.line_subtle)
-                        .when_some(self.rl.last_rationale.clone(), |col, r| {
-                            col.child(sm(t.text_primary, r).wrap())
-                        })
-                        .when_some(self.rl.last_usage.as_ref(), |col, u| {
-                            col.child(xs_tnum(
-                                t.text_tertiary,
-                                format!("Agent usage: {}", rl_usage_summary(u)),
-                            ))
-                        }),
-                )
+            .child_if(self.rl.last_rationale.is_some() || self.rl.last_usage.is_some(), || {
+                vstack(space::S_1)
+                    .p(px(space::S_3))
+                    .surface_box(t.bg_raised, t.line_subtle, radius::MD)
+                    .child_some(self.rl.last_rationale.clone(), |r| sm(t.text_primary, r).wrap())
+                    .child_some(self.rl.last_usage.as_ref(), |u| {
+                        xs_tnum(t.text_tertiary, format!("Agent usage: {}", rl_usage_summary(u)))
+                    })
             });
 
         panel_col(t)
-            .child(
+            .pair(
                 panel_header(t, "2 · Agent RL Environment Generator")
                     .child(xs(t.text_tertiary, "Claude Code · Codex · Antigravity")),
+                body,
             )
-            .child(body)
             .into_any_element()
     }
 
@@ -354,7 +347,7 @@ impl FoloApp {
             }
         };
 
-        panel_col(t).child(head).child(body).into_any_element()
+        panel_col(t).pair(head, body).into_any_element()
     }
 
     fn rl_env_row(&self, t: &Theme, env: &RlEnv, window: &Window, cx: &mut Context<Self>) -> AnyElement {
@@ -384,10 +377,8 @@ impl FoloApp {
             .border_1()
             .border_color(if checked { t.accent_solid } else { t.line_strong })
             .bg(if checked { t.accent_fill() } else { t.bg_raised })
-            .flex()
-            .items_center()
-            .justify_center()
-            .when(checked, |d| d.child(icon("icons/check.svg", 12., t.on_accent_fill())));
+            .center()
+            .child_if(checked, || icon("icons/check.svg", 12., t.on_accent_fill()));
 
         let thumb = div()
             .size(px(64.))
@@ -428,13 +419,9 @@ impl FoloApp {
                     .child(badge(t, env.difficulty.label(), difficulty_tone(env.difficulty)))
                     .child(xs_tnum(t.text_tertiary, meta_line)),
             )
-            .when(!env.description.is_empty(), |d| {
-                d.child(sm(t.text_secondary, env.description.clone()).wrap())
-            })
-            .when_some(env.rationale.clone(), |d, rat| {
-                d.child(xs(t.text_tertiary, format!("Rationale: {rat}")).wrap())
-            })
-            .when_some(provenance, |d, p| d.child(xs(t.accent_text, p)));
+            .child_if(!env.description.is_empty(), || sm(t.text_secondary, env.description.clone()).wrap())
+            .child_some(env.rationale.clone(), |rat| xs(t.text_tertiary, format!("Rationale: {rat}")).wrap())
+            .child_some(provenance, |p| xs(t.accent_text, p));
 
         let row = hstack(space::S_3)
             .id(SharedString::from(key.clone()))
@@ -504,27 +491,24 @@ impl FoloApp {
             .child(
                 hwrap(space::S_3)
                     .items_end()
-                    .child(rl_field(t, "Recipe preset", preset_seg))
+                    .child(form_field(t, "Recipe preset", preset_seg))
                     .child(
                         vstack(space::S_1)
-                            .child(xs(t.text_tertiary, "Budget").med())
-                            .child(sm_tnum(t.text_secondary, budget)),
+                            .pair(xs(t.text_tertiary, "Budget").med(), sm_tnum(t.text_secondary, budget)),
                     )
                     .child(div().flex_1())
                     .child(start_btn),
             )
-            .when_some(self.rl.run_error.clone(), |d, err| {
-                d.child(
-                    div()
-                        .p(px(space::S_2))
-                        .rounded(px(radius::MD))
-                        .bg(t.danger_muted)
-                        .child(xs(t.danger_text, err).wrap()),
-                )
+            .child_some(self.rl.run_error.clone(), |err| {
+                div()
+                    .p(px(space::S_2))
+                    .rounded(px(radius::MD))
+                    .bg(t.danger_muted)
+                    .child(xs(t.danger_text, err).wrap())
             })
             .children(live_monitor);
 
-        panel_col(t).child(panel_header(t, "4 · Train & Monitor")).child(bar).into_any_element()
+        panel_col(t).pair(panel_header(t, "4 · Train & Monitor"), bar).into_any_element()
     }
 
     pub(super) fn rl_live_run_panel(
@@ -558,10 +542,7 @@ impl FoloApp {
 
         vstack(space::S_3)
             .p(px(space::S_3))
-            .rounded(px(radius::MD))
-            .bg(t.bg_raised)
-            .border_1()
-            .border_color(t.line_default)
+            .surface_box(t.bg_raised, t.line_default, radius::MD)
             .child(
                 hwrap(space::S_2)
                     .child(text(ty::BASE, t.text_primary).med().child(run.name.clone()))
@@ -572,7 +553,7 @@ impl FoloApp {
                     .child(div().flex_1())
                     .children(stop_btn),
             )
-            .when_some(run.phase_detail.clone(), |d, detail| d.child(xs(t.text_secondary, detail).wrap()))
+            .child_some(run.phase_detail.clone(), |detail| xs(t.text_secondary, detail).wrap())
             .when_some(run.transfer.as_ref(), |d, xfer| {
                 let summary = format!(
                     "Transfer ({}): {}/{} tensors{}",
@@ -583,36 +564,26 @@ impl FoloApp {
                 );
                 d.child(xs(t.text_tertiary, summary).wrap())
             })
-            .child(
-                vstack(space::S_1)
-                    .child(
-                        hstack(space::S_3)
-                            .justify_between()
-                            .child(sm_tnum(
-                                t.text_secondary,
-                                format!("Iteration {} / {}", run.iteration, run.total_iterations),
-                            ))
-                            .child(sm_tnum(
-                                t.text_primary,
-                                format!("Mean return {mean_str} · Best {best_str}"),
-                            )),
-                    )
-                    .child(progress(t, ratio, t.accent_fill(), 5.)),
-            )
-            .when(!run.env_scores.is_empty(), |d| {
-                d.child(hwrap(space::S_2).children(run.env_scores.iter().map(|sc| {
+            .child(vstack(space::S_1).pair(
+                hstack(space::S_3).justify_between().pair(
+                    sm_tnum(
+                        t.text_secondary,
+                        format!("Iteration {} / {}", run.iteration, run.total_iterations),
+                    ),
+                    sm_tnum(t.text_primary, format!("Mean return {mean_str} · Best {best_str}")),
+                ),
+                progress(t, ratio, t.accent_fill(), 5.),
+            ))
+            .child_if(!run.env_scores.is_empty(), || {
+                hwrap(space::S_2).children(run.env_scores.iter().map(|sc| {
                     hstack(space::S_1_5)
-                        .px(px(space::S_2))
-                        .py(px(space::S_1))
-                        .rounded(px(radius::SM))
-                        .bg(t.bg_panel)
-                        .border_1()
-                        .border_color(t.line_subtle)
+                        .pad_xy(space::S_2, space::S_1)
+                        .surface_box(t.bg_panel, t.line_subtle, radius::SM)
                         .child(xs(t.text_secondary, sc.env_name.clone()))
                         .child(xs_tnum(t.text_primary, format!("{:.2}", sc.mean_return)).med())
-                })))
+                }))
             })
-            .when_some(run.error.clone(), |d, err| d.child(xs(t.danger_text, err).wrap()))
+            .child_some(run.error.clone(), |err| xs(t.danger_text, err).wrap())
             .into_any_element()
     }
 }

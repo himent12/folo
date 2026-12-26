@@ -3,7 +3,7 @@
 use folo_ui::prelude::FluentBuilder;
 use folo_ui::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, div, px};
 
-use super::{ScreenDivExt, row, vstack, w_fix};
+use super::{row, vstack, w_fix};
 use crate::api::RunStatus;
 use crate::app::FoloApp;
 use crate::controls::Btn;
@@ -99,12 +99,12 @@ impl FoloApp {
 
         if let Some(e) = self.store.runs.error().cloned() {
             let err = self.error_panel(&e, "ov-retry", window, cx);
-            let body = vstack(16.).max_w(px(1040.)).w_full().mx_auto().child(err).when(
+            let body = vstack(16.).max_w(px(1040.)).w_full().mx_auto().child(err).child_if(
                 e.code == "server_unreachable"
                     && !e.is_bad_address()
                     && self.store.unreachable()
                     && !self.store.bad_address(),
-                |d| d.child(self.server_help(window, cx)),
+                || self.server_help(window, cx),
             );
             return self.page_frame(&t, header, body, cx);
         }
@@ -126,17 +126,16 @@ impl FoloApp {
         let datasets = self.dataset_strip(window, cx);
         let body = vstack(16.)
             .child(div().flex().child(hero))
-            .when_some(strip, |d, s| d.child(s))
+            .child_some(strip, |s| s)
             .children(activity)
             .map(|d| {
                 if !self.tables_beside(window) {
-                    d.child(div().flex().child(recent)).child(div().flex().child(models))
+                    d.pair(div().flex().child(recent), div().flex().child(models))
                 } else {
-                    d.child(
-                        row(COLUMN_GAP)
-                            .child(div().grow().flex().child(recent))
-                            .child(w_fix(self.side_w(window)).flex().child(models)),
-                    )
+                    d.child(row(COLUMN_GAP).pair(
+                        div().grow().flex().child(recent),
+                        w_fix(self.side_w(window)).flex().child(models),
+                    ))
                 }
             })
             .child(datasets);

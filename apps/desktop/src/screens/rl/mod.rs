@@ -7,7 +7,7 @@ mod studio;
 
 use std::rc::Rc;
 
-use folo_ui::{AnyElement, Context, Div, IntoElement, ParentElement, Styled, Window, div};
+use folo_ui::{AnyElement, Context, ParentElement, Styled, Window, div};
 
 use crate::api::*;
 use crate::app::FoloApp;
@@ -15,7 +15,7 @@ use crate::controls::Tab;
 use crate::rl::RlTab;
 use crate::screens::overview::kit::*;
 use crate::screens::page_header;
-use crate::theme::{Theme, space, theme, ty};
+use crate::theme::{Theme, space, theme};
 use crate::ui::*;
 
 pub(super) fn base_kind_tone(kind: RlBaseModelKind) -> Tone {
@@ -73,10 +73,6 @@ pub(super) fn rl_usage_summary(u: &LabelUsage) -> String {
     parts.join(" · ")
 }
 
-pub(super) fn rl_field(t: &Theme, label: &'static str, control: impl IntoElement) -> Div {
-    vstack(space::S_1).child(text(ty::SM, t.text_secondary).med().child(label)).child(control)
-}
-
 impl FoloApp {
     /// Root Reinforcement Learning screen (`Route::Rl`).
     pub fn rl_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -130,7 +126,7 @@ impl FoloApp {
             RlTab::Policies => self.rl_policies_tab(&t, window, cx),
         };
 
-        let body = vstack(space::S_4).child(div().w_full().rule_b(&t).child(tab_bar)).child(tab_content);
+        let body = vstack(space::S_4).pair(div().w_full().rule_b(&t).child(tab_bar), tab_content);
         self.page_frame(&t, header, body, cx)
     }
 

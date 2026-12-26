@@ -1,8 +1,7 @@
 //! World Models tab: trained world models table, on-demand Evaluate showing PSNR/SSIM/ACS/FPS and
 //! horizon decay metrics, Export (`folo-f16` / `folo-f32`), and Open in Playground action.
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{AnyElement, Context, InteractiveElement, IntoElement, ParentElement, Styled, Window, div, px};
+use folo_ui::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, div, px};
 
 use crate::api::*;
 use crate::app::FoloApp;
@@ -10,7 +9,7 @@ use crate::controls::Btn;
 use crate::screens::overview::kit::*;
 use crate::screens::{loading_rows, th};
 use crate::store::Load;
-use crate::theme::{Theme, radius, size as tsize, space, ty};
+use crate::theme::{Theme, radius, space, ty};
 use crate::ui::*;
 use crate::world::is_world_vae;
 
@@ -76,8 +75,7 @@ impl FoloApp {
     ) -> AnyElement {
         let table_panel = match &self.world.models {
             Load::Loading | Load::Idle => panel_col(t)
-                .child(panel_header(t, "Trained World Models"))
-                .child(loading_rows(t, "world-models-load", 3))
+                .pair(panel_header(t, "Trained World Models"), loading_rows(t, "world-models-load", 3))
                 .into_any_element(),
             Load::Failed(e) => self.error_panel(e, "world-models-retry", window, cx),
             Load::Ready(list) if list.models.is_empty() => self.world_setup(t, window, cx),
@@ -94,25 +92,14 @@ impl FoloApp {
                 let exporting = self.world.exporting_models.clone();
 
                 let cols = WorldModelCols::fit(self.content_width(window));
-                let head = hstack(cols.gap)
-                    .h(px(tsize::ROW_DENSE))
-                    .mx(px(space::S_1))
-                    .px(px(space::S_3))
-                    .rule_b(t)
-                    .child(div().grow().child(th(t, "Model")))
-                    .when(cols.arch, |d| d.child(w_fix(cols.arch_w).child(th(t, "Arch"))))
-                    .when(cols.actions, |d| d.child(w_fix(cols.actions_w).child(th(t, "Actions"))))
-                    .when(cols.psnr, |d| d.child(r_cell(cols.psnr_w, th(t, "PSNR"))))
-                    .when(cols.ssim, |d| d.child(r_cell(cols.ssim_w, th(t, "SSIM"))))
-                    .when(cols.fps, |d| d.child(r_cell(cols.fps_w, th(t, "FPS"))))
-                    .child(
-                        div()
-                            .min_w(px(cols.ops_w))
-                            .flex_none()
-                            .flex()
-                            .justify_end()
-                            .child(th(t, "Operations")),
-                    );
+                let head = dense_table_row(t, cols.gap)
+                    .child(flex_cell(th(t, "Model")))
+                    .child_if(cols.arch, || fixed_cell(cols.arch_w, th(t, "Arch")))
+                    .child_if(cols.actions, || fixed_cell(cols.actions_w, th(t, "Actions")))
+                    .child_if(cols.psnr, || right_cell(cols.psnr_w, th(t, "PSNR")))
+                    .child_if(cols.ssim, || right_cell(cols.ssim_w, th(t, "SSIM")))
+                    .child_if(cols.fps, || right_cell(cols.fps_w, th(t, "FPS")))
+                    .child(action_cell(cols.ops_w, th(t, "Operations")));
 
                 let rows: Vec<AnyElement> = models
                     .into_iter()
@@ -210,48 +197,37 @@ impl FoloApp {
                             move |this, w, cx| this.open_rl_for_base(format!("world:{rl_id}"), w, cx),
                         );
 
-                        let base_row = hstack(cols.gap)
-                            .id(folo_ui::SharedString::from(format!("world-model-row-{}", m.id)))
-                            .h(px(tsize::ROW))
-                            .mx(px(space::S_1))
-                            .px(px(space::S_3))
-                            .rounded(px(radius::MD));
+                        let base_row =
+                            selectable_row(t, cols.gap, format!("world-model-row-{}", m.id), is_sel);
                         let meta_badges = world_arch_meta_badges(t, m.memory_channels, m.latent_space);
-                        let row_el = (if is_sel {
-                            base_row.bg(t.bg_selected).cursor_pointer()
-                        } else {
-                            base_row.click_bg(t)
-                        })
-                        .child(
-                            hstack(space::S_2)
-                                .grow()
-                                .min_w_0()
-                                .child(text(ty::BASE, t.text_primary).med().ellipsis().child(m.name))
-                                .children(meta_badges),
-                        )
-                        .when(cols.arch, |d| {
-                            d.child(
-                                w_fix(cols.arch_w).child(sm(t.text_secondary, m.arch.as_str()).ellipsis()),
+                        let row_el = base_row
+                            .child(
+                                hstack(space::S_2)
+                                    .grow()
+                                    .child(text(ty::BASE, t.text_primary).med().ellipsis().child(m.name))
+                                    .children(meta_badges),
                             )
-                        })
-                        .when(cols.actions, |d| {
-                            d.child(w_fix(cols.actions_w).child(
-                                sm(t.text_secondary, action_space_summary(&m.action_space)).ellipsis(),
-                            ))
-                        })
-                        .when(cols.psnr, |d| d.child(r_cell(cols.psnr_w, sm_tnum(t.text_primary, psnr))))
-                        .when(cols.ssim, |d| d.child(r_cell(cols.ssim_w, sm_tnum(t.text_secondary, ssim))))
-                        .when(cols.fps, |d| d.child(r_cell(cols.fps_w, sm_tnum(t.text_secondary, fps))))
-                        .child(
-                            div().min_w(px(cols.ops_w)).flex_none().flex().justify_end().child(
+                            .child_if(cols.arch, || {
+                                fixed_cell(cols.arch_w, sm(t.text_secondary, m.arch.as_str()).ellipsis())
+                            })
+                            .child_if(cols.actions, || {
+                                fixed_cell(
+                                    cols.actions_w,
+                                    sm(t.text_secondary, action_space_summary(&m.action_space)).ellipsis(),
+                                )
+                            })
+                            .child_if(cols.psnr, || tnum_cell(cols.psnr_w, t.text_primary, psnr))
+                            .child_if(cols.ssim, || tnum_cell(cols.ssim_w, t.text_secondary, ssim))
+                            .child_if(cols.fps, || tnum_cell(cols.fps_w, t.text_secondary, fps))
+                            .child(action_cell(
+                                cols.ops_w,
                                 hstack(space::S_1_5)
                                     .child(eval_btn)
                                     .child(f16_btn)
                                     .child(f32_btn)
                                     .child(rl_btn)
                                     .child(play_btn),
-                            ),
-                        );
+                            ));
                         ui.bind_any(
                             row_el,
                             &format!("world-model-row-{}", m.id),

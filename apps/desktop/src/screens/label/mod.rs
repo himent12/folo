@@ -15,7 +15,7 @@ mod stage;
 #[cfg(test)]
 pub(crate) use filmstrip::filmstrip_max_tiles;
 
-use folo_ui::{AnyElement, Context, Div, IntoElement, ParentElement, Styled, Window, div, px};
+use folo_ui::{AnyElement, Context, Div, IntoElement, Styled, Window, div, px};
 
 use crate::api::*;
 use crate::app::FoloApp;
@@ -27,19 +27,16 @@ pub(super) fn cls_name(classes: &[String], cls: u32) -> String {
     class_name(classes, cls as usize)
 }
 pub(super) fn class_pill(t: &Theme, idx: usize, name: &str) -> Div {
-    hstack(5.)
-        .h(px(22.))
-        .px(px(8.))
-        .rounded(px(radius::SM))
-        .bg(t.bg_active)
-        .child(div().size(px(7.)).rounded(px(2.)).bg(t.class(idx as u32)))
-        .child(xs(t.text_primary, name.to_string()))
+    hstack(5.).h(px(22.)).px(px(8.)).rounded(px(radius::SM)).bg(t.bg_active).pair(
+        div().size(px(7.)).rounded(px(2.)).bg(t.class(idx as u32)),
+        xs(t.text_primary, name.to_string()),
+    )
 }
 pub(super) fn field_sm(t: &Theme, label: &'static str, ctl: impl IntoElement) -> Div {
-    vstack(4.).child(sm(t.text_secondary, label).med()).child(ctl)
+    vstack(4.).pair(sm(t.text_secondary, label).med(), ctl)
 }
 pub(super) fn field_xs(t: &Theme, label: &'static str, ctl: impl IntoElement) -> Div {
-    vstack(4.).child(xs(t.text_secondary, label).med()).child(ctl)
+    vstack(4.).pair(xs(t.text_secondary, label).med(), ctl)
 }
 
 pub(super) fn job_status(job: &LabelJob) -> (&'static str, Tone, StatusKind) {

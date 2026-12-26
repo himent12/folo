@@ -14,10 +14,9 @@ pub mod world;
 
 use std::sync::Arc;
 
-use folo_ui::prelude::FluentBuilder;
 use folo_ui::{
-    AnyElement, Context, Div, FontWeight, IntoElement, ParentElement, RenderImage, SharedString, Styled,
-    Window, canvas, div, px,
+    AnyElement, Context, Div, IntoElement, ParentElement, RenderImage, SharedString, Styled, Window, canvas,
+    div, px,
 };
 
 use crate::api::{ApiError, ImageInfo};
@@ -62,12 +61,11 @@ pub fn detail_header(
         .pb(px(4.))
         .child(
             div()
-                .flex()
-                .flex_col()
+                .col()
                 .flex_1()
                 .gap(px(4.))
                 .min_w_0()
-                .child(div().h(px(ty::X2XL.line)).w_full().flex().items_center().min_w_0().child(title))
+                .child(div().h(px(ty::X2XL.line)).w_full().row().min_w_0().child(title))
                 .child(div().text_color(t.text_secondary).step(ty::BASE).min_w_0().child(subtitle)),
         )
         .child(
@@ -75,9 +73,8 @@ pub fn detail_header(
                 .ml_auto()
                 .min_h(px(ty::X2XL.line))
                 .min_w_0()
-                .flex()
+                .row()
                 .flex_wrap()
-                .items_center()
                 .justify_end()
                 .gap(px(8.))
                 .children(actions),
@@ -235,11 +232,9 @@ impl FoloApp {
                     .py(px(48.))
                     .child(
                         div()
-                            .flex()
-                            .gap(px(8.))
+                            .flex_gap(8.)
                             .mt(px(4.))
-                            .child(settings.h(px(size::CONTROL_LG)))
-                            .child(retry.h(px(size::CONTROL_LG))),
+                            .pair(settings.h(px(size::CONTROL_LG)), retry.h(px(size::CONTROL_LG))),
                     ),
             )
             .into_any_element()
@@ -304,7 +299,7 @@ impl FoloApp {
 /// A painted image whose pixels failed to load, marked so over its placeholder: an image glyph and,
 /// with `words` (a tile tall enough), "Image unavailable". Without the mark it reads as loading.
 pub fn unavailable_over(t: &Theme, painted: AnyElement, words: bool) -> AnyElement {
-    div().size_full().relative().child(painted).child(unavailable_mark(t, words)).into_any_element()
+    div().size_full().relative().pair(painted, unavailable_mark(t, words)).into_any_element()
 }
 
 /// The mark of [`unavailable_over`] alone, laid over its positioned parent: for a frame whose size
@@ -313,14 +308,13 @@ pub fn unavailable_mark(t: &Theme, words: bool) -> Div {
     div()
         .absolute()
         .inset_0()
-        .flex()
-        .flex_col()
+        .col()
         .items_center()
         .justify_center()
         .gap(px(4.))
         .px(px(6.))
         .child(icon("icons/image.svg", 16., t.text_tertiary))
-        .when(words, |d| d.child(text(ty::XS, t.text_tertiary).text_center().child(TILE_UNAVAILABLE)))
+        .child_if(words, || text(ty::XS, t.text_tertiary).text_center().child(TILE_UNAVAILABLE))
 }
 
 /// Paint an image with boxes filling its parent.
@@ -362,12 +356,11 @@ pub fn image_canvas(
 pub fn loading_rows(t: &Theme, id: &str, rows: usize) -> Div {
     // Shaped like the tables they stand in for: 36 px rows on hairlines, a name at the left and a
     // right-aligned number (no leading icon, which no table has).
-    div().flex().flex_col().children((0..rows).map(|i| {
+    div().col().children((0..rows).map(|i| {
         div()
             .h(px(36.))
             .px(px(16.))
-            .flex()
-            .gap(px(16.))
+            .flex_gap(16.)
             .items_center()
             .border_b_1()
             .border_color(t.line_subtle)
@@ -380,7 +373,7 @@ pub fn loading_rows(t: &Theme, id: &str, rows: usize) -> Div {
                     .child(skeleton(t, format!("{id}-b{i}"))),
             )
             .child(div().flex_1())
-            .child(div().h(px(10.)).w(px(48.)).flex_none().child(skeleton(t, format!("{id}-c{i}"))))
+            .child(div().h(px(10.)).w_fix(48.).child(skeleton(t, format!("{id}-c{i}"))))
     }))
 }
 
@@ -391,21 +384,15 @@ pub fn cell2(t: &Theme, primary: impl Into<SharedString>, secondary: impl Into<S
     div()
         .flex_1()
         .flex_basis(px(0.))
-        .flex()
-        .flex_col()
+        .col()
         .min_w_0()
-        .child(
-            text(ty::BASE, t.text_primary).font_weight(FontWeight::MEDIUM).ellipsis().child(primary.into()),
-        )
+        .child(text(ty::BASE, t.text_primary).med().ellipsis().child(primary.into()))
         .child(text(ty::SM, t.text_tertiary).ellipsis().child(secondary.into()))
 }
 
 /// Table header cell (design §2 Tables: the head row in `sm` secondary ink).
 pub fn th(t: &Theme, label: &str) -> Div {
-    text(ty::SM, t.text_secondary)
-        .font_weight(FontWeight::MEDIUM)
-        .whitespace_nowrap()
-        .child(label.to_string())
+    text(ty::SM, t.text_secondary).med().whitespace_nowrap().child(label.to_string())
 }
 
 /// Shared zero-wrapper layout, text, sorting, and control-builder helpers used across screens.
@@ -416,15 +403,14 @@ pub(crate) mod kit {
 
     use folo_ui::prelude::FluentBuilder;
     use folo_ui::{
-        AnyElement, AnyView, Context, Div, Entity, Focusable, FontWeight, Hsla, InteractiveElement,
-        IntoElement, ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div,
-        px,
+        AnyElement, AnyView, Context, Div, Entity, Focusable, Hsla, InteractiveElement, IntoElement,
+        ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div, px,
     };
 
     use crate::app::{FoloApp, act};
     use crate::controls::Btn;
-    use crate::theme::{Theme, radius, ty};
-    use crate::ui::{Ellipsis, StyledExt, Tone, empty_state, panel, text};
+    use crate::theme::{Theme, radius, size, space, ty};
+    use crate::ui::{ChildExt, Ellipsis, LayoutExt, StyledExt, Tone, empty_state, panel, text};
 
     pub trait Str: Into<SharedString> {}
     impl<T: Into<SharedString>> Str for T {}
@@ -438,64 +424,6 @@ pub(crate) mod kit {
     pub type SelOpts = Vec<(SharedString, Option<SharedString>)>;
     type Cx<'b> = Context<'b, FoloApp>;
 
-    pub trait ScreenDivExt: Styled {
-        fn col(self) -> Self {
-            self.flex().flex_col()
-        }
-        fn pad(self, p: f32) -> Self {
-            self.p(px(p))
-        }
-        fn pad_xy(self, x: f32, y: f32) -> Self {
-            self.px(px(x)).py(px(y))
-        }
-        fn rule_b(self, t: &Theme) -> Self {
-            self.border_b_1().border_color(t.line_subtle)
-        }
-        fn rule_t(self, t: &Theme) -> Self {
-            self.border_t_1().border_color(t.line_subtle)
-        }
-        fn rule_l(self, t: &Theme) -> Self {
-            self.border_l_1().border_color(t.line_subtle)
-        }
-        fn grow(self) -> Self {
-            self.flex_1().min_w_0()
-        }
-        fn grow_min0(self) -> Self {
-            self.flex_1().min_w_0()
-        }
-        fn full_min0(self) -> Self {
-            self.w_full().min_w_0()
-        }
-        fn w_fix(self, w: f32) -> Self {
-            self.w(px(w)).flex_none()
-        }
-        fn med(self) -> Self {
-            self.font_weight(FontWeight::MEDIUM)
-        }
-        fn mono(self) -> Self {
-            self.font_family(crate::theme::MONO)
-        }
-        fn nw(self) -> Self {
-            self.whitespace_nowrap()
-        }
-        fn wrap(self) -> Self {
-            self.whitespace_normal()
-        }
-        fn row_end(self) -> Self {
-            self.flex().items_center().justify_end()
-        }
-        fn row_between(self, gap: f32) -> Self {
-            self.flex().items_center().justify_between().gap(px(gap))
-        }
-        fn wrap_between(self, gap: f32) -> Self {
-            self.flex().flex_wrap().items_center().justify_between().gap(px(gap))
-        }
-        fn surface_box(self, bg: Hsla, border: Hsla, r: f32) -> Self {
-            self.rounded(px(r)).bg(bg).border_1().border_color(border)
-        }
-    }
-    impl<T: Styled> ScreenDivExt for T {}
-
     pub trait ClickBgExt: StatefulInteractiveElement + Styled {
         fn click_bg(self, t: &Theme) -> Self {
             self.cursor_pointer().hover(|s| s.bg(t.bg_hover)).active(|s| s.bg(t.bg_active))
@@ -504,29 +432,57 @@ pub(crate) mod kit {
     impl<T: StatefulInteractiveElement + Styled> ClickBgExt for T {}
 
     pub fn col() -> Div {
-        div().flex().flex_col()
+        div().col()
     }
     pub fn row(g: f32) -> Div {
-        div().flex().gap(px(g))
+        div().flex_gap(g)
     }
     pub fn vstack(g: f32) -> Div {
         col().gap(px(g))
     }
     pub fn hstack(g: f32) -> Div {
-        div().flex().items_center().gap(px(g))
+        div().row().gap(px(g))
     }
     pub fn hwrap(g: f32) -> Div {
         hstack(g).flex_wrap()
     }
     pub fn w_fix(w: f32) -> Div {
-        div().w(px(w)).flex_none()
+        div().w_fix(w)
     }
-    pub fn r_cell(w: f32, child: impl IntoElement) -> Div {
-        w_fix(w).flex().justify_end().child(child)
+    /// Right-aligned tabular numbers in a fixed column.
+    pub fn tnum_cell(width: f32, color: Hsla, value: impl Str) -> Div {
+        crate::ui::right_cell(width, sm_tnum(color, value))
     }
+
     pub fn panel_col(t: &Theme) -> Div {
-        panel(t).flex().flex_col().overflow_hidden()
+        panel(t).col().overflow_hidden()
     }
+    /// Stacked label and control used by the World and RL forms.
+    pub fn form_field(t: &Theme, label: &'static str, control: impl IntoElement) -> Div {
+        vstack(space::S_1).pair(text(ty::SM, t.text_secondary).med().child(label), control)
+    }
+
+    /// Dense header or data row aligned with inset, rounded rows.
+    pub fn dense_table_row(t: &Theme, gap: f32) -> Div {
+        hstack(gap).h(px(size::ROW_DENSE)).mx(px(space::S_1)).px(px(space::S_3)).rule_b(t)
+    }
+
+    /// Selected rows keep their highlight on hover and press.
+    pub fn selectable_row(t: &Theme, gap: f32, key: String, selected: bool) -> S {
+        let row = hstack(gap)
+            .id(SharedString::from(key))
+            .h(px(size::ROW))
+            .mx(px(space::S_1))
+            .px(px(space::S_3))
+            .rounded(px(radius::MD));
+        if selected { row.bg(t.bg_selected).cursor_pointer() } else { row.click_bg(t) }
+    }
+
+    /// Reserve a minimum width for actions without clipping their labels.
+    pub fn action_cell(min_width: f32, actions: impl IntoElement) -> Div {
+        div().min_w(px(min_width)).flex_none().flex().justify_end().child(actions)
+    }
+
     pub fn hover_bg<E: StatefulInteractiveElement + Styled>(t: &Theme, el: E) -> E {
         el.rounded(px(radius::SM)).click_bg(t)
     }
@@ -549,7 +505,7 @@ pub(crate) mod kit {
         text(ty::SM, c).min_w_0().ellipsis().child(s.into())
     }
     pub fn mono_sm(c: Hsla, s: impl Str) -> Div {
-        text(ty::SM, c).font_family(crate::theme::MONO).child(s.into())
+        text(ty::SM, c).mono().child(s.into())
     }
     pub fn xs(c: Hsla, s: impl Str) -> Div {
         text(ty::XS, c).child(s.into())
@@ -591,13 +547,12 @@ pub(crate) mod kit {
             .relative()
             .h(px(h))
             .px(px(10.))
-            .flex()
-            .items_center()
+            .row()
             .rounded(px(radius::MD))
             .bg(t.bg_raised)
             .border_1()
             .border_color(if fh.is_focused(window) { t.accent_line } else { t.line_control })
-            .when(mono, |d| d.font_family(crate::theme::MONO))
+            .when(mono, |d| d.mono())
             .text_size(px(ty::SM.size))
             .when(ring, |d| d.child(crate::app::focus_ring(t, radius::MD)))
             .child(input)
