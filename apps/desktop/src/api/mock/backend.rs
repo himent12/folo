@@ -476,7 +476,9 @@ impl Backend for MockBackend {
 
     fn model_arch(&self, id: &str) -> ApiResult<Option<String>> {
         self.check()?;
-        Ok(self.model_archs.lock().unwrap().get(id).cloned())
+        let arch = self.model_archs.lock().unwrap().get(id).cloned();
+        self.hold_point(&format!("model_arch {id}"));
+        Ok(arch)
     }
     fn known_archs(
         &self,

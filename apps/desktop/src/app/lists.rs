@@ -28,6 +28,7 @@ pub struct ListTickets {
     installed: [u64; 3],
     changed: [u64; 3],
     model_reports: std::collections::HashMap<String, u64>,
+    arch_probes: std::collections::HashMap<(bool, String), u64>,
     detail_installed: std::collections::HashMap<String, u64>,
     detail_in_flight: std::collections::HashMap<String, u64>,
     in_flight: [Vec<u64>; 3],
@@ -54,6 +55,25 @@ impl ListTickets {
     /// Whether a result still belongs to the checkpoint in the model list.
     pub(super) fn model_report_current(&self, id: &str, ticket: u64) -> bool {
         self.model_reports.get(id) == Some(&ticket)
+    }
+    /// Starts an architecture probe ticket for a model (`is_run = false`) or run (`is_run = true`).
+    pub(super) fn start_arch_probe(&mut self, is_run: bool, id: &str) -> u64 {
+        let ticket = self.ask();
+        self.arch_probes.insert((is_run, id.to_string()), ticket);
+        ticket
+    }
+    /// Consumes an architecture probe ticket if it is still the active probe for `(is_run, id)`.
+    pub(super) fn finish_arch_probe(&mut self, is_run: bool, id: &str, ticket: u64) -> bool {
+        let key = (is_run, id.to_string());
+        if self.arch_probes.get(&key) == Some(&ticket) {
+            self.arch_probes.remove(&key);
+            true
+        } else {
+            false
+        }
+    }
+    pub(super) fn forget_arch_probe(&mut self, is_run: bool, id: &str) {
+        self.arch_probes.remove(&(is_run, id.to_string()));
     }
     pub fn start_detail(&mut self, id: &str) -> u64 {
         let ticket = self.ask();
@@ -119,6 +139,10 @@ impl ListTickets {
         self.retrying[list as usize] = 0;
         if list == List::Models {
             self.model_reports.clear();
+            self.arch_probes.retain(|(is_run, _), _| *is_run);
+        }
+        if list == List::Runs {
+            self.arch_probes.retain(|(is_run, _), _| !*is_run);
         }
         if list == List::Datasets {
             self.detail_installed.clear();
@@ -359,9 +383,25 @@ impl FoloApp {
         }
     }
 
+    fn evict_model_arch(&mut self, id: &str, prev_run: Option<&str>, next_run: Option<&str>) {
+        self.store.model_archs.remove(id);
+        self.store.probed_model_archs.remove(id);
+        self.store.probing_model_archs.remove(id);
+        self.list_tickets.forget_arch_probe(false, id);
+        self.store.api.forget_model_arch(id, prev_run);
+        if next_run != prev_run {
+            self.store.api.forget_model_arch(id, next_run);
+        }
+        for rid in [prev_run, next_run].into_iter().flatten() {
+            self.store.run_archs.remove(rid);
+            self.store.probed_run_archs.remove(rid);
+            self.store.probing_run_archs.remove(rid);
+            self.list_tickets.forget_arch_probe(true, rid);
+        }
+    }
+
     fn install_models(&mut self, mut models: Vec<Model>, cx: &mut Context<Self>) {
         models.sort_by(|a, b| b.created.cmp(&a.created));
-        self.store.sync_known_archs();
         if self.store.models.ready() != Some(&models) {
             for (id, name) in gone_from(self.store.models.ready(), &models, |m| (&m.id, &m.name)) {
                 self.removed_elsewhere(&id, name, cx);
@@ -375,15 +415,47 @@ impl FoloApp {
             self.store.evals.retain(|id, _| unchanged(id));
             self.store.calibrations.retain(|id, _| unchanged(id));
             self.list_tickets.model_reports.retain(|id, _| unchanged(id));
-            let replaced = self
+            if let Some(prev_models) = old {
+                let stale_models: Vec<(String, Option<String>, Option<String>)> = prev_models
+                    .iter()
+                    .filter(|prev| !models.contains(prev))
+                    .map(|prev| {
+                        let next_run = models.iter().find(|m| m.id == prev.id).and_then(|m| m.run_id.clone());
+                        (prev.id.clone(), prev.run_id.clone(), next_run)
+                    })
+                    .collect();
+                let new_ids: Vec<String> = models
+                    .iter()
+                    .filter(|m| !prev_models.iter().any(|p| p.id == m.id))
+                    .map(|m| m.id.clone())
+                    .collect();
+                for (id, prev_run, next_run) in stale_models {
+                    self.evict_model_arch(&id, prev_run.as_deref(), next_run.as_deref());
+                }
+                for id in new_ids {
+                    if !self.store.model_archs.contains_key(&id) {
+                        self.store.probed_model_archs.remove(&id);
+                    }
+                }
+            }
+            let replaced_a = self
                 .play_shown_model()
                 .filter(|prev| models.iter().any(|m| m.id == prev.id && m != *prev))
                 .map(|prev| prev.classes.clone());
+            let replaced_b = self
+                .play_shown_model_b()
+                .is_some_and(|prev| models.iter().any(|m| m.id == prev.id && m != prev));
+            self.store.sync_known_archs();
             self.store.models = Load::Ready(models);
-            if let Some(classes) = replaced {
+            if replaced_b {
+                self.refresh_play_checkpoint_b(replaced_a.is_none(), cx);
+            }
+            if let Some(classes) = replaced_a {
                 self.refresh_play_checkpoint(classes, cx);
             }
             self.close_menus();
+        } else {
+            self.store.sync_known_archs();
         }
         self.probe_missing_model_archs(cx);
         self.reconcile_play_model(cx);
@@ -412,11 +484,13 @@ impl FoloApp {
         &mut self,
         is_run: bool,
         probe_gen: u64,
+        ticket: u64,
         id: String,
         r: ApiResult<Option<ModelArch>>,
         cx: &mut Context<Self>,
     ) {
-        if self.store.arch_probe_gen != probe_gen {
+        if self.store.arch_probe_gen != probe_gen || !self.list_tickets.finish_arch_probe(is_run, &id, ticket)
+        {
             return;
         }
         let (probing, probed) = if is_run {
@@ -457,11 +531,12 @@ impl FoloApp {
             return;
         }
         self.store.probing_model_archs.insert(id.to_string());
+        let ticket = self.list_tickets.start_arch_probe(false, id);
         let (probe_gen, id, mid) = (self.store.arch_probe_gen, id.to_string(), id.to_string());
         self.fetch(
             cx,
             move |api| api.model_arch(&mid).map(|o| o.as_deref().and_then(ModelArch::parse)),
-            move |this, r, cx| this.finish_arch_probe(false, probe_gen, id, r, cx),
+            move |this, r, cx| this.finish_arch_probe(false, probe_gen, ticket, id, r, cx),
         );
     }
 
@@ -543,11 +618,12 @@ impl FoloApp {
             if !self.store.probing_run_archs.insert(rid.clone()) {
                 continue;
             }
+            let ticket = self.list_tickets.start_arch_probe(true, &rid);
             let (probe_gen, key) = (self.store.arch_probe_gen, rid.clone());
             self.fetch(
                 cx,
                 move |api| api.run_cli(&rid).map(|c| ModelArch::from_cli_argv(&c.argv)),
-                move |this, r, cx| this.finish_arch_probe(true, probe_gen, key, r, cx),
+                move |this, r, cx| this.finish_arch_probe(true, probe_gen, ticket, key, r, cx),
             );
         }
     }

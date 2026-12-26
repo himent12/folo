@@ -694,3 +694,183 @@ fn playground_compare_ab_shortcuts_lifecycle_freshness_drag_pan_and_exports() {
     assert!(vc["comparison"]["count_b"].is_number());
     assert!(vc["a"]["detections"].is_array() && vc["b"]["detections"].is_array());
 }
+
+#[test]
+fn replacement_model_b_refreshes_compare_and_rejects_old_predictions() {
+    let (api, mut h) = AppHarness::open_mock();
+    h.nav(Route::Playground);
+    h.act_settle(|t, cx| t.play_dataset_image("ds_3b91", "img_03417", cx));
+    h.set_play_compare(true);
+    let (id_a, id_b, seq_a0, renamed_classes) = h.read(|t| {
+        assert!(t.play_ready() && t.play_b_ready() && t.pred_a_is_fresh() && t.pred_b_is_fresh());
+        let id_a = t.play_model.clone().unwrap();
+        let id_b = t.play_compare.model_b.clone().unwrap();
+        assert_ne!(id_a, id_b);
+        let n = t.store.model(&id_b).unwrap().classes.len().max(1);
+        let renamed: Vec<String> = (0..n).map(|i| format!("replaced_cls_{i}")).collect();
+        (id_a, id_b, t.play_pred_seq, renamed)
+    });
+
+    let old_b = h.hold_step(&api, "predict", |t, _, cx| t.run_predict_b(cx));
+    let replacement = Arc::new(crate::api::mock::MockBackend::new(4200, true).with_model_mut(&id_b, |m| {
+        m.bytes += 1;
+        m.run_id = Some("run_replaced_b".into());
+        m.classes = renamed_classes.clone();
+    }));
+    h.step_cx(1, |t, cx| {
+        t.store.api = replacement;
+        t.refresh_lists(cx);
+    });
+    h.step_read(1, |t| {
+        assert_eq!(t.play_model.as_deref(), Some(id_a.as_str()));
+        assert_eq!(t.play_pred_seq, seq_a0);
+        assert_eq!(t.play_compare.model_b_run.as_deref(), Some("run_replaced_b"));
+        assert!(t.pred_b_is_fresh() && !t.play_compare.pred_b_pending);
+        let boxes = &t.play_compare.pred_b.ready().unwrap().boxes;
+        assert!(!boxes.is_empty() && boxes.iter().all(|b| b.name.starts_with("replaced_cls_")));
+    });
+    h.release_settle(old_b);
+    h.read(|t| {
+        let boxes = &t.play_compare.pred_b.ready().unwrap().boxes;
+        assert!(!boxes.is_empty() && boxes.iter().all(|b| b.name.starts_with("replaced_cls_")));
+    });
+
+    // Replacing Model B while Compare is off still updates model_b_run and clears stale pred_b.
+    h.set_play_compare(false);
+    let replacement2 = Arc::new(crate::api::mock::MockBackend::new(4200, true).with_model_mut(&id_b, |m| {
+        m.bytes += 2;
+        m.run_id = Some("run_replaced_b2".into());
+    }));
+    h.mutate(|t| t.store.api = replacement2);
+    h.refresh_lists();
+    h.settle();
+    h.read(|t| {
+        assert_eq!(t.play_compare.model_b_run.as_deref(), Some("run_replaced_b2"));
+        assert!(matches!(t.play_compare.pred_b, Load::Idle) && !t.play_compare.pred_b_pending);
+    });
+}
+
+#[test]
+fn replacement_checkpoint_remaps_or_clears_play_class_on_class_list_change() {
+    let mut h = AppHarness::open();
+    h.nav(Route::Playground);
+    h.act_settle(|t, cx| t.play_dataset_image("ds_3b91", "img_03417", cx));
+    let (id, classes) = h.read(|t| {
+        let id = t.play_model.clone().unwrap();
+        let classes = t.store.model(&id).unwrap().classes.clone();
+        assert!(classes.len() >= 2);
+        (id, classes)
+    });
+    let chosen_name = classes[1].clone();
+    let mut reordered = classes.clone();
+    reordered.rotate_left(1);
+    let expected_idx = reordered.iter().position(|c| c == &chosen_name).unwrap() as u32;
+    assert_ne!(expected_idx, 1);
+
+    h.mutate(|t| {
+        t.play_class = Some(1);
+        t.store.api = Arc::new(
+            crate::api::mock::MockBackend::new(4200, true)
+                .with_model_mut(&id, |m| m.classes = reordered.clone()),
+        );
+    });
+    h.refresh_lists();
+    h.settle();
+    h.check(|t| t.play_class == Some(expected_idx));
+
+    let shrunk = vec![classes[0].clone()];
+    assert!(!shrunk.contains(&chosen_name));
+    h.mutate(|t| {
+        t.store.api = Arc::new(
+            crate::api::mock::MockBackend::new(4200, true)
+                .with_model_mut(&id, |m| m.classes = shrunk.clone()),
+        );
+    });
+    h.refresh_lists();
+    h.settle();
+    h.check(|t| t.play_class.is_none());
+}
+
+#[test]
+fn replacement_checkpoint_updates_active_playground_and_rejects_old_predictions() {
+    let (api, mut h) = AppHarness::open_mock();
+    let id = "m_31aa";
+    h.nav(Route::Model(id.into()));
+    h.activate_settle("pr-calibrate-thresholds");
+    h.activate_settle("pr-open-playground");
+    h.act_settle(|t, cx| t.play_dataset_image("ds_3b91", "img_03417", cx));
+    let mut metrics = h.read(|t| {
+        assert!(t.play_ready() && t.play_model_is(id));
+        assert_eq!(t.play_conf, 0.464);
+        assert_eq!(t.play_thresholds.per_class.len(), 3);
+        t.store.model(id).unwrap().metrics.unwrap()
+    });
+    // Refresh another entry while Playground is open. Keep this model's cutoffs.
+    h.mutate(|t| t.model_item_mut("m_31ab").bytes += 1);
+    h.refresh_lists();
+    h.settle();
+    h.check(|t| t.play_conf == 0.464 && t.play_thresholds.per_class.len() == 3);
+    metrics.best_f1_conf = Some(0.61);
+    let replacement =
+        Arc::new(crate::api::mock::MockBackend::new(4200, true).with_model_metrics(id, metrics));
+    let old = h.hold_step(&api, "predict", |t, _, cx| t.run_predict(cx));
+    h.step_cx(1, |t, cx| {
+        t.store.api = replacement;
+        t.refresh_lists(cx);
+    });
+    h.step_read(1, |t| {
+        assert!(!t.store.calibrations.contains_key(id));
+        assert_eq!(t.play_conf, 0.61);
+        assert!(t.play_thresholds.per_class.is_empty());
+        assert!(t.play_thresholds.import_note.is_none());
+        assert!(t.play_ready() && !t.play_pred_pending);
+    });
+    h.release_settle(old);
+    h.check(|t| t.play_compare.pred_a_meta.as_ref().unwrap().per_class_conf.is_empty());
+
+    metrics.best_f1_conf = None;
+    h.mutate(|t| {
+        t.store.api =
+            Arc::new(crate::api::mock::MockBackend::new(4200, true).with_model_metrics(id, metrics));
+    });
+    h.refresh_lists();
+    h.check(|t| t.play_conf == 0.25);
+}
+
+#[test]
+fn replacement_checkpoint_preserves_manual_and_imported_playground_cutoffs() {
+    let id = "m_31aa";
+    let mut h = AppHarness::open();
+    h.nav(Route::Model(id.into()));
+    h.activate_settle("pr-calibrate-thresholds");
+    h.activate_settle("pr-open-playground");
+    h.act_settle(|t, cx| {
+        t.set_play_conf(0.7, cx);
+        let original = t.play_thresholds.per_class[&1];
+        t.set_play_class_conf(1, 0.75, cx);
+        t.set_play_class_conf(1, original, cx);
+        t.model_item_mut(id).bytes += 1;
+    });
+    h.refresh_lists();
+    h.settle();
+    h.read(|t| {
+        assert_eq!(t.play_conf, 0.7);
+        assert_eq!(t.play_thresholds.per_class, [(1, 0.509)].into());
+    });
+
+    // A JSON import is an explicit choice even when it matches the old calibration exactly.
+    h.nav(Route::Model(id.into()));
+    h.activate_settle("pr-calibrate-thresholds");
+    h.activate_settle("pr-open-playground");
+    h.act_settle(|t, cx| {
+        let (json, _, _) = t.build_play_thresholds_export().unwrap();
+        assert!(t.apply_play_thresholds_json(&json, cx));
+        let mut metrics = t.store.model(id).unwrap().metrics.unwrap();
+        metrics.best_f1_conf = Some(0.61);
+        t.store.api =
+            Arc::new(crate::api::mock::MockBackend::new(4200, true).with_model_metrics(id, metrics));
+    });
+    h.refresh_lists();
+    h.settle();
+    h.check(|t| t.play_conf == 0.464 && t.play_thresholds.per_class.len() == 3);
+}

@@ -85,6 +85,11 @@ impl FoloApp {
 
     fn retry_list_reset(&mut self, list: List, cx: &mut Context<Self>) {
         self.list_tickets.restart(list);
+        match list {
+            List::Models => self.store.probing_model_archs.clear(),
+            List::Runs => self.store.probing_run_archs.clear(),
+            List::Datasets => {}
+        }
         self.set_list_idle(list);
         self.ensure_core(cx);
         cx.notify();

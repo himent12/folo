@@ -892,80 +892,61 @@ fn replacement_checkpoint_rejects_old_evaluation_and_calibration_in_flight() {
 }
 
 #[test]
-fn replacement_checkpoint_updates_active_playground_and_rejects_old_predictions() {
-    let (api, mut h) = AppHarness::open_mock();
+fn replacement_checkpoint_invalidates_arch_cache_and_rejects_stale_probes() {
     let id = "m_31aa";
-    h.nav(Route::Model(id.into()));
-    h.activate_settle("pr-calibrate-thresholds");
-    h.activate_settle("pr-open-playground");
-    h.act_settle(|t, cx| t.play_dataset_image("ds_3b91", "img_03417", cx));
-    let mut metrics = h.read(|t| {
-        assert!(t.play_ready() && t.play_model_is(id));
-        assert_eq!(t.play_conf, 0.464);
-        assert_eq!(t.play_thresholds.per_class.len(), 3);
-        t.store.model(id).unwrap().metrics.unwrap()
+    let old_api = Arc::new(MockBackend::new(4200, true).with_model_arch(id, Some("folo2-s")));
+    let mut h = AppHarness::open_with(old_api.clone());
+    h.read(|t| {
+        assert_eq!(t.store.model_arch(t.store.model(id).unwrap()), ModelArch::v2(Arch::S));
     });
-    // Refresh another entry while Playground is open. Keep this model's cutoffs.
-    h.mutate(|t| t.model_item_mut("m_31ab").bytes += 1);
-    h.refresh_lists();
-    h.settle();
-    h.check(|t| t.play_conf == 0.464 && t.play_thresholds.per_class.len() == 3);
-    metrics.best_f1_conf = Some(0.61);
-    let replacement = Arc::new(MockBackend::new(4200, true).with_model_metrics(id, metrics));
-    let old = h.hold_step(&api, "predict", |t, _, cx| t.run_predict(cx));
-    h.step_cx(1, |t, cx| {
-        t.store.api = replacement;
+    let old_probe = h.hold_step(&old_api, "model_arch m_31aa", |t, _, cx| {
+        t.server_mode = ServerMode::Local;
+        t.store.model_archs.remove(id);
+        t.store.probed_model_archs.remove(id);
+        t.probe_model_arch(id, cx);
+    });
+    let replacement =
+        Arc::new(MockBackend::new(4200, true).with_model_mut(id, |m| m.bytes += 1).with_model_arch(id, None));
+    let fresh_probe = replacement.hold("model_arch m_31aa");
+    h.step_cx(2, |t, cx| {
+        t.store.api = replacement.clone();
         t.refresh_lists(cx);
     });
+    fresh_probe.wait_held();
+    h.step_read(2, |t| {
+        assert!(!t.store.model_archs.contains_key(id) && !t.store.probed_model_archs.contains(id));
+        assert!(t.store.probing_model_archs.contains(id));
+        assert_eq!(t.store.model_arch(t.store.model("m_7c12").unwrap()), ModelArch::v2(Arch::N));
+    });
+    drop(old_probe);
+    h.app.run_until_held(1);
     h.step_read(1, |t| {
-        assert!(!t.store.calibrations.contains_key(id));
-        assert_eq!(t.play_conf, 0.61);
-        assert!(t.play_thresholds.per_class.is_empty());
-        assert!(t.play_thresholds.import_note.is_none());
-        assert!(t.play_ready() && !t.play_pred_pending);
+        assert!(!t.store.model_archs.contains_key(id) && !t.store.probed_model_archs.contains(id));
+        assert!(t.store.probing_model_archs.contains(id));
     });
-    h.release_settle(old);
-    h.check(|t| t.play_compare.pred_a_meta.as_ref().unwrap().per_class_conf.is_empty());
-
-    metrics.best_f1_conf = None;
-    h.mutate(|t| t.store.api = Arc::new(MockBackend::new(4200, true).with_model_metrics(id, metrics)));
-    h.refresh_lists();
-    h.check(|t| t.play_conf == 0.25);
-}
-
-#[test]
-fn replacement_checkpoint_preserves_manual_and_imported_playground_cutoffs() {
-    let id = "m_31aa";
-    let mut h = AppHarness::open();
-    h.nav(Route::Model(id.into()));
-    h.activate_settle("pr-calibrate-thresholds");
-    h.activate_settle("pr-open-playground");
-    h.act_settle(|t, cx| {
-        t.set_play_conf(0.7, cx);
-        let original = t.play_thresholds.per_class[&1];
-        t.set_play_class_conf(1, 0.75, cx);
-        t.set_play_class_conf(1, original, cx);
-        t.model_item_mut(id).bytes += 1;
+    h.release(fresh_probe);
+    h.read(|t| {
+        assert!(!t.store.probing_model_archs.contains(id) && t.store.probed_model_archs.contains(id));
+        assert_eq!(t.store.model_arch(t.store.model(id).unwrap()), ModelArch::v1(Arch::N));
     });
+    // A late run_cli answer must not override a directly probed model arch.
+    h.mutate(|t| t.store.note_run_arch("run_52e8", ModelArch::v2(Arch::L)));
+    h.read(|t| assert_eq!(t.store.model_arch(t.store.model(id).unwrap()), ModelArch::v1(Arch::N)));
+
+    // Replacing a probed v1 checkpoint with a v2 checkpoint updates its arch, and replacing a
+    // run-backed v2 checkpoint (`m_7c12`) with v1 clears both model and run arch caches.
+    let v2_api = Arc::new(
+        MockBackend::new(4200, true)
+            .with_model_mut(id, |m| m.bytes += 2)
+            .with_model_arch(id, Some("folo2-m"))
+            .with_model_mut("m_7c12", |m| m.bytes += 1)
+            .with_model_arch("m_7c12", None),
+    );
+    h.mutate(|t| t.store.api = v2_api);
     h.refresh_lists();
     h.settle();
     h.read(|t| {
-        assert_eq!(t.play_conf, 0.7);
-        assert_eq!(t.play_thresholds.per_class, [(1, 0.509)].into());
+        assert_eq!(t.store.model_arch(t.store.model(id).unwrap()), ModelArch::v2(Arch::M));
+        assert_eq!(t.store.model_arch(t.store.model("m_7c12").unwrap()), ModelArch::v1(Arch::N));
     });
-
-    // A JSON import is an explicit choice even when it matches the old calibration exactly.
-    h.nav(Route::Model(id.into()));
-    h.activate_settle("pr-calibrate-thresholds");
-    h.activate_settle("pr-open-playground");
-    h.act_settle(|t, cx| {
-        let (json, _, _) = t.build_play_thresholds_export().unwrap();
-        assert!(t.apply_play_thresholds_json(&json, cx));
-        let mut metrics = t.store.model(id).unwrap().metrics.unwrap();
-        metrics.best_f1_conf = Some(0.61);
-        t.store.api = Arc::new(MockBackend::new(4200, true).with_model_metrics(id, metrics));
-    });
-    h.refresh_lists();
-    h.settle();
-    h.check(|t| t.play_conf == 0.464 && t.play_thresholds.per_class.len() == 3);
 }

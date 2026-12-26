@@ -107,6 +107,10 @@ impl FoloApp {
         if previous_classes != model.classes {
             thresholds.per_class =
                 map_per_class_to_classes(&thresholds.per_class, &previous_classes, &model.classes);
+            self.play_class = self.play_class.and_then(|cid| {
+                let name = previous_classes.get(cid as usize)?;
+                model.classes.iter().position(|c| c == name).map(|i| i as u32)
+            });
         }
         self.play_profile.clear();
         self.refresh_play_inference(cx);
