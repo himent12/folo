@@ -10,26 +10,32 @@ use serde_json::{Value, json};
 
 use super::find;
 use super::tests::harness::{
-    LoopbackServer, call_code as code, call_err as err, call_ok as ok, json_merge, mock_mcp, opts, proxy_mcp,
-    proxy_mcp_features, real_mcp, spawn_canned_http, synth_dataset,
+    LoopbackServer, assert_fields, call_code as code, call_err as err, call_ok as ok, json_merge, mock_mcp,
+    opts, proxy_mcp, proxy_mcp_features, read_only_mock, real_mcp, spawn_canned_http,
 };
-use crate::Options;
 use crate::errors::Error;
 use crate::proxy::HttpStore;
 use crate::server::FoloMcp;
 
-fn store(home: &Path) -> (Arc<RealStore>, String) {
-    let store = Arc::new(RealStore::open(home.to_path_buf()).device("cpu"));
-    let ds = synth_dataset(&store, "shapes", 20, &["circle", "square"], 3);
-    (store, ds.id)
+use crate::test_support::{Defer, TestHttp, open_entry, send_json, shapes_store};
+
+fn truth_line(im: &folo_api::BenchImage, score: f64, haze: bool) -> String {
+    let boxes: Vec<_> = im
+        .boxes
+        .iter()
+        .map(|b| json!({ "class": b.class, "score": score, "x1": b.x1, "y1": b.y1, "x2": b.x2, "y2": b.y2 }))
+        .collect();
+    if haze {
+        json!({ "image": im.id, "condition": "haze", "severity": 2, "boxes": boxes })
+    } else {
+        json!({ "image": im.id, "boxes": boxes })
+    }
+    .to_string()
 }
 
 fn truth_lines(store: &RealStore, id: &str, score: f64) -> (Vec<folo_api::BenchImage>, Vec<String>) {
     let imgs = store.benches().unwrap().images(id, 0, 1000, None).unwrap().images;
-    let lines = imgs.iter().map(|im| {
-        let boxes: Vec<Value> = im.boxes.iter().map(|b| json!({ "class": b.class, "score": score, "x1": b.x1, "y1": b.y1, "x2": b.x2, "y2": b.y2 })).collect();
-        json!({ "image": im.id, "boxes": boxes }).to_string()
-    }).collect();
+    let lines = imgs.iter().map(|im| truth_line(im, score, false)).collect();
     (imgs, lines)
 }
 
@@ -48,7 +54,7 @@ async fn journey(s: &FoloMcp, store: &RealStore, dataset: &str, home: &Path) {
     let made =
         ok(s, "create_benchmark", json!({ "name": "shapes", "dataset_id": dataset, "plan": plan })).await;
     let b = made["id"].as_str().unwrap().to_string();
-    assert_eq!((&made["images"], &made["conditions"]), (&json!(4), &json!(1)));
+    assert_fields(&made, json!({ "images": 4, "conditions": 1 }));
 
     std::fs::write(home.join("truth.jsonl"), truth_lines(store, &b, 0.9).1.join("\n")).unwrap();
     let pred =
@@ -59,7 +65,7 @@ async fn journey(s: &FoloMcp, store: &RealStore, dataset: &str, home: &Path) {
         "invalid_arguments"
     );
     let started = ok(s, "start_bench_entry", pred(json!({ "name": "truth" }))).await;
-    assert_eq!((&started["status"], &started["done"]), (&json!("done"), &json!(4)));
+    assert_fields(&started, json!({ "status": "done", "done": 4 }));
     let ids = json!({ "benchmark_id": b, "entry_id": started["entry_id"].as_str().unwrap() });
     let entry = ok(s, "bench_entry", ids.clone()).await;
     assert_eq!(
@@ -85,14 +91,8 @@ async fn journey(s: &FoloMcp, store: &RealStore, dataset: &str, home: &Path) {
 
     let shown = ok(s, "get_benchmark", json!({ "benchmark_id": b })).await;
     assert_eq!(shown["leaderboard"][0]["images"], entry["images"]);
-    assert_eq!(
-        (
-            shown["leaderboard"].as_array().unwrap().len(),
-            &shown["leaderboard"][0]["name"],
-            &shown["leaderboard"][0]["stale"]
-        ),
-        (1, &json!("truth"), &json!(false))
-    );
+    assert_eq!(shown["leaderboard"].as_array().unwrap().len(), 1);
+    assert_fields(&shown["leaderboard"][0], json!({ "name": "truth", "stale": false }));
     assert_eq!(ok(s, "list_benchmarks", json!({})).await["items"][0]["entries"], 1);
     assert_eq!(ok(s, "delete_benchmark", json!({ "benchmark_id": b })).await["deleted"], true);
     let e = err(s, "get_benchmark", json!({ "benchmark_id": b })).await;
@@ -104,7 +104,7 @@ async fn journey(s: &FoloMcp, store: &RealStore, dataset: &str, home: &Path) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn benchmarks_in_process_proxy_and_mock() {
     let home = TestDir::new("mcp-bench");
-    let (store, dataset) = store(&home.join("server"));
+    let (store, dataset) = shapes_store(&home.join("server"));
     journey(&real_mcp(&store, &home.join("server"), false), &store, &dataset, &home.join("server")).await;
 
     let srv = LoopbackServer::start(store.clone()).await;
@@ -260,25 +260,12 @@ async fn a_confined_session_refuses_the_benchmark_tools() {
     }
     assert!(canary.is_dir());
     built.shutdown_store().await;
-    let both = FoloMcp::new(
-        Arc::new(folo_server::MockStore::new()),
-        None,
-        Options { read_only: true, ..confined() },
-    );
+    let (_, both) = read_only_mock(home.path(), true);
     assert_eq!(
         code(&both, "create_benchmark", json!({ "name": "x", "dataset_id": "ds_1" })).await,
         "read_only"
     );
     assert_eq!(code(&both, "get_benchmark", bench).await, "not_supported");
-}
-
-struct Defer<F: FnOnce()>(Option<F>);
-impl<F: FnOnce()> Drop for Defer<F> {
-    fn drop(&mut self) {
-        if let Some(f) = self.0.take() {
-            f();
-        }
-    }
 }
 
 fn bounded<T: Send>(call: impl FnOnce() -> T + Send, release: impl FnOnce()) -> T {
@@ -305,9 +292,8 @@ fn bounded<T: Send>(call: impl FnOnce() -> T + Send, release: impl FnOnce()) -> 
 
 #[test]
 fn bench_entry_wait_handles_deadlines_disconnects_and_early_completion() {
-    use folo_api::{BenchContestantSpec, BenchEntryStatus, BenchPrediction, CreateBench, StartBenchEntry};
-    use std::io::{BufRead, Write};
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+    use folo_api::{BenchEntryStatus, BenchPrediction, CreateBench};
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     use std::time::{Duration, Instant};
 
     // Unresponsive server terminates by grace period.
@@ -340,7 +326,7 @@ fn bench_entry_wait_handles_deadlines_disconnects_and_early_completion() {
 
     // In-process wait (0s and 1s) + fake HTTP early completion.
     let home = TestDir::new("mcp-bench-wait");
-    let (store, dataset) = store(home.path());
+    let (store, dataset) = shapes_store(home.path());
     let _shutdown = Defer(Some(|| store.shutdown()));
     let b = crate::bench::Benchmarks::Store(store.clone());
     let bench = b
@@ -363,19 +349,7 @@ fn bench_entry_wait_handles_deadlines_disconnects_and_early_completion() {
         .into_iter()
         .map(|im| BenchPrediction { image: im.id, condition: None, severity: None, boxes: vec![] })
         .collect();
-    let entry = b
-        .start_entry(
-            &bench,
-            StartBenchEntry {
-                contestant: BenchContestantSpec::External { scored: true, open: true, predictions },
-                name: Some("open".into()),
-                max_images: None,
-                conditions: None,
-            },
-        )
-        .unwrap()
-        .id;
-
+    let entry = b.start_entry(&bench, open_entry("open", predictions)).unwrap().id;
     let s = real_mcp(&store, home.path(), false);
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     let release = || {
@@ -408,50 +382,35 @@ fn bench_entry_wait_handles_deadlines_disconnects_and_early_completion() {
     let run_fake = |active: usize,
                     wait: Duration|
      -> (Result<crate::types::BenchEntryState, Error>, usize, usize, Duration) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let via = crate::bench::Benchmarks::Http(Arc::new(
-            HttpStore::new(&format!("http://{addr}"), None)
-                .assume_features(vec![folo_api::FEATURE_VISION_BENCH.into()]),
-        ));
-        let (total_reads, after_end, closing) =
-            (AtomicUsize::new(0), AtomicUsize::new(0), AtomicBool::new(false));
-        let close = || {
-            closing.store(true, Relaxed);
-            let _ = std::net::TcpStream::connect(addr);
-        };
+        let (running, stopped) = (running.clone(), stopped.clone());
+        let total_reads = Arc::new(AtomicUsize::new(0));
+        let reads = total_reads.clone();
         let t0 = Instant::now();
-        let r = std::thread::scope(|scope| {
-            scope.spawn(|| {
-                let mut reads = 0usize;
-                for mut stream in listener.incoming().flatten() {
-                    if closing.load(Relaxed) { return; }
-                    let mut head = std::io::BufReader::new(stream.try_clone().unwrap());
-                    let mut line = String::new();
-                    while head.read_line(&mut line).is_ok_and(|n| n > 0) && line != "\r\n" { line.clear(); }
-                    reads += 1;
-                    total_reads.store(reads, Relaxed);
-                    after_end.store(reads.saturating_sub(active + 1), Relaxed);
-                    let body = if reads <= active { &running } else { &stopped };
-                    let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-                }
-            });
-            let _close = Defer(Some(close));
-            bounded(
-                || {
-                    super::bench::wait_state(
-                        &via,
-                        &bench,
-                        &entry,
-                        Duration::from_millis(5),
-                        wait,
-                        Duration::from_secs(1),
-                    )
-                },
-                close,
-            )
+        let srv = TestHttp::serve(None, move |stream, _, _| {
+            let count = reads.fetch_add(1, Relaxed) + 1;
+            let body = if count <= active { &running } else { &stopped };
+            send_json(stream, "200 OK", body);
+            true
         });
-        (r, total_reads.load(Relaxed), after_end.load(Relaxed), t0.elapsed())
+        let via = crate::bench::Benchmarks::Http(Arc::new(
+            HttpStore::new(&srv.url, None).assume_features(vec![folo_api::FEATURE_VISION_BENCH.into()]),
+        ));
+        let result = bounded(
+            || {
+                super::bench::wait_state(
+                    &via,
+                    &bench,
+                    &entry,
+                    Duration::from_millis(5),
+                    wait,
+                    Duration::from_secs(1),
+                )
+            },
+            || srv.cancel(),
+        );
+        srv.finish();
+        let count = total_reads.load(Relaxed);
+        (result, count, count.saturating_sub(active + 1), t0.elapsed())
     };
     let (z_res, z_reads, _, _) = run_fake(10, Duration::ZERO);
     assert_eq!((z_res.unwrap().status, z_reads), (BenchEntryStatus::Running, 1));
@@ -553,36 +512,21 @@ async fn generated_benchmarks_compare_entries_simd_parity_and_spot_guard() {
     };
     let g1 = ok(&embedded, "create_benchmark", gen_args("gen-embedded")).await;
     let bench_id = g1["id"].as_str().unwrap().to_string();
-    assert_eq!((&g1["images"], &g1["num_classes"]), (&json!(4), &json!(2)));
+    assert_fields(&g1, json!({ "images": 4, "num_classes": 2 }));
     let d1 = ok(&embedded, "get_benchmark", json!({ "benchmark_id": bench_id })).await;
 
     // Compare two external entries (one partial, one with haze condition), self-compare, missing, and stopped.
     let (imgs, base_lines) = truth_lines(&store, &bench_id, 0.9);
     std::fs::write(home.join("base.jsonl"), base_lines.join("\n") + "\n").unwrap();
     let mut cand_lines = base_lines;
-    cand_lines.extend(imgs.iter().map(|im| {
-        let boxes: Vec<Value> = im.boxes.iter().map(|b| json!({ "class": b.class, "score": 0.95, "x1": b.x1, "y1": b.y1, "x2": b.x2, "y2": b.y2 })).collect();
-        json!({ "image": im.id, "condition": "haze", "severity": 2, "boxes": boxes }).to_string()
-    }));
+    cand_lines.extend(imgs.iter().map(|im| truth_line(im, 0.95, true)));
     std::fs::write(home.join("cand.jsonl"), cand_lines.join("\n") + "\n").unwrap();
-    let base_id = ok(
-        &embedded,
-        "start_bench_entry",
-        json!({ "benchmark_id": bench_id, "predictions_file": "base.jsonl", "name": "baseline" }),
-    )
-    .await["entry_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let cand_id = ok(
-        &embedded,
-        "start_bench_entry",
-        json!({ "benchmark_id": bench_id, "predictions_file": "cand.jsonl", "name": "candidate" }),
-    )
-    .await["entry_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let submit = async |file: &str, name: &str| {
+        let args = json!({ "benchmark_id": bench_id, "predictions_file": file, "name": name });
+        ok(&embedded, "start_bench_entry", args).await["entry_id"].as_str().unwrap().to_owned()
+    };
+    let base_id = submit("base.jsonl", "baseline").await;
+    let cand_id = submit("cand.jsonl", "candidate").await;
 
     let pair = |b: &str, c: &str| json!({ "benchmark_id": bench_id, "baseline_entry_id": b, "candidate_entry_id": c });
     let cmp_args = pair(&base_id, &cand_id);
@@ -610,24 +554,8 @@ async fn generated_benchmarks_compare_entries_simd_parity_and_spot_guard() {
         "bench_entry_not_found"
     );
 
-    let open = store
-        .benches()
-        .unwrap()
-        .start_entry(
-            &*store,
-            &bench_id,
-            folo_api::StartBenchEntry {
-                contestant: folo_api::BenchContestantSpec::External {
-                    scored: true,
-                    open: true,
-                    predictions: vec![],
-                },
-                name: Some("unfinished".into()),
-                max_images: None,
-                conditions: None,
-            },
-        )
-        .unwrap();
+    let open =
+        store.benches().unwrap().start_entry(&*store, &bench_id, open_entry("unfinished", vec![])).unwrap();
     store.benches().unwrap().stop_entry(&bench_id, &open.id).unwrap();
     let not_done = err(&embedded, "compare_bench_entries", pair(&base_id, &open.id)).await;
     let hint = not_done.body.hint.as_deref().unwrap_or("");

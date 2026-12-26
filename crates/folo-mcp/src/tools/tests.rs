@@ -13,12 +13,14 @@ use harness::*;
 
 /// Shared test helpers for MCP tool unit tests (server builders, loopback proxy, fake HTTP, call wrappers).
 pub(super) mod harness {
-    use std::io::{BufRead, Read, Write};
     use std::path::Path;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
-    use folo_server::Store;
+    pub(in crate::tools) use crate::test_support::{LoopbackServer, synth_dataset};
+    use crate::test_support::{TestHttp, send_json};
     use serde_json::Value;
 
     use crate::Options;
@@ -37,8 +39,19 @@ pub(super) mod harness {
             published_weights: None,
         }
     }
+    pub(in crate::tools) fn with_mock_store(options: Options) -> (Arc<folo_server::MockStore>, FoloMcp) {
+        let store = Arc::new(folo_server::MockStore::new());
+        let mcp = FoloMcp::new(store.clone(), None, options);
+        (store, mcp)
+    }
     pub(in crate::tools) fn mock_mcp(dir: &Path, confine: bool) -> FoloMcp {
-        FoloMcp::new(Arc::new(folo_server::MockStore::new()), None, opts(dir, confine))
+        with_mock_store(opts(dir, confine)).1
+    }
+    pub(in crate::tools) fn read_only_mock(
+        dir: &Path,
+        confine: bool,
+    ) -> (Arc<folo_server::MockStore>, FoloMcp) {
+        with_mock_store(Options { read_only: true, ..opts(dir, confine) })
     }
     pub(in crate::tools) fn real_mcp(
         store: &Arc<folo_server::RealStore>,
@@ -62,23 +75,6 @@ pub(super) mod harness {
         let feats = features.iter().map(|s| (*s).to_string()).collect();
         proxy_mcp_with(Arc::new(HttpStore::new(url, None).assume_features(feats)), dir, confine)
     }
-    pub(in crate::tools) fn synth_dataset(
-        store: &folo_server::RealStore,
-        name: &str,
-        images: u64,
-        classes: &[&str],
-        seed: u64,
-    ) -> folo_api::Dataset {
-        store
-            .create_synthetic(folo_api::SyntheticDataset {
-                name: name.into(),
-                images,
-                classes: classes.iter().map(|c| (*c).into()).collect(),
-                imgsz: 64,
-                seed,
-            })
-            .unwrap()
-    }
     pub(in crate::tools) fn json_merge(mut base: Value, extra: Value) -> Value {
         base.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         base
@@ -99,39 +95,16 @@ pub(super) mod harness {
         call_err(s, tool, args).await.body.code
     }
 
-    /// Loopback `folo_server::Server` for proxy-mode tests.
-    pub(in crate::tools) struct LoopbackServer {
-        pub url: String,
-        stop: Option<tokio::sync::oneshot::Sender<()>>,
-        task: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
+    pub(in crate::tools) async fn expect_code(s: &FoloMcp, tool: &str, args: Value, want: &str) {
+        let error = call_err(s, tool, args).await;
+        assert_eq!(error.body.code, want, "{tool}: {}", error.body.message);
     }
-    impl LoopbackServer {
-        pub async fn start(store: Arc<dyn Store>) -> Self {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let url = format!("http://{}", listener.local_addr().unwrap());
-            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-            let task = tokio::spawn(folo_server::Server::new(store, Default::default()).serve(
-                listener,
-                async move {
-                    let _ = stopped.await;
-                },
-            ));
-            Self { url, stop: Some(stop), task: Some(task) }
-        }
-        pub async fn shutdown(mut self) {
-            if let Some(tx) = self.stop.take() {
-                let _ = tx.send(());
-            }
-            if let Some(task) = self.task.take() {
-                task.await.unwrap().unwrap();
-            }
-        }
-    }
-    impl Drop for LoopbackServer {
-        fn drop(&mut self) {
-            if let Some(tx) = self.stop.take() {
-                let _ = tx.send(());
-            }
+
+    /// Check just the named fields, comparing each value exactly (including arrays and nulls).
+    #[track_caller]
+    pub(in crate::tools) fn assert_fields(actual: &Value, expected: Value) {
+        for (key, value) in expected.as_object().unwrap() {
+            assert_eq!(actual.get(key), Some(value), "field {key} in {actual}");
         }
     }
 
@@ -164,27 +137,18 @@ pub(super) mod harness {
         }
     }
 
-    /// Cancellable one-shot HTTP server serving sequential `(status, json_body)` responses on a background thread.
+    /// Strict one-shot script. Keep the complete wire requests for legacy payload checks.
     pub(in crate::tools) struct CannedHttp {
         pub url: String,
-        addr: std::net::SocketAddr,
+        server: TestHttp,
         expected: usize,
-        stop: Arc<AtomicBool>,
-        served: Arc<AtomicUsize>,
-        handle: Option<std::thread::JoinHandle<Vec<String>>>,
+        requests: Arc<Mutex<Vec<String>>>,
     }
+
     impl CannedHttp {
-        fn cancel_and_join(&mut self) -> Option<std::thread::Result<Vec<String>>> {
-            let handle = self.handle.take()?;
-            self.stop.store(true, Ordering::SeqCst);
-            if self.served.load(Ordering::SeqCst) < self.expected {
-                let _ =
-                    std::net::TcpStream::connect_timeout(&self.addr, std::time::Duration::from_millis(200));
-            }
-            Some(handle.join())
-        }
-        pub fn finish(mut self) -> Vec<String> {
-            let reqs = self.cancel_and_join().expect("CannedHttp handle missing").unwrap();
+        pub fn finish(self) -> Vec<String> {
+            self.server.finish();
+            let reqs = Arc::try_unwrap(self.requests).unwrap().into_inner().unwrap();
             assert_eq!(
                 reqs.len(),
                 self.expected,
@@ -195,63 +159,20 @@ pub(super) mod harness {
             reqs
         }
     }
-    impl Drop for CannedHttp {
-        fn drop(&mut self) {
-            let _ = self.cancel_and_join();
-        }
-    }
 
     pub(in crate::tools) fn spawn_canned_http(responses: Vec<(&'static str, String)>) -> CannedHttp {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (expected, stop, served) =
-            (responses.len(), Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
-        let (stop_bg, served_bg) = (Arc::clone(&stop), Arc::clone(&served));
-        let handle = std::thread::spawn(move || {
-            let mut requests = Vec::with_capacity(responses.len());
-            for (status, body) in responses {
-                if stop_bg.load(Ordering::SeqCst) {
-                    break;
-                }
-                let Ok((mut stream, _)) = listener.accept() else { break };
-                if stop_bg.load(Ordering::SeqCst) {
-                    break;
-                }
-                let t = Some(std::time::Duration::from_secs(5));
-                let _ = (stream.set_read_timeout(t), stream.set_write_timeout(t));
-                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
-                let (mut raw, mut content_len) = (String::new(), 0usize);
-                loop {
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                        break;
-                    }
-                    if let Some((k, v)) = line.split_once(':')
-                        && k.trim().eq_ignore_ascii_case("content-length")
-                    {
-                        content_len = v.trim().parse().unwrap_or(0);
-                    }
-                    raw.push_str(&line);
-                    if line == "\r\n" || line == "\n" {
-                        break;
-                    }
-                }
-                if content_len > 0 {
-                    let mut req_body = vec![0u8; content_len];
-                    let _ = reader.read_exact(&mut req_body);
-                    raw.push_str(&String::from_utf8_lossy(&req_body));
-                }
-                requests.push(raw);
-                served_bg.fetch_add(1, Ordering::SeqCst);
-                let _ = write!(
-                    stream,
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-            }
-            requests
+        let expected = responses.len();
+        let mut script = responses.into_iter();
+        let requests = Arc::new(Mutex::new(Vec::with_capacity(expected)));
+        let log = requests.clone();
+        let server = TestHttp::serve(Some(Duration::from_secs(5)), move |stream, mut req, _| {
+            let (status, body) = script.next().expect("unexpected request");
+            req.head.push_str(&String::from_utf8_lossy(&req.body));
+            log.lock().unwrap().push(req.head);
+            send_json(stream, status, &body);
+            script.len() != 0
         });
-        CannedHttp { url: format!("http://{addr}"), addr, expected, stop, served, handle: Some(handle) }
+        CannedHttp { url: server.url.clone(), server, expected, requests }
     }
 
     pub(in crate::tools) fn write_rgb(path: &Path, w: u32, h: u32, rgb: [u8; 3]) {

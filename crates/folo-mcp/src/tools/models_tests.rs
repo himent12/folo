@@ -162,60 +162,25 @@ async fn proxied_predict_options_and_calibrated_thresholds() {
     };
 
     // 1. Tile/TTA gating, JSON + multipart forwarding, model bounds, and mixed predict_batch.
-    assert_eq!(
-        call_code(
-            &old_mcp,
-            "predict",
-            ds_pred(json!({ "tile": 320, "tile_overlap": 0.2, "tile_full_image": true }))
-        )
-        .await,
-        "not_implemented"
-    );
-    assert_eq!(
-        call_ok(
-            &proxied,
-            "predict",
-            ds_pred(json!({ "tile": 320, "tile_overlap": 0.2, "tile_full_image": false }))
-        )
-        .await["model_id"],
-        model.id
-    );
-    assert_eq!(
-        call_code(
-            &proxied,
-            "predict",
-            ds_pred(json!({ "tta": true, "tta_scales": [200.0], "tta_hflip": false }))
-        )
-        .await,
-        "invalid_config"
-    );
+    let tile = |full| ds_pred(json!({ "tile": 320, "tile_overlap": 0.2, "tile_full_image": full }));
+    assert_eq!(call_code(&old_mcp, "predict", tile(true)).await, "not_implemented");
+    assert_eq!(call_ok(&proxied, "predict", tile(false)).await["model_id"], model.id);
+    let invalid_scales = json!({ "tta": true, "tta_scales": [200.0], "tta_hflip": false });
+    assert_eq!(call_code(&proxied, "predict", ds_pred(invalid_scales)).await, "invalid_config");
 
     let png = png_bytes(32, 32, [100, 100, 100]);
     std::fs::write(home.join("sample.png"), &png).unwrap();
     let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
-    let b64_base = json!({ "model_id": model.id, "image_base64": b64, "max_det": 50 });
-    assert_eq!(
-        call_ok(
-            &proxied,
-            "predict",
-            json_merge(b64_base.clone(), json!({ "tta": true, "tta_scales": [1.0], "tta_hflip": true }))
-        )
-        .await["model_id"],
-        model.id
-    );
-    assert_eq!(
-        call_code(
-            &proxied,
-            "predict",
-            json_merge(b64_base.clone(), json!({ "tile": 1, "tile_overlap": 0.0, "tile_full_image": false }))
-        )
-        .await,
-        "invalid_config"
-    );
-    assert_eq!(
-        call_code(&proxied, "predict_batch", json!({ "model_id": model.id, "paths": ["does-not-exist.png"], "tta": true, "tta_scales": [200.0] })).await,
-        "invalid_arguments"
-    );
+    let b64_pred =
+        |extra| json_merge(json!({ "model_id": model.id, "image_base64": b64, "max_det": 50 }), extra);
+    let tta = b64_pred(json!({ "tta": true, "tta_scales": [1.0], "tta_hflip": true }));
+    assert_eq!(call_ok(&proxied, "predict", tta).await["model_id"], model.id);
+    let tiny = b64_pred(json!({ "tile": 1, "tile_overlap": 0.0, "tile_full_image": false }));
+    assert_eq!(call_code(&proxied, "predict", tiny).await, "invalid_config");
+    let missing = json!({
+        "model_id": model.id, "paths": ["does-not-exist.png"], "tta": true, "tta_scales": [200.0]
+    });
+    assert_eq!(call_code(&proxied, "predict_batch", missing).await, "invalid_arguments");
 
     std::fs::write(home.join("huge.png"), png_bytes(640, 640, [64, 64, 64])).unwrap();
     let mixed = call_ok(
@@ -266,30 +231,18 @@ async fn proxied_predict_options_and_calibrated_thresholds() {
     let all_one: BTreeMap<u32, f32> = (0..model.classes.len() as u32).map(|c| (c, 1.0)).collect();
 
     for backend in [&embedded, &proxied] {
-        assert!(
-            !call_ok(backend, "predict", ds_pred(json!({ "thresholds_path": "keep.json" }))).await["boxes"]
-                .as_array()
-                .unwrap()
-                .is_empty()
-        );
-        assert!(call_ok(backend, "predict", ds_pred(json!({ "thresholds_path": "suppress.json" }))).await["boxes"].as_array().unwrap().is_empty());
-        assert!(
-            call_ok(
-                backend,
-                "predict",
-                json_merge(b64_base.clone(), json!({ "conf": 0.0, "per_class_conf": all_one }))
-            )
-            .await["boxes"]
-                .as_array()
-                .unwrap()
-                .is_empty()
-        );
-        assert!(call_ok(backend, "predict_batch", batch(json!({ "thresholds_path": "keep.json" }))).await["boxes_total"].as_u64().unwrap() > 0);
-        assert_eq!(
-            call_ok(backend, "predict_batch", batch(json!({ "conf": 0.0, "per_class_conf": all_one }))).await
-                ["boxes_total"],
-            0
-        );
+        let suppress = json!({ "conf": 0.0, "per_class_conf": all_one });
+        for (args, empty) in [
+            (ds_pred(json!({ "thresholds_path": "keep.json" })), false),
+            (ds_pred(json!({ "thresholds_path": "suppress.json" })), true),
+            (b64_pred(suppress.clone()), true),
+        ] {
+            let result = call_ok(backend, "predict", args).await;
+            assert_eq!(result["boxes"].as_array().unwrap().is_empty(), empty, "{result}");
+        }
+        let keep = batch(json!({ "thresholds_path": "keep.json" }));
+        assert!(call_ok(backend, "predict_batch", keep).await["boxes_total"].as_u64().unwrap() > 0);
+        assert_eq!(call_ok(backend, "predict_batch", batch(suppress)).await["boxes_total"], 0);
     }
 
     for (tool, args) in [

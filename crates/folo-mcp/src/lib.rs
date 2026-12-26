@@ -13,6 +13,8 @@ mod render;
 mod resources;
 mod server;
 mod stdio;
+#[cfg(test)]
+mod test_support;
 mod tools;
 pub mod types;
 

@@ -1,9 +1,9 @@
 //! Unit and integration tests of the nine world-model MCP tools, `folo://world/*` resources,
 //! `HttpStore` proxy forwarding, `--read-only`, `--confine`, shutdown, timeouts, byte budgets, and schemas.
 
-use std::io::{BufRead, Read, Write};
+use std::io::{Read, Write};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -15,14 +15,14 @@ use folo_test_support::TestDir;
 use rmcp::model::ContentBlock;
 use serde_json::{Value, json};
 
-use crate::Options;
 use crate::proxy::HttpStore;
 use crate::resources::{self, FoloUri};
 use crate::server::{FoloMcp, capped_world_run_resource};
+use crate::test_support::{TestHttp, send_json};
 use crate::tools::find;
 use crate::tools::tests::harness::{
-    CountingListener, LoopbackServer, call_code, call_err, call_ok, call_raw, mock_mcp, opts, proxy_mcp,
-    proxy_mcp_features, real_mcp, spawn_canned_http,
+    CountingListener, LoopbackServer, assert_fields, call_code, call_err, call_ok, call_raw, mock_mcp, opts,
+    proxy_mcp, proxy_mcp_features, read_only_mock, real_mcp, spawn_canned_http, with_mock_store,
 };
 use crate::tools::world::{MAX_INLINE_WORLD_IMAGE_BYTES, sum_finite_rewards};
 
@@ -35,6 +35,32 @@ fn assert_png_blocks(links: &[ContentBlock], want: usize) {
         let bytes = base64::engine::general_purpose::STANDARD.decode(img["data"].as_str().unwrap()).unwrap();
         assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
     }
+}
+
+fn tiny_store(root: &std::path::Path) -> Arc<folo_server::RealStore> {
+    Arc::new(folo_server::RealStore::open(root.to_path_buf()).device("cpu").tiny_world_scale(true))
+}
+
+fn env_init(env: &str, seed: u64) -> Value {
+    json!({ "kind": "env_seed", "env": env, "seed": seed })
+}
+
+async fn check_checkpoint(s: &FoloMcp, run_id: &str, checkpoint: &str, seed: u64, latent: bool) {
+    let mut args = json!({
+        "run_id": run_id, "checkpoint": checkpoint, "init": env_init("arena", seed), "denoise_steps": 1
+    });
+    if latent {
+        args["include_image"] = json!(true);
+    }
+    let opened = call_raw(s, "world_session_open", args).await.unwrap();
+    if latent {
+        assert_png_blocks(&opened.links, 1);
+        assert_eq!(opened.value["session"]["latent_space"], true);
+    }
+    let id = opened.value["session_id"].as_str().unwrap();
+    let step = call_ok(s, "world_step", json!({ "session_id": id, "action": 1, "denoise_steps": 1 })).await;
+    assert_eq!(step["step"], 1);
+    call_ok(s, "world_session_open", json!({ "close_session_id": id })).await;
 }
 
 fn write_tiny_world_ds(dir: &std::path::Path, seed: u64) {
@@ -72,7 +98,13 @@ async fn world_mock_journey(s: &FoloMcp, store: &folo_server::MockStore, env: &s
     let ev = call_ok(s, "world_eval", json!({ "model_id": model, "episodes": 2 })).await;
     assert!(ev["fps"].as_f64().unwrap() > 0.0 && ev["ssim_1step"].as_f64().unwrap() > 0.0);
 
-    let open = call_raw(s, "world_session_open", json!({ "model_id": model, "init": { "kind": "env_seed", "env": env, "seed": 5 }, "include_image": true })).await.unwrap();
+    let open = call_raw(
+        s,
+        "world_session_open",
+        json!({ "model_id": model, "init": env_init(env, 5), "include_image": true }),
+    )
+    .await
+    .unwrap();
     assert_png_blocks(&open.links, 1);
     let sid = open.value["session_id"].as_str().unwrap().to_string();
     assert!(matches!(
@@ -107,12 +139,7 @@ async fn world_mock_journey(s: &FoloMcp, store: &folo_server::MockStore, env: &s
     );
 
     // Leaked session closed on disconnect.
-    let leak = call_ok(
-        s,
-        "world_session_open",
-        json!({ "model_id": model, "init": { "kind": "env_seed", "env": env, "seed": 1 } }),
-    )
-    .await;
+    let leak = call_ok(s, "world_session_open", json!({ "model_id": model, "init": env_init(env, 1) })).await;
     let leaked_id = leak["session_id"].as_str().unwrap();
     assert!(store.worlds().unwrap().get_session(leaked_id).is_ok());
     s.stop_session_runs().await;
@@ -125,8 +152,7 @@ async fn world_mock_journey(s: &FoloMcp, store: &folo_server::MockStore, env: &s
 #[tokio::test]
 async fn mock_and_proxy_world_tools_resources_and_guards() {
     let home = TestDir::new("mcp-world-mock");
-    let store = Arc::new(folo_server::MockStore::new());
-    let server = FoloMcp::new(store.clone(), None, opts(home.path(), false));
+    let (store, server) = with_mock_store(opts(home.path(), false));
 
     let ds = call_ok(&server, "world_datasets", json!({ "dataset_id": "wds_arena" })).await;
     assert!(ds["dataset"]["stats"]["episodes"].as_u64().unwrap() > 0);
@@ -187,9 +213,7 @@ async fn mock_and_proxy_world_tools_resources_and_guards() {
 #[tokio::test]
 async fn real_store_tiny_cpu_mpc_knobs_checkpoints_and_latent_vae() {
     let home = TestDir::new("mcp-world-real");
-    let store = Arc::new(
-        folo_server::RealStore::open(home.path().to_path_buf()).device("cpu").tiny_world_scale(true),
-    );
+    let store = tiny_store(home.path());
     let server = real_mcp(&store, home.path(), false);
 
     let ds = call_ok(&server, "world_synth", json!({ "env": "arena", "name": "tiny-arena", "episodes": 3, "steps": 6, "resolution": 32, "val_fraction": 0.34, "seed": 1 })).await;
@@ -207,18 +231,19 @@ async fn real_store_tiny_cpu_mpc_knobs_checkpoints_and_latent_vae() {
     let (run_id, model_id) =
         (tr["run_id"].as_str().unwrap().to_string(), tr["model_id"].as_str().unwrap().to_string());
     let cfg = &call_ok(&server, "world_runs", json!({ "run_id": run_id })).await["run"]["config"];
-    for (k, v) in [
-        ("width", json!(40)),
-        ("height", json!(24)),
-        ("memory_channels", json!(8)),
-        ("bptt_steps", json!(2)),
-        ("self_forcing_prob", json!(0.0)),
-        ("terminal_oversample", json!(2)),
-        ("cache_ram", json!(true)),
-        ("flip_augment", json!(true)),
-    ] {
-        assert_eq!(cfg[k], v, "{k}");
-    }
+    assert_fields(
+        cfg,
+        json!({
+            "width": 40,
+            "height": 24,
+            "memory_channels": 8,
+            "bptt_steps": 2,
+            "self_forcing_prob": 0.0,
+            "terminal_oversample": 2,
+            "cache_ram": true,
+            "flip_augment": true
+        }),
+    );
 
     for (tool, args, want) in [
         ("world_train", json!({ "stop_run_id": run_id, "flip_augment": true }), "invalid_arguments"),
@@ -264,17 +289,10 @@ async fn real_store_tiny_cpu_mpc_knobs_checkpoints_and_latent_vae() {
     .await;
     assert!(ev["step_ms"].as_f64().unwrap() > 0.0 && ev["fps"].as_f64().unwrap() > 0.0);
 
-    let open = call_raw(&server, "world_session_open", json!({ "model_id": model_id, "init": { "kind": "env_seed", "env": "arena", "seed": 11 }, "denoise_steps": 1, "include_image": true })).await.unwrap();
+    let open = call_raw(&server, "world_session_open", json!({ "model_id": model_id, "init": env_init("arena", 11), "denoise_steps": 1, "include_image": true })).await.unwrap();
     assert_png_blocks(&open.links, 1);
     let sid = open.value["session_id"].as_str().unwrap().to_string();
-    assert_eq!(
-        (
-            &open.value["session"]["width"],
-            &open.value["session"]["height"],
-            &open.value["session"]["memory_channels"]
-        ),
-        (&json!(40), &json!(24), &json!(8))
-    );
+    assert_fields(&open.value["session"], json!({ "width": 40, "height": 24, "memory_channels": 8 }));
     let seqs: [Vec<u32>; 3] = [vec![0, 0], vec![1, 1], vec![2, 2]];
     let roll = call_ok(
         &server,
@@ -307,13 +325,7 @@ async fn real_store_tiny_cpu_mpc_knobs_checkpoints_and_latent_vae() {
     assert!(img.content_type == "image/png" && img.bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
 
     for ckpt in ["last", "best"] {
-        let s = call_ok(&server, "world_session_open", json!({ "run_id": run_id, "checkpoint": ckpt, "init": { "kind": "env_seed", "env": "arena", "seed": 2 }, "denoise_steps": 1 })).await["session_id"].as_str().unwrap().to_string();
-        assert_eq!(
-            call_ok(&server, "world_step", json!({ "session_id": s, "action": 1, "denoise_steps": 1 })).await
-                ["step"],
-            1
-        );
-        call_ok(&server, "world_session_open", json!({ "close_session_id": s })).await;
+        check_checkpoint(&server, &run_id, ckpt, 2, false).await;
     }
 
     // 3. Latent WorldVae registration, latent world_train, and latent checkpoint session.
@@ -353,16 +365,7 @@ async fn real_store_tiny_cpu_mpc_knobs_checkpoints_and_latent_vae() {
         ),
         (&json!("completed"), &json!(vae_model.id))
     );
-    let lopen = call_raw(&server, "world_session_open", json!({ "run_id": lrun, "checkpoint": "last", "init": { "kind": "env_seed", "env": "arena", "seed": 21 }, "denoise_steps": 1, "include_image": true })).await.unwrap();
-    assert_png_blocks(&lopen.links, 1);
-    assert_eq!(lopen.value["session"]["latent_space"], true);
-    let lsid = lopen.value["session_id"].as_str().unwrap().to_string();
-    assert_eq!(
-        call_ok(&server, "world_step", json!({ "session_id": lsid, "action": 1, "denoise_steps": 1 })).await
-            ["step"],
-        1
-    );
-    call_ok(&server, "world_session_open", json!({ "close_session_id": lsid })).await;
+    check_checkpoint(&server, &lrun, "last", 21, true).await;
 
     server.stop_session_runs().await;
     assert_eq!(store.worlds().unwrap().get_session(&sid).unwrap_err().body.code, "world_session_not_found");
@@ -372,8 +375,7 @@ async fn real_store_tiny_cpu_mpc_knobs_checkpoints_and_latent_vae() {
 #[tokio::test]
 async fn read_only_enforces_visibility_and_rollout_side_effect_invariance() {
     let root = TestDir::new("mcp-world-ro");
-    let store = Arc::new(folo_server::MockStore::new());
-    let ro = FoloMcp::new(store.clone(), None, Options { read_only: true, ..opts(root.path(), false) });
+    let (store, ro) = read_only_mock(root.path(), false);
     let listed: Vec<&str> = crate::tools::listed(true).map(|t| t.name).collect();
     for keep in ["world_datasets", "world_runs", "world_models", "world_rollout"] {
         assert!(listed.contains(&keep), "{keep}");
@@ -447,8 +449,7 @@ async fn confine_embedded_and_local_proxy_enforce_world_boundaries() {
     write_tiny_world_ds(&outside_ds_dir, 1);
     write_tiny_world_ds(&inside_ds_dir, 2);
 
-    let store =
-        Arc::new(folo_server::RealStore::open(server_dir.clone()).device("cpu").tiny_world_scale(true));
+    let store = tiny_store(&server_dir);
     let reg = |name: &str, dir: &std::path::Path| {
         store
             .worlds()
@@ -596,7 +597,7 @@ async fn shutdown_resilience_stall_bound_and_byte_budgets() {
         call_code(
             &server,
             "world_session_open",
-            json!({ "model_id": "wm_arena", "init": { "kind": "env_seed", "env": "arena", "seed": 1 } })
+            json!({ "model_id": "wm_arena", "init": env_init("arena", 1) })
         )
         .await,
         "shutting_down"
@@ -626,13 +627,14 @@ async fn shutdown_resilience_stall_bound_and_byte_budgets() {
         ("200 OK", "x".repeat(MAX_INLINE_WORLD_IMAGE_BYTES + 1024)),
     ]);
     let proxy = proxy_mcp_features(&srv.url, home.path(), false, &[FEATURE_WORLD_MODELS]);
-    let open = call_raw(&proxy, "world_session_open", json!({ "model_id": "wm_arena", "init": { "kind": "env_seed", "env": "arena", "seed": 1 }, "include_image": true })).await.unwrap();
-    assert!(
-        open.value["session_id"] == "ws_canned"
-            && open.value["frame_uri"] == "folo://world/sessions/ws_canned/frame/0"
-            && open.links.is_empty()
-            && open.summary.contains("inline image unavailable")
-    );
+    let open_args = json!({ "model_id": "wm_arena", "init": env_init("arena", 1), "include_image": true });
+    let unavailable = |output: &super::results::Output, index| {
+        assert_eq!(output.value["frame_uri"], format!("folo://world/sessions/ws_canned/frame/{index}"));
+        assert!(output.links.is_empty() && output.summary.contains("inline image unavailable"));
+    };
+    let open = call_raw(&proxy, "world_session_open", open_args.clone()).await.unwrap();
+    assert_eq!(open.value["session_id"], "ws_canned");
+    unavailable(&open, 0);
     let step = call_raw(
         &proxy,
         "world_step",
@@ -640,13 +642,9 @@ async fn shutdown_resilience_stall_bound_and_byte_budgets() {
     )
     .await
     .unwrap();
-    assert!(
-        step.value["step"] == 1
-            && step.value["frame_uri"] == "folo://world/sessions/ws_canned/frame/1"
-            && step.links.is_empty()
-            && step.summary.contains("inline image unavailable")
-    );
-    let big = call_raw(&proxy, "world_session_open", json!({ "model_id": "wm_arena", "init": { "kind": "env_seed", "env": "arena", "seed": 1 }, "include_image": true })).await.unwrap();
+    assert_eq!(step.value["step"], 1);
+    unavailable(&step, 1);
+    let big = call_raw(&proxy, "world_session_open", open_args).await.unwrap();
     assert!(
         big.value["session_id"] == "ws_big"
             && big.links.is_empty()
@@ -670,66 +668,38 @@ async fn shutdown_resilience_stall_bound_and_byte_budgets() {
     listener.stop().await;
 
     // Stalled proxy wait_seconds bound + proxy session_frame 4 MiB Content-Length cap (dispatched by request line).
-    let raw_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let raw_addr = raw_listener.local_addr().unwrap();
-    let url = format!("http://{raw_addr}");
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_bg = Arc::clone(&stop);
     let mut stub_run = folo_server::MockStore::new().worlds().unwrap().get_run("wrun_a101").unwrap();
     (stub_run.id, stub_run.status) = ("wrun_stall".into(), folo_api::RunStatus::Running);
     let created_run = serde_json::to_string(&stub_run).unwrap();
-    let th = std::thread::spawn(move || {
-        while let Ok((mut s, _)) = raw_listener.accept() {
-            if stop_bg.load(Ordering::SeqCst) {
-                break;
-            }
-            let (mut r, mut req_line, mut cl, mut line) =
-                (std::io::BufReader::new(s.try_clone().unwrap()), String::new(), 0usize, String::new());
-            if r.read_line(&mut req_line).unwrap_or(0) == 0 {
-                continue;
-            }
-            while r.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" && line != "\n" {
-                if let Some((k, v)) = line.split_once(':')
-                    && k.trim().eq_ignore_ascii_case("content-length")
-                {
-                    cl = v.trim().parse().unwrap_or(0);
-                }
-                line.clear();
-            }
-            if cl > 0 {
-                let _ = r.read_exact(&mut vec![0u8; cl]);
-            }
-            if req_line.starts_with("POST /api/world/runs") {
-                let _ = write!(
-                    s,
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{created_run}",
-                    created_run.len()
-                );
-            } else if req_line.starts_with("GET /api/world/sessions/ws_big/frames/0") {
-                let over = crate::proxy::MAX_WORLD_FRAME_RESOURCE_BYTES + 1024;
-                let _ = write!(
-                    s,
-                    "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {over}\r\nConnection: close\r\n\r\n"
-                );
-            } else {
-                // Stall GET /api/world/runs/wrun_stall until shutdown or client drop.
-                let mut buf = [0u8; 1];
-                let _ = s.set_read_timeout(Some(Duration::from_millis(50)));
-                while !stop_bg.load(Ordering::SeqCst) {
-                    match s.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(_) => {}
-                        Err(e)
-                            if matches!(
-                                e.kind(),
-                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                            ) => {}
-                        Err(_) => break,
-                    }
+    let stalled = TestHttp::serve(None, move |s, req, stop| {
+        if req.line().starts_with("POST /api/world/runs") {
+            send_json(s, "200 OK", &created_run);
+        } else if req.line().starts_with("GET /api/world/sessions/ws_big/frames/0") {
+            let over = crate::proxy::MAX_WORLD_FRAME_RESOURCE_BYTES + 1024;
+            let _ = write!(
+                s,
+                "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {over}\r\nConnection: close\r\n\r\n"
+            );
+        } else {
+            // Stall GET /api/world/runs/wrun_stall until shutdown or client drop.
+            let mut buf = [0u8; 1];
+            let _ = s.set_read_timeout(Some(Duration::from_millis(50)));
+            while !stop.load(Ordering::SeqCst) {
+                match s.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) => {}
+                    Err(_) => break,
                 }
             }
         }
+        true
     });
+    let url = stalled.url.clone();
     let p_stall = proxy_mcp_features(&url, home.path(), false, &[FEATURE_WORLD_MODELS]);
     let t0 = Instant::now();
     let res = call_ok(
@@ -752,9 +722,7 @@ async fn shutdown_resilience_stall_bound_and_byte_budgets() {
     .await
     .unwrap();
     assert_eq!(frame_err.body.code, "payload_too_large");
-    stop.store(true, Ordering::SeqCst);
-    let _ = std::net::TcpStream::connect_timeout(&raw_addr, Duration::from_millis(200));
-    let _ = th.join();
+    stalled.finish();
 
     // folo://world/runs/{id} tail-caps metrics history.
     let mock = folo_server::MockStore::new();
@@ -797,7 +765,7 @@ async fn shutdown_resilience_stall_bound_and_byte_budgets() {
 async fn world_input_schemas_and_non_finite_rewards() {
     let home = TestDir::new("mcp-world-schemas");
     let server = mock_mcp(home.path(), false);
-    let env_init = json!({ "kind": "env_seed", "env": "arena", "seed": 1 });
+    let env_init = env_init("arena", 1);
 
     for (tool, ok_cases, bad_cases) in [
         (

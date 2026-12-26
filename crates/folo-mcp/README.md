@@ -15,6 +15,7 @@ server from the `folo mcp` flags, `folo describe` includes the tool schemas, `fo
 |---|---|
 | `src/lib.rs` | `Options` (the flags), `Backend` (`Real`, `Mock`, `Proxy`), `build`, `serve_stdio`, `describe_tools` |
 | `src/server.rs` | `FoloMcp`, the rmcp `ServerHandler`: initialization `instructions` (tailored to `--read-only`), `tools/list` and `tools/call` (with fuzzy tool-name suggestions), resources and subscriptions (with doc/entity suggestions and bounded batch-cache reads), prompts, logging, stopping the session's runs on exit |
+| `src/test_support.rs` | Test-only loopback server, HTTP request reader, shutdown guards and seeded benchmark fixtures shared by proxy, tool and upload tests. |
 | `src/stdio.rs` | `ErrorIdWriter`: outgoing stdio frame wrapper ensuring `-32600` invalid-request error responses include `"id":null` per docs/MCP.md |
 | `src/batch_cache.rs` | `BatchCache`: bounded LRU cache of recent `predict_batch` payloads served at `folo://predictions/{batch_id}` |
 | `src/tools/` | The tools; see below |

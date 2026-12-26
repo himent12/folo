@@ -13,7 +13,7 @@ use folo_test_support::TestDir;
 use serde_json::{Value, json};
 
 use super::tests::harness::{
-    LoopbackServer, call_code as code, call_err as err, call_ok as ok, call_raw, json_merge,
+    LoopbackServer, assert_fields, call_code as code, call_err as err, call_ok as ok, call_raw, json_merge,
     proxy_mcp_features, proxy_mcp_with, real_mcp, write_rgb,
 };
 use crate::errors::Error;
@@ -151,7 +151,7 @@ async fn flow(s: &FoloMcp, folder: &Path) {
     )
     .await;
     let job = made["job_id"].as_str().unwrap().to_string();
-    assert_eq!((&made["images"], &made["added"], &made["skipped"]), (&json!(5), &json!(5), &json!(0)));
+    assert_fields(&made, json!({ "images": 5, "added": 5, "skipped": 0 }));
     let again = ok(s, "create_label_job", j(&job, json!({ "paths": [folder] }))).await;
     assert_eq!(
         (&again["added"], &again["skipped"], again["skipped_first"].as_array().unwrap().len()),
@@ -194,10 +194,8 @@ async fn flow(s: &FoloMcp, folder: &Path) {
     );
 
     let (v, text, blocks) = call(s, "view_label_image", json!({ "job_id": job })).await.unwrap();
-    assert_eq!(
-        (&v["image"]["id"], &v["to_review"], &v["classes"], &v["image"]["size"], &v["image"]["num_boxes"]),
-        (&json!("1"), &json!(5), &json!(["car", "person"]), &json!([64, 48]), &json!(1))
-    );
+    assert_fields(&v, json!({ "to_review": 5, "classes": ["car", "person"] }));
+    assert_fields(&v["image"], json!({ "id": "1", "size": [64, 48], "num_boxes": 1 }));
     let rev = v["image"]["revision"].as_str().unwrap().to_string();
     assert_eq!(p["items"][0]["revision"].as_str().unwrap().split('-').next(), Some("1"));
     for want in ["View 64x48 px", "1 car 16,5,48,29", "Classes: 0 car, 1 person", rev.as_str()] {
@@ -219,9 +217,12 @@ async fn flow(s: &FoloMcp, folder: &Path) {
     let edit =
         img1(json!({ "expect": rev, "size": [32, 24], "relabel": [[1, 1]], "add": [[0, 0, 0, 16, 12]] }));
     let fixed = ok(s, "set_label_boxes", edit.clone()).await;
-    assert_eq!(
-        (&fixed["boxes"], &fixed["source"], &fixed["reviewed"]),
-        (&json!([[1, 8, 2, 24, 14], [0, 0, 0, 16, 12]]), &json!("manual"), &json!(true))
+    assert_fields(
+        &fixed,
+        json!({
+            "boxes": [[1, 8, 2, 24, 14], [0, 0, 0, 16, 12]],
+            "source": "manual", "reviewed": true
+        }),
     );
     assert_eq!(code(s, "set_label_boxes", edit).await, "label_boxes_changed");
     let rev = fixed["revision"].as_str().unwrap().to_string();
@@ -240,49 +241,43 @@ async fn flow(s: &FoloMcp, folder: &Path) {
     let fixed = ok(s, "set_label_boxes", img1(json!({ "expect": rev, "remove": [2] }))).await;
     assert_eq!(fixed["boxes"], json!([[1, 16, 5, 48, 29]]));
     let rev = fixed["revision"].as_str().unwrap().to_string();
+    for bad in [
+        json!({}),
+        json!({ "boxes": [], "remove": [1], "expect": rev }),
+        json!({ "remove": [1] }),
+        json!({ "remove": [0], "expect": rev }),
+        json!({ "relabel": [[0, 1]], "expect": rev }),
+        json!({ "remove": [9], "expect": rev }),
+        json!({ "relabel": [[1, 0]], "remove": [1], "expect": rev }),
+        json!({ "relabel": [[1, 0], [1, 1]], "expect": rev }),
+        json!({ "relabel": [[1, 5]], "expect": rev }),
+        json!({ "boxes": [[0, 60, 0, 50, 10]], "size": [64, 48], "expect": rev }),
+        json!({ "boxes": [[0, 0, 0, 65, 10]], "size": [64, 48], "expect": rev }),
+        json!({ "boxes": [[7, 0, 0, 50, 10]], "size": [64, 48], "expect": rev }),
+        json!({ "boxes": [], "size": [32, 30], "expect": rev }),
+        json!({ "boxes": [] }),
+        json!({ "boxes": [[0, 0, 0, 9, 9]], "expect": rev }),
+        json!({ "add": [[0, 0, 0, 9, 9]], "expect": rev }),
+    ] {
+        let args = img1(bad);
+        assert_eq!(code(s, "set_label_boxes", args.clone()).await, "invalid_arguments", "{args}");
+    }
     for (args, want) in [
-        (img1(json!({})), "invalid_arguments"),
-        (img1(json!({ "boxes": [], "remove": [1], "expect": rev })), "invalid_arguments"),
-        (img1(json!({ "remove": [1] })), "invalid_arguments"),
-        (img1(json!({ "remove": [0], "expect": rev })), "invalid_arguments"),
-        (img1(json!({ "relabel": [[0, 1]], "expect": rev })), "invalid_arguments"),
-        (img1(json!({ "remove": [9], "expect": rev })), "invalid_arguments"),
-        (img1(json!({ "relabel": [[1, 0]], "remove": [1], "expect": rev })), "invalid_arguments"),
-        (img1(json!({ "relabel": [[1, 0], [1, 1]], "expect": rev })), "invalid_arguments"),
-        (img1(json!({ "relabel": [[1, 5]], "expect": rev })), "invalid_arguments"),
-        (
-            img1(json!({ "boxes": [[0, 60, 0, 50, 10]], "size": [64, 48], "expect": rev })),
-            "invalid_arguments",
-        ),
-        (img1(json!({ "boxes": [[0, 0, 0, 65, 10]], "size": [64, 48], "expect": rev })), "invalid_arguments"),
-        (img1(json!({ "boxes": [[7, 0, 0, 50, 10]], "size": [64, 48], "expect": rev })), "invalid_arguments"),
-        (img1(json!({ "boxes": [], "size": [32, 30], "expect": rev })), "invalid_arguments"),
-        (img1(json!({ "boxes": [] })), "invalid_arguments"),
-        (img1(json!({ "boxes": [[0, 0, 0, 9, 9]], "expect": rev })), "invalid_arguments"),
-        (img1(json!({ "add": [[0, 0, 0, 9, 9]], "expect": rev })), "invalid_arguments"),
         (img1(json!({ "remove": [1], "expect": "1-00000000" })), "label_boxes_changed"),
         (j(&job, json!({ "image_id": "99", "boxes": [], "expect": rev })), "image_not_found"),
         (j(&job, json!({ "image_id": "1,2", "boxes": [], "expect": rev })), "invalid_arguments"),
     ] {
         assert_eq!(code(s, "set_label_boxes", args.clone()).await, want, "{args}");
     }
-    let rev =
-        ok(s, "set_label_boxes", img1(json!({ "add": [[0, 0, 0, 9, 9]], "expect": rev, "size": [64, 48] })))
-            .await["revision"]
-            .as_str()
-            .unwrap()
-            .to_string();
+    let edit_revision =
+        async |args| ok(s, "set_label_boxes", img1(args)).await["revision"].as_str().unwrap().to_owned();
+    let rev = edit_revision(json!({ "add": [[0, 0, 0, 9, 9]], "expect": rev, "size": [64, 48] })).await;
 
     // Ambiguous downscaled boxes refused unless all copies sent.
-    let rev = ok(
-        s,
-        "set_label_boxes",
-        img1(json!({ "expect": rev, "size": [64, 48], "add": [[0, 0, 0, 16, 12], [0, 0, 0, 15, 12]] })),
-    )
-    .await["revision"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let rev = edit_revision(json!({
+        "expect": rev, "size": [64, 48], "add": [[0, 0, 0, 16, 12], [0, 0, 0, 15, 12]]
+    }))
+    .await;
     let mut boxes = json!([[1, 8, 2, 24, 14], [0, 0, 0, 5, 5], [0, 0, 0, 8, 6]]);
     let e = err(s, "set_label_boxes", img1(json!({ "expect": rev, "size": [32, 24], "boxes": boxes }))).await;
     assert!(e.body.code == "invalid_arguments" && e.body.message.contains("`remove`"));
@@ -298,16 +293,9 @@ async fn flow(s: &FoloMcp, folder: &Path) {
         j(&job, json!({ "image_ids": ["2", "3", "4", "5", "77"], "expect": { "2": "1-00000000" } })),
     )
     .await;
-    assert_eq!(
-        (
-            &r["updated"],
-            &r["failed_total"],
-            &r["to_review"],
-            &r["failed"][0]["code"],
-            &r["failed"][1]["code"]
-        ),
-        (&json!(3), &json!(2), &json!(1), &json!("label_boxes_changed"), &json!("image_not_found"))
-    );
+    assert_fields(&r, json!({ "updated": 3, "failed_total": 2, "to_review": 1 }));
+    assert_eq!(r["failed"][0]["code"], "label_boxes_changed");
+    assert_eq!(r["failed"][1]["code"], "image_not_found");
     let rev2 = revision(s, &job, "2").await;
     assert_eq!(
         code(s, "review_label_images", j(&job, json!({ "image_ids": ["2"], "expect": { "3": rev2 } }))).await,
@@ -587,20 +575,13 @@ async fn confine_edge_cases_and_antigravity_agent() {
         "invalid_arguments"
     );
     let too_many: Vec<String> = (0..101).map(|i| format!("img_{i}.png")).collect();
-    assert!(
-        err(&open, "create_label_job", json!({ "name": "big", "classes": ["car"], "paths": too_many }))
-            .await
-            .body
-            .message
-            .contains("100")
-    );
-    assert!(
-        err(&open, "create_label_job", j(&job, json!({ "paths": too_many })))
-            .await
-            .body
-            .message
-            .contains("100")
-    );
+    for args in [
+        json!({ "name": "big", "classes": ["car"], "paths": too_many }),
+        j(&job, json!({ "paths": too_many })),
+    ] {
+        let e = err(&open, "create_label_job", args).await;
+        assert!(e.body.message.contains("100"));
+    }
 
     let (mid, mid_sum, _) =
         call(&open, "list_label_images", j(&inside, json!({ "cursor": "o2", "limit": 2 }))).await.unwrap();
@@ -635,25 +616,13 @@ async fn confine_edge_cases_and_antigravity_agent() {
         json!({ "job_id": agy_job, "total": 1, "model": "gemini-4-neon" })
     );
     let st = wait_idle(&s2, &agy_job).await;
-    assert_eq!(
-        (
-            &st["counts"]["labeled"],
-            &st["run"]["agent"],
-            &st["run"]["model"],
-            &st["run"]["effort"],
-            &st["run"]["outcome"],
-            &st["input_tokens"],
-            &st["output_tokens"]
-        ),
-        (
-            &json!(1),
-            &json!("antigravity"),
-            &json!("gemini-4-neon"),
-            &json!("low"),
-            &json!("completed"),
-            &json!(600),
-            &json!(40)
-        )
+    assert_eq!(st["counts"]["labeled"], json!(1));
+    assert_fields(&st, json!({ "input_tokens": 600, "output_tokens": 40 }));
+    assert_fields(
+        &st["run"],
+        json!({
+            "agent": "antigravity", "model": "gemini-4-neon", "effort": "low", "outcome": "completed"
+        }),
     );
     ok(
         &s2,

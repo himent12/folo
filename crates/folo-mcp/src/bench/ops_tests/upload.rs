@@ -73,14 +73,7 @@ fn counted(dir: &Path, during: impl Fn(usize)) -> impl Iterator<Item = Result<Be
 }
 
 fn parts(b: &Benchmarks, id: &str, dir: &Path) {
-    let write = |haze_img: &str| {
-        let mut lines: Vec<String> = (1..=4).map(|i| format!(r#"{{"image":"{i}","boxes":[]}}"#)).collect();
-        lines.extend(
-            ["1", "2", "3", haze_img]
-                .map(|i| format!(r#"{{"image":"{i}","condition":"haze","severity":2,"boxes":[]}}"#)),
-        );
-        write_jsonl(dir, "p.jsonl", &lines)
-    };
+    let write = |last| prediction_file(dir, "p.jsonl", last);
     let go = AtomicBool::new(false);
     let state = b.state_of(b.submit_in(id, "parts".into(), true, &write("4"), THREE, &go).unwrap()).unwrap();
     let r = state.result.unwrap();
@@ -104,16 +97,7 @@ fn in_process_parts_cleanup_and_mock_501() {
     parts(&b, &id, home.path());
     let open = |name: &str| {
         let preds = (1..=4).map(|i| record(&i.to_string(), 0)).collect();
-        b.start_entry(
-            &id,
-            StartBenchEntry {
-                contestant: BenchContestantSpec::External { scored: true, open: true, predictions: preds },
-                name: Some(name.into()),
-                max_images: None,
-                conditions: None,
-            },
-        )
-        .unwrap()
+        b.start_entry(&id, open_entry(name, preds)).unwrap()
     };
     let clean = |e: &BenchEntry| b.clean_up_by_id(&id, &e.id, &named(e), true).into_msg();
     let scored = open("scored");
