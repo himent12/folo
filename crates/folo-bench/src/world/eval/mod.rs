@@ -16,9 +16,33 @@ use folo_data::world::{
 };
 use folo_data::{DataError, Image, Rng, mix_seed};
 
-pub(crate) use counterfactual::{CounterfactualCase, score_pixel_cf_frames};
+pub(crate) use counterfactual::{CounterfactualCase, run_cf_pair, score_pixel_cf_frames};
 pub(crate) use horizon::RewardDoneAccum;
 pub(crate) use tracking::{EntityStepCounts, finalize_entity_tracking, score_step_entities_impl};
+
+/// Tracks whether an optional contestant output (`frame`, `reward`, `done`, `predicted_action`,
+/// `step_observe_tracked`) stays consistently `Some` or consistently `None` across steps.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct OptionConsistency {
+    pub(crate) seen_some: bool,
+    pub(crate) seen_none: bool,
+}
+
+impl OptionConsistency {
+    #[inline]
+    pub(crate) fn record(&mut self, is_some: bool) {
+        if is_some {
+            self.seen_some = true;
+        } else {
+            self.seen_none = true;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn check(&self, msg: &str) -> std::result::Result<(), String> {
+        if self.seen_some && self.seen_none { Err(msg.to_owned()) } else { Ok(()) }
+    }
+}
 
 use super::config::WorldBenchConfig;
 use super::report::{WorldBenchReport, WorldEnvReport, clean_f64};
@@ -316,9 +340,7 @@ pub(crate) fn env_domain_tag(env_name: &str) -> u64 {
         "arena" => 0xA8E4_A000,
         "breakout" => 0xB8EA_0000,
         "drive" => 0xD817_E000,
-        other => {
-            other.bytes().fold(0xCBF2_9CE4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01B3))
-        }
+        other => crate::pixels::fnv1a_64(other.as_bytes()),
     }
 }
 

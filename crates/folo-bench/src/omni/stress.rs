@@ -17,7 +17,8 @@ use folo_data::world::FrameBox;
 
 use super::{OmniBenchError, Result};
 use crate::conditions::{LOW_LIGHT_GAIN, LOW_LIGHT_NOISE, SENSOR_NOISE_SIGMA, low_light, sensor_noise};
-use crate::pixels::{convolve_separable_u8, mix};
+use crate::pixels::{convolve_separable_u8, fill_rect_rgb, mix};
+use crate::world::config::check_frame_buf;
 
 /// Canonical default stress condition names (`SUPPORTED_STRESS_CONDITIONS`, unchanged for golden parity).
 pub const SUPPORTED_STRESS_CONDITIONS: [&str; 4] = ["occlusion", "noise", "low_light", "motion_blur"];
@@ -117,18 +118,7 @@ pub fn apply_stress(
             "stress severity {severity} is outside 1..={BENCH_SEVERITIES}"
         )));
     }
-    let (w, h) = (frame.width as usize, frame.height as usize);
-    let expected = w.checked_mul(h).and_then(|n| n.checked_mul(3)).ok_or_else(|| {
-        OmniBenchError::Env(format!("frame size {}x{} overflows RGB buffer", frame.width, frame.height))
-    })?;
-    if frame.data.len() != expected {
-        return Err(OmniBenchError::Env(format!(
-            "frame buffer length {} does not match {}x{}x3 ({expected})",
-            frame.data.len(),
-            w,
-            h
-        )));
-    }
+    let (w, h, _) = check_frame_buf(frame).map_err(OmniBenchError::Env)?;
     if w == 0 || h == 0 {
         return Ok(frame.clone());
     }
@@ -220,7 +210,7 @@ fn apply_occlusion(
             let y0 = (((b.cy - b.h * 0.5) * hf).floor() - 1.0).max(0.0) as usize;
             let x1 = (((b.cx + b.w * 0.5) * wf).ceil() + 1.0).clamp(0.0, wf) as usize;
             let y1 = (((b.cy + b.h * 0.5) * hf).ceil() + 1.0).clamp(0.0, hf) as usize;
-            fill_black_rect(&mut out, w, h, x0, y0, x1, y1);
+            fill_rect_rgb(&mut out, w, h, x0, y0, x1, y1, [0, 0, 0]);
         }
     }
 
@@ -239,24 +229,11 @@ fn apply_occlusion(
             let rh = ((h as f32 * frac * sy).round() as usize).clamp(2.min(h), h);
             let x0 = bg_rng.below((w.saturating_sub(rw) + 1) as u64) as usize;
             let y0 = bg_rng.below((h.saturating_sub(rh) + 1) as u64) as usize;
-            fill_black_rect(&mut out, w, h, x0, y0, x0 + rw, y0 + rh);
+            fill_rect_rgb(&mut out, w, h, x0, y0, x0 + rw, y0 + rh, [0, 0, 0]);
         }
     }
 
     out
-}
-
-fn fill_black_rect(data: &mut [u8], w: usize, h: usize, x0: usize, y0: usize, x1: usize, y1: usize) {
-    let x0 = x0.min(w);
-    let x1 = x1.min(w);
-    let y0 = y0.min(h);
-    let y1 = y1.min(h);
-    if x0 >= x1 || y0 >= y1 {
-        return;
-    }
-    for y in y0..y1 {
-        data[(y * w + x0) * 3..(y * w + x1) * 3].fill(0);
-    }
 }
 
 fn apply_motion_blur(raw: &[u8], w: usize, h: usize, severity: u8, idx: usize) -> Vec<u8> {

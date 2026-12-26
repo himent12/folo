@@ -3,7 +3,7 @@
 use image::RgbImage;
 
 use crate::Error;
-use crate::pixels::mix;
+use crate::pixels::{fnv1a_64, mix};
 
 use super::{CANONICAL_QUALITY, Condition};
 
@@ -11,16 +11,14 @@ use super::{CANONICAL_QUALITY, Condition};
 // Seeds and encoding
 // ---------------------------------------------------------------------------------------------------------------
 
-/// FNV-1a of a string: a stable 64-bit key.
-fn key(s: &str) -> u64 {
-    s.bytes().fold(0xCBF2_9CE4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01B3))
-}
-
 /// The seed of one variant: a function of the benchmark's seed, a stable key of the image (its id within the
 /// benchmark), the condition's id and the severity. Equal inputs give equal seeds on every platform and version
 /// of this crate.
 pub fn variant_seed(bench_seed: u64, image_key: &str, condition: Condition, severity: u8) -> u64 {
-    mix(mix(mix(bench_seed, key(image_key)), key(condition.id())), severity as u64)
+    mix(
+        mix(mix(bench_seed, fnv1a_64(image_key.as_bytes())), fnv1a_64(condition.id().as_bytes())),
+        severity as u64,
+    )
 }
 
 /// The canonical encoding of a variant: a baseline JPEG at quality [`CANONICAL_QUALITY`]. Fails for an empty

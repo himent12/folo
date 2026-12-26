@@ -6,18 +6,16 @@
 //! definition of the score changed on purpose), bump `ENGINE_VERSION` in `src/lib.rs`, so benchmark fingerprints
 //! change with it, and re-bless the values below with the ones the failure prints.
 
+mod common;
+
+use common::fnv64 as fnv;
 use folo_api::{BBox, BenchDetection};
 use folo_bench::score::{self, Sample};
 use folo_bench::{Condition, ENGINE_VERSION, conditions};
-use image::RgbImage;
+use image::{ImageEncoder, RgbImage};
 
 const RE_BLESS: &str = "the engine's output changed: if this is intended, bump folo_bench::ENGINE_VERSION and \
                         re-bless tests/golden.rs with the values printed here";
-
-/// FNV-1a of `bytes`: a stable 64-bit digest.
-fn fnv(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xCBF2_9CE4_8422_2325, |h, &b| (h ^ b as u64).wrapping_mul(0x0100_0000_01B3))
-}
 
 /// A 96 x 64 image made of integers only: gradients, a checkerboard, stripes and two flat boxes.
 fn scene() -> RgbImage {
@@ -68,8 +66,6 @@ const SCORE_BITS: u32 = 0x4240ace5; // 48.168842
 
 #[test]
 fn every_condition_has_its_golden_pixels() {
-    // The version is bumped together with the golden values: a bump without new values (or the other way round)
-    // is a mistake this points at.
     assert_eq!(ENGINE_VERSION, 1, "{RE_BLESS}");
     let img = scene();
     let got: Vec<u64> = Condition::ALL
@@ -95,14 +91,10 @@ fn every_condition_has_its_golden_pixels() {
 
 #[test]
 fn the_canonical_jpeg_is_golden() {
-    let png = {
-        let mut out = Vec::new();
-        image::codecs::png::PngEncoder::new(&mut out)
-            .write_image(scene().as_raw(), 96, 64, image::ExtendedColorType::Rgb8)
-            .unwrap();
-        out
-    };
-    use image::ImageEncoder;
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png)
+        .write_image(scene().as_raw(), 96, 64, image::ExtendedColorType::Rgb8)
+        .unwrap();
     let got: Vec<u64> = [(Condition::Haze, 3), (Condition::Distance, 2)]
         .iter()
         .map(|&(c, s)| fnv(&conditions::render(&png, c, s, &boxes(), 7).unwrap().jpeg))

@@ -12,11 +12,13 @@
 //! exact draw order so stable tie-breaking matches [`folo_vision::Evaluator`] bit for bit.
 
 use folo_core::rng::Rng;
-use folo_vision::boxes::Xyxy;
 use folo_vision::metrics::{NUM_IOU_THRESHOLDS, NUM_RECALL_POINTS, iou_thresholds, recall_points};
 use rayon::prelude::*;
 
-use super::{BOOTSTRAP_RESAMPLES, BOOTSTRAP_STREAM, Prepared, iou_with_areas, percentile};
+use super::{
+    BOOTSTRAP_RESAMPLES, BOOTSTRAP_STREAM, Prepared, box_area_clamped_f64 as box_area_clamped,
+    iou_with_areas, percentile,
+};
 use crate::pixels::mix;
 
 /// COCO `maxDets` per image and class, matching [`folo_vision::EvalConfig::default`].
@@ -82,11 +84,6 @@ struct PreScratch {
     ious: Vec<f64>,
     tp_bits: Vec<u16>,
     gt_matched: Vec<bool>,
-}
-
-#[inline]
-fn box_area_clamped(b: &Xyxy) -> f64 {
-    (b.x2 as f64 - b.x1 as f64).max(0.0) * (b.y2 as f64 - b.y1 as f64).max(0.0)
 }
 
 /// Runs the exact per-image, per-class greedy matching of `Evaluator::add_image` (`EvalConfig::default()`).

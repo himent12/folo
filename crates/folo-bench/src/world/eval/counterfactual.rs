@@ -60,17 +60,15 @@ pub(super) fn evaluate_counterfactuals<E: WorldEntry + ?Sized>(
     let mut acs_div_sum = 0.0f64;
     let mut gt_div_sum = 0.0f64;
     for case in &cases {
-        entry.reset(&case.ctx)?;
-        let (pred_1, pred_2) = if let Some(mut forked) = entry.fork() {
-            let p1 = rollout_entry_frames(entry, &case.action_1, cf_horizon, cfg.resolution)?;
-            let p2 = rollout_entry_frames(forked.as_mut(), &case.action_2, cf_horizon, cfg.resolution)?;
-            (p1, p2)
-        } else {
-            let p1 = rollout_entry_frames(entry, &case.action_1, cf_horizon, cfg.resolution)?;
-            entry.reset(&case.ctx)?;
-            let p2 = rollout_entry_frames(entry, &case.action_2, cf_horizon, cfg.resolution)?;
-            (p1, p2)
-        };
+        let (pred_1, pred_2) = run_cf_pair(
+            entry,
+            &case.ctx,
+            |e, ctx| e.reset(ctx),
+            |e| e.fork(),
+            |e| rollout_entry_frames(e, &case.action_1, cf_horizon, cfg.resolution),
+            |e| rollout_entry_frames(e, &case.action_2, cf_horizon, cfg.resolution),
+            |e| rollout_entry_frames(e, &case.action_2, cf_horizon, cfg.resolution),
+        )?;
         let p1_refs: Vec<&Image> = pred_1.iter().collect();
         let p2_refs: Vec<&Image> = pred_2.iter().collect();
         let ev = score_pixel_cf_frames(&p1_refs, &p2_refs, &case.gt_1_frames, &case.gt_2_frames)
@@ -129,6 +127,30 @@ impl EpisodeSpec<'_> {
             }
         }
         Ok(CounterfactualCase { ctx, action_1, action_2, gt_1_frames, gt_2_frames, gt_1_boxes, gt_2_boxes })
+    }
+}
+
+/// Runs paired counterfactual rollouts from `ctx`, using `fork` when available and falling back
+/// to a second `reset(ctx)` otherwise.
+pub(crate) fn run_cf_pair<E: ?Sized, F: ?Sized, T, Err>(
+    entry: &mut E,
+    ctx: &WorldRolloutContext,
+    mut reset: impl FnMut(&mut E, &WorldRolloutContext) -> std::result::Result<(), Err>,
+    mut fork: impl FnMut(&E) -> Option<Box<F>>,
+    mut branch1: impl FnMut(&mut E) -> std::result::Result<T, Err>,
+    mut branch2_same: impl FnMut(&mut E) -> std::result::Result<T, Err>,
+    mut branch2_fork: impl FnMut(&mut F) -> std::result::Result<T, Err>,
+) -> std::result::Result<(T, T), Err> {
+    reset(entry, ctx)?;
+    if let Some(mut forked) = fork(entry) {
+        let p1 = branch1(entry)?;
+        let p2 = branch2_fork(forked.as_mut())?;
+        Ok((p1, p2))
+    } else {
+        let p1 = branch1(entry)?;
+        reset(entry, ctx)?;
+        let p2 = branch2_same(entry)?;
+        Ok((p1, p2))
     }
 }
 

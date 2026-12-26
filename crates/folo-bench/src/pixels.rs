@@ -136,6 +136,43 @@ pub(crate) fn mix(a: u64, b: u64) -> u64 {
     fmix(a ^ fmix(b.wrapping_add(0x9E37_79B9_7F4A_7C15)))
 }
 
+/// Stable 64-bit FNV-1a hash over `bytes`.
+#[inline]
+pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xCBF2_9CE4_8422_2325, |h, &b| (h ^ b as u64).wrapping_mul(0x0100_0000_01B3))
+}
+
+/// Fills an axis-aligned rectangle `[x0, x1) x [y0, y1)` in an interleaved RGB24 buffer with `color`,
+/// clamping coordinates to `[0, w]` / `[0, h]`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fill_rect_rgb(
+    data: &mut [u8],
+    w: usize,
+    h: usize,
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+    color: [u8; 3],
+) {
+    let (x0, x1) = (x0.min(w), x1.min(w));
+    let (y0, y1) = (y0.min(h), y1.min(h));
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let solid = color[0] == color[1] && color[1] == color[2];
+    for y in y0..y1 {
+        let row = &mut data[(y * w + x0) * 3..(y * w + x1) * 3];
+        if solid {
+            row.fill(color[0]);
+        } else {
+            for px in row.as_chunks_mut::<3>().0 {
+                *px = color;
+            }
+        }
+    }
+}
+
 /// The noise generator of one row of a variant.
 #[inline]
 pub(crate) fn row_rng(seed: u64, row: usize) -> Rng {

@@ -137,22 +137,19 @@ pub struct OracleEnvEntry {
     env: Option<Box<dyn Environment>>,
 }
 
-impl Default for OracleEnvEntry {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+crate::impl_named_default!(
+    OracleEnvEntry,
+    "oracle",
+    "Creates an oracle entry named `\"oracle\"`.",
+    "Creates an oracle entry with a custom display name.",
+    |name| Self { name: name.into(), env: None }
+);
 
-impl OracleEnvEntry {
-    /// Creates an oracle entry named `"oracle"`.
-    pub fn new() -> Self {
-        Self::named("oracle")
-    }
-
-    /// Creates an oracle entry with a custom display name.
-    pub fn named(name: impl Into<String>) -> Self {
-        Self { name: name.into(), env: None }
-    }
+fn require_env<'a>(
+    env: &'a mut Option<Box<dyn Environment>>,
+    label: &str,
+) -> Result<&'a mut (dyn Environment + 'static)> {
+    env.as_deref_mut().ok_or_else(|| WorldBenchError::Entry(format!("{label}::step called before reset")))
 }
 
 impl WorldEntry for OracleEnvEntry {
@@ -166,11 +163,7 @@ impl WorldEntry for OracleEnvEntry {
     }
 
     fn step(&mut self, action: &Action) -> Result<WorldStepPrediction> {
-        let env = self
-            .env
-            .as_mut()
-            .ok_or_else(|| WorldBenchError::Entry("OracleEnvEntry::step called before reset".into()))?;
-        let out = env.step(action);
+        let out = require_env(&mut self.env, "OracleEnvEntry")?.step(action);
         Ok(WorldStepPrediction { frame: out.frame, reward: Some(out.reward), done: Some(out.done) })
     }
 
@@ -188,23 +181,13 @@ pub struct CopyLastEntry {
     last_frame: Option<Image>,
 }
 
-impl Default for CopyLastEntry {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl CopyLastEntry {
-    /// Creates a copy-last baseline entry named `"copy-last"`.
-    pub fn new() -> Self {
-        Self::named("copy-last")
-    }
-
-    /// Creates a copy-last baseline entry with a custom display name.
-    pub fn named(name: impl Into<String>) -> Self {
-        Self { name: name.into(), last_frame: None }
-    }
-}
+crate::impl_named_default!(
+    CopyLastEntry,
+    "copy-last",
+    "Creates a copy-last baseline entry named `\"copy-last\"`.",
+    "Creates a copy-last baseline entry with a custom display name.",
+    |name| Self { name: name.into(), last_frame: None }
+);
 
 impl WorldEntry for CopyLastEntry {
     fn name(&self) -> &str {
@@ -264,10 +247,7 @@ impl WorldEntry for ConstantActionEntry {
     }
 
     fn step(&mut self, _action: &Action) -> Result<WorldStepPrediction> {
-        let env = self
-            .env
-            .as_mut()
-            .ok_or_else(|| WorldBenchError::Entry("ConstantActionEntry::step called before reset".into()))?;
+        let env = require_env(&mut self.env, "ConstantActionEntry")?;
         let fixed = self
             .fixed_action
             .as_ref()
@@ -333,11 +313,7 @@ impl WorldEntry for NoisyOracleEntry {
     }
 
     fn step(&mut self, action: &Action) -> Result<WorldStepPrediction> {
-        let env = self
-            .env
-            .as_mut()
-            .ok_or_else(|| WorldBenchError::Entry("NoisyOracleEntry::step called before reset".into()))?;
-        let mut out = env.step(action);
+        let mut out = require_env(&mut self.env, "NoisyOracleEntry")?.step(action);
         if self.pixel_noise > 0 {
             let amp = self.pixel_noise as i32;
             let span = (2 * amp + 1) as usize;

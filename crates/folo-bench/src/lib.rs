@@ -43,6 +43,31 @@ pub const ENGINE_VERSION: u32 = 1;
 pub use plan::{catalog, check_plan, default_plan, variants};
 pub use score::{Evaluation, Map, Outcome, Sample};
 
+/// Generates `Default`, `pub fn new()`, and `pub fn named(...)` for named benchmark reference entries,
+/// preserving per-method doc comments without repeating constructor boilerplate.
+macro_rules! impl_named_default {
+    ($ty:ty, $default_name:expr, $new_doc:expr, $named_doc:expr, |$name:ident| $init:expr) => {
+        impl Default for $ty {
+            fn default() -> Self {
+                Self::new()
+            }
+        }
+
+        impl $ty {
+            #[doc = $new_doc]
+            pub fn new() -> Self {
+                Self::named($default_name)
+            }
+
+            #[doc = $named_doc]
+            pub fn named($name: impl Into<String>) -> Self {
+                $init
+            }
+        }
+    };
+}
+pub(crate) use impl_named_default;
+
 /// What can go wrong when making a variant of an image.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {

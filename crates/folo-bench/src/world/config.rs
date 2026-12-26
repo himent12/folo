@@ -1,7 +1,10 @@
 //! Configuration and validation for the 4-axis world-model benchmark suite.
 
 use std::collections::HashSet;
+use std::fmt::Debug;
+use std::hash::Hash;
 
+use folo_data::Image;
 use folo_data::world::{ENV_NAMES, PolicyKind};
 use serde::{Deserialize, Serialize};
 
@@ -86,14 +89,7 @@ impl WorldBenchConfig {
 
     /// Validates that a single environment name is supported and returns its canonical lower-case form.
     pub(crate) fn validate_env_name(env_name: &str) -> Result<String> {
-        let canonical = env_name.trim().to_ascii_lowercase();
-        if !ENV_NAMES.contains(&canonical.as_str()) {
-            return Err(WorldBenchError::Config(format!(
-                "unknown world environment {env_name:?}; available: {}",
-                ENV_NAMES.join(", ")
-            )));
-        }
-        Ok(canonical)
+        validate_env_in(env_name, &ENV_NAMES, "world environment").map_err(WorldBenchError::Config)
     }
 
     /// Validates all non-`envs` fields (used by [`crate::world::evaluate_world_entry`] when evaluating one env).
@@ -115,16 +111,15 @@ impl WorldBenchConfig {
                 "counterfactual_horizon must be at least 1 when counterfactual_pairs > 0".into(),
             ));
         }
-        if (self.context_len - 1).checked_add(self.horizon).and_then(|s| s.checked_add(64)).is_none() {
-            return Err(WorldBenchError::Config("context_len + horizon overflows u32".into()));
-        }
-        if self.counterfactual_pairs > 0
-            && (self.context_len - 1)
-                .checked_add(self.counterfactual_horizon)
-                .and_then(|s| s.checked_add(64))
-                .is_none()
-        {
-            return Err(WorldBenchError::Config("context_len + counterfactual_horizon overflows u32".into()));
+        check_context_horizon_u32(self.context_len as usize, self.horizon as usize, "horizon")
+            .map_err(WorldBenchError::Config)?;
+        if self.counterfactual_pairs > 0 {
+            check_context_horizon_u32(
+                self.context_len as usize,
+                self.counterfactual_horizon as usize,
+                "counterfactual_horizon",
+            )
+            .map_err(WorldBenchError::Config)?;
         }
         validate_frame_budget_counts(
             self.resolution,
@@ -137,6 +132,79 @@ impl WorldBenchConfig {
         .map_err(WorldBenchError::Config)?;
         validate_policy(&self.policy).map_err(WorldBenchError::Config)
     }
+}
+
+pub(crate) const fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+pub(crate) fn rgb_frame_bytes(res: [u32; 2]) -> Option<u64> {
+    (res[0] as u64).checked_mul(res[1] as u64).and_then(|n| n.checked_mul(3))
+}
+
+pub(crate) fn check_frame_buf(frame: &Image) -> std::result::Result<(usize, usize, usize), String> {
+    let (w, h) = (frame.width as usize, frame.height as usize);
+    let expected = w
+        .checked_mul(h)
+        .and_then(|n| n.checked_mul(3))
+        .ok_or_else(|| format!("frame size {}x{} overflows RGB buffer", frame.width, frame.height))?;
+    if frame.data.len() != expected {
+        return Err(format!(
+            "frame buffer length {} does not match {}x{}x3 ({expected})",
+            frame.data.len(),
+            w,
+            h
+        ));
+    }
+    Ok((w, h, expected))
+}
+
+pub(crate) fn validate_env_in(
+    env_name: &str,
+    allowed: &[&str],
+    label: &str,
+) -> std::result::Result<String, String> {
+    let canonical = env_name.trim().to_ascii_lowercase();
+    if !allowed.contains(&canonical.as_str()) {
+        return Err(format!("unknown {label} {env_name:?}; available: {}", allowed.join(", ")));
+    }
+    Ok(canonical)
+}
+
+pub(crate) fn check_context_horizon_u32(
+    context_len: usize,
+    horizon: usize,
+    horizon_label: &str,
+) -> std::result::Result<(), String> {
+    let ctx_u32 = u32::try_from(context_len).map_err(|_| "context_len exceeds u32::MAX".to_string())?;
+    let hor_u32 = u32::try_from(horizon).map_err(|_| format!("{horizon_label} exceeds u32::MAX"))?;
+    if (ctx_u32 - 1).checked_add(hor_u32).and_then(|s| s.checked_add(64)).is_none() {
+        return Err(format!("context_len + {horizon_label} overflows u32"));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_unique<T: Eq + Hash + Debug>(
+    items: &[T],
+    label: &str,
+    mut validate_item: impl FnMut(&T) -> std::result::Result<(), String>,
+) -> std::result::Result<(), String> {
+    let mut seen = HashSet::with_capacity(items.len());
+    for item in items {
+        validate_item(item)?;
+        if !seen.insert(item) {
+            return Err(format!("duplicate {label} {item:?}"));
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+pub(crate) fn validate_unit_prob(name: &str, p: f64) -> std::result::Result<(), String> {
+    if !p.is_finite() || !(0.0..=1.0).contains(&p) {
+        return Err(format!("{name} must be finite and in [0.0, 1.0], got {p}"));
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_resolution(res: [u32; 2]) -> std::result::Result<(), String> {
@@ -196,13 +264,7 @@ pub(crate) fn policy_is_finite(policy: &PolicyKind) -> bool {
 }
 
 pub(crate) fn validate_policy(policy: &PolicyKind) -> std::result::Result<(), String> {
-    let check = |name: &str, p: f32| {
-        if !p.is_finite() || !(0.0..=1.0).contains(&p) {
-            Err(format!("policy probability {name} must be finite and in [0.0, 1.0], got {p}"))
-        } else {
-            Ok(())
-        }
-    };
+    let check = |name: &str, p: f32| validate_unit_prob(&format!("policy probability {name}"), p as f64);
     match policy {
         PolicyKind::Random { sticky_prob } => check("sticky_prob", *sticky_prob),
         PolicyKind::Expert | PolicyKind::Paired => Ok(()),

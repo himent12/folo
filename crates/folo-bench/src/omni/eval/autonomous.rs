@@ -8,14 +8,14 @@
 
 use super::{GroundTruthEpisode, evaluate_rollouts};
 use crate::omni::{OmniBenchError, OmniEntry, Result};
+use crate::world::eval::OptionConsistency;
 use crate::world::report::clean_f64;
 use folo_api::{OmniAutonomousWorldAxis, OmniForecastAxis};
 use folo_data::world::{Action, ActionSpace};
 
 #[derive(Default)]
 pub(super) struct ActionForecastAccum {
-    seen_some: bool,
-    seen_none: bool,
+    cons: OptionConsistency,
     disc_correct: u64,
     disc_total: u64,
     cont_abs_err_sum: f64,
@@ -24,11 +24,10 @@ pub(super) struct ActionForecastAccum {
 
 impl ActionForecastAccum {
     pub(super) fn record(&mut self, space: &ActionSpace, gt: &Action, pred: Option<&Action>) -> Result<()> {
+        self.cons.record(pred.is_some());
         let Some(pred) = pred else {
-            self.seen_none = true;
             return Ok(());
         };
-        self.seen_some = true;
         match (space, gt, pred) {
             (ActionSpace::Discrete { names }, Action::Discrete(gt_i), Action::Discrete(pred_i)) => {
                 if (*pred_i as usize) >= names.len() {
@@ -68,13 +67,9 @@ impl ActionForecastAccum {
     }
 
     pub(super) fn check_consistent(&self) -> Result<()> {
-        if self.seen_some && self.seen_none {
-            return Err(OmniBenchError::Entry(
-                "inconsistent predicted_action: step_rollout_autonomous must emit Some(action) or None consistently"
-                    .into(),
-            ));
-        }
-        Ok(())
+        self.cons
+            .check("inconsistent predicted_action: step_rollout_autonomous must emit Some(action) or None consistently")
+            .map_err(OmniBenchError::Entry)
     }
 
     fn finalize(&self) -> (Option<f64>, Option<f64>) {

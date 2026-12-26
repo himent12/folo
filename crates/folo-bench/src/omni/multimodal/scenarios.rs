@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{DEFAULT_CONTEXT_LEN, DEFAULT_HORIZON, DEFAULT_RES};
 use crate::omni::{OmniBenchError, Result};
-use crate::world::config::validate_resolution;
+use crate::pixels::fill_rect_rgb;
+use crate::world::config::{validate_resolution, validate_unit_prob};
 use crate::world::report::clean_f64;
 
 /// Deterministic stochastic ambiguity scenarios whose prefixes are strictly identical across all
@@ -71,24 +72,15 @@ fn rng_unit_f64(rng: &mut Rng) -> f64 {
     ((rng.next_u64() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
 }
 
-#[inline]
-fn validate_prob(name: &str, p: f64) -> Result<()> {
-    if !p.is_finite() || !(0.0..=1.0).contains(&p) {
-        return Err(OmniBenchError::Config(format!("{name} must be finite and in [0.0, 1.0], got {p}")));
-    }
-    Ok(())
-}
-
 impl AmbiguousScenario {
     /// Validate scenario probabilities.
     pub fn validate(&self) -> Result<()> {
-        match *self {
-            Self::IntersectionFork { p_left } => validate_prob("IntersectionFork::p_left", p_left),
-            Self::OccludedEmergence { p_left } => validate_prob("OccludedEmergence::p_left", p_left),
-            Self::StochasticOpponent { turn_prob } => {
-                validate_prob("StochasticOpponent::turn_prob", turn_prob)
-            }
-        }
+        let (name, p) = match *self {
+            Self::IntersectionFork { p_left } => ("IntersectionFork::p_left", p_left),
+            Self::OccludedEmergence { p_left } => ("OccludedEmergence::p_left", p_left),
+            Self::StochasticOpponent { turn_prob } => ("StochasticOpponent::turn_prob", turn_prob),
+        };
+        validate_unit_prob(name, p).map_err(OmniBenchError::Config)
     }
 
     /// Canonical snake_case scenario identifier.
@@ -127,6 +119,15 @@ impl AmbiguousScenario {
         self.prefix_context_with(seed, DEFAULT_RES, DEFAULT_CONTEXT_LEN, DEFAULT_HORIZON)
     }
 
+    fn validate_geometry(&self, resolution: [u32; 2], context_len: usize, horizon: usize) -> Result<()> {
+        self.validate()?;
+        validate_resolution(resolution).map_err(OmniBenchError::Config)?;
+        if context_len == 0 || horizon == 0 {
+            return Err(OmniBenchError::Config("context_len and horizon must be >= 1".into()));
+        }
+        Ok(())
+    }
+
     /// Generate the shared ambiguous prefix with explicit `resolution`, `context_len`, and `horizon`.
     pub fn prefix_context_with(
         &self,
@@ -135,11 +136,7 @@ impl AmbiguousScenario {
         context_len: usize,
         horizon: usize,
     ) -> Result<AmbiguousPrefixContext> {
-        self.validate()?;
-        validate_resolution(resolution).map_err(OmniBenchError::Config)?;
-        if context_len == 0 || horizon == 0 {
-            return Err(OmniBenchError::Config("context_len and horizon must be >= 1".into()));
-        }
+        self.validate_geometry(resolution, context_len, horizon)?;
         let jitter = prefix_jitter(*self, prefix_seed);
         let mut context_frames = Vec::with_capacity(context_len);
         let mut context_boxes = Vec::with_capacity(context_len);
@@ -187,11 +184,7 @@ impl AmbiguousScenario {
         context_len: usize,
         horizon: usize,
     ) -> Result<GroundTruthFuture> {
-        self.validate()?;
-        validate_resolution(resolution).map_err(OmniBenchError::Config)?;
-        if context_len == 0 || horizon == 0 {
-            return Err(OmniBenchError::Config("context_len and horizon must be >= 1".into()));
-        }
+        self.validate_geometry(resolution, context_len, horizon)?;
         let mode_index = self.sample_mode_index(prefix_seed, realization_seed);
         self.realize_mode_with(prefix_seed, mode_index, resolution, horizon)
     }
@@ -343,62 +336,37 @@ fn future_mode_boxes(
     }
 }
 
-fn fill_rect(img: &mut Image, x0: i32, y0: i32, x1: i32, y1: i32, rgb: [u8; 3]) {
-    let w = img.width as i32;
-    let h = img.height as i32;
-    let rx0 = x0.clamp(0, w);
-    let ry0 = y0.clamp(0, h);
-    let rx1 = x1.clamp(0, w);
-    let ry1 = y1.clamp(0, h);
-    for y in ry0..ry1 {
-        for x in rx0..rx1 {
-            let idx = ((y as usize) * (img.width as usize) + (x as usize)) * 3;
-            img.data[idx..idx + 3].copy_from_slice(&rgb);
-        }
+fn fill_norm(img: &mut Image, [x0, y0, x1, y1]: [f64; 4], min_1px: bool, rgb: [u8; 3]) {
+    let (wf, hf) = (img.width as f64, img.height as f64);
+    let (ax, ay) = ((x0 * wf) as i32, (y0 * hf) as i32);
+    let (mut bx, mut by) = ((x1 * wf) as i32, (y1 * hf) as i32);
+    if min_1px {
+        bx = bx.max(ax + 1);
+        by = by.max(ay + 1);
     }
+    let (w, h) = (img.width as usize, img.height as usize);
+    let clamp = |v: i32, max: usize| v.clamp(0, max as i32) as usize;
+    fill_rect_rgb(&mut img.data, w, h, clamp(ax, w), clamp(ay, h), clamp(bx, w), clamp(by, h), rgb);
 }
 
 fn render_scene(scenario: AmbiguousScenario, resolution: [u32; 2], boxes: &[FrameBox]) -> Image {
-    let [w, h] = resolution;
-    let mut img = Image { width: w, height: h, data: vec![0u8; (w as usize) * (h as usize) * 3] };
-    for px in img.data.as_chunks_mut::<3>().0 {
-        *px = [18, 22, 30];
-    }
-    let wf = w as f64;
-    let hf = h as f64;
+    let mut img = Image::new(resolution[0], resolution[1], [18, 22, 30]);
     match scenario {
         AmbiguousScenario::IntersectionFork { .. } => {
-            fill_rect(
-                &mut img,
-                (0.42 * wf) as i32,
-                (0.40 * hf) as i32,
-                (0.58 * wf) as i32,
-                h as i32,
-                [38, 44, 56],
-            );
-            fill_rect(&mut img, 0, (0.38 * hf) as i32, w as i32, (0.56 * hf) as i32, [38, 44, 56]);
+            fill_norm(&mut img, [0.42, 0.40, 0.58, 1.0], false, [38, 44, 56]);
+            fill_norm(&mut img, [0.0, 0.38, 1.0, 0.56], false, [38, 44, 56]);
         }
         AmbiguousScenario::OccludedEmergence { .. } => {
-            fill_rect(
-                &mut img,
-                (0.40 * wf) as i32,
-                (0.28 * hf) as i32,
-                (0.60 * wf) as i32,
-                (0.72 * hf) as i32,
-                [88, 96, 112],
-            );
+            fill_norm(&mut img, [0.40, 0.28, 0.60, 0.72], false, [88, 96, 112]);
         }
         AmbiguousScenario::StochasticOpponent { .. } => {
-            fill_rect(&mut img, 0, (0.48 * hf) as i32, w as i32, (0.50 * hf) as i32, [34, 40, 52]);
+            fill_norm(&mut img, [0.0, 0.48, 1.0, 0.50], false, [34, 40, 52]);
         }
     }
     for b in boxes {
         let color = if b.class_id == 0 { [235, 92, 62] } else { [64, 188, 228] };
-        let x0 = ((b.cx - 0.5 * b.w) as f64 * wf) as i32;
-        let y0 = ((b.cy - 0.5 * b.h) as f64 * hf) as i32;
-        let x1 = ((b.cx + 0.5 * b.w) as f64 * wf) as i32;
-        let y1 = ((b.cy + 0.5 * b.h) as f64 * hf) as i32;
-        fill_rect(&mut img, x0, y0, x1.max(x0 + 1), y1.max(y0 + 1), color);
+        let (cx, cy, hw, hh) = (b.cx as f64, b.cy as f64, 0.5 * b.w as f64, 0.5 * b.h as f64);
+        fill_norm(&mut img, [cx - hw, cy - hh, cx + hw, cy + hh], true, color);
     }
     img
 }

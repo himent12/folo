@@ -1,6 +1,12 @@
 //! Integration, separation, determinism, golden-fingerprint, JSON-safety, and fork-parity tests for the
 //! 4-axis world-model benchmark suite (`folo_bench::world`).
 
+mod common;
+
+use std::cell::Cell;
+use std::fmt::Debug;
+
+use common::{assert_close_f64, assert_json_roundtrip, in_pool};
 use folo_bench::world::{
     ConstantActionEntry, CopyLastEntry, HORIZON_ANCHORS, MAX_PSNR_DB, NoForkEntry, NoisyOracleEntry,
     OracleEnvEntry, WORLD_BENCH_ENGINE_VERSION, WorldBenchConfig, WorldBenchError, WorldBenchReport,
@@ -12,17 +18,12 @@ use serde_json::Value;
 
 fn fast_suite_config() -> WorldBenchConfig {
     WorldBenchConfig {
-        envs: vec!["arena".into(), "breakout".into(), "drive".into()],
-        resolution: [64, 64],
-        context_len: 4,
         horizon: 16,
         episodes_per_env: 3,
         counterfactual_pairs: 4,
         counterfactual_horizon: 6,
         seed: 2026,
-        policy: PolicyKind::default(),
-        entity_color_tol: 36,
-        continuous: None,
+        ..WorldBenchConfig::default()
     }
 }
 
@@ -37,16 +38,26 @@ fn tiny_env_cfg(env: &str) -> WorldBenchConfig {
         counterfactual_horizon: 0,
         seed: 5,
         policy: PolicyKind::Expert,
-        entity_color_tol: 36,
-        continuous: None,
+        ..WorldBenchConfig::default()
     }
 }
 
-fn in_pool<T: Send>(threads: usize, f: &(dyn Fn() -> T + Sync)) -> T {
-    rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(f)
+fn arena_hud_y(w: usize, h: usize) -> usize {
+    ((h as f32 * 0.09).max((w.min(h) as f32 * 0.04).max(3.0) + 4.0) as usize).min(h)
+}
+
+#[track_caller]
+fn assert_world_config_err<T: Debug>(res: folo_bench::world::Result<T>, ctx: &str) {
+    assert!(matches!(res, Err(WorldBenchError::Config(_))), "{ctx}: expected Config error, got {res:?}");
+}
+
+#[track_caller]
+fn assert_world_entry_err<T: Debug>(res: folo_bench::world::Result<T>, ctx: &str) {
+    assert!(matches!(res, Err(WorldBenchError::Entry(_))), "{ctx}: expected Entry error, got {res:?}");
 }
 
 /// Checks both JSON values are equal (floats within `1e-12`), finite, and contain zero `null`s.
+#[track_caller]
 fn assert_json_close(a: &Value, b: &Value, path: &str) {
     match (a, b) {
         (Value::Null, _) | (_, Value::Null) => panic!("unexpected JSON null at {path}"),
@@ -144,9 +155,8 @@ fn oracle_vs_copy_last_separation() {
             (o.counterfactual.eligible_pairs, o.counterfactual.acs_accuracy),
             (cfg.counterfactual_pairs, Some(1.0))
         );
-        assert!(
-            o.counterfactual.gt_divergence > 0.0 && (o.counterfactual.divergence_ratio - 1.0).abs() < 1e-12
-        );
+        assert!(o.counterfactual.gt_divergence > 0.0);
+        assert_close_f64(o.counterfactual.divergence_ratio, 1.0, 1e-12, "divergence_ratio");
         assert_eq!(
             (o.entity_tracking.mean_centroid_err_px, o.entity_tracking.presence_accuracy),
             (Some(0.0), 1.0)
@@ -162,7 +172,7 @@ fn oracle_vs_copy_last_separation() {
         assert!(
             c.horizon.steps.iter().all(|s| s.copy_last_delta_psnr.abs() < 1e-6 && s.motion_delta_l1 == 0.0)
         );
-        assert!(c.horizon.mean_copy_last_delta_psnr.abs() < 1e-6);
+        assert_close_f64(c.horizon.mean_copy_last_delta_psnr, 0.0, 1e-6, "copy mean_copy_last_delta_psnr");
         assert_eq!(
             (
                 c.counterfactual.acs_divergence,
@@ -196,11 +206,8 @@ fn oracle_vs_copy_last_separation() {
         ),
         (1.0, 0.0, 0.0, Some(1.0), Some(0.0), 1.0, Some(0.0), None)
     );
-    assert!(
-        cs.mean_copy_last_delta_psnr.abs() < 1e-6
-            && cs.mean_psnr < os.mean_psnr
-            && cs.mean_ssim < os.mean_ssim
-    );
+    assert_close_f64(cs.mean_copy_last_delta_psnr, 0.0, 1e-6, "copy summary delta_psnr");
+    assert!(cs.mean_psnr < os.mean_psnr && cs.mean_ssim < os.mean_ssim);
     assert_eq!((cs.acs_divergence, cs.acs_accuracy), (0.0, Some(0.0)));
     assert!(cs.mean_centroid_err_px.unwrap() > os.mean_centroid_err_px.unwrap());
 
@@ -265,10 +272,7 @@ fn determinism_and_golden_fingerprint() {
 #[test]
 fn config_validation_and_static_json_safety() {
     let base = fast_suite_config();
-    assert_eq!(
-        serde_json::from_str::<WorldBenchConfig>(&serde_json::to_string(&base).unwrap()).unwrap(),
-        base
-    );
+    assert_json_roundtrip(&base);
 
     let invalid = [
         WorldBenchConfig { envs: vec![], ..base.clone() },
@@ -300,10 +304,7 @@ fn config_validation_and_static_json_safety() {
     ];
     let mut oracle = OracleEnvEntry::new();
     for bad in invalid {
-        assert!(
-            matches!(evaluate_world_suite(&bad, &mut oracle), Err(WorldBenchError::Config(_))),
-            "{bad:?}"
-        );
+        assert_world_config_err(evaluate_world_suite(&bad, &mut oracle), &format!("{bad:?}"));
     }
 
     let tiny = WorldBenchConfig {
@@ -322,7 +323,7 @@ fn config_validation_and_static_json_safety() {
             done: None,
         }),
     ] {
-        assert!(matches!(evaluate_world_suite(&tiny, &mut bad_entry), Err(WorldBenchError::Entry(_))));
+        assert_world_entry_err(evaluate_world_suite(&tiny, &mut bad_entry), "bad const entry");
     }
 
     // Exact static frames (Breakout post-miss) cap PSNR cleanly without Inf - Inf.
@@ -390,18 +391,8 @@ fn counterfactual_fork_vs_reset_parity() {
         ..cfg
     };
     let (mut fork_resets, mut reset_resets) = (0usize, 0usize);
-    let mut c_fork = MapOracle {
-        inner: OracleEnvEntry::new(),
-        on_reset: |_: &WorldRolloutContext| fork_resets += 1,
-        on_step: |_: &mut WorldStepPrediction| {},
-        allow_fork: true,
-    };
-    let mut c_reset = MapOracle {
-        inner: OracleEnvEntry::new(),
-        on_reset: |_: &WorldRolloutContext| reset_resets += 1,
-        on_step: |_: &mut WorldStepPrediction| {},
-        allow_fork: false,
-    };
+    let mut c_fork = MapOracle { allow_fork: true, ..MapOracle::new(|_| fork_resets += 1, |_| {}) };
+    let mut c_reset = MapOracle::new(|_| reset_resets += 1, |_| {});
     assert_eq!(
         evaluate_world_entry("arena", &one_env, &mut c_fork).unwrap(),
         evaluate_world_entry("arena", &one_env, &mut c_reset).unwrap()
@@ -448,8 +439,7 @@ fn benchmark_edge_cases_and_regression_guards() {
         |_| {},
         |pred| {
             let (w, h) = (pred.frame.width as usize, pred.frame.height as usize);
-            let top_y = ((h as f32 * 0.09).max((w.min(h) as f32 * 0.04).max(3.0) + 4.0) as usize).min(h);
-            for px in pred.frame.data[top_y * w * 3..].as_chunks_mut::<3>().0 {
+            for px in pred.frame.data[arena_hud_y(w, h) * w * 3..].as_chunks_mut::<3>().0 {
                 if px[0].abs_diff(250) <= 45 && px[1].abs_diff(210) <= 45 && px[2].abs_diff(35) <= 45 {
                     *px = [28, 33, 43];
                 }
@@ -466,8 +456,7 @@ fn benchmark_edge_cases_and_regression_guards() {
         |_| {},
         |pred| {
             let (w, h) = (pred.frame.width as usize, pred.frame.height as usize);
-            let top_y = ((h as f32 * 0.09).max((w.min(h) as f32 * 0.04).max(3.0) + 4.0) as usize).min(h);
-            for px in pred.frame.data[..top_y * w * 3].as_chunks_mut::<3>().0 {
+            for px in pred.frame.data[..arena_hud_y(w, h) * w * 3].as_chunks_mut::<3>().0 {
                 *px = [115, 130, 150];
             }
         },
@@ -498,7 +487,7 @@ fn benchmark_edge_cases_and_regression_guards() {
     assert_eq!((c_rd.done_precision, c_rd.done_recall, c_rd.done_f1), (Some(0.0), Some(0.0), Some(0.0)));
 
     for (delay, want) in [(false, Some(1.0)), (true, Some(0.0))] {
-        let state = std::cell::Cell::new((false, false));
+        let state = Cell::new((false, false));
         let mut entry = MapOracle::new(
             |_| state.set((false, false)),
             |pred| {
@@ -541,7 +530,7 @@ fn benchmark_edge_cases_and_regression_guards() {
 
     // 5. Selective per-step and cross-env head omission rejected; `check_finite` catches NaN policy.
     for toggle_done in [false, true] {
-        let step = std::cell::Cell::new(0usize);
+        let step = Cell::new(0usize);
         let mut sel = MapOracle::new(
             |_| step.set(0),
             |pred| {
@@ -551,12 +540,12 @@ fn benchmark_edge_cases_and_regression_guards() {
                 pred.done = (toggle_done && emit).then_some(DoneFlag::Running);
             },
         );
-        assert!(matches!(
+        assert_world_entry_err(
             evaluate_world_entry("arena", &tiny_arena, &mut sel),
-            Err(WorldBenchError::Entry(_))
-        ));
+            "selective head omission",
+        );
     }
-    let emit_heads = std::cell::Cell::new(true);
+    let emit_heads = Cell::new(true);
     let mut env_sel = MapOracle::new(
         |ctx| emit_heads.set(ctx.env_name == "arena"),
         |pred| {
@@ -567,7 +556,7 @@ fn benchmark_edge_cases_and_regression_guards() {
     );
     let two_env =
         WorldBenchConfig { envs: vec!["arena".into(), "breakout".into()], horizon: 2, ..tiny_arena.clone() };
-    assert!(matches!(evaluate_world_suite(&two_env, &mut env_sel), Err(WorldBenchError::Entry(_))));
+    assert_world_entry_err(evaluate_world_suite(&two_env, &mut env_sel), "cross-env head omission");
 
     let mut polluted = evaluate_world_suite(&tiny_arena, &mut oracle).unwrap();
     assert!(polluted.check_finite().is_ok());

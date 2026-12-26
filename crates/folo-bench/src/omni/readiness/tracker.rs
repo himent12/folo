@@ -8,6 +8,7 @@ use folo_data::Image;
 use folo_data::world::Action;
 use folo_vision::{Detection, Xyxy};
 
+use crate::omni::eval::{box_iou_f32 as box_iou, clip_box, greedy_match_1to1};
 use crate::omni::{OmniEntry, OmniStepOut, Result, StatelessOracleVisionEntry};
 use crate::world::WorldRolloutContext;
 
@@ -147,23 +148,16 @@ impl KalmanTrack {
         self.cy.predict(1.0, cfg.pos_q, cfg.vel_q);
         self.w.predict(cfg.size_vel_damping, cfg.pos_q * 0.25, cfg.vel_q * 0.25);
         self.h.predict(cfg.size_vel_damping, cfg.pos_q * 0.25, cfg.vel_q * 0.25);
-        let (wf, hf) = (frame_size[0] as f64, frame_size[1] as f64);
-        let max_w = wf.max(1.0);
-        let max_h = hf.max(1.0);
-        self.w.x = if self.w.x.is_finite() { self.w.x.clamp(1.0, max_w) } else { 1.0 };
-        self.h.x = if self.h.x.is_finite() { self.h.x.clamp(1.0, max_h) } else { 1.0 };
-        // Keep predicted centers within frame boundaries while coasting.
-        let half_w = self.w.x * 0.5;
-        let half_h = self.h.x * 0.5;
-        if wf > 0.0 && self.cx.x.is_finite() {
-            let lo = half_w.min(wf);
-            let hi = (wf - half_w).max(0.0);
-            self.cx.x = if lo <= hi { self.cx.x.clamp(lo, hi) } else { wf * 0.5 };
+        let [wf, hf] = frame_size.map(f64::from);
+        for (ax, bound) in [(&mut self.w, wf), (&mut self.h, hf)] {
+            ax.x = if ax.x.is_finite() { ax.x.clamp(1.0, bound.max(1.0)) } else { 1.0 };
         }
-        if hf > 0.0 && self.cy.x.is_finite() {
-            let lo = half_h.min(hf);
-            let hi = (hf - half_h).max(0.0);
-            self.cy.x = if lo <= hi { self.cy.x.clamp(lo, hi) } else { hf * 0.5 };
+        for (pos, half, bound) in [(&mut self.cx.x, self.w.x * 0.5, wf), (&mut self.cy.x, self.h.x * 0.5, hf)]
+        {
+            if bound > 0.0 && pos.is_finite() {
+                let (lo, hi) = (half.min(bound), (bound - half).max(0.0));
+                *pos = if lo <= hi { pos.clamp(lo, hi) } else { bound * 0.5 };
+            }
         }
         self.time_since_update = self.time_since_update.saturating_add(1);
     }
@@ -199,30 +193,6 @@ impl KalmanTrack {
     }
 }
 
-#[inline]
-fn box_is_finite(b: Xyxy) -> bool {
-    b.x1.is_finite() && b.y1.is_finite() && b.x2.is_finite() && b.y2.is_finite()
-}
-
-#[inline]
-fn box_iou(a: Xyxy, b: Xyxy) -> f32 {
-    if !(box_is_finite(a) && box_is_finite(b)) {
-        return 0.0;
-    }
-    let ix1 = a.x1.max(b.x1);
-    let iy1 = a.y1.max(b.y1);
-    let ix2 = a.x2.min(b.x2);
-    let iy2 = a.y2.min(b.y2);
-    let iw = (ix2 - ix1).max(0.0);
-    let ih = (iy2 - iy1).max(0.0);
-    let inter = iw * ih;
-    if inter <= 0.0 {
-        return 0.0;
-    }
-    let union = a.area() + b.area() - inter;
-    if union > 0.0 && union.is_finite() { inter / union } else { 0.0 }
-}
-
 /// Deterministic Constant-Velocity Kalman + Greedy IoU Detector+Tracker baseline implementing [`OmniEntry`].
 ///
 /// Wraps any single-frame detector (default [`StatelessOracleVisionEntry`]) so every Omni model can be
@@ -237,24 +207,15 @@ pub struct DetectorKalmanTrackerEntry {
     frame_size: [u32; 2],
 }
 
-impl Default for DetectorKalmanTrackerEntry {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+crate::impl_named_default!(
+    DetectorKalmanTrackerEntry,
+    "detector-kalman-tracker",
+    "Creates a detector+tracker baseline named `\"detector-kalman-tracker\"` wrapping [`StatelessOracleVisionEntry`].",
+    "Creates a detector+tracker baseline with a custom display name wrapping [`StatelessOracleVisionEntry`].",
+    |name| Self::wrapping(name, Box::new(StatelessOracleVisionEntry::new()))
+);
 
 impl DetectorKalmanTrackerEntry {
-    /// Creates a detector+tracker baseline named `"detector-kalman-tracker"` wrapping
-    /// [`StatelessOracleVisionEntry`].
-    pub fn new() -> Self {
-        Self::named("detector-kalman-tracker")
-    }
-
-    /// Creates a detector+tracker baseline with a custom display name wrapping [`StatelessOracleVisionEntry`].
-    pub fn named(name: impl Into<String>) -> Self {
-        Self::wrapping(name, Box::new(StatelessOracleVisionEntry::new()))
-    }
-
     /// Wraps any [`OmniEntry`] detector inside the constant-velocity Kalman + greedy IoU tracker.
     pub fn wrapping(name: impl Into<String>, detector: Box<dyn OmniEntry>) -> Self {
         Self {
@@ -274,14 +235,14 @@ impl DetectorKalmanTrackerEntry {
     }
 
     fn sanitize_input(det: &Detection, frame_size: [u32; 2]) -> Option<Detection> {
-        if !(box_is_finite(det.bbox) && det.score.is_finite()) {
+        if !det.score.is_finite() {
             return None;
         }
-        let bbox = det.bbox.clip(frame_size[0] as f32, frame_size[1] as f32);
-        if !(box_is_finite(bbox) && bbox.x2 > bbox.x1 && bbox.y2 > bbox.y1) {
-            return None;
-        }
-        Some(Detection { bbox, score: det.score.clamp(0.0, 1.0), class: det.class })
+        Some(Detection {
+            bbox: clip_box(det.bbox, frame_size)?,
+            score: det.score.clamp(0.0, 1.0),
+            class: det.class,
+        })
     }
 
     fn step_tracks(&mut self, dets: &[Detection]) -> Vec<Detection> {
@@ -313,15 +274,15 @@ impl DetectorKalmanTrackerEntry {
                 .then_with(|| a.2.cmp(&b.2))
         });
 
-        let mut matched_tracks = vec![false; self.tracks.len()];
-        let mut matched_dets = vec![false; dets.len()];
-        for &(_, ti, di) in &pairs {
-            if !matched_tracks[ti] && !matched_dets[di] {
-                matched_tracks[ti] = true;
-                matched_dets[di] = true;
+        let (_, matched_dets) = greedy_match_1to1(
+            self.tracks.len(),
+            dets.len(),
+            &pairs,
+            |&(_, ti, di)| (ti, di),
+            |&(_, ti, di)| {
                 self.tracks[ti].update(&dets[di], &self.config);
-            }
-        }
+            },
+        );
 
         // Spawn new tracks for unmatched valid detections.
         for (di, det) in dets.iter().enumerate() {

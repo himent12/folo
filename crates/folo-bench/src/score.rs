@@ -208,7 +208,7 @@ fn prepare_all(samples: &[Sample], num_classes: usize, scored: bool) -> Vec<Prep
 
 /// IoU in f64 with precomputed areas, bit-exact with `folo_vision::metrics::iou_f64`.
 #[inline]
-pub(super) fn iou_with_areas(a: &Xyxy, a_area: f64, b: &Xyxy, b_area: f64) -> f64 {
+pub(crate) fn iou_with_areas(a: &Xyxy, a_area: f64, b: &Xyxy, b_area: f64) -> f64 {
     let w = (a.x2 as f64).min(b.x2 as f64) - (a.x1 as f64).max(b.x1 as f64);
     if w <= 0.0 {
         return 0.0;
@@ -223,8 +223,13 @@ pub(super) fn iou_with_areas(a: &Xyxy, a_area: f64, b: &Xyxy, b_area: f64) -> f6
 }
 
 #[inline]
-fn box_area_f64(b: &Xyxy) -> f64 {
+pub(crate) fn box_area_f64(b: &Xyxy) -> f64 {
     (b.x2 as f64 - b.x1 as f64) * (b.y2 as f64 - b.y1 as f64)
+}
+
+#[inline]
+pub(crate) fn box_area_clamped_f64(b: &Xyxy) -> f64 {
+    (b.x2 as f64 - b.x1 as f64).max(0.0) * (b.y2 as f64 - b.y1 as f64).max(0.0)
 }
 
 /// Reusable scratch buffers for [`match_image_into`].
@@ -237,10 +242,14 @@ struct MatchScratch {
     out: Vec<Option<f64>>,
 }
 
-/// The matching of one image into `sc.out`: for each detection (input order) the IoU of the true box it matches,
-/// if any; returns how many true boxes were matched. Class-indexed so each detection only checks truths of its
-/// own class.
-fn match_image_into(dets: &[Detection], truths: &[Truth], sc: &mut MatchScratch) -> usize {
+/// Class-indexed greedy IoU >= 0.50 matching with custom per-class ordering comparators.
+fn match_sorted_into(
+    dets: &[Detection],
+    truths: &[Truth],
+    sc: &mut MatchScratch,
+    det_cmp: impl Fn(&Detection, &Detection) -> std::cmp::Ordering,
+    gt_cmp: impl Fn(&Truth, &Truth) -> std::cmp::Ordering,
+) -> usize {
     sc.out.clear();
     sc.out.resize(dets.len(), None);
     if dets.is_empty() || truths.is_empty() {
@@ -248,11 +257,10 @@ fn match_image_into(dets: &[Detection], truths: &[Truth], sc: &mut MatchScratch)
     }
     sc.det_order.clear();
     sc.det_order.extend(0..dets.len());
-    sc.det_order
-        .sort_by(|&a, &b| dets[a].class.cmp(&dets[b].class).then(dets[b].score.total_cmp(&dets[a].score)));
+    sc.det_order.sort_by(|&a, &b| det_cmp(&dets[a], &dets[b]));
     sc.gt_order.clear();
     sc.gt_order.extend(0..truths.len());
-    sc.gt_order.sort_by_key(|&g| truths[g].class);
+    sc.gt_order.sort_by(|&a, &b| gt_cmp(&truths[a], &truths[b]));
 
     let mut matched = 0;
     let (mut di, mut gi) = (0, 0);
@@ -299,6 +307,37 @@ fn match_image_into(dets: &[Detection], truths: &[Truth], sc: &mut MatchScratch)
         gi = g_end;
     }
     matched
+}
+
+/// The matching of one image into `sc.out`: for each detection (input order) the IoU of the true box it matches,
+/// if any; returns how many true boxes were matched. Class-indexed so each detection only checks truths of its
+/// own class.
+fn match_image_into(dets: &[Detection], truths: &[Truth], sc: &mut MatchScratch) -> usize {
+    match_sorted_into(
+        dets,
+        truths,
+        sc,
+        |a, b| a.class.cmp(&b.class).then(b.score.total_cmp(&a.score)),
+        |a, b| a.class.cmp(&b.class),
+    )
+}
+
+/// Permutation-invariant class-aware IoU >= 0.50 matching with full box-coordinate tie-breaking.
+pub(crate) fn match_image_canonical(dets: &[Detection], truths: &[Truth]) -> Vec<Option<f64>> {
+    let mut sc = MatchScratch::default();
+    match_sorted_into(
+        dets,
+        truths,
+        &mut sc,
+        |a, b| {
+            a.class
+                .cmp(&b.class)
+                .then_with(|| b.score.total_cmp(&a.score))
+                .then_with(|| crate::omni::eval::bbox_cmp(&a.bbox, &b.bbox))
+        },
+        |a, b| a.class.cmp(&b.class).then_with(|| crate::omni::eval::bbox_cmp(&a.bbox, &b.bbox)),
+    );
+    sc.out
 }
 
 /// Convenience wrapper for one-off matching.

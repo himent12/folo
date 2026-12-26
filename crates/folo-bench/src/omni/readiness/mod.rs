@@ -22,8 +22,6 @@
 pub mod eval;
 pub mod tracker;
 
-use std::collections::HashSet;
-
 use folo_data::world::{ALL_ENV_NAMES, PolicyKind};
 use serde::{Deserialize, Serialize};
 
@@ -31,7 +29,10 @@ pub use folo_api::OMNI_READINESS_ENGINE_VERSION;
 
 use super::{OmniBenchError, Result};
 use crate::world::MAX_BENCH_FRAME_BYTES;
-use crate::world::config::{validate_policy, validate_resolution};
+use crate::world::config::{
+    check_context_horizon_u32, check_unique, is_false, rgb_frame_bytes, validate_env_in, validate_policy,
+    validate_resolution,
+};
 
 pub use eval::{apply_lighting_shift, evaluate_omni_readiness};
 pub use tracker::{DetectorKalmanTrackerEntry, KalmanTrackerConfig};
@@ -44,10 +45,6 @@ pub const DEFAULT_READINESS_RESOLUTIONS: [[u32; 2]; 2] = [[64, 64], [128, 128]];
 
 /// Maximum allowed single blackout gap length to bound memory and runtime safely.
 pub const MAX_OCCLUSION_GAP: u32 = 256;
-
-const fn is_false(b: &bool) -> bool {
-    !*b
-}
 
 /// Configuration for running [`evaluate_omni_readiness`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -104,15 +101,8 @@ impl OmniReadinessConfig {
                 "resolutions must contain at least one [width, height] pair".into(),
             ));
         }
-        let mut seen_res = HashSet::with_capacity(self.resolutions.len());
-        for &res in &self.resolutions {
-            validate_resolution(res).map_err(OmniBenchError::Config)?;
-            if !seen_res.insert(res) {
-                return Err(OmniBenchError::Config(format!(
-                    "duplicate resolution {res:?} in readiness config"
-                )));
-            }
-        }
+        check_unique(&self.resolutions, "resolution in readiness config", |&res| validate_resolution(res))
+            .map_err(OmniBenchError::Config)?;
         if self.episodes == 0 || self.context_len == 0 || self.eval_steps == 0 {
             return Err(OmniBenchError::Config(
                 "episodes, context_len, and eval_steps must each be at least 1".into(),
@@ -123,53 +113,39 @@ impl OmniReadinessConfig {
                 "occlusion_gaps must contain at least one positive gap length".into(),
             ));
         }
-        let mut seen_gaps = HashSet::with_capacity(self.occlusion_gaps.len());
-        for &gap in &self.occlusion_gaps {
+        check_unique(&self.occlusion_gaps, "occlusion gap in readiness config", |&gap| {
             if gap == 0 || gap > MAX_OCCLUSION_GAP {
-                return Err(OmniBenchError::Config(format!(
-                    "occlusion gap {gap} must be in 1..={MAX_OCCLUSION_GAP}"
-                )));
+                Err(format!("occlusion gap {gap} must be in 1..={MAX_OCCLUSION_GAP}"))
+            } else {
+                Ok(())
             }
-            if !seen_gaps.insert(gap) {
-                return Err(OmniBenchError::Config(format!(
-                    "duplicate occlusion gap {gap} in readiness config"
-                )));
-            }
-        }
+        })
+        .map_err(OmniBenchError::Config)?;
         validate_policy(&self.policy).map_err(OmniBenchError::Config)?;
 
         let max_gap = self.occlusion_gaps.iter().copied().max().unwrap_or(1) as usize;
         let max_horizon = self.eval_steps.max(max_gap + 2);
-        let ctx_u32 = u32::try_from(self.context_len)
-            .map_err(|_| OmniBenchError::Config("context_len exceeds u32::MAX".into()))?;
-        let hor_u32 = u32::try_from(max_horizon)
-            .map_err(|_| OmniBenchError::Config("eval_steps / occlusion gap exceeds u32::MAX".into()))?;
-        if (ctx_u32 - 1).checked_add(hor_u32).and_then(|s| s.checked_add(64)).is_none() {
-            return Err(OmniBenchError::Config("context_len + horizon overflows u32".into()));
-        }
+        check_context_horizon_u32(self.context_len, max_horizon, "eval_steps / occlusion gap")
+            .map_err(OmniBenchError::Config)?;
 
         // Enforce bounded RGB working-set memory across the largest probe.
         let max_res_bytes = std::iter::once(self.resolution)
             .chain(self.resolutions.iter().copied())
-            .map(|r| (r[0] as u64) * (r[1] as u64) * 3)
+            .filter_map(rgb_frame_bytes)
             .max()
             .unwrap_or(0);
-        let primary_bytes = (self.resolution[0] as u64) * (self.resolution[1] as u64) * 3;
-        let per_ep_occ = (self.context_len as u64).checked_add(max_horizon as u64);
-        let occ_bytes = per_ep_occ
-            .and_then(|f| f.checked_mul(self.episodes as u64))
-            .and_then(|f| f.checked_mul(primary_bytes));
-        let cut_bytes = (self.context_len as u64)
-            .checked_add(self.eval_steps as u64)
-            .and_then(|f| f.checked_mul(self.episodes as u64))
-            .and_then(|f| f.checked_mul(2))
-            .and_then(|f| f.checked_mul(primary_bytes));
-        let scale_bytes = (self.context_len as u64)
-            .checked_add(self.eval_steps as u64)
-            .and_then(|f| f.checked_mul(self.episodes as u64))
-            .and_then(|f| f.checked_mul(max_res_bytes));
-
-        let peak = occ_bytes.zip(cut_bytes).zip(scale_bytes).map(|((a, b), c)| a.max(b).max(c));
+        let primary_bytes = rgb_frame_bytes(self.resolution).unwrap_or(u64::MAX);
+        let ep_bytes = |horizon: usize, mult: u64, per_frame: u64| {
+            (self.context_len as u64)
+                .checked_add(horizon as u64)
+                .and_then(|f| f.checked_mul(self.episodes as u64))
+                .and_then(|f| f.checked_mul(mult))
+                .and_then(|f| f.checked_mul(per_frame))
+        };
+        let peak = ep_bytes(max_horizon, 1, primary_bytes)
+            .zip(ep_bytes(self.eval_steps, 2, primary_bytes))
+            .zip(ep_bytes(self.eval_steps, 1, max_res_bytes))
+            .map(|((a, b), c)| a.max(b).max(c));
         match peak {
             Some(bytes) if bytes <= MAX_BENCH_FRAME_BYTES => Ok(()),
             _ => Err(OmniBenchError::Config(format!(
@@ -180,15 +156,8 @@ impl OmniReadinessConfig {
 
     /// Returns the trimmed lower-case canonical environment name if supported by [`ALL_ENV_NAMES`].
     pub(crate) fn canonical_env_name(&self) -> Result<String> {
-        let canonical = self.env_name.trim().to_ascii_lowercase();
-        if !ALL_ENV_NAMES.contains(&canonical.as_str()) {
-            return Err(OmniBenchError::Config(format!(
-                "unknown omni readiness environment {:?}; available: {}",
-                self.env_name,
-                ALL_ENV_NAMES.join(", ")
-            )));
-        }
-        Ok(canonical)
+        validate_env_in(&self.env_name, &ALL_ENV_NAMES, "omni readiness environment")
+            .map_err(OmniBenchError::Config)
     }
 
     /// Returns sorted occlusion gaps (`>= 1`).

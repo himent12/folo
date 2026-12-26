@@ -28,7 +28,7 @@ use folo_vision::Detection;
 use serde::{Deserialize, Serialize};
 
 use super::{OmniBenchError, Result};
-use crate::world::config::validate_resolution;
+use crate::world::config::{rgb_frame_bytes, validate_resolution};
 
 pub use baselines::{CopyLastMultimodalEntry, ModeAverageBaselineEntry, OracleMultimodalEntry};
 pub use eval::evaluate_omni_multimodal;
@@ -150,14 +150,11 @@ impl OmniMultimodalBenchConfig {
                 self.mode_match_radius
             )));
         }
-        let frame_bytes = (self.resolution[0] as usize)
-            .checked_mul(self.resolution[1] as usize)
-            .and_then(|px| px.checked_mul(3));
-        let prefix_bytes = frame_bytes
-            .and_then(|fb| fb.checked_mul(self.context_len))
-            .and_then(|b| b.checked_mul(self.num_prefixes));
+        let prefix_bytes = rgb_frame_bytes(self.resolution)
+            .and_then(|fb| fb.checked_mul(self.context_len as u64))
+            .and_then(|b| b.checked_mul(self.num_prefixes as u64));
         match prefix_bytes {
-            Some(bytes) if bytes <= MAX_PREFIX_RGB_BYTES => {}
+            Some(bytes) if bytes <= MAX_PREFIX_RGB_BYTES as u64 => {}
             Some(bytes) => {
                 return Err(OmniBenchError::Config(format!(
                     "prefix RGB buffer budget exceeded: {bytes} bytes > MAX_PREFIX_RGB_BYTES ({MAX_PREFIX_RGB_BYTES})"

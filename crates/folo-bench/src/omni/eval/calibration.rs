@@ -14,20 +14,19 @@
 //!   memory, measuring both OOD separation (`ood_auroc`) and no-harm abstention
 //!   (`prior_mismatch_delta_map50 = temporal_map50 - stateless_map50`).
 
-use folo_vision::{Detection, Evaluator, Truth, Xyxy};
+use folo_vision::{Detection, Evaluator, Truth};
 use serde::{Deserialize, Serialize};
 
-use super::{Suite, sanitize_detections, validate_latency, validate_step_out};
+use super::fingerprint::write_omni_cfg_prefix;
+use super::{Suite, eval_map50, sanitize_detections, validate_latency, validate_step_out};
 use crate::omni::config::{OMNI_BENCH_ENGINE_VERSION, OmniBenchConfig};
 use crate::omni::entries::frame_boxes_to_truths;
 use crate::omni::{OmniBenchError, OmniEntry, Result};
-use crate::world::report::{Digest128, clean_f64};
+use crate::score::match_image_canonical;
+use crate::world::report::{Digest128, all_finite, all_opt_finite, clean_f64};
 
 /// Default number of equal-width confidence bins used for ECE in [`evaluate_omni_calibration`].
 pub const DEFAULT_CALIBRATION_BINS: usize = 15;
-
-/// IoU threshold (`0.50`) used to classify detections as true/false positives for calibration.
-const CALIBRATION_MATCH_IOU: f64 = 0.5;
 
 /// Deterministic calibration, selective-prediction, and OOD / prior-mismatch report produced by
 /// [`evaluate_omni_calibration`].
@@ -317,8 +316,8 @@ pub fn evaluate_omni_calibration<E: OmniEntry + ?Sized>(
     }
 
     let ood_auroc = compute_auroc(&id_uncertainties, &ood_uncertainties);
-    let prior_mismatch_temporal_map50 = clean_f64(mismatch_temporal_eval.compute().map50 as f64);
-    let prior_mismatch_stateless_map50 = clean_f64(mismatch_stateless_eval.compute().map50 as f64);
+    let prior_mismatch_temporal_map50 = eval_map50(&mismatch_temporal_eval);
+    let prior_mismatch_stateless_map50 = eval_map50(&mismatch_stateless_eval);
     let prior_mismatch_delta_map50 =
         clean_f64(prior_mismatch_temporal_map50 - prior_mismatch_stateless_map50);
 
@@ -358,107 +357,21 @@ fn record_uncertainty(unc: Option<f64>, context: &str, out: &mut Vec<f64>) -> Re
     Ok(())
 }
 
-#[inline]
-fn box_area_f64(b: &Xyxy) -> f64 {
-    (b.x2 as f64 - b.x1 as f64) * (b.y2 as f64 - b.y1 as f64)
-}
-
-#[inline]
-fn iou_f64(a: &Xyxy, a_area: f64, b: &Xyxy, b_area: f64) -> f64 {
-    let w = (a.x2 as f64).min(b.x2 as f64) - (a.x1 as f64).max(b.x1 as f64);
-    if w <= 0.0 {
-        return 0.0;
-    }
-    let h = (a.y2 as f64).min(b.y2 as f64) - (a.y1 as f64).max(b.y1 as f64);
-    if h <= 0.0 {
-        return 0.0;
-    }
-    let inter = w * h;
-    let union = a_area + b_area - inter;
-    if union > 0.0 { inter / union } else { 0.0 }
-}
-
 /// Greedy class-aware IoU >= 0.50 matching in descending confidence order (matching
 /// `folo_vision::Evaluator` and `folo_bench::score`), appending `(confidence, is_tp)` pairs.
 fn match_detections_into_pairs(dets: &[Detection], truths: &[Truth], out: &mut Vec<(f64, bool)>) {
     if dets.is_empty() {
         return;
     }
-    if truths.is_empty() {
-        out.extend(dets.iter().map(|d| (clean_f64((d.score as f64).clamp(0.0, 1.0)), false)));
-        return;
-    }
-
-    let mut det_order: Vec<usize> = (0..dets.len()).collect();
-    det_order.sort_by(|&a, &b| {
-        let da = &dets[a];
-        let db = &dets[b];
-        da.class
-            .cmp(&db.class)
-            .then_with(|| db.score.total_cmp(&da.score))
-            .then_with(|| da.bbox.x1.total_cmp(&db.bbox.x1))
-            .then_with(|| da.bbox.y1.total_cmp(&db.bbox.y1))
-            .then_with(|| da.bbox.x2.total_cmp(&db.bbox.x2))
-            .then_with(|| da.bbox.y2.total_cmp(&db.bbox.y2))
-    });
-    let mut gt_order: Vec<usize> = (0..truths.len()).collect();
-    gt_order.sort_by(|&a, &b| {
-        let ta = &truths[a];
-        let tb = &truths[b];
-        ta.class
-            .cmp(&tb.class)
-            .then_with(|| ta.bbox.x1.total_cmp(&tb.bbox.x1))
-            .then_with(|| ta.bbox.y1.total_cmp(&tb.bbox.y1))
-            .then_with(|| ta.bbox.x2.total_cmp(&tb.bbox.x2))
-            .then_with(|| ta.bbox.y2.total_cmp(&tb.bbox.y2))
-    });
-
-    let mut matched = vec![false; dets.len()];
-    let (mut di, mut gi) = (0usize, 0usize);
-    while di < det_order.len() {
-        let class = dets[det_order[di]].class;
-        let d_end = di + det_order[di..].partition_point(|&i| dets[i].class == class);
-        while gi < gt_order.len() && truths[gt_order[gi]].class < class {
-            gi += 1;
-        }
-        let g_end = gi + gt_order[gi..].partition_point(|&i| truths[i].class == class);
-        let ng = g_end - gi;
-        if ng > 0 {
-            let mut taken = vec![false; ng];
-            let gt_areas: Vec<f64> =
-                gt_order[gi..g_end].iter().map(|&g| box_area_f64(&truths[g].bbox)).collect();
-            for &d in &det_order[di..d_end] {
-                let db = &dets[d].bbox;
-                let d_area = box_area_f64(db);
-                let (mut best, mut best_g) = (CALIBRATION_MATCH_IOU, None);
-                for local_g in 0..ng {
-                    if taken[local_g] {
-                        continue;
-                    }
-                    let v = iou_f64(db, d_area, &truths[gt_order[gi + local_g]].bbox, gt_areas[local_g]);
-                    if v >= best {
-                        best = v;
-                        best_g = Some(local_g);
-                    }
-                }
-                if let Some(local_g) = best_g {
-                    taken[local_g] = true;
-                    matched[d] = true;
-                }
-            }
-        }
-        di = d_end;
-        gi = g_end;
-    }
-
+    let matched = match_image_canonical(dets, truths);
     out.reserve(dets.len());
-    for (idx, d) in dets.iter().enumerate() {
-        out.push((clean_f64((d.score as f64).clamp(0.0, 1.0)), matched[idx]));
+    for (d, iou) in dets.iter().zip(matched) {
+        out.push((clean_f64((d.score as f64).clamp(0.0, 1.0)), iou.is_some()));
     }
 }
 
 fn check_calibration_report_finite(r: &OmniCalibrationReport) -> Result<()> {
-    let ok = [
+    let ok = all_finite(&[
         r.detect_ece,
         r.detect_brier,
         r.detect_aurc,
@@ -466,13 +379,7 @@ fn check_calibration_report_finite(r: &OmniCalibrationReport) -> Result<()> {
         r.prior_mismatch_temporal_map50,
         r.prior_mismatch_stateless_map50,
         r.prior_mismatch_delta_map50,
-    ]
-    .into_iter()
-    .all(f64::is_finite)
-        && [r.forecast_ece_mean, r.forecast_brier_mean, r.ood_auroc]
-            .into_iter()
-            .flatten()
-            .all(f64::is_finite);
+    ]) && all_opt_finite(&[r.forecast_ece_mean, r.forecast_brier_mean, r.ood_auroc]);
     if !ok {
         return Err(OmniBenchError::Entry(
             "omni calibration report contains a non-finite floating-point value".into(),
@@ -487,16 +394,7 @@ fn compute_calibration_fingerprint(
     r: &OmniCalibrationReport,
 ) -> String {
     let mut h = Digest128::new(0x0A1C_A11B_5017_0001);
-    h.write_u32(r.engine_version);
-    h.write_str(&r.env_name);
-    h.write_u32s(&cfg.resolution);
-    h.write_u64s(&[
-        cfg.episodes as u64,
-        cfg.context_len as u64,
-        cfg.horizon as u64,
-        active_horizons.len() as u64,
-    ]);
-    h.write_u32s(active_horizons);
+    write_omni_cfg_prefix(&mut h, r.engine_version, &r.env_name, cfg, active_horizons);
     h.write_policy(&cfg.policy);
     h.write_u64(cfg.seed);
     if cfg.continuous {

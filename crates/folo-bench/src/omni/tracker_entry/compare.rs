@@ -11,10 +11,14 @@ use folo_vision::{Detection, Evaluator};
 use serde::{Deserialize, Serialize};
 
 use super::super::config::OmniBenchConfig;
-use super::super::entries::{frame_box_to_xyxy, frame_boxes_to_truths, visible_under_occlusion};
-use super::super::eval::{GroundTruthEpisode, StressMode, Suite, sanitize_detections};
+use super::super::entries::{frame_boxes_to_truths, valid_frame_boxes, visible_under_occlusion};
+use super::super::eval::{
+    GroundTruthEpisode, StressMode, Suite, add_scored_frame, eval_map50, greedy_match_1to1,
+    sanitize_detections,
+};
 use super::super::stress::OmniStressCondition;
 use super::super::{OmniBenchError, OmniEntry, Result};
+use crate::world::eval::OptionConsistency;
 use crate::world::report::clean_f64;
 
 /// Bitmask of nonlinear physical simulator events (`WALL_BOUNCE | COLLISION | COLLECT | BRICK_BREAK`).
@@ -130,15 +134,13 @@ where
     let baseline = evaluate_side(tracker_entry, &suite, &episodes)?;
     let env_name = suite.env_name;
 
+    let opt_diff = |a: Option<f64>, b: Option<f64>| a.zip(b).map(|(x, y)| clean_f64(x - y));
     let (idf1, id_switches, post_occlusion_reid) =
         match (&omni.tracking_identity, &baseline.tracking_identity) {
             (Some(oi), Some(bi)) => (
                 Some(clean_f64(oi.idf1 - bi.idf1)),
                 Some(oi.id_switches as i64 - bi.id_switches as i64),
-                match (oi.post_occlusion_reid, bi.post_occlusion_reid) {
-                    (Some(a), Some(b)) => Some(clean_f64(a - b)),
-                    _ => None,
-                },
+                opt_diff(oi.post_occlusion_reid, bi.post_occlusion_reid),
             ),
             _ => (None, None, None),
         };
@@ -157,10 +159,7 @@ where
         nonlinear_forecast_map50: clean_f64(
             omni.forecast_split.nonlinear_map50 - baseline.forecast_split.nonlinear_map50,
         ),
-        object_acs_accuracy: match (omni.object_acs_accuracy, baseline.object_acs_accuracy) {
-            (Some(a), Some(b)) => Some(clean_f64(a - b)),
-            _ => None,
-        },
+        object_acs_accuracy: opt_diff(omni.object_acs_accuracy, baseline.object_acs_accuracy),
         idf1,
         id_switches,
         post_occlusion_reid,
@@ -229,13 +228,9 @@ fn score_forecast_linear_nonlinear<E: OmniEntry + ?Sized>(
     }
 
     Ok(ForecastSplitMetrics {
-        overall_map50: clean_f64(overall_eval.compute().map50 as f64),
-        linear_map50: if linear_frames > 0 { clean_f64(linear_eval.compute().map50 as f64) } else { 0.0 },
-        nonlinear_map50: if nonlinear_frames > 0 {
-            clean_f64(nonlinear_eval.compute().map50 as f64)
-        } else {
-            0.0
-        },
+        overall_map50: eval_map50(&overall_eval),
+        linear_map50: if linear_frames > 0 { eval_map50(&linear_eval) } else { 0.0 },
+        nonlinear_map50: if nonlinear_frames > 0 { eval_map50(&nonlinear_eval) } else { 0.0 },
         linear_frames,
         nonlinear_frames,
     })
@@ -275,7 +270,7 @@ fn score_sustained_occlusion_and_identity<E: OmniEntry + ?Sized>(
     let mut total_pred = 0u64;
     let mut occlusion_reappearances = 0u64;
     let mut occlusion_reidentified = 0u64;
-    let (mut seen_tracked_some, mut seen_tracked_none) = (false, false);
+    let mut tracked_cons = OptionConsistency::default();
 
     for (ep_idx, ep) in gt_episodes.iter().enumerate() {
         entry.reset(&ep.ctx)?;
@@ -291,28 +286,22 @@ fn score_sustained_occlusion_and_identity<E: OmniEntry + ?Sized>(
         for (t, ((action, step), boxes)) in ep.actions.iter().zip(&ep.steps).zip(&ep.step_boxes).enumerate() {
             let corrupted =
                 suite.stressed_frame(ep, ep_idx, t, OmniStressCondition::SustainedOcclusion, severity)?;
-            let truths = frame_boxes_to_truths(boxes, cfg.resolution);
+            let raw_tracked = entry.step_observe_tracked(&corrupted, Some(action))?;
+            tracked_cons.record(raw_tracked.is_some());
+            tracked_cons
+                .check("inconsistent step_observe_tracked: returned Some on one step and None on another")
+                .map_err(OmniBenchError::Entry)?;
 
-            let native_tracks = if let Some(raw_tracks) =
-                entry.step_observe_tracked(&corrupted, Some(action))?
-            {
-                seen_tracked_some = true;
+            let native_tracks = if let Some(raw_tracks) = raw_tracked {
                 let clean_tracks = sanitize_tracks(&raw_tracks, num_classes, cfg.resolution);
                 let dets: Vec<Detection> = clean_tracks.iter().copied().map(super::as_detection).collect();
-                map_eval.add_image(&dets, &truths);
+                map_eval.add_image(&dets, &frame_boxes_to_truths(boxes, cfg.resolution));
                 Some(clean_tracks)
             } else {
-                seen_tracked_none = true;
                 let raw_dets = entry.step_observe(&corrupted, Some(action))?;
-                let clean_dets = sanitize_detections(&raw_dets, num_classes, cfg.resolution);
-                map_eval.add_image(&clean_dets, &truths);
+                add_scored_frame(&mut map_eval, &raw_dets, boxes, num_classes, cfg.resolution);
                 None
             };
-            if seen_tracked_some && seen_tracked_none {
-                return Err(OmniBenchError::Entry(
-                    "inconsistent step_observe_tracked: returned Some on one step and None on another".into(),
-                ));
-            }
 
             let Some(clean_tracks) = native_tracks else {
                 continue;
@@ -393,13 +382,13 @@ fn score_sustained_occlusion_and_identity<E: OmniEntry + ?Sized>(
             }
         }
 
-        if seen_tracked_some && score_gt_ids {
+        if tracked_cons.seen_some && score_gt_ids {
             total_idtp += optimal_max_bipartite_matches(&pair_counts);
         }
     }
 
-    let map50 = clean_f64(map_eval.compute().map50 as f64);
-    if !seen_tracked_some || !score_gt_ids {
+    let map50 = eval_map50(&map_eval);
+    if !tracked_cons.seen_some || !score_gt_ids {
         return Ok((map50, None));
     }
 
@@ -422,13 +411,7 @@ pub(in crate::omni) fn assign_gt_ids(
     prev_unmatched: &mut Vec<(u64, u32, Xyxy)>,
     next_synth_id: &mut u64,
 ) -> Vec<(u64, u32, Xyxy)> {
-    let valid_boxes: Vec<(u32, Xyxy)> = boxes
-        .iter()
-        .filter_map(|fb| {
-            let bbox = frame_box_to_xyxy(fb, resolution);
-            (bbox.x2 > bbox.x1 && bbox.y2 > bbox.y1).then_some((fb.class_id, bbox))
-        })
-        .collect();
+    let valid_boxes: Vec<(u32, Xyxy)> = valid_frame_boxes(boxes, resolution).collect();
     let active_ents: Vec<&EntityState> = entities.iter().filter(|e| e.active).collect();
 
     let mut pairs: Vec<(f32, usize, usize)> = Vec::new();
@@ -457,13 +440,15 @@ pub(in crate::omni) fn assign_gt_ids(
         .sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
 
     let mut box_ids: Vec<Option<u64>> = vec![None; valid_boxes.len()];
-    let mut used_ent = vec![false; active_ents.len()];
-    for (_, bi, ei) in pairs {
-        if box_ids[bi].is_none() && !used_ent[ei] {
+    greedy_match_1to1(
+        valid_boxes.len(),
+        active_ents.len(),
+        &pairs,
+        |&(_, bi, ei)| (bi, ei),
+        |&(_, bi, ei)| {
             box_ids[bi] = Some(active_ents[ei].id as u64);
-            used_ent[ei] = true;
-        }
-    }
+        },
+    );
 
     // Fallback persistent synthetic IDs for unlisted static/extra boxes (e.g., breakout bricks).
     let mut used_prev = vec![false; prev_unmatched.len()];
@@ -517,16 +502,16 @@ fn match_gt_to_tracks(
     }
     pairs
         .sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
-    let mut used_g = vec![false; gt.len()];
-    let mut used_p = vec![false; tracks.len()];
     let mut out = Vec::new();
-    for (_, gi, pi) in pairs {
-        if !used_g[gi] && !used_p[pi] {
-            used_g[gi] = true;
-            used_p[pi] = true;
+    greedy_match_1to1(
+        gt.len(),
+        tracks.len(),
+        &pairs,
+        |&(_, gi, pi)| (gi, pi),
+        |&(_, gi, pi)| {
             out.push((gi, pi));
-        }
-    }
+        },
+    );
     out
 }
 

@@ -19,7 +19,7 @@ use folo_api::{
     OmniDetectionAxis, OmniEvalReport, OmniForecastAxis, OmniSpeedAxis, OmniStressDetectionAxis,
     OmniWorldAxis,
 };
-use folo_data::world::{env_entity_classes, mse, ssim};
+use folo_data::world::{FrameBox, env_entity_classes, mse, ssim};
 use folo_data::{Image, mix_seed};
 use folo_vision::{Detection, Evaluator, Xyxy};
 use rayon::prelude::*;
@@ -32,8 +32,8 @@ use super::entries::frame_boxes_to_truths;
 use super::stress::{OmniStressCondition, apply_stress, validate_stress_condition};
 use super::{OmniBenchError, OmniEntry, OmniStepOut, Result};
 use crate::world::eval::{
-    EntityStepCounts, EpisodeSpec, RewardDoneAccum, Targets, env_domain_tag, finalize_entity_tracking,
-    finite_psnr, score_step_entities_impl, validate_frame_and_reward,
+    EntityStepCounts, EpisodeSpec, OptionConsistency, RewardDoneAccum, Targets, env_domain_tag,
+    finalize_entity_tracking, finite_psnr, score_step_entities_impl, validate_frame_and_reward,
 };
 use crate::world::report::clean_f64;
 use crate::world::{DEFAULT_ENTITY_COLOR_TOL, WorldRolloutContext};
@@ -227,7 +227,7 @@ fn evaluate_rollouts<E: OmniEntry + ?Sized>(
     let mut step_sums = vec![[0.0f64; 3]; horizon];
     let mut entity_counts = EntityStepCounts::default();
     let mut rd = RewardDoneAccum::default();
-    let (mut seen_frame_some, mut seen_frame_none) = (false, false);
+    let mut frame_cons = OptionConsistency::default();
     let (mut rollout_ms_sum, mut rollout_steps_total) = (0.0f64, 0u64);
 
     for ep in gt_episodes {
@@ -257,18 +257,12 @@ fn evaluate_rollouts<E: OmniEntry + ?Sized>(
                 out
             };
             rollout_steps_total += 1;
-            if out.frame.is_some() {
-                seen_frame_some = true;
-            } else {
-                seen_frame_none = true;
-            }
+            frame_cons.record(out.frame.is_some());
             preds.push(out);
         }
-        if seen_frame_some && seen_frame_none {
-            return Err(OmniBenchError::Entry(format!(
-                "inconsistent frame output: {op} must emit Some(frame) or None consistently"
-            )));
-        }
+        frame_cons
+            .check(&format!("inconsistent frame output: {op} must emit Some(frame) or None consistently"))
+            .map_err(OmniBenchError::Entry)?;
         if let Some(acc) = &autonomous {
             acc.check_consistent()?;
         }
@@ -276,8 +270,13 @@ fn evaluate_rollouts<E: OmniEntry + ?Sized>(
         let mut gt_already_terminated = ep.prefix_terminated;
         for (h, (pred, (gt, gt_boxes))) in preds.iter().zip(ep.steps.iter().zip(&ep.step_boxes)).enumerate() {
             if let Ok(idx) = active_horizons.binary_search(&((h + 1) as u32)) {
-                let clean = sanitize_detections(&pred.anticipated_detections, num_classes, cfg.resolution);
-                forecast_evals[idx].add_image(&clean, &frame_boxes_to_truths(gt_boxes, cfg.resolution));
+                add_scored_frame(
+                    &mut forecast_evals[idx],
+                    &pred.anticipated_detections,
+                    gt_boxes,
+                    num_classes,
+                    cfg.resolution,
+                );
             }
             if autonomous.is_none() {
                 rd.record_step(pred.reward, pred.done, gt, &mut gt_already_terminated);
@@ -285,7 +284,7 @@ fn evaluate_rollouts<E: OmniEntry + ?Sized>(
         }
         rd.check_consistent().map_err(OmniBenchError::Entry)?;
 
-        if seen_frame_some {
+        if frame_cons.seen_some {
             accumulate_rollout_frame_metrics(
                 &suite.env_name,
                 ep,
@@ -298,7 +297,7 @@ fn evaluate_rollouts<E: OmniEntry + ?Sized>(
 
     let forecast = finalize_forecast_axes(active_horizons, &forecast_evals);
     let fm = finalize_rollout_frame_metrics(
-        seen_frame_some,
+        frame_cons.seen_some,
         gt_episodes.len(),
         horizon,
         &step_sums,
@@ -312,7 +311,7 @@ fn evaluate_rollouts<E: OmniEntry + ?Sized>(
 
     Ok(Some(RolloutSummary {
         forecast,
-        emits_frames: seen_frame_some,
+        emits_frames: frame_cons.seen_some,
         frames: fm,
         reward_mae: rd_out.as_ref().and_then(|r| r.reward_mae),
         done_f1: rd_out.as_ref().and_then(|r| r.done_f1),
@@ -526,7 +525,7 @@ impl Suite<'_> {
         }
         let rep = temporal.compute();
         let temporal_map50 = clean_f64(rep.map50 as f64);
-        let stateless_map50 = stateless.map(|ev| clean_f64(ev.compute().map50 as f64));
+        let stateless_map50 = stateless.as_ref().map(eval_map50);
         Ok(OmniStressDetectionAxis {
             condition: cond.as_str().to_string(),
             severity,
@@ -656,21 +655,96 @@ pub(super) fn env_err(err: folo_data::DataError) -> OmniBenchError {
 }
 
 #[inline]
+pub(crate) fn bbox_cmp(a: &Xyxy, b: &Xyxy) -> std::cmp::Ordering {
+    a.x1.total_cmp(&b.x1)
+        .then_with(|| a.y1.total_cmp(&b.y1))
+        .then_with(|| a.x2.total_cmp(&b.x2))
+        .then_with(|| a.y2.total_cmp(&b.y2))
+}
+
+#[inline]
 pub(super) fn box_iou_f64(a: &Xyxy, b: &Xyxy) -> f64 {
-    let (ax1, ay1, ax2, ay2) = (a.x1 as f64, a.y1 as f64, a.x2 as f64, a.y2 as f64);
-    let (bx1, by1, bx2, by2) = (b.x1 as f64, b.y1 as f64, b.x2 as f64, b.y2 as f64);
-    let ix1 = ax1.max(bx1);
-    let iy1 = ay1.max(by1);
-    let ix2 = ax2.min(bx2);
-    let iy2 = ay2.min(by2);
-    let inter = (ix2 - ix1).max(0.0) * (iy2 - iy1).max(0.0);
+    crate::score::iou_with_areas(
+        a,
+        crate::score::box_area_clamped_f64(a),
+        b,
+        crate::score::box_area_clamped_f64(b),
+    )
+}
+
+/// Finite-safe `f32` box IoU returning `0.0` for non-finite or zero-area boxes.
+#[inline]
+pub(super) fn box_iou_f32(a: Xyxy, b: Xyxy) -> f32 {
+    if ![a.x1, a.y1, a.x2, a.y2, b.x1, b.y1, b.x2, b.y2].into_iter().all(f32::is_finite) {
+        return 0.0;
+    }
+    let inter = (a.x2.min(b.x2) - a.x1.max(b.x1)).max(0.0) * (a.y2.min(b.y2) - a.y1.max(b.y1)).max(0.0);
     if inter <= 0.0 {
         return 0.0;
     }
-    let area_a = (ax2 - ax1).max(0.0) * (ay2 - ay1).max(0.0);
-    let area_b = (bx2 - bx1).max(0.0) * (by2 - by1).max(0.0);
+    let area_a = (a.x2 - a.x1).max(0.0) * (a.y2 - a.y1).max(0.0);
+    let area_b = (b.x2 - b.x1).max(0.0) * (b.y2 - b.y1).max(0.0);
     let union = area_a + area_b - inter;
-    if union > 0.0 { inter / union } else { 0.0 }
+    if union > 0.0 && union.is_finite() { (inter / union).clamp(0.0, 1.0) } else { 0.0 }
+}
+
+/// Deterministic 1-to-1 greedy assignment over pre-sorted candidate pairs.
+pub(super) fn greedy_match_1to1<P>(
+    na: usize,
+    nb: usize,
+    pairs: &[P],
+    indices: impl Fn(&P) -> (usize, usize),
+    mut on_match: impl FnMut(&P),
+) -> (Vec<bool>, Vec<bool>) {
+    let mut used_a = vec![false; na];
+    let mut used_b = vec![false; nb];
+    for p in pairs {
+        let (a, b) = indices(p);
+        if !used_a[a] && !used_b[b] {
+            used_a[a] = true;
+            used_b[b] = true;
+            on_match(p);
+        }
+    }
+    (used_a, used_b)
+}
+
+/// Sanitizes `dets`, converts `boxes` into pixel truths, feeds `eval`, and returns the truth count.
+pub(super) fn add_scored_frame(
+    eval: &mut Evaluator,
+    dets: &[Detection],
+    boxes: &[FrameBox],
+    num_classes: usize,
+    resolution: [u32; 2],
+) -> usize {
+    let truths = frame_boxes_to_truths(boxes, resolution);
+    eval.add_image(&sanitize_detections(dets, num_classes, resolution), &truths);
+    truths.len()
+}
+
+/// Runs `detect_static` over `(frame, boxes)` pairs, validating latency and feeding `eval`.
+/// Returns `(ms_sum, frame_count, gt_count)`.
+pub(super) fn score_static_frames<'a, E: OmniEntry + ?Sized>(
+    entry: &mut E,
+    frames: impl IntoIterator<Item = (&'a Image, &'a [FrameBox])>,
+    num_classes: usize,
+    resolution: [u32; 2],
+    eval: &mut Evaluator,
+) -> Result<(f64, u64, usize)> {
+    let (mut ms_sum, mut count, mut gt_count) = (0.0f64, 0u64, 0usize);
+    for (frame, boxes) in frames {
+        let (dets, ms) = entry.detect_static(frame)?;
+        validate_latency("detect_static", ms)?;
+        ms_sum += ms;
+        count += 1;
+        gt_count += add_scored_frame(eval, &dets, boxes, num_classes, resolution);
+    }
+    Ok((ms_sum, count, gt_count))
+}
+
+#[inline]
+pub(super) fn eval_map50(ev: &Evaluator) -> f64 {
+    clean_f64(ev.compute().map50 as f64)
 }
 
 pub(super) fn frame_quality(pred: &Image, gt: &Image) -> Result<(f64, f64)> {

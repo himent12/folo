@@ -2,22 +2,14 @@
 //! value, noise is seeded per row, and the evaluation merges fixed chunks in order and seeds each bootstrap
 //! resample by its index.
 
+mod common;
+
+use common::assert_thread_deterministic;
 use folo_api::{BBox, BenchDetection};
 use folo_bench::conditions::{self, Condition};
 use folo_bench::score::{self, Sample};
 use folo_core::rng::Rng;
 use image::RgbImage;
-
-fn in_pool<T: Send>(threads: usize, f: &(dyn Fn() -> T + Sync)) -> T {
-    rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(f)
-}
-
-fn assert_reproducible<T: PartialEq + Send>(name: &str, f: &(dyn Fn() -> T + Sync)) {
-    let want = in_pool(1, f);
-    for threads in [2, 3, 8] {
-        assert!(in_pool(threads, f) == want, "{name}: result differs with {threads} threads");
-    }
-}
 
 #[test]
 fn variants_do_not_depend_on_the_thread_count() {
@@ -33,7 +25,7 @@ fn variants_do_not_depend_on_the_thread_count() {
         })
         .collect();
     for c in Condition::ALL {
-        assert_reproducible(c.id(), &|| conditions::apply(c, 4, &img, &boxes, 99).unwrap());
+        assert_thread_deterministic(&[2, 3, 8], &|| conditions::apply(c, 4, &img, &boxes, 99).unwrap());
     }
 }
 
@@ -62,6 +54,6 @@ fn scores_do_not_depend_on_the_thread_count() {
             Sample { truths, detections }
         })
         .collect();
-    assert_reproducible("evaluate", &|| score::evaluate(&samples, 3, true, 7));
-    assert_reproducible("map", &|| score::map(&samples, 3, true));
+    assert_thread_deterministic(&[2, 3, 8], &|| score::evaluate(&samples, 3, true, 7));
+    assert_thread_deterministic(&[2, 3, 8], &|| score::map(&samples, 3, true));
 }

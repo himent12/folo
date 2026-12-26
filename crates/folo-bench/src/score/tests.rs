@@ -12,7 +12,19 @@ fn d(class: u32, score: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> BenchDetecti
 }
 
 fn close(a: f32, b: f64) -> bool {
-    (a as f64 - b).abs() < 1e-6
+    a.is_finite() && b.is_finite() && (a as f64 - b).abs() < 1e-6
+}
+
+fn row_truths(n: usize) -> Vec<BBox> {
+    (0..n).map(|i| t(0, i as f32 * 20.0, 0.0, i as f32 * 20.0 + 10.0, 10.0)).collect()
+}
+
+fn row_dets(n: usize, score: f32, offset: f32) -> Vec<BenchDetection> {
+    (0..n)
+        .map(|i| {
+            d(0, score, offset + i as f32 * 20.0, offset, offset + i as f32 * 20.0 + 10.0, offset + 10.0)
+        })
+        .collect()
 }
 
 fn three_images() -> Vec<Sample> {
@@ -37,9 +49,7 @@ fn three_images() -> Vec<Sample> {
 }
 
 fn all_right(n: usize) -> Vec<Sample> {
-    let truths = (0..n).map(|i| t(0, i as f32 * 20.0, 0.0, i as f32 * 20.0 + 10.0, 10.0)).collect();
-    let detections = (0..n).map(|i| d(0, 0.8, i as f32 * 20.0, 0.0, i as f32 * 20.0 + 10.0, 10.0)).collect();
-    vec![Sample { truths, detections }]
+    vec![Sample { truths: row_truths(n), detections: row_dets(n, 0.8, 0.0) }]
 }
 
 fn plan(conditions: &[(&str, &[u8], f32)]) -> BenchPlan {
@@ -153,23 +163,18 @@ fn self_labeling_support_and_calibration_boundaries() {
         );
     }
     // Exact 0.9 precision on 10 labels -> Ready.
-    let mut dets: Vec<_> =
-        (0..9).map(|i| d(0, 0.8, i as f32 * 20.0, 0.0, i as f32 * 20.0 + 10.0, 10.0)).collect();
+    let mut dets = row_dets(9, 0.8, 0.0);
     dets.push(d(0, 0.8, 500.0, 500.0, 510.0, 510.0));
-    let truths = (0..10).map(|i| t(0, i as f32 * 20.0, 0.0, i as f32 * 20.0 + 10.0, 10.0)).collect();
-    let sl = evaluate(&[Sample { truths, detections: dets }], 1, true, 0).self_labeling;
+    let sl = evaluate(&[Sample { truths: row_truths(10), detections: dets }], 1, true, 0).self_labeling;
     assert_eq!(
         (sl.threshold, sl.labels, sl.readiness, sl.curve[81].labels),
         (Some(0.0), 10, BenchReadiness::Ready, 0)
     );
     assert!(close(sl.precision, 0.9) && close(sl.recall, 0.9));
     // Scored contestant that never reaches 0.9 precision at any threshold -> NotReady.
-    let mut low_dets: Vec<_> =
-        (0..10).map(|i| d(0, 0.9, i as f32 * 20.0, 0.0, i as f32 * 20.0 + 10.0, 10.0)).collect();
-    low_dets
-        .extend((0..10).map(|i| d(0, 0.9, 500.0 + i as f32 * 20.0, 500.0, 510.0 + i as f32 * 20.0, 510.0)));
-    let low_truths = (0..10).map(|i| t(0, i as f32 * 20.0, 0.0, i as f32 * 20.0 + 10.0, 10.0)).collect();
-    let low = evaluate(&[Sample { truths: low_truths, detections: low_dets }], 1, true, 0).self_labeling;
+    let mut low_dets = row_dets(10, 0.9, 0.0);
+    low_dets.extend(row_dets(10, 0.9, 500.0));
+    let low = evaluate(&[Sample { truths: row_truths(10), detections: low_dets }], 1, true, 0).self_labeling;
     assert_eq!(
         (low.threshold, low.recall, low.readiness, low.labels),
         (None, 0.0, BenchReadiness::NotReady, 20)
@@ -402,6 +407,7 @@ fn naive_bootstrap(images: &[Prepared], num_classes: usize, seed: u64, measured:
     [at(0.025).min(measured), at(0.975).max(measured)]
 }
 
+#[track_caller]
 fn assert_bootstrap_exact(label: &str, samples: &[Sample], num_classes: usize, scored: bool, seed: u64) {
     let images = prepare_all(samples, num_classes, scored);
     let rep = report(images.par_iter(), num_classes);

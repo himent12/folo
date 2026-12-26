@@ -41,6 +41,19 @@ impl ProceduralOracleOmniEntry {
         self.clean_cache.insert(frame_digest_128(frame), dets.clone());
         dets
     }
+
+    fn transform_and_cache(
+        &mut self,
+        raw_frame: &Image,
+        raw_boxes: &[FrameBox],
+        lighting: LightingShift,
+        camera: CameraShift,
+        res: [u32; 2],
+    ) -> Result<(Image, Vec<Detection>)> {
+        let (frame, boxes) = transform_venue_observation(raw_frame, raw_boxes, lighting, camera)?;
+        let dets = self.cache_obs(&frame, &boxes, res);
+        Ok((frame, dets))
+    }
 }
 
 impl OmniEntry for ProceduralOracleOmniEntry {
@@ -60,14 +73,10 @@ impl OmniEntry for ProceduralOracleOmniEntry {
         let mut env = build_venue_env(&venue.env_spec, ctx.env_config.max_steps)?;
         let res = env.resolution();
         let init = env.reset(ctx.episode_seed);
-        let (init_f, init_b) =
-            transform_venue_observation(&init.frame, &env.render_boxes(), venue.lighting, venue.camera)?;
-        self.cache_obs(&init_f, &init_b, res);
+        self.transform_and_cache(&init.frame, &env.render_boxes(), venue.lighting, venue.camera, res)?;
         for action in &ctx.prefix_actions {
             let out = env.step(action);
-            let (f, b) =
-                transform_venue_observation(&out.frame, &env.render_boxes(), venue.lighting, venue.camera)?;
-            self.cache_obs(&f, &b, res);
+            self.transform_and_cache(&out.frame, &env.render_boxes(), venue.lighting, venue.camera, res)?;
         }
         self.active_env = Some((env, venue.lighting, venue.camera));
         Ok(())
@@ -81,25 +90,20 @@ impl OmniEntry for ProceduralOracleOmniEntry {
         let (env, lighting, camera) = self.active_env.as_mut().ok_or_else(|| {
             OmniBenchError::Entry("ProceduralOracleOmniEntry::step_observe called before reset".into())
         })?;
-        let res = env.resolution();
+        let (res, lighting, camera) = (env.resolution(), *lighting, *camera);
         let raw_frame = if let Some(act) = prev_action { env.step(act).frame } else { env.render() };
-        let (frame, boxes) =
-            transform_venue_observation(&raw_frame, &env.render_boxes(), *lighting, *camera)?;
-        let dets = frame_boxes_to_detections(&boxes, res);
-        self.clean_cache.insert(frame_digest_128(&frame), dets.clone());
-        Ok(dets)
+        let raw_boxes = env.render_boxes();
+        Ok(self.transform_and_cache(&raw_frame, &raw_boxes, lighting, camera, res)?.1)
     }
 
     fn step_rollout(&mut self, action: &Action) -> Result<OmniStepOut> {
         let (env, lighting, camera) = self.active_env.as_mut().ok_or_else(|| {
             OmniBenchError::Entry("ProceduralOracleOmniEntry::step_rollout called before reset".into())
         })?;
-        let res = env.resolution();
+        let (res, lighting, camera) = (env.resolution(), *lighting, *camera);
         let out: StepOut = env.step(action);
-        let (frame, boxes) =
-            transform_venue_observation(&out.frame, &env.render_boxes(), *lighting, *camera)?;
-        let dets = frame_boxes_to_detections(&boxes, res);
-        self.clean_cache.insert(frame_digest_128(&frame), dets.clone());
+        let raw_boxes = env.render_boxes();
+        let (frame, dets) = self.transform_and_cache(&out.frame, &raw_boxes, lighting, camera, res)?;
         Ok(OmniStepOut::oracle(frame, dets, out.reward, out.done))
     }
 }
@@ -107,55 +111,38 @@ impl OmniEntry for ProceduralOracleOmniEntry {
 /// Naive copy-last-frame baseline implementing [`OmniEntry`] for testing
 /// [`super::evaluate_omni_generalization`] lower-bound separation (`0.0` detections & lower PSNR).
 #[derive(Clone, Debug)]
-pub struct ProceduralCopyLastEntry {
-    name: String,
-    last_frame: Option<Image>,
-}
+pub struct ProceduralCopyLastEntry(crate::omni::CopyLastOmniEntry);
 
-impl Default for ProceduralCopyLastEntry {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ProceduralCopyLastEntry {
-    /// Creates a procedural copy-last baseline named `"procedural-copy-last"`.
-    pub fn new() -> Self {
-        Self::named("procedural-copy-last")
-    }
-
-    /// Creates a procedural copy-last baseline with a custom display name.
-    pub fn named(name: impl Into<String>) -> Self {
-        Self { name: name.into(), last_frame: None }
-    }
-}
+crate::impl_named_default!(
+    ProceduralCopyLastEntry,
+    "procedural-copy-last",
+    "Creates a procedural copy-last baseline named `\"procedural-copy-last\"`.",
+    "Creates a procedural copy-last baseline with a custom display name.",
+    |name| Self(crate::omni::CopyLastOmniEntry::named(name))
+);
 
 impl OmniEntry for ProceduralCopyLastEntry {
     fn name(&self) -> &str {
-        &self.name
+        self.0.name()
     }
 
-    fn detect_static(&mut self, _frame: &Image) -> Result<(Vec<Detection>, f64)> {
-        Ok((Vec::new(), 0.05))
+    fn detect_static(&mut self, frame: &Image) -> Result<(Vec<Detection>, f64)> {
+        self.0.detect_static(frame)
     }
 
     fn reset(&mut self, ctx: &WorldRolloutContext) -> Result<()> {
-        self.last_frame = Some(ctx.context_frames.last().cloned().ok_or_else(|| {
-            OmniBenchError::Entry("ProceduralCopyLastEntry::reset received empty context_frames".into())
-        })?);
-        Ok(())
+        self.0.reset(ctx)
     }
 
     fn step_observe(
         &mut self,
         observed_frame: &Image,
-        _prev_action: Option<&Action>,
+        prev_action: Option<&Action>,
     ) -> Result<Vec<Detection>> {
-        self.last_frame = Some(observed_frame.clone());
-        Ok(Vec::new())
+        self.0.step_observe(observed_frame, prev_action)
     }
 
-    fn step_rollout(&mut self, _action: &Action) -> Result<OmniStepOut> {
-        OmniStepOut::copy_last(&self.last_frame, "ProceduralCopyLastEntry::step_rollout")
+    fn step_rollout(&mut self, action: &Action) -> Result<OmniStepOut> {
+        self.0.step_rollout(action)
     }
 }

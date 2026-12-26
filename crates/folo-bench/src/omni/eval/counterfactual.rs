@@ -5,10 +5,10 @@ use folo_data::world::{Action, FrameBox};
 use folo_vision::Detection;
 use rayon::prelude::*;
 
-use super::{env_err, sanitize_detection, validate_step_out};
+use super::{bbox_cmp, env_err, sanitize_detection, validate_step_out};
 use crate::omni::config::OmniBenchConfig;
 use crate::omni::{OmniBenchError, OmniEntry, OmniStepOut, Result};
-use crate::world::eval::{CounterfactualCase, score_pixel_cf_frames};
+use crate::world::eval::{CounterfactualCase, run_cf_pair, score_pixel_cf_frames};
 use crate::world::report::clean_f64;
 
 pub(super) struct CounterfactualSummary {
@@ -45,17 +45,15 @@ pub(super) fn evaluate_counterfactuals<E: OmniEntry + ?Sized>(
     let (mut obj_eligible, mut obj_matched) = (0u64, 0u64);
 
     for case in &cases {
-        entry.reset(&case.ctx)?;
-        let (pred_1, pred_2) = if let Some(mut forked) = entry.fork() {
-            let p1 = rollout_cf_branch(entry, &case.action_1, cf_horizon, cfg.resolution)?;
-            let p2 = rollout_cf_branch(forked.as_mut(), &case.action_2, cf_horizon, cfg.resolution)?;
-            (p1, p2)
-        } else {
-            let p1 = rollout_cf_branch(entry, &case.action_1, cf_horizon, cfg.resolution)?;
-            entry.reset(&case.ctx)?;
-            let p2 = rollout_cf_branch(entry, &case.action_2, cf_horizon, cfg.resolution)?;
-            (p1, p2)
-        };
+        let (pred_1, pred_2) = run_cf_pair(
+            entry,
+            &case.ctx,
+            |e, ctx| e.reset(ctx),
+            |e| e.fork(),
+            |e| rollout_cf_branch(e, &case.action_1, cf_horizon, cfg.resolution),
+            |e| rollout_cf_branch(e, &case.action_2, cf_horizon, cfg.resolution),
+            |e| rollout_cf_branch(e, &case.action_2, cf_horizon, cfg.resolution),
+        )?;
 
         let all_some = pred_1.iter().chain(&pred_2).all(|p| p.frame.is_some());
         let all_none = pred_1.iter().chain(&pred_2).all(|p| p.frame.is_none());
@@ -188,14 +186,7 @@ fn best_pred_actor_centroid(
         .iter()
         .filter_map(|d| sanitize_detection(d, num_classes, resolution))
         .filter(|d| d.class == 0)
-        .max_by(|a, b| {
-            a.score
-                .total_cmp(&b.score)
-                .then_with(|| b.bbox.x1.total_cmp(&a.bbox.x1))
-                .then_with(|| b.bbox.y1.total_cmp(&a.bbox.y1))
-                .then_with(|| b.bbox.x2.total_cmp(&a.bbox.x2))
-                .then_with(|| b.bbox.y2.total_cmp(&a.bbox.y2))
-        })?;
+        .max_by(|a, b| a.score.total_cmp(&b.score).then_with(|| bbox_cmp(&b.bbox, &a.bbox)))?;
     Some((
         ((best.bbox.x1 as f64 + best.bbox.x2 as f64) * 0.5) / wf,
         ((best.bbox.y1 as f64 + best.bbox.y2 as f64) * 0.5) / hf,
