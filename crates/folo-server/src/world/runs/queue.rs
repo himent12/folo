@@ -1,10 +1,9 @@
 //! FIFO world training queue, worker thread, stop handling, and clean shutdown.
 
-use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::http::StatusCode;
 use folo_api::{LogLevel, RunCloud, RunStatus, WorldEvent, WorldRun, WorldTrainConfig};
@@ -18,26 +17,15 @@ use crate::util::{fnv1a, unique_id, unix_now};
 
 use super::super::models::read_model_bytes;
 use super::super::{
-    default_world_run_name, err_invalid_config, err_invalid_dataset, err_run_not_active, err_run_not_found,
+    default_world_run_name, err_invalid_config, err_invalid_dataset, err_run_not_active,
     validate_latent_size, validate_world_train_config,
 };
-use super::{INTERRUPTED, WorldRunEntry, WorldRunFile, WorldRuns, now, shutting_down};
+use super::{INTERRUPTED, WorldRunEntry, WorldRunFile, WorldRuns, now};
 
 pub(super) struct QueuedWorldRun {
     pub(super) entry: Arc<WorldRunEntry>,
     pub(super) dataset: Arc<LoadedWorldDataset>,
     pub(super) vae_path: Option<PathBuf>,
-}
-
-pub(super) struct Queue {
-    pub(super) runs: VecDeque<QueuedWorldRun>,
-    pub(super) shutdown: bool,
-}
-
-impl Queue {
-    pub(super) fn position(&self, id: &str) -> Option<u32> {
-        self.runs.iter().position(|item| item.entry.id == id).map(|i| i as u32 + 1)
-    }
 }
 
 impl WorldRuns {
@@ -86,9 +74,7 @@ impl WorldRuns {
 
     /// Validates, persists, and enqueues a new world training run.
     pub fn create(self: &Arc<Self>, mut config: WorldTrainConfig) -> Result<WorldRun> {
-        if self.queue.lock().unwrap_or_else(|p| p.into_inner()).shutdown {
-            return Err(shutting_down());
-        }
+        self.queue.lock().check_open()?;
         validate_world_train_config(&config)?;
         let (ds, loaded) = self.datasets.open_dataset(&config.dataset_id)?;
         if loaded.train.is_empty() {
@@ -125,13 +111,11 @@ impl WorldRuns {
 
             let entry = {
                 let mut list = self.list.write().unwrap_or_else(|p| p.into_inner());
-                if self.queue.lock().unwrap_or_else(|p| p.into_inner()).shutdown {
-                    return Err(shutting_down());
-                }
+                self.queue.lock().check_open()?;
                 let (entry, dir) =
                     self.allocate_entry(&list, config, ds.name.clone(), ds.path, dev_desc, Some(run_cloud))?;
                 {
-                    let mut st = entry.state.lock().unwrap_or_else(|p| p.into_inner());
+                    let mut st = entry.lock();
                     st.claimed = true;
                     if let Err(err) = entry.persist_checked(&st) {
                         let _ = std::fs::remove_dir_all(&dir);
@@ -160,14 +144,14 @@ impl WorldRuns {
             folo_vision::train::amp_available(device).map_err(engine::engine_error)?;
         }
         let dev_desc = engine::describe(device);
-        self.ensure_worker()?;
+        self.queue.ensure_worker(self, "folo-world-runs", "world", Self::work)?;
 
         let (entry, pos, out) = {
             let mut list = self.list.write().unwrap_or_else(|p| p.into_inner());
             let (entry, dir) = self.allocate_entry(&list, config, ds.name, ds.path, dev_desc, None)?;
             // Canonical lock order: list -> entry.state -> queue.
             let enqueue = (|| -> Result<(u32, WorldRun)> {
-                let st = entry.state.lock().unwrap_or_else(|p| p.into_inner());
+                let st = entry.lock();
                 let vae_path = match vae_snapshot_bytes.as_deref() {
                     Some(bytes) => {
                         let vae_dest = dir.join("weights").join("vae.folo");
@@ -179,10 +163,8 @@ impl WorldRuns {
                     None => None,
                 };
                 entry.persist_checked(&st)?;
-                let mut q = self.queue.lock().unwrap_or_else(|p| p.into_inner());
-                if q.shutdown {
-                    return Err(shutting_down());
-                }
+                let mut q = self.queue.lock();
+                q.check_open()?;
                 q.runs.push_back(QueuedWorldRun { entry: entry.clone(), dataset: loaded, vae_path });
                 let pos = q.runs.len() as u32;
                 let mut out = st.file.run.clone();
@@ -202,42 +184,14 @@ impl WorldRuns {
         };
 
         entry.log(LogLevel::Info, format!("queued (position {pos})"));
-        self.wake.notify_all();
+        self.queue.notify();
         Ok(out)
     }
 
-    fn ensure_worker(self: &Arc<Self>) -> Result<()> {
-        let mut started = self.worker.lock().unwrap_or_else(|p| p.into_inner());
-        if *started {
-            return Ok(());
-        }
-        let me = self.clone();
-        std::thread::Builder::new()
-            .name("folo-world-runs".into())
-            .spawn(move || me.work())
-            .map_err(|e| Error::internal(format!("could not start the world training worker: {e}")))?;
-        *started = true;
-        Ok(())
-    }
-
     fn work(self: Arc<Self>) {
-        loop {
-            let item = {
-                let mut q = self.queue.lock().unwrap_or_else(|p| p.into_inner());
-                let item = loop {
-                    if q.shutdown {
-                        return;
-                    }
-                    if let Some(next) = q.runs.pop_front() {
-                        break next;
-                    }
-                    q = self.wake.wait(q).unwrap_or_else(|p| p.into_inner());
-                };
-                *self.active.lock().unwrap_or_else(|p| p.into_inner()) = Some(item.entry.clone());
-                item
-            };
+        while let Some(item) = self.queue.next(|item| &item.entry) {
             let claimed = {
-                let mut st = item.entry.state.lock().unwrap_or_else(|p| p.into_inner());
+                let mut st = item.entry.lock();
                 if st.file.run.status == RunStatus::Queued && !st.deleted && !st.claimed {
                     st.claimed = true;
                     true
@@ -248,22 +202,18 @@ impl WorldRuns {
             if claimed {
                 self.execute_run(&item.entry, item.dataset, item.vae_path);
             }
-            *self.active.lock().unwrap_or_else(|p| p.into_inner()) = None;
-            self.idle.notify_all();
+            self.queue.finish();
         }
     }
 
     /// Requests a stop on a queued or running world run (`409 world_run_not_active` if finished).
     pub fn stop(&self, id: &str) -> Result<WorldRun> {
         let e = self.get_entry(id)?;
-        let mut st = e.state.lock().unwrap_or_else(|p| p.into_inner());
-        if st.deleted {
-            return Err(err_run_not_found(id));
-        }
+        let mut st = e.lock_live()?;
         match st.file.run.status {
             RunStatus::Queued if !st.claimed => {
                 // Canonical lock order: entry.state -> queue.
-                self.queue.lock().unwrap_or_else(|p| p.into_inner()).runs.retain(|x| x.entry.id != id);
+                self.queue.lock().runs.retain(|x| x.entry.id != id);
                 e.finish(&mut st, RunStatus::Stopped, None, None);
                 let out = st.file.run.clone();
                 drop(st);
@@ -293,33 +243,19 @@ impl WorldRuns {
 
     /// Stops queued and active world runs cleanly on shutdown.
     pub fn shutdown(&self, wait: Option<Duration>) {
-        let queued: Vec<QueuedWorldRun> = {
-            let mut q = self.queue.lock().unwrap_or_else(|p| p.into_inner());
-            q.shutdown = true;
-            q.runs.drain(..).collect()
-        };
-        self.wake.notify_all();
-        for item in queued {
+        for item in self.queue.close() {
             let e = item.entry;
-            let mut st = e.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut st = e.lock();
             if st.file.run.status == RunStatus::Queued && !st.deleted {
                 e.finish(&mut st, RunStatus::Stopped, None, Some(INTERRUPTED.to_string()));
             }
         }
-        if let Some(e) = self.active.lock().unwrap_or_else(|p| p.into_inner()).clone() {
-            e.stop.store(true, Ordering::Release);
-        }
+        self.queue.stop_active(|e| e.stop.store(true, Ordering::Release));
         for e in self.entries() {
             if e.run().status.is_active() {
                 e.stop.store(true, Ordering::Release);
             }
         }
-        if let Some(wait) = wait {
-            let t0 = Instant::now();
-            let mut a = self.active.lock().unwrap_or_else(|p| p.into_inner());
-            while a.is_some() && t0.elapsed() < wait {
-                a = self.idle.wait_timeout(a, Duration::from_millis(50)).unwrap_or_else(|p| p.into_inner()).0;
-            }
-        }
+        self.queue.wait_idle(wait);
     }
 }

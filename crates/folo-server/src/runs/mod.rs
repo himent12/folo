@@ -21,6 +21,7 @@ use folo_api::{BestEpoch, DatasetFormat, ModelMetrics, Run, RunEvent, RunStatus,
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
+use crate::error::{Error, Result};
 use crate::throughput::{Throughput, TrainKey};
 use crate::util::{parse_rfc3339, rfc3339, unix_now};
 
@@ -199,7 +200,7 @@ struct Measure {
     last_step: Option<Step>,
 }
 
-fn now() -> String {
+pub(crate) fn now() -> String {
     rfc3339(unix_now())
 }
 
@@ -253,6 +254,147 @@ pub(super) fn mark_resume(path: &Path, epoch: u32) {
         "for resume marker",
         Some(&format!("{{\"event\":\"resume\",\"epoch\":{epoch}}}\n")),
     );
+}
+
+pub(crate) fn shutting_down() -> Error {
+    Error::new(axum::http::StatusCode::SERVICE_UNAVAILABLE, "shutting_down", "the server is shutting down")
+}
+
+/// Each local world or RL queue has one worker. The worker takes the entry lock
+/// after releasing the pending lock. Each trainer owns its claim and stop transitions.
+pub(crate) struct TrainingQueue<Job, Entry> {
+    pending: Mutex<Pending<Job>>,
+    wake: Condvar,
+    active: Mutex<Option<Arc<Entry>>>,
+    idle: Condvar,
+    started: Mutex<bool>,
+}
+
+pub(crate) struct Pending<Job> {
+    pub(crate) runs: VecDeque<Job>,
+    shutdown: bool,
+}
+
+impl<Job> Pending<Job> {
+    pub(crate) fn check_open(&self) -> Result<()> {
+        if self.shutdown {
+            return Err(shutting_down());
+        }
+        Ok(())
+    }
+}
+
+impl<Job, Entry> TrainingQueue<Job, Entry> {
+    pub(crate) fn new() -> Self {
+        Self {
+            pending: Mutex::new(Pending { runs: VecDeque::new(), shutdown: false }),
+            wake: Condvar::new(),
+            active: Mutex::new(None),
+            idle: Condvar::new(),
+            started: Mutex::new(false),
+        }
+    }
+
+    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, Pending<Job>> {
+        self.pending.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(crate) fn notify(&self) {
+        self.wake.notify_all();
+    }
+
+    pub(crate) fn ensure_worker<S: Send + Sync + 'static>(
+        &self,
+        service: &Arc<S>,
+        name: &str,
+        kind: &str,
+        work: fn(Arc<S>),
+    ) -> Result<()> {
+        let mut started = self.started.lock().unwrap_or_else(|p| p.into_inner());
+        if !*started {
+            let me = service.clone();
+            std::thread::Builder::new()
+                .name(name.into())
+                .spawn(move || work(me))
+                .map_err(|e| Error::internal(format!("could not start the {kind} training worker: {e}")))?;
+            *started = true;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn next(&self, entry: impl FnOnce(&Job) -> &Arc<Entry>) -> Option<Job> {
+        let mut q = self.lock();
+        while !q.shutdown {
+            if let Some(job) = q.runs.pop_front() {
+                // Publish the active entry before unlocking so shutdown cannot miss it.
+                *self.active.lock().unwrap_or_else(|p| p.into_inner()) = Some(entry(&job).clone());
+                return Some(job);
+            }
+            q = self.wake.wait(q).unwrap_or_else(|p| p.into_inner());
+        }
+        None
+    }
+
+    pub(crate) fn finish(&self) {
+        *self.active.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        self.idle.notify_all();
+    }
+
+    pub(crate) fn close(&self) -> Vec<Job> {
+        let queued = {
+            let mut q = self.lock();
+            q.shutdown = true;
+            q.runs.drain(..).collect()
+        };
+        self.notify();
+        queued
+    }
+
+    pub(crate) fn stop_active(&self, stop: impl FnOnce(&Entry)) {
+        if let Some(e) = self.active.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+            stop(&e);
+        }
+    }
+
+    pub(crate) fn wait_idle(&self, wait: Option<Duration>) {
+        if let Some(wait) = wait {
+            let t0 = Instant::now();
+            let mut active = self.active.lock().unwrap_or_else(|p| p.into_inner());
+            while active.is_some() && t0.elapsed() < wait {
+                active = self
+                    .idle
+                    .wait_timeout(active, Duration::from_millis(50))
+                    .unwrap_or_else(|p| p.into_inner())
+                    .0;
+            }
+        }
+    }
+}
+
+/// Load persisted world or RL runs, preferring the canonical folder when copies share an id.
+pub(crate) fn run_files<T: serde::de::DeserializeOwned>(
+    dir: &Path,
+    kind: &str,
+    id: impl Fn(&T) -> &str,
+) -> Vec<(PathBuf, T)> {
+    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
+    let files = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|d| d.is_dir())
+        .filter_map(|d| {
+            let path = d.join("run.json");
+            let bytes = std::fs::read(&path).ok()?;
+            match serde_json::from_slice(&bytes) {
+                Ok(file) => Some((d, id(&file).to_owned(), file)),
+                Err(e) => {
+                    tracing::warn!("skipping {}: {e}", path.display());
+                    None
+                }
+            }
+        })
+        .collect();
+    crate::util::one_per_id(kind, files)
 }
 
 struct QueuedRun {

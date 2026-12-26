@@ -3,10 +3,10 @@
 mod exec;
 mod queue;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, Weak};
 
 use axum::http::StatusCode;
 use folo_api::{
@@ -19,21 +19,18 @@ use tokio::sync::broadcast;
 use crate::error::{Error, Result};
 use crate::index::write_atomic;
 use crate::runs::append_line;
+pub(super) use crate::runs::shutting_down;
+use crate::runs::{TrainingQueue, now, run_files};
 use crate::store::{ImageData, SseFrame};
-use crate::util::{one_per_id, rfc3339, unix_now};
 
 use super::datasets::WorldDatasets;
 use super::models::WorldModels;
 use super::{WorldRunSseResync, WorldRunSseSubscription, err_run_active, err_run_not_found};
 
-use queue::Queue;
+use queue::QueuedWorldRun;
 
 pub(super) const EVENT_BUFFER: usize = 1024;
 pub(super) const INTERRUPTED: &str = "interrupted";
-
-fn lock_m<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|p| p.into_inner())
-}
 
 fn err_epoch_missing(msg: impl Into<String>) -> Error {
     Error::new(StatusCode::NOT_FOUND, "epoch_not_available", msg)
@@ -84,7 +81,12 @@ impl WorldRunEntry {
     }
 
     fn lock(&self) -> MutexGuard<'_, RunState> {
-        lock_m(&self.state)
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn lock_live(&self) -> Result<MutexGuard<'_, RunState>> {
+        let st = self.lock();
+        if st.deleted { Err(err_run_not_found(&self.id)) } else { Ok(st) }
     }
 
     pub(crate) fn id(&self) -> &str {
@@ -266,9 +268,7 @@ impl WorldRunEntry {
 
     pub(super) fn persist_checked(&self, st: &RunState) -> Result<()> {
         let path = self.dir.join("run.json");
-        let bytes = serde_json::to_vec_pretty(&st.file)
-            .map_err(|e| Error::internal(format!("serializing {}: {e}", path.display())))?;
-        write_atomic(&path, &bytes).map_err(|e| Error::io(format!("writing {}: {e}", path.display())))
+        crate::util::write_pretty(&path, &st.file)
     }
 
     pub(super) fn persist(&self, st: &RunState) {
@@ -322,11 +322,7 @@ pub struct WorldRuns {
     models: OnceLock<Weak<WorldModels>>,
     cloud: Option<Arc<crate::cloud::Cloud>>,
     list: RwLock<Vec<Arc<WorldRunEntry>>>,
-    queue: Mutex<Queue>,
-    wake: Condvar,
-    active: Mutex<Option<Arc<WorldRunEntry>>>,
-    idle: Condvar,
-    worker: Mutex<bool>,
+    queue: TrainingQueue<QueuedWorldRun, WorldRunEntry>,
     tiny_scale: AtomicBool,
 }
 
@@ -343,41 +339,23 @@ impl WorldRuns {
         cloud: Option<Arc<crate::cloud::Cloud>>,
     ) -> Arc<Self> {
         let mut list = Vec::new();
-        if let Ok(rd) = std::fs::read_dir(&dir) {
-            let files: Vec<_> = rd
-                .flatten()
-                .map(|e| e.path())
-                .filter(|d| d.is_dir())
-                .filter_map(|d| {
-                    let path = d.join("run.json");
-                    let bytes = std::fs::read(&path).ok()?;
-                    match serde_json::from_slice::<WorldRunFile>(&bytes) {
-                        Ok(f) => Some((d, f.run.id.clone(), f)),
-                        Err(e) => {
-                            tracing::warn!("skipping {}: {e}", path.display());
-                            None
-                        }
-                    }
-                })
-                .collect();
-            for (d, mut file) in one_per_id("world run", files) {
-                file.run.queue_position = None;
-                let entry = Arc::new(WorldRunEntry::new(file.run.id.clone(), d, file));
-                {
-                    let mut st = entry.lock();
-                    match st.file.run.status {
-                        RunStatus::Queued | RunStatus::Running => entry.finish(
-                            &mut st,
-                            RunStatus::Failed,
-                            Some("the server stopped while the world run was active".into()),
-                            Some(INTERRUPTED.into()),
-                        ),
-                        RunStatus::Stopping => entry.finish(&mut st, RunStatus::Stopped, None, None),
-                        _ => {}
-                    }
+        for (d, mut file) in run_files(&dir, "world run", |f: &WorldRunFile| &f.run.id) {
+            file.run.queue_position = None;
+            let entry = Arc::new(WorldRunEntry::new(file.run.id.clone(), d, file));
+            {
+                let mut st = entry.lock();
+                match st.file.run.status {
+                    RunStatus::Queued | RunStatus::Running => entry.finish(
+                        &mut st,
+                        RunStatus::Failed,
+                        Some("the server stopped while the world run was active".into()),
+                        Some(INTERRUPTED.into()),
+                    ),
+                    RunStatus::Stopping => entry.finish(&mut st, RunStatus::Stopped, None, None),
+                    _ => {}
                 }
-                list.push(entry);
             }
+            list.push(entry);
         }
         Arc::new(Self {
             dir,
@@ -385,11 +363,7 @@ impl WorldRuns {
             models: OnceLock::new(),
             cloud,
             list: RwLock::new(list),
-            queue: Mutex::new(Queue { runs: VecDeque::new(), shutdown: false }),
-            wake: Condvar::new(),
-            active: Mutex::new(None),
-            idle: Condvar::new(),
-            worker: Mutex::new(false),
+            queue: TrainingQueue::new(),
             tiny_scale: AtomicBool::new(false),
         })
     }
@@ -427,7 +401,9 @@ impl WorldRuns {
     /// Lists all world runs, newest first.
     pub fn list(&self) -> Vec<WorldRun> {
         let entries = self.entries();
-        let positions: HashMap<String, u32> = lock_m(&self.queue)
+        let positions: HashMap<String, u32> = self
+            .queue
+            .lock()
             .runs
             .iter()
             .enumerate()
@@ -448,7 +424,8 @@ impl WorldRuns {
     /// Returns one world run by id.
     pub fn get_run(&self, id: &str) -> Result<WorldRun> {
         let mut r = self.get_entry(id)?.run();
-        r.queue_position = lock_m(&self.queue).position(&r.id);
+        r.queue_position =
+            self.queue.lock().runs.iter().position(|item| item.entry.id == r.id).map(|i| i as u32 + 1);
         Ok(r)
     }
 
@@ -456,10 +433,7 @@ impl WorldRuns {
     pub fn delete(&self, id: &str) -> Result<()> {
         let e = self.get_entry(id)?;
         {
-            let mut st = e.lock();
-            if st.deleted {
-                return Err(err_run_not_found(id));
-            }
+            let mut st = e.lock_live()?;
             if st.file.run.status.is_active() || st.claimed {
                 return Err(err_run_active(id));
             }
@@ -477,10 +451,7 @@ impl WorldRuns {
     /// Returns step and epoch metric history of a world run.
     pub fn metrics(&self, id: &str) -> Result<WorldRunMetrics> {
         let e = self.get_entry(id)?;
-        let st = e.lock();
-        if st.deleted {
-            return Err(err_run_not_found(id));
-        }
+        let st = e.lock_live()?;
         Ok(WorldRunMetrics { steps: st.steps.clone(), epochs: st.epochs.clone() })
     }
 
@@ -518,10 +489,7 @@ impl WorldRuns {
     pub fn subscribe_sse(&self, id: &str) -> Result<WorldRunSseSubscription> {
         let e = self.get_entry(id)?;
         let (initial, stream) = {
-            let st = e.lock();
-            if st.deleted {
-                return Err(err_run_not_found(id));
-            }
+            let st = e.lock_live()?;
             let stream = e.sse_tx.subscribe();
             (SseFrame::world(&WorldEvent::Status(WorldRunEntry::status_event(&st.file.run))), stream)
         };
@@ -536,10 +504,6 @@ impl WorldRuns {
         });
         Ok(WorldRunSseSubscription { initial, stream, resync: Some(resync) })
     }
-}
-
-pub(super) fn shutting_down() -> Error {
-    Error::new(StatusCode::SERVICE_UNAVAILABLE, "shutting_down", "the server is shutting down")
 }
 
 fn read_metrics_jsonl(path: &Path) -> (Vec<WorldStep>, Vec<WorldEpoch>) {
@@ -591,10 +555,6 @@ fn refresh_checkpoint_flags(dir: &Path, run: &mut WorldRun) {
     let wdir = dir.join("weights");
     run.has_best = wdir.join("best.folo").is_file();
     run.has_checkpoint = run.has_best || wdir.join("last.folo").is_file();
-}
-
-pub(super) fn now() -> String {
-    rfc3339(unix_now())
 }
 
 #[cfg(test)]

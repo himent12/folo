@@ -1,13 +1,12 @@
 //! Persisted RL training runs (`/api/rl/runs`): FIFO queue, background worker thread, stop handling,
 //! metric persistence, and live SSE broadcast with atomic lag resync.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::time::Duration;
 
-use axum::http::StatusCode;
 use folo_api::{
     RlBaseModelKind, RlEnvEvalEvent, RlEnvScore, RlEvent, RlPhaseEvent, RlRun, RlRunConfig, RlRunDone,
     RlRunIteration, RlRunMetrics, RlRunPhase, RlRunStatus, RlTransferSummary, RunFailed, StatusEvent,
@@ -20,8 +19,9 @@ use tokio::sync::broadcast;
 use crate::engine;
 use crate::error::{Error, Result};
 use crate::index::write_atomic;
+use crate::runs::{TrainingQueue, now, run_files};
 use crate::store::{SseFrame, check_run_name};
-use crate::util::{fnv1a, one_per_id, rfc3339, unique_id, unix_now};
+use crate::util::{fnv1a, unique_id, unix_now};
 
 use super::base_models::ResolvedBaseModel;
 use super::envs::RlEnvs;
@@ -38,24 +38,29 @@ pub const MAX_RL_RUN_ENVS: usize = 12;
 /// Maximum aggregate RGB replay frame bytes preflighted across all environments in one RL run (256 MiB).
 pub const MAX_RL_REPLAY_BYTES: u64 = 256 * 1024 * 1024;
 
-fn lock_m<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|p| p.into_inner())
-}
-
-fn now() -> String {
-    rfc3339(unix_now())
-}
-
-fn shutting_down() -> Error {
-    Error::new(StatusCode::SERVICE_UNAVAILABLE, "shutting_down", "the server is shutting down")
-}
-
 struct RunState {
     run: RlRun,
     iterations: Vec<RlRunIteration>,
     claimed: bool,
     deleted: bool,
     pin: Option<PolicyPin>,
+}
+
+impl RunState {
+    fn update_return(&mut self, mean: f32) {
+        if mean.is_finite() {
+            self.run.mean_return = Some(mean);
+            self.run.best_return = Some(self.run.best_return.map_or(mean, |best| best.max(mean)));
+        }
+    }
+
+    fn metrics(&self, id: &str) -> RlRunMetrics {
+        RlRunMetrics {
+            run_id: id.to_string(),
+            iterations: self.iterations.clone(),
+            env_scores: self.run.env_scores.clone(),
+        }
+    }
 }
 
 /// One persisted RL training run and its live SSE broadcast channel.
@@ -86,7 +91,12 @@ impl RlRunEntry {
     }
 
     fn lock(&self) -> MutexGuard<'_, RunState> {
-        lock_m(&self.state)
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn lock_live(&self) -> Result<MutexGuard<'_, RunState>> {
+        let st = self.lock();
+        if st.deleted { Err(err_run_not_found(&self.id)) } else { Ok(st) }
     }
 
     pub(crate) fn id(&self) -> &str {
@@ -143,11 +153,7 @@ impl RlRunEntry {
         {
             let mut st = self.lock();
             st.run.iteration = iter.iteration;
-            if iter.mean_return.is_finite() {
-                st.run.mean_return = Some(iter.mean_return);
-                st.run.best_return =
-                    Some(st.run.best_return.map_or(iter.mean_return, |b| b.max(iter.mean_return)));
-            }
+            st.update_return(iter.mean_return);
             st.iterations.push(iter);
             self.persist_metrics(&st);
             self.persist_run(&st);
@@ -160,11 +166,7 @@ impl RlRunEntry {
             let mut st = self.lock();
             if !scores.is_empty() {
                 let sum: f64 = scores.iter().map(|s| f64::from(s.mean_return)).sum();
-                let mean = (sum / scores.len() as f64) as f32;
-                if mean.is_finite() {
-                    st.run.mean_return = Some(mean);
-                    st.run.best_return = Some(st.run.best_return.map_or(mean, |b| b.max(mean)));
-                }
+                st.update_return((sum / scores.len() as f64) as f32);
             }
             st.run.env_scores = scores.clone();
             self.persist_metrics(&st);
@@ -174,62 +176,56 @@ impl RlRunEntry {
     }
 
     pub(crate) fn finish_done(&self, policy_id: Option<String>) {
-        let (done_ev, status_ev, _pin) = {
-            let mut st = self.lock();
-            st.claimed = false;
-            st.run.status = RlRunStatus::Done;
-            st.run.phase = RlRunPhase::Done;
-            st.run.phase_detail = None;
-            st.run.policy_id = policy_id.clone();
-            st.run.finished.get_or_insert_with(now);
-            let pin = st.pin.take();
-            self.persist_run(&st);
-            let done =
-                RlRunDone { mean_return: st.run.mean_return, best_return: st.run.best_return, policy_id };
-            (done, Self::status_event(&st.run), pin)
-        };
-        drop(_pin);
-        self.broadcast(&RlEvent::Done(done_ev));
-        self.broadcast(&RlEvent::Status(status_ev));
+        let mut st = self.lock();
+        st.run.policy_id = policy_id.clone();
+        let done = RlRunDone { mean_return: st.run.mean_return, best_return: st.run.best_return, policy_id };
+        self.finish(st, RlRunStatus::Done, RlRunPhase::Done, RlEvent::Done(done), |_| ());
     }
 
     pub(crate) fn finish_failed(&self, error: String) {
-        let (fail_ev, status_ev, _pin) = {
-            let mut st = self.lock();
-            st.claimed = false;
-            st.run.status = RlRunStatus::Failed;
-            st.run.phase = RlRunPhase::Failed;
-            st.run.phase_detail = Some(error.clone());
-            st.run.error = Some(error.clone());
-            st.run.finished.get_or_insert_with(now);
-            let pin = st.pin.take();
-            self.persist_run(&st);
-            (RunFailed { error }, Self::status_event(&st.run), pin)
-        };
-        drop(_pin);
-        self.broadcast(&RlEvent::Failed(fail_ev));
-        self.broadcast(&RlEvent::Status(status_ev));
+        let mut st = self.lock();
+        st.run.error = Some(error.clone());
+        self.finish(
+            st,
+            RlRunStatus::Failed,
+            RlRunPhase::Failed,
+            RlEvent::Failed(RunFailed { error }),
+            |_| (),
+        );
     }
 
     pub(crate) fn finish_stopped(&self) {
-        let (status_ev, _pin) = {
-            let mut st = self.lock();
-            self.finish_stopped_locked(&mut st)
-        };
-        drop(_pin);
-        self.broadcast(&RlEvent::Stopped);
-        self.broadcast(&RlEvent::Status(status_ev));
+        self.stop_locked(self.lock(), |_| ());
     }
 
-    fn finish_stopped_locked(&self, st: &mut RunState) -> (StatusEvent, Option<PolicyPin>) {
+    fn stop_locked<T>(&self, st: MutexGuard<'_, RunState>, snapshot: impl FnOnce(&RlRun) -> T) -> T {
+        self.finish(st, RlRunStatus::Stopped, RlRunPhase::Stopped, RlEvent::Stopped, snapshot)
+    }
+
+    /// Persist and snapshot under the run lock, release the policy pin outside it,
+    /// then publish the terminal event before the final status.
+    fn finish<T>(
+        &self,
+        mut st: MutexGuard<'_, RunState>,
+        status: RlRunStatus,
+        phase: RlRunPhase,
+        event: RlEvent,
+        snapshot: impl FnOnce(&RlRun) -> T,
+    ) -> T {
         st.claimed = false;
-        st.run.status = RlRunStatus::Stopped;
-        st.run.phase = RlRunPhase::Stopped;
-        st.run.phase_detail = None;
+        st.run.status = status;
+        st.run.phase = phase;
+        st.run.phase_detail = if status == RlRunStatus::Failed { st.run.error.clone() } else { None };
         st.run.finished.get_or_insert_with(now);
         let pin = st.pin.take();
-        self.persist_run(st);
-        (Self::status_event(&st.run), pin)
+        self.persist_run(&st);
+        let status = Self::status_event(&st.run);
+        let out = snapshot(&st.run);
+        drop(st);
+        drop(pin);
+        self.broadcast(&event);
+        self.broadcast(&RlEvent::Status(status));
+        out
     }
 
     fn status_event(r: &RlRun) -> StatusEvent {
@@ -244,9 +240,7 @@ impl RlRunEntry {
 
     fn persist_run_checked(&self, st: &RunState) -> Result<()> {
         let path = self.dir.join("run.json");
-        let bytes = serde_json::to_vec_pretty(&st.run)
-            .map_err(|e| Error::internal(format!("serializing {}: {e}", path.display())))?;
-        write_atomic(&path, &bytes).map_err(|e| Error::io(format!("writing {}: {e}", path.display())))
+        crate::util::write_pretty(&path, &st.run)
     }
 
     fn persist_run(&self, st: &RunState) {
@@ -257,11 +251,7 @@ impl RlRunEntry {
 
     fn persist_metrics(&self, st: &RunState) {
         let path = self.dir.join("metrics.json");
-        let metrics = RlRunMetrics {
-            run_id: self.id.clone(),
-            iterations: st.iterations.clone(),
-            env_scores: st.run.env_scores.clone(),
-        };
+        let metrics = st.metrics(&self.id);
         if let Ok(bytes) = serde_json::to_vec_pretty(&metrics)
             && let Err(e) = write_atomic(&path, &bytes)
         {
@@ -275,11 +265,6 @@ struct QueuedRlRun {
     base: ResolvedBaseModel,
 }
 
-struct Queue {
-    runs: VecDeque<QueuedRlRun>,
-    shutdown: bool,
-}
-
 /// Manages RL training runs, FIFO queue, worker thread, and SSE subscriptions.
 pub struct RlRuns {
     dir: PathBuf,
@@ -287,52 +272,30 @@ pub struct RlRuns {
     policies: Arc<RlPolicies>,
     default_device: RwLock<String>,
     list: RwLock<Vec<Arc<RlRunEntry>>>,
-    queue: Mutex<Queue>,
-    wake: Condvar,
-    active: Mutex<Option<Arc<RlRunEntry>>>,
-    idle: Condvar,
-    worker: Mutex<bool>,
+    queue: TrainingQueue<QueuedRlRun, RlRunEntry>,
 }
 
 impl RlRuns {
     /// Opens `<data_dir>/rl/runs`, recovering any interrupted runs from a prior process.
     pub fn open(dir: PathBuf, envs: Arc<RlEnvs>, policies: Arc<RlPolicies>) -> Arc<Self> {
         let mut list = Vec::new();
-        if let Ok(rd) = std::fs::read_dir(&dir) {
-            let files: Vec<_> = rd
-                .flatten()
-                .map(|e| e.path())
-                .filter(|d| d.is_dir())
-                .filter_map(|d| {
-                    let path = d.join("run.json");
-                    let bytes = std::fs::read(&path).ok()?;
-                    match serde_json::from_slice::<RlRun>(&bytes) {
-                        Ok(r) => Some((d, r.id.clone(), r)),
-                        Err(e) => {
-                            tracing::warn!("skipping {}: {e}", path.display());
-                            None
-                        }
-                    }
-                })
-                .collect();
-            for (d, mut run) in one_per_id("rl run", files) {
-                let metrics: Option<RlRunMetrics> =
-                    std::fs::read(d.join("metrics.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
-                let iterations = metrics.map(|m| m.iterations).unwrap_or_default();
-                let interrupted = !run.status.is_terminal();
-                if interrupted {
-                    run.status = RlRunStatus::Failed;
-                    run.phase = RlRunPhase::Failed;
-                    run.error = Some("the server stopped while the RL run was active".into());
-                    run.finished.get_or_insert_with(now);
-                }
-                let entry = Arc::new(RlRunEntry::new(run.id.clone(), d, run, iterations, None));
-                if interrupted {
-                    let st = entry.lock();
-                    entry.persist_run(&st);
-                }
-                list.push(entry);
+        for (d, mut run) in run_files(&dir, "rl run", |r: &RlRun| &r.id) {
+            let metrics: Option<RlRunMetrics> =
+                std::fs::read(d.join("metrics.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
+            let iterations = metrics.map(|m| m.iterations).unwrap_or_default();
+            let interrupted = !run.status.is_terminal();
+            if interrupted {
+                run.status = RlRunStatus::Failed;
+                run.phase = RlRunPhase::Failed;
+                run.error = Some("the server stopped while the RL run was active".into());
+                run.finished.get_or_insert_with(now);
             }
+            let entry = Arc::new(RlRunEntry::new(run.id.clone(), d, run, iterations, None));
+            if interrupted {
+                let st = entry.lock();
+                entry.persist_run(&st);
+            }
+            list.push(entry);
         }
         Arc::new(Self {
             dir,
@@ -340,11 +303,7 @@ impl RlRuns {
             policies,
             default_device: RwLock::new("auto".into()),
             list: RwLock::new(list),
-            queue: Mutex::new(Queue { runs: VecDeque::new(), shutdown: false }),
-            wake: Condvar::new(),
-            active: Mutex::new(None),
-            idle: Condvar::new(),
-            worker: Mutex::new(false),
+            queue: TrainingQueue::new(),
         })
     }
 
@@ -373,10 +332,7 @@ impl RlRuns {
     /// Returns one RL run by id.
     pub fn get_run(&self, id: &str) -> Result<RlRun> {
         let e = self.get_entry(id)?;
-        let st = e.lock();
-        if st.deleted {
-            return Err(err_run_not_found(id));
-        }
+        let st = e.lock_live()?;
         Ok(st.run.clone())
     }
 
@@ -387,9 +343,7 @@ impl RlRuns {
         mut config: RlRunConfig,
         store_default_device: &str,
     ) -> Result<RlRun> {
-        if lock_m(&self.queue).shutdown {
-            return Err(shutting_down());
-        }
+        self.queue.lock().check_open()?;
         if config.device.trim().is_empty() || config.device == "auto" {
             let def = self.default_device.read().unwrap_or_else(|p| p.into_inner()).clone();
             if def != "auto" {
@@ -447,19 +401,7 @@ impl RlRuns {
         let policy_pin = base.source_policy_id.as_deref().map(|pid| self.policies.pin(pid)).transpose()?;
 
         if base.model.kind == RlBaseModelKind::OmniRl {
-            let pp = base.parent_omni_path.as_ref().ok_or_else(|| {
-                err_invalid_config(format!(
-                    "RL policy '{}' has no parent Omni world model checkpoint; cannot resume RL without its paired Omni backbone",
-                    base.model.id
-                ))
-            })?;
-            if !pp.is_file() {
-                return Err(err_invalid_config(format!(
-                    "parent Omni world model checkpoint '{}' for RL policy '{}' is missing on disk",
-                    pp.display(),
-                    base.model.id
-                )));
-            }
+            base.checked_parent_omni()?;
             if config.ranked
                 && matches!(env_space, ActionSpace::Discrete { ref names } if names.len() >= 2)
                 && let Ok(ac_meta) = inspect_omni_actor_critic_meta(&base.path)
@@ -516,7 +458,7 @@ impl RlRuns {
         };
         config.name = Some(run_name.clone());
 
-        self.ensure_worker()?;
+        self.queue.ensure_worker(self, "folo-rl-runs", "RL", Self::work)?;
 
         let out = {
             let mut list = self.list.write().unwrap_or_else(|p| p.into_inner());
@@ -556,10 +498,8 @@ impl RlRuns {
             let res = (|| -> Result<RlRun> {
                 let st = entry.lock();
                 entry.persist_run_checked(&st)?;
-                let mut q = lock_m(&self.queue);
-                if q.shutdown {
-                    return Err(shutting_down());
-                }
+                let mut q = self.queue.lock();
+                q.check_open()?;
                 q.runs.push_back(QueuedRlRun { entry: entry.clone(), base });
                 Ok(st.run.clone())
             })();
@@ -575,27 +515,18 @@ impl RlRuns {
             }
         };
 
-        self.wake.notify_all();
+        self.queue.notify();
         Ok(out)
     }
 
     /// Requests a stop on a queued or running RL run.
     pub fn stop(&self, id: &str) -> Result<RlRun> {
         let e = self.get_entry(id)?;
-        let mut st = e.lock();
-        if st.deleted {
-            return Err(err_run_not_found(id));
-        }
+        let st = e.lock_live()?;
         match st.run.status {
             RlRunStatus::Queued if !st.claimed => {
-                lock_m(&self.queue).runs.retain(|x| x.entry.id != id);
-                let (status_ev, _pin) = e.finish_stopped_locked(&mut st);
-                let out = st.run.clone();
-                drop(st);
-                drop(_pin);
-                e.broadcast(&RlEvent::Stopped);
-                e.broadcast(&RlEvent::Status(status_ev));
-                Ok(out)
+                self.queue.lock().runs.retain(|x| x.entry.id != id);
+                Ok(e.stop_locked(st, Clone::clone))
             }
             RlRunStatus::Queued | RlRunStatus::Running => {
                 e.stop.store(true, Ordering::Release);
@@ -609,10 +540,7 @@ impl RlRuns {
     pub fn delete(&self, id: &str) -> Result<()> {
         let e = self.get_entry(id)?;
         {
-            let mut st = e.lock();
-            if st.deleted {
-                return Err(err_run_not_found(id));
-            }
+            let mut st = e.lock_live()?;
             if !st.run.status.is_terminal() || st.claimed {
                 return Err(err_run_active(id));
             }
@@ -630,25 +558,15 @@ impl RlRuns {
     /// Returns per-iteration metric history and latest per-env evaluation scores.
     pub fn metrics(&self, id: &str) -> Result<RlRunMetrics> {
         let e = self.get_entry(id)?;
-        let st = e.lock();
-        if st.deleted {
-            return Err(err_run_not_found(id));
-        }
-        Ok(RlRunMetrics {
-            run_id: id.to_string(),
-            iterations: st.iterations.clone(),
-            env_scores: st.run.env_scores.clone(),
-        })
+        let st = e.lock_live()?;
+        Ok(st.metrics(id))
     }
 
     /// Subscribes to an RL run's live SSE events with an initial status frame and atomic lag resync.
     pub fn subscribe_sse(&self, id: &str) -> Result<RlRunSseSubscription> {
         let e = self.get_entry(id)?;
         let (initial, stream) = {
-            let st = e.lock();
-            if st.deleted {
-                return Err(err_run_not_found(id));
-            }
+            let st = e.lock_live()?;
             let stream = e.sse_tx.subscribe();
             (SseFrame::rl(&RlEvent::Status(RlRunEntry::status_event(&st.run))), stream)
         };
@@ -666,70 +584,24 @@ impl RlRuns {
 
     /// Stops queued and active RL runs cleanly on shutdown.
     pub fn shutdown(&self, wait: Option<Duration>) {
-        let queued: Vec<QueuedRlRun> = {
-            let mut q = lock_m(&self.queue);
-            q.shutdown = true;
-            q.runs.drain(..).collect()
-        };
-        self.wake.notify_all();
-        for item in queued {
+        for item in self.queue.close() {
             let e = item.entry;
-            let mut st = e.lock();
+            let st = e.lock();
             if st.run.status == RlRunStatus::Queued && !st.deleted {
-                let (status_ev, _pin) = e.finish_stopped_locked(&mut st);
-                drop(st);
-                drop(_pin);
-                e.broadcast(&RlEvent::Stopped);
-                e.broadcast(&RlEvent::Status(status_ev));
+                e.stop_locked(st, |_| ());
             }
         }
-        if let Some(e) = lock_m(&self.active).clone() {
-            e.stop.store(true, Ordering::Release);
-        }
+        self.queue.stop_active(|e| e.stop.store(true, Ordering::Release));
         for e in self.list.read().unwrap_or_else(|p| p.into_inner()).iter() {
             if !e.run().status.is_terminal() {
                 e.stop.store(true, Ordering::Release);
             }
         }
-        if let Some(wait) = wait {
-            let t0 = Instant::now();
-            let mut a = lock_m(&self.active);
-            while a.is_some() && t0.elapsed() < wait {
-                a = self.idle.wait_timeout(a, Duration::from_millis(50)).unwrap_or_else(|p| p.into_inner()).0;
-            }
-        }
-    }
-
-    fn ensure_worker(self: &Arc<Self>) -> Result<()> {
-        let mut started = lock_m(&self.worker);
-        if *started {
-            return Ok(());
-        }
-        let me = self.clone();
-        std::thread::Builder::new()
-            .name("folo-rl-runs".into())
-            .spawn(move || me.work())
-            .map_err(|e| Error::internal(format!("could not start the RL training worker: {e}")))?;
-        *started = true;
-        Ok(())
+        self.queue.wait_idle(wait);
     }
 
     fn work(self: Arc<Self>) {
-        loop {
-            let item = {
-                let mut q = lock_m(&self.queue);
-                let item = loop {
-                    if q.shutdown {
-                        return;
-                    }
-                    if let Some(next) = q.runs.pop_front() {
-                        break next;
-                    }
-                    q = self.wake.wait(q).unwrap_or_else(|p| p.into_inner());
-                };
-                *lock_m(&self.active) = Some(item.entry.clone());
-                item
-            };
+        while let Some(item) = self.queue.next(|item| &item.entry) {
             let claimed = {
                 let mut st = item.entry.lock();
                 if st.run.status == RlRunStatus::Queued && !st.deleted && !st.claimed {
@@ -750,53 +622,26 @@ impl RlRuns {
                     Err(_) => item.entry.finish_failed("RL trainer panicked (internal error)".into()),
                 }
             }
-            *lock_m(&self.active) = None;
-            self.idle.notify_all();
+            self.queue.finish();
         }
     }
 }
 
 /// Target operating frame layout `([op_w, op_h], channels)` that `OmniRlTrainer` retains in `f32`.
 pub(crate) fn target_replay_frame_spec(base: &ResolvedBaseModel, first_env_res: [u32; 2]) -> ([u32; 2], u32) {
-    match base.model.kind {
-        RlBaseModelKind::Omni => inspect_omni_meta(&base.path)
-            .map(|m| {
-                let op = m.model.operating_size();
-                ([op[0] as u32, op[1] as u32], m.model.latent_channels as u32)
-            })
-            .unwrap_or((base.model.resolution, 3)),
-        RlBaseModelKind::World => inspect_world_meta(&base.path)
-            .map(|m| {
-                (
-                    [
-                        round_omni_dim(m.model.image_size[0]) as u32,
-                        round_omni_dim(m.model.image_size[1]) as u32,
-                    ],
-                    3,
-                )
-            })
-            .unwrap_or_else(|_| {
-                (
-                    [
-                        round_omni_dim(base.model.resolution[0]) as u32,
-                        round_omni_dim(base.model.resolution[1]) as u32,
-                    ],
-                    3,
-                )
-            }),
-        RlBaseModelKind::Detect => {
-            ([round_omni_dim(first_env_res[0]) as u32, round_omni_dim(first_env_res[1]) as u32], 3)
+    let rounded = |size: [u32; 2]| (size.map(|d| round_omni_dim(d) as u32), 3);
+    let path = match base.model.kind {
+        RlBaseModelKind::Omni => Some(base.path.as_path()),
+        RlBaseModelKind::OmniRl => base.parent_omni_path.as_deref(),
+        RlBaseModelKind::World => {
+            let size = inspect_world_meta(&base.path).map_or(base.model.resolution, |m| m.model.image_size);
+            return rounded(size);
         }
-        RlBaseModelKind::OmniRl => base
-            .parent_omni_path
-            .as_deref()
-            .and_then(|p| inspect_omni_meta(p).ok())
-            .map(|m| {
-                let op = m.model.operating_size();
-                ([op[0] as u32, op[1] as u32], m.model.latent_channels as u32)
-            })
-            .unwrap_or((base.model.resolution, 3)),
-    }
+        RlBaseModelKind::Detect => return rounded(first_env_res),
+    };
+    path.and_then(|p| inspect_omni_meta(p).ok())
+        .map(|m| (m.model.operating_size().map(|d| d as u32), m.model.latent_channels as u32))
+        .unwrap_or((base.model.resolution, 3))
 }
 
 /// Total episodes stored per environment across initial collection, Dyna online rounds, and evaluation.
