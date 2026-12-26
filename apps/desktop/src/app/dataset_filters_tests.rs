@@ -347,3 +347,23 @@ fn dataset_balance_strip_empty_tile_focus_and_health_curate_cli_builder() {
             && cmd.ends_with(" --to voc")
     );
 }
+
+#[test]
+fn hidden_test_split_does_not_empty_the_next_dataset() {
+    let mut h = AppHarness::keys_on(960., 620., Mode::Dark, Route::Datasets);
+    h.activate_settle(&format!("ds-card-{HARD}"));
+    h.focus("ds-split");
+    h.press_settle("end");
+    h.check_eq(|t| t.ds_split, Some(Split::Test));
+    h.check(|t| t.filtered_indices(HARD).len() as u64 == t.ds(HARD).splits.test);
+    h.press_settle("alt-left");
+    h.activate_settle(&format!("ds-card-{SHAPES}"));
+    h.assert_route(Route::Dataset(SHAPES.into()));
+    let (visible, all) = shown(&mut h, SHAPES);
+    assert_eq!(visible, all);
+    h.check_eq(|t| t.ds_split, None);
+    h.check(|t| !t.dataset_image_filters_active(SHAPES));
+    let first = h.read(|t| t.imgs(SHAPES)[0].id.clone());
+    h.activate_settle(&format!("tile-{first}"));
+    h.assert_insp(SHAPES, &first);
+}
