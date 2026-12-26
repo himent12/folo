@@ -90,10 +90,12 @@ pub(crate) fn fast_joint_cfg(
 ) -> OmniTrainConfig {
     OmniTrainConfig {
         lr0: 2e-3,
+        weight_decay: 1e-2,
         lr_min_ratio: 0.5,
         grad_clip: 5.0,
         amp: false,
         bptt_steps: 1,
+        terminal_oversample: 4,
         loader_workers: 0,
         vision_teacher: vt,
         objective: OmniObjectiveConfig {

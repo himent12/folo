@@ -169,6 +169,7 @@ fn omni_trainer_u8_gpu_upload_add_owned_amp_f16_and_shortcut_dedup_parity() {
             grad_accum_steps: grad_accum,
             loader_workers: 0,
             lr0: 3e-4,
+            weight_decay: 1e-2,
             use_ema: true,
             amp,
             bptt_steps: 1,
@@ -216,7 +217,13 @@ fn omni_trainer_u8_gpu_upload_add_owned_amp_f16_and_shortcut_dedup_parity() {
             && !vb_u8.images_u8.is_empty()
     );
     let mk_vis = || {
-        let cfg = OmniTrainConfig { loader_workers: 0, amp: false, device: dev, ..vision_cfg(2, 2, 4413) };
+        let cfg = OmniTrainConfig {
+            loader_workers: 0,
+            weight_decay: 1e-2,
+            amp: false,
+            device: dev,
+            ..vision_cfg(2, 2, 4413)
+        };
         new_vision_tr(vis_mcfg.clone(), 4412, vis_ds.clone(), None, cfg, None).unwrap()
     };
     let (vl_f32, vl_u8) =

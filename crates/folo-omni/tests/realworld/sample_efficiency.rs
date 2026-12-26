@@ -30,7 +30,13 @@ fn write_synthetic_frame(path: &Path, phase: u8) {
 }
 
 fn joint_training(epochs: u32, seed: u64) -> OmniTrainConfig {
-    OmniTrainConfig { sample: SampleConfig::new(OdeSolver::Euler, 1), ..joint_cfg(epochs, 2, seed) }
+    OmniTrainConfig {
+        lr0: 3e-4,
+        weight_decay: 1e-2,
+        self_forcing_prob: 0.2,
+        sample: SampleConfig::new(OdeSolver::Euler, 1),
+        ..joint_cfg(epochs, 2, seed)
+    }
 }
 
 #[test]

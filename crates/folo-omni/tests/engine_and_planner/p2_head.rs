@@ -353,6 +353,8 @@ fn p2_head_parity_shapes_modes_and_sentinels() {
     assert!(
         p2_cfg.p2_head
             && !base_cfg.same_architecture(&p2_cfg)
+            && p2_cfg.p3_to_p5_strides() == [8, 16, 32]
+            && p2_cfg.detection_strides() == [8, 16, 32]
             && p2_cfg.all_detection_strides() == vec![4, 8, 16, 32]
     );
     assert!(assert_json_omits_and_roundtrips(&p2_cfg, &[]).contains("\"p2_head\":true"));
@@ -525,7 +527,7 @@ fn p2_head_with_dfl_margin_decode_parity_cpu_and_gpu() {
         assert_eq!((head.anchors.len(), head.anchors.levels[0].stride, head.anchors.dfl_margin), (85, 4, 2));
     }
 
-    let (eager_cpu, _) = assert_dfl_margin_decode_parity(&m2, &imgs, &nms, alpha, "p2+dfl2");
+    let (eager_cpu, _) = assert_dfl_margin_decode_parity(&m2, &imgs, &nms, alpha, 1e-3, 5e-3, "p2+dfl2");
     let det_m0 = m0.detect_image(&imgs[0], &nms, alpha).unwrap();
     assert!(!det_m0.is_empty());
     let min_w_m2 = eager_cpu.iter().map(|d| d.bbox.width()).fold(f32::INFINITY, f32::min);

@@ -314,8 +314,10 @@ fn tiny_arena_action_prior_and_suffix_dropout_convergence_and_autonomous_rollout
 
     let tcfg = OmniTrainConfig {
         lr0: 3e-3,
+        weight_decay: 1e-2,
         self_forcing_prob: 0.5,
         self_forcing_action_drop_prob: 0.25,
+        terminal_oversample: 4,
         objective: OmniObjectiveConfig {
             current_action_drop_prob: 0.25,
             action_prior_loss_weight: 1.0,
@@ -373,6 +375,9 @@ fn action_prior_trains_cleanly_when_object_prior_disabled() {
         .with_action_prior_head(true);
     let tcfg = OmniTrainConfig {
         lr0: 2e-3,
+        weight_decay: 1e-2,
+        self_forcing_prob: 0.2,
+        terminal_oversample: 4,
         objective: OmniObjectiveConfig {
             action_prior_loss_weight: 1.0,
             det_loss_weight: 0.0,

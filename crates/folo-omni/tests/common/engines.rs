@@ -114,13 +114,17 @@ pub fn reflex_pair(nms: &NmsConfig, alpha: f32) -> (OmniReflexRunner, OmniReflex
 
 /// Shared CPU + GPU planned-vs-eager decode parity check for `dfl_margin > 0` models
 /// (used by both 3-level `model.rs` and 4-level `p2_head.rs`).
+#[track_caller]
 pub fn assert_dfl_margin_decode_parity(
     model: &FoloOmniModel,
     imgs: &[Image],
     nms: &NmsConfig,
     alpha: f32,
+    gpu_box_tol: f32,
+    cpu_gpu_box_tol: f32,
     tag: &str,
 ) -> (Vec<folo_vision::nms::Detection>, Vec<folo_omni::TemporalDetectOutput>) {
+    assert!(imgs.len() >= 4, "{tag}: expected at least 4 test images, got {}", imgs.len());
     let x0 = folo_world::image_to_neg_one_tensor(&imgs[0], Device::Cpu, DType::F32).unwrap();
     let eager_cpu = {
         let _ng = no_grad();
@@ -163,7 +167,7 @@ pub fn assert_dfl_margin_decode_parity(
             &m_gpu.detect_image(&imgs[0], nms, alpha).unwrap(),
             &eager_cpu,
             1e-4,
-            1e-3,
+            gpu_box_tol,
             &format!("{tag} gpu detect_image planned"),
         );
 
@@ -175,10 +179,19 @@ pub fn assert_dfl_margin_decode_parity(
             reflex_gpu.plan_refusal()
         );
         for (i, ro) in r.iter().enumerate() {
-            assert_dets_close(&ro.detections, &eager_cpu, 1e-4, 1e-3, &format!("{tag} gpu reflex {i}"));
+            assert_dets_close(
+                &ro.detections,
+                &eager_cpu,
+                1e-4,
+                gpu_box_tol,
+                &format!("{tag} gpu reflex {i}"),
+            );
         }
 
-        let (mut td_plan, mut td_eager) = td_pair(model, gpu_dev, DType::F32, None, nms);
+        let mut td_plan = TemporalDetectEngine::new(m_gpu, nms.clone(), alpha).unwrap();
+        let mut td_eager =
+            TemporalDetectEngine::new(clone_eval_on(model, gpu_dev, DType::F32), nms.clone(), alpha).unwrap();
+        td_eager.set_plans_enabled(false);
         let _ = td_plan.reset(&imgs[0], 0).unwrap();
         let _ = td_eager.reset(&imgs[0], 0).unwrap();
         for (step_idx, cpu_out) in cpu_steps.iter().enumerate() {
@@ -189,28 +202,28 @@ pub fn assert_dfl_margin_decode_parity(
                 &pl.detections,
                 &eg.detections,
                 1e-4,
-                1e-3,
+                gpu_box_tol,
                 &format!("{tag} gpu cur[{step_idx}]"),
             );
             assert_dets_close(
                 &pl.anticipated_detections,
                 &eg.anticipated_detections,
                 1e-4,
-                1e-3,
+                gpu_box_tol,
                 &format!("{tag} gpu ant[{step_idx}]"),
             );
             assert_dets_close(
                 &pl.detections,
                 &cpu_out.detections,
                 1e-3,
-                5e-3,
+                cpu_gpu_box_tol,
                 &format!("{tag} gpu vs cpu cur[{step_idx}]"),
             );
             assert_dets_close(
                 &pl.anticipated_detections,
                 &cpu_out.anticipated_detections,
                 1e-3,
-                5e-3,
+                cpu_gpu_box_tol,
                 &format!("{tag} gpu vs cpu ant[{step_idx}]"),
             );
         }
@@ -223,6 +236,7 @@ pub fn assert_dfl_margin_decode_parity(
     (eager_cpu, cpu_steps)
 }
 
+#[track_caller]
 pub fn assert_omni_forward_finite(model: &FoloOmniModel) {
     let _ng = no_grad();
     let cfg = model.config();

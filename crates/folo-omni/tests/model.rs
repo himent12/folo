@@ -844,7 +844,8 @@ fn dfl_margin_decode_parity_across_eager_planned_temporal_and_reflex() {
     let imgs = test_images(32, 32, &[1, 2, 3, 4]);
     let nms = nms_conf_iou(0.25, 0.7);
     let alpha = 0.5f32;
-    let (eager_cpu, _) = assert_dfl_margin_decode_parity(&m4, &imgs, &nms, alpha, "3-level dfl_margin=4");
+    let (eager_cpu, _) =
+        assert_dfl_margin_decode_parity(&m4, &imgs, &nms, alpha, 1e-4, 1e-3, "3-level dfl_margin=4");
 
     // Verify border anchor produced a `< 4x4` shrunk box strictly near top-left border.
     assert!(

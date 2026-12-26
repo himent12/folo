@@ -644,7 +644,7 @@ fn temporal_detect_latent_d4_context1_gpu_split_plans_parity_and_rollback() {
         ),
         (3, 6, None, None)
     );
-    assert_close(planned.latest_memory().unwrap(), eager.latest_memory().unwrap(), 1e-3, 1e-3, "live mem");
+    assert_close(planned.latest_memory().unwrap(), eager.latest_memory().unwrap(), 1e-3, 0.0, "live mem");
 
     let saved_step = planned.rollout_state().step;
     let saved_mem = to_cpu_f32(planned.latest_memory().unwrap());
