@@ -344,28 +344,13 @@ fn apply_group_contract<O: Optimizer + ?Sized>(o: &mut O, c: &OptimContract) -> 
     check_optim_contract_fields(c, Error::Load)?;
     check_param_sets(o.groups(), &c.groups)?;
     if !c.muon_depthwise.is_empty() {
-        let mut seen = HashSet::with_capacity(c.muon_depthwise.len());
         let muon_shapes: HashMap<&str, &[usize]> = o
             .groups()
             .iter()
             .filter(|g| is_muon_group(&g.name))
             .flat_map(|g| g.params.iter().map(|(n, p)| (n.as_str(), p.dims())))
             .collect();
-        for name in &c.muon_depthwise {
-            if !seen.insert(name.as_str()) {
-                return Err(Error::Load(format!("folo.optim: duplicate `{name}` in `muon_depthwise`")));
-            }
-            let Some(&shape) = muon_shapes.get(name.as_str()) else {
-                return Err(Error::Load(format!(
-                    "folo.optim: `muon_depthwise` names `{name}`, which is not in a Muon group"
-                )));
-            };
-            if !is_depthwise_conv_shape(shape) {
-                return Err(Error::Load(format!(
-                    "folo.optim: `muon_depthwise` names `{name}` with shape {shape:?}, expected depthwise conv weight `[C > 1, 1, kH, kW]`"
-                )));
-            }
-        }
+        c.check_depthwise(|name| muon_shapes.get(name).copied(), Error::Load)?;
     }
     for (g, gc) in o.groups_mut().iter_mut().zip(&c.groups) {
         gc.apply_to(g, kind)?;
@@ -402,6 +387,33 @@ pub struct OptimContract {
     /// Per-parameter step counts for `AdamW` parameters whose step differs from `step`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub param_steps: BTreeMap<String, u64>,
+}
+
+impl OptimContract {
+    /// Validate the depthwise list against either live Muon parameters or checkpoint tensor metadata.
+    pub(crate) fn check_depthwise<'a>(
+        &self,
+        muon_shape: impl Fn(&str) -> Option<&'a [usize]>,
+        err: impl Fn(String) -> Error,
+    ) -> Result<()> {
+        let mut seen = HashSet::with_capacity(self.muon_depthwise.len());
+        for name in &self.muon_depthwise {
+            if !seen.insert(name.as_str()) {
+                return Err(err(format!("folo.optim: duplicate `{name}` in `muon_depthwise`")));
+            }
+            let Some(shape) = muon_shape(name) else {
+                return Err(err(format!(
+                    "folo.optim: `muon_depthwise` names `{name}`, which is not in a Muon group"
+                )));
+            };
+            if !is_depthwise_conv_shape(shape) {
+                return Err(err(format!(
+                    "folo.optim: `muon_depthwise` names `{name}` with shape {shape:?}, expected depthwise conv weight `[C > 1, 1, kH, kW]`"
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// One group of `folo.optim`.
@@ -535,33 +547,31 @@ fn validate_groups(groups: &[ParamGroup]) -> Result<()> {
     Ok(())
 }
 
-/// Validate and collect checkpoint state tensors matching `keys` for all included parameters.
+/// Collect F32 state tensors in parameter/key order. A missing expected shape skips the parameter.
+/// Most buffers use the full parameter shape, while NorMuon stores one value per row.
 fn collect_state(
     groups: &[ParamGroup],
     state: &HashMap<String, Tensor>,
     label: &str,
     keys: &[&str],
-    mut include: impl FnMut(&ParamGroup, &Tensor) -> bool,
+    expected_dims: impl for<'a> Fn(&ParamGroup, &'a Tensor) -> Option<&'a [usize]>,
     mut required: impl FnMut(&ParamGroup) -> bool,
 ) -> Result<Vec<(usize, usize, usize, Tensor)>> {
     let (mut problems, mut loaded) = (Vec::new(), Vec::new());
     for (gi, g) in groups.iter().enumerate() {
         let req = required(g);
         for (pi, (pname, param)) in g.params.iter().enumerate() {
-            if !include(g, param) {
-                continue;
-            }
+            let Some(dims) = expected_dims(g, param) else { continue };
             for (ki, &what) in keys.iter().enumerate() {
                 let key = format!("{pname}.{what}");
                 match state.get(&key) {
-                    Some(t) if t.shape() == param.shape() && t.dtype() == folo_core::DType::F32 => {
+                    Some(t) if t.dims() == dims && t.dtype() == folo_core::DType::F32 => {
                         loaded.push((gi, pi, ki, t.clone()));
                     }
                     Some(t) => problems.push(format!(
-                        "`optim.{key}` is {:?} {}, expected {:?} f32",
+                        "`optim.{key}` is {:?} {}, expected {dims:?} f32",
                         t.dims(),
-                        t.dtype(),
-                        param.dims()
+                        t.dtype()
                     )),
                     None if req => problems.push(format!("`optim.{key}` is missing")),
                     None => {}

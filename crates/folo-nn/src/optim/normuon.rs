@@ -15,14 +15,12 @@
 //! uniform scalar factor on `v` cancels under Frobenius rescaling (when `v >> eps`), zero
 //! initialisation works cleanly from step 1 without a separate per-parameter step counter.
 
-use std::collections::HashMap;
-
+use folo_core::Tensor;
 use folo_core::backend::OptimStep;
-use folo_core::{DType, Tensor};
 use serde::{Deserialize, Serialize};
 
+use super::cpu_fast;
 use super::simd::sum_sq_f32_slice;
-use super::{ParamGroup, cpu_fast};
 use crate::{Error, Result};
 
 /// Default second-moment EMA decay `beta2` for NorMuon (Li et al. 2025, arXiv:2510.05491).
@@ -217,43 +215,6 @@ fn normuon_apply_tensor_generic(
     let hat_norm = o_hat.square()?.sum_all()?.sqrt()?;
     let scale = orig_norm.div(&hat_norm.add_scalar(eps)?)?;
     Ok(o_hat.mul(&scale)?.reshape(o.shape().clone())?)
-}
-
-/// Validate and collect `<param>.normuon_v` checkpoint state tensors (`[dims[0]]`, `F32`)
-/// for every parameter matching `include`.
-pub(super) fn collect_normuon_state(
-    groups: &[ParamGroup],
-    state: &HashMap<String, Tensor>,
-    mut include: impl FnMut(&ParamGroup, &Tensor) -> bool,
-    required: bool,
-) -> Result<Vec<(usize, usize, Tensor)>> {
-    let (mut problems, mut loaded) = (Vec::new(), Vec::new());
-    for (gi, g) in groups.iter().enumerate() {
-        for (pi, (pname, param)) in g.params.iter().enumerate() {
-            if !include(g, param) {
-                continue;
-            }
-            let expected_rows = param.dims()[0];
-            let key = format!("{pname}.normuon_v");
-            match state.get(&key) {
-                Some(t) if t.dims() == [expected_rows] && t.dtype() == DType::F32 => {
-                    loaded.push((gi, pi, t.clone()));
-                }
-                Some(t) => problems.push(format!(
-                    "`optim.{key}` is {:?} {}, expected [{expected_rows}] f32",
-                    t.dims(),
-                    t.dtype(),
-                )),
-                None if required => problems.push(format!("`optim.{key}` is missing")),
-                None => {}
-            }
-        }
-    }
-    if problems.is_empty() {
-        Ok(loaded)
-    } else {
-        Err(Error::Load(format!("MuSGD NorMuon state: {}", problems.join("; "))))
-    }
 }
 
 #[cfg(test)]

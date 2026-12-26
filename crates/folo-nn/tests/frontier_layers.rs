@@ -6,64 +6,16 @@
 //! determinism, `StandardGroups` grouping, validation error paths, and GPU parity / AMP.
 
 use folo_core::rng::Rng;
-use folo_core::testing::{GradCheck, grad_check_with};
-use folo_core::{DType, Device, Tensor, autocast, no_grad};
+use folo_core::testing::GradCheck;
+use folo_core::{DType, Tensor, autocast, no_grad};
 use folo_nn::io::{CustomMetadata, FileKind, FileMetadata, FoloFile, TaskKind, save_weights_any};
 use folo_nn::optim::StandardGroups;
 use folo_nn::*;
 use folo_test_support::TestDir;
 use serde::{Deserialize, Serialize};
 
-fn core_err(e: Error) -> folo_core::Error {
-    match e {
-        Error::Core(c) => c,
-        other => folo_core::Error::InvalidArgument { op: "test", msg: other.to_string() },
-    }
-}
-
-fn f32s(t: &Tensor) -> Vec<f32> {
-    if t.dtype() == DType::F32 {
-        t.to_vec::<f32>().unwrap()
-    } else {
-        t.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap()
-    }
-}
-
-fn bits(t: &Tensor) -> Vec<u32> {
-    f32s(t).into_iter().map(f32::to_bits).collect()
-}
-
-fn randn(dims: &[usize], rng: &mut Rng) -> Tensor {
-    Tensor::randn(dims, 0.0, 1.0, rng)
-}
-
-#[track_caller]
-fn close(got: &Tensor, want: &Tensor, tol: f32, label: &str) {
-    assert_eq!(got.dims(), want.dims(), "{label}: shape");
-    for (i, (&a, &b)) in f32s(got).iter().zip(&f32s(want)).enumerate() {
-        assert!(a.is_finite() && (a - b).abs() <= tol * (1.0 + b.abs()), "{label}[{i}]: {a} vs {b}");
-    }
-}
-
-#[track_caller]
-fn gc(ins: &[Tensor], opts: &GradCheck, f: impl Fn(&[Tensor]) -> Result<Tensor>) {
-    grad_check_with(|v| f(v).map_err(core_err), ins, opts).unwrap();
-}
-
-fn gpu() -> Option<Device> {
-    let ctx = folo_gpu::GpuContext::shared().ok()?;
-    if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
-        return None;
-    }
-    folo_gpu::init().ok()
-}
-
-fn copy_module(dst: &dyn Module, src: &dyn Module) {
-    let _g = no_grad();
-    for (d, s) in dst.named_tensors().iter().zip(src.named_tensors()) {
-        d.tensor.copy_from(&s.tensor).unwrap();
-    }
-}
+mod layer_support;
+use layer_support::*;
 
 /// Power iteration for largest singular value `‖A‖₂` of an `n × n` row-major matrix.
 fn spectral_norm(a: &[f32], n: usize) -> f64 {
@@ -287,7 +239,7 @@ fn mhc_step0_identity_determinism_and_grad_checks() {
         Tensor::from_slice(&[-0.25f32], [1]).unwrap(),  // alpha_pre
         Tensor::from_slice(&[0.4f32], [1]).unwrap(),    // alpha_post
     ];
-    gc(&ins_d, &opts, |v| {
+    let dynamic = |v: &[Tensor]| {
         let dr = DynamicRouter {
             norm: RmsNorm::from_tensors(12, Some(v[4].clone()), RMS_NORM_EPS)?,
             proj: Linear::from_tensors(v[5].clone(), None)?,
@@ -295,29 +247,16 @@ fn mhc_step0_identity_determinism_and_grad_checks() {
             alpha_pre: v[7].clone(),
             alpha_post: v[8].clone(),
         };
-        let m = ManifoldHyperConnect::from_parts(cfg_d, v[1].clone(), v[2].clone(), v[3].clone(), Some(dr))?;
-        m.forward_tokens(&v[0], |u| Ok(u.tanh()?))
-    });
+        ManifoldHyperConnect::from_parts(cfg_d, v[1].clone(), v[2].clone(), v[3].clone(), Some(dr))
+    };
+    gc(&ins_d, &opts, |v| dynamic(v)?.forward_tokens(&v[0], |u| Ok(u.tanh()?)));
 
     let mut ins_sp = ins_d;
     ins_sp[0] = randn(&[2, 3, 4, 2, 2], &mut rng);
-    gc(&ins_sp, &opts, |v| {
-        let dr = DynamicRouter {
-            norm: RmsNorm::from_tensors(12, Some(v[4].clone()), RMS_NORM_EPS)?,
-            proj: Linear::from_tensors(v[5].clone(), None)?,
-            alpha_res: v[6].clone(),
-            alpha_pre: v[7].clone(),
-            alpha_post: v[8].clone(),
-        };
-        let m = ManifoldHyperConnect::from_parts(cfg_d, v[1].clone(), v[2].clone(), v[3].clone(), Some(dr))?;
-        m.forward_spatial(&v[0], |u| Ok(u.silu()?))
-    });
+    gc(&ins_sp, &opts, |v| dynamic(v)?.forward_spatial(&v[0], |u| Ok(u.silu()?)));
 
     // 5. Module tree, complete StandardGroups membership (biases/gates in `bn`, only dyn.proj in `decay`),
     //    overflow checks, and validation errors.
-    fn group_names(v: &[(String, Tensor)]) -> Vec<&str> {
-        v.iter().map(|(n, _)| n.as_str()).collect()
-    }
     let mhc_static = ManifoldHyperConnect::new(ManifoldHyperConnectConfig::new(4), &mut rng);
     let sg_static = StandardGroups::from_module(&mhc_static);
     assert_eq!(group_names(&sg_static.bn), ["res_bias", "pre_bias", "post_bias"]);
@@ -339,26 +278,15 @@ fn mhc_step0_identity_determinism_and_grad_checks() {
     assert_eq!(group_names(&sg.decay), ["dyn.proj.weight"]);
     assert!(sg.bias.is_empty());
 
-    assert!(ManifoldHyperConnect::try_new(ManifoldHyperConnectConfig::new(0), &mut rng).is_err());
-    assert!(
-        ManifoldHyperConnect::try_new(ManifoldHyperConnectConfig::new(4).sinkhorn_iters(0), &mut rng)
-            .is_err()
-    );
-    assert!(ManifoldHyperConnect::try_new(ManifoldHyperConnectConfig::new(4).dynamic(0), &mut rng).is_err());
-    assert!(
-        ManifoldHyperConnect::try_new(
-            ManifoldHyperConnectConfig::new(100_000).dynamic(usize::MAX / 100_000),
-            &mut rng
-        )
-        .is_err()
-    );
-    assert!(
-        ManifoldHyperConnect::try_new(
-            ManifoldHyperConnectConfig::new(1).dynamic(isize::MAX as usize / 4 + 1),
-            &mut rng
-        )
-        .is_err()
-    );
+    for cfg in [
+        ManifoldHyperConnectConfig::new(0),
+        ManifoldHyperConnectConfig::new(4).sinkhorn_iters(0),
+        ManifoldHyperConnectConfig::new(4).dynamic(0),
+        ManifoldHyperConnectConfig::new(100_000).dynamic(usize::MAX / 100_000),
+        ManifoldHyperConnectConfig::new(1).dynamic(isize::MAX as usize / 4 + 1),
+    ] {
+        assert!(ManifoldHyperConnect::try_new(cfg, &mut rng).is_err(), "{cfg:?}");
+    }
     assert!(mhc_dyn.forward_spatial(&x4, |u| Ok(u.clone())).is_err());
     assert!(mhc_dyn.forward_tokens(&x5, |u| Ok(u.clone())).is_err());
     assert!(ManifoldHyperConnect::collapse_streams(&Tensor::zeros([2, 0, 4])).is_err());
@@ -393,6 +321,24 @@ fn mhc_step0_identity_determinism_and_grad_checks() {
         )
         .is_err()
     );
+}
+
+/// One unnormalised head with a first lambda dot product of 90, above the exponent clamp.
+fn extreme_lambda_attention(qkv: Linear, out: Linear, init: f32, equal_dots: bool) -> DiffMultiHeadAttention {
+    let vector = |x: f32| Tensor::from_slice(&[x, 0.0, 0.0, 0.0], [4]).unwrap();
+    DiffMultiHeadAttention::from_parts(
+        DiffMultiHeadAttentionConfig::new(8, 1).qk_norm(false).bias(false).lambda_init(init),
+        qkv,
+        None,
+        None,
+        RmsNorm::new(8).unwrap(),
+        out,
+        vector(90.0),
+        vector(1.0),
+        if equal_dots { vector(90.0) } else { Tensor::zeros([4]) },
+        if equal_dots { vector(1.0) } else { Tensor::zeros([4]) },
+    )
+    .unwrap()
 }
 
 #[test]
@@ -441,38 +387,24 @@ fn diff_mha_noise_cancellation_rope_masks_and_grad_checks() {
     assert!(f32s(&y_cancel).iter().all(|&v| v.abs() < 1e-5), "common-mode attention should cancel to 0");
 
     // 2b. Large equal lambda vectors (dot = 90) avoid inf - inf = NaN and evaluate cleanly to lambda_init.
-    let stable_lam = DiffMultiHeadAttention::from_parts(
-        DiffMultiHeadAttentionConfig::new(8, 1).qk_norm(false).bias(false).lambda_init(0.35),
+    let stable_lam = extreme_lambda_attention(
         Linear::new(8, 24, false, &mut rng),
-        None,
-        None,
-        RmsNorm::new(8).unwrap(),
         Linear::new(8, 8, false, &mut rng),
-        Tensor::from_slice(&[90.0f32, 0.0, 0.0, 0.0], [4]).unwrap(),
-        Tensor::from_slice(&[1.0f32, 0.0, 0.0, 0.0], [4]).unwrap(),
-        Tensor::from_slice(&[90.0f32, 0.0, 0.0, 0.0], [4]).unwrap(),
-        Tensor::from_slice(&[1.0f32, 0.0, 0.0, 0.0], [4]).unwrap(),
-    )
-    .unwrap();
+        0.35,
+        true,
+    );
     let lam_val = stable_lam.lambda().unwrap().item::<f32>().unwrap();
     assert!(lam_val.is_finite() && (lam_val - 0.35).abs() < 1e-6, "expected finite 0.35, got {lam_val}");
     let y_stable = stable_lam.forward(&randn(&[1, 3, 8], &mut rng)).unwrap();
     assert!(f32s(&y_stable).iter().all(|v| v.is_finite()));
 
     // 2c. Asymmetric extreme lambda dots (90, 0) stay finite through F32 subln (including F16 subln weight).
-    let asym_lam = DiffMultiHeadAttention::from_parts(
-        DiffMultiHeadAttentionConfig::new(8, 1).qk_norm(false).bias(false).lambda_init(0.2),
+    let asym_lam = extreme_lambda_attention(
         Linear::new(8, 24, false, &mut rng),
-        None,
-        None,
-        RmsNorm::new(8).unwrap(),
         Linear::new(8, 8, false, &mut rng),
-        Tensor::from_slice(&[90.0f32, 0.0, 0.0, 0.0], [4]).unwrap(),
-        Tensor::from_slice(&[1.0f32, 0.0, 0.0, 0.0], [4]).unwrap(),
-        Tensor::zeros([4]),
-        Tensor::zeros([4]),
-    )
-    .unwrap();
+        0.2,
+        false,
+    );
     let x_asym = randn(&[1, 3, 8], &mut rng);
     let y_asym = asym_lam.forward(&x_asym).unwrap();
     assert!(f32s(&y_asym).iter().all(|v| v.is_finite()), "asymmetric extreme lambda overflowed in F32");
@@ -621,12 +553,9 @@ fn diff_mha_noise_cancellation_rope_masks_and_grad_checks() {
     close(&y_tiled, &y_dense, 1e-5, "diff_mha query-tiled inference");
 
     // 7. StandardGroups places lambda_*, q_norm, k_norm, and subln weights into `bn` (no weight decay).
-    fn dmha_names(v: &[(String, Tensor)]) -> Vec<&str> {
-        v.iter().map(|(n, _)| n.as_str()).collect()
-    }
     let sg = StandardGroups::from_module(&dmha);
     assert_eq!(
-        dmha_names(&sg.bn),
+        group_names(&sg.bn),
         [
             "lambda_q1",
             "lambda_k1",
@@ -637,19 +566,20 @@ fn diff_mha_noise_cancellation_rope_masks_and_grad_checks() {
             "subln.weight"
         ]
     );
-    assert_eq!(dmha_names(&sg.decay), ["qkv.weight", "out_proj.weight"]);
-    assert_eq!(dmha_names(&sg.bias), ["qkv.bias", "out_proj.bias"]);
+    assert_eq!(group_names(&sg.decay), ["qkv.weight", "out_proj.weight"]);
+    assert_eq!(group_names(&sg.bias), ["qkv.bias", "out_proj.bias"]);
 
     // 8. Validation errors.
-    assert!(DiffMultiHeadAttention::try_new(DiffMultiHeadAttentionConfig::new(10, 2), &mut rng).is_err());
-    assert!(
-        DiffMultiHeadAttention::try_new(DiffMultiHeadAttentionConfig::new(8, 2).lambda_init(1.0), &mut rng)
-            .is_err()
-    );
-    assert!(
-        DiffMultiHeadAttention::try_new(DiffMultiHeadAttentionConfig::new(8, 2).qk_head_dim(0), &mut rng)
-            .is_err()
-    );
+    for cfg in [
+        DiffMultiHeadAttentionConfig::new(10, 2),
+        DiffMultiHeadAttentionConfig::new(8, 2).lambda_init(1.0),
+        DiffMultiHeadAttentionConfig::new(8, 2).qk_head_dim(0),
+    ] {
+        assert!(DiffMultiHeadAttention::try_new(cfg, &mut rng).is_err(), "{cfg:?}");
+    }
+    let mask = Tensor::zeros([1, 4, 5]);
+    assert!(matches!(dmha.forward_with(&x_seq, None, None, Some(&mask)), Err(Error::Invalid(msg))
+        if msg == "DiffMultiHeadAttention: attn_mask shape [1, 4, 5] does not broadcast into scores shape [2, 2, 4, 4]"));
     assert!(dmha.forward_with(&x_seq, Some(&rope), Some((&rope2d, 2, 2)), None).is_err());
 }
 
@@ -674,16 +604,14 @@ fn looped_step_modulator_identity_determinism_and_grad_checks() {
     assert_eq!(bits(&lsm.modulate_3d_steps(&x3, &steps).unwrap()), bits(&x3));
 
     // 2. Non-zero projection: distinct steps differ, batched matches scalar, and determinism holds.
-    let lsm_a = LoopedStepModulator::from_parts(
-        Embedding::new(6, 8, &mut Rng::seed(11)).unwrap(),
-        Linear::new(8, 12, true, &mut Rng::seed(12)),
-    )
-    .unwrap();
-    let lsm_b = LoopedStepModulator::from_parts(
-        Embedding::new(6, 8, &mut Rng::seed(11)).unwrap(),
-        Linear::new(8, 12, true, &mut Rng::seed(12)),
-    )
-    .unwrap();
+    let seeded = || {
+        LoopedStepModulator::from_parts(
+            Embedding::new(6, 8, &mut Rng::seed(11)).unwrap(),
+            Linear::new(8, 12, true, &mut Rng::seed(12)),
+        )
+        .unwrap()
+    };
+    let (lsm_a, lsm_b) = (seeded(), seeded());
     let y0 = lsm_a.modulate_4d(&x4, 0).unwrap();
     let y3 = lsm_a.modulate_4d(&x4, 3).unwrap();
     assert_eq!(bits(&y0), bits(&lsm_b.modulate_4d(&x4, 0).unwrap()));
@@ -692,31 +620,28 @@ fn looped_step_modulator_identity_determinism_and_grad_checks() {
     close(&batched.narrow(0, 0, 1).unwrap(), &y0.narrow(0, 0, 1).unwrap(), 1e-6, "batch step 0");
     close(&batched.narrow(0, 1, 1).unwrap(), &y3.narrow(0, 1, 1).unwrap(), 1e-6, "batch step 3");
 
+    let indices = Tensor::from_slice(&[0u32, 3], [2]).unwrap();
+    assert_eq!(bits(&lsm_a.modulate_4d_steps_checked(&x4, &indices).unwrap()), bits(&batched));
+    assert_eq!(
+        bits(&lsm_a.modulate_3d_steps_checked(&x3, &indices).unwrap()),
+        bits(&lsm_a.modulate_3d_steps(&x3, &steps).unwrap())
+    );
+    assert!(matches!(lsm_a.modulate_3d_steps_checked(&x4, &indices), Err(Error::Invalid(msg))
+        if msg == "LoopedStepModulator::modulate_3d_steps_checked: expected [B, T, D], got [2, 6, 3, 3]"));
+
     // 3. Finite-difference grad checks on x, step_embed.weight, proj.weight, proj.bias (4-D, 3-D, batched).
     let ew = Tensor::randn([6, 8], 0.0, 0.5, &mut rng);
     let pw = Tensor::randn([12, 8], 0.0, 0.3, &mut rng);
     let pb = Tensor::randn([12], 0.0, 0.3, &mut rng);
-    gc(&[x4.clone(), ew.clone(), pw.clone(), pb.clone()], &opts, |v| {
+    let from_inputs = |v: &[Tensor]| {
         LoopedStepModulator::from_parts(
             Embedding::from_tensor(v[1].clone())?,
             Linear::from_tensors(v[2].clone(), Some(v[3].clone()))?,
-        )?
-        .modulate_4d(&v[0], 2)
-    });
-    gc(&[x3, ew.clone(), pw.clone(), pb.clone()], &opts, |v| {
-        LoopedStepModulator::from_parts(
-            Embedding::from_tensor(v[1].clone())?,
-            Linear::from_tensors(v[2].clone(), Some(v[3].clone()))?,
-        )?
-        .modulate_3d(&v[0], 4)
-    });
-    gc(&[x4.clone(), ew, pw, pb], &opts, |v| {
-        LoopedStepModulator::from_parts(
-            Embedding::from_tensor(v[1].clone())?,
-            Linear::from_tensors(v[2].clone(), Some(v[3].clone()))?,
-        )?
-        .modulate_4d_steps(&v[0], &steps)
-    });
+        )
+    };
+    gc(&[x4.clone(), ew.clone(), pw.clone(), pb.clone()], &opts, |v| from_inputs(v)?.modulate_4d(&v[0], 2));
+    gc(&[x3, ew.clone(), pw.clone(), pb.clone()], &opts, |v| from_inputs(v)?.modulate_3d(&v[0], 4));
+    gc(&[x4.clone(), ew, pw, pb], &opts, |v| from_inputs(v)?.modulate_4d_steps(&v[0], &steps));
 
     // 4. Validation errors, constructor overflow checks, and out-of-range batched step indices.
     assert!(LoopedStepModulator::new(0, 8, 6, &mut rng).is_err());
@@ -872,19 +797,12 @@ fn gpu_frontier_layers_parity_and_amp() {
         assert_eq!(y_f16.dtype(), DType::F16);
         assert!(f32s(&y_f16).iter().all(|v| v.is_finite()));
         // Asymmetric (90, 0) lambda stays finite under GPU AMP (F32 subln before cast back).
-        let mut ag = DiffMultiHeadAttention::from_parts(
-            DiffMultiHeadAttentionConfig::new(8, 1).qk_norm(false).bias(false).lambda_init(0.2),
+        let mut ag = extreme_lambda_attention(
             Linear::new(8, 24, false, &mut Rng::seed(22)),
-            None,
-            None,
-            RmsNorm::new(8).unwrap(),
             Linear::new(8, 8, false, &mut Rng::seed(23)),
-            Tensor::from_slice(&[90.0f32, 0.0, 0.0, 0.0], [4]).unwrap(),
-            Tensor::from_slice(&[1.0f32, 0.0, 0.0, 0.0], [4]).unwrap(),
-            Tensor::zeros([4]),
-            Tensor::zeros([4]),
-        )
-        .unwrap();
+            0.2,
+            false,
+        );
         ag.to_device(dev).unwrap();
         let ya = ag.forward(&up(&randn(&[1, 3, 8], &mut Rng::seed(24)))).unwrap();
         assert!(f32s(&ya).iter().all(|v| v.is_finite()));

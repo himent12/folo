@@ -8,9 +8,10 @@
 use folo_core::rng::Rng;
 use folo_core::{DType, Shape, Tensor};
 
+use super::cond::apply_affine;
 use crate::layers::embed::Embedding;
-use crate::layers::match_dtype;
 use crate::layers::simple::Linear;
+use crate::layers::{check_f32_alloc, match_dtype};
 use crate::module::{Forward, Module};
 use crate::{Error, Result};
 
@@ -29,6 +30,12 @@ pub struct LoopedStepModulator {
     dim: usize,
 }
 
+enum Steps<'a> {
+    Single(usize),
+    Batch(&'a Tensor),
+    Checked(&'a Tensor),
+}
+
 impl LoopedStepModulator {
     /// Create a zero-initialised [`LoopedStepModulator`] for `max_steps` loop iterations, embedding
     /// width `step_dim`, and feature/channel width `dim`.
@@ -38,31 +45,19 @@ impl LoopedStepModulator {
                 "LoopedStepModulator: max_steps ({max_steps}), step_dim ({step_dim}), and dim ({dim}) must be > 0"
             )));
         }
-        let check_f32_alloc = |elems: usize, what: &str| -> Result<()> {
-            elems
-                .checked_mul(std::mem::size_of::<f32>())
-                .filter(|&bytes| bytes <= isize::MAX as usize)
-                .map(|_| ())
-                .ok_or_else(|| {
-                    Error::Invalid(format!("LoopedStepModulator: {what} exceeds allocation limit"))
-                })
-        };
         let out_f = dim
             .checked_mul(2)
             .ok_or_else(|| Error::Invalid("LoopedStepModulator: 2 * dim overflow".into()))?;
         let emb_elems = max_steps
             .checked_mul(step_dim)
             .ok_or_else(|| Error::Invalid("LoopedStepModulator: max_steps * step_dim overflow".into()))?;
-        check_f32_alloc(emb_elems, "step_embed")?;
+        check_f32_alloc("LoopedStepModulator", "step_embed", emb_elems)?;
         let proj_elems = out_f
             .checked_mul(step_dim)
             .ok_or_else(|| Error::Invalid("LoopedStepModulator: 2 * dim * step_dim overflow".into()))?;
-        check_f32_alloc(proj_elems, "proj")?;
+        check_f32_alloc("LoopedStepModulator", "proj", proj_elems)?;
         let step_embed = Embedding::new(max_steps, step_dim, rng)?;
-        let proj = Linear::from_tensors(
-            Tensor::zeros([out_f, step_dim]).requires_grad_(),
-            Some(Tensor::zeros([out_f]).requires_grad_()),
-        )?;
+        let proj = Linear::zeros(step_dim, out_f, true)?;
         Ok(Self { step_embed, proj, dim })
     }
 
@@ -114,32 +109,21 @@ impl LoopedStepModulator {
 
     fn validate_step_indices_sync(&self, steps: &Tensor) -> Result<()> {
         let max_steps = self.max_steps();
-        match steps.dtype() {
-            DType::I64 => {
-                for &idx in &steps.to_vec::<i64>()? {
-                    if usize::try_from(idx).ok().is_none_or(|u| u >= max_steps) {
-                        return Err(Error::Invalid(format!(
-                            "LoopedStepModulator::project_steps: step index {idx} out of range 0..{max_steps}"
-                        )));
-                    }
-                }
-            }
-            DType::U32 => {
-                for &idx in &steps.to_vec::<u32>()? {
-                    if usize::try_from(idx).ok().is_none_or(|u| u >= max_steps) {
-                        return Err(Error::Invalid(format!(
-                            "LoopedStepModulator::project_steps: step index {idx} out of range 0..{max_steps}"
-                        )));
-                    }
-                }
-            }
-            dt => {
+        let check = |idx: i64| {
+            if usize::try_from(idx).ok().is_none_or(|u| u >= max_steps) {
                 return Err(Error::Invalid(format!(
-                    "LoopedStepModulator::project_steps: steps must be I64 or U32, got {dt}"
+                    "LoopedStepModulator::project_steps: step index {idx} out of range 0..{max_steps}"
                 )));
             }
+            Ok(())
+        };
+        match steps.dtype() {
+            DType::I64 => steps.to_vec::<i64>()?.into_iter().try_for_each(check),
+            DType::U32 => steps.to_vec::<u32>()?.into_iter().map(i64::from).try_for_each(check),
+            dt => Err(Error::Invalid(format!(
+                "LoopedStepModulator::project_steps: steps must be I64 or U32, got {dt}"
+            ))),
         }
-        Ok(())
     }
 
     /// Compute per-sample `(gamma, beta)` of shape `[B, dim]` for batched integer indices `steps`
@@ -188,52 +172,47 @@ impl LoopedStepModulator {
         Ok((p.narrow(1, 0, self.dim)?, p.narrow(1, self.dim, self.dim)?))
     }
 
-    fn apply_mod(
-        op: &str,
-        x: &Tensor,
-        c: usize,
-        dim: usize,
-        gamma: &Tensor,
-        beta: &Tensor,
-        mod_shape: impl Into<Shape>,
-    ) -> Result<Tensor> {
+    fn modulate_with(&self, op: &str, x: &Tensor, rank: usize, steps: Steps<'_>) -> Result<Tensor> {
+        let (batch, dim) = match (rank, x.dims()) {
+            (3, &[b, _, d]) => (b, d),
+            (4, &[b, c, _, _]) => (b, c),
+            _ => {
+                let expected = if rank == 3 { "[B, T, D]" } else { "[B, C, H, W]" };
+                return Err(Error::Invalid(format!("{op}: expected {expected}, got {:?}", x.dims())));
+            }
+        };
+        let (gamma, beta) = match steps {
+            Steps::Single(step) => self.project_step(step)?,
+            Steps::Batch(indices) => self.project_steps(indices)?,
+            Steps::Checked(indices) => self.project_steps_checked(indices)?,
+        };
+        let b = if matches!(steps, Steps::Single(_)) { 1 } else { batch };
+        if gamma.dims()[0] != b {
+            return Err(Error::Invalid(format!(
+                "{op}: batch mismatch (input {batch}, steps {})",
+                gamma.dims()[0]
+            )));
+        }
         if !x.dtype().is_float() {
             return Err(Error::Invalid(format!("{op}: input must be floating-point, got {}", x.dtype())));
         }
-        if c != dim {
-            return Err(Error::Invalid(format!("{op}: input dim {c} != layer dim {dim}")));
+        if dim != self.dim {
+            return Err(Error::Invalid(format!("{op}: input dim {dim} != layer dim {}", self.dim)));
         }
-        let dt: DType = x.dtype();
-        let shape = mod_shape.into();
-        let g = match_dtype(gamma, dt)?.reshape(shape.clone())?.add_scalar(1.0)?;
-        let b = match_dtype(beta, dt)?.reshape(shape)?;
-        Ok(x.mul(&g)?.add(&b)?)
+        let shape = if rank == 3 { Shape::from([b, 1, dim]) } else { Shape::from([b, dim, 1, 1]) };
+        apply_affine(x, &gamma, &beta, shape)
     }
 
     /// Modulate a 4-D `NCHW` feature map `[B, C, H, W]` at loop step `step`:
     /// `x * (1 + gamma_k.reshape([1, C, 1, 1])) + beta_k.reshape([1, C, 1, 1])`.
     pub fn modulate_4d(&self, x: &Tensor, step: usize) -> Result<Tensor> {
-        let (_, c, _, _) = x.dims4().map_err(|_| {
-            Error::Invalid(format!(
-                "LoopedStepModulator::modulate_4d: expected [B, C, H, W], got {:?}",
-                x.dims()
-            ))
-        })?;
-        let (gamma, beta) = self.project_step(step)?;
-        Self::apply_mod("LoopedStepModulator::modulate_4d", x, c, self.dim, &gamma, &beta, [1, c, 1, 1])
+        self.modulate_with("LoopedStepModulator::modulate_4d", x, 4, Steps::Single(step))
     }
 
     /// Modulate a 3-D token tensor `[B, T, D]` at loop step `step`:
     /// `x * (1 + gamma_k.reshape([1, 1, D])) + beta_k.reshape([1, 1, D])`.
     pub fn modulate_3d(&self, x: &Tensor, step: usize) -> Result<Tensor> {
-        let (_, _, d) = x.dims3().map_err(|_| {
-            Error::Invalid(format!(
-                "LoopedStepModulator::modulate_3d: expected [B, T, D], got {:?}",
-                x.dims()
-            ))
-        })?;
-        let (gamma, beta) = self.project_step(step)?;
-        Self::apply_mod("LoopedStepModulator::modulate_3d", x, d, self.dim, &gamma, &beta, [1, 1, d])
+        self.modulate_with("LoopedStepModulator::modulate_3d", x, 3, Steps::Single(step))
     }
 
     /// Modulate either a 3-D `[B, T, D]` token tensor or a 4-D `[B, C, H, W]` feature map at loop `step`.
@@ -250,92 +229,24 @@ impl LoopedStepModulator {
 
     /// Modulate a 4-D `NCHW` tensor `[B, C, H, W]` with per-sample step indices `steps` (`[B]`).
     pub fn modulate_4d_steps(&self, x: &Tensor, steps: &Tensor) -> Result<Tensor> {
-        let (b, c, _, _) = x.dims4().map_err(|_| {
-            Error::Invalid(format!(
-                "LoopedStepModulator::modulate_4d_steps: expected [B, C, H, W], got {:?}",
-                x.dims()
-            ))
-        })?;
-        let (gamma, beta) = self.project_steps(steps)?;
-        if gamma.dims()[0] != b {
-            return Err(Error::Invalid(format!(
-                "LoopedStepModulator::modulate_4d_steps: batch mismatch (input {b}, steps {})",
-                gamma.dims()[0]
-            )));
-        }
-        Self::apply_mod("LoopedStepModulator::modulate_4d_steps", x, c, self.dim, &gamma, &beta, [b, c, 1, 1])
+        self.modulate_with("LoopedStepModulator::modulate_4d_steps", x, 4, Steps::Batch(steps))
     }
 
     /// Modulate a 4-D `NCHW` tensor `[B, C, H, W]` with per-sample step indices `steps` (`[B]`),
     /// explicitly reading back and validating device indices against `0..max_steps`.
     pub fn modulate_4d_steps_checked(&self, x: &Tensor, steps: &Tensor) -> Result<Tensor> {
-        let (b, c, _, _) = x.dims4().map_err(|_| {
-            Error::Invalid(format!(
-                "LoopedStepModulator::modulate_4d_steps_checked: expected [B, C, H, W], got {:?}",
-                x.dims()
-            ))
-        })?;
-        let (gamma, beta) = self.project_steps_checked(steps)?;
-        if gamma.dims()[0] != b {
-            return Err(Error::Invalid(format!(
-                "LoopedStepModulator::modulate_4d_steps_checked: batch mismatch (input {b}, steps {})",
-                gamma.dims()[0]
-            )));
-        }
-        Self::apply_mod(
-            "LoopedStepModulator::modulate_4d_steps_checked",
-            x,
-            c,
-            self.dim,
-            &gamma,
-            &beta,
-            [b, c, 1, 1],
-        )
+        self.modulate_with("LoopedStepModulator::modulate_4d_steps_checked", x, 4, Steps::Checked(steps))
     }
 
     /// Modulate a 3-D token tensor `[B, T, D]` with per-sample step indices `steps` (`[B]`).
     pub fn modulate_3d_steps(&self, x: &Tensor, steps: &Tensor) -> Result<Tensor> {
-        let (b, _, d) = x.dims3().map_err(|_| {
-            Error::Invalid(format!(
-                "LoopedStepModulator::modulate_3d_steps: expected [B, T, D], got {:?}",
-                x.dims()
-            ))
-        })?;
-        let (gamma, beta) = self.project_steps(steps)?;
-        if gamma.dims()[0] != b {
-            return Err(Error::Invalid(format!(
-                "LoopedStepModulator::modulate_3d_steps: batch mismatch (input {b}, steps {})",
-                gamma.dims()[0]
-            )));
-        }
-        Self::apply_mod("LoopedStepModulator::modulate_3d_steps", x, d, self.dim, &gamma, &beta, [b, 1, d])
+        self.modulate_with("LoopedStepModulator::modulate_3d_steps", x, 3, Steps::Batch(steps))
     }
 
     /// Modulate a 3-D token tensor `[B, T, D]` with per-sample step indices `steps` (`[B]`),
     /// explicitly reading back and validating device indices against `0..max_steps`.
     pub fn modulate_3d_steps_checked(&self, x: &Tensor, steps: &Tensor) -> Result<Tensor> {
-        let (b, _, d) = x.dims3().map_err(|_| {
-            Error::Invalid(format!(
-                "LoopedStepModulator::modulate_3d_steps_checked: expected [B, T, D], got {:?}",
-                x.dims()
-            ))
-        })?;
-        let (gamma, beta) = self.project_steps_checked(steps)?;
-        if gamma.dims()[0] != b {
-            return Err(Error::Invalid(format!(
-                "LoopedStepModulator::modulate_3d_steps_checked: batch mismatch (input {b}, steps {})",
-                gamma.dims()[0]
-            )));
-        }
-        Self::apply_mod(
-            "LoopedStepModulator::modulate_3d_steps_checked",
-            x,
-            d,
-            self.dim,
-            &gamma,
-            &beta,
-            [b, 1, d],
-        )
+        self.modulate_with("LoopedStepModulator::modulate_3d_steps_checked", x, 3, Steps::Checked(steps))
     }
 }
 

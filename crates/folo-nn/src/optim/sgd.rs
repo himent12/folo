@@ -249,7 +249,7 @@ impl Optimizer for Sgd {
             state,
             "SGD",
             &["momentum_buffer"],
-            |_, _| true,
+            |_, p| Some(p.dims()),
             |g| step > 0 && g.base_momentum > 0.0,
         )?;
         self.bufs = self.groups.iter().map(|g| vec![None; g.params.len()]).collect();

@@ -7,7 +7,7 @@ use folo_nn::optim::*;
 use crate::{G1, G2, bits, close, f32s, grads_map, param};
 
 /// Newton–Schulz / Polar-FOLO in `f64` on a row-major `rows x cols` matrix.
-fn ortho_f64(m: &[f64], rows: usize, cols: usize, ortho: MuonOrtho) -> Vec<f64> {
+pub(super) fn ortho_f64(m: &[f64], rows: usize, cols: usize, ortho: MuonOrtho) -> Vec<f64> {
     let t = rows > cols;
     let (r, c) = if t { (cols, rows) } else { (rows, cols) };
     let at = |i: usize, j: usize| if t { m[j * cols + i] } else { m[i * cols + j] };

@@ -13,10 +13,7 @@ fn zero_cond_linear(op: &str, cond_dim: usize, dim: usize, mult: usize) -> Resul
     }
     let out_f =
         dim.checked_mul(mult).ok_or_else(|| Error::Invalid(format!("{op}: {mult} * dim overflow")))?;
-    Linear::from_tensors(
-        Tensor::zeros([out_f, cond_dim]).requires_grad_(),
-        Some(Tensor::zeros([out_f]).requires_grad_()),
-    )
+    Linear::zeros(cond_dim, out_f, true)
 }
 
 fn validate_cond_linear(op: &str, proj: &Linear, mult: usize) -> Result<usize> {
@@ -38,6 +35,13 @@ fn check_cond_2d(op: &str, cond: &Tensor, expected: usize) -> Result<usize> {
         return Err(Error::Invalid(format!("{op}: cond has dim {cd}, expected {expected}")));
     }
     Ok(b)
+}
+
+pub(super) fn apply_affine(x: &Tensor, scale: &Tensor, shift: &Tensor, shape: Shape) -> Result<Tensor> {
+    let dt = x.dtype();
+    let scale = match_dtype(scale, dt)?.reshape(shape.clone())?.add_scalar(1.0)?;
+    let shift = match_dtype(shift, dt)?.reshape(shape)?;
+    Ok(x.mul(&scale)?.add(&shift)?)
 }
 
 /// Feature-wise Linear Modulation (AdaGN conditioning): `y = x * (1 + scale) + shift`.
@@ -100,10 +104,7 @@ impl FiLM {
                 scale.dims()[0]
             )));
         }
-        let (dt, shape) = (x.dtype(), shape.into());
-        let scale = match_dtype(&scale, dt)?.reshape(shape.clone())?.add_scalar(1.0)?;
-        let shift = match_dtype(&shift, dt)?.reshape(shape)?;
-        Ok(x.mul(&scale)?.add(&shift)?)
+        apply_affine(x, &scale, &shift, shape.into())
     }
 
     /// Modulate a 4-D `NCHW` tensor `[B, C, H, W]` with `cond` (`[B, cond_dim]`):

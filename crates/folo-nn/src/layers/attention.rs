@@ -11,6 +11,8 @@ use crate::layers::simple::Linear;
 use crate::module::{Forward, Module};
 use crate::{Error, Result};
 
+const OP: &str = "MultiHeadAttention";
+
 /// Key-value cache for autoregressive decoding and branching rollouts.
 ///
 /// Stores cached `(k, v)` tensors of shape `[B, H, seq_len, head_dim]`.
@@ -184,15 +186,93 @@ impl MultiHeadAttentionConfig {
         self
     }
 
-    fn validate(&self) -> Result<()> {
-        if self.dim == 0 || self.num_heads == 0 || !self.dim.is_multiple_of(self.num_heads) {
+    fn resolved_dims(&self) -> Result<(usize, usize)> {
+        let hd = check_heads(OP, self.dim, self.num_heads)?;
+        let qkv_out = self
+            .dim
+            .checked_mul(3)
+            .ok_or_else(|| Error::Invalid("MultiHeadAttention: 3 * dim overflow".into()))?;
+        Ok((hd, qkv_out))
+    }
+}
+
+pub(super) fn check_heads(op: &str, dim: usize, num_heads: usize) -> Result<usize> {
+    if dim == 0 || num_heads == 0 || !dim.is_multiple_of(num_heads) {
+        return Err(Error::Invalid(format!(
+            "{op}: dim ({dim}) must be positive and divisible by num_heads ({num_heads})"
+        )));
+    }
+    Ok(dim / num_heads)
+}
+
+pub(super) fn check_projections(
+    op: &str,
+    dim: usize,
+    qkv_out: usize,
+    bias: bool,
+    qkv: &Linear,
+    out_proj: &Linear,
+) -> Result<()> {
+    for (name, layer, rows) in [("qkv", qkv, qkv_out), ("out_proj", out_proj, dim)] {
+        if layer.weight.dims() != [rows, dim] {
             return Err(Error::Invalid(format!(
-                "MultiHeadAttention: dim ({}) must be positive and divisible by num_heads ({})",
-                self.dim, self.num_heads
+                "{op}: {name} weight {:?} does not match [{rows}, {dim}]",
+                layer.weight.dims()
             )));
         }
-        Ok(())
     }
+    if qkv.bias.is_some() != bias || out_proj.bias.is_some() != bias {
+        return Err(Error::Invalid(format!("{op}: qkv/out_proj bias presence must match config.bias")));
+    }
+    Ok(())
+}
+
+pub(super) fn check_norms(
+    op: &str,
+    width_name: &str,
+    width: usize,
+    enabled: bool,
+    q: &Option<RmsNorm>,
+    k: &Option<RmsNorm>,
+) -> Result<()> {
+    if q.is_some() != enabled || k.is_some() != enabled {
+        return Err(Error::Invalid(format!("{op}: q_norm/k_norm presence must match config.qk_norm")));
+    }
+    for (name, norm) in [("q_norm", q), ("k_norm", k)] {
+        if let Some(norm) = norm
+            && norm.dim() != width
+        {
+            return Err(Error::Invalid(format!("{op}: {name} dim {} != {width_name} {width}", norm.dim())));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn token_dims(
+    op: &str,
+    x: &Tensor,
+    dim: usize,
+    rope: Option<&RoPE>,
+    rope2d: Option<(&RoPE2d, usize, usize)>,
+) -> Result<(usize, usize, usize)> {
+    if rope.is_some() && rope2d.is_some() {
+        return Err(Error::Invalid(format!("{op}::forward_with: cannot supply both rope and rope2d")));
+    }
+    let (b, n, d) =
+        x.dims3().map_err(|_| Error::Invalid(format!("{op}: expected [B, N, D], got {:?}", x.dims())))?;
+    if d != dim {
+        return Err(Error::Invalid(format!("{op}: input dim {d} does not match layer dim {dim}")));
+    }
+    Ok((b, n, d))
+}
+
+pub(super) fn spatial_dims(op: &str, x: &Tensor, dim: usize) -> Result<(usize, usize, usize, usize)> {
+    let (b, c, h, w) =
+        x.dims4().map_err(|_| Error::Invalid(format!("{op}: expected NCHW, got {:?}", x.dims())))?;
+    if c != dim {
+        return Err(Error::Invalid(format!("{op}: input channels {c} != layer dim {dim}")));
+    }
+    Ok((b, c, h, w))
 }
 
 /// Multi-head self-attention with optional QK-RMSNorm, 1-D/2-D RoPE, causal masking, and KV caching.
@@ -218,22 +298,16 @@ impl MultiHeadAttention {
 
     /// Fallible constructor validating `config`.
     pub fn try_new(config: MultiHeadAttentionConfig, rng: &mut Rng) -> Result<Self> {
-        config.validate()?;
+        let (hd, qkv_out) = config.resolved_dims()?;
         let d = config.dim;
-        let qkv_out =
-            d.checked_mul(3).ok_or_else(|| Error::Invalid("MultiHeadAttention: 3 * dim overflow".into()))?;
         let _ = qkv_out
             .checked_mul(d)
             .ok_or_else(|| Error::Invalid("MultiHeadAttention: projection weight size overflow".into()))?;
-        let hd = d / config.num_heads;
         let qkv = Linear::new(d, qkv_out, config.bias, rng);
         let q_norm = config.qk_norm.then(|| RmsNorm::new(hd)).transpose()?;
         let k_norm = config.qk_norm.then(|| RmsNorm::new(hd)).transpose()?;
         let out_proj = if config.out_zero_init {
-            Linear::from_tensors(
-                Tensor::zeros([d, d]).requires_grad_(),
-                config.bias.then(|| Tensor::zeros([d]).requires_grad_()),
-            )?
+            Linear::zeros(d, d, config.bias)?
         } else {
             Linear::new(d, d, config.bias, rng)
         };
@@ -248,49 +322,9 @@ impl MultiHeadAttention {
         k_norm: Option<RmsNorm>,
         out_proj: Linear,
     ) -> Result<Self> {
-        config.validate()?;
-        let d = config.dim;
-        let qkv_out =
-            d.checked_mul(3).ok_or_else(|| Error::Invalid("MultiHeadAttention: 3 * dim overflow".into()))?;
-        let hd = d / config.num_heads;
-        if qkv.weight.dims() != [qkv_out, d] {
-            return Err(Error::Invalid(format!(
-                "MultiHeadAttention: qkv weight {:?} does not match [{qkv_out}, {d}]",
-                qkv.weight.dims()
-            )));
-        }
-        if out_proj.weight.dims() != [d, d] {
-            return Err(Error::Invalid(format!(
-                "MultiHeadAttention: out_proj weight {:?} does not match [{d}, {d}]",
-                out_proj.weight.dims()
-            )));
-        }
-        if qkv.bias.is_some() != config.bias || out_proj.bias.is_some() != config.bias {
-            return Err(Error::Invalid(
-                "MultiHeadAttention: qkv/out_proj bias presence must match config.bias".into(),
-            ));
-        }
-        if q_norm.is_some() != config.qk_norm || k_norm.is_some() != config.qk_norm {
-            return Err(Error::Invalid(
-                "MultiHeadAttention: q_norm/k_norm presence must match config.qk_norm".into(),
-            ));
-        }
-        if let Some(qn) = &q_norm
-            && qn.dim() != hd
-        {
-            return Err(Error::Invalid(format!(
-                "MultiHeadAttention: q_norm dim {} != head_dim {hd}",
-                qn.dim()
-            )));
-        }
-        if let Some(kn) = &k_norm
-            && kn.dim() != hd
-        {
-            return Err(Error::Invalid(format!(
-                "MultiHeadAttention: k_norm dim {} != head_dim {hd}",
-                kn.dim()
-            )));
-        }
+        let (hd, qkv_out) = config.resolved_dims()?;
+        check_projections(OP, config.dim, qkv_out, config.bias, &qkv, &out_proj)?;
+        check_norms(OP, "head_dim", hd, config.qk_norm, &q_norm, &k_norm)?;
         Ok(Self { qkv, q_norm, k_norm, out_proj, config })
     }
 
@@ -325,27 +359,14 @@ impl MultiHeadAttention {
         kv_cache: Option<&mut KvCache>,
         attn_mask: Option<&Tensor>,
     ) -> Result<Tensor> {
-        if rope.is_some() && rope2d.is_some() {
-            return Err(Error::Invalid(
-                "MultiHeadAttention::forward_with: cannot supply both rope and rope2d".into(),
-            ));
-        }
-        let (b, n, d) = x.dims3().map_err(|_| {
-            Error::Invalid(format!("MultiHeadAttention: expected [B, N, D], got {:?}", x.dims()))
-        })?;
-        if d != self.config.dim {
-            return Err(Error::Invalid(format!(
-                "MultiHeadAttention: input dim {d} does not match layer dim {}",
-                self.config.dim
-            )));
-        }
+        let (b, n, d) = token_dims(OP, x, self.config.dim, rope, rope2d)?;
         let h = self.config.num_heads;
         let hd = d / h;
 
         let past_len = kv_cache.as_deref().map_or(0, KvCache::len);
         let kv_len = past_len + n;
         if let Some(mask) = attn_mask {
-            validate_attn_mask(mask, [b, h, n, kv_len])?;
+            validate_attn_mask(OP, mask, [b, h, n, kv_len])?;
         }
         let rope2d_tabs = match rope2d {
             Some((r2, gh, gw)) => {
@@ -411,12 +432,7 @@ impl MultiHeadAttention {
                 scores = future.where_cond(&neg_inf, &scores)?;
             }
             scores = scores.add(&match_dtype(mask, DType::F32)?)?;
-            // Protect fully `-inf` query rows (e.g. padded queries) from producing NaN in softmax.
-            let valid = scores.gt_scalar(f32::NEG_INFINITY)?;
-            let has_valid = valid.sum(-1, true)?.gt_scalar(0.0)?;
-            let zero = Tensor::zeros_with([1], DType::F32, scores.device())?;
-            let safe_scores = has_valid.where_cond(&scores, &zero)?;
-            let attn = match_dtype(&has_valid.where_cond(&safe_scores.softmax(-1)?, &zero)?, v_full.dtype())?;
+            let attn = match_dtype(&safe_softmax_last(&scores)?, v_full.dtype())?;
             attn.matmul(&v_full)?.transpose(1, 2)?.reshape([b, n, d])?
         } else {
             Tensor::flash_attn_with(&q, &k_full, &v_full, scale, self.config.causal, past_len, true)?
@@ -434,15 +450,7 @@ impl MultiHeadAttention {
     ///
     /// Always returns a contiguous NCHW tensor so it can sit directly at a `ForwardPlans` boundary.
     pub fn forward_2d(&self, x: &Tensor, rope2d: Option<&RoPE2d>) -> Result<Tensor> {
-        let (b, c, h, w) = x.dims4().map_err(|_| {
-            Error::Invalid(format!("MultiHeadAttention::forward_2d: expected NCHW, got {:?}", x.dims()))
-        })?;
-        if c != self.config.dim {
-            return Err(Error::Invalid(format!(
-                "MultiHeadAttention::forward_2d: input channels {c} != layer dim {}",
-                self.config.dim
-            )));
-        }
+        let (b, c, h, w) = spatial_dims("MultiHeadAttention::forward_2d", x, self.config.dim)?;
         let tokens = x.reshape([b, c, h * w])?.transpose(1, 2)?;
         let out = self.forward_with(&tokens, None, rope2d.map(|r| (r, h, w)), None, None)?;
         Ok(out.transpose(1, 2)?.contiguous()?.reshape([b, c, h, w])?)
@@ -466,18 +474,7 @@ impl MultiHeadAttention {
         window: usize,
         shift: usize,
     ) -> Result<Tensor> {
-        let (b, c, h, w) = x.dims4().map_err(|_| {
-            Error::Invalid(format!(
-                "MultiHeadAttention::forward_2d_windowed: expected NCHW, got {:?}",
-                x.dims()
-            ))
-        })?;
-        if c != self.config.dim {
-            return Err(Error::Invalid(format!(
-                "MultiHeadAttention::forward_2d_windowed: input channels {c} != layer dim {}",
-                self.config.dim
-            )));
-        }
+        let (b, c, h, w) = spatial_dims("MultiHeadAttention::forward_2d_windowed", x, self.config.dim)?;
         if h == 0 || w == 0 {
             return Err(Error::Invalid(format!(
                 "MultiHeadAttention::forward_2d_windowed: spatial dims {h}x{w} must be >= 1"
@@ -568,11 +565,11 @@ fn cyclic_roll_pos(x: &Tensor, dim: usize, shift: usize, len: usize) -> Result<T
     Ok(Tensor::cat(&[tail, head], dim)?)
 }
 
-fn validate_attn_mask(mask: &Tensor, target: [usize; 4]) -> Result<()> {
+pub(super) fn validate_attn_mask(op: &str, mask: &Tensor, target: [usize; 4]) -> Result<()> {
     let dims = mask.dims();
     if dims.len() > 4 {
         return Err(Error::Invalid(format!(
-            "MultiHeadAttention: attn_mask rank {} exceeds 4 (target scores shape {target:?})",
+            "{op}: attn_mask rank {} exceeds 4 (target scores shape {target:?})",
             dims.len()
         )));
     }
@@ -581,16 +578,25 @@ fn validate_attn_mask(mask: &Tensor, target: [usize; 4]) -> Result<()> {
         let td = target[offset + i];
         if md != 1 && md != td {
             return Err(Error::Invalid(format!(
-                "MultiHeadAttention: attn_mask shape {dims:?} does not broadcast into scores shape {target:?}"
+                "{op}: attn_mask shape {dims:?} does not broadcast into scores shape {target:?}"
             )));
         }
     }
     Ok(())
 }
 
+/// Fully masked query rows must yield zero weights and gradients instead of NaNs.
+pub(super) fn safe_softmax_last(scores: &Tensor) -> Result<Tensor> {
+    let valid = scores.gt_scalar(f32::NEG_INFINITY)?;
+    let has_valid = valid.sum(-1, true)?.gt_scalar(0.0)?;
+    let zero = Tensor::zeros_with([1], DType::F32, scores.device())?;
+    let safe = has_valid.where_cond(scores, &zero)?;
+    Ok(has_valid.where_cond(&safe.softmax(-1)?, &zero)?)
+}
+
 /// Build `[0, 1, ..., len - 1]` in `F32` purely on `device` via `O(log2(len))` doubling `cat`
 /// ops (zero host-to-device uploads, `ForwardPlans`-safe).
-fn arange_f32(len: usize, device: folo_core::Device) -> Result<Tensor> {
+pub(super) fn arange_f32(len: usize, device: folo_core::Device) -> Result<Tensor> {
     let mut pos = Tensor::zeros_with([1], DType::F32, device)?;
     let mut cur = 1usize;
     while cur < len {

@@ -9,7 +9,7 @@ use folo_core::{DType, Device, Tensor};
 use serde::{Deserialize, Serialize};
 
 use super::cautious::muon_cautious_apply_tensor;
-use super::normuon::{MuonNormMode, NorMuonConfig, collect_normuon_state, normuon_apply_inplace};
+use super::normuon::{MuonNormMode, NorMuonConfig, normuon_apply_inplace};
 use super::ortho::{MuonGeoMode, MuonOrtho, NS_EPS, muon_scale, muon_scale_geo, orthogonalize_many_geo};
 use super::simd::{
     BIG_THRESH, DOWN_SCALE, axpby_slice, muon_dw_polar_fused_slice, muon_dw_polar_step_slice,
@@ -823,21 +823,18 @@ impl Optimizer for MuSgd {
 
     fn state_tensors(&self) -> Result<Vec<(String, Tensor)>> {
         let mut out = self.sgd.state_tensors()?;
-        for (gi, g) in self.sgd.groups().iter().enumerate() {
-            for (pi, (name, _)) in g.params.iter().enumerate() {
-                if let Some(b) = &self.muon[gi][pi] {
-                    out.push((format!("{name}.muon_buffer"), b.clone()));
-                }
-            }
-        }
-        if self.norm_mode.config().is_some() {
+        let mut append = |key: &str, buffers: &[Vec<Option<Tensor>>]| {
             for (gi, g) in self.sgd.groups().iter().enumerate() {
                 for (pi, (name, _)) in g.params.iter().enumerate() {
-                    if let Some(v) = &self.normuon_v[gi][pi] {
-                        out.push((format!("{name}.normuon_v"), v.clone()));
+                    if let Some(b) = &buffers[gi][pi] {
+                        out.push((format!("{name}.{key}"), b.clone()));
                     }
                 }
             }
+        };
+        append("muon_buffer", &self.muon);
+        if !self.norm_mode.is_none() {
+            append("normuon_v", &self.normuon_v);
         }
         Ok(out)
     }
@@ -854,12 +851,24 @@ impl Optimizer for MuSgd {
     }
 
     fn load_state(&mut self, step: u64, state: &HashMap<String, Tensor>) -> Result<()> {
-        let loaded =
-            collect_state(self.sgd.groups(), state, "MuSGD", &["muon_buffer"], Self::uses_muon, |_| {
-                step > 0
-            })?;
+        let groups = self.sgd.groups();
+        let loaded = collect_state(
+            groups,
+            state,
+            "MuSGD",
+            &["muon_buffer"],
+            |g, p| Self::uses_muon(g, p).then_some(p.dims()),
+            |_| step > 0,
+        )?;
         let loaded_normuon = if self.norm_mode.config().is_some() {
-            collect_normuon_state(self.sgd.groups(), state, Self::uses_muon, step > 0)?
+            collect_state(
+                groups,
+                state,
+                "MuSGD NorMuon",
+                &["normuon_v"],
+                |g, p| Self::uses_muon(g, p).then(|| &p.dims()[..1]),
+                |_| step > 0,
+            )?
         } else {
             Vec::new()
         };
@@ -868,13 +877,11 @@ impl Optimizer for MuSgd {
         self.normuon_v = self.sgd.groups().iter().map(|g| vec![None; g.params.len()]).collect();
         self.ensure_buffers()?;
         let _g = folo_core::no_grad();
-        for (gi, pi, _, t) in loaded {
-            let b = self.muon[gi][pi].as_ref().expect("allocated above");
-            b.copy_from(&t.to_device(b.device())?)?;
-        }
-        for (gi, pi, t) in loaded_normuon {
-            let v = self.normuon_v[gi][pi].as_ref().expect("allocated above");
-            v.copy_from(&t.to_device(v.device())?)?;
+        for (buffers, entries) in [(&self.muon, loaded), (&self.normuon_v, loaded_normuon)] {
+            for (gi, pi, _, t) in entries {
+                let b = buffers[gi][pi].as_ref().expect("allocated above");
+                b.copy_from(&t.to_device(b.device())?)?;
+            }
         }
         Ok(())
     }

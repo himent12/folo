@@ -8,50 +8,10 @@ use folo_core::{Grads, Tensor, no_grad};
 use folo_nn::optim::*;
 use folo_nn::*;
 
+use super::muon::ortho_f64;
 use crate::{
     assert_bits_eq, bits, close, f32s, grads_for, grads_map, in_threads, non_contig_pair, param, param_names,
 };
-
-fn ortho_f64(m: &[f64], rows: usize, cols: usize, ortho: MuonOrtho, geo: MuonGeoMode) -> Vec<f64> {
-    let t = rows > cols;
-    let (r, c) = if t { (cols, rows) } else { (rows, cols) };
-    let at = |i: usize, j: usize| if t { m[j * cols + i] } else { m[i * cols + j] };
-    let norm = m.iter().map(|v| v * v).sum::<f64>().sqrt() + 1e-7;
-    let mut x: Vec<f64> = (0..r * c).map(|k| at(k / c, k % c) / norm).collect();
-    let mul = |p: &[f64], q: &[f64], n: usize, k: usize, mm: usize| {
-        (0..n * mm)
-            .map(|idx| (0..k).map(|l| p[(idx / mm) * k + l] * q[l * mm + idx % mm]).sum())
-            .collect::<Vec<f64>>()
-    };
-    let lincomb = |a: &[f64], ca: f64, b: &[f64], cb: f64| -> Vec<f64> {
-        a.iter().zip(b).map(|(p, q)| ca * p + cb * q).collect()
-    };
-    let gram_pair = |x: &[f64]| {
-        let xt: Vec<f64> = (0..c * r).map(|k| x[(k % r) * c + k / r]).collect();
-        let am = mul(x, &xt, r, c, r);
-        let aa = mul(&am, &am, r, r, r);
-        (am, aa)
-    };
-    for (step, &(a, b, cc)) in ortho.schedule().iter().enumerate() {
-        let (am, aa) = gram_pair(&x);
-        let inv_a = if step == 0 && ortho.schatten4() {
-            let al = am.iter().map(|v| v * v).sum::<f64>().sqrt().sqrt() + 1e-7 / norm;
-            if al == 0.0 { 0.0 } else { 1.0 / al }
-        } else {
-            1.0
-        };
-        let (ia2, ia4) = (inv_a * inv_a, inv_a.powi(4));
-        let bm = lincomb(&am, b as f64 * ia2, &aa, cc as f64 * ia4);
-        x = lincomb(&x, a as f64 * inv_a, &mul(&bm, &x, r, r, c), inv_a);
-    }
-    let out = if t { (0..rows * cols).map(|k| x[(k % cols) * rows + k / cols]).collect() } else { x };
-    let scale = if geo == MuonGeoMode::Legacy {
-        muon_scale(&[rows, cols]) as f64
-    } else {
-        muon_scale_geo(&[rows, cols]) as f64
-    };
-    out.into_iter().map(|v| v * scale).collect()
-}
 
 fn normuon_f64(o: &[f64], v: &mut [f64], rows: usize, cols: usize, cfg: NorMuonConfig) -> Vec<f64> {
     let orig_norm = o.iter().map(|x| x * x).sum::<f64>().sqrt();
@@ -166,7 +126,8 @@ fn normuon_and_cautious_musgd_match_f64_reference_and_disabled_is_bit_exact() {
                 *mi = mu * *mi + (1.0 - mu) * gi;
             }
             let u: Vec<f64> = mw.iter().zip(&gw64).map(|(mi, gi)| mu * mi + (1.0 - mu) * gi).collect();
-            let mut o = ortho_f64(&u, 2, 3, ortho, MuonGeoMode::Legacy);
+            let scale = muon_scale(&[2, 3]) as f64;
+            let mut o: Vec<_> = ortho_f64(&u, 2, 3, ortho).into_iter().map(|v| v * scale).collect();
             if use_normuon {
                 o = normuon_f64(&o, &mut vw, 2, 3, cfg);
             }
@@ -288,6 +249,11 @@ fn normuon_and_cautious_contract_state_resume_and_error_guards() {
     assert!(opt.load_state(1, &bad_st).is_err());
     bad_st.insert("conv.weight.normuon_v".into(), Tensor::zeros([99]));
     assert!(opt.load_state(1, &bad_st).is_err());
+    bad_st.remove("fc.weight.normuon_v");
+    assert!(matches!(opt.load_state(1, &bad_st), Err(Error::Load(msg)) if msg == concat!(
+        "MuSGD NorMuon state: `optim.conv.weight.normuon_v` is [99] f32, expected [4] f32; ",
+        "`optim.fc.weight.normuon_v` is missing"
+    )));
     // Step 0 with empty map succeeds and zero-initialises.
     opt.load_state(0, &HashMap::new()).unwrap();
     assert_eq!(f32s(opt.normuon_buffer(0, 0).unwrap()), vec![0.0; 4]);
