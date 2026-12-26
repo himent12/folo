@@ -8,7 +8,7 @@ import Redo from '$icons/redo-2';
 import Sparkles from '$icons/sparkles';
 import Trash from '$icons/trash-2';
 import Undo from '$icons/undo-2';
-import { computed, createUniqueId, css, effect, Index, MediaQuery, onCleanup, onWindow, signal, untrack } from 'fw';
+import { computed, createUniqueId, css, effect, flush, Index, MediaQuery, onCleanup, onWindow, signal, untrack } from 'fw';
 import { ApiError } from '$lib/api/client';
 import { hub } from '$lib/api/index';
 import type { LiveLabelJob } from '$lib/api/liveLabel';
@@ -320,7 +320,11 @@ export default function Editor(props: {
       if (!ok || leaving.peek() !== ask || !isCurrent(jobId, epoch, id)) { if (!disposed && leaving.peek() === ask) leaving.set(null); return; }
     }
     leaving.set(null); draft.set(base.peek());
-    if (ask.proceed) ask.proceed(); else navigateImage(ask.to, 'hidden', version);
+    if (ask.proceed) return ask.proceed();
+    if (!ask.to || version !== revealVersion) return props.onnavigate(ask.to);
+    // Let the dialog restore focus to its opener before watching for new input on the next image.
+    flush();
+    navigateImage(ask.to, 'hidden');
   }
 
   effect(() => router.guard((to, proceed) => !unsaved() || (to.path === router.route.path && to.query.get('image') === props.imageId) ? true : (leaving.set({ to: null, proceed }), false)));

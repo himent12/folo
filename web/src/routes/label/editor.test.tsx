@@ -326,6 +326,32 @@ describe('Editor ask again, reviewing, async races, and external-change conflict
     expect(canvas.getBoundingClientRect().top).toBeGreaterThanOrEqual(sheet.getBoundingClientRect().top);
   });
 
+  it.each(['Discard changes', 'Save'])('reveals a hidden photo after %s restores focus to the opener', async (decision) => {
+    stubMatchMedia(true);
+    await openEditor(env, '23', 'lb_51d0');
+    addBox();
+    const { sheet, canvas } = scrolledEditor(), remove = inEditor('Remove image')!;
+    remove.focus();
+    pressKey('j', {}, remove); click(byAria('Close', asking()!));
+    expect(document.activeElement).toBe(remove);
+    expect([router.route.query.get('image'), sheet.scrollTop]).toEqual(['23', 275]);
+
+    pressKey('j', {}, remove); click(button(decision, asking()!)); await waitImage('24');
+    expect(document.activeElement).toBe(remove);
+    expect(canvas.getBoundingClientRect().top).toBeGreaterThanOrEqual(sheet.getBoundingClientRect().top);
+  });
+
+  it('respects deliberate focus changes while a confirmed save is pending', async () => {
+    stubMatchMedia(true);
+    await openEditor(env, '23', 'lb_51d0');
+    addBox();
+    const { sheet } = scrolledEditor(), pending = holdApiMethod('updateLabelImage');
+    pressKey('j'); click(button('Save', asking()!));
+    byAria('Close', asking()!).focus();
+    pending.go(); await waitImage('24');
+    expect(sheet.scrollTop).toBe(275);
+  });
+
   it('distinguishes a visible strip of the photo from its empty letterbox margin', async () => {
     stubMatchMedia(true);
     const list = hub.api.labelImages.bind(hub.api);
