@@ -45,18 +45,16 @@ impl Direct<'_> {
                 cells.push((w.cell(), wg));
                 with_locked_cells(&cells, |slices| {
                     let wd = slices[parts.len()].get(ws..we)?;
-                    let mut planes: [&[f32]; MAX_CH] = [&[]; MAX_CH];
-                    let mut ci = 0;
+                    // Nano's down2 may repair hundreds of tiles. Initialize
+                    // only the 16 plane pointers it needs on each repair.
+                    let mut planes = SmallVec::<[&[f32]; MAX_CH]>::new();
                     for (p, &data) in parts.iter().zip(&slices[..parts.len()]) {
                         let start = p.offset.checked_add(img.checked_mul(p.img_stride)?)?;
                         let end = start.checked_add(p.c.checked_mul(hw)?)?;
                         let slice = data.get(start..end)?;
-                        for ch in slice.chunks_exact(hw) {
-                            planes[ci] = ch;
-                            ci += 1;
-                        }
+                        planes.extend(slice.chunks_exact(hw));
                     }
-                    debug_assert_eq!(ci, c);
+                    debug_assert_eq!(planes.len(), c);
                     // SAFETY: `Direct::tile` is only called from AVX2+FMA `Grid::output`.
                     Some(unsafe { self.tile_slices(&planes[..c], wd, o, t, bias) })
                 })
@@ -84,16 +82,56 @@ impl Direct<'_> {
         while kb < k_total {
             let ke = (kb + KC).min(k_total);
             let mut part = [0.0f32; 4];
-            for (off, &g) in weights[kb..ke].iter().enumerate() {
-                let i = kb + off;
-                let (row, col) = (y + i % 9 / 3, x + i % 3);
-                let plane = planes[i / 9];
-                for (j, sum) in part.iter_mut().enumerate() {
-                    let (r, k) = (row + j / 2 * 2, col + j % 2 * 2);
-                    if r != 0 && r <= h && k != 0 && k <= w {
-                        *sum = g.mul_add(plane[(r - 1) * w + k - 1], *sum);
+            // KC may split a channel's nine taps. Keep the original loop for
+            // those fragments and for tiles touching the zero-padded edges.
+            let remainder = |range: Range<usize>, part: &mut [f32; 4]| {
+                let start = range.start;
+                for (off, &g) in weights[range].iter().enumerate() {
+                    let i = start + off;
+                    let (row, col) = (y + i % 9 / 3, x + i % 3);
+                    let plane = planes[i / 9];
+                    for (j, sum) in part.iter_mut().enumerate() {
+                        let (r, k) = (row + j / 2 * 2, col + j % 2 * 2);
+                        if r != 0 && r <= h && k != 0 && k <= w {
+                            *sum = g.mul_add(plane[(r - 1) * w + k - 1], *sum);
+                        }
                     }
                 }
+            };
+            let first = kb.div_ceil(9);
+            let last = ke / 9;
+            if x > 0 && y > 0 && first < last {
+                remainder(kb..first * 9, &mut part);
+                // Each shuffle picks columns (0,2), (1,3) or (2,4) from
+                // two rows. The four lanes follow the same nine FMAs.
+                // SAFETY: the 5x5 patch starts at (y-1,x-1). Its last row
+                // and column are y+3 < h and x+3 < w as the grid is tiled
+                // in steps of four. Each load stays within one patch row.
+                unsafe {
+                    let mut acc = _mm_loadu_ps(part.as_ptr());
+                    let base = (y - 1) * w + x - 1;
+                    let filters = weights.as_chunks::<9>().0;
+                    for (plane, f) in planes[first..last].iter().zip(&filters[first..last]) {
+                        let row = |r: usize| {
+                            let p = plane[base + r * w..][..5].as_ptr();
+                            (_mm_loadu_ps(p), _mm_loadu_ps(p.add(1)))
+                        };
+                        let rows: [_; 5] = std::array::from_fn(row);
+                        for r in 0..3 {
+                            let ((top, top1), (bottom, bottom1)) = (rows[r], rows[r + 2]);
+                            let left = _mm_shuffle_ps::<0x88>(top, bottom);
+                            let mid = _mm_shuffle_ps::<0xdd>(top, bottom);
+                            let right = _mm_shuffle_ps::<0xdd>(top1, bottom1);
+                            acc = _mm_fmadd_ps(_mm_set1_ps(f[3 * r]), left, acc);
+                            acc = _mm_fmadd_ps(_mm_set1_ps(f[3 * r + 1]), mid, acc);
+                            acc = _mm_fmadd_ps(_mm_set1_ps(f[3 * r + 2]), right, acc);
+                        }
+                    }
+                    _mm_storeu_ps(part.as_mut_ptr(), acc);
+                }
+                remainder(last * 9..ke, &mut part);
+            } else {
+                remainder(kb..ke, &mut part);
             }
             if kb == 0 {
                 z = part;

@@ -301,8 +301,12 @@ supports up to 512 input and output channels (`c, o <= 512`) and widths
 `w >= 40` divisible by four, with automatic dispatch inside CPU inference
 `conv2d_act` (and `cpu::try_downsample_silu`). On wide maps with enough tiles
 for single-pass saturation, each worker owns a block of 2×2 output tiles with
-private input and L2-bounded product scratch; on narrower or heavier channel
-grids (`80×80`, `40×40`), a two-pass driver transforms inputs across
+private input and L2-bounded product scratch. With multiple AVX2 workers and
+up to 192 input and output channels combined, the single-pass driver targets
+256 KiB for the 25 input and product planes together per worker. Smaller
+blocks let workers share an L2 cache and distribute the work more evenly.
+On AVX-512 the driver keeps its 1 MiB budget so GEMMs can pair adjacent panels.
+On narrower or heavier channel grids (`80×80`, `40×40`), a two-pass driver transforms inputs across
 `(blocks × cparts)`, screens `in_range` early before GEMM, and distributes the
 25 GEMMs + output transforms across 2D `(blocks × oparts)` with per-block
 `NR`-aligned tail widths (`btb`). Suspect tiles detected by the prefix screen
@@ -345,11 +349,19 @@ tile and output channel the kernel inspects all 25 transformed products.
 When any of them gives
 `2^(-24) (C+1) M / 2 > 0.00003`, it recomputes the four results in
 `KC`-blocked ordinary tap order, including the usual FMA, bias and SiLU.
-This recovery is capped at one tile in 64 across the grid; more hits send
+An interior repair uses one SIMD lane per output pixel. Two overlapping loads
+cover each five-sample input row. Shuffles select the four inputs for each
+tap, keeping the same FMA order in all four lanes. The scalar loop handles
+the padded edges and any channel split by a `KC` boundary.
+This recovery is capped at one tile in 64 across the grid. More hits send
 the whole convolution back to the regular kernel. The prefix model is a screen
 for coherent accumulation. Neither screen guarantees an error bound
 for every possible F32 input. Both decisions are independent of the
 worker partition.
+
+Run `cargo bench -p folo-core --bench conv_infer -- repair` to exercise
+sparse recovery at Nano's 16→32 downsampling layer. The seeded case places
+a large center product in one of every ten tiles of a single output channel.
 
 For background on how summation order affects transformed convolutions,
 see [Barabasz et al.](https://arxiv.org/abs/1803.10986). The separation
