@@ -485,6 +485,9 @@ impl FoloApp {
             &self.bench_search,
             &self.label_search,
             &self.log_search,
+            &self.play_profile_budget,
+            &self.play_thresh_json,
+            &self.play_thresh_filter,
             &self.rl_goal_input,
         ]
         .into_iter()

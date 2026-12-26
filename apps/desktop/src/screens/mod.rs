@@ -537,6 +537,7 @@ pub(crate) mod kit {
     ) -> Div {
         let fh = input.read(cx).focus_handle(cx);
         let ring = app.ring(&fh, window);
+        let focus_fh = fh.clone();
         div()
             .relative()
             .h(px(h))
@@ -546,6 +547,15 @@ pub(crate) mod kit {
             .bg(t.bg_raised)
             .border_1()
             .border_color(if fh.is_focused(window) { t.accent_line } else { t.line_control })
+            .cursor_text()
+            .on_mouse_down(
+                folo_ui::MouseButton::Left,
+                cx.listener(move |_, _: &folo_ui::MouseDownEvent, w, cx| {
+                    w.focus(&focus_fh);
+                    w.prevent_default();
+                    cx.notify();
+                }),
+            )
             .when(mono, |d| d.mono())
             .text_size(px(ty::SM.size))
             .when(ring, |d| d.child(crate::app::focus_ring(t, radius::MD)))

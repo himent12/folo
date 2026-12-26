@@ -12,11 +12,11 @@ use folo_ui::{
 use folo_vision::{OperatingPoint, ThresholdCalibration};
 use serde_json::Value;
 
-use super::{bar_4px, card_box, center_box, col, hover_bg, row, surface, tnum_xs, wrap_row};
+use super::{bar_4px, card_box, center_box, col, hover_bg, row, surface, text_box, tnum_xs, wrap_row};
 use crate::api::ScoredBox;
 use crate::app::FoloApp;
 use crate::controls::Btn;
-use crate::theme::{Theme, radius, ty};
+use crate::theme::{Theme, radius, size as tsize, ty};
 use crate::ui::*;
 
 /// Maximum JSON bytes accepted when importing a thresholds file from disk.
@@ -630,8 +630,12 @@ impl FoloApp {
         let (ov, import_open) = (self.play_thresholds.override_count(), self.play_thresholds.import_open);
 
         let (actions, import_box) = {
-            let (err_msg, input_el) =
-                (self.play_thresholds.import_error.clone(), self.play_thresh_json.clone());
+            let err_msg = self.play_thresholds.import_error.clone();
+            let input_el = import_open.then(|| {
+                text_box(t, self, self.play_thresh_json.clone(), true, tsize::CONTROL_MD, window, cx)
+                    .w_full()
+                    .when(err_msg.is_some(), |d| d.border_color(t.danger_solid))
+            });
             let mut u = self.kit(window, cx);
             let reset_disabled = (ov == 0).then_some("No per-class overrides active");
             let import_lbl = if import_open { "Hide import" } else { "Import" };
@@ -693,7 +697,7 @@ impl FoloApp {
                     cx.notify();
                 });
                 card_box(t.bg_inset, t.line_subtle, 8., 6.)
-                    .child(input_el)
+                    .children(input_el)
                     .child_some(err_msg, |msg| text(ty::XS, t.danger_text).whitespace_normal().child(msg))
                     .child(wrap_row(6.).child(apply).child(load).child(cancel))
             });
@@ -718,7 +722,9 @@ impl FoloApp {
         } else {
             String::new()
         };
-        let filter_box = (classes.len() > 8).then(|| div().child(self.play_thresh_filter.clone()));
+        let filter_box = (classes.len() > 8).then(|| {
+            text_box(t, self, self.play_thresh_filter.clone(), false, tsize::CONTROL_MD, window, cx).w_full()
+        });
         let mut class_ids: Vec<(u32, String)> =
             classes.iter().enumerate().map(|(i, n)| (i as u32, n.clone())).collect();
         class_ids.extend(
