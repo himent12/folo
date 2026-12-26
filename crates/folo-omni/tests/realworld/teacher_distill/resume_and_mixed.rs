@@ -4,7 +4,6 @@
 use folo_api::OmniTrainMode;
 use folo_core::DType;
 use folo_core::rng::Rng;
-use folo_data::world::{FrameNormalize, SequenceLoader, SequenceLoaderConfig};
 use folo_omni::{
     FoloOmniModel, FrozenVisionTeacher, OmniModelConfig, OmniTrainConfig, OmniTrainer, VisionTeacherConfig,
 };
@@ -12,7 +11,8 @@ use folo_test_support::TestDir;
 
 use super::common::{arena_classes, gpu, make_arena_world_ds, tiny_arena_model_cfg};
 use super::{
-    assert_named_bits_eq, fast_joint_cfg, make_biased_v2_teacher, max_param_diff_prefix, snapshot_named_bits,
+    arena_teacher, assert_named_bits_eq, fast_joint_cfg, make_biased_v2_teacher, max_param_diff_prefix,
+    mixed_batch, snapshot_named_bits, student_trainer,
 };
 
 #[test]
@@ -53,70 +53,33 @@ fn teacher_checkpoint_resume_fingerprint_sidecar_order_mixed_batch_and_self_forc
         vt_cfg.clone(),
     )
     .unwrap();
-    let tr_anon = OmniTrainer::new_world(
-        FoloOmniModel::new(anon_mcfg, &mut Rng::seed(505)).unwrap(),
-        boxed_ds.clone(),
-        None,
-        fast_joint_cfg(1, 2, 506, vt_cfg.clone()),
-        None,
-    )
-    .unwrap();
+    let tr_anon =
+        student_trainer(&anon_mcfg, 505, &boxed_ds, fast_joint_cfg(1, 2, 506, vt_cfg.clone()), None).unwrap();
     assert!(
         tr_anon.with_vision_teacher(rev_teacher).is_err(),
         "anonymous model with boxed sidecar must reject inverted teacher class order"
     );
-    let diff_cfg_teacher = FrozenVisionTeacher::new(
-        make_biased_v2_teacher(classes.len(), &[2.5, -5.0, 2.0, -5.0], 504),
-        classes.clone(),
-        &classes,
-        VisionTeacherConfig { conf_threshold: 0.7, ..vt_cfg.clone() },
-    )
-    .unwrap();
-    let tr_conflict = OmniTrainer::new_world(
-        FoloOmniModel::new(mcfg.clone(), &mut Rng::seed(505)).unwrap(),
-        raw_ds.clone(),
-        None,
-        fast_joint_cfg(1, 2, 506, vt_cfg.clone()),
-        None,
-    )
-    .unwrap();
+    let diff_cfg_teacher =
+        arena_teacher(&classes, 504, VisionTeacherConfig { conf_threshold: 0.7, ..vt_cfg.clone() });
+    let tr_conflict =
+        student_trainer(&mcfg, 505, &raw_ds, fast_joint_cfg(1, 2, 506, vt_cfg.clone()), None).unwrap();
     assert!(tr_conflict.with_vision_teacher(diff_cfg_teacher).is_err());
 
     // 2. Checkpoint resume: uninterrupted 2-epoch run vs 1+1 resume with exact teacher (bit-exact!),
     //    while missing reattach or attaching a different teacher seed fails cleanly.
-    let mk_teacher = |seed: u64| {
-        FrozenVisionTeacher::new(
-            make_biased_v2_teacher(classes.len(), &[2.5, -5.0, 2.0, -5.0], seed),
-            classes.clone(),
-            &classes,
-            vt_cfg.clone(),
-        )
-        .unwrap()
-    };
+    let mk_teacher = |seed: u64| arena_teacher(&classes, seed, vt_cfg.clone());
     let cfg_full = fast_joint_cfg(2, 2, 510, vt_cfg.clone());
-    let mut tr_full = OmniTrainer::new_world(
-        FoloOmniModel::new(mcfg.clone(), &mut Rng::seed(511)).unwrap(),
-        raw_ds.clone(),
-        None,
-        cfg_full.clone(),
-        None,
-    )
-    .unwrap()
-    .with_vision_teacher(mk_teacher(512))
-    .unwrap();
+    let mut tr_full = student_trainer(&mcfg, 511, &raw_ds, cfg_full.clone(), None)
+        .unwrap()
+        .with_vision_teacher(mk_teacher(512))
+        .unwrap();
     let sum_full = tr_full.run(None, None).unwrap();
 
     let run_dir = dir.join("ckpt_run");
-    let mut tr_part1 = OmniTrainer::new_world(
-        FoloOmniModel::new(mcfg.clone(), &mut Rng::seed(511)).unwrap(),
-        raw_ds.clone(),
-        None,
-        cfg_full.clone(),
-        Some(run_dir.clone()),
-    )
-    .unwrap()
-    .with_vision_teacher(mk_teacher(512))
-    .unwrap();
+    let mut tr_part1 = student_trainer(&mcfg, 511, &raw_ds, cfg_full.clone(), Some(run_dir.clone()))
+        .unwrap()
+        .with_vision_teacher(mk_teacher(512))
+        .unwrap();
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop_flag = stop.clone();
     let mut stop_cb = move |rep: &folo_omni::OmniEpochReport| {
@@ -154,25 +117,7 @@ fn teacher_checkpoint_resume_fingerprint_sidecar_order_mixed_batch_and_self_forc
 
     // 3. Mixed batch with `pseudo_label_weight = 0.0` must still update `detect_head` from human
     //    GT row 0 (NOT erase human supervision) and keep `adaptive_task_balance` raw det finite!
-    let loader = SequenceLoader::new(
-        boxed_ds.clone(),
-        SequenceLoaderConfig {
-            batch_size: 2,
-            context_len: 2,
-            rollout_len: 1,
-            size: [32, 32],
-            normalize: FrameNormalize::NegOneToOne,
-            load_boxes: true,
-            shuffle: false,
-            seed: 520,
-            ..SequenceLoaderConfig::default()
-        },
-    )
-    .unwrap();
-    let mut mixed_batch = loader.epoch(0).next().unwrap().unwrap();
-    for slot in &mut mixed_batch.frame_boxes.as_mut().unwrap()[1] {
-        slot.clear();
-    }
+    let mixed_batch = mixed_batch(&boxed_ds, 520);
     let zero_pw_cfg = VisionTeacherConfig {
         enabled: true,
         override_ground_truth: false,
@@ -181,13 +126,7 @@ fn teacher_checkpoint_resume_fingerprint_sidecar_order_mixed_batch_and_self_forc
     };
     let mut mixed_train_cfg = fast_joint_cfg(1, 2, 521, zero_pw_cfg.clone());
     mixed_train_cfg.adaptive_task_balance = true;
-    let mixed_teacher = FrozenVisionTeacher::new(
-        make_biased_v2_teacher(classes.len(), &[2.5, -5.0, 2.0, -5.0], 522),
-        classes.clone(),
-        &classes,
-        zero_pw_cfg,
-    )
-    .unwrap();
+    let mixed_teacher = arena_teacher(&classes, 522, zero_pw_cfg);
     let m_mixed = FoloOmniModel::new(mcfg.clone(), &mut Rng::seed(523)).unwrap();
     let before_mixed = snapshot_named_bits(&m_mixed);
     let mut tr_mixed = OmniTrainer::new_world(m_mixed, boxed_ds, None, mixed_train_cfg, None)
@@ -210,16 +149,10 @@ fn teacher_checkpoint_resume_fingerprint_sidecar_order_mixed_batch_and_self_forc
             context_noise_std: 0.1,
             ..fast_joint_cfg(1, 2, 530 + bptt_steps as u64, vt_cfg.clone())
         };
-        let mut tr_sf = OmniTrainer::new_world(
-            FoloOmniModel::new(mcfg.clone(), &mut Rng::seed(535)).unwrap(),
-            raw_ds.clone(),
-            None,
-            sf_cfg,
-            None,
-        )
-        .unwrap()
-        .with_vision_teacher(mk_teacher(512))
-        .unwrap();
+        let mut tr_sf = student_trainer(&mcfg, 535, &raw_ds, sf_cfg, None)
+            .unwrap()
+            .with_vision_teacher(mk_teacher(512))
+            .unwrap();
         let sum_sf = tr_sf.run(None, None).unwrap();
         assert!(sum_sf.final_train_loss.is_finite() && sum_sf.teacher_pseudo_boxes_generated > 0);
     }
@@ -234,16 +167,10 @@ fn teacher_checkpoint_resume_fingerprint_sidecar_order_mixed_batch_and_self_forc
         let gpu_teacher =
             FrozenVisionTeacher::new(gpu_v2, classes.clone(), &classes, vt_cfg.clone()).unwrap();
         let gpu_cfg = OmniTrainConfig { device: dev, amp: true, ..fast_joint_cfg(1, 2, 541, vt_cfg) };
-        let mut tr_gpu = OmniTrainer::new_world(
-            FoloOmniModel::new(mcfg, &mut Rng::seed(542)).unwrap(),
-            raw_ds,
-            None,
-            gpu_cfg,
-            None,
-        )
-        .unwrap()
-        .with_vision_teacher(gpu_teacher)
-        .unwrap();
+        let mut tr_gpu = student_trainer(&mcfg, 542, &raw_ds, gpu_cfg, None)
+            .unwrap()
+            .with_vision_teacher(gpu_teacher)
+            .unwrap();
         let sum_gpu = tr_gpu.run(None, None).unwrap();
         assert!(sum_gpu.final_train_loss.is_finite() && sum_gpu.teacher_pseudo_boxes_generated > 0);
     }

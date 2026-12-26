@@ -9,22 +9,22 @@ use std::collections::HashMap;
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad};
 use folo_data::world::Action;
-use folo_nn::io::{CustomMetadata, FileKind, FileMetadata, write_weights_any};
-use folo_nn::{Module, TensorKind};
+use folo_nn::Module;
 use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
-use folo_vision::nms::{Detection, NmsConfig};
+use folo_vision::nms::NmsConfig;
 use folo_world::{OdeSolver, SampleConfig, WorldActionConfig};
 
 use folo_omni::{
     FoloOmniModel, NormAffineSnapshot, OmniActorCritic, OmniDetectHead, OmniModelConfig, OmniReflexRunner,
     OmniRolloutEngine, OmniScale, OmniWeightsMeta, TemporalDetectEngine, VenueAdaptConfig,
-    adapt_group_norm_affine, load_omni_weights_from_bytes, omni_task_kind, write_omni_weights_to_bytes,
+    adapt_group_norm_affine, load_omni_weights_from_bytes, write_omni_weights_to_bytes,
 };
 
-use super::common::{make_future_pyramid, tiny_cfg};
+use super::common::{make_future_pyramid, tiny_cfg, write_raw_omni_bytes};
 use super::{
-    assert_bits_eq, clone_eval_on, gpu, gpu_plan_lock, gpu_supports_f16, make_test_image, perturb_zero_inits,
-    small_ac_cfg, td_pair, tiny_disc_cfg, to_cpu_f32, with_named_params,
+    assert_bits_eq, assert_dets_close, assert_temporal_dets, clone_eval_on, gpu, gpu_plan_lock,
+    gpu_supports_f16, make_test_image, perturb_zero_inits, small_ac_cfg, td_pair, tiny_disc_cfg, to_cpu_f32,
+    with_named_params,
 };
 
 fn boost_all_cls_bias(model: &FoloOmniModel, p2_val: f32, p3_to_p5_val: f32) {
@@ -41,27 +41,6 @@ fn boost_all_cls_bias(model: &FoloOmniModel, p2_val: f32, p3_to_p5_val: f32) {
     });
 }
 
-fn assert_dets_close(a: &[Detection], b: &[Detection], tol_score: f32, tol_box: f32, label: &str) {
-    assert_eq!(a.len(), b.len(), "{label}: detection count mismatch ({} vs {})", a.len(), b.len());
-    for (i, (da, db)) in a.iter().zip(b).enumerate() {
-        assert_eq!(da.class, db.class, "{label}[{i}]: class mismatch");
-        assert!(
-            (da.score - db.score).abs() <= tol_score,
-            "{label}[{i}]: score {:.5} vs {:.5}",
-            da.score,
-            db.score
-        );
-        for (k, (va, vb)) in [
-            ("x1", (da.bbox.x1, db.bbox.x1)),
-            ("y1", (da.bbox.y1, db.bbox.y1)),
-            ("x2", (da.bbox.x2, db.bbox.x2)),
-            ("y2", (da.bbox.y2, db.bbox.y2)),
-        ] {
-            assert!((va - vb).abs() <= tol_box, "{label}[{i}].{k}: {va:.4} vs {vb:.4}");
-        }
-    }
-}
-
 fn make_p2_model_sized(image_size: [usize; 2], o2o_head: bool, seed: u64) -> FoloOmniModel {
     let mut rng = Rng::seed(seed);
     let cfg = tiny_disc_cfg(image_size, 3, 2, 4)
@@ -72,8 +51,7 @@ fn make_p2_model_sized(image_size: [usize; 2], o2o_head: bool, seed: u64) -> Fol
         .with_reward_done(true)
         .with_object_prior(true)
         .with_predictive_fusion(true);
-    let m = FoloOmniModel::new(cfg, &mut rng).unwrap();
-    perturb_zero_inits(&m, &mut rng);
+    let m = crate::common::perturbed_model(cfg, &mut rng);
     boost_all_cls_bias(&m, 1.8, 1.5);
     m.eval();
     m
@@ -231,26 +209,12 @@ fn p2_head_future_coexistence_temporal_detect_and_reflex_cpu_and_gpu() {
             let (mut planned, mut eager) = td_pair(&base, dev, dt, Some(scfg), &nms);
             let pr0 = planned.reset(&frames[0], 91).unwrap();
             let er0 = eager.reset(&frames[0], 91).unwrap();
-            assert_dets_close(&pr0.detections, &er0.detections, tol_s, tol_b, "td reset dets");
-            assert_dets_close(
-                &pr0.anticipated_detections,
-                &er0.anticipated_detections,
-                tol_s,
-                tol_b,
-                "td reset ant",
-            );
+            assert_temporal_dets(&pr0, &er0, tol_s, tol_b, "td reset");
             for (i, frame) in frames.iter().enumerate().skip(1) {
                 let act = Action::Discrete((i as u32) % 4);
                 let po = planned.detect_next(frame, Some(&act)).unwrap();
                 let eo = eager.detect_next(frame, Some(&act)).unwrap();
-                assert_dets_close(&po.detections, &eo.detections, tol_s, tol_b, &format!("td step {i} dets"));
-                assert_dets_close(
-                    &po.anticipated_detections,
-                    &eo.anticipated_detections,
-                    tol_s,
-                    tol_b,
-                    &format!("td step {i} ant"),
-                );
+                assert_temporal_dets(&po, &eo, tol_s, tol_b, &format!("td step {i}"));
             }
             assert!(
                 planned.plan_replays() > 0 && planned.plan_refusal().is_none(),
@@ -312,26 +276,12 @@ fn p2_head_future_coexistence_temporal_detect_and_reflex_cpu_and_gpu() {
     let pr0 = p128.reset(&frames128[0], 101).unwrap();
     let er0 = e128.reset(&frames128[0], 101).unwrap();
     assert!(!pr0.detections.is_empty());
-    assert_dets_close(&pr0.detections, &er0.detections, 2e-3, 0.25, "td128 reset dets");
-    assert_dets_close(
-        &pr0.anticipated_detections,
-        &er0.anticipated_detections,
-        2e-3,
-        0.25,
-        "td128 reset ant",
-    );
+    assert_temporal_dets(&pr0, &er0, 2e-3, 0.25, "td128 reset");
     for (i, frame) in frames128.iter().enumerate().skip(1) {
         let act = Action::Discrete((i as u32) % 4);
         let po = p128.detect_next(frame, Some(&act)).unwrap();
         let eo = e128.detect_next(frame, Some(&act)).unwrap();
-        assert_dets_close(&po.detections, &eo.detections, 2e-3, 0.25, &format!("td128 step {i} dets"));
-        assert_dets_close(
-            &po.anticipated_detections,
-            &eo.anticipated_detections,
-            2e-3,
-            0.25,
-            &format!("td128 step {i} ant"),
-        );
+        assert_temporal_dets(&po, &eo, 2e-3, 0.25, &format!("td128 step {i}"));
     }
     assert!(
         p128.plan_replays() > 0 && p128.plan_refusal().is_none(),
@@ -439,24 +389,6 @@ fn p2_head_bridge_loops_and_venue_adapt_o2m_o2o() {
             to_cpu_f32(model.neck.out2_proj.as_ref().unwrap().norm.weight.as_ref().unwrap());
         assert_eq!(out2_w_restored, out2_w_before, "o2o={o2o}: snapshot restore must be bit-identical");
     }
-}
-
-struct DummyMapModule(Vec<(String, Tensor)>);
-impl Module for DummyMapModule {
-    fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) {
-        for (name, tensor) in &self.0 {
-            f(name, tensor, TensorKind::Parameter);
-        }
-    }
-}
-
-fn write_raw_omni_bytes(meta: &OmniWeightsMeta, tensors: Vec<(String, Tensor)>) -> Vec<u8> {
-    let fm = FileMetadata::from(
-        CustomMetadata::new(omni_task_kind(), FileKind::Weights, meta.model.scale.as_str(), meta).unwrap(),
-    );
-    let mut buf = Vec::new();
-    write_weights_any(&mut buf, &fm, &DummyMapModule(tensors)).unwrap();
-    buf
 }
 
 #[test]

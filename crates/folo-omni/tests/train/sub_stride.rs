@@ -197,34 +197,48 @@ fn dfl_margin_transfer_guards_omni_and_vision() {
     )
     .unwrap();
 
+    enum Source {
+        Omni,
+        Vision,
+    }
+    let check_transfer =
+        |src_path: &std::path::Path, dst_cfg: &OmniModelConfig, should_match: bool, source: Source| {
+            let (seed, conv) = match source {
+                Source::Omni => (103, "detect_head.box.p3.conv0.conv.weight"),
+                Source::Vision => (203, "detect_head.box.p3.conv1.conv.weight"),
+            };
+            let dst = new_model(dst_cfg.clone(), seed);
+            let before = tensor_bits_map(&dst);
+            let rep = transfer_from_world_or_vision(&dst, src_path).unwrap();
+            let after = tensor_bits_map(&dst);
+            // Non-output box convs & cls heads ALWAYS transfer regardless of `dfl_margin`.
+            assert!(rep.loaded_names.iter().any(|n| n == conv));
+            assert!(rep.loaded_names.iter().any(|n| n == "detect_head.cls.p3.out.weight"));
+            for name in BOX_MARGIN_HEAD_NAMES {
+                if should_match {
+                    assert!(
+                        rep.loaded_names.iter().any(|n| n == name),
+                        "matching dfl_margin must transfer `{name}`"
+                    );
+                } else {
+                    if matches!(source, Source::Omni) {
+                        assert!(
+                            rep.skipped_names.iter().any(|n| n == name),
+                            "mismatched dfl_margin must record `{name}` in skipped_names"
+                        );
+                    }
+                    assert!(
+                        !rep.loaded_names.iter().any(|n| n == name),
+                        "mismatched dfl_margin must not load `{name}`"
+                    );
+                    assert_eq!(after[name], before[name], "skipped `{name}` must keep fresh prior bits");
+                }
+            }
+        };
     for (src_path, dst_cfg, should_match) in
         [(&p_omni_m0, &cfg_m4, false), (&p_omni_m4, &cfg_m0, false), (&p_omni_m4, &cfg_m4, true)]
     {
-        let dst = new_model(dst_cfg.clone(), 103);
-        let before = tensor_bits_map(&dst);
-        let rep = transfer_from_world_or_vision(&dst, src_path).unwrap();
-        let after = tensor_bits_map(&dst);
-        // Non-output box convs & cls heads ALWAYS transfer regardless of `dfl_margin`.
-        assert!(rep.loaded_names.iter().any(|n| n == "detect_head.box.p3.conv0.conv.weight"));
-        assert!(rep.loaded_names.iter().any(|n| n == "detect_head.cls.p3.out.weight"));
-        for name in BOX_MARGIN_HEAD_NAMES {
-            if should_match {
-                assert!(
-                    rep.loaded_names.iter().any(|n| n == name),
-                    "matching dfl_margin must transfer `{name}`"
-                );
-            } else {
-                assert!(
-                    rep.skipped_names.iter().any(|n| n == name),
-                    "mismatched dfl_margin must record `{name}` in skipped_names"
-                );
-                assert!(
-                    !rep.loaded_names.iter().any(|n| n == name),
-                    "mismatched dfl_margin must not load `{name}`"
-                );
-                assert_eq!(after[name], before[name], "skipped `{name}` must keep fresh prior bits");
-            }
-        }
+        check_transfer(src_path, dst_cfg, should_match, Source::Omni);
     }
 
     // 2. `vision -> omni` (`FoloV2Model` with `iou_head=true`) guards BOTH `box.*.out.*` AND `box.*.iou_out.*`.
@@ -254,26 +268,7 @@ fn dfl_margin_transfer_guards_omni_and_vision() {
         (&p_v2_m4, &omni_nano_m0, false),
         (&p_v2_m4, &omni_nano_m4, true),
     ] {
-        let dst = new_model(dst_cfg.clone(), 203);
-        let before = tensor_bits_map(&dst);
-        let rep = transfer_from_world_or_vision(&dst, src_path).unwrap();
-        let after = tensor_bits_map(&dst);
-        assert!(rep.loaded_names.iter().any(|n| n == "detect_head.box.p3.conv1.conv.weight"));
-        assert!(rep.loaded_names.iter().any(|n| n == "detect_head.cls.p3.out.weight"));
-        for name in BOX_MARGIN_HEAD_NAMES {
-            if should_match {
-                assert!(
-                    rep.loaded_names.iter().any(|n| n == name),
-                    "vision->omni matching dfl_margin must transfer `{name}`"
-                );
-            } else {
-                assert!(
-                    !rep.loaded_names.iter().any(|n| n == name),
-                    "vision->omni mismatched dfl_margin must skip `{name}`"
-                );
-                assert_eq!(after[name], before[name], "vision->omni skipped `{name}` must keep fresh prior");
-            }
-        }
+        check_transfer(src_path, dst_cfg, should_match, Source::Vision);
     }
 }
 
@@ -401,20 +396,7 @@ fn cls_losses_vfl_qfl_mal_and_sub_stride_training_convergence() {
         obj_cfg.loss_cfg.tal.min_box_size = 0.0;
         obj_cfg.validate().unwrap();
 
-        let tcfg = OmniTrainConfig {
-            mode: OmniTrainMode::VisionOnly,
-            epochs: 5,
-            batch_size: 4,
-            lr0: 3e-3,
-            weight_decay: 0.0,
-            warmup_epochs: 0.0,
-            use_ema: false,
-            val_every: 0,
-            seed: 401,
-            objective: obj_cfg,
-            device: Device::Cpu,
-            ..OmniTrainConfig::default()
-        };
+        let tcfg = OmniTrainConfig { lr0: 3e-3, objective: obj_cfg, ..crate::vision_cfg(5, 4, 401) };
         let mut tr = new_vision_tr(mcfg.clone(), 402, ds.clone(), None, tcfg, None).unwrap();
         let sum = tr.run(None, None).unwrap();
         assert_eq!(sum.epoch_reports.len(), 5, "{tag}: expected 5 epochs");

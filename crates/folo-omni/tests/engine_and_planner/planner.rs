@@ -14,13 +14,12 @@ use folo_world::{
 };
 
 use folo_omni::{
-    BatchedOmniRolloutEngine, FoloOmniModel, ObjectAwareBranchScorer, OmniPlanner, OmniPlannerConfig,
-    OmniRolloutEngine,
+    BatchedOmniRolloutEngine, ObjectAwareBranchScorer, OmniPlanner, OmniPlannerConfig, OmniRolloutEngine,
 };
 
 use super::{
     clone_eval_on, cont_space, disc_space, gpu, gpu_plan_lock, make_test_image, make_tiny_model, neural_obj,
-    perturb_zero_inits, sample_euler, tiny_disc_cfg, with_named_params,
+    sample_euler, tiny_disc_cfg, with_named_params,
 };
 
 fn det(class: u32, score: f32, cx: f32, cy: f32, half: f32) -> Detection {
@@ -133,8 +132,7 @@ fn omni_planner_zero_shot_goal_switching_and_object_only_skip() {
         .with_class_names(vec!["actor".into(), "target".into()])
         .with_reward_done(true)
         .with_object_prior(true);
-    let model = FoloOmniModel::new(cfg, &mut rng).unwrap();
-    perturb_zero_inits(&model, &mut rng);
+    let model = crate::common::perturbed_model(cfg, &mut rng);
     with_named_params(&model, |name, p| {
         if name.contains("detect_head.cls.p3.out.bias") {
             p.copy_from(&Tensor::from_slice(&[0.9f32, 0.9], [2]).unwrap()).unwrap();

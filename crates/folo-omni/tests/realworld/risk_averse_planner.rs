@@ -16,11 +16,11 @@ use folo_nn::Module;
 use folo_nn::optim::{AdamW, GradAccumulator, Optimizer, StandardGroups};
 use folo_omni::{
     FoloOmniModel, ObjectAwareBranchScorer, OmniActorCritic, OmniActorCriticConfig, OmniCriticAgg,
-    OmniModelConfig, OmniPlanner, OmniPlannerConfig, OmniRlFeatureMode, OmniRolloutEngine, OmniScale,
+    OmniPlanner, OmniPlannerConfig, OmniRlFeatureMode, OmniRolloutEngine,
 };
 use folo_vision::boxes::Xyxy;
 use folo_vision::nms::{Detection, NmsConfig};
-use folo_world::{OdeSolver, PlannerConfig, SampleConfig, SymlogTwoHot, WorldActionConfig};
+use folo_world::{OdeSolver, PlannerConfig, SampleConfig, SymlogTwoHot};
 
 fn make_img(phase: u8) -> Image {
     let mut data = Vec::with_capacity(32 * 32 * 3);
@@ -38,17 +38,11 @@ fn make_img(phase: u8) -> Image {
 
 fn make_tiny_model(num_actions: usize, seed: u64) -> FoloOmniModel {
     let mut rng = Rng::seed(seed);
-    let cfg = OmniModelConfig::new(
-        OmniScale::TinyTest,
-        [32, 32],
-        3,
-        2,
-        WorldActionConfig::Discrete { num_actions },
-    )
-    .with_class_names(vec!["actor".into(), "target".into(), "hazard".into()])
-    .with_memory_channels(8)
-    .with_reward_done(true)
-    .with_object_prior(true);
+    let cfg = crate::common::tiny_disc_cfg([32, 32], 3, 2, num_actions)
+        .with_class_names(vec!["actor".into(), "target".into(), "hazard".into()])
+        .with_memory_channels(8)
+        .with_reward_done(true)
+        .with_object_prior(true);
     let model = FoloOmniModel::new(cfg, &mut rng).unwrap();
     {
         let _ng = no_grad();

@@ -5,13 +5,12 @@ use folo_vision::fusion::BoxFusion;
 use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
 use folo_vision::nms::{Detection, NmsConfig};
 use folo_vision::tile::{TileMergeMetric, TileRect};
-use folo_world::WorldActionConfig;
 
 use super::{
     AdaptiveCropConfig, AdaptiveCropProposer, AdaptiveCropRunner, CropOrigin, CropTrackHint,
     MAX_ADAPTIVE_CROPS, MotionDiffMode, merge_full_and_crop_detections,
 };
-use crate::{FoloOmniModel, OmniModelConfig, OmniScale};
+use crate::FoloOmniModel;
 
 fn det(x1: f32, y1: f32, x2: f32, y2: f32, score: f32, class: u32) -> Detection {
     Detection { bbox: Xyxy::new(x1, y1, x2, y2), score, class }
@@ -372,22 +371,9 @@ fn merge_protects_full_frame_large_object_and_filters_interior_edges() {
 
 #[test]
 fn runner_same_model_and_dedicated_subset_class_remap_cpu_e2e() {
-    let primary_cfg = OmniModelConfig::new(
-        OmniScale::TinyTest,
-        [32, 32],
-        2,
-        2,
-        WorldActionConfig::Discrete { num_actions: 4 },
-    )
-    .with_class_names(vec!["player".into(), "ball".into()]);
-    let crop_cfg = OmniModelConfig::new(
-        OmniScale::TinyTest,
-        [32, 32],
-        1,
-        2,
-        WorldActionConfig::Discrete { num_actions: 4 },
-    )
-    .with_class_names(vec!["ball".into()]);
+    let primary_cfg =
+        crate::test_util::tiny_disc_cfg(2).with_class_names(vec!["player".into(), "ball".into()]);
+    let crop_cfg = crate::test_util::tiny_disc_cfg(1).with_class_names(vec!["ball".into()]);
 
     let primary_model = FoloOmniModel::new(primary_cfg, &mut Rng::seed(11)).unwrap();
     let crop_model = FoloOmniModel::new(crop_cfg, &mut Rng::seed(29)).unwrap();
@@ -519,14 +505,7 @@ fn crop_classes_filters_before_per_crop_max_det() {
     // Verify both O2m and O2o heads keep allowed class 1 even when higher-scoring class 0 anchors
     // exist and per-crop `max_det = 1`.
     for o2o_head in [false, true] {
-        let cfg_m = OmniModelConfig::new(
-            OmniScale::TinyTest,
-            [32, 32],
-            2,
-            2,
-            WorldActionConfig::Discrete { num_actions: 4 },
-        )
-        .with_o2o_head(o2o_head);
+        let cfg_m = crate::test_util::tiny_disc_cfg(2).with_o2o_head(o2o_head);
         let model = FoloOmniModel::new(cfg_m, &mut Rng::seed(91)).unwrap();
         {
             let _ng = no_grad();

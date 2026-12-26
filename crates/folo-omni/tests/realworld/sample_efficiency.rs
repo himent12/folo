@@ -14,8 +14,7 @@ use folo_api::OmniTrainMode;
 use folo_core::rng::Rng;
 use folo_core::{Device, Tensor, no_grad};
 use folo_data::world::{
-    FrameBox, WorldDataset, WorldImportConfig, WorldSynthConfig, import_frames_passive, open_world,
-    write_world_synth,
+    FrameBox, WorldImportConfig, WorldSynthConfig, import_frames_passive, open_world, write_world_synth,
 };
 use folo_data::{Image, ImageFormat, write_image};
 use folo_nn::Module;
@@ -76,6 +75,22 @@ fn perturb_bn_and_gamma(m: &dyn Module, seed: u64) {
         if let Some(v) = vals {
             nt.tensor.copy_from(&Tensor::from_vec(v, nt.tensor.dims()).unwrap()).unwrap();
         }
+    }
+}
+
+fn joint_training(epochs: u32, seed: u64) -> OmniTrainConfig {
+    OmniTrainConfig {
+        mode: OmniTrainMode::Joint,
+        epochs,
+        batch_size: 2,
+        warmup_epochs: 0.0,
+        use_ema: false,
+        val_every: 0,
+        terminal_oversample: 1,
+        sample: SampleConfig::new(OdeSolver::Euler, 1),
+        seed,
+        device: Device::Cpu,
+        ..OmniTrainConfig::default()
     }
 }
 
@@ -150,28 +165,10 @@ fn pseudo_label_v2_omni_temporal_filter_and_joint_smoke() {
     assert_eq!(sidecar.classes, vec!["agent", "target", "wall"]);
     assert_eq!(sidecar.episodes.len(), 2);
 
-    let mcfg = OmniModelConfig::new(
-        OmniScale::TinyTest,
-        [32, 32],
-        3,
-        2,
-        WorldActionConfig::Discrete { num_actions: 1 },
-    )
-    .with_class_names(vec!["agent".into(), "target".into(), "wall".into()])
-    .with_reward_done(false);
-    let tcfg = OmniTrainConfig {
-        mode: OmniTrainMode::Joint,
-        epochs: 1,
-        batch_size: 2,
-        warmup_epochs: 0.0,
-        use_ema: false,
-        val_every: 0,
-        terminal_oversample: 1,
-        sample: SampleConfig::new(OdeSolver::Euler, 1),
-        seed: 702,
-        device: Device::Cpu,
-        ..OmniTrainConfig::default()
-    };
+    let mcfg = crate::common::tiny_disc_cfg([32, 32], 3, 2, 1)
+        .with_class_names(vec!["agent".into(), "target".into(), "wall".into()])
+        .with_reward_done(false);
+    let tcfg = joint_training(1, 702);
     let mut trainer = OmniTrainer::new_world(
         FoloOmniModel::new(mcfg, &mut Rng::seed(703)).unwrap(),
         Arc::new(loaded.train),
@@ -199,14 +196,8 @@ fn pseudo_label_v2_omni_temporal_filter_and_joint_smoke() {
         omni_ds_dir.path(),
     )
     .unwrap();
-    let teacher_cfg = OmniModelConfig::new(
-        OmniScale::TinyTest,
-        [32, 32],
-        2,
-        2,
-        WorldActionConfig::Discrete { num_actions: 9 },
-    )
-    .with_class_names(vec!["player".into(), "star".into()]);
+    let teacher_cfg = crate::common::tiny_disc_cfg([32, 32], 2, 2, 9)
+        .with_class_names(vec!["player".into(), "star".into()]);
     let teacher_omni = FoloOmniModel::new(teacher_cfg, &mut Rng::seed(705)).unwrap();
     {
         let _ng = no_grad();
@@ -247,17 +238,8 @@ fn vision_transfer_is_stage_safe_transfers_lazy_align_head_and_preserves_bn_bias
     let v1_path = dir.path().join("v1.folo");
     v1.save(&v1_path).unwrap();
 
-    let tiny = FoloOmniModel::new(
-        OmniModelConfig::new(
-            OmniScale::TinyTest,
-            [32, 32],
-            4,
-            2,
-            WorldActionConfig::Discrete { num_actions: 4 },
-        ),
-        &mut Rng::seed(803),
-    )
-    .unwrap();
+    let tiny =
+        FoloOmniModel::new(crate::common::tiny_disc_cfg([32, 32], 4, 2, 4), &mut Rng::seed(803)).unwrap();
     let tiny_before = tensor_bits_map(&tiny);
     let rep_v1 = transfer_from_world_or_vision(&tiny, &v1_path).unwrap();
     for forbidden in [
@@ -467,32 +449,12 @@ fn vision_transfer_is_stage_safe_transfers_lazy_align_head_and_preserves_bn_bias
 #[test]
 fn adapt_scope_bitwise_freezes_excluded_params_and_resumes_bit_exactly() {
     let ds_dir = TestDir::new("p11-adapt-ds");
-    write_world_synth(
-        &WorldSynthConfig {
-            environment: "arena".into(),
-            episodes: 2,
-            val_fraction: 0.0,
-            resolution: [32, 32],
-            max_steps: 4,
-            seed: 901,
-            include_boxes: true,
-            ..WorldSynthConfig::default()
-        },
-        ds_dir.path(),
-    )
-    .unwrap();
-    let ds: Arc<dyn WorldDataset> = Arc::new(open_world(ds_dir.path()).unwrap().train);
+    let ds = crate::common::make_arena_world_ds(&ds_dir, 2, 4, true, 901);
 
-    let mcfg = OmniModelConfig::new(
-        OmniScale::TinyTest,
-        [32, 32],
-        4,
-        2,
-        WorldActionConfig::Discrete { num_actions: 9 },
-    )
-    .with_reward_done(true)
-    .with_object_prior(true)
-    .with_predictive_fusion(true);
+    let mcfg = crate::common::tiny_disc_cfg([32, 32], 4, 2, 9)
+        .with_reward_done(true)
+        .with_object_prior(true)
+        .with_predictive_fusion(true);
 
     // Check parameter count fraction on Nano for DynamicsNormAndBridges (~10-25% of params).
     let nano = FoloOmniModel::new(
@@ -523,22 +485,8 @@ fn adapt_scope_bitwise_freezes_excluded_params_and_resumes_bit_exactly() {
     ] {
         let model = FoloOmniModel::new(mcfg.clone(), &mut Rng::seed(903)).unwrap();
         let before = tensor_bits_map(&model);
-        let tcfg = OmniTrainConfig {
-            mode: OmniTrainMode::Joint,
-            epochs: 2,
-            batch_size: 2,
-            optimizer: opt,
-            lr0: 2e-3,
-            warmup_epochs: 0.0,
-            adapt_scope: scope,
-            use_ema: false,
-            val_every: 0,
-            terminal_oversample: 1,
-            sample: SampleConfig::new(OdeSolver::Euler, 1),
-            seed: 904,
-            device: Device::Cpu,
-            ..OmniTrainConfig::default()
-        };
+        let tcfg =
+            OmniTrainConfig { optimizer: opt, lr0: 2e-3, adapt_scope: scope, ..joint_training(2, 904) };
         let mut trainer = OmniTrainer::new_world(model, ds.clone(), None, tcfg, None).unwrap();
         let sum = trainer.run(None, None).unwrap();
         assert_eq!(sum.epochs_completed, 2);
@@ -567,42 +515,23 @@ fn adapt_scope_bitwise_freezes_excluded_params_and_resumes_bit_exactly() {
     // Bit-exact checkpoint resume under OmniAdaptScope::DynamicsNormAndBridges.
     let run_dir = TestDir::new("p11-adapt-resume");
     let base_cfg = OmniTrainConfig {
-        mode: OmniTrainMode::Joint,
-        epochs: 2,
-        batch_size: 2,
         lr0: 2e-3,
-        warmup_epochs: 0.0,
         adapt_scope: OmniAdaptScope::DynamicsNormAndBridges,
         use_ema: true,
-        val_every: 0,
-        terminal_oversample: 1,
-        sample: SampleConfig::new(OdeSolver::Euler, 1),
-        seed: 905,
-        device: Device::Cpu,
-        ..OmniTrainConfig::default()
+        ..joint_training(2, 905)
     };
 
     // Reference uninterrupted 2-epoch run.
-    let mut ref_tr = OmniTrainer::new_world(
-        FoloOmniModel::new(mcfg.clone(), &mut Rng::seed(906)).unwrap(),
-        ds.clone(),
-        None,
-        base_cfg.clone(),
-        None,
-    )
-    .unwrap();
+    let trainer = |run_dir| {
+        let model = FoloOmniModel::new(mcfg.clone(), &mut Rng::seed(906)).unwrap();
+        OmniTrainer::new_world(model, ds.clone(), None, base_cfg.clone(), run_dir).unwrap()
+    };
+    let mut ref_tr = trainer(None);
     ref_tr.run(None, None).unwrap();
     let ref_bits = tensor_bits_map(&ref_tr.into_model());
 
     // Split run: epoch 0 -> save checkpoint -> resume -> epoch 1.
-    let mut split_tr = OmniTrainer::new_world(
-        FoloOmniModel::new(mcfg, &mut Rng::seed(906)).unwrap(),
-        ds.clone(),
-        None,
-        base_cfg,
-        Some(run_dir.path().to_path_buf()),
-    )
-    .unwrap();
+    let mut split_tr = trainer(Some(run_dir.path().to_path_buf()));
     split_tr.train_epoch(0, None).unwrap().unwrap();
     drop(split_tr);
 
@@ -619,14 +548,7 @@ fn adapt_scope_bitwise_freezes_excluded_params_and_resumes_bit_exactly() {
 
     // Config guards: reject aux_vision co-training with frozen perception scopes, and reject
     // WorldSelfSupervised + BridgesAndHeadOnly when no bridge loss path is active.
-    let no_prior_cfg = OmniModelConfig::new(
-        OmniScale::TinyTest,
-        [32, 32],
-        4,
-        2,
-        WorldActionConfig::Discrete { num_actions: 9 },
-    )
-    .with_object_prior(false);
+    let no_prior_cfg = crate::common::tiny_disc_cfg([32, 32], 4, 2, 9).with_object_prior(false);
     let mut bad_ws = OmniTrainConfig {
         mode: OmniTrainMode::WorldSelfSupervised,
         adapt_scope: OmniAdaptScope::BridgesAndHeadOnly,

@@ -7,7 +7,7 @@ use crate::common;
 
 use common::{
     assert_bits_eq, assert_close, assert_named_tensors_close, cont_space, disc_space, make_arena_world_ds,
-    make_test_image, map_err, perturb_zero_inits, sample_euler, tiny_arena_model_cfg, to_cpu_f32,
+    make_test_image, map_err, sample_euler, tiny_arena_model_cfg, to_cpu_f32,
 };
 use folo_api::OmniTrainMode;
 use folo_core::rng::Rng;
@@ -44,15 +44,8 @@ fn make_ctx(cfg: &OmniModelConfig, batch: usize, rng: &mut Rng) -> folo_omni::Om
 fn action_prior_head_finite_diff_grad_check_and_zero_leakage() {
     // 1. Discrete ActionPriorHead with spatial memory + past-only history (`context_len = 3`).
     let mut rng = Rng::seed(5101);
-    let disc_cfg = OmniModelConfig::new(
-        OmniScale::TinyTest,
-        [32, 32],
-        3,
-        3,
-        WorldActionConfig::Discrete { num_actions: 5 },
-    )
-    .with_memory_channels(8)
-    .with_action_prior_head(true);
+    let disc_cfg =
+        crate::common::tiny_disc_cfg([32, 32], 3, 3, 5).with_memory_channels(8).with_action_prior_head(true);
     let disc_head = ActionPriorHead::new(&disc_cfg, &mut rng).unwrap();
     let ctx_d = make_ctx(&disc_cfg, 2, &mut rng);
     let mem_d = Tensor::randn([2, 8, 4, 4], 0.0, 0.4, &mut rng);
@@ -238,18 +231,11 @@ fn suffix_only_action_dropout_preserves_past_slots_and_drops_last_slot() {
 #[test]
 fn unconditioned_cfg_bypass_matches_cfg_scale_one_bit_identically() {
     let mut rng = Rng::seed(5201);
-    let cfg = OmniModelConfig::new(
-        OmniScale::TinyTest,
-        [32, 32],
-        3,
-        2,
-        WorldActionConfig::Discrete { num_actions: 4 },
-    )
-    .with_memory_channels(8)
-    .with_reward_done(true)
-    .with_object_prior(true);
-    let model = FoloOmniModel::new(cfg, &mut rng).unwrap();
-    perturb_zero_inits(&model, &mut rng);
+    let cfg = crate::common::tiny_disc_cfg([32, 32], 3, 2, 4)
+        .with_memory_channels(8)
+        .with_reward_done(true)
+        .with_object_prior(true);
+    let model = crate::common::perturbed_model(cfg, &mut rng);
     model.eval();
 
     let frames = [make_test_image(32, 32, 1), make_test_image(32, 32, 2)];
@@ -288,13 +274,7 @@ fn unconditioned_cfg_bypass_matches_cfg_scale_one_bit_identically() {
 fn folo_roundtrip_legacy_and_action_prior_models() {
     // 1. Legacy parity (`action_prior_head = false`): omitted from JSON, no `action_prior.*` tensors.
     let mut rng = Rng::seed(5301);
-    let legacy_cfg = OmniModelConfig::new(
-        OmniScale::TinyTest,
-        [32, 32],
-        2,
-        2,
-        WorldActionConfig::Discrete { num_actions: 4 },
-    );
+    let legacy_cfg = crate::common::tiny_disc_cfg([32, 32], 2, 2, 4);
     assert!(!legacy_cfg.action_prior_head);
     let legacy_json = serde_json::to_string(&legacy_cfg).unwrap();
     assert!(
@@ -370,18 +350,11 @@ fn folo_roundtrip_legacy_and_action_prior_models() {
 #[test]
 fn temporal_detect_anticipate_autonomous_isolates_live_state() {
     let mut rng = Rng::seed(5401);
-    let cfg = OmniModelConfig::new(
-        OmniScale::TinyTest,
-        [32, 32],
-        3,
-        2,
-        WorldActionConfig::Discrete { num_actions: 4 },
-    )
-    .with_memory_channels(8)
-    .with_reward_done(true)
-    .with_action_prior_head(true);
-    let model = FoloOmniModel::new(cfg, &mut rng).unwrap();
-    perturb_zero_inits(&model, &mut rng);
+    let cfg = crate::common::tiny_disc_cfg([32, 32], 3, 2, 4)
+        .with_memory_channels(8)
+        .with_reward_done(true)
+        .with_action_prior_head(true);
+    let model = crate::common::perturbed_model(cfg, &mut rng);
     model.eval();
 
     let mut engine = TemporalDetectEngine::new(model, NmsConfig::default(), 0.5).unwrap();
@@ -439,13 +412,7 @@ fn temporal_detect_anticipate_autonomous_isolates_live_state() {
     assert_eq!(out2.frame_index, 2);
 
     // Explicit `ActionPriorGreedy` on a model without `action_prior_head` returns an error cleanly.
-    let no_ap_cfg = OmniModelConfig::new(
-        OmniScale::TinyTest,
-        [32, 32],
-        3,
-        2,
-        WorldActionConfig::Discrete { num_actions: 4 },
-    );
+    let no_ap_cfg = crate::common::tiny_disc_cfg([32, 32], 3, 2, 4);
     let no_ap_model = FoloOmniModel::new(no_ap_cfg, &mut rng).unwrap();
     let mut no_ap_eng = TemporalDetectEngine::new(no_ap_model, NmsConfig::default(), 0.5).unwrap();
     let _ = no_ap_eng.reset(&f0, 1).unwrap();
@@ -581,6 +548,25 @@ fn action_prior_trains_cleanly_when_object_prior_disabled() {
 fn malformed_folo_rejects_missing_or_misshaped_action_prior_including_ema() {
     use folo_nn::io::safetensors;
 
+    let unpack = |bytes: &[u8]| {
+        let file = safetensors::Container::parse(bytes).unwrap();
+        let tensors: Vec<_> = file
+            .tensors
+            .iter()
+            .map(|ti| (ti.name.clone(), safetensors::decode(ti, file.data(bytes, ti)).unwrap()))
+            .collect();
+        (file.metadata.unwrap(), tensors)
+    };
+    let misshape = |tensors: &[(String, Tensor)], names: &[&str]| {
+        let mut result = tensors.to_vec();
+        for (name, t) in &mut result {
+            if names.contains(&name.as_str()) {
+                *t = Tensor::zeros([1, t.numel()]);
+            }
+        }
+        result
+    };
+
     let mut rng = Rng::seed(5701);
     for (label, action, space, out_name) in [
         (
@@ -602,13 +588,7 @@ fn malformed_folo_rejects_missing_or_misshaped_action_prior_including_ema() {
         let model = FoloOmniModel::new(cfg.clone(), &mut rng).unwrap();
         let meta = OmniWeightsMeta::new(cfg, OdeSolver::Euler, 4, Some(space)).unwrap();
         let valid_bytes = write_omni_weights_to_bytes(&model, &meta, None).unwrap();
-        let parsed = safetensors::Container::parse(&valid_bytes).unwrap();
-        let base_meta = parsed.metadata.clone().unwrap();
-        let base_tensors: Vec<(String, Tensor)> = parsed
-            .tensors
-            .iter()
-            .map(|ti| (ti.name.clone(), safetensors::decode(ti, parsed.data(&valid_bytes, ti)).unwrap()))
-            .collect();
+        let (base_meta, base_tensors) = unpack(&valid_bytes);
 
         let pack = |md: &std::collections::BTreeMap<String, String>, ts: &[(String, Tensor)]| {
             let mut buf = Vec::new();
@@ -626,16 +606,7 @@ fn malformed_folo_rejects_missing_or_misshaped_action_prior_including_ema() {
         assert!(err.contains("action_prior.fc1.weight"), "{label} missing fc1 err: {err}");
 
         // 2. Misshaped output head weight (`logits_out.weight` or `mean_out.weight`) must fail sentinel check.
-        let misshaped_out: Vec<(String, Tensor)> = base_tensors
-            .iter()
-            .map(|(n, t)| {
-                if n == out_name {
-                    (n.clone(), Tensor::zeros([1, t.numel()]))
-                } else {
-                    (n.clone(), t.clone())
-                }
-            })
-            .collect();
+        let misshaped_out = misshape(&base_tensors, &[out_name]);
         let err = load_omni_weights_from_bytes(pack(&base_meta, &misshaped_out))
             .err()
             .expect("misshaped action_prior.out.weight must fail")
@@ -671,25 +642,10 @@ fn malformed_folo_rejects_missing_or_misshaped_action_prior_including_ema() {
         };
         folo_omni::save_omni_checkpoint(&ckpt_path, &parts).unwrap();
         let ckpt_raw = std::fs::read(&ckpt_path).unwrap();
-        let ckpt_c = safetensors::Container::parse(&ckpt_raw).unwrap();
-        let ckpt_md = ckpt_c.metadata.clone().unwrap();
-        let ckpt_tensors: Vec<(String, Tensor)> = ckpt_c
-            .tensors
-            .iter()
-            .map(|ti| (ti.name.clone(), safetensors::decode(ti, ckpt_c.data(&ckpt_raw, ti)).unwrap()))
-            .collect();
+        let (ckpt_md, ckpt_tensors) = unpack(&ckpt_raw);
 
         // 3a. Mismatched `ema.action_prior.fc1.weight` vs live weight fails checkpoint validation.
-        let bad_ema_only: Vec<(String, Tensor)> = ckpt_tensors
-            .iter()
-            .map(|(n, t)| {
-                if n == "ema.action_prior.fc1.weight" {
-                    (n.clone(), Tensor::zeros([1, t.numel()]))
-                } else {
-                    (n.clone(), t.clone())
-                }
-            })
-            .collect();
+        let bad_ema_only = misshape(&ckpt_tensors, &["ema.action_prior.fc1.weight"]);
         let err = load_omni_weights_from_bytes(pack(&ckpt_md, &bad_ema_only))
             .err()
             .expect("misshaped ema.action_prior.fc1.weight must fail")
@@ -698,16 +654,7 @@ fn malformed_folo_rejects_missing_or_misshaped_action_prior_including_ema() {
 
         // 3b. Both live and EMA `action_prior.fc1.weight` misshaped identically: passes
         //     checkpoint::validate shape parity, then rejected by omni sentinel check on EMA.
-        let bad_both: Vec<(String, Tensor)> = ckpt_tensors
-            .iter()
-            .map(|(n, t)| {
-                if n == "action_prior.fc1.weight" || n == "ema.action_prior.fc1.weight" {
-                    (n.clone(), Tensor::zeros([1, t.numel()]))
-                } else {
-                    (n.clone(), t.clone())
-                }
-            })
-            .collect();
+        let bad_both = misshape(&ckpt_tensors, &["action_prior.fc1.weight", "ema.action_prior.fc1.weight"]);
         let err = load_omni_weights_from_bytes(pack(&ckpt_md, &bad_both))
             .err()
             .expect("misshaped live+ema action_prior.fc1.weight must fail")
@@ -724,19 +671,12 @@ fn gpu_forward_plans_alternate_guided_unconditioned_and_autonomous_cleanly() {
     let _lock = common::gpu_plan_lock();
 
     let mut rng = Rng::seed(5801);
-    let cfg = OmniModelConfig::new(
-        OmniScale::TinyTest,
-        [32, 32],
-        3,
-        2,
-        WorldActionConfig::Discrete { num_actions: 4 },
-    )
-    .with_memory_channels(8)
-    .with_reward_done(true)
-    .with_object_prior(true)
-    .with_action_prior_head(true);
-    let mut model = FoloOmniModel::new(cfg, &mut rng).unwrap();
-    perturb_zero_inits(&model, &mut rng);
+    let cfg = crate::common::tiny_disc_cfg([32, 32], 3, 2, 4)
+        .with_memory_channels(8)
+        .with_reward_done(true)
+        .with_object_prior(true)
+        .with_action_prior_head(true);
+    let mut model = crate::common::perturbed_model(cfg, &mut rng);
     model.to_device(dev).unwrap();
     model.eval();
 

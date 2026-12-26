@@ -6,22 +6,18 @@ use folo_api::OmniPlanObjective;
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 use folo_data::Image;
-use folo_data::world::{
-    Action, ActionSpace, DoneFlag, EnvConfig, Environment, StepInfo, StepOut, WorldDataset, create_env,
-};
+use folo_data::world::{Action, ActionSpace, DoneFlag, Environment, StepInfo, StepOut};
 use folo_nn::Module;
 use folo_nn::optim::{AdamW, GradAccumulator, Optimizer, StandardGroups};
 use folo_test_support::TestDir;
-use folo_vision::nms::NmsConfig;
 use folo_world::{
     PlannerConfig, PlannerKind, SymlogTwoHot, WorldActionConfig, WorldValueHead, WorldValueHeadConfig,
 };
 
 use folo_omni::{
     BatchedOmniRolloutEngine, BatchedPriorMode, FoloOmniModel, OmniActorCritic, OmniActorCriticConfig,
-    OmniModelConfig, OmniPlanner, OmniPlannerConfig, OmniRlEpisode, OmniRlFeatureMode, OmniRlTrainConfig,
-    OmniRlTrainer, OmniRolloutEngine, OmniScale, load_omni_actor_critic_from_bytes,
-    write_omni_actor_critic_to_bytes,
+    OmniPlanner, OmniPlannerConfig, OmniRlEpisode, OmniRlFeatureMode, OmniRlTrainConfig, OmniRlTrainer,
+    OmniRolloutEngine, load_omni_actor_critic_from_bytes, write_omni_actor_critic_to_bytes,
 };
 
 use super::{
@@ -38,27 +34,12 @@ fn imagination_rl_convergence_rewarding_action_continuous_and_gpu_amp() {
     let ds = make_arena_world_ds(&dir, 4, 12, false, 42);
     let mcfg = tiny_arena_model_cfg(2, 0);
     let mut rng = Rng::seed(7);
-    let model = FoloOmniModel::new(mcfg.clone(), &mut rng).unwrap();
-    perturb_zero_inits(&model, &mut rng);
+    let model = crate::common::perturbed_model(mcfg.clone(), &mut rng);
     let ac_cfg = small_ac_cfg(&mcfg, 32, 2, 2, 31);
-    let train_cfg = OmniRlTrainConfig::default()
+    let train_cfg = super::arena_training(OmniRlTrainConfig::default())
         .with_iterations(12)
-        .with_batch_size(4)
-        .with_imagination_horizon(3)
         .with_lrs(3e-3, 3e-3)
         .with_entropy_coef(1e-3)
-        .with_offline_critic_weight(0.5)
-        .with_bc_weight(0.1)
-        .with_objectives(vec![
-            OmniPlanObjective::Approach {
-                actor_class: "player".into(),
-                target_class: "star".into(),
-                weight: 2.0,
-            },
-            OmniPlanObjective::NeuralReward { weight: 1.0 },
-        ])
-        .with_sample(sample_1)
-        .with_nms(NmsConfig { conf: 0.05, ..NmsConfig::default() })
         .with_seed(123);
     let mut trainer = OmniRlTrainer::new(model, ac_cfg.clone(), train_cfg, ds.as_ref()).unwrap();
     let rep = trainer.train().unwrap();
@@ -72,22 +53,10 @@ fn imagination_rl_convergence_rewarding_action_continuous_and_gpu_amp() {
     );
     assert!(rep.critic_losses[9..].iter().sum::<f32>() < rep.critic_losses[..3].iter().sum::<f32>());
 
-    let mut env = create_env(
-        "arena",
-        EnvConfig { resolution: [32, 32], fps: 15.0, max_steps: 8, continuous: Some(false) },
-    )
-    .unwrap();
+    let mut env = super::arena_env(32, 8);
     assert_eq!(trainer.collect_env_episodes(env.as_mut(), 2, 6, false, None).unwrap().total_pool_episodes, 6);
     let pcfg = OmniPlannerConfig::new(
-        PlannerConfig {
-            kind: PlannerKind::Cem,
-            horizon: 2,
-            num_samples: 4,
-            num_elites: 2,
-            iterations: 1,
-            seed: 5,
-            ..Default::default()
-        },
+        PlannerConfig::cem(2, 4, 2, 1).with_seed(5),
         vec![OmniPlanObjective::NeuralReward { weight: 1.0 }],
     );
     assert_eq!(
@@ -107,15 +76,7 @@ fn imagination_rl_convergence_rewarding_action_continuous_and_gpu_amp() {
     let rcfg = tiny_disc_cfg([32, 32], 2, 1, 4).with_class_names(vec!["a".into(), "b".into()]);
     let rm = FoloOmniModel::new(rcfg.clone(), &mut Rng::seed(2025)).unwrap();
     wire_reward_favors_action_2(&rm);
-    let ep = OmniRlEpisode {
-        num_frames: 4,
-        frame_shape: [3, 32, 32],
-        frames: vec![0.1f32; 4 * 3 * 32 * 32],
-        actions_discrete: vec![0, 1, 2],
-        actions_continuous: Vec::new(),
-        rewards: None,
-        dones: vec![DoneFlag::Running; 3],
-    };
+    let ep = super::unrewarded_episode(0.1, [0, 1, 2]);
     let sp4 = disc_space(4);
     let ac4 = new_ac(small_ac_cfg(&rcfg, 32, 1, 2, 31), 9);
     let mut tr4 = OmniRlTrainer::from_episodes(
@@ -163,18 +124,9 @@ fn imagination_rl_convergence_rewarding_action_continuous_and_gpu_amp() {
     // 3. Continuous-action RL smoke (CPU + GPU AMP) + Discrete GPU AMP smoke.
     let cdir = TestDir::new("omni-rl-continuous");
     let loaded = make_drive_ds(&cdir, 19);
-    let cmcfg = OmniModelConfig::new(
-        OmniScale::TinyTest,
-        [32, 32],
-        2,
-        2,
-        WorldActionConfig::from_action_space(loaded.train.action_space()).unwrap(),
-    );
-    let mut devs = vec![(Device::Cpu, false)];
-    if let Some(d) = gpu() {
-        devs.push((d, true));
-    }
-    for (dev, amp) in devs {
+    let cmcfg = super::drive_config(&loaded.train);
+    for dev in super::devices() {
+        let amp = !dev.is_cpu();
         let cm = FoloOmniModel::new(cmcfg.clone(), &mut Rng::seed(31)).unwrap();
         perturb_zero_inits(&cm, &mut Rng::seed(32));
         let rep_c = OmniRlTrainer::new(
@@ -194,11 +146,7 @@ fn imagination_rl_convergence_rewarding_action_continuous_and_gpu_amp() {
         .unwrap()
         .train()
         .unwrap();
-        assert!(
-            rep_c.iterations_completed == 4
-                && rep_c.final_critic_loss.is_finite()
-                && rep_c.final_actor_loss.is_finite()
-        );
+        super::assert_finite_training(&rep_c, 4);
     }
     if let Some(dev) = gpu() {
         let gm = FoloOmniModel::new(mcfg, &mut Rng::seed(72)).unwrap();
@@ -219,11 +167,7 @@ fn imagination_rl_convergence_rewarding_action_continuous_and_gpu_amp() {
         .unwrap()
         .train()
         .unwrap();
-        assert!(
-            rep_g.iterations_completed == 4
-                && rep_g.final_critic_loss.is_finite()
-                && rep_g.final_actor_loss.is_finite()
-        );
+        super::assert_finite_training(&rep_g, 4);
     }
 }
 
@@ -241,12 +185,14 @@ fn policy_guided_mpc_legacy_geospatial_q_critic_f16_and_dyna_guidance() {
         },
     ];
 
+    let planner_batches = [
+        (PlannerKind::Cem, 6usize),
+        (PlannerKind::Mppi, 6),
+        (PlannerKind::BeamSearch, 8),
+        (PlannerKind::BeamSearch, 2),
+    ];
     // 1. GeoSpatial + SimNorm + Q-Critic across CEM, MPPI, BeamSearch (in-place + chunked), Exhaustive on CPU & GPU.
-    let mut devs = vec![Device::Cpu];
-    if let Some(d) = gpu() {
-        devs.push(d);
-    }
-    for dev in devs {
+    for dev in super::devices() {
         let mut model = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 8, 2101);
         model.to_device(dev).unwrap();
         model.eval();
@@ -260,12 +206,7 @@ fn policy_guided_mpc_legacy_geospatial_q_critic_f16_and_dyna_guidance() {
         ac.eval();
 
         for fast_rl in [false, true] {
-            for (kind, bs) in [
-                (PlannerKind::Cem, 6usize),
-                (PlannerKind::Mppi, 6),
-                (PlannerKind::BeamSearch, 8),
-                (PlannerKind::BeamSearch, 2),
-            ] {
+            for (kind, bs) in planner_batches {
                 let pcfg = OmniPlannerConfig::new(
                     PlannerConfig {
                         kind,
@@ -345,12 +286,7 @@ fn policy_guided_mpc_legacy_geospatial_q_critic_f16_and_dyna_guidance() {
     assert!(!cont_ac.config().use_q_critic && cont_ac.config().feature_mode == OmniRlFeatureMode::GeoSpatial);
     let mut single_c = OmniRolloutEngine::new(cont_m.clone_weights().unwrap(), sample_1, 1).unwrap();
     single_c.reset_frames(&frames, Some(1)).unwrap();
-    for (kind, bs) in [
-        (PlannerKind::Cem, 6usize),
-        (PlannerKind::Mppi, 6),
-        (PlannerKind::BeamSearch, 8),
-        (PlannerKind::BeamSearch, 2),
-    ] {
+    for (kind, bs) in planner_batches {
         let pcfg = OmniPlannerConfig::new(
             PlannerConfig {
                 kind,
@@ -483,14 +419,7 @@ fn policy_guided_mpc_legacy_geospatial_q_critic_f16_and_dyna_guidance() {
             Box::new(RecEnv { inner: self.inner.clone_box(), taken: self.taken.clone() })
         }
     }
-    let mut rec = RecEnv {
-        inner: create_env(
-            "arena",
-            EnvConfig { resolution: [32, 32], fps: 15.0, max_steps: 4, continuous: Some(false) },
-        )
-        .unwrap(),
-        taken: Vec::new(),
-    };
+    let mut rec = RecEnv { inner: super::arena_env(32, 4), taken: Vec::new() };
     let seed_ep = OmniRlEpisode {
         num_frames: 2,
         frame_shape: [3, 32, 32],
@@ -514,15 +443,7 @@ fn policy_guided_mpc_legacy_geospatial_q_critic_f16_and_dyna_guidance() {
     )
     .unwrap();
     let pcfg_g = OmniPlannerConfig::new(
-        PlannerConfig {
-            kind: PlannerKind::Cem,
-            horizon: 1,
-            num_samples: 4,
-            num_elites: 2,
-            iterations: 1,
-            seed: 77,
-            ..Default::default()
-        },
+        PlannerConfig::cem(1, 4, 2, 1).with_seed(77),
         vec![OmniPlanObjective::NeuralReward { weight: 1.0 }],
     )
     .with_policy_prior_fraction(1.0)

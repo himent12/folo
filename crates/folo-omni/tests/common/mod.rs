@@ -9,8 +9,11 @@ use folo_data::Image;
 use folo_data::world::{
     ActionSpace, WorldDataset, WorldSynthConfig, env_entity_classes, open_world, write_world_synth,
 };
-use folo_nn::{Module, NamedTensor};
+use folo_nn::io::{CustomMetadata, FileKind, FileMetadata, write_weights_any};
+use folo_nn::{Module, NamedTensor, TensorKind};
+use folo_omni::{OmniWeightsMeta, omni_task_kind};
 use folo_test_support::TestDir;
+use folo_vision::nms::Detection;
 use folo_world::{OdeSolver, SampleConfig, SymlogTwoHot, WorldActionConfig, WorldVae, WorldVaeConfig};
 
 use folo_omni::{
@@ -143,6 +146,13 @@ pub fn perturb_zero_inits(model: &FoloOmniModel, rng: &mut Rng) {
     }
 }
 
+/// Keep model initialization and perturbation on the same RNG stream as the test inputs.
+pub fn perturbed_model(cfg: OmniModelConfig, rng: &mut Rng) -> FoloOmniModel {
+    let model = FoloOmniModel::new(cfg, rng).unwrap();
+    perturb_zero_inits(&model, rng);
+    model
+}
+
 pub fn make_test_image(w: u32, h: u32, phase: u8) -> Image {
     let mut data = Vec::with_capacity((w * h * 3) as usize);
     for y in 0..h {
@@ -258,8 +268,7 @@ pub fn make_tiny_model(
         .with_object_prior(true)
         .with_predictive_fusion(true)
         .with_o2o_head(o2o_head);
-    let model = FoloOmniModel::new(cfg, &mut rng).unwrap();
-    perturb_zero_inits(&model, &mut rng);
+    let model = perturbed_model(cfg, &mut rng);
     model.eval();
     model
 }
@@ -267,20 +276,13 @@ pub fn make_tiny_model(
 pub fn make_tiny_latent_model(seed: u64) -> LatentOmniModel {
     let mut rng = Rng::seed(seed);
     let vae = WorldVae::new(WorldVaeConfig::new(4, 4).with_base_channels(8), &mut rng).unwrap();
-    let cfg = OmniModelConfig::new(
-        OmniScale::TinyTest,
-        [128, 128],
-        3,
-        2,
-        WorldActionConfig::Discrete { num_actions: 4 },
-    )
-    .with_class_names(vec!["actor".into(), "target".into(), "hazard".into()])
-    .with_latent(4, 4)
-    .with_memory_channels(8)
-    .with_reward_done(true)
-    .with_object_prior(true);
-    let omni = FoloOmniModel::new(cfg, &mut rng).unwrap();
-    perturb_zero_inits(&omni, &mut rng);
+    let cfg = tiny_disc_cfg([128, 128], 3, 2, 4)
+        .with_class_names(vec!["actor".into(), "target".into(), "hazard".into()])
+        .with_latent(4, 4)
+        .with_memory_channels(8)
+        .with_reward_done(true)
+        .with_object_prior(true);
+    let omni = perturbed_model(cfg, &mut rng);
     let latent = LatentOmniModel::new(omni, vae).unwrap();
     latent.eval();
     latent
@@ -292,15 +294,9 @@ pub fn arena_classes() -> Vec<String> {
 
 pub fn tiny_arena_model_cfg(context_len: usize, memory_channels: usize) -> OmniModelConfig {
     let classes = arena_classes();
-    OmniModelConfig::new(
-        OmniScale::TinyTest,
-        [32, 32],
-        classes.len(),
-        context_len,
-        WorldActionConfig::Discrete { num_actions: 9 },
-    )
-    .with_class_names(classes)
-    .with_memory_channels(memory_channels)
+    tiny_disc_cfg([32, 32], classes.len(), context_len, 9)
+        .with_class_names(classes)
+        .with_memory_channels(memory_channels)
 }
 
 pub fn make_tiny_arena_model(seed: u64, context_len: usize) -> FoloOmniModel {
@@ -321,16 +317,61 @@ pub fn make_arena_world_ds(
     include_boxes: bool,
     seed: u64,
 ) -> Arc<dyn WorldDataset> {
-    let cfg = WorldSynthConfig {
+    Arc::new(write_arena(dir, episodes, 0.0, [32, 32], max_steps, include_boxes, seed).train)
+}
+
+/// Write a seeded arena split at the requested resolution and reopen it for training.
+pub fn write_arena(
+    dir: &TestDir,
+    episodes: usize,
+    val_fraction: f32,
+    resolution: [u32; 2],
+    max_steps: u32,
+    include_boxes: bool,
+    seed: u64,
+) -> folo_data::world::LoadedWorldDataset {
+    let synth_cfg = WorldSynthConfig {
         environment: "arena".into(),
         episodes,
-        val_fraction: 0.0,
-        resolution: [32, 32],
+        val_fraction,
+        resolution,
         max_steps,
         seed,
         include_boxes,
         ..WorldSynthConfig::default()
     };
-    write_world_synth(&cfg, dir.path()).expect("write synthetic arena dataset");
-    Arc::new(open_world(dir.path()).expect("open synthetic arena dataset").train)
+    write_world_synth(&synth_cfg, dir.path()).expect("write synthetic arena dataset");
+    open_world(dir.path()).expect("open synthetic arena dataset")
+}
+
+struct DummyMapModule(Vec<(String, Tensor)>);
+impl Module for DummyMapModule {
+    fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) {
+        for (name, tensor) in &self.0 {
+            f(name, tensor, TensorKind::Parameter);
+        }
+    }
+}
+
+/// Write deliberately incomplete or malformed test weights without constructing a model.
+pub fn write_raw_omni_bytes(meta: &OmniWeightsMeta, tensors: Vec<(String, Tensor)>) -> Vec<u8> {
+    let fm = FileMetadata::from(
+        CustomMetadata::new(omni_task_kind(), FileKind::Weights, meta.model.scale.as_str(), meta).unwrap(),
+    );
+    let mut buf = Vec::new();
+    write_weights_any(&mut buf, &fm, &DummyMapModule(tensors)).unwrap();
+    buf
+}
+
+/// Compare every detection in order, including the exact score and coordinate bits.
+pub fn assert_detections_bits_eq(a: &[Detection], b: &[Detection], label: &str) {
+    assert_eq!(a.len(), b.len(), "{label}: detection count mismatch ({} vs {})", a.len(), b.len());
+    for (i, (da, db)) in a.iter().zip(b).enumerate() {
+        assert_eq!(da.class, db.class, "{label}[{i}]: class mismatch");
+        assert_eq!(da.score.to_bits(), db.score.to_bits(), "{label}[{i}]: score mismatch");
+        assert_eq!(da.bbox.x1.to_bits(), db.bbox.x1.to_bits(), "{label}[{i}]: x1 mismatch");
+        assert_eq!(da.bbox.y1.to_bits(), db.bbox.y1.to_bits(), "{label}[{i}]: y1 mismatch");
+        assert_eq!(da.bbox.x2.to_bits(), db.bbox.x2.to_bits(), "{label}[{i}]: x2 mismatch");
+        assert_eq!(da.bbox.y2.to_bits(), db.bbox.y2.to_bits(), "{label}[{i}]: y2 mismatch");
+    }
 }

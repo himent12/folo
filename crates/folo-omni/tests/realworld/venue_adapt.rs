@@ -13,10 +13,12 @@ use folo_omni::{
     VenueColorCalibrator, VenueColorProfile, adapt_group_norm_affine,
 };
 use folo_vision::model::HeadMode;
-use folo_vision::nms::{Detection, NmsConfig};
+use folo_vision::nms::NmsConfig;
 use folo_world::WorldActionConfig;
 
-use common::{gpu, make_test_image, make_tiny_latent_model, make_tiny_model, to_cpu_f32};
+use common::{
+    assert_detections_bits_eq, gpu, make_test_image, make_tiny_latent_model, make_tiny_model, to_cpu_f32,
+};
 
 fn snapshot_all_bits(m: &dyn Module) -> Vec<(String, Vec<u32>)> {
     m.named_parameters()
@@ -38,18 +40,6 @@ fn is_target_gn_param(name: &str, adapt_dynamics: bool) -> bool {
     let parent = name.rsplit_once('.').map_or("", |(p, _)| p);
     let leaf = parent.rsplit('.').next().unwrap_or("");
     matches!(leaf, "norm" | "norm1" | "norm2" | "out_norm")
-}
-
-fn assert_detections_bits_eq(a: &[Detection], b: &[Detection], label: &str) {
-    assert_eq!(a.len(), b.len(), "{label}: detection count mismatch ({} vs {})", a.len(), b.len());
-    for (i, (da, db)) in a.iter().zip(b).enumerate() {
-        assert_eq!(da.class, db.class, "{label}[{i}]: class mismatch");
-        assert_eq!(da.score.to_bits(), db.score.to_bits(), "{label}[{i}]: score mismatch");
-        assert_eq!(da.bbox.x1.to_bits(), db.bbox.x1.to_bits(), "{label}[{i}]: x1 mismatch");
-        assert_eq!(da.bbox.y1.to_bits(), db.bbox.y1.to_bits(), "{label}[{i}]: y1 mismatch");
-        assert_eq!(da.bbox.x2.to_bits(), db.bbox.x2.to_bits(), "{label}[{i}]: x2 mismatch");
-        assert_eq!(da.bbox.y2.to_bits(), db.bbox.y2.to_bits(), "{label}[{i}]: y2 mismatch");
-    }
 }
 
 fn make_shifted_warm_dark_image(src: &Image) -> Image {
@@ -472,13 +462,7 @@ fn adapt_works_inside_no_grad_o2o_and_reports_batch_size_invariant_entropy() {
     );
 
     // 3. `HeadMode::O2o` exercises the O2O logit extraction branch cleanly.
-    let mut o2o_cfg = OmniModelConfig::new(
-        OmniScale::TinyTest,
-        [32, 32],
-        3,
-        2,
-        WorldActionConfig::Discrete { num_actions: 4 },
-    );
+    let mut o2o_cfg = crate::common::tiny_disc_cfg([32, 32], 3, 2, 4);
     o2o_cfg.o2o_head = true;
     let mut o2o_model = FoloOmniModel::new(o2o_cfg, &mut Rng::seed(829)).unwrap();
     o2o_model.detect_head.set_head_mode(HeadMode::O2o).unwrap();

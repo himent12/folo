@@ -20,9 +20,10 @@ use folo_omni::{
 };
 
 use super::{
-    assert_all_finite, assert_close, assert_dets_close, boost_cls_bias, clone_eval_on, cont_space, disc_acts,
-    disc_space, gpu, gpu_plan_lock, gpu_supports_f16, make_perturbed_actor_critic, make_test_image,
-    make_tiny_model, neural_obj, perturb_zero_inits, sample_euler, tensor_max_abs, tiny_disc_cfg,
+    assert_all_finite, assert_close, assert_dets_close, assert_temporal_dets, boost_cls_bias, clone_eval_on,
+    cont_space, disc_acts, disc_space, gpu, gpu_plan_lock, gpu_supports_f16, make_perturbed_actor_critic,
+    make_test_image, make_tiny_model, neural_obj, perturb_zero_inits, sample_euler, tensor_max_abs,
+    tiny_disc_cfg,
 };
 
 #[test]
@@ -248,22 +249,11 @@ fn unified_mixed_policy_mpc_parity_chunks_fast_rl_and_gpu_replays() {
     let mut gac = ac.clone_weights().unwrap();
     gac.to_device(dev).unwrap();
     gac.eval();
-    let cem_cfg = OmniPlannerConfig::new(
-        PlannerConfig {
-            kind: PlannerKind::Cem,
-            horizon: 3,
-            num_samples: 8,
-            num_elites: 2,
-            iterations: 2,
-            seed: 71,
-            ..PlannerConfig::default()
-        },
-        objectives,
-    )
-    .with_nms(nms)
-    .with_policy_prior_fraction(0.25)
-    .with_fast_future_prior(true)
-    .with_fast_future_rl_features(true);
+    let cem_cfg = OmniPlannerConfig::new(PlannerConfig::cem(3, 8, 2, 2).with_seed(71), objectives)
+        .with_nms(nms)
+        .with_policy_prior_fraction(0.25)
+        .with_fast_future_prior(true)
+        .with_fast_future_rl_features(true);
     let mut gpu_cem = OmniPlanner::new(clone_eval_on(&model, dev, DType::F32), sample_cfg, space, cem_cfg)
         .unwrap()
         .with_actor_critic(gac)
@@ -400,10 +390,7 @@ fn future_pyramid_reuse_prev_n3_separation_tag_auth_and_gpu_replays() {
     // 3. GPU F32 & F16 100% dynamics + perception replays across steps & select_branches.
     let Some(dev) = gpu() else { return };
     let _gpu_guard = gpu_plan_lock();
-    for dt in [DType::F32, DType::F16] {
-        if dt == DType::F16 && !gpu_supports_f16(dev) {
-            continue;
-        }
+    for dt in super::gpu_dtypes(dev) {
         let mut g_fp = BatchedOmniRolloutEngine::new(clone_eval_on(&model, dev, dt), scfg, B, 99)
             .unwrap()
             .with_prior_mode(BatchedPriorMode::FuturePyramidReuse);
@@ -473,14 +460,7 @@ fn temporal_detect_emit_reward_done_false_parity_and_gpu_f32_f16_replays() {
                         && of.done_prob.is_none()
                         && of.used_prior == oo.used_prior
                 );
-                assert_dets_close(&of.detections, &oo.detections, 0.0, 0.0, "step dets");
-                assert_dets_close(
-                    &of.anticipated_detections,
-                    &oo.anticipated_detections,
-                    0.0,
-                    0.0,
-                    "step ant",
-                );
+                assert_temporal_dets(&of, &oo, 0.0, 0.0, "step");
                 assert_close(
                     &off.pending_prior().unwrap().f3,
                     &on.pending_prior().unwrap().f3,
@@ -535,14 +515,7 @@ fn temporal_detect_emit_reward_done_false_parity_and_gpu_f32_f16_replays() {
                 gd_off.detect_next(&frames[i + 1], Some(a)).unwrap(),
             );
             assert!(oo.reward.is_some() && of.reward.is_none() && of.used_prior == oo.used_prior);
-            assert_dets_close(&of.detections, &oo.detections, stol, btol, "gpu rd=off dets");
-            assert_dets_close(
-                &of.anticipated_detections,
-                &oo.anticipated_detections,
-                stol,
-                btol,
-                "gpu rd=off ant",
-            );
+            assert_temporal_dets(&of, &oo, stol, btol, "gpu rd=off");
         }
         assert_eq!((gd_off.plan_replays(), gd_off.plan_refusal()), (3, None));
         gd_off.set_emit_reward_done(true);

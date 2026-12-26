@@ -10,9 +10,7 @@ use folo_data::world::{Action, ActionSpace, DoneFlag, EnvConfig, create_env};
 use folo_nn::Module;
 use folo_test_support::TestDir;
 use folo_vision::nms::NmsConfig;
-use folo_world::{
-    PlannerConfig, PlannerKind, SymlogTwoHot, WorldActionConfig, WorldVae, WorldVaeConfig, symlog_f32,
-};
+use folo_world::{PlannerConfig, SymlogTwoHot, WorldActionConfig, WorldVae, WorldVaeConfig, symlog_f32};
 
 use folo_omni::rl::simnorm;
 use folo_omni::{
@@ -37,18 +35,13 @@ fn latent_device_transfer_f16_frozen_wm_offline_grounding_and_dyna_resize() {
     let dir = TestDir::new("omni-rl-latent-device");
     let ds = make_arena_world_ds(&dir, 2, 4, false, 101);
     let classes = super::common::arena_classes();
-    let mut devs = vec![Device::Cpu];
-    if let Some(d) = gpu() {
-        devs.push(d);
-    }
-    for dev in devs {
+    for dev in super::devices() {
         let mut rng = Rng::seed(202);
         let vae = WorldVae::new(WorldVaeConfig::new(4, 4).with_base_channels(8), &mut rng).unwrap();
         let mcfg = tiny_disc_cfg([128, 128], classes.len(), 2, 9)
             .with_class_names(classes.clone())
             .with_latent(4, 4);
-        let omni = FoloOmniModel::new(mcfg.clone(), &mut rng).unwrap();
-        perturb_zero_inits(&omni, &mut rng);
+        let omni = crate::common::perturbed_model(mcfg.clone(), &mut rng);
         let ac = new_ac(small_ac_cfg(&mcfg, 24, 1, 2, 21), 203);
         let mut tr = OmniRlTrainer::with_actor_critic(
             LatentOmniModel::new(omni, vae).unwrap(),
@@ -70,11 +63,7 @@ fn latent_device_transfer_f16_frozen_wm_offline_grounding_and_dyna_resize() {
                 && !tr.world_model().is_training()
         );
         let rep = tr.train().unwrap();
-        assert!(
-            rep.iterations_completed == 2
-                && rep.final_critic_loss.is_finite()
-                && rep.final_actor_loss.is_finite()
-        );
+        super::assert_finite_training(&rep, 2);
     }
 
     // 2. Offline critic grounding applies exact ObjectAwareBranchScorer reward scale (10x) & unrewarded object objectives.
@@ -171,24 +160,9 @@ fn latent_device_transfer_f16_frozen_wm_offline_grounding_and_dyna_resize() {
         tr.collect_env_episodes(wrong_env.as_mut(), 1, 3, true, None),
         Err(OmniError::Invalid(_))
     ));
-    let mut hi_env = create_env(
-        "arena",
-        EnvConfig { resolution: [64, 64], fps: 15.0, max_steps: 6, continuous: Some(false) },
-    )
-    .unwrap();
+    let mut hi_env = super::arena_env(64, 6);
     assert_eq!(tr.collect_env_episodes(hi_env.as_mut(), 1, 4, false, None).unwrap().episodes_collected, 1);
-    let pcfg = OmniPlannerConfig::new(
-        PlannerConfig {
-            kind: PlannerKind::Cem,
-            horizon: 1,
-            num_samples: 3,
-            num_elites: 1,
-            iterations: 1,
-            seed: 5,
-            ..Default::default()
-        },
-        neural_obj(),
-    );
+    let pcfg = OmniPlannerConfig::new(PlannerConfig::cem(1, 3, 1, 1).with_seed(5), neural_obj());
     assert_eq!(
         tr.collect_env_episodes(hi_env.as_mut(), 1, 3, true, Some(&pcfg)).unwrap().total_pool_episodes,
         4
@@ -204,8 +178,7 @@ fn latent_device_transfer_f16_frozen_wm_offline_grounding_and_dyna_resize() {
         let fep = make_synthetic_episode(4, 3, 0.2);
         for (geo_q, use_fp) in [(false, false), (false, true), (true, false), (true, true)] {
             let mut rng = Rng::seed(9101);
-            let mut m = FoloOmniModel::new(fmcfg.clone(), &mut rng).unwrap();
-            perturb_zero_inits(&m, &mut rng);
+            let mut m = crate::common::perturbed_model(fmcfg.clone(), &mut rng);
             m.to_dtype(DType::F16).unwrap();
             let ac_c = if geo_q {
                 small_sota_ac_cfg(&fmcfg, 24, 1, 2, 21).with_simnorm_groups(4)
@@ -229,11 +202,7 @@ fn latent_device_transfer_f16_frozen_wm_offline_grounding_and_dyna_resize() {
             .unwrap()
             .train()
             .unwrap();
-            assert!(
-                rep.iterations_completed == 2
-                    && rep.final_critic_loss.is_finite()
-                    && rep.final_actor_loss.is_finite()
-            );
+            super::assert_finite_training(&rep, 2);
         }
     }
 }

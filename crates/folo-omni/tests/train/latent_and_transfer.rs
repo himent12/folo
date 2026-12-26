@@ -298,29 +298,19 @@ fn latent_guards_vae_fingerprint_sidecar_rare_class_aux_and_f16_cache() {
     let rem_id = ds.episode_id(1).to_string();
     miss_sc.episodes.remove(&rem_id);
     assert!(lat_cached(&model, &vae_a, Some(miss_sc.clone()), None).is_err());
-    assert!(
+    let with_sidecar = |boxes, ids| {
         OmniTrainer::new_latent(
             model.clone_weights().unwrap(),
             vae_a.clone_weights().unwrap(),
-            wrap_world(ds.clone(), Some(miss_sc), None, None),
+            wrap_world(ds.clone(), Some(boxes), ids, None),
             None,
             tcfg.clone(),
-            None
+            None,
         )
-        .is_err()
-    );
+    };
+    assert!(with_sidecar(miss_sc, None).is_err());
     let dup_id = ds.episode_id(0).to_string();
-    assert!(
-        OmniTrainer::new_latent(
-            model.clone_weights().unwrap(),
-            vae_a.clone_weights().unwrap(),
-            wrap_world(ds.clone(), Some(sidecar.clone()), Some(vec![dup_id.clone(), dup_id]), None),
-            None,
-            tcfg.clone(),
-            None
-        )
-        .is_err()
-    );
+    assert!(with_sidecar(sidecar.clone(), Some(vec![dup_id.clone(), dup_id])).is_err());
     let mut bg_sc = sidecar;
     bg_sc.episodes.insert(rem_id, vec![Vec::new(); ds.episode_len(1)]);
     assert!(lat_cached(&model, &vae_a, Some(bg_sc), None).is_ok());

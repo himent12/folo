@@ -31,28 +31,26 @@ fn dfl_margin_gpu_fused_vs_host_parity_subcell_unexpanded_and_stal_fused() {
     let o2o_box_c = Tensor::randn([b, 4 * reg_max, num_anchors], 0.0, 0.5, &mut rng);
     let o2o_cls_c = Tensor::randn([b, nc, num_anchors], -1.0, 0.5, &mut rng);
 
-    let mk_head = |bx: Tensor, cl: Tensor, iou: Tensor, ob: Tensor, oc: Tensor| HeadOutputV2 {
-        box_raw: bx,
-        cls_raw: cl,
-        iou_raw: Some(iou),
-        aux_box_raw: Vec::new(),
-        mode: HeadMode::O2m,
-        o2o: Some((ob, oc)),
-        anchors: anchors.clone(),
-        reg_max,
-        num_classes: nc,
+    // Every loss needs independent gradient leaves, even when sharing the same input data.
+    let mk_head = |device: Device| {
+        let leaf = |t: &Tensor| t.detach().to_device(device).unwrap().requires_grad_();
+        HeadOutputV2 {
+            box_raw: leaf(&box_c),
+            cls_raw: leaf(&cls_c),
+            iou_raw: Some(leaf(&iou_c)),
+            aux_box_raw: Vec::new(),
+            mode: HeadMode::O2m,
+            o2o: Some((leaf(&o2o_box_c), leaf(&o2o_cls_c))),
+            anchors: anchors.clone(),
+            reg_max,
+            num_classes: nc,
+        }
     };
     let mut obj_cfg =
         OmniObjectiveConfig { iou_loss_weight: 0.25, subcell_weight: 0.0, ..Default::default() };
     obj_cfg.loss_cfg.reg_max = reg_max;
 
-    let h_cpu = mk_head(
-        box_c.detach().requires_grad_(),
-        cls_c.detach().requires_grad_(),
-        iou_c.detach().requires_grad_(),
-        o2o_box_c.detach().requires_grad_(),
-        o2o_cls_c.detach().requires_grad_(),
-    );
+    let h_cpu = mk_head(Device::Cpu);
     let base_cpu = compute_head_detection_loss(&h_cpu, &targets, &obj_cfg, 0.5).unwrap();
     assert!(base_cpu.known_finite);
     let base_val = base_cpu.tensor.item::<f32>().unwrap();
@@ -80,21 +78,8 @@ fn dfl_margin_gpu_fused_vs_host_parity_subcell_unexpanded_and_stal_fused() {
         return;
     }
     let Ok(gpu_dev) = folo_gpu::init() else { return };
-    let to_gpu_req = |t: &Tensor| t.detach().to_device(gpu_dev).unwrap().requires_grad_();
-    let h_gpu_fused = mk_head(
-        to_gpu_req(&box_c),
-        to_gpu_req(&cls_c),
-        to_gpu_req(&iou_c),
-        to_gpu_req(&o2o_box_c),
-        to_gpu_req(&o2o_cls_c),
-    );
-    let h_gpu_host = mk_head(
-        to_gpu_req(&box_c),
-        to_gpu_req(&cls_c),
-        to_gpu_req(&iou_c),
-        to_gpu_req(&o2o_box_c),
-        to_gpu_req(&o2o_cls_c),
-    );
+    let h_gpu_fused = mk_head(gpu_dev);
+    let h_gpu_host = mk_head(gpu_dev);
     let caps = ctx.caps();
     let max_sb = caps.max_buffer_size.min(caps.max_storage_buffer_binding_size);
     assert!(head_gpu_fused_supported(
@@ -131,20 +116,17 @@ fn dfl_margin_gpu_fused_vs_host_parity_subcell_unexpanded_and_stal_fused() {
         ("o2o_box", &h_gpu_fused.o2o.as_ref().unwrap().0, &h_gpu_host.o2o.as_ref().unwrap().0),
         ("o2o_cls", &h_gpu_fused.o2o.as_ref().unwrap().1, &h_gpu_host.o2o.as_ref().unwrap().1),
     ] {
-        let a = fg
-            .get(ft)
-            .unwrap_or_else(|| panic!("missing fused grad for {name}"))
-            .to_device(Device::Cpu)
-            .unwrap()
-            .to_vec::<f32>()
-            .unwrap();
-        let b_v = hg
-            .get(ht)
-            .unwrap_or_else(|| panic!("missing host grad for {name}"))
-            .to_device(Device::Cpu)
-            .unwrap()
-            .to_vec::<f32>()
-            .unwrap();
+        let grad = |grads: &folo_core::Grads, t: &Tensor, source: &str| {
+            grads
+                .get(t)
+                .unwrap_or_else(|| panic!("missing {source} grad for {name}"))
+                .to_device(Device::Cpu)
+                .unwrap()
+                .to_vec::<f32>()
+                .unwrap()
+        };
+        let a = grad(&fg, ft, "fused");
+        let b_v = grad(&hg, ht, "host");
         assert_eq!(a.len(), b_v.len(), "{name} grad len");
         for (i, (&x, &y)) in a.iter().zip(&b_v).enumerate() {
             assert!(
@@ -166,28 +148,16 @@ fn dfl_margin_gpu_fused_vs_host_parity_subcell_unexpanded_and_stal_fused() {
         caps.max_workgroup_storage,
         max_sb,
     ));
-    let h_stal_c = mk_head(
-        box_c.detach().requires_grad_(),
-        cls_c.detach().requires_grad_(),
-        iou_c.detach().requires_grad_(),
-        o2o_box_c.detach().requires_grad_(),
-        o2o_cls_c.detach().requires_grad_(),
-    );
-    let h_stal_g = mk_head(
-        to_gpu_req(&box_c),
-        to_gpu_req(&cls_c),
-        to_gpu_req(&iou_c),
-        to_gpu_req(&o2o_box_c),
-        to_gpu_req(&o2o_cls_c),
-    );
-    let sc = compute_heads_detection_losses_batched(&[(&h_stal_c, &targets)], &stal_cfg, 0.25, 0.5)
-        .unwrap()
-        .pop()
-        .unwrap();
-    let sg = compute_heads_detection_losses_batched(&[(&h_stal_g, &targets)], &stal_cfg, 0.25, 0.5)
-        .unwrap()
-        .pop()
-        .unwrap();
+    let h_stal_c = mk_head(Device::Cpu);
+    let h_stal_g = mk_head(gpu_dev);
+    let stal_loss = |head: &HeadOutputV2| {
+        compute_heads_detection_losses_batched(&[(head, &targets)], &stal_cfg, 0.25, 0.5)
+            .unwrap()
+            .pop()
+            .unwrap()
+    };
+    let sc = stal_loss(&h_stal_c);
+    let sg = stal_loss(&h_stal_g);
     assert!(sc.known_finite && sg.known_finite && sg.tensor.requires_grad());
     let scv = sc.tensor.item::<f32>().unwrap();
     let sgv = sg.tensor.to_device(Device::Cpu).unwrap().item::<f32>().unwrap();

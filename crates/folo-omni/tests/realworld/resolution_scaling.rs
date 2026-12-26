@@ -222,10 +222,11 @@ fn latent_d4_pixel_perception_validation_zero_init_detect_and_roundtrip() {
         .with_max_grid_hw(4)
         .with_memory_channels(4);
     let omni = FoloOmniModel::new(cfg.clone(), &mut Rng::seed(911)).unwrap();
-    let vae =
-        WorldVae::new(WorldVaeConfig::new(4, 4).with_base_channels(16).with_groups(8), &mut Rng::seed(912))
-            .unwrap();
-    let latent_model = LatentOmniModel::new(omni, vae).unwrap();
+    let make_vae = || {
+        let cfg = WorldVaeConfig::new(4, 4).with_base_channels(16).with_groups(8);
+        WorldVae::new(cfg, &mut Rng::seed(912)).unwrap()
+    };
+    let latent_model = LatentOmniModel::new(omni, make_vae()).unwrap();
     assert_eq!(latent_model.omni().detect_head.strides, [8, 16, 32]);
 
     // 3. Step-0 zero-init invariant: spatial_delta == 0, cond_delta == 0, and x1_hat == (1 - tau) * c_last.
@@ -309,20 +310,9 @@ fn latent_d4_pixel_perception_validation_zero_init_detect_and_roundtrip() {
 
     let scfg = SampleConfig::new(OdeSolver::Euler, 1).with_deterministic_init(true);
     let img2 = make_rgb_image(128, 96, 3);
-    let mut r_eng = OmniRolloutEngine::new(
-        LatentOmniModel::new(
-            latent_model.omni().clone_weights().unwrap(),
-            WorldVae::new(
-                WorldVaeConfig::new(4, 4).with_base_channels(16).with_groups(8),
-                &mut Rng::seed(912),
-            )
-            .unwrap(),
-        )
-        .unwrap(),
-        scfg,
-        42,
-    )
-    .unwrap();
+    let clone_latent =
+        || LatentOmniModel::new(latent_model.omni().clone_weights().unwrap(), make_vae()).unwrap();
+    let mut r_eng = OmniRolloutEngine::new(clone_latent(), scfg, 42).unwrap();
     r_eng.reset_frames(&[img.clone(), img2.clone()], Some(42)).unwrap();
     let r_step = r_eng.step(&Action::Discrete(1)).unwrap();
     assert_eq!(r_step.frame.dims(), &[1, 3, 96, 128]);
@@ -330,21 +320,7 @@ fn latent_d4_pixel_perception_validation_zero_init_detect_and_roundtrip() {
 
     // Batched rollout: both `broadcast_root` (step 0) and non-broadcast (step 1) must decode
     // perception through RGB (`extract_perception_context_for_model`) without channel mismatch!
-    let mut b_eng = BatchedOmniRolloutEngine::new(
-        LatentOmniModel::new(
-            latent_model.omni().clone_weights().unwrap(),
-            WorldVae::new(
-                WorldVaeConfig::new(4, 4).with_base_channels(16).with_groups(8),
-                &mut Rng::seed(912),
-            )
-            .unwrap(),
-        )
-        .unwrap(),
-        scfg,
-        2,
-        42,
-    )
-    .unwrap();
+    let mut b_eng = BatchedOmniRolloutEngine::new(clone_latent(), scfg, 2, 42).unwrap();
     b_eng.reset_from_rollout_state(r_eng.state()).unwrap();
     let bs0 = b_eng.step_batch(&[Action::Discrete(0), Action::Discrete(1)]).unwrap();
     assert_eq!(bs0.step, 2);
@@ -364,35 +340,15 @@ fn latent_d4_pixel_perception_validation_zero_init_detect_and_roundtrip() {
     //    `future_feat_weight > 0` and succeeds cleanly for `WorldSelfSupervised` with
     //    `object_prior = false, obj_flow_weight = 0, future_feat_weight = 0`.
     let ds_dir = folo_test_support::TestDir::new("res-scaling-latent-pp");
-    folo_data::world::write_world_synth(
-        &folo_data::world::WorldSynthConfig {
-            environment: "arena".into(),
-            episodes: 1,
-            val_fraction: 0.0,
-            resolution: [128, 96],
-            max_steps: 3,
-            seed: 915,
-            include_boxes: false,
-            ..folo_data::world::WorldSynthConfig::default()
-        },
-        ds_dir.path(),
-    )
-    .unwrap();
-    let train_ds: std::sync::Arc<dyn folo_data::world::WorldDataset> =
-        std::sync::Arc::new(folo_data::world::open_world(ds_dir.path()).unwrap().train);
-    let pp_ws_cfg = OmniModelConfig::new(
-        OmniScale::TinyTest,
-        [128, 96],
-        4,
-        2,
-        WorldActionConfig::Discrete { num_actions: 9 },
-    )
-    .with_latent(4, 4)
-    .with_pixel_perception(true)
-    .with_object_prior(false)
-    .with_spd_stem(true)
-    .with_attn_window(4)
-    .with_max_grid_hw(4);
+    let arena = crate::common::write_arena(&ds_dir, 1, 0.0, [128, 96], 3, false, 915);
+    let train_ds: std::sync::Arc<dyn folo_data::world::WorldDataset> = std::sync::Arc::new(arena.train);
+    let pp_ws_cfg = crate::common::tiny_disc_cfg([128, 96], 4, 2, 9)
+        .with_latent(4, 4)
+        .with_pixel_perception(true)
+        .with_object_prior(false)
+        .with_spd_stem(true)
+        .with_attn_window(4)
+        .with_max_grid_hw(4);
     let vae_cfg = WorldVaeConfig::new(4, 4).with_base_channels(16).with_groups(8);
     let vae_tr = WorldVae::new(vae_cfg.clone(), &mut Rng::seed(916)).unwrap();
     let bad_tcfg = OmniTrainConfig {

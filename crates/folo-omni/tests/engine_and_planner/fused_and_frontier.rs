@@ -377,8 +377,7 @@ fn diff_attn_serde_folo_io_windowed_grads_standard_groups_and_gpu_parity() {
     assert!(serde_json::to_string(&diff_cfg).unwrap().contains("\"diff_attn\":true"));
 
     let mut rng = Rng::seed(8301);
-    let model = FoloOmniModel::new(diff_cfg.clone(), &mut rng).unwrap();
-    perturb_zero_inits(&model, &mut rng);
+    let model = crate::common::perturbed_model(diff_cfg.clone(), &mut rng);
 
     // StandardGroups puts DiffMultiHeadAttention `lambda_*`, `q_norm`, `k_norm`, `subln` in `bn` (no decay).
     let sg = StandardGroups::from_module(&model);

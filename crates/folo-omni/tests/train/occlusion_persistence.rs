@@ -199,37 +199,19 @@ fn sustained_occlusion_config_guards_presets_and_resume_compat() {
     tr.run(None, None).unwrap();
     let ckpt = run_dir.path().join("weights").join("last.folo");
 
+    let resume = |cfg| {
+        OmniTrainer::resume_with_config(&ckpt, cfg, ds.clone(), None, Some(run_dir.path().to_path_buf()))
+    };
     let mut bad_prob = tcfg.clone();
     bad_prob.objective.sustained_occlusion_prob = 0.25;
-    assert!(
-        OmniTrainer::resume_with_config(
-            &ckpt,
-            bad_prob,
-            ds.clone(),
-            None,
-            Some(run_dir.path().to_path_buf())
-        )
-        .is_err()
-    );
+    assert!(resume(bad_prob).is_err());
     let mut bad_grad = tcfg.clone();
     bad_grad.objective.temporal_prior_grad = false;
-    assert!(
-        OmniTrainer::resume_with_config(
-            &ckpt,
-            bad_grad,
-            ds.clone(),
-            None,
-            Some(run_dir.path().to_path_buf())
-        )
-        .is_err()
-    );
+    assert!(resume(bad_grad).is_err());
     let mut bad_gap = tcfg.clone();
     bad_gap.objective.memory_gap_steps_max = 8;
-    assert!(
-        OmniTrainer::resume_with_config(&ckpt, bad_gap, ds.clone(), None, Some(run_dir.path().to_path_buf()))
-            .is_err()
-    );
-    OmniTrainer::resume_with_config(&ckpt, tcfg, ds, None, Some(run_dir.path().to_path_buf())).unwrap();
+    assert!(resume(bad_gap).is_err());
+    resume(tcfg).unwrap();
 }
 
 #[test]

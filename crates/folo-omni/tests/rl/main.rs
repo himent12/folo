@@ -19,10 +19,13 @@ pub use common::{
 
 use folo_api::OmniPlanObjective;
 use folo_core::rng::Rng;
-use folo_core::{Tensor, no_grad};
+use folo_core::{Device, Tensor, no_grad};
 use folo_data::world::{DoneFlag, LoadedWorldDataset, WorldSynthConfig, open_world, write_world_synth};
+use folo_data::world::{EnvConfig, Environment, WorldDataset, create_env};
 use folo_nn::Module;
+use folo_omni::{OmniModelConfig, OmniRlTrainConfig, OmniRlTrainReport, OmniScale};
 use folo_test_support::TestDir;
+use folo_vision::nms::NmsConfig;
 use folo_world::{SampleConfig, WorldActionConfig, symlog_f32};
 
 use folo_omni::{
@@ -207,5 +210,59 @@ pub fn perturb_critic_out_weights(m: &dyn Module, std: f32, rng: &mut Rng) {
         if nt.name.ends_with(".out.weight") {
             nt.tensor.copy_from(&Tensor::randn(nt.tensor.dims(), 0.0, std, rng)).unwrap();
         }
+    }
+}
+
+fn devices() -> impl Iterator<Item = Device> {
+    std::iter::once(Device::Cpu).chain(gpu())
+}
+
+fn arena_env(side: u32, max_steps: u32) -> Box<dyn Environment> {
+    create_env("arena", EnvConfig { resolution: [side, side], fps: 15.0, max_steps, continuous: Some(false) })
+        .unwrap()
+}
+
+fn drive_config(ds: &dyn WorldDataset) -> OmniModelConfig {
+    OmniModelConfig::new(
+        OmniScale::TinyTest,
+        [32, 32],
+        2,
+        2,
+        WorldActionConfig::from_action_space(ds.action_space()).unwrap(),
+    )
+}
+
+fn arena_training(cfg: OmniRlTrainConfig) -> OmniRlTrainConfig {
+    cfg.with_batch_size(4)
+        .with_imagination_horizon(3)
+        .with_offline_critic_weight(0.5)
+        .with_bc_weight(0.1)
+        .with_objectives(vec![
+            OmniPlanObjective::Approach {
+                actor_class: "player".into(),
+                target_class: "star".into(),
+                weight: 2.0,
+            },
+            OmniPlanObjective::NeuralReward { weight: 1.0 },
+        ])
+        .with_sample(sample_1_det())
+        .with_nms(NmsConfig { conf: 0.05, ..NmsConfig::default() })
+}
+
+fn assert_finite_training(report: &OmniRlTrainReport, iterations: usize) {
+    assert_eq!(report.iterations_completed, iterations);
+    assert!(report.final_critic_loss.is_finite());
+    assert!(report.final_actor_loss.is_finite());
+}
+
+fn unrewarded_episode(value: f32, actions: [u32; 3]) -> OmniRlEpisode {
+    OmniRlEpisode {
+        num_frames: 4,
+        frame_shape: [3, 32, 32],
+        frames: vec![value; 4 * 3 * 32 * 32],
+        actions_discrete: actions.to_vec(),
+        actions_continuous: Vec::new(),
+        rewards: None,
+        dones: vec![DoneFlag::Running; 3],
     }
 }

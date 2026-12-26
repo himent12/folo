@@ -16,6 +16,18 @@ use folo_omni::{
 };
 use folo_world::OdeSolver;
 
+fn assert_finite_grads(model: &FoloOmniModel, loss: &Tensor) {
+    let grads = loss.backward().unwrap();
+    for (name, param) in model.named_parameters() {
+        if let Some(grad) = grads.get(&param) {
+            assert!(
+                to_cpu_f32(grad).iter().all(|v| v.is_finite()),
+                "non-finite MixStyle gradient for {name}"
+            );
+        }
+    }
+}
+
 fn sample_boxes(b: usize) -> Vec<Vec<FrameBox>> {
     (0..b)
         .map(|i| vec![FrameBox { class_id: (i % 2) as u32, cx: 0.45, cy: 0.55, w: 0.25, h: 0.25 }])
@@ -110,63 +122,37 @@ fn omni_objective_mix_style_training_only_bit_identity_and_latent_support() {
     //    eval mode skips MixStyle bit-identically, and prob == 0.0 is bit-identical across runs.
     let mut rng = Rng::seed(7101);
     let model =
-        FoloOmniModel::new(tiny_cfg(32, 32, 2, 2).with_normalize_scene_prior(true), &mut rng).unwrap();
-    perturb_zero_inits(&model, &mut rng);
+        crate::common::perturbed_model(tiny_cfg(32, 32, 2, 2).with_normalize_scene_prior(true), &mut rng);
 
     let x1 = Tensor::randn([2, 3, 32, 32], 0.0, 0.7, &mut rng);
     let ctx = Tensor::randn([2, 6, 32, 32], 0.0, 0.7, &mut rng);
     let act = Tensor::from_slice(&[1u32, 2], [2]).unwrap();
     let boxes = sample_boxes(2);
 
+    let step = |obj: &OmniObjective, m: &FoloOmniModel, x: &Tensor, context: &Tensor, seed| {
+        obj.compute_joint_step(
+            m,
+            None,
+            x,
+            context,
+            &act,
+            None,
+            None,
+            Some(&boxes),
+            None,
+            None,
+            &mut Rng::seed(seed),
+        )
+        .unwrap()
+        .0
+    };
     model.train();
-    let (l_off_a, _) = obj_off
-        .compute_joint_step(
-            &model,
-            None,
-            &x1,
-            &ctx,
-            &act,
-            None,
-            None,
-            Some(&boxes),
-            None,
-            None,
-            &mut Rng::seed(900),
-        )
-        .unwrap();
-    let (l_off_b, _) = obj_off
-        .compute_joint_step(
-            &model,
-            None,
-            &x1,
-            &ctx,
-            &act,
-            None,
-            None,
-            Some(&boxes),
-            None,
-            None,
-            &mut Rng::seed(900),
-        )
-        .unwrap();
+    let l_off_a = step(&obj_off, &model, &x1, &ctx, 900);
+    let l_off_b = step(&obj_off, &model, &x1, &ctx, 900);
     assert_eq!(l_off_a.total_value.to_bits(), l_off_b.total_value.to_bits());
     assert_eq!(l_off_a.det.to_bits(), l_off_b.det.to_bits());
 
-    let (l_on, _) = obj_on
-        .compute_joint_step(
-            &model,
-            None,
-            &x1,
-            &ctx,
-            &act,
-            None,
-            None,
-            Some(&boxes),
-            None,
-            None,
-            &mut Rng::seed(900),
-        )
-        .unwrap();
+    let l_on = step(&obj_on, &model, &x1, &ctx, 900);
     assert!(l_on.total_value.is_finite() && l_on.det.is_finite());
     assert!(
         (l_on.det - l_off_a.det).abs() > 1e-5,
@@ -174,47 +160,12 @@ fn omni_objective_mix_style_training_only_bit_identity_and_latent_support() {
         l_off_a.det,
         l_on.det
     );
-    let grads = l_on.total.backward().unwrap();
-    assert!(
-        model
-            .parameters()
-            .iter()
-            .all(|p| grads.get(p).is_none_or(|g| to_cpu_f32(g).iter().all(|v| v.is_finite()))),
-        "all gradients with MixStyle enabled must be finite"
-    );
+    assert_finite_grads(&model, &l_on.total);
 
     // Eval mode: MixStyle MUST NOT run -> exact bit-identity between obj_off and obj_on.
     model.eval();
-    let (l_eval_off, _) = obj_off
-        .compute_joint_step(
-            &model,
-            None,
-            &x1,
-            &ctx,
-            &act,
-            None,
-            None,
-            Some(&boxes),
-            None,
-            None,
-            &mut Rng::seed(901),
-        )
-        .unwrap();
-    let (l_eval_on, _) = obj_on
-        .compute_joint_step(
-            &model,
-            None,
-            &x1,
-            &ctx,
-            &act,
-            None,
-            None,
-            Some(&boxes),
-            None,
-            None,
-            &mut Rng::seed(901),
-        )
-        .unwrap();
+    let l_eval_off = step(&obj_off, &model, &x1, &ctx, 901);
+    let l_eval_on = step(&obj_on, &model, &x1, &ctx, 901);
     assert_eq!(l_eval_off.total_value.to_bits(), l_eval_on.total_value.to_bits());
     assert_eq!(l_eval_off.det.to_bits(), l_eval_on.det.to_bits());
 
@@ -226,44 +177,10 @@ fn omni_objective_mix_style_training_only_bit_identity_and_latent_support() {
     lat_model.train();
     let z1 = Tensor::randn([2, 4, 32, 32], 0.0, 0.8, &mut rng);
     let z_ctx = Tensor::randn([2, 8, 32, 32], 0.0, 0.8, &mut rng);
-    let (lat_off, _) = obj_off
-        .compute_joint_step(
-            &lat_model,
-            None,
-            &z1,
-            &z_ctx,
-            &act,
-            None,
-            None,
-            Some(&boxes),
-            None,
-            None,
-            &mut Rng::seed(902),
-        )
-        .unwrap();
-    let (lat_on, _) = obj_on
-        .compute_joint_step(
-            &lat_model,
-            None,
-            &z1,
-            &z_ctx,
-            &act,
-            None,
-            None,
-            Some(&boxes),
-            None,
-            None,
-            &mut Rng::seed(902),
-        )
-        .unwrap();
+    let lat_off = step(&obj_off, &lat_model, &z1, &z_ctx, 902);
+    let lat_on = step(&obj_on, &lat_model, &z1, &z_ctx, 902);
     assert!(lat_on.total_value.is_finite() && (lat_on.det - lat_off.det).abs() > 1e-5);
-    let lat_grads = lat_on.total.backward().unwrap();
-    assert!(
-        lat_model
-            .parameters()
-            .iter()
-            .all(|p| lat_grads.get(p).is_none_or(|g| to_cpu_f32(g).iter().all(|v| v.is_finite())))
-    );
+    assert_finite_grads(&lat_model, &lat_on.total);
 
     // 3. Pre-PR OmniObjectiveConfig JSON omitting `feature_style_jitter_*` deserializes to valid
     //    defaults (`prob = 0.0`, `alpha = 0.3`) and passes `validate()`.

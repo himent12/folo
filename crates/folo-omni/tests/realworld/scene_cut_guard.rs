@@ -10,17 +10,16 @@ use folo_data::Image;
 use folo_data::world::Action;
 use folo_nn::Module;
 use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
-use folo_vision::nms::{Detection, NmsConfig};
+use folo_vision::nms::NmsConfig;
 use folo_world::WorldActionConfig;
 
 use folo_omni::{
-    FoloOmniModel, OmniActorCritic, OmniModelConfig, OmniReflexRunner, OmniScale, SceneCutGuardConfig,
-    StreamCutGuard, TemporalDetectEngine,
+    OmniActorCritic, OmniReflexRunner, SceneCutGuardConfig, StreamCutGuard, TemporalDetectEngine,
 };
 
 use common::{
-    assert_bits_eq, clone_eval_on, gpu, gpu_plan_lock, make_future_pyramid, make_tiny_latent_model,
-    make_tiny_model, perturb_zero_inits, small_sota_ac_cfg,
+    assert_bits_eq, assert_detections_bits_eq, clone_eval_on, gpu, gpu_plan_lock, make_future_pyramid,
+    make_tiny_latent_model, make_tiny_model, small_sota_ac_cfg,
 };
 
 /// Build a smooth dark-blue moving-box scene (Scene A) at `(w, h)` for step `step`.
@@ -44,18 +43,6 @@ fn scene_c_frame(w: u32, h: u32) -> Image {
     let mut img = Image::new(w, h, [235, 245, 235]);
     img.fill_rect(4, 4, (w as i64) - 4, (h as i64) - 4, [225, 250, 230]);
     img
-}
-
-fn assert_detections_bit_identical(a: &[Detection], b: &[Detection], label: &str) {
-    assert_eq!(a.len(), b.len(), "{label}: detection count mismatch ({} vs {})", a.len(), b.len());
-    for (i, (da, db)) in a.iter().zip(b).enumerate() {
-        assert_eq!(da.class, db.class, "{label}[{i}]: class mismatch");
-        assert_eq!(da.score.to_bits(), db.score.to_bits(), "{label}[{i}]: score bits mismatch");
-        assert_eq!(da.bbox.x1.to_bits(), db.bbox.x1.to_bits(), "{label}[{i}]: x1 bits mismatch");
-        assert_eq!(da.bbox.y1.to_bits(), db.bbox.y1.to_bits(), "{label}[{i}]: y1 bits mismatch");
-        assert_eq!(da.bbox.x2.to_bits(), db.bbox.x2.to_bits(), "{label}[{i}]: x2 bits mismatch");
-        assert_eq!(da.bbox.y2.to_bits(), db.bbox.y2.to_bits(), "{label}[{i}]: y2 bits mismatch");
-    }
 }
 
 fn test_nms() -> NmsConfig {
@@ -126,8 +113,8 @@ fn temporal_detect_disabled_default_and_enabled_cut_matches_fresh_reset() {
     let o_def0 = eng_default.reset(&f0, 77).unwrap();
     let o_dis0 = eng_disabled.reset(&f0, 77).unwrap();
     let o_grd0 = eng_guarded.reset(&f0, 77).unwrap();
-    assert_detections_bit_identical(&o_def0.detections, &o_dis0.detections, "frame0 disabled");
-    assert_detections_bit_identical(&o_def0.detections, &o_grd0.detections, "frame0 guarded");
+    assert_detections_bits_eq(&o_def0.detections, &o_dis0.detections, "frame0 disabled");
+    assert_detections_bits_eq(&o_def0.detections, &o_grd0.detections, "frame0 guarded");
     assert_eq!(eng_guarded.scene_cut_count(), 0);
     assert!(eng_guarded.last_scene_cut().is_none());
 
@@ -138,8 +125,8 @@ fn temporal_detect_disabled_default_and_enabled_cut_matches_fresh_reset() {
         let ox = eng_disabled.detect_next(&f, Some(&a)).unwrap();
         let og = eng_guarded.detect_next(&f, Some(&a)).unwrap();
         assert!(og.used_prior);
-        assert_detections_bit_identical(&od.detections, &ox.detections, "smooth disabled");
-        assert_detections_bit_identical(&od.detections, &og.detections, "smooth guarded");
+        assert_detections_bits_eq(&od.detections, &ox.detections, "smooth disabled");
+        assert_detections_bits_eq(&od.detections, &og.detections, "smooth guarded");
         assert_eq!(eng_guarded.scene_cut_count(), 0);
         assert!(eng_guarded.last_scene_cut().is_none());
     }
@@ -152,7 +139,7 @@ fn temporal_detect_disabled_default_and_enabled_cut_matches_fresh_reset() {
     let of_cut = eng_fresh.reset(&cut_frame, 77).unwrap();
 
     // Disabled guard matches default bit-identically and records zero cuts.
-    assert_detections_bit_identical(&od_cut.detections, &ox_cut.detections, "cut disabled vs default");
+    assert_detections_bits_eq(&od_cut.detections, &ox_cut.detections, "cut disabled vs default");
     assert_eq!(eng_disabled.scene_cut_count(), 0);
     assert!(eng_disabled.last_scene_cut().is_none());
     assert!(od_cut.used_prior);
@@ -165,8 +152,8 @@ fn temporal_detect_disabled_default_and_enabled_cut_matches_fresh_reset() {
     assert_eq!(ev.frame_index, 4);
     assert!(!ev.resolution_changed);
     assert!(ev.l1_delta >= 0.35 && ev.hist_delta >= 0.45);
-    assert_detections_bit_identical(&og_cut.detections, &of_cut.detections, "post-cut vs fresh reset");
-    assert_detections_bit_identical(
+    assert_detections_bits_eq(&og_cut.detections, &of_cut.detections, "post-cut vs fresh reset");
+    assert_detections_bits_eq(
         &og_cut.anticipated_detections,
         &of_cut.anticipated_detections,
         "post-cut anticipated vs fresh reset",
@@ -179,7 +166,7 @@ fn temporal_detect_disabled_default_and_enabled_cut_matches_fresh_reset() {
     let ant_guarded = eng_guarded.anticipate(&[Action::Discrete(2)]).unwrap();
     let ant_fresh = eng_fresh.anticipate(&[Action::Discrete(2)]).unwrap();
     assert_eq!(ant_guarded.len(), ant_fresh.len());
-    assert_detections_bit_identical(
+    assert_detections_bits_eq(
         &ant_guarded[0].detections,
         &ant_fresh[0].detections,
         "post-cut anticipate vs fresh",
@@ -194,7 +181,7 @@ fn temporal_detect_disabled_default_and_enabled_cut_matches_fresh_reset() {
     assert_eq!(og_next.frame_index, 5);
     assert!(eng_guarded.last_scene_cut().is_none());
     assert_eq!(eng_guarded.scene_cut_count(), 1);
-    assert_detections_bit_identical(&og_next.detections, &of_next.detections, "shot2 frame1 vs fresh");
+    assert_detections_bits_eq(&og_next.detections, &of_next.detections, "shot2 frame1 vs fresh");
 
     // Manual reset clears cut counters and last_scene_cut.
     let reset_out = eng_guarded.reset(&f0, 77).unwrap();
@@ -292,17 +279,9 @@ fn resolution_change_handling_and_transactional_error_safety() {
     //    to a 64x32 model+frame: resets cleanly when reset_on_resolution_change = true!
     let mut rng = Rng::seed(41);
     let m32 = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 4, false, 42);
-    let cfg64 = OmniModelConfig::new(
-        OmniScale::TinyTest,
-        [64, 32],
-        3,
-        2,
-        WorldActionConfig::Discrete { num_actions: 4 },
-    )
-    .with_memory_channels(4)
-    .with_predictive_fusion(true);
-    let m64 = FoloOmniModel::new(cfg64, &mut rng).unwrap();
-    perturb_zero_inits(&m64, &mut rng);
+    let cfg64 =
+        crate::common::tiny_disc_cfg([64, 32], 3, 2, 4).with_memory_channels(4).with_predictive_fusion(true);
+    let m64 = crate::common::perturbed_model(cfg64, &mut rng);
     m64.eval();
 
     let prior32 = make_future_pyramid(1, 32, 32, 0.25, &mut rng);
@@ -329,7 +308,7 @@ fn resolution_change_handling_and_transactional_error_safety() {
 
     let mut runner_fresh = OmniReflexRunner::new(test_nms(), DEFAULT_IOU_FUSION_ALPHA).unwrap();
     let r_fresh = runner_fresh.step(&m64, None, &img64).unwrap();
-    assert_detections_bit_identical(&r1.detections, &r_fresh.detections, "res-change reflex vs fresh");
+    assert_detections_bits_eq(&r1.detections, &r_fresh.detections, "res-change reflex vs fresh");
 
     // With reset_on_resolution_change = false, stale 32x32 prior causes shape error and preserves
     // transactional integrity (runner & guard state remain untouched).
@@ -395,7 +374,7 @@ fn reflex_runner_cut_guard_with_actor_critic_and_latent_model() {
     assert_eq!(out_cut.frame_index, 4);
     assert_eq!(runner.scene_cut_count(), 1);
     assert_eq!(runner.last_scene_cut().unwrap().frame_index, 4);
-    assert_detections_bit_identical(&out_cut.detections, &out_fresh.detections, "reflex cut dets");
+    assert_detections_bits_eq(&out_cut.detections, &out_fresh.detections, "reflex cut dets");
     assert_eq!(out_cut.policy_scores, out_fresh.policy_scores);
     assert_eq!(out_cut.state_value, out_fresh.state_value);
 
@@ -406,7 +385,7 @@ fn reflex_runner_cut_guard_with_actor_critic_and_latent_model() {
     assert!(!out_b1.used_prior);
     assert!(runner.last_scene_cut().is_none());
     assert_eq!(runner.scene_cut_count(), 1);
-    assert_detections_bit_identical(&out_b1.detections, &out_fresh_b1.detections, "reflex b1 dets");
+    assert_detections_bits_eq(&out_b1.detections, &out_fresh_b1.detections, "reflex b1 dets");
     assert_eq!(out_b1.policy_scores, out_fresh_b1.policy_scores);
 
     runner.reset();
@@ -499,8 +478,8 @@ fn reflex_runner_cut_guard_with_actor_critic_and_latent_model() {
     let clean_out = eng_clean.detect_next(&b0, None).unwrap();
     assert_eq!(retry_out.frame_index, clean_out.frame_index);
     assert_eq!(eng_fail.scene_cut_count(), 1);
-    assert_detections_bit_identical(&retry_out.detections, &clean_out.detections, "retry cut dets");
-    assert_detections_bit_identical(
+    assert_detections_bits_eq(&retry_out.detections, &clean_out.detections, "retry cut dets");
+    assert_detections_bits_eq(
         &retry_out.anticipated_detections,
         &clean_out.anticipated_detections,
         "retry cut anticipated",
@@ -528,7 +507,7 @@ fn reflex_runner_cut_guard_with_actor_critic_and_latent_model() {
     assert!(!o_lat_cut.used_prior);
     assert_eq!(eng_lat.scene_cut_count(), 1);
     assert_eq!(eng_lat.last_scene_cut().unwrap().frame_index, 2);
-    assert_detections_bit_identical(&o_lat_cut.detections, &o_lat_fresh.detections, "latent post-cut");
+    assert_detections_bits_eq(&o_lat_cut.detections, &o_lat_fresh.detections, "latent post-cut");
 }
 
 #[test]
@@ -577,7 +556,7 @@ fn gpu_planned_temporal_and_reflex_honor_scene_cut_guard() {
     assert!(!o_cut.used_prior);
     assert_eq!(eng.scene_cut_count(), 1);
     assert_eq!(eng.last_scene_cut().unwrap().frame_index, 4);
-    assert_detections_bit_identical(&o_cut.detections, &o_fresh.detections, "gpu temporal post-cut");
+    assert_detections_bits_eq(&o_cut.detections, &o_fresh.detections, "gpu temporal post-cut");
 
     // Subsequent post-cut frames resume GPU plan replays and stay bit-identical.
     let replays_before = eng.plan_replays();
@@ -585,7 +564,7 @@ fn gpu_planned_temporal_and_reflex_honor_scene_cut_guard() {
     let o_fresh_b1 = eng_fresh.detect_next(&scene_b_frame(32, 32, 1), None).unwrap();
     assert!(o_b1.used_prior);
     assert!(eng.plan_replays() > replays_before, "expected GPU plan replay after cut");
-    assert_detections_bit_identical(&o_b1.detections, &o_fresh_b1.detections, "gpu temporal b1");
+    assert_detections_bits_eq(&o_b1.detections, &o_fresh_b1.detections, "gpu temporal b1");
 
     // 2. GPU OmniReflexRunner with ForwardPlans enabled + cached prior & memory.
     let mut rng = Rng::seed(97);
@@ -619,6 +598,6 @@ fn gpu_planned_temporal_and_reflex_honor_scene_cut_guard() {
     let r_fresh = runner_fresh.step(&m_reflex, Some(&ac), &b0).unwrap();
     assert!(!r_cut.used_prior);
     assert_eq!(runner.scene_cut_count(), 1);
-    assert_detections_bit_identical(&r_cut.detections, &r_fresh.detections, "gpu reflex post-cut");
+    assert_detections_bits_eq(&r_cut.detections, &r_fresh.detections, "gpu reflex post-cut");
     assert_eq!(r_cut.policy_scores, r_fresh.policy_scores);
 }
