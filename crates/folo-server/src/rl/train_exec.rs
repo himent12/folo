@@ -99,16 +99,9 @@ pub(super) fn execute_rl_run(
 
     // Merge classes across base model and all selected environments.
     let mut merged_classes = Vec::new();
-    for c in &base.model.classes {
+    for c in base.model.classes.iter().chain(envs.iter().flat_map(|e| &e.classes)) {
         if !c.trim().is_empty() && !merged_classes.contains(c) {
             merged_classes.push(c.clone());
-        }
-    }
-    for e in &envs {
-        for c in &e.classes {
-            if !c.trim().is_empty() && !merged_classes.contains(c) {
-                merged_classes.push(c.clone());
-            }
         }
     }
     if merged_classes.is_empty() {
@@ -142,15 +135,10 @@ pub(super) fn execute_rl_run(
         None,
     );
     let target_size = match &prepared {
-        PreparedOmni::Pixel { model, .. } => {
-            let s = model.config().image_size;
-            [s[0] as u32, s[1] as u32]
-        }
-        PreparedOmni::Latent { model, .. } => {
-            let s = model.omni().config().image_size;
-            [s[0] as u32, s[1] as u32]
-        }
-    };
+        PreparedOmni::Pixel { model, .. } => model.config().image_size,
+        PreparedOmni::Latent { model, .. } => model.omni().config().image_size,
+    }
+    .map(|d| d as u32);
     let Some(dataset) = collect_initial_dataset(
         entry,
         &mut envs,
@@ -298,53 +286,10 @@ fn prepare_base_model(
     let op_size = [round_omni_dim(env_res[0]), round_omni_dim(env_res[1])];
 
     match base.model.kind {
-        RlBaseModelKind::Omni => {
-            let (mut omni, meta) = load_omni_weights(&base.path).map_err(omni_error)?;
-            let total = omni.named_tensors().len() as u64;
-            if meta.model.latent_space {
-                let vp = base.vae_path.as_ref().ok_or_else(|| {
-                    err_invalid_config(
-                        "latent-space Omni base model requires a paired `vae_path` registered on the base model",
-                    )
-                })?;
-                let (mut vae, _) = load_world_vae(vp).map_err(crate::world::world_error)?;
-                if !device.is_cpu() {
-                    omni.to_device(device).map_err(engine::nn_error)?;
-                    vae.to_device(device).map_err(engine::nn_error)?;
-                }
-                let latent = LatentOmniModel::new(omni, vae).map_err(omni_error)?;
-                let summary = RlTransferSummary {
-                    source_task: "omni".into(),
-                    loaded_tensors: total,
-                    total_tensors: total,
-                    note: Some("Loaded latent-space FoloOmniModel + WorldVae directly".into()),
-                };
-                Ok((
-                    PreparedOmni::Latent {
-                        model: Box::new(latent),
-                        resumed_ac: None,
-                        parent_omni_path: Some(base.path.clone()),
-                    },
-                    summary,
-                ))
-            } else {
-                let summary = RlTransferSummary {
-                    source_task: "omni".into(),
-                    loaded_tensors: total,
-                    total_tensors: total,
-                    note: Some("Loaded FoloOmniModel weights directly".into()),
-                };
-                Ok((
-                    PreparedOmni::Pixel {
-                        model: Box::new(omni),
-                        resumed_ac: None,
-                        parent_omni_path: Some(base.path.clone()),
-                        needs_adapt: false,
-                        adapt_scope: OmniAdaptScope::Full,
-                    },
-                    summary,
-                ))
-            }
+        RlBaseModelKind::Omni => prepare_omni(base, &base.path, None, device),
+        RlBaseModelKind::OmniRl => {
+            let (ac, _ac_meta) = load_omni_actor_critic(&base.path, device).map_err(omni_error)?;
+            prepare_omni(base, base.checked_parent_omni()?, Some(ac), device)
         }
         RlBaseModelKind::World => {
             let wmeta = inspect_world_meta(&base.path).map_err(crate::world::world_error)?;
@@ -366,36 +311,7 @@ fn prepare_base_model(
             .with_class_names(merged_classes.to_vec())
             .with_reward_done(true)
             .with_memory_channels(wmeta.model.memory_channels);
-            let omni = FoloOmniModel::new(mcfg, &mut Rng::seed(mix_seed(&[seed, 0x574F_524C])))
-                .map_err(omni_error)?;
-            let total = omni.named_tensors().len() as u64;
-            let summary = match transfer_from_world_or_vision(&omni, &base.path) {
-                Ok(rep) => RlTransferSummary {
-                    source_task: rep.source_task,
-                    loaded_tensors: rep.loaded as u64,
-                    total_tensors: total,
-                    note: rep.low_coverage_warning.or_else(|| {
-                        Some(format!("Transferred {}/{} world dynamics tensors", rep.loaded, total))
-                    }),
-                },
-                Err(OmniError::Invalid(ref msg)) if msg.contains("zero compatible") => RlTransferSummary {
-                    source_task: "world".into(),
-                    loaded_tensors: 0,
-                    total_tensors: total,
-                    note: Some(format!("Initialized fresh Omni weights (0 tensors matched: {msg})")),
-                },
-                Err(err) => return Err(omni_error(err)),
-            };
-            Ok((
-                PreparedOmni::Pixel {
-                    model: Box::new(omni),
-                    resumed_ac: None,
-                    parent_omni_path: None,
-                    needs_adapt: true,
-                    adapt_scope: OmniAdaptScope::Full,
-                },
-                summary,
-            ))
+            prepare_transfer(base, mcfg, mix_seed(&[seed, 0x574F_524C]))
         }
         RlBaseModelKind::Detect => {
             FoloFile::open(&base.path).map_err(engine::nn_error)?;
@@ -403,119 +319,124 @@ fn prepare_base_model(
             let mcfg = OmniModelConfig::new(scale, op_size, merged_classes.len(), 2, action_cfg.clone())
                 .with_class_names(merged_classes.to_vec())
                 .with_reward_done(true);
-            let omni = FoloOmniModel::new(mcfg, &mut Rng::seed(mix_seed(&[seed, 0x4445_5445])))
-                .map_err(omni_error)?;
-            let total = omni.named_tensors().len() as u64;
-            let (summary, adapt_scope) = match transfer_from_world_or_vision(&omni, &base.path) {
-                Ok(rep) => {
-                    let scope = detect_transfer_adapt_scope(&omni, &rep.loaded_names);
-                    let sum = RlTransferSummary {
-                        source_task: rep.source_task,
-                        loaded_tensors: rep.loaded as u64,
-                        total_tensors: total,
-                        note: rep.low_coverage_warning.or_else(|| {
-                            Some(format!("Transferred {}/{} vision perception tensors", rep.loaded, total))
-                        }),
-                    };
-                    (sum, scope)
-                }
-                Err(OmniError::Invalid(ref msg)) if msg.contains("zero compatible") => (
-                    RlTransferSummary {
-                        source_task: "detect".into(),
-                        loaded_tensors: 0,
-                        total_tensors: total,
-                        note: Some(format!("Initialized fresh Omni weights (0 tensors matched: {msg})")),
-                    },
-                    OmniAdaptScope::Full,
-                ),
-                Err(err) => return Err(omni_error(err)),
-            };
-            Ok((
-                PreparedOmni::Pixel {
-                    model: Box::new(omni),
-                    resumed_ac: None,
-                    parent_omni_path: None,
-                    needs_adapt: true,
-                    adapt_scope,
-                },
-                summary,
-            ))
-        }
-        RlBaseModelKind::OmniRl => {
-            let (ac, _ac_meta) = load_omni_actor_critic(&base.path, device).map_err(omni_error)?;
-            let pp = base.parent_omni_path.as_ref().ok_or_else(|| {
-                err_invalid_config(format!(
-                    "RL policy '{}' has no parent Omni world model checkpoint; cannot resume RL without its paired Omni backbone",
-                    base.model.id
-                ))
-            })?;
-            if !pp.is_file() {
-                return Err(err_invalid_config(format!(
-                    "parent Omni world model checkpoint '{}' for RL policy '{}' is missing on disk",
-                    pp.display(),
-                    base.model.id
-                )));
-            }
-            let (mut omni, omni_meta) = load_omni_weights(pp).map_err(omni_error)?;
-            let expected_dim =
-                OmniActorCriticConfig::feature_dim_for_model_mode(omni.config(), ac.config().feature_mode);
-            if ac.config().feature_dim != expected_dim {
-                return Err(err_invalid_config(format!(
-                    "RL policy '{}' feature_dim ({}) does not match parent Omni model feature_dim ({expected_dim})",
-                    base.model.id,
-                    ac.config().feature_dim
-                )));
-            }
-            let total = ac.named_tensors().len() as u64;
-            if omni_meta.model.latent_space {
-                let vp = base.vae_path.as_ref().ok_or_else(|| {
-                    err_invalid_config(format!(
-                        "RL policy '{}' uses a latent-space parent Omni model and requires a paired `vae_path`",
-                        base.model.id
-                    ))
-                })?;
-                let (mut vae, _) = load_world_vae(vp).map_err(crate::world::world_error)?;
-                if !device.is_cpu() {
-                    omni.to_device(device).map_err(engine::nn_error)?;
-                    vae.to_device(device).map_err(engine::nn_error)?;
-                }
-                let latent = LatentOmniModel::new(omni, vae).map_err(omni_error)?;
-                let summary = RlTransferSummary {
-                    source_task: "omni-rl".into(),
-                    loaded_tensors: total,
-                    total_tensors: total,
-                    note: Some(
-                        "Resumed OmniActorCritic policy weights (latent-space Omni + WorldVae)".into(),
-                    ),
-                };
-                Ok((
-                    PreparedOmni::Latent {
-                        model: Box::new(latent),
-                        resumed_ac: Some(Box::new(ac)),
-                        parent_omni_path: Some(pp.clone()),
-                    },
-                    summary,
-                ))
-            } else {
-                let summary = RlTransferSummary {
-                    source_task: "omni-rl".into(),
-                    loaded_tensors: total,
-                    total_tensors: total,
-                    note: Some("Resumed OmniActorCritic policy weights".into()),
-                };
-                Ok((
-                    PreparedOmni::Pixel {
-                        model: Box::new(omni),
-                        resumed_ac: Some(Box::new(ac)),
-                        parent_omni_path: Some(pp.clone()),
-                        needs_adapt: false,
-                        adapt_scope: OmniAdaptScope::Full,
-                    },
-                    summary,
-                ))
-            }
+            prepare_transfer(base, mcfg, mix_seed(&[seed, 0x4445_5445]))
         }
     }
+}
+
+/// World and detector transfers start with a fresh pixel Omni. Only a sufficiently
+/// complete detector transfer can freeze the perception layers during adaptation.
+fn prepare_transfer(
+    base: &ResolvedBaseModel,
+    config: OmniModelConfig,
+    seed: u64,
+) -> Result<(PreparedOmni, RlTransferSummary)> {
+    let omni = FoloOmniModel::new(config, &mut Rng::seed(seed)).map_err(omni_error)?;
+    let total = omni.named_tensors().len() as u64;
+    let mut adapt_scope = OmniAdaptScope::Full;
+    let summary = match transfer_from_world_or_vision(&omni, &base.path) {
+        Ok(rep) => {
+            let what = if base.model.kind == RlBaseModelKind::Detect {
+                adapt_scope = detect_transfer_adapt_scope(&omni, &rep.loaded_names);
+                "vision perception"
+            } else {
+                "world dynamics"
+            };
+            RlTransferSummary {
+                source_task: rep.source_task,
+                loaded_tensors: rep.loaded as u64,
+                total_tensors: total,
+                note: rep
+                    .low_coverage_warning
+                    .or_else(|| Some(format!("Transferred {}/{total} {what} tensors", rep.loaded))),
+            }
+        }
+        Err(OmniError::Invalid(ref msg)) if msg.contains("zero compatible") => RlTransferSummary {
+            source_task: base.model.kind.as_str().into(),
+            loaded_tensors: 0,
+            total_tensors: total,
+            note: Some(format!("Initialized fresh Omni weights (0 tensors matched: {msg})")),
+        },
+        Err(err) => return Err(omni_error(err)),
+    };
+    let model = PreparedOmni::Pixel {
+        model: Box::new(omni),
+        resumed_ac: None,
+        parent_omni_path: None,
+        needs_adapt: true,
+        adapt_scope,
+    };
+    Ok((model, summary))
+}
+
+/// Load a direct Omni base or a resumed policy's paired backbone. The transfer
+/// summary counts the requested checkpoint's tensors, excluding any companion.
+fn prepare_omni(
+    base: &ResolvedBaseModel,
+    path: &std::path::Path,
+    ac: Option<OmniActorCritic>,
+    device: Device,
+) -> Result<(PreparedOmni, RlTransferSummary)> {
+    let (mut omni, meta) = load_omni_weights(path).map_err(omni_error)?;
+    let total = if let Some(ac) = &ac {
+        let expected_dim =
+            OmniActorCriticConfig::feature_dim_for_model_mode(omni.config(), ac.config().feature_mode);
+        if ac.config().feature_dim != expected_dim {
+            return Err(err_invalid_config(format!(
+                "RL policy '{}' feature_dim ({}) does not match parent Omni model feature_dim ({expected_dim})",
+                base.model.id,
+                ac.config().feature_dim
+            )));
+        }
+        ac.named_tensors().len()
+    } else {
+        omni.named_tensors().len()
+    } as u64;
+    let note = match (ac.is_some(), meta.model.latent_space) {
+        (false, false) => "Loaded FoloOmniModel weights directly",
+        (false, true) => "Loaded latent-space FoloOmniModel + WorldVae directly",
+        (true, false) => "Resumed OmniActorCritic policy weights",
+        (true, true) => "Resumed OmniActorCritic policy weights (latent-space Omni + WorldVae)",
+    };
+    let model = if meta.model.latent_space {
+        let vp = base.vae_path.as_ref().ok_or_else(|| {
+            if ac.is_some() {
+                err_invalid_config(format!(
+                    "RL policy '{}' uses a latent-space parent Omni model and requires a paired `vae_path`",
+                    base.model.id
+                ))
+            } else {
+                err_invalid_config(
+                    "latent-space Omni base model requires a paired `vae_path` registered on the base model",
+                )
+            }
+        })?;
+        let (mut vae, _) = load_world_vae(vp).map_err(crate::world::world_error)?;
+        if !device.is_cpu() {
+            omni.to_device(device).map_err(engine::nn_error)?;
+            vae.to_device(device).map_err(engine::nn_error)?;
+        }
+        PreparedOmni::Latent {
+            model: Box::new(LatentOmniModel::new(omni, vae).map_err(omni_error)?),
+            resumed_ac: ac.map(Box::new),
+            parent_omni_path: Some(path.to_path_buf()),
+        }
+    } else {
+        PreparedOmni::Pixel {
+            model: Box::new(omni),
+            resumed_ac: ac.map(Box::new),
+            parent_omni_path: Some(path.to_path_buf()),
+            needs_adapt: false,
+            adapt_scope: OmniAdaptScope::Full,
+        }
+    };
+    let summary = RlTransferSummary {
+        source_task: base.model.kind.as_str().into(),
+        loaded_tensors: total,
+        total_tensors: total,
+        note: Some(note.into()),
+    };
+    Ok((model, summary))
 }
 
 fn collect_initial_dataset(

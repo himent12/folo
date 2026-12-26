@@ -128,15 +128,7 @@ impl WorldDatasets {
     /// Loads `<world_root>/datasets.json` if it exists.
     pub fn open(world_root: PathBuf) -> Self {
         let reg_path = world_root.join(REGISTRY_FILE);
-        let records = std::fs::read(&reg_path)
-            .ok()
-            .and_then(|b| {
-                serde_json::from_slice::<RegistryFile>(&b)
-                    .map_err(|e| tracing::warn!("ignoring unreadable {}: {e}", reg_path.display()))
-                    .ok()
-            })
-            .map(|f| f.datasets)
-            .unwrap_or_default();
+        let records = crate::util::read_catalog::<RegistryFile>(&reg_path).datasets;
         Self {
             root: world_root,
             records: RwLock::new(records),

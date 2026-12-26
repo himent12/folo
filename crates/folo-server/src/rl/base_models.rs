@@ -2,17 +2,17 @@
 //! Omni models (`omni:*`), and trained RL policies (`omni-rl:*`), plus local `.folo` registration.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
-use folo_api::{RegisterRlBaseModel, RlBaseModel, RlBaseModelKind};
+use folo_api::{Model, RegisterRlBaseModel, RlBaseModel, RlBaseModelKind, WorldModel};
 use folo_nn::io::FoloFile;
 use folo_omni::{OMNI_RL_TASK, OMNI_TASK, inspect_omni_actor_critic_meta, inspect_omni_meta};
 use folo_world::{inspect_world_meta, inspect_world_vae_meta};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
-use crate::index::{requested_path, write_atomic};
+use crate::index::requested_path;
 use crate::label::{agent_jpeg, agent_jpeg_of};
 use crate::models::read_meta;
 use crate::store::{ImageQuery, Store, check_run_name};
@@ -21,7 +21,7 @@ use crate::world::{
     WorldEpisodeQuery, check_guard, fallback_action_space, invalid_weights_err, open_regular_file,
 };
 
-use super::policies::RlPolicies;
+use super::policies::{PolicyRecord, RlPolicies};
 use super::{err_base_model_not_found, err_invalid_config, from_data_action_space};
 
 const MAX_SAMPLE_IMAGES: usize = 4;
@@ -39,6 +39,70 @@ struct RegisteredBaseModel {
 struct BaseModelsFile {
     #[serde(default)]
     models: Vec<RegisteredBaseModel>,
+}
+
+impl RegisteredBaseModel {
+    fn descriptor(&self) -> RlBaseModel {
+        let mut model = self.model.clone();
+        if model.kind == RlBaseModelKind::OmniRl && self.parent_omni_path.is_none() {
+            model.ready_for_direct_rl = false;
+        }
+        model
+    }
+}
+
+fn detector_descriptor(id: String, m: Model, arch: String) -> RlBaseModel {
+    RlBaseModel {
+        id,
+        source_id: m.id,
+        kind: RlBaseModelKind::Detect,
+        name: m.name,
+        arch,
+        classes: m.classes,
+        resolution: [m.imgsz, m.imgsz],
+        action_space: None,
+        predict_reward_done: false,
+        size_bytes: m.bytes,
+        created: m.created,
+        path: m.path,
+        ready_for_direct_rl: false,
+    }
+}
+
+fn world_descriptor(id: String, m: WorldModel) -> RlBaseModel {
+    RlBaseModel {
+        id,
+        source_id: m.id,
+        kind: RlBaseModelKind::World,
+        name: m.name,
+        arch: m.arch.as_str().to_string(),
+        classes: Vec::new(),
+        resolution: [m.width.unwrap_or(m.imgsz), m.height.unwrap_or(m.imgsz)],
+        action_space: Some(m.action_space),
+        predict_reward_done: m.predict_reward || m.predict_done,
+        size_bytes: m.bytes,
+        created: m.created,
+        path: m.path,
+        ready_for_direct_rl: false,
+    }
+}
+
+fn policy_descriptor(id: String, rec: PolicyRecord) -> RlBaseModel {
+    RlBaseModel {
+        id,
+        source_id: rec.policy.id,
+        kind: RlBaseModelKind::OmniRl,
+        name: rec.policy.name,
+        arch: "folo-omni-rl".into(),
+        classes: rec.classes,
+        resolution: rec.resolution,
+        action_space: Some(rec.policy.action_space),
+        predict_reward_done: true,
+        size_bytes: rec.policy.size_bytes,
+        created: rec.policy.created,
+        path: Some(rec.weights_path),
+        ready_for_direct_rl: rec.parent_omni_path.is_some(),
+    }
 }
 
 /// Resolved RL base model with its local weights path, optional paired VAE/Omni paths, and metadata.
@@ -60,6 +124,26 @@ pub struct ResolvedBaseModel {
     pub(crate) sample_world_dataset_id: Option<String>,
 }
 
+impl ResolvedBaseModel {
+    /// Check both when enqueuing and when resuming, since files can disappear while queued.
+    pub(super) fn checked_parent_omni(&self) -> Result<&Path> {
+        let Some(pp) = self.parent_omni_path.as_deref() else {
+            return Err(err_invalid_config(format!(
+                "RL policy '{}' has no parent Omni world model checkpoint; cannot resume RL without its paired Omni backbone",
+                self.model.id
+            )));
+        };
+        if !pp.is_file() {
+            return Err(err_invalid_config(format!(
+                "parent Omni world model checkpoint '{}' for RL policy '{}' is missing on disk",
+                pp.display(),
+                self.model.id
+            )));
+        }
+        Ok(pp)
+    }
+}
+
 /// Manages manually registered base models in `<data_dir>/rl/base_models.json` and merges them with
 /// live Vision models, World models, and saved RL policies.
 pub struct RlBaseModels {
@@ -70,16 +154,7 @@ pub struct RlBaseModels {
 impl RlBaseModels {
     /// Opens or initializes `<data_dir>/rl/base_models.json`.
     pub fn open(index_path: PathBuf) -> Self {
-        let registered = std::fs::read(&index_path)
-            .ok()
-            .and_then(|b| match serde_json::from_slice::<BaseModelsFile>(&b) {
-                Ok(f) => Some(f.models),
-                Err(e) => {
-                    tracing::warn!("ignoring unreadable {}: {e}", index_path.display());
-                    None
-                }
-            })
-            .unwrap_or_default();
+        let registered = crate::util::read_catalog::<BaseModelsFile>(&index_path).models;
         Self { index_path, registered: RwLock::new(registered) }
     }
 
@@ -92,11 +167,7 @@ impl RlBaseModels {
         // 1. Registered base models (`omni:*`, `detect:*`, `world:*`, `omni-rl:*`).
         for reg in self.registered.read().unwrap_or_else(|p| p.into_inner()).iter() {
             if seen.insert(reg.model.id.clone()) {
-                let mut m = reg.model.clone();
-                if m.kind == RlBaseModelKind::OmniRl && reg.parent_omni_path.is_none() {
-                    m.ready_for_direct_rl = false;
-                }
-                out.push(m);
+                out.push(reg.descriptor());
             }
         }
 
@@ -105,21 +176,7 @@ impl RlBaseModels {
             for (m, arch) in models {
                 let id = format!("detect:{}", m.id);
                 if seen.insert(id.clone()) {
-                    out.push(RlBaseModel {
-                        id,
-                        source_id: m.id,
-                        kind: RlBaseModelKind::Detect,
-                        name: m.name,
-                        arch,
-                        classes: m.classes,
-                        resolution: [m.imgsz, m.imgsz],
-                        action_space: None,
-                        predict_reward_done: false,
-                        size_bytes: m.bytes,
-                        created: m.created,
-                        path: m.path,
-                        ready_for_direct_rl: false,
-                    });
+                    out.push(detector_descriptor(id, m, arch));
                 }
             }
         }
@@ -134,22 +191,7 @@ impl RlBaseModels {
                 }
                 let id = format!("world:{}", m.id);
                 if seen.insert(id.clone()) {
-                    let res = [m.width.unwrap_or(m.imgsz), m.height.unwrap_or(m.imgsz)];
-                    out.push(RlBaseModel {
-                        id,
-                        source_id: m.id,
-                        kind: RlBaseModelKind::World,
-                        name: m.name,
-                        arch: m.arch.as_str().to_string(),
-                        classes: Vec::new(),
-                        resolution: res,
-                        action_space: Some(m.action_space),
-                        predict_reward_done: m.predict_reward || m.predict_done,
-                        size_bytes: m.bytes,
-                        created: m.created,
-                        path: m.path,
-                        ready_for_direct_rl: false,
-                    });
+                    out.push(world_descriptor(id, m));
                 }
             }
         }
@@ -158,21 +200,7 @@ impl RlBaseModels {
         for rec in policies.records() {
             let id = format!("omni-rl:{}", rec.policy.id);
             if seen.insert(id.clone()) {
-                out.push(RlBaseModel {
-                    id,
-                    source_id: rec.policy.id,
-                    kind: RlBaseModelKind::OmniRl,
-                    name: rec.policy.name,
-                    arch: "folo-omni-rl".into(),
-                    classes: rec.classes,
-                    resolution: rec.resolution,
-                    action_space: Some(rec.policy.action_space),
-                    predict_reward_done: true,
-                    size_bytes: rec.policy.size_bytes,
-                    created: rec.policy.created,
-                    path: Some(rec.weights_path),
-                    ready_for_direct_rl: rec.parent_omni_path.is_some(),
-                });
+                out.push(policy_descriptor(id, rec));
             }
         }
 
@@ -365,13 +393,7 @@ impl RlBaseModels {
             let path =
                 reg.model.path.as_deref().map(PathBuf::from).ok_or_else(|| err_base_model_not_found(id))?;
             return Ok(ResolvedBaseModel {
-                model: {
-                    let mut m = reg.model.clone();
-                    if m.kind == RlBaseModelKind::OmniRl && reg.parent_omni_path.is_none() {
-                        m.ready_for_direct_rl = false;
-                    }
-                    m
-                },
+                model: reg.descriptor(),
                 path,
                 vae_path: reg.vae_path.as_deref().map(PathBuf::from),
                 parent_omni_path: reg.parent_omni_path.as_deref().map(PathBuf::from),
@@ -384,27 +406,12 @@ impl RlBaseModels {
         if let Some(pol_id) = id.strip_prefix("omni-rl:")
             && let Some(rec) = policies.find_record(pol_id)
         {
-            let ready = rec.parent_omni_path.is_some();
             return Ok(ResolvedBaseModel {
-                model: RlBaseModel {
-                    id: id.to_string(),
-                    source_id: rec.policy.id.clone(),
-                    kind: RlBaseModelKind::OmniRl,
-                    name: rec.policy.name,
-                    arch: "folo-omni-rl".into(),
-                    classes: rec.classes,
-                    resolution: rec.resolution,
-                    action_space: Some(rec.policy.action_space),
-                    predict_reward_done: true,
-                    size_bytes: rec.policy.size_bytes,
-                    created: rec.policy.created,
-                    path: Some(rec.weights_path.clone()),
-                    ready_for_direct_rl: ready,
-                },
                 path: PathBuf::from(&rec.weights_path),
                 vae_path: rec.vae_path.as_deref().map(PathBuf::from),
                 parent_omni_path: rec.parent_omni_path.as_deref().map(PathBuf::from),
-                source_policy_id: Some(rec.policy.id),
+                source_policy_id: Some(rec.policy.id.clone()),
+                model: policy_descriptor(id.to_string(), rec),
                 sample_dataset_id: None,
                 sample_world_dataset_id: None,
             });
@@ -423,22 +430,8 @@ impl RlBaseModels {
                     store.list_datasets().ok()?.into_iter().find(|ds| ds.classes == m.classes).map(|ds| ds.id)
                 });
             return Ok(ResolvedBaseModel {
-                model: RlBaseModel {
-                    id: id.to_string(),
-                    source_id: m.id,
-                    kind: RlBaseModelKind::Detect,
-                    name: m.name,
-                    arch,
-                    classes: m.classes,
-                    resolution: [m.imgsz, m.imgsz],
-                    action_space: None,
-                    predict_reward_done: false,
-                    size_bytes: m.bytes,
-                    created: m.created,
-                    path: Some(p.clone()),
-                    ready_for_direct_rl: false,
-                },
                 path: PathBuf::from(p),
+                model: detector_descriptor(id.to_string(), m, arch),
                 vae_path: None,
                 parent_omni_path: None,
                 source_policy_id: None,
@@ -449,34 +442,19 @@ impl RlBaseModels {
 
         if let Some(wid) = id.strip_prefix("world:")
             && let Ok(worlds) = store.worlds()
-            && let Ok(m) = worlds.get_model(wid)
+            && let Ok(mut m) = worlds.get_model(wid)
             && m.imgsz > 0
             && m.context_frames > 0
             && let Some(ref p) = m.path
         {
-            let res = [m.width.unwrap_or(m.imgsz), m.height.unwrap_or(m.imgsz)];
             return Ok(ResolvedBaseModel {
-                model: RlBaseModel {
-                    id: id.to_string(),
-                    source_id: m.id,
-                    kind: RlBaseModelKind::World,
-                    name: m.name,
-                    arch: m.arch.as_str().to_string(),
-                    classes: Vec::new(),
-                    resolution: res,
-                    action_space: Some(m.action_space),
-                    predict_reward_done: m.predict_reward || m.predict_done,
-                    size_bytes: m.bytes,
-                    created: m.created,
-                    path: Some(p.clone()),
-                    ready_for_direct_rl: false,
-                },
                 path: PathBuf::from(p),
+                sample_world_dataset_id: m.dataset_id.take(),
+                model: world_descriptor(id.to_string(), m),
                 vae_path: None,
                 parent_omni_path: None,
                 source_policy_id: None,
                 sample_dataset_id: None,
-                sample_world_dataset_id: m.dataset_id,
             });
         }
 
@@ -484,10 +462,7 @@ impl RlBaseModels {
     }
 
     fn persist_locked(&self, models: &[RegisteredBaseModel]) -> Result<()> {
-        let bytes = serde_json::to_vec_pretty(&BaseModelsFile { models: models.to_vec() })
-            .map_err(|e| Error::internal(format!("serializing {}: {e}", self.index_path.display())))?;
-        write_atomic(&self.index_path, &bytes)
-            .map_err(|e| Error::io(format!("writing {}: {e}", self.index_path.display())))
+        crate::util::write_pretty(&self.index_path, &BaseModelsFile { models: models.to_vec() })
     }
 }
 

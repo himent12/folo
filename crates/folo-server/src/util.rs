@@ -107,6 +107,27 @@ impl Rendezvous {
     }
 }
 
+/// Missing catalogs start empty. Keep malformed JSON visible in the startup log.
+pub(crate) fn read_catalog<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| {
+            serde_json::from_slice(&bytes)
+                .map_err(|e| tracing::warn!("ignoring unreadable {}: {e}", path.display()))
+                .ok()
+        })
+        .unwrap_or_default()
+}
+
+/// Store a pretty-printed JSON record, distinguishing serialization failures from disk errors.
+pub(crate) fn write_pretty(path: &Path, value: &impl serde::Serialize) -> crate::error::Result<()> {
+    use crate::error::Error;
+    let bytes = serde_json::to_vec_pretty(value)
+        .map_err(|e| Error::internal(format!("serializing {}: {e}", path.display())))?;
+    crate::index::write_atomic(path, &bytes)
+        .map_err(|e| Error::io(format!("writing {}: {e}", path.display())))
+}
+
 /// FNV-1a 64-bit hash of `bytes`.
 pub fn fnv1a(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3))

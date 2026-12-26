@@ -84,16 +84,7 @@ impl RlPolicies {
     /// Opens or initializes the RL policy catalog rooted at `weights_dir` (`<data_dir>/rl/policies`).
     pub fn open(weights_dir: PathBuf) -> Self {
         let index_path = weights_dir.with_extension("json");
-        let records = std::fs::read(&index_path)
-            .ok()
-            .and_then(|b| match serde_json::from_slice::<PolicyCatalogFile>(&b) {
-                Ok(f) => Some(f.policies),
-                Err(e) => {
-                    tracing::warn!("ignoring unreadable {}: {e}", index_path.display());
-                    None
-                }
-            })
-            .unwrap_or_default();
+        let records = crate::util::read_catalog::<PolicyCatalogFile>(&index_path).policies;
         Self { weights_dir, index_path, records: RwLock::new(records), pins: Mutex::new(HashMap::new()) }
     }
 
@@ -263,10 +254,7 @@ impl RlPolicies {
     }
 
     fn persist_locked(&self, records: &[PolicyRecord]) -> Result<()> {
-        let bytes = serde_json::to_vec_pretty(&PolicyCatalogFile { policies: records.to_vec() })
-            .map_err(|e| Error::internal(format!("serializing {}: {e}", self.index_path.display())))?;
-        write_atomic(&self.index_path, &bytes)
-            .map_err(|e| Error::io(format!("writing {}: {e}", self.index_path.display())))
+        crate::util::write_pretty(&self.index_path, &PolicyCatalogFile { policies: records.to_vec() })
     }
 }
 

@@ -600,9 +600,7 @@ impl WorldModels {
         let mut links = self.read_vae_links();
         links.insert(fname.to_string(), vae_id.to_string());
         let path = self.vae_links_path();
-        let bytes = serde_json::to_vec_pretty(&links)
-            .map_err(|e| Error::internal(format!("serializing {}: {e}", path.display())))?;
-        write_atomic(&path, &bytes).map_err(|e| Error::io(format!("writing {}: {e}", path.display())))
+        crate::util::write_pretty(&path, &links)
     }
 
     fn remove_vae_link(&self, fname: &str) {

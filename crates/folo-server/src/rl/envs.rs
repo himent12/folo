@@ -11,7 +11,6 @@ use folo_data::world::{
 };
 
 use crate::error::{Error, Result};
-use crate::index::write_atomic;
 use crate::store::ImageData;
 use crate::util::{fnv1a, rfc3339, unique_id, unix_now};
 
@@ -196,9 +195,7 @@ impl RlEnvs {
 
     fn write_env(&self, env: &RlEnv) -> Result<()> {
         let path = self.dir.join(format!("{}.json", env.id));
-        let bytes = serde_json::to_vec_pretty(env)
-            .map_err(|e| Error::internal(format!("serializing {}: {e}", path.display())))?;
-        write_atomic(&path, &bytes).map_err(|e| Error::io(format!("writing {}: {e}", path.display())))
+        crate::util::write_pretty(&path, env)
     }
 }
 
