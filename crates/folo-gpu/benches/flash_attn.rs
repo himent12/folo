@@ -8,175 +8,38 @@ use std::time::Instant;
 use folo_gpu::kernels::flash_attn::{
     FlashAttnConfig, FlashAttnGradOut, flash_attn_backward, flash_attn_forward,
 };
-use folo_gpu::{DType, GpuContext, GpuOptions};
+use folo_gpu::{DType, GpuBuffer, GpuContext, GpuOptions};
 
-struct Case {
-    label: &'static str,
-    b: usize,
-    heads: usize,
-    n: usize,
-    hd: usize,
-    causal: bool,
-    out_bnhd: bool,
+#[derive(Clone, Copy)]
+enum Layout {
+    Bnhd,
+    Bhnd,
+    CausalBhnd,
 }
 
-const CASES: &[Case] = &[
-    Case {
-        label: "AreaAttn 640p  [64, 8, 400,32]",
-        b: 64,
-        heads: 8,
-        n: 400,
-        hd: 32,
-        causal: false,
-        out_bnhd: true,
-    },
-    Case {
-        label: "AreaAttn 768p  [64, 8, 576,32]",
-        b: 64,
-        heads: 8,
-        n: 576,
-        hd: 32,
-        causal: false,
-        out_bnhd: true,
-    },
-    Case {
-        label: "AreaAttn 896p  [64, 8, 784,32]",
-        b: 64,
-        heads: 8,
-        n: 784,
-        hd: 32,
-        causal: false,
-        out_bnhd: true,
-    },
-    Case {
-        label: "AreaAttn l/x   [64,16, 400,32]",
-        b: 64,
-        heads: 16,
-        n: 400,
-        hd: 32,
-        causal: false,
-        out_bnhd: true,
-    },
-    Case {
-        label: "AreaAttn N256  [32, 8, 256,32]",
-        b: 32,
-        heads: 8,
-        n: 256,
-        hd: 32,
-        causal: false,
-        out_bnhd: true,
-    },
-    Case {
-        label: "AIFI 640p      [16, 8, 400,64]",
-        b: 16,
-        heads: 8,
-        n: 400,
-        hd: 64,
-        causal: false,
-        out_bnhd: true,
-    },
-    Case {
-        label: "AIFI 768p      [16, 8, 576,64]",
-        b: 16,
-        heads: 8,
-        n: 576,
-        hd: 64,
-        causal: false,
-        out_bnhd: true,
-    },
-    Case {
-        label: "AIFI l/x 640p  [16,16, 400,64]",
-        b: 16,
-        heads: 16,
-        n: 400,
-        hd: 64,
-        causal: false,
-        out_bnhd: true,
-    },
-    Case {
-        label: "AIFI l/x 896p  [16,16, 784,64]",
-        b: 16,
-        heads: 16,
-        n: 784,
-        hd: 64,
-        causal: false,
-        out_bnhd: true,
-    },
-    Case {
-        label: "Large N1024    [16, 8,1024,64]",
-        b: 16,
-        heads: 8,
-        n: 1024,
-        hd: 64,
-        causal: false,
-        out_bnhd: true,
-    },
-    Case {
-        label: "HD128 N400     [16, 8, 400,128]",
-        b: 16,
-        heads: 8,
-        n: 400,
-        hd: 128,
-        causal: false,
-        out_bnhd: false,
-    },
-    Case {
-        label: "HD128 N1024    [ 8, 8,1024,128]",
-        b: 8,
-        heads: 8,
-        n: 1024,
-        hd: 128,
-        causal: false,
-        out_bnhd: false,
-    },
-    Case {
-        label: "Causal N512    [16, 8, 512,64]",
-        b: 16,
-        heads: 8,
-        n: 512,
-        hd: 64,
-        causal: true,
-        out_bnhd: false,
-    },
-    Case {
-        label: "Small N16      [32, 4,  16,32]",
-        b: 32,
-        heads: 4,
-        n: 16,
-        hd: 32,
-        causal: false,
-        out_bnhd: true,
-    },
-    Case {
-        label: "Small N36      [32, 4,  36,48]",
-        b: 32,
-        heads: 4,
-        n: 36,
-        hd: 48,
-        causal: false,
-        out_bnhd: true,
-    },
-    Case {
-        label: "Small N64      [32, 4,  64,48]",
-        b: 32,
-        heads: 4,
-        n: 64,
-        hd: 48,
-        causal: false,
-        out_bnhd: true,
-    },
-    Case {
-        label: "Small N128     [16, 8, 128,64]",
-        b: 16,
-        heads: 8,
-        n: 128,
-        hd: 64,
-        causal: false,
-        out_bnhd: true,
-    },
+use Layout::*;
+
+const CASES: &[(&str, [usize; 4], Layout)] = &[
+    ("AreaAttn 640p  [64, 8, 400,32]", [64, 8, 400, 32], Bnhd),
+    ("AreaAttn 768p  [64, 8, 576,32]", [64, 8, 576, 32], Bnhd),
+    ("AreaAttn 896p  [64, 8, 784,32]", [64, 8, 784, 32], Bnhd),
+    ("AreaAttn l/x   [64,16, 400,32]", [64, 16, 400, 32], Bnhd),
+    ("AreaAttn N256  [32, 8, 256,32]", [32, 8, 256, 32], Bnhd),
+    ("AIFI 640p      [16, 8, 400,64]", [16, 8, 400, 64], Bnhd),
+    ("AIFI 768p      [16, 8, 576,64]", [16, 8, 576, 64], Bnhd),
+    ("AIFI l/x 640p  [16,16, 400,64]", [16, 16, 400, 64], Bnhd),
+    ("AIFI l/x 896p  [16,16, 784,64]", [16, 16, 784, 64], Bnhd),
+    ("Large N1024    [16, 8,1024,64]", [16, 8, 1024, 64], Bnhd),
+    ("HD128 N400     [16, 8, 400,128]", [16, 8, 400, 128], Bhnd),
+    ("HD128 N1024    [ 8, 8,1024,128]", [8, 8, 1024, 128], Bhnd),
+    ("Causal N512    [16, 8, 512,64]", [16, 8, 512, 64], CausalBhnd),
+    ("Small N16      [32, 4,  16,32]", [32, 4, 16, 32], Bnhd),
+    ("Small N36      [32, 4,  36,48]", [32, 4, 36, 48], Bnhd),
+    ("Small N64      [32, 4,  64,48]", [32, 4, 64, 48], Bnhd),
+    ("Small N128     [16, 8, 128,64]", [16, 8, 128, 64], Bnhd),
 ];
 
-#[derive(Default, Clone)]
+#[derive(Default)]
 struct BwdBreakdown {
     total_ms: f64,
     dq_ms: f64,
@@ -195,7 +58,7 @@ fn fill_pseudo_f32(n: usize, seed: u32) -> Vec<f32> {
         .collect()
 }
 
-fn upload_tensor(ctx: &GpuContext, vals: &[f32], dtype: DType) -> folo_gpu::GpuBuffer {
+fn upload_tensor(ctx: &GpuContext, vals: &[f32], dtype: DType) -> GpuBuffer {
     match dtype {
         DType::F32 => ctx.upload(bytemuck::cast_slice(vals)).unwrap(),
         DType::F16 => {
@@ -205,61 +68,100 @@ fn upload_tensor(ctx: &GpuContext, vals: &[f32], dtype: DType) -> folo_gpu::GpuB
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn time_bwd_once(
-    ctx: &GpuContext,
-    repeats: usize,
-    q: &wgpu::Buffer,
-    k: &wgpu::Buffer,
-    v: &wgpu::Buffer,
-    o: &wgpu::Buffer,
-    go: &wgpu::Buffer,
-    lse: &wgpu::Buffer,
-    dq: &wgpu::Buffer,
-    dk: &wgpu::Buffer,
-    dv: &wgpu::Buffer,
+struct Attention {
     cfg: FlashAttnConfig,
-    tc: bool,
-) -> BwdBreakdown {
+    q: GpuBuffer,
+    k: GpuBuffer,
+    v: GpuBuffer,
+    go: GpuBuffer,
+    o: GpuBuffer,
+    lse: GpuBuffer,
+    dq: GpuBuffer,
+    dk: GpuBuffer,
+    dv: GpuBuffer,
+}
+
+impl Attention {
+    fn new(ctx: &GpuContext, cfg: FlashAttnConfig, inputs: &[Vec<f32>; 4]) -> Self {
+        let [q, k, v, go] = inputs.each_ref().map(|v| upload_tensor(ctx, v, cfg.dtype));
+        let alloc = || ctx.alloc(cfg.dtype.bytes(inputs[0].len())).unwrap();
+        Self {
+            cfg,
+            q,
+            k,
+            v,
+            go,
+            o: alloc(),
+            lse: ctx.alloc(DType::F32.bytes(cfg.b * cfg.heads * cfg.n_q)).unwrap(),
+            dq: alloc(),
+            dk: alloc(),
+            dv: alloc(),
+        }
+    }
+
+    fn forward(&self, ctx: &GpuContext) {
+        flash_attn_forward(
+            ctx,
+            self.q.raw(),
+            self.k.raw(),
+            self.v.raw(),
+            self.o.raw(),
+            Some(self.lse.raw()),
+            self.cfg,
+        )
+        .unwrap();
+    }
+
+    fn backward(&self, ctx: &GpuContext) {
+        let grads =
+            FlashAttnGradOut { dq: Some(self.dq.raw()), dk: Some(self.dk.raw()), dv: Some(self.dv.raw()) };
+        flash_attn_backward(
+            ctx,
+            self.q.raw(),
+            self.k.raw(),
+            self.v.raw(),
+            self.o.raw(),
+            self.go.raw(),
+            self.lse.raw(),
+            grads,
+            self.cfg,
+        )
+        .unwrap();
+    }
+}
+
+// Flush warm-up work and timestamps before timing exactly one batch of dispatches.
+fn timed_batch(ctx: &GpuContext, repeats: usize, dispatch: impl Fn()) -> f64 {
+    for _ in 0..2 {
+        dispatch();
+    }
+    ctx.sync().unwrap();
+    if ctx.profiling() {
+        let _ = ctx.profile_take();
+    }
+    let t0 = Instant::now();
+    for _ in 0..repeats {
+        dispatch();
+    }
+    ctx.sync().unwrap();
+    t0.elapsed().as_secs_f64() * 1e3 / repeats as f64
+}
+
+fn time_fwd_once(ctx: &GpuContext, repeats: usize, inputs: &Attention, tc: bool) -> f64 {
     common::with_tensor_cores(ctx, tc, || {
-        // Warmup.
-        for _ in 0..2 {
-            flash_attn_backward(
-                ctx,
-                q,
-                k,
-                v,
-                o,
-                go,
-                lse,
-                FlashAttnGradOut { dq: Some(dq), dk: Some(dk), dv: Some(dv) },
-                cfg,
-            )
-            .unwrap();
+        let wall_ms = timed_batch(ctx, repeats, || inputs.forward(ctx));
+        if ctx.profiling() {
+            ctx.profile_take().iter().map(|r| r.ms).sum::<f64>() / repeats as f64
+        } else {
+            wall_ms
         }
-        ctx.sync().unwrap();
-        let use_ts = ctx.profiling();
-        if use_ts {
-            let _ = ctx.profile_take();
-        }
-        let t0 = Instant::now();
-        for _ in 0..repeats {
-            flash_attn_backward(
-                ctx,
-                q,
-                k,
-                v,
-                o,
-                go,
-                lse,
-                FlashAttnGradOut { dq: Some(dq), dk: Some(dk), dv: Some(dv) },
-                cfg,
-            )
-            .unwrap();
-        }
-        ctx.sync().unwrap();
-        let wall_ms = t0.elapsed().as_secs_f64() * 1e3 / repeats as f64;
-        if !use_ts {
+    })
+}
+
+fn time_bwd_once(ctx: &GpuContext, repeats: usize, inputs: &Attention, tc: bool) -> BwdBreakdown {
+    common::with_tensor_cores(ctx, tc, || {
+        let wall_ms = timed_batch(ctx, repeats, || inputs.backward(ctx));
+        if !ctx.profiling() {
             return BwdBreakdown { total_ms: wall_ms, ..Default::default() };
         }
         let rows = ctx.profile_take();
@@ -277,45 +179,6 @@ fn time_bwd_once(
         }
         out
     })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn time_fwd_once(
-    ctx: &GpuContext,
-    repeats: usize,
-    q: &wgpu::Buffer,
-    k: &wgpu::Buffer,
-    v: &wgpu::Buffer,
-    o: &wgpu::Buffer,
-    lse: &wgpu::Buffer,
-    cfg: FlashAttnConfig,
-    tc: bool,
-) -> f64 {
-    common::with_tensor_cores(ctx, tc, || {
-        for _ in 0..2 {
-            flash_attn_forward(ctx, q, k, v, o, Some(lse), cfg).unwrap();
-        }
-        ctx.sync().unwrap();
-        let use_ts = ctx.profiling();
-        if use_ts {
-            let _ = ctx.profile_take();
-        }
-        let t0 = Instant::now();
-        for _ in 0..repeats {
-            flash_attn_forward(ctx, q, k, v, o, Some(lse), cfg).unwrap();
-        }
-        ctx.sync().unwrap();
-        if use_ts {
-            ctx.profile_take().iter().map(|r| r.ms).sum::<f64>() / repeats as f64
-        } else {
-            t0.elapsed().as_secs_f64() * 1e3 / repeats as f64
-        }
-    })
-}
-
-fn median_f64(mut xs: Vec<f64>) -> f64 {
-    xs.sort_by(f64::total_cmp);
-    xs[xs.len() / 2]
 }
 
 fn main() {
@@ -363,65 +226,29 @@ fn main() {
     );
     println!("{}", "-".repeat(146));
 
-    for c in CASES {
-        if let Some(f) = &filter
-            && !c.label.contains(f.as_str())
-        {
+    for &(label, [b, heads, n, head_dim], layout) in CASES {
+        if filter.as_ref().is_some_and(|f| !label.contains(f.as_str())) {
             continue;
         }
-        let elems = c.b * c.heads * c.n * c.hd;
-        let lse_elems = c.b * c.heads * c.n;
-        let q_v = fill_pseudo_f32(elems, 11);
-        let k_v = fill_pseudo_f32(elems, 22);
-        let v_v = fill_pseudo_f32(elems, 33);
-        let go_v = fill_pseudo_f32(elems, 44);
-
-        let mk_cfg = |dtype| FlashAttnConfig {
-            b: c.b,
-            heads: c.heads,
-            n_q: c.n,
-            n_kv: c.n,
-            head_dim: c.hd,
-            scale: (c.hd as f32).powf(-0.5),
-            causal: c.causal,
+        let inputs = [11, 22, 33, 44].map(|seed| fill_pseudo_f32(b * heads * n * head_dim, seed));
+        let config = |dtype| FlashAttnConfig {
+            b,
+            heads,
+            n_q: n,
+            n_kv: n,
+            head_dim,
+            scale: (head_dim as f32).powf(-0.5),
+            causal: matches!(layout, CausalBhnd),
             past_len: 0,
-            out_bnhd: c.out_bnhd,
+            out_bnhd: matches!(layout, Bnhd),
             dtype,
         };
-
-        // F32 buffers.
-        let cfg32 = mk_cfg(DType::F32);
-        let (q32, k32, v32, go32) = (
-            upload_tensor(&ctx, &q_v, DType::F32),
-            upload_tensor(&ctx, &k_v, DType::F32),
-            upload_tensor(&ctx, &v_v, DType::F32),
-            upload_tensor(&ctx, &go_v, DType::F32),
-        );
-        let o32 = ctx.alloc(DType::F32.bytes(elems)).unwrap();
-        let lse32 = ctx.alloc(DType::F32.bytes(lse_elems)).unwrap();
-        let dq32 = ctx.alloc(DType::F32.bytes(elems)).unwrap();
-        let dk32 = ctx.alloc(DType::F32.bytes(elems)).unwrap();
-        let dv32 = ctx.alloc(DType::F32.bytes(elems)).unwrap();
-
-        // F16 buffers.
-        let cfg16 = mk_cfg(DType::F16);
-        let (q16, k16, v16, go16) = (
-            upload_tensor(&ctx, &q_v, DType::F16),
-            upload_tensor(&ctx, &k_v, DType::F16),
-            upload_tensor(&ctx, &v_v, DType::F16),
-            upload_tensor(&ctx, &go_v, DType::F16),
-        );
-        let o16 = ctx.alloc(DType::F16.bytes(elems)).unwrap();
-        let lse16 = ctx.alloc(DType::F32.bytes(lse_elems)).unwrap();
-        let dq16 = ctx.alloc(DType::F16.bytes(elems)).unwrap();
-        let dk16 = ctx.alloc(DType::F16.bytes(elems)).unwrap();
-        let dv16 = ctx.alloc(DType::F16.bytes(elems)).unwrap();
+        let full = Attention::new(&ctx, config(DType::F32), &inputs);
+        let half = Attention::new(&ctx, config(DType::F16), &inputs);
 
         // Populate O and LSE so backward runs on realistic finite data.
-        flash_attn_forward(&ctx, q32.raw(), k32.raw(), v32.raw(), o32.raw(), Some(lse32.raw()), cfg32)
-            .unwrap();
-        flash_attn_forward(&ctx, q16.raw(), k16.raw(), v16.raw(), o16.raw(), Some(lse16.raw()), cfg16)
-            .unwrap();
+        full.forward(&ctx);
+        half.forward(&ctx);
         ctx.sync().unwrap();
 
         // Paired interleaved rounds.
@@ -436,177 +263,44 @@ fn main() {
         );
         let mut tc_kern = String::new();
 
+        let fwd32 = || time_fwd_once(&ctx, repeats, &full, false);
+        let fwd_tc = || time_fwd_once(&ctx, repeats, &half, true);
+        let bwd32 = || time_bwd_once(&ctx, repeats, &full, false);
+        let bwd_sc = || time_bwd_once(&ctx, repeats, &half, false);
+        let bwd_tc = || time_bwd_once(&ctx, repeats, &half, true);
         for i in 0..pairs {
-            if i % 2 == 0 {
-                f32_s.push(time_fwd_once(
-                    &ctx,
-                    repeats,
-                    q32.raw(),
-                    k32.raw(),
-                    v32.raw(),
-                    o32.raw(),
-                    lse32.raw(),
-                    cfg32,
-                    false,
-                ));
-                ftc_s.push(time_fwd_once(
-                    &ctx,
-                    repeats,
-                    q16.raw(),
-                    k16.raw(),
-                    v16.raw(),
-                    o16.raw(),
-                    lse16.raw(),
-                    cfg16,
-                    true,
-                ));
-                let r32 = time_bwd_once(
-                    &ctx,
-                    repeats,
-                    q32.raw(),
-                    k32.raw(),
-                    v32.raw(),
-                    o32.raw(),
-                    go32.raw(),
-                    lse32.raw(),
-                    dq32.raw(),
-                    dk32.raw(),
-                    dv32.raw(),
-                    cfg32,
-                    false,
-                );
-                let rsc = time_bwd_once(
-                    &ctx,
-                    repeats,
-                    q16.raw(),
-                    k16.raw(),
-                    v16.raw(),
-                    o16.raw(),
-                    go16.raw(),
-                    lse16.raw(),
-                    dq16.raw(),
-                    dk16.raw(),
-                    dv16.raw(),
-                    cfg16,
-                    false,
-                );
-                let rtc = time_bwd_once(
-                    &ctx,
-                    repeats,
-                    q16.raw(),
-                    k16.raw(),
-                    v16.raw(),
-                    o16.raw(),
-                    go16.raw(),
-                    lse16.raw(),
-                    dq16.raw(),
-                    dk16.raw(),
-                    dv16.raw(),
-                    cfg16,
-                    true,
-                );
-                b32_s.push(r32.total_ms);
-                bsc_s.push(rsc.total_ms);
-                btc_s.push(rtc.total_ms);
-                dq_sc.push(rsc.dq_ms);
-                dq_tc.push(rtc.dq_ms);
-                dkv_sc.push(rsc.dkv_ms);
-                dkv_tc.push(rtc.dkv_ms);
-                tc_kern = format!(
-                    "{}|{}",
-                    rtc.dq_kern.replace("flash_attn_bwd_", ""),
-                    rtc.dkv_kern.replace("flash_attn_bwd_", "")
-                );
+            let (r32, rsc, rtc) = if i % 2 == 0 {
+                f32_s.push(fwd32());
+                ftc_s.push(fwd_tc());
+                (bwd32(), bwd_sc(), bwd_tc())
             } else {
-                ftc_s.push(time_fwd_once(
-                    &ctx,
-                    repeats,
-                    q16.raw(),
-                    k16.raw(),
-                    v16.raw(),
-                    o16.raw(),
-                    lse16.raw(),
-                    cfg16,
-                    true,
-                ));
-                f32_s.push(time_fwd_once(
-                    &ctx,
-                    repeats,
-                    q32.raw(),
-                    k32.raw(),
-                    v32.raw(),
-                    o32.raw(),
-                    lse32.raw(),
-                    cfg32,
-                    false,
-                ));
-                let rtc = time_bwd_once(
-                    &ctx,
-                    repeats,
-                    q16.raw(),
-                    k16.raw(),
-                    v16.raw(),
-                    o16.raw(),
-                    go16.raw(),
-                    lse16.raw(),
-                    dq16.raw(),
-                    dk16.raw(),
-                    dv16.raw(),
-                    cfg16,
-                    true,
-                );
-                let rsc = time_bwd_once(
-                    &ctx,
-                    repeats,
-                    q16.raw(),
-                    k16.raw(),
-                    v16.raw(),
-                    o16.raw(),
-                    go16.raw(),
-                    lse16.raw(),
-                    dq16.raw(),
-                    dk16.raw(),
-                    dv16.raw(),
-                    cfg16,
-                    false,
-                );
-                let r32 = time_bwd_once(
-                    &ctx,
-                    repeats,
-                    q32.raw(),
-                    k32.raw(),
-                    v32.raw(),
-                    o32.raw(),
-                    go32.raw(),
-                    lse32.raw(),
-                    dq32.raw(),
-                    dk32.raw(),
-                    dv32.raw(),
-                    cfg32,
-                    false,
-                );
-                b32_s.push(r32.total_ms);
-                bsc_s.push(rsc.total_ms);
-                btc_s.push(rtc.total_ms);
-                dq_sc.push(rsc.dq_ms);
-                dq_tc.push(rtc.dq_ms);
-                dkv_sc.push(rsc.dkv_ms);
-                dkv_tc.push(rtc.dkv_ms);
-                tc_kern = format!(
-                    "{}|{}",
-                    rtc.dq_kern.replace("flash_attn_bwd_", ""),
-                    rtc.dkv_kern.replace("flash_attn_bwd_", "")
-                );
-            }
+                ftc_s.push(fwd_tc());
+                f32_s.push(fwd32());
+                let rtc = bwd_tc();
+                let rsc = bwd_sc();
+                (bwd32(), rsc, rtc)
+            };
+            b32_s.push(r32.total_ms);
+            bsc_s.push(rsc.total_ms);
+            btc_s.push(rtc.total_ms);
+            dq_sc.push(rsc.dq_ms);
+            dq_tc.push(rtc.dq_ms);
+            dkv_sc.push(rsc.dkv_ms);
+            dkv_tc.push(rtc.dkv_ms);
+            tc_kern = format!(
+                "{}|{}",
+                rtc.dq_kern.replace("flash_attn_bwd_", ""),
+                rtc.dkv_kern.replace("flash_attn_bwd_", "")
+            );
         }
 
-        let (f32m, ftcm) = (median_f64(f32_s), median_f64(ftc_s));
-        let (b32m, bscm, btcm) = (median_f64(b32_s), median_f64(bsc_s), median_f64(btc_s));
+        let (f32m, ftcm) = (common::median(f32_s), common::median(ftc_s));
+        let (b32m, bscm, btcm) = (common::median(b32_s), common::median(bsc_s), common::median(btc_s));
         let (dqscm, dqtcm, dkvscm, dkvtcm) =
-            (median_f64(dq_sc), median_f64(dq_tc), median_f64(dkv_sc), median_f64(dkv_tc));
+            (common::median(dq_sc), common::median(dq_tc), common::median(dkv_sc), common::median(dkv_tc));
         println!(
             "{:<32} | {:>7.3} {:>7.3} {:>5.2}x | {:>7.3} {:>7.3} {:>7.3} {:>5.2}x {:>5.2}x | {:>6.3} {:>6.3} | {:>6.3} {:>6.3} | {}",
-            c.label,
+            label,
             f32m,
             ftcm,
             f32m / ftcm,

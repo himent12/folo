@@ -88,6 +88,35 @@ pub fn median(mut v: Vec<f64>) -> f64 {
     v[v.len() / 2]
 }
 
+/// Measure alternating reference and fused runs, returning the median per call for each.
+pub fn time_pair<const PAIRS: usize, const WARMUP: usize>(
+    ctx: &GpuContext,
+    repeats: usize,
+    units_per_second: f64,
+    mut reference: impl FnMut(),
+    mut fused: impl FnMut(),
+) -> (f64, f64) {
+    let mut samples = [Vec::with_capacity(PAIRS), Vec::with_capacity(PAIRS)];
+    for i in 0..PAIRS {
+        for side in [i % 2, 1 - i % 2] {
+            let mut run = || if side == 0 { reference() } else { fused() };
+            for _ in 0..WARMUP {
+                run();
+            }
+            ctx.sync().unwrap();
+            let start = Instant::now();
+            for _ in 0..repeats {
+                run();
+            }
+            ctx.sync().unwrap();
+            let elapsed = start.elapsed().as_secs_f64() * units_per_second / repeats as f64;
+            samples[side].push(elapsed);
+        }
+    }
+    let [a, b] = samples;
+    (median(a), median(b))
+}
+
 pub fn time_ms(warmup: usize, iters: usize, mut f: impl FnMut()) -> f64 {
     for _ in 0..warmup {
         f();

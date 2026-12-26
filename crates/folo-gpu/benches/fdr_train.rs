@@ -5,8 +5,6 @@
 
 mod common;
 
-use std::time::Instant;
-
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, with_no_grad};
 use folo_gpu::{GpuContext, try_fdr_film_silu, try_fdr_summary};
@@ -51,6 +49,13 @@ struct LevelInputs {
     grad_summary: Tensor,
     h: Tensor,
     grad_h: Tensor,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Op {
+    Summary,
+    Film,
+    Combined,
 }
 
 struct FdrStepBench {
@@ -107,64 +112,51 @@ impl FdrStepBench {
         }
     }
 
-    fn run_summary_step(&self, fused: bool) -> (Vec<Tensor>, Vec<folo_core::Grads>) {
-        let mut outs = Vec::with_capacity(self.levels.len());
-        for l in &self.levels {
-            let s = if fused {
-                try_fdr_summary(&l.box_logits, self.reg_max, self.act_dt).unwrap().unwrap()
-            } else {
-                fdr_summary_ref(&l.box_logits, self.reg_max, &self.bins, self.act_dt)
-            };
-            outs.push(s);
+    fn forward(&self, op: Op, fused: bool) -> Vec<Tensor> {
+        let outputs = if op == Op::Combined { 2 } else { 1 };
+        let mut outs = Vec::with_capacity(self.levels.len() * outputs);
+        for (i, l) in self.levels.iter().enumerate() {
+            if op != Op::Film {
+                outs.push(if fused {
+                    try_fdr_summary(&l.box_logits, self.reg_max, self.act_dt).unwrap().unwrap()
+                } else {
+                    fdr_summary_ref(&l.box_logits, self.reg_max, &self.bins, self.act_dt)
+                });
+            }
+            if op != Op::Summary {
+                let k = i % 2;
+                outs.push(if fused {
+                    try_fdr_film_silu(&l.h, &self.step_gamma[k], &self.bias[k]).unwrap().unwrap()
+                } else {
+                    fdr_film_ref(&l.h, &self.step_gamma[k], &self.bias[k])
+                });
+            }
         }
-        let mut gs = Vec::with_capacity(self.levels.len());
-        for (l, s) in self.levels.iter().zip(outs.iter()) {
-            gs.push(s.backward_with(&l.grad_summary).unwrap());
-        }
-        (outs, gs)
+        outs
     }
 
-    fn run_film_step(&self, fused: bool) -> (Vec<Tensor>, Vec<folo_core::Grads>) {
-        let mut outs = Vec::with_capacity(self.levels.len());
-        for (i, l) in self.levels.iter().enumerate() {
-            let k = i % 2;
-            let y = if fused {
-                try_fdr_film_silu(&l.h, &self.step_gamma[k], &self.bias[k]).unwrap().unwrap()
-            } else {
-                fdr_film_ref(&l.h, &self.step_gamma[k], &self.bias[k])
-            };
-            outs.push(y);
+    fn backward<T: std::borrow::Borrow<Tensor>>(
+        &self,
+        op: Op,
+        outs: impl IntoIterator<Item = T>,
+    ) -> Vec<folo_core::Grads> {
+        let mut outs = outs.into_iter();
+        let mut grads = Vec::with_capacity(outs.size_hint().0);
+        for level in &self.levels {
+            if op != Op::Film {
+                grads.push(outs.next().unwrap().borrow().backward_with(&level.grad_summary).unwrap());
+            }
+            if op != Op::Summary {
+                grads.push(outs.next().unwrap().borrow().backward_with(&level.grad_h).unwrap());
+            }
         }
-        let mut gs = Vec::with_capacity(self.levels.len());
-        for (l, y) in self.levels.iter().zip(outs.iter()) {
-            gs.push(y.backward_with(&l.grad_h).unwrap());
-        }
-        (outs, gs)
+        grads
     }
 
-    fn run_combined_step(&self, fused: bool) -> (Vec<Tensor>, Vec<folo_core::Grads>) {
-        let mut outs = Vec::with_capacity(self.levels.len() * 2);
-        for (i, l) in self.levels.iter().enumerate() {
-            let k = i % 2;
-            let s = if fused {
-                try_fdr_summary(&l.box_logits, self.reg_max, self.act_dt).unwrap().unwrap()
-            } else {
-                fdr_summary_ref(&l.box_logits, self.reg_max, &self.bins, self.act_dt)
-            };
-            let y = if fused {
-                try_fdr_film_silu(&l.h, &self.step_gamma[k], &self.bias[k]).unwrap().unwrap()
-            } else {
-                fdr_film_ref(&l.h, &self.step_gamma[k], &self.bias[k])
-            };
-            outs.push(s);
-            outs.push(y);
-        }
-        let mut gs = Vec::with_capacity(self.levels.len() * 2);
-        for (i, l) in self.levels.iter().enumerate() {
-            gs.push(outs[2 * i].backward_with(&l.grad_summary).unwrap());
-            gs.push(outs[2 * i + 1].backward_with(&l.grad_h).unwrap());
-        }
-        (outs, gs)
+    fn run(&self, op: Op, fused: bool) {
+        let outs = self.forward(op, fused);
+        let grads = self.backward(op, &outs);
+        drop((outs, grads));
     }
 }
 
@@ -189,34 +181,6 @@ fn measure_step(
     drop(gs);
     ctx.sync().unwrap();
     (tape_bytes as f64 / (1024.0 * 1024.0), peak_bytes as f64 / (1024.0 * 1024.0), dispatches)
-}
-
-fn time_ab_ms(
-    ctx: &GpuContext,
-    repeats: usize,
-    mut unfused: impl FnMut(),
-    mut fused: impl FnMut(),
-) -> (f64, f64) {
-    const PAIRS: usize = 5;
-    let mut su = Vec::with_capacity(PAIRS);
-    let mut sf = Vec::with_capacity(PAIRS);
-    for i in 0..PAIRS {
-        for j in 0..2 {
-            let is_fused = (i + j) % 2 == 1;
-            for _ in 0..2 {
-                if is_fused { fused() } else { unfused() }
-            }
-            ctx.sync().unwrap();
-            let t0 = Instant::now();
-            for _ in 0..repeats {
-                if is_fused { fused() } else { unfused() }
-            }
-            ctx.sync().unwrap();
-            let ms = t0.elapsed().as_secs_f64() * 1e3 / repeats as f64;
-            if is_fused { sf.push(ms) } else { su.push(ms) }
-        }
-    }
-    (common::median(su), common::median(sf))
 }
 
 fn main() {
@@ -257,195 +221,48 @@ fn main() {
         let repeats = 5usize;
         let bench = FdrStepBench::new(dev, b, 64, 16, img, dt, &mut rng);
 
-        // Warmup
-        drop(bench.run_combined_step(false));
-        drop(bench.run_combined_step(true));
+        bench.run(Op::Combined, false);
+        bench.run(Op::Combined, true);
         ctx.release_memory().unwrap();
 
-        // 1. fdr_summary (6 calls/step)
-        let (u_tape, u_peak, u_disp) = measure_step(
-            &ctx,
-            || {
-                bench
-                    .levels
-                    .iter()
-                    .map(|l| fdr_summary_ref(&l.box_logits, bench.reg_max, &bench.bins, bench.act_dt))
-                    .collect()
-            },
-            |outs| {
-                bench
-                    .levels
-                    .iter()
-                    .zip(outs)
-                    .map(|(l, s)| s.backward_with(&l.grad_summary).unwrap())
-                    .collect()
-            },
-        );
-        let (f_tape, f_peak, f_disp) = measure_step(
-            &ctx,
-            || {
-                bench
-                    .levels
-                    .iter()
-                    .map(|l| try_fdr_summary(&l.box_logits, bench.reg_max, bench.act_dt).unwrap().unwrap())
-                    .collect()
-            },
-            |outs| {
-                bench
-                    .levels
-                    .iter()
-                    .zip(outs)
-                    .map(|(l, s)| s.backward_with(&l.grad_summary).unwrap())
-                    .collect()
-            },
-        );
-        let (u_ms, f_ms) = time_ab_ms(
-            &ctx,
-            repeats,
-            || {
-                drop(bench.run_summary_step(false));
-            },
-            || {
-                drop(bench.run_summary_step(true));
-            },
-        );
-        println!(
-            "{:<22} {:<7} {:>8.2} {:>8.2} {:>7.2}x {:>8} {:>8} {:>10.1} {:>10.1} {:>10.1} {:>10.1}",
-            format!("fdr_summary B{b}/{img}"),
-            mode,
-            u_ms,
-            f_ms,
-            u_ms / f_ms,
-            u_disp,
-            f_disp,
-            u_tape,
-            f_tape,
-            u_peak,
-            f_peak
-        );
-
-        // 2. FdrStepFilm (6 calls/step)
-        let (u_tape, u_peak, u_disp) = measure_step(
-            &ctx,
-            || {
-                bench
-                    .levels
-                    .iter()
-                    .enumerate()
-                    .map(|(i, l)| fdr_film_ref(&l.h, &bench.step_gamma[i % 2], &bench.bias[i % 2]))
-                    .collect()
-            },
-            |outs| bench.levels.iter().zip(outs).map(|(l, y)| y.backward_with(&l.grad_h).unwrap()).collect(),
-        );
-        let (f_tape, f_peak, f_disp) = measure_step(
-            &ctx,
-            || {
-                bench
-                    .levels
-                    .iter()
-                    .enumerate()
-                    .map(|(i, l)| {
-                        try_fdr_film_silu(&l.h, &bench.step_gamma[i % 2], &bench.bias[i % 2])
-                            .unwrap()
-                            .unwrap()
-                    })
-                    .collect()
-            },
-            |outs| bench.levels.iter().zip(outs).map(|(l, y)| y.backward_with(&l.grad_h).unwrap()).collect(),
-        );
-        let (u_ms, f_ms) = time_ab_ms(
-            &ctx,
-            repeats,
-            || {
-                drop(bench.run_film_step(false));
-            },
-            || {
-                drop(bench.run_film_step(true));
-            },
-        );
-        println!(
-            "{:<22} {:<7} {:>8.2} {:>8.2} {:>7.2}x {:>8} {:>8} {:>10.1} {:>10.1} {:>10.1} {:>10.1}",
-            format!("fdr_film_silu B{b}/{img}"),
-            mode,
-            u_ms,
-            f_ms,
-            u_ms / f_ms,
-            u_disp,
-            f_disp,
-            u_tape,
-            f_tape,
-            u_peak,
-            f_peak
-        );
-
-        // 3. Combined (6x fdr_summary + 6x FdrStepFilm)
-        let (u_tape, u_peak, u_disp) = measure_step(
-            &ctx,
-            || {
-                let mut v = Vec::with_capacity(12);
-                for (i, l) in bench.levels.iter().enumerate() {
-                    v.push(fdr_summary_ref(&l.box_logits, bench.reg_max, &bench.bins, bench.act_dt));
-                    v.push(fdr_film_ref(&l.h, &bench.step_gamma[i % 2], &bench.bias[i % 2]));
-                }
-                v
-            },
-            |outs| {
-                let mut gs = Vec::with_capacity(12);
-                for (i, l) in bench.levels.iter().enumerate() {
-                    gs.push(outs[2 * i].backward_with(&l.grad_summary).unwrap());
-                    gs.push(outs[2 * i + 1].backward_with(&l.grad_h).unwrap());
-                }
-                gs
-            },
-        );
-        let (f_tape, f_peak, f_disp) = measure_step(
-            &ctx,
-            || {
-                let mut v = Vec::with_capacity(12);
-                for (i, l) in bench.levels.iter().enumerate() {
-                    v.push(try_fdr_summary(&l.box_logits, bench.reg_max, bench.act_dt).unwrap().unwrap());
-                    v.push(
-                        try_fdr_film_silu(&l.h, &bench.step_gamma[i % 2], &bench.bias[i % 2])
-                            .unwrap()
-                            .unwrap(),
-                    );
-                }
-                v
-            },
-            |outs| {
-                let mut gs = Vec::with_capacity(12);
-                for (i, l) in bench.levels.iter().enumerate() {
-                    gs.push(outs[2 * i].backward_with(&l.grad_summary).unwrap());
-                    gs.push(outs[2 * i + 1].backward_with(&l.grad_h).unwrap());
-                }
-                gs
-            },
-        );
-        let (u_ms, f_ms) = time_ab_ms(
-            &ctx,
-            repeats,
-            || {
-                drop(bench.run_combined_step(false));
-            },
-            || {
-                drop(bench.run_combined_step(true));
-            },
-        );
-        println!(
-            "{:<22} {:<7} {:>8.2} {:>8.2} {:>7.2}x {:>8} {:>8} {:>10.1} {:>10.1} {:>10.1} {:>10.1}",
-            format!("combined B{b}/{img}"),
-            mode,
-            u_ms,
-            f_ms,
-            u_ms / f_ms,
-            u_disp,
-            f_disp,
-            u_tape,
-            f_tape,
-            u_peak,
-            f_peak
-        );
-
+        for (op, name) in
+            [(Op::Summary, "fdr_summary"), (Op::Film, "fdr_film_silu"), (Op::Combined, "combined")]
+        {
+            let measure = |fused| {
+                measure_step(
+                    &ctx,
+                    || bench.forward(op, fused),
+                    |outs| {
+                        // The combined VRAM measurement retains all outputs until both backwards finish.
+                        // The individual measurements consume each output as its gradient is computed.
+                        if op == Op::Combined { bench.backward(op, &outs) } else { bench.backward(op, outs) }
+                    },
+                )
+            };
+            let (u_tape, u_peak, u_disp) = measure(false);
+            let (f_tape, f_peak, f_disp) = measure(true);
+            let (u_ms, f_ms) = common::time_pair::<5, 2>(
+                &ctx,
+                repeats,
+                1e3,
+                || bench.run(op, false),
+                || bench.run(op, true),
+            );
+            println!(
+                "{:<22} {:<7} {:>8.2} {:>8.2} {:>7.2}x {:>8} {:>8} {:>10.1} {:>10.1} {:>10.1} {:>10.1}",
+                format!("{name} B{b}/{img}"),
+                mode,
+                u_ms,
+                f_ms,
+                u_ms / f_ms,
+                u_disp,
+                f_disp,
+                u_tape,
+                f_tape,
+                u_peak,
+                f_peak
+            );
+        }
         drop(bench);
         ctx.release_memory().unwrap();
     }
