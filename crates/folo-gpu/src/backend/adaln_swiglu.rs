@@ -6,10 +6,11 @@ use folo_core::{DType as CoreDType, Error, Result, Shape, Storage};
 use super::GpuBackend;
 use super::convert::{Core, kdt};
 use super::norm::{
-    check_eps, check_f32_stats, check_matching_grad, check_norm_float, check_norm_param_dtype,
-    check_norm_views, dense_param,
+    check_f32_stats, check_matching_grad, check_norm_float, check_norm_param_dtype, check_norm_views,
+    dense_param,
 };
 use super::storage::Dense;
+use super::validate::{check_dtype_eq, check_eps, check_min_storage_buffers, check_same_shape};
 use crate::kernels::{layer_norm, swiglu};
 use crate::profile;
 
@@ -86,6 +87,21 @@ fn try_row_strided_2d(v: &View<'_>, outer: usize, h: usize) -> Option<(usize, us
     (span < (1usize << 31)).then_some((off, rs))
 }
 
+fn parse_swiglu_split_dims(shape: &Shape, op: &'static str) -> Result<(usize, usize)> {
+    let dims = shape.dims();
+    let Some(&d2) = dims.last() else {
+        return Err(Error::InvalidShape { op, shape: shape.clone(), msg: "needs rank >= 1".into() });
+    };
+    if !d2.is_multiple_of(2) {
+        return Err(Error::InvalidShape {
+            op,
+            shape: shape.clone(),
+            msg: format!("last dimension must be even (got {d2})"),
+        });
+    }
+    Ok((dims[..dims.len() - 1].iter().product(), d2 / 2))
+}
+
 impl GpuBackend {
     fn adaln_view<'a>(
         &self,
@@ -94,29 +110,65 @@ impl GpuBackend {
         d: usize,
         vec4: bool,
     ) -> Result<(Dense<'a>, usize, usize)> {
-        if batch == 0 {
-            return Ok((Dense::Borrowed(self.buf(v)?), 0, d));
+        self.strided_row_view(v, batch, d, *v.layout.strides().last().unwrap(), vec4)
+    }
+
+    fn validate_adaln_common(
+        &self,
+        x: &View<'_>,
+        weight: Option<&View<'_>>,
+        bias: Option<&View<'_>>,
+        scale: Option<&View<'_>>,
+        shift: Option<&View<'_>>,
+        op: &'static str,
+    ) -> Result<(usize, usize, usize, usize, CoreDType)> {
+        if x.shape().rank() < 2 {
+            return Err(Error::InvalidShape {
+                op,
+                shape: x.shape().clone(),
+                msg: "needs rank >= 2 ([B, ..., D])".into(),
+            });
         }
-        let st = v.layout.strides();
-        let (s_b, s_d) = (st[0], *st.last().unwrap());
-        let off = v.layout.offset();
-        let row_stride = if batch > 1 { s_b } else { 0 };
-        let aligned_ok = !vec4 || (off.is_multiple_of(4) && row_stride.is_multiple_of(4));
-        let span = (batch - 1)
-            .checked_mul(row_stride)
-            .and_then(|s| s.checked_add(d))
-            .and_then(|s| s.checked_add(off));
-        if (d == 1 || s_d == 1) && aligned_ok && span.is_some_and(|s| s < (1usize << 31)) {
-            return Ok((Dense::Borrowed(self.buf(v)?), off, row_stride));
+        let (outer, d, dtype) = check_norm_views(self, x, &[weight, bias], op)?;
+        let dims = x.shape().dims();
+        let batch = dims[0];
+        let s_len: usize = dims[1..dims.len() - 1].iter().product();
+        for p in [scale, shift].into_iter().flatten() {
+            check_adaln_param(self, p, dtype, dims, op)?;
         }
-        Ok((self.dense(v)?, 0, d))
+        Ok((outer, batch, s_len, d, dtype))
+    }
+
+    fn validate_swiglu(
+        &self,
+        gate: &View<'_>,
+        others: &[&View<'_>],
+        op: &'static str,
+    ) -> Result<(usize, usize, CoreDType)> {
+        self.buf(gate)?;
+        for other in others {
+            self.buf(other)?;
+        }
+        let dtype = check_norm_float(self, gate, op)?;
+        for other in others {
+            check_dtype_eq(op, dtype, other.storage.dtype())?;
+            check_same_shape(op, gate.shape(), other.shape())?;
+        }
+        self.check_fits(gate, op)?;
+        for other in others {
+            self.check_fits(other, op)?;
+        }
+        let dims = gate.shape().dims();
+        let (outer, h) = if dims.is_empty() {
+            (1, 1)
+        } else {
+            (dims[..dims.len() - 1].iter().product(), dims[dims.len() - 1])
+        };
+        Ok((outer, h, dtype))
     }
 
     fn swiglu_view<'a>(&self, v: &'a View<'a>, outer: usize, h: usize) -> Result<(Dense<'a>, usize, usize)> {
-        if outer == 0 || h == 0 {
-            return Ok((Dense::Borrowed(self.buf(v)?), 0, h));
-        }
-        if v.layout.contiguous_range() == Some(0..v.layout.numel()) {
+        if outer == 0 || h == 0 || v.layout.contiguous_range() == Some(0..v.layout.numel()) {
             return Ok((Dense::Borrowed(self.buf(v)?), 0, h));
         }
         if let Some((off, rs)) = try_row_strided_2d(v, outer, h) {
@@ -137,23 +189,15 @@ impl GpuBackend {
     ) -> Result<(Storage, Storage)> {
         let op = "layer_norm_adaln";
         check_eps(eps, op)?;
-        if x.shape().rank() < 2 {
-            return Err(Error::InvalidShape {
-                op,
-                shape: x.shape().clone(),
-                msg: "needs rank >= 2 ([B, ..., D])".into(),
-            });
-        }
-        let (outer, d, dtype) = check_norm_views(self, &x, &[weight.as_ref(), bias.as_ref()], op)?;
-        let dims = x.shape().dims();
-        let batch = dims[0];
-        let s_len: usize = dims[1..dims.len() - 1].iter().product();
-        for p in [scale.as_ref(), shift.as_ref()].into_iter().flatten() {
-            check_adaln_param(self, p, dtype, dims, op)?;
-        }
-        if self.ctx.caps().max_storage_buffers < 7 {
-            return Err(Error::NotSupported { op, backend: super::BACKEND_NAME });
-        }
+        let (outer, batch, s_len, d, dtype) = self.validate_adaln_common(
+            &x,
+            weight.as_ref(),
+            bias.as_ref(),
+            scale.as_ref(),
+            shift.as_ref(),
+            op,
+        )?;
+        check_min_storage_buffers(&self.ctx, 7, op)?;
         let _p = profile::scope(|| format!("ln_adaln_fwd {batch}x{s_len}x{d} {dtype:?}"));
         let len = x.layout.numel();
         let stats_len = outer.checked_mul(2).ok_or_else(|| Error::InvalidShape {
@@ -200,20 +244,14 @@ impl GpuBackend {
         need: [bool; 5],
     ) -> Result<[Option<Storage>; 5]> {
         let op = "layer_norm_adaln_backward";
-        if x.shape().rank() < 2 {
-            return Err(Error::InvalidShape {
-                op,
-                shape: x.shape().clone(),
-                msg: "needs rank >= 2 ([B, ..., D])".into(),
-            });
-        }
-        let (outer, d, dtype) = check_norm_views(self, &x, &[weight.as_ref(), bias.as_ref()], op)?;
-        let dims = x.shape().dims();
-        let batch = dims[0];
-        let s_len: usize = dims[1..dims.len() - 1].iter().product();
-        for p in [scale.as_ref(), shift.as_ref()].into_iter().flatten() {
-            check_adaln_param(self, p, dtype, dims, op)?;
-        }
+        let (outer, batch, s_len, d, dtype) = self.validate_adaln_common(
+            &x,
+            weight.as_ref(),
+            bias.as_ref(),
+            scale.as_ref(),
+            shift.as_ref(),
+            op,
+        )?;
         check_matching_grad(self, &x, &grad, dtype, op)?;
         let stats_len = outer.checked_mul(2).ok_or_else(|| Error::InvalidShape {
             op,
@@ -221,9 +259,7 @@ impl GpuBackend {
             msg: "stats size overflow".into(),
         })?;
         check_f32_stats(self, &stats, stats_len, op, "stats length mismatch")?;
-        if self.ctx.caps().max_storage_buffers < 6 {
-            return Err(Error::NotSupported { op, backend: super::BACKEND_NAME });
-        }
+        check_min_storage_buffers(&self.ctx, 6, op)?;
         let [need_x, need_w, need_b, need_sc, need_sh] = need;
         let _p = profile::scope(|| format!("ln_adaln_bwd {batch}x{s_len}x{d} {dtype:?}"));
         let len = x.layout.numel();
@@ -232,11 +268,11 @@ impl GpuBackend {
             shape: x.shape().clone(),
             msg: "batch * d overflow".into(),
         })?;
-        let dx = need_x.then(|| self.alloc(dtype, len)).transpose()?;
-        let dw = need_w.then(|| self.alloc(CoreDType::F32, d)).transpose()?;
-        let db = need_b.then(|| self.alloc(CoreDType::F32, d)).transpose()?;
-        let dsc = need_sc.then(|| self.alloc(CoreDType::F32, bd)).transpose()?;
-        let dsh = need_sh.then(|| self.alloc(CoreDType::F32, bd)).transpose()?;
+        let dx = self.alloc_opt(need_x, dtype, len)?;
+        let dw = self.alloc_opt(need_w, CoreDType::F32, d)?;
+        let db = self.alloc_opt(need_b, CoreDType::F32, d)?;
+        let dsc = self.alloc_opt(need_sc, CoreDType::F32, bd)?;
+        let dsh = self.alloc_opt(need_sh, CoreDType::F32, bd)?;
         if need.iter().any(|&v| v) {
             let vec4 = d.is_multiple_of(4);
             let (xd, gd, sd, wd, bd_buf) = (
@@ -278,23 +314,7 @@ impl GpuBackend {
 
     pub(super) fn run_swiglu_fwd(&self, gate: View<'_>, up: View<'_>) -> Result<Storage> {
         let op = "swiglu";
-        self.buf(&gate)?;
-        self.buf(&up)?;
-        let dtype = check_norm_float(self, &gate, op)?;
-        if up.storage.dtype() != dtype {
-            return Err(Error::DTypeMismatch { op, expected: dtype, got: up.storage.dtype() });
-        }
-        if gate.shape() != up.shape() {
-            return Err(Error::ShapeMismatch { op, lhs: gate.shape().clone(), rhs: up.shape().clone() });
-        }
-        self.check_fits(&gate, op)?;
-        self.check_fits(&up, op)?;
-        let dims = gate.shape().dims();
-        let (outer, h) = if dims.is_empty() {
-            (1, 1)
-        } else {
-            (dims[..dims.len() - 1].iter().product(), dims[dims.len() - 1])
-        };
+        let (outer, h, dtype) = self.validate_swiglu(&gate, &[&up], op)?;
         let _p = profile::scope(|| format!("swiglu_fwd {outer}x{h} {dtype:?}"));
         let len = gate.layout.numel();
         self.alloc_wrap_nonempty(dtype, len, |out| {
@@ -322,38 +342,12 @@ impl GpuBackend {
         need_up: bool,
     ) -> Result<(Option<Storage>, Option<Storage>)> {
         let op = "swiglu_backward";
-        self.buf(&gate)?;
-        self.buf(&up)?;
-        self.buf(&grad)?;
-        let dtype = check_norm_float(self, &gate, op)?;
-        for other in [&up, &grad] {
-            if other.storage.dtype() != dtype {
-                return Err(Error::DTypeMismatch { op, expected: dtype, got: other.storage.dtype() });
-            }
-            if other.shape() != gate.shape() {
-                return Err(Error::ShapeMismatch {
-                    op,
-                    lhs: gate.shape().clone(),
-                    rhs: other.shape().clone(),
-                });
-            }
-        }
-        self.check_fits(&gate, op)?;
-        self.check_fits(&up, op)?;
-        self.check_fits(&grad, op)?;
-        if self.ctx.caps().max_storage_buffers < 5 {
-            return Err(Error::NotSupported { op, backend: super::BACKEND_NAME });
-        }
-        let dims = gate.shape().dims();
-        let (outer, h) = if dims.is_empty() {
-            (1, 1)
-        } else {
-            (dims[..dims.len() - 1].iter().product(), dims[dims.len() - 1])
-        };
+        let (outer, h, dtype) = self.validate_swiglu(&gate, &[&up, &grad], op)?;
+        check_min_storage_buffers(&self.ctx, 5, op)?;
         let _p = profile::scope(|| format!("swiglu_bwd {outer}x{h} {dtype:?}"));
         let len = gate.layout.numel();
-        let dgate = need_gate.then(|| self.alloc(dtype, len)).transpose()?;
-        let dup = need_up.then(|| self.alloc(dtype, len)).transpose()?;
+        let dgate = self.alloc_opt(need_gate, dtype, len)?;
+        let dup = self.alloc_opt(need_up, dtype, len)?;
         if len > 0 && (need_gate || need_up) {
             let (gd, g_off, g_stride) = self.swiglu_view(&gate, outer, h)?;
             let (ud, u_off, u_stride) = self.swiglu_view(&up, outer, h)?;
@@ -379,26 +373,9 @@ impl GpuBackend {
         self.buf(&gate_up)?;
         let dtype = check_norm_float(self, &gate_up, op)?;
         self.check_fits(&gate_up, op)?;
-        let dims = gate_up.shape().dims();
-        let Some(&d2) = dims.last() else {
-            return Err(Error::InvalidShape {
-                op,
-                shape: gate_up.shape().clone(),
-                msg: "needs rank >= 1".into(),
-            });
-        };
-        if !d2.is_multiple_of(2) {
-            return Err(Error::InvalidShape {
-                op,
-                shape: gate_up.shape().clone(),
-                msg: format!("last dimension must be even (got {d2})"),
-            });
-        }
-        let h = d2 / 2;
-        let outer: usize = dims[..dims.len() - 1].iter().product();
+        let (outer, h) = parse_swiglu_split_dims(gate_up.shape(), op)?;
         let _p = profile::scope(|| format!("swiglu_split_fwd {outer}x{h} {dtype:?}"));
-        let out_len = outer * h;
-        self.alloc_wrap_nonempty(dtype, out_len, |out| {
+        self.alloc_wrap_nonempty(dtype, outer * h, |out| {
             let xd = self.dense(&gate_up)?;
             swiglu::swiglu_split_forward(&self.ctx, xd.raw(), out, outer, h, kdt(dtype)).core()
         })
@@ -409,34 +386,13 @@ impl GpuBackend {
         self.buf(&gate_up)?;
         self.buf(&grad)?;
         let dtype = check_norm_float(self, &gate_up, op)?;
-        if grad.storage.dtype() != dtype {
-            return Err(Error::DTypeMismatch { op, expected: dtype, got: grad.storage.dtype() });
-        }
+        check_dtype_eq(op, dtype, grad.storage.dtype())?;
         self.check_fits(&gate_up, op)?;
         self.check_fits(&grad, op)?;
-        let dims = gate_up.shape().dims();
-        let Some(&d2) = dims.last() else {
-            return Err(Error::InvalidShape {
-                op,
-                shape: gate_up.shape().clone(),
-                msg: "needs rank >= 1".into(),
-            });
-        };
-        if !d2.is_multiple_of(2) {
-            return Err(Error::InvalidShape {
-                op,
-                shape: gate_up.shape().clone(),
-                msg: format!("last dimension must be even (got {d2})"),
-            });
-        }
-        let h = d2 / 2;
-        let mut g_dims = dims.to_vec();
-        g_dims[dims.len() - 1] = h;
-        let expected_g = Shape::new(&g_dims);
-        if grad.shape() != &expected_g {
-            return Err(Error::ShapeMismatch { op, lhs: expected_g, rhs: grad.shape().clone() });
-        }
-        let outer: usize = dims[..dims.len() - 1].iter().product();
+        let (outer, h) = parse_swiglu_split_dims(gate_up.shape(), op)?;
+        let mut g_dims = gate_up.shape().dims().to_vec();
+        *g_dims.last_mut().unwrap() = h;
+        check_same_shape(op, &Shape::new(&g_dims), grad.shape())?;
         let _p = profile::scope(|| format!("swiglu_split_bwd {outer}x{h} {dtype:?}"));
         let in_len = gate_up.layout.numel();
         self.alloc_wrap_nonempty(dtype, in_len, |out| {

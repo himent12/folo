@@ -4,11 +4,17 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use folo_core::backend::{DetectDecode, View};
-use folo_core::{DType as CoreDType, Error, NormAct, Result, Shape, Storage};
+use folo_core::{DType as CoreDType, Error, NormAct, Result, Shape, Storage, Tensor};
 
 use super::convert::{Core, elem, kdt, strided_of};
 use super::norm::check_norm_float;
-use super::{BACKEND_NAME, GpuBackend};
+use super::storage::{Dense, OwnedDense, alloc_min4, owned_dense_tensor, strided_row_layout};
+use super::validate::{
+    check_device_eq, check_dtype_eq, check_eps, check_gpu_float, check_inference_only, check_layout_fits,
+    check_min_storage_buffers, check_norm_param_float, check_shape_eq, check_stats_mask, check_unit_alpha,
+    ctx_ready, detect_output_plan, require_ctx_with_bufs, storage_bytes_fit,
+};
+use super::{BACKEND_NAME, GpuBackend, raw_storage_buf};
 use crate::context::GpuContext;
 use crate::error::GpuError;
 use crate::kernels::peak_suppress::{self, PeakSuppressConfig, PeakSuppressGradOut};
@@ -17,13 +23,6 @@ use crate::kernels::strided;
 use crate::kernels::vision::{self, AdagnAct, AdagnActConfig, AdagnFilmBuf, QkRmsNormRope2dConfig};
 use crate::pool::GpuBuffer;
 use crate::profile;
-
-fn check_shape_eq(op: &'static str, expected: &[usize], actual: &Shape) -> Result<()> {
-    if actual.dims() != expected {
-        return Err(Error::ShapeMismatch { op, lhs: Shape::new(expected), rhs: actual.clone() });
-    }
-    Ok(())
-}
 
 static STORAGE_PREFLIGHT_CAP: AtomicU64 = AtomicU64::new(0);
 
@@ -82,22 +81,17 @@ pub fn try_sppf_maxpool3(x: &folo_core::Tensor) -> Result<Option<folo_core::Tens
     if out_elems > u32::MAX as usize {
         return Ok(None);
     }
-    let Some(ctx) = super::context_for(dev) else { return Ok(None) };
-    if ctx.caps().max_storage_buffers < 2
-        || ctx.caps().max_workgroup_storage < 5824
-        || (dt == CoreDType::F16 && !ctx.caps().shader_f16)
-    {
+    let Some(ctx) = ctx_ready(dev, 2, dt == CoreDType::F16) else { return Ok(None) };
+    if ctx.caps().max_workgroup_storage < 5824 {
         return Ok(None);
     }
-    let (Ok(in_bytes), Ok(out_bytes)) = (elem(dt).buffer_bytes(in_elems), elem(dt).buffer_bytes(out_elems))
+    let (Some(_), Some(out_bytes)) =
+        (storage_bytes_fit(&ctx, dt, in_elems), storage_bytes_fit(&ctx, dt, out_elems))
     else {
         return Ok(None);
     };
-    if !storage_fits(&ctx, in_bytes) || !storage_fits(&ctx, out_bytes) {
-        return Ok(None);
-    }
     let _p = profile::scope(|| format!("sppf_maxpool3 {b}x{c}x{h}x{w} {dt:?}"));
-    let xd = dense_gpu_tensor(&ctx, x, OP)?;
+    let xd = owned_dense_tensor(&ctx, x, OP)?;
     let out = ctx.alloc(out_bytes).core()?;
     pooling::sppf_maxpool3(&ctx, xd.raw(), out.raw(), [b, c, h, w], kdt(dt)).core()?;
     super::tensor_from_buffer(dev, dt, [b, out_c, h, w], out).map(Some)
@@ -133,12 +127,11 @@ pub fn try_project_upcat2x(
     ) else {
         return Ok(None);
     };
-    let Some(ctx) = super::context_for(dev) else {
+    let Some(ctx) = ctx_ready(dev, 6, dt == CoreDType::F16) else {
         return Ok(None);
     };
-    if ctx.caps().max_storage_buffers < 6
-        || ctx.caps().max_workgroup_storage < 8256
-        || (dt == CoreDType::F16 && (!ctx.caps().shader_f16 || (ctx.tensor_cores() && !p.prefer_over_coop())))
+    if ctx.caps().max_workgroup_storage < 8256
+        || (dt == CoreDType::F16 && ctx.tensor_cores() && !p.prefer_over_coop())
     {
         return Ok(None);
     }
@@ -222,18 +215,12 @@ fn rgb_feedback<const MOTION: bool>(
     let unsupported = || Error::NotSupported { op, backend: BACKEND_NAME };
     let dev = raw.device();
     let dt = raw.dtype();
-    if history.device() != dev {
-        return Err(Error::DeviceMismatch { op, lhs: dev, rhs: history.device() });
-    }
+    check_device_eq(op, dev, history.device())?;
     if !matches!(dt, CoreDType::F16 | CoreDType::F32) {
         return Err(Error::UnsupportedDType { op, dtype: dt });
     }
-    if history.dtype() != dt {
-        return Err(Error::DTypeMismatch { op, expected: dt, got: history.dtype() });
-    }
-    if folo_core::is_grad_enabled() && (raw.requires_grad() || history.requires_grad()) {
-        return Err(Error::InvalidArgument { op, msg: "inference only".into() });
-    }
+    check_dtype_eq(op, dt, history.dtype())?;
+    check_inference_only(op, [raw, history])?;
     let (b, cc, h, w) = history.dims4()?;
     check_shape_eq(op, &[b, 3, h, w], raw.shape())?;
     let ctx = super::context_for(dev).ok_or_else(unsupported)?;
@@ -253,84 +240,36 @@ fn rgb_feedback<const MOTION: bool>(
     super::tensor_from_buffer(dev, dt, [b, 3, h, w], out)
 }
 
-enum OwnedOrRaw {
-    Existing(wgpu::Buffer),
-    Dense(GpuBuffer),
-}
-
-impl OwnedOrRaw {
-    fn raw(&self) -> &wgpu::Buffer {
-        match self {
-            Self::Existing(b) => b,
-            Self::Dense(b) => b.raw(),
-        }
-    }
-}
-
-fn check_gpu_float(ctx: &GpuContext, dt: CoreDType, op: &'static str) -> Result<()> {
-    match dt {
-        CoreDType::F32 => Ok(()),
-        CoreDType::F16 if ctx.caps().shader_f16 => Ok(()),
-        _ => Err(Error::UnsupportedDType { op, dtype: dt }),
-    }
-}
-
-fn dense_gpu_tensor(ctx: &GpuContext, t: &folo_core::Tensor, op: &'static str) -> Result<OwnedOrRaw> {
-    t.with_view(|v| {
-        let src = super::raw_storage_buf(v.storage)
-            .ok_or_else(|| Error::NotSupported { op, backend: BACKEND_NAME })?;
-        if !v.layout.fits(v.storage.len()) {
-            return Err(Error::InvalidShape {
-                op,
-                shape: v.layout.shape().clone(),
-                msg: "layout reaches outside its storage".into(),
-            });
-        }
-        if (v.layout.is_contiguous() && v.layout.offset() == 0) || v.layout.numel() == 0 {
-            return Ok(OwnedOrRaw::Existing(src.clone()));
-        }
-        let dt = v.storage.dtype();
-        let out = ctx.alloc(elem(dt).buffer_bytes(v.layout.numel()).core()?).core()?;
-        strided::gather_strided(ctx, elem(dt), src, &strided_of(v.layout), out.raw()).core()?;
-        Ok(OwnedOrRaw::Dense(out))
-    })
-}
-
 fn film_gpu_tensor(
     ctx: &GpuContext,
-    t: &folo_core::Tensor,
+    t: &Tensor,
     batch: usize,
     channels: usize,
     op: &'static str,
-) -> Result<(OwnedOrRaw, usize, usize)> {
+) -> Result<(OwnedDense, usize, usize)> {
     t.with_view(|v| {
-        let src = super::raw_storage_buf(v.storage)
-            .ok_or_else(|| Error::NotSupported { op, backend: BACKEND_NAME })?;
-        if !v.layout.fits(v.storage.len()) {
-            return Err(Error::InvalidShape {
-                op,
-                shape: v.layout.shape().clone(),
-                msg: "layout reaches outside its storage".into(),
-            });
-        }
-        if batch == 0 {
-            return Ok((OwnedOrRaw::Existing(src.clone()), 0, channels));
-        }
-        let st = v.layout.strides();
-        let (s_b, s_c) = (st[0], st[1]);
-        let off = v.layout.offset();
-        let row_stride = if batch > 1 { s_b } else { 0 };
-        let span = (batch - 1)
-            .checked_mul(row_stride)
-            .and_then(|s| s.checked_add(channels))
-            .and_then(|s| s.checked_add(off));
-        if (channels == 1 || s_c == 1) && span.is_some_and(|s| s < (1usize << 31)) {
-            return Ok((OwnedOrRaw::Existing(src.clone()), off, row_stride));
+        let src = raw_storage_buf(v.storage).ok_or(Error::NotSupported { op, backend: BACKEND_NAME })?;
+        check_layout_fits(v.layout, v.storage.len(), op)?;
+        if let Some((off, row_stride)) = strided_row_layout(&v, batch, channels, v.layout.strides()[1], false)
+        {
+            return Ok((OwnedDense::Existing(src.clone()), off, row_stride));
         }
         let dt = v.storage.dtype();
-        let out = ctx.alloc(elem(dt).buffer_bytes(v.layout.numel()).core()?).core()?;
+        let out = alloc_min4(ctx, dt, v.layout.numel())?;
         strided::gather_strided(ctx, elem(dt), src, &strided_of(v.layout), out.raw()).core()?;
-        Ok((OwnedOrRaw::Dense(out), 0, channels))
+        Ok((OwnedDense::Owned(out), 0, channels))
+    })
+}
+
+fn adagn_film_buf<'a>(
+    prepared: &'a Option<(OwnedDense, usize, usize)>,
+    tensor: Option<&Tensor>,
+) -> Option<AdagnFilmBuf<'a>> {
+    prepared.as_ref().zip(tensor).map(|((b, offset, row_stride), t)| AdagnFilmBuf {
+        buf: b.raw(),
+        dtype: kdt(t.dtype()),
+        offset: *offset,
+        row_stride: *row_stride,
     })
 }
 
@@ -356,29 +295,10 @@ pub fn group_norm_film_act(
 ) -> Result<folo_core::Tensor> {
     const OP: &str = "group_norm_film_act";
     let dev = x.device();
-    let ctx = super::context_for(dev).ok_or(Error::NotSupported { op: OP, backend: BACKEND_NAME })?;
-    if ctx.caps().max_storage_buffers < 6 {
-        return Err(Error::NotSupported { op: OP, backend: BACKEND_NAME });
-    }
-    let dt = x.dtype();
-    check_gpu_float(&ctx, dt, OP)?;
-    if !eps.is_finite() || eps < 0.0 {
-        return Err(Error::InvalidArgument {
-            op: OP,
-            msg: format!("eps must be finite and >= 0 (got {eps})"),
-        });
-    }
-    if folo_core::is_grad_enabled()
-        && [x]
-            .into_iter()
-            .chain(gamma)
-            .chain(beta)
-            .chain(film_scale)
-            .chain(film_shift)
-            .any(|t| t.requires_grad())
-    {
-        return Err(Error::InvalidArgument { op: OP, msg: "inference only".into() });
-    }
+    let ctx = require_ctx_with_bufs(dev, 6, OP)?;
+    let dt = check_gpu_float(&ctx, x.dtype(), OP)?;
+    check_eps(eps, OP)?;
+    check_inference_only(OP, [x].into_iter().chain(gamma).chain(beta).chain(film_scale).chain(film_shift))?;
     let (batch, channels, height, width) = x.dims4().map_err(|_| Error::InvalidShape {
         op: OP,
         shape: x.shape().clone(),
@@ -392,16 +312,9 @@ pub fn group_norm_film_act(
             ),
         });
     }
-    let check_opt_dt = |t: &folo_core::Tensor| -> Result<()> {
-        if t.device() != dev {
-            return Err(Error::DeviceMismatch { op: OP, lhs: dev, rhs: t.device() });
-        }
-        match t.dtype() {
-            CoreDType::F32 => Ok(()),
-            CoreDType::F16 if dt == CoreDType::F16 && ctx.caps().shader_f16 => Ok(()),
-            CoreDType::F16 => Err(Error::DTypeMismatch { op: OP, expected: CoreDType::F32, got: t.dtype() }),
-            other => Err(Error::UnsupportedDType { op: OP, dtype: other }),
-        }
+    let check_opt_dt = |t: &Tensor| -> Result<()> {
+        check_device_eq(OP, dev, t.device())?;
+        check_norm_param_float(&ctx, t.dtype(), dt, OP)
     };
     for p in [gamma, beta].into_iter().flatten() {
         check_opt_dt(p)?;
@@ -422,9 +335,9 @@ pub fn group_norm_film_act(
     let _p = profile::scope(|| {
         format!("adagn_act {batch}x{channels}x{height}x{width} g={num_groups} {act:?} {dt:?}")
     });
-    let xd = dense_gpu_tensor(&ctx, x, OP)?;
-    let gd = gamma.map(|t| dense_gpu_tensor(&ctx, t, OP)).transpose()?;
-    let bd = beta.map(|t| dense_gpu_tensor(&ctx, t, OP)).transpose()?;
+    let xd = owned_dense_tensor(&ctx, x, OP)?;
+    let gd = gamma.map(|t| owned_dense_tensor(&ctx, t, OP)).transpose()?;
+    let bd = beta.map(|t| owned_dense_tensor(&ctx, t, OP)).transpose()?;
     let fsd = film_scale.map(|t| film_gpu_tensor(&ctx, t, batch, channels, OP)).transpose()?;
     let fbd = film_shift.map(|t| film_gpu_tensor(&ctx, t, batch, channels, OP)).transpose()?;
     let out = ctx.alloc(elem(dt).buffer_bytes(x.numel()).core()?).core()?;
@@ -438,18 +351,8 @@ pub fn group_norm_film_act(
         xd.raw(),
         gd.as_ref().zip(gamma).map(|(b, t)| (b.raw(), kdt(t.dtype()))),
         bd.as_ref().zip(beta).map(|(b, t)| (b.raw(), kdt(t.dtype()))),
-        fsd.as_ref().zip(film_scale).map(|((b, offset, row_stride), t)| AdagnFilmBuf {
-            buf: b.raw(),
-            dtype: kdt(t.dtype()),
-            offset: *offset,
-            row_stride: *row_stride,
-        }),
-        fbd.as_ref().zip(film_shift).map(|((b, offset, row_stride), t)| AdagnFilmBuf {
-            buf: b.raw(),
-            dtype: kdt(t.dtype()),
-            offset: *offset,
-            row_stride: *row_stride,
-        }),
+        adagn_film_buf(&fsd, film_scale),
+        adagn_film_buf(&fbd, film_shift),
         out.raw(),
         AdagnActConfig { batch, channels, height, width, num_groups, eps, act: adagn_act, dtype: kdt(dt) },
     )
@@ -480,23 +383,10 @@ pub fn qk_rmsnorm_rope2d(
 ) -> Result<folo_core::Tensor> {
     const OP: &str = "qk_rmsnorm_rope2d";
     let dev = x.device();
-    let ctx = super::context_for(dev).ok_or(Error::NotSupported { op: OP, backend: BACKEND_NAME })?;
-    if ctx.caps().max_storage_buffers < 7 {
-        return Err(Error::NotSupported { op: OP, backend: BACKEND_NAME });
-    }
-    let x_dt = x.dtype();
-    check_gpu_float(&ctx, x_dt, OP)?;
-    if !eps.is_finite() || eps < 0.0 {
-        return Err(Error::InvalidArgument {
-            op: OP,
-            msg: format!("eps must be finite and >= 0 (got {eps})"),
-        });
-    }
-    if folo_core::is_grad_enabled()
-        && [x, cos_h, sin_h, cos_w, sin_w].into_iter().chain(weight).any(|t| t.requires_grad())
-    {
-        return Err(Error::InvalidArgument { op: OP, msg: "inference only".into() });
-    }
+    let ctx = require_ctx_with_bufs(dev, 7, OP)?;
+    let x_dt = check_gpu_float(&ctx, x.dtype(), OP)?;
+    check_eps(eps, OP)?;
+    check_inference_only(OP, [x, cos_h, sin_h, cos_w, sin_w].into_iter().chain(weight))?;
     let (batch, heads, seq_len, head_dim) = x.dims4().map_err(|_| Error::InvalidShape {
         op: OP,
         shape: x.shape().clone(),
@@ -517,24 +407,17 @@ pub fn qk_rmsnorm_rope2d(
     }
     let q = head_dim / 4;
     let w_dt = if let Some(w) = weight {
-        if w.device() != dev {
-            return Err(Error::DeviceMismatch { op: OP, lhs: dev, rhs: w.device() });
-        }
-        check_gpu_float(&ctx, w.dtype(), OP)?;
+        check_device_eq(OP, dev, w.device())?;
+        let dt = check_gpu_float(&ctx, w.dtype(), OP)?;
         check_shape_eq(OP, &[head_dim], w.shape())?;
-        w.dtype()
+        dt
     } else {
         CoreDType::F32
     };
-    let table_dt = cos_h.dtype();
-    check_gpu_float(&ctx, table_dt, OP)?;
+    let table_dt = check_gpu_float(&ctx, cos_h.dtype(), OP)?;
     for (t, min_rows) in [(cos_h, grid_h), (sin_h, grid_h), (cos_w, grid_w), (sin_w, grid_w)] {
-        if t.device() != dev {
-            return Err(Error::DeviceMismatch { op: OP, lhs: dev, rhs: t.device() });
-        }
-        if t.dtype() != table_dt {
-            return Err(Error::DTypeMismatch { op: OP, expected: table_dt, got: t.dtype() });
-        }
+        check_device_eq(OP, dev, t.device())?;
+        check_dtype_eq(OP, table_dt, t.dtype())?;
         let dims = t.dims();
         if dims.len() != 2 || dims[0] < min_rows || dims[1] != q {
             return Err(Error::InvalidShape {
@@ -547,17 +430,17 @@ pub fn qk_rmsnorm_rope2d(
 
     let _p =
         profile::scope(|| format!("qk_rmsnorm_rope2d {batch}x{heads}x{grid_h}x{grid_w}x{head_dim} {x_dt:?}"));
-    let xd = dense_gpu_tensor(&ctx, x, OP)?;
-    let wd = weight.map(|t| dense_gpu_tensor(&ctx, t, OP)).transpose()?;
-    let chd = dense_gpu_tensor(&ctx, cos_h, OP)?;
-    let shd = dense_gpu_tensor(&ctx, sin_h, OP)?;
-    let cwd = dense_gpu_tensor(&ctx, cos_w, OP)?;
-    let swd = dense_gpu_tensor(&ctx, sin_w, OP)?;
+    let xd = owned_dense_tensor(&ctx, x, OP)?;
+    let wd = weight.map(|t| owned_dense_tensor(&ctx, t, OP)).transpose()?;
+    let chd = owned_dense_tensor(&ctx, cos_h, OP)?;
+    let shd = owned_dense_tensor(&ctx, sin_h, OP)?;
+    let cwd = owned_dense_tensor(&ctx, cos_w, OP)?;
+    let swd = owned_dense_tensor(&ctx, sin_w, OP)?;
     let out = ctx.alloc(elem(x_dt).buffer_bytes(x.numel()).core()?).core()?;
     vision::qk_rmsnorm_rope2d(
         &ctx,
         xd.raw(),
-        wd.as_ref().map(OwnedOrRaw::raw),
+        wd.as_ref().map(OwnedDense::raw),
         chd.raw(),
         shd.raw(),
         cwd.raw(),
@@ -579,6 +462,69 @@ pub fn qk_rmsnorm_rope2d(
     super::tensor_from_buffer(dev, x_dt, [batch, heads, seq_len, head_dim], out)
 }
 
+fn check_detect_decode_params(op: &'static str, p: &DetectDecode) -> Result<()> {
+    if p.reg_max == 0 || p.num_classes == 0 {
+        return Err(Error::InvalidArgument {
+            op,
+            msg: format!("reg_max and num_classes must be non-zero ({p:?})"),
+        });
+    }
+    Ok(())
+}
+
+fn check_detect_head_dtypes(
+    op: &'static str,
+    box_dt: CoreDType,
+    cls_dt: CoreDType,
+    anchors_dt: CoreDType,
+    iou_dt: Option<CoreDType>,
+) -> Result<()> {
+    check_dtype_eq(op, box_dt, cls_dt)?;
+    check_dtype_eq(op, CoreDType::F32, anchors_dt)?;
+    if let Some(dt) = iou_dt {
+        check_dtype_eq(op, box_dt, dt)?;
+    }
+    Ok(())
+}
+
+fn validate_detect_head_shapes(
+    op: &'static str,
+    box_shape: &Shape,
+    cls_shape: &Shape,
+    iou_shape: Option<&Shape>,
+    anchors_shape: &Shape,
+    p: &DetectDecode,
+) -> Result<(usize, usize, usize)> {
+    let inv_shape = |msg: String| Error::InvalidShape { op, shape: box_shape.clone(), msg };
+    let box_ch =
+        p.reg_max.checked_mul(4).ok_or_else(|| inv_shape(format!("4 * reg_max overflows ({p:?})")))?;
+    let [b, r, a] = *box_shape.dims() else {
+        return Err(inv_shape("expected [B, 4 * reg_max, A]".into()));
+    };
+    if a == 0 || r != box_ch {
+        return Err(inv_shape(format!("expected [{b}, {box_ch}, A] with A > 0")));
+    }
+    check_shape_eq(op, &[b, p.num_classes, a], cls_shape)?;
+    check_shape_eq(op, &[3, a], anchors_shape)?;
+    if let Some(iou) = iou_shape {
+        check_shape_eq(op, &[b, 1, a], iou)?;
+    }
+    Ok((b, a, box_ch))
+}
+
+fn checked_detect_max_in(
+    op: &'static str,
+    box_shape: &Shape,
+    b: usize,
+    a: usize,
+    num_classes: usize,
+    box_ch: usize,
+) -> Result<usize> {
+    let inv_shape = |msg: &str| Error::InvalidShape { op, shape: box_shape.clone(), msg: msg.into() };
+    let ba = b.checked_mul(a).ok_or_else(|| inv_shape("batch * anchors overflows"))?;
+    ba.checked_mul(num_classes.max(box_ch)).ok_or_else(|| inv_shape("head input size overflows"))
+}
+
 /// Decode raw detection-head outputs into `U32 [B, 1 + W·A]` candidate records on a `folo-gpu` device,
 /// optionally fusing `iou_raw` (`iou_alpha` in `0..=1`) and packing inline DFL side moments
 /// (`DETECT_STATS_MOMENTS`) and/or mean 4-side Shannon entropy (`DETECT_STATS_ENTROPY`) into each
@@ -589,140 +535,127 @@ pub fn qk_rmsnorm_rope2d(
 /// adapter's storage-buffer binding limit (allowing callers to fall back to compact 7-word decode + `dfl_stats`).
 #[allow(clippy::too_many_arguments)]
 pub fn detect_candidates_with_stats(
-    box_raw: &folo_core::Tensor,
-    cls_raw: &folo_core::Tensor,
-    iou_raw: Option<&folo_core::Tensor>,
-    anchors: &folo_core::Tensor,
+    box_raw: &Tensor,
+    cls_raw: &Tensor,
+    iou_raw: Option<&Tensor>,
+    anchors: &Tensor,
     p: &DetectDecode,
     iou_alpha: f32,
     stats_mask: u32,
-) -> Result<Option<folo_core::Tensor>> {
+) -> Result<Option<Tensor>> {
     const OP: &str = "detect_candidates";
     let dev = box_raw.device();
-    let Some(ctx) = super::context_for(dev) else { return Ok(None) };
     let box_dt = box_raw.dtype();
-    if ctx.caps().max_storage_buffers < 5 || (box_dt == CoreDType::F16 && !ctx.caps().shader_f16) {
-        return Ok(None);
-    }
-    let inv_arg = |msg: String| Error::InvalidArgument { op: OP, msg };
-    let inv_shape = |msg: String| Error::InvalidShape { op: OP, shape: box_raw.shape().clone(), msg };
-    let check_dt = |t: &folo_core::Tensor, expected: CoreDType| -> Result<()> {
-        if t.dtype() != expected {
-            Err(Error::DTypeMismatch { op: OP, expected, got: t.dtype() })
-        } else {
-            Ok(())
-        }
-    };
+    let Some(ctx) = ctx_ready(dev, 5, box_dt == CoreDType::F16) else { return Ok(None) };
 
-    if !iou_alpha.is_finite() || !(0.0..=1.0).contains(&iou_alpha) {
-        return Err(inv_arg(format!("iou_alpha must be in 0..=1, got {iou_alpha}")));
-    }
-    if stats_mask > (vision::DETECT_STATS_MOMENTS | vision::DETECT_STATS_ENTROPY) {
-        return Err(inv_arg(format!("invalid stats_mask {stats_mask}")));
-    }
-    if p.reg_max == 0 || p.num_classes == 0 {
-        return Err(inv_arg(format!("reg_max and num_classes must be non-zero ({p:?})")));
-    }
+    check_unit_alpha(OP, "iou_alpha", iou_alpha)?;
+    check_stats_mask(OP, stats_mask)?;
+    check_detect_decode_params(OP, p)?;
     for t in [cls_raw, anchors].into_iter().chain(iou_raw) {
-        if t.device() != dev {
-            return Err(Error::DeviceMismatch { op: OP, lhs: dev, rhs: t.device() });
-        }
+        check_device_eq(OP, dev, t.device())?;
     }
     if !matches!(box_dt, CoreDType::F32 | CoreDType::F16) {
         return Err(Error::UnsupportedDType { op: OP, dtype: box_dt });
     }
-    check_dt(cls_raw, box_dt)?;
-    check_dt(anchors, CoreDType::F32)?;
-    if let Some(iou) = iou_raw {
-        check_dt(iou, box_dt)?;
-    }
-    let box_ch =
-        p.reg_max.checked_mul(4).ok_or_else(|| inv_shape(format!("4 * reg_max overflows ({p:?})")))?;
-    let [b, r, a] = *box_raw.dims() else {
-        return Err(inv_shape("expected [B, 4 * reg_max, A]".into()));
-    };
-    if a == 0 || r != box_ch {
-        return Err(inv_shape(format!("expected [{b}, {box_ch}, A] with A > 0")));
-    }
-    check_shape_eq(OP, &[b, p.num_classes, a], cls_raw.shape())?;
-    check_shape_eq(OP, &[3, a], anchors.shape())?;
-    if let Some(iou) = iou_raw {
-        check_shape_eq(OP, &[b, 1, a], iou.shape())?;
-    }
-
-    let rec_words = vision::detect_record_words(stats_mask);
-    let row_words = rec_words.checked_mul(a).and_then(|n| n.checked_add(1));
-    let words = row_words.and_then(|row| b.checked_mul(row));
-    let ba = b.checked_mul(a).ok_or_else(|| inv_shape("batch * anchors overflows".into()))?;
-    let max_in = ba
-        .checked_mul(p.num_classes.max(box_ch))
-        .ok_or_else(|| inv_shape("head input size overflows".into()))?;
+    check_detect_head_dtypes(OP, box_dt, cls_raw.dtype(), anchors.dtype(), iou_raw.map(Tensor::dtype))?;
+    let (b, a, box_ch) = validate_detect_head_shapes(
+        OP,
+        box_raw.shape(),
+        cls_raw.shape(),
+        iou_raw.map(Tensor::shape),
+        anchors.shape(),
+        p,
+    )?;
+    let max_in = checked_detect_max_in(OP, box_raw.shape(), b, a, p.num_classes, box_ch)?;
     let use_iou = iou_raw.filter(|_| iou_alpha > 0.0);
-    let (row_words, out_bytes) = match words {
-        Some(w) if w <= u32::MAX as usize && (max_in as u64) <= u32::MAX as u64 => {
-            match elem(CoreDType::U32).buffer_bytes(w) {
-                Ok(bytes) if stats_mask == 0 || storage_fits(&ctx, bytes) => (row_words.unwrap(), bytes),
-                _ if stats_mask != 0 => return Ok(None),
-                Err(e) => return Err(e.into()),
-                Ok(bytes) => (row_words.unwrap(), bytes),
-            }
-        }
-        _ if stats_mask != 0 => return Ok(None),
-        None => return Err(inv_shape("candidate output size overflows".into())),
-        Some(_) => return Err(GpuError::Limit("detect_candidates: head too large".into()).into()),
+    let input_buf = [box_raw, cls_raw, anchors, use_iou.unwrap_or(anchors)];
+    let inputs = &input_buf[..3 + usize::from(use_iou.is_some())];
+    let Some((row_words, out_bytes)) = detect_output_plan(
+        &ctx,
+        OP,
+        box_raw.shape(),
+        "detect_candidates: head too large",
+        b,
+        a,
+        1,
+        max_in,
+        false,
+        stats_mask,
+        inputs,
+    )?
+    else {
+        return Ok(None);
     };
-    if stats_mask != 0 {
-        for t in [box_raw, cls_raw, anchors].into_iter().chain(use_iou) {
-            let Ok(bytes) = elem(t.dtype()).buffer_bytes(t.numel()) else { return Ok(None) };
-            if !storage_fits(&ctx, bytes) {
-                return Ok(None);
-            }
-        }
-    }
 
-    let _p = profile::scope(|| {
-        format!(
-            "detect_candidates {b}x{a} nc={} iou={} stats={stats_mask}",
-            p.num_classes,
-            use_iou.is_some() as u8
-        )
-    });
     let backend = GpuBackend::new(ctx, dev);
     // Hold one deduplicated read lock per distinct `StorageCell` across gather and dispatch so
     // views sharing a cell never self-deadlock and no borrowed input buffer can be replaced mid-dispatch.
-    let inputs: Vec<&folo_core::Tensor> = [box_raw, cls_raw, anchors].into_iter().chain(use_iou).collect();
-    let out = folo_core::Tensor::with_views(&inputs, |views| -> Result<GpuBuffer> {
+    let out = Tensor::with_views(inputs, |views| -> Result<GpuBuffer> {
+        backend.check_views(views, OP)?;
         let (bv, cv, av, iv) = (views[0], views[1], views[2], views.get(3).copied());
-        for v in [bv, cv, av].into_iter().chain(iv) {
-            backend.buf(&v)?;
-            backend.check_fits(&v, OP)?;
-        }
-        let (bd, cd, ad) = (backend.dense(&bv)?, backend.dense(&cv)?, backend.dense(&av)?);
-        let id = iv.as_ref().map(|v| backend.dense(v)).transpose()?;
         let out = backend.ctx.alloc(out_bytes.max(4)).core()?;
-        vision::detect_candidates_with_iou_stats(
-            &backend.ctx,
-            bd.raw(),
-            cd.raw(),
-            id.as_ref().map(|d| d.raw()),
-            ad.raw(),
+        backend.encode_detect_candidates(
+            &bv,
+            &cv,
+            iv.as_ref(),
+            &av,
             out.raw(),
             b,
             a,
-            p.num_classes,
-            p.reg_max,
-            p.conf,
-            if iv.is_some() { iou_alpha } else { 0.0 },
+            p,
+            iou_alpha,
             stats_mask,
-            kdt(box_dt),
-        )
-        .core()?;
+            box_dt,
+        )?;
         Ok(out)
     })?;
     super::tensor_from_buffer(dev, CoreDType::U32, [b, row_words], out).map(Some)
 }
 
 impl GpuBackend {
+    #[allow(clippy::too_many_arguments)]
+    fn encode_detect_candidates(
+        &self,
+        box_raw: &View<'_>,
+        cls_raw: &View<'_>,
+        use_iou: Option<&View<'_>>,
+        anchors: &View<'_>,
+        out: &wgpu::Buffer,
+        b: usize,
+        a: usize,
+        p: &DetectDecode,
+        iou_alpha: f32,
+        stats_mask: u32,
+        box_dt: CoreDType,
+    ) -> Result<()> {
+        let _p = profile::scope(|| {
+            format!(
+                "detect_candidates {b}x{a} nc={} iou={} stats={stats_mask}",
+                p.num_classes,
+                use_iou.is_some() as u8
+            )
+        });
+        let (bd, cd, ad) = (self.dense(box_raw)?, self.dense(cls_raw)?, self.dense(anchors)?);
+        let id = use_iou.map(|iv| self.dense(iv)).transpose()?;
+        vision::detect_candidates_with_iou_stats(
+            &self.ctx,
+            bd.raw(),
+            cd.raw(),
+            id.as_ref().map(Dense::raw),
+            ad.raw(),
+            out,
+            b,
+            a,
+            p.num_classes,
+            p.reg_max,
+            p.conf,
+            if use_iou.is_some() { iou_alpha } else { 0.0 },
+            stats_mask,
+            kdt(box_dt),
+        )
+        .core()
+    }
+
     pub(super) fn run_detect_candidates(
         &self,
         box_raw: View<'_>,
@@ -747,92 +680,56 @@ impl GpuBackend {
         stats_mask: u32,
     ) -> Result<Storage> {
         const OP: &str = "detect_candidates";
-        let inv_arg = |msg: String| Error::InvalidArgument { op: OP, msg };
-        let inv_shape = |msg: String| Error::InvalidShape { op: OP, shape: box_raw.shape().clone(), msg };
-        let check_dt = |v: &View<'_>, expected: CoreDType| -> Result<()> {
-            if v.storage.dtype() != expected {
-                Err(Error::DTypeMismatch { op: OP, expected, got: v.storage.dtype() })
-            } else {
-                Ok(())
-            }
-        };
-
-        if self.ctx.caps().max_storage_buffers < 5 {
-            return Err(Error::NotSupported { op: OP, backend: BACKEND_NAME });
-        }
-        if !iou_alpha.is_finite() || !(0.0..=1.0).contains(&iou_alpha) {
-            return Err(inv_arg(format!("iou_alpha must be in 0..=1, got {iou_alpha}")));
-        }
-        if stats_mask > (vision::DETECT_STATS_MOMENTS | vision::DETECT_STATS_ENTROPY) {
-            return Err(inv_arg(format!("invalid stats_mask {stats_mask}")));
-        }
-        for v in [&box_raw, &cls_raw, &anchors].into_iter().chain(iou_raw.as_ref()) {
-            self.buf(v)?;
-            self.check_fits(v, OP)?;
-        }
+        check_min_storage_buffers(&self.ctx, 5, OP)?;
+        check_unit_alpha(OP, "iou_alpha", iou_alpha)?;
+        check_stats_mask(OP, stats_mask)?;
+        self.check_views([&box_raw, &cls_raw, &anchors].into_iter().chain(iou_raw.as_ref()), OP)?;
         let box_dt = check_norm_float(self, &box_raw, OP)?;
-        check_dt(&cls_raw, box_dt)?;
-        check_dt(&anchors, CoreDType::F32)?;
-        if let Some(iv) = &iou_raw {
-            check_dt(iv, box_dt)?;
-        }
-        if p.reg_max == 0 || p.num_classes == 0 {
-            return Err(inv_arg(format!("reg_max and num_classes must be non-zero ({p:?})")));
-        }
-        let box_ch =
-            p.reg_max.checked_mul(4).ok_or_else(|| inv_shape(format!("4 * reg_max overflows ({p:?})")))?;
-        let [b, r, a] = *box_raw.shape().dims() else {
-            return Err(inv_shape("expected [B, 4 * reg_max, A]".into()));
-        };
-        if a == 0 || r != box_ch {
-            return Err(inv_shape(format!("expected [{b}, {box_ch}, A] with A > 0")));
-        }
-        check_shape_eq(OP, &[b, p.num_classes, a], cls_raw.shape())?;
-        check_shape_eq(OP, &[3, a], anchors.shape())?;
-        if let Some(iv) = &iou_raw {
-            check_shape_eq(OP, &[b, 1, a], iv.shape())?;
-        }
+        check_detect_head_dtypes(
+            OP,
+            box_dt,
+            cls_raw.storage.dtype(),
+            anchors.storage.dtype(),
+            iou_raw.as_ref().map(|v| v.storage.dtype()),
+        )?;
+        check_detect_decode_params(OP, p)?;
+        let (b, a, box_ch) = validate_detect_head_shapes(
+            OP,
+            box_raw.shape(),
+            cls_raw.shape(),
+            iou_raw.as_ref().map(View::shape),
+            anchors.shape(),
+            p,
+        )?;
         let rec_words = vision::detect_record_words(stats_mask);
         let words = rec_words
             .checked_mul(a)
             .and_then(|n| n.checked_add(1))
             .and_then(|row| b.checked_mul(row))
-            .ok_or_else(|| inv_shape("candidate output size overflows".into()))?;
-        let ba = b.checked_mul(a).ok_or_else(|| inv_shape("batch * anchors overflows".into()))?;
-        let max_in = ba
-            .checked_mul(p.num_classes.max(box_ch))
-            .ok_or_else(|| inv_shape("head input size overflows".into()))?;
+            .ok_or_else(|| Error::InvalidShape {
+                op: OP,
+                shape: box_raw.shape().clone(),
+                msg: "candidate output size overflows".into(),
+            })?;
+        let max_in = checked_detect_max_in(OP, box_raw.shape(), b, a, p.num_classes, box_ch)?;
         if (words as u64).max(max_in as u64) > u32::MAX as u64 {
             return Err(GpuError::Limit("detect_candidates: head too large".into()).into());
         }
         let use_iou = iou_raw.filter(|_| iou_alpha > 0.0);
-        let _p = profile::scope(|| {
-            format!(
-                "detect_candidates {b}x{a} nc={} iou={} stats={stats_mask}",
-                p.num_classes,
-                use_iou.is_some() as u8
-            )
-        });
         self.alloc_wrap(CoreDType::U32, words, |out| {
-            let (bd, cd, ad) = (self.dense(&box_raw)?, self.dense(&cls_raw)?, self.dense(&anchors)?);
-            let id = use_iou.as_ref().map(|iv| self.dense(iv)).transpose()?;
-            vision::detect_candidates_with_iou_stats(
-                &self.ctx,
-                bd.raw(),
-                cd.raw(),
-                id.as_ref().map(|d| d.raw()),
-                ad.raw(),
+            self.encode_detect_candidates(
+                &box_raw,
+                &cls_raw,
+                use_iou.as_ref(),
+                &anchors,
                 out,
                 b,
                 a,
-                p.num_classes,
-                p.reg_max,
-                p.conf,
-                if use_iou.is_some() { iou_alpha } else { 0.0 },
+                p,
+                iou_alpha,
                 stats_mask,
-                kdt(box_dt),
+                box_dt,
             )
-            .core()
         })
     }
 
@@ -843,10 +740,7 @@ impl GpuBackend {
         gate_logit: &View<'_>,
         op: &'static str,
     ) -> Result<(PeakSuppressConfig, CoreDType, CoreDType, CoreDType)> {
-        for v in [cls, alpha_raw, gate_logit] {
-            self.buf(v)?;
-            self.check_fits(v, op)?;
-        }
+        self.check_views([cls, alpha_raw, gate_logit], op)?;
         let (cls_dt, alpha_dt, gate_dt) = (
             check_norm_float(self, cls, op)?,
             check_norm_float(self, alpha_raw, op)?,
@@ -884,9 +778,7 @@ impl GpuBackend {
         gate_logit: View<'_>,
     ) -> Result<Storage> {
         const OP: &str = "peak_suppress";
-        if self.ctx.caps().max_storage_buffers < 4 {
-            return Err(Error::NotSupported { op: OP, backend: BACKEND_NAME });
-        }
+        check_min_storage_buffers(&self.ctx, 4, OP)?;
         let (cfg, cls_dt, _, _) = self.validate_peak_suppress(&cls, &alpha_raw, &gate_logit, OP)?;
         let _p =
             profile::scope(|| format!("peak_suppress {}x{}x{}x{} {cls_dt:?}", cfg.b, cfg.c, cfg.h, cfg.w));
@@ -905,21 +797,18 @@ impl GpuBackend {
         need: [bool; 3],
     ) -> Result<[Option<Storage>; 3]> {
         const OP: &str = "peak_suppress_backward";
-        if self.ctx.caps().max_storage_buffers < 5 {
-            return Err(Error::NotSupported { op: OP, backend: BACKEND_NAME });
-        }
+        check_min_storage_buffers(&self.ctx, 5, OP)?;
         let (cfg, cls_dt, _, gate_dt) = self.validate_peak_suppress(&cls, &alpha_raw, &gate_logit, OP)?;
-        self.buf(&grad)?;
-        self.check_fits(&grad, OP)?;
+        self.check_views([&grad], OP)?;
         let grad_dt = check_norm_float(self, &grad, OP)?;
         check_shape_eq(OP, cls.shape().dims(), grad.shape())?;
         let (total, gate_n) = (cls.layout.numel(), gate_logit.layout.numel());
         let _p = profile::scope(|| {
             format!("peak_suppress_bwd {}x{}x{}x{} {cls_dt:?}/{grad_dt:?}", cfg.b, cfg.c, cfg.h, cfg.w)
         });
-        let dc_buf = need[0].then(|| self.alloc(cls_dt, total)).transpose()?;
-        let da_buf = need[1].then(|| self.alloc(CoreDType::F32, cfg.c)).transpose()?;
-        let dg_buf = need[2].then(|| self.alloc(gate_dt, gate_n)).transpose()?;
+        let dc_buf = self.alloc_opt(need[0], cls_dt, total)?;
+        let da_buf = self.alloc_opt(need[1], CoreDType::F32, cfg.c)?;
+        let dg_buf = self.alloc_opt(need[2], gate_dt, gate_n)?;
         if need.iter().any(|&v| v) {
             let (cd, ad, gd, dyd) =
                 (self.dense(&cls)?, self.dense(&alpha_raw)?, self.dense(&gate_logit)?, self.dense(&grad)?);

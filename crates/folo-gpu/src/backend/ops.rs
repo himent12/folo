@@ -12,8 +12,8 @@ use super::convert::{
 };
 use super::encode::conv_input;
 use super::storage::Dense;
-use super::{BACKEND_NAME, GpuBackend, core_err};
-use crate::error::GpuError;
+use super::validate::{check_dtype_eq, check_layout_fits, check_same_shape};
+use super::{BACKEND_NAME, GpuBackend};
 use crate::kernels::ew::EwOp;
 use crate::kernels::reduce::{self, ReduceOp as GpuReduce};
 use crate::kernels::strided;
@@ -91,23 +91,10 @@ impl Backend for GpuBackend {
 
     fn copy_into(&self, dst: &mut Storage, dst_layout: &Layout, src: View<'_>) -> Result<()> {
         let op = "copy_into";
-        if dst_layout.shape() != src.shape() {
-            return Err(Error::ShapeMismatch {
-                op,
-                lhs: dst_layout.shape().clone(),
-                rhs: src.shape().clone(),
-            });
-        }
-        if dst.dtype() != src.storage.dtype() {
-            return Err(Error::DTypeMismatch { op, expected: dst.dtype(), got: src.storage.dtype() });
-        }
-        if !dst_layout.fits(dst.len()) || !src.layout.fits(src.storage.len()) {
-            return Err(Error::InvalidShape {
-                op,
-                shape: dst_layout.shape().clone(),
-                msg: "layout reaches outside its storage".into(),
-            });
-        }
+        check_same_shape(op, dst_layout.shape(), src.shape())?;
+        check_dtype_eq(op, dst.dtype(), src.storage.dtype())?;
+        check_layout_fits(dst_layout, dst.len(), op)?;
+        check_layout_fits(src.layout, src.storage.len(), op)?;
         if !dst_layout.is_non_overlapping() {
             return Err(Error::InvalidShape {
                 op,
@@ -374,27 +361,7 @@ impl Backend for GpuBackend {
     }
 
     fn matmul(&self, a: View<'_>, b: View<'_>) -> Result<Storage> {
-        let r = a.layout.rank();
-        let (m, k, n) = (a.layout.dims()[r - 2], a.layout.dims()[r - 1], b.layout.dims()[r - 1]);
-        let batch: usize = a.layout.dims()[..r - 2].iter().product();
-        let _p = profile::scope(|| format!("matmul {batch}x{m}x{k}x{n}"));
-        let (len, dtype) = (batch * m * n, a.storage.dtype());
-        self.alloc_wrap_nonempty(dtype, len, |out| {
-            if k == 0 {
-                self.ctx.clear(out, elem(dtype).buffer_bytes(len).core()?);
-                return Ok(());
-            }
-            self.check_fits(&a, "matmul")?;
-            self.check_fits(&b, "matmul")?;
-            if self.try_matmul(&a, &b, out)?.is_none() {
-                let (sa, sb) = (self.copy_strided(a)?, self.copy_strided(b)?);
-                let (la, lb) = (Layout::contiguous(a.shape().clone()), Layout::contiguous(b.shape().clone()));
-                self.try_matmul(&View::new(&sa, &la), &View::new(&sb, &lb), out)?.ok_or_else(|| {
-                    core_err(GpuError::Limit("matmul batch does not fit one dispatch".into()))
-                })?;
-            }
-            Ok(())
-        })
+        self.encode_matmul("matmul", a, b, 1.0, a.storage.dtype())
     }
 
     fn matmul_as(&self, a: View<'_>, b: View<'_>, alpha: f32, out: CoreDType) -> Result<Storage> {
@@ -489,13 +456,7 @@ impl Backend for GpuBackend {
         input_shape: &Shape,
         p: &Pool2dParams,
     ) -> Result<Storage> {
-        if indices.storage.dtype() != CoreDType::I64 {
-            return Err(Error::DTypeMismatch {
-                op: "max_pool2d_backward",
-                expected: CoreDType::I64,
-                got: indices.storage.dtype(),
-            });
-        }
+        check_dtype_eq("max_pool2d_backward", CoreDType::I64, indices.storage.dtype())?;
         let dtype = grad.storage.dtype();
         let _p = profile::scope(|| format!("max_pool_bwd {:?}", input_shape.dims()));
         let (n, c, h, w) = nchw(input_shape);

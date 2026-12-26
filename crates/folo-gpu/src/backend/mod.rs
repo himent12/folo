@@ -11,6 +11,7 @@ mod ops;
 mod plan;
 mod sites;
 mod storage;
+mod validate;
 mod vision;
 mod ws_repconv;
 pub use storage::poison_uninit;
@@ -161,14 +162,7 @@ pub fn download_many_deferred(ctx: &GpuContext, tensors: &[&Tensor]) -> Result<V
             if raw_storage_buf(v.storage).is_none() {
                 return Err(core_err(GpuError::Shape("device storage is not a wgpu buffer".into())));
             }
-            if !v.layout.fits(v.storage.len()) {
-                return Err(Error::InvalidShape {
-                    op: "download_async",
-                    shape: v.layout.shape().clone(),
-                    msg: "layout reaches outside its storage".into(),
-                });
-            }
-            Ok(())
+            validate::check_layout_fits(v.layout, v.storage.len(), "download_async")
         })?;
     }
     enum Slot {
