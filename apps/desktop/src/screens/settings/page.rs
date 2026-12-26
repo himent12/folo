@@ -448,7 +448,8 @@ mod tests {
         narrow.read(|this| {
             let p = this.pal();
             assert!(
-                !p.shown.is_empty() && p.shown.iter().all(|(_, t)| !t.to_lowercase().contains("sidebar"))
+                !p.shown.is_empty()
+                    && p.shown.iter().all(|row| !row.title.to_lowercase().contains("sidebar"))
             );
         });
     }

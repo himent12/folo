@@ -558,6 +558,8 @@ themes-folder shortcut and saved server URL. Keyboard navigation covers `Ctrl+K`
 Benchmarks, `Ctrl+6` Playground, `Ctrl+7` Agent Labeling, `Ctrl+8` World Models, `Ctrl+9` RL), `Ctrl+,` Settings, `Ctrl+B` manual sidebar collapse, and `Alt+←/→` back/forward.
 The Desktop command palette opens with the first 48 entries. Typing searches the full list, including
 themes, and shows up to 40 matches. Ranking counts characters consistently across UTF-8 names.
+When lists refresh, a selected run, model, dataset, benchmark or labeling job stays selected by ID
+even if another result has the same name.
 The dataset grid shows **Test** only for datasets with test images. If that split disappears when you switch
 datasets or refresh the current one, the split selector falls back to **All**.
 Screen capabilities include dataset sorting, image search and clickable class bars, the image inspector (`B`/`L` box

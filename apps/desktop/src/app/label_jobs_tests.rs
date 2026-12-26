@@ -86,7 +86,7 @@ fn validation_routing_palette_job_crud_and_unsupported_backends() {
     h.open_palette();
     let shown = h.read(|t| t.pal().shown.clone());
     for w in [("Go to", "Labeling"), ("Actions", "New labeling job"), ("Labeling", "line-rejects")] {
-        assert!(shown.iter().any(|(g, s)| *g == w.0 && s == w.1));
+        assert!(shown.iter().any(|row| row.group == w.0 && row.title == w.1));
     }
     h.close_palette();
     h.nav(job_route);

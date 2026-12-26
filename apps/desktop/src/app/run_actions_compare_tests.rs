@@ -314,7 +314,7 @@ fn run_compare_routing_pinning_hyperparams_controls_tooltips_and_viewports() {
         assert!(t.run_compare.ids.contains(&removed_id) && t.run_compare.ids[0] == second_id);
     });
     h.open_palette();
-    h.check(|t| t.pal().shown.iter().any(|(g, s)| *g == "Actions" && s == "Compare runs"));
+    h.check(|t| t.pal().shown.iter().any(|row| row.group == "Actions" && row.title == "Compare runs"));
     h.close_palette();
 
     let target = all_runs.last().unwrap().id.clone();

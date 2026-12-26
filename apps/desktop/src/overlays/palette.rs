@@ -9,11 +9,26 @@ use folo_ui::{
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 
-use crate::app::{Action, FoloApp, Route, act};
+use crate::app::{Action, FoloApp, PaletteRow, Route, act};
 use crate::theme::{radius, theme, ty};
 use crate::ui::*;
 
 use super::{fill_layer, hstack, overlay_panel};
+
+enum Target {
+    Command(Action),
+    Navigate(Route),
+}
+
+impl Target {
+    // Build navigation callbacks only for the rows that made the result list.
+    fn into_action(self) -> Action {
+        match self {
+            Self::Command(f) => f,
+            Self::Navigate(route) => act(move |app, w, cx| app.navigate(route.clone(), w, cx)),
+        }
+    }
+}
 
 /// One selectable command or destination in the command palette.
 pub struct PaletteItem {
@@ -22,7 +37,7 @@ pub struct PaletteItem {
     pub title: String,
     pub detail: String,
     pub keys: &'static [&'static str],
-    pub action: Action,
+    target: Target,
 }
 
 impl PaletteItem {
@@ -32,9 +47,17 @@ impl PaletteItem {
         title: impl Into<String>,
         detail: impl Into<String>,
         keys: &'static [&'static str],
-        action: Action,
+        target: Target,
     ) -> Self {
-        Self { group, icon, title: title.into(), detail: detail.into(), keys, action }
+        Self { group, icon, title: title.into(), detail: detail.into(), keys, target }
+    }
+
+    fn row(&self) -> PaletteRow {
+        let route = match &self.target {
+            Target::Command(_) => None,
+            Target::Navigate(route) => Some(route.clone()),
+        };
+        PaletteRow { group: self.group, title: self.title.clone(), route }
     }
 }
 
@@ -137,16 +160,15 @@ impl FoloApp {
         }
         macro_rules! push_act {
             ($ic:expr, $t:expr, $d:expr, $k:expr, $a:expr) => {
-                push!("Actions", $ic, $t, $d, $k, act($a));
+                push!("Actions", $ic, $t, $d, $k, Target::Command(act($a)));
             };
             ($ic:expr, $t:expr, $d:expr, $a:expr) => {
-                push!("Actions", $ic, $t, $d, &[], act($a));
+                push!("Actions", $ic, $t, $d, &[], Target::Command(act($a)));
             };
         }
         macro_rules! push_nav {
             ($g:expr, $ic:expr, $t:expr, $d:expr, $k:expr, $route:expr) => {{
-                let r: Route = $route;
-                push!($g, $ic, $t, $d, $k, act(move |this, w, cx| this.navigate(r.clone(), w, cx)));
+                push!($g, $ic, $t, $d, $k, Target::Navigate($route));
             }};
         }
 
@@ -398,7 +420,7 @@ impl FoloApp {
                 format!("Theme: {}", e.name),
                 detail,
                 &[],
-                act(move |this, _, cx| this.pick_theme(&id, cx))
+                Target::Command(act(move |this, _, cx| this.pick_theme(&id, cx)))
             );
         }
         rank(query, items)
@@ -415,12 +437,12 @@ impl FoloApp {
         let t = theme(cx);
         let items = self.filtered_palette(t.id);
         let n = items.len();
-        let rows: Vec<(&'static str, String)> = items.iter().map(|it| (it.group, it.title.clone())).collect();
+        let rows: Vec<_> = items.iter().map(PaletteItem::row).collect();
         if let Some(p) = self.palette.as_mut()
             && p.shown != rows
         {
             if let Some(was) = p.shown.get(p.selected)
-                && let Some(now) = rows.iter().position(|r| r == was)
+                && let Some(now) = rows.iter().position(|r| r.same_target(was))
             {
                 p.selected = now;
             }
@@ -429,7 +451,7 @@ impl FoloApp {
         let p = self.palette.as_ref().unwrap();
         let (searching, selected) = (!p.query.trim().is_empty(), p.selected.min(n.saturating_sub(1)));
         let (input, scroll, scroll_bar) = (p.input.clone(), p.scroll.clone(), p.scroll.clone());
-        let actions: Vec<Action> = items.iter().map(|i| i.action.clone()).collect();
+        let mut actions = Vec::with_capacity(n);
         let mut list = div()
             .id("palette-list")
             .max_h(px(400.))
@@ -451,7 +473,8 @@ impl FoloApp {
                         .child(overline(&t, it.group)),
                 );
             }
-            let (on, danger, action) = (i == selected, it.icon == "icons/stop.svg", it.action.clone());
+            let (on, danger, action) = (i == selected, it.icon == "icons/stop.svg", it.target.into_action());
+            actions.push(action.clone());
             row_child.push(children);
             children += 1;
             list = list.child(
@@ -623,7 +646,7 @@ mod tests {
     use crate::theme::{Mode, ModePref};
 
     fn item(group: &'static str, title: &str) -> PaletteItem {
-        PaletteItem::new(group, "", title, "", &[], act(|_, _, _| {}))
+        PaletteItem::new(group, "", title, "", &[], Target::Command(act(|_, _, _| {})))
     }
 
     #[test]
@@ -710,7 +733,7 @@ mod tests {
                 .into_iter()
                 .find(|i| i.title == "Theme: Sepia")
                 .unwrap();
-            (sepia.action)(this, w, cx);
+            (sepia.target.into_action())(this, w, cx);
             assert_eq!(
                 (theme(cx).id.as_str(), this.theme_prefs.mode, this.theme_prefs.light.as_str()),
                 ("sepia-2", ModePref::Light, "sepia-2")
@@ -758,9 +781,35 @@ mod tests {
                 .find(|i| i.group == "Benchmarks" && i.title == first_bench_name)
                 .unwrap();
             this.close_palette(w, cx);
-            (b.action)(this, w, cx);
+            (b.target.into_action())(this, w, cx);
         });
         h.check_eq(|t| t.route.clone(), Route::Bench(first_bench_id));
+    }
+
+    #[test]
+    fn palette_tracks_the_same_run_when_matching_names_reorder() {
+        let mut h = AppHarness::keys_on(960., 620., Mode::Dark, Route::Settings);
+        h.settle();
+        let wanted = h.upd(|app| {
+            let mut runs = app.store.api.runs().unwrap();
+            runs.retain(|r| r.status != RunStatus::Running);
+            runs.truncate(2);
+            for run in &mut runs {
+                run.name = "evening-orchard".into();
+            }
+            let id = runs[1].id.clone();
+            app.store.runs = Load::Ready(runs);
+            id
+        });
+        h.press_settle("ctrl-k");
+        h.set_input(|app| app.pal().input.clone(), "evening-orchard");
+        h.settle();
+        h.press_settle("down");
+        h.check_eq(|app| (app.pal().shown.len(), app.pal().selected), (2, 1));
+        h.notify_settle(|app, _| app.run_list_mut().swap(0, 1));
+        h.check_eq(|app| app.pal().selected, 0);
+        h.press("enter");
+        h.check_eq(|app| app.route.clone(), Route::Run(wanted));
     }
 
     #[test]
@@ -786,11 +835,11 @@ mod tests {
         h.press_settle("ctrl-k");
         h.check(|app| {
             let rows = &app.palette.as_ref().unwrap().shown;
-            rows.len() == 48 && !rows.iter().any(|row| row.1 == "orchard-canopy")
+            rows.len() == 48 && !rows.iter().any(|row| row.title == "orchard-canopy")
         });
         h.set_input(|app| app.palette.as_ref().unwrap().input.clone(), "  ORCHARD  ");
         h.settle();
-        h.check(|app| app.palette.as_ref().unwrap().shown[0].1 == "orchard-canopy");
+        h.check(|app| app.palette.as_ref().unwrap().shown[0].title == "orchard-canopy");
         h.press("enter");
         h.check_eq(|app| app.route.clone(), Route::Run(id));
     }

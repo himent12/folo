@@ -102,11 +102,28 @@ pub struct PlayImage {
     pub batch_ref: Option<(u64, usize)>,
 }
 
+/// Visible palette row. Two resources can share a label, even in the same group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaletteRow {
+    pub group: &'static str,
+    pub title: String,
+    pub route: Option<Route>,
+}
+
+impl PaletteRow {
+    pub(crate) fn same_target(&self, other: &Self) -> bool {
+        match (&self.route, &other.route) {
+            (Some(a), Some(b)) => a == b,
+            _ => self == other,
+        }
+    }
+}
+
 pub struct Palette {
     pub input: Entity<TextInput>,
     pub query: String,
     pub selected: usize,
-    pub shown: Vec<(&'static str, String)>,
+    pub shown: Vec<PaletteRow>,
     pub scroll: ScrollHandle,
     pub(super) _sub: Subscription,
 }
