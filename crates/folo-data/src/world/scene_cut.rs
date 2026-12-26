@@ -11,6 +11,7 @@
 use crate::error::{DataError, Result};
 use crate::image::Image;
 use crate::world::dataset::WorldDataset;
+use crate::world::{bail_cfg, checked_rgb_bytes};
 use serde::{Deserialize, Serialize};
 
 /// Number of uniform bins per RGB channel (`0..=255` mapped via `val >> 4`).
@@ -57,26 +58,16 @@ impl Default for SceneCutConfig {
 impl SceneCutConfig {
     /// Validates every threshold and cooldown field, returning [`DataError::Config`] on invalid input.
     pub fn validate(&self) -> Result<()> {
-        if !self.l1_threshold.is_finite() || self.l1_threshold <= 0.0 || self.l1_threshold > 1.0 {
-            return Err(DataError::Config(format!(
-                "scene cut l1_threshold must be finite and in (0.0, 1.0], got {}",
-                self.l1_threshold
-            )));
-        }
-        if !self.hist_threshold.is_finite() || self.hist_threshold <= 0.0 || self.hist_threshold > 1.0 {
-            return Err(DataError::Config(format!(
-                "scene cut hist_threshold must be finite and in (0.0, 1.0], got {}",
-                self.hist_threshold
-            )));
+        for (name, v) in [("l1_threshold", self.l1_threshold), ("hist_threshold", self.hist_threshold)] {
+            if !v.is_finite() || v <= 0.0 || v > 1.0 {
+                bail_cfg!("scene cut {name} must be finite and in (0.0, 1.0], got {v}");
+            }
         }
         if !self.adaptive_ratio.is_finite() || self.adaptive_ratio < 1.0 {
-            return Err(DataError::Config(format!(
-                "scene cut adaptive_ratio must be finite and >= 1.0, got {}",
-                self.adaptive_ratio
-            )));
+            bail_cfg!("scene cut adaptive_ratio must be finite and >= 1.0, got {}", self.adaptive_ratio);
         }
         if self.min_shot_len == 0 {
-            return Err(DataError::Config("scene cut min_shot_len must be >= 1, got 0".into()));
+            bail_cfg!("scene cut min_shot_len must be >= 1, got 0");
         }
         Ok(())
     }
@@ -120,36 +111,24 @@ impl ShotSpan {
 
 fn validate_rgb24(width: u32, height: u32, data: &[u8]) -> Result<usize> {
     if width == 0 || height == 0 {
-        return Err(DataError::Config(format!("scene cut image must be non-empty, got {width}x{height}")));
+        bail_cfg!("scene cut image must be non-empty, got {width}x{height}");
     }
-    let pixels = (width as usize)
-        .checked_mul(height as usize)
+    let need = checked_rgb_bytes(width, height)
         .ok_or_else(|| DataError::Config(format!("scene cut image dimensions overflow: {width}x{height}")))?;
-    let need = pixels
-        .checked_mul(3)
-        .ok_or_else(|| DataError::Config(format!("scene cut image byte size overflows: {width}x{height}")))?;
     if (need as u64) > u64::MAX / 255 {
-        return Err(DataError::Config(format!(
-            "scene cut image byte size {need} exceeds 64-bit L1 accumulator bound"
-        )));
+        bail_cfg!("scene cut image byte size {need} exceeds 64-bit L1 accumulator bound");
     }
     if data.len() != need {
-        return Err(DataError::Config(format!(
-            "scene cut image buffer has {} bytes, expected {width}x{height}x3 ({need})",
-            data.len()
-        )));
+        bail_cfg!("scene cut image buffer has {} bytes, expected {width}x{height}x3 ({need})", data.len());
     }
-    Ok(pixels)
+    Ok(need / 3)
 }
 
 fn validate_pair(a: &Image, b: &Image) -> Result<usize> {
     let pixels = validate_rgb24(a.width, a.height, &a.data)?;
     validate_rgb24(b.width, b.height, &b.data)?;
     if a.width != b.width || a.height != b.height {
-        return Err(DataError::Config(format!(
-            "scene cut image size mismatch: {}x{} vs {}x{}",
-            a.width, a.height, b.width, b.height
-        )));
+        bail_cfg!("scene cut image size mismatch: {}x{} vs {}x{}", a.width, a.height, b.width, b.height);
     }
     Ok(pixels)
 }
@@ -193,16 +172,9 @@ pub fn frame_hist_delta(a: &Image, b: &Image) -> Result<f32> {
     Ok(hist_tv_distance(&ha, &hb, pixels))
 }
 
-/// Streaming O(1)-frame-memory scene-cut detector.
-///
-/// Feed frames sequentially with [`Self::push`] (or [`Self::push_rgb24`] for zero-copy raw RGB24
-/// slices) and reuse across episodes via [`Self::reset`] without reallocating the frame buffer.
-/// Produces bit-identical results to [`detect_scene_cuts`].
 #[derive(Clone, Debug)]
-pub struct SceneCutDetector {
-    cfg: SceneCutConfig,
+struct DetectorState {
     dims: Option<(u32, u32)>,
-    prev_data: Vec<u8>,
     prev_hist: [u64; HIST_LEN],
     frame_index: usize,
     last_cut_frame: Option<usize>,
@@ -211,21 +183,37 @@ pub struct SceneCutDetector {
     history_pos: usize,
 }
 
-impl SceneCutDetector {
-    /// Creates a new streaming detector after validating `cfg`.
-    pub fn new(cfg: SceneCutConfig) -> Result<Self> {
-        cfg.validate()?;
-        Ok(SceneCutDetector {
-            cfg,
+impl Default for DetectorState {
+    fn default() -> Self {
+        Self {
             dims: None,
-            prev_data: Vec::new(),
             prev_hist: [0; HIST_LEN],
             frame_index: 0,
             last_cut_frame: None,
             history: [0.0; ADAPTIVE_WINDOW],
             history_len: 0,
             history_pos: 0,
-        })
+        }
+    }
+}
+
+/// Streaming O(1)-frame-memory scene-cut detector.
+///
+/// Feed frames sequentially with [`Self::push`] (or [`Self::push_rgb24`] for zero-copy raw RGB24
+/// slices) and reuse across episodes via [`Self::reset`] without reallocating the frame buffer.
+/// Produces bit-identical results to [`detect_scene_cuts`].
+#[derive(Clone, Debug)]
+pub struct SceneCutDetector {
+    cfg: SceneCutConfig,
+    prev_data: Vec<u8>,
+    s: DetectorState,
+}
+
+impl SceneCutDetector {
+    /// Creates a new streaming detector after validating `cfg`.
+    pub fn new(cfg: SceneCutConfig) -> Result<Self> {
+        cfg.validate()?;
+        Ok(SceneCutDetector { cfg, prev_data: Vec::new(), s: DetectorState::default() })
     }
 
     /// Returns the validated configuration used by this detector.
@@ -237,19 +225,13 @@ impl SceneCutDetector {
     /// Number of frames pushed since creation or the last [`Self::reset`].
     #[inline]
     pub fn frames_seen(&self) -> usize {
-        self.frame_index
+        self.s.frame_index
     }
 
     /// Resets per-episode state while retaining internal buffer capacity for reuse.
     pub fn reset(&mut self) {
-        self.dims = None;
         self.prev_data.clear();
-        self.prev_hist = [0; HIST_LEN];
-        self.frame_index = 0;
-        self.last_cut_frame = None;
-        self.history = [0.0; ADAPTIVE_WINDOW];
-        self.history_len = 0;
-        self.history_pos = 0;
+        self.s = DetectorState::default();
     }
 
     /// Consumes the next [`Image`] frame and returns `Ok(Some(cut))` if it starts a new shot.
@@ -260,43 +242,40 @@ impl SceneCutDetector {
     /// Consumes the next raw interleaved `HWC` RGB24 frame slice without allocating an [`Image`].
     pub fn push_rgb24(&mut self, width: u32, height: u32, rgb24: &[u8]) -> Result<Option<SceneCut>> {
         let pixels = validate_rgb24(width, height, rgb24)?;
-        let Some((prev_w, prev_h)) = self.dims else {
-            self.dims = Some((width, height));
+        let Some((prev_w, prev_h)) = self.s.dims else {
+            self.s.dims = Some((width, height));
             self.prev_data.clear();
             self.prev_data.extend_from_slice(rgb24);
-            self.prev_hist = rgb_histogram(rgb24);
-            self.frame_index = 1;
+            self.s.prev_hist = rgb_histogram(rgb24);
+            self.s.frame_index = 1;
             return Ok(None);
         };
         if width != prev_w || height != prev_h {
-            return Err(DataError::Config(format!(
-                "scene cut image size mismatch: {prev_w}x{prev_h} vs {width}x{height}"
-            )));
+            bail_cfg!("scene cut image size mismatch: {prev_w}x{prev_h} vs {width}x{height}");
         }
 
-        let idx = self.frame_index;
+        let idx = self.s.frame_index;
         let l1_delta = rgb_l1_delta(&self.prev_data, rgb24);
         let cur_hist = rgb_histogram(rgb24);
-        let hist_delta = hist_tv_distance(&self.prev_hist, &cur_hist, pixels);
+        let hist_delta = hist_tv_distance(&self.s.prev_hist, &cur_hist, pixels);
         let score = 0.5 * (l1_delta + hist_delta);
 
         let primary_hit = l1_delta >= self.cfg.l1_threshold && hist_delta >= self.cfg.hist_threshold;
-        let in_cooldown = self.last_cut_frame.is_some_and(|last| idx - last < self.cfg.min_shot_len);
+        let in_cooldown = self.s.last_cut_frame.is_some_and(|last| idx - last < self.cfg.min_shot_len);
         let hard_cut_l1 = self.cfg.l1_threshold.max(HARD_CUT_L1_FLOOR);
         let adaptive_ok = l1_delta >= hard_cut_l1
-            || self.history_len < MIN_ADAPTIVE_HISTORY
+            || self.s.history_len < MIN_ADAPTIVE_HISTORY
             || score >= self.cfg.adaptive_ratio * self.median_history();
         let is_cut = primary_hit && !in_cooldown && adaptive_ok;
 
         self.prev_data.clear();
         self.prev_data.extend_from_slice(rgb24);
-        self.prev_hist = cur_hist;
-        self.frame_index += 1;
+        self.s.prev_hist = cur_hist;
+        self.s.frame_index += 1;
 
         if is_cut {
-            self.last_cut_frame = Some(idx);
-            self.history_len = 0;
-            self.history_pos = 0;
+            self.s.last_cut_frame = Some(idx);
+            (self.s.history_len, self.s.history_pos) = (0, 0);
             Ok(Some(SceneCut { frame_index: idx, l1_delta, hist_delta, score }))
         } else {
             if !(in_cooldown && primary_hit) {
@@ -307,20 +286,18 @@ impl SceneCutDetector {
     }
 
     fn push_history(&mut self, score: f32) {
-        self.history[self.history_pos] = score;
-        self.history_pos = (self.history_pos + 1) % ADAPTIVE_WINDOW;
-        if self.history_len < ADAPTIVE_WINDOW {
-            self.history_len += 1;
-        }
+        self.s.history[self.s.history_pos] = score;
+        self.s.history_pos = (self.s.history_pos + 1) % ADAPTIVE_WINDOW;
+        self.s.history_len = (self.s.history_len + 1).min(ADAPTIVE_WINDOW);
     }
 
     fn median_history(&self) -> f32 {
-        let n = self.history_len;
+        let n = self.s.history_len;
         if n == 0 {
             return 0.0;
         }
         let mut sorted = [0.0f32; ADAPTIVE_WINDOW];
-        sorted[..n].copy_from_slice(&self.history[..n]);
+        sorted[..n].copy_from_slice(&self.s.history[..n]);
         sorted[..n].sort_by(f32::total_cmp);
         if n % 2 == 1 { sorted[n / 2] } else { 0.5 * (sorted[n / 2 - 1] + sorted[n / 2]) }
     }
@@ -331,13 +308,7 @@ impl SceneCutDetector {
 /// Produces bit-identical results to streaming frames through [`SceneCutDetector`].
 pub fn detect_scene_cuts(frames: &[Image], cfg: &SceneCutConfig) -> Result<Vec<SceneCut>> {
     let mut detector = SceneCutDetector::new(*cfg)?;
-    let mut cuts = Vec::new();
-    for frame in frames {
-        if let Some(cut) = detector.push(frame)? {
-            cuts.push(cut);
-        }
-    }
-    Ok(cuts)
+    frames.iter().filter_map(|f| detector.push(f).transpose()).collect()
 }
 
 /// Splits an episode of `num_frames` frames at `cuts` into non-overlapping [`ShotSpan`]s,
@@ -379,25 +350,21 @@ pub fn detect_dataset_scene_cuts(
     for ep in 0..ds.len() {
         detector.reset();
         let n = ds.episode_len(ep);
-        if n == 0 {
-            out.push((ds.episode_id(ep).to_string(), Vec::new()));
-            continue;
-        }
-        let [w, h] = ds.episode_resolution(ep);
-        let expected_bytes = (w as usize).checked_mul(h as usize).and_then(|p| p.checked_mul(3));
-        let mut ep_cuts = Vec::new();
-        for f in 0..n {
-            let cut = match (ds.get_raw_rgb24(ep, f), expected_bytes) {
-                (Some(raw), Some(need)) if raw.len() == need => detector.push_rgb24(w, h, raw)?,
-                _ => {
-                    let frame = ds.get_frame(ep, f)?;
-                    detector.push(&frame)?
-                }
-            };
-            if let Some(c) = cut {
-                ep_cuts.push(c);
-            }
-        }
+        let ep_cuts = if n == 0 {
+            Vec::new()
+        } else {
+            let [w, h] = ds.episode_resolution(ep);
+            let need = checked_rgb_bytes(w, h);
+            (0..n)
+                .filter_map(|f| {
+                    match (ds.get_raw_rgb24(ep, f), need) {
+                        (Some(raw), Some(nb)) if raw.len() == nb => detector.push_rgb24(w, h, raw),
+                        _ => ds.get_frame(ep, f).and_then(|frame| detector.push(&frame)),
+                    }
+                    .transpose()
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
         out.push((ds.episode_id(ep).to_string(), ep_cuts));
     }
     Ok(out)

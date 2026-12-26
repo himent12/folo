@@ -68,40 +68,27 @@ pub(crate) fn encode(a: &Annotations, stamps: &[Stamp]) -> Option<Vec<u8>> {
     e.u64(a.skipped_image_rows as u64);
     e.try_slice(&a.issues, |e, i| {
         e.u8(ISSUE_KINDS.iter().position(|&k| k == i.kind)? as u8);
-        e.str(i.path.to_str()?);
+        e.path(&i.path)?;
         e.str(&i.message);
         Some(())
     })?;
-    e.slice(&a.classes, |e, c| e.str(c));
-    e.try_slice(&a.other_files, |e, f| {
-        e.str(f.to_str()?);
-        Some(())
-    })?;
+    e.str_slice(&a.classes);
+    e.try_slice(&a.other_files, |e, f| e.path(f))?;
     e.try_slice(&a.splits, |e, s| {
         e.u8(s.split as u8);
-        e.str(s.path.to_str()?);
-        e.slice(&s.files, |e, f| e.str(f));
+        e.path(&s.path)?;
+        e.str_slice(&s.files);
         e.slice(&s.images, |e, im| {
             e.u64(im.row as u64);
-            match im.declared {
-                Some((w, h)) => {
-                    e.u8(1);
-                    e.u32(w);
-                    e.u32(h);
-                }
-                None => e.u8(0),
-            }
+            e.opt(im.declared.as_ref(), |e, &(w, h)| {
+                e.u32(w);
+                e.u32(h);
+            });
             e.slice(&im.boxes, |e, &(class, b)| {
                 e.u32(class);
                 e.f32s(b);
             });
-            match &im.weights {
-                Some(ws) => {
-                    e.u8(1);
-                    e.slice(ws, |e, &w| e.u32(w.to_bits()));
-                }
-                None => e.u8(0),
-            }
+            e.opt(im.weights.as_ref(), |e, ws| e.slice(ws, |e, &w| e.u32(w.to_bits())));
             e.opt_str(im.broken.as_deref());
         });
         Some(())
@@ -118,35 +105,22 @@ pub(crate) fn decode(bytes: &[u8], stamps: &[Stamp]) -> Option<Annotations> {
     let skipped_image_rows = usize::try_from(d.u64()?).ok()?;
     let issues = d.vec(17, |d| {
         let kind = *ISSUE_KINDS.get(usize::from(d.u8()?))?;
-        Some(Issue { kind, path: PathBuf::from(d.str()?), message: d.str()?.to_string() })
+        Some(Issue { kind, path: d.path()?, message: d.string()? })
     })?;
-    let classes = d.vec(8, |d| Some(d.str()?.to_string()))?;
-    let other_files = d.vec(8, |d| Some(PathBuf::from(d.str()?)))?;
+    let (classes, other_files) = (d.str_vec()?, d.vec(8, Dec::path)?);
     let splits = d.vec(25, |d| {
-        let split = *Split::ALL.get(usize::from(d.u8()?))?;
-        let path = PathBuf::from(d.str()?);
-        let files = d.vec(8, |d| Some(d.str()?.to_string()))?;
+        let (split, path, files) = (*Split::ALL.get(usize::from(d.u8()?))?, d.path()?, d.str_vec()?);
         let n_files = files.len();
         let images = d.vec(19, |d| {
             let row = usize::try_from(d.u64()?).ok().filter(|&r| r < n_files)?;
-            let declared = match d.u8()? {
-                0 => None,
-                1 => Some((d.u32()?, d.u32()?)),
-                _ => return None,
-            };
+            let declared = d.opt(|d| Some((d.u32()?, d.u32()?)))?;
             let boxes = d.vec(20, |d| Some((d.u32()?, d.f32s()?)))?;
-            let weights = match d.u8()? {
-                0 => None,
-                1 => {
-                    let ws = d.vec(4, |d| Some(f32::from_bits(d.u32()?)))?;
-                    if ws.len() != boxes.len() || ws.iter().any(|w| !(w.is_finite() && *w > 0.0 && *w <= 1.0))
-                    {
-                        return None;
-                    }
-                    Some(ws)
-                }
-                _ => return None,
-            };
+            let weights = d.opt(|d| {
+                let ws = d.vec(4, |d| Some(f32::from_bits(d.u32()?)))?;
+                (ws.len() == boxes.len()
+                    && ws.iter().all(|&w| crate::dataset::soft_scores::is_valid_score(w)))
+                .then_some(ws)
+            })?;
             Some(ImageAnnotations { row, declared, boxes, weights, broken: d.opt_str()?.map(str::to_string) })
         })?;
         Some(SplitAnnotations { split, path, files, images })

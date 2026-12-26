@@ -10,9 +10,10 @@ use crate::world::import::{WorldImportConfig, WorldImportReport};
 use crate::world::manifest::{
     WORLD_FORMAT_VERSION, WORLD_MANIFEST_FILE, WorldManifest, WorldSplits, WorldStorage,
 };
-use crate::world::shard::{EpisodeWrite, FepHeader, ShardRoller, encode_frame};
+use crate::world::shard::{EpisodeWrite, FepHeader, ShardRoller, encode_frame, prepare_shards_dir};
 use crate::world::split::{WorldSplitConfig, split_episode_indices};
 use crate::world::types::ActionSpace;
+use crate::world::{bail_fmt, guard_io};
 use std::collections::HashMap;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -37,20 +38,14 @@ pub(crate) fn validate_episode_ids(episodes: &[StagedEpisode]) -> Result<()> {
             || ep.id.contains('\\')
             || ep.id.contains('\0')
         {
-            return Err(DataError::Format(format!("invalid episode id {:?}", ep.id)));
+            bail_fmt!("invalid episode id {:?}", ep.id);
         }
         let key = ep.id.to_ascii_lowercase();
         if let Some(prev) = seen.insert(key, ep.id.as_str()) {
             if prev == ep.id {
-                return Err(DataError::Format(format!(
-                    "duplicate episode id {:?} in imported dataset",
-                    ep.id
-                )));
+                bail_fmt!("duplicate episode id {:?} in imported dataset", ep.id);
             }
-            return Err(DataError::Format(format!(
-                "case-colliding episode ids {:?} and {:?} in imported dataset",
-                prev, ep.id
-            )));
+            bail_fmt!("case-colliding episode ids {:?} and {:?} in imported dataset", prev, ep.id);
         }
     }
     Ok(())
@@ -58,17 +53,13 @@ pub(crate) fn validate_episode_ids(episodes: &[StagedEpisode]) -> Result<()> {
 
 /// Sanitizes an arbitrary string into a safe single-segment episode identifier.
 pub(crate) fn sanitize_episode_id(raw: &str, fallback_idx: usize) -> String {
-    let trimmed = raw.trim();
-    let mut out = String::with_capacity(trimmed.len());
-    for ch in trimmed.chars() {
-        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
-            out.push(ch);
-        } else {
-            out.push('_');
-        }
-    }
-    let out = out.trim_matches('.').to_string();
-    if out.is_empty() { format!("ep_{fallback_idx:06}") } else { out }
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' })
+        .collect();
+    let trimmed = cleaned.trim_matches('.');
+    if trimmed.is_empty() { format!("ep_{fallback_idx:06}") } else { trimmed.to_string() }
 }
 
 fn load_and_encode_episode_frames(
@@ -76,30 +67,26 @@ fn load_and_encode_episode_frames(
     cfg: &WorldImportConfig,
 ) -> Result<([u32; 2], Vec<Vec<u8>>)> {
     if ep.frame_paths.len() < 2 {
-        return Err(DataError::Format(format!(
-            "episode {:?} has {} frames (need at least 2)",
-            ep.id,
-            ep.frame_paths.len()
-        )));
+        bail_fmt!("episode {:?} has {} frames (need at least 2)", ep.id, ep.frame_paths.len());
     }
     let mut encoded = Vec::with_capacity(ep.frame_paths.len());
     let mut ep_size: Option<[u32; 2]> = cfg.target_size;
     for (fi, path) in ep.frame_paths.iter().enumerate() {
-        crate::guard::check(path).map_err(|e| DataError::io(path, e))?;
+        guard_io(path)?;
         let img = read_image(path)?;
         let img = if let Some(target) = cfg.target_size {
             resize_frame(&img, target, cfg.resize_mode)
         } else {
             if let Some([ew, eh]) = ep_size {
                 if img.width != ew || img.height != eh {
-                    return Err(DataError::Format(format!(
+                    bail_fmt!(
                         "episode {:?} frame {fi} ({}) has resolution {}x{}, expected {ew}x{eh} \
                          (set `target_size` to resize mixed resolutions)",
                         ep.id,
                         crate::paths::shown(path),
                         img.width,
                         img.height
-                    )));
+                    );
                 }
             } else {
                 ep_size = Some([img.width, img.height]);
@@ -130,26 +117,28 @@ fn write_loose_episode(
         std::fs::write(&fpath, bytes).map_err(|e| DataError::io(&fpath, e))?;
     }
 
-    let steps_path = ep_dir.join("steps.jsonl");
-    let file = std::fs::File::create(&steps_path).map_err(|e| DataError::io(&steps_path, e))?;
-    let mut writer = BufWriter::new(file);
-    let transitions = encoded_frames.len() - 1;
-    let dim = space.size();
-    for t in 0..transitions {
+    let (steps_path, dim) = (ep_dir.join("steps.jsonl"), space.size());
+    let mut writer =
+        BufWriter::new(std::fs::File::create(&steps_path).map_err(|e| DataError::io(&steps_path, e))?);
+    for t in 0..encoded_frames.len() - 1 {
         let mut obj = serde_json::Map::new();
-        if space.is_continuous() {
-            let slice = &ep.transitions.actions_continuous[t * dim..(t + 1) * dim];
-            obj.insert("action".into(), serde_json::json!(slice));
+        let action = if space.is_continuous() {
+            serde_json::json!(&ep.transitions.actions_continuous[t * dim..(t + 1) * dim])
         } else {
-            obj.insert("action".into(), serde_json::json!(ep.transitions.actions_discrete[t]));
-        }
+            serde_json::json!(ep.transitions.actions_discrete[t])
+        };
+        obj.insert("action".into(), action);
         if has_rewards {
-            let r = ep.transitions.rewards.as_ref().map_or(0.0, |v| v[t]);
-            obj.insert("reward".into(), serde_json::json!(r));
+            obj.insert(
+                "reward".into(),
+                serde_json::json!(ep.transitions.rewards.as_ref().map_or(0.0, |v| v[t])),
+            );
         }
         if has_dones {
-            let d = ep.transitions.dones.as_ref().map_or(0u8, |v| v[t].as_u8());
-            obj.insert("done".into(), serde_json::json!(d));
+            obj.insert(
+                "done".into(),
+                serde_json::json!(ep.transitions.dones.as_ref().map_or(0u8, |v| v[t].as_u8())),
+            );
         }
         serde_json::to_writer(&mut writer, &obj)
             .map_err(|e| DataError::Format(format!("failed to serialize step JSON: {e}")))?;
@@ -174,7 +163,7 @@ pub(crate) fn write_world_dataset_into(
     dir: &Path,
 ) -> Result<WorldImportReport> {
     if episodes.is_empty() {
-        return Err(DataError::Format("cannot write an empty world dataset".into()));
+        bail_fmt!("cannot write an empty world dataset");
     }
     validate_episode_ids(episodes)?;
     space.validate()?;
@@ -183,7 +172,7 @@ pub(crate) fn write_world_dataset_into(
         target
     } else {
         let first_frame = &episodes[0].frame_paths[0];
-        crate::guard::check(first_frame).map_err(|e| DataError::io(first_frame, e))?;
+        guard_io(first_frame)?;
         let (w, h) = probe_size(first_frame)?;
         [w, h]
     };
@@ -196,17 +185,14 @@ pub(crate) fn write_world_dataset_into(
     };
     let split_indices = split_episode_indices(episodes.len(), &split_cfg)?;
 
-    let mut splits = WorldSplits::default();
-    let mut ep_counts = [0usize; 3];
-    let mut frame_counts = [0usize; 3];
-    let mut trans_counts = [0usize; 3];
-
+    let (mut splits, mut ep_counts, mut frame_counts, mut trans_counts) =
+        (WorldSplits::default(), [0usize; 3], [0usize; 3], [0usize; 3]);
     let max_bytes = cfg.max_shard_bytes.max(1);
     if cfg.storage == WorldStorage::Packed {
-        let shards_dir = dir.join("shards");
-        std::fs::create_dir_all(&shards_dir).map_err(|e| DataError::io(&shards_dir, e))?;
+        prepare_shards_dir(dir)?;
     }
 
+    let hdr = FepHeader::for_dataset(&space, cfg.codec, nominal_resolution, cfg.fps, has_rewards, has_dones);
     for (si, (split, idxs)) in [
         (Split::Train, &split_indices.train),
         (Split::Val, &split_indices.val),
@@ -221,14 +207,6 @@ pub(crate) fn write_world_dataset_into(
         ep_counts[si] = idxs.len();
         match cfg.storage {
             WorldStorage::Packed => {
-                let hdr = FepHeader::for_dataset(
-                    &space,
-                    cfg.codec,
-                    nominal_resolution,
-                    cfg.fps,
-                    has_rewards,
-                    has_dones,
-                );
                 let mut roller = ShardRoller::new(dir, split.as_str(), hdr, max_bytes);
                 for &ep_i in idxs {
                     let ep = &episodes[ep_i];

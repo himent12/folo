@@ -5,8 +5,9 @@ use crate::error::{DataError, Result};
 use crate::rng::Rng;
 use crate::world::boxes::{WorldBoxSidecar, save_world_boxes};
 use crate::world::dataset::{LoadedWorldDataset, WorldDataset};
-use crate::world::manifest::{FrameCodec, WORLD_MANIFEST_FILE, WorldManifest, WorldSplits, WorldStorage};
-use crate::world::shard::{FepHeader, ShardRoller};
+use crate::world::manifest::{FrameCodec, WorldManifest, WorldSplits};
+use crate::world::shard::{FepHeader, ShardRoller, finalize_packed_manifest, prepare_shards_dir};
+use crate::world::{bail_cfg, bail_fmt};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
@@ -39,12 +40,12 @@ impl WorldSplitConfig {
             ("test_ratio", self.test_ratio),
         ] {
             if !r.is_finite() || !(0.0..=1.0).contains(&r) {
-                return Err(DataError::Config(format!("{name} must be in [0, 1], got {r}")));
+                bail_cfg!("{name} must be in [0, 1], got {r}");
             }
         }
         let sum = self.train_ratio + self.val_ratio + self.test_ratio;
         if (sum - 1.0).abs() > 1e-4 {
-            return Err(DataError::Config(format!("split ratios must sum to 1.0, got {sum}")));
+            bail_cfg!("split ratios must sum to 1.0, got {sum}");
         }
         Ok(())
     }
@@ -67,23 +68,17 @@ pub fn split_episode_indices(num_episodes: usize, cfg: &WorldSplitConfig) -> Res
     let mut order: Vec<usize> = (0..num_episodes).collect();
     Rng::new(cfg.seed).shuffle(&mut order);
 
-    let n_test = if cfg.test_ratio > 0.0 {
-        ((num_episodes as f64 * cfg.test_ratio as f64).round() as usize).min(num_episodes)
-    } else {
-        0
+    let ratio_count = |r: f32, limit: usize| {
+        if r > 0.0 { ((num_episodes as f64 * r as f64).round() as usize).min(limit) } else { 0 }
     };
-    let rem = num_episodes - n_test;
-    let n_val = if cfg.val_ratio > 0.0 {
-        ((num_episodes as f64 * cfg.val_ratio as f64).round() as usize).min(rem)
-    } else {
-        0
-    };
+    let n_test = ratio_count(cfg.test_ratio, num_episodes);
+    let n_val = ratio_count(cfg.val_ratio, num_episodes - n_test);
     let n_train = num_episodes - n_test - n_val;
-
-    let train = order[..n_train].to_vec();
-    let val = order[n_train..n_train + n_val].to_vec();
-    let test = order[n_train + n_val..].to_vec();
-    Ok(WorldSplitIndices { train, val, test })
+    Ok(WorldSplitIndices {
+        train: order[..n_train].to_vec(),
+        val: order[n_train..n_train + n_val].to_vec(),
+        test: order[n_train + n_val..].to_vec(),
+    })
 }
 
 /// Pools all episodes of `ds`, re-splits them deterministically at the episode level according to `cfg`,
@@ -97,20 +92,15 @@ pub fn split_world_dataset(
     max_shard_bytes: Option<u64>,
 ) -> Result<WorldManifest> {
     cfg.validate()?;
-    let mut pool: Vec<(Split, usize)> = Vec::new();
-    for s in Split::ALL {
-        for ep in 0..ds.split(s).len() {
-            pool.push((s, ep));
-        }
-    }
+    let pool: Vec<(Split, usize)> =
+        Split::ALL.into_iter().flat_map(|s| (0..ds.split(s).len()).map(move |ep| (s, ep))).collect();
     if pool.is_empty() {
-        return Err(DataError::Config("cannot split an empty world dataset".into()));
+        bail_cfg!("cannot split an empty world dataset");
     }
 
     // Load and validate any existing `<split>_boxes.json` sidecars upfront before claiming `out_dir`.
     let mut src_sidecars: [Option<WorldBoxSidecar>; 3] = [None, None, None];
-    let mut any_boxes = false;
-    let mut non_empty_splits = Vec::new();
+    let (mut any_boxes, mut non_empty_splits) = (false, Vec::new());
     for s in Split::ALL {
         if !ds.split(s).is_empty() {
             non_empty_splits.push(s);
@@ -122,6 +112,7 @@ pub fn split_world_dataset(
     }
     let shared_box_classes: Option<Vec<String>> = if any_boxes {
         let mut classes: Option<Vec<String>> = None;
+        let mut seen_ids = HashSet::with_capacity(pool.len());
         for &s in &non_empty_splits {
             let sc = src_sidecars[s as usize].as_ref().ok_or_else(|| {
                 DataError::Format(format!(
@@ -130,37 +121,21 @@ pub fn split_world_dataset(
             })?;
             match &classes {
                 None => classes = Some(sc.classes.clone()),
-                Some(cls) if *cls != sc.classes => {
-                    return Err(DataError::Format(format!(
-                        "world box sidecar classes in split {s:?} ({:?}) do not match {:?}",
-                        sc.classes, cls
-                    )));
-                }
+                Some(cls) if *cls != sc.classes => bail_fmt!(
+                    "world box sidecar classes in split {s:?} ({:?}) do not match {:?}",
+                    sc.classes,
+                    cls
+                ),
                 Some(_) => {}
             }
-        }
-        let mut seen_ids = HashSet::with_capacity(pool.len());
-        for &(src_split, ep) in &pool {
-            let src = ds.split(src_split);
-            let ep_id = src.episode_id(ep);
-            if !seen_ids.insert(ep_id) {
-                return Err(DataError::Format(format!(
-                    "cannot split box-annotated world dataset with duplicate episode id {ep_id:?}"
-                )));
+            let src = ds.split(s);
+            for ep in 0..src.len() {
+                let ep_id = src.episode_id(ep);
+                if !seen_ids.insert(ep_id) {
+                    bail_fmt!("cannot split box-annotated world dataset with duplicate episode id {ep_id:?}");
+                }
             }
-            let sc = src_sidecars[src_split as usize].as_ref().expect("checked");
-            let frames = sc.episodes.get(ep_id).ok_or_else(|| {
-                DataError::Format(format!(
-                    "world box sidecar for split {src_split:?} is missing episode {ep_id:?}"
-                ))
-            })?;
-            let ep_len = src.episode_len(ep);
-            if frames.len() != ep_len {
-                return Err(DataError::Format(format!(
-                    "world box sidecar for episode {ep_id:?} has {} frames, expected {ep_len}",
-                    frames.len()
-                )));
-            }
+            sc.align_to_dataset(src, Some(s.as_str()))?;
         }
         classes
     } else {
@@ -169,19 +144,12 @@ pub fn split_world_dataset(
 
     let indices = split_episode_indices(pool.len(), cfg)?;
     let claim = crate::unfinished::claim(out_dir)?;
-    let shards_dir = claim.dir().join("shards");
-    std::fs::create_dir_all(&shards_dir).map_err(|e| DataError::io(&shards_dir, e))?;
-
-    let max_bytes = max_shard_bytes.unwrap_or(256 * 1024 * 1024).max(1);
-    let hdr = FepHeader::for_dataset(
-        &ds.manifest.action_space,
-        codec,
-        ds.manifest.resolution,
-        ds.manifest.fps,
-        ds.manifest.has_rewards,
-        ds.manifest.has_dones,
+    prepare_shards_dir(claim.dir())?;
+    let (max_bytes, hdr, mut splits) = (
+        max_shard_bytes.unwrap_or(256 * 1024 * 1024).max(1),
+        FepHeader::for_manifest(&ds.manifest, codec),
+        WorldSplits::default(),
     );
-    let mut splits = WorldSplits::default();
 
     for (split, idxs) in
         [(Split::Train, &indices.train), (Split::Val, &indices.val), (Split::Test, &indices.test)]
@@ -211,11 +179,5 @@ pub fn split_world_dataset(
         }
     }
 
-    let mut manifest = ds.manifest.clone();
-    manifest.storage = WorldStorage::Packed;
-    manifest.codec = codec;
-    manifest.splits = splits;
-    manifest.write_to(&claim.dir().join(WORLD_MANIFEST_FILE))?;
-    claim.finish()?;
-    Ok(manifest)
+    finalize_packed_manifest(&ds.manifest, codec, splits, claim)
 }

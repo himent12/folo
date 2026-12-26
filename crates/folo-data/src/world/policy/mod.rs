@@ -14,6 +14,40 @@ pub(super) fn find_active<'a>(info: &'a StepInfo, kind: &str) -> Option<&'a Enti
     info.entities.iter().find(|e| e.kind == kind && e.active)
 }
 
+pub(super) fn paddle_1d_action(space: &ActionSpace, diff: f32, scale: f32, deadband: f32) -> Action {
+    match space {
+        ActionSpace::Continuous { .. } => Action::Continuous(vec![(diff / scale).clamp(-1.0, 1.0)]),
+        ActionSpace::Discrete { .. } => Action::Discrete(if diff < -deadband {
+            1
+        } else if diff > deadband {
+            2
+        } else {
+            0
+        }),
+    }
+}
+
+pub(super) fn radial_avoid(
+    agent: &EntityState,
+    obs: &EntityState,
+    mult: f32,
+    weight: f32,
+    dir: &mut (f32, f32),
+) -> bool {
+    let (rx, ry) = (agent.x - obs.x, agent.y - obs.y);
+    let d2 = rx * rx + ry * ry;
+    let avoid = (agent.radius + obs.radius) * mult;
+    if d2 > 1e-4 && d2 < avoid * avoid {
+        let d = d2.sqrt();
+        let w = (avoid - d) / avoid;
+        dir.0 += (rx / d) * w * weight;
+        dir.1 += (ry / d) * w * weight;
+        true
+    } else {
+        false
+    }
+}
+
 #[inline]
 pub(super) fn sign_dir(v: f32, thresh: f32) -> i32 {
     if v > thresh {
@@ -113,10 +147,8 @@ pub trait Policy: Send {
     fn act(&mut self, env_name: &str, space: &ActionSpace, info: &StepInfo, rng: &mut Rng) -> Action;
 }
 
-/// Stateful deterministic scripted policy driven by [`PolicyKind`].
-#[derive(Clone, Debug)]
-pub struct ScriptedPolicy {
-    kind: PolicyKind,
+#[derive(Clone, Debug, Default)]
+struct PolicyState {
     last_action: Option<Action>,
     paired_center: Vec<f32>,
     probe_remaining: u8,
@@ -124,39 +156,38 @@ pub struct ScriptedPolicy {
     snake_step_hint: [Option<f32>; 2],
 }
 
+/// Stateful deterministic scripted policy driven by [`PolicyKind`].
+#[derive(Clone, Debug)]
+pub struct ScriptedPolicy {
+    kind: PolicyKind,
+    s: PolicyState,
+}
+
 impl ScriptedPolicy {
     /// Creates a new scripted policy of `kind`.
     pub fn new(kind: PolicyKind) -> Self {
-        ScriptedPolicy {
-            kind,
-            last_action: None,
-            paired_center: Vec::new(),
-            probe_remaining: 0,
-            probe_action: None,
-            snake_step_hint: [None, None],
-        }
+        ScriptedPolicy { kind, s: PolicyState::default() }
     }
 
     // Return one action now and keep its partner until the next step. Each
     // complete pair has the same mean for the episode, even near a bound.
     fn paired_action(&mut self, space: &ActionSpace, rng: &mut Rng) -> Action {
-        if let Some(partner) = self.last_action.take() {
+        if let Some(partner) = self.s.last_action.take() {
             return partner;
         }
         let ActionSpace::Continuous { dim, low, high, .. } = space else {
             let action = sample_random_action(space, rng);
-            self.last_action = Some(action.clone());
+            self.s.last_action = Some(action.clone());
             return action;
         };
-        if self.paired_center.is_empty() {
-            self.paired_center.extend((0..*dim).map(|_| {
+        if self.s.paired_center.is_empty() {
+            self.s.paired_center.extend((0..*dim).map(|_| {
                 let u = rng.uniform(-1., 1.);
                 u.signum() * (0.25 + 0.75 * u.abs())
             }));
         }
-        let mut first = Vec::with_capacity(*dim);
-        let mut second = Vec::with_capacity(*dim);
-        for ((&b, &lo), &hi) in self.paired_center.iter().zip(low).zip(high) {
+        let (mut first, mut second) = (Vec::with_capacity(*dim), Vec::with_capacity(*dim));
+        for ((&b, &lo), &hi) in self.s.paired_center.iter().zip(low).zip(high) {
             let delta = rng.uniform(-0.5, 0.5) * (1. - b.abs());
             let scale = |u: f32| {
                 // The difference between two finite f32 bounds can overflow in f32.
@@ -166,7 +197,7 @@ impl ScriptedPolicy {
             first.push(scale(b + delta));
             second.push(scale(b - delta));
         }
-        self.last_action = Some(Action::Continuous(second));
+        self.s.last_action = Some(Action::Continuous(second));
         Action::Continuous(first)
     }
 
@@ -178,19 +209,19 @@ impl ScriptedPolicy {
     fn update_snake_step_hint(&mut self, info: &StepInfo) {
         if let Some(head) = find_active(info, "head") {
             if head.vx.abs() > 0.25 {
-                self.snake_step_hint[0] = Some(head.vx.abs());
+                self.s.snake_step_hint[0] = Some(head.vx.abs());
             }
             if head.vy.abs() > 0.25 {
-                self.snake_step_hint[1] = Some(head.vy.abs());
+                self.s.snake_step_hint[1] = Some(head.vy.abs());
             }
             let mut prev = (head.x, head.y);
             for b in info.entities.iter().filter(|e| e.kind == "body" && e.active) {
                 let (dx, dy) = ((b.x - prev.0).abs(), (b.y - prev.1).abs());
                 if dx > 0.5 && dy < 0.25 {
-                    self.snake_step_hint[0] = Some(dx);
+                    self.s.snake_step_hint[0] = Some(dx);
                 }
                 if dy > 0.5 && dx < 0.25 {
-                    self.snake_step_hint[1] = Some(dy);
+                    self.s.snake_step_hint[1] = Some(dy);
                 }
                 prev = (b.x, b.y);
             }
@@ -200,17 +231,13 @@ impl ScriptedPolicy {
 
 impl Policy for ScriptedPolicy {
     fn reset(&mut self) {
-        self.last_action = None;
-        self.paired_center.clear();
-        self.probe_remaining = 0;
-        self.probe_action = None;
-        self.snake_step_hint = [None, None];
+        self.s = PolicyState::default();
     }
 
     fn act(&mut self, env_name: &str, space: &ActionSpace, info: &StepInfo, rng: &mut Rng) -> Action {
         if env_name == "snake" {
             if info.step == 0 {
-                self.snake_step_hint = [None, None];
+                self.s.snake_step_hint = [None, None];
             }
             self.update_snake_step_hint(info);
         }
@@ -223,7 +250,7 @@ impl Policy for ScriptedPolicy {
         };
         let action = match &self.kind {
             PolicyKind::Random { sticky_prob } => {
-                if let Some(prev) = &self.last_action
+                if let Some(prev) = &self.s.last_action
                     && rng.chance(*sticky_prob)
                 {
                     prev.clone()
@@ -232,28 +259,28 @@ impl Policy for ScriptedPolicy {
                 }
             }
             PolicyKind::Paired => return self.paired_action(space, rng),
-            PolicyKind::Expert => pick_expert(self.snake_step_hint),
+            PolicyKind::Expert => pick_expert(self.s.snake_step_hint),
             PolicyKind::Mixed { expert_prob, sticky_prob, edge_probe_prob } => {
-                if self.probe_remaining > 0 {
-                    self.probe_remaining -= 1;
-                    self.probe_action.clone().unwrap_or_else(|| sample_edge_action(space, rng))
+                if self.s.probe_remaining > 0 {
+                    self.s.probe_remaining -= 1;
+                    self.s.probe_action.clone().unwrap_or_else(|| sample_edge_action(space, rng))
                 } else if rng.chance(*edge_probe_prob) {
                     let act = sample_edge_action(space, rng);
-                    self.probe_remaining = (2 + rng.below(4)) as u8;
-                    self.probe_action = Some(act.clone());
+                    self.s.probe_remaining = (2 + rng.below(4)) as u8;
+                    self.s.probe_action = Some(act.clone());
                     act
-                } else if let Some(prev) = &self.last_action
+                } else if let Some(prev) = &self.s.last_action
                     && rng.chance(*sticky_prob)
                 {
                     prev.clone()
                 } else if rng.chance(*expert_prob) {
-                    pick_expert(self.snake_step_hint)
+                    pick_expert(self.s.snake_step_hint)
                 } else {
                     sample_random_action(space, rng)
                 }
             }
         };
-        self.last_action = Some(action.clone());
+        self.s.last_action = Some(action.clone());
         action
     }
 }

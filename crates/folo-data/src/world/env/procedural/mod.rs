@@ -25,11 +25,12 @@ pub use spec::{
     ProceduralShape, ProceduralSpawnRegion, ProceduralTheme, ProceduralWall,
 };
 
-use crate::error::{DataError, Result};
+use crate::error::Result;
 use crate::image::Image;
 use crate::synthetic::raster::Canvas;
+use crate::world::bail_cfg;
 use crate::world::boxes::FrameBox;
-use crate::world::env::{Environment, entity, push_box};
+use crate::world::env::{Environment, entity, push_box, step_out};
 use crate::world::types::{Action, ActionSpace, DoneFlag, StepInfo, StepOut};
 use domain_rand::EpisodeDomainRand;
 use sim::SimState;
@@ -50,19 +51,32 @@ impl ProceduralEnv {
     /// Validates `spec` and constructs a deterministic [`ProceduralEnv`] initialized at seed `0`.
     pub fn new(spec: ProceduralEnvSpec) -> Result<Self> {
         spec.validate()?;
-        let bindings = spec.effective_bindings();
-        let class_names = spec.class_names();
-        let (episode_rand, bg_cache, state) = if let Some(ref dr_cfg) = spec.domain_rand {
-            let ep_rand = domain_rand::sample_episode_rand(&spec, dr_cfg, 0);
-            let bg_cache = Arc::new(render::build_bg_cache(&ep_rand.spec));
-            let state = SimState::new(&ep_rand.spec);
-            (Some(ep_rand), bg_cache, state)
-        } else {
-            let bg_cache = Arc::new(render::build_bg_cache(&spec));
-            let state = SimState::new(&spec);
-            (None, bg_cache, state)
+        let (bindings, class_names) = (spec.effective_bindings(), spec.class_names());
+        let mut env = Self {
+            spec,
+            bindings,
+            class_names,
+            state: SimState::default(),
+            bg_cache: crate::world::env::empty_bg(),
+            episode_rand: None,
         };
-        Ok(Self { spec, bindings, class_names, state, bg_cache, episode_rand })
+        env.apply_reset(0, true);
+        Ok(env)
+    }
+
+    fn apply_reset(&mut self, seed: u64, build_static_bg: bool) {
+        if let Some(ref dr_cfg) = self.spec.domain_rand {
+            let ep_rand = domain_rand::sample_episode_rand(&self.spec, dr_cfg, seed);
+            self.bg_cache = Arc::new(render::build_bg_cache(&ep_rand.spec));
+            self.state.reset(&ep_rand.spec, seed);
+            self.episode_rand = Some(ep_rand);
+        } else {
+            if build_static_bg {
+                self.bg_cache = Arc::new(render::build_bg_cache(&self.spec));
+            }
+            self.episode_rand = None;
+            self.state.reset(&self.spec, seed);
+        }
     }
 
     /// Returns the validated base [`ProceduralEnvSpec`] backing this environment.
@@ -88,7 +102,7 @@ impl ProceduralEnv {
 
         let actions = sample_valid_actions(&self.spec.action_space);
         if actions.is_empty() {
-            return Err(DataError::Config("procedural smoke_test: no valid actions available".into()));
+            bail_cfg!("procedural smoke_test: no valid actions available");
         }
 
         let mut next_seed = seed.wrapping_add(1);
@@ -108,33 +122,35 @@ impl ProceduralEnv {
     fn verify_step_out(&self, out: &StepOut, phase: &str) -> Result<()> {
         let [w, h] = self.spec.resolution;
         if out.frame.width != w || out.frame.height != h {
-            return Err(DataError::Config(format!(
+            bail_cfg!(
                 "procedural smoke_test ({phase}): frame size {}x{} != expected {w}x{h}",
-                out.frame.width, out.frame.height
-            )));
+                out.frame.width,
+                out.frame.height
+            );
         }
         let expected_bytes = (w as usize) * (h as usize) * 3;
         if out.frame.data.len() != expected_bytes {
-            return Err(DataError::Config(format!(
+            bail_cfg!(
                 "procedural smoke_test ({phase}): frame byte len {} != {expected_bytes}",
                 out.frame.data.len()
-            )));
+            );
         }
         if !out.reward.is_finite() || !out.info.score.is_finite() {
-            return Err(DataError::Config(format!(
+            bail_cfg!(
                 "procedural smoke_test ({phase}): non-finite reward ({}) or score ({})",
-                out.reward, out.info.score
-            )));
+                out.reward,
+                out.info.score
+            );
         }
         let boxes = self.render_boxes();
         let nc = self.class_names.len();
         const SLACK: f32 = 1e-4;
         for (i, b) in boxes.iter().enumerate() {
             if (b.class_id as usize) >= nc {
-                return Err(DataError::Config(format!(
+                bail_cfg!(
                     "procedural smoke_test ({phase}): box[{i}] class_id {} out of range ({nc} classes)",
                     b.class_id
-                )));
+                );
             }
             if !(b.cx.is_finite() && b.cy.is_finite() && b.w.is_finite() && b.h.is_finite())
                 || b.w <= 0.0
@@ -144,9 +160,7 @@ impl ProceduralEnv {
                 || b.cy - b.h * 0.5 < -SLACK
                 || b.cy + b.h * 0.5 > 1.0 + SLACK
             {
-                return Err(DataError::Config(format!(
-                    "procedural smoke_test ({phase}): box[{i}] has invalid normalized geometry {b:?}"
-                )));
+                bail_cfg!("procedural smoke_test ({phase}): box[{i}] has invalid normalized geometry {b:?}");
             }
         }
         Ok(())
@@ -188,22 +202,14 @@ impl Environment for ProceduralEnv {
     }
 
     fn reset(&mut self, seed: u64) -> StepOut {
-        if let Some(ref dr_cfg) = self.spec.domain_rand {
-            let ep_rand = domain_rand::sample_episode_rand(&self.spec, dr_cfg, seed);
-            self.bg_cache = Arc::new(render::build_bg_cache(&ep_rand.spec));
-            self.state.reset(&ep_rand.spec, seed);
-            self.episode_rand = Some(ep_rand);
-        } else {
-            self.episode_rand = None;
-            self.state.reset(&self.spec, seed);
-        }
-        StepOut { frame: self.render(), reward: 0.0, done: DoneFlag::Running, info: self.state_info() }
+        self.apply_reset(seed, false);
+        step_out(self, 0.0, DoneFlag::Running)
     }
 
     fn step(&mut self, action: &Action) -> StepOut {
         let active = self.episode_rand.as_ref().map_or(&self.spec, |ep| &ep.spec);
         let reward = self.state.step(active, &self.bindings, action);
-        StepOut { frame: self.render(), reward, done: self.state.done, info: self.state_info() }
+        step_out(self, reward, self.state.done)
     }
 
     fn render(&self) -> Image {
@@ -277,7 +283,11 @@ impl Environment for ProceduralEnv {
         let class_refs: Vec<&str> = self.class_names.iter().map(String::as_str).collect();
         let mut boxes = Vec::with_capacity(1 + self.state.entities.len() + self.state.projectiles.len());
 
-        let player_rect = render::shape_pixel_bounds(
+        let mut push_shape = |shape, x, y, r, min_r, facing, is_player, name: &str| {
+            let rect = render::shape_pixel_bounds(shape, x, y, r, min_r, facing, is_player, res);
+            push_box(&mut boxes, &class_refs, name, rect, res);
+        };
+        push_shape(
             active.player.shape,
             self.state.player_x,
             self.state.player_y,
@@ -285,27 +295,23 @@ impl Environment for ProceduralEnv {
             render::PLAYER_MIN_RENDER_RADIUS,
             self.state.player_facing,
             true,
-            res,
+            &active.player.class_name,
         );
-        push_box(&mut boxes, &class_refs, &active.player.class_name, player_rect, res);
-
         for e in self.state.entities.iter().filter(|e| e.active) {
-            let ent_spec = &active.entities[e.spec_idx];
-            let rect = render::shape_pixel_bounds(
-                ent_spec.shape,
+            let es = &active.entities[e.spec_idx];
+            push_shape(
+                es.shape,
                 e.x,
                 e.y,
-                ent_spec.radius,
+                es.radius,
                 render::ENTITY_MIN_RENDER_RADIUS,
                 e.facing,
                 false,
-                res,
+                &es.class_name,
             );
-            push_box(&mut boxes, &class_refs, &ent_spec.class_name, rect, res);
         }
-
         for p in &self.state.projectiles {
-            let rect = render::shape_pixel_bounds(
+            push_shape(
                 ProceduralShape::Circle,
                 p.x,
                 p.y,
@@ -313,9 +319,8 @@ impl Environment for ProceduralEnv {
                 render::PROJECTILE_MIN_RENDER_RADIUS,
                 [1.0, 0.0],
                 false,
-                res,
+                "projectile",
             );
-            push_box(&mut boxes, &class_refs, "projectile", rect, res);
         }
 
         boxes

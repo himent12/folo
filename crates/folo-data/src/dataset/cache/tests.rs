@@ -11,20 +11,32 @@ fn settings(cache: &Path) -> Settings {
 fn uncached() -> Settings {
     Settings { dir: None, min_files: usize::MAX, list: false, now: None }
 }
+fn mtime(path: &Path) -> SystemTime {
+    std::fs::metadata(path).unwrap().modified().unwrap()
+}
 fn set_mtime(path: &Path, t: SystemTime) {
     std::fs::File::options().write(true).open(path).unwrap().set_modified(t).unwrap();
 }
 fn age(path: &Path) {
     set_mtime(path, SystemTime::now() - Duration::from_secs(3600));
 }
+fn rewrite_same_mtime(path: &Path, body: &str) {
+    let mt = mtime(path);
+    std::fs::write(path, body).unwrap();
+    set_mtime(path, mt);
+}
 fn png(path: &Path, w: u32, h: u32) {
     image::RgbImage::from_pixel(w, h, image::Rgb([90, 120, 30])).save(path).unwrap();
     age(path);
+}
+fn mkdirs(root: &Path, dirs: &[&str]) {
+    dirs.iter().for_each(|d| std::fs::create_dir_all(root.join(d)).unwrap());
 }
 fn write(path: &Path, text: &str) {
     std::fs::write(path, text).unwrap();
     age(path);
 }
+#[track_caller]
 fn padded_png(path: &Path, w: u32, h: u32, len: usize) {
     let mut bytes = Vec::new();
     image::RgbImage::from_pixel(w, h, image::Rgb([90, 120, 30]))
@@ -46,8 +58,21 @@ fn view(d: &LoadedDataset) -> String {
         d.sources
     )
 }
+fn open_ds(path: &Path, s: Settings) -> LoadedDataset {
+    with_settings(s, || open_with(path, &OpenOptions::default()).unwrap())
+}
 fn open(path: &Path, s: Settings) -> String {
-    with_settings(s, || view(&open_with(path, &OpenOptions::default()).unwrap()))
+    view(&open_ds(path, s))
+}
+fn soft_jsonl(score0: &str) -> String {
+    format!(
+        "{{\"file\":\"0.png\",\"is_pseudo\":true,\"scores\":[{score0}]}}\n\
+         {{\"file\":\"images/train/1.png\",\"is_pseudo\":false,\"scores\":[1.0]}}\n\
+         {{\"file\":\"train/warned.png\",\"is_pseudo\":true,\"scores\":[0.75,0.25]}}\n"
+    )
+}
+fn weights_of(ds: &LoadedDataset, name: &str) -> Option<Vec<f32>> {
+    ds.train.entries().iter().find(|en| en.image.file_name().unwrap() == name).unwrap().weights.clone()
 }
 
 struct Env {
@@ -70,14 +95,19 @@ impl Env {
     fn settings(&self) -> Settings {
         settings(&self.cache)
     }
+    fn load_cached(&self) -> LoadedDataset {
+        open_ds(&self.data, self.settings())
+    }
+    #[track_caller]
+    fn assert_changed(&self, prev: &str) -> String {
+        let cur = self.plain();
+        assert!(cur != prev && self.cached() == cur);
+        cur
+    }
 }
 
 fn yolo(root: &Path) {
-    for split in ["train", "val"] {
-        for kind in ["images", "labels"] {
-            std::fs::create_dir_all(root.join(kind).join(split)).unwrap();
-        }
-    }
+    mkdirs(root, &["images/train", "images/val", "labels/train", "labels/val"]);
     write(&root.join("data.yaml"), "path: .\ntrain: images/train\nval: images/val\nnames: [a, b]\n");
     for i in 0..4 {
         png(&root.join(format!("images/train/{i}.png")), 20 + i, 10);
@@ -99,9 +129,7 @@ fn yolo(root: &Path) {
 }
 
 fn coco(root: &Path) {
-    ["annotations", "train2017", "val2017"]
-        .into_iter()
-        .for_each(|d| std::fs::create_dir_all(root.join(d)).unwrap());
+    mkdirs(root, &["annotations", "train2017", "val2017"]);
     for (dir, n) in [("train2017", 5), ("val2017", 2)] {
         (0..n).for_each(|i| png(&root.join(dir).join(format!("{i}.png")), 40, 30));
     }
@@ -125,13 +153,10 @@ fn yolo_cache_invalidation_probes_guard_and_min_files() {
     assert_eq!(e.cached(), plain);
 
     let label = e.data.join("labels/train/0.txt");
-    let mtime = std::fs::metadata(&label).unwrap().modified().unwrap();
-    std::fs::write(&label, "1 0.5 0.5 0.2 0.1\n").unwrap();
-    set_mtime(&label, mtime);
+    rewrite_same_mtime(&label, "1 0.5 0.5 0.2 0.1\n");
     assert_eq!(e.cached(), plain);
     age(&label);
-    let changed = e.plain();
-    assert!(changed != plain && e.cached() == changed);
+    e.assert_changed(&plain);
 
     png(&e.data.join("images/train/corrupt.png"), 9, 9);
     png(&e.data.join("images/train/new.png"), 9, 9);
@@ -144,20 +169,18 @@ fn yolo_cache_invalidation_probes_guard_and_min_files() {
     age(&img);
     let p2 = e2.plain();
     assert_eq!(e2.cached(), p2);
-    let mt = std::fs::metadata(&img).unwrap().modified().unwrap();
+    let mt = mtime(&img);
     padded_png(&img, 33, 17, 4096);
     set_mtime(&img, mt);
     assert!(e2.plain() != p2 && e2.cached() == p2);
     padded_png(&img, 33, 17, 4097);
     set_mtime(&img, mt);
-    let c2 = e2.plain();
-    assert!(c2 != p2 && e2.cached() == c2);
+    let c2 = e2.assert_changed(&p2);
     write(
         &e2.data.join("data.yaml"),
         "path: .\ntrain: images/train\nval: images/val\nnames: [a, b, c, d, e, f, g, h]\n",
     );
-    let eight = e2.plain();
-    assert!(eight != c2 && e2.cached() == eight);
+    e2.assert_changed(&c2);
 
     let e3 = Env::new("guard", yolo);
     let guarded = Settings::new(Some(e3.cache.to_path_buf()), true);
@@ -277,17 +300,11 @@ fn coco_cache_codec_corrupt_fallback_and_skipped_label_images() {
     assert_eq!(val_only(e.settings()), val_only(uncached()));
 
     let json = e.data.join("annotations/instances_train2017.json");
-    let mtime = std::fs::metadata(&json).unwrap().modified().unwrap();
-    std::fs::write(
-        &json,
-        std::fs::read_to_string(&json).unwrap().replace("[1.25,2,10.1,5]", "[2.25,2,10.1,5]"),
-    )
-    .unwrap();
-    set_mtime(&json, mtime);
+    let edited = std::fs::read_to_string(&json).unwrap().replace("[1.25,2,10.1,5]", "[2.25,2,10.1,5]");
+    rewrite_same_mtime(&json, &edited);
     assert_eq!(e.cached(), plain);
     age(&json);
-    let changed = e.plain();
-    assert!(changed != plain && e.cached() == changed);
+    e.assert_changed(&plain);
 
     let a = crate::dataset::coco::read_annotations(
         &e.data,
@@ -305,25 +322,19 @@ fn coco_cache_codec_corrupt_fallback_and_skipped_label_images() {
     (0..bytes.len()).for_each(|cut| assert_eq!(coco::decode(&bytes[..cut], &stamps), None));
 
     let check = |env: &Env, want: (usize, usize, usize)| {
-        let p = with_settings(uncached(), || open_with(&*env.data, &OpenOptions::default()).unwrap());
+        let p = open_ds(&env.data, uncached());
         assert_eq!(
             (p.report.skipped_images(), p.report.broken_labels(), p.report.skipped_label_images()),
             want
         );
         for _ in 0..2 {
-            assert_eq!(
-                with_settings(env.settings(), || open_with(&*env.data, &OpenOptions::default()).unwrap())
-                    .report,
-                p.report
-            );
+            assert_eq!(env.load_cached().report, p.report);
         }
     };
     check(&Env::new("skipped-yolo", yolo), (1, 1, 1));
     check(
         &Env::new("skipped-coco", |c| {
-            ["images/train", "annotations"]
-                .into_iter()
-                .for_each(|d| std::fs::create_dir_all(c.join(d)).unwrap());
+            mkdirs(c, &["images/train", "annotations"]);
             ["a.png", "b.png"].into_iter().for_each(|f| png(&c.join("images/train").join(f), 20, 20));
             write(
                 &c.join("annotations/instances_train.json"),
@@ -339,83 +350,37 @@ fn soft_scores_cache_roundtrip_and_invalidation() {
     // 1. YOLO soft_scores.jsonl participates in cache key & invalidation (edit size, edit mtime, delete).
     let e = Env::new("yolo-soft", |root| {
         yolo(root);
-        write(
-            &root.join("soft_scores.jsonl"),
-            "{\"file\":\"0.png\",\"is_pseudo\":true,\"scores\":[0.42]}\n\
-             {\"file\":\"images/train/1.png\",\"is_pseudo\":false,\"scores\":[1.0]}\n\
-             {\"file\":\"train/warned.png\",\"is_pseudo\":true,\"scores\":[0.75,0.25]}\n",
-        );
+        write(&root.join("soft_scores.jsonl"), &soft_jsonl("0.42"));
     });
     let plain = e.plain();
-    assert_eq!(e.cached(), plain);
-    assert_eq!(e.cached(), plain);
-    let ds = with_settings(e.settings(), || open_with(&*e.data, &OpenOptions::default()).unwrap());
-    let w_by_name = |name: &str| {
-        ds.train.entries().iter().find(|en| en.image.file_name().unwrap() == name).unwrap().weights.clone()
-    };
-    assert_eq!(w_by_name("0.png"), Some(vec![0.42]));
-    assert_eq!(w_by_name("1.png"), Some(vec![1.0]));
-    assert_eq!(w_by_name("warned.png"), Some(vec![0.75]));
-    assert_eq!(w_by_name("2.png"), None);
+    assert!(e.cached() == plain && e.cached() == plain);
+    let ds = e.load_cached();
+    for (name, want) in [
+        ("0.png", Some(vec![0.42])),
+        ("1.png", Some(vec![1.0])),
+        ("warned.png", Some(vec![0.75])),
+        ("2.png", None),
+    ] {
+        assert_eq!(weights_of(&ds, name), want);
+    }
 
-    // Modifying soft_scores.jsonl with a new mtime invalidates the cached YOLO parses.
+    // Modifying soft_scores.jsonl (new mtime, new length/same mtime, same length/same mtime) & deleting.
     let sidecar = e.data.join("soft_scores.jsonl");
-    let old_mt = std::fs::metadata(&sidecar).unwrap().modified().unwrap();
-    std::fs::write(
-        &sidecar,
-        "{\"file\":\"0.png\",\"is_pseudo\":true,\"scores\":[0.88]}\n\
-         {\"file\":\"images/train/1.png\",\"is_pseudo\":false,\"scores\":[1.0]}\n\
-         {\"file\":\"train/warned.png\",\"is_pseudo\":true,\"scores\":[0.75,0.25]}\n",
-    )
-    .unwrap();
+    let old_mt = mtime(&sidecar);
+    std::fs::write(&sidecar, soft_jsonl("0.88")).unwrap();
     set_mtime(&sidecar, old_mt + Duration::from_secs(10));
-    let updated = e.plain();
-    assert_ne!(updated, plain);
-    assert_eq!(e.cached(), updated);
-
-    // Changing only length with same mtime also invalidates.
-    let mt2 = std::fs::metadata(&sidecar).unwrap().modified().unwrap();
-    std::fs::write(
-        &sidecar,
-        "{\"file\":\"0.png\",\"is_pseudo\":true,\"scores\":[0.625]}\n\
-         {\"file\":\"images/train/1.png\",\"is_pseudo\":false,\"scores\":[1.0]}\n\
-         {\"file\":\"train/warned.png\",\"is_pseudo\":true,\"scores\":[0.75,0.25]}\n",
-    )
-    .unwrap();
-    set_mtime(&sidecar, mt2);
-    let resized = e.plain();
-    assert_ne!(resized, updated);
-    assert_eq!(e.cached(), resized);
-
-    // Same-length, same-mtime rewrite of soft_scores.jsonl still takes effect immediately on warm cache
-    // because sidecar alignment runs post-cache (no stamp-staleness window).
-    let mt3 = std::fs::metadata(&sidecar).unwrap().modified().unwrap();
-    std::fs::write(
-        &sidecar,
-        "{\"file\":\"0.png\",\"is_pseudo\":true,\"scores\":[0.375]}\n\
-         {\"file\":\"images/train/1.png\",\"is_pseudo\":false,\"scores\":[1.0]}\n\
-         {\"file\":\"train/warned.png\",\"is_pseudo\":true,\"scores\":[0.75,0.25]}\n",
-    )
-    .unwrap();
-    set_mtime(&sidecar, mt3);
-    let same_stamp = e.plain();
-    assert_ne!(same_stamp, resized);
-    assert_eq!(e.cached(), same_stamp);
-
-    // Deleting soft_scores.jsonl immediately returns unweighted None on warm cache.
+    let mut prev = e.assert_changed(&plain);
+    for score0 in ["0.625", "0.375"] {
+        rewrite_same_mtime(&sidecar, &soft_jsonl(score0));
+        prev = e.assert_changed(&prev);
+    }
     std::fs::remove_file(&sidecar).unwrap();
-    let removed = e.plain();
-    assert_ne!(removed, same_stamp);
-    assert_eq!(e.cached(), removed);
-    let ds_removed = with_settings(e.settings(), || open_with(&*e.data, &OpenOptions::default()).unwrap());
-    assert!(ds_removed.train.entries().iter().all(|en| en.weights.is_none()));
+    e.assert_changed(&prev);
+    assert!(e.load_cached().train.entries().iter().all(|en| en.weights.is_none()));
 
-    // 2. Sibling images sharing a label stem (`a.jpg` + `a.png` -> `labels/train/a.txt`) must keep
-    //    distinct sidecar scores across cold and warm cache opens (no cache score poisoning).
+    // 2. Sibling images sharing a label stem (`a.jpg` + `a.png` -> `labels/train/a.txt`) keep distinct scores.
     let es = Env::new("yolo-shared-stem", |root| {
-        for d in ["images/train", "labels/train"] {
-            std::fs::create_dir_all(root.join(d)).unwrap();
-        }
+        mkdirs(root, &["images/train", "labels/train"]);
         write(&root.join("data.yaml"), "path: .\ntrain: images/train\nnames: [cat]\n");
         png(&root.join("images/train/a.png"), 16, 16);
         image::RgbImage::from_pixel(16, 16, image::Rgb([40, 80, 120]))
@@ -430,14 +395,9 @@ fn soft_scores_cache_roundtrip_and_invalidation() {
         );
     });
     let sp = es.plain();
-    assert_eq!(es.cached(), sp);
-    assert_eq!(es.cached(), sp);
-    let dss = with_settings(es.settings(), || open_with(&*es.data, &OpenOptions::default()).unwrap());
-    let sw = |name: &str| {
-        dss.train.entries().iter().find(|en| en.image.file_name().unwrap() == name).unwrap().weights.clone()
-    };
-    assert_eq!(sw("a.jpg"), Some(vec![0.35]));
-    assert_eq!(sw("a.png"), Some(vec![0.85]));
+    assert!(es.cached() == sp && es.cached() == sp);
+    let dss = es.load_cached();
+    assert_eq!((weights_of(&dss, "a.jpg"), weights_of(&dss, "a.png")), (Some(vec![0.35]), Some(vec![0.85])));
 
     // 3. COCO cache round-trip preserves annotation soft scores and invalidates on JSON edit.
     let ec = Env::new("coco-soft", |root| {
@@ -450,9 +410,7 @@ fn soft_scores_cache_roundtrip_and_invalidation() {
         write(&p, &patched);
     });
     let cp = ec.plain();
-    assert_eq!(ec.cached(), cp);
-    assert_eq!(ec.cached(), cp);
-    let dsc = with_settings(ec.settings(), || open_with(&*ec.data, &OpenOptions::default()).unwrap());
-    assert_eq!(dsc.train.weights(0), Some([0.65, 1.0].as_slice()));
-    assert_eq!(dsc.val.weights(0), None);
+    assert!(ec.cached() == cp && ec.cached() == cp);
+    let dsc = ec.load_cached();
+    assert_eq!((dsc.train.weights(0), dsc.val.weights(0)), (Some([0.65, 1.0].as_slice()), None));
 }

@@ -8,6 +8,7 @@ use crate::world::import::writer::{StagedEpisode, sanitize_episode_id, write_wor
 use crate::world::import::{
     WorldImportConfig, WorldImportReport, collect_image_files, passive_action_space, passive_transitions,
 };
+use crate::world::{bail_cfg, bail_fmt, guard_io};
 use serde::{Deserialize, Serialize};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -37,25 +38,23 @@ impl VideoImportConfig {
         self.import.validate()?;
         if let Some(len) = self.episode_len {
             if len < 2 {
-                return Err(DataError::Config(format!("episode_len must be >= 2 frames, got {len}")));
+                bail_cfg!("episode_len must be >= 2 frames, got {len}");
             }
             if self.chunk_overlap >= len - 1 {
-                return Err(DataError::Config(format!(
-                    "chunk_overlap ({}) must be < episode_len - 1 ({})",
-                    self.chunk_overlap,
-                    len - 1
-                )));
+                bail_cfg!("chunk_overlap ({}) must be < episode_len - 1 ({})", self.chunk_overlap, len - 1);
             }
         } else if self.chunk_overlap > 0 {
-            return Err(DataError::Config("chunk_overlap requires episode_len to be set".into()));
+            bail_cfg!("chunk_overlap requires episode_len to be set");
         }
         if self.chunk_overlap > 0 && (self.import.val_fraction > 0.0 || self.import.test_fraction > 0.0) {
-            return Err(DataError::Config(format!(
+            bail_cfg!(
                 "chunk_overlap ({}) cannot be combined with val_fraction ({}) or test_fraction ({}) \
                  because overlapping chunks would leak shared frames across splits (set val_fraction = 0.0 \
                  and test_fraction = 0.0, or chunk_overlap = 0)",
-                self.chunk_overlap, self.import.val_fraction, self.import.test_fraction
-            )));
+                self.chunk_overlap,
+                self.import.val_fraction,
+                self.import.test_fraction
+            );
         }
         Ok(())
     }
@@ -71,16 +70,13 @@ pub fn chunk_episode_ranges(
     overlap: usize,
 ) -> Result<Vec<(usize, usize)>> {
     if num_frames < 2 {
-        return Err(DataError::Config(format!("cannot chunk {num_frames} frames (need >= 2)")));
+        bail_cfg!("cannot chunk {num_frames} frames (need >= 2)");
     }
     if episode_len < 2 {
-        return Err(DataError::Config(format!("episode_len must be >= 2, got {episode_len}")));
+        bail_cfg!("episode_len must be >= 2, got {episode_len}");
     }
     if overlap >= episode_len - 1 {
-        return Err(DataError::Config(format!(
-            "chunk_overlap ({overlap}) must be < episode_len - 1 ({})",
-            episode_len - 1
-        )));
+        bail_cfg!("chunk_overlap ({overlap}) must be < episode_len - 1 ({})", episode_len - 1);
     }
     if num_frames <= episode_len {
         return Ok(vec![(0, num_frames)]);
@@ -113,32 +109,33 @@ impl ScratchDirGuard {
         Ok(ScratchDirGuard { path, cleaned: false })
     }
 
-    fn path(&self) -> &Path {
-        &self.path
-    }
-
     /// Removes the scratch directory, retrying briefly on Windows if another process transiently holds a handle.
     fn finish(mut self) -> Result<()> {
-        let mut tries = 0;
-        let removed = loop {
+        let mut last_err = None;
+        for tries in 0..=10 {
             match std::fs::remove_dir_all(&self.path) {
-                Ok(()) => break Ok(()),
-                Err(e) if e.kind() == ErrorKind::NotFound => break Ok(()),
+                Ok(()) => {
+                    self.cleaned = true;
+                    return Ok(());
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    self.cleaned = true;
+                    return Ok(());
+                }
                 Err(e)
                     if tries < 10
                         && (e.kind() == ErrorKind::PermissionDenied
                             || (cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 145)))) =>
                 {
-                    tries += 1;
                     std::thread::sleep(std::time::Duration::from_millis(50));
                 }
-                Err(e) => break Err(e),
+                Err(e) => {
+                    last_err = Some(e);
+                    break;
+                }
             }
-        };
-        if removed.is_ok() {
-            self.cleaned = true;
         }
-        removed.map_err(|e| DataError::io(&self.path, e))
+        Err(DataError::io(&self.path, last_err.expect("failed")))
     }
 }
 
@@ -264,7 +261,7 @@ fn import_video(
     cfg: &VideoImportConfig,
 ) -> Result<WorldImportReport> {
     cfg.validate()?;
-    crate::guard::check(video_path).map_err(|e| DataError::io(video_path, e))?;
+    guard_io(video_path)?;
     if !video_path.is_file() {
         return Err(DataError::io(
             video_path,
@@ -278,15 +275,15 @@ fn import_video(
     let claim = crate::unfinished::claim(out_dir)?;
     let scratch = ScratchDirGuard::create(claim.dir().join(".folo-ffmpeg-frames"))?;
 
-    run_ffmpeg_extract(ffmpeg_bin, video_path, scratch.path(), cfg.import.fps)?;
+    run_ffmpeg_extract(ffmpeg_bin, video_path, &scratch.path, cfg.import.fps)?;
 
-    let frame_paths = collect_image_files(scratch.path())?;
+    let frame_paths = collect_image_files(&scratch.path)?;
     if frame_paths.len() < 2 {
-        return Err(DataError::Format(format!(
+        bail_fmt!(
             "ffmpeg extracted {} frames from {} (need at least 2)",
             frame_paths.len(),
             crate::paths::shown(video_path)
-        )));
+        );
     }
 
     let (space, logged) = if let Some(log) = log {

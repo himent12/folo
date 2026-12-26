@@ -6,6 +6,7 @@ use super::{
     Candidate, Format, IssueKind, LabelSource, LoadReport, LoadedDataset, OpenOptions, Split, files_with_ext,
 };
 use crate::error::{DataError, Result};
+use crate::world::{bail_fmt, guard_io};
 use parse::{IdKey, ParsedBbox, ParsedImage, ParsedScore, Sections, whole_number_value};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -181,9 +182,8 @@ pub(crate) fn read_annotations(
     let (mut parsed, mut other_files) = (Vec::with_capacity(jsons.len()), Vec::new());
     for (split, path) in jsons {
         let (split, path) = (*split, path.clone());
-        let bytes = crate::guard::check(&path)
-            .and_then(|_| std::fs::read(&path))
-            .map_err(|e| DataError::io(&path, e))?;
+        guard_io(&path)?;
+        let bytes = std::fs::read(&path).map_err(|e| DataError::io(&path, e))?;
         let sections = match if wanted.contains(&split) {
             Sections::parse(&bytes)
         } else {
@@ -235,21 +235,18 @@ pub(crate) fn read_annotations(
                 }
             }
         }
-        let mut anns = Vec::with_capacity(sections.annotations.len());
-        let mut has_scores = false;
+        let (mut anns, mut has_scores) = (Vec::with_capacity(sections.annotations.len()), false);
         for a in sections.annotations {
             let score = match a.score {
                 ParsedScore::Missing => None,
-                ParsedScore::Valid(v) => {
-                    let ctx = format!("{} annotation score", crate::paths::shown(&path));
-                    Some(super::soft_scores::validate_score(v, &ctx)?)
-                }
-                ParsedScore::Invalid(desc) => {
-                    return Err(DataError::Format(format!(
-                        "{}: annotation `score` must be a finite number in (0.0, 1.0], got {desc}",
-                        crate::paths::shown(&path)
-                    )));
-                }
+                ParsedScore::Valid(v) => Some(super::soft_scores::validate_score(
+                    v,
+                    &format!("{} annotation score", crate::paths::shown(&path)),
+                )?),
+                ParsedScore::Invalid(desc) => bail_fmt!(
+                    "{}: annotation `score` must be a finite number in (0.0, 1.0], got {desc}",
+                    crate::paths::shown(&path)
+                ),
             };
             if a.iscrowd {
                 continue;
@@ -262,18 +259,13 @@ pub(crate) fn read_annotations(
                 );
                 continue;
             };
-            if score.is_some() {
-                has_scores = true;
-            }
+            has_scores |= score.is_some();
             anns.push((img, a.category_id.unwrap_or(NO_CATEGORY), a.bbox, score));
         }
         parsed.push(Parsed { split, path, images: imgs, anns, has_scores });
     }
     if parsed.is_empty() && other_files.is_empty() {
-        return Err(DataError::Format(format!(
-            "no readable COCO annotation file in {}",
-            crate::paths::shown(root)
-        )));
+        bail_fmt!("no readable COCO annotation file in {}", crate::paths::shown(root));
     }
     let remap: HashMap<u64, u32> = categories.keys().enumerate().map(|(i, &id)| (id, i as u32)).collect();
     let classes: Vec<String> = categories.into_values().collect();
@@ -472,26 +464,21 @@ mod gt {
 /// Reads a COCO instances file strictly, keeping crowd regions and areas.
 pub fn read_coco_ground_truth(path: impl AsRef<Path>) -> Result<CocoGroundTruth> {
     let path = path.as_ref();
-    let file = crate::guard::check(path)
-        .and_then(|_| std::fs::File::open(path))
-        .map_err(|e| DataError::io(path, e))?;
+    guard_io(path)?;
+    let file = std::fs::File::open(path).map_err(|e| DataError::io(path, e))?;
     let f: gt::File = serde_json::from_reader(std::io::BufReader::with_capacity(1 << 20, file))
         .map_err(|e| DataError::Format(format!("{}: not a COCO instances file: {e}", path.display())))?;
     let (mut index, mut images) =
         (HashMap::with_capacity(f.images.len()), Vec::with_capacity(f.images.len()));
     for im in f.images {
         if index.insert(im.id, images.len()).is_some() {
-            return Err(DataError::Format(format!("{}: duplicate image id {}", path.display(), im.id)));
+            bail_fmt!("{}: duplicate image id {}", path.display(), im.id);
         }
         images.push(CocoImage { id: im.id, file_name: im.file_name, path: None, annotations: Vec::new() });
     }
     for a in f.annotations {
         let Some(&i) = index.get(&a.image_id) else {
-            return Err(DataError::Format(format!(
-                "{}: annotation for unknown image id {}",
-                path.display(),
-                a.image_id
-            )));
+            bail_fmt!("{}: annotation for unknown image id {}", path.display(), a.image_id);
         };
         images[i].annotations.push(CocoAnnotation {
             category_id: a.category_id,
@@ -509,15 +496,15 @@ pub fn read_coco_ground_truth(path: impl AsRef<Path>) -> Result<CocoGroundTruth>
 pub fn open_coco_ground_truth(path: impl AsRef<Path>, split: Split) -> Result<CocoGroundTruth> {
     let path = path.as_ref();
     let super::Source::Coco { root, jsons } = detect_coco(path)? else {
-        return Err(DataError::Format(format!("{} is not a COCO dataset", crate::paths::shown(path))));
+        bail_fmt!("{} is not a COCO dataset", crate::paths::shown(path));
     };
     let mut of_split = jsons.into_iter().filter(|(s, _)| *s == split).map(|(_, p)| p);
     let (Some(json), None) = (of_split.next(), of_split.next()) else {
-        return Err(DataError::Format(format!(
+        bail_fmt!(
             "{}: expected exactly one COCO annotation file for the {} split",
             crate::paths::shown(path),
             split.as_str()
-        )));
+        );
     };
     let mut gt = read_coco_ground_truth(&json)?;
     let files: Vec<&str> = gt.images.iter().map(|im| im.file_name.as_str()).collect();
@@ -530,7 +517,7 @@ pub fn open_coco_ground_truth(path: impl AsRef<Path>, split: Split) -> Result<Co
 pub fn coco_annotation_files(path: impl AsRef<Path>) -> Result<Vec<(Split, PathBuf)>> {
     match detect_coco(path.as_ref())? {
         super::Source::Coco { jsons, .. } => Ok(jsons),
-        _ => Err(DataError::Format(format!("{} is not a COCO dataset", crate::paths::shown(path.as_ref())))),
+        _ => bail_fmt!("{} is not a COCO dataset", crate::paths::shown(path.as_ref())),
     }
 }
 
@@ -582,8 +569,11 @@ mod tests {
                 b.images.as_ref().map(|v| v.iter().map(img_key).collect::<Vec<_>>()),
                 "{c}"
             );
-            assert_eq!(a.categories, b.categories, "{c}");
-            assert_eq!(a.annotations.len(), b.annotations.len(), "{c}");
+            assert_eq!(
+                (a.categories, a.annotations.len()),
+                (b.categories.clone(), b.annotations.len()),
+                "{c}"
+            );
             for (x, y) in a.annotations.iter().zip(&b.annotations) {
                 assert_eq!(
                     (&x.image_id, x.category_id, &x.bbox, x.iscrowd, &x.score),
@@ -601,11 +591,11 @@ mod tests {
             Sections::parse(br#"{"images": ["#).is_err()
                 && Sections::parse(br#"{"images": []} trailing"#).is_err()
         );
-
-        assert_eq!((IdKey::from_str_id("1"), IdKey::from_f64(1.0)), (IdKey::Int(1), IdKey::Int(1)));
-        assert_eq!((IdKey::from_f64(-0.0), IdKey::from_str_id("0")), (IdKey::Int(0), IdKey::Int(0)));
-        assert_ne!(IdKey::from_str_id("01"), IdKey::Int(1));
-        assert_ne!(IdKey::from_str_id("-0"), IdKey::Int(0));
+        assert_eq!(
+            (IdKey::from_str_id("1"), IdKey::from_f64(1.0), IdKey::from_f64(-0.0), IdKey::from_str_id("0")),
+            (IdKey::Int(1), IdKey::Int(1), IdKey::Int(0), IdKey::Int(0))
+        );
+        assert!(IdKey::from_str_id("01") != IdKey::Int(1) && IdKey::from_str_id("-0") != IdKey::Int(0));
         assert_eq!(IdKey::from_str_id(&u64::MAX.to_string()), IdKey::from_u64(u64::MAX));
     }
 
@@ -621,8 +611,7 @@ mod tests {
         );
 
         let mut bad_utf8 = br#"{"images":[{"id":1,"file_name":"a.jpg"}],"annotations":[{"id":1,"image_id":1,"category_id":0,"bbox":[1,2,3,4],"segmentation":""#.to_vec();
-        bad_utf8.push(0xFF);
-        bad_utf8.extend_from_slice(br#""}]}"#);
+        bad_utf8.extend_from_slice(&[0xFF, b'"', b'}', b']', b'}']);
         assert!(Sections::parse(&bad_utf8).is_err() && Sections::parse_categories(&bad_utf8).is_err());
 
         let dir = folo_test_support::TestDir::new("coco-gt-parity");
@@ -654,10 +643,9 @@ mod tests {
             read_annotations(dir.path(), &jsons, &[Split::Val]).unwrap(),
         );
         assert_eq!(
-            (only_val.classes.clone(), only_val.splits[0].images[0].boxes[0].0),
-            (vec!["zebra".into(), "dog".into()], 1)
+            (only_val.classes.clone(), only_val.splits[0].images[0].boxes[0].0, only_val.classes),
+            (vec!["zebra".into(), "dog".into()], 1, both.classes)
         );
-        assert_eq!(only_val.classes, both.classes);
 
         for (i, marker) in
             [r#"{"$serde_json::private::Number": "1"}"#, r#"{"$serde_json::private::RawValue": "1"}"#]

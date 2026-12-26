@@ -5,7 +5,7 @@ use super::spec::{
     ProceduralContactEffect, ProceduralEnvSpec, ProceduralMotion, ProceduralRole, ProceduralWall,
 };
 use crate::synthetic::math;
-use crate::world::env::dist2;
+use crate::world::env::{bounce_in_bounds, dist2, nearest_aabb_face_f32, nearest_aabb_face_f64};
 use crate::world::types::{DoneFlag, event};
 use std::f32::consts::{PI, TAU};
 
@@ -26,16 +26,7 @@ pub(crate) fn step_entities(state: &mut SimState, spec: &ProceduralEnvSpec) {
                 state.entities[idx].vy = 0.0;
             }
             ProceduralMotion::Patrol | ProceduralMotion::Bounce => {
-                let e = &mut state.entities[idx];
-                e.x += e.vx;
-                e.y += e.vy;
-                bounce_bounds(&mut e.x, &mut e.y, &mut e.vx, &mut e.vy, r);
-                for w in &spec.walls {
-                    if w.solid {
-                        bounce_circle_wall(&mut e.x, &mut e.y, &mut e.vx, &mut e.vy, r, w);
-                    }
-                }
-                update_facing(&mut e.facing, e.vx, e.vy);
+                advance_bounce_entity(&mut state.entities[idx], r, &spec.walls);
             }
             ProceduralMotion::Wander => {
                 let dtheta = state.rng.uniform(-0.45, 0.45);
@@ -43,35 +34,20 @@ pub(crate) fn step_entities(state: &mut SimState, spec: &ProceduralEnvSpec) {
                 rotate_unit(&mut e.facing, dtheta);
                 e.vx = e.facing[0] * spd;
                 e.vy = e.facing[1] * spd;
-                e.x += e.vx;
-                e.y += e.vy;
-                bounce_bounds(&mut e.x, &mut e.y, &mut e.vx, &mut e.vy, r);
-                for w in &spec.walls {
-                    if w.solid {
-                        bounce_circle_wall(&mut e.x, &mut e.y, &mut e.vx, &mut e.vy, r, w);
-                    }
-                }
-                update_facing(&mut e.facing, e.vx, e.vy);
+                advance_bounce_entity(e, r, &spec.walls);
             }
             ProceduralMotion::ChasePlayer => {
                 let e = &mut state.entities[idx];
                 let (dx, dy) = (px - e.x, py - e.y);
                 let d = (dx * dx + dy * dy).sqrt();
                 if d > 1e-5 {
-                    e.vx = (dx / d) * spd;
-                    e.vy = (dy / d) * spd;
-                    e.facing = [dx / d, dy / d];
+                    (e.vx, e.vy, e.facing) = ((dx / d) * spd, (dy / d) * spd, [dx / d, dy / d]);
                 } else {
-                    e.vx = 0.0;
-                    e.vy = 0.0;
+                    (e.vx, e.vy) = (0.0, 0.0);
                 }
                 e.x = (e.x + e.vx).clamp(r, 1.0 - r);
                 e.y = (e.y + e.vy).clamp(r, 1.0 - r);
-                for w in &spec.walls {
-                    if w.solid {
-                        resolve_circle_wall(&mut e.x, &mut e.y, &mut e.vx, &mut e.vy, r, w);
-                    }
-                }
+                resolve_solid_walls(&mut e.x, &mut e.y, &mut e.vx, &mut e.vy, r, &spec.walls);
             }
             ProceduralMotion::FleePlayer => {
                 let fallback_ang = state.rng.uniform(0.0, TAU);
@@ -84,17 +60,11 @@ pub(crate) fn step_entities(state: &mut SimState, spec: &ProceduralEnvSpec) {
                     let (s, c) = math::sin_cos(fallback_ang);
                     (c, s)
                 };
-                e.vx = ux * spd;
-                e.vy = uy * spd;
-                e.facing = [ux, uy];
+                (e.vx, e.vy, e.facing) = (ux * spd, uy * spd, [ux, uy]);
                 e.x += e.vx;
                 e.y += e.vy;
-                bounce_bounds(&mut e.x, &mut e.y, &mut e.vx, &mut e.vy, r);
-                for w in &spec.walls {
-                    if w.solid {
-                        resolve_circle_wall(&mut e.x, &mut e.y, &mut e.vx, &mut e.vy, r, w);
-                    }
-                }
+                bounce_in_bounds(&mut e.x, &mut e.y, &mut e.vx, &mut e.vy, r, [0.0, 0.0, 1.0, 1.0], 1.0);
+                resolve_solid_walls(&mut e.x, &mut e.y, &mut e.vx, &mut e.vy, r, &spec.walls);
             }
             ProceduralMotion::Orbit => {
                 let e = &mut state.entities[idx];
@@ -108,33 +78,18 @@ pub(crate) fn step_entities(state: &mut SimState, spec: &ProceduralEnvSpec) {
                 e.y = ny;
                 update_facing(&mut e.facing, e.vx, e.vy);
             }
-            ProceduralMotion::ScrollDown => {
+            ProceduralMotion::ScrollDown | ProceduralMotion::ScrollLeft => {
+                let down = ent_spec.motion == ProceduralMotion::ScrollDown;
                 let e = &mut state.entities[idx];
-                e.vx = 0.0;
-                e.vy = spd;
-                e.facing = [0.0, 1.0];
-                e.y += e.vy;
-                if e.y - r > 1.0 {
-                    if ent_spec.respawn {
-                        let nx = state.rng.uniform(r + 0.02, (1.0 - r - 0.02).max(r + 0.03));
-                        state.entities[idx].x = nx;
-                        state.entities[idx].y = r;
-                    } else {
-                        state.entities[idx].active = false;
-                    }
-                }
-            }
-            ProceduralMotion::ScrollLeft => {
-                let e = &mut state.entities[idx];
-                e.vx = -spd;
-                e.vy = 0.0;
-                e.facing = [-1.0, 0.0];
+                (e.vx, e.vy, e.facing) = if down { (0.0, spd, [0.0, 1.0]) } else { (-spd, 0.0, [-1.0, 0.0]) };
                 e.x += e.vx;
-                if e.x + r < 0.0 {
+                e.y += e.vy;
+                let off = if down { e.y - r > 1.0 } else { e.x + r < 0.0 };
+                if off {
                     if ent_spec.respawn {
-                        let ny = state.rng.uniform(r + 0.02, (1.0 - r - 0.02).max(r + 0.03));
-                        state.entities[idx].x = 1.0 - r;
-                        state.entities[idx].y = ny;
+                        let c = state.rng.uniform(r + 0.02, (1.0 - r - 0.02).max(r + 0.03));
+                        let e = &mut state.entities[idx];
+                        (e.x, e.y) = if down { (c, r) } else { (1.0 - r, c) };
                     } else {
                         state.entities[idx].active = false;
                     }
@@ -180,21 +135,13 @@ pub(crate) fn step_projectiles(state: &mut SimState, spec: &ProceduralEnvSpec) -
             continue;
         }
 
-        let mut hit_idx = None;
-        for (ei, e) in state.entities.iter().enumerate() {
-            if !e.active {
-                continue;
+        let hit_idx = state.entities.iter().position(|e| {
+            e.active && {
+                let es = &spec.entities[e.spec_idx];
+                !matches!(es.role, ProceduralRole::Ally | ProceduralRole::Zone)
+                    && dist2(p.x, p.y, e.x, e.y) <= (p.r + es.radius).powi(2)
             }
-            let ent_spec = &spec.entities[e.spec_idx];
-            if matches!(ent_spec.role, ProceduralRole::Ally | ProceduralRole::Zone) {
-                continue;
-            }
-            let hit_r = p.r + ent_spec.radius;
-            if dist2(p.x, p.y, e.x, e.y) <= hit_r * hit_r {
-                hit_idx = Some(ei);
-                break;
-            }
-        }
+        });
 
         if let Some(ei) = hit_idx {
             let ent_spec = &spec.entities[state.entities[ei].spec_idx];
@@ -203,7 +150,7 @@ pub(crate) fn step_projectiles(state: &mut SimState, spec: &ProceduralEnvSpec) -
                 continue;
             }
             let matched = spec.rules.contacts.iter().find(|c| c.with_class == ent_spec.class_name).cloned();
-            match matched {
+            let (dr, respawn, win) = match matched {
                 Some(rule)
                     if matches!(
                         rule.effect,
@@ -212,29 +159,24 @@ pub(crate) fn step_projectiles(state: &mut SimState, spec: &ProceduralEnvSpec) -
                             | ProceduralContactEffect::TerminateWin
                     ) =>
                 {
-                    reward += rule.reward;
-                    state.score += rule.reward;
-                    events |= event::COLLECT;
-                    match rule.effect {
-                        ProceduralContactEffect::CollectRespawn => state.respawn_entity(ei, spec),
-                        ProceduralContactEffect::CollectRemove => state.entities[ei].active = false,
-                        ProceduralContactEffect::TerminateWin => {
-                            state.entities[ei].active = false;
-                            state.done = DoneFlag::Terminated;
-                            events |= event::GOAL;
-                        }
-                        _ => {}
-                    }
+                    (
+                        rule.reward,
+                        rule.effect == ProceduralContactEffect::CollectRespawn,
+                        rule.effect == ProceduralContactEffect::TerminateWin,
+                    )
                 }
-                _ => {
-                    reward += 1.0;
-                    state.score += 1.0;
-                    events |= event::COLLECT;
-                    if ent_spec.respawn {
-                        state.respawn_entity(ei, spec);
-                    } else {
-                        state.entities[ei].active = false;
-                    }
+                _ => (1.0, ent_spec.respawn, false),
+            };
+            reward += dr;
+            state.score += dr;
+            events |= event::COLLECT;
+            if respawn {
+                state.respawn_entity(ei, spec);
+            } else {
+                state.entities[ei].active = false;
+                if win {
+                    state.done = DoneFlag::Terminated;
+                    events |= event::GOAL;
                 }
             }
         } else {
@@ -366,21 +308,31 @@ fn update_facing(facing: &mut [f32; 2], vx: f32, vy: f32) {
     }
 }
 
-fn bounce_bounds(x: &mut f32, y: &mut f32, vx: &mut f32, vy: &mut f32, r: f32) {
-    if *x < r {
-        *x = r;
-        *vx = vx.abs();
-    } else if *x > 1.0 - r {
-        *x = 1.0 - r;
-        *vx = -vx.abs();
+pub(crate) fn resolve_solid_walls(
+    x: &mut f32,
+    y: &mut f32,
+    vx: &mut f32,
+    vy: &mut f32,
+    r: f32,
+    walls: &[ProceduralWall],
+) {
+    for w in walls {
+        if w.solid {
+            resolve_circle_wall(x, y, vx, vy, r, w);
+        }
     }
-    if *y < r {
-        *y = r;
-        *vy = vy.abs();
-    } else if *y > 1.0 - r {
-        *y = 1.0 - r;
-        *vy = -vy.abs();
+}
+
+fn advance_bounce_entity(e: &mut super::sim::SimEntity, r: f32, walls: &[ProceduralWall]) {
+    e.x += e.vx;
+    e.y += e.vy;
+    bounce_in_bounds(&mut e.x, &mut e.y, &mut e.vx, &mut e.vy, r, [0.0, 0.0, 1.0, 1.0], 1.0);
+    for w in walls {
+        if w.solid {
+            bounce_circle_wall(&mut e.x, &mut e.y, &mut e.vx, &mut e.vy, r, w);
+        }
     }
+    update_facing(&mut e.facing, e.vx, e.vy);
 }
 
 /// Result of a continuous swept circle-vs-AABB intersection over `t in [0.0, 1.0]`.
@@ -438,19 +390,20 @@ pub(crate) fn swept_circle_wall(
         ((ox / d) as f32, (oy / d) as f32)
     } else {
         // Circle center is inside the unexpanded wall AABB (only possible at t == 0).
-        let (dl, dr, dt, db) = ((px - wx0).abs(), (wx1 - px).abs(), (py - wy0).abs(), (wy1 - py).abs());
-        let m = dl.min(dr).min(dt).min(db);
-        if m == dl {
-            (-1.0, 0.0)
-        } else if m == dr {
-            (1.0, 0.0)
-        } else if m == dt {
-            (0.0, -1.0)
-        } else {
-            (0.0, 1.0)
-        }
+        [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)]
+            [nearest_aabb_face_f64(px, py, wx0, wy0, wx1, wy1) as usize]
     };
     Some(SweptWallHit { t, nx, ny })
+}
+
+#[inline]
+fn axis_slab(p0: f64, dp: f64, a0: f64, a1: f64) -> Option<(f64, f64)> {
+    if dp == 0.0 {
+        (p0 > a0 && p0 < a1).then_some((f64::NEG_INFINITY, f64::INFINITY))
+    } else {
+        let (t0, t1) = ((a0 - p0) / dp, (a1 - p0) / dp);
+        Some(if t0 <= t1 { (t0, t1) } else { (t1, t0) })
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -464,32 +417,10 @@ fn segment_open_aabb(
     ax1: f64,
     ay1: f64,
 ) -> Option<f64> {
-    let (tx0, tx1) = if dx == 0.0 {
-        if x0 > ax0 && x0 < ax1 {
-            (f64::NEG_INFINITY, f64::INFINITY)
-        } else {
-            return None;
-        }
-    } else {
-        let t0 = (ax0 - x0) / dx;
-        let t1 = (ax1 - x0) / dx;
-        if t0 <= t1 { (t0, t1) } else { (t1, t0) }
-    };
-    let (ty0, ty1) = if dy == 0.0 {
-        if y0 > ay0 && y0 < ay1 {
-            (f64::NEG_INFINITY, f64::INFINITY)
-        } else {
-            return None;
-        }
-    } else {
-        let t0 = (ay0 - y0) / dy;
-        let t1 = (ay1 - y0) / dy;
-        if t0 <= t1 { (t0, t1) } else { (t1, t0) }
-    };
-    let t_enter = tx0.max(ty0);
-    let t_exit = tx1.min(ty1);
+    let (tx0, tx1) = axis_slab(x0, dx, ax0, ax1)?;
+    let (ty0, ty1) = axis_slab(y0, dy, ay0, ay1)?;
+    let (t_enter, t_exit) = (tx0.max(ty0), tx1.min(ty1));
     if t_enter < t_exit && t_exit > 0.0 && t_enter < 1.0 {
-        // Reject 1-ULP corner-tangency artifacts when both slab intersections are finite.
         if t_enter.is_finite() && t_exit.is_finite() && (t_exit - t_enter) <= 1e-13 {
             return None;
         }
@@ -550,22 +481,24 @@ pub(crate) fn push_circle_outside_wall(
         }
         (ux, uy)
     } else {
-        let (dl, dr, dt, db) = ((*cx - wx0).abs(), (wx1 - *cx).abs(), (*cy - wy0).abs(), (wy1 - *cy).abs());
-        let m = dl.min(dr).min(dt).min(db);
-        if m == dl {
-            *cx = wx0 - target;
-            (-1.0, 0.0)
-        } else if m == dr {
-            *cx = wx1 + target;
-            (1.0, 0.0)
-        } else if m == dt {
-            *cy = wy0 - target;
-            (0.0, -1.0)
-        } else if m == db {
-            *cy = wy1 + target;
-            (0.0, 1.0)
-        } else {
-            fallback_normal
+        match nearest_aabb_face_f32(*cx, *cy, wx0, wy0, wx1, wy1) {
+            Some(0) => {
+                *cx = wx0 - target;
+                (-1.0, 0.0)
+            }
+            Some(1) => {
+                *cx = wx1 + target;
+                (1.0, 0.0)
+            }
+            Some(2) => {
+                *cy = wy0 - target;
+                (0.0, -1.0)
+            }
+            Some(3) => {
+                *cy = wy1 + target;
+                (0.0, 1.0)
+            }
+            _ => fallback_normal,
         }
     }
 }
@@ -588,28 +521,18 @@ pub(crate) fn resolve_circle_wall(
         let d = d2.sqrt();
         let (ux, uy) = (dx / d, dy / d);
         let push = r - d + 1e-4;
-        *cx = (*cx + ux * push).clamp(r, 1.0 - r);
-        *cy = (*cy + uy * push).clamp(r, 1.0 - r);
+        (*cx, *cy) = ((*cx + ux * push).clamp(r, 1.0 - r), (*cy + uy * push).clamp(r, 1.0 - r));
         let vn = *vx * ux + *vy * uy;
         if vn < 0.0 {
             *vx -= vn * ux;
             *vy -= vn * uy;
         }
     } else {
-        let (dl, dr, dt, db) = ((*cx - x0).abs(), (x1 - *cx).abs(), (*cy - y0).abs(), (y1 - *cy).abs());
-        let m = dl.min(dr).min(dt).min(db);
-        if m == dl {
-            *cx = (x0 - r - 1e-4).clamp(r, 1.0 - r);
-            *vx = vx.min(0.0);
-        } else if m == dr {
-            *cx = (x1 + r + 1e-4).clamp(r, 1.0 - r);
-            *vx = vx.max(0.0);
-        } else if m == dt {
-            *cy = (y0 - r - 1e-4).clamp(r, 1.0 - r);
-            *vy = vy.min(0.0);
-        } else {
-            *cy = (y1 + r + 1e-4).clamp(r, 1.0 - r);
-            *vy = vy.max(0.0);
+        match nearest_aabb_face_f32(*cx, *cy, x0, y0, x1, y1) {
+            Some(0) => (*cx, *vx) = ((x0 - r - 1e-4).clamp(r, 1.0 - r), vx.min(0.0)),
+            Some(1) => (*cx, *vx) = ((x1 + r + 1e-4).clamp(r, 1.0 - r), vx.max(0.0)),
+            Some(2) => (*cy, *vy) = ((y0 - r - 1e-4).clamp(r, 1.0 - r), vy.min(0.0)),
+            _ => (*cy, *vy) = ((y1 + r + 1e-4).clamp(r, 1.0 - r), vy.max(0.0)),
         }
     }
     true

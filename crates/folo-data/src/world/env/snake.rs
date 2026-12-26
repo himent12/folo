@@ -9,11 +9,10 @@
 //! Zero `libm` calls: uses only IEEE basic ops (`+ - * / sqrt`).
 
 use crate::image::Image;
-use crate::rng::Rng;
 use crate::synthetic::raster::{Canvas, Prim};
 use crate::world::env::{
-    EnvConfig, Environment, discrete_space, draw_hud_bar, entity, entity_paint, fill_canvas_rect, flat_paint,
-    impl_env_common, parse_4dir, rect_prim,
+    EnvBase, EnvConfig, Environment, GridBoard, clone_bg, discrete_space, draw_top_hud_bar, empty_bg, entity,
+    entity_paint, fill_canvas_rect, flat_paint, impl_env_common, parse_4dir, rect_prim, step_out,
 };
 use crate::world::types::{Action, ActionSpace, DoneFlag, StepInfo, StepOut, event};
 use std::collections::VecDeque;
@@ -26,80 +25,53 @@ const BODY_RGB: [u8; 3] = [20, 155, 85];
 const APPLE_RGB: [u8; 3] = [245, 55, 65];
 const HUD_BAR_RGB: [f32; 3] = [0.60, 0.78, 0.88];
 
-/// Interactive grid-based Snake arcade environment.
-#[derive(Clone)]
-pub struct SnakeEnv {
-    cfg: EnvConfig,
-    rng: Rng,
-    step_count: u32,
-    score: f32,
+#[derive(Clone, Default)]
+struct SnakeState {
     apples_eaten: u32,
-    last_events: u32,
-    done: DoneFlag,
-    /// Front is the head, back is the tail.
     segments: VecDeque<(i32, i32)>,
     dir: (i32, i32),
     apple: Option<(i32, i32)>,
+}
+
+/// Interactive grid-based Snake arcade environment.
+#[derive(Clone)]
+pub struct SnakeEnv {
+    base: EnvBase,
+    s: SnakeState,
     bg_cache: std::sync::Arc<Canvas>,
 }
 
 impl SnakeEnv {
     /// Creates a new `snake` environment (discrete-only 5-way action space; `cfg.continuous` is ignored).
     pub fn new(cfg: EnvConfig) -> Self {
-        let [w, h] = cfg.resolution;
-        let mut env = SnakeEnv {
-            cfg,
-            rng: Rng::new(0),
-            step_count: 0,
-            score: 0.0,
-            apples_eaten: 0,
-            last_events: event::NONE,
-            done: DoneFlag::Running,
-            segments: VecDeque::new(),
-            dir: (1, 0),
-            apple: None,
-            bg_cache: std::sync::Arc::new(Canvas::new(w as usize, h as usize)),
-        };
+        let mut env = SnakeEnv { base: EnvBase::new(cfg), s: SnakeState::default(), bg_cache: empty_bg() };
         env.reset(0);
         env
     }
 
-    fn board_rect(&self) -> (f32, f32, f32, f32) {
-        let (w, h) = (self.cfg.resolution[0] as f32, self.cfg.resolution[1] as f32);
+    fn board(&self) -> GridBoard {
+        let (w, h) = (self.base.cfg.resolution[0] as f32, self.base.cfg.resolution[1] as f32);
         let border = (w.min(h) * 0.045).max(2.0);
         let top = (h * 0.11).max(border + 4.0);
-        let x0 = border;
-        let x1 = (w - border).max(x0 + GRID_COLS as f32);
-        let y0 = top;
-        let y1 = (h - border).max(y0 + GRID_ROWS as f32);
-        (x0, y0, x1, y1)
-    }
-
-    fn cell_size(&self) -> (f32, f32) {
-        let (x0, y0, x1, y1) = self.board_rect();
-        ((x1 - x0) / GRID_COLS as f32, (y1 - y0) / GRID_ROWS as f32)
-    }
-
-    fn cell_center(&self, gx: i32, gy: i32) -> (f32, f32) {
-        let (x0, y0, _, _) = self.board_rect();
-        let (cw, ch) = self.cell_size();
-        (x0 + (gx as f32 + 0.5) * cw, y0 + (gy as f32 + 0.5) * ch)
+        GridBoard::new(
+            border,
+            top,
+            (w - border).max(border + GRID_COLS as f32),
+            (h - border).max(top + GRID_ROWS as f32),
+            GRID_COLS as usize,
+            GRID_ROWS as usize,
+        )
     }
 
     fn build_bg_cache(&mut self) {
-        let (w, h) = (self.cfg.resolution[0] as usize, self.cfg.resolution[1] as usize);
+        let (w, h) = (self.base.cfg.resolution[0] as usize, self.base.cfg.resolution[1] as usize);
         let mut c = Canvas::new(w, h);
-        // Dark obsidian backdrop.
         c.px.fill([0.04, 0.05, 0.08]);
-        let (bx0, by0, bx1, by1) = self.board_rect();
-        let (cw, ch) = self.cell_size();
+        let b = self.board();
 
-        // Outer glowing teal border around board.
         let glow_pad = (w.min(h) / 36).max(1);
-        let x0 = bx0.floor() as usize;
-        let y0 = by0.floor() as usize;
-        let x1 = (bx1.ceil() as usize).min(w);
-        let y1 = (by1.ceil() as usize).min(h);
+        let (x0, y0) = (b.x0.floor() as usize, b.y0.floor() as usize);
+        let (x1, y1) = ((b.x1.ceil() as usize).min(w), (b.y1.ceil() as usize).min(h));
         fill_canvas_rect(
             &mut c,
             x0.saturating_sub(glow_pad * 2),
@@ -116,22 +88,15 @@ impl SnakeEnv {
             (y1 + glow_pad).min(h),
             [0.20, 0.54, 0.72],
         );
-
-        // Top HUD header strip.
         fill_canvas_rect(&mut c, 0, 0, w, y0.saturating_sub(glow_pad), [0.04, 0.05, 0.09]);
 
-        // Subtle checkerboard grid tiles inside board.
-        for gy in 0..GRID_ROWS {
-            for gx in 0..GRID_COLS {
-                let tx0 = (bx0 + gx as f32 * cw).round() as usize;
-                let ty0 = (by0 + gy as f32 * ch).round() as usize;
-                let tx1 = (bx0 + (gx + 1) as f32 * cw).round().min(w as f32) as usize;
-                let ty1 = (by0 + (gy + 1) as f32 * ch).round().min(h as f32) as usize;
-                let col = if (gx + gy) % 2 == 0 { [0.06, 0.08, 0.11] } else { [0.08, 0.10, 0.14] };
+        for gy in 0..GRID_ROWS as usize {
+            for gx in 0..GRID_COLS as usize {
+                let [tx0, ty0, tx1, ty1] = b.cell_rect_px(gx, gy, w, h);
+                let col = if (gx + gy).is_multiple_of(2) { [0.06, 0.08, 0.11] } else { [0.08, 0.10, 0.14] };
                 fill_canvas_rect(&mut c, tx0, ty0, tx1, ty1, col);
             }
         }
-
         self.bg_cache = std::sync::Arc::new(c);
     }
 
@@ -139,17 +104,12 @@ impl SnakeEnv {
         let mut free = Vec::with_capacity((GRID_COLS * GRID_ROWS) as usize);
         for gy in 0..GRID_ROWS {
             for gx in 0..GRID_COLS {
-                if !self.segments.contains(&(gx, gy)) {
+                if !self.s.segments.contains(&(gx, gy)) {
                     free.push((gx, gy));
                 }
             }
         }
-        if free.is_empty() {
-            None
-        } else {
-            let idx = self.rng.below(free.len());
-            Some(free[idx])
-        }
+        (!free.is_empty()).then(|| free[self.base.rng.below(free.len())])
     }
 }
 
@@ -161,80 +121,61 @@ impl Environment for SnakeEnv {
     }
 
     fn reset(&mut self, seed: u64) -> StepOut {
-        self.rng = Rng::derive(&[seed, 0x5A4E_0001]);
-        self.step_count = 0;
-        self.score = 0.0;
-        self.apples_eaten = 0;
-        self.last_events = event::NONE;
-        self.done = DoneFlag::Running;
-
+        self.base.reset(seed, 0x5A4E_0001);
         let dirs = [(1, 0), (-1, 0), (0, -1), (0, 1)];
-        self.dir = dirs[self.rng.below(dirs.len())];
-        let hx = GRID_COLS / 2 + self.rng.range_inclusive(-1, 1) as i32;
-        let hy = GRID_ROWS / 2 + self.rng.range_inclusive(-1, 1) as i32;
-        self.segments.clear();
-        self.segments.push_back((hx, hy));
-        self.segments.push_back((hx - self.dir.0, hy - self.dir.1));
-        self.segments.push_back((hx - self.dir.0 * 2, hy - self.dir.1 * 2));
-        self.apple = self.spawn_apple();
-
+        let dir = dirs[self.base.rng.below(dirs.len())];
+        let hx = GRID_COLS / 2 + self.base.rng.range_inclusive(-1, 1) as i32;
+        let hy = GRID_ROWS / 2 + self.base.rng.range_inclusive(-1, 1) as i32;
+        self.s = SnakeState {
+            dir,
+            segments: VecDeque::from([(hx, hy), (hx - dir.0, hy - dir.1), (hx - dir.0 * 2, hy - dir.1 * 2)]),
+            ..Default::default()
+        };
+        self.s.apple = self.spawn_apple();
         self.build_bg_cache();
-        StepOut { frame: self.render(), reward: 0.0, done: DoneFlag::Running, info: self.state_info() }
+        step_out(self, 0.0, DoneFlag::Running)
     }
 
     fn step(&mut self, action: &Action) -> StepOut {
-        if self.done.is_done() {
-            return StepOut { frame: self.render(), reward: 0.0, done: self.done, info: self.state_info() };
+        if self.base.done.is_done() {
+            return step_out(self, 0.0, self.base.done);
         }
-        self.step_count += 1;
+        self.base.step_count += 1;
 
-        // Prevent instant 180-degree self-reversal.
         if let Some(req) = parse_4dir(action)
-            && (req.0 != -self.dir.0 || req.1 != -self.dir.1)
+            && (req.0 != -self.s.dir.0 || req.1 != -self.s.dir.1)
         {
-            self.dir = req;
+            self.s.dir = req;
         }
 
-        let head = self.segments.front().copied().unwrap_or((GRID_COLS / 2, GRID_ROWS / 2));
-        let next = (head.0 + self.dir.0, head.1 + self.dir.1);
-
-        let mut events = event::NONE;
-        let mut reward = 0.0f32;
-        let mut done = DoneFlag::Running;
+        let head = self.s.segments.front().copied().unwrap_or((GRID_COLS / 2, GRID_ROWS / 2));
+        let next = (head.0 + self.s.dir.0, head.1 + self.s.dir.1);
+        let (mut events, mut reward, mut done) = (event::NONE, 0.0f32, DoneFlag::Running);
 
         let hit_wall = next.0 < 0 || next.0 >= GRID_COLS || next.1 < 0 || next.1 >= GRID_ROWS;
-        let will_eat = self.apple == Some(next);
-        let hit_self = if will_eat {
-            self.segments.contains(&next)
-        } else {
-            // Tail cell vacates on non-eating move.
-            self.segments.iter().take(self.segments.len().saturating_sub(1)).any(|&s| s == next)
-        };
+        let will_eat = self.s.apple == Some(next);
+        let check_len =
+            if will_eat { self.s.segments.len() } else { self.s.segments.len().saturating_sub(1) };
+        let hit_self = self.s.segments.iter().take(check_len).any(|&seg| seg == next);
 
         if hit_wall || hit_self {
-            reward = -1.0;
-            self.score -= 1.0;
-            events |=
-                if hit_wall { event::WALL_BOUNCE | event::MISS } else { event::COLLISION | event::MISS };
+            let ev = if hit_wall { event::WALL_BOUNCE | event::MISS } else { event::COLLISION | event::MISS };
+            self.base.award(&mut reward, &mut events, -1.0, ev);
             done = DoneFlag::Terminated;
         } else {
-            let old_dist = self.apple.map(|(ax, ay)| (head.0 - ax).abs() + (head.1 - ay).abs());
-            self.segments.push_front(next);
+            let old_dist = self.s.apple.map(|(ax, ay)| (head.0 - ax).abs() + (head.1 - ay).abs());
+            self.s.segments.push_front(next);
             if will_eat {
-                reward += 1.0;
-                self.score += 1.0;
-                self.apples_eaten += 1;
-                events |= event::COLLECT;
-                self.apple = self.spawn_apple();
-                if self.apple.is_none() {
-                    reward += 5.0;
-                    self.score += 5.0;
-                    events |= event::GOAL;
+                self.base.award(&mut reward, &mut events, 1.0, event::COLLECT);
+                self.s.apples_eaten += 1;
+                self.s.apple = self.spawn_apple();
+                if self.s.apple.is_none() {
+                    self.base.award(&mut reward, &mut events, 5.0, event::GOAL);
                     done = DoneFlag::Terminated;
                 }
             } else {
-                self.segments.pop_back();
-                if let (Some(d0), Some((ax, ay))) = (old_dist, self.apple) {
+                self.s.segments.pop_back();
+                if let (Some(d0), Some((ax, ay))) = (old_dist, self.s.apple) {
                     let d1 = (next.0 - ax).abs() + (next.1 - ay).abs();
                     if d1 < d0 {
                         reward += 0.02;
@@ -245,71 +186,49 @@ impl Environment for SnakeEnv {
             }
         }
 
-        if done == DoneFlag::Running && self.step_count >= self.cfg.max_steps {
-            done = DoneFlag::Truncated;
-        }
-        self.last_events = events;
-        self.done = done;
-        StepOut { frame: self.render(), reward, done, info: self.state_info() }
+        let done = self.base.finish(events, done);
+        step_out(self, reward, done)
     }
 
     fn render(&self) -> Image {
-        let mut canvas = Canvas::new(0, 0);
-        canvas.copy_from(&self.bg_cache);
+        let s = &self.s;
+        let mut canvas = clone_bg(&self.bg_cache);
+        let (w, b) = (self.base.cfg.resolution[0] as usize, self.board());
+        let cmin = b.cmin();
 
-        let (w, _) = (self.cfg.resolution[0] as usize, self.cfg.resolution[1] as usize);
-        let (_, by0, _, _) = self.board_rect();
-        let (cw, ch) = self.cell_size();
-        let cmin = cw.min(ch);
+        draw_top_hud_bar(
+            &mut canvas,
+            w,
+            b.y0.floor() as usize,
+            s.apples_eaten as f32 / 15.0,
+            [0.13, 0.16, 0.22],
+            HUD_BAR_RGB,
+        );
 
-        // Top HUD progress bar.
-        let hud_h = by0.floor() as usize;
-        let bar_h = (hud_h / 3).max(2);
-        let bar_y0 = hud_h.saturating_sub(bar_h) / 2;
-        let pad_x = (w / 14).max(2);
-        let max_w = w.saturating_sub(pad_x * 2);
-        if max_w >= 2 && bar_h >= 1 {
-            draw_hud_bar(
-                &mut canvas,
-                [pad_x, bar_y0, max_w, bar_h],
-                self.apples_eaten as f32 / 15.0,
-                [0.13, 0.16, 0.22],
-                HUD_BAR_RGB,
-            );
-        }
-
-        // Pulsing red apple (deterministic triangle wave, zero libm).
-        if let Some((ax, ay)) = self.apple {
-            let (cx, cy) = self.cell_center(ax, ay);
-            let phase = (self.step_count % 8) as f32;
+        if let Some((ax, ay)) = s.apple {
+            let (cx, cy) = b.center(ax, ay);
+            let phase = (self.base.step_count % 8) as f32;
             let pulse = if phase < 4.0 { phase / 4.0 } else { (8.0 - phase) / 4.0 };
             let r = (cmin * (0.37 + 0.06 * pulse)).max(1.4);
             canvas.draw(&[Prim::Disc { c: [cx, cy], r }], &entity_paint(APPLE_RGB, 0.06));
         }
 
-        // Emerald body segments (tail -> neck).
-        let body_inset_x = (cw * 0.14).max(0.4);
-        let body_inset_y = (ch * 0.14).max(0.4);
+        let (hw, hh) =
+            ((b.cw * 0.5 - (b.cw * 0.14).max(0.4)).max(0.8), (b.ch * 0.5 - (b.ch * 0.14).max(0.4)).max(0.8));
         let body_paint = entity_paint(BODY_RGB, 0.05);
-        for &(gx, gy) in self.segments.iter().skip(1) {
-            let (cx, cy) = self.cell_center(gx, gy);
-            let hw = (cw * 0.5 - body_inset_x).max(0.8);
-            let hh = (ch * 0.5 - body_inset_y).max(0.8);
+        for &(gx, gy) in s.segments.iter().skip(1) {
+            let (cx, cy) = b.center(gx, gy);
             canvas.draw(&[rect_prim(cx - hw, cy - hh, cx + hw, cy + hh)], &body_paint);
         }
 
-        // Bright green head + subtle eyes when resolution allows.
-        if let Some(&(hx, hy)) = self.segments.front() {
-            let (cx, cy) = self.cell_center(hx, hy);
-            let hw = (cw * 0.44).max(1.0);
-            let hh = (ch * 0.44).max(1.0);
+        if let Some(&(hx, hy)) = s.segments.front() {
+            let (cx, cy) = b.center(hx, hy);
+            let (hw, hh) = ((b.cw * 0.44).max(1.0), (b.ch * 0.44).max(1.0));
             canvas.draw(&[rect_prim(cx - hw, cy - hh, cx + hw, cy + hh)], &entity_paint(HEAD_RGB, 0.04));
             if cmin >= 6.0 {
-                let (dx, dy) = (self.dir.0 as f32, self.dir.1 as f32);
-                let (px, py) = (-dy, dx);
-                let eye_r = (cmin * 0.09).max(0.6);
-                let fwd = cmin * 0.18;
-                let sep = cmin * 0.18;
+                let (dx, dy) = (s.dir.0 as f32, s.dir.1 as f32);
+                let ((px, py), eye_r, fwd, sep) =
+                    ((-dy, dx), (cmin * 0.09).max(0.6), cmin * 0.18, cmin * 0.18);
                 canvas.draw(
                     &[
                         Prim::Disc { c: [cx + dx * fwd + px * sep, cy + dy * fwd + py * sep], r: eye_r },
@@ -319,32 +238,32 @@ impl Environment for SnakeEnv {
                 );
             }
         }
-
         canvas.to_image_clean()
     }
 
     fn state_info(&self) -> StepInfo {
-        let (cw, ch) = self.cell_size();
-        let cmin = cw.min(ch);
-        let mut entities = Vec::with_capacity(self.segments.len() + 1);
-        if let Some(&(hx, hy)) = self.segments.front() {
-            let (cx, cy) = self.cell_center(hx, hy);
+        let s = &self.s;
+        let b = self.board();
+        let cmin = b.cmin();
+        let mut entities = Vec::with_capacity(s.segments.len() + 1);
+        if let Some(&(hx, hy)) = s.segments.front() {
+            let (cx, cy) = b.center(hx, hy);
             entities.push(entity(
                 0,
                 "head",
                 [cx, cy],
-                [self.dir.0 as f32 * cw, self.dir.1 as f32 * ch],
+                [s.dir.0 as f32 * b.cw, s.dir.1 as f32 * b.ch],
                 (cmin * 0.44).max(1.0),
                 HEAD_RGB,
                 true,
             ));
         }
-        if let Some((ax, ay)) = self.apple {
-            let (cx, cy) = self.cell_center(ax, ay);
+        if let Some((ax, ay)) = s.apple {
+            let (cx, cy) = b.center(ax, ay);
             entities.push(entity(1, "apple", [cx, cy], [0.0, 0.0], (cmin * 0.40).max(1.4), APPLE_RGB, true));
         }
-        for (i, &(bx, by)) in self.segments.iter().skip(1).enumerate() {
-            let (cx, cy) = self.cell_center(bx, by);
+        for (i, &(bx, by)) in s.segments.iter().skip(1).enumerate() {
+            let (cx, cy) = b.center(bx, by);
             entities.push(entity(
                 10 + i as u32,
                 "body",
@@ -355,6 +274,6 @@ impl Environment for SnakeEnv {
                 true,
             ));
         }
-        StepInfo { step: self.step_count, score: self.score, events: self.last_events, entities }
+        self.base.step_info(entities)
     }
 }

@@ -1,6 +1,6 @@
 //! Closed-loop expert policies for the core world suite (`arena`, `breakout`, `drive`).
 
-use super::{dist2, find_active, sign_dir};
+use super::{dist2, find_active, paddle_1d_action, radial_avoid, sign_dir};
 use crate::world::types::{Action, ActionSpace, StepInfo};
 
 pub(super) fn arena_expert(space: &ActionSpace, info: &StepInfo) -> Action {
@@ -9,28 +9,16 @@ pub(super) fn arena_expert(space: &ActionSpace, info: &StepInfo) -> Action {
         info.entities.iter().filter(|e| e.kind == "star" && e.active).min_by(|a, b| {
             dist2(a.x, a.y, player.x, player.y).total_cmp(&dist2(b.x, b.y, player.x, player.y))
         });
-    let (mut dx, mut dy) = target.map_or((0.0, 0.0), |t| (t.x - player.x, t.y - player.y));
-    let len = (dx * dx + dy * dy).sqrt();
+    let mut dir = target.map_or((0.0, 0.0), |t| (t.x - player.x, t.y - player.y));
+    let len = (dir.0 * dir.0 + dir.1 * dir.1).sqrt();
     if len > 1e-4 {
-        dx /= len;
-        dy /= len;
+        dir = (dir.0 / len, dir.1 / len);
     }
     for e in info.entities.iter().filter(|e| (e.kind == "bouncer" || e.kind == "obstacle") && e.active) {
-        let (rx, ry) = (player.x - e.x, player.y - e.y);
-        let d2 = rx * rx + ry * ry;
-        let avoid = (player.radius + e.radius) * 2.2;
-        if d2 > 1e-4 && d2 < avoid * avoid {
-            let d = d2.sqrt();
-            let w = (avoid - d) / avoid;
-            dx += (rx / d) * w * 0.9;
-            dy += (ry / d) * w * 0.9;
-        }
+        radial_avoid(player, e, 2.2, 0.9, &mut dir);
     }
-    let norm = (dx * dx + dy * dy).sqrt();
-    if norm > 1e-4 {
-        dx /= norm;
-        dy /= norm;
-    }
+    let norm = (dir.0 * dir.0 + dir.1 * dir.1).sqrt();
+    let (dx, dy) = if norm > 1e-4 { (dir.0 / norm, dir.1 / norm) } else { dir };
     match space {
         ActionSpace::Continuous { .. } => Action::Continuous(vec![dx.clamp(-1.0, 1.0), dy.clamp(-1.0, 1.0)]),
         ActionSpace::Discrete { .. } => Action::Discrete(match (sign_dir(dx, 0.35), sign_dir(dy, 0.35)) {
@@ -51,22 +39,7 @@ pub(super) fn breakout_expert(space: &ActionSpace, info: &StepInfo) -> Action {
     let (Some(paddle), Some(ball)) = (find_active(info, "paddle"), find_active(info, "ball")) else {
         return space.default_action();
     };
-    let diff = (ball.x + ball.vx * 1.5) - paddle.x;
-    match space {
-        ActionSpace::Continuous { .. } => {
-            Action::Continuous(vec![(diff / paddle.radius.max(4.0)).clamp(-1.0, 1.0)])
-        }
-        ActionSpace::Discrete { .. } => {
-            let deadband = paddle.radius * 0.25;
-            Action::Discrete(if diff < -deadband {
-                1
-            } else if diff > deadband {
-                2
-            } else {
-                0
-            })
-        }
-    }
+    paddle_1d_action(space, (ball.x + ball.vx * 1.5) - paddle.x, paddle.radius.max(4.0), paddle.radius * 0.25)
 }
 
 pub(super) fn drive_expert(space: &ActionSpace, info: &StepInfo) -> Action {
@@ -81,25 +54,15 @@ pub(super) fn drive_expert(space: &ActionSpace, info: &StepInfo) -> Action {
         };
     }
     let (hx, hy) = (car.vx / spd, car.vy / spd);
-    let (mut tx, mut ty) = (gate.x - car.x, gate.y - car.y);
-    let tlen = (tx * tx + ty * ty).sqrt().max(1e-4);
-    tx /= tlen;
-    ty /= tlen;
-    if let Some(haz) = find_active(info, "hazard") {
-        let (rx, ry) = (car.x - haz.x, car.y - haz.y);
-        let d2 = rx * rx + ry * ry;
-        let avoid = (car.radius + haz.radius) * 3.0;
-        if d2 > 1e-4 && d2 < avoid * avoid {
-            let d = d2.sqrt();
-            let w = (avoid - d) / avoid;
-            tx += (rx / d) * w * 1.1;
-            ty += (ry / d) * w * 1.1;
-            let n = (tx * tx + ty * ty).sqrt().max(1e-4);
-            tx /= n;
-            ty /= n;
-        }
+    let tlen = dist2(gate.x, gate.y, car.x, car.y).sqrt().max(1e-4);
+    let mut dir = ((gate.x - car.x) / tlen, (gate.y - car.y) / tlen);
+    if let Some(haz) = find_active(info, "hazard")
+        && radial_avoid(car, haz, 3.0, 1.1, &mut dir)
+    {
+        let n = (dir.0 * dir.0 + dir.1 * dir.1).sqrt().max(1e-4);
+        dir = (dir.0 / n, dir.1 / n);
     }
-    let (cross, dot) = (hx * ty - hy * tx, hx * tx + hy * ty);
+    let (cross, dot) = (hx * dir.1 - hy * dir.0, hx * dir.0 + hy * dir.1);
     let steer = (cross * 2.2).clamp(-1.0, 1.0);
     let throttle = if dot < 0.0 { 0.25 } else { (0.45 + 0.55 * dot).clamp(0.2, 1.0) };
     match space {

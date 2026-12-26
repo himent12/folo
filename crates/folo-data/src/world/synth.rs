@@ -2,11 +2,12 @@
 
 use crate::error::{DataError, Result};
 use crate::rng::{Rng, mix_seed};
+use crate::world::bail_cfg;
 use crate::world::boxes::{FrameBox, WorldBoxSidecar, env_entity_classes, save_world_boxes};
 use crate::world::env::{EnvConfig, create_env};
 use crate::world::manifest::{FrameCodec, WORLD_MANIFEST_FILE, WorldManifest, WorldSplits, WorldStorage};
 use crate::world::policy::{Policy, PolicyKind, ScriptedPolicy};
-use crate::world::shard::{EpisodeWrite, FepHeader, ShardRoller, encode_frame};
+use crate::world::shard::{EpisodeWrite, FepHeader, ShardRoller, encode_frame, prepare_shards_dir};
 use crate::world::types::{Action, DoneFlag};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -70,17 +71,14 @@ impl WorldSynthConfig {
     /// Validates generator configuration.
     pub fn validate(&self) -> Result<()> {
         if self.episodes == 0 {
-            return Err(DataError::Config("world synth needs at least 1 episode".into()));
+            bail_cfg!("world synth needs at least 1 episode");
         }
         if !self.val_fraction.is_finite() || !(0.0..=1.0).contains(&self.val_fraction) {
-            return Err(DataError::Config(format!(
-                "val_fraction must be in [0, 1], got {}",
-                self.val_fraction
-            )));
+            bail_cfg!("val_fraction must be in [0, 1], got {}", self.val_fraction);
         }
         self.env_config().validate()?;
         if self.max_shard_bytes == 0 {
-            return Err(DataError::Config("max_shard_bytes must be > 0".into()));
+            bail_cfg!("max_shard_bytes must be > 0");
         }
         Ok(())
     }
@@ -135,10 +133,7 @@ fn rollout_episode(cfg: &WorldSynthConfig, ep_idx: usize) -> Result<GeneratedEpi
     let ep_seed = mix_seed(&[cfg.seed, ep_idx as u64, 0xE915_0DE5]);
     let mut env = create_env(&cfg.environment, cfg.env_config())?;
     if cfg.include_boxes && env_entity_classes(&cfg.environment).is_none() {
-        return Err(DataError::Config(format!(
-            "no entity class list registered for environment {:?}",
-            cfg.environment
-        )));
+        bail_cfg!("no entity class list registered for environment {:?}", cfg.environment);
     }
     let space = env.action_space();
     let mut policy = ScriptedPolicy::new(cfg.policy.clone());
@@ -220,22 +215,32 @@ pub fn write_world_synth_claimed(
     let resolution = proto.resolution();
     let fps = proto.fps();
 
-    let shards_dir = claim.dir().join("shards");
-    std::fs::create_dir_all(&shards_dir).map_err(|e| DataError::io(&shards_dir, e))?;
+    prepare_shards_dir(claim.dir())?;
 
     // Generate all episodes deterministically in parallel, preserving index order.
     let episodes: Vec<GeneratedEpisode> =
         (0..cfg.episodes).into_par_iter().map(|i| rollout_episode(cfg, i)).collect::<Result<_>>()?;
 
-    let n_train = cfg.train_count();
-    let mut splits = WorldSplits::default();
-    let mut ep_counts = [0usize; 2];
-    let mut frame_counts = [0usize; 2];
-    let mut shard_counts = [0usize; 2];
-
+    let (n_train, mut splits) = (cfg.train_count(), WorldSplits::default());
+    let (mut ep_counts, mut frame_counts, mut shard_counts) = ([0usize; 2], [0usize; 2], [0usize; 2]);
     let hdr = FepHeader::for_dataset(&action_space, cfg.codec, resolution, fps, true, true);
-    for (si, (split_name, slice)) in
-        [("train", &episodes[..n_train]), ("val", &episodes[n_train..])].into_iter().enumerate()
+    let box_classes: Option<Vec<String>> = cfg
+        .include_boxes
+        .then(|| {
+            env_entity_classes(&cfg.environment)
+                .map(|c| c.iter().map(|&s| s.to_string()).collect())
+                .ok_or_else(|| {
+                    DataError::Config(format!(
+                        "no entity class list registered for environment {:?}",
+                        cfg.environment
+                    ))
+                })
+        })
+        .transpose()?;
+    for (si, (split_name, slice, dst)) in
+        [("train", &episodes[..n_train], &mut splits.train), ("val", &episodes[n_train..], &mut splits.val)]
+            .into_iter()
+            .enumerate()
     {
         if slice.is_empty() {
             continue;
@@ -258,25 +263,15 @@ pub fn write_world_synth_claimed(
         }
         let paths = roller.finish()?;
         shard_counts[si] = paths.len();
-        if si == 0 {
-            splits.train.extend(paths);
-        } else {
-            splits.val.extend(paths);
-        }
-        if cfg.include_boxes {
-            let classes = env_entity_classes(&cfg.environment)
-                .ok_or_else(|| {
-                    DataError::Config(format!(
-                        "no entity class list registered for environment {:?}",
-                        cfg.environment
-                    ))
-                })?
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect();
+        dst.extend(paths);
+        if let Some(classes) = &box_classes {
             let ep_map =
                 slice.iter().map(|ep| (ep.id.clone(), ep.frame_boxes.clone())).collect::<BTreeMap<_, _>>();
-            save_world_boxes(claim.dir(), split_name, &WorldBoxSidecar { classes, episodes: ep_map })?;
+            save_world_boxes(
+                claim.dir(),
+                split_name,
+                &WorldBoxSidecar { classes: classes.clone(), episodes: ep_map },
+            )?;
         }
     }
 

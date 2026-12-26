@@ -155,23 +155,18 @@ pub fn compute_split_stats(ds: &WorldSplitDataset) -> Result<WorldSplitStats> {
     let mut episode_len_hist = Histogram::new(&EPISODE_LEN_EDGES);
 
     let space = ds.action_space();
-    let mut disc_counts = match space {
-        ActionSpace::Discrete { names } => vec![0u64; names.len()],
-        ActionSpace::Continuous { .. } => Vec::new(),
-    };
-    let (mut cont_acc, mut cont_hists) = match space {
+    let (mut disc_counts, mut cont_acc, mut cont_hists) = match space {
+        ActionSpace::Discrete { names } => (vec![0u64; names.len()], Vec::new(), Vec::new()),
         ActionSpace::Continuous { dim, low, high, .. } => {
             let hists = (0..*dim)
                 .map(|d| {
                     let (lo, hi) = (low[d] as f64, high[d] as f64);
                     let span = if hi > lo { hi - lo } else { 1.0 };
-                    let edges: Vec<f64> = (0..=10).map(|i| lo + span * (i as f64 / 10.0)).collect();
-                    Histogram::new(&edges)
+                    Histogram::new(&(0..=10).map(|i| lo + span * (i as f64 / 10.0)).collect::<Vec<_>>())
                 })
                 .collect();
-            (vec![MomentAcc::new(); *dim], hists)
+            (Vec::new(), vec![MomentAcc::new(); *dim], hists)
         }
-        ActionSpace::Discrete { .. } => (Vec::new(), Vec::new()),
     };
 
     let mut rew_acc = MomentAcc::new();
@@ -205,11 +200,7 @@ pub fn compute_split_stats(ds: &WorldSplitDataset) -> Result<WorldSplitStats> {
             }
         }
         if let Some(rews) = &tr.rewards {
-            for &r in rews {
-                if r.is_finite() {
-                    rew_acc.push(r as f64);
-                }
-            }
+            rews.iter().filter(|r| r.is_finite()).for_each(|&r| rew_acc.push(r as f64));
         }
         if let Some(dones) = &tr.dones {
             saw_dones = true;
@@ -224,12 +215,12 @@ pub fn compute_split_stats(ds: &WorldSplitDataset) -> Result<WorldSplitStats> {
     }
 
     let actions = match space {
-        ActionSpace::Discrete { .. } => {
-            let normalized_entropy = normalized_discrete_entropy(&disc_counts);
-            ActionStats::Discrete { counts: disc_counts, normalized_entropy }
-        }
-        ActionSpace::Continuous { dim, names, .. } => {
-            let dims = (0..*dim)
+        ActionSpace::Discrete { .. } => ActionStats::Discrete {
+            normalized_entropy: normalized_discrete_entropy(&disc_counts),
+            counts: disc_counts,
+        },
+        ActionSpace::Continuous { dim, names, .. } => ActionStats::Continuous {
+            dims: (0..*dim)
                 .map(|d| {
                     let (min, mean, std, max) = cont_acc[d].summary();
                     ContinuousDimStats {
@@ -241,9 +232,8 @@ pub fn compute_split_stats(ds: &WorldSplitDataset) -> Result<WorldSplitStats> {
                         histogram: cont_hists[d].clone(),
                     }
                 })
-                .collect();
-            ActionStats::Continuous { dims }
-        }
+                .collect(),
+        },
     };
 
     let rewards = ds.has_rewards().then(|| {
@@ -266,23 +256,20 @@ pub fn compute_split_stats(ds: &WorldSplitDataset) -> Result<WorldSplitStats> {
 
 /// Computes normalized Shannon entropy `H(p) / ln(K)` in `[0.0, 1.0]` using IEEE-exact `math::ln`.
 pub fn normalized_discrete_entropy(counts: &[u64]) -> f64 {
-    let k = counts.len();
-    if k <= 1 {
-        return 0.0;
-    }
     let total: u64 = counts.iter().sum();
-    if total == 0 {
+    if counts.len() <= 1 || total == 0 {
         return 0.0;
     }
     let total_f = total as f64;
-    let mut h = 0.0f64;
-    for &c in counts {
-        if c > 0 {
+    let h: f64 = counts
+        .iter()
+        .filter(|&&c| c > 0)
+        .map(|&c| {
             let p = c as f64 / total_f;
-            h -= p * math::ln(p);
-        }
-    }
-    let max_h = math::ln(k as f64);
+            -p * math::ln(p)
+        })
+        .sum();
+    let max_h = math::ln(counts.len() as f64);
     if max_h <= 0.0 { 0.0 } else { (h / max_h).clamp(0.0, 1.0) }
 }
 

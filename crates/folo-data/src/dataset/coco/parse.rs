@@ -178,23 +178,19 @@ impl Sections {
                     Some(v) => v
                         .as_array()
                         .filter(|arr| arr.len() == 4)
-                        .and_then(|arr| {
-                            Some([arr[0].as_f64()?, arr[1].as_f64()?, arr[2].as_f64()?, arr[3].as_f64()?])
-                        })
+                        .and_then(|r| Some([r[0].as_f64()?, r[1].as_f64()?, r[2].as_f64()?, r[3].as_f64()?]))
                         .map_or_else(|| ParsedBbox::Invalid(v.clone()), ParsedBbox::Valid),
                 };
                 let score = match a.get("score") {
                     None => ParsedScore::Missing,
-                    Some(v) => match v {
-                        Value::Number(n) => {
-                            n.as_f64().map_or_else(|| ParsedScore::Invalid(n.to_string()), ParsedScore::Valid)
-                        }
-                        Value::Null => ParsedScore::Invalid("null".into()),
-                        Value::Bool(b) => ParsedScore::Invalid(b.to_string()),
-                        Value::String(s) => ParsedScore::Invalid(format!("{s:?}")),
-                        Value::Array(_) => ParsedScore::Invalid("array".into()),
-                        Value::Object(_) => ParsedScore::Invalid("object".into()),
-                    },
+                    Some(Value::Number(n)) => {
+                        n.as_f64().map_or_else(|| ParsedScore::Invalid(n.to_string()), ParsedScore::Valid)
+                    }
+                    Some(Value::Null) => ParsedScore::Invalid("null".into()),
+                    Some(Value::Bool(b)) => ParsedScore::Invalid(b.to_string()),
+                    Some(Value::String(s)) => ParsedScore::Invalid(format!("{s:?}")),
+                    Some(Value::Array(_)) => ParsedScore::Invalid("array".into()),
+                    Some(Value::Object(_)) => ParsedScore::Invalid("object".into()),
                 };
                 AnnFields {
                     image_id: a.get("image_id").and_then(IdKey::from_value),
@@ -292,24 +288,16 @@ macro_rules! any_deser {
         }
     };
     ($ty:ty, non_object($wrap:expr); map($m:ident) => $body:block) => {
-        impl<'de> Deserialize<'de> for $ty {
-            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-                struct V;
-                impl<'de> Visitor<'de> for V {
-                    type Value = $ty;
-                    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("any JSON value") }
-                    fn visit_seq<A: SeqAccess<'de>>(self, s: A) -> Result<$ty, A::Error> { drain_seq(s)?; Ok(($wrap)("expected JSON object, got array".into())) }
-                    fn visit_bool<E>(self, v: bool) -> Result<$ty, E> { Ok(($wrap)(format!("expected JSON object, got {v}"))) }
-                    fn visit_i64<E>(self, v: i64) -> Result<$ty, E> { Ok(($wrap)(format!("expected JSON object, got {v}"))) }
-                    fn visit_u64<E>(self, v: u64) -> Result<$ty, E> { Ok(($wrap)(format!("expected JSON object, got {v}"))) }
-                    fn visit_f64<E>(self, v: f64) -> Result<$ty, E> { Ok(($wrap)(format!("expected JSON object, got {v}"))) }
-                    fn visit_str<E>(self, v: &str) -> Result<$ty, E> { Ok(($wrap)(format!("expected JSON object, got {v:?}"))) }
-                    fn visit_unit<E>(self) -> Result<$ty, E> { Ok(($wrap)("expected JSON object, got null".into())) }
-                    fn visit_map<A: MapAccess<'de>>(self, mut $m: A) -> Result<$ty, A::Error> $body
-                }
-                d.deserialize_any(V)
-            }
-        }
+        any_deser!($ty, ignore(($wrap)("expected JSON object, got null".into()););
+            bool(v) => ($wrap)(format!("expected JSON object, got {v}"));
+            i64(v) => ($wrap)(format!("expected JSON object, got {v}"));
+            u64(v) => ($wrap)(format!("expected JSON object, got {v}"));
+            f64(v) => ($wrap)(format!("expected JSON object, got {v}"));
+            str(v) => ($wrap)(format!("expected JSON object, got {v:?}"));
+            unit => ($wrap)("expected JSON object, got null".into());
+            seq(s) => { drain_seq(s)?; Ok(($wrap)("expected JSON object, got array".into())) }
+            map($m) => $body
+        );
     };
     (@arms $ty:ty;) => {};
     (@arms $ty:ty; bool($v:ident) => $e:expr; $($r:tt)*) => { fn visit_bool<E>(self, $v: bool) -> Result<$ty, E> { Ok($e) } any_deser!(@arms $ty; $($r)*); };
@@ -515,10 +503,15 @@ impl BboxElem {
         match self {
             BboxElem::Int(n) => Value::Number(n.into()),
             BboxElem::Uint(n) => Value::Number(n.into()),
-            BboxElem::Float(f) => Number::from_f64(f).map_or(Value::Null, Value::Number),
+            BboxElem::Float(f) => f64_to_value(f),
             BboxElem::Other(v) => v,
         }
     }
+}
+
+#[inline]
+fn f64_to_value(f: f64) -> Value {
+    Number::from_f64(f).map_or(Value::Null, Value::Number)
 }
 
 any_deser!(BboxElem, ignore(BboxElem::Other(Value::Null););
@@ -531,9 +524,7 @@ any_deser!(BboxElem, ignore(BboxElem::Other(Value::Null););
     unit => BboxElem::Other(Value::Null);
     seq(s) => {
         let mut v = Vec::with_capacity(s.size_hint().unwrap_or(0));
-        while let Some(elem) = s.next_element::<Value>()? {
-            v.push(elem);
-        }
+        while let Some(elem) = s.next_element::<Value>()? { v.push(elem); }
         Ok(BboxElem::Other(Value::Array(v)))
     }
     map(m) => { Ok(BboxElem::Other(Value::Object(collect_map(m)?))) }
@@ -544,7 +535,7 @@ any_deser!(ParsedBbox, ignore(ParsedBbox::Missing;);
     bool(v) => ParsedBbox::Invalid(Value::Bool(v));
     i64(v) => ParsedBbox::Invalid(Value::Number(v.into()));
     u64(v) => ParsedBbox::Invalid(Value::Number(v.into()));
-    f64(v) => ParsedBbox::Invalid(Number::from_f64(v).map_or(Value::Null, Value::Number));
+    f64(v) => ParsedBbox::Invalid(f64_to_value(v));
     str(v) => ParsedBbox::Invalid(Value::String(v.to_string()));
     string(v) => ParsedBbox::Invalid(Value::String(v));
     map(m) => { Ok(ParsedBbox::Invalid(Value::Object(collect_map(m)?))) }

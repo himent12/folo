@@ -1,7 +1,8 @@
 //! Core types for world-model episode datasets, synthetic environments, and sequence batches.
 
-use crate::error::{DataError, Result};
+use crate::error::Result;
 use crate::image::Image;
+use crate::world::bail_cfg;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// Specification of the action space for a world environment or dataset.
@@ -32,42 +33,35 @@ impl ActionSpace {
         match self {
             ActionSpace::Discrete { names } => {
                 if names.is_empty() {
-                    return Err(DataError::Config("discrete action space needs at least one action".into()));
+                    bail_cfg!("discrete action space needs at least one action");
                 }
                 if let Some((i, _)) = names.iter().enumerate().find(|(_, n)| n.trim().is_empty()) {
-                    return Err(DataError::Config(format!("discrete action {i} has an empty name")));
+                    bail_cfg!("discrete action {i} has an empty name");
                 }
-                Ok(())
             }
             ActionSpace::Continuous { dim, names, low, high } => {
                 if *dim == 0 {
-                    return Err(DataError::Config("continuous action space needs dim >= 1".into()));
+                    bail_cfg!("continuous action space needs dim >= 1");
                 }
                 if names.len() != *dim || low.len() != *dim || high.len() != *dim {
-                    let msg = format!(
+                    bail_cfg!(
                         "continuous action space mismatch: dim={dim}, names={}, low={}, high={}",
                         names.len(),
                         low.len(),
                         high.len()
                     );
-                    return Err(DataError::Config(msg));
                 }
                 for i in 0..*dim {
                     if names[i].trim().is_empty() {
-                        return Err(DataError::Config(format!(
-                            "continuous action dim {i} has an empty name"
-                        )));
+                        bail_cfg!("continuous action dim {i} has an empty name");
                     }
                     if !low[i].is_finite() || !high[i].is_finite() || low[i] > high[i] {
-                        return Err(DataError::Config(format!(
-                            "continuous action dim {i} has invalid bounds [{}, {}]",
-                            low[i], high[i]
-                        )));
+                        bail_cfg!("continuous action dim {i} has invalid bounds [{}, {}]", low[i], high[i]);
                     }
                 }
-                Ok(())
             }
         }
+        Ok(())
     }
 
     /// True if this action space is discrete.
@@ -162,12 +156,7 @@ pub enum DoneFlag {
 impl DoneFlag {
     /// Converts a wire byte (`0`, `1`, `2`) into a [`DoneFlag`].
     pub fn from_u8(v: u8) -> Option<Self> {
-        match v {
-            0 => Some(Self::Running),
-            1 => Some(Self::Terminated),
-            2 => Some(Self::Truncated),
-            _ => None,
-        }
+        [Self::Running, Self::Terminated, Self::Truncated].get(v as usize).copied()
     }
 
     /// Wire byte representation (`0`, `1`, or `2`).

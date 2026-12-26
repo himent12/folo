@@ -3,9 +3,10 @@
 use super::physics::circle_hits_wall;
 use super::sim::SmRng;
 use super::spec::{ProceduralBackdrop, ProceduralEnvSpec};
-use crate::error::{DataError, Result};
+use crate::error::Result;
 use crate::rng::mix_seed;
 use crate::world::augment::build_rgb_lut;
+use crate::world::{bail_cfg, check_closed_f32};
 use serde::{Deserialize, Serialize};
 
 const DOMAIN_RAND_SALT: u64 = 0x444F_4D41_494E_5244;
@@ -68,29 +69,11 @@ impl ProceduralDomainRandConfig {
     pub fn validate(&self) -> Result<()> {
         let [gmin, gmax] = self.lighting_gain;
         if !gmin.is_finite() || !gmax.is_finite() || gmin <= 0.0 || gmin > gmax || gmax > 4.0 {
-            return Err(DataError::Config(format!(
-                "domain_rand.lighting_gain must satisfy 0 < min <= max <= 4, got [{gmin}, {gmax}]"
-            )));
+            bail_cfg!("domain_rand.lighting_gain must satisfy 0 < min <= max <= 4, got [{gmin}, {gmax}]");
         }
-        if !self.color_temp_shift.is_finite() || !(0.0..=1.0).contains(&self.color_temp_shift) {
-            return Err(DataError::Config(format!(
-                "domain_rand.color_temp_shift must be finite in [0, 1], got {}",
-                self.color_temp_shift
-            )));
-        }
-        if !self.wall_pos_jitter.is_finite() || !(0.0..=0.5).contains(&self.wall_pos_jitter) {
-            return Err(DataError::Config(format!(
-                "domain_rand.wall_pos_jitter must be finite in [0, 0.5], got {}",
-                self.wall_pos_jitter
-            )));
-        }
-        if !self.entity_scale_jitter.is_finite() || !(0.0..=0.8).contains(&self.entity_scale_jitter) {
-            return Err(DataError::Config(format!(
-                "domain_rand.entity_scale_jitter must be finite in [0, 0.8], got {}",
-                self.entity_scale_jitter
-            )));
-        }
-        Ok(())
+        check_closed_f32("domain_rand.color_temp_shift", self.color_temp_shift, 0.0, 1.0)?;
+        check_closed_f32("domain_rand.wall_pos_jitter", self.wall_pos_jitter, 0.0, 0.5)?;
+        check_closed_f32("domain_rand.entity_scale_jitter", self.entity_scale_jitter, 0.0, 0.8)
     }
 }
 

@@ -140,25 +140,31 @@ impl FileDataset {
     }
 }
 
+macro_rules! impl_vec_dataset_core {
+    ($field:ident) => {
+        fn len(&self) -> usize {
+            self.$field.len()
+        }
+        fn boxes(&self, index: usize) -> &[BBox] {
+            &self.$field[index].boxes
+        }
+        fn weights(&self, index: usize) -> Option<&[f32]> {
+            self.$field[index].weights.as_deref()
+        }
+        fn class_names(&self) -> &[String] {
+            &self.classes
+        }
+        fn split(&self) -> Split {
+            self.split
+        }
+    };
+}
+
 impl Dataset for FileDataset {
-    fn len(&self) -> usize {
-        self.entries.len()
-    }
+    impl_vec_dataset_core!(entries);
     fn get(&self, index: usize) -> Result<Sample> {
         let e = self.entries.get(index).ok_or(DataError::OutOfRange { index, len: self.entries.len() })?;
         Ok(Sample { image: read_image(&e.image)?, boxes: e.boxes.clone(), weights: e.weights.clone() })
-    }
-    fn boxes(&self, index: usize) -> &[BBox] {
-        &self.entries[index].boxes
-    }
-    fn weights(&self, index: usize) -> Option<&[f32]> {
-        self.entries[index].weights.as_deref()
-    }
-    fn class_names(&self) -> &[String] {
-        &self.classes
-    }
-    fn split(&self) -> Split {
-        self.split
     }
     fn image_size(&self, index: usize) -> Option<(u32, u32)> {
         self.entries.get(index).and_then(|e| e.size)
@@ -180,23 +186,9 @@ pub struct InMemoryDataset {
 }
 
 impl Dataset for InMemoryDataset {
-    fn len(&self) -> usize {
-        self.samples.len()
-    }
+    impl_vec_dataset_core!(samples);
     fn get(&self, index: usize) -> Result<Sample> {
         self.samples.get(index).cloned().ok_or(DataError::OutOfRange { index, len: self.samples.len() })
-    }
-    fn boxes(&self, index: usize) -> &[BBox] {
-        &self.samples[index].boxes
-    }
-    fn weights(&self, index: usize) -> Option<&[f32]> {
-        self.samples[index].weights.as_deref()
-    }
-    fn class_names(&self) -> &[String] {
-        &self.classes
-    }
-    fn split(&self) -> Split {
-        self.split
     }
     fn image_size(&self, index: usize) -> Option<(u32, u32)> {
         self.samples.get(index).map(|s| (s.image.width, s.image.height))
@@ -453,7 +445,7 @@ pub(crate) fn detect(path: &Path, format: Format) -> Result<Source> {
     Ok(source)
 }
 
-fn is_annotations_dir(p: &Path, ignore_case: bool) -> bool {
+pub(crate) fn is_annotations_dir(p: &Path, ignore_case: bool) -> bool {
     if ignore_case {
         p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("annotations"))
     } else {
@@ -617,6 +609,19 @@ fn probe_image(
 
 type ParsedYoloResult = std::result::Result<(Vec<BBox>, Option<Vec<f32>>, Vec<String>), String>;
 
+fn align_yolo_opt(
+    soft_scores: Option<(&Path, &soft_scores::SoftScoresSidecar)>,
+    image: &Path,
+    label: &Path,
+    raw_lines: usize,
+    dropped: impl ExactSizeIterator<Item = usize>,
+) -> Result<Option<Vec<f32>>> {
+    match soft_scores {
+        Some((root, sc)) => sc.align_yolo(image, root, label, raw_lines, dropped),
+        None => Ok(None),
+    }
+}
+
 fn parse_label(
     image: &Path,
     label: &Path,
@@ -630,17 +635,14 @@ fn parse_label(
     if let Some(p) = stamp.and_then(|s| probes.label(label, s, num_classes)) {
         return match p {
             LabelParse::Parsed { boxes, warnings, raw_lines, dropped_indices } => {
-                let weights = match soft_scores {
-                    Some((root, sc)) => sc.align_yolo(
-                        image,
-                        root,
-                        label,
-                        *raw_lines as usize,
-                        dropped_indices.iter().map(|&i| i as usize),
-                    )?,
-                    None => None,
-                };
-                Ok(Ok((boxes.clone(), weights, warnings.clone())))
+                let w = align_yolo_opt(
+                    soft_scores,
+                    image,
+                    label,
+                    *raw_lines as usize,
+                    dropped_indices.iter().map(|&i| i as usize),
+                )?;
+                Ok(Ok((boxes.clone(), w, warnings.clone())))
             }
             LabelParse::Broken(m) => Ok(Err(m.clone())),
         };
@@ -650,49 +652,33 @@ fn parse_label(
         Err(e) => return Ok(Err(e.to_string())),
     };
     let raw_parsed = match std::str::from_utf8(&bytes) {
-        Ok(text) => {
-            labels::parse_yolo(text, num_classes).map_err(|(line, msg)| format!("line {line}: {msg}"))
-        }
+        Ok(text) => labels::parse_yolo(text, num_classes).map_err(|(l, m)| format!("line {l}: {m}")),
         Err(_) => Err("label file is not UTF-8 text".to_string()),
     };
-    if let Some(s) = probes.cacheable(label, stamp) {
-        match &raw_parsed {
-            Ok(p) => {
-                if let Ok(raw_lines) = u32::try_from(p.raw_lines)
-                    && let Ok(dropped_indices) = p
-                        .dropped_indices
-                        .iter()
-                        .map(|&i| u32::try_from(i))
-                        .collect::<std::result::Result<Vec<_>, _>>()
-                {
-                    fresh.push(Fresh::Label(
-                        label.to_path_buf(),
-                        s,
-                        num_classes,
-                        LabelParse::Parsed {
-                            boxes: p.boxes.clone(),
-                            warnings: p.warnings.clone(),
-                            raw_lines,
-                            dropped_indices,
-                        },
-                    ));
-                }
-            }
-            Err(m) => {
-                fresh.push(Fresh::Label(label.to_path_buf(), s, num_classes, LabelParse::Broken(m.clone())));
-            }
-        }
-    }
+    let cached = probes.cacheable(label, stamp).and_then(|s| {
+        let entry = match &raw_parsed {
+            Ok(p) => LabelParse::Parsed {
+                boxes: p.boxes.clone(),
+                warnings: p.warnings.clone(),
+                raw_lines: u32::try_from(p.raw_lines).ok()?,
+                dropped_indices: p
+                    .dropped_indices
+                    .iter()
+                    .map(|&i| u32::try_from(i))
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .ok()?,
+            },
+            Err(m) => LabelParse::Broken(m.clone()),
+        };
+        Some(Fresh::Label(label.to_path_buf(), s, num_classes, entry))
+    });
+    fresh.extend(cached);
     match raw_parsed {
-        Ok(p) => {
-            let weights = match soft_scores {
-                Some((root, sc)) => {
-                    sc.align_yolo(image, root, label, p.raw_lines, p.dropped_indices.iter().copied())?
-                }
-                None => None,
-            };
-            Ok(Ok((p.boxes, weights, p.warnings)))
-        }
+        Ok(p) => Ok(Ok((
+            p.boxes,
+            align_yolo_opt(soft_scores, image, label, p.raw_lines, p.dropped_indices.iter().copied())?,
+            p.warnings,
+        ))),
         Err(m) => Ok(Err(m)),
     }
 }
@@ -740,15 +726,11 @@ fn check_candidate(
                         }
                         Err(m) => return Ok(Err(err(IssueKind::BrokenLabel, &label, m))),
                     },
-                    None => {
-                        let weights = match soft_scores {
-                            Some((root, sc)) => {
-                                sc.align_yolo(&c.image, root, &label, 0, std::iter::empty())?
-                            }
-                            None => None,
-                        };
-                        (Vec::new(), weights, None)
-                    }
+                    None => (
+                        Vec::new(),
+                        align_yolo_opt(soft_scores, &c.image, &label, 0, std::iter::empty())?,
+                        None,
+                    ),
                 };
                 Ok(Ok(ImageEntry { image: c.image, label, size, boxes, weights }))
             }
@@ -841,11 +823,7 @@ pub(crate) fn read_classes_file(
     report: &mut LoadReport,
     report_io_err: bool,
 ) -> Option<Vec<String>> {
-    if let Err(e) = crate::guard::check(p) {
-        report.push(IssueKind::Other, p, format!("cannot read class names: {e}"));
-        return None;
-    }
-    match std::fs::read_to_string(p) {
+    match crate::guard::check(p).and_then(|_| std::fs::read_to_string(p)) {
         Ok(text) => Some(
             labels::strip_bom(&text)
                 .lines()
@@ -855,7 +833,7 @@ pub(crate) fn read_classes_file(
                 .collect(),
         ),
         Err(e) => {
-            if report_io_err {
+            if report_io_err || e.to_string().contains(crate::guard::DENIED) {
                 report.push(IssueKind::Other, p, format!("cannot read class names: {e}"));
             }
             None

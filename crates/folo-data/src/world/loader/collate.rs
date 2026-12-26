@@ -162,23 +162,24 @@ pub(super) fn spawn_seq(
 }
 
 pub(super) fn collate_batch(shared: &Shared, items: &mut Vec<BuiltWindow>) -> SequenceBatch {
-    let b = items.len();
-    let t = shared.total_t();
-    let steps = t - 1;
-    let [w, h] = shared.cfg.size;
-    let (wu, hu) = (w as usize, h as usize);
+    let (b, t, [w, h]) = (items.len(), shared.total_t(), shared.cfg.size);
+    let (steps, wu, hu) = (t - 1, w as usize, h as usize);
     let per_win_elems = t * 3 * wu * hu;
+    fn vec_if<T>(cond: bool, n: usize) -> Vec<T> {
+        if cond { Vec::with_capacity(n) } else { Vec::new() }
+    }
 
-    let mut frames = if shared.cfg.u8_frames { Vec::new() } else { Vec::with_capacity(b * per_win_elems) };
-    let mut frames_u8 = if shared.cfg.u8_frames { Vec::with_capacity(b * per_win_elems) } else { Vec::new() };
-    let mut actions_discrete = if shared.continuous { Vec::new() } else { Vec::with_capacity(b * steps) };
-    let mut actions_continuous =
-        if shared.continuous { Vec::with_capacity(b * steps * shared.action_dim) } else { Vec::new() };
-    let mut rewards = Vec::with_capacity(b * steps);
-    let mut dones = Vec::with_capacity(b * steps);
-    let mut frame_mask = Vec::with_capacity(b * t);
-    let mut step_mask = Vec::with_capacity(b * steps);
-    let mut meta = Vec::with_capacity(b);
+    let (mut frames, mut frames_u8) =
+        (vec_if(!shared.cfg.u8_frames, b * per_win_elems), vec_if(shared.cfg.u8_frames, b * per_win_elems));
+    let (mut actions_discrete, mut actions_continuous) =
+        (vec_if(!shared.continuous, b * steps), vec_if(shared.continuous, b * steps * shared.action_dim));
+    let (mut rewards, mut dones, mut frame_mask, mut step_mask, mut meta) = (
+        Vec::with_capacity(b * steps),
+        Vec::with_capacity(b * steps),
+        Vec::with_capacity(b * t),
+        Vec::with_capacity(b * steps),
+        Vec::with_capacity(b),
+    );
     let mut frame_boxes = shared.episode_boxes.as_ref().map(|_| Vec::with_capacity(b));
 
     for item in items.drain(..) {

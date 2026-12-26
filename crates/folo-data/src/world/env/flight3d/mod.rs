@@ -11,10 +11,10 @@
 mod render;
 
 use crate::image::Image;
-use crate::rng::Rng;
 use crate::world::boxes::FrameBox;
 use crate::world::env::{
-    EnvConfig, Environment, clamp_axis, continuous_space, discrete_space, entity, impl_env_common,
+    EnvBase, EnvConfig, Environment, alloc_next_id, clamp_axis, continuous_space, discrete_space, entity,
+    impl_env_common, step_out,
 };
 use crate::world::types::{Action, ActionSpace, DoneFlag, StepInfo, StepOut, event};
 
@@ -76,17 +76,9 @@ pub(super) struct Bolt {
     pub(super) prev_screen: Option<(f32, f32)>,
 }
 
-/// Interactive first-person 3D canyon / trench flight environment.
-#[derive(Clone)]
-pub struct Flight3dEnv {
-    pub(super) cfg: EnvConfig,
-    continuous: bool,
-    rng: Rng,
-    step_count: u32,
-    pub(super) score: f32,
+#[derive(Clone, Default)]
+pub(super) struct FlightState {
     pub(super) shields: u32,
-    last_events: u32,
-    done: DoneFlag,
     pub(super) ship_x: f32,
     pub(super) ship_y: f32,
     pub(super) ship_z: f32,
@@ -107,101 +99,69 @@ pub struct Flight3dEnv {
     pub(super) stars: Vec<(f32, f32, u8)>,
 }
 
+/// Interactive first-person 3D canyon / trench flight environment.
+#[derive(Clone)]
+pub struct Flight3dEnv {
+    pub(super) base: EnvBase,
+    continuous: bool,
+    pub(super) s: FlightState,
+}
+
 impl Flight3dEnv {
     /// Creates a new `flight3d` environment (default: 6-way discrete; 3D continuous if `cfg.continuous == Some(true)`).
     pub fn new(cfg: EnvConfig) -> Self {
         let continuous = cfg.continuous.unwrap_or(false);
-        let mut env = Flight3dEnv {
-            cfg,
-            continuous,
-            rng: Rng::new(0),
-            step_count: 0,
-            score: 0.0,
-            shields: INITIAL_SHIELDS,
-            last_events: event::NONE,
-            done: DoneFlag::Running,
-            ship_x: 0.0,
-            ship_y: 2.6,
-            ship_z: 0.0,
-            ship_vx: 0.0,
-            ship_vy: 0.0,
-            roll: 0.0,
-            pitch: 0.0,
-            fire_cd: 0,
-            muzzle_flash: 0,
-            ring_flash: 0,
-            hit_flash: 0,
-            next_ring_z: 18.0,
-            next_hazard_z: 14.0,
-            next_entity_id: 10,
-            rings: Vec::new(),
-            hazards: Vec::new(),
-            bolts: Vec::new(),
-            stars: Vec::new(),
-        };
+        let mut env = Flight3dEnv { base: EnvBase::new(cfg), continuous, s: FlightState::default() };
         env.reset(0);
         env
     }
 
     fn alloc_id(&mut self) -> u32 {
-        let id = self.next_entity_id;
-        self.next_entity_id = self.next_entity_id.checked_add(1).unwrap_or(10);
-        id
+        alloc_next_id(&mut self.s.next_entity_id, 10)
     }
 
     fn spawn_ahead(&mut self) {
-        while self.next_ring_z < self.ship_z + VIEW_DIST {
-            let z = self.next_ring_z;
-            let x = self.rng.uniform(-2.6, 2.6);
-            let y = self.rng.uniform(1.6, 4.1);
+        while self.s.next_ring_z < self.s.ship_z + VIEW_DIST {
+            let z = self.s.next_ring_z;
+            let (x, y) = (self.base.rng.uniform(-2.6, 2.6), self.base.rng.uniform(1.6, 4.1));
             let id = self.alloc_id();
-            self.rings.push(Ring { id, x, y, z, r: 1.30, passed: false, prev_screen: None });
-            self.next_ring_z += self.rng.uniform(15.0, 19.0);
+            self.s.rings.push(Ring { id, x, y, z, r: 1.30, passed: false, prev_screen: None });
+            self.s.next_ring_z += self.base.rng.uniform(15.0, 19.0);
         }
 
-        while self.next_hazard_z < self.ship_z + VIEW_DIST {
-            let z = self.next_hazard_z;
-            // Avoid spawning directly inside a ring plane.
-            let near_ring = self.rings.iter().any(|r| (r.z - z).abs() < 4.0);
-            if !near_ring {
-                let is_pillar = self.rng.chance(0.45);
-                // Bias some hazards toward central lanes so idle/noop flight faces genuine threats.
-                let x = if self.rng.chance(0.45) {
-                    self.rng.uniform(-0.85, 0.85)
+        while self.s.next_hazard_z < self.s.ship_z + VIEW_DIST {
+            let z = self.s.next_hazard_z;
+            if !self.s.rings.iter().any(|r| (r.z - z).abs() < 4.0) {
+                let is_pillar = self.base.rng.chance(0.45);
+                let x = if self.base.rng.chance(0.45) {
+                    self.base.rng.uniform(-0.85, 0.85)
                 } else {
-                    self.rng.uniform(-3.0, 3.0)
+                    self.base.rng.uniform(-3.0, 3.0)
                 };
                 let id = self.alloc_id();
-                if is_pillar {
-                    let h = self.rng.uniform(2.8, 4.4);
-                    self.hazards.push(Hazard {
-                        id,
-                        kind: HazardKind::Pillar,
-                        x,
-                        y: h,
-                        z,
-                        r: 0.62,
-                        active: true,
-                        passed: false,
-                        prev_screen: None,
-                    });
+                let (kind, y, r) = if is_pillar {
+                    (HazardKind::Pillar, self.base.rng.uniform(2.8, 4.4), 0.62)
                 } else {
-                    let y =
-                        if x.abs() < 0.9 { self.rng.uniform(1.9, 3.3) } else { self.rng.uniform(1.3, 4.2) };
-                    self.hazards.push(Hazard {
-                        id,
-                        kind: HazardKind::Asteroid,
-                        x,
-                        y,
-                        z,
-                        r: 0.72,
-                        active: true,
-                        passed: false,
-                        prev_screen: None,
-                    });
-                }
+                    let y = if x.abs() < 0.9 {
+                        self.base.rng.uniform(1.9, 3.3)
+                    } else {
+                        self.base.rng.uniform(1.3, 4.2)
+                    };
+                    (HazardKind::Asteroid, y, 0.72)
+                };
+                self.s.hazards.push(Hazard {
+                    id,
+                    kind,
+                    x,
+                    y,
+                    z,
+                    r,
+                    active: true,
+                    passed: false,
+                    prev_screen: None,
+                });
             }
-            self.next_hazard_z += self.rng.uniform(9.5, 13.5);
+            self.s.next_hazard_z += self.base.rng.uniform(9.5, 13.5);
         }
     }
 
@@ -234,244 +194,184 @@ impl Environment for Flight3dEnv {
     }
 
     fn reset(&mut self, seed: u64) -> StepOut {
-        self.rng = Rng::derive(&[seed, 0xF116_473D]);
-        self.step_count = 0;
-        self.score = 0.0;
-        self.shields = INITIAL_SHIELDS;
-        self.last_events = event::NONE;
-        self.done = DoneFlag::Running;
-        self.ship_x = self.rng.uniform(-0.6, 0.6);
-        self.ship_y = 2.6 + self.rng.uniform(-0.3, 0.3);
-        self.ship_z = 0.0;
-        self.ship_vx = 0.0;
-        self.ship_vy = 0.0;
-        self.roll = 0.0;
-        self.pitch = 0.0;
-        self.fire_cd = 0;
-        self.muzzle_flash = 0;
-        self.ring_flash = 0;
-        self.hit_flash = 0;
-        self.next_ring_z = 16.0;
-        self.next_hazard_z = 11.5;
-        self.next_entity_id = 10;
-        self.rings.clear();
-        self.hazards.clear();
-        self.bolts.clear();
-
-        self.stars.clear();
-        for _ in 0..28 {
-            let sx = self.rng.uniform(0.0, 1.0);
-            let sy = self.rng.uniform(0.04, 0.48);
-            let b = (self.rng.uniform(130.0, 235.0)) as u8;
-            self.stars.push((sx, sy, b));
-        }
-
+        self.base.reset(seed, 0xF116_473D);
+        let ship_x = self.base.rng.uniform(-0.6, 0.6);
+        let ship_y = 2.6 + self.base.rng.uniform(-0.3, 0.3);
+        let stars = (0..28)
+            .map(|_| {
+                (
+                    self.base.rng.uniform(0.0, 1.0),
+                    self.base.rng.uniform(0.04, 0.48),
+                    self.base.rng.uniform(130.0, 235.0) as u8,
+                )
+            })
+            .collect();
+        self.s = FlightState {
+            shields: INITIAL_SHIELDS,
+            ship_x,
+            ship_y,
+            next_ring_z: 16.0,
+            next_hazard_z: 11.5,
+            next_entity_id: 10,
+            stars,
+            ..Default::default()
+        };
         self.spawn_ahead();
-        StepOut { frame: self.render(), reward: 0.0, done: DoneFlag::Running, info: self.state_info() }
+        step_out(self, 0.0, DoneFlag::Running)
     }
 
     fn step(&mut self, action: &Action) -> StepOut {
-        if self.done.is_done() {
-            return StepOut { frame: self.render(), reward: 0.0, done: self.done, info: self.state_info() };
+        if self.base.done.is_done() {
+            return step_out(self, 0.0, self.base.done);
         }
-        self.step_count += 1;
+        self.base.step_count += 1;
         let (cmd_x, cmd_y, want_fire) = self.parse_action(action);
 
-        // Save prior clamped screen projections so entities report accurate frame-to-frame velocities.
-        let res = self.cfg.resolution;
-        let (wf, hf) = (res[0] as f32, res[1] as f32);
-        let focal = self.focal();
-        let cam = [self.ship_x, self.ship_y, self.ship_z, self.roll, self.pitch];
-        for r in &mut self.rings {
-            r.prev_screen = Self::project_point(res, focal, cam, [r.x, r.y, r.z])
-                .map(|(sx, sy, _)| (sx.clamp(0.0, wf), sy.clamp(0.0, hf)));
+        let res = self.base.cfg.resolution;
+        let (wf, hf, focal) = (res[0] as f32, res[1] as f32, self.focal());
+        let s = &mut self.s;
+        let cam = [s.ship_x, s.ship_y, s.ship_z, s.roll, s.pitch];
+        let proj_clamped = |p: [f32; 3]| {
+            Self::project_point(res, focal, cam, p).map(|(sx, sy, _)| (sx.clamp(0.0, wf), sy.clamp(0.0, hf)))
+        };
+        for r in &mut s.rings {
+            r.prev_screen = proj_clamped([r.x, r.y, r.z]);
         }
-        for hz in &mut self.hazards {
+        for hz in &mut s.hazards {
             let hy = if hz.kind == HazardKind::Pillar { hz.y * 0.5 } else { hz.y };
-            hz.prev_screen = Self::project_point(res, focal, cam, [hz.x, hy, hz.z])
-                .map(|(sx, sy, _)| (sx.clamp(0.0, wf), sy.clamp(0.0, hf)));
+            hz.prev_screen = proj_clamped([hz.x, hy, hz.z]);
         }
-        for b in &mut self.bolts {
-            b.prev_screen = Self::project_point(res, focal, cam, [b.x, b.y, b.z])
-                .map(|(sx, sy, _)| (sx.clamp(0.0, wf), sy.clamp(0.0, hf)));
+        for b in &mut s.bolts {
+            b.prev_screen = proj_clamped([b.x, b.y, b.z]);
         }
 
-        let mut events = event::NONE;
-        let mut reward = 0.03f32; // small survival progress reward
-        let mut done = DoneFlag::Running;
+        let (mut events, mut reward, mut done) = (event::NONE, 0.03f32, DoneFlag::Running);
 
-        // Smooth responsive ship kinematics + banking roll & pitch.
-        self.ship_vx = (self.ship_vx * 0.62 + cmd_x * 0.34).clamp(-0.62, 0.62);
-        self.ship_vy = (self.ship_vy * 0.62 + cmd_y * 0.30).clamp(-0.54, 0.54);
-        let (prev_x, prev_y, prev_z) = (self.ship_x, self.ship_y, self.ship_z);
-        self.ship_x += self.ship_vx;
-        self.ship_y += self.ship_vy;
-        self.ship_z += FORWARD_SPEED;
+        s.ship_vx = (s.ship_vx * 0.62 + cmd_x * 0.34).clamp(-0.62, 0.62);
+        s.ship_vy = (s.ship_vy * 0.62 + cmd_y * 0.30).clamp(-0.54, 0.54);
+        let (prev_x, prev_y, prev_z) = (s.ship_x, s.ship_y, s.ship_z);
+        s.ship_x += s.ship_vx;
+        s.ship_y += s.ship_vy;
+        s.ship_z += FORWARD_SPEED;
 
-        // Canyon wall / floor boundary bounce.
         let mut wall_hit = false;
-        if self.ship_x < SHIP_MIN_X {
-            self.ship_x = SHIP_MIN_X;
-            self.ship_vx = self.ship_vx.max(0.0);
-            wall_hit = true;
-        } else if self.ship_x > SHIP_MAX_X {
-            self.ship_x = SHIP_MAX_X;
-            self.ship_vx = self.ship_vx.min(0.0);
-            wall_hit = true;
-        }
-        if self.ship_y < SHIP_MIN_Y {
-            self.ship_y = SHIP_MIN_Y;
-            self.ship_vy = self.ship_vy.max(0.0);
-            wall_hit = true;
-        } else if self.ship_y > SHIP_MAX_Y {
-            self.ship_y = SHIP_MAX_Y;
-            self.ship_vy = self.ship_vy.min(0.0);
-            wall_hit = true;
+        for (pos, vel, lo, hi) in [
+            (&mut s.ship_x, &mut s.ship_vx, SHIP_MIN_X, SHIP_MAX_X),
+            (&mut s.ship_y, &mut s.ship_vy, SHIP_MIN_Y, SHIP_MAX_Y),
+        ] {
+            if *pos < lo {
+                *pos = lo;
+                *vel = vel.max(0.0);
+                wall_hit = true;
+            } else if *pos > hi {
+                *pos = hi;
+                *vel = vel.min(0.0);
+                wall_hit = true;
+            }
         }
         if wall_hit {
             reward -= 0.12;
             events |= event::WALL_BOUNCE;
         }
 
-        let target_roll = (-self.ship_vx * 0.58).clamp(-0.32, 0.32);
-        let target_pitch = (self.ship_vy * 0.28).clamp(-0.16, 0.16);
-        self.roll += (target_roll - self.roll) * 0.45;
-        self.pitch += (target_pitch - self.pitch) * 0.45;
+        let target_roll = (-s.ship_vx * 0.58).clamp(-0.32, 0.32);
+        let target_pitch = (s.ship_vy * 0.28).clamp(-0.16, 0.16);
+        s.roll += (target_roll - s.roll) * 0.45;
+        s.pitch += (target_pitch - s.pitch) * 0.45;
+        s.fire_cd = s.fire_cd.saturating_sub(1);
+        s.muzzle_flash = s.muzzle_flash.saturating_sub(1);
+        s.ring_flash = s.ring_flash.saturating_sub(1);
+        s.hit_flash = s.hit_flash.saturating_sub(1);
 
-        self.fire_cd = self.fire_cd.saturating_sub(1);
-        self.muzzle_flash = self.muzzle_flash.saturating_sub(1);
-        self.ring_flash = self.ring_flash.saturating_sub(1);
-        self.hit_flash = self.hit_flash.saturating_sub(1);
-
-        // Twin blaster firing.
-        if want_fire && self.fire_cd == 0 && self.bolts.len() < 8 {
-            let id_l = self.alloc_id();
-            let id_r = self.alloc_id();
-            self.bolts.push(Bolt {
-                id: id_l,
-                x: self.ship_x - 0.35,
-                y: self.ship_y - 0.12,
-                z: self.ship_z + 1.2,
-                vz: 3.4,
-                prev_screen: None,
-            });
-            self.bolts.push(Bolt {
-                id: id_r,
-                x: self.ship_x + 0.35,
-                y: self.ship_y - 0.12,
-                z: self.ship_z + 1.2,
-                vz: 3.4,
-                prev_screen: None,
-            });
-            self.fire_cd = 2;
-            self.muzzle_flash = 2;
+        if want_fire && s.fire_cd == 0 && s.bolts.len() < 8 {
+            for dx in [-0.35f32, 0.35] {
+                let id = alloc_next_id(&mut s.next_entity_id, 10);
+                s.bolts.push(Bolt {
+                    id,
+                    x: s.ship_x + dx,
+                    y: s.ship_y - 0.12,
+                    z: s.ship_z + 1.2,
+                    vz: 3.4,
+                    prev_screen: None,
+                });
+            }
+            s.fire_cd = 2;
+            s.muzzle_flash = 2;
         }
 
-        // Advance blaster bolts and check swept Z hits against destructible asteroids.
-        let mut kept_bolts = Vec::with_capacity(self.bolts.len());
-        for mut b in self.bolts.drain(..) {
+        let mut kept_bolts = Vec::with_capacity(s.bolts.len());
+        for mut b in s.bolts.drain(..) {
             let z0 = b.z;
             b.z += b.vz;
-            let mut hit_idx = None;
-            for (i, hz) in self.hazards.iter().enumerate() {
-                if !hz.active || hz.kind != HazardKind::Asteroid {
-                    continue;
+            let hit_idx = s.hazards.iter().position(|hz| {
+                hz.active && hz.kind == HazardKind::Asteroid && hz.z >= z0 - 0.5 && hz.z <= b.z + 0.5 && {
+                    let (dx, dy, hr) = (b.x - hz.x, b.y - hz.y, hz.r + 0.52);
+                    dx * dx + dy * dy <= hr * hr
                 }
-                if hz.z >= z0 - 0.5 && hz.z <= b.z + 0.5 {
-                    let dx = b.x - hz.x;
-                    let dy = b.y - hz.y;
-                    let hr = hz.r + 0.52;
-                    if dx * dx + dy * dy <= hr * hr {
-                        hit_idx = Some(i);
-                        break;
-                    }
-                }
-            }
+            });
             if let Some(i) = hit_idx {
-                self.hazards[i].active = false;
-                reward += 1.0;
-                self.score += 1.0;
-                events |= event::BRICK_BREAK | event::COLLECT;
-            } else if b.z - self.ship_z < VIEW_DIST {
+                s.hazards[i].active = false;
+                self.base.award(&mut reward, &mut events, 1.0, event::BRICK_BREAK | event::COLLECT);
+            } else if b.z - s.ship_z < VIEW_DIST {
                 kept_bolts.push(b);
             }
         }
-        self.bolts = kept_bolts;
+        s.bolts = kept_bolts;
 
-        // Non-overlapping swept crossing interval aligned with the camera near-plane (`NEAR_Z`).
-        let z_lo = prev_z + NEAR_Z;
-        let z_hi = self.ship_z + NEAR_Z;
+        let (z_lo, z_hi) = (prev_z + NEAR_Z, s.ship_z + NEAR_Z);
         let z_span = (z_hi - z_lo).max(1e-4);
+        let interp = |z: f32| {
+            let t = ((z - z_lo) / z_span).clamp(0.0, 1.0);
+            (prev_x + (s.ship_x - prev_x) * t, prev_y + (s.ship_y - prev_y) * t)
+        };
 
-        // Check rings crossed during `(z_lo, z_hi]` at exact interpolated lateral position.
-        for r in &mut self.rings {
+        for r in &mut s.rings {
             if !r.passed && r.z > z_lo && r.z <= z_hi {
                 r.passed = true;
-                let t = ((r.z - z_lo) / z_span).clamp(0.0, 1.0);
-                let cx = prev_x + (self.ship_x - prev_x) * t;
-                let cy = prev_y + (self.ship_y - prev_y) * t;
-                let dx = cx - r.x;
-                let dy = cy - r.y;
-                let hr = r.r + SHIP_RADIUS * 0.65;
+                let (cx, cy) = interp(r.z);
+                let (dx, dy, hr) = (cx - r.x, cy - r.y, r.r + SHIP_RADIUS * 0.65);
                 if dx * dx + dy * dy <= hr * hr {
-                    reward += 2.0;
-                    self.score += 2.0;
-                    self.ring_flash = 3;
-                    events |= event::COLLECT | event::GOAL;
+                    s.ring_flash = 3;
+                    self.base.award(&mut reward, &mut events, 2.0, event::COLLECT | event::GOAL);
                 }
             }
         }
 
-        // Check hazard collisions crossed during `(z_lo, z_hi]` at exact interpolated lateral position.
-        for hz in &mut self.hazards {
-            if !hz.active || hz.passed || done != DoneFlag::Running {
+        for hz in &mut s.hazards {
+            if !hz.active || hz.passed || done != DoneFlag::Running || !(hz.z > z_lo && hz.z <= z_hi) {
                 continue;
             }
-            if hz.z > z_lo && hz.z <= z_hi {
-                hz.passed = true;
-                let t = ((hz.z - z_lo) / z_span).clamp(0.0, 1.0);
-                let cx = prev_x + (self.ship_x - prev_x) * t;
-                let cy = prev_y + (self.ship_y - prev_y) * t;
-                let collided = match hz.kind {
-                    HazardKind::Pillar => {
-                        (cx - hz.x).abs() <= hz.r + SHIP_RADIUS && cy <= hz.y + SHIP_RADIUS * 0.7
-                    }
-                    HazardKind::Asteroid => {
-                        let dx = cx - hz.x;
-                        let dy = cy - hz.y;
-                        let hr = hz.r + SHIP_RADIUS;
-                        dx * dx + dy * dy <= hr * hr
-                    }
-                };
-                if collided {
-                    hz.active = false;
-                    self.shields = self.shields.saturating_sub(1);
-                    self.hit_flash = 3;
-                    events |= event::COLLISION;
-                    if self.shields == 0 {
-                        reward -= 2.0;
-                        self.score -= 2.0;
-                        events |= event::MISS;
-                        done = DoneFlag::Terminated;
-                    } else {
-                        reward -= 0.75;
-                        self.score -= 0.75;
-                    }
+            hz.passed = true;
+            let (cx, cy) = interp(hz.z);
+            let collided = match hz.kind {
+                HazardKind::Pillar => {
+                    (cx - hz.x).abs() <= hz.r + SHIP_RADIUS && cy <= hz.y + SHIP_RADIUS * 0.7
                 }
+                HazardKind::Asteroid => {
+                    let (dx, dy, hr) = (cx - hz.x, cy - hz.y, hz.r + SHIP_RADIUS);
+                    dx * dx + dy * dy <= hr * hr
+                }
+            };
+            if collided {
+                hz.active = false;
+                s.shields = s.shields.saturating_sub(1);
+                s.hit_flash = 3;
+                let (pen, ev) = if s.shields == 0 {
+                    done = DoneFlag::Terminated;
+                    (-2.0, event::COLLISION | event::MISS)
+                } else {
+                    (-0.75, event::COLLISION)
+                };
+                self.base.award(&mut reward, &mut events, pen, ev);
             }
         }
 
-        // Prune passed objects strictly at the near plane so nothing behind the camera can persist.
-        self.rings.retain(|r| r.z > z_hi && !r.passed);
-        self.hazards.retain(|hz| hz.z > z_hi && hz.active && !hz.passed);
+        s.rings.retain(|r| r.z > z_hi && !r.passed);
+        s.hazards.retain(|hz| hz.z > z_hi && hz.active && !hz.passed);
         self.spawn_ahead();
 
-        if done == DoneFlag::Running && self.step_count >= self.cfg.max_steps {
-            done = DoneFlag::Truncated;
-        }
-        self.last_events = events;
-        self.done = done;
-        StepOut { frame: self.render(), reward, done, info: self.state_info() }
+        let done = self.base.finish(events, done);
+        step_out(self, reward, done)
     }
 
     fn render(&self) -> Image {
@@ -483,8 +383,10 @@ impl Environment for Flight3dEnv {
     }
 
     fn state_info(&self) -> StepInfo {
-        let (w, h, focal) = (self.cfg.resolution[0] as f32, self.cfg.resolution[1] as f32, self.focal());
-        let mut entities = Vec::with_capacity(1 + self.rings.len() + self.hazards.len() + self.bolts.len());
+        let s = &self.s;
+        let (w, h, focal) =
+            (self.base.cfg.resolution[0] as f32, self.base.cfg.resolution[1] as f32, self.focal());
+        let mut entities = Vec::with_capacity(1 + s.rings.len() + s.hazards.len() + s.bolts.len());
         entities.push(entity(
             0,
             "player",
@@ -492,7 +394,7 @@ impl Environment for Flight3dEnv {
             [0.0, 0.0],
             (w.min(h) * 0.045).max(2.0),
             PLAYER_RGB,
-            self.shields > 0,
+            s.shields > 0,
         ));
         let mut push_proj =
             |id, kind, pos: [f32; 3], prev: Option<(f32, f32)>, r_scale: f32, max_r: f32, col, active| {
@@ -510,14 +412,13 @@ impl Environment for Flight3dEnv {
                     ));
                 }
             };
-        for r in &self.rings {
+        for r in &s.rings {
             push_proj(r.id, "ring", [r.x, r.y, r.z], r.prev_screen, r.r, w.max(h), RING_RGB, !r.passed);
         }
-        for hz in &self.hazards {
-            let hy = if hz.kind == HazardKind::Pillar { hz.y * 0.5 } else { hz.y };
-            let (kind, col) = match hz.kind {
-                HazardKind::Pillar => ("pillar", PILLAR_RGB),
-                HazardKind::Asteroid => ("asteroid", ASTEROID_RGB),
+        for hz in &s.hazards {
+            let (hy, kind, col) = match hz.kind {
+                HazardKind::Pillar => (hz.y * 0.5, "pillar", PILLAR_RGB),
+                HazardKind::Asteroid => (hz.y, "asteroid", ASTEROID_RGB),
             };
             push_proj(
                 hz.id,
@@ -530,9 +431,9 @@ impl Environment for Flight3dEnv {
                 hz.active && !hz.passed,
             );
         }
-        for b in &self.bolts {
+        for b in &s.bolts {
             push_proj(b.id, "bolt", [b.x, b.y, b.z], b.prev_screen, 0.18, 6.0, BOLT_RGB, true);
         }
-        StepInfo { step: self.step_count, score: self.score, events: self.last_events, entities }
+        self.base.step_info(entities)
     }
 }

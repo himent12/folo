@@ -3,8 +3,7 @@
 use crate::check::Severity;
 use crate::dataset::Split;
 use crate::error::Result;
-use crate::image::is_image_path;
-use crate::world::dataset::parse_steps_jsonl;
+use crate::world::dataset::{parse_steps_jsonl, sorted_frame_images};
 use crate::world::manifest::{FrameCodec, WORLD_MANIFEST_FILE, WorldManifest, WorldStorage};
 use crate::world::scene_cut::{SceneCutConfig, SceneCutDetector};
 use crate::world::shard::{self, FepShard, fnv1a_update};
@@ -189,6 +188,20 @@ impl<'a> CheckCtx<'a> {
         self.report.issues.push(WorldCheckIssue::new(kind, Some(self.split), ep, file, msg, fix));
     }
 
+    fn err(&mut self, kind: WorldCheckKind, ep: Option<&str>, file: &Path, msg: impl Into<String>) {
+        self.push(kind, ep, file, msg, None);
+    }
+
+    fn guard_ep(&mut self, ep: Option<&str>, path: &Path) -> bool {
+        match crate::guard::check(path) {
+            Ok(()) => true,
+            Err(e) => {
+                self.err(WorldCheckKind::CorruptEpisode, ep, path, e.to_string());
+                false
+            }
+        }
+    }
+
     fn report_scene_cuts(&mut self, ep_id: &str, file: &Path, cut_frames: &[usize]) {
         if cut_frames.is_empty() {
             return;
@@ -268,12 +281,11 @@ impl<'a> CheckCtx<'a> {
                 for (t, &a) in disc.iter().enumerate() {
                     *content_hash = fnv1a_update(*content_hash, &a.to_le_bytes());
                     if (a as usize) >= names.len() {
-                        self.push(
+                        self.err(
                             WorldCheckKind::OutOfRangeAction,
                             Some(ep_id),
                             file,
                             format!("episode `{ep_id}` step {t}: discrete action {a} >= {}", names.len()),
-                            None,
                         );
                     } else {
                         self.discrete_seen.insert(a);
@@ -289,7 +301,7 @@ impl<'a> CheckCtx<'a> {
                         let v = cont[t * *dim + d];
                         *content_hash = fnv1a_update(*content_hash, &v.to_bits().to_le_bytes());
                         if !v.is_finite() || v < low[d] || v > high[d] {
-                            self.push(
+                            self.err(
                                 WorldCheckKind::OutOfRangeAction,
                                 Some(ep_id),
                                 file,
@@ -297,7 +309,6 @@ impl<'a> CheckCtx<'a> {
                                     "episode `{ep_id}` step {t} dim {d}: action {v} outside [{}, {}]",
                                     low[d], high[d]
                                 ),
-                                None,
                             );
                         } else {
                             self.cont_min[d] = self.cont_min[d].min(v);
@@ -310,12 +321,11 @@ impl<'a> CheckCtx<'a> {
         if let Some(rews) = rewards {
             for (t, &r) in rews.iter().enumerate() {
                 if !r.is_finite() {
-                    self.push(
+                    self.err(
                         WorldCheckKind::NonFiniteReward,
                         Some(ep_id),
                         file,
                         format!("episode `{ep_id}` step {t}: non-finite reward {r}"),
-                        None,
                     );
                 }
             }
@@ -347,16 +357,15 @@ impl<'a> CheckCtx<'a> {
                     } else {
                         error.to_string()
                     };
-                    self.push(WorldCheckKind::CorruptFrame, Some(ep_id), file, message, None);
+                    self.err(WorldCheckKind::CorruptFrame, Some(ep_id), file, message);
                 }
                 if let Some(det) = &mut self.cut_detector {
                     det.reset();
-                    self.push(
+                    self.err(
                         WorldCheckKind::Other,
                         Some(ep_id),
                         file,
                         format!("episode `{ep_id}` frame {index}: scene-cut check skipped {reason} frame ({error})"),
-                        None,
                     );
                 }
             };
@@ -401,12 +410,11 @@ impl<'a> CheckCtx<'a> {
                         // A size change starts a new sequence at this frame, without renumbering cuts.
                         det.reset();
                         let _ = det.push_rgb24(width, height, pixels);
-                        self.push(
+                        self.err(
                             WorldCheckKind::Other,
                             Some(ep_id),
                             file,
                             format!("episode `{ep_id}` frame {index}: scene-cut check reset ({e})"),
-                            None,
                         );
                     }
                 }
@@ -442,20 +450,14 @@ impl<'a> CheckCtx<'a> {
             );
         }
         if let Err(e) = crate::world::dataset::validate_shard_header(&shard.header(), self.manifest, path) {
-            self.push(WorldCheckKind::CorruptShard, None, path, e.to_string(), None);
+            self.err(WorldCheckKind::CorruptShard, None, path, e.to_string());
         }
 
         for ep in 0..shard.len() {
             let block = match shard.episode(ep) {
                 Ok(b) => b,
                 Err(e) => {
-                    self.push(
-                        WorldCheckKind::CorruptEpisode,
-                        None,
-                        path,
-                        format!("episode #{ep}: {e}"),
-                        None,
-                    );
+                    self.err(WorldCheckKind::CorruptEpisode, None, path, format!("episode #{ep}: {e}"));
                     continue;
                 }
             };
@@ -467,12 +469,11 @@ impl<'a> CheckCtx<'a> {
             let mut content_hash = self.check_frames(ep_id, path, Some(packed), frames);
 
             let mut invalid = |field: &str, error: crate::DataError| {
-                self.push(
+                self.err(
                     WorldCheckKind::CorruptEpisode,
                     Some(ep_id),
                     path,
                     format!("episode `{ep_id}` {field}: {error}"),
-                    None,
                 );
             };
             let disc =
@@ -481,7 +482,7 @@ impl<'a> CheckCtx<'a> {
                 block.continuous_actions().map_err(|e| invalid("continuous actions", e)).unwrap_or_default();
             let rewards = block.rewards().map_err(|e| invalid("rewards", e)).unwrap_or_default();
             if let Err(e) = block.dones() {
-                self.push(WorldCheckKind::InvalidDoneFlag, Some(ep_id), path, e.to_string(), None);
+                self.err(WorldCheckKind::InvalidDoneFlag, Some(ep_id), path, e.to_string());
             }
             self.validate_transitions(ep_id, path, &disc, &cont, rewards.as_deref(), &mut content_hash);
             self.record_content_leak(content_hash, ep_id, path);
@@ -489,54 +490,39 @@ impl<'a> CheckCtx<'a> {
     }
 
     fn check_frames_path(&mut self, dir: &Path) {
-        if let Err(e) = crate::guard::check(dir) {
-            self.push(WorldCheckKind::CorruptEpisode, None, dir, e.to_string(), None);
+        if !self.guard_ep(None, dir) {
             return;
         }
         if !dir.is_dir() {
-            self.push(
-                WorldCheckKind::CorruptEpisode,
-                None,
-                dir,
-                format!(
-                    "expected frames split directory at {}, found non-directory",
-                    crate::paths::shown(dir)
-                ),
-                None,
+            let msg = format!(
+                "expected frames split directory at {}, found non-directory",
+                crate::paths::shown(dir)
             );
-            return;
+            return self.err(WorldCheckKind::CorruptEpisode, None, dir, msg);
         }
         let ep_dirs: Vec<PathBuf> = if dir.join("frames").is_dir() || dir.join("steps.jsonl").is_file() {
             vec![dir.to_path_buf()]
         } else {
-            let rd = match std::fs::read_dir(dir) {
-                Ok(rd) => rd,
-                Err(e) => {
-                    self.push(
-                        WorldCheckKind::CorruptEpisode,
-                        None,
-                        dir,
-                        format!("failed to read frames split directory: {e}"),
-                        None,
-                    );
-                    return;
-                }
+            let Ok(rd) = std::fs::read_dir(dir).map_err(|e| {
+                self.err(
+                    WorldCheckKind::CorruptEpisode,
+                    None,
+                    dir,
+                    format!("failed to read frames split directory: {e}"),
+                )
+            }) else {
+                return;
             };
             let mut subs = Vec::new();
             for entry in rd {
                 match entry {
-                    Ok(e) => {
-                        let p = e.path();
-                        if p.is_dir() {
-                            subs.push(p);
-                        }
-                    }
-                    Err(e) => self.push(
+                    Ok(e) if e.path().is_dir() => subs.push(e.path()),
+                    Ok(_) => {}
+                    Err(e) => self.err(
                         WorldCheckKind::CorruptEpisode,
                         None,
                         dir,
                         format!("failed to read directory entry: {e}"),
-                        None,
                     ),
                 }
             }
@@ -546,40 +532,27 @@ impl<'a> CheckCtx<'a> {
 
         for ep_dir in ep_dirs {
             let ep_id = ep_dir.file_name().and_then(|s| s.to_str()).unwrap_or("?");
-            if let Err(e) = crate::guard::check(&ep_dir) {
-                self.push(WorldCheckKind::CorruptEpisode, Some(ep_id), &ep_dir, e.to_string(), None);
+            let frames_dir = ep_dir.join("frames");
+            if !self.guard_ep(Some(ep_id), &ep_dir) {
                 continue;
             }
             self.report.episodes_checked += 1;
             self.record_id_dupes(ep_id, &ep_dir);
-
-            let frames_dir = ep_dir.join("frames");
-            if let Err(e) = crate::guard::check(&frames_dir) {
-                self.push(WorldCheckKind::CorruptEpisode, Some(ep_id), &frames_dir, e.to_string(), None);
+            if !self.guard_ep(Some(ep_id), &frames_dir) {
                 continue;
             }
-            let mut frames: Vec<PathBuf> = std::fs::read_dir(&frames_dir)
-                .ok()
-                .into_iter()
-                .flatten()
-                .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| p.is_file() && is_image_path(p))
-                .collect();
-            frames.sort();
+            let frames = sorted_frame_images(&frames_dir).unwrap_or_default();
             if frames.len() < 2 {
-                self.push(
+                self.err(
                     WorldCheckKind::TooFewFrames,
                     Some(ep_id),
                     &frames_dir,
                     format!("episode `{ep_id}` has {} frames (need >= 2)", frames.len()),
-                    None,
                 );
                 continue;
             }
-            let raw_frames = frames.iter().map(|f| {
-                let bytes = crate::guard::check(f).and_then(|()| std::fs::read(f));
-                (f.as_path(), bytes)
-            });
+            let raw_frames =
+                frames.iter().map(|f| (f.as_path(), crate::guard::check(f).and_then(|()| std::fs::read(f))));
             let mut content_hash = self.check_frames(ep_id, &ep_dir, None, raw_frames);
             let steps_path = ep_dir.join("steps.jsonl");
             match parse_steps_jsonl(
@@ -607,7 +580,7 @@ impl<'a> CheckCtx<'a> {
                     } else {
                         WorldCheckKind::CorruptEpisode
                     };
-                    self.push(kind, Some(ep_id), &steps_path, msg, None);
+                    self.err(kind, Some(ep_id), &steps_path, msg);
                 }
             }
         }
@@ -623,13 +596,11 @@ pub fn check_world(path: &Path, opts: &WorldCheckOptions) -> Result<WorldCheckRe
     let (root, manifest_path) = if path.is_file() {
         (path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf(), path.to_path_buf())
     } else {
-        let yaml = if path.join(WORLD_MANIFEST_FILE).is_file() {
-            path.join(WORLD_MANIFEST_FILE)
-        } else if path.join("world.yml").is_file() {
-            path.join("world.yml")
-        } else {
-            path.join(WORLD_MANIFEST_FILE)
-        };
+        let yaml = [WORLD_MANIFEST_FILE, "world.yml"]
+            .into_iter()
+            .map(|n| path.join(n))
+            .find(|p| p.is_file())
+            .unwrap_or_else(|| path.join(WORLD_MANIFEST_FILE));
         (path.to_path_buf(), yaml)
     };
 
@@ -640,43 +611,38 @@ pub fn check_world(path: &Path, opts: &WorldCheckOptions) -> Result<WorldCheckRe
         frames_checked: 0,
         transitions_checked: 0,
     };
-
+    let push_root = |r: &mut WorldCheckReport, kind, file: &Path, msg: String, fix: &str| {
+        r.issues.push(WorldCheckIssue::new(kind, None, None, file, msg, Some(fix)));
+    };
     if crate::unfinished::check(&root).is_err() {
-        report.issues.push(WorldCheckIssue::new(
+        push_root(
+            &mut report,
             WorldCheckKind::Unfinished,
-            None,
-            None,
             &root.join(crate::unfinished::MARKER),
             format!("{} holds an unfinished dataset marker", crate::paths::shown(&root)),
-            Some(crate::unfinished::HINT),
-        ));
+            crate::unfinished::HINT,
+        );
     }
-
     if !manifest_path.is_file() {
-        report.issues.push(WorldCheckIssue::new(
+        push_root(
+            &mut report,
             WorldCheckKind::CorruptManifest,
-            None,
-            None,
             &manifest_path,
             format!("missing manifest {}", crate::paths::shown(&manifest_path)),
-            Some("create or regenerate world.yaml"),
-        ));
+            "create or regenerate world.yaml",
+        );
         return Ok(report);
     }
-
-    let manifest = match WorldManifest::read_from(&manifest_path) {
-        Ok(m) => m,
-        Err(e) => {
-            report.issues.push(WorldCheckIssue::new(
-                WorldCheckKind::CorruptManifest,
-                None,
-                None,
-                &manifest_path,
-                e.to_string(),
-                Some("fix world.yaml schema and values"),
-            ));
-            return Ok(report);
-        }
+    let Ok(manifest) = WorldManifest::read_from(&manifest_path).map_err(|e| {
+        push_root(
+            &mut report,
+            WorldCheckKind::CorruptManifest,
+            &manifest_path,
+            e.to_string(),
+            "fix world.yaml schema and values",
+        );
+    }) else {
+        return Ok(report);
     };
 
     let dim = manifest.action_space.size();

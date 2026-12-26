@@ -14,6 +14,7 @@ use crate::error::{DataError, Result};
 use crate::letterbox::{Letterbox, LetterboxOptions};
 use crate::world::augment::ResizeMode;
 use crate::world::types::EntityState;
+use crate::world::{bail_cfg, bail_fmt, guard_io};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::io::ErrorKind;
@@ -93,6 +94,13 @@ impl FrameBox {
         FrameBox { class_id: b.class, cx: b.cx, cy: b.cy, w: b.w, h: b.h }
     }
 
+    /// Builds a [`FrameBox`] from normalized `[x0, y0, x1, y1]` if width and height are positive.
+    #[inline]
+    pub(crate) fn from_xyxy(class_id: u32, x0: f32, y0: f32, x1: f32, y1: f32) -> Option<Self> {
+        let (w, h) = (x1 - x0, y1 - y0);
+        (w > 0.0 && h > 0.0).then_some(FrameBox { class_id, cx: (x0 + x1) * 0.5, cy: (y0 + y1) * 0.5, w, h })
+    }
+
     /// Maps normalized coordinates across [`ResizeMode`] when source and target frame dimensions differ.
     pub(crate) fn map_resize(
         &self,
@@ -102,10 +110,8 @@ impl FrameBox {
     ) -> Option<Self> {
         if orig_size == target_size
             || mode == ResizeMode::Stretch
-            || orig_size[0] == 0
-            || orig_size[1] == 0
-            || target_size[0] == 0
-            || target_size[1] == 0
+            || orig_size.contains(&0)
+            || target_size.contains(&0)
         {
             return Some(*self);
         }
@@ -123,28 +129,22 @@ impl FrameBox {
                 (mapped.w > 0.0 && mapped.h > 0.0).then_some(FrameBox::from_bbox(mapped))
             }
             ResizeMode::CenterCrop => {
-                let [ow, oh] = orig_size;
-                let [tw, th] = target_size;
+                let ([ow, oh], [tw, th]) = (orig_size, target_size);
                 let scale = (tw as f64 / ow as f64).max(th as f64 / oh as f64);
-                let rw = ((ow as f64 * scale).round() as u32).max(tw);
-                let rh = ((oh as f64 * scale).round() as u32).max(th);
-                let ox = ((rw - tw) / 2) as f32;
-                let oy = ((rh - th) / 2) as f32;
+                let (rw, rh) = (
+                    ((ow as f64 * scale).round() as u32).max(tw),
+                    ((oh as f64 * scale).round() as u32).max(th),
+                );
+                let (ox, oy) = (((rw - tw) / 2) as f32, ((rh - th) / 2) as f32);
                 let (rwf, rhf, twf, thf) = (rw as f32, rh as f32, tw as f32, th as f32);
                 let [nx0, ny0, nx1, ny1] = self.to_bbox().xyxy();
-                let x0 = ((nx0 * rwf - ox) / twf).clamp(0.0, 1.0);
-                let x1 = ((nx1 * rwf - ox) / twf).clamp(0.0, 1.0);
-                let y0 = ((ny0 * rhf - oy) / thf).clamp(0.0, 1.0);
-                let y1 = ((ny1 * rhf - oy) / thf).clamp(0.0, 1.0);
-                let w = x1 - x0;
-                let h = y1 - y0;
-                (w > 0.0 && h > 0.0).then_some(FrameBox {
-                    class_id: self.class_id,
-                    cx: (x0 + x1) * 0.5,
-                    cy: (y0 + y1) * 0.5,
-                    w,
-                    h,
-                })
+                Self::from_xyxy(
+                    self.class_id,
+                    ((nx0 * rwf - ox) / twf).clamp(0.0, 1.0),
+                    ((ny0 * rhf - oy) / thf).clamp(0.0, 1.0),
+                    ((nx1 * rwf - ox) / twf).clamp(0.0, 1.0),
+                    ((ny1 * rhf - oy) / thf).clamp(0.0, 1.0),
+                )
             }
         }
     }
@@ -162,33 +162,21 @@ pub(crate) fn rect_to_frame_box(
     y1: f32,
     resolution: [u32; 2],
 ) -> Option<FrameBox> {
-    if resolution[0] == 0
-        || resolution[1] == 0
-        || !x0.is_finite()
-        || !y0.is_finite()
-        || !x1.is_finite()
-        || !y1.is_finite()
-    {
+    if resolution.contains(&0) || ![x0, y0, x1, y1].iter().all(|v| v.is_finite()) {
         return None;
     }
     let (wf, hf) = (resolution[0] as f32, resolution[1] as f32);
-    let cx0 = x0.clamp(0.0, wf);
-    let cx1 = x1.clamp(0.0, wf);
-    let cy0 = y0.clamp(0.0, hf);
-    let cy1 = y1.clamp(0.0, hf);
+    let (cx0, cx1, cy0, cy1) = (x0.clamp(0.0, wf), x1.clamp(0.0, wf), y0.clamp(0.0, hf), y1.clamp(0.0, hf));
     if cx1 <= cx0 || cy1 <= cy0 {
         return None;
     }
-    let nx0 = (cx0 / wf).clamp(0.0, 1.0);
-    let nx1 = (cx1 / wf).clamp(0.0, 1.0);
-    let ny0 = (cy0 / hf).clamp(0.0, 1.0);
-    let ny1 = (cy1 / hf).clamp(0.0, 1.0);
-    let w = nx1 - nx0;
-    let h = ny1 - ny0;
-    if w <= 0.0 || h <= 0.0 {
-        return None;
-    }
-    Some(FrameBox { class_id, cx: (nx0 + nx1) * 0.5, cy: (ny0 + ny1) * 0.5, w, h })
+    FrameBox::from_xyxy(
+        class_id,
+        (cx0 / wf).clamp(0.0, 1.0),
+        (cy0 / hf).clamp(0.0, 1.0),
+        (cx1 / wf).clamp(0.0, 1.0),
+        (cy1 / hf).clamp(0.0, 1.0),
+    )
 }
 
 /// Converts active visible [`EntityState`]s into exact clamped normalized [`FrameBox`]es.
@@ -245,69 +233,52 @@ pub fn render_object_mask(boxes: &[FrameBox], width: usize, height: usize, feath
     let (wf, hf) = (width as f32, height as f32);
 
     for b in boxes {
-        if !b.cx.is_finite()
-            || !b.cy.is_finite()
-            || !b.w.is_finite()
-            || !b.h.is_finite()
-            || b.w <= 0.0
-            || b.h <= 0.0
-        {
+        if !([b.cx, b.cy, b.w, b.h].iter().all(|v| v.is_finite()) && b.w > 0.0 && b.h > 0.0) {
             continue;
         }
-        let x0 = ((b.cx - b.w * 0.5) * wf).clamp(0.0, wf);
-        let x1 = ((b.cx + b.w * 0.5) * wf).clamp(0.0, wf);
-        let y0 = ((b.cy - b.h * 0.5) * hf).clamp(0.0, hf);
-        let y1 = ((b.cy + b.h * 0.5) * hf).clamp(0.0, hf);
+        let (x0, x1) = (((b.cx - b.w * 0.5) * wf).clamp(0.0, wf), ((b.cx + b.w * 0.5) * wf).clamp(0.0, wf));
+        let (y0, y1) = (((b.cy - b.h * 0.5) * hf).clamp(0.0, hf), ((b.cy + b.h * 0.5) * hf).clamp(0.0, hf));
         if x1 <= x0 || y1 <= y0 {
             continue;
         }
-        let px0 = ((x0 - feather).floor().max(0.0) as usize).min(width);
-        let px1 = ((x1 + feather).ceil().clamp(0.0, wf) as usize).min(width);
-        let py0 = ((y0 - feather).floor().max(0.0) as usize).min(height);
-        let py1 = ((y1 + feather).ceil().clamp(0.0, hf) as usize).min(height);
+        let (px0, px1) = (
+            ((x0 - feather).floor().max(0.0) as usize).min(width),
+            ((x1 + feather).ceil().clamp(0.0, wf) as usize).min(width),
+        );
+        let (py0, py1) = (
+            ((y0 - feather).floor().max(0.0) as usize).min(height),
+            ((y1 + feather).ceil().clamp(0.0, hf) as usize).min(height),
+        );
 
-        for py in py0..py1 {
-            let cy_px = py as f32 + 0.5;
-            let dy = if cy_px < y0 {
-                y0 - cy_px
-            } else if cy_px > y1 {
-                cy_px - y1
+        let axis_dist = |p: f32, lo: f32, hi: f32| {
+            if p < lo {
+                lo - p
+            } else if p > hi {
+                p - hi
             } else {
                 0.0
-            };
+            }
+        };
+        for py in py0..py1 {
+            let dy = axis_dist(py as f32 + 0.5, y0, y1);
             let dy2 = dy * dy;
             if dy > 0.0 && dy2 >= feather2 {
                 continue;
             }
-            let row = &mut mask[py * width..py * width + width];
-            for (px, slot) in row.iter_mut().enumerate().take(px1).skip(px0) {
+            for (px, slot) in mask[py * width..(py + 1) * width].iter_mut().enumerate().take(px1).skip(px0) {
                 if *slot >= 1.0 {
                     continue;
                 }
-                let cx_px = px as f32 + 0.5;
-                let dx = if cx_px < x0 {
-                    x0 - cx_px
-                } else if cx_px > x1 {
-                    cx_px - x1
-                } else {
-                    0.0
-                };
+                let dx = axis_dist(px as f32 + 0.5, x0, x1);
                 let val = if dx == 0.0 && dy == 0.0 {
                     1.0
-                } else if feather > 0.0 {
-                    let d2 = dx * dx + dy2;
-                    if d2 < feather2 {
-                        let t = (1.0 - d2.sqrt() * inv_feather).clamp(0.0, 1.0);
-                        t * t
-                    } else {
-                        0.0
-                    }
+                } else if feather > 0.0 && dx * dx + dy2 < feather2 {
+                    let t = (1.0 - (dx * dx + dy2).sqrt() * inv_feather).clamp(0.0, 1.0);
+                    t * t
                 } else {
                     0.0
                 };
-                if val > *slot {
-                    *slot = val;
-                }
+                *slot = slot.max(val);
             }
         }
     }
@@ -362,15 +333,45 @@ pub struct WorldBoxSidecar {
 }
 
 impl WorldBoxSidecar {
+    /// Builds a validated per-episode slice table aligned 1:1 with `ds`, checking unique episode IDs and frame counts.
+    pub(crate) fn align_to_dataset<'a>(
+        &'a self,
+        ds: &dyn crate::world::dataset::WorldDataset,
+        split_ctx: Option<&str>,
+    ) -> Result<Vec<&'a [Vec<FrameBox>]>> {
+        let split_tag = split_ctx.map_or_else(String::new, |s| format!(" split {s:?}"));
+        let for_split = split_ctx.map_or_else(String::new, |s| format!(" for split {s:?}"));
+        let mut seen_ids = HashSet::with_capacity(ds.len());
+        let mut by_ep = Vec::with_capacity(ds.len());
+        for ep in 0..ds.len() {
+            let ep_id = ds.episode_id(ep);
+            if !seen_ids.insert(ep_id) {
+                bail_fmt!("world dataset{split_tag} contains duplicate episode id {ep_id:?}");
+            }
+            let ep_len = ds.episode_len(ep);
+            let frames = self.episodes.get(ep_id).ok_or_else(|| {
+                DataError::Format(format!("world box sidecar{for_split} is missing episode {ep_id:?}"))
+            })?;
+            if frames.len() != ep_len {
+                bail_fmt!(
+                    "world box sidecar episode {ep_id:?} has {} frames, expected {ep_len}",
+                    frames.len()
+                );
+            }
+            by_ep.push(frames.as_slice());
+        }
+        Ok(by_ep)
+    }
+
     /// Validates class names, class id bounds, and finite normalized coordinates for every box.
     pub fn validate(&self) -> Result<()> {
         let mut seen = HashSet::with_capacity(self.classes.len());
         for (i, c) in self.classes.iter().enumerate() {
             if c.trim().is_empty() {
-                return Err(DataError::Format(format!("world box sidecar class {i} has an empty name")));
+                bail_fmt!("world box sidecar class {i} has an empty name");
             }
             if !seen.insert(c.as_str()) {
-                return Err(DataError::Format(format!("world box sidecar lists duplicate class {c:?}")));
+                bail_fmt!("world box sidecar lists duplicate class {c:?}");
             }
         }
         let nc = self.classes.len();
@@ -378,31 +379,24 @@ impl WorldBoxSidecar {
         for (ep_id, frames) in &self.episodes {
             for (fi, boxes) in frames.iter().enumerate() {
                 for (bi, b) in boxes.iter().enumerate() {
+                    let ctx = |msg: String| {
+                        DataError::Format(format!(
+                            "world box sidecar episode {ep_id:?} frame {fi} box {bi}: {msg}"
+                        ))
+                    };
                     if (b.class_id as usize) >= nc {
-                        return Err(DataError::Format(format!(
-                            "world box sidecar episode {ep_id:?} frame {fi} box {bi}: class_id {} out of range for {nc} classes",
-                            b.class_id
-                        )));
+                        return Err(ctx(format!("class_id {} out of range for {nc} classes", b.class_id)));
                     }
-                    if !(b.cx.is_finite() && b.cy.is_finite() && b.w.is_finite() && b.h.is_finite()) {
-                        return Err(DataError::Format(format!(
-                            "world box sidecar episode {ep_id:?} frame {fi} box {bi}: non-finite coordinates"
-                        )));
+                    if ![b.cx, b.cy, b.w, b.h].iter().all(|v| v.is_finite()) {
+                        return Err(ctx("non-finite coordinates".into()));
                     }
                     if b.w <= 0.0 || b.h <= 0.0 || b.w > 1.0 + SLACK || b.h > 1.0 + SLACK {
-                        return Err(DataError::Format(format!(
-                            "world box sidecar episode {ep_id:?} frame {fi} box {bi}: invalid box size ({}, {})",
-                            b.w, b.h
-                        )));
+                        return Err(ctx(format!("invalid box size ({}, {})", b.w, b.h)));
                     }
-                    let x0 = b.cx - b.w * 0.5;
-                    let x1 = b.cx + b.w * 0.5;
-                    let y0 = b.cy - b.h * 0.5;
-                    let y1 = b.cy + b.h * 0.5;
+                    let (x0, x1, y0, y1) =
+                        (b.cx - b.w * 0.5, b.cx + b.w * 0.5, b.cy - b.h * 0.5, b.cy + b.h * 0.5);
                     if x0 < -SLACK || y0 < -SLACK || x1 > 1.0 + SLACK || y1 > 1.0 + SLACK {
-                        return Err(DataError::Format(format!(
-                            "world box sidecar episode {ep_id:?} frame {fi} box {bi}: normalized coordinates out of [0, 1]"
-                        )));
+                        return Err(ctx("normalized coordinates out of [0, 1]".into()));
                     }
                 }
             }
@@ -416,9 +410,7 @@ pub(crate) fn parse_split_name(split: &str) -> Result<Split> {
         "train" => Ok(Split::Train),
         "val" => Ok(Split::Val),
         "test" => Ok(Split::Test),
-        _ => Err(DataError::Config(format!(
-            "invalid world split {split:?}; expected \"train\", \"val\", or \"test\""
-        ))),
+        _ => bail_cfg!("invalid world split {split:?}; expected \"train\", \"val\", or \"test\""),
     }
 }
 
@@ -448,7 +440,7 @@ pub(crate) fn resolve_contained_sidecar(
     root: &Path,
     sidecar_path: &Path,
 ) -> Result<Option<(PathBuf, std::fs::Metadata)>> {
-    crate::guard::check(sidecar_path).map_err(|e| DataError::io(sidecar_path, e))?;
+    guard_io(sidecar_path)?;
     match std::fs::symlink_metadata(sidecar_path) {
         Ok(_) => {}
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
@@ -457,19 +449,19 @@ pub(crate) fn resolve_contained_sidecar(
     let canon_root = std::fs::canonicalize(root).map_err(|e| DataError::io(root, e))?;
     let canon_path = std::fs::canonicalize(sidecar_path).map_err(|e| DataError::io(sidecar_path, e))?;
     if !canon_path.starts_with(&canon_root) || canon_path == canon_root {
-        return Err(DataError::Config(format!(
+        bail_cfg!(
             "refusing to read box sidecar outside dataset root {}: {} resolves outside root",
             crate::paths::shown(root),
             crate::paths::shown(sidecar_path),
-        )));
+        );
     }
-    crate::guard::check(&canon_path).map_err(|e| DataError::io(&canon_path, e))?;
+    guard_io(&canon_path)?;
     let meta = std::fs::metadata(&canon_path).map_err(|e| DataError::io(&canon_path, e))?;
     Ok(Some((canon_path, meta)))
 }
 
 pub(crate) fn load_world_boxes_from_path(path: &Path) -> Result<WorldBoxSidecar> {
-    crate::guard::check(path).map_err(|e| DataError::io(path, e))?;
+    guard_io(path)?;
     let bytes = std::fs::read(path).map_err(|e| DataError::io(path, e))?;
     let sidecar: WorldBoxSidecar = serde_json::from_slice(&bytes).map_err(|e| {
         DataError::Format(format!("{}: invalid world box sidecar JSON: {e}", crate::paths::shown(path)))
@@ -493,30 +485,19 @@ mod tests {
 
     #[test]
     fn map_resize_center_crop_clips_and_drops_outside_boxes() {
-        // 128x64 -> 64x64 CenterCrop keeps central x in [32..96] -> normalized x in [0.25..0.75].
-        let centered = FrameBox { class_id: 0, cx: 0.5, cy: 0.5, w: 0.25, h: 0.5 };
-        let mapped_c = centered.map_resize([128, 64], [64, 64], ResizeMode::CenterCrop).unwrap();
-        assert!((mapped_c.cx - 0.5).abs() < 1e-5);
-        assert!((mapped_c.cy - 0.5).abs() < 1e-5);
-        assert!((mapped_c.w - 0.5).abs() < 1e-5);
-        assert!((mapped_c.h - 0.5).abs() < 1e-5);
-
-        // Box spanning x in [0.15..0.35] is partially clipped to [0.25..0.35] -> [0.0..0.2] in 64x64.
-        let partial = FrameBox { class_id: 1, cx: 0.25, cy: 0.5, w: 0.2, h: 0.25 };
-        let mapped_p = partial.map_resize([128, 64], [64, 64], ResizeMode::CenterCrop).unwrap();
-        assert_eq!(mapped_p.class_id, 1);
-        assert!((mapped_p.cx - 0.1).abs() < 1e-5, "got {mapped_p:?}");
-        assert!((mapped_p.w - 0.2).abs() < 1e-5, "got {mapped_p:?}");
-        assert!((mapped_p.cy - 0.5).abs() < 1e-5);
-        assert!((mapped_p.h - 0.25).abs() < 1e-5);
-
-        // Box completely inside cropped-out left strip [0.0..0.2] -> None.
-        let cropped_out_left = FrameBox { class_id: 2, cx: 0.1, cy: 0.5, w: 0.15, h: 0.2 };
-        assert!(cropped_out_left.map_resize([128, 64], [64, 64], ResizeMode::CenterCrop).is_none());
-
-        // Box completely inside cropped-out right strip [0.8..1.0] -> None.
-        let cropped_out_right = FrameBox { class_id: 2, cx: 0.9, cy: 0.5, w: 0.15, h: 0.2 };
-        assert!(cropped_out_right.map_resize([128, 64], [64, 64], ResizeMode::CenterCrop).is_none());
+        let map = |class_id, cx, cy, w, h| {
+            FrameBox { class_id, cx, cy, w, h }.map_resize([128, 64], [64, 64], ResizeMode::CenterCrop)
+        };
+        let near = |b: FrameBox, [cx, cy, w, h]: [f32; 4]| {
+            (b.cx - cx).abs() < 1e-5
+                && (b.cy - cy).abs() < 1e-5
+                && (b.w - w).abs() < 1e-5
+                && (b.h - h).abs() < 1e-5
+        };
+        assert!(near(map(0, 0.5, 0.5, 0.25, 0.5).unwrap(), [0.5, 0.5, 0.5, 0.5]));
+        let partial = map(1, 0.25, 0.5, 0.2, 0.25).unwrap();
+        assert!(partial.class_id == 1 && near(partial, [0.1, 0.5, 0.2, 0.25]));
+        assert!(map(2, 0.1, 0.5, 0.15, 0.2).is_none() && map(2, 0.9, 0.5, 0.15, 0.2).is_none());
     }
 
     #[test]
@@ -524,33 +505,26 @@ mod tests {
         let root_dir = folo_test_support::TestDir::new("world-boxes-contain-root");
         let outside_dir = folo_test_support::TestDir::new("world-boxes-contain-out");
         let outside_file = outside_dir.path().join("secret_boxes.json");
-        std::fs::write(&outside_file, r#"{"classes":["a"],"episodes":{}}"#).unwrap();
-
-        // Direct outside path and parent-traversal path must both be rejected cleanly.
-        let err_abs = resolve_contained_sidecar(root_dir.path(), &outside_file).unwrap_err().to_string();
-        assert!(err_abs.contains("outside"), "unexpected error: {err_abs}");
-
+        let body = r#"{"classes":["a"],"episodes":{}}"#;
+        std::fs::write(&outside_file, body).unwrap();
         let rel_escape = root_dir
             .path()
             .join("..")
             .join(outside_dir.path().file_name().unwrap())
             .join("secret_boxes.json");
-        let err_rel = resolve_contained_sidecar(root_dir.path(), &rel_escape).unwrap_err().to_string();
-        assert!(err_rel.contains("outside"), "unexpected error: {err_rel}");
-
-        // Nonexistent sidecar inside root returns Ok(None).
+        for bad in [&outside_file, &rel_escape] {
+            assert!(
+                resolve_contained_sidecar(root_dir.path(), bad).unwrap_err().to_string().contains("outside")
+            );
+        }
         assert!(
             resolve_contained_sidecar(root_dir.path(), &root_dir.path().join("train_boxes.json"))
                 .unwrap()
                 .is_none()
         );
-
-        // Real regular sidecar strictly inside root succeeds.
         let inside_file = root_dir.path().join("train_boxes.json");
-        std::fs::write(&inside_file, r#"{"classes":["a"],"episodes":{}}"#).unwrap();
-        let (canon, meta) =
-            resolve_contained_sidecar(root_dir.path(), &inside_file).unwrap().expect("contained file");
-        assert!(meta.is_file());
-        assert!(canon.starts_with(std::fs::canonicalize(root_dir.path()).unwrap()));
+        std::fs::write(&inside_file, body).unwrap();
+        let (canon, meta) = resolve_contained_sidecar(root_dir.path(), &inside_file).unwrap().unwrap();
+        assert!(meta.is_file() && canon.starts_with(std::fs::canonicalize(root_dir.path()).unwrap()));
     }
 }

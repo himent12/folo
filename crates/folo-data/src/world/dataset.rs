@@ -7,6 +7,7 @@ use crate::world::boxes::{WorldBoxSidecar, load_world_boxes};
 use crate::world::manifest::{FrameCodec, WorldManifest, WorldStorage, locate_world};
 use crate::world::shard::FepShard;
 use crate::world::types::{Action, ActionSpace, DoneFlag};
+use crate::world::{bail_fmt, guard_io, strip_bom};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -185,59 +186,77 @@ impl WorldSplitDataset {
     }
 }
 
+/// Implements the 6 metadata forwarding getters of [`WorldDataset`].
+macro_rules! impl_world_dataset_meta {
+    (fields) => {
+        fn split(&self) -> Split {
+            self.split
+        }
+        fn action_space(&self) -> &ActionSpace {
+            &self.action_space
+        }
+        fn fps(&self) -> f32 {
+            self.fps
+        }
+        fn resolution(&self) -> [u32; 2] {
+            self.resolution
+        }
+        fn has_rewards(&self) -> bool {
+            self.has_rewards
+        }
+        fn has_dones(&self) -> bool {
+            self.has_dones
+        }
+    };
+    (delegate |$s:ident| $target:expr) => {
+        fn split(&$s) -> Split {
+            ($target).split()
+        }
+        fn action_space(&$s) -> &ActionSpace {
+            ($target).action_space()
+        }
+        fn fps(&$s) -> f32 {
+            ($target).fps()
+        }
+        fn resolution(&$s) -> [u32; 2] {
+            ($target).resolution()
+        }
+        fn has_rewards(&$s) -> bool {
+            ($target).has_rewards()
+        }
+        fn has_dones(&$s) -> bool {
+            ($target).has_dones()
+        }
+    };
+}
+pub(crate) use impl_world_dataset_meta;
+
 impl WorldDataset for WorldSplitDataset {
+    impl_world_dataset_meta!(fields);
     fn len(&self) -> usize {
         match &self.backing {
             SplitBacking::Packed { episodes, .. } => episodes.len(),
             SplitBacking::Frames { episodes } => episodes.len(),
         }
     }
-
-    fn split(&self) -> Split {
-        self.split
-    }
-
-    fn action_space(&self) -> &ActionSpace {
-        &self.action_space
-    }
-
-    fn fps(&self) -> f32 {
-        self.fps
-    }
-
-    fn resolution(&self) -> [u32; 2] {
-        self.resolution
-    }
-
-    fn has_rewards(&self) -> bool {
-        self.has_rewards
-    }
-
-    fn has_dones(&self) -> bool {
-        self.has_dones
-    }
-
     fn episode_len(&self, ep: usize) -> usize {
         match &self.backing {
             SplitBacking::Packed { episodes, .. } => episodes[ep].num_frames,
             SplitBacking::Frames { episodes } => episodes[ep].frame_paths.len(),
         }
     }
-
     fn episode_id(&self, ep: usize) -> &str {
         match &self.backing {
             SplitBacking::Packed { episodes, .. } => &episodes[ep].id,
             SplitBacking::Frames { episodes } => &episodes[ep].id,
         }
     }
-
     fn episode_resolution(&self, ep: usize) -> [u32; 2] {
         match &self.backing {
             SplitBacking::Packed { episodes, .. } => episodes[ep].resolution,
             SplitBacking::Frames { episodes } => episodes[ep].resolution,
         }
     }
-
     fn get_frame(&self, ep: usize, frame: usize) -> Result<Image> {
         match &self.backing {
             SplitBacking::Packed { shards, episodes, .. } => {
@@ -245,37 +264,27 @@ impl WorldDataset for WorldSplitDataset {
                 shards[e.shard_idx].decode_frame(e.local_idx, frame)
             }
             SplitBacking::Frames { episodes } => {
-                let e = get_checked(episodes, ep)?;
-                let p = get_checked(&e.frame_paths, frame)?;
-                guard(p)?;
+                let p = get_checked(&get_checked(episodes, ep)?.frame_paths, frame)?;
+                guard_io(p)?;
                 read_image(p)
             }
         }
     }
-
     fn get_raw_rgb24(&self, ep: usize, frame: usize) -> Option<&[u8]> {
-        if self.codec != FrameCodec::RawRgb24 {
-            return None;
-        }
-        match &self.backing {
-            SplitBacking::Packed { shards, episodes, .. } => {
-                let e = episodes.get(ep)?;
-                shards[e.shard_idx].frame_bytes(e.local_idx, frame).ok()
-            }
-            SplitBacking::Frames { .. } => None,
-        }
+        let SplitBacking::Packed { shards, episodes, .. } = &self.backing else { return None };
+        let e = (self.codec == FrameCodec::RawRgb24).then(|| episodes.get(ep)).flatten()?;
+        shards[e.shard_idx].frame_bytes(e.local_idx, frame).ok()
     }
-
     fn get_transitions(&self, ep: usize) -> Result<EpisodeTransitions> {
         match &self.backing {
             SplitBacking::Packed { shards, episodes, .. } => {
                 let e = get_checked(episodes, ep)?;
-                let block = shards[e.shard_idx].episode(e.local_idx)?;
+                let b = shards[e.shard_idx].episode(e.local_idx)?;
                 Ok(EpisodeTransitions {
-                    actions_discrete: block.discrete_actions()?,
-                    actions_continuous: block.continuous_actions()?,
-                    rewards: block.rewards()?,
-                    dones: block.dones()?,
+                    actions_discrete: b.discrete_actions()?,
+                    actions_continuous: b.continuous_actions()?,
+                    rewards: b.rewards()?,
+                    dones: b.dones()?,
                 })
             }
             SplitBacking::Frames { episodes } => {
@@ -290,22 +299,20 @@ impl WorldDataset for WorldSplitDataset {
             }
         }
     }
-
     fn get_meta_json(&self, ep: usize) -> Result<Option<String>> {
         match &self.backing {
             SplitBacking::Packed { shards, episodes, .. } => {
                 let e = get_checked(episodes, ep)?;
-                let block = shards[e.shard_idx].episode(e.local_idx)?;
-                Ok((!block.meta_json.is_empty()).then(|| block.meta_json.to_string()))
+                let b = shards[e.shard_idx].episode(e.local_idx)?;
+                Ok((!b.meta_json.is_empty()).then(|| b.meta_json.to_string()))
             }
             SplitBacking::Frames { episodes } => {
                 let Some(p) = &get_checked(episodes, ep)?.meta_path else { return Ok(None) };
-                guard(p)?;
+                guard_io(p)?;
                 Ok(Some(std::fs::read_to_string(p).map_err(|err| DataError::io(p, err))?))
             }
         }
     }
-
     fn load_boxes(&self) -> Result<Option<WorldBoxSidecar>> {
         WorldSplitDataset::load_boxes(self)
     }
@@ -393,37 +400,22 @@ pub(crate) fn validate_shard_header(
     manifest: &WorldManifest,
     path: &Path,
 ) -> Result<()> {
+    let shown = crate::paths::shown(path);
     if hdr.codec != manifest.codec {
-        return Err(DataError::Format(format!(
-            "shard {} codec {:?} disagrees with world.yaml {:?}",
-            crate::paths::shown(path),
-            hdr.codec,
-            manifest.codec
-        )));
+        bail_fmt!("shard {shown} codec {:?} disagrees with world.yaml {:?}", hdr.codec, manifest.codec);
     }
     if hdr.continuous_actions != manifest.action_space.is_continuous()
         || hdr.action_dim as usize != manifest.action_space.size()
     {
-        return Err(DataError::Format(format!(
-            "shard {} action space disagrees with world.yaml",
-            crate::paths::shown(path)
-        )));
+        bail_fmt!("shard {shown} action space disagrees with world.yaml");
     }
-    if hdr.has_rewards != manifest.has_rewards {
-        return Err(DataError::Format(format!(
-            "shard {} has_rewards={} disagrees with world.yaml has_rewards={}",
-            crate::paths::shown(path),
-            hdr.has_rewards,
-            manifest.has_rewards
-        )));
-    }
-    if hdr.has_dones != manifest.has_dones {
-        return Err(DataError::Format(format!(
-            "shard {} has_dones={} disagrees with world.yaml has_dones={}",
-            crate::paths::shown(path),
-            hdr.has_dones,
-            manifest.has_dones
-        )));
+    for (name, got, want) in [
+        ("has_rewards", hdr.has_rewards, manifest.has_rewards),
+        ("has_dones", hdr.has_dones, manifest.has_dones),
+    ] {
+        if got != want {
+            bail_fmt!("shard {shown} {name}={got} disagrees with world.yaml {name}={want}");
+        }
     }
     Ok(())
 }
@@ -466,6 +458,16 @@ fn load_packed_split(
     ))
 }
 
+pub(crate) fn sorted_frame_images(frames_dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(frames_dir)
+        .map_err(|e| DataError::io(frames_dir, e))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_file() && is_image_path(p))
+        .collect();
+    paths.sort();
+    Ok(paths)
+}
+
 fn load_frames_split(
     root: &Path,
     split: Split,
@@ -476,7 +478,7 @@ fn load_frames_split(
     let mut episodes = Vec::new();
     for rel in rels {
         let dir = root.join(rel);
-        guard(&dir)?;
+        guard_io(&dir)?;
         sources.push(dir.clone());
         if !dir.is_dir() {
             return Err(DataError::io(
@@ -484,8 +486,8 @@ fn load_frames_split(
                 std::io::Error::new(std::io::ErrorKind::NotFound, "split directory does not exist"),
             ));
         }
-        if dir.join("frames").is_dir() && dir.join("steps.jsonl").is_file() {
-            episodes.push(scan_frames_episode(&dir, manifest)?);
+        let ep_dirs = if dir.join("frames").is_dir() && dir.join("steps.jsonl").is_file() {
+            vec![dir]
         } else {
             let mut subdirs: Vec<PathBuf> = std::fs::read_dir(&dir)
                 .map_err(|e| DataError::io(&dir, e))?
@@ -493,9 +495,10 @@ fn load_frames_split(
                 .filter(|p| p.is_dir())
                 .collect();
             subdirs.sort();
-            for ep_dir in subdirs {
-                episodes.push(scan_frames_episode(&ep_dir, manifest)?);
-            }
+            subdirs
+        };
+        for ep_dir in ep_dirs {
+            episodes.push(scan_frames_episode(&ep_dir, manifest)?);
         }
     }
     Ok(WorldSplitDataset::from_manifest(
@@ -507,7 +510,7 @@ fn load_frames_split(
 }
 
 pub(crate) fn scan_frames_episode(ep_dir: &Path, manifest: &WorldManifest) -> Result<FramesEpisodeEntry> {
-    guard(ep_dir)?;
+    guard_io(ep_dir)?;
     let id = ep_dir
         .file_name()
         .and_then(|s| s.to_str())
@@ -516,32 +519,18 @@ pub(crate) fn scan_frames_episode(ep_dir: &Path, manifest: &WorldManifest) -> Re
         })?
         .to_string();
     let frames_dir = ep_dir.join("frames");
-    guard(&frames_dir)?;
+    guard_io(&frames_dir)?;
     if !frames_dir.is_dir() {
-        return Err(DataError::Format(format!(
-            "episode {id} is missing frames/ directory at {}",
-            crate::paths::shown(&frames_dir)
-        )));
+        bail_fmt!("episode {id} is missing frames/ directory at {}", crate::paths::shown(&frames_dir));
     }
-    let mut frame_paths: Vec<PathBuf> = std::fs::read_dir(&frames_dir)
-        .map_err(|e| DataError::io(&frames_dir, e))?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.is_file() && is_image_path(p))
-        .collect();
-    frame_paths.sort();
+    let frame_paths = sorted_frame_images(&frames_dir)?;
     if frame_paths.len() < 2 {
-        return Err(DataError::Format(format!(
-            "episode {id} has {} frames (need at least 2)",
-            frame_paths.len()
-        )));
+        bail_fmt!("episode {id} has {} frames (need at least 2)", frame_paths.len());
     }
     let steps_path = ep_dir.join("steps.jsonl");
-    guard(&steps_path)?;
+    guard_io(&steps_path)?;
     if !steps_path.is_file() {
-        return Err(DataError::Format(format!(
-            "episode {id} is missing steps.jsonl at {}",
-            crate::paths::shown(&steps_path)
-        )));
+        bail_fmt!("episode {id} is missing steps.jsonl at {}", crate::paths::shown(&steps_path));
     }
     let _ = parse_steps_jsonl(
         &steps_path,
@@ -551,15 +540,15 @@ pub(crate) fn scan_frames_episode(ep_dir: &Path, manifest: &WorldManifest) -> Re
         manifest.has_dones,
     )?;
     for f in &frame_paths {
-        guard(f)?;
+        guard_io(f)?;
     }
     let (w, h) = probe_size(&frame_paths[0])?;
-    let mut total_bytes = std::fs::metadata(&steps_path).map_or(0, |m| m.len())
-        + frame_paths.iter().map(|f| std::fs::metadata(f).map_or(0, |m| m.len())).sum::<u64>();
+    let file_len = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
+    let mut total_bytes = file_len(&steps_path) + frame_paths.iter().map(|f| file_len(f)).sum::<u64>();
     let meta_candidate = ep_dir.join("meta.json");
     let meta_path = if meta_candidate.is_file() {
-        guard(&meta_candidate)?;
-        total_bytes += std::fs::metadata(&meta_candidate).map_or(0, |m| m.len());
+        guard_io(&meta_candidate)?;
+        total_bytes += file_len(&meta_candidate);
         Some(meta_candidate)
     } else {
         None
@@ -584,48 +573,39 @@ pub(crate) fn parse_steps_jsonl(
     has_rewards: bool,
     has_dones: bool,
 ) -> Result<EpisodeTransitions> {
-    crate::guard::check(path).map_err(|e| DataError::io(path, e))?;
+    guard_io(path)?;
     let text = std::fs::read_to_string(path).map_err(|e| DataError::io(path, e))?;
-    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    let lines: Vec<&str> = strip_bom(&text).lines().filter(|l| !l.trim().is_empty()).collect();
     if lines.len() != expected_transitions {
-        return Err(DataError::Format(format!(
+        bail_fmt!(
             "{}: expected {expected_transitions} transitions for {} frames, got {}",
             crate::paths::shown(path),
             expected_transitions + 1,
             lines.len()
-        )));
+        );
     }
     let mut actions_discrete = if space.is_discrete() { Vec::with_capacity(lines.len()) } else { Vec::new() };
     let mut actions_continuous =
         if space.is_continuous() { Vec::with_capacity(lines.len() * space.size()) } else { Vec::new() };
     let mut rewards = has_rewards.then(|| Vec::with_capacity(lines.len()));
     let mut dones = has_dones.then(|| Vec::with_capacity(lines.len()));
+    let lbl = |line, message: String| DataError::Label { path: path.to_path_buf(), line, message };
     for (idx, line) in lines.iter().enumerate() {
-        let parsed: StepJsonLine = serde_json::from_str(line).map_err(|e| DataError::Label {
-            path: path.to_path_buf(),
-            line: idx + 1,
-            message: format!("invalid step JSON: {e}"),
-        })?;
+        let ln = idx + 1;
+        let parsed: StepJsonLine =
+            serde_json::from_str(line).map_err(|e| lbl(ln, format!("invalid step JSON: {e}")))?;
         match (space, parsed.action) {
             (ActionSpace::Discrete { .. }, Action::Discrete(a)) => actions_discrete.push(a),
             (ActionSpace::Continuous { dim, .. }, Action::Continuous(vals)) => {
                 if vals.len() != *dim {
-                    return Err(DataError::Label {
-                        path: path.to_path_buf(),
-                        line: idx + 1,
-                        message: format!("continuous action length {} != expected dim {dim}", vals.len()),
-                    });
+                    return Err(lbl(
+                        ln,
+                        format!("continuous action length {} != expected dim {dim}", vals.len()),
+                    ));
                 }
                 actions_continuous.extend_from_slice(&vals);
             }
-            _ => {
-                return Err(DataError::Label {
-                    path: path.to_path_buf(),
-                    line: idx + 1,
-                    message: "action kind does not match world.yaml action_space".into(),
-                });
-            }
+            _ => return Err(lbl(ln, "action kind does not match world.yaml action_space".into())),
         }
         if let Some(ref mut rvec) = rewards {
             rvec.push(parsed.reward.unwrap_or(0.0));
@@ -670,26 +650,9 @@ pub struct InMemoryWorldDataset {
 }
 
 impl WorldDataset for InMemoryWorldDataset {
+    impl_world_dataset_meta!(fields);
     fn len(&self) -> usize {
         self.episodes.len()
-    }
-    fn split(&self) -> Split {
-        self.split
-    }
-    fn action_space(&self) -> &ActionSpace {
-        &self.action_space
-    }
-    fn fps(&self) -> f32 {
-        self.fps
-    }
-    fn resolution(&self) -> [u32; 2] {
-        self.resolution
-    }
-    fn has_rewards(&self) -> bool {
-        self.has_rewards
-    }
-    fn has_dones(&self) -> bool {
-        self.has_dones
     }
     fn episode_len(&self, ep: usize) -> usize {
         self.episodes[ep].frames.len()
@@ -714,10 +677,6 @@ impl WorldDataset for InMemoryWorldDataset {
     fn get_meta_json(&self, ep: usize) -> Result<Option<String>> {
         Ok(get_checked(&self.episodes, ep)?.meta_json.clone())
     }
-}
-
-fn guard(path: &Path) -> Result<()> {
-    crate::guard::check(path).map_err(|e| DataError::io(path, e))
 }
 
 fn get_checked<T>(slice: &[T], index: usize) -> Result<&T> {

@@ -6,6 +6,7 @@ mod values;
 
 use crate::error::{DataError, Result};
 use crate::world::types::DoneFlag;
+use crate::world::{guard_io, strip_bom};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -157,11 +158,28 @@ pub(crate) struct ParsedLog {
     pub(crate) has_dones: bool,
 }
 
+impl ParsedLog {
+    pub(crate) fn with_records(&self, records: Vec<LogRecord>) -> Self {
+        Self { records, dim_names: self.dim_names.clone(), ..*self }
+    }
+}
+
+#[inline]
+pub(crate) fn combine_done_flags(base: DoneFlag, terminated: bool, truncated: bool) -> DoneFlag {
+    if terminated {
+        DoneFlag::Terminated
+    } else if truncated && base == DoneFlag::Running {
+        DoneFlag::Truncated
+    } else {
+        base
+    }
+}
+
 /// Parses an action log file (CSV or JSONL), honouring [`crate::guard::check`].
 pub(crate) fn parse_action_log(path: &Path, mapping: &ActionLogMapping) -> Result<ParsedLog> {
-    crate::guard::check(path).map_err(|e| DataError::io(path, e))?;
+    guard_io(path)?;
     let text = std::fs::read_to_string(path).map_err(|e| DataError::io(path, e))?;
-    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let text = strip_bom(&text);
     let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
     let first_non_ws = text.chars().find(|c| !c.is_whitespace());
     if ext == "jsonl" || ext == "ndjson" || first_non_ws == Some('{') {

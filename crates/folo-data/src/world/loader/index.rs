@@ -6,6 +6,7 @@ use crate::error::{DataError, Result};
 use crate::rng::Rng;
 use crate::world::boxes::FrameBox;
 use crate::world::dataset::WorldDataset;
+use crate::world::{bail_cfg, checked_rgb_bytes};
 
 /// Maximum supported rare-class window repeat factor (`1..=16`).
 const MAX_RARE_CLASS_OVERSAMPLE: usize = 16;
@@ -43,33 +44,44 @@ pub(super) struct WindowIndex {
     pub(super) action_dim: usize,
 }
 
+fn check_batch_alloc(factors: &[usize], what: &str) -> Result<()> {
+    let bytes = factors
+        .iter()
+        .try_fold(1usize, |acc, &n| acc.checked_mul(n))
+        .ok_or_else(|| DataError::Config(format!("sequence batch {what} allocation size overflows usize")))?;
+    if bytes > isize::MAX as usize {
+        bail_cfg!("sequence batch {what} allocation exceeds isize::MAX");
+    }
+    Ok(())
+}
+
 /// Validates `cfg` against `ds` before loading sidecars or allocating buffers.
 pub(super) fn validate_config(ds: &dyn WorldDataset, cfg: &SequenceLoaderConfig) -> Result<ValidatedLayout> {
     if cfg.batch_size == 0 {
-        return Err(DataError::Config("batch_size must be at least 1".into()));
+        bail_cfg!("batch_size must be at least 1");
     }
     if cfg.context_len == 0 || cfg.rollout_len == 0 {
-        return Err(DataError::Config("context_len and rollout_len must each be at least 1".into()));
+        bail_cfg!("context_len and rollout_len must each be at least 1");
     }
     if cfg.frame_stride == 0 {
-        return Err(DataError::Config("frame_stride must be at least 1".into()));
+        bail_cfg!("frame_stride must be at least 1");
     }
-    let check_bound = |name: &str, v: usize, max: usize| -> Result<()> {
+    for (name, v, max) in [
+        ("terminal_oversample", cfg.terminal_oversample, 64),
+        ("rare_class_oversample", cfg.rare_class_oversample, MAX_RARE_CLASS_OVERSAMPLE),
+    ] {
         if v == 0 || v > max {
-            return Err(DataError::Config(format!("{name} must be in 1..={max}, got {v}")));
+            bail_cfg!("{name} must be in 1..={max}, got {v}");
         }
-        Ok(())
-    };
-    check_bound("terminal_oversample", cfg.terminal_oversample, 64)?;
-    check_bound("rare_class_oversample", cfg.rare_class_oversample, MAX_RARE_CLASS_OVERSAMPLE)?;
+    }
     if cfg.size[0] == 0 || cfg.size[1] == 0 {
-        return Err(DataError::Config(format!("invalid target size {:?}", cfg.size)));
+        bail_cfg!("invalid target size {:?}", cfg.size);
     }
     if let Some(ref aug) = cfg.augment {
         aug.validate(ds.action_space())?;
     }
     if ds.is_empty() {
-        return Err(DataError::Config("world dataset split has zero episodes".into()));
+        bail_cfg!("world dataset split has zero episodes");
     }
     let stride = cfg.frame_stride;
     let t_len = cfg
@@ -83,34 +95,14 @@ pub(super) fn validate_config(ds: &dyn WorldDataset, cfg: &SequenceLoaderConfig)
         .rollout_len
         .checked_mul(stride)
         .ok_or_else(|| DataError::Config("rollout_len * frame_stride overflow".into()))?;
-    let frame_elems = (cfg.size[0] as usize)
-        .checked_mul(cfg.size[1] as usize)
-        .and_then(|p| p.checked_mul(3))
+    let frame_elems = checked_rgb_bytes(cfg.size[0], cfg.size[1])
         .ok_or_else(|| DataError::Config(format!("target size {:?} overflows frame buffer", cfg.size)))?;
     let elem_bytes = if cfg.u8_frames { 1usize } else { size_of::<f32>() };
-    let batch_bytes = cfg
-        .batch_size
-        .checked_mul(t_len)
-        .and_then(|n| n.checked_mul(frame_elems))
-        .and_then(|n| n.checked_mul(elem_bytes))
-        .ok_or_else(|| DataError::Config("sequence batch frame allocation size overflows usize".into()))?;
-    if batch_bytes > isize::MAX as usize {
-        return Err(DataError::Config("sequence batch frame allocation exceeds isize::MAX".into()));
-    }
+    check_batch_alloc(&[cfg.batch_size, t_len, frame_elems, elem_bytes], "frame")?;
     let continuous = ds.action_space().is_continuous();
     let action_dim = if continuous { ds.action_space().size() } else { 0 };
     if continuous {
-        let act_bytes = cfg
-            .batch_size
-            .checked_mul(t_len - 1)
-            .and_then(|n| n.checked_mul(action_dim))
-            .and_then(|n| n.checked_mul(size_of::<f32>()))
-            .ok_or_else(|| {
-                DataError::Config("sequence batch action allocation size overflows usize".into())
-            })?;
-        if act_bytes > isize::MAX as usize {
-            return Err(DataError::Config("sequence batch action allocation exceeds isize::MAX".into()));
-        }
+        check_batch_alloc(&[cfg.batch_size, t_len - 1, action_dim, size_of::<f32>()], "action")?;
     }
     Ok(ValidatedLayout { stride, min_c_unpadded, rollout_span, continuous, action_dim })
 }
@@ -253,9 +245,7 @@ pub(super) fn build_window_index(
                 };
                 let repeat = term_repeat.max(rare_repeat);
                 if all_windows.len().checked_add(repeat).is_none_or(|n| n > MAX_ALL_WINDOWS) {
-                    return Err(DataError::Config(format!(
-                        "expanded sequence window count exceeds maximum {MAX_ALL_WINDOWS}"
-                    )));
+                    bail_cfg!("expanded sequence window count exceeds maximum {MAX_ALL_WINDOWS}");
                 }
                 all_windows.extend(std::iter::repeat_n(WindowSpec { ep: r.ep, c_last }, repeat));
             }
@@ -266,10 +256,9 @@ pub(super) fn build_window_index(
         WindowSampling::UniformEpisodes => ep_ranges.len(),
     };
     if total_windows == 0 {
-        return Err(DataError::Config(
+        bail_cfg!(
             "no episodes are long enough to produce any sequence window with the requested context/rollout/stride"
-                .into(),
-        ));
+        );
     }
     Ok(WindowIndex { all_windows, ep_ranges, continuous: layout.continuous, action_dim: layout.action_dim })
 }

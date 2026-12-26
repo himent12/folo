@@ -12,6 +12,7 @@ pub use flip::infer_flip_action_map;
 pub use log::{ActionLogMapping, TimestampAlignMode, TimestampUnit};
 pub use video::{VideoImportConfig, chunk_episode_ranges, import_video_passive, import_video_with_log};
 
+use crate::dataset::{guarded_is_dir, guarded_is_file};
 use crate::error::{DataError, Result};
 use crate::image::is_image_path;
 use crate::world::augment::{FlipActionMap, ResizeMode};
@@ -21,6 +22,7 @@ use crate::world::import::log::{ParsedLog, parse_action_log};
 use crate::world::import::writer::{StagedEpisode, sanitize_episode_id, write_world_dataset_into};
 use crate::world::manifest::{FrameCodec, WorldManifest, WorldStorage};
 use crate::world::types::ActionSpace;
+use crate::world::{bail_cfg, bail_fmt, guard_io};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
@@ -86,37 +88,33 @@ impl WorldImportConfig {
     /// Validates importer settings.
     pub fn validate(&self) -> Result<()> {
         if !self.fps.is_finite() || self.fps <= 0.0 {
-            return Err(DataError::Config(format!("fps must be positive and finite, got {}", self.fps)));
+            bail_cfg!("fps must be positive and finite, got {}", self.fps);
         }
         if self.storage == WorldStorage::Frames && self.codec == FrameCodec::RawRgb24 {
-            return Err(DataError::Config(
-                "loose `frames` storage requires `png` or `jpeg` codec (use `packed` for `raw_rgb24`)".into(),
-            ));
+            bail_cfg!("loose `frames` storage requires `png` or `jpeg` codec (use `packed` for `raw_rgb24`)");
         }
         if !(1..=100).contains(&self.jpeg_quality) {
-            return Err(DataError::Config(format!(
-                "jpeg_quality must be in 1..=100, got {}",
-                self.jpeg_quality
-            )));
+            bail_cfg!("jpeg_quality must be in 1..=100, got {}", self.jpeg_quality);
         }
         if self.max_shard_bytes == 0 {
-            return Err(DataError::Config("max_shard_bytes must be > 0".into()));
+            bail_cfg!("max_shard_bytes must be > 0");
         }
         if let Some([w, h]) = self.target_size
             && (w == 0 || h == 0)
         {
-            return Err(DataError::Config(format!("target_size must be non-zero, got [{w}, {h}]")));
+            bail_cfg!("target_size must be non-zero, got [{w}, {h}]");
         }
         for (name, v) in [("val_fraction", self.val_fraction), ("test_fraction", self.test_fraction)] {
             if !v.is_finite() || !(0.0..=1.0).contains(&v) {
-                return Err(DataError::Config(format!("{name} must be in [0, 1], got {v}")));
+                bail_cfg!("{name} must be in [0, 1], got {v}");
             }
         }
         if self.val_fraction + self.test_fraction > 1.0 + 1e-5 {
-            return Err(DataError::Config(format!(
+            bail_cfg!(
                 "val_fraction ({}) + test_fraction ({}) must be <= 1.0",
-                self.val_fraction, self.test_fraction
-            )));
+                self.val_fraction,
+                self.test_fraction
+            );
         }
         if let Some(space) = &self.action_space {
             space.validate()?;
@@ -147,40 +145,27 @@ pub struct WorldImportReport {
 
 /// Natural numeric-aware comparator for filenames (`frame_2.png` < `frame_10.png`).
 pub(crate) fn natural_cmp(a: &str, b: &str) -> Ordering {
-    let (ab, bb) = (a.as_bytes(), b.as_bytes());
-    let (mut i, mut j) = (0usize, 0usize);
+    let ((ab, bb), (mut i, mut j)) = ((a.as_bytes(), b.as_bytes()), (0usize, 0usize));
+    fn digits<'a>(s: &'a [u8], idx: &mut usize) -> (&'a [u8], &'a [u8]) {
+        let start = *idx;
+        while *idx < s.len() && s[*idx].is_ascii_digit() {
+            *idx += 1;
+        }
+        let raw = &s[start..*idx];
+        (raw, &raw[raw.iter().position(|&c| c != b'0').unwrap_or(raw.len())..])
+    }
     while i < ab.len() && j < bb.len() {
-        if ab[i].is_ascii_digit() && bb[j].is_ascii_digit() {
-            let i0 = i;
-            while i < ab.len() && ab[i].is_ascii_digit() {
-                i += 1;
-            }
-            let j0 = j;
-            while j < bb.len() && bb[j].is_ascii_digit() {
-                j += 1;
-            }
-            let a_trim = &ab[i0..i];
-            let b_trim = &bb[j0..j];
-            let a_nz = a_trim.iter().position(|&c| c != b'0').unwrap_or(a_trim.len());
-            let b_nz = b_trim.iter().position(|&c| c != b'0').unwrap_or(b_trim.len());
-            let a_sig = &a_trim[a_nz..];
-            let b_sig = &b_trim[b_nz..];
-            let ord = a_sig.len().cmp(&b_sig.len()).then_with(|| a_sig.cmp(b_sig));
-            if ord != Ordering::Equal {
-                return ord;
-            }
-            // Break ties like "01" vs "1" deterministically by raw length.
-            let len_ord = a_trim.len().cmp(&b_trim.len());
-            if len_ord != Ordering::Equal {
-                return len_ord;
-            }
+        let ord = if ab[i].is_ascii_digit() && bb[j].is_ascii_digit() {
+            let ((ar, asig), (br, bsig)) = (digits(ab, &mut i), digits(bb, &mut j));
+            asig.len().cmp(&bsig.len()).then_with(|| asig.cmp(bsig)).then_with(|| ar.len().cmp(&br.len()))
         } else {
-            let ord = ab[i].cmp(&bb[j]);
-            if ord != Ordering::Equal {
-                return ord;
-            }
+            let o = ab[i].cmp(&bb[j]);
             i += 1;
             j += 1;
+            o
+        };
+        if ord != Ordering::Equal {
+            return ord;
         }
     }
     ab.len().cmp(&bb.len())
@@ -202,7 +187,7 @@ pub(crate) fn collect_image_files(dir: &Path) -> Result<Vec<PathBuf>> {
 }
 
 fn matching_paths(dir: &Path, include: impl Fn(&Path) -> bool) -> Result<Vec<PathBuf>> {
-    crate::guard::check(dir).map_err(|e| DataError::io(dir, e))?;
+    guard_io(dir)?;
     Ok(std::fs::read_dir(dir)
         .map_err(|e| DataError::io(dir, e))?
         .filter_map(|e| e.ok().map(|e| e.path()))
@@ -213,7 +198,7 @@ fn matching_paths(dir: &Path, include: impl Fn(&Path) -> bool) -> Result<Vec<Pat
 fn find_frames_dir_or_self(ep_dir: &Path) -> Result<Option<Vec<PathBuf>>> {
     for sub in ["frames", "images"] {
         let cand = ep_dir.join(sub);
-        if crate::guard::check(&cand).is_ok() && cand.is_dir() {
+        if guarded_is_dir(&cand) {
             let imgs = collect_image_files(&cand)?;
             if !imgs.is_empty() {
                 return Ok(Some(imgs));
@@ -221,7 +206,7 @@ fn find_frames_dir_or_self(ep_dir: &Path) -> Result<Option<Vec<PathBuf>>> {
         }
     }
     let direct = collect_image_files(ep_dir)?;
-    if !direct.is_empty() { Ok(Some(direct)) } else { Ok(None) }
+    Ok((!direct.is_empty()).then_some(direct))
 }
 
 const DEFAULT_LOG_NAMES: &[&str] = &[
@@ -238,7 +223,7 @@ const DEFAULT_LOG_NAMES: &[&str] = &[
 pub(crate) fn find_log_file(ep_dir: &Path, explicit: Option<&Path>) -> Result<Option<PathBuf>> {
     if let Some(p) = explicit {
         let resolved = if p.is_absolute() { p.to_path_buf() } else { ep_dir.join(p) };
-        crate::guard::check(&resolved).map_err(|e| DataError::io(&resolved, e))?;
+        guard_io(&resolved)?;
         if resolved.is_file() {
             return Ok(Some(resolved));
         }
@@ -247,11 +232,8 @@ pub(crate) fn find_log_file(ep_dir: &Path, explicit: Option<&Path>) -> Result<Op
             std::io::Error::new(std::io::ErrorKind::NotFound, "configured action log file not found"),
         ));
     }
-    for &name in DEFAULT_LOG_NAMES {
-        let cand = ep_dir.join(name);
-        if crate::guard::check(&cand).is_ok() && cand.is_file() {
-            return Ok(Some(cand));
-        }
+    if let Some(found) = DEFAULT_LOG_NAMES.iter().map(|n| ep_dir.join(n)).find(|p| guarded_is_file(p)) {
+        return Ok(Some(found));
     }
     // Fallback: a unique .csv / .jsonl / .ndjson / .tsv file in ep_dir (excluding episodes.jsonl).
     let mut candidates = matching_paths(ep_dir, |p| {
@@ -275,7 +257,7 @@ pub(crate) struct RawEpisode {
 }
 
 fn episode_frames(ep_dir: &Path) -> Result<Vec<PathBuf>> {
-    crate::guard::check(ep_dir).map_err(|e| DataError::io(ep_dir, e))?;
+    guard_io(ep_dir)?;
     find_frames_dir_or_self(ep_dir)?.ok_or_else(|| {
         DataError::Format(format!(
             "no image frames found in episode directory {}",
@@ -288,11 +270,9 @@ fn episode_metadata(ep_dir: &Path, fallback_idx: usize) -> Result<(String, Optio
     let raw_id = ep_dir.file_name().and_then(|s| s.to_str()).unwrap_or("");
     let id = sanitize_episode_id(raw_id, fallback_idx);
     let meta_path = ep_dir.join("meta.json");
-    let meta_json = if crate::guard::check(&meta_path).is_ok() && meta_path.is_file() {
-        Some(std::fs::read_to_string(&meta_path).map_err(|e| DataError::io(&meta_path, e))?)
-    } else {
-        None
-    };
+    let meta_json = guarded_is_file(&meta_path)
+        .then(|| std::fs::read_to_string(&meta_path).map_err(|e| DataError::io(&meta_path, e)))
+        .transpose()?;
     Ok((id, meta_json))
 }
 
@@ -327,10 +307,23 @@ fn looks_like_episode_dir(dir: &Path, explicit_log: Option<&Path>) -> Result<boo
         return Ok(false);
     }
     if let Some(p) = explicit_log {
-        let resolved = if p.is_absolute() { p.to_path_buf() } else { dir.join(p) };
-        return Ok(crate::guard::check(&resolved).is_ok() && resolved.is_file());
+        return Ok(guarded_is_file(&if p.is_absolute() { p.to_path_buf() } else { dir.join(p) }));
     }
     Ok(find_log_file(dir, None)?.is_some())
+}
+
+fn write_claimed(
+    staged: &[StagedEpisode],
+    space: ActionSpace,
+    has_rewards: bool,
+    has_dones: bool,
+    cfg: &WorldImportConfig,
+    out_dir: &Path,
+) -> Result<WorldImportReport> {
+    let claim = crate::unfinished::claim(out_dir)?;
+    let report = write_world_dataset_into(staged, space, has_rewards, has_dones, cfg, claim.dir())?;
+    claim.finish()?;
+    Ok(report)
 }
 
 pub(crate) fn finalize_raw_episodes(
@@ -339,11 +332,10 @@ pub(crate) fn finalize_raw_episodes(
     cfg: &WorldImportConfig,
 ) -> Result<WorldImportReport> {
     if raws.is_empty() {
-        return Err(DataError::Format("no episodes found to import".into()));
+        bail_fmt!("no episodes found to import");
     }
     let logs: Vec<_> = raws.iter().map(|r| &r.log).collect();
-    let has_rewards = logs.iter().any(|log| log.has_rewards);
-    let has_dones = logs.iter().any(|log| log.has_dones);
+    let (has_rewards, has_dones) = (logs.iter().any(|l| l.has_rewards), logs.iter().any(|l| l.has_dones));
     let (space, transitions) =
         resolve_action_space_and_transitions(&logs, cfg.action_space.as_ref(), has_rewards, has_dones)?;
     let staged: Vec<_> = raws
@@ -356,11 +348,7 @@ pub(crate) fn finalize_raw_episodes(
             meta_json: r.meta_json,
         })
         .collect();
-
-    let claim = crate::unfinished::claim(out_dir)?;
-    let report = write_world_dataset_into(&staged, space, has_rewards, has_dones, cfg, claim.dir())?;
-    claim.finish()?;
-    Ok(report)
+    write_claimed(&staged, space, has_rewards, has_dones, cfg, out_dir)
 }
 
 /// Imports a single episode directory (`frames/` + action log) or a parent folder of episode directories.
@@ -388,7 +376,7 @@ fn load_episodes<T>(
     description: &str,
 ) -> Result<Vec<T>> {
     cfg.validate()?;
-    crate::guard::check(src_dir).map_err(|e| DataError::io(src_dir, e))?;
+    guard_io(src_dir)?;
     if !src_dir.is_dir() {
         return Err(DataError::io(
             src_dir,
@@ -410,11 +398,11 @@ fn load_episodes<T>(
     };
     let mut ep_dirs = collect_eps(src_dir)?;
     let episodes_sub = src_dir.join("episodes");
-    if ep_dirs.is_empty() && crate::guard::check(&episodes_sub).is_ok() && episodes_sub.is_dir() {
+    if ep_dirs.is_empty() && guarded_is_dir(&episodes_sub) {
         ep_dirs = collect_eps(&episodes_sub)?;
     }
     if ep_dirs.is_empty() {
-        return Err(DataError::Format(format!("no {description} found in {}", crate::paths::shown(src_dir))));
+        bail_fmt!("no {description} found in {}", crate::paths::shown(src_dir));
     }
     ep_dirs.iter().enumerate().map(|(i, d)| load(d, i)).collect()
 }
@@ -437,11 +425,11 @@ pub(crate) fn passive_transitions(num_frames: usize) -> EpisodeTransitions {
 fn load_single_passive_episode_dir(ep_dir: &Path, fallback_idx: usize) -> Result<StagedEpisode> {
     let frames = episode_frames(ep_dir)?;
     if frames.len() < 2 {
-        return Err(DataError::Format(format!(
+        bail_fmt!(
             "episode directory {} has {} frame(s) (need at least 2)",
             crate::paths::shown(ep_dir),
             frames.len()
-        )));
+        );
     }
     let (id, meta_json) = episode_metadata(ep_dir, fallback_idx)?;
     let transitions = passive_transitions(frames.len());
@@ -465,10 +453,7 @@ pub fn import_frames_passive(
         load_single_passive_episode_dir,
         "image frame directories",
     )?;
-    let claim = crate::unfinished::claim(out_dir)?;
-    let report = write_world_dataset_into(&staged, passive_action_space(), false, false, cfg, claim.dir())?;
-    claim.finish()?;
-    Ok(report)
+    write_claimed(&staged, passive_action_space(), false, false, cfg, out_dir)
 }
 
 #[cfg(test)]
