@@ -118,21 +118,32 @@ export default function Editor(props: {
   });
 
   const focusCanvas = (reveal = false) => { const c = body.peek()?.querySelector<HTMLElement>('.canvas-box'); c?.focus({ preventScroll: true }); if (reveal) c?.scrollIntoView?.({ block: 'nearest' }); };
-  const revealCanvas = () => {
+  const revealCanvas = (when: 'clipped' | 'hidden' = 'clipped') => {
     const root = body.peek(), sheet = root?.closest<HTMLElement>('.body'), canvas = root?.querySelector<HTMLElement>('.canvas-box');
     if (!sheet || !canvas) return;
     const frame = canvas.getBoundingClientRect(), port = sheet.getBoundingClientRect();
+    if (when === 'hidden' && frame.bottom > port.top && frame.top < port.bottom) return;
     if (frame.top < port.top || frame.bottom > port.bottom) sheet.scrollTop += frame.top - port.top - 8;
   };
-  let revealAfterReview: (() => void) | null = null;
+  let revealOnLoad: (() => void) | null = null;
+  function navigateImage(to: string | null, when: 'clipped' | 'hidden') {
+    const from = props.imageId, jobId = props.job.id, epoch = hub.epoch;
+    props.onnavigate(to);
+    // Only this editor action can request a reveal, never a later deep link to the same image.
+    if (!to || to === from || !atImage(jobId, to)) return;
+    const target = router.location;
+    revealOnLoad = () => {
+      if (router.location === target && isCurrent(jobId, epoch, to) && open.peek() && matchMedia(media.phone).matches) revealCanvas(when);
+    };
+  }
   const imageReady = (id: string, ready: boolean) => {
     if (props.imageId !== id) return;
     readyImage.set(ready ? id : null);
     if (!ready) drawing.set(false);
-    else if (revealAfterReview) {
+    else if (revealOnLoad) {
       // Measure after the loading message above the canvas has gone.
-      queueMicrotask(revealAfterReview);
-      revealAfterReview = null;
+      queueMicrotask(revealOnLoad);
+      revealOnLoad = null;
     }
   };
   const edit = (next: Box[], kind: string | null = null) => { if (!sameBoxes(next, draft.peek())) { clearCopyNotice(); history.record(draft.peek(), kind); draft.set(next); bump(); } };
@@ -250,15 +261,7 @@ export default function Editor(props: {
       const saved = await hub.api.reviewLabelImage(jobId, cur.id, reviewed, boxRevision(cur.boxes));
       if (isCurrent(jobId, epoch)) props.live.put([saved], mark);
       if (!isCurrent(jobId, epoch, cur.id) || !reviewed) return;
-      if (next && atImage(jobId, cur.id)) {
-        props.onnavigate(next);
-        // A blocked navigation or a later manual visit is not this advance.
-        if (!atImage(jobId, next)) return;
-        const target = router.location;
-        revealAfterReview = () => {
-          if (router.location === target && isCurrent(jobId, epoch, next) && open.peek() && matchMedia(media.phone).matches) revealCanvas();
-        };
-      }
+      if (next && atImage(jobId, cur.id)) navigateImage(next, 'clipped');
       else if (!next) status.success('Reviewed', 'Every labeled image here is reviewed.');
     } catch (e) {
       if (!changedElsewhere(e)) { if (isCurrent(jobId, epoch, cur.id)) status.error(e, 'Could not mark the image'); }
@@ -273,7 +276,7 @@ export default function Editor(props: {
   }
 
   const unsaved = () => !!img.peek() && dirty.peek();
-  const go = (to: string | null) => (unsaved() ? leaving.set({ to }) : props.onnavigate(to));
+  const go = (to: string) => (unsaved() ? leaving.set({ to }) : navigateImage(to, 'hidden'));
   async function answer(keep: 'save' | 'discard') {
     const ask = leaving.peek();
     if (!ask || leaveSaving.peek()) return;
@@ -286,7 +289,7 @@ export default function Editor(props: {
       if (!ok || leaving.peek() !== ask || !isCurrent(jobId, epoch, id)) { if (!disposed && leaving.peek() === ask) leaving.set(null); return; }
     }
     leaving.set(null); draft.set(base.peek());
-    if (ask.proceed) ask.proceed(); else props.onnavigate(ask.to ?? null);
+    if (ask.proceed) ask.proceed(); else navigateImage(ask.to, 'hidden');
   }
 
   effect(() => router.guard((to, proceed) => !unsaved() || (to.path === router.route.path && to.query.get('image') === props.imageId) ? true : (leaving.set({ to: null, proceed }), false)));

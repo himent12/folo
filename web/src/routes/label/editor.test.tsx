@@ -280,13 +280,38 @@ describe('Editor saving, unsaved leave prompts, keys, focus, scroll, hover, and 
 });
 
 describe('Editor ask again, reviewing, async races, and external-change conflicts (#318/#334)', () => {
-  it('reveals only the loaded phone review destination, leaving failed and manual navigation alone', async () => {
-    const viewport = stubMatchMedia(true);
-    await openEditor(env, '23', 'lb_51d0', '&show=review');
+  function scrolledEditor() {
     const sheet = q('.body', editor()!), canvas = q('.canvas-box', sheet);
     sheet.getBoundingClientRect = () => new DOMRect(0, 108, 320, 439);
     canvas.getBoundingClientRect = () => new DOMRect(20, 168 - sheet.scrollTop, 280, 210);
     sheet.scrollTop = 275;
+    return { sheet, canvas };
+  }
+
+  it('reveals only fully hidden images on manual phone steps and confirmed jumps', async () => {
+    const viewport = stubMatchMedia(true);
+    await openEditor(env, '1');
+    const { sheet, canvas } = scrolledEditor();
+    pressKey('j'); await waitImage('2');
+    expect(canvas.getBoundingClientRect().top).toBeGreaterThanOrEqual(sheet.getBoundingClientRect().top);
+    sheet.scrollTop = 200; // 70 pixels still visible
+    pressKey('k'); await waitImage('1');
+    expect(sheet.scrollTop).toBe(200);
+
+    addBox(); sheet.scrollTop = 275;
+    pressKey('u'); click(byAria('Close', asking()!));
+    expect([router.route.query.get('image'), sheet.scrollTop]).toEqual(['1', 275]);
+    pressKey('u'); click(button('Discard changes', asking()!)); await waitImage('2');
+    expect(canvas.getBoundingClientRect().top).toBeGreaterThanOrEqual(sheet.getBoundingClientRect().top);
+    viewport.setPhone(false); sheet.scrollTop = 275;
+    click(byAria('Previous image')); await waitImage('1');
+    expect(sheet.scrollTop).toBe(275);
+  });
+
+  it('reveals only the loaded phone review destination, leaving failed reviews and deep links alone', async () => {
+    const viewport = stubMatchMedia(true);
+    await openEditor(env, '23', 'lb_51d0', '&show=review');
+    const { sheet, canvas } = scrolledEditor();
     vi.spyOn(hub.api, 'reviewLabelImage').mockRejectedValueOnce(new Error('offline'));
     click(inEditor('Looks right'));
     await until(() => statusLine().includes('Could not mark'), 'review failed');
@@ -295,8 +320,9 @@ describe('Editor ask again, reviewing, async races, and external-change conflict
     click(inEditor('Looks right'));
     await until(() => router.route.query.get('image') === '24', 'advance');
     expect(sheet.scrollTop).toBe(275);
-    // Skip before decode and return manually to the same image.
-    click(byAria('Next image')); click(byAria('Previous image')); await waitImage('24');
+    // Skip before decode and return through a deep link to the same image.
+    click(byAria('Next image'));
+    router.go('/datasets/label/lb_51d0?show=review&image=24', { replace: true }); await waitImage('24');
     expect(sheet.scrollTop).toBe(275);
 
     click(inEditor('Looks right')); await waitImage('25');

@@ -47,6 +47,8 @@ images you may not share with them.
    overlap selects the smallest one. If two boxes have the same area, dragging moves the selected one.
    You can also select either box in the **Boxes** list. The header counts unsaved
    boxes as you work. Use **Next unlabeled** to jump to an image that still needs boxes.
+   On phones, moving between images with the arrows, **Next unlabeled**, or `J`, `K` and `U` keeps
+   your scroll position unless the new image is completely out of view.
 
    To check one class at a time, choose a class and a status above the grid. The status counts and
    the editor’s previous and next buttons follow that selection. **Show all** clears active filters
