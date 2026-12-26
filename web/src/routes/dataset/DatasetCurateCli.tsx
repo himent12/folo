@@ -150,12 +150,12 @@ export default function DatasetCurateCli(props: { dataset: Dataset; stats: Datas
       <div class="curate-head">
         <span class="curate-label">CLI curation · {SHELL}</span>
         <div class="curate-controls">
-          <Segmented label="Dataset curation command" size="sm" bind:value={mode} options={[...CURATE_CLI_MODES]} />
+          <Segmented label="Dataset curation command" size="sm" wrap bind:value={mode} options={[...CURATE_CLI_MODES]} />
           {mode.get() === 'convert' ? (
-            <Segmented label="Target format" size="sm" bind:value={targetFormat} options={[...CONVERT_TARGET_FORMATS]} />
+            <Segmented label="Target format" size="sm" wrap bind:value={targetFormat} options={[...CONVERT_TARGET_FORMATS]} />
           ) : mode.get() === 'export' ? (
             <div class="curate-export-opts" data-coco-export-options>
-              <Segmented label="COCO image mode" size="sm" bind:value={cocoImageMode} options={[...COCO_IMAGE_MODES]} />
+              <Segmented label="COCO image mode" size="sm" wrap bind:value={cocoImageMode} options={[...COCO_IMAGE_MODES]} />
               <Switch label="Pretty JSON" bind:checked={cocoPretty} />
             </div>
           ) : null}

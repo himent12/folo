@@ -9,7 +9,7 @@ import type { Run, Split } from '$lib/api/types';
 import { router } from '$lib/router';
 import { toast } from '$lib/ui/toast';
 import Dataset from '../Dataset';
-import { btn, onTeardown, openRoute, resetSubcase, settle, setupHub, stubDialogEnv, teardownRoute, textOf } from '../routeTestHarness.testing';
+import { btn, onTeardown, openRoute, readSource, resetSubcase, settle, setupHub, stubDialogEnv, teardownRoute, textOf } from '../routeTestHarness.testing';
 import { RemoveDialog } from './DatasetCurateCli';
 import ImageGrid, { ImagePager } from './ImageGrid';
 import Inspector from './Inspector';
@@ -268,6 +268,12 @@ describe('Dataset toolbar controls, Insights/CLI, IssueList, StatsTab, RemoveDia
       if (fromTrigger) dmTrigger.focus(); pressKey(fromTrigger ? dmTrigger : pop, 'Escape');
       expect([dmTrigger.getAttribute('aria-expanded'), dmEsc.mock.calls.length, document.activeElement]).toEqual(['false', 0, dmTrigger]);
     }
+
+    const toolbarCss = readSource('src/routes/dataset/ToolbarControls.tsx');
+    const datasetCss = readSource('src/routes/Dataset.tsx');
+    expect(toolbarCss).toMatch(/\.picker\.block\s+\.trigger\s*\{[^}]*min-width:\s*0/);
+    expect(datasetCss).toMatch(/\.ds-toolbar\.phone\s+:global\(\.picker\)\s*\{[^}]*position:\s*static/);
+    expect(datasetCss).toMatch(/\.ds-toolbar\.phone\s+:global\(\.picker\s+\.list\)\s*\{[^}]*left:\s*var\(--space-4\)[^}]*right:\s*var\(--space-4\)/);
   });
 
   it('renders DatasetInsights, CLI curation, IssueList, StatsTab exports, and RemoveDialog guards', async () => {
@@ -302,7 +308,11 @@ describe('Dataset toolbar controls, Insights/CLI, IssueList, StatsTab, RemoveDia
     const expectedFilter = "folo dataset filter D:/datasets/fasteners --out <out_dir>/fasteners-filtered --include-class 'hex nut' --drop-empty-images"; expect(cliLine()).toBe(expectedFilter);
     const write = stubClipboard(env); click(q<HTMLButtonElement>('[data-dataset-curate-cli] button[aria-label="Copy command"]', env.target)); await Promise.resolve();
     expect([write.mock.calls[0]?.[0], toast.items.at(-1)?.detail]).toEqual([expectedFilter, 'Replace <out_dir> before running this filter command.']);
+    click(radio('Convert', q('[data-dataset-curate-cli]', env.target))!);
+    expect(q('[role="radiogroup"][aria-label="Dataset curation command"]', env.target).classList.contains('wrap')).toBe(true);
+    expect(q('[role="radiogroup"][aria-label="Target format"]', env.target).classList.contains('wrap')).toBe(true);
     click(radio('Export COCO', q('[data-dataset-curate-cli]', env.target))!); const exportOpts = q('[data-coco-export-options]', env.target);
+    expect(q('[role="radiogroup"][aria-label="COCO image mode"]', exportOpts).classList.contains('wrap')).toBe(true);
     click(radio('Reference', exportOpts)!); click(q<HTMLButtonElement>('[role="switch"]', exportOpts));
     expect(cliLine()).toBe('folo dataset export D:/datasets/fasteners --out <out_dir> --format coco --images reference --pretty');
     curDs.set({ ...curDs.peek(), id: 'ds_other', name: 'other', splits: { train: 50, val: 0, test: 0 } }); flushSync(); expect(q('[data-dataset-curate-cli]', env.target)).toBeNull();

@@ -57,6 +57,24 @@ export const datasetScenes = [
   { name: 'dataset-images-pastel', path: '/datasets/ds_shapes_hard', fullPage: false, viewports: VP_DM, setup: async (page) => (await page.evaluate(() => localStorage.setItem('folo.datasets.density', 's')), await page.reload({ waitUntil: 'networkidle' }), await page.clock.runFor(2000), gridLoaded(page)) },
   { name: 'dataset-plain', path: '/datasets/ds_fasteners', fullPage: false, setup: (page) => gridLoaded(page) },
   { name: 'dataset-display', path: '/datasets/ds_fasteners?class=2', fullPage: false, viewports: VP_M, setup: async (page) => (await page.locator('.cell img.loaded').first().waitFor(), await btnClick(page, 'Display options'), page.waitForTimeout(200)) },
+  {
+    name: 'dataset-class-picker', path: '/datasets/ds_shapes_hard', fullPage: false, viewports: ['mobile', 'small'],
+    setup: async (page) => {
+      await page.locator('.ds-toolbar .picker .trigger').waitFor();
+      await page.locator('.ds-toolbar .picker .trigger').click();
+      await until(page, '.ds-toolbar .picker .list [role="option"]');
+      await page.evaluate(() => {
+        const list = document.querySelector('.ds-toolbar .picker .list');
+        if (!list) throw new Error('Missing class picker listbox');
+        const r = list.getBoundingClientRect();
+        if (document.documentElement.scrollWidth > document.documentElement.clientWidth + 1 || r.left < -1 || r.right > window.innerWidth + 1)
+          throw new Error(`Class picker listbox overflows viewport (${Math.round(r.left)}..${Math.round(r.right)} in ${window.innerWidth}px)`);
+      });
+      await page.keyboard.press('Escape');
+      await park(page);
+    },
+  },
+  { name: 'dataset-curate-cli', path: '/datasets/ds_shapes_hard', fullPage: false, viewports: ['mobile', 'small'], setup: async (page) => (await clickWhen(page, '[data-curate-toggle]'), await until(page, '[data-dataset-curate-cli] pre.line'), park(page)) },
   { name: 'dataset-inspector', path: '/datasets/ds_fasteners', viewports: VP_ALL, fullPage: false, setup: async (page) => (await openInspector(page), await park(page), page.waitForTimeout(200)) },
   { name: 'dataset-inspector-tooltip', path: '/datasets/ds_fasteners', viewports: VP_DM, fullPage: false, setup: async (page) => (await openInspector(page), await page.locator('dialog[open] button[aria-label="Zoom in"]:visible').first().hover(), page.clock.runFor(600)) },
   { name: 'dataset-inspector-selected', path: '/datasets/ds_fasteners', viewports: VP_ALL, fullPage: false, setup: async (page) => (await openInspector(page), await page.locator('dialog[open] .labels button').nth(0).click(), await park(page), page.waitForTimeout(300)) },
