@@ -19,37 +19,29 @@ use crate::world::{
     WORLD_SIZE_PRESETS, WORLD_SOLVERS, WORLD_TERMINAL_OVERSAMPLE_OPTIONS, WorldNewRunForm,
 };
 
-fn form_seg(
-    ui: &mut ScreenUi<'_, '_, '_, '_>,
-    k: &str,
-    opts: &[&str],
-    sel: usize,
-    len: usize,
-    slot: fn(&mut WorldNewRunForm) -> &mut usize,
-) -> S {
-    ui.seg(k, opts, sel, move |this, i, cx| {
-        if let Some(f) = this.world.new_run_form.as_mut() {
-            *slot(f) = i % len;
-        }
-        cx.notify();
-    })
-}
-
-fn form_switch(
-    ui: &mut ScreenUi<'_, '_, '_, '_>,
-    t: &Theme,
-    k: &'static str,
-    on: bool,
-    slot: fn(&mut WorldNewRunForm) -> &mut bool,
-) -> folo_ui::Div {
-    let sw = ui.switch(k, on, move |this, _, cx| {
-        if let Some(f) = this.world.new_run_form.as_mut() {
-            let v = slot(f);
-            *v = !*v;
-            cx.notify();
-        }
-    });
-    hstack(space::S_2).h(px(tsize::CONTROL_MD)).pair(sw, sm(t.text_secondary, if on { "On" } else { "Off" }))
+impl ScreenUi<'_, '_, '_, '_> {
+    fn run_switch(
+        &mut self,
+        t: &Theme,
+        key: &'static str,
+        on: bool,
+        disabled: Option<String>,
+        slot: fn(&mut WorldNewRunForm) -> &mut bool,
+    ) -> folo_ui::Div {
+        let (switch, color, label) = if let Some(reason) = disabled {
+            (self.app.switch_disabled(key, self.cx).tooltip(tip0(reason)), t.text_tertiary, "Unavailable")
+        } else {
+            let switch = self.switch(key, on, move |app, _, cx| {
+                if let Some(form) = app.world.new_run_form.as_mut() {
+                    let value = slot(form);
+                    *value = !*value;
+                    cx.notify();
+                }
+            });
+            (switch, t.text_secondary, if on { "On" } else { "Off" })
+        };
+        hstack(space::S_2).h(px(tsize::CONTROL_MD)).pair(switch, sm(color, label))
+    }
 }
 
 impl FoloApp {
@@ -115,75 +107,35 @@ impl FoloApp {
             .position(|&(pw, ph)| !f.width_invalid && !f.height_invalid && pw == f.width && ph == f.height)
             .unwrap_or(WORLD_SIZE_PRESETS.len());
         let compute_section = cloud_on.then(|| self.world_compute_section(t, f, window, cx));
-        let (width_invalid, height_invalid, submitting, err) =
-            (f.width_invalid, f.height_invalid, f.submitting, f.error.clone());
-        let (arch_idx, ep_idx, solver_idx, memory_idx, bptt_idx, sf_idx, term_idx, cache_ram, flip_augment) = (
-            f.arch_idx,
-            f.epochs_idx,
-            f.solver_idx,
-            f.memory_idx,
-            f.bptt_idx,
-            f.self_forcing_idx,
-            f.terminal_oversample_idx,
-            f.cache_ram,
-            f.flip_augment,
-        );
         let amp_reason = (!amp_available).then(|| {
             self.amp_blocked("auto")
                 .unwrap_or_else(|| "Mixed precision isn't available on this server".into())
         });
 
         let mut ui = self.kit(window, cx);
-        let amp_switch: AnyElement = if let Some(reason) = amp_reason {
-            ui.app.switch_disabled("world-run-amp", ui.cx).tooltip(tip0(reason)).into_any_element()
-        } else {
-            ui.switch("world-run-amp", amp_on, |this, _, cx| {
-                if let Some(f) = this.world.new_run_form.as_mut() {
-                    f.amp = !f.amp;
-                    cx.notify();
-                }
-            })
-            .into_any_element()
-        };
-        let amp_control = hstack(space::S_2).h(px(tsize::CONTROL_MD)).pair(
-            amp_switch,
-            sm(
-                if amp_available { t.text_secondary } else { t.text_tertiary },
-                if !amp_available {
-                    "Unavailable"
-                } else if amp_on {
-                    "On"
-                } else {
-                    "Off"
-                },
-            ),
-        );
-        let cache_ram_ctl = form_switch(&mut ui, t, "world-run-cache-ram", cache_ram, |f| &mut f.cache_ram);
+        let amp_control = ui.run_switch(t, "world-run-amp", amp_on, amp_reason, |f| &mut f.amp);
+        let cache_ram_ctl = ui.run_switch(t, "world-run-cache-ram", f.cache_ram, None, |f| &mut f.cache_ram);
         let flip_aug_ctl =
-            form_switch(&mut ui, t, "world-run-flip-augment", flip_augment, |f| &mut f.flip_augment);
+            ui.run_switch(t, "world-run-flip-augment", f.flip_augment, None, |f| &mut f.flip_augment);
 
-        let ds_sel =
-            ui.select("world-run-ds-sel", SharedString::from(cur_ds), ds_opts, ds_idx, |this, i, cx| {
-                if let Some(f) = this.world.new_run_form.as_mut() {
-                    f.dataset_idx = i;
-                }
-                cx.notify();
-            });
-        let arch_seg = form_seg(
-            &mut ui,
+        let change = |len, slot| super::super::form_index(|app| app.world.new_run_form.as_mut(), len, slot);
+        let ds_sel = ui.select("world-run-ds-sel", cur_ds.into(), ds_opts, ds_idx, |app, i, cx| {
+            if let Some(form) = app.world.new_run_form.as_mut() {
+                form.dataset_idx = i;
+            }
+            cx.notify();
+        });
+        let arch_seg = ui.seg(
             "world-run-arch",
             &["folo-world-n", "folo-world-s", "folo-world-m"],
-            arch_idx,
-            WORLD_ARCHS.len(),
-            |f| &mut f.arch_idx,
+            f.arch_idx,
+            change(WORLD_ARCHS.len(), |f| &mut f.arch_idx),
         );
-        let ep_seg = form_seg(
-            &mut ui,
+        let ep_seg = ui.seg(
             "world-run-epochs",
             &["10", "25", "50"],
-            ep_idx,
-            WORLD_EPOCHS_OPTIONS.len(),
-            |f| &mut f.epochs_idx,
+            f.epochs_idx,
+            change(WORLD_EPOCHS_OPTIONS.len(), |f| &mut f.epochs_idx),
         );
         let size_seg = ui.seg(
             "world-run-size-preset",
@@ -195,54 +147,43 @@ impl FoloApp {
                 }
             },
         );
-        let solver_seg = form_seg(
-            &mut ui,
+        let solver_seg = ui.seg(
             "world-run-solver",
             &["Euler", "Midpoint", "Heun"],
-            solver_idx,
-            WORLD_SOLVERS.len(),
-            |f| &mut f.solver_idx,
+            f.solver_idx,
+            change(WORLD_SOLVERS.len(), |f| &mut f.solver_idx),
         );
-        let mem_seg = form_seg(
-            &mut ui,
+        let mem_seg = ui.seg(
             "world-run-memory",
             &["Off", "16 ch", "32 ch", "64 ch"],
-            memory_idx,
-            WORLD_MEMORY_OPTIONS.len(),
-            |f| &mut f.memory_idx,
+            f.memory_idx,
+            change(WORLD_MEMORY_OPTIONS.len(), |f| &mut f.memory_idx),
         );
-        let bptt_seg = form_seg(
-            &mut ui,
+        let bptt_seg = ui.seg(
             "world-run-bptt",
             &["1", "2", "4", "8"],
-            bptt_idx,
-            WORLD_BPTT_OPTIONS.len(),
-            |f| &mut f.bptt_idx,
+            f.bptt_idx,
+            change(WORLD_BPTT_OPTIONS.len(), |f| &mut f.bptt_idx),
         );
-        let sf_seg = form_seg(
-            &mut ui,
+        let sf_seg = ui.seg(
             "world-run-self-forcing",
             &["Auto", "0.0", "0.25", "0.50", "0.75"],
-            sf_idx,
-            WORLD_SELF_FORCING_OPTIONS.len(),
-            |f| &mut f.self_forcing_idx,
+            f.self_forcing_idx,
+            change(WORLD_SELF_FORCING_OPTIONS.len(), |f| &mut f.self_forcing_idx),
         );
-        let term_seg = form_seg(
-            &mut ui,
+        let term_seg = ui.seg(
             "world-run-terminal",
             &["Auto", "2×", "4×", "8×"],
-            term_idx,
-            WORLD_TERMINAL_OVERSAMPLE_OPTIONS.len(),
-            |f| &mut f.terminal_oversample_idx,
+            f.terminal_oversample_idx,
+            change(WORLD_TERMINAL_OVERSAMPLE_OPTIONS.len(), |f| &mut f.terminal_oversample_idx),
         );
-        let cancel =
-            ui.sec("world-run-cancel", "Cancel", None, |this, _, cx| this.world_close_new_run_form(cx));
+        let cancel = ui.plain("world-run-cancel", "Cancel", |this, _, cx| this.world_close_new_run_form(cx));
         let submit = ui.opt(
             "world-run-submit",
-            if submitting { "Starting…" } else { "Start Training" },
+            if f.submitting { "Starting…" } else { "Start Training" },
             Btn::Primary,
-            Some("icons/play.svg"),
-            submitting.then_some("Submitting world run"),
+            "icons/play.svg",
+            f.submitting.then_some("Submitting world run"),
             |this, _, cx| this.world_submit_new_run_form(cx),
         );
 
@@ -254,7 +195,7 @@ impl FoloApp {
                     .child(sm(t.text_tertiary, "×"))
                     .child(height_box),
             )
-            .child_if(width_invalid || height_invalid, || {
+            .child_if(f.width_invalid || f.height_invalid, || {
                 sm(t.danger_text, "Width and height must be multiples of 8 (8–512)")
             });
 
@@ -263,7 +204,7 @@ impl FoloApp {
                 .child(
                     panel_header(t, "New World Training Run").child(hstack(space::S_2).pair(cancel, submit)),
                 )
-                .child_some(err, |e| {
+                .child_some(f.error.clone(), |e| {
                     div().pad_xy(space::S_4, space::S_2).rule_b(t).child(sm(t.danger_text, e.message))
                 })
                 .child(

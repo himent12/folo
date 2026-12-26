@@ -15,7 +15,7 @@ use super::error_analysis::{
 use super::format::images_shown;
 use super::{entry_draw_boxes, hstack, hwrap, sm, sm_tnum, tip0, vstack, when_reveal, wrap_gap};
 use crate::api::{Bench, BenchAccuracy, BenchEntry};
-use crate::app::{FoloApp, act};
+use crate::app::FoloApp;
 use crate::bench::EntryImageReveal;
 use crate::controls::Btn;
 use crate::screens::image_canvas;
@@ -48,7 +48,7 @@ impl FoloApp {
             EntryImageOrder::LowestIou,
             EntryImageOrder::InOrder,
         ];
-        let seg = self.bui(t, w, cx).seg(
+        let seg = self.kit(w, cx).seg(
             "entry-img-sort",
             &["Most errors", "Most FN", "Most FP", "Lowest IoU", "In order"],
             orders.iter().position(|s| *s == order).unwrap_or(0),
@@ -84,12 +84,9 @@ impl FoloApp {
             Some((Load::Ready(p), more, err)) => (p, more, err),
             Some((Load::Failed(err), _, _)) => {
                 let (bid, eid) = (b.id.clone(), e.id.clone());
-                let retry = self.bui(t, w, cx).sec(
-                    "bench-entry-images-retry",
-                    "Retry",
-                    Some("icons/refresh-cw.svg"),
-                    move |this, _, cx| this.retry_entry_images(&bid, &eid, cx),
-                );
+                let retry = self.kit(w, cx).retry("bench-entry-images-retry", move |this, _, cx| {
+                    this.retry_entry_images(&bid, &eid, cx)
+                });
                 return panel(&t)
                     .pair(
                         header,
@@ -170,7 +167,7 @@ impl FoloApp {
                     .child(div().size_full().rounded(px(radius::MD)).overflow_hidden().child(painted));
                 let retry_key = format!("eimg-retry-{}", im.image.id);
                 let retry_stop = (!failed).then(|| self.passing_stop(&retry_key, false, cx)).flatten();
-                let mut u = self.bui(t, w, cx);
+                let mut u = self.kit(w, cx);
                 let frame = if failed {
                     u.app.passing_stop(&retry_key, true, u.cx);
                     let (bid, iid) = (b.id.clone(), im.image.id.clone());
@@ -238,7 +235,7 @@ impl FoloApp {
         let grid_height_cell = self.bench.entry_grid_height.clone();
         let more = (page.images.len() as u64) < page.total;
         let (bid, eid) = (b.id.clone(), e.id.clone());
-        let mut u = self.bui(t, w, cx);
+        let mut u = self.kit(w, cx);
         let empty_filter = tiles.is_empty().then(|| {
             let clear = u.plain("entry-img-clear-filter", "Show all images", |this, _, cx| {
                 (this.bench.entry_image_filter, this.bench.entry_grid_min_h) = (EntryImageFilter::All, None);
@@ -271,7 +268,7 @@ impl FoloApp {
                 "entry-img-more",
                 if loading_more { "Loading…" } else { "Show more" },
                 Btn::Secondary,
-                Some("icons/chevron-down.svg"),
+                "icons/chevron-down.svg",
                 loading_more.then_some("Loading the next images"),
                 move |this, _, cx| {
                     this.bench.entry_grid_min_h = None;
@@ -363,7 +360,7 @@ impl FoloApp {
             !self.bench.entry_inspect_hide_truth,
             !self.bench.entry_inspect_hide_preds,
         );
-        let mut u = self.bui(*t, w, cx);
+        let mut u = self.kit(w, cx);
         let chips_row = hwrap(6.).children(
             [
                 ("eimg-filter-all", "All", EntryImageFilter::All, counts.all as u64),
@@ -379,16 +376,9 @@ impl FoloApp {
             .into_iter()
             .map(|(key, label, filter, cnt)| {
                 let (bid, eid) = (bench_id.to_string(), entry_id.to_string());
-                u.app.chip(
-                    key,
-                    label,
-                    active == filter,
-                    None,
-                    Some(cnt),
-                    u.w,
-                    u.cx,
-                    act(move |this, _, cx| this.set_entry_image_filter(&bid, &eid, filter, cx)),
-                )
+                u.chip(key, label, active == filter, None, Some(cnt), move |this, _, cx| {
+                    this.set_entry_image_filter(&bid, &eid, filter, cx)
+                })
             }),
         );
         let gt_toggle = u.flag_chip(

@@ -1,8 +1,6 @@
 //! The New run dialog's Compute rows (cloud connections, GPU offers, Stop after), time/memory
 //! estimation, cost summary, Cancel/Start footer, and outer frame.
 
-use std::rc::Rc;
-
 use folo_ui::prelude::FluentBuilder;
 use folo_ui::{
     AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
@@ -126,22 +124,20 @@ impl FoloApp {
         }
         let selected = cloud.and_then(|c| connections.iter().position(|x| x.id == c.id)).map_or(0, |i| i + 1);
         let ids: Vec<String> = connections.iter().map(|c| c.id.clone()).collect();
-        let run_on = self.select_with(
+        let run_on = self.kit(window, cx).sel_with(
             "nr-run-on",
             cloud.map_or("This machine".into(), |c| c.name.clone().into()),
             options,
             selected,
             &disabled,
-            window,
-            cx,
-            Rc::new(move |this, i, _, cx| {
+            move |this, i, cx| {
                 if let Some(f) = this.new_run.as_mut() {
                     f.run_on = i.checked_sub(1).and_then(|i| ids.get(i).cloned());
                     f.swarm_size = 1;
                     (f.offer, f.want_offer, f.compute_error) = (None, None, None);
                 }
                 this.sync_compute(cx);
-            }),
+            },
         );
         let provisions = cloud.is_some_and(|c| self.cloud_provisions(c));
         let run_on_help: SharedString = match cloud {
@@ -177,17 +173,10 @@ impl FoloApp {
                             icon("icons/chevron-right.svg", 12., t.text_secondary),
                         ),
                     );
-                self.bind(
-                    link,
-                    "nr-cloud-settings",
-                    radius::SM,
-                    window,
-                    cx,
-                    act(|this, w, cx| {
-                        this.close_new_run(w, cx);
-                        this.navigate(Route::Settings, w, cx);
-                    }),
-                )
+                self.kit(window, cx).bind_sm(link, "nr-cloud-settings", |this, w, cx| {
+                    this.close_new_run(w, cx);
+                    this.navigate(Route::Settings, w, cx);
+                })
             });
             return two_col(left, div().children(right)).into_any_element();
         };
@@ -225,20 +214,18 @@ impl FoloApp {
                     .and_then(|o| shown.iter().position(|x| x.id == o.id))
                     .unwrap_or(shown.len());
                 let ids: Vec<String> = shown.iter().map(|o| o.id.clone()).collect();
-                self.select_with(
+                self.kit(window, cx).sel_with(
                     "nr-gpu",
                     offer.as_ref().map_or("Choose a GPU".into(), |o| crate::ui::offer_summary(o).into()),
                     opts,
                     picked,
                     &off,
-                    window,
-                    cx,
-                    Rc::new(move |this, i, _, _| {
+                    move |this, i, _| {
                         if let Some(f) = this.new_run.as_mut() {
                             f.offer = ids.get(i).cloned();
                             f.compute_error.take_if(|(c, _)| *c == ComputeField::Gpu);
                         }
-                    }),
+                    },
                 )
             }
             Load::Failed(e) => {
@@ -248,15 +235,8 @@ impl FoloApp {
                     .justify_between()
                     .pair(
                         text(ty::SM, t.danger_text).grow().ellipsis().child(e.message.clone()),
-                        self.button(
-                            "nr-offers-retry",
-                            "Retry",
-                            Btn::Secondary,
-                            Some("icons/refresh-cw.svg"),
-                            window,
-                            cx,
-                            act(move |this, _, cx| this.ensure_offers(&id, true, cx)),
-                        ),
+                        self.kit(window, cx)
+                            .retry("nr-offers-retry", move |this, _, cx| this.ensure_offers(&id, true, cx)),
                     )
                     .into_any_element()
             }
@@ -316,18 +296,16 @@ impl FoloApp {
         let swarm = self.colab_swarm_available().then(|| {
             let label = |n| if n == 1 { "1 GPU".to_owned() } else { format!("{n} GPUs") };
             let choices = (1..=folo_api::MAX_SWARM_SIZE).map(|n| (label(n).into(), None)).collect();
-            let pick = self.select(
+            let pick = self.kit(window, cx).select(
                 "nr-swarm",
                 label(width).into(),
                 choices,
                 width.saturating_sub(1) as usize,
-                window,
-                cx,
-                Rc::new(|this, i, _, _| {
+                |this, i, _| {
                     if let Some(f) = this.new_run.as_mut() {
                         f.swarm_size = i as u32 + 1;
                     }
-                }),
+                },
             );
             let help = if width == 1 {
                 "Multiple GPUs train one model and require a positive paid compute-unit balance."
@@ -345,19 +323,15 @@ impl FoloApp {
                 1 => "1 retry".to_owned(),
                 _ => format!("{n} retries"),
             };
-            let pick = self.select(
-                "nr-preempt",
-                label(count).into(),
-                (0..=crate::cloud::MAX_RETRIES).map(|n| (label(n).into(), None)).collect(),
-                count as usize,
-                window,
-                cx,
-                Rc::new(|this, i, _, _| {
+            let choices = (0..=crate::cloud::MAX_RETRIES).map(|n| (label(n).into(), None)).collect();
+            let pick = self.kit(window, cx).select(
+                "nr-preempt", label(count).into(), choices, count as usize,
+                |this, i, _| {
                     if let Some(f) = this.new_run.as_mut() {
                         f.preempt_retries = i as u32;
                         f.compute_error.take_if(|(c, _)| *c == ComputeField::Retries);
                     }
-                }),
+                },
             );
             let help = match (count, width) {
                 (0, _) => "If the provider removes a GPU, the run ends.",
@@ -402,13 +376,8 @@ impl FoloApp {
         let sel = vals.iter().position(|&v| v == val).unwrap_or(0);
         let labels: Vec<String> = vals.iter().map(u32::to_string).collect();
         let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-        self.segmented_fill(
-            key,
-            &refs,
-            sel,
-            window,
-            cx,
-            Rc::new(move |this, i, _, _| {
+        self.kit(window, cx)
+            .seg_fill(key, &refs, sel, &[], move |this, i, _| {
                 if let Some(f) = this.new_run.as_mut()
                     && let Some(&v) = vals.get(i)
                 {
@@ -418,9 +387,8 @@ impl FoloApp {
                         None => *custom_slot = Some(v),
                     }
                 }
-            }),
-        )
-        .into_any_element()
+            })
+            .into_any_element()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -648,7 +616,7 @@ impl FoloApp {
         .find_map(|(cond, msg)| cond.then_some(msg))
         .or(folo2_blocked)
         .or(compute_blocked);
-        let start = self.action_button(
+        let start = self.kit(window, cx).opt(
             "nr-start",
             if submitting {
                 going.to_owned()
@@ -658,11 +626,9 @@ impl FoloApp {
                 go.to_owned()
             },
             Btn::Primary,
-            Some(go_icon),
+            go_icon,
             start_blocked,
-            window,
-            cx,
-            act(|this, w, cx| this.submit_new_run(w, cx)),
+            FoloApp::submit_new_run,
         );
         let runs_on = cloud.as_ref().map(|c| {
             let provider = self.provider_name(&c.provider);

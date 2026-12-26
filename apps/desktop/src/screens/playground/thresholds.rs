@@ -12,7 +12,7 @@ use folo_ui::{
 use folo_vision::{OperatingPoint, ThresholdCalibration};
 use serde_json::Value;
 
-use super::{BtnState, bar_4px, card_box, center_box, col, hover_bg, row, surface, tnum_xs, wrap_row};
+use super::{bar_4px, card_box, center_box, col, hover_bg, row, surface, tnum_xs, wrap_row};
 use crate::api::ScoredBox;
 use crate::app::FoloApp;
 use crate::controls::Btn;
@@ -536,7 +536,7 @@ pub fn calibration_to_overrides(
 }
 
 fn thresh_step_btn(
-    u: &mut super::PlayCtx<'_, '_, '_, '_>,
+    u: &mut crate::screens::kit::ScreenUi<'_, '_, '_, '_>,
     t: &Theme,
     cid: u32,
     name: &str,
@@ -569,15 +569,10 @@ fn thresh_step_btn(
             .child(text(ty::XS, t.text_tertiary).child(glyph))
             .into_any_element();
     }
-    u.bind(
-        hover_bg(t, b).child(text(ty::XS, t.text_primary).child(glyph)),
-        &key,
-        radius::SM,
-        move |a, _, cx| {
-            let cur = effective_conf(a.play_conf, &a.play_thresholds.per_class, cid);
-            a.set_play_class_conf(cid, round_conf((cur + delta).clamp(0.0, 1.0)), cx);
-        },
-    )
+    u.bind_sm(hover_bg(t, b).child(text(ty::XS, t.text_primary).child(glyph)), &key, move |a, _, cx| {
+        let cur = effective_conf(a.play_conf, &a.play_thresholds.per_class, cid);
+        a.set_play_class_conf(cid, round_conf((cur + delta).clamp(0.0, 1.0)), cx);
+    })
     .into_any_element()
 }
 
@@ -606,8 +601,8 @@ impl FoloApp {
                     .child("Per-class"),
             )
             .children((ov > 0).then(|| badge(t, ov.to_string(), Tone::Accent)));
-        self.play_ctx(window, cx)
-            .bind(el, "play-per-class-toggle", radius::SM, |a, _, cx| {
+        self.kit(window, cx)
+            .bind_sm(el, "play-per-class-toggle", |a, _, cx| {
                 a.play_thresholds.expanded = !a.play_thresholds.expanded;
                 cx.notify();
             })
@@ -630,9 +625,8 @@ impl FoloApp {
         let (actions, import_box) = {
             let (err_msg, input_el) =
                 (self.play_thresholds.import_error.clone(), self.play_thresh_json.clone());
-            let mut u = self.play_ctx(window, cx);
-            let reset_st =
-                if ov == 0 { BtnState::Off("No per-class overrides active") } else { BtnState::Plain };
+            let mut u = self.kit(window, cx);
+            let reset_disabled = (ov == 0).then_some("No per-class overrides active");
             let import_lbl = if import_open { "Hide import" } else { "Import" };
             let actions = wrap_row(4.)
                 .child(u.sec_tip(
@@ -663,28 +657,29 @@ impl FoloApp {
                     "Save ThresholdCalibration JSON file for `folo predict --thresholds`",
                     |a, _, cx| a.export_play_thresholds_json(cx),
                 ))
-                .child(u.sec_st(
+                .child(u.opt(
                     "play-thr-reset-all",
                     "Reset all",
+                    Btn::Secondary,
                     "icons/refresh-cw.svg",
-                    reset_st,
+                    reset_disabled,
                     |a, w, cx| {
                         a.reset_all_play_class_conf(cx);
                         a.focus_key("play-per-class-toggle", w, cx);
                     },
                 ));
             let import_box = import_open.then(|| {
-                let apply =
-                    u.btn("play-thr-apply", "Apply", Btn::Primary, "", BtnState::Plain, |a, w, cx| {
-                        let raw = a.play_thresh_json.read(cx).text();
-                        if a.apply_play_thresholds_json(&raw, cx) {
-                            a.focus_key("play-thr-import", w, cx);
-                        }
-                    });
-                let load = u.sec("play-thr-load-file", "Load .json", "icons/folder-open.svg", |a, w, cx| {
-                    a.pick_play_thresholds_file(w, cx)
+                let apply = u.pri("play-thr-apply", "Apply", None, |a, w, cx| {
+                    let raw = a.play_thresh_json.read(cx).text();
+                    if a.apply_play_thresholds_json(&raw, cx) {
+                        a.focus_key("play-thr-import", w, cx);
+                    }
                 });
-                let cancel = u.sec("play-thr-cancel", "Cancel", "", |a, w, cx| {
+                let load =
+                    u.sec("play-thr-load-file", "Load .json", "icons/folder-open.svg", |app, w, cx| {
+                        app.pick_play_thresholds_file(w, cx)
+                    });
+                let cancel = u.plain("play-thr-cancel", "Cancel", |a, w, cx| {
                     a.play_thresh_import_seq += 1;
                     (a.play_thresholds.import_open, a.play_thresholds.import_error) = (false, None);
                     a.focus_key("play-thr-import", w, cx);
@@ -739,7 +734,7 @@ impl FoloApp {
                 let overridden = self.play_thresholds.per_class.contains_key(&cid);
                 let eff = effective_conf(global_conf, &self.play_thresholds.per_class, cid);
                 let at_max = eff >= 1.0 - 1e-6;
-                let mut u = self.play_ctx(window, cx);
+                let mut u = self.kit(window, cx);
                 let dec = thresh_step_btn(&mut u, t, cid, &name, -0.05, false);
                 let inc = thresh_step_btn(&mut u, t, cid, &name, 0.05, at_max);
                 let rst = overridden.then(|| {
@@ -750,7 +745,7 @@ impl FoloApp {
                             None,
                         ))
                         .child(icon("icons/x.svg", 11., t.text_tertiary));
-                    u.bind(el, &k, radius::SM, move |a, w, cx| {
+                    u.bind_sm(el, &k, move |a, w, cx| {
                         a.clear_play_class_conf(cid, cx);
                         let p =
                             if a.play_conf >= 1.0 - 1e-6 { "play-cls-thr-dec" } else { "play-cls-thr-inc" };

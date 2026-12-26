@@ -161,11 +161,11 @@ impl FoloApp {
                 this.world.denoise_steps = WORLD_DENOISE_STEPS[i % WORLD_DENOISE_STEPS.len()];
                 cx.notify();
             });
-            let seed_dec = ui.sec("world-seed-dec", "−", None, |this, _, cx| {
+            let seed_dec = ui.plain("world-seed-dec", "−", |this, _, cx| {
                 this.world.seed = this.world.seed.saturating_sub(1);
                 cx.notify();
             });
-            let seed_inc = ui.sec("world-seed-inc", "+", None, |this, _, cx| {
+            let seed_inc = ui.plain("world-seed-inc", "+", |this, _, cx| {
                 this.world.seed = this.world.seed.saturating_add(1);
                 cx.notify();
             });
@@ -179,7 +179,7 @@ impl FoloApp {
                 "world-start-session",
                 start_label,
                 Btn::Primary,
-                Some("icons/play.svg"),
+                "icons/play.svg",
                 busy.then_some("Session request in flight"),
                 |this, _, cx| this.world_start_session(cx),
             );
@@ -187,7 +187,7 @@ impl FoloApp {
                 "world-reset-session",
                 "Reset to seed",
                 Btn::Secondary,
-                Some("icons/refresh-cw.svg"),
+                "icons/refresh-cw.svg",
                 (!has_session).then_some("Start a session first").or(busy.then_some("Busy")),
                 |this, _, cx| this.world_reset_session(cx),
             );
@@ -301,7 +301,7 @@ impl FoloApp {
                 "world-retry-frame",
                 if busy { "Retrying…" } else { "Retry frame" },
                 Btn::Secondary,
-                Some("icons/refresh-cw.svg"),
+                "icons/refresh-cw.svg",
                 (busy || rollout_busy).then_some("Session request in flight"),
                 |this, window, cx| {
                     this.focus_key("world-rollout-btn", window, cx);
@@ -458,7 +458,7 @@ impl FoloApp {
                     let cur = continuous_vals.get(axis).copied().unwrap_or(0.0).clamp(lo, hi);
                     let label = names.get(axis).cloned().unwrap_or_else(|| format!("Axis {axis}"));
                     let mut axis_btn = |suf: &str, lbl: &'static str, op: fn(f32) -> f32| {
-                        ui.sec(&format!("world-cont-{suf}-{axis}"), lbl, None, move |this, _, cx| {
+                        ui.plain(&format!("world-cont-{suf}-{axis}"), lbl, move |this, _, cx| {
                             if let Some(slot) = this.world.continuous_values.get_mut(axis) {
                                 *slot = op(*slot).clamp(lo, hi);
                             }
@@ -482,7 +482,7 @@ impl FoloApp {
                     "world-act-cont-step",
                     "Step action",
                     Btn::Secondary,
-                    Some("icons/play.svg"),
+                    "icons/play.svg",
                     (!has_session).then_some("Start a session first").or(busy.then_some("Stepping")),
                     |this, _, cx| {
                         let vals = this.world.continuous_values.clone();
@@ -503,7 +503,7 @@ impl FoloApp {
                 "world-rollout-btn",
                 if rollout_busy { "Comparing…" } else { "Compare branches" },
                 Btn::Secondary,
-                Some("icons/git-compare-arrows.svg"),
+                "icons/git-compare-arrows.svg",
                 (!has_session)
                     .then_some("Start a session first")
                     .or(busy.then_some("Session request in flight"))

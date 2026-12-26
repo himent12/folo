@@ -240,12 +240,8 @@ impl FoloApp {
                     .into_any_element()
             }
             Load::Failed(e) => {
-                let retry = self.kit(window, cx).sec(
-                    "ov-models-retry",
-                    "Retry",
-                    Some("icons/refresh-cw.svg"),
-                    |this, _, cx| this.retry_models(cx),
-                );
+                let retry =
+                    self.kit(window, cx).retry("ov-models-retry", |this, _, cx| this.retry_models(cx));
                 vstack(8.)
                     .p(px(16.))
                     .items_start()

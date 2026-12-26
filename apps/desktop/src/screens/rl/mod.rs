@@ -5,13 +5,11 @@ mod policies;
 mod runs;
 mod studio;
 
-use std::rc::Rc;
-
 use folo_ui::{AnyElement, Context, ParentElement, Styled, Window, div};
 
 use crate::api::*;
 use crate::app::FoloApp;
-use crate::controls::Tab;
+use crate::controls::{Btn, Tab};
 use crate::rl::RlTab;
 use crate::screens::overview::kit::*;
 use crate::screens::page_header;
@@ -73,6 +71,49 @@ pub(super) fn rl_usage_summary(u: &LabelUsage) -> String {
     parts.join(" · ")
 }
 
+type ItemAction = fn(&mut FoloApp, String, &mut Context<FoloApp>);
+
+impl ScreenUi<'_, '_, '_, '_> {
+    /// Stop a live training run, keeping its disabled reason while the request is pending.
+    pub(in crate::screens) fn stop_run_btn(
+        &mut self,
+        prefix: &str,
+        id: &str,
+        busy: bool,
+        stop: ItemAction,
+    ) -> S {
+        let id = id.to_owned();
+        self.opt(
+            &format!("{prefix}-{id}"),
+            if busy { "Stopping…" } else { "Stop" },
+            Btn::Danger,
+            "icons/stop.svg",
+            busy.then_some("Stopping run"),
+            move |app, _, cx| stop(app, id.clone(), cx),
+        )
+    }
+
+    /// Remove a finished run, a policy or a generated environment.
+    pub(in crate::screens) fn delete_btn(
+        &mut self,
+        prefix: &str,
+        id: &str,
+        busy: bool,
+        reason: &'static str,
+        delete: ItemAction,
+    ) -> S {
+        let id = id.to_owned();
+        self.opt(
+            &format!("{prefix}-{id}"),
+            if busy { "Deleting…" } else { "Delete" },
+            Btn::Secondary,
+            "icons/trash-2.svg",
+            busy.then_some(reason),
+            move |app, _, cx| delete(app, id.clone(), cx),
+        )
+    }
+}
+
 impl FoloApp {
     /// Root Reinforcement Learning screen (`Route::Rl`).
     pub fn rl_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -96,7 +137,7 @@ impl FoloApp {
         let run_count = self.rl.runs.ready().map(|l| l.len().to_string());
         let policy_count = self.rl.policies.ready().map(|l| l.len().to_string());
 
-        let tab_bar = self.tabs(
+        let tab_bar = self.kit(window, cx).tabs(
             "rl-tabs",
             vec![
                 Tab::new("Studio", env_count),
@@ -104,9 +145,7 @@ impl FoloApp {
                 Tab::new("Policies", policy_count),
             ],
             self.rl.tab.index(),
-            window,
-            cx,
-            Rc::new(|this, idx, _, cx| this.rl_set_tab(RlTab::from_index(idx), cx)),
+            |this, idx, cx| this.rl_set_tab(RlTab::from_index(idx), cx),
         );
 
         let subtitle = match self.rl.tab {

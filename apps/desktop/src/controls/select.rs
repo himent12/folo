@@ -194,50 +194,6 @@ impl FoloApp {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn select_with(
-        &self,
-        key: &'static str,
-        current: SharedString,
-        options: Vec<(SharedString, Option<SharedString>)>,
-        selected: usize,
-        disabled: &[Option<SharedString>],
-        window: &Window,
-        cx: &mut Context<Self>,
-        on_select: OnSelect,
-    ) -> AnyElement {
-        self.select_full(key, current, options, selected, disabled, &[], false, window, cx, on_select)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn compact_select(
-        &self,
-        key: &'static str,
-        current: SharedString,
-        options: Vec<(SharedString, Option<SharedString>)>,
-        selected: usize,
-        window: &Window,
-        cx: &mut Context<Self>,
-        on_select: OnSelect,
-    ) -> AnyElement {
-        self.select_full(key, current, options, selected, &[], &[], true, window, cx, on_select)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn class_select(
-        &self,
-        key: &'static str,
-        current: SharedString,
-        options: Vec<(SharedString, Option<SharedString>)>,
-        classes: &[Option<u32>],
-        selected: usize,
-        window: &Window,
-        cx: &mut Context<Self>,
-        on_select: OnSelect,
-    ) -> AnyElement {
-        self.select_full(key, current, options, selected, &[], classes, true, window, cx, on_select)
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn select_full(
         &self,
         key: &'static str,

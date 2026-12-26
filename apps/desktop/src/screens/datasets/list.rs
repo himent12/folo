@@ -215,7 +215,7 @@ impl FoloApp {
                 let content = if filtered.is_empty() {
                     let clear = self
                         .kit(window, cx)
-                        .sec("ds-filter-clear", "Clear filters", None, |this, w, cx| {
+                        .plain("ds-filter-clear", "Clear filters", |this, w, cx| {
                             this.ds_format_filter = None;
                             this.ds_search.update(cx, |i, cx| i.set_text("", cx));
                             w.focus(&this.ds_search.read(cx).focus_handle(cx));

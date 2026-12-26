@@ -1,7 +1,6 @@
 //! The image browser: one toolbar (split, class, search, sort, count; Boxes, size, Fit / Fill)
 //! and straight under it the virtualised grid of a dataset's images.
 
-use std::rc::Rc;
 use std::sync::Arc;
 
 use folo_ui::prelude::FluentBuilder;
@@ -71,17 +70,15 @@ impl FoloApp {
         let picker = w_fix(if narrow { 104. } else { 116. })
             .id("ds-class-pick")
             .tooltip(tip0("Show only images with a box of this class"))
-            .child(self.class_select(
+            .child(self.kit(window, cx).compact_select(
                 "ds-class",
                 current,
                 options,
-                &classes,
                 self.ds_class.as_ref().filter(|(of, _)| *of == id).map_or(0, |(_, c)| *c as usize + 1),
-                window,
-                cx,
-                Rc::new({
+                &classes,
+                {
                     let id = id.clone();
-                    move |this, i, _, cx| {
+                    move |this, i, cx| {
                         match i.checked_sub(1) {
                             Some(c) => {
                                 this.clear_empty_for(&id);
@@ -92,7 +89,7 @@ impl FoloApp {
                         this.reset_grid_scroll();
                         cx.notify();
                     }
-                }),
+                },
             ));
         let (total, of_word) = match self.ds_split {
             Some(Split::Train) => (ds.splits.train as usize, "train image"),
@@ -129,12 +126,9 @@ impl FoloApp {
                 int(failed.offset as u64),
                 failed.error.message
             );
-            let retry = self.kit(window, cx).sec(
-                "ds-page-retry",
-                "Retry",
-                Some("icons/refresh-cw.svg"),
-                move |this, _, cx| this.retry_failed_image_page(&retry_id, cx),
-            );
+            let retry = self
+                .kit(window, cx)
+                .retry("ds-page-retry", move |this, _, cx| this.retry_failed_image_page(&retry_id, cx));
             Some(
                 hstack(10.)
                     .mb(px(12.))
@@ -172,19 +166,18 @@ impl FoloApp {
             .flex_none()
             .child(fixed_cell(
                 118.,
-                self.compact_select(
+                self.kit(window, cx).compact_select(
                     "ds-img-sort",
                     active_sort.label().into(),
                     sort_opts,
                     sort_sel,
-                    window,
-                    cx,
-                    Rc::new(move |this, i, _, cx| {
+                    &[],
+                    move |this, i, cx| {
                         this.ds_img_dataset = Some(sort_ds.clone());
                         this.ds_img_sort = super::ImageSort::ALL[i];
                         this.reset_grid_scroll();
                         cx.notify();
-                    }),
+                    },
                 ),
             ))
             .when(!filters_active, |d| d.children(reset_stop.map(|fh| div().track_focus(&fh))));
@@ -201,7 +194,7 @@ impl FoloApp {
                 this.reset_grid_scroll();
             });
             let empty_chip = empty_only.then(|| {
-                ui.chip("ds-empty-chip", "Empty images ×", true, None, None, |this, w, cx| {
+                ui.toggle_chip("ds-empty-chip", "Empty images ×", true, |this, w, cx| {
                     this.ds_empty_of = None;
                     this.ds_hover_tile = None;
                     this.ds_scroll_anchor = None;
@@ -212,7 +205,7 @@ impl FoloApp {
             });
             let reset_btn = filters_active.then(|| {
                 let reset_id = id.clone();
-                ui.sec("ds-img-reset", "Reset", None, move |this, _, cx| {
+                ui.plain("ds-img-reset", "Reset", move |this, _, cx| {
                     this.reset_dataset_image_filters(&reset_id, cx)
                 })
                 .tooltip(tip0("Reset split, class, search and sort"))
@@ -294,7 +287,7 @@ impl FoloApp {
             };
             let empty_reset = show_reset.then(|| {
                 let reset_id = id.clone();
-                self.kit(window, cx).sec("ds-img-empty-reset", "Reset filters", None, move |this, w, cx| {
+                self.kit(window, cx).plain("ds-img-empty-reset", "Reset filters", move |this, w, cx| {
                     this.reset_dataset_image_filters(&reset_id, cx);
                     w.focus(&folo_ui::Focusable::focus_handle(this.ds_img_search.read(cx), cx));
                 })

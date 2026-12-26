@@ -38,7 +38,7 @@ impl FoloApp {
             "label-add-box",
             "Add box",
             Btn::Secondary,
-            Some("icons/plus.svg"),
+            "icons/plus.svg",
             add_off,
             (
                 "Add a box in the centre of the view. Move with arrows, resize with Ctrl + arrows.",
@@ -162,15 +162,13 @@ impl FoloApp {
                 .collect();
             let (j, i) = (jid.clone(), img_id.clone());
             let swatches: Vec<_> = (0..job.classes.len()).map(|i| Some(i as u32)).collect();
-            let picker_body = self.class_select(
+            let picker_body = ui.compact_select(
                 "label-class-picker",
                 cls_name(&job.classes, active_cls as u32).into(),
                 options,
-                &swatches,
                 active_cls,
-                window,
-                ui.cx,
-                std::rc::Rc::new(move |this, idx, _, cx| this.set_label_draw_class(&j, &i, idx as u32, cx)),
+                &swatches,
+                move |this, idx, cx| this.set_label_draw_class(&j, &i, idx as u32, cx),
             );
             if short {
                 return hstack(8.)

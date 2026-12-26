@@ -163,52 +163,25 @@ impl FoloApp {
         let mut top_controls = hwrap(space::S_3).items_end();
 
         if let Some(list) = agents {
-            let a_opts: SelOpts = list
-                .iter()
-                .map(|a| (a.name.clone().into(), (!a.available).then(|| "unavailable".into())))
-                .collect();
-            let a_idx = selected_agent.and_then(|s| list.iter().position(|a| a.id == s.id)).unwrap_or(0);
-            let a_label = a_opts.get(a_idx).map(|(l, _)| l.clone()).unwrap_or_else(|| "Agent".into());
-            let agent_meta: Vec<(LabelAgentId, LabelEffort)> =
-                list.iter().map(|a| (a.id, a.default_effort)).collect();
-            let agent_sel = ui.select("rl-agent-select", a_label, a_opts, a_idx, move |this, i, cx| {
-                if let Some(&(id, eff)) = agent_meta.get(i) {
-                    this.rl.agent_id = id;
-                    this.rl.model_idx = 0;
-                    this.rl.effort = eff;
-                    this.rl.fast = false;
-                    cx.notify();
-                }
-            });
+            let agent_sel =
+                ui.agent_select("rl-agent-select", list, selected_agent, "unavailable", |app, id, effort| {
+                    app.rl.agent_id = id;
+                    app.rl.model_idx = 0;
+                    app.rl.effort = effort;
+                    app.rl.fast = false;
+                });
             top_controls = top_controls.child(div().w(px(180.)).child(form_field(t, "Agent", agent_sel)));
 
             if let Some(a) = selected_agent
                 && !a.models.is_empty()
             {
-                let mut m_opts: SelOpts = vec![(
-                    a.default_model
-                        .as_ref()
-                        .map_or_else(|| "Default".into(), |d| format!("Default ({d})").into()),
-                    None,
-                )];
-                m_opts.extend(a.models.iter().map(|m| (m.label.clone().into(), None)));
-                let cur_m = self.rl.model_idx.min(m_opts.len() - 1);
-                let cur_m_label =
-                    m_opts.get(cur_m).map(|(l, _)| l.clone()).unwrap_or_else(|| "Default".into());
-                let model_sel = ui.select("rl-model-select", cur_m_label, m_opts, cur_m, |this, i, cx| {
-                    this.rl.model_idx = i;
-                    cx.notify();
-                });
+                let model_sel =
+                    ui.agent_model("rl-model-select", a, self.rl.model_idx, |app, i| app.rl.model_idx = i);
                 top_controls = top_controls.child(div().w(px(210.)).child(form_field(t, "Model", model_sel)));
             }
         }
 
-        let efforts = [LabelEffort::Low, LabelEffort::Medium, LabelEffort::High];
-        let eff_idx = efforts.iter().position(|e| *e == self.rl.effort).unwrap_or(1);
-        let effort_seg = ui.seg("rl-effort", &["Low", "Medium", "High"], eff_idx, move |this, i, cx| {
-            this.rl.effort = efforts[i.min(2)];
-            cx.notify();
-        });
+        let effort_seg = ui.agent_effort("rl-effort", self.rl.effort, 1, |app, value| app.rl.effort = value);
         top_controls = top_controls.child(form_field(t, "Effort", effort_seg));
 
         if self.rl.supports_fast() {
@@ -242,7 +215,7 @@ impl FoloApp {
             "rl-generate-envs",
             if self.rl.generating { "Generating…" } else { "Generate environments" },
             Btn::Primary,
-            Some("icons/sparkles.svg"),
+            "icons/sparkles.svg",
             why_disabled,
             |this, _, cx| this.rl_generate_envs(cx),
         );
@@ -355,19 +328,11 @@ impl FoloApp {
         let preview = self.rl.preview_images.get(&env.id).cloned();
         let deleting = self.rl.busy_envs.contains(&env.id);
         let toggle_id = env.id.clone();
-        let del_id = env.id.clone();
         let key = format!("rl-env-row-{}", env.id);
 
         let mut ui = self.kit(window, cx);
         let del_btn = (env.source != RlEnvSource::Builtin).then(|| {
-            ui.opt(
-                &format!("rl-env-del-{}", env.id),
-                if deleting { "Deleting…" } else { "Delete" },
-                Btn::Secondary,
-                Some("icons/trash-2.svg"),
-                deleting.then_some("Deleting environment"),
-                move |this, _, cx| this.rl_delete_env(del_id.clone(), cx),
-            )
+            ui.delete_btn("rl-env-del", &env.id, deleting, "Deleting environment", Self::rl_delete_env)
         });
 
         let checkbox = div()
@@ -469,7 +434,7 @@ impl FoloApp {
             "rl-start-run",
             if self.rl.starting_run { "Starting…" } else { "Start RL training" },
             Btn::Primary,
-            Some("icons/zap.svg"),
+            "icons/zap.svg",
             why_disabled,
             |this, _, cx| this.rl_start_run(cx),
         );
@@ -525,17 +490,8 @@ impl FoloApp {
         };
         let active = !run.status.is_terminal();
         let busy = self.rl.busy_runs.contains(&run.id);
-        let stop_id = run.id.clone();
-        let stop_btn = active.then(|| {
-            self.kit(window, cx).opt(
-                &format!("rl-stop-{}", run.id),
-                if busy { "Stopping…" } else { "Stop" },
-                Btn::Danger,
-                Some("icons/stop.svg"),
-                busy.then_some("Stopping run"),
-                move |this, _, cx| this.rl_stop_run(stop_id.clone(), cx),
-            )
-        });
+        let stop_btn =
+            active.then(|| self.kit(window, cx).stop_run_btn("rl-stop", &run.id, busy, Self::rl_stop_run));
 
         let mean_str = run.mean_return.map_or_else(|| "–".into(), |v| format!("{v:.2}"));
         let best_str = run.best_return.map_or_else(|| "–".into(), |v| format!("{v:.2}"));

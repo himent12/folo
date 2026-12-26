@@ -29,8 +29,8 @@ use std::cmp::Ordering;
 use std::rc::Rc;
 
 use folo_ui::{
-    AnyElement, Context, Div, Hsla, ParentElement, Pixels, ScrollHandle, SharedString, Stateful, Styled,
-    Window, div, px,
+    AnyElement, Context, Div, Hsla, ParentElement, Pixels, ScrollHandle, SharedString, Stateful, Styled, div,
+    px,
 };
 
 use crate::api::{Head, Label, Optimizer, ResolvedOptimizer, Run, RunStatus, time};
@@ -42,8 +42,8 @@ use crate::theme::Theme;
 use crate::ui::{LayoutExt, fmt_aug, panel};
 
 pub(super) use kit::{
-    ClickBgExt, ScreenUi as RunCtx, dot_px, ell_sm, fit_prefix, fixed_cols_width, hstack, hwrap, mono_sm,
-    nbsp_count, passing_anchor, sm_tnum as tnum_sm, sm_wrap as wrap_sm, vstack,
+    ClickBgExt, dot_px, ell_sm, fit_prefix, fixed_cols_width, hstack, hwrap, mono_sm, nbsp_count,
+    passing_anchor, sm_tnum as tnum_sm, sm_wrap as wrap_sm, vstack,
 };
 
 /// EMA smoothing factor shared by Run Detail and Multi-Run Compare loss curves (Studio's default).
@@ -237,14 +237,6 @@ pub(super) fn scroll_key_offset(s: &ScrollHandle, step: f32, key: &str) -> Optio
 }
 
 impl FoloApp {
-    pub(super) fn ui_ctx<'a, 'w, 'c, 'cx>(
-        &'a self,
-        w: &'w Window,
-        cx: &'c mut Context<'cx, Self>,
-    ) -> RunCtx<'a, 'w, 'c, 'cx> {
-        self.kit(w, cx)
-    }
-
     pub(super) fn ready_run_data(&self, id: &str) -> Option<&RunData> {
         self.store.run_data.get(id)?.ready()
     }

@@ -210,7 +210,7 @@ impl FoloApp {
         let cal_ready = matches!(&cal_state, Some(Load::Ready(cal)) if super::useful_calibration(cal));
 
         let (cal_btn, open_pg_btn) = {
-            let mut u = self.mctx(window, cx);
+            let mut u = self.kit(window, cx);
             let cal_btn = (self.store.supports_threshold_calibration() && cal_dataset.is_some()).then(|| {
                 let (mid, dsid) = (m.id.clone(), cal_dataset.clone().unwrap());
                 if cal_loading {
@@ -218,14 +218,14 @@ impl FoloApp {
                         "pr-calibrate-thresholds",
                         "Calibrating…",
                         Btn::Secondary,
-                        Some("icons/sliders-horizontal.svg"),
+                        "icons/sliders-horizontal.svg",
                         "Computing per-class optimal F1 thresholds",
                     )
                 } else {
                     u.sec(
                         "pr-calibrate-thresholds",
                         if cal_ready { "Recalibrate" } else { "Calibrate thresholds" },
-                        Some("icons/sliders-horizontal.svg"),
+                        "icons/sliders-horizontal.svg",
                         move |t, _, cx| {
                             t.calibrate_model_thresholds(mid.clone(), dsid.clone(), cal_split, cx)
                         },
@@ -240,7 +240,7 @@ impl FoloApp {
                     "pr-open-playground",
                     if cal_ready { "Use calibrated cutoffs" } else { "Use best F1 cutoff" },
                     if cal_ready { Btn::Primary } else { Btn::Secondary },
-                    Some("icons/scan-eye.svg"),
+                    "icons/scan-eye.svg",
                     move |t, w, cx| t.open_model_in_playground(mid.clone(), true, w, cx),
                 )
                 .tooltip(tip(
@@ -272,10 +272,10 @@ impl FoloApp {
             ),
             Some(Load::Ready(cal)) => {
                 let mid_copy = m.id.clone();
-                let copy_btn = self.mctx(window, cx).sec(
+                let copy_btn = self.kit(window, cx).sec(
                     "pr-copy-thresholds",
                     "Copy JSON",
-                    Some("icons/copy.svg"),
+                    "icons/copy.svg",
                     move |t, _, cx| t.copy_model_calibration_json(&mid_copy, cx),
                 );
                 let count = calibrated_classes(&cal).count();
@@ -318,14 +318,9 @@ impl FoloApp {
             Some(Load::Failed(err)) => {
                 let retry_btn = cal_dataset.map(|dsid| {
                     let mid = m.id.clone();
-                    self.mctx(window, cx).sec(
-                        "pr-retry-calibrate",
-                        "Retry",
-                        Some("icons/refresh-cw.svg"),
-                        move |t, _, cx| {
-                            t.calibrate_model_thresholds(mid.clone(), dsid.clone(), cal_split, cx)
-                        },
-                    )
+                    self.kit(window, cx).retry("pr-retry-calibrate", move |t, _, cx| {
+                        t.calibrate_model_thresholds(mid.clone(), dsid.clone(), cal_split, cx)
+                    })
                 });
                 Some(
                     bar_style(row(8.).justify_between(), t.danger_muted)

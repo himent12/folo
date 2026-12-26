@@ -1,7 +1,5 @@
 //! Dataset registration modal. A server path can point to a different operating system.
 
-use std::rc::Rc;
-
 use folo_ui::{AnyElement, Context, InteractiveElement, KeyDownEvent, ParentElement, Styled, Window};
 
 use super::{dialog_body, dialog_ok_footer, dialog_para, error_note, field_label, hstack, vstack};
@@ -41,30 +39,23 @@ impl FoloApp {
                     }),
                 )
             };
-            let browse = self.button(
-                "reg-browse",
-                "Browse",
-                Btn::Secondary,
-                Some("icons/folder-open.svg"),
-                w,
-                cx,
-                act(|app, _, cx| app.browse_dataset(cx)),
-            );
+            let browse =
+                self.kit(w, cx).sec("reg-browse", "Browse", "icons/folder-open.svg", |app, _, cx| {
+                    app.browse_dataset(cx)
+                });
             let path_box = input(self, path, path_error.is_some() && !fields.path.is_empty(), cx).grow();
             let name_box = input(self, name, name_error.is_some(), cx).w_full();
-            let formats = self.segmented(
+            let formats = self.kit(w, cx).seg(
                 "reg-format",
                 &["Auto-detect", "YOLO", "COCO"],
                 selection,
-                w,
-                cx,
-                Rc::new(|app, index, _, cx| {
+                |app, index, cx| {
                     if let Some(form) = app.register.as_mut().filter(|f| !f.submitting) {
                         form.format = index;
                         form.error = None;
                         cx.notify();
                     }
-                }),
+                },
             );
             let name_note = if let Some(err) = name_error {
                 text(ty::SM, t.danger_text).whitespace_normal().child(err)
@@ -113,15 +104,13 @@ impl FoloApp {
             close.clone(),
         );
         let disabled = if submitting { Some("Indexing images…") } else { path_error.or(name_error) };
-        let add = self.action_button(
+        let add = self.kit(w, cx).opt(
             "reg-add",
             if submitting { "Indexing…" } else { "Add dataset" },
             Btn::Primary,
-            Some("icons/plus.svg"),
+            "icons/plus.svg",
             disabled,
-            w,
-            cx,
-            act(|app, _, cx| app.submit_register(cx)),
+            |app, _, cx| app.submit_register(cx),
         );
         self.dialog_frame(
             &t,

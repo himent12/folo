@@ -17,7 +17,6 @@ mod thresholds;
 pub(crate) use inference::{CANDIDATES, EnhancedFilter, PlayInference};
 
 use std::borrow::Cow;
-use std::rc::Rc;
 
 use folo_ui::prelude::FluentBuilder;
 use folo_ui::{
@@ -26,8 +25,8 @@ use folo_ui::{
 };
 
 use crate::api::{Model, ScoredBox};
-use crate::app::{FoloApp, act};
-use crate::controls::{Btn, tip};
+use crate::app::FoloApp;
+use crate::controls::Btn;
 use crate::screens::kit;
 use crate::screens::th;
 use crate::theme::{Theme, radius, ty};
@@ -152,157 +151,37 @@ pub(super) fn slugify(raw: &str, max_len: usize, fallback: &str) -> String {
     if s.is_empty() { fallback.into() } else { s }
 }
 
-pub(super) enum BtnState {
-    Plain,
-    Tip(SharedString, Option<&'static str>),
-    Off(&'static str),
-}
-
-pub(super) fn opt_tip(ok: bool, msg: impl Into<SharedString>, why: &'static str) -> BtnState {
-    if ok { BtnState::Tip(msg.into(), None) } else { BtnState::Off(why) }
-}
-
-/// Short-lived control builder binding `(app, window, cx)` so repeated buttons/chips stay concise.
-pub(super) struct PlayCtx<'a, 'w, 'c, 'cx> {
-    pub app: &'a FoloApp,
-    pub w: &'w Window,
-    pub cx: &'c mut Context<'cx, FoloApp>,
-}
-
-impl PlayCtx<'_, '_, '_, '_> {
-    pub fn btn(
-        &mut self,
-        k: &str,
-        lbl: impl Into<SharedString>,
-        kind: Btn,
-        ic: &'static str,
-        st: BtnState,
-        f: impl Fn(&mut FoloApp, &mut Window, &mut Context<FoloApp>) + 'static,
-    ) -> AnyElement {
-        let ic = (!ic.is_empty()).then_some(ic);
-        match st {
-            BtnState::Off(why) => {
-                self.app.button_disabled(k, lbl, kind, ic, why, self.w, self.cx).into_any_element()
-            }
-            BtnState::Tip(m, kbd) => self
-                .app
-                .button(k, lbl, kind, ic, self.w, self.cx, act(f))
-                .tooltip(tip(m, kbd))
-                .into_any_element(),
-            BtnState::Plain => self.app.button(k, lbl, kind, ic, self.w, self.cx, act(f)).into_any_element(),
-        }
-    }
-    pub fn sec(
-        &mut self,
-        k: &str,
-        lbl: impl Into<SharedString>,
-        ic: &'static str,
-        f: impl Fn(&mut FoloApp, &mut Window, &mut Context<FoloApp>) + 'static,
-    ) -> AnyElement {
-        self.btn(k, lbl, Btn::Secondary, ic, BtnState::Plain, f)
-    }
-    pub fn sec_st(
-        &mut self,
-        k: &str,
-        lbl: impl Into<SharedString>,
-        ic: &'static str,
-        st: BtnState,
-        f: impl Fn(&mut FoloApp, &mut Window, &mut Context<FoloApp>) + 'static,
-    ) -> AnyElement {
-        self.btn(k, lbl, Btn::Secondary, ic, st, f)
-    }
-    pub fn sec_tip(
-        &mut self,
-        k: &str,
-        lbl: impl Into<SharedString>,
-        ic: &'static str,
-        msg: impl Into<SharedString>,
-        f: impl Fn(&mut FoloApp, &mut Window, &mut Context<FoloApp>) + 'static,
-    ) -> AnyElement {
-        self.sec_st(k, lbl, ic, BtnState::Tip(msg.into(), None), f)
-    }
-    pub fn retry(
-        &mut self,
-        k: &str,
-        f: impl Fn(&mut FoloApp, &mut Window, &mut Context<FoloApp>) + 'static,
-    ) -> AnyElement {
-        self.sec(k, "Retry", "icons/refresh-cw.svg", f)
-    }
-    pub fn ico(
-        &mut self,
-        k: &str,
-        ic: &'static str,
-        msg: &'static str,
-        f: impl Fn(&mut FoloApp, &mut Window, &mut Context<FoloApp>) + 'static,
-    ) -> Stateful<Div> {
-        self.app.icon_button(k, ic, msg, self.w, self.cx, act(f))
-    }
-    pub fn chip(
-        &mut self,
-        k: &str,
-        lbl: impl Into<SharedString>,
-        on: bool,
-        cls: Option<u32>,
-        cnt: Option<u64>,
-        f: impl Fn(&mut FoloApp, &mut Window, &mut Context<FoloApp>) + 'static,
-    ) -> AnyElement {
-        self.app.chip(k, lbl, on, cls, cnt, self.w, self.cx, act(f)).into_any_element()
-    }
-    pub fn bind(
-        &mut self,
-        el: Stateful<Div>,
-        k: &str,
-        r: f32,
-        f: impl Fn(&mut FoloApp, &mut Window, &mut Context<FoloApp>) + 'static,
-    ) -> Stateful<Div> {
-        self.app.bind(el, k, r, self.w, self.cx, act(f))
-    }
-    pub fn link(
+impl kit::ScreenUi<'_, '_, '_, '_> {
+    fn link(
         &mut self,
         t: &Theme,
         k: &'static str,
         lbl: impl Into<SharedString>,
         mr: f32,
-        f: impl Fn(&mut FoloApp, &mut Window, &mut Context<FoloApp>) + 'static,
+        f: impl kit::AppFn,
     ) -> AnyElement {
         let el =
             hover_bg(t, div().id(k).px(px(4.)).when(mr != 0., |d| d.mr(px(mr))).child(inline_link(t, lbl)));
         self.bind(el, k, radius::SM, f).into_any_element()
     }
-    pub fn sec_bar<const N: usize>(
+
+    /// An export action shows its hint only when the data is available.
+    fn export_button(
         &mut self,
-        gap: f32,
-        specs: [(&str, &str, &'static str, BtnState, crate::app::Action); N],
-    ) -> Div {
-        wrap_row(gap).children(specs.into_iter().map(|(k, lbl, ic, st, a)| {
-            let ic = (!ic.is_empty()).then_some(ic);
-            match st {
-                BtnState::Off(why) => self
-                    .app
-                    .button_disabled(k, lbl.to_string(), Btn::Secondary, ic, why, self.w, self.cx)
-                    .into_any_element(),
-                BtnState::Tip(m, kbd) => self
-                    .app
-                    .button(k, lbl.to_string(), Btn::Secondary, ic, self.w, self.cx, a)
-                    .tooltip(tip(m, kbd))
-                    .into_any_element(),
-                BtnState::Plain => self
-                    .app
-                    .button(k, lbl.to_string(), Btn::Secondary, ic, self.w, self.cx, a)
-                    .into_any_element(),
-            }
-        }))
+        key: &str,
+        label: &'static str,
+        icon: &'static str,
+        hint: impl kit::Str,
+        disabled: kit::Opt,
+        export: fn(&mut FoloApp, &mut Context<FoloApp>),
+    ) -> kit::S {
+        self.opt_tip(key, label, Btn::Secondary, icon, disabled, (hint, None), move |app, _, cx| {
+            export(app, cx)
+        })
     }
 }
 
 impl FoloApp {
-    pub(super) fn play_ctx<'a, 'w, 'c, 'cx>(
-        &'a self,
-        w: &'w Window,
-        cx: &'c mut Context<'cx, Self>,
-    ) -> PlayCtx<'a, 'w, 'c, 'cx> {
-        PlayCtx { app: self, w, cx }
-    }
     pub(super) fn play_compare_on(&self) -> bool {
         self.play_compare.enabled && self.store.models.ready().is_none_or(|m| !m.is_empty())
     }
@@ -358,20 +237,19 @@ impl FoloApp {
                 )
             })
             .collect();
-        self.select(
-            key,
-            selected.map_or(empty_label, |m| m.name.clone().into()),
-            items,
-            sel,
-            window,
-            cx,
-            Rc::new(move |this, i, _, cx| {
-                if let Some(id) = ids.get(i) {
-                    on_pick(this, id.clone(), cx);
-                }
-            }),
-        )
-        .into_any_element()
+        self.kit(window, cx)
+            .select(
+                key,
+                selected.map_or(empty_label, |m| m.name.clone().into()),
+                items,
+                sel,
+                move |this, i, cx| {
+                    if let Some(id) = ids.get(i) {
+                        on_pick(this, id.clone(), cx);
+                    }
+                },
+            )
+            .into_any_element()
     }
 
     pub(super) fn play_model_meta(&self, t: &Theme, m: &Model) -> AnyElement {
@@ -389,8 +267,8 @@ impl FoloApp {
         w: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let mut u = self.play_ctx(w, cx);
-        let boxes = u.chip("play-boxes", "Boxes", self.play_boxes, None, None, |a, _, cx| {
+        let mut u = self.kit(w, cx);
+        let boxes = u.toggle_chip("play-boxes", "Boxes", self.play_boxes, |a, _, cx| {
             a.play_boxes = !a.play_boxes;
             if !a.play_boxes {
                 a.clear_play_hover();
@@ -399,7 +277,7 @@ impl FoloApp {
             cx.notify();
         });
         let labels =
-            u.chip("play-labels", "Labels", self.play_boxes && self.play_labels, None, None, |a, _, cx| {
+            u.toggle_chip("play-labels", "Labels", self.play_boxes && self.play_labels, |a, _, cx| {
                 if !a.play_boxes {
                     (a.play_boxes, a.play_labels) = (true, true);
                 } else {
@@ -498,8 +376,8 @@ impl FoloApp {
                     .child(tnum_sm(if hot { t.text_secondary } else { t.text_tertiary }, dims).w_fix(size_w))
                     .child(bar_4px(t.bg_inset, score, t.class_on(b.class, crate::theme::Surface::Panel)))
                     .child(tnum_sm(t.text_primary, format!("{score:.2}")).w(px(36.)).text_right());
-                self.play_ctx(window, cx)
-                    .bind(el, &key, radius::SM, move |a, _, cx| {
+                self.kit(window, cx)
+                    .bind_sm(el, &key, move |a, _, cx| {
                         let (hover, from_stage) = a.hover_slot(is_b);
                         *from_stage = false;
                         *hover = (*hover != Some(i)).then_some(i);

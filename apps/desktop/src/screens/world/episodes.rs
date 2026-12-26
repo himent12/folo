@@ -65,7 +65,7 @@ impl FoloApp {
                 "world-ep-page-prev",
                 "Previous page",
                 Btn::Secondary,
-                Some("icons/chevron-left.svg"),
+                "icons/chevron-left.svg",
                 (offset == 0).then_some("First page"),
                 move |app, _, cx| app.world_episode_page(offset.saturating_sub(EPISODE_PAGE_SIZE), cx),
             )
@@ -109,7 +109,7 @@ impl FoloApp {
                     current.id.clone().into(),
                     opts,
                     state.selected,
-                    |app, i, cx| app.world_select_episode(i, cx),
+                    FoloApp::world_select_episode,
                 );
                 let mut controls = hwrap(12.).child(div().grow().min_w(px(192.)).child(picker));
                 if page.total > EPISODE_PAGE_SIZE {
@@ -119,7 +119,7 @@ impl FoloApp {
                         "world-ep-page-next",
                         "Next page",
                         Btn::Secondary,
-                        Some("icons/chevron-right.svg"),
+                        "icons/chevron-right.svg",
                         (end >= page.total).then_some("Last page"),
                         move |app, _, cx| app.world_episode_page(end, cx),
                     );
@@ -193,7 +193,7 @@ impl FoloApp {
             "world-ep-prev",
             "Previous frame",
             Btn::Secondary,
-            Some("icons/chevron-left.svg"),
+            "icons/chevron-left.svg",
             (index == 0).then_some("First frame"),
             |app, _, cx| app.world_seek_frame(app.world.inspector.index.saturating_sub(1), cx),
         );
@@ -201,7 +201,7 @@ impl FoloApp {
             "world-ep-next",
             "Next frame",
             Btn::Secondary,
-            Some("icons/chevron-right.svg"),
+            "icons/chevron-right.svg",
             (index == last).then_some("Last frame"),
             |app, _, cx| app.world_seek_frame(app.world.inspector.index + 1, cx),
         );

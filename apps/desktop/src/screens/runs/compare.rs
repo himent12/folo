@@ -1,7 +1,6 @@
 //! Side-by-side Multi-Run Compare screen (`Route::RunCompare`): overlaid mAP & training loss
 //! curves, selectable baseline, per-run chip isolation, and hyperparameter & outcome diff table.
 
-use std::rc::Rc;
 use std::sync::Arc;
 
 use folo_ui::prelude::FluentBuilder;
@@ -129,8 +128,8 @@ impl FoloApp {
     pub fn run_compare_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = theme(cx);
         let back = self
-            .ui_ctx(window, cx)
-            .sec("run-cmp-back", "All runs", Some("icons/arrow-left.svg"), |this, w, cx| {
+            .kit(window, cx)
+            .sec("run-cmp-back", "All runs", "icons/arrow-left.svg", |this, w, cx| {
                 this.navigate(Route::Runs, w, cx)
             })
             .into_any_element();
@@ -180,15 +179,15 @@ impl FoloApp {
         };
         let mut actions = vec![back];
         if chosen.len() >= 2 {
-            let mut ui = self.ui_ctx(window, cx);
+            let mut ui = self.kit(window, cx);
             actions.push(
-                ui.sec("run-cmp-save-csv", "Save CSV", Some("icons/download.svg"), |this, _, cx| {
+                ui.sec("run-cmp-save-csv", "Save CSV", "icons/download.svg", |this, _, cx| {
                     this.export_run_comparison(false, cx)
                 })
                 .into_any_element(),
             );
             actions.push(
-                ui.sec("run-cmp-copy-md", "Copy Markdown", Some("icons/copy.svg"), |this, _, cx| {
+                ui.sec("run-cmp-copy-md", "Copy Markdown", "icons/copy.svg", |this, _, cx| {
                     this.export_run_comparison(true, cx)
                 })
                 .into_any_element(),
@@ -198,10 +197,10 @@ impl FoloApp {
             detail_header(&t, text(ty::X2XL, t.text_primary).child("Compare runs"), subtitle, actions);
         let chips_bar = self.run_compare_chips(&t, &chosen, &candidates, window, cx);
         if chosen.len() < 2 {
-            let back_btn = self.ui_ctx(window, cx).sec(
+            let back_btn = self.kit(window, cx).sec(
                 "run-cmp-empty-back",
                 "Back to Runs",
-                Some("icons/arrow-left.svg"),
+                "icons/arrow-left.svg",
                 |this, w, cx| this.navigate(Route::Runs, w, cx),
             );
             let title = if chosen.is_empty() {
@@ -255,7 +254,7 @@ impl FoloApp {
         let t = *t;
         let pinned = self.run_compare.pinned_run.clone();
         let mut bar = hwrap(8.);
-        let mut ui = self.ui_ctx(window, cx);
+        let mut ui = self.kit(window, cx);
         for (slot, r) in chosen.iter().enumerate() {
             let (is_base, is_focused) = (slot == 0, pinned.as_deref() == Some(r.id.as_str()));
             let (rid_open, rid_rm, rid_pin) = (r.id.clone(), r.id.clone(), r.id.clone());
@@ -315,18 +314,16 @@ impl FoloApp {
                     (c.name.clone().into(), Some(detail.into()))
                 })
                 .collect();
-            let adder = self.select(
+            let adder = self.kit(window, cx).select(
                 "run-cmp-add",
                 "Add run…".into(),
                 options,
                 candidates.len(),
-                window,
-                cx,
-                Rc::new(move |this, i, _, cx| {
+                move |this, i, cx| {
                     if let Some(rid) = cand_ids.get(i).cloned() {
                         this.run_compare_add(rid, cx);
                     }
-                }),
+                },
             );
             bar = bar.child(div().w(px(210.)).child(adder));
         }
@@ -347,7 +344,7 @@ impl FoloApp {
         if failed.is_empty() {
             return None;
         }
-        let mut ui = self.ui_ctx(window, cx);
+        let mut ui = self.kit(window, cx);
         let rows: Vec<_> = failed
             .into_iter()
             .map(|(r, err)| {
@@ -541,7 +538,7 @@ impl FoloApp {
         });
         let (map_metric_seg, x_axis_seg, loss_part_seg, loss_scale_seg, loss_smooth_seg) = {
             const PARTS: [usize; 4] = [3, 0, 1, 2];
-            let mut ui = self.ui_ctx(window, cx);
+            let mut ui = self.kit(window, cx);
             (
                 ui.seg_bool(
                     "run-cmp-map-metric",
@@ -629,7 +626,7 @@ impl FoloApp {
             .rule_b(&t)
             .child(fixed_cell(lead_w, caption(&t, "Setting")));
         {
-            let mut ui = self.ui_ctx(window, cx);
+            let mut ui = self.kit(window, cx);
             for (slot, r) in chosen.iter().enumerate() {
                 let role = if slot == 0 {
                     div()
@@ -639,7 +636,7 @@ impl FoloApp {
                         .into_any_element()
                 } else {
                     let rid = r.id.clone();
-                    ui.sec(&format!("run-cmp-base-{}", r.id), "Make baseline", None, move |this, w, cx| {
+                    ui.plain(&format!("run-cmp-base-{}", r.id), "Make baseline", move |this, w, cx| {
                         this.run_compare_make_baseline(&rid, cx);
                         this.focus_key_and_reveal(&format!("run-cmp-open-{rid}"), w, cx);
                     })
@@ -794,7 +791,7 @@ impl FoloApp {
                 if n == 1 { "setting" } else { "settings" }
             );
             let ic = if show_same { "icons/chevron-up.svg" } else { "icons/chevron-down.svg" };
-            let toggle = self.ui_ctx(window, cx).sec("run-cmp-same-toggle", lbl, Some(ic), |this, _, cx| {
+            let toggle = self.kit(window, cx).sec("run-cmp-same-toggle", lbl, ic, |this, _, cx| {
                 this.run_compare.show_identical = !this.run_compare.show_identical;
                 cx.notify();
             });

@@ -245,7 +245,7 @@ impl FoloApp {
         let classes_expanded = more > 0 && self.model_classes_expanded.contains(&m.id);
         let mut class_actions: Vec<AnyElement> = Vec::new();
         {
-            let mut u = self.mctx(window, cx);
+            let mut u = self.kit(window, cx);
             if more > 0 {
                 let mid = m.id.clone();
                 let lbl: SharedString = if classes_expanded {
@@ -309,7 +309,7 @@ impl FoloApp {
                     .map(|(id, name, split)| (Some(id), name, split, ev.map(|e| e.images as u64)))
             });
         {
-            let mut u = self.mctx(window, cx);
+            let mut u = self.kit(window, cx);
             match (&run, m.source) {
                 (Some(r), _) => {
                     let run_link = nav_link(

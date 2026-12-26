@@ -71,7 +71,7 @@ impl FoloApp {
     }
 
     fn matrix_pages(&self, page: Page, rows: bool, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let mut u = self.mctx(window, cx);
+        let mut u = self.kit(window, cx);
         let axis = if rows { "Rows" } else { "Columns" };
         let mut button = |next| {
             let (key, hint) = match (rows, next) {
@@ -113,10 +113,9 @@ impl FoloApp {
             .zip(ev.confusion_iou)
             .map(|(c, i)| format!(" · conf {} · IoU {:.2}", fmt_conf(c), i))
             .unwrap_or_default();
-        let seg =
-            self.mctx(window, cx).seg("cm-norm", &["Row %", "Counts"], usize::from(!norm), |t, i, _| {
-                t.confusion_norm = i == 0;
-            });
+        let seg = self.kit(window, cx).seg("cm-norm", &["Row %", "Counts"], usize::from(!norm), |t, i, _| {
+            t.confusion_norm = i == 0;
+        });
         let n = ev.confusion.len();
         if n < 2 || ev.confusion.iter().any(|r| r.len() != n) {
             return panel_col(&t)
@@ -494,7 +493,7 @@ impl FoloApp {
                 .child(sm_tnum(t.text_primary, pct).w_fix(36.).text_right());
                 let cell = (e.r, e.c);
                 let classes = ev.confusion.len() - 1;
-                list = list.child(self.mctx(window, cx).bind_sm(el, &key, move |this, w, cx| {
+                list = list.child(self.kit(window, cx).bind_sm(el, &key, move |this, w, cx| {
                     if this.cm_cell == Some(cell) {
                         this.cm_cell = None;
                     } else {

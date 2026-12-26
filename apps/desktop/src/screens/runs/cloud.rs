@@ -11,7 +11,7 @@ use super::{hstack, tnum_sm, vstack};
 use crate::api::{
     CloudInstance, CloudPhase, Label, LogLevel, LogLine, Run, RunCloud, RunExt, RunStatus, time,
 };
-use crate::app::{FoloApp, act};
+use crate::app::FoloApp;
 use crate::cloud::PhaseState;
 use crate::controls::tip;
 use crate::theme::{Theme, radius, theme, ty};
@@ -504,7 +504,7 @@ impl FoloApp {
         let settings_link =
             |key: &'static str, el: folo_ui::Stateful<folo_ui::Div>, cx: &mut Context<Self>| {
                 let instance_id = pending_peer.map(|i| i.id.clone()).or_else(|| c.instance_id.clone());
-                self.bind(
+                self.kit(window, cx).bind_sm(
                     el.accessible("Cloud settings", folo_ui::AccessibleRole::Button)
                         .px(px(4.))
                         .mx(px(-4.))
@@ -512,10 +512,7 @@ impl FoloApp {
                         .cursor_pointer()
                         .hover(|s| s.bg(t.bg_hover)),
                     key,
-                    radius::SM,
-                    window,
-                    cx,
-                    act(move |this, w, cx| this.open_cloud_settings(instance_id.clone(), w, cx)),
+                    move |this, w, cx| this.open_cloud_settings(instance_id.clone(), w, cx),
                 )
             };
         let warn =

@@ -5,7 +5,6 @@ use folo_ui::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, p
 
 use crate::api::*;
 use crate::app::FoloApp;
-use crate::controls::Btn;
 use crate::rl::RlTab;
 use crate::screens::overview::kit::*;
 use crate::screens::{loading_rows, th};
@@ -51,25 +50,23 @@ impl FoloApp {
                         let busy = self.rl.busy_policies.contains(&p.id);
                         let (sz_val, sz_unit) = bytes(p.size_bytes);
                         let base_id = format!("omni-rl:{}", p.id);
-                        let del_id = p.id.clone();
                         let mut ui = self.kit(window, cx);
                         let use_btn = ui.sec(
                             &format!("rl-policy-use-{}", p.id),
                             "Use as base",
-                            Some("icons/zap.svg"),
+                            "icons/zap.svg",
                             move |this, _, cx| {
                                 this.rl.selected_base_id = Some(base_id.clone());
                                 this.rl.tab = RlTab::Studio;
                                 cx.notify();
                             },
                         );
-                        let del_btn = ui.opt(
-                            &format!("rl-policy-del-{}", p.id),
-                            if busy { "Deleting…" } else { "Delete" },
-                            Btn::Secondary,
-                            Some("icons/trash-2.svg"),
-                            busy.then_some("Deleting policy"),
-                            move |this, _, cx| this.rl_delete_policy(del_id.clone(), cx),
+                        let del_btn = ui.delete_btn(
+                            "rl-policy-del",
+                            &p.id,
+                            busy,
+                            "Deleting policy",
+                            Self::rl_delete_policy,
                         );
                         hstack(space::S_3)
                             .h(px(tsize::ROW))

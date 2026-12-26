@@ -11,8 +11,6 @@ mod runs;
 #[cfg(test)]
 pub(crate) use runs::{is_eval_world_epoch, latest_eval_world_epoch, world_acs_eval_points};
 
-use std::rc::Rc;
-
 use folo_ui::{AnyElement, Context, Div, IntoElement, ParentElement, Styled, Window, div};
 
 use crate::api::*;
@@ -23,6 +21,20 @@ use crate::screens::page_header;
 use crate::theme::{Theme, space, theme};
 use crate::ui::*;
 use crate::world::WorldTab;
+
+/// Resolve the live form on interaction and keep its index within the backing options.
+fn form_index<T: 'static>(
+    form: fn(&mut FoloApp) -> Option<&mut T>,
+    len: usize,
+    slot: fn(&mut T) -> &mut usize,
+) -> impl IdxFn {
+    move |app: &mut FoloApp, index, cx: &mut Context<FoloApp>| {
+        if let Some(form) = form(app) {
+            *slot(form) = index % len;
+        }
+        cx.notify();
+    }
+}
 
 pub(super) fn action_space_summary(space: &WorldActionSpace) -> String {
     match space {
@@ -107,7 +119,7 @@ impl FoloApp {
             None => ("View datasets", "world-first-datasets"),
         };
         self.kit(window, cx)
-            .pri(key, label, Some("icons/arrow-right.svg"), move |this, w, cx| {
+            .pri(key, label, "icons/arrow-right.svg", move |this, w, cx| {
                 if ready == Some(true) {
                     this.world_set_tab(WorldTab::Runs, cx);
                     if this.world.new_run_form.is_none() {
@@ -160,7 +172,7 @@ impl FoloApp {
         let run_count = self.world.runs.ready().map(|l| l.runs.len().to_string());
         let model_count = self.world.models.ready().map(|l| l.models.len().to_string());
 
-        let tab_bar = self.tabs(
+        let tab_bar = self.kit(window, cx).tabs(
             "world-tabs",
             vec![
                 Tab::new("Playground", None),
@@ -170,9 +182,7 @@ impl FoloApp {
                 Tab::new("RL Lab", None),
             ],
             self.world.tab.index(),
-            window,
-            cx,
-            Rc::new(|this, idx, _, cx| this.world_set_tab(WorldTab::from_index(idx), cx)),
+            |this, idx, cx| this.world_set_tab(WorldTab::from_index(idx), cx),
         );
 
         let subtitle = match self.world.tab {

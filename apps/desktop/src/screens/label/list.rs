@@ -10,6 +10,7 @@ use super::{ClickBgExt, empty_panel, hstack, hwrap, job_status, run_agent_summar
 use crate::api::{LabelJob, time};
 use crate::app::{FoloApp, Route};
 use crate::label::{LabelJobFilter, filter_label_jobs};
+use crate::screens::kit::RowKeys;
 use crate::screens::{loading_rows, page_header, th};
 use crate::theme::theme;
 use crate::ui::*;
@@ -76,10 +77,6 @@ impl FoloApp {
                 (LabelJobFilter::Failed, "Failed", failed_n),
                 (LabelJobFilter::Idle, "Idle", l.len().saturating_sub(active_n + failed_n)),
             ];
-            let labels: Vec<String> =
-                buckets.iter().map(|(_, s, n)| format!("{s}\u{a0}{}", int(*n as u64))).collect();
-            let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-            let sel = buckets.iter().position(|(b, _, _)| *b == filter).unwrap_or(0);
             let search = self.search_field(
                 "label-search",
                 self.label_search.clone(),
@@ -88,12 +85,17 @@ impl FoloApp {
                 cx,
             );
             let mut ui = self.kit(window, cx);
-            let seg = ui.seg("label-filter", &refs, sel, move |this, i, cx| {
-                this.label.list_filter = buckets[i.min(buckets.len() - 1)].0;
-                cx.notify();
-            });
+            let seg = ui.count_seg(
+                "label-filter",
+                buckets.map(|(f, label, count)| (f, label, int(count as u64))),
+                filter,
+                |app, filter, cx| {
+                    app.label.list_filter = filter;
+                    cx.notify();
+                },
+            );
             let reset_btn = filters_active.then(|| {
-                ui.sec("label-filter-reset", "Reset", None, |this, _, cx| this.reset_label_list_filters(cx))
+                ui.plain("label-filter-reset", "Reset", |this, _, cx| this.reset_label_list_filters(cx))
                     .into_any_element()
             });
             hwrap(8.).child(seg).child(div().flex_1()).child(search).children(reset_btn)
@@ -116,9 +118,7 @@ impl FoloApp {
             Some(l) if l.is_empty() => {
                 let cta = self
                     .kit(window, cx)
-                    .pri("label-empty-new", "New labeling job", Some("icons/plus.svg"), |this, w, cx| {
-                        this.open_new_label_job(w, cx)
-                    })
+                    .pri("label-empty-new", "New labeling job", "icons/plus.svg", FoloApp::open_new_label_job)
                     .into_any_element();
                 empty_panel(
                     &t,
@@ -132,15 +132,11 @@ impl FoloApp {
             Some(l) => {
                 let shown: Vec<&LabelJob> = filter_label_jobs(&l, filter, &query);
                 if shown.is_empty() {
-                    let reset = self.kit(window, cx).sec(
-                        "label-empty-reset",
-                        "Reset filters",
-                        None,
-                        |this, w, cx| {
+                    let reset =
+                        self.kit(window, cx).plain("label-empty-reset", "Reset filters", |this, w, cx| {
                             this.reset_label_list_filters(cx);
                             w.focus(&this.label_search.read(cx).focus_handle(cx));
-                        },
-                    );
+                        });
                     panel(&t)
                         .overflow_hidden()
                         .pair(
@@ -156,20 +152,11 @@ impl FoloApp {
                         )
                         .into_any_element()
                 } else {
-                    let first_id = shown.first().map(|j| j.id.clone());
-                    let last_id = shown.last().map(|j| j.id.clone());
+                    let keys = RowKeys::new("label-row", shown.iter().map(|job| &job.id));
                     let rows: Vec<AnyElement> = (0..shown.len())
                         .map(|i| {
                             let job = shown[i];
                             let (id, key) = (job.id.clone(), format!("label-row-{}", job.id));
-                            let (prev_id, next_id) = (
-                                i.checked_sub(1).map(|j| shown[j].id.clone()),
-                                shown.get(i + 1).map(|j| j.id.clone()),
-                            );
-                            let (home_id, end_id) = (
-                                (i > 0).then(|| first_id.clone()).flatten(),
-                                (i + 1 < shown.len()).then(|| last_id.clone()).flatten(),
-                            );
                             let (st_label, st_tone, st_kind) = job_status(job);
                             let ratio = if job.counts.images > 0 {
                                 (job.counts.labeled as f32 / job.counts.images as f32).clamp(0.0, 1.0)
@@ -184,23 +171,7 @@ impl FoloApp {
                                 .h(px(44.))
                                 .rule_b(&t)
                                 .click_bg(&t)
-                                .on_key_down(cx.listener(move |this, ev: &folo_ui::KeyDownEvent, w, cx| {
-                                    let m = &ev.keystroke.modifiers;
-                                    if m.control || m.alt || m.platform || m.shift {
-                                        return;
-                                    }
-                                    let target = match ev.keystroke.key.as_str() {
-                                        "down" => next_id.as_deref(),
-                                        "up" => prev_id.as_deref(),
-                                        "home" => home_id.as_deref(),
-                                        "end" => end_id.as_deref(),
-                                        _ => return,
-                                    };
-                                    if let Some(tid) = target {
-                                        this.focus_key_and_reveal(&format!("label-row-{tid}"), w, cx);
-                                        cx.stop_propagation();
-                                    }
-                                }))
+                                .on_key_down(cx.listener(keys.at(i)))
                                 .child(
                                     vstack(1.).grow_from(160.).pair(
                                         hstack(6.)

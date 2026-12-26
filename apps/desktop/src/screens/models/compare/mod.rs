@@ -236,8 +236,8 @@ impl FoloApp {
         let partial = self.store.runs.error().is_some() || self.store.datasets.error().is_some();
         let all_models = self.store.models.ready().filter(|_| self.comparison_context_settled()).cloned();
         let back_btn = self
-            .mctx(window, cx)
-            .sec("model-cmp-back", "All models", Some("icons/arrow-left.svg"), |t, w, cx| {
+            .kit(window, cx)
+            .sec("model-cmp-back", "All models", "icons/arrow-left.svg", |t, w, cx| {
                 t.navigate(Route::Models, w, cx)
             })
             .into_any_element();
@@ -301,7 +301,7 @@ impl FoloApp {
         disambiguate(&mut chosen, &all);
         let off = self.model_compare.pending().then_some("Waiting for evaluations");
         let mut actions: Vec<AnyElement> = {
-            let mut u = self.mctx(window, cx);
+            let mut u = self.kit(window, cx);
             [
                 ("model-cmp-copy-csv", "Copy CSV", Btn::Secondary, "icons/copy.svg", false, false),
                 ("model-cmp-save-csv", "Save CSV", Btn::Secondary, "icons/download.svg", false, true),
@@ -310,7 +310,7 @@ impl FoloApp {
             ]
             .into_iter()
             .map(|(k, lbl, kind, ic, md, save)| {
-                u.opt(k, lbl, kind, Some(ic), off, move |t, _, cx| t.export_model_compare(md, save, cx))
+                u.opt(k, lbl, kind, ic, off, move |t, _, cx| t.export_model_compare(md, save, cx))
                     .into_any_element()
             })
             .collect()
@@ -342,12 +342,7 @@ impl FoloApp {
             row(12.).pair(
                 sm_wrap(t.text_secondary, "Run or dataset details are unavailable. Check the score sources.")
                     .grow(),
-                self.mctx(window, cx).sec(
-                    "model-cmp-retry",
-                    "Retry",
-                    Some("icons/refresh-cw.svg"),
-                    |app, _, cx| app.retry_all(cx),
-                ),
+                self.kit(window, cx).retry("model-cmp-retry", |app, _, cx| app.retry_all(cx)),
             )
         });
         self.page_frame(
@@ -412,14 +407,12 @@ impl FoloApp {
                 let index = candidates.iter().position(|c| c.id == m.id).unwrap_or(0);
                 let ids: Vec<_> = candidates.iter().map(|c| c.id.clone()).collect();
                 let selected = m.id.clone();
-                let menu = self.select(
+                let menu = self.kit(window, cx).select(
                     SLOT_KEYS[slot],
                     m.name.clone().into(),
                     self.comparison_labels(&candidates),
                     index,
-                    window,
-                    cx,
-                    Rc::new(move |app, i, _, cx| {
+                    move |app, i, cx| {
                         if let Some(id) = ids.get(i)
                             && app.model_compare.ids.get(slot) == Some(&selected)
                             && !app.model_compare.ids.contains(id)
@@ -428,14 +421,14 @@ impl FoloApp {
                             app.model_compare.ids[slot].clone_from(id);
                             cx.notify();
                         }
-                    }),
+                    },
                 );
                 div().w(px(if chosen.len() >= 3 { 138. } else { 188. })).child(menu)
             } else {
                 sm(t.text_primary, m.name.clone()).med().max_w(px(180.)).ellipsis()
             };
             let (open_btn, base_btn, rm_btn) = {
-                let mut u = self.mctx(window, cx);
+                let mut u = self.kit(window, cx);
                 let mid_open = m.id.clone();
                 let open_btn = u.ico(
                     &format!("model-cmp-open-{}", m.id),
@@ -445,7 +438,7 @@ impl FoloApp {
                 );
                 let base_btn = (!is_base).then(|| {
                     let mid_base = m.id.clone();
-                    u.sec(&format!("model-cmp-base-{}", m.id), "Set baseline", None, move |t, w, cx| {
+                    u.plain(&format!("model-cmp-base-{}", m.id), "Set baseline", move |t, w, cx| {
                         t.model_compare_make_baseline(&mid_base, cx);
                         t.focus_key_and_reveal(&format!("model-cmp-open-{mid_base}"), w, cx);
                     })
@@ -629,12 +622,10 @@ impl FoloApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let ap50 = self.model_compare.ap50;
-        let selector = self.mctx(window, cx).seg(
-            "model-cmp-ap",
-            &["AP50-95", "AP50"],
-            usize::from(ap50),
-            |app, i, _| app.model_compare.ap50 = i == 1,
-        );
+        let selector =
+            self.kit(window, cx).seg("model-cmp-ap", &["AP50-95", "AP50"], usize::from(ap50), |app, i, _| {
+                app.model_compare.ap50 = i == 1
+            });
         let header = panel_header(t, "Per-class AP").child(selector);
         let mut p = panel_col(t)
             .overflow_hidden()
@@ -649,7 +640,7 @@ impl FoloApp {
             ));
             if failed {
                 let id = m.id.clone();
-                cell = cell.child(self.mctx(window, cx).retry(
+                cell = cell.child(self.kit(window, cx).retry(
                     &format!("model-cmp-retry-{id}"),
                     move |app, w, cx| {
                         if app

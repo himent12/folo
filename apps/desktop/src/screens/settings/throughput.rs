@@ -177,7 +177,7 @@ impl FoloApp {
             "tp-measure",
             if self.bench_busy { "Measuring…" } else { "Measure now" },
             Btn::Secondary,
-            Some("icons/timer.svg"),
+            "icons/timer.svg",
             self.bench_busy.then_some("A probe is running: a few seconds of training, then predictions"),
             ("Trains folo-n at 320 px for about 4 s on synthetic images, then times predictions (about 8 s in all)", None),
             |this, _, cx| this.measure_now(cx),

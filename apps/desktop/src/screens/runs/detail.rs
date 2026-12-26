@@ -53,16 +53,16 @@ impl FoloApp {
             None => "Resume".into(),
         };
         let ic = if again { "icons/refresh-cw.svg" } else { "icons/play.svg" };
-        let mut ui = self.ui_ctx(window, cx);
+        let mut ui = self.kit(window, cx);
         if self.store.health.ready().is_some_and(|h| h.mock) {
-            return ui.dis("run-resume", label, Btn::Secondary, Some(ic), DEMO_NO_RESUME).into_any_element();
+            return ui.dis("run-resume", label, Btn::Secondary, ic, DEMO_NO_RESUME).into_any_element();
         }
         let why = if again {
             "No epoch finished: starts over with the same config"
         } else {
             "Continues from the last saved checkpoint"
         };
-        ui.sec_tip("run-resume", label, Some(ic), why, move |this, _, cx| this.resume_run(rid.clone(), cx))
+        ui.sec_tip("run-resume", label, ic, why, move |this, _, cx| this.resume_run(rid.clone(), cx))
             .into_any_element()
     }
 
@@ -101,7 +101,7 @@ impl FoloApp {
         let mut actions = Vec::new();
         match r.status {
             RunStatus::Running | RunStatus::Queued => {
-                let mut ui = self.ui_ctx(window, cx);
+                let mut ui = self.kit(window, cx);
                 if r.status == RunStatus::Queued
                     && r.queue_position.is_some_and(|p| p > 1)
                     && self.store.features.iter().any(|f| f == "queue_control")
@@ -111,7 +111,7 @@ impl FoloApp {
                         ui.sec_tip(
                             "run-next",
                             "Start next",
-                            Some("icons/play.svg"),
+                            "icons/play.svg",
                             "Move it to the front of the queue",
                             move |this, _, cx| this.move_queued(rid.clone(), QueueAction::Top, cx),
                         )
@@ -121,7 +121,7 @@ impl FoloApp {
                 let rid = r.id.clone();
                 let lbl = if waiting { "Remove from queue" } else { "Stop run" };
                 actions.push(
-                    ui.btn("run-stop", lbl, Btn::Danger, Some("icons/stop.svg"), move |this, w, cx| {
+                    ui.btn("run-stop", lbl, Btn::Danger, "icons/stop.svg", move |this, w, cx| {
                         this.ask_stop(rid.clone(), w, cx);
                         cx.notify();
                     })
@@ -133,12 +133,12 @@ impl FoloApp {
                     actions.push(self.resume_button(&r, window, cx));
                 }
                 let (run_clone, cfg) = (r.clone(), r.config.clone());
-                let mut ui = self.ui_ctx(window, cx);
+                let mut ui = self.kit(window, cx);
                 actions.push(
                     ui.sec_tip(
                         "run-clone-cfg",
                         "Clone config",
-                        Some("icons/copy.svg"),
+                        "icons/copy.svg",
                         "Open New run prefilled with this run's configuration",
                         move |this, w, cx| this.open_new_run_from_run(&run_clone, &cfg, None, w, cx),
                     )
@@ -147,26 +147,17 @@ impl FoloApp {
                 if let Some(mid) = r.model_id.clone() {
                     let m2 = mid.clone();
                     actions.push(
-                        ui.sec(
-                            "run-try",
-                            "Try in Playground",
-                            Some("icons/scan-eye.svg"),
-                            move |this, w, cx| {
-                                this.play_pred = Load::Idle;
-                                this.navigate(Route::Playground, w, cx);
-                                this.pick_play_model(m2.clone(), cx);
-                            },
-                        )
+                        ui.sec("run-try", "Try in Playground", "icons/scan-eye.svg", move |this, w, cx| {
+                            this.play_pred = Load::Idle;
+                            this.navigate(Route::Playground, w, cx);
+                            this.pick_play_model(m2.clone(), cx);
+                        })
                         .into_any_element(),
                     );
                     actions.push(
-                        ui.btn(
-                            "run-model",
-                            "Open model",
-                            Btn::Primary,
-                            Some("icons/box.svg"),
-                            move |this, w, cx| this.navigate(Route::Model(mid.clone()), w, cx),
-                        )
+                        ui.pri("run-model", "Open model", "icons/box.svg", move |this, w, cx| {
+                            this.navigate(Route::Model(mid.clone()), w, cx)
+                        })
                         .into_any_element(),
                     );
                 }
@@ -194,13 +185,12 @@ impl FoloApp {
                     "New run from this config"
                 };
                 let run_retry = r.clone();
-                let mut ui = self.ui_ctx(window, cx);
+                let mut ui = self.kit(window, cx);
                 actions.push(
-                    ui.btn(
+                    ui.pri(
                         "run-retry-cfg",
                         retry_label(r.config.batch, cfg.batch),
-                        Btn::Primary,
-                        Some("icons/refresh-cw.svg"),
+                        "icons/refresh-cw.svg",
                         move |this, w, cx| this.open_new_run_from_run(&run_retry, &cfg, note.clone(), w, cx),
                     )
                     .accessible(retry_name, folo_ui::AccessibleRole::Button)
@@ -212,7 +202,7 @@ impl FoloApp {
 
         let has_compare = self.store.runs.ready().is_some_and(|l| l.len() >= 2);
         {
-            let mut ui = self.ui_ctx(window, cx);
+            let mut ui = self.kit(window, cx);
             let delete = if waiting {
                 None
             } else if r.status.is_active() {
@@ -220,12 +210,12 @@ impl FoloApp {
                     "run-delete",
                     "Delete",
                     Btn::Secondary,
-                    Some("icons/trash-2.svg"),
+                    "icons/trash-2.svg",
                     "Stop it first: an active run can't be deleted",
                 ))
             } else {
                 let target = DeleteTarget::Run(r.id.clone());
-                Some(ui.sec("run-delete", "Delete", Some("icons/trash-2.svg"), move |this, w, cx| {
+                Some(ui.sec("run-delete", "Delete", "icons/trash-2.svg", move |this, w, cx| {
                     this.ask_delete(target.clone(), w, cx)
                 }))
             };
@@ -240,7 +230,7 @@ impl FoloApp {
                     ui.sec_tip(
                         "run-compare",
                         "Compare",
-                        Some("icons/git-compare-arrows.svg"),
+                        "icons/git-compare-arrows.svg",
                         "Compare this run against other runs side by side",
                         move |this, w, cx| this.open_run_compare(Some(&rid), w, cx),
                     )
@@ -373,11 +363,11 @@ impl FoloApp {
         let expanded = self.run_error_details.as_deref() == Some(&r.id);
         let details = (oom && r.error.is_some()).then(|| {
             let id = r.id.clone();
-            self.ui_ctx(window, cx)
+            self.kit(window, cx)
                 .sec(
                     "run-error-details",
                     if expanded { "Hide details" } else { "Technical details" },
-                    Some(if expanded { "icons/chevron-up.svg" } else { "icons/chevron-down.svg" }),
+                    if expanded { "icons/chevron-up.svg" } else { "icons/chevron-down.svg" },
                     move |a, _, cx| {
                         a.run_error_details = (!expanded).then(|| id.clone());
                         cx.notify();
@@ -682,10 +672,10 @@ impl FoloApp {
 
         let copy_cli = self.store.features.iter().any(|f| f == "run_cli").then(|| {
             let rid = r.id.clone();
-            self.ui_ctx(window, cx).sec_tip(
+            self.kit(window, cx).sec_tip(
                 "run-copy-cli",
                 "Copy command",
-                Some("icons/copy.svg"),
+                "icons/copy.svg",
                 "The folo train command for this run's settings, for a terminal on the server's machine",
                 move |this, _, cx| this.copy_run_cli(rid.clone(), cx),
             )

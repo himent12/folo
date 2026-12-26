@@ -1,7 +1,6 @@
 //! Playground inference presets (`Fast` / `Balanced` / `Accurate`), effective settings readout,
 //! and automatic device/model latency-budget profiler.
 
-use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
@@ -11,9 +10,7 @@ use folo_ui::{
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 
-use super::{
-    BtnState, between, card_box, col, hover_bg, label_med, muted_wrap, row, surface, tnum_xs, wrap_row,
-};
+use super::{between, card_box, col, hover_bg, label_med, muted_wrap, row, surface, tnum_xs, wrap_row};
 use crate::api::{
     EffectiveInference, InferencePreset, InferenceProfileReport, InferenceProfileRequest, InferenceTask,
     Label, PredictInput, PresetProfileEntry,
@@ -415,8 +412,8 @@ impl FoloApp {
         .child(tnum_xs(t.text_primary, format!("{:.2} ms", entry.median_ms)))
         .child(tnum_xs(t.text_tertiary, format!("p90 {:.2}", entry.p90_ms)))
         .children(status);
-        self.play_ctx(window, cx)
-            .bind(row_el, &key, radius::SM, move |app, _, cx| app.set_play_preset(preset, cx))
+        self.kit(window, cx)
+            .bind_sm(row_el, &key, move |app, _, cx| app.set_play_preset(preset, cx))
             .into_any_element()
     }
 
@@ -426,14 +423,12 @@ impl FoloApp {
         let why_preset = presets_reason.map(SharedString::from);
         let shown_preset =
             if presets_reason.is_some() { InferencePreset::Fast } else { self.play_inference.preset };
-        let preset_seg = self.segmented_fill_with(
+        let preset_seg = self.kit(window, cx).seg_fill(
             "play-preset",
             &["Fast", "Balanced", "Accurate"],
             preset_index(shown_preset),
             &[None, why_preset.clone(), why_preset],
-            window,
-            cx,
-            Rc::new(|app, i, _, cx| app.set_play_preset(preset_from_index(i), cx)),
+            |app, i, cx| app.set_play_preset(preset_from_index(i), cx),
         );
         let eff = self.play_pred.ready().and_then(|p| p.effective.as_deref()).cloned();
         let eff_tip = eff.as_ref().map(|e| format!("Effective: {}", format_effective_summary(e)));
@@ -459,11 +454,10 @@ impl FoloApp {
                 text(ty::XS, t.text_secondary).child("Auto-profile"),
             )
             .children(rec_badge);
-        let toggle =
-            self.play_ctx(window, cx).bind(toggle_el, "play-profile-toggle", radius::SM, |app, _, cx| {
-                app.play_profile.expanded = !app.play_profile.expanded;
-                cx.notify();
-            });
+        let toggle = self.kit(window, cx).bind_sm(toggle_el, "play-profile-toggle", |app, _, cx| {
+            app.play_profile.expanded = !app.play_profile.expanded;
+            cx.notify();
+        });
 
         let profiler_body = expanded.then(|| {
             let prof_unavail = self.play_profile_unavailable();
@@ -471,48 +465,34 @@ impl FoloApp {
             let cur_budget = self.play_profile_budget.read(cx).text().trim().to_string();
             let budget_input = self.play_profile_budget.clone();
             let action_btn = {
-                let mut u = self.play_ctx(window, cx);
+                let mut u = self.kit(window, cx);
                 if loading {
-                    u.sec("play-profile-cancel", "Cancel", "", |app, _, cx| app.cancel_play_profile(cx))
+                    u.plain("play-profile-cancel", "Cancel", |app, _, cx| app.cancel_play_profile(cx))
                 } else {
-                    let st = match (self.play_model.is_some(), prof_unavail) {
-                        (false, _) => BtnState::Off("Select a model to profile."),
-                        (true, Some(why)) => BtnState::Off(why),
-                        (true, None) => BtnState::Tip(
-                            "Warm up and measure Fast, Balanced, and Accurate on this device".into(),
-                            None,
-                        ),
-                    };
-                    u.btn("play-profile-run", "Profile device", Btn::Primary, "", st, |app, _, cx| {
-                        app.run_play_profile(cx);
-                    })
+                    let disabled =
+                        self.play_model.is_none().then_some("Select a model to profile.").or(prof_unavail);
+                    u.opt_tip(
+                        "play-profile-run",
+                        "Profile device",
+                        Btn::Primary,
+                        None,
+                        disabled,
+                        ("Warm up and measure Fast, Balanced, and Accurate on this device", None),
+                        |app, _, cx| app.run_play_profile(cx),
+                    )
                 }
             };
             let chips = {
-                let mut u = self.play_ctx(window, cx);
-                let mut out: Vec<AnyElement> = Vec::with_capacity(QUICK_BUDGETS.len() + 1);
-                for (lbl, val) in QUICK_BUDGETS {
-                    let key = format!("play-budget-{val}");
-                    let on = cur_budget == val;
-                    out.push(u.chip(&key, lbl, on, None, None, move |app, _, cx| {
-                        let input = app.play_profile_budget.clone();
-                        set_input(&input, val, cx);
+                let mut u = self.kit(window, cx);
+                let mut chip = |key: &str, label: &'static str, value: &'static str| {
+                    u.toggle_chip(key, label, cur_budget == value, move |app, _, cx| {
+                        set_input(&app.play_profile_budget, value, cx);
                         cx.notify();
-                    }));
-                }
-                out.push(u.chip(
-                    "play-budget-none",
-                    "No cap",
-                    cur_budget.is_empty(),
-                    None,
-                    None,
-                    |app, _, cx| {
-                        let input = app.play_profile_budget.clone();
-                        set_input(&input, "", cx);
-                        cx.notify();
-                    },
-                ));
-                wrap_row(4.).children(out)
+                    })
+                };
+                let choices =
+                    QUICK_BUDGETS.map(|(label, value)| chip(&format!("play-budget-{value}"), label, value));
+                wrap_row(4.).children(choices).child(chip("play-budget-none", "No cap", ""))
             };
             let report_box = match &self.play_profile.report {
                 Load::Ready(rep) => {
@@ -535,20 +515,22 @@ impl FoloApp {
                     let is_overridden = self.play_inference.preset != rep.recommended;
                     let rec = rep.recommended;
                     let apply_btn = {
-                        let mut u = self.play_ctx(window, cx);
+                        let mut u = self.kit(window, cx);
                         let lbl = if is_overridden {
                             format!("Apply {}", rec.label())
                         } else {
                             format!("Using {}", rec.label())
                         };
-                        let st = if is_overridden {
-                            BtnState::Plain
-                        } else {
-                            BtnState::Off("Recommended preset is already active")
-                        };
-                        u.sec_st("play-profile-apply", lbl, "", st, move |app, _, cx| {
-                            app.set_play_preset(rec, cx);
-                        })
+                        u.opt(
+                            "play-profile-apply",
+                            lbl,
+                            Btn::Secondary,
+                            None,
+                            (!is_overridden).then_some("Recommended preset is already active"),
+                            move |app, _, cx| {
+                                app.set_play_preset(rec, cx);
+                            },
+                        )
                     };
                     Some(
                         card_box(t.bg_inset, t.line_subtle, 8., 6.)

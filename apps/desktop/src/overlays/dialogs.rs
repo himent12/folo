@@ -1,8 +1,6 @@
 //! Modal dialogs: close/stop/delete confirmations, cloud connect/disconnect/terminate,
 //! and synthetic dataset generation.
 
-use std::rc::Rc;
-
 use folo_ui::Focusable;
 use folo_ui::prelude::FluentBuilder;
 use folo_ui::{
@@ -80,10 +78,10 @@ impl FoloApp {
             body,
             ("close-cancel", "Keep open"),
             ("close-confirm", "Stop and close", Some("icons/stop.svg"), None),
-            act(|this, w, cx| {
+            |this, w, cx| {
                 this.confirm_close = None;
                 this.close_now(w, cx);
-            }),
+            },
             act(|this, w, cx| this.keep_open(w, cx)),
             window,
             cx,
@@ -122,14 +120,14 @@ impl FoloApp {
                 Some("icons/stop.svg"),
                 None,
             ),
-            act(move |this, w, cx| {
+            move |this, w, cx| {
                 this.restore_focus(w);
                 if never_started {
                     this.remove_queued(rid.clone(), cx)
                 } else {
                     this.stop_run(rid.clone(), cx)
                 }
-            }),
+            },
             act(|this, w, cx| {
                 this.confirm_stop = None;
                 this.restore_focus(w);
@@ -183,10 +181,10 @@ impl FoloApp {
             dialog_body(None).child(body),
             ("del-cancel", "Cancel"),
             ("del-confirm", confirm_label, Some("icons/trash-2.svg"), None),
-            act(|this, w, cx| {
+            |this, w, cx| {
                 this.restore_focus(w);
                 this.delete_confirmed(cx)
-            }),
+            },
             act(|this, w, cx| {
                 this.confirm_delete = None;
                 this.restore_focus(w);
@@ -292,32 +290,26 @@ impl FoloApp {
     fn colab_setup(&self, command: &str, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let t = theme(cx);
         let expanded = self.cloud.connect.as_ref().is_some_and(|form| form.show_command);
-        let toggle = self.button(
+        let toggle = self.kit(window, cx).sec(
             "cc-show-command",
             if expanded { "Hide command" } else { "Show command" },
-            Btn::Secondary,
-            Some(if expanded { "icons/chevron-down.svg" } else { "icons/chevron-right.svg" }),
-            window,
-            cx,
-            act(|this, _, cx| {
+            if expanded { "icons/chevron-down.svg" } else { "icons/chevron-right.svg" },
+            |this, _, cx| {
                 if let Some(form) = this.cloud.connect.as_mut() {
                     form.show_command = !form.show_command;
                     cx.notify();
                 }
-            }),
+            },
         );
         let line = command.to_owned();
-        let copy = self.button(
+        let copy = self.kit(window, cx).sec(
             "cc-copy-command",
             "Copy command",
-            Btn::Secondary,
-            Some("icons/copy.svg"),
-            window,
-            cx,
-            act(move |this, _, cx| {
+            "icons/copy.svg",
+            move |this, _, cx| {
                 cx.write_to_clipboard(folo_ui::ClipboardItem::new_string(line.clone()));
                 this.toast(Tone::Neutral, "Setup command copied", None, cx);
-            }),
+            },
         );
         vstack(8.)
             .p(px(8.))
@@ -355,14 +347,12 @@ impl FoloApp {
                     .then(|| SharedString::from("Wait for the current check to finish"))
             })
             .collect();
-        let provider_seg = self.segmented_fill_with(
+        let provider_seg = self.kit(window, cx).seg_fill(
             "cc-provider",
             &names,
             chosen,
             &provider_disabled,
-            window,
-            cx,
-            Rc::new(|this, i, _, cx| this.set_connect_provider(i, cx)),
+            FoloApp::set_connect_provider,
         );
         let last = inputs.len();
         let input_box = |this: &Self, input, index, bad, mono, cx: &mut Context<Self>| {
@@ -421,7 +411,8 @@ impl FoloApp {
                             text(ty::SM, t.text_secondary).whitespace_nowrap().child("Where to find it"),
                             icon("icons/external-link.svg", 12., t.text_secondary),
                         ));
-                    self.bind(link, "cc-docs", radius::SM, window, cx, act(move |_, _, cx| cx.open_url(&url)))
+                    self.kit(window, cx)
+                        .bind_sm(link, "cc-docs", move |_, _, cx| cx.open_url(&url))
                         .tooltip(crate::controls::tip(tip_url, None))
                 });
                 vstack(6.)
@@ -458,15 +449,13 @@ impl FoloApp {
             .child(vstack(6.).pair(opt_hdr("Name".into(), true), name_box));
         let close = act(|this, w, cx| this.close_connect(w, cx));
         let cancel = self.button("cc-cancel", "Cancel", Btn::Secondary, None, window, cx, close.clone());
-        let go = self.action_button(
+        let go = self.kit(window, cx).opt(
             "cc-go",
             if submitting { "Connecting…" } else { "Connect" },
             Btn::Primary,
-            Some("icons/plug.svg"),
+            "icons/plug.svg",
             submitting.then_some("Checking the credentials with the provider…"),
-            window,
-            cx,
-            act(|this, w, cx| this.submit_connect(w, cx)),
+            FoloApp::submit_connect,
         );
         self.dialog_frame(
             &t,
@@ -492,7 +481,7 @@ impl FoloApp {
         error: Option<crate::api::ApiError>,
         cancel: (&str, &'static str),
         confirm: (&str, &'static str, Option<&'static str>, Option<&'static str>),
-        on_confirm: crate::app::Action,
+        on_confirm: impl crate::screens::kit::AppFn,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -537,7 +526,7 @@ impl FoloApp {
                 None,
                 busy.then_some("Asking the server…"),
             ),
-            act(|this, _, cx| this.disconnect(cx)),
+            |this, _, cx| this.disconnect(cx),
             window,
             cx,
         )
@@ -575,7 +564,7 @@ impl FoloApp {
                 Some("icons/stop.svg"),
                 busy.then_some("Asking the provider…"),
             ),
-            act(|this, _, cx| this.terminate(cx)),
+            |this, _, cx| this.terminate(cx),
             window,
             cx,
         )
@@ -616,21 +605,14 @@ impl FoloApp {
         );
         let size_labels: Vec<String> = crate::app::SYNTH_IMGSZ.iter().map(|s| format!("{s} px")).collect();
         let size_refs: Vec<&str> = size_labels.iter().map(String::as_str).collect();
-        let size_seg = self.segmented(
-            "syn-size",
-            &size_refs,
-            imgsz,
-            window,
-            cx,
-            Rc::new(|this, i, _, _| _ = this.synth.as_mut().map(|f| f.imgsz = i)),
-        );
-        let class_seg = self.segmented(
+        let size_seg = self
+            .kit(window, cx)
+            .seg("syn-size", &size_refs, imgsz, |this, i, _| _ = this.synth.as_mut().map(|f| f.imgsz = i));
+        let class_seg = self.kit(window, cx).seg(
             "syn-classes",
             &["3 shapes", "5 shapes", "8 shapes"],
             classes,
-            window,
-            cx,
-            Rc::new(|this, i, _, _| _ = this.synth.as_mut().map(|f| f.classes = i)),
+            |this, i, _| _ = this.synth.as_mut().map(|f| f.classes = i),
         );
         let body = dialog_body(Some(16.))
             .child(row("Name", name_box, "Folder under the server's data dir".into(), name_err))
@@ -657,15 +639,13 @@ impl FoloApp {
         } else {
             None
         };
-        let go = self.action_button(
+        let go = self.kit(window, cx).opt(
             "syn-go",
             if submitting { "Generating…" } else { "Generate" },
             Btn::Primary,
-            Some("icons/zap.svg"),
+            "icons/zap.svg",
             disabled,
-            window,
-            cx,
-            act(|this, w, cx| this.submit_synth(w, cx)),
+            FoloApp::submit_synth,
         );
         self.dialog_frame(
             &t,

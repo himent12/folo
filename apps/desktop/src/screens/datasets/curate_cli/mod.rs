@@ -35,7 +35,7 @@ fn cli_chip(
     on: bool,
     f: impl Fn(&mut DatasetCliState) + 'static,
 ) -> AnyElement {
-    ui.chip(k, l, on, None, None, move |this, _, cx| {
+    ui.toggle_chip(k, l, on, move |this, _, cx| {
         f(&mut this.ds_cli);
         cx.notify();
     })
@@ -97,13 +97,14 @@ impl FoloApp {
         sync_disabled_focus(self, "ds-cli-copy", built.copy_blocked.is_some(), window, cx);
 
         let cli = self.ds_cli.clone();
-        let mode_labels: Vec<&str> = DatasetCliMode::ALL.iter().map(|m| m.label()).collect();
-        let mode_idx = DatasetCliMode::ALL.iter().position(|m| *m == cli.mode).unwrap_or(0);
         let mut ui = self.kit(window, cx);
-        let mode_seg = ui.seg("ds-cli-mode", &mode_labels, mode_idx, |this, i, cx| {
-            this.ds_cli.mode = DatasetCliMode::ALL[i.min(DatasetCliMode::ALL.len() - 1)];
-            cx.notify();
-        });
+        let mode_seg = ui.enum_seg(
+            "ds-cli-mode",
+            &DatasetCliMode::ALL,
+            &DatasetCliMode::ALL.map(DatasetCliMode::label),
+            cli.mode,
+            |app, mode| app.ds_cli.mode = mode,
+        );
 
         let controls: AnyElement = match cli.mode {
             DatasetCliMode::Convert => hwrap(8.)
@@ -272,7 +273,7 @@ impl FoloApp {
             "ds-cli-copy",
             "Copy command",
             Btn::Secondary,
-            Some("icons/copy.svg"),
+            "icons/copy.svg",
             built.copy_blocked,
             move |this, _, cx| {
                 cx.write_to_clipboard(folo_ui::ClipboardItem::new_string(copy_cmd.clone()));

@@ -20,8 +20,7 @@ use folo_ui::{
 };
 
 use crate::api::{ApiError, ImageInfo};
-use crate::app::{FoloApp, act};
-use crate::controls::Btn;
+use crate::app::FoloApp;
 use crate::store::ImgKind;
 use crate::theme::{Theme, size, theme, ty};
 use crate::ui::*;
@@ -203,23 +202,14 @@ impl FoloApp {
             }
             _ => e.hint.clone().unwrap_or_else(|| format!("Error code {}", e.code)),
         };
-        let retry = self.button(
-            retry_key,
-            "Retry",
-            Btn::Primary,
-            Some("icons/refresh-cw.svg"),
-            window,
-            cx,
-            act(|this, _, cx| this.retry_all(cx)),
-        );
-        let settings = self.button(
+        let retry = self
+            .kit(window, cx)
+            .pri(retry_key, "Retry", "icons/refresh-cw.svg", |this, _, cx| this.retry_all(cx));
+        let settings = self.kit(window, cx).sec(
             &format!("{retry_key}-settings"),
             "Connection settings",
-            Btn::Secondary,
-            Some("icons/settings.svg"),
-            window,
-            cx,
-            act(|this, w, cx| this.navigate(crate::app::Route::Settings, w, cx)),
+            "icons/settings.svg",
+            |this, w, cx| this.navigate(crate::app::Route::Settings, w, cx),
         );
         let hint = match title {
             None => hint,
@@ -419,6 +409,10 @@ pub(crate) mod kit {
     pub trait IdxFn: Fn(&mut FoloApp, usize, &mut Context<FoloApp>) + 'static {}
     impl<F: Fn(&mut FoloApp, usize, &mut Context<FoloApp>) + 'static> IdxFn for F {}
 
+    fn on_index(f: impl IdxFn) -> crate::controls::OnSelect {
+        Rc::new(move |app, i, _, cx| f(app, i, cx))
+    }
+
     pub type S = Stateful<Div>;
     pub type Opt = Option<&'static str>;
     pub type SelOpts = Vec<(SharedString, Option<SharedString>)>;
@@ -596,6 +590,50 @@ pub(crate) mod kit {
         cmp_opt(a.filter(|v| v.is_finite()), b.filter(|v| v.is_finite()), desc, f64::total_cmp)
     }
 
+    /// Keyboard navigation in display order. Share one snapshot across the rendered list,
+    /// including across group headings. A lone row has no navigation targets.
+    pub(crate) struct RowKeys {
+        prefix: &'static str,
+        ids: Option<Rc<[String]>>,
+    }
+
+    impl RowKeys {
+        /// Read the ids once, after the caller has sorted and filtered the displayed rows.
+        pub fn new<'a>(prefix: &'static str, ids: impl Iterator<Item = &'a String>) -> Self {
+            let mut ids = ids.peekable();
+            let first = ids.next();
+            let ids = ids.peek().is_some().then(|| first.into_iter().chain(ids).cloned().collect());
+            Self { prefix, ids }
+        }
+
+        /// Only consume navigation keys that have a destination.
+        pub fn at(
+            &self,
+            index: usize,
+        ) -> impl Fn(&mut FoloApp, &folo_ui::KeyDownEvent, &mut Window, &mut Cx<'_>) + use<> {
+            let (prefix, ids) = (self.prefix, self.ids.clone());
+            move |app, event, window, cx| {
+                let Some(ids) = &ids else { return };
+                let m = &event.keystroke.modifiers;
+                if m.control || m.alt || m.platform || m.shift {
+                    return;
+                }
+                let next = match event.keystroke.key.as_str() {
+                    "down" => index + 1,
+                    "up" if index > 0 => index - 1,
+                    "home" if index > 0 => 0,
+                    "end" if index + 1 < ids.len() => ids.len() - 1,
+                    _ => return,
+                };
+                if let Some(id) = ids.get(next) {
+                    app.focus_key_and_reveal(&format!("{prefix}-{id}"), window, cx);
+                    cx.stop_propagation();
+                }
+            }
+        }
+    }
+
+    /// Bind a screen's controls to the same app, window and rendering context.
     pub struct ScreenUi<'a, 'w, 'c, 'b> {
         pub app: &'a FoloApp,
         pub w: &'w Window,
@@ -603,28 +641,43 @@ pub(crate) mod kit {
     }
 
     impl ScreenUi<'_, '_, '_, '_> {
-        pub fn btn(&mut self, k: &str, l: impl Str, kind: Btn, ic: Opt, f: impl AppFn) -> S {
-            self.app.button(k, l, kind, ic, self.w, self.cx, act(f))
+        pub fn btn(&mut self, k: &str, l: impl Str, kind: Btn, ic: impl Into<Opt>, f: impl AppFn) -> S {
+            self.app.button(k, l, kind, ic.into(), self.w, self.cx, act(f))
         }
-        pub fn sec(&mut self, k: &str, l: impl Str, ic: Opt, f: impl AppFn) -> S {
+        pub fn sec(&mut self, k: &str, l: impl Str, ic: impl Into<Opt>, f: impl AppFn) -> S {
             self.btn(k, l, Btn::Secondary, ic, f)
         }
-        pub fn sec_tip(&mut self, k: &str, l: impl Str, ic: Opt, msg: impl Str, f: impl AppFn) -> S {
+        pub fn sec_tip(
+            &mut self,
+            k: &str,
+            l: impl Str,
+            ic: impl Into<Opt>,
+            msg: impl Str,
+            f: impl AppFn,
+        ) -> S {
             self.sec(k, l, ic, f).tooltip(tip0(msg))
         }
-        pub fn pri(&mut self, k: &str, l: impl Str, ic: Opt, f: impl AppFn) -> S {
+        pub fn pri(&mut self, k: &str, l: impl Str, ic: impl Into<Opt>, f: impl AppFn) -> S {
             self.btn(k, l, Btn::Primary, ic, f)
         }
         pub fn plain(&mut self, k: &str, l: impl Str, f: impl AppFn) -> S {
             self.sec(k, l, None, f)
         }
         pub fn retry(&mut self, k: &str, f: impl AppFn) -> S {
-            self.sec(k, "Retry", Some("icons/refresh-cw.svg"), f)
+            self.sec(k, "Retry", "icons/refresh-cw.svg", f)
         }
-        pub fn dis(&mut self, k: &str, l: impl Str, kind: Btn, ic: Opt, why: &'static str) -> S {
-            self.app.button_disabled(k, l, kind, ic, why, self.w, self.cx)
+        pub fn dis(&mut self, k: &str, l: impl Str, kind: Btn, ic: impl Into<Opt>, why: &'static str) -> S {
+            self.app.button_disabled(k, l, kind, ic.into(), why, self.w, self.cx)
         }
-        pub fn opt(&mut self, k: &str, l: impl Str, kind: Btn, ic: Opt, off: Opt, f: impl AppFn) -> S {
+        pub fn opt(
+            &mut self,
+            k: &str,
+            l: impl Str,
+            kind: Btn,
+            ic: impl Into<Opt>,
+            off: Opt,
+            f: impl AppFn,
+        ) -> S {
             match off {
                 Some(why) => self.dis(k, l, kind, ic, why),
                 None => self.btn(k, l, kind, ic, f),
@@ -635,7 +688,7 @@ pub(crate) mod kit {
             k: &str,
             l: impl Str,
             kind: Btn,
-            ic: Opt,
+            ic: impl Into<Opt>,
             off: Opt,
             h: (impl Str, Opt),
             f: impl AppFn,
@@ -649,7 +702,39 @@ pub(crate) mod kit {
             self.app.icon_button(k, ic, hint, self.w, self.cx, act(f))
         }
         pub fn seg(&mut self, k: &str, items: &[&str], sel: usize, f: impl IdxFn) -> S {
-            self.app.segmented(k, items, sel, self.w, self.cx, Rc::new(move |this, i, _, cx| f(this, i, cx)))
+            self.seg_with(k, items, sel, &[], f)
+        }
+        /// The disabled reasons follow the same order as the segment labels.
+        pub fn seg_with(
+            &mut self,
+            k: &str,
+            items: &[&str],
+            sel: usize,
+            off: &[Option<SharedString>],
+            f: impl IdxFn,
+        ) -> S {
+            self.app.segmented(k, items, sel, false, off, self.w, self.cx, on_index(f))
+        }
+        /// Stretch segments across the field.
+        pub fn seg_fill(
+            &mut self,
+            k: &str,
+            items: &[&str],
+            sel: usize,
+            off: &[Option<SharedString>],
+            f: impl IdxFn,
+        ) -> S {
+            self.app.segmented(k, items, sel, true, off, self.w, self.cx, on_index(f))
+        }
+        /// Tabs with a page-local index handler.
+        pub fn tabs(
+            &mut self,
+            key: &str,
+            tabs: Vec<crate::controls::Tab>,
+            selected: usize,
+            f: impl IdxFn,
+        ) -> Div {
+            self.app.tabs(key, tabs, selected, self.w, self.cx, on_index(f))
         }
         pub fn seg_bool(
             &mut self,
@@ -682,18 +767,20 @@ pub(crate) mod kit {
                 cx.notify();
             })
         }
-        pub fn count_seg<T: Copy + PartialEq + 'static>(
+        /// Keep the labels and corresponding values in the same order without temporary vectors.
+        pub fn count_seg<T: Copy + PartialEq + 'static, N: Display, const LEN: usize>(
             &mut self,
-            k: &str,
-            items: &[(T, &str, usize)],
-            cur: T,
-            f: impl Fn(&mut FoloApp, T, &mut Context<FoloApp>) + 'static,
+            key: &str,
+            items: [(T, &str, N); LEN],
+            current: T,
+            set: impl Fn(&mut FoloApp, T, &mut Context<FoloApp>) + 'static,
         ) -> S {
-            let labels: Vec<String> = items.iter().map(|(_, n, c)| nbsp_count(n, c)).collect();
-            let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-            let vals: Vec<T> = items.iter().map(|(v, _, _)| *v).collect();
-            let sel = vals.iter().position(|v| *v == cur).unwrap_or(0);
-            self.seg(k, &refs, sel, move |this, i, cx| f(this, vals[i], cx))
+            let labels = items.each_ref().map(|(_, name, count)| nbsp_count(name, count));
+            let values = items.map(|(value, _, _)| value);
+            let selected = values.iter().position(|&v| v == current).unwrap_or(0);
+            self.seg(key, &labels.each_ref().map(String::as_str), selected, move |app, i, cx| {
+                set(app, values[i], cx)
+            })
         }
         pub fn select(
             &mut self,
@@ -703,9 +790,7 @@ pub(crate) mod kit {
             sel: usize,
             f: impl IdxFn,
         ) -> AnyElement {
-            self.app
-                .select(k, cur, o, sel, self.w, self.cx, Rc::new(move |this, i, _, cx| f(this, i, cx)))
-                .into_any_element()
+            self.app.select(k, cur, o, sel, self.w, self.cx, on_index(f))
         }
         pub fn sel_with(
             &mut self,
@@ -716,15 +801,29 @@ pub(crate) mod kit {
             off: &[Option<SharedString>],
             f: impl IdxFn,
         ) -> AnyElement {
-            self.app.select_with(
-                k,
-                l,
-                opts,
-                cur,
-                off,
+            self.app.select_full(k, l, opts, cur, off, &[], false, self.w, self.cx, on_index(f))
+        }
+        /// Compact menu with optional class colors beside its rows.
+        pub fn compact_select(
+            &mut self,
+            key: &'static str,
+            label: SharedString,
+            options: SelOpts,
+            selected: usize,
+            classes: &[Option<u32>],
+            f: impl IdxFn,
+        ) -> AnyElement {
+            self.app.select_full(
+                key,
+                label,
+                options,
+                selected,
+                &[],
+                classes,
+                true,
                 self.w,
                 self.cx,
-                Rc::new(move |this, i, _, cx| f(this, i, cx)),
+                on_index(f),
             )
         }
         pub fn switch(&mut self, k: &'static str, on: bool, f: impl AppFn) -> S {
@@ -741,8 +840,12 @@ pub(crate) mod kit {
         ) -> S {
             self.app.chip(k, l, on, dot, n, self.w, self.cx, act(f))
         }
+        /// Text-only chip with its selected state supplied by the screen.
+        pub fn toggle_chip(&mut self, k: &str, l: impl Str, on: bool, f: impl AppFn) -> S {
+            self.chip(k, l, on, None, None, f)
+        }
         pub fn chip_tip(&mut self, k: &str, l: impl Str, on: bool, msg: impl Str, f: impl AppFn) -> S {
-            self.chip(k, l, on, None, None, f).tooltip(tip0(msg))
+            self.toggle_chip(k, l, on, f).tooltip(tip0(msg))
         }
         pub fn bind(&mut self, el: S, k: &str, rad: f32, f: impl AppFn) -> S {
             self.app.bind(el, k, rad, self.w, self.cx, act(f))
@@ -754,7 +857,7 @@ pub(crate) mod kit {
             self.bind(el, k, rad, f).into_any_element()
         }
         pub fn copy_btn(&mut self, k: &str, l: &'static str, txt: String, toast: &'static str) -> S {
-            self.sec(k, l, Some("icons/copy.svg"), move |this, _, cx| {
+            self.sec(k, l, "icons/copy.svg", move |this, _, cx| {
                 cx.write_to_clipboard(folo_ui::ClipboardItem::new_string(txt.clone()));
                 this.toast(Tone::Neutral, toast, None, cx);
             })
@@ -812,7 +915,7 @@ pub(crate) mod kit {
             let header = super::page_header(t, title, "Not available on this server", vec![]);
             let settings = self
                 .kit(window, cx)
-                .sec(key, "Connection settings", Some("icons/settings.svg"), |this, w, cx| {
+                .sec(key, "Connection settings", "icons/settings.svg", |this, w, cx| {
                     this.navigate(crate::app::Route::Settings, w, cx)
                 })
                 .into_any_element();

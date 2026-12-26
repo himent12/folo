@@ -46,30 +46,18 @@ impl FoloApp {
     ) -> AnyElement {
         let insp = self.inspector.as_ref().unwrap();
         let (zoom, show_boxes, show_labels) = (insp.zoom, insp.boxes, insp.labels);
-        let prev = self.icon_button(
+        let prev = self.kit(window, cx).ico(
             "insp-prev",
             "icons/chevron-left.svg",
             "Previous (←)",
-            window,
-            cx,
-            act(|this, _, cx| this.step_inspector(-1, cx)),
+            |this, _, cx| this.step_inspector(-1, cx),
         );
-        let next = self.icon_button(
-            "insp-next",
-            "icons/chevron-right.svg",
-            "Next (→)",
-            window,
-            cx,
-            act(|this, _, cx| this.step_inspector(1, cx)),
-        );
-        let close = self.icon_button(
-            "insp-close",
-            "icons/x.svg",
-            "Close (Esc)",
-            window,
-            cx,
-            act(|this, w, cx| this.close_inspector(w, cx)),
-        );
+        let next =
+            self.kit(window, cx).ico("insp-next", "icons/chevron-right.svg", "Next (→)", |this, _, cx| {
+                this.step_inspector(1, cx)
+            });
+        let close =
+            self.kit(window, cx).ico("insp-close", "icons/x.svg", "Close (Esc)", FoloApp::close_inspector);
         let toggle_chip = |id, label, on, tip_txt, key, action, cx: &mut Context<Self>| {
             self.chip(id, label, on, None, None, window, cx, action)
                 .tooltip(crate::controls::tip(tip_txt, Some(key)))
@@ -97,15 +85,13 @@ impl FoloApp {
         let pg_blocked = self.open_image_blocked();
         let (pg_ds, pg_img) = (ds_id.to_string(), img_id.to_string());
         let sample_model = sample_run.and_then(|run| self.store.run(run)).and_then(|r| r.model_id.clone());
-        let mut playground_btn = self.action_button(
+        let mut playground_btn = self.kit(window, cx).opt(
             "insp-playground",
             pg_label,
             Btn::Secondary,
-            Some("icons/scan-eye.svg"),
+            "icons/scan-eye.svg",
             pg_blocked,
-            window,
-            cx,
-            act(move |this, w, cx| {
+            move |this, w, cx| {
                 if let Some(mid) = sample_model.as_deref()
                     && this.store.model(mid).is_some()
                 {
@@ -114,7 +100,7 @@ impl FoloApp {
                 this.close_inspector(w, cx);
                 this.navigate(Route::Playground, w, cx);
                 this.play_dataset_image(&pg_ds, &pg_img, cx);
-            }),
+            },
         );
         if pg_blocked.is_none() {
             playground_btn =
@@ -124,13 +110,11 @@ impl FoloApp {
             self.focus_key("insp-zoom-in", window, cx);
         }
         let zoom_ctrls = hstack(2.)
-            .child(self.icon_button(
+            .child(self.kit(window, cx).ico(
                 "insp-zoom-out",
                 "icons/zoom-out.svg",
                 "Zoom out",
-                window,
-                cx,
-                act(|this, _, cx| this.zoom_by(1.0 / 1.4, cx)),
+                |this, _, cx| this.zoom_by(1.0 / 1.4, cx),
             ))
             .child(self.zoom_readout(
                 "insp-fit",
@@ -142,13 +126,11 @@ impl FoloApp {
                     cx.notify();
                 }),
             ))
-            .child(self.icon_button(
+            .child(self.kit(window, cx).ico(
                 "insp-zoom-in",
                 "icons/zoom-in.svg",
                 "Zoom in",
-                window,
-                cx,
-                act(|this, _, cx| this.zoom_by(1.4, cx)),
+                |this, _, cx| this.zoom_by(1.4, cx),
             ));
         let sep = || div().w(px(1.)).h(px(16.)).bg(t.line_subtle);
         hstack(8.)
@@ -240,15 +222,9 @@ impl FoloApp {
                         coords.3 - coords.1
                     )),
             );
-        self.bind(
-            row,
-            &key,
-            radius::SM,
-            window,
-            cx,
-            act(move |this, _, cx| this.focus_inspector_box(idx, dims, coords, cx)),
-        )
-        .into_any_element()
+        self.kit(window, cx)
+            .bind_sm(row, &key, move |this, _, cx| this.focus_inspector_box(idx, dims, coords, cx))
+            .into_any_element()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -317,13 +293,12 @@ impl FoloApp {
         let sample_view_seg = sample_view.map(|view| {
             let views = [SampleView::Both, SampleView::Predictions, SampleView::Truth];
             let sel = views.iter().position(|v| *v == view).unwrap_or(0);
-            self.segmented_fill(
+            self.kit(window, cx).seg_fill(
                 "insp-sample-view",
                 &["Both", "Predicted", "Truth"],
                 sel,
-                window,
-                cx,
-                Rc::new(move |this, i, _, cx| {
+                &[],
+                move |this, i, cx| {
                     if let Some(insp) = this.inspector.as_mut()
                         && let Some((run, _)) = insp.sample.clone()
                     {
@@ -331,7 +306,7 @@ impl FoloApp {
                         (insp.hover_box, insp.hover_from_stage, insp.focused_box) = (None, false, None);
                         cx.notify();
                     }
-                }),
+                },
             )
         });
         div()
@@ -418,19 +393,16 @@ impl FoloApp {
                 let expanded = self.inspector.as_ref().is_some_and(|i| i.shortcuts_open);
                 d.child(
                     div().flex().flex_none().pad_xy(12., 8.).border_t_1().border_color(t.line_subtle).child(
-                        self.button(
+                        self.kit(window, cx).sec(
                             "insp-keys",
                             if expanded { "Hide shortcuts" } else { "Show shortcuts" },
-                            Btn::Secondary,
-                            Some("icons/keyboard.svg"),
-                            window,
-                            cx,
-                            act(|this, _, cx| {
+                            "icons/keyboard.svg",
+                            |this, _, cx| {
                                 if let Some(i) = this.inspector.as_mut() {
                                     i.shortcuts_open = !i.shortcuts_open;
                                 }
                                 cx.notify();
-                            }),
+                            },
                         ),
                     ),
                 )
@@ -462,15 +434,9 @@ impl FoloApp {
         let thumb_failed = img.is_some() && self.image_failed(ds_id, img_id, ImgKind::Thumb);
         let unavailable = (full_failed || thumb_failed).then(|| {
             let (ds, id) = (ds_id.to_string(), img_id.to_string());
-            let retry = self.button(
-                "insp-retry-image",
-                "Retry",
-                Btn::Secondary,
-                Some("icons/refresh-cw.svg"),
-                window,
-                cx,
-                act(move |this, _, cx| this.retry_failed_image(&ds, &id, cx)),
-            );
+            let retry = self
+                .kit(window, cx)
+                .retry("insp-retry-image", move |this, _, cx| this.retry_failed_image(&ds, &id, cx));
             let msg = if !full_failed {
                 "Thumbnail unavailable: the grid can't show it"
             } else if img.is_some() {

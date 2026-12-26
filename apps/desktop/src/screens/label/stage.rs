@@ -51,7 +51,7 @@ impl FoloApp {
                 let retry = self.kit(window, cx).sec(
                     RETRY,
                     "Retry image",
-                    Some("icons/refresh-cw.svg"),
+                    "icons/refresh-cw.svg",
                     move |this, w, cx| {
                         this.focus_key("label-stage", w, cx);
                         this.retry_label_pixels(&jid, &iid, cx);

@@ -13,7 +13,7 @@ use super::{
     resolved_opt_name, run_end, tnum_sm, two_col, vstack,
 };
 use crate::api::{Optimizer, Run, RunExt, RunStatus, time};
-use crate::app::{FoloApp, act};
+use crate::app::FoloApp;
 use crate::charts::{LineChart, Marker, Series, line_chart};
 use crate::controls::tip;
 use crate::theme::{radius, theme, ty};
@@ -260,21 +260,15 @@ impl FoloApp {
                     text(ty::SM, if on { t.text_secondary } else { t.text_tertiary }).child(name.to_string()),
                 )
                 .child_some(value, |val| tnum_sm(t.text_primary, val));
-                self.bind(
-                    el,
-                    &key,
-                    radius::SM,
-                    window,
-                    cx,
-                    act(move |this, _, cx| {
+                self.kit(window, cx)
+                    .bind_sm(el, &key, move |this, _, cx| {
                         let n = this.loss_parts.iter().filter(|b| **b).count();
                         if !(this.loss_parts[i] && n == 1) {
                             this.loss_parts[i] = !this.loss_parts[i];
                         }
                         cx.notify();
-                    }),
-                )
-                .into_any_element()
+                    })
+                    .into_any_element()
             })
             .collect();
 
@@ -377,7 +371,7 @@ impl FoloApp {
         };
         let show_x_switch = r.epoch > 0 && self.run_x_so_far(r) < r.epochs as f32;
         let (x_switch, loss_smooth_seg, loss_scale_seg) = {
-            let mut ui = self.ui_ctx(window, cx);
+            let mut ui = self.kit(window, cx);
             let x_switch = show_x_switch.then(|| {
                 let all = format!("All {}", r.epochs);
                 ui.seg("run-x-fit", &["So far", &all], usize::from(planned), |this, i, _| {

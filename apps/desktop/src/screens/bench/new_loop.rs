@@ -64,7 +64,7 @@ impl FoloApp {
                 )
             })
             .collect();
-        let mut u = self.bui(t, w, cx);
+        let mut u = self.kit(w, cx);
         let teacher_select = u.sel_with(
             "bench-loop-teacher",
             teacher_label,
@@ -165,7 +165,7 @@ impl FoloApp {
             "bench-loop-start",
             if submitting { "Starting…" } else { "Start loop" },
             Btn::Primary,
-            Some("icons/repeat.svg"),
+            "icons/repeat.svg",
             start_off,
             move |this, _, cx| this.submit_new_loop(&bid, cx),
         );

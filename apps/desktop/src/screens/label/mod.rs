@@ -81,6 +81,69 @@ pub(super) fn unlabeled_count(job: &LabelJob) -> u64 {
     job.counts.pending + job.counts.failed
 }
 
+// Both the labeling rail and the RL environment generator use the server's agent catalog.
+impl ScreenUi<'_, '_, '_, '_> {
+    /// Keep each agent's default effort paired with its id until the menu is used.
+    pub(in crate::screens) fn agent_select(
+        &mut self,
+        key: &'static str,
+        agents: &[LabelAgent],
+        current: Option<&LabelAgent>,
+        missing: &'static str,
+        set: impl Fn(&mut FoloApp, LabelAgentId, LabelEffort) + 'static,
+    ) -> AnyElement {
+        let options: SelOpts =
+            agents.iter().map(|a| (a.name.clone().into(), (!a.available).then(|| missing.into()))).collect();
+        let index = current.and_then(|s| agents.iter().position(|a| a.id == s.id)).unwrap_or(0);
+        let label = options.get(index).map(|(l, _)| l.clone()).unwrap_or_else(|| "Agent".into());
+        let choices: Vec<_> = agents.iter().map(|a| (a.id, a.default_effort)).collect();
+        self.select(key, label, options, index, move |app, i, cx| {
+            if let Some(&(id, effort)) = choices.get(i) {
+                set(app, id, effort);
+                cx.notify();
+            }
+        })
+    }
+
+    /// The default model occupies the first slot on both agent forms.
+    pub(in crate::screens) fn agent_model(
+        &mut self,
+        key: &'static str,
+        agent: &LabelAgent,
+        index: usize,
+        set: impl Fn(&mut FoloApp, usize) + 'static,
+    ) -> AnyElement {
+        let default = agent
+            .default_model
+            .as_ref()
+            .map_or_else(|| "Default".into(), |d| format!("Default ({d})").into());
+        let mut options: SelOpts = Vec::with_capacity(agent.models.len() + 1);
+        options.push((default, None));
+        options.extend(agent.models.iter().map(|m| (m.label.clone().into(), None)));
+        let index = index.min(options.len() - 1);
+        self.select(key, options[index].0.clone(), options, index, move |app, i, cx| {
+            set(app, i);
+            cx.notify();
+        })
+    }
+
+    /// Choose the reasoning effort, preserving each screen's fallback for an unknown value.
+    pub(in crate::screens) fn agent_effort(
+        &mut self,
+        key: &str,
+        current: LabelEffort,
+        fallback: usize,
+        set: impl Fn(&mut FoloApp, LabelEffort) + 'static,
+    ) -> S {
+        let choices = [LabelEffort::Low, LabelEffort::Medium, LabelEffort::High];
+        let selected = choices.iter().position(|&v| v == current).unwrap_or(fallback);
+        self.seg(key, &["Low", "Medium", "High"], selected, move |app, i, cx| {
+            set(app, choices[i.min(2)]);
+            cx.notify();
+        })
+    }
+}
+
 impl FoloApp {
     pub(super) fn label_jobs_error(&self) -> Option<ApiError> {
         self.label

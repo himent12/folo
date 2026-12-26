@@ -121,15 +121,15 @@ impl FoloApp {
         let t = theme(cx);
         let (again, target) = (id.to_string(), crate::app::DeleteTarget::Dataset(id.to_string()));
         let mut ui = self.kit(window, cx);
-        let retry = ui.pri("ds-problem-retry", "Retry", Some("icons/refresh-cw.svg"), move |this, _, cx| {
+        let retry = ui.pri("ds-problem-retry", "Retry", "icons/refresh-cw.svg", move |this, _, cx| {
             this.ds_recheck.insert(again.clone());
             cx.notify();
         });
         let remove =
-            ui.sec("ds-problem-delete", "Remove from FOLO", Some("icons/trash-2.svg"), move |this, w, cx| {
+            ui.sec("ds-problem-delete", "Remove from FOLO", "icons/trash-2.svg", move |this, w, cx| {
                 this.ask_delete(target.clone(), w, cx)
             });
-        let all = ui.sec("ds-problem-all", "All datasets", None, |this, w, cx| {
+        let all = ui.plain("ds-problem-all", "All datasets", |this, w, cx| {
             this.navigate(crate::app::Route::Datasets, w, cx)
         });
         let hint = e
@@ -252,7 +252,7 @@ impl FoloApp {
                 let err = if e.code == "dataset_not_found" {
                     let all = self
                         .kit(window, cx)
-                        .sec("ds-missing-all", "All datasets", None, |this, w, cx| {
+                        .plain("ds-missing-all", "All datasets", |this, w, cx| {
                             this.navigate(crate::app::Route::Datasets, w, cx)
                         })
                         .into_any_element();
@@ -343,7 +343,7 @@ impl FoloApp {
         let issues = self.store.issues.get(&ds.id).and_then(|l| l.ready()).cloned();
         let health = ds.stats.as_ref().map(|s| health_checks(&ds, s, issues.as_ref())).unwrap_or_default();
         let findings = finding_count(&health);
-        let tabs = self.tabs(
+        let tabs = self.kit(window, cx).tabs(
             "ds-tab",
             vec![
                 Tab::new("Images", Some(int(ds.splits.total()))),
@@ -353,12 +353,10 @@ impl FoloApp {
                 ),
             ],
             usize::from(self.ds_tab == DsTab::Statistics),
-            window,
-            cx,
-            Rc::new(|this, i, _, _| {
+            |this, i, _| {
                 this.ds_tab = if i == 0 { DsTab::Images } else { DsTab::Statistics };
                 this.ds_hover_tile = None;
-            }),
+            },
         );
         let quick_pills = self.dataset_balance_quick_pills(&ds, window, cx);
         let content = match self.ds_tab {

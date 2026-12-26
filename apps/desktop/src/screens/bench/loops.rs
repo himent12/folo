@@ -39,7 +39,7 @@ impl FoloApp {
         let now = self.store.api.now();
         let name_w = (self.content_width(w) - (220. + 84. + 116.) - 3. * 16. - 42.).clamp(120., 640.);
         let new_btn = self.bench.new_loop.is_none().then(|| {
-            self.bui(t, w, cx).sec("bench-loop-new", "New loop", Some("icons/repeat.svg"), |this, w, cx| {
+            self.kit(w, cx).sec("bench-loop-new", "New loop", "icons/repeat.svg", |this, w, cx| {
                 this.open_new_loop(cx);
                 this.focus_key("bench-loop-teacher", w, cx);
             })
@@ -66,7 +66,7 @@ impl FoloApp {
             Load::Ready(l) => l.clone(),
             Load::Failed(e) => {
                 let bid = b.id.clone();
-                let err = self.bui(t, w, cx).retry_empty(
+                let err = self.kit(w, cx).retry_empty(
                     &t,
                     "bench-loops-retry",
                     "Loops didn't load",
@@ -115,7 +115,7 @@ impl FoloApp {
                     .collect();
                 let status = (StatusKind::of_loop(l.status), l.status.label());
                 let name_el = name_with_badges(&t, w, &l.name, Some(status), &verdict, name_w, &key);
-                let mut u = self.bui(t, w, cx);
+                let mut u = self.kit(w, cx);
                 let actions: AnyElement = if busy {
                     sm(t.text_tertiary, "…").into_any_element()
                 } else if confirming {

@@ -1,7 +1,6 @@
 //! Playground Compare A/B UI: synchronized dual-canvas stage, Model B selector, export action bar,
 //! and concise A vs B delta summary & per-model detection tabs.
 
-use std::rc::Rc;
 use std::sync::Arc;
 
 use folo_ui::prelude::FluentBuilder;
@@ -16,11 +15,12 @@ use super::compare::{
 };
 use super::stage::CanvasPaneArgs;
 use super::{
-    BtnState, between, card_box, col, err_panel, label_med, muted_wrap, opt_tip, right_tnum, row, rule_v,
-    section_bar, stage_frame, surface, tnum_sm, toolbar_bar,
+    between, card_box, col, err_panel, label_med, muted_wrap, right_tnum, row, rule_v, section_bar,
+    stage_frame, surface, tnum_sm, toolbar_bar, wrap_row,
 };
 use crate::api::{Model, PredictResponse};
-use crate::app::{FoloApp, act};
+use crate::app::FoloApp;
+use crate::controls::Btn;
 use crate::screens::{loading_rows, th};
 use crate::store::Load;
 use crate::theme::{Theme, radius, theme, ty};
@@ -223,7 +223,7 @@ impl FoloApp {
                 let available = f32::from(window.viewport_size().height);
                 let rows = inspection_rows(available, stage_w, dims);
                 comparison_preview(&t, summary, rows, || {
-                    self.play_ctx(window, cx).link(&t, "play-all-deltas", "View Delta", 0., |a, w, cx| {
+                    self.kit(window, cx).link(&t, "play-all-deltas", "View Delta", 0., |a, w, cx| {
                         a.play_compare.side_tab = CompareSideTab::Summary;
                         a.focus_key_and_reveal("play-compare-tab", w, cx);
                     })
@@ -313,8 +313,8 @@ impl FoloApp {
                 .child(text(ty::SM, t.text_primary).med().child("Inspect"))
                 .child(icon("icons/chevron-right.svg", 12., t.text_secondary).flex_none())
                 .tooltip(crate::controls::tip(label, None));
-            self.play_ctx(window, cx)
-                .bind(super::hover_bg(t, link), key, radius::SM, move |app, w, cx| {
+            self.kit(window, cx)
+                .bind_sm(super::hover_bg(t, link), key, move |app, w, cx| {
                     app.reveal_play_detections(is_b, w, cx);
                 })
                 .into_any_element()
@@ -337,7 +337,7 @@ impl FoloApp {
             )
             .children(inspect);
         let retry_overlay = state.error.map(|msg| {
-            let retry = self.play_ctx(window, cx).retry(retry_key, move |a, _, cx| {
+            let retry = self.kit(window, cx).retry(retry_key, move |a, _, cx| {
                 if is_b { a.rerun_predict_b(cx) } else { a.rerun_predict(cx) }
             });
             between(8.)
@@ -407,11 +407,12 @@ impl FoloApp {
             |this, id, cx| this.pick_play_model_b(id, cx),
         );
         let same = self.play_model.is_some() && self.play_model == self.play_compare.model_b;
-        let swap = self.play_ctx(window, cx).sec_st(
+        let swap = self.kit(window, cx).opt(
             "play-swap-ab",
             "Swap A/B",
+            Btn::Secondary,
             "icons/git-compare-arrows.svg",
-            if same { BtnState::Off("Pick two different models to swap") } else { BtnState::Plain },
+            same.then_some("Pick two different models to swap"),
             |a, _, cx| a.swap_play_models(cx),
         );
         col(6.)
@@ -443,32 +444,34 @@ impl FoloApp {
             ("JSON", "Save detections as JSON", "Copy JSON", "Copy visible detections as JSON")
         };
         let batch_row = self.play_batch.is_active().then(|| self.play_batch_export_row(window, cx));
-        let bar = self.play_ctx(window, cx).sec_bar(
-            6.,
-            [
-                (
-                    "play-export-png",
-                    "PNG",
-                    "icons/download.svg",
-                    opt_tip(has_img, "Save annotated image as PNG", "Open an image first"),
-                    act(|a, _, cx| a.export_play_png(cx)),
-                ),
-                (
-                    "play-export-json",
-                    json_lbl,
-                    "icons/download.svg",
-                    opt_tip(has_json, json_tip, "Run a prediction first"),
-                    act(|a, _, cx| a.export_play_json(cx)),
-                ),
-                (
-                    "play-copy-json",
-                    copy_lbl,
-                    "icons/copy.svg",
-                    opt_tip(has_json, copy_tip, "Run a prediction first"),
-                    act(|a, _, cx| a.copy_play_json(cx)),
-                ),
-            ],
-        );
+        let mut ui = self.kit(window, cx);
+        let disabled = (!has_json).then_some("Run a prediction first");
+        let bar = wrap_row(6.).children([
+            ui.export_button(
+                "play-export-png",
+                "PNG",
+                "icons/download.svg",
+                "Save annotated image as PNG",
+                (!has_img).then_some("Open an image first"),
+                Self::export_play_png,
+            ),
+            ui.export_button(
+                "play-export-json",
+                json_lbl,
+                "icons/download.svg",
+                json_tip,
+                disabled,
+                Self::export_play_json,
+            ),
+            ui.export_button(
+                "play-copy-json",
+                copy_lbl,
+                "icons/copy.svg",
+                copy_tip,
+                disabled,
+                Self::copy_play_json,
+            ),
+        ]);
         section_bar(t, 8.).col().gap(px(6.)).child(bar).children(batch_row).into_any_element()
     }
 
@@ -490,7 +493,7 @@ impl FoloApp {
         let eff_class = self.play_effective_class();
         let class_scope_bar = eff_class.map(|cid| {
             let cname = self.play_class_name(cid).unwrap_or_else(|| format!("class {cid}"));
-            let clear = self.play_ctx(window, cx).sec("play-cmp-class-clear", "Clear", "", |a, w, cx| {
+            let clear = self.kit(window, cx).plain("play-cmp-class-clear", "Clear", |a, w, cx| {
                 a.set_play_single_class(None, cx);
                 a.focus_key("play-boxes", w, cx);
             });
@@ -506,7 +509,7 @@ impl FoloApp {
             )
         });
         let tab_idx = self.play_compare.side_tab as usize;
-        let tabs = self.segmented_fill(
+        let tabs = self.kit(window, cx).seg_fill(
             "play-compare-tab",
             &[
                 "Delta",
@@ -514,16 +517,15 @@ impl FoloApp {
                 &format!("B ({})", fmt_opt_count(summary.count_b)),
             ],
             tab_idx,
-            window,
-            cx,
-            Rc::new(|this, i, _, cx| {
+            &[],
+            |this, i, cx| {
                 this.play_compare.side_tab = match i {
                     1 => CompareSideTab::ModelA,
                     2 => CompareSideTab::ModelB,
                     _ => CompareSideTab::Summary,
                 };
                 cx.notify();
-            }),
+            },
         );
         let body = match self.play_compare.side_tab {
             CompareSideTab::Summary => self.compare_summary_body(t, summary, window, cx),
@@ -607,17 +609,17 @@ impl FoloApp {
             }
             let chips = buckets.into_iter().map(|(key, bucket, name, count)| {
                 if both_ready {
-                    self.play_ctx(window, cx).chip(
-                        key,
-                        format!("{name} {count}"),
-                        active_filter == bucket,
-                        None,
-                        None,
-                        move |a, _, cx| {
-                            a.play_compare.class_filter = bucket;
-                            cx.notify();
-                        },
-                    )
+                    self.kit(window, cx)
+                        .toggle_chip(
+                            key,
+                            format!("{name} {count}"),
+                            active_filter == bucket,
+                            move |a, _, cx| {
+                                a.play_compare.class_filter = bucket;
+                                cx.notify();
+                            },
+                        )
+                        .into_any_element()
                 } else {
                     let fh = self.fh(key, cx);
                     let ring = self.ring(&fh, window);
@@ -662,7 +664,7 @@ impl FoloApp {
             } else {
                 ("play-cmp-retry-a", "Retry A", "A")
             };
-            let btn = self.play_ctx(window, cx).sec(key, lbl, "icons/refresh-cw.svg", move |a, _, cx| {
+            let btn = self.kit(window, cx).sec(key, lbl, "icons/refresh-cw.svg", move |a, _, cx| {
                 if is_b { a.rerun_predict_b(cx) } else { a.rerun_predict(cx) }
             });
             Some(
@@ -754,13 +756,13 @@ impl FoloApp {
             Load::Loading => loading_rows(t, if is_b { "detb" } else { "deta" }, 4).into_any_element(),
             Load::Failed(e) => {
                 let (msg, hint) = (e.message.clone(), e.hint.clone());
-                let retry = self.play_ctx(window, cx).retry(
+                let retry = self.kit(window, cx).retry(
                     if is_b { "play-retry-b" } else { "play-retry" },
                     move |a, _, cx| {
                         if is_b { a.rerun_predict_b(cx) } else { a.rerun_predict(cx) }
                     },
                 );
-                err_panel(t, 12., 8., msg, hint, retry)
+                err_panel(t, 12., 8., msg, hint, retry.into_any_element())
             }
             Load::Idle => div().into_any_element(),
             Load::Ready(p) => {

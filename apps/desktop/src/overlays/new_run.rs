@@ -1,8 +1,6 @@
 //! The New run dialog: name, dataset, compute, model, schedule, and the collapsed Advanced group.
 //! Its compute rows, footer, and frame are in `new_run_footer`.
 
-use std::rc::Rc;
-
 use crate::api::SplitsExt;
 use folo_ui::Focusable;
 use folo_ui::prelude::FluentBuilder;
@@ -75,19 +73,11 @@ impl FoloApp {
             .iter()
             .map(|c| (SharedString::from(c.label.clone()), c.detail.clone().map(SharedString::from)))
             .collect();
-        self.select(
-            "nr-weights",
-            shown,
-            options,
-            selected,
-            window,
-            cx,
-            Rc::new(move |this, i, _, cx| {
-                if let Some(c) = choices.get(i) {
-                    this.pick_start(c, cx);
-                }
-            }),
-        )
+        self.kit(window, cx).select("nr-weights", shown, options, selected, move |this, i, cx| {
+            if let Some(c) = choices.get(i) {
+                this.pick_start(c, cx);
+            }
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -170,13 +160,13 @@ impl FoloApp {
             (kind, crate::ui::fmt_lr(lr))
         });
         let opt_seg = self
-            .segmented_fill(
+            .kit(window, cx)
+            .seg_fill(
                 "nr-opt",
                 &OPT_LABELS,
                 if opt_unknown { OPT_LABELS.len() } else { opt },
-                window,
-                cx,
-                Rc::new(|this, i, _, _| _ = this.new_run.as_mut().map(|f| f.pick_optimizer(i))),
+                &[],
+                |this, i, _| _ = this.new_run.as_mut().map(|f| f.pick_optimizer(i)),
             )
             .into_any_element();
         let lr_control = if opt == 0 {
@@ -360,7 +350,7 @@ impl FoloApp {
             .dialog_input_box(&t, name_input, 32., 10., ty::BASE.size, false, window, cx)
             .into_any_element();
         let ds_ids: Vec<String> = datasets.iter().map(|d| d.id.clone()).collect();
-        let ds_select = self.select(
+        let ds_select = self.kit(window, cx).select(
             "nr-dataset",
             match &ds {
                 Some(d) => SharedString::from(d.name.clone()),
@@ -377,9 +367,7 @@ impl FoloApp {
                 })
                 .collect(),
             ds_i.unwrap_or(datasets.len()),
-            window,
-            cx,
-            Rc::new(move |this, i, _, cx| {
+            move |this, i, cx| {
                 if let Some(f) = this.new_run.as_mut()
                     && let Some(id) = ds_ids.get(i)
                 {
@@ -387,7 +375,7 @@ impl FoloApp {
                     this.resuggest_run_name(cx);
                     this.nr_recheck_dataset(cx);
                 }
-            }),
+            },
         );
         let folo2_supported = self.store.system.ready().is_none() || self.store.supports_folo2();
         let (arch_probe_pending, folo2_blocked) = (self.nr_arch_probe_pending(), self.nr_folo2_blocked());
@@ -395,27 +383,24 @@ impl FoloApp {
             None,
             (!folo2_supported).then(|| SharedString::from("Connected server does not advertise folo2_arch")),
         ];
-        let arch_fam_seg = self.segmented_fill_with(
+        let arch_fam_seg = self.kit(window, cx).seg_fill(
             "nr-arch-fam",
             &["FOLO v1", "FOLO v2"],
             usize::from(arch_family.is_v2()),
             &fam_off,
-            window,
-            cx,
-            Rc::new(|this, i, _, cx| {
+            |this, i, cx| {
                 this.nr_set_arch_family(
                     if i == 1 { crate::arch::ArchFamily::Folo2 } else { crate::arch::ArchFamily::Folo },
                     cx,
                 );
-            }),
+            },
         );
-        let scale_seg = self.segmented_fill(
+        let scale_seg = self.kit(window, cx).seg_fill(
             "nr-arch",
             &["n", "s", "m", "l", "x"],
             arch,
-            window,
-            cx,
-            Rc::new(|this, i, _, cx| this.nr_set_arch(i, cx)),
+            &[],
+            FoloApp::nr_set_arch,
         );
         let (err_txt, hint_txt) = (
             |msg: SharedString| text(ty::SM, t.danger_text).child(msg),
@@ -446,14 +431,12 @@ impl FoloApp {
         }
         dev_labels.push("CPU");
         dev_off.push(None);
-        let device_ctl = self.segmented_fill_with(
+        let device_ctl = self.kit(window, cx).seg_fill(
             "nr-device",
             &dev_labels,
             if has_custom_dev { 2 } else { device },
             &dev_off,
-            window,
-            cx,
-            Rc::new(move |this, i, _, _| {
+            move |this, i, _| {
                 if let Some(f) = this.new_run.as_mut() {
                     if has_custom_dev {
                         if let Some(d) = [Some(0), Some(1), None, Some(2)].get(i).copied().flatten() {
@@ -463,7 +446,7 @@ impl FoloApp {
                         f.pick_device(i);
                     }
                 }
-            }),
+            },
         );
         let device_seg = vstack(6.)
             .child(device_ctl)
@@ -673,22 +656,15 @@ impl FoloApp {
                     ))
                     .child(text(ty::MD, t.text_primary).font_weight(FontWeight::SEMIBOLD).child("Advanced"))
                     .child(text(ty::SM, t.text_tertiary).min_w_0().ellipsis().child(adv_summary));
-                self.bind(
-                    hdr,
-                    "nr-adv",
-                    radius::SM,
-                    window,
-                    cx,
-                    act(|this, _, cx| {
-                        if let Some(f) = this.new_run.as_mut()
-                            && !(f.lr_invalid && f.optimizer != 0)
-                            && !f.optimizer_unknown
-                        {
-                            f.advanced = !f.advanced;
-                            cx.notify();
-                        }
-                    }),
-                )
+                self.kit(window, cx).bind_sm(hdr, "nr-adv", |this, _, cx| {
+                    if let Some(f) = this.new_run.as_mut()
+                        && !(f.lr_invalid && f.optimizer != 0)
+                        && !f.optimizer_unknown
+                    {
+                        f.advanced = !f.advanced;
+                        cx.notify();
+                    }
+                })
             })
             .children(adv_section)
             .child_some(note, |n| {

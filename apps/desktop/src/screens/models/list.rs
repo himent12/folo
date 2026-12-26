@@ -1,8 +1,6 @@
 //! The model list: the models grouped by what they were evaluated on, and the sortable column
 //! headers.
 
-use std::rc::Rc;
-
 use folo_ui::prelude::FluentBuilder;
 use folo_ui::{
     AnyElement, Context, Focusable, InteractiveElement, IntoElement, ParentElement, SharedString,
@@ -14,9 +12,10 @@ use super::{
     col, fit_prefix, fixed_cols_width, fmt_pair, hover_bg, muted, row, row_rule, sm, sm_tnum, wrap_row,
 };
 use crate::api::{Arch, Model, time};
-use crate::app::{FoloApp, Route, act};
+use crate::app::{FoloApp, Route};
 use crate::arch::ArchFamily;
 use crate::controls::{Btn, focus_tip, tip};
+use crate::screens::kit::RowKeys;
 use crate::screens::{FirstStep, loading_rows, page_header, th};
 use crate::theme::{Theme, theme, ty};
 use crate::ui::*;
@@ -99,14 +98,14 @@ impl FoloApp {
         let selection = is_filtered.then(|| filtered.iter().map(|m| m.id.clone()).collect::<Vec<_>>());
         let mut header_actions = Vec::new();
         {
-            let mut u = self.mctx(window, cx);
+            let mut u = self.kit(window, cx);
             if models.as_ref().is_some_and(|m| m.len() >= 2) {
                 header_actions.push(
                     u.opt(
                         "models-compare",
                         "Compare models",
                         Btn::Secondary,
-                        Some("icons/git-compare-arrows.svg"),
+                        "icons/git-compare-arrows.svg",
                         filtered.is_empty().then_some("Clear filters to compare models"),
                         move |t, w, cx| {
                             t.open_model_compare(None, w, cx);
@@ -117,7 +116,7 @@ impl FoloApp {
                 );
             }
             header_actions.push(
-                u.sec("models-open", "Open Playground", Some("icons/scan-eye.svg"), |t, w, cx| {
+                u.sec("models-open", "Open Playground", "icons/scan-eye.svg", |t, w, cx| {
                     t.navigate(Route::Playground, w, cx)
                 })
                 .into_any_element(),
@@ -167,57 +166,13 @@ impl FoloApp {
             }
             Some(l) => {
                 let total = l.len();
-                let mut sc = [0usize; 5];
-                let (mut v1_n, mut v2_n, mut sc_all) = (0, 0, 0);
-                for m in &l {
-                    let ma = self.store.model_arch(m);
-                    *(if ma.is_v2() { &mut v2_n } else { &mut v1_n }) += 1;
-                    if self.models_family_filter.is_none_or(|f| ma.family == f) {
-                        sc_all += 1;
-                        let idx = match ma.scale {
-                            Arch::N => 0,
-                            Arch::S => 1,
-                            Arch::M => 2,
-                            Arch::L => 3,
-                            Arch::X => 4,
-                        };
-                        sc[idx] += 1;
-                    }
-                }
-                let (fam_seg, arch_seg) = {
-                    let mut u = self.mctx(window, cx);
-                    (
-                        u.count_seg(
-                            "models-family-filter",
-                            &[
-                                (None, "All", total),
-                                (Some(ArchFamily::Folo), "v1", v1_n),
-                                (Some(ArchFamily::Folo2), "v2", v2_n),
-                            ],
-                            self.models_family_filter,
-                            |this, f, cx| {
-                                this.models_family_filter = f;
-                                cx.notify();
-                            },
-                        ),
-                        u.count_seg(
-                            "models-arch-filter",
-                            &[
-                                (None, "All", sc_all),
-                                (Some(Arch::N), "n", sc[0]),
-                                (Some(Arch::S), "s", sc[1]),
-                                (Some(Arch::M), "m", sc[2]),
-                                (Some(Arch::L), "l", sc[3]),
-                                (Some(Arch::X), "x", sc[4]),
-                            ],
-                            self.models_arch_filter,
-                            |this, a, cx| {
-                                this.models_arch_filter = a;
-                                cx.notify();
-                            },
-                        ),
-                    )
-                };
+                let (fam_seg, arch_seg) = self.kit(window, cx).arch_filters(
+                    ("models-family-filter", "models-arch-filter"),
+                    l.iter().map(|model| self.store.model_arch(model)),
+                    (self.models_family_filter, self.models_arch_filter),
+                    |app, family| app.models_family_filter = family,
+                    |app, scale| app.models_arch_filter = scale,
+                );
                 let search = self.search_field("models-search", self.model_search.clone(), 240., window, cx);
                 let toolbar = wrap_row(12.)
                     .child(fam_seg)
@@ -230,17 +185,13 @@ impl FoloApp {
                     .child(search);
 
                 let table = if filtered.is_empty() {
-                    let clear = self.mctx(window, cx).sec(
-                        "models-filter-clear",
-                        "Clear filters",
-                        None,
-                        |this, w, cx| {
+                    let clear =
+                        self.kit(window, cx).plain("models-filter-clear", "Clear filters", |this, w, cx| {
                             (this.models_family_filter, this.models_arch_filter) = (None, None);
                             this.model_search.update(cx, |i, cx| i.set_text("", cx));
                             w.focus(&this.model_search.read(cx).focus_handle(cx));
                             cx.notify();
-                        },
-                    );
+                        });
                     panel(&t)
                         .overflow_hidden()
                         .pair(
@@ -261,8 +212,10 @@ impl FoloApp {
                     } else {
                         groups.unwrap_or_default()
                     };
-                    let ids: Rc<[String]> =
-                        filtered_groups.iter().flat_map(|g| g.rows.iter().map(|m| m.id.clone())).collect();
+                    let keys = RowKeys::new(
+                        "model-row",
+                        filtered_groups.iter().flat_map(|g| g.rows.iter().map(|m| &m.id)),
+                    );
                     let (mut out, mut i) = (Vec::new(), 0usize);
                     for g in filtered_groups {
                         let same_flags: Vec<bool> =
@@ -284,11 +237,9 @@ impl FoloApp {
                                 }
                             });
                             let decimals = mark.as_ref().map_or(3, |b| b.decimals);
-                            out.push(
-                                self.model_row(
-                                    m, i, &ids, word, decimals, &c, name_w, now, &strong, window, cx,
-                                ),
-                            );
+                            out.push(self.model_row(
+                                m, i, &keys, word, decimals, &c, name_w, now, &strong, window, cx,
+                            ));
                             i += 1;
                         }
                     }
@@ -305,7 +256,7 @@ impl FoloApp {
         &self,
         m: &Model,
         i: usize,
-        ids: &Rc<[String]>,
+        keys: &RowKeys,
         best: Option<&'static str>,
         decimals: usize,
         c: &ModelCols,
@@ -318,7 +269,7 @@ impl FoloApp {
         let t = theme(cx);
         let published = m.source == Some(crate::api::ModelSource::Published);
         let run = m.run_id.as_ref().and_then(|r| self.store.run(r)).map(|r| r.name.clone());
-        let (id, key, ids_k) = (m.id.clone(), format!("model-row-{}", m.id), Rc::clone(ids));
+        let (id, key) = (m.id.clone(), format!("model-row-{}", m.id));
         let e2e = self.model_e2e(m);
         let about = m.about.as_deref().filter(|_| published);
         let full = about.map_or_else(|| m.name.clone(), |a| format!("{} · {a}", m.name));
@@ -340,23 +291,7 @@ impl FoloApp {
             .cursor_pointer()
             .hover(|s| s.bg(t.bg_hover))
             .active(|s| s.bg(t.bg_active))
-            .on_key_down(cx.listener(move |this, ev: &folo_ui::KeyDownEvent, w, cx| {
-                let m = &ev.keystroke.modifiers;
-                if m.control || m.alt || m.platform || m.shift {
-                    return;
-                }
-                let next = match ev.keystroke.key.as_str() {
-                    "down" => i + 1,
-                    "up" if i > 0 => i - 1,
-                    "home" if i > 0 => 0,
-                    "end" if i + 1 < ids_k.len() => ids_k.len() - 1,
-                    _ => return,
-                };
-                if let Some(id) = ids_k.get(next) {
-                    this.focus_key_and_reveal(&format!("model-row-{id}"), w, cx);
-                    cx.stop_propagation();
-                }
-            }))
+            .on_key_down(cx.listener(keys.at(i)))
             .child(
                 div()
                     .id(SharedString::from(format!("m-name-{}", m.id)))
@@ -408,15 +343,9 @@ impl FoloApp {
                     .when_some(at, |d, c| d.tooltip(tip(time::local_datetime(c), None)))
                     .whitespace_nowrap(),
             ));
-        self.bind(
-            el,
-            &key,
-            0.,
-            window,
-            cx,
-            act(move |this, w, cx| this.navigate(Route::Model(id.clone()), w, cx)),
-        )
-        .into_any_element()
+        self.kit(window, cx)
+            .bind(el, &key, 0., move |this, w, cx| this.navigate(Route::Model(id.clone()), w, cx))
+            .into_any_element()
     }
 
     fn sort_th(
@@ -468,7 +397,7 @@ impl FoloApp {
                     .whitespace_nowrap(),
             )
             .child_if(!right, mark);
-        self.mctx(window, cx)
+        self.kit(window, cx)
             .bind_sm(el, &id, move |this, _, cx| {
                 let sort = field(this);
                 *sort = match *sort {

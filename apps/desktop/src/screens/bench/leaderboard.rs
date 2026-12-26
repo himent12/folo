@@ -222,20 +222,20 @@ impl FoloApp {
         let retry_anchor = self.retry_anchor("bench-board-retry", entries.error().is_some(), cx);
 
         let (head_row, head) = {
-            let mut u = self.bui(t, w, cx);
+            let mut u = self.kit(w, cx);
             let (bid_cmp, bid_ext) = (b.id.clone(), b.id.clone());
             let cmp_btn = u.opt(
                 "bench-compare-open",
                 "Compare",
                 Btn::Secondary,
-                Some("icons/git-compare-arrows.svg"),
+                "icons/git-compare-arrows.svg",
                 (finished_count < 2).then_some("Need at least two finished entries to compare"),
                 move |this, w, cx| this.open_bench_compare(&bid_cmp, None, w, cx),
             );
             let ext_btn = u.sec(
                 "bench-external-open",
                 "Import predictions",
-                Some("icons/file-text.svg"),
+                "icons/file-text.svg",
                 move |this, w, cx| {
                     if ext_open {
                         this.close_bench_form(BenchForm::External, w, cx)
@@ -264,7 +264,7 @@ impl FoloApp {
                     "bench-run",
                     if u.app.bench.starting { "Starting…" } else { "Run" },
                     Btn::Primary,
-                    Some("icons/play.svg"),
+                    "icons/play.svg",
                     u.app.bench.starting.then_some("Starting the entry"),
                     move |this, _, cx| this.run_bench_model(&bid, cx),
                 );
@@ -312,7 +312,7 @@ impl FoloApp {
         let board = match entries {
             Load::Failed(e) => {
                 let bid = b.id.clone();
-                let err = self.bui(t, w, cx).retry_empty(
+                let err = self.kit(w, cx).retry_empty(
                     &t,
                     "bench-board-retry",
                     "The leaderboard didn't load",
@@ -351,7 +351,7 @@ impl FoloApp {
                     .map(|(e, rank)| self.leaderboard_row(&t, b, e, *rank, pinned.as_ref(), bc, w, cx))
                     .collect();
                 let footer_actions = (pinned.is_some() || sort.is_some()).then(|| {
-                    let mut u = self.bui(t, w, cx);
+                    let mut u = self.kit(w, cx);
                     let clear_pin = pinned.as_ref().map(|p| {
                         hstack(8.).pair(
                             sm(t.text_secondary, format!("Baseline: {}", p.name)),
@@ -494,7 +494,7 @@ impl FoloApp {
                     .map(|bs| delta_el(&t, s.total, bs.total, 1, true)),
             ),
         };
-        let mut u = self.bui(t, w, cx);
+        let mut u = self.kit(w, cx);
         let actions: AnyElement = if busy {
             sm(t.text_tertiary, "…").into_any_element()
         } else if confirming {

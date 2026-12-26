@@ -9,7 +9,6 @@ use folo_ui::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, d
 use crate::api::*;
 use crate::app::FoloApp;
 use crate::charts::{LineChart, Series, line_chart};
-use crate::controls::Btn;
 use crate::screens::kit::*;
 use crate::screens::loading_rows;
 use crate::store::Load;
@@ -72,24 +71,18 @@ impl FoloApp {
             let mut ui = self.kit(window, cx);
             if run.has_best && run.has_checkpoint {
                 let (id_best, id_last) = (run.id.clone(), run.id.clone());
-                let best_btn = ui.btn(
+                let best_btn = ui.pri(
                     "world-run-test-best",
                     "Test best in Playground",
-                    Btn::Primary,
-                    Some("icons/play.svg"),
+                    "icons/play.svg",
                     move |this, _, cx| {
                         this.world_open_run_in_playground(id_best.clone(), Some("best"), cx);
                     },
                 );
-                let last_btn = ui.btn(
-                    "world-run-test-last",
-                    "Test last",
-                    Btn::Secondary,
-                    Some("icons/play.svg"),
-                    move |this, _, cx| {
+                let last_btn =
+                    ui.sec("world-run-test-last", "Test last", "icons/play.svg", move |this, _, cx| {
                         this.world_open_run_in_playground(id_last.clone(), Some("last"), cx);
-                    },
-                );
+                    });
                 hstack(space::S_2).pair(best_btn, last_btn).into_any_element()
             } else {
                 let id_any = run.id.clone();
@@ -100,11 +93,10 @@ impl FoloApp {
                 } else {
                     None
                 };
-                ui.btn(
+                ui.pri(
                     "world-run-test-ckpt",
                     "Test checkpoint in Playground",
-                    Btn::Primary,
-                    Some("icons/play.svg"),
+                    "icons/play.svg",
                     move |this, _, cx| {
                         this.world_open_run_in_playground(id_any.clone(), ckpt, cx);
                     },

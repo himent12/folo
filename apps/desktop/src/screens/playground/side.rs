@@ -1,7 +1,5 @@
 //! Playground side panel: model selector, Run on target, thresholds, validation samples, detections, and latency.
 
-use std::rc::Rc;
-
 use folo_ui::prelude::FluentBuilder;
 use folo_ui::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
@@ -13,7 +11,7 @@ use super::{
     between, col, err_panel, hover_bg, label_med, muted_wrap, rail_width, row, section_bar, surface, wrap_row,
 };
 use crate::api::{PredictResponse, ScoredBox, SystemInfo};
-use crate::app::{FoloApp, act};
+use crate::app::FoloApp;
 use crate::controls::Btn;
 use crate::screens::{image_canvas, loading_rows};
 use crate::store::{ImgKind, Load};
@@ -130,14 +128,12 @@ impl FoloApp {
             Some(Target::Gpu) => 1,
             Some(Target::Cpu) => 2,
         };
-        let control = self.segmented_fill_with(
+        let control = self.kit(window, cx).seg_fill(
             "play-target",
             &["Server", "Local GPU", "Local CPU"],
             selected,
             &[None, gpu_why, None],
-            window,
-            cx,
-            Rc::new(|this, i, _, cx| {
+            |this, i, cx| {
                 this.set_play_target(
                     match i {
                         1 => Some(Target::Gpu),
@@ -146,7 +142,7 @@ impl FoloApp {
                     },
                     cx,
                 );
-            }),
+            },
         );
         let help = self.help_icon(
             "help-run-on",
@@ -191,38 +187,19 @@ impl FoloApp {
             .then(|| {
                 let options = self.play_overlay_chips(&t, false, window, cx);
                 let mut jump = |k: &'static str, lbl: &'static str, to_bottom: bool, focus: &'static str| {
-                    if to_bottom && pin_single && self.play_pred.ready().is_none() {
-                        return self
-                            .button_disabled(
-                                k,
-                                lbl,
-                                Btn::Secondary,
-                                None,
-                                "Results appear after the prediction finishes.",
-                                window,
-                                cx,
-                            )
-                            .px(px(6.))
-                            .h(px(24.));
-                    }
-                    self.button(
-                        k,
-                        lbl,
-                        Btn::Secondary,
-                        None,
-                        window,
-                        cx,
-                        act(move |a, w, cx| {
+                    let disabled = (to_bottom && pin_single && self.play_pred.ready().is_none())
+                        .then_some("Results appear after the prediction finishes.");
+                    self.kit(window, cx)
+                        .opt(k, lbl, Btn::Secondary, None, disabled, move |a, w, cx| {
                             if to_bottom {
                                 a.play_side_scroll.scroll_to_bottom();
                             } else {
                                 a.play_side_scroll.set_offset(Default::default());
                             }
                             a.focus_key_and_reveal(focus, w, cx);
-                        }),
-                    )
-                    .px(px(6.))
-                    .h(px(24.))
+                        })
+                        .px(px(6.))
+                        .h(px(24.))
                 };
                 let setup = jump("play-jump-setup", "Setup", false, "play-model");
                 let focus = if pin_single { "play-export-png" } else { "play-compare-tab" };
@@ -317,7 +294,7 @@ impl FoloApp {
                             .child(format!("At {source} ({})", fmt_conf(c)))
                             .into_any_element()
                     } else {
-                        self.play_ctx(window, cx).link(
+                        self.kit(window, cx).link(
                             &t,
                             "play-best-conf",
                             format!("Use {source} ({})", fmt_conf(c)),
@@ -345,7 +322,7 @@ impl FoloApp {
                                 between(6.)
                                     .h(px(20.))
                                     .child(text(ty::XS, t.text_tertiary).child("Manual IoU override"))
-                                    .child(self.play_ctx(window, cx).link(
+                                    .child(self.kit(window, cx).link(
                                         &t,
                                         "play-iou-reset",
                                         "Reset to preset",
@@ -419,60 +396,49 @@ impl FoloApp {
                         );
                     }
                     let class_bar = (distinct_above >= 2 || eff_class.is_some()).then(|| {
-                        let mut u = self.play_ctx(window, cx);
-                        let mut chips: Vec<AnyElement> = Vec::with_capacity(class_counts.len() + 1);
-                        chips.push(u.chip(
-                            "play-class-all",
-                            "All",
-                            eff_class.is_none(),
-                            None,
-                            Some(above_conf.len() as u64),
-                            move |this, w, cx| {
-                                this.set_play_single_class(None, cx);
-                                if this.play_stage_excluded_by_qa() {
-                                    this.focus_key("play-batch-qa-all", w, cx);
-                                } else if distinct_above < 2 {
-                                    this.focus_key("play-boxes", w, cx);
-                                }
-                            },
-                        ));
-                        for (cid, (cname, cnt)) in class_counts {
-                            chips.push(u.chip(
-                                &format!("play-class-{cid}"),
-                                cname,
-                                eff_class == Some(cid),
-                                Some(cid),
-                                Some(cnt),
-                                move |this, w, cx| {
-                                    let clearing = this.play_effective_class() == Some(cid);
-                                    this.set_play_single_class((!clearing).then_some(cid), cx);
-                                    if this.play_stage_excluded_by_qa() {
-                                        this.focus_key("play-batch-qa-all", w, cx);
-                                    } else if clearing && distinct_above < 2 {
-                                        this.focus_key("play-boxes", w, cx);
-                                    } else if clearing && cnt == 0 {
-                                        this.focus_key("play-class-all", w, cx);
+                        let mut ui = self.kit(window, cx);
+                        let mut chips = Vec::with_capacity(class_counts.len() + 1);
+                        let mut add = |key: &str, label: SharedString, class, count| {
+                            let chip = ui.chip(
+                                key,
+                                label,
+                                eff_class == class,
+                                class,
+                                Some(count),
+                                move |app, w, cx| {
+                                    let next = class.filter(|_| app.play_effective_class() != class);
+                                    app.set_play_single_class(next, cx);
+                                    if app.play_stage_excluded_by_qa() {
+                                        app.focus_key("play-batch-qa-all", w, cx);
+                                    } else if next.is_none() && distinct_above < 2 {
+                                        app.focus_key("play-boxes", w, cx);
+                                    } else if next.is_none() && class.is_some() && count == 0 {
+                                        app.focus_key("play-class-all", w, cx);
                                     }
                                 },
-                            ));
+                            );
+                            chips.push(chip.into_any_element());
+                        };
+                        add("play-class-all", "All".into(), None, above_conf.len() as u64);
+                        for (cid, (name, count)) in class_counts {
+                            add(&format!("play-class-{cid}"), name.into(), Some(cid), count);
                         }
                         wrap_row(6.).pad_xy(12., 6.).rule_b(&t).children(chips)
                     });
                     let clear_class = (eff_class.is_some() && vis.is_empty()).then(|| {
-                        self.play_ctx(window, cx).sec(
+                        self.kit(window, cx).plain(
                             "play-class-clear",
                             "Show all classes",
-                            "",
-                            move |this, w, cx| {
-                                this.set_play_single_class(None, cx);
-                                let target = if this.play_stage_excluded_by_qa() {
+                            move |app, w, cx| {
+                                app.set_play_single_class(None, cx);
+                                let target = if app.play_stage_excluded_by_qa() {
                                     "play-batch-qa-all"
                                 } else if distinct_above >= 2 {
                                     "play-class-all"
                                 } else {
                                     "play-boxes"
                                 };
-                                this.focus_key(target, w, cx);
+                                app.focus_key(target, w, cx);
                             },
                         )
                     });
@@ -521,10 +487,10 @@ impl FoloApp {
                     let oom_gpu =
                         e.code == "gpu_out_of_memory" && self.play_target == Some(crate::local::Target::Gpu);
                     let (msg, hint) = (e.message.clone(), e.hint.clone());
-                    let mut u = self.play_ctx(window, cx);
+                    let mut u = self.kit(window, cx);
                     let retry = u.retry("play-retry", |a, _, cx| a.rerun_predict(cx));
                     let to_cpu = oom_gpu.then(|| {
-                        u.sec("play-to-cpu", "Run on Local CPU", "", |a, _, cx| {
+                        u.plain("play-to-cpu", "Run on Local CPU", |a, _, cx| {
                             a.set_play_target(Some(crate::local::Target::Cpu), cx)
                         })
                     });
@@ -588,8 +554,8 @@ impl FoloApp {
                         if failed { crate::screens::unavailable_over(&t, painted, false) } else { painted },
                     ));
                 thumbs.push(
-                    self.play_ctx(window, cx)
-                        .bind(el, &key, radius::SM, move |a, _, cx| a.play_dataset_image(&d, &i, cx))
+                    self.kit(window, cx)
+                        .bind_sm(el, &key, move |a, _, cx| a.play_dataset_image(&d, &i, cx))
                         .into_any_element(),
                 );
             }
@@ -606,8 +572,8 @@ impl FoloApp {
                         t.text_tertiary,
                     ),
                 );
-            self.play_ctx(window, cx)
-                .bind(el, "play-picker-toggle", radius::SM, |a, _, cx| {
+            self.kit(window, cx)
+                .bind_sm(el, "play-picker-toggle", |a, _, cx| {
                     a.play_picker_open = !a.play_picker_open;
                     cx.notify();
                 })
@@ -618,7 +584,7 @@ impl FoloApp {
         let batch_link = (thumbs.len() >= 2 && !no_models).then(|| {
             let lbl =
                 if self.server_mode == crate::app::ServerMode::Mock { "Demo batch" } else { "Load batch" };
-            self.play_ctx(window, cx)
+            self.kit(window, cx)
                 .link(&t, "play-load-val-batch", lbl, 0., |a, w, cx| a.load_play_demo_batch(w, cx))
         });
         let picker = (!thumbs.is_empty() && !no_models).then(|| {

@@ -2,7 +2,6 @@
 //! Keep the choices and JSON metadata in step with `web/src/lib/inference/options.ts`.
 
 use std::collections::BTreeMap;
-use std::rc::Rc;
 
 use folo_ui::{
     AccessibleRole, AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
@@ -12,9 +11,9 @@ use folo_vision::{PredictOptions, TileConfig, TtaConfig};
 
 use super::{between, col, hover_bg, label_med, muted_wrap, row};
 use crate::api::ScoredBox;
-use crate::app::{FoloApp, act};
+use crate::app::FoloApp;
 use crate::screens::bench::box_iou;
-use crate::theme::{radius, theme, ty};
+use crate::theme::{theme, ty};
 use crate::ui::*;
 
 /// Match Studio's enhanced candidate pool. Fusion uses even the low-confidence boxes.
@@ -279,7 +278,7 @@ impl FoloApp {
                 text(ty::SM, if opts.mode == Mode::Standard { t.text_tertiary } else { t.accent_text })
                     .child(summary),
             );
-        let toggle = self.play_ctx(window, cx).bind(header, "play-inference", radius::SM, |app, _, cx| {
+        let toggle = self.kit(window, cx).bind_sm(header, "play-inference", |app, _, cx| {
             app.play_inference.expanded = !app.play_inference.expanded;
             cx.notify();
         });
@@ -290,26 +289,25 @@ impl FoloApp {
 
         let reason = self.play_inference_unavailable();
         let why = reason.map(SharedString::from);
-        body = body.child(self.segmented_fill_with(
+        let mut ui = self.kit(window, cx);
+        body = body.child(ui.seg_fill(
             "play-method",
             &["Standard", "SAHI", "TTA"],
             opts.mode as usize,
             &[None, why.clone(), why],
-            window,
-            cx,
-            Rc::new(|app, i, _, cx| {
-                app.change_inference(
-                    |cfg| {
-                        cfg.mode = match i {
-                            1 => Mode::Sahi,
-                            2 => Mode::Tta,
-                            _ => Mode::Standard,
-                        }
-                    },
-                    cx,
-                )
-            }),
+            |app, i, cx| {
+                let mode = match i {
+                    1 => Mode::Sahi,
+                    2 => Mode::Tta,
+                    _ => Mode::Standard,
+                };
+                app.change_inference(|cfg| cfg.mode = mode, cx);
+            },
         ));
+        let change = |set: fn(&mut PlayInference, usize)| {
+            move |app: &mut FoloApp, i, cx: &mut Context<FoloApp>| app.change_inference(|cfg| set(cfg, i), cx)
+        };
+        let toggle = |label: &'static str, control| between(8.).pair(label_med(&t, label), control);
         match opts.mode {
             Mode::Standard => body.child(
                 muted_wrap(
@@ -322,34 +320,27 @@ impl FoloApp {
             ),
             Mode::Sahi => body
                 .child(label_med(&t, "Tile size (px)"))
-                .child(self.segmented_fill_with(
+                .child(ui.seg_fill(
                     "play-tile-size",
                     &["320", "512", "640", "1024"],
                     opts.size,
                     &[],
-                    window,
-                    cx,
-                    Rc::new(|app, i, _, cx| app.change_inference(|cfg| cfg.size = i, cx)),
+                    change(|cfg, i| cfg.size = i),
                 ))
                 .child(label_med(&t, "Overlap"))
-                .child(self.segmented_fill_with(
+                .child(ui.seg_fill(
                     "play-overlap",
                     &["0%", "10%", "20%", "30%"],
                     opts.overlap,
                     &[],
-                    window,
-                    cx,
-                    Rc::new(|app, i, _, cx| app.change_inference(|cfg| cfg.overlap = i, cx)),
+                    change(|cfg, i| cfg.overlap = i),
                 ))
-                .child(between(8.).child(label_med(&t, "Full image pass")).child(self.switch(
-                    "play-full",
-                    opts.full_image,
-                    window,
-                    cx,
-                    act(|app, _, cx| {
+                .child(toggle(
+                    "Full image pass",
+                    ui.switch("play-full", opts.full_image, |app, _, cx| {
                         app.change_inference(|cfg| cfg.full_image = !cfg.full_image, cx);
                     }),
-                )))
+                ))
                 .child(
                     muted_wrap(
                         &t,
@@ -359,24 +350,19 @@ impl FoloApp {
                 ),
             Mode::Tta => body
                 .child(label_med(&t, "Scales"))
-                .child(self.segmented_fill_with(
+                .child(ui.seg_fill(
                     "play-scales",
                     &["3 scales", "1.0× only"],
                     usize::from(!opts.multi),
                     &[],
-                    window,
-                    cx,
-                    Rc::new(|app, i, _, cx| app.change_inference(|cfg| cfg.multi = i == 0, cx)),
+                    change(|cfg, i| cfg.multi = i == 0),
                 ))
-                .child(between(8.).child(label_med(&t, "Horizontal flip")).child(self.switch(
-                    "play-flip",
-                    opts.flip,
-                    window,
-                    cx,
-                    act(|app, _, cx| {
+                .child(toggle(
+                    "Horizontal flip",
+                    ui.switch("play-flip", opts.flip, |app, _, cx| {
                         app.change_inference(|cfg| cfg.flip = !cfg.flip, cx);
                     }),
-                )))
+                ))
                 .child(
                     muted_wrap(
                         &t,

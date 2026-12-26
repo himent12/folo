@@ -1,11 +1,9 @@
 //! The run list: its status filters, sorting and the runs table.
 
-use std::rc::Rc;
-
 use folo_ui::prelude::FluentBuilder;
 use folo_ui::{
-    AnyElement, Context, Focusable, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    AnyElement, Context, Focusable, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, px,
 };
 
 use super::{
@@ -13,9 +11,10 @@ use super::{
     vstack,
 };
 use crate::api::{Arch, Head, Label, Run, RunStatus, time};
-use crate::app::{FoloApp, Route, RunFilter, act};
+use crate::app::{FoloApp, Route, RunFilter};
 use crate::arch::{ArchFamily, ModelArch};
 use crate::controls::{Btn, focus_tip, tip};
+use crate::screens::kit::RowKeys;
 use crate::screens::{FirstStep, loading_rows, page_header, th};
 use crate::theme::{theme, ty};
 use crate::ui::*;
@@ -95,10 +94,10 @@ impl FoloApp {
         };
         let mut header_actions = Vec::new();
         {
-            let mut ui = self.ui_ctx(window, cx);
+            let mut ui = self.kit(window, cx);
             if let Some(err) = ds_err.as_ref().filter(|_| runs_ok) {
                 header_actions.push(
-                    ui.sec("runs-retry-ds", "Retry datasets", Some("icons/refresh-cw.svg"), |this, _, cx| {
+                    ui.sec("runs-retry-ds", "Retry datasets", "icons/refresh-cw.svg", |this, _, cx| {
                         this.retry_datasets(cx)
                     })
                     .tooltip(tip(format!("Datasets didn't load: {}", err.message), None))
@@ -109,7 +108,7 @@ impl FoloApp {
             }
             let cmp_btn = if total >= 2 && runs_ok {
                 let lbl = if pinned_n >= 2 { format!("Compare ({pinned_n})") } else { "Compare runs".into() };
-                ui.sec("runs-compare", lbl, Some("icons/git-compare-arrows.svg"), |this, w, cx| {
+                ui.sec("runs-compare", lbl, "icons/git-compare-arrows.svg", |this, w, cx| {
                     this.open_run_compare(None, w, cx)
                 })
                 .tooltip(tip("Overlay loss & mAP curves and diff hyperparameters of 2–4 runs", None))
@@ -118,16 +117,14 @@ impl FoloApp {
                     "runs-compare",
                     "Compare runs",
                     Btn::Secondary,
-                    Some("icons/git-compare-arrows.svg"),
+                    "icons/git-compare-arrows.svg",
                     "Train at least two runs to compare them side by side",
                 )
             };
             let new_btn = match new_disabled {
-                Some(why) => ui.dis("runs-new", "New run", Btn::Primary, Some("icons/plus.svg"), why),
+                Some(why) => ui.dis("runs-new", "New run", Btn::Primary, "icons/plus.svg", why),
                 None => ui
-                    .btn("runs-new", "New run", Btn::Primary, Some("icons/plus.svg"), |this, w, cx| {
-                        this.open_new_run(None, w, cx)
-                    })
+                    .pri("runs-new", "New run", "icons/plus.svg", FoloApp::start_new_run)
                     .tooltip(tip("Start training", Some("Ctrl N"))),
             };
             header_actions.extend([cmp_btn.into_any_element(), new_btn.into_any_element()]);
@@ -147,37 +144,23 @@ impl FoloApp {
                 (RunFilter::Completed, "Finished", count(RunFilter::Completed)),
                 (RunFilter::Failed, "Failed", count(RunFilter::Failed)),
             ];
-            let fam_items = [(None, "All"), (Some(ArchFamily::Folo), "v1"), (Some(ArchFamily::Folo2), "v2")]
-                .map(|(f, n)| {
-                    (
-                        f,
-                        n,
-                        runs.iter().filter(|r| f.is_none_or(|w| self.store.run_arch(r).family == w)).count(),
-                    )
-                });
-            let arch_labels = arch_filter_labels(&runs, self.run_family_filter, |r| self.store.run_arch(r));
-            let arch_refs: Vec<&str> = arch_labels.iter().map(String::as_str).collect();
-            let archs = [None, Some(Arch::N), Some(Arch::S), Some(Arch::M), Some(Arch::L), Some(Arch::X)];
-            let arch_sel = archs.iter().position(|a| *a == self.run_arch_filter).unwrap_or(0);
-            let mut ui = self.ui_ctx(window, cx);
+            let mut ui = self.kit(window, cx);
             let seg =
-                ui.count_seg("runs-filter", &status_items, self.run_filter, |this, v, _| this.run_filter = v);
-            let fam_seg =
-                ui.count_seg("runs-family-filter", &fam_items, self.run_family_filter, |this, v, cx| {
-                    this.run_family_filter = v;
-                    cx.notify();
-                });
-            let arch_seg = ui.seg("runs-arch-filter", &arch_refs, arch_sel, move |this, i, cx| {
-                this.run_arch_filter = archs[i];
-                cx.notify();
-            });
+                ui.count_seg("runs-filter", status_items, self.run_filter, |this, v, _| this.run_filter = v);
+            let (fam_seg, arch_seg) = ui.arch_filters(
+                ("runs-family-filter", "runs-arch-filter"),
+                runs.iter().map(|r| self.store.run_arch(r)),
+                (self.run_family_filter, self.run_arch_filter),
+                |app, family| app.run_family_filter = family,
+                |app, scale| app.run_arch_filter = scale,
+            );
             let select_toggle = (total >= 2).then(|| {
                 let (lbl, kind) = if select_mode {
                     ("Done selecting", Btn::Primary)
                 } else {
                     ("Pin to compare", Btn::Secondary)
                 };
-                ui.btn("runs-select-cmp", lbl, kind, Some("icons/pin.svg"), |this, _, cx| {
+                ui.btn("runs-select-cmp", lbl, kind, "icons/pin.svg", |this, _, cx| {
                     this.run_compare.select_mode = !this.run_compare.select_mode;
                     cx.notify();
                 })
@@ -199,8 +182,8 @@ impl FoloApp {
             |r| self.store.run_arch(r),
         );
         sort_runs(&mut visible, self.runs_sort, now);
-        // All row handlers navigate the same ordering. Copying it per row costs N² string clones.
-        let ids: Rc<[String]> = visible.iter().map(|r| r.id.clone()).collect();
+        let visible_count = visible.len();
+        let keys = RowKeys::new("run-row", visible.iter().map(|r| &r.id));
         let content = self.content_width(window);
         let c = RunCols::fit(content);
         let name_w = (content - c.fixed() - RUN_SLACK).clamp(RUN_NAME_MIN, 360.);
@@ -256,7 +239,7 @@ impl FoloApp {
                 let best = r.best.as_ref().map_or(text(ty::SM, t.text_tertiary).child("–"), |b| {
                     text(ty::SM, t.text_primary).med().tnum().child(f3(b.map50_95))
                 });
-                let (id, key, ids_up) = (r.id.clone(), format!("run-row-{}", r.id), Rc::clone(&ids));
+                let (id, key) = (r.id.clone(), format!("run-row-{}", r.id));
                 let is_e2e = r.config.head == Head::O2o;
                 let focus_text = self.ring(&self.fh(key.clone(), cx), window).then(|| {
                     let base = created_at.map_or(r.name.clone(), |ts| {
@@ -276,23 +259,7 @@ impl FoloApp {
                         .rule_b(&t)
                         .when(select_mode && is_pinned, |d| d.bg(t.accent_muted)),
                 )
-                .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, w, cx| {
-                    let m = &ev.keystroke.modifiers;
-                    if m.control || m.alt || m.platform || m.shift {
-                        return;
-                    }
-                    let next = match ev.keystroke.key.as_str() {
-                        "down" => i + 1,
-                        "up" if i > 0 => i - 1,
-                        "home" if i > 0 => 0,
-                        "end" if i + 1 < ids_up.len() => ids_up.len() - 1,
-                        _ => return,
-                    };
-                    if let Some(id) = ids_up.get(next) {
-                        this.focus_key_and_reveal(&format!("run-row-{id}"), w, cx);
-                        cx.stop_propagation();
-                    }
-                }))
+                .on_key_down(cx.listener(keys.at(i)))
                 .child(
                     hstack(8.)
                         .id(SharedString::from(format!("rn-{}", r.id)))
@@ -344,21 +311,15 @@ impl FoloApp {
                             .whitespace_nowrap(),
                     )
                 });
-                self.bind(
-                    row,
-                    &key,
-                    0.,
-                    window,
-                    cx,
-                    act(move |this, w, cx| {
+                self.kit(window, cx)
+                    .bind(row, &key, 0., move |this, w, cx| {
                         if select_mode {
                             this.toggle_run_compare_pin(id.clone(), cx);
                         } else {
                             this.navigate(Route::Run(id.clone()), w, cx);
                         }
-                    }),
-                )
-                .into_any_element()
+                    })
+                    .into_any_element()
             })
             .collect();
 
@@ -370,7 +331,7 @@ impl FoloApp {
             cx,
         );
         let (show_all, empty_retry, select_bar) = {
-            let mut ui = self.ui_ctx(window, cx);
+            let mut ui = self.kit(window, cx);
             let show_all = (rows.is_empty() && total > 0).then(|| {
                 let lbl = if extra_filter {
                     "Clear filters".into()
@@ -379,7 +340,7 @@ impl FoloApp {
                 } else {
                     format!("Show all {total} runs")
                 };
-                ui.sec("runs-show-all", lbl, None, |this, w, cx| {
+                ui.plain("runs-show-all", lbl, |this, w, cx| {
                     this.run_filter = RunFilter::All;
                     this.run_family_filter = None;
                     this.run_arch_filter = None;
@@ -389,20 +350,16 @@ impl FoloApp {
                 })
             });
             let empty_retry = (!self.store.runs.is_loading() && total == 0 && ds_err.is_some()).then(|| {
-                ui.sec(
-                    "runs-empty-retry-ds",
-                    "Retry datasets",
-                    Some("icons/refresh-cw.svg"),
-                    |this, _, cx| this.retry_datasets(cx),
-                )
+                ui.sec("runs-empty-retry-ds", "Retry datasets", "icons/refresh-cw.svg", |this, _, cx| {
+                    this.retry_datasets(cx)
+                })
             });
             let select_bar = select_mode.then(|| {
                 let open_cmp = if pinned_n >= 2 {
-                    ui.btn(
+                    ui.pri(
                         "runs-sel-open",
                         format!("Compare {pinned_n} runs"),
-                        Btn::Primary,
-                        Some("icons/git-compare-arrows.svg"),
+                        "icons/git-compare-arrows.svg",
                         |this, w, cx| this.open_run_compare(None, w, cx),
                     )
                 } else {
@@ -410,11 +367,11 @@ impl FoloApp {
                         "runs-sel-open",
                         "Compare selected",
                         Btn::Primary,
-                        Some("icons/git-compare-arrows.svg"),
+                        "icons/git-compare-arrows.svg",
                         "Click at least 2 runs below to compare them",
                     )
                 };
-                let clear_btn = ui.sec("runs-sel-clear", "Clear", None, |this, _, cx| {
+                let clear_btn = ui.plain("runs-sel-clear", "Clear", |this, _, cx| {
                     this.run_compare.ids.clear();
                     this.run_compare.pinned_run = None;
                     cx.notify();
@@ -464,7 +421,7 @@ impl FoloApp {
                 d.children(rows)
             }
         });
-        let narrowed = shown_line(ids.len(), total)
+        let narrowed = shown_line(visible_count, total)
             .map(|line| text(ty::SM, t.text_tertiary).tnum().px(px(16.)).child(line));
         let toolbar = hwrap(12.)
             .child(seg)
@@ -501,31 +458,62 @@ fn sort_runs(runs: &mut [&Run], sort: Option<(&str, bool)>, now: i64) {
     });
 }
 
+/// Family totals span the whole list. Scale totals respect the selected family.
 fn arch_filter_labels(
-    runs: &[Run],
+    arches: impl Iterator<Item = ModelArch>,
     family: Option<ArchFamily>,
-    arch_of: impl Fn(&Run) -> ModelArch,
-) -> Vec<String> {
-    [
-        (None, "All"),
-        (Some(Arch::N), "n"),
-        (Some(Arch::S), "s"),
-        (Some(Arch::M), "m"),
-        (Some(Arch::L), "l"),
-        (Some(Arch::X), "x"),
-    ]
-    .iter()
-    .map(|&(arch, name)| {
-        let n = runs
-            .iter()
-            .filter(|r| {
-                let ra = arch_of(r);
-                family.is_none_or(|f| ra.family == f) && arch.is_none_or(|w| ra.scale == w)
-            })
-            .count();
-        nbsp_count(name, n)
-    })
-    .collect()
+) -> ([String; 3], [String; 6]) {
+    let mut families = [0usize; 3];
+    let mut scales = [0usize; 6];
+    for arch in arches {
+        families[0] += 1;
+        families[if arch.is_v2() { 2 } else { 1 }] += 1;
+        if family.is_none_or(|f| f == arch.family) {
+            scales[0] += 1;
+            scales[match arch.scale {
+                Arch::N => 1,
+                Arch::S => 2,
+                Arch::M => 3,
+                Arch::L => 4,
+                Arch::X => 5,
+            }] += 1;
+        }
+    }
+    let family_labels = ["All", "v1", "v2"];
+    let scale_labels = ["All", "n", "s", "m", "l", "x"];
+    (
+        std::array::from_fn(|i| nbsp_count(family_labels[i], families[i])),
+        std::array::from_fn(|i| nbsp_count(scale_labels[i], scales[i])),
+    )
+}
+
+impl crate::screens::kit::ScreenUi<'_, '_, '_, '_> {
+    /// The Runs and Models lists have independent selections but share counts and option order.
+    pub(in crate::screens) fn arch_filters(
+        &mut self,
+        keys: (&str, &str),
+        arches: impl Iterator<Item = ModelArch>,
+        (family, scale): (Option<ArchFamily>, Option<Arch>),
+        set_family: impl Fn(&mut FoloApp, Option<ArchFamily>) + 'static,
+        set_scale: impl Fn(&mut FoloApp, Option<Arch>) + 'static,
+    ) -> (crate::screens::kit::S, crate::screens::kit::S) {
+        let (families, scales) = arch_filter_labels(arches, family);
+        let family = self.enum_seg(
+            keys.0,
+            &[None, Some(ArchFamily::Folo), Some(ArchFamily::Folo2)],
+            &families.each_ref().map(String::as_str),
+            family,
+            set_family,
+        );
+        let scale = self.enum_seg(
+            keys.1,
+            &[None, Some(Arch::N), Some(Arch::S), Some(Arch::M), Some(Arch::L), Some(Arch::X)],
+            &scales.each_ref().map(String::as_str),
+            scale,
+            set_scale,
+        );
+        (family, scale)
+    }
 }
 
 fn shown_line(shown: usize, total: usize) -> Option<String> {
@@ -617,6 +605,16 @@ mod tests {
     use crate::api::{Arch, Backend, BestEpoch, Run};
 
     #[test]
+    fn scale_counts_follow_the_family_but_family_counts_stay_global() {
+        use crate::arch::{ArchFamily, ModelArch};
+
+        let items = [ModelArch::v1(Arch::N), ModelArch::v2(Arch::S), ModelArch::v2(Arch::X)];
+        let (families, scales) = arch_filter_labels(items.into_iter(), Some(ArchFamily::Folo2));
+        assert_eq!(families, ["All\u{a0}3", "v1\u{a0}1", "v2\u{a0}2"]);
+        assert_eq!(scales, ["All\u{a0}2", "n\u{a0}0", "s\u{a0}1", "m\u{a0}0", "l\u{a0}0", "x\u{a0}1"]);
+    }
+
+    #[test]
     fn run_list_sorting_and_arch_filter_labels() {
         let base = crate::api::mock::MockBackend::new(4200, true).runs().unwrap().remove(0);
         let mk = |id: &str, best: Option<f32>, st: Option<&str>, fin: Option<&str>, cr: &str| Run {
@@ -664,10 +662,10 @@ mod tests {
                 r
             })
             .into();
-        assert_eq!(
-            arch_filter_labels(&runs, None, |r| crate::arch::ModelArch::v1(r.config.arch)),
-            ["All\u{a0}4", "n\u{a0}2", "s\u{a0}1", "m\u{a0}0", "l\u{a0}1", "x\u{a0}0"]
-        );
+        let (families, scales) =
+            arch_filter_labels(runs.iter().map(|r| crate::arch::ModelArch::v1(r.config.arch)), None);
+        assert_eq!(families, ["All\u{a0}4", "v1\u{a0}4", "v2\u{a0}0"]);
+        assert_eq!(scales, ["All\u{a0}4", "n\u{a0}2", "s\u{a0}1", "m\u{a0}0", "l\u{a0}1", "x\u{a0}0"]);
         for (s, t, w) in [(3, 10, Some("3 of 10 runs")), (0, 1, Some("0 of 1 run")), (10, 10, None)] {
             assert_eq!(shown_line(s, t).as_deref(), w);
         }

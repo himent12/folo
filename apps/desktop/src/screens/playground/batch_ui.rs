@@ -9,8 +9,8 @@ use super::batch::{
     BatchItemStatus, BatchQaCounts, BatchQaFilter, batch_action_labels, batch_filmstrip_max_tiles,
     batch_tile_label,
 };
-use super::{BtnState, between, col, muted_wrap, opt_tip, row, section_bar, surface, wrap_row};
-use crate::app::{FoloApp, act};
+use super::{between, col, muted_wrap, row, section_bar, surface, wrap_row};
+use crate::app::FoloApp;
 use crate::controls::Btn;
 use crate::theme::{Theme, alpha, radius, ty};
 use crate::ui::*;
@@ -43,7 +43,7 @@ impl FoloApp {
             None => msg.clone(),
         };
         let item_name = item.name.clone();
-        let mut u = self.play_ctx(window, cx);
+        let mut u = self.kit(window, cx);
         let retry = u.retry("play-batch-retry-active", move |a, _, cx| a.select_play_batch_item(idx, cx));
         let next = u.sec("play-batch-skip-next", "Next image", "icons/chevron-right.svg", |a, _, cx| {
             a.step_play_batch(1, cx)
@@ -96,33 +96,35 @@ impl FoloApp {
         ] {
             self.sync_disabled_focus(key, enabled, window, cx);
         }
-        self.play_ctx(window, cx)
-            .sec_bar(
-                6.,
-                [
-                    (
-                        "play-export-batch-json",
-                        json_lbl,
-                        "icons/file-text.svg",
-                        opt_tip(has_batch, json_tip, dis_tip),
-                        act(|a, _, cx| a.export_play_batch_json(cx)),
-                    ),
-                    (
-                        "play-export-batch-csv",
-                        csv_lbl,
-                        "icons/download.svg",
-                        opt_tip(has_batch, csv_tip, dis_tip),
-                        act(|a, _, cx| a.export_play_batch_csv(cx)),
-                    ),
-                    (
-                        "play-export-batch-summary-csv",
-                        summary_lbl,
-                        "icons/download.svg",
-                        opt_tip(has_summary, summary_tip, "No batch images match the active QA filter"),
-                        act(|a, _, cx| a.export_play_batch_summary_csv(cx)),
-                    ),
-                ],
-            )
+        let mut ui = self.kit(window, cx);
+        let disabled = (!has_batch).then_some(dis_tip);
+        wrap_row(6.)
+            .children([
+                ui.export_button(
+                    "play-export-batch-json",
+                    json_lbl,
+                    "icons/file-text.svg",
+                    json_tip,
+                    disabled,
+                    Self::export_play_batch_json,
+                ),
+                ui.export_button(
+                    "play-export-batch-csv",
+                    csv_lbl,
+                    "icons/download.svg",
+                    csv_tip,
+                    disabled,
+                    Self::export_play_batch_csv,
+                ),
+                ui.export_button(
+                    "play-export-batch-summary-csv",
+                    summary_lbl,
+                    "icons/download.svg",
+                    summary_tip,
+                    (!has_summary).then_some("No batch images match the active QA filter"),
+                    Self::export_play_batch_summary_csv,
+                ),
+            ])
             .into_any_element()
     }
 
@@ -152,41 +154,40 @@ impl FoloApp {
             window.focus(&self.fh("play-batch-qa-all", cx));
         }
 
-        let mut u = self.play_ctx(window, cx);
-        let mut chips: Vec<AnyElement> = Vec::with_capacity(3 + shown.len());
-        for (key, label, target, count) in [
-            ("play-batch-qa-all", "All", BatchQaFilter::All, counts.all),
-            ("play-batch-qa-det", "With detections", BatchQaFilter::WithDetections, counts.with_detections),
-            ("play-batch-qa-empty", "Empty", BatchQaFilter::Empty, counts.empty),
-        ] {
-            chips.push(u.chip(key, label, cur == target, None, Some(count as u64), move |this, _, cx| {
-                let next = if target != BatchQaFilter::All && this.play_batch.qa_filter == target {
-                    BatchQaFilter::All
-                } else {
-                    target
-                };
-                this.set_play_batch_qa_filter(next, cx);
-            }));
-        }
-        for (idx, (cid, cname, n)) in shown.into_iter().enumerate() {
-            let unmount = n == 0 || idx >= MAX_QA_CLASS_CHIPS;
-            chips.push(u.chip(
+        let mut u = self.kit(window, cx);
+        let mut chips = Vec::with_capacity(3 + shown.len());
+        let mut add = |key: &str, label: SharedString, target, count: usize, unmount| {
+            let class = match target {
+                BatchQaFilter::ByClass(cid) => Some(cid),
+                _ => None,
+            };
+            let chip = u.chip(key, label, cur == target, class, Some(count as u64), move |app, w, cx| {
+                let clearing = app.play_batch.qa_filter == target;
+                app.set_play_batch_qa_filter(if clearing { BatchQaFilter::All } else { target }, cx);
+                if clearing && unmount {
+                    app.focus_key("play-batch-qa-all", w, cx);
+                }
+            });
+            chips.push(chip.into_any_element());
+        };
+        add("play-batch-qa-all", "All".into(), BatchQaFilter::All, counts.all, false);
+        add(
+            "play-batch-qa-det",
+            "With detections".into(),
+            BatchQaFilter::WithDetections,
+            counts.with_detections,
+            false,
+        );
+        add("play-batch-qa-empty", "Empty".into(), BatchQaFilter::Empty, counts.empty, false);
+        for (index, (cid, name, count)) in shown.into_iter().enumerate() {
+            let unmount = count == 0 || index >= MAX_QA_CLASS_CHIPS;
+            add(
                 &format!("play-batch-qa-cls-{cid}"),
-                cname,
-                cur == BatchQaFilter::ByClass(cid),
-                Some(cid),
-                Some(n as u64),
-                move |this, w, cx| {
-                    let clearing = this.play_batch.qa_filter == BatchQaFilter::ByClass(cid);
-                    this.set_play_batch_qa_filter(
-                        if clearing { BatchQaFilter::All } else { BatchQaFilter::ByClass(cid) },
-                        cx,
-                    );
-                    if clearing && unmount {
-                        this.focus_key("play-batch-qa-all", w, cx);
-                    }
-                },
-            ));
+                name.into(),
+                BatchQaFilter::ByClass(cid),
+                count,
+                unmount,
+            );
         }
         wrap_row(4.).children(chips).into_any_element()
     }
@@ -269,7 +270,7 @@ impl FoloApp {
         }
 
         let (prev_btn, next_btn, clear_btn, run_action) = {
-            let mut u = self.play_ctx(window, cx);
+            let mut u = self.kit(window, cx);
             let prev = u.ico(
                 "play-batch-prev",
                 "icons/chevron-left.svg",
@@ -285,18 +286,12 @@ impl FoloApp {
                 cx.notify();
             });
             let act_btn = if running {
-                u.btn(
-                    "play-batch-cancel",
-                    "Cancel",
-                    Btn::Danger,
-                    "icons/square.svg",
-                    BtnState::Tip("Cancel remaining batch inference".into(), Some("Esc")),
-                    |a, _, cx| {
-                        a.cancel_play_batch();
-                        a.toast(Tone::Neutral, "Batch run cancelled", None, cx);
-                        cx.notify();
-                    },
-                )
+                u.btn("play-batch-cancel", "Cancel", Btn::Danger, "icons/square.svg", |a, _, cx| {
+                    a.cancel_play_batch();
+                    a.toast(Tone::Neutral, "Batch run cancelled", None, cx);
+                    cx.notify();
+                })
+                .tooltip(crate::controls::tip("Cancel remaining batch inference", Some("Esc")))
             } else {
                 let all_fresh = has_model && summary.done == total && summary.failed == 0;
                 let (label, _, _) = batch_action_labels(compare_on, all_fresh);
@@ -306,12 +301,13 @@ impl FoloApp {
                     "Run the active model sequentially across every batch image"
                 };
                 let kind = if all_fresh || !has_model { Btn::Secondary } else { Btn::Primary };
-                u.btn(
+                u.opt_tip(
                     "play-batch-run-all",
                     label,
                     kind,
                     "icons/play.svg",
-                    opt_tip(has_model, tip, "Select a model first"),
+                    (!has_model).then_some("Select a model first"),
+                    (tip, None),
                     move |a, _, cx| a.start_play_batch(all_fresh, cx),
                 )
             };
@@ -361,11 +357,10 @@ impl FoloApp {
 
         let max_tiles = batch_filmstrip_max_tiles(stage_w);
         let tile_row = if filtered.is_empty() {
-            let show_all =
-                self.play_ctx(window, cx).sec("play-batch-qa-reset", "Show all", "", |a, w, cx| {
-                    a.set_play_batch_qa_filter(BatchQaFilter::All, cx);
-                    a.focus_key("play-batch-qa-all", w, cx);
-                });
+            let show_all = self.kit(window, cx).plain("play-batch-qa-reset", "Show all", |a, w, cx| {
+                a.set_play_batch_qa_filter(BatchQaFilter::All, cx);
+                a.focus_key("play-batch-qa-all", w, cx);
+            });
             row(8.)
                 .h(px(32.))
                 .pair(text(ty::XS, t.text_tertiary).child("No batch images match this QA filter."), show_all)
@@ -424,8 +419,8 @@ impl FoloApp {
                             .flex_none()
                             .child(count_str),
                     );
-                    self.play_ctx(window, cx)
-                        .bind(el, &key, radius::SM, move |a, _, cx| a.select_play_batch_item(idx, cx))
+                    self.kit(window, cx)
+                        .bind_sm(el, &key, move |a, _, cx| a.select_play_batch_item(idx, cx))
                         .into_any_element()
                 })
                 .collect();

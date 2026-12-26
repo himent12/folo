@@ -14,6 +14,7 @@ use crate::api::{Bench, time};
 use crate::app::{FoloApp, Route};
 use crate::bench::BenchListFilter;
 use crate::controls::Btn;
+use crate::screens::kit::RowKeys;
 use crate::screens::kit::tnum_cell;
 use crate::screens::{loading_rows, page_header, th};
 use crate::theme::{Theme, theme, ty};
@@ -59,21 +60,16 @@ pub(crate) fn sort_benches(rows: &mut [&Bench], sort: Option<(&'static str, bool
 #[allow(clippy::too_many_arguments)]
 fn bench_list_row(
     u: &mut BenchUi<'_, '_, '_, '_>,
-    shown: &[&Bench],
+    b: &Bench,
+    keys: &RowKeys,
     i: usize,
     c: BenchCols,
     name_w: f32,
     leader_w: f32,
     now: i64,
 ) -> AnyElement {
-    let (t, b) = (crate::theme::theme(u.cx), shown[i]);
+    let t = crate::theme::theme(u.cx);
     let (key, id) = (format!("bench-row-{}", b.id), b.id.clone());
-    let (prev_id, next_id) =
-        (i.checked_sub(1).map(|j| shown[j].id.clone()), shown.get(i + 1).map(|x| x.id.clone()));
-    let (home_id, end_id) = (
-        (i > 0).then(|| shown[0].id.clone()),
-        (i + 1 < shown.len()).then(|| shown[shown.len() - 1].id.clone()),
-    );
     let leader = match &b.best {
         Some(best) => hstack(8.)
             .min_w_0()
@@ -101,23 +97,7 @@ fn bench_list_row(
         .cursor_pointer()
         .hover(|s| s.bg(t.bg_hover))
         .active(|s| s.bg(t.bg_active))
-        .on_key_down(u.cx.listener(move |this, ev: &folo_ui::KeyDownEvent, w, cx| {
-            let m = &ev.keystroke.modifiers;
-            if m.control || m.alt || m.platform || m.shift {
-                return;
-            }
-            let target = match ev.keystroke.key.as_str() {
-                "down" => next_id.as_deref(),
-                "up" => prev_id.as_deref(),
-                "home" => home_id.as_deref(),
-                "end" => end_id.as_deref(),
-                _ => return,
-            };
-            if let Some(id) = target {
-                this.focus_key_and_reveal(&format!("bench-row-{id}"), w, cx);
-                cx.stop_propagation();
-            }
-        }))
+        .on_key_down(u.cx.listener(keys.at(i)))
         .child(name)
         .child(sm(t.text_secondary, source_line(b)).w_fix(FROM_W).ellipsis())
         .child(tnum_cell(72., t.text_secondary, int(b.images)))
@@ -150,10 +130,10 @@ impl FoloApp {
         w: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let settings = self.bui(*t, w, cx).sec(
+        let settings = self.kit(w, cx).sec(
             "bench-settings",
             "Connection settings",
-            Some("icons/settings.svg"),
+            "icons/settings.svg",
             |this, w, cx| this.navigate(Route::Settings, w, cx),
         );
         panel(t)
@@ -200,14 +180,14 @@ impl FoloApp {
         };
         let actions: Vec<AnyElement> = (self.bench_on() && self.bench.new_bench.is_none())
             .then(|| {
-                self.bui(t, w, cx)
+                self.kit(w, cx)
                     .opt(
                         "bench-new",
                         "New benchmark",
                         Btn::Primary,
-                        Some("icons/plus.svg"),
+                        "icons/plus.svg",
                         None,
-                        |this, w, cx| this.open_new_bench(w, cx),
+                        FoloApp::open_new_bench,
                     )
                     .into_any_element()
             })
@@ -239,7 +219,7 @@ impl FoloApp {
             filter != BenchListFilter::All || !query.trim().is_empty() || self.bench.list_sort.is_some();
 
         let (toolbar, table) = {
-            let mut u = self.bui(t, w, cx);
+            let mut u = self.kit(w, cx);
             let mut sort_col = |key: &'static str, label: &'static str, cw: f32, right: bool| {
                 u.app.sort_th_on(
                     u.app.bench.list_sort,
@@ -264,19 +244,17 @@ impl FoloApp {
                 .child_if(c.created, || sort_col("created", "Created", 84., true));
             let toolbar =
                 list.as_ref().filter(|l| !l.is_empty()).map(|l| {
-                    let labels = [
-                        format!("All\u{a0}{}", int(l.len() as u64)),
-                        format!("Running\u{a0}{}", int(l.iter().filter(|b| b.active).count() as u64)),
-                        format!("Scored\u{a0}{}", int(l.iter().filter(|b| b.best.is_some()).count() as u64)),
+                    let buckets = [
+                        (BenchListFilter::All, "All", l.len()),
+                        (BenchListFilter::Running, "Running", l.iter().filter(|b| b.active).count()),
+                        (BenchListFilter::Scored, "Scored", l.iter().filter(|b| b.best.is_some()).count()),
                     ];
-                    let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-                    let filters = [BenchListFilter::All, BenchListFilter::Running, BenchListFilter::Scored];
-                    let seg = u.seg(
+                    let seg = u.count_seg(
                         "bench-filter",
-                        &refs,
-                        filters.iter().position(|f| *f == filter).unwrap_or(0),
-                        move |this, i, cx| {
-                            this.bench.list_filter = filters[i.min(2)];
+                        buckets.map(|(f, label, n)| (f, label, int(n as u64))),
+                        filter,
+                        |app, filter, cx| {
+                            app.bench.list_filter = filter;
                             cx.notify();
                         },
                     );
@@ -316,7 +294,10 @@ impl FoloApp {
                         let reset = u.plain("bench-empty-reset", "Reset filters", |this, w, cx| this.reset_bench_list_filters(true, w, cx));
                         panel(&t).overflow_hidden().child(head).child(empty_state(&t, "icons/list-filter.svg", "No benchmarks match", "Try another status filter or search term.", Tone::Neutral).child(reset)).into_any_element()
                     } else {
-                        let rows: Vec<_> = (0..shown.len()).map(|i| bench_list_row(&mut u, &shown, i, c, name_w, leader_w, now)).collect();
+                        let keys = RowKeys::new("bench-row", shown.iter().map(|b| &b.id));
+                        let rows: Vec<_> = shown.into_iter().enumerate()
+                            .map(|(i, b)| bench_list_row(&mut u, b, &keys, i, c, name_w, leader_w, now))
+                            .collect();
                         panel(&t).overflow_hidden().child(head).children(rows).into_any_element()
                     }
                 }

@@ -59,8 +59,8 @@ impl FoloApp {
             .id(SharedString::from(key.clone()))
             .cursor_pointer()
             .tooltip(tip0(format!("{} · Retry", crate::screens::TILE_UNAVAILABLE)));
-        self.bui(*t, w, cx)
-            .bind(el, &key, radius::SM, move |this, _, cx| {
+        self.kit(w, cx)
+            .bind_sm(el, &key, move |this, _, cx| {
                 this.retry_bench_image(&bid, &iid, cond.as_ref().map(|(c, s)| (c.as_str(), *s)), cx)
             })
             .into_any_element()
@@ -79,10 +79,10 @@ impl FoloApp {
         let design_here = self.bench.design.as_ref().is_some_and(|f| f.bench == b.id);
         let design_btn = (open && self.agents_on() && !design_here).then(|| {
             let bid = b.id.clone();
-            self.bui(t, w, cx).sec(
+            self.kit(w, cx).sec(
                 "bench-design",
                 "Design with an agent",
-                Some("icons/sparkles.svg"),
+                "icons/sparkles.svg",
                 move |this, w, cx| this.open_design(&bid, w, cx),
             )
         });
@@ -169,7 +169,7 @@ impl FoloApp {
                 .filter(|s| c.severities.contains(s))
                 .unwrap_or_else(|| preview_severity(&c.severities));
             let thumb = self.condition_thumb(&t, b, Some((&c.condition, shown)), w, cx);
-            let mut u = self.bui(t, w, cx);
+            let mut u = self.kit(w, cx);
             let sev = hstack(4.).children((1..=BENCH_SEVERITIES).map(|s| {
                 let (on, key) = (c.severities.contains(&s), format!("plan-sev-{}-{s}", c.condition));
                 let active = s == shown && on;

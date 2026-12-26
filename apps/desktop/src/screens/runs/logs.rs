@@ -8,7 +8,7 @@ use folo_ui::{
 
 use super::{flex_panel, hbetween, hover_bg, hstack, hwrap, nbsp_count, scroll_key_offset, wrap_sm};
 use crate::api::{LogLevel, LogLine, Run, RunStatus, time};
-use crate::app::{FoloApp, LogFilter, act};
+use crate::app::{FoloApp, LogFilter};
 use crate::controls::Btn;
 use crate::screens::loading_rows;
 use crate::store::Load;
@@ -113,7 +113,7 @@ impl FoloApp {
                 let empty_msg =
                     empty_log_message(total_in_buf, dropped, r.status.is_active(), filter, &query);
                 let (copy_btn, clear_btn) = {
-                    let mut ui = self.ui_ctx(window, cx);
+                    let mut ui = self.kit(window, cx);
                     let copy = if total_in_buf == 0 {
                         None
                     } else if matched == 0 {
@@ -122,7 +122,7 @@ impl FoloApp {
                                 "log-copy",
                                 "Copy matching",
                                 Btn::Secondary,
-                                Some("icons/copy.svg"),
+                                "icons/copy.svg",
                                 "No matching log lines to copy",
                             )
                             .into_any_element(),
@@ -138,18 +138,14 @@ impl FoloApp {
                         };
                         let tip_msg = format!("{prefix} {}", counted(matched as u64, unit.0, unit.1));
                         Some(
-                            ui.sec_tip(
-                                "log-copy",
-                                label,
-                                Some("icons/copy.svg"),
-                                tip_msg,
-                                move |this, _, cx| this.copy_log(&rid, cx),
-                            )
+                            ui.sec_tip("log-copy", label, "icons/copy.svg", tip_msg, move |this, _, cx| {
+                                this.copy_log(&rid, cx)
+                            })
                             .into_any_element(),
                         )
                     };
                     let clear = (total_in_buf > 0 && matched == 0).then(|| {
-                        ui.sec("log-clear-filters", "Clear filters", None, |this, w, cx| {
+                        ui.plain("log-clear-filters", "Clear filters", |this, w, cx| {
                             this.log_filter = LogFilter::All;
                             this.log_search.update(cx, |i, cx| i.set_text("", cx));
                             this.log_follow = true;
@@ -239,9 +235,9 @@ impl FoloApp {
             }
             Some(Load::Failed(e)) => {
                 let (msg, rid) = (e.message.clone(), r.id.clone());
-                let body =
-                    self.ui_ctx(window, cx)
-                        .failed_row(&t, msg, "run-logs-retry", move |this, _, cx| this.retry_logs(&rid, cx));
+                let body = self
+                    .kit(window, cx)
+                    .failed_row(&t, msg, "run-logs-retry", move |this, _, cx| this.retry_logs(&rid, cx));
                 (None, None, 0, 0, body)
             }
             _ => (None, None, 0, 0, loading_rows(&t, "logs", 8).into_any_element()),
@@ -266,7 +262,7 @@ impl FoloApp {
         let filters = [LogFilter::All, LogFilter::Warn, LogFilter::Error];
         let (warn_lbl, err_lbl) =
             (nbsp_count("Warn", int(warns as u64)), nbsp_count("Error", int(errors as u64)));
-        let levels = self.ui_ctx(window, cx).seg(
+        let levels = self.kit(window, cx).seg(
             "log-level",
             &["All", &warn_lbl, &err_lbl],
             filters.iter().position(|f| *f == filter).unwrap_or(0),
@@ -288,19 +284,13 @@ impl FoloApp {
             let el = hover_bg(&t, hstack(4.).id("log-resume").px(px(6.)).h(px(20.)).rounded(px(radius::SM)))
                 .child(text(ty::SM, t.text_secondary).child("Resume following"))
                 .child(icon("icons/chevron-down.svg", 12., t.text_secondary));
-            self.bind(
-                el,
-                "log-resume",
-                radius::SM,
-                window,
-                cx,
-                act(|this, _, cx| {
+            self.kit(window, cx)
+                .bind_sm(el, "log-resume", |this, _, cx| {
                     this.log_follow = true;
                     this.log_scroll.scroll_to_bottom();
                     cx.notify();
-                }),
-            )
-            .into_any_element()
+                })
+                .into_any_element()
         };
         let toolbar = hbetween(8.).pad_xy(16., 8.).rule_b(&t).pair(levels, search);
 
