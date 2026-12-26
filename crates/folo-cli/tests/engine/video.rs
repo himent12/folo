@@ -5,15 +5,15 @@
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use folo_data::read_image;
 use folo_test_support::{ChildGuard, TestDir};
 use serde_json::json;
 
-use super::common::{assert_match, folo_cmd, run_cmd_json, s, varr, vs};
-use super::{run_err, tiny_run};
+use super::common::{assert_match, run_cmd_json, s, varr, vs};
+use super::{TRACK_FLAGS, predict_cmd, run_err, tiny_run};
 
 struct FakeFfmpeg {
     ffmpeg: PathBuf,
@@ -21,6 +21,19 @@ struct FakeFfmpeg {
 }
 
 impl FakeFfmpeg {
+    fn predict(&self, model: &Path, sources: &[&str]) -> Command {
+        let mut cmd = predict_cmd(model);
+        cmd.args(sources).arg("--ffmpeg").arg(&self.ffmpeg);
+        cmd
+    }
+
+    fn video(&self, model: &Path, sources: &[&str], frames: &Path) -> Command {
+        let mut cmd = self.predict(model, sources);
+        cmd.env("FAKE_FFPROBE_JSON", r#"{"streams":[{"width":64,"height":64,"avg_frame_rate":"30/1"}]}"#)
+            .env("FAKE_FFMPEG_FRAMES", frames);
+        cmd
+    }
+
     fn create(root: &TestDir) -> Self {
         let with_probe = root.join("bin");
         let without_probe = root.join("bin-only-ffmpeg");
@@ -243,14 +256,8 @@ fn assert_no_temp_files(dir: &Path) {
 #[test]
 fn predict_video_file_rtsp_http_video_and_save_video_export() {
     let tiny = tiny_run();
-    let best = tiny.run.join("weights/best.folo");
-    let val_dir = tiny.data.join("images/val");
-    let mut val_files: Vec<_> =
-        std::fs::read_dir(&val_dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.is_file()).collect();
-    val_files.sort();
-    let img0 = read_image(&val_files[0]).unwrap();
-    let img1 = read_image(&val_files[1]).unwrap();
-    assert_eq!((img0.width, img0.height), (64, 64));
+    let best = &tiny.best;
+    let (val_files, img0, img1) = tiny.validation_pair();
 
     let root = TestDir::new("cli-predict-video");
     let fake = FakeFfmpeg::create(&root);
@@ -271,41 +278,14 @@ fn predict_video_file_rtsp_http_video_and_save_video_export() {
     let capture = root.join("captured_mp4.rgb24");
     let log = root.join("mp4.log");
 
-    let mut cmd = folo_cmd();
-    cmd.args([
-        "predict",
-        "--json",
-        "--model",
-        s(&best),
-        "--device",
-        "cpu",
-        s(&clip),
-        "--ffmpeg",
-        s(&fake.ffmpeg),
-        "--vid-stride",
-        "2",
-        "--max-frames",
-        "2",
-        "--conf",
-        "0.001",
-        "--track",
-        "--track-high-thresh",
-        "0.001",
-        "--track-low-thresh",
-        "0.0005",
-        "--track-new-thresh",
-        "0.001",
-        "--track-min-hits",
-        "1",
-        "--save",
-        s(&saved_pngs),
-        "--save-video",
-        s(&out_video),
-    ])
-    .env("FAKE_FFPROBE_JSON", r#"{"streams":[{"width":64,"height":64,"avg_frame_rate":"25/1"}]}"#)
-    .env("FAKE_FFMPEG_FRAMES", &frames_bin)
-    .env("FAKE_FFMPEG_CAPTURE", &capture)
-    .env("FAKE_FFMPEG_LOG", &log);
+    let mut cmd = fake.predict(best, &[s(&clip)]);
+    cmd.args(["--vid-stride", "2", "--max-frames", "2", "--conf", "0.001"])
+        .args(TRACK_FLAGS)
+        .args(["--save", s(&saved_pngs), "--save-video", s(&out_video)])
+        .env("FAKE_FFPROBE_JSON", r#"{"streams":[{"width":64,"height":64,"avg_frame_rate":"25/1"}]}"#)
+        .env("FAKE_FFMPEG_FRAMES", &frames_bin)
+        .env("FAKE_FFMPEG_CAPTURE", &capture)
+        .env("FAKE_FFMPEG_LOG", &log);
 
     let (code, lines, stderr) = run_cmd_json(&mut cmd);
     assert_eq!(code, 0, "{stderr}");
@@ -360,19 +340,9 @@ fn predict_video_file_rtsp_http_video_and_save_video_export() {
     let mkv_out = out_dir.join("rtsp.mkv");
     let rtsp_log = root.join("rtsp.log");
     let rtsp_url = "rtsp://admin:supersecret@127.0.0.1:8554/live?fps=25&token=tok999";
-    let mut cmd_rtsp = folo_cmd();
+    let mut cmd_rtsp = predict_cmd(best);
     cmd_rtsp
-        .args([
-            "predict",
-            "--json",
-            "--model",
-            s(&best),
-            "--device",
-            "cpu",
-            rtsp_url,
-            "--save-video",
-            s(&mkv_out),
-        ])
+        .args([rtsp_url, "--save-video", s(&mkv_out)])
         .env("FOLO_FFMPEG", &fake.ffmpeg)
         .env("FAKE_FFPROBE_JSON", r#"{"streams":[{"width":64,"height":64,"avg_frame_rate":"30/1"}]}"#)
         .env("FAKE_FFMPEG_FRAMES", &frames_bin)
@@ -407,22 +377,8 @@ fn predict_video_file_rtsp_http_video_and_save_video_export() {
             let _ = stream.flush();
         }
     });
-    let mut cmd_http = folo_cmd();
-    cmd_http
-        .args([
-            "predict",
-            "--json",
-            "--model",
-            s(&best),
-            "--device",
-            "cpu",
-            &http_url,
-            "--ffmpeg",
-            s(&fake.ffmpeg),
-        ])
-        .env("FAKE_FFPROBE_JSON", r#"{"streams":[{"width":64,"height":64,"avg_frame_rate":"30/1"}]}"#)
-        .env("FAKE_FFMPEG_FRAMES", &frames_bin)
-        .env("FAKE_FFMPEG_LOG", &http_log);
+    let mut cmd_http = fake.video(best, &[&http_url], &frames_bin);
+    cmd_http.env("FAKE_FFMPEG_LOG", &http_log);
     let (code_h, lines_h, stderr_h) = run_cmd_json(&mut cmd_http);
     srv.join().unwrap();
     assert_eq!(code_h, 0, "{stderr_h}");
@@ -431,21 +387,9 @@ fn predict_video_file_rtsp_http_video_and_save_video_export() {
     assert!(http_args.contains("-rw_timeout"), "{http_args}");
 
     // 4. Fallback `ffmpeg -i` probing when sibling `ffprobe` is absent + static images `--save-video out.webm`.
-    let mut cmd_fb = folo_cmd();
+    let mut cmd_fb = predict_cmd(best);
     cmd_fb
-        .args([
-            "predict",
-            "--json",
-            "--model",
-            s(&best),
-            "--device",
-            "cpu",
-            s(&clip),
-            "--ffmpeg",
-            s(&fake.ffmpeg_no_probe),
-            "--max-frames",
-            "1",
-        ])
+        .args([s(&clip), "--ffmpeg", s(&fake.ffmpeg_no_probe), "--max-frames", "1"])
         .env("FAKE_FFMPEG_FRAMES", &frames_bin)
         .env("FAKE_FFMPEG_PROBE_STDERR", "Stream #0:0: Video: h264, yuv420p, 64x64, 24 fps");
     let (code_fb, lines_fb, stderr_fb) = run_cmd_json(&mut cmd_fb);
@@ -454,23 +398,8 @@ fn predict_video_file_rtsp_http_video_and_save_video_export() {
 
     let webm_out = out_dir.join("static.webm");
     let webm_log = root.join("webm.log");
-    let mut cmd_webm = folo_cmd();
-    cmd_webm
-        .args([
-            "predict",
-            "--json",
-            "--model",
-            s(&best),
-            "--device",
-            "cpu",
-            s(&val_files[0]),
-            s(&val_files[1]),
-            "--ffmpeg",
-            s(&fake.ffmpeg),
-            "--save-video",
-            s(&webm_out),
-        ])
-        .env("FAKE_FFMPEG_LOG", &webm_log);
+    let mut cmd_webm = fake.predict(best, &[s(&val_files[0]), s(&val_files[1])]);
+    cmd_webm.args(["--save-video", s(&webm_out)]).env("FAKE_FFMPEG_LOG", &webm_log);
     let (code_w, lines_w, stderr_w) = run_cmd_json(&mut cmd_webm);
     assert_eq!(code_w, 0, "{stderr_w}");
     assert!(webm_out.is_file() && vs(&lines_w.last().unwrap()["saved_video"]).ends_with("/static.webm"));
@@ -482,21 +411,8 @@ fn predict_video_file_rtsp_http_video_and_save_video_export() {
     let odd_log = root.join("odd.log");
     let odd_frame = vec![128u8; 63 * 63 * 3];
     let mut odd_child = ChildGuard::new(
-        folo_cmd()
-            .args([
-                "predict",
-                "--json",
-                "--model",
-                s(&best),
-                "--device",
-                "cpu",
-                "--stdin-rgb24",
-                "63x63",
-                "--ffmpeg",
-                s(&fake.ffmpeg),
-                "--save-video",
-                s(&odd_out),
-            ])
+        fake.predict(best, &["--stdin-rgb24", "63x63"])
+            .args(["--save-video", s(&odd_out)])
             .env("FAKE_FFMPEG_LOG", &odd_log)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -518,8 +434,8 @@ fn predict_video_file_rtsp_http_video_and_save_video_export() {
 #[test]
 fn predict_video_errors_cleanup_and_zero_orphan_processes() {
     let tiny = tiny_run();
-    let best = tiny.run.join("weights/best.folo");
-    let img0 = read_image(&super::first_file(&tiny.data.join("images/val"))).unwrap();
+    let best = &tiny.best;
+    let img0 = read_image(&super::first_file(&tiny.images)).unwrap();
     let root = TestDir::new("cli-predict-video-errors");
     let fake = FakeFfmpeg::create(&root);
     let clip = root.join("clip.mp4");
@@ -543,14 +459,14 @@ fn predict_video_errors_cleanup_and_zero_orphan_processes() {
     // 2. Missing video file -> `path_not_found` (exit 3); missing ffmpeg -> `ffmpeg_not_found` (exit 3) with hint.
     let missing_vid = root.join("does-not-exist.mp4");
     run_err(
-        &["predict", "--model", s(&best), s(&missing_vid), "--ffmpeg", s(&fake.ffmpeg)],
+        &["predict", "--model", s(best), s(&missing_vid), "--ffmpeg", s(&fake.ffmpeg)],
         "",
         3,
         "path_not_found",
     );
     let missing_ff = root.join("no-such-ffmpeg-binary");
     let e_ff = run_err(
-        &["predict", "--model", s(&best), s(&clip), "--ffmpeg", s(&missing_ff)],
+        &["predict", "--model", s(best), s(&clip), "--ffmpeg", s(&missing_ff)],
         "",
         3,
         "ffmpeg_not_found",
@@ -558,19 +474,8 @@ fn predict_video_errors_cleanup_and_zero_orphan_processes() {
     assert!(vs(&e_ff["hint"]).contains("--ffmpeg") && vs(&e_ff["hint"]).contains("FOLO_FFMPEG"), "{e_ff}");
 
     // Oversized probed dimensions (e.g. 16384x16384 = 768 MiB RGB24) fail with `payload_too_large` before alloc.
-    let mut cmd_huge = folo_cmd();
+    let mut cmd_huge = fake.predict(best, &[s(&clip)]);
     cmd_huge
-        .args([
-            "predict",
-            "--json",
-            "--model",
-            s(&best),
-            "--device",
-            "cpu",
-            s(&clip),
-            "--ffmpeg",
-            s(&fake.ffmpeg),
-        ])
         .env("FAKE_FFPROBE_JSON", r#"{"streams":[{"width":16384,"height":16384,"avg_frame_rate":"30/1"}]}"#);
     let (code_huge, lines_huge, _) = run_cmd_json(&mut cmd_huge);
     assert_eq!(
@@ -585,22 +490,9 @@ fn predict_video_errors_cleanup_and_zero_orphan_processes() {
     let one_frame_mix = root.join("one-mix.rgb24");
     std::fs::write(&one_frame_mix, &img0.data).unwrap();
     let mix_vid = root.join("mixed-fps.mp4");
-    let mut cmd_mix = folo_cmd();
+    let mut cmd_mix = fake.predict(best, &[s(&clip), s(&clip2)]);
     cmd_mix
-        .args([
-            "predict",
-            "--json",
-            "--model",
-            s(&best),
-            "--device",
-            "cpu",
-            s(&clip),
-            s(&clip2),
-            "--ffmpeg",
-            s(&fake.ffmpeg),
-            "--save-video",
-            s(&mix_vid),
-        ])
+        .args(["--save-video", s(&mix_vid)])
         .env("FAKE_FFPROBE_JSON", r#"{"streams":[{"width":64,"height":64,"avg_frame_rate":"30/1"}]}"#)
         .env("FAKE_FFPROBE_JSON_2", r#"{"streams":[{"width":64,"height":64,"avg_frame_rate":"60/1"}]}"#)
         .env("FAKE_FFMPEG_FRAMES", &one_frame_mix);
@@ -612,26 +504,8 @@ fn predict_video_errors_cleanup_and_zero_orphan_processes() {
     // Low effective frame rates (30 fps / stride 600 = 0.05 fps) are preserved without clamping, and `-n` is used.
     let slow_vid = root.join("slow.mp4");
     let slow_log = root.join("slow.log");
-    let mut cmd_slow = folo_cmd();
-    cmd_slow
-        .args([
-            "predict",
-            "--json",
-            "--model",
-            s(&best),
-            "--device",
-            "cpu",
-            s(&clip),
-            "--ffmpeg",
-            s(&fake.ffmpeg),
-            "--vid-stride",
-            "600",
-            "--save-video",
-            s(&slow_vid),
-        ])
-        .env("FAKE_FFPROBE_JSON", r#"{"streams":[{"width":64,"height":64,"avg_frame_rate":"30/1"}]}"#)
-        .env("FAKE_FFMPEG_FRAMES", &one_frame_mix)
-        .env("FAKE_FFMPEG_LOG", &slow_log);
+    let mut cmd_slow = fake.video(best, &[s(&clip)], &one_frame_mix);
+    cmd_slow.args(["--vid-stride", "600", "--save-video", s(&slow_vid)]).env("FAKE_FFMPEG_LOG", &slow_log);
     let (code_s, _, stderr_s) = run_cmd_json(&mut cmd_slow);
     assert_eq!(code_s, 0, "{stderr_s}");
     assert!(slow_vid.is_file());
@@ -646,23 +520,8 @@ fn predict_video_errors_cleanup_and_zero_orphan_processes() {
     trunc_bytes.extend_from_slice(&[1, 2, 3, 4, 5]);
     std::fs::write(&trunc_frames, &trunc_bytes).unwrap();
     let bad_vid = root.join("never-created.mp4");
-    let mut cmd_tr = folo_cmd();
-    cmd_tr
-        .args([
-            "predict",
-            "--json",
-            "--model",
-            s(&best),
-            "--device",
-            "cpu",
-            s(&clip),
-            "--ffmpeg",
-            s(&fake.ffmpeg),
-            "--save-video",
-            s(&bad_vid),
-        ])
-        .env("FAKE_FFPROBE_JSON", r#"{"streams":[{"width":64,"height":64,"avg_frame_rate":"30/1"}]}"#)
-        .env("FAKE_FFMPEG_FRAMES", &trunc_frames);
+    let mut cmd_tr = fake.video(best, &[s(&clip)], &trunc_frames);
+    cmd_tr.args(["--save-video", s(&bad_vid)]);
     let (code_tr, lines_tr, _) = run_cmd_json(&mut cmd_tr);
     let tr_err = lines_tr.last().unwrap();
     assert_eq!((code_tr, tr_err["error"]["code"].as_str()), (1, Some("stream_error")));
@@ -678,52 +537,19 @@ fn predict_video_errors_cleanup_and_zero_orphan_processes() {
     let one_frame = root.join("one.rgb24");
     std::fs::write(&one_frame, &img0.data).unwrap();
     let secret_rtsp = "rtsp://cam:secretpw@127.0.0.1:554/stream?token=tok777";
-    let mut cmd_bad_dec = folo_cmd();
-    cmd_bad_dec
-        .args([
-            "predict",
-            "--json",
-            "--model",
-            s(&best),
-            "--device",
-            "cpu",
-            secret_rtsp,
-            "--ffmpeg",
-            s(&fake.ffmpeg),
-        ])
-        .env("FAKE_FFPROBE_JSON", r#"{"streams":[{"width":64,"height":64,"avg_frame_rate":"30/1"}]}"#)
-        .env("FAKE_FFMPEG_FRAMES", &one_frame)
-        .env("FAKE_FFMPEG_DECODE_EXIT", "1")
-        .env(
-            "FAKE_FFMPEG_DECODE_ERR",
-            format!(
-                "connection reset on {secret_rtsp}\nauthentication failed: password=secretpw token=tok777"
-            ),
-        );
+    let mut cmd_bad_dec = fake.video(best, &[secret_rtsp], &one_frame);
+    cmd_bad_dec.env("FAKE_FFMPEG_DECODE_EXIT", "1").env(
+        "FAKE_FFMPEG_DECODE_ERR",
+        format!("connection reset on {secret_rtsp}\nauthentication failed: password=secretpw token=tok777"),
+    );
     let (code_bd, lines_bd, stderr_bd) = run_cmd_json(&mut cmd_bad_dec);
     assert_eq!((code_bd, lines_bd.last().unwrap()["error"]["code"].as_str()), (1, Some("stream_error")));
     let all_err = format!("{}{stderr_bd}", lines_bd.last().unwrap());
     assert!(!all_err.contains("secretpw") && !all_err.contains("tok777"), "leaked secret: {all_err}");
 
     let failed_enc = root.join("failed-enc.mp4");
-    let mut cmd_bad_enc = folo_cmd();
-    cmd_bad_enc
-        .args([
-            "predict",
-            "--json",
-            "--model",
-            s(&best),
-            "--device",
-            "cpu",
-            s(&clip),
-            "--ffmpeg",
-            s(&fake.ffmpeg),
-            "--save-video",
-            s(&failed_enc),
-        ])
-        .env("FAKE_FFPROBE_JSON", r#"{"streams":[{"width":64,"height":64,"avg_frame_rate":"30/1"}]}"#)
-        .env("FAKE_FFMPEG_FRAMES", &one_frame)
-        .env("FAKE_FFMPEG_ENCODE_EXIT", "1");
+    let mut cmd_bad_enc = fake.video(best, &[s(&clip)], &one_frame);
+    cmd_bad_enc.args(["--save-video", s(&failed_enc)]).env("FAKE_FFMPEG_ENCODE_EXIT", "1");
     let (code_be, lines_be, _) = run_cmd_json(&mut cmd_bad_enc);
     assert_eq!((code_be, lines_be.last().unwrap()["error"]["code"].as_str()), (1, Some("stream_error")));
     assert!(!failed_enc.exists());
@@ -732,25 +558,9 @@ fn predict_video_errors_cleanup_and_zero_orphan_processes() {
     // 5. Long-running `ffmpeg` reader + `--max-frames 1` + `--save-video` finishes promptly and kills/reaps reader.
     let pid_file = root.join("reader.pid");
     let partial_out = root.join("partial-max.mp4");
-    let mut cmd_max = folo_cmd();
+    let mut cmd_max = fake.video(best, &[s(&clip)], &one_frame);
     cmd_max
-        .args([
-            "predict",
-            "--json",
-            "--model",
-            s(&best),
-            "--device",
-            "cpu",
-            s(&clip),
-            "--ffmpeg",
-            s(&fake.ffmpeg),
-            "--max-frames",
-            "1",
-            "--save-video",
-            s(&partial_out),
-        ])
-        .env("FAKE_FFPROBE_JSON", r#"{"streams":[{"width":64,"height":64,"avg_frame_rate":"30/1"}]}"#)
-        .env("FAKE_FFMPEG_FRAMES", &one_frame)
+        .args(["--max-frames", "1", "--save-video", s(&partial_out)])
         .env("FAKE_FFMPEG_HANG_AFTER", "1")
         .env("FAKE_FFMPEG_PID", &pid_file);
     let t0 = Instant::now();
@@ -766,59 +576,20 @@ fn predict_video_errors_cleanup_and_zero_orphan_processes() {
     // 6. Unix SIGINT graceful stop: finalizes `--save-video` atomically and kills/reaps `ffmpeg` reader.
     #[cfg(unix)]
     {
-        use super::common::{DEFAULT_TIMEOUT, wait_exit_within};
-        use serde_json::Value;
-        use std::io::{BufRead, BufReader};
-        use std::sync::mpsc;
+        use super::common::JsonPipe;
 
         let sig_pid_file = root.join("sig-reader.pid");
         let sig_out = root.join("interrupted.mp4");
-        let mut child = ChildGuard::new(
-            folo_cmd()
-                .args([
-                    "predict",
-                    "--json",
-                    "--model",
-                    s(&best),
-                    "--device",
-                    "cpu",
-                    s(&clip),
-                    "--ffmpeg",
-                    s(&fake.ffmpeg),
-                    "--save-video",
-                    s(&sig_out),
-                ])
-                .env("FAKE_FFPROBE_JSON", r#"{"streams":[{"width":64,"height":64,"avg_frame_rate":"30/1"}]}"#)
-                .env("FAKE_FFMPEG_FRAMES", &one_frame)
+        let pipe = JsonPipe::with_stdin(
+            fake.video(best, &[s(&clip)], &one_frame)
+                .args(["--save-video", s(&sig_out)])
                 .env("FAKE_FFMPEG_HANG_AFTER", "1")
-                .env("FAKE_FFMPEG_PID", &sig_pid_file)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap(),
+                .env("FAKE_FFMPEG_PID", &sig_pid_file),
+            Stdio::null(),
         );
-        let stdout = child.stdout.take().unwrap();
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                if tx.send(line.unwrap()).is_err() {
-                    break;
-                }
-            }
-        });
-        let first: Value = serde_json::from_str(&rx.recv_timeout(DEFAULT_TIMEOUT).unwrap()).unwrap();
-        assert_match(&first, json!({"event": "prediction", "frame": 0}));
-        let cli_pid = child.id().to_string();
-        assert!(std::process::Command::new("kill").args(["-INT", &cli_pid]).status().unwrap().success());
-        let done: Value = serde_json::from_str(&rx.recv_timeout(DEFAULT_TIMEOUT).unwrap()).unwrap();
-        assert_match(
-            &done,
-            json!({"event": "done", "frames": 1, "stopped_early": true, "stop_reason": "interrupted"}),
-        );
+        let done = pipe.interrupt_prediction();
         assert!(vs(&done["saved_video"]).ends_with("/interrupted.mp4"));
-        let status = wait_exit_within(&mut child, DEFAULT_TIMEOUT).unwrap();
-        assert_eq!(status.code(), Some(0));
+        pipe.finish(0);
         assert!(sig_out.is_file());
         let reader_pid: u32 = std::fs::read_to_string(&sig_pid_file).unwrap().trim().parse().unwrap();
         assert!(!is_pid_alive(reader_pid), "fake ffmpeg reader pid {reader_pid} survived SIGINT");

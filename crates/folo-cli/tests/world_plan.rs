@@ -4,7 +4,7 @@
 mod common;
 
 use common::{
-    assert_describe_has, assert_match, cmd_err, cmd_json, cmd_ok, folo, s, save_tiny_vae, save_tiny_world,
+    assert_describe_has, assert_match, cmd_err, cmd_lines, cmd_ok, folo, s, save_tiny_vae, save_tiny_world,
     varr, write_rgb,
 };
 use folo_test_support::TestDir;
@@ -40,11 +40,10 @@ fn world_plan_describe_and_discrete_env_frames_synthetic_e2e() {
     save_tiny_world(&model_path, "breakout", false, None, true, 11);
 
     // Closed-loop `--env breakout --compare-random` with default discrete planner (`beam`).
-    let (code, lines, stderr) = cmd_json(
+    let lines = cmd_lines(
         &["world", "plan", "--model", s(&model_path)],
         "--env breakout --horizon 2 --beam-width 2 --steps 2 --episodes 2 --compare-random --device cpu --seed 5",
     );
-    assert_eq!(code, 0, "{stderr}");
     assert_eq!(lines.iter().filter(|v| v["event"] == "episode").count(), 2);
     let done = lines.last().unwrap();
     assert_match(

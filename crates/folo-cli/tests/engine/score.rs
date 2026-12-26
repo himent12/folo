@@ -62,26 +62,21 @@ fn auto_size_reports_the_same_trimmed_canvas_in_val_and_predict() {
 #[test]
 fn score_consensus_on_val_and_predict() {
     let tiny = tiny_run();
-    let (data, best) = (&tiny.data, tiny.run.join("weights/best.folo"));
-    assert_eq!(
-        run_ok(&["val", "--model", s(&best), "--data", s(data)], "--workers 1 --score consensus")[0]["score"],
-        "consensus"
-    );
+    let (val_args, pred_args) = tiny.inference_args();
+    assert_eq!(run_ok(&val_args, "--workers 1 --score consensus")[0]["score"], "consensus");
 
-    let images = data.join("images/val");
     let boxes_of = |extra: &str| {
-        let mut out: Vec<(String, f64)> =
-            run_ok(&["predict", "--model", s(&best), s(&images)], &format!("--conf 0.001 {extra}"))
-                .iter()
-                .filter(|l| l["event"] == "prediction")
-                .flat_map(|p| {
-                    let file = p["file"].to_string();
-                    p["boxes"].as_array().unwrap().iter().map(move |b| {
-                        let edges = ["x1", "y1", "x2", "y2", "class"].map(|k| b[k].to_string()).join(",");
-                        (format!("{file} {edges}"), b["score"].as_f64().unwrap())
-                    })
+        let mut out: Vec<(String, f64)> = run_ok(&pred_args, &format!("--conf 0.001 {extra}"))
+            .iter()
+            .filter(|l| l["event"] == "prediction")
+            .flat_map(|p| {
+                let file = p["file"].to_string();
+                p["boxes"].as_array().unwrap().iter().map(move |b| {
+                    let edges = ["x1", "y1", "x2", "y2", "class"].map(|k| b[k].to_string()).join(",");
+                    (format!("{file} {edges}"), b["score"].as_f64().unwrap())
                 })
-                .collect();
+            })
+            .collect();
         out.sort_by(|a, b| a.0.cmp(&b.0));
         out
     };
@@ -96,13 +91,12 @@ fn score_consensus_on_val_and_predict() {
 #[test]
 fn feedback_on_val_and_predict() {
     let tiny = tiny_run();
-    let (data, best) = (&tiny.data, tiny.run.join("weights/best.folo"));
+    let (val_args, pred_args) = tiny.inference_args();
     for rule in ["dfl-loop", "dfl-rank"] {
         let opts = format!("--fusion sebf --iou 0.78 --max-det 1000 --score {rule}");
-        let val = run_ok(&["val", "--model", s(&best), "--data", s(data)], &format!("--workers 1 {opts}"));
+        let val = run_ok(&val_args, &format!("--workers 1 {opts}"));
         assert_eq!(val[0]["score"], rule);
-        let images = data.join("images/val");
-        let out = run_ok(&["predict", "--model", s(&best), s(&images)], &format!("--conf 0.001 {opts}"));
+        let out = run_ok(&pred_args, &format!("--conf 0.001 {opts}"));
         let mut scores = out
             .iter()
             .filter(|l| l["event"] == "prediction")
@@ -117,10 +111,7 @@ fn feedback_on_val_and_predict() {
 #[test]
 fn one_pass_edges_keep_scores_and_reject_multi_view_flags() {
     let tiny = tiny_run();
-    let best = tiny.run.join("weights/best.folo");
-    let images = tiny.data.join("images/val");
-    let val = ["val", "--model", s(&best), "--data", s(&tiny.data)];
-    let pred = ["predict", "--model", s(&best), s(&images)];
+    let (val, pred) = tiny.inference_args();
     let args = "--imgsz 64 --max-det 8 --conf 0.001";
     let result = run_ok(&val, &format!("--workers 1 --batch 3 --refine-edges {args}"));
     assert_eq!(result[0]["refine_edges"], true);
@@ -171,21 +162,9 @@ fn one_pass_edges_keep_scores_and_reject_multi_view_flags() {
     }
 }
 
-#[test]
-fn paired_views_on_val_and_predict() {
-    let tiny = tiny_run();
-    let (data, best) = (&tiny.data, tiny.run.join("weights/best.folo"));
-    let images = data.join("images/val");
-    let val = ["val", "--model", s(&best), "--data", s(data)];
-    let pred = ["predict", "--model", s(&best), s(&images)];
-    let opts = "--paired-imgsz 96 --imgsz 64 --max-det 8 --fusion sebf --score dfl-rank";
-    let result = run_ok(&val, &format!("--workers 1 --batch 3 {opts}"));
-    assert_eq!(result[0]["paired_imgsz"], 96);
-    assert_eq!(result[0]["imgsz"], 64);
-    let records = run_ok(&pred, &format!("--conf 0.001 {opts}"));
+fn assert_view_predictions(result: &serde_json::Value, records: &[serde_json::Value]) {
     let done = records.last().unwrap();
-    assert_eq!(done["paired_imgsz"], 96);
-    assert_eq!(done["images"], result[0]["images"]);
+    assert_eq!(done["images"], result["images"]);
     assert_eq!(done["failed"], 0);
     assert!(done["boxes"].as_u64().unwrap() > 0);
     for r in &records[..records.len() - 1] {
@@ -193,6 +172,20 @@ fn paired_views_on_val_and_predict() {
         assert!(boxes.len() <= 8);
         assert!(boxes.iter().all(|b| b["score"].as_f64().unwrap() > 0.001));
     }
+}
+
+#[test]
+fn paired_views_on_val_and_predict() {
+    let tiny = tiny_run();
+    let (val, pred) = tiny.inference_args();
+    let opts = "--paired-imgsz 96 --imgsz 64 --max-det 8 --fusion sebf --score dfl-rank";
+    let result = run_ok(&val, &format!("--workers 1 --batch 3 {opts}"));
+    assert_eq!(result[0]["paired_imgsz"], 96);
+    assert_eq!(result[0]["imgsz"], 64);
+    let records = run_ok(&pred, &format!("--conf 0.001 {opts}"));
+    let done = records.last().unwrap();
+    assert_eq!(done["paired_imgsz"], 96);
+    assert_view_predictions(&result[0], &records);
     super::run_err(&val, "--paired-imgsz 79", 2, "invalid_config");
     super::run_err(&pred, "--paired-imgsz 8224", 2, "invalid_config");
     // A conflict with a parent flag alone can silence clap's requires check
@@ -216,18 +209,13 @@ fn pyramid_views_on_val_and_predict() {
     for cmd in ["val", "predict"] {
         let desc = super::run_last(&["describe", cmd], "");
         let args = desc["args"].as_array().unwrap();
-        let refine = args.iter().find(|arg| arg["long"] == "--refine-pyramid").unwrap();
-        assert_eq!(refine["requires"], serde_json::json!(["--pyramid-sizes"]));
-        let adaptive = args.iter().find(|arg| arg["long"] == "--adaptive-pyramid").unwrap();
-        assert_eq!(adaptive["requires"], serde_json::json!(["--pyramid-sizes"]));
-        let pair = args.iter().find(|arg| arg["long"] == "--adaptive-pair").unwrap();
-        assert_eq!(pair["requires"], serde_json::json!(["--pyramid-sizes"]));
+        for flag in ["--refine-pyramid", "--adaptive-pyramid", "--adaptive-pair"] {
+            let arg = args.iter().find(|arg| arg["long"] == flag).unwrap();
+            assert_eq!(arg["requires"], serde_json::json!(["--pyramid-sizes"]), "{cmd} {flag}");
+        }
     }
     let tiny = tiny_run();
-    let (data, best) = (&tiny.data, tiny.run.join("weights/best.folo"));
-    let images = data.join("images/val");
-    let val = ["val", "--model", s(&best), "--data", s(data)];
-    let pred = ["predict", "--model", s(&best), s(&images)];
+    let (val, pred) = tiny.inference_args();
     let opts = "--pyramid-sizes 64,96,128,64 --max-det 8 --fusion sebf --score dfl-rank";
     let result = run_ok(&val, &format!("--workers 1 --batch 3 {opts}"));
     let records = run_ok(&pred, &format!("--conf 0.001 {opts}"));
@@ -238,13 +226,7 @@ fn pyramid_views_on_val_and_predict() {
         assert!(record["paired_imgsz"].is_null());
         assert!(record.get("refine_pyramid").is_none());
     }
-    assert_eq!(done["images"], result[0]["images"]);
-    assert_eq!(done["failed"], 0);
-    assert!(done["boxes"].as_u64().unwrap() > 0);
-    for r in &records[..records.len() - 1] {
-        let boxes = r["boxes"].as_array().unwrap();
-        assert!(boxes.len() <= 8 && boxes.iter().all(|b| b["score"].as_f64().unwrap() > 0.001));
-    }
+    assert_view_predictions(&result[0], &records);
     let refined = format!("{opts} --refine-pyramid");
     let scored = run_ok(&val, &format!("--workers 1 --batch 3 {refined}"));
     let images = run_ok(&pred, &format!("--conf 0.001 {refined}"));
@@ -273,10 +255,7 @@ fn pyramid_views_on_val_and_predict() {
 #[test]
 fn adaptive_pyramid_reports_fourth_passes_and_rejects_ambiguous_sizes() {
     let tiny = tiny_run();
-    let (data, best) = (&tiny.data, tiny.run.join("weights/best.folo"));
-    let images = data.join("images/val");
-    let val = ["val", "--model", s(&best), "--data", s(data)];
-    let pred = ["predict", "--model", s(&best), s(&images)];
+    let (val, pred) = tiny.inference_args();
     let opts = "--pyramid-sizes 32,64,64,96 --adaptive-pyramid --max-det 8 --conf 0.001";
     let v = run_ok(&val, &format!("--workers 1 --batch 3 {opts}"));
     let p = run_ok(&pred, opts);
@@ -296,10 +275,7 @@ fn adaptive_pyramid_reports_fourth_passes_and_rejects_ambiguous_sizes() {
 #[test]
 fn adaptive_pair_reports_one_choice_per_image_and_requires_ordered_sizes() {
     let tiny = tiny_run();
-    let (data, best) = (&tiny.data, tiny.run.join("weights/best.folo"));
-    let images = data.join("images/val");
-    let val = ["val", "--model", s(&best), "--data", s(data)];
-    let pred = ["predict", "--model", s(&best), s(&images)];
+    let (val, pred) = tiny.inference_args();
     let opts = "--pyramid-sizes 32,64,96,128 --adaptive-pair --max-det 8 --conf 0.001";
     let v = run_ok(&val, &format!("--workers 1 --batch 3 {opts}"));
     let p = run_ok(&pred, opts);
@@ -332,10 +308,7 @@ fn adaptive_pair_reports_one_choice_per_image_and_requires_ordered_sizes() {
 #[test]
 fn tta_hflip_on_val_and_predict_single_and_pyramid() {
     let tiny = tiny_run();
-    let (data, best) = (&tiny.data, tiny.run.join("weights/best.folo"));
-    let images = data.join("images/val");
-    let val = ["val", "--model", s(&best), "--data", s(data)];
-    let pred = ["predict", "--model", s(&best), s(&images)];
+    let (val, pred) = tiny.inference_args();
 
     // Single-scale --tta-hflip on val and predict.
     let v_single = run_ok(&val, "--workers 1 --batch 2 --imgsz 64 --max-det 8 --tta-hflip");

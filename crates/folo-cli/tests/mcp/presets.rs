@@ -1,9 +1,9 @@
 //! Cross-surface inference preset and `profile_model` parity tests across CLI, HTTP, embedded MCP,
 //! and proxied MCP (`folo mcp --server`).
 
-use serde_json::{Value, json};
+use serde_json::json;
 
-use super::common::{folo, json_lines, write_synth_yolo};
+use super::common::{cmd_lines, fastest_preset, write_synth_yolo};
 use super::harness::{
     ALL_TOOLS, assert_match, s, save_tiny_model, spawn_cpu, spawn_old, spawn_serve_with, tmp_dir, vs, vstr,
 };
@@ -19,12 +19,6 @@ fn save_coco_fixture(path: &std::path::Path, seed: u64, coco_fit: bool) {
     m.set_imgsz(64);
     m.set_coco_fit(coco_fit);
     m.save(path).unwrap();
-}
-
-fn run_json(args: &[&str]) -> Vec<Value> {
-    let (code, stdout, stderr) = folo(args);
-    assert_eq!(code, 0, "folo {args:?} failed ({code}): {stderr}");
-    json_lines(&stdout)
 }
 
 #[test]
@@ -76,19 +70,10 @@ fn cli_http_and_mcp_presets_and_profile_parity() {
         assert!((mp["effective"]["iou"].as_f64().unwrap() - want_iou).abs() < 1e-5);
 
         // CLI `folo predict --json` on the exact same model + image + preset.
-        let cli_lines = run_json(&[
-            "predict",
-            "--model",
-            s(&model_path),
-            s(&img_path),
-            "--device",
-            "cpu",
-            "--preset",
-            preset,
-            "--conf",
-            "0.01",
-            "--json",
-        ]);
+        let cli_lines = cmd_lines(
+            &["predict", "--model", s(&model_path), s(&img_path)],
+            &format!("--device cpu --preset {preset} --conf 0.01"),
+        );
         let cli_img = cli_lines.iter().find(|v| v["event"] == "prediction").expect("cli prediction event");
         let cli_done = cli_lines.iter().find(|v| v["event"] == "done").expect("cli done event");
         assert_eq!(mp["boxes"], cli_img["boxes"], "CLI vs MCP boxes mismatch on {preset}");
@@ -98,36 +83,24 @@ fn cli_http_and_mcp_presets_and_profile_parity() {
     // Verified COCO (`coco_fit: true`) resolves `coco_o2m`, unmarked 80-class stays `custom_o2m`,
     // legacy explicit `iou: 0.7` without `preset` matches raw post-processing on both, and Gaussian
     // Soft-NMS reports `nms_sigma`.
-    let coco_def = mcp.chk("predict", json!({ "model_id": coco_fit_id, "image_path": s(&img_path) }));
-    assert_eq!(
-        (
-            coco_def["effective"]["checkpoint_profile"].as_str(),
-            coco_def["effective"]["preset"].as_str(),
-            coco_def["effective"]["score"].as_str(),
-            coco_def["effective"]["nms_sigma"].as_f64(),
-        ),
-        (Some("coco_o2m"), Some("balanced"), Some("dfl-rank"), None)
-    );
-    let custom80_def = mcp.chk("predict", json!({ "model_id": coco_custom_id, "image_path": s(&img_path) }));
-    assert_eq!(
-        (
-            custom80_def["effective"]["checkpoint_profile"].as_str(),
-            custom80_def["effective"]["preset"].as_str(),
-            custom80_def["effective"]["score"].as_str(),
-        ),
-        (Some("custom_o2m"), Some("balanced"), Some("none"))
-    );
-    for id in [&coco_fit_id, &coco_custom_id] {
-        let legacy = mcp.chk("predict", json!({ "model_id": id, "image_path": s(&img_path), "iou": 0.7 }));
-        assert_eq!(
-            (
-                legacy["effective"].get("preset"),
-                legacy["effective"]["fusion"].as_str(),
-                legacy["effective"]["score"].as_str(),
-                legacy["effective"]["refine_edges"].as_bool(),
-            ),
-            (None, Some("none"), Some("none"), Some(false))
+    for (id, profile, score) in
+        [(&coco_fit_id, "coco_o2m", "dfl-rank"), (&coco_custom_id, "custom_o2m", "none")]
+    {
+        let result = mcp.chk("predict", json!({"model_id": id, "image_path": s(&img_path)}));
+        assert_match(
+            &result["effective"],
+            json!({
+                "checkpoint_profile": profile, "preset": "balanced", "score": score
+            }),
         );
+        if profile == "coco_o2m" {
+            assert!(result["effective"]["nms_sigma"].as_f64().is_none());
+        }
+    }
+    for id in [&coco_fit_id, &coco_custom_id] {
+        let legacy = mcp.chk("predict", json!({"model_id": id, "image_path": s(&img_path), "iou": 0.7}));
+        assert!(legacy["effective"].get("preset").is_none());
+        assert_match(&legacy["effective"], json!({"fusion":"none", "score":"none", "refine_edges":false}));
     }
     let soft = mcp.chk(
         "predict",
@@ -153,18 +126,10 @@ fn cli_http_and_mcp_presets_and_profile_parity() {
     assert_eq!(mcp_val["effective"]["rect"], false);
     assert_eq!(mcp_val["effective"]["score"], "dfl-loop");
 
-    let cli_val = run_json(&[
-        "val",
-        "--model",
-        s(&model_path),
-        "--data",
-        s(&ds_dir),
-        "--device",
-        "cpu",
-        "--preset",
-        "accurate",
-        "--json",
-    ]);
+    let cli_val = cmd_lines(
+        &["val", "--model", s(&model_path), "--data", s(&ds_dir)],
+        "--device cpu --preset accurate",
+    );
     let cli_v = cli_val.last().expect("cli val record");
     assert_eq!(mcp_val["effective"], cli_v["effective"]);
     assert!(
@@ -208,14 +173,7 @@ fn cli_http_and_mcp_presets_and_profile_parity() {
     assert_eq!(prox_pred["effective"]["score"], "dfl-loop");
     let prox_prof = proxy
         .chk("profile_model", json!({ "model_id": model_id, "budget_ms": 0.001, "warmup": 1, "repeats": 2 }));
-    let fastest_measured = prox_prof["presets"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .min_by(|a, b| a["median_ms"].as_f64().unwrap().total_cmp(&b["median_ms"].as_f64().unwrap()))
-        .unwrap()["preset"]
-        .as_str()
-        .unwrap();
+    let fastest_measured = fastest_preset(&prox_prof).unwrap();
     assert_match(
         &prox_prof,
         json!({
@@ -232,22 +190,10 @@ fn cli_http_and_mcp_presets_and_profile_parity() {
     drop(srv);
 
     // Ensure `folo profile --json` agrees with MCP/HTTP profile structure.
-    let cli_prof: Vec<Value> = run_json(&[
-        "profile",
-        "--model",
-        s(&model_path),
-        "--image",
-        s(&img_path),
-        "--device",
-        "cpu",
-        "--budget-ms",
-        "10000",
-        "--warmup",
-        "1",
-        "--repeats",
-        "2",
-        "--json",
-    ]);
+    let cli_prof = cmd_lines(
+        &["profile", "--model", s(&model_path), "--image", s(&img_path)],
+        "--device cpu --budget-ms 10000 --warmup 1 --repeats 2",
+    );
     let done_p = cli_prof.last().expect("cli profile json");
     assert_eq!(done_p["recommended"], "accurate");
     assert_eq!(done_p["presets"].as_array().unwrap().len(), 3);

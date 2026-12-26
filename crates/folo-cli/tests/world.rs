@@ -3,7 +3,10 @@
 
 mod common;
 
-use common::{assert_describe_has, assert_match, cmd_err, cmd_json, cmd_ok, s, save_tiny_model, varr, vs};
+use common::{
+    assert_describe_has, assert_match, cmd_err, cmd_lines, cmd_ok, invalid_config, s, save_tiny_model,
+    synth_arena, varr, vs, world_train,
+};
 use folo_test_support::TestDir;
 use serde_json::json;
 
@@ -111,16 +114,16 @@ fn world_synth_stats_check_packed_and_frames() {
 fn world_train_inspect_eval_bench_rollout_export_end_to_end() {
     let dir = TestDir::new("cli-world-e2e");
     let (ds, run_dir) = (dir.join("arena_ds"), dir.join("run"));
-    cmd_ok(
-        &["world", "synth", "--env", "arena", "--out", s(&ds)],
+    synth_arena(
+        "world",
+        &ds,
         "--episodes 4 --steps 8 --size 32 --format packed --policy random --val-fraction 0.25 --seed 3",
     );
 
-    let (code, lines, stderr) = cmd_json(
-        &["world", "train", "--data", s(&ds), "--out", s(&run_dir)],
+    let lines = cmd_lines(
+        &world_train(&ds, &run_dir),
         "--scale tiny --epochs 1 --batch 8 --size 32 --context 2 --eval-every 1 --eval-episodes 1 --eval-horizon 2 --denoise-steps 2 --device cpu --seed 5",
     );
-    assert_eq!(code, 0, "{stderr}");
     assert!(lines.iter().any(|v| v["event"] == "step") && lines.iter().any(|v| v["event"] == "epoch"));
     assert_match(
         lines.last().unwrap(),
@@ -175,11 +178,10 @@ fn world_train_inspect_eval_bench_rollout_export_end_to_end() {
     );
 
     let filmstrip = dir.join("rollout_strip.png");
-    let (rc, rlines, rerr) = cmd_json(
+    let rlines = cmd_lines(
         &["world", "rollout", "--model", s(&best_wt), "--out", s(&filmstrip)],
         "--env arena --actions up,right,down --denoise-steps 2 --device cpu --seed 1",
     );
-    assert_eq!(rc, 0, "{rerr}");
     assert_eq!(rlines.iter().filter(|v| v["event"] == "step").count(), 3);
     assert_match(
         rlines.last().unwrap(),
@@ -260,12 +262,9 @@ fn world_error_paths_and_exit_codes() {
     }
 
     let (ds, run_dir) = (dir.join("act_ds"), dir.join("act_run"));
+    synth_arena("world", &ds, "--episodes 2 --steps 6 --size 32 --policy random --val-fraction 0.0 --seed 1");
     cmd_ok(
-        &["world", "synth", "--env", "arena", "--out", s(&ds)],
-        "--episodes 2 --steps 6 --size 32 --policy random --val-fraction 0.0 --seed 1",
-    );
-    cmd_ok(
-        &["world", "train", "--data", s(&ds), "--out", s(&run_dir)],
+        &world_train(&ds, &run_dir),
         "--scale tiny --epochs 1 --batch 4 --size 32 --context 2 --no-val --denoise-steps 1 --device cpu",
     );
     let (model, ckpt) = (run_dir.join("weights/best.folo"), run_dir.join("weights/last.folo"));
@@ -276,34 +275,25 @@ fn world_error_paths_and_exit_codes() {
         "invalid_action",
     );
     cmd_err(
-        &["world", "train", "--data", s(&ds), "--out", s(&run_dir)],
+        &world_train(&ds, &run_dir),
         "--scale tiny --epochs 1 --batch 4 --size 32 --context 2 --no-val --denoise-steps 1 --device cpu",
         1,
         "output_exists",
     );
-    cmd_err(
+    invalid_config(
         &["world", "train", "--data", s(&ds)],
         "--scale tiny --epochs 1 --batch 4 --size 32 --context 2 --no-val --reward --device cpu",
-        2,
-        "invalid_config",
     );
-    cmd_err(
+    invalid_config(
         &["world", "train", "--data", s(&ds), "--resume", s(&ckpt)],
         "--epochs 2 --reward --done --device cpu",
-        2,
-        "invalid_config",
     );
 
     let short_ds = dir.join("short_val_ds");
-    cmd_ok(
-        &["world", "synth", "--env", "arena", "--out", s(&short_ds)],
-        "--episodes 4 --steps 4 --size 32 --val-fraction 0.25 --seed 1",
-    );
-    cmd_err(
+    synth_arena("world", &short_ds, "--episodes 4 --steps 4 --size 32 --val-fraction 0.25 --seed 1");
+    invalid_config(
         &["world", "train", "--data", s(&short_ds)],
         "--scale tiny --epochs 1 --batch 4 --size 32 --context 4 --eval-every 1 --eval-horizon 8 --device cpu",
-        2,
-        "invalid_config",
     );
 
     // Existing empty folder claimed by another writer must NOT be wiped by a losing synth.
@@ -326,7 +316,7 @@ fn world_error_paths_and_exit_codes() {
         "--episodes 2 --steps 6 --size 32 --continuous --val-fraction 0.0 --seed 2",
     );
     cmd_ok(
-        &["world", "train", "--data", s(&drive_ds), "--out", s(&drive_run)],
+        &world_train(&drive_ds, &drive_run),
         "--scale tiny --epochs 1 --batch 4 --size 32 --context 2 --no-val --denoise-steps 1 --device cpu",
     );
     let dm_cont = drive_run.join("weights/best.folo");
@@ -336,11 +326,9 @@ fn world_error_paths_and_exit_codes() {
     );
     let benched: Vec<&str> = varr(&db["report"]["envs"]).iter().map(|e| vs(&e["env"])).collect();
     assert_eq!(benched, ["drive"]);
-    cmd_err(
+    invalid_config(
         &["world", "bench", "--model", s(&dm_cont)],
         "--envs arena --horizon 1 --episodes 1 --denoise-steps 1 --device cpu",
-        2,
-        "invalid_config",
     );
     assert_eq!(
         cmd_ok(

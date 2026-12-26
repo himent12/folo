@@ -4,20 +4,18 @@
 use std::path::Path;
 
 use folo_core::Tensor;
-use folo_nn::io::{
-    BestState, CheckpointParts, FileKind, FloatDType, Metadata, ModelConfig, ModelFile, RngState,
-    pack_lut1_block, safetensors, save_checkpoint,
-};
-use folo_nn::optim::{Sgd, StandardGroups};
-use folo_nn::{DecayKind, EmaState, LrSchedule, ModelEma, Module};
+use folo_nn::Module;
+use folo_nn::io::{ModelConfig, ModelFile};
 use folo_test_support::TestDir;
 use serde_json::{Value, json};
 
 use crate::common::{
-    assert_match, edit_folo_meta, folo_cmd, run_cmd_json, save_tiny_model, save_tiny_world, vs, write_files,
-    write_rgb, write_synth_yolo,
+    assert_match, described_arg, edit_folo_meta, folo_cmd, run_cmd_json, save_tiny_model, save_tiny_world,
+    tiny_model, vs, write_files, write_rgb, write_synth_yolo,
 };
 use crate::pull::cached;
+use crate::soup::{save_tiny_lut1_init_model, save_tiny_v2_model, save_with_ema};
+use crate::{CPU_BATCH, RECAL_BATCH, soup, soup_err, soup_ok};
 
 /// Writes a deterministic 2-train / 2-val 64×64 YOLO dataset where each image contains four exact
 /// quadrant class-0 boxes aligned with P5's 2×2 stride-32 anchor grid.
@@ -41,10 +39,7 @@ fn write_quadrant_yolo(root: &Path) {
 /// Builds a tiny `folo-n` detector with controlled P5 head output biases so `mAP50-95` is deterministic
 /// and linear bias averaging produces predictable improvement / degradation on `write_quadrant_yolo`.
 fn build_quadrant_model(seed: u64, cls_bias: [f32; 2], dfl_shift: f32) -> folo_vision::FoloModel {
-    let cfg = ModelConfig::new("n", 2).unwrap();
-    let mut m = folo_vision::FoloModel::with_rng(cfg, &mut folo_core::rng::Rng::seed(seed)).unwrap();
-    m.set_classes(vec!["circle".into(), "square".into()]).unwrap();
-    m.set_imgsz(64);
+    let m = tiny_model(&["circle", "square"], Some(64), seed);
     let _g = folo_core::no_grad();
     for (name, p) in m.named_parameters() {
         if (name.starts_with("head.cls.") || name.starts_with("head.box.")) && name.ends_with(".out.weight") {
@@ -80,67 +75,15 @@ fn save_quadrant_model(path: &Path, seed: u64, cls_bias: [f32; 2], dfl_shift: f3
 }
 
 fn save_quadrant_ckpt(path: &Path, live: &folo_vision::FoloModel, ema_src: &folo_vision::FoloModel) {
-    let cfg = ModelConfig::new("n", 2).unwrap();
-    let mut shadow = folo_vision::FoloModel::with_rng(cfg, &mut folo_core::rng::Rng::seed(99)).unwrap();
-    shadow.set_classes(vec!["circle".into(), "square".into()]).unwrap();
-    shadow.set_imgsz(64);
-    let ema = ModelEma::new(shadow, ema_src).unwrap();
-    let opt = Sgd::new(StandardGroups::from_module(live).into_groups(0.01, 0.9, 0.0)).unwrap();
-    let sched = LrSchedule::new(DecayKind::Linear, 2, 10, 0.01, 0.0, 0.0, 0.8).unwrap();
-    let rng = RngState::default();
-    let train = json!({ "epochs": 1 });
-    let mut meta = live.metadata().unwrap();
-    meta.kind = FileKind::Checkpoint;
-    let parts = CheckpointParts {
-        model: live,
-        ema: Some(&ema as &dyn EmaState),
-        optimizer: &opt,
-        schedule: &sched,
-        rng: &rng,
-        epoch: 1,
-        best: BestState::default(),
-        train_config: &train,
-    };
-    save_checkpoint(path, &meta, &parts).unwrap();
-}
-
-fn save_tiny_v2_model(path: &Path, classes: &[&str], imgsz: u32, seed: u64) {
-    let cfg = folo_vision::FoloV2Config::new("n", classes.len()).unwrap();
-    let mut m = folo_vision::FoloV2Model::with_rng(cfg, &mut folo_core::rng::Rng::seed(seed)).unwrap();
-    m.set_classes(classes.iter().map(|c| (*c).into()).collect()).unwrap();
-    m.set_imgsz(imgsz);
-    m.save(path).unwrap();
-}
-
-fn save_tiny_lut1_init(path: &Path) {
-    let mut meta = Metadata::new(
-        FileKind::Weights,
-        ModelConfig::new("n", 2).unwrap(),
-        vec!["circle".into(), "square".into()],
-        64,
-    )
-    .unwrap();
-    meta.fused = false;
-    meta.dtype = FloatDType::F16;
-    let mut h = meta.to_map();
-    h.remove("folo.fused");
-    h.insert("folo.packing".into(), "lut1-init".into());
-    let packed = pack_lut1_block(&[0.1, -0.2, 0.3, -0.4, 0.5, -0.6], &[2, 3], 4).unwrap();
-    let n = packed.len();
-    safetensors::write_file(
-        path,
-        Some(&h),
-        &[("layer.weight".into(), Tensor::from_vec(packed, [n]).unwrap())],
-    )
-    .unwrap();
+    let shadow = tiny_model(&["circle", "square"], Some(64), 99);
+    save_with_ema(path, live, ema_src, shadow);
 }
 
 #[test]
 fn weights_soup_greedy_describe_and_cli_constraints() {
     let (code, lines, stderr) = run_cmd_json(folo_cmd().args(["describe", "weights", "soup", "--json"]));
     assert_eq!((code, lines.len()), (0, 1), "{stderr}");
-    let args = lines[0]["args"].as_array().unwrap();
-    let arg = |name: &str| args.iter().find(|a| a["name"] == name).unwrap();
+    let arg = |name: &str| described_arg(&lines[0], name);
 
     assert_match(
         arg("greedy_data"),
@@ -187,20 +130,7 @@ fn weights_soup_greedy_describe_and_cli_constraints() {
         &["--greedy-data", "ds", "--greedy-min-delta", "NaN"],
         &["--greedy-data", ""],
     ] {
-        let (code, lines, stderr) = run_cmd_json(
-            folo_cmd()
-                .args([
-                    "weights",
-                    "soup",
-                    a.to_str().unwrap(),
-                    b.to_str().unwrap(),
-                    "-o",
-                    out.to_str().unwrap(),
-                ])
-                .args(extra)
-                .arg("--json"),
-        );
-        assert_eq!((code, lines[0]["error"]["code"].as_str()), (2, Some("usage")), "{extra:?}: {stderr}");
+        soup_err(soup(&[&a, &b], &out).args(extra), 2, "usage");
     }
 }
 
@@ -221,30 +151,20 @@ fn weights_soup_greedy_ranks_selects_complementary_rejects_corrupted_and_honors_
 
     // 1. Pass candidates out of score order; verify ranking, selection, rejection, JSON, provenance, and --half CPU fallback.
     let out = dir.join("greedy-soup.folo");
-    let (code, lines, stderr) = run_cmd_json(folo_cmd().args([
-        "weights",
-        "soup",
-        corrupted_c.to_str().unwrap(),
-        good_b.to_str().unwrap(),
-        good_a.to_str().unwrap(),
-        "-o",
-        out.to_str().unwrap(),
-        "--greedy-data",
-        ds.to_str().unwrap(),
-        "--format",
-        "yolo",
-        "--batch",
-        "2",
-        "--imgsz",
-        "64",
-        "--device",
-        "cpu",
-        "--workers",
-        "0",
-        "--half",
-        "--json",
-    ]));
-    assert_eq!(code, 0, "{stderr}");
+    let (lines, stderr) =
+        soup_ok(soup(&[&corrupted_c, &good_b, &good_a], &out).arg("--greedy-data").arg(&ds).args([
+            "--format",
+            "yolo",
+            "--batch",
+            "2",
+            "--imgsz",
+            "64",
+            "--device",
+            "cpu",
+            "--workers",
+            "0",
+            "--half",
+        ]));
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(stderr.contains("note: --half:"), "expected CPU --half fallback note: {stderr}");
     assert!(stderr.contains("Greedy-souped 2/3"), "{stderr}");
@@ -332,26 +252,13 @@ fn weights_soup_greedy_ranks_selects_complementary_rejects_corrupted_and_honors_
 
     // 2. Greedy-only allows `--imgsz 32` (VAL/INFER minimum without BN recalibration).
     let out_32 = dir.join("greedy-32.folo");
-    let (code, lines, stderr) = run_cmd_json(folo_cmd().args([
-        "weights",
-        "soup",
-        good_a.to_str().unwrap(),
-        good_b.to_str().unwrap(),
-        "-o",
-        out_32.to_str().unwrap(),
-        "--greedy-data",
-        ds.to_str().unwrap(),
-        "--imgsz",
-        "32",
-        "--batch",
-        "2",
-        "--device",
-        "cpu",
-        "--workers",
-        "0",
-        "--json",
-    ]));
-    assert_eq!(code, 0, "{stderr}");
+    let (lines, _) = soup_ok(
+        soup(&[&good_a, &good_b], &out_32)
+            .arg("--greedy-data")
+            .arg(&ds)
+            .args(["--imgsz", "32"])
+            .args(CPU_BATCH),
+    );
     assert_eq!(lines[0]["greedy"]["imgsz"], json!(32));
 
     // 3. All-fused checkpoints are supported with `--greedy-data` alone (without `--recalibrate-data`).
@@ -360,24 +267,7 @@ fn weights_soup_greedy_ranks_selects_complementary_rejects_corrupted_and_honors_
     save_quadrant_model(&fa, 1, [4.0, -10.0], 0.18, true);
     save_quadrant_model(&fb, 2, [4.0, -10.0], -0.18, true);
     let out_fused = dir.join("greedy-from-fused.folo");
-    let (code, lines, stderr) = run_cmd_json(folo_cmd().args([
-        "weights",
-        "soup",
-        fa.to_str().unwrap(),
-        fb.to_str().unwrap(),
-        "-o",
-        out_fused.to_str().unwrap(),
-        "--greedy-data",
-        ds.to_str().unwrap(),
-        "--batch",
-        "2",
-        "--device",
-        "cpu",
-        "--workers",
-        "0",
-        "--json",
-    ]));
-    assert_eq!(code, 0, "{stderr}");
+    let (lines, _) = soup_ok(soup(&[&fa, &fb], &out_fused).arg("--greedy-data").arg(&ds).args(CPU_BATCH));
     assert_eq!(lines[0]["fused"], json!(true));
     assert_eq!(lines[0]["greedy"]["selected"].as_array().unwrap().len(), 2);
     assert!(folo_vision::Detector::open(&out_fused).unwrap().is_fused());
@@ -391,24 +281,9 @@ fn weights_soup_greedy_ranks_selects_complementary_rejects_corrupted_and_honors_
     save_quadrant_ckpt(&ckpt_live_good, &m_good, &m_bad);
 
     let out_ema = dir.join("greedy-ema.folo");
-    let (code, lines, stderr) = run_cmd_json(folo_cmd().args([
-        "weights",
-        "soup",
-        ckpt_live_good.to_str().unwrap(),
-        ckpt_ema_good.to_str().unwrap(),
-        "-o",
-        out_ema.to_str().unwrap(),
-        "--greedy-data",
-        ds.to_str().unwrap(),
-        "--batch",
-        "2",
-        "--device",
-        "cpu",
-        "--workers",
-        "0",
-        "--json",
-    ]));
-    assert_eq!(code, 0, "{stderr}");
+    let (lines, _) = soup_ok(
+        soup(&[&ckpt_live_good, &ckpt_ema_good], &out_ema).arg("--greedy-data").arg(&ds).args(CPU_BATCH),
+    );
     assert_match(
         &lines[0],
         json!({
@@ -420,25 +295,13 @@ fn weights_soup_greedy_ranks_selects_complementary_rejects_corrupted_and_honors_
     );
 
     let out_live = dir.join("greedy-live.folo");
-    let (code, lines, stderr) = run_cmd_json(folo_cmd().args([
-        "weights",
-        "soup",
-        ckpt_live_good.to_str().unwrap(),
-        ckpt_ema_good.to_str().unwrap(),
-        "-o",
-        out_live.to_str().unwrap(),
-        "--no-ema",
-        "--greedy-data",
-        ds.to_str().unwrap(),
-        "--batch",
-        "2",
-        "--device",
-        "cpu",
-        "--workers",
-        "0",
-        "--json",
-    ]));
-    assert_eq!(code, 0, "{stderr}");
+    let (lines, _) = soup_ok(
+        soup(&[&ckpt_live_good, &ckpt_ema_good], &out_live)
+            .arg("--no-ema")
+            .arg("--greedy-data")
+            .arg(&ds)
+            .args(CPU_BATCH),
+    );
     assert_match(
         &lines[0],
         json!({
@@ -469,36 +332,29 @@ fn weights_soup_greedy_recal_fuse_single_winner_inplace_and_v2() {
     let inplace = inplace_dir.join("good_a.folo");
     std::fs::copy(&good_a, &inplace).unwrap();
 
-    let (code, lines, stderr) = run_cmd_json(folo_cmd().args([
-        "weights",
-        "soup",
-        inplace.to_str().unwrap(),
-        good_b.to_str().unwrap(),
-        corrupted_c.to_str().unwrap(),
-        "-o",
-        inplace.to_str().unwrap(),
-        "--greedy-data",
-        ds.to_str().unwrap(),
-        "--greedy-min-delta",
-        "1.0",
-        "--recalibrate-data",
-        ds.to_str().unwrap(),
-        "--recalibrate-batches",
-        "1",
-        "--batch",
-        "2",
-        "--imgsz",
-        "64",
-        "--device",
-        "cpu",
-        "--workers",
-        "0",
-        "--seed",
-        "7",
-        "--fuse-bn",
-        "--json",
-    ]));
-    assert_eq!(code, 0, "{stderr}");
+    let (lines, stderr) = soup_ok(
+        soup(&[&inplace, &good_b, &corrupted_c], &inplace)
+            .arg("--greedy-data")
+            .arg(&ds)
+            .args(["--greedy-min-delta", "1.0"])
+            .arg("--recalibrate-data")
+            .arg(&ds)
+            .args([
+                "--recalibrate-batches",
+                "1",
+                "--batch",
+                "2",
+                "--imgsz",
+                "64",
+                "--device",
+                "cpu",
+                "--workers",
+                "0",
+                "--seed",
+                "7",
+                "--fuse-bn",
+            ]),
+    );
     assert_eq!(cached(&inplace_dir), ["good_a.folo"]);
     let rec = &lines[0];
     assert_match(
@@ -544,29 +400,15 @@ fn weights_soup_greedy_recal_fuse_single_winner_inplace_and_v2() {
     save_tiny_v2_model(&v2_a, &["circle", "square"], 64, 41);
     save_tiny_v2_model(&v2_b, &["circle", "square"], 64, 42);
     let v2_out = dir.join("v2-greedy-fused.folo");
-    let (code, lines, stderr) = run_cmd_json(folo_cmd().args([
-        "weights",
-        "soup",
-        v2_a.to_str().unwrap(),
-        v2_b.to_str().unwrap(),
-        "-o",
-        v2_out.to_str().unwrap(),
-        "--greedy-data",
-        ds.to_str().unwrap(),
-        "--recalibrate-data",
-        ds.to_str().unwrap(),
-        "--recalibrate-batches",
-        "1",
-        "--batch",
-        "2",
-        "--device",
-        "cpu",
-        "--workers",
-        "0",
-        "--fuse-bn",
-        "--json",
-    ]));
-    assert_eq!(code, 0, "{stderr}");
+    let (lines, _) = soup_ok(
+        soup(&[&v2_a, &v2_b], &v2_out)
+            .arg("--greedy-data")
+            .arg(&ds)
+            .arg("--recalibrate-data")
+            .arg(&ds)
+            .args(RECAL_BATCH)
+            .arg("--fuse-bn"),
+    );
     assert_eq!(lines[0]["arch"], json!("folo2-n"));
     assert_eq!(lines[0]["fused"], json!(true));
     assert!(lines[0]["recalibrated_layers"].as_u64().unwrap() > 0);
@@ -603,7 +445,7 @@ fn weights_soup_greedy_errors_and_temp_hygiene() {
     save_quadrant_model(&fused2, 4, [4.0, -10.0], 0.0, true);
 
     let lut1 = dir.join("lut1.folo");
-    save_tiny_lut1_init(&lut1);
+    save_tiny_lut1_init_model(&lut1);
 
     let quant = dir.join("quant.folo");
     save_tiny_model(&quant, &["circle", "square"], Some(64), 5);
@@ -630,73 +472,40 @@ fn weights_soup_greedy_errors_and_temp_hygiene() {
         (&quant, &m_n, "quantized"),
         (&w1, &w2, "detection"),
     ] {
-        let (code, lines, stderr) = run_cmd_json(folo_cmd().args([
-            "weights",
-            "soup",
-            a.to_str().unwrap(),
-            b.to_str().unwrap(),
-            "-o",
-            out.to_str().unwrap(),
-            "--greedy-data",
-            missing_ds.to_str().unwrap(),
-            "--device",
-            "cpu",
-            "--json",
-        ]));
-        assert_eq!((code, lines[0]["error"]["code"].as_str()), (1, Some("invalid_weights")), "{stderr}");
+        let (lines, _) = soup_err(
+            soup(&[a, b], &out).arg("--greedy-data").arg(&missing_ds).args(["--device", "cpu"]),
+            1,
+            "invalid_weights",
+        );
         assert!(vs(&lines[0]["error"]["message"]).contains(needle), "want `{needle}` in {lines:?}");
     }
 
     // 2. All-fused inputs rejected upfront when `--recalibrate-data` is combined with `--greedy-data`.
-    let (code, lines, stderr) = run_cmd_json(folo_cmd().args([
-        "weights",
-        "soup",
-        fused.to_str().unwrap(),
-        fused2.to_str().unwrap(),
-        "-o",
-        out.to_str().unwrap(),
-        "--greedy-data",
-        ds.to_str().unwrap(),
-        "--recalibrate-data",
-        ds.to_str().unwrap(),
-        "--device",
-        "cpu",
-        "--json",
-    ]));
-    assert_eq!((code, lines[0]["error"]["code"].as_str()), (1, Some("invalid_weights")), "{stderr}");
+    let (lines, _) = soup_err(
+        soup(&[&fused, &fused2], &out)
+            .arg("--greedy-data")
+            .arg(&ds)
+            .arg("--recalibrate-data")
+            .arg(&ds)
+            .args(["--device", "cpu"]),
+        1,
+        "invalid_weights",
+    );
     assert!(vs(&lines[0]["error"]["message"]).contains("fused"), "{lines:?}");
 
     // 3. Missing `--greedy-data` fails with `dataset_not_found` (exit 3).
-    let (code, lines, stderr) = run_cmd_json(folo_cmd().args([
-        "weights",
-        "soup",
-        m_n.to_str().unwrap(),
-        m_n.to_str().unwrap(),
-        "-o",
-        out.to_str().unwrap(),
-        "--greedy-data",
-        missing_ds.to_str().unwrap(),
-        "--device",
-        "cpu",
-        "--json",
-    ]));
-    assert_eq!((code, lines[0]["error"]["code"].as_str()), (3, Some("dataset_not_found")), "{stderr}");
+    soup_err(
+        soup(&[&m_n, &m_n], &out).arg("--greedy-data").arg(&missing_ds).args(["--device", "cpu"]),
+        3,
+        "dataset_not_found",
+    );
 
     // 4. Empty `val` split fails with `invalid_dataset` (exit 1).
-    let (code, lines, stderr) = run_cmd_json(folo_cmd().args([
-        "weights",
-        "soup",
-        m_n.to_str().unwrap(),
-        m_n.to_str().unwrap(),
-        "-o",
-        out.to_str().unwrap(),
-        "--greedy-data",
-        empty_val_ds.to_str().unwrap(),
-        "--device",
-        "cpu",
-        "--json",
-    ]));
-    assert_eq!((code, lines[0]["error"]["code"].as_str()), (1, Some("invalid_dataset")), "{stderr}");
+    let (lines, _) = soup_err(
+        soup(&[&m_n, &m_n], &out).arg("--greedy-data").arg(&empty_val_ds).args(["--device", "cpu"]),
+        1,
+        "invalid_dataset",
+    );
     assert!(vs(&lines[0]["error"]["message"]).contains("val"), "{lines:?}");
 
     assert!(cached(&out_dir).is_empty(), "stray files in out_dir: {:?}", cached(&out_dir));

@@ -4,21 +4,18 @@
 use folo_test_support::TestDir;
 use serde_json::json;
 
-use super::common::{assert_match, cmd_err, cmd_json, cmd_ok, s, synth_cli};
+use super::common::{assert_match, cmd_lines, cmd_ok, invalid_config, omni_train, s, synth_arena, synth_cli};
 
 #[test]
 fn omni_cli_p2_head_train_resume_guard_and_export_info() {
     let dir = TestDir::new("cli-omni-p2-head");
     let ds = dir.join("arena_ds");
-    cmd_ok(
-        &["omni", "synth", "--env", "arena", "--out", s(&ds)],
-        "--episodes 3 --steps 5 --size 32 --val-fraction 0.34 --seed 41",
-    );
+    synth_arena("omni", &ds, "--episodes 3 --steps 5 --size 32 --val-fraction 0.34 --seed 41");
 
     // 1. Default (`--p2-head` omitted) emits `"p2_head": false` in train `done` and `export --info`.
     let run_off = dir.join("run_off");
     let done_off = cmd_ok(
-        &["omni", "train", "--dataset", s(&ds), "--output", s(&run_off)],
+        &omni_train(&ds, &run_off),
         "--scale tiny-test --mode joint --device cpu --steps 1 --batch 2 --context 2 --no-ema --seed 1",
     );
     assert_match(&done_off, json!({"event": "done", "mode": "joint", "p2_head": false}));
@@ -28,20 +25,17 @@ fn omni_cli_p2_head_train_resume_guard_and_export_info() {
     assert_match(&info_off, json!({"mode": "inspect", "p2_head": false}));
 
     // Resume guard: adding `--p2-head` onto a `p2_head = false` checkpoint fails with exit 2.
-    cmd_err(
+    invalid_config(
         &["omni", "train", "--dataset", s(&ds), "--output", s(&run_off), "--resume", s(&ckpt_off)],
         "--p2-head --device cpu --steps 1",
-        2,
-        "invalid_config",
     );
 
     // 2. Fresh joint run with `--p2-head` emits `"p2_head": true` in train `done` and `export --info`.
     let run_on = dir.join("run_on");
-    let (code, lines, stderr) = cmd_json(
-        &["omni", "train", "--dataset", s(&ds), "--output", s(&run_on)],
+    let lines = cmd_lines(
+        &omni_train(&ds, &run_on),
         "--scale tiny-test --mode joint --p2-head --device cpu --steps 1 --batch 2 --context 2 --no-ema --seed 2",
     );
-    assert_eq!(code, 0, "{stderr}");
     assert_match(
         lines.last().unwrap(),
         json!({"event": "done", "mode": "joint", "p2_head": true, "steps_completed": 1}),
@@ -67,7 +61,7 @@ fn omni_cli_p2_head_train_resume_guard_and_export_info() {
     let yolo_ds = dir.join("yolo_ds");
     synth_cli(&yolo_ds, 4, 32, "--val-frac 0.25 --seed 7");
     let vis = cmd_ok(
-        &["omni", "train", "--dataset", s(&yolo_ds), "--output", s(&dir.join("run_vis_p2"))],
+        &omni_train(&yolo_ds, &dir.join("run_vis_p2")),
         "--scale tiny-test --mode vision-only --p2-head --device cpu --steps 1 --batch 2 --context 2 --no-ema --seed 3",
     );
     assert_match(

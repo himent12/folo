@@ -9,7 +9,7 @@ use folo_test_support::TestDir;
 use folo_world::OdeSolver;
 use serde_json::json;
 
-use crate::common::{assert_match, cmd_json, s, save_tiny_omni, varr, write_rgb};
+use crate::common::{assert_match, cmd_lines, omni_detect, save_tiny_omni, varr, write_rgb};
 
 #[test]
 fn omni_detect_temporal_confidence_stream_and_default_unchanged() {
@@ -41,16 +41,13 @@ fn omni_detect_temporal_confidence_stream_and_default_unchanged() {
 
     // 1. Default (without --temporal-confidence): omits `temporal_confidence` key from `done`
     //    and matches a second identical run bit-for-bit.
-    let (c_base1, mut l_base1, e_base1) = cmd_json(
-        &["omni", "detect", "--model", s(&model_path), "--frames", s(&frames_dir)],
-        "--conf 0.25 --iou 0.7 --no-anticipate --device cpu --seed 5",
-    );
-    assert_eq!(c_base1, 0, "{e_base1}");
-    let (c_base2, mut l_base2, e_base2) = cmd_json(
-        &["omni", "detect", "--model", s(&model_path), "--frames", s(&frames_dir)],
-        "--conf 0.25 --iou 0.7 --no-anticipate --device cpu --seed 5",
-    );
-    assert_eq!(c_base2, 0, "{e_base2}");
+    let baseline = || {
+        cmd_lines(
+            &omni_detect(&model_path, "--frames", &frames_dir),
+            "--conf 0.25 --iou 0.7 --no-anticipate --device cpu --seed 5",
+        )
+    };
+    let (mut l_base1, mut l_base2) = (baseline(), baseline());
     let done_base = l_base1.last().unwrap().clone();
     assert_match(&done_base, json!({"event": "done", "mode": "temporal", "frames": 6}));
     assert!(
@@ -67,11 +64,10 @@ fn omni_detect_temporal_confidence_stream_and_default_unchanged() {
 
     // 2. With --temporal-confidence: emits `"temporal_confidence": true`, produces valid
     //    score-sorted detections filtered at `--conf`, and alters stream scores relative to raw.
-    let (c_tc, l_tc, e_tc) = cmd_json(
-        &["omni", "detect", "--model", s(&model_path), "--frames", s(&frames_dir)],
+    let l_tc = cmd_lines(
+        &omni_detect(&model_path, "--frames", &frames_dir),
         "--conf 0.25 --iou 0.7 --no-anticipate --temporal-confidence --device cpu --seed 5",
     );
-    assert_eq!(c_tc, 0, "{e_tc}");
     let done_tc = l_tc.last().unwrap();
     assert_match(
         done_tc,
@@ -97,11 +93,10 @@ fn omni_detect_temporal_confidence_stream_and_default_unchanged() {
 
     // 3. Single `--image --temporal-confidence` routes cleanly through TemporalDetectEngine.
     let single_img = frames_dir.join("0000.png");
-    let (c_img, l_img, e_img) = cmd_json(
-        &["omni", "detect", "--model", s(&model_path), "--image", s(&single_img)],
+    let l_img = cmd_lines(
+        &omni_detect(&model_path, "--image", &single_img),
         "--conf 0.25 --iou 0.7 --no-anticipate --temporal-confidence --device cpu",
     );
-    assert_eq!(c_img, 0, "{e_img}");
     assert_match(
         l_img.last().unwrap(),
         json!({"event": "done", "mode": "temporal", "source": "image", "frames": 1, "temporal_confidence": true}),
@@ -113,11 +108,10 @@ fn omni_detect_temporal_confidence_stream_and_default_unchanged() {
     for i in 0..5u8 {
         write_rgb(&hi_dir.join(format!("{i:04}.png")), 96, 64, [20 + i * 20, 60 + i * 15, 170 - i * 18]);
     }
-    let (c_comb, l_comb, e_comb) = cmd_json(
-        &["omni", "detect", "--model", s(&model_path), "--frames", s(&hi_dir)],
+    let l_comb = cmd_lines(
+        &omni_detect(&model_path, "--frames", &hi_dir),
         "--conf 0.25 --iou 0.7 --max-det 4 --no-anticipate --adaptive-crops 2 --crop-size 32 --crop-classes 0 --temporal-confidence --device cpu --seed 5",
     );
-    assert_eq!(c_comb, 0, "{e_comb}");
     let done_comb = l_comb.last().unwrap();
     assert_match(
         done_comb,
@@ -151,11 +145,10 @@ fn omni_detect_temporal_confidence_stream_and_default_unchanged() {
     //    `--crop-conf` governs crop detections (no leaking sub-`--conf` overview boxes when
     //    `--conf 1.0 --crop-conf 0.0`, and no dropping overview boxes when `--conf 0.25 --crop-conf 1.0`).
     let single_hi = hi_dir.join("0000.png");
-    let (c_hi_conf, l_hi_conf, e_hi_conf) = cmd_json(
-        &["omni", "detect", "--model", s(&model_path), "--image", s(&single_hi)],
+    let l_hi_conf = cmd_lines(
+        &omni_detect(&model_path, "--image", &single_hi),
         "--conf 1.0 --crop-conf 0.0 --iou 0.7 --no-anticipate --adaptive-crops 1 --crop-size 32 --temporal-confidence --device cpu",
     );
-    assert_eq!(c_hi_conf, 0, "{e_hi_conf}");
     let f_hi_conf = l_hi_conf.iter().find(|v| v["event"] == "frame").unwrap();
     let crop_rect = varr(&f_hi_conf["adaptive_crops"])[0]["rect"].as_array().unwrap();
     let (cx1, cy1, cw, ch) = (
@@ -181,11 +174,10 @@ fn omni_detect_temporal_confidence_stream_and_default_unchanged() {
         );
     }
 
-    let (c_hi_crop, l_hi_crop, e_hi_crop) = cmd_json(
-        &["omni", "detect", "--model", s(&model_path), "--image", s(&single_hi)],
+    let l_hi_crop = cmd_lines(
+        &omni_detect(&model_path, "--image", &single_hi),
         "--conf 0.25 --crop-conf 1.0 --iou 0.7 --no-anticipate --adaptive-crops 1 --crop-size 32 --temporal-confidence --device cpu",
     );
-    assert_eq!(c_hi_crop, 0, "{e_hi_crop}");
     let f_hi_crop = l_hi_crop.iter().find(|v| v["event"] == "frame").unwrap();
     let kept_overview = varr(&f_hi_crop["detections"]);
     assert!(
@@ -200,11 +192,10 @@ fn omni_detect_temporal_confidence_stream_and_default_unchanged() {
     write_rgb(&mix_dir.join("0000.png"), 64, 48, [120, 160, 200]);
     write_rgb(&mix_dir.join("0001.png"), 64, 48, [120, 160, 200]);
     write_rgb(&mix_dir.join("0002.png"), 96, 64, [120, 160, 200]);
-    let (c_mix, l_mix, e_mix) = cmd_json(
-        &["omni", "detect", "--model", s(&model_path), "--frames", s(&mix_dir)],
+    let l_mix = cmd_lines(
+        &omni_detect(&model_path, "--frames", &mix_dir),
         "--conf 0.05 --iou 0.7 --predictive-fusion off --no-anticipate --temporal-confidence --device cpu",
     );
-    assert_eq!(c_mix, 0, "{e_mix}");
     let mix_frames: Vec<_> = l_mix.iter().filter(|v| v["event"] == "frame").collect();
     assert_eq!(mix_frames.len(), 3);
     assert_eq!(mix_frames[0]["image"], json!([64, 48]));

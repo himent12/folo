@@ -4,7 +4,8 @@
 mod common;
 
 use common::{
-    assert_describe_has, assert_match, cmd_err, cmd_json, cmd_ok, s, save_tiny_omni, varr, vs, write_rgb,
+    assert_describe_has, assert_match, cmd_lines, cmd_ok, described_arg, invalid_config, omni_detect, s,
+    save_tiny_omni, varr, vs, write_rgb,
 };
 use folo_bench::omni::TrackerComparisonReport;
 use folo_test_support::TestDir;
@@ -13,14 +14,11 @@ use serde_json::json;
 #[test]
 fn describe_omni_includes_track_and_baseline_flags() {
     let detect = assert_describe_has(&["omni", "detect"], "args", &["track", "track_buffer"]);
-    let arg = |d: &serde_json::Value, n: &str| {
-        varr(&d["args"]).iter().find(|a| vs(&a["name"]) == n).unwrap().clone()
-    };
-    assert_match(&arg(&detect, "track_buffer"), json!({"requires": ["--track"]}));
-    assert_eq!(arg(&detect, "track_buffer")["bounds"]["minimum"], 0);
+    assert_match(described_arg(&detect, "track_buffer"), json!({"requires": ["--track"]}));
+    assert_eq!(described_arg(&detect, "track_buffer")["bounds"]["minimum"], 0);
 
     let bench = assert_describe_has(&["omni", "bench"], "args", &["baseline", "detector"]);
-    let baseline = arg(&bench, "baseline");
+    let baseline = described_arg(&bench, "baseline");
     let vals: Vec<&str> = varr(&baseline["possible_values"]).iter().map(|v| vs(&v["value"])).collect();
     assert_eq!(vals, ["none", "tracker", "copy-last"]);
 }
@@ -35,11 +33,10 @@ fn omni_detect_track_and_bench_baseline_tracker_smoke() {
     let frames_dir = dir.join("frames");
     write_rgb(&frames_dir.join("0000.png"), 32, 32, [60, 140, 210]);
     write_rgb(&frames_dir.join("0001.png"), 32, 32, [60, 140, 210]);
-    let (code, lines, stderr) = cmd_json(
-        &["omni", "detect", "--model", s(&model), "--frames", s(&frames_dir)],
+    let lines = cmd_lines(
+        &omni_detect(&model, "--frames", &frames_dir),
         "--track --track-buffer 12 --conf 0.001 --iou 0.7 --device cpu",
     );
-    assert_eq!(code, 0, "{stderr}");
     let frame_evs: Vec<_> = lines.iter().filter(|v| v["event"] == "frame").collect();
     assert_eq!(frame_evs.len(), 2);
     for fe in &frame_evs {
@@ -72,10 +69,8 @@ fn omni_detect_track_and_bench_baseline_tracker_smoke() {
     assert_eq!(saved.omni.report.fingerprint, cmp.omni.report.fingerprint);
 
     // 3. `--detector` without `--baseline tracker` is cleanly rejected as invalid_config.
-    cmd_err(
+    invalid_config(
         &["omni", "bench", "--model", s(&model), "--detector", s(&model)],
         "--env breakout --episodes 1 --horizon 1 --stress none --device cpu",
-        2,
-        "invalid_config",
     );
 }

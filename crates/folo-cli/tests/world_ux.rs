@@ -5,8 +5,8 @@
 mod common;
 
 use common::{
-    argv, assert_describe_has, assert_match, assert_near, cmd_err, cmd_json, cmd_ok, folo_cmd, run_cmd,
-    run_cmd_json, s, save_tiny_model, varr, vs, write_rgb,
+    argv, assert_describe_has, assert_match, assert_near, cmd_err, cmd_lines, cmd_ok, folo_cmd,
+    invalid_config, run_cmd, run_cmd_json, s, save_tiny_model, synth_arena, varr, vs, world_train, write_rgb,
 };
 use folo_test_support::TestDir;
 use serde_json::{Value, json};
@@ -21,8 +21,9 @@ fn world_ux_describe_lists_new_subcommands() {
 fn world_vae_train_inspect_export_and_latent_memory_bptt_pipeline() {
     let dir = TestDir::new("cli-world-ux-latent");
     let (ds, vae_run, world_run) = (dir.join("arena_ds"), dir.join("vae_run"), dir.join("world_latent_run"));
-    cmd_ok(
-        &["world", "synth", "--env", "arena", "--out", s(&ds)],
+    synth_arena(
+        "world",
+        &ds,
         "--episodes 4 --steps 6 --size 32 --format packed --policy random --val-fraction 0.25 --seed 11",
     );
 
@@ -104,11 +105,9 @@ fn world_vae_train_inspect_export_and_latent_memory_bptt_pipeline() {
         json!({"latent_space": true, "latent_channels": 4, "memory_channels": 4}),
     );
 
-    cmd_err(
+    invalid_config(
         &["world", "train", "--data", s(&ds), "--resume", s(&world_last), "--out", s(&world_run)],
         "--epochs 2 --device cpu",
-        2,
-        "invalid_config",
     );
     assert_eq!(
         cmd_ok(
@@ -129,18 +128,14 @@ fn world_vae_train_inspect_export_and_latent_memory_bptt_pipeline() {
         2
     );
 
-    let ev_err = cmd_err(
+    let ev_err = invalid_config(
         &["world", "eval", "--model", s(&world_best), "--data", s(&ds)],
         "--split val --horizon 2 --episodes 1 --denoise-steps 2 --device cpu",
-        2,
-        "invalid_config",
     );
     assert!(vs(&ev_err["message"]).contains("--vae"));
-    let feedback_err = cmd_err(
+    let feedback_err = invalid_config(
         &["world", "eval", "--model", s(&world_best), "--data", s(&ds)],
         "--device cpu --color-feedback",
-        2,
-        "invalid_config",
     );
     assert!(vs(&feedback_err["message"]).contains("--color-feedback"));
     let ev_ok = cmd_ok(
@@ -150,20 +145,17 @@ fn world_vae_train_inspect_export_and_latent_memory_bptt_pipeline() {
     assert_match(&ev_ok, json!({"latent_space": true, "source": "dataset", "episodes": 1}));
     assert_eq!(varr(&ev_ok["report"]["rollout"]).len(), 2);
 
-    let r_err = cmd_err(
+    let r_err = invalid_config(
         &["world", "rollout", "--model", s(&world_best)],
         "--env arena --actions up,right --denoise-steps 2 --device cpu",
-        2,
-        "invalid_config",
     );
     assert!(vs(&r_err["message"]).contains("--vae"));
 
     let strip = dir.join("latent_strip.png");
-    let (rc, rlines, rerr) = cmd_json(
+    let rlines = cmd_lines(
         &["world", "rollout", "--model", s(&world_best), "--vae", s(&vae_best), "--out", s(&strip)],
         "--env arena --actions up,right --denoise-steps 2 --device cpu --seed 1",
     );
-    assert_eq!(rc, 0, "{rerr}");
     assert_eq!(rlines.iter().filter(|v| v["event"] == "step").count(), 2);
     assert_match(
         rlines.last().unwrap(),
@@ -177,12 +169,13 @@ fn world_vae_train_inspect_export_and_latent_memory_bptt_pipeline() {
 fn world_train_cache_ram_flip_augment_and_overrides() {
     let dir = TestDir::new("cli-world-ux-cache-flip");
     let (ds, run_dir) = (dir.join("arena_ds"), dir.join("run"));
-    cmd_ok(
-        &["world", "synth", "--env", "arena", "--out", s(&ds)],
+    synth_arena(
+        "world",
+        &ds,
         "--episodes 3 --steps 6 --size 32 --format packed --policy random --val-fraction 0.0 --seed 5",
     );
     let done = cmd_ok(
-        &["world", "train", "--data", s(&ds), "--out", s(&run_dir)],
+        &world_train(&ds, &run_dir),
         "--scale tiny --epochs 1 --batch 4 --size 32 --context 2 --no-val --cache ram --flip-augment --self-forcing 0.1 --terminal-oversample 2 --denoise-steps 1 --device cpu --seed 9",
     );
     assert_match(
@@ -202,11 +195,9 @@ fn world_train_cache_ram_flip_augment_and_overrides() {
         "--mode frames --val-fraction 0.0 --format packed --codec raw",
     );
     assert!(imp["inferred_flip_action_map"].is_null());
-    cmd_err(
+    invalid_config(
         &["world", "train", "--data", s(&asym_ds)],
         "--scale tiny --epochs 1 --batch 2 --size 32 --context 2 --no-val --flip-augment --device cpu",
-        2,
-        "invalid_config",
     );
 }
 
@@ -307,20 +298,19 @@ fn world_pack_split_and_import_frames_csv() {
 fn world_pixel_vae_mismatch_and_resume_flag_checks() {
     let dir = TestDir::new("cli-world-ux-resume-checks");
     let (ds, run_dir, bad_out) = (dir.join("arena_ds"), dir.join("pixel_run"), dir.join("should_not_exist"));
-    cmd_ok(
-        &["world", "synth", "--env", "arena", "--out", s(&ds)],
+    synth_arena(
+        "world",
+        &ds,
         "--episodes 3 --steps 6 --size 32 --format packed --policy random --val-fraction 0.0 --seed 17",
     );
-    cmd_err(
-        &["world", "train", "--data", s(&ds), "--out", s(&bad_out)],
+    invalid_config(
+        &world_train(&ds, &bad_out),
         "--scale folo-world-n --epochs 1 --batch 2 --size 32 --context 2 --memory-channels 12 --no-val --device cpu",
-        2,
-        "invalid_config",
     );
     assert!(!bad_out.exists());
 
     let done = cmd_ok(
-        &["world", "train", "--data", s(&ds), "--out", s(&run_dir)],
+        &world_train(&ds, &run_dir),
         "--scale tiny --epochs 1 --batch 4 --size 32 --context 2 --no-val --denoise-steps 1 --device cpu --seed 19",
     );
     assert_match(&done, json!({"latent_space": false, "cache_ram": false}));
@@ -343,12 +333,12 @@ fn world_pixel_vae_mismatch_and_resume_flag_checks() {
             "--epochs 2 --no-val --device cpu",
         ),
     ] {
-        cmd_err(prefix, flags, 2, "invalid_config");
+        invalid_config(prefix, flags);
     }
 
     let res_base = ["world", "train", "--data", s(&ds), "--resume", s(&last), "--out", s(&run_dir)];
     for bad in ["--memory-channels 4", "--bptt-steps 2", "--flip-augment"] {
-        cmd_err(&res_base, &format!("--epochs 2 --no-val {bad} --device cpu"), 2, "invalid_config");
+        invalid_config(&res_base, &format!("--epochs 2 --no-val {bad} --device cpu"));
     }
     assert_match(
         &cmd_ok(&res_base, "--epochs 2 --no-val --cache ram --device cpu"),
@@ -430,16 +420,16 @@ fn world_import_grouped_csv_cwd_isolation_and_validation() {
 fn world_vae_train_progress_events_calibrated_scale_and_cache_ram() {
     let dir = TestDir::new("cli-world-vae-scale-progress-cache");
     let (ds, run_json, run_human) = (dir.join("arena_ds"), dir.join("vae_json"), dir.join("vae_human"));
-    cmd_ok(
-        &["world", "synth", "--env", "arena", "--out", s(&ds)],
+    synth_arena(
+        "world",
+        &ds,
         "--episodes 4 --steps 4 --size 32 --format packed --policy random --val-fraction 0.25 --seed 19",
     );
 
-    let (rc, lines, stderr) = cmd_json(
+    let lines = cmd_lines(
         &["world", "vae", "train", "--data", s(&ds), "--out", s(&run_json)],
         "--downsample 4 --latent-channels 4 --base-channels 8 --groups 4 --size 32 --epochs 2 --batch 8 --lr 1e-3 --cache ram --device cpu --seed 5",
     );
-    assert_eq!(rc, 0, "{stderr}");
     let ep_evs: Vec<&Value> = lines.iter().filter(|v| v["event"] == "epoch").collect();
     assert_eq!(ep_evs.len(), 2);
     for (idx, ev) in ep_evs.iter().enumerate() {
@@ -487,17 +477,15 @@ fn world_sota_flags_train_resume_eval_rollout_and_arcade_3d_envs() {
         )["environment"],
         "fps3d"
     );
-    cmd_err(
+    invalid_config(
         &["world", "synth", "--env", "snake", "--out", s(&bad_cont)],
         "--episodes 2 --steps 4 --size 32 --continuous",
-        2,
-        "invalid_config",
     );
     assert!(!bad_cont.exists());
 
     let run_dir = dir.join("sota_run");
     let train_done = cmd_ok(
-        &["world", "train", "--data", s(&pong_ds), "--out", s(&run_dir)],
+        &world_train(&pong_ds, &run_dir),
         "--scale tiny --epochs 1 --batch 4 --size 32 --context 2 --self-forcing 0.25 --self-forcing-steps 2 --self-forcing-ramp-epochs 2 --shortcut-weight 0.2 --shortcut-dt 0.5 --shortcut-fraction 0.5 --context-noise 0.05 --context-noise-prob 0.3 --schedule shifted:2.5 --cfg 1.5 --cfg-rescale 0.5 --eval-every 1 --eval-episodes 1 --eval-horizon 2 --denoise-steps 2 --device cpu --seed 7",
     );
     let check_sota = |v: &Value, epochs: u64| {
@@ -544,7 +532,7 @@ fn world_sota_flags_train_resume_eval_rollout_and_arcade_3d_envs() {
         "--context-noise 0.1",
         "--context-noise-prob 0.1",
     ] {
-        cmd_err(&res_base, &format!("--epochs 4 --no-val {bad} --device cpu"), 2, "invalid_config");
+        invalid_config(&res_base, &format!("--epochs 4 --no-val {bad} --device cpu"));
     }
 
     let ev_ds = cmd_ok(
@@ -582,6 +570,6 @@ fn world_sota_flags_train_resume_eval_rollout_and_arcade_3d_envs() {
         (&["world", "rollout", "--model", bw, "--env", "pong"], "--cfg-rescale 1.5 --device cpu"),
         (&["world", "bench", "--model", bw], "--envs pong --device cpu"),
     ] {
-        cmd_err(prefix, flags, 2, "invalid_config");
+        invalid_config(prefix, flags);
     }
 }

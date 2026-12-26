@@ -438,36 +438,32 @@ fn describe_and_help_expose_validated_numeric_bounds() {
     let edge_frac = json!({"exclusive_minimum": 0.0, "maximum": 1.0});
     let img_cap = json!({"minimum": 32, "maximum": 8192, "multiple_of": 32});
     let img_min = json!({"minimum": 32, "multiple_of": 32});
-    let p_chk = vec![
-        ("conf", &unit),
-        ("iou", &unit),
-        ("fusion_iou", &unit),
-        ("iou_alpha", &iou_alpha),
-        ("iou_rank_blend", &unit),
-        ("edge_max_area_frac", &edge_frac),
-        ("batch", &ge1),
-        ("max_det", &ge1),
-        ("imgsz", &img_cap),
-    ];
-    let v_chk = vec![
+    let inference = [
         ("conf", &unit),
         ("iou", &unit),
         ("iou_alpha", &iou_alpha),
         ("iou_rank_blend", &unit),
         ("edge_max_area_frac", &edge_frac),
-        ("max_det", &ge1),
-        ("batch", &ge1),
-        ("imgsz", &img_min),
     ];
-    let e_chk = vec![("imgsz", &img_cap), ("batch", &ge1), ("max_det", &ge1)];
-    for (cmd, checks, snippets) in [
-        ("predict", p_chk, &["[0..=1]", "[>= 1]", "[32..=8192, multiple of 32]"][..]),
-        ("val", v_chk, &["[0..=1]", "[>= 1]", "[>= 32, multiple of 32]"]),
-        ("export", e_chk, &["[>= 1]", "[32..=8192, multiple of 32]"]),
+    for (cmd, size, snippets) in [
+        ("predict", &img_cap, &["[0..=1]", "[>= 1]", "[32..=8192, multiple of 32]"][..]),
+        ("val", &img_min, &["[0..=1]", "[>= 1]", "[>= 32, multiple of 32]"]),
+        ("export", &img_cap, &["[>= 1]", "[32..=8192, multiple of 32]"]),
     ] {
         let doc = cmd_ok(&["describe", cmd], "");
-        for (name, want) in checks {
-            assert_eq!(&varr(&doc["args"]).iter().find(|a| a["name"] == name).unwrap()["bounds"], want);
+        let check = |name: &str, want: &Value| {
+            assert_eq!(&common::described_arg(&doc, name)["bounds"], want, "{cmd} {name}");
+        };
+        check("imgsz", size);
+        check("batch", &ge1);
+        check("max_det", &ge1);
+        if cmd != "export" {
+            for (name, want) in inference {
+                check(name, want);
+            }
+        }
+        if cmd == "predict" {
+            check("fusion_iou", &unit);
         }
         let (code, stdout, _) = folo(&[cmd, "--help"]);
         assert!(code == 0 && snippets.iter().all(|sn| stdout.contains(sn)), "{cmd} --help:\n{stdout}");
@@ -476,55 +472,44 @@ fn describe_and_help_expose_validated_numeric_bounds() {
 
 #[test]
 fn iou_alpha_iou_rank_blend_and_predict_batch_reject_invalid_values() {
-    for (flags, needle) in [
-        ("val --model none.folo --data none --iou-alpha=-0.1", "--iou-alpha"),
-        ("val --model none.folo --data none --iou-alpha 1.0", "--iou-alpha"),
-        ("val --model none.folo --data none --iou-alpha 1.5", "--iou-alpha"),
-        ("val --model none.folo --data none --iou-alpha NaN", "--iou-alpha"),
-        ("val --model none.folo --data none --iou-rank-blend=-0.1", "--iou-rank-blend"),
-        ("val --model none.folo --data none --iou-rank-blend 1.5", "--iou-rank-blend"),
-        ("val --model none.folo --data none --iou-rank-blend NaN", "--iou-rank-blend"),
-        ("val --model none.folo --data none --iou-rank-blend 0.25", "--iou-alpha 0.0"),
-        ("val --model none.folo --data none --iou-alpha 0.25 --iou-rank-blend 0.25", "--iou-alpha 0.0"),
-        ("predict --model none.folo a.jpg --iou-alpha=-0.1", "--iou-alpha"),
-        ("predict --model none.folo a.jpg --iou-alpha 1.0", "--iou-alpha"),
-        ("predict --model none.folo a.jpg --iou-alpha NaN", "--iou-alpha"),
-        ("predict --model none.folo a.jpg --iou-rank-blend=-0.1", "--iou-rank-blend"),
-        ("predict --model none.folo a.jpg --iou-rank-blend 1.5", "--iou-rank-blend"),
-        ("predict --model none.folo a.jpg --iou-rank-blend 0.25", "--iou-alpha 0.0"),
-        ("predict --model none.folo a.jpg --iou-alpha 0.25 --iou-rank-blend 0.25", "--iou-alpha 0.0"),
-        ("predict --model none.folo a.jpg --batch 0", "--batch"),
-        ("predict --model none.folo a.jpg --auto-size --batch 2", "--auto-size"),
-        ("val --model none.folo --data none --refine-edges --edge-max-area-frac 0", "--edge-max-area-frac"),
-        (
-            "val --model none.folo --data none --refine-edges --edge-max-area-frac -0.1",
-            "--edge-max-area-frac",
-        ),
-        ("val --model none.folo --data none --refine-edges --edge-max-area-frac 1.5", "--edge-max-area-frac"),
-        ("val --model none.folo --data none --refine-edges --edge-max-area-frac NaN", "--edge-max-area-frac"),
-        ("predict --model none.folo a.jpg --refine-edges --edge-max-area-frac 0", "--edge-max-area-frac"),
-        ("predict --model none.folo a.jpg --refine-edges --edge-max-area-frac -0.2", "--edge-max-area-frac"),
-        ("predict --model none.folo a.jpg --refine-edges --edge-max-area-frac 1.1", "--edge-max-area-frac"),
-        ("val --model none.folo --data none --score none --rank-table table.json", "--score dfl-rank"),
-        ("predict --model none.folo a.jpg --score none --rank-table table.json", "--score dfl-rank"),
-    ] {
-        let e = cmd_err(&[], flags, 2, "invalid_config");
-        assert!(vs(&e["message"]).contains(needle), "{flags}: {e}");
+    let val = &["val", "--model", "none.folo", "--data", "none"][..];
+    let predict = &["predict", "--model", "none.folo", "a.jpg"][..];
+    let reject = |prefix: &[&str], flags: &str, needle: &str| {
+        let e = common::invalid_config(prefix, flags);
+        assert!(vs(&e["message"]).contains(needle), "{prefix:?} {flags}: {e}");
+    };
+    for prefix in [val, predict] {
+        for flags in ["--iou-alpha=-0.1", "--iou-alpha 1.0", "--iou-alpha NaN"] {
+            reject(prefix, flags, "--iou-alpha");
+        }
+        for flags in ["--iou-rank-blend=-0.1", "--iou-rank-blend 1.5"] {
+            reject(prefix, flags, "--iou-rank-blend");
+        }
+        for flags in ["--iou-rank-blend 0.25", "--iou-alpha 0.25 --iou-rank-blend 0.25"] {
+            reject(prefix, flags, "--iou-alpha 0.0");
+        }
+        reject(prefix, "--score none --rank-table table.json", "--score dfl-rank");
     }
-    // `--edge-max-area-frac` and `--edge-table` without `--refine-edges` are rejected by clap (exit 2).
-    for flags in [
-        "val --model none.folo --data none --edge-max-area-frac 0.25",
-        "predict --model none.folo a.jpg --edge-max-area-frac 0.25",
-        "val --model none.folo --data none --edge-table edges.json",
-        "predict --model none.folo a.jpg --edge-table edges.json",
-    ] {
-        let e = cmd_err(&[], flags, 2, "usage");
-        assert!(vs(&e["message"]).contains("--refine-edges"), "{flags}: {e}");
+    reject(val, "--iou-alpha 1.5", "--iou-alpha");
+    reject(val, "--iou-rank-blend NaN", "--iou-rank-blend");
+    reject(predict, "--batch 0", "--batch");
+    reject(predict, "--auto-size --batch 2", "--auto-size");
+    for (prefix, values) in [(val, &["0", "-0.1", "1.5", "NaN"][..]), (predict, &["0", "-0.2", "1.1"])] {
+        for value in values {
+            reject(prefix, &format!("--refine-edges --edge-max-area-frac {value}"), "--edge-max-area-frac");
+        }
+    }
+    // Both options require --refine-edges at parse time.
+    for flags in ["--edge-max-area-frac 0.25", "--edge-table edges.json"] {
+        for prefix in [val, predict] {
+            let e = cmd_err(prefix, flags, 2, "usage");
+            assert!(vs(&e["message"]).contains("--refine-edges"), "{prefix:?} {flags}: {e}");
+        }
     }
     // `folo describe` reports `--edge-table` requiring `--refine-edges` on both `val` and `predict`.
     for cmd in ["val", "predict"] {
         let doc = cmd_ok(&["describe", cmd], "");
-        let arg = varr(&doc["args"]).iter().find(|a| a["name"] == "edge_table").unwrap();
+        let arg = common::described_arg(&doc, "edge_table");
         assert_eq!(arg["requires"], json!(["--refine-edges"]), "{cmd}: {arg}");
     }
     // Missing `--rank-table` / `--edge-table` file fails with `path_not_found` (exit 3), invalid JSON fails with `invalid_config` (exit 2).
@@ -532,73 +517,26 @@ fn iou_alpha_iou_rank_blend_and_predict_batch_reject_invalid_values() {
     let missing = dir.join("absent.json");
     let bad = dir.join("bad.json");
     std::fs::write(&bad, r#"{"num_features": 26}"#).unwrap();
-    let e_miss = cmd_err(
-        &[
-            "val",
-            "--model",
-            "none.folo",
-            "--data",
-            "none",
-            "--score",
-            "dfl-rank",
-            "--rank-table",
-            s(&missing),
-        ],
-        "",
-        3,
-        "path_not_found",
-    );
-    assert!(vs(&e_miss["message"]).contains("--rank-table"));
-    let e_bad = cmd_err(
-        &["predict", "--model", "none.folo", "a.jpg", "--score", "dfl-rank", "--rank-table", s(&bad)],
-        "",
-        2,
-        "invalid_config",
-    );
-    assert!(vs(&e_bad["message"]).contains("--rank-table"));
-
-    let e_edge_miss = cmd_err(
-        &["val", "--model", "none.folo", "--data", "none", "--refine-edges", "--edge-table", s(&missing)],
-        "",
-        3,
-        "path_not_found",
-    );
-    assert!(vs(&e_edge_miss["message"]).contains("--edge-table"));
-    let e_edge_dir = cmd_err(
-        &["predict", "--model", "none.folo", "a.jpg", "--refine-edges", "--edge-table", s(&dir)],
-        "",
-        2,
-        "usage",
-    );
-    assert!(vs(&e_edge_dir["message"]).contains("--edge-table"));
-    let e_edge_bad = cmd_err(
-        &["predict", "--model", "none.folo", "a.jpg", "--refine-edges", "--edge-table", s(&bad)],
-        "",
-        2,
-        "invalid_config",
-    );
-    assert!(vs(&e_edge_bad["message"]).contains("--edge-table"));
+    let rank = &["--score", "dfl-rank", "--rank-table"][..];
+    let edge = &["--refine-edges", "--edge-table"][..];
+    for (prefix, option, path, exit, code) in [
+        (val, rank, missing.as_path(), 3, "path_not_found"),
+        (predict, rank, &bad, 2, "invalid_config"),
+        (val, edge, &missing, 3, "path_not_found"),
+        (predict, edge, dir.path(), 2, "usage"),
+        (predict, edge, &bad, 2, "invalid_config"),
+    ] {
+        let args = [prefix, option, &[s(path)]].concat();
+        let error = cmd_err(&args, "", exit, code);
+        let flag = option.last().unwrap();
+        assert!(vs(&error["message"]).contains(*flag), "{args:?}: {error}");
+    }
     // `--save-json` and `--save-thresholds` cannot collide with `--edge-table`.
     let valid_edge = dir.join("edges.json");
     std::fs::write(&valid_edge, folo_vision::LoadedEdgeTable::builtin().to_json_string().unwrap()).unwrap();
     for flag in ["--save-json", "--save-thresholds"] {
-        let e_col = cmd_err(
-            &[
-                "val",
-                "--model",
-                "none.folo",
-                "--data",
-                "none",
-                "--refine-edges",
-                "--edge-table",
-                s(&valid_edge),
-                flag,
-                s(&valid_edge),
-            ],
-            "",
-            2,
-            "usage",
-        );
+        let args = [val, edge, &[s(&valid_edge), flag, s(&valid_edge)]].concat();
+        let e_col = cmd_err(&args, "", 2, "usage");
         assert!(vs(&e_col["message"]).contains("--edge-table"), "{flag}: {e_col}");
     }
 }
