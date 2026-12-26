@@ -124,7 +124,7 @@ export default function BaseModelSection(props: {
         ) : null}
 
         <div class="toolbar">
-          <Segmented<KindFilter> size="sm" label="Filter base models by family" value={filter.get()} onchange={(v) => filter.set(v)} options={KIND_OPTIONS} />
+          <Segmented<KindFilter> wrap size="sm" label="Filter base models by family" value={filter.get()} onchange={(v) => filter.set(v)} options={KIND_OPTIONS} />
           {selected.get() ? (
             <div class="mode-pill">
               <Badge tone={transferSummaryCopy(selected.get()!).tone}>{transferSummaryCopy(selected.get()!).label}</Badge>
@@ -151,7 +151,7 @@ export default function BaseModelSection(props: {
             <For each={visible.get()} key={(m) => m.id}>
               {(m, index) => {
                 const isSel = () => props.selectedId === m().id;
-                const mode = () => transferSummaryCopy(m());
+                const mode = () => transferSummaryCopy(m(), true);
                 return (
                   <button
                     type="button"
@@ -206,14 +206,15 @@ export default function BaseModelSection(props: {
 }
 
 css`
-  .base-wrap { display: grid; gap: var(--space-4); }
+  .base-wrap { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-4); }
   .toolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--space-3); }
-  .mode-pill { display: flex; align-items: center; }
+  .mode-pill { display: flex; align-items: center; min-width: 0; }
+  .mode-pill :global(.badge), .card-foot :global(.badge) { height: auto; min-height: 20px; white-space: normal; line-height: var(--type-sm-line); padding-block: 2px; }
   .reg-form { display: grid; gap: var(--space-3); padding: var(--space-4); border-radius: var(--radius-md); background: var(--bg-inset); border: 1px solid var(--line-default); }
   .reg-grid { display: grid; grid-template-columns: 1.5fr 1fr 1.2fr; gap: var(--space-3); }
-  .reg-acts { display: flex; align-items: center; gap: var(--space-2); }
-  .card-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: var(--space-3); }
-  .model-card { display: grid; align-content: start; gap: var(--space-2); padding: var(--space-3); border-radius: var(--radius-md); border: 1px solid var(--line-default); background: var(--bg-raised); text-align: left; cursor: pointer; transition: border-color var(--dur-fast) var(--ease-standard), background-color var(--dur-fast) var(--ease-standard); }
+  .reg-acts { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); }
+  .card-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(260px, 100%), 1fr)); gap: var(--space-3); }
+  .model-card { display: flex; flex-direction: column; min-width: 0; gap: var(--space-2); padding: var(--space-3); border-radius: var(--radius-md); border: 1px solid var(--line-default); background: var(--bg-raised); text-align: left; cursor: pointer; transition: border-color var(--dur-fast) var(--ease-standard), background-color var(--dur-fast) var(--ease-standard); }
   .model-card:hover { border-color: var(--line-strong); background: var(--bg-hover); }
   .model-card.selected { border-color: var(--accent-line); background: var(--bg-selected); }
   .card-top { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-2); }
@@ -222,9 +223,9 @@ css`
   .check { display: inline-grid; place-items: center; width: 20px; height: 20px; border-radius: var(--radius-full); background: var(--accent-solid); color: var(--accent-on); }
   .card-meta { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
   .chips { display: flex; flex-wrap: wrap; gap: var(--space-1); }
-  .chip { display: inline-flex; align-items: center; gap: 4px; height: 20px; padding: 0 var(--space-1-5); border-radius: var(--radius-sm); background: var(--bg-active); font-size: var(--type-sm-size); color: var(--text-secondary); }
+  .chip { display: inline-flex; align-items: center; gap: 4px; min-height: 20px; overflow-wrap: anywhere; padding: 0 var(--space-1-5); border-radius: var(--radius-sm); background: var(--bg-active); font-size: var(--type-sm-size); color: var(--text-secondary); }
   .chip.more { color: var(--text-tertiary); }
   .sw { width: 6px; height: 6px; border-radius: 2px; flex-shrink: 0; }
-  .card-foot { padding-top: var(--space-1); }
+  .card-foot { margin-top: auto; padding-top: var(--space-1); }
   @media (max-width: 1023px) { .reg-grid { grid-template-columns: minmax(0, 1fr); } }
 `;

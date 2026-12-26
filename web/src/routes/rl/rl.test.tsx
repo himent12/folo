@@ -67,6 +67,7 @@ describe('FOLO Studio RL (#/rl)', () => {
 
     // Clicking a Vision Detector shows the weight-transfer + dynamics adaptation badge
     const detectCard = q<HTMLButtonElement>('[data-base-model^="detect:"]', target)!;
+    expect(textOf(detectCard)).toContain('Transfer weights and adapt dynamics');
     click(detectCard);
     await until(() => detectCard.getAttribute('aria-checked') === 'true', 'detect selected');
     expect(textOf(target)).toContain('Auto weight-transfer + dynamics adaptation → RL');
