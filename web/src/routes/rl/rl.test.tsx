@@ -518,7 +518,7 @@ describe('FOLO Studio RL (#/rl)', () => {
     expect(textOf(q('.prog-head', target))).toContain('Evaluating across 2 envs');
     expect(metricsSpy).toHaveBeenCalledTimes(1);
 
-    // Terminal external update (e.g. poll after missed SSE done) closes SSE, removes Stop, surfaces policy_id & scores
+    // Terminal external update (e.g. poll after missed SSE done) closes SSE, notifies parent refresh once, removes Stop, surfaces policy_id & scores
     setRun({
       ...runningRun,
       status: 'done',
@@ -532,7 +532,20 @@ describe('FOLO Studio RL (#/rl)', () => {
     });
     expect(closeSpy).toHaveBeenCalledTimes(1);
     expect(eventsSpy).toHaveBeenCalledTimes(1);
-    expect(onRefresh).not.toHaveBeenCalled();
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+    // Subsequent terminal snapshot must not trigger duplicate parent refreshes
+    setRun({
+      ...runningRun,
+      status: 'done',
+      phase: 'done',
+      phase_detail: null,
+      iteration: 3,
+      mean_return: 16.4,
+      best_return: 16.4,
+      env_scores: [{ env_id: 'builtin_arena_chase', env_name: 'Arena Chase', mean_return: 16.4, episodes: 4 }],
+      policy_id: 'rlpol_ext_done',
+    });
+    expect(onRefresh).toHaveBeenCalledTimes(1);
     expect(textOf(q('.badge', target))).toBe('Done');
     expect(textOf(q('.prog-head', target))).toContain('Done');
     expect(textOf(q('.prog-head', target))).not.toContain('Evaluating across 2 envs');
