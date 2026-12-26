@@ -316,7 +316,6 @@ pub(super) fn check_f16_fwd_bwd<F>(
 
 /// Checks mixed-param `(F16,F16), (F16,F32), (F32,F16)` F16 norm forward+backward against an F32 reference.
 #[track_caller]
-#[allow(clippy::too_many_arguments)]
 pub(super) fn check_norm_mixed_params(
     dev: Device,
     (x_q, w_q, b_q, gu_q): (&Tensor, &Tensor, &Tensor, &Tensor),

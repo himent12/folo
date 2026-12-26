@@ -138,11 +138,18 @@ pub(crate) fn private_coop_ctx() -> Option<(GpuContext, MutexGuard<'static, ()>)
     static LOCK: Mutex<()> = Mutex::new(());
     let ctx = CTX
         .get_or_init(|| {
-            let base = GpuContext::shared().ok()?;
-            if !is_usable_adapter(&base)
-                || !GpuOptions::from_env().enable_f16
-                || coop::adapter_unavailable_reason(base.adapter()).is_some()
-            {
+            let base = GpuContext::shared()
+                .map_err(|e| eprintln!("skipping tensor-core conv test (no adapter): {e}"))
+                .ok()?;
+            if !is_usable_adapter(&base) {
+                return None;
+            }
+            if !GpuOptions::from_env().enable_f16 {
+                eprintln!("skipping tensor-core conv test (FOLO_GPU_NO_F16 set)");
+                return None;
+            }
+            if let Some(reason) = coop::adapter_unavailable_reason(base.adapter()) {
+                eprintln!("skipping tensor-core conv test ({reason})");
                 return None;
             }
             let opts = GpuOptions { tensor_cores: true, ..GpuOptions::from_env() };
@@ -534,13 +541,13 @@ pub(crate) fn assert_modified_in_place(saved: &Tensor, loss: &Tensor) {
 }
 
 pub(crate) fn measure_vram_delta<T>(ctx: &GpuContext, f: impl FnOnce() -> T) -> u64 {
-    let _ = ctx.sync();
+    ctx.sync().unwrap();
     let base = ctx.vram_stats().live_bytes;
     let keep = f();
-    let _ = ctx.sync();
+    ctx.sync().unwrap();
     let delta = ctx.vram_stats().live_bytes.saturating_sub(base);
     drop(keep);
-    let _ = ctx.sync();
+    ctx.sync().unwrap();
     delta
 }
 
