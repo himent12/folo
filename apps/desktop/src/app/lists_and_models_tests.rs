@@ -890,3 +890,82 @@ fn replacement_checkpoint_rejects_old_evaluation_and_calibration_in_flight() {
     h.release(fresh);
     h.check(|t| t.store.calibrations[id].ready().unwrap().global.best_conf == 0.61);
 }
+
+#[test]
+fn replacement_checkpoint_updates_active_playground_and_rejects_old_predictions() {
+    let (api, mut h) = AppHarness::open_mock();
+    let id = "m_31aa";
+    h.nav(Route::Model(id.into()));
+    h.activate_settle("pr-calibrate-thresholds");
+    h.activate_settle("pr-open-playground");
+    h.act_settle(|t, cx| t.play_dataset_image("ds_3b91", "img_03417", cx));
+    let mut metrics = h.read(|t| {
+        assert!(t.play_ready() && t.play_model_is(id));
+        assert_eq!(t.play_conf, 0.464);
+        assert_eq!(t.play_thresholds.per_class.len(), 3);
+        t.store.model(id).unwrap().metrics.unwrap()
+    });
+    // Refresh another entry while Playground is open. Keep this model's cutoffs.
+    h.mutate(|t| t.model_item_mut("m_31ab").bytes += 1);
+    h.refresh_lists();
+    h.settle();
+    h.check(|t| t.play_conf == 0.464 && t.play_thresholds.per_class.len() == 3);
+    metrics.best_f1_conf = Some(0.61);
+    let replacement = Arc::new(MockBackend::new(4200, true).with_model_metrics(id, metrics));
+    let old = h.hold_step(&api, "predict", |t, _, cx| t.run_predict(cx));
+    h.step_cx(1, |t, cx| {
+        t.store.api = replacement;
+        t.refresh_lists(cx);
+    });
+    h.step_read(1, |t| {
+        assert!(!t.store.calibrations.contains_key(id));
+        assert_eq!(t.play_conf, 0.61);
+        assert!(t.play_thresholds.per_class.is_empty());
+        assert!(t.play_thresholds.import_note.is_none());
+        assert!(t.play_ready() && !t.play_pred_pending);
+    });
+    h.release_settle(old);
+    h.check(|t| t.play_compare.pred_a_meta.as_ref().unwrap().per_class_conf.is_empty());
+
+    metrics.best_f1_conf = None;
+    h.mutate(|t| t.store.api = Arc::new(MockBackend::new(4200, true).with_model_metrics(id, metrics)));
+    h.refresh_lists();
+    h.check(|t| t.play_conf == 0.25);
+}
+
+#[test]
+fn replacement_checkpoint_preserves_manual_and_imported_playground_cutoffs() {
+    let id = "m_31aa";
+    let mut h = AppHarness::open();
+    h.nav(Route::Model(id.into()));
+    h.activate_settle("pr-calibrate-thresholds");
+    h.activate_settle("pr-open-playground");
+    h.act_settle(|t, cx| {
+        t.set_play_conf(0.7, cx);
+        let original = t.play_thresholds.per_class[&1];
+        t.set_play_class_conf(1, 0.75, cx);
+        t.set_play_class_conf(1, original, cx);
+        t.model_item_mut(id).bytes += 1;
+    });
+    h.refresh_lists();
+    h.settle();
+    h.read(|t| {
+        assert_eq!(t.play_conf, 0.7);
+        assert_eq!(t.play_thresholds.per_class, [(1, 0.509)].into());
+    });
+
+    // A JSON import is an explicit choice even when it matches the old calibration exactly.
+    h.nav(Route::Model(id.into()));
+    h.activate_settle("pr-calibrate-thresholds");
+    h.activate_settle("pr-open-playground");
+    h.act_settle(|t, cx| {
+        let (json, _, _) = t.build_play_thresholds_export().unwrap();
+        assert!(t.apply_play_thresholds_json(&json, cx));
+        let mut metrics = t.store.model(id).unwrap().metrics.unwrap();
+        metrics.best_f1_conf = Some(0.61);
+        t.store.api = Arc::new(MockBackend::new(4200, true).with_model_metrics(id, metrics));
+    });
+    h.refresh_lists();
+    h.settle();
+    h.check(|t| t.play_conf == 0.464 && t.play_thresholds.per_class.len() == 3);
+}

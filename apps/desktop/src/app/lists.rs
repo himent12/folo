@@ -375,7 +375,14 @@ impl FoloApp {
             self.store.evals.retain(|id, _| unchanged(id));
             self.store.calibrations.retain(|id, _| unchanged(id));
             self.list_tickets.model_reports.retain(|id, _| unchanged(id));
+            let replaced = self
+                .play_shown_model()
+                .filter(|prev| models.iter().any(|m| m.id == prev.id && m != *prev))
+                .map(|prev| prev.classes.clone());
             self.store.models = Load::Ready(models);
+            if let Some(classes) = replaced {
+                self.refresh_play_checkpoint(classes, cx);
+            }
             self.close_menus();
         }
         self.probe_missing_model_archs(cx);

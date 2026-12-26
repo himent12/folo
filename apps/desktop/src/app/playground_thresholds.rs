@@ -71,6 +71,7 @@ impl FoloApp {
     ) {
         self.play_thresh_import_seq += 1;
         self.play_thresholds.clear_feedback();
+        self.play_thresholds.forget_model_cutoffs();
         if self.play_thresholds.per_class.is_empty() {
             return;
         }
@@ -82,6 +83,33 @@ impl FoloApp {
             }
             _ => BTreeMap::new(),
         };
+    }
+
+    /// Keep manual overrides by class name, and discard predictions made with the old weights.
+    pub(super) fn refresh_play_checkpoint(&mut self, previous_classes: Vec<String>, cx: &mut Context<Self>) {
+        let Some(model) = self.play_model.as_deref().and_then(|id| self.store.model(id)) else { return };
+        self.play_model_run = model.run_id.clone();
+        self.play_thresh_import_seq += 1;
+        let thresholds = &mut self.play_thresholds;
+        if thresholds.model_global
+            || !thresholds.model_classes.is_empty()
+            || previous_classes != model.classes
+        {
+            thresholds.clear_feedback();
+        }
+        if thresholds.model_global {
+            self.play_conf =
+                recommended_conf(model, None).map(round_conf).unwrap_or(super::playground::DEFAULT_PLAY_CONF);
+        }
+        for class in std::mem::take(&mut thresholds.model_classes) {
+            thresholds.per_class.remove(&class);
+        }
+        if previous_classes != model.classes {
+            thresholds.per_class =
+                map_per_class_to_classes(&thresholds.per_class, &previous_classes, &model.classes);
+        }
+        self.play_profile.clear();
+        self.refresh_play_inference(cx);
     }
 
     pub(super) fn invalidate_for_thresholds_change(&mut self) {
@@ -118,6 +146,7 @@ impl FoloApp {
     }
 
     pub fn set_play_class_conf(&mut self, class_id: u32, conf: f32, cx: &mut Context<Self>) {
+        self.play_thresholds.model_classes.remove(&class_id);
         let val = round_conf(conf);
         self.mutate_per_class(cx, |map| {
             if map.get(&class_id).is_some_and(|&v| (v - val).abs() <= 1e-6) {
@@ -129,10 +158,12 @@ impl FoloApp {
     }
 
     pub fn clear_play_class_conf(&mut self, class_id: u32, cx: &mut Context<Self>) {
+        self.play_thresholds.model_classes.remove(&class_id);
         self.mutate_per_class(cx, |map| map.remove(&class_id).is_some());
     }
 
     pub fn reset_all_play_class_conf(&mut self, cx: &mut Context<Self>) {
+        self.play_thresholds.model_classes.clear();
         self.mutate_per_class(cx, |map| {
             let had = !map.is_empty();
             map.clear();
@@ -147,7 +178,9 @@ impl FoloApp {
             Ok(parsed) => {
                 self.play_thresholds.import_open = false;
                 let mut parts = Vec::new();
+                self.play_thresholds.model_classes.clear();
                 if let Some(g) = parsed.global_conf {
+                    self.play_thresholds.model_global = false;
                     self.play_conf = g;
                     parts.push(format!("global {}", fmt_threshold(g)));
                 }
@@ -271,8 +304,10 @@ impl FoloApp {
             if let Some(cal) = self.useful_model_calibration(&model_id) {
                 let (global, per_class) = calibration_to_overrides(&cal, &classes);
                 if let Some(g) = global {
+                    self.play_thresholds.model_global = true;
                     self.play_conf = g;
                 }
+                self.play_thresholds.model_classes = per_class.keys().copied().collect();
                 self.play_thresholds.per_class = per_class;
                 self.play_thresholds.expanded = !self.play_thresholds.per_class.is_empty();
                 let note = format!(
@@ -285,6 +320,8 @@ impl FoloApp {
                 let eval = self.store.evals.get(&model_id).and_then(|l| l.ready());
                 if let Some(best) = self.store.model(&model_id).and_then(|m| recommended_conf(m, eval)) {
                     self.play_conf = round_conf(best);
+                    self.play_thresholds.model_global = true;
+                    self.play_thresholds.model_classes.clear();
                     self.play_thresholds.per_class.clear();
                     let note = format!("Applied optimal F1 threshold ({}).", fmt_threshold(self.play_conf));
                     self.note_thresholds_applied("Opened at best F1 threshold", note, cx);
