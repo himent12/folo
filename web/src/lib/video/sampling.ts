@@ -131,53 +131,7 @@ function allocateBudgets(ranges: readonly PlannedRange[], totalBudget: number): 
   return floors;
 }
 
-function sampleUniformHoldout(
-  range: PlannedRange,
-  budget: number,
-  nextBurstId: () => number,
-  minGapSec: number,
-): SamplePoint[] {
-  if (budget <= 0) return [];
-  const startMs = Math.ceil(range.startSec * 1000);
-  const endMs = Math.max(startMs, Math.floor(range.endSec * 1000));
-  const spanMs = endMs - startMs;
-  const minGapMs = Math.max(0, Math.round(minGapSec * 1000));
-  const effectiveCount = minGapMs > 0 ? Math.min(budget, Math.floor(spanMs / minGapMs) + 1) : budget;
-
-  if (effectiveCount <= 1 || spanMs === 0) {
-    const ts = Math.round((startMs + endMs) / 2);
-    return [{
-      clip: range.clip.clip,
-      timestampMs: ts,
-      frameIndex: frameIndexFor(ts, range.clip, 0),
-      burstId: nextBurstId(),
-      isBurstStart: true,
-      splitRole: 'test',
-      representative: true,
-    }];
-  }
-
-  const out: SamplePoint[] = [];
-  let lastTs = -1;
-  for (let i = 0; i < effectiveCount; i++) {
-    const rawTs = Math.round(startMs + (i * spanMs) / (effectiveCount - 1));
-    const ts = clamp(rawTs, startMs, endMs);
-    if (ts <= lastTs) continue;
-    lastTs = ts;
-    out.push({
-      clip: range.clip.clip,
-      timestampMs: ts,
-      frameIndex: frameIndexFor(ts, range.clip, out.length),
-      burstId: nextBurstId(),
-      isBurstStart: true,
-      splitRole: 'test',
-      representative: true,
-    });
-  }
-  return out;
-}
-
-function sampleScanRange(
+function sampleRange(
   range: PlannedRange,
   budget: number,
   strideSec: number,
@@ -189,30 +143,54 @@ function sampleScanRange(
   if (budget <= 0) return [];
   const startMs = Math.ceil(range.startSec * 1000);
   const endMs = Math.max(startMs, Math.floor(range.endSec * 1000));
-  const spanSec = (endMs - startMs) / 1000;
+  const spanMs = endMs - startMs;
+  const spanSec = spanMs / 1000;
   const effStride = Math.max(0.01, strideSec, minGapSec);
   const effStep = Math.max(0.01, burstStepSec, minGapSec);
+  const out: SamplePoint[] = [];
+
+  // Suppress rounded duplicates before allocating a new independent burst or fallback frame index.
+  function append(rawMs: number, sharedBurst?: number): void {
+    const timestampMs = clamp(Math.round(rawMs), startMs, endMs);
+    const previous = out[out.length - 1];
+    if (previous && timestampMs <= previous.timestampMs) return;
+    const burstId = sharedBurst ?? nextBurstId();
+    out.push({
+      clip: range.clip.clip,
+      timestampMs,
+      frameIndex: frameIndexFor(timestampMs, range.clip, out.length),
+      burstId,
+      isBurstStart: previous?.burstId !== burstId,
+      splitRole: range.splitRole,
+      representative: range.representative,
+    });
+  }
+
+  // Both holdouts and single-burst downsampling span the whole range. Only close scan points
+  // share tracking history. Preserve the two spacing formulas' rounding at half milliseconds.
+  function evenlySpaced(): SamplePoint[] {
+    const minGapMs = Math.max(0, Math.round(minGapSec * 1000));
+    const count = minGapMs > 0 ? Math.min(budget, Math.floor(spanMs / minGapMs) + 1) : budget;
+    if (count <= 1 || spanMs === 0) {
+      append((startMs + endMs) / 2);
+      return out;
+    }
+    const stepMs = spanMs / (count - 1);
+    const sharedBurst = !range.representative && stepMs <= effStep * 1000 * 1.5 ? nextBurstId() : undefined;
+    for (let i = 0; i < count; i++) {
+      if (range.representative) append(startMs + (i * spanMs) / (count - 1));
+      else append(i === count - 1 ? endMs : startMs + i * stepMs, sharedBurst);
+    }
+    return out;
+  }
+
+  if (range.representative) return evenlySpaced();
 
   // Uniform contiguous sweep when the range fits inside its frame budget at `strideSec`.
   const uniformCount = spanSec === 0 ? 1 : Math.floor(spanSec / effStride) + 1;
   if (uniformCount <= budget) {
     const burstId = nextBurstId();
-    const out: SamplePoint[] = [];
-    let lastTs = -1;
-    for (let i = 0; i < uniformCount; i++) {
-      const ts = clamp(Math.round(startMs + i * effStride * 1000), startMs, endMs);
-      if (ts <= lastTs) continue;
-      lastTs = ts;
-      out.push({
-        clip: range.clip.clip,
-        timestampMs: ts,
-        frameIndex: frameIndexFor(ts, range.clip, out.length),
-        burstId,
-        isBurstStart: out.length === 0,
-        splitRole: range.splitRole,
-        representative: false,
-      });
-    }
+    for (let i = 0; i < uniformCount; i++) append(startMs + i * effStride * 1000, burstId);
     return out;
   }
 
@@ -228,45 +206,7 @@ function sampleScanRange(
     if (burstCount > maxNonOverlapping) burstCount = maxNonOverlapping;
   }
 
-  const out: SamplePoint[] = [];
-  let lastTs = -1;
-
-  if (burstCount === 1) {
-    const spanMs = endMs - startMs;
-    const minGapMs = Math.max(0, Math.round(minGapSec * 1000));
-    const effectiveCount = minGapMs > 0 ? Math.min(budget, Math.floor(spanMs / minGapMs) + 1) : budget;
-    if (effectiveCount <= 1 || spanMs === 0) {
-      const ts = Math.round((startMs + endMs) / 2);
-      return [{
-        clip: range.clip.clip,
-        timestampMs: ts,
-        frameIndex: frameIndexFor(ts, range.clip, 0),
-        burstId: nextBurstId(),
-        isBurstStart: true,
-        splitRole: range.splitRole,
-        representative: false,
-      }];
-    }
-    const stepMs = spanMs / (effectiveCount - 1);
-    const contiguous = stepMs <= effStep * 1000 * 1.5;
-    let burstId = nextBurstId();
-    for (let f = 0; f < effectiveCount; f++) {
-      const ts = f === effectiveCount - 1 ? endMs : clamp(Math.round(startMs + f * stepMs), startMs, endMs);
-      if (ts <= lastTs) continue;
-      if (f > 0 && !contiguous) burstId = nextBurstId();
-      lastTs = ts;
-      out.push({
-        clip: range.clip.clip,
-        timestampMs: ts,
-        frameIndex: frameIndexFor(ts, range.clip, out.length),
-        burstId,
-        isBurstStart: f === 0 || !contiguous,
-        splitRole: range.splitRole,
-        representative: false,
-      });
-    }
-    return out;
-  }
+  if (burstCount === 1) return evenlySpaced();
 
   const burstSpanMs = Math.round(burstSpanSec * 1000);
   const lastBurstStartMs = Math.max(startMs, endMs - burstSpanMs);
@@ -277,24 +217,9 @@ function sampleScanRange(
     const burstStartMs = b === burstCount - 1
       ? lastBurstStartMs
       : Math.round(startMs + (b * startSpanMs) / (burstCount - 1));
-    let burstEmitted = 0;
     for (let f = 0; f < k; f++) {
-      const rawTs = b === burstCount - 1 && f === k - 1
-        ? endMs
-        : Math.round(burstStartMs + f * effStep * 1000);
-      const ts = clamp(rawTs, startMs, endMs);
-      if (ts <= lastTs) continue;
-      lastTs = ts;
-      out.push({
-        clip: range.clip.clip,
-        timestampMs: ts,
-        frameIndex: frameIndexFor(ts, range.clip, out.length),
-        burstId,
-        isBurstStart: burstEmitted === 0,
-        splitRole: range.splitRole,
-        representative: false,
-      });
-      burstEmitted++;
+      const isLast = b === burstCount - 1 && f === k - 1;
+      append(isLast ? endMs : burstStartMs + f * effStep * 1000, burstId);
     }
   }
   return out;
@@ -420,92 +345,55 @@ export function planVideoSampling(clips: readonly ClipSpec[], config?: SamplingC
   const minBlockSec = Math.max(1, strideSec);
 
   const warnings: string[] = [];
-  const validClips: ClipSpec[] = [];
+  const groups: Record<ClipRole, ClipSpec[]> = { train: [], val: [], test: [], auto: [] };
   for (const c of clips) {
     if (!Number.isFinite(c.durationSec) || c.durationSec <= 0) {
       warnings.push(`Skipped clip "${c.clip}" with non-positive duration (${c.durationSec}).`);
       continue;
     }
-    validClips.push(c);
+    const role = c.role || 'auto';
+    if (Object.hasOwn(groups, role)) groups[role].push(c);
   }
-
-  if (validClips.length === 0) {
-    return { samples: [], representativeHoldout: [], clipRanges: [], warnings };
-  }
-
-  const explicitTrain = validClips.filter((c) => c.role === 'train');
-  const explicitVal = validClips.filter((c) => c.role === 'val');
-  const explicitTest = validClips.filter((c) => c.role === 'test');
-  const autoClips = validClips.filter((c) => !c.role || c.role === 'auto');
 
   const plannedRanges: PlannedRange[] = [];
-
-  for (const c of explicitTrain) {
-    plannedRanges.push({ clip: c, splitRole: 'train', startSec: 0, endSec: maxTimestampSec(c.durationSec), representative: false, source: 'whole_clip' });
-  }
-  for (const c of explicitVal) {
-    plannedRanges.push({ clip: c, splitRole: 'val', startSec: 0, endSec: maxTimestampSec(c.durationSec), representative: false, source: 'whole_clip' });
-  }
-  for (const c of explicitTest) {
-    plannedRanges.push({ clip: c, splitRole: 'test', startSec: 0, endSec: maxTimestampSec(c.durationSec), representative: true, source: 'whole_clip' });
+  function whole(clip: ClipSpec, splitRole: SplitRole): void {
+    plannedRanges.push({
+      clip, splitRole, startSec: 0, endSec: maxTimestampSec(clip.durationSec),
+      representative: splitRole === 'test', source: 'whole_clip',
+    });
   }
 
-  if (autoClips.length > 0) {
-    if (explicitTest.length > 0) {
-      if (explicitVal.length === 0 && autoClips.length >= 2) {
-        const valClip = autoClips[autoClips.length - 1]!;
-        for (let i = 0; i < autoClips.length - 1; i++) {
-          const c = autoClips[i]!;
-          plannedRanges.push({ clip: c, splitRole: 'train', startSec: 0, endSec: maxTimestampSec(c.durationSec), representative: false, source: 'whole_clip' });
-        }
-        plannedRanges.push({ clip: valClip, splitRole: 'val', startSec: 0, endSec: maxTimestampSec(valClip.durationSec), representative: false, source: 'whole_clip' });
-      } else if (explicitVal.length === 0 && explicitTrain.length === 0 && autoClips.length === 1) {
-        plannedRanges.push(
-          ...carveTrainValBlocks(autoClips[0]!, valFraction, guardGapSec, minBlockSec, warnings, 'because only one non-test clip was provided'),
-        );
-      } else {
-        for (const c of autoClips) {
-          const role: SplitRole = explicitVal.length === 0 && explicitTrain.length > 0 ? 'val' : 'train';
-          plannedRanges.push({ clip: c, splitRole: role, startSec: 0, endSec: maxTimestampSec(c.durationSec), representative: false, source: 'whole_clip' });
-        }
-      }
-    } else if (autoClips.length >= 3) {
-      const testClip = autoClips[autoClips.length - 1]!;
-      const valClip = autoClips[autoClips.length - 2]!;
-      for (let i = 0; i < autoClips.length - 2; i++) {
-        const c = autoClips[i]!;
-        plannedRanges.push({ clip: c, splitRole: 'train', startSec: 0, endSec: maxTimestampSec(c.durationSec), representative: false, source: 'whole_clip' });
-      }
-      plannedRanges.push({ clip: valClip, splitRole: 'val', startSec: 0, endSec: maxTimestampSec(valClip.durationSec), representative: false, source: 'whole_clip' });
-      plannedRanges.push({ clip: testClip, splitRole: 'test', startSec: 0, endSec: maxTimestampSec(testClip.durationSec), representative: true, source: 'whole_clip' });
-    } else if (autoClips.length === 2) {
-      const first = autoClips[0]!;
-      const second = autoClips[1]!;
-      if (explicitVal.length > 0) {
-        plannedRanges.push({ clip: first, splitRole: 'train', startSec: 0, endSec: maxTimestampSec(first.durationSec), representative: false, source: 'whole_clip' });
-      } else {
-        plannedRanges.push(
-          ...carveTrainValBlocks(
-            first,
-            valFraction,
-            guardGapSec,
-            minBlockSec,
-            warnings,
-            `because 2 auto clips were provided ("${second.clip}" is reserved as untouched representative test)`,
-          ),
-        );
-      }
-      plannedRanges.push({ clip: second, splitRole: 'test', startSec: 0, endSec: maxTimestampSec(second.durationSec), representative: true, source: 'whole_clip' });
-    } else {
-      const only = autoClips[0]!;
-      if (explicitTrain.length > 0) {
-        plannedRanges.push({ clip: only, splitRole: 'test', startSec: 0, endSec: maxTimestampSec(only.durationSec), representative: true, source: 'whole_clip' });
-      } else if (explicitVal.length > 0) {
-        plannedRanges.push({ clip: only, splitRole: 'train', startSec: 0, endSec: maxTimestampSec(only.durationSec), representative: false, source: 'whole_clip' });
-      } else {
-        plannedRanges.push(...carveSingleClipBlocks(only, valFraction, testFraction, guardGapSec, minBlockSec, warnings));
+  // Explicit roles always precede auto clips, in train/val/test order.
+  for (const role of ['train', 'val', 'test'] as const) {
+    for (const clip of groups[role]) whole(clip, role);
+  }
+  const { auto } = groups;
+  const hasTrain = groups.train.length > 0;
+  const hasVal = groups.val.length > 0;
+  const hasTest = groups.test.length > 0;
+
+  if (auto.length === 1 && !hasTest && !hasTrain && !hasVal) {
+    plannedRanges.push(...carveSingleClipBlocks(auto[0]!, valFraction, testFraction, guardGapSec, minBlockSec, warnings));
+  } else {
+    // Reserve the last auto clip for test if a training clip will remain.
+    const test = !hasTest && (auto.length >= 2 || hasTrain) ? auto.pop() : undefined;
+    if (auto.length >= 2) {
+      // When reserving test from 3+ auto clips we always allocate our own val clip, even with an explicit val.
+      const val = (test || !hasVal) ? auto.pop() : undefined;
+      for (const clip of auto) whole(clip, 'train');
+      if (val) whole(val, 'val');
+    } else if (auto.length === 1) {
+      const first = auto[0]!;
+      if (hasVal) whole(first, 'train');
+      else if (hasTest && hasTrain) whole(first, 'val');
+      else {
+        const reason = test
+          ? `because 2 auto clips were provided ("${test.clip}" is reserved as untouched representative test)`
+          : 'because only one non-test clip was provided';
+        plannedRanges.push(...carveTrainValBlocks(first, valFraction, guardGapSec, minBlockSec, warnings, reason));
       }
     }
+    if (test) whole(test, 'test');
   }
 
   const holdoutRanges = plannedRanges.filter((r) => r.representative);
@@ -517,30 +405,23 @@ export function planVideoSampling(clips: readonly ClipSpec[], config?: SamplingC
       ? Math.min(representativeTestBudget, Math.max(1, Math.floor(maxSamples / 2)))
       : Math.min(representativeTestBudget, maxSamples))
     : 0;
-  const holdoutBudgets = allocateBudgets(holdoutRanges, holdoutBudget);
-
   let burstSeq = 0;
   const nextBurstId = () => burstSeq++;
-
   const rangeSampleCounts = new Map<PlannedRange, number>();
-  const scanBudgets = allocateBudgets(scanRanges, Math.max(0, maxSamples - holdoutBudget));
-  const samples: SamplePoint[] = [];
 
-  for (let i = 0; i < scanRanges.length; i++) {
-    const r = scanRanges[i]!;
-    const pts = sampleScanRange(r, scanBudgets[i]!, strideSec, burstFrames, burstStepSec, minGapSameClipSec, nextBurstId);
-    rangeSampleCounts.set(r, pts.length);
-    samples.push(...pts);
+  function sampleRanges(ranges: PlannedRange[], budget: number): SamplePoint[] {
+    const budgets = allocateBudgets(ranges, budget);
+    const points: SamplePoint[] = [];
+    for (const [i, range] of ranges.entries()) {
+      const pts = sampleRange(range, budgets[i]!, strideSec, burstFrames, burstStepSec, minGapSameClipSec, nextBurstId);
+      rangeSampleCounts.set(range, pts.length);
+      points.push(...pts);
+    }
+    return points;
   }
 
-  const representativeHoldout: SamplePoint[] = [];
-  for (let i = 0; i < holdoutRanges.length; i++) {
-    const r = holdoutRanges[i]!;
-    const pts = sampleUniformHoldout(r, holdoutBudgets[i]!, nextBurstId, minGapSameClipSec);
-    rangeSampleCounts.set(r, pts.length);
-    representativeHoldout.push(...pts);
-  }
-
+  const samples = sampleRanges(scanRanges, Math.max(0, maxSamples - holdoutBudget));
+  const representativeHoldout = sampleRanges(holdoutRanges, holdoutBudget);
   const clipRanges: ClipTimeRange[] = plannedRanges.map((r) => ({
     clip: r.clip.clip,
     splitRole: r.splitRole,

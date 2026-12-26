@@ -14,7 +14,7 @@ import { addClasses } from '$lib/ui/ClassChips';
 import { toast } from '$lib/ui/toast';
 import { DEFAULT_DHASH_THRESHOLD } from '$lib/video/dhash';
 import {
-  ReservedTestUploadConflictError, uploadVideoSelectionToJob, type UploadVideoSelectionResult,
+  partitionIncompleteUpload, ReservedTestUploadConflictError, uploadVideoSelectionToJob, type UploadVideoSelectionResult,
 } from '$lib/video/handoff';
 import { DEFAULT_REVIEW_BUDGET } from '$lib/video/ranking';
 import { DEFAULT_SAMPLING_CONFIG, type ClipRole } from '$lib/video/sampling';
@@ -31,7 +31,7 @@ import {
 import { consumePendingVideoHandoff } from './handoffStore';
 import {
   clampFloat, clampInt, createDemoLoopedStressClip, createDemoThreeClips, hasVideoFeature, isAbort, NONE_OPTION,
-  partitionIncompleteUpload, suggestVideoJobName, VIDEO_RANDOM_HOLDOUT_GUARD_FEATURE, videoFeatureState,
+  suggestVideoJobName, VIDEO_RANDOM_HOLDOUT_GUARD_FEATURE, videoFeatureState,
   type ClipEntry, type PartialUploadRecovery, type ReasonFilter, type RuntimeChoice, type ScanModelMeta,
   type SplitFilter, type VideoStep,
 } from './helpers';
@@ -170,15 +170,10 @@ export function createVideoActiveLearningState() {
     const res = scanResult.get();
     if (!res) return [];
     const seen = new Set<string>();
-    const out: string[] = [];
-    for (const f of [...res.selectedFrames, ...res.representativeFrames]) {
-      const c = f.candidate.clip;
-      if (c && !seen.has(c)) {
-        seen.add(c);
-        out.push(c);
-      }
+    for (const { candidate } of [...res.selectedFrames, ...res.representativeFrames]) {
+      if (candidate.clip) seen.add(candidate.clip);
     }
-    return out;
+    return [...seen];
   });
 
   const filteredHardFrames = computed<SelectedVideoFrame[]>(() => {
@@ -254,87 +249,53 @@ export function createVideoActiveLearningState() {
     modelList: readonly Model[] | undefined,
     dsList: readonly { id: string; classes: readonly string[] }[] | undefined,
   ): void {
-    const hasModels = !!modelList && modelList.length > 0;
-    const hasDatasets = !!dsList && dsList.length > 0;
-    const curDs = hasDatasets ? dsList.find((d) => d.id === step34.evalDatasetId.peek()) ?? null : null;
-    const curBefore = hasModels ? modelList.find((m) => m.id === step34.evalBeforeModelId.peek()) ?? null : null;
-    const curAfter = hasModels ? modelList.find((m) => m.id === step34.evalAfterModelId.peek()) ?? null : null;
-
-    if (hasModels && hasDatasets) {
-      let chosenDs = curDs;
-      let chosenBefore = curBefore;
-
-      if (!chosenDs && !chosenBefore) {
-        const exported = step34.exportedDataset.peek();
-        const exportedInList = exported ? dsList.find((d) => d.id === exported.id) ?? null : null;
-        const primary = modelList.find((m) => m.id === primaryModelId.peek()) ?? null;
-        if (exportedInList) {
-          chosenDs = exportedInList;
-          chosenBefore = (primary && classesMatchExactOrder(exportedInList.classes, primary.classes) ? primary : null)
-            ?? modelList.find((m) => classesMatchExactOrder(exportedInList.classes, m.classes))
-            ?? primary
-            ?? modelList[0]!;
-        } else if (primary) {
-          const matchForPrimary = dsList.find((d) => classesMatchExactOrder(d.classes, primary.classes)) ?? null;
-          if (matchForPrimary) {
-            chosenDs = matchForPrimary;
-            chosenBefore = primary;
-          }
-        }
-        if (!chosenDs || !chosenBefore) {
-          outer: for (const ds of dsList) {
-            for (const m of modelList) {
-              if (classesMatchExactOrder(ds.classes, m.classes)) {
-                chosenDs = ds;
-                chosenBefore = m;
-                break outer;
-              }
-            }
-          }
-        }
-        chosenDs ??= dsList[0]!;
-        chosenBefore ??= primary ?? modelList[0]!;
-      } else if (!chosenDs && chosenBefore) {
-        const exported = step34.exportedDataset.peek();
-        chosenDs = (exported ? dsList.find((d) => d.id === exported.id) : undefined)
-          ?? dsList.find((d) => classesMatchExactOrder(d.classes, chosenBefore!.classes))
-          ?? dsList[0]!;
-      } else if (chosenDs && !chosenBefore) {
-        const primary = modelList.find((m) => m.id === primaryModelId.peek()) ?? null;
-        chosenBefore = (primary && classesMatchExactOrder(chosenDs.classes, primary.classes) ? primary : null)
-          ?? modelList.find((m) => classesMatchExactOrder(chosenDs!.classes, m.classes))
-          ?? primary
-          ?? modelList[0]!;
-      }
-
-      if (step34.evalDatasetId.peek() !== chosenDs!.id) step34.evalDatasetId.set(chosenDs!.id);
-      if (step34.evalBeforeModelId.peek() !== chosenBefore!.id) {
-        step34.evalBeforeModelId.set(chosenBefore!.id);
-        step34.evalImgsz.set(chosenBefore!.imgsz);
-      }
-      if (!curAfter) {
-        const after = modelList.find((m) => m.id !== chosenBefore!.id && classesMatchExactOrder(chosenDs!.classes, m.classes))
-          ?? modelList.find((m) => m.id !== chosenBefore!.id && classesMatchExactOrder(chosenBefore!.classes, m.classes))
-          ?? chosenBefore!;
-        step34.evalAfterModelId.set(after.id);
-      }
+    let ds = dsList?.find((d) => d.id === step34.evalDatasetId.peek());
+    if (!modelList?.length) {
+      if (dsList?.length && !ds && !models.loading) step34.evalDatasetId.set(step34.exportedDataset.peek()?.id ?? dsList[0]!.id);
       return;
     }
+    if (!dsList?.length && datasets.loading) return;
 
-    if (hasDatasets && !curDs && !models.loading) {
-      step34.evalDatasetId.set(step34.exportedDataset.peek()?.id ?? dsList[0]!.id);
+    let before = modelList.find((m) => m.id === step34.evalBeforeModelId.peek());
+    const primary = before ? undefined : modelList.find((m) => m.id === primaryModelId.peek());
+    const matchingModel = (classes: readonly string[], excludeId?: string) =>
+      modelList.find((m) => m.id !== excludeId && classesMatchExactOrder(classes, m.classes));
+
+    if (dsList?.length && !ds) {
+      // Prefer the job's export, then a dataset for the selected baseline or primary model.
+      const exported = step34.exportedDataset.peek();
+      if (exported) ds = dsList.find((d) => d.id === exported.id);
+      const preferred = before ?? primary;
+      if (!ds && preferred) ds = dsList.find((d) => classesMatchExactOrder(d.classes, preferred.classes));
+      if (!ds && !before) {
+        for (const candidate of dsList) {
+          before = matchingModel(candidate.classes);
+          if (before) {
+            ds = candidate;
+            break;
+          }
+        }
+      }
+      if (!ds) {
+        ds = dsList[0]!;
+        before ??= primary ?? modelList[0]!;
+      }
+      step34.evalDatasetId.set(ds.id);
     }
-    if (hasModels && !datasets.loading) {
-      if (!curBefore) {
-        const before = modelList.find((m) => m.id === primaryModelId.peek()) ?? modelList[0]!;
-        step34.evalBeforeModelId.set(before.id);
-        step34.evalImgsz.set(before.imgsz);
-      }
-      const before = modelList.find((m) => m.id === step34.evalBeforeModelId.peek()) ?? modelList[0]!;
-      if (!curAfter) {
-        const after = modelList.find((m) => m.id !== before.id && classesMatchExactOrder(before.classes, m.classes)) ?? before;
-        step34.evalAfterModelId.set(after.id);
-      }
+
+    if (!before && ds && (!primary || !classesMatchExactOrder(ds.classes, primary.classes))) {
+      before = matchingModel(ds.classes);
+    }
+    before ??= primary ?? modelList[0]!;
+    if (step34.evalBeforeModelId.peek() !== before.id) {
+      step34.evalBeforeModelId.set(before.id);
+      step34.evalImgsz.set(before.imgsz);
+    }
+    if (!modelList.some((m) => m.id === step34.evalAfterModelId.peek())) {
+      const after = (ds && matchingModel(ds.classes, before.id))
+        ?? matchingModel(before.classes, before.id)
+        ?? before;
+      step34.evalAfterModelId.set(after.id);
     }
   }
 
@@ -438,6 +399,17 @@ export function createVideoActiveLearningState() {
     if (scanTimer !== null) { clearInterval(scanTimer); scanTimer = null; }
   }
 
+  function resetQueue(): void {
+    excludedIds.set(new Set());
+    clipFilter.set('');
+    reasonFilter.set('all');
+    splitFilter.set('all');
+    uploadConflict.set(null);
+    uploadPartial.set(null);
+    uploadError.set(null);
+    uploadResult.set(null);
+  }
+
   function resetServerBoundState(): void {
     workflowGen++;
     scanGen++;
@@ -455,17 +427,10 @@ export function createVideoActiveLearningState() {
     scanModelMeta.set({ modelId: null, modelName: null, modelClasses: [], compareModelId: null, compareModelName: null });
     primaryModelId.set('');
     compareModelId.set(NONE_OPTION);
-    excludedIds.set(new Set());
-    clipFilter.set('');
-    reasonFilter.set('all');
-    splitFilter.set('all');
     uploadExistingJobId.set('');
     uploading.set(false);
     uploadProgress.set(null);
-    uploadError.set(null);
-    uploadConflict.set(null);
-    uploadPartial.set(null);
-    uploadResult.set(null);
+    resetQueue();
     step34.resetAllStep34();
   }
 
@@ -678,14 +643,7 @@ export function createVideoActiveLearningState() {
         compareModelId: compareDetector ? compare!.id : null,
         compareModelName: compareDetector ? compare!.name : null,
       });
-      excludedIds.set(new Set());
-      clipFilter.set('');
-      reasonFilter.set('all');
-      splitFilter.set('all');
-      uploadConflict.set(null);
-      uploadPartial.set(null);
-      uploadError.set(null);
-      uploadResult.set(null);
+      resetQueue();
       if (!uploadJobName.peek().trim()) uploadJobName.set(suggestVideoJobName(ready[0]?.clip));
       if (!classesEditedByUser) uploadClasses.set([...primary.classes]);
       step34.exportGuardGapSec.set(gapVal);

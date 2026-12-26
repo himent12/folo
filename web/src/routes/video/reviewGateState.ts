@@ -43,12 +43,38 @@ const PREVIEW_DEBOUNCE_MS = 160;
 
 /** Creates the Step 3 and Step 4 reactive controller with strict job, generation, and connection isolation. */
 export function createReviewAndEvalState(deps: ReviewGateDeps) {
-  let jobAbort: AbortController | null = null;
-  let previewAbort: AbortController | null = null;
+  // Each operation has one owner. A late completion must never clear a newer request's busy flag.
+  function requestSlot(error: Signal<unknown>, loading?: Signal<boolean>) {
+    let owner: AbortController | null = null;
+    function abort() {
+      owner?.abort();
+      owner = null;
+    }
+    function start(tok: WorkflowToken) {
+      abort();
+      const ctrl = new AbortController();
+      owner = ctrl;
+      loading?.set(true);
+      error.set(null);
+      function finish() {
+        if (owner !== ctrl) return;
+        owner = null;
+        if (loading && deps.isAlive()) loading.set(false);
+      }
+      return {
+        signal: ctrl.signal,
+        current: () => deps.isCurrent(tok) && owner === ctrl,
+        finish,
+        cancel() {
+          ctrl.abort();
+          finish();
+        },
+      };
+    }
+    return { start, abort };
+  }
+
   let previewTimer: ReturnType<typeof setTimeout> | null = null;
-  let exportAbort: AbortController | null = null;
-  let runWatchAbort: AbortController | null = null;
-  let evalAbort: AbortController | null = null;
   let runLaunchSeq = 0;
   let stopSeq = 0;
   let exportSeq = 0;
@@ -150,35 +176,47 @@ export function createReviewAndEvalState(deps: ReviewGateDeps) {
     return `Cannot run /api/val: dataset "${ds.name}" has classes ${formatClassListPreview(ds.classes)}, but ${issues.join(' and ')} (server requires identical class names in the same order).`;
   });
 
+  const jobs = requestSlot(jobError, jobLoading);
+  const previews = requestSlot(previewError, previewLoading);
+  const datasetExports = requestSlot(exportError, exporting);
+  const runWatches = requestSlot(runWatchError);
+  const evaluations = requestSlot(evalError, evaluating);
+
   function clearPreviewTimer(): void {
     if (previewTimer !== null) { clearTimeout(previewTimer); previewTimer = null; }
   }
 
-  function clearJobScopedState(): void {
-    jobAbort?.abort(); jobAbort = null;
-    previewAbort?.abort(); previewAbort = null;
-    exportAbort?.abort(); exportAbort = null;
-    clearPreviewTimer();
+  function clearJobCounts(): void {
     activeJob.set(null);
-    jobLoading.set(false);
-    jobError.set(null);
     unreviewedTotal.set(0);
     unreviewedTestImages.set([]);
     reservedTestTotal.set(0);
+  }
+
+  function clearExportedDataset(): void {
+    exportedDataset.set(null);
+    exportedForJobId.set(null);
+  }
+
+  function clearJobScopedState(): void {
+    jobs.abort();
+    previews.abort();
+    datasetExports.abort();
+    clearPreviewTimer();
+    clearJobCounts();
+    jobLoading.set(false);
+    jobError.set(null);
     splitPreview.set(null);
     previewLoading.set(false);
     previewError.set(null);
     exportDatasetName.set('');
     exportError.set(null);
     exporting.set(false);
-    exportedDataset.set(null);
-    exportedForJobId.set(null);
+    clearExportedDataset();
     fineTuneRunName.set('');
     startRunError.set(null);
     allowRandomDiscardHoldout.set(false);
-    confirmFineTuneOpen.set(false);
-    pendingTrainConfig.set(null);
-    pendingLaunchContext.set(null);
+    cancelFineTuneConfirmation();
   }
 
   // Switching back to Temporal blocks re-locks the Random holdout retirement acknowledgment.
@@ -191,7 +229,7 @@ export function createReviewAndEvalState(deps: ReviewGateDeps) {
   // Effect A: Load active labeling job, full unreviewed + reserved-test counts, and job-scoped exported dataset.
   effect(() => {
     const jobId = activeJobId.get().trim();
-    const tick = jobRefreshTick.get();
+    jobRefreshTick.get();
     const epoch = hub.epoch;
     const confirmed = deps.videoSplitsConfirmed.get();
     if (epoch !== lastJobEffectEpoch) {
@@ -210,34 +248,24 @@ export function createReviewAndEvalState(deps: ReviewGateDeps) {
 
     if (!jobId || !confirmed) {
       untrack(() => {
-        jobAbort?.abort(); jobAbort = null;
+        jobs.abort();
         jobLoading.set(false);
-        activeJob.set(null);
+        clearJobCounts();
         jobError.set(null);
-        unreviewedTotal.set(0);
-        unreviewedTestImages.set([]);
-        reservedTestTotal.set(0);
-        exportedDataset.set(null);
-        exportedForJobId.set(null);
+        clearExportedDataset();
       });
       return;
     }
 
-    void tick;
     const tok = deps.captureToken();
     const snapExportSeq = exportSeq;
-    jobAbort?.abort();
-    const ctrl = new AbortController();
-    jobAbort = ctrl;
-    untrack(() => {
-      jobLoading.set(true);
-      jobError.set(null);
-    });
+    const request = jobs.start(tok);
+    const currentJob = () => request.current() && activeJobId.peek().trim() === jobId;
 
     void (async () => {
       try {
-        const job = await tok.api.labelJob(jobId, ctrl.signal);
-        if (!deps.isCurrent(tok) || jobAbort !== ctrl || activeJobId.peek().trim() !== jobId) return;
+        const job = await tok.api.labelJob(jobId, request.signal);
+        if (!currentJob()) return;
         activeJob.set(job);
         if (!exportDatasetName.peek().trim()) exportDatasetName.set(job.name);
 
@@ -248,8 +276,8 @@ export function createReviewAndEvalState(deps: ReviewGateDeps) {
         let reservedCount = 0;
         let offset = 0;
         for (;;) {
-          const page = await tok.api.labelImages(jobId, { offset, limit: 1000 }, ctrl.signal);
-          if (!deps.isCurrent(tok) || jobAbort !== ctrl || activeJobId.peek().trim() !== jobId) return;
+          const page = await tok.api.labelImages(jobId, { offset, limit: 1000 }, request.signal);
+          if (!currentJob()) return;
           for (const im of page.images) {
             const isTest = im.provenance?.split_hint === 'test';
             if (isTest) reservedCount++;
@@ -271,13 +299,8 @@ export function createReviewAndEvalState(deps: ReviewGateDeps) {
           && (exportedForJobId.peek() !== jobId || exportedDataset.peek()?.id !== job.dataset_id)
         ) {
           const known = deps.datasets.data?.find((d) => d.id === job.dataset_id)
-            ?? await tok.api.dataset(job.dataset_id, ctrl.signal).catch(() => null);
-          if (
-            !deps.isCurrent(tok)
-            || jobAbort !== ctrl
-            || activeJobId.peek().trim() !== jobId
-            || snapExportSeq !== exportSeq
-          ) return;
+            ?? await tok.api.dataset(job.dataset_id, request.signal).catch(() => null);
+          if (!currentJob() || snapExportSeq !== exportSeq) return;
           if (known && (exportedForJobId.peek() !== jobId || exportedDataset.peek()?.id !== known.id)) {
             exportedDataset.set(known);
             exportedForJobId.set(jobId);
@@ -286,50 +309,42 @@ export function createReviewAndEvalState(deps: ReviewGateDeps) {
           }
         }
       } catch (err) {
-        if (!deps.isCurrent(tok) || jobAbort !== ctrl || isAbort(err)) return;
+        if (!request.current() || isAbort(err)) return;
         jobError.set(err);
-        activeJob.set(null);
-        unreviewedTotal.set(0);
-        unreviewedTestImages.set([]);
-        reservedTestTotal.set(0);
-        if (snapExportSeq === exportSeq) {
-          exportedDataset.set(null);
-          exportedForJobId.set(null);
-        }
+        clearJobCounts();
+        if (snapExportSeq === exportSeq) clearExportedDataset();
       } finally {
-        if (jobAbort === ctrl) {
-          jobAbort = null;
-          if (deps.isAlive()) jobLoading.set(false);
-        }
+        request.finish();
       }
     })();
 
-    return () => {
-      ctrl.abort();
-      if (jobAbort === ctrl) {
-        jobAbort = null;
-        if (deps.isAlive()) jobLoading.set(false);
-      }
-    };
+    return request.cancel;
   });
+
+  function splitOptions(splitStrategy: LabelSplitStrategy) {
+    const guardGapSec = clampFloat(exportGuardGapSec.get(), 0, 300, 15);
+    return {
+      splitStrategy,
+      valFraction: Number(exportValFraction.get()),
+      reviewedOnly: exportReviewedOnly.get(),
+      guardGapSec: splitStrategy === 'temporal_blocks' ? guardGapSec : undefined,
+      dedupDhashDistance: clampInt(exportDedupDhash.get(), 0, 64, DEFAULT_DHASH_THRESHOLD),
+      dedupLocalLuma: exportDedupLocalLuma.get(),
+    };
+  }
 
   // Effect B: Split preview loader (debounced only when numeric fields change on the same job).
   effect(() => {
     const jobId = activeJobId.get().trim();
-    const strategy = exportSplitStrategy.get();
-    const valFrac = Number(exportValFraction.get());
-    const gapSec = clampFloat(exportGuardGapSec.get(), 0, 300, 15);
-    const dhashDist = clampInt(exportDedupDhash.get(), 0, 64, DEFAULT_DHASH_THRESHOLD);
-    const localLuma = exportDedupLocalLuma.get();
-    const reviewedOnly = exportReviewedOnly.get();
+    const options = splitOptions(exportSplitStrategy.get());
     const tick = jobRefreshTick.get();
     const epoch = hub.epoch;
     const confirmed = deps.videoSplitsConfirmed.get();
-    if (epoch !== lastPreviewEffectEpoch) {
+    if (epoch !== lastPreviewEffectEpoch || !jobId || !confirmed) {
       lastPreviewEffectEpoch = epoch;
       untrack(() => {
         clearPreviewTimer();
-        previewAbort?.abort(); previewAbort = null;
+        previews.abort();
         previewLoading.set(false);
         previewError.set(null);
         splitPreview.set(null);
@@ -337,55 +352,27 @@ export function createReviewAndEvalState(deps: ReviewGateDeps) {
       return;
     }
 
-    if (!jobId || !confirmed) {
-      untrack(() => {
-        clearPreviewTimer();
-        previewAbort?.abort(); previewAbort = null;
-        previewLoading.set(false);
-        previewError.set(null);
-        splitPreview.set(null);
-      });
-      return;
-    }
-
-    const staticKey = `${epoch}:${jobId}:${tick}:${strategy}:${valFrac}:${localLuma}:${reviewedOnly}`;
+    const { splitStrategy, valFraction, dedupLocalLuma, reviewedOnly } = options;
+    const staticKey = `${epoch}:${jobId}:${tick}:${splitStrategy}:${valFraction}:${dedupLocalLuma}:${reviewedOnly}`;
     const debounce = staticKey === lastPreviewStaticKey;
     lastPreviewStaticKey = staticKey;
 
     const tok = deps.captureToken();
     clearPreviewTimer();
-    previewAbort?.abort();
-    const ctrl = new AbortController();
-    previewAbort = ctrl;
-    untrack(() => {
-      previewLoading.set(true);
-      previewError.set(null);
-    });
+    const request = previews.start(tok);
 
-    const req = buildVideoDatasetRequest({
-      valFraction: valFrac,
-      reviewedOnly,
-      splitStrategy: strategy,
-      ...(strategy === 'temporal_blocks' ? { guardGapSec: gapSec } : {}),
-      dedupDhashDistance: dhashDist,
-      dedupLocalLuma: localLuma,
-    });
+    const req = buildVideoDatasetRequest(options);
 
     const runPreview = () => {
       previewTimer = null;
-      void tok.api.previewLabelDataset(jobId, req, ctrl.signal).then((preview) => {
-        if (!deps.isCurrent(tok) || previewAbort !== ctrl || activeJobId.peek().trim() !== jobId) return;
+      void tok.api.previewLabelDataset(jobId, req, request.signal).then((preview) => {
+        if (!request.current() || activeJobId.peek().trim() !== jobId) return;
         splitPreview.set(preview);
       }, (err) => {
-        if (!deps.isCurrent(tok) || previewAbort !== ctrl || isAbort(err)) return;
+        if (!request.current() || isAbort(err)) return;
         previewError.set(err);
         splitPreview.set(null);
-      }).finally(() => {
-        if (previewAbort === ctrl) {
-          previewAbort = null;
-          if (deps.isAlive()) previewLoading.set(false);
-        }
-      });
+      }).finally(request.finish);
     };
 
     if (debounce) previewTimer = setTimeout(runPreview, PREVIEW_DEBOUNCE_MS);
@@ -393,11 +380,7 @@ export function createReviewAndEvalState(deps: ReviewGateDeps) {
 
     return () => {
       clearPreviewTimer();
-      ctrl.abort();
-      if (previewAbort === ctrl) {
-        previewAbort = null;
-        if (deps.isAlive()) previewLoading.set(false);
-      }
+      request.cancel();
     };
   });
 
@@ -417,11 +400,8 @@ export function createReviewAndEvalState(deps: ReviewGateDeps) {
     if (!jobId) return;
 
     const tok = deps.captureToken();
-    exportAbort?.abort();
-    const ctrl = new AbortController();
-    exportAbort = ctrl;
-    exporting.set(true);
-    exportError.set(null);
+    const request = datasetExports.start(tok);
+    const currentJob = () => request.current() && activeJobId.peek().trim() === jobId;
     try {
       const strategy = exportSplitStrategy.peek();
       if (strategy === 'random' && !allowRandomDiscardHoldout.peek()) {
@@ -430,8 +410,8 @@ export function createReviewAndEvalState(deps: ReviewGateDeps) {
         let liveReserved = 0;
         let offset = 0;
         for (;;) {
-          const page = await tok.api.labelImages(jobId, { offset, limit: 1000 }, ctrl.signal);
-          if (!deps.isCurrent(tok) || exportAbort !== ctrl || activeJobId.peek().trim() !== jobId) return;
+          const page = await tok.api.labelImages(jobId, { offset, limit: 1000 }, request.signal);
+          if (!currentJob()) return;
           for (const im of page.images) {
             if (im.provenance?.split_hint === 'test') liveReserved++;
           }
@@ -448,16 +428,11 @@ export function createReviewAndEvalState(deps: ReviewGateDeps) {
       }
       const req = buildVideoDatasetRequest({
         name: exportDatasetName.peek().trim() || undefined,
-        valFraction: Number(exportValFraction.peek()),
-        reviewedOnly: exportReviewedOnly.peek(),
-        splitStrategy: strategy,
-        ...(strategy === 'temporal_blocks' ? { guardGapSec: clampFloat(exportGuardGapSec.peek(), 0, 300, 15) } : {}),
-        dedupDhashDistance: clampInt(exportDedupDhash.peek(), 0, 64, DEFAULT_DHASH_THRESHOLD),
-        dedupLocalLuma: exportDedupLocalLuma.peek(),
+        ...untrack(() => splitOptions(strategy)),
         refuseDiscardingTestHoldout: strategy === 'random' && !allowRandomDiscardHoldout.peek(),
       });
-      const out = await exportReviewedVideoDataset(tok.api, jobId, req, ctrl.signal);
-      if (!deps.isCurrent(tok) || exportAbort !== ctrl || activeJobId.peek().trim() !== jobId) return;
+      const out = await exportReviewedVideoDataset(tok.api, jobId, req, request.signal);
+      if (!currentJob()) return;
       exportSeq++;
       exportedDataset.set(out.dataset);
       exportedForJobId.set(jobId);
@@ -470,7 +445,7 @@ export function createReviewAndEvalState(deps: ReviewGateDeps) {
       void deps.datasets.refresh();
       toast.success('Reviewed dataset exported', `${out.dataset.name} (${out.preview.train_images} train · ${out.preview.val_images} val · ${out.preview.test_images} test)`);
     } catch (err) {
-      if (!deps.isCurrent(tok) || exportAbort !== ctrl || isAbort(err)) return;
+      if (!request.current() || isAbort(err)) return;
       if (err instanceof UnreviewedTestHoldoutError) {
         unreviewedTestImages.set([...err.unreviewedTestImages]);
       } else if (err instanceof Error && /random split would discard the test holdout/i.test(err.message)) {
@@ -478,10 +453,7 @@ export function createReviewAndEvalState(deps: ReviewGateDeps) {
       }
       exportError.set(err);
     } finally {
-      if (exportAbort === ctrl) {
-        exportAbort = null;
-        if (deps.isAlive()) exporting.set(false);
-      }
+      request.finish();
     }
   }
 
@@ -524,17 +496,14 @@ export function createReviewAndEvalState(deps: ReviewGateDeps) {
   }
 
   function watchTrainingRun(runId: string, launchCtx: LaunchedRunContext, tok: WorkflowToken): void {
-    runWatchAbort?.abort();
-    const ctrl = new AbortController();
-    runWatchAbort = ctrl;
-    runWatchError.set(null);
+    const request = runWatches.start(tok);
     void waitForTrainingRun(tok.api, runId, {
-      signal: ctrl.signal,
+      signal: request.signal,
       pollIntervalMs: 400,
-      onUpdate: (r) => { if (deps.isCurrent(tok) && runWatchAbort === ctrl) activeRun.set(r); },
+      onUpdate: (r) => { if (request.current()) activeRun.set(r); },
     }).then((finalRun) => {
-      if (!deps.isCurrent(tok) || runWatchAbort !== ctrl) return;
-      runWatchAbort = null;
+      if (!request.current()) return;
+      request.finish();
       runWatchError.set(null);
       activeRun.set(finalRun);
       runsChanged();
@@ -549,8 +518,8 @@ export function createReviewAndEvalState(deps: ReviewGateDeps) {
         }
       }
     }, (err) => {
-      if (!deps.isCurrent(tok) || runWatchAbort !== ctrl || isAbort(err)) return;
-      runWatchAbort = null;
+      if (!request.current() || isAbort(err)) return;
+      request.finish();
       runWatchError.set(err);
     });
   }
@@ -572,9 +541,7 @@ export function createReviewAndEvalState(deps: ReviewGateDeps) {
     if (!cfg || !launchCtx || startingRun.peek()) return;
     const tok = deps.captureToken();
     const launchId = ++runLaunchSeq;
-    confirmFineTuneOpen.set(false);
-    pendingTrainConfig.set(null);
-    pendingLaunchContext.set(null);
+    cancelFineTuneConfirmation();
     startingRun.set(true);
     startRunError.set(null);
     try {
@@ -595,8 +562,7 @@ export function createReviewAndEvalState(deps: ReviewGateDeps) {
   }
 
   function openRunEvaluation(): void {
-    evalAbort?.abort();
-    evalAbort = null;
+    evaluations.abort();
     evaluating.set(false);
     const ctx = launchedRunContext.peek();
     const run = activeRun.peek();
@@ -642,11 +608,7 @@ export function createReviewAndEvalState(deps: ReviewGateDeps) {
     }
 
     const tok = deps.captureToken();
-    evalAbort?.abort();
-    const ctrl = new AbortController();
-    evalAbort = ctrl;
-    evaluating.set(true);
-    evalError.set(null);
+    const request = evaluations.start(tok);
     try {
       const splitChoice = evalSplit.peek();
       const res = await evaluateBeforeAfterModels(tok.api, {
@@ -657,9 +619,9 @@ export function createReviewAndEvalState(deps: ReviewGateDeps) {
         imgsz: clampInt(evalImgsz.peek(), 32, 2048, 640),
         conf: clampFloat(evalConf.peek(), 0.0001, 0.99, 0.001),
         iou: clampFloat(evalIou.peek(), 0.05, 0.99, 0.7),
-        signal: ctrl.signal,
+        signal: request.signal,
       });
-      if (!deps.isCurrent(tok) || evalAbort !== ctrl) return;
+      if (!request.current()) return;
       const dsObj = deps.datasets.data?.find((d) => d.id === dsId);
       evalResult.set(res);
       evalResultContext.set({
@@ -671,13 +633,10 @@ export function createReviewAndEvalState(deps: ReviewGateDeps) {
         afterModelName: res.afterSnapshot.modelName,
       });
     } catch (err) {
-      if (!deps.isCurrent(tok) || evalAbort !== ctrl || isAbort(err)) return;
+      if (!request.current() || isAbort(err)) return;
       evalError.set(err);
     } finally {
-      if (evalAbort === ctrl) {
-        evalAbort = null;
-        if (deps.isAlive()) evaluating.set(false);
-      }
+      request.finish();
     }
   }
 
@@ -686,15 +645,13 @@ export function createReviewAndEvalState(deps: ReviewGateDeps) {
     stopSeq++;
     exportSeq++;
     clearJobScopedState();
-    runWatchAbort?.abort(); runWatchAbort = null;
-    evalAbort?.abort(); evalAbort = null;
+    runWatches.abort();
+    evaluations.abort();
     lastJobKey = '';
     lastPreviewStaticKey = '';
     activeJobId.set('');
-    fineTuneRunName.set('');
     fineTuneBaseModelId.set('');
     startingRun.set(false);
-    startRunError.set(null);
     activeRun.set(null);
     launchedRunContext.set(null);
     runWatchError.set(null);
@@ -710,11 +667,11 @@ export function createReviewAndEvalState(deps: ReviewGateDeps) {
 
   function disposeStep34(): void {
     clearPreviewTimer();
-    jobAbort?.abort(); jobAbort = null;
-    previewAbort?.abort(); previewAbort = null;
-    exportAbort?.abort(); exportAbort = null;
-    runWatchAbort?.abort(); runWatchAbort = null;
-    evalAbort?.abort(); evalAbort = null;
+    jobs.abort();
+    previews.abort();
+    datasetExports.abort();
+    runWatches.abort();
+    evaluations.abort();
   }
 
   return {
