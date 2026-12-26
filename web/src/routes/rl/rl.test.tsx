@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 // End-to-end route tests for `#/rl` (FOLO Studio RL: base models, AI agent env generation, live multi-env RL runs & policies).
+import { flush, signal } from 'fw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { RlEventHandlers } from '$lib/api/client';
 import { MockApi } from '$lib/api/mock';
@@ -21,14 +22,16 @@ async function openRl(api: MockApi | 'normal', ready: string) {
 
 async function monitor(api: MockApi, run: RlRun, ready: string) {
   const closeSpy = vi.fn(), onRefresh = vi.fn();
+  const runSig = signal(run);
   let handlers: RlEventHandlers | null = null;
-  vi.spyOn(api, 'rlRunEvents').mockImplementation((_id, h) => {
+  const eventsSpy = vi.spyOn(api, 'rlRunEvents').mockImplementation((_id, h) => {
     handlers = h;
     return closeSpy;
   });
-  const { target } = openRoute('/rl', () => <LiveRunMonitor run={run} onRefresh={onRefresh} />, { api, features: [RL_FEATURE] });
+  const { target } = openRoute('/rl', () => <LiveRunMonitor run={runSig.get()} onRefresh={onRefresh} />, { api, features: [RL_FEATURE] });
   await until(() => handlers !== null, ready);
-  return { target, events: () => handlers!, closeSpy, onRefresh };
+  const setRun = (next: RlRun) => { runSig.set(next); flush(); };
+  return { target, events: () => handlers!, eventsSpy, closeSpy, onRefresh, setRun };
 }
 
 describe('FOLO Studio RL (#/rl)', () => {
@@ -459,5 +462,439 @@ describe('FOLO Studio RL (#/rl)', () => {
     expect(qa('[data-rl-tab="runs"] thead th.hide-sm', target).some((th) => textOf(th) === 'Status')).toBe(true);
     expect(rows()[0]!.children[1]!.classList.contains('hide-sm')).toBe(true);
     expect(q('.phone-status', rows()[0]!)).not.toBeNull();
+  });
+
+  it('reconciles external props.run updates without resetting SSE/iterations and closes SSE on terminal transitions', async () => {
+    const api = new MockApi('normal', 0);
+    const seed = (await api.rlRuns())[0]!;
+    const runningRun: RlRun = {
+      ...seed,
+      id: 'rlrun_ext_reconcile',
+      name: 'ext-reconcile-run',
+      status: 'running',
+      phase: 'training_rl',
+      phase_detail: 'Dyna round 1/2',
+      iteration: 0,
+      total_iterations: 3,
+      mean_return: null,
+      best_return: null,
+      env_scores: [],
+      policy_id: null,
+      error: null,
+      finished: null,
+    };
+    const mkIter = (i: number, ret: number): RlRunIteration => ({
+      iteration: i,
+      total_iterations: 3,
+      actor_loss: 0.2 / i,
+      critic_loss: 0.3 / i,
+      entropy: 0.85,
+      mean_return: ret,
+      elapsed_s: i * 1.0,
+    });
+    const metricsSpy = vi.spyOn(api, 'rlRunMetrics').mockResolvedValue({ run_id: runningRun.id, iterations: [], env_scores: [] });
+    const { target, events, eventsSpy, closeSpy, onRefresh, setRun } = await monitor(api, runningRun, 'subscribed');
+
+    // Stream two live iterations so sparklines mount
+    events().iteration?.(mkIter(1, 6.0));
+    events().iteration?.(mkIter(2, 10.5));
+    await until(() => q('.sparks', target) !== null, 'sparklines visible');
+    expect(textOf(target)).toContain('2 / 3 iterations');
+    expect(metricsSpy).toHaveBeenCalledTimes(1);
+
+    // Non-terminal external poll advances phase without tearing down SSE or wiping sparklines
+    setRun({
+      ...runningRun,
+      phase: 'evaluating',
+      phase_detail: 'Evaluating across 2 envs',
+      iteration: 2,
+      mean_return: 10.5,
+      best_return: 10.5,
+    });
+    expect(eventsSpy).toHaveBeenCalledTimes(1);
+    expect(closeSpy).not.toHaveBeenCalled();
+    expect(q('.sparks', target)).not.toBeNull();
+    expect(textOf(q('.badge', target))).toBe('Evaluating');
+    expect(textOf(q('.prog-head', target))).toContain('Evaluating across 2 envs');
+    expect(metricsSpy).toHaveBeenCalledTimes(1);
+
+    // Terminal external update (e.g. poll after missed SSE done) closes SSE, notifies parent refresh once, removes Stop, surfaces policy_id & scores
+    setRun({
+      ...runningRun,
+      status: 'done',
+      phase: 'done',
+      phase_detail: null,
+      iteration: 3,
+      mean_return: 16.4,
+      best_return: 16.4,
+      env_scores: [{ env_id: 'builtin_arena_chase', env_name: 'Arena Chase', mean_return: 16.4, episodes: 4 }],
+      policy_id: 'rlpol_ext_done',
+    });
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+    expect(eventsSpy).toHaveBeenCalledTimes(1);
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+    // Subsequent terminal snapshot must not trigger duplicate parent refreshes
+    setRun({
+      ...runningRun,
+      status: 'done',
+      phase: 'done',
+      phase_detail: null,
+      iteration: 3,
+      mean_return: 16.4,
+      best_return: 16.4,
+      env_scores: [{ env_id: 'builtin_arena_chase', env_name: 'Arena Chase', mean_return: 16.4, episodes: 4 }],
+      policy_id: 'rlpol_ext_done',
+    });
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+    expect(textOf(q('.badge', target))).toBe('Done');
+    expect(textOf(q('.prog-head', target))).toContain('Done');
+    expect(textOf(q('.prog-head', target))).not.toContain('Evaluating across 2 envs');
+    expect(qa('button', target).some((b) => textOf(b) === 'Stop')).toBe(false);
+    expect(textOf(target)).toContain('Continue RL');
+    expect(textOf(target)).toContain('Download policy.folo');
+    expect(textOf(target)).toContain('Arena Chase');
+    expect(q('.sparks', target)).not.toBeNull();
+  });
+
+  it('ignores stale external props.run snapshots without clobbering live SSE progress or terminal state', async () => {
+    const api = new MockApi('normal', 0);
+    const seed = (await api.rlRuns())[0]!;
+    const queuedRun: RlRun = {
+      ...seed,
+      id: 'rlrun_stale_guard',
+      name: 'stale-guard-run',
+      status: 'queued',
+      phase: 'queued',
+      phase_detail: 'Waiting in FIFO queue',
+      transfer: null,
+      iteration: 0,
+      total_iterations: 3,
+      mean_return: null,
+      best_return: null,
+      env_scores: [],
+      policy_id: null,
+      error: null,
+      finished: null,
+    };
+    const mkIter = (i: number, ret: number): RlRunIteration => ({
+      iteration: i,
+      total_iterations: 3,
+      actor_loss: 0.25 / i,
+      critic_loss: 0.35 / i,
+      entropy: 0.9,
+      mean_return: ret,
+      elapsed_s: i * 1.1,
+    });
+    vi.spyOn(api, 'rlRunMetrics').mockResolvedValue({ run_id: queuedRun.id, iterations: [], env_scores: [] });
+    const { target, events, eventsSpy, closeSpy, setRun } = await monitor(api, queuedRun, 'subscribed');
+
+    // Live SSE advances to running -> training_rl with 2 iterations
+    events().status?.({ status: 'running', error: null });
+    events().phase?.({
+      phase: 'training_rl',
+      detail: 'Iteration 2/3 · live',
+      transfer: { source_task: 'omni', loaded_tensors: 52, total_tensors: 56 },
+    });
+    events().iteration?.(mkIter(1, 5.5));
+    events().iteration?.(mkIter(2, 11.25));
+    await until(() => q('.sparks', target) !== null, 'live sparklines visible');
+    expect(textOf(q('.badge', target))).toBe('Training RL');
+    expect(textOf(target)).toContain('11.25');
+
+    // Stale queued poll and stale earlier-iteration running poll must not regress live SSE state or reset SSE
+    setRun({ ...queuedRun });
+    setRun({
+      ...queuedRun,
+      status: 'running',
+      phase: 'training_rl',
+      phase_detail: 'Stale iteration 1',
+      iteration: 1,
+      mean_return: 5.5,
+      best_return: 5.5,
+    });
+    expect(eventsSpy).toHaveBeenCalledTimes(1);
+    expect(closeSpy).not.toHaveBeenCalled();
+    expect(textOf(q('.badge', target))).toBe('Training RL');
+    expect(textOf(q('.prog-head', target))).toContain('Iteration 2/3 · live');
+    expect(textOf(q('.prog-head', target))).not.toContain('Stale iteration 1');
+    expect(textOf(target)).toContain('11.25');
+    expect(q('.sparks', target)).not.toBeNull();
+
+    // Live SSE finishes with policy_id; a late stale running poll must not reopen SSE or clobber terminal state
+    events().done?.({ mean_return: 15.75, best_return: 15.75, policy_id: 'rlpol_live_final' });
+    await until(() => textOf(q('.badge', target)) === 'Done', 'live done applied');
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+
+    setRun({
+      ...queuedRun,
+      status: 'running',
+      phase: 'training_rl',
+      phase_detail: 'Stale running poll',
+      iteration: 2,
+      mean_return: 11.25,
+      best_return: 11.25,
+      policy_id: null,
+    });
+    expect(eventsSpy).toHaveBeenCalledTimes(1);
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+    expect(textOf(q('.badge', target))).toBe('Done');
+    expect(qa('button', target).some((b) => textOf(b) === 'Stop')).toBe(false);
+    expect(textOf(target)).toContain('Continue RL');
+    expect(textOf(target)).toContain('15.75');
+    expect(q('.sparks', target)).not.toBeNull();
+  });
+
+  it('reconciles LiveRunMonitor when stopping a run from RlRunsTab without a stopped SSE event and surfaces late failed/policy updates', async () => {
+    const api = new MockApi('normal', 0);
+    const seed = (await api.rlRuns())[0]!;
+    let activeRun: RlRun = {
+      ...seed,
+      id: 'rlrun_runs_tab_stop',
+      name: 'runs-tab-stop-target',
+      status: 'running',
+      phase: 'training_rl',
+      phase_detail: 'Dyna round 2/2',
+      iteration: 2,
+      total_iterations: 5,
+      mean_return: 8.4,
+      best_return: 8.4,
+      env_scores: [],
+      policy_id: null,
+      error: null,
+      finished: null,
+    };
+    const closeSpy = vi.fn();
+    let handlers: RlEventHandlers | null = null;
+    const eventsSpy = vi.spyOn(api, 'rlRunEvents').mockImplementation((_id, h) => {
+      handlers = h;
+      return closeSpy;
+    });
+    vi.spyOn(api, 'rlRuns').mockImplementation(async () => [structuredClone(activeRun), structuredClone(seed)]);
+    const metricsSpy = vi.spyOn(api, 'rlRunMetrics').mockResolvedValue({ run_id: activeRun.id, iterations: [], env_scores: [] });
+    vi.spyOn(api, 'stopRlRun').mockImplementation(async (id) => {
+      expect(id).toBe(activeRun.id);
+      // Simulate server marking stopped without an SSE stopped frame arriving
+      activeRun = { ...activeRun, status: 'stopped', phase: 'stopped', phase_detail: null };
+      return structuredClone(activeRun);
+    });
+
+    const { target } = openRoute('/rl?tab=runs', () => <Rl />, { api, features: [RL_FEATURE] });
+    const mon = await until(() => q('[data-rl-run-monitor="rlrun_runs_tab_stop"]', target), 'monitor mounted for active run');
+    await until(() => handlers !== null, 'SSE subscribed');
+    handlers!.iteration?.({ iteration: 1, total_iterations: 5, actor_loss: 0.3, critic_loss: 0.4, entropy: 0.9, mean_return: 4.2, elapsed_s: 1.0 });
+    handlers!.iteration?.({ iteration: 2, total_iterations: 5, actor_loss: 0.2, critic_loss: 0.3, entropy: 0.85, mean_return: 8.4, elapsed_s: 2.0 });
+    await until(() => q('.sparks', mon) !== null, 'sparklines mounted');
+    expect(textOf(q('.badge', mon))).toBe('Training RL');
+    expect(qa('button', mon).some((b) => textOf(b) === 'Stop')).toBe(true);
+    expect(eventsSpy).toHaveBeenCalledTimes(1);
+    expect(metricsSpy).toHaveBeenCalledTimes(1);
+
+    // Click Stop in the RlRunsTab table row (outside LiveRunMonitor)
+    click(q<HTMLButtonElement>('button[aria-label="Stop runs-tab-stop-target"]', target)!);
+    await until(() => textOf(q('.badge', mon)) === 'Stopped', 'monitor reconciles to Stopped');
+    expect(qa('button', mon).some((b) => textOf(b) === 'Stop')).toBe(false);
+    expect(textOf(q('.prog-head', mon))).not.toContain('Dyna round 2/2');
+    expect(q('.sparks', mon)).not.toBeNull();
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+    expect(eventsSpy).toHaveBeenCalledTimes(1);
+    expect(metricsSpy).toHaveBeenCalledTimes(1);
+    teardownRoute();
+
+    // Also verify external failed transition, late policy_id attachment on done, and switching run IDs
+    const failedBase: RlRun = { ...activeRun, id: 'rlrun_ext_fail', status: 'running', phase: 'training_rl', error: null };
+    const api2 = new MockApi('normal', 0);
+    vi.spyOn(api2, 'rlRunMetrics').mockResolvedValue({ run_id: failedBase.id, iterations: [], env_scores: [] });
+    const m2 = await monitor(api2, failedBase, 'subscribed fail');
+    m2.setRun({ ...failedBase, status: 'failed', phase: 'failed', phase_detail: 'Diverged', error: 'Gradient exploded' });
+    expect(m2.closeSpy).toHaveBeenCalledTimes(1);
+    expect(textOf(q('.badge', m2.target))).toBe('Failed');
+    expect(textOf(m2.target)).toContain('Gradient exploded');
+    expect(qa('button', m2.target).some((b) => textOf(b) === 'Stop')).toBe(false);
+
+    // Switch props.run.id to a different run (done without policy_id), then attach policy_id externally
+    const doneNoPolicy: RlRun = {
+      ...seed,
+      id: 'rlrun_done_late_policy',
+      name: 'late-policy-run',
+      status: 'done',
+      phase: 'done',
+      phase_detail: null,
+      policy_id: null,
+      error: null,
+    };
+    m2.setRun(doneNoPolicy);
+    expect(textOf(q('.badge', m2.target))).toBe('Done');
+    expect(textOf(m2.target)).not.toContain('Gradient exploded');
+    expect(textOf(m2.target)).not.toContain('Continue RL');
+    expect(m2.eventsSpy).toHaveBeenCalledTimes(1); // terminal run does not open SSE
+
+    m2.setRun({ ...doneNoPolicy, policy_id: 'rlpol_attached_later' });
+    expect(textOf(m2.target)).toContain('Continue RL');
+    expect(textOf(m2.target)).toContain('Download policy.folo');
+
+    // Conflicting terminal snapshot must not attach error onto a done run
+    m2.setRun({ ...doneNoPolicy, status: 'failed', phase: 'failed', error: 'Conflicting error' });
+    expect(textOf(q('.badge', m2.target))).toBe('Done');
+    expect(textOf(m2.target)).not.toContain('Conflicting error');
+  });
+
+  it('guards SSE phase against regression and triggers reconcile on terminal phase events', async () => {
+    const api = new MockApi('normal', 0);
+    const seed = (await api.rlRuns())[0]!;
+    const runningRun: RlRun = {
+      ...seed,
+      id: 'rlrun_phase_guard',
+      name: 'phase-guard-run',
+      status: 'running',
+      phase: 'collecting_episodes',
+      phase_detail: 'Collecting 4 episodes/env',
+      iteration: 0,
+      total_iterations: 2,
+      mean_return: null,
+      best_return: null,
+      env_scores: [],
+      policy_id: null,
+      error: null,
+      finished: null,
+    };
+    const finishedRun: RlRun = {
+      ...runningRun,
+      status: 'done',
+      phase: 'done',
+      phase_detail: null,
+      iteration: 2,
+      mean_return: 13.5,
+      best_return: 13.5,
+      policy_id: 'rlpol_phase_reconciled',
+    };
+    const runSpy = vi.spyOn(api, 'rlRun').mockResolvedValue(finishedRun);
+    vi.spyOn(api, 'rlRunMetrics').mockResolvedValue({ run_id: runningRun.id, iterations: [], env_scores: [] });
+    const { target, events, closeSpy, onRefresh } = await monitor(api, runningRun, 'subscribed');
+
+    // In mock mode, mounting on collecting_episodes seeds adapting_dynamics as already seen, so both tier-1 and tier-2 regressions are ignored
+    events().phase?.({ phase: 'preparing_base', detail: 'Stale prep' });
+    events().phase?.({ phase: 'adapting_dynamics', detail: 'Stale adapt' });
+    expect(textOf(q('.badge', target))).toBe('Collecting episodes');
+    expect(textOf(q('.prog-head', target))).toContain('Collecting 4 episodes/env');
+
+    // Advance forward to training_rl, then ignore out-of-order regression back to collecting_episodes
+    events().phase?.({ phase: 'training_rl', detail: 'Training iter 1/2' });
+    await until(() => textOf(q('.badge', target)) === 'Training RL', 'advanced to training_rl');
+    events().phase?.({ phase: 'collecting_episodes', detail: 'Out-of-order collect' });
+    expect(textOf(q('.badge', target))).toBe('Training RL');
+    expect(textOf(q('.prog-head', target))).toContain('Training iter 1/2');
+
+    // Terminal SSE phase without a done/status event reconciles status, attaches policy_id, closes SSE, and refreshes once
+    events().phase?.({ phase: 'done', detail: 'Finalizing' });
+    await until(() => textOf(q('.badge', target)) === 'Done', 'reconciled to Done from terminal phase');
+    expect(runSpy).toHaveBeenCalledTimes(1);
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+    expect(textOf(target)).toContain('Continue RL');
+  });
+
+  it('prevents cross-session stopRun races when switching runs mid-stop and formats stop toast accurately', async () => {
+    const api = new MockApi('normal', 0);
+    const seed = (await api.rlRuns())[0]!;
+    const runA: RlRun = {
+      ...seed, id: 'rlrun_stop_a', name: 'stop-race-a', status: 'running', phase: 'training_rl',
+      phase_detail: 'Iter 1/4', iteration: 1, total_iterations: 4, policy_id: null, error: null, finished: null,
+    };
+    const runB: RlRun = {
+      ...seed, id: 'rlrun_stop_b', name: 'stop-race-b', status: 'running', phase: 'training_rl',
+      phase_detail: 'Iter 1/4', iteration: 1, total_iterations: 4, policy_id: null, error: null, finished: null,
+    };
+    const stopA = deferred<RlRun>();
+    const stopB = deferred<RlRun>();
+    vi.spyOn(api, 'rlRunMetrics').mockResolvedValue({ run_id: runA.id, iterations: [], env_scores: [] });
+    vi.spyOn(api, 'stopRlRun')
+      .mockReturnValueOnce(stopA.promise)
+      .mockReturnValueOnce(stopB.promise);
+    const { target, closeSpy, setRun } = await monitor(api, runA, 'subscribed run A');
+
+    // Click Stop on Run A, then switch to Run B and click Stop on Run B while Run A's request is still in flight
+    click(btn(target, 'Stop'));
+    expect(btn(target, 'Stop').disabled).toBe(true);
+    setRun(runB);
+    expect(btn(target, 'Stop').disabled).toBe(false);
+    click(btn(target, 'Stop'));
+    expect(btn(target, 'Stop').disabled).toBe(true);
+
+    // Resolving Run A's stop must not clobber Run B's running status or clear Run B's stopping spinner
+    stopA.resolve({ ...runA, status: 'stopped', phase: 'stopped', phase_detail: null });
+    await flushMicro();
+    expect(textOf(q('.badge', target))).toBe('Training RL');
+    expect(btn(target, 'Stop').disabled).toBe(true);
+    expect(toast.items.some((t) => String(t.title).includes('Stopped stop-race-a.'))).toBe(true);
+
+    // Resolving Run B's stop reconciles Run B cleanly and closes its stream
+    stopB.resolve({ ...runB, status: 'stopped', phase: 'stopped', phase_detail: null });
+    await until(() => textOf(q('.badge', target)) === 'Stopped', 'run B reconciled to Stopped');
+    expect(qa('button', target).some((b) => textOf(b) === 'Stop')).toBe(false);
+    expect(closeSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('backfills missed terminal iteration metrics into KPIs after SSE done and handles A -> B -> A switching + post-close SSE frames', async () => {
+    const api = new MockApi('normal', 0);
+    const seed = (await api.rlRuns())[0]!;
+    const runA: RlRun = {
+      ...seed, id: 'rlrun_bf_a', name: 'backfill-a', status: 'running', phase: 'training_rl',
+      phase_detail: 'Iter 0/2', iteration: 0, total_iterations: 2,
+      mean_return: null, best_return: null, env_scores: [], policy_id: null, error: null, finished: null,
+    };
+    const runB: RlRun = {
+      ...runA, id: 'rlrun_bf_b', name: 'backfill-b',
+    };
+    const iter1: RlRunIteration = { iteration: 1, total_iterations: 2, actor_loss: 0.4, critic_loss: 0.5, entropy: 0.9, mean_return: 7.2, elapsed_s: 1.0 };
+    const iter2: RlRunIteration = { iteration: 2, total_iterations: 2, actor_loss: 0.111, critic_loss: 0.222, entropy: 0.777, mean_return: 14.2, elapsed_s: 2.0 };
+    let metricsPayload: RlRunMetrics = { run_id: runA.id, iterations: [], env_scores: [] };
+    const metricsSpy = vi.spyOn(api, 'rlRunMetrics').mockImplementation(async () => structuredClone(metricsPayload));
+    const { target, events, eventsSpy, closeSpy, setRun } = await monitor(api, runA, 'subscribed A');
+
+    // Stream iter 1 then SSE done (missing iter 2); external done snapshot triggers single backfill into KPIs + sparklines
+    events().iteration?.(iter1);
+    events().done?.({ mean_return: 14.2, best_return: 14.2, policy_id: 'rlpol_bf_a' });
+    await until(() => textOf(q('.badge', target)) === 'Done', 'A done via SSE');
+    expect(metricsSpy).toHaveBeenCalledTimes(1);
+
+    metricsPayload = { run_id: runA.id, iterations: [iter1, iter2], env_scores: [] };
+    setRun({ ...runA, status: 'done', phase: 'done', phase_detail: null, iteration: 2, mean_return: 14.2, best_return: 14.2, policy_id: 'rlpol_bf_a' });
+    await until(() => q('.sparks', target) !== null && textOf(target).includes('0.111'), 'missed iter 2 backfilled into KPIs');
+    expect(textOf(target)).toContain('0.222');
+    expect(textOf(target)).toContain('0.777');
+    expect(metricsSpy).toHaveBeenCalledTimes(2);
+
+    // Repeat same-iteration terminal update must not trigger a duplicate metrics fetch
+    setRun({ ...runA, status: 'done', phase: 'done', phase_detail: null, iteration: 2, mean_return: 14.2, best_return: 14.2, policy_id: 'rlpol_bf_a' });
+    await flushMicro();
+    expect(metricsSpy).toHaveBeenCalledTimes(2);
+
+    // Switch A -> B -> A: stale A handlers are ignored on B, returning to A opens a fresh stream, and late frames after stop are dropped
+    const staleHandlersA = events();
+    setRun(runB);
+    expect(eventsSpy).toHaveBeenCalledTimes(2);
+    const handlersB = events();
+    staleHandlersA.failed?.({ error: 'Stale A failure' });
+    expect(textOf(q('.badge', target))).toBe('Training RL');
+    expect(textOf(target)).not.toContain('Stale A failure');
+
+    setRun(runA);
+    expect(eventsSpy).toHaveBeenCalledTimes(3);
+    expect(closeSpy).toHaveBeenCalledTimes(2); // A1 closed on done, B closed on switch back to A
+    const freshHandlersA = events();
+    handlersB.failed?.({ error: 'Stale B failure' });
+    expect(textOf(target)).not.toContain('Stale B failure');
+
+    setRun({ ...runA, status: 'stopped', phase: 'stopped', phase_detail: null });
+    expect(closeSpy).toHaveBeenCalledTimes(3);
+    expect(textOf(q('.badge', target))).toBe('Stopped');
+    freshHandlersA.phase?.({ phase: 'evaluating', detail: 'Late phase' });
+    freshHandlersA.iteration?.(iter2);
+    freshHandlersA.done?.({ mean_return: 99, best_return: 99, policy_id: 'rlpol_late_drop' });
+    freshHandlersA.failed?.({ error: 'Late failure' });
+    expect(textOf(q('.badge', target))).toBe('Stopped');
+    expect(textOf(target)).not.toContain('Late phase');
+    expect(textOf(target)).not.toContain('Continue RL');
+    expect(textOf(target)).not.toContain('Late failure');
   });
 });

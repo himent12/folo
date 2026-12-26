@@ -67,6 +67,25 @@ export const PRESET_DEFAULTS: Record<RlPreset, { iterations: number; episodesPer
 export const isRlTerminal = (status: RlRunStatus | RlRunPhase): status is 'done' | 'failed' | 'stopped' =>
   status === 'done' || status === 'failed' || status === 'stopped';
 
+/** Monotonic status rank for reconciling polled snapshots against live SSE state. */
+export const rlStatusRank = (status: RlRunStatus): number =>
+  status === 'queued' ? 0 : status === 'running' ? 1 : 2;
+
+/** Monotonic pipeline phase tier (`adapting_dynamics` and `collecting_episodes` share tier 2). */
+export function rlPhaseTier(phase: RlRunPhase): number {
+  switch (phase) {
+    case 'queued': return 0;
+    case 'preparing_base': return 1;
+    case 'adapting_dynamics':
+    case 'collecting_episodes': return 2;
+    case 'training_rl': return 3;
+    case 'evaluating': return 4;
+    case 'done':
+    case 'failed':
+    case 'stopped': return 5;
+  }
+}
+
 /** Maps an SSE `StatusEvent.status` (`RunStatus | RlRunStatus`) onto `RlRunStatus`. */
 export function mapRlEventStatus(status: RunStatus | RlRunStatus): RlRunStatus {
   if (status === 'completed') return 'done';
