@@ -1,0 +1,251 @@
+//! Shared engine/planner test pairs and parity harnesses for `folo-omni` integration tests.
+
+use folo_core::rng::Rng;
+use folo_core::{DType, Device, Tensor, no_grad};
+use folo_data::Image;
+use folo_data::world::{Action, ActionSpace};
+use folo_omni::{
+    BatchedOmniRolloutEngine, FoloOmniModel, OmniModel, OmniPlanner, OmniPlannerConfig, OmniReflexRunner,
+    OmniRolloutEngine, TemporalDetectEngine,
+};
+use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
+use folo_vision::nms::NmsConfig;
+use folo_world::SampleConfig;
+
+use super::{assert_all_finite, assert_dets_close, clone_eval_on, gpu, gpu_plan_lock, sample_euler};
+
+pub fn rollout_eng<M: OmniModel>(model: M, steps: usize, det: bool, seed: u64) -> OmniRolloutEngine<M> {
+    OmniRolloutEngine::new(model, sample_euler(steps, det), seed).unwrap()
+}
+
+pub fn rollout_reset<M: OmniModel>(
+    model: M,
+    frames: &[Image],
+    steps: usize,
+    det: bool,
+    seed: u64,
+) -> OmniRolloutEngine<M> {
+    let mut eng = rollout_eng(model, steps, det, seed);
+    eng.reset_frames(frames, Some(seed)).unwrap();
+    eng
+}
+
+pub fn batched_eng<M: OmniModel>(
+    model: M,
+    batch: usize,
+    steps: usize,
+    det: bool,
+    seed: u64,
+) -> BatchedOmniRolloutEngine<M> {
+    BatchedOmniRolloutEngine::new(model, sample_euler(steps, det), batch, seed).unwrap()
+}
+
+pub fn td_eng<M: OmniModel>(model: M, nms: &NmsConfig, alpha: f32) -> TemporalDetectEngine<M> {
+    TemporalDetectEngine::new(model, nms.clone(), alpha).unwrap()
+}
+
+pub fn planner_eng<M: OmniModel>(
+    model: M,
+    batch: usize,
+    steps: usize,
+    det: bool,
+    seed: u64,
+    space: ActionSpace,
+    cfg: OmniPlannerConfig,
+) -> OmniPlanner<M> {
+    OmniPlanner::from_engine(batched_eng(model, batch, steps, det, seed), space, cfg).unwrap()
+}
+
+pub fn td_pair(
+    base: &FoloOmniModel,
+    dev: Device,
+    dt: DType,
+    scfg: Option<SampleConfig>,
+    nms: &NmsConfig,
+) -> (TemporalDetectEngine<FoloOmniModel>, TemporalDetectEngine<FoloOmniModel>) {
+    let mk = || {
+        let m = clone_eval_on(base, dev, dt);
+        match scfg {
+            Some(sc) => {
+                TemporalDetectEngine::with_sample_config(m, sc, nms.clone(), DEFAULT_IOU_FUSION_ALPHA)
+            }
+            None => TemporalDetectEngine::new(m, nms.clone(), DEFAULT_IOU_FUSION_ALPHA),
+        }
+        .unwrap()
+    };
+    let (p, e) = (mk(), mk());
+    e.set_plans_enabled(false);
+    (p, e)
+}
+
+pub fn rollout_pair(
+    base: &FoloOmniModel,
+    dev: Device,
+    dt: DType,
+    scfg: SampleConfig,
+    seed: u64,
+) -> (OmniRolloutEngine<FoloOmniModel>, OmniRolloutEngine<FoloOmniModel>) {
+    let p = OmniRolloutEngine::new(clone_eval_on(base, dev, dt), scfg, seed).unwrap();
+    let e = OmniRolloutEngine::new(clone_eval_on(base, dev, dt), scfg, seed).unwrap();
+    e.set_plans_enabled(false);
+    (p, e)
+}
+
+pub fn batched_pair(
+    base: &FoloOmniModel,
+    dev: Device,
+    dt: DType,
+    scfg: SampleConfig,
+    batch: usize,
+    seed: u64,
+) -> (BatchedOmniRolloutEngine<FoloOmniModel>, BatchedOmniRolloutEngine<FoloOmniModel>) {
+    let p = BatchedOmniRolloutEngine::new(clone_eval_on(base, dev, dt), scfg, batch, seed).unwrap();
+    let e = BatchedOmniRolloutEngine::new(clone_eval_on(base, dev, dt), scfg, batch, seed).unwrap();
+    e.set_plans_enabled(false);
+    (p, e)
+}
+
+pub fn reflex_pair(nms: &NmsConfig, alpha: f32) -> (OmniReflexRunner, OmniReflexRunner) {
+    let p = OmniReflexRunner::new(nms.clone(), alpha).unwrap();
+    let e = OmniReflexRunner::new(nms.clone(), alpha).unwrap();
+    e.set_plans_enabled(false);
+    (p, e)
+}
+
+/// Shared CPU + GPU planned-vs-eager decode parity check for `dfl_margin > 0` models
+/// (used by both 3-level `model.rs` and 4-level `p2_head.rs`).
+pub fn assert_dfl_margin_decode_parity(
+    model: &FoloOmniModel,
+    imgs: &[Image],
+    nms: &NmsConfig,
+    alpha: f32,
+    tag: &str,
+) -> (Vec<folo_vision::nms::Detection>, Vec<folo_omni::TemporalDetectOutput>) {
+    let x0 = folo_world::image_to_neg_one_tensor(&imgs[0], Device::Cpu, DType::F32).unwrap();
+    let eager_cpu = {
+        let _ng = no_grad();
+        model.forward_vision(&x0).unwrap().0.detections(nms, alpha).unwrap().pop().unwrap()
+    };
+    assert!(!eager_cpu.is_empty(), "{tag}: expected non-empty detections");
+    assert_dets_close(
+        &model.detect_image(&imgs[0], nms, alpha).unwrap(),
+        &eager_cpu,
+        1e-6,
+        1e-6,
+        &format!("{tag} cpu detect_image"),
+    );
+
+    let mut reflex_cpu = OmniReflexRunner::new(nms.clone(), alpha).unwrap();
+    assert_dets_close(
+        &reflex_cpu.step(model, None, &imgs[0]).unwrap().detections,
+        &eager_cpu,
+        1e-6,
+        1e-6,
+        &format!("{tag} cpu reflex"),
+    );
+
+    let mut td_cpu = TemporalDetectEngine::new(model.clone_weights().unwrap(), nms.clone(), alpha).unwrap();
+    let t0 = td_cpu.reset(&imgs[0], 0).unwrap();
+    assert_dets_close(&t0.detections, &eager_cpu, 1e-6, 1e-6, &format!("{tag} cpu td reset"));
+    let cpu_steps: Vec<_> = (1..=3usize)
+        .map(|i| {
+            let out = td_cpu.detect_next(&imgs[i], Some(&Action::Discrete(i as u32))).unwrap();
+            assert!(!out.anticipated_detections.is_empty(), "{tag} cpu td step {i} empty anticipated");
+            out
+        })
+        .collect();
+
+    if let Some(gpu_dev) = gpu() {
+        let _guard = gpu_plan_lock();
+        let m_gpu = clone_eval_on(model, gpu_dev, DType::F32);
+        let _ = m_gpu.detect_image(&imgs[0], nms, alpha).unwrap();
+        assert_dets_close(
+            &m_gpu.detect_image(&imgs[0], nms, alpha).unwrap(),
+            &eager_cpu,
+            1e-4,
+            1e-3,
+            &format!("{tag} gpu detect_image planned"),
+        );
+
+        let mut reflex_gpu = OmniReflexRunner::new(nms.clone(), alpha).unwrap();
+        let r: Vec<_> = (0..3).map(|_| reflex_gpu.step(&m_gpu, None, &imgs[0]).unwrap()).collect();
+        assert!(
+            r[1].used_plan || r[2].used_plan,
+            "{tag}: reflex must replay GPU plan (refusal={:?})",
+            reflex_gpu.plan_refusal()
+        );
+        for (i, ro) in r.iter().enumerate() {
+            assert_dets_close(&ro.detections, &eager_cpu, 1e-4, 1e-3, &format!("{tag} gpu reflex {i}"));
+        }
+
+        let (mut td_plan, mut td_eager) = td_pair(model, gpu_dev, DType::F32, None, nms);
+        let _ = td_plan.reset(&imgs[0], 0).unwrap();
+        let _ = td_eager.reset(&imgs[0], 0).unwrap();
+        for (step_idx, cpu_out) in cpu_steps.iter().enumerate() {
+            let act = Action::Discrete((step_idx + 1) as u32);
+            let eg = td_eager.detect_next(&imgs[step_idx + 1], Some(&act)).unwrap();
+            let pl = td_plan.detect_next(&imgs[step_idx + 1], Some(&act)).unwrap();
+            assert_dets_close(
+                &pl.detections,
+                &eg.detections,
+                1e-4,
+                1e-3,
+                &format!("{tag} gpu cur[{step_idx}]"),
+            );
+            assert_dets_close(
+                &pl.anticipated_detections,
+                &eg.anticipated_detections,
+                1e-4,
+                1e-3,
+                &format!("{tag} gpu ant[{step_idx}]"),
+            );
+            assert_dets_close(
+                &pl.detections,
+                &cpu_out.detections,
+                1e-3,
+                5e-3,
+                &format!("{tag} gpu vs cpu cur[{step_idx}]"),
+            );
+            assert_dets_close(
+                &pl.anticipated_detections,
+                &cpu_out.anticipated_detections,
+                1e-3,
+                5e-3,
+                &format!("{tag} gpu vs cpu ant[{step_idx}]"),
+            );
+        }
+        assert!(
+            td_plan.plan_replays() >= 1,
+            "{tag}: TemporalDetectEngine must replay GPU plan (refusal={:?})",
+            td_plan.plan_refusal()
+        );
+    }
+    (eager_cpu, cpu_steps)
+}
+
+pub fn assert_omni_forward_finite(model: &FoloOmniModel) {
+    let _ng = no_grad();
+    let cfg = model.config();
+    let ([w, h], c, l) = (cfg.image_size, cfg.latent_channels, cfg.context_len);
+    let mut rng = Rng::seed(1234);
+    let x = Tensor::randn([1, c, h, w], 0.0, 0.5, &mut rng).clamp(-1.0, 1.0).unwrap();
+    let (head, neck, cls) = model.forward_vision(&x).unwrap();
+    for t in [&head.box_raw, &head.cls_raw, &neck.n3, &neck.n4, &neck.n5, &cls[0]] {
+        assert_all_finite(t, "forward_vision");
+    }
+    let ctx = Tensor::randn([1, c * l, h, w], 0.0, 0.5, &mut rng).clamp(-1.0, 1.0).unwrap();
+    let out = model
+        .predict_velocity_omni(
+            &x,
+            &ctx,
+            &Tensor::from_vec(vec![0.5f32], [1]).unwrap(),
+            &Tensor::zeros([1]),
+            &Tensor::from_vec(vec![0u32; l], [1, l]).unwrap(),
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+    assert_all_finite(&out.velocity, "velocity");
+    assert_all_finite(&out.future_pyramid.unwrap().f3, "future_pyramid.f3");
+}

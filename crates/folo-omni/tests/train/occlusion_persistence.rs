@@ -11,10 +11,10 @@ use folo_omni::{
 use folo_test_support::TestDir;
 use folo_vision::nms::NmsConfig;
 
-use crate::common::{assert_bits_eq, max_abs_diff, to_cpu_f32};
+use crate::common::{assert_bits_eq, assert_fp_bits_eq, max_abs_diff, to_cpu_f32};
 use crate::{
-    assert_grad_nonzero, find_param, joint_cfg, joint_step_opt, make_arena_world_ds, mk_box, new_model,
-    new_world_tr, perturb_zero_inits, tiny_arena_model_cfg,
+    assert_grad_nonzero, clean_obj_cfg, find_param, joint_cfg, joint_step_opt, make_arena_world_ds, mk_box,
+    new_model, new_world_tr, perturb_zero_inits, tiny_arena_model_cfg, zero_aux_obj_cfg,
 };
 
 #[test]
@@ -37,17 +37,12 @@ fn temporal_prior_grad_flows_into_memory_and_future_adapter_with_zero_x1_leakage
     let mk_obj = |temporal_prior_grad: bool, temporal_det_weight: f32| {
         OmniObjective::new(OmniObjectiveConfig {
             t_zero_prob: 0.5,
-            context_noise_prob: 0.0,
-            cfg_drop_prob: 0.0,
-            det_loss_weight: 0.0,
-            future_feat_weight: 0.0,
-            future_det_weight: 0.0,
             temporal_corrupt_prob: 1.0,
             context_corrupt_prob: 0.5,
             temporal_det_weight,
             temporal_prior_grad,
             prior_grad_scale: 0.25,
-            ..OmniObjectiveConfig::default()
+            ..zero_aux_obj_cfg()
         })
         .unwrap()
     };
@@ -75,12 +70,8 @@ fn temporal_prior_grad_flows_into_memory_and_future_adapter_with_zero_x1_leakage
         loss_b.temporal_prior.as_ref().unwrap(),
         loss_det.temporal_prior.as_ref().unwrap(),
     );
-    for (ta, tb, td, lbl) in
-        [(&pa.f3, &pb.f3, &pd.f3, "f3"), (&pa.f4, &pb.f4, &pd.f4, "f4"), (&pa.f5, &pb.f5, &pd.f5, "f5")]
-    {
-        assert_bits_eq(ta, tb, &format!("temporal_prior.{lbl} leaked x1"));
-        assert_bits_eq(ta, td, &format!("temporal_prior.{lbl} grad vs detached forward mismatch"));
-    }
+    assert_fp_bits_eq(pa, pb, "temporal_prior leaked x1");
+    assert_fp_bits_eq(pa, pd, "temporal_prior grad vs detached");
 
     // 2. Gradient-flow proof: solely from `temporal_det_loss`, non-zero finite gradients reach
     //    `dynamics.mid.memory.gates_conv.weight` and `future_adapter.*`.
@@ -231,8 +222,6 @@ fn gap_carry_bptt_and_occlusion_persistence_eval_smoke() {
     tcfg.bptt_steps = 2;
     tcfg.objective = OmniObjectiveConfig {
         t_zero_prob: 0.5,
-        context_noise_prob: 0.0,
-        cfg_drop_prob: 0.0,
         temporal_corrupt_prob: 1.0,
         temporal_det_weight: 0.25,
         future_det_weight: 0.25,
@@ -240,7 +229,7 @@ fn gap_carry_bptt_and_occlusion_persistence_eval_smoke() {
         memory_gap_steps_min: 4,
         memory_gap_steps_max: 8,
         temporal_prior_grad: true,
-        ..OmniObjectiveConfig::default()
+        ..clean_obj_cfg()
     };
 
     let mut trainer = OmniTrainer::new_world(model, ds.clone(), None, tcfg, None).unwrap();

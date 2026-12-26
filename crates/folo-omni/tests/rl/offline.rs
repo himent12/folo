@@ -1,5 +1,5 @@
 //! Distilling planner returns and exporting models trained on standardized features.
-use super::{assert_close, gpu};
+use super::{assert_close, gpu, perturb_critic_out_weights};
 use folo_core::rng::Rng;
 use folo_core::testing::{GradCheck, grad_check_with};
 use folo_core::{Device, Tensor, no_grad};
@@ -21,14 +21,8 @@ fn learner(q: bool) -> OmniActorCritic {
     };
     let ac = OmniActorCritic::new(cfg, &mut rng).unwrap();
     // Distinct nonzero output projections let the tests detect missing or swapped trunks.
-    let _ng = no_grad();
-    for m in [ac.active_critics_module(), ac.active_target_critics_module()] {
-        for nt in m.named_tensors() {
-            if nt.name.ends_with(".out.weight") {
-                nt.tensor.copy_from(&Tensor::randn(nt.tensor.dims(), 0.0, 0.25, &mut rng)).unwrap();
-            }
-        }
-    }
+    perturb_critic_out_weights(ac.active_critics_module(), 0.25, &mut rng);
+    perturb_critic_out_weights(ac.active_target_critics_module(), 0.25, &mut rng);
     ac
 }
 

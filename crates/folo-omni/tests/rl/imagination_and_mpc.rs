@@ -15,26 +15,25 @@ use folo_world::{
 };
 
 use folo_omni::{
-    BatchedOmniRolloutEngine, BatchedPriorMode, FoloOmniModel, OmniActorCritic, OmniActorCriticConfig,
-    OmniPlanner, OmniPlannerConfig, OmniRlEpisode, OmniRlFeatureMode, OmniRlTrainConfig, OmniRlTrainer,
-    OmniRolloutEngine, load_omni_actor_critic_from_bytes, write_omni_actor_critic_to_bytes,
+    BatchedPriorMode, OmniActorCritic, OmniActorCriticConfig, OmniPlanner, OmniPlannerConfig, OmniRlEpisode,
+    OmniRlFeatureMode, OmniRlTrainConfig, OmniRlTrainer, load_omni_actor_critic_from_bytes,
+    write_omni_actor_critic_to_bytes,
 };
 
 use super::{
-    cont_space, disc_space, gpu, make_arena_world_ds, make_drive_ds, make_test_image, make_tiny_model,
-    neural_obj, new_ac, perturb_zero_inits, sample_1_det, set_critic_bias_ends, small_ac_cfg,
-    small_sota_ac_cfg, tiny_arena_model_cfg, tiny_disc_cfg, wire_reward_favors_action_2, with_named_params,
+    batched_eng, cont_space, disc_space, gpu, make_arena_world_ds, make_drive_ds, make_test_image,
+    make_tiny_model, neural_obj, new_ac, new_model, new_perturbed_model, planner_eng, rl_cfg, rl_sota_cfg,
+    rollout_reset, sample_1_det, set_critic_bias_ends, small_ac_cfg, small_sota_ac_cfg, test_images,
+    tiny_arena_model_cfg, tiny_disc_cfg, wire_reward_favors_action_2, with_named_params, zero_params,
 };
 
 #[test]
 fn imagination_rl_convergence_rewarding_action_continuous_and_gpu_amp() {
-    let sample_1 = sample_1_det();
     // 1. Arena Approach + NeuralReward convergence, Dyna Actor & MPC collection, and select_action.
     let dir = TestDir::new("omni-rl-arena-imagination");
     let ds = make_arena_world_ds(&dir, 4, 12, false, 42);
     let mcfg = tiny_arena_model_cfg(2, 0);
-    let mut rng = Rng::seed(7);
-    let model = crate::common::perturbed_model(mcfg.clone(), &mut rng);
+    let model = new_perturbed_model(mcfg.clone(), 7);
     let ac_cfg = small_ac_cfg(&mcfg, 32, 2, 2, 31);
     let train_cfg = super::arena_training(OmniRlTrainConfig::default())
         .with_iterations(12)
@@ -65,16 +64,15 @@ fn imagination_rl_convergence_rewarding_action_continuous_and_gpu_amp() {
     );
     assert!(trainer.train_iterations(3).unwrap().final_critic_loss.is_finite());
     let (wm, ac) = trainer.into_parts();
-    let mut rollout = OmniRolloutEngine::new(wm, sample_1, 1).unwrap();
     let r = env.reset(77);
-    rollout.reset_frames(&[r.frame.clone(), r.frame], Some(1)).unwrap();
+    let rollout = rollout_reset(wm, &[r.frame.clone(), r.frame], 1, true, 1);
     assert!(
         matches!(ac.select_action(rollout.omni_model(), rollout.state(), &env.action_space(), true, &mut Rng::seed(3)).unwrap(), Action::Discrete(i) if i < 9)
     );
 
     // 2. Pure imagination shifts probability decisively onto rewarding Action::Discrete(2) (> 60%).
     let rcfg = tiny_disc_cfg([32, 32], 2, 1, 4).with_class_names(vec!["a".into(), "b".into()]);
-    let rm = FoloOmniModel::new(rcfg.clone(), &mut Rng::seed(2025)).unwrap();
+    let rm = new_model(rcfg.clone(), 2025);
     wire_reward_favors_action_2(&rm);
     let ep = super::unrewarded_episode(0.1, [0, 1, 2]);
     let sp4 = disc_space(4);
@@ -83,15 +81,7 @@ fn imagination_rl_convergence_rewarding_action_continuous_and_gpu_amp() {
         rm,
         ac4,
         sp4.clone(),
-        OmniRlTrainConfig::default()
-            .with_iterations(30)
-            .with_batch_size(8)
-            .with_imagination_horizon(2)
-            .with_lrs(3e-2, 3e-2)
-            .with_entropy_coef(1e-3)
-            .with_offline_critic_weight(0.0)
-            .with_sample(sample_1)
-            .with_seed(77),
+        rl_cfg(30, 8, 2, 77).with_lrs(3e-2, 3e-2).with_entropy_coef(1e-3).with_offline_critic_weight(0.0),
         vec![ep],
     )
     .unwrap();
@@ -127,20 +117,11 @@ fn imagination_rl_convergence_rewarding_action_continuous_and_gpu_amp() {
     let cmcfg = super::drive_config(&loaded.train);
     for dev in super::devices() {
         let amp = !dev.is_cpu();
-        let cm = FoloOmniModel::new(cmcfg.clone(), &mut Rng::seed(31)).unwrap();
-        perturb_zero_inits(&cm, &mut Rng::seed(32));
+        let cm = new_perturbed_model(cmcfg.clone(), 31);
         let rep_c = OmniRlTrainer::new(
             cm,
             small_ac_cfg(&cmcfg, 24, 2, 2, 21),
-            OmniRlTrainConfig::default()
-                .with_iterations(4)
-                .with_batch_size(2)
-                .with_imagination_horizon(2)
-                .with_amp(amp)
-                .with_bc_weight(0.1)
-                .with_sample(sample_1)
-                .with_seed(11)
-                .with_device(dev),
+            rl_cfg(4, 2, 2, 11).with_amp(amp).with_bc_weight(0.1).with_device(dev),
             &loaded.train,
         )
         .unwrap()
@@ -149,24 +130,12 @@ fn imagination_rl_convergence_rewarding_action_continuous_and_gpu_amp() {
         super::assert_finite_training(&rep_c, 4);
     }
     if let Some(dev) = gpu() {
-        let gm = FoloOmniModel::new(mcfg, &mut Rng::seed(72)).unwrap();
-        perturb_zero_inits(&gm, &mut Rng::seed(73));
-        let rep_g = OmniRlTrainer::new(
-            gm,
-            ac_cfg,
-            OmniRlTrainConfig::default()
-                .with_iterations(4)
-                .with_batch_size(4)
-                .with_imagination_horizon(2)
-                .with_amp(true)
-                .with_sample(sample_1)
-                .with_seed(74)
-                .with_device(dev),
-            ds.as_ref(),
-        )
-        .unwrap()
-        .train()
-        .unwrap();
+        let gm = new_perturbed_model(mcfg, 72);
+        let rep_g =
+            OmniRlTrainer::new(gm, ac_cfg, rl_cfg(4, 4, 2, 74).with_amp(true).with_device(dev), ds.as_ref())
+                .unwrap()
+                .train()
+                .unwrap();
         super::assert_finite_training(&rep_g, 4);
     }
 }
@@ -174,7 +143,7 @@ fn imagination_rl_convergence_rewarding_action_continuous_and_gpu_amp() {
 #[test]
 fn policy_guided_mpc_legacy_geospatial_q_critic_f16_and_dyna_guidance() {
     let sample_1 = sample_1_det();
-    let frames = vec![make_test_image(32, 32, 3), make_test_image(32, 32, 9)];
+    let frames = test_images(32, 32, &[3, 9]);
     let space4 = disc_space(4);
     let objs = vec![
         OmniPlanObjective::NeuralReward { weight: 1.0 },
@@ -225,14 +194,10 @@ fn policy_guided_mpc_legacy_geospatial_q_critic_f16_and_dyna_guidance() {
                 .with_value_weight(1.0)
                 .with_fast_future_prior(fast_rl)
                 .with_fast_future_rl_features(fast_rl);
-                let mut pl = OmniPlanner::from_engine(
-                    BatchedOmniRolloutEngine::new(model.clone_weights().unwrap(), sample_1, bs, 37).unwrap(),
-                    space4.clone(),
-                    pcfg,
-                )
-                .unwrap()
-                .with_actor_critic(ac.clone_weights().unwrap())
-                .unwrap();
+                let mut pl =
+                    planner_eng(model.clone_weights().unwrap(), bs, 1, true, 37, space4.clone(), pcfg)
+                        .with_actor_critic(ac.clone_weights().unwrap())
+                        .unwrap();
                 let res = pl.plan_from_context_frames(&frames).unwrap();
                 assert!(
                     matches!(res.best_action, Action::Discrete(i) if i < 4)
@@ -271,8 +236,7 @@ fn policy_guided_mpc_legacy_geospatial_q_critic_f16_and_dyna_guidance() {
             .is_err()
         );
         assert_eq!(
-            BatchedOmniRolloutEngine::new(model, sample_1, 2, 1)
-                .unwrap()
+            batched_eng(model, 2, 1, true, 1)
                 .with_prior_mode(BatchedPriorMode::FuturePyramidReuse)
                 .prior_mode(),
             BatchedPriorMode::FuturePyramidReuse
@@ -284,8 +248,7 @@ fn policy_guided_mpc_legacy_geospatial_q_critic_f16_and_dyna_guidance() {
     let cont_m = make_tiny_model(WorldActionConfig::Continuous { dim: 2 }, 2, 4, 2201);
     let cont_ac = new_ac(small_sota_ac_cfg(cont_m.config(), 32, 2, 2, 21), 2202);
     assert!(!cont_ac.config().use_q_critic && cont_ac.config().feature_mode == OmniRlFeatureMode::GeoSpatial);
-    let mut single_c = OmniRolloutEngine::new(cont_m.clone_weights().unwrap(), sample_1, 1).unwrap();
-    single_c.reset_frames(&frames, Some(1)).unwrap();
+    let single_c = rollout_reset(cont_m.clone_weights().unwrap(), &frames, 1, true, 1);
     for (kind, bs) in planner_batches {
         let pcfg = OmniPlannerConfig::new(
             PlannerConfig {
@@ -306,12 +269,7 @@ fn policy_guided_mpc_legacy_geospatial_q_critic_f16_and_dyna_guidance() {
         .with_value_weight(1.0)
         .with_fast_future_prior(true)
         .with_fast_future_rl_features(true);
-        let mut pl = OmniPlanner::from_engine(
-            BatchedOmniRolloutEngine::new(cont_m.clone_weights().unwrap(), sample_1, bs, 53).unwrap(),
-            cont_sp.clone(),
-            pcfg,
-        )
-        .unwrap();
+        let mut pl = planner_eng(cont_m.clone_weights().unwrap(), bs, 1, true, 53, cont_sp.clone(), pcfg);
         let res = pl.plan_from_state_with_actor_critic(single_c.state(), &cont_ac).unwrap();
         assert!(
             matches!(res.best_action, Action::Continuous(ref v) if v.len() == 2 && v.iter().all(|x| (-1.0..=1.0).contains(x)))
@@ -320,9 +278,7 @@ fn policy_guided_mpc_legacy_geospatial_q_critic_f16_and_dyna_guidance() {
     }
 
     // Chunked BeamSearch policy prior tie-breaking steers to preferred Action 2.
-    let z_m =
-        FoloOmniModel::new(tiny_disc_cfg([32, 32], 2, 1, 3).with_reward_done(false), &mut Rng::seed(12))
-            .unwrap();
+    let z_m = new_model(tiny_disc_cfg([32, 32], 2, 1, 3).with_reward_done(false), 12);
     z_m.eval();
     let z_ac = new_ac(
         OmniActorCriticConfig::for_model(z_m.config())
@@ -337,8 +293,12 @@ fn policy_guided_mpc_legacy_geospatial_q_critic_f16_and_dyna_guidance() {
         }
     });
     z_ac.eval();
-    let mut pl_tie = OmniPlanner::from_engine(
-        BatchedOmniRolloutEngine::new(z_m, sample_1, 2, 1).unwrap(),
+    let mut pl_tie = planner_eng(
+        z_m,
+        2,
+        1,
+        true,
+        1,
         disc_space(3),
         OmniPlannerConfig::new(
             PlannerConfig {
@@ -353,7 +313,6 @@ fn policy_guided_mpc_legacy_geospatial_q_critic_f16_and_dyna_guidance() {
         .with_policy_prior_weight(0.5)
         .with_value_weight(0.0),
     )
-    .unwrap()
     .with_actor_critic(z_ac)
     .unwrap();
     assert_eq!(
@@ -363,11 +322,9 @@ fn policy_guided_mpc_legacy_geospatial_q_critic_f16_and_dyna_guidance() {
 
     // 3. Dyna collect_env_episodes preserves GeoSpatial policy guidance on OmniPlanner.
     let mcfg_a = tiny_arena_model_cfg(1, 0);
-    let wm = FoloOmniModel::new(mcfg_a.clone(), &mut Rng::seed(2301)).unwrap();
-    with_named_params(&wm, |n, p| {
-        if n.contains("reward_done_head.reward_out.") || n.contains("reward_done_head.done_out.") {
-            p.copy_from(&Tensor::zeros(p.dims())).unwrap();
-        }
+    let wm = new_model(mcfg_a.clone(), 2301);
+    zero_params(&wm, |n| {
+        n.contains("reward_done_head.reward_out.") || n.contains("reward_done_head.done_out.")
     });
     let ac_a = new_ac(
         OmniActorCriticConfig::sota_for_model(&mcfg_a)
@@ -429,19 +386,9 @@ fn policy_guided_mpc_legacy_geospatial_q_critic_f16_and_dyna_guidance() {
         rewards: Some(vec![0.0]),
         dones: vec![DoneFlag::Running],
     };
-    let mut tr_g = OmniRlTrainer::from_episodes(
-        wm,
-        ac_a,
-        rec.action_space(),
-        OmniRlTrainConfig::sota()
-            .with_iterations(1)
-            .with_batch_size(4)
-            .with_imagination_horizon(1)
-            .with_sample(sample_1)
-            .with_seed(2303),
-        vec![seed_ep],
-    )
-    .unwrap();
+    let mut tr_g =
+        OmniRlTrainer::from_episodes(wm, ac_a, rec.action_space(), rl_sota_cfg(1, 4, 1, 2303), vec![seed_ep])
+            .unwrap();
     let pcfg_g = OmniPlannerConfig::new(
         PlannerConfig::cem(1, 4, 2, 1).with_seed(77),
         vec![OmniPlanObjective::NeuralReward { weight: 1.0 }],
@@ -495,8 +442,7 @@ fn policy_guided_mpc_legacy_geospatial_q_critic_f16_and_dyna_guidance() {
         .unwrap();
         fac.to_device(dev).unwrap();
         fac.eval();
-        let mut ro = OmniRolloutEngine::new(fm.clone_weights().unwrap(), sample_1, 19).unwrap();
-        ro.reset_frames(&frames, Some(19)).unwrap();
+        let ro = rollout_reset(fm.clone_weights().unwrap(), &frames, 1, true, 19);
         assert!(
             matches!(fac.select_action(&fm, ro.state(), &space4, true, &mut Rng::seed(2503)).unwrap(), Action::Discrete(i) if i < 4)
         );
@@ -545,8 +491,7 @@ fn policy_guided_mpc_legacy_geospatial_q_critic_f16_and_dyna_guidance() {
     )
     .unwrap();
     vh.eval();
-    let mut se = OmniRolloutEngine::new(dm.clone_weights().unwrap(), sample_1, 1).unwrap();
-    se.reset_frames(&frames, Some(1)).unwrap();
+    let se = rollout_reset(dm.clone_weights().unwrap(), &frames, 1, true, 1);
     let st = se.fork_state();
     let sp3b = disc_space(3);
     let ecfg = OmniPlannerConfig::new(PlannerConfig::exhaustive(1).with_seed(7), neural_obj());
@@ -573,7 +518,7 @@ fn sota_65bin_twohot_roundtrip_and_faster_critic_convergence() {
         (OmniActorCriticConfig::for_model(&mcfg).twohot.num_bins, sota_cfg.twohot.num_bins),
         (255, 65)
     );
-    let space = ActionSpace::Discrete { names: (0..9).map(|i| format!("a{i}")).collect() };
+    let space = disc_space(9);
     let bytes = write_omni_actor_critic_to_bytes(
         &OmniActorCritic::new(sota_cfg.clone(), &mut Rng::seed(2401)).unwrap(),
         &space,

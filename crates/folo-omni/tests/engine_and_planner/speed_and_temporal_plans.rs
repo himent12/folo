@@ -1,8 +1,6 @@
 //! Parity, regression, and GPU `ForwardPlans` replay tests for `OmniReflexRunner`,
-//! `broadcast_root` perception sharing & live context mutation guards, `TemporalDetectEngine`
-//! decoder-skip / `emit_anticipated=false` / Midpoint & Heun / `cond_fc2` invalidation / dual-head
-//! candidate overflow, F16 `PredictiveFusionGate`, zero stride error handling, and `Nano` `B=16`
-//! `BatchedOmniRolloutEngine` + `future_head_plans`.
+//! `broadcast_root` perception sharing & live context mutation guards, `TemporalDetectEngine`,
+//! F16 `PredictiveFusionGate`, zero stride error handling, and `Nano` `B=16` `BatchedOmniRolloutEngine`.
 
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad};
@@ -13,15 +11,11 @@ use folo_vision::nms::{NmsConfig, NmsKind};
 use folo_world::{OdeSolver, SampleConfig, WorldActionConfig, WorldVae, WorldVaeConfig};
 
 use folo_omni::{
-    BatchedOmniRolloutEngine, FoloOmniModel, LatentOmniModel, OmniError, OmniModel, OmniModelConfig,
-    OmniReflexRunner, OmniRolloutEngine, OmniScale, TemporalDetectEngine, sample_next_frame_omni,
+    FoloOmniModel, LatentOmniModel, OmniError, OmniModel, OmniModelConfig, OmniScale, TemporalDetectEngine,
+    sample_next_frame_omni,
 };
 
-use super::{
-    assert_close, assert_dets_close, assert_temporal_dets, boost_cls_bias, clone_eval_on, disc_acts, gpu,
-    gpu_plan_lock, gpu_supports_f16, make_test_image, make_tiny_model, max_and_mean_abs_diff, sample_euler,
-    td_pair, tensor_max_abs, tiny_disc_cfg,
-};
+use super::*;
 
 #[test]
 fn reflex_runner_class_cutoffs_and_quality_boundaries_gpu() {
@@ -29,16 +23,13 @@ fn reflex_runner_class_cutoffs_and_quality_boundaries_gpu() {
     let _lock = gpu_plan_lock();
     let frame = make_test_image(32, 32, 1);
 
-    // 1. Replay tracks changes to per-class extraction floor.
     let model = clone_eval_on(
         &make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 0, false, 79),
         dev,
         DType::F32,
     );
-    let mut nms = NmsConfig { conf: 0.99, ..NmsConfig::default() };
-    let mut planned = OmniReflexRunner::new(nms.clone(), 0.0).unwrap();
-    let mut reference = OmniReflexRunner::new(nms.clone(), 0.0).unwrap();
-    reference.set_plans_enabled(false);
+    let mut nms = nms_conf(0.99);
+    let (mut planned, mut reference) = reflex_pair(&nms, 0.0);
     let mut counts = Vec::new();
     for cutoff in [0.95, 1e-6, 0.95] {
         nms.per_class_conf = Some([(0, cutoff), (1, cutoff), (2, cutoff)].into());
@@ -60,7 +51,6 @@ fn reflex_runner_class_cutoffs_and_quality_boundaries_gpu() {
     }
     assert!(counts[0] < counts[1] && counts[0] == counts[2]);
 
-    // 2. Eager quality scores preserved at class boundaries (subnormal IoU, inclusive cutoff, SoftLinear NaN).
     let _ng = no_grad();
     for (iou_bias, alpha, cutoff, kind, inclusive, want_score) in [
         (-90.0, 0.01, 0.15, NmsKind::Standard, false, 0.2047),
@@ -75,10 +65,7 @@ fn reflex_runner_class_cutoffs_and_quality_boundaries_gpu() {
         for level in &m.detect_head.levels {
             let (cls, iou) = (&level.cls_branch.out, level.box_branch.iou_out.as_ref().unwrap());
             folo_nn::init::constant_(&cls.weight, 0.0).unwrap();
-            let mut logits = vec![0.0, 0.0, -5.0];
-            if kind.is_soft() {
-                logits[0] = f32::NAN;
-            }
+            let logits = if kind.is_soft() { vec![f32::NAN, 0.0, -5.0] } else { vec![0.0, 0.0, -5.0] };
             let bias = cls.bias.as_ref().unwrap();
             bias.copy_from(&Tensor::from_vec(logits, bias.dims()).unwrap()).unwrap();
             folo_nn::init::constant_(&iou.weight, 0.0).unwrap();
@@ -92,9 +79,7 @@ fn reflex_runner_class_cutoffs_and_quality_boundaries_gpu() {
             conf_inclusive: inclusive,
             ..Default::default()
         };
-        let mut pl = OmniReflexRunner::new(nms.clone(), alpha).unwrap();
-        let mut rf = OmniReflexRunner::new(nms, alpha).unwrap();
-        rf.set_plans_enabled(false);
+        let (mut pl, mut rf) = reflex_pair(&nms, alpha);
         let exp = rf.step(&m, None, &frame).unwrap();
         assert!(
             !exp.detections.is_empty()
@@ -118,12 +103,11 @@ fn broadcast_root_parity_live_context_tamper_and_gpu_f32_f16() {
     const B: usize = 4;
     let base = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 8, false, 901);
     let scfg = sample_euler(2, true);
-    let frames = [make_test_image(32, 32, 3), make_test_image(32, 32, 7)];
+    let frames = test_images(32, 32, &[3, 7]);
     let (acts0, acts1) = (disc_acts(&[0, 1, 2, 3]), disc_acts(&[3, 2, 0, 1]));
 
-    // 1. CPU broadcast_root vs tiled reset_tensor across steps + restore.
-    let mut eb = BatchedOmniRolloutEngine::new(base.clone_weights().unwrap(), scfg, B, 77).unwrap();
-    let mut er = BatchedOmniRolloutEngine::new(base.clone_weights().unwrap(), scfg, B, 77).unwrap();
+    let mut eb = batched_eng(base.clone_weights().unwrap(), B, 2, true, 77);
+    let mut er = batched_eng(base.clone_weights().unwrap(), B, 2, true, 77);
     eb.reset_broadcast(&frames, &[], Some(77)).unwrap();
     let root = eb.fork_state();
     er.reset_tensor(root.context.clone(), Some(77)).unwrap();
@@ -152,20 +136,17 @@ fn broadcast_root_parity_live_context_tamper_and_gpu_f32_f16() {
         "bcast restored",
     );
 
-    // 2. Live in-place context copy_from without restore_state invalidates broadcast_root & prev_n3 on CPU & GPU.
-    let sc1 = SampleConfig::new(OdeSolver::Euler, 1).with_deterministic_init(true);
+    let sc1 = sample_euler(1, true);
     let alt_cpu = Tensor::randn([B, 6, 32, 32], 0.2, 0.8, &mut Rng::seed(954));
     let check_tamper = |dev: Device, tol: f32| {
         let alt = if dev.is_cpu() { alt_cpu.clone() } else { alt_cpu.to_device(dev).unwrap() };
-        let mut e_ref =
-            BatchedOmniRolloutEngine::new(clone_eval_on(&base, dev, DType::F32), sc1, B, 77).unwrap();
+        let mut e_ref = batched_eng(clone_eval_on(&base, dev, DType::F32), B, 1, true, 77);
         e_ref.set_plans_enabled(false);
         e_ref.reset_tensor(alt.clone(), Some(77)).unwrap();
         let s_ref = e_ref.step_batch(&acts0).unwrap();
 
         for do_select in [false, true] {
-            let mut e =
-                BatchedOmniRolloutEngine::new(clone_eval_on(&base, dev, DType::F32), sc1, B, 77).unwrap();
+            let mut e = batched_eng(clone_eval_on(&base, dev, DType::F32), B, 1, true, 77);
             e.reset_broadcast(&frames, &[], Some(77)).unwrap();
             {
                 let _ng = no_grad();
@@ -191,9 +172,7 @@ fn broadcast_root_parity_live_context_tamper_and_gpu_f32_f16() {
             );
         }
         let alt1 = alt.narrow(0, 0, 1).unwrap().contiguous().unwrap();
-        let mut r_live = OmniRolloutEngine::new(clone_eval_on(&base, dev, DType::F32), sc1, 77).unwrap();
-        let mut r_ref = OmniRolloutEngine::new(clone_eval_on(&base, dev, DType::F32), sc1, 77).unwrap();
-        r_ref.set_plans_enabled(false);
+        let (mut r_live, mut r_ref) = rollout_pair(&base, dev, DType::F32, sc1, 77);
         r_live.reset_frames(&frames, Some(77)).unwrap();
         {
             let _ng = no_grad();
@@ -214,28 +193,22 @@ fn broadcast_root_parity_live_context_tamper_and_gpu_f32_f16() {
     let _gpu_guard = gpu_plan_lock();
     check_tamper(dev, 1e-4);
 
-    // 3. GPU F32 & F16 broadcast_root planned vs eager parity & replays.
     for (dt, tol) in [(DType::F32, 1e-4f32), (DType::F16, 8e-2)] {
         if dt == DType::F16 && !gpu_supports_f16(dev) {
             continue;
         }
-        let mut gb = BatchedOmniRolloutEngine::new(clone_eval_on(&base, dev, dt), scfg, B, 77).unwrap();
-        let mut gr = BatchedOmniRolloutEngine::new(clone_eval_on(&base, dev, dt), scfg, B, 77).unwrap();
-        gr.set_plans_enabled(false);
+        let (mut gb, mut gr) = batched_pair(&base, dev, dt, scfg, B, 77);
         gb.reset_broadcast(&frames, &[], Some(77)).unwrap();
         let groot = gb.fork_state();
         for _ in 0..3 {
             gb.restore_state(&groot).unwrap();
             gr.reset_tensor(groot.context.clone(), Some(77)).unwrap();
-            let (b0, r0) = (gb.step_batch(&acts0).unwrap(), gr.step_batch(&acts0).unwrap());
-            let (b1, r1) = (gb.step_batch(&acts1).unwrap(), gr.step_batch(&acts1).unwrap());
-            for (a, b) in [
-                (b0.frames.as_ref().unwrap(), r0.frames.as_ref().unwrap()),
-                (b1.frames.as_ref().unwrap(), r1.frames.as_ref().unwrap()),
-            ] {
-                assert_close(a, b, tol, tol, "gpu bcast");
+            for acts in [&acts0, &acts1] {
+                let (b, r) = (gb.step_batch(acts).unwrap(), gr.step_batch(acts).unwrap());
+                let (bf, rf) = (b.frames.as_ref().unwrap(), r.frames.as_ref().unwrap());
+                assert_close(bf, rf, tol, tol, "gpu bcast");
                 if dt == DType::F16 {
-                    assert!(max_and_mean_abs_diff(a, b).1 <= 1e-2);
+                    assert!(max_and_mean_abs_diff(bf, rf).1 <= 1e-2);
                 }
             }
         }
@@ -248,11 +221,10 @@ fn temporal_detect_plans_ant_toggle_solvers_weight_inval_and_overflow() {
     let base = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 8, false, 910);
     boost_cls_bias(&base, 1.2);
     base.eval();
-    let nms = NmsConfig { conf: 0.25, iou: 0.45, ..NmsConfig::default() };
-    let frames: Vec<_> = (0..6).map(|i| make_test_image(32, 32, 20 + i as u8)).collect();
+    let nms = nms_conf_iou(0.25, 0.45);
+    let frames: Vec<_> = (0..6u8).map(|i| make_test_image(32, 32, 20 + i)).collect();
     let acts = disc_acts(&[0, 2, 1, 3, 0]);
 
-    // 1. CPU emit_anticipated=false matches emit_anticipated=true for stateful (fusion T/F) and stateless (None action).
     for (mem_ch, fusion) in [(8usize, true), (8, false), (0, true)] {
         let m = if mem_ch == 8 {
             base.clone_weights().unwrap()
@@ -263,11 +235,8 @@ fn temporal_detect_plans_ant_toggle_solvers_weight_inval_and_overflow() {
             s
         };
         let mut td_f =
-            TemporalDetectEngine::new(m.clone_weights().unwrap(), nms.clone(), DEFAULT_IOU_FUSION_ALPHA)
-                .unwrap()
-                .with_predictive_fusion(fusion);
-        let mut td_n = TemporalDetectEngine::new(m, nms.clone(), DEFAULT_IOU_FUSION_ALPHA)
-            .unwrap()
+            td_eng(m.clone_weights().unwrap(), &nms, DEFAULT_IOU_FUSION_ALPHA).with_predictive_fusion(fusion);
+        let mut td_n = td_eng(m, &nms, DEFAULT_IOU_FUSION_ALPHA)
             .with_predictive_fusion(fusion)
             .with_emit_anticipated(false);
         let (rf, rn) = (td_f.reset(&frames[0], 55).unwrap(), td_n.reset(&frames[0], 55).unwrap());
@@ -292,9 +261,7 @@ fn temporal_detect_plans_ant_toggle_solvers_weight_inval_and_overflow() {
         }
     }
 
-    // 2. 1-step Midpoint & Heun TemporalDetectEngine CPU parity vs sample_next_frame_omni.
-    let z0 = Tensor::zeros([1, 3, 32, 32]);
-    let null_act = Tensor::from_slice(&[4u32, 4u32], [1, 2]).unwrap();
+    let (z0, null_act) = (Tensor::zeros([1, 3, 32, 32]), Tensor::from_slice(&[4u32, 4u32], [1, 2]).unwrap());
     for solver in [OdeSolver::Midpoint, OdeSolver::Heun] {
         let sc = SampleConfig::new(solver, 1).with_deterministic_init(true);
         let mut td = TemporalDetectEngine::with_sample_config(
@@ -334,7 +301,6 @@ fn temporal_detect_plans_ant_toggle_solvers_weight_inval_and_overflow() {
         );
     }
 
-    // 3. Zero detect_head stride returns OmniError::Invalid cleanly on CPU & GPU.
     let mut bad_stride = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 0, false, 956);
     bad_stride.detect_head.strides[1] = 0;
     assert!(matches!(
@@ -342,7 +308,6 @@ fn temporal_detect_plans_ant_toggle_solvers_weight_inval_and_overflow() {
         Err(OmniError::Invalid(_))
     ));
 
-    // 4. Mutating object_prior.cond_fc2 invalidates prev_prepared_prior cache.
     let mutate_fc2 = |m: &FoloOmniModel| {
         let _ng = no_grad();
         let w = &m.object_prior.as_ref().unwrap().cond_fc2.weight;
@@ -350,33 +315,21 @@ fn temporal_detect_plans_ant_toggle_solvers_weight_inval_and_overflow() {
             .unwrap();
     };
     let check_fc2 = |dev: Device, stol: f32, btol: f32, mtol: f32| {
-        let mut td_mut = TemporalDetectEngine::new(
-            clone_eval_on(&base, dev, DType::F32),
-            nms.clone(),
-            DEFAULT_IOU_FUSION_ALPHA,
-        )
-        .unwrap()
-        .with_emit_anticipated(false);
+        let mut td_mut = td_eng(clone_eval_on(&base, dev, DType::F32), &nms, DEFAULT_IOU_FUSION_ALPHA)
+            .with_emit_anticipated(false);
         let _ = td_mut.reset(&frames[0], 33).unwrap();
         mutate_fc2(td_mut.model());
         let o_mut = td_mut.detect_next(&frames[1], Some(&Action::Discrete(1))).unwrap();
 
         let m_fr = clone_eval_on(&base, dev, DType::F32);
         mutate_fc2(&m_fr);
-        let mut td_fr = TemporalDetectEngine::new(m_fr, nms.clone(), DEFAULT_IOU_FUSION_ALPHA)
-            .unwrap()
-            .with_emit_anticipated(false);
+        let mut td_fr = td_eng(m_fr, &nms, DEFAULT_IOU_FUSION_ALPHA).with_emit_anticipated(false);
         td_fr.set_plans_enabled(false);
         let _ = td_fr.reset(&frames[0], 33).unwrap();
         let o_fr = td_fr.detect_next(&frames[1], Some(&Action::Discrete(1))).unwrap();
 
-        let mut td_un = TemporalDetectEngine::new(
-            clone_eval_on(&base, dev, DType::F32),
-            nms.clone(),
-            DEFAULT_IOU_FUSION_ALPHA,
-        )
-        .unwrap()
-        .with_emit_anticipated(false);
+        let mut td_un = td_eng(clone_eval_on(&base, dev, DType::F32), &nms, DEFAULT_IOU_FUSION_ALPHA)
+            .with_emit_anticipated(false);
         let _ = td_un.reset(&frames[0], 33).unwrap();
         let _ = td_un.detect_next(&frames[1], Some(&Action::Discrete(1))).unwrap();
         assert!(
@@ -400,7 +353,6 @@ fn temporal_detect_plans_ant_toggle_solvers_weight_inval_and_overflow() {
     let _gpu_guard = gpu_plan_lock();
     check_fc2(dev, 1e-4, 1e-3, 1e-4);
 
-    // GPU zero-stride error guard
     bad_stride.to_device(dev).unwrap();
     bad_stride.eval();
     assert!(matches!(
@@ -422,15 +374,16 @@ fn temporal_detect_plans_ant_toggle_solvers_weight_inval_and_overflow() {
         Err(OmniError::Invalid(_))
     ));
 
-    // 5. GPU TemporalDetectEngine F32 & F16 planned vs eager across (fusion, emit_ant) + Midpoint/Heun.
     for (dt, stol, btol) in [(DType::F32, 1e-4f32, 1e-3f32), (DType::F16, 1e-2, 5e-2)] {
         if dt == DType::F16 && !gpu_supports_f16(dev) {
             continue;
         }
         for (fusion, ant) in [(true, true), (false, true), (true, false)] {
             let (p, e) = td_pair(&base, dev, dt, None, &nms);
-            let mut p = p.with_predictive_fusion(fusion).with_emit_anticipated(ant);
-            let mut e = e.with_predictive_fusion(fusion).with_emit_anticipated(ant);
+            let (mut p, mut e) = (
+                p.with_predictive_fusion(fusion).with_emit_anticipated(ant),
+                e.with_predictive_fusion(fusion).with_emit_anticipated(ant),
+            );
             let _ = p.reset(&frames[0], 55).unwrap();
             let _ = e.reset(&frames[0], 55).unwrap();
             for (i, a) in acts.iter().enumerate() {
@@ -445,16 +398,23 @@ fn temporal_detect_plans_ant_toggle_solvers_weight_inval_and_overflow() {
         }
     }
     for solver in [OdeSolver::Midpoint, OdeSolver::Heun] {
-        let sc = SampleConfig::new(solver, 1).with_deterministic_init(true);
-        let (mut p, mut e) = td_pair(&base, dev, DType::F32, Some(sc), &nms);
+        let (mut p, mut e) = td_pair(
+            &base,
+            dev,
+            DType::F32,
+            Some(SampleConfig::new(solver, 1).with_deterministic_init(true)),
+            &nms,
+        );
         let _ = p.reset(&frames[0], 42).unwrap();
         let _ = e.reset(&frames[0], 42).unwrap();
         for (i, a) in [None, Some(Action::Discrete(1))].iter().enumerate() {
-            let (op, oe) = (
-                p.detect_next(&frames[i + 1], a.as_ref()).unwrap(),
-                e.detect_next(&frames[i + 1], a.as_ref()).unwrap(),
+            assert_dets_close(
+                &p.detect_next(&frames[i + 1], a.as_ref()).unwrap().detections,
+                &e.detect_next(&frames[i + 1], a.as_ref()).unwrap().detections,
+                1e-4,
+                1e-3,
+                "gpu solver",
             );
-            assert_dets_close(&op.detections, &oe.detections, 1e-4, 1e-3, "gpu solver");
             assert_close(
                 p.rollout_state().memory.as_ref().unwrap(),
                 e.rollout_state().memory.as_ref().unwrap(),
@@ -465,14 +425,11 @@ fn temporal_detect_plans_ant_toggle_solvers_weight_inval_and_overflow() {
         }
     }
 
-    // 6. GPU dual-head candidate overflow (>1024 on 256x256) planned vs eager parity.
-    let mut rng = Rng::seed(958);
-    let ov_m =
-        crate::common::perturbed_model(tiny_disc_cfg([256, 256], 3, 2, 4).with_memory_channels(4), &mut rng);
+    let ov_m = new_perturbed_model(tiny_disc_cfg([256, 256], 3, 2, 4).with_memory_channels(4), 958);
     boost_cls_bias(&ov_m, 2.5);
     ov_m.eval();
     let nms_ov = NmsConfig { conf: 1e-4, iou: 0.45, max_det: 2000, ..NmsConfig::default() };
-    let ov_frames: Vec<_> = (1..=4).map(|i| make_test_image(256, 256, i)).collect();
+    let ov_frames = test_images(256, 256, &[1, 2, 3, 4]);
     let (mut op, mut oe) = td_pair(&ov_m, dev, DType::F32, None, &nms_ov);
     let _ = op.reset(&ov_frames[0], 9).unwrap();
     let _ = oe.reset(&ov_frames[0], 9).unwrap();
@@ -484,7 +441,6 @@ fn temporal_detect_plans_ant_toggle_solvers_weight_inval_and_overflow() {
     }
     assert!(op.plan_replays() >= 1, "refusal={:?}", op.plan_refusal());
 
-    // 7. F16 eval PredictiveFusionGate stays pure F16 + Nano F32 B=16 under 256 MiB plan cap + future_head_plans.
     if gpu_supports_f16(dev) {
         let _ng = no_grad();
         let (m32, m16) = (clone_eval_on(&base, dev, DType::F32), clone_eval_on(&base, dev, DType::F16));
@@ -497,13 +453,13 @@ fn temporal_detect_plans_ant_toggle_solvers_weight_inval_and_overflow() {
             f4: n32.n4.mul_scalar(0.7).unwrap(),
             f5: n32.n5.mul_scalar(0.7).unwrap(),
         };
-        let fp16 = folo_omni::FuturePyramid {
-            f3: fp32.f3.to_dtype(DType::F16).unwrap(),
-            f4: fp32.f4.to_dtype(DType::F16).unwrap(),
-            f5: fp32.f5.to_dtype(DType::F16).unwrap(),
-        };
         let f32_out = m32.predictive_gate.as_ref().unwrap().forward(&n32, &fp32).unwrap();
-        let f16_out = m16.predictive_gate.as_ref().unwrap().forward(&n16, &fp16).unwrap();
+        let f16_out = m16
+            .predictive_gate
+            .as_ref()
+            .unwrap()
+            .forward(&n16, &fp_to_device(&fp32, dev, DType::F16))
+            .unwrap();
         assert_eq!(
             (f16_out.n3.dtype(), f16_out.n4.dtype(), f16_out.n5.dtype()),
             (DType::F16, DType::F16, DType::F16)
@@ -511,21 +467,14 @@ fn temporal_detect_plans_ant_toggle_solvers_weight_inval_and_overflow() {
         assert_close(&f16_out.n3, &f32_out.n3, 5e-3, 5e-3, "f16 gate n3");
     }
 
-    let mut nano = FoloOmniModel::new(
+    let mut nano = new_model(
         OmniModelConfig::new(OmniScale::Nano, [64, 64], 4, 4, WorldActionConfig::Discrete { num_actions: 9 })
             .with_reward_done(true),
-        &mut Rng::seed(930),
-    )
-    .unwrap();
+        930,
+    );
     nano.to_device(dev).unwrap();
     nano.eval();
-    let mut bat = BatchedOmniRolloutEngine::new(
-        nano,
-        SampleConfig::new(OdeSolver::Euler, 1).with_deterministic_init(true),
-        16,
-        931,
-    )
-    .unwrap();
+    let mut bat = batched_eng(nano, 16, 1, true, 931);
     bat.reset_tensor_broadcast(Tensor::randn([1, 12, 64, 64], 0.0, 0.5, &mut Rng::seed(932)), Some(931))
         .unwrap();
     let acts16: Vec<Action> = (0..16).map(|i| Action::Discrete((i % 9) as u32)).collect();
@@ -550,60 +499,47 @@ fn temporal_detect_split_plans_interleaved_anticipate_and_mode_switch_no_evictio
     let base = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 8, false, 971);
     boost_cls_bias(&base, 1.2);
     base.eval();
-    let nms = NmsConfig { conf: 0.25, iou: 0.45, ..NmsConfig::default() };
-    let frames: Vec<_> = (0..10).map(|i| make_test_image(32, 32, 30 + i as u8)).collect();
-    let act_a = Action::Discrete(1);
-    let act_b = Action::Discrete(2);
-    let ant_acts = [Action::Discrete(0), Action::Discrete(3)];
+    let nms = nms_conf_iou(0.25, 0.45);
+    let frames: Vec<_> = (0..10u8).map(|i| make_test_image(32, 32, 30 + i)).collect();
+    let (act_a, act_b, ant_acts) = (Action::Discrete(1), Action::Discrete(2), disc_acts(&[0, 3]));
 
-    // 1. CPU parity: interleaving `detect_next(Some)`, `detect_next(None)`, and `anticipate` leaves
-    //    live state untouched and matches across fresh/reused engines.
-    let mut cpu_a =
-        TemporalDetectEngine::new(base.clone_weights().unwrap(), nms.clone(), DEFAULT_IOU_FUSION_ALPHA)
-            .unwrap();
-    let mut cpu_b =
-        TemporalDetectEngine::new(base.clone_weights().unwrap(), nms.clone(), DEFAULT_IOU_FUSION_ALPHA)
-            .unwrap();
+    let mut cpu_a = td_eng(base.clone_weights().unwrap(), &nms, DEFAULT_IOU_FUSION_ALPHA);
+    let mut cpu_b = td_eng(base.clone_weights().unwrap(), &nms, DEFAULT_IOU_FUSION_ALPHA);
     let _ = cpu_a.reset(&frames[0], 11).unwrap();
     let _ = cpu_b.reset(&frames[0], 11).unwrap();
     for step in 0..4 {
         let act = if step % 2 == 0 { Some(&act_a) } else { None };
-        let oa = cpu_a.detect_next(&frames[step + 1], act).unwrap();
-        let ob = cpu_b.detect_next(&frames[step + 1], act).unwrap();
-        assert_temporal_dets(&oa, &ob, 0.0, 0.0, "cpu split");
-        // Interleave anticipate on `cpu_a` only — must not perturb subsequent `detect_next`.
-        let fc = cpu_a.anticipate(&ant_acts).unwrap();
-        assert_eq!(fc.len(), 2);
+        assert_temporal_dets(
+            &cpu_a.detect_next(&frames[step + 1], act).unwrap(),
+            &cpu_b.detect_next(&frames[step + 1], act).unwrap(),
+            0.0,
+            0.0,
+            "cpu split",
+        );
+        assert_eq!(cpu_a.anticipate(&ant_acts).unwrap().len(), 2);
     }
     assert_eq!((cpu_a.plan_replays(), cpu_a.dynamics_plan_replays()), (0, 0));
 
     let Some(dev) = gpu() else { return };
     let _gpu_guard = gpu_plan_lock();
-
-    // 2. GPU split plans: warm up `detect_next(Some)`, `detect_next(None)`, and `anticipate`,
-    //    then interleave all three and verify zero eviction thrashing (100% replays on every call)
-    //    and exact parity against eager execution.
     let (mut planned, mut eager) = td_pair(&base, dev, DType::F32, None, &nms);
     let _ = planned.reset(&frames[0], 11).unwrap();
     let _ = eager.reset(&frames[0], 11).unwrap();
 
-    // Warm up Stage 1 (transition), Stage 2 (detect), Stage 3 (speculative anticipate), and `anticipate()`.
     for i in 0..3 {
         let act = Some(if i % 2 == 0 { &act_a } else { &act_b });
-        let (op, oe) = (
-            planned.detect_next(&frames[i + 1], act).unwrap(),
-            eager.detect_next(&frames[i + 1], act).unwrap(),
+        assert_temporal_dets(
+            &planned.detect_next(&frames[i + 1], act).unwrap(),
+            &eager.detect_next(&frames[i + 1], act).unwrap(),
+            1e-4,
+            1e-3,
+            "warmup",
         );
-        assert_temporal_dets(&op, &oe, 1e-4, 1e-3, "warmup");
     }
     for _ in 0..3 {
-        let _ = planned.anticipate(&ant_acts).unwrap();
-        let _ = eager.anticipate(&ant_acts).unwrap();
+        let _ = (planned.anticipate(&ant_acts).unwrap(), eager.anticipate(&ant_acts).unwrap());
     }
 
-    // Interleave `detect_next(Some)`, `anticipate()`, and `detect_next(None)` repeatedly:
-    // Stage 2 (`detect_plans`) must replay on EVERY single frame (even when toggling Some/None),
-    // Stage 1/3 (`dynamics_plans`) must replay without eviction, and `rollout_engine` plans must replay too.
     let (det_r0, dyn_r0, roll_r0) =
         (planned.plan_replays(), planned.dynamics_plan_replays(), planned.rollout_engine().plan_replays());
     for (idx, act) in [Some(&act_a), None, Some(&act_b), None].into_iter().enumerate() {
@@ -613,35 +549,29 @@ fn temporal_detect_split_plans_interleaved_anticipate_and_mode_switch_no_evictio
         );
         assert_eq!(op.used_prior, oe.used_prior);
         assert_temporal_dets(&op, &oe, 1e-4, 1e-3, "interleave");
-
-        let (fp, fe) = (planned.anticipate(&ant_acts).unwrap(), eager.anticipate(&ant_acts).unwrap());
-        for (sp, se) in fp.iter().zip(&fe) {
+        for (sp, se) in
+            planned.anticipate(&ant_acts).unwrap().iter().zip(&eager.anticipate(&ant_acts).unwrap())
+        {
             assert_dets_close(&sp.detections, &se.detections, 1e-4, 1e-3, "interleave forecast");
         }
     }
-    let det_replays = planned.plan_replays() - det_r0;
-    let dyn_replays = planned.dynamics_plan_replays() - dyn_r0;
-    let roll_replays = planned.rollout_engine().plan_replays() - roll_r0;
     assert_eq!(
-        det_replays,
-        4,
-        "detect_plans must replay every frame across Some/None/anticipate (refusal={:?})",
-        planned.plan_refusal()
+        (
+            planned.plan_replays() - det_r0,
+            planned.dynamics_plan_replays() - dyn_r0,
+            planned.rollout_engine().plan_replays() - roll_r0
+        ),
+        (4, 6, 8)
     );
     assert_eq!(
-        dyn_replays,
-        6,
-        "dynamics_plans must replay 2 transitions + 4 anticipations without eviction (refusal={:?})",
-        planned.dynamics_plan_refusal()
+        (
+            planned.plan_refusal(),
+            planned.dynamics_plan_refusal(),
+            eager.plan_replays(),
+            eager.dynamics_plan_replays()
+        ),
+        (None, None, 0, 0)
     );
-    assert_eq!(
-        roll_replays, 8,
-        "rollout plans inside anticipate() must replay all 4x2 steps without eviction"
-    );
-    assert_eq!(planned.plan_refusal(), None);
-    assert_eq!(planned.dynamics_plan_refusal(), None);
-    assert_eq!(eager.plan_replays(), 0);
-    assert_eq!(eager.dynamics_plan_replays(), 0);
 }
 
 #[test]
@@ -649,75 +579,75 @@ fn temporal_detect_latent_d4_context1_gpu_split_plans_parity_and_rollback() {
     let Some(dev) = gpu() else { return };
     let _gpu_guard = gpu_plan_lock();
 
-    let cfg = crate::common::tiny_disc_cfg([128, 128], 3, 1, 4)
+    let cfg = tiny_disc_cfg([128, 128], 3, 1, 4)
         .with_latent(4, 4)
         .with_memory_channels(8)
         .with_reward_done(true)
         .with_object_prior(true)
         .with_predictive_fusion(true);
-    let omni_base = FoloOmniModel::new(cfg, &mut Rng::seed(981)).unwrap();
+    let omni_base = new_model(cfg, 981);
     boost_cls_bias(&omni_base, 1.2);
     omni_base.eval();
 
-    let vae_cfg = WorldVaeConfig::new(4, 4).with_base_channels(8).with_groups(4).with_latent_scale(0.5);
-    let vae_base = WorldVae::new(vae_cfg, &mut Rng::seed(982)).unwrap();
+    let vae_base = WorldVae::new(
+        WorldVaeConfig::new(4, 4).with_base_channels(8).with_groups(4).with_latent_scale(0.5),
+        &mut Rng::seed(982),
+    )
+    .unwrap();
     vae_base.eval();
 
     let make_lat = || {
-        let mut o = omni_base.clone_weights().unwrap();
-        o.to_device(dev).unwrap();
-        o.eval();
         let mut v = vae_base.clone_weights().unwrap();
         v.to_device(dev).unwrap();
         v.eval();
-        LatentOmniModel::new(o, v).unwrap()
+        LatentOmniModel::new(clone_eval_on(&omni_base, dev, DType::F32), v).unwrap()
     };
 
-    let nms = NmsConfig { conf: 0.25, iou: 0.45, ..NmsConfig::default() };
-    let mut planned = TemporalDetectEngine::new(make_lat(), nms.clone(), DEFAULT_IOU_FUSION_ALPHA).unwrap();
-    let mut eager = TemporalDetectEngine::new(make_lat(), nms, DEFAULT_IOU_FUSION_ALPHA).unwrap();
+    let nms = nms_conf_iou(0.25, 0.45);
+    let mut planned = td_eng(make_lat(), &nms, DEFAULT_IOU_FUSION_ALPHA);
+    let mut eager = td_eng(make_lat(), &nms, DEFAULT_IOU_FUSION_ALPHA);
     eager.set_plans_enabled(false);
 
-    let frames: Vec<_> = (0..7).map(|i| make_test_image(128, 128, 40 + i as u8 * 7)).collect();
-    let _ = planned.reset(&frames[0], 19).unwrap();
-    let _ = eager.reset(&frames[0], 19).unwrap();
-
+    let frames: Vec<_> = (0..7u8).map(|i| make_test_image(128, 128, 40 + i * 7)).collect();
+    let _ = (planned.reset(&frames[0], 19).unwrap(), eager.reset(&frames[0], 19).unwrap());
     for i in 0..3 {
         let act = Action::Discrete((i % 4) as u32);
-        let op = planned.detect_next(&frames[i + 1], Some(&act)).unwrap();
-        let oe = eager.detect_next(&frames[i + 1], Some(&act)).unwrap();
-        assert_temporal_dets(&op, &oe, 1e-4, 1e-3, "latent d4 warmup");
+        assert_temporal_dets(
+            &planned.detect_next(&frames[i + 1], Some(&act)).unwrap(),
+            &eager.detect_next(&frames[i + 1], Some(&act)).unwrap(),
+            1e-4,
+            1e-3,
+            "latent d4 warmup",
+        );
     }
 
     let (det_r0, dyn_r0) = (planned.plan_replays(), planned.dynamics_plan_replays());
     for i in 3..6 {
         let act = Action::Discrete((i % 4) as u32);
-        let op = planned.detect_next(&frames[i + 1], Some(&act)).unwrap();
-        let oe = eager.detect_next(&frames[i + 1], Some(&act)).unwrap();
-        assert_eq!(op.used_prior, oe.used_prior);
+        let (op, oe) = (
+            planned.detect_next(&frames[i + 1], Some(&act)).unwrap(),
+            eager.detect_next(&frames[i + 1], Some(&act)).unwrap(),
+        );
+        assert!(
+            op.used_prior == oe.used_prior
+                && (op.reward.unwrap() - oe.reward.unwrap()).abs() < 1e-3
+                && (op.done_prob.unwrap() - oe.done_prob.unwrap()).abs() < 1e-3
+        );
         assert_temporal_dets(&op, &oe, 1e-4, 1e-3, "latent d4 replay");
-        assert!((op.reward.unwrap() - oe.reward.unwrap()).abs() < 1e-3);
-        assert!((op.done_prob.unwrap() - oe.done_prob.unwrap()).abs() < 1e-3);
     }
-    assert_eq!(planned.plan_replays() - det_r0, 3, "Stage 2 detect_plans must replay for latent d4 ctx=1");
     assert_eq!(
-        planned.dynamics_plan_replays() - dyn_r0,
-        6,
-        "Stage 1 + Stage 3 dynamics_plans must replay for latent d4 ctx=1"
+        (
+            planned.plan_replays() - det_r0,
+            planned.dynamics_plan_replays() - dyn_r0,
+            planned.plan_refusal(),
+            planned.dynamics_plan_refusal()
+        ),
+        (3, 6, None, None)
     );
-    assert_eq!(planned.plan_refusal(), None);
-    assert_eq!(planned.dynamics_plan_refusal(), None);
-    let p_mem = planned.latest_memory().unwrap().to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
-    let e_mem = eager.latest_memory().unwrap().to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
-    assert_eq!(p_mem.len(), e_mem.len());
-    for (a, b) in p_mem.iter().zip(&e_mem) {
-        assert!((a - b).abs() < 1e-3, "live memory mismatch: {a} vs {b}");
-    }
+    assert_close(planned.latest_memory().unwrap(), eager.latest_memory().unwrap(), 1e-3, 1e-3, "live mem");
 
-    // Late readback error rollback: inject NaN into done_out bias -> detect_next fails and leaves
-    // rollout step counter and live memory completely intact.
     let saved_step = planned.rollout_state().step;
-    let saved_mem = p_mem;
+    let saved_mem = to_cpu_f32(planned.latest_memory().unwrap());
     {
         let _ng = no_grad();
         let mut found = false;
@@ -727,10 +657,11 @@ fn temporal_detect_latent_d4_context1_gpu_split_plans_parity_and_rollback() {
                 found = true;
             }
         }
-        assert!(found, "expected reward_done_head.done_out bias parameter");
+        assert!(found);
     }
     assert!(planned.detect_next(&frames[0], Some(&Action::Discrete(0))).is_err());
-    assert_eq!(planned.rollout_state().step, saved_step, "late failure must not advance rollout step");
-    let after_mem = planned.latest_memory().unwrap().to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
-    assert_eq!(after_mem, saved_mem, "late failure must not mutate live memory");
+    assert_eq!(
+        (planned.rollout_state().step, to_cpu_f32(planned.latest_memory().unwrap())),
+        (saved_step, saved_mem)
+    );
 }

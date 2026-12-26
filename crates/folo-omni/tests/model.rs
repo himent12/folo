@@ -5,9 +5,9 @@
 mod common;
 
 use common::{
-    assert_bits_eq, assert_close, assert_grads_close, clone_eval_on, disc_space, gpu, gpu_plan_lock,
-    make_future_pyramid, make_test_image, map_err, perturb_zero_inits, sq_mean_sum, tiny_cfg, to_cpu_f32,
-    write_raw_omni_bytes,
+    assert_bits_eq, assert_close, assert_dfl_margin_decode_parity, assert_grads_close, assert_pairs_bits_eq,
+    assert_pairs_close, disc_space, make_future_pyramid, map_err, new_model, nms_conf_iou,
+    perturb_zero_inits, sq_mean_sum, test_images, tiny_cfg, to_cpu_f32, write_raw_omni_bytes,
 };
 use folo_core::rng::Rng;
 use folo_core::testing::{GradCheck, grad_check_with};
@@ -27,9 +27,9 @@ use folo_world::{
 use folo_omni::config::{MAX_ACTION_SIZE, MAX_CONTEXT_LEN, MAX_GRID_HW, MAX_NUM_CLASSES, MAX_REG_MAX};
 use folo_omni::{
     FoloOmniModel, FuturePyramid, LatentOmniModel, OMNI_FAMILY, OMNI_FORMAT_SPEC, OMNI_TASK, OmniModelConfig,
-    OmniNeckFeatures, OmniPerceptionContext, OmniReflexRunner, OmniScale, OmniWeightsMeta,
-    PredictiveFusionGate, TemporalDetectEngine, export_omni_f16, inspect_omni_meta, load_omni_weights,
-    load_omni_weights_from_bytes, omni_task_kind, save_omni_weights, write_omni_weights_to_bytes,
+    OmniNeckFeatures, OmniPerceptionContext, OmniScale, OmniWeightsMeta, PredictiveFusionGate,
+    export_omni_f16, inspect_omni_meta, load_omni_weights, load_omni_weights_from_bytes, omni_task_kind,
+    save_omni_weights, write_omni_weights_to_bytes,
 };
 
 #[test]
@@ -189,7 +189,7 @@ fn zero_init_invariants() {
     let (h0, n0, c0) = model.forward_vision(&x).unwrap();
     let rand_prior = make_future_pyramid(2, 32, 32, 2.0, &mut rng);
     let (h1, n1, c1) = model.forward_vision_with_prior(&x, &rand_prior).unwrap();
-    for (a, b, lbl) in [
+    assert_pairs_bits_eq(&[
         (&n1.n3, &n0.n3, "n3"),
         (&n1.n4, &n0.n4, "n4"),
         (&n1.n5, &n0.n5, "n5"),
@@ -199,9 +199,7 @@ fn zero_init_invariants() {
         (&c1[0], &c0[0], "c0"),
         (&c1[1], &c0[1], "c1"),
         (&c1[2], &c0[2], "c2"),
-    ] {
-        assert_bits_eq(a, b, lbl);
-    }
+    ]);
 
     let ctx = Tensor::randn([2, 6, 32, 32], 0.0, 0.5, &mut rng);
     let pctx = model.extract_perception_context(&ctx).unwrap();
@@ -405,14 +403,16 @@ fn grad_checkpoint_forward_and_backward_parity() {
     };
     let (o_p, g_p) = run(&m_plain);
     let (o_c, g_c) = run(&m_ckpt);
-    for (c, p, lbl) in [
-        (&o_c.velocity, &o_p.velocity, "ckpt velocity"),
-        (o_c.reward.as_ref().unwrap(), o_p.reward.as_ref().unwrap(), "ckpt reward"),
-        (o_c.memory_out.as_ref().unwrap(), o_p.memory_out.as_ref().unwrap(), "ckpt memory"),
-        (&o_c.future_pyramid.as_ref().unwrap().f3, &o_p.future_pyramid.as_ref().unwrap().f3, "ckpt f3"),
-    ] {
-        assert_close(c, p, 1e-5, 1e-5, lbl);
-    }
+    assert_pairs_close(
+        &[
+            (&o_c.velocity, &o_p.velocity, "ckpt velocity"),
+            (o_c.reward.as_ref().unwrap(), o_p.reward.as_ref().unwrap(), "ckpt reward"),
+            (o_c.memory_out.as_ref().unwrap(), o_p.memory_out.as_ref().unwrap(), "ckpt memory"),
+            (&o_c.future_pyramid.as_ref().unwrap().f3, &o_p.future_pyramid.as_ref().unwrap().f3, "ckpt f3"),
+        ],
+        1e-5,
+        1e-5,
+    );
     assert_grads_close(&m_ckpt, &g_c, &m_plain, &g_p, 1e-4, 1e-4, "ckpt");
 }
 
@@ -825,26 +825,9 @@ fn detect_image_o2o_ablation_and_malformed_sentinels() {
 
 #[test]
 fn dfl_margin_decode_parity_across_eager_planned_temporal_and_reflex() {
-    use folo_vision::nms::Detection;
-    let assert_dets_close = |got: &[Detection], want: &[Detection], tol: f32, tag: &str| {
-        assert_eq!(got.len(), want.len(), "{tag}: count {} != {}", got.len(), want.len());
-        for (i, (a, b)) in got.iter().zip(want).enumerate() {
-            assert_eq!(a.class, b.class, "{tag}[{i}]: class");
-            assert!((a.score - b.score).abs() <= tol, "{tag}[{i}]: score {} vs {}", a.score, b.score);
-            for (c, (u, v)) in [
-                ("x1", (a.bbox.x1, b.bbox.x1)),
-                ("y1", (a.bbox.y1, b.bbox.y1)),
-                ("x2", (a.bbox.x2, b.bbox.x2)),
-                ("y2", (a.bbox.y2, b.bbox.y2)),
-            ] {
-                assert!((u - v).abs() <= tol, "{tag}[{i}].{c}: {u} vs {v}");
-            }
-        }
-    };
-
     // Configure P3 box output so border anchor (4,4) predicts a ~3.7x3.7 (< 4x4) box after `dfl_margin=4`.
     let cfg4 = tiny_cfg(32, 32, 2, 2).with_reg_max(4).with_iou_head(true).with_dfl_margin(4);
-    let m4 = FoloOmniModel::new(cfg4.clone(), &mut Rng::seed(951)).unwrap();
+    let m4 = new_model(cfg4.clone(), 951);
     perturb_zero_inits(&m4, &mut Rng::seed(952));
     {
         let _ng = no_grad();
@@ -858,30 +841,21 @@ fn dfl_margin_decode_parity_across_eager_planned_temporal_and_reflex() {
     }
     m4.eval();
 
-    let img0 = make_test_image(32, 32, 1);
-    let img1 = make_test_image(32, 32, 2);
-    let img2 = make_test_image(32, 32, 3);
-    let img3 = make_test_image(32, 32, 4);
-    let nms = NmsConfig { conf: 0.25, iou: 0.7, ..NmsConfig::default() };
+    let imgs = test_images(32, 32, &[1, 2, 3, 4]);
+    let nms = nms_conf_iou(0.25, 0.7);
     let alpha = 0.5f32;
-    let x0 = folo_world::image_to_neg_one_tensor(&img0, folo_core::Device::Cpu, DType::F32).unwrap();
-    let eager_cpu = {
-        let _ng = no_grad();
-        m4.forward_vision(&x0).unwrap().0.detections(&nms, alpha).unwrap().pop().unwrap()
-    };
-    assert!(!eager_cpu.is_empty());
+    let (eager_cpu, _) = assert_dfl_margin_decode_parity(&m4, &imgs, &nms, alpha, "3-level dfl_margin=4");
+
     // Verify border anchor produced a `< 4x4` shrunk box strictly near top-left border.
     assert!(
         eager_cpu
             .iter()
-            .any(|d| { d.bbox.x1 > 0.0 && d.bbox.x1 < 4.0 && d.bbox.width() > 1.0 && d.bbox.width() < 4.0 }),
+            .any(|d| d.bbox.x1 > 0.0 && d.bbox.x1 < 4.0 && d.bbox.width() > 1.0 && d.bbox.width() < 4.0),
         "expected <4x4 border box after dfl_margin=4 shrink, got {eager_cpu:?}"
     );
-    let det_cpu = m4.detect_image(&img0, &nms, alpha).unwrap();
-    assert_dets_close(&det_cpu, &eager_cpu, 1e-6, "cpu detect_image");
 
     // Verify `dfl_margin=4` shrinks boxes compared to weight-identical `dfl_margin=0`.
-    let m0 = FoloOmniModel::new(cfg4.with_dfl_margin(0), &mut Rng::seed(951)).unwrap();
+    let m0 = new_model(cfg4.with_dfl_margin(0), 951);
     {
         let _ng = no_grad();
         for (dst, src) in m0.named_tensors().into_iter().zip(m4.named_tensors()) {
@@ -889,81 +863,6 @@ fn dfl_margin_decode_parity_across_eager_planned_temporal_and_reflex() {
         }
     }
     m0.eval();
-    let det_m0 = m0.detect_image(&img0, &nms, alpha).unwrap();
+    let det_m0 = m0.detect_image(&imgs[0], &nms, alpha).unwrap();
     assert!(det_m0[0].bbox.width() > eager_cpu[0].bbox.width() + 7.5);
-
-    let mut reflex_cpu = OmniReflexRunner::new(nms.clone(), alpha).unwrap();
-    let r0_cpu = reflex_cpu.step(&m4, None, &img0).unwrap();
-    assert_dets_close(&r0_cpu.detections, &eager_cpu, 1e-6, "cpu reflex");
-
-    let mut td_cpu = TemporalDetectEngine::new(m4.clone_weights().unwrap(), nms.clone(), alpha).unwrap();
-    let t0_cpu = td_cpu.reset(&img0, 0).unwrap();
-    assert_dets_close(&t0_cpu.detections, &eager_cpu, 1e-6, "cpu temporal reset");
-    let t1_cpu = td_cpu.detect_next(&img1, Some(&Action::Discrete(1))).unwrap();
-    let t2_cpu = td_cpu.detect_next(&img2, Some(&Action::Discrete(2))).unwrap();
-    let t3_cpu = td_cpu.detect_next(&img3, Some(&Action::Discrete(3))).unwrap();
-    assert!(
-        !t1_cpu.anticipated_detections.is_empty()
-            && !t2_cpu.anticipated_detections.is_empty()
-            && !t3_cpu.anticipated_detections.is_empty()
-    );
-
-    // GPU parity: eager vs `detect_image_gpu_planned`, planned `TemporalDetectEngine` (current + anticipated),
-    // and planned `OmniReflexRunner`.
-    let Some(gpu_dev) = gpu() else { return };
-    let _guard = gpu_plan_lock();
-    let m4_gpu = clone_eval_on(&m4, gpu_dev, DType::F32);
-    let _ = m4_gpu.detect_image(&img0, &nms, alpha).unwrap();
-    let det_gpu = m4_gpu.detect_image(&img0, &nms, alpha).unwrap();
-    assert_dets_close(&det_gpu, &eager_cpu, 1e-4, "gpu detect_image_planned");
-
-    let mut reflex_gpu = OmniReflexRunner::new(nms.clone(), alpha).unwrap();
-    let r0_gpu = reflex_gpu.step(&m4_gpu, None, &img0).unwrap();
-    let r1_gpu = reflex_gpu.step(&m4_gpu, None, &img0).unwrap();
-    let r2_gpu = reflex_gpu.step(&m4_gpu, None, &img0).unwrap();
-    assert!(
-        r1_gpu.used_plan || r2_gpu.used_plan,
-        "reflex runner must replay GPU plan (refusal={:?})",
-        reflex_gpu.plan_refusal()
-    );
-    assert_dets_close(&r0_gpu.detections, &eager_cpu, 1e-4, "gpu reflex frame 0");
-    assert_dets_close(&r1_gpu.detections, &eager_cpu, 1e-4, "gpu reflex frame 1");
-    assert_dets_close(&r2_gpu.detections, &eager_cpu, 1e-4, "gpu reflex replay");
-
-    let mut td_gpu_eager =
-        TemporalDetectEngine::new(clone_eval_on(&m4, gpu_dev, DType::F32), nms.clone(), alpha).unwrap();
-    td_gpu_eager.set_plans_enabled(false);
-    let mut td_gpu_plan = TemporalDetectEngine::new(m4_gpu, nms, alpha).unwrap();
-    let _ = td_gpu_eager.reset(&img0, 0).unwrap();
-    let _ = td_gpu_plan.reset(&img0, 0).unwrap();
-    for (step_idx, (img, act, cpu_out)) in
-        [(&img1, 1u32, &t1_cpu), (&img2, 2u32, &t2_cpu), (&img3, 3u32, &t3_cpu)].into_iter().enumerate()
-    {
-        let eg = td_gpu_eager.detect_next(img, Some(&Action::Discrete(act))).unwrap();
-        let pl = td_gpu_plan.detect_next(img, Some(&Action::Discrete(act))).unwrap();
-        assert_dets_close(&pl.detections, &eg.detections, 1e-4, &format!("gpu temporal cur[{step_idx}]"));
-        assert_dets_close(
-            &pl.anticipated_detections,
-            &eg.anticipated_detections,
-            1e-4,
-            &format!("gpu temporal ant[{step_idx}]"),
-        );
-        assert_dets_close(
-            &pl.detections,
-            &cpu_out.detections,
-            1e-3,
-            &format!("gpu vs cpu temporal cur[{step_idx}]"),
-        );
-        assert_dets_close(
-            &pl.anticipated_detections,
-            &cpu_out.anticipated_detections,
-            1e-3,
-            &format!("gpu vs cpu temporal ant[{step_idx}]"),
-        );
-    }
-    assert!(
-        td_gpu_plan.plan_replays() >= 1,
-        "TemporalDetectEngine must replay GPU plan (refusal={:?})",
-        td_gpu_plan.plan_refusal()
-    );
 }

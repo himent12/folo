@@ -7,18 +7,13 @@
 mod common;
 mod rl_planner_deferred;
 
-use std::sync::Arc;
-
 use common::{
-    assert_close, assert_grads_close, assert_named_tensors_close, gpu, make_arena_world_ds,
-    make_tiny_arena_model, private_gpu, tiny_disc_cfg, to_cpu_f32,
+    assert_close, assert_grads_close, assert_named_tensors_close, first_vision_batch, first_world_batch,
+    freeze_model, gpu, joint_cfg, make_arena_world_ds, make_tiny_arena_model, make_tiny_vision_ds,
+    new_vision_tr, private_gpu, to_cpu_f32, vision_cfg, zero_aux_obj_cfg,
 };
-use folo_api::OmniTrainMode;
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad};
-use folo_data::synthetic::{SyntheticConfig, write_yolo};
-use folo_data::world::{FrameNormalize, SequenceLoader, SequenceLoaderConfig, StartPadding, WindowSampling};
-use folo_data::{DataLoader, ImageFormat, LoaderConfig, Split, open};
 use folo_nn::Module;
 use folo_omni::{FoloOmniModel, OmniObjective, OmniObjectiveConfig, OmniTrainConfig, OmniTrainer};
 use folo_test_support::TestDir;
@@ -162,53 +157,21 @@ fn omni_trainer_u8_gpu_upload_add_owned_amp_f16_and_shortcut_dedup_parity() {
     // Part A: SequenceBatch u8 GPU upload matches f32 (< 1e-5 loss & param diff).
     let world_dir = TestDir::new("omni-w4-u8-world-parity");
     let world_ds = make_arena_world_ds(&world_dir, 2, 6, true, 4401);
-    let make_seq = |u8_frames: bool| {
-        SequenceLoader::new(
-            world_ds.clone(),
-            SequenceLoaderConfig {
-                batch_size: 2,
-                context_len: 2,
-                rollout_len: 1,
-                frame_stride: 1,
-                size: [32, 32],
-                start_padding: StartPadding::RepeatFirst,
-                sampling: WindowSampling::AllWindows,
-                u8_frames,
-                normalize: FrameNormalize::NegOneToOne,
-                workers: 0,
-                shuffle: true,
-                drop_last: false,
-                seed: 4402,
-                load_boxes: true,
-                ..SequenceLoaderConfig::default()
-            },
-        )
-        .unwrap()
-        .epoch(0)
-        .next()
-        .unwrap()
-        .unwrap()
-    };
-    let (batch_f32, batch_u8) = (make_seq(false), make_seq(true));
+    let (batch_f32, batch_u8) = (
+        first_world_batch(world_ds.clone(), 2, true, true, false, 4402),
+        first_world_batch(world_ds.clone(), 2, true, true, true, 4402),
+    );
     assert!(!batch_f32.frames.is_empty() && batch_f32.frames_u8.is_empty());
     assert!(batch_u8.frames.is_empty() && !batch_u8.frames_u8.is_empty());
 
     let mk_world_trainer = |target_dev: Device, amp: bool, grad_accum: usize, sw: f32, stw: f32| {
         let cfg = OmniTrainConfig {
-            mode: OmniTrainMode::Joint,
-            epochs: 2,
-            batch_size: 2,
             grad_accum_steps: grad_accum,
             loader_workers: 0,
             lr0: 3e-4,
-            warmup_epochs: 0.0,
             use_ema: true,
             amp,
             bptt_steps: 1,
-            self_forcing_prob: 0.0,
-            terminal_oversample: 1,
-            val_every: 0,
-            seed: 4404,
             device: target_dev,
             objective: OmniObjectiveConfig {
                 shortcut_consistency_weight: sw,
@@ -217,7 +180,7 @@ fn omni_trainer_u8_gpu_upload_add_owned_amp_f16_and_shortcut_dedup_parity() {
                 straightness_batch_fraction: 0.5,
                 ..OmniObjectiveConfig::sota_v2()
             },
-            ..OmniTrainConfig::default()
+            ..joint_cfg(2, 2, 4404)
         };
         OmniTrainer::new_world(make_tiny_arena_model(4403, 2), world_ds.clone(), None, cfg, None).unwrap()
     };
@@ -241,35 +204,11 @@ fn omni_trainer_u8_gpu_upload_add_owned_amp_f16_and_shortcut_dedup_parity() {
 
     // Part B: VisionOnly Batch images_u8 GPU upload matches f32 (< 1e-5).
     let vis_dir = TestDir::new("omni-w4-u8-vision-parity");
-    write_yolo(
-        &SyntheticConfig { images: 2, imgsz: 32, seed: 4410, ..Default::default() },
-        vis_dir.path(),
-        ImageFormat::Png,
-    )
-    .unwrap();
-    let loaded_vis = open(vis_dir.path()).unwrap();
-    let vis_ds: Arc<dyn folo_data::Dataset> = Arc::new(loaded_vis.split(Split::Train).clone());
-    let make_vis = |u8_images: bool| {
-        DataLoader::new(
-            vis_ds.clone(),
-            LoaderConfig {
-                batch_size: 2,
-                imgsz: 32,
-                workers: 0,
-                shuffle: true,
-                seed: 4411,
-                augment: None,
-                u8_images,
-                ..LoaderConfig::default()
-            },
-        )
-        .unwrap()
-        .epoch(0)
-        .next()
-        .unwrap()
-        .unwrap()
-    };
-    let (vb_f32, vb_u8) = (make_vis(false), make_vis(true));
+    let (vis_ds, _, vis_mcfg) = make_tiny_vision_ds(&vis_dir, 2, 32, 4410);
+    let (vb_f32, vb_u8) = (
+        first_vision_batch(vis_ds.clone(), 2, 32, true, false, 4411),
+        first_vision_batch(vis_ds.clone(), 2, 32, true, true, 4411),
+    );
     assert!(
         !vb_f32.images.is_empty()
             && vb_f32.images_u8.is_empty()
@@ -277,27 +216,8 @@ fn omni_trainer_u8_gpu_upload_add_owned_amp_f16_and_shortcut_dedup_parity() {
             && !vb_u8.images_u8.is_empty()
     );
     let mk_vis = || {
-        let m = FoloOmniModel::new(
-            tiny_disc_cfg([32, 32], loaded_vis.classes.len(), 2, 4)
-                .with_class_names(loaded_vis.classes.clone()),
-            &mut Rng::seed(4412),
-        )
-        .unwrap();
-        let cfg = OmniTrainConfig {
-            mode: OmniTrainMode::VisionOnly,
-            epochs: 2,
-            batch_size: 2,
-            loader_workers: 0,
-            lr0: 1e-3,
-            warmup_epochs: 0.0,
-            use_ema: false,
-            amp: false,
-            val_every: 0,
-            seed: 4413,
-            device: dev,
-            ..OmniTrainConfig::default()
-        };
-        OmniTrainer::new_vision(m, vis_ds.clone(), None, cfg, None).unwrap()
+        let cfg = OmniTrainConfig { loader_workers: 0, amp: false, device: dev, ..vision_cfg(2, 2, 4413) };
+        new_vision_tr(vis_mcfg.clone(), 4412, vis_ds.clone(), None, cfg, None).unwrap()
     };
     let (vl_f32, vl_u8) =
         (mk_vis().step_vision_batch(&vb_f32).unwrap(), mk_vis().step_vision_batch(&vb_u8).unwrap());
@@ -308,9 +228,7 @@ fn omni_trainer_u8_gpu_upload_add_owned_amp_f16_and_shortcut_dedup_parity() {
         let mut m = make_tiny_arena_model(seed, 2);
         m.to_device(dev).unwrap();
         m.eval();
-        for p in m.parameters() {
-            p.set_requires_grad(false);
-        }
+        freeze_model(&m);
         m
     };
     let mut student = make_tiny_arena_model(4420, 2);
@@ -318,17 +236,11 @@ fn omni_trainer_u8_gpu_upload_add_owned_amp_f16_and_shortcut_dedup_parity() {
     let (ema_clone, ema_distinct) = (mk_ema(4420), mk_ema(4421));
     let obj_dedup = OmniObjective::new(OmniObjectiveConfig {
         t_zero_prob: 0.0,
-        context_noise_prob: 0.0,
-        cfg_drop_prob: 0.0,
-        det_loss_weight: 0.0,
-        future_feat_weight: 0.0,
-        future_det_weight: 0.0,
-        temporal_det_weight: 0.0,
         shortcut_consistency_weight: 0.5,
         shortcut_batch_fraction: 0.5,
         flow_straightness_weight: 0.25,
         straightness_batch_fraction: 0.5,
-        ..OmniObjectiveConfig::default()
+        ..zero_aux_obj_cfg()
     })
     .unwrap();
     let mut drng = Rng::seed(4422);
