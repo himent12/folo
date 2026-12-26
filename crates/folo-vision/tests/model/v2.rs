@@ -13,6 +13,25 @@ use folo_vision::model::v2::{
 use crate::*;
 
 #[test]
+fn v2_reusing_backbone_buffers_preserves_live_taps() {
+    let mut model = v2_model(v2_cfg("n", 3), Some(37));
+    model.eval();
+    model.fuse().unwrap();
+    let _g = no_grad();
+    let x = rand_img_tensor(1, 64, 96, 17);
+    let saved = model.forward_training_taps(&x, false).unwrap();
+    let backbone = saved.backbone_taps.each_ref().map(f32s);
+    let pyramid = saved.neck_pyramid.each_ref().map(f32s);
+    let actual = folo_core::cpu::in_pool(|| model.forward_features(&x)).unwrap();
+    assert_eq!(actual.each_ref().map(f32s), pyramid);
+    // A different frame can recycle intermediates of matching shapes,
+    // but callers may still hold every returned backbone and neck feature.
+    folo_core::cpu::in_pool(|| model.forward_features(&rand_img_tensor(1, 64, 96, 18))).unwrap();
+    assert_eq!(saved.backbone_taps.each_ref().map(f32s), backbone);
+    assert_eq!(saved.neck_pyramid.each_ref().map(f32s), pyramid);
+}
+
+#[test]
 fn v2_scaling_budgets_shapes_priors_groups_and_invariants() {
     // Scaling alignment, CrossKD lock, budgets, and shapes across n/s/m/l/x
     let (x, mut prev) = (rand_img_tensor(1, 64, 96, 7), 0usize);
