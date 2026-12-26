@@ -20,7 +20,7 @@ pub(crate) use curate_cli::DatasetCliState;
 #[cfg(test)]
 pub(crate) use curate_cli::{DatasetCliMode, DatasetTargetFormat};
 pub(crate) use detail::{DatasetFilterCache, ImageSort};
-pub(crate) use images::file_name;
+pub(crate) use images::{GridFocus, file_name};
 pub(crate) use list::DatasetSort;
 
 pub(super) const UNDERREPRESENTED_BOXES: u64 = 100;
