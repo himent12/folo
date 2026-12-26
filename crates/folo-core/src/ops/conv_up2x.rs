@@ -300,7 +300,7 @@ mod tests {
 
     use super::*;
     use crate::backend::UnaryOp;
-    use crate::ops::test_mock::{MockF16Backend, assert_close};
+    use crate::ops::test_mock::{MockF16Backend, assert_close, f16_backward, leaf};
     use crate::rng::Rng;
     use crate::testing::grad_check;
     use crate::{Device, with_autocast};
@@ -401,8 +401,8 @@ mod tests {
             Tensor::randn([4], 0.0, 0.2, &mut rng),
             Tensor::randn([1, 4, 4, 4], 0.0, 0.3, &mut rng),
         );
-        let xs_ref: Vec<Tensor> = xs_cpu.iter().map(|t| t.detach().requires_grad_()).collect();
-        let (w_ref, b_ref) = (w_cpu.detach().requires_grad_(), b_cpu.detach().requires_grad_());
+        let xs_ref: Vec<Tensor> = xs_cpu.iter().map(leaf).collect();
+        let [w_ref, b_ref] = [&w_cpu, &b_cpu].map(leaf);
         let y_ref = Tensor::cat(&xs_ref.iter().collect::<Vec<_>>(), 1)?
             .conv2d_with(&w_ref, Some(&b_ref), &CONV3X3_P1)?
             .sigmoid()?;
@@ -411,18 +411,14 @@ mod tests {
         let xs_mix: Vec<Tensor> =
             xs_cpu.iter().enumerate().map(|(i, t)| lift(t, i % 2 == 0)).collect::<Result<_>>()?;
         let (w_d, b_d) = (lift(&w_cpu, false)?, lift(&b_cpu, false)?);
-        let y_mix = with_autocast(true, || {
-            Tensor::conv2d_act_cat(
-                &xs_mix.iter().collect::<Vec<_>>(),
-                &w_d,
-                Some(&b_d),
-                &CONV3X3_P1,
-                Some(UnaryOp::Sigmoid),
-            )
-        })?;
-        assert_eq!(y_mix.dtype(), DType::F16);
-        assert_close(&y_mix, &y_ref, 2e-2, "cat AMP mixed fwd");
-        let g_mix = y_mix.backward_with(&go_cpu.to_device(dev)?.to_dtype(DType::F16)?)?;
+        let cat_sigmoid = |xs: &[Tensor], w: &Tensor, b: &Tensor| {
+            let parts: Vec<_> = xs.iter().collect();
+            with_autocast(true, || {
+                Tensor::conv2d_act_cat(&parts, w, Some(b), &CONV3X3_P1, Some(UnaryOp::Sigmoid))
+            })
+        };
+        let y_mix = cat_sigmoid(&xs_mix, &w_d, &b_d)?;
+        let g_mix = f16_backward(dev, &y_mix, &y_ref, &go_cpu, 2e-2, "cat AMP mixed fwd")?;
         for (xd, xr) in xs_mix.iter().zip(&xs_ref) {
             assert_eq!(g_mix.get(xd).unwrap().dtype(), xd.dtype());
             assert_close(g_mix.get(xd).unwrap(), g_ref.get(xr).unwrap(), 3e-2, "cat AMP mixed dx");
@@ -436,15 +432,7 @@ mod tests {
         let xs_f32: Vec<Tensor> = xs_cpu.iter().map(|t| lift(t, false)).collect::<Result<_>>()?;
         let (w_d2, b_d2) = (lift(&w_cpu, false)?, lift(&b_cpu, false)?);
         casts_to_f16.store(0, Ordering::Relaxed);
-        let y_f32 = with_autocast(true, || {
-            Tensor::conv2d_act_cat(
-                &xs_f32.iter().collect::<Vec<_>>(),
-                &w_d2,
-                Some(&b_d2),
-                &CONV3X3_P1,
-                Some(UnaryOp::Sigmoid),
-            )
-        })?;
+        let y_f32 = cat_sigmoid(&xs_f32, &w_d2, &b_d2)?;
         assert_eq!((y_f32.dtype(), casts_to_f16.load(Ordering::Relaxed)), (DType::F16, 7));
 
         // 3. Non-contiguous branch + F16 weight + F32 bias.
@@ -455,12 +443,7 @@ mod tests {
             Tensor::randn([3], 0.0, 0.2, &mut rng),
             Tensor::randn([1, 3, 4, 4], 0.0, 0.3, &mut rng),
         );
-        let (ar, br, w2r, bi2r) = (
-            a_c.detach().requires_grad_(),
-            b_c.detach().requires_grad_(),
-            w2_c.detach().requires_grad_(),
-            bi2_c.detach().requires_grad_(),
-        );
+        let [ar, br, w2r, bi2r] = [&a_c, &b_c, &w2_c, &bi2_c].map(leaf);
         let y2_ref = Tensor::cat(&[&ar, &br.transpose(2, 3)?], 1)?
             .conv2d_with(&w2r, Some(&bi2r), &CONV3X3_P1)?
             .tanh()?;
@@ -471,17 +454,10 @@ mod tests {
         let y2_d = with_autocast(true, || {
             Tensor::conv2d_act_cat(&[&a_d, &b_nc], &w2_d, Some(&bi2_d), &CONV3X3_P1, Some(UnaryOp::Tanh))
         })?;
-        assert_eq!(y2_d.dtype(), DType::F16);
-        assert_close(&y2_d, &y2_ref, 2e-2, "cat AMP non-contig fwd");
-        let g2_d = y2_d.backward_with(&go2_c.to_device(dev)?.to_dtype(DType::F16)?)?;
+        let g2_d = f16_backward(dev, &y2_d, &y2_ref, &go2_c, 2e-2, "cat AMP non-contig fwd")?;
         assert_eq!(
-            (
-                g2_d.get(&a_d).unwrap().dtype(),
-                g2_d.get(&b_dt).unwrap().dtype(),
-                g2_d.get(&w2_d).unwrap().dtype(),
-                g2_d.get(&bi2_d).unwrap().dtype()
-            ),
-            (DType::F16, DType::F32, DType::F16, DType::F32)
+            [&a_d, &b_dt, &w2_d, &bi2_d].map(|t| g2_d.get(t).unwrap().dtype()),
+            [DType::F16, DType::F32, DType::F16, DType::F32]
         );
         assert_close(g2_d.get(&bi2_d).unwrap(), g2_ref.get(&bi2r).unwrap(), 3e-2, "cat AMP non-contig db");
 
@@ -494,20 +470,13 @@ mod tests {
             Tensor::randn([2, 4, 4, 4], 0.0, 0.5, &mut rng),
             Tensor::randn([2, 4, 4, 4], 0.0, 0.3, &mut rng),
         );
-        let (xdr, wdr, bdr, rdr) = (
-            xd_c.detach().requires_grad_(),
-            wd_c.detach().requires_grad_(),
-            bd_c.detach().requires_grad_(),
-            rd_c.detach().requires_grad_(),
-        );
+        let [xdr, wdr, bdr, rdr] = [&xd_c, &wd_c, &bd_c, &rd_c].map(leaf);
         let yd_ref = xdr.conv2d_with(&wdr, Some(&bdr), &p_dw)?.add(&rdr)?;
         let gd_ref = yd_ref.backward_with(&god_c)?;
         let (x_f16, w_f16, b_f32, r_f16) =
             (lift(&xd_c, true)?, lift(&wd_c, true)?, lift(&bd_c, false)?, lift(&rd_c, true)?);
         let y_dw = with_autocast(true, || x_f16.conv2d_add(&w_f16, Some(&b_f32), &r_f16, &p_dw))?;
-        assert_eq!(y_dw.dtype(), DType::F16);
-        assert_close(&y_dw, &yd_ref, 2e-2, "conv2d_add AMP dw fwd");
-        let g_dw = y_dw.backward_with(&god_c.to_device(dev)?.to_dtype(DType::F16)?)?;
+        let g_dw = f16_backward(dev, &y_dw, &yd_ref, &god_c, 2e-2, "conv2d_add AMP dw fwd")?;
         for (p, r, dt) in [
             (&x_f16, &xdr, DType::F16),
             (&w_f16, &wdr, DType::F16),

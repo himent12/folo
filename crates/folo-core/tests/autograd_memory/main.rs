@@ -2,6 +2,7 @@
 
 mod soundness;
 
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -326,6 +327,17 @@ fn storage_free_ops_do_not_retain_input_storage() -> Result<()> {
     Ok(())
 }
 
+/// Keep selected activations alive through backward for the legacy memory baseline.
+fn pin_to(stash: Option<&mut Vec<Tensor>>) -> impl Fn(Tensor) -> Tensor {
+    let stash = stash.map(RefCell::new);
+    move |t| {
+        if let Some(dst) = &stash {
+            dst.borrow_mut().push(t.clone());
+        }
+        t
+    }
+}
+
 struct MiniNet {
     c1_w: Tensor,
     c1_b: Tensor,
@@ -385,13 +397,7 @@ impl MiniNet {
 
     fn forward_ex(&self, x: &Tensor, amp: bool, pin_all: Option<&mut Vec<Tensor>>) -> Result<Tensor> {
         let _ac = amp.then(autocast);
-        let cell = pin_all.is_some().then(|| std::cell::RefCell::new(Vec::new()));
-        let pin = |t: Tensor| -> Tensor {
-            if let Some(c) = &cell {
-                c.borrow_mut().push(t.clone());
-            }
-            t
-        };
+        let pin = pin_to(pin_all);
         let h1 = pin(pin(x.conv2d(&self.c1_w, Some(&self.c1_b), 1, 1, 1, 1)?).silu()?);
         let down = pin(h1.avg_pool2d(2, 2, 0)?);
         let h2 = pin(pin(down.conv2d(&self.c2_w, Some(&self.c2_b), 1, 1, 1, 1)?).gelu()?);
@@ -407,11 +413,7 @@ impl MiniNet {
         let scores = pin(q.matmul(&k.transpose(1, 2)?)?.mul_scalar((c as f32).sqrt().recip())?);
         let attn = pin(scores.softmax(-1)?);
         let out = pin(pin(pin(attn.matmul(&v)?).matmul(&self.o_w)?).add(&tokens)?);
-        let loss = (if amp { out.to_dtype(DType::F32)? } else { out }).square()?.mean_all()?;
-        if let (Some(dst), Some(c)) = (pin_all, cell) {
-            dst.extend(c.into_inner());
-        }
-        Ok(loss)
+        (if amp { out.to_dtype(DType::F32)? } else { out }).square()?.mean_all()
     }
 }
 
@@ -506,13 +508,7 @@ fn progressive_release_reduces_peak_live_bytes() -> Result<()> {
     let run_forward =
         |keep_all: Option<&mut Vec<Tensor>>, probe: Option<&Arc<Mutex<Vec<usize>>>>| -> Result<Tensor> {
             let mut h = x.clone();
-            let cell = keep_all.is_some().then(|| std::cell::RefCell::new(Vec::new()));
-            let pin = |t: Tensor| -> Tensor {
-                if let Some(c) = &cell {
-                    c.borrow_mut().push(t.clone());
-                }
-                t
-            };
+            let pin = pin_to(keep_all);
             for i in 0..layers {
                 let res =
                     pin(pin(pin(pin(pin(h.conv2d(&conv_ws[i], Some(&conv_bs[i]), 1, 1, 1, 1)?).silu()?)
@@ -530,27 +526,21 @@ fn progressive_release_reduces_peak_live_bytes() -> Result<()> {
                     res
                 };
             }
-            let loss = pin(pin(pin(h.reshape([2, 32, 256])?).softmax(-1)?).mean(-1, false)?).sum_all()?;
-            if let (Some(dst), Some(c)) = (keep_all, cell) {
-                dst.extend(c.into_inner());
-            }
-            Ok(loss)
+            pin(pin(pin(h.reshape([2, 32, 256])?).softmax(-1)?).mean(-1, false)?).sum_all()
         };
 
     let base_live = stats.live();
-    let (peak_legacy, fwd_live_legacy) = stats.measure_peak(base_live, || {
-        let mut pinned = Vec::new();
-        let loss = run_forward(Some(&mut pinned), None)?;
-        let fwd = stats.live() - base_live;
-        assert_eq!(loss.backward()?.len(), 2 * layers);
-        Ok(fwd)
-    })?;
-    let (peak_graph_edge, fwd_live_new) = stats.measure_peak(base_live, || {
-        let loss = run_forward(None, None)?;
-        let fwd = stats.live() - base_live;
-        assert_eq!(loss.backward()?.len(), 2 * layers);
-        Ok(fwd)
-    })?;
+    let measure_retained = |pin_all: bool| {
+        stats.measure_peak(base_live, || {
+            let mut pinned = Vec::new();
+            let loss = run_forward(pin_all.then_some(&mut pinned), None)?;
+            let fwd = stats.live() - base_live;
+            assert_eq!(loss.backward()?.len(), 2 * layers);
+            Ok(fwd)
+        })
+    };
+    let (peak_legacy, fwd_live_legacy) = measure_retained(true)?;
+    let (peak_graph_edge, fwd_live_new) = measure_retained(false)?;
     let samples = Arc::new(Mutex::new(Vec::new()));
     let (_, post_bwd_live) = stats.measure_peak(base_live, || {
         let loss = run_forward(None, Some(&samples))?;
@@ -595,19 +585,17 @@ fn progressive_release_reduces_peak_live_bytes() -> Result<()> {
     Tensor::prewarm_f16_caches(&param_refs)?;
     let base16 = stats16.live();
 
-    let (peak_amp_legacy, ()) = stats16.measure_peak(base16, || {
-        let mut pinned = Vec::new();
-        let _g = net.forward_ex(&x16, true, Some(&mut pinned))?.backward()?;
-        Ok(())
-    })?;
-    let (peak_amp_graph_edge, ()) = stats16.measure_peak(base16, || {
-        let _g = net.forward_ex(&x16, true, None)?.backward()?;
-        Ok(())
-    })?;
-    let (peak_amp_consuming, ()) = stats16.measure_peak(base16, || {
-        let _g = net.forward_ex(&x16, true, None)?.backward_consuming()?;
-        Ok(())
-    })?;
+    let measure_amp = |pin_all: bool, backward: fn(Tensor) -> Result<folo_core::Grads>| {
+        stats16.measure_peak(base16, || {
+            let mut pinned = Vec::new();
+            let loss = net.forward_ex(&x16, true, pin_all.then_some(&mut pinned))?;
+            let _g = backward(loss)?;
+            Ok(())
+        })
+    };
+    let (peak_amp_legacy, ()) = measure_amp(true, |loss| loss.backward())?;
+    let (peak_amp_graph_edge, ()) = measure_amp(false, |loss| loss.backward())?;
+    let (peak_amp_consuming, ()) = measure_amp(false, Tensor::backward_consuming)?;
     let amp_red = (1.0 - peak_amp_consuming as f64 / peak_amp_legacy as f64) * 100.0;
     assert!(
         peak_amp_graph_edge < peak_amp_legacy && peak_amp_consuming < peak_amp_graph_edge && amp_red >= 25.0

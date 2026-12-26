@@ -472,6 +472,25 @@ pub(crate) mod test_mock {
         }
     }
 
+    /// Independent autograd leaf sharing the fixture's storage.
+    pub(crate) fn leaf(t: &Tensor) -> Tensor {
+        t.detach().requires_grad_()
+    }
+
+    /// Check the F16 forward result against the CPU reference before seeding backward.
+    pub(crate) fn f16_backward(
+        dev: Device,
+        y: &Tensor,
+        reference: &Tensor,
+        grad: &Tensor,
+        tol: f32,
+        tag: &str,
+    ) -> Result<crate::Grads> {
+        assert_eq!(y.dtype(), DType::F16, "{tag}");
+        assert_close(y, reference, tol, tag);
+        y.backward_with(&grad.to_device(dev)?.to_dtype(DType::F16)?)
+    }
+
     pub(crate) fn assert_close(got: &Tensor, want: &Tensor, tol: f32, label: &str) {
         let g = got.to_device(Device::Cpu).unwrap().to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap();
         let w = want.to_device(Device::Cpu).unwrap().to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap();

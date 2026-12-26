@@ -627,9 +627,24 @@ fn peak_suppress_backward_composite(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ops::test_mock::assert_close;
+    use crate::ops::test_mock::{assert_close, leaf};
     use crate::rng::Rng;
     use crate::testing::{GradCheck, grad_check_with};
+
+    fn check_peak_suppress(inputs: [&Tensor; 3], dy: &Tensor, forward: Option<&str>, tags: [&str; 3]) {
+        let actual = inputs.map(leaf);
+        let y = actual[0].peak_suppress(&actual[1], &actual[2]).unwrap();
+        let grads = y.backward_with(dy).unwrap();
+        let reference = inputs.map(leaf);
+        let want = peak_suppress_composite(&reference[0], &reference[1], &reference[2]).unwrap();
+        let expected = want.backward_with(dy).unwrap();
+        if let Some(tag) = forward {
+            assert_close(&y, &want, 1e-5, tag);
+        }
+        for ((x, r), tag) in actual.iter().zip(&reference).zip(tags) {
+            assert_close(grads.get(x).unwrap(), expected.get(r).unwrap(), 1e-5, tag);
+        }
+    }
 
     #[test]
     fn peak_suppress_cpu_matches_composite_and_grad_check() {
@@ -640,29 +655,7 @@ mod tests {
             let gate = Tensor::rand_uniform([b, 1, h, w], -2.5, 2.5, &mut rng);
             let dy = Tensor::rand_uniform([b, c, h, w], -1.0, 1.0, &mut rng);
 
-            let (c1, a1, g1) = (
-                cls.detach().requires_grad_(),
-                alpha.detach().requires_grad_(),
-                gate.detach().requires_grad_(),
-            );
-            let y1 = c1.peak_suppress(&a1, &g1).unwrap();
-            let gs1 = y1.backward_with(&dy).unwrap();
-            let (c2, a2, g2) = (
-                cls.detach().requires_grad_(),
-                alpha.detach().requires_grad_(),
-                gate.detach().requires_grad_(),
-            );
-            let y2 = peak_suppress_composite(&c2, &a2, &g2).unwrap();
-            let gs2 = y2.backward_with(&dy).unwrap();
-
-            assert_close(&y1, &y2, 1e-5, "ps_fwd");
-            for (g, w, tag) in [
-                (gs1.get(&c1).unwrap(), gs2.get(&c2).unwrap(), "ps_dc"),
-                (gs1.get(&a1).unwrap(), gs2.get(&a2).unwrap(), "ps_da"),
-                (gs1.get(&g1).unwrap(), gs2.get(&g2).unwrap(), "ps_dg"),
-            ] {
-                assert_close(g, w, 1e-5, tag);
-            }
+            check_peak_suppress([&cls, &alpha, &gate], &dy, Some("ps_fwd"), ["ps_dc", "ps_da", "ps_dg"]);
         }
         let cls = Tensor::rand_uniform([2, 3, 5, 5], -2.0, 2.0, &mut rng);
         let alpha = Tensor::from_slice(&[-4.0f32, 0.54132485, 5.0], [3]).unwrap();
@@ -683,19 +676,7 @@ mod tests {
         let gate = Tensor::from_slice(&[0.3f32; 9], [1, 1, 3, 3]).unwrap();
         let dy =
             Tensor::from_slice(&[1.0f32, -2.0, 3.0, -4.0, 5.0, -6.0, 7.0, -8.0, 9.0], [1, 1, 3, 3]).unwrap();
-        let (c1, a1, g1) =
-            (cls.detach().requires_grad_(), alpha.detach().requires_grad_(), gate.detach().requires_grad_());
-        let gs1 = c1.peak_suppress(&a1, &g1).unwrap().backward_with(&dy).unwrap();
-        let (c2, a2, g2) =
-            (cls.detach().requires_grad_(), alpha.detach().requires_grad_(), gate.detach().requires_grad_());
-        let gs2 = peak_suppress_composite(&c2, &a2, &g2).unwrap().backward_with(&dy).unwrap();
-        for (a, b, tag) in [
-            (gs1.get(&c1).unwrap(), gs2.get(&c2).unwrap(), "tie dc"),
-            (gs1.get(&a1).unwrap(), gs2.get(&a2).unwrap(), "tie da"),
-            (gs1.get(&g1).unwrap(), gs2.get(&g2).unwrap(), "tie dg"),
-        ] {
-            assert_close(a, b, 1e-5, tag);
-        }
+        check_peak_suppress([&cls, &alpha, &gate], &dy, None, ["tie dc", "tie da", "tie dg"]);
         let mut v = vec![1.0f32; 9];
         v[4] = f32::NAN;
         assert!(
@@ -714,18 +695,8 @@ mod tests {
             Tensor::zeros([0, 1, 4, 4]).requires_grad_(),
         );
         let z_out = z_cls.peak_suppress(&z_a, &z_g).unwrap();
-        assert_eq!(
-            (
-                z_out.dims(),
-                z_out
-                    .backward_with(&Tensor::zeros([0, 3, 4, 4]))
-                    .unwrap()
-                    .get(&z_a)
-                    .unwrap()
-                    .to_vec::<f32>()
-                    .unwrap()
-            ),
-            (&[0, 3, 4, 4][..], vec![0.0; 3])
-        );
+        let grads = z_out.backward_with(&Tensor::zeros([0, 3, 4, 4])).unwrap();
+        assert_eq!(z_out.dims(), &[0, 3, 4, 4]);
+        assert_eq!(grads.get(&z_a).unwrap().to_vec::<f32>().unwrap(), vec![0.0; 3]);
     }
 }
