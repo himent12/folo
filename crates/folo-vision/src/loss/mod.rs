@@ -593,7 +593,6 @@ pub fn device_loss_supported(box_raw: &Tensor, cfg: &LossConfig) -> bool {
         && matches!(cfg.box_loss, BoxLossKind::Ciou | BoxLossKind::Rpiou | BoxLossKind::Saeiou)
         && (1..=folo_gpu::detect::MAX_TOPK).contains(&cfg.tal.topk)
         && cfg.tal.topk2 != Some(0)
-        && cfg.tal.stal_min_px == 0.0
         && (2..=folo_gpu::detect::MAX_REG_MAX).contains(&cfg.reg_max)
 }
 

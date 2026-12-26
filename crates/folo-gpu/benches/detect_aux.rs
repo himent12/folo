@@ -42,6 +42,7 @@ fn loss_settings(reg_max: usize) -> LossSettings {
             min_box_size: 0.0,
             eps_free: false,
             nwd_weight: 0.0,
+            stal_min_px: 0.0,
         },
         mal_gamma: 0.0,
         cls_loss: ClsLossKind::Bce,

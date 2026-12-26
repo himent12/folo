@@ -97,11 +97,19 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
             matches!(spec.get_u32("EB", 4), 4 | 8) || (spec.get_u32("EB", 4) == 2 && spec.is_f16())
         }
         "tal_topk" => {
-            (1..=MAX_TOPK).contains(&u("K", 0)) && [1, 2, 4, 8, 16, 32, 64, 128].contains(&u("WG", 0))
+            (1..=MAX_TOPK).contains(&u("K", 0))
+                && [1, 2, 4, 8, 16, 32, 64, 128].contains(&u("WG", 0))
+                && matches!(spec.get("HAS_STAL"), None | Some(SpecVal::Bool(_)))
         }
         "tal_targets" => {
             (1..=MAX_TOPK).contains(&u("K", 0))
                 && u("K2", 0) <= MAX_TOPK
+                && matches!(spec.get("HAS_WEIGHTS"), None | Some(SpecVal::Bool(_)))
+                && matches!(spec.get("HAS_STAL"), None | Some(SpecVal::Bool(_)))
+                && !(spec.get_bool("HAS_STAL") && spec.get_bool("HAS_WEIGHTS"))
+        }
+        "tal_stal_rescue" => {
+            (1..=MAX_TOPK).contains(&u("K", 0))
                 && matches!(spec.get("HAS_WEIGHTS"), None | Some(SpecVal::Bool(_)))
         }
         "det_box" => {
@@ -505,8 +513,12 @@ mod tests {
             ("u8_to_float_scale", sp!(VEC4 = true, f16)),
             ("rgb8_hwc_to_chw_norm", sp!(VEC4 = true)),
             ("tal_topk", sp!(K = 64, WG = 16)),
+            ("tal_topk", sp!(K = 10, WG = 128, HAS_STAL = true)),
             ("tal_targets", sp!(K = 10, K2 = 0)),
             ("tal_targets", sp!(K = 10, K2 = 1, HAS_WEIGHTS = true)),
+            ("tal_targets", sp!(K = 10, K2 = 0, HAS_STAL = true)),
+            ("tal_stal_rescue", sp!(K = 10)),
+            ("tal_stal_rescue", sp!(K = 7, HAS_WEIGHTS = true)),
             ("det_box", sp!(R = 16, K = 10)),
             (
                 "det_box",
@@ -760,9 +772,15 @@ mod tests {
             ("scatter", sp!(RANK = 65536)),
             ("scatter_vec4", sp!(RANK = 9)),
             ("tal_topk", sp!(K = 65)),
+            ("tal_topk", sp!(K = 10, WG = 64, HAS_STAL = 1)),
             ("tal_targets", sp!(K = 0)),
             ("tal_targets", sp!(K = 10, K2 = 65536)),
             ("tal_targets", sp!(K = 10, HAS_WEIGHTS = 1)),
+            ("tal_targets", sp!(K = 10, HAS_STAL = 1)),
+            ("tal_targets", sp!(K = 10, K2 = 0, HAS_STAL = true, HAS_WEIGHTS = true)),
+            ("tal_stal_rescue", sp!(K = 0)),
+            ("tal_stal_rescue", sp!(K = 65)),
+            ("tal_stal_rescue", sp!(K = 10, HAS_WEIGHTS = 1)),
             ("det_box", sp!(R = 33)),
             ("det_box", sp!(R = 1, K = 10)),
             ("det_box", sp!(R = 16, K = 0)),

@@ -54,6 +54,7 @@ fn gpu_tal(cfg: &LossConfig) -> folo_gpu::detect::TalSettings {
         min_box_size: t.min_box_size,
         eps_free: t.eps_free,
         nwd_weight: t.nwd_weight,
+        stal_min_px: t.stal_min_px,
     }
 }
 

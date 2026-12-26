@@ -1,14 +1,137 @@
-//! Detection-loss benchmark: B = 16 at 640x640 (8400 anchors), 80 classes, 8 gts per image, on the CPU.
+//! Detection-loss benchmark: B = 16 at 640x640 (8400 anchors), 80 classes, 8 gts per image, on the CPU,
+//! or paired GPU STAL (`stal_min_px = 16.0`) vs host fallback (`detection_loss_host`) on `[B=32, nc=80, A=8400]`
+//! when `FOLO_BENCH_GPU_STAL=1`.
 //! Run with `cargo bench -p folo-vision --bench loss`.
 
 mod common;
 
-use common::{Rng, bench_med_min as bench};
+use std::time::Instant;
+
+use common::{Rng, bench_med_min as bench, env, env_flag, gpu_init, ms, stats_f64};
 use folo_core::Tensor;
+use folo_core::backend::synchronize;
+use folo_vision::assign::TalConfig;
+use folo_vision::boxes::Xyxy;
 use folo_vision::decode::make_anchors;
-use folo_vision::loss::{LossConfig, assign_batch, detection_loss};
+use folo_vision::loss::{
+    ImageTargets, LossConfig, assign_batch, detection_loss, detection_loss_host, device_loss_supported,
+};
+
+fn bench_gpu_stal() {
+    let Some((dev, ctx)) = gpu_init("benchmark GPU STAL detection loss") else { return };
+    let b: usize = env("FOLO_BENCH_BATCH", 32);
+    let nc: usize = env("FOLO_BENCH_NC", 80);
+    let gts: usize = env("FOLO_BENCH_GTS", 12);
+    let rounds: usize = env("FOLO_BENCH_ROUNDS", 15);
+    let reg_max = 16usize;
+    let anchors = make_anchors(640, 640, &[8, 16, 32], 0.5);
+    let a = anchors.len();
+    println!(
+        "GPU STAL paired bench on {} ({}): B={b}, nc={nc}, A={a}, gts/img={gts} (half tiny 4..14px, half 24..240px), rounds={rounds}",
+        ctx.summary().name,
+        ctx.summary().backend
+    );
+
+    let mut rng = Rng::new(0x57A1_B34C);
+    let reg: Vec<f32> = (0..b * 4 * reg_max * a).map(|_| 2.0 + rng.range(-1.0, 1.0)).collect();
+    let cls: Vec<f32> = (0..b * nc * a).map(|_| rng.range(-10.0, -4.0)).collect();
+    let bx_gpu = Tensor::from_vec(reg, [b, 4 * reg_max, a]).unwrap().to_device(dev).unwrap();
+    let cx_gpu = Tensor::from_vec(cls, [b, nc, a]).unwrap().to_device(dev).unwrap();
+    let targets: Vec<ImageTargets> = (0..b)
+        .map(|_| {
+            let mut boxes = Vec::with_capacity(gts);
+            let mut labels = Vec::with_capacity(gts);
+            for j in 0..gts {
+                let bx = if j < gts / 2 {
+                    let (w, h) = (rng.range(4.0, 14.0), rng.range(4.0, 14.0));
+                    let (x, y) = (rng.range(0.0, 640.0 - w), rng.range(0.0, 640.0 - h));
+                    Xyxy::new(x, y, x + w, y + h)
+                } else {
+                    rng.bbox(640.0, 24.0, 240.0)
+                };
+                boxes.push(bx);
+                labels.push(rng.below(nc) as u32);
+            }
+            ImageTargets { boxes, labels, weights: None }
+        })
+        .collect();
+
+    let cfg_std = LossConfig::default();
+    let cfg_stal =
+        LossConfig { tal: TalConfig { stal_min_px: 16.0, ..TalConfig::default() }, ..LossConfig::default() };
+    assert!(device_loss_supported(&bx_gpu, &cfg_stal));
+
+    // Warmup & numerical parity check.
+    let g_stal = detection_loss(&bx_gpu, &cx_gpu, &anchors, &targets, &cfg_stal).unwrap();
+    let h_stal = detection_loss_host(&bx_gpu, &cx_gpu, &anchors, &targets, &cfg_stal).unwrap();
+    let g_std = detection_loss(&bx_gpu, &cx_gpu, &anchors, &targets, &cfg_std).unwrap();
+    synchronize(dev).unwrap();
+    let diff = (g_stal.total_value - h_stal.total_value).abs();
+    println!(
+        "parity: gpu_stal={:.4} (fg={}) vs host_stal={:.4} (fg={}), diff={diff:.2e}; gpu_std_fg={}",
+        g_stal.total_value, g_stal.num_fg, h_stal.total_value, h_stal.num_fg, g_std.num_fg
+    );
+    assert_eq!(g_stal.num_fg, h_stal.num_fg);
+    assert!(diff <= 1e-3 * h_stal.total_value.abs().max(1.0));
+
+    for mode in ["fwd", "fwd+bwd"] {
+        let do_bwd = mode == "fwd+bwd";
+        let run_one = |use_host: bool, cfg: &LossConfig| -> f64 {
+            let (bx, cx) = (bx_gpu.detach().requires_grad_(), cx_gpu.detach().requires_grad_());
+            synchronize(dev).unwrap();
+            let t0 = Instant::now();
+            let out = if use_host {
+                detection_loss_host(&bx, &cx, &anchors, &targets, cfg).unwrap()
+            } else {
+                detection_loss(&bx, &cx, &anchors, &targets, cfg).unwrap()
+            };
+            if do_bwd {
+                let _ = out.total.backward().unwrap();
+            }
+            synchronize(dev).unwrap();
+            ms(t0.elapsed())
+        };
+        // Warmup 2 rounds.
+        for _ in 0..2 {
+            let _ = run_one(false, &cfg_stal);
+            let _ = run_one(false, &cfg_std);
+            let _ = run_one(true, &cfg_stal);
+        }
+        let (mut t_gpu_stal, mut t_gpu_std, mut t_host_stal) =
+            (Vec::with_capacity(rounds), Vec::with_capacity(rounds), Vec::with_capacity(rounds));
+        for r in 0..rounds {
+            if r % 2 == 0 {
+                t_gpu_stal.push(run_one(false, &cfg_stal));
+                t_host_stal.push(run_one(true, &cfg_stal));
+                t_gpu_std.push(run_one(false, &cfg_std));
+            } else {
+                t_host_stal.push(run_one(true, &cfg_stal));
+                t_gpu_std.push(run_one(false, &cfg_std));
+                t_gpu_stal.push(run_one(false, &cfg_stal));
+            }
+        }
+        let s_gs = stats_f64(&mut t_gpu_stal);
+        let s_g0 = stats_f64(&mut t_gpu_std);
+        let s_hs = stats_f64(&mut t_host_stal);
+        println!(
+            "[{mode}] GPU stal=16.0: med {:.2} ms (min {:.2}) | GPU stal=0.0: med {:.2} ms (min {:.2}) | Host fallback stal=16.0: med {:.2} ms (min {:.2}) | speedup vs host: {:.2}x (overhead vs stal=0: {:+.2} ms)",
+            s_gs.median,
+            s_gs.min,
+            s_g0.median,
+            s_g0.min,
+            s_hs.median,
+            s_hs.min,
+            s_hs.median / s_gs.median,
+            s_gs.median - s_g0.median,
+        );
+    }
+}
 
 fn main() {
+    if env_flag("FOLO_BENCH_GPU_STAL") {
+        bench_gpu_stal();
+        return;
+    }
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     println!("folo-vision loss bench, {threads} threads available");
     let mut rng = Rng::new(0x1055);

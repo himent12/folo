@@ -749,8 +749,10 @@ such tiny targets (requiring finite positive-area boxes) use a scale-aware NWD s
 `k_min = min(topk, topk2.unwrap_or(2).min(2))` (`2` for `o2m`, `1` for `o2o`) nearest anchors by center distance when
 fewer than `k_min` anchors lie inside the candidate box, and run a post-conflict rescue pass that fills any deficit up
 to `k_min` from unassigned anchors or donors above their minimum match count (widening across all anchors if needed,
-breaking ties by nearest anchor, and flooring `t[a] >= 0.1` on rescued anchors). When `stal_min_px > 0`, `detection_loss`
-routes through the host assigner (`assign_batch`) so grid-indexed and general assignment match bit-for-bit.
+breaking ties by nearest anchor, and flooring `t[a] >= 0.1` on rescued anchors). Both CPU (`assign_batch`) and GPU
+(`folo_gpu::detect::assign`, via `HAS_STAL`-specialized `tal_topk.wgsl` + `tal_stal_rescue.wgsl`) execute this exact
+STAL rule natively on-device so `detection_loss`, `iou_quality_loss`, `go_lsd_loss`, `aux_head`, `o2o`, and
+distillation remain 100% on-device with `stal_min_px > 0`.
 
 **Soft-weighted pseudo-label training (opt-in `loss.pseudo_weight_gamma > 0`, default `0.0`, validated in `[0, 10]`).**
 When a dataset carries per-box confidence scores (COCO `ann["score"]` or YOLO `soft_scores.jsonl`, `docs/DATA.md`) and

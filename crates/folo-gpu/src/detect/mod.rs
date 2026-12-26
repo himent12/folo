@@ -14,7 +14,9 @@ use crate::context::GpuContext;
 use crate::kernels::detect::{self as k, DetectDesc};
 use crate::pool::GpuBuffer;
 
-pub use crate::kernels::detect::{CANDIDATE_RECORD_WORDS, MAX_REG_MAX, MAX_TOPK, candidate_region_words};
+pub use crate::kernels::detect::{
+    CANDIDATE_RECORD_WORDS, MAX_REG_MAX, MAX_TOPK, STAL_RESCUE_WORKGROUP_STORAGE, candidate_region_words,
+};
 pub use aux_loss::{go_lsd_loss, iou_quality_loss};
 
 /// Assigner settings (folo-vision's `TalConfig`).
@@ -36,6 +38,8 @@ pub struct TalSettings {
     pub eps_free: bool,
     /// Scale-adaptive NWD blending weight in TAL (`0.0` = legacy CIoU).
     pub nwd_weight: f32,
+    /// Small-Target-Aware Label Assignment threshold in input pixels (`0.0` = disabled).
+    pub stal_min_px: f32,
 }
 
 /// Classification loss family for [`detection_loss`].
@@ -271,6 +275,7 @@ fn check(
         return Err(err("topk2 must be at least 1"));
     }
     check_f32("tal.nwd_weight", tal.nwd_weight, (0.0..=1.0).contains(&tal.nwd_weight), "in [0, 1]")?;
+    check_f32("tal.stal_min_px", tal.stal_min_px, tal.stal_min_px >= 0.0, ">= 0")?;
     Ok(DetectDesc {
         g: gts.iter().map(|g| g.boxes.len()).max().unwrap_or(0),
         k: tal.topk,
@@ -282,6 +287,7 @@ fn check(
         min_box_size: tal.min_box_size,
         eps_free: tal.eps_free,
         tal_nwd_weight: tal.nwd_weight,
+        stal_min_px: tal.stal_min_px,
         has_gt_weights: gts.iter().any(|g| g.weights.is_some()),
         ..DetectDesc::base(b, a, nc)
     })
@@ -344,8 +350,27 @@ fn assign_impl(
     let (slots, slot) = bufs.alloc(DType::U32, &[d.b, d.g, d.k, 2], false)?;
     let (dense_t, dense_b) = bufs.alloc(DType::U32, &[2, d.b, d.a], true)?;
     let (misc, misc_b) = bufs.alloc(DType::U32, &[4], true)?;
-    k::assign(&bufs.ctx, &d, &box_buf, &cls_buf, &meta_raw, &pd, &pick, &own, &slot, &dense_b, &misc_b)
-        .map_err(gpu)?;
+    let (_gt_info, gt_info_b) = if d.stal_min_px > 0.0 && d.slots() > 0 {
+        let (t, b) = bufs.alloc(DType::U32, &[d.b, d.g], false)?;
+        (Some(t), Some(b))
+    } else {
+        (None, None)
+    };
+    k::assign(
+        &bufs.ctx,
+        &d,
+        &box_buf,
+        &cls_buf,
+        &meta_raw,
+        &pd,
+        &pick,
+        &own,
+        &slot,
+        &dense_b,
+        &misc_b,
+        gt_info_b.as_ref(),
+    )
+    .map_err(gpu)?;
     Ok((bufs, Assignment { desc: d, picks, slots, dense: dense_t, meta, misc }, (bt, box_buf), (ct, cls_buf)))
 }
 
