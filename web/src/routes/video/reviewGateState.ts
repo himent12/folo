@@ -12,7 +12,7 @@ import { toast } from '$lib/ui/toast';
 import { DEFAULT_DHASH_THRESHOLD } from '$lib/video/dhash';
 import {
   buildFineTuneTrainConfig, buildVideoDatasetRequest, evaluateBeforeAfterModels, exportReviewedVideoDataset,
-  pageAllLabelImages, startConfirmedFineTune, UnreviewedTestHoldoutError, waitForTrainingRun, type EvaluateBeforeAfterResult,
+  forEachLabelImagePage, startConfirmedFineTune, UnreviewedTestHoldoutError, waitForTrainingRun, type EvaluateBeforeAfterResult,
 } from '$lib/video/handoff';
 import { datasetsChanged } from '../datasets/changes';
 import { classesMatchExactOrder, formatClassListPreview } from './classMap';
@@ -145,15 +145,16 @@ export function createReviewAndEvalState(deps: ReviewGateDeps) {
         if (!currentJob()) return;
         activeJob.set(job);
         if (!exportDatasetName.peek().trim()) exportDatasetName.set(job.name);
-        const allImages = await pageAllLabelImages(tok.api, jobId, {}, request.signal, currentJob);
-        if (!allImages) return;
         const unrevTest: LabelImage[] = [];
         let unrevCount = 0, reservedCount = 0;
-        for (const im of allImages) {
-          const isTest = im.provenance?.split_hint === 'test';
-          if (isTest) reservedCount++;
-          if (!isImageReviewed(im)) { unrevCount++; if (isTest) unrevTest.push(im); }
-        }
+        const ok = await forEachLabelImagePage(tok.api, jobId, (images) => {
+          for (const im of images) {
+            const isTest = im.provenance?.split_hint === 'test';
+            if (isTest) reservedCount++;
+            if (!isImageReviewed(im)) { unrevCount++; if (isTest) unrevTest.push(im); }
+          }
+        }, { signal: request.signal, shouldContinue: currentJob });
+        if (!ok) return;
         unreviewedTotal.set(unrevCount); unreviewedTestImages.set(unrevTest); reservedTestTotal.set(reservedCount);
 
         if (job.dataset_id && snapExportSeq === exportSeq && (exportedForJobId.peek() !== jobId || exportedDataset.peek()?.id !== job.dataset_id)) {
@@ -223,9 +224,11 @@ export function createReviewAndEvalState(deps: ReviewGateDeps) {
     try {
       const strategy = exportSplitStrategy.peek();
       if (strategy === 'random' && !allowRandomDiscardHoldout.peek()) {
-        const allImages = await pageAllLabelImages(tok.api, jobId, {}, request.signal, currentJob);
-        if (!allImages) return;
-        const liveReserved = allImages.reduce((n, im) => n + (im.provenance?.split_hint === 'test' ? 1 : 0), 0);
+        let liveReserved = 0;
+        const ok = await forEachLabelImagePage(tok.api, jobId, (images) => {
+          for (const im of images) if (im.provenance?.split_hint === 'test') liveReserved++;
+        }, { signal: request.signal, shouldContinue: currentJob });
+        if (!ok) return;
         reservedTestTotal.set(liveReserved);
         if (liveReserved > 0) {
           exportError.set(new Error(`Cannot export with Random split: this job has ${liveReserved} reserved untouched test ${liveReserved === 1 ? 'frame' : 'frames'}. Confirm retiring the untouched test holdout or switch back to Temporal blocks.`));

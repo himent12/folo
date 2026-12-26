@@ -72,16 +72,20 @@ export default function FootagePanel(props: { s: VideoWorkflowState }) {
   const clipRole = (c: () => ClipEntry) => (
     <Select size="sm" label={`Split role for ${c().clip}`} value={c().role} options={CLIP_ROLE_OPTIONS} disabled={s.scanning.get()} onchange={(role) => s.setClipRole(c().id, role)} />
   );
-  const demoButtons = (compact: boolean) => hub.api.mock ? (
+  const demoButtons = (compact: boolean) => (
     <>
-      <Button size={compact ? 'sm' : undefined} variant={compact ? 'ghost' : 'secondary'} icon={FlaskConical} disabled={compact && s.scanning.get()} data-load-demo="three-clip" onclick={() => s.loadDemoClips('three_clip_demo')}>
-        {compact ? '3-clip synthetic demo' : 'Load 3-clip synthetic demo'}
-      </Button>
-      <Button size={compact ? 'sm' : undefined} variant="ghost" icon={FlaskConical} disabled={compact && s.scanning.get()} data-load-demo="looped-stress" onclick={() => s.loadDemoClips('looped_stress')}>
-        {compact ? '30-min looped stress fixture' : 'Load 30-min looped stress fixture'}
-      </Button>
+      {hub.api.mock ? (
+        <>
+          <Button size={compact ? 'sm' : undefined} variant={compact ? 'ghost' : 'secondary'} icon={FlaskConical} disabled={compact && s.scanning.get()} data-load-demo="three-clip" onclick={() => s.loadDemoClips('three_clip_demo')}>
+            {compact ? '3-clip synthetic demo' : 'Load 3-clip synthetic demo'}
+          </Button>
+          <Button size={compact ? 'sm' : undefined} variant="ghost" icon={FlaskConical} disabled={compact && s.scanning.get()} data-load-demo="looped-stress" onclick={() => s.loadDemoClips('looped_stress')}>
+            {compact ? '30-min looped stress fixture' : 'Load 30-min looped stress fixture'}
+          </Button>
+        </>
+      ) : null}
     </>
-  ) : null;
+  );
 
   function onDrop(e: DragEvent) {
     e.preventDefault();
@@ -103,12 +107,16 @@ export default function FootagePanel(props: { s: VideoWorkflowState }) {
       <Panel
         title="1. Footage clips"
         meta={s.clips.get().length ? count(s.clips.get().length, 'clip') : undefined}
-        actions={() => s.clips.get().length ? (
+        actions={() => (
           <>
-            <Button size="sm" variant="secondary" icon={Upload} disabled={s.scanning.get()} onclick={() => fileInput.click()}>Add clips</Button>
-            <Button size="sm" variant="ghost" icon={Trash2} disabled={s.scanning.get()} onclick={() => s.clearClips()}>Clear all</Button>
+            {s.clips.get().length ? (
+              <>
+                <Button size="sm" variant="secondary" icon={Upload} disabled={s.scanning.get()} onclick={() => fileInput.click()}>Add clips</Button>
+                <Button size="sm" variant="ghost" icon={Trash2} disabled={s.scanning.get()} onclick={() => s.clearClips()}>Clear all</Button>
+              </>
+            ) : null}
           </>
-        ) : null}
+        )}
       >
         <div
           class="drop-zone" class:dragging={s.dragging.get()}

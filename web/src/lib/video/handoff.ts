@@ -89,23 +89,21 @@ export function reservedTestConflictMessage(skipped: readonly SkippedImage[], pr
   return `${prefix}: ${skipped.length} reserved test ${skipped.length === 1 ? 'frame was' : 'frames were'} skipped on ingest (${details}). Existing labels were not modified; use a separate job or remove duplicate non-test frames before exporting.`;
 }
 
-/** Pages through all images of a labeling job matching `query`, returning `null` if `shouldContinue` becomes false. */
-export async function pageAllLabelImages(
+/** Streams pages of a labeling job's images to `onPage`, returning `false` if `shouldContinue` becomes false. */
+export async function forEachLabelImagePage(
   api: Pick<Api, 'labelImages'>,
   jobId: string,
-  query: Omit<LabelImagesQuery, 'offset' | 'limit'> = {},
-  signal?: AbortSignal,
-  shouldContinue?: () => boolean,
-): Promise<LabelImage[] | null> {
-  const images: LabelImage[] = [];
+  onPage: (images: readonly LabelImage[]) => void,
+  opts: { query?: Omit<LabelImagesQuery, 'offset' | 'limit'>; signal?: AbortSignal; shouldContinue?: () => boolean } = {},
+): Promise<boolean> {
   for (let offset = 0; ;) {
-    const page = await api.labelImages(jobId, { ...query, offset, limit: 1000 }, signal);
-    if (shouldContinue && !shouldContinue()) return null;
-    images.push(...page.images);
+    const page = await api.labelImages(jobId, { ...opts.query, offset, limit: 1000 }, opts.signal);
+    if (opts.shouldContinue && !opts.shouldContinue()) return false;
+    onPage(page.images);
     offset += page.images.length;
     if (offset >= page.total || page.images.length === 0) break;
   }
-  return images;
+  return true;
 }
 
 /** Maps a selected video frame (or `CandidateFrame` + `blob`) into a `File` + PR #1236 `UploadImageMeta` pair. */
@@ -264,11 +262,15 @@ export async function exportReviewedVideoDataset(
   if (req.reviewed_only && (req.split_strategy ?? 'random') === 'temporal_blocks') {
     const testClips = new Set((req.test_clips ?? []).map((s) => s.trim()).filter(Boolean));
     const valClips = new Set((req.val_clips ?? []).map((s) => s.trim()).filter(Boolean));
-    const unreviewed = (await pageAllLabelImages(api, jobId, { reviewed: false }, signal)) ?? [];
-    const unreviewedTest = unreviewed.filter((im) => {
-      const clip = im.provenance?.clip?.trim() ?? '';
-      return (clip !== '' && testClips.has(clip)) || (im.provenance?.split_hint === 'test' && !(clip !== '' && valClips.has(clip)));
-    });
+    const unreviewedTest: LabelImage[] = [];
+    await forEachLabelImagePage(api, jobId, (images) => {
+      for (const im of images) {
+        const clip = im.provenance?.clip?.trim() ?? '';
+        if ((clip !== '' && testClips.has(clip)) || (im.provenance?.split_hint === 'test' && !(clip !== '' && valClips.has(clip)))) {
+          unreviewedTest.push(im);
+        }
+      }
+    }, { query: { reviewed: false }, signal });
     if (unreviewedTest.length > 0) {
       const sample = unreviewedTest.slice(0, 3).map((im) => im.file).join(', ');
       const extra = unreviewedTest.length > 3 ? ` (+${unreviewedTest.length - 3} more)` : '';

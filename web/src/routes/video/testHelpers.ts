@@ -7,8 +7,10 @@ import { encodeRgbaToBmp24, type SelectedVideoFrame } from '$lib/video/scanner';
 import { click, enabledButton, openRoute, q, typeIn, until } from '../routeTestHarness.testing';
 import VideoActiveLearning from '../VideoActiveLearning';
 
+/** Per-class validation metrics fixture with ground-truth box count. */
 export type CourtScore = ClassMetrics & { truths: number };
 
+/** Builds a deterministic 64×36 24-bit BMP `File` with solid RGB color derived from `shade` and `delta`. */
 export function makeBmpFile(name: string, shade: number, delta = 35): File {
   const rgba = new Uint8ClampedArray(64 * 36 * 4);
   for (let i = 0; i < rgba.length; i += 4) {
@@ -17,6 +19,7 @@ export function makeBmpFile(name: string, shade: number, delta = 35): File {
   return new File([encodeRgbaToBmp24(rgba, 64, 36)], name, { type: 'image/bmp' });
 }
 
+/** Uploads one synthetic BMP frame with provenance to a labeling job (marking `train` frames reviewed). */
 export async function addFrame(
   api: MockApi, jobId: string, file: string, shade: number,
   { clip = file, split = 'train', inset = 4 }: { clip?: string; split?: 'train' | 'test'; inset?: number } = {},
@@ -29,15 +32,18 @@ export async function addFrame(
   if (split === 'train') await api.reviewLabelImage(jobId, result.added[0]!.id, true);
 }
 
+/** Creates a labeling job seeded with a single reviewed training frame. */
 export async function trainingJob(api: MockApi, name: string, classes: string[], frame: { file: string; clip: string; shade: number }) {
   const job = await api.createLabelJob({ name, classes });
   await addFrame(api, job.id, frame.file, frame.shade, { clip: frame.clip });
   return job;
 }
 
+/** Mounts `VideoActiveLearning` attached to `job` via `?job=<id>`. */
 export const openJob = (api: MockApi, job: LabelJob) =>
   openRoute(`/datasets/label/video?job=${job.id}`, () => createComponent(VideoActiveLearning, {}), { api }).target;
 
+/** Builds a synthetic `SelectedVideoFrame` fixture with proposed boxes. */
 export function makeSelectedFrame(id: string, boxes: { class: number; name?: string; score: number }[]): SelectedVideoFrame {
   return {
     fileName: `${id}.jpg`, blob: new Blob(['img'], { type: 'image/jpeg' }),
@@ -50,6 +56,7 @@ export function makeSelectedFrame(id: string, boxes: { class: number; name?: str
   };
 }
 
+/** Builds a deterministic `ValReport` matching `req` and `perClass` metrics. */
 export function makeValReport(
   req: ValRequest, perClass: CourtScore[], images: number,
   opts: { imgsz?: number; datasetName?: string; revision?: string; effective?: EffectiveInference } = {},
@@ -70,12 +77,14 @@ export function makeValReport(
   };
 }
 
+/** Builds a default `EffectiveInference` payload with optional field overrides. */
 export const makeEffective = (overrides: Partial<EffectiveInference> = {}): EffectiveInference => ({
   task: 'val', imgsz: 640, rect: false, conf: 0.001, iou: 0.7, max_det: 300, multi_label: true, head: 'o2m',
   fusion: 'none', fusion_iou: 0.75, score: 'none', nms_kind: 'standard', nms_sigma: null, iou_alpha: 0.5,
   refine_edges: false, checkpoint_profile: 'custom_o2m', ...overrides,
 });
 
+/** Stubs `<video>` metadata and 2D `<canvas>` contexts in happy-dom for clip scanning tests. */
 export function stubHtmlVideoMetadata(durationSec = 18, width = 640, height = 360) {
   const origCreate = document.createElement.bind(document);
   vi.spyOn(document, 'createElement').mockImplementation(((tag: string, options?: ElementCreationOptions) => {
@@ -101,6 +110,7 @@ export function stubHtmlVideoMetadata(durationSec = 18, width = 640, height = 36
   }) as typeof document.createElement);
 }
 
+/** Loads the 3-clip synthetic demo, runs a scan, and waits for the Step 2 review queue. */
 export async function openUploadQueue(api: MockApi, samples = '18', budget = '4') {
   const { target } = openRoute('/datasets/label/video', () => createComponent(VideoActiveLearning, {}), { api });
   await until(() => q<HTMLSelectElement>('select[id$="-primary"]', target)?.options.length, 'models loaded');

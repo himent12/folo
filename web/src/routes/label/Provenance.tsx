@@ -52,7 +52,10 @@ export function extraReasons(images: readonly LabelImage[]): string[] {
   return [...extra].sort(cmpAscii);
 }
 
-const reasonTone = (reason: string): BadgeTone => REASON_TONES[reason.trim().toLowerCase()] ?? 'neutral';
+const reasonTone = (reason: string): BadgeTone => {
+  const key = reason.trim().toLowerCase();
+  return Object.hasOwn(REASON_TONES, key) ? REASON_TONES[key]! : 'neutral';
+};
 const normalizedReasons = (reasons: readonly string[] | undefined): string[] =>
   [...new Set((reasons ?? []).map((r) => r.trim()).filter(Boolean))];
 const modelRef = (name?: string | null, id?: string | null) => {

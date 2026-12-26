@@ -143,6 +143,8 @@ describe('sampling', () => {
     }
 
     const trainPts = plan.samples.filter((p) => p.splitRole === 'train'), valPts = plan.samples.filter((p) => p.splitRole === 'val');
+    expect(trainPts.length).toBeGreaterThan(0);
+    expect(valPts.length).toBeGreaterThan(0);
     expect(Math.min(...valPts.map((p) => p.timestampMs)) - Math.max(...trainPts.map((p) => p.timestampMs))).toBeGreaterThanOrEqual(15_000);
     expect(Math.min(...plan.representativeHoldout.map((p) => p.timestampMs)) - Math.max(...valPts.map((p) => p.timestampMs))).toBeGreaterThanOrEqual(15_000);
 
