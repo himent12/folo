@@ -179,10 +179,11 @@ export function createCompareController(input: CompareControllerInput) {
     return match;
   };
 
-  function clearResults() {
+  function clearResults(resetHidden: boolean) {
     reuseSwapA = reuseSwapB = null;
     predB.set(null); predBSourceKey.set(null); errorB.set(null); weightsMissingB.set(false);
-    hoverB.set(null); pickedB.set(null); hiddenBNames.set(new Set()); resetZoomState(zoom, false);
+    hoverB.set(null); pickedB.set(null); resetZoomState(zoom, false);
+    if (resetHidden) hiddenBNames.set(new Set());
   }
 
   const effectiveInfB = computed(() => infOf(runOnB.get()));

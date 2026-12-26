@@ -272,6 +272,8 @@ folo serve                      # http://127.0.0.1:7878
   On phones, choose **Stacked** to see both images or **Split** to slide between them. Focus the split
   handle to adjust how much of the image each model covers. A and B count detections at the current
   settings. An extra detection might be a false positive, so check the boxes before choosing a model.
+  In Studio, a class you hide stays hidden as you move through the batch, including classes only
+  Model B detects. Loading a new batch shows all classes again.
 - **Inspect a video frame.** Pause the video or step through it with **−1f** and **+1f**. Studio hides
   the previous frame's detections while it processes the new frame. You can move the timeline without
   waiting for the previous predictions. In **Compare A/B**, each model's results appear as soon as
