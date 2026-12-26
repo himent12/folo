@@ -35,6 +35,7 @@ const parseIntPos = (s: string | number, fallback: number, min = 1, max = 500) =
 export default function RunPanel(props: {
   baseModel: RlBaseModel | null;
   selectedEnvs: RlEnv[];
+  selectedCount: number;
   system: SystemInfo | undefined;
   activeRun: RlRun | null;
   onStarted: (run: RlRun) => void;
@@ -71,13 +72,14 @@ export default function RunPanel(props: {
 
   const gateReason = computed(() =>
     !props.baseModel ? 'Select a base model in Step 1'
+      : props.selectedEnvs.length !== props.selectedCount ? 'Load all selected environments in Step 2 or clear the selection'
       : props.selectedEnvs.length === 0 ? 'Select at least one RL environment in Step 2'
       : null,
   );
 
   async function launch() {
     const base = props.baseModel;
-    if (!base || props.selectedEnvs.length === 0 || starting.peek()) return;
+    if (!base || gateReason.peek() || starting.peek()) return;
     starting.set(true);
     startErr.set(null);
     try {
@@ -105,7 +107,7 @@ export default function RunPanel(props: {
 
   return (
     <div class="run-panel-wrap">
-      <Panel title="3. Launch RL training" meta={props.selectedEnvs.length ? `${count(props.selectedEnvs.length, 'env')} selected` : 'Pick environments above'}>
+      <Panel title="3. Launch RL training" meta={props.selectedCount ? `${count(props.selectedCount, 'env')} selected` : 'Pick environments above'}>
         <div class="launch-grid">
           <div class="summary-bar">
             <Meta>
@@ -114,7 +116,7 @@ export default function RunPanel(props: {
                 <b>{props.baseModel ? `${props.baseModel.name} (${BASE_KIND_LABEL[props.baseModel.kind]})` : 'None selected'}</b>
               </span>
               <span class="num">
-                Environments: <b>{num(props.selectedEnvs.length)}</b>
+                Environments: <b>{num(props.selectedCount)}</b>
               </span>
             </Meta>
             {props.selectedEnvs.length > 0 ? (

@@ -31,6 +31,40 @@ async function monitor(api: MockApi, run: RlRun, ready: string) {
 }
 
 describe('FOLO Studio RL (#/rl)', () => {
+  it.each(['keep', 'edit'] as const)('waits for the full selection after a gallery refresh failure (%s picks)', async (action) => {
+    const api = new MockApi('normal', 0);
+    const generation = vi.spyOn(api, 'generateRlEnvs');
+    const launch = vi.spyOn(api, 'createRlRun');
+    const target = await openRl(api, 'base models ready');
+    const pick = (id: string) => q<HTMLButtonElement>(`[data-rl-env-id="${id}"] [role="checkbox"]`, target);
+    const start = () => btn(target, 'Start RL training');
+    const old = 'rlenv_seed_occl';
+    click(await until(() => pick(old), 'existing environment'));
+    vi.spyOn(api, 'rlEnvs').mockRejectedValueOnce(new Error('Gallery unavailable'));
+    typeIn(q<HTMLInputElement>('#rl-env-count', target)!, '2');
+    click(btn(target, 'Generate 2 environments'));
+    await until(() => q('[data-rl-suite-summary]', target), 'generation succeeded');
+    expect(start().disabled).toBe(true);
+    expect(textOf(target)).toContain('1 of 3 selected environments loaded');
+    await until(() => textOf(target).includes('Could not refresh RL environments'), 'gallery retry');
+    expect(start().disabled).toBe(true);
+    expect(btn(target, /^Select all generated/).disabled).toBe(true);
+    expect(launch).not.toHaveBeenCalled();
+
+    const { envs } = await generation.mock.results[0]!.value;
+    const first = envs[0]!.id, second = envs[1]!.id;
+    if (action === 'edit') click(pick(old)!);
+    click(btn(target, 'Retry'));
+    await until(() => pick(first) && pick(second), 'generated environments loaded');
+    expect(btn(target, /^Select all generated/).disabled).toBe(false);
+    if (action === 'edit') click(pick(first)!);
+    const expected = action === 'edit' ? [second] : [old, first, second];
+    expect(textOf(target)).toContain(action === 'edit' ? '1 environment queued for training' : '3 environments queued for training');
+    expect(start().disabled).toBe(false);
+    click(start());
+    expect(launch.mock.calls[0]![0].env_ids.toSorted()).toEqual(expected.toSorted());
+  });
+
   it('keeps one tab stop and moves selection and focus within the filtered base models', async () => {
     const { target } = openRoute('/rl', () => <Rl />, { api: 'normal', features: [RL_FEATURE] });
     const cards = () => qa<HTMLButtonElement>('[data-base-model]', target);
