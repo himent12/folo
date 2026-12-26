@@ -1,4 +1,8 @@
 mod export;
+#[path = "../common/sequence.rs"]
+mod sequence;
+#[path = "../common/world_dataset.rs"]
+mod world_dataset;
 
 use folo_data::check::{CheckOptions, check};
 use folo_data::world::{
@@ -10,11 +14,13 @@ use folo_data::world::{
     packed_world_len, render_object_mask, save_world_boxes, split_world_dataset, world_boxes_path,
     write_world_synth,
 };
-use folo_data::{CacheMode, Image, ImageFormat, Result, Rng, Split, open, write_image};
+use folo_data::{CacheMode, Image, ImageFormat, Rng, Split, open, write_image};
 use folo_test_support::TestDir;
+use sequence::{assert_batches_bit_exact, collect_epoch, load_epoch};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
+use world_dataset::TestWorld;
 
 fn assert_valid_boxes(env: &str, classes: &[&str], boxes: &[FrameBox], ctx: &str) {
     for b in boxes {
@@ -513,59 +519,6 @@ fn render_geometry_boxes_match_pixels_for_2d_and_3d_envs() {
     assert!(saw_rv && saw_bs);
 }
 
-struct CustomBoxedDataset {
-    inner: InMemoryWorldDataset,
-    sidecar: WorldBoxSidecar,
-}
-impl WorldDataset for CustomBoxedDataset {
-    fn len(&self) -> usize {
-        self.inner.len()
-    }
-    fn split(&self) -> Split {
-        self.inner.split()
-    }
-    fn action_space(&self) -> &ActionSpace {
-        self.inner.action_space()
-    }
-    fn fps(&self) -> f32 {
-        self.inner.fps()
-    }
-    fn resolution(&self) -> [u32; 2] {
-        self.inner.resolution()
-    }
-    fn has_rewards(&self) -> bool {
-        self.inner.has_rewards()
-    }
-    fn has_dones(&self) -> bool {
-        self.inner.has_dones()
-    }
-    fn episode_len(&self, ep: usize) -> usize {
-        self.inner.episode_len(ep)
-    }
-    fn episode_id(&self, ep: usize) -> &str {
-        self.inner.episode_id(ep)
-    }
-    fn episode_resolution(&self, ep: usize) -> [u32; 2] {
-        self.inner.episode_resolution(ep)
-    }
-    fn get_frame(&self, ep: usize, f: usize) -> Result<Image> {
-        self.inner.get_frame(ep, f)
-    }
-    fn get_transitions(&self, ep: usize) -> Result<EpisodeTransitions> {
-        self.inner.get_transitions(ep)
-    }
-    fn get_meta_json(&self, ep: usize) -> Result<Option<String>> {
-        self.inner.get_meta_json(ep)
-    }
-    fn load_boxes(&self) -> Result<Option<WorldBoxSidecar>> {
-        Ok(Some(self.sidecar.clone()))
-    }
-}
-
-fn load_epoch(ds: Arc<dyn WorldDataset>, cfg: SequenceLoaderConfig) -> Vec<folo_data::world::SequenceBatch> {
-    SequenceLoader::new(ds, cfg).unwrap().epoch(0).map(Result::unwrap).collect()
-}
-
 #[test]
 fn synth_loader_padding_flip_cache_varying_dims_and_custom_validation() {
     let (d_plain, d_boxed) = (TestDir::new("wb-plain"), TestDir::new("wb-boxed"));
@@ -603,16 +556,19 @@ fn synth_loader_padding_flip_cache_varying_dims_and_custom_validation() {
     .unwrap();
     assert!(legacy.box_classes().is_none() && legacy.epoch(0).all(|b| b.unwrap().frame_boxes.is_none()));
 
-    let b_off = load_epoch(train_arc.clone(), base.clone());
+    let b_off = load_epoch(train_arc.clone(), base.clone(), 0);
     let l_on =
         SequenceLoader::new(train_arc.clone(), SequenceLoaderConfig { load_boxes: true, ..base.clone() })
             .unwrap();
     assert_eq!(l_on.box_classes(), Some(sc.classes.as_slice()));
-    let b_on: Vec<_> = l_on.epoch(0).map(Result::unwrap).collect();
-    assert_eq!(
-        b_on,
-        load_epoch(train_arc.clone(), SequenceLoaderConfig { load_boxes: true, workers: 4, ..base.clone() })
+    let b_on = collect_epoch(&l_on, 0);
+    let parallel = load_epoch(
+        train_arc.clone(),
+        SequenceLoaderConfig { load_boxes: true, workers: 4, ..base.clone() },
+        0,
     );
+    assert_eq!(b_on, parallel);
+    assert_batches_bit_exact(&b_on, &parallel, "boxed loader workers 0 vs 4");
     assert_eq!(b_off.len(), b_on.len());
     for (o, n) in b_off.iter().zip(&b_on) {
         assert!(
@@ -647,6 +603,7 @@ fn synth_loader_padding_flip_cache_varying_dims_and_custom_validation() {
                 load_boxes: true,
                 ..base.clone()
             },
+            0,
         ) {
             let fb = b.frame_boxes.as_ref().unwrap();
             for (bi, m) in b.meta.iter().enumerate() {
@@ -677,6 +634,7 @@ fn synth_loader_padding_flip_cache_varying_dims_and_custom_validation() {
             }),
             ..base.clone()
         },
+        0,
     );
     for (o, f) in b_on.iter().zip(flip_batches) {
         for (wo, wf) in o.frame_boxes.as_ref().unwrap().iter().zip(f.frame_boxes.as_ref().unwrap()) {
@@ -694,8 +652,8 @@ fn synth_loader_padding_flip_cache_varying_dims_and_custom_validation() {
             ..base.clone()
         };
         assert_eq!(
-            load_epoch(train_arc.clone(), cfg.clone()),
-            load_epoch(train_arc.clone(), SequenceLoaderConfig { cache: CacheMode::Ram, ..cfg })
+            load_epoch(train_arc.clone(), cfg.clone(), 0),
+            load_epoch(train_arc.clone(), SequenceLoaderConfig { cache: CacheMode::Ram, ..cfg }, 0)
         );
     }
 
@@ -783,37 +741,17 @@ fn synth_loader_padding_flip_cache_varying_dims_and_custom_validation() {
         load_boxes: true,
         ..Default::default()
     };
-    let mut bad_e = BTreeMap::new();
-    bad_e
-        .insert("ep0".into(), vec![vec![FrameBox { class_id: 5, cx: 0.5, cy: 0.5, w: 0.2, h: 0.2 }], vec![]]);
-    assert!(
-        SequenceLoader::new(
-            Arc::new(CustomBoxedDataset {
-                inner: inner.clone(),
-                sidecar: WorldBoxSidecar { classes: vec!["obj".into()], episodes: bad_e }
-            }),
-            lcfg.clone()
-        )
-        .err()
-        .unwrap()
-        .to_string()
-        .contains("class_id 5")
-    );
-    let mut dup_inner = inner;
-    dup_inner.episodes.push(ep0());
-    let mut ok_e = BTreeMap::new();
-    ok_e.insert("ep0".into(), vec![vec![], vec![]]);
-    assert!(
-        SequenceLoader::new(
-            Arc::new(CustomBoxedDataset {
-                inner: dup_inner,
-                sidecar: WorldBoxSidecar { classes: vec!["obj".into()], episodes: ok_e }
-            }),
-            lcfg
-        )
-        .err()
-        .unwrap()
-        .to_string()
-        .contains("duplicate episode id")
-    );
+    let reject = |data: InMemoryWorldDataset, first: Vec<FrameBox>, reason: &str| {
+        let sidecar = WorldBoxSidecar {
+            classes: vec!["obj".into()],
+            episodes: BTreeMap::from([("ep0".into(), vec![first, vec![]])]),
+        };
+        let ds = TestWorld::new(Arc::new(data), Some(sidecar));
+        assert!(SequenceLoader::new(ds, lcfg.clone()).err().unwrap().to_string().contains(reason));
+    };
+    let bad = FrameBox { class_id: 5, cx: 0.5, cy: 0.5, w: 0.2, h: 0.2 };
+    reject(inner.clone(), vec![bad], "class_id 5");
+    let mut duplicate = inner;
+    duplicate.episodes.push(ep0());
+    reject(duplicate, vec![], "duplicate episode id");
 }
