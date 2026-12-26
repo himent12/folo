@@ -518,6 +518,23 @@ describe('Playground inference presets & latency-budget profiling', () => {
     expect([q(vO2o.container, '.vfoot').textContent?.includes('IoU'), q(vO2o.container, '.qconf').classList.contains('single'), vO2o.container.querySelector('.qiou')]).toEqual([false, true, null]);
     vO2o.unmount();
 
+    const vMixedCmp = mountPanel({
+      pred: makePred([], { effective: { ...bal.effective!, head: 'o2o', checkpoint_profile: 'o2o', iou: 0.7 } }),
+      compareFacts: { countA: 2, countB: 3, deltaText: '+1', side: 'A', selected: undefined },
+    });
+    expect([q(vMixedCmp.container, '.qconf').classList.contains('single'), Boolean(vMixedCmp.container.querySelector('.qiou'))]).toEqual([false, true]);
+    vMixedCmp.unmount();
+
+    const vLegacy = mountPanel({ pred: makePred([]), iou: 0.65 });
+    const legacyIou = [...q(vLegacy.container, '.vfoot').querySelectorAll<HTMLElement>('.fi')].find((el) => el.textContent?.startsWith('IoU '));
+    expect([legacyIou?.textContent, legacyIou?.classList.contains('wide')]).toEqual(['IoU 0.65', false]);
+    vLegacy.unmount();
+
+    const vLegacyDefault = mountPanel({ pred: makePred([]), iou: 0.7 });
+    const legacyDefIou = [...q(vLegacyDefault.container, '.vfoot').querySelectorAll<HTMLElement>('.fi')].find((el) => el.textContent?.startsWith('IoU '));
+    expect([legacyDefIou?.textContent, legacyDefIou?.classList.contains('wide')]).toEqual(['IoU 0.70', true]);
+    vLegacyDefault.unmount();
+
     const vLoose = mountPanel({ pred: makePred([], { effective: { ...bal.effective!, preset: undefined, iou: 1 } }), iou: 0.65 });
     expect(q(vLoose.container, '.vfoot').textContent).toContain('IoU 0.65');
     expect(q(vLoose.container, '.vfoot').textContent).not.toContain('IoU 1.00');

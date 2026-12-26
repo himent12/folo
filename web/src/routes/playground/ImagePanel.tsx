@@ -183,10 +183,10 @@ export default function ImagePanel(props: ImagePanelProps) {
   const sel = () => (props.compareStage ? props.compareFacts?.selected : props.selectedIdx !== null ? props.kept[props.selectedIdx] : undefined);
   const effective = computed(() => playgroundEffective(props.pred, iou.get(), !!props.o2o));
   const isO2o = computed(() => !!props.o2o || effective.get()?.head === 'o2o');
-  const hideQuickIou = computed(() => !!props.o2o || (!props.compareStage && effective.get()?.head === 'o2o'));
+  const hideQuickIou = computed(() => !!props.o2o || (!(props.compareStage || props.compareFacts) && effective.get()?.head === 'o2o'));
   const activeIou = computed(() => {
     const eff = effective.get();
-    return eff && Number.isFinite(eff.iou) && eff.iou < 0.999 ? eff.iou : iou.get();
+    return isEngineSuppressed(props.pred) && eff && Number.isFinite(eff.iou) ? eff.iou : iou.get();
   });
   const hideDefaultIou = computed(() => {
     const eff = effective.get();
@@ -488,6 +488,8 @@ css`
     .qconf.single { grid-template-columns: minmax(0, 1fr); }
     .qconf :global(.slider.inline) { grid-template-columns: auto minmax(0, 1fr) 48px; }
     .more-btn { display: inline-flex; }
+    .vfoot { height: auto; min-height: 32px; flex-wrap: wrap; row-gap: var(--space-1); padding-block: var(--space-1); }
+    .vfoot .more-btn { margin-left: auto; }
     .vfoot .wide { display: none; }
     .viewer { position: relative; }
     .pop { position: absolute; top: calc(100% + 6px); right: var(--space-2); z-index: var(--z-overlay); width: 360px; background: var(--bg-overlay); border: 1px solid var(--line-default); border-radius: var(--radius-lg); box-shadow: var(--shadow-lg); color: var(--text-primary); font-size: var(--type-base-size); white-space: normal; animation: pop-in var(--dur-fast) var(--ease-out); }
