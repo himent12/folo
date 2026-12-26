@@ -1,6 +1,7 @@
 //! Integration, separation, determinism, Kalman tracker, config validation, and JSON round-trip tests
 //! for the unified 8-capability Omni real-world readiness suite (`folo_bench::omni::readiness`).
 
+use super::in_pool;
 use folo_api::{OMNI_READINESS_ENGINE_VERSION, OmniRealWorldScorecard, ReadinessGrade};
 use folo_bench::omni::{
     CopyLastOmniEntry, DEFAULT_OCCLUSION_GAPS, DEFAULT_READINESS_RESOLUTIONS, DetectorKalmanTrackerEntry,
@@ -11,10 +12,6 @@ use folo_bench::world::WorldRolloutContext;
 use folo_data::Image;
 use folo_data::world::{Action, EnvConfig, PolicyKind, create_env};
 use folo_vision::Detection;
-
-fn in_pool<T: Send>(threads: usize, f: &(dyn Fn() -> T + Sync)) -> T {
-    rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(f)
-}
 
 fn fast_cfg(env_name: &str) -> OmniReadinessConfig {
     OmniReadinessConfig {

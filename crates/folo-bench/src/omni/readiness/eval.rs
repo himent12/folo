@@ -7,34 +7,22 @@
 use std::sync::OnceLock;
 
 use folo_api::{CapabilityScore, OMNI_READINESS_ENGINE_VERSION, OmniRealWorldScorecard, ReadinessGrade};
-use folo_data::world::{
-    Action, DoneFlag, EnvConfig, FrameBox, Policy, ScriptedPolicy, StepOut, create_env, env_entity_classes,
-};
-use folo_data::{Image, Rng, mix_seed};
-use folo_vision::{Detection, Evaluator};
+use folo_data::Image;
+use folo_data::world::{DoneFlag, env_entity_classes};
+use folo_vision::Evaluator;
 use rayon::prelude::*;
 
 use super::tracker::DetectorKalmanTrackerEntry;
 use super::{OmniReadinessConfig, Result};
 use crate::omni::entries::frame_boxes_to_truths;
-use crate::omni::eval::{env_err, sanitize_detection, validate_latency};
+use crate::omni::eval::{env_err, passive_context, sanitize_detections, validate_latency};
 use crate::omni::{OmniBenchError, OmniEntry, StatelessOracleVisionEntry};
 use crate::pixels::pow;
-use crate::world::WorldRolloutContext;
-use crate::world::eval::env_domain_tag;
+use crate::world::eval::{EpisodeSpec, GroundTruthEpisode, Targets, env_domain_tag};
 use crate::world::report::{Digest128, clean_f64};
 
 const LIGHTING_VARIANTS: usize = 3;
 const OCCLUSION_PRE_VISIBLE: usize = 2;
-
-struct ReadinessEpisode {
-    ctx: WorldRolloutContext,
-    context_boxes: Vec<Vec<FrameBox>>,
-    actions: Vec<Action>,
-    steps: Vec<StepOut>,
-    step_boxes: Vec<Vec<FrameBox>>,
-    neutral_forecast_boxes: Vec<Vec<FrameBox>>,
-}
 
 struct LightingSummary {
     clean_map50: f64,
@@ -195,129 +183,29 @@ fn generate_episodes(
     domain: u64,
     force_neutral_at: Option<usize>,
     cfg: &OmniReadinessConfig,
-) -> Result<Vec<ReadinessEpisode>> {
-    (0..cfg.episodes)
-        .into_par_iter()
-        .map(|ep_idx| {
-            generate_one_episode(
-                env_name,
-                env_tag,
-                resolution,
-                horizon,
-                domain,
-                ep_idx,
-                force_neutral_at,
-                cfg,
-            )
-        })
-        .collect()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn generate_one_episode(
-    env_name: &str,
-    env_tag: u64,
-    resolution: [u32; 2],
-    horizon: usize,
-    domain: u64,
-    ep_idx: usize,
-    force_neutral_at: Option<usize>,
-    cfg: &OmniReadinessConfig,
-) -> Result<ReadinessEpisode> {
-    let warmup = cfg.context_len - 1;
-    let env_cfg = EnvConfig {
+) -> Result<Vec<GroundTruthEpisode>> {
+    let spec = EpisodeSpec {
+        env_name,
+        env_tag,
+        context_len: cfg.context_len,
         resolution,
-        fps: 15.0,
-        max_steps: (warmup + horizon + 64) as u32,
+        seed: cfg.seed,
+        policy: &cfg.policy,
         continuous: cfg.continuous.then_some(true),
     };
-    let mut env = create_env(env_name, env_cfg.clone()).map_err(env_err)?;
-    let action_space = env.action_space();
-    let episode_seed = mix_seed(&[cfg.seed, env_tag, domain, ep_idx as u64]);
-    let mut policy_rng = Rng::derive(&[cfg.seed, env_tag, domain ^ 0xA55A_0001, ep_idx as u64]);
-    let mut policy = ScriptedPolicy::new(cfg.policy.clone());
-    policy.reset();
-
-    let init = env.reset(episode_seed);
-    let mut context_frames = Vec::with_capacity(cfg.context_len);
-    let mut context_boxes = Vec::with_capacity(cfg.context_len);
-    let mut context_actions = Vec::with_capacity(warmup);
-    let mut prefix_actions = Vec::with_capacity(warmup);
-    context_frames.push(init.frame);
-    context_boxes.push(env.render_boxes());
-    let mut cur_info = init.info;
-
-    for _ in 0..warmup {
-        let action = policy.act(env_name, &action_space, &cur_info, &mut policy_rng);
-        let out = env.step(&action);
-        prefix_actions.push(action.clone());
-        context_actions.push(action);
-        context_frames.push(out.frame);
-        context_boxes.push(env.render_boxes());
-        cur_info = out.info;
-    }
-
-    // Branch a neutral-action rollout from the exact end of warmup so passive forecast targets
-    // match `action_space.default_action()` step for step.
-    let forecast_steps = horizon.min(4);
-    let neutral_action = action_space.default_action();
-    let mut neutral_env = env.clone_box();
-    let mut neutral_forecast_boxes = Vec::with_capacity(forecast_steps);
-    for _ in 0..forecast_steps {
-        let _ = neutral_env.step(&neutral_action);
-        neutral_forecast_boxes.push(neutral_env.render_boxes());
-    }
-
-    let mut actions = Vec::with_capacity(horizon);
-    let mut steps = Vec::with_capacity(horizon);
-    let mut step_boxes = Vec::with_capacity(horizon);
-    for t in 0..horizon {
-        let action = if force_neutral_at == Some(t) {
-            neutral_action.clone()
-        } else {
-            policy.act(env_name, &action_space, &cur_info, &mut policy_rng)
-        };
-        let out = env.step(&action);
-        cur_info = out.info.clone();
-        actions.push(action);
-        steps.push(out);
-        step_boxes.push(env.render_boxes());
-    }
-
-    let ctx = WorldRolloutContext {
-        env_name: env_name.to_string(),
-        env_config: env_cfg,
-        action_space,
-        episode_seed,
-        prefix_actions,
-        context_frames,
-        context_actions,
-    };
-    Ok(ReadinessEpisode { ctx, context_boxes, actions, steps, step_boxes, neutral_forecast_boxes })
-}
-
-/// Frames-only passive reset context with empty action histories and a salted episode seed so
-/// passive entrants cannot consume privileged warm-up actions or replay simulator state.
-fn passive_context(ctx: &WorldRolloutContext) -> WorldRolloutContext {
-    WorldRolloutContext {
-        env_name: ctx.env_name.clone(),
-        env_config: ctx.env_config.clone(),
-        action_space: ctx.action_space.clone(),
-        episode_seed: mix_seed(&[ctx.episode_seed, 0x5041_5353_4956_4501]),
-        prefix_actions: Vec::new(),
-        context_frames: ctx.context_frames.clone(),
-        context_actions: Vec::new(),
-    }
-}
-
-fn sanitize_all(dets: &[Detection], num_classes: usize, resolution: [u32; 2]) -> Vec<Detection> {
-    dets.iter().filter_map(|d| sanitize_detection(d, num_classes, resolution)).collect()
+    (0..cfg.episodes)
+        .into_par_iter()
+        .map(|i| {
+            spec.episode(i, [domain, domain ^ 0xA55A_0001], horizon, Targets::Readiness { force_neutral_at })
+                .map_err(env_err)
+        })
+        .collect()
 }
 
 fn eval_lighting_probe<E: OmniEntry + ?Sized>(
     cfg: &OmniReadinessConfig,
     num_classes: usize,
-    episodes: &[ReadinessEpisode],
+    episodes: &[GroundTruthEpisode],
     entry: &mut E,
 ) -> Result<LightingSummary> {
     let mut clean_eval = Evaluator::new(num_classes);
@@ -333,14 +221,14 @@ fn eval_lighting_probe<E: OmniEntry + ?Sized>(
             validate_latency("detect_static", ms)?;
             let truths = frame_boxes_to_truths(boxes, cfg.resolution);
             clean_gt += truths.len();
-            clean_eval.add_image(&sanitize_all(&dets, num_classes, cfg.resolution), &truths);
+            clean_eval.add_image(&sanitize_detections(&dets, num_classes, cfg.resolution), &truths);
         }
 
         // Paired streaming detection under clean vs unseen lighting/palette shifts.
         for ((action, step), boxes) in ep.actions.iter().zip(&ep.steps).zip(&ep.step_boxes) {
             let dets = entry.step_observe(&step.frame, Some(action))?;
             let truths = frame_boxes_to_truths(boxes, cfg.resolution);
-            stream_clean_eval.add_image(&sanitize_all(&dets, num_classes, cfg.resolution), &truths);
+            stream_clean_eval.add_image(&sanitize_detections(&dets, num_classes, cfg.resolution), &truths);
         }
 
         entry.reset(&ep.ctx)?;
@@ -349,7 +237,7 @@ fn eval_lighting_probe<E: OmniEntry + ?Sized>(
             let dets = entry.step_observe(&shifted, Some(action))?;
             let truths = frame_boxes_to_truths(boxes, cfg.resolution);
             shifted_gt += truths.len();
-            shifted_eval.add_image(&sanitize_all(&dets, num_classes, cfg.resolution), &truths);
+            shifted_eval.add_image(&sanitize_detections(&dets, num_classes, cfg.resolution), &truths);
         }
     }
 
@@ -368,28 +256,21 @@ fn run_blackout_gaps<E: OmniEntry + ?Sized>(
     resolution: [u32; 2],
     num_classes: usize,
     gaps: &[u32],
-    episodes: &[ReadinessEpisode],
+    episodes: &[GroundTruthEpisode],
     entry: &mut E,
 ) -> Result<(Vec<(u32, f64)>, usize)> {
     let blackout = Image::new(resolution[0], resolution[1], [0, 0, 0]);
     let mut evals: Vec<Evaluator> = gaps.iter().map(|_| Evaluator::new(num_classes)).collect();
     let mut total_gt = 0usize;
 
-    for ep in episodes {
+    'episode: for ep in episodes {
         entry.reset(&ep.ctx)?;
-        let mut terminated = false;
-        // Feed clean pre-visible frames so temporal state & tracker velocities are fully warmed up.
+        // Warm temporal state and skip episodes that end before the blackout.
         for t in 0..OCCLUSION_PRE_VISIBLE {
-            if terminated {
-                break;
-            }
-            let _ = entry.step_observe(&ep.steps[t].frame, Some(&ep.actions[t]))?;
+            entry.step_observe(&ep.steps[t].frame, Some(&ep.actions[t]))?;
             if ep.steps[t].done != DoneFlag::Running {
-                terminated = true;
+                continue 'episode;
             }
-        }
-        if terminated {
-            continue;
         }
         // Stream consecutive full-frame blackout spans (never leaking GT box coordinates and
         // excluding terminal-padded repeat frames after natural episode termination).
@@ -397,7 +278,7 @@ fn run_blackout_gaps<E: OmniEntry + ?Sized>(
             ep.actions.iter().zip(&ep.steps).zip(&ep.step_boxes).skip(OCCLUSION_PRE_VISIBLE).enumerate()
         {
             let dets = entry.step_observe(&blackout, Some(action))?;
-            let clean = sanitize_all(&dets, num_classes, resolution);
+            let clean = sanitize_detections(&dets, num_classes, resolution);
             let truths = frame_boxes_to_truths(boxes, resolution);
             let step_1based = (b + 1) as u32;
             for (gi, &gap) in gaps.iter().enumerate() {
@@ -457,7 +338,7 @@ fn eval_occlusion_probe<E: OmniEntry + ?Sized>(
 fn eval_passive_probe<E: OmniEntry + ?Sized>(
     cfg: &OmniReadinessConfig,
     num_classes: usize,
-    episodes: &[ReadinessEpisode],
+    episodes: &[GroundTruthEpisode],
     entry: &mut E,
 ) -> Result<PassiveSummary> {
     let mut obs_eval = Evaluator::new(num_classes);
@@ -472,7 +353,7 @@ fn eval_passive_probe<E: OmniEntry + ?Sized>(
             let dets = entry.step_observe(&step.frame, None)?;
             let truths = frame_boxes_to_truths(boxes, cfg.resolution);
             obs_gt += truths.len();
-            obs_eval.add_image(&sanitize_all(&dets, num_classes, cfg.resolution), &truths);
+            obs_eval.add_image(&sanitize_detections(&dets, num_classes, cfg.resolution), &truths);
         }
 
         // Part B: Action-free neutral-action rollout scored against matched neutral-action GT targets.
@@ -483,8 +364,10 @@ fn eval_passive_probe<E: OmniEntry + ?Sized>(
             validate_latency("step_rollout", out.step_ms)?;
             let truths = frame_boxes_to_truths(boxes, cfg.resolution);
             forecast_gt += truths.len();
-            forecast_eval
-                .add_image(&sanitize_all(&out.anticipated_detections, num_classes, cfg.resolution), &truths);
+            forecast_eval.add_image(
+                &sanitize_detections(&out.anticipated_detections, num_classes, cfg.resolution),
+                &truths,
+            );
         }
     }
 
@@ -522,22 +405,16 @@ fn eval_scene_cut_probe<E: OmniEntry + ?Sized>(
         let donor_truths = frame_boxes_to_truths(&donor.step_boxes[cut_step], cfg.resolution);
         total_gt += donor_truths.len();
 
-        // Baseline: donor frame evaluated in its own uncorrupted stream with identical `None` action
-        // on the scored cut frame so missing-action sensitivity is never conflated with the cut.
-        entry.reset(&donor.ctx)?;
-        for t in 0..cut_step {
-            let _ = entry.step_observe(&donor.steps[t].frame, Some(&donor.actions[t]))?;
+        // Only the warmup stream differs. Both observe the same donor frame
+        // with no action at the cut, measuring the cost of switching scenes.
+        for (prefix, eval) in [(donor, &mut donor_clean_eval), (host, &mut post_cut_eval)] {
+            entry.reset(&prefix.ctx)?;
+            for t in 0..cut_step {
+                entry.step_observe(&prefix.steps[t].frame, Some(&prefix.actions[t]))?;
+            }
+            let dets = entry.step_observe(&donor.steps[cut_step].frame, None)?;
+            eval.add_image(&sanitize_detections(&dets, num_classes, cfg.resolution), &donor_truths);
         }
-        let clean_dets = entry.step_observe(&donor.steps[cut_step].frame, None)?;
-        donor_clean_eval.add_image(&sanitize_all(&clean_dets, num_classes, cfg.resolution), &donor_truths);
-
-        // Scene-cut: warm up on host episode, then abruptly swap in the donor frame (`None` action).
-        entry.reset(&host.ctx)?;
-        for t in 0..cut_step {
-            let _ = entry.step_observe(&host.steps[t].frame, Some(&host.actions[t]))?;
-        }
-        let post_dets = entry.step_observe(&donor.steps[cut_step].frame, None)?;
-        post_cut_eval.add_image(&sanitize_all(&post_dets, num_classes, cfg.resolution), &donor_truths);
     }
 
     let donor_clean_map50 = clean_f64(donor_clean_eval.compute().map50 as f64);
@@ -568,7 +445,10 @@ fn eval_resolution_probe<E: OmniEntry + ?Sized>(
                 validate_latency("detect_static", ms)?;
                 ms_sum += ms;
                 count += 1;
-                ev.add_image(&sanitize_all(&dets, num_classes, res), &frame_boxes_to_truths(boxes, res));
+                ev.add_image(
+                    &sanitize_detections(&dets, num_classes, res),
+                    &frame_boxes_to_truths(boxes, res),
+                );
             }
         }
 
@@ -580,14 +460,20 @@ fn eval_resolution_probe<E: OmniEntry + ?Sized>(
     Ok(out)
 }
 
-fn grade_threshold(val: f64, ready: f64, partial: f64) -> ReadinessGrade {
-    if val >= ready {
+fn grade(samples: usize, ready: bool, partial: bool) -> ReadinessGrade {
+    if samples == 0 {
+        ReadinessGrade::NotEvaluated
+    } else if ready {
         ReadinessGrade::Ready
-    } else if val >= partial {
+    } else if partial {
         ReadinessGrade::Partial
     } else {
         ReadinessGrade::Weak
     }
+}
+
+fn grade_map(samples: usize, map: f64, ready: f64, partial: f64) -> ReadinessGrade {
+    grade(samples, map >= ready, map >= partial)
 }
 
 fn build_capabilities(
@@ -597,46 +483,21 @@ fn build_capabilities(
     scene_cut: &SceneCutSummary,
     resolution_scaling: &[ResolutionScalingRow],
 ) -> Vec<CapabilityScore> {
-    let clean_grade = if lighting.clean_gt == 0 {
-        ReadinessGrade::NotEvaluated
-    } else {
-        grade_threshold(lighting.clean_map50, 0.80, 0.50)
-    };
-    let lighting_grade = if lighting.shifted_gt == 0 {
-        ReadinessGrade::NotEvaluated
-    } else if lighting.stream_clean_map50 <= 1e-6 {
-        ReadinessGrade::Weak
-    } else if lighting.retention >= 0.85 && lighting.shifted_map50 >= 0.50 {
-        ReadinessGrade::Ready
-    } else if lighting.retention >= 0.60 && lighting.shifted_map50 >= 0.25 {
-        ReadinessGrade::Partial
-    } else {
-        ReadinessGrade::Weak
-    };
-    let occ_grade = if occlusion.total_gt == 0 {
-        ReadinessGrade::NotEvaluated
-    } else {
-        grade_threshold(occlusion.entry_mean, 0.70, 0.35)
-    };
-    let passive_obs_grade = if passive.obs_gt == 0 {
-        ReadinessGrade::NotEvaluated
-    } else {
-        grade_threshold(passive.obs_map50, 0.75, 0.40)
-    };
-    let passive_fc_grade = if passive.forecast_gt == 0 {
-        ReadinessGrade::NotEvaluated
-    } else {
-        grade_threshold(passive.forecast_map50, 0.60, 0.25)
-    };
-    let cut_grade = if scene_cut.total_gt == 0 {
-        ReadinessGrade::NotEvaluated
-    } else if scene_cut.post_cut_map50 >= 0.75 && scene_cut.drop_map50 <= 0.10 {
-        ReadinessGrade::Ready
-    } else if scene_cut.post_cut_map50 >= 0.40 && scene_cut.drop_map50 <= 0.30 {
-        ReadinessGrade::Partial
-    } else {
-        ReadinessGrade::Weak
-    };
+    let clean_grade = grade_map(lighting.clean_gt, lighting.clean_map50, 0.80, 0.50);
+    let has_clean = lighting.stream_clean_map50 > 1e-6;
+    let lighting_grade = grade(
+        lighting.shifted_gt,
+        has_clean && lighting.retention >= 0.85 && lighting.shifted_map50 >= 0.50,
+        has_clean && lighting.retention >= 0.60 && lighting.shifted_map50 >= 0.25,
+    );
+    let occ_grade = grade_map(occlusion.total_gt, occlusion.entry_mean, 0.70, 0.35);
+    let passive_obs_grade = grade_map(passive.obs_gt, passive.obs_map50, 0.75, 0.40);
+    let passive_fc_grade = grade_map(passive.forecast_gt, passive.forecast_map50, 0.60, 0.25);
+    let cut_grade = grade(
+        scene_cut.total_gt,
+        scene_cut.post_cut_map50 >= 0.75 && scene_cut.drop_map50 <= 0.10,
+        scene_cut.post_cut_map50 >= 0.40 && scene_cut.drop_map50 <= 0.30,
+    );
 
     let (res_grade, res_min, res_base, res_delta, res_notes) = if resolution_scaling.len() < 2 {
         let m = resolution_scaling.first().map_or(0.0, |&(_, v, _)| clean_f64(v));
@@ -657,7 +518,7 @@ fn build_capabilities(
             .collect::<Vec<_>>()
             .join(" ");
         (
-            grade_threshold(min_m, 0.75, 0.45),
+            grade_map(resolution_scaling.len(), min_m, 0.75, 0.45),
             clean_f64(min_m),
             Some(first_m),
             Some(clean_f64(min_m - first_m)),
@@ -665,15 +526,11 @@ fn build_capabilities(
         )
     };
 
-    let tracker_grade = if occlusion.total_gt == 0 {
-        ReadinessGrade::NotEvaluated
-    } else if occlusion.vs_tracker_delta >= 0.05 && occlusion.entry_mean >= 0.05 {
-        ReadinessGrade::Ready
-    } else if occlusion.vs_tracker_delta >= -0.05 && occlusion.entry_mean >= 0.05 {
-        ReadinessGrade::Partial
-    } else {
-        ReadinessGrade::Weak
-    };
+    let tracker_grade = grade(
+        occlusion.total_gt,
+        occlusion.vs_tracker_delta >= 0.05 && occlusion.entry_mean >= 0.05,
+        occlusion.vs_tracker_delta >= -0.05 && occlusion.entry_mean >= 0.05,
+    );
 
     let occ_notes = format!(
         "prefix mAP50: {}",

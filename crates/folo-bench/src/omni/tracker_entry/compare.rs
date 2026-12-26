@@ -4,20 +4,17 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use folo_api::OmniEvalReport;
-use folo_data::mix_seed;
-use folo_data::world::{EntityState, FrameBox, env_entity_classes, event};
+use folo_data::world::{EntityState, FrameBox, event};
 use folo_vision::boxes::{IouKind, Xyxy, iou as box_iou};
 use folo_vision::track::TrackedDetection;
 use folo_vision::{Detection, Evaluator};
-use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use super::super::config::OmniBenchConfig;
 use super::super::entries::{frame_box_to_xyxy, frame_boxes_to_truths, visible_under_occlusion};
-use super::super::eval::{GroundTruthEpisode, evaluate_omni_entry, generate_gt_episode, sanitize_detections};
-use super::super::stress::{OmniStressCondition, apply_stress};
+use super::super::eval::{GroundTruthEpisode, StressMode, Suite, sanitize_detections};
+use super::super::stress::OmniStressCondition;
 use super::super::{OmniBenchError, OmniEntry, Result};
-use crate::world::eval::env_domain_tag;
 use crate::world::report::clean_f64;
 
 /// Bitmask of nonlinear physical simulator events (`WALL_BOUNCE | COLLISION | COLLECT | BRICK_BREAK`).
@@ -127,19 +124,11 @@ where
     O: OmniEntry + ?Sized,
     B: OmniEntry + ?Sized,
 {
-    cfg.validate()?;
-    let env_name = cfg.canonical_env_name()?;
-    let classes = env_entity_classes(&env_name)
-        .ok_or_else(|| OmniBenchError::Config(format!("missing entity classes for {env_name:?}")))?;
-    let env_tag = env_domain_tag(&env_name);
-
-    let gt_episodes: Vec<GroundTruthEpisode> = (0..cfg.episodes)
-        .into_par_iter()
-        .map(|ep_idx| generate_gt_episode(&env_name, env_tag, ep_idx, cfg))
-        .collect::<Result<Vec<_>>>()?;
-
-    let omni = evaluate_side(omni_entry, &env_name, cfg, env_tag, classes, &gt_episodes)?;
-    let baseline = evaluate_side(tracker_entry, &env_name, cfg, env_tag, classes, &gt_episodes)?;
+    let suite = Suite::new(cfg)?;
+    let episodes = suite.episodes()?;
+    let omni = evaluate_side(omni_entry, &suite, &episodes)?;
+    let baseline = evaluate_side(tracker_entry, &suite, &episodes)?;
+    let env_name = suite.env_name;
 
     let (idf1, id_switches, post_occlusion_reid) =
         match (&omni.tracking_identity, &baseline.tracking_identity) {
@@ -182,29 +171,18 @@ where
 
 fn evaluate_side<E: OmniEntry + ?Sized>(
     entry: &mut E,
-    env_name: &str,
-    cfg: &OmniBenchConfig,
-    env_tag: u64,
-    classes: &[&str],
-    gt_episodes: &[GroundTruthEpisode],
+    suite: &Suite<'_>,
+    episodes: &[GroundTruthEpisode],
 ) -> Result<TrackerComparisonSide> {
-    let num_classes = classes.len();
-    let report = evaluate_omni_entry(cfg, entry)?;
+    let report = suite.evaluate(entry, episodes)?;
     let clean_map50 = report.detection.map50;
     let object_acs_accuracy = report.world.object_acs_accuracy;
-
-    let alternating_occlusion_map50 = score_stress_condition_map50(
-        entry,
-        cfg,
-        env_tag,
-        num_classes,
-        gt_episodes,
-        OmniStressCondition::Occlusion,
-        3,
-    )?;
+    let alternating_occlusion_map50 = suite
+        .stress_axis(entry, (OmniStressCondition::Occlusion, 3), episodes, StressMode::TemporalOnly)?
+        .temporal_map50;
     let (sustained_occlusion_map50, tracking_identity) =
-        score_sustained_occlusion_and_identity(entry, env_name, cfg, env_tag, classes, gt_episodes, 3)?;
-    let forecast_split = score_forecast_linear_nonlinear(entry, cfg, num_classes, gt_episodes)?;
+        score_sustained_occlusion_and_identity(entry, suite, episodes, 3)?;
+    let forecast_split = score_forecast_linear_nonlinear(entry, suite.cfg, suite.classes.len(), episodes)?;
 
     Ok(TrackerComparisonSide {
         entry_name: report.entry_name.clone(),
@@ -216,37 +194,6 @@ fn evaluate_side<E: OmniEntry + ?Sized>(
         object_acs_accuracy,
         tracking_identity,
     })
-}
-
-fn score_stress_condition_map50<E: OmniEntry + ?Sized>(
-    entry: &mut E,
-    cfg: &OmniBenchConfig,
-    env_tag: u64,
-    num_classes: usize,
-    gt_episodes: &[GroundTruthEpisode],
-    cond: OmniStressCondition,
-    severity: u8,
-) -> Result<f64> {
-    let mut eval = Evaluator::new(num_classes);
-    for (ep_idx, ep) in gt_episodes.iter().enumerate() {
-        entry.reset(&ep.ctx)?;
-        for (t, ((action, step), boxes)) in ep.actions.iter().zip(&ep.steps).zip(&ep.step_boxes).enumerate() {
-            let seed = mix_seed(&[
-                cfg.seed,
-                env_tag,
-                0x57E5_5001,
-                cond.domain_tag(),
-                severity as u64,
-                ep_idx as u64,
-                t as u64,
-            ]);
-            let corrupted = apply_stress(&step.frame, boxes, cond, severity, t, seed)?;
-            let dets = entry.step_observe(&corrupted, Some(action))?;
-            let truths = frame_boxes_to_truths(boxes, cfg.resolution);
-            eval.add_image(&sanitize_detections(&dets, num_classes, cfg.resolution), &truths);
-        }
-    }
-    Ok(clean_f64(eval.compute().map50 as f64))
 }
 
 fn score_forecast_linear_nonlinear<E: OmniEntry + ?Sized>(
@@ -303,26 +250,10 @@ fn sanitize_tracks(
     num_classes: usize,
     resolution: [u32; 2],
 ) -> Vec<TrackedDetection> {
-    let (wf, hf) = (resolution[0] as f32, resolution[1] as f32);
-    let mut out: Vec<TrackedDetection> = tracks
+    let mut out: Vec<_> = tracks
         .iter()
-        .filter_map(|tr| {
-            if (tr.class_id as usize) >= num_classes
-                || ![tr.score, tr.bbox.x1, tr.bbox.y1, tr.bbox.x2, tr.bbox.y2].into_iter().all(f32::is_finite)
-            {
-                return None;
-            }
-            let (x1, y1) = (tr.bbox.x1.clamp(0.0, wf), tr.bbox.y1.clamp(0.0, hf));
-            let (x2, y2) = (tr.bbox.x2.clamp(0.0, wf), tr.bbox.y2.clamp(0.0, hf));
-            (x2 > x1 && y2 > y1).then_some(TrackedDetection {
-                track_id: tr.track_id,
-                age: tr.age,
-                hits: tr.hits,
-                class_id: tr.class_id,
-                score: tr.score.clamp(0.0, 1.0),
-                bbox: Xyxy::new(x1, y1, x2, y2),
-            })
-        })
+        .filter(|t| (t.class_id as usize) < num_classes)
+        .filter_map(|tr| super::clamp_tracked(tr, resolution, 1.0))
         .collect();
     out.sort_unstable_by_key(|t| t.track_id);
     out
@@ -330,13 +261,11 @@ fn sanitize_tracks(
 
 fn score_sustained_occlusion_and_identity<E: OmniEntry + ?Sized>(
     entry: &mut E,
-    env_name: &str,
-    cfg: &OmniBenchConfig,
-    env_tag: u64,
-    classes: &[&str],
+    suite: &Suite<'_>,
     gt_episodes: &[GroundTruthEpisode],
     severity: u8,
 ) -> Result<(f64, Option<TrackingIdentityMetrics>)> {
+    let (classes, env_name, cfg) = (suite.classes, suite.env_name.as_str(), suite.cfg);
     let num_classes = classes.len();
     let mut map_eval = Evaluator::new(num_classes);
     let score_gt_ids = env_supports_2d_entity_gt_ids(env_name);
@@ -360,36 +289,25 @@ fn score_sustained_occlusion_and_identity<E: OmniEntry + ?Sized>(
         let mut pair_counts: BTreeMap<(u64, u64), u64> = BTreeMap::new();
 
         for (t, ((action, step), boxes)) in ep.actions.iter().zip(&ep.steps).zip(&ep.step_boxes).enumerate() {
-            let seed = mix_seed(&[
-                cfg.seed,
-                env_tag,
-                0x57E5_5001,
-                OmniStressCondition::SustainedOcclusion.domain_tag(),
-                severity as u64,
-                ep_idx as u64,
-                t as u64,
-            ]);
             let corrupted =
-                apply_stress(&step.frame, boxes, OmniStressCondition::SustainedOcclusion, severity, t, seed)?;
+                suite.stressed_frame(ep, ep_idx, t, OmniStressCondition::SustainedOcclusion, severity)?;
             let truths = frame_boxes_to_truths(boxes, cfg.resolution);
 
-            let native_tracks =
-                if let Some(raw_tracks) = entry.step_observe_tracked(&corrupted, Some(action))? {
-                    seen_tracked_some = true;
-                    let clean_tracks = sanitize_tracks(&raw_tracks, num_classes, cfg.resolution);
-                    let dets: Vec<Detection> = clean_tracks
-                        .iter()
-                        .map(|tr| Detection { bbox: tr.bbox, score: tr.score, class: tr.class_id })
-                        .collect();
-                    map_eval.add_image(&dets, &truths);
-                    Some(clean_tracks)
-                } else {
-                    seen_tracked_none = true;
-                    let raw_dets = entry.step_observe(&corrupted, Some(action))?;
-                    let clean_dets = sanitize_detections(&raw_dets, num_classes, cfg.resolution);
-                    map_eval.add_image(&clean_dets, &truths);
-                    None
-                };
+            let native_tracks = if let Some(raw_tracks) =
+                entry.step_observe_tracked(&corrupted, Some(action))?
+            {
+                seen_tracked_some = true;
+                let clean_tracks = sanitize_tracks(&raw_tracks, num_classes, cfg.resolution);
+                let dets: Vec<Detection> = clean_tracks.iter().copied().map(super::as_detection).collect();
+                map_eval.add_image(&dets, &truths);
+                Some(clean_tracks)
+            } else {
+                seen_tracked_none = true;
+                let raw_dets = entry.step_observe(&corrupted, Some(action))?;
+                let clean_dets = sanitize_detections(&raw_dets, num_classes, cfg.resolution);
+                map_eval.add_image(&clean_dets, &truths);
+                None
+            };
             if seen_tracked_some && seen_tracked_none {
                 return Err(OmniBenchError::Entry(
                     "inconsistent step_observe_tracked: returned Some on one step and None on another".into(),

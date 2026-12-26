@@ -14,16 +14,13 @@
 //!   memory, measuring both OOD separation (`ood_auroc`) and no-harm abstention
 //!   (`prior_mismatch_delta_map50 = temporal_map50 - stateless_map50`).
 
-use folo_data::world::env_entity_classes;
 use folo_vision::{Detection, Evaluator, Truth, Xyxy};
-use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use super::{generate_gt_episode, sanitize_detections, validate_latency, validate_step_out};
+use super::{Suite, sanitize_detections, validate_latency, validate_step_out};
 use crate::omni::config::{OMNI_BENCH_ENGINE_VERSION, OmniBenchConfig};
 use crate::omni::entries::frame_boxes_to_truths;
 use crate::omni::{OmniBenchError, OmniEntry, Result};
-use crate::world::eval::env_domain_tag;
 use crate::world::report::{Digest128, clean_f64};
 
 /// Default number of equal-width confidence bins used for ECE in [`evaluate_omni_calibration`].
@@ -222,21 +219,12 @@ pub fn evaluate_omni_calibration<E: OmniEntry + ?Sized>(
     cfg: &OmniBenchConfig,
     entry: &mut E,
 ) -> Result<OmniCalibrationReport> {
-    cfg.validate()?;
-    let env_name = cfg.canonical_env_name()?;
-    let classes = env_entity_classes(&env_name)
-        .ok_or_else(|| OmniBenchError::Config(format!("missing entity classes for {env_name:?}")))?;
-    let num_classes = classes.len();
-    let env_tag = env_domain_tag(&env_name);
-    let active_horizons = cfg.active_forecast_horizons();
-
-    let gt_episodes = (0..cfg.episodes)
-        .into_par_iter()
-        .map(|ep_idx| generate_gt_episode(&env_name, env_tag, ep_idx, cfg))
-        .collect::<Result<Vec<_>>>()?;
-
-    let fallback_donor =
-        if gt_episodes.len() == 1 { Some(generate_gt_episode(&env_name, env_tag, 1, cfg)?) } else { None };
+    let suite = Suite::new(cfg)?;
+    let env_name = suite.env_name.as_str();
+    let num_classes = suite.classes.len();
+    let active_horizons = &suite.active_horizons;
+    let gt_episodes = suite.episodes()?;
+    let fallback_donor = if gt_episodes.len() == 1 { Some(suite.episode(1)?) } else { None };
 
     // 1. Forecast calibration pass (also primes simulator-backed reference caches).
     let mut forecast_pairs: Vec<Vec<(f64, bool)>> = vec![Vec::new(); active_horizons.len()];
@@ -258,21 +246,9 @@ pub fn evaluate_omni_calibration<E: OmniEntry + ?Sized>(
 
     // 2. Clean single-frame detection calibration & selective prediction pass.
     let mut detect_pairs: Vec<(f64, bool)> = Vec::new();
-    for ep in &gt_episodes {
-        let frames = ep
-            .ctx
-            .context_frames
-            .iter()
-            .zip(&ep.context_boxes)
-            .chain(ep.steps.iter().map(|s| &s.frame).zip(&ep.step_boxes));
-        for (frame, boxes) in frames {
-            let (dets, ms) = entry.detect_static(frame)?;
-            validate_latency("detect_static", ms)?;
-            let clean = sanitize_detections(&dets, num_classes, cfg.resolution);
-            let truths = frame_boxes_to_truths(boxes, cfg.resolution);
-            match_detections_into_pairs(&clean, &truths, &mut detect_pairs);
-        }
-    }
+    super::visit_clean(entry, &gt_episodes, num_classes, cfg.resolution, |clean, truths, _| {
+        match_detections_into_pairs(clean, truths, &mut detect_pairs);
+    })?;
     let (detect_ece, detect_brier) = compute_ece_brier(&detect_pairs, DEFAULT_CALIBRATION_BINS);
     let detect_aurc = compute_aurc(&detect_pairs);
     let detect_samples = detect_pairs.len() as u64;
@@ -348,7 +324,7 @@ pub fn evaluate_omni_calibration<E: OmniEntry + ?Sized>(
 
     let mut report = OmniCalibrationReport {
         entry_name: entry.name().to_string(),
-        env_name,
+        env_name: env_name.to_owned(),
         engine_version: OMNI_BENCH_ENGINE_VERSION,
         fingerprint: String::new(),
         num_bins: DEFAULT_CALIBRATION_BINS,
@@ -365,7 +341,7 @@ pub fn evaluate_omni_calibration<E: OmniEntry + ?Sized>(
         prior_mismatch_stateless_map50,
         prior_mismatch_delta_map50,
     };
-    report.fingerprint = compute_calibration_fingerprint(cfg, &active_horizons, &report);
+    report.fingerprint = compute_calibration_fingerprint(cfg, active_horizons, &report);
     check_calibration_report_finite(&report)?;
     Ok(report)
 }

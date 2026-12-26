@@ -13,6 +13,43 @@ use folo_vision::{Detection, Truth, Xyxy};
 use super::{OmniBenchError, OmniEntry, OmniStepOut, Result};
 use crate::world::{WorldRolloutContext, replay_env};
 
+impl OmniStepOut {
+    pub(super) fn boxes_only(anticipated_detections: Vec<Detection>, step_ms: f64) -> Self {
+        Self {
+            frame: None,
+            detections: Vec::new(),
+            anticipated_detections,
+            reward: None,
+            done: None,
+            predicted_action: None,
+            step_ms,
+        }
+    }
+
+    pub(super) fn oracle(frame: Image, detections: Vec<Detection>, reward: f32, done: DoneFlag) -> Self {
+        Self {
+            frame: Some(frame),
+            anticipated_detections: detections.clone(),
+            detections,
+            reward: Some(reward),
+            done: Some(done),
+            predicted_action: None,
+            step_ms: 0.25,
+        }
+    }
+
+    pub(super) fn copy_last(frame: &Option<Image>, op: &str) -> Result<Self> {
+        let frame =
+            frame.clone().ok_or_else(|| OmniBenchError::Entry(format!("{op} called before reset")))?;
+        Ok(Self {
+            frame: Some(frame),
+            reward: Some(0.0),
+            done: Some(DoneFlag::Running),
+            ..Self::boxes_only(Vec::new(), 0.05)
+        })
+    }
+}
+
 /// Converts a normalized `[0, 1]` [`FrameBox`] into pixel-space [`Xyxy`] coordinates clamped to `resolution`.
 #[inline]
 pub fn frame_box_to_xyxy(fb: &FrameBox, resolution: [u32; 2]) -> Xyxy {
@@ -327,15 +364,7 @@ impl OmniEntry for OmniOracleEntry {
 
     fn step_rollout(&mut self, action: &Action) -> Result<OmniStepOut> {
         let (out, dets) = self.0.step_sim(action, "OmniOracleEntry", true)?;
-        Ok(OmniStepOut {
-            frame: Some(out.frame),
-            detections: dets.clone(),
-            anticipated_detections: dets,
-            reward: Some(out.reward),
-            done: Some(out.done),
-            predicted_action: None,
-            step_ms: 0.25,
-        })
+        Ok(OmniStepOut::oracle(out.frame, dets, out.reward, out.done))
     }
 
     fn fork(&self) -> Option<Box<dyn OmniEntry>> {
@@ -402,33 +431,11 @@ impl OmniEntry for CopyLastOmniEntry {
     }
 
     fn step_rollout(&mut self, _action: &Action) -> Result<OmniStepOut> {
-        let frame = self.last_frame.clone().ok_or_else(|| {
-            OmniBenchError::Entry("CopyLastOmniEntry::step_rollout called before reset".into())
-        })?;
-        Ok(OmniStepOut {
-            frame: Some(frame),
-            detections: Vec::new(),
-            anticipated_detections: Vec::new(),
-            reward: Some(0.0),
-            done: Some(DoneFlag::Running),
-            predicted_action: None,
-            step_ms: 0.05,
-        })
+        OmniStepOut::copy_last(&self.last_frame, "CopyLastOmniEntry::step_rollout")
     }
 
     fn step_rollout_autonomous(&mut self) -> Result<Option<OmniStepOut>> {
-        let frame = self.last_frame.clone().ok_or_else(|| {
-            OmniBenchError::Entry("CopyLastOmniEntry::step_rollout_autonomous called before reset".into())
-        })?;
-        Ok(Some(OmniStepOut {
-            frame: Some(frame),
-            detections: Vec::new(),
-            anticipated_detections: Vec::new(),
-            reward: Some(0.0),
-            done: Some(DoneFlag::Running),
-            predicted_action: None,
-            step_ms: 0.05,
-        }))
+        OmniStepOut::copy_last(&self.last_frame, "CopyLastOmniEntry::step_rollout_autonomous").map(Some)
     }
 
     fn fork(&self) -> Option<Box<dyn OmniEntry>> {
@@ -484,15 +491,7 @@ impl OmniEntry for StatelessOracleVisionEntry {
 
     fn step_rollout(&mut self, action: &Action) -> Result<OmniStepOut> {
         let _ = self.0.step_sim(action, "StatelessOracleVisionEntry", false)?;
-        Ok(OmniStepOut {
-            frame: None,
-            detections: Vec::new(),
-            anticipated_detections: Vec::new(),
-            reward: None,
-            done: None,
-            predicted_action: None,
-            step_ms: 0.0,
-        })
+        Ok(OmniStepOut::boxes_only(Vec::new(), 0.0))
     }
 
     fn fork(&self) -> Option<Box<dyn OmniEntry>> {

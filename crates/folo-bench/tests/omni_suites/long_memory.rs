@@ -1,6 +1,7 @@
 //! Integration tests for the 1, 5, 10, and 30 second long-horizon occlusion memory benchmark
 //! (`folo_bench::omni::long_memory`).
 
+use super::in_pool;
 use folo_bench::omni::{
     CopyLastOmniEntry, DEFAULT_LONG_MEMORY_DURATIONS, LONG_MEMORY_BENCH_VERSION, LongMemoryConfig,
     LongMemoryEntry, LongMemoryOccluder, LongMemoryRegime, LongMemoryReport, OmniBenchError, OmniEntry,
@@ -11,10 +12,6 @@ use folo_bench::world::WorldRolloutContext;
 use folo_data::Image;
 use folo_data::world::{Action, ActionSpace, EnvConfig};
 use folo_vision::{Detection, TrackConfig, TrackedDetection, Xyxy};
-
-fn in_pool<T: Send>(threads: usize, f: &(dyn Fn() -> T + Sync)) -> T {
-    rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(f)
-}
 
 #[test]
 fn full_30s_memory_curves_separate_stateless_short_buffer_and_persistent_oracle() {
@@ -151,6 +148,25 @@ fn anti_gaming_blocks_exhaustive_grid_spam_stateless_shortcuts_and_id_swaps() {
     let cfg =
         LongMemoryConfig { durations: vec![30, 150], episodes: 2, seed: 7, ..LongMemoryConfig::default() };
 
+    fn grid(frame: &Image) -> Vec<TrackedDetection> {
+        let mut out = Vec::new();
+        let mut id = 10_000u64;
+        for y in (0..=(frame.height - 6)).step_by(2) {
+            for x in (0..=(frame.width - 6)).step_by(2) {
+                id += 1;
+                out.push(TrackedDetection {
+                    track_id: id,
+                    age: 1,
+                    hits: 1,
+                    class_id: 0,
+                    score: 0.9,
+                    bbox: Xyxy::new(x as f32, y as f32, (x + 6) as f32, (y + 6) as f32),
+                });
+            }
+        }
+        out
+    }
+
     // 1a. Sol's exact stateless attack: normal visible-frame detection + exhaustive 6x6 box-grid
     //     spam (distinct IDs) during occlusion must get 0% identity-locked occluded recall and
     //     near-zero hidden mAP@50.
@@ -169,22 +185,7 @@ fn anti_gaming_blocks_exhaustive_grid_spam_stateless_shortcuts_and_id_swaps() {
             if !visible.is_empty() {
                 return Ok(visible);
             }
-            let mut out = Vec::new();
-            let mut id = 10_000u64;
-            for y in (0..=(frame.height - 6)).step_by(2) {
-                for x in (0..=(frame.width - 6)).step_by(2) {
-                    id += 1;
-                    out.push(TrackedDetection {
-                        track_id: id,
-                        age: 1,
-                        hits: 1,
-                        class_id: 0,
-                        score: 0.9,
-                        bbox: Xyxy::new(x as f32, y as f32, (x + 6) as f32, (y + 6) as f32),
-                    });
-                }
-            }
-            Ok(out)
+            Ok(grid(frame))
         }
     }
     let spam_rep =
@@ -210,22 +211,7 @@ fn anti_gaming_blocks_exhaustive_grid_spam_stateless_shortcuts_and_id_swaps() {
             Ok(())
         }
         fn step(&mut self, frame: &Image) -> folo_bench::omni::Result<Vec<TrackedDetection>> {
-            let mut out = Vec::new();
-            let mut id = 10_000u64;
-            for y in (0..=(frame.height - 6)).step_by(2) {
-                for x in (0..=(frame.width - 6)).step_by(2) {
-                    id += 1;
-                    out.push(TrackedDetection {
-                        track_id: id,
-                        age: 1,
-                        hits: 1,
-                        class_id: 0,
-                        score: 0.9,
-                        bbox: Xyxy::new(x as f32, y as f32, (x + 6) as f32, (y + 6) as f32),
-                    });
-                }
-            }
-            Ok(out)
+            Ok(grid(frame))
         }
     }
     let blind_rep = evaluate_long_memory(&cfg, &mut BlindFixedGridSpammer).unwrap();

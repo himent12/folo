@@ -80,27 +80,32 @@ impl Default for OmniBenchConfig {
     }
 }
 
+pub(super) fn validate_action_mode(canonical: &str, continuous: bool) -> Result<()> {
+    if continuous {
+        let probe = create_env(
+            canonical,
+            EnvConfig {
+                resolution: [MIN_WORLD_RESOLUTION, MIN_WORLD_RESOLUTION],
+                max_steps: 1,
+                continuous: Some(true),
+                ..EnvConfig::default()
+            },
+        )
+        .map_err(|e| OmniBenchError::Config(e.to_string()))?;
+        if !probe.action_space().is_continuous() {
+            return Err(OmniBenchError::Config(format!(
+                "environment `{canonical}` only supports discrete actions and does not support continuous mode"
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl OmniBenchConfig {
     /// Validates every field of this configuration and returns [`OmniBenchError::Config`] on failure.
     pub fn validate(&self) -> Result<()> {
         let canonical = self.canonical_env_name()?;
-        if self.continuous {
-            let probe = create_env(
-                &canonical,
-                EnvConfig {
-                    resolution: [MIN_WORLD_RESOLUTION, MIN_WORLD_RESOLUTION],
-                    max_steps: 1,
-                    continuous: Some(true),
-                    ..EnvConfig::default()
-                },
-            )
-            .map_err(|e| OmniBenchError::Config(e.to_string()))?;
-            if !probe.action_space().is_continuous() {
-                return Err(OmniBenchError::Config(format!(
-                    "environment `{canonical}` only supports discrete actions and does not support continuous mode"
-                )));
-            }
-        }
+        validate_action_mode(&canonical, self.continuous)?;
         validate_resolution(self.resolution).map_err(OmniBenchError::Config)?;
         if self.episodes == 0 || self.context_len == 0 || self.horizon == 0 {
             return Err(OmniBenchError::Config(

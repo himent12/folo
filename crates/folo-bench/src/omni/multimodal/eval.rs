@@ -136,28 +136,9 @@ fn validate_prediction(
 }
 
 fn sanitize_dets(dets: &[Detection], resolution: [u32; 2]) -> Vec<Detection> {
-    let (wf, hf) = (resolution[0] as f32, resolution[1] as f32);
     dets.iter()
-        .filter_map(|d| {
-            if (d.class as usize) >= NUM_SCENARIO_CLASSES
-                || !d.score.is_finite()
-                || !d.bbox.x1.is_finite()
-                || !d.bbox.y1.is_finite()
-                || !d.bbox.x2.is_finite()
-                || !d.bbox.y2.is_finite()
-            {
-                return None;
-            }
-            let x1 = d.bbox.x1.clamp(0.0, wf);
-            let y1 = d.bbox.y1.clamp(0.0, hf);
-            let x2 = d.bbox.x2.clamp(0.0, wf);
-            let y2 = d.bbox.y2.clamp(0.0, hf);
-            (x2 > x1 && y2 > y1).then_some(Detection {
-                bbox: Xyxy::new(x1, y1, x2, y2),
-                score: d.score,
-                class: d.class,
-            })
-        })
+        .filter(|d| (d.class as usize) < NUM_SCENARIO_CLASSES && d.score.is_finite())
+        .filter_map(|d| Some(Detection { bbox: crate::omni::eval::clip_box(d.bbox, resolution)?, ..*d }))
         .collect()
 }
 

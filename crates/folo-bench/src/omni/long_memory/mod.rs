@@ -25,6 +25,7 @@
 mod baselines;
 mod scene;
 
+use super::eval::box_iou_f64;
 use std::collections::{HashMap, HashSet};
 
 use folo_data::Image;
@@ -468,24 +469,12 @@ fn sanitize_tracked(
     num_classes: usize,
     resolution: [u32; 2],
 ) -> Vec<TrackedDetection> {
-    let (wf, hf) = (resolution[0] as f32, resolution[1] as f32);
     let mut best_by_id: HashMap<u64, TrackedDetection> = HashMap::with_capacity(dets.len());
     for d in dets {
-        if (d.class_id as usize) >= num_classes
-            || ![d.score, d.bbox.x1, d.bbox.y1, d.bbox.x2, d.bbox.y2].into_iter().all(f32::is_finite)
-            || d.score <= 0.0
-            || d.bbox.x2 <= d.bbox.x1
-            || d.bbox.y2 <= d.bbox.y1
-        {
+        if d.score <= 0.0 || d.class_id as usize >= num_classes {
             continue;
         }
-        let (x1, y1) = (d.bbox.x1.clamp(0.0, wf), d.bbox.y1.clamp(0.0, hf));
-        let (x2, y2) = (d.bbox.x2.clamp(0.0, wf), d.bbox.y2.clamp(0.0, hf));
-        if x2 <= x1 || y2 <= y1 {
-            continue;
-        }
-        let clean =
-            TrackedDetection { bbox: Xyxy::new(x1, y1, x2, y2), score: d.score.clamp(0.0, 1.0), ..*d };
+        let Some(clean) = super::tracker_entry::clamp_tracked(d, resolution, 1.0) else { continue };
         best_by_id
             .entry(clean.track_id)
             .and_modify(|prev| {
@@ -502,24 +491,6 @@ fn sanitize_tracked(
     }
     out.sort_unstable_by_key(|t| t.track_id);
     out
-}
-
-#[inline]
-fn box_iou_f64(a: &Xyxy, b: &Xyxy) -> f64 {
-    let (ax1, ay1, ax2, ay2) = (a.x1 as f64, a.y1 as f64, a.x2 as f64, a.y2 as f64);
-    let (bx1, by1, bx2, by2) = (b.x1 as f64, b.y1 as f64, b.x2 as f64, b.y2 as f64);
-    let ix1 = ax1.max(bx1);
-    let iy1 = ay1.max(by1);
-    let ix2 = ax2.min(bx2);
-    let iy2 = ay2.min(by2);
-    let inter = (ix2 - ix1).max(0.0) * (iy2 - iy1).max(0.0);
-    if inter <= 0.0 {
-        return 0.0;
-    }
-    let area_a = (ax2 - ax1).max(0.0) * (ay2 - ay1).max(0.0);
-    let area_b = (bx2 - bx1).max(0.0) * (by2 - by1).max(0.0);
-    let union = area_a + area_b - inter;
-    if union > 0.0 { inter / union } else { 0.0 }
 }
 
 #[inline]
