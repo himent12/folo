@@ -8,7 +8,6 @@ mod helpers;
 mod state;
 mod step;
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use folo_core::{DType, Device, Tensor, no_grad};
@@ -22,13 +21,15 @@ use crate::error::{OmniError, Result, ensure_omni};
 use crate::model::{FoloOmniModel, FuturePyramid};
 
 use super::helpers::{
-    build_action_history, checked_shape_bytes, collect_future_pyramid_weight_tensors, empty_action_history,
-    encode_context_frames, encode_prev_n3_from_context, ensure_tight_dense, hash_tensor_slice, init_memory,
-    make_prev_n3_tag, next_engine_id, tile_batch, validate_omni_model_codec,
+    autonomous_action, build_action_history, checked_shape_bytes, collect_future_pyramid_weight_tensors,
+    empty_action_history, encode_context_frames, encode_prev_n3_from_context, ensure_tight_dense,
+    hash_tensor_slice, init_memory, make_prev_n3_tag, next_engine_id, null_action_batch_tensor, tile_batch,
+    validate_omni_model_codec,
 };
 use super::rollout::OmniRolloutState;
 use super::{
-    AutonomousForecastMode, OmniModel, cast_dtype_device, map_future_pyramid, validate_context_shape,
+    AutonomousForecastMode, OmniModel, RolloutMasks, cast_dtype_device, map_future_pyramid,
+    validate_context_shape,
 };
 
 use self::helpers::{
@@ -50,7 +51,7 @@ pub struct BatchedOmniRolloutEngine<M: OmniModel> {
     pub(super) perception_plans: ForwardPlans,
     pub(super) future_head_plans: ForwardPlans,
     pub(super) plans_enabled: AtomicBool,
-    pub(super) slot_masks: HashMap<([u64; 17], usize, usize, usize), u16>,
+    pub(super) slot_masks: RolloutMasks,
     pub(super) externals: Vec<Tensor>,
     pub(super) future_weight_tensors: Vec<Tensor>,
     pub(super) future_weights_sig_cache: (u64, u64),
@@ -113,7 +114,7 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
             perception_plans: ForwardPlans::new(),
             future_head_plans: ForwardPlans::new(),
             plans_enabled: AtomicBool::new(true),
-            slot_masks: HashMap::new(),
+            slot_masks: RolloutMasks::new(),
             externals,
             future_weight_tensors,
             future_weights_sig_cache: (init_epoch, init_sig),
@@ -642,18 +643,27 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
     /// Advance all `B` parallel trajectories by one unconditioned step with an explicit [`SampleConfig`]
     /// (skipping 2× CFG batching even when `cfg.cfg_scale != 1.0`).
     pub fn step_batch_unconditioned_with_config(&mut self, cfg: &SampleConfig) -> Result<BatchedOmniStep> {
-        let use_history = self.model.supports_action_history() && self.model.config().context_len > 1;
-        let null_tensor = self.null_action_batch_tensor(self.state.batch_size, use_history)?;
-        self.step_batch_tensor_inner(null_tensor, cfg, true, true, false, None)
+        self.step_null(cfg, true)
     }
 
     /// Advance all `B` parallel trajectories by one unconditioned step in latent space without
     /// pixel decoding (skipping 2× CFG batching).
     pub fn step_batch_unconditioned_latents(&mut self) -> Result<BatchedOmniStep> {
         let cfg = self.sample_cfg;
-        let use_history = self.model.supports_action_history() && self.model.config().context_len > 1;
-        let null_tensor = self.null_action_batch_tensor(self.state.batch_size, use_history)?;
-        self.step_batch_tensor_inner(null_tensor, &cfg, false, true, false, None)
+        self.step_null(&cfg, false)
+    }
+
+    fn step_null(&mut self, cfg: &SampleConfig, decode: bool) -> Result<BatchedOmniStep> {
+        let model_cfg = self.model.config();
+        let use_history = self.model.supports_action_history() && model_cfg.context_len > 1;
+        let null = null_action_batch_tensor(
+            &model_cfg.action,
+            self.state.batch_size,
+            use_history,
+            self.dtype,
+            self.device,
+        )?;
+        self.step_batch_tensor_inner(null, cfg, decode, true, false, None)
     }
 
     /// Advance all `B` parallel trajectories by one autonomous action-free step under `mode`
@@ -667,7 +677,16 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
             return self.step_batch_unconditioned();
         };
         let cfg = self.sample_cfg;
-        let action_tensor = self.predict_batch_autonomous_action_tensor(sampling)?;
+        let action_tensor = autonomous_action(
+            &self.model,
+            &self.state.context,
+            self.active_prev_n3(),
+            &self.state.action_history,
+            self.state.memory.as_ref(),
+            sampling,
+            self.dtype,
+            [self.state.seed, self.state.philox_counter, 0x4241_4354],
+        )?;
         self.step_batch_tensor_inner(action_tensor, &cfg, true, true, true, None)
     }
 

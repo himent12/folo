@@ -15,6 +15,7 @@ use super::super::helpers::{
 };
 use super::super::rollout::OmniRolloutState;
 use super::super::{OmniModel, cast_dtype, map_future_pyramid, validate_state_common};
+use super::BatchedOmniRolloutEngine;
 use super::state::{BatchedOmniState, FuturePyramidTag, PrevFutureF3Tag};
 
 #[inline]
@@ -206,122 +207,88 @@ fn unpack_prior_outputs(
     Ok((PreparedObjectPrior { spatial, cond, grounding }, next_n3))
 }
 
-/// Run batched perception + [`crate::ObjectPriorInjector`] + optional pooled object grounding inside
-/// its own cached [`ForwardPlans`] (`perception_plans`).
-#[allow(clippy::too_many_arguments)]
-pub(super) fn run_batched_perception_planned<M: OmniModel>(
-    model: &M,
-    perception_plans: &ForwardPlans,
-    externals: &[Tensor],
-    context: &Tensor,
-    prev_n3: Option<&Tensor>,
-    batch_size: usize,
-    use_broadcast_root: bool,
-    want_grounding: bool,
-) -> Result<(Option<PreparedObjectPrior>, Option<Tensor>)> {
-    let omni = model.omni_model();
-    if omni.object_prior.is_none() {
-        return Ok((None, None));
-    }
-    let context_len = omni.config().context_len;
-    let has_prev_n3 = prev_n3.is_some();
-    let emit_next_prev_n3 = context_len >= 2;
-    let plan_key = [
-        u64::from(crate::model::fused_omni_ops_enabled()) << 1, // PRIOR_PLAN_FULL_ENCODE (bit 0 = 0)
-        u64::from(use_broadcast_root),
-        u64::from(has_prev_n3),
-        u64::from(want_grounding),
-        u64::from(emit_next_prev_n3),
-        context_len as u64,
-        batch_size as u64,
-    ];
-    let mut inputs: Vec<&Tensor> = Vec::with_capacity(2);
-    inputs.push(context);
-    if let Some(pn3) = prev_n3 {
-        inputs.push(pn3);
-    }
-    let list_ext = |f: &mut dyn FnMut(&Tensor)| externals.iter().for_each(f);
-    let outs = perception_plans.run_many::<OmniError>(&plan_key, &inputs, &list_ext, |ins| {
-        let prev_in = has_prev_n3.then(|| ins[1]);
-        let (prior, next_n3) = if use_broadcast_root && batch_size > 1 {
-            let ctx_1 = ins[0].narrow(0, 0, 1)?;
-            let pn3_1 = prev_in.map(|p| p.narrow(0, 0, 1)).transpose()?;
-            let pctx_1 = extract_perception_context_for_model(model, &ctx_1, pn3_1.as_ref())?;
-            let prior_1 = omni
-                .prepare_object_prior(&pctx_1, want_grounding)?
-                .ok_or_else(|| OmniError::Invalid("missing object_prior".into()))?;
-            let np3 = if emit_next_prev_n3 { Some(tile_batch(&pctx_1.n3, batch_size)?) } else { None };
-            drop(pctx_1);
-            let tiled = PreparedObjectPrior {
-                spatial: tile_batch(&prior_1.spatial, batch_size)?,
-                cond: tile_batch(&prior_1.cond, batch_size)?,
-                grounding: prior_1.grounding.as_ref().map(|g| tile_batch(g, batch_size)).transpose()?,
-            };
-            (tiled, np3)
+impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
+    /// Stage one either encodes the context (once for a broadcast root) or reuses the
+    /// previous future. Only the full encoder emits an exact P3 feature from the plan.
+    pub(super) fn plan_perception(
+        &self,
+        future: Option<&FuturePyramid>,
+        prev_n3: Option<&Tensor>,
+        broadcast: bool,
+    ) -> Result<(Option<PreparedObjectPrior>, Option<Tensor>)> {
+        let omni = self.model.omni_model();
+        if omni.object_prior.is_none() {
+            return Ok((None, None));
+        }
+        let batch = self.state.batch_size;
+        let len = omni.config().context_len;
+        let track_p3 = len >= 2;
+        let grounding = omni.dynamics.has_reward_done();
+        let fused = u64::from(crate::model::fused_omni_ops_enabled()) << 1;
+        // Reuse keys start with the reuse bit and omit the broadcast flag.
+        let mut key = [
+            fused,
+            u64::from(broadcast),
+            u64::from(prev_n3.is_some()),
+            u64::from(grounding),
+            u64::from(track_p3),
+            len as u64,
+            batch as u64,
+        ];
+        let mut inputs = Vec::with_capacity(if future.is_some() { 4 } else { 2 });
+        let (plan_key, caller) = if let Some(fp) = future {
+            inputs.extend([&fp.f3, &fp.f4, &fp.f5]);
+            key[1] = fused | 1;
+            (&key[1..], "run_batched_future_prior_planned")
         } else {
-            let pctx = extract_perception_context_for_model(model, ins[0], prev_in)?;
-            let prior = omni
-                .prepare_object_prior(&pctx, want_grounding)?
-                .ok_or_else(|| OmniError::Invalid("missing object_prior".into()))?;
-            let np3 = if emit_next_prev_n3 {
-                // When `!has_prev_n3`, `pctx.n3` is a narrowed view from the `[2*B]` batch;
-                // ensure tight dense buffer so `ForwardPlans::run_many` accepts it cleanly.
-                Some(if has_prev_n3 { pctx.n3 } else { ensure_tight_dense(&pctx.n3)? })
+            inputs.push(&self.state.context);
+            (&key[..], "run_batched_perception_planned")
+        };
+        let prev_idx = super::super::push_opt_input(&mut inputs, prev_n3);
+        let list_ext = |f: &mut dyn FnMut(&Tensor)| self.externals.iter().for_each(f);
+        let prepare = |ctx: &crate::OmniPerceptionContext| {
+            omni.prepare_object_prior(ctx, grounding)?
+                .ok_or_else(|| OmniError::Invalid("missing object_prior".into()))
+        };
+        let outs = self.perception_plans.run_many::<OmniError>(plan_key, &inputs, &list_ext, |ins| {
+            let prev = prev_idx.map(|i| ins[i]);
+            if future.is_some() {
+                let fp = FuturePyramid { f3: ins[0].clone(), f4: ins[1].clone(), f5: ins[2].clone() };
+                let ctx = omni.extract_perception_context_from_future(&fp, prev)?;
+                return Ok(pack_prior_outputs(prepare(&ctx)?, None));
+            }
+            if broadcast {
+                let root = ins[0].narrow(0, 0, 1)?;
+                let prev_root = prev.map(|p| p.narrow(0, 0, 1)).transpose()?;
+                let ctx = extract_perception_context_for_model(&self.model, &root, prev_root.as_ref())?;
+                let prior = prepare(&ctx)?;
+                let next = track_p3.then(|| tile_batch(&ctx.n3, batch)).transpose()?;
+                drop(ctx);
+                let tiled = PreparedObjectPrior {
+                    spatial: tile_batch(&prior.spatial, batch)?,
+                    cond: tile_batch(&prior.cond, batch)?,
+                    grounding: prior.grounding.as_ref().map(|g| tile_batch(g, batch)).transpose()?,
+                };
+                return Ok(pack_prior_outputs(tiled, next));
+            }
+            let ctx = extract_perception_context_for_model(&self.model, ins[0], prev)?;
+            let prior = prepare(&ctx)?;
+            // Without a cached P3 the encoder returns a view into a double batch.
+            let next = if track_p3 {
+                Some(if prev.is_some() { ctx.n3 } else { ensure_tight_dense(&ctx.n3)? })
             } else {
                 None
             };
-            (prior, np3)
+            Ok(pack_prior_outputs(prior, next))
+        })?;
+        let (prior, next) = unpack_prior_outputs(outs, grounding, track_p3 && future.is_none(), caller)?;
+        // The reused F3 is an input. Returning it as a plan output would alias its buffer.
+        let feature = match future {
+            Some(fp) => track_p3.then(|| fp.f3.clone()),
+            None => next,
         };
-        Ok(pack_prior_outputs(prior, next_n3))
-    })?;
-    let (prior, next_prev_n3) =
-        unpack_prior_outputs(outs, want_grounding, emit_next_prev_n3, "run_batched_perception_planned")?;
-    Ok((Some(prior), next_prev_n3))
-}
-
-/// Build Vision → World [`PreparedObjectPrior`] directly from the preceding imagination step's
-/// V-JEPA-aligned [`FuturePyramid`] (`{ f3, f4, f5 }`) inside its own cached [`ForwardPlans`] slot
-/// (`PRIOR_PLAN_FUTURE_REUSE = 1`), skipping `OmniPerceptionEncoder` and `OmniNeck` completely.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn run_batched_future_prior_planned(
-    omni: &FoloOmniModel,
-    perception_plans: &ForwardPlans,
-    externals: &[Tensor],
-    future: &FuturePyramid,
-    prev_n3: Option<&Tensor>,
-    batch_size: usize,
-    want_grounding: bool,
-) -> Result<(Option<PreparedObjectPrior>, Option<Tensor>)> {
-    if omni.object_prior.is_none() {
-        return Ok((None, None));
+        Ok((Some(prior), feature))
     }
-    let context_len = omni.config().context_len;
-    let has_prev_n3 = prev_n3.is_some();
-    let emit_next_prev_f3 = context_len >= 2;
-    let plan_key = [
-        1u64 | (u64::from(crate::model::fused_omni_ops_enabled()) << 1), // PRIOR_PLAN_FUTURE_REUSE (bit 0 = 1)
-        u64::from(has_prev_n3),
-        u64::from(want_grounding),
-        u64::from(emit_next_prev_f3),
-        context_len as u64,
-        batch_size as u64,
-    ];
-    let mut inputs: Vec<&Tensor> = Vec::with_capacity(4);
-    inputs.extend([&future.f3, &future.f4, &future.f5]);
-    if let Some(pn3) = prev_n3 {
-        inputs.push(pn3);
-    }
-    let list_ext = |f: &mut dyn FnMut(&Tensor)| externals.iter().for_each(f);
-    let outs = perception_plans.run_many::<OmniError>(&plan_key, &inputs, &list_ext, |ins| {
-        let fp_in = FuturePyramid { f3: ins[0].clone(), f4: ins[1].clone(), f5: ins[2].clone() };
-        let pctx = omni.extract_perception_context_from_future(&fp_in, has_prev_n3.then(|| ins[3]))?;
-        let prior = omni
-            .prepare_object_prior(&pctx, want_grounding)?
-            .ok_or_else(|| OmniError::Invalid("missing object_prior".into()))?;
-        Ok(pack_prior_outputs(prior, None))
-    })?;
-    let (prior, _) = unpack_prior_outputs(outs, want_grounding, false, "run_batched_future_prior_planned")?;
-    Ok((Some(prior), emit_next_prev_f3.then(|| future.f3.clone())))
 }
 
 /// Decode a latent tensor `[N, C_z, H_op, W_op]` using explicit `cfg.clamp_output`.

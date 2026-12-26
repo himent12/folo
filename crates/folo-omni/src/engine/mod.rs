@@ -52,12 +52,16 @@ use std::hash::Hash;
 
 use folo_core::{DType, Device, Tensor, no_grad};
 use folo_data::Image;
+use folo_gpu::ForwardPlans;
 use folo_vision::nms::{Detection, NmsConfig};
-use folo_world::{WorldModel, symexp_f32};
+use folo_world::{SampleConfig, WorldModel, symexp_f32};
+use helpers::canonical_f32_bits;
 
 use crate::error::{OmniError, Result, ensure_omni};
 use crate::model::fast_infer::host_tensor_to_f32_vec;
-use crate::model::{ActionForecastSampling, FoloOmniModel, FuturePyramid, LatentOmniModel};
+use crate::model::{
+    ActionForecastSampling, FoloOmniModel, FuturePyramid, LatentOmniModel, PreparedObjectPrior,
+};
 
 pub use adaptive_crop::{
     AdaptiveCropConfig, AdaptiveCropOutput, AdaptiveCropProposal, AdaptiveCropProposer, AdaptiveCropRunner,
@@ -440,5 +444,289 @@ pub(super) fn validate_memory_out(
         }
         (true, None) => Err(OmniError::Invalid(err_msg.into())),
         (false, _) => Ok(None),
+    }
+}
+
+// Perception runs inside the single-stream plan. In a batch it already ran in a
+// separate plan, even when the model has no object prior.
+#[derive(Clone, Copy)]
+enum RolloutSource<'a> {
+    Single { prev_n3: Option<&'a Tensor> },
+    Batch { prior: Option<&'a PreparedObjectPrior>, tile_noise: bool, decode_frames: bool, emit_future: bool },
+}
+
+type RolloutMasks = HashMap<([u64; 17], usize, usize, usize), u16>;
+
+struct RolloutPlan<'a, M> {
+    model: &'a M,
+    cfg: &'a SampleConfig,
+    allow_cfg: bool,
+    source: RolloutSource<'a>,
+    context: &'a Tensor,
+    history: Option<&'a Tensor>,
+    memory: Option<&'a Tensor>,
+    expected_memory: Option<[usize; 4]>,
+    device: Device,
+    dtype: DType,
+}
+
+struct RolloutOutputs {
+    frames: Option<Tensor>,
+    context: Tensor,
+    raw_latents: Tensor,
+    reward: Option<Tensor>,
+    done_logits: Option<Tensor>,
+    history: Option<Tensor>,
+    memory: Option<Tensor>,
+    future: Option<FuturePyramid>,
+    prev_n3: Option<Tensor>,
+}
+
+impl<M: OmniModel> RolloutPlan<'_, M> {
+    // The first 13 words encode the shared ODE and state layout. The single-stream
+    // signature uses only three more words. Its last word is padding in the mask cache.
+    fn key(&self, context_len: usize, has_reward_done: bool) -> [u64; 17] {
+        let Self { cfg, allow_cfg, history, memory, .. } = *self;
+        let suffix = match self.source {
+            RolloutSource::Single { prev_n3 } => [1, u64::from(prev_n3.is_some()), u64::from(!allow_cfg), 0],
+            RolloutSource::Batch { prior, tile_noise, decode_frames, emit_future } => [
+                u64::from(decode_frames),
+                u64::from(tile_noise),
+                u64::from(emit_future),
+                u64::from(prior.is_some()) | (u64::from(prior.is_some_and(|p| p.grounding.is_some())) << 1),
+            ],
+        };
+        let (sched_tag, sched_param_bits) = cfg.schedule.plan_key_parts();
+        [
+            cfg.solver.plan_tag(),
+            cfg.num_steps as u64,
+            canonical_f32_bits(if allow_cfg { cfg.cfg_scale } else { 1.0 }) as u64,
+            canonical_f32_bits(cfg.context_noise_level) as u64,
+            u64::from(cfg.clamp_output)
+                | (u64::from(cfg.color_feedback) << 1)
+                | (u64::from(cfg.motion_feedback) << 2),
+            sched_tag,
+            sched_param_bits,
+            canonical_f32_bits(if allow_cfg { cfg.cfg_rescale } else { 0.0 }) as u64,
+            u64::from(cfg.deterministic_init)
+                | (u64::from(cfg.antithetic_mean) << 1)
+                | (u64::from(crate::model::fused_omni_ops_enabled()) << 2),
+            context_len as u64,
+            u64::from(has_reward_done),
+            u64::from(history.is_some()),
+            u64::from(memory.is_some()),
+            suffix[0],
+            suffix[1],
+            suffix[2],
+            suffix[3],
+        ]
+    }
+
+    fn run(
+        self,
+        plans: &ForwardPlans,
+        masks: &mut RolloutMasks,
+        externals: &[Tensor],
+        z0: &Tensor,
+        action: &Tensor,
+    ) -> Result<RolloutOutputs> {
+        let Self { model, cfg, context, history, memory, source, .. } = self;
+        let (batch, _, h, w) = context.dims4()?;
+        let model_cfg = model.config();
+        let context_len = model_cfg.context_len;
+        let pixel = model.codec().is_pixel_identity();
+        let key = self.key(context_len, model_cfg.predict_reward_done);
+        // Keep the two GPU signatures and their dynamic input ordering unchanged.
+        let mut inputs = Vec::with_capacity(match source {
+            RolloutSource::Single { .. } => 6,
+            RolloutSource::Batch { .. } => 8,
+        });
+        inputs.extend([context, z0, action]);
+        let hist_idx = push_opt_input(&mut inputs, history);
+        let mem_idx = push_opt_input(&mut inputs, memory);
+        let extra_start = inputs.len();
+        let (caller, step, key_len, decode_frames) = match source {
+            RolloutSource::Single { prev_n3 } => {
+                push_opt_input(&mut inputs, prev_n3);
+                ("OmniRolloutEngine", "OmniRolloutEngine::step", 16, true)
+            }
+            RolloutSource::Batch { prior, decode_frames, .. } => {
+                if let Some(p) = prior {
+                    inputs.extend([&p.spatial, &p.cond]);
+                    push_opt_input(&mut inputs, p.grounding.as_ref());
+                }
+                ("BatchedOmniRolloutEngine", "BatchedOmniRolloutEngine::step_batch", 17, decode_frames)
+            }
+        };
+
+        const RGB: u16 = 1 << 0;
+        const CONTEXT: u16 = 1 << 1;
+        const RAW: u16 = 1 << 2;
+        const REWARD: u16 = 1 << 3;
+        const DONE: u16 = 1 << 4;
+        const HISTORY: u16 = 1 << 5;
+        const MEMORY: u16 = 1 << 6;
+        const FUTURE: u16 = 1 << 7;
+        const PREV_N3: u16 = 1 << 8;
+        let mut recorded = None;
+        let list_ext = |f: &mut dyn FnMut(&Tensor)| externals.iter().for_each(f);
+        let outputs = plans.run_many::<OmniError>(&key[..key_len], &inputs, &list_ext, |ins| {
+            let tiled = matches!(source, RolloutSource::Batch { tile_noise: true, .. })
+                .then(|| helpers::tile_batch(ins[1], batch))
+                .transpose()?;
+            let noise = tiled.as_ref().unwrap_or(ins[1]);
+            let full_action = match hist_idx {
+                Some(i) => Tensor::cat(&[ins[i].narrow(1, 1, context_len - 1)?, ins[2].clone()], 1)?,
+                None => ins[2].clone(),
+            };
+            let mem = mem_idx.map(|i| ins[i]);
+            let (sampled, next_prev_n3) =
+                self.sample(ins[0], &full_action, noise, mem, &ins[extra_start..])?;
+
+            // A recorded plan must not return the same buffer in two slots. Reconstruct
+            // aliases below for both eager execution and GPU replay.
+            let mut mask = 0;
+            let mut out = Vec::with_capacity(11);
+            if decode_frames {
+                out.push(if pixel {
+                    sampled.frame.clone()
+                } else {
+                    model.codec().decode(&sampled.frame)?.mul_scalar(2.0)?.sub_scalar(1.0)?
+                });
+                mask |= RGB;
+            }
+            if context_len > 1 {
+                let c = model.codec().latent_channels();
+                let tail = ins[0].narrow(1, c, c * (context_len - 1))?;
+                out.push(Tensor::cat(&[tail, sampled.frame], 1)?);
+                mask |= CONTEXT;
+            } else if !(decode_frames && pixel) {
+                out.push(sampled.frame);
+                mask |= CONTEXT;
+            }
+            // Unclamped pixels can reuse RGB. For a one-frame window the next
+            // context also contains the complete latent, including in latent-only mode.
+            let frame_emitted = (pixel && decode_frames) || context_len == 1;
+            if (pixel && cfg.clamp_output) || !frame_emitted {
+                out.push(sampled.raw_frame);
+                mask |= RAW;
+            }
+            for (bit, value) in [
+                (REWARD, sampled.reward),
+                (DONE, sampled.done_logits),
+                (HISTORY, history.is_some().then_some(full_action)),
+                (MEMORY, self.checked_memory(sampled.memory, step)?),
+            ] {
+                if let Some(t) = value {
+                    out.push(t);
+                    mask |= bit;
+                }
+            }
+            if let Some(fp) = sampled.future_pyramid {
+                out.extend([fp.f3, fp.f4, fp.f5]);
+                mask |= FUTURE;
+            }
+            if let Some(n3) = next_prev_n3 {
+                out.push(n3);
+                mask |= PREV_N3;
+            }
+            recorded = Some(mask);
+            Ok(out)
+        })?;
+        let mask = resolve_slot_mask(recorded, masks, (key, batch, h, w), caller)?;
+        let mut iter = outputs.into_iter();
+        let frames = take_slot(mask, RGB, &mut iter);
+        let context = take_slot(mask, CONTEXT, &mut iter).unwrap_or_else(|| {
+            frames.as_ref().expect("frames output when next_context aliases frames").clone()
+        });
+        let raw_latents = take_slot(mask, RAW, &mut iter).unwrap_or_else(|| {
+            if decode_frames && pixel {
+                frames.as_ref().expect("frames output when raw_latents aliases frames").clone()
+            } else {
+                context.clone()
+            }
+        });
+        Ok(RolloutOutputs {
+            frames,
+            context,
+            raw_latents,
+            reward: take_slot(mask, REWARD, &mut iter),
+            done_logits: take_slot(mask, DONE, &mut iter),
+            history: take_slot(mask, HISTORY, &mut iter),
+            memory: take_slot(mask, MEMORY, &mut iter),
+            future: take_future_pyramid(mask, FUTURE, &mut iter),
+            prev_n3: take_slot(mask, PREV_N3, &mut iter),
+        })
+    }
+
+    // All dynamic tensors must come from the recorder's input slice, including the
+    // optional P3 feature or the spatial, conditioning and grounding prior tensors.
+    fn sample(
+        &self,
+        context: &Tensor,
+        action: &Tensor,
+        noise: &Tensor,
+        memory: Option<&Tensor>,
+        extra: &[&Tensor],
+    ) -> Result<(OmniSampleOutput, Option<Tensor>)> {
+        let Self { model, cfg, allow_cfg, .. } = *self;
+        match self.source {
+            RolloutSource::Single { .. } => sampler::sample_next_frame_omni_cached_cfg(
+                model,
+                context,
+                action,
+                noise,
+                memory,
+                None,
+                extra.first().copied(),
+                cfg,
+                true,
+                false,
+                allow_cfg,
+            ),
+            RolloutSource::Batch { emit_future, .. } => {
+                let prior = extra.first().map(|spatial| PreparedObjectPrior {
+                    spatial: (*spatial).clone(),
+                    cond: extra[1].clone(),
+                    grounding: extra.get(2).copied().cloned(),
+                });
+                let sampled = sampler::sample_next_frame_omni_prepared_opts(
+                    model,
+                    context,
+                    action,
+                    noise,
+                    memory,
+                    prior.as_ref(),
+                    cfg,
+                    emit_future,
+                    true,
+                    allow_cfg,
+                )?;
+                Ok((sampled, None))
+            }
+        }
+    }
+
+    fn checked_memory(&self, memory: Option<Tensor>, caller: &str) -> Result<Option<Tensor>> {
+        match (self.expected_memory, memory) {
+            (Some(shape), Some(t)) => {
+                ensure_omni!(
+                    t.dims() == shape && t.device() == self.device,
+                    "{caller}: model returned memory ({:?}, {:?}), expected ({shape:?}, {:?})",
+                    t.dims(),
+                    t.device(),
+                    self.device
+                );
+                Ok(Some(cast_dtype(t, helpers::memory_dtype(self.model, self.dtype))?))
+            }
+            (Some(shape), None) => Err(OmniError::Invalid(format!(
+                "{caller}: stateful model omitted memory_out (expected {shape:?})"
+            ))),
+            (None, Some(t)) => Err(OmniError::Invalid(format!(
+                "{caller}: stateless model unexpectedly returned memory_out {:?}",
+                t.dims()
+            ))),
+            (None, None) => Ok(None),
+        }
     }
 }
