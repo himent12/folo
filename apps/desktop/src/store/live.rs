@@ -247,15 +247,21 @@ impl Store {
     /// Re-apply streamed lengths and prune finished resumed markers after a run list refresh.
     pub fn sync_run_list(&mut self) {
         self.sync_resumed();
-        let ids: Vec<String> =
-            self.runs.ready().map_or(Vec::new(), |r| r.iter().map(|r| r.id.clone()).collect());
-        for id in ids {
-            self.set_length(&id, 0, 0);
+        let Some(runs) = self.runs.ready_mut() else { return };
+        for run in runs {
+            let length = self.lengths.get(&run.id).copied().unwrap_or_default();
+            Self::apply_length(run, length);
+            if let Some(Load::Ready(data)) = self.run_data.get_mut(&run.id) {
+                data.set_spe(run.steps_per_epoch);
+            }
         }
     }
 
     /// Retain `resumed` markers only for runs the authoritative run list still reports active.
     pub fn sync_resumed(&mut self) {
+        if self.resumed.is_empty() {
+            return;
+        }
         let Some(runs) = self.runs.ready() else { return };
         let active: HashSet<&str> =
             runs.iter().filter(|r| r.status.is_active()).map(|r| r.id.as_str()).collect();
@@ -382,19 +388,23 @@ impl Store {
                 l.1 = epochs;
             }
         }
-        let (spe, epochs) = self.lengths.get(run_id).copied().unwrap_or_default();
+        let length = self.lengths.get(run_id).copied().unwrap_or_default();
         let mut run_spe = 0;
         if let Some(r) = self.run_mut(run_id) {
-            if spe > 0 {
-                r.steps_per_epoch = spe;
-            }
-            if epochs > 0 {
-                r.epochs = epochs;
-            }
+            Self::apply_length(r, length);
             run_spe = r.steps_per_epoch;
         }
         if let Some(Load::Ready(d)) = self.run_data.get_mut(run_id) {
             d.set_spe(run_spe);
+        }
+    }
+
+    fn apply_length(run: &mut Run, (spe, epochs): (u64, u32)) {
+        if spe > 0 {
+            run.steps_per_epoch = spe;
+        }
+        if epochs > 0 {
+            run.epochs = epochs;
         }
     }
 }
@@ -559,6 +569,27 @@ mod tests {
         store.install_run_data(&rid, Ok(RunData::new(hist, 0)));
         let d = store.run_data[&rid].ready().unwrap();
         assert_eq!((d.spe, d.derived().loss[3].last().map(|p| p.0)), (25, Some(5. / 25.)));
+    }
+
+    #[test]
+    fn reordered_snapshot_updates_each_history_with_its_own_length() {
+        let (api, mut store) = mock_store(4200);
+        let mut rows = api.runs().unwrap();
+        rows.truncate(2);
+        let [a, b] = [rows[0].id.clone(), rows[1].id.clone()];
+        rows[0].steps_per_epoch = 15;
+        rows[1].steps_per_epoch = 20;
+        store.lengths.insert(b.clone(), (42, 7));
+        for id in [&a, &b] {
+            let metrics = RunMetrics { steps: vec![], epochs: vec![] };
+            store.run_data.insert(id.clone(), Load::Ready(RunData::new(metrics, 1)));
+        }
+        rows.reverse();
+        store.runs = Load::Ready(rows);
+        store.sync_run_list();
+        assert_eq!(store.run_data[&a].ready().unwrap().spe, 15);
+        assert_eq!(store.run_data[&b].ready().unwrap().spe, 42);
+        assert_eq!(store.run(&b).unwrap().epochs, 7);
     }
 
     #[test]
