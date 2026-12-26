@@ -397,7 +397,7 @@ export class HttpApi {
   updateLabelJob = (id: string, body: UpdateLabelJob) => this.#put<LabelJob>(this.#lbl(id), body);
   deleteLabelJob = (id: string) => this.#del(this.#lbl(id));
   labelImages = (jobId: string, q: LabelImagesQuery = {}, signal?: AbortSignal) => this.#envelope<LabelImagePage>(`${this.#lbl(jobId, '/images')}${qs({ status: q.status, reviewed: q.reviewed, ids: q.ids?.join(','), offset: q.offset, limit: q.limit })}`, 'images', true, signal);
-  async addLabelImages(jobId: string, files: File[], onprogress?: (p: UploadProgress) => void, meta?: readonly UploadImageMeta[], signal?: AbortSignal) {
+  async addLabelImages(jobId: string, files: File[], onprogress?: (p: UploadProgress) => void, meta?: readonly UploadImageMeta[], signal?: AbortSignal): Promise<LabelImagesAdded> {
     const resolved = resolveUploadMeta(files, meta);
     const send = (chunk: File[], offset: number) => {
       const fd = new FormData();

@@ -1,18 +1,19 @@
 // MockApi tests: datasets, runs, queue, throughput, cloud, world models, vision benchmarks, and agent labeling.
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
 import { scheduleWarnings as foundWarnings } from '../../../routes/run/warnings';
 import { AXES, AXIS_WEIGHT, rankEntries } from '../../bench/rules';
 import { conditionRetention, expectedCalibrationError, histogramMeanIou, labelOperatingPoint, localizationAxis, readiness, retention, robustnessAxis, scoreTotal } from '../../bench/score';
 import { boxRevision } from '../../label';
-import { ApiError } from '../client';
+import { ApiError, type Api } from '../client';
 import { teardownApi } from '../testHelpers.testing';
-import { FEATURE_WORLD_MODELS, type BenchEntry, type BenchImage, type BenchResult, type LabelEventMap, type LabelJob, type RunCloud, type StartLabeling, type TrainConfig } from '../types';
+import { FEATURE_WORLD_MODELS, type BenchEntry, type BenchImage, type BenchResult, type LabelEventMap, type LabelImagesAdded, type LabelJob, type RunCloud, type StartLabeling, type TrainConfig } from '../types';
 import { OPEN_BOXES_MAX, setOpenBoxesMax } from './bench';
 import { designPlan } from './benchCatalog';
 import { cloudLog, REMOTE_OFFER, RTX_4090, RUNPOD_OFFERS, trainAt, type CloudTimeline } from './cloud';
 import { area, image, issues, specs, stats, synthEvaluation, total } from './datasets';
 import { MockApi, type Scenario } from './index';
 import { BATCH_MS } from './label';
+import { planMockLabelSplit, type SplitCandidateImage } from './labelSplit';
 import { conditionBoxes, distanceScale } from './render';
 import { epochAt, progressAt, stepAt } from './runs';
 import { EventHub } from './util';
@@ -340,8 +341,55 @@ describe('mock datasets, runs, queue, throughput, cloud & world models', () => {
     vi.stubGlobal('createImageBitmap', async () => ({ width: 64, height: 48, close() {} }));
     const file = (name: string, bytes: string) => new File([bytes], name, { type: 'image/jpeg' });
     const up = await ed.createLabelJob({ name: 'up', classes: ['a'] });
+    expectTypeOf<Api['addLabelImages']>().returns.toEqualTypeOf<Promise<LabelImagesAdded>>();
     await ed.addLabelImages(up.id, [file('a.jpg', 'AAAA')]);
     const again = await ed.addLabelImages(up.id, [file('copy.jpg', 'AAAA'), file('b.jpg', 'BBBB')]);
     expect([again.added.map((i) => i.file), again.skipped.length]).toEqual([['b.jpg'], 1]);
+  });
+});
+
+describe('mock temporal label splits', () => {
+  const temporal = { split_strategy: 'temporal_blocks' } as const;
+  const frame = (id: string, provenance: SplitCandidateImage['provenance']): SplitCandidateImage => ({
+    id, file: id, status: 'labeled', reviewed: true, provenance, contentKey: id, dhash: null, lumaGrid: null,
+  });
+
+  it('applies explicit validation overrides to both reviewed and unreviewed test hints', () => {
+    const reserved = frame('v', { clip: 'a', split_hint: 'test' });
+    const unreviewed = { ...frame('u', reserved.provenance), reviewed: false };
+    const plan = planMockLabelSplit([frame('t', { clip: 'b' }), reserved, unreviewed], {
+      ...temporal, reviewed_only: true, val_clips: [' a ', 'a'],
+    });
+    expect(plan.val).toEqual([reserved]);
+    expect(plan.test).toEqual([]);
+    expect(plan.unreviewedReservedTest).toEqual([]);
+    expect(plan.summary.warnings).toEqual(["Clip 'a' had split_hint 'test' overridden to 'val' by val_clips."]);
+    expect(() => planMockLabelSplit([], { ...temporal, val_clips: [' a '], test_clips: ['a'] })).toThrow(/both val_clips and test_clips/);
+  });
+
+  it('protects the last training frame from overlapping validation, even without a timestamp', () => {
+    const val = frame('v', { clip: 'a', timestamp_ms: 1000, split_hint: 'val' });
+    for (const timestamp_ms of [500, null]) {
+      const train = frame('t', { clip: 'a', timestamp_ms });
+      const plan = planMockLabelSplit([train, val], { ...temporal, guard_gap_s: 1 });
+      expect(plan.train).toEqual([train]);
+      expect(plan.val).toEqual([]);
+      expect(plan.summary.excluded_guard_gap).toBe(1);
+    }
+  });
+
+  it('breaks identical temporal and filename ties in input order', () => {
+    const frames = ['z', 'a'].map((id) => ({ ...frame(id, { clip: 'a', timestamp_ms: 0, frame_index: 1 }), file: 'same' }));
+    const plan = planMockLabelSplit(frames, { ...temporal, val_fraction: 0.5 });
+    expect(plan.val.map((im) => im.id)).toEqual(['a']);
+  });
+
+  it('retains the full holdout but samples three names when no frame is eligible', () => {
+    const files = ['d', 'b', 'a', 'c', 'e'];
+    const frames = files.map((id) => ({ ...frame(id, { clip: 'a', split_hint: 'test' }), reviewed: false }));
+    const plan = planMockLabelSplit(frames, { ...temporal, reviewed_only: true });
+    expect(plan.unreviewedReservedTest).toEqual(files);
+    expect(plan.summary).toMatchObject({ eligible_images: 0, excluded_unreviewed: 5, train_images: 0, val_images: 0, test_images: 0 });
+    expect(plan.summary.warnings).toEqual([expect.stringContaining('(d, b, a (+2 more))'), expect.stringContaining('All 5 labeled')]);
   });
 });
