@@ -43,7 +43,7 @@ export default function BenchCompare() {
   const phone = new MediaQuery(media.phone, false);
   const s = compareState();
   const {
-    live, bench, unsupported, shown, pending, canAdd, dropped, missingCount, results, appendEntry, dropShown,
+    live, entryLabel, bench, unsupported, shown, pending, canAdd, dropped, missingCount, results, appendEntry, dropShown,
     rotateBaseline, candidates, slotOf, color, fill, keys, hovered, pinned, highlight, res, loaded, canCompare,
     exportReady, failedResult, caveats, nameOf, rows, old, labelOf, best, makeBaseline, ivDomain, verdict,
     condRows, condDomain, noRobust, calSeries, noCal, calCursor, slSeries, slMarks, clsRows, allClasses, clsShown, clsDomain,
@@ -85,7 +85,7 @@ export default function BenchCompare() {
   function addEntry(eid: string) {
     const entry = candidates.peek().find((x) => x.id === eid);
     if (!appendEntry(eid)) return;
-    if (entry) announce(`Added ${entry.name} to comparison.`);
+    if (entry) announce(`Added ${labelOf(entry)} to comparison.`);
     queueMicrotask(() => {
       if (!isAlive() || !chipsEl?.isConnected) return;
       if (document.activeElement && document.activeElement !== document.body && chipsEl.contains(document.activeElement)) return;
@@ -163,7 +163,7 @@ export default function BenchCompare() {
     <>
       <Panel title="Robustness by condition" meta="accuracy kept">
         {condRows.get().length ? <DotRows inline={phone.current} rows={condRows.get().map((r) => ({ ...r, name: nameOf(r.key) }))} keys={keys.get()} domain={condDomain.get()} format={keptText} label="Accuracy kept per condition, one dot per entry" highlight={highlight.get()} /> : null}{' '}
-        {noRobust.get().length ? <p class="note">{noRobust.get().map((e) => e.name).join(', ')} ran no conditions: {noRobust.get().length === 1 ? 'it has' : 'they have'} no dots here.</p> : null}
+        {noRobust.get().length ? <p class="note">{noRobust.get().map(labelOf).join(', ')} ran no conditions: {noRobust.get().length === 1 ? 'it has' : 'they have'} no dots here.</p> : null}
       </Panel>{' '}
       <div class="pair">
         <Panel title="Calibration" meta="share right by confidence">
@@ -178,7 +178,7 @@ export default function BenchCompare() {
           ) : null}{' '}
           <p class="note">
             <For each={shown.get()} key={(e) => e.id}>{(e, i) => <>{res.get()[i()]?.calibration ? <span class="ece">{entryKey(e)}{`ECE ${num(res.get()[i()]!.calibration!.ece, 2)}`}</span> : null}</>}</For>{' '}
-            <For each={noCal.get()} key={(e) => e.id}>{(e) => <span>{e().name}: {calibrationNone(e())}, not measured.</span>}</For>
+            <For each={noCal.get()} key={(e) => e.id}>{(e) => <span>{labelOf(e())}: {calibrationNone(e())}, not measured.</span>}</For>
           </p>
         </Panel>{' '}
         <Panel title="Self-labeling" meta="labels right by objects found">
@@ -274,14 +274,14 @@ export default function BenchCompare() {
                   <Plus size={14} strokeWidth={1.75} aria-hidden="true" /> <span aria-hidden="true">Add entry…</span>{' '}
                   <select aria-label="Add an entry to the comparison" onchange={(ev) => { const el = ev.currentTarget as HTMLSelectElement; if (el.value) addEntry(el.value); el.value = ''; }}>
                     <option value="">Add entry…</option>
-                    <For each={candidates.get()} key={(c) => c.id}>{(c) => <option value={c().id}>{c().name} · score {scoreText(c().score!.total)}</option>}</For>
+                    <For each={candidates.get()} key={(c) => c.id}>{(c) => <option value={c().id}>{entryLabel(c())} · score {scoreText(c().score!.total)}</option>}</For>
                   </select>
                 </label>
               ) : null}
             </div>{' '}
             {pending.get().length ? (
               <p class="missing-note" data-pending-entries>
-                {pending.get().length === 1 ? `Waiting for ${pending.get()[0]!.name} to finish — it will join this comparison automatically.` : `Waiting for ${pending.get().length} entries (${pending.get().map((e) => e.name).join(', ')}) to finish — they will join automatically.`}
+                {pending.get().length === 1 ? `Waiting for ${entryLabel(pending.get()[0]!)} to finish — it will join this comparison automatically.` : `Waiting for ${pending.get().length} entries (${pending.get().map(entryLabel).join(', ')}) to finish — they will join automatically.`}
               </p>
             ) : null}{' '}
             {!canCompare.get() ? (
@@ -331,7 +331,7 @@ export default function BenchCompare() {
                   ) : null}
                 </Panel>{' '}
                 {!loaded.get() && failedResult.get() ? (
-                  <ErrorState error={failedResult.get()!.err} title={`Could not load the result of ${failedResult.get()!.e.name}`} retry={() => results.retry()} />
+                  <ErrorState error={failedResult.get()!.err} title={`Could not load the result of ${labelOf(failedResult.get()!.e)}`} retry={() => results.retry()} />
                 ) : !loaded.get() ? (
                   <><Skeleton h="280px" r="var(--radius-lg)" /><Skeleton h="320px" r="var(--radius-lg)" /><Skeleton h="320px" r="var(--radius-lg)" /></>
                 ) : resultsView()}

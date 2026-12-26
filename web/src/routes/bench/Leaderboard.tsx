@@ -23,7 +23,7 @@ import { rowNav } from '$lib/ui/rowNav';
 import StatusBadge from '$lib/ui/StatusBadge';
 import { tooltip } from '$lib/ui/tooltip';
 import { along, axisColor, bandEntry, boardOrder, COMPARE_CAP_TIP, COMPARE_MAX, COMPARE_MIN, compareHint, finished, intervalScale, overlaps, ranks, scaleTicks, stale, toggleSelection } from './charts';
-import { IntervalPlot } from './dialogForm';
+import { entryName, IntervalPlot } from './dialogForm';
 import { contestantFacts, costFacts, coverageFacts, entriesText, entryStatus, hintText, partialWhy, progressFacts, progressShare, scoreText, SPEED_HELP, STALE_HELP } from './words';
 
 interface LeaderboardProps {
@@ -82,7 +82,7 @@ export default function Leaderboard(props: LeaderboardProps) {
     const c = computed(() => contestantFacts(e(), props.agents));
     return (
       <Meta>
-        {props.entryLabel(e()) !== e().name ? <Ident value={e().id} /> : null}
+        {props.entryLabel(e()) !== entryName(e()) ? <Ident value={e().id} kind="id" /> : null}
         {c.get().arch ? <Ident value={c.get().arch!} /> : null}
         <For each={c.get().facts} key={(f) => f}>{(f) => <span>{f()}</span>}</For>
       </Meta>
@@ -104,7 +104,7 @@ export default function Leaderboard(props: LeaderboardProps) {
         {isStale(e()) ? (
           <span class="plot stale-note" use:tooltip={STALE_HELP}>not on this scale</span>
         ) : domain.get() && ci(e()) ? (
-          <span class="plot" use:tooltip={`95% interval ${metric(ci(e())![0])}–${metric(ci(e())![1])}${off() ? `: below this scale, which starts at ${domain.get()![0].toFixed(2)}` : tied(e()) ? `: overlaps ${leader.get()?.name}’s, so not clearly different from it` : ''}`}>
+          <span class="plot" use:tooltip={`95% interval ${metric(ci(e())![0])}–${metric(ci(e())![1])}${off() ? `: below this scale, which starts at ${domain.get()![0].toFixed(2)}` : tied(e()) ? `: overlaps ${props.entryLabel(leader.get()!)}’s, so not clearly different from it` : ''}`}>
             <IntervalPlot value={e().map50_95 ?? 0} ci={ci(e())!} domain={domain.get()!} band={band.get()} below={off()} />
           </span>
         ) : <span class="plot" />}
@@ -174,7 +174,7 @@ export default function Leaderboard(props: LeaderboardProps) {
                         <tr class="link" class:on={on()} class:faded={!done() || isStale(e())} data-row data-id={e().id} aria-label={props.entryLabel(e())} onclick={() => router.go(entryPath(e()))}>
                           <td class="check" onclick={(ev) => ev.stopPropagation()}>{done() ? pickCheck(e, 'hit', on, capped) : null}</td>
                           <td class="r rank num">{rank.get().has(e().id) ? rank.get().get(e().id) : <NoValue label={isStale(e()) ? 'not ranked: graded on an earlier version of this benchmark' : 'not ranked'} />}</td>
-                          <td class="lead"><a class="name" href={href(entryPath(e()))} onclick={(ev) => ev.stopPropagation()} aria-label={props.entryLabel(e())} title={props.entryLabel(e())}>{e().name}</a>{' '}<span class="sub">{who(e)}</span></td>
+                          <td class="lead"><a class="name" href={href(entryPath(e()))} onclick={(ev) => ev.stopPropagation()} aria-label={props.entryLabel(e())} title={props.entryLabel(e())}>{entryName(e())}</a>{' '}<span class="sub">{who(e)}</span></td>
                           {done() && e().score ? (
                             <>
                               <td class="r score"><span class="score-v num">{e().score!.partial ? <span class="partial" use:tooltip={partialWhy(e(), props.bench)}>partial{' '}</span> : null}{scoreText(e().score!.total)}</span></td>
@@ -243,7 +243,7 @@ export default function Leaderboard(props: LeaderboardProps) {
                       <a href={href(entryPath(e()))}>
                         <span class="m-rank num">{rank.get().get(e().id) ?? ''}</span>
                         <span class="m-main">
-                          <span class="name">{e().name}</span>
+                          <span class="name">{entryName(e())}</span>
                           <span class="m-meta">{who(e)}</span>
                           {isEntryActive(e()) ? <span class="m-meta"><Meta><span>{prog.get().where}</span>{e().status === 'running' ? <span class="num">{prog.get().pct}</span> : null}</Meta></span> : null}
                           {e().status === 'failed' ? <span class="m-cause" data-fact><CodeText text={sentence(e().error ?? 'The entry failed.')} /></span> : null}
@@ -306,6 +306,7 @@ css`
   .board th.cost { width: 100px; }
   .board .act { width: 40px; padding: 0 var(--space-2) 0 0; text-align: right; }
   .board td.lead, .state-cell { max-width: 0; }
+  .board tbody td.lead { padding-block: var(--space-2); }
   .name { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .board tr.faded .name, .rows li.faded .name { color: var(--text-secondary); }
   .hit { position: absolute; inset: 0; display: flex; align-items: center; padding-left: var(--space-3); cursor: pointer; }

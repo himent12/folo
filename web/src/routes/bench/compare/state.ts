@@ -8,7 +8,7 @@ import { metric, num } from '$lib/format';
 import { router } from '$lib/router';
 import { setCrumbs } from '$lib/shell/crumbs';
 import { assignSlots, bestAsPrinted, classRows, COMPARE_MAX, compareIds, compareShown, conditionRows, dotDomain, finished, intervalDomain, labelTradeoff, reliabilityPoints, SLOT_PATTERN, SLOTS, stale } from '../charts';
-import { useBenchLive } from '../dialogForm';
+import { entryName, useBenchLive } from '../dialogForm';
 import { compareCaveats, intervalsVerdict, scoreText } from '../words';
 import type { DotKey } from './SideBySide';
 
@@ -61,11 +61,12 @@ class BenchResults {
 /** Disambiguates duplicate entry names in a comparison using version, score, or entry ID. */
 export function entryLabels(shown: readonly BenchEntry[], old: readonly boolean[]): Map<string, string> {
   const count = (xs: readonly string[]) => { const m = new Map<string, number>(); for (const x of xs) m.set(x, (m.get(x) ?? 0) + 1); return m; };
-  const names = count(shown.map((e) => e.name));
+  const names = count(shown.map(entryName));
   const draft = shown.map((e, i) => {
-    if ((names.get(e.name) ?? 0) <= 1) return { id: e.id, label: e.name };
+    const nm = entryName(e);
+    if ((names.get(nm) ?? 0) <= 1) return { id: e.id, label: nm };
     const parts = [old[i] ? 'earlier version' : null, e.score ? `score ${scoreText(e.score.total)}` : null].filter(Boolean);
-    return { id: e.id, label: parts.length ? `${e.name} · ${parts.join(' · ')}` : `${e.name} · ${e.id}` };
+    return { id: e.id, label: parts.length ? `${nm} · ${parts.join(' · ')}` : `${nm} · ${e.id}` };
   });
   const labels = count(draft.map((d) => d.label));
   return new Map(draft.map((d) => [d.id, (labels.get(d.label) ?? 0) > 1 ? `${d.label} (${d.id})` : d.label]));
@@ -75,7 +76,7 @@ export function entryLabels(shown: readonly BenchEntry[], old: readonly boolean[
 export function compareState() {
   const id = computed(() => router.route.params.id ?? '');
   const ids = computed(() => compareIds(router.route.query));
-  const { live, unsupported, whenBench } = useBenchLive(() => id.get());
+  const { live, entryLabel, unsupported, whenBench } = useBenchLive(() => id.get());
   const catalog = whenBench((s) => hub.api.benchCatalog(s));
   const bench = () => live.bench;
   const picked = computed(() => { const all = compareShown(ids.get(), live.entries); return { shown: all.shown.slice(0, COMPARE_MAX), missing: all.missing }; });
@@ -123,7 +124,7 @@ export function compareState() {
   const candidates = computed(() => { const now = new Set(shown.get().map((e) => e.id)); return live.entries.filter((e) => finished(e) && !now.has(e.id)); });
   const old = computed(() => shown.get().map((e) => !!bench() && stale(e, bench()!.fingerprint)));
   const labels = computed(() => entryLabels(shown.get(), old.get()));
-  const labelOf = (e: BenchEntry) => labels.get().get(e.id) ?? e.name;
+  const labelOf = (e: BenchEntry) => labels.get().get(e.id) ?? entryLabel(e);
 
   let lastSlots: Record<string, number> = {};
   const slots = computed(() => (lastSlots = assignSlots(shown.get().map((e) => e.id), lastSlots)));
@@ -193,7 +194,7 @@ export function compareState() {
   const clsDomain = computed(() => dotDomain(clsRows.get().flatMap((r) => r.values)));
 
   return {
-    id, live, bench, unsupported, picked, shown, pending, canAdd, dropped, missingCount, results, setIds,
+    id, live, entryLabel, bench, unsupported, picked, shown, pending, canAdd, dropped, missingCount, results, setIds,
     appendEntry, dropShown, rotateBaseline, candidates, slotOf, color, fill, keys, hovered, pinned, highlight,
     res, loaded, canCompare, exportReady, failedResult, caveats, nameOf, rows, old, labelOf, best, makeBaseline,
     ivDomain, verdict, condRows, condDomain, noRobust, calSeries, noCal, calCursor, slSeries, slMarks,

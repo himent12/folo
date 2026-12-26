@@ -109,6 +109,15 @@ export function useConfirmAction<T = boolean>(initial: T, contextKey: () => stri
   return { open, busy, status, reset, run, isAlive: () => alive };
 }
 
+const sameSet = (a: ReadonlySet<string>, b: ReadonlySet<string>): boolean => {
+  if (a.size !== b.size) return false;
+  for (const x of a) if (!b.has(x)) return false;
+  return true;
+};
+
+/** Normalized display name for a benchmark entry, falling back to its ID when blank. */
+export const entryName = (e: Pick<BenchEntry, 'id' | 'name'>): string => e.name.trim() || e.id;
+
 /** Shared live benchmark connection + feature-gated resource factory for Bench detail/compare/entry/loop routes. */
 export function useBenchLive(benchId: () => string) {
   const system = new Resource((s) => hub.api.system(s));
@@ -119,16 +128,22 @@ export function useBenchLive(benchId: () => string) {
   const repeated = computed(() => {
     const seen = new Set<string>(), duplicates = new Set<string>();
     for (const e of live.entries) {
-      if (seen.has(e.name)) duplicates.add(e.name);
-      seen.add(e.name);
+      const name = entryName(e);
+      if (seen.has(name)) duplicates.add(name);
+      seen.add(name);
     }
     return duplicates;
-  });
-  const entryLabel = (e: BenchEntry | null) => !e ? 'the entry' : repeated.get().has(e.name) ? `${e.name} · ${e.id}` : e.name;
+  }, { equals: sameSet });
+  const isDuplicate = (e: BenchEntry | null) => !!e && repeated.get().has(entryName(e));
+  const entryLabel = (e: BenchEntry | null) => {
+    if (!e) return 'the entry';
+    const name = entryName(e);
+    return repeated.get().has(name) ? `${name} · ${e.id}` : name;
+  };
   const unsupported = computed(() => benchUnavailable(system.data, live.error));
   const whenBench = <T,>(fn: (s: AbortSignal) => Promise<T>, opts?: { labelOnly?: boolean; empty?: T; startFrom?: () => Resource<T> | null | undefined }): Resource<T> =>
     new Resource<T>((s) => (noBench.get() ? Promise.resolve(opts?.empty as T) : opts?.labelOnly && noLabel.get() ? Promise.resolve([] as unknown as T) : fn(s)), opts?.startFrom ? { startFrom: opts.startFrom } : undefined);
-  return { system, noBench, noLabel, live, entryLabel, unsupported, whenBench };
+  return { system, noBench, noLabel, live, entryLabel, isDuplicate, unsupported, whenBench };
 }
 
 /** Syncs a benchmark page's Add Entry dialog open/kind state with `?add=model|agent|external`. */
