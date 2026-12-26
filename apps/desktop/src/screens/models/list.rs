@@ -66,11 +66,12 @@ pub fn filter_models<'a>(
 impl FoloApp {
     pub fn models(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = theme(cx);
-        let models = self.store.models.ready().cloned();
-        let groups = models.as_ref().map(|m| group_models(&self.store, m, self.models_sort));
-        let subtitle = match (&models, &groups, self.store.models.error()) {
-            (Some(m), Some(g), _) => {
-                let ranked = g.iter().filter(|g| g.set.ranked).count();
+        let models = self.store.models.ready().map(Vec::as_slice);
+        let all = models.unwrap_or_default();
+        let groups = group_models(&self.store, all, self.models_sort);
+        let subtitle = match (models, self.store.models.error()) {
+            (Some(m), _) => {
+                let ranked = groups.iter().filter(|g| g.set.ranked).count();
                 let mut facts = vec![plural(m.len(), "model")];
                 if ranked > 0 {
                     facts.push(counted(ranked as u64, "evaluation dataset", "evaluation datasets"));
@@ -78,35 +79,39 @@ impl FoloApp {
                 facts.push(fmt_pair(bytes(m.iter().map(|m| m.bytes).sum())));
                 facts.join(" · ")
             }
-            (None, _, Some(_)) => "The model list didn't load".into(),
+            (None, Some(_)) => "The model list didn't load".into(),
             _ => "Loading…".into(),
         };
         let query = self.model_search.read(cx).text().to_string();
         let is_filtered = self.models_family_filter.is_some()
             || self.models_arch_filter.is_some()
             || !query.trim().is_empty();
-        let filtered: Vec<_> = filter_models_with_family(
-            &self.store,
-            models.as_deref().unwrap_or_default(),
-            self.models_family_filter,
-            self.models_arch_filter,
-            &query,
-        )
-        .into_iter()
-        .cloned()
-        .collect();
-        let selection = is_filtered.then(|| filtered.iter().map(|m| m.id.clone()).collect::<Vec<_>>());
+        // Keep the subtitle global. Only the compare action needs to own the filtered ids.
+        let (groups, selection) = if is_filtered {
+            let matches = filter_models_with_family(
+                &self.store,
+                all,
+                self.models_family_filter,
+                self.models_arch_filter,
+                &query,
+            );
+            let ids = matches.iter().map(|m| m.id.clone()).collect::<Vec<_>>();
+            (group_models(&self.store, matches, self.models_sort), Some(ids))
+        } else {
+            (groups, None)
+        };
+        let shown = groups.iter().map(|g| g.rows.len()).sum::<usize>();
         let mut header_actions = Vec::new();
         {
             let mut u = self.kit(window, cx);
-            if models.as_ref().is_some_and(|m| m.len() >= 2) {
+            if models.is_some_and(|m| m.len() >= 2) {
                 header_actions.push(
                     u.opt(
                         "models-compare",
                         "Compare models",
                         Btn::Secondary,
                         "icons/git-compare-arrows.svg",
-                        filtered.is_empty().then_some("Clear filters to compare models"),
+                        (shown == 0).then_some("Clear filters to compare models"),
                         move |t, w, cx| {
                             t.open_model_compare(None, w, cx);
                             t.model_compare.from_filter.clone_from(&selection);
@@ -144,7 +149,7 @@ impl FoloApp {
         let strong = |key: &str| self.models_sort.map_or("map", |s| s.0) == key;
         let body = match models {
             None => panel(&t).pair(head, loading_rows(&t, "models", 4)).into_any_element(),
-            Some(l) if l.is_empty() => {
+            Some([]) => {
                 let step = self.next_first_step();
                 let msg = match step {
                     FirstStep::AddDataset => {
@@ -179,12 +184,12 @@ impl FoloApp {
                     .child(arch_seg)
                     .child(div().grow_from(8.))
                     .child_if(is_filtered, || {
-                        sm_tnum(t.text_tertiary, format!("{} of {}", filtered.len(), plural(total, "model")))
+                        sm_tnum(t.text_tertiary, format!("{shown} of {}", plural(total, "model")))
                             .whitespace_nowrap()
                     })
                     .child(search);
 
-                let table = if filtered.is_empty() {
+                let table = if shown == 0 {
                     let clear =
                         self.kit(window, cx).plain("models-filter-clear", "Clear filters", |this, w, cx| {
                             (this.models_family_filter, this.models_arch_filter) = (None, None);
@@ -207,17 +212,10 @@ impl FoloApp {
                         )
                         .into_any_element()
                 } else {
-                    let filtered_groups = if is_filtered {
-                        group_models(&self.store, &filtered, self.models_sort)
-                    } else {
-                        groups.unwrap_or_default()
-                    };
-                    let keys = RowKeys::new(
-                        "model-row",
-                        filtered_groups.iter().flat_map(|g| g.rows.iter().map(|m| &m.id)),
-                    );
+                    let keys =
+                        RowKeys::new("model-row", groups.iter().flat_map(|g| g.rows.iter().map(|m| &m.id)));
                     let (mut out, mut i) = (Vec::new(), 0usize);
-                    for g in filtered_groups {
+                    for g in groups {
                         let same_flags: Vec<bool> =
                             g.rows.iter().map(|m| same_as_best(&self.store, m)).collect();
                         let contenders: Vec<Option<f32>> = g
