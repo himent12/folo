@@ -687,16 +687,14 @@ pub(crate) fn open_world_episode<'a>(
     Ok((split_ds, ep_idx))
 }
 
-pub(crate) fn require_non_empty_train(
-    loaded: &LoadedWorldDataset,
-    data_path: &Path,
-    hint: &str,
-) -> Result<(), CliError> {
+/// Open a training dataset and report an empty split with the calling command's recovery hint.
+pub(crate) fn open_training_dataset(data_path: &Path, hint: &str) -> Result<LoadedWorldDataset, CliError> {
+    let loaded = open_world_dataset(data_path)?;
     if loaded.train.is_empty() {
         return Err(rt_err("invalid_dataset", format!("{} has no training episodes", json::path(data_path)))
             .hint(hint));
     }
-    Ok(())
+    Ok(loaded)
 }
 
 pub(crate) fn ensure_parent_dir(path: &Path) -> Result<(), CliError> {

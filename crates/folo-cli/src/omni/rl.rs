@@ -20,10 +20,11 @@ use crate::bench::usage_err;
 use crate::cli::{OmniRlFitArgs, OmniRlTrainArgs, bounds};
 use crate::dataset::canonical_target;
 use crate::output::{CliError, Out};
+use crate::world::train::{TrainFlags, training_device};
 use crate::world::{
     check_bound_f64, check_bound_u64, check_non_empty_path, check_non_neg_f32, check_pos, check_unit_f32,
-    describe_action_space, device_label, ensure_parent_dir, invalid_config, open_world_dataset,
-    require_non_empty_train, resolve_world_device, solver_name,
+    describe_action_space, device_label, ensure_parent_dir, invalid_config, open_training_dataset,
+    solver_name,
 };
 
 use super::plan::parse_objectives;
@@ -36,13 +37,9 @@ pub(super) fn rl_fit(args: OmniRlFitArgs, out: Out) -> Result<(), CliError> {
     const CMD: &str = "omni rl-fit";
     let check_paths = || check_policy_paths(&args.weights, args.vae.as_deref(), &args.dataset, &args.output);
     check_paths()?;
-    if args.tensor_cores {
-        folo_gpu::context::request_tensor_cores();
-    }
-    let device = resolve_world_device(CMD, &args.device)?;
+    let device = training_device(CMD, &args.device, false, args.tensor_cores)?;
     let (model, meta, extra) = load_rl_world(&args.weights, args.vae.as_deref(), device)?;
-    let data = open_world_dataset(&args.dataset)?;
-    require_non_empty_train(&data, &args.dataset, "supply recorded episodes with rewards and actions")?;
+    let data = open_training_dataset(&args.dataset, "supply recorded episodes with rewards and actions")?;
     let train = &data.train;
     check_omni_action_space_compat(&meta, train.action_space(), "dataset")?;
     let check_dataset = || check_fit_output(&data, &args.output);
@@ -101,22 +98,11 @@ pub(super) fn rl_train(args: OmniRlTrainArgs, out: Out) -> Result<(), CliError> 
     }
 
     let want_amp = args.amp && !args.no_amp;
-    if want_amp || args.tensor_cores {
-        folo_gpu::context::request_tensor_cores();
-    }
-    let device = resolve_world_device("omni rl-train", &args.device)?;
-    if want_amp {
-        folo_vision::train::amp_support(device)
-            .map_err(|e| crate::engine::engine_error("omni rl-train", e))?;
-    }
+    let device = training_device("omni rl-train", &args.device, want_amp, args.tensor_cores)?;
 
     let (model, meta, extra) = load_rl_world(&args.weights, args.vae.as_deref(), device)?;
-    let loaded = open_world_dataset(&args.dataset)?;
-    require_non_empty_train(
-        &loaded,
-        &args.dataset,
-        "generate a box-annotated dataset with `folo omni synth`",
-    )?;
+    let loaded =
+        open_training_dataset(&args.dataset, "generate a box-annotated dataset with `folo omni synth`")?;
     let train_ds = loaded.train;
     check_omni_action_space_compat(&meta, train_ds.action_space(), "dataset")?;
 
@@ -137,21 +123,16 @@ pub(super) fn rl_train(args: OmniRlTrainArgs, out: Out) -> Result<(), CliError> 
                     "cannot change `{flag}` ({got}) when resuming policy {p} ({field}={saved})"
                 ))
             };
-            if let Some(hd) = args.hidden_dim
-                && hd != c.hidden_dim
-            {
-                return Err(mismatch(
-                    "--hidden-dim",
-                    &hd.to_string(),
-                    "hidden_dim",
-                    &c.hidden_dim.to_string(),
-                ));
-            }
-            if let Some(k) = args.critics
-                && k != c.num_critics
-            {
-                return Err(mismatch("--critics", &k.to_string(), "num_critics", &c.num_critics.to_string()));
-            }
+            let check_size = |flag, requested: Option<usize>, field, saved: usize| {
+                if let Some(value) = requested
+                    && value != saved
+                {
+                    return Err(mismatch(flag, &value.to_string(), field, &saved.to_string()));
+                }
+                Ok(())
+            };
+            check_size("--hidden-dim", args.hidden_dim, "hidden_dim", c.hidden_dim)?;
+            check_size("--critics", args.critics, "num_critics", c.num_critics)?;
             if let Some(fm) = args.feature_mode
                 && fm.to_feature_mode() != c.feature_mode
             {
@@ -172,22 +153,12 @@ pub(super) fn rl_train(args: OmniRlTrainArgs, out: Out) -> Result<(), CliError> 
                     "cannot pass `--no-q-critic` when resuming Q-critic policy {p}"
                 )));
             }
-            if let Some(g) = args.simnorm_groups
-                && g != c.simnorm_groups
-            {
-                return Err(mismatch(
-                    "--simnorm-groups",
-                    &g.to_string(),
-                    "simnorm_groups",
-                    &c.simnorm_groups.to_string(),
-                ));
-            }
+            check_size("--simnorm-groups", args.simnorm_groups, "simnorm_groups", c.simnorm_groups)?;
             Some(ac)
         }
         None => None,
     };
 
-    let is_explicit = |id: &str| args.explicit.iter().any(|k| k == id);
     let solver = args.solver.to_solver();
     let sample = SampleConfig::new(solver, args.steps).with_deterministic_init(args.ranked);
     let mut train_cfg = if args.ranked {
@@ -198,27 +169,18 @@ pub(super) fn rl_train(args: OmniRlTrainArgs, out: Out) -> Result<(), CliError> 
         OmniRlTrainConfig::default()
     };
     train_cfg.iterations = args.iterations;
-    if !args.ranked || is_explicit("batch_size") {
-        train_cfg.batch_size = args.batch_size;
-    }
-    if !args.ranked || is_explicit("horizon") {
-        train_cfg.imagination_horizon = args.horizon;
-    }
-    if !args.ranked || is_explicit("gamma") {
-        train_cfg.gamma = args.gamma;
-    }
+    // Ranked owns the rollout defaults. Both presets supply their own learning rates.
+    let rollout = if args.ranked { TrainFlags::Explicit(&args.explicit) } else { TrainFlags::All };
+    let rates = if args.sota || args.ranked { TrainFlags::Explicit(&args.explicit) } else { TrainFlags::All };
+    rollout.set("batch_size", &mut train_cfg.batch_size, args.batch_size);
+    rollout.set("horizon", &mut train_cfg.imagination_horizon, args.horizon);
+    rollout.set("gamma", &mut train_cfg.gamma, args.gamma);
+    rollout.set("bc_weight", &mut train_cfg.bc_weight, args.bc_weight);
+    rates.set("actor_lr", &mut train_cfg.actor_lr, args.actor_lr);
+    rates.set("critic_lr", &mut train_cfg.critic_lr, args.critic_lr);
     train_cfg.lambda = args.lambda;
-    if !(args.sota || args.ranked) || is_explicit("actor_lr") {
-        train_cfg.actor_lr = args.actor_lr;
-    }
-    if !(args.sota || args.ranked) || is_explicit("critic_lr") {
-        train_cfg.critic_lr = args.critic_lr;
-    }
     train_cfg.offline_critic_weight = args.offline_critic_weight;
     train_cfg.relation_weight = args.relation_weight;
-    if !args.ranked || is_explicit("bc_weight") {
-        train_cfg.bc_weight = args.bc_weight;
-    }
     train_cfg.objectives = parsed_objs.planner_objectives;
     train_cfg.sample = sample;
     train_cfg.amp = want_amp;
@@ -242,20 +204,12 @@ pub(super) fn rl_train(args: OmniRlTrainArgs, out: Out) -> Result<(), CliError> 
                 .with_feature_mode(mode)
                 .with_feature_dim(OmniActorCriticConfig::feature_dim_for_model_mode(&meta.model, mode));
         }
-        if args.q_critic {
-            cfg = cfg.with_q_critic(true);
-        } else if args.no_q_critic {
-            cfg = cfg.with_q_critic(false);
+        if args.q_critic || args.no_q_critic {
+            cfg.use_q_critic = args.q_critic;
         }
-        if let Some(g) = args.simnorm_groups {
-            cfg = cfg.with_simnorm_groups(g);
-        }
-        if let Some(hd) = args.hidden_dim {
-            cfg = cfg.with_hidden_dim(hd);
-        }
-        if let Some(k) = args.critics {
-            cfg = cfg.with_num_critics(k);
-        }
+        cfg.simnorm_groups = args.simnorm_groups.unwrap_or(cfg.simnorm_groups);
+        cfg.hidden_dim = args.hidden_dim.unwrap_or(cfg.hidden_dim);
+        cfg.num_critics = args.critics.unwrap_or(cfg.num_critics);
         cfg.validate().map_err(|e| omni_error("omni rl-train", e))?;
         cfg
     };
@@ -383,11 +337,10 @@ fn run_rl_trainer<M: OmniModel>(
     let mut trainer = match resume_policy {
         Some(ac) => {
             OmniRlTrainer::with_actor_critic(world_model, ac, action_space.clone(), train_cfg, dataset)
-                .map_err(|e| omni_error("omni rl-train", e))?
         }
-        None => OmniRlTrainer::new(world_model, ac_cfg, train_cfg, dataset)
-            .map_err(|e| omni_error("omni rl-train", e))?,
-    };
+        None => OmniRlTrainer::new(world_model, ac_cfg, train_cfg, dataset),
+    }
+    .map_err(|e| omni_error("omni rl-train", e))?;
     let report = trainer.train().map_err(|e| omni_error("omni rl-train", e))?;
     Ok((trainer.into_actor_critic(), report))
 }

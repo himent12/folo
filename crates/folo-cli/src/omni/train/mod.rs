@@ -19,18 +19,17 @@ use folo_omni::{
     FoloOmniModel, OmniEpochReport, OmniLossValues, OmniModelConfig, OmniTrainer, TransferReport,
     transfer_from_world_or_vision,
 };
-use folo_world::{SpatialCodec, WorldActionConfig, WorldVae};
+use folo_world::{SpatialCodec, WorldActionConfig};
 use serde_json::json;
 
 use crate::bench::{not_found_err, record_event, rt_err};
 use crate::cli::OmniTrainArgs;
 use crate::output::{CliError, Out};
 use crate::train::{RUN_LOCK, RUN_MARKER};
-use crate::world::train::{check_out_dir_safety, claim_run_dir};
+use crate::world::train::{check_out_dir_safety, check_resume_vae, claim_run_dir, training_device};
 use crate::world::vae::load_world_vae_model;
 use crate::world::{
-    device_label, invalid_config, open_world_dataset, parse_size, require_non_empty_train,
-    resolve_world_device, run_weights_json, watch_run_stop,
+    device_label, invalid_config, open_training_dataset, parse_size, run_weights_json, watch_run_stop,
 };
 
 use super::omni_error;
@@ -43,24 +42,9 @@ use config::{
 pub(super) fn train(args: OmniTrainArgs, out: Out) -> Result<(), CliError> {
     validate_train_args(&args)?;
 
-    let resume_info = match &args.resume {
-        Some(ckpt) => Some(read_resume_checkpoint(ckpt)?),
-        None => None,
-    };
+    let resume_info = args.resume.as_deref().map(read_resume_checkpoint).transpose()?;
     if let Some(ref info) = resume_info {
-        if info.meta.model.latent_space && args.vae.is_none() {
-            return Err(invalid_config(
-                "checkpoint is a latent-space omni model; pass `--vae <PATH>` with the matching WorldVae",
-            )
-            .hint(
-                "pass `--vae <PATH>` pointing to the same `.folo` WorldVae used to train this checkpoint",
-            ));
-        }
-        if !info.meta.model.latent_space && args.vae.is_some() {
-            return Err(invalid_config(
-                "checkpoint is a pixel-space omni model; omit `--vae` when resuming it",
-            ));
-        }
+        check_resume_vae("omni", info.meta.model.latent_space, args.vae.as_deref())?;
         if info.used_aux_vision && args.aux_vision.is_none() {
             return Err(invalid_config(
                 "checkpoint was trained with --aux-vision; re-pass --aux-vision <DIR> when resuming",
@@ -77,13 +61,7 @@ pub(super) fn train(args: OmniTrainArgs, out: Out) -> Result<(), CliError> {
         check_out_dir_safety(dir, args.resume.as_deref())?;
     }
     let want_amp = args.amp || resume_info.as_ref().is_some_and(|i| i.train_cfg.amp);
-    if want_amp || args.tensor_cores {
-        folo_gpu::context::request_tensor_cores();
-    }
-    let device = resolve_world_device("omni train", &args.device)?;
-    if want_amp {
-        folo_vision::train::amp_support(device).map_err(|e| crate::engine::engine_error("omni train", e))?;
-    }
+    let device = training_device("omni train", &args.device, want_amp, args.tensor_cores)?;
 
     let mode = match &resume_info {
         Some(info) => {
@@ -123,10 +101,7 @@ pub(super) fn train(args: OmniTrainArgs, out: Out) -> Result<(), CliError> {
     // Claim `--output` only after dataset, checkpoint, transfer, and trainer construction succeed
     // so preflight errors never leave an empty run dir or stale lock/marker files behind.
     let out_dir_existed = args.output.as_ref().is_some_and(|d| d.exists());
-    let claim = match &args.output {
-        Some(dir) => Some(claim_run_dir(dir)?),
-        None => None,
-    };
+    let claim = args.output.as_deref().map(claim_run_dir).transpose()?;
     // Publish any deferred pre-resume best weights (e.g. crash-recovered staging or cross-dir
     // carry-over) NOW that we hold the run-directory lock, even if 0 epochs subsequently run.
     if args.resume.is_some() && args.output.is_some() {
@@ -293,12 +268,8 @@ fn build_world_trainer(
     resume_info: Option<ResumeCheckpointInfo>,
     device: Device,
 ) -> Result<(OmniTrainer, Option<TransferReport>), CliError> {
-    let loaded = open_world_dataset(&args.dataset)?;
-    require_non_empty_train(
-        &loaded,
-        &args.dataset,
-        "generate a box-annotated dataset with `folo omni synth`",
-    )?;
+    let loaded =
+        open_training_dataset(&args.dataset, "generate a box-annotated dataset with `folo omni synth`")?;
     let aux_train_ds: Option<Arc<dyn Dataset>> = match &args.aux_vision {
         Some(aux_path) => {
             let aux_str = aux_path.to_string_lossy();
@@ -323,13 +294,10 @@ fn build_world_trainer(
         if args.no_val || args.steps.is_some() || loaded.val.is_empty() {
             None
         } else {
-            Some(Arc::new(loaded.val.clone()))
+            Some(Arc::new(loaded.val))
         };
     let train_ds: Arc<dyn WorldDataset> = Arc::new(loaded.train);
-    let vae: Option<WorldVae> = match &args.vae {
-        Some(vae_path) => Some(load_world_vae_model(vae_path, device)?.0),
-        None => None,
-    };
+    let vae = args.vae.as_deref().map(|path| load_world_vae_model(path, device).map(|v| v.0)).transpose()?;
 
     let (mut trainer, transfer) = if let Some(info) = resume_info {
         let cfg = apply_resume_overrides(args, info.train_cfg, &info.meta.model, device)?;
@@ -340,20 +308,12 @@ fn build_world_trainer(
         }
         let ckpt = args.resume.as_deref().expect("checked");
         let trainer = match vae {
-            Some(vae) => OmniTrainer::resume_latent_with_config(
-                ckpt,
-                vae,
-                cfg,
-                Arc::clone(&train_ds),
-                val_ds,
-                args.output.clone(),
-            )
-            .map_err(|e| omni_error("omni train", e))?,
-            None => {
-                OmniTrainer::resume_with_config(ckpt, cfg, Arc::clone(&train_ds), val_ds, args.output.clone())
-                    .map_err(|e| omni_error("omni train", e))?
+            Some(vae) => {
+                OmniTrainer::resume_latent_with_config(ckpt, vae, cfg, train_ds, val_ds, args.output.clone())
             }
-        };
+            None => OmniTrainer::resume_with_config(ckpt, cfg, train_ds, val_ds, args.output.clone()),
+        }
+        .map_err(|e| omni_error("omni train", e))?;
         (trainer, None)
     } else {
         let step_mult = vae.as_ref().map_or(32u32, |v| (32 * v.spatial_downsample()) as u32);
@@ -377,18 +337,17 @@ fn build_world_trainer(
             }
         };
 
-        let (num_classes, class_names) = if mode == OmniTrainMode::WorldSelfSupervised
+        let class_names = if mode == OmniTrainMode::WorldSelfSupervised
             && let Some(ref aux_ds) = aux_train_ds
         {
-            let names = aux_ds.class_names().to_vec();
-            (names.len(), names)
+            aux_ds.class_names().to_vec()
         } else {
             match train_ds.load_boxes().map_err(|e| crate::world::world_data_error(e, &args.dataset))? {
                 Some(sidecar) => {
                     if sidecar.classes.is_empty() {
                         return Err(rt_err("invalid_dataset", "world box sidecar has zero classes"));
                     }
-                    (sidecar.classes.len(), sidecar.classes)
+                    sidecar.classes
                 }
                 None if mode == OmniTrainMode::Joint => {
                     return Err(rt_err(
@@ -406,10 +365,9 @@ fn build_world_trainer(
                     if let Some(env_name) = loaded.manifest.environment.as_deref()
                         && let Some(classes) = env_entity_classes(env_name)
                     {
-                        let names: Vec<String> = classes.iter().map(|s| (*s).to_string()).collect();
-                        (names.len(), names)
+                        classes.iter().map(|s| (*s).to_string()).collect()
                     } else {
-                        (1, vec!["object".to_string()])
+                        vec!["object".to_string()]
                     }
                 }
             }
@@ -417,18 +375,8 @@ fn build_world_trainer(
 
         let action_cfg = WorldActionConfig::from_action_space(train_ds.action_space())
             .map_err(|e| omni_error("omni train", e.into()))?;
-        let mut model_cfg = OmniModelConfig::new(
-            args.scale.to_omni_scale(),
-            [res[0] as usize, res[1] as usize],
-            num_classes,
-            args.context,
-            action_cfg,
-        )
-        .with_class_names(class_names)
-        .with_memory_channels(args.memory_channels)
-        .with_dfl_margin(args.dfl_margin)
-        .with_p2_head(args.p2_head)
-        .with_reward_done(loaded.manifest.has_rewards || loaded.manifest.has_dones);
+        let mut model_cfg = model_config(args, res, class_names, action_cfg)
+            .with_reward_done(loaded.manifest.has_rewards || loaded.manifest.has_dones);
         if let Some(ref v) = vae {
             model_cfg = model_cfg.with_latent(v.latent_channels(), v.spatial_downsample());
         }
@@ -447,28 +395,14 @@ fn build_world_trainer(
         {
             check_val_episode_lengths(vds.as_ref(), model_cfg.context_len, train_cfg.val_horizon)?;
         }
-        let model = FoloOmniModel::new(model_cfg, &mut Rng::seed(args.seed))
-            .map_err(|e| omni_error("omni train", e))?;
-        let transfer = match &args.transfer_from {
-            Some(src) => Some(run_transfer(&model, src)?),
-            None => None,
-        };
-
+        let (model, transfer) = init_model(args, model_cfg)?;
         let trainer = match vae {
-            Some(vae) => OmniTrainer::new_latent(
-                model,
-                vae,
-                Arc::clone(&train_ds),
-                val_ds,
-                train_cfg,
-                args.output.clone(),
-            )
-            .map_err(|e| omni_error("omni train", e))?,
-            None => {
-                OmniTrainer::new_world(model, Arc::clone(&train_ds), val_ds, train_cfg, args.output.clone())
-                    .map_err(|e| omni_error("omni train", e))?
+            Some(vae) => {
+                OmniTrainer::new_latent(model, vae, train_ds, val_ds, train_cfg, args.output.clone())
             }
-        };
+            None => OmniTrainer::new_world(model, train_ds, val_ds, train_cfg, args.output.clone()),
+        }
+        .map_err(|e| omni_error("omni train", e))?;
         (trainer, transfer)
     };
 
@@ -502,14 +436,9 @@ fn build_vision_trainer(
     if let Some(info) = resume_info {
         let cfg = apply_resume_overrides(args, info.train_cfg, &info.meta.model, device)?;
         let ckpt = args.resume.as_deref().expect("checked");
-        let trainer = OmniTrainer::resume_vision_with_config(
-            ckpt,
-            cfg,
-            Arc::clone(&train_ds),
-            val_ds,
-            args.output.clone(),
-        )
-        .map_err(|e| omni_error("omni train", e))?;
+        let trainer =
+            OmniTrainer::resume_vision_with_config(ckpt, cfg, train_ds, val_ds, args.output.clone())
+                .map_err(|e| omni_error("omni train", e))?;
         return Ok((trainer, None));
     }
 
@@ -521,25 +450,9 @@ fn build_vision_trainer(
     if class_names.is_empty() {
         return Err(rt_err("invalid_dataset", "vision dataset has zero classes"));
     }
-    let model_cfg = OmniModelConfig::new(
-        args.scale.to_omni_scale(),
-        [res[0] as usize, res[1] as usize],
-        class_names.len(),
-        args.context,
-        WorldActionConfig::Discrete { num_actions: 1 },
-    )
-    .with_class_names(class_names)
-    .with_memory_channels(args.memory_channels)
-    .with_dfl_margin(args.dfl_margin)
-    .with_p2_head(args.p2_head);
+    let model_cfg = model_config(args, res, class_names, WorldActionConfig::Discrete { num_actions: 1 });
     model_cfg.validate().map_err(|e| omni_error("omni train", e))?;
-
-    let model =
-        FoloOmniModel::new(model_cfg, &mut Rng::seed(args.seed)).map_err(|e| omni_error("omni train", e))?;
-    let transfer = match &args.transfer_from {
-        Some(src) => Some(run_transfer(&model, src)?),
-        None => None,
-    };
+    let (model, transfer) = init_model(args, model_cfg)?;
 
     let mut train_cfg = build_fresh_train_config(args, OmniTrainMode::VisionOnly, device);
     if args.epochs.is_none()
@@ -549,10 +462,38 @@ fn build_vision_trainer(
         let steps_per_epoch = batches_per_epoch.div_ceil(train_cfg.grad_accum_steps).max(1) as u64;
         train_cfg.epochs = derive_step_budget_epochs(max_steps, steps_per_epoch);
     }
-    let trainer =
-        OmniTrainer::new_vision(model, Arc::clone(&train_ds), val_ds, train_cfg, args.output.clone())
-            .map_err(|e| omni_error("omni train", e))?;
+    let trainer = OmniTrainer::new_vision(model, train_ds, val_ds, train_cfg, args.output.clone())
+        .map_err(|e| omni_error("omni train", e))?;
     Ok((trainer, transfer))
+}
+
+fn model_config(
+    args: &OmniTrainArgs,
+    size: [u32; 2],
+    classes: Vec<String>,
+    action: WorldActionConfig,
+) -> OmniModelConfig {
+    OmniModelConfig::new(
+        args.scale.to_omni_scale(),
+        size.map(|v| v as usize),
+        classes.len(),
+        args.context,
+        action,
+    )
+    .with_class_names(classes)
+    .with_memory_channels(args.memory_channels)
+    .with_dfl_margin(args.dfl_margin)
+    .with_p2_head(args.p2_head)
+}
+
+fn init_model(
+    args: &OmniTrainArgs,
+    cfg: OmniModelConfig,
+) -> Result<(FoloOmniModel, Option<TransferReport>), CliError> {
+    let model =
+        FoloOmniModel::new(cfg, &mut Rng::seed(args.seed)).map_err(|e| omni_error("omni train", e))?;
+    let transfer = args.transfer_from.as_deref().map(|path| run_transfer(&model, path)).transpose()?;
+    Ok((model, transfer))
 }
 
 fn run_transfer(model: &FoloOmniModel, path: &Path) -> Result<TransferReport, CliError> {
@@ -633,23 +574,18 @@ fn run_step_budget(
             .map_err(|e| crate::bench::io_err(format!("cannot create {}: {e}", json::path(&wdir))))?;
         let materialized = trainer.materialize_best_weights().map_err(|e| omni_error("omni train", e))?;
         let best_path = wdir.join("best.folo");
-        if materialized.is_some() {
-            best_valid = true;
-        } else {
-            // Preserve a valid pre-existing fallback `best.folo` written by an earlier `--steps`
-            // run (when no scored epoch best exists), while replacing absent or corrupt files.
+        if materialized.is_none() {
+            // Preserve a valid fallback best.folo from an earlier step-limited run without a scored best.
             let preserve_step_fallback = trainer.best_epoch().is_none()
                 && best_path.is_file()
                 && folo_omni::load_omni_weights(&best_path)
                     .is_ok_and(|(_, m)| m.model.same_architecture(trainer.model().config()));
-            if preserve_step_fallback {
-                best_valid = true;
-            } else {
+            if !preserve_step_fallback {
                 trainer.save_weights(&best_path, use_ema).map_err(|e| omni_error("omni train", e))?;
                 wrote_best = true;
-                best_valid = true;
             }
         }
+        best_valid = true;
         trainer
             .save_checkpoint(wdir.join("last.folo"), u64::from(outcome.epochs_completed))
             .map_err(|e| omni_error("omni train", e))?;

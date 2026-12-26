@@ -6,11 +6,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use folo_api::{WorldEvent, json};
+use folo_core::Device;
 use folo_data::world::{SequenceAugmentConfig, WorldDataset, infer_flip_action_map};
 use folo_nn::io::{FileKind, FoloFile, TaskKind};
 use folo_world::{
-    FlowObjectiveConfig, SampleConfig, SpatialCodec, WorldActionConfig, WorldModelConfig, WorldTrainConfig,
-    WorldTrainer, WorldVae,
+    SpatialCodec, TimeSchedule, WorldActionConfig, WorldModelConfig, WorldTrainConfig, WorldTrainer, WorldVae,
 };
 use serde_json::json;
 
@@ -22,53 +22,76 @@ use crate::train::RunClaim;
 use super::vae::load_world_vae_model;
 use super::{
     check_bound_f64, check_bound_u64, check_non_empty_path, check_non_neg_f32, check_pos, check_unit_f32,
-    describe_action_space, device_label, format_schedule, invalid_config, normalize_zero, open_world_dataset,
-    parse_schedule, parse_size, require_non_empty_train, resolve_world_device, run_weights_json, solver_name,
-    watch_run_stop, world_error, world_weights_error,
+    describe_action_space, device_label, format_schedule, invalid_config, normalize_zero,
+    open_training_dataset, open_world_dataset, parse_schedule, parse_size, resolve_world_device,
+    run_weights_json, solver_name, watch_run_stop, world_error, world_weights_error,
 };
 
-pub(super) fn train(args: WorldTrainArgs, out: Out) -> Result<(), CliError> {
-    validate_train_args(&args)?;
+/// Fresh runs use clap defaults. Checkpoints and presets keep their own defaults for omitted flags.
+pub(crate) enum TrainFlags<'a> {
+    All,
+    Explicit(&'a [String]),
+}
 
-    let resume_cfg = match &args.resume {
-        Some(ckpt) => Some(read_resume_config(ckpt)?),
-        None => None,
-    };
-    if let Some(ref saved) = resume_cfg {
-        if saved.model.latent_space && args.vae.is_none() {
-            return Err(invalid_config(
-                "checkpoint is a latent-space world model; pass `--vae <PATH>` with the matching WorldVae",
-            )
-            .hint(
-                "pass `--vae <PATH>` pointing to the same `.folo` WorldVae used to train this checkpoint",
-            ));
-        }
-        if !saved.model.latent_space && args.vae.is_some() {
-            return Err(invalid_config(
-                "checkpoint is a pixel-space world model; omit `--vae` when resuming it",
-            ));
+impl TrainFlags<'_> {
+    pub(crate) fn includes(&self, id: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Explicit(ids) => ids.iter().any(|k| k == id),
         }
     }
-    let want_amp = args.amp || resume_cfg.as_ref().is_some_and(|c| c.amp);
-    if want_amp {
+
+    pub(crate) fn set<T>(&self, id: &str, slot: &mut T, value: T) {
+        if self.includes(id) {
+            *slot = value;
+        }
+    }
+}
+
+/// A resumed model must use the same pixel or latent representation as its checkpoint.
+pub(crate) fn check_resume_vae(kind: &str, latent: bool, vae: Option<&Path>) -> Result<(), CliError> {
+    match (latent, vae) {
+        (true, None) => Err(invalid_config(format!(
+            "checkpoint is a latent-space {kind} model; pass `--vae <PATH>` with the matching WorldVae",
+        ))
+        .hint("pass `--vae <PATH>` pointing to the same `.folo` WorldVae used to train this checkpoint")),
+        (false, Some(_)) => Err(invalid_config(format!(
+            "checkpoint is a pixel-space {kind} model; omit `--vae` when resuming it",
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// Tensor-core requests precede device initialization. Check AMP support only once placement succeeds.
+pub(crate) fn training_device(
+    command: &str,
+    spec: &str,
+    amp: bool,
+    tensor_cores: bool,
+) -> Result<Device, CliError> {
+    if amp || tensor_cores {
         folo_gpu::context::request_tensor_cores();
     }
-    let device = resolve_world_device("world train", &args.device)?;
-    if want_amp {
-        folo_vision::train::amp_support(device).map_err(|e| crate::engine::engine_error("world train", e))?;
+    let device = resolve_world_device(command, spec)?;
+    if amp {
+        folo_vision::train::amp_support(device).map_err(|e| crate::engine::engine_error(command, e))?;
     }
+    Ok(device)
+}
 
-    let vae: Option<WorldVae> = match &args.vae {
-        Some(vae_path) => Some(load_world_vae_model(vae_path, device)?.0),
-        None => None,
-    };
+pub(super) const TRAIN_DATA_HINT: &str =
+    "generate a world dataset with `folo world synth` or add episodes to the `train` split";
 
-    let train_loaded = open_world_dataset(&args.data)?;
-    require_non_empty_train(
-        &train_loaded,
-        &args.data,
-        "generate a world dataset with `folo world synth` or add episodes to the `train` split",
-    )?;
+pub(super) fn train(args: WorldTrainArgs, out: Out) -> Result<(), CliError> {
+    let (image_size, schedule) = validate_train_args(&args)?;
+    let resume_cfg = args.resume.as_deref().map(read_resume_config).transpose()?;
+    if let Some(ref saved) = resume_cfg {
+        check_resume_vae("world", saved.model.latent_space, args.vae.as_deref())?;
+    }
+    let want_amp = args.amp || resume_cfg.as_ref().is_some_and(|c| c.amp);
+    let device = training_device("world train", &args.device, want_amp, false)?;
+    let vae = args.vae.as_deref().map(|path| load_world_vae_model(path, device).map(|v| v.0)).transpose()?;
+    let train_loaded = open_training_dataset(&args.data, TRAIN_DATA_HINT)?;
     let val_ds: Option<Arc<dyn WorldDataset>> = if args.no_val {
         None
     } else if let Some(ref val_path) = args.val {
@@ -84,13 +107,14 @@ pub(super) fn train(args: WorldTrainArgs, out: Out) -> Result<(), CliError> {
             ));
         }
     } else if !train_loaded.val.is_empty() {
-        Some(Arc::new(train_loaded.val.clone()))
+        Some(Arc::new(train_loaded.val))
     } else {
         None
     };
     let train_ds: Arc<dyn WorldDataset> = Arc::new(train_loaded.train);
 
-    let cfg = build_train_config(&args, resume_cfg, train_ds.as_ref(), vae.as_ref(), device)?;
+    let cfg =
+        build_train_config(&args, resume_cfg, train_ds.as_ref(), vae.as_ref(), device, image_size, schedule)?;
     cfg.validate().map_err(|e| world_error("world train", e))?;
 
     // Preflight validation split length against context_len + eval_horizon before training begins
@@ -113,29 +137,19 @@ pub(super) fn train(args: WorldTrainArgs, out: Out) -> Result<(), CliError> {
     }
 
     // Reserve/check `--out` before claiming so fresh runs never overwrite an unrelated run's weights.
-    let claim = match &args.out {
-        Some(dir) => {
-            check_out_dir_safety(dir, args.resume.as_deref())?;
-            Some(claim_run_dir(dir)?)
-        }
-        None => None,
-    };
+    let claim = claim_output(args.out.as_deref(), args.resume.as_deref())?;
     let stop = watch_run_stop(
         args.out.as_deref(),
         "stopping world training after the current batch (interrupt again to abort)…",
     );
 
     let mut trainer = match (&args.resume, vae) {
-        (Some(ckpt), Some(vae)) => WorldTrainer::resume_latent(ckpt, cfg.clone(), vae, train_ds, val_ds)
-            .map_err(|e| world_error("world train", e))?,
-        (Some(ckpt), None) => WorldTrainer::resume(ckpt, cfg.clone(), train_ds, val_ds)
-            .map_err(|e| world_error("world train", e))?,
-        (None, Some(vae)) => WorldTrainer::new_latent(cfg.clone(), vae, train_ds, val_ds)
-            .map_err(|e| world_error("world train", e))?,
-        (None, None) => {
-            WorldTrainer::new(cfg.clone(), train_ds, val_ds).map_err(|e| world_error("world train", e))?
-        }
-    };
+        (Some(ckpt), Some(vae)) => WorldTrainer::resume_latent(ckpt, cfg.clone(), vae, train_ds, val_ds),
+        (Some(ckpt), None) => WorldTrainer::resume(ckpt, cfg.clone(), train_ds, val_ds),
+        (None, Some(vae)) => WorldTrainer::new_latent(cfg.clone(), vae, train_ds, val_ds),
+        (None, None) => WorldTrainer::new(cfg.clone(), train_ds, val_ds),
+    }
+    .map_err(|e| world_error("world train", e))?;
 
     let mut last_step_emit = Instant::now() - Duration::from_secs(1);
     let total_epochs = cfg.epochs;
@@ -262,7 +276,7 @@ pub(super) fn train(args: WorldTrainArgs, out: Out) -> Result<(), CliError> {
     Ok(())
 }
 
-fn validate_train_args(args: &WorldTrainArgs) -> Result<(), CliError> {
+fn validate_train_args(args: &WorldTrainArgs) -> Result<([u32; 2], TimeSchedule), CliError> {
     check_bound_u64("--epochs", u64::from(args.epochs), bounds::TRAIN_EPOCHS, "in 1..=10000")?;
     for (flag, v) in [
         ("--batch", args.batch),
@@ -299,14 +313,14 @@ fn validate_train_args(args: &WorldTrainArgs) -> Result<(), CliError> {
     if let Some(n) = args.terminal_oversample {
         check_bound_u64("--terminal-oversample", n as u64, bounds::WORLD_TERMINAL_OVERSAMPLE, "in 1..=64")?;
     }
-    let _ = parse_schedule(&args.schedule)?;
+    let schedule = parse_schedule(&args.schedule)?;
     check_non_neg_f32("--cfg", args.cfg)?;
     check_unit_f32("--cfg-rescale", args.cfg_rescale)?;
-    let _ = parse_size(&args.size, 8, 1024, 8)?;
+    let image_size = parse_size(&args.size, 8, 1024, 8)?;
     if let Some(ref dir) = args.out {
         check_non_empty_path("--out directory", dir)?;
     }
-    Ok(())
+    Ok((image_size, schedule))
 }
 
 fn read_resume_config(ckpt: &Path) -> Result<WorldTrainConfig, CliError> {
@@ -365,152 +379,106 @@ fn build_train_config(
     resume_cfg: Option<WorldTrainConfig>,
     train_ds: &dyn WorldDataset,
     vae: Option<&WorldVae>,
-    device: folo_core::Device,
+    device: Device,
+    image_size: [u32; 2],
+    schedule: TimeSchedule,
 ) -> Result<WorldTrainConfig, CliError> {
-    let is_explicit = |id: &str| args.explicit.iter().any(|k| k == id);
-    if let Some(mut saved) = resume_cfg {
-        // Apply explicit overrides so runtime flags take effect and conflicting trajectory flags fail cleanly.
-        macro_rules! set_if {
-            ($id:literal, $dst:expr, $val:expr) => {
-                if is_explicit($id) {
-                    $dst = $val;
-                }
-            };
+    let check_heads = || {
+        if args.reward != args.done {
+            return Err(invalid_config(
+                "FlowWorldModel uses a shared reward/done head: pass both `--reward` and `--done`, or neither",
+            ));
         }
-        set_if!("scale", saved.model.scale, args.scale.to_world_scale());
-        set_if!("size", saved.model.image_size, parse_size(&args.size, 8, 1024, 8)?);
-        set_if!("context", saved.model.context_len, args.context);
-        set_if!("batch", saved.batch_size, args.batch);
-        set_if!("grad_accum", saved.grad_accum_steps, args.grad_accum);
-        set_if!("lr", saved.lr0, args.lr);
-        set_if!("optimizer", saved.optimizer, args.optimizer.to_optimizer());
-        set_if!("amp", saved.amp, args.amp);
-        set_if!("no_ema", saved.use_ema, !args.no_ema);
-        set_if!("seed", saved.seed, args.seed);
-        set_if!("epochs", saved.epochs, args.epochs);
-        set_if!("grad_checkpoint", saved.model.grad_checkpoint, args.grad_checkpoint);
-        set_if!("memory_channels", saved.model.memory_channels, args.memory_channels);
-        set_if!("bptt_steps", saved.bptt_steps, args.bptt_steps);
-        if is_explicit("self_forcing")
-            && let Some(p) = args.self_forcing
-        {
-            apply_resume_self_forcing(&mut saved.self_forcing_prob, p);
-        }
-        set_if!("self_forcing_steps", saved.self_forcing_steps, args.self_forcing_steps);
-        set_if!("self_forcing_ramp_epochs", saved.self_forcing_ramp_epochs, args.self_forcing_ramp_epochs);
-        set_if!(
-            "shortcut_weight",
-            saved.flow.shortcut_consistency_weight,
-            normalize_zero(args.shortcut_weight)
-        );
-        set_if!("shortcut_dt", saved.flow.shortcut_dt, args.shortcut_dt);
-        set_if!("shortcut_fraction", saved.flow.shortcut_batch_fraction, args.shortcut_fraction);
-        set_if!("context_noise", saved.context_noise_std, normalize_zero(args.context_noise));
-        set_if!("context_noise_prob", saved.flow.context_noise_prob, normalize_zero(args.context_noise_prob));
-        if is_explicit("terminal_oversample")
-            && let Some(n) = args.terminal_oversample
-        {
-            saved.terminal_oversample = n;
-        }
-        set_if!("cache", saved.cache_ram, matches!(args.cache, WorldCacheArg::Ram));
-        if is_explicit("flip_augment") {
+        Ok(())
+    };
+    let (mut cfg, flags) = if let Some(mut saved) = resume_cfg {
+        let flags = TrainFlags::Explicit(&args.explicit);
+        flags.set("scale", &mut saved.model.scale, args.scale.to_world_scale());
+        flags.set("size", &mut saved.model.image_size, image_size);
+        flags.set("context", &mut saved.model.context_len, args.context);
+        if flags.includes("flip_augment") {
             let flip = build_flip_augment(train_ds)?;
             saved.augment.flip_lr = flip.flip_lr;
             saved.augment.flip_action_map = flip.flip_action_map;
         }
-        set_if!("eval_every", saved.eval_every, args.eval_every);
-        set_if!("eval_episodes", saved.eval_episodes, args.eval_episodes);
-        set_if!("eval_horizon", saved.eval_horizon, args.eval_horizon);
-        set_if!("solver", saved.sample.solver, args.solver.to_solver());
-        set_if!("denoise_steps", saved.sample.num_steps, args.denoise_steps);
-        set_if!("schedule", saved.sample.schedule, parse_schedule(&args.schedule)?);
-        set_if!("cfg", saved.sample.cfg_scale, normalize_zero(args.cfg));
-        set_if!("cfg_rescale", saved.sample.cfg_rescale, normalize_zero(args.cfg_rescale));
-        if is_explicit("reward") || is_explicit("done") {
-            if args.reward != args.done {
-                return Err(invalid_config(
-                    "FlowWorldModel uses a shared reward/done head: pass both `--reward` and `--done`, or neither",
-                ));
-            }
+        // Check after flip validation, and preserve custom or legacy reward/done loss weights.
+        if flags.includes("reward") || flags.includes("done") {
+            check_heads()?;
             if args.reward != saved.model.predict_reward_done {
                 return Err(invalid_config(format!(
                     "cannot change `--reward`/`--done` ({}) when resuming a checkpoint trained with predict_reward_done={}",
                     args.reward, saved.model.predict_reward_done
                 )));
             }
-            // Keep the checkpoint's saved `reward_loss_weight` / `done_loss_weight` untouched so
-            // repeating `--reward --done` on spec-1 (0.5/0.5) or custom-weighted checkpoints resumes cleanly.
         }
-        saved.device = device;
-        saved.save_dir = args.out.clone();
-        return Ok(saved);
-    }
-
-    if args.reward != args.done {
-        return Err(invalid_config(
-            "FlowWorldModel uses a shared reward/done head: pass both `--reward` and `--done`, or neither",
-        ));
-    }
-
-    let image_size = parse_size(&args.size, 8, 1024, 8)?;
-    let action_cfg = WorldActionConfig::from_action_space(train_ds.action_space())
-        .map_err(|e| world_error("world train", e))?;
-    let predict_reward_done = args.reward && args.done;
-    let mut model_cfg =
-        WorldModelConfig::new(args.scale.to_world_scale(), image_size, args.context, action_cfg)
-            .with_reward_done(predict_reward_done)
-            .with_grad_checkpoint(args.grad_checkpoint)
-            .with_memory_channels(args.memory_channels);
-    if let Some(v) = vae {
-        model_cfg = model_cfg.with_latent_channels(v.latent_channels());
-    }
-
-    let default_flow = FlowObjectiveConfig::default();
-    let flow = FlowObjectiveConfig {
-        context_noise_prob: normalize_zero(args.context_noise_prob),
-        reward_loss_weight: if args.reward { default_flow.reward_loss_weight } else { 0.0 },
-        done_loss_weight: if args.done { default_flow.done_loss_weight } else { 0.0 },
-        shortcut_consistency_weight: normalize_zero(args.shortcut_weight),
-        shortcut_dt: args.shortcut_dt,
-        shortcut_batch_fraction: args.shortcut_fraction,
-        ..default_flow
+        (saved, flags)
+    } else {
+        check_heads()?;
+        let action = WorldActionConfig::from_action_space(train_ds.action_space())
+            .map_err(|e| world_error("world train", e))?;
+        let mut model = WorldModelConfig::new(args.scale.to_world_scale(), image_size, args.context, action)
+            .with_reward_done(args.reward);
+        if let Some(v) = vae {
+            model = model.with_latent_channels(v.latent_channels());
+        }
+        let mut fresh = WorldTrainConfig { model, ..WorldTrainConfig::default() };
+        if !args.reward {
+            fresh.flow.reward_loss_weight = 0.0;
+            fresh.flow.done_loss_weight = 0.0;
+        }
+        if args.flip_augment {
+            fresh.augment = build_flip_augment(train_ds)?;
+        }
+        (fresh, TrainFlags::All)
     };
-    let schedule = parse_schedule(&args.schedule)?;
-    let sample = SampleConfig::new(args.solver.to_solver(), args.denoise_steps)
-        .with_cfg_scale(normalize_zero(args.cfg))
-        .with_schedule(schedule)
-        .with_cfg_rescale(normalize_zero(args.cfg_rescale));
-    let augment =
-        if args.flip_augment { build_flip_augment(train_ds)? } else { SequenceAugmentConfig::default() };
-    let defaults = WorldTrainConfig::default();
 
-    Ok(WorldTrainConfig {
-        model: model_cfg,
-        flow,
-        sample,
-        optimizer: args.optimizer.to_optimizer(),
-        epochs: args.epochs,
-        batch_size: args.batch,
-        lr0: args.lr,
-        grad_accum_steps: args.grad_accum,
-        bptt_steps: args.bptt_steps,
-        use_ema: !args.no_ema,
-        amp: args.amp,
-        seed: args.seed,
-        device,
-        eval_every: args.eval_every,
-        eval_episodes: args.eval_episodes,
-        eval_horizon: args.eval_horizon,
-        cache_ram: matches!(args.cache, WorldCacheArg::Ram),
-        augment,
-        terminal_oversample: args.terminal_oversample.unwrap_or(defaults.terminal_oversample),
-        self_forcing_prob: normalize_zero(args.self_forcing.unwrap_or(defaults.self_forcing_prob)),
-        self_forcing_ramp_epochs: args.self_forcing_ramp_epochs,
-        self_forcing_steps: args.self_forcing_steps,
-        context_noise_std: normalize_zero(args.context_noise),
-        save_dir: args.out.clone(),
-        ..defaults
-    })
+    flags.set("batch", &mut cfg.batch_size, args.batch);
+    flags.set("grad_accum", &mut cfg.grad_accum_steps, args.grad_accum);
+    flags.set("lr", &mut cfg.lr0, args.lr);
+    flags.set("optimizer", &mut cfg.optimizer, args.optimizer.to_optimizer());
+    flags.set("amp", &mut cfg.amp, args.amp);
+    flags.set("no_ema", &mut cfg.use_ema, !args.no_ema);
+    flags.set("seed", &mut cfg.seed, args.seed);
+    flags.set("epochs", &mut cfg.epochs, args.epochs);
+    flags.set("grad_checkpoint", &mut cfg.model.grad_checkpoint, args.grad_checkpoint);
+    flags.set("memory_channels", &mut cfg.model.memory_channels, args.memory_channels);
+    flags.set("bptt_steps", &mut cfg.bptt_steps, args.bptt_steps);
+    if flags.includes("self_forcing")
+        && let Some(p) = args.self_forcing
+    {
+        apply_resume_self_forcing(&mut cfg.self_forcing_prob, p);
+    }
+    flags.set("self_forcing_steps", &mut cfg.self_forcing_steps, args.self_forcing_steps);
+    flags.set("self_forcing_ramp_epochs", &mut cfg.self_forcing_ramp_epochs, args.self_forcing_ramp_epochs);
+    let flow = &mut cfg.flow;
+    flags.set("shortcut_weight", &mut flow.shortcut_consistency_weight, normalize_zero(args.shortcut_weight));
+    flags.set("shortcut_dt", &mut flow.shortcut_dt, args.shortcut_dt);
+    flags.set("shortcut_fraction", &mut flow.shortcut_batch_fraction, args.shortcut_fraction);
+    flags.set("context_noise", &mut cfg.context_noise_std, normalize_zero(args.context_noise));
+    flags.set("context_noise_prob", &mut flow.context_noise_prob, normalize_zero(args.context_noise_prob));
+    if flags.includes("terminal_oversample")
+        && let Some(n) = args.terminal_oversample
+    {
+        cfg.terminal_oversample = n;
+    }
+    flags.set("cache", &mut cfg.cache_ram, matches!(args.cache, WorldCacheArg::Ram));
+    flags.set("eval_every", &mut cfg.eval_every, args.eval_every);
+    flags.set("eval_episodes", &mut cfg.eval_episodes, args.eval_episodes);
+    flags.set("eval_horizon", &mut cfg.eval_horizon, args.eval_horizon);
+    flags.set("solver", &mut cfg.sample.solver, args.solver.to_solver());
+    flags.set("denoise_steps", &mut cfg.sample.num_steps, args.denoise_steps);
+    flags.set("schedule", &mut cfg.sample.schedule, schedule);
+    flags.set("cfg", &mut cfg.sample.cfg_scale, normalize_zero(args.cfg));
+    flags.set("cfg_rescale", &mut cfg.sample.cfg_rescale, normalize_zero(args.cfg_rescale));
+    cfg.device = device;
+    cfg.save_dir = args.out.clone();
+    Ok(cfg)
+}
+
+pub(super) fn claim_output(dir: Option<&Path>, resume: Option<&Path>) -> Result<Option<RunClaim>, CliError> {
+    let Some(dir) = dir else { return Ok(None) };
+    check_out_dir_safety(dir, resume)?;
+    claim_run_dir(dir).map(Some)
 }
 
 pub(crate) fn check_out_dir_safety(dir: &Path, resume_ckpt: Option<&Path>) -> Result<(), CliError> {
