@@ -9,6 +9,8 @@ mod im2col;
 mod kernel_tests;
 #[cfg(target_arch = "x86_64")]
 mod polyphase;
+#[cfg(target_arch = "x86_64")]
+mod project_spd;
 mod shifted;
 mod sites;
 mod small_c;
@@ -36,6 +38,8 @@ use im2col::{Im2Col, PlaneRows};
 pub(crate) use polyphase::try_conv2d_act_cat_polyphase;
 #[cfg(target_arch = "x86_64")]
 pub use polyphase::try_downsample_silu;
+#[cfg(target_arch = "x86_64")]
+pub use project_spd::try_project_spd2x_silu;
 use shifted::{ShiftedRows, shifted_scratch};
 pub(crate) use sites::{pointwise_forward_at, winograd_tiles_at, winograd4_tiles_at};
 use small_c::{small_c_forward, uses_small_c};

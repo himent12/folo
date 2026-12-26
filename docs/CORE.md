@@ -16,7 +16,7 @@ ops/                             the Tensor ops: view (incl. pixel_shuffle/unshu
                                  conv_up2x, fused, vision (detector hooks), inplace, muon, overload (+ - * /)
 backend/                         the Backend trait and the device registry
 cpu/                             the CPU backend: gemm/, conv/ (direct, depthwise, Winograd F(2x2)/F(4x4),
-                                 polyphase/, stem_spd.rs, up2x.rs), norm/ (layer_norm, rms.rs, conditioned.rs),
+                                 polyphase/, stem_spd.rs, project_spd.rs, up2x.rs), norm/ (layer_norm, rms.rs, conditioned.rs),
                                  swiglu.rs, attention.rs, pyramid.rs, snapshot.rs,
                                  elementwise/ (AVX-512F avx512_ops.rs, AVX2 & Wasm SIMD128 wasm_ops.rs / wasm_simd.rs, 8x8 transpose),
                                  softmax/ (cache-tiled online softmax & fused backward), reduce/, cast/ (F16C & Wasm SIMD128),
@@ -144,6 +144,25 @@ GEMM driver takes its operands as `&dyn Operand` for the same reason. Keep new k
 - A batch of several images splits the pool between them: only as many images run at once (`lanes`) as their
   shifted-rows copies or unfolded gradients fit in 16 MiB, each lane taking its images one after another, and each
   image's GEMMs get `threads / lanes` threads (work stealing spreads the tiles).
+
+### FOLO v2 P2 projection
+
+At 640×640, Small folds a `[1, 64, 160, 160]` P2 feature map into `[1, 256, 80, 80]`
+before its 1×1 neck projection. On x86-64 with AVX2 and FMA, `cpu::try_project_spd2x_silu`
+packs those values directly into GEMM panels and saves a 6.25 MiB temporary per image.
+Each panel keeps all channels of the top-left phase first, then top-right, bottom-left and
+bottom-right. The ordinary GEMM rounds each 256-channel block separately and applies the
+bias and SiLU after the last block. The packer takes a nonblocking read guard only while
+gathering a panel. A competing write invalidates the result and selects the original expression.
+
+The detector uses this path for fused, no-gradient Small evaluation with contiguous CPU F32
+inputs, an even P2 height, a P2 width divisible by 16 and at least 256 output sites in full
+16-site panels. Other configurations keep `space_to_depth_2x2` followed by the projection.
+
+Run `RAYON_NUM_THREADS=4 cargo bench -p folo-core --bench p2_projection` to compare the two
+expressions on seeded inputs. It checks every output bit, alternates call order, discards five
+warm-up pairs and reports medians over 51 pairs (override with `FOLO_BENCH_ROUNDS`).
+The benchmark also exercises other widths directly in the kernel.
 
 ### Reusing stride-two input panels
 
