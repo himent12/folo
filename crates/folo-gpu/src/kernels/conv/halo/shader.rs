@@ -39,7 +39,7 @@ impl Strip {
 
 // All shapes use the same horizontal taps. Keep selectors constant
 // within each four-channel packet, in input-channel and tap order.
-pub(super) fn products(src: &mut String, shape: Strip) {
+fn products(src: &mut String, shape: Strip) {
     let Strip { channels, lanes, stride, rgb, .. } = shape;
     let (inputs, plane, pitch) = shape.patch();
     let step = channels / lanes;
@@ -84,7 +84,7 @@ let right = vec4<f32>(b.yw, c.yw);
     }
 }
 
-pub(super) fn detector(shape: Strip, res: bool) -> String {
+pub(super) fn strip_shader(shape: Strip, res: bool, silu: bool) -> String {
     let Strip { rows, cols, channels, lanes, stride, rgb } = shape;
     let (vectors, step) = (cols / 4, channels / lanes);
     let threads = rows * vectors * step;
@@ -171,14 +171,16 @@ fn main(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index
     let extra = if res { " + vec4<f32>(R[j])" } else { "" };
     for i in 0..lanes {
         let channel = step * i;
+        let store = if silu {
+            format!(
+                "let z = total{i} + vec4<f32>(f32(B[m])){extra}; Y[j] = vec4<T>(z / (vec4<f32>(1.) + exp(-z)));"
+            )
+        } else {
+            format!("Y[j] = vec4<T>(total{i} + vec4<f32>(f32(B[m])){extra});")
+        };
         let _ = writeln!(
             src,
-            "{{
-            let m = m0 + oc + {channel}u;
-            let j = y_off + (m * h + y0 + row) * w4 + x0 + col;
-            let z = total{i} + vec4<f32>(f32(B[m])){extra};
-            Y[j] = vec4<T>(z / (vec4<f32>(1.) + exp(-z)));
-        }}"
+            "{{ let m = m0 + oc + {channel}u; let j = y_off + (m * h + y0 + row) * w4 + x0 + col; {store} }}"
         );
     }
     src.push_str("}\n");

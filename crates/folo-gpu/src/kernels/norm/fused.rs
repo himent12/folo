@@ -8,7 +8,9 @@
 use std::fmt::Write as _;
 
 use super::COMMON;
-use crate::kernels::{WGSL_CHAN_MERGE, vec_prelude_for, wg_chan_reduce};
+use crate::kernels::{
+    WGSL_CHAN_MERGE, emit_binds, vec_prelude_for, wg_chan_reduce, wgsl_sh_decls, wgsl_sum8,
+};
 use crate::pipeline::{Access, KernelDef, Spec};
 
 /// Minimum storage buffers needed by [`FUSED_BWD`] (9: X, G, MEAN, INVSTD, W, B, DX, DW, DB).
@@ -30,26 +32,12 @@ pub(crate) fn fused_fits(spec: &Spec) -> bool {
     matches!(wg, 256 | 512) && matches!(regs, 0 | 4 | 8) && !(wg == 512 && regs == 8)
 }
 
-const FWD_BINDS: &str = "\
-@group(0) @binding(1) var<storage, read> X: array<E>;\n\
-@group(0) @binding(2) var<storage, read> W: array<f32>;\n\
-@group(0) @binding(3) var<storage, read> B: array<f32>;\n\
-@group(0) @binding(4) var<storage, read_write> Y: array<E>;\n\
-@group(0) @binding(5) var<storage, read_write> MEAN: array<f32>;\n\
-@group(0) @binding(6) var<storage, read_write> INVSTD: array<f32>;\n\
-@group(0) @binding(7) var<storage, read_write> RM: array<f32>;\n\
-@group(0) @binding(8) var<storage, read_write> RV: array<f32>;\n";
-
-const BWD_BINDS: &str = "\
-@group(0) @binding(1) var<storage, read> X: array<E>;\n\
-@group(0) @binding(2) var<storage, read> G: array<E>;\n\
-@group(0) @binding(3) var<storage, read> MEAN: array<f32>;\n\
-@group(0) @binding(4) var<storage, read> INVSTD: array<f32>;\n\
-@group(0) @binding(5) var<storage, read> W: array<f32>;\n\
-@group(0) @binding(6) var<storage, read> B: array<f32>;\n\
-@group(0) @binding(7) var<storage, read_write> DX: array<E>;\n\
-@group(0) @binding(8) var<storage, read_write> DW: array<f32>;\n\
-@group(0) @binding(9) var<storage, read_write> DB: array<f32>;\n";
+fn fwd_binds() -> String {
+    emit_binds(
+        &[("X", "E"), ("W", "f32"), ("B", "f32")],
+        &[("Y", "E"), ("MEAN", "f32"), ("INVSTD", "f32"), ("RM", "f32"), ("RV", "f32")],
+    )
+}
 
 pub(super) fn push_main_hdr(s: &mut String, wg: u32, sg: bool) {
     let extra = if sg {
@@ -63,52 +51,80 @@ pub(super) fn push_main_hdr(s: &mut String, wg: u32, sg: bool) {
     );
 }
 
-/// Emits a 2-value workgroup sum reduction over `s1`/`s2`. When `broadcast`, all lanes receive `v1`/`v2`
-/// (`db`/`dw`); otherwise only `lid == 0u` runs `on_zero` with `v1`/`v2`.
-pub(super) fn push_wg_sum2(
+/// Emits a 1- or 2-value workgroup sum reduction for `(expr, sh_arr, out_var)` items.
+pub(super) fn push_wg_sums(
     s: &mut String,
     wg: u32,
     sg: bool,
-    e1: &str,
-    e2: &str,
+    items: &[(&str, &str, &str)],
     broadcast: bool,
-    on_zero: &str,
+    on_zero: Option<&str>,
 ) {
     if sg {
         let (n_sg, last) = (wg / 32, wg / 32 - 1);
-        let _ = write!(
-            s,
-            "  let r1 = subgroupAdd({e1}); let r2 = subgroupAdd({e2}); let sg = min(sgid, {last}u);\n\
-             \x20 if (lane == 0u) {{ s1[sg] = r1; s2[sg] = r2; }}\n  workgroupBarrier();\n"
-        );
+        for &(e, _, o) in items {
+            let _ = writeln!(s, "  let r_{o} = subgroupAdd({e});");
+        }
+        let _ = write!(s, "  let sg_{} = min(sgid, {last}u);\n  if (lane == 0u) {{", items[0].2);
+        for &(_, sh, o) in items {
+            let _ = write!(s, " {sh}[sg_{}] = r_{o};", items[0].2);
+        }
+        s.push_str(" }\n  workgroupBarrier();\n");
         if broadcast {
-            let _ = write!(
-                s,
-                "  let v1 = subgroupAdd(select(0.0, s1[min(lane, {last}u)], lane < {n_sg}u));\n\
-                 \x20 let v2 = subgroupAdd(select(0.0, s2[min(lane, {last}u)], lane < {n_sg}u));\n\
-                 \x20 if (lid == 0u) {{ {on_zero} }}\n"
-            );
-        } else {
+            for &(_, sh, o) in items {
+                let _ = writeln!(
+                    s,
+                    "  let {o} = subgroupAdd(select(0.0, {sh}[min(lane, {last}u)], lane < {n_sg}u));"
+                );
+            }
+            if let Some(z) = on_zero {
+                let _ = writeln!(s, "  if (lid == 0u) {{ {z} }}");
+            }
+        } else if let Some(z) = on_zero {
             debug_assert_eq!(wg, 256);
-            let _ = write!(
-                s,
-                "  if (lid == 0u) {{\n\
-                 \x20   let v1 = ((s1[0] + s1[1]) + (s1[2] + s1[3])) + ((s1[4] + s1[5]) + (s1[6] + s1[7]));\n\
-                 \x20   let v2 = ((s2[0] + s2[1]) + (s2[2] + s2[3])) + ((s2[4] + s2[5]) + (s2[6] + s2[7]));\n\
-                 \x20   {on_zero}\n  }}\n"
-            );
+            s.push_str("  if (lid == 0u) {\n");
+            for &(_, sh, o) in items {
+                let _ = writeln!(s, "    let {o} = {};", wgsl_sum8(sh));
+            }
+            let _ = writeln!(s, "    {z}\n  }}");
         }
     } else {
+        s.push(' ');
+        for &(e, sh, _) in items {
+            let _ = write!(s, " {sh}[lid] = {e};");
+        }
         let _ = write!(
             s,
-            "  s1[lid] = {e1}; s2[lid] = {e2};\n  workgroupBarrier();\n\
-             \x20 for (var step = {}u; step > 0u; step >>= 1u) {{\n\
-             \x20   if (lid < step) {{ s1[lid] += s1[lid + step]; s2[lid] += s2[lid + step]; }}\n\
-             \x20   workgroupBarrier();\n  }}\n\
-             \x20 if (lid == 0u) {{ let v1 = s1[0]; let v2 = s2[0]; {on_zero} }}\n",
+            "\n  workgroupBarrier();\n  for (var step = {}u; step > 0u; step >>= 1u) {{\n    if (lid < step) {{",
             wg / 2
         );
+        for &(_, sh, _) in items {
+            let _ = write!(s, " {sh}[lid] += {sh}[lid + step];");
+        }
+        s.push_str(" }\n    workgroupBarrier();\n  }\n");
+        if let Some(z) = on_zero {
+            s.push_str("  if (lid == 0u) {");
+            for &(_, sh, o) in items {
+                let _ = write!(s, " let {o} = {sh}[0];");
+            }
+            let _ = writeln!(s, " {z} }}");
+        } else {
+            for &(_, sh, o) in items {
+                let _ = writeln!(s, "  let {o} = {sh}[0];");
+            }
+            if broadcast {
+                s.push_str("  workgroupBarrier();\n");
+            }
+        }
     }
+}
+
+const FWD_STORE_STATS: &str = "\
+MEAN[c] = mean_c; INVSTD[c] = inv_c;\n\
+if (RUNNING) { RM[c] = RM[c] * pf(8u) + pf(9u) * mean_c; RV[c] = RV[c] * pf(8u) + pf(10u) * var_b; }\n";
+
+fn bn_out_expr(vec4: bool, inner: &str) -> String {
+    if vec4 { format!("OUT({inner})") } else { format!("OUT(vec4<f32>({inner}))") }
 }
 
 fn push_fwd_nchw_setup(s: &mut String, strided: bool, extra_decl: &str) {
@@ -125,12 +141,12 @@ fn push_fwd_nchw_setup(s: &mut String, strided: bool, extra_decl: &str) {
 fn gen_fused_fwd_streaming(spec: &Spec) -> String {
     let wg = if spec.get_u32("WG", 256) == 512 { 512u32 } else { 256u32 };
     let (sg, vec4, strided) = (spec.is_subgroups(), spec.get_bool("VEC4"), spec.get_bool("STRIDED"));
-    let sh_n = if sg { wg / 32 } else { wg };
+    let sh_n = (if sg { wg / 32 } else { wg }) as usize;
     let mut s = format!(
-        "{}{COMMON}{WGSL_CHAN_MERGE}\
-         var<workgroup> wn: array<f32, {sh_n}>;\nvar<workgroup> wm: array<f32, {sh_n}>;\nvar<workgroup> wq: array<f32, {sh_n}>;\n\
-         var<workgroup> wmean: f32;\nvar<workgroup> winv: f32;\n{FWD_BINDS}",
-        vec_prelude_for(spec)
+        "{}{COMMON}{WGSL_CHAN_MERGE}{}var<workgroup> wmean: f32;\nvar<workgroup> winv: f32;\n{}",
+        vec_prelude_for(spec),
+        wgsl_sh_decls(&["wn", "wm", "wq"], "f32", sh_n),
+        fwd_binds(),
     );
     push_main_hdr(&mut s, wg, sg);
     push_fwd_nchw_setup(&mut s, strided, "");
@@ -160,12 +176,12 @@ fn gen_fused_fwd_streaming(spec: &Spec) -> String {
              \x20 let st_t = vec3<f32>(k, m4.x, q4.x);\n"
         );
     }
-    let fin = "let var_raw = acc.z / acc.x; let var_b = select(var_raw, 0.0, var_raw < 0.0);\n\
-        let inv_c = 1.0 / sqrt(var_b + pf(7u)); let mean_c = base + acc.y;\n\
-        MEAN[c] = mean_c; INVSTD[c] = inv_c;\n\
-        if (RUNNING) { RM[c] = RM[c] * pf(8u) + pf(9u) * mean_c; RV[c] = RV[c] * pf(8u) + pf(10u) * var_b; }\n\
-        wmean = acc.y; winv = inv_c;\n";
-    s.push_str(&wg_chan_reduce(wg, sg, "st_t", fin));
+    let fin = format!(
+        "let var_raw = acc.z / acc.x; let var_b = select(var_raw, 0.0, var_raw < 0.0);\n\
+         let inv_c = 1.0 / sqrt(var_b + pf(7u)); let mean_c = base + acc.y;\n\
+         {FWD_STORE_STATS}wmean = acc.y; winv = inv_c;\n"
+    );
+    s.push_str(&wg_chan_reduce(wg, sg, "st_t", &fin));
     s.push_str(
         "  workgroupBarrier();\n\
          \x20 let md_c = wmean; let inv_c = winv; let w_c = W[c]; let b_c = B[c];\n\
@@ -176,13 +192,11 @@ fn gen_fused_fwd_streaming(spec: &Spec) -> String {
     }
     let (y_tgt, y_step, y_gap) =
         if strided { ("y_idx", " y_idx += y_step;", " y_idx += y_gap;") } else { ("x_idx", "", "") };
-    let store = if vec4 {
-        format!("let xh = ((V4(X[x_idx]) - base) - md_c) * inv_c; Y[{y_tgt}] = OUT(bn_act(xh * w_c + b_c));")
-    } else {
-        format!(
-            "let xh = ((V4(X[x_idx]).x - base) - md_c) * inv_c; Y[{y_tgt}] = OUT(vec4<f32>(bn_act_f32(xh * w_c + b_c)));"
-        )
-    };
+    let (load_x, act_fn) = if vec4 { ("V4(X[x_idx])", "bn_act") } else { ("V4(X[x_idx]).x", "bn_act_f32") };
+    let store = format!(
+        "let xh = (({load_x} - base) - md_c) * inv_c; Y[{y_tgt}] = {};",
+        bn_out_expr(vec4, &format!("{act_fn}(xh * w_c + b_c)"))
+    );
     let _ = write!(
         s,
         "  loop {{\n    if (e >= m_u) {{ break; }}\n    {store}\n\
@@ -190,47 +204,6 @@ fn gen_fused_fwd_streaming(spec: &Spec) -> String {
          \x20   if (wi >= hw) {{ wi -= hw; x_idx += x_gap;{y_gap} }}\n  }}\n}}\n"
     );
     s
-}
-
-/// Emits a 1-value workgroup sum reduction (`WG = 256 | 512`, subgroup or portable tree).
-fn push_wg_sum1(
-    s: &mut String,
-    sh: &str,
-    in_expr: &str,
-    out_var: &str,
-    wg: u32,
-    sg: bool,
-    broadcast_var: Option<(&str, &str)>,
-) {
-    if sg {
-        let (n_sg, sg_last) = (wg / 32, wg / 32 - 1);
-        let _ = write!(
-            s,
-            "  let r_{out_var} = subgroupAdd({in_expr});\n\
-             \x20 if (lane == 0u) {{ {sh}[min(sgid, {sg_last}u)] = r_{out_var}; }}\n\
-             \x20 workgroupBarrier();\n\
-             \x20 let {out_var} = subgroupAdd(select(0.0, {sh}[min(lane, {sg_last}u)], lane < {n_sg}u));\n"
-        );
-        if let Some((bvar, expr)) = broadcast_var {
-            let _ = writeln!(s, "  let {bvar} = {expr};");
-        }
-    } else {
-        let _ = write!(
-            s,
-            "  {sh}[lid] = {in_expr};\n  workgroupBarrier();\n\
-             \x20 for (var step = {}u; step > 0u; step >>= 1u) {{\n\
-             \x20   if (lid < step) {{ {sh}[lid] += {sh}[lid + step]; }}\n    workgroupBarrier();\n  }}\n",
-            wg / 2
-        );
-        if let Some((bvar, expr)) = broadcast_var {
-            let _ = write!(
-                s,
-                "  if (lid == 0u) {{ let {out_var} = {sh}[0]; wmd = {expr}; }}\n  workgroupBarrier();\n  let {bvar} = wmd;\n"
-            );
-        } else {
-            let _ = writeln!(s, "  let {out_var} = {sh}[0];");
-        }
-    }
 }
 
 fn push_step(s: &mut String, tag: &str, r: u32, pairs: &[(&str, &str, &str)]) {
@@ -273,18 +246,16 @@ fn gen_fused_fwd(spec: &Spec) -> String {
     let regs = if wg == 512 { raw_regs.clamp(1, 4) } else { raw_regs.clamp(1, 8) };
     let (sg, vec4, half, strided) =
         (spec.is_subgroups(), spec.get_bool("VEC4"), spec.is_f16(), spec.get_bool("STRIDED"));
-    let mut s = format!("{}{COMMON}var<workgroup> wbase: f32;\n", vec_prelude_for(spec));
-    if sg {
-        let _ = write!(
-            s,
-            "var<workgroup> ws: array<f32, {}>;\nvar<workgroup> wq: array<f32, {}>;\n",
-            wg / 32,
-            wg / 32
-        );
-    } else {
-        let _ = write!(s, "var<workgroup> wmd: f32;\nvar<workgroup> ws: array<f32, {wg}>;\n");
-    }
-    s.push_str(FWD_BINDS);
+    let mut s = format!(
+        "{}{COMMON}var<workgroup> wbase: f32;\n{}{}",
+        vec_prelude_for(spec),
+        if sg {
+            wgsl_sh_decls(&["ws", "wq"], "f32", (wg / 32) as usize)
+        } else {
+            wgsl_sh_decls(&["ws"], "f32", wg as usize)
+        },
+        fwd_binds(),
+    );
     push_main_hdr(&mut s, wg, sg);
     push_fwd_nchw_setup(
         &mut s,
@@ -305,44 +276,40 @@ fn gen_fused_fwd(spec: &Spec) -> String {
         "  if (lid == 0u) { let x0 = V4(v0).x; wbase = select(0.0, x0, abs(x0) <= 3.4028234e38); }\n\
          \x20 workgroupBarrier();\n  let base = wbase;\n",
     );
-    push_reg_reduce(&mut s, "s", vec4, regs, wg, |r, acc| match (half, vec4) {
-        (true, true) => format!("{acc} += V4(v{r}) - base;"),
-        (true, false) => format!("{acc} += V4(v{r}).x - base;"),
-        (false, _) => format!("v{r} = v{r} - base; {acc} += v{r};"),
+    let vr = |r: u32| match (half, vec4) {
+        (true, true) => format!("V4(v{r})"),
+        (true, false) => format!("V4(v{r}).x"),
+        (false, _) => format!("v{r}"),
+    };
+    push_reg_reduce(&mut s, "s", vec4, regs, wg, |r, acc| {
+        if half {
+            format!("{acc} += {} - base;", vr(r))
+        } else {
+            format!("v{r} = v{r} - base; {acc} += v{r};")
+        }
     });
-    push_wg_sum1(&mut s, "ws", "s_t", "sum_s", wg, sg, Some(("mean_delta", "sum_s / m_f")));
+    push_wg_sums(&mut s, wg, sg, &[("s_t", "ws", "sum_s")], true, None);
+    s.push_str("  let mean_delta = sum_s / m_f;\n");
     push_reg_reduce(&mut s, "q", vec4, regs, wg, |r, acc| {
-        let diff = match (half, vec4) {
-            (true, true) => format!("(V4(v{r}) - base) - mean_delta"),
-            (true, false) => format!("(V4(v{r}).x - base) - mean_delta"),
-            (false, _) => format!("v{r} - mean_delta"),
-        };
+        let diff =
+            if half { format!("({} - base) - mean_delta", vr(r)) } else { format!("v{r} - mean_delta") };
         format!("let d = {diff}; {acc} = fma(d, d, {acc});")
     });
-    push_wg_sum1(&mut s, if sg { "wq" } else { "ws" }, "q_t", "sum_q", wg, sg, None);
+    push_wg_sums(&mut s, wg, sg, &[("q_t", if sg { "wq" } else { "ws" }, "sum_q")], sg, None);
 
-    s.push_str(
+    let _ = write!(
+        s,
         "  let mean_c = base + mean_delta; let var_raw = sum_q / m_f;\n\
          \x20 let var_b = select(var_raw, 0.0, var_raw < 0.0); let inv_c = 1.0 / sqrt(var_b + pf(7u));\n\
-         \x20 if (lid == 0u) {\n\
-         \x20   MEAN[c] = mean_c; INVSTD[c] = inv_c;\n\
-         \x20   if (RUNNING) { RM[c] = RM[c] * pf(8u) + pf(9u) * mean_c; RV[c] = RV[c] * pf(8u) + pf(10u) * var_b; }\n\
-         \x20 }\n\
+         \x20 if (lid == 0u) {{\n{FWD_STORE_STATS}  }}\n\
          \x20 let w_c = W[c]; let b_c = B[c];\n\
          \x20 let y_ns = channels * hw; let y_step = step_n * y_ns + step_i; let y_gap = y_ns - hw;\n\
          \x20 wi = lid - n0 * hw; var y_idx = n0 * y_ns + ch_off + wi;\n",
     );
+    let act_fn = if vec4 { "bn_act" } else { "bn_act_f32" };
     for r in 0..regs {
-        let xh = match (half, vec4) {
-            (true, true) => format!("(V4(v{r}) - mean_c) * inv_c"),
-            (true, false) => format!("(V4(v{r}).x - mean_c) * inv_c"),
-            (false, _) => format!("(v{r} - mean_delta) * inv_c"),
-        };
-        let y_expr = if vec4 {
-            format!("OUT(bn_act({xh} * w_c + b_c))")
-        } else {
-            format!("OUT(vec4<f32>(bn_act_f32({xh} * w_c + b_c)))")
-        };
+        let xh = format!("({} - {}) * inv_c", vr(r), if half { "mean_c" } else { "mean_delta" });
+        let y_expr = bn_out_expr(vec4, &format!("{act_fn}({xh} * w_c + b_c)"));
         let _ = writeln!(s, "  if (lid + {}u < m_u) {{ Y[y_idx] = {y_expr}; }}", r * wg);
         if r + 1 < regs {
             push_step(&mut s, "wy", r, &[("y_idx", "y_step", "y_gap")]);
@@ -425,10 +392,16 @@ fn gen_fused_bwd(spec: &Spec) -> String {
     let streaming = raw_regs == 0;
     let regs = if wg == 512 { raw_regs.clamp(1, 4) } else { raw_regs.clamp(1, 8) };
     let (sg, vec4, strided) = (spec.is_subgroups(), spec.get_bool("VEC4"), spec.get_bool("STRIDED"));
-    let (reg_ty, smem_len) = (if vec4 { "vec4<f32>" } else { "f32" }, if sg { wg / 32 } else { wg });
+    let (reg_ty, smem_len) =
+        (if vec4 { "vec4<f32>" } else { "f32" }, (if sg { wg / 32 } else { wg }) as usize);
     let mut s = format!(
-        "{}{COMMON}var<workgroup> s1: array<f32, {smem_len}>;\nvar<workgroup> s2: array<f32, {smem_len}>;\n{BWD_BINDS}",
-        vec_prelude_for(spec)
+        "{}{COMMON}{}{}",
+        vec_prelude_for(spec),
+        wgsl_sh_decls(&["s1", "s2"], "f32", smem_len),
+        emit_binds(
+            &[("X", "E"), ("G", "E"), ("MEAN", "f32"), ("INVSTD", "f32"), ("W", "f32"), ("B", "f32")],
+            &[("DX", "E"), ("DW", "f32"), ("DB", "f32")],
+        )
     );
     push_main_hdr(&mut s, wg, sg);
     s.push_str(
@@ -483,18 +456,18 @@ fn gen_fused_bwd(spec: &Spec) -> String {
     } else {
         ("a1.x", "a2.x")
     };
+    let pairs = [(v1, "s1", "v1"), (v2, "s2", "v2")];
     if sg {
-        push_wg_sum2(&mut s, wg, true, v1, v2, true, "DB[c] = v1; DW[c] = v2;");
+        push_wg_sums(&mut s, wg, true, &pairs, true, Some("DB[c] = v1; DW[c] = v2;"));
         s.push_str("  let db_n = v1 * pf(3u); let dw_n = v2 * pf(3u);\n");
     } else {
-        push_wg_sum2(
+        push_wg_sums(
             &mut s,
             wg,
             false,
-            v1,
-            v2,
+            &pairs,
             false,
-            "DB[c] = v1; DW[c] = v2; s1[0] = v1 * pf(3u); s2[0] = v2 * pf(3u);",
+            Some("DB[c] = v1; DW[c] = v2; s1[0] = v1 * pf(3u); s2[0] = v2 * pf(3u);"),
         );
         s.push_str("  workgroupBarrier();\n  let db_n = s1[0]; let dw_n = s2[0];\n");
     }
@@ -509,11 +482,7 @@ fn gen_fused_bwd(spec: &Spec) -> String {
     } else {
         s.push_str("  var dx_idx = n0 * dx_ns + ch_off + wi;\n");
         for r in 0..regs {
-            let expr = if vec4 {
-                format!("OUT(scale * (dz{r} - db_n - xh{r} * dw_n))")
-            } else {
-                format!("OUT(vec4<f32>(scale * (dz{r} - db_n - xh{r} * dw_n)))")
-            };
+            let expr = bn_out_expr(vec4, &format!("scale * (dz{r} - db_n - xh{r} * dw_n)"));
             let _ = writeln!(s, "  if (lid + {}u < m_u) {{ DX[dx_idx] = {expr}; }}", r * wg);
             if r + 1 < regs {
                 push_step(&mut s, "wd", r, &[("dx_idx", "dx_step", "dx_gap")]);

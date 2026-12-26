@@ -225,27 +225,17 @@ fn conv2d_at(
         let bias_buf = bias.unwrap_or(ctx.dummy());
         let done = if d.is_pointwise() {
             let cfg = coop::conv_config_batched(ctx, g.m, g.n, g.k, g.batch.0 * g.batch.1);
-            match res {
-                Some(r) => coop::encode_gemm_res(ctx, &g, DType::F16, weight, x, bias_buf, r, y, cfg)?,
-                None => coop::encode_gemm(ctx, &g, DType::F16, weight, x, bias_buf, y, cfg)?,
-            }
+            coop::encode_gemm_res(ctx, &g, DType::F16, weight, x, bias_buf, res, y, cfg)?
         } else {
-            match res {
-                Some(r) => coop::encode_conv_res(
-                    ctx,
-                    d,
-                    &g,
-                    DType::F16,
-                    x,
-                    weight,
-                    bias_buf,
-                    r,
-                    y,
-                    None,
-                    plan.splits,
-                )?,
-                None => coop::encode_conv(ctx, d, &g, DType::F16, x, weight, bias_buf, y, None, plan.splits)?,
-            }
+            let extra = res.map_or(split::ConvExtra::None, split::ConvExtra::Residual);
+            coop::encode_conv_split(
+                ctx,
+                d,
+                (&g, &g),
+                (oh, ow),
+                (weight, x, bias, y, extra),
+                (1, d.n * d.groups, DType::F16, None, plan.splits),
+            )?
         };
         if done {
             return Ok((oh, ow));
@@ -340,7 +330,14 @@ pub fn conv2d_cat(
     if d.dtype == DType::F16
         && ctx.tensor_cores()
         && g.k > 0
-        && coop::encode_conv_cat(ctx, d, &g, parts[0].buf, weight, bias.unwrap_or(ctx.dummy()), y, extra)?
+        && coop::encode_conv_split(
+            ctx,
+            d,
+            (&g, &g),
+            (oh, ow),
+            (weight, parts[0].buf, bias, y, extra),
+            (1, d.n, DType::F16, None, None),
+        )?
     {
         return Ok((oh, ow));
     }

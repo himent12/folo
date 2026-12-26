@@ -212,44 +212,39 @@ mod tests {
         assert!(valid(256, 20, 20) && valid(128, 24, 40));
         // folo2-n / folo2-n-plus spec-3 neck entries (B=1 and B=16).
         for b in [1usize, 4, 16] {
-            assert!(
-                Projection::new(&[b, 192, 20, 20], &[b, 128, 40, 40], None, &[128, 320, 1, 1], &[128])
+            for (lo, hi, det, h, out) in [
+                (192, 128, 0, 20, 128),
+                (128, 128, 32, 40, 64),
+                (512, 256, 0, 20, 256),
+                (256, 256, 0, 40, 128),
+            ] {
+                let d_opt = (det > 0).then_some([b, det, 2 * h, 2 * h]);
+                assert!(
+                    Projection::new(
+                        &[b, lo, h, h],
+                        &[b, hi, 2 * h, 2 * h],
+                        d_opt.as_ref().map(|d| d.as_slice()),
+                        &[out, lo + hi + det, 1, 1],
+                        &[out],
+                    )
                     .is_some()
-            );
-            assert!(
-                Projection::new(
-                    &[b, 128, 40, 40],
-                    &[b, 128, 80, 80],
-                    Some(&[b, 32, 80, 80]),
-                    &[64, 288, 1, 1],
-                    &[64],
-                )
-                .is_some()
-            );
-            assert!(
-                Projection::new(&[b, 512, 20, 20], &[b, 256, 40, 40], None, &[256, 768, 1, 1], &[256])
-                    .is_some()
-            );
-            assert!(
-                Projection::new(&[b, 256, 40, 40], &[b, 256, 80, 80], None, &[128, 512, 1, 1], &[128])
-                    .is_some()
-            );
+                );
+            }
         }
         for (l, h, w) in [(64, 20, 20), (128, 8, 8), (128, 40, 39), (256, 12, 0), (128, 100, 100)] {
             assert!(!valid(l, h, w));
         }
-        let check = |a: [usize; 4], b: [usize; 4], c: [usize; 4], d: [usize; 1]| {
-            Projection::new(&a, &b, None, &c, &d).is_none()
-        };
-        let x = [1, 128, 40, 40];
-        let skip = [1, 128, 80, 80];
-        let w = [64, 256, 1, 1];
-        assert!(check([0, 128, 40, 40], [0, 128, 80, 80], w, [64]));
-        assert!(check([65536, 128, 40, 40], [65536, 128, 80, 80], w, [64]));
-        assert!(check([2, 128, 40, 40], skip, w, [64]));
-        assert!(check(x, [1, 128, 80, 78], w, [64]));
-        assert!(check(x, skip, [64, 256, 3, 3], [64]));
-        assert!(check(x, skip, w, [63]));
+        let (x, skip, w) = ([1, 128, 40, 40], [1, 128, 80, 80], [64, 256, 1, 1]);
+        for (a, b, c, d) in [
+            ([0, 128, 40, 40], [0, 128, 80, 80], w, [64]),
+            ([65536, 128, 40, 40], [65536, 128, 80, 80], w, [64]),
+            ([2, 128, 40, 40], skip, w, [64]),
+            (x, [1, 128, 80, 78], w, [64]),
+            (x, skip, [64, 256, 3, 3], [64]),
+            (x, skip, w, [63]),
+        ] {
+            assert!(Projection::new(&a, &b, None, &c, &d).is_none());
+        }
         let valid = |detail: Option<&[usize]>| {
             Projection::new(&[1, 256, 40, 40], &[1, 256, 80, 80], detail, &[128, 576, 1, 1], &[128]).is_some()
         };

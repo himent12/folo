@@ -27,19 +27,17 @@
 use std::fmt::Write as _;
 
 use super::{
-    FlashAttnConfig, TILED_MAX_HD, WGSL_FLASH_HELPERS, check_grid_2d, clamp_hd, emit_load_vec4,
-    scalar_x_prelude, vec4_x_prelude,
+    BwdIn, COOP_PAD as PAD, COOP_SS_ELEMS_PER_SG as SS_ELEMS_PER_SG, COOP_STRIDE_S as STRIDE_S,
+    FlashAttnConfig, assert_coop_bounds, bwd_reads, clamp_hd, clamp_outer_blk, coop_eligible,
+    dispatch_flash_bwd, emit_coop_header, emit_coop_matmul_t, emit_coop_stage_a, emit_load_ls_ds,
+    emit_load_vec4, flash_base_spec, pick_coop_outer,
 };
-use crate::DType;
 use crate::context::GpuContext;
 use crate::error::Result;
-use crate::pipeline::{Access, KernelDef, Params, Spec};
+use crate::pipeline::{Access, KernelDef, Spec};
 
 const INNER: u32 = 32;
-const PAD: u32 = 8;
-const STRIDE_S: u32 = INNER + 4; // 36 f32s (144 B): 16-B aligned for coopStoreT, bank-conflict-free swizzle.
 const STRIDE_P: u32 = INNER + PAD; // 40 f16s (80 B): 16-B aligned for coopLoadT.
-const SS_ELEMS_PER_SG: u32 = 16 * STRIDE_S; // 576 f32s
 const PS_ELEMS_PER_SG: u32 = 16 * STRIDE_P; // 640 f16s
 
 use Access::{Read as R, ReadWrite as RW};
@@ -63,29 +61,12 @@ fn bwd_shared_bytes(outer: u32, hd: u32, with_ld: bool, double_buf: bool) -> u32
 }
 
 pub(super) fn can_use_coop(ctx: &GpuContext, cfg: FlashAttnConfig) -> bool {
-    ctx.tensor_cores()
-        && cfg.dtype == DType::F16
-        && cfg.head_dim >= 16
-        && cfg.head_dim <= TILED_MAX_HD
-        && cfg.head_dim.is_multiple_of(16)
-        && bwd_shared_bytes(16, cfg.head_dim as u32, true, false) <= ctx.caps().max_workgroup_storage
+    coop_eligible(ctx, cfg, bwd_shared_bytes(16, cfg.head_dim as u32, true, false))
 }
 
 fn pick_outer(ctx: &GpuContext, cfg: FlashAttnConfig, n_outer: usize, with_ld: bool) -> u32 {
     let hd = cfg.head_dim as u32;
-    let max_wg = ctx.caps().max_workgroup_storage;
-    let bh = cfg.b * cfg.heads;
-    if n_outer > 32 && bh * n_outer.div_ceil(64) >= 128 && bwd_shared_bytes(64, hd, with_ld, false) <= max_wg
-    {
-        64
-    } else if n_outer > 16
-        && bh * n_outer.div_ceil(32) >= 64
-        && bwd_shared_bytes(32, hd, with_ld, false) <= max_wg
-    {
-        32
-    } else {
-        16
-    }
+    pick_coop_outer(ctx, cfg, n_outer, |b| bwd_shared_bytes(b, hd, with_ld, false))
 }
 
 fn pick_dq_double_buf(ctx: &GpuContext, cfg: FlashAttnConfig, outer: u32) -> bool {
@@ -99,36 +80,17 @@ fn pick_dq_double_buf(ctx: &GpuContext, cfg: FlashAttnConfig, outer: u32) -> boo
         && bwd_shared_bytes(outer, hd, false, true) <= ctx.caps().max_workgroup_storage
 }
 
-fn clamp_outer(spec: &Spec) -> u32 {
-    match spec.get_u32("OUTER", 16) {
-        16 | 32 | 64 => spec.get_u32("OUTER", 16),
-        _ => 16,
+/// Emit `if (all_ok) { ... } else { ... }` over `c in 0..16`, passing `(c, masked)` to `body`.
+fn emit_all_ok_16(s: &mut String, ind: &str, mut body: impl FnMut(&mut String, u32, bool)) {
+    let _ = writeln!(s, "{ind}if (all_ok) {{");
+    for c in 0..16u32 {
+        body(s, c, false);
     }
-}
-
-/// Stage `[rows, hd]` from global memory via `Buf` into persistent `coop_mat16x16<f16, A>` registers `{pfx}_0..`.
-#[allow(clippy::too_many_arguments)]
-fn emit_stage_a(
-    s: &mut String,
-    pfx: &str,
-    rows: u32,
-    hd: u32,
-    threads: u32,
-    stride_d: u32,
-    base_row: &str,
-    limit: &str,
-    load_body: impl Fn(&str, &str) -> String,
-) {
-    emit_load_vec4(s, "  ", rows, hd, threads, stride_d, None, base_row, limit, load_body);
-    let _ = writeln!(s, "  workgroupBarrier();");
-    for kt in 0..(hd / 16) {
-        let _ = writeln!(
-            s,
-            "  let {pfx}_{kt} = coopLoadT<coop_mat16x16<f16, A>>(&Buf[(sg * 16u) * {stride_d}u + {}u], {stride_d}u);",
-            kt * 16
-        );
+    let _ = writeln!(s, "{ind}}} else {{");
+    for c in 0..16u32 {
+        body(s, c, true);
     }
-    let _ = writeln!(s, "  workgroupBarrier();");
+    let _ = writeln!(s, "{ind}}}");
 }
 
 /// Emit register prefetch of `[INNER, hd]` pair into `pa_0..`, `pb_0..` (requires `d4 | threads`).
@@ -178,27 +140,6 @@ fn emit_store_pair_regs(
     }
 }
 
-/// Emit `A_reg @ Buf[slot_expr + b_off]^T` (`16 x 32`) into `Ss[s_base]` (stride `STRIDE_S`) + `subgroupBarrier()`.
-fn emit_matmul_reg_t(s: &mut String, a_pfx: &str, slot_expr: &str, b_off: u32, k_tiles: u32, stride_d: u32) {
-    let _ = writeln!(s, "    {{\n      var c0 = coop_mat16x16<f32, C>(); var c1 = coop_mat16x16<f32, C>();");
-    for kt in 0..k_tiles {
-        let _ = writeln!(
-            s,
-            "      {{\n\
-             \x20       let fb0 = coopLoad<coop_mat16x16<f16, B>>(&Buf[{slot_expr} + {}u], {stride_d}u);\n\
-             \x20       let fb1 = coopLoad<coop_mat16x16<f16, B>>(&Buf[{slot_expr} + {}u], {stride_d}u);\n\
-             \x20       c0 = coopMultiplyAdd({a_pfx}_{kt}, fb0, c0); c1 = coopMultiplyAdd({a_pfx}_{kt}, fb1, c1);\n      }}",
-            b_off + kt * 16,
-            b_off + 16 * stride_d + kt * 16
-        );
-    }
-    let _ = writeln!(
-        s,
-        "      coopStoreT(c0, &Ss[s_base], {STRIDE_S}u); coopStoreT(c1, &Ss[s_base + 16u], {STRIDE_S}u);\n\
-         \x20     subgroupBarrier();\n    }}"
-    );
-}
-
 /// Emit `acc_{dt} += (Ps @ Buf[slot_expr + b_off]) * scale_var` directly into persistent `coop_mat16x16<f32, C>` registers.
 #[allow(clippy::too_many_arguments)]
 fn emit_accum_scaled(
@@ -219,41 +160,35 @@ fn emit_accum_scaled(
     );
     let mut dt = 0u32;
     while dt < k_tiles {
-        if pair_ilp && dt + 1 < k_tiles {
+        let step = if pair_ilp && dt + 1 < k_tiles { 2 } else { 1 };
+        let _ = writeln!(s, "      {{");
+        for k in 0..step {
             let _ = writeln!(
                 s,
-                "      {{\n\
-                 \x20       let fb00 = coopLoadT<coop_mat16x16<f16, B>>(&Buf[{slot_expr} + {}u], {stride_d}u);\n\
-                 \x20       let fb01 = coopLoadT<coop_mat16x16<f16, B>>(&Buf[{slot_expr} + {}u], {stride_d}u);\n\
-                 \x20       var r0 = coopMultiplyAdd(fp0, fb00, coop_mat16x16<f32, C>());\n\
-                 \x20       var r1 = coopMultiplyAdd(fp0, fb01, coop_mat16x16<f32, C>());\n\
-                 \x20       let fb10 = coopLoadT<coop_mat16x16<f16, B>>(&Buf[{slot_expr} + {}u], {stride_d}u);\n\
-                 \x20       let fb11 = coopLoadT<coop_mat16x16<f16, B>>(&Buf[{slot_expr} + {}u], {stride_d}u);\n\
-                 \x20       r0 = coopMultiplyAdd(fp1, fb10, r0); r1 = coopMultiplyAdd(fp1, fb11, r1);\n\
-                 \x20       {acc_pfx}_{dt} = {acc_pfx}_{dt} + r0 * {scale_var};\n\
-                 \x20       {acc_pfx}_{} = {acc_pfx}_{} + r1 * {scale_var};\n      }}",
-                b_off + dt * 16,
-                b_off + (dt + 1) * 16,
-                b_off + 16 * stride_d + dt * 16,
-                b_off + 16 * stride_d + (dt + 1) * 16,
-                dt + 1,
-                dt + 1
+                "        let fb0{k} = coopLoadT<coop_mat16x16<f16, B>>(&Buf[{slot_expr} + {}u], {stride_d}u);",
+                b_off + (dt + k) * 16
             );
-            dt += 2;
-        } else {
-            let _ = writeln!(
-                s,
-                "      {{\n\
-                 \x20       let fb0 = coopLoadT<coop_mat16x16<f16, B>>(&Buf[{slot_expr} + {}u], {stride_d}u);\n\
-                 \x20       let fb1 = coopLoadT<coop_mat16x16<f16, B>>(&Buf[{slot_expr} + {}u], {stride_d}u);\n\
-                 \x20       var r0 = coopMultiplyAdd(fp0, fb0, coop_mat16x16<f32, C>());\n\
-                 \x20       r0 = coopMultiplyAdd(fp1, fb1, r0);\n\
-                 \x20       {acc_pfx}_{dt} = {acc_pfx}_{dt} + r0 * {scale_var};\n      }}",
-                b_off + dt * 16,
-                b_off + 16 * stride_d + dt * 16
-            );
-            dt += 1;
         }
+        for k in 0..step {
+            let _ = writeln!(s, "        var r{k} = coopMultiplyAdd(fp0, fb0{k}, coop_mat16x16<f32, C>());");
+        }
+        for k in 0..step {
+            let _ = writeln!(
+                s,
+                "        let fb1{k} = coopLoadT<coop_mat16x16<f16, B>>(&Buf[{slot_expr} + {}u], {stride_d}u);",
+                b_off + 16 * stride_d + (dt + k) * 16
+            );
+        }
+        for k in 0..step {
+            let _ = writeln!(
+                s,
+                "        r{k} = coopMultiplyAdd(fp1, fb1{k}, r{k});\n        {acc_pfx}_{} = {acc_pfx}_{} + r{k} * {scale_var};",
+                dt + k,
+                dt + k
+            );
+        }
+        let _ = writeln!(s, "      }}");
+        dt += step;
     }
     let _ = writeln!(s, "    }}");
 }
@@ -335,18 +270,17 @@ fn emit_epilogue_vec4(
         }
         let _ = writeln!(s, "    subgroupBarrier();");
         for (row, e) in [("row0", "e0"), ("row1", "e1")] {
-            let _ = writeln!(
-                s,
-                "    if ({row} < {limit}) {{\n\
-                 \x20     let o = {base_v4} + {row} * {d4}u + ec4;\n\
-                 \x20     {out_buf}[o + {}u] = XVOUT(vec4<f32>(Ss[{e}], Ss[{e} + 1u], Ss[{e} + 2u], Ss[{e} + 3u]){mul_s});",
-                dt * 4
-            );
-            if pair {
+            let _ =
+                writeln!(s, "    if ({row} < {limit}) {{\n      let o = {base_v4} + {row} * {d4}u + ec4;");
+            for p in 0..=u32::from(pair) {
+                let s0 = p * 16;
                 let _ = writeln!(
                     s,
-                    "      {out_buf}[o + {}u] = XVOUT(vec4<f32>(Ss[{e} + 16u], Ss[{e} + 17u], Ss[{e} + 18u], Ss[{e} + 19u]){mul_s});",
-                    (dt + 1) * 4
+                    "      {out_buf}[o + {}u] = XVOUT(vec4<f32>(Ss[{e} + {s0}u], Ss[{e} + {}u], Ss[{e} + {}u], Ss[{e} + {}u]){mul_s});",
+                    (dt + p) * 4,
+                    s0 + 1,
+                    s0 + 2,
+                    s0 + 3
                 );
             }
             let _ = writeln!(s, "    }}");
@@ -359,72 +293,65 @@ fn emit_epilogue_vec4(
     let _ = writeln!(s, "  }}");
 }
 
+fn emit_ds_scale_accum(
+    s: &mut String,
+    (slot_expr, acc_pfx, ds_pfx): (&str, &str, &str),
+    (ok_decl, lc_decl): (&str, &str),
+    (k_tiles, stride_d, pair_ilp): (u32, u32, bool),
+    raw_expr: impl Fn(u32) -> String,
+) {
+    let _ = writeln!(s, "    var lm = 0.0; var chk = 0.0;");
+    emit_all_ok_16(s, "    ", |s, c, masked| {
+        let raw = raw_expr(c);
+        let (ok, ds_expr) = if masked { (ok_decl, format!("select(0.0, {raw}, ok)")) } else { ("", raw) };
+        let _ = writeln!(
+            s,
+            "      {{ let col = {c}u ^ shift; {lc_decl}{ok}let ds = {ds_expr}; {ds_pfx}_{c} = ds; let a = abs(ds); lm = max(lm, a); chk += a; }}"
+        );
+    });
+    let _ = writeln!(s, "    var ds_scale: f32 = 1.0;");
+    emit_scale_to_ps(s, "ds_scale", |c| format!("{ds_pfx}_{c}"));
+    emit_accum_scaled(s, slot_expr, 0, acc_pfx, "ds_scale", k_tiles, stride_d, pair_ilp);
+}
+
 fn gen_bwd_dq_coop(spec: &Spec) -> String {
-    let hd = clamp_hd(spec);
-    let br = clamp_outer(spec);
-    let n_sg = br / 16;
+    let (hd, br) = (clamp_hd(spec), clamp_outer_blk(spec, "OUTER"));
+    let (n_sg, k_tiles, d4, stride_d) = (br / 16, hd / 16, hd / 4, hd + PAD);
     let threads = 32 * n_sg;
-    let k_tiles = hd / 16;
-    let d4 = hd / 4;
-    let stride_d = hd + PAD;
-    let causal = spec.get_bool("CAUSAL");
-    let out_bnhd = spec.get_bool("OUT_BNHD");
+    let (causal, out_bnhd) = (spec.get_bool("CAUSAL"), spec.get_bool("OUT_BNHD"));
     let double_buf = spec.get_bool("DOUBLE_BUF")
         && hd <= 64
         && threads.is_multiple_of(d4)
         && (INNER * d4).is_multiple_of(threads);
 
-    let half_buf = INNER * stride_d;
+    let (half_buf, ss_len, ps_len) = (INNER * stride_d, n_sg * SS_ELEMS_PER_SG, n_sg * PS_ELEMS_PER_SG);
     let slot_stride = 2 * half_buf;
     let buf_len = (if double_buf { 4 * INNER } else { 2 * INNER }).max(br) * stride_d;
-    let ss_len = n_sg * SS_ELEMS_PER_SG;
-    let ps_len = n_sg * PS_ELEMS_PER_SG;
     let max_slot = if double_buf { slot_stride } else { 0 };
-    // Condition 2 of `coop::support::experimental_opt_in`: prove every cooperative fragment in bounds.
-    assert!(
-        ((n_sg - 1) * 16) * stride_d + (k_tiles - 1) * 16 + 15 * stride_d + 16 <= buf_len
-            && max_slot + half_buf + 16 * stride_d + (k_tiles - 1) * 16 + 15 * stride_d + 16 <= buf_len
-            && (n_sg - 1) * SS_ELEMS_PER_SG + 16 + 15 * STRIDE_S + 16 <= ss_len
-            && (n_sg - 1) * PS_ELEMS_PER_SG + 16 + 15 * STRIDE_P + 16 <= ps_len,
-        "flash_attn_bwd_dq_coop fragment out of bounds (br={br}, hd={hd}, db={double_buf})"
+    assert_coop_bounds(
+        "flash_attn_bwd_dq_coop",
+        (n_sg, k_tiles, stride_d, STRIDE_P),
+        (max_slot + half_buf, 16),
+        (buf_len, ss_len, ps_len),
+        16,
     );
 
     let mut s = String::with_capacity(8192);
-    s.push_str(&scalar_x_prelude(true));
-    s.push_str(vec4_x_prelude(true));
-    s.push_str(WGSL_FLASH_HELPERS);
-    let _ = writeln!(
-        s,
-        "@group(0) @binding(1) var<storage, read> Q: array<vec4<f16>>;\n\
-         @group(0) @binding(2) var<storage, read> K: array<vec4<f16>>;\n\
-         @group(0) @binding(3) var<storage, read> V: array<vec4<f16>>;\n\
-         @group(0) @binding(4) var<storage, read> DO: array<vec4<f16>>;\n\
-         @group(0) @binding(5) var<storage, read> LSE: array<f32>;\n\
-         @group(0) @binding(6) var<storage, read> D: array<f32>;\n\
-         @group(0) @binding(7) var<storage, read_write> DQ: array<vec4<f16>>;\n\
-         var<workgroup> Buf: array<f16, {buf_len}>;\n\
-         var<workgroup> Ss: array<f32, {ss_len}>;\n\
-         var<workgroup> Ps: array<f16, {ps_len}>;\n\
-         @compute @workgroup_size({threads})\n\
-         fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) tid: u32,\n\
-         \x20       @builtin(subgroup_id) sgid: u32, @builtin(subgroup_invocation_id) lane: u32) {{\n\
-         \x20 let heads = pu(0u); let n_q = pu(1u); let n_kv = pu(2u); let past = pu(3u); let scale = pf(4u);\n\
-         \x20 let no_fma = select(0u, 1u, heads == 0u);\n\
-         \x20 let q0 = wid.x * {br}u; let bh = wid.y; let bi = bh / heads; let hi = bh - bi * heads;\n\
-         \x20 let sg = min(sgid, {}u); let r_loc = lane >> 1u; let half = lane & 1u;\n\
-         \x20 let shift = ((r_loc >> 3u) << 1u) | half;\n\
-         \x20 let q_sg0 = q0 + sg * 16u; let q_row = q_sg0 + r_loc;\n\
-         \x20 let q_base4 = bh * n_q * {d4}u; let kv_base4 = bh * n_kv * {d4}u;\n\
-         \x20 let s_base = sg * {SS_ELEMS_PER_SG}u; let p_base = sg * {PS_ELEMS_PER_SG}u;\n\
-         \x20 let s_row = s_base + r_loc * {STRIDE_S}u + half * 16u;\n\
-         \x20 let p_row = p_base + r_loc * {STRIDE_P}u + half * 16u;",
-        n_sg - 1
+    emit_coop_header(
+        &mut s,
+        true,
+        &bwd_reads("vec4<f16>"),
+        &[("DQ", "vec4<f16>")],
+        (buf_len, ss_len, ps_len),
+        "",
+        (br, hd, STRIDE_P),
+        ("q0", "q_sg0", "q_row"),
     );
 
-    emit_stage_a(&mut s, "fq", br, hd, threads, stride_d, "q0", "n_q", |gr, c4| {
+    emit_coop_stage_a(&mut s, "fq", br, hd, threads, stride_d, "q0", "n_q", |gr, c4| {
         format!("va = Q[q_base4 + {gr} * {d4}u + {c4}];")
     });
-    emit_stage_a(&mut s, "fdo", br, hd, threads, stride_d, "q0", "n_q", |gr, c4| {
+    emit_coop_stage_a(&mut s, "fdo", br, hd, threads, stride_d, "q0", "n_q", |gr, c4| {
         if out_bnhd {
             format!("va = DO[((bi * n_q + {gr}) * heads + hi) * {d4}u + {c4}];")
         } else {
@@ -498,50 +425,30 @@ fn gen_bwd_dq_coop(spec: &Spec) -> String {
     }
 
     let _ = writeln!(s, "    let all_ok = sg_rows_ok && (k0 + 32u <= n_kv){full_causal};");
-    emit_matmul_reg_t(&mut s, "fq", slot_expr, 0, k_tiles, stride_d);
+    emit_coop_matmul_t(&mut s, "fq", slot_expr, 0, k_tiles, stride_d);
     for c in 0..16u32 {
         let _ = writeln!(s, "    var p_{c}: f32;");
     }
-    let _ = writeln!(s, "    if (all_ok) {{");
-    for c in 0..16u32 {
+    let dq_ok =
+        format!("let k_col = k0 + half * 16u + col; let ok = row_ok && (k_col < n_kv){causal_cond}; ");
+    emit_all_ok_16(&mut s, "    ", |s, c, masked| {
+        let (ok_decl, p_expr) =
+            if masked { (dq_ok.as_str(), "select(0.0, exp(sv - l_i), ok)") } else { ("", "exp(sv - l_i)") };
         let _ = writeln!(
             s,
-            "      {{ let sv = bitcast<f32>(bitcast<u32>(Ss[s_row + ({c}u ^ shift)] * scale) | no_fma); p_{c} = exp(sv - l_i); }}"
+            "      {{ let col = {c}u ^ shift; {ok_decl}let sv = bitcast<f32>(bitcast<u32>(Ss[s_row + col] * scale) | no_fma); p_{c} = {p_expr}; }}"
         );
-    }
-    let _ = writeln!(s, "    }} else {{");
-    for c in 0..16u32 {
-        let _ = writeln!(
-            s,
-            "      {{ let col = {c}u ^ shift; let k_col = k0 + half * 16u + col;\n\
-             \x20       let ok = row_ok && (k_col < n_kv){causal_cond};\n\
-             \x20       let sv = bitcast<f32>(bitcast<u32>(Ss[s_row + col] * scale) | no_fma);\n\
-             \x20       p_{c} = select(0.0, exp(sv - l_i), ok); }}"
-        );
-    }
-    let _ = writeln!(s, "    }}\n    subgroupBarrier();");
+    });
+    let _ = writeln!(s, "    subgroupBarrier();");
 
-    emit_matmul_reg_t(&mut s, "fdo", slot_expr, half_buf, k_tiles, stride_d);
-    let _ = writeln!(s, "    var lm = 0.0; var chk = 0.0;\n    if (all_ok) {{");
-    for c in 0..16u32 {
-        let _ = writeln!(
-            s,
-            "      {{ let ds = p_{c} * (Ss[s_row + ({c}u ^ shift)] - d_i); p_{c} = ds; let a = abs(ds); lm = max(lm, a); chk += a; }}"
-        );
-    }
-    let _ = writeln!(s, "    }} else {{");
-    for c in 0..16u32 {
-        let _ = writeln!(
-            s,
-            "      {{ let col = {c}u ^ shift; let k_col = k0 + half * 16u + col;\n\
-             \x20       let ok = row_ok && (k_col < n_kv){causal_cond};\n\
-             \x20       let ds = select(0.0, p_{c} * (Ss[s_row + col] - d_i), ok); p_{c} = ds; let a = abs(ds); lm = max(lm, a); chk += a; }}"
-        );
-    }
-    let _ = writeln!(s, "    }}");
-    let _ = writeln!(s, "    var ds_scale: f32 = 1.0;");
-    emit_scale_to_ps(&mut s, "ds_scale", |c| format!("p_{c}"));
-    emit_accum_scaled(&mut s, slot_expr, 0, "dq", "ds_scale", k_tiles, stride_d, k_tiles <= 4);
+    emit_coop_matmul_t(&mut s, "fdo", slot_expr, half_buf, k_tiles, stride_d);
+    emit_ds_scale_accum(
+        &mut s,
+        (slot_expr, "dq", "p"),
+        (&dq_ok, ""),
+        (k_tiles, stride_d, k_tiles <= 4),
+        |c| format!("p_{c} * (Ss[s_row + col] - d_i)"),
+    );
 
     if double_buf {
         let _ = writeln!(s, "    if (more) {{");
@@ -557,77 +464,49 @@ fn gen_bwd_dq_coop(spec: &Spec) -> String {
 }
 
 fn gen_bwd_dkv_coop(spec: &Spec) -> String {
-    let hd = clamp_hd(spec);
-    let bc = clamp_outer(spec);
-    let n_sg = bc / 16;
+    let (hd, bc) = (clamp_hd(spec), clamp_outer_blk(spec, "OUTER"));
+    let (n_sg, k_tiles, d4, stride_d) = (bc / 16, hd / 16, hd / 4, hd + PAD);
     let threads = 32 * n_sg;
-    let k_tiles = hd / 16;
-    let d4 = hd / 4;
-    let stride_d = hd + PAD;
-    let causal = spec.get_bool("CAUSAL");
-    let out_bnhd = spec.get_bool("OUT_BNHD");
-    let need_dk = spec.get_bool("NEED_DK");
-    let need_dv = spec.get_bool("NEED_DV");
+    let (causal, out_bnhd, need_dk, need_dv) = (
+        spec.get_bool("CAUSAL"),
+        spec.get_bool("OUT_BNHD"),
+        spec.get_bool("NEED_DK"),
+        spec.get_bool("NEED_DV"),
+    );
 
-    let half_buf = INNER * stride_d;
+    let (half_buf, ss_len, ps_len) = (INNER * stride_d, n_sg * SS_ELEMS_PER_SG, n_sg * PS_ELEMS_PER_SG);
     let buf_len = (2 * INNER).max(bc) * stride_d;
-    let ss_len = n_sg * SS_ELEMS_PER_SG;
-    let ps_len = n_sg * PS_ELEMS_PER_SG;
-    // Condition 2 of `coop::support::experimental_opt_in`: prove every cooperative fragment in bounds.
-    assert!(
-        ((n_sg - 1) * 16) * stride_d + (k_tiles - 1) * 16 + 15 * stride_d + 16 <= buf_len
-            && half_buf + 16 * stride_d + (k_tiles - 1) * 16 + 15 * stride_d + 16 <= buf_len
-            && (n_sg - 1) * SS_ELEMS_PER_SG + 16 + 15 * STRIDE_S + 16 <= ss_len
-            && (n_sg - 1) * PS_ELEMS_PER_SG + 16 + 15 * STRIDE_P + 16 <= ps_len,
-        "flash_attn_bwd_dkv_coop fragment out of bounds (bc={bc}, hd={hd})"
+    assert_coop_bounds(
+        "flash_attn_bwd_dkv_coop",
+        (n_sg, k_tiles, stride_d, STRIDE_P),
+        (half_buf, 16),
+        (buf_len, ss_len, ps_len),
+        16,
     );
 
     let mut s = String::with_capacity(8192);
-    s.push_str(&scalar_x_prelude(true));
-    s.push_str(vec4_x_prelude(true));
-    s.push_str(WGSL_FLASH_HELPERS);
-    let _ = writeln!(
-        s,
-        "@group(0) @binding(1) var<storage, read> Q: array<vec4<f16>>;\n\
-         @group(0) @binding(2) var<storage, read> K: array<vec4<f16>>;\n\
-         @group(0) @binding(3) var<storage, read> V: array<vec4<f16>>;\n\
-         @group(0) @binding(4) var<storage, read> DO: array<vec4<f16>>;\n\
-         @group(0) @binding(5) var<storage, read> LSE: array<f32>;\n\
-         @group(0) @binding(6) var<storage, read> D: array<f32>;\n\
-         @group(0) @binding(7) var<storage, read_write> DK: array<vec4<f16>>;\n\
-         @group(0) @binding(8) var<storage, read_write> DV: array<vec4<f16>>;\n\
-         var<workgroup> Buf: array<f16, {buf_len}>;\n\
-         var<workgroup> Ls: array<f32, {INNER}>;\n\
-         var<workgroup> Ds: array<f32, {INNER}>;\n\
-         var<workgroup> Ss: array<f32, {ss_len}>;\n\
-         var<workgroup> Ps: array<f16, {ps_len}>;\n\
-         @compute @workgroup_size({threads})\n\
-         fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) tid: u32,\n\
-         \x20       @builtin(subgroup_id) sgid: u32, @builtin(subgroup_invocation_id) lane: u32) {{\n\
-         \x20 let heads = pu(0u); let n_q = pu(1u); let n_kv = pu(2u); let past = pu(3u); let scale = pf(4u);\n\
-         \x20 let no_fma = select(0u, 1u, heads == 0u);\n\
-         \x20 let k0 = wid.x * {bc}u; let bh = wid.y; let bi = bh / heads; let hi = bh - bi * heads;\n\
-         \x20 let sg = min(sgid, {}u); let r_loc = lane >> 1u; let half = lane & 1u;\n\
-         \x20 let shift = ((r_loc >> 3u) << 1u) | half;\n\
-         \x20 let k_sg0 = k0 + sg * 16u; let k_row = k_sg0 + r_loc;\n\
-         \x20 let sg_k_ok = k_sg0 + 16u <= n_kv;\n\
-         \x20 let q_base4 = bh * n_q * {d4}u; let kv_base4 = bh * n_kv * {d4}u;\n\
-         \x20 let s_base = sg * {SS_ELEMS_PER_SG}u; let p_base = sg * {PS_ELEMS_PER_SG}u;\n\
-         \x20 let s_row = s_base + r_loc * {STRIDE_S}u + half * 16u;\n\
-         \x20 let p_row = p_base + r_loc * {STRIDE_P}u + half * 16u;",
-        n_sg - 1
+    emit_coop_header(
+        &mut s,
+        true,
+        &bwd_reads("vec4<f16>"),
+        &[("DK", "vec4<f16>"), ("DV", "vec4<f16>")],
+        (buf_len, ss_len, ps_len),
+        &format!("var<workgroup> Ls: array<f32, {INNER}>;\nvar<workgroup> Ds: array<f32, {INNER}>;\n"),
+        (bc, hd, STRIDE_P),
+        ("k0", "k_sg0", "k_row"),
     );
+    let _ = writeln!(s, "  let sg_k_ok = k_sg0 + 16u <= n_kv;");
 
     if !need_dk && !need_dv {
         let _ = writeln!(s, "}}");
         return s;
     }
 
-    emit_stage_a(&mut s, "fk", bc, hd, threads, stride_d, "k0", "n_kv", |gk, c4| {
+    emit_coop_stage_a(&mut s, "fk", bc, hd, threads, stride_d, "k0", "n_kv", |gk, c4| {
         format!("va = K[kv_base4 + {gk} * {d4}u + {c4}];")
     });
     if need_dk {
-        emit_stage_a(&mut s, "fv", bc, hd, threads, stride_d, "k0", "n_kv", |gk, c4| {
+        emit_coop_stage_a(&mut s, "fv", bc, hd, threads, stride_d, "k0", "n_kv", |gk, c4| {
             format!("va = V[kv_base4 + {gk} * {d4}u + {c4}];")
         });
         for dt in 0..k_tiles {
@@ -656,115 +535,72 @@ fn gen_bwd_dkv_coop(spec: &Spec) -> String {
             format!("let o = q_base4 + {gq} * {d4}u + {c4}; va = Q[o]; vb = DO[o];")
         }
     });
+    s.push_str(&emit_load_ls_ds(INNER));
     let _ = writeln!(
         s,
-        "    if (tid < {INNER}u) {{\n\
-         \x20     let gq = q0 + tid; var lv = -1e38; var dv_s = 0.0;\n\
-         \x20     if (gq < n_q) {{ lv = LSE[bh * n_q + gq]; dv_s = D[bh * n_q + gq]; }}\n\
-         \x20     Ls[tid] = lv; Ds[tid] = dv_s;\n\
-         \x20   }}\n\
-         \x20   workgroupBarrier();\n\
+        "    workgroupBarrier();\n\
          \x20   let ls_ok = subgroupAll(lse_valid(Ls[lane]));\n\
          \x20   let all_ok = sg_k_ok && (q0 + 32u <= n_q){full_causal} && ls_ok;"
     );
 
-    emit_matmul_reg_t(&mut s, "fk", "0u", 0, k_tiles, stride_d);
+    emit_coop_matmul_t(&mut s, "fk", "0u", 0, k_tiles, stride_d);
+    let p_ind = if need_dv { "      " } else { "    " };
     if need_dv {
         // Scope `p_0..p_15` so only scalar `p_scale` stays live across `dV` and `dP^T`.
         let _ = writeln!(s, "    var p_scale: f32 = 1.0;\n    {{");
-        for c in 0..16u32 {
-            let _ = writeln!(s, "      var p_{c}: f32;");
-        }
-        let _ = writeln!(s, "      var lm = 0.0; var chk = 0.0;\n      if (all_ok) {{");
-        for c in 0..16u32 {
-            let _ = writeln!(
-                s,
-                "        {{ let col = {c}u ^ shift; let lc = half * 16u + col;\n\
-                 \x20         let sv = bitcast<f32>(bitcast<u32>(Ss[s_row + col] * scale) | no_fma);\n\
-                 \x20         let pv = exp(sv - Ls[lc]); p_{c} = pv; lm = max(lm, pv); chk += pv; }}"
-            );
-        }
-        let _ = writeln!(s, "      }} else {{");
-        for c in 0..16u32 {
-            let _ = writeln!(
-                s,
-                "        {{ let col = {c}u ^ shift; let lc = half * 16u + col;\n\
-                 \x20         let q_col = q0 + lc; let l_q = Ls[lc];\n\
-                 \x20         let ok = (k_row < n_kv) && (q_col < n_q) && lse_valid(l_q){causal_cond};\n\
-                 \x20         let sv = bitcast<f32>(bitcast<u32>(Ss[s_row + col] * scale) | no_fma);\n\
-                 \x20         let pv = select(0.0, exp(sv - l_q), ok); p_{c} = pv; lm = max(lm, pv); chk += pv; }}"
-            );
-        }
-        let _ = writeln!(s, "      }}");
+    }
+    for c in 0..16u32 {
+        let _ = writeln!(s, "{p_ind}var p_{c}: f32;");
+    }
+    if need_dv {
+        let _ = writeln!(s, "{p_ind}var lm = 0.0; var chk = 0.0;");
+    }
+    let dkv_ok = format!(
+        "let q_col = q0 + lc; let l_q = Ls[lc]; let ok = (k_row < n_kv) && (q_col < n_q) && lse_valid(l_q){causal_cond}; "
+    );
+    emit_all_ok_16(&mut s, p_ind, |s, c, masked| {
+        let tail = if need_dv { " lm = max(lm, pv); chk += pv;" } else { "" };
+        let (ok_decl, pv_expr) = if masked {
+            (dkv_ok.as_str(), "select(0.0, exp(sv - l_q), ok)")
+        } else {
+            ("", "exp(sv - Ls[lc])")
+        };
+        let _ = writeln!(
+            s,
+            "{p_ind}  {{ let col = {c}u ^ shift; let lc = half * 16u + col; {ok_decl}\
+             let sv = bitcast<f32>(bitcast<u32>(Ss[s_row + col] * scale) | no_fma); let pv = {pv_expr}; p_{c} = pv;{tail} }}"
+        );
+    });
+    if need_dv {
         emit_scale_to_ps(&mut s, "p_scale", |c| format!("p_{c}"));
         let _ = writeln!(s, "    }}");
         emit_accum_scaled(&mut s, "0u", half_buf, "dv", "p_scale", k_tiles, stride_d, k_tiles <= 2);
     } else {
-        for c in 0..16u32 {
-            let _ = writeln!(s, "    var p_{c}: f32;");
-        }
-        let _ = writeln!(s, "    if (all_ok) {{");
-        for c in 0..16u32 {
-            let _ = writeln!(
-                s,
-                "      {{ let col = {c}u ^ shift; let lc = half * 16u + col;\n\
-                 \x20       let sv = bitcast<f32>(bitcast<u32>(Ss[s_row + col] * scale) | no_fma);\n\
-                 \x20       p_{c} = exp(sv - Ls[lc]); }}"
-            );
-        }
-        let _ = writeln!(s, "    }} else {{");
-        for c in 0..16u32 {
-            let _ = writeln!(
-                s,
-                "      {{ let col = {c}u ^ shift; let lc = half * 16u + col;\n\
-                 \x20       let q_col = q0 + lc; let l_q = Ls[lc];\n\
-                 \x20       let ok = (k_row < n_kv) && (q_col < n_q) && lse_valid(l_q){causal_cond};\n\
-                 \x20       let sv = bitcast<f32>(bitcast<u32>(Ss[s_row + col] * scale) | no_fma);\n\
-                 \x20       p_{c} = select(0.0, exp(sv - l_q), ok); }}"
-            );
-        }
-        let _ = writeln!(s, "    }}\n    subgroupBarrier();");
+        let _ = writeln!(s, "    subgroupBarrier();");
     }
 
     if need_dk {
-        emit_matmul_reg_t(&mut s, "fv", "0u", half_buf, k_tiles, stride_d);
+        emit_coop_matmul_t(&mut s, "fv", "0u", half_buf, k_tiles, stride_d);
         let ds_pfx = if reload_p_from_ps { "ds" } else { "p" };
         if reload_p_from_ps {
             for c in 0..16u32 {
                 let _ = writeln!(s, "    var ds_{c}: f32;");
             }
         }
-        let _ = writeln!(s, "    var lm = 0.0; var chk = 0.0;\n    if (all_ok) {{");
-        for c in 0..16u32 {
-            let p_val = if reload_p_from_ps {
-                "(f32(Ps[p_row + col]) * p_scale)".to_string()
-            } else {
-                format!("p_{c}")
-            };
-            let _ = writeln!(
-                s,
-                "      {{ let col = {c}u ^ shift; let lc = half * 16u + col;\n\
-                 \x20       let ds = {p_val} * (Ss[s_row + col] - Ds[lc]); {ds_pfx}_{c} = ds; let a = abs(ds); lm = max(lm, a); chk += a; }}"
-            );
-        }
-        let _ = writeln!(s, "    }} else {{");
-        for c in 0..16u32 {
-            let p_val = if reload_p_from_ps {
-                "(f32(Ps[p_row + col]) * p_scale)".to_string()
-            } else {
-                format!("p_{c}")
-            };
-            let _ = writeln!(
-                s,
-                "      {{ let col = {c}u ^ shift; let lc = half * 16u + col;\n\
-                 \x20       let q_col = q0 + lc; let l_q = Ls[lc];\n\
-                 \x20       let ok = (k_row < n_kv) && (q_col < n_q) && lse_valid(l_q){causal_cond};\n\
-                 \x20       let ds = select(0.0, {p_val} * (Ss[s_row + col] - Ds[lc]), ok); {ds_pfx}_{c} = ds; let a = abs(ds); lm = max(lm, a); chk += a; }}"
-            );
-        }
-        let _ = writeln!(s, "    }}\n    var ds_scale: f32 = 1.0;");
-        emit_scale_to_ps(&mut s, "ds_scale", |c| format!("{ds_pfx}_{c}"));
-        emit_accum_scaled(&mut s, "0u", 0, "dk", "ds_scale", k_tiles, stride_d, k_tiles <= 2);
+        emit_ds_scale_accum(
+            &mut s,
+            ("0u", "dk", ds_pfx),
+            (&dkv_ok, "let lc = half * 16u + col; "),
+            (k_tiles, stride_d, k_tiles <= 2),
+            |c| {
+                let p_val = if reload_p_from_ps {
+                    "(f32(Ps[p_row + col]) * p_scale)".into()
+                } else {
+                    format!("p_{c}")
+                };
+                format!("{p_val} * (Ss[s_row + col] - Ds[lc])")
+            },
+        );
     }
     let _ = writeln!(s, "    workgroupBarrier();\n  }}");
 
@@ -781,63 +617,42 @@ fn gen_bwd_dkv_coop(spec: &Spec) -> String {
     s
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn dispatch_bwd_dq_coop(
     ctx: &GpuContext,
-    q: &wgpu::Buffer,
-    k: &wgpu::Buffer,
-    v: &wgpu::Buffer,
-    grad_o: &wgpu::Buffer,
-    lse: &wgpu::Buffer,
-    d_buf: &wgpu::Buffer,
+    bwd_in: BwdIn<'_>,
     dq: &wgpu::Buffer,
     cfg: FlashAttnConfig,
 ) -> Result<()> {
     let br = pick_outer(ctx, cfg, cfg.n_q, false);
-    let double_buf = pick_dq_double_buf(ctx, cfg, br);
-    let spec = Spec::new()
+    let spec = flash_base_spec(cfg, false)
         .u32("HD", cfg.head_dim as u32)
         .u32("OUTER", br)
-        .bool("DOUBLE_BUF", double_buf)
-        .bool("CAUSAL", cfg.causal)
-        .bool("OUT_BNHD", cfg.out_bnhd)
-        .f16(true)
-        .coop(true)
-        .subgroups(true);
-    let kern = ctx.kernel(&FLASH_BWD_DQ_COOP, spec)?;
-    let p = Params::new().uz(cfg.heads)?.uz(cfg.n_q)?.uz(cfg.n_kv)?.uz(cfg.past_len)?.f(cfg.scale);
-    let grid = check_grid_2d(ctx, cfg.n_q.div_ceil(br as usize), cfg.b * cfg.heads, FLASH_BWD_DQ_COOP.name)?;
-    ctx.dispatch(&kern, &[q, k, v, grad_o, lse, d_buf, dq], &p, grid)
+        .bool("DOUBLE_BUF", pick_dq_double_buf(ctx, cfg, br));
+    dispatch_flash_bwd(ctx, &FLASH_BWD_DQ_COOP, spec, bwd_in, &[dq], cfg, None, cfg.n_q.div_ceil(br as usize))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn dispatch_bwd_dkv_coop(
     ctx: &GpuContext,
-    q: &wgpu::Buffer,
-    k: &wgpu::Buffer,
-    v: &wgpu::Buffer,
-    grad_o: &wgpu::Buffer,
-    lse: &wgpu::Buffer,
-    d_buf: &wgpu::Buffer,
+    bwd_in: BwdIn<'_>,
     dk: Option<&wgpu::Buffer>,
     dv: Option<&wgpu::Buffer>,
     cfg: FlashAttnConfig,
 ) -> Result<()> {
     let bc = pick_outer(ctx, cfg, cfg.n_kv, true);
-    let spec = Spec::new()
+    let spec = flash_base_spec(cfg, false)
         .u32("HD", cfg.head_dim as u32)
         .u32("OUTER", bc)
-        .bool("CAUSAL", cfg.causal)
-        .bool("OUT_BNHD", cfg.out_bnhd)
         .bool("NEED_DK", dk.is_some())
-        .bool("NEED_DV", dv.is_some())
-        .f16(true)
-        .coop(true)
-        .subgroups(true);
-    let kern = ctx.kernel(&FLASH_BWD_DKV_COOP, spec)?;
-    let p = Params::new().uz(cfg.heads)?.uz(cfg.n_q)?.uz(cfg.n_kv)?.uz(cfg.past_len)?.f(cfg.scale);
-    let grid =
-        check_grid_2d(ctx, cfg.n_kv.div_ceil(bc as usize), cfg.b * cfg.heads, FLASH_BWD_DKV_COOP.name)?;
-    let dummy = ctx.dummy();
-    ctx.dispatch(&kern, &[q, k, v, grad_o, lse, d_buf, dk.unwrap_or(dummy), dv.unwrap_or(dummy)], &p, grid)
+        .bool("NEED_DV", dv.is_some());
+    let d = ctx.dummy();
+    dispatch_flash_bwd(
+        ctx,
+        &FLASH_BWD_DKV_COOP,
+        spec,
+        bwd_in,
+        &[dk.unwrap_or(d), dv.unwrap_or(d)],
+        cfg,
+        None,
+        cfg.n_kv.div_ceil(bc as usize),
+    )
 }

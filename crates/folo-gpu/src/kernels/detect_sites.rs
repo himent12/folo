@@ -5,7 +5,7 @@ use super::detect::{CLASS_CHOICE, common_prelude};
 use super::vision::{
     DETECT_STATS_ENTROPY, DETECT_STATS_MOMENTS, detect_record_words, detect_stats_prelude, detect_stats_spec,
 };
-use super::{check_buf, prod};
+use super::{WGSL_MAIN_1D, check_buf, check_storage_slots, prod, push_uz};
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result, shape_err};
@@ -19,9 +19,7 @@ static CLASS: KernelDef = KernelDef::generated("sites_class", &[R, RW, RW, RW, R
 });
 static SCATTER: KernelDef =
     KernelDef::fixed("sites_scatter", &[R, R, RW], include_str!("../shaders/sites_scatter.wgsl"));
-const DECODE_MAIN: &str = "\n@compute @workgroup_size(256)\n\
-fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,\n\
-        @builtin(local_invocation_index) lid: u32) {\n\
+const DECODE_MAIN_BODY: &str = "\
     let i = linear_id(wid, nwg, lid, 256u);\n\
     if (i >= pu(0u)) { return; }\n\
     let cap = pu(1u); let rm = pu(2u);\n\
@@ -41,8 +39,9 @@ fn gen_decode(spec: &Spec, tail: &str) -> String {
     )
 }
 
-static DECODE: KernelDef =
-    KernelDef::generated("sites_decode", &[R, R, R, RW], |spec| gen_decode(spec, DECODE_MAIN));
+static DECODE: KernelDef = KernelDef::generated("sites_decode", &[R, R, R, RW], |spec| {
+    gen_decode(spec, &format!("\n{WGSL_MAIN_1D}{DECODE_MAIN_BODY}"))
+});
 static DECODE_IOU: KernelDef = KernelDef::generated("sites_decode_iou", &[R, R, R, RW, R, R], |spec| {
     gen_decode(spec, &format!("{CLASS_CHOICE}{}", include_str!("../shaders/sites_decode_iou.wgsl")))
 });
@@ -87,9 +86,9 @@ pub fn class_sites(
     }
     let bhw = prod(&[l.b, hw])?;
     let (sites_n, fields_n) = (prod(&[l.b, l.cap + 1])?, prod(&[l.b, l.fcap + 1])?);
-    check_buf(cls, prod(&[bhw, l.nc])?, dtype, "class_sites classes")?;
+    check_buf(cls, prod(&[bhw, l.nc])?, dtype, "class_sites cls")?;
     check_buf(sites, sites_n, DType::F32, "class_sites sites")?;
-    check_buf(recs, prod(&[l.b, 2 * l.cap])?, DType::F32, "class_sites records")?;
+    check_buf(recs, prod(&[l.b, 2 * l.cap])?, DType::F32, "class_sites recs")?;
     check_buf(field, fields_n, DType::F32, "class_sites field")?;
     check_buf(mark, bhw, DType::F32, "class_sites mark")?;
     if (bhw * l.nc).max(sites_n).max(fields_n) > u32::MAX as usize {
@@ -98,11 +97,11 @@ pub fn class_sites(
     if l.b == 0 {
         return Ok(());
     }
-    ctx.clear(sites, 4 * sites_n as u64);
-    ctx.clear(field, 4 * fields_n as u64);
-    ctx.clear(mark, 4 * bhw as u64);
+    for (buf, n) in [(sites, sites_n), (field, fields_n), (mark, bhw)] {
+        ctx.clear(buf, 4 * n as u64);
+    }
     let k = ctx.kernel(&CLASS, Spec::new().f16(dtype == DType::F16))?;
-    let p = Params::new().uz(bhw)?.uz(hw)?.uz(l.nc)?.f(conf).uz(l.w)?.uz(l.h)?.uz(l.cap)?.uz(l.fcap)?;
+    let p = push_uz(Params::new().uz(bhw)?.uz(hw)?.uz(l.nc)?.f(conf), &[l.w, l.h, l.cap, l.fcap])?;
     ctx.dispatch(&k, &[cls, sites, recs, field, mark], &p, ctx.grid_1d(bhw as u64, 256)?)
 }
 
@@ -118,9 +117,9 @@ pub fn scatter_sites(
 ) -> Result<()> {
     check_dtype(ctx, dtype, "scatter_sites")?;
     let (n, dst_n) = (prod(&[b, c, cap])?, prod(&[b, c, hw])?);
-    check_buf(src, n, dtype, "scatter_sites source")?;
+    check_buf(src, n, dtype, "scatter_sites src")?;
     check_buf(sites, prod(&[b, cap + 1])?, DType::F32, "scatter_sites sites")?;
-    check_buf(dst, dst_n, dtype, "scatter_sites target")?;
+    check_buf(dst, dst_n, dtype, "scatter_sites dst")?;
     if n == 0 {
         return Ok(());
     }
@@ -131,7 +130,7 @@ pub fn scatter_sites(
     ctx.dispatch(
         &k,
         &[src, sites, dst],
-        &Params::new().uz(n)?.uz(cap)?.uz(c)?.uz(hw)?,
+        &push_uz(Params::new(), &[n, cap, c, hw])?,
         ctx.grid_1d(n as u64, 256)?,
     )
 }
@@ -194,6 +193,11 @@ fn decode_level_params(
     Ok(Params::new().uz(n)?.uz(cap)?.uz(rm)?.uz(w)?.f(stride).uz(start)?.uz(words)?.u(1 << i))
 }
 
+fn sum_slots(mut caps: impl Iterator<Item = usize>, op: &str) -> Result<usize> {
+    caps.try_fold(0usize, |acc, c| acc.checked_add(c))
+        .ok_or_else(|| GpuError::Limit(format!("{op}: slots overflow")))
+}
+
 /// Decodes every level's candidates into `out` (`u32 [B, HEADER_WORDS + 7·Σ cap]`). Clears `out` first.
 pub fn decode_sites(
     ctx: &GpuContext,
@@ -218,19 +222,16 @@ pub fn decode_sites_with_stats(
     dtype: DType,
     out: &wgpu::Buffer,
 ) -> Result<()> {
-    let slots = levels
-        .iter()
-        .try_fold(0usize, |acc, l| acc.checked_add(l.cap))
-        .ok_or_else(|| GpuError::Limit("decode_sites: slots overflow".into()))?;
+    let slots = sum_slots(levels.iter().map(|l| l.cap), "decode_sites")?;
     let (box_ch, words, total) =
         decode_header(ctx, "decode_sites", (levels.len(), slots, b, rm, stats_mask), dtype, out)?;
     for l in levels {
         if l.cap == 0 || l.w == 0 {
             return Err(shape_err("decode_sites: empty level"));
         }
-        check_buf(l.raw, prod(&[b, box_ch, l.cap])?, dtype, "decode_sites logits")?;
+        check_buf(l.raw, prod(&[b, box_ch, l.cap])?, dtype, "decode_sites raw")?;
         check_buf(l.sites, prod(&[b, l.cap + 1])?, DType::F32, "decode_sites sites")?;
-        check_buf(l.recs, prod(&[b, 2 * l.cap])?, DType::F32, "decode_sites records")?;
+        check_buf(l.recs, prod(&[b, 2 * l.cap])?, DType::F32, "decode_sites recs")?;
     }
     if total.max(prod(&[b, box_ch, slots])?) > u32::MAX as usize {
         return Err(GpuError::Limit("decode_sites: output too large".into()));
@@ -308,16 +309,11 @@ pub fn decode_sites_with_iou_stats(
     out: &wgpu::Buffer,
 ) -> Result<()> {
     let op = "decode_sites_with_iou";
-    if ctx.caps().max_storage_buffers < 6 {
-        return Err(GpuError::Limit(format!("{op} requires at least 6 storage buffers")));
-    }
+    check_storage_slots(ctx, 6, op)?;
     if !iou_alpha.is_finite() || !(0.0..1.0).contains(&iou_alpha) {
         return Err(shape_err(format!("{op}: iou_alpha must be in [0, 1), got {iou_alpha}")));
     }
-    let slots = levels
-        .iter()
-        .try_fold(0usize, |acc, l| acc.checked_add(l.cap))
-        .ok_or_else(|| GpuError::Limit(format!("{op}: slots overflow")))?;
+    let slots = sum_slots(levels.iter().map(|l| l.cap), op)?;
     let (box_ch, words, total) =
         decode_header(ctx, op, (levels.len(), slots, b, rm, stats_mask), dtype, out)?;
     let mut max_idx = total.max(words).max(rm);
@@ -333,11 +329,11 @@ pub fn decode_sites_with_iou_stats(
             prod(&[b, l.cap])?,
             prod(&[b, l.nc, l.hw])?,
         );
-        check_buf(l.raw, raw_n, dtype, "decode_sites_with_iou logits")?;
-        check_buf(l.sites, sites_n, DType::F32, "decode_sites_with_iou sites")?;
-        check_buf(l.recs, recs_n, DType::F32, "decode_sites_with_iou records")?;
-        check_buf(l.iou, iou_n, dtype, "decode_sites_with_iou iou")?;
-        check_buf(l.cls, cls_n, dtype, "decode_sites_with_iou classes")?;
+        check_buf(l.raw, raw_n, dtype, op)?;
+        check_buf(l.sites, sites_n, DType::F32, op)?;
+        check_buf(l.recs, recs_n, DType::F32, op)?;
+        check_buf(l.iou, iou_n, dtype, op)?;
+        check_buf(l.cls, cls_n, dtype, op)?;
         let last_anchor = l
             .start
             .checked_add(l.hw - 1)

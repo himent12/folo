@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::{Mutex, OnceLock};
 
-use super::{check_buf, use_subgroups};
+use super::{check_buf, emit_binds, push_f, use_subgroups, wgsl_sum8, wgsl_tree256_sum};
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result, shape_err};
@@ -50,11 +50,10 @@ fn gen_unscale(spec: &Spec) -> String {
         )
     };
     format!(
-        "@group(0) @binding(1) var<storage, read_write> X: array<{ty}>;\n\
-         @group(0) @binding(2) var<storage, read_write> FLAG: array<atomic<u32>>;\n\
-         @compute @workgroup_size(256)\n\
+        "{}@compute @workgroup_size(256)\n\
          fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_index) lid: u32{extra}) {{\n\
-         \x20 let i = linear_id(wid, nwg, lid, 256u);\n{body}}}\n"
+         \x20 let i = linear_id(wid, nwg, lid, 256u);\n{body}}}\n",
+        emit_binds(&[], &[("X", ty), ("FLAG", "atomic<u32>")]),
     )
 }
 
@@ -91,20 +90,13 @@ fn many_def(kind: u32, j: usize) -> &'static KernelDef {
             4 => (rep(r, j).chain([rw]).collect(), "norm_partials_many", gen_norm_partials_many),
             5 => (rep(r, j).chain([r, rw]).collect(), "norm_partials_many", gen_norm_partials_many),
             6 => (rep(rw, j).chain([r, r]).collect(), "scale_many", gen_scale_many),
-            7 | 8 => {
-                let ns = (kind - 7) as usize;
+            7..=10 => {
+                let (apply, ns) = (kind >= 9, ((kind - 7) % 2) as usize);
+                let (pa, sa, ta) = if apply { (rw, r, r) } else { (r, rw, rw) };
                 (
-                    (0..j).flat_map(|_| [r, r].into_iter().chain(rep(rw, ns))).chain([rw]).collect(),
-                    "optim_cautious_count",
-                    gen_optim_cautious_count,
-                )
-            }
-            9 | 10 => {
-                let ns = (kind - 9) as usize;
-                (
-                    (0..j).flat_map(|_| [rw, r].into_iter().chain(rep(r, ns))).chain([r]).collect(),
-                    "optim_cautious_apply",
-                    gen_optim_cautious_apply,
+                    (0..j).flat_map(|_| [pa, r].into_iter().chain(rep(sa, ns))).chain([ta]).collect(),
+                    if apply { "optim_cautious_apply" } else { "optim_cautious_count" },
+                    if apply { |s| gen_optim_cautious(s, true) } else { |s| gen_optim_cautious(s, false) },
                 )
             }
             ns => (
@@ -162,16 +154,25 @@ fn emit_xs(s: &mut String, j: usize, acc: &str, ty: &str) {
     }
 }
 
-fn many_switch(
-    s: &mut String,
-    j: usize,
-    wg: u32,
-    extra: &str,
-    guard_w: bool,
-    pre: &str,
-    case_body: impl Fn(usize) -> String,
-) {
-    let guard = if guard_w { "  if (w >= pu(2u)) { return; }\n" } else { "" };
+fn emit_optim_pgs(s: &mut String, j: usize, ns: u32, p_acc: &str, s_acc: &str, ty: &str) -> usize {
+    let mut b = 1;
+    for t in 0..j {
+        let _ = writeln!(
+            s,
+            "@group(0) @binding({b}) var<storage, {p_acc}> P{t}: array<{ty}>;\n@group(0) @binding({}) var<storage, read> G{t}: array<{ty}>;",
+            b + 1
+        );
+        b += 2;
+        for k in 0..ns {
+            let _ = writeln!(s, "@group(0) @binding({b}) var<storage, {s_acc}> S{k}_{t}: array<{ty}>;");
+            b += 1;
+        }
+    }
+    b
+}
+
+fn emit_many_hdr(s: &mut String, j: usize, wg: u32, extra: &str, guard_w: Option<u32>) {
+    let guard = guard_w.map_or(String::new(), |u| format!("  if (w >= pu({u}u)) {{ return; }}\n"));
     let _ = write!(
         s,
         "@compute @workgroup_size({wg})\n\
@@ -181,7 +182,20 @@ fn many_switch(
     for t in 1..j {
         let _ = writeln!(s, "  if (w >= pu({}u)) {{ j = {t}u; }}", 16 + t);
     }
-    let _ = writeln!(s, "  let i = (w - pu(16u + j)) * {wg}u + lid;\n{pre}  switch j {{");
+    let _ = writeln!(s, "  let i = (w - pu(16u + j)) * {wg}u + lid;");
+}
+
+fn many_switch(
+    s: &mut String,
+    j: usize,
+    wg: u32,
+    extra: &str,
+    guard_w: bool,
+    pre: &str,
+    case_body: impl Fn(usize) -> String,
+) {
+    emit_many_hdr(s, j, wg, extra, guard_w.then_some(2));
+    let _ = writeln!(s, "{pre}  switch j {{");
     for t in 0..j {
         let _ = writeln!(s, "  case {t}u: {{ if (i < pu({}u)) {{ {} }} }}", 32 + t, case_body(t));
     }
@@ -191,19 +205,7 @@ fn many_switch(
 fn gen_optim_many(spec: &Spec) -> String {
     let (j, ns, mode) = (spec.get_u32("J", 1) as usize, spec.get_u32("NS", 0), spec.get_u32("MODE", 0));
     let mut s = format!("alias V = {};\n", vty(spec.get_bool("VEC4")));
-    let mut b = 1;
-    for t in 0..j {
-        let _ = writeln!(
-            s,
-            "@group(0) @binding({b}) var<storage, read_write> P{t}: array<V>;\n@group(0) @binding({}) var<storage, read> G{t}: array<V>;",
-            b + 1
-        );
-        b += 2;
-        for k in 0..ns {
-            let _ = writeln!(s, "@group(0) @binding({b}) var<storage, read_write> S{k}_{t}: array<V>;");
-            b += 1;
-        }
-    }
+    emit_optim_pgs(&mut s, j, ns, "read_write", "read_write", "V");
     let body: String = match mode {
         0 => "var d = g; if (FLAG) { d = g + pf(3u) * p; } p = p + (-pf(1u)) * d;".into(),
         1 => "var d = g; if (FLAG) { d = g + pf(3u) * p; } let mu = pf(2u); let b = mu * S0_T[i] + d; S0_T[i] = b; if (NESTEROV) { d = d + mu * b; } else { d = b; } p = p + (-pf(1u)) * d;".into(),
@@ -226,127 +228,81 @@ fn gen_optim_many(spec: &Spec) -> String {
     s
 }
 
-fn gen_optim_cautious_count(spec: &Spec) -> String {
-    let (j, ns, decoupled) =
-        (spec.get_u32("J", 1) as usize, spec.get_u32("NS", 0), spec.get_bool("DECOUPLED"));
-    let mut s = String::new();
-    let mut b = 1;
-    for t in 0..j {
-        let _ = writeln!(
-            s,
-            "@group(0) @binding({b}) var<storage, read> P{t}: array<f32>;\n@group(0) @binding({}) var<storage, read> G{t}: array<f32>;",
-            b + 1
-        );
-        b += 2;
-        if ns == 1 {
-            let _ = writeln!(s, "@group(0) @binding({b}) var<storage, read_write> S0_{t}: array<f32>;");
-            b += 1;
-        }
+fn xor_bitcast(vec4: bool, expr: &str) -> String {
+    if vec4 {
+        format!("bitcast<vec4<f32>>(bitcast<vec4<u32>>({expr}) ^ vec4<u32>(pu(0u)))")
+    } else {
+        format!("bitcast<f32>(bitcast<u32>({expr}) ^ pu(0u))")
     }
-    let _ = writeln!(
-        s,
-        "@group(0) @binding({b}) var<storage, read_write> ACTIVE: array<atomic<u32>>;\n\
-         var<workgroup> red_u: array<u32, 256>;\n\
-         @compute @workgroup_size(256)\n\
-         fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {{\n\
-         \x20 let w = wid.y * nwg.x + wid.x; if (w >= pu(0u)) {{ return; }}\n\
-         \x20 var j = 0u;"
-    );
-    for t in 1..j {
-        let _ = writeln!(s, "  if (w >= pu({}u)) {{ j = {t}u; }}", 16 + t);
-    }
-    s.push_str(
-        "  let i = (w - pu(16u + j)) * 256u + lid; var agree_u = 0u;\n\
-         \x20 if (i < pu(32u + j)) {\n\
-         \x20   switch j {\n",
-    );
-    for t in 0..j {
-        let body = if decoupled {
-            if ns == 1 {
-                format!(
-                    "let g = G{t}[i]; let mu = pf(2u); let b = mu * S0_{t}[i] + g; S0_{t}[i] = b; let u = select(b, g + mu * b, NESTEROV); agree_u = select(0u, 1u, (u > 0.0 && g > 0.0) || (u < 0.0 && g < 0.0));"
-                )
-            } else {
-                format!("let g = G{t}[i]; agree_u = select(0u, 1u, g > 0.0 || g < 0.0);")
-            }
-        } else if ns == 1 {
-            format!(
-                "let g = G{t}[i]; var d = g; if (FLAG) {{ d = g + pf(3u) * P{t}[i]; }} let mu = pf(2u); let b = mu * S0_{t}[i] + d; S0_{t}[i] = b; let u = select(b, d + mu * b, NESTEROV); agree_u = select(0u, 1u, (u > 0.0 && d > 0.0) || (u < 0.0 && d < 0.0));"
-            )
-        } else {
-            format!(
-                "let g = G{t}[i]; var d = g; if (FLAG) {{ d = g + pf(3u) * P{t}[i]; }} agree_u = select(0u, 1u, d > 0.0 || d < 0.0);"
-            )
-        };
-        let _ = writeln!(s, "    case {t}u: {{ {body} }}");
-    }
-    s.push_str(
-        "    default: {}\n    }\n  }\n\
-         \x20 red_u[lid] = agree_u;\n\
-         \x20 workgroupBarrier(); for (var h = 128u; h > 0u; h >>= 1u) { if (lid < h) { red_u[lid] += red_u[lid + h]; } workgroupBarrier(); }\n\
-         \x20 if (lid == 0u && red_u[0] != 0u) { atomicAdd(&ACTIVE[pu(4u) + j], red_u[0]); }\n\
-         }\n",
-    );
-    s
 }
 
-fn gen_optim_cautious_apply(spec: &Spec) -> String {
+fn gen_optim_cautious(spec: &Spec, apply: bool) -> String {
     let (j, ns, decoupled) =
         (spec.get_u32("J", 1) as usize, spec.get_u32("NS", 0), spec.get_bool("DECOUPLED"));
+    let (p_acc, s_acc) = if apply { ("read_write", "read") } else { ("read", "read_write") };
     let mut s = String::new();
-    let mut b = 1;
-    for t in 0..j {
-        let _ = writeln!(
-            s,
-            "@group(0) @binding({b}) var<storage, read_write> P{t}: array<f32>;\n@group(0) @binding({}) var<storage, read> G{t}: array<f32>;",
-            b + 1
-        );
-        b += 2;
-        if ns == 1 {
-            let _ = writeln!(s, "@group(0) @binding({b}) var<storage, read> S0_{t}: array<f32>;");
-            b += 1;
-        }
-    }
+    let b = emit_optim_pgs(&mut s, j, ns.min(1), p_acc, s_acc, "f32");
     let _ = writeln!(
         s,
-        "@group(0) @binding({b}) var<storage, read> ACTIVE: array<u32>;\n\
-         fn mask_nan_safe(o: f32, agree: bool, nan: f32) -> f32 {{ let nf = (bitcast<u32>(o) & 0x7f800000u) == 0x7f800000u; return select(select(0.0, nan, nf), o, agree); }}\n\
-         @compute @workgroup_size(256)\n\
-         fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {{\n\
-         \x20 let w = wid.y * nwg.x + wid.x; if (w >= pu(0u)) {{ return; }}\n\
-         \x20 var j = 0u;"
+        "@group(0) @binding({b}) var<storage, {}> ACTIVE: array<{}>;\n{}",
+        if apply { "read" } else { "read_write" },
+        if apply { "u32" } else { "atomic<u32>" },
+        if apply {
+            "fn mask_nan_safe(o: f32, agree: bool, nan: f32) -> f32 { let nf = (bitcast<u32>(o) & 0x7f800000u) == 0x7f800000u; return select(select(0.0, nan, nf), o, agree); }"
+        } else {
+            "var<workgroup> red_u: array<u32, 256>;"
+        }
     );
-    for t in 1..j {
-        let _ = writeln!(s, "  if (w >= pu({}u)) {{ j = {t}u; }}", 16 + t);
-    }
-    s.push_str(
-        "  let i = (w - pu(16u + j)) * 256u + lid; let n = pu(32u + j); if (i >= n) { return; }\n\
-         \x20 let neg_lr = (f32(n) / f32(max(ACTIVE[pu(4u) + j], 1u))) * (-pf(1u));\n\
-         \x20 switch j {\n",
-    );
+    emit_many_hdr(&mut s, j, 256, "", Some(0));
+    s.push_str(if apply {
+        "  let n = pu(32u + j); if (i >= n) { return; }\n\
+         \x20 let neg_lr = (f32(n) / f32(max(ACTIVE[pu(4u) + j], 1u))) * (-pf(1u));\n  switch j {\n"
+    } else {
+        "  var agree_u = 0u;\n  if (i < pu(32u + j)) {\n    switch j {\n"
+    });
+    let g_ref = if decoupled { "g" } else { "d" };
+    let sign_eq = format!("(u > 0.0 && {g_ref} > 0.0) || (u < 0.0 && {g_ref} < 0.0)");
     for t in 0..j {
-        let body = if decoupled {
+        let p_ref = if apply { "p".into() } else { format!("P{t}[i]") };
+        let d_stmt = if decoupled {
+            String::new()
+        } else {
+            format!("var d = g; if (FLAG) {{ d = g + pf(3u) * {p_ref}; }} ")
+        };
+        let body = if apply {
             let u_expr = if ns == 1 {
-                format!("let b = S0_{t}[i]; let u = select(b, g + pf(2u) * b, NESTEROV);")
+                format!("let b = S0_{t}[i]; let u = select(b, {g_ref} + pf(2u) * b, NESTEROV);")
             } else {
-                "let u = g;".into()
+                format!("let u = {g_ref};")
+            };
+            let upd = if decoupled {
+                format!(
+                    "var decay = 0.0; if (FLAG) {{ if (!CAUTIOUS_WD || u_m * p > 0.0) {{ decay = pf(3u) * p; }} }} p = p + u_m * neg_lr; if (FLAG) {{ p = p + (-decay); }} P{t}[i] = p;"
+                )
+            } else {
+                format!("P{t}[i] = p + u_m * neg_lr;")
             };
             format!(
-                "let g = G{t}[i]; var p = P{t}[i]; {u_expr} let u_m = mask_nan_safe(u, (u > 0.0 && g > 0.0) || (u < 0.0 && g < 0.0), pf(5u)); var decay = 0.0; if (FLAG) {{ if (!CAUTIOUS_WD || u_m * p > 0.0) {{ decay = pf(3u) * p; }} }} p = p + u_m * neg_lr; if (FLAG) {{ p = p + (-decay); }} P{t}[i] = p;"
+                "let g = G{t}[i]; var p = P{t}[i]; {d_stmt}{u_expr} let u_m = mask_nan_safe(u, {sign_eq}, pf(5u)); {upd}"
+            )
+        } else if ns == 1 {
+            format!(
+                "let g = G{t}[i]; {d_stmt}let mu = pf(2u); let b = mu * S0_{t}[i] + {g_ref}; S0_{t}[i] = b; let u = select(b, {g_ref} + mu * b, NESTEROV); agree_u = select(0u, 1u, {sign_eq});"
             )
         } else {
-            let u_expr = if ns == 1 {
-                format!("let b = S0_{t}[i]; let u = select(b, d + pf(2u) * b, NESTEROV);")
-            } else {
-                "let u = d;".into()
-            };
-            format!(
-                "let g = G{t}[i]; var p = P{t}[i]; var d = g; if (FLAG) {{ d = g + pf(3u) * p; }} {u_expr} let u_m = mask_nan_safe(u, (u > 0.0 && d > 0.0) || (u < 0.0 && d < 0.0), pf(5u)); P{t}[i] = p + u_m * neg_lr;"
-            )
+            format!("let g = G{t}[i]; {d_stmt}agree_u = select(0u, 1u, {g_ref} > 0.0 || {g_ref} < 0.0);")
         };
         let _ = writeln!(s, "  case {t}u: {{ {body} }}");
     }
-    s.push_str("  default: {}\n  }\n}\n");
+    s.push_str(&if apply {
+        "  default: {}\n  }\n}\n".into()
+    } else {
+        format!(
+            "    default: {{}}\n    }}\n  }}\n  red_u[lid] = agree_u;\n{}\
+             \x20 if (lid == 0u && red_u[0] != 0u) {{ atomicAdd(&ACTIVE[pu(4u) + j], red_u[0]); }}\n}}\n",
+            wgsl_tree256_sum("red_u"),
+        )
+    });
     s
 }
 
@@ -394,14 +350,15 @@ fn gen_norm_partials_many(spec: &Spec) -> String {
     let extra =
         if sg { ", @builtin(subgroup_id) sgid: u32, @builtin(subgroup_invocation_id) lane: u32" } else { "" };
     let term = match (vec4, sq) {
-        (true, true) => {
-            "let h0 = H[0]; let s = bitcast<vec4<f32>>(bitcast<vec4<u32>>(x * h0) ^ vec4<u32>(pu(0u))); let t = s * h0; let q = t * t; v = (q.x + q.y) + (q.z + q.w);"
-        }
-        (true, false) => "let a = abs(x); v = nmax(nmax(a.x, a.y), nmax(a.z, a.w));",
+        (true, true) => format!(
+            "let h0 = H[0]; let s = {}; let t = s * h0; let q = t * t; v = (q.x + q.y) + (q.z + q.w);",
+            xor_bitcast(true, "x * h0")
+        ),
+        (true, false) => "let a = abs(x); v = nmax(nmax(a.x, a.y), nmax(a.z, a.w));".into(),
         (false, true) => {
-            "let h0 = H[0]; let s = bitcast<f32>(bitcast<u32>(x * h0) ^ pu(0u)); let t = s * h0; v = t * t;"
+            format!("let h0 = H[0]; let s = {}; let t = s * h0; v = t * t;", xor_bitcast(false, "x * h0"))
         }
-        (false, false) => "v = abs(x);",
+        (false, false) => "v = abs(x);".into(),
     };
     many_switch(&mut s, j, wg, extra, true, "  var v = 0.0;\n", |t| format!("let x = X{t}[i]; {term}"));
     if sg {
@@ -411,11 +368,10 @@ fn gen_norm_partials_many(spec: &Spec) -> String {
             "  let nan_v = (bitcast<u32>(v) & 0x7fffffffu) > 0x7f800000u; let mask = subgroupBallot(nan_v).x;\n\
              \x20 let r = select(subgroupMax(select(v, 0.0, nan_v)), subgroupShuffle(v, select(0u, firstTrailingBit(mask), mask != 0u)), mask != 0u);\n"
         };
-        let merge = match (sq, vec4) {
+        let sum8 = wgsl_sum8("red");
+        let merge: &str = match (sq, vec4) {
             (true, true) => "red[0] + red[1]",
-            (true, false) => {
-                "((red[0] + red[1]) + (red[2] + red[3])) + ((red[4] + red[5]) + (red[6] + red[7]))"
-            }
+            (true, false) => &sum8,
             (false, true) => "nmax(red[0], red[1])",
             (false, false) => {
                 "nmax(nmax(nmax(red[0], red[1]), nmax(red[2], red[3])), nmax(nmax(red[4], red[5]), nmax(red[6], red[7])))"
@@ -447,11 +403,7 @@ fn gen_scale_many(spec: &Spec) -> String {
         j + 1,
         j + 2
     );
-    let mul = if vec4 {
-        "let y = bitcast<vec4<f32>>(bitcast<vec4<u32>>(X_T[i] * F1[0]) ^ vec4<u32>(pu(0u))); X_T[i] = y * F2[0];"
-    } else {
-        "let y = bitcast<f32>(bitcast<u32>(X_T[i] * F1[0]) ^ pu(0u)); X_T[i] = y * F2[0];"
-    };
+    let mul = format!("let y = {}; X_T[i] = y * F2[0];", xor_bitcast(vec4, "X_T[i] * F1[0]"));
     many_switch(&mut s, j, 256, "", false, "", |t| mul.replace("X_T", &format!("X{t}")));
     s.push_str("}\n");
     s
@@ -596,18 +548,14 @@ fn optimizer_step_cautious_many(
     ctx.clear(active.raw(), (live.len() * 4) as u64);
     for (ci, chunk) in live.chunks(j_max).enumerate() {
         let j = chunk.len();
-        let off = ci * j_max;
-        let ns_vec: Vec<usize> = chunk.iter().map(|it| it.n).collect();
-        let total_wgs: u64 = ns_vec.iter().map(|&n| (n as u64).div_ceil(256)).sum();
-        let wgs_u32 = u32::try_from(total_wgs).map_err(|_| GpuError::Limit("too many elements".into()))?;
-        let (p, wgs) =
-            many_params_wg(Params::new().u(wgs_u32).f(lr).f(mu).f(wd).uz(off)?.f(f32::NAN), &ns_vec, 256)?;
-        debug_assert_eq!(wgs, total_wgs);
+        let mut ns_arr = [0usize; MANY];
+        chunk.iter().enumerate().for_each(|(i, it)| ns_arr[i] = it.n);
+        let wgs_u64: u64 = chunk.iter().map(|it| (it.n as u64).div_ceil(256)).sum();
+        let wgs_u32 = u32::try_from(wgs_u64).map_err(|_| GpuError::Limit("too many elements".into()))?;
+        let base = push_f(Params::new().u(wgs_u32), &[lr, mu, wd]).uz(ci * j_max)?.f(f32::NAN);
+        let (p, wgs) = many_params_wg(base, &ns_arr[..j], 256)?;
         let grid = ctx.grid_1d(wgs * 256, 256)?;
-        let mut bufs = Vec::with_capacity((2 + ns) * j + 1);
-        for it in chunk {
-            bufs.extend([it.p, it.g].into_iter().chain(it.s0));
-        }
+        let mut bufs: Vec<_> = chunk.iter().flat_map(|it| [it.p, it.g].into_iter().chain(it.s0)).collect();
         bufs.push(active.raw());
         let sp_cnt = Spec::new()
             .u32("J", j as u32)
@@ -615,16 +563,11 @@ fn optimizer_step_cautious_many(
             .bool("DECOUPLED", decoupled)
             .bool("FLAG", flag)
             .bool("NESTEROV", nesterov);
-        let k_cnt = ctx.kernel(many_def(7 + ns as u32, j), sp_cnt)?;
+        let (k_cnt, k_app) = (
+            ctx.kernel(many_def(7 + ns as u32, j), sp_cnt.clone())?,
+            ctx.kernel(many_def(9 + ns as u32, j), sp_cnt.bool("CAUTIOUS_WD", cautious_wd))?,
+        );
         ctx.dispatch(&k_cnt, &bufs, &p, grid)?;
-        let sp_app = Spec::new()
-            .u32("J", j as u32)
-            .u32("NS", ns as u32)
-            .bool("DECOUPLED", decoupled)
-            .bool("FLAG", flag)
-            .bool("CAUTIOUS_WD", cautious_wd)
-            .bool("NESTEROV", nesterov);
-        let k_app = ctx.kernel(many_def(9 + ns as u32, j), sp_app)?;
         ctx.dispatch(&k_app, &bufs, &p, grid)?;
     }
     Ok(())
@@ -682,21 +625,18 @@ pub fn norm_partials_many(
                 .bool("VEC4", vec4)
                 .subgroups(sg),
         )?;
-        let groups: usize = chunk.iter().map(|x| x.1.div_ceil(256)).sum();
-        let wg = if vec4 { 64u32 } else { 256u32 };
+        let (groups, wg) =
+            (chunk.iter().map(|x| x.1.div_ceil(256)).sum::<usize>(), if vec4 { 64u32 } else { 256u32 });
         let mut units = [0usize; MANY];
         let mut bufs = [ctx.dummy(); MANY + 2];
         for (i, &(b, n)) in chunk.iter().enumerate() {
-            units[i] = if vec4 { n / 4 } else { n };
-            bufs[i] = b;
+            (units[i], bufs[i]) = (if vec4 { n / 4 } else { n }, b);
         }
         let mut nb = chunk.len();
-        if let Some(hb) = h {
-            bufs[nb] = hb;
+        for b in h.into_iter().chain([part]) {
+            bufs[nb] = b;
             nb += 1;
         }
-        bufs[nb] = part;
-        nb += 1;
         let (p, _) =
             many_params_wg(Params::new().u(0).uz(first)?.uz(groups)?, &units[..chunk.len()], wg as u64)?;
         ctx.dispatch(&k, &bufs[..nb], &p, ctx.grid_1d(groups as u64 * wg as u64, wg)?)?;
@@ -774,10 +714,7 @@ fn update_params(u: &OptimUpdate, momentum_buffer: bool, word0: usize) -> Result
             step_size: ss,
             bc2_sqrt: bc2,
             eps,
-        } => {
-            let p = [decay.unwrap_or(1.0), b1, ob1, b2, ob2, ss, bc2, eps].into_iter().fold(p0, Params::f);
-            (2, decay.is_some(), false, p)
-        }
+        } => (2, decay.is_some(), false, push_f(p0, &[decay.unwrap_or(1.0), b1, ob1, b2, ob2, ss, bc2, eps])),
         OptimUpdate::Axpby { a, b } => (3, false, false, p0.f(a).f(b)),
         OptimUpdate::SgdCautious { .. } | OptimUpdate::SgdDecoupledCautious { .. } => {
             unreachable!("handled by optimizer_step_cautious_many")

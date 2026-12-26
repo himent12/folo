@@ -16,12 +16,11 @@ use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
 use crate::kernels::gemm::check_dtype;
-use crate::kernels::layer_norm::{
-    REDUCE_EXTRA_PORTABLE, REDUCE_EXTRA_SG, check_eps, check_param_buf, check_storage_buf, check_u32_span,
-};
+use crate::kernels::layer_norm::{REDUCE_EXTRA_PORTABLE, REDUCE_EXTRA_SG, check_eps, check_param_buf};
 use crate::kernels::{
-    WGSL_CHAN_MERGE, check_buf, check_storage_slots, emit_binds, prod, scalar_io, use_subgroups,
-    vec_prelude_for, wg256_entry, wg256_reduce_sum_fn,
+    WGSL_CHAN_MERGE, check_storage_bufs, check_storage_slots, check_strided_param_buf, check_u32_span,
+    emit_binds, prod, push_f, push_uz, scalar_io, spec_opt_flags, use_subgroups, vec_prelude_for,
+    wg256_entry, wg256_reduce_sum_fn, wgsl_sh_decls,
 };
 use crate::pipeline::{Access, KernelDef, Params, Spec};
 
@@ -131,10 +130,7 @@ fn gen_adagn_act(spec: &Spec) -> String {
     let chan_sh =
         if cache { "" } else { "var<workgroup> sh_d: array<f32, 256>;\nvar<workgroup> sh_u4: vec4<f32>;\n" };
     format!(
-        "{}{}{}{}{}{}\
-         var<workgroup> sh_a: array<f32, {n}>;\nvar<workgroup> sh_b: array<f32, {n}>;\n\
-         var<workgroup> sh_c: array<f32, {n}>;\nvar<workgroup> sh_u: vec2<f32>;\n\
-         {chan_sh}{}{}{WGSL_CHAN_MERGE}{}{}{}",
+        "{}{}{}{}{}{}{}var<workgroup> sh_u: vec2<f32>;\n{chan_sh}{}{}{WGSL_CHAN_MERGE}{}{}{}",
         vec_prelude_for(spec),
         scalar_io("PG", "PGL", None, half && spec.get_bool("G_F16")),
         scalar_io("PB", "PBL", None, half && spec.get_bool("B_F16")),
@@ -144,49 +140,13 @@ fn gen_adagn_act(spec: &Spec) -> String {
             &[("X", "E"), ("GAMMA", "PG"), ("BETA", "PB"), ("FILM_SCALE", "PFS"), ("FILM_SHIFT", "PFB")],
             &[("Y", "E")],
         ),
+        wgsl_sh_decls(&["sh_a", "sh_b", "sh_c"], "f32", n),
         wg256_reduce_sum_fn("reduce_sum1", "sh_a", sg, true),
         extra,
         gen_reduce_chan_max(cache),
         include_str!("../../shaders/adagn_act.wgsl"),
         wg256_entry("adagn_act_run", sg),
     )
-}
-
-fn check_film_buf(
-    ctx: &GpuContext,
-    film: Option<AdagnFilmBuf<'_>>,
-    batch: usize,
-    channels: usize,
-    x_dtype: DType,
-    op: &'static str,
-) -> Result<()> {
-    let Some(f) = film else { return Ok(()) };
-    match f.dtype {
-        DType::F32 => {}
-        DType::F16 if x_dtype == DType::F16 && ctx.caps().shader_f16 => {}
-        DType::F16 if x_dtype == DType::F16 => return Err(GpuError::Unsupported("f16")),
-        other => {
-            return Err(GpuError::Shape(format!(
-                "{op}: FiLM parameter dtype {other:?} incompatible with activation dtype {x_dtype:?}"
-            )));
-        }
-    }
-    if !f.buf.size().is_multiple_of(4) {
-        return Err(GpuError::Shape(format!(
-            "{op}: FiLM storage buffer size {} must be a multiple of 4 bytes",
-            f.buf.size()
-        )));
-    }
-    if batch > 0 {
-        let last_row = (batch - 1)
-            .checked_mul(f.row_stride)
-            .and_then(|s| s.checked_add(channels))
-            .and_then(|s| s.checked_add(f.offset))
-            .ok_or_else(|| GpuError::Limit(format!("{op}: FiLM buffer span overflows")))?;
-        check_u32_span(last_row, op)?;
-        check_buf(f.buf, last_row, f.dtype, op)?;
-    }
-    Ok(())
 }
 
 /// Single-dispatch fused `GroupNorm + optional AdaGN/FiLM + optional GELU/SiLU` over dense NCHW `[B, C, H, W]`:
@@ -229,12 +189,20 @@ pub fn group_norm_film_act(
     let m = prod(&[cpg, hw])?;
     let ng = prod(&[cfg.batch, cfg.num_groups])?;
     let total = prod(&[ng, m])?;
-    check_storage_buf(x, total, cfg.dtype, OP)?;
-    check_storage_buf(y, total, cfg.dtype, OP)?;
+    check_storage_bufs(&[(x, total, cfg.dtype), (y, total, cfg.dtype)], OP)?;
     check_param_buf(ctx, gamma, cfg.channels, cfg.dtype, OP)?;
     check_param_buf(ctx, beta, cfg.channels, cfg.dtype, OP)?;
-    check_film_buf(ctx, film_scale, cfg.batch, cfg.channels, cfg.dtype, OP)?;
-    check_film_buf(ctx, film_shift, cfg.batch, cfg.channels, cfg.dtype, OP)?;
+    for f in [film_scale, film_shift] {
+        check_strided_param_buf(
+            ctx,
+            f.map(|x| (x.buf, x.dtype, x.offset, x.row_stride)),
+            cfg.batch,
+            cfg.channels,
+            cfg.dtype,
+            false,
+            OP,
+        )?;
+    }
     if total == 0 {
         return Ok(());
     }
@@ -258,48 +226,36 @@ pub fn group_norm_film_act(
     )?;
 
     let cache = units <= ADAGN_CACHE_MAX;
-    let mut spec = Spec::new()
-        .bool("VEC4", vec4)
-        .bool("HW_VEC4", hw_vec4)
-        .bool("CACHE", cache)
-        .bool("HAS_GAMMA", gamma.is_some())
-        .bool("HAS_BETA", beta.is_some())
-        .bool("HAS_FS", film_scale.is_some())
-        .bool("HAS_FB", film_shift.is_some())
-        .u32("ACT", cfg.act.code())
-        .f16(cfg.dtype == DType::F16)
-        .subgroups(use_subgroups(ctx) && cache);
-    if gamma.is_some_and(|(_, dt)| dt == DType::F16) {
-        spec = spec.bool("G_F16", true);
-    }
-    if beta.is_some_and(|(_, dt)| dt == DType::F16) {
-        spec = spec.bool("B_F16", true);
-    }
-    if film_scale.is_some_and(|f| f.dtype == DType::F16) {
-        spec = spec.bool("FS_F16", true);
-    }
-    if film_shift.is_some_and(|f| f.dtype == DType::F16) {
-        spec = spec.bool("FB_F16", true);
-    }
+    let spec = spec_opt_flags(
+        Spec::new()
+            .bool("VEC4", vec4)
+            .bool("HW_VEC4", hw_vec4)
+            .bool("CACHE", cache)
+            .bool("HAS_GAMMA", gamma.is_some())
+            .bool("HAS_BETA", beta.is_some())
+            .bool("HAS_FS", film_scale.is_some())
+            .bool("HAS_FB", film_shift.is_some())
+            .u32("ACT", cfg.act.code())
+            .f16(cfg.dtype == DType::F16)
+            .subgroups(use_subgroups(ctx) && cache),
+        &[
+            ("G_F16", gamma.is_some_and(|(_, dt)| dt == DType::F16)),
+            ("B_F16", beta.is_some_and(|(_, dt)| dt == DType::F16)),
+            ("FS_F16", film_scale.is_some_and(|f| f.dtype == DType::F16)),
+            ("FB_F16", film_shift.is_some_and(|f| f.dtype == DType::F16)),
+        ],
+    );
 
     let k = ctx.kernel(&ADAGN_ACT, spec)?;
     let (fs_off, fs_stride) = film_scale.map_or((0, 0), |f| (f.offset, f.row_stride));
     let (fb_off, fb_stride) = film_shift.map_or((0, 0), |f| (f.offset, f.row_stride));
-    let p = Params::new()
-        .uz(ng)?
-        .uz(units)?
-        .uz(cpg)?
-        .uz(hw_or_hwu)?
-        .uz(cfg.num_groups)?
-        .f((1.0 / m as f64) as f32)
-        .f(cfg.eps)
-        .f(cfg.eps.sqrt())
-        .uz(256 / hw_or_hwu)?
-        .uz(256 % hw_or_hwu)?
-        .uz(fs_off)?
-        .uz(fs_stride)?
-        .uz(fb_off)?
-        .uz(fb_stride)?;
+    let p = push_uz(
+        push_f(
+            push_uz(Params::new(), &[ng, units, cpg, hw_or_hwu, cfg.num_groups])?,
+            &[(1.0 / m as f64) as f32, cfg.eps, cfg.eps.sqrt()],
+        ),
+        &[256 / hw_or_hwu, 256 % hw_or_hwu, fs_off, fs_stride, fb_off, fb_stride],
+    )?;
     let d = ctx.dummy();
     ctx.dispatch(
         &k,
@@ -322,43 +278,35 @@ mod tests {
 
     #[test]
     fn adagn_act_wgsl_is_portable_without_subgroups() {
-        for &f16 in &[false, true] {
-            for &cache in &[true, false] {
-                for &vec4 in &[true, false] {
-                    for &hw_vec4 in &[true, false] {
-                        if hw_vec4 && !vec4 {
-                            continue;
-                        }
-                        for &has_film in &[false, true] {
-                            for act in [AdagnAct::None, AdagnAct::Gelu, AdagnAct::Silu] {
-                                let mut spec = Spec::new()
-                                    .bool("VEC4", vec4)
-                                    .bool("HW_VEC4", hw_vec4)
-                                    .bool("CACHE", cache)
-                                    .flags(&["HAS_GAMMA", "HAS_BETA"], true)
-                                    .bool("HAS_FS", has_film)
-                                    .bool("HAS_FB", has_film)
-                                    .u32("ACT", act.code())
-                                    .f16(f16);
-                                if f16 {
-                                    spec = spec
-                                        .flags(&["G_F16", "B_F16"], true)
-                                        .bool("FS_F16", has_film)
-                                        .bool("FB_F16", has_film);
-                                }
-                                let wgsl_portable = crate::pipeline::portable_wgsl(&ADAGN_ACT, spec.clone());
+        for f16 in [false, true] {
+            for cache in [true, false] {
+                for (vec4, hw_vec4) in [(true, true), (true, false), (false, false)] {
+                    for has_film in [false, true] {
+                        for act in [AdagnAct::None, AdagnAct::Gelu, AdagnAct::Silu] {
+                            let mut spec = Spec::new()
+                                .bool("VEC4", vec4)
+                                .bool("HW_VEC4", hw_vec4)
+                                .bool("CACHE", cache)
+                                .flags(&["HAS_GAMMA", "HAS_BETA"], true)
+                                .flags(&["HAS_FS", "HAS_FB"], has_film)
+                                .u32("ACT", act.code())
+                                .f16(f16);
+                            if f16 {
+                                spec = spec
+                                    .flags(&["G_F16", "B_F16"], true)
+                                    .flags(&["FS_F16", "FB_F16"], has_film);
+                            }
+                            let wgsl_p = crate::pipeline::portable_wgsl(&ADAGN_ACT, spec.clone());
+                            assert!(
+                                wgsl_p.contains("workgroupUniformLoad"),
+                                "adagn_act portable missing uniform load"
+                            );
+                            if cache {
+                                let wgsl_sg = crate::pipeline::render(&ADAGN_ACT, &spec.subgroups(true));
                                 assert!(
-                                    wgsl_portable.contains("workgroupUniformLoad"),
-                                    "adagn_act portable must use workgroupUniformLoad for Naga uniformity"
+                                    wgsl_sg.contains("subgroupAdd")
+                                        && wgsl_sg.contains("workgroupUniformLoad")
                                 );
-                                if cache {
-                                    let wgsl_sg = crate::pipeline::render(&ADAGN_ACT, &spec.subgroups(true));
-                                    assert!(
-                                        wgsl_sg.contains("subgroupAdd")
-                                            && wgsl_sg.contains("workgroupUniformLoad"),
-                                        "adagn_act cached subgroup variant must emit subgroupAdd + workgroupUniformLoad"
-                                    );
-                                }
                             }
                         }
                     }

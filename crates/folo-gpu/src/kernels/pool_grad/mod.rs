@@ -14,12 +14,12 @@ use super::pooling::{
     try_stride1_maxpool,
 };
 use super::reduce::{self, ReduceOp};
-use super::{WGSL_ISNAN1, WGSL_MAIN_1D, check_buf, emit_binds, prod};
+use super::{WGSL_ISNAN1, check_buf, check_bufs, prod, push_uz, wgsl_1d};
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result, shape_err};
 use crate::kernels::gemm::check_dtype;
-use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
+use crate::pipeline::{Access, KernelDef, Params, Spec};
 pub(crate) use max_tiled::pool_tiled_fits;
 use max_tiled::{gen_pool_bw_idx_plane_vec4, gen_pool_bw_idx_tiled, gen_pool_bw_idx_tiled_vec4};
 
@@ -66,23 +66,30 @@ fn gen_pool_2x2_s2_vec4(spec: &Spec) -> String {
     } else {
         "  let in0 = t * (2u * w2) + x2;\n"
     };
-    format!(
-        "{}{WGSL_MAIN_1D}  let i = linear_id(wid, nwg, lid, 256u); if (i >= pu(0u)) {{ return; }}\n\
-         \x20 let w2 = pu(1u); let x2 = i % w2; let t = i / w2;\n{addr}\
-         \x20 let r0 = vec4<f32>(X[in0]); let r1 = vec4<f32>(X[in0 + w2]); let s = pf(2u);\n\
-         \x20 Y[i] = vec2<T>(T(((((0.0 + r0.x) + r0.y) + r1.x) + r1.y) * s), T(((((0.0 + r0.z) + r0.w) + r1.z) + r1.w) * s));\n}}\n",
-        emit_binds(&[("X", "vec4<T>")], &[("Y", "vec2<T>")]),
+    wgsl_1d(
+        &[("X", "vec4<T>")],
+        &[("Y", "vec2<T>")],
+        "",
+        "pu(0u)",
+        &format!(
+            "  let w2 = pu(1u); let x2 = i % w2; let t = i / w2;\n{addr}\
+             \x20 let r0 = vec4<f32>(X[in0]); let r1 = vec4<f32>(X[in0 + w2]); let s = pf(2u);\n\
+             \x20 Y[i] = vec2<T>(T(((((0.0 + r0.x) + r0.y) + r1.x) + r1.y) * s), T(((((0.0 + r0.z) + r0.w) + r1.z) + r1.w) * s));\n"
+        ),
     )
 }
 
 /// Vectorized 2×2 stride-2 `avg_pool2d_backward` for exact 2× input dims and even `ow`.
-const AVG_2X2_S2_BWD_VEC4_SRC: &str = "\
-@group(0) @binding(1) var<storage, read> X: array<vec2<T>>;\n\
-@group(0) @binding(2) var<storage, read_write> Y: array<vec4<T>>;\n\
-@compute @workgroup_size(256) fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {\n\
-  let i = linear_id(wid, nwg, lid, 256u); if (i >= pu(0u)) { return; }\n\
-  let w2 = pu(1u); let v = vec2<f32>(X[i]) * 0.25; let vx = T(0.0 + v.x); let vy = T(0.0 + v.y);\n\
-  let v4 = vec4<T>(vx, vx, vy, vy); let out0 = (i / w2) * (2u * w2) + (i % w2); Y[out0] = v4; Y[out0 + w2] = v4;\n}\n";
+fn gen_avg_2x2_s2_bwd_vec4(_: &Spec) -> String {
+    wgsl_1d(
+        &[("X", "vec2<T>")],
+        &[("Y", "vec4<T>")],
+        "",
+        "pu(0u)",
+        "  let w2 = pu(1u); let v = vec2<f32>(X[i]) * 0.25; let vx = T(0.0 + v.x); let vy = T(0.0 + v.y);\n\
+         \x20 let v4 = vec4<T>(vx, vx, vy, vy); let out0 = (i / w2) * (2u * w2) + (i % w2); Y[out0] = v4; Y[out0 + w2] = v4;\n",
+    )
+}
 
 /// Global average pooling (`1×1`) backward fill: broadcasts `0.0 + X[p] / f32(H * W)` across each plane.
 fn gen_adaptive_gap_bwd(spec: &Spec) -> String {
@@ -91,10 +98,7 @@ fn gen_adaptive_gap_bwd(spec: &Spec) -> String {
     } else {
         ("f32", "0.0 + X[p] / pf(2u)")
     };
-    format!(
-        "{}{WGSL_MAIN_1D}  let i = linear_id(wid, nwg, lid, 256u); if (i >= pu(0u)) {{ return; }}\n  let p = i / pu(1u); Y[i] = {val};\n}}\n",
-        emit_binds(&[("X", "f32")], &[("Y", ty)]),
-    )
+    wgsl_1d(&[("X", "f32")], &[("Y", ty)], "", "pu(0u)", &format!("  let p = i / pu(1u); Y[i] = {val};\n"))
 }
 
 /// Spec: MODE (0 max fwd, 1 max bwd, 2 avg fwd, 3 avg bwd, 4 adaptive fwd, 5 adaptive bwd, 6 upsample bwd).
@@ -122,33 +126,39 @@ fn gen_pool(spec: &Spec) -> String {
         (1, _, _, true) => return gen_pool_bw_idx_tiled(),
         _ => {}
     }
-    let binds = match mode {
-        0 => emit_binds(&[("X", "T")], &[("Y", "T"), ("YI", "u32")]),
-        1 => emit_binds(&[("X", "T"), ("IDX", "u32")], &[("Y", "T")]),
-        2 | 3 | 6 => emit_binds(&[("X", "T")], &[("Y", "T")]),
-        _ => emit_binds(&[("X", "f32")], &[("Y", "f32")]),
+    let (reads, rws) = match mode {
+        0 => (&[("X", "T")][..], &[("Y", "T"), ("YI", "u32")][..]),
+        1 => (&[("X", "T"), ("IDX", "u32")][..], &[("Y", "T")][..]),
+        2 | 3 | 6 => (&[("X", "T")][..], &[("Y", "T")][..]),
+        _ => (&[("X", "f32")][..], &[("Y", "f32")][..]),
     };
     let body = match mode {
         0 | 2 | 4 => {
             let rest = match mode {
-                0 => {
-                    "  let y0 = i32(oy * sh) - i32(ph); let x0 = i32(ox * sw) - i32(pw); var best = pf(11u); var bi = -1;\n\
-                      \x20 for (var ky = 0u; ky < kh; ky++) { let yy = y0 + i32(ky); if (yy < 0 || yy >= i32(h)) { continue; }\n\
-                      \x20   for (var kx = 0u; kx < kw; kx++) { let xx = x0 + i32(kx); if (xx < 0 || xx >= i32(w)) { continue; }\n\
-                      \x20     let at = yy * i32(w) + xx; let v = f32(X[base + u32(at)]); if (v > best || bi < 0 || (isnan1(v) && !isnan1(best))) { best = v; bi = at; } } }\n\
-                      \x20 Y[i] = T(best); YI[2u * i] = u32(max(bi, 0)); YI[2u * i + 1u] = 0u;\n"
+                0 | 2 => {
+                    let (init, inner, store) = if mode == 0 {
+                        (
+                            "var best = pf(11u); var bi = -1;",
+                            "let at = yy * i32(w) + xx; let v = f32(X[base + u32(at)]); if (v > best || bi < 0 || (isnan1(v) && !isnan1(best))) { best = v; bi = at; }",
+                            "Y[i] = T(best); YI[2u * i] = u32(max(bi, 0)); YI[2u * i + 1u] = 0u;",
+                        )
+                    } else {
+                        (
+                            "var acc = 0.0;",
+                            "acc += f32(X[base + u32(yy) * w + u32(xx)]);",
+                            "Y[i] = T(acc * (1.0 / f32(kh * kw)));",
+                        )
+                    };
+                    format!(
+                        "  let y0 = i32(oy * sh) - i32(ph); let x0 = i32(ox * sw) - i32(pw); {init}\n\
+                         \x20 for (var ky = 0u; ky < kh; ky++) {{ let yy = y0 + i32(ky); if (yy < 0 || yy >= i32(h)) {{ continue; }}\n\
+                         \x20   for (var kx = 0u; kx < kw; kx++) {{ let xx = x0 + i32(kx); if (xx < 0 || xx >= i32(w)) {{ continue; }} {inner} }} }}\n  {store}\n"
+                    )
                 }
-                2 => {
-                    "  let y0 = i32(oy * sh) - i32(ph); let x0 = i32(ox * sw) - i32(pw); var acc = 0.0;\n\
-                      \x20 for (var ky = 0u; ky < kh; ky++) { let yy = y0 + i32(ky); if (yy < 0 || yy >= i32(h)) { continue; }\n\
-                      \x20   for (var kx = 0u; kx < kw; kx++) { let xx = x0 + i32(kx); if (xx < 0 || xx >= i32(w)) { continue; } acc += f32(X[base + u32(yy) * w + u32(xx)]); } }\n\
-                      \x20 Y[i] = T(acc * (1.0 / f32(kh * kw)));\n"
-                }
-                _ => {
-                    "  let ya = astart(oy, h, oh); let yb = aend(oy, h, oh); let xa = astart(ox, w, ow); let xb = aend(ox, w, ow); var acc = 0.0;\n\
+                _ => "  let ya = astart(oy, h, oh); let yb = aend(oy, h, oh); let xa = astart(ox, w, ow); let xb = aend(ox, w, ow); var acc = 0.0;\n\
                       \x20 for (var yy = ya; yy < yb; yy++) { for (var xx = xa; xx < xb; xx++) { acc += X[base + yy * w + xx]; } }\n\
                       \x20 Y[i] = acc / f32((yb - ya) * (xb - xa));\n"
-                }
+                    .into(),
             };
             format!(
                 "  let ox = i % ow; let t = i / ow; let oy = t % oh; let base = (t / oh) * h * w;\n{rest}"
@@ -156,18 +166,18 @@ fn gen_pool(spec: &Spec) -> String {
         }
         _ => {
             let rest = match mode {
-                1 => {
-                    "  let own = iy * w + ix; let yb = last_out(iy, sh, ph, oh); let xb = last_out(ix, sw, pw, ow);\n\
-                      \x20 for (var oy = i32(first_out(iy, kh, sh, ph)); oy <= yb; oy++) { for (var ox = i32(first_out(ix, kw, sw, pw)); ox <= xb; ox++) {\n\
-                      \x20   let o = gbase + u32(oy) * ow + u32(ox); if (IDX[2u * o] == own) { acc += f32(X[o]); } } }\n"
+                1 | 3 => {
+                    let (pre, inner) = if mode == 1 {
+                        ("let own = iy * w + ix; ", "let o = gbase + u32(oy) * ow + u32(ox); if (IDX[2u * o] == own) { acc += f32(X[o]); }")
+                    } else {
+                        ("let inv = 1.0 / f32(kh * kw); ", "acc += f32(X[gbase + u32(oy) * ow + u32(ox)]) * inv;")
+                    };
+                    format!(
+                        "  {pre}let yb = last_out(iy, sh, ph, oh); let xb = last_out(ix, sw, pw, ow);\n\
+                         \x20 for (var oy = i32(first_out(iy, kh, sh, ph)); oy <= yb; oy++) {{ for (var ox = i32(first_out(ix, kw, sw, pw)); ox <= xb; ox++) {{ {inner} }} }}\n"
+                    )
                 }
-                3 => {
-                    "  let yb = last_out(iy, sh, ph, oh); let xb = last_out(ix, sw, pw, ow); let inv = 1.0 / f32(kh * kw);\n\
-                      \x20 for (var oy = i32(first_out(iy, kh, sh, ph)); oy <= yb; oy++) { for (var ox = i32(first_out(ix, kw, sw, pw)); ox <= xb; ox++) {\n\
-                      \x20   acc += f32(X[gbase + u32(oy) * ow + u32(ox)]) * inv; } }\n"
-                }
-                5 => {
-                    "  var ya = (iy * oh) / h; var yb = ya;\n\
+                5 => "  var ya = (iy * oh) / h; var yb = ya;\n\
                       \x20 loop { if (ya == 0u || aend(ya - 1u, h, oh) <= iy) { break; } ya -= 1u; }\n\
                       \x20 loop { if (yb + 1u >= oh || astart(yb + 1u, h, oh) > iy) { break; } yb += 1u; }\n\
                       \x20 var xa = (ix * ow) / w; var xb = xa;\n\
@@ -175,36 +185,35 @@ fn gen_pool(spec: &Spec) -> String {
                       \x20 loop { if (xb + 1u >= ow || astart(xb + 1u, w, ow) > ix) { break; } xb += 1u; }\n\
                       \x20 for (var oy = ya; oy <= yb; oy++) { let ny = aend(oy, h, oh) - astart(oy, h, oh);\n\
                       \x20   for (var ox = xa; ox <= xb; ox++) { acc += X[gbase + oy * ow + ox] / f32(ny * (aend(ox, w, ow) - astart(ox, w, ow))); } }\n"
-                }
-                _ => {
-                    "  for (var a = 0u; a < kh; a++) { for (var b = 0u; b < kw; b++) { acc += f32(X[gbase + (iy * kh + a) * ow + ix * kw + b]); } }\n"
-                }
+                    .into(),
+                _ => "  for (var a = 0u; a < kh; a++) { for (var b = 0u; b < kw; b++) { acc += f32(X[gbase + (iy * kh + a) * ow + ix * kw + b]); } }\n"
+                    .into(),
             };
             format!(
                 "  let ix = i % w; let t = i / w; let iy = t % h; let gbase = (t / h) * oh * ow; var acc = 0.0;\n{rest}  Y[i] = T(acc);\n"
             )
         }
     };
-    format!(
-        "{binds}{WGSL_ISNAN1}{COMMON}{WGSL_MAIN_1D}\
-         \x20 let i = linear_id(wid, nwg, lid, 256u); if (i >= pu(0u)) {{ return; }}\n\
-         \x20 let h = pu(1u); let w = pu(2u); let oh = pu(3u); let ow = pu(4u); let kh = pu(5u); let kw = pu(6u);\n\
-         \x20 let sh = pu(7u); let sw = pu(8u); let ph = pu(9u); let pw = pu(10u);\n{body}}}\n"
+    wgsl_1d(
+        reads,
+        rws,
+        &format!("{WGSL_ISNAN1}{COMMON}"),
+        "pu(0u)",
+        &format!(
+            "  let h = pu(1u); let w = pu(2u); let oh = pu(3u); let ow = pu(4u); let kh = pu(5u); let kw = pu(6u);\n\
+             \x20 let sh = pu(7u); let sw = pu(8u); let ph = pu(9u); let pw = pu(10u);\n{body}"
+        ),
     )
 }
 
 use Access::{Read as R, ReadWrite as RW};
-macro_rules! pdef {
-    ($id:ident, $name:literal, $st:expr, $src:expr) => {
-        static $id: KernelDef = KernelDef { name: $name, storage: $st, source: $src };
-    };
-}
-pdef!(POOL_IDX, "pool_idx", &[R, RW, RW], Source::Generated(gen_pool));
-pdef!(POOL_BW_IDX, "pool_bw_idx", &[R, R, RW], Source::Generated(gen_pool));
-pdef!(POOL, "pool", &[R, RW], Source::Generated(gen_pool));
-pdef!(POOL_2X2_S2_VEC4, "pool_2x2_s2_vec4", &[R, RW], Source::Generated(gen_pool_2x2_s2_vec4));
-pdef!(AVG_2X2_S2_BWD_VEC4, "avg_2x2_s2_bwd_vec4", &[R, RW], Source::Static(AVG_2X2_S2_BWD_VEC4_SRC));
-pdef!(ADAPTIVE_GAP_BWD, "adaptive_gap_bwd", &[R, RW], Source::Generated(gen_adaptive_gap_bwd));
+static POOL_IDX: KernelDef = KernelDef::generated("pool_idx", &[R, RW, RW], gen_pool);
+static POOL_BW_IDX: KernelDef = KernelDef::generated("pool_bw_idx", &[R, R, RW], gen_pool);
+static POOL: KernelDef = KernelDef::generated("pool", &[R, RW], gen_pool);
+static POOL_2X2_S2_VEC4: KernelDef = KernelDef::generated("pool_2x2_s2_vec4", &[R, RW], gen_pool_2x2_s2_vec4);
+static AVG_2X2_S2_BWD_VEC4: KernelDef =
+    KernelDef::generated("avg_2x2_s2_bwd_vec4", &[R, RW], gen_avg_2x2_s2_bwd_vec4);
+static ADAPTIVE_GAP_BWD: KernelDef = KernelDef::generated("adaptive_gap_bwd", &[R, RW], gen_adaptive_gap_bwd);
 
 #[allow(clippy::too_many_arguments)]
 fn launch(
@@ -223,10 +232,10 @@ fn launch(
         return Ok(());
     }
     let k = ctx.kernel(def, Spec::new().u32("MODE", mode).f16(half))?;
-    let mut p = Params::new();
-    for v in [threads, h, w, oh, ow, kernel.0, kernel.1, stride.0, stride.1, pad.0, pad.1] {
-        p = p.uz(v)?;
-    }
+    let p = push_uz(
+        Params::new(),
+        &[threads, h, w, oh, ow, kernel.0, kernel.1, stride.0, stride.1, pad.0, pad.1],
+    )?;
     ctx.dispatch(&k, bufs, &p.f(f32::NEG_INFINITY), ctx.grid_1d(threads as u64, 256)?)
 }
 
@@ -253,14 +262,11 @@ fn max_pool_impl(
     let (oh, ow) = win.output(h, w)?;
     let (in_e, out_e) = (prod(&[planes, h, w])?, prod(&[planes, oh, ow])?);
     let (b0, b1, b2) = (bufs[0], bufs[1], bufs[2]);
+    let idx_e = prod(&[out_e, 2])?;
     if bwd {
-        check_buf(b0, out_e, dtype, "max_pool2d_backward grad")?;
-        check_buf(b1, prod(&[out_e, 2])?, DType::F32, "max_pool2d_backward indices")?;
-        check_buf(b2, in_e, dtype, "max_pool2d_backward output")?;
+        check_bufs(&[(b0, out_e, dtype), (b1, idx_e, DType::F32), (b2, in_e, dtype)], op)?;
     } else {
-        check_buf(b0, in_e, dtype, "max_pool2d input")?;
-        check_buf(b1, out_e, dtype, "max_pool2d output")?;
-        check_buf(b2, prod(&[out_e, 2])?, DType::F32, "max_pool2d indices")?;
+        check_bufs(&[(b0, in_e, dtype), (b1, out_e, dtype), (b2, idx_e, DType::F32)], op)?;
     }
     let threads = if bwd { in_e } else { out_e };
     if threads == 0 {
@@ -331,10 +337,10 @@ fn dispatch_2x2_s2_vec4(
     strided: Option<(usize, usize, usize)>,
 ) -> Result<()> {
     let mut spec = Spec::new().f16(half);
-    let mut p = Params::new().uz(units)?.uz(w2)?.f(scale);
+    let mut p = push_uz(Params::new(), &[units, w2])?.f(scale);
     if let Some((x_off, x_ns, ch_rows)) = strided {
         spec = spec.bool("STRIDED", true);
-        p = p.uz(x_off)?.uz(x_ns)?.uz(ch_rows)?;
+        p = push_uz(p, &[x_off, x_ns, ch_rows])?;
     }
     let k = ctx.kernel(&POOL_2X2_S2_VEC4, spec)?;
     ctx.dispatch(&k, &[src, dst], &p, ctx.grid_1d(units as u64, 256)?)
@@ -352,10 +358,8 @@ pub fn avg_pool2d(
 ) -> Result<(usize, usize)> {
     check_dtype(ctx, dtype, "avg_pool2d")?;
     let (oh, ow) = win.output(h, w)?;
-    let in_elems = prod(&[planes, h, w])?;
-    let n = prod(&[planes, oh, ow])?;
-    check_buf(x, in_elems, dtype, "avg_pool2d input")?;
-    check_buf(y, n, dtype, "avg_pool2d output")?;
+    let (in_elems, n) = (prod(&[planes, h, w])?, prod(&[planes, oh, ow])?);
+    check_bufs(&[(x, in_elems, dtype), (y, n, dtype)], "avg_pool2d")?;
     if n == 0 {
         return Ok((oh, ow));
     }
@@ -385,9 +389,8 @@ pub fn avg_pool2d_backward(
 ) -> Result<()> {
     check_dtype(ctx, dtype, "avg_pool2d_backward")?;
     let (oh, ow) = win.output(h, w)?;
-    check_buf(g, prod(&[planes, oh, ow])?, dtype, "avg_pool2d_backward grad")?;
-    let total = prod(&[planes, h, w])?;
-    check_buf(gx, total, dtype, "avg_pool2d_backward output")?;
+    let (out_e, total) = (prod(&[planes, oh, ow])?, prod(&[planes, h, w])?);
+    check_bufs(&[(g, out_e, dtype), (gx, total, dtype)], "avg_pool2d_backward")?;
     if total == 0 {
         return Ok(());
     }
@@ -433,10 +436,8 @@ pub fn adaptive_avg_pool2d(
     (oh, ow): (usize, usize),
 ) -> Result<()> {
     check_adaptive((h, w), (oh, ow), "adaptive_avg_pool2d")?;
-    let in_elems = prod(&[planes, h, w])?;
-    let n = prod(&[planes, oh, ow])?;
-    check_buf(x, in_elems, DType::F32, "adaptive_avg_pool2d input")?;
-    check_buf(y, n, DType::F32, "adaptive_avg_pool2d output")?;
+    let (in_elems, n) = (prod(&[planes, h, w])?, prod(&[planes, oh, ow])?);
+    check_bufs(&[(x, in_elems, DType::F32), (y, n, DType::F32)], "adaptive_avg_pool2d")?;
     if n == 0 {
         return Ok(());
     }
@@ -455,9 +456,8 @@ pub fn adaptive_avg_pool2d_backward(
     (oh, ow): (usize, usize),
 ) -> Result<()> {
     check_adaptive((h, w), (oh, ow), "adaptive_avg_pool2d_backward")?;
-    check_buf(g, prod(&[planes, oh, ow])?, DType::F32, "adaptive_avg_pool2d_backward grad")?;
-    let total = prod(&[planes, h, w])?;
-    check_buf(gx, total, DType::F32, "adaptive_avg_pool2d_backward output")?;
+    let (out_e, total) = (prod(&[planes, oh, ow])?, prod(&[planes, h, w])?);
+    check_bufs(&[(g, out_e, DType::F32), (gx, total, DType::F32)], "adaptive_avg_pool2d_backward")?;
     if total == 0 {
         return Ok(());
     }
@@ -486,10 +486,8 @@ pub fn upsample_nearest2d_backward(
 ) -> Result<()> {
     check_dtype(ctx, dtype, "upsample_nearest2d_backward")?;
     let (oh, ow) = (prod(&[h, sh])?, prod(&[w, sw])?);
-    let in_elems = prod(&[planes, oh, ow])?;
-    check_buf(g, in_elems, dtype, "upsample_backward grad")?;
-    let total = prod(&[planes, h, w])?;
-    check_buf(gx, total, dtype, "upsample_backward output")?;
+    let (in_elems, total) = (prod(&[planes, oh, ow])?, prod(&[planes, h, w])?);
+    check_bufs(&[(g, in_elems, dtype), (gx, total, dtype)], "upsample_backward")?;
     if total == 0 {
         return Ok(());
     }

@@ -2,12 +2,14 @@
 //! buffers. [`crate::detect`] wraps them for folo-core tensors.
 
 use super::strided::FN_F16_DECODE;
-use super::{check_buf, prod, use_subgroups};
+use super::{check_buf, check_bufs, prod, push_f, push_uz, use_subgroups, wgsl_sum8};
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result, shape_err};
 use crate::kernels::gemm::check_dtype;
-use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
+use crate::pipeline::{Access, KernelDef, Params, Spec};
+
+use Access::{Read as R, ReadWrite as RW};
 
 const COMMON: &str = include_str!("../shaders/detect_common.wgsl");
 /// Shared first-maximum selection, for kernels that bind a class tensor named `CLS`.
@@ -22,10 +24,6 @@ pub(crate) fn v_k() -> f32 {
 pub(crate) fn common_prelude(extra: &str) -> String {
     let vk = v_k();
     format!("const V_K: f32 = {vk:?}f;\n{extra}{COMMON}")
-}
-
-fn tree8(a: &str) -> String {
-    format!("(({a}[0] + {a}[1]) + ({a}[2] + {a}[3])) + (({a}[4] + {a}[5]) + ({a}[6] + {a}[7]))")
 }
 
 fn wg256_reduce(
@@ -52,7 +50,7 @@ fn gen_bce_fwd(spec: &Spec) -> String {
     let sg_body = format!(
         "  if (subgroupAny(r.y != 0.0) && lane == 0u) {{ atomicOr(&MISC[0], 1u); }} let r_sg = subgroupAdd(r.x); if (lane == 0u) {{ ACC[min(sgid, 7u)] = r_sg; }} workgroupBarrier();\n\
          \x20 if (lid == 0u) {{ PART[wid.y * pu(2u) + wid.x] = {}; }}\n",
-        tree8("ACC")
+        wgsl_sum8("ACC")
     );
     let port_body = "  if (r.y != 0.0) { atomicOr(&MISC[0], 1u); } ACC[lid] = r.x; workgroupBarrier();\n\
         \x20 for (var step = 128u; step > 0u; step >>= 1u) { if (lid < step) { ACC[lid] += ACC[lid + step]; } workgroupBarrier(); }\n\
@@ -74,9 +72,9 @@ fn gen_combine(spec: &Spec) -> String {
          \x20 let sg = min(sgid, 7u); if (lane == 0u) {{ S[sg] = s_sg; NF[sg] = nf_sg; OT[sg] = ot; CRPS[sg] = crps_sg; }} workgroupBarrier();\n\
          \x20 if (lid == 0u) {{ var ot_sum = vec2<f32>(0.0, 0.0); if (dfl_ot_w > 0.0) {{ ot_sum = add_split(add_split(add_split(OT[0], OT[1]), add_split(OT[2], OT[3])), add_split(add_split(OT[4], OT[5]), add_split(OT[6], OT[7]))); }}\n\
          \x20   det_combine_finish({}, {}, ot_sum, {}, dfl_ot_w, dfl_crps_w); }}\n",
-        tree8("S"),
-        tree8("NF"),
-        tree8("CRPS")
+        wgsl_sum8("S"),
+        wgsl_sum8("NF"),
+        wgsl_sum8("CRPS")
     );
     let port_body = "  S[lid] = t.s; NF[lid] = t.nf; OT[lid] = t.ot; CRPS[lid] = t.crps; workgroupBarrier();\n\
         \x20 for (var step = 128u; step > 0u; step >>= 1u) { if (lid < step) { S[lid] += S[lid + step]; NF[lid] += NF[lid + step]; if (dfl_ot_w > 0.0) { OT[lid] = add_split(OT[lid], OT[lid + step]); } if (dfl_crps_w > 0.0) { CRPS[lid] += CRPS[lid + step]; } } workgroupBarrier(); }\n\
@@ -91,14 +89,8 @@ fn gen_combine(spec: &Spec) -> String {
     )
 }
 
-macro_rules! detect_kernel {
-    ($id:ident, $name:literal, $file:literal, [$($acc:ident),*]) => {
-        static $id: KernelDef = KernelDef {
-            name: $name,
-            storage: &[$(Access::$acc),*],
-            source: Source::Generated(|_| format!("{}{}", common_prelude(""), include_str!(concat!("../shaders/", $file)))),
-        };
-    };
+fn gen_common(src: &'static str) -> String {
+    format!("{}{src}", common_prelude(""))
 }
 
 fn preprocess_flags(tmpl: &str, eval: impl Fn(&str) -> bool) -> String {
@@ -124,61 +116,28 @@ fn preprocess_flags(tmpl: &str, eval: impl Fn(&str) -> bool) -> String {
     out
 }
 
-fn gen_topk(spec: &Spec) -> String {
-    let has_stal = spec.get_bool("HAS_STAL");
-    preprocess_flags(include_str!("../shaders/tal_topk.wgsl"), |tag| match tag {
-        "HAS_STAL" => has_stal,
-        other => panic!("tal_topk.wgsl: unknown @if flag `{other}`"),
+fn gen_flagged(tmpl: &str, spec: &Spec, allowed: &[&str]) -> String {
+    preprocess_flags(tmpl, |tag| {
+        assert!(allowed.contains(&tag), "unknown @if flag `{tag}`");
+        spec.get_bool(tag)
     })
 }
 
-fn gen_targets(spec: &Spec) -> String {
-    let (has_weights, has_stal) = (spec.get_bool("HAS_WEIGHTS"), spec.get_bool("HAS_STAL"));
-    preprocess_flags(include_str!("../shaders/tal_targets.wgsl"), |tag| match tag {
-        "HAS_WEIGHTS" => has_weights,
-        "HAS_STAL" => has_stal,
-        other => panic!("tal_targets.wgsl: unknown @if flag `{other}`"),
-    })
-}
-
-fn gen_stal_rescue(spec: &Spec) -> String {
-    let has_weights = spec.get_bool("HAS_WEIGHTS");
-    preprocess_flags(include_str!("../shaders/tal_stal_rescue.wgsl"), |tag| match tag {
-        "HAS_WEIGHTS" => has_weights,
-        other => panic!("tal_stal_rescue.wgsl: unknown @if flag `{other}`"),
-    })
-}
-
-detect_kernel!(DECODE, "tal_decode", "tal_decode.wgsl", [Read, Read, ReadWrite, ReadWrite]);
-static TOPK: KernelDef = KernelDef::generated(
-    "tal_topk",
-    &[Access::Read, Access::Read, Access::Read, Access::ReadWrite],
-    gen_topk,
-);
-detect_kernel!(OWNER, "tal_owner", "tal_owner.wgsl", [Read, ReadWrite]);
-static TARGETS: KernelDef = KernelDef::generated(
-    "tal_targets",
-    &[Access::Read, Access::Read, Access::Read, Access::ReadWrite, Access::ReadWrite],
-    gen_targets,
-);
-static STAL_RESCUE: KernelDef = KernelDef::generated(
-    "tal_stal_rescue",
-    &[
-        Access::Read,
-        Access::Read,
-        Access::ReadWrite,
-        Access::ReadWrite,
-        Access::ReadWrite,
-        Access::ReadWrite,
-        Access::ReadWrite,
-    ],
-    gen_stal_rescue,
-);
-static BCE_FWD: KernelDef = KernelDef::generated(
-    "det_bce_fwd",
-    &[Access::Read, Access::Read, Access::ReadWrite, Access::ReadWrite],
-    gen_bce_fwd,
-);
+static DECODE: KernelDef = KernelDef::generated("tal_decode", &[R, R, RW, RW], |_| {
+    gen_common(include_str!("../shaders/tal_decode.wgsl"))
+});
+static TOPK: KernelDef = KernelDef::generated("tal_topk", &[R, R, R, RW], |s| {
+    gen_flagged(include_str!("../shaders/tal_topk.wgsl"), s, &["HAS_STAL"])
+});
+static OWNER: KernelDef =
+    KernelDef::generated("tal_owner", &[R, RW], |_| gen_common(include_str!("../shaders/tal_owner.wgsl")));
+static TARGETS: KernelDef = KernelDef::generated("tal_targets", &[R, R, R, RW, RW], |s| {
+    gen_flagged(include_str!("../shaders/tal_targets.wgsl"), s, &["HAS_WEIGHTS", "HAS_STAL"])
+});
+static STAL_RESCUE: KernelDef = KernelDef::generated("tal_stal_rescue", &[R, R, RW, RW, RW, RW, RW], |s| {
+    gen_flagged(include_str!("../shaders/tal_stal_rescue.wgsl"), s, &["HAS_WEIGHTS"])
+});
+static BCE_FWD: KernelDef = KernelDef::generated("det_bce_fwd", &[R, R, RW, RW], gen_bce_fwd);
 fn gen_box(spec: &Spec) -> String {
     let (fwd, box_kind) = (spec.get_u32("MODE", 0) == 0, spec.get_u32("BOX_KIND", 0));
     let (bwd, rpiou, saeiou) = (!fwd, box_kind == 1, box_kind == 2);
@@ -212,72 +171,49 @@ fn gen_box(spec: &Spec) -> String {
         "NEED_SD_SP" => has_ot || safe_split,
         other => panic!("det_box.wgsl: unknown @if flag `{other}`"),
     };
-    let tmpl = include_str!("../shaders/det_box.wgsl");
-    let mut out = common_prelude("");
-    out.reserve(tmpl.len());
-    let mut stack: Vec<(bool, bool)> = Vec::new();
-    for line in tmpl.lines() {
-        let trim = line.trim();
-        if let Some(tag) = trim.strip_prefix("// @if ") {
-            let parent = stack.last().is_none_or(|&(_, active)| active);
-            stack.push((parent, parent && eval(tag.trim())));
-        } else if trim == "// @else" {
-            let top = stack.last_mut().expect("det_box.wgsl: unmatched @else");
-            top.1 = top.0 && !top.1;
-        } else if trim == "// @endif" {
-            stack.pop().expect("det_box.wgsl: unmatched @endif");
-        } else if stack.last().is_none_or(|&(_, active)| active) {
-            out.push_str(line);
-            out.push('\n');
-        }
-    }
-    assert!(stack.is_empty(), "det_box.wgsl: unclosed @if block");
-    out
+    preprocess_flags(include_str!("../shaders/det_box.wgsl"), eval)
 }
 
-use Access::{Read as R, ReadWrite as RW};
-detect_kernel!(BCE_BWD, "det_bce_bwd", "det_bce_bwd.wgsl", [Read, Read, Read, Read, ReadWrite]);
+static BCE_BWD: KernelDef = KernelDef::generated("det_bce_bwd", &[R, R, R, R, RW], |_| {
+    gen_common(include_str!("../shaders/det_bce_bwd.wgsl"))
+});
 static BOX: KernelDef = KernelDef::generated("det_box", &[R, R, R, R, RW, R, R], gen_box);
 static COMBINE: KernelDef = KernelDef::generated("det_combine", &[R, R, R, R, RW, RW], gen_combine);
 fn gen_candidates_iou(spec: &Spec) -> String {
-    let iou_loader = if spec.get_bool("IOU_F16") {
-        format!(
-            "{FN_F16_DECODE}\
-             fn load_iou_prob(i: u32) -> f32 {{\n\
-             \x20   let h = (IOU[i >> 1u] >> ((i & 1u) * 16u)) & 0xffffu;\n\
-             \x20   let exp = (h >> 10u) & 0x1fu;\n\
-             \x20   let mant = h & 0x3ffu;\n\
-             \x20   if (exp == 31u) {{\n\
-             \x20       if (mant != 0u) {{ return -1.0; }}\n\
-             \x20       return select(1.0, 0.0, (h & 0x8000u) != 0u);\n\
-             \x20   }}\n\
-             \x20   let x = bitcast<f32>(f16tof32_bits(h));\n\
-             \x20   if (x >= 88.72284) {{ return 1.0; }}\n\
-             \x20   if (x <= -88.72284) {{ return 0.0; }}\n\
-             \x20   return sigmoid_f(x);\n\
-             }}\n"
+    let (prefix, decode) = if spec.get_bool("IOU_F16") {
+        (
+            FN_F16_DECODE,
+            "    let h = (IOU[i >> 1u] >> ((i & 1u) * 16u)) & 0xffffu;\n\
+             \x20   let exp = (h >> 10u) & 0x1fu; let mant = h & 0x3ffu;\n\
+             \x20   if (exp == 31u) { if (mant != 0u) { return -1.0; } return select(1.0, 0.0, (h & 0x8000u) != 0u); }\n\
+             \x20   let x = bitcast<f32>(f16tof32_bits(h));\n",
         )
     } else {
-        "fn load_iou_prob(i: u32) -> f32 {\n\
-         \x20   let bits = IOU[i];\n\
-         \x20   let am = bits & 0x7fffffffu;\n\
-         \x20   if (am > 0x7f800000u) { return -1.0; }\n\
-         \x20   if (am == 0x7f800000u) { return select(1.0, 0.0, (bits & 0x80000000u) != 0u); }\n\
-         \x20   let x = bitcast<f32>(bits);\n\
-         \x20   if (x >= 88.72284) { return 1.0; }\n\
-         \x20   if (x <= -88.72284) { return 0.0; }\n\
-         \x20   return sigmoid_f(x);\n\
-         }\n"
-        .to_string()
+        (
+            "",
+            "    let bits = IOU[i]; let am = bits & 0x7fffffffu;\n\
+             \x20   if (am > 0x7f800000u) { return -1.0; }\n\
+             \x20   if (am == 0x7f800000u) { return select(1.0, 0.0, (bits & 0x80000000u) != 0u); }\n\
+             \x20   let x = bitcast<f32>(bits);\n",
+        )
     };
-    format!("{}{}{}", common_prelude(""), include_str!("../shaders/det_candidates_iou.wgsl"), iou_loader)
+    format!(
+        "{}{}{prefix}fn load_iou_prob(i: u32) -> f32 {{\n{decode}\
+         \x20   if (x >= 88.72284) {{ return 1.0; }}\n\
+         \x20   if (x <= -88.72284) {{ return 0.0; }}\n\
+         \x20   return sigmoid_f(x);\n}}\n",
+        common_prelude(""),
+        include_str!("../shaders/det_candidates_iou.wgsl"),
+    )
 }
 
 static CANDIDATES: KernelDef =
     KernelDef::fixed("det_candidates", &[R, RW], include_str!("../shaders/det_candidates.wgsl"));
 static CANDIDATES_IOU: KernelDef =
     KernelDef::generated("det_candidates_iou", &[R, R, RW], gen_candidates_iou);
-detect_kernel!(DFL_STATS, "det_dfl_stats", "dfl_stats.wgsl", [Read, ReadWrite]);
+static DFL_STATS: KernelDef = KernelDef::generated("det_dfl_stats", &[R, RW], |_| {
+    gen_common(include_str!("../shaders/dfl_stats.wgsl"))
+});
 
 /// Largest `reg_max` (DFL bins per side) the loss kernels take.
 pub const MAX_REG_MAX: usize = 32;
@@ -478,17 +414,6 @@ impl DetectDesc {
             .u32("BETA_INT", beta_int);
         Ok(if has_stal { spec.bool("HAS_STAL", true) } else { spec })
     }
-}
-
-fn push_uz(mut p: Params, vs: &[usize]) -> Result<Params> {
-    for &v in vs {
-        p = p.uz(v)?;
-    }
-    Ok(p)
-}
-
-fn push_f(p: Params, vs: &[f32]) -> Params {
-    vs.iter().copied().fold(p, Params::f)
 }
 
 fn cls_loss_params(p: Params, d: &DetectDesc) -> Result<Params> {
@@ -726,8 +651,7 @@ pub fn dfl_stats(
     if in_e.max(out_e) > u32::MAX as usize {
         return Err(ov());
     }
-    check_buf(box_raw, in_e, dtype, "dfl_stats box_raw")?;
-    check_buf(out, out_e, DType::F32, "dfl_stats output")?;
+    check_bufs(&[(box_raw, in_e, dtype), (out, out_e, DType::F32)], "dfl_stats")?;
     if batch == 0 {
         return Ok(());
     }
@@ -745,6 +669,50 @@ pub fn candidate_region_words(cap: usize) -> usize {
     1 + CANDIDATE_RECORD_WORDS * cap
 }
 
+#[allow(clippy::too_many_arguments)]
+fn dispatch_candidates(
+    ctx: &GpuContext,
+    decoded: &wgpu::Buffer,
+    iou: Option<(&wgpu::Buffer, DType)>,
+    out: &wgpu::Buffer,
+    (batch, anchors, nc, cap): (usize, usize, usize, usize),
+    conf: f32,
+) -> Result<()> {
+    let op = if iou.is_some() { "multi_label_candidates_iou" } else { "multi_label_candidates" };
+    if let Some((_, dt)) = iou
+        && !matches!(dt, DType::F32 | DType::F16)
+    {
+        return Err(GpuError::DType { op, dtype: dt });
+    }
+    if anchors == 0 || nc == 0 || cap == 0 {
+        return Err(shape_err(format!("{op}: empty head or capacity")));
+    }
+    let ov = || shape_err(format!("{op}: too large"));
+    let ba = prod(&[batch, anchors]).map_err(|_| ov())?;
+    let dec = prod(&[ba, 4 + nc]).map_err(|_| ov())?;
+    let words = prod(&[batch, candidate_region_words(cap)]).map_err(|_| ov())?;
+    if dec.max(words) > u32::MAX as usize {
+        return Err(ov());
+    }
+    check_bufs(&[(decoded, dec, DType::F32), (out, words, DType::F32)], op)?;
+    if let Some((iou_raw, dt)) = iou {
+        check_buf(iou_raw, if dt == DType::F16 { ba.div_ceil(2) } else { ba }, DType::F32, op)?;
+    }
+    if batch == 0 {
+        return Ok(());
+    }
+    ctx.clear(out, 4 * words as u64);
+    let p = Params::new().uz(ba)?.uz(anchors)?.uz(nc)?.uz(cap)?.f(conf);
+    let grid = ctx.grid_1d(ba as u64, 256)?;
+    if let Some((iou_raw, dt)) = iou {
+        let k = ctx.kernel(&CANDIDATES_IOU, Spec::new().bool("IOU_F16", dt == DType::F16))?;
+        ctx.dispatch(&k, &[decoded, iou_raw, out], &p, grid)
+    } else {
+        let k = ctx.kernel(&CANDIDATES, Spec::new())?;
+        ctx.dispatch(&k, &[decoded, out], &p, grid)
+    }
+}
+
 /// Multi-label candidates of decoded detections (`decoded [B, 4 + nc, A]` → `out u32 [B, 1 + 3·cap]`).
 /// Clears `out` first.
 #[allow(clippy::too_many_arguments)]
@@ -758,25 +726,7 @@ pub fn multi_label_candidates(
     cap: usize,
     conf: f32,
 ) -> Result<()> {
-    if anchors == 0 || nc == 0 || cap == 0 {
-        return Err(shape_err("multi_label_candidates: empty head or capacity"));
-    }
-    let ov = || shape_err("multi_label_candidates: too large");
-    let ba = prod(&[batch, anchors]).map_err(|_| ov())?;
-    let dec = prod(&[ba, 4 + nc]).map_err(|_| ov())?;
-    let words = prod(&[batch, candidate_region_words(cap)]).map_err(|_| ov())?;
-    if dec.max(words) > u32::MAX as usize {
-        return Err(ov());
-    }
-    check_buf(decoded, dec, DType::F32, "candidates decoded")?;
-    check_buf(out, words, DType::F32, "candidates output")?;
-    if batch == 0 {
-        return Ok(());
-    }
-    ctx.clear(out, 4 * words as u64);
-    let k = ctx.kernel(&CANDIDATES, Spec::new())?;
-    let p = Params::new().uz(ba)?.uz(anchors)?.uz(nc)?.uz(cap)?.f(conf);
-    ctx.dispatch(&k, &[decoded, out], &p, ctx.grid_1d(ba as u64, 256)?)
+    dispatch_candidates(ctx, decoded, None, out, (batch, anchors, nc, cap), conf)
 }
 
 /// Multi-label candidates with IoU-quality screening (`decoded_ca [B, 4 + nc, A]` f32 + `iou_raw [B, 1, A]`
@@ -795,30 +745,14 @@ pub fn multi_label_candidates_iou(
     conf_guard: f32,
     iou_dtype: DType,
 ) -> Result<()> {
-    if !matches!(iou_dtype, DType::F32 | DType::F16) {
-        return Err(GpuError::DType { op: "multi_label_candidates_iou", dtype: iou_dtype });
-    }
-    if anchors == 0 || nc == 0 || cap == 0 {
-        return Err(shape_err("multi_label_candidates_iou: empty head or capacity"));
-    }
-    let ov = || shape_err("multi_label_candidates_iou: too large");
-    let ba = prod(&[batch, anchors]).map_err(|_| ov())?;
-    let dec = prod(&[ba, 4 + nc]).map_err(|_| ov())?;
-    let words = prod(&[batch, candidate_region_words(cap)]).map_err(|_| ov())?;
-    if dec.max(words) > u32::MAX as usize {
-        return Err(ov());
-    }
-    check_buf(decoded_ca, dec, DType::F32, "candidates_iou decoded_ca")?;
-    let iou_words = if iou_dtype == DType::F16 { ba.div_ceil(2) } else { ba };
-    check_buf(iou_raw, iou_words, DType::F32, "candidates_iou iou_raw")?;
-    check_buf(out, words, DType::F32, "candidates_iou output")?;
-    if batch == 0 {
-        return Ok(());
-    }
-    ctx.clear(out, 4 * words as u64);
-    let k = ctx.kernel(&CANDIDATES_IOU, Spec::new().bool("IOU_F16", iou_dtype == DType::F16))?;
-    let p = Params::new().uz(ba)?.uz(anchors)?.uz(nc)?.uz(cap)?.f(conf_guard);
-    ctx.dispatch(&k, &[decoded_ca, iou_raw, out], &p, ctx.grid_1d(ba as u64, 256)?)
+    dispatch_candidates(
+        ctx,
+        decoded_ca,
+        Some((iou_raw, iou_dtype)),
+        out,
+        (batch, anchors, nc, cap),
+        conf_guard,
+    )
 }
 
 /// This module's kernels, for the precompile registry (`kernels::find_def`).
@@ -864,21 +798,23 @@ mod tests {
         (1..=MAX_TOPK).for_each(|k| assert!(desc(k).topk_spec(16 * 1024).is_ok(), "k {k}"));
     }
 
+    fn no_dirs(s: &str) -> bool {
+        !s.contains("// @if") && !s.contains("// @else") && !s.contains("// @endif")
+    }
+
     #[test]
     fn gen_box_specializes_all_combinations_without_4r_arrays() {
-        let no_dirs = |s: &str| !s.contains("// @if") && !s.contains("// @else") && !s.contains("// @endif");
         let base = |r, mode, bk| Spec::new().u32("R", r).u32("K", 10).u32("MODE", mode).u32("BOX_KIND", bk);
         for mode in 0u32..2 {
             for box_kind in 0u32..3 {
                 for mask in 0u8..16 {
                     let (nwd, ot, crps, ss) = (mask & 1 != 0, mask & 2 != 0, mask & 4 != 0, mask & 8 != 0);
-                    let src = gen_box(
-                        &base(16, mode, box_kind)
-                            .bool("HAS_NWD", nwd)
-                            .bool("HAS_OT", ot)
-                            .bool("HAS_CRPS", crps)
-                            .bool("SAFE_SPLIT", ss),
-                    );
+                    let sp = base(16, mode, box_kind)
+                        .bool("HAS_NWD", nwd)
+                        .bool("HAS_OT", ot)
+                        .bool("HAS_CRPS", crps)
+                        .bool("SAFE_SPLIT", ss);
+                    let src = gen_box(&sp);
                     assert!(no_dirs(&src) && !src.contains("4u * R>"));
                     assert!(ot || (!src.contains("ot_softplus_split") && !src.contains("ot_sigmoid_split")));
                     assert!((crps || !src.contains("crps_g")) && (ot || crps || !src.contains("p_side")));
@@ -900,59 +836,45 @@ mod tests {
     #[test]
     fn tal_targets_meta_words_and_wgsl_specialization() {
         let base = DetectDesc { g: 4, k: 10, ..DetectDesc::base(2, 100, 3) };
-        assert!(!base.has_gt_weights);
-        assert_eq!(base.meta_words(), base.gt_count_offset() + base.b);
+        assert!(!base.has_gt_weights && base.meta_words() == base.gt_count_offset() + base.b);
         let weighted = DetectDesc { has_gt_weights: true, ..base };
         assert_eq!(weighted.meta_words(), base.meta_words() + base.b * base.g);
         assert_eq!(weighted.gt_weight_offset(), base.meta_words());
 
-        let src_plain = gen_targets(&Spec::new().u32("K", 10).u32("K2", 0));
+        let render = |def: &KernelDef, sp: Spec| crate::pipeline::render(def, &sp);
+        let src_plain = render(&TARGETS, Spec::new().u32("K", 10).u32("K2", 0));
         assert!(
-            !src_plain.contains("// @if")
-                && !src_plain.contains("// @else")
-                && !src_plain.contains("// @endif")
+            no_dirs(&src_plain)
                 && !src_plain.contains("pu(6u)")
                 && src_plain.contains("var<workgroup> MM: array<f32, 64>")
                 && !src_plain.contains("var<workgroup> MM: array<u32, 64>")
         );
-        let src_w = gen_targets(&Spec::new().u32("K", 10).u32("K2", 1).bool("HAS_WEIGHTS", true));
+        let src_w = render(&TARGETS, Spec::new().u32("K", 10).u32("K2", 1).bool("HAS_WEIGHTS", true));
+        assert!(no_dirs(&src_w) && src_w.contains("META[pu(6u) + gi]"));
+        let src_stal = render(&TARGETS, Spec::new().u32("K", 10).u32("K2", 0).bool("HAS_STAL", true));
+        assert!(no_dirs(&src_stal) && src_stal.contains("var<workgroup> MM: array<u32, 64>"));
+        let topk_plain = render(&TOPK, Spec::new().u32("K", 10).u32("WG", 64));
         assert!(
-            !src_w.contains("// @if")
-                && !src_w.contains("// @else")
-                && !src_w.contains("// @endif")
-                && src_w.contains("META[pu(6u) + gi]")
-        );
-        let src_stal = gen_targets(&Spec::new().u32("K", 10).u32("K2", 0).bool("HAS_STAL", true));
-        assert!(
-            !src_stal.contains("// @if")
-                && !src_stal.contains("// @else")
-                && !src_stal.contains("// @endif")
-                && src_stal.contains("var<workgroup> MM: array<u32, 64>")
-        );
-        let topk_plain = gen_topk(&Spec::new().u32("K", 10).u32("WG", 64));
-        assert!(
-            !topk_plain.contains("// @if")
-                && !topk_plain.contains("// @endif")
+            no_dirs(&topk_plain)
                 && !topk_plain.contains("pf(11u)")
                 && !topk_plain.contains("var<workgroup> ND")
         );
-        let topk_stal = gen_topk(&Spec::new().u32("K", 10).u32("WG", 64).bool("HAS_STAL", true));
+        let topk_stal = render(&TOPK, Spec::new().u32("K", 10).u32("WG", 64).bool("HAS_STAL", true));
         assert!(
-            !topk_stal.contains("// @if")
-                && !topk_stal.contains("// @endif")
+            no_dirs(&topk_stal)
                 && topk_stal.contains("pf(11u)")
                 && topk_stal.contains("var<workgroup> ND")
+                && !topk_stal.contains("var nd0 = bitcast<f32>(0x7f800000u)")
         );
-        let res_plain = gen_stal_rescue(&Spec::new().u32("K", 10));
-        let res_w = gen_stal_rescue(&Spec::new().u32("K", 10).bool("HAS_WEIGHTS", true));
+        let res_plain = render(&STAL_RESCUE, Spec::new().u32("K", 10));
+        let res_w = render(&STAL_RESCUE, Spec::new().u32("K", 10).bool("HAS_WEIGHTS", true));
         assert!(
-            !res_plain.contains("// @if")
+            no_dirs(&res_plain)
                 && !res_plain.contains("pu(8u)")
                 && res_plain.contains("workgroupUniformLoad(&UFLAG)")
                 && !res_plain.contains("bitcast<f32>(0x7f800000u)")
         );
-        assert!(!res_w.contains("// @if") && res_w.contains("META[pu(8u) + gi]"));
-        assert!(!topk_stal.contains("var nd0 = bitcast<f32>(0x7f800000u)"));
+        assert!(no_dirs(&res_w) && res_w.contains("META[pu(8u) + gi]"));
         let stal_desc = DetectDesc { stal_min_px: 16.0, ..desc(10) };
         assert_eq!(stal_desc.stal_min_matches(), 2);
         assert_eq!(DetectDesc { k2: 1, ..stal_desc }.stal_min_matches(), 1);

@@ -8,9 +8,11 @@ use super::{
 };
 use crate::DType;
 use crate::context::GpuContext;
-use crate::error::{GpuError, Result};
-use crate::kernels::layer_norm::check_storage_buf;
-use crate::kernels::{prod, strided, use_subgroups};
+use crate::error::Result;
+use crate::kernels::{
+    WGSL_MAIN_1D, check_storage_buf, check_storage_bufs, check_storage_slots, emit_binds, prod, push_uz,
+    strided, use_subgroups,
+};
 use crate::pipeline::{Access, KernelDef, Params, Spec};
 
 use Access::{Read as R, ReadWrite as RW};
@@ -35,18 +37,9 @@ fn gen_bwd_d(spec: &Spec) -> String {
     let items_per_wg = 256 / t;
 
     let mut s = String::with_capacity(1536);
-    if vec4 {
-        s.push_str(vec4_x_prelude(x_f16));
-    } else {
-        s.push_str(&scalar_x_prelude(x_f16));
-    }
+    s.push_str(&if vec4 { vec4_x_prelude(x_f16) } else { scalar_x_prelude(x_f16) });
     let elem_ty = if vec4 { "XV" } else { "XE" };
-    let _ = writeln!(
-        s,
-        "@group(0) @binding(1) var<storage, read> O: array<{elem_ty}>;\n\
-         @group(0) @binding(2) var<storage, read> DO: array<{elem_ty}>;\n\
-         @group(0) @binding(3) var<storage, read_write> D: array<f32>;"
-    );
+    s.push_str(&emit_binds(&[("O", elem_ty), ("DO", elem_ty)], &[("D", "f32")]));
     if !sg {
         let _ = writeln!(s, "var<workgroup> sh: array<f32, 256>;");
     }
@@ -58,9 +51,7 @@ fn gen_bwd_d(spec: &Spec) -> String {
     };
     let _ = writeln!(
         s,
-        "@compute @workgroup_size(256)\n\
-         fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,\n\
-         \x20       @builtin(local_invocation_index) lid: u32) {{\n\
+        "{WGSL_MAIN_1D}\
          \x20 let total = pu(0u); let heads = pu(1u); let n_q = pu(2u); let stride = pu(3u);\n\
          \x20 let grp = lid / {t}u; let lg = lid - grp * {t}u;\n\
          \x20 let row = (wid.y * nwg.x + wid.x) * {items_per_wg}u + grp;\n\
@@ -125,7 +116,7 @@ fn dispatch_bwd_d(
         .f16(x_f16)
         .subgroups(sg);
     let kern = ctx.kernel(&FLASH_BWD_D, spec)?;
-    let p = Params::new().uz(total)?.uz(cfg.heads)?.uz(cfg.n_q)?.uz(stride)?;
+    let p = push_uz(Params::new(), &[total, cfg.heads, cfg.n_q, stride])?;
     ctx.dispatch(&kern, &[o, grad_o, d_buf], &p, ctx.grid_1d(total as u64, 256 / t)?)
 }
 
@@ -149,43 +140,31 @@ pub fn flash_attn_backward(
     if grads.dq.is_none() && grads.dk.is_none() && grads.dv.is_none() {
         return Ok(());
     }
-    let need = if grads.dk.is_some() || grads.dv.is_some() { 8 } else { 7 };
-    if (ctx.caps().max_storage_buffers as usize) < need {
-        return Err(GpuError::Limit(format!(
-            "{op}: requires {need} storage buffers, adapter supports {}",
-            ctx.caps().max_storage_buffers
-        )));
-    }
+    check_storage_slots(ctx, if grads.dk.is_some() || grads.dv.is_some() { 8 } else { 7 }, op)?;
     let (cfg, q_elems, kv_elems) = validate_common(ctx, cfg, op)?;
     let lse_elems = prod(&[cfg.b, cfg.heads, cfg.n_q])?;
-    check_storage_buf(q, q_elems, cfg.dtype, op)?;
-    check_storage_buf(k, kv_elems, cfg.dtype, op)?;
-    check_storage_buf(v, kv_elems, cfg.dtype, op)?;
-    check_storage_buf(o, q_elems, cfg.dtype, op)?;
-    check_storage_buf(grad_o, q_elems, cfg.dtype, op)?;
-    check_storage_buf(lse, lse_elems, DType::F32, op)?;
-    if let Some(dq) = grads.dq {
-        check_storage_buf(dq, q_elems, cfg.dtype, op)?;
-    }
-    if let Some(dk) = grads.dk {
-        check_storage_buf(dk, kv_elems, cfg.dtype, op)?;
-    }
-    if let Some(dv) = grads.dv {
-        check_storage_buf(dv, kv_elems, cfg.dtype, op)?;
+    check_storage_bufs(
+        &[
+            (q, q_elems, cfg.dtype),
+            (k, kv_elems, cfg.dtype),
+            (v, kv_elems, cfg.dtype),
+            (o, q_elems, cfg.dtype),
+            (grad_o, q_elems, cfg.dtype),
+            (lse, lse_elems, DType::F32),
+        ],
+        op,
+    )?;
+    for (buf, elems) in [(grads.dq, q_elems), (grads.dk, kv_elems), (grads.dv, kv_elems)] {
+        if let Some(b) = buf {
+            check_storage_buf(b, elems, cfg.dtype, op)?;
+        }
     }
     if q_elems == 0 || kv_elems == 0 {
-        if q_elems > 0
-            && let Some(dq) = grads.dq
-        {
-            strided::fill_words(ctx, dq, (q_elems * cfg.dtype.size()).div_ceil(4), 0, 0)?;
-        }
-        if kv_elems > 0 {
-            let kv_words = (kv_elems * cfg.dtype.size()).div_ceil(4);
-            if let Some(dk) = grads.dk {
-                strided::fill_words(ctx, dk, kv_words, 0, 0)?;
-            }
-            if let Some(dv) = grads.dv {
-                strided::fill_words(ctx, dv, kv_words, 0, 0)?;
+        for (buf, elems) in [(grads.dq, q_elems), (grads.dk, kv_elems), (grads.dv, kv_elems)] {
+            if elems > 0
+                && let Some(b) = buf
+            {
+                strided::fill_words(ctx, b, (elems * cfg.dtype.size()).div_ceil(4), 0, 0)?;
             }
         }
         return Ok(());
@@ -194,46 +173,25 @@ pub fn flash_attn_backward(
     let d_buf = ctx.alloc(DType::F32.bytes(lse_elems))?;
     dispatch_bwd_d(ctx, o, grad_o, d_buf.raw(), cfg)?;
 
+    let bwd_in = [q, k, v, grad_o, lse, d_buf.raw()];
     let use_coop = bwd_coop::can_use_coop(ctx, cfg);
     let use_tiled = cfg.head_dim <= TILED_MAX_HD && cfg.head_dim.is_multiple_of(4);
     if let Some(dq) = grads.dq {
         if use_coop {
-            bwd_coop::dispatch_bwd_dq_coop(ctx, q, k, v, grad_o, lse, d_buf.raw(), dq, cfg)?;
+            bwd_coop::dispatch_bwd_dq_coop(ctx, bwd_in, dq, cfg)?;
         } else if use_tiled {
-            bwd_scalar::dispatch_bwd_dq_scalar(ctx, q, k, v, grad_o, lse, d_buf.raw(), dq, cfg)?;
+            bwd_scalar::dispatch_bwd_dq_scalar(ctx, bwd_in, dq, cfg)?;
         } else {
-            bwd_scalar::dispatch_bwd_dq_gen(ctx, q, k, v, grad_o, lse, d_buf.raw(), dq, cfg)?;
+            bwd_scalar::dispatch_bwd_dq_gen(ctx, bwd_in, dq, cfg)?;
         }
     }
     if grads.dk.is_some() || grads.dv.is_some() {
         if use_coop {
-            bwd_coop::dispatch_bwd_dkv_coop(ctx, q, k, v, grad_o, lse, d_buf.raw(), grads.dk, grads.dv, cfg)?;
+            bwd_coop::dispatch_bwd_dkv_coop(ctx, bwd_in, grads.dk, grads.dv, cfg)?;
         } else if use_tiled && bwd_scalar::can_use_dkv_tiled(ctx, cfg) {
-            bwd_scalar::dispatch_bwd_dkv_scalar(
-                ctx,
-                q,
-                k,
-                v,
-                grad_o,
-                lse,
-                d_buf.raw(),
-                grads.dk,
-                grads.dv,
-                cfg,
-            )?;
+            bwd_scalar::dispatch_bwd_dkv_scalar(ctx, bwd_in, grads.dk, grads.dv, cfg)?;
         } else {
-            bwd_scalar::dispatch_bwd_dkv_gen(
-                ctx,
-                q,
-                k,
-                v,
-                grad_o,
-                lse,
-                d_buf.raw(),
-                grads.dk,
-                grads.dv,
-                cfg,
-            )?;
+            bwd_scalar::dispatch_bwd_dkv_gen(ctx, bwd_in, grads.dk, grads.dv, cfg)?;
         }
     }
     Ok(())

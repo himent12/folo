@@ -15,9 +15,11 @@
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
-use crate::kernels::gemm::check_dtype;
-use crate::kernels::layer_norm::{check_eps, check_storage_buf, check_u32_span};
-use crate::kernels::{check_storage_slots, emit_binds, prod, scalar_io};
+use crate::kernels::layer_norm::check_eps;
+use crate::kernels::{
+    check_dtypes, check_storage_buf, check_storage_bufs, check_storage_slots, check_u32_span, emit_binds,
+    prod, push_f, push_uz, scalar_io, spec_opt_flags,
+};
 use crate::pipeline::{Access, KernelDef, Params, Spec};
 
 /// Allowed per-row reduction group widths for [`QK_RMSNORM_ROPE2D`].
@@ -53,16 +55,13 @@ pub(super) static QK_RMSNORM_ROPE2D: KernelDef =
 
 fn gen_qk_rmsnorm_rope2d(spec: &Spec) -> String {
     let half = spec.is_f16();
-    let x_f16 = half && spec.get_bool("X_F16");
-    let w_f16 = half && spec.get_bool("W_F16");
-    let t_f16 = half && spec.get_bool("T_F16");
     format!(
         "{}{}{}{}{}",
-        scalar_io("XE", "XL", Some("XS"), x_f16),
-        scalar_io("WE", "WL", None, w_f16),
-        scalar_io("TE", "TL", None, t_f16),
+        scalar_io("XE", "XL", Some("XS"), half && spec.get_bool("X_F16")),
+        scalar_io("WE", "WL", None, half && spec.get_bool("W_F16")),
+        scalar_io("TE", "TL", None, half && spec.get_bool("T_F16")),
         emit_binds(
-            &[("X", "XE"), ("W", "WE"), ("COS_H", "TE"), ("SIN_H", "TE"), ("COS_W", "TE"), ("SIN_W", "TE"),],
+            &[("X", "XE"), ("W", "WE"), ("COS_H", "TE"), ("SIN_H", "TE"), ("COS_W", "TE"), ("SIN_W", "TE")],
             &[("Y", "XE")],
         ),
         include_str!("../../shaders/qk_rmsnorm_rope2d.wgsl"),
@@ -71,16 +70,12 @@ fn gen_qk_rmsnorm_rope2d(spec: &Spec) -> String {
 
 /// Selects `(grp, cache)` for `head_dim` (`<= 256` fits 2 pairs/thread in registers).
 fn select_grp(head_dim: usize) -> (u32, bool) {
-    if head_dim <= 32 {
-        (8, true)
-    } else if head_dim <= 64 {
-        (16, true)
-    } else if head_dim <= 128 {
-        (32, true)
-    } else if head_dim <= 256 {
-        (64, true)
-    } else {
-        (256, false)
+    match head_dim {
+        0..=32 => (8, true),
+        33..=64 => (16, true),
+        65..=128 => (32, true),
+        129..=256 => (64, true),
+        _ => (256, false),
     }
 }
 
@@ -102,11 +97,10 @@ pub fn qk_rmsnorm_rope2d(
     cfg: QkRmsNormRope2dConfig,
 ) -> Result<()> {
     const OP: &str = "qk_rmsnorm_rope2d";
-    check_dtype(ctx, cfg.x_dtype, OP)?;
+    check_dtypes(ctx, &[cfg.x_dtype, cfg.table_dtype], OP)?;
     if weight.is_some() {
-        check_dtype(ctx, cfg.w_dtype, OP)?;
+        check_dtypes(ctx, &[cfg.w_dtype], OP)?;
     }
-    check_dtype(ctx, cfg.table_dtype, OP)?;
     check_eps(cfg.eps, OP)?;
     check_storage_slots(ctx, 7, OP)?;
     if cfg.head_dim < 4 || !cfg.head_dim.is_multiple_of(4) {
@@ -119,60 +113,49 @@ pub fn qk_rmsnorm_rope2d(
     let t_len = prod(&[cfg.grid_h, cfg.grid_w])?;
     let total_rows = prod(&[cfg.batch, cfg.heads, t_len])?;
     let total_elems = prod(&[total_rows, cfg.head_dim])?;
-    let h_elems = prod(&[cfg.grid_h, q])?;
-    let w_elems = prod(&[cfg.grid_w, q])?;
-    check_storage_buf(x, total_elems, cfg.x_dtype, OP)?;
-    check_storage_buf(y, total_elems, cfg.x_dtype, OP)?;
+    let (h_elems, w_elems) = (prod(&[cfg.grid_h, q])?, prod(&[cfg.grid_w, q])?);
+    check_storage_bufs(
+        &[
+            (x, total_elems, cfg.x_dtype),
+            (y, total_elems, cfg.x_dtype),
+            (cos_h, h_elems, cfg.table_dtype),
+            (sin_h, h_elems, cfg.table_dtype),
+            (cos_w, w_elems, cfg.table_dtype),
+            (sin_w, w_elems, cfg.table_dtype),
+        ],
+        OP,
+    )?;
     if let Some(w) = weight {
         check_storage_buf(w, cfg.head_dim, cfg.w_dtype, OP)?;
     }
-    check_storage_buf(cos_h, h_elems, cfg.table_dtype, OP)?;
-    check_storage_buf(sin_h, h_elems, cfg.table_dtype, OP)?;
-    check_storage_buf(cos_w, w_elems, cfg.table_dtype, OP)?;
-    check_storage_buf(sin_w, w_elems, cfg.table_dtype, OP)?;
     if total_elems == 0 {
         return Ok(());
     }
-    check_u32_span(total_elems, OP)?;
-    check_u32_span(total_rows, OP)?;
-    check_u32_span(h_elems, OP)?;
-    check_u32_span(w_elems, OP)?;
+    check_u32_span(total_elems.max(h_elems).max(w_elems), OP)?;
 
     let (grp, cache) = select_grp(cfg.head_dim);
-    let items_per_wg = (256 / grp) as usize;
-    let workgroups = total_rows.div_ceil(items_per_wg);
-    let x_f16 = cfg.x_dtype == DType::F16;
-    let w_f16 = weight.is_some() && cfg.w_dtype == DType::F16;
-    let t_f16 = cfg.table_dtype == DType::F16;
-
-    let mut spec = Spec::new()
-        .u32("GRP", grp)
-        .bool("CACHE", cache)
-        .bool("HAS_W", weight.is_some())
-        .f16(x_f16 || w_f16 || t_f16);
-    if x_f16 {
-        spec = spec.bool("X_F16", true);
-    }
-    if w_f16 {
-        spec = spec.bool("W_F16", true);
-    }
-    if t_f16 {
-        spec = spec.bool("T_F16", true);
-    }
-
+    let workgroups = total_rows.div_ceil((256 / grp) as usize);
+    let (x_f16, w_f16, t_f16) = (
+        cfg.x_dtype == DType::F16,
+        weight.is_some() && cfg.w_dtype == DType::F16,
+        cfg.table_dtype == DType::F16,
+    );
+    let spec = spec_opt_flags(
+        Spec::new()
+            .u32("GRP", grp)
+            .bool("CACHE", cache)
+            .bool("HAS_W", weight.is_some())
+            .f16(x_f16 || w_f16 || t_f16),
+        &[("X_F16", x_f16), ("W_F16", w_f16), ("T_F16", t_f16)],
+    );
     let k = ctx.kernel(&QK_RMSNORM_ROPE2D, spec)?;
-    let p = Params::new()
-        .uz(total_rows)?
-        .uz(cfg.grid_h)?
-        .uz(cfg.grid_w)?
-        .uz(q)?
-        .f((1.0 / cfg.head_dim as f64) as f32)
-        .f(cfg.eps)
-        .f(cfg.eps.sqrt());
-    let w_buf = weight.unwrap_or_else(|| ctx.dummy());
+    let p = push_f(
+        push_uz(Params::new(), &[total_rows, cfg.grid_h, cfg.grid_w, q])?,
+        &[(1.0 / cfg.head_dim as f64) as f32, cfg.eps, cfg.eps.sqrt()],
+    );
     ctx.dispatch(
         &k,
-        &[x, w_buf, cos_h, sin_h, cos_w, sin_w, y],
+        &[x, weight.unwrap_or_else(|| ctx.dummy()), cos_h, sin_h, cos_w, sin_w, y],
         &p,
         ctx.grid_1d(workgroups as u64 * 256, 256)?,
     )

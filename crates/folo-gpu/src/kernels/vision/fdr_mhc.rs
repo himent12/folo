@@ -16,7 +16,8 @@ use crate::error::{GpuError, Result, shape_err};
 use crate::kernels::detect::{MAX_REG_MAX, common_prelude};
 use crate::kernels::strided::{FN_F16_DECODE, FN_F16_ENCODE};
 use crate::kernels::{
-    WGSL_MAIN_1D, check_buf, check_storage_slots, emit_binds, prod, scalar_io, vec_prelude_for,
+    WGSL_MAIN_1D, WGSL_MAIN_64, check_buf, check_storage_slots, check_u32_span, emit_binds, prod, push_uz,
+    scalar_io, spec_f16_flags, vec_prelude_for, wgsl_1d, wgsl_packed_f16_load, wgsl_packed_f16_word_main,
 };
 use crate::pipeline::{Access, KernelDef, Params, Spec};
 
@@ -44,47 +45,112 @@ pub enum SitesBaseMode {
     Sites = 2,
 }
 
-fn check_u32_len(n: usize, op: &'static str) -> Result<()> {
-    if n > u32::MAX as usize {
-        return Err(GpuError::Limit(format!("{op}: size {n} exceeds u32")));
+pub(super) fn fdr_summary_dims(
+    [b, reg_max, h, w]: [usize; 4],
+    op: &str,
+) -> Result<(usize, usize, usize, usize)> {
+    if reg_max < 2 {
+        return Err(shape_err(format!("{op}: reg_max must be >= 2, got {reg_max}")));
     }
-    Ok(())
+    let hw = prod(&[h, w])?;
+    let pixels = prod(&[b, hw])?;
+    let in_ch = prod(&[4, reg_max])?;
+    Ok((hw, pixels, prod(&[pixels, in_ch])?, prod(&[pixels, 8])?))
+}
+
+/// Emit the shared per-pixel 4-side max + exp-sum passes for `fdr_summary` and `fdr_summary_bwd`.
+pub(super) fn emit_fdr_summary_body(
+    r_cap: u32,
+    save_u: bool,
+    cache_ev: bool,
+    pre_max: &str,
+    on_nan: &str,
+    epilogue: &str,
+) -> String {
+    let cache_v = r_cap >= 2;
+    let rm_expr = if cache_v { format!("{r_cap}u") } else { "pu(2u)".into() };
+    let v_decl = if cache_v { format!("    var v: array<f32, {r_cap}>;\n") } else { String::new() };
+    let ev_decl = if cache_ev { format!("    var ev: array<f32, {r_cap}>;\n") } else { String::new() };
+    let store_v0 = if cache_v { "    v[0] = m;\n" } else { "" };
+    let store_vk = if cache_v { "      v[k] = x;\n" } else { "" };
+    let pass2_u = match (cache_v, save_u) {
+        (true, true) => "let u = v[k] - m; v[k] = u;",
+        (true, false) => "let u = v[k] - m;",
+        (false, _) => "let u = load_box(base + k * hw) - m;",
+    };
+    let (ev_init, e_bind, ev_store) = if cache_ev {
+        ("var e = 0.0;\n      ", "e = fexp(u);", "      ev[k] = e;\n")
+    } else {
+        ("", "let e = fexp(u);", "")
+    };
+    format!(
+        "{WGSL_MAIN_1D}\
+           let i = linear_id(wid, nwg, lid, 256u);\n\
+           if (i >= pu(0u)) {{ return; }}\n\
+           let hw = pu(1u); let b = i / hw; let p = i - b * hw;\n\
+           let inv_rm1 = pf(3u); let inv_log_r = pf(4u);\n\
+           for (var side = 0u; side < 4u; side++) {{\n\
+             let rm = {rm_expr};\n\
+             let base = (b * 4u + side) * rm * hw + p;\n\
+         {pre_max}{v_decl}{ev_decl}\
+             var m = load_box(base);\n\
+         {store_v0}\
+             var has_nan = is_nan_f(m);\n\
+             for (var k = 1u; k < rm; k++) {{\n\
+               let x = load_box(base + k * hw);\n\
+         {store_vk}\
+               has_nan = has_nan || is_nan_f(x);\n\
+               m = max(m, x);\n\
+             }}\n\
+             if (has_nan || !is_finite_f(m)) {{\n\
+         {on_nan}\
+               continue;\n\
+             }}\n\
+             var z = 0.0; var dist = 0.0; var su = 0.0;\n\
+             for (var k = 0u; k < rm; k++) {{\n\
+               {pass2_u}\n\
+               {ev_init}if (u > -103.0) {{\n\
+                 {e_bind}\n\
+                 z += e;\n\
+                 dist = fma(e, f32(k), dist);\n\
+                 if (e > 0.0) {{ su = fma(e, u, su); }}\n\
+               }}\n\
+         {ev_store}\
+             }}\n\
+             let inv_z = 1.0 / z;\n\
+             let dist_norm = (dist * inv_z) * inv_rm1;\n\
+         {epilogue}\
+           }}\n\
+         }}\n"
+    )
+}
+
+pub(super) fn fdr_summary_params(pixels: usize, hw: usize, reg_max: usize) -> Result<Params> {
+    Ok(push_uz(Params::new(), &[pixels, hw, reg_max])?
+        .f(1.0 / (reg_max - 1) as f32)
+        .f(1.0 / (reg_max as f32).ln()))
 }
 
 fn gen_channel_scale_f32_gate(spec: &Spec) -> String {
     if spec.get_bool("PACKED_HALF") {
-        let helper = format!(
-            "{FN_F16_DECODE}{FN_F16_ENCODE}\n\
-             fn scale_half(idx: u32, hw: u32) -> u32 {{\n\
-               let w = X[idx >> 1u];\n\
-               let h = (w >> ((idx & 1u) * 16u)) & 65535u;\n\
-               let v = bitcast<f32>(f16tof32_bits(h)) * GATE[idx / hw];\n\
-               return f16bits_u32(bitcast<u32>(v));\n\
-             }}\n"
-        );
         return format!(
-            "{}{helper}{WGSL_MAIN_1D}\
-               let i = linear_id(wid, nwg, lid, 256u);\n\
-               if (i >= pu(2u)) {{ return; }}\n\
-               let total = pu(0u);\n\
-               let hw = pu(1u);\n\
-               let j = 2u * i;\n\
-               var word = scale_half(j, hw);\n\
-               if (j + 1u < total) {{ word |= scale_half(j + 1u, hw) << 16u; }}\n\
-               Y[i] = word;\n\
-             }}\n",
+            "{}{FN_F16_DECODE}{FN_F16_ENCODE}{}\
+             fn scale_half(idx: u32) -> u32 {{ return f16bits_u32(bitcast<u32>(ld_x(idx) * GATE[idx / pu(1u)])); }}\n{}",
             emit_binds(&[("X", "u32"), ("GATE", "f32")], &[("Y", "u32")]),
+            wgsl_packed_f16_load("ld_x", "X"),
+            wgsl_packed_f16_word_main(256, "pu(0u)", "scale_half"),
         );
     }
     format!(
-        "{}{}{WGSL_MAIN_1D}\
-           let i = linear_id(wid, nwg, lid, 256u);\n\
-           if (i >= pu(0u)) {{ return; }}\n\
-           let g = GATE[i / pu(1u)];\n\
-           Y[i] = OUT(V4(X[i]) * g);\n\
-         }}\n",
+        "{}{}",
         vec_prelude_for(spec),
-        emit_binds(&[("X", "E"), ("GATE", "f32")], &[("Y", "E")]),
+        wgsl_1d(
+            &[("X", "E"), ("GATE", "f32")],
+            &[("Y", "E")],
+            "",
+            "pu(0u)",
+            "  Y[i] = OUT(V4(X[i]) * GATE[i / pu(1u)]);\n",
+        ),
     )
 }
 
@@ -95,16 +161,7 @@ fn gen_fdr_summary(spec: &Spec) -> String {
     let r_cap = spec.get_u32("R", 0).min(MAX_REG_MAX as u32);
 
     let (x_ty, load_helper) = if in_packed {
-        (
-            "u32",
-            format!(
-                "{FN_F16_DECODE}\n\
-                 fn load_box(idx: u32) -> f32 {{\n\
-                   let h = (BOX[idx >> 1u] >> ((idx & 1u) * 16u)) & 65535u;\n\
-                   return bitcast<f32>(f16tof32_bits(h));\n\
-                 }}\n"
-            ),
-        )
+        ("u32", format!("{FN_F16_DECODE}{}", wgsl_packed_f16_load("load_box", "BOX")))
     } else if in_f16 {
         ("f16", "fn load_box(idx: u32) -> f32 { return f32(BOX[idx]); }\n".to_string())
     } else {
@@ -124,87 +181,22 @@ fn gen_fdr_summary(spec: &Spec) -> String {
         )
     };
     let common = common_prelude("");
-
-    let side_loop = if r_cap >= 2 {
-        format!(
-            "    var v: array<f32, {r_cap}>;\n\
-                 let base = (b * 4u + side) * {r_cap}u * hw + p;\n\
-                 var m = load_box(base);\n\
-                 v[0] = m;\n\
-                 var has_nan = is_nan_f(m);\n\
-                 for (var k = 1u; k < {r_cap}u; k++) {{\n\
-                   let x = load_box(base + k * hw);\n\
-                   v[k] = x;\n\
-                   has_nan = has_nan || is_nan_f(x);\n\
-                   m = max(m, x);\n\
-                 }}\n\
-                 if (has_nan || !is_finite_f(m)) {{\n\
-                   OUT[(b * 8u + side) * hw + p] = {nan_store_expr};\n\
-                   OUT[(b * 8u + 4u + side) * hw + p] = {nan_store_expr};\n\
-                   continue;\n\
-                 }}\n\
-                 var z = 0.0; var dist = 0.0; var su = 0.0;\n\
-                 for (var k = 0u; k < {r_cap}u; k++) {{\n\
-                   let u = v[k] - m;\n\
-                   if (u > -103.0) {{\n\
-                     let e = fexp(u);\n\
-                     z += e;\n\
-                     dist = fma(e, f32(k), dist);\n\
-                     if (e > 0.0) {{ su = fma(e, u, su); }}\n\
-                   }}\n\
-                 }}\n"
-        )
-    } else {
-        format!(
-            "    let rm = pu(2u);\n\
-                 let base = (b * 4u + side) * rm * hw + p;\n\
-                 var m = load_box(base);\n\
-                 var has_nan = is_nan_f(m);\n\
-                 for (var k = 1u; k < rm; k++) {{\n\
-                   let x = load_box(base + k * hw);\n\
-                   has_nan = has_nan || is_nan_f(x);\n\
-                   m = max(m, x);\n\
-                 }}\n\
-                 if (has_nan || !is_finite_f(m)) {{\n\
-                   OUT[(b * 8u + side) * hw + p] = {nan_store_expr};\n\
-                   OUT[(b * 8u + 4u + side) * hw + p] = {nan_store_expr};\n\
-                   continue;\n\
-                 }}\n\
-                 var z = 0.0; var dist = 0.0; var su = 0.0;\n\
-                 for (var k = 0u; k < rm; k++) {{\n\
-                   let u = load_box(base + k * hw) - m;\n\
-                   if (u > -103.0) {{\n\
-                     let e = fexp(u);\n\
-                     z += e;\n\
-                     dist = fma(e, f32(k), dist);\n\
-                     if (e > 0.0) {{ su = fma(e, u, su); }}\n\
-                   }}\n\
-                 }}\n"
-        )
-    };
-
+    let on_nan = format!(
+        "      OUT[(b * 8u + side) * hw + p] = {nan_store_expr};\n\
+         \x20     OUT[(b * 8u + 4u + side) * hw + p] = {nan_store_expr};\n"
+    );
+    let epilogue = format!(
+        "    let ent_raw = log_ge1(z) - su * inv_z;\n\
+         \x20   OUT[(b * 8u + side) * hw + p] = store_yo(dist_norm);\n\
+         \x20   if (is_finite_f(ent_raw)) {{\n\
+         \x20     OUT[(b * 8u + 4u + side) * hw + p] = store_yo(max(ent_raw, 0.0) * inv_log_r);\n\
+         \x20   }} else {{\n\
+         \x20     OUT[(b * 8u + 4u + side) * hw + p] = {nan_store_expr};\n\
+         \x20   }}\n"
+    );
     format!(
-        "{common}{out_io}{binds}{load_helper}{WGSL_MAIN_1D}\
-           let i = linear_id(wid, nwg, lid, 256u);\n\
-           if (i >= pu(0u)) {{ return; }}\n\
-           let hw = pu(1u);\n\
-           let b = i / hw;\n\
-           let p = i % hw;\n\
-           let inv_rm1 = pf(3u);\n\
-           let inv_log_r = pf(4u);\n\
-           for (var side = 0u; side < 4u; side++) {{\n\
-         {side_loop}\
-             let inv_z = 1.0 / z;\n\
-             let dist_norm = (dist * inv_z) * inv_rm1;\n\
-             let ent_raw = log_ge1(z) - su * inv_z;\n\
-             OUT[(b * 8u + side) * hw + p] = store_yo(dist_norm);\n\
-             if (is_finite_f(ent_raw)) {{\n\
-               OUT[(b * 8u + 4u + side) * hw + p] = store_yo(max(ent_raw, 0.0) * inv_log_r);\n\
-             }} else {{\n\
-               OUT[(b * 8u + 4u + side) * hw + p] = {nan_store_expr};\n\
-             }}\n\
-           }}\n\
-         }}\n"
+        "{common}{out_io}{binds}{load_helper}{}",
+        emit_fdr_summary_body(r_cap, false, false, "", &on_nan, &epilogue)
     )
 }
 
@@ -220,51 +212,41 @@ fn gen_conv1x1_sites_add(spec: &Spec) -> String {
         _ => "",
     };
     let bias_expr = if has_bias { "acc += load_bias(oc);\n" } else { "" };
+    let (w_ld, x_ld) = if packed {
+        ("ld_u16_w(w_base + ci)", "ld_u16_x(x_base + ci * hw)")
+    } else {
+        ("ld_e(W[w_base + ci])", "ld_e(X[x_base + ci * hw])")
+    };
+    let dot_body = format!(
+        "let px = SITES[srow + 1u + s];\n\
+         var acc = 0.0;\n\
+         let x_base = b * c_in * hw + px; let w_base = oc * c_in;\n\
+         for (var ci = 0u; ci < c_in; ci++) {{ acc = fma({w_ld}, {x_ld}, acc); }}\n\
+         {bias_expr}{base_expr}"
+    );
 
     if packed {
-        let helper = format!(
-            "{FN_F16_DECODE}{FN_F16_ENCODE}\n\
-             fn ld_u16_x(idx: u32) -> f32 {{ return bitcast<f32>(f16tof32_bits((X[idx >> 1u] >> ((idx & 1u) * 16u)) & 65535u)); }}\n\
-             fn ld_u16_w(idx: u32) -> f32 {{ return bitcast<f32>(f16tof32_bits((W[idx >> 1u] >> ((idx & 1u) * 16u)) & 65535u)); }}\n\
-             fn load_bias(idx: u32) -> f32 {{ return bitcast<f32>(f16tof32_bits((BIAS[idx >> 1u] >> ((idx & 1u) * 16u)) & 65535u)); }}\n\
-             fn load_base(idx: u32) -> f32 {{ return bitcast<f32>(f16tof32_bits((BASE[idx >> 1u] >> ((idx & 1u) * 16u)) & 65535u)); }}\n\
+        let mut loaders = format!("{FN_F16_DECODE}{FN_F16_ENCODE}\n");
+        for (fname, buf) in
+            [("ld_u16_x", "X"), ("ld_u16_w", "W"), ("load_bias", "BIAS"), ("load_base", "BASE")]
+        {
+            loaders.push_str(&wgsl_packed_f16_load(fname, buf));
+        }
+        return format!(
+            "{}{loaders}\
              fn eval_elem(j: u32) -> u32 {{\n\
                let c_in = pu(1u); let c_out = pu(2u); let hw = pu(3u); let cap = pu(4u);\n\
-               let s = j % cap;\n\
-               let bo = j / cap;\n\
-               let b = bo / c_out;\n\
-               let oc = bo % c_out;\n\
-               let srow = b * (1u + cap);\n\
-               let count = min(SITES[srow], cap);\n\
+               let s = j % cap; let bo = j / cap; let b = bo / c_out; let oc = bo % c_out;\n\
+               let srow = b * (1u + cap); let count = min(SITES[srow], cap);\n\
                if (s >= count) {{ return 0u; }}\n\
-               let px = SITES[srow + 1u + s];\n\
-               var acc = 0.0;\n\
-               let x_base = b * c_in * hw + px;\n\
-               let w_base = oc * c_in;\n\
-               for (var ci = 0u; ci < c_in; ci++) {{\n\
-                 acc = fma(ld_u16_w(w_base + ci), ld_u16_x(x_base + ci * hw), acc);\n\
-               }}\n\
-               {bias_expr}{base_expr}\
+               {dot_body}\
                return f16bits_u32(bitcast<u32>(acc));\n\
-             }}\n"
-        );
-        return format!(
-            "{}{helper}\n\
-             @compute @workgroup_size(64)\n\
-             fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,\n\
-                     @builtin(local_invocation_index) lid: u32) {{\n\
-               let i = linear_id(wid, nwg, lid, 64u);\n\
-               if (i >= pu(5u)) {{ return; }}\n\
-               let total = pu(0u);\n\
-               let j = 2u * i;\n\
-               var word = eval_elem(j);\n\
-               if (j + 1u < total) {{ word |= eval_elem(j + 1u) << 16u; }}\n\
-               Y[i] = word;\n\
-             }}\n",
+             }}\n{}",
             emit_binds(
                 &[("X", "u32"), ("W", "u32"), ("BIAS", "u32"), ("BASE", "u32"), ("SITES", "u32")],
                 &[("Y", "u32")],
             ),
+            wgsl_packed_f16_word_main(64, "pu(0u)", "eval_elem"),
         );
     }
 
@@ -275,35 +257,21 @@ fn gen_conv1x1_sites_add(spec: &Spec) -> String {
         "{io}{binds}\
          fn load_bias(idx: u32) -> f32 {{ return ld_e(BIAS[idx]); }}\n\
          fn load_base(idx: u32) -> f32 {{ return ld_e(BASE[idx]); }}\n\
-         @compute @workgroup_size(64)\n\
-         fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,\n\
-                 @builtin(local_invocation_index) lid: u32) {{\n\
-           let i = linear_id(wid, nwg, lid, 64u);\n\
-           if (i >= pu(0u)) {{ return; }}\n\
+         {WGSL_MAIN_64}\
+           let i = linear_id(wid, nwg, lid, 64u); if (i >= pu(0u)) {{ return; }}\n\
            let c_in = pu(1u); let c_out = pu(2u); let hw = pu(3u); let cap = pu(4u);\n\
-           let oc = i % c_out;\n\
-           let bs = i / c_out;\n\
-           let b = bs / cap;\n\
-           let s = bs % cap;\n\
-           let srow = b * (1u + cap);\n\
-           let count = min(SITES[srow], cap);\n\
+           let oc = i % c_out; let bs = i / c_out; let b = bs / cap; let s = bs % cap;\n\
+           let srow = b * (1u + cap); let count = min(SITES[srow], cap);\n\
            let out_idx = (b * c_out + oc) * cap + s;\n\
            if (s >= count) {{ Y[out_idx] = st_e(0.0); return; }}\n\
-           let px = SITES[srow + 1u + s];\n\
-           var acc = 0.0;\n\
-           let x_base = b * c_in * hw + px;\n\
-           let w_base = oc * c_in;\n\
-           for (var ci = 0u; ci < c_in; ci++) {{\n\
-             acc = fma(ld_e(W[w_base + ci]), ld_e(X[x_base + ci * hw]), acc);\n\
-           }}\n\
-           {bias_expr}{base_expr}\
+           {dot_body}\
            Y[out_idx] = st_e(acc);\n\
          }}\n"
     )
 }
 
 /// Validate storage binding limit, logical element byte size, and packed-`u32` F16 alignment/size.
-fn check_storage_buf_fit(
+pub(super) fn check_storage_buf_fit(
     ctx: &GpuContext,
     buf: &wgpu::Buffer,
     elems: usize,
@@ -339,6 +307,18 @@ fn check_storage_buf_fit(
     Ok(())
 }
 
+/// Validate storage binding limit, logical element byte size, and packed-`u32` F16 alignment/size for a list.
+pub(super) fn check_storage_bufs_fit(
+    ctx: &GpuContext,
+    bufs: &[(&wgpu::Buffer, usize, DType, bool)],
+    label: &str,
+) -> Result<()> {
+    for &(b, elems, dt, packed) in bufs {
+        check_storage_buf_fit(ctx, b, elems, dt, packed, label)?;
+    }
+    Ok(())
+}
+
 /// Single-dispatch `Y[b, c, p] = cast(f32(X[b, c, p]) * GATE[b, c])` for dense NCHW `[B, C, H, W]`.
 pub fn channel_scale_f32_gate(
     ctx: &GpuContext,
@@ -354,29 +334,26 @@ pub fn channel_scale_f32_gate(
     let bc = prod(&[b, c])?;
     let total = prod(&[bc, hw])?;
     let packed = dtype == DType::F16 && !ctx.caps().shader_f16;
-    check_storage_buf_fit(ctx, x, total, dtype, packed, "channel_scale x")?;
-    check_storage_buf_fit(ctx, gate, bc, DType::F32, false, "channel_scale gate")?;
-    check_storage_buf_fit(ctx, y, total, dtype, packed, "channel_scale y")?;
+    check_storage_bufs_fit(
+        ctx,
+        &[(x, total, dtype, packed), (gate, bc, DType::F32, false), (y, total, dtype, packed)],
+        "channel_scale",
+    )?;
     if total == 0 {
         return Ok(());
     }
-    check_u32_len(total, OP)?;
+    check_u32_span(total, OP)?;
 
-    if packed {
-        let threads = total.div_ceil(2);
-        let k = ctx.kernel(&CHANNEL_SCALE_F32_GATE, Spec::new().bool("PACKED_HALF", true))?;
-        let p = Params::new().uz(total)?.uz(hw)?.uz(threads)?;
-        return ctx.dispatch(&k, &[x, gate, y], &p, ctx.grid_1d(threads as u64, 256)?);
-    }
-
-    let vec4 = hw.is_multiple_of(4);
-    let (units, plane) = if vec4 { (total / 4, hw / 4) } else { (total, hw) };
-    let k = ctx.kernel(
-        &CHANNEL_SCALE_F32_GATE,
-        Spec::new().bool("VEC4", vec4).bool("PACKED_HALF", false).f16(dtype == DType::F16),
-    )?;
-    let p = Params::new().uz(units)?.uz(plane)?;
-    ctx.dispatch(&k, &[x, gate, y], &p, ctx.grid_1d(units as u64, 256)?)
+    let (spec, units, plane, threads) = if packed {
+        (Spec::new().bool("PACKED_HALF", true), total, hw, total.div_ceil(2))
+    } else {
+        let vec4 = hw.is_multiple_of(4);
+        let (u, pl) = if vec4 { (total / 4, hw / 4) } else { (total, hw) };
+        (Spec::new().bool("VEC4", vec4).bool("PACKED_HALF", false).f16(dtype == DType::F16), u, pl, u)
+    };
+    let k = ctx.kernel(&CHANNEL_SCALE_F32_GATE, spec)?;
+    let p = push_uz(Params::new(), &[units, plane])?;
+    ctx.dispatch(&k, &[x, gate, y], &p, ctx.grid_1d(threads as u64, 256)?)
 }
 
 /// Single-dispatch `[B, 4·reg_max, H, W] -> [B, 8, H, W]` scale-invariant FDR localization summary.
@@ -391,41 +368,29 @@ pub fn fdr_summary(
 ) -> Result<()> {
     const OP: &str = "fdr_summary";
     check_storage_slots(ctx, 2, OP)?;
-    if reg_max < 2 {
-        return Err(shape_err(format!("{OP}: reg_max must be >= 2, got {reg_max}")));
-    }
     if out_dtype == DType::F16 && !ctx.caps().shader_f16 {
         return Err(GpuError::Unsupported("fdr_summary: F16 output requires shader-f16"));
     }
-    let hw = prod(&[h, w])?;
-    let pixels = prod(&[b, hw])?;
-    let in_ch = prod(&[4, reg_max])?;
-    let in_elems = prod(&[pixels, in_ch])?;
-    let out_elems = prod(&[pixels, 8])?;
+    let (hw, pixels, in_elems, out_elems) = fdr_summary_dims([b, reg_max, h, w], OP)?;
     let in_packed = in_dtype == DType::F16 && !ctx.caps().shader_f16;
-    check_storage_buf_fit(ctx, box_logits, in_elems, in_dtype, in_packed, "fdr_summary box_logits")?;
-    check_storage_buf_fit(ctx, out, out_elems, out_dtype, false, "fdr_summary out")?;
+    check_storage_bufs_fit(
+        ctx,
+        &[(box_logits, in_elems, in_dtype, in_packed), (out, out_elems, out_dtype, false)],
+        OP,
+    )?;
     if pixels == 0 {
         return Ok(());
     }
-    check_u32_len(in_elems.max(out_elems), OP)?;
+    check_u32_span(in_elems.max(out_elems), OP)?;
 
-    let in_f16 = in_dtype == DType::F16 && !in_packed;
-    let out_f16 = out_dtype == DType::F16;
-    let r_spec = if reg_max <= MAX_REG_MAX { reg_max as u32 } else { 0 };
-    let spec = Spec::new()
-        .bool("IN_PACKED_HALF", in_packed)
-        .bool("IN_F16", in_f16)
-        .bool("OUT_F16", out_f16)
-        .u32("R", r_spec)
-        .f16(in_f16 || out_f16);
+    let spec = spec_f16_flags(
+        Spec::new()
+            .bool("IN_PACKED_HALF", in_packed)
+            .u32("R", if reg_max <= MAX_REG_MAX { reg_max as u32 } else { 0 }),
+        &[("IN_F16", in_dtype == DType::F16 && !in_packed), ("OUT_F16", out_dtype == DType::F16)],
+    );
     let k = ctx.kernel(&FDR_SUMMARY, spec)?;
-    let p = Params::new()
-        .uz(pixels)?
-        .uz(hw)?
-        .uz(reg_max)?
-        .f(1.0 / (reg_max - 1) as f32)
-        .f(1.0 / (reg_max as f32).ln());
+    let p = fdr_summary_params(pixels, hw, reg_max)?;
     ctx.dispatch(&k, &[box_logits, out], &p, ctx.grid_1d(pixels as u64, 256)?)
 }
 
@@ -458,8 +423,16 @@ pub fn conv1x1_sites_add(
         cap.checked_add(1).ok_or_else(|| shape_err(format!("{OP}: cap={cap} overflows 1 + cap")))?;
     let sites_elems = prod(&[b, site_stride])?;
     let packed = dtype == DType::F16 && !ctx.caps().shader_f16;
-    check_storage_buf_fit(ctx, x, in_elems, dtype, packed, "conv1x1_sites_add x")?;
-    check_storage_buf_fit(ctx, weight, w_elems, dtype, packed, "conv1x1_sites_add weight")?;
+    check_storage_bufs_fit(
+        ctx,
+        &[
+            (x, in_elems, dtype, packed),
+            (weight, w_elems, dtype, packed),
+            (sites, sites_elems, DType::F32, false),
+            (out, out_elems, dtype, packed),
+        ],
+        OP,
+    )?;
     if let Some(bi) = bias {
         check_storage_buf_fit(ctx, bi, c_out, dtype, packed, "conv1x1_sites_add bias")?;
     }
@@ -468,19 +441,17 @@ pub fn conv1x1_sites_add(
         (SitesBaseMode::Map, Some(ba)) => {
             let base_elems = prod(&[b, c_out, hw])?;
             check_storage_buf_fit(ctx, ba, base_elems, dtype, packed, "conv1x1_sites_add base map")?;
-            check_u32_len(base_elems, OP)?;
+            check_u32_span(base_elems, OP)?;
         }
         (SitesBaseMode::Sites, Some(ba)) => {
             check_storage_buf_fit(ctx, ba, out_elems, dtype, packed, "conv1x1_sites_add base sites")?;
         }
         (_, None) => return Err(shape_err(format!("{OP}: missing base buffer for {base_mode:?}"))),
     }
-    check_storage_buf_fit(ctx, sites, sites_elems, DType::F32, false, "conv1x1_sites_add sites")?;
-    check_storage_buf_fit(ctx, out, out_elems, dtype, packed, "conv1x1_sites_add out")?;
     if b == 0 {
         return Ok(());
     }
-    check_u32_len(in_elems.max(out_elems).max(sites_elems).max(w_elems), OP)?;
+    check_u32_span(in_elems.max(out_elems).max(sites_elems).max(w_elems), OP)?;
 
     let d = ctx.dummy();
     let binds = [x, weight, bias.unwrap_or(d), base.unwrap_or(d), sites, out];
@@ -490,14 +461,9 @@ pub fn conv1x1_sites_add(
         .bool("HAS_BIAS", bias.is_some())
         .f16(dtype == DType::F16 && !packed);
     let k = ctx.kernel(&CONV1X1_SITES_ADD, spec)?;
-    if packed {
-        let words = out_elems.div_ceil(2);
-        let p = Params::new().uz(out_elems)?.uz(c_in)?.uz(c_out)?.uz(hw)?.uz(cap)?.uz(words)?;
-        ctx.dispatch(&k, &binds, &p, ctx.grid_1d(words as u64, 64)?)
-    } else {
-        let p = Params::new().uz(out_elems)?.uz(c_in)?.uz(c_out)?.uz(hw)?.uz(cap)?;
-        ctx.dispatch(&k, &binds, &p, ctx.grid_1d(out_elems as u64, 64)?)
-    }
+    let p = push_uz(Params::new(), &[out_elems, c_in, c_out, hw, cap])?;
+    let threads = if packed { out_elems.div_ceil(2) } else { out_elems };
+    ctx.dispatch(&k, &binds, &p, ctx.grid_1d(threads as u64, 64)?)
 }
 
 #[cfg(test)]
@@ -509,47 +475,33 @@ mod tests {
 
     #[test]
     fn fdr_mhc_wgsl_is_portable_without_subgroups() {
-        for &packed in &[false, true] {
-            for &vec4 in &[false, true] {
-                for &f16 in &[false, true] {
-                    if packed && (vec4 || f16) {
-                        continue;
-                    }
-                    let wgsl = portable_wgsl(
-                        &CHANNEL_SCALE_F32_GATE,
-                        Spec::new().bool("VEC4", vec4).bool("PACKED_HALF", packed).f16(f16),
-                    );
-                    if !f16 {
-                        assert!(!wgsl.contains("enable f16"), "unexpected enable f16:\n{wgsl}");
-                    }
-                }
-            }
+        for (packed, vec4, f16) in [
+            (false, false, false),
+            (false, false, true),
+            (false, true, false),
+            (false, true, true),
+            (true, false, false),
+        ] {
+            let sp = Spec::new().bool("VEC4", vec4).bool("PACKED_HALF", packed).f16(f16);
+            let wgsl = portable_wgsl(&CHANNEL_SCALE_F32_GATE, sp);
+            assert!(f16 || !wgsl.contains("enable f16"), "unexpected enable f16:\n{wgsl}");
         }
         for (in_packed, in_f16, out_f16) in
             [(false, false, false), (false, true, false), (false, true, true), (true, false, false)]
         {
-            for &r in &[0u32, 16] {
-                portable_wgsl(
-                    &FDR_SUMMARY,
-                    Spec::new()
-                        .bool("IN_PACKED_HALF", in_packed)
-                        .bool("IN_F16", in_f16)
-                        .bool("OUT_F16", out_f16)
-                        .u32("R", r)
-                        .f16(in_f16 || out_f16),
-                );
+            for r in [0u32, 16] {
+                let sp = Spec::new().bool("IN_PACKED_HALF", in_packed).u32("R", r);
+                portable_wgsl(&FDR_SUMMARY, spec_f16_flags(sp, &[("IN_F16", in_f16), ("OUT_F16", out_f16)]));
             }
         }
         for (packed, f16) in [(false, false), (false, true), (true, false)] {
-            for base_mode in 0u32..=2 {
-                let wgsl = portable_wgsl(
-                    &CONV1X1_SITES_ADD,
-                    Spec::new()
-                        .bool("PACKED_HALF", packed)
-                        .u32("BASE_MODE", base_mode)
-                        .bool("HAS_BIAS", true)
-                        .f16(f16),
-                );
+            for bm in 0u32..=2 {
+                let sp = Spec::new()
+                    .bool("PACKED_HALF", packed)
+                    .u32("BASE_MODE", bm)
+                    .bool("HAS_BIAS", true)
+                    .f16(f16);
+                let wgsl = portable_wgsl(&CONV1X1_SITES_ADD, sp);
                 assert!(!wgsl.contains("workgroupBarrier"), "unexpected barrier:\n{wgsl}");
             }
         }
@@ -557,31 +509,25 @@ mod tests {
 
     fn fdr_summary_cpu_ref(logits: &[f32], b: usize, rm: usize, hw: usize) -> Vec<f32> {
         let mut out = vec![0.0f32; b * 8 * hw];
-        let inv_rm1 = 1.0 / (rm - 1) as f32;
-        let inv_log_r = 1.0 / (rm as f32).ln();
+        let (inv_rm1, inv_log_r) = (1.0 / (rm - 1) as f64, 1.0 / (rm as f64).ln());
         for bi in 0..b {
             for side in 0..4 {
                 for p in 0..hw {
                     let base = (bi * 4 + side) * rm * hw + p;
-                    let mut m = f32::NEG_INFINITY;
-                    let mut has_nan = false;
+                    let (mut m, mut has_nan) = (f32::NEG_INFINITY, false);
                     for k in 0..rm {
                         let v = logits[base + k * hw];
-                        if v.is_nan() {
-                            has_nan = true;
-                        }
+                        has_nan |= v.is_nan();
                         if v > m {
                             m = v;
                         }
                     }
                     if has_nan || !m.is_finite() {
-                        out[(bi * 8 + side) * hw + p] = f32::NAN;
-                        out[(bi * 8 + 4 + side) * hw + p] = f32::NAN;
+                        (out[(bi * 8 + side) * hw + p], out[(bi * 8 + 4 + side) * hw + p]) =
+                            (f32::NAN, f32::NAN);
                         continue;
                     }
-                    let mut z = 0.0f64;
-                    let mut dist = 0.0f64;
-                    let mut su = 0.0f64;
+                    let (mut z, mut dist, mut su) = (0.0f64, 0.0f64, 0.0f64);
                     for k in 0..rm {
                         let u = f64::from(logits[base + k * hw]) - f64::from(m);
                         let e = u.exp();
@@ -591,9 +537,8 @@ mod tests {
                             su += e * u;
                         }
                     }
-                    out[(bi * 8 + side) * hw + p] = ((dist / z) * f64::from(inv_rm1)) as f32;
-                    let ent = (z.ln() - su / z).max(0.0) * f64::from(inv_log_r);
-                    out[(bi * 8 + 4 + side) * hw + p] = ent as f32;
+                    out[(bi * 8 + side) * hw + p] = ((dist / z) * inv_rm1) as f32;
+                    out[(bi * 8 + 4 + side) * hw + p] = ((z.ln() - su / z).max(0.0) * inv_log_r) as f32;
                 }
             }
         }
@@ -602,31 +547,32 @@ mod tests {
 
     #[test]
     fn gpu_channel_scale_fdr_summary_and_sites_add_match_cpu() {
+        use crate::kernels::assert_close_slice;
         let Some(ctx) = ctx() else { return };
         let mut rng = Rng::seed(2026);
 
         // 1. channel_scale_f32_gate (VEC4 and non-VEC4, F32 + F16)
         for &(b, c, h, w) in &[(2usize, 8usize, 4usize, 4usize), (1, 5, 3, 5)] {
-            let x: Vec<f32> = (0..b * c * h * w).map(|_| rng.uniform(-2.0, 2.0)).collect();
-            let g: Vec<f32> = (0..b * c).map(|_| rng.uniform(0.1, 1.9)).collect();
-            let (xb, gb) = (upload_pod(&ctx, &x), upload_pod(&ctx, &g));
-            let yb = ctx.alloc((x.len() * 4) as u64).unwrap();
-            channel_scale_f32_gate(&ctx, xb.raw(), gb.raw(), yb.raw(), [b, c, h, w], DType::F32).unwrap();
-            let got: Vec<f32> = read_pod(&ctx, yb.raw(), x.len());
             let hw = h * w;
-            for (idx, (&got_v, &xv)) in got.iter().zip(&x).enumerate() {
-                let want = xv * g[idx / hw];
-                assert!((got_v - want).abs() < 1e-6, "scale f32 idx={idx}: got {got_v} want {want}");
-            }
+            let x: Vec<f32> = (0..b * c * hw).map(|_| rng.uniform(-2.0, 2.0)).collect();
+            let g: Vec<f32> = (0..b * c).map(|_| rng.uniform(0.1, 1.9)).collect();
+            let (xb, gb, yb) =
+                (upload_pod(&ctx, &x), upload_pod(&ctx, &g), ctx.alloc((x.len() * 4) as u64).unwrap());
+            channel_scale_f32_gate(&ctx, xb.raw(), gb.raw(), yb.raw(), [b, c, h, w], DType::F32).unwrap();
+            let want: Vec<f32> = x.iter().enumerate().map(|(i, &v)| v * g[i / hw]).collect();
+            assert_close_slice(&read_pod(&ctx, yb.raw(), x.len()), &want, 1e-6, "scale f32");
             let x16 = f16_round(&x);
-            let x16b = upload_dtype(&ctx, &x, DType::F16);
-            let y16b = ctx.alloc(DType::F16.bytes(x.len())).unwrap();
+            let (x16b, y16b) =
+                (upload_dtype(&ctx, &x, DType::F16), ctx.alloc(DType::F16.bytes(x.len())).unwrap());
             channel_scale_f32_gate(&ctx, x16b.raw(), gb.raw(), y16b.raw(), [b, c, h, w], DType::F16).unwrap();
-            let got16 = read_dtype(&ctx, y16b.raw(), x.len(), DType::F16);
-            for (idx, (&got_v, &xf)) in got16.iter().zip(&x16).enumerate() {
-                let want = half::f16::from_f32(xf * g[idx / hw]).to_f32();
-                assert!((got_v - want).abs() <= 1e-3, "scale f16 idx={idx}: got {got_v} want {want}");
-            }
+            let want16: Vec<f32> =
+                x16.iter().enumerate().map(|(i, &v)| half::f16::from_f32(v * g[i / hw]).to_f32()).collect();
+            assert_close_slice(
+                &read_dtype(&ctx, y16b.raw(), x.len(), DType::F16),
+                &want16,
+                1e-3,
+                "scale f16",
+            );
         }
 
         // 2. fdr_summary (normal + extreme logits + reg_max=16 & reg_max=36 dynamic, F32 & F16)
@@ -634,13 +580,10 @@ mod tests {
             let hw = h * w;
             let mut logits: Vec<f32> = (0..b * 4 * rm * hw).map(|_| rng.uniform(-6.0, 6.0)).collect();
             if rm == 4 {
-                logits[hw] = f32::NEG_INFINITY; // side 0, bin 1, px 0
-                logits[4 * hw] = 500.0; // side 1, bin 0, px 0
-                logits[5 * hw] = -500.0;
+                (logits[hw], logits[4 * hw], logits[5 * hw]) = (f32::NEG_INFINITY, 500.0, -500.0);
             }
             let want = fdr_summary_cpu_ref(&logits, b, rm, hw);
-            let lb = upload_pod(&ctx, &logits);
-            let ob = ctx.alloc((b * 8 * hw * 4) as u64).unwrap();
+            let (lb, ob) = (upload_pod(&ctx, &logits), ctx.alloc((b * 8 * hw * 4) as u64).unwrap());
             fdr_summary(&ctx, lb.raw(), ob.raw(), [b, rm, h, w], DType::F32, DType::F32).unwrap();
             let got: Vec<f32> = read_pod(&ctx, ob.raw(), b * 8 * hw);
             for (i, (&gv, &wv)) in got.iter().zip(&want).enumerate() {
@@ -652,20 +595,14 @@ mod tests {
             if rm == 16 {
                 let want16 = fdr_summary_cpu_ref(&f16_round(&logits), b, rm, hw);
                 let l16b = upload_dtype(&ctx, &logits, DType::F16);
-                // F16 input -> F32 output works both with and without shader-f16 (packed-u32 fallback).
                 let o32b = ctx.alloc((b * 8 * hw * 4) as u64).unwrap();
                 fdr_summary(&ctx, l16b.raw(), o32b.raw(), [b, rm, h, w], DType::F16, DType::F32).unwrap();
-                let got32: Vec<f32> = read_pod(&ctx, o32b.raw(), b * 8 * hw);
-                for (i, (&gv, &wv)) in got32.iter().zip(&want16).enumerate() {
-                    assert!((gv - wv).abs() <= 1e-5, "fdr_summary f16->f32 i={i}: got {gv} want {wv}");
-                }
+                assert_close_slice(&read_pod(&ctx, o32b.raw(), b * 8 * hw), &want16, 1e-5, "fdr f16->f32");
                 if ctx.caps().shader_f16 {
                     let o16b = ctx.alloc(DType::F16.bytes(b * 8 * hw)).unwrap();
                     fdr_summary(&ctx, l16b.raw(), o16b.raw(), [b, rm, h, w], DType::F16, DType::F16).unwrap();
                     let got16 = read_dtype(&ctx, o16b.raw(), b * 8 * hw, DType::F16);
-                    for (i, (&gv, &wv)) in got16.iter().zip(&want16).enumerate() {
-                        assert!((gv - wv).abs() <= 2e-3, "fdr_summary f16->f16 i={i}: got {gv} want {wv}");
-                    }
+                    assert_close_slice(&got16, &want16, 2e-3, "fdr f16->f16");
                 }
             }
         }
@@ -673,19 +610,17 @@ mod tests {
         // 3. conv1x1_sites_add (Map residual, None residual, Sites residual, F32 + F16)
         let (b, ci, co, h, w, cap) = (2usize, 32usize, 64usize, 4usize, 4usize, 8usize);
         let hw = h * w;
-        let x: Vec<f32> = (0..b * ci * hw).map(|_| rng.uniform(-1.0, 1.0)).collect();
-        let wt: Vec<f32> = (0..co * ci).map(|_| rng.uniform(-0.5, 0.5)).collect();
-        let bi: Vec<f32> = (0..co).map(|_| rng.uniform(-0.2, 0.2)).collect();
-        let base_map: Vec<f32> = (0..b * co * hw).map(|_| rng.uniform(-1.0, 1.0)).collect();
-        let base_sites: Vec<f32> = (0..b * co * cap).map(|_| rng.uniform(-1.0, 1.0)).collect();
+        let mut rv = |n, lo, hi| (0..n).map(|_| rng.uniform(lo, hi)).collect::<Vec<f32>>();
+        let (x, wt, bi, base_map, base_sites) = (
+            rv(b * ci * hw, -1.0, 1.0),
+            rv(co * ci, -0.5, 0.5),
+            rv(co, -0.2, 0.2),
+            rv(b * co * hw, -1.0, 1.0),
+            rv(b * co * cap, -1.0, 1.0),
+        );
         let mut sites = vec![0u32; b * (1 + cap)];
-        sites[0] = 3;
-        sites[1] = 0;
-        sites[2] = 7;
-        sites[3] = 15;
-        sites[1 + cap] = 2;
-        sites[2 + cap] = 4;
-        sites[3 + cap] = 11;
+        sites[..4].copy_from_slice(&[3, 0, 7, 15]);
+        sites[1 + cap..4 + cap].copy_from_slice(&[2, 4, 11]);
         let (xb, wb, bb, mb, bsb, sb) = (
             upload_pod(&ctx, &x),
             upload_pod(&ctx, &wt),
@@ -717,109 +652,65 @@ mod tests {
                         }
                         assert!(
                             (g - want).abs() < tol,
-                            "sites_add {tag} img={img} oc={oc} s={s}: got {g} want {want}"
+                            "sites_add {tag} img={img} oc={oc} s={s}: {g} != {want}"
                         );
                     }
                 }
             }
         };
-        for mode in [SitesBaseMode::Map, SitesBaseMode::None, SitesBaseMode::Sites] {
-            let base_opt = match mode {
-                SitesBaseMode::None => None,
-                SitesBaseMode::Map => Some(mb.raw()),
-                SitesBaseMode::Sites => Some(bsb.raw()),
-            };
-            conv1x1_sites_add(
-                &ctx,
-                xb.raw(),
-                wb.raw(),
-                Some(bb.raw()),
-                base_opt,
-                mode,
-                sb.raw(),
-                yb.raw(),
-                [b, ci, co, hw, cap],
-                DType::F32,
-            )
-            .unwrap();
-            let got: Vec<f32> = read_pod(&ctx, yb.raw(), b * co * cap);
-            check_sites(&got, mode, 1e-4, &format!("{mode:?}"));
+        let run_sites = |ins: [&wgpu::Buffer; 3], base_opt, mode, y_b, dims, dt| {
+            conv1x1_sites_add(&ctx, ins[0], ins[1], Some(ins[2]), base_opt, mode, sb.raw(), y_b, dims, dt)
+        };
+        let dims = [b, ci, co, hw, cap];
+        let f32_ins = [xb.raw(), wb.raw(), bb.raw()];
+        for (mode, base_opt) in [
+            (SitesBaseMode::Map, Some(mb.raw())),
+            (SitesBaseMode::None, None),
+            (SitesBaseMode::Sites, Some(bsb.raw())),
+        ] {
+            run_sites(f32_ins, base_opt, mode, yb.raw(), dims, DType::F32).unwrap();
+            check_sites(&read_pod(&ctx, yb.raw(), b * co * cap), mode, 1e-4, &format!("{mode:?}"));
         }
-        // F16 SitesBaseMode::Map
-        let (x16b, w16b, b16b, m16b) = (
+        let (x16b, w16b, b16b, m16b, y16b) = (
             upload_dtype(&ctx, &x, DType::F16),
             upload_dtype(&ctx, &wt, DType::F16),
             upload_dtype(&ctx, &bi, DType::F16),
             upload_dtype(&ctx, &base_map, DType::F16),
+            ctx.alloc(DType::F16.bytes(b * co * cap)).unwrap(),
         );
-        let y16b = ctx.alloc(DType::F16.bytes(b * co * cap)).unwrap();
-        conv1x1_sites_add(
-            &ctx,
-            x16b.raw(),
-            w16b.raw(),
-            Some(b16b.raw()),
-            Some(m16b.raw()),
-            SitesBaseMode::Map,
-            sb.raw(),
-            y16b.raw(),
-            [b, ci, co, hw, cap],
-            DType::F16,
-        )
-        .unwrap();
-        let got16 = read_dtype(&ctx, y16b.raw(), b * co * cap, DType::F16);
-        check_sites(&got16, SitesBaseMode::Map, 2e-2, "f16");
-        // Reject hw == 0 when b > 0 so callers never observe uninitialized `out`.
+        let f16_ins = [x16b.raw(), w16b.raw(), b16b.raw()];
+        run_sites(f16_ins, Some(m16b.raw()), SitesBaseMode::Map, y16b.raw(), dims, DType::F16).unwrap();
+        check_sites(&read_dtype(&ctx, y16b.raw(), b * co * cap, DType::F16), SitesBaseMode::Map, 2e-2, "f16");
         assert!(
-            conv1x1_sites_add(
-                &ctx,
-                xb.raw(),
-                wb.raw(),
-                Some(bb.raw()),
-                None,
-                SitesBaseMode::None,
-                sb.raw(),
-                yb.raw(),
-                [1, ci, co, 0, cap],
-                DType::F32,
-            )
-            .is_err()
+            run_sites(f32_ins, None, SitesBaseMode::None, yb.raw(), [1, ci, co, 0, cap], DType::F32).is_err()
         );
     }
 
     #[test]
     fn detection_wgsl_avoids_const_eval_nan_bitcast() {
+        use crate::kernels::assert_no_const_nonfinite;
         // Chrome Dawn/Tint rejects const-evaluated non-finite `bitcast<f32>(...)` per WGSL §15.7;
         // `f32`/`u32` detection and DFL-stats shaders store raw `0x7fc00000u` sentinels directly while
         // `f16` `fdr_summary` materializes quiet NaN at runtime via `qnan_f()` under non-finite guards.
-        let forbidden =
-            ["bitcast<f32>(0x7fc00000u)", "bitcast<f32>(0x7f800000u)", "bitcast<f32>(0xff800000u)"];
         let common = include_str!("../../shaders/detect_common.wgsl");
         assert!(common.contains("fn qnan_f()"), "detect_common.wgsl must define qnan_f()");
-        for pat in forbidden {
-            assert!(!common.contains(pat), "detect_common.wgsl must not const-eval non-finite {pat}");
-        }
+        assert_no_const_nonfinite(common, "detect_common.wgsl");
         for (name, src) in [
             ("detect.wgsl", include_str!("../../shaders/detect.wgsl")),
             ("sites_decode.wgsl", include_str!("../../shaders/sites_decode.wgsl")),
             ("dfl_stats.wgsl", include_str!("../../shaders/dfl_stats.wgsl")),
         ] {
-            for pat in forbidden {
-                assert!(!src.contains(pat), "{name} contains const-evaluated non-finite {pat}");
-            }
+            assert_no_const_nonfinite(src, name);
             assert!(src.contains("0x7fc00000u"), "{name} should store raw u32 NaN sentinel");
             assert!(!src.contains("qnan_f()"), "{name} should avoid NaN float arithmetic");
         }
         let fdr_f32 = gen_fdr_summary(&Spec::new().u32("R", 16));
-        for pat in forbidden {
-            assert!(!fdr_f32.contains(pat), "fdr_summary(f32) contains const-evaluated non-finite {pat}");
-        }
+        assert_no_const_nonfinite(&fdr_f32, "fdr_summary(f32)");
         let fdr_f32_main = fdr_f32.split("fn main(").nth(1).expect("fdr_summary(f32) main");
         assert!(fdr_f32_main.contains("0x7fc00000u"), "fdr_summary(f32) should store raw u32 NaN sentinel");
         assert!(!fdr_f32_main.contains("qnan_f()"), "fdr_summary(f32) should avoid NaN float arithmetic");
         let fdr_f16 = gen_fdr_summary(&Spec::new().f16(true).bool("OUT_F16", true).u32("R", 16));
-        for pat in forbidden {
-            assert!(!fdr_f16.contains(pat), "fdr_summary(f16) contains const-evaluated non-finite {pat}");
-        }
+        assert_no_const_nonfinite(&fdr_f16, "fdr_summary(f16)");
         assert!(
             !fdr_f16.contains("let nan_f ="),
             "fdr_summary(f16) must guard qnan_f() behind non-finite checks"

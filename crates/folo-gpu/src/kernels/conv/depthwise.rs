@@ -3,7 +3,7 @@
 
 use std::fmt::Write as _;
 
-use crate::kernels::UNARY_FN;
+use crate::kernels::{UNARY_FN, WGSL_MAIN_1D, emit_binds};
 use crate::pipeline::{Access, KernelDef, Spec};
 
 pub(super) const DW_VX: u32 = 4;
@@ -73,13 +73,9 @@ fn gen_dw_tiled(spec: &Spec, grad: bool) -> String {
     let (sh_elems, sh_total, span, out_ty) =
         (sh_h * sh_w, sh_h * sh_stride, DW_VX + kw - 1, if vec4_out { "vec4<T>" } else { "T" });
     let mut s = if grad {
-        format!(
-            "@group(0) @binding(1) var<storage, read> G: array<T>;\n@group(0) @binding(2) var<storage, read> Wt: array<T>;\n@group(0) @binding(3) var<storage, read_write> GX: array<{out_ty}>;\n"
-        )
+        emit_binds(&[("G", "T"), ("Wt", "T")], &[("GX", out_ty)])
     } else {
-        format!(
-            "{UNARY_FN}@group(0) @binding(1) var<storage, read> X: array<T>;\n@group(0) @binding(2) var<storage, read> Wt: array<T>;\n@group(0) @binding(3) var<storage, read> BIAS: array<T>;\n@group(0) @binding(4) var<storage, read_write> Y: array<{out_ty}>;\n"
-        )
+        format!("{UNARY_FN}{}", emit_binds(&[("X", "T"), ("Wt", "T"), ("BIAS", "T")], &[("Y", out_ty)]))
     };
     let (tx_u, ty_u) = if grad { (6, 7) } else { (7, 8) };
     let _ = writeln!(
@@ -205,12 +201,10 @@ pub(super) static DEPTHWISE: KernelDef = KernelDef::generated(
 
 fn dw_grad_head(gx_ty: &str, with_ld: bool) -> String {
     format!(
-        "@group(0) @binding(1) var<storage, read> G: array<T>;\n@group(0) @binding(2) var<storage, read> Wt: array<T>;\n\
-         @group(0) @binding(3) var<storage, read_write> GX: array<{gx_ty}>;\n{}\
-         @compute @workgroup_size(256)\n\
-         fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {{\n\
+        "{}{}{WGSL_MAIN_1D}\
          \x20 let i = linear_id(wid, nwg, lid, 256u); if (i >= pu(0u)) {{ return; }}\n\
          \x20 let h = pu(1u); let w = pu(2u); let oh = pu(3u); let ow = pu(4u); let cin = pu(5u);\n",
+        emit_binds(&[("G", "T"), ("Wt", "T")], &[("GX", gx_ty)]),
         if with_ld { ld_clamped("ld_g", "G") } else { String::new() }
     )
 }
@@ -343,13 +337,12 @@ fn gen_depthwise_grad(spec: &Spec) -> String {
         ""
     };
     let mut s = format!(
-        "@group(0) @binding(1) var<storage, read> G: array<{}>;\n@group(0) @binding(2) var<storage, read> X: array<T>;\n\
-         @group(0) @binding(3) var<storage, read_write> OUT: array<f32>;\n{red_decl}\n{}\
+        "{}{red_decl}\n{}\
          @compute @workgroup_size(256)\n\
          fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_index) lid: u32{extra}) {{\n\
          \x20 let g = wid.y * nwg.x + wid.x; let cout = pu(0u); let chunks = pu(1u); let co = g / chunks; let sidx = g % chunks; let valid = co < cout;\n\
          \x20 let ps = pu(2u); let np = pu(3u); let ohow = pu(4u); let ow = pu(5u); let h = pu(6u); let w = pu(7u);\n",
-        if vec4 { "vec4<T>" } else { "T" },
+        emit_binds(&[("G", if vec4 { "vec4<T>" } else { "T" }), ("X", "T")], &[("OUT", "f32")]),
         if vec4 { ld_clamped("ld_x", "X") } else { String::new() }
     );
     for t in 0..taps {
@@ -421,11 +414,12 @@ fn gen_depthwise_grad(spec: &Spec) -> String {
             let l = |k| if t0 + k < taps { format!("acc{}", t0 + k) } else { "0.0".into() };
             let _ = writeln!(
                 s,
-                "  red[lid] = vec4<f32>({}, {}, {}, {}); workgroupBarrier();\n  for (var s = 128u; s > 0u; s >>= 1u) {{ if (lid < s) {{ red[lid] += red[lid + s]; }} workgroupBarrier(); }}\n  if (lid == 0u && valid) {{ let sum = red[0];",
+                "  red[lid] = vec4<f32>({}, {}, {}, {});\n{}  if (lid == 0u && valid) {{ let sum = red[0];",
                 l(0),
                 l(1),
                 l(2),
-                l(3)
+                l(3),
+                crate::kernels::wgsl_tree256_sum("red"),
             );
             for (k, comp) in ["x", "y", "z", "w"].iter().enumerate() {
                 let t = t0 + k as u32;

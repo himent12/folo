@@ -17,7 +17,10 @@
 
 mod fused;
 
-use super::{WGSL_CHAN_MERGE, check_buf, prod, use_subgroups, vec_prelude_for, wg_chan_reduce};
+use super::{
+    WGSL_CHAN_MERGE, check_buf, prod, push_f, push_uz, spec_opt_flags, use_subgroups, vec_prelude_for,
+    wg_chan_reduce, wgsl_sh_decls,
+};
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result, shape_err};
@@ -25,34 +28,26 @@ use crate::pipeline::{Access, KernelDef, Params, Spec};
 pub(crate) use fused::fused_fits;
 use fused::{
     FUSED_BWD, FUSED_BWD_BUFFERS, FUSED_FWD, FUSED_MAX_UNITS, FUSED_STREAM_MAX_UNITS, FUSED_STREAM_MED_UNITS,
-    FUSED_STREAM_MIN_CHANNELS_LARGE, FUSED_STREAM_MIN_CHANNELS_MED, push_main_hdr, push_wg_sum2,
+    FUSED_STREAM_MIN_CHANNELS_LARGE, FUSED_STREAM_MIN_CHANNELS_MED, push_main_hdr, push_wg_sums,
 };
 
 pub(super) const COMMON: &str = include_str!("../../shaders/bn_common.wgsl");
 
-/// Emits a 256-thread Welford/Chan reduction `main` for `bn_stats` / `bn_finalize`.
-fn gen_welford_main(sg: bool, setup: &str, write: &str) -> String {
+fn gen_bn_reduce_main(sg: bool, welford: bool, setup: &str, write: &str) -> String {
     let sh_n = if sg { 8 } else { 256 };
-    let mut s = format!(
-        "{WGSL_CHAN_MERGE}\
-         var<workgroup> wn: array<f32, {sh_n}>;\nvar<workgroup> wm: array<f32, {sh_n}>;\nvar<workgroup> wq: array<f32, {sh_n}>;\n"
-    );
+    let mut s = if welford {
+        format!("{WGSL_CHAN_MERGE}{}", wgsl_sh_decls(&["wn", "wm", "wq"], "f32", sh_n))
+    } else {
+        wgsl_sh_decls(&["s1", "s2"], "f32", sh_n)
+    };
     push_main_hdr(&mut s, 256, sg);
     s.push_str(setup);
     s.push('\n');
-    s.push_str(&wg_chan_reduce(256, sg, "t", write));
-    s.push_str("}\n");
-    s
-}
-
-/// Emits a 256-thread 2-value sum reduction `main` for `bn_bwd_reduce` / `bn_bwd_finalize`.
-fn gen_sum2_main(sg: bool, setup: &str, write: &str) -> String {
-    let sh_n = if sg { 8 } else { 256 };
-    let mut s = format!("var<workgroup> s1: array<f32, {sh_n}>;\nvar<workgroup> s2: array<f32, {sh_n}>;\n");
-    push_main_hdr(&mut s, 256, sg);
-    s.push_str(setup);
-    s.push('\n');
-    push_wg_sum2(&mut s, 256, sg, "a.x", "a.y", false, write);
+    if welford {
+        s.push_str(&wg_chan_reduce(256, sg, "t", write));
+    } else {
+        push_wg_sums(&mut s, 256, sg, &[("a.x", "s1", "v1"), ("a.y", "s2", "v2")], false, Some(write));
+    }
     s.push_str("}\n");
     s
 }
@@ -153,27 +148,24 @@ impl<'a> BnView<'a> {
     }
 }
 
-fn gen_stats(spec: &Spec) -> String {
-    let main = gen_welford_main(
-        spec.is_subgroups(),
-        "let c = wid.x; let chunk = wid.y; let t = bn_stats_thread(c, chunk, lid);",
-        "let o = (c * pu(4u) + chunk) * 3u; PART[o] = acc.x; PART[o + 1u] = acc.y; PART[o + 2u] = acc.z;",
-    );
-    format!(
-        "{}const IS_STRIDED: bool = {};\n{COMMON}{}{main}",
-        vec_prelude_for(spec),
-        spec.get_bool("STRIDED"),
-        include_str!("../../shaders/bn_stats.wgsl"),
-    )
-}
-
-fn gen_finalize(spec: &Spec) -> String {
-    let main = gen_welford_main(
-        spec.is_subgroups(),
-        "let c = wid.x; let t = bn_finalize_thread(c, lid);",
-        "bn_finalize_write(c, acc.x, acc.y, acc.z);",
-    );
-    format!("{COMMON}{}{main}", include_str!("../../shaders/bn_finalize.wgsl"))
+fn gen_bn_reduce(
+    spec: &Spec,
+    welford: bool,
+    strided: bool,
+    shader: &str,
+    setup: &str,
+    write: &str,
+) -> String {
+    let main = gen_bn_reduce_main(spec.is_subgroups(), welford, setup, write);
+    if strided {
+        format!(
+            "{}const IS_STRIDED: bool = {};\n{COMMON}{shader}{main}",
+            vec_prelude_for(spec),
+            spec.get_bool("STRIDED")
+        )
+    } else {
+        format!("{COMMON}{shader}{main}")
+    }
 }
 
 fn gen_grid3d_pass(spec: &Spec, body: &str) -> String {
@@ -185,40 +177,51 @@ fn gen_grid3d_pass(spec: &Spec, body: &str) -> String {
     )
 }
 
-fn gen_bwd_reduce(spec: &Spec) -> String {
-    let main = gen_sum2_main(
-        spec.is_subgroups(),
-        "let c = wid.x; let chunk = wid.y; let a = bn_bwd_reduce_thread(c, chunk, lid);",
-        "let o = (c * pu(4u) + chunk) * 2u; PART[o] = v1; PART[o + 1u] = v2;",
-    );
-    format!(
-        "{}const IS_STRIDED: bool = {};\n{COMMON}{}{main}",
-        vec_prelude_for(spec),
-        spec.get_bool("STRIDED"),
-        include_str!("../../shaders/bn_bwd_reduce.wgsl"),
-    )
-}
-
-fn gen_bwd_finalize(spec: &Spec) -> String {
-    let main = gen_sum2_main(
-        spec.is_subgroups(),
-        "let c = wid.x; let a = bn_bwd_finalize_thread(c, lid);",
-        "bn_bwd_finalize_write(c, v1, v2);",
-    );
-    format!("{COMMON}{}{main}", include_str!("../../shaders/bn_bwd_finalize.wgsl"))
-}
-
 use Access::{Read as R, ReadWrite as RW};
 
-static STATS: KernelDef = KernelDef::generated("bn_stats", &[R, RW], gen_stats);
-static FINALIZE: KernelDef =
-    KernelDef::generated("bn_finalize", &[R, R, R, RW, RW, RW, RW, RW], gen_finalize);
+static STATS: KernelDef = KernelDef::generated("bn_stats", &[R, RW], |s| {
+    gen_bn_reduce(
+        s,
+        true,
+        true,
+        include_str!("../../shaders/bn_stats.wgsl"),
+        "let c = wid.x; let chunk = wid.y; let t = bn_stats_thread(c, chunk, lid);",
+        "let o = (c * pu(4u) + chunk) * 3u; PART[o] = acc.x; PART[o + 1u] = acc.y; PART[o + 2u] = acc.z;",
+    )
+});
+static FINALIZE: KernelDef = KernelDef::generated("bn_finalize", &[R, R, R, RW, RW, RW, RW, RW], |s| {
+    gen_bn_reduce(
+        s,
+        true,
+        false,
+        include_str!("../../shaders/bn_finalize.wgsl"),
+        "let c = wid.x; let t = bn_finalize_thread(c, lid);",
+        "bn_finalize_write(c, acc.x, acc.y, acc.z);",
+    )
+});
 static APPLY: KernelDef = KernelDef::generated("bn_apply", &[R, R, RW], |s| {
     gen_grid3d_pass(s, include_str!("../../shaders/bn_apply.wgsl"))
 });
-static BWD_REDUCE: KernelDef = KernelDef::generated("bn_bwd_reduce", &[R, R, R, R, R, R, RW], gen_bwd_reduce);
-static BWD_FINALIZE: KernelDef =
-    KernelDef::generated("bn_bwd_finalize", &[R, R, R, R, R, RW, RW, RW], gen_bwd_finalize);
+static BWD_REDUCE: KernelDef = KernelDef::generated("bn_bwd_reduce", &[R, R, R, R, R, R, RW], |s| {
+    gen_bn_reduce(
+        s,
+        false,
+        true,
+        include_str!("../../shaders/bn_bwd_reduce.wgsl"),
+        "let c = wid.x; let chunk = wid.y; let a = bn_bwd_reduce_thread(c, chunk, lid);",
+        "let o = (c * pu(4u) + chunk) * 2u; PART[o] = v1; PART[o + 1u] = v2;",
+    )
+});
+static BWD_FINALIZE: KernelDef = KernelDef::generated("bn_bwd_finalize", &[R, R, R, R, R, RW, RW, RW], |s| {
+    gen_bn_reduce(
+        s,
+        false,
+        false,
+        include_str!("../../shaders/bn_bwd_finalize.wgsl"),
+        "let c = wid.x; let a = bn_bwd_finalize_thread(c, lid);",
+        "bn_bwd_finalize_write(c, v1, v2);",
+    )
+});
 static BWD_DX: KernelDef = KernelDef::generated("bn_bwd_dx", &[R, R, R, RW], |s| {
     gen_grid3d_pass(s, include_str!("../../shaders/bn_bwd_dx.wgsl"))
 });
@@ -248,14 +251,7 @@ impl BnDesc {
     }
 
     fn walk_params(&self, hw_units: usize, m_units: usize, chunks: usize, len: usize) -> Result<Params> {
-        Params::new()
-            .uz(self.c)?
-            .uz(hw_units)?
-            .uz(m_units)?
-            .uz(len)?
-            .uz(chunks)?
-            .uz(256 / hw_units)?
-            .uz(256 % hw_units)
+        push_uz(Params::new(), &[self.c, hw_units, m_units, len, chunks, 256 / hw_units, 256 % hw_units])
     }
 }
 
@@ -283,8 +279,26 @@ fn pick_fused(ctx: &GpuContext, m_u: usize, c: usize, chunks: usize, is_bwd: boo
     }
 }
 
-fn with_flag(spec: Spec, name: &'static str, cond: bool) -> Spec {
-    if cond { spec.bool(name, true) } else { spec }
+fn push_strided(p: Params, strided: bool, vals: &[usize]) -> Result<Params> {
+    if strided { push_uz(p, vals) } else { Ok(p) }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bn_fused_spec(
+    act: u32,
+    vec: bool,
+    running: Option<bool>,
+    regs: u32,
+    wg: u32,
+    half: bool,
+    sg: bool,
+    strided: bool,
+) -> Spec {
+    let mut sp = Spec::new().u32("ACT", act).bool("VEC4", vec);
+    if let Some(r) = running {
+        sp = sp.bool("RUNNING", r);
+    }
+    spec_opt_flags(sp.u32("REGS", regs).u32("WG", wg).f16(half).subgroups(sg), &[("STRIDED", strided)])
 }
 
 /// Dispatches `APPLY` or `BWD_DX` with optional division-free 3D grid and `STRIDED` view parameters.
@@ -301,18 +315,12 @@ fn dispatch_elementwise_pass(
     let lim = ctx.caps().max_workgroups_per_dim as usize;
     let gx = hw_u.div_ceil(512);
     let grid3d = (gx <= lim && d.c <= lim && d.n <= lim).then_some([gx as u32, d.c as u32, d.n as u32]);
-    let spec = with_flag(
-        with_flag(Spec::new().u32("ACT", act).bool("VEC4", vec).f16(half), "GRID3D", grid3d.is_some()),
-        "STRIDED",
-        strided,
+    let spec = spec_opt_flags(
+        Spec::new().u32("ACT", act).bool("VEC4", vec).f16(half),
+        &[("GRID3D", grid3d.is_some()), ("STRIDED", strided)],
     );
     let k = ctx.kernel(def, spec)?;
-    let mut p = Params::new().uz(units)?.uz(d.c)?.uz(hw_u)?;
-    if strided {
-        for &v in extra_params {
-            p = p.uz(v)?;
-        }
-    }
+    let p = push_strided(Params::new().uz(units)?.uz(d.c)?.uz(hw_u)?, strided, extra_params)?;
     let grid = match grid3d {
         Some(g) => g,
         None => ctx.grid_1d(units as u64, 256)?,
@@ -336,6 +344,21 @@ pub fn batch_norm_forward(
     invstd: &wgpu::Buffer,
 ) -> Result<()> {
     batch_norm_forward_strided(ctx, d, BnView::dense(x, d), w, b, eps, running, y, mean, invstd)
+}
+
+fn bn_setup(
+    d: &BnDesc,
+    total: usize,
+    m: usize,
+    views: &[BnView<'_>],
+) -> (bool, bool, usize, usize, usize, usize, usize, usize) {
+    let strided = views.iter().any(|v| !v.is_dense(d));
+    let vec = d.hw.is_multiple_of(4)
+        && views.iter().all(|v| v.offset.is_multiple_of(4) && v.n_stride.is_multiple_of(4));
+    let q = if vec { 4 } else { 1 };
+    let (units, hw_u, m_u) = (total / q, d.hw / q, m / q);
+    let (chunks, len) = plan(m_u, d.c, vec);
+    (strided, vec, q, units, hw_u, m_u, chunks, len)
 }
 
 /// Train-mode forward reading `x` from a dense or channel-slice [`BnView`] without copying it first.
@@ -362,59 +385,36 @@ pub fn batch_norm_forward_strided(
         check_buf(r.mean, d.c, DType::F32, "running_mean")?;
         check_buf(r.var, d.c, DType::F32, "running_var")?;
     }
-    let strided = !x.is_dense(d);
-    let vec = d.hw.is_multiple_of(4) && x.offset.is_multiple_of(4) && x.n_stride.is_multiple_of(4);
-    let q = if vec { 4 } else { 1 };
-    let (units, hw_u, m_u) = (total / q, d.hw / q, m / q);
+    let (strided, vec, q, units, hw_u, m_u, chunks, len) = bn_setup(d, total, m, &[x]);
     let (x_off_u, x_ns_u) = (x.offset / q, x.n_stride / q);
-    let (chunks, len) = plan(m_u, d.c, vec);
-    let half = d.dtype == DType::F16;
-    let sg = use_subgroups(ctx);
+    let (half, sg) = (d.dtype == DType::F16, use_subgroups(ctx));
     let mom = running.as_ref().map_or(0.0, |r| r.momentum);
     let unbias = if m > 1 { m as f64 / (m as f64 - 1.0) } else { 1.0 };
     let (rm, rv) = running.as_ref().map_or((ctx.dummy(), ctx.dummy()), |r| (r.mean, r.var));
 
     if let Some((wg, regs)) = pick_fused(ctx, m_u, d.c, chunks, false) {
-        let spec = with_flag(
-            Spec::new()
-                .u32("ACT", d.act.code())
-                .bool("VEC4", vec)
-                .bool("RUNNING", running.is_some())
-                .u32("REGS", regs)
-                .u32("WG", wg)
-                .f16(half)
-                .subgroups(sg),
-            "STRIDED",
-            strided,
-        );
-        let k = ctx.kernel(&FUSED_FWD, spec)?;
+        let k = ctx.kernel(
+            &FUSED_FWD,
+            bn_fused_spec(d.act.code(), vec, Some(running.is_some()), regs, wg, half, sg, strided),
+        )?;
         let wgz = wg as usize;
-        let p = Params::new()
-            .uz(d.c)?
-            .uz(hw_u)?
-            .uz(m_u)?
-            .uz(x_off_u)?
-            .uz(x_ns_u)?
-            .uz(wgz / hw_u)?
-            .uz(wgz % hw_u)?
-            .f(eps)
-            .f(1.0 - mom)
-            .f(mom)
-            .f(mom * unbias as f32);
+        let p = push_f(
+            push_uz(Params::new(), &[d.c, hw_u, m_u, x_off_u, x_ns_u, wgz / hw_u, wgz % hw_u])?,
+            &[eps, 1.0 - mom, mom, mom * unbias as f32],
+        );
         return ctx.dispatch(&k, &[x.buf, w, b, y, mean, invstd, rm, rv], &p, [d.c as u32, 1, 1]);
     }
 
     let part = ctx.alloc(DType::F32.bytes(prod(&[d.c, chunks, 3])?))?;
     let coef = ctx.alloc(DType::F32.bytes(4 * d.c))?;
-
     let k = ctx.kernel(
         &STATS,
-        with_flag(Spec::new().u32("ACT", 0).bool("VEC4", vec).f16(half).subgroups(sg), "STRIDED", strided),
+        spec_opt_flags(
+            Spec::new().u32("ACT", 0).bool("VEC4", vec).f16(half).subgroups(sg),
+            &[("STRIDED", strided)],
+        ),
     )?;
-    let mut p = d.walk_params(hw_u, m_u, chunks, len)?;
-    if strided {
-        p = p.uz(x_off_u)?.uz(x_ns_u)?;
-    }
+    let p = push_strided(d.walk_params(hw_u, m_u, chunks, len)?, strided, &[x_off_u, x_ns_u])?;
     ctx.dispatch(&k, &[x.buf, part.raw()], &p, [d.c as u32, chunks as u32, 1])?;
 
     let k =
@@ -489,38 +489,19 @@ pub fn batch_norm_backward_strided(
     {
         check_buf(buf, d.c, DType::F32, what)?;
     }
-    let strided = !x.is_dense(d) || !g.is_dense(d);
-    let vec = d.hw.is_multiple_of(4)
-        && [x.offset, x.n_stride, g.offset, g.n_stride].iter().all(|v| v.is_multiple_of(4));
-    let q = if vec { 4 } else { 1 };
-    let (units, hw_u, m_u) = (total / q, d.hw / q, m / q);
+    let (strided, vec, q, units, hw_u, m_u, chunks, len) = bn_setup(d, total, m, &[x, g]);
     let views = [x.offset / q, x.n_stride / q, g.offset / q, g.n_stride / q];
-    let (chunks, len) = plan(m_u, d.c, vec);
-    let act = d.act.code();
-    let half = d.dtype == DType::F16;
-    let sg = use_subgroups(ctx);
-    let inv_m = (1.0 / m as f64) as f32;
+    let (act, half, sg, inv_m) =
+        (d.act.code(), d.dtype == DType::F16, use_subgroups(ctx), (1.0 / m as f64) as f32);
 
     if let Some((wg, regs)) = pick_fused(ctx, m_u, d.c, chunks, true) {
-        let spec = with_flag(
-            Spec::new()
-                .u32("ACT", act)
-                .bool("VEC4", vec)
-                .u32("REGS", regs)
-                .u32("WG", wg)
-                .f16(half)
-                .subgroups(sg),
-            "STRIDED",
-            strided,
-        );
-        let k = ctx.kernel(&FUSED_BWD, spec)?;
+        let k = ctx.kernel(&FUSED_BWD, bn_fused_spec(act, vec, None, regs, wg, half, sg, strided))?;
         let wgz = wg as usize;
-        let mut p = Params::new().uz(d.c)?.uz(hw_u)?.uz(m_u)?.f(inv_m).at(5).uz(wgz / hw_u)?.uz(wgz % hw_u)?;
-        if strided {
-            for v in views {
-                p = p.uz(v)?;
-            }
-        }
+        let p = push_strided(
+            Params::new().uz(d.c)?.uz(hw_u)?.uz(m_u)?.f(inv_m).at(5).uz(wgz / hw_u)?.uz(wgz % hw_u)?,
+            strided,
+            &views,
+        )?;
         return ctx.dispatch(&k, &[x.buf, g.buf, mean, invstd, w, b, dx, dw, db], &p, [d.c as u32, 1, 1]);
     }
 
@@ -529,14 +510,12 @@ pub fn batch_norm_backward_strided(
 
     let k = ctx.kernel(
         &BWD_REDUCE,
-        with_flag(Spec::new().u32("ACT", act).bool("VEC4", vec).f16(half).subgroups(sg), "STRIDED", strided),
+        spec_opt_flags(
+            Spec::new().u32("ACT", act).bool("VEC4", vec).f16(half).subgroups(sg),
+            &[("STRIDED", strided)],
+        ),
     )?;
-    let mut p = d.walk_params(hw_u, m_u, chunks, len)?;
-    if strided {
-        for v in views {
-            p = p.uz(v)?;
-        }
-    }
+    let p = push_strided(d.walk_params(hw_u, m_u, chunks, len)?, strided, &views)?;
     ctx.dispatch(&k, &[x.buf, g.buf, mean, invstd, w, b, part.raw()], &p, [d.c as u32, chunks as u32, 1])?;
 
     let k = ctx.kernel(&BWD_FINALIZE, Spec::new().u32("ACT", 0).subgroups(sg))?;

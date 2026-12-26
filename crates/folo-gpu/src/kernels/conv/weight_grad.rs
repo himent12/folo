@@ -11,23 +11,19 @@ use crate::error::Result;
 use crate::kernels::gemm::{
     self, BatchStrides, GEMM, GemmDesc, TileConfig, base_spec, gemm_params, grid_mn, matmul_spec,
 };
-use crate::kernels::{check_buf, coop, prod};
+use crate::kernels::{WGSL_MAIN_64, check_buf, coop, emit_binds, prod};
 use crate::pipeline::{Access, Kernel, KernelDef, Params, Spec};
 
 fn gen_wgrad_reduce(spec: &Spec) -> String {
-    let head = "@group(0) @binding(1) var<storage, read> PART: array<vec4<f32>>;\n\
-                @group(0) @binding(2) var<storage, read_write> GW: array<vec4<T>>;\n";
+    let head = emit_binds(&[("PART", "vec4<f32>")], &[("GW", "vec4<T>")]);
     if spec.get_bool("FLAT") {
         return format!(
-            "{head}@compute @workgroup_size(64)\n\
-             fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {{\n\
-             \x20 let wn4 = pu(0u); let splits = pu(1u); let col = linear_id(wid, nwg, lid, 64u);\n\
-             \x20 if (col >= wn4) {{ return; }}\n\
+            "{head}{WGSL_MAIN_64}\
+             \x20 let wn4 = pu(0u); let splits = pu(1u); let col = linear_id(wid, nwg, lid, 64u); if (col >= wn4) {{ return; }}\n\
              \x20 var a0 = vec4<f32>(0.0); var a1 = vec4<f32>(0.0); var a2 = vec4<f32>(0.0); var a3 = vec4<f32>(0.0);\n\
              \x20 var s = 0u; var off = col; let step4 = wn4 * 4u;\n\
              \x20 while (s + 4u <= splits) {{ a0 += PART[off]; a1 += PART[off + wn4]; a2 += PART[off + wn4 * 2u]; a3 += PART[off + wn4 * 3u]; s += 4u; off += step4; }}\n\
-             \x20 var acc = (a0 + a1) + (a2 + a3);\n\
-             \x20 while (s < splits) {{ acc += PART[off]; s += 1u; off += wn4; }}\n\
+             \x20 var acc = (a0 + a1) + (a2 + a3); while (s < splits) {{ acc += PART[off]; s += 1u; off += wn4; }}\n\
              \x20 GW[col] = vec4<T>(acc);\n}}\n"
         );
     }
@@ -521,8 +517,7 @@ pub fn conv2d_backward_weight_as(
             .f16(dt == DType::F16)
             .subgroups(crate::kernels::use_subgroups(ctx));
         let k = ctx.kernel(&DEPTHWISE_GRAD, spec)?;
-        let p =
-            Params::new().uz(d.c_out)?.uz(chunks)?.uz(ps)?.uz(np_u)?.uz(ohow_u)?.uz(ow_u)?.uz(d.h)?.uz(d.w)?;
+        let p = crate::kernels::push_uz(Params::new(), &[d.c_out, chunks, ps, np_u, ohow_u, ow_u, d.h, d.w])?;
         ctx.dispatch(
             &k,
             &[grad, x, tmp.as_ref().map_or(gw, |t| t.raw())],
@@ -595,9 +590,8 @@ mod tests {
             for cfg in tiles.into_iter().filter(|c| c.workgroup_bytes() <= limit) {
                 let pad = wgrad_pad(cfg, limit);
                 let g = GemmDesc::new(cfg.bm as usize, cfg.bn as usize, 4096, false, false, 1);
-                let bytes = declared_workgroup_bytes(&gen_gemm(
-                    &base_spec(&g, cfg).u32("CONV_MODE", 3).bool("SPLIT", true).bool("WG_PAD", pad),
-                ));
+                let sp = base_spec(&g, cfg).u32("CONV_MODE", 3).bool("SPLIT", true).bool("WG_PAD", pad);
+                let bytes = declared_workgroup_bytes(&gen_gemm(&sp));
                 assert_eq!(bytes, cfg.workgroup_bytes() + u32::from(pad) * 2 * cfg.bk * 12, "{cfg:?}");
                 assert!(bytes <= limit, "{cfg:?}: {bytes} B > {limit}");
             }

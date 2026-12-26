@@ -7,11 +7,13 @@
 //! execute without `copy_strided`, and `swiglu_split_fwd`/`swiglu_split_bwd` operate directly on packed
 //! `[outer, 2*H]` gate-up projections in a single dispatch (2–3 storage bindings).
 
-use super::layer_norm::{check_storage_buf, check_u32_span};
-use super::{WGSL_MAIN_1D, check_buf, prod, vec_prelude_for};
+use super::{
+    check_storage_buf, check_storage_slots, check_strided_view, check_u32_span, prod, vec_prelude_for,
+    wgsl_1d,
+};
 use crate::DType;
 use crate::context::GpuContext;
-use crate::error::{GpuError, Result};
+use crate::error::Result;
 use crate::kernels::gemm::check_dtype;
 use crate::pipeline::{Access, KernelDef, Params, Spec};
 
@@ -23,139 +25,72 @@ pub struct SwigluView<'a> {
     pub row_stride: usize,
 }
 
-const SILU_HELPER: &str = "
-fn swiglu_silu4(x: vec4<f32>) -> vec4<f32> {
-    let e = exp(-abs(x));
-    let r = vec4<f32>(1.0) / (vec4<f32>(1.0) + e);
-    return select(x * e, x, x >= vec4<f32>(0.0)) * r;
-}
-";
+const SILU_HELPER: &str = "fn swiglu_silu4(x: vec4<f32>) -> vec4<f32> { let e = exp(-abs(x)); let r = vec4<f32>(1.0) / (vec4<f32>(1.0) + e); return select(x * e, x, x >= vec4<f32>(0.0)) * r; }\n";
+const SIGM_HELPER: &str = "fn swiglu_sigm4(x: vec4<f32>) -> vec4<f32> { let e = exp(-abs(x)); let r = vec4<f32>(1.0) / (vec4<f32>(1.0) + e); return select(e * r, r, x >= vec4<f32>(0.0)); }\n";
 
-const SIGM_HELPER: &str = "
-fn swiglu_sigm4(x: vec4<f32>) -> vec4<f32> {
-    let e = exp(-abs(x));
-    let r = vec4<f32>(1.0) / (vec4<f32>(1.0) + e);
-    return select(e * r, r, x >= vec4<f32>(0.0));
-}
-";
-
-const SPLIT_LOAD: &str = "let total = pu(0u); let units_h = pu(1u);\n\
- let i = (wid.y * nwg.x + wid.x) * 256u + lid;\n\
- if (i >= total) { return; }\n\
- let row = i / units_h;\n\
- let col = i - row * units_h;\n\
- let base = row * (2u * units_h) + col;\n\
- let g = V4(X[base]);\n\
- let u = V4(X[base + units_h]);\n";
-
-fn views_load_wgsl(strided: bool) -> &'static str {
-    if strided {
-        "let total = pu(0u); let units_h = pu(1u);\n\
-         let g_off = pu(2u); let g_stride = pu(3u); let u_off = pu(4u); let u_stride = pu(5u);\n\
-         let i = (wid.y * nwg.x + wid.x) * 256u + lid;\n\
-         if (i >= total) { return; }\n\
-         let row = i / units_h;\n\
-         let col = i - row * units_h;\n\
-         let g = V4(GATE[g_off + row * g_stride + col]);\n\
-         let u = V4(UP[u_off + row * u_stride + col]);\n"
+fn gen_swiglu(spec: &Spec, split: bool, bwd: bool) -> String {
+    let load = if split {
+        "  let units_h = pu(1u); let row = i / units_h; let col = i - row * units_h; let base = row * (2u * units_h) + col; let g = V4(X[base]); let u = V4(X[base + units_h]);\n"
+    } else if spec.get_bool("STRIDED") {
+        "  let units_h = pu(1u); let row = i / units_h; let col = i - row * units_h; let g = V4(GATE[pu(2u) + row * pu(3u) + col]); let u = V4(UP[pu(4u) + row * pu(5u) + col]);\n"
     } else {
-        "let total = pu(0u);\n\
-         let i = (wid.y * nwg.x + wid.x) * 256u + lid;\n\
-         if (i >= total) { return; }\n\
-         let g = V4(GATE[i]);\n\
-         let u = V4(UP[i]);\n"
-    }
-}
-
-fn gen_swiglu_fwd(spec: &Spec) -> String {
-    format!(
-        "{}{SILU_HELPER}\
-         @group(0) @binding(1) var<storage, read> GATE: array<E>;\n\
-         @group(0) @binding(2) var<storage, read> UP: array<E>;\n\
-         @group(0) @binding(3) var<storage, read_write> Y: array<E>;\n\
-         {WGSL_MAIN_1D}{}\
-         Y[i] = OUT(swiglu_silu4(g) * u);\n}}\n",
-        vec_prelude_for(spec),
-        views_load_wgsl(spec.get_bool("STRIDED")),
-    )
-}
-
-fn gen_swiglu_bwd(spec: &Spec) -> String {
-    format!(
-        "{}{SIGM_HELPER}\
-         @group(0) @binding(1) var<storage, read> GATE: array<E>;\n\
-         @group(0) @binding(2) var<storage, read> UP: array<E>;\n\
-         @group(0) @binding(3) var<storage, read> DY: array<E>;\n\
-         @group(0) @binding(4) var<storage, read_write> DGATE: array<E>;\n\
-         @group(0) @binding(5) var<storage, read_write> DUP: array<E>;\n\
-         {WGSL_MAIN_1D}{}\
-         let dy = V4(DY[i]);\n\
-         let s = swiglu_sigm4(g);\n\
-         if ((MODE & 1u) != 0u) {{\n\
-             DGATE[i] = OUT(dy * u * (s + g * s * (vec4<f32>(1.0) - s)));\n\
-         }}\n\
-         if ((MODE & 2u) != 0u) {{\n\
-             DUP[i] = OUT(dy * (g * s));\n\
-         }}\n}}\n",
-        vec_prelude_for(spec),
-        views_load_wgsl(spec.get_bool("STRIDED")),
-    )
-}
-
-fn gen_swiglu_split_fwd(spec: &Spec) -> String {
-    format!(
-        "{}{SILU_HELPER}\
-         @group(0) @binding(1) var<storage, read> X: array<E>;\n\
-         @group(0) @binding(2) var<storage, read_write> Y: array<E>;\n\
-         {WGSL_MAIN_1D}{SPLIT_LOAD}\
-         Y[i] = OUT(swiglu_silu4(g) * u);\n}}\n",
-        vec_prelude_for(spec),
-    )
-}
-
-fn gen_swiglu_split_bwd(spec: &Spec) -> String {
-    format!(
-        "{}{SIGM_HELPER}\
-         @group(0) @binding(1) var<storage, read> X: array<E>;\n\
-         @group(0) @binding(2) var<storage, read> DY: array<E>;\n\
-         @group(0) @binding(3) var<storage, read_write> DX: array<E>;\n\
-         {WGSL_MAIN_1D}{SPLIT_LOAD}\
-         let dy = V4(DY[i]);\n\
-         let s = swiglu_sigm4(g);\n\
-         DX[base] = OUT(dy * u * (s + g * s * (vec4<f32>(1.0) - s)));\n\
-         DX[base + units_h] = OUT(dy * (g * s));\n}}\n",
-        vec_prelude_for(spec),
-    )
+        "  let g = V4(GATE[i]); let u = V4(UP[i]);\n"
+    };
+    let (helper, reads, rws, body) = match (split, bwd) {
+        (false, false) => (
+            SILU_HELPER,
+            &[("GATE", "E"), ("UP", "E")][..],
+            &[("Y", "E")][..],
+            "  Y[i] = OUT(swiglu_silu4(g) * u);\n",
+        ),
+        (false, true) => (
+            SIGM_HELPER,
+            &[("GATE", "E"), ("UP", "E"), ("DY", "E")][..],
+            &[("DGATE", "E"), ("DUP", "E")][..],
+            "  let dy = V4(DY[i]); let s = swiglu_sigm4(g);\n  if ((MODE & 1u) != 0u) { DGATE[i] = OUT(dy * u * (s + g * s * (vec4<f32>(1.0) - s))); }\n  if ((MODE & 2u) != 0u) { DUP[i] = OUT(dy * (g * s)); }\n",
+        ),
+        (true, false) => {
+            (SILU_HELPER, &[("X", "E")][..], &[("Y", "E")][..], "  Y[i] = OUT(swiglu_silu4(g) * u);\n")
+        }
+        (true, true) => (
+            SIGM_HELPER,
+            &[("X", "E"), ("DY", "E")][..],
+            &[("DX", "E")][..],
+            "  let dy = V4(DY[i]); let s = swiglu_sigm4(g);\n  DX[base] = OUT(dy * u * (s + g * s * (vec4<f32>(1.0) - s)));\n  DX[base + units_h] = OUT(dy * (g * s));\n",
+        ),
+    };
+    wgsl_1d(reads, rws, &format!("{}{helper}", vec_prelude_for(spec)), "pu(0u)", &format!("{load}{body}"))
 }
 
 use Access::{Read as R, ReadWrite as RW};
 
-static SWIGLU_FWD: KernelDef = KernelDef::generated("swiglu_fwd", &[R, R, RW], gen_swiglu_fwd);
-static SWIGLU_BWD: KernelDef = KernelDef::generated("swiglu_bwd", &[R, R, R, RW, RW], gen_swiglu_bwd);
-static SWIGLU_SPLIT_FWD: KernelDef = KernelDef::generated("swiglu_split_fwd", &[R, RW], gen_swiglu_split_fwd);
+static SWIGLU_FWD: KernelDef =
+    KernelDef::generated("swiglu_fwd", &[R, R, RW], |s| gen_swiglu(s, false, false));
+static SWIGLU_BWD: KernelDef =
+    KernelDef::generated("swiglu_bwd", &[R, R, R, RW, RW], |s| gen_swiglu(s, false, true));
+static SWIGLU_SPLIT_FWD: KernelDef =
+    KernelDef::generated("swiglu_split_fwd", &[R, RW], |s| gen_swiglu(s, true, false));
 static SWIGLU_SPLIT_BWD: KernelDef =
-    KernelDef::generated("swiglu_split_bwd", &[R, R, RW], gen_swiglu_split_bwd);
+    KernelDef::generated("swiglu_split_bwd", &[R, R, RW], |s| gen_swiglu(s, true, true));
 
 /// This module's kernels, for the precompile registry (`kernels::find_def`).
 pub(crate) static DEFS: &[&KernelDef] = &[&SWIGLU_FWD, &SWIGLU_BWD, &SWIGLU_SPLIT_FWD, &SWIGLU_SPLIT_BWD];
 
-fn check_view(view: SwigluView<'_>, outer: usize, h: usize, dtype: DType, op: &'static str) -> Result<()> {
-    if !view.buf.size().is_multiple_of(4) {
-        return Err(GpuError::Shape(format!(
-            "{op}: storage buffer size {} must be a multiple of 4 bytes",
-            view.buf.size()
-        )));
+fn check_views_common(
+    ctx: &GpuContext,
+    gate: SwigluView<'_>,
+    up: SwigluView<'_>,
+    outer: usize,
+    h: usize,
+    dtype: DType,
+    op: &'static str,
+) -> Result<usize> {
+    check_dtype(ctx, dtype, op)?;
+    let total = prod(&[outer, h])?;
+    for v in [gate, up] {
+        check_strided_view(v.buf, v.offset, v.row_stride, outer, h, dtype, op)?;
     }
-    if outer > 0 && h > 0 {
-        let span = (outer - 1)
-            .checked_mul(view.row_stride)
-            .and_then(|s| s.checked_add(h))
-            .and_then(|s| s.checked_add(view.offset))
-            .ok_or_else(|| GpuError::Limit(format!("{op}: strided view span overflows")))?;
-        check_u32_span(span, op)?;
-        check_buf(view.buf, span, dtype, op)?;
-    }
-    Ok(())
+    Ok(total)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -166,9 +101,7 @@ fn dispatch_views(
     gate: SwigluView<'_>,
     up: SwigluView<'_>,
     bufs: &[&wgpu::Buffer],
-    outer: usize,
-    h: usize,
-    total: usize,
+    (outer, h, total): (usize, usize, usize),
     dtype: DType,
     op: &'static str,
 ) -> Result<()> {
@@ -187,46 +120,52 @@ fn dispatch_views(
         let units_h = h / div;
         let units = prod(&[outer, units_h])?;
         check_u32_span(units, op)?;
-        let p = Params::new()
-            .uz(units)?
-            .uz(units_h)?
-            .uz(gate.offset / div)?
-            .uz(gate.row_stride / div)?
-            .uz(up.offset / div)?
-            .uz(up.row_stride / div)?;
+        let p = super::push_uz(
+            Params::new(),
+            &[units, units_h, gate.offset / div, gate.row_stride / div, up.offset / div, up.row_stride / div],
+        )?;
         (vec4, units, p)
     };
     let mut spec = Spec::new();
     if let Some(m) = mode {
         spec = spec.u32("MODE", m);
     }
-    let spec = spec.bool("STRIDED", !flat).bool("VEC4", vec4).f16(dtype == DType::F16);
-    let k = ctx.kernel(def, spec)?;
+    let k = ctx.kernel(def, spec.bool("STRIDED", !flat).bool("VEC4", vec4).f16(dtype == DType::F16))?;
     ctx.dispatch(&k, bufs, &p, ctx.grid_1d(units as u64, 256)?)
 }
 
 fn dispatch_split(
     ctx: &GpuContext,
     def: &'static KernelDef,
-    bufs: &[&wgpu::Buffer],
-    outer: usize,
-    h: usize,
+    (x, mid, dx): (&wgpu::Buffer, &wgpu::Buffer, Option<&wgpu::Buffer>),
+    (outer, h): (usize, usize),
     dtype: DType,
     op: &'static str,
 ) -> Result<()> {
+    check_dtype(ctx, dtype, op)?;
+    let out_total = prod(&[outer, h])?;
+    let in_total = prod(&[out_total, 2])?;
+    check_storage_buf(x, in_total, dtype, op)?;
+    check_storage_buf(mid, out_total, dtype, op)?;
+    if let Some(dx) = dx {
+        check_storage_buf(dx, in_total, dtype, op)?;
+    }
+    if out_total == 0 {
+        return Ok(());
+    }
     let vec4 = h.is_multiple_of(4);
     let units_h = if vec4 { h / 4 } else { h };
     let units = prod(&[outer, units_h])?;
     check_u32_span(prod(&[units, 2])?, op)?;
     let k = ctx.kernel(def, Spec::new().bool("VEC4", vec4).f16(dtype == DType::F16))?;
+    let bufs: &[&wgpu::Buffer] = match dx {
+        Some(dx) => &[x, mid, dx],
+        None => &[x, mid],
+    };
     ctx.dispatch(&k, bufs, &Params::new().uz(units)?.uz(units_h)?, ctx.grid_1d(units as u64, 256)?)
 }
 
 /// Fused SwiGLU `y = silu(gate) * up` forward over `[outer, h]` (`F32` or `F16`).
-///
-/// When both `gate` and `up` are dense (`offset == 0 && (outer <= 1 || row_stride == h)`), dispatches the
-/// flat path (`VEC4` whenever `(outer * h) % 4 == 0`); otherwise dispatches the zero-copy strided path
-/// (`VEC4` when `h`, offsets, and row strides are all multiples of 4).
 #[allow(clippy::too_many_arguments)]
 pub fn swiglu_forward(
     ctx: &GpuContext,
@@ -238,15 +177,12 @@ pub fn swiglu_forward(
     dtype: DType,
 ) -> Result<()> {
     let op = "swiglu_forward";
-    check_dtype(ctx, dtype, op)?;
-    let total = prod(&[outer, h])?;
-    check_view(gate, outer, h, dtype, op)?;
-    check_view(up, outer, h, dtype, op)?;
+    let total = check_views_common(ctx, gate, up, outer, h, dtype, op)?;
     check_storage_buf(y, total, dtype, op)?;
     if total == 0 {
         return Ok(());
     }
-    dispatch_views(ctx, &SWIGLU_FWD, None, gate, up, &[gate.buf, up.buf, y], outer, h, total, dtype, op)
+    dispatch_views(ctx, &SWIGLU_FWD, None, gate, up, &[gate.buf, up.buf, y], (outer, h, total), dtype, op)
 }
 
 /// Fused SwiGLU backward over `[outer, h]` (`F32` or `F16`), writing optional `dgate` and/or `dup`.
@@ -263,20 +199,12 @@ pub fn swiglu_backward(
     dtype: DType,
 ) -> Result<()> {
     let op = "swiglu_backward";
-    check_dtype(ctx, dtype, op)?;
-    let total = prod(&[outer, h])?;
-    check_view(gate, outer, h, dtype, op)?;
-    check_view(up, outer, h, dtype, op)?;
+    let total = check_views_common(ctx, gate, up, outer, h, dtype, op)?;
     check_storage_buf(dy, total, dtype, op)?;
     for opt in [dgate, dup].into_iter().flatten() {
         check_storage_buf(opt, total, dtype, op)?;
     }
-    if ctx.caps().max_storage_buffers < 5 {
-        return Err(GpuError::Limit(format!(
-            "{op}: requires 5 storage buffers, adapter supports {}",
-            ctx.caps().max_storage_buffers
-        )));
-    }
+    check_storage_slots(ctx, 5, op)?;
     if total == 0 || (dgate.is_none() && dup.is_none()) {
         return Ok(());
     }
@@ -291,9 +219,7 @@ pub fn swiglu_backward(
         gate,
         up,
         &[gate.buf, up.buf, dy, dg_out, du_out],
-        outer,
-        h,
-        total,
+        (outer, h, total),
         dtype,
         op,
     )
@@ -308,16 +234,7 @@ pub fn swiglu_split_forward(
     h: usize,
     dtype: DType,
 ) -> Result<()> {
-    let op = "swiglu_split_forward";
-    check_dtype(ctx, dtype, op)?;
-    let out_total = prod(&[outer, h])?;
-    let in_total = prod(&[out_total, 2])?;
-    check_storage_buf(x, in_total, dtype, op)?;
-    check_storage_buf(y, out_total, dtype, op)?;
-    if out_total == 0 {
-        return Ok(());
-    }
-    dispatch_split(ctx, &SWIGLU_SPLIT_FWD, &[x, y], outer, h, dtype, op)
+    dispatch_split(ctx, &SWIGLU_SPLIT_FWD, (x, y, None), (outer, h), dtype, "swiglu_split_forward")
 }
 
 /// Fused packed SwiGLU backward over dense `x [outer, 2*h]`, `dy [outer, h]` -> `dx [outer, 2*h]` (`F32` or `F16`).
@@ -330,15 +247,5 @@ pub fn swiglu_split_backward(
     h: usize,
     dtype: DType,
 ) -> Result<()> {
-    let op = "swiglu_split_backward";
-    check_dtype(ctx, dtype, op)?;
-    let out_total = prod(&[outer, h])?;
-    let in_total = prod(&[out_total, 2])?;
-    check_storage_buf(x, in_total, dtype, op)?;
-    check_storage_buf(dy, out_total, dtype, op)?;
-    check_storage_buf(dx, in_total, dtype, op)?;
-    if out_total == 0 {
-        return Ok(());
-    }
-    dispatch_split(ctx, &SWIGLU_SPLIT_BWD, &[x, dy, dx], outer, h, dtype, op)
+    dispatch_split(ctx, &SWIGLU_SPLIT_BWD, (x, dy, Some(dx)), (outer, h), dtype, "swiglu_split_backward")
 }

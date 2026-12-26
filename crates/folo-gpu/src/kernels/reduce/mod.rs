@@ -16,7 +16,7 @@ pub use var::reduce_var;
 pub(crate) use var::var_rows_fits;
 use var::{VAR_COLS, VAR_ROWS};
 
-use super::{check_buf, emit_binds, prod, use_subgroups, wg256_entry};
+use super::{WGSL_MAIN_1D, check_buf, emit_binds, prod, use_subgroups, wg256_entry};
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{Result, shape_err};
@@ -312,9 +312,7 @@ static SOFTMAX_COLS: KernelDef = KernelDef::generated("softmax_cols", &[R, RW], 
 /// Maximum row length sorted in-place in shared memory with a single-read bitonic sort for [`TOPK`].
 const TOPK_BITONIC_MAX: usize = 512;
 
-const TOPK_MAIN_BITONIC: &str = "\
-var<workgroup> sh_k: array<u32, 512>; var<workgroup> sh_i: array<u32, 512>;\n\
-@compute @workgroup_size(256) fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {\n\
+const TOPK_MAIN_BITONIC_BODY: &str = "\
   let row = wid.y * nwg.x + wid.x; let valid = row < pu(0u); let d = pu(1u); let k = pu(2u); let base = row * d;\n\
   var n_pad = 2u; while (n_pad < d) { n_pad = n_pad << 1u; }\n\
   for (var t = 0u; t < 2u; t++) { let idx = lid + t * 256u; if (idx < n_pad) {\n\
@@ -347,8 +345,7 @@ fn gen_topk_select(sg: bool) -> String {
         )
     };
     format!(
-        "var<workgroup> sh_k: array<u32, {sh_n}>; var<workgroup> sh_i: array<u32, {sh_n}>;\n\
-         fn topk_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {{\n\
+        "{}fn topk_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {{\n\
          \x20 let row = wid.y * nwg.x + wid.x; let valid = row < pu(0u); let d = pu(1u); let k = pu(2u); let base = row * d;\n\
          \x20 var pk = 0u; var pi = TOPK_EMPTY;\n\
          \x20 for (var j = 0u; j < k; j++) {{ var bk = 0u; var bi = TOPK_EMPTY;\n\
@@ -356,13 +353,20 @@ fn gen_topk_select(sg: bool) -> String {
          \x20     if (j > 0u && !before(pk, pi, ki, i)) {{ continue; }} if (bi == TOPK_EMPTY || before(ki, i, bk, bi)) {{ bk = ki; bi = i; }} }} }}\n\
          {reduce}    if (lid == 0u && valid) {{ V[row * k + j] = X[base + pi]; I[2u * (row * k + j)] = pi; I[2u * (row * k + j) + 1u] = 0u; }}\n\
          \x20   if (j + 1u < k) {{ workgroupBarrier(); }} }}\n}}{}",
+        super::wgsl_sh_decls(&["sh_k", "sh_i"], "u32", sh_n as usize),
         wg256_entry("topk_run", sg),
     )
 }
 
 fn gen_topk(s: &Spec) -> String {
-    let main =
-        if s.get_bool("BITONIC") { TOPK_MAIN_BITONIC.to_string() } else { gen_topk_select(s.is_subgroups()) };
+    let main = if s.get_bool("BITONIC") {
+        format!(
+            "{}{WGSL_MAIN_1D}{TOPK_MAIN_BITONIC_BODY}",
+            super::wgsl_sh_decls(&["sh_k", "sh_i"], "u32", 512)
+        )
+    } else {
+        gen_topk_select(s.is_subgroups())
+    };
     format!("{}{main}", include_str!("../../shaders/topk.wgsl"))
 }
 

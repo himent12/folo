@@ -104,20 +104,15 @@ pub(crate) fn conv_part_table(
     let (hw, mut table, mut end) = (super::prod(&[d.h, d.w])?, [0u32; 12], 0usize);
     for (i, p) in parts.iter().enumerate() {
         let image = super::prod(&[p.channels, hw])?;
-        if d.n > 1 && p.at.n_stride < image {
-            return Err(shape_err(format!(
-                "conv2d_cat: part {i} images {} elements apart overlap ({image} each)",
-                p.at.n_stride
-            )));
-        }
-        let last = match d.n.checked_sub(1) {
-            Some(last_img) if image > 0 => last_img
-                .checked_mul(p.at.n_stride)
-                .and_then(|v| v.checked_add(p.at.offset)?.checked_add(image))
-                .ok_or_else(|| shape_err("conv2d_cat: part input extent overflows"))?,
-            _ => 0,
-        };
-        check_buf(p.buf, last, d.dtype, "conv2d_cat part")?;
+        super::conv::check_strided_input(
+            ("conv2d_cat", "conv2d_cat part"),
+            p.buf,
+            d.n,
+            image,
+            p.at.offset,
+            p.at.n_stride,
+            d.dtype,
+        )?;
         end += p.channels;
         (table[i], table[4 + i], table[8 + i]) =
             (u32_param(end)?, u32_param(p.at.offset)?, u32_param(p.at.n_stride)?);
@@ -174,16 +169,17 @@ pub fn gemm_cat(
     }
     let cfg = cfg.unwrap_or_else(|| super::gemm::pointwise_config(ctx, d));
     check_config(ctx, cfg)?;
-    let vec_a = d.lda.is_multiple_of(4)
-        && d.a.offset.is_multiple_of(4)
-        && d.a.outer.is_multiple_of(4)
-        && d.k.is_multiple_of(4);
-    let vec_c = d.ldc.is_multiple_of(4)
-        && d.c.offset.is_multiple_of(4)
-        && d.c.outer.is_multiple_of(4)
-        && d.n.is_multiple_of(4);
-    let spec = matmul_spec(base_spec(d, cfg), d, (cfg.bm, cfg.bn, cfg.bk), (vec_a, vec_b, vec_c), 0)
-        .u32("CAT", parts.len() as u32);
+    let al4 = |ld: usize, s: BatchStrides, n: usize| {
+        ld.is_multiple_of(4) && s.offset.is_multiple_of(4) && s.outer.is_multiple_of(4) && n.is_multiple_of(4)
+    };
+    let spec = matmul_spec(
+        base_spec(d, cfg),
+        d,
+        (cfg.bm, cfg.bn, cfg.bk),
+        (al4(d.lda, d.a, d.k), vec_b, al4(d.ldc, d.c, d.n)),
+        0,
+    )
+    .u32("CAT", parts.len() as u32);
     let k = ctx.kernel(&GEMM_CAT, spec)?;
     let groups = grid_mn(d.m, d.n, cfg.bm, cfg.bn, d.batch.0, u32::MAX as usize)?;
     ctx.dispatch(&k, &[a, parts[0].buf, bias_buf, c, bufs[0], bufs[1], bufs[2]], &p, groups)

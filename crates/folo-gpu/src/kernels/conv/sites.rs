@@ -119,8 +119,14 @@ pub fn conv2d_sites(
         if d.is_pointwise() {
             return Err(GpuError::Unsupported("conv2d_sites: a 1x1 conv on tensor cores"));
         }
-        if coop::encode_conv_sites(ctx, d, (&dense, &g), x, weight, bias.unwrap_or(ctx.dummy()), (sites, y))?
-        {
+        if coop::encode_conv_split(
+            ctx,
+            d,
+            (&dense, &g),
+            (oh, ow),
+            (weight, x, bias, y, split::ConvExtra::Sites(sites)),
+            (1, d.n * d.groups, DType::F16, None, None),
+        )? {
             return Ok(());
         }
     }

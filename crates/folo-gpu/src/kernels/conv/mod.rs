@@ -210,7 +210,7 @@ impl Conv2dDesc {
     }
 }
 
-pub(super) fn check_strided_input(
+pub(crate) fn check_strided_input(
     (op, input_label): (&str, &str),
     x: &wgpu::Buffer,
     n: usize,

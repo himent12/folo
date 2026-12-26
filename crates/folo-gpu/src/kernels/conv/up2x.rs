@@ -16,78 +16,58 @@ use crate::error::{GpuError, Result, shape_err};
 use crate::kernels::elementwise::UnaryOp;
 use crate::kernels::gemm::{BatchStrides, GemmBias, GemmDesc, check_dtype};
 use crate::kernels::pooling::Window2d;
-use crate::kernels::{check_buf, coop, prod};
-use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
+use crate::kernels::{check_buf, coop, prod, wgsl_1d};
+use crate::pipeline::{Access, KernelDef, Params, Spec};
 
-pub(super) static UP2X_PACK: KernelDef = KernelDef {
-    name: "conv2d_up2x_pack",
-    storage: &[Access::Read, Access::ReadWrite],
-    source: Source::Static(
-        "@group(0) @binding(1) var<storage, read> W: array<T>;\n\
-         @group(0) @binding(2) var<storage, read_write> WQ: array<vec4<T>>;\n\
-         @compute @workgroup_size(256)\n\
-         fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,\n\
-         \x20       @builtin(local_invocation_index) lid: u32) {\n\
-         \x20 let i = linear_id(wid, nwg, lid, 256u); let pairs = pu(0u); if (i >= pairs) { return; }\n\
-         \x20 let b = i * 9u;\n\
-         \x20 let w00 = f32(W[b]);      let w01 = f32(W[b + 1u]); let w02 = f32(W[b + 2u]);\n\
-         \x20 let w10 = f32(W[b + 3u]); let w11 = f32(W[b + 4u]); let w12 = f32(W[b + 5u]);\n\
-         \x20 let w20 = f32(W[b + 6u]); let w21 = f32(W[b + 7u]); let w22 = f32(W[b + 8u]);\n\
-         \x20 WQ[i]               = vec4<T>(vec4<f32>(w00, w01 + w02, w10 + w20, (w11 + w12) + (w21 + w22)));\n\
-         \x20 WQ[pairs + i]       = vec4<T>(vec4<f32>(w00 + w01, w02, (w10 + w11) + (w20 + w21), w12 + w22));\n\
-         \x20 WQ[pairs * 2u + i]  = vec4<T>(vec4<f32>(w00 + w10, (w01 + w02) + (w11 + w12), w20, w21 + w22));\n\
-         \x20 WQ[pairs * 3u + i]  = vec4<T>(vec4<f32>((w00 + w01) + (w10 + w11), w02 + w12, w20 + w21, w22));\n\
-         }\n",
-    ),
-};
+const RW: &[Access] = &[Access::Read, Access::ReadWrite];
+const W3X3_LOAD: &str = "  let b = i * 9u;\n\
+  let w00 = f32(W[b]);      let w01 = f32(W[b + 1u]); let w02 = f32(W[b + 2u]);\n\
+  let w10 = f32(W[b + 3u]); let w11 = f32(W[b + 4u]); let w12 = f32(W[b + 5u]);\n\
+  let w20 = f32(W[b + 6u]); let w21 = f32(W[b + 7u]); let w22 = f32(W[b + 8u]);\n";
 
-pub(super) static UP2X_DX_PACK: KernelDef = KernelDef {
-    name: "conv2d_up2x_dx_pack",
-    storage: &[Access::Read, Access::ReadWrite],
-    source: Source::Static(
-        "@group(0) @binding(1) var<storage, read> W: array<T>;\n\
-         @group(0) @binding(2) var<storage, read_write> WDX: array<vec4<T>>;\n\
-         @compute @workgroup_size(256)\n\
-         fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,\n\
-         \x20       @builtin(local_invocation_index) lid: u32) {\n\
-         \x20 let i = linear_id(wid, nwg, lid, 256u); let pairs = pu(0u); if (i >= pairs) { return; }\n\
-         \x20 let cin = pu(1u); let cout = pu(2u); let co = i / cin; let ci = i - co * cin;\n\
-         \x20 let b = i * 9u;\n\
-         \x20 let w00 = f32(W[b]);      let w01 = f32(W[b + 1u]); let w02 = f32(W[b + 2u]);\n\
-         \x20 let w10 = f32(W[b + 3u]); let w11 = f32(W[b + 4u]); let w12 = f32(W[b + 5u]);\n\
-         \x20 let w20 = f32(W[b + 6u]); let w21 = f32(W[b + 7u]); let w22 = f32(W[b + 8u]);\n\
-         \x20 let a0 = w10 + w20; let a1 = w11 + w21; let a2 = w12 + w22;\n\
-         \x20 let b0 = w00 + w10; let b1 = w01 + w11; let b2 = w02 + w12;\n\
-         \x20 let dst = (ci * cout + co) * 4u;\n\
-         \x20 WDX[dst]      = vec4<T>(vec4<f32>(w22, w21 + w22, w20 + w21, w20));\n\
-         \x20 WDX[dst + 1u] = vec4<T>(vec4<f32>(a2,  a1 + a2,   a0 + a1,   a0));\n\
-         \x20 WDX[dst + 2u] = vec4<T>(vec4<f32>(b2,  b1 + b2,   b0 + b1,   b0));\n\
-         \x20 WDX[dst + 3u] = vec4<T>(vec4<f32>(w02, w01 + w02, w00 + w01, w00));\n\
-         }\n",
-    ),
-};
+fn gen_up2x_util((r, rw): ((&str, &str), (&str, &str)), body: &str) -> String {
+    wgsl_1d(&[r], &[rw], "", "pu(0u)", &format!("  let pairs = pu(0u);\n{body}"))
+}
 
-pub(super) static UP2X_DW_FOLD: KernelDef = KernelDef {
-    name: "conv2d_up2x_dw_fold",
-    storage: &[Access::Read, Access::ReadWrite],
-    source: Source::Static(
-        "@group(0) @binding(1) var<storage, read> G4: array<vec4<f32>>;\n\
-         @group(0) @binding(2) var<storage, read_write> DW: array<T>;\n\
-         @compute @workgroup_size(256)\n\
-         fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,\n\
-         \x20       @builtin(local_invocation_index) lid: u32) {\n\
-         \x20 let i = linear_id(wid, nwg, lid, 256u); let pairs = pu(0u); if (i >= pairs) { return; }\n\
-         \x20 let cin = pu(1u); let cout = pu(2u); let co = i / cin; let ci = i - co * cin;\n\
-         \x20 let src = (ci * cout + co) * 4u;\n\
+pub(super) static UP2X_PACK: KernelDef = KernelDef::generated("conv2d_up2x_pack", RW, |_| {
+    gen_up2x_util(
+        (("W", "T"), ("WQ", "vec4<T>")),
+        &format!(
+            "{W3X3_LOAD}\
+             \x20 WQ[i]              = vec4<T>(vec4<f32>(w00, w01 + w02, w10 + w20, (w11 + w12) + (w21 + w22)));\n\
+             \x20 WQ[pairs + i]      = vec4<T>(vec4<f32>(w00 + w01, w02, (w10 + w11) + (w20 + w21), w12 + w22));\n\
+             \x20 WQ[pairs * 2u + i] = vec4<T>(vec4<f32>(w00 + w10, (w01 + w02) + (w11 + w12), w20, w21 + w22));\n\
+             \x20 WQ[pairs * 3u + i] = vec4<T>(vec4<f32>((w00 + w01) + (w10 + w11), w02 + w12, w20 + w21, w22));\n"
+        ),
+    )
+});
+
+pub(super) static UP2X_DX_PACK: KernelDef = KernelDef::generated("conv2d_up2x_dx_pack", RW, |_| {
+    gen_up2x_util(
+        (("W", "T"), ("WDX", "vec4<T>")),
+        &format!(
+            "  let cin = pu(1u); let cout = pu(2u); let co = i / cin; let ci = i - co * cin;\n{W3X3_LOAD}\
+             \x20 let a0 = w10 + w20; let a1 = w11 + w21; let a2 = w12 + w22;\n\
+             \x20 let b0 = w00 + w10; let b1 = w01 + w11; let b2 = w02 + w12; let dst = (ci * cout + co) * 4u;\n\
+             \x20 WDX[dst]      = vec4<T>(vec4<f32>(w22, w21 + w22, w20 + w21, w20));\n\
+             \x20 WDX[dst + 1u] = vec4<T>(vec4<f32>(a2,  a1 + a2,   a0 + a1,   a0));\n\
+             \x20 WDX[dst + 2u] = vec4<T>(vec4<f32>(b2,  b1 + b2,   b0 + b1,   b0));\n\
+             \x20 WDX[dst + 3u] = vec4<T>(vec4<f32>(w02, w01 + w02, w00 + w01, w00));\n"
+        ),
+    )
+});
+
+pub(super) static UP2X_DW_FOLD: KernelDef = KernelDef::generated("conv2d_up2x_dw_fold", RW, |_| {
+    gen_up2x_util(
+        (("G4", "vec4<f32>"), ("DW", "T")),
+        "  let cin = pu(1u); let cout = pu(2u); let co = i / cin; let ci = i - co * cin; let src = (ci * cout + co) * 4u;\n\
          \x20 let g0 = G4[src]; let g1 = G4[src + 1u]; let g2 = G4[src + 2u]; let g3 = G4[src + 3u];\n\
-         \x20 let s0 = g2 + g3; let s1 = g1 + g2; let s2 = g0 + g1;\n\
-         \x20 let dst = i * 9u;\n\
+         \x20 let s0 = g2 + g3; let s1 = g1 + g2; let s2 = g0 + g1; let dst = i * 9u;\n\
          \x20 DW[dst]      = T(s0.z + s0.w); DW[dst + 1u] = T(s0.y + s0.z); DW[dst + 2u] = T(s0.x + s0.y);\n\
          \x20 DW[dst + 3u] = T(s1.z + s1.w); DW[dst + 4u] = T(s1.y + s1.z); DW[dst + 5u] = T(s1.x + s1.y);\n\
-         \x20 DW[dst + 6u] = T(s2.z + s2.w); DW[dst + 7u] = T(s2.y + s2.z); DW[dst + 8u] = T(s2.x + s2.y);\n\
-         }\n",
-    ),
-};
+         \x20 DW[dst + 6u] = T(s2.z + s2.w); DW[dst + 7u] = T(s2.y + s2.z); DW[dst + 8u] = T(s2.x + s2.y);\n",
+    )
+});
 
 /// Problem dimensions of an algebraically exact `Upsample2x + Conv3x3` (`stride=1, pad=1, dilation=1, groups=1`).
 #[derive(Clone, Copy, Debug)]
@@ -198,10 +178,18 @@ pub fn conv2d_up2x(
     g.bias = if bias.is_some() { GemmBias::Row } else { GemmBias::None };
     g.dtype = u.dtype;
 
+    let extra = split::ConvExtra::Up2x { h: u.h, w: u.w };
     if u.dtype == DType::F16
         && ctx.tensor_cores()
         && g.k > 0
-        && coop::encode_conv_up2x(ctx, &d, &g, (u.h, u.w), x, wq_raw, bias.unwrap_or(ctx.dummy()), y)?
+        && coop::encode_conv_split(
+            ctx,
+            &d,
+            (&g, &g),
+            (u.h, u.w),
+            (wq_raw, x, bias, y, extra),
+            (1, d.n.saturating_mul(4), DType::F16, None, None),
+        )?
     {
         return Ok(());
     }
@@ -210,7 +198,7 @@ pub fn conv2d_up2x(
         &d,
         (&g, &g),
         (u.h, u.w),
-        (wq_raw, x, bias, y, split::ConvExtra::Up2x { h: u.h, w: u.w }),
+        (wq_raw, x, bias, y, extra),
         (1, None, None, g.k > 0),
     )
 }

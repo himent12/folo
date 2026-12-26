@@ -1,11 +1,11 @@
 //! Fused WGSL LayerNorm + per-batch AdaLN modulation `(1 + scale) * y + shift` forward and backward dispatch.
 
-use super::super::{check_buf, check_storage_slots, prod, strided, use_subgroups};
-use super::shader;
-use super::{
-    DWB_MIN_CHUNK, DWB_SPLIT_MIN_OUTER, NORM_ROW_CACHE_MAX, check_eps, check_param_buf, check_storage_buf,
-    check_u32_span,
+use super::super::{
+    check_storage_buf, check_storage_slots, check_strided_param_buf, check_u32_span, prod, push_uz,
+    spec_opt_flags, split_k_plan, strided,
 };
+use super::shader;
+use super::{DWB_MIN_CHUNK, DWB_SPLIT_MIN_OUTER, check_eps, check_param_buf, row_norm_spec};
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
@@ -30,10 +30,12 @@ static NORM_ADALN_FWD: KernelDef =
     KernelDef::generated("norm_adaln_fwd", &[R, R, R, R, R, RW, RW], |s| shader::gen_row_norm_fwd(s, true));
 static NORM_ADALN_BWD_DX: KernelDef =
     KernelDef::generated("norm_adaln_bwd_dx", &[R, R, R, R, R, RW], |s| shader::gen_row_norm_bwd_dx(s, true));
-static NORM_ADALN_BWD_AC: KernelDef =
-    KernelDef::generated("norm_adaln_bwd_ac", &[R, R, R, RW, RW], |s| shader::gen_adaln_bwd_ac(s, true));
-static NORM_ADALN_BWD_AC1: KernelDef =
-    KernelDef::generated("norm_adaln_bwd_ac1", &[R, R, R, RW], |s| shader::gen_adaln_bwd_ac(s, false));
+static NORM_ADALN_BWD_AC: KernelDef = KernelDef::generated("norm_adaln_bwd_ac", &[R, R, R, RW, RW], |s| {
+    shader::gen_col_reduce_32x8(s, true, true)
+});
+static NORM_ADALN_BWD_AC1: KernelDef = KernelDef::generated("norm_adaln_bwd_ac1", &[R, R, R, RW], |s| {
+    shader::gen_col_reduce_32x8(s, false, true)
+});
 static NORM_ADALN_BWD_MOD: KernelDef =
     KernelDef::generated("norm_adaln_bwd_mod", &[R, R, R, R, RW, RW], shader::gen_adaln_bwd_mod_finish);
 static NORM_ADALN_BWD_WB: KernelDef =
@@ -48,61 +50,54 @@ pub(super) static ADALN_DEFS: &[&KernelDef] = &[
     &NORM_ADALN_BWD_WB,
 ];
 
-fn check_adaln_buf(
-    ctx: &GpuContext,
-    param: Option<AdalnBuf<'_>>,
-    batch: usize,
-    d: usize,
-    x_dtype: DType,
-    vec4: bool,
-    op: &'static str,
-) -> Result<()> {
-    let Some(p) = param else { return Ok(()) };
-    match p.dtype {
-        DType::F32 => {}
-        DType::F16 if x_dtype == DType::F16 && ctx.caps().shader_f16 => {}
-        DType::F16 if x_dtype == DType::F16 => return Err(GpuError::Unsupported("f16")),
-        other => {
-            return Err(GpuError::Shape(format!(
-                "{op}: AdaLN param dtype {other:?} incompatible with activation dtype {x_dtype:?}"
-            )));
-        }
-    }
-    if !p.buf.size().is_multiple_of(4) {
-        return Err(GpuError::Shape(format!(
-            "{op}: AdaLN storage buffer size {} must be a multiple of 4 bytes",
-            p.buf.size()
-        )));
-    }
-    if vec4 && (!p.offset.is_multiple_of(4) || !p.row_stride.is_multiple_of(4)) {
-        return Err(GpuError::Shape(format!(
-            "{op}: AdaLN offset ({}) and row_stride ({}) must be multiples of 4 when d ({d}) % 4 == 0",
-            p.offset, p.row_stride
-        )));
-    }
-    if batch > 0 {
-        let last_row = (batch - 1)
-            .checked_mul(p.row_stride)
-            .and_then(|s| s.checked_add(d))
-            .and_then(|s| s.checked_add(p.offset))
-            .ok_or_else(|| GpuError::Limit(format!("{op}: AdaLN buffer span overflows")))?;
-        check_u32_span(last_row, op)?;
-        check_buf(p.buf, last_row, p.dtype, op)?;
-    }
-    Ok(())
+fn adaln_view(p: Option<AdalnBuf<'_>>) -> Option<(&wgpu::Buffer, DType, usize, usize)> {
+    p.map(|a| (a.buf, a.dtype, a.offset, a.row_stride))
 }
 
-fn adaln_split_plan(batch: usize, s_len: usize, units: usize) -> (usize, usize) {
-    let base_groups = batch.saturating_mul(units.div_ceil(32));
-    if s_len < DWB_SPLIT_MIN_OUTER || base_groups >= 256 {
-        return (1, s_len);
+#[allow(clippy::too_many_arguments)]
+fn check_adaln_common(
+    ctx: &GpuContext,
+    stats: &wgpu::Buffer,
+    weight: Option<(&wgpu::Buffer, DType)>,
+    bias: Option<(&wgpu::Buffer, DType)>,
+    scale: Option<AdalnBuf<'_>>,
+    shift: Option<AdalnBuf<'_>>,
+    (batch, s_len, d): (usize, usize, usize),
+    dtype: DType,
+    op: &'static str,
+) -> Result<(usize, usize, usize, bool)> {
+    check_dtype(ctx, dtype, op)?;
+    if d == 0 {
+        return Err(GpuError::Shape(format!("{op}: d must be > 0")));
     }
-    let s0 = 512usize.div_ceil(base_groups.max(1)).min((s_len / DWB_MIN_CHUNK).max(1)).min(64);
-    if s0 <= 1 {
-        return (1, s_len);
-    }
-    let chunk = s_len.div_ceil(s0);
-    (s_len.div_ceil(chunk), chunk)
+    let outer = prod(&[batch, s_len])?;
+    let total = prod(&[outer, d])?;
+    let stats_len = prod(&[outer, 2])?;
+    check_storage_buf(stats, stats_len, DType::F32, op)?;
+    check_param_buf(ctx, weight, d, dtype, op)?;
+    check_param_buf(ctx, bias, d, dtype, op)?;
+    let vec4 = d.is_multiple_of(4);
+    check_strided_param_buf(ctx, adaln_view(scale), batch, d, dtype, vec4, op)?;
+    check_strided_param_buf(ctx, adaln_view(shift), batch, d, dtype, vec4, op)?;
+    Ok((outer, total, stats_len, vec4))
+}
+
+fn dispatch_rw_pair(
+    ctx: &GpuContext,
+    k: &crate::pipeline::Kernel,
+    reads: &[&wgpu::Buffer],
+    outs: (Option<&wgpu::Buffer>, Option<&wgpu::Buffer>),
+    p: &Params,
+    grid: [u32; 3],
+) -> Result<()> {
+    // Dedicated 16-byte scratch avoids aliasing any RW binding with `ctx.dummy()` used in R bindings.
+    let scratch = (outs.0.is_none() || outs.1.is_none()).then(|| ctx.alloc(16)).transpose()?;
+    let mut bufs = [ctx.dummy(); 6];
+    let n = reads.len();
+    bufs[..n].copy_from_slice(reads);
+    bufs[n] = outs.0.unwrap_or_else(|| scratch.as_ref().unwrap().raw());
+    bufs[n + 1] = outs.1.unwrap_or_else(|| scratch.as_ref().unwrap().raw());
+    ctx.dispatch(k, &bufs[..n + 2], p, grid)
 }
 
 /// Fused LayerNorm + per-batch AdaLN `(1 + scale) * y + shift` forward over dense `[batch, s_len, d]`
@@ -124,22 +119,11 @@ pub fn layer_norm_adaln_forward(
     dtype: DType,
 ) -> Result<()> {
     let op = "layer_norm_adaln_forward";
-    check_dtype(ctx, dtype, op)?;
     check_eps(eps, op)?;
-    if d == 0 {
-        return Err(GpuError::Shape(format!("{op}: d must be > 0")));
-    }
-    let outer = prod(&[batch, s_len])?;
-    let total = prod(&[outer, d])?;
-    let stats_len = prod(&[outer, 2])?;
+    let (outer, total, stats_len, vec4) =
+        check_adaln_common(ctx, stats, weight, bias, scale, shift, (batch, s_len, d), dtype, op)?;
     check_storage_buf(x, total, dtype, op)?;
     check_storage_buf(y, total, dtype, op)?;
-    check_storage_buf(stats, stats_len, DType::F32, op)?;
-    check_param_buf(ctx, weight, d, dtype, op)?;
-    check_param_buf(ctx, bias, d, dtype, op)?;
-    let vec4 = d.is_multiple_of(4);
-    check_adaln_buf(ctx, scale, batch, d, dtype, vec4, op)?;
-    check_adaln_buf(ctx, shift, batch, d, dtype, vec4, op)?;
     check_storage_slots(ctx, 7, op)?;
     if total == 0 {
         return Ok(());
@@ -148,39 +132,36 @@ pub fn layer_norm_adaln_forward(
     let div = if vec4 { 4 } else { 1 };
     check_u32_span(prod(&[outer, units])?, op)?;
     check_u32_span(stats_len, op)?;
-    let mut spec = Spec::new()
-        .bool("HAS_W", weight.is_some())
-        .bool("HAS_B", bias.is_some())
-        .bool("HAS_SC", scale.is_some())
-        .bool("HAS_SH", shift.is_some())
-        .bool("VEC4", vec4)
-        .bool("CACHE", units <= NORM_ROW_CACHE_MAX)
-        .f16(dtype == DType::F16)
-        .subgroups(use_subgroups(ctx));
-    if weight.is_some_and(|(_, dt)| dt == DType::F16) {
-        spec = spec.bool("W_F16", true);
-    }
-    if bias.is_some_and(|(_, dt)| dt == DType::F16) {
-        spec = spec.bool("B_F16", true);
-    }
-    if scale.is_some_and(|p| p.dtype == DType::F16) {
-        spec = spec.bool("SC_F16", true);
-    }
-    if shift.is_some_and(|p| p.dtype == DType::F16) {
-        spec = spec.bool("SH_F16", true);
-    }
+    let spec = row_norm_spec(
+        ctx,
+        None,
+        vec4,
+        units,
+        dtype,
+        &[
+            ("HAS_W", weight.is_some()),
+            ("HAS_B", bias.is_some()),
+            ("HAS_SC", scale.is_some()),
+            ("HAS_SH", shift.is_some()),
+        ],
+        &[
+            ("W_F16", weight.is_some_and(|(_, dt)| dt == DType::F16)),
+            ("B_F16", bias.is_some_and(|(_, dt)| dt == DType::F16)),
+            ("SC_F16", scale.is_some_and(|p| p.dtype == DType::F16)),
+            ("SH_F16", shift.is_some_and(|p| p.dtype == DType::F16)),
+        ],
+    );
     let k = ctx.kernel(&NORM_ADALN_FWD, spec)?;
-    let p = Params::new()
-        .uz(outer)?
-        .uz(units)?
-        .f((1.0 / d as f64) as f32)
-        .f(eps)
-        .f(eps.sqrt())
-        .uz(s_len)?
-        .uz(scale.map_or(0, |s| s.offset / div))?
-        .uz(scale.map_or(0, |s| s.row_stride / div))?
-        .uz(shift.map_or(0, |s| s.offset / div))?
-        .uz(shift.map_or(0, |s| s.row_stride / div))?;
+    let p = push_uz(
+        Params::new().uz(outer)?.uz(units)?.f((1.0 / d as f64) as f32).f(eps).f(eps.sqrt()),
+        &[
+            s_len,
+            scale.map_or(0, |s| s.offset / div),
+            scale.map_or(0, |s| s.row_stride / div),
+            shift.map_or(0, |s| s.offset / div),
+            shift.map_or(0, |s| s.row_stride / div),
+        ],
+    )?;
     ctx.dispatch(
         &k,
         &[
@@ -221,25 +202,15 @@ pub fn layer_norm_adaln_backward(
     dtype: DType,
 ) -> Result<()> {
     let op = "layer_norm_adaln_backward";
-    check_dtype(ctx, dtype, op)?;
-    if d == 0 {
-        return Err(GpuError::Shape(format!("{op}: d must be > 0")));
-    }
-    let outer = prod(&[batch, s_len])?;
-    let total = prod(&[outer, d])?;
+    let (outer, total, stats_len, vec4) =
+        check_adaln_common(ctx, stats, weight, bias, scale, None, (batch, s_len, d), dtype, op)?;
     let bd = prod(&[batch, d])?;
-    let stats_len = prod(&[outer, 2])?;
     for buf in [x, grad] {
         check_storage_buf(buf, total, dtype, op)?;
     }
     if let Some(dx_buf) = dx {
         check_storage_buf(dx_buf, total, dtype, op)?;
     }
-    check_storage_buf(stats, stats_len, DType::F32, op)?;
-    check_param_buf(ctx, weight, d, dtype, op)?;
-    check_param_buf(ctx, bias, d, dtype, op)?;
-    let vec4 = d.is_multiple_of(4);
-    check_adaln_buf(ctx, scale, batch, d, dtype, vec4, op)?;
     for opt in [dweight, dbias].into_iter().flatten() {
         check_storage_buf(opt, d, DType::F32, op)?;
     }
@@ -261,46 +232,36 @@ pub fn layer_norm_adaln_backward(
     if dx.is_none() && dweight.is_none() && dbias.is_none() && dscale.is_none() && dshift.is_none() {
         return Ok(());
     }
-    let units = if vec4 { d / 4 } else { d };
-    let div = if vec4 { 4 } else { 1 };
+    let (units, div, half, dummy) =
+        (if vec4 { d / 4 } else { d }, if vec4 { 4 } else { 1 }, dtype == DType::F16, ctx.dummy());
     check_u32_span(prod(&[outer, units])?, op)?;
     check_u32_span(stats_len, op)?;
-    let half = dtype == DType::F16;
-    let sc_off_u = scale.map_or(0, |s| s.offset / div);
-    let sc_stride_u = scale.map_or(0, |s| s.row_stride / div);
+    let (sc_off_u, sc_stride_u) =
+        (scale.map_or(0, |s| s.offset / div), scale.map_or(0, |s| s.row_stride / div));
+    let (wb, bb, scb) =
+        (weight.map_or(dummy, |(b, _)| b), bias.map_or(dummy, |(b, _)| b), scale.map_or(dummy, |s| s.buf));
 
     if let Some(dx_buf) = dx {
-        let mut dx_spec = Spec::new()
-            .bool("HAS_W", weight.is_some())
-            .bool("HAS_SC", scale.is_some())
-            .bool("VEC4", vec4)
-            .bool("CACHE", units <= NORM_ROW_CACHE_MAX)
-            .f16(half)
-            .subgroups(use_subgroups(ctx));
-        if weight.is_some_and(|(_, dt)| dt == DType::F16) {
-            dx_spec = dx_spec.bool("W_F16", true);
-        }
-        if scale.is_some_and(|s| s.dtype == DType::F16) {
-            dx_spec = dx_spec.bool("SC_F16", true);
-        }
+        let dx_spec = row_norm_spec(
+            ctx,
+            None,
+            vec4,
+            units,
+            dtype,
+            &[("HAS_W", weight.is_some()), ("HAS_SC", scale.is_some())],
+            &[
+                ("W_F16", weight.is_some_and(|(_, dt)| dt == DType::F16)),
+                ("SC_F16", scale.is_some_and(|s| s.dtype == DType::F16)),
+            ],
+        );
         let k_dx = ctx.kernel(&NORM_ADALN_BWD_DX, dx_spec)?;
-        let p_dx = Params::new()
-            .uz(outer)?
-            .uz(units)?
-            .f((1.0 / d as f64) as f32)
-            .uz(s_len)?
-            .uz(sc_off_u)?
-            .uz(sc_stride_u)?;
+        let p_dx = push_uz(
+            Params::new().uz(outer)?.uz(units)?.f((1.0 / d as f64) as f32),
+            &[s_len, sc_off_u, sc_stride_u],
+        )?;
         ctx.dispatch(
             &k_dx,
-            &[
-                x,
-                grad,
-                weight.map_or(ctx.dummy(), |(b, _)| b),
-                scale.map_or(ctx.dummy(), |s| s.buf),
-                stats,
-                dx_buf,
-            ],
+            &[x, grad, wb, scb, stats, dx_buf],
             &p_dx,
             ctx.grid_1d(outer as u64 * 256, 256)?,
         )?;
@@ -312,24 +273,26 @@ pub fn layer_norm_adaln_backward(
 
     let need_a = dscale.is_some() || dweight.is_some();
     let need_c = dshift.is_some() || dbias.is_some() || (dscale.is_some() && bias.is_some());
-    let (splits, chunk) = adaln_split_plan(batch, s_len, units);
     let col_groups = units.div_ceil(32);
-    let groups = prod(&[splits, batch, col_groups])?;
-    let part_elems = prod(&[splits, bd])?;
+    let (splits, chunk) =
+        split_k_plan(batch.saturating_mul(col_groups), s_len, DWB_SPLIT_MIN_OUTER, DWB_MIN_CHUNK, 64);
+    let (groups, part_elems) = (prod(&[splits, batch, col_groups])?, prod(&[splits, bd])?);
     check_u32_span(groups, op)?;
     check_u32_span(prod(&[splits, batch, units])?, op)?;
     check_u32_span(prod(&[splits, chunk])?, op)?;
 
     // Fast path: when splits == 1 and neither affine W/B nor dw/db needs intermediate buffers,
     // `norm_adaln_bwd_ac` writes `dscale` and/or `dshift` directly in a single dispatch.
-    let direct_a = splits == 1 && dscale.is_some() && weight.is_none() && bias.is_none();
-    let direct_c = splits == 1 && dshift.is_some();
+    let (direct_a, direct_c) = (
+        splits == 1 && dscale.is_some() && weight.is_none() && bias.is_none(),
+        splits == 1 && dshift.is_some(),
+    );
     let part_a_own = (need_a && !direct_a).then(|| ctx.alloc(DType::F32.bytes(part_elems))).transpose()?;
     let part_c_own = (need_c && !direct_c).then(|| ctx.alloc(DType::F32.bytes(part_elems))).transpose()?;
     let a_buf: Option<&wgpu::Buffer> = if direct_a { dscale } else { part_a_own.as_ref().map(|b| b.raw()) };
     let c_buf: Option<&wgpu::Buffer> = if direct_c { dshift } else { part_c_own.as_ref().map(|b| b.raw()) };
 
-    let p_ac = Params::new().uz(batch)?.uz(s_len)?.uz(units)?.uz(col_groups)?.uz(splits)?.uz(chunk)?;
+    let p_ac = push_uz(Params::new(), &[batch, s_len, units, col_groups, splits, chunk])?;
     let grid_ac = ctx.grid_1d(groups as u64 * 256, 256)?;
     let ac_spec = Spec::new().bool("VEC4", vec4).f16(half);
     match (a_buf, c_buf) {
@@ -337,51 +300,36 @@ pub fn layer_norm_adaln_backward(
             let k = ctx.kernel(&NORM_ADALN_BWD_AC, ac_spec)?;
             ctx.dispatch(&k, &[x, grad, stats, ab, cb], &p_ac, grid_ac)?;
         }
-        (Some(out), None) => {
-            let k = ctx.kernel(&NORM_ADALN_BWD_AC1, ac_spec.u32("MODE", 0))?;
-            ctx.dispatch(&k, &[x, grad, stats, out], &p_ac, grid_ac)?;
-        }
-        (None, Some(out)) => {
-            let k = ctx.kernel(&NORM_ADALN_BWD_AC1, ac_spec.u32("MODE", 1))?;
+        (Some(out), None) | (None, Some(out)) => {
+            let k = ctx.kernel(&NORM_ADALN_BWD_AC1, ac_spec.u32("MODE", u32::from(a_buf.is_none())))?;
             ctx.dispatch(&k, &[x, grad, stats, out], &p_ac, grid_ac)?;
         }
         (None, None) => unreachable!(),
     }
 
-    let need_mod_finish_sc = dscale.is_some() && !direct_a;
-    let need_mod_finish_sh = dshift.is_some() && !direct_c;
-    if need_mod_finish_sc || need_mod_finish_sh {
-        let mode = u32::from(need_mod_finish_sc) | (u32::from(need_mod_finish_sh) << 1);
-        let w_f16 = weight.is_some_and(|(_, dt)| dt == DType::F16);
-        let b_f16 = bias.is_some_and(|(_, dt)| dt == DType::F16);
-        let mut ms = Spec::new()
-            .u32("MODE", mode)
-            .bool("HAS_W", weight.is_some())
-            .bool("HAS_B", bias.is_some())
-            .bool("VEC4", vec4)
-            .f16(w_f16 || b_f16);
-        if w_f16 {
-            ms = ms.bool("W_F16", true);
-        }
-        if b_f16 {
-            ms = ms.bool("B_F16", true);
-        }
+    let (need_mod_sc, need_mod_sh) = (dscale.is_some() && !direct_a, dshift.is_some() && !direct_c);
+    let (ab, cb) = (a_buf.unwrap_or(dummy), c_buf.unwrap_or(dummy));
+    if need_mod_sc || need_mod_sh {
+        let mode = u32::from(need_mod_sc) | (u32::from(need_mod_sh) << 1);
+        let (w_f16, b_f16) =
+            (weight.is_some_and(|(_, dt)| dt == DType::F16), bias.is_some_and(|(_, dt)| dt == DType::F16));
+        let ms = spec_opt_flags(
+            Spec::new()
+                .u32("MODE", mode)
+                .bool("HAS_W", weight.is_some())
+                .bool("HAS_B", bias.is_some())
+                .bool("VEC4", vec4)
+                .f16(w_f16 || b_f16),
+            &[("W_F16", w_f16), ("B_F16", b_f16)],
+        );
         let k_mod = ctx.kernel(&NORM_ADALN_BWD_MOD, ms)?;
-        let p_mod = Params::new().uz(batch)?.uz(units)?.uz(splits)?;
-        // Dedicated 16-byte scratch avoids aliasing any RW binding with `ctx.dummy()` used in R bindings.
-        let rw_scratch = (!need_mod_finish_sc || !need_mod_finish_sh).then(|| ctx.alloc(16)).transpose()?;
-        let dsc_out = if need_mod_finish_sc { dscale.unwrap() } else { rw_scratch.as_ref().unwrap().raw() };
-        let dsh_out = if need_mod_finish_sh { dshift.unwrap() } else { rw_scratch.as_ref().unwrap().raw() };
-        ctx.dispatch(
+        let p_mod = push_uz(Params::new(), &[batch, units, splits])?;
+        let outs = (need_mod_sc.then(|| dscale.unwrap()), need_mod_sh.then(|| dshift.unwrap()));
+        dispatch_rw_pair(
+            ctx,
             &k_mod,
-            &[
-                a_buf.unwrap_or(ctx.dummy()),
-                c_buf.unwrap_or(ctx.dummy()),
-                weight.map_or(ctx.dummy(), |(b, _)| b),
-                bias.map_or(ctx.dummy(), |(b, _)| b),
-                dsc_out,
-                dsh_out,
-            ],
+            &[ab, cb, wb, bb],
+            outs,
             &p_mod,
             ctx.grid_1d(prod(&[batch, units])? as u64, 256)?,
         )?;
@@ -390,25 +338,17 @@ pub fn layer_norm_adaln_backward(
     if dweight.is_some() || dbias.is_some() {
         let mode = u32::from(dweight.is_some()) | (u32::from(dbias.is_some()) << 1);
         let sc_f16 = scale.is_some_and(|s| s.dtype == DType::F16);
-        let mut ws =
-            Spec::new().u32("MODE", mode).bool("HAS_SC", scale.is_some()).bool("VEC4", vec4).f16(sc_f16);
-        if sc_f16 {
-            ws = ws.bool("SC_F16", true);
-        }
+        let ws = spec_opt_flags(
+            Spec::new().u32("MODE", mode).bool("HAS_SC", scale.is_some()).bool("VEC4", vec4).f16(sc_f16),
+            &[("SC_F16", sc_f16)],
+        );
         let k_wb = ctx.kernel(&NORM_ADALN_BWD_WB, ws)?;
-        let p_wb = Params::new().uz(batch)?.uz(units)?.uz(splits)?.uz(sc_off_u)?.uz(sc_stride_u)?;
-        let rw_scratch = (dweight.is_none() || dbias.is_none()).then(|| ctx.alloc(16)).transpose()?;
-        let dw_out = dweight.unwrap_or_else(|| rw_scratch.as_ref().unwrap().raw());
-        let db_out = dbias.unwrap_or_else(|| rw_scratch.as_ref().unwrap().raw());
-        ctx.dispatch(
+        let p_wb = push_uz(Params::new(), &[batch, units, splits, sc_off_u, sc_stride_u])?;
+        dispatch_rw_pair(
+            ctx,
             &k_wb,
-            &[
-                a_buf.unwrap_or(ctx.dummy()),
-                c_buf.unwrap_or(ctx.dummy()),
-                scale.map_or(ctx.dummy(), |s| s.buf),
-                dw_out,
-                db_out,
-            ],
+            &[ab, cb, scb],
+            (dweight, dbias),
             &p_wb,
             ctx.grid_1d(col_groups as u64 * 256, 256)?,
         )?;
