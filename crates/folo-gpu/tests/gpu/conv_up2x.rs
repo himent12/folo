@@ -4,12 +4,12 @@
 //! for algebraically exact 4-quadrant `Tensor::conv2d_up2x`.
 
 use folo_core::rng::Rng;
-use folo_core::{DType, Error as CoreError, Tensor, no_grad, with_autocast};
+use folo_core::{DType, Error as CoreError, Tensor, no_grad, with_autocast, with_no_grad};
 
 use super::{
-    PoisonGuard, TEST_LOCK, TcDevs, assert_close, assert_nan_pattern_matches, assert_plan_replays,
-    assert_registered, f32s, gpu_finite_diff_check, leaf, leaf_opt, private_no_f16_dev, quant_f16, to_dev,
-    trace_ops, zeros_on,
+    ConvFixture, ConvInput, ConvPass, PoisonGuard, TEST_LOCK, TcDevs, assert_close,
+    assert_nan_pattern_matches, assert_plan_replays, assert_registered, check_conv, check_dx, check_grad,
+    f32s, gpu_finite_diff_check, leaf, private_no_f16_dev, quant_f16, to_dev, trace_ops, zeros_on,
 };
 
 fn ref_up2x(x: &Tensor, w: &Tensor, bias: Option<&Tensor>) -> Tensor {
@@ -36,163 +36,60 @@ fn conv2d_up2x_parity_f32_f16_tc_nontc_and_no_f16() {
     for &(b, ci, co, h, w_dim, has_bias, strided_slice, expect_split, label) in &cases {
         let raw_ci = if strided_slice { ci + 6 } else { ci };
         let x_raw = Tensor::randn([b, raw_ci, h, w_dim], 0.0, 0.35, &mut rng);
-        let x_cpu = if strided_slice { x_raw.narrow(1, 3, ci).unwrap() } else { x_raw.clone() };
         let w_cpu = Tensor::randn([co, ci, 3, 3], 0.0, 0.25, &mut rng);
         let b_cpu = has_bias.then(|| Tensor::randn([co], 0.0, 0.2, &mut rng));
         let go_cpu = Tensor::randn([b, co, h * 2, w_dim * 2], 0.0, 0.3, &mut rng);
 
-        let (xr, wr, br) = (
-            x_cpu.detach().requires_grad_(),
-            w_cpu.detach().requires_grad_(),
-            b_cpu.as_ref().map(|t| t.detach().requires_grad_()),
-        );
-        let y_ref = ref_up2x(&xr, &wr, br.as_ref());
-        let gr_ref = y_ref.backward_with(&go_cpu).unwrap();
-
-        let mk_x = |dev, dt| {
-            let r = to_dev(&x_raw, dev, dt);
-            if strided_slice {
-                r.narrow(1, 3, ci).unwrap().requires_grad_()
-            } else {
-                r.detach().requires_grad_()
-            }
+        let case = ConvFixture {
+            inputs: vec![ConvInput::channels(x_raw, strided_slice, 3, ci)],
+            weight: w_cpu,
+            bias: b_cpu,
+            upstream: go_cpu,
         };
-
-        // 1. GPU F32
-        let (xg, wg, bg, gog) = (
-            mk_x(tc.dev_tc, DType::F32),
-            leaf(&w_cpu, tc.dev_tc, DType::F32),
-            leaf_opt(b_cpu.as_ref(), tc.dev_tc, DType::F32),
-            to_dev(&go_cpu, tc.dev_tc, DType::F32),
-        );
-        {
-            let _ng = no_grad();
-            let _ = xg.conv2d_up2x(&wg, bg.as_ref()).unwrap();
-        }
-        let ((yg, gg), ops) = trace_ops(&tc.ctx_tc, || {
-            let y = xg.conv2d_up2x(&wg, bg.as_ref()).unwrap();
-            let g = y.backward_with(&gog).unwrap();
-            (y, g)
-        });
-        assert!(ops.iter().any(|o| o.name == "conv2d_up2x_pack"));
-        assert!(
-            ops.iter().any(|o| o.name == "conv2d_up2x_dx_pack")
-                && ops.iter().any(|o| o.name == "conv2d_up2x_dw_fold")
-        );
-        assert!(ops.iter().all(|o| !o.name.starts_with("upsample")));
-        if expect_split {
-            assert!(ops.iter().any(|o| o.name == "conv_up2x_split_finish"));
-        }
-        assert_close(&yg, &y_ref, 5e-4, 5e-4, &format!("up2x F32 fwd {label}"));
-        assert_close(
-            gg.get(&xg).unwrap(),
-            gr_ref.get(&xr).unwrap(),
-            1e-3,
-            1e-3,
-            &format!("up2x F32 dx {label}"),
-        );
-        assert_close(
-            gg.get(&wg).unwrap(),
-            gr_ref.get(&wr).unwrap(),
-            2e-3,
-            2e-3,
-            &format!("up2x F32 dw {label}"),
-        );
-        if let (Some(bg), Some(br)) = (&bg, &br) {
-            assert_close(
-                gg.get(bg).unwrap(),
-                gr_ref.get(br).unwrap(),
-                1e-3,
-                1e-3,
-                &format!("up2x F32 db {label}"),
-            );
-        }
-
-        // 2. GPU F16 non-TC & F16 TC
-        if tc.has_f16() {
-            let (xr16, wr16, br16) = (
-                quant_f16(&x_cpu).detach().requires_grad_(),
-                quant_f16(&w_cpu).detach().requires_grad_(),
-                b_cpu.as_ref().map(|t| quant_f16(t).detach().requires_grad_()),
-            );
-            let y_ref16 = ref_up2x(&xr16, &wr16, br16.as_ref());
-            let gr_ref16 = y_ref16.backward_with(&quant_f16(&go_cpu)).unwrap();
-            for (mname, dev, ctx, is_tc) in tc.f16_modes() {
-                let (x16, w16, b16, go16) = (
-                    mk_x(dev, DType::F16),
-                    leaf(&w_cpu, dev, DType::F16),
-                    leaf_opt(b_cpu.as_ref(), dev, DType::F16),
-                    to_dev(&go_cpu, dev, DType::F16),
-                );
-                {
-                    let _ng = no_grad();
-                    let _ = x16.conv2d_up2x(&w16, b16.as_ref()).unwrap();
-                }
-                let ((y16, g16), ops16) = trace_ops(ctx, || {
-                    let y = x16.conv2d_up2x(&w16, b16.as_ref()).unwrap();
-                    let g = y.backward_with(&go16).unwrap();
-                    (y, g)
+        let fused = |v: &ConvPass| v.xs[0].conv2d_up2x(&v.w, v.b.as_ref()).unwrap();
+        for (dt, modes) in tc.conv_modes() {
+            let r = case.reference(dt);
+            let yr = ref_up2x(&r.xs[0], &r.w, r.b.as_ref());
+            let gr = yr.backward_with(&r.go).unwrap();
+            for (mode, dev, ctx, is_tc) in modes {
+                let v = case.upload(dev, dt, false);
+                with_no_grad(|| fused(&v));
+                let ((y, gg), ops) = trace_ops(ctx, || {
+                    let y = fused(&v);
+                    let gg = y.backward_with(&v.go).unwrap();
+                    (y, gg)
                 });
-                assert_eq!(y16.dtype(), DType::F16);
-                if is_tc {
-                    assert!(ops16.iter().any(|o| o.name == "coop_gemm"));
+                assert_eq!(y.dtype(), dt);
+                let names: Vec<_> = ops.iter().map(|o| o.name).collect();
+                if dt == DType::F32 {
+                    for want in ["conv2d_up2x_pack", "conv2d_up2x_dx_pack", "conv2d_up2x_dw_fold"] {
+                        assert!(names.contains(&want), "{label}: expected {want} in {names:?}");
+                    }
+                    assert!(names.iter().all(|n| !n.starts_with("upsample")));
+                } else if is_tc {
+                    assert!(names.contains(&"coop_gemm"));
                 }
                 if expect_split {
-                    assert!(ops16.iter().any(|o| o.name == "conv_up2x_split_finish"));
+                    assert!(names.contains(&"conv_up2x_split_finish"));
                 }
-                assert_close(&y16, &y_ref16, 3e-2, 3e-2, &format!("up2x {mname} fwd {label}"));
-                assert_close(
-                    g16.get(&x16).unwrap(),
-                    gr_ref16.get(&xr16).unwrap(),
-                    5e-2,
-                    4e-2,
-                    &format!("up2x {mname} dx {label}"),
-                );
-                assert_close(
-                    g16.get(&w16).unwrap(),
-                    gr_ref16.get(&wr16).unwrap(),
-                    6e-2,
-                    5e-2,
-                    &format!("up2x {mname} dw {label}"),
-                );
-                if let (Some(b16), Some(br16)) = (&b16, &br16) {
-                    assert_close(
-                        g16.get(b16).unwrap(),
-                        gr_ref16.get(br16).unwrap(),
-                        5e-2,
-                        4e-2,
-                        &format!("up2x {mname} db {label}"),
-                    );
+                let tag = format!("up2x {mode} {label}");
+                check_conv(&v, &r, &y, &yr, &gg, &gr, &tag);
+                check_dx(&gg, &gr, &v.xs[0], &r.xs[0], &format!("{tag} dx"));
+                if dt == DType::F16
+                    && let (Some(b), Some(br)) = (&v.b, &r.b)
+                {
+                    check_grad(&gg, &gr, b, br, 5e-2, 4e-2, &format!("{tag} db"));
                 }
             }
-        }
-
-        // 3. `!shader_f16` fallback device
-        if !expect_split {
-            let (x_nf, w_nf, b_nf, go_nf) = (
-                leaf(&x_cpu, dev_nof16, DType::F32),
-                leaf(&w_cpu, dev_nof16, DType::F32),
-                leaf_opt(b_cpu.as_ref(), dev_nof16, DType::F32),
-                to_dev(&go_cpu, dev_nof16, DType::F32),
-            );
-            let y_nf = with_autocast(true, || x_nf.conv2d_up2x(&w_nf, b_nf.as_ref())).unwrap();
-            assert_eq!(y_nf.dtype(), DType::F32);
-            let g_nf = y_nf.backward_with(&go_nf).unwrap();
-            assert_close(&y_nf, &y_ref, 5e-4, 5e-4, &format!("up2x !f16 fwd {label}"));
-            assert_close(
-                g_nf.get(&x_nf).unwrap(),
-                gr_ref.get(&xr).unwrap(),
-                1e-3,
-                1e-3,
-                &format!("up2x !f16 dx {label}"),
-            );
-            assert_close(
-                g_nf.get(&w_nf).unwrap(),
-                gr_ref.get(&wr).unwrap(),
-                2e-3,
-                2e-3,
-                &format!("up2x !f16 dw {label}"),
-            );
+            if dt == DType::F32 && !expect_split {
+                let v = case.upload(dev_nof16, dt, true);
+                let y = with_autocast(true, || fused(&v));
+                assert_eq!(y.dtype(), dt);
+                let gg = y.backward_with(&v.go).unwrap();
+                assert_close(&y, &yr, 5e-4, 5e-4, &format!("up2x !f16 fwd {label}"));
+                check_grad(&gg, &gr, &v.xs[0], &r.xs[0], 1e-3, 1e-3, &format!("up2x !f16 dx {label}"));
+                check_grad(&gg, &gr, &v.w, &r.w, 2e-3, 2e-3, &format!("up2x !f16 dw {label}"));
+            }
         }
     }
 
@@ -229,17 +126,9 @@ fn conv2d_up2x_grad_check_amp_plan_edges_and_vram() {
             Tensor::randn([16], 0.0, 0.15, &mut rng),
             Tensor::randn([2, 16, 16, 16], 0.0, 0.02, &mut rng),
         );
-        let (xr, wr, br) = (
-            quant_f16(&x_c).detach().requires_grad_(),
-            quant_f16(&w_c).detach().requires_grad_(),
-            quant_f16(&b_c).detach().requires_grad_(),
-        );
+        let [xr, wr, br] = [&x_c, &w_c, &b_c].map(|t| quant_f16(t).detach().requires_grad_());
         let gr_ref = ref_up2x(&xr, &wr, Some(&br)).backward_with(&quant_f16(&go_c)).unwrap();
-        let (xg, wg, bg) = (
-            leaf(&x_c, tc.dev_tc, DType::F32),
-            leaf(&w_c, tc.dev_tc, DType::F32),
-            leaf(&b_c, tc.dev_tc, DType::F32),
-        );
+        let [xg, wg, bg] = [&x_c, &w_c, &b_c].map(|t| leaf(t, tc.dev_tc, DType::F32));
         let loss_scale = 65536.0f32;
         let scaled_go = to_dev(&go_c.mul_scalar(loss_scale).unwrap(), tc.dev_tc, DType::F16);
         let y_amp = with_autocast(true, || xg.conv2d_up2x(&wg, Some(&bg))).unwrap();

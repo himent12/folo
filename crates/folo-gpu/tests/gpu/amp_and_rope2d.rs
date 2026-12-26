@@ -154,7 +154,7 @@ fn mha_qk_norm_rope2d_f16_parity_tc_dispatch_and_forward_plans() {
 
     let loss_amp = y_amp.to_dtype(DType::F32).unwrap().mul(&w_loss_gpu).unwrap().sum_all().unwrap();
     let (g_amp, bwd_ops) = trace_ops(&ctx, || loss_amp.backward().unwrap());
-    assert_close(g_amp.get(&x_amp).unwrap(), g_ref.get(&x_cpu).unwrap(), 4e-2, 5e-2, "MHA AMP dx");
+    super::check_grad(&g_amp, &g_ref, &x_amp, &x_cpu, 4e-2, 5e-2, "MHA AMP dx");
     for ((name, pc), (_, pg)) in mha_cpu.named_parameters().into_iter().zip(mha_amp.named_parameters()) {
         let (got, want) = (g_amp.get(&pg).unwrap(), g_ref.get(&pc).unwrap());
         assert_eq!(got.dtype(), DType::F32, "AMP param {name} grad must be F32");
@@ -343,20 +343,8 @@ fn matmul_scaled_as_and_reduce_sum_as_tc_and_non_tc_parity() {
                 (gr_g.get(&a_g).unwrap().dtype(), gr_g.get(&b_g).unwrap().dtype()),
                 (DType::F16, DType::F16)
             );
-            assert_close(
-                gr_g.get(&a_g).unwrap(),
-                gr_c.get(&a_c).unwrap(),
-                3e-2,
-                3e-2,
-                &format!("{label} da"),
-            );
-            assert_close(
-                gr_g.get(&b_g).unwrap(),
-                gr_c.get(&b_c).unwrap(),
-                3e-2,
-                3e-2,
-                &format!("{label} db"),
-            );
+            super::check_grad(&gr_g, &gr_c, &a_g, &a_c, 3e-2, 3e-2, &format!("{label} da"));
+            super::check_grad(&gr_g, &gr_c, &b_g, &b_c, 3e-2, 3e-2, &format!("{label} db"));
         }
 
         let x_c = quant_f16(&Tensor::randn([3, 8, 7, 9], 0.0, 1.0, &mut rng)).requires_grad_();
@@ -478,8 +466,8 @@ fn gpu_without_shader_f16_reduce_as_and_matmul_as_fallbacks() {
     assert_close(&y_g, &y_c, 1e-4, 1e-4, "nof16 matmul_scaled_as fwd");
     let gr_g = y_g.backward_with(&g_g).unwrap();
     assert_eq!((gr_g.get(&a_g).unwrap().dtype(), gr_g.get(&b_g).unwrap().dtype()), (DType::F16, DType::F16));
-    assert_close(gr_g.get(&a_g).unwrap(), gr_c.get(&a_c).unwrap(), 1e-2, 1e-2, "nof16 matmul_scaled_as da");
-    assert_close(gr_g.get(&b_g).unwrap(), gr_c.get(&b_c).unwrap(), 1e-2, 1e-2, "nof16 matmul_scaled_as db");
+    super::check_grad(&gr_g, &gr_c, &a_g, &a_c, 1e-2, 1e-2, "nof16 matmul_scaled_as da");
+    super::check_grad(&gr_g, &gr_c, &b_g, &b_c, 1e-2, 1e-2, "nof16 matmul_scaled_as db");
 
     for (tag, a, b) in [
         ("nof16 matmul_as 16->16", a_g, b_g),

@@ -301,3 +301,32 @@ pub(super) fn check_f16_fwd_bwd<F>(
         }
     }
 }
+
+/// Mixed-precision AdaLN and group norm share [input, weight, bias, scale, shift].
+/// The CPU sees the supplied F32 parameters even when the device casts them to F16.
+#[track_caller]
+pub(super) fn check_modulated_norm(
+    dev: Device,
+    inputs: [&Tensor; 5],
+    upstream: &Tensor,
+    param_dtype: DType,
+    label: &str,
+    grad_names: [&str; 2],
+    forward: impl Fn(&[Tensor; 5]) -> Result<Tensor>,
+) {
+    let cpu = inputs.map(|t| t.detach().requires_grad_());
+    let yc = forward(&cpu).unwrap();
+    let gc = yc.backward_with(upstream).unwrap();
+    let gpu = std::array::from_fn(|i| lift(inputs[i], dev, if i == 0 { DType::F16 } else { param_dtype }));
+    let yg = forward(&gpu).unwrap();
+    assert_eq!(yg.dtype(), DType::F16);
+    assert_close_t(&yg.to_dtype(DType::F32).unwrap(), &yc, 3e-2, 2e-2, &format!("{label} fwd"));
+    let gg = yg.backward_with(&to_dev(upstream, dev, DType::F16)).unwrap();
+    for (i, name) in [(0, "dx"), (1, "dw"), (3, grad_names[0]), (4, grad_names[1])] {
+        let got = gg.get(&gpu[i]).unwrap();
+        assert_eq!(got.dtype(), if i == 0 { DType::F16 } else { param_dtype }, "{label} {name}");
+        let want = gc.get(&cpu[i]).unwrap();
+        let atol = if i == 0 { 6e-2 } else { 8e-2 };
+        assert_close_t(&got.to_dtype(DType::F32).unwrap(), want, atol, 3e-2, &format!("{label} {name}"));
+    }
+}

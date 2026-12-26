@@ -300,56 +300,21 @@ fn group_norm_edge_cases_and_validation() {
         assert!(err);
     }
 
+    use crate::DType::{F16, F32};
+    use crate::kernels::group_norm::{group_norm_backward_typed, group_norm_forward_typed};
+    use crate::kernels::layer_norm::{
+        layer_norm_backward_typed, layer_norm_forward_typed, rms_norm_backward_typed, rms_norm_forward_typed,
+    };
+
     let ok = ctx.alloc(64).unwrap();
     let r = ok.raw();
     for bad_eps in [-1.0f32, f32::NAN, f32::INFINITY] {
-        assert!(
-            crate::kernels::group_norm::group_norm_forward_typed(
-                &ctx,
-                r,
-                None,
-                None,
-                r,
-                r,
-                1,
-                4,
-                4,
-                2,
-                bad_eps,
-                crate::DType::F32
-            )
-            .is_err()
-        );
-        assert!(
-            crate::kernels::layer_norm::layer_norm_forward_typed(
-                &ctx,
-                r,
-                None,
-                None,
-                r,
-                r,
-                r,
-                2,
-                4,
-                bad_eps,
-                crate::DType::F32
-            )
-            .is_err()
-        );
-        assert!(
-            crate::kernels::layer_norm::rms_norm_forward_typed(
-                &ctx,
-                r,
-                None,
-                r,
-                r,
-                2,
-                4,
-                bad_eps,
-                crate::DType::F32
-            )
-            .is_err()
-        );
+        group_norm_forward_typed(&ctx, r, None, None, r, r, 1, 4, 4, 2, bad_eps, F32)
+            .expect_err("group_norm_forward_typed accepted invalid epsilon");
+        layer_norm_forward_typed(&ctx, r, None, None, r, r, r, 2, 4, bad_eps, F32)
+            .expect_err("layer_norm_forward_typed accepted invalid epsilon");
+        rms_norm_forward_typed(&ctx, r, None, r, r, 2, 4, bad_eps, F32)
+            .expect_err("rms_norm_forward_typed accepted invalid epsilon");
     }
     let storage_only = |size: u64| {
         ctx.device().unwrap().create_buffer(&wgpu::BufferDescriptor {
@@ -361,137 +326,24 @@ fn group_norm_edge_cases_and_validation() {
     };
     if ctx.caps().shader_f16 {
         let odd6 = storage_only(6);
-        let p16 = Some((&odd6, crate::DType::F16));
-        assert!(
-            crate::kernels::group_norm::group_norm_forward_typed(
-                &ctx,
-                r,
-                p16,
-                None,
-                r,
-                r,
-                1,
-                3,
-                1,
-                1,
-                1e-5,
-                crate::DType::F16
-            )
-            .is_err()
-        );
-        assert!(
-            crate::kernels::group_norm::group_norm_backward_typed(
-                &ctx,
-                r,
-                r,
-                p16,
-                r,
-                Some(r),
-                None,
-                None,
-                1,
-                3,
-                1,
-                1,
-                crate::DType::F16
-            )
-            .is_err()
-        );
-        assert!(
-            crate::kernels::layer_norm::layer_norm_forward_typed(
-                &ctx,
-                &odd6,
-                None,
-                None,
-                r,
-                r,
-                r,
-                1,
-                3,
-                1e-5,
-                crate::DType::F16
-            )
-            .is_err()
-        );
-        assert!(
-            crate::kernels::layer_norm::rms_norm_forward_typed(
-                &ctx,
-                r,
-                p16,
-                r,
-                r,
-                1,
-                3,
-                1e-5,
-                crate::DType::F16
-            )
-            .is_err()
-        );
-        assert!(
-            crate::kernels::layer_norm::layer_norm_backward_typed(
-                &ctx,
-                r,
-                r,
-                p16,
-                r,
-                r,
-                r,
-                None,
-                None,
-                1,
-                3,
-                crate::DType::F16
-            )
-            .is_err()
-        );
-        assert!(
-            crate::kernels::layer_norm::rms_norm_backward_typed(
-                &ctx,
-                r,
-                r,
-                p16,
-                r,
-                r,
-                None,
-                1,
-                3,
-                crate::DType::F16
-            )
-            .is_err()
-        );
+        let p16 = Some((&odd6, F16));
+        group_norm_forward_typed(&ctx, r, p16, None, r, r, 1, 3, 1, 1, 1e-5, F16)
+            .expect_err("group_norm_forward_typed accepted unaligned F16 buffer");
+        group_norm_backward_typed(&ctx, r, r, p16, r, Some(r), None, None, 1, 3, 1, 1, F16)
+            .expect_err("group_norm_backward_typed accepted unaligned F16 buffer");
+        layer_norm_forward_typed(&ctx, &odd6, None, None, r, r, r, 1, 3, 1e-5, F16)
+            .expect_err("layer_norm_forward_typed accepted unaligned F16 buffer");
+        rms_norm_forward_typed(&ctx, r, p16, r, r, 1, 3, 1e-5, F16)
+            .expect_err("rms_norm_forward_typed accepted unaligned F16 buffer");
+        layer_norm_backward_typed(&ctx, r, r, p16, r, r, r, None, None, 1, 3, F16)
+            .expect_err("layer_norm_backward_typed accepted unaligned F16 buffer");
+        rms_norm_backward_typed(&ctx, r, r, p16, r, r, None, 1, 3, F16)
+            .expect_err("rms_norm_backward_typed accepted unaligned F16 buffer");
     }
     let (dw_ro, db_ro) = (storage_only(16), storage_only(16));
-    crate::kernels::group_norm::group_norm_backward_typed(
-        &ctx,
-        r,
-        r,
-        None,
-        r,
-        Some(r),
-        Some(&dw_ro),
-        Some(&db_ro),
-        0,
-        4,
-        4,
-        2,
-        crate::DType::F32,
-    )
-    .unwrap();
-    crate::kernels::layer_norm::layer_norm_backward_typed(
-        &ctx,
-        r,
-        r,
-        None,
-        r,
-        r,
-        r,
-        Some(&dw_ro),
-        Some(&db_ro),
-        0,
-        4,
-        crate::DType::F32,
-    )
-    .unwrap();
+    group_norm_backward_typed(&ctx, r, r, None, r, Some(r), Some(&dw_ro), Some(&db_ro), 0, 4, 4, 2, F32)
+        .unwrap();
+    layer_norm_backward_typed(&ctx, r, r, None, r, r, r, Some(&dw_ro), Some(&db_ro), 0, 4, F32).unwrap();
     ctx.sync().unwrap();
 }
 
@@ -664,66 +516,30 @@ fn group_norm_and_norm_f16_amp_all_paths_and_zero_cast_trace() {
             dev,
             DType::F16,
         );
-        let dx = f32_v(
-            x0.layer_norm(Some(&Tensor::full([d], 65_524.0f32).to_device(dev).unwrap()), None, 1.0)
-                .unwrap()
-                .backward_with(&g_ov)
-                .unwrap()
-                .get(&x0)
-                .unwrap(),
-        );
+        let backward = |weight: f32| {
+            let w = Tensor::full([d], weight).to_device(dev).unwrap();
+            let y = x0.layer_norm(Some(&w), None, 1.0).unwrap();
+            f32_v(y.backward_with(&g_ov).unwrap().get(&x0).unwrap())
+        };
+        let dx = backward(65_524.0);
         assert!(dx.iter().enumerate().all(|(i, v)| v.is_infinite() && v.is_sign_positive() == (i % 2 == 0)));
-        let dx_fin = f32_v(
-            x0.layer_norm(Some(&Tensor::full([d], 65_519.0f32).to_device(dev).unwrap()), None, 1.0)
-                .unwrap()
-                .backward_with(&g_ov)
-                .unwrap()
-                .get(&x0)
-                .unwrap(),
-        );
+        let dx_fin = backward(65_519.0);
         assert!(dx_fin.iter().all(|v| v.is_finite() && (v.abs() - 65_504.0).abs() < 1.0));
     }
     for hw in [3usize, 4] {
         let x_gn = to_dev(&Tensor::ones([1, 2, 1, hw]), dev, DType::F16);
-        let y_ov = f32_v(
-            &x_gn
-                .group_norm(
-                    1,
-                    None,
-                    Some(
-                        &Tensor::from_slice(&[65_520.0f32, -65_520.0], [2]).unwrap().to_device(dev).unwrap(),
-                    ),
-                    1.0,
-                )
-                .unwrap(),
-        );
+        let forward = |bias: [f32; 2]| {
+            let b = Tensor::from_slice(&bias, [2]).unwrap().to_device(dev).unwrap();
+            f32_v(&x_gn.group_norm(1, None, Some(&b), 1.0).unwrap())
+        };
+        let y_ov = forward([65_520.0, -65_520.0]);
         assert!(
             y_ov[..hw].iter().all(|v| *v == f32::INFINITY)
                 && y_ov[hw..].iter().all(|v| *v == f32::NEG_INFINITY)
         );
-        let y_fin = f32_v(
-            &x_gn
-                .group_norm(
-                    1,
-                    None,
-                    Some(
-                        &Tensor::from_slice(&[65_519.0f32, -65_519.0], [2]).unwrap().to_device(dev).unwrap(),
-                    ),
-                    1.0,
-                )
-                .unwrap(),
-        );
+        let y_fin = forward([65_519.0, -65_519.0]);
         assert!(y_fin.iter().all(|v| v.is_finite() && (v.abs() - 65_504.0).abs() < 1.0));
-        let y_nan = f32_v(
-            &x_gn
-                .group_norm(
-                    1,
-                    None,
-                    Some(&Tensor::from_slice(&[f32::NAN, 1.0], [2]).unwrap().to_device(dev).unwrap()),
-                    1.0,
-                )
-                .unwrap(),
-        );
+        let y_nan = forward([f32::NAN, 1.0]);
         assert!(y_nan[..hw].iter().all(|v| v.is_nan()) && y_nan[hw..].iter().all(|v| (v - 1.0).abs() < 1e-2));
     }
     let y_rms = f32_v(

@@ -3,41 +3,11 @@
 
 use folo_core::rng::Rng;
 use folo_core::{DType as CoreDType, Tensor};
-use folo_gpu::detect::{AnchorTable, BoxLossKind, ClsLossKind, ImageGt, LossSettings, TalSettings};
+use folo_gpu::detect::{AnchorTable, BoxLossKind, ImageGt, LossSettings, TalSettings};
 use folo_gpu::kernels::detect::{self as det_k, DetectDesc};
 use folo_gpu::{DType, GpuTensor};
 
 use super::{TEST_LOCK, shared_gpu_locked};
-
-fn default_loss_settings(reg_max: usize) -> LossSettings {
-    LossSettings {
-        reg_max,
-        gains: [7.5, 0.5, 1.5],
-        tal: TalSettings {
-            topk: 10,
-            topk2: None,
-            alpha: 0.5,
-            beta: 6.0,
-            eps: 1e-9,
-            min_box_size: 0.0,
-            eps_free: true,
-            nwd_weight: 0.0,
-            stal_min_px: 0.0,
-        },
-        mal_gamma: 0.0,
-        cls_loss: ClsLossKind::Bce,
-        vfl_alpha: 0.75,
-        vfl_gamma: 2.0,
-        qfl_beta: 2.0,
-        nwd_weight: 0.0,
-        box_loss: BoxLossKind::Ciou,
-        rpiou_beta: 0.5,
-        rpiou_kappa: 2.0,
-        rpiou_delta: 0.5,
-        dfl_ot_weight: 0.0,
-        dfl_crps_weight: 0.0,
-    }
-}
 
 fn make_grid_anchors(size: usize, strides: &[usize]) -> (Vec<[f32; 2]>, Vec<f32>) {
     let (mut pts, mut strs) = (Vec::new(), Vec::new());
@@ -475,7 +445,7 @@ fn det_box_all_variants_parity_vs_cpu_f64() {
 
     let mut configs = Vec::new();
     for reg_max in [2usize, 4, 8, 16] {
-        let base = default_loss_settings(reg_max);
+        let base = super::loss_settings(reg_max, 10, true);
         let rpiou = LossSettings { box_loss: BoxLossKind::Rpiou, ..base };
         let saeiou = LossSettings { box_loss: BoxLossKind::Saeiou, ..base };
         configs.extend([
@@ -536,7 +506,7 @@ fn det_box_extreme_logits_and_scales_parity() {
     let gt_refs = [(&gt_boxes[..], &gt_labels[..])];
 
     let ext_cfg = |r, box_loss, gains, nwd, ot, crps| {
-        let d = default_loss_settings(r);
+        let d = super::loss_settings(r, 10, true);
         LossSettings {
             box_loss,
             gains,
@@ -732,8 +702,8 @@ fn det_box_ot_fast_path_and_split_regressions() {
         let cfg = LossSettings {
             gains: [0.0, 0.0, dfl_gain],
             dfl_ot_weight: dfl_ot_w,
-            tal: TalSettings { topk: 1, ..default_loss_settings(4).tal },
-            ..default_loss_settings(4)
+            tal: TalSettings { topk: 1, ..super::loss_settings(4, 10, true).tal },
+            ..super::loss_settings(4, 10, true)
         };
         let (gt_arr, gt_labels) = ([gt], [0u32]);
         let (_, _, want) = cpu_det_box_ref(
@@ -832,8 +802,8 @@ fn det_box_ot_fast_path_and_split_regressions() {
     let cfg_fwd = LossSettings {
         gains: [0.0, 0.0, 1.0],
         dfl_ot_weight: 1e38,
-        tal: TalSettings { topk: 1, ..default_loss_settings(4).tal },
-        ..default_loss_settings(4)
+        tal: TalSettings { topk: 1, ..super::loss_settings(4, 10, true).tal },
+        ..super::loss_settings(4, 10, true)
     };
     let (gt_arr, gt_labels) = ([gt_ju0], [0u32]);
     let (_, want_dfl, _) = cpu_det_box_ref(

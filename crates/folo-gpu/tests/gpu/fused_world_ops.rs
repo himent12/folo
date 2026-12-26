@@ -8,8 +8,8 @@ use folo_gpu::{AdagnAct, GpuTensor, group_norm_film_act, qk_rmsnorm_rope2d};
 use folo_nn::{Forward, Module, RmsNorm, RoPE2d};
 
 use crate::{
-    TEST_LOCK, assert_nan_pattern_matches, assert_plan_replays, assert_registered, f32s, private_dev,
-    quant_f16, randn, to_dev, trace_ops,
+    TEST_LOCK, assert_nan_pattern_matches, assert_plan_replays, assert_registered, f32s, quant_f16, randn,
+    to_dev, trace_ops,
 };
 
 fn act_f64(x: f64, act: NormAct) -> f64 {
@@ -115,10 +115,7 @@ fn bounded_f32(shape: &[usize], seed: u64) -> Tensor {
 #[test]
 fn adagn_act_parity_shapes_modes_and_dtypes() {
     let _lock = TEST_LOCK.read().unwrap_or_else(|e| e.into_inner());
-    let Some((dev, ctx)) = private_dev() else { return };
-    if ctx.caps().max_storage_buffers < 6 {
-        return;
-    }
+    let Some((dev, ctx)) = super::private_dev_with_buffers(6) else { return };
     let dtypes: Vec<(DType, f32)> = if ctx.caps().shader_f16 {
         vec![(DType::F32, 1e-5), (DType::F16, 2e-3)]
     } else {
@@ -152,11 +149,11 @@ fn adagn_act_parity_shapes_modes_and_dtypes() {
 
         for &(dt, tol) in &dtypes {
             let x_cpu = if dt == DType::F16 { &x_f16_src } else { &x_f32 };
-            let x_ref = if dt == DType::F16 { quant_f16(x_cpu) } else { x_cpu.clone() };
-            let g_ref = if dt == DType::F16 { quant_f16(&g_cpu) } else { g_cpu.clone() };
-            let b_ref = if dt == DType::F16 { quant_f16(&b_cpu) } else { b_cpu.clone() };
-            let fs_ref = if dt == DType::F16 { quant_f16(&fs_cpu) } else { fs_cpu.clone() };
-            let fb_ref = if dt == DType::F16 { quant_f16(&fb_cpu) } else { fb_cpu.clone() };
+            let x_ref = super::rounded(x_cpu, dt);
+            let g_ref = super::rounded(&g_cpu, dt);
+            let b_ref = super::rounded(&b_cpu, dt);
+            let fs_ref = super::rounded(&fs_cpu, dt);
+            let fb_ref = super::rounded(&fb_cpu, dt);
 
             let x_g = to_dev(x_cpu, dev, dt);
             let g_g = to_dev(&g_cpu, dev, dt);
@@ -342,10 +339,7 @@ fn adagn_act_parity_shapes_modes_and_dtypes() {
 #[test]
 fn adagn_act_edges_plan_and_guards() {
     let _lock = TEST_LOCK.read().unwrap_or_else(|e| e.into_inner());
-    let Some((dev, ctx)) = private_dev() else { return };
-    if ctx.caps().max_storage_buffers < 6 {
-        return;
-    }
+    let Some((dev, ctx)) = super::private_dev_with_buffers(6) else { return };
 
     // Zero-variance edges (zeros, constant +42, constant 1e6) in BOTH cached (8x8) and streaming (64x64).
     for &([b, c, h, w], groups) in &[([2, 8, 8, 8], 4), ([1, 32, 64, 64], 4)] {
@@ -448,10 +442,7 @@ fn adagn_act_edges_plan_and_guards() {
 #[test]
 fn qk_rmsnorm_rope2d_matches_folo_nn_across_all_grp_buckets() {
     let _lock = TEST_LOCK.read().unwrap_or_else(|e| e.into_inner());
-    let Some((dev, ctx)) = private_dev() else { return };
-    if ctx.caps().max_storage_buffers < 7 {
-        return;
-    }
+    let Some((dev, ctx)) = super::private_dev_with_buffers(7) else { return };
     let dtypes: Vec<(DType, f32)> = if ctx.caps().shader_f16 {
         vec![(DType::F32, 1e-5), (DType::F16, 2e-3)]
     } else {
@@ -485,8 +476,8 @@ fn qk_rmsnorm_rope2d_matches_folo_nn_across_all_grp_buckets() {
 
         for &(dt, tol) in &dtypes {
             let x_cpu = if dt == DType::F16 { &x_f16_src } else { &x_f32 };
-            let x_ref = if dt == DType::F16 { quant_f16(x_cpu) } else { x_cpu.clone() };
-            let w_ref = if dt == DType::F16 { quant_f16(&w_cpu) } else { w_cpu.clone() };
+            let x_ref = super::rounded(x_cpu, dt);
+            let w_ref = super::rounded(&w_cpu, dt);
 
             for &has_w in &[true, false] {
                 if ci >= 5 && !has_w {
@@ -504,42 +495,12 @@ fn qk_rmsnorm_rope2d_matches_folo_nn_across_all_grp_buckets() {
                 // Exercise both full [max_h, q] RoPE buffers (ci even) and exact [gh, q] narrowed tables (ci odd),
                 // and both F32 tables (matching default RoPE2d buffers) and F16 tables.
                 let table_dt = if dt == DType::F16 && ci % 2 == 1 { DType::F16 } else { DType::F32 };
-                let ch_g = to_dev(
-                    &if ci % 2 == 0 {
-                        rope_cpu.cos_h.clone()
-                    } else {
-                        rope_cpu.cos_h.narrow(0, 0, gh).unwrap()
-                    },
-                    dev,
-                    table_dt,
-                );
-                let sh_g = to_dev(
-                    &if ci % 2 == 0 {
-                        rope_cpu.sin_h.clone()
-                    } else {
-                        rope_cpu.sin_h.narrow(0, 0, gh).unwrap()
-                    },
-                    dev,
-                    table_dt,
-                );
-                let cw_g = to_dev(
-                    &if ci % 2 == 0 {
-                        rope_cpu.cos_w.clone()
-                    } else {
-                        rope_cpu.cos_w.narrow(0, 0, gw).unwrap()
-                    },
-                    dev,
-                    table_dt,
-                );
-                let sw_g = to_dev(
-                    &if ci % 2 == 0 {
-                        rope_cpu.sin_w.clone()
-                    } else {
-                        rope_cpu.sin_w.narrow(0, 0, gw).unwrap()
-                    },
-                    dev,
-                    table_dt,
-                );
+                let table = |t: &Tensor, size| {
+                    let view = if ci % 2 == 0 { t.clone() } else { t.narrow(0, 0, size).unwrap() };
+                    to_dev(&view, dev, table_dt)
+                };
+                let [ch_g, sh_g] = [&rope_cpu.cos_h, &rope_cpu.sin_h].map(|t| table(t, gh));
+                let [cw_g, sw_g] = [&rope_cpu.cos_w, &rope_cpu.sin_w].map(|t| table(t, gw));
 
                 let (got_t, ops) = trace_ops(&ctx, || {
                     with_no_grad(|| {
@@ -641,13 +602,21 @@ fn qk_rmsnorm_rope2d_matches_folo_nn_across_all_grp_buckets() {
     assert_registered(&ctx, "qk_rmsnorm_rope2d");
 }
 
+fn apply_qk_rope(
+    x: &Tensor,
+    weight: Option<&Tensor>,
+    rope: &RoPE2d,
+    h: usize,
+    w: usize,
+    eps: f32,
+) -> folo_core::Result<Tensor> {
+    qk_rmsnorm_rope2d(x, weight, &rope.cos_h, &rope.sin_h, &rope.cos_w, &rope.sin_w, h, w, eps)
+}
+
 #[test]
 fn qk_rmsnorm_rope2d_edges_plan_and_guards() {
     let _lock = TEST_LOCK.read().unwrap_or_else(|e| e.into_inner());
-    let Some((dev, ctx)) = private_dev() else { return };
-    if ctx.caps().max_storage_buffers < 7 {
-        return;
-    }
+    let Some((dev, ctx)) = super::private_dev_with_buffers(7) else { return };
 
     // Zero vector + mixed normal & extreme-scale rows inside the SAME 16-row workgroup (GRP=16, D=48),
     // plus streaming (GRP=256, D=320) extreme-scale check!
@@ -659,7 +628,6 @@ fn qk_rmsnorm_rope2d_edges_plan_and_guards() {
 
         let mut rng = Rng::seed(4000 + hd as u64);
         let mut x_vals = vec![0.0f32; t * hd];
-        let mut ref_vals = vec![0.0f32; t * hd];
         let scales = [0.0f32, 1.0, 1e20, 1e-20];
         for row in 0..t {
             let sc = scales[row % scales.len()];
@@ -667,88 +635,34 @@ fn qk_rmsnorm_rope2d_edges_plan_and_guards() {
                 let u = if sc == 0.0 { 0.0 } else { (rng.next_f32() * 2.0 - 1.0) * sc };
                 x_vals[row * hd + d] = u;
             }
-            // Compute f64 reference for row (works for eps=0 on 1e20 & 1e-20, and 0 on zero row with eps=1e-6).
-            let eps = if sc == 0.0 { 1e-6_f64 } else { 0.0_f64 };
-            let mut ss = 0.0f64;
-            for d in 0..hd {
-                let v = x_vals[row * hd + d] as f64;
-                ss += v * v;
-            }
-            let rms = (ss / hd as f64 + eps).sqrt();
-            let q = hd / 4;
-            let yi = row / gw;
-            let xi = row % gw;
-            let ch = f32s(&rope.cos_h);
-            let sh = f32s(&rope.sin_h);
-            let cw = f32s(&rope.cos_w);
-            let sw = f32s(&rope.sin_w);
-            for j in 0..q {
-                let n0 = if rms == 0.0 { 0.0 } else { x_vals[row * hd + j] as f64 / rms };
-                let n1 = if rms == 0.0 { 0.0 } else { x_vals[row * hd + q + j] as f64 / rms };
-                let c = ch[yi * q + j] as f64;
-                let s = sh[yi * q + j] as f64;
-                ref_vals[row * hd + j] = (n0 * c - n1 * s) as f32;
-                ref_vals[row * hd + q + j] = (n0 * s + n1 * c) as f32;
-
-                let m0 = if rms == 0.0 { 0.0 } else { x_vals[row * hd + 2 * q + j] as f64 / rms };
-                let m1 = if rms == 0.0 { 0.0 } else { x_vals[row * hd + 3 * q + j] as f64 / rms };
-                let cx = cw[xi * q + j] as f64;
-                let sx = sw[xi * q + j] as f64;
-                ref_vals[row * hd + 2 * q + j] = (m0 * cx - m1 * sx) as f32;
-                ref_vals[row * hd + 3 * q + j] = (m0 * sx + m1 * cx) as f32;
-            }
         }
-        // Check with eps = 0.0 on rows with non-zero scale (replace row 0/4 zero rows with scale 1.0 first),
-        // AND test zero row with eps = 1e-6 separately.
+        // At eps=0, copy row 1 to the zero rows before computing the independent f64
+        // reference. Rotate at each destination's own coordinates. Zero rows with
+        // eps=1e-6 are checked separately below.
         let mut x_nz = x_vals.clone();
-        let mut ref_nz = ref_vals.clone();
-        for row in 0..t {
+        let mut ref_nz = vec![0.0f32; t * hd];
+        let q = hd / 4;
+        let [ch, sh, cw, sw] = [&rope.cos_h, &rope.sin_h, &rope.cos_w, &rope.sin_w].map(f32s);
+        for (row, (input, output)) in x_nz.chunks_exact_mut(hd).zip(ref_nz.chunks_exact_mut(hd)).enumerate() {
             if scales[row % scales.len()] == 0.0 {
-                // Copy row 1 into row so every row has valid eps=0 RMS.
-                let src = 1;
-                let q = hd / 4;
-                let yi = row / gw;
-                let xi = row % gw;
-                let ch = f32s(&rope.cos_h);
-                let sh = f32s(&rope.sin_h);
-                let cw = f32s(&rope.cos_w);
-                let sw = f32s(&rope.sin_w);
-                let mut ss = 0.0f64;
-                for d in 0..hd {
-                    x_nz[row * hd + d] = x_vals[src * hd + d];
-                    ss += (x_nz[row * hd + d] as f64).powi(2);
-                }
-                let rms = (ss / hd as f64).sqrt();
+                input.copy_from_slice(&x_vals[hd..2 * hd]);
+            }
+            let ss: f64 = input.iter().map(|&v| (v as f64).powi(2)).sum();
+            let rms = (ss / hd as f64).sqrt();
+            for (offset, coord, cos, sin) in [(0, row / gw, &ch, &sh), (2 * q, row % gw, &cw, &sw)] {
                 for j in 0..q {
-                    let n0 = x_nz[row * hd + j] as f64 / rms;
-                    let n1 = x_nz[row * hd + q + j] as f64 / rms;
-                    ref_nz[row * hd + j] = (n0 * ch[yi * q + j] as f64 - n1 * sh[yi * q + j] as f64) as f32;
-                    ref_nz[row * hd + q + j] =
-                        (n0 * sh[yi * q + j] as f64 + n1 * ch[yi * q + j] as f64) as f32;
-                    let m0 = x_nz[row * hd + 2 * q + j] as f64 / rms;
-                    let m1 = x_nz[row * hd + 3 * q + j] as f64 / rms;
-                    ref_nz[row * hd + 2 * q + j] =
-                        (m0 * cw[xi * q + j] as f64 - m1 * sw[xi * q + j] as f64) as f32;
-                    ref_nz[row * hd + 3 * q + j] =
-                        (m0 * sw[xi * q + j] as f64 + m1 * cw[xi * q + j] as f64) as f32;
+                    let i = offset + j;
+                    let a = input[i] as f64 / rms;
+                    let b = input[i + q] as f64 / rms;
+                    let c = cos[coord * q + j] as f64;
+                    let s = sin[coord * q + j] as f64;
+                    output[i] = (a * c - b * s) as f32;
+                    output[i + q] = (a * s + b * c) as f32;
                 }
             }
         }
         let x_g = Tensor::from_vec(x_nz, [1, 1, t, hd]).unwrap().to_device(dev).unwrap();
-        let y_g = with_no_grad(|| {
-            qk_rmsnorm_rope2d(
-                &x_g,
-                None,
-                &rope_g.cos_h,
-                &rope_g.sin_h,
-                &rope_g.cos_w,
-                &rope_g.sin_w,
-                gh,
-                gw,
-                0.0,
-            )
-            .unwrap()
-        });
+        let y_g = with_no_grad(|| apply_qk_rope(&x_g, None, &rope_g, gh, gw, 0.0).unwrap());
         assert!(
             max_abs_diff(&f32s(&y_g), &ref_nz, &format!("qkr mixed-scale D={hd}")) <= 1e-5,
             "qkr mixed-scale D={hd} exceeded 1e-5"
@@ -756,20 +670,7 @@ fn qk_rmsnorm_rope2d_edges_plan_and_guards() {
 
         // All-zero input with eps=1e-6 produces exact zeros.
         let z_g = Tensor::zeros_with([1, 2, t, hd], DType::F32, dev).unwrap();
-        let zy = with_no_grad(|| {
-            qk_rmsnorm_rope2d(
-                &z_g,
-                None,
-                &rope_g.cos_h,
-                &rope_g.sin_h,
-                &rope_g.cos_w,
-                &rope_g.sin_w,
-                gh,
-                gw,
-                1e-6,
-            )
-            .unwrap()
-        });
+        let zy = with_no_grad(|| apply_qk_rope(&z_g, None, &rope_g, gh, gw, 1e-6).unwrap());
         assert!(f32s(&zy).iter().all(|&v| v == 0.0), "zero vector should stay zero");
     }
 
@@ -783,53 +684,18 @@ fn qk_rmsnorm_rope2d_edges_plan_and_guards() {
     let norm_cpu = RmsNorm::from_tensors(32, None, 1e-6).unwrap();
     let want_nan = with_no_grad(|| rope.apply(&norm_cpu.forward(&x_nan_cpu).unwrap(), 2, 2).unwrap());
     let y_nan = with_no_grad(|| {
-        qk_rmsnorm_rope2d(
-            &x_nan_cpu.to_device(dev).unwrap(),
-            None,
-            &rope_g.cos_h,
-            &rope_g.sin_h,
-            &rope_g.cos_w,
-            &rope_g.sin_w,
-            2,
-            2,
-            1e-6,
-        )
-        .unwrap()
+        apply_qk_rope(&x_nan_cpu.to_device(dev).unwrap(), None, &rope_g, 2, 2, 1e-6).unwrap()
     });
     assert_nan_pattern_matches(&y_nan, &want_nan, 1e-5, 1e-5, "qkr nan propagation");
 
     // Empty batch B = 0 succeeds cleanly.
     let empty_x = Tensor::zeros_with([0, 4, 4, 32], DType::F32, dev).unwrap();
-    let empty_y = with_no_grad(|| {
-        qk_rmsnorm_rope2d(
-            &empty_x,
-            None,
-            &rope_g.cos_h,
-            &rope_g.sin_h,
-            &rope_g.cos_w,
-            &rope_g.sin_w,
-            2,
-            2,
-            1e-6,
-        )
-        .unwrap()
-    });
+    let empty_y = with_no_grad(|| apply_qk_rope(&empty_x, None, &rope_g, 2, 2, 1e-6).unwrap());
     assert_eq!(empty_y.dims(), &[0, 4, 4, 32]);
 
     // Rejects requires_grad input when grad recording is enabled.
     let req_x = randn(&[1, 2, 4, 32], 4101).to_device(dev).unwrap().requires_grad_();
-    let err = qk_rmsnorm_rope2d(
-        &req_x,
-        None,
-        &rope_g.cos_h,
-        &rope_g.sin_h,
-        &rope_g.cos_w,
-        &rope_g.sin_w,
-        2,
-        2,
-        1e-6,
-    )
-    .unwrap_err();
+    let err = apply_qk_rope(&req_x, None, &rope_g, 2, 2, 1e-6).unwrap_err();
     assert!(matches!(err, Error::InvalidArgument { .. }), "expected InvalidArgument, got {err:?}");
 
     // ForwardPlans bit-identical replay.
@@ -850,19 +716,7 @@ fn qk_rmsnorm_rope2d_edges_plan_and_guards() {
             step += 1;
             to_dev(&randn(&[1, 4, 64, 64], 4300 + step), dev, DType::F32)
         },
-        |inp| {
-            qk_rmsnorm_rope2d(
-                inp,
-                Some(&w_p),
-                &rope_p.cos_h,
-                &rope_p.sin_h,
-                &rope_p.cos_w,
-                &rope_p.sin_w,
-                8,
-                8,
-                1e-6,
-            )
-        },
+        |inp| apply_qk_rope(inp, Some(&w_p), &rope_p, 8, 8, 1e-6),
         "qk_rmsnorm_rope2d ForwardPlans",
     );
     assert_registered(&ctx, "qk_rmsnorm_rope2d edges");
@@ -871,10 +725,7 @@ fn qk_rmsnorm_rope2d_edges_plan_and_guards() {
 #[test]
 fn adagn_act_matches_group_norm_bit_exact_and_silu_is_replay_invariant() {
     let _lock = TEST_LOCK.read().unwrap_or_else(|e| e.into_inner());
-    let Some((dev, ctx)) = private_dev() else { return };
-    if ctx.caps().max_storage_buffers < 7 {
-        return;
-    }
+    let Some((dev, ctx)) = super::private_dev_with_buffers(7) else { return };
     let dtypes: Vec<DType> =
         if ctx.caps().shader_f16 { vec![DType::F32, DType::F16] } else { vec![DType::F32] };
     // Register-cached shapes covering HW_VEC4, cross-channel VEC4, and odd scalar paths.
@@ -900,8 +751,8 @@ fn adagn_act_matches_group_norm_bit_exact_and_silu_is_replay_invariant() {
                     let y_gn = with_no_grad(|| {
                         x.group_norm_film_act(groups, Some(&g), Some(&bt), f_opt, b_opt, 1e-5, act).unwrap()
                     });
-                    let a_bits: Vec<u32> = f32s(&y_adagn).into_iter().map(f32::to_bits).collect();
-                    let b_bits: Vec<u32> = f32s(&y_gn).into_iter().map(f32::to_bits).collect();
+                    let a_bits = super::f32_bits(&y_adagn);
+                    let b_bits = super::f32_bits(&y_gn);
                     assert_eq!(
                         a_bits, b_bits,
                         "adagn_act vs gn_fwd bit mismatch on [{b},{c},{h},{w}] g={groups} film={has_film} {act:?} {dt:?}"

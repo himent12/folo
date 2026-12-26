@@ -8,12 +8,11 @@
 
 use folo_core::rng::Rng;
 use folo_core::{DType, Error as CoreError, Tensor, no_grad, with_no_grad};
-use folo_gpu::ForwardPlans;
 use folo_gpu::distill::{cwd_loss, supports_cwd, supports_vfm, vfm_cosine_loss};
 
 use super::{
-    TEST_LOCK, assert_close, assert_registered, f32_bits, f32s, gpu_finite_diff_check, leaf, private_dev,
-    private_no_f16_dev, quant_f16, to_dev, trace_ops,
+    TEST_LOCK, assert_close, assert_registered, f32s, gpu_finite_diff_check, leaf, private_no_f16_dev,
+    quant_f16, to_dev, trace_ops,
 };
 
 fn ref_cwd_loss(s: &[Tensor; 3], t: &[Tensor; 3], temp: f32, gain: f32) -> Tensor {
@@ -79,20 +78,13 @@ fn ref_vfm_cosine_loss(pred: &Tensor, target: &Tensor, mask: &Tensor, gain: f32)
 
 fn rand_pyr(seed: u64, dims: [[usize; 4]; 3]) -> [Tensor; 3] {
     let mut rng = Rng::seed(seed);
-    [
-        Tensor::randn(dims[0], 0.0, 1.5, &mut rng),
-        Tensor::randn(dims[1], 0.0, 1.5, &mut rng),
-        Tensor::randn(dims[2], 0.0, 1.5, &mut rng),
-    ]
+    dims.map(|shape| Tensor::randn(shape, 0.0, 1.5, &mut rng))
 }
 
 #[test]
 fn distill_feat_cwd_parity_f32_f16_mixed_tiers_and_nof16() {
     let _lk = TEST_LOCK.read().unwrap();
-    let Some((dev, ctx)) = private_dev() else { return };
-    if ctx.caps().max_storage_buffers < 4 {
-        return;
-    }
+    let Some((dev, ctx)) = super::private_dev_with_buffers(4) else { return };
 
     // 1. All cache tiers + odd/non-square shapes + multiple temperatures in F32.
     let shapes_list = [
@@ -108,31 +100,21 @@ fn distill_feat_cwd_parity_f32_f16_mixed_tiers_and_nof16() {
         let s_cpu = rand_pyr(100 + si as u64, dims);
         let t_cpu = rand_pyr(200 + si as u64, dims);
         for &temp in &[1.0f32, 2.0, 4.0] {
-            let cs = [
-                s_cpu[0].detach().requires_grad_(),
-                s_cpu[1].detach().requires_grad_(),
-                s_cpu[2].detach().requires_grad_(),
-            ];
+            let cs = s_cpu.each_ref().map(|t| t.detach().requires_grad_());
             let l_cpu = ref_cwd_loss(&cs, &t_cpu, temp, 0.75);
             let g_cpu = l_cpu.backward_with(&Tensor::scalar(1.3f32)).unwrap();
 
-            let gs = [
-                leaf(&s_cpu[0], dev, DType::F32),
-                leaf(&s_cpu[1], dev, DType::F32),
-                leaf(&s_cpu[2], dev, DType::F32),
-            ];
-            let gt = [
-                to_dev(&t_cpu[0], dev, DType::F32),
-                to_dev(&t_cpu[1], dev, DType::F32),
-                to_dev(&t_cpu[2], dev, DType::F32),
-            ];
+            let gs = s_cpu.each_ref().map(|t| leaf(t, dev, DType::F32));
+            let gt = t_cpu.each_ref().map(|t| to_dev(t, dev, DType::F32));
             let l_gpu = cwd_loss(&gs, &gt, temp, 0.75).unwrap();
             assert_close(&l_gpu, &l_cpu, 1e-4, 1e-4, &format!("cwd F32 s{si} T={temp} loss"));
             let g_gpu = l_gpu.backward_with(&Tensor::scalar(1.3f32).to_device(dev).unwrap()).unwrap();
             for l in 0..3 {
-                assert_close(
-                    g_gpu.get(&gs[l]).unwrap(),
-                    g_cpu.get(&cs[l]).unwrap(),
+                super::check_grad(
+                    &g_gpu,
+                    &g_cpu,
+                    &gs[l],
+                    &cs[l],
                     1e-4,
                     1e-4,
                     &format!("cwd F32 s{si} T={temp} L{l}"),
@@ -148,17 +130,13 @@ fn distill_feat_cwd_parity_f32_f16_mixed_tiers_and_nof16() {
     if ctx.caps().shader_f16 {
         for &(sdt, tdt) in &[(DType::F16, DType::F16), (DType::F16, DType::F32), (DType::F32, DType::F16)] {
             let q = |x: &Tensor, dt| if dt == DType::F16 { quant_f16(x) } else { x.detach() };
-            let cs = [
-                q(&s_cpu[0], sdt).requires_grad_(),
-                q(&s_cpu[1], sdt).requires_grad_(),
-                q(&s_cpu[2], sdt).requires_grad_(),
-            ];
-            let ct = [q(&t_cpu[0], tdt), q(&t_cpu[1], tdt), q(&t_cpu[2], tdt)];
+            let cs = s_cpu.each_ref().map(|t| q(t, sdt).requires_grad_());
+            let ct = t_cpu.each_ref().map(|t| q(t, tdt));
             let l_ref = ref_cwd_loss(&cs, &ct, 4.0, 1.25);
             let g_ref = l_ref.backward().unwrap();
 
-            let gs = [leaf(&s_cpu[0], dev, sdt), leaf(&s_cpu[1], dev, sdt), leaf(&s_cpu[2], dev, sdt)];
-            let gt = [to_dev(&t_cpu[0], dev, tdt), to_dev(&t_cpu[1], dev, tdt), to_dev(&t_cpu[2], dev, tdt)];
+            let gs = s_cpu.each_ref().map(|t| leaf(t, dev, sdt));
+            let gt = t_cpu.each_ref().map(|t| to_dev(t, dev, tdt));
             let l_gpu = cwd_loss(&gs, &gt, 4.0, 1.25).unwrap();
             assert_eq!(l_gpu.dtype(), DType::F32);
             assert_close(&l_gpu, &l_ref, 5e-4, 5e-4, &format!("cwd {sdt}/{tdt} loss"));
@@ -205,24 +183,12 @@ fn distill_feat_cwd_parity_f32_f16_mixed_tiers_and_nof16() {
     // 3. `!shader_f16` fallback on F16 inputs.
     if let Some((dev_nf, ctx_nf)) = private_no_f16_dev() {
         assert!(!ctx_nf.caps().shader_f16);
-        let cs = [
-            quant_f16(&s_cpu[0]).requires_grad_(),
-            quant_f16(&s_cpu[1]).requires_grad_(),
-            quant_f16(&s_cpu[2]).requires_grad_(),
-        ];
-        let ct = [quant_f16(&t_cpu[0]), quant_f16(&t_cpu[1]), quant_f16(&t_cpu[2])];
+        let cs = s_cpu.each_ref().map(|t| quant_f16(t).requires_grad_());
+        let ct = t_cpu.each_ref().map(quant_f16);
         let l_ref = ref_cwd_loss(&cs, &ct, 4.0, 1.0);
         let g_ref = l_ref.backward().unwrap();
-        let gs = [
-            leaf(&s_cpu[0], dev_nf, DType::F16),
-            leaf(&s_cpu[1], dev_nf, DType::F16),
-            leaf(&s_cpu[2], dev_nf, DType::F16),
-        ];
-        let gt = [
-            to_dev(&t_cpu[0], dev_nf, DType::F16),
-            to_dev(&t_cpu[1], dev_nf, DType::F16),
-            to_dev(&t_cpu[2], dev_nf, DType::F16),
-        ];
+        let gs = s_cpu.each_ref().map(|t| leaf(t, dev_nf, DType::F16));
+        let gt = t_cpu.each_ref().map(|t| to_dev(t, dev_nf, DType::F16));
         let l_nf = cwd_loss(&gs, &gt, 4.0, 1.0).unwrap();
         assert_close(&l_nf, &l_ref, 5e-4, 5e-4, "cwd !f16 loss");
         let g_nf = l_nf.backward().unwrap();
@@ -238,10 +204,7 @@ fn distill_feat_cwd_parity_f32_f16_mixed_tiers_and_nof16() {
 #[test]
 fn distill_feat_vfm_parity_f32_f16_mixed_channels_and_nof16() {
     let _lk = TEST_LOCK.read().unwrap();
-    let Some((dev, ctx)) = private_dev() else { return };
-    if ctx.caps().max_storage_buffers < 6 {
-        return;
-    }
+    let Some((dev, ctx)) = super::private_dev_with_buffers(6) else { return };
 
     // 1. F32 parity across C_vfm ∈ {7, 32, 256, 384}, odd & even H/W, partial & full masks.
     let mut rng = Rng::seed(4040);
@@ -262,13 +225,7 @@ fn distill_feat_vfm_parity_f32_f16_mixed_channels_and_nof16() {
         let l_gpu = vfm_cosine_loss(&pg, &tg, &mg, 0.85).unwrap();
         assert_close(&l_gpu, &l_cpu, 1e-4, 1e-4, &format!("vfm F32 {b}x{c}x{h}x{w} loss"));
         let g_gpu = l_gpu.backward_with(&Tensor::scalar(2.25f32).to_device(dev).unwrap()).unwrap();
-        assert_close(
-            g_gpu.get(&pg).unwrap(),
-            g_cpu.get(&pc).unwrap(),
-            1e-4,
-            1e-4,
-            &format!("vfm F32 {b}x{c}x{h}x{w} grad"),
-        );
+        super::check_grad(&g_gpu, &g_cpu, &pg, &pc, 1e-4, 1e-4, &format!("vfm F32 {b}x{c}x{h}x{w} grad"));
     }
 
     // 2. F16 and mixed F16/F32 across VEC4 (4x8) and scalar (5x5).
@@ -325,7 +282,7 @@ fn distill_feat_vfm_parity_f32_f16_mixed_channels_and_nof16() {
         assert_close(&l_nf, &l_ref, 5e-4, 5e-4, "vfm !f16 loss");
         let g_nf = l_nf.backward().unwrap();
         assert_eq!(g_nf.get(&pg).unwrap().dtype(), DType::F16);
-        assert_close(g_nf.get(&pg).unwrap(), g_ref.get(&pc).unwrap(), 3e-3, 3e-3, "vfm !f16 grad");
+        super::check_grad(&g_nf, &g_ref, &pg, &pc, 3e-3, 3e-3, "vfm !f16 grad");
     }
     assert_registered(&ctx, "distill_feat vfm");
 }
@@ -333,21 +290,14 @@ fn distill_feat_vfm_parity_f32_f16_mixed_channels_and_nof16() {
 #[test]
 fn distill_feat_finite_diff_grad_checks_on_gpu() {
     let _lk = TEST_LOCK.read().unwrap();
-    let Some((dev, ctx)) = private_dev() else { return };
-    if ctx.caps().max_storage_buffers < 6 {
-        return;
-    }
+    let Some((dev, _ctx)) = super::private_dev_with_buffers(6) else { return };
 
     // 1. CWD finite-difference check (VEC4 + odd scalar, T=1.0 and T=4.0).
     let dims = [[2, 2, 2, 2], [2, 2, 3, 3], [2, 2, 1, 1]];
     let s_cpu = rand_pyr(501, dims);
     let t_cpu = rand_pyr(502, dims);
     let s_dev: Vec<Tensor> = s_cpu.iter().map(|x| to_dev(x, dev, DType::F32)).collect();
-    let t_dev = [
-        to_dev(&t_cpu[0], dev, DType::F32),
-        to_dev(&t_cpu[1], dev, DType::F32),
-        to_dev(&t_cpu[2], dev, DType::F32),
-    ];
+    let t_dev = t_cpu.each_ref().map(|t| to_dev(t, dev, DType::F32));
     for &temp in &[1.0f32, 4.0] {
         gpu_finite_diff_check(
             &s_dev,
@@ -376,24 +326,20 @@ fn distill_feat_finite_diff_grad_checks_on_gpu() {
 #[test]
 fn distill_feat_edge_cases_nan_grad_scaler_and_inplace() {
     let _lk = TEST_LOCK.read().unwrap();
-    let Some((dev, ctx)) = private_dev() else { return };
-    if ctx.caps().max_storage_buffers < 6 {
-        return;
-    }
+    let Some((dev, ctx)) = super::private_dev_with_buffers(6) else { return };
     let mut rng = Rng::seed(606);
 
     // 1. CWD gain == 0 with NaN/Inf in F32 & F16 -> exact 0 loss & exact 0 grads in matching dtype.
     let dims = [[1, 3, 4, 4], [1, 4, 3, 3], [1, 2, 2, 2]];
     let s_base = rand_pyr(607, dims);
     let t_base = rand_pyr(608, dims);
-    let dts: &[DType] = if ctx.caps().shader_f16 { &[DType::F32, DType::F16] } else { &[DType::F32] };
-    for &dt in dts {
+    for &dt in super::float_dtypes(ctx.caps().shader_f16) {
         let mut bad = f32s(&s_base[0]);
         bad[0] = f32::NAN;
         bad[1] = f32::INFINITY;
         let p0 = leaf(&Tensor::from_vec(bad, dims[0]).unwrap(), dev, dt);
         let gs = [p0, leaf(&s_base[1], dev, dt), leaf(&s_base[2], dev, dt)];
-        let gt = [to_dev(&t_base[0], dev, dt), to_dev(&t_base[1], dev, dt), to_dev(&t_base[2], dev, dt)];
+        let gt = t_base.each_ref().map(|t| to_dev(t, dev, dt));
         let z = cwd_loss(&gs, &gt, 4.0, 0.0).unwrap();
         assert_eq!(f32s(&z), vec![0.0]);
         let g = z.backward().unwrap();
@@ -408,11 +354,7 @@ fn distill_feat_edge_cases_nan_grad_scaler_and_inplace() {
     {
         let mut tv = f32s(&t_base[0]);
         tv[0] = f32::NEG_INFINITY;
-        let gs = [
-            leaf(&s_base[0], dev, DType::F32),
-            leaf(&s_base[1], dev, DType::F32),
-            leaf(&s_base[2], dev, DType::F32),
-        ];
+        let gs = s_base.each_ref().map(|t| leaf(t, dev, DType::F32));
         let gt = [
             to_dev(&Tensor::from_vec(tv, dims[0]).unwrap(), dev, DType::F32),
             to_dev(&t_base[1], dev, DType::F32),
@@ -483,13 +425,7 @@ fn distill_feat_edge_cases_nan_grad_scaler_and_inplace() {
         let l_b = vfm_cosine_loss(&pb_g, &tb_g, &mb_g, 0.75).unwrap();
         assert_close(&l_b, &l_c, 1e-6, 1e-6, &format!("vfm masked-NaN {h}x{w} loss"));
         let g_b = l_b.backward().unwrap();
-        assert_close(
-            g_b.get(&pb_g).unwrap(),
-            g_c.get(&pc_g).unwrap(),
-            1e-6,
-            1e-6,
-            &format!("vfm masked-NaN {h}x{w} grad"),
-        );
+        super::check_grad(&g_b, &g_c, &pb_g, &pc_g, 1e-6, 1e-6, &format!("vfm masked-NaN {h}x{w} grad"));
 
         // All-zero mask with NaN pred/target -> exact 0 loss & exact 0 grad.
         let zmask = Tensor::zeros_with([b, 1, h, w], DType::F32, dev).unwrap();
@@ -550,13 +486,8 @@ fn distill_feat_edge_cases_nan_grad_scaler_and_inplace() {
         let dims_sc = [[2, 32, 16, 16], [2, 64, 8, 8], [2, 64, 4, 4]];
         let sc = rand_pyr(701, dims_sc);
         let tc = rand_pyr(702, dims_sc);
-        let gs =
-            [leaf(&sc[0], dev, DType::F16), leaf(&sc[1], dev, DType::F16), leaf(&sc[2], dev, DType::F16)];
-        let gt = [
-            to_dev(&tc[0], dev, DType::F16),
-            to_dev(&tc[1], dev, DType::F16),
-            to_dev(&tc[2], dev, DType::F16),
-        ];
+        let gs = sc.each_ref().map(|t| leaf(t, dev, DType::F16));
+        let gt = tc.each_ref().map(|t| to_dev(t, dev, DType::F16));
         let l = cwd_loss(&gs, &gt, 4.0, 1.0).unwrap();
         let g = l.backward_with(&Tensor::scalar(16_384.0f32).to_device(dev).unwrap()).unwrap();
         for gs_l in &gs {
@@ -575,16 +506,8 @@ fn distill_feat_edge_cases_nan_grad_scaler_and_inplace() {
 
     // ModifiedInPlace on teacher / target.
     {
-        let gs = [
-            leaf(&s_base[0], dev, DType::F32),
-            leaf(&s_base[1], dev, DType::F32),
-            leaf(&s_base[2], dev, DType::F32),
-        ];
-        let gt = [
-            to_dev(&t_base[0], dev, DType::F32),
-            to_dev(&t_base[1], dev, DType::F32),
-            to_dev(&t_base[2], dev, DType::F32),
-        ];
+        let gs = s_base.each_ref().map(|t| leaf(t, dev, DType::F32));
+        let gt = t_base.each_ref().map(|t| to_dev(t, dev, DType::F32));
         let l = cwd_loss(&gs, &gt, 4.0, 1.0).unwrap();
         {
             let _ng = no_grad();
@@ -607,51 +530,27 @@ fn distill_feat_edge_cases_nan_grad_scaler_and_inplace() {
 #[test]
 fn distill_feat_forward_plans_dispatch_collapse_and_vram_savings() {
     let _lk = TEST_LOCK.read().unwrap();
-    let Some((dev, ctx)) = private_dev() else { return };
-    if ctx.caps().max_storage_buffers < 6 {
-        return;
-    }
+    let Some((dev, ctx)) = super::private_dev_with_buffers(6) else { return };
     let dt = if ctx.caps().shader_f16 { DType::F16 } else { DType::F32 };
 
     // 1. ForwardPlans replay & dispatch count verification (CWD = 4 dispatches, VFM = 2 dispatches).
     let dims = [[2, 16, 16, 16], [2, 32, 8, 8], [2, 32, 4, 4]];
     let s_cpu = rand_pyr(801, dims);
     let t_cpu = rand_pyr(802, dims);
-    let gs = [to_dev(&s_cpu[0], dev, dt), to_dev(&s_cpu[1], dev, dt), to_dev(&s_cpu[2], dev, dt)];
-    let gt = [to_dev(&t_cpu[0], dev, dt), to_dev(&t_cpu[1], dev, dt), to_dev(&t_cpu[2], dev, dt)];
+    let gs = s_cpu.each_ref().map(|t| to_dev(t, dev, dt));
+    let gt = t_cpu.each_ref().map(|t| to_dev(t, dev, dt));
 
     let (direct_cwd, cwd_ops) = trace_ops(&ctx, || with_no_grad(|| cwd_loss(&gs, &gt, 4.0, 1.0).unwrap()));
     assert_eq!(
         cwd_ops.iter().map(|o| o.name).collect::<Vec<_>>(),
         vec!["cwd_fwd", "cwd_fwd", "cwd_fwd", "cwd_combine"]
     );
-    let plans = ForwardPlans::with_enabled(true);
-    let ins = [&gs[0], &gs[1], &gs[2]];
-    let run_cwd_plan = || {
-        with_no_grad(|| {
-            plans
-                .run_many::<CoreError>(
-                    &[11u64],
-                    &ins,
-                    &|f| {
-                        f(&gt[0]);
-                        f(&gt[1]);
-                        f(&gt[2]);
-                    },
-                    |x| Ok(vec![cwd_loss(&[x[0].clone(), x[1].clone(), x[2].clone()], &gt, 4.0, 1.0)?]),
-                )
-                .unwrap()
+    super::check_replay(&ctx, 4, &[&direct_cwd], |plans| {
+        plans.run_many(&[11], &gs.each_ref(), &|f| gt.iter().for_each(f), |x| {
+            let inputs = std::array::from_fn(|i| x[i].clone());
+            Ok(vec![cwd_loss(&inputs, &gt, 4.0, 1.0)?])
         })
-    };
-    let (_r1, r2) = (run_cwd_plan(), run_cwd_plan());
-    assert!(plans.refusal().is_none());
-    ctx.sync().unwrap();
-    let (rep0, d0) = (plans.replays(), ctx.work_stats().dispatches);
-    let r3 = run_cwd_plan();
-    ctx.sync().unwrap();
-    assert_eq!((plans.replays(), ctx.work_stats().dispatches - d0), (rep0 + 1, 4));
-    assert_eq!(f32_bits(&r2[0]), f32_bits(&direct_cwd));
-    assert_eq!(f32_bits(&r3[0]), f32_bits(&r2[0]));
+    });
 
     let mut rng = Rng::seed(803);
     let vp = to_dev(&Tensor::randn([2, 64, 12, 12], 0.0, 1.0, &mut rng), dev, dt);
@@ -660,39 +559,19 @@ fn distill_feat_forward_plans_dispatch_collapse_and_vram_savings() {
     let (direct_vfm, vfm_ops) =
         trace_ops(&ctx, || with_no_grad(|| vfm_cosine_loss(&vp, &vt, &vm, 1.0).unwrap()));
     assert_eq!(vfm_ops.iter().map(|o| o.name).collect::<Vec<_>>(), vec!["vfm_fwd", "vfm_combine"]);
-    let plans_vfm = ForwardPlans::with_enabled(true);
-    let run_vfm_plan = || {
-        with_no_grad(|| {
-            plans_vfm
-                .run::<CoreError>(
-                    &[22u64],
-                    &vp,
-                    &|f| {
-                        f(&vt);
-                        f(&vm);
-                    },
-                    |x| Ok(vec![vfm_cosine_loss(x, &vt, &vm, 1.0)?]),
-                )
-                .unwrap()
+    super::check_replay(&ctx, 2, &[&direct_vfm], |plans| {
+        plans.run(&[22], &vp, &|f| [&vt, &vm].into_iter().for_each(f), |x| {
+            Ok(vec![vfm_cosine_loss(x, &vt, &vm, 1.0)?])
         })
-    };
-    let (_v1, v2) = (run_vfm_plan(), run_vfm_plan());
-    assert!(plans_vfm.refusal().is_none());
-    ctx.sync().unwrap();
-    let (vrep0, vd0) = (plans_vfm.replays(), ctx.work_stats().dispatches);
-    let v3 = run_vfm_plan();
-    ctx.sync().unwrap();
-    assert_eq!((plans_vfm.replays(), ctx.work_stats().dispatches - vd0), (vrep0 + 1, 2));
-    assert_eq!(f32_bits(&v2[0]), f32_bits(&direct_vfm));
-    assert_eq!(f32_bits(&v3[0]), f32_bits(&v2[0]));
+    });
 
     // 2. Autograd tape live VRAM reduction check (fused saves ZERO [B, C, H, W] intermediates!).
     {
         let v_dims = [[8, 128, 40, 40], [8, 256, 20, 20], [8, 256, 10, 10]];
         let sv = rand_pyr(804, v_dims);
         let tv = rand_pyr(805, v_dims);
-        let gs = [leaf(&sv[0], dev, dt), leaf(&sv[1], dev, dt), leaf(&sv[2], dev, dt)];
-        let gt = [to_dev(&tv[0], dev, dt), to_dev(&tv[1], dev, dt), to_dev(&tv[2], dev, dt)];
+        let gs = sv.each_ref().map(|t| leaf(t, dev, dt));
+        let gt = tv.each_ref().map(|t| to_dev(t, dev, dt));
         ctx.sync().unwrap();
         let base = ctx.vram_stats().live_bytes;
         let l_ref = ref_cwd_loss(&gs, &gt, 4.0, 1.0);

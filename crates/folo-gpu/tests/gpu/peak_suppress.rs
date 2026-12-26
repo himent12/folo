@@ -112,13 +112,13 @@ fn peak_suppress_fwd_bwd_parity_f32_f16_mixed_and_nof16() {
             assert_close(&y_gpu, &y_cpu, 1e-5, 1e-5, &format!("F32 fwd {b}x{c}x{h}x{w}"));
             let gs = y_gpu.backward_with(&dy.to_device(dev).unwrap()).unwrap();
             if need[0] {
-                assert_close(gs.get(&cg).unwrap(), g_cpu.get(&cc).unwrap(), 2e-5, 2e-5, "F32 d_cls");
+                super::check_grad(&gs, &g_cpu, &cg, &cc, 2e-5, 2e-5, "F32 d_cls");
             }
             if need[1] {
-                assert_close(gs.get(&ag).unwrap(), g_cpu.get(&ac).unwrap(), 1e-4, 1e-4, "F32 d_alpha");
+                super::check_grad(&gs, &g_cpu, &ag, &ac, 1e-4, 1e-4, "F32 d_alpha");
             }
             if need[2] {
-                assert_close(gs.get(&gg).unwrap(), g_cpu.get(&gc).unwrap(), 2e-5, 2e-5, "F32 d_gate");
+                super::check_grad(&gs, &g_cpu, &gg, &gc, 2e-5, 2e-5, "F32 d_gate");
             }
         }
     }
@@ -138,23 +138,22 @@ fn peak_suppress_fwd_bwd_parity_f32_f16_mixed_and_nof16() {
             (DType::F16, DType::F32, DType::F16, DType::F32),
             (DType::F32, DType::F32, DType::F16, DType::F32),
         ] {
-            let q = |t: &Tensor, dt| if dt == DType::F16 { quant_f16(t) } else { t.clone() };
             let (cr, ar, gr) = (
-                q(&cls, cdt).requires_grad_(),
-                q(&alpha, adt).requires_grad_(),
-                q(&gate, gdt).requires_grad_(),
+                super::rounded(&cls, cdt).requires_grad_(),
+                super::rounded(&alpha, adt).requires_grad_(),
+                super::rounded(&gate, gdt).requires_grad_(),
             );
             let y_ref = cr.peak_suppress(&ar, &gr).unwrap();
-            let gs_ref = y_ref.backward_with(&q(&dy, dydt)).unwrap();
+            let gs_ref = y_ref.backward_with(&super::rounded(&dy, dydt)).unwrap();
             let (cg, ag, gg, dyg) =
                 (leaf(&cls, dev, cdt), leaf(&alpha, dev, adt), leaf(&gate, dev, gdt), to_dev(&dy, dev, dydt));
             let yg = cg.peak_suppress(&ag, &gg).unwrap();
             assert_eq!(yg.dtype(), cdt);
             let gs = yg.backward_with(&dyg).unwrap();
             assert_close(&yg, &y_ref, 5e-3, 5e-3, "mixed fwd");
-            assert_close(gs.get(&cg).unwrap(), gs_ref.get(&cr).unwrap(), 1e-2, 1e-2, "mixed d_cls");
-            assert_close(gs.get(&ag).unwrap(), gs_ref.get(&ar).unwrap(), 5e-2, 2e-2, "mixed d_alpha");
-            assert_close(gs.get(&gg).unwrap(), gs_ref.get(&gr).unwrap(), 1e-2, 1e-2, "mixed d_gate");
+            super::check_grad(&gs, &gs_ref, &cg, &cr, 1e-2, 1e-2, "mixed d_cls");
+            super::check_grad(&gs, &gs_ref, &ag, &ar, 5e-2, 2e-2, "mixed d_alpha");
+            super::check_grad(&gs, &gs_ref, &gg, &gr, 1e-2, 1e-2, "mixed d_gate");
         }
     }
 
@@ -172,14 +171,13 @@ fn peak_suppress_fwd_bwd_parity_f32_f16_mixed_and_nof16() {
             (DType::F16, DType::F16, DType::F16, false, 1e-2, 2e-2),
             (DType::F32, DType::F32, DType::F16, false, 2e-5, 1e-4),
         ] {
-            let q = |t: &Tensor, dt| if dt == DType::F16 { quant_f16(t) } else { t.clone() };
             let (cr, ar, gr) = (
-                q(&cls, cdt).requires_grad_(),
+                super::rounded(&cls, cdt).requires_grad_(),
                 alpha.detach().requires_grad_(),
-                q(&gate, gdt).requires_grad_(),
+                super::rounded(&gate, gdt).requires_grad_(),
             );
             let y_ref = cr.peak_suppress(&ar, &gr).unwrap();
-            let gs_ref = y_ref.backward_with(&q(&dy, dydt)).unwrap();
+            let gs_ref = y_ref.backward_with(&super::rounded(&dy, dydt)).unwrap();
             let (cg, ag, gg) =
                 (leaf(&cls, dev_nf, cdt), leaf(&alpha, dev_nf, DType::F32), leaf(&gate, dev_nf, gdt));
             let yg = cg.peak_suppress(&ag, &gg).unwrap();
@@ -194,9 +192,9 @@ fn peak_suppress_fwd_bwd_parity_f32_f16_mixed_and_nof16() {
                 (gs.get(&cg).unwrap().dtype(), gs.get(&ag).unwrap().dtype(), gs.get(&gg).unwrap().dtype()),
                 (cdt, DType::F32, gdt)
             );
-            assert_close(gs.get(&cg).unwrap(), gs_ref.get(&cr).unwrap(), tol_c, tol_c, "!f16 d_cls");
-            assert_close(gs.get(&ag).unwrap(), gs_ref.get(&ar).unwrap(), tol_a, tol_a, "!f16 d_alpha");
-            assert_close(gs.get(&gg).unwrap(), gs_ref.get(&gr).unwrap(), tol_c, tol_c, "!f16 d_gate");
+            super::check_grad(&gs, &gs_ref, &cg, &cr, tol_c, tol_c, "!f16 d_cls");
+            super::check_grad(&gs, &gs_ref, &ag, &ar, tol_a, tol_a, "!f16 d_alpha");
+            super::check_grad(&gs, &gs_ref, &gg, &gr, tol_c, tol_c, "!f16 d_gate");
         }
     }
 }
@@ -236,21 +234,13 @@ fn peak_suppress_ties_nan_inf_and_grad_scaler_amp() {
     let gate_tie = Tensor::from_slice(&[0.3f32; 9], [1, 1, 3, 3]).unwrap();
     let dy_tie =
         Tensor::from_slice(&[1.0f32, -2.0, 3.0, -4.0, 5.0, -6.0, 7.0, -8.0, 9.0], [1, 1, 3, 3]).unwrap();
-    let (cc, ac, gc) = (
-        cls_tie.detach().requires_grad_(),
-        alpha_tie.detach().requires_grad_(),
-        gate_tie.detach().requires_grad_(),
-    );
+    let [cc, ac, gc] = [&cls_tie, &alpha_tie, &gate_tie].map(|t| t.detach().requires_grad_());
     let g_cpu = cc.peak_suppress(&ac, &gc).unwrap().backward_with(&dy_tie).unwrap();
-    let (cg, ag, gg) = (
-        leaf(&cls_tie, dev, DType::F32),
-        leaf(&alpha_tie, dev, DType::F32),
-        leaf(&gate_tie, dev, DType::F32),
-    );
+    let [cg, ag, gg] = [&cls_tie, &alpha_tie, &gate_tie].map(|t| leaf(t, dev, DType::F32));
     let g_gpu = cg.peak_suppress(&ag, &gg).unwrap().backward_with(&dy_tie.to_device(dev).unwrap()).unwrap();
-    assert_close(g_gpu.get(&cg).unwrap(), g_cpu.get(&cc).unwrap(), 1e-5, 1e-5, "tie d_cls");
-    assert_close(g_gpu.get(&ag).unwrap(), g_cpu.get(&ac).unwrap(), 1e-5, 1e-5, "tie d_alpha");
-    assert_close(g_gpu.get(&gg).unwrap(), g_cpu.get(&gc).unwrap(), 1e-5, 1e-5, "tie d_gate");
+    super::check_grad(&g_gpu, &g_cpu, &cg, &cc, 1e-5, 1e-5, "tie d_cls");
+    super::check_grad(&g_gpu, &g_cpu, &ag, &ac, 1e-5, 1e-5, "tie d_alpha");
+    super::check_grad(&g_gpu, &g_cpu, &gg, &gc, 1e-5, 1e-5, "tie d_gate");
 
     // 2. NaN & all-(-Inf) window.
     let mut nan_v = vec![1.0f32; 16];
@@ -310,10 +300,7 @@ fn peak_suppress_ties_nan_inf_and_grad_scaler_amp() {
 #[test]
 fn peak_suppress_forward_plans_and_dispatch_collapse() {
     let _guard = TEST_LOCK.read().unwrap();
-    let Some((dev, ctx)) = private_dev() else { return };
-    if ctx.caps().max_storage_buffers < 4 {
-        return;
-    }
+    let Some((dev, ctx)) = super::private_dev_with_buffers(4) else { return };
     let dt = if ctx.caps().shader_f16 { DType::F16 } else { DType::F32 };
     let (mut rng, c) = (Rng::seed(9001), 16usize);
     let mk = |h: usize, w: usize, rng: &mut Rng| {
@@ -418,7 +405,7 @@ fn peak_suppress_zero_dim_under_poison_uninit() {
         assert!(f32s(gs.get(&gate).unwrap()).iter().all(|&v| v == 0.0));
     }
 
-    let dts: &[DType] = if ctx.caps().shader_f16 { &[DType::F32, DType::F16] } else { &[DType::F32] };
+    let dts = super::float_dtypes(ctx.caps().shader_f16);
     let be = GpuBackend::new(ctx.clone(), dev);
     let shapes = [(0usize, 4usize, 8usize, 8usize), (2, 0, 3, 3), (1, 0, 3, 3)];
 

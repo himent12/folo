@@ -24,9 +24,10 @@ mod ws_repconv;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockWriteGuard};
 
-use folo_core::backend::Conv2dParams;
+use folo_core::Storage;
+use folo_core::backend::{Backend, Conv2dParams, FlashAttnParams};
 use folo_core::rng::Rng;
-use folo_core::{DType, Device, Error as CoreError, Shape, Tensor, with_no_grad};
+use folo_core::{DType, Device, Error as CoreError, Grads, Shape, Tensor, with_no_grad};
 use folo_gpu::kernels::coop;
 use folo_gpu::{ForwardPlans, GpuContext, GpuOptions, TracedOp, poison_uninit};
 use folo_nn::Module;
@@ -95,6 +96,14 @@ pub(crate) fn private_dev() -> Option<(Device, GpuContext)> {
     private_dev_opts(GpuOptions::from_env())
 }
 
+fn private_dev_with_buffers(min: u32) -> Option<(Device, GpuContext)> {
+    private_dev().filter(|(_, ctx)| ctx.caps().max_storage_buffers >= min)
+}
+
+fn float_dtypes(has_f16: bool) -> &'static [DType] {
+    if has_f16 { &[DType::F32, DType::F16] } else { &[DType::F32] }
+}
+
 pub(crate) fn private_no_f16_dev() -> Option<(Device, GpuContext)> {
     private_dev_opts(GpuOptions { enable_f16: false, tensor_cores: false, ..GpuOptions::from_env() })
 }
@@ -106,7 +115,18 @@ pub(crate) struct TcDevs {
     pub ctx_notc: GpuContext,
 }
 
+type GpuMode<'a> = (&'static str, Device, &'a GpuContext, bool);
+
 impl TcDevs {
+    /// Group by precision so both F16 paths use one rounded F32 reference.
+    fn conv_modes(&self) -> Vec<(DType, Vec<GpuMode<'_>>)> {
+        let mut modes = vec![(DType::F32, vec![("F32", self.dev_tc, &self.ctx_tc, false)])];
+        if self.has_f16() {
+            modes.push((DType::F16, self.f16_modes()));
+        }
+        modes
+    }
+
     pub(crate) fn new() -> Option<Self> {
         let tc_opts = GpuOptions { tensor_cores: true, ..GpuOptions::from_env() };
         let (dev_tc, ctx_tc) = private_dev_opts(tc_opts)?;
@@ -125,7 +145,7 @@ impl TcDevs {
     }
 
     /// `(label, dev, ctx, is_tc)` modes for F16 testing: always non-TC, plus TC when supported.
-    pub(crate) fn f16_modes(&self) -> Vec<(&'static str, Device, &GpuContext, bool)> {
+    pub(crate) fn f16_modes(&self) -> Vec<GpuMode<'_>> {
         let mut m = vec![("F16 non-TC", self.dev_notc, &self.ctx_notc, false)];
         if self.has_tc() {
             m.push(("F16 TC", self.dev_tc, &self.ctx_tc, true));
@@ -195,6 +215,111 @@ pub(crate) fn private_coop_ctx() -> Option<(GpuContext, MutexGuard<'static, ()>)
     Some((ctx, guard))
 }
 
+/// A native run uploads the full input before slicing. The fallback uploads the CPU view.
+struct ConvInput {
+    raw: Tensor,
+    slice: Option<(usize, usize)>,
+}
+
+impl ConvInput {
+    fn dense(raw: Tensor) -> Self {
+        Self { raw, slice: None }
+    }
+
+    fn channels(raw: Tensor, strided: bool, offset: usize, count: usize) -> Self {
+        Self { raw, slice: strided.then_some((offset, count)) }
+    }
+
+    fn view(&self, t: &Tensor) -> Tensor {
+        match self.slice {
+            Some((offset, count)) => t.narrow(1, offset, count).unwrap(),
+            None => t.clone(),
+        }
+    }
+}
+
+/// Seeded CPU tensors shared across native, tensor-core and no-shader-f16 runs.
+struct ConvFixture {
+    inputs: Vec<ConvInput>,
+    weight: Tensor,
+    bias: Option<Tensor>,
+    upstream: Tensor,
+}
+
+/// Differentiable inputs and matching upstream gradient for one device and precision.
+struct ConvPass {
+    xs: Vec<Tensor>,
+    w: Tensor,
+    b: Option<Tensor>,
+    go: Tensor,
+}
+
+impl ConvPass {
+    fn refs(&self) -> Vec<&Tensor> {
+        self.xs.iter().collect()
+    }
+}
+
+impl ConvFixture {
+    fn reference(&self, dt: DType) -> ConvPass {
+        let round = |t: &Tensor| rounded(t, dt);
+        let var = |t: &Tensor| round(t).detach().requires_grad_();
+        ConvPass {
+            xs: self.inputs.iter().map(|x| var(&x.view(&x.raw))).collect(),
+            w: var(&self.weight),
+            b: self.bias.as_ref().map(var),
+            go: round(&self.upstream),
+        }
+    }
+
+    fn upload(&self, dev: Device, dt: DType, fallback: bool) -> ConvPass {
+        let xs = self
+            .inputs
+            .iter()
+            .map(|x| {
+                if fallback {
+                    leaf(&x.view(&x.raw), dev, dt)
+                } else if x.slice.is_some() {
+                    x.view(&to_dev(&x.raw, dev, dt)).requires_grad_()
+                } else {
+                    leaf(&x.raw, dev, dt)
+                }
+            })
+            .collect();
+        ConvPass {
+            xs,
+            w: leaf(&self.weight, dev, dt),
+            b: leaf_opt(self.bias.as_ref(), dev, dt),
+            go: to_dev(&self.upstream, dev, dt),
+        }
+    }
+}
+
+#[track_caller]
+fn check_grad(got: &Grads, want: &Grads, x: &Tensor, reference: &Tensor, atol: f32, rtol: f32, label: &str) {
+    let actual = got.get(x).unwrap_or_else(|| panic!("{label}: missing gradient"));
+    let expected = want.get(reference).unwrap_or_else(|| panic!("{label}: missing reference gradient"));
+    assert_close(actual, expected, atol, rtol, label);
+}
+
+#[track_caller]
+fn check_conv(v: &ConvPass, r: &ConvPass, y: &Tensor, yr: &Tensor, gg: &Grads, gr: &Grads, tag: &str) {
+    let half = y.dtype() == DType::F16;
+    let fwd = if half { 3e-2 } else { 5e-4 };
+    assert_close(y, yr, fwd, fwd, &format!("{tag} fwd"));
+    let (atol, rtol) = if half { (6e-2, 5e-2) } else { (2e-3, 2e-3) };
+    check_grad(gg, gr, &v.w, &r.w, atol, rtol, &format!("{tag} dw"));
+    if !half && let (Some(b), Some(br)) = (&v.b, &r.b) {
+        check_grad(gg, gr, b, br, 1e-3, 1e-3, &format!("{tag} db"));
+    }
+}
+
+#[track_caller]
+fn check_dx(gg: &Grads, gr: &Grads, x: &Tensor, xr: &Tensor, label: &str) {
+    let (atol, rtol) = if x.dtype() == DType::F16 { (5e-2, 4e-2) } else { (1e-3, 1e-3) };
+    check_grad(gg, gr, x, xr, atol, rtol, label);
+}
+
 pub(crate) fn conv_params(stride: usize, pad: usize, dilation: usize, groups: usize) -> Conv2dParams {
     Conv2dParams { stride: [stride, stride], padding: [pad, pad], dilation: [dilation, dilation], groups }
 }
@@ -235,6 +360,11 @@ pub(crate) fn f16_bits(t: &Tensor) -> Vec<u16> {
 
 pub(crate) fn quant_f16(t: &Tensor) -> Tensor {
     t.to_dtype(DType::F16).unwrap().to_dtype(DType::F32).unwrap()
+}
+
+/// CPU reference value for a GPU input of this precision, with arithmetic kept in F32.
+fn rounded(t: &Tensor, dt: DType) -> Tensor {
+    if dt == DType::F16 { quant_f16(t) } else { t.clone() }
 }
 
 pub(crate) fn copy_module_tensors(dst: &dyn Module, src: &dyn Module) {
@@ -350,6 +480,29 @@ pub(crate) fn assert_plan_replays(
     );
 }
 
+/// Compare the capture and first replay to eager outputs, counting only the replay's dispatches.
+#[track_caller]
+fn check_replay(
+    ctx: &GpuContext,
+    dispatches: u64,
+    eager: &[&Tensor],
+    run: impl Fn(&ForwardPlans) -> Result<Vec<Tensor>, CoreError>,
+) {
+    let plans = ForwardPlans::with_enabled(true);
+    let execute = || with_no_grad(|| run(&plans).unwrap());
+    let (_warmup, recorded) = (execute(), execute());
+    assert!(plans.refusal().is_none(), "plan refusal: {:?}", plans.refusal());
+    ctx.sync().unwrap();
+    let (rep, before) = (plans.replays(), ctx.work_stats().dispatches);
+    let replay = execute();
+    ctx.sync().unwrap();
+    assert_eq!((plans.replays(), ctx.work_stats().dispatches - before), (rep + 1, dispatches));
+    for (i, want) in eager.iter().enumerate() {
+        assert_eq!(f32_bits(&recorded[i]), f32_bits(want), "capture output {i}");
+        assert_eq!(f32_bits(&replay[i]), f32_bits(&recorded[i]), "replay output {i}");
+    }
+}
+
 /// Finite-difference gradient check on GPU (`F32`, central differences `eps = 1e-3`, `f64` sum).
 #[track_caller]
 pub(crate) fn gpu_finite_diff_check(
@@ -383,4 +536,100 @@ pub(crate) fn gpu_finite_diff_check(
             );
         }
     }
+}
+
+fn loss_settings(reg_max: usize, topk: usize, eps_free: bool) -> folo_gpu::detect::LossSettings {
+    use folo_gpu::detect::{BoxLossKind, ClsLossKind, LossSettings, TalSettings};
+    LossSettings {
+        reg_max,
+        gains: [7.5, 0.5, 1.5],
+        tal: TalSettings {
+            topk,
+            topk2: None,
+            alpha: 0.5,
+            beta: 6.0,
+            eps: 1e-9,
+            min_box_size: 0.0,
+            eps_free,
+            nwd_weight: 0.0,
+            stal_min_px: 0.0,
+        },
+        mal_gamma: 0.0,
+        cls_loss: ClsLossKind::Bce,
+        vfl_alpha: 0.75,
+        vfl_gamma: 2.0,
+        qfl_beta: 2.0,
+        nwd_weight: 0.0,
+        box_loss: BoxLossKind::Ciou,
+        rpiou_beta: 0.5,
+        rpiou_kappa: 2.0,
+        rpiou_delta: 0.5,
+        dfl_ot_weight: 0.0,
+        dfl_crps_weight: 0.0,
+    }
+}
+
+fn sigmoid_cpu(x: f32) -> f32 {
+    if x.is_nan() {
+        x
+    } else if x <= -88.722_84 {
+        0.0
+    } else if x >= 0.0 {
+        1.0 / (1.0 + (-x).exp())
+    } else {
+        let e = x.exp();
+        e / (1.0 + e)
+    }
+}
+
+fn fuse_cls_iou_cpu(p_cls: f32, p_iou: f32, alpha: f32) -> f32 {
+    if alpha == 0.0 {
+        return p_cls;
+    }
+    if alpha == 1.0 {
+        return p_iou;
+    }
+    let s = if p_cls.is_nan() { f32::NAN } else { p_cls.clamp(0.0, 1.0) };
+    if alpha == 0.5 { (s * p_iou).sqrt() } else { s.powf(1.0 - alpha) * p_iou.powf(alpha) }
+}
+
+fn make_anchors(levels: &[(usize, usize, f32)]) -> (Tensor, Vec<f32>, usize) {
+    let a: usize = levels.iter().map(|&(h, w, _)| h * w).sum();
+    let mut anc = Vec::with_capacity(3 * a);
+    for k in 0..3 {
+        for &(h, w, s) in levels {
+            anc.extend((0..h * w).map(|p| [(p % w) as f32 + 0.5, (p / w) as f32 + 0.5, s][k]));
+        }
+    }
+    (Tensor::from_vec(anc.clone(), [3, a]).unwrap(), anc, a)
+}
+
+fn call_flash_fwd(
+    be: &dyn Backend,
+    [q, k, v]: [&Tensor; 3],
+    fp: &FlashAttnParams,
+) -> folo_core::Result<(Storage, Option<Storage>)> {
+    q.with_view(|qv| k.with_view(|kv| v.with_view(|vv| be.flash_attn(qv, kv, vv, fp))))
+}
+
+fn call_flash_bwd(
+    be: &dyn Backend,
+    [q, k, v]: [&Tensor; 3],
+    o: &Tensor,
+    go: &Tensor,
+    lse: &Tensor,
+    fp: &FlashAttnParams,
+    need: [bool; 3],
+) -> folo_core::Result<[Option<Storage>; 3]> {
+    q.with_view(|qv| {
+        k.with_view(|kv| {
+            v.with_view(|vv| {
+                o.with_view(|ov| {
+                    go.with_view(|gv| {
+                        lse.with_view(|lv| be.flash_attn_backward(qv, kv, vv, ov, gv, lv, fp, need))
+                    })
+                })
+            })
+        })
+    })
 }
