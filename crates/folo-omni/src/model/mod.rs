@@ -43,6 +43,7 @@ pub use bridge::{
 pub use bridge_mod::{BridgeStepModulator, bridge_step_mod_dim};
 pub use detect_head::{OmniBoxBranch, OmniClsBranch, OmniDetectHead, OmniHeadLevel, OmniO2oLevel};
 pub use diff_attn_block::DiffBottleneckAttnBlock;
+use dynamics::{DynamicsInput, EncoderMidOutput, ObjGrounding, TrunkPath};
 pub use dynamics::{OmniDynamicsCore, OmniRewardDoneHead};
 pub use encoder::{OmniPerceptionEncoder, OmniSppf, PerceptionPyramid};
 pub use fused_gpu::{fused_omni_ops_enabled, set_fused_omni_ops_enabled};
@@ -596,28 +597,17 @@ impl FoloOmniModel {
         cached_ctx: Option<&OmniPerceptionContext>,
         emit_future: bool,
     ) -> Result<OmniVelocityOutput> {
-        self.predict_velocity_omni_opts(
-            x_t,
-            context,
-            t,
-            tau,
-            action,
-            memory,
-            cached_ctx,
-            OmniVelocityOpts { emit_future, compute_reward_done: true },
-        )
+        let opts = OmniVelocityOpts { emit_future, compute_reward_done: true };
+        self.predict_velocity_omni_opts(x_t, context, t, tau, action, memory, cached_ctx, opts)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn eval_object_prior(
         &self,
-        context: &Tensor,
-        tau: &Tensor,
-        action: &Tensor,
-        memory: Option<&Tensor>,
+        input: DynamicsInput<'_>,
         cached_ctx: Option<&OmniPerceptionContext>,
         want_grounding: bool,
     ) -> Result<ObjectPriorEval> {
+        let DynamicsInput { context, tau, action, memory, .. } = input;
         let Some(injector) = &self.object_prior else {
             return Ok(ObjectPriorEval::default());
         };
@@ -654,20 +644,28 @@ impl FoloOmniModel {
         cached_ctx: Option<&OmniPerceptionContext>,
         opts: OmniVelocityOpts,
     ) -> Result<OmniVelocityOutput> {
+        let input = DynamicsInput { x_t, context, t, tau, action, memory };
         let ObjectPriorEval { spatial: prior_spatial, cond: prior_cond, grounding } =
-            self.eval_object_prior(context, tau, action, memory, cached_ctx, opts.compute_reward_done)?;
-        let dyn_out = self.dynamics.forward_opts(
-            x_t,
-            context,
-            t,
-            tau,
-            action,
-            memory,
+            self.eval_object_prior(input, cached_ctx, opts.compute_reward_done)?;
+        self.velocity_with_prior(
+            input,
             prior_spatial.as_ref(),
             prior_cond.as_ref(),
-            grounding.as_ref().map(|(s, d)| (s, d)),
-            opts.compute_reward_done,
-        )?;
+            grounding.as_ref().map(|(s, d)| ObjGrounding::Raw(s, d)),
+            opts,
+        )
+    }
+
+    fn velocity_with_prior(
+        &self,
+        input: DynamicsInput<'_>,
+        spatial: Option<&Tensor>,
+        cond: Option<&Tensor>,
+        grounding: Option<ObjGrounding<'_>>,
+        opts: OmniVelocityOpts,
+    ) -> Result<OmniVelocityOutput> {
+        let dyn_out =
+            self.dynamics.forward_velocity(input, spatial, cond, grounding, opts.compute_reward_done)?;
         let future_pyramid = opts
             .emit_future
             .then(|| self.future_adapter.forward(&dyn_out.d3, &dyn_out.cond_eff))
@@ -706,19 +704,14 @@ impl FoloOmniModel {
             "predict_future_pyramid_and_subset_velocity: invalid subset len {k} for batch {b}"
         );
 
+        let input = DynamicsInput { x_t, context, t, tau, action, memory };
         let ObjectPriorEval { spatial: prior_spatial, cond: prior_cond, .. } =
-            self.eval_object_prior(context, tau, action, memory, cached_ctx, false)?;
+            self.eval_object_prior(input, cached_ctx, false)?;
         let enc = self.dynamics.forward_encoder_mid(
-            x_t,
-            context,
-            t,
-            tau,
-            action,
-            memory,
+            input,
             prior_spatial.as_ref(),
             prior_cond.as_ref(),
-            true,
-            true,
+            TrunkPath::Decoder,
         )?;
         let fp = self.future_adapter.forward(&enc.d3, &enc.cond_eff)?;
 
@@ -788,17 +781,14 @@ impl FoloOmniModel {
         memory: Option<&Tensor>,
         cached_ctx: Option<&OmniPerceptionContext>,
     ) -> Result<FuturePyramid> {
+        let input = DynamicsInput { x_t, context, t, tau, action, memory };
         let ObjectPriorEval { spatial: prior_spatial, cond: prior_cond, .. } =
-            self.eval_object_prior(context, tau, action, memory, cached_ctx, false)?;
-        let (d3, cond_eff) = self.dynamics.forward_bottleneck(
-            x_t,
-            context,
-            t,
-            tau,
-            action,
-            memory,
+            self.eval_object_prior(input, cached_ctx, false)?;
+        let EncoderMidOutput { d3, cond_eff, .. } = self.dynamics.forward_encoder_mid(
+            input,
             prior_spatial.as_ref(),
             prior_cond.as_ref(),
+            TrunkPath::Bottleneck,
         )?;
         self.future_adapter.forward(&d3, &cond_eff)
     }
