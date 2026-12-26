@@ -6,8 +6,6 @@
 
 mod common;
 
-use std::time::Instant;
-
 use folo_core::rng::Rng;
 use folo_core::{DType, NormAct, Tensor, with_no_grad};
 use folo_gpu::{GpuContext, group_norm_film_act, qk_rmsnorm_rope2d};
@@ -24,39 +22,6 @@ fn max_abs_err(a: &Tensor, b: &Tensor) -> f32 {
     let av = a.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap();
     let bv = b.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap();
     av.into_iter().zip(bv).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
-}
-
-/// Alternating paired median timing in microseconds per call.
-fn time_ab_us(
-    ctx: &GpuContext,
-    repeats: usize,
-    mut unfused: impl FnMut(),
-    mut fused: impl FnMut(),
-) -> (f64, f64) {
-    const PAIRS: usize = 7;
-    let mut s_u = Vec::with_capacity(PAIRS);
-    let mut s_f = Vec::with_capacity(PAIRS);
-    for i in 0..PAIRS {
-        for j in 0..2 {
-            let run_fused = (i + j) % 2 == 1;
-            for _ in 0..4 {
-                if run_fused { fused() } else { unfused() }
-            }
-            ctx.sync().unwrap();
-            let t0 = Instant::now();
-            for _ in 0..repeats {
-                if run_fused { fused() } else { unfused() }
-            }
-            ctx.sync().unwrap();
-            let us = t0.elapsed().as_secs_f64() * 1e6 / repeats as f64;
-            if run_fused {
-                s_f.push(us);
-            } else {
-                s_u.push(us);
-            }
-        }
-    }
-    (common::median(s_u), common::median(s_f))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -144,9 +109,10 @@ fn main() {
                 })
             });
             let err = max_abs_err(&y_u, &y_f);
-            let (u_us, f_us) = time_ab_us(
+            let (u_us, f_us) = common::time_pair::<7, 4>(
                 &ctx,
                 repeats,
+                1e6,
                 || {
                     with_no_grad(|| {
                         drop(unfused_adagn(&x, groups, &g, &bt, &sc4, &sh4, &ones4, 1e-5, act));
@@ -238,9 +204,10 @@ fn main() {
                 })
             });
             let err = max_abs_err(&y_u, &y_f);
-            let (u_us, f_us) = time_ab_us(
+            let (u_us, f_us) = common::time_pair::<7, 4>(
                 &ctx,
                 repeats,
+                1e6,
                 || {
                     with_no_grad(|| {
                         drop(rope_f32.apply(&norm.forward(&x).unwrap(), gh, gw).unwrap());

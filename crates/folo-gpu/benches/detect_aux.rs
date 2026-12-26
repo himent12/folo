@@ -4,8 +4,6 @@
 
 mod common;
 
-use std::time::Instant;
-
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad};
 use folo_gpu::GpuContext;
@@ -257,33 +255,6 @@ fn measure_vram_mb(ctx: &GpuContext, f: impl FnOnce() -> Tensor, seed: &Tensor) 
     (tape_bytes as f64 / (1024.0 * 1024.0), peak_bytes as f64 / (1024.0 * 1024.0), mid_waits)
 }
 
-fn time_ab_ms(
-    ctx: &GpuContext,
-    repeats: usize,
-    mut legacy: impl FnMut(),
-    mut fused: impl FnMut(),
-) -> (f64, f64) {
-    const PAIRS: usize = 5;
-    let (mut s_l, mut s_f) = (Vec::with_capacity(PAIRS), Vec::with_capacity(PAIRS));
-    for i in 0..PAIRS {
-        for j in 0..2 {
-            let run_fused = (i + j) % 2 == 1;
-            for _ in 0..2 {
-                if run_fused { fused() } else { legacy() }
-            }
-            ctx.sync().unwrap();
-            let t0 = Instant::now();
-            for _ in 0..repeats {
-                if run_fused { fused() } else { legacy() }
-            }
-            ctx.sync().unwrap();
-            let ms = t0.elapsed().as_secs_f64() * 1e3 / repeats as f64;
-            if run_fused { s_f.push(ms) } else { s_l.push(ms) }
-        }
-    }
-    (common::median(s_l), common::median(s_f))
-}
-
 fn main() {
     let Some((dev, ctx)) = common::init_dev("detect_aux") else { return };
     let has_f16 = folo_core::backend::computes_f16(dev);
@@ -358,78 +329,38 @@ fn main() {
             let early0 = mk(&[b, 4 * reg_max, a], &mut rng);
             let early1 = mk(&[b, 4 * reg_max, a], &mut rng);
 
+            let legacy = || {
+                legacy_host_iou_and_golsd2(
+                    &ctx, dev, &iou_t, &box_f32, &early0, &early1, &asg, &pts, &strides, &gt_boxes, reg_max,
+                    1.0, 2.0, 0.5,
+                )
+            };
+            let fused = || {
+                fused_iou_and_golsd2(&iou_t, &box_f32, &early0, &early1, &asg, &dev_loss.stats, 1.0, 2.0, 0.5)
+            };
+
             // Warmup & numerical parity check.
-            let l_leg = legacy_host_iou_and_golsd2(
-                &ctx, dev, &iou_t, &box_f32, &early0, &early1, &asg, &pts, &strides, &gt_boxes, reg_max, 1.0,
-                2.0, 0.5,
-            );
+            let l_leg = legacy();
             let _ = l_leg.backward_with(&seed).unwrap();
-            let l_fus = fused_iou_and_golsd2(
-                &iou_t,
-                &box_f32,
-                &early0,
-                &early1,
-                &asg,
-                &dev_loss.stats,
-                1.0,
-                2.0,
-                0.5,
-            );
+            let l_fus = fused();
             let _ = l_fus.backward_with(&seed).unwrap();
             let (vl, vf) = (l_leg.item::<f32>().unwrap(), l_fus.item::<f32>().unwrap());
             assert!((vl - vf).abs() <= 5e-2 * vl.abs() + 1e-2, "{label} {dt:?}: legacy={vl} vs fused={vf}");
             drop((l_leg, l_fus));
             ctx.release_memory().unwrap();
 
-            let (l_tp, l_pk, l_wt) = measure_vram_mb(
-                &ctx,
-                || {
-                    legacy_host_iou_and_golsd2(
-                        &ctx, dev, &iou_t, &box_f32, &early0, &early1, &asg, &pts, &strides, &gt_boxes,
-                        reg_max, 1.0, 2.0, 0.5,
-                    )
-                },
-                &seed,
-            );
-            let (f_tp, f_pk, f_wt) = measure_vram_mb(
-                &ctx,
-                || {
-                    fused_iou_and_golsd2(
-                        &iou_t,
-                        &box_f32,
-                        &early0,
-                        &early1,
-                        &asg,
-                        &dev_loss.stats,
-                        1.0,
-                        2.0,
-                        0.5,
-                    )
-                },
-                &seed,
-            );
-            let (l_ms, f_ms) = time_ab_ms(
+            let (l_tp, l_pk, l_wt) = measure_vram_mb(&ctx, legacy, &seed);
+            let (f_tp, f_pk, f_wt) = measure_vram_mb(&ctx, fused, &seed);
+            let (l_ms, f_ms) = common::time_pair::<5, 2>(
                 &ctx,
                 repeats,
+                1e3,
                 || {
-                    let l = legacy_host_iou_and_golsd2(
-                        &ctx, dev, &iou_t, &box_f32, &early0, &early1, &asg, &pts, &strides, &gt_boxes,
-                        reg_max, 1.0, 2.0, 0.5,
-                    );
+                    let l = legacy();
                     let _ = l.backward_with(&seed).unwrap();
                 },
                 || {
-                    let l = fused_iou_and_golsd2(
-                        &iou_t,
-                        &box_f32,
-                        &early0,
-                        &early1,
-                        &asg,
-                        &dev_loss.stats,
-                        1.0,
-                        2.0,
-                        0.5,
-                    );
+                    let l = fused();
                     let _ = l.backward_with(&seed).unwrap();
                 },
             );

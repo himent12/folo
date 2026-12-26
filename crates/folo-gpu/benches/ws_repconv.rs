@@ -4,8 +4,6 @@
 
 mod common;
 
-use std::time::Instant;
-
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, with_no_grad};
 use folo_gpu::{GpuContext, ws_repconv_fold};
@@ -47,6 +45,10 @@ impl Layer {
             eye,
             grad_w,
         }
+    }
+
+    fn forward(&self, fused: bool) -> Tensor {
+        if fused { self.fused_fwd() } else { self.unfused_fwd() }
     }
 
     fn unfused_fwd(&self) -> Tensor {
@@ -142,7 +144,7 @@ fn measure_stack(ctx: &GpuContext, layers: &[Layer], fused: bool) -> (f64, f64, 
     // Forward all layers (holding only `sum_all` / graph root like an AMP step where conv2d holds w16, not w_eff).
     let mut roots = Vec::with_capacity(layers.len());
     for l in layers {
-        let w = if fused { l.fused_fwd() } else { l.unfused_fwd() };
+        let w = l.forward(fused);
         roots.push(w);
     }
     ctx.sync().unwrap();
@@ -159,34 +161,6 @@ fn measure_stack(ctx: &GpuContext, layers: &[Layer], fused: bool) -> (f64, f64, 
     drop(grads);
     ctx.sync().unwrap();
     (live_with_weff as f64 / (1024.0 * 1024.0), peak_bytes as f64 / (1024.0 * 1024.0), dispatches)
-}
-
-fn time_ab_ms(
-    ctx: &GpuContext,
-    repeats: usize,
-    mut unfused: impl FnMut(),
-    mut fused: impl FnMut(),
-) -> (f64, f64) {
-    const PAIRS: usize = 7;
-    let mut s_u = Vec::with_capacity(PAIRS);
-    let mut s_f = Vec::with_capacity(PAIRS);
-    for i in 0..PAIRS {
-        for j in 0..2 {
-            let run_fused = (i + j) % 2 == 1;
-            for _ in 0..3 {
-                if run_fused { fused() } else { unfused() }
-            }
-            ctx.sync().unwrap();
-            let t0 = Instant::now();
-            for _ in 0..repeats {
-                if run_fused { fused() } else { unfused() }
-            }
-            ctx.sync().unwrap();
-            let ms = t0.elapsed().as_secs_f64() * 1e3 / repeats as f64;
-            if run_fused { s_f.push(ms) } else { s_u.push(ms) }
-        }
-    }
-    (common::median(s_u), common::median(s_f))
 }
 
 fn main() {
@@ -244,22 +218,13 @@ fn main() {
 
             let (u_live, u_pk, u_disp) = measure_stack(&ctx, &layers, false);
             let (f_live, f_pk, f_disp) = measure_stack(&ctx, &layers, true);
-            let (u_ms, f_ms) = time_ab_ms(
-                &ctx,
-                repeats,
-                || {
-                    for l in &layers {
-                        let w = l.unfused_fwd();
-                        let _ = w.backward_with(&l.grad_w).unwrap();
-                    }
-                },
-                || {
-                    for l in &layers {
-                        let w = l.fused_fwd();
-                        let _ = w.backward_with(&l.grad_w).unwrap();
-                    }
-                },
-            );
+            let run = |fused| {
+                for layer in &layers {
+                    let w = layer.forward(fused);
+                    let _ = w.backward_with(&layer.grad_w).unwrap();
+                }
+            };
+            let (u_ms, f_ms) = common::time_pair::<7, 3>(&ctx, repeats, 1e3, || run(false), || run(true));
             println!(
                 "{:<24} {:<4} {:>8.3} {:>8.3} {:>7.2}x {:>10} {:>10} {:>10.1} {:>10.1} {:>10.1} {:>9.1}",
                 format!("{name} ({} blks)", layers.len()),
@@ -286,25 +251,18 @@ fn main() {
         .map(|&(co, ci, gid)| Layer::new(dev, DType::F32, co, ci, gid, &mut rng))
         .collect();
     let eye_bytes: usize = layers.iter().filter_map(|l| l.eye.as_ref().map(|e| e.numel() * 4)).sum();
-    ctx.sync().unwrap();
-    let base = ctx.vram_stats().live_bytes;
-    let mut u_loss = Tensor::zeros_with([], DType::F32, dev).unwrap();
-    for l in &layers {
-        u_loss = u_loss.add(&l.unfused_fwd().sum_all().unwrap()).unwrap();
-    }
-    ctx.sync().unwrap();
-    let u_tape = ctx.vram_stats().live_bytes.saturating_sub(base) as f64 / (1024.0 * 1024.0);
-    drop(u_loss);
-    ctx.sync().unwrap();
-
-    let base_f = ctx.vram_stats().live_bytes;
-    let mut f_loss = Tensor::zeros_with([], DType::F32, dev).unwrap();
-    for l in &layers {
-        f_loss = f_loss.add(&l.fused_fwd().sum_all().unwrap()).unwrap();
-    }
-    ctx.sync().unwrap();
-    let f_tape = ctx.vram_stats().live_bytes.saturating_sub(base_f) as f64 / (1024.0 * 1024.0);
-    drop(f_loss);
+    let tape_mb = |fused| {
+        ctx.sync().unwrap();
+        let base = ctx.vram_stats().live_bytes;
+        let mut loss = Tensor::zeros_with([], DType::F32, dev).unwrap();
+        for layer in &layers {
+            loss = loss.add(&layer.forward(fused).sum_all().unwrap()).unwrap();
+        }
+        ctx.sync().unwrap();
+        ctx.vram_stats().live_bytes.saturating_sub(base) as f64 / (1024.0 * 1024.0)
+    };
+    let u_tape = tape_mb(false);
+    let f_tape = tape_mb(true);
     println!(
         "folo2-l (31 blks F32): unfused eye_cache={:.2} MiB + tape={:.2} MiB vs fused eye_cache=0.00 MiB + tape={:.4} MiB",
         eye_bytes as f64 / (1024.0 * 1024.0),
