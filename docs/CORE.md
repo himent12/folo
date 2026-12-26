@@ -58,7 +58,9 @@ rng/, testing.rs                 Rng (xoshiro256++) + Philox-4x32-10 PRNG, grad_
 
 ## CPU kernels
 Contiguous fast paths run with rayon above ~32K elements; strided inputs are walked row by row after merging
-dimensions, or made contiguous once.
+dimensions, or made contiguous once. `cpu::snapshot_f32` copies a CPU F32 view into row-major
+storage without scheduling Rayon work under the read lock. The full detector decoder uses it to
+transpose each batch of logits from channel-major to anchor-major order with the tiled SIMD kernel.
 
 Kernels fan out through `cpu::par_chunks` / `cpu::par_for`, which take the per-task work as a `&dyn Fn`, rather than
 through rayon's iterators with their own closure: rayon's splitting and joining is then compiled once instead of once

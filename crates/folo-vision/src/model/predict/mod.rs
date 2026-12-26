@@ -142,11 +142,31 @@ pub struct RawPrediction {
     pub images: Vec<ImagePrediction>,
 }
 
-/// `[B, C, A]` → host `[B, A, C]` (anchor-major, the layout [`crate::decode`] takes). `to_vec` walks the
-/// transposed view in logical order, so this is one copy.
+/// `[B, C, A]` → host `[B, A, C]` (anchor-major, the layout [`crate::decode`] takes).
+/// The tiled snapshot makes one copy without a Rayon join under the tensor read lock.
 fn anchor_major(t: &Tensor) -> Result<Vec<f32>> {
     let t = if t.device() == Device::Cpu { t.clone() } else { t.to_device(Device::Cpu)? };
-    Ok(t.to_dtype(DType::F32)?.transpose(1, 2)?.to_vec::<f32>()?)
+    Ok(folo_core::cpu::snapshot_f32(&t.to_dtype(DType::F32)?.transpose(1, 2)?)?)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn anchor_transpose_does_not_run_a_writer_under_its_read_lock() {
+    // A 320px box map exceeds the parallel gather threshold. In a FIFO
+    // pool a nested join would start the older writer on the reader's worker.
+    let storage = Tensor::zeros([2, 64, 2100]);
+    let boxes = storage.narrow(0, 0, 1).unwrap();
+    let other = storage.narrow(0, 1, 1).unwrap();
+    #[allow(deprecated)]
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(1).breadth_first().build().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    pool.spawn(move || {
+        let (data, ()) =
+            rayon::join(|| anchor_major(&boxes).unwrap(), || other.update_f32(|v| v.fill(1.)).unwrap());
+        tx.send(data).unwrap();
+    });
+    let data = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("blocked tensor writer");
+    assert_eq!(data, vec![0.; 64 * 2100]);
 }
 
 /// Validate a finite probability or blend weight in the closed unit interval.
