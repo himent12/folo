@@ -1,11 +1,17 @@
 //! A run's log panel: its lines, level and search filters, truncation notice, keyboard scrolling and copying.
 
+mod rows;
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use folo_ui::prelude::FluentBuilder;
 use folo_ui::{
     AnyElement, Context, Focusable, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 
+use self::rows::{FormattedLog, LOG_LINE, LogViewState, VirtualLogRows};
 use super::{flex_panel, hbetween, hover_bg, hstack, hwrap, nbsp_count, scroll_key_offset, wrap_sm};
 use crate::api::{LogLevel, LogLine, Run, RunStatus, time};
 use crate::app::{FoloApp, LogFilter};
@@ -16,7 +22,6 @@ use crate::theme::{radius, theme, ty};
 use crate::ui::*;
 
 pub(crate) const LOG_DISPLAY_CAP: usize = 300;
-const LOG_LINE: f32 = 21.;
 const LOG_H: f32 = 372.;
 
 type BufKey = (String, u64, usize, usize);
@@ -27,6 +32,7 @@ pub(crate) struct LogFilterCache {
     counts: (usize, usize),
     filter_key: Option<(BufKey, LogFilter, String)>,
     indices: Vec<usize>,
+    view: Rc<RefCell<LogViewState>>,
     #[cfg(test)]
     recomputes: usize,
 }
@@ -49,6 +55,13 @@ impl LogFilterCache {
         if !self.filter_key.as_ref().is_some_and(|(b, f, q)| matches_buf(b) && *f == filter && q == query) {
             self.indices = filter_log_indices(lines, filter, query);
             self.filter_key = Some(((run_id.into(), log_rev, ptr, len), filter, query.into()));
+            let start = self.indices.len().saturating_sub(LOG_DISPLAY_CAP);
+            let mut view = self.view.borrow_mut();
+            view.rows.clear();
+            view.rows.extend(self.indices[start..].iter().map(|&idx| FormattedLog::from_line(&lines[idx])));
+            view.view_rev = view.view_rev.wrapping_add(1);
+            view.layout_key = None;
+            view.offsets.clear();
             #[cfg(test)]
             {
                 self.recomputes += 1;
@@ -65,10 +78,20 @@ impl LogFilterCache {
     pub(crate) fn clear(&mut self) {
         (self.counts_key, self.counts, self.filter_key) = (None, (0, 0), None);
         self.indices.clear();
+        let mut view = self.view.borrow_mut();
+        view.rows.clear();
+        view.layout_key = None;
+        view.offsets.clear();
+        view.last_width = None;
+        view.view_rev = view.view_rev.wrapping_add(1);
+    }
+
+    fn view(&self) -> Rc<RefCell<LogViewState>> {
+        Rc::clone(&self.view)
     }
 }
 
-fn level_tag(level: LogLevel) -> &'static str {
+pub(super) fn level_tag(level: LogLevel) -> &'static str {
     match level {
         LogLevel::Debug => "DBG",
         LogLevel::Info => "INF",
@@ -156,6 +179,18 @@ impl FoloApp {
                     });
                     (copy, clear)
                 };
+                let content_w = self.content_width(window);
+                let fallback_width = {
+                    let known = self.log_scroll.bounds().size.width;
+                    if known > px(0.) {
+                        known
+                    } else if beside {
+                        px(((content_w - 16.) * (2. / 3.) - 2.).max(120.))
+                    } else {
+                        px((content_w - 2.).max(120.))
+                    }
+                };
+                let log_view = self.log_cache.view();
                 let scroll = div()
                     .relative()
                     .flex_1()
@@ -184,49 +219,15 @@ impl FoloApp {
                             .track_scroll(&self.log_scroll)
                             .bg(t.bg_inset)
                             .py(px(10.))
-                            .child_if(shown.is_empty(), || {
+                            .child(if shown.is_empty() {
                                 hwrap(10.)
                                     .pad_xy(16., 4.)
                                     .child(text(ty::SM, t.text_tertiary).child(empty_msg))
                                     .children(clear_btn)
-                            })
-                            .children(shown[start..].iter().map(|&idx| {
-                                let l = &hist.lines[idx];
-                                let color = match l.level {
-                                    LogLevel::Debug | LogLevel::Info => t.text_tertiary,
-                                    LogLevel::Warn => t.warning_text,
-                                    LogLevel::Error => t.danger_text,
-                                };
-                                let clock = time::parse(&l.t).map(time::local_clock).unwrap_or_default();
-                                div()
-                                    .flex_gap(12.)
-                                    .pad_xy(16., 2.)
-                                    .mono()
-                                    .text_size(px(ty::SM.size))
-                                    .line_height(px(17.))
-                                    .when(l.level == LogLevel::Error, |d| d.bg(t.danger_muted))
-                                    .child(div().flex_none().text_color(t.text_tertiary).child(clock))
-                                    .child(div().w_fix(24.).text_color(color).child(level_tag(l.level)))
-                                    .child(
-                                        div()
-                                            .grow()
-                                            .text_color(if l.level == LogLevel::Debug {
-                                                t.text_tertiary
-                                            } else {
-                                                t.text_secondary
-                                            })
-                                            .flex()
-                                            .flex_wrap()
-                                            .gap_x(px(7.))
-                                            .children(log_fields(&l.message).into_iter().map(|f| {
-                                                let long = f.chars().count() > 36;
-                                                div()
-                                                    .max_w_full()
-                                                    .when(!long, |d| d.whitespace_nowrap())
-                                                    .child(f)
-                                            })),
-                                    )
-                            })),
+                                    .into_any_element()
+                            } else {
+                                VirtualLogRows { view: log_view, t, fallback_width }.into_any_element()
+                            }),
                     )
                     .children(log_chrome)
                     .child_if(log_ring, || crate::app::focus_ring(&t, radius::SM))
@@ -447,7 +448,7 @@ pub(crate) fn truncation_notice(
     }
 }
 
-fn log_fields(s: &str) -> Vec<String> {
+pub(super) fn log_fields(s: &str) -> Vec<String> {
     slash_paths(s)
         .split(" · ")
         .enumerate()
@@ -475,8 +476,15 @@ fn shows(filter: LogFilter, level: LogLevel) -> bool {
 }
 
 fn level_counts(lines: &[LogLine]) -> (usize, usize) {
-    let n = |lv: LogLevel| lines.iter().filter(|l| l.level == lv).count();
-    (n(LogLevel::Warn), n(LogLevel::Error))
+    let (mut warns, mut errors) = (0usize, 0usize);
+    for l in lines {
+        match l.level {
+            LogLevel::Warn => warns += 1,
+            LogLevel::Error => errors += 1,
+            LogLevel::Debug | LogLevel::Info => {}
+        }
+    }
+    (warns, errors)
 }
 
 #[cfg(test)]
