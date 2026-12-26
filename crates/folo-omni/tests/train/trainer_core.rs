@@ -7,14 +7,11 @@ use folo_api::OmniTrainMode;
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad};
 use folo_data::Image;
-use folo_data::world::{
-    FrameBox, FrameNormalize, SequenceLoader, SequenceLoaderConfig, WorldDataset, WorldSynthConfig,
-    open_world, write_world_synth,
-};
+use folo_data::world::{FrameBox, WorldDataset, WorldSynthConfig, open_world, write_world_synth};
 use folo_nn::{EmaPowerConfig, ModelEma, Module};
 use folo_omni::{
-    FoloOmniModel, OmniBestMetric, OmniModelConfig, OmniObjective, OmniObjectiveConfig, OmniScale,
-    OmniTrainConfig, OmniTrainer, load_omni_weights,
+    OmniBestMetric, OmniModelConfig, OmniObjective, OmniObjectiveConfig, OmniScale, OmniTrainConfig,
+    OmniTrainer, load_omni_weights,
 };
 use folo_test_support::TestDir;
 use folo_vision::boxes::Xyxy;
@@ -22,8 +19,9 @@ use folo_vision::loss::{ImageTargets, LossConfig, detection_loss};
 use folo_world::{OdeSolver, SampleConfig, WorldActionConfig, WorldOptimizerChoice};
 
 use crate::{
-    assert_models_bit_identical, common, joint_cfg, make_arena_world_ds, make_tiny_vision_ds, new_model,
-    new_vision_tr, new_world_tr, resume_vis_cfg, run_until_epoch, tiny_arena_model_cfg, vision_cfg,
+    assert_models_bit_identical, common, first_world_batch, joint_cfg, make_arena_world_ds,
+    make_tiny_vision_ds, new_model, new_vision_tr, new_world_tr, resume_vis_cfg, run_until_epoch,
+    tiny_arena_model_cfg, vision_cfg,
 };
 
 #[test]
@@ -33,7 +31,7 @@ fn joint_convergence_checkpoint_and_gate_clamp() {
     let run_dir = TestDir::new("omni-joint-conv-run");
     let train_ds = make_arena_world_ds(&ds_dir, 2, 3, true, 77);
     let mcfg = tiny_arena_model_cfg(2, 0).with_predictive_fusion(true);
-    let model = FoloOmniModel::new(mcfg, &mut Rng::seed(1)).unwrap();
+    let model = new_model(mcfg, 1);
     {
         let _ng = no_grad();
         let g = model.predictive_gate.as_ref().unwrap();
@@ -173,22 +171,7 @@ fn temporal_prior_beats_stateless_detection_under_blackout() {
             > 1e-4
     );
 
-    let loader = SequenceLoader::new(
-        occ_ds,
-        SequenceLoaderConfig {
-            batch_size: 8,
-            context_len: 2,
-            rollout_len: 1,
-            size: [32, 32],
-            normalize: FrameNormalize::NegOneToOne,
-            workers: 0,
-            shuffle: false,
-            load_boxes: true,
-            ..SequenceLoaderConfig::default()
-        },
-    )
-    .unwrap();
-    let batch = loader.epoch(0).next().unwrap().unwrap();
+    let batch = first_world_batch(occ_ds, 8, true, false, false, 0);
     let [b, t, c, h, w] = batch.shape;
     let plane = c * h * w;
     let ctx_buf: Vec<f32> = (0..b)
@@ -646,14 +629,7 @@ fn gpu_breakout_baseline_vs_sota_convergence_check() {
             ..joint_cfg(10, 16, 9104)
         };
         let t0 = std::time::Instant::now();
-        let mut tr = OmniTrainer::new_world(
-            FoloOmniModel::new(mcfg, &mut Rng::seed(9103)).unwrap(),
-            train_ds.clone(),
-            Some(val_ds.clone()),
-            tcfg,
-            None,
-        )
-        .unwrap();
+        let mut tr = new_world_tr(mcfg, 9103, train_ds.clone(), Some(val_ds.clone()), tcfg, None).unwrap();
         let sum = tr.run(None, None).unwrap();
         let best = tr.into_best_model().unwrap();
         let mut w_eng = RolloutEngine::new(best.clone_weights().unwrap(), sample, 7).unwrap();

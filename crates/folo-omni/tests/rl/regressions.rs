@@ -14,23 +14,22 @@ use folo_world::{PlannerConfig, SymlogTwoHot, WorldActionConfig, WorldVae, World
 
 use folo_omni::rl::simnorm;
 use folo_omni::{
-    BatchedOmniRolloutEngine, FoloOmniModel, FuturePyramid, LatentOmniModel, OMNI_RL_FAMILY,
-    OMNI_RL_FORMAT_SPEC, OmniActorCritic, OmniActorCriticConfig, OmniActorCriticMeta, OmniError,
-    OmniPlannerConfig, OmniPolicyDist, OmniRlEpisode, OmniRlTrainConfig, OmniRlTrainer, OmniRolloutEngine,
-    ReturnNormalizer, extract_rl_features_from_batched_state, extract_rl_features_from_ctx,
-    extract_rl_features_from_future, extract_rl_features_from_state, load_omni_actor_critic,
-    load_omni_actor_critic_from_bytes, save_omni_actor_critic, write_omni_actor_critic_to_bytes,
+    FuturePyramid, LatentOmniModel, OMNI_RL_FAMILY, OMNI_RL_FORMAT_SPEC, OmniActorCritic,
+    OmniActorCriticConfig, OmniActorCriticMeta, OmniError, OmniPlannerConfig, OmniPolicyDist, OmniRlEpisode,
+    OmniRlTrainConfig, OmniRlTrainer, ReturnNormalizer, extract_rl_features_from_batched_state,
+    extract_rl_features_from_ctx, extract_rl_features_from_future, extract_rl_features_from_state,
+    load_omni_actor_critic, load_omni_actor_critic_from_bytes, save_omni_actor_critic,
+    write_omni_actor_critic_to_bytes,
 };
 
 use super::{
-    assert_close, disc_space, gpu, make_arena_world_ds, make_synthetic_episode, make_test_image,
-    make_tiny_model, neural_obj, new_ac, perturb_zero_inits, sample_1_det, small_ac_cfg, small_sota_ac_cfg,
-    tiny_arena_model_cfg, tiny_disc_cfg, with_named_params,
+    assert_close, batched_eng, disc_space, gpu, make_arena_world_ds, make_synthetic_episode, make_test_image,
+    make_tiny_model, neural_obj, new_ac, new_model, new_perturbed_model, rl_cfg, rl_sota_cfg, rollout_reset,
+    small_ac_cfg, small_sota_ac_cfg, test_images, tiny_arena_model_cfg, tiny_disc_cfg, with_named_params,
 };
 
 #[test]
 fn latent_device_transfer_f16_frozen_wm_offline_grounding_and_dyna_resize() {
-    let sample_1 = sample_1_det();
     // 1. LatentOmniModel moved to device + eval before dataset encoding (CPU & GPU).
     let dir = TestDir::new("omni-rl-latent-device");
     let ds = make_arena_world_ds(&dir, 2, 4, false, 101);
@@ -47,13 +46,7 @@ fn latent_device_transfer_f16_frozen_wm_offline_grounding_and_dyna_resize() {
             LatentOmniModel::new(omni, vae).unwrap(),
             ac,
             ds.action_space().clone(),
-            OmniRlTrainConfig::default()
-                .with_iterations(2)
-                .with_batch_size(2)
-                .with_imagination_horizon(1)
-                .with_sample(sample_1)
-                .with_seed(204)
-                .with_device(dev),
+            rl_cfg(2, 2, 1, 204).with_device(dev),
             ds.as_ref(),
         )
         .unwrap();
@@ -68,7 +61,7 @@ fn latent_device_transfer_f16_frozen_wm_offline_grounding_and_dyna_resize() {
 
     // 2. Offline critic grounding applies exact ObjectAwareBranchScorer reward scale (10x) & unrewarded object objectives.
     let mcfg = tiny_disc_cfg([32, 32], 2, 1, 2).with_class_names(vec!["player".into(), "star".into()]);
-    let m_rew = FoloOmniModel::new(mcfg.clone(), &mut Rng::seed(301)).unwrap();
+    let m_rew = new_model(mcfg.clone(), 301);
     with_named_params(&m_rew, |n, p| {
         if n == "dynamics.reward_done_head.reward_out.weight" {
             p.copy_from(&Tensor::zeros(p.dims())).unwrap();
@@ -87,15 +80,10 @@ fn latent_device_transfer_f16_frozen_wm_offline_grounding_and_dyna_resize() {
     };
     let sp2 = disc_space(2);
     let ac_cfg = small_ac_cfg(&mcfg, 24, 1, 2, 31);
-    let mut bcfg = OmniRlTrainConfig::default()
-        .with_iterations(25)
-        .with_batch_size(4)
-        .with_imagination_horizon(1)
+    let mut bcfg = rl_cfg(25, 4, 1, 303)
         .with_td_lambda(0.0, 0.0)
         .with_lrs(1e-3, 3e-2)
-        .with_objectives(vec![OmniPlanObjective::NeuralReward { weight: 10.0 }])
-        .with_sample(sample_1)
-        .with_seed(303);
+        .with_objectives(vec![OmniPlanObjective::NeuralReward { weight: 10.0 }]);
     bcfg.critic_slow_reg = 0.0;
     let run_off = |w: f32| {
         *OmniRlTrainer::from_episodes(
@@ -119,15 +107,10 @@ fn latent_device_transfer_f16_frozen_wm_offline_grounding_and_dyna_resize() {
         m_rew,
         new_ac(ac_cfg, 305),
         sp2,
-        OmniRlTrainConfig::default()
-            .with_iterations(2)
-            .with_batch_size(2)
-            .with_imagination_horizon(1)
+        rl_cfg(2, 2, 1, 304)
             .with_offline_critic_weight(0.5)
             .with_objectives(vec![OmniPlanObjective::KeepVisible { class_name: "star".into(), bonus: 2.0 }])
-            .with_nms(NmsConfig { conf: 0.05, ..Default::default() })
-            .with_sample(sample_1)
-            .with_seed(304),
+            .with_nms(NmsConfig { conf: 0.05, ..Default::default() }),
         vec![unrew],
     )
     .unwrap()
@@ -137,20 +120,10 @@ fn latent_device_transfer_f16_frozen_wm_offline_grounding_and_dyna_resize() {
 
     // 3. Dyna collect validates action space & resizes mismatched env resolution (64x64 -> 32x32).
     let amcfg = tiny_arena_model_cfg(2, 0);
-    let am = FoloOmniModel::new(amcfg.clone(), &mut Rng::seed(802)).unwrap();
-    perturb_zero_inits(&am, &mut Rng::seed(803));
-    let mut tr = OmniRlTrainer::new(
-        am,
-        small_ac_cfg(&amcfg, 24, 1, 2, 21),
-        OmniRlTrainConfig::default()
-            .with_iterations(2)
-            .with_batch_size(2)
-            .with_imagination_horizon(1)
-            .with_sample(sample_1)
-            .with_seed(804),
-        ds.as_ref(),
-    )
-    .unwrap();
+    let am = new_perturbed_model(amcfg.clone(), 802);
+    let mut tr =
+        OmniRlTrainer::new(am, small_ac_cfg(&amcfg, 24, 1, 2, 21), rl_cfg(2, 2, 1, 804), ds.as_ref())
+            .unwrap();
     let mut wrong_env = create_env(
         "drive",
         EnvConfig { resolution: [32, 32], fps: 15.0, max_steps: 4, continuous: Some(true) },
@@ -177,8 +150,7 @@ fn latent_device_transfer_f16_frozen_wm_offline_grounding_and_dyna_resize() {
         let sp3 = disc_space(3);
         let fep = make_synthetic_episode(4, 3, 0.2);
         for (geo_q, use_fp) in [(false, false), (false, true), (true, false), (true, true)] {
-            let mut rng = Rng::seed(9101);
-            let mut m = crate::common::perturbed_model(fmcfg.clone(), &mut rng);
+            let mut m = new_perturbed_model(fmcfg.clone(), 9101);
             m.to_dtype(DType::F16).unwrap();
             let ac_c = if geo_q {
                 small_sota_ac_cfg(&fmcfg, 24, 1, 2, 21).with_simnorm_groups(4)
@@ -189,14 +161,7 @@ fn latent_device_transfer_f16_frozen_wm_offline_grounding_and_dyna_resize() {
                 m,
                 new_ac(ac_c, 9102),
                 sp3.clone(),
-                OmniRlTrainConfig::sota()
-                    .with_iterations(2)
-                    .with_batch_size(2)
-                    .with_imagination_horizon(2)
-                    .with_use_future_pyramid_features(use_fp)
-                    .with_sample(sample_1)
-                    .with_seed(9103)
-                    .with_device(dev),
+                rl_sota_cfg(2, 2, 2, 9103).with_use_future_pyramid_features(use_fp).with_device(dev),
                 vec![fep.clone()],
             )
             .unwrap()
@@ -210,7 +175,6 @@ fn latent_device_transfer_f16_frozen_wm_offline_grounding_and_dyna_resize() {
 #[test]
 fn validation_guards_continuous_precision_and_provenance() {
     let mut rng = Rng::seed(401);
-    let sample_1 = sample_1_det();
     // 1. Malformed ActionSpaces rejected cleanly without panicking across PolicyDist & ActorCritic.
     let cont_dist = OmniPolicyDist::Continuous {
         mean: Tensor::zeros([2, 2]),
@@ -264,8 +228,7 @@ fn validation_guards_continuous_precision_and_provenance() {
     }
     let m_c = make_tiny_model(WorldActionConfig::Continuous { dim: 2 }, 1, 0, 402);
     let ac_c = OmniActorCritic::new(OmniActorCriticConfig::for_model(m_c.config()), &mut rng).unwrap();
-    let mut e_c = OmniRolloutEngine::new(m_c, sample_1, 1).unwrap();
-    e_c.reset_frames(&[make_test_image(32, 32, 0)], Some(1)).unwrap();
+    let e_c = rollout_reset(m_c, &[make_test_image(32, 32, 0)], 1, true, 1);
     for b in bad_cont.iter().chain(&bad_disc) {
         assert!(matches!(
             ac_c.select_action(e_c.omni_model(), e_c.state(), b, true, &mut rng),
@@ -376,7 +339,7 @@ fn validation_guards_continuous_precision_and_provenance() {
     assert!(rn.update(&[-3.0e38, 3.0e38]).is_err() && rn == rn_prev);
 
     let dir = TestDir::new("omni-rl-nan-io");
-    let sp3 = ActionSpace::Discrete { names: vec!["a0".into(), "a1".into(), "a2".into()] };
+    let sp3 = disc_space(3);
     for bad_val in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         let m = OmniActorCritic::new(
             OmniActorCriticConfig {
@@ -483,9 +446,8 @@ fn validation_guards_continuous_precision_and_provenance() {
         make_tiny_model(WorldActionConfig::Discrete { num_actions: 3 }, 2, 8, 601),
         make_tiny_model(WorldActionConfig::Discrete { num_actions: 3 }, 2, 8, 602),
     );
-    let frames = vec![make_test_image(32, 32, 1), make_test_image(32, 32, 7)];
-    let mut ea = OmniRolloutEngine::new(ma.clone_weights().unwrap(), sample_1, 1).unwrap();
-    ea.reset_frames(&frames, Some(1)).unwrap();
+    let frames = test_images(32, 32, &[1, 7]);
+    let ea = rollout_reset(ma.clone_weights().unwrap(), &frames, 1, true, 1);
     let sa = ea.fork_state();
     assert_close(
         extract_rl_features_from_state(&mb, &sa).unwrap().as_tensor(),
@@ -515,7 +477,7 @@ fn validation_guards_continuous_precision_and_provenance() {
         1e-5,
         "mut ctx",
     );
-    let mut ba = BatchedOmniRolloutEngine::new(ma, sample_1, 2, 1).unwrap();
+    let mut ba = batched_eng(ma, 2, 1, true, 1);
     ba.reset_broadcast(&frames, &[], Some(1)).unwrap();
     let bsa = ba.fork_state();
     {

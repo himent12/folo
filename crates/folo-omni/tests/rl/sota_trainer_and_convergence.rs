@@ -13,27 +13,25 @@ use folo_world::{PlannerConfig, SymlogTwoHot, WorldActionConfig};
 
 use folo_omni::rl::{OmniRlFeatureMode, expected_q_actor_loss, extract_rl_features_from_ctx_mode};
 use folo_omni::{
-    FoloOmniModel, OmniActorCritic, OmniActorCriticConfig, OmniPlannerConfig, OmniRlEpisode,
-    OmniRlTrainConfig, OmniRlTrainer, OmniRolloutEngine,
+    OmniActorCritic, OmniActorCriticConfig, OmniPlannerConfig, OmniRlEpisode, OmniRlTrainConfig,
+    OmniRlTrainer,
 };
 
 use super::{
-    disc_space, make_arena_world_ds, make_drive_ds, neural_obj, new_ac, perturb_zero_inits, sample_1_det,
-    set_critic_bias_ends, small_sota_ac_cfg, synthetic_ctx, tiny_arena_model_cfg, tiny_disc_cfg,
-    wire_reward_favors_action_2, with_named_params,
+    disc_space, make_arena_world_ds, make_drive_ds, neural_obj, new_ac, new_model, new_perturbed_model,
+    rl_cfg, rl_sota_cfg, rollout_reset, set_critic_bias_ends, small_sota_ac_cfg, synthetic_ctx,
+    tiny_arena_model_cfg, tiny_disc_cfg, wire_reward_favors_action_2, zero_params,
 };
 
 #[test]
 fn sota_trainer_discrete_continuous_curiosity_per_and_mpc_distillation() {
-    let sample_1 = sample_1_det();
     // 1. SOTA discrete trainer (GeoSpatial + SimNorm + Q-Critic + PPO + Curiosity + PER + FuturePyramid) on CPU & GPU AMP.
     let dir = TestDir::new("omni-rl-sota-arena");
     let ds = make_arena_world_ds(&dir, 4, 10, false, 901);
     for dev in super::devices() {
         let amp = !dev.is_cpu();
         let mcfg = tiny_arena_model_cfg(2, 0);
-        let mut rng = Rng::seed(902);
-        let model = crate::common::perturbed_model(mcfg.clone(), &mut rng);
+        let model = new_perturbed_model(mcfg.clone(), 902);
         let ac_cfg = small_sota_ac_cfg(&mcfg, 32, 2, 2, 31);
         let train_cfg = super::arena_training(OmniRlTrainConfig::sota())
             .with_iterations(4)
@@ -65,9 +63,8 @@ fn sota_trainer_discrete_continuous_curiosity_per_and_mpc_distillation() {
                 1
             );
             let (wm, ac) = tr.into_parts();
-            let mut eng = OmniRolloutEngine::new(wm, sample_1, 1).unwrap();
             let r = env.reset(55);
-            eng.reset_frames(&[r.frame.clone(), r.frame], Some(1)).unwrap();
+            let eng = rollout_reset(wm, &[r.frame.clone(), r.frame], 1, true, 1);
             assert!(
                 matches!(ac.select_action(eng.omni_model(), eng.state(), &env.action_space(), true, &mut Rng::seed(2)).unwrap(), Action::Discrete(i) if i < 9)
             );
@@ -78,26 +75,13 @@ fn sota_trainer_discrete_continuous_curiosity_per_and_mpc_distillation() {
     let cdir = TestDir::new("omni-rl-sota-cont");
     let loaded = make_drive_ds(&cdir, 951);
     let cmcfg = super::drive_config(&loaded.train);
-    let cm = FoloOmniModel::new(cmcfg.clone(), &mut Rng::seed(952)).unwrap();
-    perturb_zero_inits(&cm, &mut Rng::seed(953));
+    let cm = new_perturbed_model(cmcfg.clone(), 952);
     let cac = small_sota_ac_cfg(&cmcfg, 32, 2, 2, 21);
     assert!(
         !cac.use_q_critic && cac.feature_mode == OmniRlFeatureMode::GeoSpatial && cac.simnorm_groups == 8
     );
-    let crep = OmniRlTrainer::new(
-        cm,
-        cac,
-        OmniRlTrainConfig::sota()
-            .with_iterations(3)
-            .with_batch_size(2)
-            .with_imagination_horizon(2)
-            .with_sample(sample_1)
-            .with_seed(954),
-        &loaded.train,
-    )
-    .unwrap()
-    .train()
-    .unwrap();
+    let crep =
+        OmniRlTrainer::new(cm, cac, rl_sota_cfg(3, 2, 2, 954), &loaded.train).unwrap().train().unwrap();
     assert!(
         crep.iterations_completed == 3
             && crep.actor_steps >= 6
@@ -107,27 +91,18 @@ fn sota_trainer_discrete_continuous_curiosity_per_and_mpc_distillation() {
 
     // 3. Epistemic curiosity + PER focus high-surprise states.
     let mcfg3 = tiny_disc_cfg([32, 32], 2, 1, 3).with_class_names(vec!["a".into(), "b".into()]);
-    let m3 = FoloOmniModel::new(mcfg3.clone(), &mut Rng::seed(1101)).unwrap();
-    with_named_params(&m3, |n, p| {
-        if n.contains("reward_done_head.reward_out.") {
-            p.copy_from(&Tensor::zeros(p.dims())).unwrap();
-        }
-    });
+    let m3 = new_model(mcfg3.clone(), 1101);
+    zero_params(&m3, |n| n.contains("reward_done_head.reward_out."));
     let ep_a = super::unrewarded_episode(0.0, [0, 1, 2]);
     let ep_b =
         OmniRlEpisode { frames: vec![0.8; 4 * 3 * 32 * 32], actions_discrete: vec![2, 1, 0], ..ep_a.clone() };
     let sp3 = disc_space(3);
     let ac3 = new_ac(small_sota_ac_cfg(&mcfg3, 24, 1, 2, 21).with_simnorm_groups(4), 1102);
     set_critic_bias_ends(ac3.active_critics_module(), 21, 4.0, true);
-    let bcfg = OmniRlTrainConfig::default()
-        .with_iterations(2)
-        .with_batch_size(4)
-        .with_imagination_horizon(1)
+    let bcfg = rl_cfg(2, 4, 1, 1103)
         .with_td_lambda(0.0, 0.0)
         .with_offline_critic_weight(0.0)
-        .with_prioritized_replay_alpha(0.6)
-        .with_sample(sample_1)
-        .with_seed(1103);
+        .with_prioritized_replay_alpha(0.6);
     assert!(
         OmniRlTrainer::from_episodes(
             m3.clone_weights().unwrap(),
@@ -153,7 +128,7 @@ fn sota_trainer_discrete_continuous_curiosity_per_and_mpc_distillation() {
 
     // 4. MPC expert distillation steers GeoSpatial Q-actor decisively to Action 2 (> 75%).
     let mcfg4 = tiny_disc_cfg([32, 32], 2, 1, 4).with_class_names(vec!["a".into(), "b".into()]);
-    let m4 = FoloOmniModel::new(mcfg4.clone(), &mut Rng::seed(1201)).unwrap();
+    let m4 = new_model(mcfg4.clone(), 1201);
     wire_reward_favors_action_2(&m4);
     let ep4 = super::unrewarded_episode(0.2, [0, 1, 3]);
     let sp4 = disc_space(4);
@@ -163,16 +138,11 @@ fn sota_trainer_discrete_continuous_curiosity_per_and_mpc_distillation() {
         m4,
         ac4,
         sp4.clone(),
-        OmniRlTrainConfig::sota()
-            .with_iterations(8)
-            .with_batch_size(4)
-            .with_imagination_horizon(1)
+        rl_sota_cfg(8, 4, 1, 1203)
             .with_lrs(3e-2, 3e-2)
             .with_offline_critic_weight(0.0)
             .with_mpc_distill(2.0, 1, pcfg4)
-            .with_mpc_distill_batch_size(2)
-            .with_sample(sample_1)
-            .with_seed(1203),
+            .with_mpc_distill_batch_size(2),
         vec![ep4],
     )
     .unwrap();

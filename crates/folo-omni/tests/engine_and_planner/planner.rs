@@ -1,30 +1,16 @@
 //! Tests for `ObjectAwareBranchScorer`, zero-shot goal switching, all 4 `OmniPlanner` strategies
-//! (`Exhaustive`, `BeamSearch`, `Cem`, `Mppi`) + `WorldValueHead` bootstrapping, object-only
-//! reward skipping, and GPU `emit_future` plan key isolation.
+//! + `WorldValueHead` bootstrapping, object-only reward skipping, and GPU `emit_future` key isolation.
 
 use folo_api::{OmniAxis, OmniPlanObjective};
 use folo_core::rng::Rng;
 use folo_core::{DType, Tensor, no_grad};
 use folo_data::world::ActionSpace;
 use folo_nn::Module;
-use folo_vision::boxes::Xyxy;
-use folo_vision::nms::{Detection, NmsConfig};
-use folo_world::{
-    OdeSolver, PlannerConfig, SampleConfig, WorldActionConfig, WorldValueHead, WorldValueHeadConfig,
-};
+use folo_world::{PlannerConfig, WorldActionConfig, WorldValueHead, WorldValueHeadConfig};
 
-use folo_omni::{
-    BatchedOmniRolloutEngine, ObjectAwareBranchScorer, OmniPlanner, OmniPlannerConfig, OmniRolloutEngine,
-};
+use folo_omni::{ObjectAwareBranchScorer, OmniPlanner, OmniPlannerConfig};
 
-use super::{
-    clone_eval_on, cont_space, disc_space, gpu, gpu_plan_lock, make_test_image, make_tiny_model, neural_obj,
-    sample_euler, tiny_disc_cfg, with_named_params,
-};
-
-fn det(class: u32, score: f32, cx: f32, cy: f32, half: f32) -> Detection {
-    Detection { bbox: Xyxy { x1: cx - half, y1: cy - half, x2: cx + half, y2: cy + half }, score, class }
-}
+use super::*;
 
 #[test]
 fn object_aware_branch_scorer_analytical_and_validation() {
@@ -34,14 +20,17 @@ fn object_aware_branch_scorer_analytical_and_validation() {
     let s_nr =
         ObjectAwareBranchScorer::new(vec![OmniPlanObjective::NeuralReward { weight: 2.5 }], &classes, 3)
             .unwrap();
-    assert!(!s_nr.needs_detections() && s_nr.uses_neural_reward());
-    assert!((s_nr.score_branch(&[], hw, 3.0).unwrap() - 7.5).abs() < 1e-12);
+    assert!(
+        !s_nr.needs_detections()
+            && s_nr.uses_neural_reward()
+            && (s_nr.score_branch(&[], hw, 3.0).unwrap() - 7.5).abs() < 1e-12
+    );
 
     let dets = vec![
-        det(0, 0.4, 90.0, 90.0, 2.0),
-        det(0, 0.9, 20.0, 20.0, 2.0),
-        det(1, 0.8, 80.0, 80.0, 2.0),
-        det(1, 0.7, 50.0, 60.0, 2.0),
+        det_center(0, 0.4, 90.0, 90.0, 2.0),
+        det_center(0, 0.9, 20.0, 20.0, 2.0),
+        det_center(1, 0.8, 80.0, 80.0, 2.0),
+        det_center(1, 0.7, 50.0, 60.0, 2.0),
     ];
     let s_app = ObjectAwareBranchScorer::new(
         vec![OmniPlanObjective::Approach {
@@ -58,13 +47,13 @@ fn object_aware_branch_scorer_analytical_and_validation() {
         (s_app.score_branch(&dets, hw, 0.0).unwrap() - 4.0 * (1.0 - 0.5 / std::f64::consts::SQRT_2)).abs()
             < 1e-12
     );
-    assert_eq!(s_app.score_branch(&[det(0, 0.9, 20.0, 20.0, 2.0)], hw, 0.0).unwrap(), 0.0);
+    assert_eq!(s_app.score_branch(&[det_center(0, 0.9, 20.0, 20.0, 2.0)], hw, 0.0).unwrap(), 0.0);
 
     let dets_avoid = vec![
-        det(0, 0.9, 50.0, 50.0, 2.0),
-        det(2, 0.8, 60.0, 50.0, 2.0),
-        det(2, 0.7, 50.0, 75.0, 2.0),
-        det(2, 0.9, 95.0, 95.0, 2.0),
+        det_center(0, 0.9, 50.0, 50.0, 2.0),
+        det_center(2, 0.8, 60.0, 50.0, 2.0),
+        det_center(2, 0.7, 50.0, 75.0, 2.0),
+        det_center(2, 0.9, 95.0, 95.0, 2.0),
     ];
     let s_avoid = ObjectAwareBranchScorer::new(
         vec![OmniPlanObjective::Avoid {
@@ -79,7 +68,7 @@ fn object_aware_branch_scorer_analytical_and_validation() {
     .unwrap();
     assert!((s_avoid.score_branch(&dets_avoid, hw, 0.0).unwrap() - (-6.5)).abs() < 1e-12);
 
-    let dets_align = vec![det(0, 0.9, 20.0, 80.0, 2.0), det(1, 0.9, 50.0, 70.0, 2.0)];
+    let dets_align = vec![det_center(0, 0.9, 20.0, 80.0, 2.0), det_center(1, 0.9, 50.0, 70.0, 2.0)];
     let s_ax = ObjectAwareBranchScorer::new(
         vec![
             OmniPlanObjective::AlignAxis {
@@ -108,7 +97,7 @@ fn object_aware_branch_scorer_analytical_and_validation() {
     )
     .unwrap();
     assert!((s_vis.score_branch(&dets_align, hw, 0.0).unwrap() - 1.75).abs() < 1e-12);
-    assert_eq!(s_vis.score_branch(&[det(0, 0.9, 20.0, 20.0, 2.0)], hw, 0.0).unwrap(), 0.0);
+    assert_eq!(s_vis.score_branch(&[det_center(0, 0.9, 20.0, 20.0, 2.0)], hw, 0.0).unwrap(), 0.0);
 
     for bad in [
         OmniPlanObjective::KeepVisible { class_name: "unknown".into(), bonus: 1.0 },
@@ -126,13 +115,12 @@ fn object_aware_branch_scorer_analytical_and_validation() {
 
 #[test]
 fn omni_planner_zero_shot_goal_switching_and_object_only_skip() {
-    // 1. Switching Approach -> Avoid on the exact same model flips the optimal action.
     let mut rng = Rng::seed(701);
     let cfg = tiny_disc_cfg([32, 32], 2, 2, 4)
         .with_class_names(vec!["actor".into(), "target".into()])
         .with_reward_done(true)
         .with_object_prior(true);
-    let model = crate::common::perturbed_model(cfg, &mut rng);
+    let model = perturbed_model(cfg, &mut rng);
     with_named_params(&model, |name, p| {
         if name.contains("detect_head.cls.p3.out.bias") {
             p.copy_from(&Tensor::from_slice(&[0.9f32, 0.9], [2]).unwrap()).unwrap();
@@ -143,9 +131,8 @@ fn omni_planner_zero_shot_goal_switching_and_object_only_skip() {
         }
     });
     model.eval();
-    let frames = [make_test_image(32, 32, 1), make_test_image(32, 32, 2)];
+    let frames = test_images(32, 32, &[1, 2]);
     let sample_cfg = sample_euler(1, true);
-    let nms = NmsConfig { conf: 0.15, iou: 0.5, ..NmsConfig::default() };
     let mut planner = OmniPlanner::new(
         model,
         sample_cfg,
@@ -158,7 +145,7 @@ fn omni_planner_zero_shot_goal_switching_and_object_only_skip() {
                 weight: 10.0,
             }],
         )
-        .with_nms(nms),
+        .with_nms(nms_conf_iou(0.15, 0.5)),
     )
     .unwrap();
     let plan_app = planner.plan_from_context_frames(&frames).unwrap();
@@ -173,7 +160,6 @@ fn omni_planner_zero_shot_goal_switching_and_object_only_skip() {
         .unwrap();
     assert_ne!(plan_app.best_action, planner.plan_from_context_frames(&frames).unwrap().best_action);
 
-    // 2. Object-only objective skips extreme neural reward logit (`symexp(100) = inf`), while NeuralReward fails cleanly.
     let m2 = make_tiny_model(WorldActionConfig::Discrete { num_actions: 3 }, 2, 0, false, 840);
     with_named_params(&m2, |name, p| {
         if name.ends_with("reward_done_head.reward_out.weight") {
@@ -183,11 +169,10 @@ fn omni_planner_zero_shot_goal_switching_and_object_only_skip() {
         }
     });
     m2.eval();
-    let space3 = ActionSpace::Discrete { names: vec!["left".into(), "stay".into(), "right".into()] };
     let mut pl2 = OmniPlanner::new(
         m2,
         sample_cfg,
-        space3,
+        ActionSpace::Discrete { names: vec!["left".into(), "stay".into(), "right".into()] },
         OmniPlannerConfig::new(
             PlannerConfig::exhaustive(1).with_survival_weighting(true),
             vec![OmniPlanObjective::Approach {
@@ -196,7 +181,7 @@ fn omni_planner_zero_shot_goal_switching_and_object_only_skip() {
                 weight: 5.0,
             }],
         )
-        .with_nms(NmsConfig { conf: 0.05, ..NmsConfig::default() }),
+        .with_nms(nms_conf(0.05)),
     )
     .unwrap();
     let r = pl2.plan_from_context_frames(&frames).unwrap();
@@ -208,10 +193,10 @@ fn omni_planner_zero_shot_goal_switching_and_object_only_skip() {
 #[test]
 fn omni_planner_all_four_strategies_value_head_and_gpu_key_isolation() {
     let model = make_tiny_model(WorldActionConfig::Discrete { num_actions: 3 }, 2, 8, false, 801);
-    let frames = [make_test_image(32, 32, 21), make_test_image(32, 32, 22)];
-    let sample_cfg = SampleConfig::new(OdeSolver::Euler, 1).with_deterministic_init(true);
+    let frames = test_images(32, 32, &[21, 22]);
+    let sample_cfg = sample_euler(1, true);
     let space = ActionSpace::Discrete { names: vec!["left".into(), "stay".into(), "right".into()] };
-    let nms = NmsConfig { conf: 0.05, ..NmsConfig::default() };
+    let nms = nms_conf(0.05);
     let objectives = vec![
         OmniPlanObjective::NeuralReward { weight: 1.0 },
         OmniPlanObjective::Approach {
@@ -249,39 +234,33 @@ fn omni_planner_all_four_strategies_value_head_and_gpu_key_isolation() {
         if idx == 0 {
             exhaustive_ret = res1.expected_return;
         } else {
-            assert!(pl.warm_start_sequence().is_some());
-            assert!(pl.plan_from_context_frames(&frames).unwrap().expected_return <= exhaustive_ret + 1e-4);
+            assert!(
+                pl.warm_start_sequence().is_some()
+                    && pl.plan_from_context_frames(&frames).unwrap().expected_return <= exhaustive_ret + 1e-4
+            );
         }
     }
 
-    // Chunked BeamSearch matches in-place BeamSearch under Shared CRN
     let beam_cfg = OmniPlannerConfig::new(PlannerConfig::beam_search(2, 2).with_seed(19), objectives.clone())
         .with_nms(nms.clone());
-    let mut b_fast =
-        OmniPlanner::new(model.clone_weights().unwrap(), sample_cfg, space.clone(), beam_cfg.clone())
-            .unwrap();
-    let mut b_chunk = OmniPlanner::from_engine(
-        BatchedOmniRolloutEngine::new(model.clone_weights().unwrap(), sample_cfg, 2, 19).unwrap(),
-        space.clone(),
-        beam_cfg,
-    )
-    .unwrap();
-    let (rf, rc) = (
-        b_fast.plan_from_context_frames(&frames).unwrap(),
-        b_chunk.plan_from_context_frames(&frames).unwrap(),
-    );
+    let rf = OmniPlanner::new(model.clone_weights().unwrap(), sample_cfg, space.clone(), beam_cfg.clone())
+        .unwrap()
+        .plan_from_context_frames(&frames)
+        .unwrap();
+    let rc = planner_eng(model.clone_weights().unwrap(), 2, 1, true, 19, space.clone(), beam_cfg)
+        .plan_from_context_frames(&frames)
+        .unwrap();
     assert!(
         rf.action_sequence == rc.action_sequence && (rf.expected_return - rc.expected_return).abs() < 1e-5
     );
 
-    // Continuous CEM & MPPI on pure NeuralReward fast path
     let cont_model = make_tiny_model(WorldActionConfig::Continuous { dim: 2 }, 2, 0, false, 805);
-    let cont_space = cont_space(2, -1.0, 1.0);
+    let cont_sp = cont_space(2, -1.0, 1.0);
     for pcfg in [PlannerConfig::cem(2, 6, 3, 2).with_seed(23), PlannerConfig::mppi(2, 6, 1.0).with_seed(23)] {
         let mut pl = OmniPlanner::new(
             cont_model.clone_weights().unwrap(),
             sample_cfg,
-            cont_space.clone(),
+            cont_sp.clone(),
             OmniPlannerConfig::new(pcfg, neural_obj()),
         )
         .unwrap();
@@ -291,7 +270,6 @@ fn omni_planner_all_four_strategies_value_head_and_gpu_key_isolation() {
         );
     }
 
-    // Analytical WorldValueHead terminal bootstrapping
     let vh = WorldValueHead::new(WorldValueHeadConfig::new(3), &mut Rng::seed(811)).unwrap();
     vh.eval();
     let (gamma, vw) = (0.9f32, 0.75f32);
@@ -300,8 +278,7 @@ fn omni_planner_all_four_strategies_value_head_and_gpu_key_isolation() {
         neural_obj(),
     )
     .with_value_weight(vw);
-    let mut single = OmniRolloutEngine::new(model.clone_weights().unwrap(), sample_cfg, 41).unwrap();
-    single.reset_frames(&frames, Some(41)).unwrap();
+    let mut single = rollout_reset(model.clone_weights().unwrap(), &frames, 1, true, 41);
     let root_state = single.fork_state();
     let res_plain =
         OmniPlanner::new(model.clone_weights().unwrap(), sample_cfg, space.clone(), base_cfg.clone())
@@ -330,7 +307,6 @@ fn omni_planner_all_four_strategies_value_head_and_gpu_key_isolation() {
         assert!((res_vh.expected_return - res_plain.expected_return).abs() > 1e-5);
     }
 
-    // GPU BeamSearch + ValueHead parity & replays + alternating emit_future plan key isolation
     let Some(dev) = gpu() else { return };
     let _gpu_guard = gpu_plan_lock();
     let mut gpu_vh = WorldValueHead::new(WorldValueHeadConfig::new(3), &mut Rng::seed(811)).unwrap();
@@ -348,13 +324,14 @@ fn omni_planner_all_four_strategies_value_head_and_gpu_key_isolation() {
             .unwrap()
             .with_value_head(gpu_vh)
             .unwrap();
-    let g_res = g_beam.plan_from_context_frames(&frames).unwrap();
-    assert!((g_res.expected_return - c_res.expected_return).abs() < 5e-2);
+    assert!(
+        (g_beam.plan_from_context_frames(&frames).unwrap().expected_return - c_res.expected_return).abs()
+            < 5e-2
+    );
     let _ = g_beam.plan_from_context_frames(&frames).unwrap();
     assert_eq!(g_beam.engine().plan_replays(), 2, "refusal={:?}", g_beam.engine().plan_refusal());
 
-    // Alternating emit_future=false <-> emit_future=true plan key isolation & eager parity
-    let neural = vec![OmniPlanObjective::NeuralReward { weight: 1.0 }];
+    let neural = neural_obj();
     let approach = vec![OmniPlanObjective::Approach {
         actor_class: "actor".into(),
         target_class: "target".into(),
@@ -384,9 +361,9 @@ fn omni_planner_all_four_strategies_value_head_and_gpu_key_isolation() {
                 planned.plan_from_context_frames(&frames).unwrap(),
                 eager.plan_from_context_frames(&frames).unwrap(),
             );
-            assert_eq!(planned.engine().state().last_future.is_some(), want_fp);
             assert!(
-                p.action_sequence == e.action_sequence
+                planned.engine().state().last_future.is_some() == want_fp
+                    && p.action_sequence == e.action_sequence
                     && (p.expected_return - e.expected_return).abs() < 1e-4
             );
         }

@@ -9,8 +9,8 @@ use folo_omni::{OmniObjective, OmniObjectiveConfig};
 
 use crate::common::{assert_bits_eq, tiny_disc_cfg};
 use crate::{
-    assert_grad_nonzero, find_param, joint_step_opt, mk_box, new_model, perturb_zero_inits,
-    tiny_arena_model_cfg,
+    assert_grad_nonzero, assert_param_grads_nonzero, clean_obj_cfg, find_param, joint_step_opt, mk_box,
+    new_model, perturb_zero_inits, tiny_arena_model_cfg, zero_aux_obj_cfg,
 };
 
 #[test]
@@ -43,14 +43,12 @@ fn causal_priors_high_t_calibration_and_context_corrupt_have_zero_x1_leakage() {
             t_zero_prob: 0.0,
             logit_mean: 3.0,
             logit_std: 0.01,
-            context_noise_prob: 0.0,
-            cfg_drop_prob: 0.0,
             det_loss_weight: 0.0,
             future_feat_weight: 0.25,
             future_det_weight: 0.5,
             temporal_corrupt_prob: 0.5,
             temporal_det_weight,
-            ..OmniObjectiveConfig::default()
+            ..clean_obj_cfg()
         })
         .unwrap();
         let (la, lb) = (step(&obj, &x1_a, 704), step(&obj, &x1_b, 704));
@@ -61,13 +59,16 @@ fn causal_priors_high_t_calibration_and_context_corrupt_have_zero_x1_leakage() {
         }
         prev_bits = Some(la.future_det.to_bits());
         let grads = la.total.backward().unwrap();
-        for name in [
-            "future_adapter.proj3.conv.weight",
-            "future_adapter.down4.conv.weight",
-            "future_adapter.down5.conv.weight",
-        ] {
-            assert_grad_nonzero(&grads, &find_param(&model, name), 1e-7, name);
-        }
+        assert_param_grads_nonzero(
+            &model,
+            &grads,
+            &[
+                "future_adapter.proj3.conv.weight",
+                "future_adapter.down4.conv.weight",
+                "future_adapter.down5.conv.weight",
+            ],
+            1e-7,
+        );
     }
 
     // 2. Causal temporal_prior across t_zero_prob in {0.0, 1.0} and context_corrupt_prob in {0.0, 0.5, 1.0}:
@@ -79,14 +80,12 @@ fn causal_priors_high_t_calibration_and_context_corrupt_have_zero_x1_leakage() {
                 t_zero_prob,
                 logit_mean: 0.0,
                 logit_std: 1.0,
-                context_noise_prob: 0.0,
-                cfg_drop_prob: 0.0,
                 future_feat_weight: 0.25,
                 future_det_weight: 0.25,
                 temporal_corrupt_prob: 1.0,
                 context_corrupt_prob: ctx_corr,
                 temporal_det_weight: temp_w,
-                ..OmniObjectiveConfig::default()
+                ..clean_obj_cfg()
             })
             .unwrap()
         };
@@ -136,15 +135,10 @@ fn self_perceptual_loss_isolation_and_prior_grad_scale_exactness() {
     let mk_p = |det_w: f32, perc_w: f32| {
         OmniObjective::new(OmniObjectiveConfig {
             t_zero_prob: 0.5,
-            context_noise_prob: 0.0,
-            cfg_drop_prob: 0.0,
             obj_flow_weight: 0.0,
             det_loss_weight: det_w,
-            future_feat_weight: 0.0,
-            future_det_weight: 0.0,
-            temporal_det_weight: 0.0,
             perceptual_loss_weight: perc_w,
-            ..OmniObjectiveConfig::default()
+            ..zero_aux_obj_cfg()
         })
         .unwrap()
     };
@@ -287,15 +281,9 @@ fn self_perceptual_loss_isolation_and_prior_grad_scale_exactness() {
     let run_alpha = |alpha: f32| {
         let obj = OmniObjective::new(OmniObjectiveConfig {
             t_zero_prob: 1.0,
-            context_noise_prob: 0.0,
-            cfg_drop_prob: 0.0,
             obj_flow_weight: 0.0,
-            det_loss_weight: 0.0,
-            future_feat_weight: 0.0,
-            future_det_weight: 0.0,
-            temporal_det_weight: 0.0,
             prior_grad_scale: alpha,
-            ..OmniObjectiveConfig::default()
+            ..zero_aux_obj_cfg()
         })
         .unwrap();
         let l = joint_step_opt(&obj, &op_model, None, &x1, &ctx, &act, None, None, 5).unwrap();

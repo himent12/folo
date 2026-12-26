@@ -8,32 +8,22 @@
 //!    `feature_style_jitter_prob > 0`, `o2o_head = true`) verifies finite loss, non-zero P2 grads,
 //!    and checkpoint save/resume roundtrip.
 
-use std::collections::HashMap;
-
 use folo_core::Tensor;
 use folo_core::rng::Rng;
 use folo_nn::Module;
 use folo_test_support::TestDir;
 use folo_vision::model::v2::{FoloV2Config, FoloV2Model};
-use folo_world::{OdeSolver, WorldActionConfig};
+use folo_world::WorldActionConfig;
 
 use folo_omni::{
-    FoloOmniModel, OmniDiagnoseConfig, OmniModelConfig, OmniObjective, OmniObjectiveConfig, OmniScale,
-    OmniTrainer, OmniWeightsMeta, diagnose_omni_vision_dataset, inspect_omni_checkpoint, save_omni_weights,
-    transfer_from_world_or_vision,
+    OmniDiagnoseConfig, OmniModelConfig, OmniObjective, OmniObjectiveConfig, OmniScale, OmniTrainer,
+    diagnose_omni_vision_dataset, inspect_omni_checkpoint, transfer_from_world_or_vision,
 };
 
 use super::{
-    assert_grad_nonzero, joint_cfg, make_arena_world_ds, make_tiny_vision_ds, new_vision_tr, new_world_tr,
-    tiny_arena_model_cfg, vision_cfg,
+    assert_grad_nonzero, joint_cfg, make_arena_world_ds, make_tiny_vision_ds, new_model, new_vision_tr,
+    new_world_tr, save_omni_euler, tensor_bits_map, tiny_arena_model_cfg, vision_cfg,
 };
-
-fn tensor_bits_map(m: &FoloOmniModel) -> HashMap<String, Vec<u32>> {
-    m.named_tensors()
-        .into_iter()
-        .map(|nt| (nt.name, nt.tensor.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect()))
-        .collect()
-}
 
 fn is_p2_only_tensor(name: &str) -> bool {
     name.starts_with("neck.out2_proj.")
@@ -51,18 +41,12 @@ fn p2_head_transfer_from_omni_and_vision_v2() {
     //    EVERY non-P2 tensor (`encoder`, `neck.{td4..out5}`, `detect_head.*.{p3..p5}`, `dynamics`,
     //    `object_prior`, `future_adapter`, `predictive_gate`) must load; ONLY P2 tensors skip.
     let src_cfg = tiny_arena_model_cfg(2, 8).with_o2o_head(true).with_iou_head(true);
-    let src_model = FoloOmniModel::new(src_cfg.clone(), &mut Rng::seed(4101)).unwrap();
+    let src_model = new_model(src_cfg.clone(), 4101);
     let src_path = dir.path().join("omni_no_p2.folo");
-    save_omni_weights(
-        &src_path,
-        &src_model,
-        &OmniWeightsMeta::new(src_cfg.clone(), OdeSolver::Euler, 1, None).unwrap(),
-        None,
-    )
-    .unwrap();
+    save_omni_euler(&src_path, &src_model, 1);
 
     let dst_cfg = src_cfg.with_p2_head(true);
-    let dst_model = FoloOmniModel::new(dst_cfg, &mut Rng::seed(4102)).unwrap();
+    let dst_model = new_model(dst_cfg, 4102);
     let dst_before = tensor_bits_map(&dst_model);
     let src_bits = tensor_bits_map(&src_model);
 
@@ -86,14 +70,8 @@ fn p2_head_transfer_from_omni_and_vision_v2() {
     // 1b. Reverse transfer (`p2_head = true` -> `p2_head = false`): every tensor on the `p2_head = false`
     //     destination must load bit-exact with zero skipped destination tensors.
     let p2_src_path = dir.path().join("omni_with_p2.folo");
-    save_omni_weights(
-        &p2_src_path,
-        &dst_model,
-        &OmniWeightsMeta::new(dst_model.config().clone(), OdeSolver::Euler, 1, None).unwrap(),
-        None,
-    )
-    .unwrap();
-    let rev_dst = FoloOmniModel::new(src_model.config().clone(), &mut Rng::seed(4103)).unwrap();
+    save_omni_euler(&p2_src_path, &dst_model, 1);
+    let rev_dst = new_model(src_model.config().clone(), 4103);
     let rev_rep = transfer_from_world_or_vision(&rev_dst, &p2_src_path).unwrap();
     assert_eq!(rev_rep.source_task, "omni");
     assert_eq!(rev_rep.loaded, src_bits.len());
@@ -115,7 +93,7 @@ fn p2_head_transfer_from_omni_and_vision_v2() {
     let nano_p2_cfg =
         OmniModelConfig::new(OmniScale::Nano, [32, 32], 4, 2, WorldActionConfig::Discrete { num_actions: 4 })
             .with_p2_head(true);
-    let nano_p2 = FoloOmniModel::new(nano_p2_cfg, &mut Rng::seed(4111)).unwrap();
+    let nano_p2 = new_model(nano_p2_cfg, 4111);
     let nano_before = tensor_bits_map(&nano_p2);
     let v2_rep = transfer_from_world_or_vision(&nano_p2, &v2_path).unwrap();
     assert_eq!(v2_rep.source_task, "detect");
@@ -144,7 +122,7 @@ fn p2_head_transfer_from_omni_and_vision_v2() {
     //     while loading `neck.out2_*`, `detect_head.cls.p2.*`, `detect_head.box.p2.conv*`, and all
     //     other tensors bit-exact.
     let p2_m2_cfg = dst_model.config().clone().with_dfl_margin(2);
-    let p2_m2 = FoloOmniModel::new(p2_m2_cfg, &mut Rng::seed(4104)).unwrap();
+    let p2_m2 = new_model(p2_m2_cfg, 4104);
     let p2_m2_before = tensor_bits_map(&p2_m2);
     let m2_rep = transfer_from_world_or_vision(&p2_m2, &p2_src_path).unwrap();
     assert_eq!(m2_rep.source_task, "omni");
@@ -183,8 +161,7 @@ fn p2_head_transfer_from_omni_and_vision_v2() {
 
     // 2b. `folo-vision` v2 (`dfl_margin = 0`) -> `omni(p2_head = true, dfl_margin = 2)`:
     //     skips `detect_head.box.{p3..p5}.{out,iou_out}.*` AND keeps all P2 tensors untouched.
-    let nano_p2_m2 =
-        FoloOmniModel::new(nano_p2.config().clone().with_dfl_margin(2), &mut Rng::seed(4112)).unwrap();
+    let nano_p2_m2 = new_model(nano_p2.config().clone().with_dfl_margin(2), 4112);
     let nano_p2_m2_before = tensor_bits_map(&nano_p2_m2);
     let v2_m2_rep = transfer_from_world_or_vision(&nano_p2_m2, &v2_path).unwrap();
     assert_eq!(v2_m2_rep.source_task, "detect");
@@ -214,7 +191,7 @@ fn p2_head_training_grads_joint_vision_only_and_resume() {
     //    `feature_style_jitter_prob = 1.0`, and `o2o_head = true` produces finite loss and
     //    non-zero grads on `out2_*` and `detect_head.{box,cls,o2o}.p2.*`.
     let mcfg = tiny_arena_model_cfg(2, 8).with_p2_head(true).with_o2o_head(true);
-    let model = FoloOmniModel::new(mcfg.clone(), &mut Rng::seed(4201)).unwrap();
+    let model = new_model(mcfg.clone(), 4201);
     let ds = make_arena_world_ds(&dir, 3, 6, true, 4202);
     let ocfg = OmniObjectiveConfig {
         subcell_weight: 0.5,
@@ -285,7 +262,7 @@ fn p2_head_training_grads_joint_vision_only_and_resume() {
     let vsum = tr_vis.run_steps(2, None, None).unwrap();
     assert_eq!(vsum.steps_completed, 2);
 
-    let diag_model = FoloOmniModel::new(vis_cfg, &mut Rng::seed(4209)).unwrap();
+    let diag_model = new_model(vis_cfg, 4209);
     diag_model.eval();
     let diag_cfg = OmniDiagnoseConfig { batch_size: 2, max_images: Some(2), ..OmniDiagnoseConfig::default() };
     let drep = diagnose_omni_vision_dataset(&diag_model, val_yds, "val", &diag_cfg).unwrap();

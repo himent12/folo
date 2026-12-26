@@ -1,7 +1,7 @@
 //! Real-world integration tests for FOLO-Omni.
 
 #[path = "../common/mod.rs"]
-mod common;
+pub mod common;
 
 mod causal_autonomous;
 mod detect_tta;

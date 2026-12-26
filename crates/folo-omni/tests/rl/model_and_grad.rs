@@ -15,22 +15,22 @@ use folo_omni::rl::{
     extract_rl_features_from_future_mode, extract_rl_features_from_state_mode, simnorm,
 };
 use folo_omni::{
-    BatchedOmniRolloutEngine, FoloOmniModel, FuturePyramid, OMNI_RL_FAMILY, OMNI_RL_TASK, OmniActorCritic,
-    OmniActorCriticConfig, OmniActorCriticMeta, OmniCriticAgg, OmniRolloutEngine, ReturnNormalizer,
-    compute_imagination_lambda_returns, compute_survival_weights, extract_rl_features_from_batched_state,
-    extract_rl_features_from_ctx, extract_rl_features_from_future, extract_rl_features_from_state,
-    inspect_omni_actor_critic_meta, load_omni_actor_critic, load_omni_actor_critic_from_bytes,
-    omni_rl_task_kind, save_omni_actor_critic, write_omni_actor_critic_to_bytes,
+    FuturePyramid, OMNI_RL_FAMILY, OMNI_RL_TASK, OmniActorCritic, OmniActorCriticConfig, OmniActorCriticMeta,
+    OmniCriticAgg, ReturnNormalizer, compute_imagination_lambda_returns, compute_survival_weights,
+    extract_rl_features_from_batched_state, extract_rl_features_from_ctx, extract_rl_features_from_future,
+    extract_rl_features_from_state, inspect_omni_actor_critic_meta, load_omni_actor_critic,
+    load_omni_actor_critic_from_bytes, omni_rl_task_kind, save_omni_actor_critic,
+    write_omni_actor_critic_to_bytes,
 };
 
 use super::{
-    assert_close, check_param_grads, disc_space, gpu, make_test_image, make_tiny_model, map_err,
-    perturb_critic_out_weights, sample_1_det, small_sota_ac_cfg, synthetic_ctx, tiny_disc_cfg,
+    assert_close, batched_eng, check_param_grads, disc_space, gpu, make_tiny_model, map_err, new_ac,
+    new_model, perturb_critic_out_weights, rollout_reset, small_sota_ac_cfg, synthetic_ctx, test_images,
+    tiny_disc_cfg,
 };
 
 #[test]
 fn feature_extraction_geospatial_moments_zero_init_and_twohot_parity() {
-    let sample_1 = sample_1_det();
     // 1. LegacyPool layouts, state/ctx/future/batched parity, zero-init invariants.
     for mem_ch in [0usize, 8] {
         let model = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, mem_ch, 11);
@@ -42,8 +42,7 @@ fn feature_extraction_geospatial_moments_zero_init_and_twohot_parity() {
         let expected_dim = OmniActorCriticConfig::feature_dim_for_model(model.config());
         assert_eq!(ac_cfg.feature_dim, expected_dim);
 
-        let mut eng = OmniRolloutEngine::new(model, sample_1, 7).unwrap();
-        eng.reset_frames(&[make_test_image(32, 32, 0), make_test_image(32, 32, 1)], Some(7)).unwrap();
+        let mut eng = rollout_reset(model, &test_images(32, 32, &[0, 1]), 1, true, 7);
         let step = eng.step(&Action::Discrete(1)).unwrap();
         let st = eng.state();
         let f_st = extract_rl_features_from_state(eng.omni_model(), st).unwrap();
@@ -63,18 +62,18 @@ fn feature_extraction_geospatial_moments_zero_init_and_twohot_parity() {
             &[1, expected_dim]
         );
 
-        let mut bat = BatchedOmniRolloutEngine::new(
+        let mut bat = batched_eng(
             make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, mem_ch, 11),
-            sample_1,
             4,
+            1,
+            true,
             7,
-        )
-        .unwrap();
+        );
         bat.reset_from_rollout_state(st).unwrap();
         let f_bat = extract_rl_features_from_batched_state(bat.omni_model(), bat.state(), Some(2)).unwrap();
         assert_close(&f_bat.as_tensor().narrow(0, 0, 1).unwrap(), f_st.as_tensor(), 1e-5, 1e-5, "batched[0]");
 
-        let ac = OmniActorCritic::new(ac_cfg, &mut Rng::seed(99)).unwrap();
+        let ac = new_ac(ac_cfg, 99);
         assert!(ac.predict_value(f_st.as_tensor()).unwrap().to_vec::<f32>().unwrap()[0].abs() < 1e-6);
         assert!(
             (ac.forward_actor(f_st.as_tensor()).unwrap().entropy().unwrap().to_vec::<f32>().unwrap()[0]
@@ -160,7 +159,7 @@ fn feature_extraction_geospatial_moments_zero_init_and_twohot_parity() {
 
     for (size, nc_c, mem_ch) in [([32, 32], 1usize, 0usize), ([32, 32], 15, 8), ([64, 64], 4, 4)] {
         let mcfg = tiny_disc_cfg(size, nc_c, 2, 4).with_memory_channels(mem_ch);
-        let m = FoloOmniModel::new(mcfg.clone(), &mut Rng::seed(17 + nc_c as u64)).unwrap();
+        let m = new_model(mcfg.clone(), 17 + nc_c as u64);
         m.eval();
         let ctx_in = Tensor::randn([2, 6, size[1], size[0]], 0.0, 0.5, &mut Rng::seed(21));
         let mem = (mem_ch > 0)
@@ -474,8 +473,7 @@ fn finite_difference_grad_checks_actors_critics_geospatial_simnorm_and_expected_
 #[test]
 fn gpu_vs_cpu_parity_legacy_and_geospatial_q_critic() {
     let Some(dev) = gpu() else { return };
-    let sample_1 = sample_1_det();
-    let frames = vec![make_test_image(32, 32, 2), make_test_image(32, 32, 5)];
+    let frames = test_images(32, 32, &[2, 5]);
 
     for (act_cfg, space, sota) in [
         (WorldActionConfig::Discrete { num_actions: 4 }, disc_space(4), false),
@@ -511,12 +509,7 @@ fn gpu_vs_cpu_parity_legacy_and_geospatial_q_critic() {
         ac_gpu.to_device(dev).unwrap();
         ac_gpu.eval();
 
-        let (mut ec, mut eg) = (
-            OmniRolloutEngine::new(m_cpu, sample_1, 9).unwrap(),
-            OmniRolloutEngine::new(m_gpu, sample_1, 9).unwrap(),
-        );
-        ec.reset_frames(&frames, Some(9)).unwrap();
-        eg.reset_frames(&frames, Some(9)).unwrap();
+        let (ec, eg) = (rollout_reset(m_cpu, &frames, 1, true, 9), rollout_reset(m_gpu, &frames, 1, true, 9));
         let mode = if sota { OmniRlFeatureMode::GeoSpatial } else { OmniRlFeatureMode::LegacyPool };
         let fc = extract_rl_features_from_state_mode(ec.omni_model(), ec.state(), mode).unwrap();
         let fg = extract_rl_features_from_state_mode(eg.omni_model(), eg.state(), mode).unwrap();

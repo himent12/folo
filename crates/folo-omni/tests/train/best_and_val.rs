@@ -6,8 +6,7 @@ use std::sync::Arc;
 
 use folo_core::Device;
 use folo_data::world::{
-    FrameBox, WorldBoxSidecar, WorldDataset, WorldSynthConfig, open_world, save_world_boxes,
-    world_boxes_path, write_world_synth,
+    FrameBox, WorldBoxSidecar, WorldDataset, open_world, save_world_boxes, world_boxes_path,
 };
 use folo_nn::Module;
 use folo_nn::io::{BestState, CheckpointParts, FileKind, FileMetadata, save_checkpoint_any};
@@ -22,7 +21,7 @@ use folo_world::OdeSolver;
 use crate::{
     assert_models_bit_identical, common, corrupt_tensor_nan, joint_cfg, make_arena_train_val_ds,
     make_arena_world_ds, make_tiny_vision_ds, models_differ, new_model, new_vision_tr, new_world_tr,
-    resume_vis_cfg, tiny_arena_model_cfg, tiny_disc_cfg, vision_cfg,
+    resume_vis_cfg, tiny_arena_model_cfg, tiny_disc_cfg, vision_cfg, write_arena,
 };
 
 fn degrading_vision_cfg(epochs: u32, use_ema: bool) -> OmniTrainConfig {
@@ -442,30 +441,16 @@ fn joint_composite_metrics_are_deterministic_and_survive_resume() {
     assert_eq!(rsum.best_val_map50.map(f32::to_bits), Some(m50_1.to_bits()));
 }
 
-fn validation_arena(max_steps: u32, seed: u64) -> WorldSynthConfig {
-    WorldSynthConfig {
-        environment: "arena".into(),
-        episodes: 4,
-        val_fraction: 0.5,
-        resolution: [32, 32],
-        max_steps,
-        seed,
-        include_boxes: true,
-        ..WorldSynthConfig::default()
-    }
-}
-
 #[test]
 fn absent_or_empty_validation_boxes_only_report_psnr() {
     let mcfg = tiny_arena_model_cfg(2, 0);
-    let synth = validation_arena(4, 721);
     for remove_file in [true, false] {
         let d = TestDir::new("omni-nobox");
-        write_world_synth(&synth, d.path()).unwrap();
+        let loaded = write_arena(&d, 4, 0.5, [32, 32], 4, true, 721);
         if remove_file {
             std::fs::remove_file(world_boxes_path(d.path(), "val").unwrap()).unwrap();
         } else {
-            let mut sc: WorldBoxSidecar = open_world(d.path()).unwrap().val.load_boxes().unwrap().unwrap();
+            let mut sc: WorldBoxSidecar = loaded.val.load_boxes().unwrap().unwrap();
             for fs in sc.episodes.values_mut() {
                 fs.iter_mut().for_each(Vec::clear);
             }
@@ -588,9 +573,7 @@ fn nan_vision_validation_discards_both_metrics() {
 #[test]
 fn sparse_frame_seven_rectangular_o2o_and_sidecar_guards() {
     let sp_dir = TestDir::new("omni-sparse-ds");
-    let sp_synth = validation_arena(8, 941);
-    write_world_synth(&sp_synth, sp_dir.path()).unwrap();
-    let raw_sp = open_world(sp_dir.path()).unwrap();
+    let raw_sp = write_arena(&sp_dir, 4, 0.5, [32, 32], 8, true, 941);
     let mut sc = raw_sp.val.load_boxes().unwrap().unwrap();
     sc.episodes.get_mut(raw_sp.val.episode_id(0)).unwrap().iter_mut().for_each(Vec::clear);
     for (fi, fb) in sc.episodes.get_mut(raw_sp.val.episode_id(1)).unwrap().iter_mut().enumerate() {
@@ -623,8 +606,8 @@ fn sparse_frame_seven_rectangular_o2o_and_sidecar_guards() {
 
     for bad_cls in [false, true] {
         let bd = TestDir::new("omni-bad-val-sc");
-        write_world_synth(&sp_synth, bd.path()).unwrap();
-        let mut bsc = open_world(bd.path()).unwrap().val.load_boxes().unwrap().unwrap();
+        let raw_b = write_arena(&bd, 4, 0.5, [32, 32], 8, true, 941);
+        let mut bsc = raw_b.val.load_boxes().unwrap().unwrap();
         if bad_cls {
             bsc.classes.reverse();
         } else {

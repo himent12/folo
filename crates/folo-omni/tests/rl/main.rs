@@ -11,26 +11,21 @@ mod planner_and_cache_regressions;
 mod regressions;
 mod sota_trainer_and_convergence;
 
-pub use common::{
-    assert_close, cont_space, disc_space, gpu, make_arena_world_ds, make_test_image, map_err,
-    perturb_zero_inits, small_ac_cfg, small_sota_ac_cfg, tiny_arena_model_cfg, tiny_disc_cfg,
-    with_named_params,
-};
+pub use common::*;
 
 use folo_api::OmniPlanObjective;
-use folo_core::rng::Rng;
-use folo_core::{Device, Tensor, no_grad};
-use folo_data::world::{DoneFlag, LoadedWorldDataset, WorldSynthConfig, open_world, write_world_synth};
-use folo_data::world::{EnvConfig, Environment, WorldDataset, create_env};
+use folo_core::{Tensor, no_grad};
+use folo_data::world::{
+    DoneFlag, EnvConfig, Environment, LoadedWorldDataset, WorldDataset, WorldSynthConfig, create_env,
+    open_world, write_world_synth,
+};
 use folo_nn::Module;
-use folo_omni::{OmniModelConfig, OmniRlTrainConfig, OmniRlTrainReport, OmniScale};
+use folo_omni::{
+    FoloOmniModel, OmniModelConfig, OmniRlEpisode, OmniRlTrainConfig, OmniRlTrainReport, OmniScale,
+};
 use folo_test_support::TestDir;
 use folo_vision::nms::NmsConfig;
 use folo_world::{SampleConfig, WorldActionConfig, symlog_f32};
-
-use folo_omni::{
-    FoloOmniModel, OmniActorCritic, OmniActorCriticConfig, OmniPerceptionContext, OmniRlEpisode,
-};
 
 pub fn make_tiny_model(action: WorldActionConfig, ctx_len: usize, mem_ch: usize, seed: u64) -> FoloOmniModel {
     common::make_tiny_model(action, ctx_len, mem_ch, false, seed)
@@ -38,14 +33,6 @@ pub fn make_tiny_model(action: WorldActionConfig, ctx_len: usize, mem_ch: usize,
 
 pub fn sample_1_det() -> SampleConfig {
     common::sample_euler(1, true)
-}
-
-pub fn neural_obj() -> Vec<OmniPlanObjective> {
-    vec![OmniPlanObjective::NeuralReward { weight: 1.0 }]
-}
-
-pub fn new_ac(cfg: OmniActorCriticConfig, seed: u64) -> OmniActorCritic {
-    OmniActorCritic::new(cfg, &mut Rng::seed(seed)).unwrap()
 }
 
 pub fn make_drive_ds(dir: &TestDir, seed: u64) -> LoadedWorldDataset {
@@ -66,23 +53,6 @@ pub fn make_drive_ds(dir: &TestDir, seed: u64) -> LoadedWorldDataset {
     open_world(dir.path()).unwrap()
 }
 
-pub fn set_critic_bias_ends(m: &dyn Module, bins: usize, val: f32, split_first_lo: bool) {
-    let _ng = no_grad();
-    for nt in m.named_tensors() {
-        if nt.name.ends_with(".out.bias") {
-            let mut b = vec![0.0f32; nt.tensor.numel()];
-            for ch in b.chunks_mut(bins) {
-                if split_first_lo && nt.name.starts_with('1') {
-                    ch[0] = val;
-                } else {
-                    *ch.last_mut().unwrap() = val;
-                }
-            }
-            nt.tensor.copy_from(&Tensor::from_vec(b, nt.tensor.dims()).unwrap()).unwrap();
-        }
-    }
-}
-
 pub fn make_synthetic_episode(frames: usize, num_actions: usize, val: f32) -> OmniRlEpisode {
     let t = frames - 1;
     OmniRlEpisode {
@@ -93,47 +63,6 @@ pub fn make_synthetic_episode(frames: usize, num_actions: usize, val: f32) -> Om
         actions_continuous: Vec::new(),
         rewards: Some(vec![0.5f32; t]),
         dones: vec![DoneFlag::Running; t],
-    }
-}
-
-pub fn synthetic_ctx(n3: Tensor, s3: Tensor, delta_n3: Tensor, n5: Tensor) -> OmniPerceptionContext {
-    let b = n3.dims()[0];
-    OmniPerceptionContext {
-        n4: n3.clone(),
-        s4: s3.clone(),
-        s5: s3.clone(),
-        scene_vec: Tensor::zeros([b, 4]),
-        n3,
-        n5,
-        s3,
-        delta_n3,
-    }
-}
-
-pub fn check_param_grads(params: &[Tensor], loss_fn: impl Fn() -> Tensor, eps: f32, atol: f32, rtol: f32) {
-    let grads = loss_fn().backward().unwrap();
-    for (p_idx, p) in params.iter().enumerate() {
-        let g = grads.get(p).expect("param grad").to_vec::<f32>().unwrap();
-        let orig = p.to_vec::<f32>().unwrap();
-        for elem in (0..orig.len()).step_by((orig.len() / 4).max(1)) {
-            let eval = |delta: f32| {
-                let mut v = orig.clone();
-                v[elem] += delta;
-                let _ng = no_grad();
-                p.copy_from(&Tensor::from_vec(v, p.dims()).unwrap()).unwrap();
-                loss_fn().item::<f32>().unwrap()
-            };
-            let num = (eval(eps) - eval(-eps)) / (2.0 * eps);
-            {
-                let _ng = no_grad();
-                p.copy_from(&Tensor::from_vec(orig.clone(), p.dims()).unwrap()).unwrap();
-            }
-            assert!(
-                (g[elem] - num).abs() <= atol + rtol * g[elem].abs().max(num.abs()),
-                "param[{p_idx}][{elem}]: ana={} num={num}",
-                g[elem]
-            );
-        }
     }
 }
 
@@ -202,19 +131,6 @@ pub fn wire_reward_favors_action_2(model: &FoloOmniModel) {
             mw.copy_from(&Tensor::from_vec(w, [r, c]).unwrap()).unwrap();
         }
     }
-}
-
-pub fn perturb_critic_out_weights(m: &dyn Module, std: f32, rng: &mut Rng) {
-    let _ng = no_grad();
-    for nt in m.named_tensors() {
-        if nt.name.ends_with(".out.weight") {
-            nt.tensor.copy_from(&Tensor::randn(nt.tensor.dims(), 0.0, std, rng)).unwrap();
-        }
-    }
-}
-
-fn devices() -> impl Iterator<Item = Device> {
-    std::iter::once(Device::Cpu).chain(gpu())
 }
 
 fn arena_env(side: u32, max_steps: u32) -> Box<dyn Environment> {

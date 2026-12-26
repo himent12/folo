@@ -6,15 +6,11 @@ use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 use folo_nn::Module;
 use folo_nn::amp::{GradScaler, ScaleUpdate, unscale_};
 use folo_vision::model::v2::{DEFAULT_IOU_FUSION_ALPHA, space_to_depth_2x2};
-use folo_vision::nms::NmsConfig;
 use folo_world::WorldActionConfig;
 
 use folo_omni::{OmniNeck, OmniNeckFeatures, OmniScale, PerceptionPyramid};
 
-use super::{
-    assert_bits_eq, assert_max_abs, clone_eval_on, gpu, gpu_plan_lock, gpu_supports_f16, make_test_image,
-    make_tiny_model, max_and_mean_abs_diff, tiny_disc_cfg, to_cpu_f32,
-};
+use super::*;
 
 fn ref_cast(t: &Tensor, dt: DType) -> Tensor {
     if t.dtype() == dt { t.clone() } else { t.to_dtype(dt).unwrap() }
@@ -85,8 +81,14 @@ fn ref_neck_forward(neck: &OmniNeck, pyr: &PerceptionPyramid) -> OmniNeckFeature
         (Some(proj), Some(res)) => {
             let (_, _, h2, w2) = pyr.s2.dims4().unwrap();
             let up3 = ref_up(&n3, [h2, w2]);
-            let cat = Tensor::cat(&[up3.clone(), ref_cast(&pyr.s2, up3.dtype())], 1).unwrap();
-            Some(res.forward(&proj.forward(&cat).unwrap()).unwrap())
+            Some(
+                res.forward(
+                    &proj
+                        .forward(&Tensor::cat(&[up3.clone(), ref_cast(&pyr.s2, up3.dtype())], 1).unwrap())
+                        .unwrap(),
+                )
+                .unwrap(),
+            )
         }
         _ => None,
     };
@@ -175,7 +177,6 @@ fn omni_neck_algebra_forward_autograd_amp_and_gpu_plans() {
         ("large_gpu", make_pyramid(2, [64, 64], [32, 32], [16, 16], [8, 8], &mut rng)),
     ];
 
-    // 1. CPU F32 forward parity + grad == no_grad bit-identical + odd s2 error fallback.
     for (lbl, pyr) in &grids[..3] {
         let g_grad = neck.forward(pyr).unwrap();
         let (g_ng, want) = {
@@ -193,7 +194,6 @@ fn omni_neck_algebra_forward_autograd_amp_and_gpu_plans() {
     }
     assert!(neck.forward(&make_pyramid(1, [7, 9], [4, 5], [2, 3], [1, 2], &mut rng)).is_err());
 
-    // 2. CPU autograd backward parity (even & odd) + central finite-diff on s2, p5, p2_proj, td4_proj, out3_proj.
     for pyr in [&grids[0].1, &make_pyramid(1, [10, 6], [5, 3], [3, 2], [2, 1], &mut rng)] {
         let (n_opt, n_ref) = (
             OmniNeck::new(&cfg, &mut Rng::seed(2021)).unwrap(),
@@ -202,8 +202,7 @@ fn omni_neck_algebra_forward_autograd_amp_and_gpu_plans() {
         let (p_opt, p_ref) =
             (pyr_to(pyr, Device::Cpu, DType::F32, true), pyr_to(pyr, Device::Cpu, DType::F32, true));
         let (o_opt, o_ref) = (n_opt.forward(&p_opt).unwrap(), ref_neck_forward(&n_ref, &p_ref));
-        let mut wr = Rng::seed(2022);
-        let ws = loss_weights(&o_opt, 0.5, &mut wr);
+        let ws = loss_weights(&o_opt, 0.5, &mut Rng::seed(2022));
         let (g_o, g_r) = (
             neck_loss(&o_opt, &ws, false).backward().unwrap(),
             neck_loss(&o_ref, &ws, false).backward().unwrap(),
@@ -225,8 +224,7 @@ fn omni_neck_algebra_forward_autograd_amp_and_gpu_plans() {
         true,
     );
     let o_fd = n_fd.forward(&p_fd).unwrap();
-    let mut wr = Rng::seed(2027);
-    let ws_fd = loss_weights(&o_fd, 0.3, &mut wr);
+    let ws_fd = loss_weights(&o_fd, 0.3, &mut Rng::seed(2027));
     let fd_g = neck_loss(&o_fd, &ws_fd, false).backward().unwrap();
     for target in [
         &p_fd.s2,
@@ -235,16 +233,14 @@ fn omni_neck_algebra_forward_autograd_amp_and_gpu_plans() {
         &n_fd.td4_proj.conv.weight,
         &n_fd.out3_proj.conv.weight,
     ] {
-        let gradient = fd_g.get(target).unwrap().to_vec::<f32>().unwrap();
-        check_finite_difference(target, &gradient, || {
+        check_finite_difference(target, &fd_g.get(target).unwrap().to_vec::<f32>().unwrap(), || {
             neck_loss(&n_fd.forward(&p_fd).unwrap(), &ws_fd, false)
         });
     }
 
-    // 3. GPU F32 / F16 / AMP forward & large-split autograd parity + detect_image ForwardPlans replays.
     let Some(dev) = gpu() else { return };
     let _gpu_guard = gpu_plan_lock();
-    for dt in super::gpu_dtypes(dev) {
+    for dt in gpu_dtypes(dev) {
         let mut gn = OmniNeck::new(&cfg, &mut Rng::seed(2010)).unwrap();
         if dt != DType::F32 {
             gn.to_dtype(dt).unwrap();
@@ -257,16 +253,11 @@ fn omni_neck_algebra_forward_autograd_amp_and_gpu_plans() {
             let (got, want) = (gn.forward(&gp).unwrap(), ref_neck_forward(&gn, &gp));
             for (g, w) in [(&got.n3, &want.n3), (&got.n4, &want.n4), (&got.n5, &want.n5)] {
                 let (md, me) = max_and_mean_abs_diff(g, w);
-                if dt == DType::F32 {
-                    assert!(md < 1e-5);
-                } else {
-                    assert!(md < 1e-2 && me < 1e-3);
-                }
+                assert!(if dt == DType::F32 { md < 1e-5 } else { md < 1e-2 && me < 1e-3 });
             }
         }
     }
 
-    // Large GPU split (even & odd) F32 + F16 AMP GradScaler autograd parity.
     for pyr in [&grids[3].1, &make_pyramid(2, [66, 66], [33, 33], [17, 17], [9, 9], &mut rng)] {
         let (mut no, mut nr) = (
             OmniNeck::new(&cfg, &mut Rng::seed(2041)).unwrap(),
@@ -276,8 +267,7 @@ fn omni_neck_algebra_forward_autograd_amp_and_gpu_plans() {
         nr.to_device(dev).unwrap();
         let (po, pr) = (pyr_to(pyr, dev, DType::F32, true), pyr_to(pyr, dev, DType::F32, true));
         let (oo, or) = (no.forward(&po).unwrap(), ref_neck_forward(&nr, &pr));
-        let mut wr = Rng::seed(2042);
-        let ws = loss_weights(&oo, 0.5, &mut wr);
+        let ws = loss_weights(&oo, 0.5, &mut Rng::seed(2042));
         let (go, gr) =
             (neck_loss(&oo, &ws, true).backward().unwrap(), neck_loss(&or, &ws, true).backward().unwrap());
         for ((_, t1), (_, t2)) in no.named_parameters().into_iter().zip(nr.named_parameters()) {
@@ -328,10 +318,9 @@ fn omni_neck_algebra_forward_autograd_amp_and_gpu_plans() {
         }
     }
 
-    // GPU detect_image 100% ForwardPlans replays at 64x64 & 256x256 (F32 & F16).
     let base_m = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 8, false, 2030);
-    let nms = NmsConfig { conf: 0.25, iou: 0.45, ..NmsConfig::default() };
-    for dt in super::gpu_dtypes(dev) {
+    let nms = nms_conf_iou(0.25, 0.45);
+    for dt in gpu_dtypes(dev) {
         for sz in [64u32, 256] {
             let dm = clone_eval_on(&base_m, dev, dt);
             let img = make_test_image(sz, sz, 7);
@@ -356,7 +345,6 @@ fn omni_neck_p2_algebra_forward_autograd_and_gpu_plans() {
         ("large_gpu", make_pyramid(2, [64, 64], [32, 32], [16, 16], [8, 8], &mut rng)),
     ];
 
-    // 1. CPU F32 forward parity (`conv_gn_silu_up_split` for `out2_proj`) + grad == no_grad bit-exact.
     for (lbl, pyr) in &grids[..2] {
         let g_grad = neck.forward(pyr).unwrap();
         let (g_ng, want) = {
@@ -367,7 +355,6 @@ fn omni_neck_p2_algebra_forward_autograd_and_gpu_plans() {
         assert_max_abs(g_ng.n2.as_ref().unwrap(), want.n2.as_ref().unwrap(), 1e-5, lbl);
     }
 
-    // 2. CPU autograd backward parity + central finite-diff on `out2_proj.conv.weight`.
     let pyr = &grids[0].1;
     let (n_opt, n_ref) = (
         OmniNeck::new(&cfg, &mut Rng::seed(2121)).unwrap(),
@@ -391,13 +378,12 @@ fn omni_neck_p2_algebra_forward_autograd_and_gpu_plans() {
     }
     let out2_w = &n_opt.out2_proj.as_ref().unwrap().conv.weight;
     let gvec = g_o.get(out2_w).unwrap().to_vec::<f32>().unwrap();
-    assert!(gvec.iter().any(|v| v.abs() > 1e-5), "out2_proj weight grad must be non-zero");
+    assert!(gvec.iter().any(|v| v.abs() > 1e-5));
     check_finite_difference(out2_w, &gvec, || loss_with_n2(&n_opt.forward(&p_opt).unwrap()));
 
-    // 3. GPU F32/F16 forward parity + `detect_image` ForwardPlans replays with `p2_head = true`.
     let Some(dev) = gpu() else { return };
     let _gpu_guard = gpu_plan_lock();
-    for dt in super::gpu_dtypes(dev) {
+    for dt in gpu_dtypes(dev) {
         let mut gn = OmniNeck::new(&cfg, &mut Rng::seed(2110)).unwrap();
         if dt != DType::F32 {
             gn.to_dtype(dt).unwrap();
@@ -409,20 +395,12 @@ fn omni_neck_p2_algebra_forward_autograd_and_gpu_plans() {
             let gp = pyr_to(p, dev, dt, false);
             let (got, want) = (gn.forward(&gp).unwrap(), ref_neck_forward(&gn, &gp));
             let (md, me) = max_and_mean_abs_diff(got.n2.as_ref().unwrap(), want.n2.as_ref().unwrap());
-            if dt == DType::F32 {
-                assert!(md < 1e-5, "gpu p2 f32 md={md}");
-            } else {
-                assert!(md < 1e-2 && me < 1e-3, "gpu p2 f16 md={md} me={me}");
-            }
+            assert!(if dt == DType::F32 { md < 1e-5 } else { md < 1e-2 && me < 1e-3 });
         }
     }
-    let base_m = folo_omni::FoloOmniModel::new(
-        tiny_disc_cfg([64, 64], 3, 2, 4).with_p2_head(true).with_o2o_head(true),
-        &mut Rng::seed(2130),
-    )
-    .unwrap();
-    let nms = NmsConfig { conf: 0.25, iou: 0.45, ..NmsConfig::default() };
-    for dt in super::gpu_dtypes(dev) {
+    let base_m = new_model(tiny_disc_cfg([64, 64], 3, 2, 4).with_p2_head(true).with_o2o_head(true), 2130);
+    let nms = nms_conf_iou(0.25, 0.45);
+    for dt in gpu_dtypes(dev) {
         let dm = clone_eval_on(&base_m, dev, dt);
         let img = make_test_image(64, 64, 9);
         for _ in 0..5 {

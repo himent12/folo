@@ -4,8 +4,8 @@
 mod common;
 
 use common::{
-    assert_bits_eq, assert_close, assert_grads_close, clone_eval_on, gpu, make_future_pyramid,
-    perturb_zero_inits, private_gpu, sq_mean_sum, tiny_cfg,
+    assert_bits_eq, assert_close, assert_grads_close, assert_pairs_close, clone_eval_on, fp_to_device, gpu,
+    gpu_dtypes, make_future_pyramid, new_model, perturb_zero_inits, private_gpu, sq_mean_sum, tiny_cfg,
 };
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad};
@@ -13,7 +13,7 @@ use folo_data::world::Action;
 use folo_nn::Module;
 use folo_world::{OdeSolver, RolloutEngine, SampleConfig};
 
-use folo_omni::{FoloOmniModel, FuturePyramid};
+use folo_omni::FoloOmniModel;
 
 fn dyn_inputs(rng: &mut Rng) -> (Tensor, Tensor, Tensor, Tensor, Tensor) {
     (
@@ -29,8 +29,7 @@ fn dyn_inputs(rng: &mut Rng) -> (Tensor, Tensor, Tensor, Tensor, Tensor) {
 fn gpu_omni_vision_and_prior_fusion_parity() {
     let Some(dev) = gpu() else { return };
     let mut rng = Rng::seed(701);
-    let cpu_model =
-        FoloOmniModel::new(tiny_cfg(32, 32, 3, 2).with_o2o_head(true), &mut Rng::seed(702)).unwrap();
+    let cpu_model = new_model(tiny_cfg(32, 32, 3, 2).with_o2o_head(true), 702);
     perturb_zero_inits(&cpu_model, &mut rng);
     cpu_model.eval();
 
@@ -40,25 +39,24 @@ fn gpu_omni_vision_and_prior_fusion_parity() {
     let (hv_cpu, _, _) = cpu_model.forward_vision(&x_cpu).unwrap();
     let (hp_cpu, _, _) = cpu_model.forward_vision_with_prior(&x_cpu, &prior_cpu).unwrap();
 
-    let dtypes: &[DType] =
-        if folo_core::backend::computes_f16(dev) { &[DType::F32, DType::F16] } else { &[DType::F32] };
-    for &dt in dtypes {
+    for dt in gpu_dtypes(dev) {
         let gpu_model = clone_eval_on(&cpu_model, dev, dt);
-        let mv = |t: &Tensor| t.to_device(dev).unwrap().to_dtype(dt).unwrap();
-        let x_g = mv(&x_cpu);
-        let prior_g = FuturePyramid { f3: mv(&prior_cpu.f3), f4: mv(&prior_cpu.f4), f5: mv(&prior_cpu.f5) };
+        let x_g = x_cpu.to_device(dev).unwrap().to_dtype(dt).unwrap();
+        let prior_g = fp_to_device(&prior_cpu, dev, dt);
         let (hv_g, _, _) = gpu_model.forward_vision(&x_g).unwrap();
         let (hp_g, _, _) = gpu_model.forward_vision_with_prior(&x_g, &prior_g).unwrap();
         let (atol, rtol) = if dt == DType::F16 { (8e-2, 5e-2) } else { (3e-3, 3e-3) };
-        for (g, c, lbl) in [
-            (&hv_g.box_raw, &hv_cpu.box_raw, "vision box"),
-            (&hv_g.cls_raw, &hv_cpu.cls_raw, "vision cls"),
-            (hv_g.iou_raw.as_ref().unwrap(), hv_cpu.iou_raw.as_ref().unwrap(), "vision iou"),
-            (&hp_g.box_raw, &hp_cpu.box_raw, "prior box"),
-            (&hp_g.cls_raw, &hp_cpu.cls_raw, "prior cls"),
-        ] {
-            assert_close(g, c, atol, rtol, &format!("{lbl} {dt}"));
-        }
+        assert_pairs_close(
+            &[
+                (&hv_g.box_raw, &hv_cpu.box_raw, "vision box"),
+                (&hv_g.cls_raw, &hv_cpu.cls_raw, "vision cls"),
+                (hv_g.iou_raw.as_ref().unwrap(), hv_cpu.iou_raw.as_ref().unwrap(), "vision iou"),
+                (&hp_g.box_raw, &hp_cpu.box_raw, "prior box"),
+                (&hp_g.cls_raw, &hp_cpu.cls_raw, "prior cls"),
+            ],
+            atol,
+            rtol,
+        );
     }
 }
 
@@ -66,8 +64,7 @@ fn gpu_omni_vision_and_prior_fusion_parity() {
 fn gpu_omni_dynamics_memory_future_and_rollout_plans() {
     let Some(dev) = gpu() else { return };
     let mut rng = Rng::seed(801);
-    let cpu_model =
-        FoloOmniModel::new(tiny_cfg(32, 32, 3, 2).with_memory_channels(8), &mut Rng::seed(802)).unwrap();
+    let cpu_model = new_model(tiny_cfg(32, 32, 3, 2).with_memory_channels(8), 802);
     perturb_zero_inits(&cpu_model, &mut rng);
     let mut gpu_model = cpu_model.clone_weights().unwrap();
     gpu_model.to_device(dev).unwrap();
@@ -89,17 +86,19 @@ fn gpu_omni_dynamics_memory_future_and_rollout_plans() {
         .predict_velocity_omni(&x_gpu, &ctx_gpu, &t_gpu, &tau_gpu, &act_gpu, None, None, true)
         .unwrap();
     let (fp_c, fp_g) = (y_cpu.future_pyramid.as_ref().unwrap(), y_gpu.future_pyramid.as_ref().unwrap());
-    for (g, c, lbl) in [
-        (&y_gpu.velocity, &y_cpu.velocity, "vel"),
-        (y_gpu.reward.as_ref().unwrap(), y_cpu.reward.as_ref().unwrap(), "rew"),
-        (y_gpu.done_logits.as_ref().unwrap(), y_cpu.done_logits.as_ref().unwrap(), "done"),
-        (y_gpu.memory_out.as_ref().unwrap(), y_cpu.memory_out.as_ref().unwrap(), "mem"),
-        (&fp_g.f3, &fp_c.f3, "f3"),
-        (&fp_g.f4, &fp_c.f4, "f4"),
-        (&fp_g.f5, &fp_c.f5, "f5"),
-    ] {
-        assert_close(g, c, 3e-3, 3e-3, lbl);
-    }
+    assert_pairs_close(
+        &[
+            (&y_gpu.velocity, &y_cpu.velocity, "vel"),
+            (y_gpu.reward.as_ref().unwrap(), y_cpu.reward.as_ref().unwrap(), "rew"),
+            (y_gpu.done_logits.as_ref().unwrap(), y_cpu.done_logits.as_ref().unwrap(), "done"),
+            (y_gpu.memory_out.as_ref().unwrap(), y_cpu.memory_out.as_ref().unwrap(), "mem"),
+            (&fp_g.f3, &fp_c.f3, "f3"),
+            (&fp_g.f4, &fp_c.f4, "f4"),
+            (&fp_g.f5, &fp_c.f5, "f5"),
+        ],
+        3e-3,
+        3e-3,
+    );
 
     let loss_of = |y: &folo_omni::OmniVelocityOutput| {
         sq_mean_sum(&[
@@ -158,11 +157,7 @@ fn gpu_omni_dynamics_memory_future_and_rollout_plans() {
 fn gpu_omni_up2x_add_cat_dispatch_trace_and_checkpoint_shapes() {
     let Some((dev, ctx)) = private_gpu(32) else { return };
     let mut rng = Rng::seed(910);
-    let mut model = FoloOmniModel::new(
-        tiny_cfg(32, 32, 3, 2).with_memory_channels(8).with_object_prior(false),
-        &mut Rng::seed(911),
-    )
-    .unwrap();
+    let mut model = new_model(tiny_cfg(32, 32, 3, 2).with_memory_channels(8).with_object_prior(false), 911);
     perturb_zero_inits(&model, &mut rng);
 
     let up_weights: Vec<_> =
@@ -228,8 +223,7 @@ fn gpu_omni_up2x_add_cat_dispatch_trace_and_checkpoint_shapes() {
 #[test]
 fn omni_backward_consuming_bit_exact_parity_cpu_and_gpu() {
     let mut rng = Rng::seed(920);
-    let cpu_model =
-        FoloOmniModel::new(tiny_cfg(32, 32, 3, 2).with_memory_channels(8), &mut Rng::seed(921)).unwrap();
+    let cpu_model = new_model(tiny_cfg(32, 32, 3, 2).with_memory_channels(8), 921);
     perturb_zero_inits(&cpu_model, &mut rng);
     let (x_c, ctx_c, t_c, tau_c, act_c) = dyn_inputs(&mut rng);
 

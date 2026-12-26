@@ -20,8 +20,8 @@ use folo_world::WorldOptimizerChoice;
 
 use crate::common::{assert_bits_eq, tiny_disc_cfg};
 use crate::{
-    assert_grad_nonzero, find_param, freeze_model, joint_step_opt, mk_box, new_model, perturb_zero_inits,
-    tiny_arena_model_cfg,
+    assert_grad_nonzero, clean_obj_cfg, find_param, freeze_model, joint_step_opt, mk_box, new_model,
+    perturb_zero_inits, tiny_arena_model_cfg,
 };
 
 #[test]
@@ -307,8 +307,6 @@ fn joint_step_gate_adapter_grad_checks_shortcut_straight_laplacian_and_jepa_ema(
     // 1. Full Joint step: all terms finite & positive + grads on future_adapter, predictive_gate, iou_out.
     let obj = OmniObjective::new(OmniObjectiveConfig {
         t_zero_prob: 1.0,
-        context_noise_prob: 0.0,
-        cfg_drop_prob: 0.0,
         det_loss_weight: 0.25,
         iou_loss_weight: 0.25,
         future_feat_weight: 0.5,
@@ -321,7 +319,7 @@ fn joint_step_gate_adapter_grad_checks_shortcut_straight_laplacian_and_jepa_ema(
         shortcut_batch_fraction: 0.5,
         flow_straightness_weight: 0.2,
         straightness_batch_fraction: 0.5,
-        ..OmniObjectiveConfig::default()
+        ..clean_obj_cfg()
     })
     .unwrap();
     let (loss, _) = obj
@@ -395,13 +393,11 @@ fn joint_step_gate_adapter_grad_checks_shortcut_straight_laplacian_and_jepa_ema(
     let run_ss = |jepa_ema: bool, perc_w: f32| {
         OmniObjective::new(OmniObjectiveConfig {
             t_zero_prob: 1.0,
-            context_noise_prob: 0.0,
-            cfg_drop_prob: 0.0,
             future_feat_weight: 0.5,
             jepa_cosine_weight: 0.5,
             jepa_use_ema_target: jepa_ema,
             perceptual_loss_weight: perc_w,
-            ..OmniObjectiveConfig::default()
+            ..clean_obj_cfg()
         })
         .unwrap()
         .compute_world_self_supervised_step(
