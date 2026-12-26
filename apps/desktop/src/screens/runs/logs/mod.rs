@@ -62,6 +62,7 @@ impl LogFilterCache {
             view.view_rev = view.view_rev.wrapping_add(1);
             view.layout_key = None;
             view.offsets.clear();
+            view.pending_reflow = false;
             #[cfg(test)]
             {
                 self.recomputes += 1;
@@ -83,7 +84,12 @@ impl LogFilterCache {
         view.layout_key = None;
         view.offsets.clear();
         view.last_width = None;
+        view.pending_reflow = false;
         view.view_rev = view.view_rev.wrapping_add(1);
+    }
+
+    fn take_pending_reflow(&self) -> bool {
+        std::mem::take(&mut self.view.borrow_mut().pending_reflow)
     }
 
     fn view(&self) -> Rc<RefCell<LogViewState>> {
@@ -244,6 +250,7 @@ impl FoloApp {
             _ => (None, None, 0, 0, loading_rows(&t, "logs", 8).into_any_element()),
         };
 
+        let reflowed = self.log_cache.take_pending_reflow();
         let switched = self.log_run.as_deref() != Some(r.id.as_str());
         if switched {
             (self.log_run, self.log_follow, self.log_last_y) =
@@ -251,10 +258,14 @@ impl FoloApp {
         }
         let (y, max) = (-self.log_scroll.offset().y, self.log_scroll.max_offset().height);
         if !switched && y != self.log_last_y {
-            (self.log_follow, self.log_last_y) = (max - y < px(8.), y);
+            if reflowed {
+                self.log_last_y = y;
+            } else {
+                (self.log_follow, self.log_last_y) = (max - y < px(8.), y);
+            }
         }
         let rev = self.store.log_rev;
-        if self.log_follow && (switched || rev != self.log_seen || max - y >= px(8.)) {
+        if self.log_follow && (switched || reflowed || rev != self.log_seen || max - y >= px(8.)) {
             self.log_scroll.scroll_to_bottom();
         }
         self.log_seen = rev;

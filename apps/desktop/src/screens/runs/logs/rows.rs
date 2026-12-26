@@ -44,7 +44,7 @@ impl FormattedLog {
         for (text, _) in &fields_vec {
             for ch in text.chars() {
                 total_chars += 1;
-                if !ch.is_ascii() && ch != '·' {
+                if !matches!(ch, ' '..='~' | '·') {
                     simple_glyphs = false;
                 }
             }
@@ -58,6 +58,7 @@ pub(super) struct LayoutKey {
     view_rev: u64,
     width_bits: u32,
     scale_bits: u32,
+    font_generation: u64,
 }
 
 #[derive(Default)]
@@ -67,6 +68,7 @@ pub(super) struct LogViewState {
     pub(super) layout_key: Option<LayoutKey>,
     pub(super) offsets: Vec<f32>,
     pub(super) last_width: Option<Pixels>,
+    pub(super) pending_reflow: bool,
     #[cfg(test)]
     measure_runs: usize,
     #[cfg(test)]
@@ -133,10 +135,15 @@ fn ensure_log_offsets(
 ) -> f32 {
     let width_f = f32::from(width).max(1.0);
     let scale = window.scale_factor();
+    let font_generation = window.text_system().font_generation();
     {
         let view = state.borrow();
-        let key =
-            LayoutKey { view_rev: view.view_rev, width_bits: width_f.to_bits(), scale_bits: scale.to_bits() };
+        let key = LayoutKey {
+            view_rev: view.view_rev,
+            width_bits: width_f.to_bits(),
+            scale_bits: scale.to_bits(),
+            font_generation,
+        };
         if view.layout_key == Some(key) {
             return view.offsets.last().copied().unwrap_or(0.0);
         }
@@ -152,7 +159,7 @@ fn ensure_log_offsets(
         let fs = ty::SM.size;
         let max_char_w = f32::from(crate::charts::mono_width(window, "W", fs))
             .max(f32::from(crate::charts::mono_width(window, "·", fs)));
-        let clock_w = f32::from(crate::charts::mono_width(window, "00:00:00", fs));
+        let clock_w = f32::from(crate::charts::mono_width(window, "00:00:00", fs)).ceil();
         // Row inner budget: width - pad_x(32) - clock - gap(12) - level(24) - gap(12).
         let msg_w_with_clock = (width_f - 80.0 - clock_w).max(0.0);
         let msg_w_no_clock = (width_f - 80.0).max(0.0);
@@ -165,6 +172,7 @@ fn ensure_log_offsets(
                 let msg_w = if r.clock.is_empty() { msg_w_no_clock } else { msg_w_with_clock };
                 let upper_w = r.total_chars as f32 * max_char_w
                     + r.fields.len().saturating_sub(1) as f32 * LOG_FIELD_GAP
+                    + r.fields.len() as f32
                     + 8.0;
                 let fits = r.simple_glyphs && upper_w <= msg_w;
                 (!fits).then(|| r.clone())
@@ -184,8 +192,12 @@ fn ensure_log_offsets(
     let total_h = offsets.last().copied().unwrap_or(0.0);
     let mut view = state.borrow_mut();
     view.offsets = offsets;
-    view.layout_key =
-        Some(LayoutKey { view_rev, width_bits: width_f.to_bits(), scale_bits: scale.to_bits() });
+    view.layout_key = Some(LayoutKey {
+        view_rev,
+        width_bits: width_f.to_bits(),
+        scale_bits: scale.to_bits(),
+        font_generation,
+    });
     #[cfg(test)]
     {
         view.measure_runs += 1;
@@ -258,6 +270,7 @@ impl Element for VirtualLogRows {
             };
             let new_h = ensure_log_offsets(&self.view, width, &self.t, window, cx);
             if (new_h - prev_h).abs() > 0.5 {
+                self.view.borrow_mut().pending_reflow = true;
                 window.request_animation_frame();
             }
         }
@@ -269,8 +282,10 @@ impl Element for VirtualLogRows {
             }
             return Vec::new();
         }
-        let y0 = f32::from(vis.top() - bounds.top()).max(0.0);
-        let y1 = f32::from(vis.bottom() - bounds.top()).max(0.0);
+        let scale = window.scale_factor().max(0.5);
+        let pad = 1.0 / scale;
+        let y0 = (f32::from(vis.top() - bounds.top()) - pad).max(0.0);
+        let y1 = (f32::from(vis.bottom() - bounds.top()) + pad).max(0.0);
         let (first, last) = {
             let v = self.view.borrow();
             visible_log_range(&v.offsets, y0, y1)
@@ -280,7 +295,6 @@ impl Element for VirtualLogRows {
             self.view.borrow_mut().last_built_rows = last - first;
         }
         let mut rows = Vec::with_capacity(last - first);
-        let scale = window.scale_factor().max(0.5);
         let v = self.view.borrow();
         for i in first..last {
             // Round un-scrolled offsets before adding `bounds.top()` (which already includes
@@ -364,6 +378,11 @@ mod tests {
         ));
         assert!(f2.clock.is_empty() && !f2.simple_glyphs && f2.fields[0].1);
 
+        for ctrl in ["line1\nline2", "a\r\nb", "col1\tcol2", "bell\x07msg"] {
+            let f = FormattedLog::from_line(&ln(LogLevel::Info, ctrl));
+            assert!(!f.simple_glyphs, "control/newline ASCII must bypass single-line fast path: {ctrl:?}");
+        }
+
         let many: Vec<LogLine> =
             (0..LOG_DISPLAY_CAP + 40).map(|i| ln(LogLevel::Info, &format!("line {i}"))).collect();
         let mut cache = LogFilterCache::default();
@@ -413,18 +432,24 @@ mod tests {
 
         let lines: Vec<LogLine> = (0..60)
             .map(|i| {
-                let (lvl, msg) = match i % 7 {
+                let (lvl, msg) = match i % 9 {
                     0 => (
                         LogLevel::Error,
                         format!(
                             "CUDA out of memory while allocating tensor batch_{i} at C:\\runs\\exp_{i}\\checkpoints\\best.folo · retry with smaller batch"
                         ),
                     ),
+                    1 => (LogLevel::Info, format!("epoch {i}\nstep 2")),
                     2 => (
                         LogLevel::Warn,
                         format!("step {i} · label 'img_{i:04}' clipped outside frame · check αβγ"),
                     ),
+                    3 => (LogLevel::Info, format!("m{i}\tloss=0.12\tmAP=0.81")),
                     4 => (LogLevel::Debug, format!("prefetch queue depth {i} · worker 3")),
+                    5 => (
+                        LogLevel::Info,
+                        "0 · 1 · 2 · 3 · 4 · 5 · 6 · 7 · 8 · 9 · a · b · c · d".into(),
+                    ),
                     _ => (
                         LogLevel::Info,
                         format!("epoch {i}/100 · mAP50-95 0.654 · mAP50 0.816 · 14.3 s"),
@@ -468,7 +493,32 @@ mod tests {
             (app, win, entity.unwrap(), scroll, view)
         };
 
-        for scale in [1.0f32, 1.5] {
+        // At fractional DPI (1.25x / 1.5x), Taffy carries sub-pixel `cum_y` through a nested flex
+        // column, whereas each virtualised row runs `prepaint_as_root` at local y = 0; inner
+        // padding/wrapped lines can therefore differ by at most 1 physical pixel vertically,
+        // never horizontally, in colour, or by a missing/culled row.
+        let frames_match_within_1px_y = |a: &folo_ui::Framebuffer, b: &folo_ui::Framebuffer| {
+            if a.width != b.width || a.height != b.height {
+                return false;
+            }
+            let (w, h) = (a.width as usize, a.height as usize);
+            let within = |src: &folo_ui::Framebuffer, dst: &folo_ui::Framebuffer| {
+                for y in 0..h {
+                    let y_lo = y.saturating_sub(1);
+                    let y_hi = (y + 1).min(h - 1);
+                    for x in 0..w {
+                        let p = src.pixels[y * w + x];
+                        if !(y_lo..=y_hi).any(|yy| dst.pixels[yy * w + x] == p) {
+                            return false;
+                        }
+                    }
+                }
+                true
+            };
+            within(a, b) && within(b, a)
+        };
+
+        for scale in [1.0f32, 1.25, 1.5] {
             let (mut ea, ew, ee, es, _) = open(scale, false);
             let (mut va, vw, ve, vs, vv) = open(scale, true);
             for _ in 0..2 {
@@ -478,25 +528,36 @@ mod tests {
             let max_e = f32::from(es.max_offset().height);
             let max_v = f32::from(vs.max_offset().height);
             assert!((max_e - max_v).abs() <= 1.0 / scale, "scale={scale} max_e={max_e} max_v={max_v}");
-            assert!(va.frame(vw) == ea.frame(ew), "top parity failed at scale={scale}");
+            let check_parity = |vf: &folo_ui::Framebuffer, ef: &folo_ui::Framebuffer, ctx: &str| {
+                if scale == 1.0 {
+                    assert!(vf == ef, "{ctx} exact parity failed at scale={scale}");
+                } else {
+                    assert!(frames_match_within_1px_y(vf, ef), "{ctx} 1px-y parity failed at scale={scale}");
+                }
+            };
+            check_parity(va.frame(vw), ea.frame(ew), "top");
             let built_top = vv.borrow().last_built_rows;
-            assert!(built_top > 0 && built_top < 15, "built_top={built_top}");
+            assert!(built_top > 0 && built_top < 18, "built_top={built_top}");
             let runs_after_init = vv.borrow().measure_runs;
             assert!(runs_after_init >= 1);
 
-            for y in [-(max_e * 0.45).round(), -max_e] {
+            // Include unrounded row boundaries (e.g. offsets[1], offsets[2] whose * scale is
+            // fractional at 1.25x / 1.5x) plus mid-scroll and bottom.
+            let b1 = vv.borrow().offsets[1];
+            let b2 = vv.borrow().offsets[2];
+            for y in [-b1, -b2, -(max_e * 0.45).round(), -max_e] {
                 es.set_offset(point(px(0.), px(y)));
                 vs.set_offset(point(px(0.), px(y)));
                 ea.update(|cx| ee.update(cx, |_, cx| cx.notify()));
                 va.update(|cx| ve.update(cx, |_, cx| cx.notify()));
-                assert!(va.frame(vw) == ea.frame(ew), "scroll y={y} parity failed at scale={scale}");
+                check_parity(va.frame(vw), ea.frame(ew), &format!("scroll y={y}"));
                 assert_eq!(
                     vv.borrow().measure_runs,
                     runs_after_init,
                     "layout cache must not re-measure on scroll"
                 );
                 let built = vv.borrow().last_built_rows;
-                assert!(built > 0 && built < 15, "built={built} at y={y}");
+                assert!(built > 0 && built < 18, "built={built} at y={y}");
             }
 
             va.update(|cx| {
@@ -508,5 +569,94 @@ mod tests {
             va.frame(vw);
             assert_eq!(vv.borrow().last_built_rows, 0, "off-screen log panel must build 0 rows");
         }
+    }
+
+    #[test]
+    fn width_reflow_keeps_log_follow_pinned_to_bottom() {
+        use crate::api::RunLogs;
+        use crate::app::Route;
+        use crate::app::test_helpers::AppHarness;
+
+        let make_logs = |tag: &str| {
+            let lines: Vec<LogLine> = (0..40)
+                .map(|i| LogLine {
+                    t: "2026-11-10T12:00:00Z".into(),
+                    level: LogLevel::Info,
+                    message: format!(
+                        "{tag} epoch {i}/100 · checkpoint C:\\runs\\{tag}_exp_{i}\\weights\\best.folo · mAP50-95 0.654 · mAP50 0.816 · 14.3 s"
+                    ),
+                })
+                .collect();
+            RunLogs { total: lines.len() as u64, lines }
+        };
+
+        let mut h = AppHarness::open_fonts(1600., 900.);
+        h.mutate_settle(|app| {
+            app.store.install_logs("run_a19f", Ok(make_logs("a19f")));
+            app.store.install_logs("run_52e8", Ok(make_logs("52e8")));
+        });
+
+        // Establish a wide `last_width` on run_a19f, then leave and resize narrower before
+        // switching to run_52e8 so Frame 1 lays out with the stale wide width and reflows taller.
+        h.nav(Route::Run("run_a19f".into()));
+        h.settle();
+        let (wide_y, wide_max, wide_follow) = h.read(|app| {
+            (
+                f32::from(-app.log_scroll.offset().y),
+                f32::from(app.log_scroll.max_offset().height),
+                app.log_follow,
+            )
+        });
+        assert!(wide_follow && wide_max > 100. && wide_max - wide_y < 8., "wide: {wide_y}/{wide_max}");
+
+        h.nav(Route::Runs);
+        h.resize(620., 900.);
+        h.nav(Route::Run("run_52e8".into()));
+        h.settle();
+        let (switched_y, switched_max, switched_follow) = h.read(|app| {
+            (
+                f32::from(-app.log_scroll.offset().y),
+                f32::from(app.log_scroll.max_offset().height),
+                app.log_follow,
+            )
+        });
+        assert!(switched_max > wide_max + 100., "expected narrow wrap growth: {switched_max} <= {wide_max}");
+        assert!(
+            switched_follow && switched_max - switched_y < 8.,
+            "stale-width reflow stranded log_follow: follow={switched_follow} y={switched_y} max={switched_max}"
+        );
+
+        // Direct live resize from wide to narrow while following stays pinned to bottom.
+        h.resize(1600., 900.);
+        h.settle();
+        let max_before = h.read(|app| f32::from(app.log_scroll.max_offset().height));
+        h.resize(620., 900.);
+        h.settle();
+        let (y_after, max_after, follow_after) = h.read(|app| {
+            (
+                f32::from(-app.log_scroll.offset().y),
+                f32::from(app.log_scroll.max_offset().height),
+                app.log_follow,
+            )
+        });
+        assert!(max_after > max_before + 100., "expected resize wrap growth: {max_after} <= {max_before}");
+        assert!(
+            follow_after && max_after - y_after < 8.,
+            "direct resize stranded log_follow: follow={follow_after} y={y_after} max={max_after}"
+        );
+
+        // When the user has scrolled away from the bottom (`log_follow == false`), a width reflow
+        // must not force them back to the bottom.
+        h.drive_frame(|app, _, cx| {
+            app.log_scroll.set_offset(point(px(0.), px(0.)));
+            cx.notify();
+        });
+        h.frame();
+        assert!(!h.read(|app| app.log_follow));
+        h.resize(1600., 900.);
+        h.settle();
+        let (y_unfollow, follow_unfollow) =
+            h.read(|app| (f32::from(-app.log_scroll.offset().y), app.log_follow));
+        assert!(!follow_unfollow && y_unfollow < 8., "reflow jumped unfollowed scroll: {y_unfollow}");
     }
 }
