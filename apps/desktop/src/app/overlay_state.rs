@@ -102,11 +102,40 @@ pub struct PlayImage {
     pub batch_ref: Option<(u64, usize)>,
 }
 
+/// Stable identity for a command-palette row across list refreshes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PaletteTarget {
+    Route(Route),
+    StopRun(String),
+    Theme(String),
+    Command,
+}
+
+/// Visible palette row. Two resources can share a label, even in the same group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaletteRow {
+    pub group: &'static str,
+    pub title: String,
+    pub target: PaletteTarget,
+}
+
+impl PaletteRow {
+    pub(crate) fn same_target(&self, other: &Self) -> bool {
+        match (&self.target, &other.target) {
+            (PaletteTarget::Route(a), PaletteTarget::Route(b)) => a == b,
+            (PaletteTarget::StopRun(a), PaletteTarget::StopRun(b)) => a == b,
+            (PaletteTarget::Theme(a), PaletteTarget::Theme(b)) => a == b,
+            (PaletteTarget::Command, PaletteTarget::Command) => self.title == other.title,
+            _ => false,
+        }
+    }
+}
+
 pub struct Palette {
     pub input: Entity<TextInput>,
     pub query: String,
     pub selected: usize,
-    pub shown: Vec<(&'static str, String)>,
+    pub shown: Vec<PaletteRow>,
     pub scroll: ScrollHandle,
     pub(super) _sub: Subscription,
 }

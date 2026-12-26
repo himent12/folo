@@ -216,7 +216,7 @@ fn rl_lab_example_has_keyboard_replay_and_never_trains_on_demo() {
         t.open_palette(w, cx);
         t.set_text(&t.pal().input, "reinforcement learning", cx);
     });
-    h.check(|t| t.pal().shown.first().is_some_and(|item| item.1 == "Open RL Lab"));
+    h.check(|t| t.pal().shown.first().is_some_and(|item| item.title == "Open RL Lab"));
     h.press_settle("enter");
     h.assert_route(crate::app::Route::World);
     h.check(|t| t.world.tab == WorldTab::Rl);

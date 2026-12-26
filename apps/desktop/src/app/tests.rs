@@ -8,7 +8,9 @@ use std::time::Duration;
 use folo_ui::{point, px};
 
 use super::test_helpers::{AppHarness, down_err, err_load, mk_box, mk_sample, sec};
-use super::{DeleteTarget, FoloApp, LogFilter, NewRunForm, Route, RunFilter, SampleView, ServerMode};
+use super::{
+    DeleteTarget, FoloApp, LogFilter, NewRunForm, PaletteTarget, Route, RunFilter, SampleView, ServerMode,
+};
 use crate::api::{
     Backend, BenchSource, ImageInfo, IssueCounts, Loss, RunExt, RunMetrics, RunSamples, RunStatus, Step,
     Subscription,
@@ -391,17 +393,21 @@ fn deletes_cleanup_concurrent_forms_and_palette_survival() {
     let row = h.act_frame(|t, _| {
         let name = t.run_of("run_52e8").name.clone();
         let p = t.pal_mut();
-        let at = p.shown.iter().position(|r| *r == ("Runs", name.clone())).unwrap();
+        let at = p.shown.iter().position(|r| r.group == "Runs" && r.title == name).unwrap();
         p.selected = at + 1;
         p.shown[at + 1].clone()
     });
-    assert_eq!(row.0, "Runs");
+    assert_eq!(row.group, "Runs");
     h.act_frame(|t, cx| {
         t.confirm_delete = Some(DeleteTarget::Run("run_52e8".into()));
         t.delete_confirmed(cx);
     });
     h.check(|t| {
-        !t.pal().shown.iter().any(|r| r.1 == "run_52e8") && t.pal().shown.get(t.pal().selected) == Some(&row)
+        !t.pal()
+            .shown
+            .iter()
+            .any(|r| matches!(&r.target, PaletteTarget::Route(Route::Run(id)) if id == "run_52e8"))
+            && t.pal().shown.get(t.pal().selected) == Some(&row)
     });
 }
 
