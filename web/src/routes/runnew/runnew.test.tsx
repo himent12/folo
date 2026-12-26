@@ -442,10 +442,10 @@ describe('New run async Start guards, cloud hours edit, and pickWeights folo2 re
     const ds: Dataset = { id: 'ds_shapes', name: 'playtest-shapes', path: '/tmp/shapes', format: 'yolo', classes: ['circle'], splits: { train: 12, val: 4, test: 0 }, created: '2026-11-27T00:00:00Z' };
     const sys: SystemInfo = { cpu: { name: 'test-cpu', threads: 8, util: 0 }, memory: { total_bytes: 16e9, used_bytes: 4e9 }, gpus: [], features: [FOLO2_FEATURE] };
     const v2 = deferred<Model>(), v1 = deferred<Model>();
+    const model = vi.fn((id: string) => id === 'm_v2_pick' ? v2.promise : v1.promise);
     hub.api = Object.assign(new MockApi('normal', 0), {
       mock: false as const, datasets: async () => [ds], dataset: async () => ds, runs: async () => [],
-      models: async () => [wireV2, wireV1], system: async () => sys,
-      model: (id: string) => id === 'm_v2_pick' ? v2.promise : v1.promise,
+      models: async () => [wireV2, wireV1], model, system: async () => sys,
     });
     hub.mode = 'live'; router.route = parse('#/runs/new?arch=folo2-x');
 
@@ -455,12 +455,15 @@ describe('New run async Start guards, cloud hours edit, and pickWeights folo2 re
     expect(s.arch.get()).toBe('folo2-x');
 
     s.weights.set('m_v2_pick'); s.pickWeights('m_v2_pick'); flush();
+    expect(model).toHaveBeenCalledWith('m_v2_pick');
     expect([s.arch.get(), s.errors.get().weights, s.valid.get()]).toEqual(['folo2-x', null, false]);
     v2.resolve({ ...wireV2, arch: 'folo2-n' });
     await until(() => s.arch.get() === 'folo2-n', 'resolved arch');
     expect([s.weights.get(), s.errors.get().weights]).toEqual(['m_v2_pick', null]);
 
+    model.mockClear();
     s.weights.set('m_v1_pick'); s.pickWeights('m_v1_pick'); flush();
+    expect(model).toHaveBeenCalledWith('m_v1_pick');
     s.arch.set('folo2-m'); flush();
     expect(s.weights.get()).toBe('none');
     v1.resolve(wireV1);
