@@ -21,64 +21,37 @@ import { CardClasses, CardSkeletons, cardList } from './Controls';
 import { DIFFICULTY_LABEL, DIFFICULTY_TONE, formatActionSpace, type EnvSourceFilter } from './state';
 
 const FILTER_OPTIONS: { value: EnvSourceFilter; label: string }[] = [
-  { value: 'all', label: 'All' },
-  { value: 'agent', label: 'Agent-generated' },
-  { value: 'builtin', label: 'Built-in' },
+  { value: 'all', label: 'All' }, { value: 'agent', label: 'Agent-generated' }, { value: 'builtin', label: 'Built-in' },
 ];
-
-function sourceLabel(env: RlEnv): string {
-  if (env.source === 'agent') {
-    const who = env.generated_by ? AGENT_NAME[env.generated_by.agent] : 'Agent';
-    return `Agent: ${who}`;
-  }
-  return env.source === 'builtin' ? 'Built-in' : 'Custom';
-}
+const sourceLabel = (env: RlEnv): string =>
+  env.source === 'agent' ? `Agent: ${env.generated_by ? AGENT_NAME[env.generated_by.agent] : 'Agent'}` : env.source === 'builtin' ? 'Built-in' : 'Custom';
 
 export default function EnvGallery(props: {
-  source: Resource<RlEnv[]>;
-  selectedIds: readonly string[];
-  loadedSelectionCount: number;
-  onToggle: (id: string) => void;
-  onSelectIds: (ids: string[]) => void;
-  onDeleted: (id: string) => void;
+  source: Resource<RlEnv[]>; selectedIds: readonly string[]; loadedSelectionCount: number;
+  onToggle: (id: string) => void; onSelectIds: (ids: string[]) => void; onDeleted: (id: string) => void;
 }) {
   const { filter, items: envs, visible, retry } = cardList<RlEnv, EnvSourceFilter>(props.source, (e) => e.source);
   const loading = computed(() => props.source.loading || props.source.refreshing);
   const error = computed(() => props.source.error ?? props.source.stale);
-  const seeds = signal<Record<string, number>>({});
-  const deleting = signal<string | null>(null);
-
+  const seeds = signal<Record<string, number>>({}), deleting = signal<string | null>(null);
   const selectedSet = computed(() => new Set(props.selectedIds));
   const incomplete = computed(() => props.loadedSelectionCount !== props.selectedIds.length);
-  const refreshNotice = computed(() => {
-    if (error.get()) return envs.get().length ? 'Could not refresh RL environments.' : null;
-    return incomplete.get() && !loading.get() ? 'Some selected environments are missing.' : null;
-  });
+  const refreshNotice = computed(() => error.get() ? (envs.get().length ? 'Could not refresh RL environments.' : null) : incomplete.get() && !loading.get() ? 'Some selected environments are missing.' : null);
   const agentEnvs = computed(() => envs.get().filter((e) => e.source === 'agent'));
 
-  function reseed(id: string, e: Event) {
-    e.stopPropagation();
-    seeds.set((prev) => ({ ...prev, [id]: ((prev[id] ?? 0) + 1) % 99 }));
-  }
+  const reseed = (id: string, e: Event) => { e.stopPropagation(); seeds.set((prev) => ({ ...prev, [id]: ((prev[id] ?? 0) + 1) % 99 })); };
 
   async function removeEnv(env: RlEnv, e: Event) {
     e.stopPropagation();
     if (deleting.peek() === env.id) return;
     deleting.set(env.id);
-    try {
-      await hub.api.deleteRlEnv(env.id);
-      props.onDeleted(env.id);
-      toast.info(`Deleted environment ${env.name}.`);
-    } catch (err) {
-      toast.error(err, 'Could not delete environment');
-    } finally {
-      if (deleting.peek() === env.id) deleting.set(null);
-    }
+    try { await hub.api.deleteRlEnv(env.id); props.onDeleted(env.id); toast.info(`Deleted environment ${env.name}.`); }
+    catch (err) { toast.error(err, 'Could not delete environment'); }
+    finally { if (deleting.peek() === env.id) deleting.set(null); }
   }
 
   return (
-    <Panel
-      title="RL environments"
+    <Panel title="RL environments"
       meta={incomplete.get() ? `${num(props.selectedIds.length)} selected` : `${num(props.selectedIds.length)} selected of ${num(envs.get().length)}`}
       actions={() => (
         <div class="gal-acts">
@@ -87,12 +60,9 @@ export default function EnvGallery(props: {
               {`Select all generated (${agentEnvs.get().length})`}
             </Button>
           ) : null}
-          {props.selectedIds.length > 0 ? (
-            <Button size="sm" variant="ghost" onclick={() => props.onSelectIds([])}>Clear</Button>
-          ) : null}
+          {props.selectedIds.length > 0 ? <Button size="sm" variant="ghost" onclick={() => props.onSelectIds([])}>Clear</Button> : null}
         </div>
-      )}
-    >
+      )}>
       <div class="gal-wrap">
         <div class="gal-bar">
           <Segmented<EnvSourceFilter> wrap size="sm" label="Filter environments by source" bind:value={filter} options={FILTER_OPTIONS} />
@@ -113,78 +83,39 @@ export default function EnvGallery(props: {
         {error.get() && !envs.get().length ? (
           <ErrorState error={error.get()} title="Could not load RL environments" retry={retry} compact />
         ) : loading.get() && !envs.get().length ? (
-          <div class="env-grid" aria-hidden="true">
-            <CardSkeletons height="240px" />
-          </div>
+          <div class="env-grid" aria-hidden="true"><CardSkeletons height="240px" /></div>
         ) : visible.get().length === 0 ? (
-          <EmptyState
-            icon={FlaskConical}
-            title={envs.get().length ? 'No environments match this filter' : 'No RL environments yet'}
-            description="Generate a tailored batch with Codex, Antigravity, or Claude Code above."
-          />
+          <EmptyState icon={FlaskConical} title={envs.get().length ? 'No environments match this filter' : 'No RL environments yet'}
+            description="Generate a tailored batch with Codex, Antigravity, or Claude Code above." />
         ) : (
           <div class="env-grid" data-rl-env-gallery>
             <For each={visible.get()} key={(e) => e.id}>
               {(env) => {
-                const isSel = () => selectedSet.get().has(env().id);
-                const seed = () => seeds.get()[env().id] ?? 0;
-                const preview = () => hub.api.rlEnvPreviewUrl(env().id, seed(), 0);
+                const isSel = () => selectedSet.get().has(env().id), seed = () => seeds.get()[env().id] ?? 0;
                 return (
                   <article class="env-card" class:selected={isSel()} data-rl-env-id={env().id}>
                     <div class="preview-box">
-                      <img src={preview()} alt={`Preview of ${env().name} (seed ${seed()})`} loading="lazy" />
-                      <button
-                        type="button"
-                        class="pick-box"
-                        role="checkbox"
-                        aria-checked={isSel()}
-                        aria-label={`Select ${env().name}`}
-                        onclick={() => props.onToggle(env().id)}
-                      >
+                      <img src={hub.api.rlEnvPreviewUrl(env().id, seed(), 0)} alt={`Preview of ${env().name} (seed ${seed()})`} loading="lazy" />
+                      <button type="button" class="pick-box" role="checkbox" aria-checked={isSel()} aria-label={`Select ${env().name}`} onclick={() => props.onToggle(env().id)}>
                         {isSel() ? <Check size={14} strokeWidth={2.4} /> : null}
                       </button>
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        icon={RefreshCw}
-                        aria-label={`Re-seed preview for ${env().name}`}
-                        title="Re-seed preview"
-                        onclick={(e) => reseed(env().id, e)}
-                      >
-                        Re-seed
-                      </Button>
+                      <Button size="sm" variant="secondary" icon={RefreshCw} aria-label={`Re-seed preview for ${env().name}`} title="Re-seed preview" onclick={(e) => reseed(env().id, e)}>Re-seed</Button>
                     </div>
-
                     <div class="env-body" onclick={() => props.onToggle(env().id)}>
                       <div class="env-head">
                         <h3 class="env-name">{env().name}</h3>
                         {env().source !== 'builtin' ? (
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            icon={Trash2}
-                            aria-label={`Delete ${env().name}`}
-                            loading={deleting.get() === env().id}
-                            onclick={(e) => void removeEnv(env(), e)}
-                          />
+                          <Button size="sm" variant="ghost" icon={Trash2} aria-label={`Delete ${env().name}`} loading={deleting.get() === env().id} onclick={(e) => void removeEnv(env(), e)} />
                         ) : null}
                       </div>
-
                       <div class="badges">
                         <Badge tone={env().source === 'agent' ? 'accent' : 'neutral'}>{sourceLabel(env())}</Badge>
                         <Badge tone={DIFFICULTY_TONE[env().difficulty]}>{DIFFICULTY_LABEL[env().difficulty]}</Badge>
                       </div>
-
                       <p class="env-desc">{env().rationale ?? env().description}</p>
-
                       <CardClasses classes={env().classes} label="Environment classes" />
-
                       <p class="env-meta num">
-                        <Meta>
-                          <span>{`${env().resolution[0]}×${env().resolution[1]}`}</span>
-                          <span>{`${env().max_steps} steps`}</span>
-                          <span>{formatActionSpace(env().action_space)}</span>
-                        </Meta>
+                        <Meta><span>{`${env().resolution[0]}×${env().resolution[1]}`}</span><span>{`${env().max_steps} steps`}</span><span>{formatActionSpace(env().action_space)}</span></Meta>
                       </p>
                     </div>
                   </article>

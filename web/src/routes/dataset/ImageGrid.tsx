@@ -44,19 +44,12 @@ export class ImagePager {
   }
 
   /** Revision that image `i`'s page was loaded at. */
-  revisionOf(i: number): number {
-    if (i < 0) return 0;
-    const p = Math.floor(i / PAGE);
-    this.#trackPage(p);
-    return this.#pageRev.get(p) ?? 0;
-  }
-
+  revisionOf(i: number): number { if (i < 0) return 0; const p = Math.floor(i / PAGE); this.#trackPage(p); return this.#pageRev.get(p) ?? 0; }
   dispose() { this.#disposed = true; this.#gen++; this.#ctrl.abort(); this.#inflight.clear(); }
 
   get(i: number): ImageInfo | undefined {
     if (i < 0) return undefined;
-    const p = Math.floor(i / PAGE);
-    this.#trackPage(p);
+    const p = Math.floor(i / PAGE); this.#trackPage(p);
     if (this.#stale.has(p) && !this.#failed.has(p)) void this.#load(p);
     const page = this.#pages.get(p);
     if (page !== undefined) this.#touch(p, page);
@@ -65,8 +58,7 @@ export class ImagePager {
 
   /** Cached page-0 sample for aspect-ratio inference without triggering a stale reload. */
   sampleFirstPage(limit = 64): readonly ImageInfo[] | undefined {
-    this.#trackPage(0);
-    const page = this.#pages.get(0);
+    this.#trackPage(0); const page = this.#pages.get(0);
     return !page?.length || limit <= 0 ? undefined : page.length <= limit ? page : page.slice(0, limit);
   }
 
@@ -80,11 +72,8 @@ export class ImagePager {
     const a = Math.max(0, Math.floor(lo / PAGE)), b = Math.floor((Math.min(hi, max) - 1) / PAGE);
     if (a > b) return;
     const va = Math.max(a, Math.floor(visLo / PAGE)), vb = Math.min(b, Math.floor((Math.min(visHi, max) - 1) / PAGE));
-    if (va <= vb) {
-      for (let p = va; p <= vb; p++) void this.#load(p);
-      for (let p = a; p < va; p++) void this.#load(p);
-      for (let p = vb + 1; p <= b; p++) void this.#load(p);
-    } else for (let p = a; p <= b; p++) void this.#load(p);
+    if (va <= vb) { for (let p = va; p <= vb; p++) void this.#load(p); for (let p = a; p < va; p++) void this.#load(p); for (let p = vb + 1; p <= b; p++) void this.#load(p); }
+    else for (let p = a; p <= b; p++) void this.#load(p);
   }
 
   /** Returns the image at `i`, loading its page if needed. */
@@ -106,40 +95,28 @@ export class ImagePager {
     if (hit !== undefined) {
       if (!this.#fresh(Math.floor(hit / PAGE))) await this.#load(Math.floor(hit / PAGE));
       if (stopped()) return -1;
-      const now = freshHit();
-      if (now >= 0) return now;
+      const now = freshHit(); if (now >= 0) return now;
     }
     const n = /(\d+)$/.exec(id);
     if (n && this.cls === undefined) {
       const guess = Number(n[1]) - this.splitStart;
-      if (guess >= 0) {
-        await this.at(guess).catch(() => undefined);
-        if (stopped()) return -1;
-        const g = freshHit();
-        if (g >= 0) return g;
-      }
+      if (guess >= 0) { await this.at(guess).catch(() => undefined); if (stopped()) return -1; const g = freshHit(); if (g >= 0) return g; }
     }
     if (this.total === null) {
-      const initGen = this.#gen;
-      await this.#load(0);
+      const initGen = this.#gen; await this.#load(0);
       if (stopped()) return -1;
       if (initGen !== this.#gen) return this.find(id, signal);
       // A failed grid read leaves the count unknown. Only a successful read can prove absence.
       if (this.total === null) throw this.error;
-      const hit0 = freshHit();
-      if (hit0 >= 0) return hit0;
+      const hit0 = freshHit(); if (hit0 >= 0) return hit0;
     }
     // The grid shares page loads. Only the scan belongs to this lookup.
-    const scan = signal ? AbortSignal.any([this.#ctrl.signal, signal]) : this.#ctrl.signal;
-    const total = this.total;
+    const scan = signal ? AbortSignal.any([this.#ctrl.signal, signal]) : this.#ctrl.signal, total = this.total;
     for (let off = 0; off < total; off += SCAN) {
       const pages = Array.from({ length: SCAN / PAGE }, (_, k) => off / PAGE + k).filter((p) => p * PAGE < total);
       if (pages.every((p) => this.#fresh(p))) continue;
       const gen = this.#gen;
-      const res = await hub.api.datasetImages(this.datasetId, this.#query(off, SCAN), scan).catch((e: unknown) => {
-        if (stopped() || gen !== this.#gen) return undefined;
-        throw e;
-      });
+      const res = await hub.api.datasetImages(this.datasetId, this.#query(off, SCAN), scan).catch((e: unknown) => { if (stopped() || gen !== this.#gen) return undefined; throw e; });
       if (stopped()) return -1;
       if (!res || gen !== this.#gen) return this.find(id, signal);
       const sliceOf = (p: number) => res.images.slice((p - off / PAGE) * PAGE, (p - off / PAGE + 1) * PAGE);
@@ -159,8 +136,7 @@ export class ImagePager {
       watch = createSubscriber((update) => {
         let set = this.#pageUpdaters.get(p);
         if (!set) this.#pageUpdaters.set(p, (set = new Set()));
-        set.add(update);
-        if (!this.#pageSlots.has(p)) this.#pageSlots.set(p, watch!);
+        set.add(update); if (!this.#pageSlots.has(p)) this.#pageSlots.set(p, watch!);
         if (seenSeq !== this.#bumpSeq) { seenSeq = this.#bumpSeq; update(); }
         return () => {
           seenSeq = this.#bumpSeq; set!.delete(update);
@@ -174,23 +150,15 @@ export class ImagePager {
 
   #bumpPage(p: number): void { this.#bumpSeq++; const set = this.#pageUpdaters.get(p); if (set) for (const update of [...set]) update(); }
   #touch(p: number, images: ImageInfo[]): void { this.#pages.delete(p); this.#pages.set(p, images); }
-  #dropIndex(p: number, images?: readonly ImageInfo[]) {
-    if (!images) return;
-    for (let k = 0; k < images.length; k++) if (this.#index.get(images[k]!.id) === p * PAGE + k) this.#index.delete(images[k]!.id);
-  }
+  #dropIndex(p: number, images?: readonly ImageInfo[]) { if (images) for (let k = 0; k < images.length; k++) if (this.#index.get(images[k]!.id) === p * PAGE + k) this.#index.delete(images[k]!.id); }
   #evict(keep?: number): void {
     while (this.#pages.size > this.maxPages) {
       let oldest: number | undefined, fallback: number | undefined;
-      for (const p of this.#pages.keys()) {
-        if (p === keep) continue;
-        if (!this.#pageUpdaters.has(p)) { oldest = p; break; }
-        fallback ??= p;
-      }
+      for (const p of this.#pages.keys()) { if (p === keep) continue; if (!this.#pageUpdaters.has(p)) { oldest = p; break; } fallback ??= p; }
       oldest ??= fallback;
       if (oldest === undefined) break;
       const dropped = this.#pages.get(oldest);
-      this.#pages.delete(oldest); this.#stale.delete(oldest); this.#pageRev.delete(oldest);
-      this.#dropIndex(oldest, dropped);
+      this.#pages.delete(oldest); this.#stale.delete(oldest); this.#pageRev.delete(oldest); this.#dropIndex(oldest, dropped);
       if (this.#pageUpdaters.has(oldest)) this.#bumpPage(oldest);
     }
   }
@@ -201,8 +169,7 @@ export class ImagePager {
   #store(p: number, images: ImageInfo[], total: number) {
     if (this.#fresh(p)) return;
     const was = this.#stale.has(p);
-    this.#dropIndex(p, this.#pages.get(p));
-    this.#stale.delete(p); this.#pageRev.set(p, this.#gen); this.#touch(p, images);
+    this.#dropIndex(p, this.#pages.get(p)); this.#stale.delete(p); this.#pageRev.set(p, this.#gen); this.#touch(p, images);
     for (let k = 0; k < images.length; k++) this.#index.set(images[k]!.id, p * PAGE + k);
     this.#evict(p);
     batch(() => { this.#total.set(total); this.#bumpPage(p); this.#indexVersion.set((v) => v + 1); if (was) this.#refreshed.set((n) => n + 1); });
@@ -215,18 +182,8 @@ export class ImagePager {
     if (pending) return pending;
     const gen = this.#gen;
     const req = hub.api.datasetImages(this.datasetId, this.#query(p * PAGE, PAGE), this.#ctrl.signal).then(
-      (res) => {
-        if (this.#disposed || gen !== this.#gen) return undefined;
-        this.#failed.delete(p);
-        if (!this.#failed.size) this.#error.set(undefined);
-        this.#store(p, res.images, res.total);
-        return res.images;
-      },
-      (e: unknown) => {
-        if (this.#disposed || gen !== this.#gen || (e instanceof DOMException && e.name === 'AbortError')) return undefined;
-        this.#failed.add(p); this.#error.set(e);
-        return undefined;
-      },
+      (res) => { if (this.#disposed || gen !== this.#gen) return undefined; this.#failed.delete(p); if (!this.#failed.size) this.#error.set(undefined); this.#store(p, res.images, res.total); return res.images; },
+      (e: unknown) => { if (this.#disposed || gen !== this.#gen || (e instanceof DOMException && e.name === 'AbortError')) return undefined; this.#failed.add(p); this.#error.set(e); return undefined; },
     ).finally(() => { if (this.#inflight.get(p) === req) this.#inflight.delete(p); });
     this.#inflight.set(p, req);
     return req;
@@ -240,12 +197,7 @@ export class ImagePager {
     batch(() => { this.#error.set(undefined); this.#revision.set(this.#gen); this.#indexVersion.set((v) => v + 1); for (const p of this.#stale) this.#bumpPage(p); });
   }
 
-  retry() {
-    this.#error.set(undefined);
-    const pages = this.#failed.size ? [...this.#failed] : [0];
-    this.#failed.clear();
-    for (const p of pages) void this.#load(p);
-  }
+  retry() { this.#error.set(undefined); const pages = this.#failed.size ? [...this.#failed] : [0]; this.#failed.clear(); for (const p of pages) void this.#load(p); }
 }
 
 const NO_BOXES: never[] = [];
@@ -265,8 +217,7 @@ export default function ImageGrid(props: {
   };
 
   const tile = (i: () => number, inView: () => boolean, scrollSeq: () => number) => {
-    const img = computed(() => props.pager.get(i()));
-    const initImg = untrack(() => img.get()), initOn = untrack(inView) && !!initImg;
+    const img = computed(() => props.pager.get(i())), initImg = untrack(() => img.get()), initOn = untrack(inView) && !!initImg;
     let readyKey = initOn ? `${initImg.id}:${untrack(() => props.pager.revisionOf(i()))}` : '', last: ImageInfo | undefined;
     const ready = signal(initOn);
     effect(() => {
@@ -284,14 +235,10 @@ export default function ImageGrid(props: {
       <>
         {img.get() && ready.get() ? (
           <span class="tile" class:bare={im().boxes.length === 0}>
-            <DatasetImage
-              datasetId={props.pager.datasetId} imageId={im().id} rev={props.pager.revisionOf(i())}
+            <DatasetImage datasetId={props.pager.datasetId} imageId={im().id} rev={props.pager.revisionOf(i())}
               width={im().width} height={im().height} thumb={256} priority={inView() ? 'high' : 'low'}
-              boxes={props.boxes ? im().boxes : NO_BOXES} classes={props.classes} only={props.only} compact fit="contain" alt=""
-            />
-            {props.density !== 's' ? (
-              <span class="meta"><span class="file mono truncate">{stem(im().file)}</span><span class="n num">{im().boxes.length}</span></span>
-            ) : null}
+              boxes={props.boxes ? im().boxes : NO_BOXES} classes={props.classes} only={props.only} compact fit="contain" alt="" />
+            {props.density !== 's' ? <span class="meta"><span class="file mono truncate">{stem(im().file)}</span><span class="n num">{im().boxes.length}</span></span> : null}
           </span>
         ) : <span class="ph" class:still={!!props.pager.error}></span>}
       </>
@@ -299,11 +246,8 @@ export default function ImageGrid(props: {
   };
 
   return (
-    <TileGrid
-      total={props.pager.total ?? 0} density={props.density} aspect={aspect.get()} label={label}
-      onopen={open} onrange={(lo, hi, visLo, visHi) => props.pager.ensure(lo, hi, visLo, visHi)}
-      toolbar=".ds-toolbar" directional reveal={props.reveal} tile={tile}
-    />
+    <TileGrid total={props.pager.total ?? 0} density={props.density} aspect={aspect.get()} label={label}
+      onopen={open} onrange={(lo, hi, visLo, visHi) => props.pager.ensure(lo, hi, visLo, visHi)} toolbar=".ds-toolbar" directional reveal={props.reveal} tile={tile} />
   );
 }
 

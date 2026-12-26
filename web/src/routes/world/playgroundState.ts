@@ -81,22 +81,17 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
     (runTarget.get() ? (session.get()?.arch ?? activeRun.get()?.config.arch) : model.get()?.arch) ?? null);
   const activeSize = computed<[number, number] | null>(() => {
     const bi = browserInfo.get(), s = session.get(), r = activeRun.get(), m = model.get();
-    if (bi) return [bi.width, bi.height];
-    if (s) return resolveWorldSize(s.width, s.height, s.resolution);
-    if (runTarget.get() && r) return resolveWorldSize(r.config.width, r.config.height, r.config.imgsz);
-    return m ? resolveWorldSize(m.width, m.height, m.imgsz) : null;
+    return bi ? [bi.width, bi.height] : s ? resolveWorldSize(s.width, s.height, s.resolution)
+      : runTarget.get() && r ? resolveWorldSize(r.config.width, r.config.height, r.config.imgsz)
+        : m ? resolveWorldSize(m.width, m.height, m.imgsz) : null;
   });
   const activeMemoryChannels = computed<number>(() => {
     const bi = browserInfo.get(), s = session.get(), r = activeRun.get();
-    if (typeof bi?.memoryChannels === 'number') return bi.memoryChannels;
-    if (typeof s?.memory_channels === 'number') return s.memory_channels;
-    return (runTarget.get() && r ? r.config.memory_channels : model.get()?.memory_channels) ?? 0;
+    return (typeof bi?.memoryChannels === 'number' ? bi.memoryChannels : typeof s?.memory_channels === 'number' ? s.memory_channels : runTarget.get() && r ? r.config.memory_channels : model.get()?.memory_channels) ?? 0;
   });
   const activeLatentSpace = computed<boolean>(() => {
     const bi = browserInfo.get(), s = session.get(), r = activeRun.get();
-    if (typeof bi?.latentSpace === 'boolean') return bi.latentSpace;
-    if (typeof s?.latent_space === 'boolean') return s.latent_space;
-    return runTarget.get() && r ? Boolean(r.config.vae_id) : Boolean(model.get()?.latent_space);
+    return typeof bi?.latentSpace === 'boolean' ? bi.latentSpace : typeof s?.latent_space === 'boolean' ? s.latent_space : runTarget.get() && r ? Boolean(r.config.vae_id) : Boolean(model.get()?.latent_space);
   });
 
   const browserDisabledReason = computed<string | null>(() =>
@@ -115,10 +110,7 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
 
   const selectEnv = (id: string) => { envUserPicked = true; envId.set(id); };
   const selectModel = (id: string) => { runTarget.set(null); modelId.set(id); };
-  const selectRunCheckpoint = (checkpoint: WorldCheckpointKind) => {
-    const cur = runTarget.peek();
-    if (cur && cur.checkpoint !== checkpoint) runTarget.set({ runId: cur.runId, checkpoint });
-  };
+  const selectRunCheckpoint = (checkpoint: WorldCheckpointKind) => { const cur = runTarget.peek(); if (cur && cur.checkpoint !== checkpoint) runTarget.set({ runId: cur.runId, checkpoint }); };
 
   effect(() => {
     const req = src.initialRunTarget(), key = req ? `${req.runId}:${req.checkpoint}` : null;
@@ -126,9 +118,7 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
     appliedInitialRunKey = key;
     untrack(() => { runTarget.set(req ? { ...req } : null); if (req && runOn.peek() !== 'server') runOn.set('server'); });
   });
-
   effect(() => { if (model.get()?.latent_space && untrack(() => runOn.get()) !== 'server') runOn.set('server'); });
-
   effect(() => {
     const list = src.models();
     if (!list.length) return;
@@ -139,7 +129,6 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
       if (cur !== req) modelId.set(req);
     } else if (!cur || !list.some((m) => m.id === cur)) modelId.set(list[0]!.id);
   });
-
   effect(() => {
     const rt = runTarget.get(), r = activeRun.get(), m = model.get(), space = actionSpace.get();
     const tKey = rt ? `run:${rt.runId}:${rt.checkpoint}` : m?.id ?? null, sKey = actionSpaceKey(space);
@@ -153,15 +142,13 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
         syncedSpaceKey = sKey;
         if (!src.envs().length && !envUserPicked) envId.set(fallbackEnvForSpace(space));
         if (space.kind === 'continuous') continuousValues.set(space.low.map((lo, i) => (lo + (space.high[i] ?? 1)) / 2));
-        cfSelected.set(defaultCounterfactualActions(space).slice(0, 3).map((c) => c.id));
-        cfBranches.set([]);
+        cfSelected.set(defaultCounterfactualActions(space).slice(0, 3).map((c) => c.id)); cfBranches.set([]);
       }
     });
   });
-
   effect(() => {
-    const rt = runTarget.get(), r = activeRun.get(), m = model.get(), space = actionSpace.get();
-    const envList = src.envs(), dsList = src.datasets(), tKey = rt ? `run:${rt.runId}` : m?.id ?? null;
+    const rt = runTarget.get(), r = activeRun.get(), m = model.get(), space = actionSpace.get(), envList = src.envs(), dsList = src.datasets();
+    const tKey = rt ? `run:${rt.runId}` : m?.id ?? null;
     if (!tKey || !space || !envList.length) return;
     untrack(() => {
       const curEnv = envId.get();
@@ -172,38 +159,24 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
       }
     });
   });
-
   effect(() => {
     const mode = runOn.get();
-    untrack(() => {
-      if (mode === 'server') { browser.dispose(); browserInfo.set(null); }
-      else if (initMode.peek() === 'dataset') initMode.set('env');
-    });
+    untrack(() => { if (mode === 'server') { browser.dispose(); browserInfo.set(null); } else if (initMode.peek() === 'dataset') initMode.set('env'); });
   });
-
   effect(() => {
     const dsList = src.datasets();
     if (!dsList.length) return untrack(() => { if (datasetId.get()) datasetId.set(''); clearEpisodes(); });
     const cur = untrack(() => datasetId.get());
     if (!cur || !dsList.some((d) => d.id === cur)) datasetId.set(dsList[0]!.id);
   });
-
   effect(() => {
     const dsId = datasetId.get(), mode = initMode.get();
-    if (!dsId || mode !== 'dataset') {
-      epLoadSeq++; episodesLoading.set(false);
-      if (!dsId) clearEpisodes();
-      return;
-    }
+    if (!dsId || mode !== 'dataset') { epLoadSeq++; episodesLoading.set(false); if (!dsId) clearEpisodes(); return; }
     const seq = ++epLoadSeq, api = hub.api;
     let cancelled = false;
     untrack(() => { clearEpisodes(); episodesLoading.set(true); });
     void api.worldDatasetEpisodes(dsId, { limit: 30 }).then(
-      (page) => {
-        if (cancelled || !alive || seq !== epLoadSeq) return;
-        episodes.set(page.episodes); episodesDatasetId.set(dsId); episodeId.set(page.episodes[0]?.id ?? '');
-        episodeFrame.set(0); episodesLoading.set(false);
-      },
+      (page) => { if (!cancelled && alive && seq === epLoadSeq) { episodes.set(page.episodes); episodesDatasetId.set(dsId); episodeId.set(page.episodes[0]?.id ?? ''); episodeFrame.set(0); episodesLoading.set(false); } },
       () => { if (!cancelled && alive && seq === epLoadSeq) episodesLoading.set(false); },
     );
     return () => { cancelled = true; };
@@ -226,17 +199,14 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
   }
 
   async function startSession(): Promise<void> {
-    const rt = runTarget.peek(), m = model.peek();
-    const init = (rt || m) ? currentInit(true) : null;
+    const rt = runTarget.peek(), m = model.peek(), init = (rt || m) ? currentInit(true) : null;
     if (!init) return;
-    const seq = ++sessionSeq, api = hub.api;
-    const stale = () => !alive || seq !== sessionSeq;
+    const seq = ++sessionSeq, api = hub.api, stale = () => !alive || seq !== sessionSeq;
     clearRollout(); busy.set(true); error.set(null); cfRunning.set(false); cfBranches.set([]); cfError.set(null);
     try {
       const mode = rt ? 'server' : runOn.peek();
       if (mode === 'server') {
-        browser.dispose(); browserInfo.set(null);
-        await closeServerSession();
+        browser.dispose(); browserInfo.set(null); await closeServerSession();
         if (stale()) return;
         const common = { init, denoise_steps: denoiseSteps.peek(), solver: solver.peek(), seed: seed.peek(), format: 'url' as const };
         const created = await api.createWorldSession(rt ? { run_id: rt.runId, checkpoint: rt.checkpoint, ...common } : { model_id: m!.id, ...common });
@@ -246,41 +216,29 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
         try { url = created.frame.url ? await api.worldFrameUrl(created.frame.url) : null; } catch (e) { drop(); throw e; }
         if (stale()) return drop();
         session.set(created); sessionApi = api; browserInfo.set(null);
-        frame.set({ url, rgba: null, realRgba: null, width: created.frame.width, height: created.frame.height });
-        stepCount.set(created.step);
+        frame.set({ url, rgba: null, realRgba: null, width: created.frame.width, height: created.frame.height }); stepCount.set(created.step);
       } else {
         await closeServerSession();
         if (stale()) return;
         browserInfo.set(null);
-        await browser.load({
-          modelId: m!.id, download: (sig) => api.worldModelWeights(m!.id, sig),
-          backend: mode, solver: solver.peek(), denoiseSteps: denoiseSteps.peek(), seed: seed.peek(),
-        });
+        await browser.load({ modelId: m!.id, download: (sig) => api.worldModelWeights(m!.id, sig), backend: mode, solver: solver.peek(), denoiseSteps: denoiseSteps.peek(), seed: seed.peek() });
         if (stale()) return;
-        const rgba = browser.resetEnv(init.kind === 'env_seed' ? init.env : (envId.peek() || 'arena'), seed.peek());
-        browserInfo.set(browser.info);
-        const [fw, fh] = resolveWorldSize(m!.width, m!.height, m!.imgsz);
-        frame.set({ url: null, rgba, realRgba: rgba, width: browser.width ?? fw, height: browser.height ?? fh });
+        const rgba = browser.resetEnv(init.kind === 'env_seed' ? init.env : (envId.peek() || 'arena'), seed.peek()), [fw, fh] = resolveWorldSize(m!.width, m!.height, m!.imgsz);
+        browserInfo.set(browser.info); frame.set({ url: null, rgba, realRgba: rgba, width: browser.width ?? fw, height: browser.height ?? fh });
       }
     } catch (e) { if (!stale()) error.set(e); } finally { if (!stale()) busy.set(false); }
   }
 
   effect(() => {
-    const rt = runTarget.get();
-    const id = rt ? `run:${rt.runId}:${rt.checkpoint}` : (model.get()?.id ? `model:${model.get()!.id}` : null);
-    const mode = rt ? 'server' : runOn.get();
+    const rt = runTarget.get(), id = rt ? `run:${rt.runId}:${rt.checkpoint}` : (model.get()?.id ? `model:${model.get()!.id}` : null), mode = rt ? 'server' : runOn.get();
     if (!id) {
       startedKey = null;
-      return untrack(() => {
-        sessionSeq++; busy.set(false); cfRunning.set(false);
-        browser.dispose(); browserInfo.set(null); clearRollout(); void closeServerSession();
-      });
+      return untrack(() => { sessionSeq++; busy.set(false); cfRunning.set(false); browser.dispose(); browserInfo.set(null); clearRollout(); void closeServerSession(); });
     }
     if (!(src.envsReady ? src.envsReady() : true) || !(src.datasetsReady ? src.datasetsReady() : true) || (rt && !(src.runsReady ? src.runsReady() : true))) return;
     const nextKey = `${id}::${mode}`;
     if (nextKey === startedKey) return;
-    startedKey = nextKey;
-    untrack(() => void startSession());
+    startedKey = nextKey; untrack(() => void startSession());
   });
 
   async function reset(): Promise<void> {
@@ -296,8 +254,7 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
       if (!alive || seq !== sessionSeq) return;
       clearRollout(); session.set(next); stepCount.set(next.step);
       const url = next.frame.url ? await api.worldFrameUrl(next.frame.url) : null;
-      if (!alive || seq !== sessionSeq) return;
-      frame.set({ url, rgba: null, realRgba: null, width: next.frame.width, height: next.frame.height });
+      if (alive && seq === sessionSeq) frame.set({ url, rgba: null, realRgba: null, width: next.frame.width, height: next.frame.height });
     } catch (e) { if (alive && seq === sessionSeq) error.set(e); } finally { if (alive && seq === sessionSeq) busy.set(false); }
   }
 
@@ -320,29 +277,24 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
         const res = await api.stepWorldSession(s.id, { action, steps: 1, solver: solver.peek(), denoise_steps: denoiseSteps.peek(), format: 'url' });
         if (!alive || seq !== sessionSeq) return;
         const url = res.frame.url ? await api.worldFrameUrl(res.frame.url) : null;
-        if (!alive || seq !== sessionSeq) return;
-        recordStep({ url, rgba: null, realRgba: null, width: res.frame.width, height: res.frame.height }, res.step, res.reward, res.done, res.latency_ms);
+        if (alive && seq === sessionSeq) recordStep({ url, rgba: null, realRgba: null, width: res.frame.width, height: res.frame.height }, res.step, res.reward, res.done, res.latency_ms);
       } else {
         const res = await browser.step(action, { solver: solver.peek(), denoiseSteps: denoiseSteps.peek() });
-        if (!alive || seq !== sessionSeq) return;
-        recordStep({ url: null, rgba: res.rgba, realRgba: res.realRgba, width: res.width, height: res.height }, res.step, res.reward, res.done, res.latencyMs);
+        if (alive && seq === sessionSeq) recordStep({ url: null, rgba: res.rgba, realRgba: res.realRgba, width: res.width, height: res.height }, res.step, res.reward, res.done, res.latencyMs);
       }
     } catch (e) { if (alive && seq === sessionSeq) error.set(e); } finally { if (alive && seq === sessionSeq) busy.set(false); }
   }
 
-  const toggleCounterfactual = (id: string) => cfSelected.set((prev) =>
-    (prev.includes(id) ? (prev.length > 1 ? prev.filter((x) => x !== id) : prev) : [...prev, id].slice(-3)));
+  const toggleCounterfactual = (id: string) => cfSelected.set((prev) => (prev.includes(id) ? (prev.length > 1 ? prev.filter((x) => x !== id) : prev) : [...prev, id].slice(-3)));
 
   async function runCounterfactuals(): Promise<void> {
     if (busy.peek() || cfRunning.peek()) return;
     const space = actionSpace.peek();
     if (!space) return;
-    const choices = counterfactualChoices.peek();
-    const picked = choices.filter((c) => cfSelected.peek().includes(c.id));
+    const choices = counterfactualChoices.peek(), picked = choices.filter((c) => cfSelected.peek().includes(c.id));
     const active = picked.length ? picked : choices.slice(0, 2);
     if (!active.length) return;
-    const horizon = Math.max(1, Math.min(8, cfHorizon.peek()));
-    const branches = active.map((c) => Array.from({ length: horizon }, () => c.action));
+    const horizon = Math.max(1, Math.min(8, cfHorizon.peek())), branches = active.map((c) => Array.from({ length: horizon }, () => c.action));
     const seq = sessionSeq, api = sessionApi ?? hub.api, origin = stepCount.peek();
     cfRunning.set(true); cfError.set(null);
     try {
@@ -356,23 +308,15 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
           const b = res.branches[i]!, c = active[i]!;
           const urls = await Promise.all(b.frames.map((f) => (f.url ? api.worldFrameUrl(f.url) : Promise.resolve(''))));
           if (!alive || seq !== sessionSeq) return;
-          views.push({
-            index: b.index, label: c.label || formatAction(space, c.action), action: c.action, frames: urls,
-            cumulativeReward: b.rewards?.length ? b.rewards.reduce((a, v) => a + v, 0) : null, anyDone: !!b.dones?.some(Boolean),
-          });
+          views.push({ index: b.index, label: c.label || formatAction(space, c.action), action: c.action, frames: urls, cumulativeReward: b.rewards?.length ? b.rewards.reduce((a, v) => a + v, 0) : null, anyDone: !!b.dones?.some(Boolean) });
         }
-        if (!alive || seq !== sessionSeq) return;
-        cfBranches.set(views); cfOrigin.set(res.start_step); cfLatencyMs.set(res.latency_ms);
+        if (alive && seq === sessionSeq) { cfBranches.set(views); cfOrigin.set(res.start_step); cfLatencyMs.set(res.latency_ms); }
       } else {
         const res = await browser.rollout(branches, { solver: solver.peek(), denoiseSteps: denoiseSteps.peek() });
         if (!alive || seq !== sessionSeq) return;
         cfBranches.set(res.branches.map((b, i) => {
           const c = active[i]!, nums = b.rewards.filter((v): v is number => v !== null);
-          return {
-            index: b.index, label: c.label || formatAction(space, c.action), action: c.action,
-            frames: b.frames.map((f) => rgbaToDataUrl(f.rgba, f.width, f.height)),
-            cumulativeReward: nums.length ? nums.reduce((a, v) => a + v, 0) : null, anyDone: b.dones.some((d) => d === true),
-          };
+          return { index: b.index, label: c.label || formatAction(space, c.action), action: c.action, frames: b.frames.map((f) => rgbaToDataUrl(f.rgba, f.width, f.height)), cumulativeReward: nums.length ? nums.reduce((a, v) => a + v, 0) : null, anyDone: b.dones.some((d) => d === true) };
         }));
         cfOrigin.set(origin); cfLatencyMs.set(res.latencyMs);
       }

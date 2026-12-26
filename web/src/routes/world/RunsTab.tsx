@@ -11,16 +11,14 @@ import type { SystemInfo, WorldDataset, WorldEpoch, WorldModel, WorldRun, WorldS
 import { deviceName, pct } from '$lib/format';
 import Badge from '$lib/ui/Badge';
 import Button from '$lib/ui/Button';
-import EmptyState from '$lib/ui/EmptyState';
-import ErrorState from '$lib/ui/ErrorState';
 import Ident from '$lib/ui/Ident';
 import Panel from '$lib/ui/Panel';
 import StatusBadge from '$lib/ui/StatusBadge';
-import TableState from '$lib/ui/TableState';
 import { toast } from '$lib/ui/toast';
+import { WorldCaps, WorldTableEmpty } from './HorizonTable';
 import NewWorldRunDialog from './NewWorldRunDialog';
 import WorldRunDetail, { type ResolvedWorldSample, type WorldPlaygroundTarget } from './WorldRunDetail';
-import { autoSelectFirst, formatPsnr, formatWorldSize, rowSelectKey } from './worldCanvas';
+import { autoSelectFirst, formatPsnr, formatWorldSize, removeWorldItem, rowSelectKey } from './worldCanvas';
 
 interface RunsTabProps {
   createOpen?: boolean; setupAction?: JSX.Element; runs: WorldRun[]; datasets: WorldDataset[]; models: WorldModel[];
@@ -152,13 +150,8 @@ export default function RunsTab(props: RunsTabProps) {
     catch (err) { toast.error(err, 'Could not stop run'); }
   }
 
-  async function removeRun(r: WorldRun) {
-    try {
-      await hub.api.deleteWorldRun(r.id);
-      if (selectedId.peek() === r.id) { liveRun.set(null); selectedId.set(null); }
-      props.onRefresh(); toast.info(`Deleted world run ${r.name}.`);
-    } catch (err) { toast.error(err, 'Could not delete run'); }
-  }
+  const removeRun = (r: WorldRun) =>
+    removeWorldItem(() => hub.api.deleteWorldRun(r.id), r.id, selectedId, props.onRefresh, `Deleted world run ${r.name}.`, 'Could not delete run', () => liveRun.set(null));
 
   return (
     <div class="world-runs" data-world-tab="runs">
@@ -178,22 +171,16 @@ export default function RunsTab(props: RunsTabProps) {
               </thead>
             ) : null}
             <tbody>
-              {props.error && !props.runs.length ? (
-                <TableState cols={9}><ErrorState error={props.error} title="Could not load world runs" retry={props.onRefresh} /></TableState>
-              ) : props.loading && !props.runs.length ? (
-                <TableState cols={9}><p role="status">Loading runs…</p></TableState>
-              ) : props.runs.length === 0 ? (
-                <TableState cols={9}>
-                  <EmptyState icon={Activity} title="No world runs yet"
-                    description={props.datasets.length ? 'Start training to follow loss, validation metrics and predicted frames.' : 'Generate an episode dataset in Datasets before starting a run.'}
-                    actions={props.setupAction} />
-                </TableState>
+              {!props.runs.length ? (
+                <WorldTableEmpty cols={9} error={props.error} loading={props.loading} errorTitle="Could not load world runs"
+                  loadingText="Loading runs…" onRefresh={props.onRefresh} icon={Activity} emptyTitle="No world runs yet"
+                  emptyDescription={props.datasets.length ? 'Start training to follow loss, validation metrics and predicted frames.' : 'Generate an episode dataset in Datasets before starting a run.'}
+                  actions={props.setupAction} />
               ) : (
                 <For each={props.runs} key={(r) => r.id}>
                   {(r) => {
                     const playable = () => Boolean(r().has_best || r().has_checkpoint || r().model_id);
                     const isCloud = () => Boolean(r().cloud || r().config.compute);
-                    const mem = () => r().config.memory_channels ?? 0;
                     return (
                       <tr class="link" class:on={selectedId.get() === r().id} tabindex={0} aria-selected={selectedId.get() === r().id}
                         onclick={() => selectedId.set(r().id)} onkeydown={(e) => rowSelectKey(e, () => selectedId.set(r().id))}>
@@ -202,8 +189,7 @@ export default function RunsTab(props: RunsTabProps) {
                             <span class="name">{r().name}</span>
                             <span class="sub phone-progress"><StatusBadge plain run={r()} /><span>{`Epoch ${r().epoch} / ${r().epochs}`}</span></span>
                             <div class="row-badges hide-sm">
-                              {mem() > 0 ? <Badge>{`mem ${mem()}ch`}</Badge> : null}
-                              {r().config.vae_id ? <Badge tone="accent">Latent</Badge> : null}
+                              <WorldCaps mem={r().config.memory_channels} latent={Boolean(r().config.vae_id)} />
                               {isCloud() ? <Badge tone="info"><Cloud size={11} strokeWidth={1.75} aria-hidden="true" /><span>Cloud</span></Badge> : null}
                             </div>
                           </div>

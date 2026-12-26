@@ -12,7 +12,6 @@ import { ago, date, num } from '$lib/format';
 import Badge from '$lib/ui/Badge';
 import Button from '$lib/ui/Button';
 import Dialog from '$lib/ui/Dialog';
-import EmptyState from '$lib/ui/EmptyState';
 import ErrorState from '$lib/ui/ErrorState';
 import Field from '$lib/ui/Field';
 import Ident from '$lib/ui/Ident';
@@ -20,10 +19,10 @@ import Input from '$lib/ui/Input';
 import Panel from '$lib/ui/Panel';
 import Select from '$lib/ui/Select';
 import Slider from '$lib/ui/Slider';
-import TableState from '$lib/ui/TableState';
 import { toast } from '$lib/ui/toast';
 import { onInput } from '../routeUi';
-import { autoSelectFirst, errMsg, formatAction, formatActionSpace, parseWholeInt, rowSelectKey } from './worldCanvas';
+import { WorldTableEmpty } from './HorizonTable';
+import { autoSelectFirst, errMsg, formatAction, formatActionSpace, parseWholeInt, removeWorldItem, rowSelectKey } from './worldCanvas';
 
 interface DatasetsTabProps {
   createOpen?: boolean; datasets: WorldDataset[]; envs: WorldEnvInfo[];
@@ -156,13 +155,8 @@ export default function DatasetsTab(props: DatasetsTabProps) {
   }
 
   // page-level: Delete runs from a table row, never while the Generate dialog is open.
-  async function removeDataset(ds: WorldDataset) {
-    try {
-      await hub.api.deleteWorldDataset(ds.id);
-      if (selectedId.peek() === ds.id) selectedId.set(null);
-      props.onRefresh(); toast.info(`Deleted world dataset ${ds.name}.`);
-    } catch (err) { toast.error(err, 'Could not delete dataset'); }
-  }
+  const removeDataset = (ds: WorldDataset) =>
+    removeWorldItem(() => hub.api.deleteWorldDataset(ds.id), ds.id, selectedId, props.onRefresh, `Deleted world dataset ${ds.name}.`, 'Could not delete dataset');
 
   return (
     <div class="world-ds" data-world-tab="datasets">
@@ -182,15 +176,11 @@ export default function DatasetsTab(props: DatasetsTabProps) {
               </thead>
             ) : null}
             <tbody>
-              {props.error && !props.datasets.length ? (
-                <TableState cols={9}><ErrorState error={props.error} title="Could not load world datasets" retry={props.onRefresh} /></TableState>
-              ) : props.loading && !props.datasets.length ? (
-                <TableState cols={9}><p role="status">Loading datasets…</p></TableState>
-              ) : props.datasets.length === 0 ? (
-                <TableState cols={9}>
-                  <EmptyState icon={Database} title="No world datasets yet" description="Generate episodes in Arena, Breakout or Drive to train a world model."
-                    actions={() => <Button icon={Plus} onclick={() => { synthErr.set(null); synthOpen.set(true); }}>Generate dataset</Button>} />
-                </TableState>
+              {!props.datasets.length ? (
+                <WorldTableEmpty cols={9} error={props.error} loading={props.loading} errorTitle="Could not load world datasets"
+                  loadingText="Loading datasets…" onRefresh={props.onRefresh} icon={Database} emptyTitle="No world datasets yet"
+                  emptyDescription="Generate episodes in Arena, Breakout or Drive to train a world model."
+                  actions={() => <Button icon={Plus} onclick={() => { synthErr.set(null); synthOpen.set(true); }}>Generate dataset</Button>} />
               ) : (
                 <For each={props.datasets} key={(d) => d.id}>
                   {(d) => (

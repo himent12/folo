@@ -328,87 +328,49 @@ export class MockLabeling {
   async upload(id: string, files: File[], now: number, meta?: readonly UploadImageMeta[]): Promise<LabelImagesAdded> {
     this.#job(id);
     const matchedMeta = matchChunkMeta(files, meta, badBody);
-    const provUploadKey = (contentKey: string, p: LabelImageProvenance) =>
-      JSON.stringify([contentKey, p.clip?.trim() ?? '', p.split_hint ?? null, p.timestamp_ms ?? null]);
+    const provUploadKey = (contentKey: string, p: LabelImageProvenance) => JSON.stringify([contentKey, p.clip?.trim() ?? '', p.split_hint ?? null, p.timestamp_ms ?? null]);
 
     // Phase 1 (async): decode bytes, dimensions, and perceptual hashes without touching live job state.
-    interface DecodedUpload {
-      file: File;
-      size: { width: number; height: number };
-      key: string;
-      dhash: bigint | null;
-      lumaGrid: Uint8Array | null;
-      provenance: LabelImageProvenance | null;
-      rawBoxes: readonly Box[] | null;
-    }
+    type DecodedUpload = { file: File; size: { width: number; height: number }; key: string; dhash: bigint | null; lumaGrid: Uint8Array | null; provenance: LabelImageProvenance | null; rawBoxes: readonly Box[] | null };
     const decodedItems: (DecodedUpload | { skipped: SkippedImage })[] = [];
 
     for (let i = 0; i < files.length; i++) {
-      const f = files[i]!;
-      const itemMeta = matchedMeta[i];
+      const f = files[i]!, itemMeta = matchedMeta[i];
       let size: { width: number; height: number };
       try { size = await imageSize(f); } catch { decodedItems.push({ skipped: { file: f.name, reason: 'not a readable image' } }); continue; }
-      const raw = new Uint8Array(await f.arrayBuffer());
-      const key = `upload:${hashBytes(raw)}`;
-      let dhash: bigint | null = null;
-      let lumaGrid: Uint8Array | null = null;
-      const bmp = decodeBmp24(raw);
-      if (bmp) {
-        dhash = dhashRgb(bmp.rgb, bmp.width, bmp.height);
-        lumaGrid = lumaGrid64x36Rgb(bmp.rgb, bmp.width, bmp.height);
-      } else {
-        const decoded = await tryDecodeRgba(f);
-        if (decoded) {
-          dhash = dhashRgba(decoded.rgba, decoded.width, decoded.height);
-          lumaGrid = lumaGrid64x36Rgba(decoded.rgba, decoded.width, decoded.height);
-        }
-      }
+      const raw = new Uint8Array(await f.arrayBuffer()), key = `upload:${hashBytes(raw)}`, bmp = decodeBmp24(raw);
+      let dhash: bigint | null = null, lumaGrid: Uint8Array | null = null;
+      if (bmp) { dhash = dhashRgb(bmp.rgb, bmp.width, bmp.height); lumaGrid = lumaGrid64x36Rgb(bmp.rgb, bmp.width, bmp.height); }
+      else { const decoded = await tryDecodeRgba(f); if (decoded) { dhash = dhashRgba(decoded.rgba, decoded.width, decoded.height); lumaGrid = lumaGrid64x36Rgba(decoded.rgba, decoded.width, decoded.height); } }
       const incomingProv = itemMeta?.provenance ? structuredClone(itemMeta.provenance) : null;
-      if (incomingProv) {
-        // Server-computed dHash is authoritative whenever pixels decoded; never trust a spoofed client hash.
-        if (dhash !== null) incomingProv.dhash = formatDhash(dhash);
-        else if (incomingProv.dhash) dhash = parseDhash(incomingProv.dhash);
-      }
-      const rawBoxes = itemMeta?.boxes !== undefined && itemMeta?.boxes !== null ? itemMeta.boxes : null;
-      decodedItems.push({ file: f, size, key, dhash, lumaGrid, provenance: incomingProv, rawBoxes });
+      // Server-computed dHash is authoritative whenever pixels decoded; never trust a spoofed client hash.
+      if (incomingProv) { if (dhash !== null) incomingProv.dhash = formatDhash(dhash); else if (incomingProv.dhash) dhash = parseDhash(incomingProv.dhash); }
+      decodedItems.push({ file: f, size, key, dhash, lumaGrid, provenance: incomingProv, rawBoxes: itemMeta?.boxes ?? null });
     }
 
-    // Phase 2 (synchronous commit): re-read the live job, validate every box against live `j.classes`,
-    // deduplicate against live `j.images` + earlier items in this chunk, and commit atomically.
+    // Phase 2 (synchronous commit): re-read the live job, validate boxes against live `j.classes`, deduplicate, and commit.
     const j = this.#job(id);
-    const validatedBoxes: (Box[] | null)[] = decodedItems.map((entry) =>
-      'skipped' in entry || entry.rawBoxes === null ? null : this.#clipBoxes(j, entry.size.width, entry.size.height, entry.rawBoxes),
-    );
-    const existingKeys = new Map<string, string>();
-    const existingProvKeys = new Map<string, string>();
-    for (const im of j.images) {
-      if (!('blob' in im.from)) continue;
+    const validatedBoxes = decodedItems.map((entry) => ('skipped' in entry || entry.rawBoxes === null ? null : this.#clipBoxes(j, entry.size.width, entry.size.height, entry.rawBoxes)));
+    const existingKeys = new Map<string, string>(), existingProvKeys = new Map<string, string>();
+    for (const im of j.images) if ('blob' in im.from) {
       existingKeys.set(im.from.key, im.file);
       if (im.provenance) existingProvKeys.set(provUploadKey(im.from.key, im.provenance), im.file);
     }
 
-    const added: Img[] = [];
-    const skipped: SkippedImage[] = [];
+    const added: Img[] = [], skipped: SkippedImage[] = [];
     for (let i = 0; i < decodedItems.length; i++) {
       const entry = decodedItems[i]!;
       if ('skipped' in entry) { skipped.push(entry.skipped); continue; }
       const incomingProvKey = entry.provenance ? provUploadKey(entry.key, entry.provenance) : null;
       const dupFile = incomingProvKey ? existingProvKeys.get(incomingProvKey) : existingKeys.get(entry.key);
-      if (dupFile !== undefined) {
-        skipped.push({ file: entry.file.name, reason: `the job already has this image (${dupFile})` });
-        continue;
-      }
+      if (dupFile !== undefined) { skipped.push({ file: entry.file.name, reason: `the job already has this image (${dupFile})` }); continue; }
       const im = this.#pushImage(j, entry.file.name, entry.size.width, entry.size.height, { blob: entry.file, key: entry.key }, added, skipped);
       if (!im) continue;
       existingKeys.set(entry.key, im.file);
       if (incomingProvKey) existingProvKeys.set(incomingProvKey, im.file);
-      im.dhash = entry.dhash;
-      im.lumaGrid = entry.lumaGrid;
+      im.dhash = entry.dhash; im.lumaGrid = entry.lumaGrid;
       const clipped = validatedBoxes[i]!;
-      if (entry.provenance) {
-        if (clipped !== null) entry.provenance.proposed_boxes = clipped.length;
-        im.provenance = entry.provenance;
-      }
+      if (entry.provenance) { if (clipped !== null) entry.provenance.proposed_boxes = clipped.length; im.provenance = entry.provenance; }
       if (clipped !== null) Object.assign(im, { boxes: clipped, status: 'labeled', source: 'model', error: null, reviewed: false });
     }
     this.advance(j, now);
@@ -430,15 +392,15 @@ export class MockLabeling {
     if (r && !r.outcome && r.ids.slice(r.applied * r.batch).includes(im.id)) r.left.add(im.id);
   }
 
-  #expect(im: Img, expect: string | undefined) {
+  #loadImage(id: string, imageId: string, now: number, expect?: string) {
+    const j = this.#job(id, now), im = this.#image(j, imageId);
     const rev = boxRevision(im.boxes);
     if (expect !== undefined && expect !== rev) throw conflict('label_boxes_changed', `image '${im.id}' has other boxes than revision ${expect} (now ${rev})`);
+    return { j, im };
   }
 
   updateImage(id: string, imageId: string, boxes: Box[], now: number, expect?: string): LabelImage {
-    const j = this.#job(id, now);
-    const im = this.#image(j, imageId);
-    this.#expect(im, expect);
+    const { j, im } = this.#loadImage(id, imageId, now, expect);
     const clipped = this.#clipBoxes(j, im.width, im.height, boxes);
     this.#claim(j, im);
     Object.assign(im, { boxes: clipped, status: 'labeled', source: 'manual', error: null, reviewed: true });
@@ -448,9 +410,7 @@ export class MockLabeling {
   }
 
   reviewImage(id: string, imageId: string, reviewed: boolean, now: number, expect?: string): LabelImage {
-    const j = this.#job(id, now);
-    const im = this.#image(j, imageId);
-    this.#expect(im, expect);
+    const { j, im } = this.#loadImage(id, imageId, now, expect);
     this.#notLabeling(im);
     if (im.status !== 'labeled') throw badBody(`image '${imageId}' has no labels to mark reviewed: save its boxes instead`);
     this.#claim(j, im);
@@ -459,8 +419,7 @@ export class MockLabeling {
   }
 
   deleteImage(id: string, imageId: string, now: number) {
-    const j = this.#job(id, now);
-    const im = this.#image(j, imageId);
+    const { j, im } = this.#loadImage(id, imageId, now);
     this.#claim(j, im);
     j.images = j.images.filter((x) => x !== im);
     this.#hub.emit(j.id, (h) => h.removed?.({ id: im.id }));
@@ -587,37 +546,17 @@ export class MockLabeling {
   dataset(id: string, body: LabelDatasetRequest, taken: readonly string[], now: number): MockDatasetSpec {
     const j = this.#job(id, now);
     if (this.#active(j)) throw this.#busy(j);
-    const planned = planMockLabelSplit(j.images, body);
-    const { summary } = planned;
-    if (planned.discardedReservedTest.length > 0) {
-      throw new ApiError(
-        400,
-        'invalid_dataset',
-        `labeling job '${id}' has ${planned.discardedReservedTest.length} reserved untouched test frame(s) (${holdoutSample(planned.discardedReservedTest)}); random split would discard the test holdout`,
-        'use split_strategy "temporal_blocks" to protect the untouched test holdout, or explicitly confirm retiring the holdout (refuse_discarding_test_holdout: false)',
-      );
-    }
-    if (planned.unreviewedReservedTest.length > 0) {
-      throw new ApiError(
-        400,
-        'invalid_dataset',
-        `labeling job '${id}' still has ${planned.unreviewedReservedTest.length} unreviewed reserved untouched test frame(s) (${holdoutSample(planned.unreviewedReservedTest)})`,
-        'review or remove reserved test frames before exporting with reviewed_only so cross-split deduplication and guard gaps protect the test holdout',
-      );
-    }
-    if (planned.unmatchedTestClips.length > 0) {
-      throw new ApiError(400, 'invalid_dataset', `Requested untouched test clip(s) matched no eligible images: ${planned.unmatchedTestClips.join(', ')}.`, 'Fix test_clips or review images from those clips before exporting.');
-    }
-    if (planned.unmatchedValClips.length > 0) {
-      throw new ApiError(400, 'invalid_dataset', `Requested validation clip(s) matched no eligible images: ${planned.unmatchedValClips.join(', ')}.`, 'Fix val_clips or review images from those clips before exporting.');
-    }
+    const planned = planMockLabelSplit(j.images, body), { summary } = planned;
+    const guards: [boolean, string, string][] = [
+      [planned.discardedReservedTest.length > 0, `labeling job '${id}' has ${planned.discardedReservedTest.length} reserved untouched test frame(s) (${holdoutSample(planned.discardedReservedTest)}); random split would discard the test holdout`, 'use split_strategy "temporal_blocks" to protect the untouched test holdout, or explicitly confirm retiring the holdout (refuse_discarding_test_holdout: false)'],
+      [planned.unreviewedReservedTest.length > 0, `labeling job '${id}' still has ${planned.unreviewedReservedTest.length} unreviewed reserved untouched test frame(s) (${holdoutSample(planned.unreviewedReservedTest)})`, 'review or remove reserved test frames before exporting with reviewed_only so cross-split deduplication and guard gaps protect the test holdout'],
+      [planned.unmatchedTestClips.length > 0, `Requested untouched test clip(s) matched no eligible images: ${planned.unmatchedTestClips.join(', ')}.`, 'Fix test_clips or review images from those clips before exporting.'],
+      [planned.unmatchedValClips.length > 0, `Requested validation clip(s) matched no eligible images: ${planned.unmatchedValClips.join(', ')}.`, 'Fix val_clips or review images from those clips before exporting.'],
+      [summary.train_images === 0 && summary.reviewed_only && summary.excluded_unreviewed > 0, `No reviewed images of ${j.name} are ready to export (${summary.excluded_unreviewed} unreviewed).`, 'Review labeled images before exporting with reviewed_only.'],
+      [summary.train_images === 0, `No image of ${j.name} is eligible for training yet.`, 'Label and review some images first.'],
+    ];
+    for (const [bad, msg, hint] of guards) if (bad) throw new ApiError(400, 'invalid_dataset', msg, hint);
     const kept = [...planned.train, ...planned.val, ...planned.test];
-    if (summary.train_images === 0) {
-      if (summary.reviewed_only && summary.excluded_unreviewed > 0) {
-        throw new ApiError(400, 'invalid_dataset', `No reviewed images of ${j.name} are ready to export (${summary.excluded_unreviewed} unreviewed).`, 'Review labeled images before exporting with reviewed_only.');
-      }
-      throw new ApiError(400, 'invalid_dataset', `No image of ${j.name} is eligible for training yet.`, 'Label and review some images first.');
-    }
     const base = (body.name?.trim() || j.name).toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '') || 'labeled';
     let name = base;
     for (let k = 2; taken.includes(name); k++) name = `${base}-${k}`;

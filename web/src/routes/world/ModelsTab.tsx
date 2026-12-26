@@ -13,21 +13,17 @@ import LineChart from '$lib/charts/LineChart';
 import { bytes, compact, ms, num, pct } from '$lib/format';
 import { prefs } from '$lib/prefs';
 import { href } from '$lib/router';
-import Badge from '$lib/ui/Badge';
 import Button from '$lib/ui/Button';
 import Dialog from '$lib/ui/Dialog';
-import EmptyState from '$lib/ui/EmptyState';
-import ErrorState from '$lib/ui/ErrorState';
 import Field from '$lib/ui/Field';
 import Ident from '$lib/ui/Ident';
 import KpiStrip from '$lib/ui/KpiStrip';
 import Panel from '$lib/ui/Panel';
 import Segmented from '$lib/ui/Segmented';
 import Stat from '$lib/ui/Stat';
-import TableState from '$lib/ui/TableState';
 import { toast } from '$lib/ui/toast';
-import HorizonTable from './HorizonTable';
-import { autoSelectFirst, errMsg, formatPsnr, formatWorldSize, ROLLOUT_METRIC_OPTIONS, rolloutPoints, rowSelectKey } from './worldCanvas';
+import HorizonTable, { WorldCaps, WorldTableEmpty } from './HorizonTable';
+import { autoSelectFirst, errMsg, formatPsnr, formatWorldSize, removeWorldItem, ROLLOUT_METRIC_OPTIONS, rolloutPoints, rowSelectKey } from './worldCanvas';
 
 interface ModelsTabProps {
   setupAction?: JSX.Element; models: WorldModel[]; loading: boolean; error: unknown; rlEnabled?: boolean;
@@ -91,13 +87,8 @@ export default function ModelsTab(props: ModelsTabProps) {
   }
 
   // page-level: Delete runs from a table row, never while the Export dialog is open.
-  async function removeModel(m: WorldModel) {
-    try {
-      await hub.api.deleteWorldModel(m.id);
-      if (selectedId.peek() === m.id) selectedId.set(null);
-      props.onRefresh(); toast.info(`Deleted world model ${m.name}.`);
-    } catch (err) { toast.error(err, 'Could not delete world model'); }
-  }
+  const removeModel = (m: WorldModel) =>
+    removeWorldItem(() => hub.api.deleteWorldModel(m.id), m.id, selectedId, props.onRefresh, `Deleted world model ${m.name}.`, 'Could not delete world model');
 
   return (
     <div class="world-models" data-world-tab="models">
@@ -113,14 +104,10 @@ export default function ModelsTab(props: ModelsTabProps) {
               </thead>
             ) : null}
             <tbody>
-              {props.error && !props.models.length ? (
-                <TableState cols={6}><ErrorState error={props.error} title="Could not load world models" retry={props.onRefresh} /></TableState>
-              ) : props.loading && !props.models.length ? (
-                <TableState cols={6}><p role="status">Loading models…</p></TableState>
-              ) : props.models.length === 0 ? (
-                <TableState cols={6}>
-                  <EmptyState icon={Box} title="No world models yet" description="Complete a training run to evaluate or export its checkpoint." actions={props.setupAction} />
-                </TableState>
+              {!props.models.length ? (
+                <WorldTableEmpty cols={6} error={props.error} loading={props.loading} errorTitle="Could not load world models"
+                  loadingText="Loading models…" onRefresh={props.onRefresh} icon={Box} emptyTitle="No world models yet"
+                  emptyDescription="Complete a training run to evaluate or export its checkpoint." actions={props.setupAction} />
               ) : (
                 <For each={props.models} key={(m) => m.id}>
                   {(m) => {
@@ -131,8 +118,7 @@ export default function ModelsTab(props: ModelsTabProps) {
                         <td>
                           <div class="name-cell">
                             <span class="name">{m().name}</span>
-                            {(m().memory_channels ?? 0) > 0 ? <Badge>{`mem ${m().memory_channels}ch`}</Badge> : null}
-                            {isVae() ? <Badge tone="accent">VAE</Badge> : m().latent_space ? <Badge tone="accent">Latent</Badge> : null}
+                            <WorldCaps mem={m().memory_channels} vae={isVae()} latent={m().latent_space} />
                           </div>
                         </td>
                         <td class="hide-sm">
@@ -192,8 +178,7 @@ export default function ModelsTab(props: ModelsTabProps) {
           <div class="model-info">
             <h3>{selectedModel.get()!.name}</h3>
             <span>{formatWorldSize(selectedModel.get()!.width, selectedModel.get()!.height, selectedModel.get()!.imgsz)}</span>
-            {(selectedModel.get()!.memory_channels ?? 0) > 0 ? <Badge>{`mem ${selectedModel.get()!.memory_channels}ch`}</Badge> : null}
-            {selectedModel.get()!.latent_space ? <Badge>Latent</Badge> : null}
+            <WorldCaps mem={selectedModel.get()!.memory_channels} latent={selectedModel.get()!.latent_space} latentTone="neutral" />
             <span>{`${selectedModel.get()!.solver} · ${selectedModel.get()!.denoise_steps} steps`}</span>
           </div>
           {selectedReport.get() ? (

@@ -372,6 +372,9 @@ export class MockApi extends MockServer implements Api {
   }
 
   // ---------- agent labeling ----------
+  #abortable<T>(signal: AbortSignal | undefined, msg: string, run: () => Promise<T>): Promise<T> {
+    return signal?.aborted ? Promise.reject(new DOMException(msg, 'AbortError')) : run();
+  }
   #lbl = <T>(path: string, fn: (l: typeof this.state.label, now: number) => T | Promise<T>, latency?: number): Promise<T> =>
     this.featureCall(this.labeling(), path, 'Agent labeling needs a real server.', 'Start folo serve without --mock to label images.', () => fn(this.state.label, Date.now()), latency);
 
@@ -379,11 +382,7 @@ export class MockApi extends MockServer implements Api {
   labelJobs(): Promise<LabelJob[]> { return this.#lbl('GET /api/label/jobs', (l, t) => l.jobs(t)); }
   labelJob(id: string): Promise<LabelJob> { return this.#lbl(`GET /api/label/jobs/${id}`, (l, t) => l.job(id, t)); }
   createLabelJob(body: CreateLabelJob, signal?: AbortSignal): Promise<LabelJob> {
-    if (signal?.aborted) return Promise.reject(new DOMException('Request aborted.', 'AbortError'));
-    return this.#lbl('POST /api/label/jobs', (l, t) => {
-      if (signal?.aborted) throw new DOMException('Request aborted.', 'AbortError');
-      return l.create(body, t);
-    }, 300);
+    return this.#abortable(signal, 'Request aborted.', () => this.#lbl('POST /api/label/jobs', (l, t) => { if (signal?.aborted) throw new DOMException('Request aborted.', 'AbortError'); return l.create(body, t); }, 300));
   }
   updateLabelJob(id: string, body: UpdateLabelJob): Promise<LabelJob> { return this.#lbl(`PUT /api/label/jobs/${id}`, (l, t) => l.update(id, body, t)); }
   deleteLabelJob(id: string): Promise<void> { return this.#lbl(`DELETE /api/label/jobs/${id}`, (l, t) => l.delete(id, t)); }
@@ -398,35 +397,31 @@ export class MockApi extends MockServer implements Api {
   async labelImageUrl(jobId: string, imageId: string, thumb?: number): Promise<string> { return this.state.label.imageUrl(jobId, imageId, thumb); }
 
   addLabelImages(jobId: string, files: File[], onprogress?: (p: UploadProgress) => void, meta?: readonly UploadImageMeta[], signal?: AbortSignal): Promise<LabelImagesAdded> {
-    if (signal?.aborted) return Promise.reject(new DOMException('Upload aborted.', 'AbortError'));
-    return this.#lbl(`POST /api/label/jobs/${jobId}/images`, async (l) => {
+    return this.#abortable(signal, 'Upload aborted.', () => this.#lbl(`POST /api/label/jobs/${jobId}/images`, async (l) => {
       const resolved = resolveUploadMeta(files, meta, badBody);
       const send = async (chunk: File[], offset: number) => {
         if (signal?.aborted) throw new DOMException('Upload aborted.', 'AbortError');
-        const chunkMeta = sliceChunkMeta(chunk, offset, resolved);
-        const part = await l.upload(jobId, chunk, Date.now(), chunkMeta);
+        const part = await l.upload(jobId, chunk, Date.now(), sliceChunkMeta(chunk, offset, resolved));
         if (this.latency > 0) await sleep(this.latency * 2);
         if (signal?.aborted) throw new DOMException('Upload aborted.', 'AbortError');
         return part;
       };
       return (await uploadInChunks(files, send, onprogress, resolved, { makeError: badBody }, signal)) ?? { added: [], skipped: [], job: l.job(jobId, Date.now()) };
-    });
+    }));
   }
 
   previewLabelDataset(jobId: string, body: LabelDatasetRequest, signal?: AbortSignal): Promise<LabelSplitSummary> {
-    if (signal?.aborted) return Promise.reject(new DOMException('Request aborted.', 'AbortError'));
-    return this.#lbl(`POST /api/label/jobs/${jobId}/dataset/preview`, (l, t) => l.previewDataset(jobId, body, t), 120);
+    return this.#abortable(signal, 'Request aborted.', () => this.#lbl(`POST /api/label/jobs/${jobId}/dataset/preview`, (l, t) => l.previewDataset(jobId, body, t), 120));
   }
 
   createLabelDataset(jobId: string, body: LabelDatasetRequest, signal?: AbortSignal): Promise<Dataset> {
-    if (signal?.aborted) return Promise.reject(new DOMException('Request aborted.', 'AbortError'));
-    return this.#lbl(`POST /api/label/jobs/${jobId}/dataset`, (l, t) => {
+    return this.#abortable(signal, 'Request aborted.', () => this.#lbl(`POST /api/label/jobs/${jobId}/dataset`, (l, t) => {
       if (signal?.aborted) throw new DOMException('Request aborted.', 'AbortError');
       const spec = l.dataset(jobId, body, this.state.datasets.map((d) => d.name), t);
       this.state.datasets.unshift(spec);
       l.announce(jobId, t);
       return toDataset(spec, this.state.t0, true);
-    }, 700);
+    }, 700));
   }
 
   labelEvents(jobId: string, h: LabelEventHandlers): () => void {
@@ -579,46 +574,28 @@ export class MockApi extends MockServer implements Api {
     return this.call(() => {
       if (this.scenario === 'no-throughput') throw this.noRoute(`POST /api/models/${id}/profile`);
       const budget = body.budget_ms ?? null;
+      const checkImgsz = (v: number, label = 'must be') => { if (!Number.isInteger(v) || v < 32 || v > 2048 || v % 32 !== 0) throw badBody(`field \`imgsz\`: ${label} a multiple of 32 in 32..=2048, got ${v}`); };
       if (budget !== null && (!Number.isFinite(budget) || budget <= 0)) throw badBody('field `budget_ms`: must be finite and > 0');
-      if (body.override_preset != null && !['fast', 'balanced', 'accurate'].includes(body.override_preset))
-        throw badBody('field `override_preset`: expected fast, balanced, or accurate');
-      if (body.task != null && !['predict', 'val'].includes(body.task))
-        throw badBody('field `task`: expected predict or val');
-      if (body.imgsz !== undefined && (!Number.isInteger(body.imgsz) || body.imgsz < 32 || body.imgsz > 2048 || body.imgsz % 32 !== 0))
-        throw badBody(`field \`imgsz\`: must be a multiple of 32 in 32..=2048, got ${body.imgsz}`);
-      if (body.conf !== undefined && (!Number.isFinite(body.conf) || body.conf < 0 || body.conf > 1))
-        throw badBody(`field \`conf\`: must be in 0..=1, got ${body.conf}`);
-      if (body.max_det !== undefined && (!Number.isInteger(body.max_det) || body.max_det < 1 || body.max_det > 3000))
-        throw badBody(`field \`max_det\`: must be in 1..=3000, got ${body.max_det}`);
-      if (body.warmup !== undefined && (!Number.isInteger(body.warmup) || body.warmup < 0 || body.warmup > 20))
-        throw badBody(`field \`warmup\`: must be at most 20, got ${body.warmup}`);
-      if (body.repeats !== undefined && (!Number.isInteger(body.repeats) || body.repeats < 1 || body.repeats > 100))
-        throw badBody(`field \`repeats\`: must be in 1..=100, got ${body.repeats}`);
-      const hasDs = body.dataset_id !== undefined, hasIm = body.image_id !== undefined;
-      if (hasDs !== hasIm || (hasDs && (!body.dataset_id!.trim() || !body.image_id!.trim())))
+      if (body.override_preset != null && !['fast', 'balanced', 'accurate'].includes(body.override_preset)) throw badBody('field `override_preset`: expected fast, balanced, or accurate');
+      if (body.task != null && !['predict', 'val'].includes(body.task)) throw badBody('field `task`: expected predict or val');
+      if (body.imgsz !== undefined) checkImgsz(body.imgsz);
+      if (body.conf !== undefined && (!Number.isFinite(body.conf) || body.conf < 0 || body.conf > 1)) throw badBody(`field \`conf\`: must be in 0..=1, got ${body.conf}`);
+      if (body.max_det !== undefined) checkInt(body.max_det, 1, 3000, `field \`max_det\`: must be in 1..=3000, got ${body.max_det}`);
+      if (body.warmup !== undefined) checkInt(body.warmup, 0, 20, `field \`warmup\`: must be at most 20, got ${body.warmup}`);
+      if (body.repeats !== undefined) checkInt(body.repeats, 1, 100, `field \`repeats\`: must be in 1..=100, got ${body.repeats}`);
+      if ((body.dataset_id !== undefined) !== (body.image_id !== undefined) || (body.dataset_id !== undefined && (!body.dataset_id.trim() || !body.image_id!.trim())))
         throw badBody('field `dataset_id`: dataset_id and image_id must both be non-empty when profiling on a dataset image');
-      const task = body.task ?? 'predict';
-      const model = body.imgsz === undefined ? this.findModel(id) : undefined;
-      const imgsz = body.imgsz ?? model!.imgsz;
-      if (!Number.isInteger(imgsz) || imgsz < 32 || imgsz > 2048 || imgsz % 32 !== 0)
-        throw badBody(`field \`imgsz\`: effective imgsz must be a multiple of 32 in 32..=2048, got ${imgsz}`);
+      const task = body.task ?? 'predict', model = body.imgsz === undefined ? this.findModel(id) : undefined, imgsz = body.imgsz ?? model!.imgsz;
+      checkImgsz(imgsz, 'effective imgsz must be');
       const warmup = body.warmup ?? 5, repeats = body.repeats ?? 20;
-      const pixelPasses = imgsz * imgsz * (warmup + repeats);
-      if (pixelPasses > 640 * 640 * 256)
+      if (imgsz * imgsz * (warmup + repeats) > 640 * 640 * 256)
         throw badBody(`field \`repeats\`: combined profiling workload (${imgsz}x${imgsz} x ${warmup + repeats} passes) exceeds the server limit`);
-      const m = model ?? this.findModel(id);
-      const now = Date.now();
-      const active = this.state.runs.find((p) => this.state.created.has(p.id) && !p.cloud && ['queued', 'running', 'stopping'].includes(progressAt(p, now).status));
-      if (active)
+      const m = model ?? this.findModel(id), now = Date.now();
+      if (this.state.runs.some((p) => this.state.created.has(p.id) && !p.cloud && ['queued', 'running', 'stopping'].includes(progressAt(p, now).status)))
         throw conflict('run_active', 'a training run is queued or running; profiling now would measure both slower', 'wait until it finishes (or stop it), then profile again');
       let width = 640, height = 480, probeSource = 'synthetic';
-      if (body.dataset_id && body.image_id) {
-        const img = image(this.spec(body.dataset_id), imageIndex(body.image_id));
-        width = img.width; height = img.height; probeSource = 'image';
-      }
-      const scale = (imgsz / 640) ** 2;
-      const baseInf = archInfo[m.arch].ms * scale;
-      const pre = round(0.62 * Math.sqrt(scale), 2);
+      if (body.dataset_id && body.image_id) { const img = image(this.spec(body.dataset_id), imageIndex(body.image_id)); [width, height, probeSource] = [img.width, img.height, 'image']; }
+      const scale = (imgsz / 640) ** 2, baseInf = archInfo[m.arch].ms * scale, pre = round(0.62 * Math.sqrt(scale), 2);
       const presets: PresetProfileEntry[] = (['fast', 'balanced', 'accurate'] as const).map((preset) => {
         const eff = mockEffectiveInference(m, task, { preset, imgsz, conf: body.conf, max_det: body.max_det, rect: body.rect });
         const postBase = eff.fusion === 'none' ? 0.16 : eff.refine_edges ? 0.92 : eff.score === 'none' ? 0.34 : 0.46;
@@ -629,34 +606,18 @@ export class MockApi extends MockServer implements Api {
           postprocess_ms: round(postBase, 2), mean_detections: 4, meets_budget: budget === null ? null : med <= budget,
         };
       });
-      const formatBudgetMs = (b: number) => (b >= 1 ? b.toFixed(1) : b >= 0.05 ? b.toFixed(2) : String(b));
       const sameExec = (a: PresetProfileEntry, b: PresetProfileEntry) =>
         a.effective.fusion === b.effective.fusion && a.effective.score === b.effective.score && a.effective.refine_edges === b.effective.refine_edges && a.effective.iou === b.effective.iou;
       const distinct = presets.filter((e, i) => !presets.slice(0, i).some((p) => sameExec(p, e)));
-      const balDistinct = !sameExec(presets[1]!, presets[0]!);
-      const accDistinct = !sameExec(presets[2]!, presets[1]!);
-      let recommended: InferencePreset = 'balanced';
-      let meetsBudget: boolean | null = null;
-      let reason = `balanced is the checkpoint-aware default (fast ${presets[0]!.median_ms.toFixed(2)} ms, balanced ${presets[1]!.median_ms.toFixed(2)} ms, accurate ${presets[2]!.median_ms.toFixed(2)} ms); pass budget_ms to auto-select for a latency target`;
+      let recommended: InferencePreset = 'balanced', meetsBudget: boolean | null = null;
+      let reason = `balanced is the checkpoint-aware default (${presets.map((e) => `${e.preset} ${e.median_ms.toFixed(2)} ms`).join(', ')}); pass budget_ms to auto-select for a latency target`;
       if (budget !== null) {
-        const bStr = formatBudgetMs(budget);
-        if (accDistinct && presets[2]!.median_ms <= budget) {
-          recommended = 'accurate'; meetsBudget = true;
-          reason = `accurate meets the ${bStr} ms budget (median ${presets[2]!.median_ms.toFixed(2)} ms, p90 ${presets[2]!.p90_ms.toFixed(2)} ms)`;
-        } else if (balDistinct && presets[1]!.median_ms <= budget) {
-          recommended = 'balanced'; meetsBudget = true;
-          reason = `balanced meets the ${bStr} ms budget (median ${presets[1]!.median_ms.toFixed(2)} ms, p90 ${presets[1]!.p90_ms.toFixed(2)} ms)`;
-        } else if (presets[0]!.median_ms <= budget) {
-          recommended = 'fast'; meetsBudget = true;
-          reason = `fast meets the ${bStr} ms budget (median ${presets[0]!.median_ms.toFixed(2)} ms, p90 ${presets[0]!.p90_ms.toFixed(2)} ms)`;
-        } else {
-          const fastest = distinct.reduce((best, cur) => (cur.median_ms < best.median_ms ? cur : best), distinct[0]!);
-          recommended = fastest.preset; meetsBudget = false;
-          reason = `fastest measured preset (${fastest.preset}, median ${fastest.median_ms.toFixed(2)} ms) exceeds the ${bStr} ms budget`;
-        }
+        const bStr = budget >= 1 ? budget.toFixed(1) : budget >= 0.05 ? budget.toFixed(2) : String(budget);
+        const pick = [...distinct].reverse().find((e) => e.median_ms <= budget);
+        if (pick) { recommended = pick.preset; meetsBudget = true; reason = `${pick.preset} meets the ${bStr} ms budget (median ${pick.median_ms.toFixed(2)} ms, p90 ${pick.p90_ms.toFixed(2)} ms)`; }
+        else { const fastest = distinct.reduce((best, cur) => (cur.median_ms < best.median_ms ? cur : best), distinct[0]!); recommended = fastest.preset; meetsBudget = false; reason = `fastest measured preset (${fastest.preset}, median ${fastest.median_ms.toFixed(2)} ms) exceeds the ${bStr} ms budget`; }
       }
-      const selected = body.override_preset ?? recommended;
-      const overridden = body.override_preset != null;
+      const selected = body.override_preset ?? recommended, overridden = body.override_preset != null;
       if (overridden) reason += selected === recommended ? ` (explicit override matches recommendation: ${selected})` : ` (overridden to ${selected} by explicit selection)`;
       return {
         model_id: m.id, arch: m.arch, device: 'gpu:0', precision: m.precision ?? 'f32', task,

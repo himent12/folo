@@ -46,18 +46,11 @@ export default function AgentFields(props: {
       {props.agentsError && !props.agents ? (
         <ErrorState error={props.agentsError} title="Could not ask which agents are installed" retry={props.retryAgents} compact />
       ) : !props.agents ? (
-        <div class="sk" aria-hidden="true">
-          <Skeleton w="64px" h="12px" /><Skeleton h="32px" r="var(--radius-md)" />
-          <Skeleton w="64px" h="12px" /><Skeleton h="32px" r="var(--radius-md)" />
-        </div>
+        <div class="sk" aria-hidden="true"><Skeleton w="64px" h="12px" /><Skeleton h="32px" r="var(--radius-md)" /><Skeleton w="64px" h="12px" /><Skeleton h="32px" r="var(--radius-md)" /></div>
       ) : (
         <>
           <Field label="CLI" hint={notReady.get().map((a) => `${a.name}: ${a.hint}`).join(' ') || undefined}>
-            <Segmented
-              label="Agent CLI" wrap value={agent.get()?.id ?? 'claude'}
-              options={(props.agents ?? []).map((a) => ({ value: a.id, label: a.name, disabled: !a.available, tip: a.hint ?? undefined }))}
-              onchange={(id) => props.choice.pick(id)}
-            />
+            <Segmented label="Agent CLI" wrap value={agent.get()?.id ?? 'claude'} options={(props.agents ?? []).map((a) => ({ value: a.id, label: a.name, disabled: !a.available, tip: a.hint ?? undefined }))} onchange={(id) => props.choice.pick(id)} />
           </Field>
           {agent.get() ? (
             <>
@@ -78,21 +71,15 @@ export default function AgentFields(props: {
 const ModelId = (props: { id: string }) => <span class="model"><span>{props.id}</span></span>;
 
 function LastRun(props: { job: LabelJob; run: LabelRun; agents: readonly LabelAgent[] | undefined }) {
-  const used = computed(() => usageFacts(props.run.usage));
-  const total = computed(() => (props.job.usage.calls > props.run.usage.calls ? usageFacts(props.job.usage) : []));
-  const who = computed(() => runAgent(props.run, props.agents));
+  const used = computed(() => usageFacts(props.run.usage)), total = computed(() => (props.job.usage.calls > props.run.usage.calls ? usageFacts(props.job.usage) : [])), who = computed(() => runAgent(props.run, props.agents));
   return (
     <div class="last">
       <p class="group-label">Last run</p>
-      <p class="line num">
-        <Meta>
-          <span>{props.run.outcome ? OUTCOME[props.run.outcome] : 'Running'}</span>
-          <span>{num(props.run.done)} labeled</span>
-          {props.run.failed ? <span>{num(props.run.failed)} failed</span> : null}
-          <span>{who.get()[0]}</span><ModelId id={who.get()[1]} />
-          {props.run.finished ? <span>{ago(props.run.finished)}</span> : null}
-        </Meta>
-      </p>
+      <p class="line num"><Meta>
+        <span>{props.run.outcome ? OUTCOME[props.run.outcome] : 'Running'}</span><span>{num(props.run.done)} labeled</span>
+        {props.run.failed ? <span>{num(props.run.failed)} failed</span> : null}<span>{who.get()[0]}</span><ModelId id={who.get()[1]} />
+        {props.run.finished ? <span>{ago(props.run.finished)}</span> : null}
+      </Meta></p>
       {used.get().length ? <p class="line num"><Meta><For each={used.get()}>{(f) => <span>{f()}</span>}</For></Meta></p> : null}
       {total.get().length ? <p class="line num"><Meta><span>All runs</span><For each={total.get()}>{(f) => <span>{f()}</span>}</For></Meta></p> : null}
       {used.get().length ? <p class="last-note">Tokens and cost as reported by the agent.</p> : null}
@@ -110,12 +97,8 @@ export function AgentPanel(props: {
   const instructions = bindable(props, 'instructions', ''), uid = createUniqueId();
   const running = computed(() => props.job.status !== 'idle'), run = computed(() => props.job.run);
   const who = computed((): [string, string] => (run.get() ? runAgent(run.get()!, props.agents) : ['', '']));
-  const failed = computed(() => !running.get() && run.get()?.outcome === 'failed');
-  const n = computed(() => toLabel(props.job)), agent = computed(() => props.choice.agent);
-  function resolveInstructions(keepDraft: boolean) {
-    props.onresolveinstructions?.(keepDraft);
-    document.getElementById(`${uid}-instructions`)?.focus();
-  }
+  const failed = computed(() => !running.get() && run.get()?.outcome === 'failed'), n = computed(() => toLabel(props.job)), agent = computed(() => props.choice.agent);
+  const resolveInstructions = (keepDraft: boolean) => { props.onresolveinstructions?.(keepDraft); document.getElementById(`${uid}-instructions`)?.focus(); };
   const why = computed(() =>
     props.job.counts.images === 0 ? 'Add images to label first'
       : !agent.get() ? (props.agents ? 'Install Claude Code, Codex or Antigravity on the server’s machine' : 'Checking which agents are installed')
@@ -123,15 +106,12 @@ export function AgentPanel(props: {
       : instructions.get().length > INSTRUCTIONS_MAX ? 'Shorten the instructions first' : null,
   );
   const done = computed(() => { const r = run.get(); return r ? r.done + r.failed : 0; });
-  const waiting = computed(() => props.job.status === 'running' && !!run.get() && done.get() === 0);
-  const elapsed = signal(0);
+  const waiting = computed(() => props.job.status === 'running' && !!run.get() && done.get() === 0), elapsed = signal(0);
   effect(() => {
     const r = run.get();
     if (!waiting.get() || !r) return;
     const from = Date.parse(r.started), tick = () => elapsed.set(Math.max(0, (Date.now() - from) / 1000));
-    tick();
-    const t = setInterval(tick, 1000);
-    return () => clearInterval(t);
+    tick(); const t = setInterval(tick, 1000); return () => clearInterval(t);
   });
 
   return (
@@ -151,31 +131,22 @@ export function AgentPanel(props: {
           <>
             {failed.get() && run.get() ? (
               <>
-                <Callout tone="danger" icon={CircleAlert} title={`${AGENT_NAME[run.get()!.agent]} stopped`} role="alert" label="Last run failed">
-                  <CodeText text={sentence(run.get()!.error ?? 'The agent kept failing.')} />
-                </Callout>
+                <Callout tone="danger" icon={CircleAlert} title={`${AGENT_NAME[run.get()!.agent]} stopped`} role="alert" label="Last run failed"><CodeText text={sentence(run.get()!.error ?? 'The agent kept failing.')} /></Callout>
                 {run.get()!.hint ? <p class="note"><CodeText text={sentence(run.get()!.hint!)} /></p> : null}
               </>
             ) : null}
             {n.get() > 0 || props.job.counts.images === 0 ? (
               <>
-                <Gate reason={why.get()}>
-                  {(reason) => (
-                    <Button variant={reason() ? 'secondary' : 'primary'} icon={failed.get() ? RotateCw : Sparkles} block loading={props.starting} disabled={!!reason()} aria-describedby={reason()} onclick={props.onstart}>
-                      {failed.get() ? 'Try again' : n.get() > 0 ? `Label ${images(n.get())}` : 'Label images'}
-                    </Button>
-                  )}
-                </Gate>
+                <Gate reason={why.get()}>{(reason) => (
+                  <Button variant={reason() ? 'secondary' : 'primary'} icon={failed.get() ? RotateCw : Sparkles} block loading={props.starting} disabled={!!reason()} aria-describedby={reason()} onclick={props.onstart}>
+                    {failed.get() ? 'Try again' : n.get() > 0 ? `Label ${images(n.get())}` : 'Label images'}
+                  </Button>
+                )}</Gate>
                 {why.get() ? <p class="note" data-gate-why>{why.get()}</p> : agent.get() ? (
                   <p class="note">{agent.get()!.name} · {modelLabel(props.choice.model || null, agent.get())} · {props.choice.effort} effort{props.choice.fast ? ' · fast' : ''}. The boxes are a draft for you to review.</p>
                 ) : null}
               </>
-            ) : (
-              <>
-                <p class="note">Every image has labels. Review them, then create a dataset.</p>
-                <Button icon={RotateCw} block disabled={!agent.get()} onclick={props.onagain}>Label all again</Button>
-              </>
-            )}
+            ) : (<><p class="note">Every image has labels. Review them, then create a dataset.</p><Button icon={RotateCw} block disabled={!agent.get()} onclick={props.onagain}>Label all again</Button></>)}
             {props.startError ? <ErrorState error={props.startError} title="Could not start the agent" compact /> : null}
             {run.get() ? <LastRun job={props.job} run={run.get()!} agents={props.agents} /> : null}
           </>
@@ -184,12 +155,9 @@ export function AgentPanel(props: {
       {!running.get() ? (
         <div class="sec">
           <AgentFields agents={props.agents} agentsError={props.agentsError} retryAgents={props.retryAgents} choice={props.choice} />
-          {props.choice.fastOffered ? (
-            <Switch label="Fast" hint={`${agent.get()!.name}'s faster service tier: answers sooner and uses more of the account's usage.`} checked={props.choice.fast} onchange={(on) => (props.choice.fast = on)} />
-          ) : null}
+          {props.choice.fastOffered ? <Switch label="Fast" hint={`${agent.get()!.name}'s faster service tier: answers sooner and uses more of the account's usage.`} checked={props.choice.fast} onchange={(on) => (props.choice.fast = on)} /> : null}
         </div>
       ) : null}
-
       <div class="sec">
         <Field label="Instructions" for={`${uid}-instructions`} error={props.instructionsError} hint={running.get() ? 'You can edit these after the run.' : props.instructionsSaved ? 'Saved. Sent with every image.' : 'Describe what to include or ignore. Sent with every image.'}>
           <TextArea id={`${uid}-instructions`} bind:value={instructions} rows={running.get() ? 3 : 5} readonly={running.get() || props.starting} placeholder="None: the agent goes by the class names alone." onblur={props.onsaveinstructions} />
@@ -198,18 +166,11 @@ export function AgentPanel(props: {
           <div class="progress">
             <p class="note" role="status">Instructions changed elsewhere. Your draft is above. The saved version is below.</p>
             <div class="saved-copy">{props.otherInstructions || 'No instructions'}</div>
-            {!running.get() ? (
-              <div class="chips">
-                <Button size="sm" onclick={() => resolveInstructions(false)}>Use saved</Button>
-                <Button size="sm" onclick={() => resolveInstructions(true)}>Edit my draft</Button>
-              </div>
-            ) : null}
+            {!running.get() ? <div class="chips"><Button size="sm" onclick={() => resolveInstructions(false)}>Use saved</Button><Button size="sm" onclick={() => resolveInstructions(true)}>Edit my draft</Button></div> : null}
           </div>
         ) : null}
         <Field label="Classes" aside={() => (
-          <Gate reason={running.get() ? 'Classes can be changed once the agent is done' : null}>
-            {(reason) => <Button variant="ghost" size="sm" icon={Pencil} disabled={!!reason()} aria-describedby={reason()} onclick={props.onedit}>Edit</Button>}
-          </Gate>
+          <Gate reason={running.get() ? 'Classes can be changed once the agent is done' : null}>{(reason) => <Button variant="ghost" size="sm" icon={Pencil} disabled={!!reason()} aria-describedby={reason()} onclick={props.onedit}>Edit</Button>}</Gate>
         )}>
           <ul class="chips" aria-label="Classes"><Index each={props.job.classes}>{(c, i) => <li class="chip"><span class="sw" style:background={classColor(i)}></span>{c()}</li>}</Index></ul>
         </Field>

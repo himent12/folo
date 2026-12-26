@@ -55,22 +55,12 @@ export default function RlLab(props: { system?: SystemInfo }) {
       {available.get() ? (
         <Panel title="Train a policy" meta="Omni · Server CPU">
           <div class="setup">
-            <Field label="Environment">
-              <Segmented<WorldRlEnvironment> label="Environment" options={environments} value={s().environment.get()} disabled={disabled()} onchange={(v) => s().environment.set(v)} />
-            </Field>
-            <Field label="Iterations">
-              <Segmented label="Iterations" options={budgets} value={String(s().iterations.get())} disabled={disabled()} onchange={(v) => s().iterations.set(Number(v))} />
-            </Field>
-            <div class="seed">
-              <Field label="Seed" for="rl-seed" error={invalid() ? 'Enter 0–4294967295.' : null}>
-                <Input id="rl-seed" inputmode="numeric" value={s().seed.get()} disabled={disabled()} oninput={(e) => s().seed.set(e.currentTarget.value)} />
-              </Field>
-            </div>
+            <Field label="Environment"><Segmented<WorldRlEnvironment> label="Environment" options={environments} value={s().environment.get()} disabled={disabled()} onchange={(v) => s().environment.set(v)} /></Field>
+            <Field label="Iterations"><Segmented label="Iterations" options={budgets} value={String(s().iterations.get())} disabled={disabled()} onchange={(v) => s().iterations.set(Number(v))} /></Field>
+            <div class="seed"><Field label="Seed" for="rl-seed" error={invalid() ? 'Enter 0–4294967295.' : null}><Input id="rl-seed" inputmode="numeric" value={s().seed.get()} disabled={disabled()} oninput={(e) => s().seed.set(e.currentTarget.value)} /></Field></div>
             <div class="launch">
-              <Button variant={s().running ? 'secondary' : 'primary'} icon={s().running ? Square : Play}
-                disabled={!s().running && invalid()} aria-disabled={waiting() || undefined} aria-busy={waiting() || undefined}
-                onkeydown={(e) => { if (e.repeat && e.key === 'Enter') e.preventDefault(); }}
-                onclick={() => { if (!waiting()) void (s().running ? s().cancel() : s().start()); }}>
+              <Button variant={s().running ? 'secondary' : 'primary'} icon={s().running ? Square : Play} disabled={!s().running && invalid()} aria-disabled={waiting() || undefined} aria-busy={waiting() || undefined}
+                onkeydown={(e) => { if (e.repeat && e.key === 'Enter') e.preventDefault(); }} onclick={() => { if (!waiting()) void (s().running ? s().cancel() : s().start()); }}>
                 {checking() ? 'Checking start…' : waiting() ? (s().running ? 'Stopping…' : 'Starting…') : s().running ? 'Stop experiment' : 'Start experiment'}
               </Button>
             </div>
@@ -78,10 +68,7 @@ export default function RlLab(props: { system?: SystemInfo }) {
           <p class="help">{hint()} Each run starts from scratch.</p>
         </Panel>
       ) : (
-        <div class="guide">
-          <h2>Reinforcement learning</h2>
-          <p>Explore a recorded experiment. To train your own policy, connect to a FOLO server with RL Lab enabled.</p>
-        </div>
+        <div class="guide"><h2>Reinforcement learning</h2><p>Explore a recorded experiment. To train your own policy, connect to a FOLO server with RL Lab enabled.</p></div>
       )}
 
       {s().error.get() ? (
@@ -93,8 +80,7 @@ export default function RlLab(props: { system?: SystemInfo }) {
 
       <div class="summary" hidden={checking()}>
         <div class="identity">
-          {data() ? <Badge tone={shown().phase === 'failed' ? 'danger' : shown().phase === 'completed' ? 'success' : 'neutral'}>{phaseNames[shown().phase]}</Badge>
-            : <Badge tone="info">Recorded example</Badge>}
+          {data() ? <Badge tone={shown().phase === 'failed' ? 'danger' : shown().phase === 'completed' ? 'success' : 'neutral'}>{phaseNames[shown().phase]}</Badge> : <Badge tone="info">Recorded example</Badge>}
           <h2>{title(shown().config.environment)}</h2>
           <span class="num">Seed {shown().config.seed} · {shown().config.iterations} iterations</span>
         </div>

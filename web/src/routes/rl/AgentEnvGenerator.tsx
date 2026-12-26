@@ -8,7 +8,6 @@ import type { Resource } from '$lib/api/resource';
 import type { GenerateRlEnvsResponse, LabelAgent, RlBaseModel } from '$lib/api/types';
 import { count, sentence } from '$lib/format';
 import Badge from '$lib/ui/Badge';
-import Button from '$lib/ui/Button';
 import CodeText from '$lib/ui/CodeText';
 import Field from '$lib/ui/Field';
 import Input from '$lib/ui/Input';
@@ -26,24 +25,16 @@ import { SubmitAction, formRequest } from './Controls';
 import { quickPromptsFor, type DifficultySpread } from './state';
 
 const COUNT_PRESETS = ['2', '4', '6', '8'].map((value) => ({ value, label: value }));
-
 const SPREAD_OPTIONS: { value: DifficultySpread; label: string }[] = [
-  { value: 'curriculum', label: 'Curriculum' },
-  { value: 'uniform', label: 'Uniform' },
-  { value: 'hard', label: 'Hard' },
+  { value: 'curriculum', label: 'Curriculum' }, { value: 'uniform', label: 'Uniform' }, { value: 'hard', label: 'Hard' },
 ];
 
 export default function AgentEnvGenerator(props: {
-  baseModel: RlBaseModel | null;
-  isActiveBase: (id: string) => boolean;
-  selectedIds: readonly string[];
-  agents: Resource<LabelAgent[]>;
-  onGenerated: (res: GenerateRlEnvsResponse, autoSelect: boolean) => void;
+  baseModel: RlBaseModel | null; isActiveBase: (id: string) => boolean; selectedIds: readonly string[];
+  agents: Resource<LabelAgent[]>; onGenerated: (res: GenerateRlEnvsResponse, autoSelect: boolean) => void;
 }) {
   const choice = new AgentChoice(() => props.agents.data);
-  const goal = signal('');
-  const countText = signal<string | number>('4');
-  const spread = signal<DifficultySpread>('curriculum');
+  const goal = signal(''), countText = signal<string | number>('4'), spread = signal<DifficultySpread>('curriculum');
   const { busy, error, submit } = formRequest();
   const lastRes = signal<GenerateRlEnvsResponse | null>(null);
 
@@ -51,41 +42,26 @@ export default function AgentEnvGenerator(props: {
   const baseId = computed(() => props.baseModel?.id);
   let revision = 0;
   effect(() => {
-    void baseId.get();
-    void hub.epoch;
-    busy.set(false);
-    error.set(null);
-    lastRes.set(null);
+    void baseId.get(); void hub.epoch;
+    busy.set(false); error.set(null); lastRes.set(null);
     return () => { revision++; };
   });
 
   const parsedCount = computed(() => {
-    const raw = String(countText.get() ?? '').trim();
-    if (!raw) return null;
-    const n = Number(raw);
-    return Number.isInteger(n) && n >= 1 && n <= 12 ? n : null;
+    const raw = String(countText.get() ?? '').trim(), n = Number(raw);
+    return raw && Number.isInteger(n) && n >= 1 && n <= 12 ? n : null;
   });
-  const countPreset = computed(() => {
-    const raw = String(countText.get() ?? '').trim();
-    return COUNT_PRESETS.some(({ value }) => value === raw) ? raw : '';
-  });
+  const countPreset = computed(() => { const raw = String(countText.get() ?? '').trim(); return COUNT_PRESETS.some(({ value }) => value === raw) ? raw : ''; });
   const agent = computed(() => choice.agent);
   const prompts = computed(() => quickPromptsFor(props.baseModel));
-
   const gateReason = computed(() =>
     !props.baseModel ? 'Select a base model in Step 1 first'
       : !agent.get() ? (props.agents.data ? 'Install Codex, Antigravity, or Claude Code on the server' : 'Checking available agent CLIs…')
-      : parsedCount.get() === null ? 'Choose between 1 and 12 environments'
-      : null,
-  );
-
+      : parsedCount.get() === null ? 'Choose between 1 and 12 environments' : null);
   const errInfo = computed(() => {
     const e = error.get();
-    if (!e) return null;
-    if (e instanceof ApiError) return { message: e.message, hint: e.hint };
-    return { message: e instanceof Error ? e.message : String(e), hint: null };
+    return !e ? null : e instanceof ApiError ? { message: e.message, hint: e.hint } : { message: e instanceof Error ? e.message : String(e), hint: null };
   });
-
   const lastUsage = computed(() => (lastRes.get() ? usageFacts(lastRes.get()!.usage) : []));
 
   function generate() {
@@ -94,110 +70,52 @@ export default function AgentEnvGenerator(props: {
     const form = revision, epoch = hub.epoch, selection = props.selectedIds;
     // Registration or navigation can change the live selection before the cleanup effect runs.
     const current = () => form === revision && epoch === hub.epoch && props.isActiveBase(base.id);
-    void submit(() => hub.api.generateRlEnvs({
-      ...req,
-      base_model_id: base.id,
-      goal: goal.peek().trim(),
-      count: n,
-      difficulty_spread: spread.peek(),
-    }), (res) => {
+    void submit(() => hub.api.generateRlEnvs({ ...req, base_model_id: base.id, goal: goal.peek().trim(), count: n, difficulty_spread: spread.peek() }), (res) => {
       if (epoch !== hub.epoch) return;
       // Each gallery edit replaces the ID array. Always show saved batches, but keep newer picks.
       const autoSelect = current() && selection === props.selectedIds;
       props.onGenerated(res, autoSelect);
       if (!current()) return;
       lastRes.set(res);
-      toast.success(`Generated ${count(res.envs.length, 'RL environment')}`,
-        autoSelect ? `Selected automatically for ${base.name}.` : 'Saved to the gallery. Your selection is unchanged.');
+      toast.success(`Generated ${count(res.envs.length, 'RL environment')}`, autoSelect ? `Selected automatically for ${base.name}.` : 'Saved to the gallery. Your selection is unchanged.');
     }, current);
   }
 
   return (
-    <Panel
-      title="2. Generate RL environments with AI agent"
+    <Panel title="2. Generate RL environments with AI agent"
       meta={agent.get()?.version ? `${agent.get()!.name} v${agent.get()!.version}` : 'Codex · Antigravity · Claude Code'}
-      actions={() => (
-        agent.get() ? (
-          <Badge tone="accent">{`${agent.get()!.name} · ${modelLabel(choice.model || null, agent.get())}`}</Badge>
-        ) : null
-      )}
-    >
+      actions={() => agent.get() ? <Badge tone="accent">{`${agent.get()!.name} · ${modelLabel(choice.model || null, agent.get())}`}</Badge> : null}>
       <div class="gen-layout">
         <div class="col-agent">
-          <AgentFields
-            agents={props.agents.data}
-            agentsError={props.agents.error}
-            retryAgents={() => props.agents.refresh()}
-            choice={choice}
-            effortHint={(a) => `Higher reasoning effort designs richer dynamics and reward shaping with ${a.name}.`}
-          />
+          <AgentFields agents={props.agents.data} agentsError={props.agents.error} retryAgents={() => props.agents.refresh()} choice={choice}
+            effortHint={(a) => `Higher reasoning effort designs richer dynamics and reward shaping with ${a.name}.`} />
           {choice.fastOffered && agent.get() ? (
-            <Switch
-              label="Fast"
-              hint={`${agent.get()!.name}'s faster service tier: generates environments sooner and uses more account usage.`}
-              checked={choice.fast}
-              onchange={(on) => (choice.fast = on)}
-            />
+            <Switch label="Fast" hint={`${agent.get()!.name}'s faster service tier: generates environments sooner and uses more account usage.`}
+              checked={choice.fast} onchange={(on) => (choice.fast = on)} />
           ) : null}
         </div>
 
         <div class="col-goal">
-          <Field
-            label="Task / RL goal"
-            for="rl-env-goal"
-            hint={props.baseModel ? `Describe what ${props.baseModel.name} should master. Leave blank for an automatic curriculum.` : 'Describe the skills, edge cases, or curriculum the agent should design.'}
-          >
-            <TextArea
-              id="rl-env-goal"
-              bind:value={goal}
-              rows={3}
-              placeholder="e.g. Track moving bolts under partial occlusion, then evade fast hazards with sparse rewards..."
-            />
+          <Field label="Task / RL goal" for="rl-env-goal"
+            hint={props.baseModel ? `Describe what ${props.baseModel.name} should master. Leave blank for an automatic curriculum.` : 'Describe the skills, edge cases, or curriculum the agent should design.'}>
+            <TextArea id="rl-env-goal" bind:value={goal} rows={3} placeholder="e.g. Track moving bolts under partial occlusion, then evade fast hazards with sparse rewards..." />
           </Field>
 
           <div class="prompt-chips" role="group" aria-label="Quick RL goal prompts">
-            <For each={prompts.get()}>
-              {(p) => (
-                <button type="button" class="prompt-chip" onclick={() => goal.set(p())}>
-                  {p()}
-                </button>
-              )}
-            </For>
+            <For each={prompts.get()}>{(p) => <button type="button" class="prompt-chip" onclick={() => goal.set(p())}>{p()}</button>}</For>
           </div>
 
           <div class="gen-controls">
             <Field label="Environment count" for="rl-env-count" error={parsedCount.get() === null ? 'Enter a whole number from 1 to 12.' : null}>
               <div class="count-row">
-                <Segmented
-                  size="sm"
-                  label="Environment count presets"
-                  value={countPreset.get()}
-                  onchange={(v) => countText.set(v)}
-                  options={COUNT_PRESETS}
-                />
-                <div class="count-input">
-                  <Input id="rl-env-count" type="number" min={1} max={12} bind:value={countText} aria-label="Custom environment count" />
-                </div>
+                <Segmented size="sm" label="Environment count presets" value={countPreset.get()} onchange={(v) => countText.set(v)} options={COUNT_PRESETS} />
+                <div class="count-input"><Input id="rl-env-count" type="number" min={1} max={12} bind:value={countText} aria-label="Custom environment count" /></div>
               </div>
             </Field>
-
-            <Field label="Difficulty spread">
-              <Segmented<DifficultySpread>
-                size="sm"
-                label="Difficulty spread"
-                bind:value={spread}
-                options={SPREAD_OPTIONS}
-              />
-            </Field>
+            <Field label="Difficulty spread"><Segmented<DifficultySpread> size="sm" label="Difficulty spread" bind:value={spread} options={SPREAD_OPTIONS} /></Field>
           </div>
 
-          <SubmitAction
-            icon={Sparkles}
-            busy={busy.get()}
-            reason={gateReason.get()}
-            submit={generate}
-            label={`Generate ${count(parsedCount.get() ?? 4, 'environment')}`}
-          />
+          <SubmitAction icon={Sparkles} busy={busy.get()} reason={gateReason.get()} submit={generate} label={`Generate ${count(parsedCount.get() ?? 4, 'environment')}`} />
 
           {errInfo.get() ? (
             <Callout tone="danger" icon={CircleAlert} title="Environment generation failed" role="alert">
@@ -210,12 +128,7 @@ export default function AgentEnvGenerator(props: {
             <div class="suite-summary" data-rl-suite-summary role="status">
               <p class="suite-rationale">{lastRes.get()!.rationale ?? `Generated ${count(lastRes.get()!.envs.length, 'environment')}.`}</p>
               {lastUsage.get().length ? (
-                <p class="suite-usage num">
-                  <Meta>
-                    <span>Suite usage</span>
-                    <For each={lastUsage.get()}>{(f) => <span>{f()}</span>}</For>
-                  </Meta>
-                </p>
+                <p class="suite-usage num"><Meta><span>Suite usage</span><For each={lastUsage.get()}>{(f) => <span>{f()}</span>}</For></Meta></p>
               ) : null}
             </div>
           ) : null}

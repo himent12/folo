@@ -127,20 +127,19 @@ describe('metricSeries (Smoother, StepSeries, EpochSeries, liveHorizon)', () => 
 
 describe('readings: failure copy and goneEvalOn', () => {
   it('derives failedTitle, maps failureSummary codes, and infers goneEvalOn split', () => {
-    expect(failedTitle({ epoch: 1, step: 25, steps_per_epoch: 13 })).toBe('Failed in epoch 2');
-    expect(failedTitle({ epoch: 2, step: 25, steps_per_epoch: 13 })).toBe('Failed in epoch 2');
-    expect(failedTitle({ epoch: 0, step: 0, steps_per_epoch: 0 })).toBe('Failed before training started');
-    expect(failureSummary('data_error', 'bccd-copy')).toBe('Files of dataset bccd-copy went missing or changed during training.');
-    expect(failureSummary('training_failed', 'x')).toBe('Training diverged or produced no usable batch.');
-    expect(failureSummary(undefined, 'x')).toBeNull();
-    expect(failureSummary('data_error', 'gone-soon', false)).toBe('The files of dataset gone-soon are missing or could not be read.');
-    expect(failureSummary('io_error', 'x', false)).toBe('Reading or writing a file failed.');
-    expect(failureSummary('some_new_code', 'x')).toBeNull();
-
-    expect(scoresTitle(goneEvalOn('bccd', [makeLog('epoch 1/3: loss 13.998')]))).toBe('Validation');
+    expect([
+      failedTitle({ epoch: 1, step: 25, steps_per_epoch: 13 }), failedTitle({ epoch: 2, step: 25, steps_per_epoch: 13 }),
+      failedTitle({ epoch: 0, step: 0, steps_per_epoch: 0 }), failureSummary('data_error', 'bccd-copy'),
+      failureSummary('training_failed', 'x'), failureSummary(undefined, 'x'),
+      failureSummary('data_error', 'gone-soon', false), failureSummary('io_error', 'x', false), failureSummary('some_new_code', 'x'),
+    ]).toEqual([
+      'Failed in epoch 2', 'Failed in epoch 2', 'Failed before training started',
+      'Files of dataset bccd-copy went missing or changed during training.', 'Training diverged or produced no usable batch.', null,
+      'The files of dataset gone-soon are missing or could not be read.', 'Reading or writing a file failed.', null,
+    ]);
     const onTrain = goneEvalOn('bccd', [makeLog('the dataset has no validation images; validating on the training split', 'warn')]);
-    expect(scoresTitle(onTrain)).toBe('Training-split');
-    expect(onTrain.fallback?.message).toBe('bccd has no validation images');
+    expect([scoresTitle(goneEvalOn('bccd', [makeLog('epoch 1/3: loss 13.998')])), scoresTitle(onTrain), onTrain.fallback?.message])
+      .toEqual(['Validation', 'Training-split', 'bccd has no validation images']);
   });
 });
 
@@ -151,41 +150,31 @@ describe('resolved: resolveTrain and Run › Config wording', () => {
   it('resolves auto/named/folo2 optimizers and formats resolved, requested, and unresolved settings', () => {
     expect(r).toMatchObject({ optimizer: 'musgd', lr0: 0.01, momentum: 0.937, betas: null, warmup_bias_lr: 0.1, batch: 8, accumulate: 8, nbs: 64, optimizer_steps_per_epoch: 16, warmup_iters: 48, lrf: 0.01, cos_lr: false, close_mosaic: 10 });
     expect(r.weight_decay).toBeCloseTo(0.0005, 12);
-    const short = { ...cfg, epochs: 15 } as TrainConfig;
-    const rs = resolveTrain(short, 1000, 3, 16);
+    const short = { ...cfg, epochs: 15 } as TrainConfig, rs = resolveTrain(short, 1000, 3, 16);
     expect([rs.close_mosaic, effectiveCloseMosaic({ config: short, resolved: rs })]).toEqual([7, 7]);
     expect(resolveTrain({ ...cfg, optimizer: 'sgd', lr0: 0.02 } as TrainConfig, 1000, 3, 16)).toMatchObject({ optimizer: 'sgd', lr0: 0.02, momentum: 0.937, betas: null });
 
     const scratch = resolveTrain({ ...cfg, arch: 'folo2-n' } as TrainConfig, 1000, 3, 16);
-    expect(scratch).toMatchObject({ optimizer: 'musgd', lr0: 0.012, musgd: { muon: 0.5, sgd: 0.5, cls_lr: 3 } });
-    expect(scratch.weight_decay).toBeCloseTo(0.004, 12);
     const transfer = resolveTrain({ ...cfg, arch: 'folo2-n', weights: 'm_v2' } as TrainConfig, 1000, 3, 16);
-    expect(transfer).toMatchObject({ optimizer: 'musgd', lr0: 0.01, musgd: { muon: 0.2, sgd: 1, cls_lr: 3 } });
-    expect(transfer.weight_decay).toBeCloseTo(0.004, 12);
     const adamw = resolveTrain({ ...cfg, arch: 'folo2-n', optimizer: 'adamw' } as TrainConfig, 1000, 3, 16);
+    expect(scratch).toMatchObject({ optimizer: 'musgd', lr0: 0.012, musgd: { muon: 0.5, sgd: 0.5, cls_lr: 3 } });
+    expect(transfer).toMatchObject({ optimizer: 'musgd', lr0: 0.01, musgd: { muon: 0.2, sgd: 1, cls_lr: 3 } });
     expect(adamw).toMatchObject({ optimizer: 'adamw', lr0: 0.01 });
-    expect(adamw.weight_decay).toBeCloseTo(0.0005, 12);
-
-    expect(optimizerSetting(cfg, r)).toEqual({ value: 'MuSGD', note: '(auto)' });
-    expect(settingText(lrSetting(cfg, r))).toBe('0.01');
-    expect(settingText(lrSetting({ ...cfg, lr0: 0.002 } as TrainConfig, r))).toBe('0.01 (requested 0.002)');
-    expect(batchSetting(cfg, r).value).toBe('8');
-    expect(settingText(effectiveBatchSetting(r))).toBe('64 (8 × 8)');
-    expect(accumulationText(4, 16)).toBe('4 batches per optimizer step · effective batch 64');
-    expect(settingText(warmupSetting(r))).toBe('48 optimizer steps (3 epochs)');
-    expect(settingText(warmupSetting({ ...r, warmup_iters: 1, optimizer_steps_per_epoch: 1 }))).toBe('1 optimizer step (1 epoch)');
-    expect(settingText(warmupSetting({ ...r, warmup_iters: 100 }))).toBe('100 optimizer steps (6.3 epochs)');
-    expect(decaySetting(r).value).toBe('Linear to 1%');
-    expect(momentumSetting(r)).toEqual(['Momentum', { value: '0.937' }]);
-    expect(momentumSetting(resolveTrain({ ...cfg, optimizer: 'adamw' } as TrainConfig, 1000, 3, 16))).toEqual(['Betas', { value: '0.937 · 0.999' }]);
+    expect(scratch.weight_decay).toBeCloseTo(0.004, 12); expect(transfer.weight_decay).toBeCloseTo(0.004, 12); expect(adamw.weight_decay).toBeCloseTo(0.0005, 12);
 
     const sgd = { ...cfg, optimizer: 'sgd' } as TrainConfig, rSgd = resolveTrain(sgd, 1000, 3, 16);
-    expect(optimizerSetting(sgd, rSgd)).toEqual({ value: 'SGD', note: undefined });
-    expect(lrSetting(sgd, rSgd)).toEqual({ value: '0.01' });
-    expect(momentumSetting(rSgd)).toEqual(['Momentum', { value: '0.937' }]);
-    expect(optimizerSetting(cfg, null)).toEqual({ value: 'Auto', about: 'MuSGD for every run' });
-    expect(lrSetting(cfg, undefined)).toEqual({ value: '0.01' });
-    expect(batchSetting(cfg, null)).toEqual({ value: '8' });
+    expect([
+      optimizerSetting(cfg, r), settingText(lrSetting(cfg, r)), settingText(lrSetting({ ...cfg, lr0: 0.002 } as TrainConfig, r)),
+      batchSetting(cfg, r).value, settingText(effectiveBatchSetting(r)), accumulationText(4, 16),
+      settingText(warmupSetting(r)), settingText(warmupSetting({ ...r, warmup_iters: 1, optimizer_steps_per_epoch: 1 })), settingText(warmupSetting({ ...r, warmup_iters: 100 })),
+      decaySetting(r).value, momentumSetting(r), momentumSetting(resolveTrain({ ...cfg, optimizer: 'adamw' } as TrainConfig, 1000, 3, 16)),
+      optimizerSetting(sgd, rSgd), lrSetting(sgd, rSgd), momentumSetting(rSgd), optimizerSetting(cfg, null), lrSetting(cfg, undefined), batchSetting(cfg, null),
+    ]).toEqual([
+      { value: 'MuSGD', note: '(auto)' }, '0.01', '0.01 (requested 0.002)', '8', '64 (8 × 8)', '4 batches per optimizer step · effective batch 64',
+      '48 optimizer steps (3 epochs)', '1 optimizer step (1 epoch)', '100 optimizer steps (6.3 epochs)', 'Linear to 1%',
+      ['Momentum', { value: '0.937' }], ['Betas', { value: '0.937 · 0.999' }], { value: 'SGD', note: undefined }, { value: '0.01' },
+      ['Momentum', { value: '0.937' }], { value: 'Auto', about: 'MuSGD for every run' }, { value: '0.01' }, { value: '8' },
+    ]);
   });
 
   it('caps close_mosaic and formats EMA window (round-half-to-even) and MuSGD step weights', () => {
@@ -208,53 +197,49 @@ describe('resolved: resolveTrain and Run › Config wording', () => {
       [0, 'window 1 step'], [0.6, 'window 2 steps'], [1 - 1 / 4.5, 'window 4 steps'], [1 - 1 / 3.5, 'window 4 steps'],
     ] as const) expect(emaSetting({ ...r, ema_decay: decay })).toEqual({ value: expected });
 
-    const { ema_decay: _, ema_tau: __, ...noEma } = r;
-    expect(emaSetting(noEma)).toBeNull();
-    expect(emaSetting({ ...r, ema_decay: null as unknown as number })).toBeNull();
-    expect(r.musgd).toEqual({ muon: 0.5, sgd: 0.5, cls_lr: 3 });
-    expect(resolveTrain(tune, 1000, 3, 16).musgd).toEqual({ muon: 0.2, sgd: 1, cls_lr: 3 });
-    expect(resolveTrain({ ...cfg, optimizer: 'musgd' } as TrainConfig, 1000, 3, 16).musgd).toEqual({ muon: 0.2, sgd: 1, cls_lr: 3 });
-    expect(resolveTrain({ ...cfg, optimizer: 'sgd' } as TrainConfig, 1000, 3, 16).musgd).toBeUndefined();
+    const { ema_decay: _, ema_tau: __, ...noEma } = r, { musgd: ___, ...noMusgd } = r;
     const musgdRow = (x: ResolvedTrain) => resolvedRows(x).find(([label]) => label === 'MuSGD steps')?.[1].value;
-    expect(musgdRow(r)).toBe('muon 0.5 · sgd 0.5');
-    const { musgd: ___, ...noMusgd } = r;
-    expect(musgdRow(noMusgd)).toBeUndefined();
+    expect([
+      emaSetting(noEma), emaSetting({ ...r, ema_decay: null as unknown as number }), r.musgd,
+      resolveTrain(tune, 1000, 3, 16).musgd, resolveTrain({ ...cfg, optimizer: 'musgd' } as TrainConfig, 1000, 3, 16).musgd,
+      resolveTrain({ ...cfg, optimizer: 'sgd' } as TrainConfig, 1000, 3, 16).musgd, musgdRow(r), musgdRow(noMusgd),
+    ]).toEqual([null, null, { muon: 0.5, sgd: 0.5, cls_lr: 3 }, { muon: 0.2, sgd: 1, cls_lr: 3 }, { muon: 0.2, sgd: 1, cls_lr: 3 }, undefined, 'muon 0.5 · sgd 0.5', undefined]);
   });
 });
 
 describe('warnings & WarningsLog', () => {
   it('detects schedule warnings, computes epoch suggestions, rewrites plain text, and syncs WarningsLog incrementally', () => {
-    expect(scheduleWarnings([makeLog('FOLO 0.1.0'), makeLog(SHORT_WARN, 'warn'), makeLog(WARMUP_WARN, 'warn'), makeLog('epoch 1/5'), makeLog(SHORT_WARN, 'warn')])).toEqual([SHORT_WARN, WARMUP_WARN]);
-    expect(scheduleWarnings([makeLog('data loader stalled 140 ms', 'warn'), makeLog(SHORT_WARN, 'info')])).toEqual([]);
-    expect(sentences(WARMUP_WARN)).toBe("Warmup takes 75 of the run's 125 optimizer steps, so the learning rate reaches lr0 only in the second half of the run. Lower warmup_epochs (now 3) or train for more epochs.");
+    expect([
+      scheduleWarnings([makeLog('FOLO 0.1.0'), makeLog(SHORT_WARN, 'warn'), makeLog(WARMUP_WARN, 'warn'), makeLog('epoch 1/5'), makeLog(SHORT_WARN, 'warn')]),
+      scheduleWarnings([makeLog('data loader stalled 140 ms', 'warn'), makeLog(SHORT_WARN, 'info')]),
+      sentences(WARMUP_WARN), sentences(''),
+    ]).toEqual([
+      [SHORT_WARN, WARMUP_WARN], [],
+      "Warmup takes 75 of the run's 125 optimizer steps, so the learning rate reaches lr0 only in the second half of the run. Lower warmup_epochs (now 3) or train for more epochs.", '',
+    ]);
     expect(sentences(SHORT_WARN)).toMatch(/^This run takes only 125 optimizer steps \(5 epochs × 25: 800 training images, batch 32\)\. A detector .* pretrained weights\.$/);
-    expect(sentences('')).toBe('');
     expect(plain(SHORT_WARN)).toMatch(/^This run takes only 125 optimizer steps \(25 per epoch: 800 training images, batch 32\)\. A detector /);
     for (const w of [SHORT_WARN, WARMUP_WARN]) expect(plain(w)).not.toMatch(/lr0|warmup_epochs/);
 
-    expect(minimumEpochs([SHORT_WARN])).toBe(8);
-    expect(minimumEpochs(['this run takes only 90 optimizer steps (3 epochs × 30: 480 training images, batch 16); …'])).toBe(7);
-    expect(minimumEpochs(['this run takes only 125 optimizer steps (5 epochs × 25: …); … Train for at least 8 epochs, add images, or start from pretrained weights'])).toBe(8);
-    expect(minimumEpochs(["warmup takes 70 of the run's 125 optimizer steps, …; lower warmup_epochs (now 3) or train for more epochs"])).toBeNull();
-    expect(suggestedEpochs(['this run takes only 195 optimizer steps (15 epochs × 13: 200 training images, batch 16); …'], 15)).toBe(30);
-    expect(suggestedEpochs(['this run takes only 180 optimizer steps (60 epochs × 3: 40 training images, batch 16); …'], 60)).toBe(150);
-    expect(suggestedEpochs([SHORT_WARN], 5)).toBe(10);
-    expect(suggestedEpochs([WARMUP_WARN], 5)).toBeNull();
-
-    expect([shortCause([SHORT_WARN, WARMUP_WARN]), shortCause([WARMUP_WARN]), shortCause([])]).toEqual(['125 optimizer steps', 'warmup takes 75 of 125 optimizer steps', '']);
-    expect([scheduleTitle([SHORT_WARN, WARMUP_WARN]), scheduleTitle([WARMUP_WARN])]).toEqual(['Too short to learn:', 'Mostly warmup:']);
+    expect([
+      minimumEpochs([SHORT_WARN]), minimumEpochs(['this run takes only 90 optimizer steps (3 epochs × 30: 480 training images, batch 16); …']),
+      minimumEpochs(['this run takes only 125 optimizer steps (5 epochs × 25: …); … Train for at least 8 epochs, add images, or start from pretrained weights']),
+      minimumEpochs(["warmup takes 70 of the run's 125 optimizer steps, …; lower warmup_epochs (now 3) or train for more epochs"]),
+      suggestedEpochs(['this run takes only 195 optimizer steps (15 epochs × 13: 200 training images, batch 16); …'], 15),
+      suggestedEpochs(['this run takes only 180 optimizer steps (60 epochs × 3: 40 training images, batch 16); …'], 60),
+      suggestedEpochs([SHORT_WARN], 5), suggestedEpochs([WARMUP_WARN], 5),
+      shortCause([SHORT_WARN, WARMUP_WARN]), shortCause([WARMUP_WARN]), shortCause([]), scheduleTitle([SHORT_WARN, WARMUP_WARN]), scheduleTitle([WARMUP_WARN]),
+    ]).toEqual([8, 7, 8, null, 30, 150, 10, null, '125 optimizer steps', 'warmup takes 75 of 125 optimizer steps', '', 'Too short to learn:', 'Mostly warmup:']);
     const zero = 'this run takes only 0 optimizer steps (0 epochs × 0: 0 training images, batch 16); Train for at least 1 epochs';
     const oneP = 'this run takes only 1 optimizer steps (1 epochs × 1: 4 training images, batch 16); Train for at least 200 epochs';
     const oneS = 'this run takes only 1 optimizer step (1 epoch × 1: 4 training images, batch 16); Train for at least 200 epochs';
     const two = 'this run takes only 2 optimizer steps (2 epochs × 1: 4 training images, batch 16); Train for at least 200 epochs';
-    expect(scheduleWarnings([makeLog(oneP, 'warn'), makeLog(oneS, 'warn')])).toEqual([oneP, oneS]);
-    expect([shortCause([zero]), shortCause([oneP]), shortCause([oneS]), shortCause([two])]).toEqual(['0 optimizer steps', '1 optimizer step', '1 optimizer step', '2 optimizer steps']);
-    expect(shortCause(["warmup takes 1 of the run's 1 optimizer steps"])).toBe('warmup takes 1 of 1 optimizer step');
-    expect(shortCause(["warmup takes 1 of the run's 2 optimizer steps"])).toBe('warmup takes 1 of 2 optimizer steps');
-    expect(plain(oneP)).toMatch(/^This run takes only 1 optimizer step \(1 per epoch: 4 training images, batch 16\)\./);
-    expect(plain(oneS)).toMatch(/^This run takes only 1 optimizer step \(1 per epoch: 4 training images, batch 16\)\./);
-    expect(minimumEpochs([oneS])).toBe(200);
-    expect([scheduleTitle([SHORT_WARN], true), scheduleTitle([WARMUP_WARN], true)]).toEqual(['More epochs would likely improve this:', 'Mostly warmup:']);
+    expect([
+      scheduleWarnings([makeLog(oneP, 'warn'), makeLog(oneS, 'warn')]), shortCause([zero]), shortCause([oneP]), shortCause([oneS]), shortCause([two]),
+      shortCause(["warmup takes 1 of the run's 1 optimizer steps"]), shortCause(["warmup takes 1 of the run's 2 optimizer steps"]),
+      minimumEpochs([oneS]), scheduleTitle([SHORT_WARN], true), scheduleTitle([WARMUP_WARN], true),
+    ]).toEqual([[oneP, oneS], '0 optimizer steps', '1 optimizer step', '1 optimizer step', '2 optimizer steps', 'warmup takes 1 of 1 optimizer step', 'warmup takes 1 of 2 optimizer steps', 200, 'More epochs would likely improve this:', 'Mostly warmup:']);
+    for (const s of [oneP, oneS]) expect(plain(s)).toMatch(/^This run takes only 1 optimizer step \(1 per epoch: 4 training images, batch 16\)\./);
     expect(plain(SHORT_WARN, true)).not.toMatch(/mAP near 0|learn anything/);
     expect(plain(SHORT_WARN, true)).toContain('usually needs a few hundred steps before it stops improving');
 
@@ -263,10 +248,7 @@ describe('warnings & WarningsLog', () => {
     const log = new AppendLog<LogLine>(), wl = new WarningsLog();
     const nextLine = (): LogLine => {
       const u = rnd(), t = `t${n++}`;
-      if (u < 0.01) return makeLog(SHORT_WARN, 'warn', t);
-      if (u < 0.02) return makeLog(WARMUP_WARN, 'warn', t);
-      if (u < 0.03) return makeLog(SHORT_WARN, 'info', t);
-      return makeLog(`line ${n}`, u < 0.1 ? 'warn' : 'info', t);
+      return u < 0.01 ? makeLog(SHORT_WARN, 'warn', t) : u < 0.02 ? makeLog(WARMUP_WARN, 'warn', t) : u < 0.03 ? makeLog(SHORT_WARN, 'info', t) : makeLog(`line ${n}`, u < 0.1 ? 'warn' : 'info', t);
     };
     let last: string[] | undefined;
     for (let round = 0; round < 400; round++) {
@@ -283,21 +265,17 @@ describe('warnings & WarningsLog', () => {
 
 describe('queueActions & runs/listState', () => {
   it('builds queue menu items, sums queueWait, formats removeDescription, and deduplicates queue toasts', () => {
-    const labels = (...a: Parameters<typeof queueItems>) => queueItems(...a).map((i) => i.label);
-    const noop = () => {};
-    expect(labels(2, 3, { name: 'live' }, noop, noop)).toEqual(['Start next', 'Move up', 'Move down', REMOVE_LABEL]);
-    expect(labels(1, 2, { name: 'live' }, noop, noop)).toEqual(['Move down', REMOVE_LABEL]);
-    expect(labels(2, 2, { name: 'live' }, noop, noop)).toEqual(['Start next', 'Move up', REMOVE_LABEL]);
-    expect(labels(1, 1, null, noop, noop)).toEqual(['Start now', REMOVE_LABEL]);
-    expect(queueItems(1, 1, null, noop, noop).at(-1)?.danger).toBe(true);
-
-    expect(queueWait(420, [{ lo: 3000, hi: 3600 }])).toEqual({ lo: 3420, hi: 4020, known: true });
-    expect(queueWait(undefined, [{ lo: 60, hi: 120 }])).toEqual({ lo: 60, hi: 120, known: true });
-    expect(queueWait(420, [null])).toEqual({ lo: 420, hi: 420, known: false });
-    expect(queueWait(null, [{ lo: 60, hi: 120 }])).toEqual({ lo: 60, hi: 120, known: false });
-    expect(queueWait(null, [null])).toBeNull();
-    expect(queueWait(undefined, [])).toBeNull();
-
+    const labels = (...a: Parameters<typeof queueItems>) => queueItems(...a).map((i) => i.label), noop = () => {};
+    expect([
+      labels(2, 3, { name: 'live' }, noop, noop), labels(1, 2, { name: 'live' }, noop, noop), labels(2, 2, { name: 'live' }, noop, noop),
+      labels(1, 1, null, noop, noop), queueItems(1, 1, null, noop, noop).at(-1)?.danger,
+      queueWait(420, [{ lo: 3000, hi: 3600 }]), queueWait(undefined, [{ lo: 60, hi: 120 }]), queueWait(420, [null]), queueWait(null, [{ lo: 60, hi: 120 }]),
+      queueWait(null, [null]), queueWait(undefined, []),
+    ]).toEqual([
+      ['Start next', 'Move up', 'Move down', REMOVE_LABEL], ['Move down', REMOVE_LABEL], ['Start next', 'Move up', REMOVE_LABEL],
+      ['Start now', REMOVE_LABEL], true, { lo: 3420, hi: 4020, known: true }, { lo: 60, hi: 120, known: true },
+      { lo: 420, hi: 420, known: false }, { lo: 60, hi: 120, known: false }, null, null,
+    ]);
     expect(removeDescription({ started: null })).toMatch(/nothing is lost: it leaves the queue and the runs list/);
     expect(removeDescription({ started: '2026-11-07T06:00:03Z' })).toMatch(/keeps what it trained so far/);
     toast.success('Queued q-two', '1st in queue', undefined, { key: queueToastKey('run_q2') });
@@ -309,38 +287,31 @@ describe('queueActions & runs/listState', () => {
   it('round-trips Runs URL state, deduplicates sel, summarizes empty filters, sorts stably, and restores on return', () => {
     const s = { filter: 'failed', q: 'bccd copy', sort: 'map', dir: 'asc', sel: ['run_a', 'run_b'] } as const;
     const q = writeState({ ...s, sel: [...s.sel] });
-    expect(q).toBe('status=failed&q=bccd+copy&sort=map&dir=asc&sel=run_a,run_b');
-    expect(readState(new URLSearchParams(q))).toEqual(s);
-    expect(writeState(DEFAULT_STATE)).toBe('');
-    expect(readState(new URLSearchParams('status=stopped&sort=name&dir=up&q=bc%0Acd&sel=a,b,c,d,e'))).toEqual({ ...DEFAULT_STATE, q: 'bccd', sel: ['a', 'b', 'c', 'd'] });
-    expect(readState(new URLSearchParams('sel=run_a,run_a')).sel).toEqual(['run_a']);
-    expect(readState(new URLSearchParams('sel=,run_a,,run_a,')).sel).toEqual(['run_a']);
-    expect(readState(new URLSearchParams('sel=a,a,b,a,c,b,d,e')).sel).toEqual(['a', 'b', 'c', 'd']);
-    expect(writeState({ ...DEFAULT_STATE, sel: ['a', 'a', 'b', 'c', 'b', 'd', 'e'] })).toBe('sel=a,b,c,d');
-
-    expect(emptyFilterSummary({ filter: 'failed', q: 'bccd' })).toBe('No failed runs match "bccd".');
-    expect(emptyFilterSummary({ filter: 'active', q: '  ' })).toBe('No active runs right now.');
-    expect(emptyFilterSummary({ filter: 'all', q: 'bccd' })).toBe('No runs match "bccd".');
-    expect(emptyFilterSummary({ filter: 'all', q: '' })).toBe('Try another status filter or search term.');
+    expect([
+      q, readState(new URLSearchParams(q)), writeState(DEFAULT_STATE),
+      readState(new URLSearchParams('status=stopped&sort=name&dir=up&q=bc%0Acd&sel=a,b,c,d,e')),
+      readState(new URLSearchParams('sel=run_a,run_a')).sel, readState(new URLSearchParams('sel=,run_a,,run_a,')).sel,
+      readState(new URLSearchParams('sel=a,a,b,a,c,b,d,e')).sel, writeState({ ...DEFAULT_STATE, sel: ['a', 'a', 'b', 'c', 'b', 'd', 'e'] }),
+      emptyFilterSummary({ filter: 'failed', q: 'bccd' }), emptyFilterSummary({ filter: 'active', q: '  ' }),
+      emptyFilterSummary({ filter: 'all', q: 'bccd' }), emptyFilterSummary({ filter: 'all', q: '' }),
+    ]).toEqual([
+      'status=failed&q=bccd+copy&sort=map&dir=asc&sel=run_a,run_b', s, '', { ...DEFAULT_STATE, q: 'bccd', sel: ['a', 'b', 'c', 'd'] },
+      ['run_a'], ['run_a'], ['a', 'b', 'c', 'd'], 'sel=a,b,c,d',
+      'No failed runs match "bccd".', 'No active runs right now.', 'No runs match "bccd".', 'Try another status filter or search term.',
+    ]);
 
     const mk = (id: string, o: Partial<Run> = {}) => ({ id, status: 'completed', created: '2026-11-11T10:00:00Z', started: null, finished: null, best: null, epoch: 0, epochs: 5, step: 0, steps_per_epoch: 0, ...o }) as Run;
     const runs = [mk('a', { best: { epoch: 1, map50_95: 0.2 }, created: '2026-11-11T10:00:03Z' }), mk('b', { created: '2026-11-11T10:00:02Z' }), mk('c', { best: { epoch: 2, map50_95: 0.5 }, created: '2026-11-11T10:00:01Z' })];
-    expect(sortRuns(runs, 'map', 'desc').map((r) => r.id)).toEqual(['c', 'a', 'b']);
-    expect(sortRuns(runs, 'map', 'asc').map((r) => r.id)).toEqual(['a', 'c', 'b']);
-    expect(sortRuns(runs, 'created', 'asc').map((r) => r.id)).toEqual(['c', 'b', 'a']);
     const withBad = [mk('bad-date', { created: 'not-a-date', best: { epoch: 1, map50_95: Number.NaN } }), ...runs];
-    expect(sortRuns(withBad, 'created', 'asc').map((r) => r.id)).toEqual(['c', 'b', 'a', 'bad-date']);
-    expect(sortRuns(withBad, 'created', 'desc').map((r) => r.id)).toEqual(['a', 'b', 'c', 'bad-date']);
-    expect(sortRuns(withBad, 'map', 'asc').map((r) => r.id)).toEqual(['a', 'c', 'bad-date', 'b']);
-    expect(sortRuns(withBad, 'map', 'desc').map((r) => r.id)).toEqual(['c', 'a', 'bad-date', 'b']);
+    expect([
+      sortRuns(runs, 'map', 'desc').map((r) => r.id), sortRuns(runs, 'map', 'asc').map((r) => r.id), sortRuns(runs, 'created', 'asc').map((r) => r.id),
+      sortRuns(withBad, 'created', 'asc').map((r) => r.id), sortRuns(withBad, 'created', 'desc').map((r) => r.id),
+      sortRuns(withBad, 'map', 'asc').map((r) => r.id), sortRuns(withBad, 'map', 'desc').map((r) => r.id),
+    ]).toEqual([['c', 'a', 'b'], ['a', 'c', 'b'], ['c', 'b', 'a'], ['c', 'b', 'a', 'bad-date'], ['a', 'b', 'c', 'bad-date'], ['a', 'c', 'bad-date', 'b'], ['c', 'a', 'bad-date', 'b']]);
 
-    leftForRun(4, 'sel=run_a,run_b');
-    expect(returnQuery(5, new URLSearchParams())).toBe('sel=run_a,run_b');
-    expect(returnQuery(5, new URLSearchParams())).toBeNull();
-    leftForRun(4, 'sel=run_a,run_b');
-    expect(returnQuery(5, new URLSearchParams('q=bccd'))).toBeNull();
-    leftForRun(4, 'sel=run_a,run_b');
-    expect(returnQuery(6, new URLSearchParams())).toBeNull();
+    leftForRun(4, 'sel=run_a,run_b'); expect([returnQuery(5, new URLSearchParams()), returnQuery(5, new URLSearchParams())]).toEqual(['sel=run_a,run_b', null]);
+    leftForRun(4, 'sel=run_a,run_b'); expect(returnQuery(5, new URLSearchParams('q=bccd'))).toBeNull();
+    leftForRun(4, 'sel=run_a,run_b'); expect(returnQuery(6, new URLSearchParams())).toBeNull();
   });
 
   it('computes mosaicOffText, startFrom, lrParts, and stepEpoch', () => {

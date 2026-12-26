@@ -25,6 +25,7 @@ import Select from '$lib/ui/Select';
 import Slider from '$lib/ui/Slider';
 import Stat from '$lib/ui/Stat';
 import Switch from '$lib/ui/Switch';
+import { WorldCaps } from './HorizonTable';
 import { createPlaygroundState, type InitSourceMode, type RunCheckpointTarget, type WorldRunOn } from './playgroundState';
 import { actionKeys, actionLabel, CHECKPOINT_OPTIONS, drawRgbaToCanvas, drawUrlToCanvas, formatActionSpace, keyToDiscreteAction, SOLVER_OPTIONS } from './worldCanvas';
 
@@ -261,8 +262,7 @@ export default function PlaygroundTab(props: PlaygroundTabProps) {
                 <div class="model-facts">
                   {st.activeArch.get() ? <Ident value={st.activeArch.get()!} /> : null}
                   <span>{`${st.solver.get()} · ${st.denoiseSteps.get()} ${st.denoiseSteps.get() === 1 ? 'step' : 'steps'}`}</span>
-                  {st.activeMemoryChannels.get() > 0 ? <Badge>{`mem ${st.activeMemoryChannels.get()}ch`}</Badge> : null}
-                  {st.activeLatentSpace.get() ? <Badge tone="accent">Latent</Badge> : null}
+                  <WorldCaps mem={st.activeMemoryChannels.get()} latent={st.activeLatentSpace.get()} />
                 </div>
                 <Field label="Run on" hint={st.webgpuDisabledReason.get() ?? undefined}>
                   <Segmented<WorldRunOn> wrap label="Where to run world model inference" value={st.runOn.get()} onchange={(v) => st.runOn.set(v)} options={[

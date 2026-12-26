@@ -34,22 +34,19 @@ interface SavedState {
 const views = createTestScope(), subcase = createTestScope();
 let saved: SavedState | null = null, baseCssLoaded = false;
 
-const snapStorage = (s: Storage | undefined): [string, string][] =>
+const snapStorage = (s?: Storage): [string, string][] =>
   (!s ? [] : Array.from({ length: s.length }, (_, i) => s.key(i)).filter((k): k is string => k !== null).map((k) => [k, s.getItem(k)!]));
-const restoreStorage = (s: Storage | undefined, entries: [string, string][]) => {
-  if (!s) return; s.clear(); for (const [k, v] of entries) s.setItem(k, v);
-};
+const restoreStorage = (s: Storage | undefined, entries: [string, string][]) => { if (!s) return; s.clear(); for (const [k, v] of entries) s.setItem(k, v); };
 const sameThemes = (cur: readonly CustomTheme[], base: readonly CustomTheme[]) =>
   cur.length === base.length && cur.every((t, i) => t === base[i] || JSON.stringify(t) === JSON.stringify(base[i]));
 
 function restoreCustomThemes(baseline: readonly CustomTheme[]): void {
   if (!prefs.themesUnsaved && sameThemes(prefs.customThemes, baseline)) return;
-  const baselineIds = new Set(baseline.map((t) => t.id));
-  for (const t of [...prefs.customThemes]) if (!baselineIds.has(t.id)) prefs.removeTheme(t.id);
+  const ids = new Set(baseline.map((t) => t.id));
+  for (const t of [...prefs.customThemes]) if (!ids.has(t.id)) prefs.removeTheme(t.id);
   if (prefs.themesUnsaved) prefs.removeTheme('\0');
   if (!sameThemes(prefs.customThemes, baseline) && typeof localStorage !== 'undefined') {
-    if (baseline.length) localStorage.setItem(THEMES_KEY, JSON.stringify(baseline));
-    else localStorage.removeItem(THEMES_KEY);
+    if (baseline.length) localStorage.setItem(THEMES_KEY, JSON.stringify(baseline)); else localStorage.removeItem(THEMES_KEY);
     window.dispatchEvent(new StorageEvent('storage', { key: THEMES_KEY }));
   }
 }
@@ -67,70 +64,48 @@ export function saveRouteState(): void {
 }
 
 export const onTeardown = (fn: () => void): void => void subcase.defer(fn);
+export const unmountViews = views.reset;
+const cancelHappyDomAsync = () => void (window as unknown as { happyDOM?: { cancelAsync?: () => Promise<void> } }).happyDOM?.cancelAsync?.().catch(() => {});
 
-function createRunner() {
+function runCleanup(fn: (run: (step: () => void) => void) => void): void {
   let firstErr: unknown, hasErr = false;
-  return {
-    run(fn: () => void) { try { fn(); } catch (err) { if (!hasErr) { firstErr = err; hasErr = true; } } },
-    rethrow() { if (hasErr) throw firstErr; },
-  };
-}
-
-const cancelHappyDomAsync = () =>
-  void (window as unknown as { happyDOM?: { cancelAsync?: () => Promise<void> } }).happyDOM?.cancelAsync?.().catch(() => {});
-
-function drainSubcaseCleanup(run: (fn: () => void) => void): void {
-  run(views.reset);
-  run(() => vi.restoreAllMocks());
-  run(() => vi.unstubAllGlobals());
-  run(subcase.reset);
-  run(revokePendingBlobUrls);
-  run(() => vi.useRealTimers());
+  const run = (step: () => void) => { try { step(); } catch (err) { if (!hasErr) { firstErr = err; hasErr = true; } } };
+  run(views.reset); run(() => vi.restoreAllMocks()); run(() => vi.unstubAllGlobals());
+  run(subcase.reset); run(revokePendingBlobUrls); run(() => vi.useRealTimers());
   for (const t of [...toast.items]) run(() => toast.dismiss(t.id));
   run(() => toast.hold(false));
+  fn(run);
+  if (hasErr) throw firstErr;
 }
 
-export const unmountViews = views.reset;
-
-export function resetSubcase(): void {
-  const { run, rethrow } = createRunner();
-  drainSubcaseCleanup(run);
-  run(() => hub.disconnect());
-  run(cancelHappyDomAsync);
-  rethrow();
-}
+export const resetSubcase = () => runCleanup((run) => { run(() => hub.disconnect()); run(cancelHappyDomAsync); });
 
 export function teardownRoute(): void {
-  const { run, rethrow } = createRunner();
-  drainSubcaseCleanup(run);
-  const s = saved; saved = null;
-  run(() => hub.disconnect());
-  if (s) {
-    run(() => { for (const k of HUB_KEYS) (hub as unknown as Record<string, unknown>)[k] = s.hub[k]; });
-    run(() => restoreCustomThemes(s.customThemes));
-    run(() => {
-      for (const k of PREF_KEYS) {
-        if (k === 'darkTheme' || k === 'lightTheme') { if (prefs[k] !== s.prefs[k]) prefs.useTheme(s.prefs[k] as string); }
-        else (prefs as unknown as Record<string, unknown>)[k] = s.prefs[k];
-      }
-    });
-    run(() => restoreStorage(typeof localStorage !== 'undefined' ? localStorage : undefined, s.local));
-    run(() => restoreStorage(typeof sessionStorage !== 'undefined' ? sessionStorage : undefined, s.session));
-    run(() => { if (location.hash !== s.hash) history.replaceState(history.state, '', s.hash || `${location.pathname}${location.search}`); });
-  }
-  run(cancelHappyDomAsync);
-  if (s) run(() => { router.route = s.route; });
-  run(() => { watched.runs = undefined; watched.since = null; watched.source = undefined; });
-  run(() => { pageCommandList.items = []; });
-  run(() => { gChord.set(false); });
-  run(() => { forgetRows(); });
-  rethrow();
+  runCleanup((run) => {
+    const s = saved; saved = null;
+    run(() => hub.disconnect());
+    if (s) {
+      run(() => { for (const k of HUB_KEYS) (hub as unknown as Record<string, unknown>)[k] = s.hub[k]; });
+      run(() => restoreCustomThemes(s.customThemes));
+      run(() => {
+        for (const k of PREF_KEYS) {
+          if (k === 'darkTheme' || k === 'lightTheme') { if (prefs[k] !== s.prefs[k]) prefs.useTheme(s.prefs[k] as string); }
+          else (prefs as unknown as Record<string, unknown>)[k] = s.prefs[k];
+        }
+      });
+      run(() => restoreStorage(typeof localStorage !== 'undefined' ? localStorage : undefined, s.local));
+      run(() => restoreStorage(typeof sessionStorage !== 'undefined' ? sessionStorage : undefined, s.session));
+      run(() => { if (location.hash !== s.hash) history.replaceState(history.state, '', s.hash || `${location.pathname}${location.search}`); });
+    }
+    run(cancelHappyDomAsync);
+    if (s) run(() => { router.route = s.route; });
+    run(() => { watched.runs = undefined; watched.since = null; watched.source = undefined; });
+    run(() => { pageCommandList.items = []; }); run(() => { gChord.set(false); }); run(() => { forgetRows(); });
+  });
 }
 
-export function stubDescriptor<T extends object, K extends keyof T>(obj: T, key: K, desc: PropertyDescriptor): void {
+export const stubDescriptor = <T extends object, K extends keyof T>(obj: T, key: K, desc: PropertyDescriptor) =>
   subcase.stubProp(obj, key, { ...desc, configurable: true });
-}
-
 export const stubDialogEnv = () => subcase.stubDialog({ dispatchClose: true, scrollIntoView: true });
 
 function stubSelectChecked(): void {
@@ -162,18 +137,12 @@ export function captureDownloads(prefix = 'blob:test/', opts: { strictDownload?:
   const raw: Array<{ filename: string; href: string; type: string; blob: Blob }> = [];
   const createSpy = vi.spyOn(URL, 'createObjectURL').mockImplementation((b) => {
     const url = `${prefix}${createdUrls.length + (opts.start ?? 0)}`;
-    createdUrls.push(url);
-    if (b instanceof Blob) blobs.set(url, b);
-    return url;
+    createdUrls.push(url); if (b instanceof Blob) blobs.set(url, b); return url;
   });
   const revokeSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation((u) => void revokedUrls.push(u));
   const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
-    const href = this.getAttribute('href') ?? this.href ?? '';
-    const blob = blobs.get(href);
-    if (!blob) {
-      if (opts.strictDownload && this.hasAttribute('download')) throw new Error(`Unexpected <a download> click with uncaptured href: ${href}`);
-      return;
-    }
+    const href = this.getAttribute('href') ?? this.href ?? '', blob = blobs.get(href);
+    if (!blob) { if (opts.strictDownload && this.hasAttribute('download')) throw new Error(`Unexpected <a download> click with uncaptured href: ${href}`); return; }
     raw.push({ filename: this.download, href, type: blob.type, blob });
   });
   const cleanup = () => { try { revokePendingBlobUrls(); } finally { createSpy.mockRestore(); revokeSpy.mockRestore(); clickSpy.mockRestore(); } };
@@ -195,16 +164,15 @@ export function stubMatchMedia(initial: boolean | ((query: string) => boolean) =
   stubDescriptor(window, 'matchMedia', {
     value: (query: string) => ({
       get matches() { return matcher(query); }, media: query,
-      addEventListener(_: string, fn: () => void) { listeners.add(fn); },
-      removeEventListener(_: string, fn: () => void) { listeners.delete(fn); },
-    }) as unknown as MediaQueryList,
-    writable: true,
+      addEventListener: (_: string, fn: () => void) => listeners.add(fn),
+      removeEventListener: (_: string, fn: () => void) => listeners.delete(fn),
+    }) as unknown as MediaQueryList, writable: true,
   });
   const notify = () => { for (const fn of [...listeners]) fn(); flush(); };
   return {
     notify,
-    setMatcher(next: (query: string) => boolean) { matcher = next; notify(); },
-    setPhone(phone: boolean) { matcher = (q) => (q.includes('max-width: 767px') ? phone : false); notify(); },
+    setMatcher: (next: (query: string) => boolean) => { matcher = next; notify(); },
+    setPhone: (phone: boolean) => { matcher = (q) => (q.includes('max-width: 767px') ? phone : false); notify(); },
   };
 }
 
@@ -226,35 +194,24 @@ export function stubAnimationFrames() {
   const raf = vi.spyOn(globalThis, 'requestAnimationFrame').mockImplementation((cb) => (frames.set(++nextId, cb), nextId));
   const caf = vi.spyOn(globalThis, 'cancelAnimationFrame').mockImplementation((id) => void frames.delete(id));
   onTeardown(() => frames.clear());
-  return {
-    raf, caf, size: () => frames.size,
-    runFrames(ts = performance.now()) { const due = [...frames.values()]; frames = new Map(); for (const cb of due) cb(ts); },
-  };
+  return { raf, caf, size: () => frames.size, runFrames(ts = performance.now()) { const due = [...frames.values()]; frames = new Map(); for (const cb of due) cb(ts); } };
 }
 
 export function setViewportWidth(width: number, height = 900): void {
   const [prevW, prevH] = [window.innerWidth, window.innerHeight];
   const hd = (window as unknown as { happyDOM: { setViewport(v: { width: number; height?: number }): void } }).happyDOM;
-  hd.setViewport({ width, height });
-  document.body.dataset.width = String(width);
+  hd.setViewport({ width, height }); document.body.dataset.width = String(width);
   onTeardown(() => { hd.setViewport({ width: prevW, height: prevH }); delete document.body.dataset.width; });
 }
 
-export function hostEl<K extends keyof HTMLElementTagNameMap = 'div'>(tag: K = 'div' as K, parent: Node = document.body): HTMLElementTagNameMap[K] {
-  return subcase.hostEl(tag, parent);
-}
-
+export const hostEl = <K extends keyof HTMLElementTagNameMap = 'div'>(tag: K = 'div' as K, parent: Node = document.body) => subcase.hostEl(tag, parent);
 export function mountView(code: () => JSX.Element, opts: { flush?: boolean; target?: HTMLElement } = {}): { target: HTMLElement; view: Rendered; unmount(): void } {
   saveRouteState();
   const mounted = views.mount(code, opts.target);
   if (opts.flush !== false) flush();
   return mounted;
 }
-
-export function mountRoot(fn: () => void): () => void {
-  saveRouteState();
-  return views.root(() => fn());
-}
+export const mountRoot = (fn: () => void) => (saveRouteState(), views.root(() => fn()));
 
 export function setupHub(apiOrScenario: Scenario | Api = 'normal', opts: { mode?: 'mock' | 'live'; features?: readonly string[] | null; bumpEpoch?: boolean } = {}): MockApi {
   saveRouteState();
@@ -271,29 +228,18 @@ type MockOptions = { scenario?: Scenario; latency?: number; bumpEpoch?: boolean 
 export function useRouteDom(opts: MockOptions, configure: (api: MockApi) => void) {
   let target: HTMLElement, api: MockApi;
   function init(next: MockOptions = {}) {
-    const mock = new MockApi(next.scenario ?? opts.scenario ?? 'normal', next.latency ?? opts.latency ?? 0);
-    api = setupHub(mock, { features: null, bumpEpoch: opts.bumpEpoch });
-    stubDialogEnv();
-    configure(api);
-    target = hostEl();
+    api = setupHub(new MockApi(next.scenario ?? opts.scenario ?? 'normal', next.latency ?? opts.latency ?? 0), { features: null, bumpEpoch: opts.bumpEpoch });
+    stubDialogEnv(); configure(api); target = hostEl();
   }
   beforeEach(() => init());
   afterEach(teardownRoute);
-
-  function mount(fn: () => JSX.Element) {
-    unmountViews();
-    return mountView(fn, { target }).view;
-  }
+  const mount = (fn: () => JSX.Element) => (unmountViews(), mountView(fn, { target }).view);
   return {
-    get target() { return target; },
-    get api() { return api; },
-    setApi(next: MockApi) { api = next; hub.api = next; return next; },
+    get target() { return target; }, get api() { return api; },
+    setApi: (next: MockApi) => (api = next, hub.api = next, next),
     onCleanup: onTeardown, mount, unmount: unmountViews,
-    open<P extends object>(comp: Component<P>, props = {} as P) { return mount(() => createComponent(comp, props)); },
-    resetSubcase(next?: Scenario | Pick<MockOptions, 'scenario' | 'latency'>) {
-      resetSubcase();
-      init(typeof next === 'string' ? { scenario: next } : next);
-    },
+    open: <P extends object>(comp: Component<P>, props = {} as P) => mount(() => createComponent(comp, props)),
+    resetSubcase: (next?: Scenario | Pick<MockOptions, 'scenario' | 'latency'>) => { resetSubcase(); init(typeof next === 'string' ? { scenario: next } : next); },
   };
 }
 
@@ -337,22 +283,16 @@ export async function until<T>(get: () => T | null | undefined | false, what = '
 }
 
 /** Wait for the first matching button to exist and become enabled. */
-export function enabledButton(root: ParentNode, selector: string, what: string) {
-  return until(() => {
-    const button = root.querySelector<HTMLButtonElement>(selector);
-    return button && !button.disabled ? button : null;
-  }, what);
-}
-
+export const enabledButton = (root: ParentNode, selector: string, what: string) =>
+  until(() => { const b = root.querySelector<HTMLButtonElement>(selector); return b && !b.disabled ? b : null; }, what);
 export const deferred = <T = void,>() => makeDeferred<T>();
-
 export async function flushMicro(n = 4): Promise<void> { for (let i = 0; i < n; i++) await Promise.resolve(); flush(); }
 export async function settle(rounds = 1): Promise<void> { for (let i = 0; i < rounds; i++) { await new Promise((r) => setTimeout(r, 0)); flush(); } }
 export async function tickFake(ms = 0): Promise<void> {
   await vi.advanceTimersByTimeAsync(ms);
   for (let i = 0; i < 6; i++) { await vi.advanceTimersByTimeAsync(0); flush(); }
 }
-export async function nextFrame(): Promise<void> { await new Promise((r) => requestAnimationFrame(r)); flush(); }
+export const nextFrame = async () => { await new Promise((r) => requestAnimationFrame(r)); flush(); };
 
 export const textOf = (el: Element | null | undefined): string => el?.textContent?.replace(/\s+/g, ' ').trim() ?? '';
 export const q = <T extends Element = HTMLElement>(sel: string, root: ParentNode = document) => root.querySelector<T>(sel);

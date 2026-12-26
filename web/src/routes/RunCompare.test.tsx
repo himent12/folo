@@ -163,14 +163,10 @@ describe('Compare: live polling, recovery, and partial failure', () => {
     const list = vi.spyOn(api as Api, 'runs').mockReturnValueOnce(pending.promise);
     const { target } = openRoute('/runs/compare?ids=run_7d1e,run_c19a', () => <><RunWatch /><RunCompare /></>);
     await tickFake(COMPARE_READ_TIMEOUT_MS);
-    expect(list).toHaveBeenCalledTimes(1);
-    expect(list.mock.calls[0]![0]?.aborted).toBe(false);
-    expect(target.textContent).toContain('The run list took too long to load.');
-    click(btn(target, 'Retry'));
-    await tickFake();
+    expect([list.mock.calls.length, list.mock.calls[0]![0]?.aborted, target.textContent?.includes('The run list took too long to load.')]).toEqual([1, false, true]);
+    click(btn(target, 'Retry')); await tickFake();
     expect(chipText(target, 'fasteners-s')).toContain('live');
-    pending.resolve(snapshot);
-    await tickFake();
+    pending.resolve(snapshot); await tickFake();
     expect(watched.runs?.length).toBe(snapshot.length);
   });
 
@@ -181,19 +177,13 @@ describe('Compare: live polling, recovery, and partial failure', () => {
     await tickFake();
     list.mockReturnValueOnce(stalled.promise);
     await tickFake(COMPARE_POLL_MS + COMPARE_READ_TIMEOUT_MS);
-    expect(list).toHaveBeenCalledTimes(2);
-    expect(list.mock.calls[1]![0]?.aborted).toBe(true);
-    expect(target.textContent).toContain('Run updates paused');
-    expect(chipText(target, 'fasteners-s')).not.toContain('live');
+    expect([list.mock.calls.length, list.mock.calls[1]![0]?.aborted, target.textContent?.includes('Run updates paused'), chipText(target, 'fasteners-s').includes('live')]).toEqual([2, true, true, false]);
     await tickFake(COMPARE_POLL_MS);
-    expect(list).toHaveBeenCalledTimes(3);
-    expect(target.textContent).not.toContain('Run updates paused');
-    stalled.resolve([]);
-    await tickFake();
+    expect([list.mock.calls.length, target.textContent?.includes('Run updates paused')]).toEqual([3, false]);
+    stalled.resolve([]); await tickFake();
     expect(chipText(target, 'fasteners-s')).toContain('live');
     list.mockReturnValueOnce(new Promise(() => {}));
-    await tickFake(COMPARE_POLL_MS);
-    unmount();
+    await tickFake(COMPARE_POLL_MS); unmount();
     expect(list.mock.calls.at(-1)![0]?.aborted).toBe(true);
   });
 
@@ -202,9 +192,7 @@ describe('Compare: live polling, recovery, and partial failure', () => {
     const [a, b] = await completedRuns(2);
     const cloud = makeCloud({ phase: 'training', unanswered_since: new Date().toISOString() });
     let epoch = 2, silent = false;
-    vi.spyOn(api, 'runs').mockImplementation(async () => [
-      { ...a!, status: 'running', epoch }, { ...b!, status: 'running', epoch: 2, cloud: silent ? cloud : undefined },
-    ]);
+    vi.spyOn(api, 'runs').mockImplementation(async () => [{ ...a!, status: 'running', epoch }, { ...b!, status: 'running', epoch: 2, cloud: silent ? cloud : undefined }]);
     const metrics = api.runMetrics.bind(api);
     const read = vi.spyOn(api, 'runMetrics').mockImplementation(async (id, ...rest) => {
       const m = await metrics(id, ...rest);
@@ -216,70 +204,44 @@ describe('Compare: live polling, recovery, and partial failure', () => {
     epoch++;
     read.mockRejectedValueOnce(new ApiError(503, 'unavailable', 'metrics unavailable'));
     await tickFake(COMPARE_POLL_MS);
-    expect(chipText(target, a!.name)).toContain('metrics failed');
-    expect(chipText(target, b!.name)).toContain('live');
-    expect(pulses()).toBe(1);
-    expect(qa('.end-beat', target)).toHaveLength(1);
+    expect([chipText(target, a!.name).includes('metrics failed'), chipText(target, b!.name).includes('live'), pulses(), qa('.end-beat', target).length]).toEqual([true, true, 1, 1]);
     await tickFake(COMPARE_POLL_MS);
-    expect(chipText(target, a!.name)).toContain('live');
-    expect(pulses()).toBe(2);
-    silent = true;
-    await tickFake(COMPARE_POLL_MS);
-    expect(chipText(target, b!.name)).not.toContain('live');
-    expect(pulses()).toBe(1);
-    silent = false;
-    await tickFake(COMPARE_POLL_MS);
+    expect([chipText(target, a!.name).includes('live'), pulses()]).toEqual([true, 2]);
+    silent = true; await tickFake(COMPARE_POLL_MS);
+    expect([chipText(target, b!.name).includes('live'), pulses()]).toEqual([false, 1]);
+    silent = false; await tickFake(COMPARE_POLL_MS);
     expect(pulses()).toBe(2);
   });
 
   it('holds the last run snapshot in the chart, table and exports until run list polling recovers', async () => {
     stubClientSize(960);
     const list = vi.spyOn(api, 'runs'), copy = stubClipboard(), downloads = captureDownloads();
-    const target = await openPollingPair('run_7d1e', 'run_a2f0');
-    const updated = new Date().toISOString();
+    const target = await openPollingPair('run_7d1e', 'run_a2f0'), updated = new Date().toISOString();
     const elapsed = () => qa('#cmp-table tbody tr', target).find((tr) => q('td.k', tr)?.textContent === 'Duration')!.children[1]!.textContent;
     const initial = elapsed(), live = () => chipText(target, 'fasteners-s').includes('live');
-    const markers = () => [qa('.end-live', target).length, qa('.end-beat', target).length,
-      qa('.end-label', target).filter((node) => node.textContent?.includes('live')).length];
-    expect(live()).toBe(true);
-    expect(markers()).toEqual([1, 1, 1]);
+    const markers = () => [qa('.end-live', target).length, qa('.end-beat', target).length, qa('.end-label', target).filter((n) => n.textContent?.includes('live')).length];
+    expect([live(), markers()]).toEqual([true, [1, 1, 1]]);
     const failure = new ApiError(503, 'unavailable', 'runs unavailable');
     list.mockRejectedValueOnce(failure).mockRejectedValueOnce(failure);
     await tickFake(COMPARE_POLL_MS * 2);
-    expect(target.textContent).toContain('Run updates paused');
-    expect([live(), elapsed(), chipText(target, 'shapes-hard-m').includes('failed')]).toEqual([false, initial, true]);
-    expect(q('#cmp-table .badge.running.held', target)).toBeTruthy();
-    expect(q('#cmp-table', target)?.textContent).toContain('Last known status');
-    expect(markers()).toEqual([0, 0, 0]);
-    click(btn(target, 'Copy Markdown'));
-    click(btn(target, 'Download CSV'));
-    await tickFake();
-    expect(copy.mock.calls[0]![0]).toContain(`| Duration | ${initial} |`);
-    const csv = await downloads.raw[0]!.blob.text();
-    expect(csv).toContain(`result,Duration,yes,${initial},`);
-    expect(csv).toContain('metadata,Run list stale,no,yes,yes');
-    expect(csv).toContain(`metadata,Run list last refreshed,no,${updated},${updated}`);
-    expect(copy.mock.calls[0]![0]).toContain(`Run list stale. Last refreshed ${updated}`);
+    expect([target.textContent?.includes('Run updates paused'), live(), elapsed(), chipText(target, 'shapes-hard-m').includes('failed'), Boolean(q('#cmp-table .badge.running.held', target)), q('#cmp-table', target)?.textContent?.includes('Last known status'), markers()])
+      .toEqual([true, false, initial, true, true, true, [0, 0, 0]]);
+    click(btn(target, 'Copy Markdown')); click(btn(target, 'Download CSV')); await tickFake();
+    const md = copy.mock.calls[0]![0] as string, csv = await downloads.raw[0]!.blob.text();
+    expect([md.includes(`| Duration | ${initial} |`), md.includes(`Run list stale. Last refreshed ${updated}`), csv.includes(`result,Duration,yes,${initial},`), csv.includes('metadata,Run list stale,no,yes,yes'), csv.includes(`metadata,Run list last refreshed,no,${updated},${updated}`)])
+      .toEqual([true, true, true, true, true]);
 
-    click(btn(target, 'Retry'));
-    await tickFake();
-    expect(target.textContent).not.toContain('Run updates paused');
-    expect(live()).toBe(true);
-    expect(elapsed()).not.toBe(initial);
-    expect(markers()).toEqual([1, 1, 1]);
-    expect(qa('#cmp-table td.k', target).map((td) => td.textContent)).toContain('Status');
+    click(btn(target, 'Retry')); await tickFake();
+    expect([target.textContent?.includes('Run updates paused'), live(), elapsed() !== initial, markers(), qa('#cmp-table td.k', target).some((td) => td.textContent === 'Status')])
+      .toEqual([false, true, true, [1, 1, 1], true]);
     click(btn(target, 'Download CSV'));
     expect(await downloads.raw[1]!.blob.text()).not.toContain('metadata,');
     list.mockRejectedValueOnce(failure);
-    await tickFake(COMPARE_POLL_MS);
-    expect(live()).toBe(false);
-    await tickFake(COMPARE_POLL_MS);
-    expect(live()).toBe(true);
+    await tickFake(COMPARE_POLL_MS); expect(live()).toBe(false);
+    await tickFake(COMPARE_POLL_MS); expect(live()).toBe(true);
   });
 
-  async function watchPair(done: Run, other: Run, { training = true, gate = null, failSibling = false }: {
-    training?: boolean; gate?: Promise<void> | null; failSibling?: boolean;
-  }) {
+  async function watchPair(done: Run, other: Run, { training = true, gate = null, failSibling = false }: { training?: boolean; gate?: Promise<void> | null; failSibling?: boolean }) {
     const [listRuns, readMetrics] = [api.runs.bind(api), api.runMetrics.bind(api)];
     const state = { training, gate, fail: 0, epoch: 2, deleted: false, failSibling };
     const runsSpy = vi.spyOn(api, 'runs').mockImplementation(async (...a) =>
@@ -301,8 +263,7 @@ describe('Compare: live polling, recovery, and partial failure', () => {
 
   async function trainingCompare(gate: Promise<void> | null = null, training = true) {
     const [done, other] = await completedRuns(2);
-    const full = (await api.runMetrics(done!.id)).epochs;
-    const pair = await watchPair(done!, other!, { training, gate });
+    const full = (await api.runMetrics(done!.id)).epochs, pair = await watchPair(done!, other!, { training, gate });
     const last = metric(full.at(-1)!.val.map50_95);
     expect(metric(full[0]!.val.map50_95)).not.toBe(last);
     return { ...pair, first: metric(full[0]!.val.map50_95), second: metric(full[1]!.val.map50_95), last };
@@ -310,38 +271,22 @@ describe('Compare: live polling, recovery, and partial failure', () => {
 
   it('reacts to a hub outage before polling and leaves recovered terminal runs idle', async () => {
     stubClientSize(960);
-    const copy = stubClipboard(), downloads = captureDownloads();
-    const offline = signal(false), back = signal(0);
+    const copy = stubClipboard(), downloads = captureDownloads(), offline = signal(false), back = signal(0);
     vi.spyOn(hub, 'offline', 'get').mockImplementation(() => offline.get());
     vi.spyOn(hub, 'back', 'get').mockImplementation(() => back.get());
     const { target, state, runsSpy, chip, last } = await trainingCompare();
     expect(chip()).toContain('live');
-    offline.set(true);
-    await tickFake();
-    expect(chip()).not.toContain('live');
-    expect(target.textContent).toContain('Run updates paused');
-    expect(runsSpy).toHaveBeenCalledTimes(1);
+    offline.set(true); await tickFake();
+    expect([chip().includes('live'), target.textContent?.includes('Run updates paused'), runsSpy.mock.calls.length]).toEqual([false, true, 1]);
     const read = runsSpy.getMockImplementation()!, pending = deferred<Awaited<ReturnType<typeof read>>>();
     runsSpy.mockReturnValueOnce(pending.promise);
-    offline.set(false); back.set(1);
-    await tickFake(COMPARE_POLL_MS * 2);
-    expect(chip()).not.toContain('live');
-    expect(q('.end-live', target)).toBeNull();
-    expect(target.textContent).toContain('Run updates paused');
-    expect(q('#cmp-table', target)?.textContent).toContain('Last known status');
-    click(btn(target, 'Copy Markdown'));
-    click(btn(target, 'Download CSV'));
-    await tickFake();
-    expect(copy.mock.calls[0]![0]).toContain('Run list stale');
-    expect(await downloads.raw[0]!.blob.text()).toContain('metadata,Run list stale,');
-    state.training = false;
-    pending.resolve(await read());
-    await tickFake();
-    expect(chip()).toContain(last);
-    expect(chip()).not.toContain('live');
-    expect(target.textContent).not.toContain('Run updates paused');
-    offline.set(true);
-    expect(runsSpy).toHaveBeenCalledTimes(2);
+    offline.set(false); back.set(1); await tickFake(COMPARE_POLL_MS * 2);
+    expect([chip().includes('live'), q('.end-live', target), target.textContent?.includes('Run updates paused'), q('#cmp-table', target)?.textContent?.includes('Last known status')]).toEqual([false, null, true, true]);
+    click(btn(target, 'Copy Markdown')); click(btn(target, 'Download CSV')); await tickFake();
+    expect([copy.mock.calls[0]![0], await downloads.raw[0]!.blob.text()]).toEqual([expect.stringContaining('Run list stale'), expect.stringContaining('metadata,Run list stale,')]);
+    state.training = false; pending.resolve(await read()); await tickFake();
+    expect([chip().includes(last), chip().includes('live'), target.textContent?.includes('Run updates paused')]).toEqual([true, false, false]);
+    offline.set(true); expect(runsSpy).toHaveBeenCalledTimes(2);
     await expectPollingStopped(runsSpy);
   });
 
@@ -352,49 +297,31 @@ describe('Compare: live polling, recovery, and partial failure', () => {
     const { target, state, chip, second, other } = await trainingCompare();
     expect(q('.end-live', target)).toBeTruthy();
     const gate = deferred(), reads = vi.mocked(api.runMetrics);
-    reads.mockClear();
-    state.gate = gate.promise;
-    if (path === 'batch') back.set(1);
-    else state.epoch++;
+    reads.mockClear(); state.gate = gate.promise;
+    if (path === 'batch') back.set(1); else state.epoch++;
     await tickFake(path === 'batch' ? 0 : COMPARE_POLL_MS);
     expect(reads).toHaveBeenCalledTimes(path === 'batch' ? 2 : 1);
     const stalled = reads.mock.calls.find(([id]) => id !== other.id)![1]!;
-    state.epoch = 3;
-    await tickFake(COMPARE_READ_TIMEOUT_MS);
-    expect(stalled.aborted).toBe(true);
-    expect(chip()).toContain('metrics failed');
-    expect(chipText(target, other.name)).not.toContain('metrics failed');
-    expect(q('.end-live', target)).toBeNull();
-    state.gate = null;
-    await tickFake(COMPARE_POLL_MS);
-    expect(chip()).toContain('live');
-    expect(chip()).toContain(second);
-    expect(q('.end-live', target)).toBeTruthy();
-    gate.resolve();
-    await tickFake();
+    state.epoch = 3; await tickFake(COMPARE_READ_TIMEOUT_MS);
+    expect([stalled.aborted, chip().includes('metrics failed'), chipText(target, other.name).includes('metrics failed'), q('.end-live', target)]).toEqual([true, true, false, null]);
+    state.gate = null; await tickFake(COMPARE_POLL_MS);
+    expect([chip().includes('live'), chip().includes(second), Boolean(q('.end-live', target))]).toEqual([true, true, true]);
+    gate.resolve(); await tickFake();
     expect(chip()).toContain(second);
   });
 
   it('keeps Retry focused and shares the pending refresh when a run finishes during an outage', async () => {
     const { target, state, runsSpy, chip, last } = await trainingCompare();
-    runsSpy.mockRejectedValueOnce(new Error('offline'));
-    await tickFake(COMPARE_POLL_MS);
+    runsSpy.mockRejectedValueOnce(new Error('offline')); await tickFake(COMPARE_POLL_MS);
     const retry = btn(target, 'Retry'), read = runsSpy.getMockImplementation()!;
-    retry.focus();
-    state.training = false;
+    retry.focus(); state.training = false;
     const pending = deferred<Awaited<ReturnType<typeof read>>>();
     runsSpy.mockReturnValueOnce(pending.promise);
     await tickFake(COMPARE_POLL_MS);
-    expect(document.activeElement).toBe(retry);
-    expect(retry.disabled).toBe(false);
-    click(retry);
-    expect(runsSpy).toHaveBeenCalledTimes(3);
-    pending.resolve(await read());
-    await tickFake();
-    expect(chip()).toContain(last);
-    expect(chip()).not.toContain('live');
-    expect(target.textContent).not.toContain('Run updates paused');
-    expect(runsSpy).toHaveBeenCalledTimes(3);
+    expect([document.activeElement === retry, retry.disabled]).toEqual([true, false]);
+    click(retry); expect(runsSpy).toHaveBeenCalledTimes(3);
+    pending.resolve(await read()); await tickFake();
+    expect([chip().includes(last), chip().includes('live'), target.textContent?.includes('Run updates paused'), runsSpy.mock.calls.length]).toEqual([true, false, false, 3]);
     await expectPollingStopped(runsSpy);
   });
 

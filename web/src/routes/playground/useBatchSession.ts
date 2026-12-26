@@ -9,6 +9,7 @@ import {
 import { isOom } from '$lib/oom';
 import { exportTableCsv, exportTableJson, type CsvCell } from '$lib/tableExport';
 import { toast } from '$lib/ui/toast';
+import { EXPORT_KEY, plural } from './export';
 import { perClassConfKey, type PerClassConfMap } from './perClassConf';
 import { exportFilterJson, takeImage } from './playgroundState';
 import {
@@ -30,9 +31,7 @@ interface BatchExportInput {
 export const BATCH_CSV_HEADERS = ['filename', 'class', 'confidence', 'x1', 'y1', 'x2', 'y2', 'image_width', 'image_height'] as const;
 export const BATCH_SUMMARY_CSV_HEADERS = ['filename', 'status', 'detections', 'classes', 'top_confidence', 'total_ms', 'image_width', 'image_height', 'error'] as const;
 
-const EXPORT_KEY = 'playground-export';
 const ARROW_BLOCKED = 'input, textarea, select, [contenteditable], [role="slider"], [role="radiogroup"], [role="tablist"], [role="menu"], [role="listbox"], tbody, [data-media-bar]';
-const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 const errorText = (e: unknown) => (e instanceof Error && e.message ? e.message : 'Prediction failed');
 let nextBatchId = 0;
 
@@ -194,8 +193,7 @@ export function useBatchSession(o: UseBatchSessionInput) {
   const currentInference = (): InferenceConfig => (o.inference ? o.inference() : DEFAULT_INFERENCE_CONFIG);
   const currentPrecision = (on: RunOn): BrowserPrecision => (on !== 'server' && o.precision ? untrack(() => o.precision!()) : 'auto');
   const currentPresetKey = (on: RunOn, inf: InferenceConfig, track: boolean): string => {
-    const serverPresets = o.serverPresets ? (track ? o.serverPresets() : untrack(() => o.serverPresets!())) : true;
-    const key = () => presetPlan(on, inf, serverPresets, o.engine, () => (o.o2o() ? null : (o.iouOverride?.() ?? null))).pKey;
+    const key = () => presetPlan(on, inf, o.serverPresets, o.engine, () => (o.o2o() ? null : (o.iouOverride?.() ?? null))).pKey;
     return track ? key() : untrack(key);
   };
   const activeLocalFile = activeLocalWeightsFile(() => o.runOn.get(), o.modelId, o.localWeights);
@@ -313,6 +311,11 @@ export function useBatchSession(o: UseBatchSessionInput) {
   }
 
   interface RunCtx { id: string; on: RunOn; localFile: File | null; inf: InferenceConfig; prec: BrowserPrecision; iouOverride: number | null; o2o: boolean; serverPresets: boolean; conf: number; pcc: PerClassConfMap | undefined }
+  const makeRunCtx = (id: string, on: RunOn, inf: InferenceConfig, prec: BrowserPrecision, conf: number, pcc: PerClassConfMap | undefined, isO2o: boolean): RunCtx => ({
+    id, on, localFile: on === 'server' ? null : (o.localWeights.peek().get(id) ?? null), inf, prec,
+    iouOverride: isO2o ? null : (o.iouOverride ? untrack(() => o.iouOverride!()) : null), o2o: isO2o,
+    serverPresets: o.serverPresets ? untrack(() => o.serverPresets!()) : true, conf, pcc,
+  });
 
   async function completeIfCut(itemSource: Extract<Source, { kind: 'file' }>, p: Prediction, ctx: RunCtx, sig: AbortSignal): Promise<{ pred: Prediction; haltError?: unknown }> {
     const plan = needsCandidateRefresh(p, ctx.conf, ctx.pcc, ctx.on);
@@ -330,10 +333,7 @@ export function useBatchSession(o: UseBatchSessionInput) {
     const id = o.modelId(), list = items.peek();
     if (!id || list.length < 2 || runningAll.peek()) return;
     const on = o.runOn.peek(), inf = untrack(currentInference), prec = currentPrecision(on);
-    const serverPresets = o.serverPresets ? untrack(() => o.serverPresets!()) : true;
-    const isO2o = untrack(() => o.o2o());
-    const iouOverride = isO2o ? null : (o.iouOverride ? untrack(() => o.iouOverride!()) : null);
-    const ctx: RunCtx = { id, on, localFile: on === 'server' ? null : (o.localWeights.peek().get(id) ?? null), inf, prec, iouOverride, o2o: isO2o, serverPresets, conf: o.conf.peek(), pcc: o.perClassConf?.peek() };
+    const ctx = makeRunCtx(id, on, inf, prec, o.conf.peek(), o.perClassConf?.peek(), untrack(() => o.o2o()));
     let key = batchPredKey(id, on, inferenceConfigKey(inf), prec, currentPresetKey(on, inf, false));
     if (list.every((it) => !itemNeedsWork(it, key, ctx.conf, ctx.pcc, on))) return;
 
@@ -428,7 +428,7 @@ export function useBatchSession(o: UseBatchSessionInput) {
 
     const cutIndices = items.peek().map((it, idx) => (it.status === 'done' && needsCandidateRefresh(it.pred, fSnap.conf, fSnap.perClassConf, runOn) ? idx : -1)).filter((i) => i >= 0);
     if (!cutIndices.length || !modelId || !key) return void doExport();
-    const ctx: RunCtx = { id: modelId, on: runOn, localFile: runOn !== 'server' ? (o.localWeights.peek().get(modelId) ?? null) : null, inf, prec, iouOverride: fSnap.o2o ? null : (o.iouOverride ? untrack(() => o.iouOverride!()) : null), o2o: fSnap.o2o, serverPresets: o.serverPresets ? untrack(() => o.serverPresets!()) : true, conf: fSnap.conf, pcc: fSnap.perClassConf };
+    const ctx = makeRunCtx(modelId, runOn, inf, prec, fSnap.conf, fSnap.perClassConf, fSnap.o2o);
     const ctrl = (exportCtrl = new AbortController());
     void (async () => {
       for (const idx of cutIndices) {

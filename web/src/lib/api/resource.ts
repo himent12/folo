@@ -7,11 +7,7 @@ import { copy, pollTogether, raceAbort, reuse, together } from './share';
 let nextSeq = 0;
 export const currentResourceSeq = (): number => nextSeq;
 export const START_FRESH = 2000;
-
-export interface ResourceOptions<T = unknown> {
-  poll?: number;
-  startFrom?: () => Resource<T> | null | undefined;
-}
+export interface ResourceOptions<T = unknown> { poll?: number; startFrom?: () => Resource<T> | null | undefined; }
 
 /** Reactive async data container tied to the active component's reactive owner. */
 export class Resource<T> {
@@ -53,8 +49,7 @@ export class Resource<T> {
     effect(() => {
       const epoch = hub.epoch;
       if (this.#epoch !== null && epoch !== this.#epoch) {
-        this.#epoch = null;
-        this.#invalidated = false;
+        this.#epoch = null; this.#invalidated = false;
         untrack(() => batch(() => { this.data = this.error = this.stale = undefined; this.updated = null; this.loading = true; this.refreshing = false; }));
       }
       if (hub.mode === 'connecting') {
@@ -63,12 +58,9 @@ export class Resource<T> {
         return;
       }
       const first = !this.#started;
-      this.#started = true;
-      this.#epoch = epoch;
-      const ctrl = new AbortController();
-      const ask = () => this.#ask(ctrl.signal);
-      const from = first ? untrack(() => opts.startFrom?.()) : null;
-      const start = from ? untrack(() => from.#lend()) : null;
+      this.#started = true; this.#epoch = epoch;
+      const ctrl = new AbortController(), ask = () => this.#ask(ctrl.signal);
+      const from = first ? untrack(() => opts.startFrom?.()) : null, start = from ? untrack(() => from.#lend()) : null;
       if (start && 'data' in start) {
         untrack(() => batch(() => { this.data = copy(start.data); this.error = this.stale = undefined; this.updated = start.updated; this.loading = this.refreshing = false; }));
       } else {
@@ -101,13 +93,10 @@ export class Resource<T> {
     const ctrl = new AbortController();
     return untrack(() => this.#settle(this.#ask(ctrl.signal), ctrl, true, poll));
   }
-
   refresh(): Promise<void> {
     if (this.#disposed) return Promise.resolve();
-    if (hub.mode === 'connecting') return this.#data.peek() === undefined && hub.connectError !== null ? hub.connect() : Promise.resolve();
-    return this.#runQuiet(false);
+    return hub.mode === 'connecting' ? (this.#data.peek() === undefined && hub.connectError !== null ? hub.connect() : Promise.resolve()) : this.#runQuiet(false);
   }
-
   invalidate(): Promise<void> { this.#invalidated = true; return this.refresh(); }
   set(v: T) { this.data = v; }
 
@@ -128,26 +117,17 @@ export class Resource<T> {
 
   async #settle(promise: Promise<T>, ctrl: AbortController, quiet: boolean, poll = false): Promise<void> {
     if (this.#disposed) { void promise.catch(() => {}); ctrl.abort(); return; }
-    this.#ctrl?.abort();
-    this.#ctrl = ctrl;
-    this.#loadingRead = null;
+    this.#ctrl?.abort(); this.#ctrl = ctrl; this.#loadingRead = null;
     const seq = (this.#seq = ++nextSeq);
     if (quiet && (this.data !== undefined || (poll && this.error !== undefined))) this.refreshing = true;
     else { this.loading = true; this.error = undefined; this.#loadingRead = promise; }
     try {
       const v = await promise;
       if (seq !== this.#seq) return;
-      batch(() => {
-        this.data = reuse(this.#data.peek(), v);
-        this.error = this.stale = undefined;
-        this.#invalidated = false;
-        this.updated = Date.now();
-        this.#committed.set(seq);
-      });
+      batch(() => { this.data = reuse(this.#data.peek(), v); this.error = this.stale = undefined; this.#invalidated = false; this.updated = Date.now(); this.#committed.set(seq); });
     } catch (e) {
       if (seq !== this.#seq || (e instanceof DOMException && e.name === 'AbortError')) return;
-      if (!quiet || this.data === undefined) this.error = e;
-      else this.stale = e;
+      if (!quiet || this.data === undefined) this.error = e; else this.stale = e;
     } finally {
       if (this.#loadingRead === promise) this.#loadingRead = null;
       if (seq === this.#seq) { this.loading = false; this.refreshing = false; }

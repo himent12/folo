@@ -70,34 +70,20 @@ export default function Tables(props: { data: Comparison; slots: number[]; ap: A
   return (
     <>
       <Panel title="Saved metrics" meta="Δ from baseline" pad="none" id="model-scores">
-        <table class="table" aria-label="Saved metrics and changes from baseline">
-          {heading('Metric', 'saved')}
-          {scores(() => props.data.scores, true)}
-        </table>
+        <table class="table" aria-label="Saved metrics and changes from baseline">{heading('Metric', 'saved')}{scores(() => props.data.scores, true)}</table>
       </Panel>
       <Panel title="Per-class AP" meta={rows.get().length ? count(rows.get().length, 'class', 'classes') : undefined} pad="none" id="model-ap"
         actions={() => <Segmented size="sm" label="Per-class metric" bind:value={ap} options={[{ value: 'map50_95', label: 'AP50-95' }, { value: 'map50', label: 'AP50' }]} />}>
-        <table class="table" aria-label={ap.get() === 'map50' ? 'Per-class AP50' : 'Per-class AP50-95'} aria-busy={props.data.pending}>
-          {heading('Class', 'current')}
-          {scores(() => rows.get())}
-        </table>
-        {rows.get().length ? (
-          <p class="note">Current evaluations, matched by class name. A dash means the score or baseline is missing.</p>
-        ) : props.data.pending ? <div class="note"><Skeleton w="100%" h="20px" /></div> : <p class="note">No per-class scores available.</p>}
+        <table class="table" aria-label={ap.get() === 'map50' ? 'Per-class AP50' : 'Per-class AP50-95'} aria-busy={props.data.pending}>{heading('Class', 'current')}{scores(() => rows.get())}</table>
+        {rows.get().length ? <p class="note">Current evaluations, matched by class name. A dash means the score or baseline is missing.</p>
+          : props.data.pending ? <div class="note"><Skeleton w="100%" h="20px" /></div> : <p class="note">No per-class scores available.</p>}
       </Panel>
       <Panel title="Model details" pad="none" id="model-details">
         <table class="table" aria-label="Model details">
           {heading('Detail')}
           <tbody>
             <For each={props.data.details} key={(r) => r.label}>
-              {(r) => (
-                <tr>
-                  <th scope="row">{r().label}</th>
-                  <For each={props.slots} key={(i) => i}>
-                    {(i) => <td class="r" class:base={i() === 0}>{r().values[i()] ?? <NoValue label="unknown" />}</td>}
-                  </For>
-                </tr>
-              )}
+              {(r) => <tr><th scope="row">{r().label}</th><For each={props.slots} key={(i) => i}>{(i) => <td class="r" class:base={i() === 0}>{r().values[i()] ?? <NoValue label="unknown" />}</td>}</For></tr>}
             </For>
           </tbody>
         </table>
@@ -129,20 +115,7 @@ css`
   .track span { display: block; height: 100%; background: var(--chart-1); border-radius: inherit; }
   .base .track span { background: var(--accent-solid); }
   .note { padding: var(--space-3) var(--space-4); border-top: 1px solid var(--line-subtle); color: var(--text-tertiary); font-size: var(--type-sm-size); }
-  @media (max-width: 1279px) {
-    .table:has(th:nth-child(4)) .track { width: 80px; }
-    .table:has(th:nth-child(5)) .track { display: none; }
-    .table th:first-child { width: 140px; }
-  }
-  @media (max-width: 1023px) {
-    .track { display: none; }
-    .reading { gap: var(--space-1); }
-  }
-  @media (max-width: 767px) {
-    .table th:first-child { width: max(92px, 29%); }
-    .table th, .table td { padding-inline: var(--space-2); }
-    .reading { flex-direction: column; align-items: flex-end; gap: 0; }
-    .table tbody th, thead a { font-size: var(--type-sm-size); }
-    .note { padding: var(--space-3); }
-  }
+  @media (max-width: 1279px) { .table:has(th:nth-child(4)) .track { width: 80px; } .table:has(th:nth-child(5)) .track { display: none; } .table th:first-child { width: 140px; } }
+  @media (max-width: 1023px) { .track { display: none; } .reading { gap: var(--space-1); } }
+  @media (max-width: 767px) { .table th:first-child { width: max(92px, 29%); } .table th, .table td { padding-inline: var(--space-2); } .reading { flex-direction: column; align-items: flex-end; gap: 0; } .table tbody th, thead a { font-size: var(--type-sm-size); } .note { padding: var(--space-3); } }
 `;
