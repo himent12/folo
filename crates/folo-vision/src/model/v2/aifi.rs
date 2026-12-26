@@ -16,6 +16,7 @@ use folo_nn::{Error, Forward, LayerNorm, Linear, Module, Result, TensorKind};
 
 use super::{active_attn_dtype, cast_if_no_autocast, to_dtype_if_needed, to_f32};
 use crate::model::blocks::{Fuse, Init};
+use crate::model::init::LayerInit;
 
 fn layer_norm_f32(norm: &LayerNorm, x: &Tensor) -> Result<Tensor> {
     let w = norm.weight.as_ref().map(|t| to_f32(t.clone())).transpose()?;
@@ -96,6 +97,10 @@ pub struct AifiBlock {
 impl AifiBlock {
     /// Build `AifiBlock(channels, heads)` with zero-initialized `gamma1`/`gamma2`.
     pub fn new(channels: usize, heads: usize, init_ctx: &mut Init) -> Result<Self> {
+        Self::build(channels, heads, &mut init_ctx.layers())
+    }
+
+    pub(super) fn build(channels: usize, heads: usize, init_ctx: &mut LayerInit) -> Result<Self> {
         if channels == 0 || !channels.is_multiple_of(4) || heads == 0 || !channels.is_multiple_of(heads) {
             return Err(Error::Invalid(format!(
                 "AifiBlock: channels ({channels}) must be a positive multiple of 4 and divisible by heads ({heads})"
@@ -103,12 +108,12 @@ impl AifiBlock {
         }
         Ok(Self {
             norm1: LayerNorm::new(channels)?,
-            qkv: Linear::new(channels, 3 * channels, true, init_ctx.rng),
-            proj: Linear::new(channels, channels, true, init_ctx.rng),
+            qkv: init_ctx.linear(channels, 3 * channels),
+            proj: init_ctx.linear(channels, channels),
             gamma1: Tensor::zeros([channels]).requires_grad_(),
             norm2: LayerNorm::new(channels)?,
-            ffn1: Linear::new(channels, 2 * channels, true, init_ctx.rng),
-            ffn2: Linear::new(2 * channels, channels, true, init_ctx.rng),
+            ffn1: init_ctx.linear(channels, 2 * channels),
+            ffn2: init_ctx.linear(2 * channels, channels),
             gamma2: Tensor::zeros([channels]).requires_grad_(),
             channels,
             heads,

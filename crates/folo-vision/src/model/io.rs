@@ -14,7 +14,8 @@ use super::{FoloModel, quant};
 
 /// Shared `.folo` file-loading contract for [`FoloModel`] and [`super::v2::FoloV2Model`].
 pub(crate) trait ModelIo: Module + Sized {
-    fn from_meta(meta: &Metadata) -> Result<Self>;
+    /// Construct the exact target topology. Inference placeholders must pass a strict load before use.
+    fn for_strict_load(meta: &Metadata, purpose: Purpose) -> Result<Self>;
     fn io_fuse(&mut self) -> Result<()>;
     fn io_to_dtype(&mut self, dtype: DType) -> Result<()>;
     fn io_to_device(&mut self, device: Device) -> Result<()>;
@@ -50,10 +51,7 @@ pub(crate) fn build_metadata(
 
 pub(crate) fn load_from_file<M: ModelIo>(file: &ModelFile, purpose: Purpose) -> Result<(M, LoadReport)> {
     let meta = file.metadata();
-    let mut model = M::from_meta(meta)?;
-    if meta.fused && purpose == Purpose::Inference {
-        model.io_fuse()?;
-    }
+    let model = M::for_strict_load(meta, purpose)?;
     let report = model.io_load(file, LoadOptions::strict(purpose))?;
     if purpose == Purpose::Inference {
         model.eval();
@@ -67,8 +65,7 @@ pub(crate) fn load_for_inference<M: ModelIo>(file: &ModelFile, device: Device, d
     }
     let meta = file.metadata();
     if dtype == DType::F16 && meta.fused && meta.dtype == FloatDType::F16 {
-        let mut model = M::from_meta(meta)?;
-        model.io_fuse()?;
+        let mut model = M::for_strict_load(meta, Purpose::Inference)?;
         model.io_to_dtype(DType::F16)?;
         model.io_to_device(device)?;
         model.io_load(file, LoadOptions::strict(Purpose::Inference))?;
@@ -141,15 +138,24 @@ macro_rules! impl_model_io {
         $ty:ty,
         fused_msg: $fused_msg:literal,
         ema_vis: $ema_vis:vis,
-        build: |$meta:ident| $build:expr,
+        config: |$meta:ident| $config:expr,
         meta_config: |$mc_self:ident| $meta_config:expr,
         o2o_map: |$o2o_name:ident| $o2o_map:expr
     ) => {
         impl crate::model::io::ModelIo for $ty {
-            fn from_meta($meta: &folo_nn::io::Metadata) -> folo_nn::Result<Self> {
-                let mut model = $build?;
+            fn for_strict_load($meta: &folo_nn::io::Metadata, purpose: folo_nn::io::Purpose) -> folo_nn::Result<Self> {
+                let config = $config;
+                let mut model = match purpose {
+                    folo_nn::io::Purpose::Inference => {
+                        Self::build(config, &mut crate::model::init::LayerInit::Load($meta))?
+                    }
+                    folo_nn::io::Purpose::Training => Self::new(config)?,
+                };
                 model.set_classes($meta.classes.clone())?;
                 model.set_imgsz($meta.imgsz);
+                if $meta.fused && purpose == folo_nn::io::Purpose::Inference {
+                    model.fuse()?;
+                }
                 Ok(model)
             }
             fn io_fuse(&mut self) -> folo_nn::Result<()> {
@@ -330,7 +336,7 @@ impl_model_io!(
     FoloModel,
     fused_msg: "this model is fused (Conv+BN folded) and can only be loaded for inference; build an unfused model to train",
     ema_vis: pub,
-    build: |meta| FoloModel::new(meta.config.clone()),
+    config: |meta| meta.config.clone(),
     meta_config: |s| s.config.clone(),
     o2o_map: |name| name.strip_prefix("head.").map(|rest| format!("head.o2o.{rest}"))
 );

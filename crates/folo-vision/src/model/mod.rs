@@ -11,7 +11,7 @@
 //!   [`FoloModel::open`] and [`FoloModel::transfer_from`] (partial loading for a new class list) go through
 //!   folo-nn's `.folo` format (docs/FORMAT.md).
 //!
-//! Files: [`blocks`] (§2), [`head`] (§6), `io.rs` (`.folo` weight IO), `predict/` (decode, DFL aux stats and
+//! Files: `init.rs` (layer construction), [`blocks`] (§2), [`head`] (§6), `io.rs` (`.folo` weight IO), `predict/` (decode, DFL aux stats and
 //! the raw prediction path, §6.4 and §9.3), `lazy.rs` and `lazy_gpu.rs` (candidate-first prediction on the CPU
 //! and on a GPU, §9.5), [`quant`] (int8 inference, §9.6), and [`v2`] (FOLO v2-Iso clean-sheet model family).
 //! This file holds [`FoloModel`] itself: construction for a scale and class count, the forward pass, fusion and
@@ -40,6 +40,7 @@ pub mod class_transfer;
 mod common;
 pub mod detector;
 pub mod head;
+mod init;
 mod io;
 mod lazy;
 pub(crate) mod lazy_gpu;
@@ -65,6 +66,7 @@ use crate::decode::Anchors;
 use blocks::{C2Psa, C3k2, Init, Sppf, impl_fuse, impl_module_children};
 use head::Detect;
 pub use head::HeadMode;
+use init::LayerInit;
 
 pub use folo_nn::io::ModelConfig;
 pub use lazy::ImageCandidates;
@@ -261,6 +263,11 @@ impl FoloModel {
 
     /// Build the model of `config`, drawing the initial weights from `rng` in canonical order.
     pub fn with_rng(config: ModelConfig, rng: &mut Rng) -> Result<Self> {
+        let init = Init { rng, bn_eps: config.bn_eps, bn_momentum: config.bn_momentum };
+        Self::build(config, &mut LayerInit::Seeded(init))
+    }
+
+    fn build(config: ModelConfig, i: &mut LayerInit) -> Result<Self> {
         config.validate()?;
         if config.is_v2() {
             return Err(Error::Metadata(format!(
@@ -269,8 +276,6 @@ impl FoloModel {
             )));
         }
         let s = Scaling::of(&config);
-        let mut init = Init { rng, bn_eps: config.bn_eps, bn_momentum: config.bn_momentum };
-        let i = &mut init;
         let (ch, rep) = (|c| s.ch(c), |n| s.rep(n));
         let c_in = config.in_channels;
 
@@ -279,25 +284,25 @@ impl FoloModel {
         let backbone = Backbone {
             stem: i.conv(c_in, c0, 3, 2),
             down2: i.conv(c0, c1, 3, 2),
-            stage2: C3k2::new(c1, c2, rep(2), s.c3k(false), 0.25, i),
+            stage2: C3k2::build(c1, c2, rep(2), s.c3k(false), 0.25, i),
             down3: i.conv(c2, c3, 3, 2),
-            stage3: C3k2::new(c3, c4, rep(2), s.c3k(false), 0.25, i),
+            stage3: C3k2::build(c3, c4, rep(2), s.c3k(false), 0.25, i),
             down4: i.conv(c4, c5, 3, 2),
-            stage4: C3k2::new(c5, c6, rep(2), s.c3k(true), 0.5, i),
+            stage4: C3k2::build(c5, c6, rep(2), s.c3k(true), 0.5, i),
             down5: i.conv(c6, c7, 3, 2),
-            stage5: C3k2::new(c7, c8, rep(2), s.c3k(true), 0.5, i),
-            sppf: Sppf::new(c8, c9, 5, i),
-            psa: C2Psa::new(c9, rep(2), i)?,
+            stage5: C3k2::build(c7, c8, rep(2), s.c3k(true), 0.5, i),
+            sppf: Sppf::build(c8, c9, 5, i),
+            psa: C2Psa::build(c9, rep(2), i)?,
         };
         let c10 = c9;
         let (c13, c16, c17, c19, c20, c22) = (ch(512), ch(256), ch(256), ch(512), ch(512), ch(1024));
         let neck = Neck {
-            td4: C3k2::new(c10 + c6, c13, rep(2), s.c3k(false), 0.5, i),
-            out3: C3k2::new(c13 + c4, c16, rep(2), s.c3k(false), 0.5, i),
+            td4: C3k2::build(c10 + c6, c13, rep(2), s.c3k(false), 0.5, i),
+            out3: C3k2::build(c13 + c4, c16, rep(2), s.c3k(false), 0.5, i),
             down3: i.conv(c16, c17, 3, 2),
-            out4: C3k2::new(c17 + c13, c19, rep(2), s.c3k(false), 0.5, i),
+            out4: C3k2::build(c17 + c13, c19, rep(2), s.c3k(false), 0.5, i),
             down4: i.conv(c19, c20, 3, 2),
-            out5: C3k2::new(c20 + c10, c22, rep(2), s.c3k(true), 0.5, i),
+            out5: C3k2::build(c20 + c10, c22, rep(2), s.c3k(true), 0.5, i),
         };
         let strides = [config.strides[0], config.strides[1], config.strides[2]];
         let (nc, reg_max, o2o) = (config.num_classes, config.reg_max as usize, config.has_o2o());

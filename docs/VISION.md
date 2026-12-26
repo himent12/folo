@@ -399,6 +399,12 @@ batch whose images share a rect canvas, square for a batch of mixed canvases), r
 box branch only at the candidates, MODEL.md §9.5), decodes, runs NMS and rescales to the original image, with a
 preprocess / inference / postprocess timing split.
 
+When opening a v1 or v2 detector for inference, the strict loader allocates zero-filled
+placeholders for weights it would otherwise draw at random. For fused files it builds
+ordinary Conv+BN layers directly as convolutions with bias. The loader still checks every
+tensor before returning a model. Training and transfer keep the seeded initialization
+so that layers skipped during partial loading retain their starting values.
+
 Use `folo_vision::val::validate_rect_detector` or `folo val --rect` to evaluate the same
 canvas policy. The loader first resizes into a square. Before GPU staging or CPU inference,
 `val/rect.rs` checks that all images in the batch share a stride-aligned shape. When

@@ -1,0 +1,134 @@
+//! Shared layer construction for v1 and v2 detectors.
+
+use folo_core::Tensor;
+use folo_core::rng::Rng;
+use folo_nn::io::Metadata;
+use folo_nn::{
+    Activation, BN_EPS, BN_MOMENTUM, BatchNorm2d, Conv2d, Conv2dConfig, ConvBnAct, Linear, Result, init,
+};
+
+/// Construction context: the model's RNG stream and the BatchNorm options of its config.
+pub struct Init<'a> {
+    /// The seeded stream every conv weight draws from, in canonical order.
+    pub rng: &'a mut Rng,
+    /// BatchNorm ε (`folo.config.bn_eps`).
+    pub bn_eps: f64,
+    /// BatchNorm momentum (`folo.config.bn_momentum`).
+    pub bn_momentum: f64,
+}
+
+impl<'a> Init<'a> {
+    /// docs/MODEL.md's BatchNorm defaults (`eps = 1e-3`, `momentum = 0.03`).
+    pub fn new(rng: &'a mut Rng) -> Self {
+        Init { rng, bn_eps: BN_EPS, bn_momentum: BN_MOMENTUM }
+    }
+
+    /// `Conv(c1→c2, k, s, g, act)` (MODEL.md §2.1).
+    pub fn conv_with(
+        &mut self,
+        c1: usize,
+        c2: usize,
+        k: usize,
+        s: usize,
+        g: usize,
+        act: Activation,
+    ) -> ConvBnAct {
+        self.layers().conv_with(c1, c2, k, s, g, act)
+    }
+
+    /// `Conv(c1→c2, k, s)` with SiLU.
+    pub fn conv(&mut self, c1: usize, c2: usize, k: usize, s: usize) -> ConvBnAct {
+        self.layers().conv(c1, c2, k, s)
+    }
+
+    pub(super) fn layers(&mut self) -> LayerInit<'_> {
+        LayerInit::Seeded(Init { rng: self.rng, ..*self })
+    }
+}
+
+/// Only strict inference loads can discard the initial weights. Keep this choice out of
+/// the public `Init` context so partial loads and new models always draw from their RNG.
+pub(super) enum LayerInit<'a> {
+    Seeded(Init<'a>),
+    Load(&'a Metadata),
+}
+
+impl LayerInit<'_> {
+    pub(super) fn batch_norm(&self, c: usize) -> BatchNorm2d {
+        let (eps, momentum) = match self {
+            Self::Seeded(i) => (i.bn_eps, i.bn_momentum),
+            Self::Load(m) => (m.config.bn_eps, m.config.bn_momentum),
+        };
+        BatchNorm2d::with_options(c, eps, momentum)
+    }
+
+    pub(super) fn conv_with(
+        &mut self,
+        c1: usize,
+        c2: usize,
+        k: usize,
+        s: usize,
+        g: usize,
+        act: Activation,
+    ) -> ConvBnAct {
+        let cfg = Conv2dConfig::new(c1, c2, k).stride(s).groups(g);
+        match self {
+            Self::Seeded(i) => ConvBnAct::with_config(cfg, act, i.bn_eps, i.bn_momentum, i.rng),
+            Self::Load(m) => {
+                // A fused file already contains the bias. Folded parameters have gradients off.
+                let fused = m.fused;
+                let conv = Self::zero_conv(cfg.bias(fused), !fused);
+                ConvBnAct { conv, bn: (!fused).then(|| self.batch_norm(c2)), act }
+            }
+        }
+    }
+
+    pub(super) fn conv(&mut self, c1: usize, c2: usize, k: usize, s: usize) -> ConvBnAct {
+        self.conv_with(c1, c2, k, s, 1, Activation::Silu)
+    }
+
+    fn zero_conv(cfg: Conv2dConfig, requires_grad: bool) -> Conv2d {
+        let zeros = |shape: &[usize]| {
+            let t = Tensor::zeros(shape);
+            t.set_requires_grad(requires_grad);
+            t
+        };
+        let weight = zeros(&cfg.weight_shape());
+        let bias = cfg.bias.then(|| zeros(&[cfg.out_channels]));
+        Conv2d::from_tensors(cfg, weight, bias).expect("validated detector convolution")
+    }
+
+    pub(super) fn conv2d(&mut self, cfg: Conv2dConfig) -> Conv2d {
+        match self {
+            Self::Seeded(i) => Conv2d::new(cfg, i.rng),
+            Self::Load(_) => Self::zero_conv(cfg, true),
+        }
+    }
+
+    pub(super) fn linear(&mut self, inputs: usize, outputs: usize) -> Linear {
+        match self {
+            Self::Seeded(i) => Linear::new(inputs, outputs, true, i.rng),
+            Self::Load(_) => Linear {
+                weight: Tensor::zeros([outputs, inputs]).requires_grad_(),
+                bias: Some(Tensor::zeros([outputs]).requires_grad_()),
+            },
+        }
+    }
+
+    pub(super) fn zero_linear(&mut self, inputs: usize, outputs: usize) -> Result<Linear> {
+        // Even zero-initialized projections consume their original draws on the seeded path.
+        let proj = self.linear(inputs, outputs);
+        init::constant_(&proj.weight, 0.0)?;
+        if let Some(b) = &proj.bias {
+            init::constant_(b, 0.0)?;
+        }
+        Ok(proj)
+    }
+
+    pub(super) fn uniform(&mut self, shape: [usize; 4], bound: f64) -> Tensor {
+        match self {
+            Self::Seeded(i) => init::uniform(shape, bound, i.rng),
+            Self::Load(_) => Tensor::zeros(shape),
+        }
+    }
+}

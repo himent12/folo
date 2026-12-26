@@ -13,7 +13,7 @@ impl_model_io!(
     FoloV2Model,
     fused_msg: "this model is fused (WS-QARep + Conv+BN folded) and can only be loaded for inference; build an unfused model to train",
     ema_vis: pub(crate),
-    build: |meta| FoloV2Model::new(FoloV2Config::from_model_config(&meta.config)?),
+    config: |meta| FoloV2Config::from_model_config(&meta.config)?,
     meta_config: |s| s.config.to_model_config()?,
     o2o_map: |name| {
         let (level, suffix) = name.strip_prefix("head.cls.")?.split_once('.')?;

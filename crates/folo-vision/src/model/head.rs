@@ -8,6 +8,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use super::blocks::{Fuse, Init, impl_fuse, impl_module_children};
+use super::init::LayerInit;
 
 /// The level names of the head, `p3 p4 p5` (strides 8, 16, 32).
 pub const LEVELS: [&str; 3] = ["p3", "p4", "p5"];
@@ -72,19 +73,26 @@ impl_fuse!(HeadLevel => box_branch, cls_branch);
 
 impl HeadLevel {
     /// MODEL.md §6.1's branches of one level with `c` input channels, drawn from `init` in canonical order.
-    fn new(c: usize, stride: u32, widths: [usize; 3], nc: usize, reg_max: usize, init: &mut Init) -> Self {
+    fn new(
+        c: usize,
+        stride: u32,
+        widths: [usize; 3],
+        nc: usize,
+        reg_max: usize,
+        init: &mut LayerInit,
+    ) -> Self {
         let [hidden, c_box, c_cls] = widths;
         let box_branch = BoxBranch {
             conv0: init.conv(c, hidden, 3, 1),
             conv1: init.conv(hidden, c_box, 3, 1),
-            out: Conv2d::new(Conv2dConfig::new(c_box, 4 * reg_max, 1), init.rng),
+            out: init.conv2d(Conv2dConfig::new(c_box, 4 * reg_max, 1)),
         };
         let cls_branch = ClsBranch {
             dw0: init.conv_with(c, c, 3, 1, c, Activation::Silu),
             pw0: init.conv(c, c_cls, 1, 1),
             dw1: init.conv_with(c_cls, c_cls, 3, 1, c_cls, Activation::Silu),
             pw1: init.conv(c_cls, c_cls, 1, 1),
-            out: Conv2d::new(Conv2dConfig::new(c_cls, nc, 1), init.rng),
+            out: init.conv2d(Conv2dConfig::new(c_cls, nc, 1)),
         };
         HeadLevel { box_branch, cls_branch, stride }
     }
@@ -170,7 +178,7 @@ impl Detect {
         o2o: bool,
         init: &mut Init,
     ) -> Result<Self> {
-        Self::with_box_branch(in_channels, strides, num_classes, reg_max, o2o, false, init)
+        Self::with_box_branch(in_channels, strides, num_classes, reg_max, o2o, false, &mut init.layers())
     }
 
     pub(super) fn with_box_branch(
@@ -180,11 +188,11 @@ impl Detect {
         reg_max: usize,
         o2o: bool,
         compact: bool,
-        init: &mut Init,
+        init: &mut LayerInit,
     ) -> Result<Self> {
         let [hidden, c_box] = Self::box_widths(in_channels[0], reg_max, compact);
         let c_cls = in_channels[0].max(num_classes.min(100));
-        let branch = |init: &mut Init| -> Vec<HeadLevel> {
+        let branch = |init: &mut LayerInit| -> Vec<HeadLevel> {
             in_channels
                 .iter()
                 .zip(&strides)
