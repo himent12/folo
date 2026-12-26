@@ -11,8 +11,7 @@ use folo_ui::{
 };
 
 use super::format::sci;
-use super::reduce_motion;
-use super::ui_ext::LayoutExt;
+use super::{ChildExt, LayoutExt, flex_cell, reduce_motion};
 use crate::api::{BenchEntryStatus, BenchLoopStatus, CloudInstanceStatus, Label, Run, RunExt, RunStatus};
 use crate::theme::{MONO, SANS, Surface, Theme, TypeStep, radius, ty};
 
@@ -94,11 +93,10 @@ pub fn icon(path: &'static str, size: f32, color: Hsla) -> Svg {
 
 /// Inline action link with secondary ink and trailing chevron.
 pub fn inline_link(t: &Theme, label: impl Into<SharedString>) -> Div {
-    div().row().gap(px(2.)).child(text(ty::SM, t.text_secondary).child(label.into())).child(icon(
-        "icons/chevron-right.svg",
-        12.,
-        t.text_secondary,
-    ))
+    div().row().gap(px(2.)).pair(
+        text(ty::SM, t.text_secondary).child(label.into()),
+        icon("icons/chevron-right.svg", 12., t.text_secondary),
+    )
 }
 
 /// Metadata line: fixed `lead` + optional `tag`, followed by ellipsized `" · "`-joined `rest`.
@@ -117,15 +115,8 @@ pub fn meta_row(
         .min_w_0()
         .child(text(size, color).flex_none().whitespace_nowrap().child(lead.into()))
         .children(tag)
-        .when(!rest.is_empty(), |d| {
-            d.child(
-                text(size, color)
-                    .flex_1()
-                    .min_w_0()
-                    .ml(px(-4.))
-                    .ellipsis()
-                    .child(format!(" · {}", rest.join(" · "))),
-            )
+        .child_if(!rest.is_empty(), || {
+            text(size, color).grow().ml(px(-4.)).ellipsis().child(format!(" · {}", rest.join(" · ")))
         })
 }
 
@@ -138,10 +129,7 @@ pub fn kbd(t: &Theme, key: impl Into<SharedString>) -> Div {
         .px(px(4.))
         .center()
         .flex_none()
-        .rounded(px(radius::SM))
-        .bg(t.bg_active)
-        .border_1()
-        .border_color(t.line_subtle)
+        .surface_box(t.bg_active, t.line_subtle, radius::SM)
         .child(key.into())
 }
 
@@ -154,8 +142,7 @@ pub fn shortcut(t: &Theme, keys: &[&str]) -> Div {
 pub fn path_text(window: &mut folo_ui::Window, s: TypeStep, color: Hsla, path: &str, width: f32) -> Div {
     let lines = path_lines(path, width, |p| crate::charts::mono_width(window, p, s.size) / px(1.));
     div()
-        .w_full()
-        .min_w_0()
+        .full_min0()
         .col()
         .children(lines.into_iter().map(|l| text(s, color).font_family(MONO).whitespace_normal().child(l)))
 }
@@ -175,11 +162,10 @@ pub fn line_swatch(color: Hsla, dashed: bool, dotted: bool, weight: f32) -> Div 
     if dotted {
         div()
             .w(px(10.))
-            .flex()
-            .gap(px(2.))
+            .flex_gap(2.)
             .children((0..3).map(move |_| div().size(px(2.)).rounded_full().bg(color)))
     } else if dashed {
-        div().w(px(10.)).flex().gap(px(2.)).children((0..2).map(move |_| div().w(px(4.)).h(px(2.)).bg(color)))
+        div().w(px(10.)).flex_gap(2.).children((0..2).map(move |_| div().w(px(4.)).h(px(2.)).bg(color)))
     } else {
         div().w(px(10.)).h(px(weight)).rounded_full().bg(color)
     }
@@ -191,7 +177,7 @@ pub fn legend_value(t: &Theme, name: &str, color: Hsla, dashed: bool, value: Opt
         .gap(px(5.))
         .child(line_swatch(color, dashed, false, 2.))
         .child(text(ty::SM, t.text_secondary).whitespace_nowrap().child(name.to_string()))
-        .when_some(value, |d, v| d.child(sci(ty::SM, t.text_primary, v)))
+        .child_some(value, |v| sci(ty::SM, t.text_primary, v))
 }
 
 pub fn best_legend(t: &Theme, value: String) -> Div {
@@ -241,18 +227,14 @@ pub fn metric(
     unit_step: TypeStep,
 ) -> Div {
     div()
-        .flex()
-        .items_end()
-        .gap(px(4.))
+        .bottom_row(4.)
         .whitespace_nowrap()
         .child(text(s, t.text_primary).tnum().child(value.into()))
-        .when(!unit.is_empty(), |d| {
-            d.child(
-                text(unit_step, t.text_tertiary)
-                    .tnum()
-                    .pb(px(baseline_lift(s, unit_step)))
-                    .child(unit.to_string()),
-            )
+        .child_if(!unit.is_empty(), || {
+            text(unit_step, t.text_tertiary)
+                .tnum()
+                .pb(px(baseline_lift(s, unit_step)))
+                .child(unit.to_string())
         })
 }
 
@@ -269,8 +251,7 @@ fn stat_col(
         .col()
         .gap(px(gap))
         .min_w_0()
-        .child(kpi_label(t, label))
-        .child(metric(t, value, unit, step, ty::SM))
+        .pair(kpi_label(t, label), metric(t, value, unit, step, ty::SM))
         .children(detail)
 }
 
@@ -315,13 +296,11 @@ pub fn duration_metric(t: &Theme, secs: Option<f64>, s: TypeStep, unit_step: Typ
         vec![((total / 3600).to_string(), "h"), (format!("{:02}", total / 60 % 60), "m")]
     };
     let lift = baseline_lift(s, unit_step);
-    div().flex().items_end().gap(px(5.)).whitespace_nowrap().children(parts.into_iter().map(|(v, u)| {
-        div()
-            .flex()
-            .items_end()
-            .gap(px(1.))
-            .child(text(s, t.text_primary).tnum().child(v))
-            .child(text(unit_step, t.text_tertiary).pb(px(lift)).child(u))
+    div().bottom_row(5.).whitespace_nowrap().children(parts.into_iter().map(|(v, u)| {
+        div().bottom_row(1.).pair(
+            text(s, t.text_primary).tnum().child(v),
+            text(unit_step, t.text_tertiary).pb(px(lift)).child(u),
+        )
     }))
 }
 
@@ -355,7 +334,7 @@ pub fn chart_section(
         .child(
             panel_header(t, title)
                 .child(sci(ty::SM, t.text_tertiary, sub.to_string()).font_weight(FontWeight::MEDIUM))
-                .when_some(action, |d, control| d.child(div().flex_1()).child(control))
+                .when_some(action, |d, control| d.pair(div().flex_1(), control))
                 .when(short, |d| d.h(px(32.))),
         )
         .child(
@@ -420,37 +399,21 @@ pub fn skeleton(t: &Theme, id: impl Into<SharedString>) -> AnyElement {
 pub fn empty_state(t: &Theme, icon_path: &'static str, title: &str, body: &str, tone: Tone) -> Div {
     let (bg, _, dotc) = tone.colors(t);
     let (icon_bg, icon_fg) = if tone == Tone::Neutral { (t.bg_raised, t.text_secondary) } else { (bg, dotc) };
-    div()
-        .col()
-        .items_center()
-        .justify_center()
-        .gap(px(12.))
-        .py(px(40.))
-        .px(px(24.))
-        .child(
-            div()
-                .size(px(44.))
-                .flex_none()
-                .rounded(px(radius::LG))
-                .bg(icon_bg)
-                .border_1()
-                .border_color(t.line_subtle)
-                .center()
-                .child(icon(icon_path, 20., icon_fg)),
-        )
-        .child(
-            div()
-                .col()
-                .items_center()
-                .gap(px(4.))
-                .child(
-                    text(ty::LG, t.text_primary)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_center()
-                        .child(title.to_string()),
-                )
-                .child(rich(t, ty::BASE, t.text_secondary, body).max_w(px(448.))),
-        )
+    div().col().items_center().justify_center().gap(px(12.)).py(px(40.)).px(px(24.)).pair(
+        div()
+            .size(px(44.))
+            .flex_none()
+            .surface_box(icon_bg, t.line_subtle, radius::LG)
+            .center()
+            .child(icon(icon_path, 20., icon_fg)),
+        div().col().items_center().gap(px(4.)).pair(
+            text(ty::LG, t.text_primary)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_center()
+                .child(title.to_string()),
+            rich(t, ty::BASE, t.text_secondary, body).max_w(px(448.)),
+        ),
+    )
 }
 
 pub fn select_bar(t: &Theme) -> Div {
@@ -601,7 +564,8 @@ pub fn status_cell(
     word: impl Into<SharedString>,
     id: impl Into<SharedString>,
 ) -> Div {
-    div().row().gap(px(6.)).min_w_0().child(status_mark(kind, kind.hue(t), id)).child(
+    div().row().gap(px(6.)).min_w_0().pair(
+        status_mark(kind, kind.hue(t), id),
         text(ty::SM, kind.ink(t)).font_weight(FontWeight::MEDIUM).whitespace_nowrap().child(word.into()),
     )
 }
@@ -626,7 +590,7 @@ pub fn status_badge_of(
     id: impl Into<SharedString>,
 ) -> Div {
     let (el, fg) = pill_text(t, kind.tone(), radius::FULL);
-    el.pl(px(6.)).pr(px(8.)).gap(px(6.)).child(status_mark(kind, fg, id)).child(word.into())
+    el.pl(px(6.)).pr(px(8.)).gap(px(6.)).pair(status_mark(kind, fg, id), word.into())
 }
 
 pub fn e2e_tag(t: &Theme, id: impl Into<SharedString>) -> folo_ui::Stateful<Div> {
@@ -677,17 +641,17 @@ pub fn status_badge(t: &Theme, r: &Run, id: &str, stale: bool) -> Div {
 }
 
 pub fn run_progress_cell(t: &Theme, r: &Run, stale: bool, num_w: f32) -> Div {
-    let bar = div().flex_1().min_w_0().child(progress(
+    let bar = flex_cell(progress(
         t,
         r.progress(),
         if !stale && r.status == RunStatus::Running { t.accent_fill() } else { t.text_tertiary },
         3.,
     ));
-    div().row().gap(px(8.)).child(bar).child(
+    div().row().gap(px(8.)).pair(
+        bar,
         text(ty::SM, t.text_secondary)
             .tnum()
-            .w(px(num_w))
-            .flex_none()
+            .w_fix(num_w)
             .whitespace_nowrap()
             .text_right()
             .child(format!("{} / {}", r.epoch, r.epochs)),

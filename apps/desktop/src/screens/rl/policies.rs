@@ -1,7 +1,7 @@
 //! RL Policies tab: saved RL policies trained from runs, with return metrics, size,
 //! "Use as base" handoff back into Studio, and Delete action.
 
-use folo_ui::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, div, px};
+use folo_ui::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, px};
 
 use crate::api::*;
 use crate::app::FoloApp;
@@ -24,8 +24,7 @@ impl FoloApp {
     ) -> AnyElement {
         match &self.rl.policies {
             Load::Idle | Load::Loading => panel_col(t)
-                .child(panel_header(t, "Saved RL Policies"))
-                .child(loading_rows(t, "rl-policies-load", 3))
+                .pair(panel_header(t, "Saved RL Policies"), loading_rows(t, "rl-policies-load", 3))
                 .into_any_element(),
             Load::Failed(e) => self.error_panel(e, "rl-policies-retry", window, cx),
             Load::Ready(policies) if policies.is_empty() => empty_panel(
@@ -38,17 +37,13 @@ impl FoloApp {
             ),
             Load::Ready(policies) => {
                 let policies = policies.clone();
-                let head = hstack(space::S_3)
-                    .h(px(tsize::ROW_DENSE))
-                    .mx(px(space::S_1))
-                    .px(px(space::S_3))
-                    .rule_b(t)
-                    .child(div().grow().child(th(t, "Policy")))
-                    .child(w_fix(160.).child(th(t, "Base model")))
-                    .child(w_fix(112.).child(th(t, "Actions")))
-                    .child(r_cell(76., th(t, "Return")))
-                    .child(r_cell(76., th(t, "Size")))
-                    .child(w_fix(188.).flex().justify_end().child(th(t, "Operations")));
+                let head = dense_table_row(t, space::S_3)
+                    .child(flex_cell(th(t, "Policy")))
+                    .child(fixed_cell(160., th(t, "Base model")))
+                    .child(fixed_cell(112., th(t, "Actions")))
+                    .child(right_cell(76., th(t, "Return")))
+                    .child(right_cell(76., th(t, "Size")))
+                    .child(right_cell(188., th(t, "Operations")));
 
                 let rows: Vec<AnyElement> = policies
                     .into_iter()
@@ -87,34 +82,24 @@ impl FoloApp {
                                     .child(text(ty::BASE, t.text_primary).med().ellipsis().child(p.name))
                                     .child(xs(t.text_tertiary, format!("{} envs", p.env_ids.len()))),
                             )
-                            .child(
-                                w_fix(160.).child(
-                                    hstack(space::S_1_5)
-                                        .child(badge(
-                                            t,
-                                            p.base_model_kind.label(),
-                                            base_kind_tone(p.base_model_kind),
-                                        ))
-                                        .child(sm(t.text_secondary, p.base_model_name).ellipsis()),
+                            .child(fixed_cell(
+                                160.,
+                                hstack(space::S_1_5).pair(
+                                    badge(t, p.base_model_kind.label(), base_kind_tone(p.base_model_kind)),
+                                    sm(t.text_secondary, p.base_model_name).ellipsis(),
                                 ),
-                            )
-                            .child(w_fix(112.).child(
+                            ))
+                            .child(fixed_cell(
+                                112.,
                                 sm(t.text_secondary, rl_action_space_summary(&p.action_space)).ellipsis(),
                             ))
-                            .child(r_cell(
+                            .child(tnum_cell(
                                 76.,
-                                sm_tnum(
-                                    t.text_primary,
-                                    p.mean_return.map_or_else(|| "–".into(), |v| format!("{v:.2}")),
-                                ),
+                                t.text_primary,
+                                p.mean_return.map_or_else(|| "–".into(), |v| format!("{v:.2}")),
                             ))
-                            .child(r_cell(76., sm_tnum(t.text_tertiary, format!("{sz_val} {sz_unit}"))))
-                            .child(
-                                w_fix(188.)
-                                    .flex()
-                                    .justify_end()
-                                    .child(hstack(space::S_1_5).child(use_btn).child(del_btn)),
-                            )
+                            .child(tnum_cell(76., t.text_tertiary, format!("{sz_val} {sz_unit}")))
+                            .child(right_cell(188., hstack(space::S_1_5).pair(use_btn, del_btn)))
                             .into_any_element()
                     })
                     .collect();

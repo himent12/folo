@@ -4,7 +4,7 @@ use folo_ui::prelude::FluentBuilder;
 use folo_ui::{AnyElement, Context, Hsla, IntoElement, ParentElement, SharedString, Styled, Window, div, px};
 
 use super::page::{hero_height, two_columns};
-use super::{ScreenDivExt, hstack, mem_meter_data, sm, sm_tnum, vstack};
+use super::{hstack, mem_meter_data, sm, sm_tnum, vstack};
 use crate::app::{FoloApp, Route};
 use crate::theme::theme;
 use crate::ui::*;
@@ -23,8 +23,8 @@ impl FoloApp {
             let body = if two_columns(window) {
                 div()
                     .flex()
-                    .child(div().w(px(self.side_w(window) - 1.)).flex_none().grid().grid_cols(2).children(
-                        (0..4).map(|c| {
+                    .child(div().w_fix(self.side_w(window) - 1.).grid().grid_cols(2).children((0..4).map(
+                        |c| {
                             div()
                                 .min_w_0()
                                 .h(px(72. + 2. * pad_y))
@@ -33,26 +33,25 @@ impl FoloApp {
                                 .when(c >= 2, |d| d.border_t_1())
                                 .border_color(t.line_subtle)
                                 .child(sk(format!("hero-kpi-{c}")))
-                        }),
-                    ))
+                        },
+                    )))
                     .child(chart.grow().pad_xy(16., pad_y).rule_l(&t))
             } else {
-                vstack(if hero_h < 140. { 8. } else { 16. })
-                    .pad_xy(16., pad_y)
-                    .child(div().grid().grid_cols(4).children((0..4).map(|c| {
+                vstack(if hero_h < 140. { 8. } else { 16. }).pad_xy(16., pad_y).pair(
+                    div().grid().grid_cols(4).children((0..4).map(|c| {
                         div()
                             .min_w_0()
                             .h(px(72.))
                             .pr(px(16.))
                             .when(c > 0, |d| d.rule_l(&t).pl(px(16.)))
                             .child(sk(format!("hero-kpi-{c}")))
-                    })))
-                    .child(chart.flex_1().mx(px(-16.)).px(px(16.)).pt(px(pad_y)).rule_t(&t))
+                    })),
+                    chart.flex_1().mx(px(-16.)).px(px(16.)).pt(px(pad_y)).rule_t(&t),
+                )
             };
             return panel(&t)
                 .flex_1()
-                .flex()
-                .flex_col()
+                .col()
                 .child(
                     hstack(0.)
                         .h(px(52.))
@@ -93,9 +92,7 @@ impl FoloApp {
         });
         panel(&t)
             .flex_1()
-            .flex()
-            .items_center()
-            .justify_center()
+            .center()
             .child(
                 empty_state(
                     &t,
@@ -123,11 +120,9 @@ impl FoloApp {
             return panel(&t)
                 .h(px(48.))
                 .px(px(16.))
-                .flex()
-                .items_center()
+                .row()
                 .gap(px(8.))
-                .child(icon("icons/circle-alert.svg", 14., t.text_tertiary))
-                .child(sm(t.text_secondary, what))
+                .pair(icon("icons/circle-alert.svg", 14., t.text_tertiary), sm(t.text_secondary, what))
                 .into_any_element();
         };
         if self.store.health.error().is_some() {
@@ -138,13 +133,13 @@ impl FoloApp {
         let cell = |label: SharedString, value: String, frac: f32, color: Hsla| {
             cell_base()
                 .child(sm(t.text_secondary, label).min_w_0().ellipsis())
-                .child(div().flex_1().min_w(px(36.)).child(progress(&t, frac, color, 4.)))
+                .child(div().grow_from(36.).child(progress(&t, frac, color, 4.)))
                 .child(sm_tnum(t.text_primary, value).flex_none().nw())
         };
         let mut row = hstack(0.).h(px(48.));
         if let Some(g) = s.gpus.first() {
-            row = row
-                .child(match g.util {
+            row = row.pair(
+                match g.util {
                     Some(u) => cell(
                         gpu_label(g).into(),
                         format!("{:.0}% load", u * 100.),
@@ -154,8 +149,9 @@ impl FoloApp {
                     None => cell_base()
                         .child(sm(t.text_secondary, gpu_label(g)).min_w_0().ellipsis().flex_1())
                         .child(sm(t.text_tertiary, "Load —").flex_none().nw()),
-                })
-                .child(vline(&t));
+                },
+                vline(&t),
+            );
         }
         let (mem, mem_text) = mem_meter_data(&s);
         row = row

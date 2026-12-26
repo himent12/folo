@@ -7,7 +7,7 @@ use folo_ui::{AnyElement, Context, IntoElement, ParentElement, StatefulInteracti
 
 use super::balance::{BalanceSeverity, ClassBalanceSummary};
 use super::health::{Severity, health_checks};
-use super::{ScreenDivExt, UNDERREPRESENTED_BOXES, hwrap, tip0, xs};
+use super::{UNDERREPRESENTED_BOXES, hwrap, tip0, xs};
 use crate::api::{Dataset, DatasetStats, IssueCounts, Label, SplitsExt};
 use crate::app::{FoloApp, act, export_default_dir, picked_save};
 use crate::screens::playground::write_export_bytes;
@@ -319,7 +319,7 @@ impl FoloApp {
             .pad_xy(12., 8.)
             .justify_between()
             .child(xs(t.text_tertiary, "Export health & class-balance report"))
-            .child(hwrap(6.).child(csv_btn).child(json_btn))
+            .child(hwrap(6.).pair(csv_btn, json_btn))
             .into_any_element()
     }
 }

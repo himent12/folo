@@ -12,9 +12,7 @@ use folo_ui::{
 use folo_vision::{OperatingPoint, ThresholdCalibration};
 use serde_json::Value;
 
-use super::{
-    BtnState, PlayDivExt, bar_4px, card_box, center_box, col, hover_bg, row, surface, tnum_xs, wrap_row,
-};
+use super::{BtnState, bar_4px, card_box, center_box, col, hover_bg, row, surface, tnum_xs, wrap_row};
 use crate::api::ScoredBox;
 use crate::app::FoloApp;
 use crate::controls::Btn;
@@ -562,9 +560,7 @@ fn thresh_step_btn(
     let b = surface(t.bg_raised, if off { t.line_subtle } else { t.line_control }, radius::SM)
         .id(SharedString::from(key.clone()))
         .size(px(20.))
-        .flex()
-        .items_center()
-        .justify_center()
+        .center()
         .tooltip(crate::controls::tip(tip_s, None));
     if off {
         return b
@@ -599,12 +595,12 @@ impl FoloApp {
                 "Adjust per-class confidence thresholds or import/export calibrated JSON",
                 None,
             ))
-            .child(icon(
-                if expanded { "icons/chevron-down.svg" } else { "icons/chevron-right.svg" },
-                12.,
-                t.text_tertiary,
-            ))
-            .child(
+            .pair(
+                icon(
+                    if expanded { "icons/chevron-down.svg" } else { "icons/chevron-right.svg" },
+                    12.,
+                    t.text_tertiary,
+                ),
                 text(ty::SM, if ov > 0 || expanded { t.text_primary } else { t.text_secondary })
                     .med()
                     .child("Per-class"),
@@ -696,9 +692,7 @@ impl FoloApp {
                 });
                 card_box(t.bg_inset, t.line_subtle, 8., 6.)
                     .child(input_el)
-                    .when_some(err_msg, |d, msg| {
-                        d.child(text(ty::XS, t.danger_text).whitespace_normal().child(msg))
-                    })
+                    .child_some(err_msg, |msg| text(ty::XS, t.danger_text).whitespace_normal().child(msg))
                     .child(wrap_row(6.).child(apply).child(load).child(cancel))
             });
             (actions, import_box)

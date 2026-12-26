@@ -423,8 +423,7 @@ impl FoloApp {
             .max_h(px(400.))
             .overflow_y_scroll()
             .track_scroll(&scroll)
-            .flex()
-            .flex_col()
+            .col()
             .p(px(6.));
         let (mut row_child, mut children, mut last_group) = (Vec::with_capacity(n), 0usize, "");
         for (i, it) in items.into_iter().enumerate() {
@@ -486,14 +485,13 @@ impl FoloApp {
                     )
                     .child(
                         text(ty::SM, if on { t.text_secondary } else { t.text_tertiary })
-                            .flex_1()
-                            .min_w_0()
+                            .grow()
                             .ellipsis()
                             .child(it.detail),
                     )
-                    .when(!it.keys.is_empty(), |d| d.child(shortcut(&t, it.keys)))
-                    .when(on && it.keys.is_empty(), |d| {
-                        d.child(icon("icons/arrow-right.svg", 14., t.text_tertiary))
+                    .child_if(!it.keys.is_empty(), || shortcut(&t, it.keys))
+                    .child_if(on && it.keys.is_empty(), || {
+                        icon("icons/arrow-right.svg", 14., t.text_tertiary)
                     }),
             );
         }
@@ -505,7 +503,7 @@ impl FoloApp {
         let row_child = Rc::new(row_child);
         let (rc_home, rc_end) = (row_child.clone(), row_child.clone());
         let hint = |keys: AnyElement, what: &'static str| {
-            hstack(6.).child(keys).child(text(ty::SM, t.text_tertiary).child(what))
+            hstack(6.).pair(keys, text(ty::SM, t.text_tertiary).child(what))
         };
         let panel_el =
             div().id("palette").absolute().top(px(88.)).left_0().right_0().flex().justify_center().child(
@@ -567,8 +565,7 @@ impl FoloApp {
                         hstack(12.)
                             .h(px(52.))
                             .px(px(16.))
-                            .border_b_1()
-                            .border_color(t.line_subtle)
+                            .rule_b(&t)
                             .text_size(px(ty::MD.size))
                             .child(icon("icons/search.svg", 16., t.text_tertiary))
                             .child(input)
@@ -585,8 +582,7 @@ impl FoloApp {
                         hstack(14.)
                             .h(px(36.))
                             .px(px(14.))
-                            .border_t_1()
-                            .border_color(t.line_subtle)
+                            .rule_t(&t)
                             .bg(t.bg_raised)
                             .rounded_b(px(radius::XL - 1.))
                             .child(hint(shortcut(&t, &["↑", "↓"]).into_any_element(), "navigate"))

@@ -1,10 +1,9 @@
 //! Run Detail metrics export (per-epoch CSV, per-class AP CSV, full JSON) and shell-safe
 //! checkpoint CLI quick-copy (`folo val` / `folo predict`, matching `docs/CLI.md`).
 
-use folo_ui::prelude::FluentBuilder;
 use folo_ui::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, div};
 
-use super::{RunDivExt, hwrap, mono_sm, vstack};
+use super::{hwrap, mono_sm, vstack};
 use crate::api::{
     BestEpoch, ClassMetrics, Dataset, Epoch, Loss, Model, ModelSource, ResolvedTrain, Run, RunStatus,
     TrainConfig,
@@ -597,11 +596,9 @@ impl FoloApp {
                                 .surface_box(t.bg_inset, t.line_subtle, radius::MD)
                                 .child(mono_sm(t.text_primary, cmd).whitespace_normal()),
                         )
-                        .when_some(hint, |d, h| {
-                            d.child(text(ty::XS, t.text_tertiary).whitespace_normal().child(h))
-                        })
-                        .when_some(bundle.quote_note(mode), |d, n| {
-                            d.child(text(ty::XS, t.warning_text).whitespace_normal().child(n))
+                        .child_some(hint, |h| text(ty::XS, t.text_tertiary).whitespace_normal().child(h))
+                        .child_some(bundle.quote_note(mode), |n| {
+                            text(ty::XS, t.warning_text).whitespace_normal().child(n)
                         })
                         .child(div().flex().justify_end().child(copy_btn)),
                 )

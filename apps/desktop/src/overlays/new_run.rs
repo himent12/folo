@@ -20,9 +20,10 @@ use super::{error_note, field_label, help_wrap, hstack, muted_box, two_col, vsta
 const OPT_LABELS: [&str; 4] = ["Auto", "SGD", "AdamW", "MuSGD"];
 
 fn nr_field(t: &Theme, name: &'static str, control: AnyElement, help: Option<SharedString>) -> Div {
-    vstack(8.).w_full().min_w_0().child(field_label(t, name)).child(control).when_some(help, |d, h| {
-        d.child(text(ty::SM, t.text_tertiary).w_full().min_w_0().tnum().whitespace_normal().child(h))
-    })
+    vstack(8.)
+        .full_min0()
+        .pair(field_label(t, name), control)
+        .child_some(help, |h| text(ty::SM, t.text_tertiary).full_min0().tnum().whitespace_normal().child(h))
 }
 
 fn nr_typed(
@@ -33,9 +34,8 @@ fn nr_typed(
     bad: Option<&'static str>,
 ) -> Div {
     vstack(8.)
-        .child(field_label(t, name))
-        .child(hstack(12.).child(div().flex_1().min_w_0().child(control)).child(field_el))
-        .when_some(bad, |d, msg| d.child(text(ty::SM, t.danger_text).child(msg)))
+        .pair(field_label(t, name), hstack(12.).pair(flex_cell(control), field_el))
+        .child_some(bad, |msg| text(ty::SM, t.danger_text).child(msg))
 }
 
 impl FoloApp {
@@ -116,22 +116,16 @@ impl FoloApp {
         } else {
             self.switch(key, on, window, cx, flip).into_any_element()
         };
-        hstack(16.)
-            .w(folo_ui::relative(0.5))
-            .pr(px(8.))
-            .justify_between()
-            .child(
-                vstack(2.)
-                    .id(label_id)
-                    .when(!disabled, |d| {
-                        d.cursor_pointer().on_click(cx.listener(move |this, _, w, cx| on_label(this, w, cx)))
-                    })
-                    .flex_1()
-                    .min_w_0()
-                    .child(field_label(t, title))
-                    .child(desc),
-            )
-            .child(switch)
+        hstack(16.).w(folo_ui::relative(0.5)).pr(px(8.)).justify_between().pair(
+            vstack(2.)
+                .id(label_id)
+                .when(!disabled, |d| {
+                    d.cursor_pointer().on_click(cx.listener(move |this, _, w, cx| on_label(this, w, cx)))
+                })
+                .grow()
+                .pair(field_label(t, title), desc),
+            switch,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -187,19 +181,21 @@ impl FoloApp {
             .into_any_element();
         let lr_control = if opt == 0 {
             vstack(8.)
-                .child(field_label(&t, "Initial learning rate"))
-                .child(muted_box(
-                    &t,
-                    crate::theme::size::CONTROL_MD,
-                    8.,
-                    crate::ui::sci(
-                        ty::SM,
-                        t.text_tertiary,
-                        auto_pick
-                            .as_ref()
-                            .map_or_else(|| "Auto".to_string(), |(_, lr)| format!("Auto · {lr}")),
+                .pair(
+                    field_label(&t, "Initial learning rate"),
+                    muted_box(
+                        &t,
+                        crate::theme::size::CONTROL_MD,
+                        8.,
+                        crate::ui::sci(
+                            ty::SM,
+                            t.text_tertiary,
+                            auto_pick
+                                .as_ref()
+                                .map_or_else(|| "Auto".to_string(), |(_, lr)| format!("Auto · {lr}")),
+                        ),
                     ),
-                ))
+                )
                 .into_any_element()
         } else {
             let lr_box = self.nr_number_box(&t, lr_input, lr_bad, window, cx);
@@ -217,17 +213,13 @@ impl FoloApp {
         };
         let mut aug_row = |key, name, val, max, text_val: String| {
             let ctl = self.slider(key, val, 0., max, 0.05, window, cx).into_any_element();
-            hstack(10.)
-                .child(div().w(px(100.)).flex_none().child(field_label(&t, name)))
-                .child(div().flex_1().min_w_0().child(ctl))
-                .child(
-                    div()
-                        .w(px(44.))
-                        .flex_none()
-                        .flex()
-                        .justify_end()
-                        .child(text(ty::SM, t.text_primary).tnum().child(text_val)),
-                )
+            hstack(10.).child(fixed_cell(100., field_label(&t, name))).child(flex_cell(ctl)).child(
+                div()
+                    .w_fix(44.)
+                    .flex()
+                    .justify_end()
+                    .child(text(ty::SM, t.text_primary).tnum().child(text_val)),
+            )
         };
         let (mosaic_row, mixup_row, flip_row, scale_row) = (
             aug_row("nr-mosaic", "Mosaic", mosaic, 1., crate::ui::fmt_aug(mosaic)),
@@ -291,12 +283,12 @@ impl FoloApp {
             .child(e2e_row)
             .child(two_col(
                 nr_field(&t, "Optimizer", opt_seg, Some(opt_help)),
-                vstack(8.).child(lr_control).when(!short && !lr_bad, |d| {
-                    d.child(text(ty::SM, t.text_tertiary).child(if opt == 0 {
+                vstack(8.).child(lr_control).child_if(!short && !lr_bad, || {
+                    text(ty::SM, t.text_tertiary).child(if opt == 0 {
                         "Set by Auto; pick SGD or AdamW to choose your own"
                     } else {
                         "3-epoch warmup, then linear decay to 1%"
-                    }))
+                    })
                 }),
             ))
             .child(amp_row)
@@ -432,8 +424,8 @@ impl FoloApp {
         let arch_seg = vstack(6.)
             .w_full()
             .child(arch_fam_seg)
-            .when(arch_probe_pending, |d| d.child(hint_txt("Checking model architecture…".into())))
-            .when_some(folo2_blocked.filter(|_| !arch_probe_pending), |d, why| d.child(err_txt(why.into())))
+            .child_if(arch_probe_pending, || hint_txt("Checking model architecture…".into()))
+            .child_some(folo2_blocked.filter(|_| !arch_probe_pending), |why| err_txt(why.into()))
             .into_any_element();
         let (start_select, start_hint) = (self.start_from_select(window, cx), self.nr_start_hint());
         let (weights_gone, no_train) = (self.nr_weights_gone(), self.dataset_blocked());
@@ -475,7 +467,7 @@ impl FoloApp {
         );
         let device_seg = vstack(6.)
             .child(device_ctl)
-            .when_some(device_gone.clone(), |d, why| d.child(err_txt(why.into())))
+            .child_some(device_gone.clone(), |why| err_txt(why.into()))
             .into_any_element();
         let epochs_slider = self
             .slider("nr-epochs", epochs, 10f32.min(epochs), 300f32.max(epochs), 5., window, cx)
@@ -507,10 +499,8 @@ impl FoloApp {
         let mut icon_field = |name, help_key, tip, control: AnyElement| {
             let h = self.help_icon(help_key, tip, window, cx);
             vstack(8.)
-                .w_full()
-                .min_w_0()
-                .child(hstack(4.).h(px(16.)).child(field_label(&t, name)).child(h))
-                .child(control)
+                .full_min0()
+                .pair(hstack(4.).h(px(16.)).pair(field_label(&t, name), h), control)
                 .into_any_element()
         };
         let size_col =
@@ -578,7 +568,7 @@ impl FoloApp {
                 )
             });
             vstack(8.)
-                .child(
+                .pair(
                     div()
                         .flex()
                         .items_baseline()
@@ -586,35 +576,25 @@ impl FoloApp {
                         .gap(px(8.))
                         .child(field_label(&t, "Dataset"))
                         .children(summary.map(|s| text(ty::SM, t.text_tertiary).tnum().ellipsis().child(s))),
+                    ds_select,
                 )
-                .child(ds_select)
-                .when(ds_gone, |d| d.child(err_txt(format!("{gone_name} was removed. Pick another.").into())))
-                .when_some(no_train, |d, why| d.child(err_txt(why.into())))
-                .when_some(no_val, |d, note| {
-                    d.child(
-                        div()
-                            .flex()
-                            .items_start()
-                            .gap(px(6.))
-                            .child(div().pt(px(3.)).child(icon("icons/info.svg", 14., t.text_tertiary)))
-                            .child(
-                                text(ty::SM, t.text_secondary)
-                                    .flex_1()
-                                    .min_w_0()
-                                    .whitespace_normal()
-                                    .child(note),
-                            ),
+                .child_if(ds_gone, || err_txt(format!("{gone_name} was removed. Pick another.").into()))
+                .child_some(no_train, |why| err_txt(why.into()))
+                .child_some(no_val, |note| {
+                    div().top_row(6.).pair(
+                        div().pt(px(3.)).child(icon("icons/info.svg", 14., t.text_tertiary)),
+                        text(ty::SM, t.text_secondary).grow().whitespace_normal().child(note),
                     )
                 })
         };
         let body = vstack(if short { 8. } else { 14. })
             .px(px(20.))
             .pb(px(36.))
-            .when_some(error, |d, e| d.child(error_note(&t, e.message, e.hint)))
+            .child_some(error, |e| error_note(&t, e.message, e.hint))
             .child(two_col(nr_field(&t, "Name", name_box, None), dataset_col))
-            .when_some(compute_rows, |d, rows| d.when(!short, |d| d.child(section("Compute"))).child(rows))
-            .when(!short, |d| d.child(section("Model")))
-            .when(short, |d| d.child(div().h(px(1.)).bg(t.line_subtle)))
+            .when_some(compute_rows, |d, rows| d.child_if(!short, || section("Compute")).child(rows))
+            .child_if(!short, || section("Model"))
+            .child_if(short, || div().h(px(1.)).bg(t.line_subtle))
             .child(two_col(nr_field(&t, "Architecture", arch_seg, None), size_col))
             .child(two_col(
                 nr_field(
@@ -632,7 +612,7 @@ impl FoloApp {
                     vstack(8.)
                         .w_full()
                         .child(start_select)
-                        .when_some(weights_gone.clone(), |d, why| d.child(err_txt(why.into())))
+                        .child_some(weights_gone.clone(), |why| err_txt(why.into()))
                         .into_any_element(),
                     weights_gone.is_none().then(|| start_hint.into()),
                 ),
@@ -683,8 +663,7 @@ impl FoloApp {
                 let hdr = hstack(8.)
                     .id("nr-adv")
                     .py(px(4.))
-                    .border_t_1()
-                    .border_color(t.line_subtle)
+                    .rule_t(&t)
                     .pt(px(14.))
                     .cursor_pointer()
                     .child(icon(
@@ -712,15 +691,12 @@ impl FoloApp {
                 )
             })
             .children(adv_section)
-            .when_some(note, |d, n| {
-                d.child(
-                    hstack(8.)
-                        .p(px(10.))
-                        .rounded(px(radius::MD))
-                        .bg(t.info_muted)
-                        .child(icon("icons/info.svg", 14., t.info_solid))
-                        .child(text(ty::SM, t.text_primary).child(n)),
-                )
+            .child_some(note, |n| {
+                hstack(8.)
+                    .p(px(10.))
+                    .rounded(px(radius::MD))
+                    .bg(t.info_muted)
+                    .pair(icon("icons/info.svg", 14., t.info_solid), text(ty::SM, t.text_primary).child(n))
             });
         self.frame_new_run(t, body, ds, cloud, cloud_offer, amp_why, window, cx)
     }

@@ -91,13 +91,12 @@ impl FoloApp {
                     move |this, _, cx| this.retry_entry_images(&bid, &eid, cx),
                 );
                 return panel(&t)
-                    .child(header)
-                    .child(
+                    .pair(
+                        header,
                         hstack(16.)
                             .p(px(16.))
                             .justify_between()
-                            .child(sm(t.danger_text, err.message).flex_1().min_w_0())
-                            .child(retry),
+                            .pair(sm(t.danger_text, err.message).grow(), retry),
                     )
                     .into_any_element();
             }
@@ -163,10 +162,11 @@ impl FoloApp {
                 let frame = div()
                     .w(px(152.))
                     .h(px(152.))
-                    .rounded(px(radius::MD))
-                    .bg(t.bg_inset)
-                    .border_1()
-                    .border_color(if is_selected { t.accent_line } else { folo_ui::transparent_black() })
+                    .surface_box(
+                        t.bg_inset,
+                        if is_selected { t.accent_line } else { folo_ui::transparent_black() },
+                        radius::MD,
+                    )
                     .child(div().size_full().rounded(px(radius::MD)).overflow_hidden().child(painted));
                 let retry_key = format!("eimg-retry-{}", im.image.id);
                 let retry_stop = (!failed).then(|| self.passing_stop(&retry_key, false, cx)).flatten();
@@ -216,14 +216,14 @@ impl FoloApp {
                     )
                 };
                 when_reveal(
-                    vstack(4.).relative().w(px(152.)).flex_none(),
+                    vstack(4.).relative().w_fix(152.),
                     reveal_tile.as_deref() == Some(im.image.id.as_str()),
                     page_scroll.clone(),
                 )
                 .id(SharedString::from(format!("eimg-{}", im.image.id)))
                 .tooltip(tip0(tip_text))
                 .child(frame)
-                .when_some(retry_stop, |d, fh| d.child(div().track_focus(&fh)))
+                .child_some(retry_stop, |fh| div().track_focus(&fh))
                 .child(tile_error_badges(&t, stats))
                 .into_any_element()
             })
@@ -244,11 +244,10 @@ impl FoloApp {
                 (this.bench.entry_image_filter, this.bench.entry_grid_min_h) = (EntryImageFilter::All, None);
                 cx.notify();
             });
-            hwrap(12.)
-                .p(px(16.))
-                .justify_between()
-                .child(sm(t.text_tertiary, "No loaded images match this error filter.").whitespace_normal())
-                .child(clear)
+            hwrap(12.).p(px(16.)).justify_between().pair(
+                sm(t.text_tertiary, "No loaded images match this error filter.").whitespace_normal(),
+                clear,
+            )
         });
         let shown_summary = match (active_filter, order.is_client_subsort(), more) {
             (EntryImageFilter::All, true, true) => format!(
@@ -268,7 +267,7 @@ impl FoloApp {
             (_, _, false) => format!("{} matching of {} images", int(filtered.len() as u64), int(page.total)),
         };
         let more_btn = more.then(|| {
-            div().flex_none().child(u.opt(
+            unshrunk(u.opt(
                 "entry-img-more",
                 if loading_more { "Loading…" } else { "Show more" },
                 Btn::Secondary,
@@ -292,11 +291,10 @@ impl FoloApp {
                         if e.scored { images_shown(&page, accuracy) } else { String::new() }
                     ),
                 )
-                .flex_1()
-                .min_w(px(220.))
+                .grow_from(220.)
                 .whitespace_normal(),
             )
-            .when_some(more_error, |d, err| d.child(sm(t.danger_text, err.message)))
+            .child_some(more_error, |err| sm(t.danger_text, err.message))
             .children(more_btn);
         let results_body = div()
             .relative()
@@ -306,14 +304,11 @@ impl FoloApp {
                     move |b, _, _| grid_height_cell.set(f32::from(b.size.height)),
                     |_, _, _, _| {},
                 )
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full(),
+                .inset_fill(),
             )
             .children(inspector)
             .children(empty_filter)
-            .when(!tiles.is_empty(), |d| d.child(wrap_gap(12.).p(px(16.)).children(tiles)));
+            .child_if(!tiles.is_empty(), || wrap_gap(12.).p(px(16.)).children(tiles));
         panel(&t)
             .child(header)
             .children(retry_anchor)
@@ -411,13 +406,10 @@ impl FoloApp {
             |b| &mut b.entry_inspect_hide_preds,
         );
         hwrap(8.)
-            .px(px(16.))
-            .py(px(8.))
-            .border_b_1()
-            .border_color(t.line_subtle)
+            .pad_xy(16., 8.)
+            .rule_b(t)
             .justify_between()
-            .child(chips_row)
-            .child(hstack(6.).child(gt_toggle).child(pred_toggle))
+            .pair(chips_row, hstack(6.).pair(gt_toggle, pred_toggle))
             .into_any_element()
     }
 }
@@ -426,9 +418,9 @@ impl FoloApp {
 fn tile_error_badges(t: &Theme, st: &ImageErrorStats) -> AnyElement {
     hwrap(4.)
         .child(badge(t, format!("TP {}", st.tp), if st.tp > 0 { Tone::Success } else { Tone::Neutral }))
-        .when(st.fp > 0, |d| d.child(badge(t, format!("FP {}", st.fp), Tone::Danger)))
-        .when(st.fn_count > 0, |d| d.child(badge(t, format!("FN {}", st.fn_count), Tone::Warning)))
-        .when(!st.has_errors() && st.tp == 0, |d| d.child(badge(t, "Clean", Tone::Neutral)))
+        .child_if(st.fp > 0, || badge(t, format!("FP {}", st.fp), Tone::Danger))
+        .child_if(st.fn_count > 0, || badge(t, format!("FN {}", st.fn_count), Tone::Warning))
+        .child_if(!st.has_errors() && st.tp == 0, || badge(t, "Clean", Tone::Neutral))
         .into_any_element()
 }
 

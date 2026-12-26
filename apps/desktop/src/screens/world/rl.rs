@@ -6,7 +6,6 @@ use std::sync::Arc;
 
 use folo_ui::{AnyElement, Context, Div, IntoElement, ParentElement, Styled, Window, div, px, relative};
 
-use super::world_field;
 use crate::api::*;
 use crate::app::FoloApp;
 use crate::charts::{LineChart, Series, line_chart};
@@ -90,8 +89,9 @@ impl FoloApp {
         );
         if let Some(report) = &run.report {
             let stage_w = (0.4 * (self.content_width(w) - 16.)).clamp(280., 480.);
-            body = body.child(row(16.).child(w_fix(stage_w).child(self.rl_replay(t, report, w, cx))).child(
-                vstack(16.).grow().min_w_0().child(returns(t, report)).child(self.rl_curve(t, &run, w, cx)),
+            body = body.child(row(16.).pair(
+                fixed_cell(stage_w, self.rl_replay(t, report, w, cx)),
+                vstack(16.).grow().pair(returns(t, report), self.rl_curve(t, &run, w, cx)),
             ));
         } else {
             if lab.running() {
@@ -100,14 +100,13 @@ impl FoloApp {
                 } else {
                     phase_label(run.phase).to_string()
                 };
-                body =
-                    body.child(
-                        vstack(8.)
-                            .child(hstack(8.).justify_between().child(sm(t.text_primary, iteration)).child(
-                                sm_tnum(t.text_secondary, format!("{}%", (100. * run.progress).floor())),
-                            ))
-                            .child(progress(t, run.progress, t.accent_line, 4.)),
-                    );
+                body = body.child(vstack(8.).pair(
+                    hstack(8.).justify_between().pair(
+                        sm(t.text_primary, iteration),
+                        sm_tnum(t.text_secondary, format!("{}%", (100. * run.progress).floor())),
+                    ),
+                    progress(t, run.progress, t.accent_line, 4.),
+                ));
             }
             if let Some(error) = &run.error {
                 body = body.child(sm(t.danger_text, error.clone()));
@@ -199,9 +198,9 @@ impl FoloApp {
         let row = hwrap(16.)
             .p(px(16.))
             .items_end()
-            .child(world_field(t, "Environment", env))
-            .child(world_field(t, "Iterations", iterations))
-            .child(world_field(t, "Seed", input))
+            .child(form_field(t, "Environment", env))
+            .child(form_field(t, "Iterations", iterations))
+            .child(form_field(t, "Seed", input))
             .child(div().grow())
             .child(run);
         let hint = if invalid {
@@ -212,8 +211,8 @@ impl FoloApp {
             "Collect stars and avoid hazards. The actor chooses from nine moves. Each run starts from scratch."
         };
         setup
-            .child(row)
-            .child(
+            .pair(
+                row,
                 div()
                     .px(px(16.))
                     .pb(px(12.))
@@ -307,27 +306,25 @@ impl FoloApp {
                 }
             },
         );
-        let marks =
-            hstack(1.).flex_1().min_w_0().children(report.replay.iter().enumerate().map(|(i, step)| {
-                let (offset, height, color) = if step.reward > 0. {
-                    (0., 8., t.success_text)
-                } else if step.reward < 0. {
-                    (8., 8., t.danger_text)
-                } else {
-                    (7., 2., t.line_strong)
-                };
-                div()
-                    .flex_1()
-                    .h(px(20.))
-                    .pt(px(offset))
-                    .border_b_2()
-                    .border_color(if i == index { t.text_primary } else { folo_ui::transparent_black() })
-                    .child(div().h(px(height)).w_full().rounded(px(1.)).bg(color))
-            }));
+        let marks = hstack(1.).grow().children(report.replay.iter().enumerate().map(|(i, step)| {
+            let (offset, height, color) = if step.reward > 0. {
+                (0., 8., t.success_text)
+            } else if step.reward < 0. {
+                (8., 8., t.danger_text)
+            } else {
+                (7., 2., t.line_strong)
+            };
+            div()
+                .flex_1()
+                .h(px(20.))
+                .pt(px(offset))
+                .border_b_2()
+                .border_color(if i == index { t.text_primary } else { folo_ui::transparent_black() })
+                .child(div().h(px(height)).w_full().rounded(px(1.)).bg(color))
+        }));
         let readout = |name, value: String| {
             vstack(4.)
-                .child(sm(t.text_secondary, name))
-                .child(text(ty::MD, t.text_primary).med().tnum().child(value))
+                .pair(sm(t.text_secondary, name), text(ty::MD, t.text_primary).med().tnum().child(value))
         };
         panel
             .child(div().h(px(264.)).bg(t.bg_inset).p(px(12.)).child(stage))
@@ -335,14 +332,12 @@ impl FoloApp {
                 vstack(4.)
                     .p(px(16.))
                     .rule_b(t)
-                    .child(
-                        hstack(8.)
-                            .justify_between()
-                            .child(sm(t.text_secondary, "Step"))
-                            .child(sm_tnum(t.text_primary, format!("{} / {count}", index + 1))),
-                    )
+                    .child(hstack(8.).justify_between().pair(
+                        sm(t.text_secondary, "Step"),
+                        sm_tnum(t.text_primary, format!("{} / {count}", index + 1)),
+                    ))
                     .child(slider)
-                    .child(hstack(12.).child(marks).child(reward_jump))
+                    .child(hstack(12.).pair(marks, reward_jump))
                     .child(hstack(8.).mt(px(8.)).justify_center().child(previous).child(toggle).child(next)),
             )
             .child(
@@ -432,7 +427,8 @@ impl FoloApp {
                 ),
             )
         });
-        panel_col(t).child(panel_header(t, "Learning curve").child(w_fix(168.).child(picker))).child(
+        panel_col(t).pair(
+            panel_header(t, "Learning curve").child(fixed_cell(168., picker)),
             vstack(8.)
                 .p(px(16.))
                 .child(legend_value(t, label, t.chart_series[0], false, Some(latest)))
@@ -468,7 +464,7 @@ fn returns(t: &Theme, r: &WorldRlReport) -> Div {
         let ink = if i == 0 { t.text_primary } else { t.text_secondary };
         let fill = if i == 0 { t.chart_series[0] } else { t.text_tertiary };
         hstack(8.)
-            .child(w_fix(104.).child(text(ty::BASE, ink).child(name)))
+            .child(fixed_cell(104., text(ty::BASE, ink).child(name)))
             .child(
                 div()
                     .grow()
@@ -496,15 +492,13 @@ fn returns(t: &Theme, r: &WorldRlReport) -> Div {
                             .bg(t.line_strong),
                     ),
             )
-            .child(r_cell(72., text(ty::BASE, ink).tnum().child(signed(value))))
+            .child(right_cell(72., text(ty::BASE, ink).tnum().child(signed(value))))
     });
-    panel_col(t)
-        .child(panel_header(t, "Simulator returns").child(badge(
+    panel_col(t).pair(panel_header(t, "Simulator returns").child(badge(
             t,
             if delta == 0. { "No change".to_owned() } else { format!("{} vs. start", signed(delta)) },
             tone,
-        )))
-        .child(vstack(12.).p(px(16.)).children(bars).child(sm(
+        )), vstack(12.).p(px(16.)).children(bars).child(sm(
             t.text_secondary,
             format!(
                 "Mean total reward from the same {} unseen starts, up to {} steps each. Higher is better.",

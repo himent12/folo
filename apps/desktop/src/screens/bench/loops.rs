@@ -2,11 +2,12 @@
 
 use folo_ui::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, div, px};
 
-use super::cells::{name_with_badges, num_cell, tnum_cell};
+use super::cells::name_with_badges;
 use super::format::loop_trend;
 use super::{hrow, hstack, sm, sm_tnum, vstack};
 use crate::api::{Bench, BenchLoop, BenchLoopStatus, BenchLoopVerdict, Label, time};
 use crate::app::FoloApp;
+use crate::screens::kit::tnum_cell;
 use crate::screens::loading_rows;
 use crate::store::Load;
 use crate::theme::Theme;
@@ -72,7 +73,7 @@ impl FoloApp {
                     &e.message,
                     move |this, _, cx| this.retry_bench_loops(&bid, cx),
                 );
-                return panel(&t).child(header).child(err).into_any_element();
+                return panel(&t).pair(header, err).into_any_element();
             }
             _ => {
                 return panel(&t)
@@ -134,16 +135,17 @@ impl FoloApp {
                 hrow(&t, 16., 16.)
                     .min_h(px(56.))
                     .py(px(8.))
-                    .child(vstack(2.).flex_1().min_w(px(200.)).child(name_el).child(
+                    .child(vstack(2.).grow_from(200.).pair(
+                        name_el,
                         if l.status == BenchLoopStatus::Failed {
                             sm(t.danger_text, state)
                         } else {
                             sm(t.text_tertiary, state).ellipsis()
                         },
                     ))
-                    .child(sm_tnum(t.text_secondary, loop_trend(l)).w(px(220.)).flex_none())
+                    .child(sm_tnum(t.text_secondary, loop_trend(l)).w_fix(220.))
                     .child(tnum_cell(84., t.text_tertiary, ago))
-                    .child(num_cell(116., actions))
+                    .child(right_cell(116., actions))
                     .into_any_element()
             })
             .collect();

@@ -2,13 +2,12 @@
 //! ratios, rarest-class and zero-box class indicators, and empty/unlabeled image stats strictly
 //! from loaded `Dataset` / `DatasetStats`, with one-click filter jumps into the dataset gallery.
 
-use folo_ui::prelude::FluentBuilder;
 use folo_ui::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled,
     Window, div, px,
 };
 
-use super::{ScreenDivExt, UNDERREPRESENTED_BOXES, fmt_share, hwrap, sm, sm_tnum, tip0};
+use super::{UNDERREPRESENTED_BOXES, fmt_share, hwrap, sm, sm_tnum, tip0};
 use crate::api::{Dataset, DatasetStats, SplitsExt};
 use crate::app::{DsTab, FoloApp};
 use crate::theme::{Theme, theme};
@@ -246,8 +245,8 @@ impl FoloApp {
             hwrap(8.)
                 .min_w_0()
                 .justify_end()
-                .when_some(ratio, |d, (label, tone)| d.child(badge(&t, label, tone)))
-                .when_some(unlabeled, |d, (label, tone)| d.child(badge(&t, label, tone)))
+                .child_some(ratio, |(label, tone)| badge(&t, label, tone))
+                .child_some(unlabeled, |(label, tone)| badge(&t, label, tone))
                 .children(rarest_pill)
                 .children(empty_pill)
                 .into_any_element(),
@@ -276,10 +275,7 @@ impl FoloApp {
                     ),
                     _ => "max : min class boxes".into(),
                 };
-                hwrap(8.)
-                    .min_w_0()
-                    .child(badge(t, label, tone))
-                    .child(sm_tnum(t.text_tertiary, detail).min_w_0())
+                hwrap(8.).min_w_0().pair(badge(t, label, tone), sm_tnum(t.text_tertiary, detail).min_w_0())
             }
             None => div().child(sm(t.text_tertiary, "Single-class or unannotated dataset")),
         };
@@ -347,8 +343,8 @@ impl FoloApp {
             .bg(t.bg_inset)
             .rule_b(t)
             .justify_between()
-            .child(hwrap(10.).min_w_0().child(ratio_el).children(zero_note).children(few_note))
-            .child(
+            .pair(
+                hwrap(10.).min_w_0().child(ratio_el).children(zero_note).children(few_note),
                 hwrap(12.)
                     .min_w_0()
                     .children(rarest_el)

@@ -7,7 +7,7 @@ use folo_ui::{
     Window, div, px,
 };
 
-use super::{RunDivExt, flex_panel, hstack, right_tnum, scroll_key_offset, tnum_sm};
+use super::{flex_panel, hstack, right_tnum, scroll_key_offset, tnum_sm};
 use crate::api::{Epoch, Run};
 use crate::app::FoloApp;
 use crate::screens::{loading_rows, th};
@@ -118,11 +118,11 @@ impl FoloApp {
         });
         flex_panel(&t)
             .overflow_hidden()
-            .child(
+            .pair(
                 panel_header(&t, "Per class")
-                    .when_some(epoch, |d, e| d.child(tnum_sm(t.text_tertiary, format!("epoch {e}")))),
+                    .child_some(epoch, |e| tnum_sm(t.text_tertiary, format!("epoch {e}"))),
+                body,
             )
-            .child(body)
             .children(export_footer)
             .into_any_element()
     }
@@ -146,21 +146,19 @@ impl FoloApp {
             .flex_none()
             .px(px(16.))
             .rule_b(&t)
-            .child(div().grow_min0().child(th(&t, "Class")))
-            .child(div().w_fix(AP_W).flex().justify_end().child(th(&t, "AP50-95")))
-            .child(div().w_fix(DELTA_W).flex().justify_end().child(th(&t, "Δ prev")));
+            .child(flex_cell(th(&t, "Class")))
+            .child(right_cell(AP_W, th(&t, "AP50-95")))
+            .child(right_cell(DELTA_W, th(&t, "Δ prev")));
         let row = |c: &ClassRow| {
             let name = names.get(c.class as usize).cloned().unwrap_or_else(|| format!("class {}", c.class));
             hstack(12.)
                 .h(px(ROW))
                 .px(px(16.))
                 .rule_b(&t)
-                .child(
-                    hstack(8.)
-                        .grow_min0()
-                        .child(class_swatch(&t, c.class, 8.))
-                        .child(text(ty::BASE, t.text_primary).med().min_w_0().ellipsis().child(name)),
-                )
+                .child(hstack(8.).grow().pair(
+                    class_swatch(&t, c.class, 8.),
+                    text(ty::BASE, t.text_primary).med().min_w_0().ellipsis().child(name),
+                ))
                 .child(text(ty::BASE, t.text_primary).med().tnum().w_fix(AP_W).text_right().child(f3(c.ap)))
                 .child(right_tnum(t.text_secondary, DELTA_W, c.delta.map_or("–".into(), delta_text)))
         };
@@ -184,9 +182,8 @@ impl FoloApp {
             .flex_1()
             .min_h(px(if beside { beside_min_h(rows.len()) } else { 0. }))
             .col()
-            .child(head)
-            .child(list)
-            .when(ring, |d| d.child(crate::app::focus_ring(&t, radius::SM)))
+            .pair(head, list)
+            .child_if(ring, || crate::app::focus_ring(&t, radius::SM))
             .into_any_element()
     }
 }

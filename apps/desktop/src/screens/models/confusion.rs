@@ -11,8 +11,8 @@ use super::confusion_ink::{
     FLOOR, Kind, RANK_MAX, cell_fill, label_ink, missed_overall, rank_confusions, share_pct,
 };
 use super::{
-    ModelDivExt, class_name, col, eval_dataset_split, hover_bg, muted, muted_wrap, panel_col, row,
-    run_dataset_split, sm, sm_tnum, sm_wrap,
+    class_name, col, eval_dataset_split, hover_bg, muted, muted_wrap, panel_col, row, run_dataset_split, sm,
+    sm_tnum, sm_wrap,
 };
 use crate::api::{Model, ModelEval};
 use crate::app::FoloApp;
@@ -120,7 +120,7 @@ impl FoloApp {
         let n = ev.confusion.len();
         if n < 2 || ev.confusion.iter().any(|r| r.len() != n) {
             return panel_col(&t)
-                .grow_min0()
+                .grow()
                 .child(panel_header(&t, "Confusion matrix"))
                 .child(muted(&t, "No confusion counts for this evaluation.").pad_xy(16., 12.))
                 .into_any_element();
@@ -157,13 +157,13 @@ impl FoloApp {
         let cell_px = if col_w.is_some_and(|w| w <= px(4.)) { px(0.) } else { px(1.) };
         let col_slot = |d: folo_ui::Stateful<folo_ui::Div>, is_last: bool| match (is_last, missed_w) {
             (true, Some(w)) => d.ml(px(6.)).flex_none().w(w),
-            (true, None) => d.ml(px(6.)).grow_min0(),
-            (false, _) => d.grow_min0(),
+            (true, None) => d.ml(px(6.)).grow(),
+            (false, _) => d.grow(),
         };
         let header_row = div().flex().pl(px(LABEL_W)).child(
             div()
                 .relative()
-                .grow_min0()
+                .grow()
                 .flex()
                 .child(
                     folo_ui::canvas(
@@ -175,10 +175,7 @@ impl FoloApp {
                         },
                         |_, _, _, _| {},
                     )
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full(),
+                    .inset_fill(),
                 )
                 .children(col_page.indices().map(|i| {
                     let l = &labels[i];
@@ -245,8 +242,7 @@ impl FoloApp {
             .map(|r| {
                 let row_vals = &ev.confusion[r];
                 div()
-                    .flex()
-                    .items_center()
+                    .row()
                     .when(r == n - 1, |d| d.mt(px(8.)))
                     .child(
                         sm(
@@ -297,9 +293,7 @@ impl FoloApp {
                                 .bg(fill)
                                 .when(v == 0 && !na, |d| d.border_1().border_color(t.line_subtle))
                                 .when(sel == Some((r, c)), |d| d.border_2().border_color(t.text_primary))
-                                .flex()
-                                .items_center()
-                                .justify_center()
+                                .center()
                                 .child(
                                     sm_tnum(if na { t.text_tertiary } else { label_ink(fill) }, label)
                                         .ellipsis(),
@@ -319,8 +313,7 @@ impl FoloApp {
         };
         let tick = |s: &'static str| sm_tnum(t.text_tertiary, s);
         let key = col(6.)
-            .w_full()
-            .min_w_0()
+            .full_min0()
             .child(
                 row(6.)
                     .child(muted(&t, "Share of the row").mr(px(4.)))
@@ -329,7 +322,7 @@ impl FoloApp {
                     .children(
                         [(0.005, "<1%"), (FLOOR[0], "1%"), (FLOOR[1], "5%")]
                             .into_iter()
-                            .map(|(v, s)| row(4.).mr(px(4.)).child(swatch(v)).child(tick(s))),
+                            .map(|(v, s)| row(4.).mr(px(4.)).pair(swatch(v), tick(s))),
                     ),
             )
             .child(
@@ -360,8 +353,7 @@ impl FoloApp {
                     help: "Rows are actual classes, columns are predictions. Numbers match the class table. Use arrows to move, Home and End within a row, Escape to clear.",
                 })
             })
-            .relative()
-            .when(ring, |d| d.child(crate::app::focus_ring(&t, radius::MD)))
+            .relative().child_if(ring, || crate::app::focus_ring(&t, radius::MD))
             .on_action(cx.listener(|this, _: &crate::app::Dismiss, _, cx| {
                 if this.cm_cell.take().is_some() {
                     cx.notify();
@@ -397,13 +389,10 @@ impl FoloApp {
             .w_full()
             .max_w(px(LABEL_W + 6. + columns as f32 * (CELL_MAX + 2.)))
             .child(div().full_min0().min_h(px(36.)).child(reading))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .child(muted(&t, "Actual ↓").w(px(LABEL_W)).pr(px(8.)).text_right())
-                    .child(muted(&t, "Predicted →").flex_1()),
-            )
+            .child(div().row().pair(
+                muted(&t, "Actual ↓").w(px(LABEL_W)).pr(px(8.)).text_right(),
+                muted(&t, "Predicted →").flex_1(),
+            ))
             .child(header_row)
             .child(grid);
         let matrix = col(2.)
@@ -437,8 +426,8 @@ impl FoloApp {
                     .tnum(),
                 ),
             )
-            .when_some(ev.split_fallback.as_ref(), |d, f| {
-                d.child(sm_wrap(t.text_secondary, f.message.clone()).full_min0())
+            .child_some(ev.split_fallback.as_ref(), |f| {
+                sm_wrap(t.text_secondary, f.message.clone()).full_min0()
             });
         let matrix_max = LABEL_W + 6. + columns.max(6) as f32 * (CELL_MAX + 2.);
         let paired = body_w >= matrix_max + 24. + RAIL_W * 2. + 24.;
@@ -451,20 +440,15 @@ impl FoloApp {
             header = header.child(self.matrix_pages(col_page, false, window, cx));
         }
         panel_col(&t)
-            .grow_min0()
-            .child(header.child(seg))
-            .child(
-                div()
-                    .flex()
-                    .when(stacked, |d| d.flex_col())
-                    .gap(px(24.))
-                    .pad_xy(16., 12.)
-                    .child(div().grow_min0().max_w(px(matrix_max)).child(matrix))
-                    .child(
-                        div()
-                            .when(!stacked, |d| d.w_fix(if paired { RAIL_W * 2. + 24. } else { RAIL_W }))
-                            .child(rail),
-                    ),
+            .grow()
+            .pair(
+                header.child(seg),
+                div().flex().when(stacked, |d| d.flex_col()).gap(px(24.)).pad_xy(16., 12.).pair(
+                    div().grow().max_w(px(matrix_max)).child(matrix),
+                    div()
+                        .when(!stacked, |d| d.w_fix(if paired { RAIL_W * 2. + 24. } else { RAIL_W }))
+                        .child(rail),
+                ),
             )
             .into_any_element()
     }
@@ -486,7 +470,7 @@ impl FoloApp {
             if lines.is_empty() {
                 continue;
             }
-            let mut list = div().flex().flex_col().child(sm(t.text_secondary, title).med().h(px(24.)));
+            let mut list = div().col().child(sm(t.text_secondary, title).med().h(px(24.)));
             for e in lines {
                 let key = format!("cm-rank-{}-{}", e.r, e.c);
                 let what = if e.kind == Kind::Missed {
@@ -505,7 +489,7 @@ impl FoloApp {
                 .when(self.cm_cell == Some((e.r, e.c)), |d| d.bg(t.bg_selected))
                 .tooltip(tip(format!("{what}: {of}, {pct} · show in the matrix"), None))
                 .child(class_swatch(&t, e.r as u32, 8.))
-                .child(sm(t.text_primary, what).grow_min0().ellipsis())
+                .child(sm(t.text_primary, what).grow().ellipsis())
                 .child(sm_tnum(t.text_tertiary, of).flex_none())
                 .child(sm_tnum(t.text_primary, pct).w_fix(36.).text_right());
                 let cell = (e.r, e.c);
@@ -522,22 +506,16 @@ impl FoloApp {
             }
             groups = groups.child(list.when(paired, |d| d.w_fix(RAIL_W)));
         }
-        let mut stack = col(12.).when(!all.is_empty(), |d| d.child(groups));
+        let mut stack = col(12.).child_if(!all.is_empty(), || groups);
         if all.is_empty() {
             stack = stack.child(muted_wrap(&t, empty_rank_summary(&ev.confusion)));
         }
         if let Some(v) = missed_overall(&ev.confusion) {
             let pct = share_pct(v);
-            stack = stack.child(
-                div()
-                    .flex()
-                    .gap(px(4.))
-                    .child(
-                        sm_tnum(t.text_primary, format!("{}%", if pct.is_empty() { "0" } else { &pct }))
-                            .med(),
-                    )
-                    .child(muted(&t, "of all objects missed overall.")),
-            );
+            stack = stack.child(div().flex_gap(4.).pair(
+                sm_tnum(t.text_primary, format!("{}%", if pct.is_empty() { "0" } else { &pct })).med(),
+                muted(&t, "of all objects missed overall."),
+            ));
         }
         stack.into_any_element()
     }

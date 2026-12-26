@@ -7,7 +7,9 @@ mod scroll;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use folo_ui::{Animation, AnimationExt, AnyElement, IntoElement, SharedString, Styled};
+use folo_ui::{
+    Animation, AnimationExt, AnyElement, Div, IntoElement, ParentElement, SharedString, Styled, div,
+};
 
 pub use elements::{
     Ellipsis, KPI_HEADLINE, KPI_UNIT, KPI_VALUE, StatusKind, StyledExt, Tone, badge, badge_icon,
@@ -29,7 +31,7 @@ pub use scroll::{ThumbGeo, paint_thumb, scroll_edges};
 
 pub(crate) mod ui_ext {
     use crate::theme::Theme;
-    use folo_ui::{Styled, px};
+    use folo_ui::{FontWeight, Hsla, Styled, px};
 
     pub(crate) trait LayoutExt: Styled + Sized {
         fn row(self) -> Self {
@@ -39,17 +41,125 @@ pub(crate) mod ui_ext {
             self.flex().flex_col()
         }
         fn center(self) -> Self {
-            self.flex().items_center().justify_center()
+            self.row().justify_center()
         }
         fn inset_fill(self) -> Self {
             self.absolute().top_0().left_0().size_full()
         }
+        fn pad(self, p: f32) -> Self {
+            self.p(px(p))
+        }
+        fn pad_xy(self, x: f32, y: f32) -> Self {
+            self.px(px(x)).py(px(y))
+        }
+        fn rule_b(self, t: &Theme) -> Self {
+            self.border_b_1().border_color(t.line_subtle)
+        }
+        fn rule_t(self, t: &Theme) -> Self {
+            self.border_t_1().border_color(t.line_subtle)
+        }
+        fn rule_l(self, t: &Theme) -> Self {
+            self.border_l_1().border_color(t.line_subtle)
+        }
+        fn grow(self) -> Self {
+            self.flex_1().min_w_0()
+        }
+        fn full_min0(self) -> Self {
+            self.w_full().min_w_0()
+        }
+        fn w_fix(self, w: f32) -> Self {
+            self.w(px(w)).flex_none()
+        }
+        fn med(self) -> Self {
+            self.font_weight(FontWeight::MEDIUM)
+        }
+        fn mono(self) -> Self {
+            self.font_family(crate::theme::MONO)
+        }
+        fn nw(self) -> Self {
+            self.whitespace_nowrap()
+        }
+        fn wrap(self) -> Self {
+            self.whitespace_normal()
+        }
+        fn row_end(self) -> Self {
+            self.row().justify_end()
+        }
+        fn row_between(self, gap: f32) -> Self {
+            self.row().justify_between().gap(px(gap))
+        }
+        fn wrap_gaps(self, horizontal: f32, vertical: f32) -> Self {
+            self.row().flex_wrap().gap_x(px(horizontal)).gap_y(px(vertical))
+        }
+        fn wrap_between(self, gap: f32) -> Self {
+            self.flex().flex_wrap().items_center().justify_between().gap(px(gap))
+        }
+        fn surface_box(self, bg: Hsla, border: Hsla, r: f32) -> Self {
+            self.rounded(px(r)).bg(bg).border_1().border_color(border)
+        }
+        fn flex_gap(self, gap: f32) -> Self {
+            self.flex().gap(px(gap))
+        }
+        fn top_row(self, gap: f32) -> Self {
+            self.flex().items_start().gap(px(gap))
+        }
+        fn bottom_row(self, gap: f32) -> Self {
+            self.flex().items_end().gap(px(gap))
+        }
+        fn grow_from(self, min_width: f32) -> Self {
+            self.flex_1().min_w(px(min_width))
+        }
         fn overlay_box(self, t: &Theme, r: f32) -> Self {
-            self.rounded(px(r)).bg(t.bg_overlay).border_1().border_color(t.line_default)
+            self.surface_box(t.bg_overlay, t.line_default, r)
         }
     }
 
     impl<T: Styled> LayoutExt for T {}
+}
+
+pub(crate) use ui_ext::LayoutExt;
+
+/// Add siblings to an existing layout, preserving their types, order and parent.
+pub(crate) trait ChildExt: ParentElement + Sized {
+    /// Two children, such as a label and a control, without an intermediate container.
+    fn pair(self, first: impl IntoElement, second: impl IntoElement) -> Self {
+        self.child(first).child(second)
+    }
+
+    /// Build a child only when it is visible. Hidden controls must not register focus stops.
+    fn child_if<E: IntoElement>(self, show: bool, build: impl FnOnce() -> E) -> Self {
+        if show { self.child(build()) } else { self }
+    }
+
+    /// Add a child only when its data is present.
+    fn child_some<T, E: IntoElement>(self, value: Option<T>, build: impl FnOnce(T) -> E) -> Self {
+        match value {
+            Some(value) => self.child(build(value)),
+            None => self,
+        }
+    }
+}
+
+impl<T: ParentElement> ChildExt for T {}
+
+/// A fixed-width cell that cannot shrink.
+pub(crate) fn fixed_cell(width: f32, child: impl IntoElement) -> Div {
+    div().w_fix(width).child(child)
+}
+
+/// A fixed-width cell with content aligned to the right.
+pub(crate) fn right_cell(width: f32, child: impl IntoElement) -> Div {
+    div().w_fix(width).flex().justify_end().child(child)
+}
+
+/// A cell that shares free space and can shrink to zero.
+pub(crate) fn flex_cell(child: impl IntoElement) -> Div {
+    div().grow().child(child)
+}
+
+/// Keep a child at its intrinsic width in a flex row.
+pub(crate) fn unshrunk(child: impl IntoElement) -> Div {
+    div().flex_none().child(child)
 }
 
 static REDUCE_MOTION: AtomicBool = AtomicBool::new(false);

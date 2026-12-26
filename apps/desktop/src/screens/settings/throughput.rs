@@ -6,7 +6,7 @@ use folo_ui::{
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 
-use super::{ScreenDivExt, col, dot, hstack, panel_col, row, sm, sm_tnum, tip0, vstack};
+use super::{col, dot, hstack, panel_col, row, sm, sm_tnum, tip0, vstack};
 use crate::api::ThroughputSource;
 use crate::app::FoloApp;
 use crate::controls::Btn;
@@ -43,17 +43,15 @@ impl FoloApp {
             )
         });
         let (device_name, infer) = (table.as_ref().map(|tb| tb.device_name.clone()), self.tp_view == 1);
-        let cell = |w: f32, right: bool, el: folo_ui::Div| {
-            el.w(px(w)).flex_none().nw().when(right, |d| d.text_right())
-        };
+        let cell = |w: f32, right: bool, el: folo_ui::Div| el.w_fix(w).nw().when(right, |d| d.text_right());
         let row_box = || hstack(16.).h(px(36.)).px(px(16.)).rule_b(&t);
         let head = row_box()
             .child(cell(64., false, th(&t, "Device")))
             .child(cell(96., false, th(&t, "Architecture")))
             .child(cell(72., false, th(&t, "Image size")))
-            .when(!infer, |d| d.child(cell(40., true, th(&t, "Batch"))))
+            .child_if(!infer, || cell(40., true, th(&t, "Batch")))
             .child(cell(80., false, th(&t, "Precision")))
-            .when(infer, |d| d.child(cell(72., true, th(&t, "Latency"))))
+            .child_if(infer, || cell(72., true, th(&t, "Latency")))
             .child(cell(72., true, th(&t, "img/s")))
             .child(th(&t, "Source").grow())
             .child(cell(72., true, th(&t, "Updated")));
@@ -102,9 +100,9 @@ impl FoloApp {
                 .child(cell(64., false, sm(t.text_secondary, dev)))
                 .child(cell(96., false, sm(ink, arch)))
                 .child(cell(72., false, sm_tnum(t.text_secondary, format!("{imgsz} px"))))
-                .when_some(batch, |d, b| d.child(cell(40., true, sm_tnum(t.text_secondary, b.to_string()))))
+                .child_some(batch, |b| cell(40., true, sm_tnum(t.text_secondary, b.to_string())))
                 .child(cell(80., false, sm(t.text_secondary, prec)))
-                .when_some(lat, |d, l| d.child(cell(72., true, sm_tnum(ink, format!("{l:.1} ms")))))
+                .child_some(lat, |l| cell(72., true, sm_tnum(ink, format!("{l:.1} ms"))))
                 .child(cell(72., true, sm_tnum(ink, int(rate.round() as u64))))
                 .child(
                     hstack(6.)
@@ -215,28 +213,26 @@ impl FoloApp {
                 .children((0..3).map(|i| div().h(px(20.)).child(skeleton(&t, format!("tp-sk-{i}")))))
                 .into_any_element()
         };
+        let actions = hstack(12.)
+            .child_some(device_name, |n| sm(t.text_tertiary, short_gpu(&n)))
+            .child(reload)
+            .child_if(can_measure, || measure);
+        let note = format!(
+            "{} measured here (runs, predictions and probes); the rest are FOLO's reference figures, scaled. Estimates use measured rows first.",
+            if measured_n == 0 { "No rows".into() } else { plural(measured_n, "row") }
+        );
         panel_col(&t)
-            .child(panel_header(&t, "Device throughput").child(hstack(12.).when_some(device_name, |d, n| d.child(sm(t.text_tertiary, short_gpu(&n)))).child(reload).when(can_measure, |d| d.child(measure))))
+            .child(panel_header(&t, "Device throughput").child(actions))
             .child(
                 hstack(16.)
                     .pad_xy(16., 10.)
                     .justify_between()
                     .rule_b(&t)
-                    .child(
-                        sm(
-                            t.text_tertiary,
-                            format!(
-                                "{} measured here (runs, predictions and probes); the rest are FOLO's reference figures, scaled. Estimates use measured rows first.",
-                                if measured_n == 0 { "No rows".into() } else { plural(measured_n, "row") }
-                            ),
-                        )
-                        .grow(),
-                    )
-                    .child(row(8.).flex_none().child(view_seg).child(all_seg)),
+                    .pair(sm(t.text_tertiary, note).grow(), row(8.).flex_none().pair(view_seg, all_seg)),
             )
-            .when_some(self.bench_note.clone(), |d, (tone, msg)| {
+            .child_some(self.bench_note.clone(), |(tone, msg)| {
                 let (_, fg, dot_c) = tone.colors(&t);
-                d.child(hstack(8.).pad_xy(16., 8.).rule_b(&t).child(dot(dot_c)).child(sm(fg, msg)))
+                hstack(8.).pad_xy(16., 8.).rule_b(&t).pair(dot(dot_c), sm(fg, msg))
             })
             .child(body)
             .into_any_element()

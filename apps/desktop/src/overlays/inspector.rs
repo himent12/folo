@@ -275,8 +275,7 @@ impl FoloApp {
                         .bottom(px(24.))
                         .occlude()
                         .capture_any_mouse_down(Self::guard_presses(cx))
-                        .flex()
-                        .flex_col()
+                        .col()
                         .rounded(px(radius::XL))
                         .border_1()
                         .border_color(t.line_default)
@@ -287,7 +286,7 @@ impl FoloApp {
                         )
                         .child(self.inspector_focus_guard())
                         .child(header)
-                        .child(div().flex_1().min_h_0().flex().child(stage).child(side)),
+                        .child(div().flex_1().min_h_0().flex().pair(stage, side)),
                 ),
             "inspector-in",
         ))
@@ -359,11 +358,11 @@ impl FoloApp {
                         .child(text(ty::MD, t.text_primary).child("Couldn't open this image")),
                 )
                 .child(text(ty::SM, t.text_secondary).whitespace_normal().child(msg))
-                .child(div().flex().justify_end().gap(px(8.)).child(close).child(retry));
+                .child(div().flex().justify_end().gap(px(8.)).pair(close, retry));
             return Some(
                 self.inspector_waiting_root(cx)
                     .child(self.scrim(t, "insp-scrim", window, cx, close_act))
-                    .child(fill_layer().flex().items_center().justify_center().child(card))
+                    .child(fill_layer().center().child(card))
                     .into_any_element(),
             );
         }

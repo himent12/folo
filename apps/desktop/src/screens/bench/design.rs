@@ -1,17 +1,14 @@
 //! "Design with an agent" beside the plan: the request, then the proposal.
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{
-    AnyElement, Context, FontWeight, IntoElement, ParentElement, SharedString, Styled, Window, div, px,
-};
+use folo_ui::{AnyElement, Context, IntoElement, ParentElement, SharedString, Styled, Window, div, px};
 
-use super::cells::tnum_cell;
 use super::format::pct;
 use super::{col, field, form_body, form_row, hstack, sm, sm_tnum, vstack, with_form_error};
 use crate::api::{Bench, LabelAgentId};
 use crate::app::FoloApp;
 use crate::bench::BenchForm;
 use crate::controls::Btn;
+use crate::screens::kit::tnum_cell;
 use crate::theme::Theme;
 use crate::ui::*;
 
@@ -47,27 +44,24 @@ impl FoloApp {
                     let sev = c.severities.iter().map(u8::to_string).collect::<Vec<_>>().join(", ");
                     let is_new = !current.contains(&c.condition.as_str());
                     div()
-                        .flex()
-                        .items_start()
-                        .gap(px(12.))
+                        .top_row(12.)
                         .py(px(6.))
                         .border_b_1()
                         .border_color(t.line_subtle)
                         .child(
                             vstack(2.)
-                                .flex_1()
-                                .min_w_0()
+                                .grow()
                                 .child(
                                     hstack(8.)
                                         .child(
                                             sm(t.text_primary, u.app.bench_condition_name(&c.condition))
-                                                .font_weight(FontWeight::MEDIUM),
+                                                .med(),
                                         )
-                                        .when(is_new, |d| d.child(badge(&t, "new", Tone::Accent))),
+                                        .child_if(is_new, || badge(&t, "new", Tone::Accent)),
                                 )
                                 .children(c.why.clone().map(|why| sm(t.text_tertiary, why))),
                         )
-                        .child(sm_tnum(t.text_secondary, format!("severities {sev}")).w(px(140.)).flex_none())
+                        .child(sm_tnum(t.text_secondary, format!("severities {sev}")).w_fix(140.))
                         .child(tnum_cell(56., t.text_secondary, pct(c.weight / total)))
                 })
                 .collect();
@@ -93,11 +87,11 @@ impl FoloApp {
             body = body
                 .children(d.plan.rationale.clone().map(|r| sm(t.text_secondary, r)))
                 .child(col().children(rows))
-                .when(!dropped.is_empty(), |d| {
-                    d.child(sm(t.text_tertiary, format!("Leaves out: {}.", dropped.join(", "))))
+                .child_if(!dropped.is_empty(), || {
+                    sm(t.text_tertiary, format!("Leaves out: {}.", dropped.join(", ")))
                 })
                 .child(sm_tnum(t.text_tertiary, format!("{}{cost}", plural(d.usage.calls as usize, "call"))))
-                .child(div().flex().gap(px(8.)).child(use_btn).child(discard));
+                .child(div().flex_gap(8.).pair(use_btn, discard));
         } else {
             let names: Vec<String> = agents.iter().map(|a| a.name.clone()).collect();
             let ids: Vec<LabelAgentId> = agents.iter().map(|a| a.id).collect();
@@ -130,9 +124,13 @@ impl FoloApp {
             );
             body = body
                 .child(sm(t.text_secondary, "One request, no tools: the agent reads the description, the classes and a few of the images, and answers with a plan from the catalog. You see it here before anything changes."))
-                .child(form_row().when_some(picker, |d, p| d.child(field(&t, "Agent", p))).child(field(&t, "Note", note)))
+                .child(
+                    form_row()
+                        .child_some(picker, |p| field(&t, "Agent", p))
+                        .child(field(&t, "Note", note)),
+                )
                 .child(div().flex().child(ask));
         }
-        panel(&t).child(header).child(with_form_error(body, &t, error, false)).into_any_element()
+        panel(&t).pair(header, with_form_error(body, &t, error, false)).into_any_element()
     }
 }

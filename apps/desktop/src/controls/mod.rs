@@ -17,7 +17,6 @@ use folo_ui::{
 
 use crate::app::{Action, FoloApp, focus_ring};
 use crate::theme::{Theme, radius, size as tsize, theme, ty};
-use crate::ui::ui_ext::LayoutExt;
 use crate::ui::*;
 
 pub use inputs::{Cursor, Tab};
@@ -38,12 +37,11 @@ impl Render for Tip {
             div()
                 .row()
                 .gap(px(8.))
-                .px(px(8.))
-                .py(px(5.))
+                .pad_xy(8., 5.)
                 .overlay_box(&t, radius::MD)
                 .shadow(t.shadow_md())
                 .child(text(ty::SM, t.text_primary).max_w(px(280.)).child(self.0.clone()))
-                .when_some(self.1.clone(), |d, k| d.child(text(ty::SM, t.text_tertiary).child(k))),
+                .child_some(self.1.clone(), |k| text(ty::SM, t.text_tertiary).child(k)),
         )
     }
 }
@@ -65,8 +63,7 @@ pub fn focus_tip(t: &Theme, text_: impl Into<SharedString>, below: f32) -> Div {
     div().absolute().top(px(below + 6.)).left_0().w(px(320.)).child(overlay_popover(
         3,
         div()
-            .px(px(8.))
-            .py(px(4.))
+            .pad_xy(8., 4.)
             .overlay_box(t, radius::SM)
             .shadow(t.shadow_lg())
             .max_w(px(320.))
@@ -101,7 +98,7 @@ fn button_shell(
         .rounded(px(radius::MD))
         .bg(bg)
         .when_some(border, |d, b| d.border_1().border_color(b))
-        .when_some(icon_path, |d, p| d.child(icon(p, 14., fg)))
+        .child_some(icon_path, |p| icon(p, 14., fg))
         .child(text(ty::BASE, fg).font_weight(FontWeight::MEDIUM).whitespace_nowrap().child(label))
 }
 
@@ -198,7 +195,7 @@ impl FoloApp {
         let el = el
             .accessible(tip_text, AccessibleRole::Button)
             .tooltip(tip(tip_text, None))
-            .when(ring, |d| d.child(focus_tip(&t, tip_text, below)));
+            .child_if(ring, || focus_tip(&t, tip_text, below));
         self.bind(el, key, radius_px, window, cx, action)
     }
 
@@ -237,7 +234,7 @@ impl FoloApp {
                     cx.notify();
                 }
             }))
-            .when(ring, |d| d.child(focus_ring(&t, radius_px).border_color(ring_color)))
+            .child_if(ring, || focus_ring(&t, radius_px).border_color(ring_color))
     }
 
     pub fn help_icon(
@@ -261,18 +258,16 @@ impl FoloApp {
             .hover(|s| s.bg(t.bg_hover))
             .tooltip(tip(help, None))
             .child(icon("icons/info.svg", 12., t.text_tertiary))
-            .when(shown, |d| {
-                d.child(
-                    div().absolute().top(px(28.)).left(px(-4.)).child(overlay_popover(
-                        1,
-                        div()
-                            .w(px(260.))
-                            .p(px(8.))
-                            .overlay_box(&t, radius::MD)
-                            .shadow(t.shadow_md())
-                            .child(text(ty::SM, t.text_primary).child(help)),
-                    )),
-                )
+            .child_if(shown, || {
+                div().absolute().top(px(28.)).left(px(-4.)).child(overlay_popover(
+                    1,
+                    div()
+                        .w(px(260.))
+                        .p(px(8.))
+                        .overlay_box(&t, radius::MD)
+                        .shadow(t.shadow_md())
+                        .child(text(ty::SM, t.text_primary).child(help)),
+                ))
             });
         self.bind(el, key, radius::SM, window, cx, std::rc::Rc::new(|_, _, _| {})).into_any_element()
     }
@@ -297,8 +292,8 @@ impl FoloApp {
         el.relative()
             .tooltip(tip(full.clone(), None))
             .when(tab_stop, |d| d.track_focus(&fh))
-            .when(ring && tab_stop, |d| d.child(focus_ring(&t, radius::SM)))
-            .when(ring, |d| d.child(focus_tip(&t, full, below)))
+            .child_if(ring && tab_stop, || focus_ring(&t, radius::SM))
+            .child_if(ring, || focus_tip(&t, full, below))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -349,9 +344,7 @@ impl FoloApp {
             .tooltip(tip(reason, None))
             .relative()
             .track_focus(&fh)
-            .when(ring, |d| {
-                d.child(focus_ring(&t, radius::MD)).child(focus_tip(&t, reason, tsize::CONTROL_MD))
-            })
+            .when(ring, |d| d.pair(focus_ring(&t, radius::MD), focus_tip(&t, reason, tsize::CONTROL_MD)))
     }
 
     pub fn icon_button(
@@ -457,10 +450,8 @@ impl FoloApp {
                     .whitespace_nowrap()
                     .child(label.into()),
             )
-            .when_some(count, |d, c| {
-                d.child(
-                    text(ty::SM, if on { t.text_secondary } else { t.text_tertiary }).tnum().child(int(c)),
-                )
+            .child_some(count, |c| {
+                text(ty::SM, if on { t.text_secondary } else { t.text_tertiary }).tnum().child(int(c))
             });
         self.bind(el, key, radius::SM, window, cx, action)
     }

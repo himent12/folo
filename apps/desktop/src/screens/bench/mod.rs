@@ -42,10 +42,10 @@ pub(super) use kit::{cmp_opt, cmp_opt_f32, col, hstack, hwrap, sm, sm_tnum, tip0
 type BenchAct = fn(&mut crate::bench::BenchState) -> &mut bool;
 
 pub(super) fn grow() -> Div {
-    div().flex_1().min_w_0()
+    div().grow()
 }
 pub(super) fn pad(x: f32, y: f32) -> Div {
-    div().px(px(x)).py(px(y))
+    div().pad_xy(x, y)
 }
 pub(super) fn id_div(k: impl Str) -> S {
     div().id(k.into())
@@ -54,7 +54,7 @@ pub(super) fn wrap_gap(g: f32) -> Div {
     div().flex().flex_wrap().gap(px(g))
 }
 pub(super) fn vpad(g: f32, x: f32, y: f32) -> Div {
-    vstack(g).px(px(x)).py(px(y))
+    vstack(g).pad_xy(x, y)
 }
 pub(super) fn form_body() -> Div {
     vstack(14.).p(px(16.))
@@ -63,10 +63,10 @@ pub(super) fn form_row() -> Div {
     wrap_gap(16.).items_start()
 }
 pub(super) fn field(t: &Theme, l: &str, ctl: impl IntoElement) -> Div {
-    vstack(6.).child(caption(t, l)).child(ctl)
+    vstack(6.).pair(caption(t, l), ctl)
 }
 pub(super) fn hrow(t: &Theme, g: f32, px_: f32) -> Div {
-    hstack(g).px(px(px_)).border_b_1().border_color(t.line_subtle)
+    hstack(g).px(px(px_)).rule_b(t)
 }
 pub(super) fn table_head(t: &Theme, g: f32, px_: f32) -> Div {
     hrow(t, g, px_).h(px(36.)).bg(t.bg_hover)
@@ -75,7 +75,7 @@ pub(super) fn panel_sub(t: &Theme, title: &str, sub: impl Str) -> Div {
     panel(t).child(panel_header(t, title).child(sm(t.text_tertiary, sub)))
 }
 pub(super) fn panel_card_sub(t: &Theme, min_w: f32, title: &str, sub: impl Str) -> Div {
-    panel_sub(t, title, sub).flex_1().min_w(px(min_w))
+    panel_sub(t, title, sub).grow_from(min_w)
 }
 pub(super) fn with_form_error(d: Div, t: &Theme, err: Option<ApiError>, wrap: bool) -> Div {
     d.when_some(err, |d, e| {
@@ -84,21 +84,13 @@ pub(super) fn with_form_error(d: Div, t: &Theme, err: Option<ApiError>, wrap: bo
                 .child(icon("icons/circle-alert.svg", 14., t.danger_text))
                 .child(sm(t.danger_text, e.message).when(wrap, |x| x.whitespace_normal())),
         )
-        .when_some(e.hint, |d, h| d.child(sm(t.text_tertiary, h).when(wrap, |x| x.whitespace_normal())))
+        .child_some(e.hint, |h| sm(t.text_tertiary, h).when(wrap, |x| x.whitespace_normal()))
     })
 }
 pub(super) fn when_reveal(d: Div, should: bool, scroll: ScrollHandle) -> Div {
-    d.when(should, |d| {
-        d.child(
-            folo_ui::canvas(
-                move |b, w, _| crate::app::reveal_bounds_in_scroll(b, &scroll, w),
-                |_, _, _, _| {},
-            )
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full(),
-        )
+    d.child_if(should, || {
+        folo_ui::canvas(move |b, w, _| crate::app::reveal_bounds_in_scroll(b, &scroll, w), |_, _, _, _| {})
+            .inset_fill()
     })
 }
 
@@ -170,7 +162,7 @@ impl BenchUi<'_, '_, '_, '_> {
         let del = self.opt(&format!("{k}-del-ok"), "Delete", Btn::DangerCommit, None, None, |this, _, cx| {
             this.confirm_bench_delete(cx)
         });
-        div().flex().gap(px(4.)).child(keep).child(del).into_any_element()
+        div().flex_gap(4.).pair(keep, del).into_any_element()
     }
     pub(super) fn del_icon(&mut self, k: &str, tip: &'static str, bid: String, item: String) -> S {
         let keep_key = format!("{k}-keep");
@@ -206,12 +198,8 @@ impl BenchUi<'_, '_, '_, '_> {
             .w(px(w_px))
             .h(px(32.))
             .px(px(10.))
-            .flex()
-            .items_center()
-            .rounded(px(radius::MD))
-            .bg(t.bg_raised)
-            .border_1()
-            .border_color(border)
+            .row()
+            .surface_box(t.bg_raised, border, radius::MD)
             .text_size(px(ty::SM.size))
             .when(submit, |d| {
                 d.on_key_down(self.cx.listener(|this, ev: &folo_ui::KeyDownEvent, _, cx| {
@@ -221,7 +209,7 @@ impl BenchUi<'_, '_, '_, '_> {
                     }
                 }))
             })
-            .when(self.app.ring(&fh, self.w), |d| d.child(crate::app::focus_ring(t, radius::MD)))
+            .child_if(self.app.ring(&fh, self.w), || crate::app::focus_ring(t, radius::MD))
             .child(input)
     }
 }

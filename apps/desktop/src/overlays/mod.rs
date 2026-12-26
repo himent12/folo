@@ -78,23 +78,18 @@ impl OverlayPresses {
 pub(super) use crate::screens::kit::{hstack, vstack};
 
 pub(super) fn fill_layer() -> Div {
-    div().absolute().top_0().left_0().size_full()
+    div().inset_fill()
 }
 
 pub(super) fn two_col(a: impl IntoElement, b: impl IntoElement) -> Div {
-    div()
-        .flex()
-        .gap(px(16.))
-        .child(div().flex_1().min_w_0().child(a))
-        .child(div().flex_1().min_w_0().child(b))
+    div().flex_gap(16.).pair(flex_cell(a), flex_cell(b))
 }
 
 pub(super) fn muted_box(t: &Theme, h: f32, pad_x: f32, child: impl IntoElement) -> Div {
     div()
         .h(px(h))
         .px(px(pad_x))
-        .flex()
-        .items_center()
+        .row()
         .rounded(px(radius::MD))
         .border_1()
         .border_color(t.line_subtle)
@@ -102,16 +97,7 @@ pub(super) fn muted_box(t: &Theme, h: f32, pad_x: f32, child: impl IntoElement) 
 }
 
 pub(super) fn overlay_panel(t: &Theme, id: &'static str) -> Stateful<Div> {
-    div()
-        .id(id)
-        .occlude()
-        .flex()
-        .flex_col()
-        .rounded(px(radius::XL))
-        .bg(t.bg_overlay)
-        .border_1()
-        .border_color(t.line_default)
-        .shadow(t.shadow_lg())
+    div().id(id).occlude().col().surface_box(t.bg_overlay, t.line_default, radius::XL).shadow(t.shadow_lg())
 }
 
 pub(super) fn field_label(t: &Theme, s: impl Into<SharedString>) -> Div {
@@ -127,17 +113,16 @@ pub(super) fn danger_wrap(t: &Theme, s: impl Into<SharedString>) -> Div {
 }
 
 pub(super) fn dialog_body(gap: Option<f32>) -> Div {
-    div().px(px(20.)).pb(px(20.)).when_some(gap, |d, g| d.flex().flex_col().gap(px(g)))
+    div().px(px(20.)).pb(px(20.)).when_some(gap, |d, g| d.col().gap(px(g)))
 }
 
 pub(super) fn dialog_para(t: &Theme, s: impl Into<SharedString>) -> Div {
-    text(ty::BASE, t.text_secondary).w_full().min_w_0().whitespace_normal().child(s.into())
+    text(ty::BASE, t.text_secondary).full_min0().whitespace_normal().child(s.into())
 }
 
 pub(super) fn dialog_footer(t: &Theme) -> Div {
     hstack(8.)
-        .px(px(20.))
-        .py(px(14.))
+        .pad_xy(20., 14.)
         .border_t_1()
         .border_color(t.line_default)
         .bg(t.bg_raised)
@@ -145,24 +130,17 @@ pub(super) fn dialog_footer(t: &Theme) -> Div {
 }
 
 pub(super) fn dialog_ok_footer(t: &Theme, cancel: impl IntoElement, ok: impl IntoElement) -> Div {
-    dialog_footer(t).justify_end().child(cancel).child(ok)
+    dialog_footer(t).justify_end().pair(cancel, ok)
 }
 
 pub(super) fn error_note(t: &Theme, message: impl Into<SharedString>, hint: Option<String>) -> Div {
-    div()
-        .flex()
-        .items_start()
-        .gap(px(8.))
-        .p(px(10.))
-        .rounded(px(radius::MD))
-        .bg(t.danger_muted)
-        .child(icon("icons/circle-alert.svg", 14., t.danger_solid))
-        .child(
-            vstack(2.)
-                .min_w_0()
-                .child(danger_wrap(t, message))
-                .when_some(hint, |d, h| d.child(text(ty::SM, t.text_secondary).whitespace_normal().child(h))),
-        )
+    div().top_row(8.).p(px(10.)).rounded(px(radius::MD)).bg(t.danger_muted).pair(
+        icon("icons/circle-alert.svg", 14., t.danger_solid),
+        vstack(2.)
+            .min_w_0()
+            .child(danger_wrap(t, message))
+            .child_some(hint, |h| text(ty::SM, t.text_secondary).whitespace_normal().child(h)),
+    )
 }
 
 impl FoloApp {
@@ -303,20 +281,20 @@ impl FoloApp {
             .relative()
             .h(px(h))
             .px(px(pad_x))
-            .flex()
-            .items_center()
-            .rounded(px(radius::MD))
-            .bg(t.bg_raised)
-            .border_1()
-            .border_color(if bad {
-                t.danger_solid
-            } else if focused {
-                t.accent_line
-            } else {
-                t.line_control
-            })
+            .row()
+            .surface_box(
+                t.bg_raised,
+                if bad {
+                    t.danger_solid
+                } else if focused {
+                    t.accent_line
+                } else {
+                    t.line_control
+                },
+                radius::MD,
+            )
             .text_size(px(text_sz))
-            .when(ring, |d| d.child(crate::app::focus_ring(t, radius::MD)))
+            .child_if(ring, || crate::app::focus_ring(t, radius::MD))
             .child(input)
     }
 
@@ -443,7 +421,7 @@ impl FoloApp {
         let pad_y = if window.viewport_size().height < px(720.) { 10. } else { 16. };
         crate::ui::appear(
             fill_layer().child(self.scrim(t, "dialog-scrim", window, cx, on_close)).child(
-                fill_layer().flex().items_center().justify_center().child(
+                fill_layer().center().child(
                     overlay_panel(t, id)
                         .w(px(width))
                         .max_w(folo_ui::relative(0.94))
@@ -459,29 +437,25 @@ impl FoloApp {
                                 .bg(t.bg_raised)
                                 .rounded_t(px(radius::XL - 1.))
                                 .py(px(pad_y))
-                                .child(
+                                .pair(
                                     vstack(4.)
-                                        .flex_1()
-                                        .min_w_0()
+                                        .grow()
                                         .child(
                                             text(ty::XL, t.text_primary)
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .ellipsis()
                                                 .child(title.into()),
                                         )
-                                        .when_some(subtitle, |d, s| {
-                                            d.child(text(ty::BASE, t.text_secondary).child(s))
-                                        }),
-                                )
-                                .child(close_btn),
+                                        .child_some(subtitle, |s| text(ty::BASE, t.text_secondary).child(s)),
+                                    close_btn,
+                                ),
                         )
                         .child(
                             div()
                                 .relative()
                                 .flex_1()
                                 .min_h_0()
-                                .flex()
-                                .flex_col()
+                                .col()
                                 .border_t_1()
                                 .border_color(if scrolled { t.line_strong } else { t.line_default })
                                 .child(
@@ -591,7 +565,7 @@ impl FoloApp {
                     .border_b_0()
                     .border_color(t.line_default)
             };
-            div().flex().flex_col().when(older > 1, |d| d.child(edge(16., 0.6))).child(edge(8., 1.))
+            div().col().child_if(older > 1, || edge(16., 0.6)).child(edge(8., 1.))
         });
         let newest = toasts.len().saturating_sub(1);
         vstack(if peeks.is_some() { 0. } else { 8. })
@@ -635,19 +609,13 @@ impl FoloApp {
                                 this.toast_hover = None;
                             }
                         }))
-                        .flex()
-                        .flex_col()
+                        .col()
                         .p(px(12.))
-                        .rounded(px(radius::LG))
-                        .bg(t.bg_overlay)
-                        .border_1()
-                        .border_color(t.line_strong)
+                        .surface_box(t.bg_overlay, t.line_strong, radius::LG)
                         .shadow(t.shadow_lg())
                         .child(
                             div()
-                                .flex()
-                                .items_start()
-                                .gap(px(10.))
+                                .top_row(10.)
                                 .child(div().pt(px(2.)).child(icon(
                                     icon_path,
                                     16.,
@@ -655,16 +623,13 @@ impl FoloApp {
                                 )))
                                 .child(
                                     vstack(2.)
-                                        .flex_1()
-                                        .min_w_0()
+                                        .grow()
                                         .child(
                                             text(ty::BASE, t.text_primary)
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .child(title),
                                         )
-                                        .when_some(body, |d, b| {
-                                            d.child(text(ty::SM, t.text_secondary).child(b))
-                                        }),
+                                        .child_some(body, |b| text(ty::SM, t.text_secondary).child(b)),
                                 )
                                 .child(
                                     self.icon_button(
@@ -678,17 +643,13 @@ impl FoloApp {
                                     .size(px(24.)),
                                 ),
                         )
-                        .when(action_btn.is_some() || ctrls.is_some(), |d| {
-                            d.child(
-                                hstack(8.)
-                                    .pt(px(8.))
-                                    .pl(px(26.))
-                                    .justify_between()
-                                    .child(div().flex().children(action_btn))
-                                    .children(
-                                        ctrls.map(|(show, dismiss)| hstack(4.).child(show).child(dismiss)),
-                                    ),
-                            )
+                        .child_if(action_btn.is_some() || ctrls.is_some(), || {
+                            hstack(8.)
+                                .pt(px(8.))
+                                .pl(px(26.))
+                                .justify_between()
+                                .child(div().flex().children(action_btn))
+                                .children(ctrls.map(|(show, dismiss)| hstack(4.).pair(show, dismiss)))
                         }),
                     &format!("toast-in-{id}"),
                 )

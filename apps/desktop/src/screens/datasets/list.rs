@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 
 use folo_ui::{AnyElement, Context, Focusable, IntoElement, ParentElement, Styled, Window, div, px};
 
-use super::{ScreenDivExt, empty_panel, hstack, path_contains_ci, row, sm_tnum, vstack};
+use super::{empty_panel, hstack, path_contains_ci, row, sm_tnum, vstack};
 use crate::api::{Dataset, DatasetFormat, Label, SplitsExt};
 use crate::app::FoloApp;
 use crate::screens::page_header;
@@ -197,13 +197,9 @@ impl FoloApp {
                 };
                 let mut toolbar = div()
                     .min_h(px(tsize::CONTROL_LG))
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_x(px(12.))
-                    .gap_y(px(8.))
+                    .wrap_gaps(12., 8.)
                     .child(seg)
-                    .child(hstack(4.).flex_none().child(sort_seg).child(sort_dir))
+                    .child(hstack(4.).flex_none().pair(sort_seg, sort_dir))
                     .child(div().flex_1());
                 if is_filtered {
                     toolbar = toolbar.child(
@@ -250,7 +246,7 @@ impl FoloApp {
                     }
                     vstack(16.).children(rows).into_any_element()
                 };
-                vstack(16.).child(toolbar).child(content).into_any_element()
+                vstack(16.).pair(toolbar, content).into_any_element()
             }
         };
         self.page_frame(&t, header, body, cx)

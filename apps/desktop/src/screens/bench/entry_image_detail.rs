@@ -1,9 +1,8 @@
 //! Expanded inline detail inspector for a benchmark entry image: GT vs Prediction / Errors-only
 //! overlays, per-image TP / FP / FN and mean IoU badges, and per-box match diagnostics.
 
-use folo_ui::prelude::FluentBuilder;
 use folo_ui::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
+    AnyElement, Context, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 
@@ -49,8 +48,7 @@ impl FoloApp {
         );
         let painted = if failed { crate::screens::unavailable_over(t, painted, true) } else { painted };
         let stage = div()
-            .flex_1()
-            .min_w(px(320.))
+            .grow_from(320.)
             .h(px(340.))
             .rounded(px(radius::MD))
             .overflow_hidden()
@@ -157,8 +155,8 @@ impl FoloApp {
                 hstack(6.)
                     .py(px(3.))
                     .child(class_swatch(t, d.class, 8.))
-                    .child(sm(t.text_primary, class_name(d.class)).flex_1().min_w_0().ellipsis())
-                    .when(e.scored, |el| el.child(sm_tnum(t.text_primary, format!("{:.2}", d.score))))
+                    .child(sm(t.text_primary, class_name(d.class)).grow().ellipsis())
+                    .child_if(e.scored, || sm_tnum(t.text_primary, format!("{:.2}", d.score)))
                     .child(badge(t, tag, tone).flex_none())
                     .into_any_element()
             })
@@ -173,7 +171,7 @@ impl FoloApp {
                 hstack(6.)
                     .py(px(3.))
                     .child(class_swatch(t, x.class, 8.))
-                    .child(sm(t.text_secondary, class_name(x.class)).flex_1().min_w_0().ellipsis())
+                    .child(sm(t.text_secondary, class_name(x.class)).grow().ellipsis())
                     .child(sm_tnum(
                         t.text_tertiary,
                         format!("{:.0}×{:.0}", (x.x2 - x.x1).max(0.), (x.y2 - x.y1).max(0.)),
@@ -193,7 +191,7 @@ impl FoloApp {
         let section_list = |title: &str, empty: &'static str, rows: Vec<AnyElement>| {
             vstack(2.)
                 .child(overline(t, title))
-                .when(rows.is_empty(), |d| d.child(sm(t.text_tertiary, empty)))
+                .child_if(rows.is_empty(), || sm(t.text_tertiary, empty))
                 .children(rows)
         };
         let stat_badge = |lbl: &str, n: u32, on_tone: Tone| {
@@ -237,16 +235,14 @@ impl FoloApp {
                     .child(stat_badge("TP", stats.tp, Tone::Success))
                     .child(stat_badge("FP", stats.fp, Tone::Danger))
                     .child(stat_badge("FN", stats.fn_count, Tone::Warning))
-                    .when_some(stats.mean_iou, |d, iou| {
-                        d.child(badge(t, format!("IoU {iou:.2}"), Tone::Info))
-                    }),
+                    .child_some(stats.mean_iou, |iou| badge(t, format!("IoU {iou:.2}"), Tone::Info)),
             )
             .child(section_list("Detections", "No detections above threshold.", det_rows))
             .child(section_list("Ground truth", "No ground-truth labels.", truth_rows));
         let side = w_fix(270.)
             .relative()
             .rounded(px(radius::SM))
-            .when(side_ring, |d| d.child(crate::app::focus_ring(t, radius::SM)))
+            .child_if(side_ring, || crate::app::focus_ring(t, radius::SM))
             .child(side_list)
             .children(side_chrome);
 
@@ -254,23 +250,15 @@ impl FoloApp {
             .child(prev)
             .child(next)
             .child(sm_tnum(t.text_tertiary, format!("{} of {n}", idx + 1)))
-            .child(
-                sm(t.text_primary, im.image.file.clone())
-                    .font_family(crate::theme::MONO)
-                    .font_weight(FontWeight::MEDIUM)
-                    .flex_1()
-                    .min_w(px(120.))
-                    .ellipsis(),
-            )
+            .child(sm(t.text_primary, im.image.file.clone()).mono().med().grow_from(120.).ellipsis())
             .children(retry_btn)
             .child(truth_chip)
             .child(preds_chip)
             .child(errors_chip)
             .child(close);
-        let outer = vpad(10., 16., 12.).relative().border_b_1().border_color(t.line_subtle).bg(t.bg_raised);
+        let outer = vpad(10., 16., 12.).relative().rule_b(t).bg(t.bg_raised);
         when_reveal(outer, should_scroll, page_scroll)
-            .child(bar)
-            .child(wrap_gap(16.).child(stage).child(side))
+            .pair(bar, wrap_gap(16.).pair(stage, side))
             .into_any_element()
     }
 }

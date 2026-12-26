@@ -6,7 +6,7 @@ use folo_ui::{
     InteractiveElement, IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, div, px,
 };
 
-use super::{ScreenDivExt, UNDERREPRESENTED_BOXES, fmt_share, hstack, sm, sm_tnum, tip0};
+use super::{UNDERREPRESENTED_BOXES, fmt_share, hstack, sm, sm_tnum, tip0};
 use crate::api::{Dataset, DatasetStats, Histogram, IssueCounts, SplitsExt};
 use crate::theme::{Theme, ty};
 use crate::ui::*;
@@ -198,8 +198,7 @@ pub fn health_line(t: &Theme, items: &[Finding], width: f32) -> folo_ui::Div {
     panel(t)
         .h(px(40.))
         .px(px(16.))
-        .flex()
-        .items_center()
+        .row()
         .gap(px(16.))
         .overflow_hidden()
         .child(text(ty::BASE, t.text_primary).med().flex_none().child("Health"))
@@ -218,14 +217,12 @@ pub fn health_line(t: &Theme, items: &[Finding], width: f32) -> folo_ui::Div {
                 .child(sm_tnum(ink, f.short.clone()).nw().when(f.severity == Severity::Danger, |d| d.med()))
                 .into_any_element()
         }))
-        .when(!rest.is_empty(), |d| {
-            d.child(
-                div()
-                    .id("ds-health-more")
-                    .flex_none()
-                    .tooltip(tip0(rest.join(" · ")))
-                    .child(sm(t.text_tertiary, format!("+{} more", rest.len())).nw()),
-            )
+        .child_if(!rest.is_empty(), || {
+            div()
+                .id("ds-health-more")
+                .flex_none()
+                .tooltip(tip0(rest.join(" · ")))
+                .child(sm(t.text_tertiary, format!("+{} more", rest.len())).nw())
         })
 }
 

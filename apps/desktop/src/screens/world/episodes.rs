@@ -43,8 +43,7 @@ fn fact(t: &Theme, label: &'static str, value: String) -> Div {
     vstack(4.)
         .min_w_0()
         .flex_1()
-        .child(sm(t.text_secondary, label))
-        .child(text(ty::MD, t.text_primary).med().wrap().child(value))
+        .pair(sm(t.text_secondary, label), text(ty::MD, t.text_primary).med().wrap().child(value))
 }
 
 impl FoloApp {
@@ -71,12 +70,13 @@ impl FoloApp {
                 move |app, _, cx| app.world_episode_page(offset.saturating_sub(EPISODE_PAGE_SIZE), cx),
             )
         };
-        let header = panel_header(t, "Episode inspector")
-            .child(sm(t.text_secondary, ds.name.clone()).min_w_0().flex_1().ellipsis())
-            .child(sm_tnum(
+        let header = panel_header(t, "Episode inspector").pair(
+            sm(t.text_secondary, ds.name.clone()).min_w_0().flex_1().ellipsis(),
+            sm_tnum(
                 t.text_secondary,
                 format!("{} train · {} val · {:.0} fps", int(ds.splits.train), int(ds.splits.val), ds.fps),
-            ));
+            ),
+        );
         let panel = panel_col(t).child(header);
         let body = match &state.page {
             Load::Idle | Load::Loading => loading_rows(t, "world-ep-load", 3),
@@ -135,14 +135,15 @@ impl FoloApp {
                 }
                 let content = match &state.detail {
                     Load::Idle | Load::Loading => loading_rows(t, "world-ep-detail-load", 3),
-                    Load::Failed(e) => hwrap(8.).child(sm(t.danger_text, e.message.clone()).wrap()).child(
+                    Load::Failed(e) => hwrap(8.).pair(
+                        sm(t.danger_text, e.message.clone()).wrap(),
                         ui.retry("world-ep-detail-retry", |app, _, cx| {
                             app.world_select_episode(app.world.inspector.selected, cx)
                         }),
                     ),
                     Load::Ready(ep) => self.episode_content(t, ds, ep, w, cx),
                 };
-                vstack(16.).p(px(16.)).child(controls).child(content)
+                vstack(16.).p(px(16.)).pair(controls, content)
             }
         };
         Some(panel.child(body).into_any_element())
@@ -168,10 +169,12 @@ impl FoloApp {
             Load::Failed(e) => vstack(8.)
                 .p(px(12.))
                 .items_center()
-                .child(sm(t.danger_text, e.message.clone()).wrap())
-                .child(self.kit(w, cx).retry("world-ep-frame-retry", |app, _, cx| {
-                    app.world_seek_frame(app.world.inspector.index, cx)
-                }))
+                .pair(
+                    sm(t.danger_text, e.message.clone()).wrap(),
+                    self.kit(w, cx).retry("world-ep-frame-retry", |app, _, cx| {
+                        app.world_seek_frame(app.world.inspector.index, cx)
+                    }),
+                )
                 .into_any_element(),
             Load::Idle | Load::Loading => sm(t.text_tertiary, "Loading frame…").into_any_element(),
         };
@@ -181,9 +184,7 @@ impl FoloApp {
             .rounded(px(radius::MD))
             .overflow_hidden()
             .bg(t.bg_inset)
-            .flex()
-            .items_center()
-            .justify_center()
+            .center()
             .child(stage);
         let slider =
             (last > 0).then(|| self.slider("world-ep-frame", index as f32, 0., last as f32, 1., w, cx));
@@ -240,6 +241,6 @@ impl FoloApp {
             .child(sm_tnum(t.text_secondary, format!("Frame {index} / {last}")))
             .child(controls)
             .child(facts);
-        hwrap(24.).child(stage).child(details)
+        hwrap(24.).pair(stage, details)
     }
 }

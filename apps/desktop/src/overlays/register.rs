@@ -2,7 +2,6 @@
 
 use std::rc::Rc;
 
-use folo_ui::prelude::FluentBuilder;
 use folo_ui::{AnyElement, Context, InteractiveElement, KeyDownEvent, ParentElement, Styled, Window};
 
 use super::{dialog_body, dialog_ok_footer, dialog_para, error_note, field_label, hstack, vstack};
@@ -51,8 +50,7 @@ impl FoloApp {
                 cx,
                 act(|app, _, cx| app.browse_dataset(cx)),
             );
-            let path_box =
-                input(self, path, path_error.is_some() && !fields.path.is_empty(), cx).flex_1().min_w_0();
+            let path_box = input(self, path, path_error.is_some() && !fields.path.is_empty(), cx).grow();
             let name_box = input(self, name, name_error.is_some(), cx).w_full();
             let formats = self.segmented(
                 "reg-format",
@@ -87,7 +85,7 @@ impl FoloApp {
                 .child(
                     vstack(6.)
                         .child(field_label(&t, "Server path"))
-                        .child(hstack(8.).w_full().child(path_box).child(browse))
+                        .child(hstack(8.).w_full().pair(path_box, browse))
                         .child(if let Some(err) = path_error.filter(|_| !fields.path.is_empty()) {
                             text(ty::SM, t.danger_text).child(err)
                         } else {
@@ -102,8 +100,8 @@ impl FoloApp {
                         .child(name_box)
                         .child(name_note),
                 )
-                .child(vstack(6.).child(field_label(&t, "Format")).child(hstack(8.).child(formats)))
-                .when_some(error, |d, e| d.child(error_note(&t, e.message, e.hint)));
+                .child(vstack(6.).pair(field_label(&t, "Format"), hstack(8.).child(formats)))
+                .child_some(error, |e| error_note(&t, e.message, e.hint));
         }
         let cancel = self.button(
             "reg-cancel",

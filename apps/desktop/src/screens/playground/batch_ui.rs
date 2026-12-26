@@ -9,7 +9,7 @@ use super::batch::{
     BatchItemStatus, BatchQaCounts, BatchQaFilter, batch_action_labels, batch_filmstrip_max_tiles,
     batch_tile_label,
 };
-use super::{BtnState, PlayDivExt, between, col, muted_wrap, opt_tip, row, section_bar, surface, wrap_row};
+use super::{BtnState, between, col, muted_wrap, opt_tip, row, section_bar, surface, wrap_row};
 use crate::app::{FoloApp, act};
 use crate::controls::Btn;
 use crate::theme::{Theme, alpha, radius, ty};
@@ -52,17 +52,16 @@ impl FoloApp {
             surface(t.danger_muted, alpha(t.danger_fill, 0.35), radius::MD)
                 .flex_none()
                 .pad_xy(12., 8.)
-                .flex()
-                .items_center()
+                .row()
                 .justify_between()
                 .gap(px(10.))
-                .child(
+                .pair(
                     col(2.)
-                        .grow_min0()
+                        .grow()
                         .child(text(ty::SM, t.danger_text).child(format!("Could not load {item_name}")))
                         .child(text(ty::XS, t.text_secondary).whitespace_normal().child(detail)),
+                    row(6.).flex_none().pair(retry, next),
                 )
-                .child(row(6.).flex_none().child(retry).child(next))
                 .into_any_element(),
         )
     }
@@ -369,8 +368,7 @@ impl FoloApp {
                 });
             row(8.)
                 .h(px(32.))
-                .child(text(ty::XS, t.text_tertiary).child("No batch images match this QA filter."))
-                .child(show_all)
+                .pair(text(ty::XS, t.text_tertiary).child("No batch images match this QA filter."), show_all)
                 .into_any_element()
         } else {
             let active_pos = filtered.iter().position(|&i| i == active).unwrap_or(0);
@@ -409,15 +407,14 @@ impl FoloApp {
                     .px(px(8.))
                     .cursor_pointer()
                     .hover(|s| s.border_color(if is_cur { t.accent_solid } else { t.line_strong }))
-                    .flex()
-                    .items_center()
+                    .row()
                     .gap(px(6.))
                     .child(div().size(px(6.)).rounded_full().flex_none().bg(dot_color))
                     .child(
                         text(ty::XS, if is_cur { t.text_primary } else { t.text_secondary })
                             .mono()
                             .font_weight(if is_cur { FontWeight::MEDIUM } else { FontWeight::NORMAL })
-                            .grow_min0()
+                            .grow()
                             .ellipsis()
                             .child(batch_tile_label(item.name.as_ref()).to_string()),
                     )
@@ -464,7 +461,7 @@ impl FoloApp {
                                 .child(status_label),
                             ),
                     )
-                    .child(row(6.).flex_none().child(run_action).child(clear_btn)),
+                    .child(row(6.).flex_none().pair(run_action, clear_btn)),
             )
             .child(qa_filter_row)
             .child(tile_row)

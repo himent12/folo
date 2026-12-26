@@ -253,31 +253,27 @@ impl FoloApp {
             });
             let on_label = toggle.clone();
             let switch = self.switch("del-files", files, window, cx, toggle);
-            hstack(16.)
-                .mt(px(4.))
-                .justify_between()
-                .child(
-                    vstack(2.)
-                        .id("del-files-label")
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, w, cx| on_label(this, w, cx)))
-                        .flex_1()
-                        .min_w_0()
-                        .child(
-                            text(ty::BASE, t.text_primary)
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(format!("Also delete the {images}")),
-                        )
-                        .child(help_wrap(&t, "FOLO made them in its own data folder. This can't be undone.")),
-                )
-                .child(switch)
+            hstack(16.).mt(px(4.)).justify_between().pair(
+                vstack(2.)
+                    .id("del-files-label")
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, w, cx| on_label(this, w, cx)))
+                    .grow()
+                    .pair(
+                        text(ty::BASE, t.text_primary)
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(format!("Also delete the {images}")),
+                        help_wrap(&t, "FOLO made them in its own data folder. This can't be undone."),
+                    ),
+                switch,
+            )
         });
         vstack(8.)
             .child(dialog_para(&t, lead))
             .children(path)
-            .when_some(impact, |d, s| d.child(dialog_para(&t, s)))
+            .child_some(impact, |s| dialog_para(&t, s))
             .children(switch_row)
-            .when_some(active, |d, s| d.child(dialog_para(&t, s)))
+            .child_some(active, |s| dialog_para(&t, s))
             .into_any_element()
     }
 
@@ -330,8 +326,7 @@ impl FoloApp {
             .child(
                 hstack(8.)
                     .justify_between()
-                    .child(field_label(&t, "Colab setup"))
-                    .child(hstack(8.).child(toggle).child(copy)),
+                    .pair(field_label(&t, "Colab setup"), hstack(8.).pair(toggle, copy)),
             )
             .when(expanded, |d| {
                 // Wrap the preview at scope boundaries. Copy the original single line.
@@ -395,7 +390,7 @@ impl FoloApp {
             hstack(0.)
                 .justify_between()
                 .child(field_label(&t, label))
-                .when(optional, |d| d.child(text(ty::SM, t.text_tertiary).child("Optional")))
+                .child_if(optional, || text(ty::SM, t.text_tertiary).child("Optional"))
         };
         let first_secret = p.fields.iter().position(|f| f.secret);
         let rows: Vec<AnyElement> = p
@@ -422,34 +417,26 @@ impl FoloApp {
                         .rounded(px(radius::SM))
                         .cursor_pointer()
                         .hover(|s| s.bg(t.bg_hover))
-                        .child(
-                            hstack(4.)
-                                .child(
-                                    text(ty::SM, t.text_secondary)
-                                        .whitespace_nowrap()
-                                        .child("Where to find it"),
-                                )
-                                .child(icon("icons/external-link.svg", 12., t.text_secondary)),
-                        );
+                        .child(hstack(4.).pair(
+                            text(ty::SM, t.text_secondary).whitespace_nowrap().child("Where to find it"),
+                            icon("icons/external-link.svg", 12., t.text_secondary),
+                        ));
                     self.bind(link, "cc-docs", radius::SM, window, cx, act(move |_, _, cx| cx.open_url(&url)))
                         .tooltip(crate::controls::tip(tip_url, None))
                 });
                 vstack(6.)
-                    .child(opt_hdr(field.label.clone().into(), !field.required))
-                    .child(control)
-                    .when_some(err, |d, e| d.child(danger_wrap(&t, e)))
-                    .when(field.help.is_some() || docs.is_some(), |d| {
-                        d.child(
-                            div()
-                                .flex()
-                                .items_start()
-                                .justify_between()
-                                .gap(px(12.))
-                                .child(rich(&t, ty::SM, t.text_tertiary, help).text_left().flex_1().min_w_0())
-                                .children(docs),
-                        )
+                    .pair(opt_hdr(field.label.clone().into(), !field.required), control)
+                    .child_some(err, |e| danger_wrap(&t, e))
+                    .child_if(field.help.is_some() || docs.is_some(), || {
+                        div()
+                            .flex()
+                            .items_start()
+                            .justify_between()
+                            .gap(px(12.))
+                            .child(rich(&t, ty::SM, t.text_tertiary, help).text_left().grow())
+                            .children(docs)
                     })
-                    .when_some(setup, |d, (_, command)| d.child(self.colab_setup(command, window, cx)))
+                    .child_some(setup, |(_, command)| self.colab_setup(command, window, cx))
                     .into_any_element()
             })
             .collect();
@@ -459,17 +446,16 @@ impl FoloApp {
             _ => None,
         };
         let body = dialog_body(Some(if window.viewport_size().height < px(760.) { 12. } else { 16. }))
-            .when_some(dialog_err, |d, e| d.child(error_note(&t, e.message, e.hint)))
+            .child_some(dialog_err, |e| error_note(&t, e.message, e.hint))
             .child(
                 vstack(6.)
-                    .child(field_label(&t, "Provider"))
-                    .child(provider_seg)
-                    .when(!p.about.is_empty(), |d| {
-                        d.child(rich(&t, ty::SM, t.text_tertiary, &p.about).text_left())
+                    .pair(field_label(&t, "Provider"), provider_seg)
+                    .child_if(!p.about.is_empty(), || {
+                        rich(&t, ty::SM, t.text_tertiary, &p.about).text_left()
                     }),
             )
             .children(rows)
-            .child(vstack(6.).child(opt_hdr("Name".into(), true)).child(name_box));
+            .child(vstack(6.).pair(opt_hdr("Name".into(), true), name_box));
         let close = act(|this, w, cx| this.close_connect(w, cx));
         let cancel = self.button("cc-cancel", "Cancel", Btn::Secondary, None, window, cx, close.clone());
         let go = self.action_button(
@@ -510,9 +496,7 @@ impl FoloApp {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let body = dialog_body(Some(12.))
-            .child(para)
-            .when_some(error, |d, e| d.child(error_note(t, e.message, e.hint)));
+        let body = dialog_body(Some(12.)).child(para).child_some(error, |e| error_note(t, e.message, e.hint));
         self.danger_confirm(
             t,
             id,
@@ -615,13 +599,16 @@ impl FoloApp {
                 .into_any_element()
         };
         let row = |name: &'static str, control: AnyElement, help: SharedString, bad: Option<&'static str>| {
-            hstack(16.)
-                .justify_between()
-                .child(vstack(2.).child(field_label(&t, name)).child(match bad {
-                    Some(msg) => text(ty::SM, t.danger_text).child(msg),
-                    None => text(ty::SM, t.text_tertiary).child(help),
-                }))
-                .child(control)
+            hstack(16.).justify_between().pair(
+                vstack(2.).pair(
+                    field_label(&t, name),
+                    match bad {
+                        Some(msg) => text(ty::SM, t.danger_text).child(msg),
+                        None => text(ty::SM, t.text_tertiary).child(help),
+                    },
+                ),
+                control,
+            )
         };
         let (name_box, images_box) = (
             input_box(self, name, name_err.is_some(), 200., cx),
@@ -655,11 +642,10 @@ impl FoloApp {
                 crate::app::SYNTH_CLASSES[classes].join(", ").into(),
                 None,
             ))
-            .when_some(error, |d, e| {
-                d.child(
-                    hstack(8.)
-                        .child(icon("icons/circle-alert.svg", 14., t.danger_solid))
-                        .child(text(ty::SM, t.danger_text).child(e.message)),
+            .child_some(error, |e| {
+                hstack(8.).pair(
+                    icon("icons/circle-alert.svg", 14., t.danger_solid),
+                    text(ty::SM, t.danger_text).child(e.message),
                 )
             });
         let close = act(|this, w, cx| this.close_synth(w, cx));

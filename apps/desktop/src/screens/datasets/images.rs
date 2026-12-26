@@ -10,7 +10,7 @@ use folo_ui::{
     SharedString, StatefulInteractiveElement, Styled, Window, canvas, div, px, uniform_list,
 };
 
-use super::{ScreenDivExt, col, hstack, row, sm, sm_tnum, tip0, w_fix};
+use super::{col, hstack, row, sm, sm_tnum, tip0, w_fix};
 use crate::api::{Dataset, ImageInfo, Split, SplitsExt};
 use crate::app::{FoloApp, act};
 use crate::theme::{radius, size as tsize, theme};
@@ -139,10 +139,7 @@ impl FoloApp {
                 hstack(10.)
                     .mb(px(12.))
                     .pad_xy(12., 8.)
-                    .rounded(px(radius::MD))
-                    .bg(t.warning_muted)
-                    .border_1()
-                    .border_color(crate::theme::alpha(t.warning_solid, 0.35))
+                    .surface_box(t.warning_muted, crate::theme::alpha(t.warning_solid, 0.35), radius::MD)
                     .child(icon("icons/circle-alert.svg", 14., t.warning_text))
                     .child(
                         div()
@@ -173,20 +170,23 @@ impl FoloApp {
         let sort_ds = id.clone();
         let img_sort = hstack(0.)
             .flex_none()
-            .child(w_fix(118.).child(self.compact_select(
-                "ds-img-sort",
-                active_sort.label().into(),
-                sort_opts,
-                sort_sel,
-                window,
-                cx,
-                Rc::new(move |this, i, _, cx| {
-                    this.ds_img_dataset = Some(sort_ds.clone());
-                    this.ds_img_sort = super::ImageSort::ALL[i];
-                    this.reset_grid_scroll();
-                    cx.notify();
-                }),
-            )))
+            .child(fixed_cell(
+                118.,
+                self.compact_select(
+                    "ds-img-sort",
+                    active_sort.label().into(),
+                    sort_opts,
+                    sort_sel,
+                    window,
+                    cx,
+                    Rc::new(move |this, i, _, cx| {
+                        this.ds_img_dataset = Some(sort_ds.clone());
+                        this.ds_img_sort = super::ImageSort::ALL[i];
+                        this.reset_grid_scroll();
+                        cx.notify();
+                    }),
+                ),
+            ))
             .when(!filters_active, |d| d.children(reset_stop.map(|fh| div().track_focus(&fh))));
         let (empty_only, boxes_on, size_at, ds_fill) = (
             self.empty_only(&id),
@@ -238,31 +238,24 @@ impl FoloApp {
         let toolbar = div()
             .min_h(px(tsize::CONTROL_LG))
             .mb(px(12.))
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_x(px(6.))
-            .gap_y(px(8.))
+            .wrap_gaps(6., 8.)
             .child(seg)
-            .when(!empty_only, |d| d.child(picker))
+            .child_if(!empty_only, || picker)
             .children(empty_chip)
-            .child(img_search)
-            .child(img_sort)
+            .pair(img_search, img_sort)
             .children(reset_btn)
-            .when_some(count_label, |d, l| {
-                d.child(
-                    div()
-                        .id("ds-count")
-                        .min_w_0()
-                        .tooltip(tip0(l.clone()))
-                        .child(sm_tnum(t.text_tertiary, l).nw().ellipsis()),
-                )
+            .child_some(count_label, |l| {
+                div()
+                    .id("ds-count")
+                    .min_w_0()
+                    .tooltip(tip0(l.clone()))
+                    .child(sm_tnum(t.text_tertiary, l).nw().ellipsis())
             })
             .child(
                 hstack(6.)
                     .ml_auto()
                     .flex_none()
-                    .child(hstack(6.).flex_none().child(sm(t.text_secondary, "Boxes")).child(boxes_switch))
+                    .child(hstack(6.).flex_none().pair(sm(t.text_secondary, "Boxes"), boxes_switch))
                     .child(size_seg)
                     .child(fit_seg),
             );
@@ -308,9 +301,7 @@ impl FoloApp {
             });
             panel(&t)
                 .flex_1()
-                .flex()
-                .items_center()
-                .justify_center()
+                .center()
                 .child(empty_state(&t, ic, title, body, Tone::Neutral).children(empty_reset))
                 .into_any_element()
         } else {
@@ -406,12 +397,8 @@ impl FoloApp {
                                         crate::controls::tip(txt, Some("Enter opens"))(w, cx)
                                     }
                                 })
-                                .when(focused && this.kb && !this.pointer_moved, |d| {
-                                    d.child(crate::controls::focus_tip(
-                                        &t,
-                                        tile_tip(meta, &class_names),
-                                        row_h - GAP,
-                                    ))
+                                .child_if(focused && this.kb && !this.pointer_moved, || {
+                                    crate::controls::focus_tip(&t, tile_tip(meta, &class_names), row_h - GAP)
                                 })
                                 .h_full()
                                 .rounded(px(radius::MD))
@@ -445,7 +432,7 @@ impl FoloApp {
                                             crate::theme::over(t.bg_panel, t.bg_active)
                                         })
                                         .child(tile_el)
-                                        .when(reveal, |d| d.child(tile_overlay(meta, &class_names))),
+                                        .child_if(reveal, || tile_overlay(meta, &class_names)),
                                 )
                                 .on_key_down({
                                     let nav_ds = ds_id.clone();
@@ -592,13 +579,10 @@ fn tile_overlay(meta: &ImageInfo, class_names: &[SharedString]) -> folo_ui::Div 
             folo_ui::linear_color_stop(folo_ui::hsla(0., 0., 0., 0.), 0.),
             folo_ui::linear_color_stop(folo_ui::hsla(0., 0., 0., 0.7), 1.),
         ))
-        .child(
-            sm(folo_ui::white(), file_name(&meta.file).to_string())
-                .font_family(crate::theme::MONO)
-                .min_w_0()
-                .ellipsis(),
+        .pair(
+            sm(folo_ui::white(), file_name(&meta.file).to_string()).mono().min_w_0().ellipsis(),
+            sm_tnum(folo_ui::hsla(0., 0., 1., 0.75), tile_caption(meta, class_names)).ellipsis(),
         )
-        .child(sm_tnum(folo_ui::hsla(0., 0., 1., 0.75), tile_caption(meta, class_names)).ellipsis())
 }
 
 fn tile_class_counts(meta: &ImageInfo) -> Vec<(u32, usize)> {

@@ -156,8 +156,7 @@ impl FoloApp {
             .flex_none()
             .px(px(12.))
             .bg(t.bg_overlay)
-            .border_b_1()
-            .border_color(t.line_subtle)
+            .rule_b(t)
             .child(prev)
             .child(next)
             .child(text(ty::SM, t.text_secondary).tnum().whitespace_nowrap().child(counter))
@@ -204,8 +203,7 @@ impl FoloApp {
             )
             .h(px(30.))
             .px(px(8.))
-            .flex()
-            .items_center()
+            .row()
             .gap(px(8.))
             .rounded(px(radius::SM))
             .cursor_pointer()
@@ -228,9 +226,7 @@ impl FoloApp {
             }))
             .child(crate::ui::class_swatch(t, class, 8.))
             .child(text(ty::SM, t.text_primary).w(px(70.)).ellipsis().child(full_name))
-            .when_some(score, |d, s| {
-                d.child(text(ty::SM, t.text_primary).tnum().w(px(32.)).child(format!("{s:.2}")))
-            })
+            .child_some(score, |s| text(ty::SM, t.text_primary).tnum().w(px(32.)).child(format!("{s:.2}")))
             .child(
                 text(ty::SM, if hot { t.text_secondary } else { t.text_tertiary })
                     .tnum()
@@ -296,8 +292,7 @@ impl FoloApp {
                 .pb(px(4.))
                 .flex()
                 .justify_between()
-                .child(overline(t, title))
-                .child(text(ty::SM, t.text_tertiary).child(meta))
+                .pair(overline(t, title), text(ty::SM, t.text_tertiary).child(meta))
         };
         if let Some(ps) = preds {
             if show_truth {
@@ -340,18 +335,14 @@ impl FoloApp {
             )
         });
         div()
-            .w(px(300.))
-            .flex_none()
-            .flex()
-            .flex_col()
+            .w_fix(300.)
+            .col()
             .bg(t.bg_overlay)
-            .border_l_1()
-            .border_color(t.line_subtle)
+            .rule_l(t)
             .child(
                 vstack(10.)
                     .p(px(16.))
-                    .border_b_1()
-                    .border_color(t.line_subtle)
+                    .rule_b(t)
                     .child({
                         let long = meta.file.chars().count() as f32 * 0.6 * ty::BASE.size > 268.;
                         self.disclose(
@@ -386,21 +377,15 @@ impl FoloApp {
                                 };
                                 d.child(badge(t, label, Tone::Neutral))
                             })
-                            .when_some(preds.map(<[ScoredBox]>::len), |d, m| {
-                                d.child(badge(
-                                    t,
-                                    counted(m as u64, "prediction", "predictions"),
-                                    Tone::Neutral,
-                                ))
+                            .child_some(preds.map(<[ScoredBox]>::len), |m| {
+                                badge(t, counted(m as u64, "prediction", "predictions"), Tone::Neutral)
                             }),
                     )
-                    .when_some(sample_line, |d, (run, how)| {
-                        d.child(
-                            vstack(6.)
-                                .child(text(ty::SM, t.text_secondary).ellipsis().child(run))
-                                .children(sample_view_seg)
-                                .child(text(ty::SM, t.text_tertiary).whitespace_normal().child(how)),
-                        )
+                    .child_some(sample_line, |(run, how)| {
+                        vstack(6.)
+                            .child(text(ty::SM, t.text_secondary).ellipsis().child(run))
+                            .children(sample_view_seg)
+                            .child(text(ty::SM, t.text_tertiary).whitespace_normal().child(how))
                     }),
             )
             .child(section_hdr(
@@ -413,8 +398,7 @@ impl FoloApp {
                     .relative()
                     .flex_shrink()
                     .min_h_0()
-                    .flex()
-                    .flex_col()
+                    .col()
                     .child(
                         div()
                             .id("insp-boxes")
@@ -424,8 +408,8 @@ impl FoloApp {
                             .track_scroll(&self.insp_list_scroll)
                             .px(px(8.))
                             .children(box_rows)
-                            .when(show_truth && preds.is_none() && meta.boxes.is_empty(), |d| {
-                                d.child(empty_note("No labels: a background image.".into()))
+                            .child_if(show_truth && preds.is_none() && meta.boxes.is_empty(), || {
+                                empty_note("No labels: a background image.".into())
                             }),
                     )
                     .children(insp_chrome),
@@ -433,14 +417,8 @@ impl FoloApp {
             .when(window.viewport_size().height < px(748.), |d| {
                 let expanded = self.inspector.as_ref().is_some_and(|i| i.shortcuts_open);
                 d.child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .px(px(12.))
-                        .py(px(8.))
-                        .border_t_1()
-                        .border_color(t.line_subtle)
-                        .child(self.button(
+                    div().flex().flex_none().pad_xy(12., 8.).border_t_1().border_color(t.line_subtle).child(
+                        self.button(
                             "insp-keys",
                             if expanded { "Hide shortcuts" } else { "Show shortcuts" },
                             Btn::Secondary,
@@ -453,13 +431,14 @@ impl FoloApp {
                                 }
                                 cx.notify();
                             }),
-                        )),
+                        ),
+                    ),
                 )
             })
-            .when(
+            .child_if(
                 window.viewport_size().height >= px(748.)
                     || self.inspector.as_ref().is_some_and(|i| i.shortcuts_open),
-                |d| d.child(inspector_key_hints(t)),
+                || inspector_key_hints(t),
             )
             .into_any_element()
     }
@@ -501,12 +480,10 @@ impl FoloApp {
             };
             div().absolute().bottom(px(40.)).left_0().right_0().flex().justify_center().child(
                 hstack(12.)
-                    .px(px(12.))
-                    .py(px(8.))
+                    .pad_xy(12., 8.)
                     .rounded(px(radius::MD))
                     .bg(t.bg_overlay)
-                    .child(text(ty::SM, t.text_secondary).child(msg))
-                    .child(retry),
+                    .pair(text(ty::SM, t.text_secondary).child(msg), retry),
             )
         });
         let bounds_cell = self.insp_view.clone();
@@ -530,8 +507,7 @@ impl FoloApp {
         div()
             .id("insp-stage")
             .relative()
-            .flex_1()
-            .min_w_0()
+            .grow()
             .bg(t.bg_inset)
             .cursor(if zoom > 1.0 {
                 folo_ui::CursorStyle::OpenHand
@@ -693,21 +669,10 @@ impl FoloApp {
 fn inspector_key_hints(t: &Theme) -> AnyElement {
     let rows: [(AnyElement, &'static str); 6] = [
         (
-            vstack(4.)
-                .child(shortcut(t, &["←", "→"]))
-                .child(shortcut(t, &["PgUp", "PgDn"]))
-                .into_any_element(),
+            vstack(4.).pair(shortcut(t, &["←", "→"]), shortcut(t, &["PgUp", "PgDn"])).into_any_element(),
             "previous / next",
         ),
-        (
-            div()
-                .flex()
-                .gap(px(4.))
-                .child(kbd(t, "Scroll"))
-                .child(shortcut(t, &["+", "−"]))
-                .into_any_element(),
-            "zoom",
-        ),
+        (div().flex_gap(4.).pair(kbd(t, "Scroll"), shortcut(t, &["+", "−"])).into_any_element(), "zoom"),
         (kbd(t, "0").into_any_element(), "fit"),
         (shortcut(t, &["B", "L"]).into_any_element(), "boxes / labels"),
         (kbd(t, "Click").into_any_element(), "zoom to label (again to fit)"),
@@ -715,14 +680,12 @@ fn inspector_key_hints(t: &Theme) -> AnyElement {
     ];
     vstack(6.)
         .p(px(12.))
-        .border_t_1()
-        .border_color(t.line_subtle)
+        .rule_t(t)
         .children(rows.into_iter().map(|(keys, what)| {
             div()
-                .flex()
-                .items_center()
-                .child(div().w(px(96.)).flex_none().flex().flex_wrap().items_center().gap(px(4.)).child(keys))
-                .child(text(ty::SM, t.text_tertiary).flex_1().min_w_0().whitespace_normal().child(what))
+                .row()
+                .child(div().w_fix(96.).row().flex_wrap().gap(px(4.)).child(keys))
+                .child(text(ty::SM, t.text_tertiary).grow().whitespace_normal().child(what))
         }))
         .into_any_element()
 }

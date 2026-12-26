@@ -3,7 +3,7 @@
 use folo_ui::prelude::FluentBuilder;
 use folo_ui::{AnyElement, Context, Div, IntoElement, ParentElement, Styled, Window, div, px};
 
-use super::{AppFn, ScreenDivExt, class_pill, field_sm, hstack, panel_col, sm, text_box, vstack};
+use super::{AppFn, class_pill, field_sm, hstack, panel_col, sm, text_box, vstack};
 use crate::api::{ApiError, LabelJob};
 use crate::app::FoloApp;
 use crate::controls::Btn;
@@ -12,20 +12,13 @@ use crate::theme::{Theme, radius};
 use crate::ui::*;
 
 fn inline_error(t: &Theme, e: &ApiError) -> Div {
-    div()
-        .flex()
-        .items_start()
-        .gap(px(8.))
-        .p(px(10.))
-        .rounded(px(radius::MD))
-        .bg(t.danger_muted)
-        .child(icon("icons/circle-alert.svg", 14., t.danger_solid))
-        .child(
-            vstack(2.)
-                .min_w_0()
-                .child(sm(t.danger_text, e.message.clone()).wrap())
-                .when_some(e.hint.clone(), |d, h| d.child(sm(t.text_secondary, h).wrap())),
-        )
+    div().top_row(8.).p(px(10.)).rounded(px(radius::MD)).bg(t.danger_muted).pair(
+        icon("icons/circle-alert.svg", 14., t.danger_solid),
+        vstack(2.)
+            .min_w_0()
+            .child(sm(t.danger_text, e.message.clone()).wrap())
+            .child_some(e.hint.clone(), |h| sm(t.text_secondary, h).wrap()),
+    )
 }
 
 impl FoloApp {
@@ -41,7 +34,7 @@ impl FoloApp {
         let path_el = text_box(t, self, input, true, 34., window, cx).w_full();
         let browse =
             self.kit(window, cx).sec(browse_key, "Browse…", Some("icons/folder-open.svg"), on_browse);
-        hstack(8.).child(div().grow().child(path_el)).child(browse)
+        hstack(8.).pair(flex_cell(path_el), browse)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -76,14 +69,13 @@ impl FoloApp {
             .justify_end()
             .gap(px(8.))
             .when(!compact && actions_pt > 0., |d| d.items_center().pt(px(actions_pt)))
-            .child(cancel)
-            .child(submit);
+            .pair(cancel, submit);
         let header = panel_header(t, title);
         let fields = body.p(px(16.)).children(err.map(|e| inline_error(t, e)));
         if compact {
-            panel_col(t).child(header.child(actions)).child(fields).into_any_element()
+            panel_col(t).pair(header.child(actions), fields).into_any_element()
         } else {
-            panel_col(t).child(header).child(fields.child(actions)).into_any_element()
+            panel_col(t).pair(header, fields.child(actions)).into_any_element()
         }
     }
 
@@ -117,11 +109,11 @@ impl FoloApp {
             .flex()
             .flex_wrap()
             .gap(px(12.))
-            .child(field_sm(t, "Name", name_el).flex_1().min_w(px(200.)))
-            .child(field_sm(t, "Classes (comma-separated)", classes_el).flex_1().min_w(px(260.)));
+            .child(field_sm(t, "Name", name_el).grow_from(200.))
+            .child(field_sm(t, "Classes (comma-separated)", classes_el).grow_from(260.));
         let mut below = None;
         let fields = if compact {
-            fields.child(instructions.flex_1().min_w(px(260.)))
+            fields.child(instructions.grow_from(260.))
         } else {
             below = Some(instructions);
             fields
@@ -129,28 +121,18 @@ impl FoloApp {
         let protected = form.editing.as_ref().is_some_and(|j| self.label_job_has_boxes(&j.id));
         let body = vstack(12.)
             .child(fields)
-            .when(!classes_preview.is_empty() || protected, |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .flex_wrap()
-                        .gap(px(6.))
-                        .children(
-                            classes_preview.iter().enumerate().take(16).map(|(i, c)| class_pill(t, i, c)),
-                        )
-                        .when(protected, |d| {
-                            d.child(
-                                sm(
-                                    t.text_secondary,
-                                    "Keep class positions. Rename in place or append classes.",
-                                )
-                                .wrap(),
-                            )
-                        }),
-                )
+            .child_if(!classes_preview.is_empty() || protected, || {
+                div()
+                    .row()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .children(classes_preview.iter().enumerate().take(16).map(|(i, c)| class_pill(t, i, c)))
+                    .child_if(protected, || {
+                        sm(t.text_secondary, "Keep class positions. Rename in place or append classes.")
+                            .wrap()
+                    })
             })
-            .when_some(folder, |d, folder| d.child(field_sm(t, "Source folder (optional)", folder)))
+            .child_some(folder, |folder| field_sm(t, "Source folder (optional)", folder))
             .children(below);
         self.label_form_card(
             t,
@@ -188,15 +170,14 @@ impl FoloApp {
             window,
             cx,
         );
-        let body = vstack(10.)
-            .child(
-                sm(
-                    t.text_tertiary,
-                    "Images in the folder on the server's machine are read in place, not copied.",
-                )
-                .wrap(),
+        let body = vstack(10.).pair(
+            sm(
+                t.text_tertiary,
+                "Images in the folder on the server's machine are read in place, not copied.",
             )
-            .child(folder);
+            .wrap(),
+            folder,
+        );
         self.label_form_card(
             t,
             "Add images from folder",
@@ -239,17 +220,13 @@ impl FoloApp {
                     cx.notify();
                 }
             });
-        let body = vstack(12.)
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_end()
-                    .gap(px(16.))
-                    .child(field_sm(t, "Dataset name", name_el).flex_1().min_w(px(220.)))
-                    .child(field_sm(t, "Validation split", val_seg)),
-            )
-            .child(sm(t.text_secondary, summary).wrap());
+        let body = vstack(12.).pair(
+            div().flex().flex_wrap().items_end().gap(px(16.)).pair(
+                field_sm(t, "Dataset name", name_el).grow_from(220.),
+                field_sm(t, "Validation split", val_seg),
+            ),
+            sm(t.text_secondary, summary).wrap(),
+        );
         self.label_form_card(
             t,
             "Export as YOLO dataset",

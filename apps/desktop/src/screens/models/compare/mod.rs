@@ -14,9 +14,7 @@ use folo_ui::{
     AnyElement, Context, Div, FontWeight, IntoElement, ParentElement, SharedString, Styled, Window, div, px,
 };
 
-use super::{
-    ModelDivExt, arch_badge, col, fmt_pair, panel_col, row, row_rule, sm, sm_tnum, sm_wrap, wrap_row,
-};
+use super::{arch_badge, col, fmt_pair, panel_col, row, row_rule, sm, sm_tnum, sm_wrap, wrap_row};
 use crate::api::{Head, Model};
 use crate::app::{FoloApp, Route, act, export_default_dir, picked_save};
 use crate::arch::ModelArch;
@@ -80,7 +78,7 @@ fn score_bar(t: &Theme, slot: usize, value: Option<f32>, count: usize, lead: f32
         (3, false) => 54.,
         _ => return None,
     };
-    Some(div().w_fix(width).child(progress(t, value?, t.chart_series[slot], 4.)))
+    Some(fixed_cell(width, progress(t, value?, t.chart_series[slot], 4.)))
 }
 
 fn compare_table_head(
@@ -90,18 +88,18 @@ fn compare_table_head(
     primary_names: bool,
     chosen: &[Model],
 ) -> Div {
-    let mut head = row_rule(t, 12.).py(px(10.)).child(div().w_fix(lead_w).child(caption(t, lead_label)));
+    let mut head = row_rule(t, 12.).py(px(10.)).child(fixed_cell(lead_w, caption(t, lead_label)));
     for (slot, m) in chosen.iter().enumerate() {
         head = head.child(
             row(6.)
-                .grow_min0()
+                .grow()
                 .justify_end()
                 .child(
                     sm(if primary_names { t.text_primary } else { t.text_secondary }, m.name.clone())
-                        .when(primary_names, ModelDivExt::med)
+                        .when(primary_names, LayoutExt::med)
                         .ellipsis(),
                 )
-                .when(slot == 0, |d| d.child(badge(t, "base", Tone::Accent))),
+                .child_if(slot == 0, || badge(t, "base", Tone::Accent)),
         );
     }
     head
@@ -338,23 +336,19 @@ impl FoloApp {
                 .pad_xy(14., 10.)
                 .surface_box(t.warning_muted, t.warning_muted, radius::MD)
                 .child(icon("icons/triangle-alert.svg", 14., t.warning_solid))
-                .child(sm_wrap(t.warning_text, comparison.warnings.join(" ")).grow_min0())
+                .child(sm_wrap(t.warning_text, comparison.warnings.join(" ")).grow())
         });
         let retry = partial.then(|| {
-            row(12.)
-                .child(
-                    sm_wrap(
-                        t.text_secondary,
-                        "Run or dataset details are unavailable. Check the score sources.",
-                    )
-                    .grow_min0(),
-                )
-                .child(self.mctx(window, cx).sec(
+            row(12.).pair(
+                sm_wrap(t.text_secondary, "Run or dataset details are unavailable. Check the score sources.")
+                    .grow(),
+                self.mctx(window, cx).sec(
                     "model-cmp-retry",
                     "Retry",
                     Some("icons/refresh-cw.svg"),
                     |app, _, cx| app.retry_all(cx),
-                ))
+                ),
+            )
         });
         self.page_frame(
             &t,
@@ -482,8 +476,8 @@ impl FoloApp {
                     .pad_xy(10., 6.)
                     .surface_box(t.bg_raised, if is_base { t.accent_line } else { t.line_subtle }, radius::MD)
                     .child(picker)
-                    .when(chosen.len() == 2, |d| d.child(arch_badge(t, arch)))
-                    .when(is_base, |d| d.child(badge(t, "Baseline", Tone::Accent)))
+                    .child_if(chosen.len() == 2, || arch_badge(t, arch))
+                    .child_if(is_base, || badge(t, "Baseline", Tone::Accent))
                     .children(base_btn)
                     .child(open_btn)
                     .children(rm_btn),
@@ -533,9 +527,9 @@ impl FoloApp {
             let mut r = row_rule(t, 12.)
                 .min_h(px(36.))
                 .py(px(6.))
-                .child(div().w_fix(lead_w).child(sm(t.text_secondary, label)));
+                .child(fixed_cell(lead_w, sm(t.text_secondary, label)));
             for cell in cells {
-                r = r.child(div().grow_min0().flex().items_center().justify_end().child(cell));
+                r = r.child(div().grow().row().justify_end().child(cell));
             }
             r
         };
@@ -644,13 +638,12 @@ impl FoloApp {
         let header = panel_header(t, "Per-class AP").child(selector);
         let mut p = panel_col(t)
             .overflow_hidden()
-            .child(header)
-            .child(compare_table_head(t, lead_w, "Class", false, chosen));
+            .pair(header, compare_table_head(t, lead_w, "Class", false, chosen));
         let mut source =
-            row_rule(t, 12.).py(px(8.)).child(div().w_fix(lead_w).child(sm(t.text_secondary, "Evaluation")));
+            row_rule(t, 12.).py(px(8.)).child(fixed_cell(lead_w, sm(t.text_secondary, "Evaluation")));
         for (slot, m) in chosen.iter().enumerate() {
             let failed = self.model_compare.reply(&m.id).is_some_and(|l| l.error().is_some());
-            let mut cell = col(4.).grow_min0().items_end().child(sm_wrap(
+            let mut cell = col(4.).grow().items_end().child(sm_wrap(
                 if failed { t.warning_text } else { t.text_secondary },
                 comparison.current[slot].clone(),
             ));
@@ -696,7 +689,7 @@ impl FoloApp {
             let mut r = row_rule(t, 12.)
                 .min_h(px(34.))
                 .py(px(6.))
-                .child(div().w_fix(lead_w).child(sm_wrap(t.text_primary, pc.name.clone())));
+                .child(fixed_cell(lead_w, sm_wrap(t.text_primary, pc.name.clone())));
             let pick = |(avg, half): (f32, f32)| if ap50 { half } else { avg };
             let base = pc.cells[0].map(pick);
             for (i, cell) in pc.cells.iter().enumerate() {
@@ -719,9 +712,8 @@ impl FoloApp {
                     .or_else(|| missing_delta(t, i));
                 r = r.child(
                     div()
-                        .grow_min0()
-                        .flex()
-                        .items_center()
+                        .grow()
+                        .row()
                         .justify_end()
                         .gap(px(8.))
                         .children(score_bar(t, i, score, chosen.len(), lead_w))

@@ -6,7 +6,7 @@ use folo_ui::{
     SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 
-use super::{ScreenDivExt, cls_name, col, hstack, sm, sync_disabled_focus, vstack, xs, xs_tnum};
+use super::{cls_name, col, hstack, sm, sync_disabled_focus, vstack, xs, xs_tnum};
 use crate::api::{BBox, LabelImage, LabelImageStatus, LabelJob};
 use crate::app::FoloApp;
 use crate::controls::Btn;
@@ -139,7 +139,7 @@ impl FoloApp {
                         .active(|s| s.bg(t.bg_active))
                         .child(class_swatch(t, ci as u32, 8.))
                         .child(sm(t.text_primary, name.clone()).grow().ellipsis())
-                        .when(on, |d| d.child(icon("icons/check.svg", 14., t.text_primary)))
+                        .child_if(on, || icon("icons/check.svg", 14., t.text_primary))
                         .child(kbd(t, (ci + 1).to_string()))
                         .tooltip(super::tip0(name.clone()));
                     ui.bind_any(row, &key, radius::SM, move |this, _, cx| {
@@ -177,39 +177,24 @@ impl FoloApp {
                     .flex_none()
                     .p(px(8.))
                     .rule_t(t)
-                    .child(overline(t, heading).flex_none())
-                    .child(div().flex_1().min_w_0().child(picker_body));
+                    .pair(overline(t, heading).flex_none(), flex_cell(picker_body));
             }
-            vstack(6.)
-                .flex_none()
-                .p(px(8.))
-                .rule_t(t)
-                .child(hstack(6.).justify_between().child(overline(t, heading)).children(active_key_badge))
-                .child(picker_body)
+            vstack(6.).flex_none().p(px(8.)).rule_t(t).pair(
+                hstack(6.).justify_between().child(overline(t, heading)).children(active_key_badge),
+                picker_body,
+            )
         });
 
         col()
             .size_full()
-            .rounded(px(radius::MD))
-            .bg(t.bg_raised)
-            .border_1()
-            .border_color(t.line_subtle)
+            .surface_box(t.bg_raised, t.line_subtle, radius::MD)
             .overflow_hidden()
             .child(
-                div()
-                    .px(px(10.))
-                    .h(px(40.))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .rule_b(t)
-                    .child(
-                        hstack(6.)
-                            .child(overline(t, "Boxes"))
-                            .child(xs_tnum(t.text_tertiary, draft_boxes.len().to_string())),
-                    )
-                    .child(add_box),
+                div().px(px(10.)).h(px(40.)).flex_none().row().justify_between().rule_b(t).pair(
+                    hstack(6.)
+                        .pair(overline(t, "Boxes"), xs_tnum(t.text_tertiary, draft_boxes.len().to_string())),
+                    add_box,
+                ),
             )
             .child(
                 vstack(2.)
@@ -219,19 +204,17 @@ impl FoloApp {
                     .overflow_y_scroll()
                     .track_scroll(&self.label.boxes_scroll)
                     .p(px(6.))
-                    .when(rows.is_empty(), |d| {
-                        d.child(
-                            div().p(px(12.)).child(
-                                xs(
-                                    t.text_tertiary,
-                                    if active.status == LabelImageStatus::Labeled {
-                                        "No boxes. Drag on the image to draw one."
-                                    } else {
-                                        "Not labeled yet. Drag on the image to draw a box, or run an agent."
-                                    },
-                                )
-                                .wrap(),
-                            ),
+                    .child_if(rows.is_empty(), || {
+                        div().p(px(12.)).child(
+                            xs(
+                                t.text_tertiary,
+                                if active.status == LabelImageStatus::Labeled {
+                                    "No boxes. Drag on the image to draw one."
+                                } else {
+                                    "Not labeled yet. Drag on the image to draw a box, or run an agent."
+                                },
+                            )
+                            .wrap(),
                         )
                     })
                     .children(rows),

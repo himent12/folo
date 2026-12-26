@@ -8,7 +8,7 @@ use folo_ui::{
 };
 
 use super::list::names_summary;
-use super::{ClickBgExt, ScreenDivExt, hstack, row, sm, sm_tnum, tip0, vstack};
+use super::{ClickBgExt, hstack, row, sm, sm_tnum, tip0, vstack};
 use crate::api::{Dataset, SplitsExt};
 use crate::app::FoloApp;
 use crate::theme::{Theme, theme, ty};
@@ -41,7 +41,7 @@ impl FoloApp {
             .gap(px(2.))
             .child(div().h_full().w(folo_ui::relative(ds.splits.train as f32 / total)).bg(split_c[0]))
             .child(div().h_full().w(folo_ui::relative(ds.splits.val as f32 / total)).bg(split_c[1]))
-            .when(ds.splits.test > 0, |d| d.child(div().h_full().flex_1().bg(split_c[2])));
+            .child_if(ds.splits.test > 0, || div().h_full().flex_1().bg(split_c[2]));
         let legend = row(10.).children(
             [
                 ("train", ds.splits.train, split_c[0]),
@@ -51,7 +51,7 @@ impl FoloApp {
             .into_iter()
             .filter(|x| x.1 > 0)
             .map(|(n, c, col)| {
-                hstack(5.).child(swatch(col, 6.)).child(kpi_note(&t).child(format!("{n} {}", int(c))))
+                hstack(5.).pair(swatch(col, 6.), kpi_note(&t).child(format!("{n} {}", int(c))))
             }),
         );
         let boxes = s.map_or(0, |s| s.boxes);
@@ -116,26 +116,16 @@ impl FoloApp {
         let broken_body = if broken > 0 {
             vstack(6.)
                 .min_w_0()
-                .child(
-                    hstack(4.)
-                        .min_w_0()
-                        .child(div().flex_none().child(icon(
-                            "icons/triangle-alert.svg",
-                            12.,
-                            t.warning_solid,
-                        )))
-                        .child(sm(t.warning_text, "Broken labels").med().min_w_0().ellipsis()),
+                .pair(
+                    hstack(4.).min_w_0().pair(
+                        unshrunk(icon("icons/triangle-alert.svg", 12., t.warning_solid)),
+                        sm(t.warning_text, "Broken labels").med().min_w_0().ellipsis(),
+                    ),
+                    metric(&t, broken.to_string(), "", step, ty::SM),
                 )
-                .child(metric(&t, broken.to_string(), "", step, ty::SM))
-                .when_some(
+                .child_some(
                     self.store.issues.get(&ds.id).and_then(|l| l.ready()).filter(|c| c.error + c.warning > 0),
-                    |d, c| {
-                        d.child(
-                            vstack(2.)
-                                .child(sm(t.text_secondary, "All file checks"))
-                                .child(severity_detail(&t, c)),
-                        )
-                    },
+                    |c| vstack(2.).pair(sm(t.text_secondary, "All file checks"), severity_detail(&t, c)),
                 )
                 .child(copy_cmd(&t, if narrow_strip { "Copy check" } else { "Copy check command" }))
         } else {
@@ -159,10 +149,10 @@ impl FoloApp {
 
         panel(&t)
             .flex()
-            .child(div().flex_none().w(px(img_w)).px(px(tile_px)).py(px(pad)).child(stat(
+            .child(div().flex_none().w(px(img_w)).pad_xy(tile_px, pad).child(stat(
                 "Images",
                 int(ds.splits.total()),
-                Some(vstack(6.).child(detail_line(split_bar)).child(legend)),
+                Some(vstack(6.).pair(detail_line(split_bar), legend)),
             )))
             .child(vline(&t))
             .child(tile(stat(
@@ -211,22 +201,19 @@ fn check_command(path: &str) -> (String, String) {
 fn severity_detail(t: &Theme, c: &crate::api::IssueCounts) -> Div {
     let n = |k: u64, one: &str, many: &str| format!("{k} {}", if k == 1 { one } else { many });
     div()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap_x(px(4.))
-        .gap_y(px(2.))
+        .wrap_gaps(4., 2.)
         .min_w_0()
-        .when(c.error > 0, |d| d.child(sm_tnum(t.danger_text, n(c.error, "error", "errors")).nw()))
-        .when(c.error > 0 && c.warning > 0, |d| d.child(sm(t.text_tertiary, "·")))
-        .when(c.warning > 0, |d| d.child(sm_tnum(t.warning_text, n(c.warning, "warning", "warnings")).nw()))
+        .child_if(c.error > 0, || sm_tnum(t.danger_text, n(c.error, "error", "errors")).nw())
+        .child_if(c.error > 0 && c.warning > 0, || sm(t.text_tertiary, "·"))
+        .child_if(c.warning > 0, || sm_tnum(t.warning_text, n(c.warning, "warning", "warnings")).nw())
 }
 
 fn copy_cmd(t: &Theme, label: &'static str) -> Div {
-    hstack(4.)
-        .min_w_0()
-        .child(sm(t.text_secondary, label).min_w_0().ellipsis())
-        .child(div().flex_none().child(icon("icons/copy.svg", 12., t.text_secondary)))
+    hstack(4.).min_w_0().child(sm(t.text_secondary, label).min_w_0().ellipsis()).child(unshrunk(icon(
+        "icons/copy.svg",
+        12.,
+        t.text_secondary,
+    )))
 }
 
 #[cfg(test)]

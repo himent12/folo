@@ -12,8 +12,7 @@ use folo_ui::{
 };
 
 use super::{
-    BtnState, PlayDivExt, between, card_box, col, hover_bg, label_med, muted_wrap, row, surface, tnum_xs,
-    wrap_row,
+    BtnState, between, card_box, col, hover_bg, label_med, muted_wrap, row, surface, tnum_xs, wrap_row,
 };
 use crate::api::{
     EffectiveInference, InferencePreset, InferenceProfileReport, InferenceProfileRequest, InferenceTask,
@@ -23,7 +22,7 @@ use crate::app::{FoloApp, set_input};
 use crate::controls::{Btn, tip};
 use crate::store::Load;
 use crate::theme::{Theme, radius, theme, ty};
-use crate::ui::{StyledExt, Tone, badge, icon, text};
+use crate::ui::{ChildExt, LayoutExt, StyledExt, Tone, badge, flex_cell, icon, text};
 
 const QUICK_BUDGETS: [(&str, &str); 3] = [("16.7 ms", "16.7"), ("33.3 ms", "33.3"), ("100 ms", "100")];
 
@@ -172,12 +171,10 @@ fn render_effective_card(t: &Theme, eff: &EffectiveInference) -> AnyElement {
     let summary = format_effective_summary(eff);
     col(0.)
         .child(text(ty::XS, t.text_primary).tnum().whitespace_normal().child(summary))
-        .when(!eff.overrides.is_empty(), |d| {
-            d.child(
-                text(ty::XS, t.text_tertiary)
-                    .whitespace_normal()
-                    .child(format!("Overrides: {}", eff.overrides.join(", "))),
-            )
+        .child_if(!eff.overrides.is_empty(), || {
+            text(ty::XS, t.text_tertiary)
+                .whitespace_normal()
+                .child(format!("Overrides: {}", eff.overrides.join(", ")))
         })
         .children(
             eff.notes
@@ -394,8 +391,7 @@ impl FoloApp {
             )
             .id(SharedString::from(key.clone()))
             .pad_xy(8., 5.)
-            .flex()
-            .items_center()
+            .row()
             .gap(px(6.)),
         )
         .tooltip(tip(
@@ -410,11 +406,11 @@ impl FoloApp {
         ))
         .child(
             row(4.)
-                .grow_min0()
+                .grow()
                 .child(text(ty::SM, t.text_primary).med().child(preset.label()))
-                .when(is_rec && !over, |d| d.child(badge(t, "Rec", Tone::Success)))
-                .when(over, |d| d.child(badge(t, "Fastest (over)", Tone::Warning)))
-                .when(is_active && !is_rec, |d| d.child(badge(t, "Override", Tone::Warning))),
+                .child_if(is_rec && !over, || badge(t, "Rec", Tone::Success))
+                .child_if(over, || badge(t, "Fastest (over)", Tone::Warning))
+                .child_if(is_active && !is_rec, || badge(t, "Override", Tone::Warning)),
         )
         .child(tnum_xs(t.text_primary, format!("{:.2} ms", entry.median_ms)))
         .child(tnum_xs(t.text_tertiary, format!("p90 {:.2}", entry.p90_ms)))
@@ -454,12 +450,14 @@ impl FoloApp {
         let toggle_el = hover_bg(&t, row(4.).id("play-profile-toggle").h(px(22.)).px(px(4.)))
             .accessible("Auto-profile latency budget", AccessibleRole::Toggle { on: expanded })
             .when_some(eff_tip, |d, summary| d.tooltip(tip(summary, None)))
-            .child(icon(
-                if expanded { "icons/chevron-down.svg" } else { "icons/chevron-right.svg" },
-                11.,
-                t.text_tertiary,
-            ))
-            .child(text(ty::XS, t.text_secondary).child("Auto-profile"))
+            .pair(
+                icon(
+                    if expanded { "icons/chevron-down.svg" } else { "icons/chevron-right.svg" },
+                    11.,
+                    t.text_tertiary,
+                ),
+                text(ty::XS, t.text_secondary).child("Auto-profile"),
+            )
             .children(rec_badge);
         let toggle =
             self.play_ctx(window, cx).bind(toggle_el, "play-profile-toggle", radius::SM, |app, _, cx| {
@@ -589,24 +587,18 @@ impl FoloApp {
             col(6.)
                 .pt(px(4.))
                 .rule_t(&t)
-                .child(row(6.).items_center().child(div().grow_min0().child(budget_input)).child(action_btn))
-                .child(chips)
-                .when_some(prof_unavail, |d, why| {
-                    d.child(text(ty::XS, t.warning_text).whitespace_normal().child(why))
-                })
-                .when_some(self.play_profile.input_error.clone(), |d, msg| {
-                    d.child(text(ty::XS, t.danger_text).whitespace_normal().child(msg))
+                .pair(row(6.).pair(flex_cell(budget_input), action_btn), chips)
+                .child_some(prof_unavail, |why| text(ty::XS, t.warning_text).whitespace_normal().child(why))
+                .child_some(self.play_profile.input_error.clone(), |msg| {
+                    text(ty::XS, t.danger_text).whitespace_normal().child(msg)
                 })
                 .children(report_box)
         });
 
         col(4.)
-            .child(between(6.).items_center().child(label_med(&t, "Preset")).child(toggle))
-            .child(preset_seg)
+            .pair(between(6.).pair(label_med(&t, "Preset"), toggle), preset_seg)
             .children(eff_card)
-            .when_some(presets_reason, |d, why| {
-                d.child(text(ty::XS, t.warning_text).whitespace_normal().child(why))
-            })
+            .child_some(presets_reason, |why| text(ty::XS, t.warning_text).whitespace_normal().child(why))
             .children(profiler_body)
             .into_any_element()
     }

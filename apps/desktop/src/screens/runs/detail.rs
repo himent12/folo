@@ -6,8 +6,8 @@ use folo_ui::prelude::FluentBuilder;
 use folo_ui::{AnyElement, Context, InteractiveElement, IntoElement, ParentElement, Styled, Window, div, px};
 
 use super::{
-    RunDivExt, delta_color, duration_of, flex_panel, fmt_optimizer_name, head_label, hstack, mono_sm,
-    mosaic_label, precision_label, tnum_sm, two_col, vstack,
+    delta_color, duration_of, flex_panel, fmt_optimizer_name, head_label, hstack, mono_sm, mosaic_label,
+    precision_label, tnum_sm, two_col, vstack,
 };
 use crate::api::{Head, QueueAction, Run, RunExt, RunStatus, time};
 use crate::app::{DeleteTarget, FoloApp, Route};
@@ -251,41 +251,22 @@ impl FoloApp {
 
         let spot_badge = r.cloud.as_ref().and_then(|c| self.run_spot_recovery(&r, c).header_badge());
         let title = hstack(12.)
-            .w_full()
-            .min_w_0()
+            .full_min0()
             .child(text(ty::X2XL, t.text_primary).min_w_0().ellipsis().child(r.name.clone()))
-            .child(div().flex_none().child(status_badge(
-                &t,
-                &r,
-                &format!("hdr-{}", r.id),
-                self.store.run_is_stale(&r),
-            )))
-            .when_some(spot_badge, |d, (ic, label, tone)| {
-                d.child(div().flex_none().child(badge_icon(&t, ic, label, tone)))
+            .child(unshrunk(status_badge(&t, &r, &format!("hdr-{}", r.id), self.store.run_is_stale(&r))))
+            .child_some(spot_badge, |(ic, label, tone)| unshrunk(badge_icon(&t, ic, label, tone)))
+            .child_if(r.cloud.as_ref().is_some_and(|c| c.unanswered_since.is_some()), || {
+                unshrunk(badge_icon(&t, "icons/wifi-off.svg", "Worker not answering", Tone::Warning))
             })
-            .when(r.cloud.as_ref().is_some_and(|c| c.unanswered_since.is_some()), |d| {
-                d.child(div().flex_none().child(badge_icon(
-                    &t,
-                    "icons/wifi-off.svg",
-                    "Worker not answering",
-                    Tone::Warning,
-                )))
-            })
-            .when(r.config.head == Head::O2o, |d| {
-                d.child(div().flex_none().child(self.help_icon(
-                    "run-head-help",
-                    FoloApp::E2E_HELP,
-                    window,
-                    cx,
-                )))
+            .child_if(r.config.head == Head::O2o, || {
+                unshrunk(self.help_icon("run-head-help", FoloApp::E2E_HELP, window, cx))
             });
         // On compact completed runs, preserve the run name and primary action.
         // Keep secondary commands in a separate row with their normal tab order.
         let header = if self.content_width(window) < 1136. && actions.len() >= 4 {
             let primary = actions.pop().into_iter().collect();
             vstack(4.)
-                .child(detail_header(&t, title, subtitle, primary))
-                .child(hstack(8.).flex_wrap().children(actions))
+                .pair(detail_header(&t, title, subtitle, primary), hstack(8.).flex_wrap().children(actions))
         } else {
             detail_header(&t, title, subtitle, actions)
         };
@@ -378,7 +359,7 @@ impl FoloApp {
         let ckpt_cli = self.run_checkpoint_cli_panel(&r, window, cx);
         let logs = self.logs_panel(&r, !stack, ckpt_cli.is_some(), window, cx);
         let logs_col = match ckpt_cli {
-            Some(cli) => vstack(16.).grow_min0().child(logs).child(cli).into_any_element(),
+            Some(cli) => vstack(16.).grow().pair(logs, cli).into_any_element(),
             None => logs,
         };
         let config = self.config_panel(&r, &ds_name, window, cx);
@@ -418,14 +399,13 @@ impl FoloApp {
             "See the log below for details.".into()
         };
         div()
-            .flex()
-            .gap(px(12.))
+            .flex_gap(12.)
             .pad_xy(14., if short { 10. } else { 14. })
             .surface_box(t.danger_muted, crate::theme::alpha(t.danger_solid, 0.35), radius::LG)
             .child(icon("icons/circle-x.svg", 18., t.danger_solid))
             .child(
                 vstack(4.)
-                    .grow_min0()
+                    .grow()
                     .child(
                         hstack(8.)
                             .justify_between()
@@ -436,19 +416,17 @@ impl FoloApp {
                             )
                             .children(details),
                     )
-                    .when(oom, |d| d.child(text(ty::SM, t.text_secondary).child(hint.clone())))
+                    .child_if(oom, || text(ty::SM, t.text_secondary).child(hint.clone()))
                     .when(!oom || expanded, |d| {
-                        d.when_some(r.error.as_ref(), |d, msg| {
-                            d.child(
-                                div()
-                                    .font_family(crate::theme::MONO)
-                                    .text_size(px(ty::SM.size))
-                                    .text_color(t.danger_text)
-                                    .child(msg.clone()),
-                            )
+                        d.child_some(r.error.as_ref(), |msg| {
+                            div()
+                                .mono()
+                                .text_size(px(ty::SM.size))
+                                .text_color(t.danger_text)
+                                .child(msg.clone())
                         })
                     })
-                    .when(!oom, |d| d.child(text(ty::SM, t.text_secondary).child(hint))),
+                    .child_if(!oom, || text(ty::SM, t.text_secondary).child(hint)),
             )
             .into_any_element()
     }
@@ -476,11 +454,10 @@ impl FoloApp {
                 let (s, dir) = score_delta(l.val.map50_95 - p);
                 let best = r.best.as_ref().map_or(String::new(), |b| format!("· best {}", f3(b.map50_95)));
                 Some(
-                    div()
-                        .flex()
-                        .gap(px(4.))
-                        .child(tnum_sm(delta_color(&t, dir), format!("{s} vs last")))
-                        .child(kpi_note(&t).child(best)),
+                    div().flex_gap(4.).pair(
+                        tnum_sm(delta_color(&t, dir), format!("{s} vs last")),
+                        kpi_note(&t).child(best),
+                    ),
                 )
             }
             _ => None,
@@ -603,7 +580,7 @@ impl FoloApp {
         ];
         let tile = |content: folo_ui::Div| {
             div()
-                .grow_min0()
+                .grow()
                 .pad_xy(16., if compact { 8. } else { 12. })
                 .child(content.when(compact, |d| d.gap(px(2.))))
         };
@@ -662,7 +639,7 @@ impl FoloApp {
         let arch_el = hstack(6.)
             .justify_end()
             .child(mv(arch.as_str().into()))
-            .when(arch.is_v2(), |d| d.child(badge(&t, "v2", Tone::Accent)))
+            .child_if(arch.is_v2(), || badge(&t, "v2", Tone::Accent))
             .into_any_element();
         let weights = c.weights.as_deref().map_or("none".into(), |w| self.model_name_or_id(w));
         let lr0 = r.resolved.as_ref().map_or(c.lr0 as f64, |s| s.lr0);
@@ -714,41 +691,40 @@ impl FoloApp {
             )
         });
         let column = |items: Vec<(&str, AnyElement)>| {
-            div().col().grow_min0().children(items.into_iter().map(|(k, v)| kv(&t, k, v)))
+            div().col().grow().children(items.into_iter().map(|(k, v)| kv(&t, k, v)))
         };
         // The config panel occupies a full row below the logs when the two panels stack.
         // Keep the run inputs together on the left, with optimization and augmentation at right.
         let columns = if window.viewport_size().width < px(1120.) && self.content_width(window) >= 760. {
             let rest = rows.split_off(9);
-            div().flex().gap(px(32.)).child(column(rows)).child(column(rest))
+            div().flex_gap(32.).pair(column(rows), column(rest))
         } else {
             div().flex().child(column(rows))
         };
         flex_panel(&t)
-            .child(
+            .pair(
                 panel_header(&t, "Config").child(
                     hstack(12.)
                         .child(mono_sm(t.text_tertiary, r.id.clone()).min_w_0().ellipsis())
                         .children(copy_cli),
                 ),
+                columns.pad_xy(16., 8.),
             )
-            .child(columns.pad_xy(16., 8.))
             .into_any_element()
     }
 }
 
 fn notice_panel(t: &Theme, icon_path: &'static str, title: String, detail: String) -> AnyElement {
     panel(t)
-        .flex()
-        .items_center()
+        .row()
         .gap(px(12.))
         .pad_xy(16., 14.)
-        .child(icon(icon_path, 18., t.text_secondary))
-        .child(
-            vstack(2.)
-                .grow_min0()
-                .child(text(ty::BASE, t.text_primary).med().child(title))
-                .child(text(ty::SM, t.text_secondary).child(detail)),
+        .pair(
+            icon(icon_path, 18., t.text_secondary),
+            vstack(2.).grow().pair(
+                text(ty::BASE, t.text_primary).med().child(title),
+                text(ty::SM, t.text_secondary).child(detail),
+            ),
         )
         .into_any_element()
 }

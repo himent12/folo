@@ -46,7 +46,7 @@ fn bar_track(t: &Theme, val: Option<f32>, c: Hsla) -> Div {
     grow().child(progress(t, val.unwrap_or(0.), if val.is_some() { c } else { t.line_subtle }, 5.))
 }
 fn bar_group_row(label: impl IntoElement, bars: impl IntoIterator<Item = Div>) -> Div {
-    div().flex().items_start().gap(px(12.)).child(label).child(vstack(4.).flex_1().min_w_0().children(bars))
+    div().top_row(12.).pair(label, vstack(4.).grow().children(bars))
 }
 fn finite_vals(shown: &[BenchEntry], f: impl Fn(&BenchEntry) -> Option<f32>) -> Vec<Option<f32>> {
     shown.iter().map(|e| f(e).filter(|v| v.is_finite())).collect()
@@ -112,9 +112,13 @@ impl FoloApp {
                     b.name
                 )
             };
-            let body = vstack(16.).child(chips_bar).child(panel(&t).child(
-                empty_state(&t, "icons/git-compare-arrows.svg", title, &desc, Tone::Neutral).child(back_btn),
-            ));
+            let body = vstack(16.).pair(
+                chips_bar,
+                panel(&t).child(
+                    empty_state(&t, "icons/git-compare-arrows.svg", title, &desc, Tone::Neutral)
+                        .child(back_btn),
+                ),
+            );
             return self.page_frame(&t, header, body, cx);
         }
 
@@ -173,29 +177,20 @@ impl FoloApp {
             );
             bar = bar.child(
                 hstack(8.)
-                    .px(px(10.))
-                    .py(px(6.))
-                    .rounded(px(radius::MD))
-                    .bg(t.bg_panel)
-                    .border_1()
-                    .border_color(if is_base { t.accent_line } else { t.line_default })
+                    .pad_xy(10., 6.)
+                    .surface_box(t.bg_panel, if is_base { t.accent_line } else { t.line_default }, radius::MD)
                     .child(slot_swatch(self.entry_color(&t, b, e)))
-                    .child(
-                        sm(t.text_primary, e.name.clone())
-                            .font_weight(FontWeight::MEDIUM)
-                            .max_w(px(180.))
-                            .ellipsis(),
-                    )
+                    .child(sm(t.text_primary, e.name.clone()).med().max_w(px(180.)).ellipsis())
                     .child(sm_tnum(
                         t.text_secondary,
                         e.score.as_ref().map_or("–".into(), |s| score_text(s.total)),
                     ))
-                    .when(is_base, |d| d.child(badge(&t, "baseline", Tone::Accent)))
-                    .when(e.score.as_ref().is_some_and(|s| s.partial), |d| {
-                        d.child(badge(&t, "partial", Tone::Neutral))
+                    .child_if(is_base, || badge(&t, "baseline", Tone::Accent))
+                    .child_if(e.score.as_ref().is_some_and(|s| s.partial), || {
+                        badge(&t, "partial", Tone::Neutral)
                     })
-                    .when(e.fingerprint != b.fingerprint, |d| d.child(badge(&t, "earlier", Tone::Warning)))
-                    .child(hstack(2.).child(open_btn).child(rm_btn)),
+                    .child_if(e.fingerprint != b.fingerprint, || badge(&t, "earlier", Tone::Warning))
+                    .child(hstack(2.).pair(open_btn, rm_btn)),
             );
         }
         if shown.len() < COMPARE_MAX && !candidates.is_empty() {
@@ -246,21 +241,16 @@ impl FoloApp {
 
         let mut u = self.bui(t, w, cx);
         let mut head = div()
-            .flex()
-            .items_end()
-            .gap(px(col_gap))
-            .px(px(16.))
-            .py(px(10.))
-            .border_b_1()
-            .border_color(t.line_subtle)
-            .child(w_fix(lead_w).child(caption(&t, "Measure")));
+            .bottom_row(col_gap)
+            .pad_xy(16., 10.)
+            .rule_b(&t)
+            .child(fixed_cell(lead_w, caption(&t, "Measure")));
         for (i, e) in shown.iter().enumerate() {
             let head_key = format!("bench-cmp-head-{}", e.id);
             let role_el: AnyElement = if i == 0 {
                 div()
                     .h(px(crate::theme::size::CONTROL_MD))
-                    .flex()
-                    .items_center()
+                    .row()
                     .child(sm(t.accent_text, "Baseline"))
                     .into_any_element()
             } else {
@@ -272,8 +262,7 @@ impl FoloApp {
             };
             head = head.child(
                 vstack(4.)
-                    .flex_1()
-                    .min_w(px(110.))
+                    .grow_from(110.)
                     .items_end()
                     .child(
                         u.app
@@ -287,19 +276,13 @@ impl FoloApp {
                                 u.w,
                                 u.cx,
                             )
-                            .flex()
-                            .items_center()
+                            .row()
                             .justify_end()
                             .gap(px(6.))
-                            .w_full()
-                            .min_w_0()
-                            .child(slot_swatch(self.entry_color(&t, b, e)))
-                            .child(
-                                sm(t.text_primary, e.name.clone())
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .flex_shrink()
-                                    .min_w_0()
-                                    .ellipsis(),
+                            .full_min0()
+                            .pair(
+                                slot_swatch(self.entry_color(&t, b, e)),
+                                sm(t.text_primary, e.name.clone()).med().flex_shrink().min_w_0().ellipsis(),
                             ),
                     )
                     .child(role_el),
@@ -318,8 +301,7 @@ impl FoloApp {
             let mut row = hrow(&t, col_gap, 16.).py(px(10.)).child(
                 sm(if bold { t.text_primary } else { t.text_secondary }, label.to_string())
                     .when(bold, |d| d.font_weight(FontWeight::SEMIBOLD))
-                    .w(px(lead_w))
-                    .flex_none()
+                    .w_fix(lead_w)
                     .ellipsis(),
             );
             for (i, val) in values.iter().enumerate() {
@@ -328,7 +310,7 @@ impl FoloApp {
                     Some(v) => {
                         let main = hstack(6.)
                             .justify_end()
-                            .when(best[i], |d| d.child(badge(&t, "best", Tone::Success)))
+                            .child_if(best[i], || badge(&t, "best", Tone::Success))
                             .child(
                                 text(
                                     if bold { ty::MD } else { ty::SM },
@@ -344,7 +326,7 @@ impl FoloApp {
                         vstack(1.).items_end().child(main).children(delta).into_any_element()
                     }
                 };
-                row = row.child(div().flex_1().min_w(px(110.)).flex().justify_end().child(cell));
+                row = row.child(div().grow_from(110.).flex().justify_end().child(cell));
             }
             row
         };
@@ -385,8 +367,7 @@ impl FoloApp {
         }
         panel_sub(&t, "Side by side", "Score out of 100 · axes from 0 to 1 · changes from the first column")
             .overflow_hidden()
-            .child(head)
-            .child(rows)
+            .pair(head, rows)
             .into_any_element()
     }
 
@@ -404,11 +385,9 @@ impl FoloApp {
                 );
                 let track = div()
                     .relative()
-                    .flex_1()
-                    .min_w(px(140.))
+                    .grow_from(140.)
                     .h(px(20.))
-                    .flex()
-                    .items_center()
+                    .row()
                     .child(div().w_full().h(px(2.)).rounded(px(1.)).bg(t.line_subtle))
                     .when_some(ci, |d, [a, c]| {
                         let (l, r) = (frac(a.min(c)), frac(a.max(c)));
@@ -419,32 +398,25 @@ impl FoloApp {
                                 .left(relative(l))
                                 .w(relative((r - l).max(0.008)))
                                 .h(px(6.))
-                                .rounded(px(3.))
-                                .bg(alpha(color, 0.35))
-                                .border_1()
-                                .border_color(color),
+                                .surface_box(alpha(color, 0.35), color, 3.),
                         )
                     })
-                    .when_some(m, |d, mv| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .top(px(6.))
-                                .left(relative(frac(mv)))
-                                .ml(px(-4.))
-                                .size(px(8.))
-                                .rounded_full()
-                                .bg(color),
-                        )
+                    .child_some(m, |mv| {
+                        div()
+                            .absolute()
+                            .top(px(6.))
+                            .left(relative(frac(mv)))
+                            .ml(px(-4.))
+                            .size(px(8.))
+                            .rounded_full()
+                            .bg(color)
                     });
                 let ci_text = ci.map_or_else(|| "–".into(), |[a, c]| format!("{} – {}", f3(a), f3(c)));
                 hstack(12.)
                     .child(
                         hstack(6.)
-                            .w(px(164.))
-                            .flex_none()
-                            .child(slot_swatch(color))
-                            .child(sm(t.text_primary, e.name.clone()).ellipsis()),
+                            .w_fix(164.)
+                            .pair(slot_swatch(color), sm(t.text_primary, e.name.clone()).ellipsis()),
                     )
                     .child(tnum_right(46., t.text_primary, m.map_or_else(|| "–".into(), f3)))
                     .child(track)
@@ -511,15 +483,14 @@ impl FoloApp {
                     Some("icons/refresh-cw.svg"),
                     move |this, _, cx| this.retry_bench_result(&bid, &eid, cx),
                 );
-                hstack(12.)
-                    .justify_between()
-                    .child(
-                        hstack(8.).min_w_0().child(icon("icons/circle-alert.svg", 14., t.danger_text)).child(
-                            sm(t.danger_text, format!("Could not load details for {name}: {}", err.message))
-                                .whitespace_normal(),
-                        ),
-                    )
-                    .child(retry)
+                hstack(12.).justify_between().pair(
+                    hstack(8.).min_w_0().pair(
+                        icon("icons/circle-alert.svg", 14., t.danger_text),
+                        sm(t.danger_text, format!("Could not load details for {name}: {}", err.message))
+                            .whitespace_normal(),
+                    ),
+                    retry,
+                )
             }));
             panel(&t).bg(t.danger_muted).border_color(t.danger_solid).child(box_el)
         });
@@ -529,14 +500,9 @@ impl FoloApp {
         // The comparison header can be several viewports above these groups.
         let bar_name = |id: String, slot: usize| {
             let entry = &shown[slot];
-            id_div(id)
-                .w(px(name_width))
-                .flex_none()
-                .tooltip(crate::controls::tip(entry.name.clone(), None))
-                .child(
-                    sm(if slot == 0 { t.text_primary } else { t.text_secondary }, entry.name.clone())
-                        .ellipsis(),
-                )
+            id_div(id).w_fix(name_width).tooltip(crate::controls::tip(entry.name.clone(), None)).child(
+                sm(if slot == 0 { t.text_primary } else { t.text_secondary }, entry.name.clone()).ellipsis(),
+            )
         };
         let cond_rows = compare_condition_rows(b, &results);
         let no_rob: Vec<&str> = shown
@@ -551,36 +517,34 @@ impl FoloApp {
                     let base_v = (!stale[0]).then_some(row.values[0]).flatten();
                     bar_group_row(
                         sm(t.text_secondary, u.app.bench_condition_name(&row.condition))
-                            .w(px(140.))
-                            .flex_none()
+                            .w_fix(140.)
                             .ellipsis(),
                         row.values.iter().enumerate().map(|(slot, val)| {
                             let track = bar_track(&t, *val, self.entry_color(&t, b, &shown[slot]));
                             let bar = hstack(8.)
                                 .h(px(16.))
-                                .child(bar_name(format!("bench-condition-{index}-{slot}"), slot))
-                                .child(track);
+                                .pair(bar_name(format!("bench-condition-{index}-{slot}"), slot), track);
                             match val {
                                 Some(v) => {
                                     let delta = (slot > 0 && !stale[slot])
                                         .then(|| base_v.map(|bv| delta_el(&t, v * 100., bv * 100., 0, true)))
                                         .flatten();
-                                    bar.child(tnum_right(38., t.text_primary, pct(*v)))
-                                        .child(w_fix(36.).flex().justify_end().children(delta))
+                                    bar.pair(
+                                        tnum_right(38., t.text_primary, pct(*v)),
+                                        w_fix(36.).flex().justify_end().children(delta),
+                                    )
                                 }
                                 None => bar.child(tnum_right(82., t.text_tertiary, "–")),
                             }
                         }),
                     )
                 }))
-                .when(!no_rob.is_empty(), |d| {
-                    d.child(
-                        sm(
-                            t.text_tertiary,
-                            format!("{} ran no conditions (no robustness bars).", no_rob.join(", ")),
-                        )
-                        .whitespace_normal(),
+                .child_if(!no_rob.is_empty(), || {
+                    sm(
+                        t.text_tertiary,
+                        format!("{} ran no conditions (no robustness bars).", no_rob.join(", ")),
                     )
+                    .whitespace_normal()
                 });
             panel_sub(&t, "Robustness by condition", "accuracy kept").child(body)
         });
@@ -598,8 +562,8 @@ impl FoloApp {
             };
             hstack(8.)
                 .child(slot_swatch(color))
-                .child(sm(t.text_primary, e.name.clone()).w(px(136.)).flex_none().ellipsis())
-                .child(div().flex_1().min_w(px(60.)).child(progress(
+                .child(sm(t.text_primary, e.name.clone()).w_fix(136.).ellipsis())
+                .child(div().grow_from(60.).child(progress(
                     &t,
                     cal.map_or(0., |c| (c.ece / ece_limit).clamp(0., 1.)),
                     if cal.is_some() { color } else { t.line_subtle },
@@ -608,9 +572,10 @@ impl FoloApp {
                 .child(sm_tnum(t.text_secondary, right))
         }));
         let sl_body = vpad(8., 16., 10.).children(shown.iter().enumerate().map(|(slot, e)| {
-            let row = hstack(8.)
-                .child(slot_swatch(self.entry_color(&t, b, e)))
-                .child(sm(t.text_primary, e.name.clone()).flex_1().min_w_0().ellipsis());
+            let row = hstack(8.).pair(
+                slot_swatch(self.entry_color(&t, b, e)),
+                sm(t.text_primary, e.name.clone()).grow().ellipsis(),
+            );
             match results[slot].map(|r| &r.self_labeling) {
                 Some(sl) => {
                     let thr = if !e.scored {
@@ -621,7 +586,8 @@ impl FoloApp {
                             |c| format!("cutoff {}", fmt_conf(c)),
                         )
                     };
-                    row.child(badge(&t, sl.readiness.label(), readiness_tone(sl.readiness))).child(
+                    row.pair(
+                        badge(&t, sl.readiness.label(), readiness_tone(sl.readiness)),
                         sm_tnum(t.text_secondary, format!("{} recall · {thr}", pct(sl.recall)))
                             .max_w(px(212.))
                             .whitespace_normal(),
@@ -630,19 +596,11 @@ impl FoloApp {
                 None => row.child(sm(t.text_tertiary, "–")),
             }
         }));
-        let pair = wrap_gap(16.)
-            .child(
-                panel_card_sub(
-                    &t,
-                    400.,
-                    "Calibration error",
-                    format!("ECE 0–{ece_limit:.2} · lower is better"),
-                )
+        let pair = wrap_gap(16.).pair(
+            panel_card_sub(&t, 400., "Calibration error", format!("ECE 0–{ece_limit:.2} · lower is better"))
                 .child(cal_body),
-            )
-            .child(
-                panel_card_sub(&t, 400., "Self-labeling", "objects labeled at 90% precision").child(sl_body),
-            );
+            panel_card_sub(&t, 400., "Self-labeling", "objects labeled at 90% precision").child(sl_body),
+        );
 
         let cls_rows = compare_class_rows(b, &results);
         let coverage =
@@ -657,7 +615,8 @@ impl FoloApp {
         };
         let mut cls_body = vpad(10., 16., 10.).children(cls_rows.iter().take(visible_cls).map(|row| {
             bar_group_row(
-                hstack(6.).w(px(152.)).flex_none().child(class_swatch(&t, row.class, 9.)).child(
+                hstack(6.).w_fix(152.).pair(
+                    class_swatch(&t, row.class, 9.),
                     sm(t.text_secondary, format!("{} · {} boxes", row.name, int(row.truths))).ellipsis(),
                 ),
                 row.values.iter().enumerate().map(|(slot, result)| {
@@ -681,12 +640,9 @@ impl FoloApp {
                             };
                             d.child(
                                 hstack(6.)
-                                    .w(px(204.))
-                                    .flex_none()
+                                    .w_fix(204.)
                                     .justify_end()
-                                    .when(partial, |d| {
-                                        d.child(badge(&t, "Partial", Tone::Neutral).h(px(16.)))
-                                    })
+                                    .child_if(partial, || badge(&t, "Partial", Tone::Neutral).h(px(16.)))
                                     .child(sm_tnum(t.text_secondary, graded)),
                             )
                         })

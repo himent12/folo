@@ -1,6 +1,5 @@
 //! Thumbnail filmstrip beneath the Agent Labeling review stage.
 
-use folo_ui::prelude::FluentBuilder;
 use folo_ui::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, px,
@@ -12,8 +11,7 @@ use crate::app::FoloApp;
 use crate::controls::{focus_tip, tip};
 use crate::store::ImgKind;
 use crate::theme::{Theme, alpha, radius};
-use crate::ui::ui_ext::LayoutExt;
-use crate::ui::{Tone, icon};
+use crate::ui::{ChildExt, LayoutExt, Tone, icon};
 use crate::viz::{DrawBox, Fit};
 
 /// Shared by the active frame header and the thumbnail's keyboard and pointer descriptions.
@@ -100,7 +98,7 @@ impl FoloApp {
                     .child(crate::screens::image_canvas(t, thumb, dims, boxes, Fit::Cover, false, false))
                     .child(review_mark(t, im, tone))
                     .tooltip(tip(description.clone(), None))
-                    .when(focused, |el| el.child(focus_tip(t, description, tile_h)));
+                    .child_if(focused, || focus_tip(t, description, tile_h));
                 self.kit(window, cx).bind_any(el, &key, radius::SM, move |this, _, cx| {
                     this.request_select_label_image(target_id.clone(), cx)
                 })
