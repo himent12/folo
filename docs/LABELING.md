@@ -43,7 +43,9 @@ images you may not share with them.
    with the keyboard returns focus to **Edit boxes** if you’re still on the same image.
    On a touch screen, tap a box to select it or swipe to scroll. Choose **Draw** to draw, move
    or resize by dragging, then **Done** to scroll again. **Add box** starts a box in the centre of the image.
-   Drag from the centre of a small box to move it, or from a handle to resize it. The header counts unsaved
+   Drag from the centre of a small box to move it, or from a handle to resize it. Clicking where boxes
+   overlap selects the smallest one. If two boxes have the same area, dragging moves the selected one.
+   You can also select either box in the **Boxes** list. The header counts unsaved
    boxes as you work. Use **Next unlabeled** to jump to an image that still needs boxes.
 
    To check one class at a time, choose a class and a status above the grid. The status counts and

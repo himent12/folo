@@ -10,7 +10,7 @@ import { parse, router } from '$lib/router';
 import { tabHistory } from '$lib/tabHistory.testing';
 import { toast } from '$lib/ui/toast';
 import LabelJobPage from '../LabelJob';
-import EditCanvas, { EditorHints } from './EditCanvas';
+import EditCanvas, { duplicateBox, EditorHints, tidy } from './EditCanvas';
 import {
   addBox, asking, boxBtn, boxCount, button, byAria, captureLabelStream, click, deferred, editor,
   editorStatus, firstSize, footer, holdApiMethod, inEditor, loadEditorImage, makeLabelImage, mockSoleImage,
@@ -74,6 +74,36 @@ describe('EditCanvas pointer gestures and cancel guards', () => {
     for (let i = 1; i <= 4; i++) ptr(on, 'pointermove', [from[0] + ((to[0] - from[0]) * i) / 4, from[1] + ((to[1] - from[1]) * i) / 4]);
     ptr(on, 'pointerup', to);
   };
+
+  it.each(['mouse', 'touch'] as const)('moves the selected duplicate when dragging its centre with %s', (pointerType) => {
+    const original = { class: 0, x1: 100, y1: 100, x2: 180, y2: 180 };
+    const copy = { class: 1, x1: 108, y1: 108, x2: 188, y2: 188 };
+    const { canvas, sel, onchange } = mountCanvas(1, signal([original, copy]), pointerType === 'touch' ? true : undefined);
+    ptr(canvas, 'pointerdown', [148, 148], { pointerType, buttons: 1 });
+    ptr(canvas, 'pointermove', [248, 148], { pointerType, buttons: 1 });
+    ptr(canvas, 'pointerup', [248, 148], { pointerType });
+    expect(onchange).toHaveBeenCalledWith([original, { ...copy, x1: 208, x2: 288 }]);
+    expect(sel.peek()).toBe(1);
+  });
+
+  it('moves the selected duplicate after save rounds a nearly full-width box', () => {
+    const original = { class: 0, x1: 2.06, y1: 100, x2: 397.94, y2: 180 };
+    const saved = [original, duplicateBox(original, 400, 300)].map(tidy);
+    expect(saved[1]).toMatchObject({ x1: 4.1, x2: 399.9 });
+    const { canvas, sel, onchange } = mountCanvas(1, signal(saved));
+    gesture(canvas, [202, 148], [202, 168]);
+    expect(sel.peek()).toBe(1);
+    expect(onchange).toHaveBeenCalledWith([saved[0], { ...saved[1], y1: 128, y2: 208 }]);
+  });
+
+  it('selects a smaller box inside the selected centre without editing either box', () => {
+    const outer = { class: 0, x1: 100, y1: 100, x2: 300, y2: 300 };
+    const inner = { class: 1, x1: 155, y1: 155, x2: 200, y2: 200 };
+    const { canvas, sel, onchange } = mountCanvas(0, signal([outer, inner]));
+    gesture(canvas, [175, 175]);
+    expect(sel.peek()).toBe(1);
+    expect(onchange).not.toHaveBeenCalled();
+  });
 
   it('handles touch browse/edit, mouse resize/move/select/draw/stale/focus, and drag cancellations', async () => {
     const { sel, onchange, canvas } = mountCanvas(null, undefined, false), touch = { pointerType: 'touch' }, hit = q('.hit', canvas);
